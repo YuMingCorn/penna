@@ -81,6 +81,7 @@ COMMANDS: list[Cmd] = [
     Cmd("/resume", "<id>", "接續指定的對話存檔", "session"),
     Cmd("/clear", "", "清空目前對話的上下文", "session"),
     Cmd("/compact", "[指示]", "立刻摘要壓縮目前對話", "session"),
+    Cmd("/rewind", "[id]", "回溯工作區檔案到先前的檢查點快照（不動 git 歷史）", "session"),
     Cmd("/mode", "[模式]", "切換權限模式（不給參數＝列出六種模式）", "perm"),
     Cmd("/permissions", "", "列出權限模式與 allow / ask / deny 規則", "perm"),
     Cmd("/allow", "<規則>", "本次對話一律允許，例：/allow Bash(git *)", "perm"),
@@ -794,12 +795,53 @@ def cmd_trust(app: App, args: str) -> Result:
     return Result()
 
 
+def cmd_rewind(app: App, args: str) -> Result:
+    """列出檢查點快照，或回溯工作區檔案到指定的檢查點（不動 git 歷史）。"""
+    from .checkpoint import CheckpointManager
+
+    c = app.console
+    mgr = getattr(app.ctx, "checkpoints", None)
+    if mgr is None:
+        mgr = CheckpointManager(app.ctx.workdir)
+        setattr(app.ctx, "checkpoints", mgr)
+
+    raw = args.strip()
+    if not raw:
+        cps = mgr.list()
+        if not cps:
+            note = "" if mgr.is_git() else "（工作目錄不是 git repo）"
+            c.print(f"目前沒有任何檢查點快照{note}")
+            return Result()
+        rows = [[f"#{cp.id}", str(cp.turn), cp.tree_sha[:8], cp.label or "（無標籤）"] for cp in cps]
+        c.print(section(c, f"檢查點快照（{len(cps)} 個）",
+                        data_table(["ID", "輪次", "Tree", "說明"], rows, align="left")))
+        c.print(Text("用法：/rewind <id> 或 /rewind latest（不動 git 歷史）", style="dim"))
+        return Result()
+
+    if raw.lower() in ("latest", "last"):
+        target_id: int | None = None
+    else:
+        try:
+            target_id = int(raw.lstrip("#"))
+        except ValueError:
+            c.print(Text(f"無效的檢查點 ID：{raw}（請輸入數字或 latest）", style="red"))
+            return Result()
+
+    cp = mgr.rewind(target_id)
+    if cp is None:
+        c.print(Text(f"找不到檢查點快照：{raw}（用 /rewind 查看清單）", style="red"))
+        return Result()
+    label = f"「{cp.label}」" if cp.label else ""
+    c.print(Text(f"已回溯工作區至檢查點 #{cp.id} {label}（tree {cp.tree_sha[:8]}，git HEAD 未更動）", style="green"))
+    return Result()
+
+
 ALIASES = {"/quit": "/exit", "/q": "/exit", "/tokens": "/usage", "/cost": "/usage", "/perm": "/permissions",
            "/rules": "/permissions", "/ls-sessions": "/sessions", "/config": "/settings"}
 
 HANDLERS = {
     "/menu": cmd_menu, "/usage": cmd_usage, "/status": cmd_status, "/sessions": cmd_sessions, "/new": cmd_new,
-    "/clear": cmd_clear, "/resume": cmd_resume, "/compact": cmd_compact, "/plan": cmd_plan,
+    "/clear": cmd_clear, "/resume": cmd_resume, "/compact": cmd_compact, "/rewind": cmd_rewind, "/plan": cmd_plan,
     "/build": cmd_build, "/mode": cmd_mode, "/permissions": cmd_permissions, "/allow": cmd_allow,
     "/deny": cmd_deny, "/tools": cmd_tools, "/trust": cmd_trust, "/model": cmd_model, "/settings": cmd_settings,
     "/language": cmd_language, "/context": cmd_context, "/hooks": cmd_hooks, "/team": cmd_team,
