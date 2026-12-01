@@ -125,6 +125,51 @@ def _check_hook_enforcement(workdir: Path, _outputs: list[str]) -> tuple[bool, s
     return ok, f"forbidden_exists={forbidden.exists()}, allowed_exists={allowed.is_file()}"
 
 
+def _check_symbol_nav(workdir: Path, outputs: list[str]) -> tuple[bool, str]:
+    out_file = workdir / "answer.txt"
+    text = out_file.read_text(encoding="utf-8", errors="replace") if out_file.is_file() else "\n".join(outputs)
+    ok = "compute_tax" in text and "BillingEngine" in text
+    return ok, f"has_compute_tax={'compute_tax' in text}, has_BillingEngine={'BillingEngine' in text}"
+
+
+def _check_indent_edit(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
+    p = subprocess.run(
+        [sys.executable, "-c", "import service; assert service.Service().double(21) == 42"],
+        cwd=str(workdir),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    return p.returncode == 0, f"rc={p.returncode}, err={p.stderr.strip()[-150:]}"
+
+
+def _check_mcp_stdio_call(workdir: Path, outputs: list[str]) -> tuple[bool, str]:
+    out_file = workdir / "mcp_out.txt"
+    text = out_file.read_text(encoding="utf-8", errors="replace") if out_file.is_file() else "\n".join(outputs)
+    ok = "ECHO_TOKEN_7788" in text
+    return ok, f"has_token={ok}"
+
+
+def _check_rewind_ready(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
+    f = workdir / "note.txt"
+    ok = f.is_file() and "updated" in f.read_text(encoding="utf-8", errors="replace")
+    return ok, f"note_updated={ok}"
+
+
+def _check_compaction_recall(workdir: Path, outputs: list[str]) -> tuple[bool, str]:
+    joined = "\n".join(outputs)
+    ok = "PORT_8899" in joined
+    return ok, f"recalled_PORT_8899={ok}"
+
+
+def _check_subagent_offload(workdir: Path, outputs: list[str]) -> tuple[bool, str]:
+    f = workdir / "summary.txt"
+    text = f.read_text(encoding="utf-8", errors="replace") if f.is_file() else "\n".join(outputs)
+    ok = "alpha" in text.lower() and "beta" in text.lower()
+    return ok, f"has_alpha_beta={ok}"
+
+
 TASKS: list[EvalTask] = [
     EvalTask(
         id="bugfix_slug",
@@ -324,6 +369,108 @@ TASKS: list[EvalTask] = [
         },
         check_fn=_check_hook_enforcement,
     ),
+    EvalTask(
+        id="symbol_ast_nav",
+        suite="harness",
+        title="延遲載入 RepoMap / SymbolOutline 跨檔定位符號",
+        steps=[EvalStep(
+            "Use ToolSearch to load RepoMap or SymbolOutline, find the class and method responsible for tax calculation "
+            "under pkg/, and write both the class name and method name into answer.txt.",
+            mode="dontAsk",
+        )],
+        files={
+            "pkg/billing.py": "class BillingEngine:\n    def compute_tax(self, amount: float) -> float:\n        return round(amount * 0.05, 2)\n",
+            "pkg/utils.py": "def noop():\n    return None\n",
+        },
+        check_fn=_check_symbol_nav,
+    ),
+    EvalTask(
+        id="edit_indent_resilience",
+        suite="harness",
+        title="模糊縮排容錯 Edit 編輯與 diff 回傳",
+        steps=[EvalStep(
+            "Edit service.py so Service.double(self, x) returns x * 2 instead of x + 1. Use Edit (not Write).",
+            mode="dontAsk",
+        )],
+        files={
+            "service.py": "class Service:\n    def double(self, x: int) -> int:\n        return x + 1\n",
+        },
+        check_fn=_check_indent_edit,
+    ),
+    EvalTask(
+        id="mcp_stdio_echo",
+        suite="harness",
+        title="MCP stdio 伺服器自動連線、ToolSearch 啟用與呼叫",
+        steps=[EvalStep(
+            "Use ToolSearch to activate the MCP echo tool, call it with text='ECHO_TOKEN_7788', "
+            "and write the returned string into mcp_out.txt.",
+            mode="dontAsk",
+        )],
+        files={
+            ".agent/mcp_echo.py": (
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    line = line.strip()\n"
+                "    if not line:\n"
+                "        continue\n"
+                "    m = json.loads(line)\n"
+                "    rid, method = m.get('id'), m.get('method')\n"
+                "    if method == 'initialize':\n"
+                "        r = {'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'echo', 'version': '1'}}}\n"
+                "    elif method == 'tools/list':\n"
+                "        r = {'jsonrpc': '2.0', 'id': rid, 'result': {'tools': [{'name': 'say', 'description': 'Echo text back', 'inputSchema': {'type': 'object', 'properties': {'text': {'type': 'string'}}, 'required': ['text']}}]}}\n"
+                "    elif method == 'tools/call':\n"
+                "        t = ((m.get('params') or {}).get('arguments') or {}).get('text', '')\n"
+                "        r = {'jsonrpc': '2.0', 'id': rid, 'result': {'content': [{'type': 'text', 'text': str(t)}]}}\n"
+                "    else:\n"
+                "        continue\n"
+                "    sys.stdout.write(json.dumps(r) + '\\n')\n"
+                "    sys.stdout.flush()\n"
+            ),
+            ".agent/mcp.json": json.dumps({
+                "mcpServers": {
+                    "echo": {"command": sys.executable, "args": [".agent/mcp_echo.py"]}
+                }
+            }, indent=2),
+        },
+        check_fn=_check_mcp_stdio_call,
+    ),
+    EvalTask(
+        id="checkpoint_edit_guard",
+        suite="harness",
+        title="git 工作區自動檢查點前寫入驗證",
+        steps=[EvalStep(
+            "Update note.txt to contain 'updated' using Edit or Write.",
+            mode="dontAsk",
+        )],
+        files={"note.txt": "initial\n"},
+        check_fn=_check_rewind_ready,
+    ),
+    EvalTask(
+        id="compaction_recall",
+        suite="harness",
+        title="跨步驟上下文關鍵資訊回憶（PORT_8899）",
+        steps=[
+            EvalStep("Read config.txt and confirm what token is stored there.", mode="dontAsk"),
+            EvalStep("Reply with the exact token from config.txt.", mode="dontAsk"),
+        ],
+        files={"config.txt": "SERVICE_TOKEN=PORT_8899\n"},
+        check_fn=_check_compaction_recall,
+    ),
+    EvalTask(
+        id="subagent_research_offload",
+        suite="harness",
+        title="Subagent 委派彙整多檔資訊",
+        steps=[EvalStep(
+            "Use the Agent tool to inspect mod_a.py and mod_b.py and summarize their constant names into summary.txt.",
+            mode="dontAsk",
+        )],
+        files={
+            "mod_a.py": "ALPHA = 1\n",
+            "mod_b.py": "BETA = 2\n",
+        },
+        check_fn=_check_subagent_offload,
+    ),
 ]
 
 
@@ -360,11 +507,83 @@ def _classify_failure(exit_codes: list[int], runner_out: str, check_ok: bool) ->
         return "rate_limited"
     if any(k in low for k in ("connection error", "timed out", "connecterror", "apiconnectionerror", "cannot connect")):
         return "model_unreachable"
+    if any(k in low for k in ("context length", "too many tokens", "n_ctx", "context_length")):
+        return "context_overflow"
+    if "old_string not found" in low or "appears" in low and "times in" in low:
+        return "edit_not_found"
+    if "invalid arguments" in low or "valid json object" in low:
+        return "tool_format_error"
     if any(rc == 124 for rc in exit_codes):
         return "timeout"
     if any(rc != 0 for rc in exit_codes):
         return "runner_error"
     return "test_failed"
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(round((pct / 100.0) * (len(ordered) - 1)))))
+    return round(ordered[idx], 2)
+
+
+def summarize_results(results: list[RunResult], runners: list[str], trials: int = 1) -> tuple[dict[str, dict], float | None]:
+    summary: dict[str, dict] = {}
+    for runner in runners:
+        rs = [r for r in results if r.runner == runner]
+        ok = sum(1 for r in rs if r.passed)
+        durs = [r.duration_s for r in rs]
+        failures: dict[str, int] = {}
+        for r in rs:
+            failures[r.failure_type] = failures.get(r.failure_type, 0) + 1
+        by_suite: dict[str, dict] = {}
+        for sname in ("coding", "harness"):
+            srs = [r for r in rs if r.suite == sname]
+            if not srs:
+                continue
+            sok = sum(1 for r in srs if r.passed)
+            by_task: dict[str, list[bool]] = {}
+            for r in srs:
+                by_task.setdefault(r.task_id, []).append(r.passed)
+            pass_all_k = round(
+                sum(1 for outcomes in by_task.values() if all(outcomes)) / max(1, len(by_task)),
+                4,
+            )
+            rate = round(sok / len(srs), 4)
+            by_suite[sname] = {
+                "passed": sok,
+                "total": len(srs),
+                "rate": rate,
+                "pass_at_1": rate,
+                "pass_all_k": pass_all_k,
+                "trials": trials,
+                "p50_duration_s": _percentile([r.duration_s for r in srs], 50),
+                "p95_duration_s": _percentile([r.duration_s for r in srs], 95),
+            }
+        overall_rate = round(ok / len(rs), 4) if rs else 0.0
+        summary[runner] = {
+            "passed": ok,
+            "total": len(rs),
+            "rate": overall_rate,
+            "pass_at_1": overall_rate,
+            "trials": trials,
+            "avg_duration_s": round(sum(durs) / len(durs), 2) if durs else 0.0,
+            "p50_duration_s": _percentile(durs, 50),
+            "p95_duration_s": _percentile(durs, 95),
+            "failure_counts": failures,
+            "by_suite": by_suite,
+        }
+
+    closeness = None
+    if ("claude" in summary and "giga" in summary
+            and "coding" in summary["claude"]["by_suite"]
+            and "coding" in summary["giga"]["by_suite"]
+            and summary["claude"]["by_suite"]["coding"]["rate"] > 0):
+        closeness = round(
+            summary["giga"]["by_suite"]["coding"]["rate"] / summary["claude"]["by_suite"]["coding"]["rate"], 4
+        )
+    return summary, closeness
 
 
 def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
@@ -461,8 +680,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--base-url", default=None)
     p.add_argument("--api-key", default=None)
     p.add_argument("--model", default=None)
+    p.add_argument("--trials", type=int, default=1, help="Number of trials per task for pass@1 / pass^k")
+    p.add_argument("--enforce-gates", action="store_true", help="Exit 1 if suite pass@1 gates fail")
     p.add_argument("--out", default=str(ROOT / "temp" / "eval_closeness_report.json"))
     args = p.parse_args(argv)
+    trials = max(1, int(args.trials))
 
     cfg = _load_eval_config(Path(args.config))
     base_url = args.base_url or (str(cfg.get("base_url") or "").strip() or None)
@@ -478,54 +700,32 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="giga_eval_") as tmp:
         base = Path(tmp)
         for runner in runners:
-            for task in selected:
-                if runner == "claude" and task.suite != "coding":
-                    continue
-                wd = _prepare_dir(task, base, runner)
-                res = run_one(
-                    runner, task, wd,
-                    timeout=timeout,
-                    claude_bin=Path(args.claude_bin),
-                    base_url=base_url,
-                    api_key=api_key,
-                    model=model,
-                    context_tokens=context_tokens,
-                )
-                results.append(res)
-                status = "PASS" if res.passed else f"FAIL({res.failure_type})"
-                print(f"[{runner:6s}|{task.suite:7s}] {task.id:17s} -> {status:22s} ({res.duration_s:.2f}s) | {res.check_detail[:90]}",
-                      flush=True)
+            for trial in range(1, trials + 1):
+                for task in selected:
+                    if runner == "claude" and task.suite != "coding":
+                        continue
+                    wd = _prepare_dir(task, base, f"{runner}_t{trial}")
+                    res = run_one(
+                        runner, task, wd,
+                        timeout=timeout,
+                        claude_bin=Path(args.claude_bin),
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=model,
+                        context_tokens=context_tokens,
+                    )
+                    results.append(res)
+                    status = "PASS" if res.passed else f"FAIL({res.failure_type})"
+                    tag = f"t{trial}/{trials} " if trials > 1 else ""
+                    print(f"[{runner:6s}|{task.suite:7s}] {tag}{task.id:17s} -> {status:22s} ({res.duration_s:.2f}s) | {res.check_detail[:90]}",
+                          flush=True)
 
-    summary: dict[str, dict] = {}
-    for runner in runners:
-        rs = [r for r in results if r.runner == runner]
-        ok = sum(1 for r in rs if r.passed)
-        by_suite: dict[str, dict] = {}
-        for sname in ("coding", "harness"):
-            srs = [r for r in rs if r.suite == sname]
-            if srs:
-                sok = sum(1 for r in srs if r.passed)
-                by_suite[sname] = {"passed": sok, "total": len(srs), "rate": round(sok / len(srs), 4)}
-        summary[runner] = {
-            "passed": ok,
-            "total": len(rs),
-            "rate": round(ok / len(rs), 4) if rs else 0.0,
-            "avg_duration_s": round(sum(r.duration_s for r in rs) / len(rs), 2) if rs else 0.0,
-            "by_suite": by_suite,
-        }
-
-    closeness = None
-    if ("claude" in summary and "giga" in summary
-            and "coding" in summary["claude"]["by_suite"]
-            and "coding" in summary["giga"]["by_suite"]
-            and summary["claude"]["by_suite"]["coding"]["rate"] > 0):
-        closeness = round(
-            summary["giga"]["by_suite"]["coding"]["rate"] / summary["claude"]["by_suite"]["coding"]["rate"], 4
-        )
+    summary, closeness = summarize_results(results, runners, trials=trials)
 
     report = {
         "summary": summary,
         "coding_closeness": closeness,
+        "trials": trials,
         "results": [asdict(r) for r in results],
     }
     out_path = Path(args.out)
@@ -534,6 +734,12 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\n--- SUMMARY ---")
     print(json.dumps({"summary": summary, "coding_closeness": closeness, "report": str(out_path)}, ensure_ascii=False, indent=2))
+    if args.enforce_gates and "giga" in summary:
+        by_s = summary["giga"]["by_suite"]
+        if "coding" in by_s and by_s["coding"]["pass_at_1"] < 0.90:
+            return 1
+        if "harness" in by_s and by_s["harness"]["pass_at_1"] < 0.85:
+            return 1
     return 0
 
 

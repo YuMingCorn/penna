@@ -27,8 +27,10 @@ jobs:
       - name: Sync workspace dependencies
         run: uv sync --python ${{ matrix.python-version }} --package giga --extra test
 
-      - name: Run test suite
-        run: uv run --python ${{ matrix.python-version }} pytest agent_harness/tests -q
+      - name: Run test suite with coverage and scorecard
+        run: |
+          uv run --python ${{ matrix.python-version }} pytest agent_harness/tests --cov=agent_harness --cov-branch --cov-report=term-missing --cov-report=json:temp/coverage.json --junitxml=temp/junit.xml -q
+          uv run --python ${{ matrix.python-version }} python scripts/test_scorecard.py --junit temp/junit.xml --coverage temp/coverage.json
 
       - name: Build giga wheel
         run: uv build --package giga --out-dir dist
