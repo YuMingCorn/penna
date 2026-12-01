@@ -86,6 +86,7 @@ COMMANDS: list[Cmd] = [
     Cmd("/allow", "<規則>", "本次對話一律允許，例：/allow Bash(git *)", "perm"),
     Cmd("/deny", "<規則>", "本次對話一律拒絕，例：/deny Bash(rm *)", "perm"),
     Cmd("/tools", "", "列出已註冊的工具", "perm"),
+    Cmd("/trust", "[add|remove]", "檢視或管理本專案資料夾的信任狀態（.agent/trust.json）", "perm"),
     Cmd("/model", "[名稱]", "顯示或切換模型", "config"),
     Cmd("/settings", "[ip|api-key|model] [值]", "檢視或設定 local 模型位址（IP/URL）、API key 與模型名稱", "config"),
     Cmd("/thinking", "", "切換是否顯示模型思考", "config"),
@@ -762,6 +763,37 @@ def cmd_settings(app: App, args: str) -> Result:
     return Result()
 
 
+def cmd_trust(app: App, args: str) -> Result:
+    """檢視、加入或移除目前工作區在 .agent/trust.json 中的信任記錄。"""
+    from .trust import TrustStore, normalize_dir
+
+    sub = args.strip().lower()
+    store = TrustStore.for_workdir(app.ctx.workdir)
+    if sub in ("add", "yes", "on"):
+        ok = store.trust(app.ctx.workdir)
+        msg = f"已信任並寫入 {store.path}" if ok else "寫入失敗"
+        app.console.print(Text(msg, style="green" if ok else "red"))
+        return Result()
+    if sub in ("remove", "rm", "revoke", "off"):
+        ok = store.untrust(app.ctx.workdir)
+        msg = f"已移除信任記錄（{store.path}）" if ok else "更新失敗"
+        app.console.print(Text(msg, style="yellow" if ok else "red"))
+        return Result()
+    if sub:
+        app.console.print(Text("用法：/trust [add|remove]", style="yellow"))
+        return Result()
+
+    trusted = store.is_trusted(app.ctx.workdir)
+    rows = [
+        ("目前工作區", normalize_dir(app.ctx.workdir)),
+        ("信任狀態", "已信任（持久化）" if trusted else "未持久化（本次對話）"),
+        ("狀態檔位置", str(store.path)),
+    ]
+    app.console.print(section(app.console, "工作區信任狀態", kv_table(rows)))
+    app.console.print(Text("用法：/trust add 寫入信任 | /trust remove 移除信任", style="dim"))
+    return Result()
+
+
 ALIASES = {"/quit": "/exit", "/q": "/exit", "/tokens": "/usage", "/cost": "/usage", "/perm": "/permissions",
            "/rules": "/permissions", "/ls-sessions": "/sessions", "/config": "/settings"}
 
@@ -769,9 +801,9 @@ HANDLERS = {
     "/menu": cmd_menu, "/usage": cmd_usage, "/status": cmd_status, "/sessions": cmd_sessions, "/new": cmd_new,
     "/clear": cmd_clear, "/resume": cmd_resume, "/compact": cmd_compact, "/plan": cmd_plan,
     "/build": cmd_build, "/mode": cmd_mode, "/permissions": cmd_permissions, "/allow": cmd_allow,
-    "/deny": cmd_deny, "/tools": cmd_tools, "/model": cmd_model, "/settings": cmd_settings, "/language": cmd_language,
-    "/context": cmd_context, "/hooks": cmd_hooks, "/team": cmd_team, "/worktrees": cmd_worktrees,
-    "/tasks": cmd_tasks, "/session": cmd_session, "/thinking": cmd_thinking,
+    "/deny": cmd_deny, "/tools": cmd_tools, "/trust": cmd_trust, "/model": cmd_model, "/settings": cmd_settings,
+    "/language": cmd_language, "/context": cmd_context, "/hooks": cmd_hooks, "/team": cmd_team,
+    "/worktrees": cmd_worktrees, "/tasks": cmd_tasks, "/session": cmd_session, "/thinking": cmd_thinking,
 }
 
 

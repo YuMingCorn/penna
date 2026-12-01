@@ -49,6 +49,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--resume", metavar="ID", help="接續指定的對話存檔")
     p.add_argument("--no-thinking", action="store_true", help="不顯示模型思考內容")
     p.add_argument("--tui", action="store_true", help="啟用四層終端 React 渲染器顯示啟動畫面（也可設 AGENT_TUI=1）")
+    p.add_argument("--trust", action="store_true", help="直接信任目標工作目錄（非互動模式與 CI 使用）")
     return p.parse_args(argv)
 
 
@@ -213,6 +214,65 @@ async def run_once(prompt: str, ctx: AgentContext, session: Session, renderer: R
     return done
 
 
+def ensure_workspace_trust(workdir: Path, console: Console, *, store=None,
+                           explicit_trust: bool = False, interactive: bool | None = None,
+                           input_fn=None) -> bool:
+    """開啟專案前的資料夾信任閘門：在載入專案 .env、settings.json hooks 與說明檔之前詢問。"""
+    from rich.panel import Panel
+    from .render import ACCENT
+    from .trust import TrustStore, scan_workspace_risks
+
+    root = Path(workdir).expanduser().resolve()
+    env_trust = os.environ.get("AGENT_TRUST", "").strip().lower() in ("1", "true", "yes", "on")
+    if explicit_trust or env_trust:
+        return True
+    store = store or TrustStore.for_workdir(root)
+    if store.is_trusted(root):
+        return True
+
+    summary = scan_workspace_risks(root)
+    is_tty = sys.stdin.isatty() if interactive is None else interactive
+    if not is_tty:
+        console.print(Text(
+            f"資料夾尚未信任：{root}\n"
+            "非互動模式不會自動載入未信任專案的 hooks 或設定。請先以互動模式開啟一次，或加上 --trust / AGENT_TRUST=1。",
+            style="yellow",
+        ))
+        return False
+
+    lines = [
+        f"你是否信任這個專案資料夾的內容？\n\n  {root}\n",
+        "信任後，GIGA_Harness 會載入這個資料夾內的專案設定、shell hooks、說明檔與 Skill。",
+    ]
+    bullets = summary.bullets()
+    if bullets:
+        lines.append("\n偵測到的專案檔案：")
+        for b in bullets:
+            lines.append(f"  · {b}")
+    lines.append("\n  [1 / y] 信任此資料夾並記住（寫入 .agent/trust.json）")
+    lines.append("  [2 / s] 僅本次對話信任")
+    lines.append("  [3 / n] 不信任並離開（預設）")
+    console.print(Panel("\n".join(lines), title="工作區信任確認 · GIGA_Harness",
+                        border_style=ACCENT, expand=False, padding=(1, 2)))
+
+    reader = input_fn or input
+    try:
+        console.print("請選擇 [1/y, 2/s, 3/n]（預設 n）：", end="")
+        ans = (reader() or "").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+    if ans in ("1", "y", "yes"):
+        store.trust(root)
+        console.print(Text(f"· 已信任並記錄至 {store.path}", style="green"))
+        return True
+    if ans in ("2", "s", "session"):
+        console.print(Text("· 僅本次對話信任此資料夾。", style="dim"))
+        return True
+    console.print(Text("已取消開啟未信任的資料夾。", style="dim"))
+    return False
+
+
 async def amain(argv=None) -> int:
     args = parse_args(argv)
     setup_windows_console()
@@ -222,6 +282,10 @@ async def amain(argv=None) -> int:
         console.print(f"{'已建立' if created else '已存在，未覆寫'}：{path}")
         console.print("用文字編輯器打開它，填好 OPENAI_BASE_URL（和需要的話 OPENAI_API_KEY）後執行 giga。")
         return 0
+    target_workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
+    if not ensure_workspace_trust(target_workdir, console, explicit_trust=bool(args.trust),
+                                  interactive=False if args.prompt else None):
+        return 1
     try:
         ctx, session, cfg = build(args, console)
     except (FileNotFoundError, ValueError) as e:
