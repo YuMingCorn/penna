@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 
 from rich import box
@@ -141,6 +142,68 @@ def section(console: Console, title: str, renderable, *, subtitle: str = "") -> 
                  border_style=ACCENT, padding=(0, 1), expand=False)
 
 
+def task_status_bits(console: Console, tasks: list) -> list[Text]:
+    """把任務清單濃縮成狀態列用的片段：進行中優先，其次待辦數，否則 idle。"""
+    in_progress = sorted(
+        (t for t in tasks if getattr(t, "status", None) == "in_progress"),
+        key=lambda t: int(t.id) if str(getattr(t, "id", "")).isdigit() else 10**9,
+    )
+    if in_progress:
+        first = in_progress[0]
+        subj = first.subject if len(first.subject) <= 30 else first.subject[:29] + safe(console, "…")
+        bit = Text()
+        bit.append(safe(console, "✱"), style=ACCENT)
+        bit.append(f" #{first.id} {subj}")
+        if getattr(first, "owner", ""):
+            bit.append(f" ({first.owner})", style="dim")
+        bits = [bit]
+        if len(in_progress) > 1:
+            bits.append(Text(f"+{len(in_progress) - 1} 進行中", style="dim"))
+        return bits
+    pending = [t for t in tasks if getattr(t, "status", None) == "pending"]
+    if pending:
+        return [Text(f"{safe(console, '○')} {len(pending)} 待辦", style="dim")]
+    return [Text("idle", style="dim")]
+
+
+def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
+                ctx_tokens: int, window: int, bar_width: int = 12) -> Text:
+    """單行即時狀態列：目前任務 · 會話 token · 輪數 · 上下文視窗進度條。"""
+    line = Text(no_wrap=True)
+    line.append(safe(console, "⏺") + " ", style=ACCENT)
+    sep = f" {safe(console, '·')} "
+    if task_bits:
+        for i, bit in enumerate(task_bits):
+            if i:
+                line.append(" ")
+            line.append_text(bit)
+        line.append(sep, style="dim")
+    prompt_tok = usage.get("prompt_tokens", 0) or 0
+    comp_tok = usage.get("completion_tokens", 0) or 0
+    line.append(f"{fmt_k(prompt_tok)} in / {fmt_k(comp_tok)} out")
+    turns = usage.get("turns", 0) or 0
+    if turns > 0:
+        line.append(sep, style="dim")
+        line.append(f"{turns} 輪")
+    if window > 0:
+        line.append(sep, style="dim")
+        line.append("ctx ", style="dim")
+        line.append(fmt_pct(ctx_tokens, window), style=bar_style(ctx_tokens / window))
+        line.append(" ")
+        line.append_text(usage_bar(console, ctx_tokens, window, width=bar_width))
+        line.append(f" {fmt_k(ctx_tokens)}/{fmt_k(window)}", style="dim")
+    width = console.width or 80
+    if line.cell_len > width:
+        if can_print(console, "…"):
+            line.truncate(width, overflow="ellipsis")
+        elif width >= 3:
+            line.truncate(width - 3, overflow="crop")
+            line.append("...", style="dim")
+        else:
+            line.truncate(width, overflow="crop")
+    return line
+
+
 
 def fmt_args(args: dict) -> str:
     if not args:
@@ -156,15 +219,39 @@ def fmt_args(args: dict) -> str:
 
 class Renderer:
     def __init__(self, console: Console | None = None, show_thinking: bool = True, *,
-                 window: int = 0, context_fn=None):
+                 window: int = 0, context_fn=None,
+                 status_fn: Callable[[], Text | None] | None = None):
         """window / context_fn 只用來在結束摘要裡顯示上下文佔比（給 /usage 同一套算法）。"""
         self.console = console or Console(highlight=False)
         self.show_thinking = show_thinking
         self.window = window
         self.context_fn = context_fn
+        self.status_fn = status_fn
         self._kind: str | None = None   # 目前正在串流的種類：thinking / text
         self._mid_line = False
+        self._on_status_line = False
         self._thinking_chars = 0
+
+    def print_status(self, *, inline: bool = True) -> None:
+        """印出即時狀態列；inline=True 且為 TTY 時原地覆寫，否則換行印純文字。"""
+        if self.status_fn is None:
+            return
+        bar = self.status_fn()
+        if bar is None:
+            return
+        if self._mid_line:
+            self.console.print()
+            self._mid_line = False
+        if inline and self.console.is_terminal:
+            self.console.file.write("\x1b[2K\r")
+            self.console.print(bar, end="")
+            self._on_status_line = True
+        else:
+            if self._on_status_line:
+                if self.console.is_terminal:
+                    self.console.file.write("\x1b[2K\r")
+                self._on_status_line = False
+            self.console.print(bar)
 
     def _done_summary(self, e: ev.Done) -> None:
         """一次請求結束的摘要：輪數、token、耗時、上下文佔比。
@@ -197,6 +284,10 @@ class Renderer:
         self.console.print(line, soft_wrap=True)
 
     def _w(self, text: str, style: str = "") -> None:
+        if self._on_status_line:
+            if self.console.is_terminal:
+                self.console.file.write("\x1b[2K\r")
+            self._on_status_line = False
         # 模型輸出的文字原樣印（不換字），只有 harness 自己加的圖示走 _g()
         self.console.print(Text(text, style=style), end="", soft_wrap=True)
         if text:
@@ -216,6 +307,10 @@ class Renderer:
         if self._mid_line:
             self.console.print()
             self._mid_line = False
+        if self._on_status_line:
+            if self.console.is_terminal:
+                self.console.file.write("\x1b[2K\r")
+            self._on_status_line = False
         self._kind = None
         self._thinking_chars = 0
 
@@ -223,6 +318,11 @@ class Renderer:
         return "" if agent == "lead" else f"[{agent}] "
 
     def handle(self, e: ev.Event) -> None:
+        # 任何 agent（含子 agent 與團隊成員）的 Usage 都先更新狀態列，不因非 lead 被濾掉
+        if isinstance(e, ev.Usage):
+            if self.console.is_terminal:
+                self.print_status(inline=True)
+            return
         # 子 agent 的思考與文字不即時顯示（只顯示它的工具呼叫與最後結果），避免和主 agent 的輸出交錯
         if e.agent != "lead" and isinstance(e, (ev.ThinkingDelta, ev.TextDelta, ev.Done, ev.TurnStart, ev.TurnEnd)):
             return
@@ -250,6 +350,8 @@ class Renderer:
             else:
                 line.append(f"({fmt_args(e.args)})")
             self.console.print(line, soft_wrap=True)
+            if self.console.is_terminal:
+                self.print_status(inline=True)
         elif isinstance(e, ev.ToolResult):
             self.end_stream()
             lines = e.content.strip().splitlines() or ["(no output)"]
@@ -291,6 +393,8 @@ class Renderer:
             owner = f"（{e.owner}）" if e.owner and e.status == "in_progress" else ""
             self._line(f"· {self._prefix(e.agent)}{verb} {icon} #{e.task_id} {e.subject}{owner}",
                        "green" if e.status == "completed" else "dim")
+            if self.console.is_terminal:
+                self.print_status(inline=True)
         elif isinstance(e, ev.SubagentSpawned):
             self._line(f"· {self._prefix(e.agent)}派出子 agent {e.name}：{e.description}", "magenta")
         elif isinstance(e, ev.SubagentFinished):
@@ -329,8 +433,11 @@ class Renderer:
                 bits.append(dur)
             if bits:
                 self._line(f"{self._g('·')} 第 {e.turn + 1} 輪 · " + " · ".join(bits), "grey42")
+            if self.console.is_terminal:
+                self.print_status(inline=True)
         elif isinstance(e, ev.Error):
             self._line(f"✗ {e.message}", "bold red")
         elif isinstance(e, ev.Done):
             self.end_stream()
             self._done_summary(e)
+            self.print_status(inline=self.console.is_terminal)
