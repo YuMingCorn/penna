@@ -246,6 +246,11 @@ class TurnStart(Event):
 class TurnEnd(Event):
     turn: int
     stop_reason: str      # tool_use | end_turn
+    # 這一輪的 token 增量與耗時（伺服器沒回報時為 0，渲染會省略）
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    tool_calls: int = 0
+    duration_s: float = 0.0
     type: ClassVar[str] = "turn_end"
 
 
@@ -262,4 +267,5 @@ class Done(Event):
     stop_reason: str
     turns: int
     usage: dict = field(default_factory=dict)
+    duration_s: float = 0.0     # 整次請求的耗時（給結束摘要）
     type: ClassVar[str] = "done"

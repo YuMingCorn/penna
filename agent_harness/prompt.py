@@ -73,17 +73,33 @@ def shell_guidance(shell: Shell) -> str:
 
 def build_system_prompt(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None,
                         language: str | None = None) -> str:
+    return "\n\n".join(text for _, text in
+                       system_blocks(workdir, mode, extra, shell=shell, language=language))
+
+
+def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None,
+                  language: str | None = None) -> list[tuple[str, str]]:
+    """系統提示拆成 (區塊名稱, 文字)，給 /context 逐區塊估 token。
+    `build_system_prompt` 就是把它們用空行串起來，所以兩者的輸出逐字相同。"""
     shell = shell or current_shell()
     language = DEFAULT_LANGUAGE if language is None else language
     env = (f"<env>\nWorking directory: {workdir}\nIs git repo: {(Path(workdir) / '.git').exists()}\n"
-           f"Platform: {platform.system().lower()}\nShell for the Bash tool: {shell.label}\nToday: {time.strftime('%Y-%m-%d')}\n"
+           f"Platform: {platform.system().lower()}\nShell for the Bash tool: {shell.label}\n"
+           f"Today: {time.strftime('%Y-%m-%d')}\n"
            f"Permission mode: {mode}\n</env>")
     guide = shell_guidance(shell)
-    if guide:
-        env += "\n\n<shell-notes>\n" + guide + "\n</shell-notes>"
-    lang = language_block(language)
-    if lang:
-        env += "\n\n" + lang
     plan = ("\n\nYou are in PLAN MODE: only read-only tools work. Investigate, then present a plan "
             "and wait for the user to switch modes before changing anything." if mode == "plan" else "")
-    return BASE + plan + "\n\n" + env + (f"\n\n{extra.strip()}" if extra.strip() else "")
+
+    blocks: list[tuple[str, str]] = [("BASE 核心指令", BASE)]
+    if plan:
+        blocks.append(("plan 模式提示", plan.strip("\n")))
+    blocks.append(("<env> 環境", env))
+    if guide:
+        blocks.append(("<shell-notes> shell 語法", "<shell-notes>\n" + guide + "\n</shell-notes>"))
+    lang = language_block(language)
+    if lang:
+        blocks.append((f"<language> 思考語言：{language}", lang))
+    if extra.strip():
+        blocks.append(("專案上下文（說明檔 / Skill / 記憶）", extra.strip()))
+    return blocks

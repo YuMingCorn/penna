@@ -8,16 +8,19 @@
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
-from rich.console import Console
+from rich.console import Console, Group
 from rich.text import Text
 
-from .compact import estimate_tokens
+from .compact import estimate_text, estimate_tokens
 from .loop import AgentContext, compact_now, session_start
 from .permissions import normalize_mode, parse_rule
-from .render import Renderer
+from .render import (Renderer, bar_style, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section,
+                     usage_bar)
 from .session import Session, sessions_dir
 
 
@@ -108,11 +111,11 @@ def help_text() -> str:
 
 
 def _k(n: int) -> str:
-    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+    return fmt_k(n)
 
 
 def _pct(a: int, b: int) -> str:
-    return f"{(a * 100 // b)}%" if b else "-"
+    return fmt_pct(a, b)
 
 
 def _bar(a: int, b: int, width: int = 20) -> str:
@@ -139,25 +142,53 @@ def cmd_usage(app: App, args: str) -> Result:
     window = getattr(app.cfg, "context_tokens", 0) or 0
     cur = context_estimate(ctx, session)
     comp = ctx.compaction
-    c.print(f"[bold]上下文[/bold] {_k(cur)} / {_k(window)} tokens（{_pct(cur, window)}） {_bar(cur, window)}")
-    c.print(Text(f"  壓縮門檻：清除舊工具輸出 ≥ {_k(comp.clear_at)}，摘要對話 ≥ {_k(comp.summarize_at)}"
-                 f"；已壓縮 {ctx.usage.compactions} 次", style="dim"))
-    if ctx.usage.last_prompt_tokens:
-        c.print(Text(f"  上次伺服器回報 prompt_tokens：{ctx.usage.last_prompt_tokens}", style="dim"))
     t = ctx.usage.totals()
-    c.print(f"[bold]本會話[/bold] {t['requests']} 次請求 · {t['turns']} 輪 · {t['calls']} 次模型呼叫 · "
-            f"{t['tool_calls']} 次工具")
-    c.print(f"  輸入 {_k(t['prompt_tokens'])} + 輸出 {_k(t['completion_tokens'])} = "
-            f"[bold]{_k(t['total_tokens'])}[/] tokens")
+
+    # 上下文區塊：數字 + 依佔比變色的條
+    head = Text()
+    head.append(f"{fmt_k(cur)} / {fmt_k(window)} tokens", style="bold")
+    head.append(f"  {fmt_pct(cur, window)}", style=bar_style(cur / window) if window else "dim")
+    head.append("  ")
+    head.append_text(usage_bar(c, cur, window, width=min(30, max(12, c.width - 46))))
+    rows = [
+        ("壓縮門檻", f"清除舊工具輸出 ≥ {fmt_k(comp.clear_at)}，摘要對話 ≥ {fmt_k(comp.summarize_at)}"),
+        ("已壓縮", f"{ctx.usage.compactions} 次"),
+    ]
+    if ctx.usage.last_prompt_tokens:
+        rows.append(("上次回報", f"伺服器 prompt_tokens = {fmt_n(ctx.usage.last_prompt_tokens)}（上下文估計以它為錨）"))
+    ctx_panel = section(c, "上下文", Group(head, kv_table(rows)),
+                        subtitle=f"{fmt_k(window)} = AGENT_CONTEXT_TOKENS")
+
+    # 本會話總量
+    body = Text()
+    body.append(f"{t['requests']} 次請求 · {t['turns']} 輪 · {t['calls']} 次模型呼叫 · {t['tool_calls']} 次工具\n",
+                style="bold")
+    body.append(f"輸入 {fmt_k(t['prompt_tokens'])} + 輸出 {fmt_k(t['completion_tokens'])} = ")
+    body.append(f"{fmt_k(t['total_tokens'])} tokens", style="bold")
+    if t["turns"]:
+        body.append(f"   平均每輪 {fmt_k(t['prompt_tokens'] // t['turns'])} in", style="dim")
     last = ctx.usage.last_request
     if last:
-        c.print(Text(f"  最近一次請求：{_k(last['prompt_tokens'])} in / {_k(last['completion_tokens'])} out · "
-                     f"{last['turns']} 輪 · {last['stop_reason']}", style="dim"))
+        dur = fmt_s(last.get("duration_s"))
+        body.append(f"\n最近一次：{fmt_k(last['prompt_tokens'])} in / {fmt_k(last['completion_tokens'])} out · "
+                    f"{last['turns']} 輪 · {last['stop_reason']}" + (f" · {dur}" if dur else ""))
+    body_panel = section(c, f"本會話（{ctx.agent_name} 與其他 agent 合計）", body)
+
+    out = [ctx_panel, body_panel]
     if len(ctx.usage.by_agent) > 1:
-        c.print("[bold]依 agent[/bold]")
+        rows = []
         for name, u in sorted(ctx.usage.by_agent.items()):
-            c.print(f"  {name:<14} {_k(u.prompt_tokens)} in / {_k(u.completion_tokens)} out · "
-                    f"{u.calls} 次呼叫 · {u.turns} 輪", soft_wrap=True)
+            rows.append([name, fmt_k(u.prompt_tokens), fmt_k(u.completion_tokens),
+                         fmt_k(u.prompt_tokens + u.completion_tokens), str(u.calls), str(u.turns),
+                         str(u.tool_calls)])
+        rows.append([Text("合計", style="bold"), Text(fmt_k(t["prompt_tokens"]), style="bold"),
+                     Text(fmt_k(t["completion_tokens"]), style="bold"),
+                     Text(fmt_k(t["total_tokens"]), style="bold"), Text(str(t["calls"]), style="bold"),
+                     Text(str(t["turns"]), style="bold"), Text(str(t["tool_calls"]), style="bold")])
+        table = data_table(["agent", "輸入", "輸出", "合計", "呼叫", "輪", "工具"], rows)
+        out.append(section(c, "依 agent", table))
+    for r in out:
+        c.print(r)
     return Result()
 
 
@@ -357,18 +388,104 @@ def cmd_language(app: App, args: str) -> Result:
     return Result()
 
 
+def _msg_tokens(m: dict) -> int:
+    """單則訊息的 token 估計（與 compact.estimate_tokens 同一算法）。"""
+    return estimate_text(json.dumps(m, ensure_ascii=False)) + 4
+
+
+def _short(path, workdir) -> str:
+    """長路徑縮短：工作目錄下的檔顯示相對路徑；家目錄下的顯示 ~\\...；其他只留最後兩層。
+    （表格是 no_wrap，路徑太長會把整個框撐爆）"""
+    s = str(path)
+    try:
+        return str(Path(s).relative_to(workdir))
+    except (ValueError, TypeError):
+        pass
+    home = str(Path.home())
+    if s.startswith(home):
+        return "~" + s[len(home):]
+    parts = Path(s).parts
+    return "\\".join(parts[-2:]) if len(parts) > 2 else s
+
+
 def cmd_context(app: App, args: str) -> Result:
-    c, p = app.console, app.ctx.project
-    c.print("專案說明檔（優先度由低到高）：" + ("" if p.instructions else "無"))
-    for f in p.instructions:
-        c.print(f"  {f.path}  ({len(f.text)} 字)", soft_wrap=True)
-    c.print("Skill：" + ("" if p.skills else "無"))
-    for sk in p.skills.values():
-        c.print(f"  {sk.name} — {sk.description}", soft_wrap=True)
+    """現在送給模型的上下文由哪些區塊組成、各佔多少 token。"""
+    ctx, session, c = app.ctx, app.session, app.console
+    window = getattr(app.cfg, "context_tokens", 0) or 0
+
+    # 1) 系統提示（拆區塊）+ 2) 工具 schema + 3) 對話訊息
+    blocks: list[tuple[str, int, bool]] = []
+    sub: list[list] = []
+
+    def add(name: str, n: int, *, bold: bool = False) -> None:
+        blocks.append((name, n, bold))
+
+    # 1) 系統提示（拆區塊）
+    for name, text in ctx.system_prompt_blocks():
+        add(name, estimate_text(text))
+    # 2) 工具 schema
+    schemas = ctx.tools.schemas()
+    add(f"工具 schema（{len(schemas)} 個）", estimate_tokens(schemas))
+    # 3) 對話訊息
+    msgs = session.messages
+    by_role: dict[str, int] = {}
+    msg_total = 0
+    for m in msgs:
+        n = _msg_tokens(m)
+        msg_total += n
+        by_role[m.get("role", "?")] = by_role.get(m.get("role", "?"), 0) + n
+    add(f"對話訊息（{len(msgs)} 則）", msg_total, bold=True)
+    for role in ("user", "assistant", "tool", "system"):
+        if by_role.get(role):
+            count = sum(1 for m in msgs if m.get("role") == role)
+            sub.append([f"{role} × {count}", fmt_n(by_role[role])])
+
+    total = sum(n for _, n, _ in blocks)
+    rows = []
+    for name, n, bold in blocks:
+        style = "bold" if bold else ""
+        rows.append([Text(name, style=style) if style else Text(name),
+                     Text(fmt_n(n), style=style) if style else Text(fmt_n(n)),
+                     Text(fmt_pct(n, total), style="dim")])
+    table = data_table(["上下文區塊", "tokens", "佔比"], rows)
+    parts = [section(c, "送給模型的上下文", table,
+                     subtitle=f"合計約 {fmt_k(total)} tokens"
+                              + (f"（{fmt_pct(total, window)} of {fmt_k(window)}）" if window else ""))]
+    if sub:
+        parts.append(section(c, "對話訊息依角色", data_table(["角色", "tokens"], sub)))
+
+    # 不在上下文的东西：思考只存檔不送模型
+    think_chars = sum(len(m.get("_thinking") or "") for m in msgs)
+    notes = []
+    if think_chars:
+        notes.append(f"思考內容 {fmt_n(think_chars)} 字只存進對話存檔，不會送回模型")
+    if ctx.usage.compactions:
+        notes.append(f"已壓縮 {ctx.usage.compactions} 次（/compact 手動壓縮）")
+    if notes:
+        parts.append(section(c, "不在上下文裡", kv_table([("·", n) for n in notes])))
+
+    # 來源明細
+    p = ctx.project
+    detail: list[list] = []
+    for path, text in p.instruction_sizes():
+        detail.append([_short(path, ctx.workdir), fmt_n(estimate_text(text))])
+    if detail:
+        parts.append(section(c, f"專案說明檔（{len(p.instructions)} 個，依優先度由低到高）",
+                             data_table(["檔案", "tokens"], detail)))
+    skill_rows = [[sk.name, sk.description] for sk in p.skills.values()]
+    if skill_rows:
+        parts.append(section(c, f"Skill（{len(skill_rows)} 個，只送名稱與說明）",
+                             data_table(["名稱", "說明"], skill_rows, align="left")))
+    mem_rows = []
     for scope, d in p.memory_dirs.items():
         n = len([x for x in d.glob("*.md") if x.name != "MEMORY.md"]) if d.is_dir() else 0
-        c.print(f"記憶（{scope}）：{n} 個主題  {d}", soft_wrap=True)
-    c.print(f"hook：{app.ctx.hooks.count()} 個（/hooks 查看）")
+        mem_rows.append([scope, f"{n} 個主題", _short(d, ctx.workdir)])
+    if mem_rows:
+        parts.append(section(c, "記憶", data_table(["scope", "主題數", "資料夾"], mem_rows, align="left")))
+    parts.append(section(c, "Hook", kv_table([("已載入", f"{ctx.hooks.count()} 個（/hooks 查看）")])))
+
+    for r in parts:
+        c.print(r)
     return Result()
 
 

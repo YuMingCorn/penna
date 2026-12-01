@@ -24,6 +24,7 @@ class AgentUsage:
 class UsageLedger:
     by_agent: dict[str, AgentUsage] = field(default_factory=dict)
     last_request: dict = field(default_factory=dict)   # 最近一次 Done 的 usage 與 stop_reason
+    last_turn: dict = field(default_factory=dict)      # 最近一輪的 usage 與耗時（給渲染用）
     last_prompt_tokens: int = 0                        # 最近一次伺服器回報的 prompt_tokens
     compactions: int = 0
 
@@ -44,7 +45,21 @@ class UsageLedger:
     def tools(self, agent: str, n: int) -> None:
         self.agent(agent).tool_calls += n
 
-    def request(self, agent: str, usage: dict, turns: int, stop_reason: str) -> None:
+    def turn(self, agent: str, usage: dict, *, turns: int, tool_calls: int, duration_s: float,
+             stop_reason: str) -> None:
+        """一輪結束時記錄該輪的 token 與耗時（usage 是該輪的增量，不是累計）。"""
+        self.last_turn = {
+            "agent": agent,
+            "turn": turns - 1,
+            "prompt_tokens": usage.get("prompt_tokens", 0),
+            "completion_tokens": usage.get("completion_tokens", 0),
+            "tool_calls": tool_calls,
+            "duration_s": duration_s,
+            "stop_reason": stop_reason,
+        }
+
+    def request(self, agent: str, usage: dict, turns: int, stop_reason: str, *,
+                duration_s: float = 0.0) -> None:
         u = self.agent(agent)
         u.requests += 1
         u.turns += turns
@@ -55,6 +70,7 @@ class UsageLedger:
             "last_prompt_tokens": usage.get("last_prompt_tokens", 0),
             "turns": turns,
             "stop_reason": stop_reason,
+            "duration_s": duration_s,
         }
 
     def compaction(self) -> None:
@@ -64,6 +80,7 @@ class UsageLedger:
         """換了一段新對話（/new、/clear）時清掉累計。"""
         self.by_agent.clear()
         self.last_request = {}
+        self.last_turn = {}
         self.last_prompt_tokens = 0
         self.compactions = 0
 

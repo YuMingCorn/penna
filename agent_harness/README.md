@@ -9,8 +9,10 @@
 | 文件 | 內容 |
 |---|---|
 | [docs/status.md](../docs/status.md) | **目前實作的確切行為**、已做／未做、與設計的差異、已知限制 |
+| [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) | 分層、模組依賴圖、一次 `query()` 的時序、工具階段、事件契約、模組責任表 |
 | [docs/design.md](../docs/design.md) | 設計與里程碑 |
 | [docs/statechart.md](../docs/statechart.md) | 迴圈、權限、壓縮、任務的狀態圖 |
+| [docs/README.md](../docs/README.md) | 文件索引與維護規則（改了程式要更新哪份文件） |
 | [CONTEXT.md](../CONTEXT.md) | 專案詞彙 |
 | [demos/](demos/) | 每個階段的實機示範步驟與預期結果 |
 
@@ -286,7 +288,7 @@ thinking.py base.py  settings.py
 ## 開發
 
 ```bash
-cd /mnt/project-files                    # agent_harness 的上一層
+# 在 agent_harness 的上一層目錄
 python -m pip install -r agent_harness/requirements.txt
 python -m pytest agent_harness/tests -q  # 全部使用假模型與假 SSE 伺服器，不需真的模型
 ```
