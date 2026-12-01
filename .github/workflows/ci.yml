@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-and-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Sync workspace dependencies
+        run: uv sync --python ${{ matrix.python-version }} --package giga --extra test
+
+      - name: Run test suite
+        run: uv run --python ${{ matrix.python-version }} pytest agent_harness/tests -q
+
+      - name: Build giga wheel
+        run: uv build --package giga --out-dir dist
+
+      - name: Smoke-test built wheel in clean venv
+        shell: bash
+        run: |
+          uv venv smoke-venv --python ${{ matrix.python-version }}
+          uv pip install --python smoke-venv dist/giga-*.whl
+          if [ -d "smoke-venv/Scripts" ]; then
+            BIN_DIR="smoke-venv/Scripts"
+          else
+            BIN_DIR="smoke-venv/bin"
+          fi
+          "$BIN_DIR/giga" --version
+          "$BIN_DIR/giga-harness" --version
+          "$BIN_DIR/giga" --help > /dev/null
+          GIGA_HOME="$(mktemp -d)"
+          export GIGA_HOME
+          "$BIN_DIR/giga" --init
+          test -f "$GIGA_HOME/.env"
+          "$BIN_DIR/giga" --init
+          test -f "$GIGA_HOME/.env"
