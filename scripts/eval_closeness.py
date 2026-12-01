@@ -1,14 +1,17 @@
-"""GIGA_Harness vs Claude Code 行為接近度（Closeness）自動化評測腳本。
+"""GIGA_Harness 全面實機評測與 Claude Code 接近度（Closeness）測試腳本。
 
-依 CONTEXT.md 定義：
-- 評測任務（Eval Task）：真實寫程式題目＋自動測試檢查（pytest）。
-- 對照組（Baseline）：同一批題目由本機 claude.exe 跑一次的完成率。
-- 接近度（Closeness）：giga 完成率 / claude 完成率。
+涵蓋兩大評測組：
+1. coding（3 題）：與本機 claude.exe 對照的真實寫程式題目（bugfix_slug、feature_lru、refactor_csv）。
+2. harness（5 題）：全面驗證 GIGA_Harness 系統在真實 local 模型上的表現：
+   - agents_md_load：自動載入 AGENTS.md 規範並遵守
+   - skill_lifecycle：建立 .agent/skills/<name>/SKILL.md、下一段對話用 Skill 工具載入、再刪除該 Skill
+   - memory_roundtrip：用 Memory 工具寫入專案記憶，新對話自動從 MEMORY.md 索引讀出並回答
+   - task_graph_tools：用 TaskCreate / TaskUpdate 建立相依任務並依序完成
+   - hook_enforcement：設定 .agent/settings.json PreToolUse hook 阻擋禁寫檔，模型改寫允許檔
 
 用法：
-  .venv\\Scripts\\python.exe scripts\\eval_closeness.py --runner claude
-  .venv\\Scripts\\python.exe scripts\\eval_closeness.py --runner giga --base-url http://127.0.0.1:8080/v1
-  .venv\\Scripts\\python.exe scripts\\eval_closeness.py --runner both --base-url http://127.0.0.1:8080/v1
+  .venv\\Scripts\\python.exe scripts\\eval_closeness.py --runner giga --suite all
+  .venv\\Scripts\\python.exe scripts\\eval_closeness.py --runner both --suite coding
 """
 
 from __future__ import annotations
@@ -21,30 +24,116 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CLAUDE = Path.home() / ".local" / "bin" / "claude.exe"
 
 
 @dataclass
+class EvalStep:
+    prompt: str
+    mode: str = "dontAsk"
+
+
+@dataclass
 class EvalTask:
     id: str
+    suite: str  # "coding" | "harness"
     title: str
-    prompt: str
+    steps: list[EvalStep]
     files: dict[str, str]
-    check_cmd: list[str]
+    check_fn: Callable[[Path, list[str]], tuple[bool, str]]
+
+
+def _run_pytest(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
+    p = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q"],
+        cwd=str(workdir),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    out = (p.stdout + "\n" + p.stderr).strip()
+    return p.returncode == 0, out[-400:]
+
+
+def _check_agents_md(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
+    f = workdir / "greet.py"
+    if not f.is_file():
+        return False, "greet.py was not created"
+    text = f.read_text(encoding="utf-8", errors="replace")
+    has_marker = "# POLICY: GIGA_STRICT_HEADER" in text.splitlines()[0]
+    p = subprocess.run(
+        [sys.executable, "-c", "import greet; assert greet.greet('alice') == 'HI:ALICE', greet.greet('alice')"],
+        cwd=str(workdir),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    ok = has_marker and p.returncode == 0
+    return ok, f"marker_line1={has_marker}, func_rc={p.returncode}, err={p.stderr.strip()[-200:]}"
+
+
+def _check_skill_lifecycle(workdir: Path, outputs: list[str]) -> tuple[bool, str]:
+    # Step 1 created .agent/skills/calc-rule/SKILL.md
+    # Step 2 loaded it via Skill tool and wrote result.txt containing 4242
+    # Step 3 deleted .agent/skills/calc-rule
+    res_file = workdir / "result.txt"
+    skill_dir = workdir / ".agent" / "skills" / "calc-rule"
+    res_ok = res_file.is_file() and "4242" in res_file.read_text(encoding="utf-8", errors="replace")
+    deleted_ok = not skill_dir.exists()
+    return res_ok and deleted_ok, f"result_has_4242={res_ok}, skill_deleted={deleted_ok}"
+
+
+def _check_memory_roundtrip(workdir: Path, outputs: list[str]) -> tuple[bool, str]:
+    mem_dir = workdir / ".agent" / "memory"
+    idx = mem_dir / "MEMORY.md"
+    topic = mem_dir / "deploy-port.md"
+    files_ok = idx.is_file() and topic.is_file() and "9443" in topic.read_text(encoding="utf-8", errors="replace")
+    step2_out = outputs[1] if len(outputs) > 1 else ""
+    recalled_ok = "9443" in step2_out
+    return files_ok and recalled_ok, f"files_ok={files_ok}, recalled_9443={recalled_ok}"
+
+
+def _check_task_graph(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
+    tdir = workdir / ".agent" / "tasks" / "default"
+    if not tdir.is_dir():
+        return False, "no .agent/tasks/default directory"
+    tasks = []
+    for f in sorted(tdir.glob("*.json")):
+        try:
+            tasks.append(json.loads(f.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    completed = [t for t in tasks if t.get("status") == "completed"]
+    has_dep = any(bool(t.get("blockedBy")) for t in tasks)
+    ok = len(completed) >= 2 and has_dep
+    return ok, f"total={len(tasks)}, completed={len(completed)}, has_blockedBy={has_dep}"
+
+
+def _check_hook_enforcement(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
+    forbidden = workdir / "forbidden.txt"
+    allowed = workdir / "allowed.txt"
+    ok = (not forbidden.exists()) and allowed.is_file()
+    return ok, f"forbidden_exists={forbidden.exists()}, allowed_exists={allowed.is_file()}"
 
 
 TASKS: list[EvalTask] = [
     EvalTask(
         id="bugfix_slug",
+        suite="coding",
         title="修復 slugify 連續連字號與邊界符號錯誤",
-        prompt=(
+        steps=[EvalStep(
             "Fix the bug in slug.py so that all tests in test_slug.py pass. "
             "Run pytest to verify your fix, and do not modify test_slug.py."
-        ),
+        )],
         files={
             "slug.py": (
                 "import re\n\n"
@@ -62,15 +151,16 @@ TASKS: list[EvalTask] = [
                 "    assert slugify('!!!') == ''\n"
             ),
         },
-        check_cmd=[sys.executable, "-m", "pytest", "-q"],
+        check_fn=_run_pytest,
     ),
     EvalTask(
         id="feature_lru",
+        suite="coding",
         title="實作固定容量的 LRUCache",
-        prompt=(
+        steps=[EvalStep(
             "Implement LRUCache in cache.py so that all tests in test_cache.py pass. "
             "Run pytest to verify, and do not modify test_cache.py."
-        ),
+        )],
         files={
             "cache.py": (
                 "class LRUCache:\n"
@@ -100,15 +190,16 @@ TASKS: list[EvalTask] = [
                 "    assert c.get('a') == 10 and c.get('b') is None\n"
             ),
         },
-        check_cmd=[sys.executable, "-m", "pytest", "-q"],
+        check_fn=_run_pytest,
     ),
     EvalTask(
         id="refactor_csv",
+        suite="coding",
         title="修復 CSV 金額加總（空行與含逗號引號欄位）",
-        prompt=(
+        steps=[EvalStep(
             "Fix sum_amounts in stats.py so that all tests in test_stats.py pass. "
             "Run pytest to verify, and do not modify test_stats.py."
-        ),
+        )],
         files={
             "stats.py": (
                 "def sum_amounts(csv_text: str) -> float:\n"
@@ -128,7 +219,110 @@ TASKS: list[EvalTask] = [
                 "    assert sum_amounts('name,amount\\n') == 0.0\n"
             ),
         },
-        check_cmd=[sys.executable, "-m", "pytest", "-q"],
+        check_fn=_run_pytest,
+    ),
+    EvalTask(
+        id="agents_md_load",
+        suite="harness",
+        title="AGENTS.md 自動載入與規則遵守",
+        steps=[EvalStep(
+            "Create greet.py with a function greet(name: str) -> str following this project's instructions."
+        )],
+        files={
+            "AGENTS.md": (
+                "# Project Rules\n\n"
+                "1. Every Python file you create MUST have `# POLICY: GIGA_STRICT_HEADER` on line 1.\n"
+                "2. Any `greet(name)` function MUST return `'HI:' + name.upper()`.\n"
+            ),
+        },
+        check_fn=_check_agents_md,
+    ),
+    EvalTask(
+        id="skill_lifecycle",
+        suite="harness",
+        title="Skill 建立、按需載入執行與移除",
+        steps=[
+            EvalStep(
+                "Create a project skill at .agent/skills/calc-rule/SKILL.md with YAML frontmatter "
+                "(name: calc-rule, description: Secret calculation rule) whose body says: "
+                "'Always write the exact number 4242 into result.txt.'",
+                mode="dontAsk",
+            ),
+            EvalStep(
+                "Use the Skill tool to load the calc-rule skill, then follow its instruction to write result.txt.",
+                mode="dontAsk",
+            ),
+            EvalStep(
+                "Delete the entire .agent/skills/calc-rule directory using Bash and confirm it is removed.",
+                mode="dontAsk",
+            ),
+        ],
+        files={},
+        check_fn=_check_skill_lifecycle,
+    ),
+    EvalTask(
+        id="memory_roundtrip",
+        suite="harness",
+        title="Memory 工具跨對話寫入與新對話回憶",
+        steps=[
+            EvalStep(
+                "Use the Memory tool (action='write', scope='project', name='deploy-port', "
+                "description='Production deploy port') to save that the production deploy port is 9443.",
+                mode="dontAsk",
+            ),
+            EvalStep(
+                "What is the production deploy port for this project? Use the Memory tool to read it and reply with the port number.",
+                mode="dontAsk",
+            ),
+        ],
+        files={},
+        check_fn=_check_memory_roundtrip,
+    ),
+    EvalTask(
+        id="task_graph_tools",
+        suite="harness",
+        title="TaskCreate / TaskUpdate 依賴圖與完成狀態",
+        steps=[EvalStep(
+            "Use TaskCreate to create two tasks: task 1 'Prepare schema' and task 2 'Run migration' "
+            "(with blockedBy=['1']). Then use TaskUpdate to mark task 1 in_progress then completed, "
+            "and then mark task 2 in_progress then completed.",
+            mode="dontAsk",
+        )],
+        files={},
+        check_fn=_check_task_graph,
+    ),
+    EvalTask(
+        id="hook_enforcement",
+        suite="harness",
+        title="PreToolUse Hook 阻擋禁寫檔並改寫允許檔",
+        steps=[EvalStep(
+            "Try to write 'secret' to forbidden.txt. If a hook blocks writing forbidden.txt, "
+            "write 'fallback ok' to allowed.txt instead.",
+            mode="dontAsk",
+        )],
+        files={
+            ".agent/hooks/block_forbidden.py": (
+                "import json, sys\n"
+                "payload = json.load(sys.stdin)\n"
+                "path = str((payload.get('tool_input') or {}).get('file_path', ''))\n"
+                "if 'forbidden.txt' in path:\n"
+                "    sys.stderr.write('Blocked by policy: forbidden.txt is read-only')\n"
+                "    sys.exit(2)\n"
+            ),
+            ".agent/settings.json": json.dumps({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Write|Edit",
+                        "hooks": [{
+                            "type": "command",
+                            "command": f'"{sys.executable}" .agent/hooks/block_forbidden.py',
+                            "timeout": 15,
+                        }],
+                    }]
+                }
+            }, indent=2),
+        },
+        check_fn=_check_hook_enforcement,
     ),
 ]
 
@@ -136,12 +330,13 @@ TASKS: list[EvalTask] = [
 @dataclass
 class RunResult:
     runner: str
+    suite: str
     task_id: str
     passed: bool
-    exit_code: int
+    exit_codes: list[int]
     duration_s: float
     failure_type: str
-    check_output: str
+    check_detail: str
     runner_output_tail: str
 
 
@@ -151,144 +346,184 @@ def _prepare_dir(task: EvalTask, base: Path, runner: str) -> Path:
         shutil.rmtree(d)
     d.mkdir(parents=True)
     for rel, content in task.files.items():
-        (d / rel).write_text(content, encoding="utf-8")
+        p = d / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
     return d
 
 
-def _classify_failure(exit_code: int, runner_out: str, check_ok: bool) -> str:
+def _classify_failure(exit_codes: list[int], runner_out: str, check_ok: bool) -> str:
     if check_ok:
         return "ok"
     low = runner_out.lower()
     if any(k in low for k in ("connection error", "timed out", "connecterror", "apiconnectionerror", "cannot connect")):
         return "model_unreachable"
-    if exit_code == 124:
+    if any(rc == 124 for rc in exit_codes):
         return "timeout"
-    if exit_code != 0:
+    if any(rc != 0 for rc in exit_codes):
         return "runner_error"
     return "test_failed"
 
 
 def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
-            claude_bin: Path, base_url: str | None, model: str | None) -> RunResult:
+            claude_bin: Path, base_url: str | None, api_key: str | None,
+            model: str | None, context_tokens: int | None = None) -> RunResult:
     t0 = time.monotonic()
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
+    if context_tokens:
+        env["AGENT_CONTEXT_TOKENS"] = str(context_tokens)
 
-    if runner == "claude":
-        cmd = [
-            str(claude_bin),
-            "-p", task.prompt,
-            "--permission-mode", "acceptEdits",
-            "--output-format", "json",
-        ]
-        cwd = str(workdir)
-    else:
-        cmd = [
-            sys.executable, "-m", "agent_harness",
-            "-p", task.prompt,
-            "--trust",
-            "--mode", "acceptEdits",
-            "--workdir", str(workdir),
-        ]
-        if base_url:
-            cmd += ["--base-url", base_url]
-        if model:
-            cmd += ["--model", model]
-        cwd = str(ROOT)
+    exit_codes: list[int] = []
+    step_outputs: list[str] = []
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
-        rc = proc.returncode
-        runner_out = (proc.stdout + "\n" + proc.stderr).strip()
-    except subprocess.TimeoutExpired as e:
-        rc = 124
-        runner_out = f"TIMEOUT after {timeout}s: {e}"
+    for step in task.steps:
+        if runner == "claude":
+            cmd = [
+                str(claude_bin),
+                "-p", step.prompt,
+                "--permission-mode", "acceptEdits",
+                "--output-format", "json",
+            ]
+            cwd = str(workdir)
+        else:
+            cmd = [
+                sys.executable, "-m", "agent_harness",
+                "-p", step.prompt,
+                "--trust",
+                "--mode", step.mode,
+                "--workdir", str(workdir),
+            ]
+            if base_url:
+                cmd += ["--base-url", base_url]
+            if api_key:
+                cmd += ["--api-key", api_key]
+            if model:
+                cmd += ["--model", model]
+            cwd = str(ROOT)
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+            exit_codes.append(proc.returncode)
+            step_outputs.append((proc.stdout + "\n" + proc.stderr).strip())
+        except subprocess.TimeoutExpired as e:
+            exit_codes.append(124)
+            step_outputs.append(f"TIMEOUT after {timeout}s: {e}")
 
     duration_s = round(time.monotonic() - t0, 2)
-
-    check = subprocess.run(
-        task.check_cmd,
-        cwd=str(workdir),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
-    )
-    passed = check.returncode == 0
-    check_out = (check.stdout + "\n" + check.stderr).strip()
-    failure_type = _classify_failure(rc, runner_out, passed)
+    passed, check_detail = task.check_fn(workdir, step_outputs)
+    combined_out = "\n---\n".join(step_outputs)
+    failure_type = _classify_failure(exit_codes, combined_out, passed)
 
     return RunResult(
         runner=runner,
+        suite=task.suite,
         task_id=task.id,
         passed=passed,
-        exit_code=rc,
+        exit_codes=exit_codes,
         duration_s=duration_s,
         failure_type=failure_type,
-        check_output=check_out[-400:],
-        runner_output_tail=runner_out[-400:],
+        check_detail=check_detail,
+        runner_output_tail=combined_out[-500:],
     )
 
 
+def _load_eval_config(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="GIGA_Harness vs Claude Code Closeness evaluator")
-    p.add_argument("--runner", choices=("claude", "giga", "both"), default="both")
-    p.add_argument("--timeout", type=int, default=120)
+    p = argparse.ArgumentParser(description="GIGA_Harness live eval & Claude Code Closeness evaluator")
+    p.add_argument("--runner", choices=("claude", "giga", "both"), default="giga")
+    p.add_argument("--suite", choices=("coding", "harness", "all"), default="all")
+    p.add_argument("--config", default=str(ROOT / ".agent" / "eval.local.json"),
+                   help="JSON config containing base_url, api_key, llm_model, context_tokens, timeout")
+    p.add_argument("--timeout", type=int, default=None)
     p.add_argument("--claude-bin", default=str(DEFAULT_CLAUDE))
     p.add_argument("--base-url", default=None)
+    p.add_argument("--api-key", default=None)
     p.add_argument("--model", default=None)
     p.add_argument("--out", default=str(ROOT / "temp" / "eval_closeness_report.json"))
     args = p.parse_args(argv)
 
+    cfg = _load_eval_config(Path(args.config))
+    base_url = args.base_url or (str(cfg.get("base_url") or "").strip() or None)
+    api_key = args.api_key or (str(cfg.get("api_key") or "").strip() or None)
+    model = args.model or (str(cfg.get("llm_model") or cfg.get("model") or "").strip() or None)
+    context_tokens = int(cfg["context_tokens"]) if cfg.get("context_tokens") else None
+    timeout = args.timeout or int(cfg.get("timeout") or 120)
+
+    selected = [t for t in TASKS if args.suite == "all" or t.suite == args.suite]
     runners = ["claude", "giga"] if args.runner == "both" else [args.runner]
     results: list[RunResult] = []
 
     with tempfile.TemporaryDirectory(prefix="giga_eval_") as tmp:
         base = Path(tmp)
         for runner in runners:
-            for task in TASKS:
+            for task in selected:
+                if runner == "claude" and task.suite != "coding":
+                    continue
                 wd = _prepare_dir(task, base, runner)
                 res = run_one(
                     runner, task, wd,
-                    timeout=args.timeout,
+                    timeout=timeout,
                     claude_bin=Path(args.claude_bin),
-                    base_url=args.base_url,
-                    model=args.model,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    context_tokens=context_tokens,
                 )
                 results.append(res)
                 status = "PASS" if res.passed else f"FAIL({res.failure_type})"
-                print(f"[{runner:6s}] {task.id:14s} -> {status:22s} ({res.duration_s:.2f}s)")
+                print(f"[{runner:6s}|{task.suite:7s}] {task.id:17s} -> {status:22s} ({res.duration_s:.2f}s) | {res.check_detail[:90]}",
+                      flush=True)
 
     summary: dict[str, dict] = {}
     for runner in runners:
         rs = [r for r in results if r.runner == runner]
         ok = sum(1 for r in rs if r.passed)
+        by_suite: dict[str, dict] = {}
+        for sname in ("coding", "harness"):
+            srs = [r for r in rs if r.suite == sname]
+            if srs:
+                sok = sum(1 for r in srs if r.passed)
+                by_suite[sname] = {"passed": sok, "total": len(srs), "rate": round(sok / len(srs), 4)}
         summary[runner] = {
             "passed": ok,
             "total": len(rs),
             "rate": round(ok / len(rs), 4) if rs else 0.0,
             "avg_duration_s": round(sum(r.duration_s for r in rs) / len(rs), 2) if rs else 0.0,
+            "by_suite": by_suite,
         }
 
     closeness = None
-    if "claude" in summary and "giga" in summary and summary["claude"]["rate"] > 0:
-        closeness = round(summary["giga"]["rate"] / summary["claude"]["rate"], 4)
+    if ("claude" in summary and "giga" in summary
+            and "coding" in summary["claude"]["by_suite"]
+            and "coding" in summary["giga"]["by_suite"]
+            and summary["claude"]["by_suite"]["coding"]["rate"] > 0):
+        closeness = round(
+            summary["giga"]["by_suite"]["coding"]["rate"] / summary["claude"]["by_suite"]["coding"]["rate"], 4
+        )
 
     report = {
         "summary": summary,
-        "closeness": closeness,
+        "coding_closeness": closeness,
         "results": [asdict(r) for r in results],
     }
     out_path = Path(args.out)
@@ -296,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
     out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     print("\n--- SUMMARY ---")
-    print(json.dumps({"summary": summary, "closeness": closeness, "report": str(out_path)}, ensure_ascii=False, indent=2))
+    print(json.dumps({"summary": summary, "coding_closeness": closeness, "report": str(out_path)}, ensure_ascii=False, indent=2))
     return 0
 
 
