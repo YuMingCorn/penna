@@ -246,7 +246,7 @@ async def test_mcp_manager_disabled_missing_reconnect_and_result_formats(tmp_pat
     statuses = await mgr.start_all(reg)
     by_name = {s.name: s for s in statuses}
     assert by_name["off"].error == "disabled"
-    assert by_name["nocmd"].error == "missing stdio command"
+    assert "missing stdio command" in by_name["nocmd"].error
 
     # reconnect unknown server returns error without crashing
     res = await mgr.reconnect(reg, name="does_not_exist")

@@ -91,7 +91,13 @@ def is_context_overflow(exc: BaseException) -> bool:
 async def summarize(model, system_prompt: str, messages: list[dict], extra_instructions: str = "",
                     on_usage: Callable[[int, int], None] | None = None) -> str:
     prompt = SUMMARY_PROMPT + (f"\n\nAdditional instructions:\n{extra_instructions}" if extra_instructions else "")
-    req = [{"role": "system", "content": system_prompt}, *messages, {"role": "user", "content": prompt}]
+    # 避免 messages 以 user 結尾時再補一則 user 訊息，造成嚴格 chat template（Llama/Mistral/Qwen）報錯
+    if messages and messages[-1].get("role") == "user":
+        merged = dict(messages[-1])
+        merged["content"] = f"{merged.get('content') or ''}\n\n{prompt}"
+        req = [{"role": "system", "content": system_prompt}, *messages[:-1], merged]
+    else:
+        req = [{"role": "system", "content": system_prompt}, *messages, {"role": "user", "content": prompt}]
     parts: list[str] = []
     async for e in model.stream(req, []):
         if isinstance(e, ev.TextDelta):

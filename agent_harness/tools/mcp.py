@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, truncate
@@ -27,12 +28,14 @@ class MCPError(RuntimeError):
 
 class MCPClient:
     def __init__(self, name: str, command: str, args: tuple[str, ...] | list[str] = (),
-                 env: dict[str, str] | None = None, timeout: float = 30.0):
+                 env: dict[str, str] | None = None, timeout: float = 30.0,
+                 cwd: str | Path | None = None):
         self.name = name
         self.command = command
         self.args = list(args)
         self.env = env
         self.timeout = timeout
+        self.cwd = str(cwd) if cwd is not None else None
         self.server_info: dict = {}
         self.capabilities: dict = {}
         self._proc: asyncio.subprocess.Process | None = None
@@ -52,6 +55,7 @@ class MCPClient:
             self.command, *self.args,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,  # 不讀 stderr 時用 PIPE 會塞滿而卡死
+            cwd=self.cwd,
             env=env, limit=_STREAM_LIMIT)
 
     async def initialize(self) -> dict:
@@ -173,6 +177,138 @@ async def mcp_tools_from_client(client: MCPClient) -> list[Tool]:
     return out
 
 
+class MCPHttpClient:
+    """MCP Streamable HTTP client（JSON-RPC 2.0 over HTTP POST，支援 JSON 與 SSE 回應）。"""
+
+    def __init__(self, name: str, url: str, headers: dict[str, str] | None = None, timeout: float = 30.0):
+        self.name = name
+        self.url = url.strip()
+        self.headers = dict(headers or {})
+        self.timeout = timeout
+        self.server_info: dict = {}
+        self.capabilities: dict = {}
+        self.session_id: str | None = None
+        self._next_id = 0
+        self._lock = asyncio.Lock()
+        self._client = None
+
+    @property
+    def running(self) -> bool:
+        return self._client is not None
+
+    async def start(self) -> None:
+        if self._client is not None:
+            return
+        import httpx
+        self._client = httpx.AsyncClient(timeout=self.timeout)
+
+    async def initialize(self) -> dict:
+        await self.start()
+        result = await self.request("initialize", {
+            "protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": CLIENT_INFO})
+        self.server_info = result.get("serverInfo") or {}
+        self.capabilities = result.get("capabilities") or {}
+        await self.notify("notifications/initialized")
+        return result
+
+    async def list_tools(self) -> list[dict]:
+        tools: list[dict] = []
+        cursor = None
+        while True:
+            result = await self.request("tools/list", {"cursor": cursor} if cursor else {})
+            tools.extend(result.get("tools") or [])
+            cursor = result.get("nextCursor")
+            if not cursor:
+                return tools
+
+    async def call_tool(self, name: str, arguments: dict | None = None) -> dict:
+        return await self.request("tools/call", {"name": name, "arguments": arguments or {}})
+
+    def _req_headers(self) -> dict[str, str]:
+        h = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            **self.headers,
+        }
+        if self.session_id:
+            h["Mcp-Session-Id"] = self.session_id
+        return h
+
+    def _parse_body(self, content_type: str, text: str, rid: int) -> dict:
+        if "text/event-stream" in content_type.lower():
+            # 依 SSE 規範合併同一事件的多行 data:，以空行切分事件
+            blocks = text.replace("\r\n", "\n").split("\n\n")
+            for block in blocks:
+                data_lines = [ln[5:].lstrip() for ln in block.splitlines() if ln.startswith("data:")]
+                if not data_lines:
+                    continue
+                raw = "\n".join(data_lines).strip()
+                if not raw:
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(msg, dict) or msg.get("id") != rid or "method" in msg:
+                    continue
+                if "error" in msg:
+                    err = msg["error"] or {}
+                    raise MCPError(f"MCP {self.name!r} error {err.get('code')}: {err.get('message')}")
+                return msg.get("result") or {}
+            raise MCPError(f"MCP {self.name!r}: no matching response in SSE stream")
+        try:
+            msg = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise MCPError(f"MCP {self.name!r}: invalid JSON response: {e}") from None
+        if not isinstance(msg, dict) or "method" in msg or (msg.get("id") is not None and msg.get("id") != rid):
+            raise MCPError(f"MCP {self.name!r}: unexpected JSON-RPC response for id {rid}")
+        if "error" in msg:
+            err = msg["error"] or {}
+            raise MCPError(f"MCP {self.name!r} error {err.get('code')}: {err.get('message')}")
+        return msg.get("result") or {}
+
+    async def notify(self, method: str, params: dict | None = None) -> None:
+        if self._client is None:
+            raise MCPError(f"MCP HTTP server {self.name!r} is not started")
+        msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        try:
+            await self._client.post(self.url, json=msg, headers=self._req_headers())
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def request(self, method: str, params: dict | None = None) -> dict:
+        if self._client is None:
+            raise MCPError(f"MCP HTTP server {self.name!r} is not started")
+        async with self._lock:
+            self._next_id += 1
+            rid = self._next_id
+            msg: dict[str, Any] = {"jsonrpc": "2.0", "id": rid, "method": method}
+            if params is not None:
+                msg["params"] = params
+            try:
+                r = await asyncio.wait_for(
+                    self._client.post(self.url, json=msg, headers=self._req_headers()),
+                    timeout=self.timeout,
+                )
+            except asyncio.TimeoutError:
+                raise MCPError(f"MCP {self.name!r}: {method} timed out after {self.timeout}s") from None
+            except Exception as e:  # noqa: BLE001
+                raise MCPError(f"MCP {self.name!r}: HTTP request failed: {e}") from None
+            if r.status_code >= 400:
+                raise MCPError(f"MCP {self.name!r}: HTTP {r.status_code}")
+            sid = r.headers.get("mcp-session-id")
+            if sid:
+                self.session_id = sid
+            return self._parse_body(r.headers.get("content-type", ""), r.text, rid)
+
+    async def close(self) -> None:
+        c, self._client = self._client, None
+        if c is not None:
+            await c.aclose()
+
+
 @dataclass(frozen=True)
 class MCPServerStatus:
     name: str
@@ -182,11 +318,12 @@ class MCPServerStatus:
 
 
 class MCPManager:
-    """管理多個設定好的 stdio MCP 伺服器生命週期與延遲工具註冊。"""
+    """管理多個設定好的 stdio 或 Streamable HTTP MCP 伺服器生命週期與延遲工具註冊。"""
 
-    def __init__(self, configs: dict[str, dict] | None = None) -> None:
+    def __init__(self, configs: dict[str, dict] | None = None, *, workdir: Path | None = None) -> None:
         self.configs: dict[str, dict] = dict(configs or {})
-        self.clients: dict[str, MCPClient] = {}
+        self.workdir = Path(workdir) if workdir is not None else None
+        self.clients: dict[str, MCPClient | MCPHttpClient] = {}
         self.statuses: dict[str, MCPServerStatus] = {}
 
     async def start_one(self, name: str, cfg: dict, registry: ToolRegistry) -> MCPServerStatus:
@@ -194,15 +331,22 @@ class MCPManager:
             st = MCPServerStatus(name=name, connected=False, error="disabled")
             self.statuses[name] = st
             return st
+        url = str(cfg.get("url") or "").strip()
         cmd = str(cfg.get("command") or "").strip()
-        if not cmd:
-            st = MCPServerStatus(name=name, connected=False, error="missing stdio command")
+        timeout = float(cfg.get("timeout") or 30.0)
+        if url:
+            raw_h = cfg.get("headers")
+            headers = {str(k): str(v) for k, v in raw_h.items()} if isinstance(raw_h, dict) else {}
+            client: MCPClient | MCPHttpClient = MCPHttpClient(name, url, headers=headers, timeout=timeout)
+        elif cmd:
+            args = [str(a) for a in (cfg.get("args") or [])]
+            env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()} or None
+            cwd = cfg.get("cwd") or self.workdir
+            client = MCPClient(name, cmd, args, env=env, timeout=timeout, cwd=cwd)
+        else:
+            st = MCPServerStatus(name=name, connected=False, error="missing stdio command or url")
             self.statuses[name] = st
             return st
-        args = [str(a) for a in (cfg.get("args") or [])]
-        env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()} or None
-        timeout = float(cfg.get("timeout") or 30.0)
-        client = MCPClient(name, cmd, args, env=env, timeout=timeout)
         try:
             await client.initialize()
             tools = await mcp_tools_from_client(client)

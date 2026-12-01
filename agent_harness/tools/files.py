@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import bisect
 import difflib
 import fnmatch
+import json
 import os
 import re
 import shutil
@@ -43,6 +45,35 @@ def _read(args: dict, ctx: ToolContext) -> str:
     return truncate(body)
 
 
+def _syntax_diagnostic(p: Path, text: str) -> str:
+    """編輯或寫入後立即做輕量語法檢查（<2ms、無外部相依），超大檔案（>100KB）略過以維持編輯延遲。"""
+    import warnings
+
+    if len(text) > 100_000:
+        return ""
+    clean = text.lstrip("\ufeff")
+    ext = p.suffix.lower()
+    if ext == ".py":
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                ast.parse(clean, filename=str(p))
+        except SyntaxError as e:
+            return f"[diagnostic] Python SyntaxError at line {e.lineno}: {e.msg}"
+        except (ValueError, RecursionError, MemoryError):
+            return ""
+    elif ext == ".json":
+        # 跳過常見允許註解的 JSONC 檔案（如 tsconfig*.json、.vscode/*.json）
+        low_name = p.name.lower()
+        if low_name.startswith("tsconfig") or ".vscode" in {part.lower() for part in p.parts}:
+            return ""
+        try:
+            json.loads(clean)
+        except json.JSONDecodeError as e:
+            return f"[diagnostic] JSONDecodeError at line {e.lineno}, col {e.colno}: {e.msg}"
+    return ""
+
+
 def _write(args: dict, ctx: ToolContext) -> str:
     p = resolve_path(ctx.workdir, args["file_path"])
     content = args.get("content", "")
@@ -52,7 +83,9 @@ def _write(args: dict, ctx: ToolContext) -> str:
     except Exception as e:  # noqa: BLE001
         return f"Error: {e}"
     _remember_mtime(ctx, p)
-    return f"Wrote {len(content)} chars to {args['file_path']}"
+    diag = _syntax_diagnostic(p, content)
+    out = f"Wrote {len(content)} chars to {args['file_path']}"
+    return f"{out}\n{diag}" if diag else out
 
 
 def _remember_mtime(ctx: ToolContext, p: Path) -> None:
@@ -309,7 +342,12 @@ def _edit(args: dict, ctx: ToolContext) -> str:
     if note:
         out += f"\n({note})"
     diff = _diff_snippet(text, result, Path(path_s).as_posix())
-    return out + ("\n" + diff if diff else "")
+    if diff:
+        out += "\n" + diff
+    diag = _syntax_diagnostic(p, result)
+    if diag:
+        out += "\n" + diag
+    return out
 
 
 def _glob(args: dict, ctx: ToolContext) -> str:

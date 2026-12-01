@@ -144,7 +144,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     ctx = AgentContext(workdir=cfg.workdir, model=lead_model, permissions=perms, max_turns=cfg.max_turns,
                        compaction=compaction, language=cfg.language,
                        checkpoints=CheckpointManager(cfg.workdir), model_pool=pool,
-                       mcp=MCPManager(settings.mcp_servers))
+                       mcp=MCPManager(settings.mcp_servers, workdir=cfg.workdir))
     ctx.use_project(ProjectContext.load(cfg.workdir, max_instruction_chars=cfg.instruction_max_chars,
                                         max_memory_index_lines=cfg.memory_index_max_lines))
     for err in ctx.project.errors:

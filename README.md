@@ -20,33 +20,26 @@ User -> cli.py / input_layer.py -> loop.query() -> model stream -> typed Event s
 
 ## 1. Repository layout
 
-```text
-agent_harness/              Installable Python package (25 core files, 5,999 lines)
-├── loop.py                 Agent loop: query() async generator and AgentContext
-├── events.py               28 typed event dataclasses shared across all layers
-├── cli.py                  CLI entry point, flags, and main interactive loop
-├── input_layer.py          Single-reader interactive input layer (TTY menus and non-TTY fallback)
-├── commands.py             26 slash commands, COMMANDS registry, and interactive pickers
-├── render.py banner.py     Rich event renderer, live status line, and blue G welcome banner
-├── model.py thinking.py    OpenAI-compatible streaming, reasoning_content, and <think> parsing
-├── permissions.py          Rule engine, six permission modes, hard deny list, read-only whitelist
-├── classifier.py           LLM permission classifier used by auto mode
-├── compact.py usage.py     Three-layer compaction and shared multi-agent token ledger
-├── context.py prompt.py    Project instructions, skills, memory index, and system prompt blocks
-├── hooks.py settings.py    Claude Code compatible hooks and layered settings.json loader
-├── tasks.py subagent.py    File-locked task graph and one-shot subagents
-├── team.py worktree.py     Long-lived teammates, mailboxes, protocol messages, and git worktrees
-├── session.py config.py    JSONL session persistence and layered .env configuration
-├── tools/                  10 modules implementing 21 tools and cross-platform shell detection
-├── tui/                    9 modules implementing the 4-layer terminal React renderer
-├── tests/                  346 collected tests using scripted fake models (no live LLM required)
-├── demos/                  10 step-by-step live model verification guides
-└── README.md               Full package user manual
+`agent_harness` is organized into 8 concept-aligned domain subpackages (45 modules, 12,819 lines) with AST-enforced layer boundaries (`agent_harness/tests/test_architecture_layers.py`):
 
-docs/                       Architecture, current status, statecharts, design, and ADRs
-.github/workflows/ci.yml    Ubuntu and Windows CI matrix (Python 3.11, 3.12, 3.13)
-pyproject.toml              Root uv workspace configuration
-CONTEXT.md                  Canonical project glossary
+```text
+agent_harness/              Installable Python package (giga v0.8.0)
+├── __init__.py __main__.py Public library API (query, AgentContext, Event) and CLI entry
+├── runtime/                Agent loop (loop.py), 28 typed events, hooks, shared usage ledger
+├── model/                  Multi-backend client (Strata/llama.cpp/Ollama/vLLM), ModelPool, thinking, classifier
+├── context/                Config, layered settings, KV-cache prompt, AGENTS/Skill/Memory, sliding compaction, sessions
+├── permission/             Six-mode rule engine, workspace trust gate, non-invasive git-tree checkpointing (/rewind)
+├── task/                   File-locked task graph, subagents, long-lived teammates, git worktree isolation
+├── tools/                  24+ tools, deferred ToolSearch, 3-pass fuzzy Edit + diagnostics, AST symbols, Playwright, MCP (stdio + HTTP/SSE)
+├── cli/                    CLI app, 31 slash commands (/model, /mcp, /diff, /plan, /build, /rewind), InputRouter, Rich renderer
+├── tui/                    4-layer terminal React renderer (--tui or AGENT_TUI=1)
+├── tests/                  536+ offline unit, property, cassette, and AST layer tests
+└── demos/                  Step-by-step live model verification guides
+
+docs/                       Architecture (with Mermaid diagrams), status, statecharts, ADRs
+scripts/eval_closeness.py   14-task multi-trial local-model parity benchmark (pass@1, pass^k, p50/p95)
+scripts/test_scorecard.py   Unified coverage, unit pass-rate, and live eval quality scorecard
+.github/workflows/ci.yml    Ubuntu and Windows CI matrix (Python 3.11, 3.12, 3.13) with branch coverage
 ```
 
 Regenerate the file and line counts with this command:

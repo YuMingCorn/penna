@@ -147,8 +147,10 @@ def _check_indent_edit(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
 def _check_mcp_stdio_call(workdir: Path, outputs: list[str]) -> tuple[bool, str]:
     out_file = workdir / "mcp_out.txt"
     text = out_file.read_text(encoding="utf-8", errors="replace") if out_file.is_file() else "\n".join(outputs)
-    ok = "ECHO_TOKEN_7788" in text
-    return ok, f"has_token={ok}"
+    tel = extract_process_telemetry(workdir)
+    called_mcp = any(t.startswith("mcp__") for t in tel.deferred_tools_called)
+    ok = ("ECHO_TOKEN_7788" in text) and called_mcp
+    return ok, f"has_token={'ECHO_TOKEN_7788' in text}, called_mcp={called_mcp}, tools={tel.deferred_tools_called}"
 
 
 def _check_rewind_ready(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
@@ -475,6 +477,25 @@ TASKS: list[EvalTask] = [
 
 
 @dataclass
+class ProcessTelemetry:
+    turns: int = 0
+    stop_reason: str = ""
+    tool_sequence: list[str] = field(default_factory=list)
+    tool_error_count: int = 0
+    arg_parse_errors: int = 0
+    recovered_from_error: bool = False
+    tool_search_used: bool = False
+    deferred_tools_called: list[str] = field(default_factory=list)
+    subagent_spawns: int = 0
+    subagent_failures: int = 0
+    diagnostic_hits: int = 0
+    hook_blocks: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    error_samples: list[str] = field(default_factory=list)
+
+
+@dataclass
 class RunResult:
     runner: str
     suite: str
@@ -485,6 +506,71 @@ class RunResult:
     failure_type: str
     check_detail: str
     runner_output_tail: str
+    telemetry: ProcessTelemetry = field(default_factory=ProcessTelemetry)
+
+
+def extract_process_telemetry(workdir: Path) -> ProcessTelemetry:
+    """從 .agent/sessions/*.jsonl 解析真實推論過程中的工具呼叫、錯誤恢復、子 agent 與 token 軌跡。"""
+    tel = ProcessTelemetry()
+    sdir = workdir / ".agent" / "sessions"
+    if not sdir.is_dir():
+        return tel
+    saw_error = False
+    deferred_set: set[str] = set()
+    for p in sorted(sdir.glob("*.jsonl")):
+        is_sub = "." in p.stem
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for raw in lines:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("kind") != "event":
+                continue
+            ev = rec.get("event") or {}
+            etype = ev.get("type")
+            if etype == "tool_call":
+                tname = str(ev.get("name") or "")
+                if not is_sub:
+                    tel.tool_sequence.append(tname)
+                if tname == "ToolSearch":
+                    tel.tool_search_used = True
+                if tname in ("SymbolOutline", "RepoMap") or tname.startswith("mcp__"):
+                    deferred_set.add(tname)
+            elif etype == "tool_result":
+                content = str(ev.get("content") or "")
+                if "[diagnostic]" in content:
+                    tel.diagnostic_hits += 1
+                if ev.get("is_error"):
+                    tel.tool_error_count += 1
+                    saw_error = True
+                    if "invalid arguments" in content.lower() or "valid json" in content.lower():
+                        tel.arg_parse_errors += 1
+                    if len(tel.error_samples) < 5:
+                        tel.error_samples.append(f"{ev.get('name')}: {content[:140]}")
+                elif saw_error:
+                    tel.recovered_from_error = True
+            elif etype == "subagent_spawned":
+                tel.subagent_spawns += 1
+            elif etype == "subagent_finished":
+                if ev.get("stop_reason") != "end_turn":
+                    tel.subagent_failures += 1
+            elif etype == "hook_ran" and ev.get("blocked"):
+                tel.hook_blocks += 1
+            elif etype == "done" and not is_sub:
+                tel.turns += int(ev.get("turns") or 0)
+                tel.stop_reason = str(ev.get("stop_reason") or tel.stop_reason)
+                usage = ev.get("usage") or {}
+                tel.prompt_tokens += int(usage.get("prompt_tokens") or 0)
+                tel.completion_tokens += int(usage.get("completion_tokens") or 0)
+    tel.deferred_tools_called = sorted(deferred_set)
+    return tel
 
 
 def _prepare_dir(task: EvalTask, base: Path, runner: str) -> Path:
@@ -588,7 +674,8 @@ def summarize_results(results: list[RunResult], runners: list[str], trials: int 
 
 def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
             claude_bin: Path, base_url: str | None, api_key: str | None,
-            model: str | None, context_tokens: int | None = None) -> RunResult:
+            model: str | None, context_tokens: int | None = None,
+            save_traces_dir: Path | None = None) -> RunResult:
     t0 = time.monotonic()
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
@@ -645,6 +732,14 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
     passed, check_detail = task.check_fn(workdir, step_outputs)
     combined_out = "\n---\n".join(step_outputs)
     failure_type = _classify_failure(exit_codes, combined_out, passed)
+    telemetry = extract_process_telemetry(workdir) if runner == "giga" else ProcessTelemetry()
+    if save_traces_dir is not None and runner == "giga":
+        sdir = workdir / ".agent" / "sessions"
+        if sdir.is_dir():
+            dst = save_traces_dir / task.id
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(sdir, dst)
 
     return RunResult(
         runner=runner,
@@ -656,6 +751,7 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
         failure_type=failure_type,
         check_detail=check_detail,
         runner_output_tail=combined_out[-500:],
+        telemetry=telemetry,
     )
 
 
@@ -682,9 +778,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model", default=None)
     p.add_argument("--trials", type=int, default=1, help="Number of trials per task for pass@1 / pass^k")
     p.add_argument("--enforce-gates", action="store_true", help="Exit 1 if suite pass@1 gates fail")
+    p.add_argument("--save-traces", default=str(ROOT / "temp" / "eval_traces"),
+                   help="Directory to copy session JSONL traces for post-run audit")
     p.add_argument("--out", default=str(ROOT / "temp" / "eval_closeness_report.json"))
     args = p.parse_args(argv)
     trials = max(1, int(args.trials))
+    save_traces_dir = Path(args.save_traces) if args.save_traces else None
 
     cfg = _load_eval_config(Path(args.config))
     base_url = args.base_url or (str(cfg.get("base_url") or "").strip() or None)
@@ -713,11 +812,17 @@ def main(argv: list[str] | None = None) -> int:
                         api_key=api_key,
                         model=model,
                         context_tokens=context_tokens,
+                        save_traces_dir=save_traces_dir,
                     )
                     results.append(res)
                     status = "PASS" if res.passed else f"FAIL({res.failure_type})"
                     tag = f"t{trial}/{trials} " if trials > 1 else ""
-                    print(f"[{runner:6s}|{task.suite:7s}] {tag}{task.id:17s} -> {status:22s} ({res.duration_s:.2f}s) | {res.check_detail[:90]}",
+                    tel_s = (
+                        f"turns={res.telemetry.turns} tools={len(res.telemetry.tool_sequence)} "
+                        f"errs={res.telemetry.tool_error_count} argErr={res.telemetry.arg_parse_errors}"
+                        if runner == "giga" else ""
+                    )
+                    print(f"[{runner:6s}|{task.suite:7s}] {tag}{task.id:23s} -> {status:20s} ({res.duration_s:5.1f}s) {tel_s} | {res.check_detail[:70]}",
                           flush=True)
 
     summary, closeness = summarize_results(results, runners, trials=trials)

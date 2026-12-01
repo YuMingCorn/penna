@@ -449,7 +449,7 @@ python -m pytest agent_harness/tests -q      # 346 collected: 345 passed, 1 skip
 | `test_tui_react.py` | `h()`、hooks、keyed 調和、向上標髒與子樹 blit 指紋快取 |
 | `test_tui_components.py` | `Box`、`Text`、`ScrollBox` 裁切與 `_evict`、`Spinner`、`Dialog`、`Spacer`、`GigaHeader` |
 
-目前基線（2026-12-01，commit `d6d8987`）：`388 passed, 1 skipped, 0 failed, 0 warnings`（內含 9 組 Hypothesis 屬性測試共 1,350+ 自動邊界案例、4 組 SSE Cassette 重播、真實子程序 MCP 測試、git-tree `/rewind` 測試與零 `.claude` 結構回歸測試）。實機 8 題全面評測（`scripts/eval_closeness.py`）為 `8 / 8`（100% PASS，coding Closeness = `1.00`）。根目錄 `uv build --package giga --out-dir dist` 與乾淨 Python 3.12 venv wheel smoke test 皆已實測通過。
+目前基線（2026-12-02，8 概念子套件架構）：`536 passed, 1 skipped, 0 failed`（耗時 `47.38s`，單元通過率 `100.0%`）；覆蓋率實測整體 `92.2%` 行 / `85.1%` 分支，9 個核心模組（`runtime/loop.py`、`model/client.py`、`model/pool.py`、`context/compact.py`、`permission/engine.py`、`model/classifier.py`、`tools/files.py`、`tools/mcp.py`、`permission/checkpoint.py`）`9/9` 全數達 `>= 95.0%` 行與 `>= 90.0%` 分支門檻；新增 `Edit`/`Write` 寫後語法診斷與 MCP Streamable HTTP/SSE 傳輸支援、`scripts/eval_closeness.py` 14 題多輪基準測試、`scripts/test_scorecard.py` 統一計分卡與 `test_architecture_layers.py` AST 層級邊界檢查。`uv build --package giga --out-dir dist` 與乾淨 Python 3.12 venv wheel smoke test 皆已實測通過。
 
 ## 4. 與設計文件的差異
 

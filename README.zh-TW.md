@@ -10,24 +10,20 @@ GIGA_Harness 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系
 - 版本：`0.8.0`（定義於 `agent_harness/__init__.py`）
 - 執行環境：Python 3.11 以上，核心執行期依賴僅 `openai`、`httpx`、`rich`、`python-dotenv`
 
-## 1. 六大核心領域架構
+## 1. 八大概念子套件架構
 
-完整架構圖與模組依賴見 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+完整架構圖（含八層相依圖、多節點分流圖與請求生命週期時序圖）見 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，層級邊界由 [test_architecture_layers.py](agent_harness/tests/test_architecture_layers.py) 自動強制檢查。
 
-| 領域 | 職責 | 主要模組 |
+| 子套件 | 檔案數 / 行數 | 職責與核心模組 |
 |---|---|---|
-| 1. UI | CLI 參數、互動輸入選單、29 個斜線指令、Rich 渲染、即時狀態列、大藍色 G 啟動畫面、四層 TUI 引擎（`--tui`） | `cli.py`、`input_layer.py`、`commands.py`、`render.py`、`banner.py`、`tui/`（9 檔，2,913 行） |
-| 2. 工具系統 | 24 個內建工具、延遲載入 `ToolSearch`、MCP stdio client、AST 符號大綱與 `RepoMap`、六種權限模式與共用主模型分類器 | `tools/`（11 檔，1,726 行）、`mcp.py`、`permissions.py`、`classifier.py` |
-| 3. 任務 | 檔案鎖任務依賴圖、一次性子 agent、長駐團隊成員與信箱、git worktree 隔離與合併 | `tasks.py`、`subagent.py`、`team.py`、`worktree.py` |
-| 4. 狀態 | async generator 迴圈、28 個事件契約、JSONL 存檔、跨 agent token 帳本、三層壓縮、git-tree 檢查點、工作區信任閘門、端點設定與 429 退避重試 | `loop.py`、`events.py`、`session.py`、`usage.py`、`compact.py`、`checkpoint.py`、`trust.py`、`config.py`、`settings.py`、`model.py`、`thinking.py` |
-| 5. 記憶 | 專案說明檔（`.agent/AGENTS.md`、`AGENTS.md`、`agent.md`，含 `@import`）、按需 Skill、跨對話主題記憶 | `context.py`、`prompt.py`、`tools/project.py` |
-| 6. Hooks | 10 種生命週期事件（`.agent/settings.json` shell 指令與 Python 回呼） | `hooks.py` |
-
-重算程式碼檔案與行數：
-
-```bash
-python -c "import glob; from pathlib import Path; [print(g, len(glob.glob(p)), sum(len(Path(f).read_text(encoding='utf-8').splitlines()) for f in glob.glob(p))) for g, p in [('core','agent_harness/*.py'),('tools','agent_harness/tools/*.py'),('tui','agent_harness/tui/*.py')]]"
-```
+| `runtime/` | 4 檔 / 1,340 行 | async generator 迴圈、28 個型別化事件、10 種生命週期 hooks、共用 token 帳本（`loop.py`、`events.py`、`hooks.py`、`usage.py`） |
+| `model/` | 4 檔 / 773 行 | 多後端串流客戶端（Strata / llama.cpp / Ollama / vLLM）、JSON 與 `<tool_call>` 修復、多節點 `ModelPool` 與角色分流、`<think>` 切分、auto 分類器（`client.py`、`pool.py`、`thinking.py`、`classifier.py`） |
+| `context/` | 6 檔 / 1,036 行 | 分層 `.env` 與 `settings*.json`、KV-cache 穩定前綴系統提示、`AGENTS.md` / Skill / 記憶、滑動視窗三層壓縮、JSONL 存檔（`config.py`、`settings.py`、`prompt.py`、`project.py`、`compact.py`、`session.py`） |
+| `permission/` | 3 檔 / 878 行 | 六種權限模式與規則引擎、資料夾信任閘門、非侵入式 git-tree 檢查點回溯（`engine.py`、`trust.py`、`checkpoint.py`） |
+| `task/` | 4 檔 / 883 行 | 檔案鎖任務依賴圖、可分流節點的一次性子 agent、長駐團隊信箱、git worktree 隔離（`store.py`、`subagent.py`、`team.py`、`worktree.py`） |
+| `tools/` | 11 檔 / 2,386 行 | 24+ 內建工具、延遲載入 `ToolSearch`、三階段模糊 `Edit` 含語法診斷與 diff、AST `SymbolOutline`/`RepoMap`、Playwright 瀏覽器、MCP stdio 與 Streamable HTTP/SSE（`files.py`、`mcp.py`、`symbols.py`、`browser.py` 等） |
+| `cli/` | 5 檔 / 2,610 行 | CLI 主程式、31 個斜線指令（`/model`、`/mcp`、`/plan`、`/build`、`/diff`、`/rewind` 等）、`InputRouter`、Rich 渲染與大藍色 G 啟動畫面（`app.py`、`commands.py`、`input_layer.py`、`render.py`、`banner.py`） |
+| `tui/` | 8 檔 / 2,913 行 | 純 Python 四層終端 React 渲染器與 DECSTBM 捲動最佳化（`--tui`） |
 
 ## 2. 給其他人使用：Windows 安裝與設定 IP / API Key
 
