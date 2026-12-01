@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator, Awaitable, Callable
@@ -25,7 +26,7 @@ from .compact import (CompactionConfig, clear_old_tool_outputs, estimate_tokens,
 from .hooks import HookManager, HookResults
 from .model import ModelClient
 from .permissions import Decision, PermissionEngine
-from .prompt import build_system_prompt
+from .prompt import system_blocks
 from .session import Session
 from .usage import UsageLedger
 from .tools import JobManager, ToolContext, ToolOutput, ToolRegistry, default_tools
@@ -128,10 +129,20 @@ class AgentContext:
         self.project = project
         self.tools.add(*project_tools(project))
 
+    def system_prompt_blocks(self) -> list[tuple[str, str]]:
+        """系統提示拆成 (區塊名稱, 文字)，給 /context 逐區塊估 token。
+        `system_prompt()` 就是把它們用空行串起來，兩者輸出逐字相同。"""
+        blocks = system_blocks(self.workdir, self.permissions.mode, "", language=self.language)
+        if self.project:
+            blocks += self.project.section_texts()
+        if self.system_prompt_extra.strip():
+            blocks.append(("額外上下文（system_prompt_extra）", self.system_prompt_extra.strip()))
+        if self.hook_context.strip():
+            blocks.append(("SessionStart hook 上下文", self.hook_context.strip()))
+        return blocks
+
     def system_prompt(self) -> str:
-        project = self.project.prompt_sections() if self.project else ""
-        extra = "\n\n".join(x for x in (project, self.system_prompt_extra.strip(), self.hook_context.strip()) if x)
-        return build_system_prompt(self.workdir, self.permissions.mode, extra, language=self.language)
+        return "\n\n".join(text for _, text in self.system_prompt_blocks())
 
 
 @dataclass
@@ -312,6 +323,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
     overflow_retried = False
     failures: dict[tuple[str, str], int] = {}
     stop_continuations = 0
+    request_started = time.monotonic()   # 整次請求（給 Done 的耗時）
 
     def out(e: ev.Event) -> ev.Event:
         e.agent = name
@@ -368,6 +380,13 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                 yield out(e)
             yield out(ev.TurnStart(turn=turns))
             turns += 1
+            turn_started = time.monotonic()
+            turn_base = (usage_total["prompt_tokens"], usage_total["completion_tokens"])
+
+            def turn_usage() -> dict:
+                """這一輪的 token 增量（伺服器每輪回報一次 usage）。"""
+                return {"prompt_tokens": usage_total["prompt_tokens"] - turn_base[0],
+                        "completion_tokens": usage_total["completion_tokens"] - turn_base[1]}
 
             # ---- 串流呼叫模型 -------------------------------------------
             text, thinking = [], []
@@ -420,7 +439,13 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
             session.append(msg)
 
             if not ordered:
-                yield out(ev.TurnEnd(turn=turns - 1, stop_reason="end_turn"))
+                tu = turn_usage()
+                ctx.usage.turn(name, tu, turns=turns, tool_calls=0,
+                               duration_s=time.monotonic() - turn_started, stop_reason="end_turn")
+                yield out(ev.TurnEnd(turn=turns - 1, stop_reason="end_turn",
+                                     prompt_tokens=tu["prompt_tokens"],
+                                     completion_tokens=tu["completion_tokens"], tool_calls=0,
+                                     duration_s=time.monotonic() - turn_started))
                 results, hook_events = await run_hooks(ctx, session, ctx.stop_event,
                                                        stop_hook_active=stop_continuations > 0)
                 for e in hook_events:
@@ -434,7 +459,12 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                                     f"<stop-hook-feedback>\n{results.reason or 'Continue working.'}\n</stop-hook-feedback>"})
                     continue
                 break
-            yield out(ev.TurnEnd(turn=turns - 1, stop_reason="tool_use"))
+            tu = turn_usage()
+            ctx.usage.turn(name, tu, turns=turns, tool_calls=len(ordered),
+                           duration_s=time.monotonic() - turn_started, stop_reason="tool_use")
+            yield out(ev.TurnEnd(turn=turns - 1, stop_reason="tool_use",
+                                 prompt_tokens=tu["prompt_tokens"], completion_tokens=tu["completion_tokens"],
+                                 tool_calls=len(ordered), duration_s=time.monotonic() - turn_started))
 
             hook_stop: list[str] = []
             ctx.usage.tools(name, len(ordered))
@@ -460,10 +490,12 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
     except (asyncio.CancelledError, GeneratorExit):
         stop = "interrupted"
         session.repair()
-        ctx.usage.request(name, usage_total, turns, stop)
+        ctx.usage.request(name, usage_total, turns, stop, duration_s=time.monotonic() - request_started)
         raise
-    ctx.usage.request(name, usage_total, turns, stop)
-    yield out(ev.Done(final_text=final_text, stop_reason=stop, turns=turns, usage=usage_total))
+    duration = time.monotonic() - request_started
+    ctx.usage.request(name, usage_total, turns, stop, duration_s=duration)
+    yield out(ev.Done(final_text=final_text, stop_reason=stop, turns=turns, usage=usage_total,
+                      duration_s=duration))
 
 
 @dataclass

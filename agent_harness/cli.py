@@ -19,7 +19,7 @@ from rich.text import Text
 from . import __version__
 from . import events as ev
 from .banner import print_welcome
-from .commands import App, dispatch, help_text
+from .commands import App, context_estimate, dispatch, help_text
 from .compact import CompactionConfig
 from .context import ProjectContext
 from .tasks import TaskStore
@@ -293,7 +293,8 @@ async def amain(argv=None) -> int:
     except (FileNotFoundError, ValueError) as e:
         console.print(Text(str(e), style="red"))
         return 2
-    renderer = Renderer(console, show_thinking=cfg.show_thinking)
+    renderer = Renderer(console, show_thinking=cfg.show_thinking, window=cfg.context_tokens,
+                        context_fn=lambda: context_estimate(ctx, session))
     name = await ctx.model.resolve_name()
     served = await ctx.model.probe_context_window()
     if served and served != cfg.context_tokens:

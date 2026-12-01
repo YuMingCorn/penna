@@ -2,19 +2,141 @@
 
 - 思考：淡色斜體串流；關閉顯示時只在結束後印一行「思考 N 字」（/thinking 切換）
 - 過程事件：以「·」開頭的單行淡色文字
+
+下半部是「共用樣式層」：`/usage`、`/context`、`/status` 與事件渲染都用同一組
+表格、token 數字格式與上下文條，避免各指令各刻一套、中文全形字元對齊跑掉。
 """
 
 from __future__ import annotations
 
 import json
 
+from rich import box
 from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
 from rich.text import Text
 
 from . import events as ev
 
 RESULT_PREVIEW_LINES = 4
 ARG_PREVIEW_CHARS = 80
+ACCENT = "#d97757"          # 與啟動畫面同一個主色（banner.py 匯入它）
+
+
+# ---- 共用樣式層 ----------------------------------------------------------
+
+# 印不出方塊／符號字元的終端機（例如舊版 cmd 的 cp950）改用 ASCII 對應字。
+_GLYPH_FALLBACK = {
+    "⏺": "*", "⎿": ">", "✻": "*", "✗": "x", "✓": "+", "✱": "*", "○": "o", "✉": "M",
+    "·": ".", "…": "...", "≥": ">=", "≤": "<=", "→": "->", "█": "#", "─": "-",
+    "═": "=", "╭": "+", "╮": "+", "╰": "+", "╯": "+", "│": "|", "—": "-",
+}
+
+
+def _enc(console: Console) -> str:
+    return getattr(console, "encoding", None) or "utf-8"
+
+
+_CAN_PRINT: dict[tuple[int, str], bool] = {}
+
+
+def can_print(console: Console, ch: str) -> bool:
+    """這台終端機印不印得出這個字元（結果快取，safe() 會逐字問）。"""
+    key = (id(console), ch)
+    v = _CAN_PRINT.get(key)
+    if v is None:
+        try:
+            ch.encode(_enc(console))
+            v = True
+        except (UnicodeEncodeError, LookupError):
+            v = False
+        _CAN_PRINT[key] = v
+    return v
+
+
+def safe(console: Console, text: str) -> str:
+    """把印不出來的字元換成 ASCII 對應字（逐字檢查，中文在 Big5 下仍然保留）。"""
+    if can_print(console, text):
+        return text
+    out = []
+    for ch in text:
+        if can_print(console, ch):
+            out.append(ch)
+        else:
+            out.append(_GLYPH_FALLBACK.get(ch, "?"))
+    return "".join(out)
+
+
+def fmt_k(n: int) -> str:
+    """1234 → 1.2k；不到 1000 就原樣。（與 /usage 長以來的格式一致）"""
+    n = int(n or 0)
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def fmt_n(n: int) -> str:
+    return f"{int(n or 0):,}"
+
+
+def fmt_pct(a: int, b: int) -> str:
+    return f"{(a * 100 // b)}%" if b else "-"
+
+
+def fmt_s(sec: float | None) -> str:
+    if not sec:
+        return ""
+    return f"{sec:.1f}s" if sec < 10 else f"{sec:.0f}s"
+
+
+def bar_style(ratio: float) -> str:
+    """上下文佔比：<50% 綠、50–80% 黃、≥80% 紅（80% 就是摘要門檻附近）。"""
+    if ratio >= 0.8:
+        return "red"
+    if ratio >= 0.5:
+        return "yellow"
+    return "green"
+
+
+def usage_bar(console: Console, cur: int, window: int, width: int | None = None) -> Text:
+    """上下文使用條，寬度依終端機自動縮，印不出方塊時用 # 與 .。"""
+    if window <= 0:
+        return Text("", style="dim")
+    avail = width if width is not None else max(12, min(32, (console.width or 80) - 44))
+    filled = min(avail, max(0, round(cur * avail / window)))
+    full, empty = ("█", "·") if can_print(console, "█") else ("#", ".")
+    t = Text()
+    t.append(full * filled, style=bar_style(cur / window))
+    t.append(empty * (avail - filled), style="grey37")
+    return t
+
+
+def kv_table(rows: list[tuple[str, str]], *, label_style: str = "dim") -> Table:
+    """兩欄無框表格：用 Rich 排版，中文全形字元不會讓對齊跑掉。"""
+    t = Table(box=None, show_header=False, pad_edge=False, padding=(0, 2, 0, 0), expand=False)
+    t.add_column(no_wrap=True, style=label_style)
+    t.add_column(no_wrap=True)
+    for k, v in rows:
+        t.add_row(Text(k, style=label_style), Text(str(v)))
+    return t
+
+
+def data_table(columns: list[str], rows: list[list], *, align: str = "right") -> Table:
+    """有表頭的资料表（/usage 依 agent、/context 上下文分解）。第一欄靠左，其餘靠右。
+    儲存格給字串或 Text（要加粗的合計列給 Text）。"""
+    t = Table(box=box.SIMPLE_HEAVY, header_style=f"bold {ACCENT}", pad_edge=False,
+              padding=(0, 1, 0, 0), expand=False)
+    for i, c in enumerate(columns):
+        t.add_column(c, no_wrap=True, justify="left" if i == 0 else align)
+    for r in rows:
+        t.add_row(*[x if isinstance(x, Text) else Text(str(x)) for x in r])
+    return t
+
+
+def section(console: Console, title: str, renderable, *, subtitle: str = "") -> Panel:
+    """指令輸出的區塊框（/usage、/context 用同一個外觀）。"""
+    return Panel(renderable, title=safe(console, title), subtitle=safe(console, subtitle),
+                 border_style=ACCENT, padding=(0, 1), expand=False)
+
 
 
 def fmt_args(args: dict) -> str:
@@ -29,30 +151,60 @@ def fmt_args(args: dict) -> str:
     return s if len(s) <= ARG_PREVIEW_CHARS else s[: ARG_PREVIEW_CHARS - 1] + "…"
 
 
-def _k(n: int) -> str:
-    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
-
-
 class Renderer:
-    def __init__(self, console: Console | None = None, show_thinking: bool = True):
+    def __init__(self, console: Console | None = None, show_thinking: bool = True, *,
+                 window: int = 0, context_fn=None):
+        """window / context_fn 只用來在結束摘要裡顯示上下文佔比（給 /usage 同一套算法）。"""
         self.console = console or Console(highlight=False)
         self.show_thinking = show_thinking
+        self.window = window
+        self.context_fn = context_fn
         self._kind: str | None = None   # 目前正在串流的種類：thinking / text
         self._mid_line = False
         self._thinking_chars = 0
 
+    def _done_summary(self, e: ev.Done) -> None:
+        """一次請求結束的摘要：輪數、token、耗時、上下文佔比。
+        （用分隔線 + 一行，不用 Panel：每次請求都印一個框在長對話裡太吵）"""
+        u = e.usage or {}
+        line = Text()
+        line.append(self._g("─") * 6, style=ACCENT)
+        line.append(" ")
+        label = {"end_turn": "完成", "interrupted": "已中斷", "max_turns": "達輪數上限",
+                 "token_budget": "達 token 預算", "blocked": "被 hook 擋下",
+                 "hook_stop": "hook 要求停止", "error": "出錯"}.get(e.stop_reason, e.stop_reason)
+        line.append(label, style="bold")
+        line.append(f" · {e.turns} 輪")
+        if u.get("prompt_tokens") or u.get("completion_tokens"):
+            line.append(f" · {fmt_k(u.get('prompt_tokens', 0))} in / {fmt_k(u.get('completion_tokens', 0))} out")
+        dur = fmt_s(e.duration_s)
+        if dur:
+            line.append(f" · {dur}")
+        if e.stop_reason not in ("end_turn", "interrupted"):
+            line.append(f" · {e.stop_reason}", style="yellow")
+        cur = self.context_fn() if self.context_fn else 0
+        if cur and self.window:
+            line.append(f" · 上下文 {fmt_k(cur)}/{fmt_k(self.window)} ")
+            line.append_text(usage_bar(self.console, cur, self.window, width=16))
+        self.console.print(line, soft_wrap=True)
+
     def _w(self, text: str, style: str = "") -> None:
+        # 模型輸出的文字原樣印（不換字），只有 harness 自己加的圖示走 _g()
         self.console.print(Text(text, style=style), end="", soft_wrap=True)
         if text:
             self._mid_line = not text.endswith("\n")
 
     def _line(self, text: str, style: str = "") -> None:
         self.end_stream()
-        self.console.print(Text(text, style=style), soft_wrap=True)
+        self.console.print(Text(safe(self.console, text), style=style), soft_wrap=True)
+
+    def _g(self, ch: str) -> str:
+        """圖示字元（⏺ ⎿ ✻ …）：終端機印不出來時換成 ASCII 對應字。"""
+        return ch if can_print(self.console, ch) else _GLYPH_FALLBACK.get(ch, "?")
 
     def end_stream(self) -> None:
         if self._kind == "thinking" and not self.show_thinking and self._thinking_chars:
-            self.console.print(Text(f"✻ 思考 {self._thinking_chars} 字（/thinking 顯示）", style="dim italic"))
+            self._line(f"✻ 思考 {self._thinking_chars} 字（/thinking 顯示）", "dim italic")
         if self._mid_line:
             self.console.print()
             self._mid_line = False
@@ -71,7 +223,7 @@ class Renderer:
                 self.end_stream()
                 self._kind = "thinking"
                 if self.show_thinking:
-                    self._w("✻ ", "dim")
+                    self._w(self._g("✻") + " ", "dim")
             self._thinking_chars += len(e.text)
             if self.show_thinking:
                 self._w(e.text, "dim italic")
@@ -83,7 +235,7 @@ class Renderer:
         elif isinstance(e, ev.ToolCall):
             self.end_stream()
             line = Text()
-            line.append("⏺ ", style="green")
+            line.append(self._g("⏺") + " ", style="green")
             line.append(self._prefix(e.agent) + e.name, style="bold cyan")
             if "_raw" in e.args:
                 line.append("(格式錯誤的參數)", style="red")
@@ -94,10 +246,13 @@ class Renderer:
             self.end_stream()
             lines = e.content.strip().splitlines() or ["(no output)"]
             style = "red" if e.is_error else "dim"
+            mark = self._g("✗ ") if e.is_error else ""
             for i, ln in enumerate(lines[:RESULT_PREVIEW_LINES]):
-                self.console.print(Text(("  ⎿ " if i == 0 else "    ") + ln, style=style), soft_wrap=True)
+                pre = f"  {self._g('⎿')} " if i == 0 else "    "
+                self.console.print(Text(pre + mark + ln, style=style), soft_wrap=True)
             if len(lines) > RESULT_PREVIEW_LINES:
-                self.console.print(Text(f"    … (+{len(lines) - RESULT_PREVIEW_LINES} 行)", style="dim"))
+                self.console.print(Text(f"    {self._g('…')} (+{len(lines) - RESULT_PREVIEW_LINES} 行，"
+                                        f"共 {fmt_n(len(e.content))} 字)", style="dim"))
         elif isinstance(e, ev.PermissionRequest):
             self._line(f"? {self._prefix(e.agent)}{e.tool} 需要確認：{e.reason}", "yellow")
         elif isinstance(e, ev.PermissionDecision):
@@ -108,9 +263,9 @@ class Renderer:
         elif isinstance(e, ev.CompactionStarted):
             what = "清除舊的工具輸出" if e.kind == "clear" else "摘要對話"
             why = "伺服器回報上下文超長，" if e.reason == "overflow" else ""
-            self._line(f"· {why}上下文約 {_k(e.tokens_before)} tokens，{what}中…", "dim")
+            self._line(f"· {why}上下文約 {fmt_k(e.tokens_before)} tokens，{what}中…", "dim")
         elif isinstance(e, ev.CompactionDone):
-            self._line(f"· 上下文已壓縮：{_k(e.tokens_before)} → {_k(e.tokens_after)} tokens"
+            self._line(f"· 上下文已壓縮：{fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)} tokens"
                        + (f"（{e.detail}）" if e.detail else ""), "dim")
         elif isinstance(e, ev.HookRan):
             # 只顯示有意義的 hook 結果：阻擋、錯誤、或加了上下文
@@ -123,6 +278,7 @@ class Renderer:
                 self._line(f"· {who} 加入上下文（{len(e.additional_context)} 字）", "dim")
         elif isinstance(e, ev.TaskChanged):
             icon = {"pending": "○", "in_progress": "✱", "completed": "✓", "needs_attention": "!"}.get(e.status, "?")
+            icon = self._g(icon)
             verb = "新增任務" if e.action == "created" else "任務"
             owner = f"（{e.owner}）" if e.owner and e.status == "in_progress" else ""
             self._line(f"· {self._prefix(e.agent)}{verb} {icon} #{e.task_id} {e.subject}{owner}",
@@ -153,9 +309,20 @@ class Renderer:
             self._line(f"· 已注入你的中途指示：{preview}", "cyan")
         elif isinstance(e, ev.Notice):
             self._line(f"· {e.text}", "dim")
+        elif isinstance(e, ev.TurnEnd):
+            # 每輪的 token 摘要（伺服器沒回報時只有耗時）
+            bits = []
+            if e.prompt_tokens or e.completion_tokens:
+                bits.append(f"{fmt_k(e.prompt_tokens)} in / {fmt_k(e.completion_tokens)} out")
+            if e.tool_calls:
+                bits.append(f"{e.tool_calls} 次工具")
+            dur = fmt_s(e.duration_s)
+            if dur:
+                bits.append(dur)
+            if bits:
+                self._line(f"{self._g('·')} 第 {e.turn + 1} 輪 · " + " · ".join(bits), "grey42")
         elif isinstance(e, ev.Error):
             self._line(f"✗ {e.message}", "bold red")
         elif isinstance(e, ev.Done):
             self.end_stream()
-            if e.stop_reason not in ("end_turn",):
-                self._line(f"· 結束（{e.stop_reason}）", "dim")
+            self._done_summary(e)

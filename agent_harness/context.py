@@ -108,9 +108,9 @@ def load_instructions(workdir: Path, home: Path) -> list[InstructionFile]:
     return files
 
 
-def render_instructions(files: list[InstructionFile], max_chars: int) -> str:
-    if not files:
-        return ""
+def instruction_blocks(files: list[InstructionFile], max_chars: int) -> tuple[list[tuple[str, str]], int]:
+    """拆成 (path, 內容) 並套用長度上限（超過時先截優先度最低的檔案）。回傳 (區塊, 整個被丟掉的檔案數)。
+    `render_instructions` 就是把它們包進外框，所以輸出逐字相同。"""
     blocks = [[f.path, f.text] for f in files]
     total = sum(len(t) for _, t in blocks)
     dropped = 0
@@ -127,6 +127,13 @@ def render_instructions(files: list[InstructionFile], max_chars: int) -> str:
             blocks[i][1] = "…（前段因長度上限省略）\n" + text[over + 20:]
             total = sum(len(t) for _, t in blocks)
         i += 1
+    return [(str(path), text) for path, text in blocks], dropped
+
+
+def render_instructions(files: list[InstructionFile], max_chars: int) -> str:
+    if not files:
+        return ""
+    blocks, dropped = instruction_blocks(files, max_chars)
     parts = ["<project-instructions>",
              "以下是專案說明檔，依優先度由低到高排列；彼此衝突時以後面的為準"
              "（AGENTS.md / agent.md 優先於同層的 CLAUDE.md，較深的目錄優先於上層）。"]
@@ -269,8 +276,25 @@ class ProjectContext:
     def memory_dirs(self) -> dict[str, Path]:
         return memory_dirs(self.workdir, self.home)
 
+    def section_texts(self) -> list[tuple[str, str]]:
+        """專案上下文拆成 (區塊名稱, 文字)。用這個估 token；`prompt_sections()` 就是把它們
+        用空行串起來，所以兩者輸出逐字相同（說明的檔案是一個整區塊，逐檔大小看 instruction_sizes）。"""
+        out: list[tuple[str, str]] = []
+        n = len(self.instructions)
+        block = render_instructions(self.instructions, self.max_instruction_chars)
+        if block:
+            out.append((f"專案說明檔（{n} 個）", block))
+        skills = render_skills(self.skills)
+        if skills:
+            out.append((f"Skill 清單（{len(self.skills)} 個）", skills))
+        memory = render_memory_index(self.memory_dirs, self.max_memory_index_lines)
+        if memory:
+            out.append(("記憶索引", memory))
+        return out
+
+    def instruction_sizes(self) -> list[tuple[str, str]]:
+        """每個專案說明檔（已套用長度上限）的 (路徑, 文字)；被整檔丟掉的不在這裡。"""
+        return [(p, t) for p, t in instruction_blocks(self.instructions, self.max_instruction_chars)[0] if t]
+
     def prompt_sections(self) -> str:
-        parts = [render_instructions(self.instructions, self.max_instruction_chars),
-                 render_skills(self.skills),
-                 render_memory_index(self.memory_dirs, self.max_memory_index_lines)]
-        return "\n\n".join(p for p in parts if p)
+        return "\n\n".join(text for _, text in self.section_texts())
