@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_harness.mcp import MCPClient, MCPError, mcp_tools_from_client
+from agent_harness.tools.mcp import MCPClient, MCPError, mcp_tools_from_client
 from agent_harness.tools import ToolContext, ToolOutput, ToolRegistry
 from agent_harness.tools.base import Tool, obj, tool_search_tool
 

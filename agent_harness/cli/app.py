@@ -15,25 +15,25 @@ from pathlib import Path
 from rich.console import Console
 from rich.text import Text
 
-from . import __version__
-from . import events as ev
-from .banner import print_welcome
-from .commands import COMMANDS, App, context_estimate, dispatch, help_text
-from .compact import CompactionConfig
-from .context import ProjectContext
-from .input_layer import Choice, InputRouter
-from .tasks import TaskStore
-from .team import Team
-from .worktree import WorktreeManager
-from .tools.browser import BrowserSession, PlaywrightBackend
-from .config import Config, init_user_env, load_env, normalize_base_url, user_env_path
-from .loop import AgentContext, PermissionResult, query, session_end, session_start
-from .model import OpenAIModel
-from .permissions import MODES, MODE_ALIASES, PermissionEngine, normalize_mode
-from .render import Renderer, fmt_args, status_line, task_status_bits
-from .session import Session
-from .settings import load_settings, local_settings_path
-from .tools.shell import current_shell
+from .. import __version__
+from ..runtime import events as ev
+from ..cli.banner import print_welcome
+from ..cli.commands import COMMANDS, App, context_estimate, dispatch, help_text
+from ..context.compact import CompactionConfig
+from ..context.project import ProjectContext
+from ..cli.input_layer import Choice, InputRouter
+from ..task.store import TaskStore
+from ..task.team import Team
+from ..task.worktree import WorktreeManager
+from ..tools.browser import BrowserSession, PlaywrightBackend
+from ..context.config import Config, init_user_env, load_env, normalize_base_url, user_env_path
+from ..runtime.loop import AgentContext, PermissionResult, query, session_end, session_start
+from ..model.client import OpenAIModel
+from ..permission.engine import MODES, MODE_ALIASES, PermissionEngine, normalize_mode
+from ..cli.render import Renderer, fmt_args, status_line, task_status_bits
+from ..context.session import Session
+from ..context.settings import load_settings, local_settings_path
+from ..tools.shell import current_shell
 
 def parse_args(argv=None) -> argparse.Namespace:
     raw = list(sys.argv[1:] if argv is None else argv)
@@ -88,21 +88,63 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
                         temperature=cfg.temperature, max_concurrency=cfg.max_concurrent_model_calls)
     # auto 模式的對話分類器：面向 local 模型時直接共用主模型本身（同一端點、同一模型、同一個 semaphore），
     # 不只在啟動時 mode==auto 才掛載，讓中途 /mode auto 也能立刻生效。
-    from .classifier import PermissionClassifier
+    from ..model.classifier import PermissionClassifier
+    from ..model.pool import ModelNodeConfig, ModelPool, RoleRouting
+
+    pool_nodes: dict[str, ModelNodeConfig] = {}
+    for nname, ncfg in settings.nodes.items():
+        raw_url = str(ncfg.get("base_url") or ncfg.get("url") or ncfg.get("ip") or "").strip()
+        if not raw_url:
+            continue
+        pool_nodes[nname] = ModelNodeConfig(
+            name=nname,
+            base_url=normalize_base_url(raw_url),
+            model=str(ncfg.get("model") or ncfg.get("name") or "").strip(),
+            api_key=str(ncfg.get("api_key") or ncfg.get("apiKey") or "local").strip(),
+            backend=str(ncfg.get("backend") or "auto").strip(),
+            tier=str(ncfg.get("tier") or "primary").strip(),
+            context_tokens=int(ncfg.get("context_tokens") or 0),
+            max_concurrency=max(1, int(ncfg.get("max_concurrency") or cfg.max_concurrent_model_calls)),
+            temperature=float(ncfg.get("temperature") or cfg.temperature),
+        )
+    routing = RoleRouting(
+        lead=settings.routing.get("lead") or "default",
+        subagent=settings.routing.get("subagent") or "",
+        classifier=settings.routing.get("classifier") or "",
+        compact=settings.routing.get("compact") or "",
+        teammate=settings.routing.get("teammate") or "",
+    )
+    if "default" not in pool_nodes:
+        pool_nodes["default"] = ModelNodeConfig(
+            name="default", base_url=cfg.base_url, model=cfg.model, api_key=cfg.api_key,
+            max_concurrency=cfg.max_concurrent_model_calls, temperature=cfg.temperature,
+            context_tokens=cfg.context_tokens,
+        )
+    pool = ModelPool(
+        pool_nodes,
+        routing=routing,
+        fallback_order=settings.fallback_order,
+        instances={"default": model},
+    )
+    lead_model = pool.for_role("lead")
     if cfg.classifier_model and cfg.classifier_model != cfg.model:
         classifier_model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key,
                                        model=cfg.classifier_model,
                                        temperature=0.0, max_concurrency=1)
-        classifier_model.semaphore = model.semaphore
+        classifier_model.semaphore = lead_model.semaphore
     else:
-        classifier_model = model
+        classifier_model = pool.for_role("classifier")
     perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout)
     perms.classifier_fail_limit = cfg.classifier_fail_limit
     perms.classifier_retry_after = cfg.classifier_retry_after
     compaction = CompactionConfig.for_window(cfg.context_tokens, cfg.compact_clear_tokens,
                                              cfg.compact_summary_tokens, cfg.max_query_tokens)
-    ctx = AgentContext(workdir=cfg.workdir, model=model, permissions=perms, max_turns=cfg.max_turns,
-                       compaction=compaction, language=cfg.language)
+    from ..permission.checkpoint import CheckpointManager
+    from ..tools.mcp import MCPManager
+    ctx = AgentContext(workdir=cfg.workdir, model=lead_model, permissions=perms, max_turns=cfg.max_turns,
+                       compaction=compaction, language=cfg.language,
+                       checkpoints=CheckpointManager(cfg.workdir), model_pool=pool,
+                       mcp=MCPManager(settings.mcp_servers))
     ctx.use_project(ProjectContext.load(cfg.workdir, max_instruction_chars=cfg.instruction_max_chars,
                                         max_memory_index_lines=cfg.memory_index_max_lines))
     for err in ctx.project.errors:
@@ -222,8 +264,8 @@ def ensure_workspace_trust(workdir: Path, console: Console, *, store=None,
                            input_fn=None) -> bool:
     """開啟專案前的資料夾信任閘門：在載入專案 .env、settings.json hooks 與說明檔之前詢問。"""
     from rich.panel import Panel
-    from .render import ACCENT
-    from .trust import TrustStore, scan_workspace_risks
+    from ..cli.render import ACCENT
+    from ..permission.trust import TrustStore, scan_workspace_risks
 
     root = Path(workdir).expanduser().resolve()
     env_trust = os.environ.get("AGENT_TRUST", "").strip().lower() in ("1", "true", "yes", "on")
@@ -308,6 +350,8 @@ async def amain(argv=None) -> int:
 
     source = "resume" if (args.resume or args.cont) else "startup"
     if args.prompt:
+        if getattr(ctx, "mcp", None) is not None and ctx.mcp.configs:
+            await ctx.mcp.start_all(ctx.tools)
         for e in await session_start(ctx, session, source):
             renderer.handle(e)
         done = await run_once(args.prompt, ctx, session, renderer, None)
@@ -318,7 +362,7 @@ async def amain(argv=None) -> int:
 
     use_tui = bool(getattr(args, "tui", False) or os.environ.get("AGENT_TUI") == "1")
     if use_tui:
-        from .tui import GigaHeader, Renderer as TuiRenderer, h
+        from ..tui import GigaHeader, Renderer as TuiRenderer, h
         tui_w = max(60, min(console.width, 100))
         tui_r = TuiRenderer(width=tui_w, height=8)
         ansi = tui_r.render(h(GigaHeader, {
@@ -339,6 +383,15 @@ async def amain(argv=None) -> int:
               f"{ctx.hooks.count()} 個 hook" if ctx.hooks.count() else ""]
     if any(loaded):
         console.print(Text(f"· 已載入 {'、'.join(x for x in loaded if x)}（/context 查看）", style="dim"))
+    if getattr(ctx, "mcp", None) is not None and ctx.mcp.configs:
+        statuses = await ctx.mcp.start_all(ctx.tools)
+        ok_n = sum(1 for s in statuses if s.connected)
+        tool_n = sum(s.tool_count for s in statuses if s.connected)
+        if ok_n:
+            console.print(Text(f"· 已連線 {ok_n} 個 MCP 伺服器（{tool_n} 個延遲工具，可用 /mcp 查看）", style="dim"))
+        for s in statuses:
+            if not s.connected and s.error != "disabled":
+                console.print(Text(f"· MCP 伺服器 {s.name} 連線失敗：{s.error}", style="yellow"))
     for e in await session_start(ctx, session, source):
         renderer.handle(e)
     router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS])

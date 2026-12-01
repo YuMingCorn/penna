@@ -11,10 +11,10 @@ from pathlib import Path
 
 import pytest
 
-from agent_harness import events as ev
-from agent_harness.loop import AgentContext, PermissionResult, query
-from agent_harness.permissions import PermissionEngine
-from agent_harness.session import Session
+from agent_harness.runtime import events as ev
+from agent_harness.runtime.loop import AgentContext, PermissionResult, query
+from agent_harness.permission.engine import PermissionEngine
+from agent_harness.context.session import Session
 from agent_harness.tools.base import ToolContext
 from agent_harness.tools.browser import BrowserSession, PlaywrightBackend, browser_tool
 

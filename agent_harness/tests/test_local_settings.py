@@ -8,15 +8,15 @@ import json
 import pytest
 from rich.console import Console
 
-from agent_harness.cli import build, parse_args
-from agent_harness.commands import App, dispatch
-from agent_harness.config import Config
-from agent_harness.loop import AgentContext
-from agent_harness.model import OpenAIModel
-from agent_harness.permissions import PermissionEngine
-from agent_harness.render import Renderer
-from agent_harness.session import Session
-from agent_harness.settings import load_settings, local_settings_path, save_local_model_settings
+from agent_harness.cli.app import build, parse_args
+from agent_harness.cli.commands import App, dispatch
+from agent_harness.context.config import Config
+from agent_harness.runtime.loop import AgentContext
+from agent_harness.model.client import OpenAIModel
+from agent_harness.permission.engine import PermissionEngine
+from agent_harness.cli.render import Renderer
+from agent_harness.context.session import Session
+from agent_harness.context.settings import load_settings, local_settings_path, save_local_model_settings
 
 from .fake import FakeModel
 
@@ -62,7 +62,7 @@ def test_build_uses_settings_and_attaches_self_model_classifier(tmp_path, monkey
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("AGENT_MODEL", raising=False)
     monkeypatch.delenv("AGENT_CLASSIFIER_MODEL", raising=False)
-    monkeypatch.setattr("agent_harness.cli.load_env", lambda: [])
+    monkeypatch.setattr("agent_harness.cli.app.load_env", lambda: [])
 
     path = local_settings_path(tmp_path)
     assert save_local_model_settings(path, base_url="10.0.0.8:8080", api_key="local-secret", model="qwen-self")
@@ -79,7 +79,7 @@ def test_build_uses_settings_and_attaches_self_model_classifier(tmp_path, monkey
 
 
 def test_build_cli_flags_override_local_settings(tmp_path, monkeypatch):
-    monkeypatch.setattr("agent_harness.cli.load_env", lambda: [])
+    monkeypatch.setattr("agent_harness.cli.app.load_env", lambda: [])
     path = local_settings_path(tmp_path)
     assert save_local_model_settings(path, base_url="10.0.0.8:8080", api_key="from-file", model="from-file-model")
 
@@ -100,7 +100,7 @@ async def test_settings_command_updates_ip_api_key_and_persists(tmp_path):
     model = OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local", model="qwen-init")
     perms = PermissionEngine(tmp_path)
     perms.local_settings = local_settings_path(tmp_path)
-    from agent_harness.classifier import PermissionClassifier
+    from agent_harness.model.classifier import PermissionClassifier
     perms.classifier = PermissionClassifier(model)
     ctx = AgentContext(workdir=tmp_path, model=model, permissions=perms)
     session = Session.create(tmp_path)

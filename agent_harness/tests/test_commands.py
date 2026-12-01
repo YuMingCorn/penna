@@ -8,17 +8,17 @@ from types import SimpleNamespace
 import pytest
 from rich.console import Console
 
-from agent_harness import events as ev
-from agent_harness.commands import App, COMMANDS, dispatch, help_text
-from agent_harness.context import ProjectContext
-from agent_harness.loop import AgentContext
-from agent_harness.permissions import PermissionEngine
-from agent_harness.render import Renderer
-from agent_harness.session import Session
-from agent_harness.tasks import TaskStore
+from agent_harness.runtime import events as ev
+from agent_harness.cli.commands import App, COMMANDS, dispatch, help_text
+from agent_harness.context.project import ProjectContext
+from agent_harness.runtime.loop import AgentContext
+from agent_harness.permission.engine import PermissionEngine
+from agent_harness.cli.render import Renderer
+from agent_harness.context.session import Session
+from agent_harness.task.store import TaskStore
 from agent_harness.tools.base import Tool, obj
-from agent_harness.usage import UsageLedger
-from agent_harness.worktree import Worktree
+from agent_harness.runtime.usage import UsageLedger
+from agent_harness.task.worktree import Worktree
 
 from .fake import FakeModel
 
@@ -67,7 +67,7 @@ def squash(text: str) -> str:
 async def test_help_lists_every_handler():
     # /help 由 COMMANDS 產生：加了新指令卻忘了列進 /help 時這條會紅
     names = {c.name for c in COMMANDS}
-    from agent_harness.commands import ALIASES, HANDLERS
+    from agent_harness.cli.commands import ALIASES, HANDLERS
     assert set(HANDLERS) | {"/exit", "/help"} == names
     assert set(ALIASES) <= names | set(ALIASES)
     text = help_text()

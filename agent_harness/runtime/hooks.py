@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from .tools.shell import decode, kill_tree, spawn
+from ..tools.shell import decode, kill_tree, spawn
 
 EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SubagentStop", "PreCompact",
           "SessionStart", "SessionEnd", "Notification", "TaskCompleted")

@@ -25,9 +25,9 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from . import events as ev
-from .session import Session
-from .tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, obj
+from ..runtime import events as ev
+from ..context.session import Session
+from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, obj
 
 KINDS = ("message", "shutdown_request", "shutdown_response", "plan_approval_request", "plan_approval_response")
 NAME_RX = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
@@ -177,7 +177,7 @@ class Team:
 
     # ---- 成員 -----------------------------------------------------------
     def spawn(self, name: str, role: str, prompt: str, require_plan_approval: bool = False) -> Teammate:
-        from .loop import AgentContext
+        from ..runtime.loop import AgentContext
         if not NAME_RX.match(name) or name == "lead":
             raise ValueError("name 必須是小寫英文開頭的短名稱（a-z、0-9、-），且不能是 lead")
         if name in self.members and self.members[name].state != "stopped":
@@ -187,8 +187,11 @@ class Team:
         lead = self.lead
         tools = ToolRegistry().add(*(t for t in lead.tools.tools.values() if t.name not in TEAMMATE_EXCLUDED))
         perms = replace(lead.permissions, mode="plan" if require_plan_approval else lead.permissions.mode)
+        pool = getattr(lead, "model_pool", None)
+        tm_model = pool.for_role("teammate") if pool is not None else lead.model
         ctx = AgentContext(
-            workdir=lead.workdir, model=lead.model, tools=tools, permissions=perms, jobs=lead.jobs,
+            workdir=lead.workdir, model=tm_model, tools=tools, permissions=perms, jobs=lead.jobs,
+            model_pool=pool,
             agent_name=name, max_turns=lead.max_turns, compaction=replace(lead.compaction), hooks=lead.hooks,
             project=lead.project, tasks=lead.tasks, browser=lead.browser,
             system_prompt_extra=TEAMMATE_PROMPT.format(name=name, role=role,
@@ -206,7 +209,7 @@ class Team:
         return mate
 
     async def _query(self, mate: Teammate, prompt: str) -> None:
-        from .loop import query
+        from ..runtime.loop import query
         mate.state = "working"
         async for e in query(prompt, ctx=mate.ctx, session=mate.session, can_use_tool=self.can_use_tool):
             self._emit(e)
@@ -246,8 +249,8 @@ class Team:
         if task.isolation != "worktree":
             await self._query(mate, prompt)
             return
-        from .tools.base import ToolContext
-        from .tools.worktree import prepare_worktree, worktree_note
+        from ..tools.base import ToolContext
+        from ..tools.worktree import prepare_worktree, worktree_note
         tctx = ToolContext(mate.ctx.workdir, mate.name, mate.ctx.jobs, emit=self._emit_as(mate.name),
                            agent=mate.ctx, session=mate.session)
         wt, err = await prepare_worktree(mate.ctx.worktrees, mate.ctx.tasks, task, tctx)
@@ -272,7 +275,7 @@ class Team:
         return emit
 
     def _claim_next(self, mate: Teammate):
-        from .tasks import TaskError
+        from ..task.store import TaskError
         for t in mate.ctx.tasks.available():
             if t.isolation == "worktree" and self.lead.worktrees is None:
                 continue

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from agent_harness import events as ev
+from agent_harness.runtime import events as ev
 
 
 def text(s: str) -> list[ev.Event]:

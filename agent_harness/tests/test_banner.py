@@ -20,8 +20,8 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.panel import Panel
 
-from agent_harness import banner
-from agent_harness import render as render_mod
+from agent_harness.cli import banner
+from agent_harness.cli import render as render_mod
 
 _ALIVE: list[Console] = []
 

@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import asyncio
 
-from .. import events as ev
-from ..tasks import TaskError, TaskStore
+from ..runtime import events as ev
+from ..task.store import TaskError, TaskStore
 from .base import Tool, ToolContext, ToolOutput, obj
 
 
@@ -39,7 +39,7 @@ def task_tools(store: TaskStore) -> list[Tool]:
             except TaskError as e:
                 return ToolOutput(f"Error: {e}", True)
             if cur.isolation == "worktree" and cur.status != "completed":
-                from ..worktree import WorktreeError
+                from ..task.worktree import WorktreeError
                 try:
                     dirty = await asyncio.to_thread(mgr.dirty, tid)
                 except WorktreeError:
@@ -66,7 +66,7 @@ def task_tools(store: TaskStore) -> list[Tool]:
                                   "任務已改成 needs_attention；請告訴 lead／使用者。", True)
             note = "\n\n" + worktree_note(wt)
         if t.status == "completed" and old != "completed" and tctx.agent is not None:
-            from ..loop import run_hooks
+            from ..runtime.loop import run_hooks
             results, hook_events = await run_hooks(tctx.agent, tctx.session, "TaskCompleted",
                                                    task_id=t.id, task_subject=t.subject, task_result=t.result,
                                                    agent_name=tctx.agent_name)

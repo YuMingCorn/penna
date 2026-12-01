@@ -7,16 +7,16 @@ import asyncio
 
 import pytest
 
-from agent_harness import events as ev
-from agent_harness.classifier import PermissionClassifier, context_window, parse_verdict
-from agent_harness.commands import App, dispatch
-from agent_harness.context import ProjectContext
-from agent_harness.loop import AgentContext, query
-from agent_harness.permissions import (MODE_LABELS, MODES, Decision, PermissionEngine,
+from agent_harness.runtime import events as ev
+from agent_harness.model.classifier import PermissionClassifier, context_window, parse_verdict
+from agent_harness.cli.commands import App, dispatch
+from agent_harness.context.project import ProjectContext
+from agent_harness.runtime.loop import AgentContext, query
+from agent_harness.permission.engine import (MODE_LABELS, MODES, Decision, PermissionEngine,
                                        mode_table, normalize_mode)
-from agent_harness.render import Renderer
-from agent_harness.session import Session
-from agent_harness.tasks import TaskStore
+from agent_harness.cli.render import Renderer
+from agent_harness.context.session import Session
+from agent_harness.task.store import TaskStore
 
 from .fake import FakeModel, call, text
 

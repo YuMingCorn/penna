@@ -17,19 +17,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator, Awaitable, Callable
 
-from . import events as ev
-from .config import DEFAULT_LANGUAGE
-from .context import ProjectContext
-from .tasks import TaskStore
-from .compact import (CompactionConfig, clear_old_tool_outputs, estimate_tokens, is_context_overflow,
-                      summarize, summary_message)
-from .hooks import HookManager, HookResults
-from .model import ModelClient
-from .permissions import Decision, PermissionEngine
-from .prompt import system_blocks
-from .session import Session
-from .usage import UsageLedger
-from .tools import JobManager, ToolContext, ToolOutput, ToolRegistry, default_tools
+from ..runtime import events as ev
+from ..context.config import DEFAULT_LANGUAGE
+from ..context.project import ProjectContext
+from ..task.store import TaskStore
+from ..context.compact import (CompactionConfig, clear_old_tool_outputs, estimate_tokens, is_context_overflow,
+                      select_recent_tail, summarize, summary_message)
+from ..runtime.hooks import HookManager, HookResults
+from ..model.client import ModelClient, repair_tool_json
+from ..permission.engine import Decision, PermissionEngine
+from ..context.prompt import system_blocks
+from ..context.session import Session
+from ..runtime.usage import UsageLedger
+from ..tools import JobManager, ToolContext, ToolOutput, ToolRegistry, default_tools
 
 
 @dataclass
@@ -66,6 +66,9 @@ class AgentContext:
     worktrees: object | None = None  # isolation=worktree 的任務在認領時建立 git worktree；註冊 MergeTaskWorktree（lead 專用）
     language: str = DEFAULT_LANGUAGE  # 思考／回覆語言（系統提示的 <language> 區塊）；空字串 = 不加
     usage: UsageLedger = field(default_factory=UsageLedger)  # token 帳本；子 agent／成員共用 lead 的（/usage 看全部）
+    checkpoints: object | None = None  # CheckpointManager（CLI 啟動時掛上，寫入前自動快照供 /rewind 回溯）
+    model_pool: object | None = None   # ModelPool（多節點模型池，供 compact / subagent / classifier / teammate 分流）
+    mcp: object | None = None          # MCPManager（管理 stdio MCP 伺服器生命週期）
 
     def __post_init__(self) -> None:
         self.workdir = Path(self.workdir).resolve()
@@ -76,7 +79,7 @@ class AgentContext:
 
     def use_tasks(self, store: TaskStore, reminder_every: int = 3) -> None:
         """掛上任務清單：註冊 TaskCreate/TaskUpdate/TaskList/TaskGet 與內建的任務提醒 hook。"""
-        from .tools.tasks import task_reminder_hook, task_tools
+        from ..tools.tasks import task_reminder_hook, task_tools
         self.tasks = store
         self.tools.add(*task_tools(store))
         if reminder_every > 0:
@@ -84,26 +87,28 @@ class AgentContext:
 
     def use_browser(self, session=None) -> None:
         """註冊 Browser 工具（Playwright 在第一次使用時才啟動）。"""
-        from .tools.browser import BrowserSession, browser_tool
+        from ..tools.browser import BrowserSession, browser_tool
         self.browser = session or BrowserSession()
         self.tools.add(browser_tool(self.browser))
 
     async def aclose(self) -> None:
-        """釋放資源：瀏覽器、背景工作。"""
+        """釋放資源：瀏覽器、MCP 伺服器、背景工作。"""
         if self.browser is not None:
             await self.browser.close()
+        if self.mcp is not None:
+            await self.mcp.close_all()
         await self.jobs.shutdown()
 
     def use_team(self, team) -> None:
         """掛上團隊：註冊 SpawnTeammate / SendMessage / TeamStatus，lead 的信每輪開始自動注入。"""
-        from .team import team_tools
+        from ..task.team import team_tools
         self.team = team
         self.inbox = team.inbox_for(self.agent_name)
         self.tools.add(*team_tools(team))
 
     def use_worktrees(self, manager) -> None:
         """isolation=worktree 的任務在認領時建立 git worktree；註冊 MergeTaskWorktree（lead 專用）。"""
-        from .tools.worktree import merge_tool
+        from ..tools.worktree import merge_tool
         self.worktrees = manager
         if self.tasks is not None:
             self.tools.add(merge_tool(manager, self.tasks))
@@ -120,12 +125,12 @@ class AgentContext:
         return clone
 
     def enable_subagents(self, max_turns: int = 50) -> None:
-        from .subagent import agent_tool
+        from ..task.subagent import agent_tool
         self.tools.add(agent_tool(max_turns))
 
     def use_project(self, project: ProjectContext) -> None:
         """掛上專案上下文，並註冊 Skill 與 Memory 工具。"""
-        from .tools.project import project_tools
+        from ..tools.project import project_tools
         self.project = project
         self.tools.add(*project_tools(project))
 
@@ -135,6 +140,10 @@ class AgentContext:
         blocks = system_blocks(self.workdir, self.permissions.mode, "", language=self.language)
         if self.project:
             blocks += self.project.section_texts()
+        deferred = self.tools.deferred_catalog()
+        if deferred:
+            names = ", ".join(tname for tname, _ in deferred)
+            blocks.append(("延遲載入工具目錄", f"<deferred-tools>Load via ToolSearch: {names}</deferred-tools>"))
         if self.system_prompt_extra.strip():
             blocks.append(("額外上下文（system_prompt_extra）", self.system_prompt_extra.strip()))
         if self.hook_context.strip():
@@ -287,9 +296,24 @@ async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt:
     clear_old_tool_outputs(msgs, 0 if reason == "overflow" else cfg.keep_tool_results)
     detail = ""
     try:
-        text = await summarize(ctx.model, system, msgs, "\n".join(extra_ctx),
+        compact_model = ctx.model_pool.for_role("compact") if ctx.model_pool is not None else ctx.model
+        tail: list[dict] = []
+        to_summarize = msgs
+        if reason != "overflow" and cfg.keep_recent_turns > 0:
+            tail_budget = max(4_000, cfg.summarize_at // 4)
+            tail = select_recent_tail(msgs, cfg.keep_recent_turns, max_tokens=tail_budget)
+            if tail and len(tail) < len(msgs):
+                to_summarize = msgs[:-len(tail)]
+        text = await summarize(compact_model, system, to_summarize, "\n".join(extra_ctx),
                                on_usage=lambda p, c: ctx.usage.call(ctx.agent_name, p, c))
-        new = [summary_message(text, prompt, _task_state(ctx))]
+        if tail:
+            # 合併摘要到 tail 第一則 user 訊息前，避免產生兩則連續 user 訊息破壞本機模型 chat template
+            summary_hdr = summary_message(text, "", _task_state(ctx))["content"].rstrip()
+            first = dict(tail[0])
+            first["content"] = f"{summary_hdr}\n\n{first.get('content') or ''}"
+            new = [first, *tail[1:]]
+        else:
+            new = [summary_message(text, prompt, _task_state(ctx))]
     except asyncio.CancelledError:
         raise
     except Exception as e:  # noqa: BLE001  摘要失敗（例如摘要請求本身也太長）：只保留目前的請求
@@ -350,6 +374,8 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
     if results.additional_context:
         content += f"\n\n<user-prompt-submit-hook>\n{results.additional_context}\n</user-prompt-submit-hook>"
     session.append({"role": "user", "content": content})
+    cp_taken = [False]
+    cp_label = prompt.strip().splitlines()[0][:60] if prompt.strip() else "turn"
 
     try:
         while True:
@@ -396,7 +422,14 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
             sent_count = len(session.messages)
             got_output = False
             try:
-                async for e in ctx.model.stream(messages, ctx.tools.schemas()):
+                schemas = ctx.tools.schemas(include_deferred=False)
+                pool = getattr(ctx, "model_pool", None)
+                if (pool is not None and getattr(pool, "fallback_order", None)
+                        and ctx.model is pool.for_role("lead")):
+                    event_stream = pool.stream_with_fallback("lead", messages, schemas)
+                else:
+                    event_stream = ctx.model.stream(messages, schemas)
+                async for e in event_stream:
                     if isinstance(e, ev.TextDelta):
                         text.append(e.text)
                     elif isinstance(e, ev.ThinkingDelta):
@@ -475,7 +508,8 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
 
             hook_stop: list[str] = []
             ctx.usage.tools(name, len(ordered))
-            async for e in _run_tools(ordered, ctx, can_use_tool, session, hook_stop, turns):
+            async for e in _run_tools(ordered, ctx, can_use_tool, session, hook_stop, turns,
+                                      cp_taken=cp_taken, cp_label=cp_label):
                 if isinstance(e, _Forwarded):      # 子 agent 或工具送出的事件：保留原本的 agent
                     session.record(e.event)
                     yield e.event
@@ -511,7 +545,8 @@ class _Forwarded:
 
 
 async def _run_tools(calls: list[_Call], ctx: AgentContext, can_use_tool: CanUseTool | None,
-                     session: Session, hook_stop: list[str], turn: int = 0) -> AsyncIterator[ev.Event]:
+                     session: Session, hook_stop: list[str], turn: int = 0, *,
+                     cp_taken: list[bool] | None = None, cp_label: str = "") -> AsyncIterator[ev.Event]:
     # 1) 解析參數
     for c in calls:
         tool = ctx.tools.get(c.name)
@@ -519,9 +554,7 @@ async def _run_tools(calls: list[_Call], ctx: AgentContext, can_use_tool: CanUse
             c.error = f"Error: unknown tool {c.name!r}. Available tools: {', '.join(ctx.tools.names())}"
             continue
         try:
-            args = json.loads(c.raw_args or "{}")
-            if not isinstance(args, dict):
-                raise ValueError("arguments must be a JSON object")
+            args = repair_tool_json(c.raw_args or "{}")
             missing = [k for k in tool.parameters.get("required", []) if k not in args]
             if missing:
                 raise ValueError(f"missing required argument(s): {', '.join(missing)}")
@@ -584,6 +617,15 @@ async def _run_tools(calls: list[_Call], ctx: AgentContext, can_use_tool: CanUse
                                             reason=d.reason, source=d.source)
 
     # 3) 執行：連續的唯讀呼叫並行，其餘依序
+    if ctx.checkpoints is not None and cp_taken is not None and not cp_taken[0]:
+        has_mutating = any(
+            c.allowed and not c.error and (t := ctx.tools.get(c.name)) is not None
+            and not t.read_only and t.kind in ("edit", "bash", "git_merge")
+            for c in calls
+        )
+        if has_mutating:
+            cp_taken[0] = True
+            await asyncio.to_thread(ctx.checkpoints.snapshot, cp_label, turn)
     queue: asyncio.Queue[ev.Event] = asyncio.Queue()
     tctx = ToolContext(workdir=ctx.workdir, agent_name=ctx.agent_name, jobs=ctx.jobs, emit=queue.put_nowait,
                        can_use_tool=can_use_tool, agent=ctx, session=session, turn=turn)

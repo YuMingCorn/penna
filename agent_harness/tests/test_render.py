@@ -14,15 +14,15 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
-from agent_harness import events as ev
-from agent_harness import render as render_mod
-from agent_harness.config import DEFAULT_LANGUAGE
-from agent_harness.context import (InstructionFile, ProjectContext, instruction_blocks,
+from agent_harness.runtime import events as ev
+from agent_harness.cli import render as render_mod
+from agent_harness.context.config import DEFAULT_LANGUAGE
+from agent_harness.context.project import (InstructionFile, ProjectContext, instruction_blocks,
                                    render_instructions)
-from agent_harness.loop import AgentContext
-from agent_harness.permissions import PermissionEngine
-from agent_harness.prompt import build_system_prompt, shell_guidance, system_blocks
-from agent_harness.render import (ARG_PREVIEW_CHARS, Renderer, bar_style, can_print, data_table,
+from agent_harness.runtime.loop import AgentContext
+from agent_harness.permission.engine import PermissionEngine
+from agent_harness.context.prompt import build_system_prompt, shell_guidance, system_blocks
+from agent_harness.cli.render import (ARG_PREVIEW_CHARS, Renderer, bar_style, can_print, data_table,
                                   fmt_args, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, safe, section,
                                   usage_bar)
 from agent_harness.tools.shell import Shell

@@ -6,7 +6,7 @@
 
 __version__ = "0.8.0"
 
-from .events import Event
-from .loop import AgentContext, PermissionResult, query
+from .runtime.events import Event
+from .runtime.loop import AgentContext, PermissionResult, query
 
 __all__ = ["__version__", "AgentContext", "Event", "PermissionResult", "query"]

@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from agent_harness.permissions import PermissionEngine, parse_rule
-from agent_harness.settings import load_settings
+from agent_harness.permission.engine import PermissionEngine, parse_rule
+from agent_harness.context.settings import load_settings
 from agent_harness.tools import default_tools
 
 T = default_tools()
@@ -103,8 +103,8 @@ def test_settings_merge(tmp_path):
 
 from pathlib import PurePosixPath, PureWindowsPath
 
-from agent_harness.permissions import bash_outside_paths, is_read_only_bash, path_spec_matches
-from agent_harness.settings import add_local_allow
+from agent_harness.permission.engine import bash_outside_paths, is_read_only_bash, path_spec_matches
+from agent_harness.context.settings import add_local_allow
 
 
 def test_abs_path_rule_is_drive_agnostic_on_windows(tmp_path):
@@ -159,7 +159,7 @@ def test_always_suggests_prefix_rules(tmp_path):
 
 
 def test_always_persists_to_local_settings(tmp_path):
-    from agent_harness.settings import load_settings, local_settings_path
+    from agent_harness.context.settings import load_settings, local_settings_path
     e = eng(tmp_path)
     e.local_settings = local_settings_path(tmp_path)
     assert v(e, "Bash", command="git commit -m a") == "ask"

@@ -9,16 +9,16 @@ import pytest
 from rich.cells import cell_len
 from rich.console import Console
 
-from agent_harness import events as ev
-from agent_harness import render as render_mod
-from agent_harness.commands import App, dispatch
-from agent_harness.context import ProjectContext
-from agent_harness.loop import AgentContext
-from agent_harness.permissions import PermissionEngine
-from agent_harness.render import Renderer, status_line, task_status_bits
-from agent_harness.session import Session
-from agent_harness.tasks import Task, TaskStore
-from agent_harness.usage import UsageLedger
+from agent_harness.runtime import events as ev
+from agent_harness.cli import render as render_mod
+from agent_harness.cli.commands import App, dispatch
+from agent_harness.context.project import ProjectContext
+from agent_harness.runtime.loop import AgentContext
+from agent_harness.permission.engine import PermissionEngine
+from agent_harness.cli.render import Renderer, status_line, task_status_bits
+from agent_harness.context.session import Session
+from agent_harness.task.store import Task, TaskStore
+from agent_harness.runtime.usage import UsageLedger
 
 from .fake import FakeModel
 

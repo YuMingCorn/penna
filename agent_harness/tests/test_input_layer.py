@@ -9,19 +9,19 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from agent_harness import events as ev
-from agent_harness import input_layer as il
-from agent_harness.cli import Choice as CliChoice
-from agent_harness.cli import InputRouter as CliInputRouter
-from agent_harness.cli import make_permission_prompt
-from agent_harness.commands import App, dispatch
-from agent_harness.context import ProjectContext
-from agent_harness.input_layer import FALLBACK_NOTICE, Choice, InputRouter
-from agent_harness.loop import AgentContext
-from agent_harness.permissions import PermissionEngine
-from agent_harness.render import Renderer
-from agent_harness.session import Session
-from agent_harness.tasks import TaskStore
+from agent_harness.runtime import events as ev
+from agent_harness.cli import input_layer as il
+from agent_harness.cli.app import Choice as CliChoice
+from agent_harness.cli.app import InputRouter as CliInputRouter
+from agent_harness.cli.app import make_permission_prompt
+from agent_harness.cli.commands import App, dispatch
+from agent_harness.context.project import ProjectContext
+from agent_harness.cli.input_layer import FALLBACK_NOTICE, Choice, InputRouter
+from agent_harness.runtime.loop import AgentContext
+from agent_harness.permission.engine import PermissionEngine
+from agent_harness.cli.render import Renderer
+from agent_harness.context.session import Session
+from agent_harness.task.store import TaskStore
 
 from .fake import FakeModel
 

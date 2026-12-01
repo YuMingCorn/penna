@@ -13,13 +13,13 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from agent_harness.compact import CompactionConfig, clear_old_tool_outputs, estimate_tokens
-from agent_harness.config import normalize_base_url
-from agent_harness.permissions import MODES, PermissionEngine, Rule, is_read_only_bash
-from agent_harness.session import Session
-from agent_harness.tasks import TaskStore
+from agent_harness.context.compact import CompactionConfig, clear_old_tool_outputs, estimate_tokens
+from agent_harness.context.config import normalize_base_url
+from agent_harness.permission.engine import MODES, PermissionEngine, Rule, is_read_only_bash
+from agent_harness.context.session import Session
+from agent_harness.task.store import TaskStore
 from agent_harness.tools.base import Tool
-from agent_harness.trust import normalize_dir
+from agent_harness.permission.trust import normalize_dir
 from agent_harness.tui.cell import FLAG_TRAIL, FLAG_WIDE, CellBuffer
 from agent_harness.tui.layout import LayoutNode, LayoutStyle, compute_layout
 from agent_harness.tui.textwidth import slice_to_width, text_width

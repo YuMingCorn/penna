@@ -13,7 +13,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .events import Event
+from ..runtime.events import Event
 
 INTERRUPTED = "Interrupted: the user stopped this tool call before it finished."
 

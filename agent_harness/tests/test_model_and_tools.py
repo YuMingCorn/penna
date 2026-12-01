@@ -8,11 +8,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from agent_harness import events as ev
-from agent_harness.loop import AgentContext, query
-from agent_harness.model import OpenAIModel
-from agent_harness.session import Session
-from agent_harness.thinking import ThinkSplitter
+from agent_harness.runtime import events as ev
+from agent_harness.runtime.loop import AgentContext, query
+from agent_harness.model.client import OpenAIModel
+from agent_harness.context.session import Session
+from agent_harness.model.thinking import ThinkSplitter
 from agent_harness.tools import JobManager, ToolContext, default_tools
 from agent_harness.tools.web import html_to_text
 
@@ -175,7 +175,7 @@ async def test_404_gives_base_url_hint(tmp_path, monkeypatch):
 
 def test_shell_guidance_for_windows_shells():
     from pathlib import Path
-    from agent_harness.prompt import build_system_prompt, shell_guidance
+    from agent_harness.context.prompt import build_system_prompt, shell_guidance
     from agent_harness.tools.shell import Shell
     ps5 = shell_guidance(Shell("powershell", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"))
     assert "5.1" in ps5 and "&& and || are NOT supported" in ps5 and "Get-Content" in ps5
@@ -188,7 +188,7 @@ def test_shell_guidance_for_windows_shells():
 
 def test_language_block_keeps_base_prompt_intact():
     from pathlib import Path
-    from agent_harness.prompt import BASE, build_system_prompt, language_block
+    from agent_harness.context.prompt import BASE, build_system_prompt, language_block
     from agent_harness.tools.shell import Shell
 
     sh = Shell("cmd", "cmd.exe")

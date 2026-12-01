@@ -11,9 +11,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from dataclasses import dataclass
 from typing import Any
 
-from .tools.base import Tool, ToolContext, ToolOutput, truncate
+from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, truncate
 
 PROTOCOL_VERSION = "2024-11-05"
 CLIENT_INFO = {"name": "agent_harness", "version": "0.1"}
@@ -170,3 +171,88 @@ async def mcp_tools_from_client(client: MCPClient) -> list[Tool]:
             parameters=spec.get("inputSchema") or {"type": "object", "properties": {}},
             run=run, kind="other", read_only=False, defer=True))
     return out
+
+
+@dataclass(frozen=True)
+class MCPServerStatus:
+    name: str
+    connected: bool
+    tool_count: int = 0
+    error: str = ""
+
+
+class MCPManager:
+    """管理多個設定好的 stdio MCP 伺服器生命週期與延遲工具註冊。"""
+
+    def __init__(self, configs: dict[str, dict] | None = None) -> None:
+        self.configs: dict[str, dict] = dict(configs or {})
+        self.clients: dict[str, MCPClient] = {}
+        self.statuses: dict[str, MCPServerStatus] = {}
+
+    async def start_one(self, name: str, cfg: dict, registry: ToolRegistry) -> MCPServerStatus:
+        if cfg.get("disabled"):
+            st = MCPServerStatus(name=name, connected=False, error="disabled")
+            self.statuses[name] = st
+            return st
+        cmd = str(cfg.get("command") or "").strip()
+        if not cmd:
+            st = MCPServerStatus(name=name, connected=False, error="missing stdio command")
+            self.statuses[name] = st
+            return st
+        args = [str(a) for a in (cfg.get("args") or [])]
+        env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()} or None
+        timeout = float(cfg.get("timeout") or 30.0)
+        client = MCPClient(name, cmd, args, env=env, timeout=timeout)
+        try:
+            await client.initialize()
+            tools = await mcp_tools_from_client(client)
+            registry.add(*tools)
+            self.clients[name] = client
+            st = MCPServerStatus(name=name, connected=True, tool_count=len(tools))
+        except Exception as e:  # noqa: BLE001
+            await client.close()
+            st = MCPServerStatus(name=name, connected=False, error=str(e))
+        self.statuses[name] = st
+        return st
+
+    async def start_all(self, registry: ToolRegistry) -> list[MCPServerStatus]:
+        if not self.configs:
+            return []
+        return list(await asyncio.gather(
+            *(self.start_one(name, cfg, registry) for name, cfg in self.configs.items())
+        ))
+
+    async def reconnect(self, registry: ToolRegistry, name: str | None = None) -> list[MCPServerStatus]:
+        if name is not None:
+            if name not in self.configs:
+                return [MCPServerStatus(name=name, connected=False, error=f"unknown MCP server {name!r}")]
+            targets = [name]
+        else:
+            targets = list(self.configs)
+        out: list[MCPServerStatus] = []
+        for n in targets:
+            old = self.clients.pop(n, None)
+            if old is not None:
+                await old.close()
+            prefix = f"mcp__{n}__"
+            for stale in [k for k in registry.tools if k.startswith(prefix)]:
+                registry.tools.pop(stale, None)
+            out.append(await self.start_one(n, self.configs[n], registry))
+        return out
+
+    def status_list(self) -> list[MCPServerStatus]:
+        out: list[MCPServerStatus] = []
+        for name in self.configs:
+            st = self.statuses.get(name) or MCPServerStatus(name=name, connected=False, error="not started")
+            out.append(st)
+        return out
+
+    async def close_all(self) -> None:
+        clients = list(self.clients.items())
+        self.clients.clear()
+        for name, c in clients:
+            try:
+                await c.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self.statuses[name] = MCPServerStatus(name=name, connected=False, error="closed")

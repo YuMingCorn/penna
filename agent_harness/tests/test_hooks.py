@@ -8,12 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from agent_harness import events as ev
-from agent_harness.hooks import HookManager, HookOutcome, parse_outcome
-from agent_harness.loop import AgentContext, PermissionResult, query, session_end, session_start
-from agent_harness.permissions import PermissionEngine
-from agent_harness.session import Session
-from agent_harness.settings import load_settings
+from agent_harness.runtime import events as ev
+from agent_harness.runtime.hooks import HookManager, HookOutcome, parse_outcome
+from agent_harness.runtime.loop import AgentContext, PermissionResult, query, session_end, session_start
+from agent_harness.permission.engine import PermissionEngine
+from agent_harness.context.session import Session
+from agent_harness.context.settings import load_settings
 from agent_harness.tools.shell import current_shell
 
 from .fake import FakeModel, call, text

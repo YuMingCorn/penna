@@ -8,14 +8,14 @@ import json
 import pytest
 from rich.console import Console
 
-from agent_harness.cli import ensure_workspace_trust
-from agent_harness.commands import App, dispatch
-from agent_harness.config import Config
-from agent_harness.loop import AgentContext
-from agent_harness.permissions import PermissionEngine
-from agent_harness.render import Renderer
-from agent_harness.session import Session
-from agent_harness.trust import TrustStore, normalize_dir, scan_workspace_risks, trust_file_path
+from agent_harness.cli.app import ensure_workspace_trust
+from agent_harness.cli.commands import App, dispatch
+from agent_harness.context.config import Config
+from agent_harness.runtime.loop import AgentContext
+from agent_harness.permission.engine import PermissionEngine
+from agent_harness.cli.render import Renderer
+from agent_harness.context.session import Session
+from agent_harness.permission.trust import TrustStore, normalize_dir, scan_workspace_risks, trust_file_path
 
 from .fake import FakeModel
 

@@ -35,6 +35,10 @@ class Settings:
     deny: list[str] = field(default_factory=list)
     default_mode: str | None = None
     model: ModelSettings = field(default_factory=ModelSettings)
+    nodes: dict[str, dict] = field(default_factory=dict)          # models.nodes：多節點清單（使用者層 + 專案層合併）
+    routing: dict[str, str] = field(default_factory=dict)         # models.routing：role -> node
+    fallback_order: list[str] = field(default_factory=list)       # models.fallback_order
+    mcp_servers: dict[str, dict] = field(default_factory=dict)    # mcpServers（settings.json 與 .agent/mcp.json 合併）
     sources: list[Path] = field(default_factory=list)
     raw: list[dict] = field(default_factory=list)
     hooks: list[tuple[str, dict]] = field(default_factory=list)  # [(來源路徑, "hooks" 物件)]，依讀取順序
@@ -43,7 +47,7 @@ class Settings:
 
 def _endpoint_from_dict(d: dict) -> str:
     """從設定物件取出端點位址：支援 base_url / baseUrl / url / ip / host (+ port)。"""
-    from .config import normalize_base_url
+    from ..context.config import normalize_base_url
 
     raw = d.get("base_url") or d.get("baseUrl") or d.get("url") or d.get("ip") or d.get("host") or ""
     raw = str(raw).strip()
@@ -91,6 +95,39 @@ def load_settings(workdir: Path, home: Path | None = None) -> Settings:
         )
         if m_name:
             s.model.model = str(m_name).strip()
+        models_block = data.get("models") if isinstance(data.get("models"), dict) else {}
+        raw_nodes = models_block.get("nodes")
+        if isinstance(raw_nodes, dict):
+            for nname, ncfg in raw_nodes.items():
+                if isinstance(ncfg, dict):
+                    s.nodes[str(nname).strip()] = dict(ncfg)
+        raw_routing = models_block.get("routing")
+        if isinstance(raw_routing, dict):
+            for rname, target in raw_routing.items():
+                if str(target or "").strip():
+                    s.routing[str(rname).strip()] = str(target).strip()
+        raw_fb = models_block.get("fallback_order")
+        if isinstance(raw_fb, list):
+            s.fallback_order = [str(x).strip() for x in raw_fb if str(x or "").strip()]
+        raw_mcp = data.get("mcpServers") or data.get("mcp_servers")
+        if isinstance(raw_mcp, dict):
+            for sname, scfg in raw_mcp.items():
+                if isinstance(scfg, dict):
+                    s.mcp_servers[str(sname).strip()] = dict(scfg)
+    mcp_file = Path(workdir) / ".agent" / "mcp.json"
+    if mcp_file.is_file():
+        try:
+            mdata = json.loads(mcp_file.read_text(encoding="utf-8-sig"))
+            s.sources.append(mcp_file)
+            raw_mcp = mdata.get("mcpServers") if isinstance(mdata, dict) else None
+            if raw_mcp is None and isinstance(mdata, dict):
+                raw_mcp = mdata
+            if isinstance(raw_mcp, dict):
+                for sname, scfg in raw_mcp.items():
+                    if isinstance(scfg, dict):
+                        s.mcp_servers[str(sname).strip()] = dict(scfg)
+        except (OSError, json.JSONDecodeError) as e:
+            s.errors.append(f"{mcp_file}: {e}")
     return s
 
 
@@ -133,7 +170,7 @@ def add_local_allow(path: Path, rules: list[str]) -> bool:
 def save_local_model_settings(path: Path, *, base_url: str | None = None, api_key: str | None = None,
                               model: str | None = None, context_tokens: int | None = None) -> bool:
     """把 local 模型端點（IP/URL、api_key、模型名、context_tokens）原子寫入 settings.local.json。"""
-    from .config import normalize_base_url
+    from ..context.config import normalize_base_url
 
     def _mutate(data: dict) -> bool:
         block = data.get("model")
@@ -154,4 +191,36 @@ def save_local_model_settings(path: Path, *, base_url: str | None = None, api_ke
             block["context_tokens"] = int(context_tokens)
             changed = True
         return changed
+    return _write_local_json(path, _mutate)
+
+
+def save_local_node(path: Path, name: str, node_dict: dict) -> bool:
+    """把多節點定義寫入 settings.local.json 的 models.nodes.<name>。"""
+    def _mutate(data: dict) -> bool:
+        models = data.setdefault("models", {})
+        if not isinstance(models, dict):
+            models = {}
+            data["models"] = models
+        nodes = models.setdefault("nodes", {})
+        if not isinstance(nodes, dict):
+            nodes = {}
+            models["nodes"] = nodes
+        nodes[name.strip()] = dict(node_dict)
+        return True
+    return _write_local_json(path, _mutate)
+
+
+def save_local_routing(path: Path, role: str, node_name: str) -> bool:
+    """把角色分流設定寫入 settings.local.json 的 models.routing.<role>。"""
+    def _mutate(data: dict) -> bool:
+        models = data.setdefault("models", {})
+        if not isinstance(models, dict):
+            models = {}
+            data["models"] = models
+        routing = models.setdefault("routing", {})
+        if not isinstance(routing, dict):
+            routing = {}
+            models["routing"] = routing
+        routing[role.strip()] = node_name.strip()
+        return True
     return _write_local_json(path, _mutate)

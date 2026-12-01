@@ -7,13 +7,13 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from agent_harness.checkpoint import Checkpoint, CheckpointManager
-from agent_harness.commands import App, dispatch
-from agent_harness.context import ProjectContext
-from agent_harness.loop import AgentContext
-from agent_harness.permissions import PermissionEngine
-from agent_harness.render import Renderer
-from agent_harness.session import Session
+from agent_harness.permission.checkpoint import Checkpoint, CheckpointManager
+from agent_harness.cli.commands import App, dispatch
+from agent_harness.context.project import ProjectContext
+from agent_harness.runtime.loop import AgentContext
+from agent_harness.permission.engine import PermissionEngine
+from agent_harness.cli.render import Renderer
+from agent_harness.context.session import Session
 from agent_harness.tools.base import ToolContext
 from agent_harness.tools.symbols import RepoMap, SymbolOutline, extract_symbols, symbol_tools
 

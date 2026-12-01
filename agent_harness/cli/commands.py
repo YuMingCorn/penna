@@ -17,13 +17,13 @@ from typing import Any
 from rich.console import Console, Group
 from rich.text import Text
 
-from .compact import estimate_text, estimate_tokens
-from .input_layer import Choice
-from .loop import AgentContext, compact_now, session_start
-from .permissions import MODES, MODE_LABELS, mode_table, normalize_mode, parse_rule
-from .render import (Renderer, bar_style, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section,
+from ..context.compact import estimate_text, estimate_tokens
+from ..cli.input_layer import Choice
+from ..runtime.loop import AgentContext, compact_now, session_start
+from ..permission.engine import MODES, MODE_LABELS, mode_table, normalize_mode, parse_rule
+from ..cli.render import (Renderer, bar_style, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section,
                      usage_bar)
-from .session import Session, sessions_dir
+from ..context.session import Session, sessions_dir
 
 
 @dataclass
@@ -69,8 +69,9 @@ COMMANDS: list[Cmd] = [
     Cmd("/help", "", "顯示說明", "general"),
     Cmd("/menu", "", "開啟互動指令選單", "general"),
     Cmd("/exit", "", "離開（也可按 Ctrl-D）", "general"),
-    Cmd("/plan", "[需求]", "切到 plan 模式並請模型提出計畫（唯讀，不動檔案）", "plan"),
-    Cmd("/build", "[指示]", "離開 plan 模式，請模型照剛才的計畫實作", "plan"),
+    Cmd("/plan", "[需求]", "切到 plan 模式並請模型提出計畫（唯讀，存檔至 .agent/plans/）", "plan"),
+    Cmd("/build", "[指示]", "離開 plan 模式，自動建立檢查點並照計畫實作", "plan"),
+    Cmd("/diff", "[stat]", "檢視目前工作區尚未 commit 的 git diff", "plan"),
     Cmd("/tasks", "", "列出任務清單", "plan"),
     Cmd("/usage", "", "token 用量與上下文使用率（別名 /tokens）", "info"),
     Cmd("/status", "", "目前模型、模式、上下文、團隊等狀態", "info"),
@@ -93,6 +94,7 @@ COMMANDS: list[Cmd] = [
     Cmd("/thinking", "", "切換是否顯示模型思考", "config"),
     Cmd("/language", "[語言]", "顯示或切換思考／回覆語言（留空 = 關閉）", "config"),
     Cmd("/hooks", "", "列出已載入的 hooks", "config"),
+    Cmd("/mcp", "[status|reconnect]", "檢視或重新連線設定好的 MCP 伺服器", "config"),
     Cmd("/team", "", "列出團隊成員與狀態", "config"),
     Cmd("/worktrees", "", "列出任務的 worktree", "config"),
 ]
@@ -326,13 +328,21 @@ async def cmd_compact(app: App, args: str) -> Result:
     return Result()
 
 
+def _plan_path(app: App) -> Path:
+    return app.ctx.workdir / ".agent" / "plans" / f"{app.session.id}.md"
+
+
 def cmd_plan(app: App, args: str) -> Result:
-    """切到 plan 模式（唯讀）並請模型規劃。"""
+    """切到 plan 模式（唯讀）並請模型規劃，結果可持久化到 .agent/plans/<session>.md。"""
     prev = app.ctx.permissions.mode
     app.ctx.permissions.pre_plan_mode = prev
     app.ctx.permissions.mode = "plan"
-    app.console.print("已切到 plan 模式（只讀；寫入類工具會被擋下）")
+    plan_file = _plan_path(app)
+    plan_file.parent.mkdir(parents=True, exist_ok=True)
     ask = args.strip() or "根據目前對話的脈絡，提出接下來的執行計畫。"
+    if not plan_file.exists():
+        plan_file.write_text(f"# Plan ({app.session.id})\n\nRequest: {ask}\n", encoding="utf-8")
+    app.console.print(f"已切到 plan 模式（只讀；計畫檔：{plan_file}）")
     return Result(run_prompt=(
         f"(I switched to plan mode. Investigate read-only, then present a concrete plan for: {ask}\n"
         "Number the steps, list the files you will touch, and call out risks and verification steps. "
@@ -340,17 +350,103 @@ def cmd_plan(app: App, args: str) -> Result:
     ))
 
 
-def cmd_build(app: App, args: str) -> Result:
-    """離開 plan 模式，還原原本的模式並請模型照計畫實作。"""
+async def cmd_build(app: App, args: str) -> Result:
+    """離開 plan 模式，自動拍一張 pre-build 檢查點並照計畫實作。"""
+    import asyncio
+
     p = app.ctx.permissions
-    if p.mode == "plan":
+    was_plan = p.mode == "plan"
+    if was_plan:
         back = p.pre_plan_mode or "default"
         p.pre_plan_mode = None
         p.mode = back
         app.console.print(f"已切回 {back} 模式"
                           + ("（寫入類工具會再詢問）" if back == "default" else ""))
+    mgr = getattr(app.ctx, "checkpoints", None)
+    if mgr is not None:
+        cp = await asyncio.to_thread(mgr.snapshot, "pre-build", len(app.session.messages))
+        if cp is not None:
+            app.console.print(Text(f"· 已建立 pre-build 檢查點 #{cp.id}（可用 /rewind {cp.id} 還原）", style="dim"))
+    plan_file = _plan_path(app)
+    has_assistant_plan = False
+    if was_plan:
+        # 只有在離開 plan 模式時，才把最後一則計畫回覆寫進計畫檔並附給 /build
+        for m in reversed(app.session.messages):
+            if m.get("role") == "assistant" and str(m.get("content") or "").strip():
+                plan_file.parent.mkdir(parents=True, exist_ok=True)
+                plan_file.write_text(str(m["content"]).strip() + "\n", encoding="utf-8")
+                has_assistant_plan = True
+                break
+    plan_note = ""
+    if has_assistant_plan and plan_file.is_file():
+        body = plan_file.read_text(encoding="utf-8", errors="replace").strip()
+        if body:
+            plan_note = f"\n\n<approved-plan path=\"{plan_file.name}\">\n{body[:8000]}\n</approved-plan>"
     ask = args.strip() or "照你剛才提出的計畫實作，做完一步就簡短回報一次。"
-    return Result(run_prompt=ask)
+    return Result(run_prompt=ask + plan_note)
+
+
+def cmd_diff(app: App, args: str) -> Result:
+    """顯示工作區目前尚未 commit 的 git diff（支援 /diff stat）。"""
+    import subprocess
+    from rich.syntax import Syntax
+
+    c = app.console
+    stat_only = args.strip().lower() in ("stat", "--stat", "-s")
+    cmd = ["git", "diff", "--stat"] if stat_only else ["git", "diff"]
+    try:
+        r = subprocess.run(cmd, cwd=str(app.ctx.workdir), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=30)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
+        c.print(Text(f"無法執行 git diff：{e}", style="red"))
+        return Result()
+    if r.returncode != 0:
+        c.print(Text(r.stderr.strip() or "目前目錄不是 git repo", style="yellow"))
+        return Result()
+    out = r.stdout.strip()
+    if not out:
+        c.print("工作區沒有未 commit 的變更")
+        return Result()
+    lines = out.splitlines()
+    if len(lines) > 200 and not stat_only:
+        out = "\n".join(lines[:200]) + f"\n... ({len(lines) - 200} more lines; use /diff stat)"
+    if stat_only:
+        c.print(section(c, "工作區變更統計（git diff --stat）", Text(out)))
+    else:
+        c.print(section(c, "工作區變更（git diff）", Syntax(out, "diff", theme="ansi_dark", word_wrap=False)))
+    return Result()
+
+
+async def cmd_mcp(app: App, args: str) -> Result:
+    """檢視或重新連線設定好的 MCP 伺服器。"""
+    c = app.console
+    mgr = getattr(app.ctx, "mcp", None)
+    if mgr is None or not getattr(mgr, "configs", None):
+        c.print("尚未設定任何 MCP 伺服器（可在 .agent/mcp.json 或 .agent/settings.json 新增 mcpServers）")
+        return Result()
+    raw = args.strip()
+    parts = raw.split()
+    if parts and parts[0].lower() in ("reconnect", "reload", "restart"):
+        target = parts[1] if len(parts) > 1 else None
+        statuses = await mgr.reconnect(app.ctx.tools, name=target)
+        for st in statuses:
+            if st.connected:
+                c.print(Text(f"MCP {st.name} 已重新連線（{st.tool_count} 個延遲工具）", style="green"))
+            else:
+                c.print(Text(f"MCP {st.name} 連線失敗：{st.error}", style="red"))
+        return Result()
+    rows = []
+    for st in mgr.status_list():
+        rows.append([
+            st.name,
+            "connected" if st.connected else "disconnected",
+            str(st.tool_count),
+            st.error or "—",
+        ])
+    c.print(section(c, "MCP 伺服器狀態",
+                    data_table(["名稱", "狀態", "工具數", "備註"], rows, align="left")))
+    c.print(Text("用法：/mcp | /mcp reconnect [名稱]", style="dim"))
+    return Result()
 
 
 async def cmd_mode(app: App, args: str) -> Result:
@@ -428,17 +524,136 @@ def cmd_tools(app: App, args: str) -> Result:
 
 
 async def cmd_model(app: App, args: str) -> Result:
-    if not args.strip():
-        app.console.print(f"目前模型：{app.ctx.model.name or '(未設定)'}")
+    """檢視或切換模型與多節點分流：/model [node|model|node:model | probe | add ... | route <role> <node>]。"""
+    from ..context.compact import CompactionConfig
+    from ..model.pool import ModelNodeConfig, VALID_ROLES
+    from ..context.settings import local_settings_path, save_local_node, save_local_routing
+
+    raw = args.strip()
+    pool = getattr(app.ctx, "model_pool", None)
+    c = app.console
+    path = app.ctx.permissions.local_settings or local_settings_path(app.ctx.workdir)
+
+    if not raw:
+        if pool is not None and len(pool.configs) >= 1:
+            rows = []
+            for nname, ncfg in pool.configs.items():
+                m = pool.models[nname]
+                roles = [r for r in VALID_ROLES if pool.role_node_name(r) == nname]
+                rows.append([
+                    nname,
+                    ncfg.backend,
+                    ncfg.tier,
+                    m.name or "(自動)",
+                    m.base_url,
+                    ", ".join(roles) or "—",
+                ])
+            c.print(section(c, "模型節點與角色分流",
+                            data_table(["節點", "後端", "層級", "模型", "位址", "角色"], rows, align="left")))
+            c.print(Text("用法：/model <節點或模型> | /model probe | /model add <名稱> <位址> [模型] [層級] | /model route <角色> <節點>",
+                         style="dim"))
+            return Result()
+        c.print(f"目前模型：{app.ctx.model.name or '(未設定)'}")
         return Result()
-    app.ctx.model.name = args.strip()
+
+    parts = raw.split()
+    sub = parts[0].lower()
+
+    if sub == "probe":
+        if pool is not None:
+            infos = await pool.probe_all()
+            rows = []
+            for nname, info in infos.items():
+                ncfg = pool.configs[nname]
+                status = f"OK ({info.latency_ms:.0f}ms)" if info.healthy else f"ERR: {info.error[:40]}"
+                ctx_s = f"{info.context_tokens:,}" if info.context_tokens else "—"
+                models_s = ", ".join(info.models[:3]) + ("…" if len(info.models) > 3 else "")
+                rows.append([nname, info.backend, ncfg.tier, ctx_s, models_s or "(無)", status])
+            c.print(section(c, "節點健康與後端探測",
+                            data_table(["節點", "後端", "層級", "視窗", "可用模型", "狀態"], rows, align="left")))
+            return Result()
+        probe = getattr(app.ctx.model, "probe_backend", None)
+        if probe is None:
+            c.print("目前模型不支援後端探測")
+            return Result()
+        info = await probe()
+        c.print(f"後端：{info.backend} | 視窗：{info.context_tokens or '未知'} | 模型：{', '.join(info.models) or '(無)'}")
+        return Result()
+
+    if sub == "add":
+        if len(parts) < 3:
+            c.print(Text("用法：/model add <節點名稱> <位址> [模型名稱] [primary|fast|low]", style="yellow"))
+            return Result()
+        nname, nurl = parts[1], parts[2]
+        nmodel = parts[3] if len(parts) >= 4 else ""
+        ntier = parts[4] if len(parts) >= 5 else "fast"
+        if pool is None:
+            from ..model.pool import ModelPool
+            pool = ModelPool.single(app.ctx.model)
+            app.ctx.model_pool = pool
+        ncfg = ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier)
+        new_m = pool.add_node(ncfg)
+        if pool.role_node_name("lead") == nname:
+            app.ctx.model = new_m
+        if pool.role_node_name("classifier") == nname and app.ctx.permissions.classifier is not None:
+            app.ctx.permissions.classifier.model = new_m
+        saved = save_local_node(path, nname, pool.configs[nname].to_dict())
+        note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
+        c.print(Text(f"已新增節點 {nname} → {pool.configs[nname].base_url} [{ntier}] {note}", style="green"))
+        return Result()
+
+    if sub == "route":
+        if len(parts) != 3 or parts[1] not in VALID_ROLES:
+            c.print(Text(f"用法：/model route <{'|'.join(VALID_ROLES)}> <節點名稱>", style="yellow"))
+            return Result()
+        role, target = parts[1], parts[2]
+        if pool is None or target not in pool.models:
+            c.print(Text(f"找不到節點 {target!r}；先用 /model add 新增", style="red"))
+            return Result()
+        node_name, new_model = pool.switch_role(role, target)
+        if role == "lead":
+            app.ctx.model = new_model
+            ncfg = pool.configs.get(node_name)
+            if ncfg and ncfg.context_tokens > 0:
+                app.cfg.context_tokens = ncfg.context_tokens
+                app.ctx.compaction = CompactionConfig.for_window(
+                    ncfg.context_tokens, app.cfg.compact_clear_tokens,
+                    app.cfg.compact_summary_tokens, app.cfg.max_query_tokens,
+                )
+        elif role == "classifier" and app.ctx.permissions.classifier is not None:
+            app.ctx.permissions.classifier.model = new_model
+        saved = save_local_routing(path, role, node_name)
+        note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
+        c.print(Text(f"已將角色 {role} 分流至節點 {node_name}（{new_model.name or new_model.base_url}）{note}",
+                     style="green"))
+        return Result()
+
+    if pool is not None:
+        node_name, new_model = pool.switch_role("lead", raw)
+        app.ctx.model = new_model
+        resolve = getattr(new_model, "resolve_name", None)
+        name = await resolve() if resolve else new_model.name
+        classifier = getattr(app.ctx.permissions, "classifier", None)
+        if classifier is not None and getattr(app.cfg, "classifier_model", "") == "" and not pool.routing.classifier:
+            classifier.model = new_model
+        ncfg = pool.configs.get(node_name)
+        if ncfg and ncfg.context_tokens > 0:
+            app.cfg.context_tokens = ncfg.context_tokens
+            app.ctx.compaction = CompactionConfig.for_window(
+                ncfg.context_tokens, app.cfg.compact_clear_tokens,
+                app.cfg.compact_summary_tokens, app.cfg.max_query_tokens,
+            )
+        c.print(f"已切換模型：{name}（節點 {node_name}）")
+        return Result()
+
+    app.ctx.model.name = raw
     resolve = getattr(app.ctx.model, "resolve_name", None)   # 測試用的假模型可能沒實作
     name = await resolve() if resolve else app.ctx.model.name
     # auto 模式的分類器用的是另一個模型實例；除非另有指定 AGENT_CLASSIFIER_MODEL，跟著換
     classifier = getattr(app.ctx.permissions, "classifier", None)
     if classifier is not None and getattr(app.cfg, "classifier_model", "") == "":
-        classifier.model.name = args.strip()
-    app.console.print(f"已切換模型：{name}")
+        classifier.model.name = raw
+    c.print(f"已切換模型：{name}")
     return Result()
 
 
@@ -701,8 +916,8 @@ def _mask_api_key(key: str) -> str:
 
 def cmd_settings(app: App, args: str) -> Result:
     """檢視或修改 local 模型端點設定（IP / URL、API key、模型名稱），並寫入 .agent/settings.local.json。"""
-    from .config import normalize_base_url
-    from .settings import local_settings_path, save_local_model_settings
+    from ..context.config import normalize_base_url
+    from ..context.settings import local_settings_path, save_local_model_settings
 
     raw = args.strip()
     path = app.ctx.permissions.local_settings or local_settings_path(app.ctx.workdir)
@@ -766,7 +981,7 @@ def cmd_settings(app: App, args: str) -> Result:
 
 def cmd_trust(app: App, args: str) -> Result:
     """檢視、加入或移除目前工作區在 .agent/trust.json 中的信任記錄。"""
-    from .trust import TrustStore, normalize_dir
+    from ..permission.trust import TrustStore, normalize_dir
 
     sub = args.strip().lower()
     store = TrustStore.for_workdir(app.ctx.workdir)
@@ -797,7 +1012,7 @@ def cmd_trust(app: App, args: str) -> Result:
 
 def cmd_rewind(app: App, args: str) -> Result:
     """列出檢查點快照，或回溯工作區檔案到指定的檢查點（不動 git 歷史）。"""
-    from .checkpoint import CheckpointManager
+    from ..permission.checkpoint import CheckpointManager
 
     c = app.console
     mgr = getattr(app.ctx, "checkpoints", None)
@@ -842,9 +1057,9 @@ ALIASES = {"/quit": "/exit", "/q": "/exit", "/tokens": "/usage", "/cost": "/usag
 HANDLERS = {
     "/menu": cmd_menu, "/usage": cmd_usage, "/status": cmd_status, "/sessions": cmd_sessions, "/new": cmd_new,
     "/clear": cmd_clear, "/resume": cmd_resume, "/compact": cmd_compact, "/rewind": cmd_rewind, "/plan": cmd_plan,
-    "/build": cmd_build, "/mode": cmd_mode, "/permissions": cmd_permissions, "/allow": cmd_allow,
+    "/build": cmd_build, "/diff": cmd_diff, "/mode": cmd_mode, "/permissions": cmd_permissions, "/allow": cmd_allow,
     "/deny": cmd_deny, "/tools": cmd_tools, "/trust": cmd_trust, "/model": cmd_model, "/settings": cmd_settings,
-    "/language": cmd_language, "/context": cmd_context, "/hooks": cmd_hooks, "/team": cmd_team,
+    "/language": cmd_language, "/context": cmd_context, "/hooks": cmd_hooks, "/mcp": cmd_mcp, "/team": cmd_team,
     "/worktrees": cmd_worktrees, "/tasks": cmd_tasks, "/session": cmd_session, "/thinking": cmd_thinking,
 }
 

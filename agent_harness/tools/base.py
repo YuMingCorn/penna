@@ -35,6 +35,8 @@ class ToolContext:
     agent: Any = None                            # 發出呼叫的 AgentContext
     session: Any = None                          # 發出呼叫的 Session
     turn: int = 0
+    # Read / Write / Edit 記錄的檔案 mtime（以 resolve 後路徑為鍵），Edit 用來偵測外部修改
+    read_mtimes: dict[Path, float] = field(default_factory=dict)
 
     def send(self, event: Any) -> None:
         if self.emit is not None:

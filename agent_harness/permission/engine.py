@@ -34,8 +34,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Callable, Literal, Protocol
 
-from .tools.base import Tool
-from .tools.web import url_host
+from ..tools.base import Tool
+from ..tools.web import url_host
 
 Verdict = Literal["allow", "ask", "deny"]
 NO_ALWAYS_KINDS = {"team", "git_merge"}   # 這些工具每次都要確認，不提供一律允許
@@ -552,6 +552,6 @@ class PermissionEngine:
             return rules
         self.session_allow.extend(r for r in rules if r not in self.session_allow)
         if self.persists(tool):
-            from .settings import add_local_allow
+            from ..context.settings import add_local_allow
             add_local_allow(self.local_settings, [str(r) for r in rules])
         return rules

@@ -6,12 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from agent_harness import events as ev
-from agent_harness.compact import (CLEARED, CompactionConfig, clear_old_tool_outputs, estimate_tokens,
+from agent_harness.runtime import events as ev
+from agent_harness.context.compact import (CLEARED, CompactionConfig, clear_old_tool_outputs, estimate_tokens,
                                    is_context_overflow)
-from agent_harness.loop import AgentContext, PermissionResult, compact_now, query
-from agent_harness.permissions import PermissionEngine
-from agent_harness.session import Session
+from agent_harness.runtime.loop import AgentContext, PermissionResult, compact_now, query
+from agent_harness.permission.engine import PermissionEngine
+from agent_harness.context.session import Session
 
 from .fake import FakeModel, call, text
 
@@ -161,7 +161,7 @@ async def test_manual_compact(tmp_path):
 
 @pytest.mark.asyncio
 async def test_summary_keeps_open_tasks(tmp_path):
-    from agent_harness.tasks import TaskStore
+    from agent_harness.task.store import TaskStore
     ctx, s = make(tmp_path, FakeModel(text("摘要"), text("摘要2")))
     ctx.use_tasks(TaskStore.for_workdir(tmp_path, "default"), 0)
     ctx.tasks.create("修 add")

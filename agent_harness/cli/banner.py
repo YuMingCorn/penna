@@ -7,7 +7,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from .render import ACCENT, kv_table, safe  # 主色、兩欄表格、字元降級都取自共用樣式層（render.py）
+from ..cli.render import ACCENT, kv_table, safe  # 主色、兩欄表格、字元降級都取自共用樣式層（render.py）
 
 
 class _Encoding:

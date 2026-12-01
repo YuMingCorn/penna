@@ -8,13 +8,13 @@ import subprocess
 
 import pytest
 
-from agent_harness import events as ev
-from agent_harness.loop import AgentContext, PermissionResult, query
-from agent_harness.permissions import PermissionEngine
-from agent_harness.session import Session
-from agent_harness.tasks import TaskStore
-from agent_harness.team import Team
-from agent_harness.worktree import WorktreeError, WorktreeManager
+from agent_harness.runtime import events as ev
+from agent_harness.runtime.loop import AgentContext, PermissionResult, query
+from agent_harness.permission.engine import PermissionEngine
+from agent_harness.context.session import Session
+from agent_harness.task.store import TaskStore
+from agent_harness.task.team import Team
+from agent_harness.task.worktree import WorktreeError, WorktreeManager
 
 from .fake import FakeModel, call, text
 from .test_team import RoutedModel, until

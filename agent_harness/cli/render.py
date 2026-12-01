@@ -18,7 +18,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from . import events as ev
+from ..runtime import events as ev
 
 RESULT_PREVIEW_LINES = 4
 ARG_PREVIEW_CHARS = 80

@@ -8,7 +8,7 @@ import tomllib
 from pathlib import Path
 
 import agent_harness
-from agent_harness import config
+from agent_harness.context import config
 
 PKG_DIR = Path(agent_harness.__file__).resolve().parent
 REPO_ROOT = PKG_DIR.parent
@@ -71,8 +71,8 @@ def test_gitignore_excludes_env_and_package_data_omits_env():
 def test_console_scripts_define_giga_and_giga_harness():
     pkg_toml = _load_toml(PKG_DIR / "pyproject.toml")
     scripts = pkg_toml["project"]["scripts"]
-    assert scripts.get("giga") == "agent_harness.cli:main"
-    assert scripts.get("giga-harness") == "agent_harness.cli:main"
+    assert scripts.get("giga") in ("agent_harness.cli:main", "agent_harness.cli.app:main")
+    assert scripts.get("giga-harness") in ("agent_harness.cli:main", "agent_harness.cli.app:main")
 
 
 def test_importing_agent_harness_does_not_import_demos_or_docs():

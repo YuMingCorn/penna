@@ -13,9 +13,9 @@ from __future__ import annotations
 import itertools
 from dataclasses import replace
 
-from . import events as ev
-from .session import Session
-from .tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, obj
+from ..runtime import events as ev
+from ..context.session import Session
+from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, obj
 
 EXCLUDED_TOOLS = {"Agent", "SpawnTeammate", "SendMessage", "MergeTaskWorktree"}
 RESULT_LIMIT = 100_000
@@ -30,7 +30,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
     counter = itertools.count(1)
 
     async def run(args: dict, tctx: ToolContext) -> ToolOutput:
-        from .loop import AgentContext, query  # 避免循環匯入
+        from ..runtime.loop import AgentContext, query  # 避免循環匯入
 
         parent: AgentContext | None = tctx.agent
         if parent is None:
@@ -42,13 +42,19 @@ def agent_tool(max_turns: int = 50) -> Tool:
         name = f"{parent.agent_name}.sub{next(counter)}" if parent.agent_name != "lead" else f"sub{next(counter)}"
 
         tools = ToolRegistry().add(*(t for t in parent.tools.tools.values() if t.name not in EXCLUDED_TOOLS))
+        node_hint = str(args.get("node") or args.get("tier") or "").strip()
+        pool = getattr(parent, "model_pool", None)
+        if pool is not None:
+            child_model = pool.for_tier(node_hint) if node_hint else pool.for_role("subagent")
+        else:
+            child_model = parent.model
         child = AgentContext(
-            workdir=parent.workdir, model=parent.model, tools=tools, permissions=parent.permissions,
+            workdir=parent.workdir, model=child_model, tools=tools, permissions=parent.permissions,
             jobs=parent.jobs, agent_name=name, max_turns=min(parent.max_turns, max_turns),
             system_prompt_extra=SUBAGENT_PROMPT, compaction=replace(parent.compaction),
             hooks=parent.hooks, project=parent.project, tasks=parent.tasks, stop_event="SubagentStop",
             browser=parent.browser, worktrees=parent.worktrees, language=parent.language,
-            usage=parent.usage)
+            usage=parent.usage, model_pool=pool)
         parent_session: Session | None = tctx.session
         if parent_session is not None:
             sess = Session(parent_session.path.with_name(f"{parent_session.id}.{name}.jsonl"),
@@ -81,6 +87,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
         "your own context small. The subagent cannot see this conversation, so the prompt must contain every "
         "detail it needs. Several Agent calls in one turn run in parallel.",
         obj({"description": {"type": "string", "description": "3-6 word summary shown to the user"},
-             "prompt": {"type": "string", "description": "Complete, self-contained task for the subagent"}},
+             "prompt": {"type": "string", "description": "Complete, self-contained task for the subagent"},
+             "node": {"type": "string", "description": "Optional model node name or tier ('primary', 'fast', 'low') to offload this subagent"}},
             ["description", "prompt"]),
         run, kind="other", read_only=True, auto_allow=True)

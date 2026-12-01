@@ -22,15 +22,18 @@ def normalize_base_url(url: str) -> str:
     """OpenAI 相容服務的位址通常要以 /v1 結尾；只填主機和埠（例如 http://10.0.0.5:8080）時自動補上。"""
     from urllib.parse import urlsplit, urlunsplit
 
-    url = url.strip().rstrip("/")
+    url = url.replace("\r", "").replace("\n", "").strip().rstrip("/")
     if not url:
         return DEFAULT_BASE_URL
     if "://" not in url:
         url = "http://" + url
     parts = urlsplit(url)
-    if parts.path in ("", "/"):
-        parts = parts._replace(path="/v1")
-    return urlunsplit(parts)
+    path = parts.path.rstrip("/")
+    if path == "":
+        path = "/v1"
+    parts = parts._replace(path=path)
+    out = urlunsplit(parts).rstrip("/")
+    return out if out not in ("http:", "https:") else DEFAULT_BASE_URL
 
 
 def user_config_dir() -> Path:
@@ -43,7 +46,7 @@ def user_env_path() -> Path:
 
 
 def env_template() -> str:
-    return Path(__file__).with_name(".env.example").read_text(encoding="utf-8")
+    return (Path(__file__).resolve().parents[1] / ".env.example").read_text(encoding="utf-8")
 
 
 def init_user_env() -> tuple[Path, bool]:
@@ -64,7 +67,7 @@ def load_env() -> list[str]:
     except ImportError:
         return []
     loaded = []
-    for path in (find_dotenv(usecwd=True), str(user_env_path()), str(Path(__file__).with_name(".env"))):
+    for path in (find_dotenv(usecwd=True), str(user_env_path()), str(Path(__file__).resolve().parents[1] / ".env")):
         if path and Path(path).is_file() and path not in loaded:
             load_dotenv(path, override=False)
             loaded.append(path)

@@ -9,12 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from agent_harness import events as ev
-from agent_harness.hooks import HookOutcome
-from agent_harness.loop import AgentContext, PermissionResult, query
-from agent_harness.permissions import PermissionEngine
-from agent_harness.session import Session
-from agent_harness.tasks import TaskError, TaskStore
+from agent_harness.runtime import events as ev
+from agent_harness.runtime.hooks import HookOutcome
+from agent_harness.runtime.loop import AgentContext, PermissionResult, query
+from agent_harness.permission.engine import PermissionEngine
+from agent_harness.context.session import Session
+from agent_harness.task.store import TaskError, TaskStore
 
 from .fake import FakeModel, call, text
 

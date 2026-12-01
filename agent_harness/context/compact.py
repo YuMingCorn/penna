@@ -16,7 +16,7 @@ import json
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
-from . import events as ev
+from ..runtime import events as ev
 
 CLEARED = "[舊的工具輸出已清除以節省上下文；需要的話請重新執行工具取得]"
 
@@ -44,6 +44,7 @@ class CompactionConfig:
     clear_at: int = 64_000          # 第 1 層門檻
     summarize_at: int = 100_000     # 第 2 層門檻
     keep_tool_results: int = 3      # 第 1 層保留最近幾筆工具輸出
+    keep_recent_turns: int = 2      # 第 2 層摘要後保留最近幾輪完整對話原文（避免遺忘剛改的檔與錯誤）
     max_query_tokens: int = 0       # 一次請求累計 token（prompt+completion）上限，0 = 不限
     repeat_failure_limit: int = 3   # 同一個呼叫失敗幾次後提醒模型換方法
 
@@ -101,6 +102,26 @@ async def summarize(model, system_prompt: str, messages: list[dict], extra_instr
     if not text:
         raise RuntimeError("模型回傳空白摘要")
     return text
+
+
+def select_recent_tail(messages: list[dict], keep_turns: int, max_tokens: int = 0) -> list[dict]:
+    """從對話尾端切出最近 keep_turns 輪完整（不拆散 tool_use / tool_result 配對）的訊息。"""
+    if keep_turns <= 0 or not messages:
+        return []
+    # 以每個 user 訊息作為一輪起點（確保不會從 tool 或沒有 user 的中間切開）
+    starts = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    if len(starts) <= 1:
+        return []
+    # 永遠不把整段對話全部原樣保留（至少要留下前面的歷史給摘要）
+    cut_candidates = starts[-keep_turns:]
+    for start in cut_candidates:
+        if start == 0:
+            continue
+        tail = [dict(m) for m in messages[start:]]
+        if max_tokens > 0 and estimate_tokens(tail) > max_tokens:
+            continue
+        return tail
+    return []
 
 
 def summary_message(summary: str, current_request: str, tasks: str = "") -> dict:

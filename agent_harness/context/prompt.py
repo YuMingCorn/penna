@@ -6,8 +6,8 @@ import platform
 import time
 from pathlib import Path
 
-from .config import DEFAULT_LANGUAGE
-from .tools.shell import Shell, current_shell
+from ..context.config import DEFAULT_LANGUAGE
+from ..tools.shell import Shell, current_shell
 
 BASE = """You are a coding agent running in the user's terminal, similar to Claude Code.
 You help with software engineering tasks by using the tools provided: read and search code before changing it, make focused edits, and run commands to verify your work.
@@ -85,8 +85,7 @@ def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None
     language = DEFAULT_LANGUAGE if language is None else language
     env = (f"<env>\nWorking directory: {workdir}\nIs git repo: {(Path(workdir) / '.git').exists()}\n"
            f"Platform: {platform.system().lower()}\nShell for the Bash tool: {shell.label}\n"
-           f"Today: {time.strftime('%Y-%m-%d')}\n"
-           f"Permission mode: {mode}\n</env>")
+           f"Today: {time.strftime('%Y-%m-%d')}\n</env>")
     guide = shell_guidance(shell)
     plan = ("\n\nYou are in PLAN MODE: only read-only tools work. Investigate, then present a plan "
             "and wait for the user to switch modes before changing anything." if mode == "plan" else "")
@@ -95,12 +94,9 @@ def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None
             "the classifier can tell what the user asked for; never assume a call is pre-approved."
             if mode == "auto" else "")
 
-    blocks: list[tuple[str, str]] = [("BASE 核心指令", BASE)]
-    if plan:
-        blocks.append(("plan 模式提示", plan.strip("\n")))
-    if auto:
-        blocks.append(("auto 模式提示", auto.strip("\n")))
-    blocks.append(("<env> 環境", env))
+    # KV-cache 友善排序：靜態前綴（BASE / <env> / shell-notes / language / extra）放前面，
+    # 動態區塊（Permission mode / plan / auto 提示）放尾端，避免 /mode 切換讓整個本機 KV cache 失效。
+    blocks: list[tuple[str, str]] = [("BASE 核心指令", BASE), ("<env> 環境", env)]
     if guide:
         blocks.append(("<shell-notes> shell 語法", "<shell-notes>\n" + guide + "\n</shell-notes>"))
     lang = language_block(language)
@@ -108,4 +104,9 @@ def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None
         blocks.append((f"<language> 思考語言：{language}", lang))
     if extra.strip():
         blocks.append(("專案上下文（說明檔 / Skill / 記憶）", extra.strip()))
+    blocks.append(("權限模式", f"Permission mode: {mode}"))
+    if plan:
+        blocks.append(("plan 模式提示", plan.strip("\n")))
+    if auto:
+        blocks.append(("auto 模式提示", auto.strip("\n")))
     return blocks

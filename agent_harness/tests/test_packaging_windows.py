@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from agent_harness import banner, config
-from agent_harness.permissions import is_read_only_bash
+from agent_harness.cli import banner
+from agent_harness.context import config
+from agent_harness.permission.engine import is_read_only_bash
 from agent_harness.tools.shell import Shell, decode, detect_shell
 
 GIT = r"C:\Program Files\Git\bin\bash.exe"
