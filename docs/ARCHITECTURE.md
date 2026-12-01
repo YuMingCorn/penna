@@ -409,10 +409,10 @@ flowchart TD
 | `input_layer.py`          | 466      | 互動輸入層：`Choice`、`InputRouter`（單一 stdin 讀取者、TTY `prompt_toolkit` 選單與補全、非 TTY 退回 `input()`） | rich、prompt_toolkit（選用） |
 | `tui/`（9 檔）            | 2913     | 四層終端 React 渲染器：`textwidth`/`style`/`cell`/`diff`/`term`（光柵）、`layout`（Flexbox）、`react`（調和與 hooks）、`components`（含大藍色 G `GigaHeader`） | 標準函式庫 |
 
-**21 個工具**：`Bash` `BashOutput` `KillShell` `Read` `Write` `Edit` `Glob` `Grep` `WebFetch` `Skill` `Memory` `TaskCreate` `TaskUpdate` `TaskList` `TaskGet` `Agent` `Browser` `SpawnTeammate` `SendMessage` `TeamStatus` `MergeTaskWorktree`。
+**24 個內建工具**：`Bash` `BashOutput` `KillShell` `Read` `Write` `Edit` `Glob` `Grep` `WebFetch` `Skill` `Memory` `TaskCreate` `TaskUpdate` `TaskList` `TaskGet` `Agent` `Browser` `SpawnTeammate` `SendMessage` `TeamStatus` `MergeTaskWorktree` `ToolSearch` `SymbolOutline` `RepoMap`（外加 `mcp.py` 動態載入的外部 MCP 工具）。
 
-**27 個斜線指令**（`/help` 由 `COMMANDS` 產生；別名 `/quit` `/q` `/tokens` `/cost` `/perm` `/rules` `/ls-sessions` `/config`）：
-`/help` `/menu` `/exit` `/plan` `/build` `/tasks` `/usage` `/status` `/context` `/session` `/sessions` `/new` `/resume` `/clear` `/compact` `/mode` `/permissions` `/allow` `/deny` `/tools` `/model` `/settings` `/thinking` `/language` `/hooks` `/team` `/worktrees`。
+**29 個斜線指令**（`/help` 由 `COMMANDS` 產生；別名 `/quit` `/q` `/tokens` `/cost` `/perm` `/rules` `/ls-sessions` `/config`）：
+`/help` `/menu` `/exit` `/plan` `/build` `/tasks` `/usage` `/status` `/context` `/session` `/sessions` `/new` `/resume` `/clear` `/compact` `/rewind` `/mode` `/permissions` `/allow` `/deny` `/tools` `/trust` `/model` `/settings` `/thinking` `/language` `/hooks` `/team` `/worktrees`。
 
 ---
 

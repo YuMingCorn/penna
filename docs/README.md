@@ -6,6 +6,8 @@ Use this index to find the right document for your task. When two documents disa
 
 | Goal | Document | Mode | Source of truth |
 |---|---|---|---|
+| Read the Traditional Chinese overview | [../README.zh-TW.md](../README.zh-TW.md) | Overview and How-to | `README.md` |
+| Install on Windows, build `.exe`/wheel, and configure IP or API key | [SETUP_AND_DISTRIBUTION.md](SETUP_AND_DISTRIBUTION.md) | How-to | `cli.py`, `settings.py`, `scripts/install_windows.ps1` |
 | Install, configure, and run CLI commands or Python API | [../agent_harness/README.md](../agent_harness/README.md) | How-to and Reference | `commands.py`, `.env.example` |
 | Understand package layers, imports, and data flow | [ARCHITECTURE.md](ARCHITECTURE.md) | Explanation | `agent_harness/` imports |
 | Check exact implemented behavior and current test counts | [status.md](status.md) | Reference | `status.md` and code |

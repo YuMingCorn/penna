@@ -36,6 +36,9 @@ from .settings import load_settings, local_settings_path
 from .tools.shell import current_shell
 
 def parse_args(argv=None) -> argparse.Namespace:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0].lower() == "harness":
+        raw = raw[1:]
     p = argparse.ArgumentParser(prog="giga", description="GIGA_Harness 本地 coding agent（在目前目錄工作）")
     p.add_argument("--version", action="version", version=f"giga {__version__}")
     p.add_argument("--init", action="store_true", help="建立使用者設定檔 ~/.giga/.env 後結束")
@@ -50,7 +53,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--no-thinking", action="store_true", help="不顯示模型思考內容")
     p.add_argument("--tui", action="store_true", help="啟用四層終端 React 渲染器顯示啟動畫面（也可設 AGENT_TUI=1）")
     p.add_argument("--trust", action="store_true", help="直接信任目標工作目錄（非互動模式與 CI 使用）")
-    return p.parse_args(argv)
+    return p.parse_args(raw)
 
 
 def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Session, Config]:

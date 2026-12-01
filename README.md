@@ -1,13 +1,15 @@
 # GIGA_Harness
 
-GIGA_Harness is a local coding agent that runs on OpenAI-compatible models such as Qwen on Strata. It provides a typed async-generator agent loop, 21 tools, six permission modes, three-layer context compaction, hooks, persistent memory, task dependency graphs, subagents, team mailboxes, git worktree isolation, a live status line, an interactive CLI input layer, and a four-layer terminal React renderer.
+[繁體中文 README](README.zh-TW.md) | [Windows Setup, Distribution & IP/API Key Guide](docs/SETUP_AND_DISTRIBUTION.md) | [Docs Index](docs/README.md)
+
+GIGA_Harness is a local coding agent that runs on OpenAI-compatible models such as Qwen on Strata or cloud APIs. It provides a typed async-generator agent loop, 24 built-in tools, deferred tool loading (`ToolSearch`), a JSON-RPC 2.0 MCP stdio client, AST symbol outline and `RepoMap`, six permission modes with a self-model classifier, a project-local folder trust gate, git-tree checkpointing (`/rewind`), three-layer context compaction, hooks, persistent memory, task dependency graphs, subagents, team mailboxes, git worktree isolation, a live status line, an interactive CLI input layer, and a four-layer terminal React renderer.
 
 - Package name: `giga` (`agent_harness` Python import package)
-- CLI commands: `giga`, `giga-harness`, or `python -m agent_harness`
+- CLI commands: `giga`, `giga-harness`, `giga harness`, or `python -m agent_harness`
 - Branding: `GIGA_Harness` with a blue `G` logo (`#3b82f6`)
 - Version: `0.8.0` (`agent_harness/__init__.py`)
 - Runtime requirements: Python 3.11 or newer, plus `openai`, `httpx`, `rich`, and `python-dotenv`
-- Architecture: hand-written async generator without LangGraph (see [ADR 0001](docs/adr/0001-async-generator-core-without-langgraph.md))
+- Architecture: six-domain design (UI, Tools, Tasks, State, Memory, Hooks) over a hand-written async generator (see [ADR 0001](docs/adr/0001-async-generator-core-without-langgraph.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
 
 ```text
 User -> cli.py / input_layer.py -> loop.query() -> model stream -> typed Event stream
@@ -101,20 +103,20 @@ Your model endpoint must support streaming OpenAI-compatible `/chat/completions`
 
 ## 4. CLI flags and slash commands
 
-Flags: `--init`, `-p` / `--print`, `--workdir`, `--mode`, `--base-url`, `--model`, `--api-key`, `--continue`, `--resume ID`, `--no-thinking`, `--tui`, `--version`.
+Flags: `--init`, `-p` / `--print`, `--workdir`, `--mode`, `--base-url`, `--model`, `--api-key`, `--continue`, `--resume ID`, `--no-thinking`, `--tui`, `--trust`, `--version`.
 
-Single-shot mode (`-p`) runs without interactive prompts and denies any tool call that requires confirmation. It exits with code `0` on `end_turn` and `1` otherwise.
+Single-shot mode (`-p`) runs without interactive prompts and denies any tool call that requires confirmation. Pass `--trust` (or set `AGENT_TRUST=1`) when targeting an untrusted folder in non-interactive mode. It exits with code `0` on `end_turn` and `1` otherwise.
 
-Interactive mode registers 26 slash commands in `agent_harness/commands.py` (`test_commands.py::test_help_lists_every_handler` enforces parity between `COMMANDS` and `HANDLERS`):
+Interactive mode registers 29 slash commands in `agent_harness/commands.py` (`test_commands.py::test_help_lists_every_handler` enforces parity between `COMMANDS` and `HANDLERS`):
 
 | Group | Commands |
 |---|---|
 | General | `/help`, `/menu`, `/exit` |
 | Plan and build | `/plan [request]`, `/build [instruction]`, `/tasks` |
 | Status | `/usage` (`/tokens`, `/cost`), `/status`, `/context`, `/session` |
-| Conversation | `/sessions`, `/new`, `/resume [id]`, `/clear`, `/compact [instruction]` |
-| Permissions | `/mode [mode]`, `/permissions` (`/perm`, `/rules`), `/allow <rule>`, `/deny <rule>`, `/tools` |
-| Configuration | `/model [name]`, `/thinking`, `/language [lang]`, `/hooks`, `/team`, `/worktrees` |
+| Conversation and rollback | `/sessions`, `/new`, `/resume [id]`, `/clear`, `/compact [instruction]`, `/rewind [id]` |
+| Permissions and trust | `/mode [mode]`, `/permissions` (`/perm`, `/rules`), `/allow <rule>`, `/deny <rule>`, `/tools`, `/trust [add|remove]` |
+| Configuration | `/model [name]`, `/settings [ip|api-key|model] [value]` (`/config`), `/thinking`, `/language [lang]`, `/hooks`, `/team`, `/worktrees` |
 
 Permission modes (rule checks always run before the mode default):
 
@@ -150,7 +152,7 @@ Run the full automated test suite from the repository root:
 python -m pytest agent_harness/tests -q
 ```
 
-All tests use scripted fake models in `agent_harness/tests/fake.py` and do not require a live LLM server. The suite collects 346 tests (`345 passed, 1 skipped` when Playwright Chromium is not installed).
+All tests run offline without a live LLM server. The suite executes 389 tests (`388 passed, 1 skipped` when Playwright Chromium is absent), including 9 Hypothesis property-based suites (1,350+ generated edge-case trials), 4 real-provider SSE cassette replay tests, and a real stdio MCP subprocess test. Live 8-task evaluation via `scripts/eval_closeness.py` scored `8 / 8` (`1.00` coding Closeness vs Claude Code baseline).
 
 ## 7. Packaging and distribution
 

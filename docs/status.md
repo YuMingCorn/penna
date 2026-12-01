@@ -449,7 +449,7 @@ python -m pytest agent_harness/tests -q      # 346 collected: 345 passed, 1 skip
 | `test_tui_react.py` | `h()`、hooks、keyed 調和、向上標髒與子樹 blit 指紋快取 |
 | `test_tui_components.py` | `Box`、`Text`、`ScrollBox` 裁切與 `_evict`、`Spinner`、`Dialog`、`Spacer`、`GigaHeader` |
 
-目前基線（2026-12-01，commit `227cfb9`）：`345 passed, 1 skipped, 0 failed, 0 warnings`。根目錄 `uv build --package giga --out-dir dist` 與乾淨 Python 3.12 venv wheel smoke test 皆已實測通過。
+目前基線（2026-12-01，commit `d6d8987`）：`388 passed, 1 skipped, 0 failed, 0 warnings`（內含 9 組 Hypothesis 屬性測試共 1,350+ 自動邊界案例、4 組 SSE Cassette 重播、真實子程序 MCP 測試、git-tree `/rewind` 測試與零 `.claude` 結構回歸測試）。實機 8 題全面評測（`scripts/eval_closeness.py`）為 `8 / 8`（100% PASS，coding Closeness = `1.00`）。根目錄 `uv build --package giga --out-dir dist` 與乾淨 Python 3.12 venv wheel smoke test 皆已實測通過。
 
 ## 4. 與設計文件的差異
 
