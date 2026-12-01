@@ -1,0 +1,466 @@
+"""互動輸入層（InputLayer）：統一管理終端機 stdin 讀取、選擇選單與斜線指令補全。
+
+設計原則：
+- 單一 stdin 擁有者：非 TTY 或未安裝 prompt_toolkit 時走原本的 input() daemon 執行緒；
+  TTY 且已安裝 prompt_toolkit 時改由 PromptSession 在單一 executor 執行緒讀取，絕不兩邊搶 stdin。
+- 非 TTY / -p 行為與既有 InputRouter 100% 相容。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any
+
+from rich.console import Console
+from rich.text import Text
+
+FALLBACK_NOTICE = "互動選單未啟用（未安裝 prompt_toolkit）"
+
+
+@dataclass
+class Choice:
+    """互動選單的單一選項。"""
+    key: str
+    label: str
+    description: str = ""
+    value: str | None = None
+
+    def resolved_value(self) -> str:
+        return self.key if self.value is None else self.value
+
+
+def _has_prompt_toolkit() -> bool:
+    try:
+        import prompt_toolkit  # noqa: F401
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _match_choice(raw: str, choices: list[Choice], *, default: str | None, allow_free_text: bool) -> str | None:
+    """比對文字輸入與選項清單；比對失敗且不允許自由文字時回傳 None。"""
+    ans = raw.strip()
+    if not ans:
+        if default is not None:
+            low_def = default.lower()
+            for ch in choices:
+                if ch.key.lower() == low_def or (ch.value is not None and ch.value.lower() == low_def):
+                    return ch.resolved_value()
+            return default
+        return "" if allow_free_text else None
+
+    low = ans.lower()
+    for ch in choices:
+        if ch.key.lower() == low:
+            return ch.resolved_value()
+    for ch in choices:
+        if ch.value is not None and ch.value.lower() == low:
+            return ch.resolved_value()
+    if ans.isdigit():
+        idx = int(ans)
+        if 1 <= idx <= len(choices):
+            return choices[idx - 1].resolved_value()
+    if allow_free_text:
+        return ans
+    return None
+
+
+class InputRouter:
+    """唯一讀 stdin 的地方。
+
+    - 非 TTY 或未安裝 prompt_toolkit：使用單一 daemon 執行緒跑 input() + _waiters / prompts 佇列。
+    - TTY 且已安裝 prompt_toolkit：使用 PromptSession（單一 executor 執行緒），提供斜線指令補全、
+      輸入歷史、反斜線多行續行與方向鍵互動選單。
+    """
+
+    def __init__(
+        self,
+        console: Console | None,
+        *,
+        commands: list[tuple[str, str]] | None = None,
+        force_fallback: bool = False,
+        stdin: Any = None,
+    ) -> None:
+        self.console = console
+        self.prompts: asyncio.Queue[str | None] = asyncio.Queue()
+        self._waiters: list[asyncio.Future[str]] = []
+        self._held: list[str] = []   # 中途打的斜線指令：先收著，等這次請求結束再執行
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self.eof = False
+        self._commands: list[tuple[str, str]] = list(commands or [])
+        self._force_fallback = force_fallback
+        self._stdin = stdin
+        self._started = False
+        self._tty_session: Any = None
+        self._tty_executor: ThreadPoolExecutor | None = None
+        self._tty_lock: asyncio.Lock | None = None
+
+    def _stdin_is_tty(self) -> bool:
+        stream = sys.stdin if self._stdin is None else self._stdin
+        isatty = getattr(stream, "isatty", None)
+        if not callable(isatty):
+            return False
+        try:
+            return bool(isatty())
+        except Exception:  # noqa: BLE001
+            return False
+
+    @property
+    def is_interactive_tty(self) -> bool:
+        if self._force_fallback:
+            return False
+        return self._stdin_is_tty() and _has_prompt_toolkit()
+
+    @property
+    def fallback_notice(self) -> str | None:
+        if not self._force_fallback and self._stdin_is_tty() and not _has_prompt_toolkit():
+            return FALLBACK_NOTICE
+        return None
+
+    def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        if self._started:
+            return
+        self._started = True
+        if self.is_interactive_tty:
+            self._tty_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="giga-tty-input")
+            self._tty_lock = asyncio.Lock()
+            self._tty_session = self._build_prompt_session()
+            return
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _build_prompt_session(self) -> Any:
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.completion import Completer, Completion
+        from prompt_toolkit.history import InMemoryHistory
+
+        commands = list(self._commands)
+
+        class SlashCommandCompleter(Completer):
+            def get_completions(self, document, complete_event):
+                text = document.text_before_cursor
+                if not text.startswith("/") or " " in text:
+                    return
+                low = text.lower()
+                for name, desc in commands:
+                    if name.lower().startswith(low):
+                        yield Completion(name, start_position=-len(text), display_meta=desc)
+
+        return PromptSession(
+            history=InMemoryHistory(),
+            completer=SlashCommandCompleter() if commands else None,
+            complete_while_typing=True,
+        )
+
+    def _reader(self) -> None:
+        while True:
+            try:
+                line: str | None = input()
+            except BaseException:  # noqa: BLE001  EOFError / KeyboardInterrupt
+                line = None
+            try:
+                self._loop.call_soon_threadsafe(self._deliver, line)
+            except RuntimeError:
+                return  # 事件迴圈已關閉
+            if line is None:
+                return
+
+    def _deliver(self, line: str | None) -> None:
+        if line is None:
+            self.eof = True
+            for fut in self._waiters:
+                if not fut.done():
+                    fut.set_exception(EOFError())
+            self._waiters.clear()
+            self.prompts.put_nowait(None)
+            return
+        while self._waiters:
+            fut = self._waiters.pop(0)
+            if not fut.done():
+                fut.set_result(line)
+                return
+        self.prompts.put_nowait(line)
+
+    async def _run_tty(self, fn) -> Any:
+        if self._tty_executor is None:
+            self._tty_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="giga-tty-input")
+        if self._tty_lock is None:
+            self._tty_lock = asyncio.Lock()
+        if self._tty_session is None:
+            self._tty_session = self._build_prompt_session()
+        loop = asyncio.get_running_loop()
+        async with self._tty_lock:
+            return await loop.run_in_executor(self._tty_executor, fn)
+
+    def _prompt_line_sync(self, prompt_text: str, *, default: str = "", use_completer: bool = False) -> str:
+        session = self._tty_session
+        kwargs: dict[str, Any] = {"default": default}
+        if not use_completer:
+            kwargs["completer"] = None
+        lines: list[str] = []
+        current_prompt = prompt_text
+        while True:
+            part = session.prompt(current_prompt, **kwargs)
+            kwargs["default"] = ""
+            kwargs["completer"] = None
+            if use_completer and part.endswith("\\"):
+                lines.append(part[:-1])
+                current_prompt = "... "
+                continue
+            lines.append(part)
+            break
+        return "\n".join(lines)
+
+    async def ask(self, prompt: str) -> str:
+        """權限詢問或其他單行輸入：印出提示並拿下一行。"""
+        if self.eof:
+            raise EOFError
+        if self.is_interactive_tty and self._started:
+            try:
+                return await self._run_tty(lambda: self._prompt_line_sync(prompt, use_completer=False))
+            except KeyboardInterrupt as exc:
+                raise EOFError from exc
+            except EOFError:
+                self.eof = True
+                raise
+        if self.console is not None:
+            self.console.print(prompt, end="")
+        fut = asyncio.get_running_loop().create_future()
+        self._waiters.append(fut)
+        return await fut
+
+    async def ask_text(self, prompt: str, *, default: str = "") -> str:
+        """向使用者詢問一段文字；留空時回傳 default。"""
+        if self.eof:
+            raise EOFError
+        if self.is_interactive_tty and self._started:
+            try:
+                ans = await self._run_tty(lambda: self._prompt_line_sync(prompt, default=default, use_completer=False))
+            except KeyboardInterrupt as exc:
+                raise EOFError from exc
+            except EOFError:
+                self.eof = True
+                raise
+            stripped = ans.strip()
+            return stripped if stripped else default
+
+        shown = f"{prompt} [{default}]: " if default and not prompt.rstrip().endswith(":") else prompt
+        if not shown.endswith(" "):
+            shown += " "
+        ans = (await self.ask(shown)).strip()
+        return ans if ans else default
+
+    def _tty_choice_sync(
+        self,
+        prompt: str,
+        choices: list[Choice],
+        *,
+        default: str | None,
+        allow_free_text: bool,
+    ) -> str:
+        from prompt_toolkit.application import Application
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.layout import Layout
+        from prompt_toolkit.layout.containers import Window
+        from prompt_toolkit.layout.controls import FormattedTextControl
+
+        idx = 0
+        if default is not None:
+            low_def = default.lower()
+            for i, ch in enumerate(choices):
+                if ch.key.lower() == low_def or (ch.value is not None and ch.value.lower() == low_def):
+                    idx = i
+                    break
+
+        state: dict[str, Any] = {"idx": idx, "free_mode": False, "free_buf": "", "result": None, "cancelled": False}
+
+        def render_text():
+            frags: list[tuple[str, str]] = [("bold", f"{prompt}\n")]
+            for i, ch in enumerate(choices):
+                pointer = "❯ " if i == state["idx"] and not state["free_mode"] else "  "
+                style = "reverse" if i == state["idx"] and not state["free_mode"] else ""
+                desc = f" — {ch.description}" if ch.description else ""
+                frags.append((style, f"{pointer}[{ch.key}] {ch.label}{desc}\n"))
+            if state["free_mode"]:
+                frags.append(("bold", f"輸入：{state['free_buf']}█\n"))
+            else:
+                hint = "↑/↓ 移動 · Enter 確認 · 直接按選項鍵"
+                if allow_free_text:
+                    hint += " · 按 : 進入自由輸入"
+                frags.append(("fg:#888888", hint))
+            return frags
+
+        kb = KeyBindings()
+
+        @kb.add("up")
+        def _up(event):
+            if not state["free_mode"]:
+                state["idx"] = (state["idx"] - 1) % len(choices)
+
+        @kb.add("down")
+        def _down(event):
+            if not state["free_mode"]:
+                state["idx"] = (state["idx"] + 1) % len(choices)
+
+        @kb.add("enter")
+        def _enter(event):
+            if state["free_mode"]:
+                state["result"] = state["free_buf"].strip()
+            else:
+                state["result"] = choices[state["idx"]].resolved_value()
+            event.app.exit()
+
+        @kb.add("c-c")
+        @kb.add("c-d")
+        def _cancel(event):
+            state["cancelled"] = True
+            event.app.exit()
+
+        @kb.add("escape")
+        def _esc(event):
+            if state["free_mode"]:
+                state["free_mode"] = False
+                state["free_buf"] = ""
+            else:
+                state["cancelled"] = True
+                event.app.exit()
+
+        @kb.add("backspace")
+        def _bs(event):
+            if state["free_mode"] and state["free_buf"]:
+                state["free_buf"] = state["free_buf"][:-1]
+
+        @kb.add("<any>")
+        def _any(event):
+            ch_in = event.data
+            if not ch_in or len(ch_in) != 1 or ord(ch_in) < 32:
+                return
+            if state["free_mode"]:
+                state["free_buf"] += ch_in
+                return
+            if allow_free_text and ch_in == ":":
+                state["free_mode"] = True
+                state["free_buf"] = ""
+                return
+            matched = _match_choice(ch_in, choices, default=None, allow_free_text=False)
+            if matched is not None:
+                state["result"] = matched
+                event.app.exit()
+
+        app = Application(
+            layout=Layout(Window(FormattedTextControl(render_text))),
+            key_bindings=kb,
+            full_screen=False,
+        )
+        app.run()
+        if state["cancelled"]:
+            raise EOFError
+        return str(state["result"] if state["result"] is not None else "")
+
+    async def ask_choice(
+        self,
+        prompt: str,
+        choices: list[Choice],
+        *,
+        default: str | None = None,
+        allow_free_text: bool = False,
+    ) -> str:
+        """讓使用者從選項清單挑一個值；TTY 用方向鍵選單，非 TTY 用文字編號／按鍵輸入。"""
+        if not choices:
+            raise ValueError("choices 不可為空")
+        if self.eof:
+            raise EOFError
+
+        if self.is_interactive_tty and self._started:
+            try:
+                return await self._run_tty(
+                    lambda: self._tty_choice_sync(prompt, choices, default=default, allow_free_text=allow_free_text)
+                )
+            except EOFError:
+                raise
+            except Exception:  # noqa: BLE001
+                pass  # 終端機不支援控制碼時退回文字選單
+
+        if self.console is not None:
+            if prompt:
+                self.console.print(Text(prompt))
+            for i, ch in enumerate(choices, 1):
+                line = Text(f"  {i}. [{ch.key}] {ch.label}")
+                if ch.description:
+                    line.append(f" — {ch.description}", style="dim")
+                if default is not None and (
+                    ch.key.lower() == default.lower()
+                    or (ch.value is not None and ch.value.lower() == default.lower())
+                ):
+                    line.append("（預設）", style="dim")
+                self.console.print(line, soft_wrap=True)
+
+        keys_hint = "/".join(ch.key for ch in choices)
+        prompt_str = f"  選擇 [{keys_hint}]" + (f" (預設 {default})" if default else "") + ": "
+        while True:
+            raw = await self.ask(prompt_str)
+            matched = _match_choice(raw, choices, default=default, allow_free_text=allow_free_text)
+            if matched is not None:
+                return matched
+            if self.console is not None:
+                self.console.print(Text(f"  請輸入有效選項（1-{len(choices)} 或 {keys_hint}）", style="yellow"))
+
+    async def next_prompt(self) -> str:
+        if not self.prompts.empty():
+            line = self.prompts.get_nowait()
+            if line is None:
+                raise EOFError
+            return line
+        if self.is_interactive_tty and self._started:
+            if self.eof:
+                raise EOFError
+            try:
+                return await self._run_tty(lambda: self._prompt_line_sync("\n> ", use_completer=True))
+            except KeyboardInterrupt:
+                return ""
+            except EOFError:
+                self.eof = True
+                raise
+        line = await self.prompts.get()
+        if line is None:
+            raise EOFError
+        return line
+
+    def drain_steer(self) -> list[str]:
+        """非阻塞取出已經打進來、還沒被讀走的輸入，當成這次請求的中途指示。
+
+        給 `AgentContext.steer` 用，所以必須非阻塞，而且不能吞掉 EOF 記號（None）——
+        原樣放回，主迴圈才會照常結束。
+        斜線指令不注入模型（那是 CLI 要做的事），先收進 `_held`，等這次請求結束再執行。
+        """
+        out: list[str] = []
+        eof_marker = False
+        while True:
+            try:
+                line = self.prompts.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if line is None:
+                eof_marker = True
+                break
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("/"):
+                self._held.append(line)
+                continue
+            out.append(line)
+        if eof_marker:
+            self.prompts.put_nowait(None)
+        return out
+
+    def take_held(self) -> list[str]:
+        """取出跑到一半時打進來的斜線指令（這次請求結束後依序執行）。"""
+        out, self._held = self._held, []
+        return out
+
+    pop_held = take_held
