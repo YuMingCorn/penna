@@ -356,6 +356,8 @@ def _classify_failure(exit_codes: list[int], runner_out: str, check_ok: bool) ->
     if check_ok:
         return "ok"
     low = runner_out.lower()
+    if "ratelimiterror" in low or "error code: 429" in low:
+        return "rate_limited"
     if any(k in low for k in ("connection error", "timed out", "connecterror", "apiconnectionerror", "cannot connect")):
         return "model_unreachable"
     if any(rc == 124 for rc in exit_codes):

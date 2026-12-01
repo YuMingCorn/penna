@@ -153,6 +153,7 @@ class _Call:
     args: dict | None = None
     error: str | None = None
     allowed: bool = False
+    extra_content: dict | None = None
     result: ToolOutput | None = None
 
 
@@ -401,7 +402,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                     elif isinstance(e, ev.ThinkingDelta):
                         thinking.append(e.text)
                     elif isinstance(e, ev.ToolCallStart):
-                        calls[e.index] = _Call(e.id, e.name, "")
+                        calls[e.index] = _Call(e.id, e.name, "", extra_content=e.extra_content)
                     elif isinstance(e, ev.ToolCallArgsDelta):
                         if e.index in calls:
                             calls[e.index].raw_args += e.text
@@ -431,9 +432,15 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
             msg: dict = {"role": "assistant", "content": final_text or None}
             ordered = [calls[i] for i in sorted(calls)]
             if ordered:
-                msg["tool_calls"] = [{"id": c.id, "type": "function",
-                                      "function": {"name": c.name, "arguments": c.raw_args or "{}"}}
-                                     for c in ordered]
+                msg["tool_calls"] = [
+                    {
+                        "id": c.id,
+                        "type": "function",
+                        "function": {"name": c.name, "arguments": c.raw_args or "{}"},
+                        **({"extra_content": c.extra_content} if c.extra_content else {}),
+                    }
+                    for c in ordered
+                ]
             if thinking:
                 msg["_thinking"] = "".join(thinking)
             session.append(msg)

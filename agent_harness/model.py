@@ -87,7 +87,7 @@ class OpenAIModel:
         return self.name
 
     async def stream(self, messages: list[dict], tools: list[dict]) -> AsyncIterator[Event]:
-        from openai import BadRequestError, NotFoundError
+        from openai import BadRequestError, NotFoundError, RateLimitError
 
         await self.resolve_name()
         async with self.semaphore:
@@ -97,18 +97,36 @@ class OpenAIModel:
                 kwargs["tools"] = tools
             if self._stream_usage:
                 kwargs["stream_options"] = {"include_usage": True}
-            try:
-                resp = await self.client.chat.completions.create(**kwargs)
-            except NotFoundError as e:
-                raise ModelEndpointError(
-                    f"{e}。找不到 {self.client.base_url}chat/completions："
-                    f"請確認 OPENAI_BASE_URL 是否正確（通常以 /v1 結尾），以及模型名稱 {self.name!r} 是否存在") from e
-            except BadRequestError as e:
-                if not self._stream_usage or "stream_options" not in str(e):
-                    raise
-                self._stream_usage = False  # 有些伺服器不認 stream_options
-                kwargs.pop("stream_options")
-                resp = await self.client.chat.completions.create(**kwargs)
+
+            resp = None
+            backoff = (4.0, 8.0, 16.0, 30.0)
+            for attempt in range(len(backoff) + 1):
+                try:
+                    resp = await self.client.chat.completions.create(**kwargs)
+                    break
+                except NotFoundError as e:
+                    raise ModelEndpointError(
+                        f"{e}。找不到 {self.client.base_url}chat/completions："
+                        f"請確認 OPENAI_BASE_URL 是否正確（通常以 /v1 結尾），以及模型名稱 {self.name!r} 是否存在") from e
+                except BadRequestError as e:
+                    if not self._stream_usage or "stream_options" not in str(e):
+                        raise
+                    self._stream_usage = False  # 有些伺服器不認 stream_options
+                    kwargs.pop("stream_options")
+                    resp = await self.client.chat.completions.create(**kwargs)
+                    break
+                except RateLimitError as e:
+                    if attempt >= len(backoff):
+                        raise
+                    wait = backoff[attempt]
+                    resp_obj = getattr(e, "response", None)
+                    ra = resp_obj.headers.get("retry-after") if resp_obj is not None else None
+                    if ra:
+                        try:
+                            wait = max(wait, min(float(ra), 60.0))
+                        except ValueError:
+                            pass
+                    await asyncio.sleep(wait)
 
             splitter = ThinkSplitter()
             seen: dict[int, str] = {}  # index -> tool call id
@@ -133,9 +151,12 @@ class OpenAIModel:
                 for tc in delta.tool_calls or []:
                     idx = tc.index if tc.index is not None else len(seen)
                     fn = tc.function
+                    tc_extra = getattr(tc, "model_extra", None) or {}
+                    extra_content = tc_extra.get("extra_content")
                     if idx not in seen:
                         seen[idx] = tc.id or f"call_{uuid.uuid4().hex[:12]}"
-                        yield ToolCallStart(index=idx, id=seen[idx], name=(fn.name if fn else "") or "")
+                        yield ToolCallStart(index=idx, id=seen[idx], name=(fn.name if fn else "") or "",
+                                            extra_content=extra_content)
                     if fn and fn.arguments:
                         yield ToolCallArgsDelta(index=idx, text=fn.arguments)
             for kind, text in splitter.flush():

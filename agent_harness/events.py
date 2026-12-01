@@ -42,6 +42,7 @@ class ToolCallStart(Event):
     index: int
     id: str
     name: str
+    extra_content: dict | None = None
     type: ClassVar[str] = "tool_call_start"
     is_delta: ClassVar[bool] = True
 
