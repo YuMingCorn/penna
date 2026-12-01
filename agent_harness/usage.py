@@ -95,3 +95,14 @@ class UsageLedger:
             out["tool_calls"] += u.tool_calls
         out["total_tokens"] = out["prompt_tokens"] + out["completion_tokens"]
         return out
+
+    def snapshot(self) -> dict:
+        """回傳純資料的即時用量快照（給狀態列與 UI 使用，不依賴 Rich）。
+
+        同一本帳本由 lead、子 agent、團隊成員共用（AgentContext.usage 指向同一個物件），
+        因此快照反映的是整個會話跨 agent 的合計。
+        """
+        out = self.totals()
+        out["last_turn"] = dict(self.last_turn)
+        out["last_prompt_tokens"] = self.last_prompt_tokens
+        return out

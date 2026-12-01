@@ -30,7 +30,7 @@ from .config import Config, init_user_env, load_env, normalize_base_url, user_en
 from .loop import AgentContext, PermissionResult, query, session_end, session_start
 from .model import OpenAIModel
 from .permissions import MODES, MODE_ALIASES, PermissionEngine, normalize_mode
-from .render import Renderer, fmt_args
+from .render import Renderer, fmt_args, status_line, task_status_bits
 from .session import Session
 from .settings import load_settings, local_settings_path
 from .tools.shell import current_shell
@@ -349,6 +349,50 @@ async def amain(argv=None) -> int:
     # 只有 lead 掛中途指示：成員與子 agent 的 ctx 各自建立，不共用這個佇列。
     ctx.steer = router.drain_steer
 
+    interactive_tty = sys.stdin.isatty()
+    _invalidate_tasks = lambda: None  # noqa: E731
+    if interactive_tty:
+        task_cache: list | None = None
+
+        def _get_tasks() -> list | None:
+            nonlocal task_cache
+            if app.ctx.tasks is None:
+                return None
+            if task_cache is None:
+                try:
+                    task_cache = app.ctx.tasks.list()
+                except Exception:  # noqa: BLE001
+                    task_cache = []
+            return task_cache
+
+        def _invalidate_tasks() -> None:
+            nonlocal task_cache
+            task_cache = None
+
+        _orig_handle = renderer.handle
+
+        def _handle_with_cache(e: ev.Event) -> None:
+            if isinstance(e, ev.TaskChanged):
+                _invalidate_tasks()
+            _orig_handle(e)
+
+        renderer.handle = _handle_with_cache
+        if team is not None:
+            team.on_event = renderer.handle
+
+        def _build_status() -> Text | None:
+            tasks = _get_tasks()
+            bits = task_status_bits(console, tasks) if tasks is not None else None
+            return status_line(
+                console,
+                task_bits=bits,
+                usage=app.ctx.usage.snapshot(),
+                ctx_tokens=context_estimate(app.ctx, app.session),
+                window=cfg.context_tokens,
+            )
+
+        renderer.status_fn = _build_status
+
     async def run_prompt(text: str) -> None:
         """跑一次使用者請求。Ctrl-C 只中斷這次請求，不結束整個 CLI。"""
         task = asyncio.create_task(run_once(text, ctx, session, renderer, can_use_tool))
@@ -376,6 +420,10 @@ async def amain(argv=None) -> int:
 
     try:
         while True:
+            if interactive_tty:
+                app.session = session
+                _invalidate_tasks()
+                renderer.print_status(inline=False)
             console.print("\n[bold]>[/bold] ", end="")
             try:
                 kind, line = await wait_prompt_or_mail(router, team)
