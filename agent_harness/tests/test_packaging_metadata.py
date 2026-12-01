@@ -1,0 +1,85 @@
+"""Packaging, uv workspace, and distribution metadata checks."""
+
+from __future__ import annotations
+
+import importlib
+import sys
+import tomllib
+from pathlib import Path
+
+import agent_harness
+from agent_harness import config
+
+PKG_DIR = Path(agent_harness.__file__).resolve().parent
+REPO_ROOT = PKG_DIR.parent
+
+
+def _load_toml(path: Path) -> dict:
+    return tomllib.loads(path.read_text(encoding="utf-8"))
+
+
+def test_version_and_cli_main_importable():
+    assert isinstance(agent_harness.__version__, str)
+    assert agent_harness.__version__.strip() != ""
+    cli = importlib.import_module("agent_harness.cli")
+    assert callable(getattr(cli, "main", None))
+
+
+def test_env_example_exists_and_env_template_reads_it():
+    env_example = PKG_DIR / ".env.example"
+    assert env_example.is_file()
+    template = config.env_template()
+    assert template == env_example.read_text(encoding="utf-8")
+    assert "OPENAI_BASE_URL" in template
+
+
+def test_pyproject_dependencies_match_requirements_txt():
+    pkg_toml = _load_toml(PKG_DIR / "pyproject.toml")
+    pyproject_deps = [dep.strip() for dep in pkg_toml["project"]["dependencies"]]
+
+    req_lines = (PKG_DIR / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    requirements_deps = [
+        line.strip()
+        for line in req_lines
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+    assert pyproject_deps == requirements_deps
+
+
+def test_root_pyproject_declares_uv_workspace():
+    root_toml = _load_toml(REPO_ROOT / "pyproject.toml")
+    assert root_toml["project"]["requires-python"] == ">=3.11"
+    members = root_toml["tool"]["uv"]["workspace"]["members"]
+    assert "agent_harness" in members
+
+
+def test_gitignore_excludes_env_and_package_data_omits_env():
+    gitignore_lines = [
+        line.strip()
+        for line in (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    ]
+    assert ".env" in gitignore_lines
+
+    pkg_toml = _load_toml(PKG_DIR / "pyproject.toml")
+    package_data = pkg_toml.get("tool", {}).get("setuptools", {}).get("package-data", {})
+    all_entries = [entry for entries in package_data.values() for entry in entries]
+    assert ".env" not in all_entries
+    assert ".env.example" in all_entries
+
+
+def test_console_scripts_define_giga_and_giga_harness():
+    pkg_toml = _load_toml(PKG_DIR / "pyproject.toml")
+    scripts = pkg_toml["project"]["scripts"]
+    assert scripts.get("giga") == "agent_harness.cli:main"
+    assert scripts.get("giga-harness") == "agent_harness.cli:main"
+
+
+def test_importing_agent_harness_does_not_import_demos_or_docs():
+    importlib.import_module("agent_harness")
+    forbidden = [
+        name
+        for name in sys.modules
+        if name in ("demos", "docs") or name.startswith(("demos.", "docs."))
+    ]
+    assert forbidden == []

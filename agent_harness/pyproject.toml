@@ -7,6 +7,15 @@ name = "giga"
 dynamic = ["version"]
 description = "仿 Claude Code 的本地 coding agent（OpenAI 相容模型，例如 Strata 上的 Qwen）"
 readme = "README.md"
+license = "MIT"
+authors = [{ name = "GIGA_Harness Contributors" }]
+keywords = ["agent", "cli", "coding-agent", "openai", "harness"]
+classifiers = [
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Development Tools",
+]
 requires-python = ">=3.11"
 dependencies = [
     "openai>=1.40",
@@ -18,9 +27,11 @@ dependencies = [
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-asyncio>=0.23"]
 browser = ["playwright>=1.40"]
+interactive = ["prompt_toolkit>=3"]
 
 [project.scripts]
 giga = "agent_harness.cli:main"
+giga-harness = "agent_harness.cli:main"
 
 # 這個資料夾本身就是 agent_harness 套件，所以把套件根目錄對應到 "."
 [tool.setuptools]
