@@ -122,6 +122,11 @@ class Config:
     team_max_members: int = 3
     worktrees: bool = True
     language: str = DEFAULT_LANGUAGE
+    # auto 模式的對話分類器：模型名稱留空 = 用 AGENT_MODEL 同一個模型
+    classifier_model: str = ""
+    classifier_timeout: float = 60.0
+    classifier_fail_limit: int = 2
+    classifier_retry_after: float = 60.0   # 連續失敗暫停後，過這麼久再試一次
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -149,6 +154,11 @@ class Config:
             team=env_bool("AGENT_TEAM", True),
             team_max_members=env_int("AGENT_TEAM_MAX_MEMBERS", 3),
             worktrees=env_bool("AGENT_WORKTREES", True),
+            # auto 模式的分類器：模型留空 = 用 AGENT_MODEL 同一個模型
+            classifier_model=env_str("AGENT_CLASSIFIER_MODEL"),
+            classifier_timeout=env_float("AGENT_CLASSIFIER_TIMEOUT", 60.0),
+            classifier_fail_limit=env_int("AGENT_CLASSIFIER_FAIL_LIMIT", 2),
+            classifier_retry_after=env_float("AGENT_CLASSIFIER_RETRY_AFTER", 60.0),
             # 明確設成空值（AGENT_LANGUAGE=）= 關閉語言區塊；完全沒設過才用預設值
             language=(os.environ.get("AGENT_LANGUAGE", DEFAULT_LANGUAGE).strip()
                       if "AGENT_LANGUAGE" in os.environ else DEFAULT_LANGUAGE),

@@ -57,12 +57,24 @@ _Avoid_: memory, checkpoint
 ### 權限
 
 **權限模式 (Permission Mode)**:
-決定沒有規則命中時工具呼叫預設如何處理的整體設定：default、acceptEdits、plan、bypass。
+決定沒有規則命中時工具呼叫預設如何處理的整體設定，共六種：default、acceptEdits、plan、bypassPermissions（舊別名 bypass）、dontAsk、auto。
 _Avoid_: level, profile
 
 **Plan 模式 (Plan Mode)**:
 只允許唯讀工具、禁止任何修改的權限模式。
 _Avoid_: dry run, read-only mode
+
+**dontAsk 模式**:
+一律放行、不再提示使用者，但每次放行仍發出 PermissionDecision 留下記錄的權限模式。
+_Avoid_: silent allow, auto-yes
+
+**auto 模式**:
+把本來要詢問的工具呼叫交給對話分類器判定 ALLOW／DENY／ASK 的權限模式；分類器失敗或回 ASK 就退回詢問使用者，它不是安全邊界。
+_Avoid_: AI 模式, smart allow
+
+**對話分類器 (Permission Classifier)**:
+auto 模式使用的獨立模型呼叫，看最近幾則對話與這次工具呼叫的參數，回一行判定與理由；有逾時與連續失敗上限。
+_Avoid_: guardrail, 安全濾網
 
 **權限規則 (Permission Rule)**:
 以「工具名(模式)」形式寫成的 allow、ask 或 deny 條目；判定時 deny 優先於硬拒絕清單、ask、allow，最後才看權限模式。

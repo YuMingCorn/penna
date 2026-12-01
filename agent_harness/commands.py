@@ -18,7 +18,7 @@ from rich.text import Text
 
 from .compact import estimate_text, estimate_tokens
 from .loop import AgentContext, compact_now, session_start
-from .permissions import normalize_mode, parse_rule
+from .permissions import MODE_LABELS, mode_table, normalize_mode, parse_rule
 from .render import (Renderer, bar_style, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section,
                      usage_bar)
 from .session import Session, sessions_dir
@@ -69,7 +69,7 @@ COMMANDS: list[Cmd] = [
     Cmd("/resume", "<id>", "接續指定的對話存檔", "session"),
     Cmd("/clear", "", "清空目前對話的上下文", "session"),
     Cmd("/compact", "[指示]", "立刻摘要壓縮目前對話", "session"),
-    Cmd("/mode", "<模式>", "切換權限模式：default | acceptEdits | plan | bypass", "perm"),
+    Cmd("/mode", "[模式]", "切換權限模式（不給參數＝列出六種模式）", "perm"),
     Cmd("/permissions", "", "列出權限模式與 allow / ask / deny 規則", "perm"),
     Cmd("/allow", "<規則>", "本次對話一律允許，例：/allow Bash(git *)", "perm"),
     Cmd("/deny", "<規則>", "本次對話一律拒絕，例：/deny Bash(rm *)", "perm"),
@@ -275,6 +275,7 @@ async def cmd_compact(app: App, args: str) -> Result:
 def cmd_plan(app: App, args: str) -> Result:
     """切到 plan 模式（唯讀）並請模型規劃。"""
     prev = app.ctx.permissions.mode
+    app.ctx.permissions.pre_plan_mode = prev
     app.ctx.permissions.mode = "plan"
     app.console.print("已切到 plan 模式（只讀；寫入類工具會被擋下）")
     ask = args.strip() or "根據目前對話的脈絡，提出接下來的執行計畫。"
@@ -286,27 +287,39 @@ def cmd_plan(app: App, args: str) -> Result:
 
 
 def cmd_build(app: App, args: str) -> Result:
-    """離開 plan 模式，請模型照計畫實作。"""
-    if app.ctx.permissions.mode == "plan":
-        app.ctx.permissions.mode = "default"
-        app.console.print("已切回 default 模式（寫入類工具會再詢問）")
+    """離開 plan 模式，還原原本的模式並請模型照計畫實作。"""
+    p = app.ctx.permissions
+    if p.mode == "plan":
+        back = p.pre_plan_mode or "default"
+        p.pre_plan_mode = None
+        p.mode = back
+        app.console.print(f"已切回 {back} 模式"
+                          + ("（寫入類工具會再詢問）" if back == "default" else ""))
     ask = args.strip() or "照你剛才提出的計畫實作，做完一步就簡短回報一次。"
     return Result(run_prompt=ask)
 
 
 def cmd_mode(app: App, args: str) -> Result:
-    try:
-        app.ctx.permissions.mode = normalize_mode(args.strip())
-    except ValueError as e:
-        app.console.print(Text(str(e), style="red"))
+    c = app.console
+    want = args.strip()
+    if not want:
+        c.print(f"目前權限模式：{app.ctx.permissions.mode}")
+        c.print(mode_table())
         return Result()
-    app.console.print(f"權限模式：{app.ctx.permissions.mode}")
+    try:
+        app.ctx.permissions.mode = normalize_mode(want)
+    except ValueError as e:
+        c.print(Text(str(e), style="red"))
+        c.print(mode_table())
+        return Result()
+    c.print(f"權限模式：{app.ctx.permissions.mode}")
     return Result()
 
 
 def cmd_permissions(app: App, args: str) -> Result:
     p, c = app.ctx.permissions, app.console
     c.print(f"權限模式：{p.mode}")
+    c.print(Text(f"  {MODE_LABELS[p.mode]}", style="dim"))
     for label, rules in (("allow", p.allow), ("本次對話 allow", p.session_allow),
                          ("ask", p.ask), ("deny", p.deny)):
         c.print(f"  {label}：", end="")
@@ -357,6 +370,10 @@ async def cmd_model(app: App, args: str) -> Result:
     app.ctx.model.name = args.strip()
     resolve = getattr(app.ctx.model, "resolve_name", None)   # 測試用的假模型可能沒實作
     name = await resolve() if resolve else app.ctx.model.name
+    # auto 模式的分類器用的是另一個模型實例；除非另有指定 AGENT_CLASSIFIER_MODEL，跟著換
+    classifier = getattr(app.ctx.permissions, "classifier", None)
+    if classifier is not None and getattr(app.cfg, "classifier_model", "") == "":
+        classifier.model.name = args.strip()
     app.console.print(f"已切換模型：{name}")
     return Result()
 

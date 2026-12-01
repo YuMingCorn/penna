@@ -239,10 +239,15 @@ flowchart TD
     B --> C["2. 逐一判定"]
 
     C --> C1["PreToolUse hook（matcher 比對工具名）"]
-    C1 --> C2{"permissions.check()"}
+    C1 --> C2{"permissions.check_async()<br/>（六種模式，見 status.md §2.4）"}
     C2 -->|"deny 規則 / 硬拒絕清單"| DENY["deny（hook 無法覆蓋）"]
-    C2 -->|"allow / acceptEdits / bypass / 唯讀白名單"| OK["allowed"]
+    C2 -->|"allow / acceptEdits / bypassPermissions / 唯讀白名單"| OK["allowed"]
+    C2 -->|"dontAsk 放行（record=True）"| OKR2["仍送出 PermissionDecision<br/>source=mode"] --> OK
     C2 -->|"ask"| ASK["送出 PermissionRequest<br/>+ Notification hook"]
+    C2 -.->|"ask 且 mode=auto"| CL["classifier.py 對話分類器<br/>ALLOW / DENY / ASK"]
+    CL -->|"ALLOW（record=True）"| OKC["PermissionDecision<br/>source=classifier"] --> OK
+    CL -->|"DENY"| DENY
+    CL -.->|"ASK / 失敗 / 逾時"| ASK
     ASK --> ASK1{"can_use_tool 回呼"}
     ASK1 -->|"None（-p 非互動）"| DENY
     ASK1 -->|"y"| OK
@@ -372,7 +377,8 @@ flowchart TD
 | `loop.py`                 | 596      | `query()`、`AgentContext`（`use_tasks`/`use_team`/`use_worktrees`/`use_browser`/`use_project`/`enable_subagents`/`for_workdir`）、`system_prompt_blocks()`、`_run_tools()`、`_compact()`、`compact_now()`、`session_start/end()` | 幾乎全部                                   |
 | `commands.py`             | 568      | 25 個斜線指令與 `COMMANDS`／`HANDLERS`／`ALIASES`、`App`（指令能看到的一切）、`Result(exit, run_prompt)`、`context_estimate()`（與壓縮同一算法）                                                                                       | loop、session、compact、permissions、render |
 | `cli.py`                  | 349      | 參數、`build()` 組裝 ctx、`InputRouter`（唯一讀 stdin 的地方）、`wait_prompt_or_mail()`（lead 收信喚醒）、`make_permission_prompt()`、Ctrl-C 只中斷當次請求                                                                                                       | loop、commands、model、perms、team、worktree、browser |
-| `permissions.py`          | 446      | 規則解析（`Bash(x:*)`、`Read(**)`、`WebFetch(domain:)`）、四種模式、硬拒絕清單、唯讀白名單、`suggest_rules()`/`remember()`                                                                                                | tools.base、tools.web、settings          |
+| `permissions.py`          | 542      | 規則解析（`Bash(x:*)`、`Read(**)`、`WebFetch(domain:)`）、**六種模式**（`MODES`／`MODE_LABELS`／`mode_table()`）、硬拒絕清單、唯讀白名單、`suggest_rules()`/`remember()`；`check()` 同步、`check_async()` 多支援 `auto` 分類器                                                                 | tools.base、tools.web、settings          |
+| `classifier.py`           | 111      | `auto` 模式的對話分類器：`PermissionClassifier.classify()`（單並行、逾時）、`context_window()`、`parse_verdict()`                                                                                              | events、model                          |
 | `events.py`               | 265      | 28 個事件類別（含基底 `Event`）＝資料契約                                                                                                                                                                      | —                                      |
 | `hooks.py`                | 258      | `HookManager`：settings.json 的 shell 指令與 Python 函式、matcher 正規式、exit 2 / stdout JSON → `HookOutcome`                                                                                              | tools.shell                            |
 | `team.py`                 | 351      | `Mailbox`/`Teammate`/`Team`：成員派生、協定訊息（shutdown / plan approval）、閒置自動認領、`SpawnTeammate`/`SendMessage`/`TeamStatus`                                                                               | loop、session、tasks、tools.worktree      |
@@ -417,6 +423,7 @@ flowchart TD
 | `test_commands.py`                                    | `commands.py`（`COMMANDS` 與 `HANDLERS` 一致、各指令行為、上下文估計） |
 | `test_model_and_tools.py`                             | `model.py`、`thinking.py`、`tools/bash·files·web` |
 | `test_permissions.py`                                 | `permissions.py`、`settings.py`                  |
+| `test_permission_modes.py`                            | 六種模式的行為：`dontAsk` 記錄、`auto` 分類器（`classifier.py`）、`/mode`、`/plan`→`/build` 還原 |
 | `test_compact.py`                                     | `compact.py`、`loop._compact()`                  |
 | `test_hooks.py`                                       | `hooks.py` 與迴圈各時點                               |
 | `test_context.py`                                     | `context.py`、`tools/project.py`                 |

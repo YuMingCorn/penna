@@ -78,11 +78,16 @@ stateDiagram-v2
         ask規則 --> 詢問: 命中
         ask規則 --> allow規則: 未命中
         allow規則 --> 允許: 命中（複合指令每段都要命中）
-        allow規則 --> bypass: 未命中
-        bypass --> 允許: bypass 模式
-        bypass --> 工具預設: 否
+        allow規則 --> 模式層: 未命中
+        模式層 --> 允許: bypassPermissions 模式
+        模式層 --> 工具預設: 其他模式
         工具預設 --> 允許: 工作區內唯讀 / acceptEdits 下的編輯
         工具預設 --> 詢問: 其他（含讀工作區外）
+        詢問 --> 分類器: auto 模式（check_async）
+        分類器 --> 允許: ALLOW（record=True，source=classifier）
+        分類器 --> 拒絕: DENY
+        分類器 --> 詢問: ASK／失敗／逾時／已停用
+        詢問 --> 允許: dontAsk 模式（record=True，source=mode）
     }
 
     state 詢問 {

@@ -534,7 +534,7 @@ async def _run_tools(calls: list[_Call], ctx: AgentContext, can_use_tool: CanUse
             yield e
         if results.stop:
             hook_stop.append(results.stop.stop_reason)
-        d = ctx.permissions.check(tool, c.args)
+        d = await ctx.permissions.check_async(tool, c.args, session.messages)
         hook_decision = results.permission_decision
         if d.verdict != "deny":   # deny 規則與硬拒絕清單永遠優先於 hook
             if results.blocked:
@@ -572,6 +572,9 @@ async def _run_tools(calls: list[_Call], ctx: AgentContext, can_use_tool: CanUse
                                         reason=d.reason, source=d.source)
         else:
             c.allowed = True
+            if d.record:   # dontAsk 模式：不詢問，但仍要留下記錄
+                yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name, verdict="allow",
+                                            reason=d.reason, source=d.source)
 
     # 3) 執行：連續的唯讀呼叫並行，其餘依序
     queue: asyncio.Queue[ev.Event] = asyncio.Queue()

@@ -1,7 +1,7 @@
 """終端機介面：giga（或 python -m agent_harness）
 
 互動模式下的指令見 /help（實作在 commands.py）。
--p "提示" 為單次執行（需要確認的工具一律拒絕，可搭配 --mode acceptEdits / bypass）。
+-p "提示" 為單次執行（需要確認的工具一律拒絕，可搭配 --mode acceptEdits / dontAsk / bypassPermissions）。
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from .tools.browser import BrowserSession, PlaywrightBackend
 from .config import Config, init_user_env, load_env, normalize_base_url, user_env_path
 from .loop import AgentContext, PermissionResult, query, session_end, session_start
 from .model import OpenAIModel
-from .permissions import MODES, PermissionEngine, normalize_mode
+from .permissions import MODES, MODE_ALIASES, PermissionEngine, normalize_mode
 from .render import Renderer, fmt_args
 from .session import Session
 from .settings import load_settings, local_settings_path
@@ -41,7 +41,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--init", action="store_true", help="建立使用者設定檔 ~/.giga/.env 後結束")
     p.add_argument("-p", "--print", dest="prompt", help="單次執行這個提示後結束")
     p.add_argument("--workdir", help="工作目錄（預設：目前目錄）")
-    p.add_argument("--mode", choices=list(MODES) + ["bypassPermissions"])
+    p.add_argument("--mode", choices=list(MODES) + list(MODE_ALIASES))
     p.add_argument("--base-url")
     p.add_argument("--model")
     p.add_argument("--api-key")
@@ -71,6 +71,15 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     perms.local_settings = local_settings_path(cfg.workdir)
     model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key, model=cfg.model,
                         temperature=cfg.temperature, max_concurrency=cfg.max_concurrent_model_calls)
+    if mode == "auto":
+        # auto 模式：本來要詢問的呼叫交給一個獨立、單並行的分類器模型判定（見 classifier.py）
+        from .classifier import PermissionClassifier
+        classifier_model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key,
+                                       model=cfg.classifier_model or cfg.model,
+                                       temperature=0.0, max_concurrency=1)
+        perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout)
+        perms.classifier_fail_limit = cfg.classifier_fail_limit
+        perms.classifier_retry_after = cfg.classifier_retry_after
     compaction = CompactionConfig.for_window(cfg.context_tokens, cfg.compact_clear_tokens,
                                              cfg.compact_summary_tokens, cfg.max_query_tokens)
     ctx = AgentContext(workdir=cfg.workdir, model=model, permissions=perms, max_turns=cfg.max_turns,
@@ -80,6 +89,9 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     for err in ctx.project.errors:
         console.print(Text(f"Skill 讀取問題：{err}", style="yellow"))
     ctx.use_tasks(TaskStore.for_workdir(cfg.workdir, cfg.task_list), cfg.task_reminder_turns)
+    if perms.classifier is not None:
+        # 分類器的 token 也算進帳本（/usage 會多一列 classifier）
+        perms.classifier.on_usage = lambda p, c: ctx.usage.call("classifier", p, c)
     ctx.enable_subagents(cfg.subagent_max_turns)
     if cfg.worktrees:
         ctx.use_worktrees(WorktreeManager(cfg.workdir))

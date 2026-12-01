@@ -21,7 +21,7 @@ from . import events as ev
 
 RESULT_PREVIEW_LINES = 4
 ARG_PREVIEW_CHARS = 80
-ACCENT = "#d97757"          # 與啟動畫面同一個主色（banner.py 匯入它）
+ACCENT = "#3b82f6"          # GIGA_Harness 主色（大藍色 G，banner.py 匯入它）
 
 
 # ---- 共用樣式層 ----------------------------------------------------------

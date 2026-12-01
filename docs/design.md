@@ -57,8 +57,8 @@ async def query(
 ## 4. 權限治理
 
 - 規則格式沿用 Claude Code，寫在 settings.json：`allow` / `ask` / `deny`，例如 `Bash(git status:*)`、`Edit(src/**)`。
-- 判定順序：deny → 硬拒絕清單 → ask → allow → 權限模式預設。
-- 權限模式：`default`、`acceptEdits`、`plan`（只能讀）、`bypass`。
+- 判定順序：deny → 硬拒絕清單 → ask → allow → 權限模式預設（規則層永遠優先於模式）。
+- 權限模式（六種，說明見 `MODE_LABELS`）：`default`、`acceptEdits`、`plan`（只能讀）、`bypassPermissions`（舊別名 `bypass`）、`dontAsk`（全部允許但仍發出 `PermissionDecision` 記錄）、`auto`（本來要詢問的呼叫交給對話分類器判定，失敗或回 ASK 就退回詢問）。
 - 需要確認時，迴圈先送出 `PermissionRequest` 事件，再 `await can_use_tool(...)`。子 agent 和團隊成員的詢問也都走同一個回呼，標明發出者；CLI 依序詢問使用者。
 
 ## 5. Hooks

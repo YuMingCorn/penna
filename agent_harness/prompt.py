@@ -90,10 +90,16 @@ def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None
     guide = shell_guidance(shell)
     plan = ("\n\nYou are in PLAN MODE: only read-only tools work. Investigate, then present a plan "
             "and wait for the user to switch modes before changing anything." if mode == "plan" else "")
+    auto = ("\n\nPermission mode is AUTO: calls that would normally prompt are judged by a permission "
+            "classifier, which may allow, deny, or still ask. Write your plan in your reply as usual, so "
+            "the classifier can tell what the user asked for; never assume a call is pre-approved."
+            if mode == "auto" else "")
 
     blocks: list[tuple[str, str]] = [("BASE 核心指令", BASE)]
     if plan:
         blocks.append(("plan 模式提示", plan.strip("\n")))
+    if auto:
+        blocks.append(("auto 模式提示", auto.strip("\n")))
     blocks.append(("<env> 環境", env))
     if guide:
         blocks.append(("<shell-notes> shell 語法", "<shell-notes>\n" + guide + "\n</shell-notes>"))

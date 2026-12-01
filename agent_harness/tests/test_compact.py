@@ -64,7 +64,9 @@ async def test_clear_layer_replaces_old_tool_outputs(tmp_path):
     model = FakeModel(call("Read", {"file_path": "big.txt"}, "c1"),
                       call("Read", {"file_path": "big.txt"}, "c2"),
                       text("讀完了"))
-    ctx, s = make(tmp_path, model, clear_at=1200, summarize_at=10**9, keep_tool_results=1)
+    ctx, s = make(tmp_path, model, clear_at=10**9, summarize_at=10**9, keep_tool_results=1)
+    base = estimate_tokens([{"role": "system", "content": ctx.system_prompt()}])
+    ctx.compaction = CompactionConfig(clear_at=base + 1100, summarize_at=10**9, keep_tool_results=1)
     events = await collect(query("讀兩次", ctx=ctx, session=s))
     assert of(events, ev.CompactionStarted)[0].kind == "clear"
     done = of(events, ev.CompactionDone)[0]

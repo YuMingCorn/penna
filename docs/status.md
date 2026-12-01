@@ -96,12 +96,28 @@ Shell（`tools/shell.py`）：Linux/macOS 用 `/bin/sh`。Windows 依序找 `GIG
 
 ### 2.4 權限（`permissions.py`、`settings.py`）
 
-判定順序（`PermissionEngine.check`）：
+判定順序（同步用 `PermissionEngine.check`；Agent 迴圈用 `check_async`，差在 `auto` 模式會 await 分類器）：
 
 ```
 deny 規則 → 硬拒絕清單 → 工具 auto_allow → plan 模式擋非唯讀 → ask 規則
-→ allow 規則（含 settings 與本次對話記住的）→ bypass 模式 → 各類工具預設
+→ allow 規則（含 settings 與本次對話記住的）→ bypassPermissions 模式
+→ 各類工具預設 →（預設為 ask 且模式是 auto 時）對話分類器
 ```
+
+六種權限模式（`MODES`；說明存在 `MODE_LABELS`，`/mode` 與 `/permissions` 直接讀它，`mode_table()` 產生表格）：
+
+| 模式 | 行為 | 備註 |
+|---|---|---|
+| `default` | 標準互動模式，使用者逐一批准每個操作 | |
+| `acceptEdits` | 檔案編輯自動批准；其他所有變更操作需提示 | 見下表 edit 列 |
+| `plan` | 唯讀，所有變更操作被阻擋 | 唯讀判定含 `Browser(navigate)` |
+| `bypassPermissions` | 一切允許、不檢查 | 舊別名 `bypass`；deny 規則與硬拒絕清單仍生效 |
+| `dontAsk` | 全部允許、不提示使用者，但仍記錄 | 放行時 `Decision.record=True`，迴圈仍發出 `PermissionDecision`（`source="mode"`）；`team`／`git_merge` 仍要確認 |
+| `auto` | 本來要詢問的呼叫交給對話分類器（LLM）決定 | 見下 |
+
+`auto` 模式（`classifier.py`）：`PermissionClassifier.classify(tool, args, context)` 用獨立、低溫、單並行的 `OpenAIModel`（`AGENT_CLASSIFIER_MODEL` 留空＝同一個模型），上下文取最近 8 則 user／assistant 訊息（單則截 1200 字元），要求回一行 `ALLOW`／`DENY`／`ASK` 加理由。只接管 `default` 會詢問的呼叫；回 `ASK`、解析失敗、逾時（`AGENT_CLASSIFIER_TIMEOUT`，預設 20 秒）或拋錯都退回詢問，連續失敗 `AGENT_CLASSIFIER_FAIL_LIMIT`（預設 2）次後停用改回逐一詢問，成功一次即重置計數。判定為 allow／deny 時 `record=True`、`source="classifier"`，token 記在帳本的 `classifier` 列。分類器不是安全邊界：deny 規則、硬拒絕清單、`plan` 的唯讀限制都在它之前。
+
+`/plan` 把切換前的模式存進 `PermissionEngine.pre_plan_mode`，`/build` 還原它（不再一律掉回 `default`）。
 
 各類工具預設：
 
@@ -404,6 +420,7 @@ cd /d/vscode_project/agent_harness && python -m pytest agent_harness/tests -q   
 | `test_core.py` | 迴圈、權限詢問、平行唯讀、背景工作通知、中斷與接續 |
 | `test_commands.py` | `COMMANDS` 與 `HANDLERS` 一致（加指令忘了列進 `/help` 會失敗）、各指令行為、`context_estimate()` |
 | `test_permissions.py` | 規則語法、模式、路徑規則（含 Windows 磁碟機）、唯讀白名單、工作區外讀取、一律允許與存檔 |
+| `test_permission_modes.py` | 六種模式的行為：`dontAsk` 放行仍發 `PermissionDecision`、`auto` 只接管詢問（規則優先）、分類器 allow/deny/ask／失敗退避／逾時／解析失敗、`parse_verdict()`、`context_window()`、`/mode` 列表與別名、`/plan`→`/build` 還原模式 |
 | `test_hooks.py` | 協定解析、matcher、設定載入、shell hook 的 stdin/環境變數/逾時，以及各事件接到迴圈後的效果 |
 | `test_context.py` | 說明檔順序與優先度、`@import`、長度上限、frontmatter、Skill 載入與覆蓋、Memory 讀寫與索引、索引行數上限 |
 | `test_tasks.py` | 依賴圖、循環拒絕、認領衝突、6 程序併發認領、殘留鎖、任務工具事件、TaskCompleted 阻擋、提醒時機、子 agent 的獨立上下文／權限轉送／並行／plan 模式 |

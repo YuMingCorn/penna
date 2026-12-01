@@ -42,7 +42,10 @@ def test_modes(tmp_path):
     assert v(eng(tmp_path, "plan"), "Bash", command="make") == "deny"
     assert v(eng(tmp_path, "bypass"), "Bash", command="make") == "allow"
     assert v(eng(tmp_path, "bypass"), "Bash", command="sudo make") == "deny"
-    assert eng(tmp_path, "bypassPermissions").mode == "bypass"
+    assert eng(tmp_path, "bypassPermissions").mode == "bypassPermissions"
+    assert eng(tmp_path, "bypass").mode == "bypassPermissions"   # 舊名稱仍是別名
+    assert eng(tmp_path, "dontAsk").mode == "dontAsk"
+    assert eng(tmp_path, "auto").mode == "auto"
     with pytest.raises(ValueError):
         eng(tmp_path, "yolo")
 

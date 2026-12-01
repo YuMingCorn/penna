@@ -85,7 +85,11 @@ notepad $HOME\.giga\.env
 | `AGENT_TEAM` | `true` | 是否提供團隊工具（`SpawnTeammate`、`SendMessage`、`TeamStatus`） |
 | `AGENT_TEAM_MAX_MEMBERS` | `3` | 同時在線的團隊成員上限 |
 | `AGENT_WORKTREES` | `true` | `isolation=worktree` 的任務是否建立 git worktree、是否提供 `MergeTaskWorktree` |
-| `AGENT_MODE` | `default` | 權限模式：`default` `acceptEdits` `plan` `bypass` |
+| `AGENT_MODE` | `default` | 權限模式：`default` `acceptEdits` `plan` `bypassPermissions` `dontAsk` `auto`（`bypass` 是舊別名） |
+| `AGENT_CLASSIFIER_MODEL` | 空 | `auto` 模式的對話分類器用哪個模型；留空 = 用 `AGENT_MODEL` 同一個 |
+| `AGENT_CLASSIFIER_TIMEOUT` | `60` | 分類器單次判定的秒數上限，逾時就改回詢問 |
+| `AGENT_CLASSIFIER_FAIL_LIMIT` | `2` | 分類器連續失敗幾次就暫停（改回逐一詢問）；`0` = 不因失敗暫停 |
+| `AGENT_CLASSIFIER_RETRY_AFTER` | `60` | 暫停多久之後再給分類器一次機會（秒） |
 | `AGENT_WORKDIR` | 目前目錄 | 工作目錄 |
 | `AGENT_MAX_TURNS` | `100` | 單次請求的模型呼叫輪數上限 |
 | `AGENT_MAX_CONCURRENT_MODEL_CALLS` | `2` | 全域同時模型呼叫上限（lead、子 agent、團隊成員共用） |
@@ -123,6 +127,25 @@ notepad $HOME\.giga\.env
 | `Browser(domain:x.com)` | 瀏覽器在該網域上的所有動作 |
 
 判定順序與各工具的預設行為見 [status.md §2.4](../docs/status.md#24-權限permissionspysettingspy)。
+
+### 六種權限模式
+
+規則層（`deny` → 硬拒絕清單 → 工具自帶放行 → `plan` 唯讀限制 → `ask` → `allow`）永遠優先於模式；
+建立團隊成員與合併 worktree（`NO_ALWAYS_KINDS`）在任何模式下都要使用者親自確認。
+
+| 模式 | 行為 |
+|---|---|
+| `default` | 標準互動模式。使用者逐一批准每個操作。 |
+| `acceptEdits` | 檔案編輯自動批准；其他所有變更操作需提示。 |
+| `plan` | 唯讀。所有變更操作被阻擋。 |
+| `bypassPermissions` | 一切允許。不檢查。僅內部/測試用。 |
+| `dontAsk` | 全部允許，但仍記錄。不提示使用者。 |
+| `auto` | 對話分類器（LLM）決定允許/拒絕。 |
+
+- `bypass` 是 `bypassPermissions` 的舊別名，`--mode bypass` 與 `/mode bypass` 仍可用。
+- `dontAsk` 與 `auto` 放行時仍會發出 `PermissionDecision` 事件（`source` 各為 `mode`／`classifier`），記錄與 `/usage` 才看得出「是誰放行的」。
+- `auto` 只接管「本來要詢問」的呼叫：判定 `ASK`、逾時或出錯就退回詢問，連續失敗 `AGENT_CLASSIFIER_FAIL_LIMIT` 次後整個停用。分類器不是安全邊界，危險指令在它之前就被 deny 規則與硬拒絕清單擋掉。
+- `/plan` 會記住之前的模式，`/build` 還原它（不會一律掉回 `default`）。
 
 ### Hooks
 
@@ -208,7 +231,7 @@ giga --workdir D:\code\repo
 | `/resume <id>` | 接續指定的對話存檔 |
 | `/clear` | 清空目前對話的上下文 |
 | `/compact [指示]` | 立即摘要壓縮；`[指示]` 會當成摘要的額外要求（例：`/compact 保留所有檔案路徑`） |
-| `/mode <模式>` | 切換權限模式：`default` `acceptEdits` `plan` `bypass` |
+| `/mode [模式]` | 切換權限模式；不給參數就列出六種模式與說明 |
 | `/permissions` | 列出權限模式與 allow / ask / deny 規則（別名 `/perm`、`/rules`） |
 | `/allow <規則>` | 本次對話一律允許，例：`/allow Bash(git *)` |
 | `/deny <規則>` | 本次對話一律拒絕，例：`/deny Edit(src/**)` |

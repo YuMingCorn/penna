@@ -7,7 +7,15 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from .render import ACCENT, kv_table  # 主色與兩欄表格都取自共用樣式層（render.py）
+from .render import ACCENT, kv_table, safe  # 主色、兩欄表格、字元降級都取自共用樣式層（render.py）
+
+
+class _Encoding:
+    """`render.safe()` 只讀 console 的 `encoding` 屬性；`welcome()` 拿到的是一個編碼字串，
+    用這個小物件補上，避免為了降級字元把 Console 傳進純渲染函式。"""
+
+    def __init__(self, encoding: str | None) -> None:
+        self.encoding = encoding
 
 LOGO = """\
  ██████╗ 
@@ -40,9 +48,12 @@ def _fmt_tokens(n: int) -> str:
 
 def welcome(*, encoding: str | None = "utf-8", version: str, model: str, base_url: str, context_tokens: int,
             workdir: str, mode: str, shell: str = "", session_id: str, resumed_messages: int = 0) -> Panel:
+    # 框裡的符號（✻ 與 ·）也要降級：cp950 / ascii 終端機印不出 ✻，
+    # 不處理的話 console.print 會直接 UnicodeEncodeError，整個啟動畫面崩掉。
+    enc = _Encoding(encoding)
     head = Text()
-    head.append("✻ Welcome to ", style="bold")
-    head.append("giga", style=f"bold {ACCENT}")
+    head.append(safe(enc, "✻ Welcome to "), style="bold")
+    head.append("GIGA_Harness", style=f"bold {ACCENT}")
     head.append(f"  v{version}", style="dim")
     rows = [
         ("模型", model),
@@ -59,7 +70,8 @@ def welcome(*, encoding: str | None = "utf-8", version: str, model: str, base_ur
     grid.add_column(no_wrap=True)
     grid.add_column(overflow="fold")
     grid.add_row(Text(_logo(encoding), style=f"bold {ACCENT}"), info)
-    tips = Text("/help 看指令 · /mode 切換權限 · /thinking 顯示思考 · Ctrl-C 中斷 · Ctrl-D 離開", style="dim")
+    tips = Text(safe(enc, "/help 看指令 · /mode 切換權限 · /thinking 顯示思考 · Ctrl-C 中斷 · Ctrl-D 離開"),
+                style="dim")
     return Panel(Group(grid, Text(""), tips), border_style=ACCENT, padding=(1, 2), expand=False)
 
 
