@@ -26,6 +26,10 @@ _Avoid_: log, trace
 模型還在跑的時候使用者打的字，在下一輪開始時注入成一句使用者訊息，讓模型邊做邊調整方向。與背景工作通知、信箱共用同一個注入位置（上一輪工具結果之後、這一輪請求之前）。
 _Avoid_: queue, interrupt, 打斷, 插話
 
+**互動輸入層 (Interactive Input Layer)**:
+CLI 唯一擁有 stdin 的輸入路由（`InputRouter`）。在 TTY 且已安裝 `prompt_toolkit` 時提供斜線指令補全、輸入歷史、反斜線多行續行與方向鍵互動選單（`ask_choice`、`ask_text`）；非 TTY、`-p` 或未安裝 `prompt_toolkit` 時自動降級為純文字 `input()` 路徑。
+_Avoid_: TUI, REPL framework, readline wrapper
+
 ### 上下文
 
 **上下文視窗 (Context Window)**:

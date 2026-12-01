@@ -10,7 +10,6 @@ import argparse
 import asyncio
 import os
 import sys
-import threading
 from pathlib import Path
 
 from rich.console import Console
@@ -19,9 +18,10 @@ from rich.text import Text
 from . import __version__
 from . import events as ev
 from .banner import print_welcome
-from .commands import App, context_estimate, dispatch, help_text
+from .commands import COMMANDS, App, context_estimate, dispatch, help_text
 from .compact import CompactionConfig
 from .context import ProjectContext
+from .input_layer import Choice, InputRouter
 from .tasks import TaskStore
 from .team import Team
 from .worktree import WorktreeManager
@@ -109,103 +109,6 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     return ctx, session, cfg
 
 
-class InputRouter:
-    """唯一讀 stdin 的地方（一個 daemon 執行緒）。
-
-    有人在等權限回答時，下一行交給它；否則放進 prompts 佇列當成下一個使用者提示。
-    這樣 lead 等輸入的同時，團隊成員也能跳出權限詢問，不會兩邊搶同一行輸入。
-    """
-
-    def __init__(self, console: Console):
-        self.console = console
-        self.prompts: asyncio.Queue[str | None] = asyncio.Queue()
-        self._waiters: list[asyncio.Future[str]] = []
-        self._held: list[str] = []   # 中途打的斜線指令：先收著，等這次請求結束再執行
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self.eof = False
-
-    def start(self) -> None:
-        self._loop = asyncio.get_running_loop()
-        threading.Thread(target=self._reader, daemon=True).start()
-
-    def _reader(self) -> None:
-        while True:
-            try:
-                line: str | None = input()
-            except BaseException:  # noqa: BLE001  EOFError / KeyboardInterrupt
-                line = None
-            try:
-                self._loop.call_soon_threadsafe(self._deliver, line)
-            except RuntimeError:
-                return  # 事件迴圈已關閉
-            if line is None:
-                return
-
-    def _deliver(self, line: str | None) -> None:
-        if line is None:
-            self.eof = True
-            for fut in self._waiters:
-                if not fut.done():
-                    fut.set_exception(EOFError())
-            self._waiters.clear()
-            self.prompts.put_nowait(None)
-            return
-        while self._waiters:
-            fut = self._waiters.pop(0)
-            if not fut.done():
-                fut.set_result(line)
-                return
-        self.prompts.put_nowait(line)
-
-    async def ask(self, prompt: str) -> str:
-        """權限詢問用：印出提示並拿下一行。"""
-        if self.eof:
-            raise EOFError
-        self.console.print(prompt, end="")
-        fut = asyncio.get_running_loop().create_future()
-        self._waiters.append(fut)
-        return await fut
-
-    async def next_prompt(self) -> str:
-        line = await self.prompts.get()
-        if line is None:
-            raise EOFError
-        return line
-
-    def drain_steer(self) -> list[str]:
-        """非阻塞取出已經打進來、還沒被讀走的輸入，當成這次請求的中途指示。
-
-        給 `AgentContext.steer` 用，所以必須非阻塞，而且不能吞掉 EOF 記號（None）——
-        原樣放回，主迴圈才會照常結束。
-        斜線指令不注入模型（那是 CLI 要做的事），先收進 `_held`，等這次請求結束再執行。
-        """
-        out: list[str] = []
-        eof_marker = False
-        while True:
-            try:
-                line = self.prompts.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            if line is None:
-                eof_marker = True
-                break
-            line = line.strip()
-            if not line:
-                continue
-            if line.startswith("/"):
-                self._held.append(line)
-                continue
-            out.append(line)
-        if eof_marker:
-            self.prompts.put_nowait(None)
-        return out
-
-    def take_held(self) -> list[str]:
-        """取出跑到一半時打進來的斜線指令（這次請求結束後依序執行）。"""
-        out, self._held = self._held, []
-        return out
-
-
 async def wait_prompt_or_mail(router: InputRouter, team: Team | None) -> tuple[str, str | None]:
     """等使用者輸入或 lead 的信箱（誰先來處理誰）。回傳 ("line", 文字) 或 ("mail", None)。"""
     getter = asyncio.ensure_future(router.next_prompt())
@@ -255,13 +158,17 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
             who = "" if req.agent == "lead" else f"[{req.agent}] "
             console.print(Text(f"  {who}{req.tool}({fmt_args(req.args)})", style="yellow"), soft_wrap=True)
             can_always = bool(req.suggestion)
+            suggestion = ", ".join(req.suggestion) if can_always else ""
             if can_always:
                 where = "寫進 .agent/settings.local.json，之後都不再問" if req.persist else "本次對話有效"
-                console.print(Text(f"  [a] 會一律允許：{', '.join(req.suggestion)}（{where}）", style="dim"), soft_wrap=True)
-            choices = "\\[y]是 / \\[a]一律允許 / \\[n]否（可接理由）" if can_always else "\\[y]是 / \\[n]否（可接理由）"
+                console.print(Text(f"  [a] 會一律允許：{suggestion}（{where}）", style="dim"), soft_wrap=True)
+            choices = [Choice("y", "允許")]
+            if can_always:
+                choices.append(Choice("a", f"一律允許 ({suggestion})"))
+            choices.append(Choice("n", "拒絕", "可輸入 n <理由>"))
             while True:
                 try:
-                    ans = (await router.ask(f"  允許？ {choices}: ")).strip()
+                    ans = (await router.ask_choice("  允許？", choices, default="y", allow_free_text=True)).strip()
                 except EOFError:
                     return PermissionResult(False, "使用者取消")
                 low = ans.lower()
@@ -338,14 +245,16 @@ async def amain(argv=None) -> int:
         console.print(Text(f"· 已載入 {'、'.join(x for x in loaded if x)}（/context 查看）", style="dim"))
     for e in await session_start(ctx, session, source):
         renderer.handle(e)
-    router = InputRouter(console)
+    router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS])
+    if router.fallback_notice:
+        console.print(Text(f"· {router.fallback_notice}", style="dim"))
     router.start()
     can_use_tool = make_permission_prompt(console, renderer, router)
     team = None
     if cfg.team:
         team = Team(ctx, session, can_use_tool, max_members=cfg.team_max_members, on_event=renderer.handle)
         ctx.use_team(team)
-    app = App(console=console, ctx=ctx, session=session, renderer=renderer, cfg=cfg, team=team)
+    app = App(console=console, ctx=ctx, session=session, renderer=renderer, cfg=cfg, team=team, input_layer=router)
     # 只有 lead 掛中途指示：成員與子 agent 的 ctx 各自建立，不共用這個佇列。
     ctx.steer = router.drain_steer
 
@@ -376,7 +285,8 @@ async def amain(argv=None) -> int:
 
     try:
         while True:
-            console.print("\n[bold]>[/bold] ", end="")
+            if not router.is_interactive_tty:
+                console.print("\n[bold]>[/bold] ", end="")
             try:
                 kind, line = await wait_prompt_or_mail(router, team)
             except EOFError:

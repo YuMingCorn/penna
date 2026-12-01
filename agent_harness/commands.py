@@ -12,13 +12,15 @@ import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from rich.console import Console, Group
 from rich.text import Text
 
 from .compact import estimate_text, estimate_tokens
+from .input_layer import Choice
 from .loop import AgentContext, compact_now, session_start
-from .permissions import MODE_LABELS, mode_table, normalize_mode, parse_rule
+from .permissions import MODES, MODE_LABELS, mode_table, normalize_mode, parse_rule
 from .render import (Renderer, bar_style, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section,
                      usage_bar)
 from .session import Session, sessions_dir
@@ -33,9 +35,18 @@ class App:
     renderer: Renderer
     cfg: object = None
     team: object = None
+    input_layer: Any = None
 
     def _set_session(self, s: Session) -> None:
         self.session = s
+
+
+def _can_prompt(app: App) -> bool:
+    """有互動輸入層（真實 TTY 或測試注入的假層）時回傳 True；非 TTY 維持原行為。"""
+    layer = app.input_layer
+    if layer is None:
+        return False
+    return bool(getattr(layer, "is_interactive_tty", True))
 
 
 @dataclass
@@ -56,6 +67,7 @@ class Cmd:
 
 COMMANDS: list[Cmd] = [
     Cmd("/help", "", "顯示說明", "general"),
+    Cmd("/menu", "", "開啟互動指令選單", "general"),
     Cmd("/exit", "", "離開（也可按 Ctrl-D）", "general"),
     Cmd("/plan", "[需求]", "切到 plan 模式並請模型提出計畫（唯讀，不動檔案）", "plan"),
     Cmd("/build", "[指示]", "離開 plan 模式，請模型照剛才的計畫實作", "plan"),
@@ -252,11 +264,30 @@ async def cmd_clear(app: App, args: str) -> Result:
 
 
 async def cmd_resume(app: App, args: str) -> Result:
-    if not args.strip():
-        app.console.print(Text("用法：/resume <id>（/sessions 看清單）", style="red"))
-        return Result()
+    target = args.strip()
+    if not target:
+        if not _can_prompt(app):
+            app.console.print(Text("用法：/resume <id>（/sessions 看清單）", style="red"))
+            return Result()
+        d = sessions_dir(app.ctx.workdir)
+        files = sorted((p for p in d.glob("*.jsonl") if "." not in p.stem),
+                       key=lambda p: p.stat().st_mtime, reverse=True)[:20]
+        if not files:
+            app.console.print("這個工作目錄還沒有對話存檔")
+            return Result()
+        choices = []
+        for i, p in enumerate(files, 1):
+            when = time.strftime("%m-%d %H:%M", time.localtime(p.stat().st_mtime))
+            mark = "（目前）" if p.stem == app.session.id else ""
+            choices.append(Choice(str(i), p.stem, f"{when}  {p.stat().st_size / 1024:.0f} KB{mark}", value=p.stem))
+        try:
+            target = (await app.input_layer.ask_choice("選擇要接續的對話存檔：", choices)).strip()
+        except EOFError:
+            return Result()
+        if not target:
+            return Result()
     try:
-        s = Session.load(app.ctx.workdir, args.strip())
+        s = Session.load(app.ctx.workdir, target)
     except FileNotFoundError as e:
         app.console.print(Text(str(e), style="red"))
         return Result()
@@ -267,7 +298,27 @@ async def cmd_compact(app: App, args: str) -> Result:
     if not app.session.messages:
         app.console.print("還沒有對話可以壓縮")
         return Result()
-    async for e in compact_now(app.ctx, app.session, extra=args.strip()):
+    extra = args.strip()
+    if not extra and _can_prompt(app):
+        choices = [
+            Choice("1", "標準摘要壓縮", "使用預設壓縮方式", value=""),
+            Choice("2", "保留檔案路徑與修改細節", value="保留所有檔案路徑與修改細節"),
+            Choice("3", "保留測試與錯誤訊息", value="保留測試結果與錯誤訊息"),
+            Choice("4", "自訂指示", "自行輸入額外壓縮指示", value="__custom__"),
+        ]
+        try:
+            picked = (await app.input_layer.ask_choice("選擇壓縮方式：", choices, default="1",
+                                                       allow_free_text=True)).strip()
+        except EOFError:
+            return Result()
+        if picked == "__custom__":
+            try:
+                extra = (await app.input_layer.ask_text("輸入壓縮指示（可留空）：", default="")).strip()
+            except EOFError:
+                return Result()
+        else:
+            extra = picked
+    async for e in compact_now(app.ctx, app.session, extra=extra):
         app.renderer.handle(e)
     return Result()
 
@@ -299,13 +350,23 @@ def cmd_build(app: App, args: str) -> Result:
     return Result(run_prompt=ask)
 
 
-def cmd_mode(app: App, args: str) -> Result:
+async def cmd_mode(app: App, args: str) -> Result:
     c = app.console
     want = args.strip()
     if not want:
-        c.print(f"目前權限模式：{app.ctx.permissions.mode}")
-        c.print(mode_table())
-        return Result()
+        if _can_prompt(app):
+            choices = [Choice(m, m, MODE_LABELS[m], value=m) for m in MODES]
+            try:
+                want = (await app.input_layer.ask_choice("選擇權限模式：", choices,
+                                                         default=app.ctx.permissions.mode)).strip()
+            except EOFError:
+                return Result()
+            if not want:
+                return Result()
+        else:
+            c.print(f"目前權限模式：{app.ctx.permissions.mode}")
+            c.print(mode_table())
+            return Result()
     try:
         app.ctx.permissions.mode = normalize_mode(want)
     except ValueError as e:
@@ -378,8 +439,32 @@ async def cmd_model(app: App, args: str) -> Result:
     return Result()
 
 
-def cmd_language(app: App, args: str) -> Result:
+async def cmd_language(app: App, args: str) -> Result:
     if not args.strip():
+        if _can_prompt(app):
+            choices = [
+                Choice("1", "繁體中文", value="繁體中文"),
+                Choice("2", "English", value="English"),
+                Choice("3", "日本語", value="日本語"),
+                Choice("4", "關閉（用模型預設）", value=""),
+                Choice("5", "自訂", "自行輸入語言", value="__custom__"),
+            ]
+            try:
+                picked = (await app.input_layer.ask_choice("選擇思考／回覆語言：", choices,
+                                                           allow_free_text=True)).strip()
+            except EOFError:
+                return Result()
+            if picked == "__custom__":
+                try:
+                    picked = (await app.input_layer.ask_text("輸入語言（留空＝關閉）：",
+                                                             default=app.ctx.language)).strip()
+                except EOFError:
+                    return Result()
+            app.ctx.language = picked
+            app.console.print(
+                f"思考／回覆語言：{app.ctx.language or '（未設定，用模型預設）'}（下一輪起生效；/language '' 關閉）"
+            )
+            return Result()
         app.console.print(f"思考／回覆語言：{app.ctx.language or '（未設定，用模型預設）'}")
         return Result()
     app.ctx.language = args.strip()
@@ -545,11 +630,68 @@ def cmd_thinking(app: App, args: str) -> Result:
     return Result()
 
 
+GROUP_LABELS = {
+    "general": "一般",
+    "plan": "規劃",
+    "info": "資訊",
+    "session": "對話",
+    "perm": "權限",
+    "config": "設定",
+}
+
+
+async def cmd_menu(app: App, args: str) -> Result:
+    """分組列出指令；有輸入層時讓使用者挑選並執行，否則印出分組說明。"""
+    grouped: list[tuple[str, list[Cmd]]] = []
+    seen: dict[str, list[Cmd]] = {}
+    for c in COMMANDS:
+        if c.name == "/menu":
+            continue
+        if c.group not in seen:
+            seen[c.group] = []
+            grouped.append((c.group, seen[c.group]))
+        seen[c.group].append(c)
+
+    if app.input_layer is None:
+        for group, cmds in grouped:
+            label = GROUP_LABELS.get(group, group)
+            app.console.print(Text(f"[{label}]", style="bold"))
+            for c in cmds:
+                cmd_str = f"{c.name} {c.args}".strip()
+                app.console.print(f"  {cmd_str:<20} {c.desc}", soft_wrap=True)
+        return Result()
+
+    choices: list[Choice] = []
+    idx = 1
+    for group, cmds in grouped:
+        label = GROUP_LABELS.get(group, group)
+        for c in cmds:
+            cmd_label = f"[{label}] {c.name}" + (f" {c.args}" if c.args else "")
+            choices.append(Choice(str(idx), cmd_label, c.desc, value=c.name))
+            idx += 1
+    try:
+        picked = (await app.input_layer.ask_choice("選擇要執行的指令：", choices)).strip()
+    except EOFError:
+        return Result()
+    if not picked:
+        return Result()
+    cmd_obj = next((c for c in COMMANDS if c.name == picked), None)
+    if cmd_obj and cmd_obj.args.startswith("<") and cmd_obj.name != "/resume":
+        try:
+            arg = (await app.input_layer.ask_text(f"{cmd_obj.name} {cmd_obj.args}：")).strip()
+        except EOFError:
+            return Result()
+        if not arg:
+            return Result()
+        picked = f"{cmd_obj.name} {arg}"
+    return await dispatch(picked, app)
+
+
 ALIASES = {"/quit": "/exit", "/q": "/exit", "/tokens": "/usage", "/cost": "/usage", "/perm": "/permissions",
            "/rules": "/permissions", "/ls-sessions": "/sessions"}
 
 HANDLERS = {
-    "/usage": cmd_usage, "/status": cmd_status, "/sessions": cmd_sessions, "/new": cmd_new,
+    "/menu": cmd_menu, "/usage": cmd_usage, "/status": cmd_status, "/sessions": cmd_sessions, "/new": cmd_new,
     "/clear": cmd_clear, "/resume": cmd_resume, "/compact": cmd_compact, "/plan": cmd_plan,
     "/build": cmd_build, "/mode": cmd_mode, "/permissions": cmd_permissions, "/allow": cmd_allow,
     "/deny": cmd_deny, "/tools": cmd_tools, "/model": cmd_model, "/language": cmd_language,
