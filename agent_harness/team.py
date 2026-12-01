@@ -192,7 +192,8 @@ class Team:
             agent_name=name, max_turns=lead.max_turns, compaction=replace(lead.compaction), hooks=lead.hooks,
             project=lead.project, tasks=lead.tasks, browser=lead.browser,
             system_prompt_extra=TEAMMATE_PROMPT.format(name=name, role=role,
-                                                       plan_note=PLAN_NOTE if require_plan_approval else ""))
+                                                       plan_note=PLAN_NOTE if require_plan_approval else ""),
+            language=lead.language)
         ctx.team = self
         ctx.inbox = self.inbox_for(name)
         ctx.worktrees = lead.worktrees

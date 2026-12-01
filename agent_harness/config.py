@@ -14,6 +14,8 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 # 上下文視窗的唯一事實來源是 AGENT_CONTEXT_TOKENS；沒設時用這個預設值（與目前 Strata --context 一致）。
 DEFAULT_CONTEXT_TOKENS = 256_000
 FALLBACK_MODEL = "qwen3.8-flash-next"
+# 思考與回覆的語言（系統提示的 <language> 區塊）。留空 = 不加這個區塊，完全保持原有英文提示。
+DEFAULT_LANGUAGE = "繁體中文"
 
 
 def normalize_base_url(url: str) -> str:
@@ -119,6 +121,7 @@ class Config:
     team: bool = True
     team_max_members: int = 3
     worktrees: bool = True
+    language: str = DEFAULT_LANGUAGE
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -146,4 +149,7 @@ class Config:
             team=env_bool("AGENT_TEAM", True),
             team_max_members=env_int("AGENT_TEAM_MAX_MEMBERS", 3),
             worktrees=env_bool("AGENT_WORKTREES", True),
+            # 明確設成空值（AGENT_LANGUAGE=）= 關閉語言區塊；完全沒設過才用預設值
+            language=(os.environ.get("AGENT_LANGUAGE", DEFAULT_LANGUAGE).strip()
+                      if "AGENT_LANGUAGE" in os.environ else DEFAULT_LANGUAGE),
         )

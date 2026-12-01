@@ -47,7 +47,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
             jobs=parent.jobs, agent_name=name, max_turns=min(parent.max_turns, max_turns),
             system_prompt_extra=SUBAGENT_PROMPT, compaction=replace(parent.compaction),
             hooks=parent.hooks, project=parent.project, tasks=parent.tasks, stop_event="SubagentStop",
-            browser=parent.browser, worktrees=parent.worktrees)
+            browser=parent.browser, worktrees=parent.worktrees, language=parent.language)
         parent_session: Session | None = tctx.session
         if parent_session is not None:
             sess = Session(parent_session.path.with_name(f"{parent_session.id}.{name}.jsonl"),

@@ -186,6 +186,28 @@ def test_shell_guidance_for_windows_shells():
     assert "<shell-notes>" in p and "cmd.exe" in p
 
 
+def test_language_block_keeps_base_prompt_intact():
+    from pathlib import Path
+    from agent_harness.prompt import BASE, build_system_prompt, language_block
+    from agent_harness.tools.shell import Shell
+
+    sh = Shell("cmd", "cmd.exe")
+    zh = build_system_prompt(Path("."), "default", shell=sh, language="繁體中文")
+    # BASE 原文不被改寫，語言只是追加
+    assert zh.startswith(BASE)
+    assert "<language>" in zh and "繁體中文" in zh
+    assert "Think and answer in 繁體中文" in zh and "never translate" in zh
+    # 留空 = 完全保持原有提示；不傳參數 = 用預設語言
+    off = build_system_prompt(Path("."), "default", shell=sh, language="")
+    assert "<language>" not in off
+    assert off.startswith(BASE + "\n\n<env>")
+    assert "<language>" in build_system_prompt(Path("."), "default", shell=sh)
+    assert language_block("") == ""
+    # plan 模式與 extra 的順序不變（語言區塊在 env 之後、extra 之前）
+    p = build_system_prompt(Path("."), "plan", extra="EXTRA", shell=sh, language="English")
+    assert p.index("<language>") < p.index("EXTRA") and "PLAN MODE" in p
+
+
 def test_glob_uses_forward_slashes_on_any_platform(tmp_path):
     from pathlib import PureWindowsPath
     from agent_harness.tools.files import _rel

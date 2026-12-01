@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import AsyncIterator, Awaitable, Callable
 
 from . import events as ev
+from .config import DEFAULT_LANGUAGE
 from .context import ProjectContext
 from .tasks import TaskStore
 from .compact import (CompactionConfig, clear_old_tool_outputs, estimate_tokens, is_context_overflow,
@@ -59,7 +60,8 @@ class AgentContext:
     max_stop_continuations: int = 3  # Stop hook 連續要求繼續的上限，避免無限迴圈
     team: object | None = None       # Team（use_team 掛上；成員的 ctx 也指向同一個 Team）
     inbox: Callable[[], list] | None = None  # 取出這個 agent 的信；每輪開始注入上下文
-    worktrees: object | None = None  # WorktreeManager（use_worktrees 掛上）
+    worktrees: object | None = None  # isolation=worktree 的任務在認領時建立 git worktree；註冊 MergeTaskWorktree（lead 專用）
+    language: str = DEFAULT_LANGUAGE  # 思考／回覆語言（系統提示的 <language> 區塊）；空字串 = 不加
 
     def __post_init__(self) -> None:
         self.workdir = Path(self.workdir).resolve()
@@ -126,7 +128,7 @@ class AgentContext:
     def system_prompt(self) -> str:
         project = self.project.prompt_sections() if self.project else ""
         extra = "\n\n".join(x for x in (project, self.system_prompt_extra.strip(), self.hook_context.strip()) if x)
-        return build_system_prompt(self.workdir, self.permissions.mode, extra)
+        return build_system_prompt(self.workdir, self.permissions.mode, extra, language=self.language)
 
 
 @dataclass

@@ -6,6 +6,7 @@ import platform
 import time
 from pathlib import Path
 
+from .config import DEFAULT_LANGUAGE
 from .tools.shell import Shell, current_shell
 
 BASE = """You are a coding agent running in the user's terminal, similar to Claude Code.
@@ -19,6 +20,26 @@ Guidelines:
 - If a tool call is denied, do not retry the same call; adjust your approach or ask the user.
 - Tool call arguments must be valid JSON.
 - Be concise. When the task is done, say briefly what you did and what you verified."""
+
+
+# 語言區塊獨立於 BASE：BASE 保持英文原文（英文指令對模型服從度較高），
+# 需要中文思考時只追加這個區塊，不動到原有提示。
+LANGUAGE_TEMPLATE = """<language>
+- Think and answer in {language}. This includes your internal reasoning (the thinking / reasoning stream):
+  write it in {language} too, not English. Do not switch to English just because the tools, code and
+  system messages are in English.
+- Keep these exactly as they are, never translate them: code you write or edit, file paths, shell commands,
+  tool arguments, identifiers, log and error output you quote, and the contents of files you read.
+- Technical terms may stay in English inside a {language} sentence when that is clearer.
+- If the user writes in a different language, follow their language for the reply, but keep the reasoning
+  language above unless they ask otherwise.
+</language>"""
+
+
+def language_block(language: str) -> str:
+    """language 留空 = 不加語言區塊（完全保持原有提示）。"""
+    language = (language or "").strip()
+    return LANGUAGE_TEMPLATE.format(language=language) if language else ""
 
 
 _PS_COMMON = """
@@ -50,14 +71,19 @@ def shell_guidance(shell: Shell) -> str:
     return ""
 
 
-def build_system_prompt(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None) -> str:
+def build_system_prompt(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None,
+                        language: str | None = None) -> str:
     shell = shell or current_shell()
+    language = DEFAULT_LANGUAGE if language is None else language
     env = (f"<env>\nWorking directory: {workdir}\nIs git repo: {(Path(workdir) / '.git').exists()}\n"
            f"Platform: {platform.system().lower()}\nShell for the Bash tool: {shell.label}\nToday: {time.strftime('%Y-%m-%d')}\n"
            f"Permission mode: {mode}\n</env>")
     guide = shell_guidance(shell)
     if guide:
         env += "\n\n<shell-notes>\n" + guide + "\n</shell-notes>"
+    lang = language_block(language)
+    if lang:
+        env += "\n\n" + lang
     plan = ("\n\nYou are in PLAN MODE: only read-only tools work. Investigate, then present a plan "
             "and wait for the user to switch modes before changing anything." if mode == "plan" else "")
     return BASE + plan + "\n\n" + env + (f"\n\n{extra.strip()}" if extra.strip() else "")

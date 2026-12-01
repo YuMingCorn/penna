@@ -88,6 +88,7 @@ notepad $HOME\.giga\.env
 | `AGENT_MAX_TURNS` | `100` | 單次請求的模型呼叫輪數上限 |
 | `AGENT_MAX_CONCURRENT_MODEL_CALLS` | `2` | 全域同時模型呼叫上限（lead、子 agent、團隊成員共用） |
 | `AGENT_SHOW_THINKING` | `true` | 是否顯示思考內容（CLI 內 `/thinking` 切換） |
+| `AGENT_LANGUAGE` | `繁體中文` | 思考與回覆的語言（系統提示的 `<language>` 區塊）。留空 = 不加這個區塊，完全保持原有英文提示 |
 | `GIGA_SHELL` | 自動偵測 | Bash 工具使用的 shell，例如 `pwsh` 或 Git Bash 的完整路徑 |
 | `GIGA_HOME` | `~/.giga` | 使用者層設定目錄 |
 

@@ -87,7 +87,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     compaction = CompactionConfig.for_window(cfg.context_tokens, cfg.compact_clear_tokens,
                                              cfg.compact_summary_tokens, cfg.max_query_tokens)
     ctx = AgentContext(workdir=cfg.workdir, model=model, permissions=perms, max_turns=cfg.max_turns,
-                       compaction=compaction)
+                       compaction=compaction, language=cfg.language)
     ctx.use_project(ProjectContext.load(cfg.workdir, max_instruction_chars=cfg.instruction_max_chars,
                                         max_memory_index_lines=cfg.memory_index_max_lines))
     for err in ctx.project.errors:
