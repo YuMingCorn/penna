@@ -34,13 +34,29 @@ class OpenAIModel:
                  fallback_model: str = "qwen3.8-flash-next") -> None:
         from openai import AsyncOpenAI
 
-        self.client = AsyncOpenAI(base_url=base_url, api_key=api_key or "local")
+        self.base_url = base_url
+        self.api_key = api_key or "local"
+        self.client = AsyncOpenAI(base_url=self.base_url, api_key=self.api_key)
         self.name = model
         self.fallback_model = fallback_model
         self.temperature = temperature
-        # 全域同時呼叫上限：同一個 OpenAIModel 給所有 agent 共用
+        # 全域同時呼叫上限：同一個 OpenAIModel 給所有 agent（與分類器）共用
         self.semaphore = asyncio.Semaphore(max(1, max_concurrency))
         self._stream_usage = True
+
+    def reconfigure(self, *, base_url: str | None = None, api_key: str | None = None,
+                    model: str | None = None) -> None:
+        """熱切換 local 模型端點（IP/URL、api_key 或模型名稱），保留同一個實例與 semaphore。"""
+        from openai import AsyncOpenAI
+
+        if base_url is not None:
+            self.base_url = base_url
+        if api_key is not None:
+            self.api_key = api_key or "local"
+        if base_url is not None or api_key is not None:
+            self.client = AsyncOpenAI(base_url=self.base_url, api_key=self.api_key)
+        if model is not None:
+            self.name = model
 
     async def probe_context_window(self) -> int | None:
         """向伺服器查實際的上下文視窗（llama.cpp 相容的 GET /props → default_generation_settings.n_ctx）。

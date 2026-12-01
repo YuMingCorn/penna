@@ -87,6 +87,7 @@ COMMANDS: list[Cmd] = [
     Cmd("/deny", "<規則>", "本次對話一律拒絕，例：/deny Bash(rm *)", "perm"),
     Cmd("/tools", "", "列出已註冊的工具", "perm"),
     Cmd("/model", "[名稱]", "顯示或切換模型", "config"),
+    Cmd("/settings", "[ip|api-key|model] [值]", "檢視或設定 local 模型位址（IP/URL）、API key 與模型名稱", "config"),
     Cmd("/thinking", "", "切換是否顯示模型思考", "config"),
     Cmd("/language", "[語言]", "顯示或切換思考／回覆語言（留空 = 關閉）", "config"),
     Cmd("/hooks", "", "列出已載入的 hooks", "config"),
@@ -687,14 +688,88 @@ async def cmd_menu(app: App, args: str) -> Result:
     return await dispatch(picked, app)
 
 
+def _mask_api_key(key: str) -> str:
+    key = (key or "").strip()
+    if not key or key == "local":
+        return key or "(未設定)"
+    if len(key) <= 8:
+        return "****"
+    return f"{key[:3]}...{key[-4:]}"
+
+
+def cmd_settings(app: App, args: str) -> Result:
+    """檢視或修改 local 模型端點設定（IP / URL、API key、模型名稱），並寫入 .agent/settings.local.json。"""
+    from .config import normalize_base_url
+    from .settings import local_settings_path, save_local_model_settings
+
+    raw = args.strip()
+    path = app.ctx.permissions.local_settings or local_settings_path(app.ctx.workdir)
+    if not raw:
+        clf = app.ctx.permissions.classifier
+        clf_desc = ("self（共用主模型）" if clf is not None and clf.model is app.ctx.model
+                    else (getattr(clf.model, "name", "custom") if clf is not None else "未掛載"))
+        rows = [
+            ("端點位址", app.cfg.base_url),
+            ("API Key", _mask_api_key(app.cfg.api_key)),
+            ("模型", app.ctx.model.name or app.cfg.model or "(自動偵測)"),
+            ("上下文視窗", f"{app.cfg.context_tokens:,} tokens"),
+            ("分類器", clf_desc),
+            ("本機設定檔", str(path)),
+        ]
+        app.console.print(section(app.console, "模型與端點設定", kv_table(rows)))
+        app.console.print(Text("用法：/settings ip <主機:埠或網址> | /settings api-key <金鑰> | /settings model <名稱>",
+                               style="dim"))
+        return Result()
+
+    sub, _, val = raw.partition(" ")
+    sub_l = sub.lower()
+    val = val.strip()
+    if not val:
+        app.console.print(Text(f"請提供 {sub} 的值，例如：/settings ip 127.0.0.1:8080", style="yellow"))
+        return Result()
+
+    if sub_l in ("ip", "host", "url", "base_url", "base-url", "endpoint"):
+        normalized = normalize_base_url(val)
+        app.cfg.base_url = normalized
+        if hasattr(app.ctx.model, "reconfigure"):
+            app.ctx.model.reconfigure(base_url=normalized)
+        saved = save_local_model_settings(path, base_url=normalized)
+        note = f"（已寫入 {path.name}）" if saved else "（設定檔格式異常，僅本次對話有效）"
+        app.console.print(Text(f"端點位址已切換為 {normalized} {note}", style="green"))
+        return Result()
+
+    if sub_l in ("api-key", "api_key", "apikey", "key"):
+        app.cfg.api_key = val
+        if hasattr(app.ctx.model, "reconfigure"):
+            app.ctx.model.reconfigure(api_key=val)
+        saved = save_local_model_settings(path, api_key=val)
+        note = f"（已寫入 {path.name}）" if saved else "（設定檔格式異常，僅本次對話有效）"
+        app.console.print(Text(f"API Key 已更新為 {_mask_api_key(val)} {note}", style="green"))
+        return Result()
+
+    if sub_l == "model":
+        app.cfg.model = val
+        if hasattr(app.ctx.model, "reconfigure"):
+            app.ctx.model.reconfigure(model=val)
+        else:
+            app.ctx.model.name = val
+        saved = save_local_model_settings(path, model=val)
+        note = f"（已寫入 {path.name}）" if saved else "（設定檔格式異常，僅本次對話有效）"
+        app.console.print(Text(f"模型已切換為 {val} {note}", style="green"))
+        return Result()
+
+    app.console.print(Text(f"未知設定項目 {sub}；支援 ip、api-key、model", style="red"))
+    return Result()
+
+
 ALIASES = {"/quit": "/exit", "/q": "/exit", "/tokens": "/usage", "/cost": "/usage", "/perm": "/permissions",
-           "/rules": "/permissions", "/ls-sessions": "/sessions"}
+           "/rules": "/permissions", "/ls-sessions": "/sessions", "/config": "/settings"}
 
 HANDLERS = {
     "/menu": cmd_menu, "/usage": cmd_usage, "/status": cmd_status, "/sessions": cmd_sessions, "/new": cmd_new,
     "/clear": cmd_clear, "/resume": cmd_resume, "/compact": cmd_compact, "/plan": cmd_plan,
     "/build": cmd_build, "/mode": cmd_mode, "/permissions": cmd_permissions, "/allow": cmd_allow,
-    "/deny": cmd_deny, "/tools": cmd_tools, "/model": cmd_model, "/language": cmd_language,
+    "/deny": cmd_deny, "/tools": cmd_tools, "/model": cmd_model, "/settings": cmd_settings, "/language": cmd_language,
     "/context": cmd_context, "/hooks": cmd_hooks, "/team": cmd_team, "/worktrees": cmd_worktrees,
     "/tasks": cmd_tasks, "/session": cmd_session, "/thinking": cmd_thinking,
 }

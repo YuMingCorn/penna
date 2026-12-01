@@ -9,79 +9,79 @@
 
 ---
 
-## 1. 分層總覽
+## 1. 六大核心領域架構（UI / 工具系統 / 任務 / 狀態 / 記憶 / Hooks）
 
-顯示層只消費事件、不做 Agent 迴圈的業務邏輯；`commands.py` 是顯示層的一部分，但它會直接呼叫 `loop` 的 `compact_now()`／`session_start()` 並改 `permissions.mode`（斜線指令本來就是給使用者的控制面）。
+整個 GIGA_Harness 依職責劃分成六個領域，並以 `events.py`（28 個事件類別）作為跨領域單向資料契約。面向 local 模型時，分類器直接共用主模型實例與並發 semaphore，不額外開第二個模型實例。
 
 ```mermaid
 flowchart TD
-    subgraph L0["顯示層（只消費 Event，不含業務邏輯）"]
-        CLI["cli.py<br/>參數、互動迴圈、權限詢問、InputRouter"]
-        CMDS["commands.py<br/>25 個斜線指令（/help 由 COMMANDS 產生）"]
-        RENDER["render.py<br/>Event → 終端機輸出 ＋ 共用樣式層"]
-        BANNER["banner.py<br/>啟動畫面"]
+    subgraph UI["1. UI 領域（輸入、渲染、指令控制面）"]
+        CLI["cli.py<br/>參數、主迴圈、組裝 ctx"]
+        INPUT["input_layer.py<br/>InputRouter、TTY 選單與非 TTY 退路"]
+        CMDS["commands.py<br/>27 個斜線指令（含 /settings、/menu）"]
+        RENDER["render.py + banner.py<br/>Rich 渲染、即時狀態列、大藍色 G"]
+        TUI["tui/（9 檔）<br/>四層終端 React 渲染器（--tui）"]
     end
 
-    subgraph L1["編排層"]
-        LOOP["loop.py<br/>query() async generator、AgentContext、compact_now()"]
+    subgraph STATE["4. 狀態領域（核心迴圈、契約、會話、設定、模型）"]
+        LOOP["loop.py<br/>query() async generator、AgentContext"]
+        EVENTS["events.py<br/>28 個型別化事件契約"]
+        SESSION["session.py<br/>JSONL 存檔與 repair()"]
+        USAGE["usage.py<br/>UsageLedger 跨 agent 用量與快照"]
+        COMPACT["compact.py<br/>三層上下文壓縮與 token 估計"]
+        CFG["config.py + settings.py<br/>.env 與 settings.local.json（IP / API key）"]
+        MODEL["model.py + thinking.py<br/>OpenAIModel（含 reconfigure 熱切換）"]
     end
 
-    subgraph L2["能力層（被 loop 呼叫，彼此不互相呼叫）"]
-        MODEL["model.py + thinking.py"]
-        TOOLS["tools/*"]
-        PERM["permissions.py + settings.py"]
-        COMPACT["compact.py"]
-        HOOKS["hooks.py"]
-        CTX["context.py"]
-        TASKS["tasks.py"]
-        SUB["subagent.py"]
-        TEAM["team.py"]
-        WT["worktree.py"]
+    subgraph TOOLS["2. 工具系統領域（執行與權限治理）"]
+        TOOLSET["tools/*（10 檔 / 21 工具）<br/>Bash、檔案、Web、Browser、Shell"]
+        PERM["permissions.py<br/>六種權限模式、規則引擎、唯讀白名單"]
+        CLF["classifier.py<br/>auto 模式分類器（預設共用主模型）"]
     end
 
-    subgraph L3["契約與基礎（無內部依賴）"]
-        EVENTS["events.py<br/>28 個事件類別（含基底 Event）"]
-        SESSION["session.py"]
-        CONFIG["config.py"]
-        PROMPT["prompt.py<br/>系統提示 ＋ system_blocks() 拆區塊"]
-        USAGE["usage.py<br/>UsageLedger（跨 agent 共用一本帳）"]
-        SHELL["tools/shell.py"]
+    subgraph TASKS["3. 任務領域（依賴圖、子 agent、團隊、隔離）"]
+        TASKSTORE["tasks.py + tools/tasks.py<br/>檔案鎖任務圖、blockedBy 循環偵測"]
+        SUB["subagent.py<br/>一次性子 agent"]
+        TEAM["team.py<br/>長駐團隊成員、信箱與協定訊息"]
+        WT["worktree.py + tools/worktree.py<br/>任務綁定 git worktree 與合併"]
     end
 
-    CLI --> LOOP
-    CLI --> CMDS
-    CLI --> RENDER
-    CLI --> BANNER
-    CLI -->|"啟動時建立並掛上"| L2
+    subgraph MEMORY["5. 記憶領域（專案說明、Skill、長期記憶）"]
+        CTX["context.py<br/>CLAUDE.md / AGENTS.md、@import、Skill、MEMORY.md"]
+        PROMPT["prompt.py<br/>系統提示與 system_blocks() 拆區塊"]
+        PROJ["tools/project.py<br/>Skill 與 Memory 工具"]
+    end
 
-    CMDS --> LOOP
-    CMDS --> RENDER
-    CMDS --> SESSION
+    subgraph HOOKS["6. Hooks 領域（生命週期攔截與擴充）"]
+        HOOKMGR["hooks.py<br/>10 種事件、settings.json shell hooks、Python hooks"]
+    end
 
-    LOOP --> MODEL
-    LOOP --> TOOLS
-    LOOP --> PERM
-    LOOP --> COMPACT
-    LOOP --> HOOKS
-    LOOP --> CTX
-    LOOP --> TASKS
-    LOOP -.->|"工具執行期才匯入"| SUB
-    LOOP -.->|"工具執行期才匯入"| TEAM
+    UI -->|"送出 prompt 與控制指令"| STATE
+    STATE -->|"Event 流"| UI
+    STATE --> TOOLS
+    STATE --> TASKS
+    STATE --> MEMORY
+    STATE --> HOOKS
+    TOOLS -->|"共用主模型 semaphore"| MODEL
+    TASKS -.->|"延遲匯入 query()"| LOOP
+    HOOKS -->|"PreToolUse / PostToolUse / Stop / TaskCompleted"| LOOP
 
-    SUB --> LOOP
-    TEAM --> LOOP
-    TOOLS --> TASKS
-    TOOLS --> WT
-
-    L1 --> EVENTS
-    L2 --> EVENTS
-    L0 --> EVENTS
-    LOOP --> SESSION
-    CLI --> CONFIG
-
-    style L1 fill:#1f2b3d,stroke:#7aa2f7,color:#fff
-    style EVENTS fill:#2d3a2d,stroke:#9ece6a,color:#fff
+    style STATE fill:#1f2b3d,stroke:#3b82f6,color:#fff
+    style UI fill:#1d283a,stroke:#60a5fa,color:#fff
+    style TOOLS fill:#24283b,stroke:#7aa2f7,color:#fff
+    style TASKS fill:#24283b,stroke:#bb9af7,color:#fff
+    style MEMORY fill:#24283b,stroke:#9ece6a,color:#fff
+    style HOOKS fill:#24283b,stroke:#e0af68,color:#fff
 ```
+
+| 領域 | 職責邊界 | 包含模組 |
+|---|---|---|
+| 1. UI | 使用者輸入、事件渲染、啟動畫面、即時狀態列、斜線指令控制面與四層 TUI 引擎 | `cli.py` `input_layer.py` `commands.py` `render.py` `banner.py` `tui/*` |
+| 2. 工具系統 | 工具註冊與執行、跨平台 shell 偵測、權限規則與六模式判定、共用主模型的 auto 分類器 | `tools/base.py` `tools/shell.py` `tools/bash.py` `tools/files.py` `tools/web.py` `tools/browser.py` `permissions.py` `classifier.py` |
+| 3. 任務 | 磁碟任務與依賴圖、一次性子 agent、長駐團隊成員與信箱、git worktree 任務隔離 | `tasks.py` `tools/tasks.py` `subagent.py` `team.py` `worktree.py` `tools/worktree.py` |
+| 4. 狀態 | Agent 迴圈編排、事件契約、對話存檔、token 帳本、三層壓縮、本機端點設定與模型串流 | `loop.py` `events.py` `session.py` `usage.py` `compact.py` `config.py` `settings.py` `model.py` `thinking.py` |
+| 5. 記憶 | 專案說明檔分層載入與 `@import`、按需 Skill、跨對話主題記憶與系統提示組裝 | `context.py` `prompt.py` `tools/project.py` |
+| 6. Hooks | 10 種生命週期事件攔截（shell 指令與 Python 函式）、內建任務提醒與阻擋決策合併 | `hooks.py`（設定載入來自 `settings.py`，內建提醒位於 `tools/tasks.py`） |
 
 **依賴方向單向向下**；唯一的向上邊是 `subagent.py` / `team.py` / `tools/tasks.py` 在函式內部 `from .loop import query`（見 §5），這是刻意迴避模組層循環匯入。
 
@@ -411,8 +411,8 @@ flowchart TD
 
 **21 個工具**：`Bash` `BashOutput` `KillShell` `Read` `Write` `Edit` `Glob` `Grep` `WebFetch` `Skill` `Memory` `TaskCreate` `TaskUpdate` `TaskList` `TaskGet` `Agent` `Browser` `SpawnTeammate` `SendMessage` `TeamStatus` `MergeTaskWorktree`。
 
-**26 個斜線指令**（`/help` 由 `COMMANDS` 產生；別名 `/quit` `/q` `/tokens` `/cost` `/perm` `/rules` `/ls-sessions`）：
-`/help` `/menu` `/exit` `/plan` `/build` `/tasks` `/usage` `/status` `/context` `/session` `/sessions` `/new` `/resume` `/clear` `/compact` `/mode` `/permissions` `/allow` `/deny` `/tools` `/model` `/thinking` `/language` `/hooks` `/team` `/worktrees`。
+**27 個斜線指令**（`/help` 由 `COMMANDS` 產生；別名 `/quit` `/q` `/tokens` `/cost` `/perm` `/rules` `/ls-sessions` `/config`）：
+`/help` `/menu` `/exit` `/plan` `/build` `/tasks` `/usage` `/status` `/context` `/session` `/sessions` `/new` `/resume` `/clear` `/compact` `/mode` `/permissions` `/allow` `/deny` `/tools` `/model` `/settings` `/thinking` `/language` `/hooks` `/team` `/worktrees`。
 
 ---
 

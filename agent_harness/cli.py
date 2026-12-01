@@ -57,30 +57,44 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     cfg = Config.from_env()
     if args.workdir:
         cfg.workdir = Path(args.workdir).expanduser().resolve()
+    settings = load_settings(cfg.workdir)
+    for err in settings.errors:
+        console.print(Text(f"設定檔讀取失敗：{err}", style="red"))
+    # settings.json / settings.local.json 裡的 local 模型設定（IP/URL、api_key、model）優先於預設值，
+    # 但命令列旗標（--base-url / --api-key / --model）永遠最高優先。
+    if settings.model.base_url:
+        cfg.base_url = settings.model.base_url
+    if settings.model.api_key:
+        cfg.api_key = settings.model.api_key
+    if settings.model.model:
+        cfg.model = settings.model.model
+    if settings.model.context_tokens > 0:
+        cfg.context_tokens = settings.model.context_tokens
     cfg.base_url = normalize_base_url(args.base_url) if args.base_url else cfg.base_url
     cfg.model = args.model or cfg.model
     cfg.api_key = args.api_key or cfg.api_key
     if args.no_thinking:
         cfg.show_thinking = False
 
-    settings = load_settings(cfg.workdir)
-    for err in settings.errors:
-        console.print(Text(f"設定檔讀取失敗：{err}", style="red"))
     mode = normalize_mode(args.mode or (settings.default_mode if not args.mode and cfg.mode == "default"
                                          and settings.default_mode else cfg.mode))
     perms = PermissionEngine.from_strings(cfg.workdir, mode, settings.allow, settings.ask, settings.deny)
     perms.local_settings = local_settings_path(cfg.workdir)
     model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key, model=cfg.model,
                         temperature=cfg.temperature, max_concurrency=cfg.max_concurrent_model_calls)
-    if mode == "auto":
-        # auto 模式：本來要詢問的呼叫交給一個獨立、單並行的分類器模型判定（見 classifier.py）
-        from .classifier import PermissionClassifier
+    # auto 模式的對話分類器：面向 local 模型時直接共用主模型本身（同一端點、同一模型、同一個 semaphore），
+    # 不只在啟動時 mode==auto 才掛載，讓中途 /mode auto 也能立刻生效。
+    from .classifier import PermissionClassifier
+    if cfg.classifier_model and cfg.classifier_model != cfg.model:
         classifier_model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key,
-                                       model=cfg.classifier_model or cfg.model,
+                                       model=cfg.classifier_model,
                                        temperature=0.0, max_concurrency=1)
-        perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout)
-        perms.classifier_fail_limit = cfg.classifier_fail_limit
-        perms.classifier_retry_after = cfg.classifier_retry_after
+        classifier_model.semaphore = model.semaphore
+    else:
+        classifier_model = model
+    perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout)
+    perms.classifier_fail_limit = cfg.classifier_fail_limit
+    perms.classifier_retry_after = cfg.classifier_retry_after
     compaction = CompactionConfig.for_window(cfg.context_tokens, cfg.compact_clear_tokens,
                                              cfg.compact_summary_tokens, cfg.max_query_tokens)
     ctx = AgentContext(workdir=cfg.workdir, model=model, permissions=perms, max_turns=cfg.max_turns,
