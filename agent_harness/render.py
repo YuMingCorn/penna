@@ -148,6 +148,9 @@ class Renderer:
         elif isinstance(e, ev.WorktreeRemoved):
             what = "已合併並刪除" if e.merged else "已刪除"
             self._line(f"· 任務 #{e.task_id} 的 worktree {what}（分支 {e.branch} 保留）", "cyan dim")
+        elif isinstance(e, ev.SteeringInjected):
+            preview = e.text.replace("\n", " ")[:80]
+            self._line(f"· 已注入你的中途指示：{preview}", "cyan")
         elif isinstance(e, ev.Notice):
             self._line(f"· {e.text}", "dim")
         elif isinstance(e, ev.Error):

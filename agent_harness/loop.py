@@ -61,6 +61,7 @@ class AgentContext:
     max_stop_continuations: int = 3  # Stop hook 連續要求繼續的上限，避免無限迴圈
     team: object | None = None       # Team（use_team 掛上；成員的 ctx 也指向同一個 Team）
     inbox: Callable[[], list] | None = None  # 取出這個 agent 的信；每輪開始注入上下文
+    steer: Callable[[], list[str]] | None = None  # 取出使用者中途打的字（只有 lead 掛）；每輪開始注入，讓模型邊做邊調整方向
     worktrees: object | None = None  # isolation=worktree 的任務在認領時建立 git worktree；註冊 MergeTaskWorktree（lead 專用）
     language: str = DEFAULT_LANGUAGE  # 思考／回覆語言（系統提示的 <language> 區塊）；空字串 = 不加
     usage: UsageLedger = field(default_factory=UsageLedger)  # token 帳本；子 agent／成員共用 lead 的（/usage 看全部）
@@ -163,6 +164,23 @@ def _task_state(ctx: "AgentContext") -> str:
 
 def _mail_text(mails) -> str:
     return "\n\n".join(m.render() for m in mails)
+
+
+def _steer_text(lines) -> str:
+    """使用者中途打的字：包成一個區塊，讓模型知道這是跑到一半的方向修正，不是新的提問。"""
+    if not lines:
+        return ""
+    return "<user-steering>\n" + "\n".join(lines) + "\n</user-steering>"
+
+
+def _drain_steer(ctx: "AgentContext") -> list[str]:
+    """取出累積的中途輸入。實作（CLI 的佇列）必須是非阻塞的，而且不能吞掉 EOF 記號。"""
+    if ctx.steer is None:
+        return []
+    try:
+        return [x.strip() for x in ctx.steer() if x and x.strip()]
+    except Exception:  # noqa: BLE001  輸入層壞了不能讓整個請求掛掉
+        return []
 
 
 def _mail_events(mails) -> list[ev.MailReceived]:
@@ -338,7 +356,12 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                 mails = ctx.inbox() if ctx.inbox else []
                 for e in _mail_events(mails):
                     yield out(e)
-                extra = "\n\n".join(x for x in (_notice_text(notices), _mail_text(mails)) if x)
+                # 中途指示：使用者在模型還在跑時打的字，跟背景工作、信箱走同一個注入槽，
+                # 位置在上一輪的 tool results 之後、這一輪的請求之前。
+                steers = _drain_steer(ctx)
+                for s in steers:
+                    yield out(ev.SteeringInjected(text=s, turn=turns))
+                extra = "\n\n".join(x for x in (_notice_text(notices), _mail_text(mails), _steer_text(steers)) if x)
                 if extra:
                     session.append({"role": "user", "content": extra})
             async for e in _compact(ctx, session, tokens, prompt):

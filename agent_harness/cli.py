@@ -108,6 +108,7 @@ class InputRouter:
         self.console = console
         self.prompts: asyncio.Queue[str | None] = asyncio.Queue()
         self._waiters: list[asyncio.Future[str]] = []
+        self._held: list[str] = []   # 中途打的斜線指令：先收著，等這次請求結束再執行
         self._loop: asyncio.AbstractEventLoop | None = None
         self.eof = False
 
@@ -158,6 +159,39 @@ class InputRouter:
         if line is None:
             raise EOFError
         return line
+
+    def drain_steer(self) -> list[str]:
+        """非阻塞取出已經打進來、還沒被讀走的輸入，當成這次請求的中途指示。
+
+        給 `AgentContext.steer` 用，所以必須非阻塞，而且不能吞掉 EOF 記號（None）——
+        原樣放回，主迴圈才會照常結束。
+        斜線指令不注入模型（那是 CLI 要做的事），先收進 `_held`，等這次請求結束再執行。
+        """
+        out: list[str] = []
+        eof_marker = False
+        while True:
+            try:
+                line = self.prompts.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if line is None:
+                eof_marker = True
+                break
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("/"):
+                self._held.append(line)
+                continue
+            out.append(line)
+        if eof_marker:
+            self.prompts.put_nowait(None)
+        return out
+
+    def take_held(self) -> list[str]:
+        """取出跑到一半時打進來的斜線指令（這次請求結束後依序執行）。"""
+        out, self._held = self._held, []
+        return out
 
 
 async def wait_prompt_or_mail(router: InputRouter, team: Team | None) -> tuple[str, str | None]:
@@ -299,6 +333,34 @@ async def amain(argv=None) -> int:
         team = Team(ctx, session, can_use_tool, max_members=cfg.team_max_members, on_event=renderer.handle)
         ctx.use_team(team)
     app = App(console=console, ctx=ctx, session=session, renderer=renderer, cfg=cfg, team=team)
+    # 只有 lead 掛中途指示：成員與子 agent 的 ctx 各自建立，不共用這個佇列。
+    ctx.steer = router.drain_steer
+
+    async def run_prompt(text: str) -> None:
+        """跑一次使用者請求。Ctrl-C 只中斷這次請求，不結束整個 CLI。"""
+        task = asyncio.create_task(run_once(text, ctx, session, renderer, can_use_tool))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cur = asyncio.current_task()
+            if cur is not None:
+                cur.uncancel()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            console.print(Text("· 已中斷", style="dim"))
+
+    async def run_command(text: str) -> bool:
+        """執行一條斜線指令。回傳 True 表示要結束互動迴圈。"""
+        nonlocal session
+        app.session = session          # 指令可能換掉對話（/new、/resume）
+        res = await dispatch(text, app)
+        session = app.session
+        if res.exit:
+            return True
+        if res.run_prompt:             # 當成一次正常請求跑（走事件流，可 Ctrl-C）
+            await run_prompt(res.run_prompt)
+        return False
+
     try:
         while True:
             console.print("\n[bold]>[/bold] ", end="")
@@ -314,15 +376,9 @@ async def amain(argv=None) -> int:
             if not line:
                 continue
             if line.startswith("/"):
-                app.session = session          # 指令可能換掉對話（/new、/resume）
-                res = await dispatch(line, app)
-                session = app.session
-                if res.exit:
+                if await run_command(line):
                     break
-                if res.run_prompt:
-                    line = res.run_prompt
-                else:
-                    continue
+                continue
             task = asyncio.create_task(run_once(line, ctx, session, renderer, can_use_tool))
             try:
                 await asyncio.shield(task)
@@ -333,6 +389,15 @@ async def amain(argv=None) -> int:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 console.print(Text("· 已中斷", style="dim"))
+            # 跑到一半打進來的斜線指令：注入模型沒有意義，等這次請求結束（或被中斷）後依序執行
+            quitting = False
+            for held in router.take_held():
+                console.print(Text(f"· 執行你剛才排的指令 {held}", style="dim"))
+                if await run_command(held):
+                    quitting = True
+                    break
+            if quitting:
+                break
     finally:
         if team is not None:
             await team.shutdown()

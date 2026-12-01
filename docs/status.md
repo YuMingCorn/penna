@@ -34,7 +34,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
 
 每一輪的順序：
 
-1. 第 2 輪起：取出已結束的背景工作通知，以 user 訊息注入。
+1. 第 2 輪起：取出已結束的背景工作通知、團隊信箱、使用者中途打的字（中途指示，§2.16），以 user 訊息注入。
 2. 檢查 token 預算（`max_query_tokens`），超過即以 `token_budget` 結束。
 3. 壓縮檢查（§2.5）。
 4. 送出 `TurnStart`，串流呼叫模型；邊收邊轉發 `ThinkingDelta`、`TextDelta`、`ToolCallStart`、`ToolCallArgsDelta`、`Usage`。
@@ -351,6 +351,21 @@ CLI 啟動時以 `ProjectContext.load()` 載入一次，透過 `AgentContext.use
 Slash 指令：`/help`、`/exit`、`/mode <模式>`、`/thinking`、`/session`、`/compact`、`/hooks`、`/context`、`/tasks`、`/team`、`/worktrees`。
 非互動模式（`-p`）沒有 `can_use_tool`，所有需要詢問的呼叫都會被拒絕；結束碼：`end_turn` 為 0，其他為 1。
 
+### 2.16 中途指示（steering，`loop.py`、`cli.py`）
+
+模型還在跑的時候，使用者可以直接打字，那些字會在**下一輪開始時**注入成一句使用者訊息，讓模型邊做邊調整方向——不用等整段請求跑完。
+
+- **注入槽位相同**：跟背景工作通知、團隊信箱走同一個位置（上一輪的 tool results 之後、這一輪的請求之前），所以注入的 user 訊息永遠不會插進 `tool_use` 與 `tool_result` 中間，`session.repair()` 的前提不會破。
+- **注入點**：`AgentContext.steer: Callable[[], list[str]] | None`，與 `inbox` 同形，每輪開始被呼叫一次。只有 lead 掛（`cli.py` 掛 `router.drain_steer`）；子 agent 與團隊成員各自建立 ctx，不會共用這個佇列。
+- **CLI 端**：`InputRouter` 的 reader 執行緒本來就一直把輸入放進 `prompts` 佇列，`drain_steer()` 非阻塞清空它並回傳內容。兩條硬規則：
+  - **不吞 EOF 記號**：取到 `None`（Ctrl-D）時原樣放回佇列，主迴圈才會照常結束。
+  - **斜線指令不注入模型**：跑到一半打的 `/usage` 之类先收進 `_held`，這次請求結束（或被中斷）後依序執行，畫面會先顯示「執行你剛才排的指令」。
+- **格式**：多行合成一則訊息，包在 `<user-steering>…</user-steering>` 區塊裡，讓模型知道這是方向修正而不是新提問。
+- **事件**：每一行送一個 `SteeringInjected(text, turn)`（過程事件），渲染成「· 已注入你的中途指示：…」，讓使用者確定字沒有被吃掉。
+- **不算輸入搶佔**：正在等權限回答時，那一行仍然交給 `_waiters`（§2.4），不會被 steering 搶走。
+- `-p`、管線輸入、以及沒掛 `steer` 的測試：完全不注入，行為與之前逐字相同。
+- 注入的文字算進上下文，所以 token 估計與壓縮檢查都會把它算進去（注入發生在 `_compact()` 之前）。
+
 ## 3. 測試
 
 ```bash
@@ -369,6 +384,7 @@ cd /mnt/project-files && python -m pytest agent_harness/tests -q      # 127 pass
 | `test_worktree.py` | 非 git 時失敗並標 needs_attention、認領建立 worktree 與分支、`info/exclude`、未 commit 不能完成、合併權限（無一律允許、plan 拒絕）、合併成功後刪 worktree 留分支、衝突時 abort 與 needs_attention、主目錄髒時拒絕、髒 worktree 不刪、成員在 worktree 裡寫檔與 commit、非 git 時成員寫信給 lead、repo 子目錄當工作目錄（需要 git，沒有時略過） |
 | `test_compact.py` | 估計、三層壓縮、超長重試、摘要失敗退路、`/compact`、摘要保留未完成任務、token 預算、重複失敗提醒 |
 | `test_model_and_tools.py` | 對假 OpenAI SSE 伺服器的端到端、`<think>` 切分、工具本體、shell 提示、`/props` 探測 |
+| `test_steering.py` | 中途指示注入在 tool results 之後、下一輪請求之前；多行合成一則；沒掛 `steer` 時完全不注入；輸入層拋錯不影響請求；`drain_steer` 保留 EOF 記號、斜線指令改排到請求結束後、非阻塞 |
 | `test_packaging_windows.py` | 打包設定、Windows shell 偵測、編碼 |
 
 尚無自動化測試：`cli.py` 的完整互動流程與 Rich 渲染輸出（`InputRouter` 與收信喚醒有單元測試；整段 CLI 團隊流程曾以假 OpenAI 伺服器手動跑過：建立成員 → 成員寄信 → lead 被喚醒處理）。

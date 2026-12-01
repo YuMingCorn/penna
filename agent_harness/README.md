@@ -219,6 +219,8 @@ giga --workdir D:\code\repo
 | `/worktrees` | 列出任務的 worktree |
 | Ctrl-C | 只中斷目前這次請求 |
 
+**邊做邊調整方向（中途指示）**：模型還在跑的時候直接打字，那些字會在下一輪開始時注入成一句使用者訊息（`<user-steering>` 區塊），模型立刻看得到，不用等整段請求跑完。畫面會顯示「· 已注入你的中途指示：…」讓你確認字沒有被吃掉。跑到一半打的斜線指令不會注入模型，而是先排著，這次請求結束（或被 Ctrl-C 中斷）後依序執行。見 [status.md §2.16](../docs/status.md#216-中途指示steeringloopyclipy)、[demos/10_steering.md](demos/10_steering.md)。
+
 `/plan` 與 `/build` 是一組：`/plan` 把權限切到 `plan`（寫入類工具被擋）並送出一個要求計畫的提示，看完計畫後用 `/build` 切回 `default` 並開始實作。
 `/usage` 的上下文算法與壓縮門檻相同（伺服器回報的 `prompt_tokens` 與純估計取大），所以數字和實際觸發壓縮的判斷一致。
 
