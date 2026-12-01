@@ -110,21 +110,6 @@ def help_text() -> str:
     return "\n".join(lines)
 
 
-def _k(n: int) -> str:
-    return fmt_k(n)
-
-
-def _pct(a: int, b: int) -> str:
-    return fmt_pct(a, b)
-
-
-def _bar(a: int, b: int, width: int = 20) -> str:
-    if b <= 0:
-        return ""
-    filled = min(width, max(0, round(a * width / b)))
-    return "█" * filled + "·" * (width - filled)
-
-
 def context_estimate(ctx: AgentContext, session: Session) -> int:
     """目前上下文大小：純估計，與「上次伺服器回報 + 之後新增」取大（同 loop._Tokens 的算法）。"""
     msgs = session.model_messages()
@@ -192,18 +177,6 @@ def cmd_usage(app: App, args: str) -> Result:
     return Result()
 
 
-def _kv_table(rows: list[tuple[str, str]]):
-    """兩欄表格：中文全形字元不會讓對齊跑掉。"""
-    from rich.table import Table
-
-    t = Table(box=None, show_header=False, pad_edge=False, padding=(0, 2, 0, 0), expand=False)
-    t.add_column(no_wrap=True, style="dim")
-    t.add_column(no_wrap=True)
-    for k, v in rows:
-        t.add_row(Text(k, style="dim"), Text(str(v)))
-    return t
-
-
 def cmd_status(app: App, args: str) -> Result:
     ctx, c = app.ctx, app.console
     window = getattr(app.cfg, "context_tokens", 0) or 0
@@ -215,7 +188,6 @@ def cmd_status(app: App, args: str) -> Result:
         ("權限模式", ctx.permissions.mode),
         ("工作目錄", str(ctx.workdir)),
         ("對話", f"{app.session.id}（{len(app.session.messages)} 則訊息）"),
-        ("上下文", f"{_k(cur)} / {_k(window)} tokens（{_pct(cur, window)}）"),
         ("思考語言", ctx.language or "（未設定，用模型預設）"),
         ("工具", f"{len(ctx.tools.names())} 個"),
         ("專案說明檔 / Skill", f"{len(ctx.project.instructions)} / {len(ctx.project.skills)}"
@@ -224,7 +196,16 @@ def cmd_status(app: App, args: str) -> Result:
         ("任務", f"{ctx.tasks.open_count()} 個未完成" if ctx.tasks else "無"),
         ("團隊成員", f"{len(app.team.members)} 個" if app.team else "（關閉）"),
     ]
-    c.print(_kv_table(rows))
+    parts = [kv_table(rows)]
+    # 上下文列用與 /usage、結束摘要同一條 bar（超過 70% 轉黃、90% 轉紅）
+    head = Text()
+    head.append(f"{fmt_k(cur)} / {fmt_k(window)} tokens", style="bold")
+    head.append(f"  {fmt_pct(cur, window)}", style=bar_style(cur / window) if window else "dim")
+    head.append("  ")
+    head.append_text(usage_bar(c, cur, window, width=24))
+    parts.append(section(c, "上下文", head,
+                         subtitle=f"{fmt_k(window)} = AGENT_CONTEXT_TOKENS" if window else ""))
+    c.print(Group(*parts))
     return Result()
 
 
@@ -361,10 +342,11 @@ def cmd_deny(app: App, args: str) -> Result:
 def cmd_tools(app: App, args: str) -> Result:
     c = app.console
     tools = sorted(app.ctx.tools.tools.values(), key=lambda t: t.name)
-    c.print(f"工具（{len(tools)} 個）：")
-    for t in tools:
-        flag = "唯讀" if t.read_only else t.kind
-        c.print(f"  {t.name:<20} {flag:<8} {t.description.splitlines()[0][:70]}", soft_wrap=True)
+    rows = [[t.name, "唯讀" if t.read_only else t.kind, t.description.splitlines()[0]] for t in tools]
+    c.print(section(c, f"工具（{len(tools)} 個）",
+                    data_table(["名稱", "種類", "說明"],
+                               [[r[0], r[1], Text(r[2], style="dim")] for r in rows],
+                               align="left", wrap_columns=(2,))))
     return Result()
 
 
@@ -503,11 +485,15 @@ def cmd_team(app: App, args: str) -> Result:
     c = app.console
     if app.team is None:
         c.print("團隊功能已關閉（AGENT_TEAM=false）")
-    elif not app.team.members:
+        return Result()
+    members = list(app.team.members.values())
+    if not members:
         c.print("還沒有團隊成員")
-    for m in (app.team.members.values() if app.team else []):
-        wait = "  [等 lead 核准計畫]" if m.awaiting_plan else ""
-        c.print(f"  {m.name:<12} {m.state:<9} {m.role}{wait}", soft_wrap=True)
+        return Result()
+    rows = [[m.name, m.state, m.role + ("  [等 lead 核准計畫]" if m.awaiting_plan else "")]
+            for m in members]
+    c.print(section(c, f"團隊成員（{len(members)} 個）",
+                    data_table(["名稱", "狀態", "角色"], rows, align="left")))
     return Result()
 
 
@@ -516,10 +502,13 @@ def cmd_worktrees(app: App, args: str) -> Result:
     wts = app.ctx.worktrees.list() if app.ctx.worktrees else []
     if app.ctx.worktrees is None:
         c.print("worktree 功能已關閉（AGENT_WORKTREES=false）")
-    elif not wts:
+        return Result()
+    if not wts:
         c.print("沒有任務 worktree" + ("" if app.ctx.worktrees.is_git() else "（工作目錄不是 git repo）"))
-    for w in wts:
-        c.print(f"  #{w.task_id:<4} {w.branch:<20} {w.path}", soft_wrap=True)
+        return Result()
+    rows = [[f"#{w.task_id}", w.branch, str(w.path)] for w in wts]
+    c.print(section(c, f"任務 worktree（{len(wts)} 個）",
+                    data_table(["任務", "分支", "路徑"], rows, align="left", wrap_columns=(2,))))
     return Result()
 
 

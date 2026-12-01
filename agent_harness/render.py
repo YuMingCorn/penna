@@ -42,8 +42,9 @@ _CAN_PRINT: dict[tuple[int, str], bool] = {}
 
 
 def can_print(console: Console, ch: str) -> bool:
-    """這台終端機印不印得出這個字元（結果快取，safe() 會逐字問）。"""
-    key = (id(console), ch)
+    """這台終端機印不印得出這個字元（結果快取，safe() 會逐字問）。
+    快取鍵用編碼名而不是 Console 的 id：id 會被回收後重用，跨 Console 生命週期會拿到錯的值。"""
+    key = (_enc(console), ch)
     v = _CAN_PRINT.get(key)
     if v is None:
         try:
@@ -120,13 +121,15 @@ def kv_table(rows: list[tuple[str, str]], *, label_style: str = "dim") -> Table:
     return t
 
 
-def data_table(columns: list[str], rows: list[list], *, align: str = "right") -> Table:
+def data_table(columns: list[str], rows: list[list], *, align: str = "right",
+               wrap_columns: tuple[int, ...] = ()) -> Table:
     """有表頭的资料表（/usage 依 agent、/context 上下文分解）。第一欄靠左，其餘靠右。
-    儲存格給字串或 Text（要加粗的合計列給 Text）。"""
+    儲存格給字串或 Text（要加粗的合計列給 Text）。
+    `wrap_columns` 指定哪些欄（0-based）可以換行，預設全部不換行、超寬就被切掉。"""
     t = Table(box=box.SIMPLE_HEAVY, header_style=f"bold {ACCENT}", pad_edge=False,
               padding=(0, 1, 0, 0), expand=False)
     for i, c in enumerate(columns):
-        t.add_column(c, no_wrap=True, justify="left" if i == 0 else align)
+        t.add_column(c, no_wrap=i not in wrap_columns, justify="left" if i == 0 else align)
     for r in rows:
         t.add_row(*[x if isinstance(x, Text) else Text(str(x)) for x in r])
     return t
@@ -182,7 +185,12 @@ class Renderer:
             line.append(f" · {dur}")
         if e.stop_reason not in ("end_turn", "interrupted"):
             line.append(f" · {e.stop_reason}", style="yellow")
-        cur = self.context_fn() if self.context_fn else 0
+        cur = 0
+        if self.context_fn:
+            try:
+                cur = self.context_fn() or 0
+            except Exception:  # noqa: BLE001  估算失敗不該讓結束摘要消失
+                cur = 0
         if cur and self.window:
             line.append(f" · 上下文 {fmt_k(cur)}/{fmt_k(self.window)} ")
             line.append_text(usage_bar(self.console, cur, self.window, width=16))
