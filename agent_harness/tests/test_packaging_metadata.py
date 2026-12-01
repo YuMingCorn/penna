@@ -83,3 +83,18 @@ def test_importing_agent_harness_does_not_import_demos_or_docs():
         if name in ("demos", "docs") or name.startswith(("demos.", "docs."))
     ]
     assert forbidden == []
+
+
+def test_no_claude_path_or_env_references_in_runtime_code():
+    """結構性防呆：執行期程式碼不得讀取 .claude 目錄、CLAUDE.md 或 CLAUDE_PROJECT_DIR。"""
+    import re
+
+    pattern = re.compile(r"\.claude|CLAUDE_PROJECT_DIR|CLAUDE\.md")
+    pkg_root = Path(__file__).resolve().parents[1]
+    offenders: list[str] = []
+    for sub in (pkg_root, pkg_root / "tools", pkg_root / "tui"):
+        for py in sorted(sub.glob("*.py")):
+            text = py.read_text(encoding="utf-8")
+            if pattern.search(text):
+                offenders.append(str(py.relative_to(pkg_root)))
+    assert offenders == [], f"發現殘留 .claude/CLAUDE 參照：{offenders}"

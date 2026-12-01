@@ -23,9 +23,10 @@ def tree(tmp_path):
     repo = home / "repo"
     sub = repo / "sub"
     sub.mkdir(parents=True)
-    (home / ".claude").mkdir()
-    (home / ".claude/CLAUDE.md").write_text("使用者層：回答用繁體中文")
-    (repo / "CLAUDE.md").write_text("repo CLAUDE：用 unittest")
+    (home / ".agent").mkdir()
+    (home / ".agent/AGENTS.md").write_text("使用者層：回答用繁體中文")
+    (repo / ".agent").mkdir()
+    (repo / ".agent/AGENTS.md").write_text("repo .agent AGENTS：用 unittest")
     (repo / "AGENTS.md").write_text("repo AGENTS：用 pytest\n@docs/style.md")
     (repo / "docs").mkdir()
     (repo / "docs/style.md").write_text("風格：snake_case")
@@ -36,7 +37,7 @@ def tree(tmp_path):
 def test_instruction_order_agents_after_claude(tree):
     home, repo, sub = tree
     paths = [p.relative_to(home).as_posix() for p in instruction_paths(sub, home) if p.is_relative_to(home)]
-    assert paths == [".claude/CLAUDE.md", "repo/CLAUDE.md", "repo/AGENTS.md", "repo/sub/agent.md"]
+    assert paths == [".agent/AGENTS.md", "repo/.agent/AGENTS.md", "repo/AGENTS.md", "repo/sub/agent.md"]
 
 
 def test_imports_expand_and_skip_code(tree, tmp_path):
@@ -54,7 +55,7 @@ def test_prompt_contains_instructions_in_priority_order(tree):
     home, repo, sub = tree
     p = ProjectContext.load(sub, home)
     text_ = p.prompt_sections()
-    order = [text_.index(x) for x in ("使用者層", "repo CLAUDE", "repo AGENTS", "風格：snake_case", "sub：這裡是前端")]
+    order = [text_.index(x) for x in ("使用者層", "repo .agent AGENTS", "repo AGENTS", "風格：snake_case", "sub：這裡是前端")]
     assert order == sorted(order) and "以後面的為準" in text_
 
 
@@ -80,10 +81,10 @@ def _skill(d: Path, name: str, desc: str, body: str):
 @pytest.mark.asyncio
 async def test_skill_listed_in_prompt_and_loaded_by_tool(tree):
     home, repo, _ = tree
-    _skill(home / ".claude/skills", "release", "發版流程", "舊版內容")
+    _skill(home / ".agent/skills", "release", "發版流程", "舊版內容")
     _skill(repo / ".agent/skills", "release", "發版流程（專案版）", "1. 跑測試\n2. 打 tag")
-    (repo / ".claude/skills/broken").mkdir(parents=True)
-    (repo / ".claude/skills/broken/SKILL.md").write_text("---\nname: broken\n---\nx")
+    (repo / ".agent/skills/broken").mkdir(parents=True)
+    (repo / ".agent/skills/broken/SKILL.md").write_text("---\nname: broken\n---\nx")
     project = ProjectContext.load(repo, home)
     assert list(project.skills) == ["release"] and "description" in project.errors[0]
 

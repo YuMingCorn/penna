@@ -239,7 +239,7 @@ class HookManager:
         return HookRun(spec, outcome, code, int((time.monotonic() - t0) * 1000))
 
     async def _run_command(self, spec: HookSpec, payload: dict) -> tuple[HookOutcome, int | None]:
-        env = {**os.environ, "CLAUDE_PROJECT_DIR": str(self.project_dir), "GIGA_PROJECT_DIR": str(self.project_dir)}
+        env = {**os.environ, "GIGA_PROJECT_DIR": str(self.project_dir), "AGENT_PROJECT_DIR": str(self.project_dir)}
         try:
             proc = await spawn(spec.command, self.project_dir, stdin_pipe=True, separate_stderr=True, env=env)
         except OSError as e:

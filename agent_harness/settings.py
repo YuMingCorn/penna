@@ -1,8 +1,8 @@
 """讀取 settings.json。
 
-讀取（低→高優先）：~/.claude、~/.agent、<工作目錄>/.claude、<工作目錄>/.agent 的 settings.json，
-再來是兩個專案目錄的 settings.local.json。權限規則清單合併，defaultMode 取最後一個。
-我們自己產生的狀態只寫到 .agent/，不碰 .claude/。
+讀取（低→高優先）：~/.agent/settings.json、<工作目錄>/.agent/settings.json，
+再來是 <工作目錄>/.agent/settings.local.json。權限規則清單合併，defaultMode 取最後一個。
+所有設定皆集中在 .agent/，不碰其他框架的隱藏目錄。
 """
 
 from __future__ import annotations
@@ -14,9 +14,9 @@ from pathlib import Path
 
 def settings_files(workdir: Path, home: Path | None = None) -> list[Path]:
     home = home or Path.home()
-    return [home / ".claude/settings.json", home / ".agent/settings.json",
-            workdir / ".claude/settings.json", workdir / ".agent/settings.json",
-            workdir / ".claude/settings.local.json", workdir / ".agent/settings.local.json"]
+    return [home / ".agent/settings.json",
+            workdir / ".agent/settings.json",
+            workdir / ".agent/settings.local.json"]
 
 
 @dataclass

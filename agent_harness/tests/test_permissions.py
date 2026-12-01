@@ -88,13 +88,12 @@ def test_auto_allow_tools(tmp_path):
 
 def test_settings_merge(tmp_path):
     home = tmp_path / "home"
-    (home / ".claude").mkdir(parents=True)
-    (home / ".claude/settings.json").write_text('{"permissions": {"allow": ["Bash(make)"]}}')
+    (home / ".agent").mkdir(parents=True)
+    (home / ".agent/settings.json").write_text('{"permissions": {"allow": ["Bash(make)"]}}')
     wd = tmp_path / "proj"
     (wd / ".agent").mkdir(parents=True)
     (wd / ".agent/settings.json").write_text('{"permissions": {"deny": ["Read(*.env)"], "defaultMode": "plan"}}')
-    (wd / ".claude").mkdir()
-    (wd / ".claude/settings.json").write_text("{broken")
+    (wd / ".agent/settings.local.json").write_text("{broken")
     s = load_settings(wd, home)
     assert s.allow == ["Bash(make)"] and s.deny == ["Read(*.env)"] and s.default_mode == "plan"
     assert len(s.errors) == 1

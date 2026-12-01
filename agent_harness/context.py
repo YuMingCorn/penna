@@ -1,16 +1,16 @@
-"""專案上下文：專案說明檔（CLAUDE.md / AGENTS.md / agent.md）、Skill、記憶索引。
+"""專案上下文：專案說明檔（.agent/AGENTS.md / AGENTS.md / agent.md）、Skill、記憶索引。
 
 都在系統提示裡出現，順序：專案說明檔 → 可用 Skill 清單 → 記憶索引。
 
 專案說明檔
-  讀取順序（後讀的優先）：~/.claude/CLAUDE.md、~/.agent/AGENTS.md，
-  再從檔案系統根目錄一路到工作目錄，每一層依序讀 CLAUDE.md、.claude/CLAUDE.md、AGENTS.md、agent.md。
-  同一層 AGENTS.md / agent.md 晚於 CLAUDE.md，越深的目錄越晚；系統提示會告訴模型「衝突時以後面的為準」。
+  讀取順序（後讀的優先）：~/.agent/AGENTS.md，
+  再從檔案系統根目錄一路到工作目錄，每一層依序讀 .agent/AGENTS.md、AGENTS.md、agent.md。
+  越深的目錄越晚讀；系統提示會告訴模型「衝突時以後面的為準」。
   支援 `@路徑` 匯入（相對於該檔所在目錄，可用 ~/；最多 5 層，不重複匯入；程式碼區塊內不展開）。
   總長度上限 AGENT_INSTRUCTION_MAX_CHARS（預設 12000）：超過時先截掉優先度最低（最早讀）的內容。
 
 Skill
-  搜尋 ~/.claude/skills、~/.agent/skills、<工作目錄>/.claude/skills、<工作目錄>/.agent/skills 底下的
+  搜尋 ~/.agent/skills 與 <工作目錄>/.agent/skills 底下的
   <名稱>/SKILL.md（frontmatter 需有 name、description；同名時後找到的覆蓋前面）。
   系統提示只放名稱與描述，全文由 Skill 工具載入。
 
@@ -26,7 +26,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-INSTRUCTION_NAMES = ("CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md", "agent.md")
+INSTRUCTION_NAMES = (".agent/AGENTS.md", "AGENTS.md", "agent.md")
 IMPORT_RX = re.compile(r"(?<![\w`])@((?:~/|\.{1,2}/|/)?[\w./\\-]+\.\w+)")
 MAX_IMPORT_DEPTH = 5
 
@@ -41,7 +41,7 @@ class InstructionFile:
 
 def instruction_paths(workdir: Path, home: Path) -> list[Path]:
     """依優先度由低到高回傳存在的專案說明檔。"""
-    candidates = [home / ".claude" / "CLAUDE.md", home / ".agent" / "AGENTS.md"]
+    candidates = [home / ".agent" / "AGENTS.md"]
     workdir = workdir.resolve()
     for d in [*reversed(workdir.parents), workdir]:
         candidates += [d / name for name in INSTRUCTION_NAMES]
@@ -136,7 +136,7 @@ def render_instructions(files: list[InstructionFile], max_chars: int) -> str:
     blocks, dropped = instruction_blocks(files, max_chars)
     parts = ["<project-instructions>",
              "以下是專案說明檔，依優先度由低到高排列；彼此衝突時以後面的為準"
-             "（AGENTS.md / agent.md 優先於同層的 CLAUDE.md，較深的目錄優先於上層）。"]
+             "（同層以 agent.md 優先於 AGENTS.md，較深的目錄優先於上層）。"]
     for path, text in blocks:
         if text:
             parts.append(f'<file path="{path}">\n{text}\n</file>')
@@ -191,8 +191,7 @@ def strip_frontmatter(text: str) -> str:
 
 
 def skill_dirs(workdir: Path, home: Path) -> list[Path]:
-    return [home / ".claude" / "skills", home / ".agent" / "skills",
-            workdir / ".claude" / "skills", workdir / ".agent" / "skills"]
+    return [home / ".agent" / "skills", workdir / ".agent" / "skills"]
 
 
 def discover_skills(workdir: Path, home: Path) -> tuple[dict[str, Skill], list[str]]:

@@ -368,7 +368,7 @@ def _project_tree(tmp_path: Path) -> tuple[Path, Path]:
     repo = home / "repo"
     (repo / ".agent" / "memory").mkdir(parents=True)
     (repo / ".agent" / "skills" / "deploy").mkdir(parents=True)
-    (repo / "CLAUDE.md").write_text("repo CLAUDE：用 unittest", encoding="utf-8")
+    (repo / ".agent" / "AGENTS.md").write_text("repo .agent AGENTS：用 unittest", encoding="utf-8")
     (repo / "AGENTS.md").write_text("repo AGENTS：用 pytest", encoding="utf-8")
     (repo / ".agent" / "skills" / "deploy" / "SKILL.md").write_text(
         "---\nname: deploy\ndescription: 發版流程\n---\n1. 跑測試", encoding="utf-8")

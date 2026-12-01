@@ -88,8 +88,7 @@ def scan_workspace_risks(workdir: Path | str) -> WorkspaceRiskSummary:
     summary = WorkspaceRiskSummary(workdir=root)
     summary.has_project_env = (root / ".env").is_file()
 
-    for rel in (".claude/settings.json", ".agent/settings.json",
-                ".claude/settings.local.json", ".agent/settings.local.json"):
+    for rel in (".agent/settings.json", ".agent/settings.local.json"):
         p = root / rel
         if not p.is_file():
             continue
@@ -103,12 +102,12 @@ def scan_workspace_risks(workdir: Path | str) -> WorkspaceRiskSummary:
             if _has_model_override(data):
                 summary.has_model_override = True
 
-    for rel in ("CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md", "agent.md"):
+    for rel in (".agent/AGENTS.md", "AGENTS.md", "agent.md"):
         p = root / rel
         if p.is_file():
             summary.instruction_files.append(p)
 
-    for rel in (".claude/skills", ".agent/skills"):
+    for rel in (".agent/skills",):
         d = root / rel
         if d.is_dir():
             summary.skill_count += sum(1 for p in d.glob("*/SKILL.md") if p.is_file())

@@ -82,7 +82,7 @@ def test_matcher_and_settings_loading(tmp_path):
 @pytest.mark.asyncio
 async def test_shell_hook_receives_payload_and_env(tmp_path):
     out = tmp_path / "seen.json"
-    cmd = script(tmp_path, "h.py", f"import os\npayload['env'] = os.environ['CLAUDE_PROJECT_DIR']\n"
+    cmd = script(tmp_path, "h.py", f"import os\npayload['env'] = os.environ['GIGA_PROJECT_DIR']\n"
                                    f"open(r'{out}', 'w').write(json.dumps(payload))\n")
     m = HookManager(workdir=tmp_path)
     m.add_command("PreToolUse", cmd)

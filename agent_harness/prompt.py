@@ -1,4 +1,4 @@
-"""系統提示。之後階段的 CLAUDE.md / AGENTS.md、Skill 描述、記憶索引都經由 extra 拼進來。"""
+"""系統提示。專案說明檔（.agent/AGENTS.md / AGENTS.md / agent.md）、Skill 描述、記憶索引都經由 extra 拼進來。"""
 
 from __future__ import annotations
 
