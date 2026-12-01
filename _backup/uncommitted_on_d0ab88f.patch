@@ -1,0 +1,88 @@
+diff --git a/agent_harness/prompt.py b/agent_harness/prompt.py
+index d27d232..1d7c35d 100644
+--- a/agent_harness/prompt.py
++++ b/agent_harness/prompt.py
+@@ -18,7 +18,7 @@ Guidelines:
+ - For long-running commands (dev servers, long test suites) use Bash with run_in_background=true; you will be notified when they finish.
+ - If a tool call is denied, do not retry the same call; adjust your approach or ask the user.
+ - Tool call arguments must be valid JSON.
+-- Be concise. When the task is done, say briefly what you did and what you verified."""
++- Be concise. When the task is done, say briefly what you did and what you verified. 思考與回答使用中文"""
+ 
+ 
+ _PS_COMMON = """
+diff --git a/agent_harness/team.py b/agent_harness/team.py
+index 4692b21..7a131fa 100644
+--- a/agent_harness/team.py
++++ b/agent_harness/team.py
+@@ -247,9 +247,10 @@ class Team:
+             return
+         from .tools.base import ToolContext
+         from .tools.worktree import prepare_worktree, worktree_note
++        mgr = mate.ctx.worktrees
+         tctx = ToolContext(mate.ctx.workdir, mate.name, mate.ctx.jobs, emit=self._emit_as(mate.name),
+                            agent=mate.ctx, session=mate.session)
+-        wt, err = await prepare_worktree(mate.ctx.worktrees, mate.ctx.tasks, task, tctx)
++        wt, err = await prepare_worktree(mgr, mate.ctx.tasks, task, tctx)
+         if wt is None:
+             t = mate.ctx.tasks.get(task.id)
+             self._emit(ev.TaskChanged(agent=mate.name, task_id=t.id, subject=t.subject, status=t.status, owner=t.owner))
+diff --git a/agent_harness/tools/worktree.py b/agent_harness/tools/worktree.py
+index 8a336e3..51d2f17 100644
+--- a/agent_harness/tools/worktree.py
++++ b/agent_harness/tools/worktree.py
+@@ -43,6 +43,11 @@ def merge_tool(mgr: WorktreeManager, store: TaskStore) -> Tool:
+             return ToolOutput(f"Error: 任務 #{tid} 不是 worktree 任務", True)
+         if task.status != "completed":
+             return ToolOutput(f"Error: 任務 #{tid} 目前是 {task.status}，完成（completed）後才能合併", True)
++        # 成員把任務標成 completed 之後，它的 agent loop 可能還沒收尾完，而那個
++        # loop 的 cwd 就是這個 worktree。此時合併完就刪目錄會抽掉它的 cwd。
++        if tid in mgr.busy:
++            return ToolOutput(f"Error: 任務 #{tid} 的成員還在 worktree 內收尾，現在不能合併。\n"
++                              f"等工作區還原後（成員回報 idle）再呼叫 MergeTaskWorktree。", True)
+         try:
+             res = await asyncio.to_thread(mgr.merge, tid)
+         except WorktreeError as e:
+@@ -51,9 +56,14 @@ def merge_tool(mgr: WorktreeManager, store: TaskStore) -> Tool:
+             t, _ = store.update(tid, agent=tctx.agent_name, status="needs_attention",
+                                 result="合併衝突：" + ", ".join(res.conflicts))
+             tctx.send(ev.TaskChanged(task_id=t.id, subject=t.subject, status=t.status, owner=t.owner))
+-            return ToolOutput(f"Error: 合併 {mgr.branch_for(tid)} 發生衝突，已執行 git merge --abort，主目錄維持原狀。\n"
++            branch = mgr.branch_for(tid)
++            return ToolOutput(f"Error: 合併 {branch} 發生衝突，已執行 git merge --abort，主目錄維持原狀。\n"
+                               f"衝突檔案：{', '.join(res.conflicts) or '（未知）'}\n{res.message}\n"
+-                              f"任務 #{tid} 已改成 needs_attention；請告訴使用者，由使用者決定怎麼處理。", True)
++                              f"worktree 與分支都保留（{mgr.path_for(tid)}），尚未刪除。\n"
++                              f"選項：1) 在主目錄手動解衝突後 git commit；"
++                              f"2) 放棄這次合併：git merge --abort（已做）；"
++                              f"3) 叫成員改完再合併。任務 #{tid} 已改成 needs_attention，"
++                              f"由使用者決定怎麼處理。", True)
+         wt = await asyncio.to_thread(mgr.get, tid)
+         removed = ""
+         if wt is not None:
+diff --git a/agent_harness/worktree.py b/agent_harness/worktree.py
+index ccd5813..21b40c9 100644
+--- a/agent_harness/worktree.py
++++ b/agent_harness/worktree.py
+@@ -43,6 +43,10 @@ class WorktreeManager:
+     def __init__(self, workdir: Path, git: str = "git"):
+         self.workdir = Path(workdir).resolve()
+         self.git_cmd = git
++        # 目前有人在裡面工作的 task_id（由 Team 維護）。
++        # 任務狀態變成 completed 時，成員的 agent loop 可能還沒收尾完；
++        # 這時合併完就刪 worktree，等於抽掉那個成員的 cwd。
++        self.busy: set[str] = set()
+ 
+     # ---- git ------------------------------------------------------------
+     def _git(self, *args: str, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+@@ -184,6 +188,10 @@ class WorktreeManager:
+         wt = self.get(task_id)
+         if wt is None:
+             return False
++        if task_id in self.busy:
++            raise WorktreeError(
++                f"任務 #{task_id} 的成員還在 {wt.path} 內收尾，不能刪除該 worktree"
++                "（會抽掉那個 agent 的 cwd）。等成員回報 idle 後再合併。")
+         dirty = self.dirty(task_id)
+         if dirty:
+             raise WorktreeError(f"worktree 有未 commit 的變更，不刪除：{', '.join(dirty[:10])}")

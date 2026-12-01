@@ -1,0 +1,69 @@
+"""一次性腳本：把所有 read_text() / write_text(...) 補上 encoding="utf-8"。
+
+只動還沒帶 encoding 的呼叫；用括號配對找到引數的結束位置。
+"""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent / "agent_harness"
+CALL = re.compile(r"\.(read_text|write_text)\(")
+
+
+def match_close(s: str, open_idx: int) -> int:
+    """回傳與 s[open_idx]（'('）配對的 ')' 索引；字串內不計。"""
+    depth = 0
+    i = open_idx
+    quote = None
+    while i < len(s):
+        c = s[i]
+        if quote:
+            if c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+changed: list[str] = []
+for path in sorted(ROOT.rglob("*.py")):
+    src = path.read_text(encoding="utf-8")
+    out, pos, n = [], 0, 0
+    while True:
+        m = CALL.search(src, pos)
+        if not m:
+            out.append(src[pos:])
+            break
+        open_idx = m.end() - 1
+        close_idx = match_close(src, open_idx)
+        if close_idx < 0:                      # 配對失敗 → 不動，留給人工
+            out.append(src[pos:m.end()])
+            pos = m.end()
+            continue
+        args = src[open_idx + 1:close_idx]
+        out.append(src[pos:open_idx + 1])
+        if "encoding" in args:
+            out.append(args + ")")
+        elif m.group(1) == "read_text":
+            out.append('encoding="utf-8")')
+        else:
+            out.append(args + ', encoding="utf-8")' if args.strip() else 'encoding="utf-8")')
+        n += 1
+        pos = close_idx + 1
+    new = "".join(out)
+    if new != src:
+        path.write_text(new, encoding="utf-8")
+        changed.append(f"{path.relative_to(ROOT)} ({n})")
+
+print("\n".join(changed) or "nothing changed")
+print(f"total files: {len(changed)}")
