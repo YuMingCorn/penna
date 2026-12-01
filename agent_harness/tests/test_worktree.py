@@ -184,6 +184,7 @@ async def test_teammate_works_inside_worktree(tmp_path):
     hooks_dir = ctx.hooks.workdir
     ctx.tasks.create("加 feature", isolation="worktree")
     await until(lambda: ctx.tasks.get("1").status == "completed", timeout=15)
+    await until(lambda: m.state == "idle", timeout=15)
     wt = tmp_path / ".agent/worktrees/task-1"
     assert (wt / "feature.txt").read_text() == "hello"
     assert not (tmp_path / "feature.txt").exists()
