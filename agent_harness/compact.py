@@ -87,13 +87,16 @@ def is_context_overflow(exc: BaseException) -> bool:
     return any(k in msg for k in OVERFLOW_MARKERS) and ("token" in msg or "context" in msg or "length" in msg)
 
 
-async def summarize(model, system_prompt: str, messages: list[dict], extra_instructions: str = "") -> str:
+async def summarize(model, system_prompt: str, messages: list[dict], extra_instructions: str = "",
+                    on_usage: Callable[[int, int], None] | None = None) -> str:
     prompt = SUMMARY_PROMPT + (f"\n\nAdditional instructions:\n{extra_instructions}" if extra_instructions else "")
     req = [{"role": "system", "content": system_prompt}, *messages, {"role": "user", "content": prompt}]
     parts: list[str] = []
     async for e in model.stream(req, []):
         if isinstance(e, ev.TextDelta):
             parts.append(e.text)
+        elif isinstance(e, ev.Usage) and on_usage is not None:
+            on_usage(e.prompt_tokens, e.completion_tokens)
     text = "".join(parts).strip()
     if not text:
         raise RuntimeError("模型回傳空白摘要")

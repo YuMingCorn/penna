@@ -188,22 +188,39 @@ giga --workdir D:\code\repo
 | `--continue` / `--resume ID` | 接續對話 |
 | `--no-thinking` | 不顯示思考 |
 
-互動模式的指令：
+互動模式的指令（`/help` 隨時可看；實作在 `commands.py`，新增指令時同步 `COMMANDS` 清單即可）：
 
 | 指令 | 說明 |
 |---|---|
-| `/help` | 說明 |
-| `/mode <模式>` | 切換權限模式 |
-| `/thinking` | 切換思考顯示 |
-| `/compact` | 立即摘要壓縮目前對話 |
-| `/hooks` | 列出已載入的 hooks 與來源 |
-| `/context` | 列出已載入的專案說明檔、Skill、記憶 |
+| `/help` | 顯示說明 |
+| `/exit` | 離開（也可 Ctrl-D） |
+| `/plan [需求]` | 切到 `plan` 模式（唯讀）並請模型提出計畫；不傳需求就用目前對話脈絡 |
+| `/build [指示]` | 離開 `plan` 模式，請模型照剛才的計畫實作 |
 | `/tasks` | 列出任務清單 |
+| `/usage` | token 用量與上下文使用率（別名 `/tokens`、`/cost`）；有子 agent／成員時依 agent 拆分 |
+| `/status` | 模型、服務位址、權限模式、上下文、語言、任務、團隊等狀態 |
+| `/context` | 列出已載入的專案說明檔、Skill、記憶 |
+| `/session` | 顯示目前對話存檔路徑 |
+| `/sessions` | 列出這個工作目錄的對話存檔 |
+| `/new` | 展開新對話（舊存檔保留），並重置 token 帳本 |
+| `/resume <id>` | 接續指定的對話存檔 |
+| `/clear` | 清空目前對話的上下文 |
+| `/compact [指示]` | 立即摘要壓縮；`[指示]` 會當成摘要的額外要求（例：`/compact 保留所有檔案路徑`） |
+| `/mode <模式>` | 切換權限模式：`default` `acceptEdits` `plan` `bypass` |
+| `/permissions` | 列出權限模式與 allow / ask / deny 規則（別名 `/perm`、`/rules`） |
+| `/allow <規則>` | 本次對話一律允許，例：`/allow Bash(git *)` |
+| `/deny <規則>` | 本次對話一律拒絕，例：`/deny Edit(src/**)` |
+| `/tools` | 列出已註冊的工具與它的 kind／唯讀標記 |
+| `/model [名稱]` | 顯示或切換模型 |
+| `/thinking` | 切換思考顯示 |
+| `/language [語言]` | 顯示或切換思考／回覆語言（`/language` 空值關閉，下一輪起生效） |
+| `/hooks` | 列出已載入的 hooks 與來源 |
 | `/team` | 列出團隊成員與狀態 |
 | `/worktrees` | 列出任務的 worktree |
-| `/session` | 顯示存檔路徑 |
-| `/exit` | 離開（也可 Ctrl-D） |
 | Ctrl-C | 只中斷目前這次請求 |
+
+`/plan` 與 `/build` 是一組：`/plan` 把權限切到 `plan`（寫入類工具被擋）並送出一個要求計畫的提示，看完計畫後用 `/build` 切回 `default` 並開始實作。
+`/usage` 的上下文算法與壓縮門檻相同（伺服器回報的 `prompt_tokens` 與純估計取大），所以數字和實際觸發壓縮的判斷一致。
 
 權限詢問的回答：`y` 允許一次；成員發出的詢問前面標有 `[名字]`；`a` 一律允許（會顯示將新增的規則與存放位置，刪除類指令不提供）；`n` 拒絕，`n <理由>` 會把理由交給模型。
 

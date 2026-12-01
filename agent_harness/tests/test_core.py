@@ -44,6 +44,20 @@ async def test_plain_answer_streams_and_ends(tmp_path):
     assert model.requests[0][0]["role"] == "system"
 
 
+async def test_usage_ledger_tracks_calls_tools_and_requests(tmp_path):
+    (tmp_path / "a.txt").write_text("hello\n")
+    model = FakeModel(call("Read", {"file_path": "a.txt"}, id_="t1"),
+                      [ev.TextDelta(text="done"), ev.Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120)])
+    ctx, s = make(tmp_path, model)
+    await collect(query("讀 a.txt", ctx=ctx, session=s))
+    u = ctx.usage.agent("lead")
+    assert u.calls == 1 and u.prompt_tokens == 100 and u.completion_tokens == 20
+    assert u.tool_calls == 1 and u.requests == 1 and u.turns == 2
+    assert ctx.usage.last_prompt_tokens == 100
+    assert ctx.usage.last_request["stop_reason"] == "end_turn"
+    assert ctx.usage.totals()["total_tokens"] == 120
+
+
 async def test_read_tool_roundtrip(tmp_path):
     (tmp_path / "a.txt").write_text("hello\n")
     model = FakeModel(call("Read", {"file_path": "a.txt"}), text("內容是 hello"))

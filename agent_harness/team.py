@@ -193,7 +193,7 @@ class Team:
             project=lead.project, tasks=lead.tasks, browser=lead.browser,
             system_prompt_extra=TEAMMATE_PROMPT.format(name=name, role=role,
                                                        plan_note=PLAN_NOTE if require_plan_approval else ""),
-            language=lead.language)
+            language=lead.language, usage=lead.usage)
         ctx.team = self
         ctx.inbox = self.inbox_for(name)
         ctx.worktrees = lead.worktrees

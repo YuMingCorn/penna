@@ -1,6 +1,6 @@
 """終端機介面：giga（或 python -m agent_harness）
 
-互動模式下的指令：/help /exit /mode <模式> /thinking /session
+互動模式下的指令見 /help（實作在 commands.py）。
 -p "提示" 為單次執行（需要確認的工具一律拒絕，可搭配 --mode acceptEdits / bypass）。
 """
 
@@ -19,6 +19,7 @@ from rich.text import Text
 from . import __version__
 from . import events as ev
 from .banner import print_welcome
+from .commands import App, dispatch, help_text
 from .compact import CompactionConfig
 from .context import ProjectContext
 from .tasks import TaskStore
@@ -26,27 +27,13 @@ from .team import Team
 from .worktree import WorktreeManager
 from .tools.browser import BrowserSession, PlaywrightBackend
 from .config import Config, init_user_env, load_env, normalize_base_url, user_env_path
-from .loop import AgentContext, PermissionResult, compact_now, query, session_end, session_start
+from .loop import AgentContext, PermissionResult, query, session_end, session_start
 from .model import OpenAIModel
 from .permissions import MODES, PermissionEngine, normalize_mode
 from .render import Renderer, fmt_args
 from .session import Session
 from .settings import load_settings, local_settings_path
 from .tools.shell import current_shell
-
-HELP = """/help              顯示說明
-/exit              離開（也可按 Ctrl-D）
-/mode <模式>       切換權限模式：default | acceptEdits | plan | bypass
-/thinking          切換是否顯示模型思考
-/session           顯示對話存檔位置
-/compact           立刻把目前對話摘要壓縮（上下文太長、模型變慢時用）
-/hooks             列出已載入的 hooks
-/context           列出已載入的專案說明檔、Skill、記憶
-/tasks             列出任務清單
-/team              列出團隊成員與狀態
-/worktrees         列出任務的 worktree
-Ctrl-C             中斷目前這次請求"""
-
 
 def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="giga", description="仿 Claude Code 的本地 coding agent（在目前目錄工作）")
@@ -311,6 +298,7 @@ async def amain(argv=None) -> int:
     if cfg.team:
         team = Team(ctx, session, can_use_tool, max_members=cfg.team_max_members, on_event=renderer.handle)
         ctx.use_team(team)
+    app = App(console=console, ctx=ctx, session=session, renderer=renderer, cfg=cfg, team=team)
     try:
         while True:
             console.print("\n[bold]>[/bold] ", end="")
@@ -326,67 +314,15 @@ async def amain(argv=None) -> int:
             if not line:
                 continue
             if line.startswith("/"):
-                cmd, _, rest = line.partition(" ")
-                if cmd in ("/exit", "/quit"):
+                app.session = session          # 指令可能換掉對話（/new、/resume）
+                res = await dispatch(line, app)
+                session = app.session
+                if res.exit:
                     break
-                if cmd == "/help":
-                    console.print(HELP)
-                elif cmd == "/mode":
-                    try:
-                        ctx.permissions.mode = normalize_mode(rest.strip())
-                        console.print(f"權限模式：{ctx.permissions.mode}")
-                    except ValueError as e:
-                        console.print(Text(str(e), style="red"))
-                elif cmd == "/thinking":
-                    renderer.show_thinking = not renderer.show_thinking
-                    console.print(f"顯示思考：{'開' if renderer.show_thinking else '關'}")
-                elif cmd == "/compact":
-                    if not session.messages:
-                        console.print("還沒有對話可以壓縮")
-                    else:
-                        async for e in compact_now(ctx, session):
-                            renderer.handle(e)
-                elif cmd == "/context":
-                    p = ctx.project
-                    console.print("專案說明檔（優先度由低到高）：" + ("" if p.instructions else "無"))
-                    for f in p.instructions:
-                        console.print(f"  {f.path}  ({len(f.text)} 字)", soft_wrap=True)
-                    console.print("Skill：" + ("" if p.skills else "無"))
-                    for sk in p.skills.values():
-                        console.print(f"  {sk.name} — {sk.description}", soft_wrap=True)
-                    for scope, d in p.memory_dirs.items():
-                        n = len([x for x in d.glob("*.md") if x.name != "MEMORY.md"]) if d.is_dir() else 0
-                        console.print(f"記憶（{scope}）：{n} 個主題  {d}", soft_wrap=True)
-                    console.print(f"hook：{ctx.hooks.count()} 個（/hooks 查看）")
-                elif cmd == "/tasks":
-                    console.print(ctx.tasks.render(), soft_wrap=True)
-                elif cmd == "/worktrees":
-                    wts = ctx.worktrees.list() if ctx.worktrees else []
-                    if ctx.worktrees is None:
-                        console.print("worktree 功能已關閉（AGENT_WORKTREES=false）")
-                    elif not wts:
-                        console.print("沒有任務 worktree" + ("" if ctx.worktrees.is_git() else "（工作目錄不是 git repo）"))
-                    for w in wts:
-                        console.print(f"  #{w.task_id:<4} {w.branch:<20} {w.path}", soft_wrap=True)
-                elif cmd == "/team":
-                    if team is None:
-                        console.print("團隊功能已關閉（AGENT_TEAM=false）")
-                    elif not team.members:
-                        console.print("還沒有團隊成員")
-                    for m in (team.members.values() if team else []):
-                        wait = "  [等 lead 核准計畫]" if m.awaiting_plan else ""
-                        console.print(f"  {m.name:<12} {m.state:<9} {m.role}{wait}", soft_wrap=True)
-                elif cmd == "/hooks":
-                    if not ctx.hooks.specs:
-                        console.print("沒有設定任何 hook")
-                    for spec in ctx.hooks.specs:
-                        m = f"[{spec.matcher}] " if spec.matcher else ""
-                        console.print(f"  {spec.event:<17} {m}{spec.name}  ({spec.source})", soft_wrap=True)
-                elif cmd == "/session":
-                    console.print(str(session.path))
+                if res.run_prompt:
+                    line = res.run_prompt
                 else:
-                    console.print(Text(f"未知指令 {cmd}，/help 看說明", style="red"))
-                continue
+                    continue
             task = asyncio.create_task(run_once(line, ctx, session, renderer, can_use_tool))
             try:
                 await asyncio.shield(task)

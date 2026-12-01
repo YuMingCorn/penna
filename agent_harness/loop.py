@@ -27,6 +27,7 @@ from .model import ModelClient
 from .permissions import Decision, PermissionEngine
 from .prompt import build_system_prompt
 from .session import Session
+from .usage import UsageLedger
 from .tools import JobManager, ToolContext, ToolOutput, ToolRegistry, default_tools
 
 
@@ -62,6 +63,7 @@ class AgentContext:
     inbox: Callable[[], list] | None = None  # 取出這個 agent 的信；每輪開始注入上下文
     worktrees: object | None = None  # isolation=worktree 的任務在認領時建立 git worktree；註冊 MergeTaskWorktree（lead 專用）
     language: str = DEFAULT_LANGUAGE  # 思考／回覆語言（系統提示的 <language> 區塊）；空字串 = 不加
+    usage: UsageLedger = field(default_factory=UsageLedger)  # token 帳本；子 agent／成員共用 lead 的（/usage 看全部）
 
     def __post_init__(self) -> None:
         self.workdir = Path(self.workdir).resolve()
@@ -225,7 +227,7 @@ class _Tokens:
 
 
 async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt: str,
-                   force_reason: str | None = None) -> AsyncIterator[ev.Event]:
+                   force_reason: str | None = None, extra: str = "") -> AsyncIterator[ev.Event]:
     """依門檻（或 force_reason="overflow" 時強制）壓縮。產生 Compaction 事件。"""
     cfg = ctx.compaction
     system = ctx.system_prompt()
@@ -244,17 +246,19 @@ async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt:
         before = after
 
     yield ev.CompactionStarted(kind="summary", reason=reason, tokens_before=before)
+    ctx.usage.compaction()
     results, hook_events = await run_hooks(ctx, session, "PreCompact",
                                            trigger="manual" if reason == "manual" else "auto",
                                            custom_instructions="")
     for e in hook_events:
         yield e
-    extra = [results.additional_context] if results.additional_context else []
+    extra_ctx = [x for x in (results.additional_context, extra) if x]
     msgs = [dict(m) for m in session.model_messages()]
     clear_old_tool_outputs(msgs, 0 if reason == "overflow" else cfg.keep_tool_results)
     detail = ""
     try:
-        text = await summarize(ctx.model, system, msgs, "\n".join(extra))
+        text = await summarize(ctx.model, system, msgs, "\n".join(extra_ctx),
+                               on_usage=lambda p, c: ctx.usage.call(ctx.agent_name, p, c))
         new = [summary_message(text, prompt, _task_state(ctx))]
     except asyncio.CancelledError:
         raise
@@ -272,10 +276,10 @@ async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt:
                             tokens_after=tokens.current(system, session.messages), detail=detail)
 
 
-async def compact_now(ctx: AgentContext, session: Session) -> AsyncIterator[ev.Event]:
-    """手動壓縮（CLI 的 /compact）。"""
+async def compact_now(ctx: AgentContext, session: Session, extra: str = "") -> AsyncIterator[ev.Event]:
+    """手動壓縮（CLI 的 /compact）。extra：給摘要的額外指示。"""
     async for e in _compact(ctx, session, _Tokens(), "(none yet; wait for the user's next message)",
-                            force_reason="manual"):
+                            force_reason="manual", extra=extra):
         e.agent = ctx.agent_name
         session.record(e)
         yield e
@@ -363,6 +367,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                         usage_total["prompt_tokens"] += e.prompt_tokens
                         usage_total["completion_tokens"] += e.completion_tokens
                         usage_total["last_prompt_tokens"] = e.prompt_tokens
+                        ctx.usage.call(name, e.prompt_tokens, e.completion_tokens)
                         if e.prompt_tokens:
                             tokens.report(e.prompt_tokens, sent_count)
                     got_output = True
@@ -409,6 +414,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
             yield out(ev.TurnEnd(turn=turns - 1, stop_reason="tool_use"))
 
             hook_stop: list[str] = []
+            ctx.usage.tools(name, len(ordered))
             async for e in _run_tools(ordered, ctx, can_use_tool, session, hook_stop, turns):
                 if isinstance(e, _Forwarded):      # 子 agent 或工具送出的事件：保留原本的 agent
                     session.record(e.event)
@@ -431,7 +437,9 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
     except (asyncio.CancelledError, GeneratorExit):
         stop = "interrupted"
         session.repair()
+        ctx.usage.request(name, usage_total, turns, stop)
         raise
+    ctx.usage.request(name, usage_total, turns, stop)
     yield out(ev.Done(final_text=final_text, stop_reason=stop, turns=turns, usage=usage_total))
 
 

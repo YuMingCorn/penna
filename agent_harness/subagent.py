@@ -18,7 +18,7 @@ from .session import Session
 from .tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, obj
 
 EXCLUDED_TOOLS = {"Agent", "SpawnTeammate", "SendMessage", "MergeTaskWorktree"}
-RESULT_LIMIT = 20_000
+RESULT_LIMIT = 100_000
 
 SUBAGENT_PROMPT = """You are a subagent launched by another agent to handle one focused task.
 - You have your own fresh context: the parent agent's conversation is NOT visible to you; everything you need is in the task below.
@@ -47,7 +47,8 @@ def agent_tool(max_turns: int = 50) -> Tool:
             jobs=parent.jobs, agent_name=name, max_turns=min(parent.max_turns, max_turns),
             system_prompt_extra=SUBAGENT_PROMPT, compaction=replace(parent.compaction),
             hooks=parent.hooks, project=parent.project, tasks=parent.tasks, stop_event="SubagentStop",
-            browser=parent.browser, worktrees=parent.worktrees, language=parent.language)
+            browser=parent.browser, worktrees=parent.worktrees, language=parent.language,
+            usage=parent.usage)
         parent_session: Session | None = tctx.session
         if parent_session is not None:
             sess = Session(parent_session.path.with_name(f"{parent_session.id}.{name}.jsonl"),
