@@ -1,0 +1,27 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+.pytest_cache/
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# 金鑰與本機設定（根層也要擋，避免在 repo 根新增的 .env 被追蹤）
+.env
+.env.*
+!.env.example
+*.pem
+
+# giga 執行期狀態（對話存檔、settings.local.json、任務、信箱、worktree）
+# 用 /* 而非 /，才能把 .agent/skills/ 反向納入版控
+.agent/*
+!.agent/skills/
+.claude/settings.local.json
+
+# 本機暫存（分析報告與 skill 留檔，其餘不進版控）
+temp/notes.txt
+temp/.agent/

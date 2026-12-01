@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "giga"
+dynamic = ["version"]
+description = "仿 Claude Code 的本地 coding agent（OpenAI 相容模型，例如 Strata 上的 Qwen）"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=1.40",
+    "httpx>=0.27",
+    "rich>=13",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.23"]
+browser = ["playwright>=1.40"]
+
+[project.scripts]
+giga = "agent_harness.cli:main"
+
+# 這個資料夾本身就是 agent_harness 套件，所以把套件根目錄對應到 "."
+[tool.setuptools]
+package-dir = { "agent_harness" = ".", "agent_harness.tools" = "tools" }
+packages = ["agent_harness", "agent_harness.tools"]
+
+[tool.setuptools.package-data]
+agent_harness = [".env.example"]
+
+[tool.setuptools.dynamic]
+version = { attr = "agent_harness.__version__" }
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"

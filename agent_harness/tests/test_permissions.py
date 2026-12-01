@@ -1,0 +1,195 @@
+from pathlib import Path
+
+import pytest
+
+from agent_harness.permissions import PermissionEngine, parse_rule
+from agent_harness.settings import load_settings
+from agent_harness.tools import default_tools
+
+T = default_tools()
+
+
+def eng(tmp_path, mode="default", **kw):
+    return PermissionEngine.from_strings(tmp_path, mode, kw.get("allow", ()), kw.get("ask", ()), kw.get("deny", ()))
+
+
+def v(e, tool, **args):
+    return e.check(T.get(tool), args).verdict
+
+
+def test_parse_rule():
+    assert str(parse_rule("Bash(npm run test:*)")) == "Bash(npm run test:*)"
+    assert parse_rule("Bash").spec is None and parse_rule("Bash(*)").spec is None
+
+
+def test_defaults(tmp_path):
+    e = eng(tmp_path)
+    assert v(e, "Read", file_path="x.py") == "allow"
+    assert v(e, "Read", file_path="/etc/passwd") == "ask"
+    assert v(e, "Bash", command="git status && ls") == "allow"
+    assert v(e, "Bash", command="pip install x") == "ask"
+    assert v(e, "Bash", command="ls > out.txt") == "ask"
+    assert v(e, "Edit", file_path="a.py", old_string="a", new_string="b") == "ask"
+    assert v(e, "WebFetch", url="https://example.com") == "ask"
+    assert v(e, "Bash", command="sudo ls") == "deny"
+
+
+def test_modes(tmp_path):
+    assert v(eng(tmp_path, "acceptEdits"), "Write", file_path="a.py", content="") == "allow"
+    assert v(eng(tmp_path, "acceptEdits"), "Write", file_path="/tmp/zz.py", content="") == "ask"
+    assert v(eng(tmp_path, "plan"), "Write", file_path="a.py", content="") == "deny"
+    assert v(eng(tmp_path, "plan"), "Bash", command="git log") == "allow"
+    assert v(eng(tmp_path, "plan"), "Bash", command="make") == "deny"
+    assert v(eng(tmp_path, "bypass"), "Bash", command="make") == "allow"
+    assert v(eng(tmp_path, "bypass"), "Bash", command="sudo make") == "deny"
+    assert eng(tmp_path, "bypassPermissions").mode == "bypass"
+    with pytest.raises(ValueError):
+        eng(tmp_path, "yolo")
+
+
+def test_bash_rules(tmp_path):
+    e = eng(tmp_path, allow=["Bash(npm run test:*)", "Bash(make)"], deny=["Bash(git push:*)"])
+    assert v(e, "Bash", command="npm run test -- -k x") == "allow"
+    assert v(e, "Bash", command="npm run testing") == "ask"
+    assert v(e, "Bash", command="make") == "allow"
+    assert v(e, "Bash", command="make && rm -rf build") == "ask"   # 每段都要被允許
+    assert v(e, "Bash", command="ls && git push origin main") == "deny"
+    assert v(eng(tmp_path, "bypass", deny=["Bash(git push:*)"]), "Bash", command="git push") == "deny"
+
+
+def test_path_rules(tmp_path):
+    e = eng(tmp_path, allow=["Edit(src/**)"], deny=["Read(*.env)", "Read(//etc/**)"])
+    assert v(e, "Edit", file_path="src/a/b.py", old_string="a", new_string="b") == "allow"
+    assert v(e, "Write", file_path="src/new.py", content="") == "allow"   # Edit 規則套到 Write
+    assert v(e, "Write", file_path="docs/new.md", content="") == "ask"
+    assert v(e, "Read", file_path="config/.env") == "deny"
+    assert v(e, "Grep", pattern="x", path="/etc") == "deny"               # Read 規則套到 Grep
+
+
+def test_ask_rule_beats_allow(tmp_path):
+    e = eng(tmp_path, allow=["Bash"], ask=["Bash(rm:*)"])
+    assert v(e, "Bash", command="make") == "allow"
+    assert v(e, "Bash", command="rm a") == "ask"
+
+
+def test_webfetch_domain(tmp_path):
+    e = eng(tmp_path, allow=["WebFetch(domain:python.org)"])
+    assert v(e, "WebFetch", url="https://docs.python.org/3/") == "allow"
+    assert v(e, "WebFetch", url="https://evilpython.org/") == "ask"
+
+
+def test_auto_allow_tools(tmp_path):
+    assert v(eng(tmp_path), "BashOutput", job_id="bg_1") == "allow"
+    assert v(eng(tmp_path, deny=["KillShell"]), "KillShell", job_id="bg_1") == "deny"
+
+
+def test_settings_merge(tmp_path):
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude/settings.json").write_text('{"permissions": {"allow": ["Bash(make)"]}}')
+    wd = tmp_path / "proj"
+    (wd / ".agent").mkdir(parents=True)
+    (wd / ".agent/settings.json").write_text('{"permissions": {"deny": ["Read(*.env)"], "defaultMode": "plan"}}')
+    (wd / ".claude").mkdir()
+    (wd / ".claude/settings.json").write_text("{broken")
+    s = load_settings(wd, home)
+    assert s.allow == ["Bash(make)"] and s.deny == ["Read(*.env)"] and s.default_mode == "plan"
+    assert len(s.errors) == 1
+
+
+# ---- 第 2 輪：Windows 路徑、唯讀白名單擴充、一律允許存檔 -------------------
+
+from pathlib import PurePosixPath, PureWindowsPath
+
+from agent_harness.permissions import bash_outside_paths, is_read_only_bash, path_spec_matches
+from agent_harness.settings import add_local_allow
+
+
+def test_abs_path_rule_is_drive_agnostic_on_windows(tmp_path):
+    # pytest 的 tmp 在 C:，giga 在 D: 啟動時，//etc/** 仍要對 C:\etc 成立
+    assert path_spec_matches("//etc/**", PureWindowsPath(r"C:\etc"), tmp_path)
+    assert path_spec_matches("//etc/**", PureWindowsPath(r"D:\etc\hosts"), tmp_path)
+    assert path_spec_matches("//c/Users/**", PureWindowsPath(r"C:\Users\me\x.txt"), tmp_path)
+    assert path_spec_matches("//C:/Users/**", PureWindowsPath(r"C:\Users\me"), tmp_path)
+    assert not path_spec_matches("//c/Users/**", PureWindowsPath(r"D:\Users\me"), tmp_path)
+    assert path_spec_matches("//etc/**", PurePosixPath("/etc/passwd"), tmp_path)
+    assert not path_spec_matches("//etc/**", PurePosixPath("/home/etc"), tmp_path)
+
+
+def test_read_only_whitelist_additions():
+    for cmd in ["cd src && ls", "git ls-files", "git rev-list HEAD", "python --version",
+                "pip list", "npm ls", "git branch -a", "git remote -v", "sort a.txt | uniq",
+                "Get-Process", "Set-Location src; Get-ChildItem", "git stash list", "diff a b"]:
+        assert is_read_only_bash(cmd), cmd
+    for cmd in ["git branch -D main", "git remote add o url", "git tag v1", "git stash",
+                "./build.sh --version", "pip install x", "sort -o out.txt a", "npm version patch",
+                "Get-ChildItem | Where-Object { Remove-Item $_ }", "find . -delete"]:
+        assert not is_read_only_bash(cmd), cmd
+
+
+def test_reads_outside_workspace_ask(tmp_path):
+    e = eng(tmp_path)
+    assert v(e, "Bash", command="cat README.md") == "allow"
+    assert v(e, "Bash", command="cat /etc/passwd") == "ask"
+    assert v(e, "Bash", command="cat ~/.ssh/id_rsa") == "ask"
+    assert v(e, "Bash", command="cat $HOME/.bashrc") == "ask"
+    assert v(e, "Bash", command="cd .. && ls") == "ask"
+    assert v(e, "Bash", command="cd") == "ask"
+    assert v(e, "Bash", command="cd src && cat ../README.md") == "allow"
+    assert v(e, "Bash", command="grep -r foo .") == "allow"
+    assert bash_outside_paths("cat ../x", tmp_path) == ["../x"]
+    # plan 模式只看唯讀，不因讀工作區外而拒絕
+    assert v(eng(tmp_path, "plan"), "Bash", command="cat /etc/hosts") == "ask"
+
+
+def test_always_suggests_prefix_rules(tmp_path):
+    e = eng(tmp_path)
+    sug = lambda cmd: [str(r) for r in e.suggest_rules(T.get("Bash"), {"command": cmd})]  # noqa: E731
+    assert sug("git commit -m 'x'") == ["Bash(git commit:*)"]
+    assert sug("npm run test -- -k a") == ["Bash(npm run:*)"]
+    assert sug("pytest tests/test_a.py") == ["Bash(pytest:*)"]
+    assert sug("ls && make build") == ["Bash(make build:*)"]       # 唯讀段不用規則
+    assert sug("rm -rf build") == []
+    assert sug("make && Remove-Item x") == []
+    assert sug("del x.txt") == []
+    assert [str(r) for r in e.suggest_rules(T.get("WebFetch"), {"url": "https://docs.python.org/3"})] == \
+        ["WebFetch(domain:docs.python.org)"]
+
+
+def test_always_persists_to_local_settings(tmp_path):
+    from agent_harness.settings import load_settings, local_settings_path
+    e = eng(tmp_path)
+    e.local_settings = local_settings_path(tmp_path)
+    assert v(e, "Bash", command="git commit -m a") == "ask"
+    e.remember(T.get("Bash"), {"command": "git commit -m a"})
+    assert v(e, "Bash", command="git commit -m other") == "allow"
+    e.remember(T.get("Edit"), {"file_path": "a.py", "old_string": "a", "new_string": "b"})
+    s = load_settings(tmp_path, home=tmp_path / "nohome")
+    assert s.allow == ["Bash(git commit:*)"]          # Edit 只在本次對話有效，不寫檔
+    # 重開：新的引擎從設定檔讀到規則
+    e2 = eng(tmp_path, allow=s.allow)
+    assert v(e2, "Bash", command="git commit --amend") == "allow"
+    # rm 選 always 只記這一條、不寫檔
+    e.remember(T.get("Bash"), {"command": "rm a.txt"})
+    assert load_settings(tmp_path, home=tmp_path / "nohome").allow == ["Bash(git commit:*)"]
+    assert v(e, "Bash", command="rm a.txt") == "allow" and v(e, "Bash", command="rm b.txt") == "ask"
+
+
+def test_add_local_allow_keeps_other_keys_and_refuses_broken(tmp_path):
+    p = tmp_path / ".agent/settings.local.json"
+    p.parent.mkdir()
+    p.write_text('{"hooks": {"x": 1}, "permissions": {"allow": ["Bash(make)"]}}')
+    assert add_local_allow(p, ["Bash(make)", "Bash(git add:*)"])
+    import json
+    data = json.loads(p.read_text())
+    assert data["hooks"] == {"x": 1} and data["permissions"]["allow"] == ["Bash(make)", "Bash(git add:*)"]
+    p.write_text("{broken")
+    assert not add_local_allow(p, ["Bash(x)"]) and p.read_text() == "{broken"
+
+
+def test_settings_with_utf8_bom(tmp_path):
+    # PowerShell 5.1 的 Out-File -Encoding utf8 會寫 BOM
+    (tmp_path / ".agent").mkdir()
+    (tmp_path / ".agent/settings.json").write_bytes(b"\xef\xbb\xbf" + b'{"permissions": {"allow": ["Bash(make)"]}}')
+    assert load_settings(tmp_path, home=tmp_path / "nohome").allow == ["Bash(make)"]
+    assert add_local_allow(tmp_path / ".agent/settings.json", ["Bash(x)"])

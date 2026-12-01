@@ -1,0 +1,576 @@
+"""Agent 迴圈：`query()` 把一次使用者請求跑成一條非同步事件流。
+
+開始：UserPromptSubmit hook → 寫入使用者訊息。
+每一輪：注入背景工作通知 → 壓縮檢查（PreCompact hook）→ 串流呼叫模型 → 組出 tool calls
+→ PreToolUse hook → 權限判定 → 執行工具 → PostToolUse hook → 下一輪。
+模型不再呼叫工具時跑 Stop hook；hook 要求繼續就再跑一輪，否則結束。
+需要使用者確認時，先送出 PermissionRequest 事件（並跑 Notification hook），再 await `can_use_tool`
+回呼；沒有回呼（非互動模式）就一律拒絕。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import AsyncIterator, Awaitable, Callable
+
+from . import events as ev
+from .context import ProjectContext
+from .tasks import TaskStore
+from .compact import (CompactionConfig, clear_old_tool_outputs, estimate_tokens, is_context_overflow,
+                      summarize, summary_message)
+from .hooks import HookManager, HookResults
+from .model import ModelClient
+from .permissions import Decision, PermissionEngine
+from .prompt import build_system_prompt
+from .session import Session
+from .tools import JobManager, ToolContext, ToolOutput, ToolRegistry, default_tools
+
+
+@dataclass
+class PermissionResult:
+    allow: bool
+    message: str = ""        # 拒絕時回給模型的理由
+    remember: bool = False   # 本次對話都允許同類呼叫
+
+
+CanUseTool = Callable[[ev.PermissionRequest], Awaitable[PermissionResult]]
+
+
+@dataclass
+class AgentContext:
+    workdir: Path
+    model: ModelClient
+    tools: ToolRegistry = field(default_factory=default_tools)
+    permissions: PermissionEngine | None = None
+    jobs: JobManager = field(default_factory=JobManager)
+    agent_name: str = "lead"
+    max_turns: int = 100
+    system_prompt_extra: str = ""
+    compaction: CompactionConfig = field(default_factory=CompactionConfig)
+    hooks: HookManager = field(default_factory=HookManager)
+    project: ProjectContext | None = None  # 專案說明檔、Skill、記憶索引（CLI 啟動時載入）
+    tasks: TaskStore | None = None         # 共用任務清單（use_tasks 掛上）
+    stop_event: str = "Stop"               # 子 agent 用 "SubagentStop"
+    browser: object | None = None          # BrowserSession（use_browser 掛上；子 agent 共用）
+    hook_context: str = ""          # SessionStart hooks 給的額外上下文，附在系統提示最後
+    max_stop_continuations: int = 3  # Stop hook 連續要求繼續的上限，避免無限迴圈
+    team: object | None = None       # Team（use_team 掛上；成員的 ctx 也指向同一個 Team）
+    inbox: Callable[[], list] | None = None  # 取出這個 agent 的信；每輪開始注入上下文
+    worktrees: object | None = None  # WorktreeManager（use_worktrees 掛上）
+
+    def __post_init__(self) -> None:
+        self.workdir = Path(self.workdir).resolve()
+        if self.permissions is None:
+            self.permissions = PermissionEngine(self.workdir)
+        if self.hooks.workdir is None:   # 子 agent／成員／worktree 共用同一個 HookManager，專案目錄維持 lead 的
+            self.hooks.workdir = self.workdir
+
+    def use_tasks(self, store: TaskStore, reminder_every: int = 3) -> None:
+        """掛上任務清單：註冊 TaskCreate/TaskUpdate/TaskList/TaskGet 與內建的任務提醒 hook。"""
+        from .tools.tasks import task_reminder_hook, task_tools
+        self.tasks = store
+        self.tools.add(*task_tools(store))
+        if reminder_every > 0:
+            self.hooks.add("PostToolUse", task_reminder_hook(store, reminder_every), name="task_reminder")
+
+    def use_browser(self, session=None) -> None:
+        """註冊 Browser 工具（Playwright 在第一次使用時才啟動）。"""
+        from .tools.browser import BrowserSession, browser_tool
+        self.browser = session or BrowserSession()
+        self.tools.add(browser_tool(self.browser))
+
+    async def aclose(self) -> None:
+        """釋放資源：瀏覽器、背景工作。"""
+        if self.browser is not None:
+            await self.browser.close()
+        await self.jobs.shutdown()
+
+    def use_team(self, team) -> None:
+        """掛上團隊：註冊 SpawnTeammate / SendMessage / TeamStatus，lead 的信每輪開始自動注入。"""
+        from .team import team_tools
+        self.team = team
+        self.inbox = team.inbox_for(self.agent_name)
+        self.tools.add(*team_tools(team))
+
+    def use_worktrees(self, manager) -> None:
+        """isolation=worktree 的任務在認領時建立 git worktree；註冊 MergeTaskWorktree（lead 專用）。"""
+        from .tools.worktree import merge_tool
+        self.worktrees = manager
+        if self.tasks is not None:
+            self.tools.add(merge_tool(manager, self.tasks))
+
+    def for_workdir(self, workdir: Path, note: str = "") -> "AgentContext":
+        """同一個 agent 換到另一個工作目錄（worktree）的淺複本：權限引擎也換工作區，其餘共用。"""
+        import copy
+        from dataclasses import replace as dc_replace
+        clone = copy.copy(self)            # 不經 __post_init__，不會改到共用的 hooks.workdir
+        clone.workdir = Path(workdir).resolve()
+        clone.permissions = dc_replace(self.permissions, workdir=clone.workdir)
+        if note:
+            clone.system_prompt_extra = "\n\n".join(x for x in (self.system_prompt_extra, note) if x)
+        return clone
+
+    def enable_subagents(self, max_turns: int = 50) -> None:
+        from .subagent import agent_tool
+        self.tools.add(agent_tool(max_turns))
+
+    def use_project(self, project: ProjectContext) -> None:
+        """掛上專案上下文，並註冊 Skill 與 Memory 工具。"""
+        from .tools.project import project_tools
+        self.project = project
+        self.tools.add(*project_tools(project))
+
+    def system_prompt(self) -> str:
+        project = self.project.prompt_sections() if self.project else ""
+        extra = "\n\n".join(x for x in (project, self.system_prompt_extra.strip(), self.hook_context.strip()) if x)
+        return build_system_prompt(self.workdir, self.permissions.mode, extra)
+
+
+@dataclass
+class _Call:
+    id: str
+    name: str
+    raw_args: str
+    args: dict | None = None
+    error: str | None = None
+    allowed: bool = False
+    result: ToolOutput | None = None
+
+
+def _notice_text(notices) -> str:
+    parts = []
+    for n in notices:
+        parts.append(f'<background-job-done id="{n.job_id}" exit_code="{n.exit_code}">\n'
+                     f"command: {n.command}\noutput tail:\n{n.tail.strip() or '(no output)'}\n"
+                     f"</background-job-done>")
+    return "\n".join(parts)
+
+
+def _task_state(ctx: "AgentContext") -> str:
+    """壓縮時保留的任務狀態：有未完成任務才附上。"""
+    try:
+        return ctx.tasks.render() if ctx.tasks is not None and ctx.tasks.open_count() else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _mail_text(mails) -> str:
+    return "\n\n".join(m.render() for m in mails)
+
+
+def _mail_events(mails) -> list[ev.MailReceived]:
+    return [ev.MailReceived(sender=m.sender, kind=m.kind, preview=m.content[:120]) for m in mails]
+
+
+def _hook_events(results: HookResults, event: str) -> list[ev.HookRan]:
+    return [ev.HookRan(event=event, name=r.spec.name, exit_code=r.exit_code, blocked=r.outcome.block,
+                       reason=r.outcome.reason, error=r.outcome.error,
+                       additional_context=r.outcome.additional_context, duration_ms=r.duration_ms)
+            for r in results.runs]
+
+
+def _payload(session: Session, **kw) -> dict:
+    return {"session_id": session.id, "transcript_path": str(session.path), **kw}
+
+
+async def run_hooks(ctx: AgentContext, session: Session, event: str, **payload) -> tuple[HookResults, list[ev.HookRan]]:
+    """跑某個事件的 hooks，回傳合併結果與要送出的 HookRan 事件（已標上 agent）。"""
+    results = await ctx.hooks.run(event, _payload(session, **payload))
+    events = _hook_events(results, event)
+    for e in events:
+        e.agent = ctx.agent_name
+    return results, events
+
+
+async def session_start(ctx: AgentContext, session: Session, source: str = "startup") -> list[ev.Event]:
+    """CLI 啟動或接續對話時呼叫。SessionStart hooks 的額外上下文會放進系統提示。"""
+    results, events = await run_hooks(ctx, session, "SessionStart", source=source)
+    if results.additional_context:
+        ctx.hook_context = results.additional_context
+    for e in events:
+        session.record(e)
+    return events
+
+
+async def session_end(ctx: AgentContext, session: Session, reason: str = "exit") -> list[ev.Event]:
+    _, events = await run_hooks(ctx, session, "SessionEnd", reason=reason)
+    for e in events:
+        session.record(e)
+    return events
+
+
+class _Tokens:
+    """估計目前上下文大小：上次模型回報的 prompt_tokens + 之後新增訊息的估計，與純估計取大。"""
+
+    def __init__(self) -> None:
+        self.reported = 0
+        self.count_at_report = 0
+
+    def report(self, prompt_tokens: int, message_count: int) -> None:
+        self.reported, self.count_at_report = prompt_tokens, message_count
+
+    def reset(self) -> None:
+        self.reported = self.count_at_report = 0
+
+    def current(self, system: str, messages: list[dict]) -> int:
+        est = estimate_tokens([{"role": "system", "content": system}, *messages])
+        if self.reported:
+            est = max(est, self.reported + estimate_tokens(messages[self.count_at_report:]))
+        return est
+
+
+async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt: str,
+                   force_reason: str | None = None) -> AsyncIterator[ev.Event]:
+    """依門檻（或 force_reason="overflow" 時強制）壓縮。產生 Compaction 事件。"""
+    cfg = ctx.compaction
+    system = ctx.system_prompt()
+    before = tokens.current(system, session.messages)
+    reason = force_reason or "threshold"
+    if not force_reason and before < cfg.clear_at:
+        return
+    if not force_reason and before < cfg.summarize_at:
+        yield ev.CompactionStarted(kind="clear", reason=reason, tokens_before=before)
+        n = clear_old_tool_outputs(session.messages, cfg.keep_tool_results)
+        tokens.reset()
+        after = tokens.current(system, session.messages)
+        yield ev.CompactionDone(kind="clear", tokens_before=before, tokens_after=after, detail=f"清除 {n} 筆工具輸出")
+        if after < cfg.summarize_at:
+            return
+        before = after
+
+    yield ev.CompactionStarted(kind="summary", reason=reason, tokens_before=before)
+    results, hook_events = await run_hooks(ctx, session, "PreCompact",
+                                           trigger="manual" if reason == "manual" else "auto",
+                                           custom_instructions="")
+    for e in hook_events:
+        yield e
+    extra = [results.additional_context] if results.additional_context else []
+    msgs = [dict(m) for m in session.model_messages()]
+    clear_old_tool_outputs(msgs, 0 if reason == "overflow" else cfg.keep_tool_results)
+    detail = ""
+    try:
+        text = await summarize(ctx.model, system, msgs, "\n".join(extra))
+        new = [summary_message(text, prompt, _task_state(ctx))]
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001  摘要失敗（例如摘要請求本身也太長）：只保留目前的請求
+        new = [summary_message("(摘要失敗，較早的對話已捨棄)", prompt, _task_state(ctx))]
+        detail = f"摘要失敗，已捨棄較早的對話：{type(e).__name__}"
+    session.replace(new)
+    tokens.reset()
+    results, hook_events = await run_hooks(ctx, session, "SessionStart", source="compact")
+    for e in hook_events:
+        yield e
+    if results.additional_context:
+        ctx.hook_context = results.additional_context
+    yield ev.CompactionDone(kind="summary", tokens_before=before,
+                            tokens_after=tokens.current(system, session.messages), detail=detail)
+
+
+async def compact_now(ctx: AgentContext, session: Session) -> AsyncIterator[ev.Event]:
+    """手動壓縮（CLI 的 /compact）。"""
+    async for e in _compact(ctx, session, _Tokens(), "(none yet; wait for the user's next message)",
+                            force_reason="manual"):
+        e.agent = ctx.agent_name
+        session.record(e)
+        yield e
+
+
+async def query(prompt: str, *, ctx: AgentContext, session: Session,
+                can_use_tool: CanUseTool | None = None) -> AsyncIterator[ev.Event]:
+    name = ctx.agent_name
+    usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "last_prompt_tokens": 0}
+    final_text, turns, stop = "", 0, "end_turn"
+    tokens = _Tokens()
+    overflow_retried = False
+    failures: dict[tuple[str, str], int] = {}
+    stop_continuations = 0
+
+    def out(e: ev.Event) -> ev.Event:
+        e.agent = name
+        session.record(e)
+        return e
+
+    session.repair()
+    results, hook_events = await run_hooks(ctx, session, "UserPromptSubmit", prompt=prompt)
+    for e in hook_events:
+        yield out(e)
+    if results.blocked or results.stop:
+        why = results.reason or (results.stop.stop_reason if results.stop else "")
+        yield out(ev.Notice(text=f"UserPromptSubmit hook 擋下了這次輸入：{why or '（未提供理由）'}"))
+        yield out(ev.Done(final_text="", stop_reason="blocked", turns=0, usage=usage_total))
+        return
+    notices = ctx.jobs.drain(name)
+    for n in notices:
+        yield out(ev.BackgroundJobDone(job_id=n.job_id, command=n.command, exit_code=n.exit_code))
+    mails = ctx.inbox() if ctx.inbox else []
+    for e in _mail_events(mails):
+        yield out(e)
+    content = "\n\n".join(x for x in (_notice_text(notices), _mail_text(mails), prompt) if x)
+    if results.additional_context:
+        content += f"\n\n<user-prompt-submit-hook>\n{results.additional_context}\n</user-prompt-submit-hook>"
+    session.append({"role": "user", "content": content})
+
+    try:
+        while True:
+            if turns >= ctx.max_turns:
+                stop = "max_turns"
+                yield out(ev.Notice(text=f"已達輪數上限 {ctx.max_turns}，停止。"))
+                break
+            budget = ctx.compaction.max_query_tokens
+            if budget and usage_total["prompt_tokens"] + usage_total["completion_tokens"] >= budget:
+                stop = "token_budget"
+                yield out(ev.Notice(text=f"這次請求已用掉 {budget} tokens 的預算上限，停止。"))
+                break
+            if turns:
+                notices = ctx.jobs.drain(name)
+                for n in notices:
+                    yield out(ev.BackgroundJobDone(job_id=n.job_id, command=n.command, exit_code=n.exit_code))
+                mails = ctx.inbox() if ctx.inbox else []
+                for e in _mail_events(mails):
+                    yield out(e)
+                extra = "\n\n".join(x for x in (_notice_text(notices), _mail_text(mails)) if x)
+                if extra:
+                    session.append({"role": "user", "content": extra})
+            async for e in _compact(ctx, session, tokens, prompt):
+                yield out(e)
+            yield out(ev.TurnStart(turn=turns))
+            turns += 1
+
+            # ---- 串流呼叫模型 -------------------------------------------
+            text, thinking = [], []
+            calls: dict[int, _Call] = {}
+            messages = [{"role": "system", "content": ctx.system_prompt()}] + session.model_messages()
+            sent_count = len(session.messages)
+            got_output = False
+            try:
+                async for e in ctx.model.stream(messages, ctx.tools.schemas()):
+                    if isinstance(e, ev.TextDelta):
+                        text.append(e.text)
+                    elif isinstance(e, ev.ThinkingDelta):
+                        thinking.append(e.text)
+                    elif isinstance(e, ev.ToolCallStart):
+                        calls[e.index] = _Call(e.id, e.name, "")
+                    elif isinstance(e, ev.ToolCallArgsDelta):
+                        if e.index in calls:
+                            calls[e.index].raw_args += e.text
+                    elif isinstance(e, ev.Usage):
+                        usage_total["prompt_tokens"] += e.prompt_tokens
+                        usage_total["completion_tokens"] += e.completion_tokens
+                        usage_total["last_prompt_tokens"] = e.prompt_tokens
+                        if e.prompt_tokens:
+                            tokens.report(e.prompt_tokens, sent_count)
+                    got_output = True
+                    yield out(e)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                if is_context_overflow(e) and not got_output and not overflow_retried:
+                    overflow_retried = True   # 每次請求只強制壓縮重試一次
+                    turns -= 1
+                    async for ce in _compact(ctx, session, tokens, prompt, force_reason="overflow"):
+                        yield out(ce)
+                    continue
+                stop = "error"
+                yield out(ev.Error(message=f"模型呼叫失敗：{type(e).__name__}: {e}"))
+                break
+
+            final_text = "".join(text)
+            msg: dict = {"role": "assistant", "content": final_text or None}
+            ordered = [calls[i] for i in sorted(calls)]
+            if ordered:
+                msg["tool_calls"] = [{"id": c.id, "type": "function",
+                                      "function": {"name": c.name, "arguments": c.raw_args or "{}"}}
+                                     for c in ordered]
+            if thinking:
+                msg["_thinking"] = "".join(thinking)
+            session.append(msg)
+
+            if not ordered:
+                yield out(ev.TurnEnd(turn=turns - 1, stop_reason="end_turn"))
+                results, hook_events = await run_hooks(ctx, session, ctx.stop_event,
+                                                       stop_hook_active=stop_continuations > 0)
+                for e in hook_events:
+                    yield out(e)
+                if results.stop:
+                    stop = "hook_stop"
+                    break
+                if results.blocked and stop_continuations < ctx.max_stop_continuations:
+                    stop_continuations += 1
+                    session.append({"role": "user", "content":
+                                    f"<stop-hook-feedback>\n{results.reason or 'Continue working.'}\n</stop-hook-feedback>"})
+                    continue
+                break
+            yield out(ev.TurnEnd(turn=turns - 1, stop_reason="tool_use"))
+
+            hook_stop: list[str] = []
+            async for e in _run_tools(ordered, ctx, can_use_tool, session, hook_stop, turns):
+                if isinstance(e, _Forwarded):      # 子 agent 或工具送出的事件：保留原本的 agent
+                    session.record(e.event)
+                    yield e.event
+                else:
+                    yield out(e)
+            for c in ordered:
+                content = c.result.content
+                if c.result.is_error:
+                    key = (c.name, c.raw_args)
+                    failures[key] = failures.get(key, 0) + 1
+                    if failures[key] >= ctx.compaction.repeat_failure_limit:
+                        content += (f"\n\n[giga] This exact call has failed {failures[key]} times. "
+                                    "Do not repeat it; try a different approach or ask the user.")
+                session.append({"role": "tool", "tool_call_id": c.id, "content": content})
+            if hook_stop:
+                stop = "hook_stop"
+                yield out(ev.Notice(text=f"hook 要求停止：{hook_stop[0] or '（未提供理由）'}"))
+                break
+    except (asyncio.CancelledError, GeneratorExit):
+        stop = "interrupted"
+        session.repair()
+        raise
+    yield out(ev.Done(final_text=final_text, stop_reason=stop, turns=turns, usage=usage_total))
+
+
+@dataclass
+class _Forwarded:
+    event: ev.Event
+
+
+async def _run_tools(calls: list[_Call], ctx: AgentContext, can_use_tool: CanUseTool | None,
+                     session: Session, hook_stop: list[str], turn: int = 0) -> AsyncIterator[ev.Event]:
+    # 1) 解析參數
+    for c in calls:
+        tool = ctx.tools.get(c.name)
+        if tool is None:
+            c.error = f"Error: unknown tool {c.name!r}. Available tools: {', '.join(ctx.tools.names())}"
+            continue
+        try:
+            args = json.loads(c.raw_args or "{}")
+            if not isinstance(args, dict):
+                raise ValueError("arguments must be a JSON object")
+            missing = [k for k in tool.parameters.get("required", []) if k not in args]
+            if missing:
+                raise ValueError(f"missing required argument(s): {', '.join(missing)}")
+            c.args = args
+        except (json.JSONDecodeError, ValueError) as e:
+            c.error = (f"Error: invalid arguments for {c.name}: {e}. "
+                       "Call the tool again with a valid JSON object.")
+        yield ev.ToolCall(id=c.id, name=c.name, args=c.args or {"_raw": c.raw_args})
+
+    # 2) PreToolUse hook → 權限：依序判定，需要確認的逐一詢問
+    for c in calls:
+        if c.error:
+            continue
+        tool = ctx.tools.get(c.name)
+        results, hook_events = await run_hooks(ctx, session, "PreToolUse", tool_name=c.name, tool_input=c.args)
+        for e in hook_events:
+            yield e
+        if results.stop:
+            hook_stop.append(results.stop.stop_reason)
+        d = ctx.permissions.check(tool, c.args)
+        hook_decision = results.permission_decision
+        if d.verdict != "deny":   # deny 規則與硬拒絕清單永遠優先於 hook
+            if results.blocked:
+                d = Decision("deny", f"PreToolUse hook 阻擋：{results.reason}", "hook")
+            elif hook_decision:
+                verdict, why = hook_decision
+                d = Decision(verdict, f"PreToolUse hook：{why}" if why else "PreToolUse hook", "hook")
+        if d.verdict == "ask":
+            req = ev.PermissionRequest(tool_call_id=c.id, tool=c.name, args=c.args, reason=d.reason,
+                                       suggestion=[str(r) for r in ctx.permissions.suggest_rules(tool, c.args)],
+                                       persist=ctx.permissions.persists(tool))
+            yield req
+            if can_use_tool is not None:
+                _, hook_events = await run_hooks(ctx, session, "Notification",
+                                                 message=f"giga needs your permission to use {c.name}")
+                for e in hook_events:
+                    yield e
+            if can_use_tool is None:
+                ans = PermissionResult(False, "非互動模式，無法向使用者確認")
+                source = "non_interactive"
+            else:
+                ans = await can_use_tool(req)
+                source = "user"
+            if ans.allow and ans.remember:
+                ctx.permissions.remember(tool, c.args)
+            c.allowed = ans.allow
+            reason = ans.message or ("" if ans.allow else "使用者拒絕")
+            yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name,
+                                        verdict="allow" if ans.allow else "deny", reason=reason, source=source)
+            if not ans.allow:
+                c.error = f"Permission denied ({source}): {reason}"
+        elif d.verdict == "deny":
+            c.error = f"Permission denied: {d.reason}" if d.source != "hook" else d.reason
+            yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name, verdict="deny",
+                                        reason=d.reason, source=d.source)
+        else:
+            c.allowed = True
+
+    # 3) 執行：連續的唯讀呼叫並行，其餘依序
+    queue: asyncio.Queue[ev.Event] = asyncio.Queue()
+    tctx = ToolContext(workdir=ctx.workdir, agent_name=ctx.agent_name, jobs=ctx.jobs, emit=queue.put_nowait,
+                       can_use_tool=can_use_tool, agent=ctx, session=session, turn=turn)
+    batches: list[list[_Call]] = []
+    for c in calls:
+        tool = ctx.tools.get(c.name)
+        parallel = c.error is None and tool is not None and tool.read_only
+        if parallel and batches and all(ctx.tools.get(x.name).read_only and x.error is None for x in batches[-1]):
+            batches[-1].append(c)
+        else:
+            batches.append([c])
+    for batch in batches:
+        # 執行期間工具（例如子 agent）送出的事件即時轉送出去
+        runner = asyncio.ensure_future(asyncio.gather(*(_execute(c, ctx, tctx) for c in batch)))
+        try:
+            while not runner.done() or not queue.empty():
+                if queue.empty():
+                    getter = asyncio.ensure_future(queue.get())
+                    await asyncio.wait({runner, getter}, return_when=asyncio.FIRST_COMPLETED)
+                    if not getter.done():
+                        getter.cancel()
+                        continue
+                    yield _Forwarded(getter.result())
+                else:
+                    yield _Forwarded(queue.get_nowait())
+            runner.result()
+        finally:
+            if not runner.done():
+                runner.cancel()
+                await asyncio.gather(runner, return_exceptions=True)
+        for c in batch:
+            if c.allowed and not c.error:
+                # PostToolUse：工具已經執行，阻擋或額外上下文都附在結果後面回饋給模型
+                results, hook_events = await run_hooks(
+                    ctx, session, "PostToolUse", tool_name=c.name, tool_input=c.args,
+                    agent_name=ctx.agent_name, turn=turn,
+                    tool_response={"content": c.result.content, "is_error": c.result.is_error})
+                for e in hook_events:
+                    yield e
+                while not queue.empty():
+                    yield _Forwarded(queue.get_nowait())
+                feedback = "\n".join(x for x in (results.reason if results.blocked else "",
+                                                 results.additional_context) if x)
+                if feedback:
+                    c.result = ToolOutput(f"{c.result.content}\n\n<post-tool-use-hook>\n{feedback}\n</post-tool-use-hook>",
+                                          c.result.is_error)
+                if results.stop:
+                    hook_stop.append(results.stop.stop_reason)
+            yield ev.ToolResult(tool_call_id=c.id, name=c.name, content=c.result.content,
+                                is_error=c.result.is_error)
+
+
+async def _execute(c: _Call, ctx: AgentContext, tctx: ToolContext) -> None:
+    if c.error:
+        c.result = ToolOutput(c.error, True)
+        return
+    try:
+        res = await ctx.tools.get(c.name).run(c.args, tctx)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        res = ToolOutput(f"Error: {type(e).__name__}: {e}", True)
+    if isinstance(res, str):
+        res = ToolOutput(res, res.startswith("Error"))
+    c.result = res

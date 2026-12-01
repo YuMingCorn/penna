@@ -1,0 +1,71 @@
+"""WebFetch：抓網址、把 HTML 轉成純文字。互動式瀏覽器在第 5 階段另做。"""
+
+from __future__ import annotations
+
+import re
+from html.parser import HTMLParser
+from urllib.parse import urlparse
+
+from .base import Tool, ToolContext, ToolOutput, obj, truncate
+
+SKIP = {"script", "style", "noscript", "svg", "head"}
+BLOCK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "pre"}
+
+
+class _Text(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in SKIP:
+            self._skip += 1
+        elif tag in BLOCK:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in SKIP and self._skip:
+            self._skip -= 1
+
+    def handle_data(self, data):
+        if not self._skip:
+            self.parts.append(data)
+
+
+def html_to_text(html: str) -> str:
+    p = _Text()
+    p.feed(html)
+    text = "".join(p.parts)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    return re.sub(r"\n\s*\n+", "\n\n", text).strip()
+
+
+def url_host(args: dict) -> str:
+    return (urlparse(str(args.get("url", ""))).hostname or "").lower()
+
+
+async def _web_fetch(args: dict, ctx: ToolContext) -> ToolOutput:
+    import httpx
+
+    url = str(args["url"])
+    if urlparse(url).scheme not in ("http", "https"):
+        return ToolOutput("Error: only http(s) URLs are supported", True)
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=30,
+                                     headers={"User-Agent": "agent-harness/0.1"}) as client:
+            r = await client.get(url)
+    except Exception as e:  # noqa: BLE001
+        return ToolOutput(f"Error: {e}", True)
+    ctype = r.headers.get("content-type", "")
+    body = html_to_text(r.text) if "html" in ctype else r.text
+    head = f"[{r.status_code} {url}]\n"
+    return ToolOutput(truncate(head + body, int(args.get("max_chars") or 30_000)), r.status_code >= 400)
+
+
+def web_tools() -> list[Tool]:
+    return [Tool("WebFetch", "Fetch a URL and return its content as plain text (HTML is converted).",
+                 obj({"url": {"type": "string"},
+                      "max_chars": {"type": "integer", "description": "Truncate to this many chars (default 30000)."}},
+                     ["url"]),
+                 _web_fetch, kind="web", read_only=True)]
