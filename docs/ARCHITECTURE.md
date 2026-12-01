@@ -3,6 +3,7 @@
 > 2026-12-01，對應 `__version__ = 0.8.0`。
 > 圖由實際 `import` 關係與 `loop.py` 的執行順序產生；文字說明與 `docs/status.md`、`docs/statechart.md` 一致。
 > 所有圖用 Mermaid，GitHub / VS Code 預覽可直接顯示。
+> §8 的行數是更新當下的 `wc -l` 快照（`cd agent_harness && wc -l *.py tools/*.py` 可重算），不是即時值。
 
 讀圖順序：**§1 分層** → **§2 依賴圖** → **§3 一次請求的時序** → **§4 工具階段** → **§5 擴充機制** → **§6 事件契約** → **§7 磁碟狀態** → **§8 模組責任表**。
 
@@ -10,13 +11,14 @@
 
 ## 1. 分層總覽
 
-只有四個真正的「層」：顯示層只消費事件、編排層是唯一的状态機、能力層被編排層呼叫、契約層被所有人共用。
+顯示層只消費事件、不做 Agent 迴圈的業務邏輯；`commands.py` 是顯示層的一部分，但它會直接呼叫 `loop` 的 `compact_now()`／`session_start()` 並改 `permissions.mode`（斜線指令本來就是給使用者的控制面）。
 
 ```mermaid
 flowchart TD
     subgraph L0["顯示層（只消費 Event，不含業務邏輯）"]
-        CLI["cli.py<br/>參數、互動迴圈、權限詢問、斜線指令"]
-        RENDER["render.py<br/>Event → 終端機輸出"]
+        CLI["cli.py<br/>參數、互動迴圈、權限詢問、InputRouter"]
+        CMDS["commands.py<br/>25 個斜線指令（/help 由 COMMANDS 產生）"]
+        RENDER["render.py<br/>Event → 終端機輸出 ＋ 共用樣式層"]
         BANNER["banner.py<br/>啟動畫面"]
     end
 
@@ -41,14 +43,20 @@ flowchart TD
         EVENTS["events.py<br/>28 個事件類別（含基底 Event）"]
         SESSION["session.py"]
         CONFIG["config.py"]
-        PROMPT["prompt.py"]
+        PROMPT["prompt.py<br/>系統提示 ＋ system_blocks() 拆區塊"]
+        USAGE["usage.py<br/>UsageLedger（跨 agent 共用一本帳）"]
         SHELL["tools/shell.py"]
     end
 
     CLI --> LOOP
+    CLI --> CMDS
     CLI --> RENDER
     CLI --> BANNER
     CLI -->|"啟動時建立並掛上"| L2
+
+    CMDS --> LOOP
+    CMDS --> RENDER
+    CMDS --> SESSION
 
     LOOP --> MODEL
     LOOP --> TOOLS
@@ -91,6 +99,7 @@ flowchart LR
     classDef ext fill:#3d3620,stroke:#e0af68,color:#fff
 
     cli["cli.py"]:::disp
+    cmds["commands.py"]:::disp
     render["render.py"]:::disp
     banner["banner.py"]:::disp
 
@@ -105,6 +114,7 @@ flowchart LR
     worktree["worktree.py"]:::tbase
     context["context.py"]:::tbase
     compact["compact.py"]:::tbase
+    usage["usage.py"]:::tbase
 
     model["model.py"]:::core
     perms["permissions.py"]
@@ -122,11 +132,13 @@ flowchart LR
     ttasks["tools/tasks.py"]:::ext
     twt["tools/worktree.py"]:::ext
 
-    cli --> loop & render & banner
+    cli --> loop & render & banner & cmds
     cli --> config & model & perms & session & settings & compact & context & tasks & worktree & team
     cli --> browser & shell
 
-    loop --> events & session & prompt & compact & hooks & model & perms & context & tasks
+    cmds --> loop & session & compact & perms & render
+
+    loop --> events & session & prompt & compact & hooks & model & perms & context & tasks & usage
     loop --> tbase
     loop -.-> sub & team & ttasks & twt & browser & proj
 
@@ -156,7 +168,10 @@ flowchart LR
 
 - `events.py` 是**所有層共用的資料契約**，本身零依賴 → 換顯示端（CLI、Web、測試）不用動核心。
 - `permissions.py` 只依賴 `tools/base.py`（讀 Tool 的中繼資料）與 `tools/web.py`（`url_host`），不依賴 `loop.py`。
-- `compact.py`、`context.py`、`tasks.py`、`worktree.py`、`settings.py`、`config.py` 都是**純資料/純檔案模組**，可單獨測試。
+- `compact.py`、`context.py`、`tasks.py`、`worktree.py`、`settings.py`、`config.py`、`usage.py` 都是**純資料/純檔案模組**，可單獨測試。
+- 斜線指令抽在 `commands.py`（只依賴 `loop`、`session`、`compact`、`permissions`、`render`），所以能在測試裡直接呼叫，不必起整個 CLI；`/help` 由模組層的 `COMMANDS` 清單產生，`tests/test_commands.py::test_help_lists_every_handler` 會比對 `COMMANDS` 與 `HANDLERS`，漏列就失敗。
+- `render.py` 下半部是**共用樣式層**（`safe()`／`fmt_k()`／`kv_table()`／`data_table()`／`section()`／`usage_bar()`／`bar_style()`），`commands.py` 的 `/usage`、`/context`、`/status` 與事件渲染都用同一組，避免各指令各刻一套、中文全形字元對齊跑掉；印不出方塊字元的終端機由 `safe()` 降級成 ASCII。
+- `usage.py` 的 `UsageLedger` 由 `AgentContext.usage` 持有；子 agent 與團隊成員的 ctx 傳 `usage=parent.usage`，所以 `/usage` 看到的是整個會話。
 
 ---
 
@@ -207,6 +222,10 @@ sequenceDiagram
 ```
 
 錯誤處理：模型丟出「上下文太長」類錯誤（`compact.is_context_overflow`）且尚未收到任何輸出時，**強制壓縮並重試一次**（`force_reason="overflow"`），第二次才真的報 `Error`。
+
+token 帳本：`loop` 在每次模型呼叫後寫 `ctx.usage.call(...)`、每輪與 `Done` 寫 `request(...)`、工具執行後寫 `tools(...)`。
+`AgentContext.usage` 是一個 `UsageLedger`（`usage.py`），子 agent 與團隊成員的 ctx 建立時傳 `usage=parent.usage`，
+所以 `/usage`、`/status` 看到的是整個會話；`last_prompt_tokens` 同時是上下文估計的錨（`commands.context_estimate()` 與 `loop._Tokens` 用同一算法）。
 
 ---
 
@@ -350,24 +369,27 @@ flowchart TD
 
 | 模組                        | 行數       | 責任                                                                                                                                                                                              | 主要匯入                                   |
 | ------------------------- | --------:| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
-| `loop.py`                 | 576      | `query()`、`AgentContext`（`use_tasks`/`use_team`/`use_worktrees`/`use_browser`/`use_project`/`enable_subagents`/`for_workdir`）、`_run_tools()`、`_compact()`、`compact_now()`、`session_start/end()` | 幾乎全部                                   |
-| `cli.py`                  | 413      | 參數、`build()` 組裝 ctx、`InputRouter`（執行期也能輸入）、`make_permission_prompt()`、斜線指令、Ctrl-C 只中斷當次請求                                                                                                       | loop、model、perms、team、worktree、browser |
+| `loop.py`                 | 596      | `query()`、`AgentContext`（`use_tasks`/`use_team`/`use_worktrees`/`use_browser`/`use_project`/`enable_subagents`/`for_workdir`）、`system_prompt_blocks()`、`_run_tools()`、`_compact()`、`compact_now()`、`session_start/end()` | 幾乎全部                                   |
+| `commands.py`             | 568      | 25 個斜線指令與 `COMMANDS`／`HANDLERS`／`ALIASES`、`App`（指令能看到的一切）、`Result(exit, run_prompt)`、`context_estimate()`（與壓縮同一算法）                                                                                       | loop、session、compact、permissions、render |
+| `cli.py`                  | 349      | 參數、`build()` 組裝 ctx、`InputRouter`（唯一讀 stdin 的地方）、`wait_prompt_or_mail()`（lead 收信喚醒）、`make_permission_prompt()`、Ctrl-C 只中斷當次請求                                                                                                       | loop、commands、model、perms、team、worktree、browser |
 | `permissions.py`          | 446      | 規則解析（`Bash(x:*)`、`Read(**)`、`WebFetch(domain:)`）、四種模式、硬拒絕清單、唯讀白名單、`suggest_rules()`/`remember()`                                                                                                | tools.base、tools.web、settings          |
 | `events.py`               | 265      | 28 個事件類別（含基底 `Event`）＝資料契約                                                                                                                                                                      | —                                      |
 | `hooks.py`                | 258      | `HookManager`：settings.json 的 shell 指令與 Python 函式、matcher 正規式、exit 2 / stdout JSON → `HookOutcome`                                                                                              | tools.shell                            |
-| `team.py`                 | 350      | `Mailbox`/`Teammate`/`Team`：成員派生、協定訊息（shutdown / plan approval）、閒置自動認領、`SpawnTeammate`/`SendMessage`/`TeamStatus`                                                                               | loop、session、tasks、tools.worktree      |
+| `team.py`                 | 351      | `Mailbox`/`Teammate`/`Team`：成員派生、協定訊息（shutdown / plan approval）、閒置自動認領、`SpawnTeammate`/`SendMessage`/`TeamStatus`                                                                               | loop、session、tasks、tools.worktree      |
 | `tasks.py`                | 232      | `TaskStore`：檔案鎖、依賴圖循環偵測、`claim()` 認領鎖、`available()`                                                                                                                                             | —                                      |
 | `worktree.py`             | 203      | `WorktreeManager`：`ensure()`/`dirty()`/`commits_ahead()`/`merge()`（衝突自動 abort）/`remove()`                                                                                                       | —                                      |
-| `context.py`              | 276      | 專案說明檔（`@路徑` 匯入、字元上限）、Skill 探索（frontmatter）、記憶索引 → 系統提示的專案段落                                                                                                                                     | —                                      |
-| `compact.py`              | 110      | token 估計（ASCII 4 字元=1、非 ASCII 1 字=1）、兩層壓縮、overflow 字樣辨識                                                                                                                                         | events                                 |
+| `context.py`              | 300      | 專案說明檔（`@路徑` 匯入、字元上限）、Skill 探索（frontmatter）、記憶索引 → 系統提示的專案段落；`section_texts()`／`instruction_sizes()` 給 `/context` 逐區塊估 token                                                                                                                                     | —                                      |
+| `render.py`               | 285      | Event → rich 輸出；**共用樣式層**：`safe()`／`can_print()`（非 UTF-8 終端機降級）、`fmt_k`/`fmt_n`/`fmt_pct`/`fmt_s`、`bar_style()`、`usage_bar()`、`kv_table()`、`data_table()`、`section()`、`ACCENT`                                                                                                                                     | events、rich                            |
+| `config.py`               | 155      | `.env` 分層載入、`Config.from_env()`、`normalize_base_url()`、`init_user_env()`                                                                                                                                          | dotenv                                 |
+| `compact.py`              | 113      | token 估計（ASCII 4 字元=1、非 ASCII 1 字=1）、兩層壓縮、overflow 字樣辨識                                                                                                                                         | events                                 |
 | `model.py`                | 126      | `ModelClient` 協定、`OpenAIModel` 串流、`reasoning_content`、`/props` 探測視窗、`/models` 解析名稱、全域並發上限                                                                                                       | events、thinking                        |
+| `prompt.py`               | 105      | 系統提示、`system_blocks()`（拆成 `(區塊名, 文字)`，`build_system_prompt()` 就是把它們串起來）、`<env>`、`<language>`、依 shell 的語法提醒                                                                                                      | tools.shell                            |
 | `session.py`              | 96       | JSONL 存檔、`create/load/latest`、`repair()`                                                                                                                                                        | events                                 |
-| `subagent.py`             | 85       | `Agent` 工具：派生獨立 ctx、轉送事件、只回傳最終報告（截 20k 字）                                                                                                                                                       | loop、session、tools.base                |
-| `render.py` / `banner.py` | 158 / 71 | Event → rich 輸出；啟動畫面                                                                                                                                                                            | events、rich                            |
-| `config.py`               | 149      | `.env` 分層載入、`Config.from_env()`、`normalize_base_url()`                                                                                                                                          | dotenv                                 |
-| `settings.py`             | 81       | 六個 settings.json 合併、`add_local_allow()` 原子寫入                                                                                                                                                    | —                                      |
-| `prompt.py`               | 63       | 系統提示、`<env>`、依 shell 的語法提醒                                                                                                                                                                      | tools.shell                            |
+| `subagent.py`             | 86       | `Agent` 工具：派生獨立 ctx、轉送事件、只回傳最終報告（截 20k 字）                                                                                                                                                       | loop、session、tools.base                |
+| `usage.py`                | 80       | `UsageLedger`／`AgentUsage`：依 agent 累計呼叫、輪數、工具數、token；`last_request`、`last_prompt_tokens`（上下文估計的錨）、`reset()`                                                                                                                                          | —                                      |
+| `banner.py`               | 71       | 啟動畫面（`welcome()`；方塊字元無法顯示時降級成 ASCII）                                                                                                                                                                            | render.ACCENT、rich                     |
 | `thinking.py`             | 56       | `ThinkSplitter`：跨 chunk 切分 `<think>…</think>`                                                                                                                                                   | —                                      |
+| `settings.py`             | 81       | 六個 settings.json 合併、`add_local_allow()` 原子寫入                                                                                                                                                    | —                                      |
 | `tools/base.py`           | 104      | `Tool`（name/schema/read_only/auto_allow/target_path）、`ToolContext`（含 `emit`）、`ToolRegistry`、`truncate`                                                                                          | —                                      |
 | `tools/shell.py`          | 132      | 跨平台 shell 偵測（Git Bash / pwsh）、`spawn`/`kill_tree`/`decode`                                                                                                                                      | —                                      |
 | `tools/bash.py`           | 140      | `Bash`（含 `run_in_background`）、`BashOutput`、`KillShell`、`JobManager`                                                                                                                             | base、shell                             |
@@ -380,6 +402,9 @@ flowchart TD
 
 **21 個工具**：`Bash` `BashOutput` `KillShell` `Read` `Write` `Edit` `Glob` `Grep` `WebFetch` `Skill` `Memory` `TaskCreate` `TaskUpdate` `TaskList` `TaskGet` `Agent` `Browser` `SpawnTeammate` `SendMessage` `TeamStatus` `MergeTaskWorktree`。
 
+**25 個斜線指令**（`/help` 由 `COMMANDS` 產生；別名 `/quit` `/q` `/tokens` `/cost` `/perm` `/rules` `/ls-sessions`）：
+`/help` `/exit` `/plan` `/build` `/tasks` `/usage` `/status` `/context` `/session` `/sessions` `/new` `/resume` `/clear` `/compact` `/mode` `/permissions` `/allow` `/deny` `/tools` `/model` `/thinking` `/language` `/hooks` `/team` `/worktrees`。
+
 ---
 
 ## 9. 測試對應
@@ -389,6 +414,7 @@ flowchart TD
 | 測試                                                    | 覆蓋的模組                                           |
 | ----------------------------------------------------- | ----------------------------------------------- |
 | `test_core.py`                                        | `loop.py`、`session.py`、`prompt.py`              |
+| `test_commands.py`                                    | `commands.py`（`COMMANDS` 與 `HANDLERS` 一致、各指令行為、上下文估計） |
 | `test_model_and_tools.py`                             | `model.py`、`thinking.py`、`tools/bash·files·web` |
 | `test_permissions.py`                                 | `permissions.py`、`settings.py`                  |
 | `test_compact.py`                                     | `compact.py`、`loop._compact()`                  |
@@ -397,3 +423,5 @@ flowchart TD
 | `test_tasks.py` / `test_team.py` / `test_worktree.py` | 協作三件套                                           |
 | `test_browser.py`                                     | `tools/browser.py`（假 backend）                   |
 | `test_packaging_windows.py`                           | `pyproject.toml`、Windows 路徑                     |
+
+尚無自動化測試：`cli.py` 的完整互動流程與 `render.py` 的 Rich 輸出（`InputRouter` 與 lead 收信喚醒有單元測試）。跑法與目前基線見 [status.md §3](status.md#3-測試)。

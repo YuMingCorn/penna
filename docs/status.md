@@ -345,21 +345,49 @@ CLI 啟動時以 `ProjectContext.load()` 載入一次，透過 `AgentContext.use
 
 **上下文視窗的唯一事實來源是 `AGENT_CONTEXT_TOKENS`**，預設 256,000，必須等於 Strata 的 `--context`。啟動時 CLI 會呼叫 `GET <host>/props`（llama.cpp 相容）讀取伺服器的 `n_ctx`：不一致時顯示警告；伺服器的值較小時改用伺服器的值計算壓縮門檻。
 
-### 2.15 CLI（`cli.py`、`render.py`、`banner.py`）
+### 2.15 CLI（`cli.py`、`commands.py`、`render.py`、`banner.py`）
 
 旗標：`--init`、`-p/--print`、`--workdir`、`--mode`、`--base-url`、`--model`、`--api-key`、`--continue`、`--resume`、`--no-thinking`、`--version`。
-Slash 指令：`/help`、`/exit`、`/mode <模式>`、`/thinking`、`/session`、`/compact`、`/hooks`、`/context`、`/tasks`、`/team`、`/worktrees`。
 非互動模式（`-p`）沒有 `can_use_tool`，所有需要詢問的呼叫都會被拒絕；結束碼：`end_turn` 為 0，其他為 1。
+
+斜線指令實作在 `commands.py`（抽成獨立模組是為了能在測試裡直接呼叫），共 25 個，`/help` 由模組層 `COMMANDS` 清單產生：
+
+| 分組 | 指令 |
+|---|---|
+| 一般 | `/help`、`/exit`（別名 `/quit`、`/q`） |
+| 計畫／實作 | `/plan [需求]`（切 `plan` 模式並送出要求計畫的提示）、`/build [指示]`（切回 `default` 並照計畫實作）、`/tasks` |
+| 狀態 | `/usage`（別名 `/tokens`、`/cost`）、`/status`、`/context`、`/session` |
+| 對話 | `/sessions`（別名 `/ls-sessions`）、`/new`、`/resume <id>`、`/clear`、`/compact [指示]` |
+| 權限 | `/mode <模式>`、`/permissions`（別名 `/perm`、`/rules`）、`/allow <規則>`、`/deny <規則>`、`/tools` |
+| 設定 | `/model [名稱]`、`/thinking`、`/language [語言]`、`/hooks`、`/team`、`/worktrees` |
+
+- 每個指令函式簽名 `fn(app: App, args: str) -> Result`；`Result(run_prompt=...)` 讓 CLI 把該句當成一次正常模型請求跑（可 Ctrl-C），`Result(exit=True)` 結束迴圈。
+- 新增指令要同時列進 `COMMANDS` 與 `HANDLERS`，`tests/test_commands.py::test_help_lists_every_handler` 會比對兩者，漏列就失敗。
+- `/new`、`/clear` 會一併 `ctx.usage.reset()`；`/new`、`/resume` 會重跑 `SessionStart` hooks（`source=startup`／`resume`）。
+- `/context` 逐區塊列出送給模型的上下文：由 `AgentContext.system_prompt_blocks()`（`prompt.system_blocks()` ＋ `ProjectContext.section_texts()` ＋ `system_prompt_extra` ＋ SessionStart 上下文）、工具 schema、對話訊息（依 role 拆分）組成，合計與壓縮用的估計同一算法；另列出「思考內容只存檔不送模型」與已壓縮次數、專案說明檔／Skill／記憶來源。
+- `/usage` 的上下文算法與壓縮門檻相同（伺服器回報的 `prompt_tokens` 與純估計取大），所以數字和實際觸發壓縮的判斷一致。
+
+`render.py` 的下半部是**共用樣式層**：`safe()`／`can_print()`（終端機印不出方塊字元時降級成 ASCII，例如舊版 cmd 的 cp950）、`fmt_k`／`fmt_n`／`fmt_pct`／`fmt_s`、`bar_style()`、`usage_bar()`、`kv_table()`、`data_table()`、`section()`、`ACCENT`（`banner.py` 也匯入這個主色）。事件渲染與 `/usage`、`/context`、`/status` 都用同一組，中文全形字元的對齊一律靠 Rich 表格而不是字串 padding。
+
+### 2.16 token 用量帳本（`usage.py`）
+
+伺服器只在串流結束時回報一次 `usage`，所以累計由 harness 自己存。
+
+- `UsageLedger.by_agent` 依 agent 名稱（`lead`、`sub1`、成員名）累計 `calls`、`prompt_tokens`、`completion_tokens`、`requests`、`turns`、`tool_calls`；另有 `last_request`（最近一次 `Done` 的 usage／turns／stop_reason）、`last_prompt_tokens`、`compactions`。
+- **一本帳跨 agent 共用**：`AgentContext.usage` 預設自建一筆，`subagent.py` 與 `team.py` 建立子 ctx 時傳 `usage=parent.usage`，所以 `/usage` 看到的是整個會話，並可用「依 agent」表格拆分。
+- `last_prompt_tokens` 同時是上下文估計的錨（§2.12）；`reset()` 在 `/new`、`/clear` 時清掉累計。
+- 消費端：`/usage`（上下文 Panel ＋ 本會話總量 ＋ 依 agent 表格）、`/status` 的上下文列、`/context` 的合計與壓縮提示。
 
 ## 3. 測試
 
 ```bash
-cd /mnt/project-files && python -m pytest agent_harness/tests -q      # 127 passed
+cd /d/vscode_project/agent_harness && python -m pytest agent_harness/tests -q      # 144 個測試
 ```
 
 | 檔案 | 範圍 |
 |---|---|
 | `test_core.py` | 迴圈、權限詢問、平行唯讀、背景工作通知、中斷與接續 |
+| `test_commands.py` | `COMMANDS` 與 `HANDLERS` 一致（加指令忘了列進 `/help` 會失敗）、各指令行為、`context_estimate()` |
 | `test_permissions.py` | 規則語法、模式、路徑規則（含 Windows 磁碟機）、唯讀白名單、工作區外讀取、一律允許與存檔 |
 | `test_hooks.py` | 協定解析、matcher、設定載入、shell hook 的 stdin/環境變數/逾時，以及各事件接到迴圈後的效果 |
 | `test_context.py` | 說明檔順序與優先度、`@import`、長度上限、frontmatter、Skill 載入與覆蓋、Memory 讀寫與索引、索引行數上限 |
@@ -372,6 +400,11 @@ cd /mnt/project-files && python -m pytest agent_harness/tests -q      # 127 pass
 | `test_packaging_windows.py` | 打包設定、Windows shell 偵測、編碼 |
 
 尚無自動化測試：`cli.py` 的完整互動流程與 Rich 渲染輸出（`InputRouter` 與收信喚醒有單元測試；整段 CLI 團隊流程曾以假 OpenAI 伺服器手動跑過：建立成員 → 成員寄信 → lead 被喚醒處理）。
+
+目前基線（2026-12-01，工作目錄髒、UI 重寫進行中）：`144 collected → 8 failed, 135 passed, 1 skipped`。
+失敗集中在系統提示拆區塊（`prompt.system_blocks()`／`context.section_texts()`）之後的斷言與 worktree 換回主目錄的時序，
+屬於進行中的改動尚未同步測試，不是已合併功能的迴歸；上一個乾淨基線是 `136 passed, 7 failed`（見 `temp/baseline-pytest.txt`）。
+文件（本檔、ARCHITECTURE.md、README.md）描述的是**已實作的行為**，進行中的改動完成後要回頭核對 §2.15 與測試數。
 
 ## 4. 與設計文件的差異
 
