@@ -123,6 +123,14 @@ class Notice(Event):
 
 
 @dataclass(kw_only=True)
+class SteeringInjected(Event):
+    """使用者在模型還在跑時打的字，在這一輪開始時注入成一句使用者訊息（turn = 注入後要跑的那一輪）。"""
+    text: str
+    turn: int
+    type: ClassVar[str] = "steering_injected"
+
+
+@dataclass(kw_only=True)
 class CompactionStarted(Event):
     """開始壓縮上下文。kind: clear（清舊工具輸出）| summary（摘要）；reason: threshold | overflow"""
     kind: str

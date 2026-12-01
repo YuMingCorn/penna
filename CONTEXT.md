@@ -22,6 +22,10 @@ _Avoid_: reasoning log, chain of thought
 由 harness 而非模型產生的事件，例如壓縮、權限判定、hook 執行、子 agent 派生、任務狀態變化。
 _Avoid_: log, trace
 
+**中途指示 (Steering)**:
+模型還在跑的時候使用者打的字，在下一輪開始時注入成一句使用者訊息，讓模型邊做邊調整方向。與背景工作通知、信箱共用同一個注入位置（上一輪工具結果之後、這一輪請求之前）。
+_Avoid_: queue, interrupt, 打斷, 插話
+
 ### 上下文
 
 **上下文視窗 (Context Window)**:
