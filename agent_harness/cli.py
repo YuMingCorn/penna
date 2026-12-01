@@ -36,7 +36,7 @@ from .settings import load_settings, local_settings_path
 from .tools.shell import current_shell
 
 def parse_args(argv=None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(prog="giga", description="仿 Claude Code 的本地 coding agent（在目前目錄工作）")
+    p = argparse.ArgumentParser(prog="giga", description="GIGA_Harness 本地 coding agent（在目前目錄工作）")
     p.add_argument("--version", action="version", version=f"giga {__version__}")
     p.add_argument("--init", action="store_true", help="建立使用者設定檔 ~/.giga/.env 後結束")
     p.add_argument("-p", "--print", dest="prompt", help="單次執行這個提示後結束")
@@ -48,6 +48,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--continue", dest="cont", action="store_true", help="接續這個工作目錄最近一段對話")
     p.add_argument("--resume", metavar="ID", help="接續指定的對話存檔")
     p.add_argument("--no-thinking", action="store_true", help="不顯示模型思考內容")
+    p.add_argument("--tui", action="store_true", help="啟用四層終端 React 渲染器顯示啟動畫面（也可設 AGENT_TUI=1）")
     return p.parse_args(argv)
 
 
@@ -234,10 +235,24 @@ async def amain(argv=None) -> int:
         await ctx.aclose()
         return 0 if done and done.stop_reason == "end_turn" else 1
 
-    print_welcome(console, version=__version__, model=name, base_url=cfg.base_url,
-                  context_tokens=cfg.context_tokens, workdir=str(ctx.workdir), mode=ctx.permissions.mode,
-                  session_id=session.id, resumed_messages=len(session.messages),
-                  shell=current_shell().label)
+    use_tui = bool(getattr(args, "tui", False) or os.environ.get("AGENT_TUI") == "1")
+    if use_tui:
+        from .tui import GigaHeader, Renderer as TuiRenderer, h
+        tui_w = max(60, min(console.width, 100))
+        tui_r = TuiRenderer(width=tui_w, height=8)
+        ansi = tui_r.render(h(GigaHeader, {
+            "version": __version__,
+            "model": name,
+            "mode": ctx.permissions.mode,
+            "workdir": str(ctx.workdir),
+        }))
+        sys.stdout.write(ansi + "\n")
+        sys.stdout.flush()
+    else:
+        print_welcome(console, version=__version__, model=name, base_url=cfg.base_url,
+                      context_tokens=cfg.context_tokens, workdir=str(ctx.workdir), mode=ctx.permissions.mode,
+                      session_id=session.id, resumed_messages=len(session.messages),
+                      shell=current_shell().label)
     loaded = [f"{len(ctx.project.instructions)} 個專案說明檔" if ctx.project.instructions else "",
               f"{len(ctx.project.skills)} 個 Skill" if ctx.project.skills else "",
               f"{ctx.hooks.count()} 個 hook" if ctx.hooks.count() else ""]

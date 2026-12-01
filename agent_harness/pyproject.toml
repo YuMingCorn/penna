@@ -35,8 +35,8 @@ giga-harness = "agent_harness.cli:main"
 
 # 這個資料夾本身就是 agent_harness 套件，所以把套件根目錄對應到 "."
 [tool.setuptools]
-package-dir = { "agent_harness" = ".", "agent_harness.tools" = "tools" }
-packages = ["agent_harness", "agent_harness.tools"]
+package-dir = { "agent_harness" = ".", "agent_harness.tools" = "tools", "agent_harness.tui" = "tui" }
+packages = ["agent_harness", "agent_harness.tools", "agent_harness.tui"]
 
 [tool.setuptools.package-data]
 agent_harness = [".env.example"]
