@@ -1,4 +1,4 @@
-# giga（agent_harness）程式碼架構圖
+# GIGA_Harness（agent_harness）程式碼架構圖
 
 > 2026-12-01，對應 `__version__ = 0.8.0`。
 > 圖由實際 `import` 關係與 `loop.py` 的執行順序產生；文字說明與 `docs/status.md`、`docs/statechart.md` 一致。
@@ -406,29 +406,32 @@ flowchart TD
 | `tools/web.py`            | 71       | `WebFetch`（HTML → 文字）、`url_host`（給權限規則用）                                                                                                                                                        | base、httpx                             |
 | `tools/worktree.py`       | 74       | `MergeTaskWorktree`、`prepare_worktree()`                                                                                                                                                        | tasks、worktree                         |
 
+| `input_layer.py`          | 466      | 互動輸入層：`Choice`、`InputRouter`（單一 stdin 讀取者、TTY `prompt_toolkit` 選單與補全、非 TTY 退回 `input()`） | rich、prompt_toolkit（選用） |
+| `tui/`（9 檔）            | 2913     | 四層終端 React 渲染器：`textwidth`/`style`/`cell`/`diff`/`term`（光柵）、`layout`（Flexbox）、`react`（調和與 hooks）、`components`（含大藍色 G `GigaHeader`） | 標準函式庫 |
+
 **21 個工具**：`Bash` `BashOutput` `KillShell` `Read` `Write` `Edit` `Glob` `Grep` `WebFetch` `Skill` `Memory` `TaskCreate` `TaskUpdate` `TaskList` `TaskGet` `Agent` `Browser` `SpawnTeammate` `SendMessage` `TeamStatus` `MergeTaskWorktree`。
 
-**25 個斜線指令**（`/help` 由 `COMMANDS` 產生；別名 `/quit` `/q` `/tokens` `/cost` `/perm` `/rules` `/ls-sessions`）：
-`/help` `/exit` `/plan` `/build` `/tasks` `/usage` `/status` `/context` `/session` `/sessions` `/new` `/resume` `/clear` `/compact` `/mode` `/permissions` `/allow` `/deny` `/tools` `/model` `/thinking` `/language` `/hooks` `/team` `/worktrees`。
+**26 個斜線指令**（`/help` 由 `COMMANDS` 產生；別名 `/quit` `/q` `/tokens` `/cost` `/perm` `/rules` `/ls-sessions`）：
+`/help` `/menu` `/exit` `/plan` `/build` `/tasks` `/usage` `/status` `/context` `/session` `/sessions` `/new` `/resume` `/clear` `/compact` `/mode` `/permissions` `/allow` `/deny` `/tools` `/model` `/thinking` `/language` `/hooks` `/team` `/worktrees`。
 
 ---
 
 ## 9. 測試對應
 
-`tests/` 全部用 `tests/fake.py` 的腳本化假模型（`FakeModel(call("Read", {...}), text("..."))`）與假 SSE 伺服器，不需要真的模型：
+`tests/` 全部用 `tests/fake.py` 的腳本化假模型與假 SSE 伺服器，不需要真的模型（共 346 個測試，跑法見 [status.md §3](status.md#3-測試)）：
 
-| 測試                                                    | 覆蓋的模組                                           |
-| ----------------------------------------------------- | ----------------------------------------------- |
-| `test_core.py`                                        | `loop.py`、`session.py`、`prompt.py`              |
-| `test_commands.py`                                    | `commands.py`（`COMMANDS` 與 `HANDLERS` 一致、各指令行為、上下文估計） |
-| `test_model_and_tools.py`                             | `model.py`、`thinking.py`、`tools/bash·files·web` |
-| `test_permissions.py`                                 | `permissions.py`、`settings.py`                  |
-| `test_permission_modes.py`                            | 六種模式的行為：`dontAsk` 記錄、`auto` 分類器（`classifier.py`）、`/mode`、`/plan`→`/build` 還原 |
-| `test_compact.py`                                     | `compact.py`、`loop._compact()`                  |
-| `test_hooks.py`                                       | `hooks.py` 與迴圈各時點                               |
-| `test_context.py`                                     | `context.py`、`tools/project.py`                 |
-| `test_tasks.py` / `test_team.py` / `test_worktree.py` | 協作三件套                                           |
-| `test_browser.py`                                     | `tools/browser.py`（假 backend）                   |
-| `test_packaging_windows.py`                           | `pyproject.toml`、Windows 路徑                     |
-
-尚無自動化測試：`cli.py` 的完整互動流程與 `render.py` 的 Rich 輸出（`InputRouter` 與 lead 收信喚醒有單元測試）。跑法與目前基線見 [status.md §3](status.md#3-測試)。
+| 測試 | 覆蓋的模組 |
+|---|---|
+| `test_core.py` | `loop.py`、`session.py`、`prompt.py` |
+| `test_commands.py` | `commands.py`（26 個指令一致檢查與行為） |
+| `test_banner.py` / `test_render.py` / `test_usage.py` | `banner.py`、`render.py`、`usage.py` |
+| `test_statusline.py` | `usage.py` 快照、`render.py` 狀態列、非 TTY 無 ANSI |
+| `test_input_layer.py` | `input_layer.py`、`commands.py` 互動選單與 `/menu` |
+| `test_model_and_tools.py` | `model.py`、`thinking.py`、`tools/bash·files·web` |
+| `test_permissions.py` / `test_permission_modes.py` | `permissions.py`、`settings.py`、`classifier.py` |
+| `test_compact.py` / `test_hooks.py` / `test_context.py` | `compact.py`、`hooks.py`、`context.py`、`tools/project.py` |
+| `test_tasks.py` / `test_team.py` / `test_worktree.py` | 任務、團隊與 worktree 協作三件套 |
+| `test_browser.py` | `tools/browser.py` |
+| `test_steering.py` | `loop.py` 與 `input_layer.py` 中途指示 |
+| `test_packaging_windows.py` / `test_packaging_metadata.py` | 根 uv workspace、wheel metadata、Windows shell 與編碼 |
+| `test_tui_raster.py` / `test_tui_layout.py` / `test_tui_react.py` / `test_tui_components.py` | `agent_harness/tui/` 四層終端 React 渲染器 |

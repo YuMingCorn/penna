@@ -1,22 +1,23 @@
-# giga 實作狀態
+# GIGA_Harness 實作狀態
 
 > 版本：0.8.0（2026-12-01）
-> 本文件記錄**程式碼目前實際的行為**。設計意圖見 [design.md](design.md)，詞彙見 [../CONTEXT.md](../CONTEXT.md)。
+> 本文件記錄程式碼目前實際的行為。設計意圖見 [design.md](design.md)，詞彙見 [../CONTEXT.md](../CONTEXT.md)。
 > 兩份文件不一致時，以本文件與程式碼為準，並在 §4 列出差異。
 
 ## 1. 里程碑進度
 
 | 階段 | 範圍 | 狀態 | 主要程式 | 示範 |
 |---|---|---|---|---|
-| 1 核心 | 事件流、`query()`、檔案/Bash/Web 工具、背景工作、權限、Rich CLI、對話存檔、`.env` | ✅ 完成 | `loop.py` `events.py` `model.py` `tools/` `permissions.py` `cli.py` `session.py` | [01_core](../agent_harness/demos/01_core.md) |
-| 1.5 Windows 與權限減噪 | shell 偵測與語法提示、跨磁碟機路徑規則、前綴式「一律允許」、唯讀白名單 | ✅ 完成（0.2.0） | `tools/shell.py` `prompt.py` `permissions.py` `settings.py` | [02](../agent_harness/demos/02_windows_permissions_compaction.md) |
-| 3a 上下文壓縮 | 三層壓縮、`/compact`、token 預算、重複失敗提醒 | ✅ 完成（0.2.0，自階段 3 提前） | `compact.py` `loop.py` | [02](../agent_harness/demos/02_windows_permissions_compaction.md) |
-| 2 Hooks | 註冊機制、settings.json shell hooks、Python hooks、`HookRan`；8 種事件已接上，`SubagentStop`、`TaskCompleted` 等階段 4 | ✅ 完成（0.3.0） | `hooks.py` `loop.py` `cli.py` | [03_hooks](../agent_harness/demos/03_hooks.md) |
-| 3b 專案說明檔／Skill／記憶 | CLAUDE.md / AGENTS.md / agent.md（含 `@import`）、`SKILL.md` + Skill 工具、`MEMORY.md` + Memory 工具 | ✅ 完成（0.4.0） | `context.py` `tools/project.py` | [04](../agent_harness/demos/04_instructions_skills_memory.md) |
-| 4 任務系統與子 agent | 任務檔、依賴圖、認領鎖、每 3 輪提醒（內建 Python hook）、TaskCompleted hook、子 agent 與 SubagentStop | ✅ 完成（0.5.0） | `tasks.py` `tools/tasks.py` `subagent.py` | [05](../agent_harness/demos/05_tasks_subagents.md) |
-| 5 瀏覽器 | Playwright `Browser` 工具（navigate / read / click / type / screenshot / close）、網域規則 | ✅ 完成（0.6.0） | `tools/browser.py` | [06](../agent_harness/demos/06_browser.md) |
-| 6 團隊信箱 | 長駐成員（`SpawnTeammate`）、信箱與自動注入、`SendMessage` 協定訊息（關機、計畫核准）、閒置自動認領任務、lead 收信喚醒 | ✅ 完成（0.7.0） | `team.py` `loop.py` `cli.py` | [07](../agent_harness/demos/07_team.md) |
-| 7 Worktree | `isolation=worktree` 任務在認領時建立 git worktree、完成前必須 commit、`MergeTaskWorktree`（每次確認）、衝突時 needs_attention | ✅ 完成（0.8.0） | `worktree.py` `tools/worktree.py` `team.py` | [08](../agent_harness/demos/08_worktree.md) |
+| 1 核心 | 事件流、`query()`、檔案/Bash/Web 工具、背景工作、權限、Rich CLI、對話存檔、`.env` | 完成 | `loop.py` `events.py` `model.py` `tools/` `permissions.py` `cli.py` `session.py` | [01_core](../agent_harness/demos/01_core.md) |
+| 1.5 Windows 與權限減噪 | shell 偵測與語法提示、跨磁碟機路徑規則、前綴式一律允許、唯讀白名單 | 完成（0.2.0） | `tools/shell.py` `prompt.py` `permissions.py` `settings.py` | [02](../agent_harness/demos/02_windows_permissions_compaction.md) |
+| 3a 上下文壓縮 | 三層壓縮、`/compact`、token 預算、重複失敗提醒 | 完成（0.2.0） | `compact.py` `loop.py` | [02](../agent_harness/demos/02_windows_permissions_compaction.md) |
+| 2 Hooks | 註冊機制、settings.json shell hooks、Python hooks、`HookRan`、10 種事件 | 完成（0.3.0） | `hooks.py` `loop.py` `cli.py` | [03_hooks](../agent_harness/demos/03_hooks.md) |
+| 3b 專案說明檔／Skill／記憶 | CLAUDE.md / AGENTS.md / agent.md（含 `@import`）、`SKILL.md` + Skill 工具、`MEMORY.md` + Memory 工具 | 完成（0.4.0） | `context.py` `tools/project.py` | [04](../agent_harness/demos/04_instructions_skills_memory.md) |
+| 4 任務系統與子 agent | 任務檔、依賴圖、認領鎖、每 3 輪提醒、TaskCompleted hook、子 agent 與 SubagentStop | 完成（0.5.0） | `tasks.py` `tools/tasks.py` `subagent.py` | [05](../agent_harness/demos/05_tasks_subagents.md) |
+| 5 瀏覽器 | Playwright `Browser` 工具（navigate / read / click / type / screenshot / close）、網域規則 | 完成（0.6.0） | `tools/browser.py` | [06](../agent_harness/demos/06_browser.md) |
+| 6 團隊信箱 | 長駐成員（`SpawnTeammate`）、信箱與自動注入、`SendMessage` 協定訊息、閒置自動認領任務、lead 收信喚醒 | 完成（0.7.0） | `team.py` `loop.py` `cli.py` | [07](../agent_harness/demos/07_team.md) |
+| 7 Worktree | `isolation=worktree` 任務認領建 worktree、完成前必須 commit、`MergeTaskWorktree`、衝突時 needs_attention | 完成（0.8.0） | `worktree.py` `tools/worktree.py` `team.py` | [08](../agent_harness/demos/08_worktree.md) |
+| 8 品牌、六模式、即時狀態列、互動輸入、打包與 TUI | 藍色 G 啟動畫面（`#3b82f6`）、六種權限模式與分類器、即時狀態列、`InputRouter` 選單與 `/menu`、根 uv workspace 與 CI、四層終端 React 渲染器（`--tui`） | 完成（0.8.0） | `banner.py` `classifier.py` `usage.py` `render.py` `input_layer.py` `tui/` `.github/workflows/ci.yml` | [09](../agent_harness/demos/09_interactive_cli.md) |
 
 「完成」的定義（見 CONTEXT.md「功能完成」）：假模型測試全過，**且**使用者已在 Strata 的 Qwen 上跑過該階段的示範。
 目前 01–08 的示範尚未由使用者回報結果，嚴格來說是「測試通過、待實機驗證」。
@@ -409,35 +410,46 @@ CLI 啟動時以 `ProjectContext.load()` 載入一次，透過 `AgentContext.use
 - `-p`、管線輸入、以及沒掛 `steer` 的測試：完全不注入，行為與之前逐字相同。
 - 注入的文字算進上下文，所以 token 估計與壓縮檢查都會把它算進去（注入發生在 `_compact()` 之前）。
 
+### 2.18 即時狀態列、互動輸入層與四層終端 React 渲染器
+
+- **即時狀態列**（`usage.py`、`render.py`、`cli.py`，見 [ADR 0003](adr/0003-live-status-line.md)）：`UsageLedger.snapshot()` 回傳跨 agent 共用帳本快照，`status_line()` 組合進行中任務（`task_status_bits`）、token 累計與上下文條。TTY 互動模式下於 `Usage`、`TurnEnd`、`TaskChanged`、`ToolCall`、`Done` 與主提示前更新；非 TTY 與 `-p` 不輸出 ANSI 清行碼。
+- **互動輸入層**（`input_layer.py`、`commands.py`、`cli.py`）：`InputRouter` 維持單一 stdin 讀取者，提供 `ask_choice()` 與 `ask_text()`。TTY 裝有 `prompt_toolkit` 時啟用 `/` 指令補全與方向鍵選單；未安裝或非 TTY 時自動退回原本 `input()` 行為。新增 `/menu` 指令，`/mode`、`/resume`、`/language`、`/compact` 省略參數時進入互動選單。
+- **四層終端 React 渲染器**（`agent_harness/tui/`，見 [ADR 0002](adr/0002-terminal-react-renderer.md)）：純 Python 實作光柵層（`textwidth.py`、`style.py`、`cell.py`、`diff.py`、`term.py`）、Flexbox 排版層（`layout.py`）、React 調和與 hooks 層（`react.py`）與宿主元件層（`components.py`，含 `Box`、`Text`、`ScrollBox`、`Spinner`、`Dialog`、`Spacer` 與大藍色 G 的 `GigaHeader`）。啟動時傳 `--tui` 或設 `AGENT_TUI=1` 啟用。
+
 ## 3. 測試
 
 ```bash
-cd /d/vscode_project/agent_harness && python -m pytest agent_harness/tests -q      # 152 個測試
+python -m pytest agent_harness/tests -q      # 346 collected: 345 passed, 1 skipped, 0 failed, 0 warnings
 ```
 
 | 檔案 | 範圍 |
 |---|---|
 | `test_core.py` | 迴圈、權限詢問、平行唯讀、背景工作通知、中斷與接續 |
-| `test_commands.py` | `COMMANDS` 與 `HANDLERS` 一致（加指令忘了列進 `/help` 會失敗）、各指令行為、`context_estimate()` |
+| `test_commands.py` | `COMMANDS` 與 `HANDLERS` 一致（26 個指令）、各指令行為、`context_estimate()` |
+| `test_banner.py` | GIGA_Harness 啟動畫面、大藍色 G 主色 `#3b82f6`、全形對齊與 cp950 降級 |
+| `test_render.py` | 共用樣式層、事件渲染與字元降級 |
+| `test_usage.py` | `UsageLedger` 累計與重置 |
+| `test_statusline.py` | `UsageLedger.snapshot()`、`status_line()` 格式、cp950 降級、非 TTY 無 ANSI、`/new` 歸零 |
+| `test_input_layer.py` | `Choice`、`InputRouter.ask_choice`/`ask_text`、權限選單、`/menu` 與互動參數選擇器 |
 | `test_permissions.py` | 規則語法、模式、路徑規則（含 Windows 磁碟機）、唯讀白名單、工作區外讀取、一律允許與存檔 |
-| `test_permission_modes.py` | 六種模式的行為：`dontAsk` 放行仍發 `PermissionDecision`、`auto` 只接管詢問（規則優先）、分類器 allow/deny/ask／失敗退避／逾時／解析失敗、`parse_verdict()`、`context_window()`、`/mode` 列表與別名、`/plan`→`/build` 還原模式 |
-| `test_hooks.py` | 協定解析、matcher、設定載入、shell hook 的 stdin/環境變數/逾時，以及各事件接到迴圈後的效果 |
-| `test_context.py` | 說明檔順序與優先度、`@import`、長度上限、frontmatter、Skill 載入與覆蓋、Memory 讀寫與索引、索引行數上限 |
-| `test_tasks.py` | 依賴圖、循環拒絕、認領衝突、6 程序併發認領、殘留鎖、任務工具事件、TaskCompleted 阻擋、提醒時機、子 agent 的獨立上下文／權限轉送／並行／plan 模式 |
-| `test_browser.py` | 動作與網域的權限、plan 模式、一律允許建議、經由迴圈的完整流程（假 backend）、缺 Playwright 的提示，以及對本機網頁的真實 Chromium 端到端（無瀏覽器時略過） |
-| `test_team.py` | 建立成員的權限（無一律允許、plan 拒絕）、上限與命名、信件注入 lead 下一輪、關機協定、計畫核准切換模式、閒置自動認領、CLI 輸入路由與 lead 收信喚醒、`--continue` 略過成員存檔 |
-| `test_worktree.py` | 非 git 時失敗並標 needs_attention、認領建立 worktree 與分支、`info/exclude`、未 commit 不能完成、合併權限（無一律允許、plan 拒絕）、合併成功後刪 worktree 留分支、衝突時 abort 與 needs_attention、主目錄髒時拒絕、髒 worktree 不刪、成員在 worktree 裡寫檔與 commit、非 git 時成員寫信給 lead、repo 子目錄當工作目錄（需要 git，沒有時略過） |
-| `test_compact.py` | 估計、三層壓縮、超長重試、摘要失敗退路、`/compact`、摘要保留未完成任務、token 預算、重複失敗提醒 |
-| `test_model_and_tools.py` | 對假 OpenAI SSE 伺服器的端到端、`<think>` 切分、工具本體、shell 提示、`/props` 探測 |
-| `test_steering.py` | 中途指示注入在 tool results 之後、下一輪請求之前；多行合成一則；沒掛 `steer` 時完全不注入；輸入層拋錯不影響請求；`drain_steer` 保留 EOF 記號、斜線指令改排到請求結束後、非阻塞 |
-| `test_packaging_windows.py` | 打包設定、Windows shell 偵測、編碼 |
+| `test_permission_modes.py` | 六種模式的行為：`dontAsk` 記錄、`auto` 分類器、`/mode`、`/plan` 還原 |
+| `test_hooks.py` | 協定解析、matcher、設定載入、shell hook 與各事件效果 |
+| `test_context.py` | 說明檔順序與優先度、`@import`、Skill 載入與覆蓋、Memory 讀寫與索引 |
+| `test_tasks.py` | 依賴圖、循環拒絕、認領鎖、6 程序併發、TaskCompleted 阻擋、子 agent |
+| `test_browser.py` | 動作與網域權限、假 backend 流程，以及真實 Chromium 端到端（無瀏覽器時略過） |
+| `test_team.py` | 建立成員權限、信件注入、關機與計畫核准協定、閒置認領、lead 收信喚醒 |
+| `test_worktree.py` | 認領建 worktree、未 commit 阻擋、合併權限、衝突 abort、成員工作與還原主目錄 |
+| `test_compact.py` | 估計、三層壓縮、超長重試、摘要保留未完成任務、token 預算、重複失敗提醒 |
+| `test_model_and_tools.py` | 假 OpenAI SSE 伺服器、`<think>` 切分、工具本體、shell 提示、`/props` 探測 |
+| `test_steering.py` | 中途指示注入槽位、EOF 保留、斜線指令暫存 |
+| `test_packaging_windows.py` | Windows shell 偵測、編碼、設定檔路徑 |
+| `test_packaging_metadata.py` | 根 uv workspace、依賴同步、`.env.example` package-data、無 `.env` 外洩、`giga` 與 `giga-harness` 入口 |
+| `test_tui_raster.py` | `textwidth`、`StylePool`、`CellBuffer`、`diff_buffers`、`Writer` 與按鍵解碼 |
+| `test_tui_layout.py` | Flexbox 方向、grow/shrink/basis、百分比、padding/margin、wrap 與髒子樹快取 |
+| `test_tui_react.py` | `h()`、hooks、keyed 調和、向上標髒與子樹 blit 指紋快取 |
+| `test_tui_components.py` | `Box`、`Text`、`ScrollBox` 裁切與 `_evict`、`Spinner`、`Dialog`、`Spacer`、`GigaHeader` |
 
-尚無自動化測試：`cli.py` 的完整互動流程與 Rich 渲染輸出（`InputRouter` 與收信喚醒有單元測試；整段 CLI 團隊流程曾以假 OpenAI 伺服器手動跑過：建立成員 → 成員寄信 → lead 被喚醒處理）。
-
-目前基線（2026-12-01，工作目錄髒、UI 重寫進行中）：`144 collected → 8 failed, 135 passed, 1 skipped`。
-失敗集中在系統提示拆區塊（`prompt.system_blocks()`／`context.section_texts()`）之後的斷言與 worktree 換回主目錄的時序，
-屬於進行中的改動尚未同步測試，不是已合併功能的迴歸；上一個乾淨基線是 `136 passed, 7 failed`（見 `temp/baseline-pytest.txt`）。
-文件（本檔、ARCHITECTURE.md、README.md）描述的是**已實作的行為**，進行中的改動完成後要回頭核對 §2.15 與測試數。
+目前基線（2026-12-01，commit `227cfb9`）：`345 passed, 1 skipped, 0 failed, 0 warnings`。根目錄 `uv build --package giga --out-dir dist` 與乾淨 Python 3.12 venv wheel smoke test 皆已實測通過。
 
 ## 4. 與設計文件的差異
 
