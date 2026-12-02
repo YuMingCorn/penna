@@ -3,8 +3,8 @@
 仿 Claude Code 的本地 coding agent，跑在 OpenAI 相容的本機模型（Strata 上的 Qwen）之上。
 
 - 核心是 `query()`：一個 async generator，把一次使用者請求跑成一條型別化的事件流（思考、文字、工具呼叫、權限、壓縮等過程事件）。CLI 只是這條事件流的一個消費端。
-- 不使用 LangGraph（取捨見 [ADR 0001](../docs/adr/0001-async-generator-core-without-langgraph.md)）；模型層直接使用 openai SDK 串流，以取得 Qwen 的 `reasoning_content`。
-- 工具名稱與權限規則語法沿用 Claude Code，既有的 `.claude/settings.json` 可以直接套用。
+- 不使用 LangGraph；模型層直接使用 openai SDK 串流，以取得 Qwen 的 `reasoning_content`。
+- 工具名稱與權限規則語法沿用 Claude Code；giga 的設定、Skill 與說明檔都放在 `.agent/`。
 
 | 文件 | 內容 |
 |---|---|
@@ -13,8 +13,7 @@
 | [docs/design.md](../docs/design.md) | 設計與里程碑 |
 | [docs/statechart.md](../docs/statechart.md) | 迴圈、權限、壓縮、任務的狀態圖 |
 | [docs/README.md](../docs/README.md) | 文件索引與維護規則（改了程式要更新哪份文件） |
-| [CONTEXT.md](../CONTEXT.md) | 專案詞彙 |
-| [demos/](demos/) | 每個階段的實機示範步驟與預期結果 |
+| [GLOSSARY.md](../GLOSSARY.md) | 專案詞彙 |
 
 已完成與未完成的範圍見 [status.md §1](../docs/status.md#1-里程碑進度)。
 
@@ -24,7 +23,7 @@
 
 - Python 3.11 以上
 - 一個 OpenAI 相容的 chat completions 端點（支援串流與 function calling），例如 Strata
-- 選用：`rg`（ripgrep，Grep 較快）、Git for Windows（Windows 上 Bash 工具優先使用 Git Bash）、Playwright（Browser 工具）
+- 選用：`rg`（ripgrep，Grep 較快）、Git for Windows（Windows 上 Bash 工具優先使用 Git Bash；`giga skills add <git 網址>` 也需要 git）、Playwright（Browser 工具）
 
 ## 安裝
 
@@ -49,7 +48,7 @@ py -m pip install --user pipx
 py -m pipx ensurepath           # 執行後重開終端機
 cd <dir>\agent_harness
 pipx install .                  # 更新版本：pipx install . --force
-giga --init                     # 建立 %USERPROFILE%\.giga\.env
+giga setup                      # 建立 %USERPROFILE%\.giga\.env（舊名 giga --init 仍可用）
 notepad $HOME\.giga\.env
 ```
 
@@ -70,6 +69,8 @@ notepad $HOME\.giga\.env
 | `OPENAI_API_KEY` | `local` | Strata 以 `--api-key` 啟動時填同一個值 |
 | `AGENT_MODEL` | 空 | 空字串時向 `/models` 查詢第一個模型 |
 | `AGENT_TEMPERATURE` | `0` | |
+| `AGENT_TOP_P` `AGENT_TOP_K` `AGENT_MIN_P` `AGENT_PRESENCE_PENALTY` `AGENT_REPETITION_PENALTY` `AGENT_MAX_TOKENS` `AGENT_SEED` | 空 | 取樣參數；空 = 不送出，用伺服器預設。見下方「取樣參數」 |
+| `AGENT_EXTRA_BODY` | 空 | 原樣附加到請求的 JSON 物件，例如 `{"mirostat": 2}` |
 | `AGENT_CONTEXT_TOKENS` | `256000` | **上下文視窗的唯一事實來源**，必須等於 Strata 的 `--context`。啟動時與伺服器 `/props` 比對 |
 | `AGENT_COMPACT_CLEAR_TOKENS` | `64000` | 壓縮第 1 層門檻（清舊工具輸出），上限為視窗的 50% |
 | `AGENT_COMPACT_SUMMARY_TOKENS` | `100000` | 壓縮第 2 層門檻（摘要），上限為視窗的 80% |
@@ -102,7 +103,7 @@ notepad $HOME\.giga\.env
 
 ### 權限設定檔
 
-依序讀取並合併（後者優先）：`~/.claude/settings.json`、`~/.agent/settings.json`、`<workdir>/.claude/settings.json`、`<workdir>/.agent/settings.json`、`<workdir>/.claude/settings.local.json`、`<workdir>/.agent/settings.local.json`。
+依序讀取並合併（後者優先）：`~/.agent/settings.json`（user）、`<workdir>/.agent/settings.json`（project）、`<workdir>/.agent/settings.local.json`（local）。giga 只讀 `.agent/`，不讀其他工具的設定資料夾。
 
 ```json
 {
@@ -149,7 +150,7 @@ notepad $HOME\.giga\.env
 
 ### Hooks
 
-同樣寫在上述 settings.json，格式與 Claude Code 相容：
+同樣寫在上述 settings.json：
 
 ```json
 {
@@ -161,22 +162,69 @@ notepad $HOME\.giga\.env
 }
 ```
 
-stdin 收到事件的 JSON；exit 2 表示阻擋（stderr 為理由），stdout 可回傳 `{"decision": "block", "reason": ...}`、`{"continue": false}` 或 `hookSpecificOutput`。支援 `UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Notification`、`Stop`、`PreCompact`、`SessionStart`、`SessionEnd`。各事件的觸發點與效果見 [status.md §2.5](../docs/status.md#25-hookshookspy)，完整範例見 [demos/03_hooks.md](demos/03_hooks.md)。
+stdin 收到事件的 JSON；exit 2 表示阻擋（stderr 為理由），stdout 可回傳 `{"decision": "block", "reason": ...}`、`{"continue": false}` 或 `hookSpecificOutput`。hook 類型有 `command`、`prompt`、`agent`、`http`，事件清單見 `runtime/hooks.py` 的 `EVENTS`。各事件的觸發點與效果見 [status.md §2.5](../docs/status.md#25-hookshookspy)。
 程式介面可用 `ctx.hooks.add("PreToolUse", func, matcher="Bash")` 註冊 Python hook。
+
+### 編輯後檢查
+
+想在模型每次寫檔後自動跑 lint 或型別檢查，用 `postEditChecks`，不必自己寫 hook 包裝輸出：
+
+```json
+{
+  "postEditChecks": [
+    {"glob": "*.py", "command": "ruff check {file}", "timeout": 30},
+    {"glob": "*.ts", "command": "npx tsc --noEmit"}
+  ]
+}
+```
+
+`Write` 或 `Edit` 成功後，符合 `glob`（比對相對路徑或檔名）的檢查會並行執行；`{file}` 換成加了引號、以 `./` 開頭的相對路徑。結束碼不是 0 或逾時（預設 60 秒）時，輸出（最多 3000 字）附在工具結果後面給模型看；通過的檢查不輸出任何東西。工作目錄外的檔案不檢查；檔名只能含文字、數字、空白與 `_ . / - @ + , = # ( ) [ ]`，含其他字元（例如 `$`、引號、`;`、`%`）時不放進指令，該檢查會略過並告訴模型原因。和 hooks 一樣，專案的 `.agent/settings.json` 裡的 `postEditChecks` 在你信任資料夾後就會執行，開啟別人的專案前先看過。
+
+### 取樣參數
+
+`temperature` 以外的取樣參數預設都不送出，由伺服器決定。設定分三層，後者優先：
+
+1. 全域：`/config set top_p 0.9`（或 `giga config set …`、`AGENT_TOP_P`）。
+2. 節點：`models.nodes.<名稱>` 裡直接寫同名欄位。
+3. 角色：`models.sampling.<角色>`，角色是 `lead`、`subagent`、`classifier`、`compact`、`teammate`。
+
+```json
+{
+  "models": {
+    "nodes": {"edge": {"base_url": "10.0.0.5:8080", "model": "qwen-small", "temperature": 0, "top_k": 20}},
+    "routing": {"compact": "edge"},
+    "sampling": {"compact": {"max_tokens": 4096}, "lead": {"top_p": 0.95, "presence_penalty": 1.5}}
+  }
+}
+```
+
+`temperature`、`top_p`、`presence_penalty`、`max_tokens`、`seed` 放在請求本體；`top_k`、`min_p`、`repetition_penalty` 與 `extra_body` 的內容放進 `extra_body`（llama.cpp、vLLM 認得）。值不合法時啟動會列出錯誤並略過那一項。在 Windows PowerShell 5.1 用 `giga config set extra_body` 時，傳給程式的引號會被去掉，要寫成 `'{\"mirostat\": 2}'`；在互動模式用 `/config set` 沒有這個問題。
 
 ### 專案說明檔、Skill、記憶
 
 | 類型 | 位置 | 進入系統提示的方式 |
 |---|---|---|
-| 專案說明檔 | `~/.claude/CLAUDE.md`、`~/.agent/AGENTS.md`，以及根目錄到工作目錄每一層的 `CLAUDE.md`、`.claude/CLAUDE.md`、`AGENTS.md`、`agent.md` | 全文（上限 `AGENT_INSTRUCTION_MAX_CHARS`）；衝突時 AGENTS.md / agent.md 與較深的目錄優先；支援 `@路徑` 匯入 |
-| Skill | `~/.claude/skills/`、`~/.agent/skills/`、`<workdir>/.claude/skills/`、`<workdir>/.agent/skills/` 下的 `<名稱>/SKILL.md` | 只有名稱與描述；模型用 `Skill` 工具載入全文。使用者輸入 `/<名稱> [文字]`（互動模式或 `-p`）會直接把全文放進這次的使用者訊息，清除舊工具輸出時不會被清掉；內建指令同名時內建優先。frontmatter 可加 `platforms`（`windows`、`macos`、`linux`、`posix`）與 `requires-tools`（giga 工具名稱），條件不符的 Skill 不列入清單，但仍可用 `/<名稱>` 載入 |
+| 專案說明檔 | `~/.agent/AGENTS.md`，以及根目錄到工作目錄每一層的 `.agent/AGENTS.md`、`AGENTS.md`、`agent.md` | 全文（上限 `AGENT_INSTRUCTION_MAX_CHARS`）；同層以 `agent.md` 優先，較深的目錄優先；支援 `@路徑` 匯入。`/init` 可以請模型掃描專案後寫出 `AGENTS.md` |
+| Skill | settings 的 `skillPaths`、`~/.agent/skills/`、`<workdir>/.agent/skills/` 下的 `<名稱>/SKILL.md`（優先度由低到高） | 只有名稱與描述；模型用 `Skill` 工具載入全文。使用者輸入 `/<名稱> [文字]`（互動模式或 `-p`）會直接把全文放進這次的使用者訊息，清除舊工具輸出時不會被清掉；內建指令同名時內建優先。frontmatter 可加 `platforms`（`windows`、`macos`、`linux`、`posix`）與 `requires-tools`（giga 工具名稱），條件不符的 Skill 不列入清單，但仍可用 `/<名稱>` 載入 |
 | 記憶 | `~/.agent/memory/`（user）、`<workdir>/.agent/memory/`（project），索引 `MEMORY.md` | 索引（上限 `AGENT_MEMORY_INDEX_MAX_LINES` 行）；內文用 `Memory` 工具讀寫 |
 
-細節見 [status.md §2.6](../docs/status.md#26-專案說明檔skill記憶contextpytoolsprojectpy)，示範見 [demos/04_instructions_skills_memory.md](demos/04_instructions_skills_memory.md)。
+說明檔或 `SKILL.md` 在對話中改變（`/init`、手動編輯、安裝 Skill）時，互動模式會在這次請求結束後重新載入，下一輪就生效。細節見 [status.md §2.6](../docs/status.md#26-專案說明檔skill記憶contextpytoolsprojectpy)。
+
+**安裝別人寫的 Skill**：
+
+```bash
+giga skills add mattpocock/skills                 # GitHub 簡寫；裝進 <專案>/.agent/skills/
+giga skills add https://example.com/x.git tdd     # 只裝名為 tdd 的 Skill
+giga skills add D:\shared\skills --scope user     # 本機資料夾；裝進 ~/.agent/skills/
+giga skills add <來源> --force                    # 覆蓋同名 Skill
+giga skills remove tdd [--scope user]
+```
+
+來源裡每個含 `SKILL.md` 的資料夾都會安裝（不複製 `.git`）；frontmatter 缺 `description` 或名稱含路徑字元的會略過並說明原因。互動模式用 `/skills add …`，含空白的路徑要加引號。Skill 是給模型的指示，安裝後先用 `/skills <名稱>` 看過內容。想直接使用其他工具的 Skill 資料夾而不複製，在 settings.json 加 `"skillPaths": ["vendor/skills"]`（相對路徑以工作目錄為準）。
 
 ### 任務與子 agent
 
-模型用 `TaskCreate` / `TaskUpdate` / `TaskList` / `TaskGet` 管理存在 `.agent/tasks/<清單>/` 的任務（有依賴關係與認領鎖，不經權限詢問），用 `Agent` 派出獨立上下文的子 agent 並只拿回最後報告。見 [status.md §2.7–2.8](../docs/status.md#27-任務系統taskspytoolstaskspy)、[demos/05_tasks_subagents.md](demos/05_tasks_subagents.md)。
+模型用 `TaskCreate` / `TaskUpdate` / `TaskList` / `TaskGet` 管理存在 `.agent/tasks/<清單>/` 的任務（有依賴關係與認領鎖，不經權限詢問），用 `Agent` 派出獨立上下文的子 agent 並只拿回最後報告。見 [status.md §2.7–2.8](../docs/status.md#27-任務系統taskspytoolstaskspy)。
 
 ### 瀏覽器（選用）
 
@@ -184,15 +232,15 @@ stdin 收到事件的 JSON；exit 2 表示阻擋（stderr 為理由），stdout 
 pip install playwright && python -m playwright install chromium     # 或 pip install ".[browser]"
 ```
 
-`Browser` 工具可開網頁、讀渲染後的文字與可點元素、輸入、點擊、截圖。讀取與截圖不用確認；開網頁、點擊、輸入依網域詢問，可用 `Browser(domain:example.com)` 規則放行。見 [status.md §2.9](../docs/status.md#29-瀏覽器toolsbrowserpy)、[demos/06_browser.md](demos/06_browser.md)。
+`Browser` 工具可開網頁、讀渲染後的文字與可點元素、輸入、點擊、截圖。讀取與截圖不用確認；開網頁、點擊、輸入依網域詢問，可用 `Browser(domain:example.com)` 規則放行。見 [status.md §2.9](../docs/status.md#29-瀏覽器toolsbrowserpy)。
 
 ### 團隊成員
 
-lead 用 `SpawnTeammate` 建立有固定名字的長駐成員（每個都要你確認，不提供一律允許，同時最多 `AGENT_TEAM_MAX_MEMBERS` 個）。成員和 lead 並行工作，用 `SendMessage` 互相寄信；信在收件者下一輪開始時自動注入上下文，lead 閒置時收到信會自動醒來處理。成員閒置時會從任務清單認領可做的任務。協定訊息：`shutdown_request` / `shutdown_response`（請成員關機）、`plan_approval_request` / `plan_approval_response`（以 `require_plan_approval` 建立的成員要先送計畫、核准後才能改檔）。見 [status.md §2.10](../docs/status.md#210-團隊信箱teampy)、[demos/07_team.md](demos/07_team.md)。
+lead 用 `SpawnTeammate` 建立有固定名字的長駐成員（每個都要你確認，不提供一律允許，同時最多 `AGENT_TEAM_MAX_MEMBERS` 個）。成員和 lead 並行工作，用 `SendMessage` 互相寄信；信在收件者下一輪開始時自動注入上下文，lead 閒置時收到信會自動醒來處理。成員閒置時會從任務清單認領可做的任務。協定訊息：`shutdown_request` / `shutdown_response`（請成員關機）、`plan_approval_request` / `plan_approval_response`（以 `require_plan_approval` 建立的成員要先送計畫、核准後才能改檔）。見 [status.md §2.10](../docs/status.md#210-團隊信箱teampy)。
 
 ### 任務 worktree
 
-`TaskCreate(isolation="worktree")` 的任務在認領時會建立 git worktree（`.agent/worktrees/task-<id>`，分支 `agent/task-<id>`），自動認領的成員就在那裡工作，彼此不會改到同一份檔案。標成完成前必須在 worktree 裡 commit。lead 用 `MergeTaskWorktree` 合併回主目錄，每次都要你確認；有衝突時自動 `git merge --abort`、主目錄不變，任務改成 needs_attention 交給你處理。工作目錄不是 git repo 時直接失敗，不會退回主目錄工作。見 [status.md §2.11](../docs/status.md#211-任務-worktreeworktreepytoolsworktreepy)、[demos/08_worktree.md](demos/08_worktree.md)。
+`TaskCreate(isolation="worktree")` 的任務在認領時會建立 git worktree（`.agent/worktrees/task-<id>`，分支 `agent/task-<id>`），自動認領的成員就在那裡工作，彼此不會改到同一份檔案。標成完成前必須在 worktree 裡 commit。lead 用 `MergeTaskWorktree` 合併回主目錄，每次都要你確認；有衝突時自動 `git merge --abort`、主目錄不變，任務改成 needs_attention 交給你處理。工作目錄不是 git repo 時直接失敗，不會退回主目錄工作。見 [status.md §2.11](../docs/status.md#211-任務-worktreeworktreepytoolsworktreepy)。
 
 ## 使用
 
@@ -206,11 +254,13 @@ giga -p "跑測試" --output-format json  # 結束時在 stdout 印一個 JSON �
 giga config list                       # 不連線模型，列出、讀取或寫入設定（同 /config）
 giga config set max_turns 50 --scope user
 giga skills                            # 列出 Skill 與可用狀態；giga skills <名稱> 看內容
+giga skills add mattpocock/skills      # 安裝 Skill（見上方「安裝別人寫的 Skill」）
+giga setup                             # 建立 ~/.giga/.env 後結束
 ```
 
 | 旗標 | 說明 |
 |---|---|
-| `--init` | 建立 `~/.giga/.env` 後結束 |
+| `setup`（舊名 `--init`） | 建立 `~/.giga/.env` 後結束 |
 | `-p, --print` | 單次執行；結束碼 0 表示正常結束 |
 | `--output-format` | `-p` 的輸出：`text`（預設）、`json`、`stream-json`；非 text 時其他訊息改印到 stderr |
 | `--mode` | 覆寫權限模式 |
@@ -218,7 +268,7 @@ giga skills                            # 列出 Skill 與可用狀態；giga ski
 | `--continue` / `--resume ID` | 接續對話 |
 | `--no-thinking` | 不顯示思考 |
 
-互動模式的指令（`/help` 隨時可看；實作在 `commands.py`，新增指令時同步 `COMMANDS` 清單即可）：
+互動模式的指令（`/help` 隨時可看；實作在 `cli/commands.py`，用 `@command` 裝飾器註冊，不必另外同步清單）：
 
 | 指令 | 說明 |
 |---|---|
@@ -226,11 +276,12 @@ giga skills                            # 列出 Skill 與可用狀態；giga ski
 | `/exit` | 離開（也可 Ctrl-D） |
 | `/plan [需求]` | 切到 `plan` 模式（唯讀）並請模型提出計畫；不傳需求就用目前對話脈絡 |
 | `/build [指示]` | 離開 `plan` 模式，請模型照剛才的計畫實作 |
+| `/init [補充說明]` | 請模型掃描專案並寫出根目錄的 `AGENTS.md`；檔案已存在時先列出要改的地方，等你確認後才寫入 |
 | `/tasks` | 列出任務清單 |
 | `/usage` | token 用量與上下文使用率（別名 `/tokens`、`/cost`）；有子 agent／成員時依 agent 拆分 |
 | `/status` | 模型、服務位址、權限模式、上下文、語言、任務、團隊等狀態 |
 | `/context` | 列出已載入的專案說明檔、Skill、記憶 |
-| `/skills [名稱]` | 列出 Skill 的來源、可用狀態（`platforms`／`requires-tools` 不符時標出原因）與使用次數；給名稱則顯示路徑、條件與內容預覽 |
+| `/skills [名稱\|add\|remove]` | 列出 Skill 的來源、可用狀態（`platforms`／`requires-tools` 不符時標出原因）與使用次數；給名稱則顯示路徑、條件與內容預覽；`add`／`remove` 安裝或移除 |
 | `/config [list\|get\|set\|reset] …` | 檢視或調整設定並寫入 user／project／local 設定檔（別名 `/settings`） |
 | `/session` | 顯示目前對話存檔路徑 |
 | `/sessions` | 列出這個工作目錄的對話存檔 |
@@ -251,7 +302,17 @@ giga skills                            # 列出 Skill 與可用狀態；giga ski
 | `/worktrees` | 列出任務的 worktree |
 | Ctrl-C | 只中斷目前這次請求 |
 
-**邊做邊調整方向（中途指示）**：模型還在跑的時候直接打字，那些字會在下一輪開始時注入成一句使用者訊息（`<user-steering>` 區塊），模型立刻看得到，不用等整段請求跑完。畫面會顯示「· 已注入你的中途指示：…」讓你確認字沒有被吃掉。跑到一半打的斜線指令不會注入模型，而是先排著，這次請求結束（或被 Ctrl-C 中斷）後依序執行。見 [status.md §2.16](../docs/status.md#216-中途指示steeringloopyclipy)、[demos/10_steering.md](demos/10_steering.md)。
+輸入列的按鍵（prompt_toolkit 已是必要相依）：
+
+| 按鍵 | 作用 |
+|---|---|
+| ↑ ↓、Ctrl-R | 歷史紀錄與反向搜尋；歷史存在 `~/.giga/history`，跨對話保留 |
+| `@` 加路徑開頭 | 補完工作目錄下的檔案與資料夾（略過 `.git`、`node_modules` 等） |
+| Esc Enter 或 Ctrl-J | 換行但不送出；貼上多行文字會整段送出 |
+| Shift-Tab | 在 `default` → `acceptEdits` → `plan` 之間切換權限模式 |
+| Tab | 補完斜線指令 |
+
+**邊做邊調整方向（中途指示）**：模型還在跑的時候直接打字，那些字會在下一輪開始時注入成一句使用者訊息（`<user-steering>` 區塊），模型立刻看得到，不用等整段請求跑完。畫面會顯示「· 已注入你的中途指示：…」讓你確認字沒有被吃掉。跑到一半打的斜線指令不會注入模型，而是先排著，這次請求結束（或被 Ctrl-C 中斷）後依序執行。見 [status.md §2.16](../docs/status.md#216-中途指示steeringloopyclipy)。
 
 **Glob／Grep 的搜尋範圍**：不進入 `.git`、`.venv`、`node_modules`、快取資料夾，以及 `.gitignore` 裡不含萬用字元的單層資料夾名稱（`path` 或樣式開頭直接指進去時例外）。Grep 另外略過隱藏檔與二進位檔，並支援 `output_mode`（`content`、`files_with_matches`、`count`）、`context`（前後文行數）與 `head_limit`。
 
@@ -265,8 +326,8 @@ giga skills                            # 列出 Skill 與可用狀態；giga ski
 ```python
 import asyncio
 from agent_harness import AgentContext, PermissionResult, query
-from agent_harness.model import OpenAIModel
-from agent_harness.session import Session
+from agent_harness.model.client import OpenAIModel
+from agent_harness.context.session import Session
 
 async def main():
     ctx = AgentContext(workdir=".", model=OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local"))
@@ -281,54 +342,39 @@ async def main():
 asyncio.run(main())
 ```
 
-`AgentContext` 的主要欄位：`workdir`、`model`（實作 `ModelClient` 協定即可）、`tools`、`permissions`、`jobs`、`agent_name`、`max_turns`、`system_prompt_extra`、`compaction`（`CompactionConfig`）、`hooks`（`HookManager`）、`project`（`ProjectContext`，用 `ctx.use_project(ProjectContext.load(workdir))` 掛上）、`tasks`（`ctx.use_tasks(TaskStore.for_workdir(workdir))`）、`hook_context`。子 agent 用 `ctx.enable_subagents()` 開啟，瀏覽器用 `ctx.use_browser()`，團隊用 `ctx.use_team(Team(ctx, session, can_use_tool))`（`from agent_harness.team import Team`），worktree 用 `ctx.use_worktrees(WorktreeManager(workdir))`（在 `use_tasks` 之後）；結束時 `await ctx.aclose()`。
+`AgentContext` 的主要欄位：`workdir`、`model`（實作 `ModelClient` 協定即可）、`tools`、`permissions`、`jobs`、`agent_name`、`max_turns`、`system_prompt_extra`、`compaction`（`CompactionConfig`）、`hooks`（`HookManager`）、`project`（`ProjectContext`，用 `ctx.use_project(ProjectContext.load(workdir))` 掛上）、`tasks`（`ctx.use_tasks(TaskStore.for_workdir(workdir))`）、`hook_context`。子 agent 用 `ctx.enable_subagents()` 開啟，瀏覽器用 `ctx.use_browser()`，團隊用 `ctx.use_team(Team(ctx, session, can_use_tool))`（`from agent_harness.task.team import Team`），worktree 用 `ctx.use_worktrees(WorktreeManager(workdir))`（在 `use_tasks` 之後）；結束時 `await ctx.aclose()`。
 
 ## 架構
 
-```
-cli.py / render.py / banner.py      顯示層：只消費 Event
-            │
-         loop.py                    編排：模型 ↔ 權限 ↔ 工具 ↔ 壓縮 ↔ 存檔
-   ┌────────┼──────────┬──────────┐
-model.py  tools/   permissions.py  compact.py  hooks.py  subagent.py  team.py
-   │        │          │
-thinking.py base.py  settings.py
-            │
-        events.py  session.py  config.py  prompt.py
-```
+`agent_harness/` 分成八個子套件，依賴方向由 `tests/test_architecture_layers.py` 強制檢查：
 
-依賴方向單向向下；`events.py` 是所有層共用的資料契約。
-
-| 檔案 | 責任 |
+| 子套件 | 責任 |
 |---|---|
-| `loop.py` | `query()`、`AgentContext`、`compact_now()`；每輪流程與結束條件 |
-| `events.py` | 全部事件型別 |
-| `model.py` | `ModelClient` 協定、`OpenAIModel`（串流、`reasoning_content`、`usage`、`/props` 探測、全域並發上限） |
-| `thinking.py` | 跨 chunk 切分 `<think>…</think>` |
-| `prompt.py` | 系統提示、`<env>`、依 shell 的語法提醒 |
-| `permissions.py` | 規則解析與比對、模式、硬拒絕清單、唯讀白名單、一律允許的規則建議 |
-| `settings.py` | settings.json 合併、`settings.local.json` 原子寫入 |
-| `compact.py` | token 估計、三層壓縮、超長錯誤辨識 |
-| `context.py` | 專案說明檔（含 `@import` 與長度上限）、Skill 探索、記憶索引；組成系統提示的專案段落 |
-| `tasks.py` | 任務儲存、檔案鎖、依賴圖與認領 |
-| `subagent.py` | `Agent` 工具：派生子 agent、轉送事件、回傳報告 |
-| `worktree.py` | 任務 worktree 的建立、檢查、合併、刪除（git 指令） |
-| `team.py` | 團隊成員、信箱、協定訊息、閒置自動認領；`SpawnTeammate` / `SendMessage` / `TeamStatus` 工具 |
-| `hooks.py` | Hook 註冊（settings.json shell 指令與 Python 函式）、執行、Claude Code 相容的結果解析 |
-| `session.py` | JSONL 對話存檔、接續、中斷修復 |
-| `config.py` | `.env` 與環境變數 |
-| `tools/` | `base.py` 介面、`bash.py`（含背景工作）、`files.py`、`web.py`、`project.py`（Skill、Memory）、`tasks.py`（任務工具與提醒 hook）、`browser.py`（Playwright）、`worktree.py`（MergeTaskWorktree）、`shell.py`（跨平台 shell） |
+| `runtime/` | `query()` 迴圈與 `AgentContext`、事件型別、工具執行器、生命週期 hook、編輯後檢查（`checks.py`）、token 帳本 |
+| `model/` | OpenAI 相容串流客戶端、取樣參數（`sampling.py`）、多節點 `ModelPool` 與角色分流、`<think>` 分離、重複輸出偵測、`auto` 模式分類器 |
+| `context/` | `.env` 與設定、settings.json、系統提示、專案說明檔／Skill／記憶、Skill 安裝（`skill_install.py`）、三層壓縮、對話存檔 |
+| `permission/` | 六種權限模式、allow/ask/deny 規則、唯讀 Bash 白名單、資料夾信任、git-tree 檢查點 |
+| `task/` | 任務儲存與依賴圖、子 agent、團隊成員與信箱、git worktree |
+| `tools/` | 檔案、Bash、Shell、網頁、瀏覽器、AST 符號、任務、worktree 與 MCP 工具 |
+| `cli/` | `giga` 進入點、斜線指令、輸入層、Rich 渲染器與狀態列 |
+| `tui/` | 啟動畫面用的終端機渲染器 |
+
+規則：前六個子套件不匯入 `cli/` 與 `tui/`；`model/`、`context/`、`permission/` 也不匯入 `task/`。
 
 ## 開發
 
 ```bash
-# 在 agent_harness 的上一層目錄
-python -m pip install -r agent_harness/requirements.txt
-python -m pytest agent_harness/tests -q  # 全部使用假模型與假 SSE 伺服器，不需真的模型
+# 在 agent_harness 的上一層目錄（uv workspace 根目錄）
+uv sync --package giga --extra test
+uv run pytest agent_harness/tests -q    # 全部使用假模型與假 SSE 伺服器，不需真的模型
+uv run pytest agent_harness/tests --cov=agent_harness --cov-branch --cov-report=json:temp/coverage.json --junitxml=temp/junit.xml -q
+uv run python scripts/test_scorecard.py --junit temp/junit.xml --coverage temp/coverage.json
 ```
 
+Windows 繁中系統（cp950）跑測試前先設 `PYTHONUTF8=1`。記分卡門檻：通過率 100%、總時間 90 秒內、行覆蓋率 95%、分支覆蓋率 90%，核心模組各 95%／90%。
+
 - 測試用的腳本化假模型在 `tests/fake.py`：`FakeModel(call("Read", {...}), text("..."))`，每次 `stream()` 吐出下一組事件，並記下收到的請求。
-- 新功能的完成標準：假模型測試全過，並在 `demos/` 加一份可在 Strata 上實機執行的示範（步驟與預期結果）。
+- 新功能的完成標準：假模型測試全過、記分卡全部通過。
 - 打包：在上一層目錄重建 `agent_harness.zip`，排除 `.env`、`.agent/`、`__pycache__/`。
 
 ## 疑難排解
