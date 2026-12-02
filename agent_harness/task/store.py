@@ -36,8 +36,8 @@ class Task:
     owner: str = ""
     blockedBy: list[str] = field(default_factory=list)
     isolation: str = "none"
-    activeForm: str = ""          # 進行中時顯示的現在進行式，例如「正在跑測試」
-    result: str = ""              # 完成時的簡短結果
+    activeForm: str = ""
+    result: str = ""
     createdAt: float = field(default_factory=time.time)
     updatedAt: float = field(default_factory=time.time)
 
@@ -54,14 +54,12 @@ class Task:
 
 @dataclass
 class TaskStore:
-    root: Path                       # .agent/tasks/<list>
-    _cache: dict[str, str] = field(default_factory=dict, repr=False)
+    root: Path
 
     @classmethod
     def for_workdir(cls, workdir: Path, list_name: str = "default") -> "TaskStore":
         return cls(Path(workdir) / ".agent" / "tasks" / list_name)
 
-    # ---- 檔案層 ----------------------------------------------------------
     @contextmanager
     def _locked(self):
         self.root.mkdir(parents=True, exist_ok=True)
@@ -127,7 +125,6 @@ class TaskStore:
         p.write_text(str(n + 1))
         return str(n)
 
-    # ---- 依賴圖 ----------------------------------------------------------
     def _check_graph(self, task_id: str, blocked_by: list[str], tasks: dict[str, Task]) -> None:
         for b in blocked_by:
             if b == task_id:
@@ -136,7 +133,6 @@ class TaskStore:
                 raise TaskError(f"blockedBy 指到不存在的任務 #{b}")
         graph = {t.id: list(t.blockedBy) for t in tasks.values()}
         graph[task_id] = list(blocked_by)
-        # 從 task_id 沿著 blockedBy 走，回到自己就是循環
         stack, seen = list(blocked_by), set()
         while stack:
             cur = stack.pop()
@@ -147,7 +143,6 @@ class TaskStore:
             seen.add(cur)
             stack.extend(graph.get(cur, []))
 
-    # ---- 公開操作 --------------------------------------------------------
     def create(self, subject: str, description: str = "", blocked_by: list[str] | None = None,
                isolation: str = "none", active_form: str = "") -> Task:
         if not subject.strip():

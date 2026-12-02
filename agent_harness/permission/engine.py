@@ -1,6 +1,6 @@
 """權限治理：給每個工具呼叫 allow / ask / deny。
 
-規則格式沿用 Claude Code（寫在 settings.json 的 permissions.allow / ask / deny）：
+規則格式（寫在 settings.json 的 permissions.allow / ask / deny）：
   Bash                     所有 Bash 指令
   Bash(npm run test:*)     前綴比對（:* 結尾）
   Bash(git status)         完整比對；可用 * 萬用字元
@@ -26,9 +26,7 @@ Bash 複合指令（&& ; | ||）會拆段：deny/ask 任一段命中即生效，
 from __future__ import annotations
 
 import asyncio
-import fnmatch
 import re
-import shlex
 import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
@@ -36,13 +34,29 @@ from typing import Callable, Literal, Protocol
 
 from ..tools.base import Tool
 from ..tools.web import url_host
+from .bash_policy import (
+    DENY_PATTERNS,
+    NEVER_ALWAYS,
+    READ_ONLY_COMMANDS,
+    READ_ONLY_GIT,
+    READ_ONLY_GIT_LISTING,
+    READ_ONLY_SUBCOMMANDS,
+    READ_ONLY_WINDOWS,
+    SEGMENT_SPLIT,
+    _bash_spec_matches,
+    _head,
+    _looks_like_path,
+    _segment_read_only,
+    bash_outside_paths,
+    bash_segments,
+    is_read_only_bash,
+    split_words,
+)
 
 Verdict = Literal["allow", "ask", "deny"]
-NO_ALWAYS_KINDS = {"team", "git_merge"}   # 這些工具每次都要確認，不提供一律允許
+NO_ALWAYS_KINDS = {"team", "git_merge"}
 MODES = ("default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto")
-# 舊名稱／別名 → 正式模式名
 MODE_ALIASES = {"bypass": "bypassPermissions"}
-# 顯示用的模式表（/mode 沒給參數、/help、啟動畫面都用它）
 MODE_LABELS: dict[str, str] = {
     "default": "標準互動模式。使用者逐一批准每個操作。",
     "acceptEdits": "檔案編輯自動批准；其他所有變更操作需提示。",
@@ -51,59 +65,13 @@ MODE_LABELS: dict[str, str] = {
     "dontAsk": "全部允許，但仍記錄。不提示使用者。",
     "auto": "對話分類器（LLM）決定允許/拒絕。",
 }
-# 模式說明（給 /mode 的表格與系統提示）
 MODE_ORDER = ("bypassPermissions", "dontAsk", "auto", "acceptEdits", "default", "plan")
+RULE_RX = re.compile(r"^\s*([A-Za-z_][\w.-]*)\s*(?:\((.*)\))?\s*$", re.S)
 
 
 def mode_table() -> str:
     """六種模式一行一行的說明，順序固定。"""
     return "\n".join(f"{m:<18} {MODE_LABELS[m]}" for m in MODE_ORDER)
-
-
-DENY_PATTERNS = [
-    r"\bsudo\b", r"\brm\s+-[a-z]*r[a-z]*f?\s+/(\s|$)", r"\brm\s+-[a-z]*f[a-z]*r\s+/(\s|$)",
-    r"\bmkfs(\.\w+)?\b", r"\bdd\s+if=", r">\s*/dev/sd", r"\bshutdown\b", r"\breboot\b",
-    r":\(\)\s*\{\s*:\|:&\s*\};:",
-]
-READ_ONLY_COMMANDS = {
-    "ls", "pwd", "cat", "head", "tail", "wc", "echo", "which", "whoami", "date",
-    "file", "stat", "tree", "du", "df", "env", "printenv", "uname", "rg", "grep", "find",
-    # 只讀內容／比對（不會寫檔）
-    "less", "more", "sort", "uniq", "cut", "diff", "cmp", "nl", "basename", "dirname", "realpath",
-    "readlink", "md5sum", "sha1sum", "sha256sum", "egrep", "fgrep", "ps", "hostname", "id", "type",
-    # 切換目錄：本身不改任何東西；目的地是否在工作區內另外檢查
-    "cd", "pushd", "popd",
-}
-# Windows（PowerShell / cmd）的唯讀指令，比對時不分大小寫
-READ_ONLY_WINDOWS = {
-    "dir", "type", "where", "get-childitem", "gci", "get-content", "gc", "get-location", "gl",
-    "select-string", "sls", "get-item", "gi", "test-path", "resolve-path", "get-command", "gcm",
-    "get-date", "write-output", "measure-object", "findstr",
-    "set-location", "sl", "chdir", "more", "sort", "get-filehash", "get-process", "gps",
-    "get-service", "get-itemproperty", "gp", "get-psdrive", "get-host", "get-alias",
-    "select-object", "sort-object", "format-table", "ft", "format-list", "fl", "out-string",
-}
-# git 子指令：唯讀；branch / remote / tag / stash / config 只有在「列出」的寫法時才算唯讀
-READ_ONLY_GIT = {"status", "diff", "log", "show", "rev-parse", "blame", "ls-files", "ls-tree",
-                 "rev-list", "describe", "shortlog", "cat-file", "grep", "show-ref"}
-READ_ONLY_GIT_LISTING = {
-    "branch": {"-a", "-r", "-v", "-vv", "--list", "--all", "--remotes", "--show-current", "--merged", "--no-merged"},
-    "remote": {"-v", "--verbose", "show", "get-url"},
-    "tag": {"-l", "--list", "-n"},
-    "stash": {"list", "show"},
-}
-# 套件管理器的查詢子指令
-READ_ONLY_SUBCOMMANDS = {
-    "pip": {"list", "show", "freeze"}, "pip3": {"list", "show", "freeze"},
-    "npm": {"ls", "list", "view", "outdated"}, "pnpm": {"ls", "list", "outdated"},
-    "yarn": {"list", "info"}, "cargo": {"tree", "metadata"}, "go": {"version", "env", "list"},
-    "uv": {"--version"}, "conda": {"list", "info"},
-}
-# 這些指令不提供「一律允許」（每次都要問）
-NEVER_ALWAYS = {"rm", "rmdir", "del", "erase", "rd", "remove-item", "ri", "shred", "unlink",
-                "format", "diskpart", "mkfs", "dd", "chmod", "chown", "icacls", "takeown"}
-SEGMENT_SPLIT = re.compile(r"\|\||&&|[;|\n]")
-RULE_RX = re.compile(r"^\s*([A-Za-z_][\w.-]*)\s*(?:\((.*)\))?\s*$", re.S)
 
 
 def normalize_mode(mode: str) -> str:
@@ -134,110 +102,8 @@ def parse_rule(text: str) -> Rule:
 class Decision:
     verdict: Verdict
     reason: str = ""
-    source: str = ""   # rule | hard_deny | mode | default | tool | classifier | hook
-    record: bool = False   # 允許但仍要發出 PermissionDecision（dontAsk 模式：不詢問，但要記錄）
-
-
-def bash_segments(cmd: str) -> list[str]:
-    return [s.strip() for s in SEGMENT_SPLIT.split(cmd) if s.strip()]
-
-
-def split_words(segment: str) -> list[str]:
-    """拆出指令的字詞。用 posix=False 保留 Windows 路徑的反斜線，再去掉外層引號。"""
-    words = shlex.split(segment, posix=False)
-    return [w[1:-1] if len(w) >= 2 and w[0] == w[-1] and w[0] in "\"'" else w for w in words]
-
-
-def _head(words: list[str]) -> str:
-    return words[0].lower().removesuffix(".exe") if words else ""
-
-
-def _segment_read_only(words: list[str]) -> bool:
-    head = _head(words)
-    if not head or "/" in words[0] or "\\" in words[0]:
-        return False                     # ./script、C:\x\tool.exe 這類路徑執行檔一律不算
-    if len(words) == 2 and words[1] == "--version":
-        return True                      # python --version、node --version …
-    if head == "sort":
-        return not any(w.lower() in ("-o", "/o") or w.startswith("--output") for w in words)
-    if head in READ_ONLY_WINDOWS:
-        return True
-    if head == "git":
-        if len(words) < 2:
-            return False
-        sub, rest = words[1], words[2:]
-        if sub in READ_ONLY_GIT:
-            return "--output" not in " ".join(rest)
-        if sub in READ_ONLY_GIT_LISTING:
-            ok = READ_ONLY_GIT_LISTING[sub]
-            return all(w in ok for w in rest) and (sub != "stash" or bool(rest))
-        return False
-    if head in READ_ONLY_SUBCOMMANDS:
-        return len(words) >= 2 and words[1] in READ_ONLY_SUBCOMMANDS[head]
-    if head == "find":
-        return not any(w in ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls") for w in words)
-    return head in READ_ONLY_COMMANDS
-
-
-def is_read_only_bash(cmd: str) -> bool:
-    """整串指令是否只讀（不管讀哪裡；讀工作區外由 bash_outside_paths 另外判斷）。"""
-    # 轉向寫檔、命令替換、背景執行、PowerShell/bash 的 {...} 區塊都不算唯讀
-    if re.search(r"(?<![0-9&])>|\$\(|`|&\s*$|\{", cmd):
-        return False
-    segments = bash_segments(cmd)
-    if not segments:
-        return False
-    for seg in segments:
-        try:
-            words = split_words(seg)
-        except ValueError:
-            return False
-        if not _segment_read_only(words):
-            return False
-    return True
-
-
-def _looks_like_path(word: str) -> bool:
-    return ("/" in word or "\\" in word or word.startswith((".", "~"))
-            or bool(re.match(r"^[A-Za-z]:", word)))
-
-
-def bash_outside_paths(cmd: str, workdir: Path) -> list[str]:
-    """找出指令裡指到工作區之外的路徑參數（含 cd 的目的地）。含 $ / % 變數的路徑無法判斷，也算在外。"""
-    workdir = Path(workdir).resolve()
-    outside: list[str] = []
-    base = workdir
-    for seg in bash_segments(cmd):
-        try:
-            words = split_words(seg)
-        except ValueError:
-            return [seg]
-        head = _head(words)
-        for w in words[1:]:
-            if w.startswith("-"):
-                if "=" not in w:
-                    continue
-                w = w.split("=", 1)[1]
-            if "$" in w or re.search(r"%\w+%", w):
-                outside.append(w)
-                continue
-            if not _looks_like_path(w) and head not in ("cd", "pushd", "set-location", "sl", "chdir"):
-                continue
-            target = (base / Path(w).expanduser()).resolve()
-            if not target.is_relative_to(workdir):
-                outside.append(w)
-            elif head in ("cd", "pushd", "set-location", "sl", "chdir"):
-                base = target
-        if head in ("cd", "pushd", "set-location", "sl", "chdir") and len(words) == 1:
-            outside.append("~")          # 沒有參數的 cd 會回家目錄
-    return outside
-
-
-def _bash_spec_matches(spec: str, segment: str) -> bool:
-    if spec.endswith(":*"):
-        prefix = spec[:-2].rstrip()
-        return segment == prefix or segment.startswith(prefix + " ")
-    return fnmatch.fnmatchcase(segment, spec)
+    source: str = ""
+    record: bool = False
 
 
 def _glob_to_regex(pattern: str) -> re.Pattern:
@@ -291,7 +157,6 @@ def path_spec_matches(spec: str, path: PurePath, workdir: Path) -> bool:
         except ValueError:
             return False
     rx = _glob_to_regex(pat)
-    # 目錄樣式（例如 src/**）也要能命中目錄本身
     return bool(rx.match(rel) or rx.match(rel + "/"))
 
 
@@ -311,25 +176,20 @@ class PermissionEngine:
     ask: list[Rule] = field(default_factory=list)
     deny: list[Rule] = field(default_factory=list)
     session_allow: list[Rule] = field(default_factory=list)
-    # 設了就把「一律允許」的 Bash / WebFetch 規則寫進這個檔（通常是 <工作目錄>/.agent/settings.local.json）
     local_settings: Path | None = None
-    # auto 模式用：由 cli 注入的分類器（見 classifier.py）
     classifier: "Classifier | None" = None
-    # 分類器連續失敗幾次就暫停（改回逐一詢問），避免模型掛掉時完全沒有防線；0 = 不因失敗暫停
     classifier_fail_limit: int = 2
-    # 暫停多久之後再給分類器一次機會（秒）。模型慢或暫時掛掉時不會整個 session 都退回詢問
     classifier_retry_after: float = 60.0
-    pre_plan_mode: str | None = None   # /plan 之前的模式，/build 用它還原（不會一律掉回 default）
+    pre_plan_mode: str | None = None
     _classifier_failures: int = field(default=0, repr=False)
-    _classifier_paused_until: float = field(default=0.0, repr=False)   # time.monotonic() 時間點
-    _clock: "Callable[[], float]" = field(default=time.monotonic, repr=False)   # 測試可換成假時鐘
+    _classifier_paused_until: float = field(default=0.0, repr=False)
+    _clock: "Callable[[], float]" = field(default=time.monotonic, repr=False)
 
     @classmethod
     def from_strings(cls, workdir: Path, mode: str = "default", allow=(), ask=(), deny=()) -> "PermissionEngine":
         return cls(Path(workdir).resolve(), normalize_mode(mode),
                    [parse_rule(r) for r in allow], [parse_rule(r) for r in ask], [parse_rule(r) for r in deny])
 
-    # ---- 規則比對 ------------------------------------------------------
     def _rule_applies(self, rule: Rule, tool: Tool) -> bool:
         if rule.tool == tool.name:
             return True
@@ -387,7 +247,6 @@ class PermissionEngine:
             return is_read_only_bash(str(args.get("command", "")))
         return tool.is_read_only(args)
 
-    # ---- 判定 ----------------------------------------------------------
     def _rule_check(self, tool: Tool, args: dict) -> Decision | None:
         """規則層與模式層：回傳最終判定，或 None 表示要看各類工具預設。
         deny 規則、硬拒絕清單、工具自帶放行、plan 模式永遠優先於後續的模式。"""
@@ -424,13 +283,8 @@ class PermissionEngine:
     async def check_async(self, tool: Tool, args: dict, context: list[dict] | None = None) -> Decision:
         """Agent 迴圈用的判定：auto 模式在這裡呼叫分類器（需要 await）。
         context 是目前的對話（role/content），只給分類器看，規則層不看。"""
-        d = self._rule_check(tool, args)
-        if d is not None:
-            return d
-        if self.mode == "dontAsk":
-            return self._dont_ask(tool, args)
-        d = self._default(tool, args)
-        if d.verdict == "ask" and self.mode == "auto":
+        d = self.check(tool, args)
+        if d.verdict == "ask" and self.mode == "auto" and d.source != "rule":
             return await self._classify(tool, args, context or [])
         return d
 
@@ -446,7 +300,7 @@ class PermissionEngine:
     async def _classify(self, tool: Tool, args: dict, context: list[dict]) -> Decision:
         """auto 模式：把本來要詢問的呼叫交給對話分類器。
         沒有分類器、正在暫停（連續失敗後）、或分類器出錯 → 維持詢問；
-        暫停滿 classifier_retry_after 秒後會再試一次，模型慢或暫時掛掉不會让整个 session 都退回詢問。"""
+        暫停滿 classifier_retry_after 秒後會再試一次，模型慢或暫時掛掉不會讓整個 session 都退回詢問。"""
         if self.classifier is None:
             return Decision("ask", "auto 模式：未設定分類器，改回詢問", "classifier")
         if self._classifier_paused_until and self._clock() < self._classifier_paused_until:
@@ -469,7 +323,6 @@ class PermissionEngine:
         self._classifier_paused_until = 0.0
         if verdict not in ("allow", "deny", "ask"):
             return Decision("ask", f"auto 模式：分類器回傳不明（{verdict!r}），改回詢問", "classifier")
-        # 分類器的判定也要留痕（誰准的、為什麼），/usage 與記錄才看得出是模式放行的
         return Decision(verdict, reason, "classifier", record=True)
 
     def _default(self, tool: Tool, args: dict) -> Decision:
@@ -518,12 +371,12 @@ class PermissionEngine:
                 if _head(words) in NEVER_ALWAYS or any(re.search(p, seg) for p in DENY_PATTERNS):
                     return []
                 if _segment_read_only(words) and not bash_outside_paths(seg, self.workdir):
-                    continue        # 這段本來就會自動放行
+                    continue
                 if any(self._match_call(r, tool, args, seg) for r in self.allow + self.session_allow):
                     continue
                 prefix = words[0]
                 if len(words) > 1 and re.fullmatch(r"[A-Za-z][\w:.-]*", words[1]) and not _looks_like_path(words[1]):
-                    prefix += " " + words[1]   # 例如 git commit、npm run
+                    prefix += " " + words[1]
                 rule = Rule(tool.name, f"{prefix}:*")
                 if rule not in rules:
                     rules.append(rule)
@@ -533,7 +386,7 @@ class PermissionEngine:
         if tool.kind == "edit":
             return [Rule("Edit")]
         if tool.kind in NO_ALWAYS_KINDS:
-            return []          # 建立成員、合併 worktree：每次都要使用者確認，不提供一律允許
+            return []
         return [Rule(tool.name)]
 
     def persists(self, tool: Tool) -> bool:
@@ -546,7 +399,6 @@ class PermissionEngine:
         if not rules and tool.kind in NO_ALWAYS_KINDS:
             return []
         if not rules:
-            # 不提供一律允許的指令：只記住這一條完整指令，且只在本次對話
             rules = [Rule(tool.name, str(args.get("command", ""))) if tool.kind == "bash" else Rule(tool.name)]
             self.session_allow.extend(rules)
             return rules
@@ -555,3 +407,34 @@ class PermissionEngine:
             from ..context.settings import add_local_allow
             add_local_allow(self.local_settings, [str(r) for r in rules])
         return rules
+
+
+__all__ = [
+    "Classifier",
+    "DENY_PATTERNS",
+    "Decision",
+    "MODES",
+    "MODE_ALIASES",
+    "MODE_LABELS",
+    "MODE_ORDER",
+    "NEVER_ALWAYS",
+    "NO_ALWAYS_KINDS",
+    "PermissionEngine",
+    "READ_ONLY_COMMANDS",
+    "READ_ONLY_GIT",
+    "READ_ONLY_GIT_LISTING",
+    "READ_ONLY_SUBCOMMANDS",
+    "READ_ONLY_WINDOWS",
+    "RULE_RX",
+    "Rule",
+    "SEGMENT_SPLIT",
+    "Verdict",
+    "bash_outside_paths",
+    "bash_segments",
+    "is_read_only_bash",
+    "mode_table",
+    "normalize_mode",
+    "parse_rule",
+    "path_spec_matches",
+    "split_words",
+]

@@ -1,6 +1,6 @@
-"""最小的 MCP stdio client（JSON-RPC 2.0，純 Python、asyncio）。
+"""最小的 MCP stdio / Streamable HTTP client（JSON-RPC 2.0，純 Python、asyncio）。
 
-傳輸：子行程的 stdin/stdout，每則訊息一行 JSON（換行分隔）。
+傳輸：stdio 子行程（每則訊息一行 JSON）或 Streamable HTTP POST（JSON / SSE 回應）。
 流程：initialize → notifications/initialized → tools/list → tools/call … → close()。
 mcp_tools_from_client() 把伺服器的每個工具包成延遲載入（defer=True）的 Tool，
 名稱為 mcp__<server>__<tool>，需經 ToolSearch 啟用後才送給模型。
@@ -26,37 +26,32 @@ class MCPError(RuntimeError):
     pass
 
 
-class MCPClient:
-    def __init__(self, name: str, command: str, args: tuple[str, ...] | list[str] = (),
-                 env: dict[str, str] | None = None, timeout: float = 30.0,
-                 cwd: str | Path | None = None):
+class _MCPBaseClient:
+    def __init__(self, name: str, timeout: float = 30.0):
         self.name = name
-        self.command = command
-        self.args = list(args)
-        self.env = env
         self.timeout = timeout
-        self.cwd = str(cwd) if cwd is not None else None
         self.server_info: dict = {}
         self.capabilities: dict = {}
-        self._proc: asyncio.subprocess.Process | None = None
         self._next_id = 0
         self._lock = asyncio.Lock()
 
-    @property
-    def running(self) -> bool:
-        return self._proc is not None and self._proc.returncode is None
-
     async def start(self) -> None:
-        if self._proc is not None:
-            return
-        # 必須沿用目前環境：Windows 上缺 SYSTEMROOT 等變數時子行程（例如 Python）無法啟動
-        env = {**os.environ, **(self.env or {})}
-        self._proc = await asyncio.create_subprocess_exec(
-            self.command, *self.args,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,  # 不讀 stderr 時用 PIPE 會塞滿而卡死
-            cwd=self.cwd,
-            env=env, limit=_STREAM_LIMIT)
+        raise NotImplementedError
+
+    async def notify(self, method: str, params: dict | None = None) -> None:
+        raise NotImplementedError
+
+    async def request(self, method: str, params: dict | None = None) -> dict:
+        raise NotImplementedError
+
+    async def close(self) -> None:
+        raise NotImplementedError
+
+    def _unpack_response(self, msg: dict) -> dict:
+        if "error" in msg:
+            err = msg["error"] or {}
+            raise MCPError(f"MCP {self.name!r} error {err.get('code')}: {err.get('message')}")
+        return msg.get("result") or {}
 
     async def initialize(self) -> dict:
         await self.start()
@@ -80,6 +75,41 @@ class MCPClient:
     async def call_tool(self, name: str, arguments: dict | None = None) -> dict:
         return await self.request("tools/call", {"name": name, "arguments": arguments or {}})
 
+    async def __aenter__(self):
+        await self.initialize()
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        await self.close()
+
+
+class MCPClient(_MCPBaseClient):
+    def __init__(self, name: str, command: str, args: tuple[str, ...] | list[str] = (),
+                 env: dict[str, str] | None = None, timeout: float = 30.0,
+                 cwd: str | Path | None = None):
+        super().__init__(name, timeout=timeout)
+        self.command = command
+        self.args = list(args)
+        self.env = env
+        self.cwd = str(cwd) if cwd is not None else None
+        self._proc: asyncio.subprocess.Process | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None
+
+    async def start(self) -> None:
+        if self._proc is not None:
+            return
+        # 必須沿用目前環境：Windows 上缺 SYSTEMROOT 等變數時子行程（例如 Python）無法啟動
+        env = {**os.environ, **(self.env or {})}
+        self._proc = await asyncio.create_subprocess_exec(
+            self.command, *self.args,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,  # 不讀 stderr 時用 PIPE 會塞滿而卡死
+            cwd=self.cwd,
+            env=env, limit=_STREAM_LIMIT)
+
     async def _send(self, msg: dict) -> None:
         if not self.running or self._proc.stdin is None:
             raise MCPError(f"MCP server {self.name!r} is not running")
@@ -93,7 +123,7 @@ class MCPClient:
         await self._send(msg)
 
     async def request(self, method: str, params: dict | None = None) -> dict:
-        async with self._lock:  # 一次一個請求：回應依序讀取
+        async with self._lock:
             self._next_id += 1
             rid = self._next_id
             msg: dict[str, Any] = {"jsonrpc": "2.0", "id": rid, "method": method}
@@ -117,13 +147,10 @@ class MCPClient:
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError:
-                continue  # 伺服器誤印到 stdout 的雜訊
+                continue
             if not isinstance(msg, dict) or msg.get("id") != rid or "method" in msg:
-                continue  # 通知、伺服器發起的請求或其他 id：略過
-            if "error" in msg:
-                err = msg["error"] or {}
-                raise MCPError(f"MCP {self.name!r} error {err.get('code')}: {err.get('message')}")
-            return msg.get("result") or {}
+                continue
+            return self._unpack_response(msg)
 
     async def close(self) -> None:
         proc, self._proc = self._proc, None
@@ -136,13 +163,6 @@ class MCPClient:
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
-
-    async def __aenter__(self) -> "MCPClient":
-        await self.initialize()
-        return self
-
-    async def __aexit__(self, *exc) -> None:
-        await self.close()
 
 
 def _result_to_output(result: dict) -> ToolOutput:
@@ -157,7 +177,7 @@ def _result_to_output(result: dict) -> ToolOutput:
     return ToolOutput(truncate("\n".join(parts)), is_error=bool(result.get("isError")))
 
 
-async def mcp_tools_from_client(client: MCPClient) -> list[Tool]:
+async def mcp_tools_from_client(client: _MCPBaseClient) -> list[Tool]:
     """列出 client 的工具並包成延遲載入的 Tool。client 需已 initialize。"""
     out = []
     for spec in await client.list_tools():
@@ -177,19 +197,14 @@ async def mcp_tools_from_client(client: MCPClient) -> list[Tool]:
     return out
 
 
-class MCPHttpClient:
+class MCPHttpClient(_MCPBaseClient):
     """MCP Streamable HTTP client（JSON-RPC 2.0 over HTTP POST，支援 JSON 與 SSE 回應）。"""
 
     def __init__(self, name: str, url: str, headers: dict[str, str] | None = None, timeout: float = 30.0):
-        self.name = name
+        super().__init__(name, timeout=timeout)
         self.url = url.strip()
         self.headers = dict(headers or {})
-        self.timeout = timeout
-        self.server_info: dict = {}
-        self.capabilities: dict = {}
         self.session_id: str | None = None
-        self._next_id = 0
-        self._lock = asyncio.Lock()
         self._client = None
 
     @property
@@ -201,28 +216,6 @@ class MCPHttpClient:
             return
         import httpx
         self._client = httpx.AsyncClient(timeout=self.timeout)
-
-    async def initialize(self) -> dict:
-        await self.start()
-        result = await self.request("initialize", {
-            "protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": CLIENT_INFO})
-        self.server_info = result.get("serverInfo") or {}
-        self.capabilities = result.get("capabilities") or {}
-        await self.notify("notifications/initialized")
-        return result
-
-    async def list_tools(self) -> list[dict]:
-        tools: list[dict] = []
-        cursor = None
-        while True:
-            result = await self.request("tools/list", {"cursor": cursor} if cursor else {})
-            tools.extend(result.get("tools") or [])
-            cursor = result.get("nextCursor")
-            if not cursor:
-                return tools
-
-    async def call_tool(self, name: str, arguments: dict | None = None) -> dict:
-        return await self.request("tools/call", {"name": name, "arguments": arguments or {}})
 
     def _req_headers(self) -> dict[str, str]:
         h = {
@@ -251,10 +244,7 @@ class MCPHttpClient:
                     continue
                 if not isinstance(msg, dict) or msg.get("id") != rid or "method" in msg:
                     continue
-                if "error" in msg:
-                    err = msg["error"] or {}
-                    raise MCPError(f"MCP {self.name!r} error {err.get('code')}: {err.get('message')}")
-                return msg.get("result") or {}
+                return self._unpack_response(msg)
             raise MCPError(f"MCP {self.name!r}: no matching response in SSE stream")
         try:
             msg = json.loads(text)
@@ -262,25 +252,24 @@ class MCPHttpClient:
             raise MCPError(f"MCP {self.name!r}: invalid JSON response: {e}") from None
         if not isinstance(msg, dict) or "method" in msg or (msg.get("id") is not None and msg.get("id") != rid):
             raise MCPError(f"MCP {self.name!r}: unexpected JSON-RPC response for id {rid}")
-        if "error" in msg:
-            err = msg["error"] or {}
-            raise MCPError(f"MCP {self.name!r} error {err.get('code')}: {err.get('message')}")
-        return msg.get("result") or {}
+        return self._unpack_response(msg)
 
     async def notify(self, method: str, params: dict | None = None) -> None:
         if self._client is None:
             raise MCPError(f"MCP HTTP server {self.name!r} is not started")
+        import httpx
         msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             msg["params"] = params
         try:
             await self._client.post(self.url, json=msg, headers=self._req_headers())
-        except Exception:  # noqa: BLE001
+        except httpx.HTTPError:
             pass
 
     async def request(self, method: str, params: dict | None = None) -> dict:
         if self._client is None:
             raise MCPError(f"MCP HTTP server {self.name!r} is not started")
+        import httpx
         async with self._lock:
             self._next_id += 1
             rid = self._next_id
@@ -294,7 +283,7 @@ class MCPHttpClient:
                 )
             except asyncio.TimeoutError:
                 raise MCPError(f"MCP {self.name!r}: {method} timed out after {self.timeout}s") from None
-            except Exception as e:  # noqa: BLE001
+            except httpx.HTTPError as e:
                 raise MCPError(f"MCP {self.name!r}: HTTP request failed: {e}") from None
             if r.status_code >= 400:
                 raise MCPError(f"MCP {self.name!r}: HTTP {r.status_code}")

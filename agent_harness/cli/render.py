@@ -22,10 +22,7 @@ from ..runtime import events as ev
 
 RESULT_PREVIEW_LINES = 4
 ARG_PREVIEW_CHARS = 80
-ACCENT = "#3b82f6"          # GIGA_Harness 主色（大藍色 G，banner.py 匯入它）
-
-
-# ---- 共用樣式層 ----------------------------------------------------------
+ACCENT = "#3b82f6"
 
 # 印不出方塊／符號字元的終端機（例如舊版 cmd 的 cp950）改用 ASCII 對應字。
 _GLYPH_FALLBACK = {
@@ -35,21 +32,24 @@ _GLYPH_FALLBACK = {
 }
 
 
-def _enc(console: Console) -> str:
-    return getattr(console, "encoding", None) or "utf-8"
+def _enc(target: str | Console | None) -> str:
+    if isinstance(target, str):
+        return target or "utf-8"
+    return getattr(target, "encoding", None) or "utf-8"
 
 
-_CAN_PRINT: dict[tuple[int, str], bool] = {}
+_CAN_PRINT: dict[tuple[str, str], bool] = {}
 
 
-def can_print(console: Console, ch: str) -> bool:
+def can_print(target: str | Console | None, ch: str) -> bool:
     """這台終端機印不印得出這個字元（結果快取，safe() 會逐字問）。
     快取鍵用編碼名而不是 Console 的 id：id 會被回收後重用，跨 Console 生命週期會拿到錯的值。"""
-    key = (_enc(console), ch)
+    enc = _enc(target)
+    key = (enc, ch)
     v = _CAN_PRINT.get(key)
     if v is None:
         try:
-            ch.encode(_enc(console))
+            ch.encode(enc)
             v = True
         except (UnicodeEncodeError, LookupError):
             v = False
@@ -57,13 +57,13 @@ def can_print(console: Console, ch: str) -> bool:
     return v
 
 
-def safe(console: Console, text: str) -> str:
+def safe(target: str | Console | None, text: str) -> str:
     """把印不出來的字元換成 ASCII 對應字（逐字檢查，中文在 Big5 下仍然保留）。"""
-    if can_print(console, text):
+    if can_print(target, text):
         return text
     out = []
     for ch in text:
-        if can_print(console, ch):
+        if can_print(target, ch):
             out.append(ch)
         else:
             out.append(_GLYPH_FALLBACK.get(ch, "?"))
@@ -220,14 +220,16 @@ def fmt_args(args: dict) -> str:
 class Renderer:
     def __init__(self, console: Console | None = None, show_thinking: bool = True, *,
                  window: int = 0, context_fn=None,
-                 status_fn: Callable[[], Text | None] | None = None):
+                 status_fn: Callable[[], Text | None] | None = None,
+                 on_event: Callable[[ev.Event], None] | None = None):
         """window / context_fn 只用來在結束摘要裡顯示上下文佔比（給 /usage 同一套算法）。"""
         self.console = console or Console(highlight=False)
         self.show_thinking = show_thinking
         self.window = window
         self.context_fn = context_fn
         self.status_fn = status_fn
-        self._kind: str | None = None   # 目前正在串流的種類：thinking / text
+        self.on_event = on_event
+        self._kind: str | None = None
         self._mid_line = False
         self._on_status_line = False
         self._thinking_chars = 0
@@ -276,7 +278,7 @@ class Renderer:
         if self.context_fn:
             try:
                 cur = self.context_fn() or 0
-            except Exception:  # noqa: BLE001  估算失敗不該讓結束摘要消失
+            except (RuntimeError, ValueError, TypeError, OSError):
                 cur = 0
         if cur and self.window:
             line.append(f" · 上下文 {fmt_k(cur)}/{fmt_k(self.window)} ")
@@ -318,6 +320,8 @@ class Renderer:
         return "" if agent == "lead" else f"[{agent}] "
 
     def handle(self, e: ev.Event) -> None:
+        if self.on_event is not None:
+            self.on_event(e)
         # 任何 agent（含子 agent 與團隊成員）的 Usage 都先更新狀態列，不因非 lead 被濾掉
         if isinstance(e, ev.Usage):
             if self.console.is_terminal:
@@ -356,7 +360,7 @@ class Renderer:
             self.end_stream()
             lines = e.content.strip().splitlines() or ["(no output)"]
             style = "red" if e.is_error else "dim"
-            mark = self._g("✗ ") if e.is_error else ""
+            mark = safe(self.console, "✗ ") if e.is_error else ""
             for i, ln in enumerate(lines[:RESULT_PREVIEW_LINES]):
                 pre = f"  {self._g('⎿')} " if i == 0 else "    "
                 self.console.print(Text(pre + mark + ln, style=style), soft_wrap=True)
@@ -378,7 +382,6 @@ class Renderer:
             self._line(f"· 上下文已壓縮：{fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)} tokens"
                        + (f"（{e.detail}）" if e.detail else ""), "dim")
         elif isinstance(e, ev.HookRan):
-            # 只顯示有意義的 hook 結果：阻擋、錯誤、或加了上下文
             who = f"{e.event} hook {e.name if len(e.name) <= 40 else e.name[:39] + '…'}"
             if e.blocked:
                 self._line(f"· {who} 阻擋：{e.reason}", "yellow")
@@ -408,7 +411,7 @@ class Renderer:
             preview = e.preview.replace("\n", " ")[:80]
             self._line(f"✉ {e.sender} → {e.recipient} {label}{preview}", "blue")
         elif isinstance(e, ev.MailReceived):
-            pass            # 寄出時已經顯示過（MailDelivered），收件時不重複
+            pass
         elif isinstance(e, ev.TeammateStopped):
             self._line(f"· 團隊成員 {e.name} 已停止" + (f"：{e.reason}" if e.reason else ""), "blue dim")
         elif isinstance(e, ev.WorktreeCreated):
@@ -422,7 +425,6 @@ class Renderer:
         elif isinstance(e, ev.Notice):
             self._line(f"· {e.text}", "dim")
         elif isinstance(e, ev.TurnEnd):
-            # 每輪的 token 摘要（伺服器沒回報時只有耗時）
             bits = []
             if e.prompt_tokens or e.completion_tokens:
                 bits.append(f"{fmt_k(e.prompt_tokens)} in / {fmt_k(e.completion_tokens)} out")

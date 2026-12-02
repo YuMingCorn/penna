@@ -38,7 +38,6 @@ GIGA_ASCII_LOGO = (
 )
 
 _BORDERS: dict[str, tuple[str, str, str, str, str, str]] = {
-    # (tl, h, tr, v, bl, br)
     "single": ("┌", "─", "┐", "│", "└", "┘"),
     "rounded": ("╭", "─", "╮", "│", "╰", "╯"),
 }
@@ -363,7 +362,6 @@ class _ScrollBoxComponent(HostComponent):
         for idx, child in enumerate(fiber.children):
             ln = child.layout_node
             if ln is not None:
-                # Measure natural height of each child at inner_w
                 ch_h = resolve_dimension(ln.style.height, inner_h)
                 if ch_h is None:
                     if ln.measure_fn is not None and not ln.children:
@@ -372,7 +370,6 @@ class _ScrollBoxComponent(HostComponent):
                         ch_h = max(1, ln.rect.height)
                 ln.mark_dirty()
                 compute_layout(ln, inner_w, ch_h)
-                # Shift child and its descendants to virtual_y
                 dy = virtual_y - ln.rect.y
                 _shift_layout_tree(ln, -ln.rect.x, dy)
                 virtual_y += ln.rect.height + (gap if idx < len(fiber.children) - 1 else 0)
@@ -380,7 +377,6 @@ class _ScrollBoxComponent(HostComponent):
         viewport_top = scroll_offset
         viewport_bottom = scroll_offset + inner_h
 
-        # Evict offscreen child buffers to bound memory
         self._evict(fiber, viewport_top, viewport_bottom)
 
         if inner_w > 0 and inner_h > 0:

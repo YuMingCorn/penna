@@ -20,8 +20,6 @@ class Event:
         return {"type": self.type, **asdict(self)}
 
 
-# ---- 模型輸出 ----------------------------------------------------------
-
 @dataclass(kw_only=True)
 class ThinkingDelta(Event):
     """模型的思考內容（reasoning_content 或 <think> 區塊）。"""
@@ -64,8 +62,6 @@ class Usage(Event):
     type: ClassVar[str] = "usage"
 
 
-# ---- 工具與權限 --------------------------------------------------------
-
 @dataclass(kw_only=True)
 class ToolCall(Event):
     """一個參數已完整解析的工具呼叫。"""
@@ -82,8 +78,8 @@ class PermissionRequest(Event):
     tool: str
     args: dict
     reason: str
-    suggestion: list[str] = field(default_factory=list)  # 選「一律允許」會新增的規則；空 = 不提供
-    persist: bool = False      # 一律允許是否寫進 .agent/settings.local.json
+    suggestion: list[str] = field(default_factory=list)
+    persist: bool = False
     type: ClassVar[str] = "permission_request"
 
 
@@ -91,9 +87,9 @@ class PermissionRequest(Event):
 class PermissionDecision(Event):
     tool_call_id: str
     tool: str
-    verdict: str          # allow | deny
+    verdict: str
     reason: str = ""
-    source: str = ""      # rule | mode | user | hard_deny | non_interactive
+    source: str = ""
     type: ClassVar[str] = "permission_decision"
 
 
@@ -105,8 +101,6 @@ class ToolResult(Event):
     is_error: bool = False
     type: ClassVar[str] = "tool_result"
 
-
-# ---- 過程事件 ----------------------------------------------------------
 
 @dataclass(kw_only=True)
 class BackgroundJobDone(Event):
@@ -243,8 +237,6 @@ class WorktreeRemoved(Event):
     type: ClassVar[str] = "worktree_removed"
 
 
-# ---- 回合 --------------------------------------------------------------
-
 @dataclass(kw_only=True)
 class TurnStart(Event):
     turn: int
@@ -254,8 +246,7 @@ class TurnStart(Event):
 @dataclass(kw_only=True)
 class TurnEnd(Event):
     turn: int
-    stop_reason: str      # tool_use | end_turn
-    # 這一輪的 token 增量與耗時（伺服器沒回報時為 0，渲染會省略）
+    stop_reason: str
     prompt_tokens: int = 0
     completion_tokens: int = 0
     tool_calls: int = 0
@@ -276,5 +267,5 @@ class Done(Event):
     stop_reason: str
     turns: int
     usage: dict = field(default_factory=dict)
-    duration_s: float = 0.0     # 整次請求的耗時（給結束摘要）
+    duration_s: float = 0.0
     type: ClassVar[str] = "done"

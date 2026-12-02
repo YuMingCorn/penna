@@ -38,7 +38,6 @@ ACTION_TIMEOUT_MS = 10_000
 INSTALL_HINT = ("Browser 工具需要 Playwright：pip install playwright && python -m playwright install chromium"
                 "（或設定 GIGA_BROWSER_PATH 指向已安裝的 Chromium / Chrome）")
 
-# 在頁面裡執行：列出可互動元素與建議的 selector
 _ELEMENTS_JS = """
 (limit) => {
   const out = [];
@@ -69,8 +68,8 @@ class BrowserBackend(Protocol):
     """真正操控瀏覽器的那一層；測試用假的實作替換。"""
     url: str
 
-    async def navigate(self, url: str) -> str: ...            # 回傳頁面標題
-    async def read(self, selector: str | None) -> tuple[str, str, list[str]]: ...  # (標題, 文字, 元素)
+    async def navigate(self, url: str) -> str: ...
+    async def read(self, selector: str | None) -> tuple[str, str, list[str]]: ...
     async def click(self, selector: str) -> None: ...
     async def type(self, selector: str, text: str, submit: bool) -> None: ...
     async def screenshot(self, path: Path) -> None: ...
@@ -118,13 +117,22 @@ class PlaywrightBackend:
         self.url = page.url
         return await page.title(), text, elements
 
+    @staticmethod
+    async def _wait_load(page) -> None:
+        try:
+            from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+            timeout_errors: tuple[type[BaseException], ...] = (PlaywrightTimeoutError, TimeoutError)
+        except ImportError:
+            timeout_errors = (TimeoutError,)
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=5_000)
+        except timeout_errors:
+            pass
+
     async def click(self, selector: str) -> None:
         page = await self._ensure()
         await page.locator(selector).first.click()
-        try:
-            await page.wait_for_load_state("domcontentloaded", timeout=5_000)
-        except Exception:  # noqa: BLE001
-            pass
+        await self._wait_load(page)
         self.url = page.url
 
     async def type(self, selector: str, text: str, submit: bool) -> None:
@@ -133,10 +141,7 @@ class PlaywrightBackend:
         await loc.fill(text)
         if submit:
             await loc.press("Enter")
-            try:
-                await page.wait_for_load_state("domcontentloaded", timeout=5_000)
-            except Exception:  # noqa: BLE001
-                pass
+            await self._wait_load(page)
         self.url = page.url
 
     async def screenshot(self, path: Path) -> None:
@@ -220,7 +225,7 @@ def browser_tool(session: BrowserSession) -> Tool:
             return ToolOutput("Error: action must be navigate, read, click, type, screenshot or close", True)
         except RuntimeError as e:
             return ToolOutput(f"Error: {e}", True)
-        except Exception as e:  # noqa: BLE001  逾時、找不到元素等
+        except Exception as e:  # noqa: BLE001
             msg = str(e).splitlines()[0] if str(e) else type(e).__name__
             return ToolOutput(f"Error: {action} failed: {msg}", True)
 
@@ -236,5 +241,5 @@ def browser_tool(session: BrowserSession) -> Tool:
             ["action"]),
         run, kind="browser", read_only=False,
         read_only_fn=lambda a: a.get("action") in READ_ONLY_ACTIONS,
-        target_host=session.target_host)             # 權限引擎用來判斷網域規則
+        target_host=session.target_host)
     return tool

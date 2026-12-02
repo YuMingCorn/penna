@@ -38,7 +38,6 @@ from .term import KeyEvent, Writer, parse_keys
 from .textwidth import char_width, slice_to_width, text_width
 
 __all__ = [
-    # Layer 1: Rasterizer
     "char_width",
     "text_width",
     "slice_to_width",
@@ -55,12 +54,10 @@ __all__ = [
     "Writer",
     "KeyEvent",
     "parse_keys",
-    # Layer 2: Flexbox Layout
     "Rect",
     "LayoutStyle",
     "LayoutNode",
     "compute_layout",
-    # Layer 3: React Reconciler
     "Element",
     "h",
     "HostComponent",
@@ -74,7 +71,6 @@ __all__ = [
     "useEffect",
     "Renderer",
     "App",
-    # Layer 4: Host Components
     "Box",
     "Text",
     "ScrollBox",

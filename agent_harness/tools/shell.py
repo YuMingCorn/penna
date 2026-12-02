@@ -27,7 +27,7 @@ GIT_BASH_CANDIDATES = [
 
 @dataclass(frozen=True)
 class Shell:
-    kind: str          # sh | bash | powershell | cmd
+    kind: str
     exe: str
 
     @property

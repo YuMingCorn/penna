@@ -107,10 +107,9 @@ def scan_workspace_risks(workdir: Path | str) -> WorkspaceRiskSummary:
         if p.is_file():
             summary.instruction_files.append(p)
 
-    for rel in (".agent/skills",):
-        d = root / rel
-        if d.is_dir():
-            summary.skill_count += sum(1 for p in d.glob("*/SKILL.md") if p.is_file())
+    skills_dir = root / ".agent/skills"
+    if skills_dir.is_dir():
+        summary.skill_count += sum(1 for p in skills_dir.glob("*/SKILL.md") if p.is_file())
 
     return summary
 
@@ -137,9 +136,6 @@ class TrustStore:
 
     def is_trusted(self, workdir: Path | str) -> bool:
         return normalize_dir(workdir) in self._trusted
-
-    def list_trusted(self) -> list[str]:
-        return list(self._trusted)
 
     def _save(self) -> bool:
         try:

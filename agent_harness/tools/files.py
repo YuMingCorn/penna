@@ -1,9 +1,8 @@
-"""Read / Write / Edit / Glob / Grep，移植自 agent_core/tools.py，改成 async。"""
+"""Read, Write, Edit, Glob, and Grep file tools."""
 
 from __future__ import annotations
 
 import ast
-import asyncio
 import bisect
 import difflib
 import fnmatch
@@ -14,16 +13,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .base import Tool, ToolContext, obj, resolve_path, truncate
+from .base import Tool, ToolContext, _async, _rel, obj, resolve_path, truncate
 
 MAX_MATCHES = 200
-
-
-def _rel(workdir: Path, p: Path) -> str:
-    try:
-        return p.relative_to(workdir).as_posix()
-    except ValueError:
-        return p.as_posix()
 
 
 def _read(args: dict, ctx: ToolContext) -> str:
@@ -31,7 +23,7 @@ def _read(args: dict, ctx: ToolContext) -> str:
     offset, limit = int(args.get("offset") or 1), int(args.get("limit") or 2000)
     try:
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-    except Exception as e:  # noqa: BLE001
+    except OSError as e:
         return f"Error: {e}"
     _remember_mtime(ctx, p)
     if not lines:
@@ -80,7 +72,7 @@ def _write(args: dict, ctx: ToolContext) -> str:
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
-    except Exception as e:  # noqa: BLE001
+    except OSError as e:
         return f"Error: {e}"
     _remember_mtime(ctx, p)
     diag = _syntax_diagnostic(p, content)
@@ -97,8 +89,6 @@ def _remember_mtime(ctx: ToolContext, p: Path) -> None:
     except OSError:
         pass
 
-
-# ---- Edit：本地模型常見的空白差異容錯 ----
 
 DIFF_MAX_LINES = 40
 
@@ -121,9 +111,9 @@ class _FileLines:
     """把檔案切成行，記下每行在原文中的位置，供正規化比對映射回原文。"""
 
     def __init__(self, text: str):
-        self.starts: list[int] = []    # 行在原文的起點
-        self.contents: list[str] = []  # 行內容（不含行尾）
-        self.ends: list[int] = []      # 行在原文的終點（含行尾）
+        self.starts: list[int] = []
+        self.contents: list[str] = []
+        self.ends: list[int] = []
         segs = text.split("\n")
         pos = 0
         for k, seg in enumerate(segs):
@@ -283,7 +273,7 @@ def _edit(args: dict, ctx: ToolContext) -> str:
     try:
         # 以位元組讀寫，保留原檔的行尾格式（不讓 Python 做換行轉換）
         text = p.read_bytes().decode("utf-8")
-    except Exception as e:  # noqa: BLE001
+    except (OSError, UnicodeDecodeError) as e:
         return f"Error: {e}"
     seen = getattr(ctx, "read_mtimes", None) or {}
     key = p.resolve()
@@ -301,7 +291,6 @@ def _edit(args: dict, ctx: ToolContext) -> str:
     new_e = _to_eol(new, eol)
     note = ""
 
-    # Pass 1：精確比對
     count = text.count(old)
     if count:
         if count > 1 and not replace_all:
@@ -311,7 +300,6 @@ def _edit(args: dict, ctx: ToolContext) -> str:
         n_rep = count if replace_all else 1
     else:
         fl = _FileLines(text)
-        # Pass 2：行尾與尾端空白正規化
         spans2 = _find_normalized(fl, old)
         if spans2:
             if len(spans2) > 1 and not replace_all:
@@ -322,7 +310,6 @@ def _edit(args: dict, ctx: ToolContext) -> str:
             n_rep = len(use)
             note = "matched after normalizing line endings / trailing whitespace"
         else:
-            # Pass 3：一致縮排位移的整行區塊
             spans3 = _find_indent_shifted(fl, old)
             if not spans3:
                 return f"Error: old_string not found in {path_s}"
@@ -335,7 +322,7 @@ def _edit(args: dict, ctx: ToolContext) -> str:
             note = "matched after adjusting indentation; new_string was re-indented to match"
     try:
         p.write_bytes(result.encode("utf-8"))
-    except Exception as e:  # noqa: BLE001
+    except OSError as e:
         return f"Error: {e}"
     _remember_mtime(ctx, p)
     out = f"Edited {path_s} ({n_rep} replacement(s))"
@@ -354,7 +341,7 @@ def _glob(args: dict, ctx: ToolContext) -> str:
     base = resolve_path(ctx.workdir, args.get("path") or ".")
     try:
         matches = [m for m in base.glob(args["pattern"]) if m.is_file()]
-    except Exception as e:  # noqa: BLE001
+    except (OSError, ValueError) as e:
         return f"Error: {e}"
     matches.sort(key=lambda m: m.stat().st_mtime, reverse=True)
     shown = [_rel(ctx.workdir, m) for m in matches[:MAX_MATCHES]]
@@ -418,12 +405,6 @@ def _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only):
                     break
                 out.append(f"{_rel(workdir, f)}:{n}:{line}")
     return out
-
-
-def _async(fn):
-    async def run(args: dict, ctx: ToolContext) -> str:
-        return await asyncio.to_thread(fn, args, ctx)
-    return run
 
 
 def file_tools() -> list[Tool]:

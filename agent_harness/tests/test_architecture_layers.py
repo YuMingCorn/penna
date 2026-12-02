@@ -48,18 +48,37 @@ def test_all_eight_concept_subpackages_exist():
 def test_domain_layers_never_import_cli_or_tui():
     violations: list[str] = []
     for sp in NO_UI_SUBPKGS:
-        for f in sorted((PKG / sp).glob("*.py")):
+        for f in sorted((PKG / sp).rglob("*.py")):
             bad = _imported_subpackages(f) & {"cli", "tui"}
             if bad:
-                violations.append(f"{sp}/{f.name} imports {sorted(bad)}")
+                violations.append(f"{sp}/{f.relative_to(PKG / sp)} imports {sorted(bad)}")
     assert not violations, "Layer violations:\n" + "\n".join(violations)
 
 
 def test_lower_layers_never_import_task_or_ui():
     violations: list[str] = []
     for sp in LOWER_SUBPKGS:
-        for f in sorted((PKG / sp).glob("*.py")):
+        for f in sorted((PKG / sp).rglob("*.py")):
             bad = _imported_subpackages(f) & {"task", "cli", "tui"}
             if bad:
-                violations.append(f"{sp}/{f.name} imports {sorted(bad)}")
+                violations.append(f"{sp}/{f.relative_to(PKG / sp)} imports {sorted(bad)}")
     assert not violations, "Layer violations:\n" + "\n".join(violations)
+
+
+def test_no_disallowed_lint_or_type_suppressions_in_runtime_code():
+    """Forbid E731, F401, and type: ignore suppressions in runtime code; fix types or code instead."""
+    import io
+    import tokenize
+
+    forbidden = ("noqa: e731", "noqa: f401", "type: ignore")
+    offenders: list[str] = []
+    for py in sorted(PKG.rglob("*.py")):
+        if "tests" in py.relative_to(PKG).parts:
+            continue
+        src = py.read_text(encoding="utf-8")
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type == tokenize.COMMENT:
+                low = tok.string.lower()
+                if any(pat in low for pat in forbidden):
+                    offenders.append(f"{py.relative_to(PKG)}:{tok.start[0]} {tok.string}")
+    assert not offenders, "Disallowed suppressions found:\n" + "\n".join(offenders)

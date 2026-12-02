@@ -67,13 +67,12 @@ class TestStyleAndPool:
 
 
 class TestCellBuffer:
-    def test_six_flat_array_planes(self) -> None:
+    def test_flat_array_planes(self) -> None:
         pool = StylePool()
         buf = CellBuffer(10, 4, style_pool=pool)
-        for plane in (buf.ch, buf.style, buf.flags, buf.fg, buf.bg, buf.attr):
+        for plane in (buf.ch, buf.style, buf.flags):
             assert isinstance(plane, array)
             assert len(plane) == 40
-        assert len(buf.dirty_rows) == 4
 
     def test_wide_trail_and_overwrite_safety(self) -> None:
         buf = CellBuffer(6, 2)

@@ -92,9 +92,10 @@ def test_no_claude_path_or_env_references_in_runtime_code():
     pattern = re.compile(r"\.claude|CLAUDE_PROJECT_DIR|CLAUDE\.md")
     pkg_root = Path(__file__).resolve().parents[1]
     offenders: list[str] = []
-    for sub in (pkg_root, pkg_root / "tools", pkg_root / "tui"):
-        for py in sorted(sub.glob("*.py")):
-            text = py.read_text(encoding="utf-8")
-            if pattern.search(text):
-                offenders.append(str(py.relative_to(pkg_root)))
+    for py in sorted(pkg_root.rglob("*.py")):
+        if "tests" in py.relative_to(pkg_root).parts:
+            continue
+        text = py.read_text(encoding="utf-8")
+        if pattern.search(text):
+            offenders.append(str(py.relative_to(pkg_root)))
     assert offenders == [], f"發現殘留 .claude/CLAUDE 參照：{offenders}"

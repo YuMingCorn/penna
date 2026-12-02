@@ -35,13 +35,12 @@ class Settings:
     deny: list[str] = field(default_factory=list)
     default_mode: str | None = None
     model: ModelSettings = field(default_factory=ModelSettings)
-    nodes: dict[str, dict] = field(default_factory=dict)          # models.nodes：多節點清單（使用者層 + 專案層合併）
-    routing: dict[str, str] = field(default_factory=dict)         # models.routing：role -> node
-    fallback_order: list[str] = field(default_factory=list)       # models.fallback_order
-    mcp_servers: dict[str, dict] = field(default_factory=dict)    # mcpServers（settings.json 與 .agent/mcp.json 合併）
+    nodes: dict[str, dict] = field(default_factory=dict)
+    routing: dict[str, str] = field(default_factory=dict)
+    fallback_order: list[str] = field(default_factory=list)
+    mcp_servers: dict[str, dict] = field(default_factory=dict)
     sources: list[Path] = field(default_factory=list)
-    raw: list[dict] = field(default_factory=list)
-    hooks: list[tuple[str, dict]] = field(default_factory=list)  # [(來源路徑, "hooks" 物件)]，依讀取順序
+    hooks: list[tuple[str, dict]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 
@@ -70,7 +69,6 @@ def load_settings(workdir: Path, home: Path | None = None) -> Settings:
             s.errors.append(f"{path}: {e}")
             continue
         s.sources.append(path)
-        s.raw.append(data)
         perms = data.get("permissions") or {}
         for key in ("allow", "ask", "deny"):
             getattr(s, key).extend(str(r) for r in perms.get(key) or [])
@@ -78,7 +76,6 @@ def load_settings(workdir: Path, home: Path | None = None) -> Settings:
             s.default_mode = str(perms["defaultMode"])
         if data.get("hooks"):
             s.hooks.append((str(path), data["hooks"]))
-        # 模型 / 端點設定：支援嵌套 "model": {...} 與頂層簡寫（ip / base_url / api_key）
         model_block = data.get("model") if isinstance(data.get("model"), dict) else {}
         for src in (data, model_block):
             ep = _endpoint_from_dict(src)

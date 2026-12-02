@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -34,11 +35,7 @@ class Choice:
 
 
 def _has_prompt_toolkit() -> bool:
-    try:
-        import prompt_toolkit  # noqa: F401
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+    return importlib.util.find_spec("prompt_toolkit") is not None
 
 
 def _match_choice(raw: str, choices: list[Choice], *, default: str | None, allow_free_text: bool) -> str | None:
@@ -106,7 +103,7 @@ class InputRouter:
             return False
         try:
             return bool(isatty())
-        except Exception:  # noqa: BLE001
+        except (OSError, ValueError):
             return False
 
     @property
@@ -160,12 +157,12 @@ class InputRouter:
         while True:
             try:
                 line: str | None = input()
-            except BaseException:  # noqa: BLE001  EOFError / KeyboardInterrupt
+            except (EOFError, KeyboardInterrupt):
                 line = None
             try:
                 self._loop.call_soon_threadsafe(self._deliver, line)
             except RuntimeError:
-                return  # 事件迴圈已關閉
+                return
             if line is None:
                 return
 

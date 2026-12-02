@@ -15,7 +15,7 @@ _SPACE_CP = ord(" ")
 
 
 class CellBuffer:
-    """2D character grid backed by 6 flat array.array planes and row dirty tracking."""
+    """2D character grid backed by 3 flat array.array planes."""
 
     __slots__ = (
         "width",
@@ -24,10 +24,6 @@ class CellBuffer:
         "ch",
         "style",
         "flags",
-        "fg",
-        "bg",
-        "attr",
-        "dirty_rows",
     )
 
     def __init__(self, width: int, height: int, style_pool: StylePool | None = None) -> None:
@@ -38,36 +34,18 @@ class CellBuffer:
         self.ch = array("I", [_SPACE_CP]) * size
         self.style = array("H", [0]) * size
         self.flags = array("B", [FLAG_NONE]) * size
-        self.fg = array("I", [0]) * size
-        self.bg = array("I", [0]) * size
-        self.attr = array("B", [0]) * size
-        self.dirty_rows = bytearray(self.height)
-
-    def _packed(self, style_id: int) -> tuple[int, int, int]:
-        if self.style_pool is not None and style_id < len(self.style_pool):
-            return self.style_pool.packed(style_id)
-        return (0, 0, 0)
 
     def clear(self, style_id: int = 0) -> None:
-        """Reset all cells to spaces with style_id and mark all rows dirty."""
+        """Reset all cells to spaces with style_id."""
         size = self.width * self.height
-        fg_val, bg_val, attr_val = self._packed(style_id)
         self.ch = array("I", [_SPACE_CP]) * size
         self.style = array("H", [style_id]) * size
         self.flags = array("B", [FLAG_NONE]) * size
-        self.fg = array("I", [fg_val]) * size
-        self.bg = array("I", [bg_val]) * size
-        self.attr = array("B", [attr_val]) * size
-        for y in range(self.height):
-            self.dirty_rows[y] = 1
 
     def _clear_cell_raw(self, idx: int) -> None:
         self.ch[idx] = _SPACE_CP
         self.style[idx] = 0
         self.flags[idx] = FLAG_NONE
-        self.fg[idx] = 0
-        self.bg[idx] = 0
-        self.attr[idx] = 0
 
     def _break_wide_at(self, x: int, y: int) -> None:
         """Ensure overwriting cell (x, y) never leaves an orphaned WIDE or TRAIL half."""
@@ -89,7 +67,6 @@ class CellBuffer:
         if cw == 0:
             return 0
 
-        fg_val, bg_val, attr_val = self._packed(style_id)
         idx = y * self.width + x
         self._break_wide_at(x, y)
 
@@ -99,35 +76,20 @@ class CellBuffer:
                 self.ch[idx] = _SPACE_CP
                 self.style[idx] = style_id
                 self.flags[idx] = FLAG_NONE
-                self.fg[idx] = fg_val
-                self.bg[idx] = bg_val
-                self.attr[idx] = attr_val
-                self.dirty_rows[y] = 1
                 return 0
             self._break_wide_at(x + 1, y)
             self.ch[idx] = ord(ch[0])
             self.style[idx] = style_id
             self.flags[idx] = FLAG_WIDE
-            self.fg[idx] = fg_val
-            self.bg[idx] = bg_val
-            self.attr[idx] = attr_val
 
             self.ch[idx + 1] = 0
             self.style[idx + 1] = style_id
             self.flags[idx + 1] = FLAG_TRAIL
-            self.fg[idx + 1] = fg_val
-            self.bg[idx + 1] = bg_val
-            self.attr[idx + 1] = attr_val
-            self.dirty_rows[y] = 1
             return 2
 
         self.ch[idx] = ord(ch[0])
         self.style[idx] = style_id
         self.flags[idx] = FLAG_NONE
-        self.fg[idx] = fg_val
-        self.bg[idx] = bg_val
-        self.attr[idx] = attr_val
-        self.dirty_rows[y] = 1
         return 1
 
     def put_text(
@@ -207,7 +169,6 @@ class CellBuffer:
         if copy_w <= 0 or copy_h <= 0:
             return
 
-        # Clip negative source coordinates
         if src_x < 0:
             dst_x -= src_x
             copy_w += src_x
@@ -217,7 +178,6 @@ class CellBuffer:
             copy_h += src_y
             src_y = 0
 
-        # Clip negative destination coordinates
         if dst_x < 0:
             src_x -= dst_x
             copy_w += dst_x
@@ -227,7 +187,6 @@ class CellBuffer:
             copy_h += dst_y
             dst_y = 0
 
-        # Clip against both buffer extents
         copy_w = min(copy_w, src.width - src_x, self.width - dst_x)
         copy_h = min(copy_h, src.height - src_y, self.height - dst_y)
         if copy_w <= 0 or copy_h <= 0:
@@ -251,17 +210,12 @@ class CellBuffer:
             self.ch[d0:d1] = src.ch[s0:s1]
             self.style[d0:d1] = src.style[s0:s1]
             self.flags[d0:d1] = src.flags[s0:s1]
-            self.fg[d0:d1] = src.fg[s0:s1]
-            self.bg[d0:d1] = src.bg[s0:s1]
-            self.attr[d0:d1] = src.attr[s0:s1]
 
             # If the copied slice starts with a TRAIL or ends with a WIDE, clean the split cell
             if self.flags[d0] == FLAG_TRAIL:
                 self._clear_cell_raw(d0)
             if self.flags[d1 - 1] == FLAG_WIDE:
                 self._clear_cell_raw(d1 - 1)
-
-            self.dirty_rows[dy] = 1
 
     def row_views(self, y: int) -> tuple[memoryview, memoryview, memoryview]:
         """Return zero-copy memoryview slices of (ch, style, flags) for row y."""
@@ -304,7 +258,3 @@ class CellBuffer:
         self.ch[:] = other.ch
         self.style[:] = other.style
         self.flags[:] = other.flags
-        self.fg[:] = other.fg
-        self.bg[:] = other.bg
-        self.attr[:] = other.attr
-        self.dirty_rows[:] = other.dirty_rows

@@ -1,8 +1,8 @@
 """上下文壓縮與 token 護欄。
 
-三層（design.md §6；PreCompact 先以 Python 回呼介面預留，等 hooks 階段接上 settings.json）：
+三層：
   1. 估計上下文 ≥ clear_at：把較舊的工具輸出換成一行佔位字（最近 keep_tool_results 筆保留）
-  2. 估計上下文 ≥ summarize_at：先跑 PreCompact 回呼，再請同一個模型摘要整段對話，
+  2. 估計上下文 ≥ summarize_at：先跑 PreCompact hooks，再請模型摘要整段對話，
      之後的對話只帶「摘要 + 目前的請求」
   3. 伺服器回報上下文超長：強制做第 2 層後重試一次
 
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Awaitable, Callable
+from typing import Callable
 
 from ..runtime import events as ev
 
@@ -31,22 +31,19 @@ Include, as short sections:
 6. Next steps to finish the current request.
 Do not call tools. Output only the summary."""
 
-# 伺服器「上下文太長」錯誤訊息裡常見的字樣（OpenAI、vLLM、llama.cpp、Strata 等）
 OVERFLOW_MARKERS = ("context length", "context_length", "maximum context", "context size", "context window",
                     "prompt is too long", "too many tokens", "exceeds the", "n_ctx", "reduce the length",
                     "input is too long")
 
-PreCompactHook = Callable[[str, list[dict]], Awaitable["str | None"]]
-
 
 @dataclass
 class CompactionConfig:
-    clear_at: int = 64_000          # 第 1 層門檻
-    summarize_at: int = 100_000     # 第 2 層門檻
-    keep_tool_results: int = 3      # 第 1 層保留最近幾筆工具輸出
-    keep_recent_turns: int = 2      # 第 2 層摘要後保留最近幾輪完整對話原文（避免遺忘剛改的檔與錯誤）
-    max_query_tokens: int = 0       # 一次請求累計 token（prompt+completion）上限，0 = 不限
-    repeat_failure_limit: int = 3   # 同一個呼叫失敗幾次後提醒模型換方法
+    clear_at: int = 64_000
+    summarize_at: int = 100_000
+    keep_tool_results: int = 3
+    keep_recent_turns: int = 2
+    max_query_tokens: int = 0
+    repeat_failure_limit: int = 3
 
     @classmethod
     def for_window(cls, context_tokens: int, clear_at: int = 64_000, summarize_at: int = 100_000,
@@ -114,11 +111,9 @@ def select_recent_tail(messages: list[dict], keep_turns: int, max_tokens: int = 
     """從對話尾端切出最近 keep_turns 輪完整（不拆散 tool_use / tool_result 配對）的訊息。"""
     if keep_turns <= 0 or not messages:
         return []
-    # 以每個 user 訊息作為一輪起點（確保不會從 tool 或沒有 user 的中間切開）
     starts = [i for i, m in enumerate(messages) if m.get("role") == "user"]
     if len(starts) <= 1:
         return []
-    # 永遠不把整段對話全部原樣保留（至少要留下前面的歷史給摘要）
     cut_candidates = starts[-keep_turns:]
     for start in cut_candidates:
         if start == 0:

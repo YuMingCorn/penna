@@ -11,10 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
-# 上下文視窗的唯一事實來源是 AGENT_CONTEXT_TOKENS；沒設時用這個預設值（與目前 Strata --context 一致）。
 DEFAULT_CONTEXT_TOKENS = 256_000
 FALLBACK_MODEL = "qwen3.8-flash-next"
-# 思考與回覆的語言（系統提示的 <language> 區塊）。留空 = 不加這個區塊，完全保持原有英文提示。
 DEFAULT_LANGUAGE = "繁體中文"
 
 
@@ -103,7 +101,7 @@ def env_bool(name: str, default: bool) -> bool:
 class Config:
     base_url: str
     api_key: str
-    model: str            # 空字串 = 啟動時向 /models 查詢
+    model: str
     temperature: float
     mode: str
     workdir: Path
@@ -125,11 +123,10 @@ class Config:
     team_max_members: int = 3
     worktrees: bool = True
     language: str = DEFAULT_LANGUAGE
-    # auto 模式的對話分類器：模型名稱留空 = 用 AGENT_MODEL 同一個模型
     classifier_model: str = ""
     classifier_timeout: float = 60.0
     classifier_fail_limit: int = 2
-    classifier_retry_after: float = 60.0   # 連續失敗暫停後，過這麼久再試一次
+    classifier_retry_after: float = 60.0
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -157,7 +154,6 @@ class Config:
             team=env_bool("AGENT_TEAM", True),
             team_max_members=env_int("AGENT_TEAM_MAX_MEMBERS", 3),
             worktrees=env_bool("AGENT_WORKTREES", True),
-            # auto 模式的分類器：模型留空 = 用 AGENT_MODEL 同一個模型
             classifier_model=env_str("AGENT_CLASSIFIER_MODEL"),
             classifier_timeout=env_float("AGENT_CLASSIFIER_TIMEOUT", 60.0),
             classifier_fail_limit=env_int("AGENT_CLASSIFIER_FAIL_LIMIT", 2),

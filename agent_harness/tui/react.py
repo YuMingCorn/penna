@@ -116,7 +116,6 @@ class _EffectHook:
     pending: bool = True
 
 
-# Active render context for hooks
 _CURRENT_FIBER: Fiber | None = None
 _HOOK_INDEX: int = 0
 
@@ -349,7 +348,6 @@ def _reconcile_children(parent: Fiber, new_elements: list[Element], renderer: Re
             _reconcile_fiber(child_fiber, renderer)
             next_children.append(child_fiber)
 
-    # Unmount any old fibers that were not reused
     for old in parent.children:
         if id(old) not in used_fibers:
             old.unmount()
@@ -381,7 +379,6 @@ def _reconcile_fiber(fiber: Fiber, renderer: Renderer) -> None:
         child_elements = [el for c in fiber.raw_children if (el := _normalize_element(c)) is not None]
         if fiber.dirty or fiber.subtree_dirty:
             _reconcile_children(fiber, child_elements, renderer)
-            # Rebuild layout_node.children from reconciled child fibers
             assert fiber.layout_node is not None
             new_layout_children = _collect_layout_nodes(fiber.children)
             if fiber.layout_node.children != new_layout_children:
@@ -391,7 +388,6 @@ def _reconcile_fiber(fiber: Fiber, renderer: Renderer) -> None:
         fiber.dirty = False
         return
 
-    # Composite component (class or function)
     if fiber.dirty:
         render_props = dict(fiber.props)
         if fiber.raw_children:
@@ -422,7 +418,6 @@ def _reconcile_fiber(fiber: Fiber, renderer: Renderer) -> None:
         _reconcile_children(fiber, child_elements, renderer)
         fiber.dirty = False
     else:
-        # Not dirty itself, but a descendant is dirty: descend into existing children
         for child in fiber.children:
             if child.dirty or child.subtree_dirty:
                 _reconcile_fiber(child, renderer)
@@ -562,7 +557,6 @@ class Renderer:
 
         _reconcile_fiber(self.root_fiber, self)
 
-        # Find root LayoutNode (either root_fiber itself or first host child)
         layout_nodes = _collect_layout_nodes([self.root_fiber])
         if layout_nodes:
             compute_layout(layout_nodes[0], self.width, self.height)

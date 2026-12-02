@@ -31,7 +31,7 @@ from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, obj
 
 KINDS = ("message", "shutdown_request", "shutdown_response", "plan_approval_request", "plan_approval_response")
 NAME_RX = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
-TEAMMATE_EXCLUDED = {"SpawnTeammate", "MergeTaskWorktree"}   # 只有 lead 能建立成員、合併 worktree
+TEAMMATE_EXCLUDED = {"SpawnTeammate", "MergeTaskWorktree"}
 
 TEAMMATE_PROMPT = """You are "{name}", a member of an agent team led by "lead". Your role: {role}
 - You keep running across several tasks. Messages from other agents arrive automatically in <mail> blocks at the start of a turn.
@@ -102,9 +102,9 @@ class Mailbox:
 class Teammate:
     name: str
     role: str
-    ctx: Any                      # AgentContext
+    ctx: Any
     session: Session
-    state: str = "starting"       # starting | working | idle | stopping | stopped
+    state: str = "starting"
     task: asyncio.Task | None = None
     shutdown_approved: bool = False
     awaiting_plan: bool = False
@@ -121,8 +121,8 @@ class Team:
         self.persist = persist
         self.members: dict[str, Teammate] = {}
         self.mailboxes: dict[str, Mailbox] = {}
-        self.events: asyncio.Queue[ev.Event] = asyncio.Queue()   # 沒給 on_event 時事件放這裡
-        self.on_event = on_event                                  # CLI：直接交給 Renderer 畫
+        self.events: asyncio.Queue[ev.Event] = asyncio.Queue()
+        self.on_event = on_event
         self._req = itertools.count(1)
         self.mailbox("lead")
 
@@ -132,7 +132,6 @@ class Team:
         else:
             self.events.put_nowait(e)
 
-    # ---- 信箱 -----------------------------------------------------------
     def mailbox(self, name: str) -> Mailbox:
         if name not in self.mailboxes:
             path = self.lead.workdir / ".agent" / "mailboxes" / f"{name}.jsonl" if self.persist else None
@@ -175,7 +174,6 @@ class Team:
             return self.mailbox(name).drain()
         return drain
 
-    # ---- 成員 -----------------------------------------------------------
     def spawn(self, name: str, role: str, prompt: str, require_plan_approval: bool = False) -> Teammate:
         from ..runtime.loop import AgentContext
         if not NAME_RX.match(name) or name == "lead":
@@ -185,21 +183,20 @@ class Team:
         if len(self.online()) >= self.max_members:
             raise ValueError(f"同時在線最多 {self.max_members} 個成員；請先讓某個成員關機（shutdown_request）")
         lead = self.lead
-        tools = ToolRegistry().add(*(t for t in lead.tools.tools.values() if t.name not in TEAMMATE_EXCLUDED))
         perms = replace(lead.permissions, mode="plan" if require_plan_approval else lead.permissions.mode)
-        pool = getattr(lead, "model_pool", None)
+        pool = lead.model_pool
         tm_model = pool.for_role("teammate") if pool is not None else lead.model
-        ctx = AgentContext(
-            workdir=lead.workdir, model=tm_model, tools=tools, permissions=perms, jobs=lead.jobs,
-            model_pool=pool,
-            agent_name=name, max_turns=lead.max_turns, compaction=replace(lead.compaction), hooks=lead.hooks,
-            project=lead.project, tasks=lead.tasks, browser=lead.browser,
-            system_prompt_extra=TEAMMATE_PROMPT.format(name=name, role=role,
-                                                       plan_note=PLAN_NOTE if require_plan_approval else ""),
-            language=lead.language, usage=lead.usage)
-        ctx.team = self
-        ctx.inbox = self.inbox_for(name)
-        ctx.worktrees = lead.worktrees
+        ctx = lead.spawn_child(
+            name,
+            model=tm_model,
+            exclude_tools=TEAMMATE_EXCLUDED,
+            permissions=perms,
+            system_prompt_extra=TEAMMATE_PROMPT.format(
+                name=name, role=role, plan_note=PLAN_NOTE if require_plan_approval else ""
+            ),
+            team=self,
+            inbox=self.inbox_for(name),
+        )
         sess = Session(self.lead_session.path.with_name(f"{self.lead_session.id}.{name}.jsonl"),
                        persist=self.lead_session.persist)
         mate = Teammate(name, role, ctx, sess, awaiting_plan=require_plan_approval)
@@ -294,8 +291,6 @@ class Team:
         for m in self.members.values():
             m.state = "stopped"     # 還沒開始跑就被取消的成員不會進 _run 的 finally
 
-
-# ---- 工具 -------------------------------------------------------------------
 
 def team_tools(team: Team) -> list[Tool]:
     async def spawn(args: dict, tctx: ToolContext) -> ToolOutput:

@@ -18,7 +18,7 @@ from rich.text import Text
 from .. import __version__
 from ..runtime import events as ev
 from ..cli.banner import print_welcome
-from ..cli.commands import COMMANDS, App, context_estimate, dispatch, help_text
+from ..cli.commands import COMMANDS, App, context_estimate, dispatch
 from ..context.compact import CompactionConfig
 from ..context.project import ProjectContext
 from ..cli.input_layer import Choice, InputRouter
@@ -80,52 +80,16 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     if args.no_thinking:
         cfg.show_thinking = False
 
-    mode = normalize_mode(args.mode or (settings.default_mode if not args.mode and cfg.mode == "default"
+    mode = normalize_mode(args.mode or (settings.default_mode if cfg.mode == "default"
                                          and settings.default_mode else cfg.mode))
     perms = PermissionEngine.from_strings(cfg.workdir, mode, settings.allow, settings.ask, settings.deny)
     perms.local_settings = local_settings_path(cfg.workdir)
     model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key, model=cfg.model,
                         temperature=cfg.temperature, max_concurrency=cfg.max_concurrent_model_calls)
-    # auto 模式的對話分類器：面向 local 模型時直接共用主模型本身（同一端點、同一模型、同一個 semaphore），
-    # 不只在啟動時 mode==auto 才掛載，讓中途 /mode auto 也能立刻生效。
     from ..model.classifier import PermissionClassifier
-    from ..model.pool import ModelNodeConfig, ModelPool, RoleRouting
+    from ..model.pool import ModelPool
 
-    pool_nodes: dict[str, ModelNodeConfig] = {}
-    for nname, ncfg in settings.nodes.items():
-        raw_url = str(ncfg.get("base_url") or ncfg.get("url") or ncfg.get("ip") or "").strip()
-        if not raw_url:
-            continue
-        pool_nodes[nname] = ModelNodeConfig(
-            name=nname,
-            base_url=normalize_base_url(raw_url),
-            model=str(ncfg.get("model") or ncfg.get("name") or "").strip(),
-            api_key=str(ncfg.get("api_key") or ncfg.get("apiKey") or "local").strip(),
-            backend=str(ncfg.get("backend") or "auto").strip(),
-            tier=str(ncfg.get("tier") or "primary").strip(),
-            context_tokens=int(ncfg.get("context_tokens") or 0),
-            max_concurrency=max(1, int(ncfg.get("max_concurrency") or cfg.max_concurrent_model_calls)),
-            temperature=float(ncfg.get("temperature") or cfg.temperature),
-        )
-    routing = RoleRouting(
-        lead=settings.routing.get("lead") or "default",
-        subagent=settings.routing.get("subagent") or "",
-        classifier=settings.routing.get("classifier") or "",
-        compact=settings.routing.get("compact") or "",
-        teammate=settings.routing.get("teammate") or "",
-    )
-    if "default" not in pool_nodes:
-        pool_nodes["default"] = ModelNodeConfig(
-            name="default", base_url=cfg.base_url, model=cfg.model, api_key=cfg.api_key,
-            max_concurrency=cfg.max_concurrent_model_calls, temperature=cfg.temperature,
-            context_tokens=cfg.context_tokens,
-        )
-    pool = ModelPool(
-        pool_nodes,
-        routing=routing,
-        fallback_order=settings.fallback_order,
-        instances={"default": model},
-    )
+    pool = ModelPool.from_settings(settings, cfg, model)
     lead_model = pool.for_role("lead")
     if cfg.classifier_model and cfg.classifier_model != cfg.model:
         classifier_model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key,
@@ -151,7 +115,6 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
         console.print(Text(f"Skill 讀取問題：{err}", style="yellow"))
     ctx.use_tasks(TaskStore.for_workdir(cfg.workdir, cfg.task_list), cfg.task_reminder_turns)
     if perms.classifier is not None:
-        # 分類器的 token 也算進帳本（/usage 會多一列 classifier）
         perms.classifier.on_usage = lambda p, c: ctx.usage.call("classifier", p, c)
     ctx.enable_subagents(cfg.subagent_max_turns)
     if cfg.worktrees:
@@ -201,12 +164,12 @@ def setup_windows_console() -> None:
         import ctypes
         ctypes.windll.kernel32.SetConsoleOutputCP(65001)
         ctypes.windll.kernel32.SetConsoleCP(65001)
-    except Exception:  # noqa: BLE001
+    except (OSError, AttributeError):
         pass
     for stream in (sys.stdout, sys.stderr, sys.stdin):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:  # noqa: BLE001
+        except (OSError, AttributeError):
             pass
 
 
@@ -408,7 +371,10 @@ async def amain(argv=None) -> int:
     ctx.steer = router.drain_steer
 
     interactive_tty = sys.stdin.isatty()
-    _invalidate_tasks = lambda: None  # noqa: E731
+
+    def _invalidate_tasks() -> None:
+        pass
+
     if interactive_tty:
         task_cache: list | None = None
 
@@ -419,7 +385,7 @@ async def amain(argv=None) -> int:
             if task_cache is None:
                 try:
                     task_cache = app.ctx.tasks.list()
-                except Exception:  # noqa: BLE001
+                except (OSError, ValueError):
                     task_cache = []
             return task_cache
 
@@ -427,16 +393,11 @@ async def amain(argv=None) -> int:
             nonlocal task_cache
             task_cache = None
 
-        _orig_handle = renderer.handle
-
-        def _handle_with_cache(e: ev.Event) -> None:
+        def _on_renderer_event(e: ev.Event) -> None:
             if isinstance(e, ev.TaskChanged):
                 _invalidate_tasks()
-            _orig_handle(e)
 
-        renderer.handle = _handle_with_cache
-        if team is not None:
-            team.on_event = renderer.handle
+        renderer.on_event = _on_renderer_event
 
         def _build_status() -> Text | None:
             tasks = _get_tasks()
@@ -467,12 +428,12 @@ async def amain(argv=None) -> int:
     async def run_command(text: str) -> bool:
         """執行一條斜線指令。回傳 True 表示要結束互動迴圈。"""
         nonlocal session
-        app.session = session          # 指令可能換掉對話（/new、/resume）
+        app.session = session
         res = await dispatch(text, app)
         session = app.session
         if res.exit:
             return True
-        if res.run_prompt:             # 當成一次正常請求跑（走事件流，可 Ctrl-C）
+        if res.run_prompt:
             await run_prompt(res.run_prompt)
         return False
 
@@ -499,16 +460,7 @@ async def amain(argv=None) -> int:
                 if await run_command(line):
                     break
                 continue
-            task = asyncio.create_task(run_once(line, ctx, session, renderer, can_use_tool))
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cur = asyncio.current_task()
-                if cur is not None:
-                    cur.uncancel()  # Ctrl-C 只中斷這次請求，不結束整個 CLI
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-                console.print(Text("· 已中斷", style="dim"))
+            await run_prompt(line)
             # 跑到一半打進來的斜線指令：注入模型沒有意義，等這次請求結束（或被中斷）後依序執行
             quitting = False
             for held in router.take_held():

@@ -1,4 +1,4 @@
-"""WebFetch：抓網址、把 HTML 轉成純文字。互動式瀏覽器在第 5 階段另做。"""
+"""WebFetch：抓網址、把 HTML 轉成純文字。"""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ async def _web_fetch(args: dict, ctx: ToolContext) -> ToolOutput:
         async with httpx.AsyncClient(follow_redirects=True, timeout=30,
                                      headers={"User-Agent": "agent-harness/0.1"}) as client:
             r = await client.get(url)
-    except Exception as e:  # noqa: BLE001
+    except httpx.HTTPError as e:
         return ToolOutput(f"Error: {e}", True)
     ctype = r.headers.get("content-type", "")
     body = html_to_text(r.text) if "html" in ctype else r.text

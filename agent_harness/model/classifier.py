@@ -29,9 +29,9 @@ ASK <short reason>     -- you cannot tell; a human should decide
 Be conservative: when in doubt answer ASK. Never answer ALLOW just because the agent seems to need it."""
 
 VERDICT_RX = re.compile(r"\b(ALLOW|DENY|ASK)\b", re.I)
-MAX_ARG_CHARS = 2000          # 單次呼叫參數的截短上限
-MAX_CONTEXT_MSGS = 8          # 送給分類器的對話訊息數
-MAX_CONTEXT_CHARS = 1200      # 單則訊息的截短上限
+MAX_ARG_CHARS = 2000
+MAX_CONTEXT_MSGS = 8
+MAX_CONTEXT_CHARS = 1200
 
 
 def _clip(text: str, limit: int) -> str:
@@ -80,18 +80,17 @@ class PermissionClassifier:
     """PermissionEngine.classifier 的實作。model 只要有 stream(messages, tools)（ModelClient 協定）。"""
     model: object
     timeout: float = 20.0
-    on_usage: Callable[[int, int], None] | None = None   # 把分類器的 token 記進帳本
+    on_usage: Callable[[int, int], None] | None = None
     _sem: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1), repr=False)
 
     async def classify(self, tool: Tool, args: dict, context: list[dict]) -> tuple[str, str]:
         req = [{"role": "system", "content": SYSTEM}]
-        for m in context:
-            req.append({"role": m["role"], "content": _clip(m.get("content") or "", MAX_CONTEXT_CHARS)})
+        req.extend(context_window(context))
         req.append({"role": "user", "content":
                     f"Tool: {tool.name}\nKind: {tool.kind}\nArguments: {_args_text(args)}\n"
                     "Verdict:"})
         parts: list[str] = []
-        async with self._sem:      # 分類器一次只問一件事，避免並行工具把模型塞爆
+        async with self._sem:
             stream = self.model.stream(req, [])
             try:
                 async def consume() -> None:
@@ -105,7 +104,7 @@ class PermissionClassifier:
                 raise
             finally:
                 try:
-                    await stream.aclose()      # 只讀到一半也要關掉，避免留未結束的串流
+                    await stream.aclose()
                 except Exception:  # noqa: BLE001
                     pass
         return parse_verdict("".join(parts))

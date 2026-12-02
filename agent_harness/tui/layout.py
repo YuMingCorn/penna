@@ -180,6 +180,25 @@ def _any_descendant_dirty(node: LayoutNode) -> bool:
     return False
 
 
+@dataclass(slots=True)
+class _FlexItem:
+    node: LayoutNode
+    base_main: int
+    main: int
+    cross: int
+    explicit_cross: int | None
+    min_main: int
+    max_main: int | None
+    min_cross: int
+    max_cross: int | None
+    m_main_0: int
+    m_main_1: int
+    m_cross_0: int
+    m_cross_1: int
+    grow: float
+    shrink: float
+
+
 def _layout_node(
     node: LayoutNode,
     origin_x: int,
@@ -233,8 +252,7 @@ def _layout_node(
     inner_cross = inner_h if is_row else inner_w
     gap = max(0, st.gap)
 
-    # Measure each child's hypothetical main & cross sizes (Pass 1 per child)
-    items: list[dict[str, object]] = []
+    items: list[_FlexItem] = []
     for child in node.children:
         cst = child.style
         mt, mr, mb, ml = normalize_edges(cst.margin)
@@ -273,32 +291,31 @@ def _layout_node(
             base_cross = _clamp(intr_cross, min_cross, max_cross)
 
         items.append(
-            {
-                "node": child,
-                "base_main": base_main,
-                "main": base_main,
-                "cross": base_cross,
-                "explicit_cross": explicit_cross,
-                "min_main": min_main,
-                "max_main": max_main,
-                "min_cross": min_cross,
-                "max_cross": max_cross,
-                "m_main_0": main_margin_start,
-                "m_main_1": main_margin_end,
-                "m_cross_0": cross_margin_start,
-                "m_cross_1": cross_margin_end,
-                "grow": max(0.0, float(cst.flex_grow)),
-                "shrink": max(0.0, float(cst.flex_shrink)),
-            }
+            _FlexItem(
+                node=child,
+                base_main=base_main,
+                main=base_main,
+                cross=base_cross,
+                explicit_cross=explicit_cross,
+                min_main=min_main,
+                max_main=max_main,
+                min_cross=min_cross,
+                max_cross=max_cross,
+                m_main_0=main_margin_start,
+                m_main_1=main_margin_end,
+                m_cross_0=cross_margin_start,
+                m_cross_1=cross_margin_end,
+                grow=max(0.0, float(cst.flex_grow)),
+                shrink=max(0.0, float(cst.flex_shrink)),
+            )
         )
 
-    # Split into flex lines
-    lines: list[list[dict[str, object]]] = []
+    lines: list[list[_FlexItem]] = []
     if st.flex_wrap == "wrap":
-        cur_line: list[dict[str, object]] = []
+        cur_line: list[_FlexItem] = []
         cur_used = 0
         for item in items:
-            item_span = int(item["base_main"]) + int(item["m_main_0"]) + int(item["m_main_1"])
+            item_span = item.base_main + item.m_main_0 + item.m_main_1
             needed = item_span + (gap if cur_line else 0)
             if cur_line and cur_used + needed > inner_main:
                 lines.append(cur_line)
@@ -312,7 +329,6 @@ def _layout_node(
     else:
         lines.append(items)
 
-    # Flex grow/shrink distribution per line
     cross_cursor = 0
     single_line = len(lines) == 1 and st.flex_wrap == "nowrap"
 
@@ -320,35 +336,28 @@ def _layout_node(
         n_items = len(line)
         total_gaps = gap * max(0, n_items - 1)
         used_main = total_gaps + sum(
-            int(it["base_main"]) + int(it["m_main_0"]) + int(it["m_main_1"]) for it in line
+            it.base_main + it.m_main_0 + it.m_main_1 for it in line
         )
         free_space = inner_main - used_main
 
         if free_space > 0:
-            total_grow = sum(float(it["grow"]) for it in line)
+            total_grow = sum(it.grow for it in line)
             if total_grow > 0:
                 remaining = free_space
-                growable = [it for it in line if float(it["grow"]) > 0]
+                growable = [it for it in line if it.grow > 0]
                 for idx, it in enumerate(growable):
-                    g = float(it["grow"])
                     if idx == len(growable) - 1:
                         add = remaining
                     else:
-                        add = int(round(free_space * (g / total_grow)))
+                        add = int(round(free_space * (it.grow / total_grow)))
                         add = min(add, remaining)
-                    new_main = _clamp(
-                        int(it["base_main"]) + add,
-                        int(it["min_main"]),
-                        it["max_main"],  # type: ignore[arg-type]
-                    )
-                    delta = new_main - int(it["base_main"])
-                    it["main"] = new_main
+                    new_main = _clamp(it.base_main + add, it.min_main, it.max_main)
+                    delta = new_main - it.base_main
+                    it.main = new_main
                     remaining -= delta
         elif free_space < 0:
             deficit = -free_space
-            weights = [
-                float(it["shrink"]) * max(1, int(it["base_main"])) for it in line
-            ]
+            weights = [it.shrink * max(1, it.base_main) for it in line]
             total_weight = sum(weights)
             if total_weight > 0:
                 remaining = deficit
@@ -359,47 +368,33 @@ def _layout_node(
                     else:
                         sub = int(round(deficit * (w / total_weight)))
                         sub = min(sub, remaining)
-                    new_main = _clamp(
-                        int(it["base_main"]) - sub,
-                        int(it["min_main"]),
-                        it["max_main"],  # type: ignore[arg-type]
-                    )
-                    delta = int(it["base_main"]) - new_main
-                    it["main"] = new_main
+                    new_main = _clamp(it.base_main - sub, it.min_main, it.max_main)
+                    delta = it.base_main - new_main
+                    it.main = new_main
                     remaining -= delta
 
         # Re-measure cross size for leaf measure_fn nodes whose main width changed (e.g. wrapped text)
         for it in line:
-            child: LayoutNode = it["node"]  # type: ignore[assignment]
-            if child.measure_fn is not None and not child.children and it["explicit_cross"] is None:
+            child = it.node
+            if child.measure_fn is not None and not child.children and it.explicit_cross is None:
                 cpt, cpr, cpb, cpl = normalize_edges(child.style.padding)
                 if is_row:
-                    mw, mh = child.measure_fn(max(0, int(it["main"]) - cpl - cpr), inner_cross)
-                    it["cross"] = _clamp(
-                        mh + cpt + cpb,
-                        int(it["min_cross"]),
-                        it["max_cross"],  # type: ignore[arg-type]
-                    )
+                    _, mh = child.measure_fn(max(0, it.main - cpl - cpr), inner_cross)
+                    it.cross = _clamp(mh + cpt + cpb, it.min_cross, it.max_cross)
                 else:
-                    mw, mh = child.measure_fn(inner_cross, max(0, int(it["main"]) - cpt - cpb))
-                    it["cross"] = _clamp(
-                        mw + cpl + cpr,
-                        int(it["min_cross"]),
-                        it["max_cross"],  # type: ignore[arg-type]
-                    )
+                    mw, _ = child.measure_fn(inner_cross, max(0, it.main - cpt - cpb))
+                    it.cross = _clamp(mw + cpl + cpr, it.min_cross, it.max_cross)
 
-        # Determine line cross size
         if single_line:
             line_cross = inner_cross
         else:
             line_cross = max(
-                (int(it["cross"]) + int(it["m_cross_0"]) + int(it["m_cross_1"]) for it in line),
+                (it.cross + it.m_cross_0 + it.m_cross_1 for it in line),
                 default=0,
             )
 
-        # Justify-content spacing
         final_used = total_gaps + sum(
-            int(it["main"]) + int(it["m_main_0"]) + int(it["m_main_1"]) for it in line
+            it.main + it.m_main_0 + it.m_main_1 for it in line
         )
         leftover = max(0, inner_main - final_used)
         jc = st.justify_content
@@ -422,22 +417,17 @@ def _layout_node(
 
         main_cursor = main_offset
         for idx, it in enumerate(line):
-            child = it["node"]  # type: ignore[assignment]
-            m0 = int(it["m_main_0"])
-            m1 = int(it["m_main_1"])
-            c0 = int(it["m_cross_0"])
-            c1 = int(it["m_cross_1"])
-            c_main = int(it["main"])
-            c_cross = int(it["cross"])
+            child = it.node
+            m0 = it.m_main_0
+            m1 = it.m_main_1
+            c0 = it.m_cross_0
+            c1 = it.m_cross_1
+            c_main = it.main
+            c_cross = it.cross
 
-            # Align-items along cross axis
             ai = st.align_items
-            if ai == "stretch" and it["explicit_cross"] is None:
-                c_cross = _clamp(
-                    max(0, line_cross - c0 - c1),
-                    int(it["min_cross"]),
-                    it["max_cross"],  # type: ignore[arg-type]
-                )
+            if ai == "stretch" and it.explicit_cross is None:
+                c_cross = _clamp(max(0, line_cross - c0 - c1), it.min_cross, it.max_cross)
                 cross_off = c0
             elif ai == "center":
                 cross_off = c0 + max(0, (line_cross - (c_cross + c0 + c1)) // 2)

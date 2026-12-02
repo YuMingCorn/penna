@@ -33,7 +33,6 @@ def task_tools(store: TaskStore) -> list[Tool]:
         tid = str(args.get("taskId", "")).lstrip("#")
         mgr = getattr(tctx.agent, "worktrees", None)
         if args.get("status") == "completed" and mgr is not None:
-            # worktree 任務：完成前必須 commit
             try:
                 cur = store.get(tid)
             except TaskError as e:

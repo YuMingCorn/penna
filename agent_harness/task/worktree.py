@@ -25,8 +25,8 @@ class WorktreeError(RuntimeError):
 @dataclass
 class Worktree:
     task_id: str
-    path: Path          # worktree 根目錄
-    workdir: Path       # 對應原工作目錄的位置（工作目錄是 repo 子目錄時 = path / 相對路徑）
+    path: Path
+    workdir: Path
     branch: str
     created: bool = False
 
@@ -44,7 +44,6 @@ class WorktreeManager:
         self.workdir = Path(workdir).resolve()
         self.git_cmd = git
 
-    # ---- git ------------------------------------------------------------
     def _git(self, *args: str, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
         try:
             p = subprocess.run([self.git_cmd, *args], cwd=str(cwd or self.workdir), capture_output=True,
@@ -72,7 +71,6 @@ class WorktreeManager:
         except WorktreeError:
             return False
 
-    # ---- 路徑 -----------------------------------------------------------
     def branch_for(self, task_id: str) -> str:
         return f"agent/task-{task_id}"
 
@@ -121,7 +119,6 @@ class WorktreeManager:
         if not any(line.strip() in (".agent/", ".agent", "/.agent/") for line in text.splitlines()):
             exclude.write_text(text + ("" if text.endswith("\n") or not text else "\n") + ".agent/\n", encoding="utf-8")
 
-    # ---- 操作 -----------------------------------------------------------
     def ensure(self, task_id: str) -> Worktree:
         """取得任務的 worktree，沒有就建立。"""
         self.toplevel()
@@ -134,7 +131,7 @@ class WorktreeManager:
         self._exclude_agent_dir()
         path.parent.mkdir(parents=True, exist_ok=True)
         has_branch = self._git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode == 0
-        if has_branch:      # 之前合併過或中斷過的分支：直接接著用
+        if has_branch:
             self._git("worktree", "add", str(path), branch)
         else:
             self._git("worktree", "add", "-b", branch, str(path), "HEAD")

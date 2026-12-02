@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import time
 from dataclasses import dataclass
@@ -37,9 +38,6 @@ class App:
     team: object = None
     input_layer: Any = None
 
-    def _set_session(self, s: Session) -> None:
-        self.session = s
-
 
 def _can_prompt(app: App) -> bool:
     """有互動輸入層（真實 TTY 或測試注入的假層）時回傳 True；非 TTY 維持原行為。"""
@@ -55,7 +53,16 @@ class Result:
     run_prompt: str = ""
 
 
-# ---- 指令表（/help 由它產生，不會忘記同步）--------------------------------
+GROUP_LABELS = {
+    "general": "一般",
+    "plan": "規劃",
+    "info": "資訊",
+    "session": "對話",
+    "perm": "權限",
+    "config": "設定",
+}
+_GROUP_ORDER = {g: i for i, g in enumerate(GROUP_LABELS)}
+
 
 @dataclass
 class Cmd:
@@ -63,41 +70,34 @@ class Cmd:
     args: str
     desc: str
     group: str = "general"
+    handler: Callable[[App, str], Any] | None = None
+    aliases: tuple[str, ...] = ()
+    interactive_empty: bool = False
 
 
-COMMANDS: list[Cmd] = [
-    Cmd("/help", "", "顯示說明", "general"),
-    Cmd("/menu", "", "開啟互動指令選單", "general"),
-    Cmd("/exit", "", "離開（也可按 Ctrl-D）", "general"),
-    Cmd("/plan", "[需求]", "切到 plan 模式並請模型提出計畫（唯讀，存檔至 .agent/plans/）", "plan"),
-    Cmd("/build", "[指示]", "離開 plan 模式，自動建立檢查點並照計畫實作", "plan"),
-    Cmd("/diff", "[stat]", "檢視目前工作區尚未 commit 的 git diff", "plan"),
-    Cmd("/tasks", "", "列出任務清單", "plan"),
-    Cmd("/usage", "", "token 用量與上下文使用率（別名 /tokens）", "info"),
-    Cmd("/status", "", "目前模型、模式、上下文、團隊等狀態", "info"),
-    Cmd("/context", "", "列出專案說明檔、Skill、記憶", "info"),
-    Cmd("/session", "", "顯示對話存檔位置", "info"),
-    Cmd("/sessions", "", "列出這個工作目錄的對話存檔", "session"),
-    Cmd("/new", "", "展開新對話（保留舊存檔）", "session"),
-    Cmd("/resume", "<id>", "接續指定的對話存檔", "session"),
-    Cmd("/clear", "", "清空目前對話的上下文", "session"),
-    Cmd("/compact", "[指示]", "立刻摘要壓縮目前對話", "session"),
-    Cmd("/rewind", "[id]", "回溯工作區檔案到先前的檢查點快照（不動 git 歷史）", "session"),
-    Cmd("/mode", "[模式]", "切換權限模式（不給參數＝列出六種模式）", "perm"),
-    Cmd("/permissions", "", "列出權限模式與 allow / ask / deny 規則", "perm"),
-    Cmd("/allow", "<規則>", "本次對話一律允許，例：/allow Bash(git *)", "perm"),
-    Cmd("/deny", "<規則>", "本次對話一律拒絕，例：/deny Bash(rm *)", "perm"),
-    Cmd("/tools", "", "列出已註冊的工具", "perm"),
-    Cmd("/trust", "[add|remove]", "檢視或管理本專案資料夾的信任狀態（.agent/trust.json）", "perm"),
-    Cmd("/model", "[名稱]", "顯示或切換模型", "config"),
-    Cmd("/settings", "[ip|api-key|model] [值]", "檢視或設定 local 模型位址（IP/URL）、API key 與模型名稱", "config"),
-    Cmd("/thinking", "", "切換是否顯示模型思考", "config"),
-    Cmd("/language", "[語言]", "顯示或切換思考／回覆語言（留空 = 關閉）", "config"),
-    Cmd("/hooks", "", "列出已載入的 hooks", "config"),
-    Cmd("/mcp", "[status|reconnect]", "檢視或重新連線設定好的 MCP 伺服器", "config"),
-    Cmd("/team", "", "列出團隊成員與狀態", "config"),
-    Cmd("/worktrees", "", "列出任務的 worktree", "config"),
-]
+COMMANDS: list[Cmd] = []
+ALIASES: dict[str, str] = {}
+HANDLERS: dict[str, Callable[[App, str], Any]] = {}
+
+
+def command(
+    name: str,
+    args: str = "",
+    desc: str = "",
+    group: str = "general",
+    *,
+    aliases: tuple[str, ...] = (),
+    interactive_empty: bool = False,
+):
+    """單一事實來源的斜線指令註冊器：同步填入 COMMANDS、ALIASES 與 HANDLERS。"""
+    def _wrap(fn: Callable[[App, str], Any]):
+        COMMANDS.append(Cmd(name, args, desc, group, handler=fn, aliases=aliases, interactive_empty=interactive_empty))
+        HANDLERS[name] = fn
+        for alias in aliases:
+            ALIASES[alias] = name
+        return fn
+    return _wrap
+
 
 HELP_TITLE = "指令："
 CTRL_NOTE = "Ctrl-C  中斷目前這次請求"
@@ -116,6 +116,17 @@ def print_help(console: Console) -> None:
         table.add_row(Text(c.name, style="bold"), Text(c.args, style="dim"), Text(c.desc))
     console.print(table)
     console.print(CTRL_NOTE)
+
+
+@command("/help", "", "顯示說明", "general")
+def cmd_help(app: App, args: str) -> Result:
+    print_help(app.console)
+    return Result()
+
+
+@command("/exit", "", "離開（也可按 Ctrl-D）", "general", aliases=("/quit", "/q"))
+def cmd_exit(app: App, args: str) -> Result:
+    return Result(exit=True)
 
 
 def help_text() -> str:
@@ -137,8 +148,7 @@ def context_estimate(ctx: AgentContext, session: Session) -> int:
     return est
 
 
-# ---- 各指令 --------------------------------------------------------------
-
+@command("/usage", "", "token 用量與上下文使用率（別名 /tokens）", "info", aliases=("/tokens", "/cost"))
 def cmd_usage(app: App, args: str) -> Result:
     ctx, session, c = app.ctx, app.session, app.console
     window = getattr(app.cfg, "context_tokens", 0) or 0
@@ -146,7 +156,6 @@ def cmd_usage(app: App, args: str) -> Result:
     comp = ctx.compaction
     t = ctx.usage.totals()
 
-    # 上下文區塊：數字 + 依佔比變色的條
     head = Text()
     head.append(f"{fmt_k(cur)} / {fmt_k(window)} tokens", style="bold")
     head.append(f"  {fmt_pct(cur, window)}", style=bar_style(cur / window) if window else "dim")
@@ -161,7 +170,6 @@ def cmd_usage(app: App, args: str) -> Result:
     ctx_panel = section(c, "上下文", Group(head, kv_table(rows)),
                         subtitle=f"{fmt_k(window)} = AGENT_CONTEXT_TOKENS")
 
-    # 本會話總量
     body = Text()
     body.append(f"{t['requests']} 次請求 · {t['turns']} 輪 · {t['calls']} 次模型呼叫 · {t['tool_calls']} 次工具\n",
                 style="bold")
@@ -194,6 +202,7 @@ def cmd_usage(app: App, args: str) -> Result:
     return Result()
 
 
+@command("/status", "", "目前模型、模式、上下文、團隊等狀態", "info")
 def cmd_status(app: App, args: str) -> Result:
     ctx, c = app.ctx, app.console
     window = getattr(app.cfg, "context_tokens", 0) or 0
@@ -214,7 +223,6 @@ def cmd_status(app: App, args: str) -> Result:
         ("團隊成員", f"{len(app.team.members)} 個" if app.team else "（關閉）"),
     ]
     parts = [kv_table(rows)]
-    # 上下文列用與 /usage、結束摘要同一條 bar（超過 70% 轉黃、90% 轉紅）
     head = Text()
     head.append(f"{fmt_k(cur)} / {fmt_k(window)} tokens", style="bold")
     head.append(f"  {fmt_pct(cur, window)}", style=bar_style(cur / window) if window else "dim")
@@ -226,10 +234,19 @@ def cmd_status(app: App, args: str) -> Result:
     return Result()
 
 
+def _list_sessions(workdir: Path) -> list[Path]:
+    return sorted(
+        (p for p in sessions_dir(workdir).glob("*.jsonl") if "." not in p.stem),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+
+
+@command("/sessions", "", "列出這個工作目錄的對話存檔", "session", aliases=("/ls-sessions",))
 def cmd_sessions(app: App, args: str) -> Result:
     c = app.console
     d = sessions_dir(app.ctx.workdir)
-    files = sorted((p for p in d.glob("*.jsonl") if "." not in p.stem), key=lambda p: p.stat().st_mtime, reverse=True)
+    files = _list_sessions(app.ctx.workdir)
     if not files:
         c.print("這個工作目錄還沒有對話存檔")
         return Result()
@@ -248,7 +265,7 @@ def cmd_sessions(app: App, args: str) -> Result:
 async def _switch_session(app: App, new: Session, source: str) -> Result:
     if app.team is not None and getattr(app.team, "members", None):
         app.console.print(Text("注意：團隊成員仍指向舊對話", style="yellow"))
-    app._set_session(new)
+    app.session = new
     app.ctx.hook_context = ""
     for e in await session_start(app.ctx, new, source):
         app.renderer.handle(e)
@@ -256,11 +273,13 @@ async def _switch_session(app: App, new: Session, source: str) -> Result:
     return Result()
 
 
+@command("/new", "", "展開新對話（保留舊存檔）", "session")
 async def cmd_new(app: App, args: str) -> Result:
     app.ctx.usage.reset()
     return await _switch_session(app, Session.create(app.ctx.workdir, persist=app.session.persist), "startup")
 
 
+@command("/clear", "", "清空目前對話的上下文", "session")
 async def cmd_clear(app: App, args: str) -> Result:
     app.session.replace([])
     app.ctx.usage.reset()
@@ -268,15 +287,14 @@ async def cmd_clear(app: App, args: str) -> Result:
     return Result()
 
 
+@command("/resume", "<id>", "接續指定的對話存檔", "session", interactive_empty=True)
 async def cmd_resume(app: App, args: str) -> Result:
     target = args.strip()
     if not target:
         if not _can_prompt(app):
             app.console.print(Text("用法：/resume <id>（/sessions 看清單）", style="red"))
             return Result()
-        d = sessions_dir(app.ctx.workdir)
-        files = sorted((p for p in d.glob("*.jsonl") if "." not in p.stem),
-                       key=lambda p: p.stat().st_mtime, reverse=True)[:20]
+        files = _list_sessions(app.ctx.workdir)[:20]
         if not files:
             app.console.print("這個工作目錄還沒有對話存檔")
             return Result()
@@ -299,6 +317,7 @@ async def cmd_resume(app: App, args: str) -> Result:
     return await _switch_session(app, s, "resume")
 
 
+@command("/compact", "[指示]", "立刻摘要壓縮目前對話", "session")
 async def cmd_compact(app: App, args: str) -> Result:
     if not app.session.messages:
         app.console.print("還沒有對話可以壓縮")
@@ -332,6 +351,7 @@ def _plan_path(app: App) -> Path:
     return app.ctx.workdir / ".agent" / "plans" / f"{app.session.id}.md"
 
 
+@command("/plan", "[需求]", "切到 plan 模式並請模型提出計畫（唯讀，存檔至 .agent/plans/）", "plan")
 def cmd_plan(app: App, args: str) -> Result:
     """切到 plan 模式（唯讀）並請模型規劃，結果可持久化到 .agent/plans/<session>.md。"""
     prev = app.ctx.permissions.mode
@@ -350,6 +370,7 @@ def cmd_plan(app: App, args: str) -> Result:
     ))
 
 
+@command("/build", "[指示]", "離開 plan 模式，自動建立檢查點並照計畫實作", "plan")
 async def cmd_build(app: App, args: str) -> Result:
     """離開 plan 模式，自動拍一張 pre-build 檢查點並照計畫實作。"""
     import asyncio
@@ -386,6 +407,7 @@ async def cmd_build(app: App, args: str) -> Result:
     return Result(run_prompt=ask + plan_note)
 
 
+@command("/diff", "[stat]", "檢視目前工作區尚未 commit 的 git diff", "plan")
 def cmd_diff(app: App, args: str) -> Result:
     """顯示工作區目前尚未 commit 的 git diff（支援 /diff stat）。"""
     import subprocess
@@ -417,6 +439,7 @@ def cmd_diff(app: App, args: str) -> Result:
     return Result()
 
 
+@command("/mcp", "[status|reconnect]", "檢視或重新連線設定好的 MCP 伺服器", "config")
 async def cmd_mcp(app: App, args: str) -> Result:
     """檢視或重新連線設定好的 MCP 伺服器。"""
     c = app.console
@@ -449,6 +472,7 @@ async def cmd_mcp(app: App, args: str) -> Result:
     return Result()
 
 
+@command("/mode", "[模式]", "切換權限模式（不給參數＝列出六種模式）", "perm")
 async def cmd_mode(app: App, args: str) -> Result:
     c = app.console
     want = args.strip()
@@ -476,6 +500,7 @@ async def cmd_mode(app: App, args: str) -> Result:
     return Result()
 
 
+@command("/permissions", "", "列出權限模式與 allow / ask / deny 規則", "perm", aliases=("/perm", "/rules"))
 def cmd_permissions(app: App, args: str) -> Result:
     p, c = app.ctx.permissions, app.console
     c.print(f"權限模式：{p.mode}")
@@ -490,28 +515,28 @@ def cmd_permissions(app: App, args: str) -> Result:
     return Result()
 
 
+def _add_permission_rule(app: App, raw: str, target: list, label: str) -> Result:
+    try:
+        rule = parse_rule(raw.strip())
+    except ValueError as e:
+        app.console.print(Text(str(e), style="red"))
+        return Result()
+    target.append(rule)
+    app.console.print(f"本次對話{label}：{rule}")
+    return Result()
+
+
+@command("/allow", "<規則>", "本次對話一律允許，例：/allow Bash(git *)", "perm")
 def cmd_allow(app: App, args: str) -> Result:
-    try:
-        rule = parse_rule(args.strip())
-    except ValueError as e:
-        app.console.print(Text(str(e), style="red"))
-        return Result()
-    app.ctx.permissions.session_allow.append(rule)
-    app.console.print(f"本次對話一律允許：{rule}")
-    return Result()
+    return _add_permission_rule(app, args, app.ctx.permissions.session_allow, "一律允許")
 
 
+@command("/deny", "<規則>", "本次對話一律拒絕，例：/deny Bash(rm *)", "perm")
 def cmd_deny(app: App, args: str) -> Result:
-    try:
-        rule = parse_rule(args.strip())
-    except ValueError as e:
-        app.console.print(Text(str(e), style="red"))
-        return Result()
-    app.ctx.permissions.deny.append(rule)
-    app.console.print(f"本次對話一律拒絕：{rule}")
-    return Result()
+    return _add_permission_rule(app, args, app.ctx.permissions.deny, "一律拒絕")
 
 
+@command("/tools", "", "列出已註冊的工具", "perm")
 def cmd_tools(app: App, args: str) -> Result:
     c = app.console
     tools = sorted(app.ctx.tools.tools.values(), key=lambda t: t.name)
@@ -523,6 +548,7 @@ def cmd_tools(app: App, args: str) -> Result:
     return Result()
 
 
+@command("/model", "[名稱]", "顯示或切換模型", "config")
 async def cmd_model(app: App, args: str) -> Result:
     """檢視或切換模型與多節點分流：/model [node|model|node:model | probe | add ... | route <role> <node>]。"""
     from ..context.compact import CompactionConfig
@@ -657,6 +683,7 @@ async def cmd_model(app: App, args: str) -> Result:
     return Result()
 
 
+@command("/language", "[語言]", "顯示或切換思考／回覆語言（留空 = 關閉）", "config")
 async def cmd_language(app: App, args: str) -> Result:
     if not args.strip():
         if _can_prompt(app):
@@ -710,25 +737,22 @@ def _short(path, workdir) -> str:
     return "\\".join(parts[-2:]) if len(parts) > 2 else s
 
 
+@command("/context", "", "列出專案說明檔、Skill、記憶", "info")
 def cmd_context(app: App, args: str) -> Result:
     """現在送給模型的上下文由哪些區塊組成、各佔多少 token。"""
     ctx, session, c = app.ctx, app.session, app.console
     window = getattr(app.cfg, "context_tokens", 0) or 0
 
-    # 1) 系統提示（拆區塊）+ 2) 工具 schema + 3) 對話訊息
     blocks: list[tuple[str, int, bool]] = []
     sub: list[list] = []
 
     def add(name: str, n: int, *, bold: bool = False) -> None:
         blocks.append((name, n, bold))
 
-    # 1) 系統提示（拆區塊）
     for name, text in ctx.system_prompt_blocks():
         add(name, estimate_text(text))
-    # 2) 工具 schema
     schemas = ctx.tools.schemas()
     add(f"工具 schema（{len(schemas)} 個）", estimate_tokens(schemas))
-    # 3) 對話訊息
     msgs = session.messages
     by_role: dict[str, int] = {}
     msg_total = 0
@@ -756,7 +780,6 @@ def cmd_context(app: App, args: str) -> Result:
     if sub:
         parts.append(section(c, "對話訊息依角色", data_table(["角色", "tokens"], sub)))
 
-    # 不在上下文的东西：思考只存檔不送模型
     think_chars = sum(len(m.get("_thinking") or "") for m in msgs)
     notes = []
     if think_chars:
@@ -766,7 +789,6 @@ def cmd_context(app: App, args: str) -> Result:
     if notes:
         parts.append(section(c, "不在上下文裡", kv_table([("·", n) for n in notes])))
 
-    # 來源明細
     p = ctx.project
     detail: list[list] = []
     for path, text in p.instruction_sizes():
@@ -791,6 +813,7 @@ def cmd_context(app: App, args: str) -> Result:
     return Result()
 
 
+@command("/hooks", "", "列出已載入的 hooks", "config")
 def cmd_hooks(app: App, args: str) -> Result:
     c = app.console
     if not app.ctx.hooks.specs:
@@ -801,6 +824,7 @@ def cmd_hooks(app: App, args: str) -> Result:
     return Result()
 
 
+@command("/team", "", "列出團隊成員與狀態", "config")
 def cmd_team(app: App, args: str) -> Result:
     c = app.console
     if app.team is None:
@@ -817,6 +841,7 @@ def cmd_team(app: App, args: str) -> Result:
     return Result()
 
 
+@command("/worktrees", "", "列出任務的 worktree", "config")
 def cmd_worktrees(app: App, args: str) -> Result:
     c = app.console
     wts = app.ctx.worktrees.list() if app.ctx.worktrees else []
@@ -832,32 +857,26 @@ def cmd_worktrees(app: App, args: str) -> Result:
     return Result()
 
 
+@command("/tasks", "", "列出任務清單", "plan")
 def cmd_tasks(app: App, args: str) -> Result:
     app.console.print(app.ctx.tasks.render(), soft_wrap=True)
     return Result()
 
 
+@command("/session", "", "顯示對話存檔位置", "info")
 def cmd_session(app: App, args: str) -> Result:
     app.console.print(str(app.session.path), soft_wrap=True)
     return Result()
 
 
+@command("/thinking", "", "切換是否顯示模型思考", "config")
 def cmd_thinking(app: App, args: str) -> Result:
     app.renderer.show_thinking = not app.renderer.show_thinking
     app.console.print(f"顯示思考：{'開' if app.renderer.show_thinking else '關'}")
     return Result()
 
 
-GROUP_LABELS = {
-    "general": "一般",
-    "plan": "規劃",
-    "info": "資訊",
-    "session": "對話",
-    "perm": "權限",
-    "config": "設定",
-}
-
-
+@command("/menu", "", "開啟互動指令選單", "general")
 async def cmd_menu(app: App, args: str) -> Result:
     """分組列出指令；有輸入層時讓使用者挑選並執行，否則印出分組說明。"""
     grouped: list[tuple[str, list[Cmd]]] = []
@@ -894,7 +913,7 @@ async def cmd_menu(app: App, args: str) -> Result:
     if not picked:
         return Result()
     cmd_obj = next((c for c in COMMANDS if c.name == picked), None)
-    if cmd_obj and cmd_obj.args.startswith("<") and cmd_obj.name != "/resume":
+    if cmd_obj and cmd_obj.args.startswith("<") and not cmd_obj.interactive_empty:
         try:
             arg = (await app.input_layer.ask_text(f"{cmd_obj.name} {cmd_obj.args}：")).strip()
         except EOFError:
@@ -914,6 +933,7 @@ def _mask_api_key(key: str) -> str:
     return f"{key[:3]}...{key[-4:]}"
 
 
+@command("/settings", "[ip|api-key|model] [值]", "檢視或設定 local 模型位址（IP/URL）、API key 與模型名稱", "config", aliases=("/config",))
 def cmd_settings(app: App, args: str) -> Result:
     """檢視或修改 local 模型端點設定（IP / URL、API key、模型名稱），並寫入 .agent/settings.local.json。"""
     from ..context.config import normalize_base_url
@@ -945,24 +965,24 @@ def cmd_settings(app: App, args: str) -> Result:
         app.console.print(Text(f"請提供 {sub} 的值，例如：/settings ip 127.0.0.1:8080", style="yellow"))
         return Result()
 
+    def _save_and_report(msg: str, **kw) -> Result:
+        saved = save_local_model_settings(path, **kw)
+        note = f"（已寫入 {path.name}）" if saved else "（設定檔格式異常，僅本次對話有效）"
+        app.console.print(Text(f"{msg} {note}", style="green"))
+        return Result()
+
     if sub_l in ("ip", "host", "url", "base_url", "base-url", "endpoint"):
         normalized = normalize_base_url(val)
         app.cfg.base_url = normalized
         if hasattr(app.ctx.model, "reconfigure"):
             app.ctx.model.reconfigure(base_url=normalized)
-        saved = save_local_model_settings(path, base_url=normalized)
-        note = f"（已寫入 {path.name}）" if saved else "（設定檔格式異常，僅本次對話有效）"
-        app.console.print(Text(f"端點位址已切換為 {normalized} {note}", style="green"))
-        return Result()
+        return _save_and_report(f"端點位址已切換為 {normalized}", base_url=normalized)
 
     if sub_l in ("api-key", "api_key", "apikey", "key"):
         app.cfg.api_key = val
         if hasattr(app.ctx.model, "reconfigure"):
             app.ctx.model.reconfigure(api_key=val)
-        saved = save_local_model_settings(path, api_key=val)
-        note = f"（已寫入 {path.name}）" if saved else "（設定檔格式異常，僅本次對話有效）"
-        app.console.print(Text(f"API Key 已更新為 {_mask_api_key(val)} {note}", style="green"))
-        return Result()
+        return _save_and_report(f"API Key 已更新為 {_mask_api_key(val)}", api_key=val)
 
     if sub_l == "model":
         app.cfg.model = val
@@ -970,15 +990,13 @@ def cmd_settings(app: App, args: str) -> Result:
             app.ctx.model.reconfigure(model=val)
         else:
             app.ctx.model.name = val
-        saved = save_local_model_settings(path, model=val)
-        note = f"（已寫入 {path.name}）" if saved else "（設定檔格式異常，僅本次對話有效）"
-        app.console.print(Text(f"模型已切換為 {val} {note}", style="green"))
-        return Result()
+        return _save_and_report(f"模型已切換為 {val}", model=val)
 
     app.console.print(Text(f"未知設定項目 {sub}；支援 ip、api-key、model", style="red"))
     return Result()
 
 
+@command("/trust", "[add|remove]", "檢視或管理本專案資料夾的信任狀態（.agent/trust.json）", "perm")
 def cmd_trust(app: App, args: str) -> Result:
     """檢視、加入或移除目前工作區在 .agent/trust.json 中的信任記錄。"""
     from ..permission.trust import TrustStore, normalize_dir
@@ -1010,6 +1028,7 @@ def cmd_trust(app: App, args: str) -> Result:
     return Result()
 
 
+@command("/rewind", "[id]", "回溯工作區檔案到先前的檢查點快照（不動 git 歷史）", "session")
 def cmd_rewind(app: App, args: str) -> Result:
     """列出檢查點快照，或回溯工作區檔案到指定的檢查點（不動 git 歷史）。"""
     from ..permission.checkpoint import CheckpointManager
@@ -1051,28 +1070,13 @@ def cmd_rewind(app: App, args: str) -> Result:
     return Result()
 
 
-ALIASES = {"/quit": "/exit", "/q": "/exit", "/tokens": "/usage", "/cost": "/usage", "/perm": "/permissions",
-           "/rules": "/permissions", "/ls-sessions": "/sessions", "/config": "/settings"}
-
-HANDLERS = {
-    "/menu": cmd_menu, "/usage": cmd_usage, "/status": cmd_status, "/sessions": cmd_sessions, "/new": cmd_new,
-    "/clear": cmd_clear, "/resume": cmd_resume, "/compact": cmd_compact, "/rewind": cmd_rewind, "/plan": cmd_plan,
-    "/build": cmd_build, "/diff": cmd_diff, "/mode": cmd_mode, "/permissions": cmd_permissions, "/allow": cmd_allow,
-    "/deny": cmd_deny, "/tools": cmd_tools, "/trust": cmd_trust, "/model": cmd_model, "/settings": cmd_settings,
-    "/language": cmd_language, "/context": cmd_context, "/hooks": cmd_hooks, "/mcp": cmd_mcp, "/team": cmd_team,
-    "/worktrees": cmd_worktrees, "/tasks": cmd_tasks, "/session": cmd_session, "/thinking": cmd_thinking,
-}
+COMMANDS.sort(key=lambda c: _GROUP_ORDER.get(c.group, 99))
 
 
 async def dispatch(line: str, app: App) -> Result:
     """跑一行指令。回傳 Result（exit / run_prompt 由 CLI 處理）。"""
     cmd, _, rest = line.partition(" ")
     cmd = ALIASES.get(cmd.lower(), cmd.lower())
-    if cmd in ("/exit", "/quit"):
-        return Result(exit=True)
-    if cmd == "/help":
-        print_help(app.console)
-        return Result()
     fn = HANDLERS.get(cmd)
     if fn is None:
         app.console.print(Text(f"未知指令 {cmd}，/help 看說明", style="red"))

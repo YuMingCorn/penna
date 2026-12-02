@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from typing import AsyncIterator
 
 from ..runtime import events as ev
@@ -16,7 +16,6 @@ from ..context.config import normalize_base_url
 from ..model.client import BackendInfo, OpenAIModel
 
 VALID_ROLES = ("lead", "subagent", "classifier", "compact", "teammate")
-VALID_TIERS = ("primary", "fast", "low")
 
 
 @dataclass(frozen=True)
@@ -25,8 +24,8 @@ class ModelNodeConfig:
     base_url: str
     model: str = ""
     api_key: str = "local"
-    backend: str = "auto"        # auto | strata | llama.cpp | ollama | vllm
-    tier: str = "primary"        # primary | fast | low
+    backend: str = "auto"
+    tier: str = "primary"
     context_tokens: int = 0
     max_concurrency: int = 2
     temperature: float = 0.0
@@ -51,11 +50,12 @@ class ModelNodeConfig:
 
 @dataclass
 class RoleRouting:
+    """角色對應的節點名稱；空字串代表繼承 lead。"""
     lead: str = "default"
-    subagent: str = ""      # 空字串 = 繼承 lead
-    classifier: str = ""    # 空字串 = 繼承 lead
-    compact: str = ""       # 空字串 = 繼承 lead
-    teammate: str = ""      # 空字串 = 繼承 lead
+    subagent: str = ""
+    classifier: str = ""
+    compact: str = ""
+    teammate: str = ""
 
     def get(self, role: str) -> str:
         return getattr(self, role, "") if role in VALID_ROLES else ""
@@ -125,6 +125,44 @@ class ModelPool:
         )
         return cls({name: cfg}, RoleRouting(lead=name), instances={name: model})
 
+    @classmethod
+    def from_settings(cls, settings, cfg, default_model: OpenAIModel) -> "ModelPool":
+        pool_nodes: dict[str, ModelNodeConfig] = {}
+        for nname, ncfg in settings.nodes.items():
+            raw_url = str(ncfg.get("base_url") or ncfg.get("url") or ncfg.get("ip") or "").strip()
+            if not raw_url:
+                continue
+            pool_nodes[nname] = ModelNodeConfig(
+                name=nname,
+                base_url=normalize_base_url(raw_url),
+                model=str(ncfg.get("model") or ncfg.get("name") or "").strip(),
+                api_key=str(ncfg.get("api_key") or ncfg.get("apiKey") or "local").strip(),
+                backend=str(ncfg.get("backend") or "auto").strip(),
+                tier=str(ncfg.get("tier") or "primary").strip(),
+                context_tokens=int(ncfg.get("context_tokens") or 0),
+                max_concurrency=max(1, int(ncfg.get("max_concurrency") or cfg.max_concurrent_model_calls)),
+                temperature=float(ncfg.get("temperature") or cfg.temperature),
+            )
+        routing = RoleRouting(
+            lead=settings.routing.get("lead") or "default",
+            subagent=settings.routing.get("subagent") or "",
+            classifier=settings.routing.get("classifier") or "",
+            compact=settings.routing.get("compact") or "",
+            teammate=settings.routing.get("teammate") or "",
+        )
+        if "default" not in pool_nodes:
+            pool_nodes["default"] = ModelNodeConfig(
+                name="default", base_url=cfg.base_url, model=cfg.model, api_key=cfg.api_key,
+                max_concurrency=cfg.max_concurrent_model_calls, temperature=cfg.temperature,
+                context_tokens=cfg.context_tokens,
+            )
+        return cls(
+            pool_nodes,
+            routing=routing,
+            fallback_order=settings.fallback_order,
+            instances={"default": default_model},
+        )
+
     def node_names(self) -> list[str]:
         return list(self.configs)
 
@@ -192,12 +230,13 @@ class ModelPool:
                 self.routing.set(role, prefix)
                 m = self.models[prefix]
                 m.name = rest.strip()
+                self.configs[prefix] = replace(self.configs[prefix], model=m.name)
                 return prefix, m
 
-        # 否則視為切換目前角色所在節點的模型名稱
         node_name = self.role_node_name(role)
         m = self.models[node_name]
         m.name = raw
+        self.configs[node_name] = replace(self.configs[node_name], model=m.name)
         return node_name, m
 
     async def probe_all(self, timeout: float = 3.0) -> dict[str, BackendInfo]:

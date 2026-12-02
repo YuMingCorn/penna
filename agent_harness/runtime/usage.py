@@ -12,20 +12,20 @@ from dataclasses import dataclass, field
 
 @dataclass
 class AgentUsage:
-    calls: int = 0            # 模型呼叫次數
+    calls: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
-    requests: int = 0         # 使用者請求（一次 query()）
-    turns: int = 0            # 模型輪數
+    requests: int = 0
+    turns: int = 0
     tool_calls: int = 0
 
 
 @dataclass
 class UsageLedger:
     by_agent: dict[str, AgentUsage] = field(default_factory=dict)
-    last_request: dict = field(default_factory=dict)   # 最近一次 Done 的 usage 與 stop_reason
-    last_turn: dict = field(default_factory=dict)      # 最近一輪的 usage 與耗時（給渲染用）
-    last_prompt_tokens: int = 0                        # 最近一次伺服器回報的 prompt_tokens
+    last_request: dict = field(default_factory=dict)
+    last_turn: dict = field(default_factory=dict)
+    last_prompt_tokens: int = 0
     compactions: int = 0
 
     def agent(self, name: str) -> AgentUsage:

@@ -27,50 +27,32 @@ def _detect_scroll_shift(
     prev_rows = [prev.row_bytes(y) for y in range(h)]
     curr_rows = [curr.row_bytes(y) for y in range(h)]
 
-    best: tuple[int, int, int, int] | None = None  # (matched_count, top, bot, shift)
+    best: tuple[int, int, int, int] | None = None
+    min_matched = max(3, h // 2)
 
     for shift in range(1, min(max_shift, h // 2) + 1):
-        # Scroll UP: curr[y] == prev[y + shift]
-        run_start = -1
-        for y in range(h - shift):
-            if curr_rows[y] == prev_rows[y + shift]:
-                if run_start == -1:
-                    run_start = y
-            else:
-                if run_start != -1:
+        for signed_shift, a_rows, b_rows in (
+            (shift, curr_rows, prev_rows),
+            (-shift, prev_rows, curr_rows),
+        ):
+            run_start = -1
+            for y in range(h - shift):
+                if a_rows[y] == b_rows[y + shift]:
+                    if run_start == -1:
+                        run_start = y
+                elif run_start != -1:
                     matched = y - run_start
-                    if matched >= max(3, h // 2):
-                        cand = (matched, run_start, y - 1 + shift, shift)
+                    if matched >= min_matched:
+                        cand = (matched, run_start, y - 1 + shift, signed_shift)
                         if best is None or cand[0] > best[0]:
                             best = cand
                     run_start = -1
-        if run_start != -1:
-            matched = (h - shift) - run_start
-            if matched >= max(3, h // 2):
-                cand = (matched, run_start, h - 1, shift)
-                if best is None or cand[0] > best[0]:
-                    best = cand
-
-        # Scroll DOWN: curr[y + shift] == prev[y]
-        run_start = -1
-        for y in range(h - shift):
-            if curr_rows[y + shift] == prev_rows[y]:
-                if run_start == -1:
-                    run_start = y
-            else:
-                if run_start != -1:
-                    matched = y - run_start
-                    if matched >= max(3, h // 2):
-                        cand = (matched, run_start, y - 1 + shift, -shift)
-                        if best is None or cand[0] > best[0]:
-                            best = cand
-                    run_start = -1
-        if run_start != -1:
-            matched = (h - shift) - run_start
-            if matched >= max(3, h // 2):
-                cand = (matched, run_start, h - 1, -shift)
-                if best is None or cand[0] > best[0]:
-                    best = cand
+            if run_start != -1:
+                matched = (h - shift) - run_start
+                if matched >= min_matched:
+                    cand = (matched, run_start, h - 1, signed_shift)
+                    if best is None or cand[0] > best[0]:
+                        best = cand
 
     if best is None:
         return None
@@ -206,15 +188,6 @@ _CSI_TILDE: dict[str, str] = {
     "8": "End",
 }
 
-_SS3_FINAL: dict[str, str] = {
-    "A": "Up",
-    "B": "Down",
-    "C": "Right",
-    "D": "Left",
-    "H": "Home",
-    "F": "End",
-}
-
 
 def parse_keys(data: bytes) -> list[KeyEvent]:
     """Decode raw terminal input bytes into a list of KeyEvents."""
@@ -225,7 +198,6 @@ def parse_keys(data: bytes) -> list[KeyEvent]:
     while i < n:
         b = data[i]
 
-        # Escape / CSI / SS3 sequences
         if b == 0x1B:
             if i + 1 >= n:
                 events.append(KeyEvent(key="Esc"))
@@ -234,7 +206,6 @@ def parse_keys(data: bytes) -> list[KeyEvent]:
 
             nxt = data[i + 1]
             if nxt == ord("["):
-                # CSI sequence: \x1b[ <params> <final>
                 j = i + 2
                 while j < n and not (0x40 <= data[j] <= 0x7E):
                     j += 1
@@ -259,8 +230,8 @@ def parse_keys(data: bytes) -> list[KeyEvent]:
 
             if nxt == ord("O") and i + 2 < n:
                 final = chr(data[i + 2])
-                if final in _SS3_FINAL:
-                    events.append(KeyEvent(key=_SS3_FINAL[final]))
+                if final in _CSI_FINAL:
+                    events.append(KeyEvent(key=_CSI_FINAL[final]))
                     i += 3
                     continue
 
@@ -268,7 +239,6 @@ def parse_keys(data: bytes) -> list[KeyEvent]:
             i += 1
             continue
 
-        # Enter (\r, \n, or \r\n)
         if b == 0x0D:
             events.append(KeyEvent(key="Enter"))
             i += 2 if (i + 1 < n and data[i + 1] == 0x0A) else 1
@@ -278,33 +248,28 @@ def parse_keys(data: bytes) -> list[KeyEvent]:
             i += 1
             continue
 
-        # Tab
         if b == 0x09:
             events.append(KeyEvent(key="Tab"))
             i += 1
             continue
 
-        # Backspace (DEL 0x7F or BS 0x08)
         if b in (0x7F, 0x08):
             events.append(KeyEvent(key="Backspace"))
             i += 1
             continue
 
-        # Ctrl+A .. Ctrl+Z (0x01..0x1A)
         if 0x01 <= b <= 0x1A:
             letter = chr(b + 96)
             events.append(KeyEvent(key=letter, ctrl=True))
             i += 1
             continue
 
-        # Printable ASCII
         if 0x20 <= b <= 0x7E:
             ch = chr(b)
             events.append(KeyEvent(key=ch, char=ch))
             i += 1
             continue
 
-        # Multibyte UTF-8
         if b >= 0xC0:
             if (b & 0xE0) == 0xC0:
                 seq_len = 2

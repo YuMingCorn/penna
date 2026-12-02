@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,14 +29,12 @@ class ToolOutput:
 class ToolContext:
     workdir: Path
     agent_name: str
-    jobs: Any  # JobManager
-    # 以下由 Agent 迴圈填入，讓工具可以送出過程事件、派生子 agent、跑 hooks
-    emit: Callable[[Any], None] | None = None   # 送出一個 Event（會即時出現在事件流）
-    can_use_tool: Any = None                     # 權限詢問回呼（子 agent 沿用）
-    agent: Any = None                            # 發出呼叫的 AgentContext
-    session: Any = None                          # 發出呼叫的 Session
+    jobs: Any
+    emit: Callable[[Any], None] | None = None
+    can_use_tool: Any = None
+    agent: Any = None
+    session: Any = None
     turn: int = 0
-    # Read / Write / Edit 記錄的檔案 mtime（以 resolve 後路徑為鍵），Edit 用來偵測外部修改
     read_mtimes: dict[Path, float] = field(default_factory=dict)
 
     def send(self, event: Any) -> None:
@@ -55,11 +54,11 @@ class Tool:
     run: Runner
     kind: str = "other"
     read_only: bool = False
-    auto_allow: bool = False  # 不經權限詢問（deny 規則仍有效）
-    path_arg: str | None = None  # read/edit 類工具：哪個參數是路徑
-    read_only_fn: Callable[[dict], bool] | None = None  # 是否唯讀取決於參數時（例如 Memory 的 read / write）
-    target_host: Callable[[dict], str] | None = None     # browser 類工具：這次呼叫的目標網域
-    defer: bool = False  # 延遲載入：schema 預設不送給模型，經 ToolSearch 啟用後才送
+    auto_allow: bool = False
+    path_arg: str | None = None
+    read_only_fn: Callable[[dict], bool] | None = None
+    target_host: Callable[[dict], str] | None = None
+    defer: bool = False
 
     def is_read_only(self, args: dict) -> bool:
         return self.read_only_fn(args) if self.read_only_fn else self.read_only
@@ -77,6 +76,19 @@ class Tool:
 def resolve_path(workdir: Path, path: str) -> Path:
     p = Path(path).expanduser()
     return (p if p.is_absolute() else workdir / p).resolve()
+
+
+def _rel(workdir: Path, p: Path) -> str:
+    try:
+        return p.relative_to(workdir).as_posix()
+    except ValueError:
+        return p.as_posix()
+
+
+def _async(fn):
+    async def run(args: dict, ctx: ToolContext) -> str:
+        return await asyncio.to_thread(fn, args, ctx)
+    return run
 
 
 def truncate(text: str, limit: int = MAX_OUTPUT) -> str:
@@ -133,11 +145,10 @@ def _match_deferred(registry: ToolRegistry, query: str) -> list[Tool]:
         return [t for t in deferred if t.name in wanted]
     try:
         rx = re.compile(q, re.IGNORECASE)
-        hit = lambda text: bool(rx.search(text))  # noqa: E731
     except re.error:
         low = q.lower()
-        hit = lambda text: low in text.lower()  # noqa: E731
-    return [t for t in deferred if hit(t.name) or hit(t.description)]
+        return [t for t in deferred if low in t.name.lower() or low in t.description.lower()]
+    return [t for t in deferred if rx.search(t.name) or rx.search(t.description)]
 
 
 def tool_search_tool(registry: ToolRegistry | None = None, max_results: int = 10) -> Tool:

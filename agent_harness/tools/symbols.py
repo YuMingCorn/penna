@@ -7,13 +7,12 @@ Pure-Python AST extraction for `.py` files with clean regex fallbacks for
 from __future__ import annotations
 
 import ast
-import asyncio
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .base import Tool, ToolContext, obj, resolve_path, truncate
+from .base import Tool, ToolContext, _async, _rel, obj, resolve_path, truncate
 
 SKIP_DIRS: frozenset[str] = frozenset({
     ".git",
@@ -48,38 +47,23 @@ SUPPORTED_EXTS: frozenset[str] = frozenset({
 
 @dataclass(frozen=True)
 class Symbol:
-    kind: str       # "class" | "method" | "function" | "interface" | "struct" | "trait" | "enum" | "type"
+    kind: str
     name: str
     line: int
     signature: str
     parent: str = ""
 
 
-# ---- Python AST extractor ------------------------------------------------
-
 def _py_func_sig(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
-    try:
-        args_str = ast.unparse(node.args)
-    except Exception:  # noqa: BLE001
-        args_str = "..."
-    ret = ""
-    if node.returns is not None:
-        try:
-            ret = f" -> {ast.unparse(node.returns)}"
-        except Exception:  # noqa: BLE001
-            ret = ""
+    args_str = ast.unparse(node.args)
+    ret = f" -> {ast.unparse(node.returns)}" if node.returns is not None else ""
     return f"{prefix}{node.name}({args_str}){ret}"
 
 
 def _py_class_sig(node: ast.ClassDef) -> str:
     if node.bases:
-        bases: list[str] = []
-        for b in node.bases:
-            try:
-                bases.append(ast.unparse(b))
-            except Exception:  # noqa: BLE001
-                bases.append("...")
+        bases = [ast.unparse(b) for b in node.bases]
         return f"class {node.name}({', '.join(bases)})"
     return f"class {node.name}"
 
@@ -116,8 +100,6 @@ def _extract_python_symbols(text: str) -> list[Symbol]:
     visit_body(tree.body)
     return symbols
 
-
-# ---- Regex fallback extractors (.js/.ts/.tsx/.go/.rs) --------------------
 
 _JS_CONTROL_WORDS = frozenset({
     "if", "else", "for", "while", "switch", "catch", "finally", "return", "throw", "typeof", "delete", "new",
@@ -318,15 +300,6 @@ def extract_symbols(path: Path) -> list[Symbol]:
     return []
 
 
-# ---- Formatting & Tool implementations -----------------------------------
-
-def _rel(workdir: Path, p: Path) -> str:
-    try:
-        return p.relative_to(workdir).as_posix()
-    except ValueError:
-        return p.as_posix()
-
-
 def format_symbols(symbols: list[Symbol]) -> str:
     lines: list[str] = []
     for sym in symbols:
@@ -400,12 +373,6 @@ def _repo_map(args: dict, ctx: ToolContext) -> str:
     if truncated_reason:
         out += f"\n\n{truncated_reason}"
     return out
-
-
-def _async(fn):
-    async def run(args: dict, ctx: ToolContext) -> str:
-        return await asyncio.to_thread(fn, args, ctx)
-    return run
 
 
 SymbolOutline = Tool(

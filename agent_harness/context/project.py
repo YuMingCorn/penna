@@ -31,8 +31,6 @@ IMPORT_RX = re.compile(r"(?<![\w`])@((?:~/|\.{1,2}/|/)?[\w./\\-]+\.\w+)")
 MAX_IMPORT_DEPTH = 5
 
 
-# ---- 專案說明檔 ------------------------------------------------------------
-
 @dataclass
 class InstructionFile:
     path: Path
@@ -114,7 +112,6 @@ def instruction_blocks(files: list[InstructionFile], max_chars: int) -> tuple[li
     blocks = [[f.path, f.text] for f in files]
     total = sum(len(t) for _, t in blocks)
     dropped = 0
-    # 超過預算：從優先度最低（最前面）的檔案開始截
     i = 0
     while total > max_chars and i < len(blocks):
         over = total - max_chars
@@ -146,13 +143,11 @@ def render_instructions(files: list[InstructionFile], max_chars: int) -> str:
     return "\n".join(parts)
 
 
-# ---- Skill --------------------------------------------------------------
-
 @dataclass
 class Skill:
     name: str
     description: str
-    path: Path          # SKILL.md
+    path: Path
 
     def body(self) -> str:
         return strip_frontmatter(self.path.read_text(encoding="utf-8-sig", errors="replace"))
@@ -224,8 +219,6 @@ def render_skills(skills: dict[str, Skill]) -> str:
     return "\n".join(lines)
 
 
-# ---- 記憶 ----------------------------------------------------------------
-
 def memory_dirs(workdir: Path, home: Path) -> dict[str, Path]:
     return {"user": home / ".agent" / "memory", "project": workdir / ".agent" / "memory"}
 
@@ -250,8 +243,6 @@ def render_memory_index(dirs: dict[str, Path], max_lines: int) -> str:
             "學到值得跨對話保存的事實（使用者偏好、專案決策、環境資訊）時用 Memory 工具 write。\n"
             + "\n".join(sections) + "\n</memory>")
 
-
-# ---- 組合 ----------------------------------------------------------------
 
 @dataclass
 class ProjectContext:

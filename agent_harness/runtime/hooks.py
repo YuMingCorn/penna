@@ -33,24 +33,21 @@ from ..tools.shell import decode, kill_tree, spawn
 
 EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SubagentStop", "PreCompact",
           "SessionStart", "SessionEnd", "Notification", "TaskCompleted")
-# 哪個 payload 欄位拿來比對 matcher
 MATCH_FIELD = {"PreToolUse": "tool_name", "PostToolUse": "tool_name", "PreCompact": "trigger",
                "SessionStart": "source", "SessionEnd": "reason"}
 DEFAULT_TIMEOUT = 60
-OUTPUT_LIMIT = 10_000
 
 
 @dataclass
 class HookOutcome:
     """一個 hook 的結果（Python hook 直接回傳；shell hook 由 exit code 與 stdout JSON 轉成）。"""
-    block: bool = False                    # exit 2 或 {"decision": "block"}
-    reason: str = ""                       # 阻擋理由（給模型或使用者）
-    additional_context: str = ""           # 加進上下文的文字
-    permission_decision: str | None = None  # PreToolUse：allow | deny | ask
-    stop: bool = False                     # {"continue": false}：整個請求停止
+    block: bool = False
+    reason: str = ""
+    additional_context: str = ""
+    permission_decision: str | None = None
+    stop: bool = False
     stop_reason: str = ""
-    error: str = ""                        # 不阻擋的錯誤
-    output: str = ""                       # 原始 stdout（顯示用）
+    error: str = ""
 
 
 Func = Callable[[dict], "Awaitable[HookOutcome | str | None] | HookOutcome | str | None"]
@@ -64,7 +61,7 @@ class HookSpec:
     func: Func | None = None
     timeout: int = DEFAULT_TIMEOUT
     name: str = ""
-    source: str = ""                       # 來自哪個 settings 檔，或 "python"
+    source: str = ""
 
     def matches(self, value: str | None) -> bool:
         if self.event not in MATCH_FIELD or self.matcher in ("", "*"):
@@ -117,7 +114,7 @@ class HookResults:
 
 def parse_outcome(event: str, exit_code: int | None, stdout: str, stderr: str) -> HookOutcome:
     """把 shell hook 的 exit code 與輸出轉成 HookOutcome（Claude Code 相容）。"""
-    out = HookOutcome(output=stdout[:OUTPUT_LIMIT])
+    out = HookOutcome()
     if exit_code == 2:
         out.block, out.reason = True, (stderr.strip() or f"{event} hook 以 exit code 2 阻擋")
         return out
@@ -164,10 +161,8 @@ def _coerce(result: Any) -> HookOutcome:
 @dataclass
 class HookManager:
     specs: list[HookSpec] = field(default_factory=list)
-    workdir: Path | None = None        # 專案目錄；第一個掛上這個 HookManager 的 AgentContext 設定
-    errors: list[str] = field(default_factory=list)   # 設定檔中格式錯誤的條目
-
-    # ---- 註冊 -----------------------------------------------------------
+    workdir: Path | None = None
+    errors: list[str] = field(default_factory=list)
 
     @property
     def project_dir(self) -> Path:
@@ -212,7 +207,6 @@ class HookManager:
     def count(self, event: str | None = None) -> int:
         return sum(1 for s in self.specs if event is None or s.event == event)
 
-    # ---- 執行 -----------------------------------------------------------
     async def run(self, event: str, payload: dict) -> HookResults:
         value = payload.get(MATCH_FIELD.get(event, ""))
         specs = [s for s in self.specs if s.event == event and s.matches(value)]

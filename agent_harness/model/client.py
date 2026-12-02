@@ -16,6 +16,7 @@ import uuid
 from dataclasses import dataclass
 from typing import AsyncIterator, Protocol
 
+from ..context.config import FALLBACK_MODEL
 from ..runtime.events import Event, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart, Usage
 from ..model.thinking import ThinkSplitter
 
@@ -83,7 +84,7 @@ def extract_inline_tool_calls(text: str) -> list[tuple[str, dict]]:
         body = match.group(1).strip()
         try:
             obj = repair_tool_json(body)
-        except Exception:  # noqa: BLE001
+        except (json.JSONDecodeError, ValueError):
             continue
         name = str(obj.get("name") or "").strip()
         if not name:
@@ -92,7 +93,7 @@ def extract_inline_tool_calls(text: str) -> list[tuple[str, dict]]:
         if isinstance(raw_args, str):
             try:
                 args = repair_tool_json(raw_args)
-            except Exception:  # noqa: BLE001
+            except (json.JSONDecodeError, ValueError):
                 args = {}
         elif isinstance(raw_args, dict):
             args = raw_args
@@ -129,7 +130,7 @@ class ModelClient(Protocol):
 class OpenAIModel:
     def __init__(self, *, base_url: str, api_key: str, model: str = "",
                  temperature: float = 0.0, max_concurrency: int = 2,
-                 fallback_model: str = "qwen3.8-flash-next",
+                 fallback_model: str = FALLBACK_MODEL,
                  backend: str = "auto") -> None:
         from openai import AsyncOpenAI
 
@@ -184,7 +185,6 @@ class OpenAIModel:
 
         try:
             async with httpx.AsyncClient(headers=headers) as c:
-                # 1) OpenAI / vLLM / Strata / Ollama 相容的 /v1/models
                 try:
                     r = await c.get(root + "/v1/models", timeout=_rem())
                     if r.status_code == 200:
@@ -203,10 +203,9 @@ class OpenAIModel:
                 except (httpx.ConnectError, httpx.ConnectTimeout) as e:
                     last_err = str(e)
                     unreachable = True
-                except Exception as e:  # noqa: BLE001
+                except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
                     last_err = str(e)
 
-                # 2) llama.cpp / Strata 的 /props
                 if not unreachable and time.monotonic() < deadline and (
                     ctx_tokens is None or self.backend in ("auto", "strata", "llama.cpp")
                 ):
@@ -223,10 +222,9 @@ class OpenAIModel:
                     except (httpx.ConnectError, httpx.ConnectTimeout) as e:
                         last_err = last_err or str(e)
                         unreachable = True
-                    except Exception as e:  # noqa: BLE001
+                    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
                         last_err = last_err or str(e)
 
-                # 3) Ollama 的 /api/tags 與 /api/show
                 if not unreachable and time.monotonic() < deadline and (
                     ctx_tokens is None or not models or self.backend == "ollama"
                 ):
@@ -245,9 +243,9 @@ class OpenAIModel:
                                 r2 = await c.post(root + "/api/show", json={"name": target_model}, timeout=_rem())
                                 if r2.status_code == 200:
                                     ctx_tokens = _extract_ollama_context(r2.json())
-                    except Exception as e:  # noqa: BLE001
+                    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
                         last_err = last_err or str(e)
-        except Exception as e:  # noqa: BLE001
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
             last_err = str(e)
 
         latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
@@ -273,10 +271,13 @@ class OpenAIModel:
     async def resolve_name(self) -> str:
         """模型名留空時向 /models 查詢第一個；查不到用預設名。"""
         if not self.name:
+            import httpx
+            import openai
+
             try:
                 page = await self.client.models.list()
                 self.name = page.data[0].id if page.data else self.fallback_model
-            except Exception:  # noqa: BLE001
+            except (openai.OpenAIError, httpx.HTTPError, OSError, RuntimeError):
                 self.name = self.fallback_model
         return self.name
 
@@ -323,7 +324,7 @@ class OpenAIModel:
                     await asyncio.sleep(wait)
 
             splitter = ThinkSplitter()
-            seen: dict[int, str] = {}  # index -> tool call id
+            seen: dict[int, str] = {}
             text_buf: list[str] = []
             async for chunk in resp:
                 if getattr(chunk, "usage", None):

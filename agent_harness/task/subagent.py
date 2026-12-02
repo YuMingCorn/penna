@@ -30,7 +30,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
     counter = itertools.count(1)
 
     async def run(args: dict, tctx: ToolContext) -> ToolOutput:
-        from ..runtime.loop import AgentContext, query  # 避免循環匯入
+        from ..runtime.loop import AgentContext, query
 
         parent: AgentContext | None = tctx.agent
         if parent is None:
@@ -41,20 +41,20 @@ def agent_tool(max_turns: int = 50) -> Tool:
             return ToolOutput("Error: prompt is required", True)
         name = f"{parent.agent_name}.sub{next(counter)}" if parent.agent_name != "lead" else f"sub{next(counter)}"
 
-        tools = ToolRegistry().add(*(t for t in parent.tools.tools.values() if t.name not in EXCLUDED_TOOLS))
         node_hint = str(args.get("node") or args.get("tier") or "").strip()
-        pool = getattr(parent, "model_pool", None)
+        pool = parent.model_pool
         if pool is not None:
             child_model = pool.for_tier(node_hint) if node_hint else pool.for_role("subagent")
         else:
             child_model = parent.model
-        child = AgentContext(
-            workdir=parent.workdir, model=child_model, tools=tools, permissions=parent.permissions,
-            jobs=parent.jobs, agent_name=name, max_turns=min(parent.max_turns, max_turns),
-            system_prompt_extra=SUBAGENT_PROMPT, compaction=replace(parent.compaction),
-            hooks=parent.hooks, project=parent.project, tasks=parent.tasks, stop_event="SubagentStop",
-            browser=parent.browser, worktrees=parent.worktrees, language=parent.language,
-            usage=parent.usage, model_pool=pool)
+        child = parent.spawn_child(
+            name,
+            model=child_model,
+            exclude_tools=EXCLUDED_TOOLS,
+            max_turns=min(parent.max_turns, max_turns),
+            system_prompt_extra=SUBAGENT_PROMPT,
+            stop_event="SubagentStop",
+        )
         parent_session: Session | None = tctx.session
         if parent_session is not None:
             sess = Session(parent_session.path.with_name(f"{parent_session.id}.{name}.jsonl"),
@@ -66,7 +66,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
         done: ev.Done | None = None
         async for e in query(prompt, ctx=child, session=sess, can_use_tool=tctx.can_use_tool):
             if tctx.emit is not None:
-                tctx.emit(e)            # e.agent 已是子 agent 的名字
+                tctx.emit(e)
             if isinstance(e, ev.Done):
                 done = e
         final = (done.final_text if done else "").strip()
