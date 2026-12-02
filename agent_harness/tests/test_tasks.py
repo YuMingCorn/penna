@@ -85,7 +85,7 @@ def test_stale_lock_is_broken(tmp_path):
     st = TaskStore.for_workdir(tmp_path)
     st.root.mkdir(parents=True)
     lock = st.root / ".lock"
-    lock.write_text("123")
+    lock.write_text("123", encoding="utf-8")
     old = time.time() - 120
     os.utime(lock, (old, old))
     assert st.create("x").id == "1"
@@ -123,7 +123,7 @@ async def test_task_tools_no_permission_and_events(tmp_path):
     results = of(events, ev.ToolResult)
     assert results[2].is_error and "擋住" in results[2].content
     assert "✓ #1 寫測試" in results[5].content
-    assert json.loads((tmp_path / ".agent/tasks/default/1.json").read_text())["result"] == "3 個測試"
+    assert json.loads((tmp_path / ".agent/tasks/default/1.json").read_text(encoding="utf-8"))["result"] == "3 個測試"
 
 
 @pytest.mark.asyncio
@@ -151,7 +151,7 @@ async def test_task_reminder_after_three_turns(tmp_path):
 
 @pytest.mark.asyncio
 async def test_subagent_runs_with_own_context_and_returns_report(tmp_path):
-    (tmp_path / "a.py").write_text("x = 1\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     model = FakeModel(
         call("Agent", {"description": "找 x 的定義", "prompt": "在專案裡找出 x 定義在哪個檔案"}),   # lead
         call("Grep", {"pattern": "x ="}, "s1"),                                                     # sub1
@@ -188,7 +188,7 @@ async def test_subagent_permission_goes_through_parent_callback(tmp_path):
         return PermissionResult(True)
 
     events = await collect(query("x", ctx=ctx, session=s, can_use_tool=answer))
-    assert asked == [("sub1", "Write")] and (tmp_path / "out.txt").read_text() == "hi"
+    assert asked == [("sub1", "Write")] and (tmp_path / "out.txt").read_text(encoding="utf-8") == "hi"
     assert of(events, ev.PermissionRequest)[0].agent == "sub1"
 
 

@@ -80,7 +80,7 @@ async def test_claim_creates_worktree_and_commit_required(tmp_path):
     created = [e for e in ev1 if isinstance(e, ev.WorktreeCreated)]
     assert created and created[0].branch == "agent/task-1" and wt.is_dir()
     assert str(wt) in results(ev1)[0].content and "Commit your work" in results(ev1)[0].content
-    assert ".agent/" in (tmp_path / ".git/info/exclude").read_text()
+    assert ".agent/" in (tmp_path / ".git/info/exclude").read_text(encoding="utf-8")
     assert "agent/task-1" in git(tmp_path, "branch")
     # 改了但沒 commit：不能完成
     (wt / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
@@ -89,7 +89,7 @@ async def test_claim_creates_worktree_and_commit_required(tmp_path):
     git(wt, "commit", "-qam", "fix add")
     res = results(await run(ctx, s))
     assert not res[0].is_error and ctx.tasks.get("1").status == "completed"
-    assert "a - b" in (tmp_path / "calc.py").read_text()        # 主目錄還沒變
+    assert "a - b" in (tmp_path / "calc.py").read_text(encoding="utf-8")        # 主目錄還沒變
 
 
 @pytest.mark.asyncio
@@ -122,7 +122,7 @@ async def test_merge_success_removes_worktree_keeps_branch(tmp_path):
     res = results(events)
     assert not res[0].is_error, res[0].content
     assert asked == [("MergeTaskWorktree", []), ("MergeTaskWorktree", [])]
-    assert "a + b" in (tmp_path / "calc.py").read_text()
+    assert "a + b" in (tmp_path / "calc.py").read_text(encoding="utf-8")
     assert not wt.path.exists() and "agent/task-1" in git(tmp_path, "branch")
     assert any(isinstance(e, ev.WorktreeRemoved) and e.merged for e in events)
     assert "Merge task #1" in git(tmp_path, "log", "-1", "--format=%s")
@@ -141,8 +141,8 @@ def test_merge_conflict_aborts_and_dirty_main_refused(tmp_path):
     res = mgr.merge("1")
     assert not res.ok and res.conflicts == ["calc.py"]
     assert not git(tmp_path, "status", "--porcelain").strip()    # .agent/ 已在 info/exclude，主目錄乾淨
-    assert "# main" in (tmp_path / "calc.py").read_text()       # merge --abort 後主目錄維持原狀
-    (wt.path / "new.txt").write_text("x")
+    assert "# main" in (tmp_path / "calc.py").read_text(encoding="utf-8")       # merge --abort 後主目錄維持原狀
+    (wt.path / "new.txt").write_text("x", encoding="utf-8")
     with pytest.raises(WorktreeError, match="不刪除"):
         mgr.remove("1")                                         # 髒的 worktree 永遠不刪
     assert wt.path.exists()
@@ -154,16 +154,16 @@ async def test_conflict_via_tool_marks_needs_attention(tmp_path):
     ctx, s = make(tmp_path, FakeModel(call("MergeTaskWorktree", {"taskId": "1"}), text("x")))
     ctx.tasks.create("t", isolation="worktree")
     wt = ctx.worktrees.ensure("1")
-    (wt.path / "calc.py").write_text("A\n")
+    (wt.path / "calc.py").write_text("A\n", encoding="utf-8")
     git(wt.path, "commit", "-qam", "a")
-    (tmp_path / "calc.py").write_text("B\n")
+    (tmp_path / "calc.py").write_text("B\n", encoding="utf-8")
     git(tmp_path, "commit", "-qam", "b")
     ctx.tasks.claim("1", "lead")
     ctx.tasks.update("1", status="completed")
     res = results(await run(ctx, s))
     assert res[0].is_error and "衝突" in res[0].content and "calc.py" in res[0].content
     assert ctx.tasks.get("1").status == "needs_attention"
-    assert (tmp_path / "calc.py").read_text() == "B\n" and wt.path.exists()
+    assert (tmp_path / "calc.py").read_text(encoding="utf-8") == "B\n" and wt.path.exists()
 
 
 @pytest.mark.asyncio
@@ -186,7 +186,7 @@ async def test_teammate_works_inside_worktree(tmp_path):
     await until(lambda: ctx.tasks.get("1").status == "completed", timeout=15)
     await until(lambda: m.state == "idle", timeout=15)
     wt = tmp_path / ".agent/worktrees/task-1"
-    assert (wt / "feature.txt").read_text() == "hello"
+    assert (wt / "feature.txt").read_text(encoding="utf-8") == "hello"
     assert not (tmp_path / "feature.txt").exists()
     assert "feature" in git(tmp_path, "log", "agent/task-1", "-1", "--format=%s")
     assert m.ctx.workdir == tmp_path.resolve() and ctx.hooks.workdir == hooks_dir   # 做完換回主目錄
@@ -214,7 +214,7 @@ def test_workdir_in_repo_subdirectory(tmp_path):
     repo(tmp_path)
     sub = tmp_path / "pkg"
     sub.mkdir()
-    (sub / "m.py").write_text("x = 1\n")
+    (sub / "m.py").write_text("x = 1\n", encoding="utf-8")
     git(tmp_path, "add", ".")
     git(tmp_path, "commit", "-qm", "pkg")
     mgr = WorktreeManager(sub)

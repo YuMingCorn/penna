@@ -74,10 +74,21 @@ def _clone(url: str, into: Path) -> None:
 
 
 def _is_link(path: Path) -> bool:
-    return path.is_symlink() or bool(getattr(os.path, "isjunction", lambda _p: False)(path))
+    """symlink 或 Windows junction。Python 3.11 沒有 os.path.isjunction，改看 reparse tag。"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    tag = getattr(st, "st_reparse_tag", 0)
+    return bool(tag) and tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 
 
-def _clear_readonly(func, path, _exc) -> None:
+def _clear_readonly(func, path, exc) -> None:
+    """rmtree 的錯誤處理：只對「刪不掉」的唯讀檔取消唯讀後重試；其他錯誤照常丟出。"""
+    if func not in (os.unlink, os.remove, os.rmdir):
+        raise exc[1] if isinstance(exc, tuple) else exc
     os.chmod(path, stat.S_IWRITE)
     func(path)
 

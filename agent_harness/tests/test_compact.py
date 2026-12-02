@@ -60,7 +60,7 @@ def test_thresholds_follow_small_windows():
 
 @pytest.mark.asyncio
 async def test_clear_layer_replaces_old_tool_outputs(tmp_path):
-    (tmp_path / "big.txt").write_text("y" * 3000)
+    (tmp_path / "big.txt").write_text("y" * 3000, encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "big.txt"}, "c1"),
                       call("Read", {"file_path": "big.txt"}, "c2"),
                       text("讀完了"))
@@ -78,7 +78,7 @@ async def test_clear_layer_replaces_old_tool_outputs(tmp_path):
 
 @pytest.mark.asyncio
 async def test_summary_layer_and_resume_from_compact_record(tmp_path):
-    (tmp_path / "big.txt").write_text("z" * 4000)
+    (tmp_path / "big.txt").write_text("z" * 4000, encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "big.txt"}),
                       text("摘要：使用者要讀 big.txt，已讀完。"),   # 摘要用的那一次呼叫
                       text("繼續完成"))
@@ -207,4 +207,4 @@ async def test_permission_request_carries_always_suggestion(tmp_path):
 
     await collect(query("commit", ctx=ctx, session=s, can_use_tool=answer))
     assert seen[0].suggestion == ["Bash(git commit:*)"] and seen[0].persist
-    assert "git commit:*" in (tmp_path / ".agent/settings.local.json").read_text()
+    assert "git commit:*" in (tmp_path / ".agent/settings.local.json").read_text(encoding="utf-8")

@@ -93,7 +93,7 @@ def fake_server(monkeypatch):
 @pytest.mark.asyncio
 async def test_openai_model_end_to_end(tmp_path, fake_server):
     base_url, requests = fake_server
-    (tmp_path / "a.txt").write_text("hi")
+    (tmp_path / "a.txt").write_text("hi", encoding="utf-8")
     model = OpenAIModel(base_url=base_url, api_key="local")
     ctx = AgentContext(workdir=tmp_path, model=model)
     events = [e async for e in query("讀 a.txt", ctx=ctx, session=Session.create(tmp_path))]

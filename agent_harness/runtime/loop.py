@@ -546,7 +546,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
     overflow_retried = False
     failures: dict[tuple[str, str], int] = {}
     stop_continuations = 0
-    request_started = time.monotonic()
+    request_started = time.perf_counter()
     executor: StreamingToolExecutor | None = None
     ordered: list[ToolCallState] = []     # 最近一輪的呼叫；取消時要把已有結果的寫進對話
     install_hook_runners(ctx)
@@ -625,7 +625,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                 break
             yield out(ev.TurnStart(turn=turns))
             turns += 1
-            turn_started = time.monotonic()
+            turn_started = time.perf_counter()
             turn_base = (usage_total["prompt_tokens"], usage_total["completion_tokens"])
 
             def turn_usage() -> dict:
@@ -727,7 +727,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                                                        warning.pattern if warning.channel == "thinking" else "")
                 session.append(msg)
                 tu = turn_usage()
-                turn_dur = time.monotonic() - turn_started
+                turn_dur = time.perf_counter() - turn_started
                 ctx.usage.turn(name, tu, turns=turns, tool_calls=0, duration_s=turn_dur,
                                stop_reason=REPETITION_ABORT)
                 yield out(ev.TurnEnd(turn=turns - 1, stop_reason=REPETITION_ABORT,
@@ -756,7 +756,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
             session.append(msg)
 
             tu = turn_usage()
-            turn_dur = time.monotonic() - turn_started
+            turn_dur = time.perf_counter() - turn_started
             turn_stop = "tool_use" if ordered else "end_turn"
             hook_stop: list[str] = []
             results, hook_events = await run_hooks(ctx, session, "ModelResponse", turn=turns - 1, text=final_text,
@@ -823,12 +823,12 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                 session.append(tool_message(c))
         session.repair()
         ctx.consume_interrupt()
-        ctx.usage.request(name, usage_total, turns, stop, duration_s=time.monotonic() - request_started)
+        ctx.usage.request(name, usage_total, turns, stop, duration_s=time.perf_counter() - request_started)
         raise
     ctx.consume_interrupt()           # 最後一個檢查點之後才到的中斷要求：這次請求已結束，不留給下一次
     if stop == "interrupted":
         session.repair()
-    duration = time.monotonic() - request_started
+    duration = time.perf_counter() - request_started
     ctx.usage.request(name, usage_total, turns, stop, duration_s=duration)
     yield out(ev.Done(final_text=final_text, stop_reason=stop, turns=turns, usage=usage_total,
                       duration_s=duration, terminal=ev.make_terminal(stop, **details)))

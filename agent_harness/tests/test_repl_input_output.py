@@ -32,10 +32,10 @@ def _session(tmp_path, monkeypatch, **kw):
 
 def test_at_path_lists_one_level_dirs_first(tmp_path):
     (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "deep.py").write_text("")
-    (tmp_path / "a.txt").write_text("")
+    (tmp_path / "src" / "deep.py").write_text("", encoding="utf-8")
+    (tmp_path / "a.txt").write_text("", encoding="utf-8")
     (tmp_path / "node_modules").mkdir()
-    (tmp_path / ".hidden").write_text("")
+    (tmp_path / ".hidden").write_text("", encoding="utf-8")
     assert il.at_path_candidates(tmp_path, "") == [("src/", True), ("a.txt", False)]
     assert il.at_path_candidates(tmp_path, "src/") == [("src/deep.py", False)]
     assert il.at_path_candidates(tmp_path, "S") == [("src/", True)]
@@ -45,12 +45,12 @@ def test_at_path_lists_one_level_dirs_first(tmp_path):
 
 def test_at_path_caps_entries(tmp_path):
     for i in range(il.AT_PATH_MAX_ENTRIES + 20):
-        (tmp_path / f"f{i:04}.txt").write_text("")
+        (tmp_path / f"f{i:04}.txt").write_text("", encoding="utf-8")
     assert len(il.at_path_candidates(tmp_path, "")) == il.AT_PATH_MAX_ENTRIES
 
 
 def test_completer_merges_at_and_slash(tmp_path, monkeypatch):
-    (tmp_path / "README.md").write_text("")
+    (tmp_path / "README.md").write_text("", encoding="utf-8")
     _, session = _session(tmp_path, monkeypatch)
     comp = session.completer
     hits = list(comp.get_completions(_doc("看 @RE"), None))
@@ -67,7 +67,7 @@ def test_history_file_written(tmp_path, monkeypatch):
 
 def test_history_falls_back_to_memory_on_oserror(tmp_path, monkeypatch):
     blocker = tmp_path / "home"
-    blocker.write_text("not a dir")
+    blocker.write_text("not a dir", encoding="utf-8")
     monkeypatch.setenv("GIGA_HOME", str(blocker))
     from prompt_toolkit.history import InMemoryHistory
     assert isinstance(il.InputRouter(None)._make_history(), InMemoryHistory)

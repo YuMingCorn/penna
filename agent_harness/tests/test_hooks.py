@@ -38,7 +38,9 @@ def of(events, cls):
 def script(tmp_path: Path, name: str, body: str) -> str:
     """寫一個 Python hook 腳本，回傳可在任何 shell 執行的指令。"""
     p = tmp_path / name
-    p.write_text("import json, sys\npayload = json.load(sys.stdin)\n" + body, encoding="utf-8")
+    # 子程序的 stdout/stderr 預設用系統編碼（GitHub 的 Windows 是 cp1252，中文會變成 \uXXXX）；hook 輸出約定是 UTF-8
+    p.write_text("import json, sys\nsys.stdout.reconfigure(encoding='utf-8')\nsys.stderr.reconfigure(encoding='utf-8')\n"
+                 "payload = json.load(sys.stdin)\n" + body, encoding="utf-8")
     cmd = f'"{PY}" "{p}"'
     # hook 指令在 Bash 工具同一個 shell 裡執行；PowerShell 要用 & 才會執行帶引號的路徑
     return "& " + cmd if current_shell().kind == "powershell" else cmd
@@ -68,7 +70,7 @@ def test_matcher_and_settings_loading(tmp_path):
         "PreToolUse": [{"matcher": "Bash|Edit", "hooks": [{"type": "command", "command": "echo hi", "timeout": 5}]}],
         "Bogus": [],
         "Stop": [{"hooks": [{"type": "prompt"}]}],
-    }}))
+    }}), encoding="utf-8")
     s = load_settings(tmp_path, home=tmp_path / "nohome")
     m = HookManager(workdir=tmp_path)
     m.load_settings(s.hooks)
@@ -88,7 +90,7 @@ async def test_shell_hook_receives_payload_and_env(tmp_path):
     m.add_command("PreToolUse", cmd)
     res = await m.run("PreToolUse", {"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "ls"}})
     assert res.runs[0].exit_code == 0
-    seen = json.loads(out.read_text())
+    seen = json.loads(out.read_text(encoding="utf-8"))
     assert seen["hook_event_name"] == "PreToolUse" and seen["tool_input"] == {"command": "ls"}
     assert seen["cwd"] == str(tmp_path) and seen["env"] == str(tmp_path)
 
@@ -136,13 +138,13 @@ async def test_pre_tool_use_permission_decisions(tmp_path):
         return PermissionResult(True)
 
     await collect(query("x", ctx=ctx, session=s, can_use_tool=answer))
-    assert (tmp_path / "a.txt").read_text() == "x"
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "x"
     assert asked == ["Read"]     # Write 被 hook 放行，Read 被 hook 改成詢問
 
 
 @pytest.mark.asyncio
 async def test_hook_allow_cannot_override_deny_rule(tmp_path):
-    (tmp_path / "secret.txt").write_text("s")
+    (tmp_path / "secret.txt").write_text("s", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "secret.txt"}), text("ok"))
     ctx, s = make(tmp_path, model, deny=["Read(secret.txt)"])
     ctx.hooks.add("PreToolUse", lambda p: HookOutcome(permission_decision="allow"))
@@ -152,7 +154,7 @@ async def test_hook_allow_cannot_override_deny_rule(tmp_path):
 
 @pytest.mark.asyncio
 async def test_post_tool_use_feedback_appended(tmp_path):
-    (tmp_path / "a.py").write_text("x=1\n")
+    (tmp_path / "a.py").write_text("x=1\n", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "a.py"}), text("ok"))
     ctx, s = make(tmp_path, model)
     ctx.hooks.add_command("PostToolUse", script(tmp_path, "lint.py",

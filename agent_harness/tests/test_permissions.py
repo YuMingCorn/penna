@@ -89,11 +89,11 @@ def test_auto_allow_tools(tmp_path):
 def test_settings_merge(tmp_path):
     home = tmp_path / "home"
     (home / ".agent").mkdir(parents=True)
-    (home / ".agent/settings.json").write_text('{"permissions": {"allow": ["Bash(make)"]}}')
+    (home / ".agent/settings.json").write_text('{"permissions": {"allow": ["Bash(make)"]}}', encoding="utf-8")
     wd = tmp_path / "proj"
     (wd / ".agent").mkdir(parents=True)
-    (wd / ".agent/settings.json").write_text('{"permissions": {"deny": ["Read(*.env)"], "defaultMode": "plan"}}')
-    (wd / ".agent/settings.local.json").write_text("{broken")
+    (wd / ".agent/settings.json").write_text('{"permissions": {"deny": ["Read(*.env)"], "defaultMode": "plan"}}', encoding="utf-8")
+    (wd / ".agent/settings.local.json").write_text("{broken", encoding="utf-8")
     s = load_settings(wd, home)
     assert s.allow == ["Bash(make)"] and s.deny == ["Read(*.env)"] and s.default_mode == "plan"
     assert len(s.errors) == 1
@@ -180,13 +180,13 @@ def test_always_persists_to_local_settings(tmp_path):
 def test_add_local_allow_keeps_other_keys_and_refuses_broken(tmp_path):
     p = tmp_path / ".agent/settings.local.json"
     p.parent.mkdir()
-    p.write_text('{"hooks": {"x": 1}, "permissions": {"allow": ["Bash(make)"]}}')
+    p.write_text('{"hooks": {"x": 1}, "permissions": {"allow": ["Bash(make)"]}}', encoding="utf-8")
     assert add_local_allow(p, ["Bash(make)", "Bash(git add:*)"])
     import json
-    data = json.loads(p.read_text())
+    data = json.loads(p.read_text(encoding="utf-8"))
     assert data["hooks"] == {"x": 1} and data["permissions"]["allow"] == ["Bash(make)", "Bash(git add:*)"]
-    p.write_text("{broken")
-    assert not add_local_allow(p, ["Bash(x)"]) and p.read_text() == "{broken"
+    p.write_text("{broken", encoding="utf-8")
+    assert not add_local_allow(p, ["Bash(x)"]) and p.read_text(encoding="utf-8") == "{broken"
 
 
 def test_settings_with_utf8_bom(tmp_path):

@@ -48,7 +48,7 @@ async def collect(gen) -> list[ev.Event]:
 
 @pytest.mark.asyncio
 async def test_steering_injected_after_tool_results(tmp_path):
-    (tmp_path / "a.txt").write_text("hello\n")
+    (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "a.txt"}, id_="t1"), text("done"))
     ctx, s = make(tmp_path, model, steer=once(["改用 tab 縮排"]))
     events = await collect(query("幫我改這個檔", ctx=ctx, session=s))
@@ -68,7 +68,7 @@ async def test_steering_injected_after_tool_results(tmp_path):
 
 @pytest.mark.asyncio
 async def test_multiple_lines_merge_into_one_user_message(tmp_path):
-    (tmp_path / "a.txt").write_text("hello\n")
+    (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "a.txt"}, id_="t1"), text("done"))
     ctx, s = make(tmp_path, model, steer=once(["先跑測試", "不要動 README", "  "]))
     await collect(query("go", ctx=ctx, session=s))
@@ -81,7 +81,7 @@ async def test_multiple_lines_merge_into_one_user_message(tmp_path):
 async def test_injection_sits_before_the_next_model_call(tmp_path):
     """注入點在上一輪 tool results 之後、這一輪請求之前：
     位置錯了會插進 tool_use 與 tool_result 中間，`session.repair()` 的前提就破了。"""
-    (tmp_path / "a.txt").write_text("hello\n")
+    (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "a.txt"}, id_="t1"), text("done"))
     ctx, s = make(tmp_path, model, steer=once(["改用 tab"]))
     await collect(query("go", ctx=ctx, session=s))
@@ -91,7 +91,7 @@ async def test_injection_sits_before_the_next_model_call(tmp_path):
 
 @pytest.mark.asyncio
 async def test_no_steer_means_no_injection(tmp_path):
-    (tmp_path / "a.txt").write_text("hello\n")
+    (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "a.txt"}, id_="t1"), text("done"))
     ctx, s = make(tmp_path, model)          # 沒掛 steer（-p、非互動都是這樣）
     events = await collect(query("go", ctx=ctx, session=s))
@@ -101,7 +101,7 @@ async def test_no_steer_means_no_injection(tmp_path):
 
 @pytest.mark.asyncio
 async def test_steer_failure_does_not_break_request(tmp_path):
-    (tmp_path / "a.txt").write_text("hello\n")
+    (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
 
     def boom() -> list[str]:
         raise RuntimeError("輸入層壞了")

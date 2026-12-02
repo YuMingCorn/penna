@@ -28,7 +28,7 @@ def wait_for(path: Path, timeout: float = 20.0) -> None:
 def touch(path: str | None) -> None:
     if path:
         tmp = Path(path + ".tmp")
-        tmp.write_text(str(os.getpid()))
+        tmp.write_text(str(os.getpid()), encoding="utf-8")
         tmp.replace(path)
 
 

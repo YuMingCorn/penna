@@ -185,8 +185,8 @@ class TaskStore:
 
     def _next_id(self) -> str:
         p = self.root / ".next_id"
-        n = int(p.read_text()) if p.is_file() else max([int(t.id) for t in self._all() if t.id.isdigit()] or [0]) + 1
-        p.write_text(str(n + 1))
+        n = int(p.read_text(encoding="utf-8")) if p.is_file() else max([int(t.id) for t in self._all() if t.id.isdigit()] or [0]) + 1
+        p.write_text(str(n + 1), encoding="utf-8")
         return str(n)
 
     def _check_graph(self, task_id: str, blocked_by: list[str], tasks: dict[str, Task]) -> None:

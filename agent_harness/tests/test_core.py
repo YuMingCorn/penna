@@ -45,7 +45,7 @@ async def test_plain_answer_streams_and_ends(tmp_path):
 
 
 async def test_usage_ledger_tracks_calls_tools_and_requests(tmp_path):
-    (tmp_path / "a.txt").write_text("hello\n")
+    (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "a.txt"}, id_="t1"),
                       [ev.TextDelta(text="done"), ev.Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120)])
     ctx, s = make(tmp_path, model)
@@ -59,7 +59,7 @@ async def test_usage_ledger_tracks_calls_tools_and_requests(tmp_path):
 
 
 async def test_read_tool_roundtrip(tmp_path):
-    (tmp_path / "a.txt").write_text("hello\n")
+    (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "a.txt"}), text("內容是 hello"))
     ctx, s = make(tmp_path, model)
     events = await collect(query("讀 a.txt", ctx=ctx, session=s))
@@ -84,7 +84,7 @@ async def test_write_asks_and_user_allows(tmp_path):
     # 事件先送出，回呼後才有決定
     kinds = [type(e) for e in events]
     assert kinds.index(ev.PermissionRequest) < kinds.index(ev.PermissionDecision)
-    assert (tmp_path / "b.txt").read_text() == "x"
+    assert (tmp_path / "b.txt").read_text(encoding="utf-8") == "x"
 
 
 async def test_user_denies_with_reason(tmp_path):
@@ -148,8 +148,8 @@ async def test_unknown_tool(tmp_path):
 
 
 async def test_parallel_reads_keep_order(tmp_path):
-    (tmp_path / "a.txt").write_text("A")
-    (tmp_path / "b.txt").write_text("B")
+    (tmp_path / "a.txt").write_text("A", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("B", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "a.txt"}, "c1", 0) + call("Read", {"file_path": "b.txt"}, "c2", 1),
                       text("ok"))
     ctx, s = make(tmp_path, model)
@@ -183,10 +183,9 @@ async def test_background_job_notification_injected(tmp_path):
     ctx, s = make(tmp_path, model, allow=["Bash(echo:*)"])
     events = await collect(query("跑背景", ctx=ctx, session=s))
     assert "bg_1" in of(events, ev.ToolResult)[0].content
-    for _ in range(50):
-        if ctx.jobs.notices:
-            break
-        await asyncio.sleep(0.05)
+    # 等背景工作真的結束，而不是固定等 2.5 秒：慢的 CI 機器上 2.5 秒不夠（Ubuntu 3.11 曾失敗）
+    await asyncio.wait_for(ctx.jobs.jobs["bg_1"].task, 30)
+    assert ctx.jobs.notices
     events2 = await collect(query("結果呢", ctx=ctx, session=s))
     assert of(events2, ev.BackgroundJobDone)[0].job_id == "bg_1"
     last_user = [m for m in model.requests[2] if m["role"] == "user"][-1]["content"]

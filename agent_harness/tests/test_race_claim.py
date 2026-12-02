@@ -43,7 +43,7 @@ def kill_and_wait_gone(proc: subprocess.Popen, pid_file: Path) -> int:
     """Kill a child and wait until the pid it wrote itself is gone (on Windows Popen holds a launcher)."""
     from agent_harness.task.store import _process_gone
 
-    real_pid = int(pid_file.read_text())
+    real_pid = int(pid_file.read_text(encoding="utf-8"))
     proc.kill()
     proc.wait(10)
     deadline = time.monotonic() + 10
@@ -99,7 +99,7 @@ def test_two_processes_released_together_claim_same_task_one_winner(tmp_path):
             specs.append((name, p, ready, out))
         for _, p, ready, _ in specs:
             assert wait_for_file(ready, procs=[p]), kids.output(p)
-        gate.write_text("go")
+        gate.write_text("go", encoding="utf-8")
         for _, p, _, out in specs:
             assert wait_for_file(out, procs=[p]), kids.output(p)
         res = {name: read_json(out) for name, _, _, out in specs}
@@ -143,9 +143,9 @@ def test_killed_lock_holder_then_two_processes_reclaim_stale_lock_one_winner(tmp
         b = kids.start("claim", str(store.root), "--agent", "b", "--tasks", t.id, "--out", str(b_out),
                        "--pause-write-signal", str(b_in), "--pause-write-wait", str(b_go), "--linger")
         assert wait_for_any([b_in, b_out], procs=[b]), kids.output(b)
-        a_go.write_text("go")
+        a_go.write_text("go", encoding="utf-8")
         wait_for_file(a_out, timeout=2.0, procs=[a])
-        b_go.write_text("go")
+        b_go.write_text("go", encoding="utf-8")
         for name, p, out in (("a", a, a_out), ("b", b, b_out)):
             assert wait_for_file(out, procs=[p]), (name, kids.output(p))
         results = {"a": read_json(a_out)[t.id], "b": read_json(b_out)[t.id]}
@@ -173,7 +173,7 @@ def test_live_process_inside_critical_section_blocks_second_claim(tmp_path):
         assert wait_for_file(q_ready, procs=[second]), kids.output(second)
         # 只有「在一段時間內沒有發生」這個否定結論需要等待；上限 1 秒遠小於鎖的 10 秒逾時。
         assert not wait_for_file(q_out, timeout=1.0, procs=[second]), "second claim finished inside the lock"
-        p_go.write_text("go")
+        p_go.write_text("go", encoding="utf-8")
         for name, p, out in (("p", first, p_out), ("q", second, q_out)):
             assert wait_for_file(out, procs=[p]), (name, kids.output(p))
         results = {"p": read_json(p_out)[t.id], "q": read_json(q_out)[t.id]}
@@ -314,7 +314,7 @@ def test_claim_by_live_other_process_is_still_refused(tmp_path):
                             "--tasks", t.id, "--ready", str(ready))
         assert wait_for_file(ready, procs=[holder]), kids.output(holder)
         held = store.get(t.id)
-        assert (held.ownerPid, held.ownerHost) == (int(ready.read_text()), socket.gethostname())
+        assert (held.ownerPid, held.ownerHost) == (int(ready.read_text(encoding="utf-8")), socket.gethostname())
         with pytest.raises(TaskError, match="live-agent"):
             store.claim(t.id, "heir")
         assert store.get(t.id).owner == "live-agent"

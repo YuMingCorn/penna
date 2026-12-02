@@ -114,7 +114,7 @@ def pid_alive(pid: int) -> bool:
         return True
     stat = Path(f"/proc/{pid}/stat")
     if stat.exists():                      # a zombie is dead for our purpose
-        return stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        return stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0] != "Z"
     return True
 
 
@@ -155,8 +155,8 @@ def shell_command(*argv: str) -> str:
 
 async def test_cancel_running_bash_kills_whole_process_tree(tmp_path):
     baseline = set(asyncio.all_tasks())
-    (tmp_path / "parent.py").write_text(PARENT_SCRIPT)
-    (tmp_path / "child.py").write_text(CHILD_SCRIPT)
+    (tmp_path / "parent.py").write_text(PARENT_SCRIPT, encoding="utf-8")
+    (tmp_path / "child.py").write_text(CHILD_SCRIPT, encoding="utf-8")
     pid_files = [tmp_path / "parent.pid", tmp_path / "child.pid"]
     command = shell_command(sys.executable, str(tmp_path / "parent.py"), str(tmp_path))
     model = FakeModel(call("Bash", {"command": command}, "c1"), text("never reached"))
@@ -169,7 +169,7 @@ async def test_cancel_running_bash_kills_whole_process_tree(tmp_path):
 
         async def watch_pid_files():
             deadline = time.monotonic() + 8
-            while not all(p.is_file() and p.read_text().strip() for p in pid_files):
+            while not all(p.is_file() and p.read_text(encoding="utf-8").strip() for p in pid_files):
                 if time.monotonic() > deadline:
                     return
                 await asyncio.sleep(0.01)
@@ -179,7 +179,7 @@ async def test_cancel_running_bash_kills_whole_process_tree(tmp_path):
         task = run_query("run it", ctx, session)
         await cancel_at(gate, task)
         await watcher
-        pids = [int(p.read_text()) for p in pid_files]
+        pids = [int(p.read_text(encoding="utf-8")) for p in pid_files]
         assert all(pid > 0 for pid in pids) and len(set(pids)) == 2
         assert task.cancelled()
         deadline = time.monotonic() + 5
@@ -192,8 +192,8 @@ async def test_cancel_running_bash_kills_whole_process_tree(tmp_path):
         await assert_clean_teardown(session=session, baseline_tasks=baseline)
     finally:
         for p in pid_files:
-            if p.is_file() and p.read_text().strip().isdigit():
-                kill_pid(int(p.read_text()))
+            if p.is_file() and p.read_text(encoding="utf-8").strip().isdigit():
+                kill_pid(int(p.read_text(encoding="utf-8")))
 
 
 # ---- 9. git merge inside asyncio.to_thread -----------------------------------
@@ -278,7 +278,7 @@ async def test_cancel_during_worktree_merge_thread_reports_what_git_did(tmp_path
 
     if merged:
         assert "Merge task #1" in git(tmp_path, "log", "-1", "--format=%s")
-        assert "a + b" in (tmp_path / "calc.py").read_text()
+        assert "a + b" in (tmp_path / "calc.py").read_text(encoding="utf-8")
         # Git has the merge. giga must not tell the model the call was only interrupted.
         assert message != INTERRUPTED and ("合併" in message or "merge" in message.lower()), (
             f"git merged, but the session records only: {message!r}")
@@ -287,7 +287,7 @@ async def test_cancel_during_worktree_merge_thread_reports_what_git_did(tmp_path
         # unless the message tells the model that the worktree is still there.
         assert not worktree_exists or "worktree" in message.lower()
     else:
-        assert "a - b" in (tmp_path / "calc.py").read_text()
+        assert "a - b" in (tmp_path / "calc.py").read_text(encoding="utf-8")
         assert "合併" not in message and "merged" not in message.lower()
         assert record.status == "completed" and "衝突" not in record.result
         assert worktree_exists
