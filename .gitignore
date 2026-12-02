@@ -27,3 +27,7 @@ eval*.local.json
 # 本機暫存（分析報告與 skill 留檔，其餘不進版控）
 temp/notes.txt
 temp/.agent/
+
+# 測試覆蓋率與本機暫存（smoke venv、wheel、記分卡輸出）
+.coverage
+temp/
