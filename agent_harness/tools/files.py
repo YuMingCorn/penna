@@ -337,30 +337,140 @@ def _edit(args: dict, ctx: ToolContext) -> str:
     return out
 
 
+PRUNE_DIRS = frozenset({".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
+                        ".pytest_cache", ".ruff_cache", ".tox", ".hypothesis", ".idea", ".eggs"})
+_MAGIC = re.compile(r"[*?\[]")
+
+
+def ignored_dirs(workdir: Path) -> frozenset[str]:
+    """不往下走的資料夾名稱：固定的雜訊資料夾，加上工作區 .gitignore 裡不含萬用字元的單層名稱。"""
+    try:
+        lines = (workdir / ".gitignore").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return PRUNE_DIRS
+    names = {ln.strip().rstrip("/") for ln in lines}
+    return PRUNE_DIRS | {n for n in names if n and n[0] not in "#!" and not any(c in n for c in "*?[]/\\")}
+
+
+def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_depth: int | None = None):
+    """以 os.scandir 走訪 root 底下的檔案（DirEntry），不進入 skip 裡的資料夾；root 本身一律走訪。"""
+    stack = [(str(root), 0)]
+    while stack:
+        d, depth = stack.pop()
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                if not hidden and e.name.startswith("."):
+                    continue
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        if e.name not in skip and (max_depth is None or depth < max_depth):
+                            stack.append((e.path, depth + 1))
+                    elif e.is_file():
+                        yield e
+                except OSError:
+                    continue
+
+
+def _segment_regex(seg: str) -> str:
+    out, i = [], 0
+    while i < len(seg):
+        c = seg[i]
+        end = seg.find("]", i + 2) if c == "[" else -1
+        if c == "*":
+            out.append("[^/]*")
+        elif c == "?":
+            out.append("[^/]")
+        elif end != -1:
+            body = seg[i + 1:end]
+            negate = body.startswith("!")
+            body = body[negate:].replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+            if body.startswith("^"):
+                body = "\\" + body
+            out.append("[" + ("^/" if negate else "") + body + "]")
+            i = end
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return "".join(out)
+
+
+def glob_regex(parts: list[str]) -> re.Pattern:
+    """把以 / 分段的 glob（含 **）轉成比對相對 POSIX 路徑的正規式；Windows 不分大小寫。"""
+    rx = ""
+    for i, p in enumerate(parts):
+        last = i == len(parts) - 1
+        if p == "**":
+            rx += ".*" if last else "(?:[^/]+/)*"
+        else:
+            rx += _segment_regex(p) + ("" if last else "/")
+    return re.compile(rx, re.IGNORECASE if os.name == "nt" else 0)
+
+
 def _glob(args: dict, ctx: ToolContext) -> str:
     base = resolve_path(ctx.workdir, args.get("path") or ".")
+    pattern = args["pattern"].replace("\\", "/")
+    if pattern.startswith("/") or re.match(r"^[A-Za-z]:", pattern):
+        return "Error: pattern must be relative; put the directory in path"
+    parts = [p for p in pattern.split("/") if p not in ("", ".")]
+    if not parts:
+        return "(no matches)"
+    i = 0
+    while i < len(parts) - 1 and not _MAGIC.search(parts[i]):
+        i += 1
+    root, rest = base.joinpath(*parts[:i]), parts[i:]
+    if not root.is_dir():
+        return "(no matches)"
     try:
-        matches = [m for m in base.glob(args["pattern"]) if m.is_file()]
-    except (OSError, ValueError) as e:
-        return f"Error: {e}"
-    matches.sort(key=lambda m: m.stat().st_mtime, reverse=True)
-    shown = [_rel(ctx.workdir, m) for m in matches[:MAX_MATCHES]]
+        rx = glob_regex(rest)
+    except re.error as e:
+        return f"Error: bad glob pattern: {e}"
+    depth = None if "**" in rest else len(rest) - 1
+    prefix = len(str(root).rstrip("\\/")) + 1
+    skip = ignored_dirs(ctx.workdir)
+    matches: list[tuple[float, str]] = []
+    for e in walk_files(root, skip, max_depth=depth):
+        if rx.fullmatch(e.path[prefix:].replace(os.sep, "/")):
+            try:
+                matches.append((e.stat().st_mtime, e.path))
+            except OSError:
+                continue
+    matches.sort(reverse=True)
+    shown = [_rel(ctx.workdir, Path(m)) for _, m in matches[:MAX_MATCHES]]
     if len(matches) > MAX_MATCHES:
         shown.append(f"... ({len(matches) - MAX_MATCHES} more; narrow the pattern)")
-    return "\n".join(shown) if shown else "(no matches)"
+    if shown:
+        return "\n".join(shown)
+    named = sorted({p for p in rest if p in skip})
+    if named:
+        return f"(no matches; ignored directories are not searched: {', '.join(named)}. Set path to one to search it)"
+    return "(no matches)"
 
 
 def _grep(args: dict, ctx: ToolContext) -> str:
     workdir = ctx.workdir
     base = resolve_path(workdir, args.get("path") or ".")
     pattern, file_glob = args["pattern"], args.get("glob")
-    ignore_case, files_only = bool(args.get("ignore_case")), bool(args.get("files_only"))
+    ignore_case = bool(args.get("ignore_case"))
+    mode = args.get("output_mode") or ("files_with_matches" if args.get("files_only") else "content")
+    if mode not in GREP_MODES:
+        return f"Error: output_mode must be one of {', '.join(GREP_MODES)}"
+    files_only, count = mode == "files_with_matches", mode == "count"
+    context = max(0, min(int(args.get("context") or 0), 20)) if mode == "content" else 0
+    limit = max(1, min(int(args.get("head_limit") or MAX_MATCHES), 2000))
     if shutil.which("rg"):
-        cmd = ["rg", "--no-heading", "--line-number", "--color=never", "--path-separator", "/"]
+        cmd = ["rg", "--no-heading", "--with-filename", "--line-number", "--color=never", "--path-separator", "/"]
         if ignore_case:
             cmd.append("-i")
         if files_only:
             cmd.append("-l")
+        if count:
+            cmd.append("-c")
+        if context:
+            cmd += ["-C", str(context)]
         if file_glob:
             cmd += ["--glob", file_glob]
         cmd += ["--", pattern, str(base)]
@@ -372,38 +482,71 @@ def _grep(args: dict, ctx: ToolContext) -> str:
         prefix = workdir.as_posix().rstrip("/") + "/"
         lines = [ln[len(prefix):] if ln.startswith(prefix) else ln for ln in r.stdout.splitlines()]
     else:
-        lines = _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only)
+        lines = _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, count=count, context=context)
         if isinstance(lines, str):
             return lines
     if not lines:
         return "(no matches)"
-    if len(lines) > MAX_MATCHES:
-        lines = lines[:MAX_MATCHES] + [f"... ({len(lines) - MAX_MATCHES} more matches)"]
+    if len(lines) > limit:
+        lines = lines[:limit] + [f"... ({len(lines) - limit} more matches)"]
     return truncate("\n".join(lines))
 
 
-def _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only):
+GREP_MODES = ("content", "files_with_matches", "count")
+
+
+def _grep_targets(workdir: Path, base: Path, file_glob: str | None) -> list[Path]:
+    if base.is_file():
+        return [base]
+    paths = [e.path for e in walk_files(base, ignored_dirs(workdir), hidden=False)
+             if not file_glob or fnmatch.fnmatch(e.name, file_glob)]
+    return [Path(p) for p in sorted(paths)]
+
+
+def _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, *, count=False, context=0):
+    flags = re.IGNORECASE if ignore_case else 0
     try:
-        rx = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+        rx = re.compile(pattern, flags)
+        whole = rx if not any(c in pattern for c in ".^$*+?{}[]\\|()") else None
     except re.error as e:
         return f"Error: bad regex: {e}"
-    files = [base] if base.is_file() else [p for p in base.rglob("*") if p.is_file()]
-    out = []
-    for f in files:
-        if base.is_dir() and any(part.startswith(".") for part in f.relative_to(base).parts):
-            continue
-        if file_glob and not fnmatch.fnmatch(f.name, file_glob):
-            continue
+    out: list[str] = []
+    for f in _grep_targets(workdir, base, file_glob):
         try:
-            text = f.read_text(encoding="utf-8")
+            data = f.read_bytes()
+            if b"\0" in data[:8192]:
+                continue
+            text = data.decode("utf-8")
         except (UnicodeDecodeError, OSError):
             continue
-        for n, line in enumerate(text.splitlines(), 1):
-            if rx.search(line):
-                if files_only:
-                    out.append(_rel(workdir, f))
-                    break
-                out.append(f"{_rel(workdir, f)}:{n}:{line}")
+        if whole is not None and not whole.search(text):
+            continue
+        lines = text.splitlines()
+        hits = [n for n, line in enumerate(lines) if rx.search(line)]
+        if not hits:
+            continue
+        rel = _rel(workdir, f)
+        if files_only:
+            out.append(rel)
+        elif count:
+            out.append(f"{rel}:{len(hits)}")
+        else:
+            out.extend(_with_context(rel, lines, hits, context))
+    return out
+
+
+def _with_context(rel: str, lines: list[str], hits: list[int], context: int) -> list[str]:
+    """rg 相同的格式：命中行 path:n:text，前後文 path-n-text，不相連的區段之間放 --。"""
+    if not context:
+        return [f"{rel}:{n + 1}:{lines[n]}" for n in hits]
+    hit_set, out, last = set(hits), [], -1
+    for n in hits:
+        lo, hi = max(n - context, last + 1), min(n + context, len(lines) - 1)
+        if out and lo > last + 1:
+            out.append("--")
+        for k in range(lo, hi + 1):
+            out.append(f"{rel}{':' if k in hit_set else '-'}{k + 1}{':' if k in hit_set else '-'}{lines[k]}")
+        last = max(last, hi)
     return out
 
 
@@ -425,15 +568,22 @@ def file_tools() -> list[Tool]:
                   "new_string": {"type": "string"}, "replace_all": {"type": "boolean"}},
                  ["file_path", "old_string", "new_string"]),
              _async(_edit), kind="edit", path_arg="file_path"),
-        Tool("Glob", 'Find files by glob pattern (e.g. "**/*.py"), newest first.',
+        Tool("Glob", ('Find files by glob pattern (e.g. "**/*.py"), newest first. Skips .git, .venv, '
+                      "node_modules, caches and directories named in .gitignore unless path points inside one."),
              obj({"pattern": {"type": "string"}, "path": {"type": "string", "description": "Directory to search."}},
                  ["pattern"]),
              _async(_glob), kind="read", read_only=True, path_arg="path"),
-        Tool("Grep", "Search file contents with a regular expression (ripgrep syntax).",
+        Tool("Grep", ("Search file contents with a regular expression (ripgrep syntax). Skips hidden, ignored "
+                      "and binary files."),
              obj({"pattern": {"type": "string"}, "path": {"type": "string"},
                   "glob": {"type": "string", "description": 'Only files matching this glob, e.g. "*.py".'},
                   "ignore_case": {"type": "boolean"},
-                  "files_only": {"type": "boolean", "description": "Only list matching file paths."}},
+                  "output_mode": {"type": "string", "enum": list(GREP_MODES),
+                                  "description": "content (default): matching lines; files_with_matches: paths; "
+                                                 "count: matches per file."},
+                  "context": {"type": "integer", "description": "Lines of context around each match (content mode)."},
+                  "head_limit": {"type": "integer", "description": f"Max output lines (default {MAX_MATCHES})."},
+                  "files_only": {"type": "boolean", "description": "Same as output_mode=files_with_matches."}},
                  ["pattern"]),
              _async(_grep), kind="read", read_only=True, path_arg="path"),
     ]
