@@ -1,0 +1,4 @@
+[
+  {"tool_calls": [{"name": "Bash", "arguments": {"command": "sleep 120"}}]},
+  {"text": "unreachable"}
+]

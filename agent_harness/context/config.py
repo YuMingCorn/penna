@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_CONTEXT_TOKENS = 256_000
@@ -127,6 +128,11 @@ class Config:
     classifier_timeout: float = 60.0
     classifier_fail_limit: int = 2
     classifier_retry_after: float = 60.0
+    compact_keep_recent: int = 2
+    compact_threshold: float = 0.8
+    repetition_guard: bool = True
+    repetition_max_repeats: int = 4
+    repetition_max_chars: int = 32_000
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -158,7 +164,146 @@ class Config:
             classifier_timeout=env_float("AGENT_CLASSIFIER_TIMEOUT", 60.0),
             classifier_fail_limit=env_int("AGENT_CLASSIFIER_FAIL_LIMIT", 2),
             classifier_retry_after=env_float("AGENT_CLASSIFIER_RETRY_AFTER", 60.0),
+            compact_keep_recent=env_int("AGENT_COMPACT_KEEP_RECENT", 2),
+            compact_threshold=env_float("AGENT_COMPACT_THRESHOLD", 0.8),
+            repetition_guard=env_bool("AGENT_REPETITION_GUARD", True),
+            repetition_max_repeats=env_int("AGENT_REPETITION_MAX_REPEATS", 4),
+            repetition_max_chars=env_int("AGENT_REPETITION_MAX_CHARS", 32_000),
             # 明確設成空值（AGENT_LANGUAGE=）= 關閉語言區塊；完全沒設過才用預設值
             language=(os.environ.get("AGENT_LANGUAGE", DEFAULT_LANGUAGE).strip()
                       if "AGENT_LANGUAGE" in os.environ else DEFAULT_LANGUAGE),
         )
+
+
+def compaction_for(cfg: Config, context_tokens: int | None = None):
+    """依 Config 產生 CompactionConfig：視窗門檻、保留最近輪數與摘要門檻比例。"""
+    from .compact import CompactionConfig
+
+    window = cfg.context_tokens if context_tokens is None else context_tokens
+    comp = CompactionConfig.for_window(window, cfg.compact_clear_tokens, cfg.compact_summary_tokens,
+                                       cfg.max_query_tokens)
+    comp.keep_recent_turns = max(0, int(cfg.compact_keep_recent))
+    if window > 0 and 0 < cfg.compact_threshold < 1:
+        comp.summarize_at = max(comp.clear_at, min(comp.summarize_at, int(window * cfg.compact_threshold)))
+    return comp
+
+
+_TRUE = ("1", "true", "yes", "on", "y", "開")
+_FALSE = ("0", "false", "no", "off", "n", "關")
+
+
+@dataclass(frozen=True)
+class ConfigSpec:
+    """一個使用者可調整的設定鍵：型別轉換、驗證與說明。"""
+    key: str
+    kind: str
+    description: str
+    choices: tuple[str, ...] = ()
+    min_value: float | None = None
+    max_value: float | None = None
+    secret: bool = False
+    allow_empty: bool = True
+
+    def coerce(self, raw: Any) -> Any:
+        """把字串或原生值轉成正確型別；不合法時丟 ValueError。"""
+        if self.kind == "bool":
+            if isinstance(raw, bool):
+                return raw
+            low = str(raw).strip().lower()
+            if low in _TRUE:
+                return True
+            if low in _FALSE:
+                return False
+            raise ValueError(f"{self.key} 需要布林值（true/false、on/off、1/0），收到 {raw!r}")
+        if self.kind in ("int", "float"):
+            if isinstance(raw, bool):
+                raise ValueError(f"{self.key} 需要數字，收到 {raw!r}")
+            try:
+                num: float = int(str(raw).strip().replace("_", "")) if self.kind == "int" \
+                    else float(str(raw).strip())
+            except ValueError:
+                raise ValueError(f"{self.key} 需要{'整數' if self.kind == 'int' else '數字'}，收到 {raw!r}") from None
+            if self.min_value is not None and num < self.min_value:
+                raise ValueError(f"{self.key} 不可小於 {self.min_value:g}")
+            if self.max_value is not None and num > self.max_value:
+                raise ValueError(f"{self.key} 不可大於 {self.max_value:g}")
+            return num
+        val = "" if raw is None else str(raw).strip()
+        if not val and not self.allow_empty:
+            raise ValueError(f"{self.key} 不可為空")
+        if self.key == "base_url":
+            return normalize_base_url(val)
+        if self.key == "permission_mode":
+            from ..permission.engine import normalize_mode
+            return normalize_mode(val)
+        if self.choices and val not in self.choices:
+            raise ValueError(f"{self.key} 必須是 {', '.join(self.choices)} 之一，收到 {val!r}")
+        return val
+
+    def format(self, value: Any) -> str:
+        if self.secret:
+            key = str(value or "")
+            if not key or key == "local":
+                return key or "(未設定)"
+            return "****" if len(key) <= 8 else f"{key[:3]}...{key[-4:]}"
+        if self.kind == "bool":
+            return "true" if value else "false"
+        if value == "" or value is None:
+            return "(未設定)"
+        return str(value)
+
+
+def _spec(key: str, kind: str, description: str, **kw: Any) -> tuple[str, ConfigSpec]:
+    return key, ConfigSpec(key, kind, description, **kw)
+
+
+CONFIG_SPECS: dict[str, ConfigSpec] = dict([
+    _spec("model", "str", "主模型名稱（留空＝向伺服器自動偵測）"),
+    _spec("base_url", "str", "OpenAI 相容端點位址（只填主機:埠會自動補 /v1）", allow_empty=False),
+    _spec("api_key", "str", "端點 API key", secret=True),
+    _spec("temperature", "float", "取樣溫度", min_value=0.0, max_value=2.0),
+    _spec("max_turns", "int", "單次請求的最大輪數", min_value=1),
+    _spec("max_query_tokens", "int", "單次請求 token 預算（0＝不限）", min_value=0),
+    _spec("context_tokens", "int", "模型上下文視窗大小（tokens）", min_value=1024),
+    _spec("compact_keep_recent", "int", "摘要壓縮時原樣保留的最近輪數", min_value=0, max_value=50),
+    _spec("compact_threshold", "float", "上下文達視窗多少比例時摘要壓縮", min_value=0.1, max_value=1.0),
+    _spec("show_thinking", "bool", "是否即時顯示模型思考內容"),
+    _spec("language", "str", "思考／回覆語言（留空＝關閉語言指示）"),
+    _spec("permission_mode", "str", "權限模式（default、acceptEdits、plan、bypassPermissions、dontAsk、auto）"),
+    _spec("repetition_guard", "bool", "偵測並中止模型的重複迴圈輸出"),
+    _spec("repetition_max_repeats", "int", "同一片段連續重複幾次視為迴圈", min_value=2, max_value=100),
+    _spec("repetition_max_chars", "int", "單一頻道輸出字元上限（超過即中止）", min_value=1000),
+    _spec("browser", "bool", "啟用瀏覽器工具（下次啟動生效）"),
+    _spec("team_max_members", "int", "團隊成員同時上線上限", min_value=1, max_value=16),
+    _spec("worktrees", "bool", "啟用任務 git worktree 隔離（下次啟動生效）"),
+    _spec("classifier_model", "str", "auto 模式分類器模型（留空＝共用主模型；下次啟動生效）"),
+])
+
+CONFIG_FIELD = {"permission_mode": "mode"}
+
+
+def config_value(cfg: Any, key: str) -> Any:
+    """從 Config 讀取設定鍵目前的值（permission_mode 對應 Config.mode）。"""
+    return getattr(cfg, CONFIG_FIELD.get(key, key), None)
+
+
+def coerce_setting(key: str, raw: Any) -> Any:
+    spec = CONFIG_SPECS.get(key)
+    if spec is None:
+        raise KeyError(key)
+    return spec.coerce(raw)
+
+
+def apply_config_overrides(cfg: Config, overrides: dict[str, Any]) -> list[str]:
+    """把 settings.json 的 config 區塊套進 Config；不合法的值略過並回傳錯誤訊息。"""
+    errors: list[str] = []
+    for key, raw in overrides.items():
+        spec = CONFIG_SPECS.get(key)
+        if spec is None:
+            errors.append(f"未知設定鍵 {key}")
+            continue
+        try:
+            setattr(cfg, CONFIG_FIELD.get(key, key), spec.coerce(raw))
+        except ValueError as e:
+            errors.append(str(e))
+    return errors

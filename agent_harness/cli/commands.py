@@ -8,10 +8,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 import json
+import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -19,10 +20,15 @@ from rich.console import Console, Group
 from rich.text import Text
 
 from ..context.compact import estimate_text, estimate_tokens
+from ..context.config import CONFIG_FIELD, CONFIG_SPECS, Config, compaction_for, config_value
+from ..context.project import skill_command_message, skill_unmet
+from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
+from ..context.state import STATE, ReactiveStore, UIState
 from ..cli.input_layer import Choice
+from ..model.repetition import RepetitionConfig
 from ..runtime.loop import AgentContext, compact_now, session_start
 from ..permission.engine import MODES, MODE_LABELS, mode_table, normalize_mode, parse_rule
-from ..cli.render import (Renderer, bar_style, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section,
+from ..cli.render import (ACCENT, Renderer, bar_style, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section,
                      usage_bar)
 from ..context.session import Session, sessions_dir
 
@@ -38,6 +44,28 @@ class App:
     team: object = None
     input_layer: Any = None
 
+    @property
+    def ui_store(self) -> ReactiveStore[UIState] | None:
+        """UI 狀態 store：與 Renderer 共用同一個，Renderer 更新、其他介面訂閱。"""
+        return getattr(self.renderer, "ui_store", None)
+
+
+def sync_state(app: App) -> None:
+    """讓 STATE 反映目前的設定與即時物件（/mode、/language、/thinking、/model 只改 ctx 或 renderer）。"""
+    STATE.configure_from_config(app.cfg, session_id=getattr(app.session, "id", ""))
+    STATE.model = getattr(app.ctx.model, "name", "") or STATE.model
+    STATE.permission_mode = app.ctx.permissions.mode
+    STATE.language = app.ctx.language
+    STATE.max_turns = app.ctx.max_turns
+    STATE.show_thinking = getattr(app.renderer, "show_thinking", STATE.show_thinking)
+
+
+def repetition_config(cfg: Any, base: RepetitionConfig | None = None) -> RepetitionConfig:
+    """依 Config 的 repetition_* 欄位產生模型的重複迴圈偵測設定（保留 base 的其他門檻）。"""
+    return replace(base or RepetitionConfig(), enabled=bool(cfg.repetition_guard),
+                   max_repeats=int(cfg.repetition_max_repeats),
+                   max_channel_chars=int(cfg.repetition_max_chars))
+
 
 def _can_prompt(app: App) -> bool:
     """有互動輸入層（真實 TTY 或測試注入的假層）時回傳 True；非 TTY 維持原行為。"""
@@ -51,6 +79,7 @@ def _can_prompt(app: App) -> bool:
 class Result:
     exit: bool = False
     run_prompt: str = ""
+    error: bool = False
 
 
 GROUP_LABELS = {
@@ -101,6 +130,7 @@ def command(
 
 HELP_TITLE = "指令："
 CTRL_NOTE = "Ctrl-C  中斷目前這次請求"
+SKILL_NOTE = "/<skill 名稱> [文字]  直接載入該 skill 再執行（/skills 列出可用的）"
 
 
 def print_help(console: Console) -> None:
@@ -109,12 +139,21 @@ def print_help(console: Console) -> None:
 
     console.print(HELP_TITLE)
     table = Table(box=None, show_header=False, pad_edge=False, padding=(0, 2, 0, 0), expand=False)
-    table.add_column(no_wrap=True, style="bold")
-    table.add_column(no_wrap=True, style="dim")
     table.add_column(no_wrap=True)
-    for c in COMMANDS:
-        table.add_row(Text(c.name, style="bold"), Text(c.args, style="dim"), Text(c.desc))
+    table.add_column(overflow="fold")
+    for group in sorted({c.group for c in COMMANDS}, key=lambda g: _GROUP_ORDER.get(g, len(_GROUP_ORDER))):
+        table.add_row(Text(GROUP_LABELS.get(group, group), style=f"bold {ACCENT}"), "")
+        for c in (c for c in COMMANDS if c.group == group):
+            usage = Text("  " + c.name, style="bold")
+            if c.args:
+                usage.append(" " + c.args, style="dim")
+            desc = Text(c.desc)
+            extra = [a for a in c.aliases if a not in c.desc]
+            if extra:
+                desc.append("  " + " ".join(extra), style="dim")
+            table.add_row(usage, desc)
     console.print(table)
+    console.print(SKILL_NOTE)
     console.print(CTRL_NOTE)
 
 
@@ -134,6 +173,7 @@ def help_text() -> str:
     lines = [HELP_TITLE]
     for c in COMMANDS:
         lines.append(f"{c.name} {c.args}".strip() + "  " + c.desc)
+    lines.append(SKILL_NOTE)
     lines.append(CTRL_NOTE)
     return "\n".join(lines)
 
@@ -551,7 +591,6 @@ def cmd_tools(app: App, args: str) -> Result:
 @command("/model", "[名稱]", "顯示或切換模型", "config")
 async def cmd_model(app: App, args: str) -> Result:
     """檢視或切換模型與多節點分流：/model [node|model|node:model | probe | add ... | route <role> <node>]。"""
-    from ..context.compact import CompactionConfig
     from ..model.pool import ModelNodeConfig, VALID_ROLES
     from ..context.settings import local_settings_path, save_local_node, save_local_routing
 
@@ -642,10 +681,7 @@ async def cmd_model(app: App, args: str) -> Result:
             ncfg = pool.configs.get(node_name)
             if ncfg and ncfg.context_tokens > 0:
                 app.cfg.context_tokens = ncfg.context_tokens
-                app.ctx.compaction = CompactionConfig.for_window(
-                    ncfg.context_tokens, app.cfg.compact_clear_tokens,
-                    app.cfg.compact_summary_tokens, app.cfg.max_query_tokens,
-                )
+                app.ctx.compaction = compaction_for(app.cfg)
         elif role == "classifier" and app.ctx.permissions.classifier is not None:
             app.ctx.permissions.classifier.model = new_model
         saved = save_local_routing(path, role, node_name)
@@ -665,10 +701,7 @@ async def cmd_model(app: App, args: str) -> Result:
         ncfg = pool.configs.get(node_name)
         if ncfg and ncfg.context_tokens > 0:
             app.cfg.context_tokens = ncfg.context_tokens
-            app.ctx.compaction = CompactionConfig.for_window(
-                ncfg.context_tokens, app.cfg.compact_clear_tokens,
-                app.cfg.compact_summary_tokens, app.cfg.max_query_tokens,
-            )
+            app.ctx.compaction = compaction_for(app.cfg)
         c.print(f"已切換模型：{name}（節點 {node_name}）")
         return Result()
 
@@ -813,6 +846,87 @@ def cmd_context(app: App, args: str) -> Result:
     return Result()
 
 
+_SOURCE_LABELS = {"personal": "個人端", "project": "專案端"}
+
+
+def _skill_path(path, project) -> str:
+    """Skill 路徑：專案下顯示相對路徑，家目錄下顯示 ~ 開頭，其他原樣。"""
+    for root, prefix in ((project.workdir, ""), (project.home, "~")):
+        try:
+            return str(Path(prefix) / Path(path).relative_to(root))
+        except ValueError:
+            continue
+    return str(path)
+
+
+def _skill_status(sk, tool_names: list[str]) -> Text:
+    unmet = skill_unmet(sk, tool_names=tool_names)
+    return Text("不可用：" + "；".join(unmet), style="yellow") if unmet else Text("可用", style="green")
+
+
+def _skill_detail(app: App, sk, use) -> Result:
+    c, p = app.console, app.ctx.project
+    rows = [("來源", _SOURCE_LABELS.get(sk.source, sk.source)), ("路徑", _skill_path(sk.path, p)),
+            ("說明", sk.description),
+            ("平台", ", ".join(sk.platforms) or "不限"), ("需要的工具", ", ".join(sk.requires_tools) or "無"),
+            ("載入次數", str(use.count if use else 0))]
+    try:
+        body = sk.body().strip().splitlines()
+    except OSError as e:
+        body = [f"（無法讀取：{e}）"]
+    preview = Text("\n".join(body[:SKILL_PREVIEW_LINES]), style="dim")
+    if len(body) > SKILL_PREVIEW_LINES:
+        preview.append(f"\n… 還有 {len(body) - SKILL_PREVIEW_LINES} 行", style="dim italic")
+    status = _skill_status(sk, app.ctx.tools.names())
+    c.print(section(c, f"Skill：{sk.name}", Group(kv_table(rows), Text(""), status, Text(""), preview),
+                    subtitle=f"/{sk.name} [文字] 直接載入"))
+    return Result()
+
+
+SKILL_PREVIEW_LINES = 12
+
+
+@command("/skills", "[名稱]", "列出 Skill 的來源、可用狀態與使用次數；給名稱則顯示該 Skill 的內容", "info")
+def cmd_skills(app: App, args: str) -> Result:
+    c, p = app.console, app.ctx.project
+    if p is None or not p.skills:
+        c.print("沒有任何 Skill（放在 ~/.agent/skills 或 <專案>/.agent/skills 的 <名稱>/SKILL.md）")
+        return Result(error=bool(args.strip()))
+    totals = {src: p.skill_usage(src) for src in _SOURCE_LABELS}
+    name = args.strip().lstrip("/")
+    if name:
+        sk = p.find_skill(name)
+        if sk is None:
+            c.print(Text(f"找不到 Skill {name}；可用：{', '.join(sorted(p.skills))}", style="red"), soft_wrap=True)
+            return Result(error=True)
+        return _skill_detail(app, sk, totals.get(sk.source, {}).get(sk.name))
+    tool_names = app.ctx.tools.names()
+    rows, replaced = [], []
+    for sk in sorted(p.skills.values(), key=lambda s: s.name):
+        use = totals.get(sk.source, {}).get(sk.name)
+        last = time.strftime("%Y-%m-%d %H:%M", time.localtime(use.last_used)) if use and use.count else "-"
+        rows.append([sk.name, _SOURCE_LABELS.get(sk.source, sk.source), str(use.count if use else 0), last,
+                     _skill_status(sk, tool_names), sk.description])
+        winner, old = sk, sk.shadows
+        while old is not None:
+            reason = ("同層重名，後者生效" if old.source == winner.source
+                      else f"被{_SOURCE_LABELS.get(winner.source, winner.source)}覆蓋")
+            replaced.append([old.name, _SOURCE_LABELS.get(old.source, old.source), _skill_path(old.path, p),
+                             f"{_skill_path(winner.path, p)}（{reason}）"])
+            winner, old = old, old.shadows
+    parts = [section(c, f"Skill（{len(rows)} 個生效）",
+                     data_table(["名稱", "來源", "載入次數", "最後使用", "狀態", "說明"], rows, align="left",
+                                wrap_columns=(4, 5)),
+                     subtitle="/skills <名稱> 看內容 · /<名稱> 直接載入")]
+    if replaced:
+        parts.append(section(c, "同名而未生效的 Skill",
+                             data_table(["名稱", "來源", "路徑", "取代者"], replaced, align="left",
+                                        wrap_columns=(2, 3))))
+    for r in parts:
+        c.print(r)
+    return Result()
+
+
 @command("/hooks", "", "列出已載入的 hooks", "config")
 def cmd_hooks(app: App, args: str) -> Result:
     c = app.console
@@ -925,18 +1039,209 @@ async def cmd_menu(app: App, args: str) -> Result:
 
 
 def _mask_api_key(key: str) -> str:
-    key = (key or "").strip()
-    if not key or key == "local":
-        return key or "(未設定)"
-    if len(key) <= 8:
-        return "****"
-    return f"{key[:3]}...{key[-4:]}"
+    return CONFIG_SPECS["api_key"].format((key or "").strip())
 
 
-@command("/settings", "[ip|api-key|model] [值]", "檢視或設定 local 模型位址（IP/URL）、API key 與模型名稱", "config", aliases=("/config",))
-def cmd_settings(app: App, args: str) -> Result:
-    """檢視或修改 local 模型端點設定（IP / URL、API key、模型名稱），並寫入 .agent/settings.local.json。"""
-    from ..context.config import normalize_base_url
+_LIVE_VALUES: dict[str, Callable[[App], Any]] = {
+    "model": lambda app: app.ctx.model.name or config_value(app.cfg, "model"),
+    "permission_mode": lambda app: app.ctx.permissions.mode,
+    "language": lambda app: app.ctx.language,
+    "show_thinking": lambda app: app.renderer.show_thinking,
+    "max_turns": lambda app: app.ctx.max_turns,
+    "team_max_members": lambda app: (app.team.max_members if app.team is not None
+                                     else config_value(app.cfg, "team_max_members")),
+}
+_NEXT_START_KEYS = ("browser", "worktrees", "classifier_model")
+_LEGACY_KEYS = {"ip": "base_url", "host": "base_url", "url": "base_url", "base_url": "base_url",
+                "base-url": "base_url", "endpoint": "base_url",
+                "api-key": "api_key", "api_key": "api_key", "apikey": "api_key", "key": "api_key",
+                "model": "model"}
+_LEGACY_MESSAGES = {"base_url": "端點位址已切換為 {}", "api_key": "API Key 已更新為 {}", "model": "模型已切換為 {}"}
+CONFIG_USAGE = ("用法：/config list | /config get <鍵> | /config set <鍵> <值> [--scope user|project|local] | "
+                "/config reset <鍵> [--scope user|project|local]（預設 local；空字串寫 \"\"）")
+
+
+def live_config_value(app: App, key: str) -> Any:
+    """設定鍵目前生效的值：有即時物件（ctx、renderer、team）的鍵讀即時物件，其他讀 app.cfg。"""
+    getter = _LIVE_VALUES.get(key)
+    return getter(app) if getter is not None else config_value(app.cfg, key)
+
+
+def apply_config(app: App, key: str, value: Any) -> str:
+    """把已轉型的值套進 app.cfg 與對應的即時物件；只在下次啟動生效時回傳提示文字。"""
+    cfg, ctx, model = app.cfg, app.ctx, app.ctx.model
+    setattr(cfg, CONFIG_FIELD.get(key, key), value)
+    if key in ("model", "base_url", "api_key"):
+        if hasattr(model, "reconfigure"):
+            model.reconfigure(**{key: value})
+        elif key == "model":
+            model.name = value
+    elif key == "temperature" and hasattr(model, "temperature"):
+        model.temperature = value
+    elif key == "max_turns":
+        ctx.max_turns = value
+    elif key in ("context_tokens", "max_query_tokens", "compact_keep_recent", "compact_threshold"):
+        ctx.compaction = compaction_for(cfg)
+        app.renderer.window = cfg.context_tokens
+    elif key == "show_thinking":
+        app.renderer.show_thinking = value
+    elif key == "language":
+        ctx.language = value
+    elif key == "permission_mode":
+        ctx.permissions.mode = value
+    elif key.startswith("repetition_"):
+        # 模型池的每個節點（subagent、classifier、teammate…）都要跟著換，不只 lead 的模型
+        set_pool = getattr(ctx.model_pool, "set_repetition_config", None)
+        if set_pool is not None:
+            set_pool(repetition_config(cfg, getattr(ctx.model_pool, "repetition_config", None)))
+        if hasattr(model, "repetition_config"):
+            model.repetition_config = repetition_config(cfg, model.repetition_config)
+    elif key == "team_max_members" and app.team is not None:
+        app.team.max_members = value
+    elif key in _NEXT_START_KEYS:
+        return "（下次啟動生效）"
+    return ""
+
+
+async def _config_changed(app: App, key: str, value: Any, scope: str) -> None:
+    """設定的生效值改變後跑 ConfigChange hook（只通知，不能擋下已套用的變更）。"""
+    hooks = getattr(app.ctx, "hooks", None)
+    if hooks is not None:
+        await hooks.run("ConfigChange", {"key": key, "value": value, "scope": scope})
+
+
+def _parse_scope(rest: str) -> tuple[list[str], str]:
+    """拆出 --scope X / --scope=X，回傳 (其餘字詞, 範圍)；範圍不合法時丟 ValueError。"""
+    words, scope, it = [], "local", iter(rest.split())
+    for w in it:
+        if w == "--scope":
+            scope = next(it, "")
+        elif w.startswith("--scope="):
+            scope = w.split("=", 1)[1]
+        else:
+            words.append(w)
+    if scope not in SCOPES:
+        raise ValueError(f"未知範圍 {scope!r}；可用 {', '.join(SCOPES)}")
+    return words, scope
+
+
+def _config_key(app: App, words: list[str], usage: str) -> str | None:
+    if not words:
+        app.console.print(Text(usage, style="yellow"))
+        return None
+    if words[0] not in CONFIG_SPECS:
+        app.console.print(Text(f"未知設定鍵 {words[0]}；/config list 查看可調整的設定", style="red"))
+        return None
+    return words[0]
+
+
+async def _config_list(app: App, rest: str = "") -> Result:
+    c = app.console
+    scopes = load_settings(app.ctx.workdir).config_scopes
+    rows = [[key, spec.format(live_config_value(app, key)), scopes.get(key, "—"), Text(spec.description, style="dim")]
+            for key, spec in CONFIG_SPECS.items()]
+    c.print(section(c, f"可調整的設定（{len(rows)} 個）",
+                    data_table(["設定鍵", "目前值", "範圍", "說明"], rows, align="left", wrap_columns=(3,)),
+                    subtitle="範圍：已寫入的最高優先設定檔；— ＝ 環境變數或預設值"))
+    c.print(Text(CONFIG_USAGE, style="dim"))
+    return Result()
+
+
+async def _config_get(app: App, rest: str) -> Result:
+    key = _config_key(app, rest.split(), "用法：/config get <鍵>")
+    if key is None:
+        return Result(error=True)
+    spec = CONFIG_SPECS[key]
+    scope = load_settings(app.ctx.workdir).config_scopes.get(key, "—")
+    app.console.print(f"{key} = {spec.format(live_config_value(app, key))}（範圍：{scope}）", soft_wrap=True)
+    app.console.print(Text(f"  {spec.description}", style="dim"), soft_wrap=True)
+    return Result()
+
+
+async def _config_set(app: App, rest: str) -> Result:
+    c = app.console
+    try:
+        words, scope = _parse_scope(rest)
+    except ValueError as e:
+        c.print(Text(str(e), style="red"))
+        return Result(error=True)
+    key = _config_key(app, words, "用法：/config set <鍵> <值> [--scope user|project|local]")
+    if key is None:
+        return Result(error=True)
+    if len(words) < 2:
+        c.print(Text(f"請提供 {key} 的值（空字串請寫 \"\"）", style="yellow"))
+        return Result(error=True)
+    # 值取 rest 裡鍵之後的原文（去掉 --scope），保留內部的連續空白
+    raw = re.sub(r"(?:^|\s)--scope(?:=|\s+)\S*", " ", rest).strip().split(None, 1)[1]
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+        raw = raw[1:-1]
+    spec = CONFIG_SPECS[key]
+    try:
+        value = spec.coerce(raw)
+    except ValueError as e:
+        c.print(Text(str(e), style="red"))
+        return Result(error=True)
+    workdir = app.ctx.workdir
+    path = settings_path_for_scope(scope, workdir)
+    if not save_setting(key, value, scope, workdir):
+        note = apply_config(app, key, value)
+        c.print(Text(f"{key} = {spec.format(value)}（設定檔格式異常，僅本次對話有效：{path}）{note}",
+                     style="yellow"), soft_wrap=True)
+        await _config_changed(app, key, value, scope)
+        return Result()
+    winner = load_settings(workdir).config_scopes.get(key, scope)
+    if winner != scope:
+        # 寫進較低優先的範圍：下次啟動仍由 winner 決定，本次也維持一致、不改目前值
+        c.print(Text(f"已寫入 {scope}：{path}；但 {winner} 範圍的設定優先，目前值維持 "
+                     f"{spec.format(live_config_value(app, key))}", style="yellow"), soft_wrap=True)
+        return Result()
+    note = apply_config(app, key, value)
+    c.print(Text(f"{key} = {spec.format(value)}（已寫入 {scope}：{path}）{note}", style="green"), soft_wrap=True)
+    await _config_changed(app, key, value, scope)
+    return Result()
+
+
+async def _config_reset(app: App, rest: str) -> Result:
+    c = app.console
+    try:
+        words, scope = _parse_scope(rest)
+    except ValueError as e:
+        c.print(Text(str(e), style="red"))
+        return Result(error=True)
+    key = _config_key(app, words, "用法：/config reset <鍵> [--scope user|project|local]")
+    if key is None:
+        return Result(error=True)
+    workdir, spec = app.ctx.workdir, CONFIG_SPECS[key]
+    winner = load_settings(workdir).config_scopes.get(key)
+    removed = reset_setting(key, scope, workdir)
+    head = f"已從 {scope} 移除 {key}" if removed else f"{scope} 範圍沒有設定 {key}"
+    if not removed or winner != scope:
+        # 移除的不是生效中的那一層（或什麼都沒移除）：目前值（含命令列旗標、/mode）維持不變
+        c.print(Text(f"{head}；目前值維持 {spec.format(live_config_value(app, key))}", style="yellow"),
+                soft_wrap=True)
+        return Result()
+    # 移除後由剩下的範圍決定生效值；都沒有就回到環境變數與預設值
+    saved = load_settings(workdir).saved_value(key)
+    try:
+        value = spec.coerce(saved if saved is not None else config_value(Config.from_env(), key))
+    except ValueError as e:
+        c.print(Text(f"{head}；但回復後的值不合法，目前值維持不變：{e}", style="red"), soft_wrap=True)
+        return Result()
+    note = apply_config(app, key, value)
+    c.print(Text(f"{head}；目前值 {spec.format(value)}{note}", style="green"), soft_wrap=True)
+    await _config_changed(app, key, value, scope)
+    return Result()
+
+
+_CONFIG_SUBCOMMANDS: dict[str, Callable[[App, str], Awaitable[Result]]] = {
+    "list": _config_list, "get": _config_get, "set": _config_set, "reset": _config_reset,
+}
+
+
+@command("/settings", "[list|get|set|reset] …",
+         "檢視或調整設定並寫入 user/project/local 設定檔（別名 /config）", "config", aliases=("/config",))
+async def cmd_settings(app: App, args: str) -> Result:
+    """/config list|get|set|reset 調整 CONFIG_SPECS 裡的設定；舊用法 ip|api-key|model 寫入本機設定檔。"""
     from ..context.settings import local_settings_path, save_local_model_settings
 
     raw = args.strip()
@@ -956,43 +1261,28 @@ def cmd_settings(app: App, args: str) -> Result:
         app.console.print(section(app.console, "模型與端點設定", kv_table(rows)))
         app.console.print(Text("用法：/settings ip <主機:埠或網址> | /settings api-key <金鑰> | /settings model <名稱>",
                                style="dim"))
-        return Result()
+        return await _config_list(app)
 
     sub, _, val = raw.partition(" ")
     sub_l = sub.lower()
+    handler = _CONFIG_SUBCOMMANDS.get(sub_l)
+    if handler is not None:
+        return await handler(app, val)
     val = val.strip()
     if not val:
         app.console.print(Text(f"請提供 {sub} 的值，例如：/settings ip 127.0.0.1:8080", style="yellow"))
-        return Result()
-
-    def _save_and_report(msg: str, **kw) -> Result:
-        saved = save_local_model_settings(path, **kw)
-        note = f"（已寫入 {path.name}）" if saved else "（設定檔格式異常，僅本次對話有效）"
-        app.console.print(Text(f"{msg} {note}", style="green"))
-        return Result()
-
-    if sub_l in ("ip", "host", "url", "base_url", "base-url", "endpoint"):
-        normalized = normalize_base_url(val)
-        app.cfg.base_url = normalized
-        if hasattr(app.ctx.model, "reconfigure"):
-            app.ctx.model.reconfigure(base_url=normalized)
-        return _save_and_report(f"端點位址已切換為 {normalized}", base_url=normalized)
-
-    if sub_l in ("api-key", "api_key", "apikey", "key"):
-        app.cfg.api_key = val
-        if hasattr(app.ctx.model, "reconfigure"):
-            app.ctx.model.reconfigure(api_key=val)
-        return _save_and_report(f"API Key 已更新為 {_mask_api_key(val)}", api_key=val)
-
-    if sub_l == "model":
-        app.cfg.model = val
-        if hasattr(app.ctx.model, "reconfigure"):
-            app.ctx.model.reconfigure(model=val)
-        else:
-            app.ctx.model.name = val
-        return _save_and_report(f"模型已切換為 {val}", model=val)
-
-    app.console.print(Text(f"未知設定項目 {sub}；支援 ip、api-key、model", style="red"))
+        return Result(error=True)
+    key = _LEGACY_KEYS.get(sub_l)
+    if key is None:
+        app.console.print(Text(f"未知設定項目 {sub}；支援 ip、api-key、model，或 /config set <鍵> <值>", style="red"))
+        return Result(error=True)
+    value = CONFIG_SPECS[key].coerce(val)
+    apply_config(app, key, value)
+    saved = save_local_model_settings(path, **{key: value})
+    note = f"（已寫入 {path.name}）" if saved else "（設定檔格式異常，僅本次對話有效）"
+    shown = CONFIG_SPECS[key].format(value)
+    app.console.print(Text(f"{_LEGACY_MESSAGES[key].format(shown)} {note}", style="green"))
+    await _config_changed(app, key, value, "local")
     return Result()
 
 
@@ -1073,15 +1363,40 @@ def cmd_rewind(app: App, args: str) -> Result:
 COMMANDS.sort(key=lambda c: _GROUP_ORDER.get(c.group, 99))
 
 
+def skill_command_prompt(line: str, project: Any) -> str | None:
+    """`/<skill 名稱> 其他文字` → 這次請求的使用者訊息（含 skill 全文），並記一次載入。
+    不是 skill（或與內建指令、別名同名，內建優先）時回傳 None。讀不到 skill 檔時丟 OSError。"""
+    parts = line.strip().split(None, 1)   # 名稱後面接空格、Tab 或換行都算
+    head, rest = (parts + ["", ""])[:2]
+    if project is None or len(head) < 2 or not head.startswith("/"):
+        return None
+    if ALIASES.get(head.lower(), head.lower()) in HANDLERS:
+        return None
+    skill = project.find_skill(head[1:])
+    if skill is None:
+        return None
+    message = skill_command_message(skill, head, rest.strip())
+    project.record_skill_use(skill, via="slash")
+    return message
+
+
 async def dispatch(line: str, app: App) -> Result:
     """跑一行指令。回傳 Result（exit / run_prompt 由 CLI 處理）。"""
     cmd, _, rest = line.partition(" ")
     cmd = ALIASES.get(cmd.lower(), cmd.lower())
     fn = HANDLERS.get(cmd)
     if fn is None:
+        try:
+            prompt = skill_command_prompt(line, getattr(app.ctx, "project", None))
+        except OSError as e:
+            app.console.print(Text(f"無法讀取 skill：{e}", style="red"))
+            return Result()
+        if prompt:
+            return Result(run_prompt=prompt)
         app.console.print(Text(f"未知指令 {cmd}，/help 看說明", style="red"))
         return Result()
     out = fn(app, rest)
     if hasattr(out, "__await__"):
         out = await out
+    sync_state(app)
     return out

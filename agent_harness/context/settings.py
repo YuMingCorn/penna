@@ -3,6 +3,10 @@
 讀取（低→高優先）：~/.agent/settings.json、<工作目錄>/.agent/settings.json，
 再來是 <工作目錄>/.agent/settings.local.json。權限規則清單合併，defaultMode 取最後一個。
 所有設定皆集中在 .agent/，不碰其他框架的隱藏目錄。
+
+三個範圍（scope）對應三個檔案：user（家目錄）、project（專案，可進版控）、local（本機，不進版控）。
+/config set 寫入的一般設定放在各檔案的 "config" 區塊；模型端點沿用 "model" 區塊，權限模式沿用
+permissions.defaultMode，讓舊的讀取路徑與 /settings ip 等指令維持相容。
 """
 
 from __future__ import annotations
@@ -10,6 +14,15 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Literal
+
+from .config import CONFIG_SPECS
+
+Scope = Literal["user", "project", "local"]
+SCOPES: tuple[str, ...] = ("user", "project", "local")
+# 存在 "model" 區塊的設定鍵，以及 load_settings 認得的各種別名（reset 時一併清掉）
+_MODEL_BLOCK_KEYS = {"model": ("name", "model"), "base_url": ("base_url", "baseUrl", "url", "ip", "host", "port"),
+                     "api_key": ("api_key", "apiKey"), "context_tokens": ("context_tokens", "contextTokens")}
 
 
 def settings_files(workdir: Path, home: Path | None = None) -> list[Path]:
@@ -17,6 +30,13 @@ def settings_files(workdir: Path, home: Path | None = None) -> list[Path]:
     return [home / ".agent/settings.json",
             workdir / ".agent/settings.json",
             workdir / ".agent/settings.local.json"]
+
+
+def settings_path_for_scope(scope: Scope, workdir: Path, home: Path | None = None) -> Path:
+    """回傳某個範圍的設定檔路徑：user / project / local。"""
+    if scope not in SCOPES:
+        raise ValueError(f"未知範圍 {scope!r}；可用 {', '.join(SCOPES)}")
+    return settings_files(Path(workdir), home)[SCOPES.index(scope)]
 
 
 @dataclass
@@ -42,6 +62,38 @@ class Settings:
     sources: list[Path] = field(default_factory=list)
     hooks: list[tuple[str, dict]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    config: dict[str, Any] = field(default_factory=dict)
+    config_scopes: dict[str, str] = field(default_factory=dict)
+
+    def saved_value(self, key: str) -> Any:
+        """設定鍵在設定檔裡的有效值（高優先範圍勝出）；沒存過回傳 None。"""
+        if key in self.config:
+            return self.config[key]
+        if key in _MODEL_BLOCK_KEYS:
+            return getattr(self.model, key) or None
+        if key == "permission_mode":
+            return self.default_mode
+        return None
+
+
+def _read_config_block(s: Settings, block: Any, path: Path, scope: str) -> None:
+    """"config" 區塊：逐鍵用 CONFIG_SPECS 轉型；未知鍵與不合法的值記進 errors 後略過。"""
+    if block is None:
+        return
+    if not isinstance(block, dict):
+        s.errors.append(f"{path}: config 區塊必須是物件")
+        return
+    for key, raw in block.items():
+        spec = CONFIG_SPECS.get(key)
+        if spec is None:
+            s.errors.append(f"{path}: 未知設定鍵 {key}")
+            continue
+        try:
+            s.config[key] = spec.coerce(raw)
+        except ValueError as e:
+            s.errors.append(f"{path}: {e}")
+            continue
+        s.config_scopes[key] = scope
 
 
 def _endpoint_from_dict(d: dict) -> str:
@@ -60,7 +112,7 @@ def _endpoint_from_dict(d: dict) -> str:
 
 def load_settings(workdir: Path, home: Path | None = None) -> Settings:
     s = Settings()
-    for path in settings_files(Path(workdir), home):
+    for scope, path in zip(SCOPES, settings_files(Path(workdir), home)):
         if not path.is_file():
             continue
         try:
@@ -74,6 +126,7 @@ def load_settings(workdir: Path, home: Path | None = None) -> Settings:
             getattr(s, key).extend(str(r) for r in perms.get(key) or [])
         if perms.get("defaultMode"):
             s.default_mode = str(perms["defaultMode"])
+            s.config_scopes["permission_mode"] = scope
         if data.get("hooks"):
             s.hooks.append((str(path), data["hooks"]))
         model_block = data.get("model") if isinstance(data.get("model"), dict) else {}
@@ -81,17 +134,22 @@ def load_settings(workdir: Path, home: Path | None = None) -> Settings:
             ep = _endpoint_from_dict(src)
             if ep:
                 s.model.base_url = ep
+                s.config_scopes["base_url"] = scope
             key = src.get("api_key") or src.get("apiKey")
             if key:
                 s.model.api_key = str(key).strip()
+                s.config_scopes["api_key"] = scope
             ctx_tok = src.get("context_tokens") or src.get("contextTokens")
             if isinstance(ctx_tok, int) and ctx_tok > 0:
                 s.model.context_tokens = ctx_tok
+                s.config_scopes["context_tokens"] = scope
         m_name = model_block.get("name") or model_block.get("model") or (
             data.get("model") if isinstance(data.get("model"), str) else ""
         )
         if m_name:
             s.model.model = str(m_name).strip()
+            s.config_scopes["model"] = scope
+        _read_config_block(s, data.get("config"), path, scope)
         models_block = data.get("models") if isinstance(data.get("models"), dict) else {}
         raw_nodes = models_block.get("nodes")
         if isinstance(raw_nodes, dict):
@@ -221,3 +279,71 @@ def save_local_routing(path: Path, role: str, node_name: str) -> bool:
         routing[role.strip()] = node_name.strip()
         return True
     return _write_local_json(path, _mutate)
+
+
+def _dict_block(data: dict, name: str) -> dict:
+    block = data.get(name)
+    if not isinstance(block, dict):
+        block = {}
+        data[name] = block
+    return block
+
+
+def save_setting(key: str, value: Any, scope: Scope = "local", workdir: Path | None = None,
+                 home: Path | None = None) -> bool:
+    """驗證後把一個設定鍵原子寫入指定範圍的設定檔（workdir 省略時用目前目錄）。
+    model / base_url / api_key / context_tokens 寫 "model" 區塊，permission_mode 寫 permissions.defaultMode，
+    其他寫 "config" 區塊。未知鍵丟 KeyError、不合法的值丟 ValueError；設定檔壞掉時不覆寫，回傳 False。"""
+    spec = CONFIG_SPECS.get(key)
+    if spec is None:
+        raise KeyError(key)
+    val = spec.coerce(value)
+    path = settings_path_for_scope(scope, workdir if workdir is not None else Path.cwd(), home)
+    if key in _MODEL_BLOCK_KEYS:
+        return save_local_model_settings(path, **{key: val})
+
+    def _mutate(data: dict) -> bool:
+        if key == "permission_mode":
+            _dict_block(data, "permissions")["defaultMode"] = val
+        else:
+            _dict_block(data, "config")[key] = val
+        return True
+    return _write_local_json(path, _mutate)
+
+
+def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
+                  home: Path | None = None) -> bool:
+    """從指定範圍的設定檔移除一個設定鍵（含 load_settings 認得的別名）。有移除東西才回傳 True。"""
+    if key not in CONFIG_SPECS:
+        raise KeyError(key)
+    path = settings_path_for_scope(scope, workdir if workdir is not None else Path.cwd(), home)
+    if not path.is_file():
+        return False
+    removed = False
+
+    def _pop(d: Any, names: tuple[str, ...]) -> None:
+        nonlocal removed
+        if isinstance(d, dict):
+            for name in names:
+                if name in d:
+                    del d[name]
+                    removed = True
+
+    def _mutate(data: dict) -> bool:
+        if key in _MODEL_BLOCK_KEYS:
+            if key == "model" and isinstance(data.get("model"), str):
+                _pop(data, ("model",))
+            else:
+                _pop(data.get("model"), _MODEL_BLOCK_KEYS[key])
+                if key != "model":   # 根層級的 "model" 是區塊本身，其他別名才會出現在根層級
+                    _pop(data, _MODEL_BLOCK_KEYS[key])
+            if data.get("model") == {}:
+                del data["model"]
+        elif key == "permission_mode":
+            _pop(data.get("permissions"), ("defaultMode",))
+        else:
+            _pop(data.get("config"), (key,))
+            if data.get("config") == {}:
+                del data["config"]
+        return removed
+    return _write_local_json(path, _mutate) and removed

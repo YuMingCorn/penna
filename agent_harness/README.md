@@ -169,7 +169,7 @@ stdin 收到事件的 JSON；exit 2 表示阻擋（stderr 為理由），stdout 
 | 類型 | 位置 | 進入系統提示的方式 |
 |---|---|---|
 | 專案說明檔 | `~/.claude/CLAUDE.md`、`~/.agent/AGENTS.md`，以及根目錄到工作目錄每一層的 `CLAUDE.md`、`.claude/CLAUDE.md`、`AGENTS.md`、`agent.md` | 全文（上限 `AGENT_INSTRUCTION_MAX_CHARS`）；衝突時 AGENTS.md / agent.md 與較深的目錄優先；支援 `@路徑` 匯入 |
-| Skill | `~/.claude/skills/`、`~/.agent/skills/`、`<workdir>/.claude/skills/`、`<workdir>/.agent/skills/` 下的 `<名稱>/SKILL.md` | 只有名稱與描述；模型用 `Skill` 工具載入全文 |
+| Skill | `~/.claude/skills/`、`~/.agent/skills/`、`<workdir>/.claude/skills/`、`<workdir>/.agent/skills/` 下的 `<名稱>/SKILL.md` | 只有名稱與描述；模型用 `Skill` 工具載入全文。使用者輸入 `/<名稱> [文字]`（互動模式或 `-p`）會直接把全文放進這次的使用者訊息，清除舊工具輸出時不會被清掉；內建指令同名時內建優先。frontmatter 可加 `platforms`（`windows`、`macos`、`linux`、`posix`）與 `requires-tools`（giga 工具名稱），條件不符的 Skill 不列入清單，但仍可用 `/<名稱>` 載入 |
 | 記憶 | `~/.agent/memory/`（user）、`<workdir>/.agent/memory/`（project），索引 `MEMORY.md` | 索引（上限 `AGENT_MEMORY_INDEX_MAX_LINES` 行）；內文用 `Memory` 工具讀寫 |
 
 細節見 [status.md §2.6](../docs/status.md#26-專案說明檔skill記憶contextpytoolsprojectpy)，示範見 [demos/04_instructions_skills_memory.md](demos/04_instructions_skills_memory.md)。
@@ -202,12 +202,17 @@ giga -p "說明這個專案" --mode plan     # 單次執行；需要詢問的呼
 giga --continue                        # 接續此目錄最近一段對話
 giga --resume 20261201-031500-a1b2c3   # 接續指定對話
 giga --workdir D:\code\repo
+giga -p "跑測試" --output-format json  # 結束時在 stdout 印一個 JSON 結果物件（stream-json＝每個事件一行）
+giga config list                       # 不連線模型，列出、讀取或寫入設定（同 /config）
+giga config set max_turns 50 --scope user
+giga skills                            # 列出 Skill 與可用狀態；giga skills <名稱> 看內容
 ```
 
 | 旗標 | 說明 |
 |---|---|
 | `--init` | 建立 `~/.giga/.env` 後結束 |
 | `-p, --print` | 單次執行；結束碼 0 表示正常結束 |
+| `--output-format` | `-p` 的輸出：`text`（預設）、`json`、`stream-json`；非 text 時其他訊息改印到 stderr |
 | `--mode` | 覆寫權限模式 |
 | `--base-url` `--model` `--api-key` | 覆寫對應的環境變數 |
 | `--continue` / `--resume ID` | 接續對話 |
@@ -225,6 +230,8 @@ giga --workdir D:\code\repo
 | `/usage` | token 用量與上下文使用率（別名 `/tokens`、`/cost`）；有子 agent／成員時依 agent 拆分 |
 | `/status` | 模型、服務位址、權限模式、上下文、語言、任務、團隊等狀態 |
 | `/context` | 列出已載入的專案說明檔、Skill、記憶 |
+| `/skills [名稱]` | 列出 Skill 的來源、可用狀態（`platforms`／`requires-tools` 不符時標出原因）與使用次數；給名稱則顯示路徑、條件與內容預覽 |
+| `/config [list\|get\|set\|reset] …` | 檢視或調整設定並寫入 user／project／local 設定檔（別名 `/settings`） |
 | `/session` | 顯示目前對話存檔路徑 |
 | `/sessions` | 列出這個工作目錄的對話存檔 |
 | `/new` | 展開新對話（舊存檔保留），並重置 token 帳本 |
@@ -245,6 +252,8 @@ giga --workdir D:\code\repo
 | Ctrl-C | 只中斷目前這次請求 |
 
 **邊做邊調整方向（中途指示）**：模型還在跑的時候直接打字，那些字會在下一輪開始時注入成一句使用者訊息（`<user-steering>` 區塊），模型立刻看得到，不用等整段請求跑完。畫面會顯示「· 已注入你的中途指示：…」讓你確認字沒有被吃掉。跑到一半打的斜線指令不會注入模型，而是先排著，這次請求結束（或被 Ctrl-C 中斷）後依序執行。見 [status.md §2.16](../docs/status.md#216-中途指示steeringloopyclipy)、[demos/10_steering.md](demos/10_steering.md)。
+
+**Glob／Grep 的搜尋範圍**：不進入 `.git`、`.venv`、`node_modules`、快取資料夾，以及 `.gitignore` 裡不含萬用字元的單層資料夾名稱（`path` 或樣式開頭直接指進去時例外）。Grep 另外略過隱藏檔與二進位檔，並支援 `output_mode`（`content`、`files_with_matches`、`count`）、`context`（前後文行數）與 `head_limit`。
 
 `/plan` 與 `/build` 是一組：`/plan` 把權限切到 `plan`（寫入類工具被擋）並送出一個要求計畫的提示，看完計畫後用 `/build` 切回 `default` 並開始實作。
 `/usage` 的上下文算法與壓縮門檻相同（伺服器回報的 `prompt_tokens` 與純估計取大），所以數字和實際觸發壓縮的判斷一致。

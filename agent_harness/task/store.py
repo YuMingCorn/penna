@@ -1,10 +1,12 @@
 """任務系統：存在磁碟、可由多個 agent 共用的工作項目與依賴圖（取代 TodoWrite）。
 
 儲存：<工作目錄>/.agent/tasks/<清單名稱>/<id>.json，另有 .next_id 與 .lock。
-- 每次讀寫都在檔案鎖（O_CREAT|O_EXCL 建立 .lock）內進行，寫入用暫存檔 + os.replace，
-  所以多個程序或 agent 同時認領同一任務時只有一個會成功。超過 30 秒的鎖視為殘留並強制取得。
+- 每次讀寫都在檔案鎖（對 .lock 取得作業系統的獨占鎖）內進行，寫入用暫存檔 + os.replace，
+  所以多個程序或 agent 同時認領同一任務時只有一個會成功。持有者結束或被殺掉，作業系統就會放掉鎖，
+  .lock 檔案本身永遠不刪除，也沒有「逾時視為殘留」的猜測。
 - 狀態：pending → in_progress → completed；needs_attention 表示需要使用者或 lead 介入。
 - 認領（改成 in_progress）：所有 blockedBy 都 completed 才可以；owner 若已是別人則拒絕。
+  認領時會記下程序 pid 與主機名；只有記錄的程序在同一台主機上確定已結束，別的 agent 才能接手。
 - 寫入 blockedBy 前檢查依賴圖，會形成循環就拒絕。
 """
 
@@ -12,14 +14,81 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import sys
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+if sys.platform == "win32":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _STILL_ACTIVE = 259
+    _ERROR_INVALID_PARAMETER = 87
+
+    def _process_gone(pid: int) -> bool:
+        """確定該程序已不存在才回 True；拿不準（沒權限、查詢失敗）一律當作還活著。Windows 上不能用 os.kill(pid, 0)，它會終止程序。"""
+        if pid <= 0:
+            return False
+        handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == _ERROR_INVALID_PARAMETER
+        try:
+            code = wintypes.DWORD()
+            if not _kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value != _STILL_ACTIVE
+        finally:
+            _kernel32.CloseHandle(handle)
+
+    def _try_lock(fd: int) -> bool:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+
+    def _unlock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _process_gone(pid: int) -> bool:
+        """確定該程序已不存在才回 True；沒權限等拿不準的情況一律當作還活著。"""
+        if pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        return False
+
+    def _try_lock(fd: int) -> bool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        return True
+
+    def _unlock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
 STATUSES = ("pending", "in_progress", "completed", "needs_attention")
 ISOLATIONS = ("none", "worktree")
-LOCK_STALE_SECONDS = 30
 ICON = {"pending": "○", "in_progress": "✱", "completed": "✓", "needs_attention": "!"}
 
 
@@ -34,6 +103,8 @@ class Task:
     description: str = ""
     status: str = "pending"
     owner: str = ""
+    ownerPid: int = 0
+    ownerHost: str = ""
     blockedBy: list[str] = field(default_factory=list)
     isolation: str = "none"
     activeForm: str = ""
@@ -65,26 +136,19 @@ class TaskStore:
         self.root.mkdir(parents=True, exist_ok=True)
         lock = self.root / ".lock"
         deadline = time.monotonic() + 10
-        while True:
-            try:
-                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, str(os.getpid()).encode())
-                os.close(fd)
-                break
-            except FileExistsError:
-                try:
-                    if time.time() - lock.stat().st_mtime > LOCK_STALE_SECONDS:
-                        lock.unlink(missing_ok=True)
-                        continue
-                except FileNotFoundError:
-                    continue
+        # 每次取得鎖都開自己的檔案描述符，同一程序的多個執行緒才會互相排斥。
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT)
+        try:
+            while not _try_lock(fd):
                 if time.monotonic() > deadline:
                     raise TaskError(f"任務清單被鎖住超過 10 秒：{lock}")
                 time.sleep(0.02)
-        try:
-            yield
+            try:
+                yield
+            finally:
+                _unlock(fd)
         finally:
-            lock.unlink(missing_ok=True)
+            os.close(fd)
 
     def _path(self, task_id: str) -> Path:
         return self.root / f"{task_id}.json"
@@ -170,19 +234,30 @@ class TaskStore:
             if task_id not in tasks:
                 raise TaskError(f"找不到任務 #{task_id}")
             t = tasks[task_id]
-            old = t.status
+            old, old_owner = t.status, t.owner
             if add_blocked_by or remove_blocked_by:
                 new_blocked = [b for b in t.blockedBy if b not in {str(x).lstrip("#") for x in remove_blocked_by or []}]
                 new_blocked += [str(b).lstrip("#") for b in add_blocked_by or [] if str(b).lstrip("#") not in new_blocked]
                 self._check_graph(task_id, new_blocked, tasks)
+                effective_status = status if status is not None else old
+                if effective_status == "in_progress":
+                    open_ = [b for b in new_blocked if tasks.get(b) is None or tasks[b].status != "completed"]
+                    if open_:
+                        raise TaskError(f"任務 #{task_id} 正在進行中，不能加入未完成的前置 #{', #'.join(open_)}")
                 t.blockedBy = new_blocked
             if owner is not None:
                 t.owner = owner
             if status is not None:
                 if status not in STATUSES:
                     raise TaskError(f"status 必須是 {' / '.join(STATUSES)}")
+                if status != "completed" and old == "completed":
+                    active_deps = [o.id for o in tasks.values() if task_id in o.blockedBy and o.status == "in_progress"]
+                    if active_deps:
+                        raise TaskError(f"任務 #{task_id} 無法改為 {status}，因為 #{', #'.join(active_deps)} 正在進行中")
                 if status == "in_progress" and old == "in_progress" and t.owner and t.owner != agent and owner is None:
-                    raise TaskError(f"任務 #{task_id} 已由 {t.owner} 認領")
+                    if not self._claimer_is_gone(t):
+                        raise TaskError(f"任務 #{task_id} 已由 {t.owner} 認領")
+                    t.owner = agent
                 if status == "in_progress" and old != "in_progress":
                     open_ = [b for b in t.blockedBy if tasks.get(b) is None or tasks[b].status != "completed"]
                     if open_:
@@ -191,12 +266,21 @@ class TaskStore:
                         raise TaskError(f"任務 #{task_id} 已由 {t.owner} 認領")
                     t.owner = t.owner or agent
                 t.status = status
+            if t.status != "in_progress":
+                t.ownerPid, t.ownerHost = 0, ""
+            elif status == "in_progress" or t.owner != old_owner:
+                t.ownerPid, t.ownerHost = os.getpid(), socket.gethostname()
             for attr, val in (("subject", subject), ("description", description),
                               ("activeForm", active_form), ("result", result)):
                 if val is not None:
                     setattr(t, attr, val)
             self._write(t)
             return t, old
+
+    @staticmethod
+    def _claimer_is_gone(t: Task) -> bool:
+        """記錄的認領程序在本機確定已結束才回 True；沒有記錄 pid 或在別台主機都視為還活著。"""
+        return bool(t.ownerPid) and t.ownerHost == socket.gethostname() and _process_gone(t.ownerPid)
 
     def claim(self, task_id: str, agent: str) -> Task:
         """原子認領：只有一個 agent 會成功。"""

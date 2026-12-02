@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import time
@@ -17,8 +18,12 @@ from dataclasses import dataclass
 from typing import AsyncIterator, Protocol
 
 from ..context.config import FALLBACK_MODEL
-from ..runtime.events import Event, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart, Usage
+from ..runtime.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta,
+                              ToolCallStart, Usage)
+from ..model.repetition import Channel, RepetitionAlert, RepetitionConfig, RepetitionDetector
 from ..model.thinking import ThinkSplitter
+
+REPETITION_ABORT = "repetition_abort"
 
 
 class ModelEndpointError(RuntimeError):
@@ -131,7 +136,8 @@ class OpenAIModel:
     def __init__(self, *, base_url: str, api_key: str, model: str = "",
                  temperature: float = 0.0, max_concurrency: int = 2,
                  fallback_model: str = FALLBACK_MODEL,
-                 backend: str = "auto") -> None:
+                 backend: str = "auto",
+                 repetition_config: RepetitionConfig | None = None) -> None:
         from openai import AsyncOpenAI
 
         self.base_url = base_url
@@ -144,6 +150,10 @@ class OpenAIModel:
         # 全域同時呼叫上限：同一個 OpenAIModel 給所有 agent（與分類器）共用
         self.semaphore = asyncio.Semaphore(max(1, max_concurrency))
         self._stream_usage = True
+        # 邊緣模型重複輸出防護；最近一次串流的結束原因與重複警示供呼叫端檢查
+        self.repetition_config = repetition_config or RepetitionConfig()
+        self.last_repetition_alert: RepetitionAlert | None = None
+        self.last_finish_reason: str | None = None
 
     def reconfigure(self, *, base_url: str | None = None, api_key: str | None = None,
                     model: str | None = None, backend: str | None = None) -> None:
@@ -284,6 +294,8 @@ class OpenAIModel:
     async def stream(self, messages: list[dict], tools: list[dict]) -> AsyncIterator[Event]:
         from openai import BadRequestError, NotFoundError, RateLimitError
 
+        self.last_repetition_alert = None
+        self.last_finish_reason = None
         await self.resolve_name()
         async with self.semaphore:
             kwargs = dict(model=self.name, messages=messages, stream=True,
@@ -326,40 +338,64 @@ class OpenAIModel:
             splitter = ThinkSplitter()
             seen: dict[int, str] = {}
             text_buf: list[str] = []
+            detector = RepetitionDetector(self.repetition_config)
+            alert: RepetitionAlert | None = None
             async for chunk in resp:
+                pending: list[Event] = []
                 if getattr(chunk, "usage", None):
                     u = chunk.usage
-                    yield Usage(prompt_tokens=u.prompt_tokens or 0,
-                                completion_tokens=u.completion_tokens or 0,
-                                total_tokens=u.total_tokens or 0)
-                if not chunk.choices:
-                    continue
-                delta = chunk.choices[0].delta
-                if delta is None:
-                    continue
-                extra = getattr(delta, "model_extra", None) or {}
-                reasoning = extra.get("reasoning_content") or extra.get("reasoning")
-                if reasoning:
-                    yield ThinkingDelta(text=reasoning)
-                if delta.content:
-                    for kind, text in splitter.feed(delta.content):
-                        if kind == "thinking":
-                            yield ThinkingDelta(text=text)
-                        else:
-                            if not seen:
-                                text_buf.append(text)
-                            yield TextDelta(text=text)
-                for tc in delta.tool_calls or []:
-                    idx = tc.index if tc.index is not None else len(seen)
-                    fn = tc.function
-                    tc_extra = getattr(tc, "model_extra", None) or {}
-                    extra_content = tc_extra.get("extra_content")
-                    if idx not in seen:
-                        seen[idx] = tc.id or f"call_{uuid.uuid4().hex[:12]}"
-                        yield ToolCallStart(index=idx, id=seen[idx], name=(fn.name if fn else "") or "",
-                                            extra_content=extra_content)
-                    if fn and fn.arguments:
-                        yield ToolCallArgsDelta(index=idx, text=fn.arguments)
+                    pending.append(Usage(prompt_tokens=u.prompt_tokens or 0,
+                                         completion_tokens=u.completion_tokens or 0,
+                                         total_tokens=u.total_tokens or 0))
+                choice = chunk.choices[0] if chunk.choices else None
+                delta = choice.delta if choice is not None else None
+                if choice is not None and getattr(choice, "finish_reason", None):
+                    self.last_finish_reason = choice.finish_reason
+                if delta is not None:
+                    extra = getattr(delta, "model_extra", None) or {}
+                    reasoning = extra.get("reasoning_content") or extra.get("reasoning")
+                    if reasoning:
+                        pending.append(ThinkingDelta(text=reasoning))
+                    if delta.content:
+                        for kind, text in splitter.feed(delta.content):
+                            if kind == "thinking":
+                                pending.append(ThinkingDelta(text=text))
+                            else:
+                                if not seen:
+                                    text_buf.append(text)
+                                pending.append(TextDelta(text=text))
+                    for tc in delta.tool_calls or []:
+                        idx = tc.index if tc.index is not None else len(seen)
+                        fn = tc.function
+                        tc_extra = getattr(tc, "model_extra", None) or {}
+                        extra_content = tc_extra.get("extra_content")
+                        if idx not in seen:
+                            seen[idx] = tc.id or f"call_{uuid.uuid4().hex[:12]}"
+                            pending.append(ToolCallStart(index=idx, id=seen[idx],
+                                                         name=(fn.name if fn else "") or "",
+                                                         extra_content=extra_content))
+                        if fn and fn.arguments:
+                            pending.append(ToolCallArgsDelta(index=idx, text=fn.arguments))
+                for event in pending:
+                    alert = _guard_event(detector, event)
+                    if alert is not None:
+                        break
+                    yield event
+                if alert is not None:
+                    break
+            if alert is not None:
+                # 迴圈中止：不再讀串流、不 flush 殘餘內容、不從重複文字抽 inline 工具呼叫
+                self.last_repetition_alert = alert
+                self.last_finish_reason = REPETITION_ABORT
+                await _close_stream(resp)
+                if alert.reason.startswith("runaway"):
+                    notice = f"模型輸出長度超過上限（{alert.channel}：{alert.reason}），已中止這次串流。"
+                else:
+                    notice = (f"偵測到模型輸出重複迴圈（{alert.channel}：{alert.reason}，"
+                              f"重複 {alert.repeat_count} 次），已中止這次串流。")
+                yield Notice(text=notice)
+                yield StreamDone(finish_reason=REPETITION_ABORT, alert=alert)
+                return
             for kind, text in splitter.flush():
                 if kind == "thinking":
                     yield ThinkingDelta(text=text)
@@ -373,3 +409,32 @@ class OpenAIModel:
                     cid = f"call_{uuid.uuid4().hex[:12]}"
                     yield ToolCallStart(index=idx, id=cid, name=cname)
                     yield ToolCallArgsDelta(index=idx, text=json.dumps(cargs, ensure_ascii=False))
+
+
+def _guard_event(detector: RepetitionDetector, event: Event) -> RepetitionAlert | None:
+    """把串流增量依頻道餵給重複偵測器。"""
+    channel: Channel
+    if isinstance(event, ThinkingDelta):
+        channel = "thinking"
+    elif isinstance(event, TextDelta):
+        channel = "text"
+    elif isinstance(event, ToolCallArgsDelta):
+        channel = "tool_args"
+    else:
+        return None
+    return detector.feed(channel, event.text)
+
+
+async def _close_stream(resp: object) -> None:
+    """中止時關掉底層 HTTP 串流，讓伺服器停止生成並釋放連線；關閉失敗不影響中止本身。"""
+    import httpx
+
+    close = getattr(resp, "close", None)
+    if close is None:
+        return
+    try:
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+    except (httpx.HTTPError, OSError, RuntimeError, ValueError):
+        pass

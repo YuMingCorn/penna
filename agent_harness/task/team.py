@@ -149,6 +149,8 @@ class Team:
             raise ValueError(f"沒有在線的成員 {to!r}；在線：{', '.join(m.name for m in self.online()) or '（無）'}")
         if to == sender:
             raise ValueError("不能寄信給自己")
+        if kind == "plan_approval_response" and sender != "lead":
+            raise ValueError("只有 lead 可以回覆計畫核准（plan_approval_response）")
         if kind in ("shutdown_request", "plan_approval_request") and not request_id:
             request_id = f"req-{next(self._req)}"
         mail = Mail(sender, to, content, kind, request_id, approve)
@@ -162,10 +164,10 @@ class Team:
             self.members[mail.sender].shutdown_approved = True
         if mail.kind == "plan_approval_request" and mail.sender in self.members:
             self.members[mail.sender].awaiting_plan = True
-        if mail.kind == "plan_approval_response" and mail.recipient in self.members:
+        if mail.kind == "plan_approval_response" and mail.sender == "lead" and mail.recipient in self.members:
             m = self.members[mail.recipient]
-            m.awaiting_plan = False
             if mail.approve:
+                m.awaiting_plan = False
                 m.ctx.permissions.mode = "default" if self.lead.permissions.mode == "plan" else self.lead.permissions.mode
 
     def inbox_for(self, name: str):
@@ -206,11 +208,16 @@ class Team:
         return mate
 
     async def _query(self, mate: Teammate, prompt: str) -> None:
-        from ..runtime.loop import query
+        from ..runtime.loop import query, run_hooks
         mate.state = "working"
         async for e in query(prompt, ctx=mate.ctx, session=mate.session, can_use_tool=self.can_use_tool):
             self._emit(e)
         mate.state = "idle"
+        # 剛轉為 idle、還沒等信或認領任務：TeammateIdle 只是通知，不看 block／stop，不改任何狀態
+        _, hook_events = await run_hooks(mate.ctx, mate.session, "TeammateIdle", teammate_name=mate.name,
+                                         role=mate.role)
+        for e in hook_events:
+            self._emit(e)
 
     async def _run(self, mate: Teammate, prompt: str) -> None:
         reason = ""
@@ -220,7 +227,7 @@ class Team:
                 if await self.mailbox(mate.name).wait(self.idle_poll):
                     await self._query(mate, "(You have new mail above. Handle it, then report to lead if needed.)")
                     continue
-                if mate.awaiting_plan or mate.ctx.tasks is None:
+                if mate.awaiting_plan or mate.ctx.permissions.mode == "plan" or mate.ctx.tasks is None:
                     continue
                 claimed = self._claim_next(mate)
                 if claimed is not None:

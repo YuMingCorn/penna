@@ -15,16 +15,25 @@ Skill
   系統提示只放名稱與描述，全文由 Skill 工具載入。
 
 記憶
-  使用者層 ~/.agent/memory/ 與專案層 <工作目錄>/.agent/memory/，一個主題一個 .md，加上索引 MEMORY.md。
-  兩份索引合計最多 AGENT_MEMORY_INDEX_MAX_LINES（預設 200）行放進系統提示；每次組系統提示都重讀，
-  所以 Memory 工具寫入後下一輪就看得到。
+  三層：使用者層 ~/.agent/memory/、專案層 <工作目錄>/.agent/memory/、團隊層（AGENT_TEAM_MEMORY_DIR 或
+  <工作目錄>/.agent/team-memory/，通常是指向共用目錄的 symlink）。一個主題一個 .md，加上索引 MEMORY.md。
+  索引合計最多 AGENT_MEMORY_INDEX_MAX_LINES（預設 200）行放進系統提示；每次組系統提示都重讀，
+  所以 Memory 工具寫入後下一輪就看得到。啟動時另外掃描各主題的 frontmatter（見 context/memory.py），
+  供依使用者輸入挑選相關記憶。
 """
 
 from __future__ import annotations
 
+import os
 import re
+import sys
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .memory import MemoryEntry
 
 INSTRUCTION_NAMES = (".agent/AGENTS.md", "AGENTS.md", "agent.md")
 IMPORT_RX = re.compile(r"(?<![\w`])@((?:~/|\.{1,2}/|/)?[\w./\\-]+\.\w+)")
@@ -148,13 +157,17 @@ class Skill:
     name: str
     description: str
     path: Path
+    source: str = "project"          # "personal" 或 "project"：檔案是在哪一層找到的
+    shadows: "Skill | None" = None   # 被這個 Skill 取代的同名 Skill（可串成鏈）
+    platforms: tuple[str, ...] = ()       # frontmatter platforms（正規化後）；空的表示不限平台
+    requires_tools: tuple[str, ...] = ()  # frontmatter requires-tools：需要的 giga 工具名稱
 
     def body(self) -> str:
         return strip_frontmatter(self.path.read_text(encoding="utf-8-sig", errors="replace"))
 
 
 def parse_frontmatter(text: str) -> dict[str, str]:
-    """只支援簡單的 YAML：key: value、引號、以 > 或 | 開頭的多行值。"""
+    """只支援簡單的 YAML：key: value、引號、以 > 或 | 開頭的多行值、區塊清單（`- 項目`，縮排或不縮排都可）。"""
     if not text.startswith("---"):
         return {}
     end = text.find("\n---", 3)
@@ -170,7 +183,7 @@ def parse_frontmatter(text: str) -> dict[str, str]:
             key, val = m.group(1), m.group(2).strip()
             block = val in (">", "|", ">-", "|-")
             buf = [] if block else [val.strip("\"'")]
-        elif key and (block or line.startswith((" ", "\t"))):
+        elif key and (block or line.startswith((" ", "\t", "- "))):
             buf.append(line.strip())
     if key:
         data[key] = " ".join(buf).strip()
@@ -185,6 +198,44 @@ def strip_frontmatter(text: str) -> str:
     return text
 
 
+PLATFORM_ALIASES = {
+    "windows": ("windows",), "win": ("windows",), "win32": ("windows",), "win64": ("windows",),
+    "macos": ("macos",), "mac": ("macos",), "darwin": ("macos",), "osx": ("macos",),
+    "linux": ("linux",), "posix": ("linux", "macos"), "unix": ("linux", "macos"),
+}
+
+
+def current_platform() -> str:
+    """目前作業系統，用 frontmatter platforms 的名稱：windows、macos 或 linux。"""
+    if sys.platform.startswith(("win", "cygwin")):
+        return "windows"
+    return "macos" if sys.platform == "darwin" else "linux"
+
+
+def frontmatter_list(value: str) -> list[str]:
+    """frontmatter 的清單值：`a, b`、`[a, b]`、`a b` 或 YAML 區塊清單（`- a`）都接受。"""
+    items = []
+    for token in re.split(r"[,\s]+", value or ""):
+        token = token.strip("[]\"'")
+        if token and token != "-":
+            items.append(token)
+    return items
+
+
+def skill_unmet(skill: Skill, platform: str | None = None, tool_names: Iterable[str] | None = None) -> list[str]:
+    """這個 Skill 在目前環境不符合的條件；空清單表示可以列入清單。tool_names 為 None 時不檢查工具。"""
+    unmet = []
+    if skill.platforms and (platform or current_platform()) not in skill.platforms:
+        unmet.append("platforms: " + ", ".join(skill.platforms))
+    if skill.requires_tools and tool_names is not None:
+        have = {t.casefold() for t in tool_names}
+        unmet += [f"requires-tools: {t}" for t in skill.requires_tools if t.casefold() not in have]
+    return unmet
+
+
+SKILL_SOURCES = ("personal", "project")   # 與 skill_dirs 同序：個人端在前，專案端同名時勝出
+
+
 def skill_dirs(workdir: Path, home: Path) -> list[Path]:
     return [home / ".agent" / "skills", workdir / ".agent" / "skills"]
 
@@ -192,7 +243,7 @@ def skill_dirs(workdir: Path, home: Path) -> list[Path]:
 def discover_skills(workdir: Path, home: Path) -> tuple[dict[str, Skill], list[str]]:
     skills: dict[str, Skill] = {}
     errors: list[str] = []
-    for d in skill_dirs(workdir, home):
+    for d, source in zip(skill_dirs(workdir, home), SKILL_SOURCES):
         if not d.is_dir():
             continue
         for md in sorted(d.glob("*/SKILL.md")):
@@ -205,31 +256,83 @@ def discover_skills(workdir: Path, home: Path) -> tuple[dict[str, Skill], list[s
             if not desc:
                 errors.append(f"{md}: frontmatter 缺少 description，已略過")
                 continue
-            skills[name] = Skill(name, desc, md)
+            platforms: list[str] = []
+            for raw in frontmatter_list(meta.get("platforms", "")):
+                known = PLATFORM_ALIASES.get(raw.lower())
+                if known is None:
+                    errors.append(f"{md}: frontmatter platforms 有無法辨識的值 {raw!r}"
+                                  "（可用 windows、macos、linux、posix）")
+                    known = (f"unknown:{raw}",)
+                platforms += [x for x in known if x not in platforms]
+            tools = frontmatter_list(meta.get("requires-tools") or meta.get("requires_tools", ""))
+            skills[name] = Skill(name, desc, md, source, skills.get(name), tuple(platforms), tuple(tools))
     return skills, errors
 
 
-def render_skills(skills: dict[str, Skill]) -> str:
-    if not skills:
+def skill_text(skill: Skill) -> str:
+    """Skill 全文加上所在目錄。Skill 工具與 /<名稱> 用同一份文字。讀檔失敗時丟 OSError。"""
+    return (f"Base directory for this skill: {skill.path.parent}\n"
+            f"(Paths in the skill are relative to that directory.)\n\n{skill.body()}")
+
+
+def skill_command_message(skill: Skill, command: str, args: str) -> str:
+    """使用者打 `/<名稱> 其他文字` 時送給模型的使用者訊息。內文放在使用者訊息裡，清工具輸出那層壓縮不會清掉它。"""
+    lead = f"使用者用 {command} 載入了 skill「{skill.name}」。照著這個 skill 做"
+    lead += "；skill 後面是使用者這次的輸入。" if args else "。"
+    parts = [lead, "", f'<skill name="{skill.name}">', skill_text(skill), "</skill>"]
+    if args:
+        parts += ["", args]
+    return "\n".join(parts)
+
+
+def listed_skills(skills: dict[str, Skill], platform: str | None = None,
+                  tool_names: Iterable[str] | None = None) -> list[Skill]:
+    """會列入 Skill 清單的 Skill：frontmatter 的 platforms 與 requires-tools 都符合。"""
+    names = None if tool_names is None else list(tool_names)
+    return [s for s in skills.values() if not skill_unmet(s, platform, names)]
+
+
+def render_skills(skills: dict[str, Skill], *, platform: str | None = None,
+                  tool_names: Iterable[str] | None = None) -> str:
+    listed = listed_skills(skills, platform, tool_names)
+    if not listed:
         return ""
     lines = ["<available-skills>",
              "需要時用 Skill 工具載入全文（參數 name）；先載入再照著做，不要憑描述猜內容。"]
-    lines += [f"- {s.name}: {s.description}" for s in skills.values()]
+    lines += [f"- {s.name}: {s.description}" for s in listed]
     lines.append("</available-skills>")
     return "\n".join(lines)
 
 
-def memory_dirs(workdir: Path, home: Path) -> dict[str, Path]:
-    return {"user": home / ".agent" / "memory", "project": workdir / ".agent" / "memory"}
+TEAM_MEMORY_ENV = "AGENT_TEAM_MEMORY_DIR"
+
+
+def team_memory_dir(workdir: Path, team_dir: Path | str | None = None) -> Path:
+    """團隊層記憶目錄：明確指定 > 環境變數 AGENT_TEAM_MEMORY_DIR > <工作目錄>/.agent/team-memory。
+    回傳設定的路徑本身（可能是 symlink）；掃描時才安全地解析。"""
+    raw = team_dir or os.environ.get(TEAM_MEMORY_ENV, "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path(workdir) / ".agent" / "team-memory"
+
+
+def memory_dirs(workdir: Path, home: Path | None = None, team_dir: Path | str | None = None) -> dict[str, Path]:
+    """三層記憶目錄（順序即優先度由低到高）：user → project → team。"""
+    home = Path(home) if home is not None else Path.home()
+    return {"user": home / ".agent" / "memory", "project": Path(workdir) / ".agent" / "memory",
+            "team": team_memory_dir(workdir, team_dir)}
 
 
 def render_memory_index(dirs: dict[str, Path], max_lines: int) -> str:
     sections, used = [], 0
     for scope, d in dirs.items():
         idx = d / "MEMORY.md"
-        if not idx.is_file():
+        try:
+            if not idx.is_file():
+                continue
+            lines = [ln for ln in idx.read_text(encoding="utf-8-sig", errors="replace").splitlines() if ln.strip()]
+        except OSError:
             continue
-        lines = [ln for ln in idx.read_text(encoding="utf-8-sig", errors="replace").splitlines() if ln.strip()]
         room = max_lines - used
         if room <= 0:
             break
@@ -253,20 +356,65 @@ class ProjectContext:
     instructions: list[InstructionFile] = field(default_factory=list)
     skills: dict[str, Skill] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    team_dir: Path | None = None
+    memories: list["MemoryEntry"] = field(default_factory=list)
 
     @classmethod
     def load(cls, workdir: Path, home: Path | None = None, max_instruction_chars: int = 12_000,
-             max_memory_index_lines: int = 200) -> "ProjectContext":
+             max_memory_index_lines: int = 200, team_dir: Path | str | None = None) -> "ProjectContext":
+        from .memory import scan_memory_dirs
+
         workdir, home = Path(workdir).resolve(), Path(home or Path.home())
         skills, errors = discover_skills(workdir, home)
+        team = Path(team_dir) if team_dir else None
+        memories = scan_memory_dirs(memory_dirs(workdir, home, team), errors)
         return cls(workdir, home, max_instruction_chars, max_memory_index_lines,
-                   load_instructions(workdir, home), skills, errors)
+                   load_instructions(workdir, home), skills, errors, team, memories)
 
     @property
     def memory_dirs(self) -> dict[str, Path]:
-        return memory_dirs(self.workdir, self.home)
+        return memory_dirs(self.workdir, self.home, self.team_dir)
 
-    def section_texts(self) -> list[tuple[str, str]]:
+    def find_skill(self, name: str) -> Skill | None:
+        """依名稱找 Skill：先找完全相同的名稱，再找忽略大小寫後唯一符合的那一個。"""
+        if name in self.skills:
+            return self.skills[name]
+        folded = [s for n, s in self.skills.items() if n.casefold() == name.casefold()]
+        return folded[0] if len(folded) == 1 else None
+
+    def skill_usage_file(self, source: str) -> Path:
+        from .skill_usage import usage_path
+
+        return usage_path(self.home if source == "personal" else self.workdir)
+
+    def record_skill_use(self, skill: Skill, via: str = "tool") -> None:
+        """記錄一次成功載入（寫進該 Skill 所屬那層的使用紀錄；寫入失敗不影響載入）。"""
+        from .skill_usage import append_use
+
+        append_use(self.skill_usage_file(skill.source), skill.name, via)
+
+    def skill_usage(self, source: str) -> dict:
+        from .skill_usage import read_totals
+
+        return read_totals(self.skill_usage_file(source))
+
+    def rescan_memories(self) -> list["MemoryEntry"]:
+        """重新掃描三層記憶（Memory 工具寫入或刪除後呼叫）；同樣的警告不重複記錄。"""
+        from .memory import scan_memory_dirs
+
+        found: list[str] = []
+        self.memories = scan_memory_dirs(self.memory_dirs, found)
+        self.errors.extend(e for e in found if e not in self.errors)
+        return self.memories
+
+    async def relevant_memories(self, user_prompt: str, model: Any = None, max_selected: int = 5) -> str:
+        """依使用者輸入挑出相關記憶，回傳 <selected-memories> 區塊（沒有時回傳空字串）。"""
+        from .memory import render_selected_memories, select_relevant_memories
+
+        picked = await select_relevant_memories(self.memories, user_prompt, model, max_selected)
+        return render_selected_memories(picked)
+
+    def section_texts(self, tool_names: Iterable[str] | None = None) -> list[tuple[str, str]]:
         """專案上下文拆成 (區塊名稱, 文字)。用這個估 token；`prompt_sections()` 就是把它們
         用空行串起來，所以兩者輸出逐字相同（說明的檔案是一個整區塊，逐檔大小看 instruction_sizes）。"""
         out: list[tuple[str, str]] = []
@@ -274,9 +422,10 @@ class ProjectContext:
         block = render_instructions(self.instructions, self.max_instruction_chars)
         if block:
             out.append((f"專案說明檔（{n} 個）", block))
-        skills = render_skills(self.skills)
+        names = None if tool_names is None else list(tool_names)
+        skills = render_skills(self.skills, tool_names=names)
         if skills:
-            out.append((f"Skill 清單（{len(self.skills)} 個）", skills))
+            out.append((f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
         memory = render_memory_index(self.memory_dirs, self.max_memory_index_lines)
         if memory:
             out.append(("記憶索引", memory))
@@ -286,5 +435,5 @@ class ProjectContext:
         """每個專案說明檔（已套用長度上限）的 (路徑, 文字)；被整檔丟掉的不在這裡。"""
         return [(p, t) for p, t in instruction_blocks(self.instructions, self.max_instruction_chars)[0] if t]
 
-    def prompt_sections(self) -> str:
-        return "\n\n".join(text for _, text in self.section_texts())
+    def prompt_sections(self, tool_names: Iterable[str] | None = None) -> str:
+        return "\n\n".join(text for _, text in self.section_texts(tool_names))

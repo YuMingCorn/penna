@@ -11,12 +11,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from ..runtime.events import ToolProgress
+
 MAX_OUTPUT = 30_000
+RENDER_ARG_CHARS = 80
+RENDER_RESULT_CHARS = 120
+PRIMARY_ARGS = ("file_path", "path", "command", "pattern", "url", "query", "name", "description", "prompt")
 
 
 @dataclass
@@ -27,6 +33,8 @@ class ToolOutput:
 
 @dataclass
 class ToolContext:
+    """工具執行時拿到的上下文。tool_call_id / tool_name 由執行器在每次呼叫時填入。
+    emit 是同步、不阻塞的送出；aemit（可選）是會等消費端騰出佇列空間的非同步送出，給大量轉送事件的工具做背壓。"""
     workdir: Path
     agent_name: str
     jobs: Any
@@ -36,11 +44,31 @@ class ToolContext:
     session: Any = None
     turn: int = 0
     read_mtimes: dict[Path, float] = field(default_factory=dict)
+    tool_call_id: str = ""
+    tool_name: str = ""
+    aemit: Callable[[Any], Awaitable[None]] | None = None
 
     def send(self, event: Any) -> None:
         if self.emit is not None:
             event.agent = self.agent_name
             self.emit(event)
+
+    async def forward(self, event: Any) -> None:
+        """原封不動轉送別的 agent 的事件（保留 event.agent）；有 aemit 時佇列滿了會等消費端。"""
+        if self.aemit is not None:
+            await self.aemit(event)
+        elif self.emit is not None:
+            self.emit(event)
+
+    def report_progress(self, message: str, percent: float | None = None, *,
+                        tool_call_id: str = "", name: str = "") -> None:
+        """送出 ToolProgress 事件；percent 會被夾在 0–100。沒有 emit 時什麼都不做。"""
+        if self.emit is None:
+            return
+        if percent is not None:
+            percent = max(0.0, min(100.0, float(percent)))
+        self.send(ToolProgress(tool_call_id=tool_call_id or self.tool_call_id, name=name or self.tool_name,
+                               message=str(message), percent=percent))
 
 
 Runner = Callable[[dict, ToolContext], Awaitable["str | ToolOutput"]]
@@ -59,9 +87,45 @@ class Tool:
     read_only_fn: Callable[[dict], bool] | None = None
     target_host: Callable[[dict], str] | None = None
     defer: bool = False
+    render_call_fn: Callable[[dict], str] | None = None
+    render_result_fn: Callable[["str | ToolOutput"], str] | None = None
 
     def is_read_only(self, args: dict) -> bool:
         return self.read_only_fn(args) if self.read_only_fn else self.read_only
+
+    def render_call(self, args: dict) -> str:
+        """一行的呼叫摘要，例如 `Read(src/app.py)`；工具可用 render_call_fn 自訂。"""
+        if self.render_call_fn is not None:
+            return self.render_call_fn(args)
+        if not isinstance(args, dict) or not args:
+            return f"{self.name}()"
+        key = self.path_arg if self.path_arg and self.path_arg in args else \
+            next((k for k in PRIMARY_ARGS if k in args), None)
+        if key is not None:
+            shown = str(args[key])
+        else:
+            shown = ", ".join(f"{k}={json.dumps(v, ensure_ascii=False, default=str)}" for k, v in args.items())
+        shown = " ".join(shown.split())
+        if len(shown) > RENDER_ARG_CHARS:
+            shown = shown[:RENDER_ARG_CHARS - 1] + "…"
+        return f"{self.name}({shown})"
+
+    def render_result(self, output: "str | ToolOutput") -> str:
+        """一行的結果摘要：第一行內容（過長截斷）加上剩餘行數；錯誤結果前面加 `Error:`。"""
+        if self.render_result_fn is not None:
+            return self.render_result_fn(output)
+        is_error = isinstance(output, ToolOutput) and output.is_error
+        text = output.content if isinstance(output, ToolOutput) else str(output)
+        lines = [ln for ln in text.strip().splitlines() if ln.strip()]
+        if not lines:
+            return "Error: (no output)" if is_error else "(no output)"
+        first = lines[0].strip()
+        if len(first) > RENDER_RESULT_CHARS:
+            first = first[:RENDER_RESULT_CHARS - 1] + "…"
+        if is_error and not first.startswith("Error"):
+            first = f"Error: {first}"
+        more = f" (+{len(lines) - 1} lines)" if len(lines) > 1 else ""
+        return first + more
 
     def schema(self) -> dict:
         return {"type": "function", "function": {

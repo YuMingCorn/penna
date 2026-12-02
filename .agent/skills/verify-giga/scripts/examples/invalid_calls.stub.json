@@ -1,0 +1,7 @@
+[
+  {"tool_calls": [{"name": "Frobnicate", "arguments": {"x": 1}}]},
+  {"tool_calls": [{"name": "Write", "raw_arguments": "{this is not json"}]},
+  {"tool_calls": [{"name": "Write", "arguments": {"content": "no path"}}]},
+  {"tool_calls": [{"name": "Edit", "arguments": {"file_path": "missing.txt", "old_string": "a", "new_string": "b"}}]},
+  {"text": "Gave up."}
+]

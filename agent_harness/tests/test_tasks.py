@@ -158,10 +158,11 @@ async def test_subagent_runs_with_own_context_and_returns_report(tmp_path):
         text("x 定義在 a.py 第 1 行"),                                                               # sub1 報告
         text("子 agent 說在 a.py"))                                                                 # lead
     ctx, s = make(tmp_path, model)
+    ctx.max_depth = 1      # 子 agent 已在最深一層，不能再派生
     events = await collect(query("x 在哪", ctx=ctx, session=s))
     spawned, finished = of(events, ev.SubagentSpawned)[0], of(events, ev.SubagentFinished)[0]
     assert spawned.name == "sub1" and spawned.agent == "lead" and finished.stop_reason == "end_turn"
-    # 子 agent 的請求：獨立上下文，只有它自己的任務；工具沒有 Agent
+    # 子 agent 的請求：獨立上下文，只有它自己的任務；max_depth=1 時工具沒有 Agent
     sub_req = model.requests[1]
     assert [m["role"] for m in sub_req] == ["system", "user"] and "找出 x 定義" in sub_req[1]["content"]
     assert "subagent" in sub_req[0]["content"]
@@ -224,3 +225,25 @@ async def test_subagent_in_plan_mode_cannot_write(tmp_path):
     events = await collect(query("x", ctx=ctx, session=s))
     assert not (tmp_path / "x.txt").exists()
     assert any(isinstance(e, ev.PermissionDecision) and e.agent == "sub1" and e.verdict == "deny" for e in events)
+
+
+def test_cannot_reopen_completed_prerequisite_while_dependent_in_progress(tmp_path):
+    st = TaskStore.for_workdir(tmp_path)
+    t1 = st.create("前置任務")
+    t2 = st.create("後續任務", blocked_by=[t1.id])
+    st.claim(t1.id, "lead")
+    st.update(t1.id, status="completed")
+    st.claim(t2.id, "lead")
+    with pytest.raises(TaskError, match="正在進行中"):
+        st.update(t1.id, status="pending")
+    assert st.get(t1.id).status == "completed"
+
+
+def test_cannot_add_incomplete_blocker_to_in_progress_task(tmp_path):
+    st = TaskStore.for_workdir(tmp_path)
+    t1 = st.create("進行中任務")
+    t2 = st.create("未完成任務")
+    st.claim(t1.id, "lead")
+    with pytest.raises(TaskError, match="未完成的前置"):
+        st.update(t1.id, add_blocked_by=[t2.id])
+    assert st.get(t1.id).blockedBy == []

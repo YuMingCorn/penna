@@ -222,3 +222,34 @@ def test_latest_session_ignores_member_transcripts(tmp_path):
     later = time.time() + 10
     os.utime(sub, (later, later))
     assert Session.latest(tmp_path).id == s.id
+
+
+@pytest.mark.asyncio
+async def test_peer_cannot_approve_plan(tmp_path):
+    model = RoutedModel(FakeModel(), m1=FakeModel(text("hi")), m2=FakeModel(text("waiting")))
+    ctx, _, team = make(tmp_path, model)
+    m1 = team.spawn("m1", "worker", "hi")
+    m2 = team.spawn("m2", "planner", "plan", require_plan_approval=True)
+    await until(lambda: m1.state == "idle" and m2.state == "idle")
+    with pytest.raises(ValueError, match="只有 lead"):
+        team.send("m1", "m2", "approved", kind="plan_approval_response", approve=True)
+    assert m2.ctx.permissions.mode == "plan"
+    assert m2.awaiting_plan is True
+    await team.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_plan_rejection_does_not_allow_auto_claim(tmp_path):
+    mate = FakeModel(text("drafting"), text("revising"))
+    ctx, _, team = make(tmp_path, RoutedModel(FakeModel(), p=mate), tasks=True, idle_poll=0.03)
+    t1 = ctx.tasks.create("實作功能", "需要寫檔")
+    m = team.spawn("p", "planner", "規劃", require_plan_approval=True)
+    await until(lambda: m.state == "idle")
+    team.send("lead", "p", "請補充測試計畫", kind="plan_approval_response", approve=False)
+    await until(lambda: len(mate.requests) == 2 and m.state == "idle")
+    await asyncio.sleep(0.1)
+    assert m.ctx.permissions.mode == "plan"
+    assert m.awaiting_plan is True
+    assert ctx.tasks.get(t1.id).status == "pending"
+    assert ctx.tasks.get(t1.id).owner == ""
+    await team.shutdown()

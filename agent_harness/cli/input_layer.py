@@ -14,7 +14,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from rich.console import Console
 from rich.text import Text
@@ -88,6 +88,7 @@ class InputRouter:
         self._held: list[str] = []   # 中途打的斜線指令：先收著，等這次請求結束再執行
         self._loop: asyncio.AbstractEventLoop | None = None
         self.eof = False
+        self.on_interrupt: Callable[[], Any] | None = None   # 提示上按 Ctrl-C 時在事件迴圈執行緒呼叫（CLI 的單一中斷入口）
         self._commands: list[tuple[str, str]] = list(commands or [])
         self._force_fallback = force_fallback
         self._stdin = stdin
@@ -406,6 +407,20 @@ class InputRouter:
             if self.console is not None:
                 self.console.print(Text(f"  請輸入有效選項（1-{len(choices)} 或 {keys_hint}）", style="yellow"))
 
+    def _read_repl_line(self) -> str:
+        """在 executor 執行緒讀主提示。Ctrl-C 是按鍵事件：交給 on_interrupt，這一行回傳空字串。
+        在這裡（而不是等 await 的那一端）處理，因為提示還開著時，等它的 task 可能已被取消，例外會被丟掉。"""
+        try:
+            return self._prompt_line_sync("\n> ", use_completer=True)
+        except KeyboardInterrupt:
+            loop, hook = self._loop, self.on_interrupt
+            if loop is not None and hook is not None:
+                try:
+                    loop.call_soon_threadsafe(hook)
+                except RuntimeError:   # 迴圈已關閉
+                    pass
+            return ""
+
     async def next_prompt(self) -> str:
         if not self.prompts.empty():
             line = self.prompts.get_nowait()
@@ -416,9 +431,7 @@ class InputRouter:
             if self.eof:
                 raise EOFError
             try:
-                return await self._run_tty(lambda: self._prompt_line_sync("\n> ", use_completer=True))
-            except KeyboardInterrupt:
-                return ""
+                return await self._run_tty(self._read_repl_line)
             except EOFError:
                 self.eof = True
                 raise

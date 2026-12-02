@@ -1,0 +1,6 @@
+{
+ "measured_overhead_prompt_tokens": 3205,
+ "clear_tokens": 11200,
+ "summary_tokens": 19200,
+ "basis": "first usage of the real run with the current prompt (3,205; the plain-prompt pilot gave 3,151) on gemini-flash-lite-latest, frozen source eccd7003b09264f2; clear = ~overhead+8000, summary = ~overhead+16000"
+}

@@ -4,7 +4,7 @@
 設計見 docs/design.md，詞彙見 CONTEXT.md。
 """
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 from .runtime.events import Event
 from .runtime.loop import AgentContext, PermissionResult, query

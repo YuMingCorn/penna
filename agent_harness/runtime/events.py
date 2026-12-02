@@ -6,8 +6,8 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
-from typing import Any, ClassVar
+from dataclasses import asdict, dataclass, field, fields
+from typing import Any, ClassVar, Literal
 
 
 @dataclass(kw_only=True)
@@ -261,11 +261,122 @@ class Error(Event):
 
 
 @dataclass(kw_only=True)
+class ToolProgress(Event):
+    """工具執行中的進度回報（ToolContext.report_progress 送出）；percent 是 0–100 或 None。不寫入存檔。"""
+    tool_call_id: str
+    name: str
+    message: str
+    percent: float | None = None
+    type: ClassVar[str] = "tool_progress"
+    is_delta: ClassVar[bool] = True
+
+
+@dataclass(kw_only=True)
+class RepetitionWarning(Event):
+    """模型串流因重複迴圈或輸出過長被中止；欄位對應 model.repetition.RepetitionAlert。"""
+    channel: str
+    pattern: str
+    repeat_count: int
+    reason: str
+    type: ClassVar[str] = "repetition_warning"
+
+
+@dataclass(kw_only=True)
+class StreamDone(Event):
+    """模型串流的結束標記。finish_reason=repetition_abort 時 alert 是 RepetitionAlert（可能為 None）。"""
+    finish_reason: str = "stop"
+    alert: Any = None
+    type: ClassVar[str] = "stream_done"
+    is_delta: ClassVar[bool] = True
+
+
+# ---- 請求結束狀態（Terminal 判別聯集） --------------------------------------------
+
+@dataclass(frozen=True, kw_only=True)
+class TerminalCompleted:
+    kind: Literal["completed"] = "completed"
+    stop_reason: Literal["end_turn"] = "end_turn"
+
+
+@dataclass(frozen=True, kw_only=True)
+class TerminalInterrupted:
+    kind: Literal["interrupted"] = "interrupted"
+    stop_reason: Literal["interrupted"] = "interrupted"
+
+
+@dataclass(frozen=True, kw_only=True)
+class TerminalTokenBudget:
+    kind: Literal["token_budget"] = "token_budget"
+    stop_reason: Literal["token_budget"] = "token_budget"
+    used_tokens: int = 0
+    budget_tokens: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class TerminalHookStop:
+    kind: Literal["hook_stop"] = "hook_stop"
+    stop_reason: Literal["hook_stop"] = "hook_stop"
+    reason: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
+class TerminalMaxTurns:
+    kind: Literal["max_turns"] = "max_turns"
+    stop_reason: Literal["max_turns"] = "max_turns"
+    max_turns: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class TerminalBlocked:
+    kind: Literal["blocked"] = "blocked"
+    stop_reason: Literal["blocked"] = "blocked"
+    reason: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
+class TerminalError:
+    kind: Literal["error"] = "error"
+    stop_reason: Literal["error"] = "error"
+    message: str = ""
+
+
+Terminal = (TerminalCompleted | TerminalInterrupted | TerminalTokenBudget | TerminalHookStop
+            | TerminalMaxTurns | TerminalBlocked | TerminalError)
+
+_TERMINALS: dict[str, type] = {
+    "end_turn": TerminalCompleted, "completed": TerminalCompleted,
+    "interrupted": TerminalInterrupted,
+    "token_budget": TerminalTokenBudget,
+    "hook_stop": TerminalHookStop,
+    "max_turns": TerminalMaxTurns,
+    "blocked": TerminalBlocked,
+    "error": TerminalError,
+}
+
+
+def make_terminal(stop_reason: str, **kwargs: Any) -> Terminal:
+    """依 stop_reason 建立對應的 Terminal；變體沒有的欄位會被忽略。
+    不認得的 stop_reason 一律變成 TerminalError，message 註明原本的值。"""
+    cls = _TERMINALS.get(stop_reason)
+    if cls is None:
+        detail = kwargs.get("message") or kwargs.get("reason") or ""
+        return TerminalError(message=f"unknown stop_reason {stop_reason!r}" + (f": {detail}" if detail else ""))
+    allowed = {f.name for f in fields(cls)} - {"kind", "stop_reason"}
+    return cls(**{k: v for k, v in kwargs.items() if k in allowed})
+
+
+@dataclass(kw_only=True)
 class Done(Event):
-    """一次請求結束。stop_reason: end_turn | max_turns | token_budget | blocked | hook_stop | error | interrupted"""
+    """一次請求結束。stop_reason: end_turn | max_turns | token_budget | blocked | hook_stop | error | interrupted
+    terminal：對應的 Terminal 變體；沒給時依 stop_reason 自動建立（舊呼叫端不用改）。"""
     final_text: str
     stop_reason: str
     turns: int
     usage: dict = field(default_factory=dict)
     duration_s: float = 0.0
+    terminal: Terminal | None = None
     type: ClassVar[str] = "done"
+
+    def __post_init__(self) -> None:
+        if self.terminal is None:
+            self.terminal = make_terminal(self.stop_reason)

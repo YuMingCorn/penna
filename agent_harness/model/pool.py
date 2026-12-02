@@ -14,6 +14,7 @@ from typing import AsyncIterator
 from ..runtime import events as ev
 from ..context.config import normalize_base_url
 from ..model.client import BackendInfo, OpenAIModel
+from ..model.repetition import RepetitionConfig
 
 VALID_ROLES = ("lead", "subagent", "classifier", "compact", "teammate")
 
@@ -90,7 +91,9 @@ class ModelPool:
         fallback_order: list[str] | None = None,
         *,
         instances: dict[str, OpenAIModel] | None = None,
+        repetition_config: RepetitionConfig | None = None,
     ) -> None:
+        self.repetition_config = repetition_config
         self.configs: dict[str, ModelNodeConfig] = dict(nodes or {})
         self.routing: RoleRouting = routing or RoleRouting()
         self.fallback_order: list[str] = list(fallback_order or [])
@@ -101,8 +104,8 @@ class ModelPool:
         if self.configs and self.routing.lead not in self.configs:
             self.routing.lead = next(iter(self.configs))
 
-    @staticmethod
-    def _build_model(cfg: ModelNodeConfig) -> OpenAIModel:
+    def _build_model(self, cfg: ModelNodeConfig) -> OpenAIModel:
+        rc = self.repetition_config
         return OpenAIModel(
             base_url=normalize_base_url(cfg.base_url),
             api_key=cfg.api_key or "local",
@@ -110,11 +113,19 @@ class ModelPool:
             temperature=cfg.temperature,
             max_concurrency=cfg.max_concurrency,
             backend=cfg.backend,
+            repetition_config=replace(rc) if rc is not None else None,
         )
+
+    def set_repetition_config(self, cfg: RepetitionConfig) -> None:
+        """更新預設的重複迴圈偵測設定，並套用到所有已建立的節點模型（每個模型各拿一份複本）。"""
+        self.repetition_config = cfg
+        for m in self.models.values():
+            if hasattr(m, "repetition_config"):
+                m.repetition_config = replace(cfg)
 
     @classmethod
     def single(cls, model: OpenAIModel, *, name: str = "default",
-               context_tokens: int = 0) -> "ModelPool":
+               context_tokens: int = 0, repetition_config: RepetitionConfig | None = None) -> "ModelPool":
         cfg = ModelNodeConfig(
             name=name,
             base_url=getattr(model, "base_url", "http://127.0.0.1:8080/v1"),
@@ -123,10 +134,12 @@ class ModelPool:
             backend=getattr(model, "backend", "auto"),
             context_tokens=context_tokens,
         )
-        return cls({name: cfg}, RoleRouting(lead=name), instances={name: model})
+        return cls({name: cfg}, RoleRouting(lead=name), instances={name: model},
+                   repetition_config=repetition_config)
 
     @classmethod
-    def from_settings(cls, settings, cfg, default_model: OpenAIModel) -> "ModelPool":
+    def from_settings(cls, settings, cfg, default_model: OpenAIModel, *,
+                      repetition_config: RepetitionConfig | None = None) -> "ModelPool":
         pool_nodes: dict[str, ModelNodeConfig] = {}
         for nname, ncfg in settings.nodes.items():
             raw_url = str(ncfg.get("base_url") or ncfg.get("url") or ncfg.get("ip") or "").strip()
@@ -161,6 +174,7 @@ class ModelPool:
             routing=routing,
             fallback_order=settings.fallback_order,
             instances={"default": default_model},
+            repetition_config=repetition_config,
         )
 
     def node_names(self) -> list[str]:
