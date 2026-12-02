@@ -250,6 +250,7 @@ giga -p "說明這個專案" --mode plan     # 單次執行；需要詢問的呼
 giga --continue                        # 接續此目錄最近一段對話
 giga --resume 20261201-031500-a1b2c3   # 接續指定對話
 giga --workdir D:\code\repo
+giga --tui                             # 全螢幕：對話紀錄可捲動，輸入框固定在下方（或設 AGENT_TUI=1）
 giga -p "跑測試" --output-format json  # 結束時在 stdout 印一個 JSON 結果物件（stream-json＝每個事件一行）
 giga config list                       # 不連線模型，列出、讀取或寫入設定（同 /config）
 giga config set max_turns 50 --scope user
@@ -267,6 +268,7 @@ giga setup                             # 建立 ~/.giga/.env 後結束
 | `--base-url` `--model` `--api-key` | 覆寫對應的環境變數 |
 | `--continue` / `--resume ID` | 接續對話 |
 | `--no-thinking` | 不顯示思考 |
+| `--tui` | 全螢幕介面（需要終端機；`-p` 與管線輸入時不啟用）。PgUp／PgDn 或滑鼠滾輪捲動對話紀錄；請求執行中仍可輸入，送出的文字成為中途指示；權限詢問出現後 0.5 秒內的按鍵不算數。離開時對話紀錄會印回主畫面。滑鼠啟用時，多數終端機要按住 Shift 才能選取文字 |
 
 互動模式的指令（`/help` 隨時可看；實作在 `cli/commands.py`，用 `@command` 裝飾器註冊，不必另外同步清單）：
 
@@ -357,7 +359,7 @@ asyncio.run(main())
 | `task/` | 任務儲存與依賴圖、子 agent、團隊成員與信箱、git worktree |
 | `tools/` | 檔案、Bash、Shell、網頁、瀏覽器、AST 符號、任務、worktree 與 MCP 工具 |
 | `cli/` | `giga` 進入點、斜線指令、輸入層、Rich 渲染器與狀態列 |
-| `tui/` | 啟動畫面用的終端機渲染器 |
+| `tui/` | 純 Python 四層終端機渲染器（函式庫；全螢幕介面改用 prompt_toolkit，見 `cli/screen.py`） |
 
 規則：前六個子套件不匯入 `cli/` 與 `tui/`；`model/`、`context/`、`permission/` 也不匯入 `task/`。
 

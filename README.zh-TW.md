@@ -23,7 +23,7 @@ GIGA_Harness 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系
 | `task/` | 4 檔 / 883 行 | 檔案鎖任務依賴圖、可分流節點的一次性子 agent、長駐團隊信箱、git worktree 隔離（`store.py`、`subagent.py`、`team.py`、`worktree.py`） |
 | `tools/` | 11 檔 / 2,386 行 | 24+ 內建工具、延遲載入 `ToolSearch`、三階段模糊 `Edit` 含語法診斷與 diff、AST `SymbolOutline`/`RepoMap`、Playwright 瀏覽器、MCP stdio 與 Streamable HTTP/SSE（`files.py`、`mcp.py`、`symbols.py`、`browser.py` 等） |
 | `cli/` | 5 檔 / 2,610 行 | CLI 主程式、31 個斜線指令（`/model`、`/mcp`、`/plan`、`/build`、`/diff`、`/rewind` 等）、`InputRouter`、Rich 渲染與大藍色 G 啟動畫面（`app.py`、`commands.py`、`input_layer.py`、`render.py`、`banner.py`） |
-| `tui/` | 8 檔 / 2,913 行 | 純 Python 四層終端 React 渲染器與 DECSTBM 捲動最佳化（`--tui`） |
+| `tui/` | 8 檔 / 2,913 行 | 純 Python 四層終端 React 渲染器與 DECSTBM 捲動最佳化（函式庫；`--tui` 全螢幕介面在 `cli/screen.py`） |
 
 ## 2. 給其他人使用：Windows 安裝與設定 IP / API Key
 

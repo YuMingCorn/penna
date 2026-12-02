@@ -15,7 +15,7 @@ GIGA_Harness is a local coding agent that runs on OpenAI-compatible models such 
 User -> cli.py / input_layer.py -> loop.query() -> model stream -> typed Event stream
                                         |                                |
                                         +-> permissions, tools,          +-> render.py (Rich + status line)
-                                            compaction, hooks, session   +-> tui/ (4-layer React renderer)
+                                            compaction, hooks, session   +-> screen.py (--tui full screen)
 ```
 
 ## 1. Repository layout
@@ -32,7 +32,7 @@ agent_harness/              Installable Python package (giga v0.8.0)
 ├── task/                   File-locked task graph, subagents, long-lived teammates, git worktree isolation
 ├── tools/                  24+ tools, deferred ToolSearch, 3-pass fuzzy Edit + diagnostics, AST symbols, Playwright, MCP (stdio + HTTP/SSE)
 ├── cli/                    CLI app, 31 slash commands (/model, /mcp, /diff, /plan, /build, /rewind), InputRouter, Rich renderer
-├── tui/                    4-layer terminal React renderer (--tui or AGENT_TUI=1)
+├── tui/                    4-layer terminal React renderer (library)
 ├── tests/                  536+ offline unit, property, cassette, and AST layer tests
 └── demos/                  Step-by-step live model verification guides
 
@@ -59,7 +59,8 @@ python -c "import glob; from pathlib import Path; [print(g, len(glob.glob(p)), s
 | Context compaction | Runs three layers: clears old tool outputs at 64k tokens, summarizes conversation at 100k tokens, and retries once after forced compaction on overflow. | `compact.py`, `loop.py` |
 | Token ledger and status line | Shares one usage ledger across lead, subagents, and teammates. Renders a live single-line status bar in TTY mode and omits ANSI control codes in pipes. | `usage.py`, `render.py`, `cli.py` |
 | Interactive CLI input | Uses a single stdin owner (`InputRouter`) with arrow-key choice menus, `/` command completion, `/menu`, and exact non-TTY fallback when `prompt_toolkit` is absent or stdin is piped. | `input_layer.py`, `commands.py` |
-| Terminal React renderer | Implements a pure-Python four-layer TUI engine: cell rasterizer, flexbox layout, React reconciler with hooks and subtree blit caching, and host components (`--tui` or `AGENT_TUI=1`). | `tui/` |
+| Full-screen TUI | `--tui` or `AGENT_TUI=1` opens a full-screen layout: a scrollable transcript (PgUp/PgDn, mouse wheel), a status line, and an input box fixed at the bottom. Lines sent while a request runs become steering input. Keys pressed in the first 0.5 s after a permission prompt opens are ignored. The transcript is printed back to the terminal on exit. | `cli/screen.py` |
+| Terminal React renderer | Implements a pure-Python four-layer TUI engine: cell rasterizer, flexbox layout, React reconciler with hooks and subtree blit caching, and host components. | `tui/` |
 | Project context | Loads layered `AGENTS.md`, `agent.md`, and `CLAUDE.md` files with `@import`, on-demand `SKILL.md` files, and `MEMORY.md` indices. | `context.py`, `tools/project.py` |
 | Hooks | Supports 10 lifecycle events via `settings.json` shell commands or Python callbacks. Exit code 2 or `{"decision": "block"}` blocks the action. | `hooks.py` |
 | Tasks, teams, and worktrees | Stores file-locked dependency graphs in `.agent/tasks/`, supports one-shot subagents and long-lived teammates with mailboxes, and isolates `isolation=worktree` tasks in dedicated git branches. | `tasks.py`, `subagent.py`, `team.py`, `worktree.py` |
@@ -86,7 +87,7 @@ uv run giga --init
 uv run giga --workdir D:\code\your-repo
 ```
 
-4. To preview the experimental four-layer TUI header, pass `--tui`:
+4. To use the full-screen layout (scrollable transcript, input box fixed at the bottom), pass `--tui`:
 
 ```bash
 uv run giga --tui --workdir D:\code\your-repo

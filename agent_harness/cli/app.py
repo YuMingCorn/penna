@@ -23,7 +23,7 @@ from ..cli.banner import print_welcome
 from ..cli.commands import (COMMANDS, App, context_estimate, dispatch, refresh_project, repetition_config,
                             skill_command_prompt)
 from ..context.project import ProjectContext
-from ..cli.input_layer import Choice, InputRouter
+from ..cli.input_layer import Choice, InputRouter, make_history
 from ..task.store import TaskStore
 from ..task.team import Team
 from ..task.worktree import WorktreeManager
@@ -34,7 +34,7 @@ from ..context.state import STATE, reset_state
 from ..runtime.loop import AgentContext, PermissionResult, query, session_end, session_start
 from ..model.client import OpenAIModel
 from ..permission.engine import MODES, MODE_ALIASES, PermissionEngine, normalize_mode
-from ..cli.render import JsonOutput, Renderer, fmt_args, status_line, task_status_bits
+from ..cli.render import STOP_LABELS, JsonOutput, Renderer, fmt_args, status_line, task_status_bits
 from ..context.session import Session
 from ..context.settings import load_settings, local_settings_path
 from ..tools.shell import current_shell
@@ -67,7 +67,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--continue", dest="cont", action="store_true", help="接續這個工作目錄最近一段對話")
     p.add_argument("--resume", metavar="ID", help="接續指定的對話存檔")
     p.add_argument("--no-thinking", action="store_true", help="不顯示模型思考內容")
-    p.add_argument("--tui", action="store_true", help="啟用四層終端 React 渲染器顯示啟動畫面（也可設 AGENT_TUI=1）")
+    p.add_argument("--tui", action="store_true",
+                   help="全螢幕介面：對話紀錄可捲動，輸入框固定在下方（也可設 AGENT_TUI=1；需要終端機）")
     p.add_argument("--trust", action="store_true", help="直接信任目標工作目錄（非互動模式與 CI 使用）")
     if raw and raw[0].lower() in SUBCOMMANDS:
         # 子指令後面只認 --trust 與 --workdir；其餘（含 --model、-1 這類像旗標的值）原樣交給斜線指令
@@ -284,6 +285,18 @@ def cycle_permission_mode(ctx: AgentContext) -> str:
     return f"權限模式：{nxt}（Shift+Tab 切換）"
 
 
+def wants_fullscreen(args: argparse.Namespace) -> bool:
+    """--tui 或 AGENT_TUI=1，而且是互動模式、stdin 與 stdout 都是終端機。"""
+    if args.prompt or not (args.tui or os.environ.get("AGENT_TUI") == "1"):
+        return False
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def open_screen(workdir: Path):
+    from .screen import FullScreen
+    return FullScreen(commands=[(c.name, c.desc) for c in COMMANDS], workdir=workdir, history=make_history())
+
+
 LEAD_WAKE_PROMPT = ("(Mail from teammates arrived above while you were idle. Handle it: reply with SendMessage "
                     "if needed, and tell the user briefly what happened.)")
 
@@ -435,11 +448,18 @@ async def amain(argv=None) -> int:
     if args.subcommand:
         app = App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=cfg)
         return 1 if (await dispatch(args.subcommand, app)).error else 0
+    screen = open_screen(ctx.workdir) if wants_fullscreen(args) else None
+    if screen is not None:
+        console = screen.console   # 之後所有輸出（歡迎畫面、事件、斜線指令）都進全螢幕的對話紀錄
     renderer = Renderer(console, show_thinking=cfg.show_thinking, window=cfg.context_tokens,
                         context_fn=lambda: context_estimate(ctx, session))
     renderer.on_event = track_state
     team = None
     interrupter = RequestInterrupter()
+    router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=ctx.workdir)
+    if screen is not None:
+        router.attach_screen(screen)   # 先接上再開畫面：啟動中送出的那一行也進得了佇列
+    screen_task = asyncio.create_task(screen.run()) if screen is not None else None
     try:
         name = await ctx.model.resolve_name()
         STATE.model = name or STATE.model
@@ -467,24 +487,10 @@ async def amain(argv=None) -> int:
             done = await run_once(prompt, ctx, session, out, None)
             return 0 if done and done.stop_reason == "end_turn" else 1
 
-        use_tui = bool(getattr(args, "tui", False) or os.environ.get("AGENT_TUI") == "1")
-        if use_tui:
-            from ..tui import GigaHeader, Renderer as TuiRenderer, h
-            tui_w = max(60, min(console.width, 100))
-            tui_r = TuiRenderer(width=tui_w, height=8)
-            ansi = tui_r.render(h(GigaHeader, {
-                "version": __version__,
-                "model": name,
-                "mode": ctx.permissions.mode,
-                "workdir": str(ctx.workdir),
-            }))
-            sys.stdout.write(ansi + "\n")
-            sys.stdout.flush()
-        else:
-            print_welcome(console, version=__version__, model=name, base_url=cfg.base_url,
-                          context_tokens=cfg.context_tokens, workdir=str(ctx.workdir), mode=ctx.permissions.mode,
-                          session_id=session.id, resumed_messages=len(session.messages),
-                          shell=current_shell().label)
+        print_welcome(console, version=__version__, model=name, base_url=cfg.base_url,
+                      context_tokens=cfg.context_tokens, workdir=str(ctx.workdir), mode=ctx.permissions.mode,
+                      session_id=session.id, resumed_messages=len(session.messages),
+                      shell=current_shell().label)
         loaded = [f"{len(ctx.project.instructions)} 個專案說明檔" if ctx.project.instructions else "",
                   f"{len(ctx.project.skills)} 個 Skill" if ctx.project.skills else "",
                   f"{ctx.hooks.count()} 個 hook" if ctx.hooks.count() else ""]
@@ -501,7 +507,6 @@ async def amain(argv=None) -> int:
                     console.print(Text(f"· MCP 伺服器 {s.name} 連線失敗：{s.error}", style="yellow"))
         for e in await session_start(ctx, session, source):
             renderer.handle(e)
-        router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=ctx.workdir)
         if router.fallback_notice:
             console.print(Text(f"· {router.fallback_notice}", style="dim"))
         router.start()
@@ -515,7 +520,7 @@ async def amain(argv=None) -> int:
         # 只有 lead 掛中途指示：成員與子 agent 的 ctx 各自建立，不共用這個佇列。
         ctx.steer = router.drain_steer
 
-        interactive_tty = sys.stdin.isatty()
+        interactive_tty = screen is not None or sys.stdin.isatty()
 
         def _invalidate_tasks() -> None:
             pass
@@ -556,7 +561,21 @@ async def amain(argv=None) -> int:
                     window=cfg.context_tokens,
                 )
 
-            renderer.status_fn = _build_status
+            if screen is None:
+                renderer.status_fn = _build_status
+            else:
+                def _screen_status() -> Text | None:
+                    """全螢幕底部的狀態列：請求執行中時前面加上目前在做什麼（回覆中、執行某工具）。"""
+                    line = _build_status()
+                    if interrupter.request is None:
+                        return line
+                    doing = renderer.ui_store.get_state().status_text
+                    if not doing or doing in STOP_LABELS.values():   # 還是上一次請求的結束標籤
+                        doing = "處理中"
+                    busy = Text(f"{doing}… ", style="yellow")
+                    return busy.append_text(line) if line is not None else busy
+
+                screen.status_fn = _screen_status
 
         async def run_prompt(text: str) -> None:
             """跑一次使用者請求。Ctrl-C 只中斷這次請求，不結束整個 CLI。"""
@@ -596,7 +615,8 @@ async def amain(argv=None) -> int:
             if interactive_tty:
                 app.session = session
                 _invalidate_tasks()
-                renderer.print_status(inline=False)
+                if screen is None:
+                    renderer.print_status(inline=False)
             if not router.is_interactive_tty:
                 console.print("\n[bold]>[/bold] ", end="")
             try:
@@ -632,7 +652,7 @@ async def amain(argv=None) -> int:
         return 130
     finally:
         interrupter.release()
-        # 三個收尾步驟各自獨立：前一步丟例外或被取消，後面的仍要跑完
+        # 收尾步驟各自獨立：前一步丟例外或被取消，後面的仍要跑完；全螢幕最後關，收尾訊息才進得了對話紀錄
         try:
             if team is not None:
                 await team.shutdown()
@@ -641,7 +661,12 @@ async def amain(argv=None) -> int:
                 for e in await session_end(ctx, session, "exit"):
                     renderer.handle(e)
             finally:
-                await ctx.aclose()
+                try:
+                    await ctx.aclose()
+                finally:
+                    if screen_task is not None:
+                        screen.close()
+                        await screen_task
     return 0
 
 

@@ -79,6 +79,44 @@ def _has_prompt_toolkit() -> bool:
     return importlib.util.find_spec("prompt_toolkit") is not None
 
 
+def make_history() -> Any:
+    """跨 session 的輸入歷史：寫在 user_config_dir()/history；目錄建不起來就退回記憶體歷史。"""
+    from prompt_toolkit import history as pt_history
+
+    file_history = getattr(pt_history, "FileHistory", None)
+    if file_history is not None:
+        try:
+            path = user_config_dir() / "history"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            return file_history(str(path))
+        except OSError:
+            pass
+    return pt_history.InMemoryHistory()
+
+
+def make_completer(commands: list[tuple[str, str]], workdir: Path) -> Any:
+    """斜線指令（整行以 / 開頭）與 @ 檔案路徑（游標前的字以 @ 開頭）合併的補全器。"""
+    from prompt_toolkit.completion import Completer, Completion
+
+    class ReplCompleter(Completer):
+        def get_completions(self, document, complete_event):
+            text = document.text_before_cursor
+            word = text.rsplit(None, 1)[-1] if text.strip() and not text[-1].isspace() else ""
+            if word.startswith("@"):
+                for rel, is_dir in at_path_candidates(workdir, word[1:]):
+                    yield Completion("@" + rel, start_position=-len(word),
+                                     display_meta="目錄" if is_dir else "")
+                return
+            if not text.startswith("/") or " " in text:
+                return
+            low = text.lower()
+            for name, desc in commands:
+                if name.lower().startswith(low):
+                    yield Completion(name, start_position=-len(text), display_meta=desc)
+
+    return ReplCompleter()
+
+
 def _match_choice(raw: str, choices: list[Choice], *, default: str | None, allow_free_text: bool) -> str | None:
     """比對文字輸入與選項清單；比對失敗且不允許自由文字時回傳 None。"""
     ans = raw.strip()
@@ -141,6 +179,15 @@ class InputRouter:
         self._tty_session: Any = None
         self._tty_executor: ThreadPoolExecutor | None = None
         self._tty_lock: asyncio.Lock | None = None
+        self.screen: Any = None
+
+    def attach_screen(self, screen: Any) -> None:
+        """全螢幕模式（cli/screen.py）：輸入框取代 stdin 讀取。送出的每一行都進 prompts 佇列，
+        所以請求跑到一半送出的就是中途指示（drain_steer）；詢問改由輸入框回答。"""
+        self.screen = screen
+        screen.on_submit = self._deliver
+        screen.on_interrupt = lambda: bool(self.on_interrupt is not None and self.on_interrupt())
+        screen.on_cycle_mode = lambda: str(self.on_cycle_mode() or "") if self.on_cycle_mode is not None else ""
 
     def _stdin_is_tty(self) -> bool:
         stream = sys.stdin if self._stdin is None else self._stdin
@@ -154,6 +201,8 @@ class InputRouter:
 
     @property
     def is_interactive_tty(self) -> bool:
+        if self.screen is not None:
+            return True
         if self._force_fallback:
             return False
         return self._stdin_is_tty() and _has_prompt_toolkit()
@@ -169,26 +218,14 @@ class InputRouter:
         if self._started:
             return
         self._started = True
+        if self.screen is not None:
+            return
         if self.is_interactive_tty:
             self._tty_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="giga-tty-input")
             self._tty_lock = asyncio.Lock()
             self._tty_session = self._build_prompt_session()
             return
         threading.Thread(target=self._reader, daemon=True).start()
-
-    def _make_history(self) -> Any:
-        """跨 session 的輸入歷史：寫在 user_config_dir()/history；目錄建不起來就退回記憶體歷史。"""
-        from prompt_toolkit import history as pt_history
-
-        file_history = getattr(pt_history, "FileHistory", None)
-        if file_history is not None:
-            try:
-                path = user_config_dir() / "history"
-                path.parent.mkdir(parents=True, exist_ok=True)
-                return file_history(str(path))
-            except OSError:
-                pass
-        return pt_history.InMemoryHistory()
 
     def _make_key_bindings(self) -> Any:
         """Esc+Enter／Ctrl+J 插入換行不送出；Shift+Tab 呼叫 on_cycle_mode 並把結果顯示在底部工具列。"""
@@ -234,32 +271,10 @@ class InputRouter:
 
     def _build_prompt_session(self) -> Any:
         from prompt_toolkit import PromptSession
-        from prompt_toolkit.completion import Completer, Completion
-
-        commands = list(self._commands)
-        workdir = self.workdir
-
-        class ReplCompleter(Completer):
-            """斜線指令（整行以 / 開頭）與 @ 檔案路徑（游標前的字以 @ 開頭）合併。"""
-
-            def get_completions(self, document, complete_event):
-                text = document.text_before_cursor
-                word = text.rsplit(None, 1)[-1] if text.strip() and not text[-1].isspace() else ""
-                if word.startswith("@"):
-                    for rel, is_dir in at_path_candidates(workdir, word[1:]):
-                        yield Completion("@" + rel, start_position=-len(word),
-                                         display_meta="目錄" if is_dir else "")
-                    return
-                if not text.startswith("/") or " " in text:
-                    return
-                low = text.lower()
-                for name, desc in commands:
-                    if name.lower().startswith(low):
-                        yield Completion(name, start_position=-len(text), display_meta=desc)
 
         return PromptSession(
-            history=self._make_history(),
-            completer=ReplCompleter(),
+            history=make_history(),
+            completer=make_completer(list(self._commands), self.workdir),
             complete_while_typing=True,
             key_bindings=self._make_key_bindings(),
             bottom_toolbar=lambda: self._toolbar_text or None,
@@ -329,6 +344,8 @@ class InputRouter:
         """權限詢問或其他單行輸入：印出提示並拿下一行。"""
         if self.eof:
             raise EOFError
+        if self.screen is not None:
+            return await self.screen.ask_text(prompt)
         if self.is_interactive_tty and self._started:
             try:
                 return await self._run_tty(lambda: self._prompt_line_sync(prompt, use_completer=False))
@@ -347,6 +364,8 @@ class InputRouter:
         """向使用者詢問一段文字；留空時回傳 default。"""
         if self.eof:
             raise EOFError
+        if self.screen is not None:
+            return (await self.screen.ask_text(prompt, default=default)).strip() or default
         if self.is_interactive_tty and self._started:
             try:
                 ans = await self._run_tty(lambda: self._prompt_line_sync(prompt, default=default, use_completer=False))
@@ -484,6 +503,8 @@ class InputRouter:
             raise ValueError("choices 不可為空")
         if self.eof:
             raise EOFError
+        if self.screen is not None:
+            return await self.screen.ask_choice(prompt, choices, default=default, allow_free_text=allow_free_text)
 
         if self.is_interactive_tty and self._started:
             try:
@@ -539,7 +560,7 @@ class InputRouter:
             if line is None:
                 raise EOFError
             return line
-        if self.is_interactive_tty and self._started:
+        if self.screen is None and self.is_interactive_tty and self._started:
             if self.eof:
                 raise EOFError
             try:

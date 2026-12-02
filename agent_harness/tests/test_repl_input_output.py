@@ -70,7 +70,7 @@ def test_history_falls_back_to_memory_on_oserror(tmp_path, monkeypatch):
     blocker.write_text("not a dir", encoding="utf-8")
     monkeypatch.setenv("GIGA_HOME", str(blocker))
     from prompt_toolkit.history import InMemoryHistory
-    assert isinstance(il.InputRouter(None)._make_history(), InMemoryHistory)
+    assert isinstance(il.make_history(), InMemoryHistory)
 
 
 def test_key_bindings_registered(tmp_path, monkeypatch):
