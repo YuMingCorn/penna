@@ -109,7 +109,10 @@ async def test_openai_model_end_to_end(tmp_path, fake_server):
 
 
 @pytest.mark.asyncio
-async def test_probe_context_window(fake_server):
+async def test_probe_context_window(fake_server, monkeypatch):
+    from .net_helpers import refuse_port
+
+    refuse_port(monkeypatch, 9)
     base_url, _ = fake_server
     assert await OpenAIModel(base_url=base_url, api_key="local").probe_context_window() == 256000
     assert await OpenAIModel(base_url="http://127.0.0.1:9/v1", api_key="local").probe_context_window() is None

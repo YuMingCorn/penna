@@ -58,6 +58,9 @@ class Settings:
     nodes: dict[str, dict] = field(default_factory=dict)
     routing: dict[str, str] = field(default_factory=dict)
     fallback_order: list[str] = field(default_factory=list)
+    role_sampling: dict[str, dict] = field(default_factory=dict)
+    skill_paths: list[Path] = field(default_factory=list)
+    post_edit_checks: list[tuple[str, Any]] = field(default_factory=list)   # (來源路徑, postEditChecks 原始值)
     mcp_servers: dict[str, dict] = field(default_factory=dict)
     sources: list[Path] = field(default_factory=list)
     hooks: list[tuple[str, dict]] = field(default_factory=list)
@@ -129,6 +132,17 @@ def load_settings(workdir: Path, home: Path | None = None) -> Settings:
             s.config_scopes["permission_mode"] = scope
         if data.get("hooks"):
             s.hooks.append((str(path), data["hooks"]))
+        if "postEditChecks" in data:
+            s.post_edit_checks.append((str(path), data["postEditChecks"]))
+        raw_skill_paths = data.get("skillPaths")
+        if isinstance(raw_skill_paths, list):
+            for raw in raw_skill_paths:
+                p = Path(str(raw).strip()).expanduser()
+                p = p if p.is_absolute() else Path(workdir) / p
+                if str(raw).strip() and p not in s.skill_paths:
+                    s.skill_paths.append(p)
+        elif raw_skill_paths is not None:
+            s.errors.append(f"{path}: skillPaths 必須是路徑清單")
         model_block = data.get("model") if isinstance(data.get("model"), dict) else {}
         for src in (data, model_block):
             ep = _endpoint_from_dict(src)
@@ -161,6 +175,11 @@ def load_settings(workdir: Path, home: Path | None = None) -> Settings:
             for rname, target in raw_routing.items():
                 if str(target or "").strip():
                     s.routing[str(rname).strip()] = str(target).strip()
+        raw_sampling = models_block.get("sampling")
+        if isinstance(raw_sampling, dict):
+            for rname, params in raw_sampling.items():
+                if isinstance(params, dict):
+                    s.role_sampling.setdefault(str(rname).strip(), {}).update(params)
         raw_fb = models_block.get("fallback_order")
         if isinstance(raw_fb, list):
             s.fallback_order = [str(x).strip() for x in raw_fb if str(x or "").strip()]

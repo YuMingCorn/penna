@@ -15,8 +15,30 @@ from ..runtime import events as ev
 from ..context.config import normalize_base_url
 from ..model.client import BackendInfo, OpenAIModel
 from ..model.repetition import RepetitionConfig
+from ..model.sampling import Sampling
 
 VALID_ROLES = ("lead", "subagent", "classifier", "compact", "teammate")
+
+
+class RoleModel:
+    """角色層取樣覆寫：共用節點模型的連線、semaphore、名稱與狀態，只在呼叫時疊上這個角色的取樣參數。"""
+
+    def __init__(self, base: OpenAIModel, overrides: Sampling) -> None:
+        object.__setattr__(self, "base", base)
+        object.__setattr__(self, "overrides", overrides)
+
+    def __getattr__(self, name: str):
+        return getattr(self.base, name)
+
+    def __setattr__(self, name: str, value) -> None:
+        setattr(self.base, name, value)
+
+    @property
+    def sampling(self) -> Sampling:
+        return self.overrides.over(self.base.sampling)
+
+    def stream(self, messages: list[dict], tools: list[dict]):
+        return self.base.stream(messages, tools, sampling=self.overrides)
 
 
 @dataclass(frozen=True)
@@ -30,6 +52,7 @@ class ModelNodeConfig:
     context_tokens: int = 0
     max_concurrency: int = 2
     temperature: float = 0.0
+    sampling: Sampling = Sampling()
 
     def to_dict(self) -> dict:
         d: dict = {
@@ -46,6 +69,7 @@ class ModelNodeConfig:
             d["context_tokens"] = self.context_tokens
         if self.temperature:
             d["temperature"] = self.temperature
+        d.update(self.sampling.to_dict())
         return d
 
 
@@ -92,8 +116,14 @@ class ModelPool:
         *,
         instances: dict[str, OpenAIModel] | None = None,
         repetition_config: RepetitionConfig | None = None,
+        base_sampling: Sampling | None = None,
+        role_sampling: dict[str, Sampling] | None = None,
     ) -> None:
         self.repetition_config = repetition_config
+        self.base_sampling = base_sampling or Sampling()
+        self.role_sampling: dict[str, Sampling] = dict(role_sampling or {})
+        self._role_views: dict[tuple[str, str], RoleModel] = {}
+        self.errors: list[str] = []
         self.configs: dict[str, ModelNodeConfig] = dict(nodes or {})
         self.routing: RoleRouting = routing or RoleRouting()
         self.fallback_order: list[str] = list(fallback_order or [])
@@ -103,6 +133,9 @@ class ModelPool:
             self.models[name] = provided.get(name) or self._build_model(cfg)
         if self.configs and self.routing.lead not in self.configs:
             self.routing.lead = next(iter(self.configs))
+
+    def _node_sampling(self, cfg: ModelNodeConfig) -> Sampling:
+        return replace(cfg.sampling.over(self.base_sampling), temperature=cfg.temperature)
 
     def _build_model(self, cfg: ModelNodeConfig) -> OpenAIModel:
         rc = self.repetition_config
@@ -114,7 +147,16 @@ class ModelPool:
             max_concurrency=cfg.max_concurrency,
             backend=cfg.backend,
             repetition_config=replace(rc) if rc is not None else None,
+            sampling=self._node_sampling(cfg),
         )
+
+    def set_base_sampling(self, base: Sampling) -> None:
+        """/config 改了全域取樣參數：每個節點重新疊上自己的設定；temperature 保留各模型目前的值。"""
+        self.base_sampling = base
+        for name, m in self.models.items():
+            node = self.configs.get(name)
+            node_sampling = node.sampling if node is not None else Sampling()
+            m.sampling = replace(node_sampling.over(base), temperature=m.temperature)
 
     def set_repetition_config(self, cfg: RepetitionConfig) -> None:
         """更新預設的重複迴圈偵測設定，並套用到所有已建立的節點模型（每個模型各拿一份複本）。"""
@@ -141,10 +183,29 @@ class ModelPool:
     def from_settings(cls, settings, cfg, default_model: OpenAIModel, *,
                       repetition_config: RepetitionConfig | None = None) -> "ModelPool":
         pool_nodes: dict[str, ModelNodeConfig] = {}
+        errors: list[str] = []
+
+        def parse_sampling(where: str, raw: dict) -> Sampling:
+            try:
+                return replace(Sampling.from_mapping(raw), temperature=None)
+            except ValueError as e:
+                errors.append(f"{where}：{e}")
+                return Sampling()
+
+        role_sampling: dict[str, Sampling] = {}
+        for role, raw in settings.role_sampling.items():
+            if role not in VALID_ROLES:
+                errors.append(f"models.sampling：未知角色 {role}；可用 {', '.join(VALID_ROLES)}")
+                continue
+            try:
+                role_sampling[role] = Sampling.from_mapping(raw)
+            except ValueError as e:
+                errors.append(f"models.sampling.{role}：{e}")
         for nname, ncfg in settings.nodes.items():
             raw_url = str(ncfg.get("base_url") or ncfg.get("url") or ncfg.get("ip") or "").strip()
             if not raw_url:
                 continue
+            node_temp = ncfg.get("temperature")
             pool_nodes[nname] = ModelNodeConfig(
                 name=nname,
                 base_url=normalize_base_url(raw_url),
@@ -154,7 +215,8 @@ class ModelPool:
                 tier=str(ncfg.get("tier") or "primary").strip(),
                 context_tokens=int(ncfg.get("context_tokens") or 0),
                 max_concurrency=max(1, int(ncfg.get("max_concurrency") or cfg.max_concurrent_model_calls)),
-                temperature=float(ncfg.get("temperature") or cfg.temperature),
+                temperature=float(cfg.temperature if node_temp is None else node_temp),
+                sampling=parse_sampling(f"models.nodes.{nname}", ncfg),
             )
         routing = RoleRouting(
             lead=settings.routing.get("lead") or "default",
@@ -169,13 +231,17 @@ class ModelPool:
                 max_concurrency=cfg.max_concurrent_model_calls, temperature=cfg.temperature,
                 context_tokens=cfg.context_tokens,
             )
-        return cls(
+        pool = cls(
             pool_nodes,
             routing=routing,
             fallback_order=settings.fallback_order,
             instances={"default": default_model},
             repetition_config=repetition_config,
+            base_sampling=Sampling.from_config(cfg),
+            role_sampling=role_sampling,
         )
+        pool.errors = errors
+        return pool
 
     def node_names(self) -> list[str]:
         return list(self.configs)
@@ -197,7 +263,15 @@ class ModelPool:
         return self.models[name]
 
     def for_role(self, role: str) -> OpenAIModel:
-        return self.models[self.role_node_name(role)]
+        """角色的模型；這個角色有取樣覆寫時回傳快取的 RoleModel（同一角色與節點永遠是同一個物件）。"""
+        node = self.role_node_name(role)
+        overrides = self.role_sampling.get(role)
+        if overrides is None:
+            return self.models[node]
+        view = self._role_views.get((role, node))
+        if view is None:
+            view = self._role_views[(role, node)] = RoleModel(self.models[node], overrides)
+        return view
 
     def for_tier(self, tier: str) -> OpenAIModel:
         t = (tier or "").strip().lower()
@@ -219,6 +293,7 @@ class ModelPool:
             context_tokens=cfg.context_tokens,
             max_concurrency=max(1, cfg.max_concurrency),
             temperature=cfg.temperature,
+            sampling=cfg.sampling,
         )
         self.configs[norm.name] = norm
         m = self._build_model(norm)
@@ -226,7 +301,8 @@ class ModelPool:
         return m
 
     def switch_role(self, role: str, target: str) -> tuple[str, OpenAIModel]:
-        """熱切換某角色的節點或模型：支援 `<node>`、`<node>:<model>` 或 `<model>`。"""
+        """熱切換某角色的節點或模型：支援 `<node>`、`<node>:<model>` 或 `<model>`。
+        回傳 (節點名稱, for_role(role))：角色有取樣覆寫時是同一個 RoleModel，loop 的 failover 判斷才認得它。"""
         if role not in VALID_ROLES:
             raise ValueError(f"Unknown role {role!r}; valid: {', '.join(VALID_ROLES)}")
         raw = target.strip()
@@ -235,7 +311,7 @@ class ModelPool:
 
         if raw in self.models:
             self.routing.set(role, raw)
-            return raw, self.models[raw]
+            return raw, self.for_role(role)
 
         # 支援 <node>:<model_id>（注意 Ollama 模型名本身也含冒號，先確認冒號前是否為已註冊節點名）
         if ":" in raw:
@@ -245,13 +321,13 @@ class ModelPool:
                 m = self.models[prefix]
                 m.name = rest.strip()
                 self.configs[prefix] = replace(self.configs[prefix], model=m.name)
-                return prefix, m
+                return prefix, self.for_role(role)
 
         node_name = self.role_node_name(role)
         m = self.models[node_name]
         m.name = raw
         self.configs[node_name] = replace(self.configs[node_name], model=m.name)
-        return node_name, m
+        return node_name, self.for_role(role)
 
     async def probe_all(self, timeout: float = 3.0) -> dict[str, BackendInfo]:
         """並行探測所有節點的後端類型、可用模型與上下文視窗。"""
@@ -266,11 +342,14 @@ class ModelPool:
         primary = self.role_node_name(role)
         chain = [primary] + [n for n in self.fallback_order if n in self.models and n != primary]
         last_exc: BaseException | None = None
+        overrides = self.role_sampling.get(role)
         for idx, node_name in enumerate(chain):
             model = self.models[node_name]
             emitted = False
+            stream = model.stream(messages, tools) if overrides is None else \
+                model.stream(messages, tools, sampling=overrides)
             try:
-                async for event in model.stream(messages, tools):
+                async for event in stream:
                     emitted = True
                     yield event
                 return

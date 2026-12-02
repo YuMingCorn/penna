@@ -571,7 +571,10 @@ async def _start_stub(routes):
 
 
 @pytest.mark.asyncio
-async def test_model_probe_with_pool_and_direct_backend(tmp_path):
+async def test_model_probe_with_pool_and_direct_backend(tmp_path, monkeypatch):
+    from .net_helpers import refuse_port
+
+    refuse_port(monkeypatch, 9)
     routes = {("GET", "/v1/models"): (200, {"data": [{"id": "m1", "max_model_len": 4096},
                                                      {"id": "m2"}, {"id": "m3"}, {"id": "m4"}]})}
     server, url, _hits = await _start_stub(routes)
@@ -1228,3 +1231,55 @@ async def test_init_creates_user_env_once(isolated_env, monkeypatch, tmp_path, c
     assert "已建立" in capsys.readouterr().out
     assert await amain(["--init"]) == 0
     assert "已存在" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_build_wires_role_sampling_skill_paths_and_post_edit_checks(isolated_env):
+    """settings.json 的 models.sampling、skillPaths、postEditChecks 經過 build() 真的生效，而且 /model 切換後不掉。"""
+    from agent_harness.cli.commands import refresh_project
+    from agent_harness.context.skill_install import install_skills
+    from agent_harness.runtime.loop import query
+    from agent_harness.tools.shell import current_shell
+
+    from .fake import call
+
+    work = isolated_env
+    vendor = work / "vendor" / "skills" / "vend"
+    vendor.mkdir(parents=True)
+    (vendor / "SKILL.md").write_text("---\nname: vend\ndescription: vendored skill\n---\nVEND BODY\n",
+                                     encoding="utf-8")
+    script = work / "lint.py"
+    script.write_text("import sys\nprint('LINT FAIL', sys.argv[1]); sys.exit(2)\n", encoding="utf-8")
+    command = f'"{sys.executable}" "{script}" {{file}}'
+    if current_shell().kind == "powershell":
+        command = "& " + command
+    (work / ".agent").mkdir()
+    (work / ".agent" / "settings.json").write_text(json.dumps({
+        "permissions": {"defaultMode": "acceptEdits"},
+        "models": {"sampling": {"lead": {"top_p": 0.95}}},
+        "skillPaths": ["vendor/skills"],
+        "postEditChecks": [{"glob": "*.py", "command": command}],
+    }), encoding="utf-8")
+    ctx, session, _cfg = build(parse_args(["--workdir", str(work)]), _console())
+
+    pool = ctx.model_pool
+    assert ctx.model is pool.for_role("lead") and ctx.model.sampling.top_p == 0.95
+    assert pool.switch_role("lead", "default")[1] is ctx.model   # /model 換回同一個角色視圖，failover 仍認得
+    assert "vend" in ctx.project.skills
+
+    # 對話中安裝的 Skill：重新載入後模型用 Skill 工具讀得到，工具也不重複
+    src = work / "incoming" / "late"
+    src.mkdir(parents=True)
+    (src / "SKILL.md").write_text("---\nname: late\ndescription: added later\n---\nLATE BODY\n", encoding="utf-8")
+    install_skills(str(work / "incoming"), work / ".agent" / "skills")
+    assert refresh_project(SimpleNamespace(ctx=ctx)) is True
+    assert ctx.tools.names().count("Skill") == 1
+
+    fake = FakeModel(call("Skill", {"name": "vend"}), call("Skill", {"name": "late"}),
+                     call("Write", {"file_path": "a.py", "content": "x = 1\n"}), text("好"))
+    ctx.model = fake
+    async for _ in query("做事", ctx=ctx, session=session):
+        pass
+    results = [m["content"] for m in fake.requests[-1] if m.get("role") == "tool"]
+    assert "VEND BODY" in results[0] and "LATE BODY" in results[1]
+    assert "LINT FAIL ./a.py" in results[2]

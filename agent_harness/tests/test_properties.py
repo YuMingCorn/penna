@@ -266,7 +266,7 @@ def test_prop5_session_repair_completes_every_tool_call(msgs: list[dict]):
 # Property 6: tasks.py — TaskStore rejects self & 2/3-node cycles, keeps state
 # ---------------------------------------------------------------------------
 
-@SETTINGS
+@settings(max_examples=40, deadline=None)   # 每個例子都建一個真的檔案 TaskStore（約 50ms）
 @given(
     cycle_len=st.sampled_from([1, 2, 3]),
     extra_nodes=st.integers(min_value=0, max_value=2),

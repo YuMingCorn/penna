@@ -260,11 +260,12 @@ EXPECTED_KEYS = {
     "compact_keep_recent", "compact_threshold", "show_thinking", "language", "permission_mode",
     "repetition_guard", "repetition_max_repeats", "repetition_max_chars", "browser", "team_max_members",
     "worktrees", "classifier_model",
+    "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens", "seed", "extra_body",
 }
 
 
 def test_config_specs_registry_maps_to_config_fields():
-    assert set(CONFIG_SPECS) == EXPECTED_KEYS and len(CONFIG_SPECS) == 19
+    assert set(CONFIG_SPECS) == EXPECTED_KEYS and len(CONFIG_SPECS) == 27
     cfg = Config.from_env()
     for key, spec in CONFIG_SPECS.items():
         assert spec.key == key and spec.description
@@ -715,3 +716,33 @@ async def test_legacy_settings_uses_permission_local_settings_path(work, tmp_pat
     assert "（已寫入 settings.local.json）" in await run(app, "/settings model new")
     assert read_json(custom)["model"]["name"] == "new"
     assert not settings_path_for_scope("local", work).exists()
+
+
+@pytest.mark.asyncio
+async def test_config_set_sampling_reaches_every_pool_node_and_reset_unsets(work, isolated):
+    from agent_harness.model.pool import ModelNodeConfig, ModelPool
+    from agent_harness.model.sampling import Sampling
+
+    lead = OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local", model="m", temperature=0.5)
+    pool = ModelPool({"default": ModelNodeConfig("default", lead.base_url, "m", temperature=0.5),
+                      "edge": ModelNodeConfig("edge", "http://10.0.0.2:8080", "s", sampling=Sampling(top_p=0.3))},
+                     instances={"default": lead})
+    app = make_app(work, model=lead)
+    app.ctx.model_pool = pool
+    out = await run(app, "/config set top_p 0.9")
+    assert "top_p = 0.9" in out and read_json(settings_path_for_scope("local", work))["config"]["top_p"] == 0.9
+    assert lead.sampling == Sampling(temperature=0.5, top_p=0.9)
+    assert pool.for_node("edge").sampling.top_p == 0.3   # 節點自己的設定優先
+    await run(app, '/config set extra_body {"mirostat": 2}')
+    assert lead.sampling.request_kwargs()["extra_body"] == {"mirostat": 2}
+    assert "需要 JSON 物件" in await run(app, "/config set extra_body [1]")
+    await run(app, "/config reset top_p")
+    assert lead.sampling.top_p is None and "top_p" not in lead.sampling.request_kwargs()
+
+
+@pytest.mark.asyncio
+async def test_config_set_sampling_without_pool_updates_the_model(work, isolated):
+    lead = OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local", model="m", temperature=0.2)
+    app = make_app(work, model=lead)
+    await run(app, "/config set seed 0")
+    assert lead.sampling.seed == 0 and lead.sampling.temperature == 0.2

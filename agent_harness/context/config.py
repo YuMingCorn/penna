@@ -6,6 +6,7 @@ python-dotenv 不覆蓋已存在的環境變數，所以先載入的優先。
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -133,10 +134,19 @@ class Config:
     repetition_guard: bool = True
     repetition_max_repeats: int = 4
     repetition_max_chars: int = 32_000
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    presence_penalty: float | None = None
+    repetition_penalty: float | None = None
+    max_tokens: int | None = None
+    seed: int | None = None
+    extra_body: dict | None = None
 
     @classmethod
     def from_env(cls) -> "Config":
         return cls(
+            **_sampling_from_env(),
             base_url=normalize_base_url(env_str("OPENAI_BASE_URL", DEFAULT_BASE_URL)),
             api_key=env_str("OPENAI_API_KEY", "local"),
             model=env_str("AGENT_MODEL"),
@@ -203,9 +213,21 @@ class ConfigSpec:
     max_value: float | None = None
     secret: bool = False
     allow_empty: bool = True
+    optional: bool = False
 
     def coerce(self, raw: Any) -> Any:
-        """把字串或原生值轉成正確型別；不合法時丟 ValueError。"""
+        """把字串或原生值轉成正確型別；不合法時丟 ValueError。optional 的鍵以 None 或空字串表示未設定。"""
+        if self.optional and (raw is None or (isinstance(raw, str) and not raw.strip())):
+            return None
+        if self.kind == "json":
+            try:
+                val = json.loads(raw) if isinstance(raw, str) else raw
+            except json.JSONDecodeError as e:
+                raise ValueError(f"{self.key} 需要 JSON 物件：{e}；收到 {raw!r}"
+                                 "（Windows PowerShell 5.1 會去掉引號內的 \"，請寫成 '{\\\"mirostat\\\": 2}'）") from None
+            if not isinstance(val, dict):
+                raise ValueError(f"{self.key} 需要 JSON 物件，例如 {{\"mirostat\": 2}}，收到 {raw!r}")
+            return val
         if self.kind == "bool":
             if isinstance(raw, bool):
                 return raw
@@ -250,6 +272,8 @@ class ConfigSpec:
             return "true" if value else "false"
         if value == "" or value is None:
             return "(未設定)"
+        if self.kind == "json":
+            return json.dumps(value, ensure_ascii=False)
         return str(value)
 
 
@@ -262,6 +286,17 @@ CONFIG_SPECS: dict[str, ConfigSpec] = dict([
     _spec("base_url", "str", "OpenAI 相容端點位址（只填主機:埠會自動補 /v1）", allow_empty=False),
     _spec("api_key", "str", "端點 API key", secret=True),
     _spec("temperature", "float", "取樣溫度", min_value=0.0, max_value=2.0),
+    _spec("top_p", "float", "nucleus 取樣機率門檻（留空＝伺服器預設）", min_value=0.0, max_value=1.0, optional=True),
+    _spec("top_k", "int", "只從機率最高的 k 個 token 取樣（0＝停用；留空＝伺服器預設）", min_value=0, optional=True),
+    _spec("min_p", "float", "相對最高機率的最小機率門檻（留空＝伺服器預設）", min_value=0.0, max_value=1.0,
+          optional=True),
+    _spec("presence_penalty", "float", "已出現 token 的懲罰（留空＝伺服器預設）", min_value=-2.0, max_value=2.0,
+          optional=True),
+    _spec("repetition_penalty", "float", "重複 token 的乘法懲罰，1＝不懲罰（留空＝伺服器預設）", min_value=0.0,
+          max_value=5.0, optional=True),
+    _spec("max_tokens", "int", "單次回覆的最大輸出 token 數（留空＝伺服器預設）", min_value=1, optional=True),
+    _spec("seed", "int", "取樣亂數種子（留空＝不固定）", optional=True),
+    _spec("extra_body", "json", "原樣附加到請求的伺服器參數（JSON 物件，例如 {\"mirostat\": 2}）", optional=True),
     _spec("max_turns", "int", "單次請求的最大輪數", min_value=1),
     _spec("max_query_tokens", "int", "單次請求 token 預算（0＝不限）", min_value=0),
     _spec("context_tokens", "int", "模型上下文視窗大小（tokens）", min_value=1024),
@@ -280,6 +315,19 @@ CONFIG_SPECS: dict[str, ConfigSpec] = dict([
 ])
 
 CONFIG_FIELD = {"permission_mode": "mode"}
+SAMPLING_ENV_KEYS = ("top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens", "seed",
+                     "extra_body")
+
+
+def _sampling_from_env() -> dict[str, Any]:
+    """AGENT_TOP_P、AGENT_EXTRA_BODY…；沒設或不合法的略過（和其他 env_* 一樣退回預設值）。"""
+    out: dict[str, Any] = {}
+    for key in SAMPLING_ENV_KEYS:
+        try:
+            out[key] = CONFIG_SPECS[key].coerce(os.environ.get(f"AGENT_{key.upper()}", ""))
+        except ValueError:
+            pass
+    return out
 
 
 def config_value(cfg: Any, key: str) -> Any:

@@ -20,7 +20,8 @@ from rich.text import Text
 from .. import __version__
 from ..runtime import events as ev
 from ..cli.banner import print_welcome
-from ..cli.commands import COMMANDS, App, context_estimate, dispatch, repetition_config, skill_command_prompt
+from ..cli.commands import (COMMANDS, App, context_estimate, dispatch, refresh_project, repetition_config,
+                            skill_command_prompt)
 from ..context.project import ProjectContext
 from ..cli.input_layer import Choice, InputRouter
 from ..task.store import TaskStore
@@ -46,12 +47,15 @@ def parse_args(argv=None) -> argparse.Namespace:
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw and raw[0].lower() == "harness":
         raw = raw[1:]
+    if raw and raw[0].lower() == "setup":
+        raw = ["--init", *raw[1:]]
     p = argparse.ArgumentParser(
         prog="giga", description="GIGA_Harness 本地 coding agent（在目前目錄工作）",
-        epilog="子指令（不連線模型）：giga config [list|get|set|reset] …　giga skills [名稱]")
+        epilog="子指令（不連線模型）：giga setup　giga config [list|get|set|reset] …　"
+               "giga skills [名稱|add <來源> [名稱…]|remove <名稱>]")
     p.set_defaults(subcommand="")
     p.add_argument("--version", action="version", version=f"giga {__version__}")
-    p.add_argument("--init", action="store_true", help="建立使用者設定檔 ~/.giga/.env 後結束")
+    p.add_argument("--init", action="store_true", help="同 giga setup：建立使用者設定檔 ~/.giga/.env 後結束")
     p.add_argument("-p", "--print", dest="prompt", help="單次執行這個提示後結束")
     p.add_argument("--output-format", choices=OUTPUT_FORMATS, default="text",
                    help="-p 的輸出格式：text、json（結束時一個結果物件）、stream-json（每個事件一行 JSON）")
@@ -131,13 +135,16 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     mode = normalize_mode(args.mode or settings.default_mode or cfg.mode)
     perms = PermissionEngine.from_strings(cfg.workdir, mode, settings.allow, settings.ask, settings.deny)
     perms.local_settings = local_settings_path(cfg.workdir)
-    model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key, model=cfg.model,
-                        temperature=cfg.temperature, max_concurrency=cfg.max_concurrent_model_calls,
-                        repetition_config=repetition_config(cfg))
     from ..model.classifier import PermissionClassifier
     from ..model.pool import ModelPool
+    from ..model.sampling import Sampling
 
+    model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key, model=cfg.model,
+                        temperature=cfg.temperature, max_concurrency=cfg.max_concurrent_model_calls,
+                        repetition_config=repetition_config(cfg), sampling=Sampling.from_config(cfg))
     pool = ModelPool.from_settings(settings, cfg, model, repetition_config=repetition_config(cfg))
+    for err in pool.errors:
+        console.print(Text(f"設定檔讀取失敗：{err}", style="red"))
     lead_model = pool.for_role("lead")
     if cfg.classifier_model and cfg.classifier_model != cfg.model:
         classifier_model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key,
@@ -158,7 +165,8 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
                        checkpoints=CheckpointManager(cfg.workdir), model_pool=pool,
                        mcp=MCPManager(settings.mcp_servers, workdir=cfg.workdir))
     ctx.use_project(ProjectContext.load(cfg.workdir, max_instruction_chars=cfg.instruction_max_chars,
-                                        max_memory_index_lines=cfg.memory_index_max_lines))
+                                        max_memory_index_lines=cfg.memory_index_max_lines,
+                                        skill_paths=settings.skill_paths))
     for err in ctx.project.errors:
         console.print(Text(f"Skill 讀取問題：{err}", style="yellow"))
     ctx.use_tasks(TaskStore.for_workdir(cfg.workdir, cfg.task_list), cfg.task_reminder_turns)
@@ -170,7 +178,12 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     if cfg.browser:
         ctx.use_browser(BrowserSession(PlaywrightBackend(headless=cfg.browser_headless)))
     ctx.hooks.load_settings(settings.hooks)
-    for err in ctx.hooks.errors:
+    from ..runtime.checks import EDIT_TOOLS_MATCHER, edit_check_hook, parse_checks
+
+    checks, check_errors = parse_checks(settings.post_edit_checks)
+    if checks:
+        ctx.hooks.add("PostToolUse", edit_check_hook(checks, cfg.workdir), matcher=EDIT_TOOLS_MATCHER)
+    for err in [*ctx.hooks.errors, *check_errors]:
         console.print(Text(f"hook 設定錯誤：{err}", style="red"))
     if args.resume:
         session = Session.load(cfg.workdir, args.resume)
@@ -256,6 +269,19 @@ async def wait_prompt_or_mail(router: InputRouter, team: Team | None) -> tuple[s
     if getter.done() and not getter.cancelled():
         return "line", getter.result()   # EOFError 會在這裡拋出
     return "mail", None
+
+
+CYCLE_MODES = ("default", "acceptEdits", "plan")
+
+
+def cycle_permission_mode(ctx: AgentContext) -> str:
+    """Shift+Tab：在 default → acceptEdits → plan 之間輪替（其他模式先回到 default），回傳工具列文字。"""
+    current = ctx.permissions.mode
+    nxt = CYCLE_MODES[(CYCLE_MODES.index(current) + 1) % len(CYCLE_MODES)] if current in CYCLE_MODES \
+        else CYCLE_MODES[0]
+    ctx.permissions.mode = nxt
+    STATE.permission_mode = nxt
+    return f"權限模式：{nxt}（Shift+Tab 切換）"
 
 
 LEAD_WAKE_PROMPT = ("(Mail from teammates arrived above while you were idle. Handle it: reply with SendMessage "
@@ -475,11 +501,12 @@ async def amain(argv=None) -> int:
                     console.print(Text(f"· MCP 伺服器 {s.name} 連線失敗：{s.error}", style="yellow"))
         for e in await session_start(ctx, session, source):
             renderer.handle(e)
-        router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS])
+        router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=ctx.workdir)
         if router.fallback_notice:
             console.print(Text(f"· {router.fallback_notice}", style="dim"))
         router.start()
         router.on_interrupt = interrupter.interrupt
+        router.on_cycle_mode = lambda: cycle_permission_mode(ctx)
         can_use_tool = make_permission_prompt(console, renderer, router)
         if cfg.team:
             team = Team(ctx, session, can_use_tool, max_members=cfg.team_max_members, on_event=renderer.handle)
@@ -548,6 +575,8 @@ async def amain(argv=None) -> int:
                 console.print(Text("· 已中斷", style="dim"))
             else:
                 task.result()
+            if refresh_project(app):
+                console.print(Text("· 專案說明檔或 Skill 有變動，已重新載入", style="dim"))
 
         async def run_command(text: str) -> bool:
             """執行一條斜線指令。回傳 True 表示要結束互動迴圈。"""

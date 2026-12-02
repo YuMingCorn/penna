@@ -184,6 +184,7 @@ source = { editable = "agent_harness" }
 dependencies = [
     { name = "httpx" },
     { name = "openai" },
+    { name = "prompt-toolkit" },
     { name = "python-dotenv" },
     { name = "rich" },
 ]
@@ -208,6 +209,7 @@ requires-dist = [
     { name = "hypothesis", marker = "extra == 'test'", specifier = ">=6" },
     { name = "openai", specifier = ">=1.40" },
     { name = "playwright", marker = "extra == 'browser'", specifier = ">=1.40" },
+    { name = "prompt-toolkit", specifier = ">=3" },
     { name = "prompt-toolkit", marker = "extra == 'interactive'", specifier = ">=3" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
     { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=0.23" },

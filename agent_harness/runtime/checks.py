@@ -1,0 +1,108 @@
+"""編輯後檢查（roadmap E）：Write / Edit 成功後跑專案設定的檢查指令，失敗時把輸出附在工具結果後面給模型看。
+
+settings.json：
+  "postEditChecks": [{"glob": "*.py", "command": "ruff check {file}", "timeout": 60}]
+
+{file} 換成相對工作目錄、加了引號的檔案路徑；沒有 {file} 時指令原樣執行（例如整個專案的 typecheck）。
+glob 比對相對路徑或檔名。通過的檢查不輸出任何東西，不佔上下文。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fnmatch
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ..tools.shell import decode, kill_tree, spawn
+
+EDIT_TOOLS_MATCHER = "Write|Edit"
+DEFAULT_TIMEOUT = 60
+MAX_OUTPUT_CHARS = 3000
+
+
+@dataclass(frozen=True)
+class EditCheck:
+    glob: str
+    command: str
+    timeout: float = DEFAULT_TIMEOUT
+
+    def applies_to(self, rel: str) -> bool:
+        return fnmatch.fnmatch(rel, self.glob) or fnmatch.fnmatch(rel.rsplit("/", 1)[-1], self.glob)
+
+
+def parse_checks(entries: list[tuple[str, Any]]) -> tuple[list[EditCheck], list[str]]:
+    """entries：[(來源路徑, settings 的 postEditChecks 值)]；回傳 (檢查清單, 錯誤訊息)。"""
+    checks: list[EditCheck] = []
+    errors: list[str] = []
+    for source, raw in entries:
+        if not isinstance(raw, list):
+            errors.append(f"{source}: postEditChecks 必須是清單")
+            continue
+        for item in raw:
+            try:
+                if not isinstance(item, dict) or not str(item.get("command") or "").strip():
+                    raise ValueError("每一項需要 command")
+                timeout = float(item.get("timeout", DEFAULT_TIMEOUT))
+                if timeout <= 0:
+                    raise ValueError("timeout 必須大於 0")
+                checks.append(EditCheck(str(item.get("glob") or "*"), str(item["command"]).strip(), timeout))
+            except (ValueError, TypeError) as e:
+                errors.append(f"{source}: postEditChecks 有無法使用的項目 {item!r}（{e}）")
+    return checks, errors
+
+
+# 檔名由模型決定，所以只把「白名單」裡的路徑放進 shell 指令：任何語言的文字、數字、底線，以及少數在 bash、
+# PowerShell、cmd 的雙引號裡都沒有特殊意義的標點。用白名單而不是黑名單，因為 PowerShell 連 “ ” 這類引號也認得；
+# 否則一個叫 a$(rm -rf ~).py 的檔案就能繞過 Bash 工具的權限詢問執行指令。
+SAFE_PATH_RX = re.compile(r"[\w./ @+,=#()\[\]-]+")
+
+
+async def _run(check: EditCheck, rel: str, workdir: Path) -> str:
+    """跑一個檢查；通過回傳空字串，失敗或逾時回傳給模型看的說明。"""
+    if "{file}" in check.command and not SAFE_PATH_RX.fullmatch(rel):
+        return f"[check] 略過 {check.command}：檔名 {rel!r} 含 shell 特殊字元，不放進指令執行"
+    command = check.command.replace("{file}", f'"./{rel}"')   # ./ 開頭：檔名以 - 開頭時不會被當成選項
+    try:
+        proc = await spawn(command, workdir)
+    except OSError as e:
+        return f"[check] {command}: 無法執行（{e}）"
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), check.timeout)
+    except asyncio.TimeoutError:
+        kill_tree(proc)
+        await proc.wait()
+        return f"[check] {command}: 超過 {check.timeout:g} 秒，已中止"
+    except asyncio.CancelledError:
+        kill_tree(proc)
+        raise
+    if proc.returncode == 0:
+        return ""
+    text = decode(out or b"").strip()
+    if len(text) > MAX_OUTPUT_CHARS:
+        text = text[:MAX_OUTPUT_CHARS] + f"\n…（另有 {len(text) - MAX_OUTPUT_CHARS} 字省略）"
+    return f"[check] {command} 失敗（exit {proc.returncode}）：\n{text}"
+
+
+def edit_check_hook(checks: list[EditCheck], workdir: Path):
+    """PostToolUse hook：對剛寫入的檔案跑符合的檢查（同一個檔案的檢查並行），回傳失敗的輸出。"""
+    root = Path(workdir).resolve()
+
+    async def post_edit_checks(payload: dict) -> str | None:
+        if (payload.get("tool_response") or {}).get("is_error"):
+            return None
+        raw = str((payload.get("tool_input") or {}).get("file_path") or "")
+        if not raw:
+            return None
+        path = Path(raw) if Path(raw).is_absolute() else root / raw
+        try:
+            rel = path.resolve().relative_to(root).as_posix()
+        except ValueError:
+            return None   # 工作目錄外的檔案不歸專案的檢查管
+        results = await asyncio.gather(*(_run(c, rel, root) for c in checks if c.applies_to(rel)))
+        failed = [r for r in results if r]
+        return "\n\n".join(failed) or None
+
+    return post_edit_checks

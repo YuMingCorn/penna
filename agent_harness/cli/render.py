@@ -278,10 +278,14 @@ class Renderer:
                  window: int = 0, context_fn=None,
                  status_fn: Callable[[], Text | None] | None = None,
                  on_event: Callable[[ev.Event], None] | None = None,
-                 ui_store: ReactiveStore[UIState] | None = None):
+                 ui_store: ReactiveStore[UIState] | None = None,
+                 result_preview_lines: int = RESULT_PREVIEW_LINES,
+                 diff_preview_lines: int = DIFF_PREVIEW_LINES):
         """window / context_fn 只用來在結束摘要裡顯示上下文佔比（給 /usage 同一套算法）。"""
         self.console = console or Console(highlight=False)
         self.show_thinking = show_thinking
+        self.result_preview_lines = result_preview_lines
+        self.diff_preview_lines = diff_preview_lines
         self.window = window
         self.context_fn = context_fn
         self.status_fn = status_fn
@@ -432,15 +436,15 @@ class Renderer:
                        and any(ln.startswith("@@") for ln in lines))
             if is_diff:
                 lines = strip_diff_headers(lines)
-            limit = DIFF_PREVIEW_LINES if is_diff else RESULT_PREVIEW_LINES
+            limit = self.diff_preview_lines if is_diff else self.result_preview_lines
             mark = safe(self.console, "✗ ") if e.is_error else ""
             for i, ln in enumerate(lines[:limit]):
                 pre = f"  {self._g('⎿')} " if i == 0 else "    "
                 style = "red" if e.is_error else (diff_line_style(ln) if is_diff and i else "dim")
                 self.console.print(Text(pre + mark + ln, style=style), soft_wrap=True)
             if len(lines) > limit:
-                self.console.print(Text(f"    {self._g('…')} (+{len(lines) - limit} 行，"
-                                        f"共 {fmt_n(len(e.content))} 字)", style="dim"))
+                self.console.print(Text(f"    {self._g('…')} 另 {len(lines) - limit} 行"
+                                        f"（共 {fmt_n(len(e.content))} 字）", style="dim"))
         elif isinstance(e, ev.PermissionRequest):
             update_ui(self.ui_store, input_mode="approval", pending_approval={
                 "tool_call_id": e.tool_call_id, "agent": e.agent, "tool": e.tool,

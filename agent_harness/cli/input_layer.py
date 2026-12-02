@@ -9,15 +9,21 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import importlib.util
+import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 from rich.console import Console
 from rich.text import Text
+
+from ..context.config import user_config_dir
+from ..tools.files import ignored_dirs
 
 FALLBACK_NOTICE = "互動選單未啟用（未安裝 prompt_toolkit）"
 
@@ -32,6 +38,41 @@ class Choice:
 
     def resolved_value(self) -> str:
         return self.key if self.value is None else self.value
+
+
+AT_PATH_MAX_ENTRIES = 200
+
+
+def at_path_candidates(workdir: Path, partial: str) -> list[tuple[str, bool]]:
+    """`@` 路徑補全的候選：只列 partial 所在的那一層（os.scandir），回傳 (相對路徑, 是否目錄)。
+    跳過 Glob/Grep 同一份忽略清單（ignored_dirs）；隱藏檔只有在 partial 的檔名部分以 . 開頭時才列；
+    資料夾排前面、結尾帶 /，最多 AT_PATH_MAX_ENTRIES 筆。"""
+    norm = partial.replace("\\", "/")
+    head, _, prefix = norm.rpartition("/")
+    base = workdir / head if head else workdir
+    if norm.startswith("/"):
+        base = Path(head or "/")
+    try:
+        entries = list(os.scandir(base))
+    except OSError:
+        return []
+    skip = ignored_dirs(workdir)
+    low = prefix.lower()
+    shown_head = head + "/" if head else ""
+    found: list[tuple[str, bool]] = []
+    for entry in entries:
+        name = entry.name
+        if name in skip or not name.lower().startswith(low):
+            continue
+        if name.startswith(".") and not prefix.startswith("."):
+            continue
+        try:
+            is_dir = entry.is_dir()
+        except OSError:
+            is_dir = False
+        found.append((shown_head + name + ("/" if is_dir else ""), is_dir))
+    found.sort(key=lambda it: (not it[1], it[0].lower()))
+    return found[:AT_PATH_MAX_ENTRIES]
 
 
 def _has_prompt_toolkit() -> bool:
@@ -81,8 +122,12 @@ class InputRouter:
         commands: list[tuple[str, str]] | None = None,
         force_fallback: bool = False,
         stdin: Any = None,
+        workdir: Path | None = None,
     ) -> None:
         self.console = console
+        self.workdir = Path(workdir) if workdir is not None else Path.cwd()
+        self.on_cycle_mode: Callable[[], str] | None = None   # Shift+Tab：切換權限模式，回傳要顯示的文字（在事件迴圈執行緒呼叫）
+        self._toolbar_text = ""
         self.prompts: asyncio.Queue[str | None] = asyncio.Queue()
         self._waiters: list[asyncio.Future[str]] = []
         self._held: list[str] = []   # 中途打的斜線指令：先收著，等這次請求結束再執行
@@ -131,16 +176,80 @@ class InputRouter:
             return
         threading.Thread(target=self._reader, daemon=True).start()
 
+    def _make_history(self) -> Any:
+        """跨 session 的輸入歷史：寫在 user_config_dir()/history；目錄建不起來就退回記憶體歷史。"""
+        from prompt_toolkit import history as pt_history
+
+        file_history = getattr(pt_history, "FileHistory", None)
+        if file_history is not None:
+            try:
+                path = user_config_dir() / "history"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                return file_history(str(path))
+            except OSError:
+                pass
+        return pt_history.InMemoryHistory()
+
+    def _make_key_bindings(self) -> Any:
+        """Esc+Enter／Ctrl+J 插入換行不送出；Shift+Tab 呼叫 on_cycle_mode 並把結果顯示在底部工具列。"""
+        try:
+            from prompt_toolkit.key_binding import KeyBindings
+        except ImportError:
+            return None
+        kb = KeyBindings()
+
+        @kb.add("escape", "enter")
+        @kb.add("c-j")
+        def _newline(event):
+            event.current_buffer.insert_text("\n")
+
+        @kb.add("s-tab")
+        def _cycle_mode(event):
+            text = self._cycle_mode_from_prompt_thread()
+            if text is not None:
+                self._toolbar_text = text
+                event.app.invalidate()
+
+        return kb
+
+    def _cycle_mode_from_prompt_thread(self, timeout: float = 2.0) -> str | None:
+        """在提示的 worker 執行緒上呼叫：把 on_cycle_mode 丟回事件迴圈執行緒執行（與 on_interrupt 同一模式），
+        等結果回來當作要顯示的文字。沒有掛 callback 或迴圈不可用時回傳 None。"""
+        loop, hook = self._loop, self.on_cycle_mode
+        if loop is None or hook is None:
+            return None
+        done: concurrent.futures.Future[str] = concurrent.futures.Future()
+
+        def _run() -> None:
+            try:
+                done.set_result(str(hook() or ""))
+            except Exception as exc:  # noqa: BLE001
+                done.set_result(f"切換失敗：{exc}")
+
+        try:
+            loop.call_soon_threadsafe(_run)
+            return done.result(timeout)
+        except (RuntimeError, concurrent.futures.TimeoutError):
+            return None
+
     def _build_prompt_session(self) -> Any:
         from prompt_toolkit import PromptSession
         from prompt_toolkit.completion import Completer, Completion
-        from prompt_toolkit.history import InMemoryHistory
 
         commands = list(self._commands)
+        workdir = self.workdir
 
-        class SlashCommandCompleter(Completer):
+        class ReplCompleter(Completer):
+            """斜線指令（整行以 / 開頭）與 @ 檔案路徑（游標前的字以 @ 開頭）合併。"""
+
             def get_completions(self, document, complete_event):
                 text = document.text_before_cursor
+                word = text.rsplit(None, 1)[-1] if text.strip() and not text[-1].isspace() else ""
+                if word.startswith("@"):
+                    for rel, is_dir in at_path_candidates(workdir, word[1:]):
+                        yield Completion("@" + rel, start_position=-len(word),
+                                         display_meta="目錄" if is_dir else "")
+                    return
                 if not text.startswith("/") or " " in text:
                     return
                 low = text.lower()
@@ -149,9 +258,11 @@ class InputRouter:
                         yield Completion(name, start_position=-len(text), display_meta=desc)
 
         return PromptSession(
-            history=InMemoryHistory(),
-            completer=SlashCommandCompleter() if commands else None,
+            history=self._make_history(),
+            completer=ReplCompleter(),
             complete_while_typing=True,
+            key_bindings=self._make_key_bindings(),
+            bottom_toolbar=lambda: self._toolbar_text or None,
         )
 
     def _reader(self) -> None:
@@ -203,6 +314,7 @@ class InputRouter:
         current_prompt = prompt_text
         while True:
             part = session.prompt(current_prompt, **kwargs)
+            self._toolbar_text = ""   # Shift+Tab 的提示只顯示到這一行送出，之後 /mode 等改了也不會殘留舊值
             kwargs["default"] = ""
             kwargs["completer"] = None
             if use_completer and part.endswith("\\"):

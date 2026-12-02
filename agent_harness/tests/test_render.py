@@ -269,7 +269,7 @@ def test_tool_result_preview_is_capped_with_overflow_line():
                                      content="l1\nl2\nl3\nl4\nl5\nl6", is_error=False))
     t = out(c)
     assert "  ⎿ l1" in t and "    l4" in t and "l5" not in t
-    assert "… (+2 行，共 17 字)" in t
+    assert "… 另 2 行（共 17 字）" in t
 
 
 def test_tool_result_error_mark():

@@ -220,7 +220,10 @@ def test_model_helpers_edge_cases():
 
 
 @pytest.mark.asyncio
-async def test_model_probe_unreachable_fast_fail():
+async def test_model_probe_unreachable_fast_fail(monkeypatch):
+    from .net_helpers import refuse_port
+
+    refuse_port(monkeypatch, 1)
     m = OpenAIModel(base_url="http://127.0.0.1:1/v1", api_key="local", model="x")
     info = await m.probe_backend(timeout=1.5)
     assert not info.healthy

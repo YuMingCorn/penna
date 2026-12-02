@@ -54,3 +54,5 @@ jobs:
           test -f "$GIGA_HOME/.env"
           "$BIN_DIR/giga" --init
           test -f "$GIGA_HOME/.env"
+          "$BIN_DIR/giga" setup
+          test -f "$GIGA_HOME/.env"

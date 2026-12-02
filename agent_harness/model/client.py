@@ -14,13 +14,14 @@ import json
 import re
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import AsyncIterator, Protocol
 
 from ..context.config import FALLBACK_MODEL
 from ..runtime.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta,
                               ToolCallStart, Usage)
 from ..model.repetition import Channel, RepetitionAlert, RepetitionConfig, RepetitionDetector
+from ..model.sampling import Sampling
 from ..model.thinking import ThinkSplitter
 
 REPETITION_ABORT = "repetition_abort"
@@ -137,15 +138,14 @@ class OpenAIModel:
                  temperature: float = 0.0, max_concurrency: int = 2,
                  fallback_model: str = FALLBACK_MODEL,
                  backend: str = "auto",
-                 repetition_config: RepetitionConfig | None = None) -> None:
-        from openai import AsyncOpenAI
-
+                 repetition_config: RepetitionConfig | None = None,
+                 sampling: Sampling | None = None) -> None:
         self.base_url = base_url
         self.api_key = api_key or "local"
-        self.client = AsyncOpenAI(base_url=self.base_url, api_key=self.api_key)
+        self._client = None
         self.name = model
+        self.sampling = replace(sampling or Sampling(), temperature=temperature)
         self.fallback_model = fallback_model
-        self.temperature = temperature
         self.backend = backend
         # 全域同時呼叫上限：同一個 OpenAIModel 給所有 agent（與分類器）共用
         self.semaphore = asyncio.Semaphore(max(1, max_concurrency))
@@ -155,17 +155,35 @@ class OpenAIModel:
         self.last_repetition_alert: RepetitionAlert | None = None
         self.last_finish_reason: str | None = None
 
+    @property
+    def temperature(self) -> float | None:
+        return self.sampling.temperature
+
+    @temperature.setter
+    def temperature(self, value: float | None) -> None:
+        self.sampling = replace(self.sampling, temperature=value)
+
+    @property
+    def client(self):
+        """AsyncOpenAI 用到才建立：匯入 openai 要一秒多，giga config / skills 這類不連線的指令不必付這筆。"""
+        if self._client is None:
+            from openai import AsyncOpenAI
+            self._client = AsyncOpenAI(base_url=self.base_url, api_key=self.api_key)
+        return self._client
+
+    @client.setter
+    def client(self, value) -> None:
+        self._client = value
+
     def reconfigure(self, *, base_url: str | None = None, api_key: str | None = None,
                     model: str | None = None, backend: str | None = None) -> None:
         """熱切換 local 模型端點（IP/URL、api_key 或模型名稱），保留同一個實例與 semaphore。"""
-        from openai import AsyncOpenAI
-
         if base_url is not None:
             self.base_url = base_url
         if api_key is not None:
             self.api_key = api_key or "local"
         if base_url is not None or api_key is not None:
-            self.client = AsyncOpenAI(base_url=self.base_url, api_key=self.api_key)
+            self._client = None
         if model is not None:
             self.name = model
         if backend is not None:
@@ -291,15 +309,17 @@ class OpenAIModel:
                 self.name = self.fallback_model
         return self.name
 
-    async def stream(self, messages: list[dict], tools: list[dict]) -> AsyncIterator[Event]:
+    async def stream(self, messages: list[dict], tools: list[dict], *,
+                     sampling: Sampling | None = None) -> AsyncIterator[Event]:
+        """sampling：這次呼叫的取樣覆寫（角色層），疊在模型自己的取樣設定上。"""
         from openai import BadRequestError, NotFoundError, RateLimitError
 
         self.last_repetition_alert = None
         self.last_finish_reason = None
         await self.resolve_name()
         async with self.semaphore:
-            kwargs = dict(model=self.name, messages=messages, stream=True,
-                          temperature=self.temperature)
+            effective = sampling.over(self.sampling) if sampling is not None else self.sampling
+            kwargs = dict(model=self.name, messages=messages, stream=True, **effective.request_kwargs())
             if tools:
                 kwargs["tools"] = tools
             if self._stream_usage:

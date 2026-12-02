@@ -234,19 +234,30 @@ def skill_unmet(skill: Skill, platform: str | None = None, tool_names: Iterable[
 
 
 SKILL_SOURCES = ("personal", "project")   # 與 skill_dirs 同序：個人端在前，專案端同名時勝出
+EXTRA_SKILL_SOURCE = "extra"              # settings 的 skillPaths：優先度最低，同名時由個人端與專案端勝出
 
 
 def skill_dirs(workdir: Path, home: Path) -> list[Path]:
     return [home / ".agent" / "skills", workdir / ".agent" / "skills"]
 
 
-def discover_skills(workdir: Path, home: Path) -> tuple[dict[str, Skill], list[str]]:
+def skill_roots(workdir: Path, home: Path, extra: Iterable[Path] = ()) -> list[tuple[Path, str]]:
+    """(Skill 資料夾, 來源) 依優先度由低到高：skillPaths、個人、專案。"""
+    return [*((Path(d), EXTRA_SKILL_SOURCE) for d in extra), *zip(skill_dirs(workdir, home), SKILL_SOURCES)]
+
+
+def skill_files(directory: Path) -> list[Path]:
+    """<名稱>/SKILL.md；略過以 . 開頭的資料夾（安裝中的暫存資料夾）。"""
+    if not directory.is_dir():
+        return []
+    return sorted(md for md in directory.glob("*/SKILL.md") if not md.parent.name.startswith("."))
+
+
+def discover_skills(workdir: Path, home: Path, extra: Iterable[Path] = ()) -> tuple[dict[str, Skill], list[str]]:
     skills: dict[str, Skill] = {}
     errors: list[str] = []
-    for d, source in zip(skill_dirs(workdir, home), SKILL_SOURCES):
-        if not d.is_dir():
-            continue
-        for md in sorted(d.glob("*/SKILL.md")):
+    for d, source in skill_roots(workdir, home, extra):
+        for md in skill_files(d):
             try:
                 meta = parse_frontmatter(md.read_text(encoding="utf-8-sig", errors="replace"))
             except OSError as e:
@@ -358,18 +369,44 @@ class ProjectContext:
     errors: list[str] = field(default_factory=list)
     team_dir: Path | None = None
     memories: list["MemoryEntry"] = field(default_factory=list)
+    skill_paths: tuple[Path, ...] = ()
+    stamp: tuple = ()
 
     @classmethod
     def load(cls, workdir: Path, home: Path | None = None, max_instruction_chars: int = 12_000,
-             max_memory_index_lines: int = 200, team_dir: Path | str | None = None) -> "ProjectContext":
+             max_memory_index_lines: int = 200, team_dir: Path | str | None = None,
+             skill_paths: Iterable[Path | str] = ()) -> "ProjectContext":
         from .memory import scan_memory_dirs
 
         workdir, home = Path(workdir).resolve(), Path(home or Path.home())
-        skills, errors = discover_skills(workdir, home)
+        extra = tuple(Path(p).expanduser() for p in skill_paths)
+        skills, errors = discover_skills(workdir, home, extra)
         team = Path(team_dir) if team_dir else None
         memories = scan_memory_dirs(memory_dirs(workdir, home, team), errors)
-        return cls(workdir, home, max_instruction_chars, max_memory_index_lines,
-                   load_instructions(workdir, home), skills, errors, team, memories)
+        ctx = cls(workdir, home, max_instruction_chars, max_memory_index_lines,
+                  load_instructions(workdir, home), skills, errors, team, memories, extra)
+        ctx.stamp = ctx.source_stamp()
+        return ctx
+
+    def reloaded(self) -> "ProjectContext":
+        """用同樣的設定重新讀一次（說明檔、Skill、記憶）。"""
+        return ProjectContext.load(self.workdir, self.home, self.max_instruction_chars, self.max_memory_index_lines,
+                                   self.team_dir, self.skill_paths)
+
+    def source_stamp(self) -> tuple:
+        """說明檔與 SKILL.md 的 (路徑, 修改時間)。只做 stat，不讀內容。"""
+        files = [*instruction_paths(self.workdir, self.home),
+                 *(md for d, _ in skill_roots(self.workdir, self.home, self.skill_paths) for md in skill_files(d))]
+        out = []
+        for p in files:
+            try:
+                out.append((str(p), p.stat().st_mtime_ns))
+            except OSError:
+                continue
+        return tuple(out)
+
+    def is_stale(self) -> bool:
+        return self.source_stamp() != self.stamp
 
     @property
     def memory_dirs(self) -> dict[str, Path]:
@@ -385,7 +422,7 @@ class ProjectContext:
     def skill_usage_file(self, source: str) -> Path:
         from .skill_usage import usage_path
 
-        return usage_path(self.home if source == "personal" else self.workdir)
+        return usage_path(self.workdir if source == "project" else self.home)
 
     def record_skill_use(self, skill: Skill, via: str = "tool") -> None:
         """記錄一次成功載入（寫進該 Skill 所屬那層的使用紀錄；寫入失敗不影響載入）。"""

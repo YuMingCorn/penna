@@ -20,12 +20,13 @@ from rich.console import Console, Group
 from rich.text import Text
 
 from ..context.compact import estimate_text, estimate_tokens
-from ..context.config import CONFIG_FIELD, CONFIG_SPECS, Config, compaction_for, config_value
+from ..context.config import CONFIG_FIELD, CONFIG_SPECS, SAMPLING_ENV_KEYS, Config, compaction_for, config_value
 from ..context.project import skill_command_message, skill_unmet
 from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
 from ..context.state import STATE, ReactiveStore, UIState
 from ..cli.input_layer import Choice
 from ..model.repetition import RepetitionConfig
+from ..model.sampling import Sampling
 from ..runtime.loop import AgentContext, compact_now, session_start
 from ..permission.engine import MODES, MODE_LABELS, mode_table, normalize_mode, parse_rule
 from ..cli.render import (ACCENT, Renderer, bar_style, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section,
@@ -80,6 +81,15 @@ class Result:
     exit: bool = False
     run_prompt: str = ""
     error: bool = False
+
+
+def refresh_project(app: App) -> bool:
+    """專案說明檔或 Skill 在磁碟上變了（/init、使用者手動編輯、giga skills add）就重新載入；有重新載入回傳 True。
+    下一輪的系統提示就會用新內容。"""
+    if not app.ctx.project.is_stale():
+        return False
+    app.ctx.use_project(app.ctx.project.reloaded())
+    return True
 
 
 GROUP_LABELS = {
@@ -410,6 +420,30 @@ def cmd_plan(app: App, args: str) -> Result:
     ))
 
 
+INIT_GUIDE = (
+    "Cover: what the project is, the directory layout, the exact build, test and lint commands, coding "
+    "conventions, and rules an agent must not break. Take every command and rule from files you read "
+    "(package manifests, CI config, existing docs); never invent one. Keep it under {limit} characters, "
+    "because giga loads at most that much. Write it in {language}."
+)
+
+
+@command("/init", "[補充說明]", "掃描專案並寫出根目錄的 AGENTS.md（已存在時先列出修改並等你確認）", "plan")
+def cmd_init(app: App, args: str) -> Result:
+    target = app.ctx.workdir / "AGENTS.md"
+    guide = INIT_GUIDE.format(limit=app.cfg.instruction_max_chars, language=app.ctx.language or "English")
+    extra = f"\nExtra instructions from the user: {args.strip()}" if args.strip() else ""
+    if target.exists():
+        app.console.print(f"{target} 已存在：模型會先列出要修改的內容，你確認後才寫入。")
+        prompt = (f"(/init) {target} already exists. Read it, then scan the project. {guide}\n"
+                  "Reply with a numbered list of the changes you propose (additions, corrections, removals) and "
+                  "stop. Do not edit the file in this turn; apply the changes only after the user confirms.")
+    else:
+        app.console.print(f"掃描專案後寫出 {target}")
+        prompt = f"(/init) Scan the project, then create {target} with the Write tool. {guide}"
+    return Result(run_prompt=prompt + extra)
+
+
 @command("/build", "[指示]", "離開 plan 模式，自動建立檢查點並照計畫實作", "plan")
 async def cmd_build(app: App, args: str) -> Result:
     """離開 plan 模式，自動拍一張 pre-build 檢查點並照計畫實作。"""
@@ -657,11 +691,11 @@ async def cmd_model(app: App, args: str) -> Result:
             pool = ModelPool.single(app.ctx.model)
             app.ctx.model_pool = pool
         ncfg = ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier)
-        new_m = pool.add_node(ncfg)
+        pool.add_node(ncfg)
         if pool.role_node_name("lead") == nname:
-            app.ctx.model = new_m
+            app.ctx.model = pool.for_role("lead")
         if pool.role_node_name("classifier") == nname and app.ctx.permissions.classifier is not None:
-            app.ctx.permissions.classifier.model = new_m
+            app.ctx.permissions.classifier.model = pool.for_role("classifier")
         saved = save_local_node(path, nname, pool.configs[nname].to_dict())
         note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
         c.print(Text(f"已新增節點 {nname} → {pool.configs[nname].base_url} [{ntier}] {note}", style="green"))
@@ -697,7 +731,7 @@ async def cmd_model(app: App, args: str) -> Result:
         name = await resolve() if resolve else new_model.name
         classifier = getattr(app.ctx.permissions, "classifier", None)
         if classifier is not None and getattr(app.cfg, "classifier_model", "") == "" and not pool.routing.classifier:
-            classifier.model = new_model
+            classifier.model = pool.for_role("classifier")
         ncfg = pool.configs.get(node_name)
         if ncfg and ncfg.context_tokens > 0:
             app.cfg.context_tokens = ncfg.context_tokens
@@ -846,7 +880,7 @@ def cmd_context(app: App, args: str) -> Result:
     return Result()
 
 
-_SOURCE_LABELS = {"personal": "個人端", "project": "專案端"}
+_SOURCE_LABELS = {"extra": "skillPaths", "personal": "個人端", "project": "專案端"}
 
 
 def _skill_path(path, project) -> str:
@@ -886,11 +920,87 @@ def _skill_detail(app: App, sk, use) -> Result:
 SKILL_PREVIEW_LINES = 12
 
 
-@command("/skills", "[名稱]", "列出 Skill 的來源、可用狀態與使用次數；給名稱則顯示該 Skill 的內容", "info")
+SKILLS_USAGE = ("用法：/skills add <git 網址|owner/repo|本機資料夾> [名稱…] [--scope user|project] [--force]　"
+                "/skills remove <名稱> [--scope user|project]")
+
+
+def _skills_target(app: App, rest: str) -> tuple[list[str], Path, bool]:
+    """拆出 --scope（user|project，預設 project）與 --force；回傳 (其餘字詞, 目標 Skill 資料夾, force)。"""
+    import shlex
+
+    from ..context.project import skill_dirs
+
+    # posix=False：Windows 路徑的反斜線不是跳脫字元；含空白的路徑用引號包起來
+    tokens = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t
+              for t in shlex.split(rest, posix=False)]
+    force = "--force" in tokens
+    words, scope, it = [], "project", iter(t for t in tokens if t != "--force")
+    for t in it:
+        if t == "--scope" or t.startswith("--scope="):
+            scope = next(it, "") if t == "--scope" else t.split("=", 1)[1]
+        else:
+            words.append(t)
+    if scope not in ("user", "project"):
+        raise ValueError(f"Skill 只有 user 與 project 兩個範圍，收到 {scope!r}")
+    user_dir, project_dir = skill_dirs(app.ctx.workdir, app.ctx.project.home)
+    return words, user_dir if scope == "user" else project_dir, force
+
+
+def _skills_add(app: App, rest: str) -> Result:
+    from ..context.skill_install import SkillInstallError, install_skills
+
+    c = app.console
+    try:
+        words, dest, force = _skills_target(app, rest)
+        if not words:
+            raise ValueError(SKILLS_USAGE)
+        c.print(Text(f"從 {words[0]} 安裝 Skill 到 {dest} …", style="dim"), soft_wrap=True)
+        report = install_skills(words[0], dest, only=words[1:], force=force)
+    except (ValueError, SkillInstallError, OSError) as e:
+        c.print(Text(str(e), style="red"), soft_wrap=True)
+        return Result(error=True)
+    for name in report.installed:
+        c.print(Text(f"· 已安裝 {name}", style="green"))
+    for name, why in report.skipped:
+        c.print(Text(f"· 略過 {name}：{why}", style="yellow"), soft_wrap=True)
+    if report.installed:
+        refresh_project(app)
+        c.print(Text("Skill 是給模型的指示：使用前請先用 /skills <名稱> 看過內容。", style="dim"))
+    return Result(error=not report.installed)
+
+
+def _skills_remove(app: App, rest: str) -> Result:
+    from ..context.skill_install import SkillInstallError, remove_skill
+
+    c = app.console
+    try:
+        words, dest, _ = _skills_target(app, rest)
+        if len(words) != 1:
+            raise ValueError(SKILLS_USAGE)
+        sk = app.ctx.project.find_skill(words[0])
+        folder = sk.path.parent.name if sk is not None and sk.path.parent.parent == dest else words[0]
+        removed = remove_skill(folder, dest)
+    except (ValueError, SkillInstallError, OSError) as e:
+        c.print(Text(str(e), style="red"), soft_wrap=True)
+        return Result(error=True)
+    if not removed:
+        c.print(Text(f"{dest} 裡沒有 Skill {words[0]}", style="yellow"), soft_wrap=True)
+        return Result(error=True)
+    refresh_project(app)
+    c.print(Text(f"已移除 {dest / folder}", style="green"), soft_wrap=True)
+    return Result()
+
+
+@command("/skills", "[名稱|add|remove]", "列出 Skill 的來源、可用狀態與使用次數；給名稱則顯示內容；add/remove 安裝或移除",
+         "info")
 def cmd_skills(app: App, args: str) -> Result:
     c, p = app.console, app.ctx.project
+    verb, _, rest = args.strip().partition(" ")
+    if verb in ("add", "remove") and p is not None:
+        return (_skills_add if verb == "add" else _skills_remove)(app, rest)
     if p is None or not p.skills:
-        c.print("沒有任何 Skill（放在 ~/.agent/skills 或 <專案>/.agent/skills 的 <名稱>/SKILL.md）")
+        c.print("沒有任何 Skill（放在 ~/.agent/skills 或 <專案>/.agent/skills 的 <名稱>/SKILL.md，"
+                "或用 giga skills add <git 網址> 安裝）")
         return Result(error=bool(args.strip()))
     totals = {src: p.skill_usage(src) for src in _SOURCE_LABELS}
     name = args.strip().lstrip("/")
@@ -1078,6 +1188,13 @@ def apply_config(app: App, key: str, value: Any) -> str:
             model.name = value
     elif key == "temperature" and hasattr(model, "temperature"):
         model.temperature = value
+    elif key in SAMPLING_ENV_KEYS:
+        base = Sampling.from_config(cfg)
+        set_pool = getattr(ctx.model_pool, "set_base_sampling", None)
+        if set_pool is not None:
+            set_pool(base)
+        elif hasattr(model, "sampling"):
+            model.sampling = replace(base, temperature=model.sampling.temperature)
     elif key == "max_turns":
         ctx.max_turns = value
     elif key in ("context_tokens", "max_query_tokens", "compact_keep_recent", "compact_threshold"):

@@ -26,10 +26,14 @@ def test_eval_closeness_has_14_unique_tasks(tmp_path: Path):
     assert sum(1 for t in tasks if t.suite == "coding") == 3
     assert sum(1 for t in tasks if t.suite == "harness") == 11
 
-    # Every task prepares cleanly into a temp directory and its check_fn is callable
-    for task in tasks:
-        wd = mod._prepare_dir(task, tmp_path, "giga")
-        assert wd.is_dir()
-        ok, detail = task.check_fn(wd, [""])
+    # Every task prepares cleanly into a temp directory and its check_fn is callable.
+    # The coding checks each run pytest in a subprocess, so run the checks concurrently.
+    from concurrent.futures import ThreadPoolExecutor
+
+    dirs = [mod._prepare_dir(task, tmp_path, "giga") for task in tasks]
+    assert all(wd.is_dir() for wd in dirs)
+    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        results = list(pool.map(lambda pair: pair[0].check_fn(pair[1], [""]), zip(tasks, dirs)))
+    for ok, detail in results:
         assert isinstance(ok, bool)
         assert isinstance(detail, str)
