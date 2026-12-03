@@ -46,16 +46,23 @@ def explain_model_error(e: Exception, base_url: str = "") -> str:
     """模型呼叫失敗時給使用者的說明：先說發生什麼、該怎麼做（會計與行政人員看得懂），技術細節放在最後給 IT。"""
     where = f"（{mask_url_password(base_url)}）" if base_url else ""
     status = getattr(e, "status_code", None)
-    if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+    text = str(e).lower()
+    if isinstance(e, httpx.ConnectError) and "certificate" in text:
+        why = f"模型伺服器{where}的憑證無法驗證。這需要 IT 處理（公司憑證或模型伺服器的憑證設定）。"
+    elif isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
         why = (f"連不到模型伺服器{where}。請確認這台電腦有連上公司網路；"
                "一直這樣的話，請 IT 用 giga admin check 檢查模型設定。")
+    elif isinstance(e, (httpx.RemoteProtocolError, httpx.ReadError)):
+        why = f"和模型伺服器{where}的連線中途斷掉。請再試一次；一直這樣的話，請通知 IT。"
+    elif isinstance(e, httpx.PoolTimeout):
+        why = "giga 同時送出的模型請求太多，等不到可用的連線。請等一下再試。"
     elif isinstance(e, httpx.TimeoutException):
         why = f"模型伺服器{where}太久沒有回應。請稍後再試；一直這樣的話，請通知 IT。"
     elif status in (401, 403):
         why = f"模型伺服器拒絕了這台電腦的 API key（{status}）。請 IT 確認 giga 的 API key 設定。"
     elif isinstance(e, ModelEndpointError) or status == 404:
         why = f"模型伺服器{where}找不到設定的模型或服務位址（{status or 404}）。請 IT 確認模型名稱與位址。"
-    elif status == 429:
+    elif status == 429 or "rate limit" in text:
         why = "模型伺服器現在太忙（429）。請等一下再試。"
     elif isinstance(status, int) and status >= 500:
         why = f"模型伺服器發生錯誤（{status}）。請稍後再試；一直這樣的話，請通知 IT。"

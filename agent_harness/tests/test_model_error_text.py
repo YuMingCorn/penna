@@ -23,6 +23,11 @@ URL = "http://10.0.0.1:8080/v1"
     (ModelHTTPError(429, "slow down"), "太忙（429）"),
     (ModelHTTPError(503, "down"), "發生錯誤（503）"),
     (ValueError("odd"), "模型呼叫失敗。"),
+    (httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed"), "憑證無法驗證"),
+    (httpx.RemoteProtocolError("peer closed connection"), "連線中途斷掉"),
+    (httpx.ReadError("reset"), "連線中途斷掉"),
+    (httpx.PoolTimeout("no connection"), "等不到可用的連線"),
+    (ModelHTTPError(0, "Rate limit exceeded"), "太忙（429）"),
 ])
 def test_each_failure_gets_advice_and_keeps_the_details(error, says):
     text = explain_model_error(error, URL)
@@ -49,3 +54,11 @@ async def test_the_loop_reports_the_explanation(tmp_path):
 def test_a_password_in_the_address_is_masked():
     text = explain_model_error(httpx.ConnectError("cannot reach https://svc:S3cret@10.0.0.1/v1"), "https://svc:S3cret@10.0.0.1/v1")
     assert "S3cret" not in text and "https://svc:***@10.0.0.1/v1" in text
+
+
+
+def test_a_key_in_the_query_string_is_masked():
+    from agent_harness.context.config import mask_url_password
+
+    assert mask_url_password("https://h/v1?api_key=sk-123&x=1#k") == "https://h/v1?api_key=***&x=1#k"
+    assert mask_url_password("https://h/v1?Token=abc") == "https://h/v1?Token=***"

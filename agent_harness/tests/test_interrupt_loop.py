@@ -13,7 +13,7 @@ from agent_harness.context.state import reset_state
 from agent_harness.model.client import OpenAIModel
 from agent_harness.permission.engine import PermissionEngine
 from agent_harness.runtime import events as ev
-from agent_harness.runtime.loop import AgentContext, query
+from agent_harness.runtime.loop import INTERRUPTED_NOTE, AgentContext, query
 
 from .fake import call, text
 from .interrupt_helpers import (Gate, GatedModel, assert_clean_teardown, assert_valid_history, cancel_at,
@@ -128,7 +128,7 @@ async def test_cancel_while_real_client_is_streaming(tmp_path, monkeypatch):
         await server.wait_closed()
         await model.http.aclose()
 
-    assert [m["role"] for m in session.messages] == ["user"]      # the half-written answer is dropped
+    assert session.messages[1:] == [{"role": "assistant", "content": INTERRUPTED_NOTE}]      # the half-written answer is dropped; the stop is noted
     assert_valid_history(session.messages)
     await assert_clean_teardown(session=session, baseline_tasks=baseline, semaphores={model.semaphore: 1})
 
@@ -233,7 +233,7 @@ async def test_cancel_while_summary_model_call_runs(tmp_path):
 
     assert task.cancelled()
     assert any(isinstance(e, ev.CompactionStarted) and e.kind == "summary" for e in events)   # the gate was the summary call
-    assert session.messages[:len(history)] == history and session.messages[-1]["content"] == "go on"
+    assert session.messages[:len(history)] == history and session.messages[-2]["content"] == "go on" and session.messages[-1] == {"role": "assistant", "content": INTERRUPTED_NOTE}
     assert_valid_history(session.messages)
     await assert_clean_teardown(session=session, baseline_tasks=baseline)
 

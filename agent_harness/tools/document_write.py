@@ -77,8 +77,8 @@ def _cell_text(value, decimals: int = 0) -> tuple[str, bool]:
         return ("是" if value else "否"), False
     if isinstance(value, float) and not math.isfinite(value):
         raise DocumentWriteError(f"a table cell holds {value!r}; give a number or text")
-    if isinstance(value, float) and not _plain(value):
-        return repr(value), True
+    if isinstance(value, float) and not _plain(value):   # 精確的科學記號：1e15 → 1e+15，1.5e300 → 1.5e+300
+        return f"{Decimal(repr(value)).normalize():e}", True
     if isinstance(value, (int, float)):
         text = f"{value:,}" if isinstance(value, int) else ("0" if value == 0 else f"{Decimal(repr(value)):,f}")
         shown = len(text.partition(".")[2])

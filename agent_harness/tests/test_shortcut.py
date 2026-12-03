@@ -91,3 +91,8 @@ def test_same_named_folders_get_separate_shortcuts(tmp_path):
     second = create_shortcut(b, folder=tmp_path)
     assert first == again == tmp_path / "giga（Reports）.lnk"
     assert second == tmp_path / "giga（Reports - admin）.lnk"
+    c = tmp_path / "other" / "admin" / "Reports"
+    c.mkdir(parents=True)
+    third = create_shortcut(c, folder=tmp_path)   # 上一層也同名：加上 (3)，不改掉 admin 的捷徑
+    assert third == tmp_path / "giga（Reports - admin） (3).lnk"
+    assert create_shortcut(b, folder=tmp_path) == second

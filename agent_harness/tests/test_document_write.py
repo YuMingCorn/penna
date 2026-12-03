@@ -91,7 +91,7 @@ def test_is_an_edit_tool_with_a_path():
 
 
 @pytest.mark.parametrize("value, shown", [
-    (0.0375, "0.0375"), (1234.5678, "1,234.5678"), (0.125, "0.125"), (1e-9, "1e-09"), (0.000001, "0.000001"),
+    (0.0375, "0.0375"), (1234.5678, "1,234.5678"), (0.125, "0.125"), (1e-9, "1e-9"), (0.000001, "0.000001"),
     (-0.0, "0"), (-1500.25, "-1,500.25"), (7, "7"),
 ])
 def test_numbers_keep_the_digits_given(tmp_path, value, shown):
@@ -136,7 +136,7 @@ def test_a_name_clash_picks_another_temporary_name(tmp_path, monkeypatch):
     assert [p.name for p in tmp_path.iterdir()] == ["memo.docx"]
 
 
-@pytest.mark.parametrize("value, shown", [(1.5e300, "1.5e+300"), (5e-324, "5e-324"), (123456789012345.0, "123,456,789,012,345.0")])
+@pytest.mark.parametrize("value, shown", [(1.5e300, "1.5e+300"), (5e-324, "5e-324"), (1e15, "1e+15"), (123456789012345.0, "123,456,789,012,345.0")])
 def test_extreme_numbers_stay_short(tmp_path, value, shown):
     write(tmp_path, blocks=[{"type": "table", "rows": [[value]], "header": False}])
     with zipfile.ZipFile(tmp_path / "memo.docx") as zf:

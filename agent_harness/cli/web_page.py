@@ -14,7 +14,7 @@ main{display:flex;flex-direction:column;min-width:0;border-right:1px solid var(-
 .msg{margin:0 0 14px;white-space:pre-wrap;word-wrap:break-word}
 .you{background:var(--soft);border-radius:8px;padding:8px 12px}
 .tool{color:var(--muted);font-size:13px;margin:2px 0}
-.tool.err{color:var(--bad)}
+.tool.err{color:var(--bad);white-space:pre-wrap}
 .note{color:var(--warn);font-size:13px}
 .ask{border:1px solid var(--warn);border-radius:8px;padding:10px 12px;margin:8px 0;background:#fff8c5}
 .ask code{display:block;white-space:pre-wrap;font-size:13px;margin:6px 0}
@@ -68,9 +68,10 @@ function add(cls, text) {
 }
 // 模型回答的 Markdown：只用 createElement 與 textContent 排版（粗體、程式碼、標題、清單、表格），不解讀任何 HTML。
 function inline(parent, text) {
-  let i = 0;
+  let i = 0, b = -2, c = -2;   // 下一個 ** 與 ` 的位置只在走過頭時重找：沒有反引號的長行也不會每次掃到行尾
   while (i < text.length) {
-    const b = text.indexOf("**", i), c = text.indexOf("`", i);
+    if (b !== -1 && b < i) b = text.indexOf("**", i);
+    if (c !== -1 && c < i) c = text.indexOf("`", i);
     const next = [b, c].filter((x) => x >= 0).sort((x, y) => x - y)[0];
     if (next === undefined) { parent.append(text.slice(i)); return; }
     const mark = next === b ? "**" : "`", end = text.indexOf(mark, next + mark.length);
@@ -88,9 +89,16 @@ function cells(s) {
 }
 const isRule = (s) => isRow(s) && cells(s).every((x) => x.includes("-") && [...x].every((ch) => "-: ".includes(ch)));
 function isNum(s) {
-  const t = s.split("**").join("").split(",").join("").replace("%", "").trim();
-  return t !== "" && !isNaN(Number(t));
+  // 會計常見寫法算數字：NT$1,200、(3,400)、-5%；0x10、1e3、Infinity 這類代碼不算
+  let t = s.split("**").join("").trim();
+  if (t.startsWith("(") && t.endsWith(")")) t = t.slice(1, -1).trim();
+  if (t.startsWith("-") || t.startsWith("+")) t = t.slice(1).trim();
+  for (const p of ["NT$", "US$", "$", "¥", "￥", "€"]) if (t.startsWith(p)) { t = t.slice(p.length).trim(); break; }
+  if (t.endsWith("%")) t = t.slice(0, -1).trim();
+  return t !== "" && t[0] >= "0" && t[0] <= "9" && t.split(".").length <= 2 && [...t].every((ch) => "0123456789,.".includes(ch));
 }
+const isFence = (t) => t.startsWith("```") && !t.slice(3).includes("`");   // 同一行裡成對的 ``` 不是程式碼區塊
+const isRuleLine = (t) => t.length >= 3 && ["-", "*", "_"].some((m) => [...t].every((ch) => ch === m || ch === " ") && t.split(m).length > 3);
 function listItem(s) {
   const t = s.trimStart();
   if (t.startsWith("- ") || t.startsWith("* ") || t.startsWith("+ ")) return ["ul", t.slice(2), 1];
@@ -100,10 +108,13 @@ function listItem(s) {
 }
 function md(text) {
   const out = document.createDocumentFragment(), lines = text.split("\\n");
+  if (text.length > 200000) {   // 太長的回答照原文顯示：幾十萬個排版元素會讓瀏覽器卡上好幾秒
+    const pre = document.createElement("pre"); pre.textContent = text; out.appendChild(pre); return out;
+  }
   let para = null, list = null;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i], t = line.trim();
-    if (t.startsWith("```")) {
+    if (isFence(t)) {
       para = list = null;
       const pre = document.createElement("pre"), body = [];
       for (i++; i < lines.length && !lines[i].trim().startsWith("```"); i++) body.push(lines[i]);
@@ -121,6 +132,7 @@ function md(text) {
       i--; out.appendChild(table); continue;
     }
     if (!t) { para = list = null; continue; }
+    if (isRuleLine(t)) { para = list = null; out.appendChild(document.createElement("hr")); continue; }
     let level = 0; while (level < t.length && t[level] === "#") level++;
     if (level >= 1 && level <= 6 && t[level] === " ") {
       para = list = null;
@@ -140,6 +152,7 @@ function md(text) {
   }
   return out;
 }
+function render(el) { el.pending = false; el.replaceChildren(md(el.raw)); log.scrollTop = log.scrollHeight; }
 function target(args) {
   const keys = ["file_path", "path", "source", "command", "url", "pattern", "query"];
   for (const k of keys) if (args && args[k]) return String(args[k]).slice(0, 200);
@@ -185,9 +198,9 @@ function handle(e) {
     case "text_delta":
       if (!current) { current = add("msg md", ""); current.raw = ""; }
       current.raw += e.text;
-      if (!current.pending) {   // 一個畫面只排版一次，長回答串流時不會卡
+      if (!current.pending) {   // 每 60 ms 最多排版一次，長回答串流時不會卡
         const el = current; el.pending = true;
-        requestAnimationFrame(() => { el.pending = false; el.replaceChildren(md(el.raw)); log.scrollTop = log.scrollHeight; });
+        setTimeout(() => render(el), 60);   // 不用 requestAnimationFrame：實測它可能一直不觸發，回答就停在空白
       }
       break;
     case "tool_call": current = null; add("tool", "· " + e.name + " " + target(e.args)); break;
@@ -218,6 +231,7 @@ async function ask(prompt) {
     }
   } catch (err) { add("tool err", "連線中斷：" + err); }
   finally {
+    for (const el of document.querySelectorAll(".msg.md")) if (el.pending) render(el);   // 回答結束時一定排版到最後一個字
     sendBtn.disabled = false; stopBtn.disabled = true; current = null; refreshFiles();
     for (const b of document.querySelectorAll(".ask button:not(:disabled)")) b.disabled = true;   // 停止後的確認已失效
   }

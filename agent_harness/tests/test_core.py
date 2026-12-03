@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from agent_harness.runtime import events as ev
-from agent_harness.runtime.loop import AgentContext, PermissionResult, query
+from agent_harness.runtime.loop import INTERRUPTED_NOTE, AgentContext, PermissionResult, query
 from agent_harness.permission.engine import PermissionEngine
 from agent_harness.context.session import INTERRUPTED, Session
 
@@ -214,12 +214,13 @@ async def test_cancel_repairs_session_and_resume(tmp_path):
     await started.wait()
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
-    assert s.messages[-1] == {"role": "tool", "tool_call_id": "c1", "content": INTERRUPTED}
+    assert s.messages[-2] == {"role": "tool", "tool_call_id": "c1", "content": INTERRUPTED}
+    assert s.messages[-1] == {"role": "assistant", "content": INTERRUPTED_NOTE}   # 下一個問題時模型知道使用者停掉了
 
     resumed = Session.latest(tmp_path)
-    assert resumed.id == s.id and [m["role"] for m in resumed.messages] == ["user", "assistant", "tool"]
+    assert resumed.id == s.id and [m["role"] for m in resumed.messages] == ["user", "assistant", "tool", "assistant"]
     model2 = FakeModel(text("接著聊"))
     ctx2 = AgentContext(workdir=tmp_path, model=model2)
     events = await collect(query("繼續", ctx=ctx2, session=resumed))
     assert events[-1].final_text == "接著聊"
-    assert [m["role"] for m in model2.requests[0]] == ["system", "user", "assistant", "tool", "user"]
+    assert [m["role"] for m in model2.requests[0]] == ["system", "user", "assistant", "tool", "assistant", "user"]

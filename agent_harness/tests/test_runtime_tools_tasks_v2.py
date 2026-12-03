@@ -27,7 +27,7 @@ from agent_harness.permission.engine import PermissionEngine
 from agent_harness.runtime import events as ev
 from agent_harness.runtime.executor import EventQueue
 from agent_harness.runtime.hooks import HookManager, HookOutcome
-from agent_harness.runtime.loop import (AgentContext, PermissionResult, _compact, _repetition_warning, _task_state,
+from agent_harness.runtime.loop import (INTERRUPTED_NOTE, AgentContext, PermissionResult, _compact, _repetition_warning, _task_state,
                                         install_hook_runners, query)
 from agent_harness.task.runner import BackgroundTaskRunner, check_transition
 from agent_harness.task.subagent import agent_tool, child_excluded_tools, child_permission_mode
@@ -910,7 +910,7 @@ async def test_interrupt_mid_stream_closes_stream_and_discards_partial_turn(tmp_
     done = done_of(events)
     assert (done.stop_reason, done.terminal, done.final_text) == ("interrupted", ev.TerminalInterrupted(), "")
     assert [e.text for e in of(events, ev.TextDelta)] == ["partial"] and model.closed
-    assert not of(events, ev.TurnEnd) and [m["role"] for m in s.messages] == ["user"]
+    assert not of(events, ev.TurnEnd) and s.messages[1:] == [{"role": "assistant", "content": INTERRUPTED_NOTE}]
     assert not ctx.interrupt_event.is_set()
     again = done_of(await collect(query("y", ctx=ctx, session=s)))
     assert (again.stop_reason, again.final_text) == ("end_turn", "again")

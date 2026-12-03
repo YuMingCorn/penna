@@ -24,6 +24,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 
 from ..runtime import events as ev
+
+# 中斷時寫進對話：否則下一個問題前面留著一個沒回答的問題，模型會先把使用者已經停掉的回答重寫一遍
+INTERRUPTED_NOTE = "（這個回答被使用者中斷，沒有完成。除非使用者再要求，不要接著寫完。）"
 from ..context.config import DEFAULT_LANGUAGE
 from ..context.project import ProjectContext
 from ..context.state import STATE
@@ -828,12 +831,14 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
             if c.result is not None:
                 session.append(tool_message(c))
         session.repair()
+        session.append({"role": "assistant", "content": INTERRUPTED_NOTE})
         ctx.consume_interrupt()
         ctx.usage.request(name, usage_total, turns, stop, duration_s=time.perf_counter() - request_started)
         raise
     ctx.consume_interrupt()           # 最後一個檢查點之後才到的中斷要求：這次請求已結束，不留給下一次
     if stop == "interrupted":
         session.repair()
+        session.append({"role": "assistant", "content": INTERRUPTED_NOTE})
     duration = time.perf_counter() - request_started
     ctx.usage.request(name, usage_total, turns, stop, duration_s=duration)
     yield out(ev.Done(final_text=final_text, stop_reason=stop, turns=turns, usage=usage_total,

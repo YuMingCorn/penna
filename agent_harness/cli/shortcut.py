@@ -17,8 +17,10 @@ _PS = (
     "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; "
     "$dir = if ($env:GIGA_LNK_DIR) { $env:GIGA_LNK_DIR } else { [Environment]::GetFolderPath('Desktop') }; "
     "$shell = New-Object -ComObject WScript.Shell; $path = Join-Path $dir $env:GIGA_LNK_NAME; "
-    "if ((Test-Path -LiteralPath $path) -and $shell.CreateShortcut($path).WorkingDirectory -ne $env:GIGA_LNK_WORKDIR) "
-    "{ $path = Join-Path $dir $env:GIGA_LNK_NAME2 }; "
+    "$base = [IO.Path]::GetFileNameWithoutExtension($env:GIGA_LNK_NAME2); $n = 2; "
+    "while ((Test-Path -LiteralPath $path) -and $shell.CreateShortcut($path).WorkingDirectory -ne $env:GIGA_LNK_WORKDIR) "
+    "{ if ($n -gt 50) { throw 'too many shortcuts with this name' }; "
+    "$path = Join-Path $dir $(if ($n -eq 2) { $env:GIGA_LNK_NAME2 } else { \"$base ($n).lnk\" }); $n++ }; "
     "$s = $shell.CreateShortcut($path); "
     "$s.TargetPath = $env:GIGA_LNK_TARGET; $s.Arguments = $env:GIGA_LNK_ARGS; "
     "$s.WorkingDirectory = $env:GIGA_LNK_WORKDIR; $s.Description = $env:GIGA_LNK_DESC; $s.Save(); $path"
@@ -42,7 +44,8 @@ def shortcut_command(workdir: Path, python: str | None = None) -> tuple[str, str
 
 
 def shortcut_name(workdir: Path, with_parent: bool = False) -> str:
-    """with_parent：桌面上已有同名、但開別的資料夾的捷徑時，加上上一層資料夾名稱區分。"""
+    """with_parent：桌面上已有同名、但開別的資料夾的捷徑時，加上上一層資料夾名稱區分；
+    還是撞名時，PowerShell 再加上 (3)、(4)…，絕不改掉別的資料夾的捷徑。"""
     label = workdir.name or workdir.drive.rstrip(":") or "giga"
     if with_parent and workdir.name:
         label += f" - {workdir.parent.name or workdir.parent.drive.rstrip(':')}"
