@@ -290,6 +290,10 @@ class PermissionEngine:
         if source is not None and (r := self._any(self.ask, READ_PROBE, source)):
             return Decision("ask", f"來源檔命中 ask 規則 {r}", "rule")
         if r := self._all_allowed(self.allow + self._session_rules(), tool, args):
+            # 「允許 Edit」只放行寫入；要讀工作區外的來源檔，還是要有 Read 的 allow 規則，否則照一般讀取先問
+            if (source is not None and not self._inside(READ_PROBE, source)
+                    and not self._all_allowed(self.allow + self._session_rules(), READ_PROBE, source)):
+                return Decision("ask", "讀取工作區之外的路徑", "default")
             return Decision("allow", f"命中 allow 規則 {r}", "rule")
         if self.effective_mode == "bypassPermissions":
             return Decision("allow", "bypassPermissions 模式", "mode")

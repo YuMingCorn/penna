@@ -178,3 +178,14 @@ def test_source_is_checked_like_a_read(tmp_path):
     outside = dict(args, source=str(tmp_path.parent / "elsewhere.xlsx"))
     assert eng.check(tool, outside).verdict == "ask"
     assert PermissionEngine.from_strings(tmp_path, "default").check(tool, args).verdict == "ask"
+
+
+def test_allowing_edits_does_not_allow_reading_outside_the_workspace(tmp_path):
+    tool = default_tools().get("UpdateSpreadsheet")
+    outside = {"source": str(tmp_path.parent / "elsewhere.xlsx"), "file_path": "out.xlsx", "cells": []}
+    eng = PermissionEngine.from_strings(tmp_path, "default", allow=["UpdateSpreadsheet"])
+    assert eng.check(tool, outside).verdict == "ask"
+    eng = PermissionEngine.from_strings(tmp_path, "default", allow=["UpdateSpreadsheet", "Read"])
+    assert eng.check(tool, outside).verdict == "allow"
+    assert PermissionEngine.from_strings(tmp_path, "default", allow=["UpdateSpreadsheet"]).check(
+        tool, dict(outside, source="in.xlsx")).verdict == "allow"

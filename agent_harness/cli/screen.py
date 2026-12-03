@@ -493,13 +493,13 @@ class FullScreen:
         if text.endswith("\\"):   # 行尾反斜線：換行繼續打（與一般互動模式相同）
             buf.document = Document(text[:-1] + "\n")
             return
-        if not text.strip():
-            buf.reset()
-            return
-        buf.reset(append_to_history=True)
+        blank = not text.strip()
+        buf.reset(append_to_history=not blank)
         # reset 會清空可搜尋的歷史，prompt_toolkit 要等下次重繪才重新載入；
         # 送出後馬上按 Ctrl-R（或貼上一串按鍵）時會搜不到剛剛那一行，所以現在就開始載入
         buf.load_history_if_not_yet_loaded()
+        if blank:
+            return
         self.notice = ""
         self.transcript.offset = 0
         echo = Text("\n")
