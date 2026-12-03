@@ -5,6 +5,7 @@ report.xlsx 是用 Excel 產生的：合併儲存格標題、表格（標題列�
 
 from __future__ import annotations
 
+import re
 import shutil
 import zipfile
 from pathlib import Path
@@ -194,3 +195,92 @@ def test_allowing_edits_does_not_allow_reading_outside_the_workspace(tmp_path):
     assert eng.check(tool, outside).verdict == "allow"
     assert PermissionEngine.from_strings(tmp_path, "default", allow=["UpdateSpreadsheet"]).check(
         tool, dict(outside, source="in.xlsx")).verdict == "allow"
+
+
+def variant(root: Path, name: str, replace: dict[str, bytes | None]) -> None:
+    """report.xlsx 的變形：replace 的鍵是 zip 內的路徑，值是新內容，None 表示刪掉。"""
+    changes = dict(replace)
+    with zipfile.ZipFile(REPORT) as src, zipfile.ZipFile(root / name, "w") as dst:
+        for item in src.namelist():
+            if item in changes:
+                if changes[item] is not None:
+                    dst.writestr(item, changes.pop(item))
+                else:
+                    changes.pop(item)
+                continue
+            dst.writestr(item, src.read(item))
+        for item, data in changes.items():
+            dst.writestr(item, data)
+
+
+@pytest.mark.parametrize("args, message", [
+    ({"cells": "A1"}, "must be lists"),
+    ({"cells": [{"sheet": "Sales", "value": 1}]}, "needs sheet, cell and value"),
+    ({"append": [{"sheet": "Sales", "rows": "x"}]}, "needs sheet and rows"),
+    ({"append": [{"sheet": "Sales", "rows": [[1]], "start_column": "1"}]}, "not a column letter"),
+    ({"cells": [{"sheet": "Sales", "cell": "XFE1", "value": 1}]}, "outside the sheet"),
+    ({"cells": [{"sheet": "Sales", "cell": "B12", "value": float("inf")}]}, "not a finite number"),
+    ({"cells": [{"sheet": "Sales", "cell": "B12", "value": {"a": 1}}]}, "values must be"),
+    ({"cells": [{"sheet": "Sales", "cell": "B12", "value": "2024-02-30"}]}, "not a valid date"),
+    ({"cells": [{"sheet": "Notes", "cell": "A1", "value": 1}, {"sheet": "Chart1", "cell": "A1", "value": 1}]},
+     "no sheet named"),
+])
+def test_bad_requests_are_refused(work, args, message):
+    out = update(work, **args)
+    assert out.startswith("Error:") and message in out, out
+    assert not (work / "out.xlsx").exists()
+
+
+def test_booleans_literal_text_and_long_numbers(work):
+    out = update(work, cells=[{"sheet": "Sales", "cell": "B12", "value": True},
+                              {"sheet": "Sales", "cell": "B13", "value": "'=not a formula"},
+                              {"sheet": "Sales", "cell": "B14", "value": 12345678901234567}])
+    assert out.startswith("Wrote"), out
+    xml = parts(work / "out.xlsx")[SHEET].decode()
+    assert re.search(r'<c r="B12"[^>]* t="b"><v>1</v></c>', xml)
+    assert '<t xml:space="preserve">=not a formula</t>' in xml and "<t>12345678901234567</t>" in xml
+
+
+def test_clearing_a_cell_and_the_same_cell_twice(work):
+    assert update(work, cells=[{"sheet": "Notes", "cell": "A1", "value": None}]).startswith("Wrote")
+    out = update(work, cells=[{"sheet": "Notes", "cell": "A1", "value": None},
+                              {"sheet": "Notes", "cell": "A1", "value": "again"}], overwrite=True)
+    assert "given twice" in out
+
+
+@pytest.mark.parametrize("sheet_xml, message", [
+    ("<worksheet><x:sheetData xmlns:x='u'/></worksheet>", "XML layout"),
+    ("<worksheet></worksheet>", "no cell data part"),
+    ("<worksheet><sheetData><row><c r='A1'/></row></sheetData></worksheet>", "without row numbers"),
+    ("<worksheet><sheetData>junk<row r='1'/></sheetData></worksheet>", "cannot patch"),
+    ('<worksheet><sheetData><row r="1"><c><v>1</v></c></row></sheetData></worksheet>', "without references"),
+])
+def test_sheets_this_tool_cannot_patch_are_refused(tmp_path, sheet_xml, message):
+    variant(tmp_path, "report.xlsx", {SHEET: sheet_xml.encode()})
+    out = update(tmp_path, cells=[{"sheet": "Sales", "cell": "B12", "value": 1}])
+    assert out.startswith("Error:") and message in out, out
+
+
+def test_workbook_without_app_properties_gets_them(tmp_path):
+    variant(tmp_path, "report.xlsx", {"docProps/app.xml": None})
+    out = update(tmp_path, cells=[{"sheet": "Sales", "cell": "B12", "value": 1}])
+    assert out.startswith("Wrote"), out
+    new = parts(tmp_path / "out.xlsx")
+    assert UPDATE_APPLICATION.encode() in new["docProps/app.xml"]
+    assert b"docProps/app.xml" in new["[Content_Types].xml"] and b"app.xml" in new["_rels/.rels"]
+
+
+def test_self_closing_application_is_replaced_not_duplicated(tmp_path):
+    with zipfile.ZipFile(REPORT) as zf:
+        app = zf.read("docProps/app.xml").decode()
+    app = app.split("<Application>")[0] + "<Application/>" + app.split("</Application>")[1]
+    variant(tmp_path, "report.xlsx", {"docProps/app.xml": app.encode()})
+    assert update(tmp_path, cells=[{"sheet": "Sales", "cell": "B12", "value": 1}]).startswith("Wrote")
+    assert parts(tmp_path / "out.xlsx")["docProps/app.xml"].decode().count("<Application") == 1
+
+
+def test_not_a_workbook(tmp_path):
+    with zipfile.ZipFile(tmp_path / "report.xlsx", "w") as zf:
+        zf.writestr("hello.txt", "x")
+    out = update(tmp_path, cells=[{"sheet": "Sales", "cell": "B12", "value": 1}])
+    assert out.startswith("Error:") and "not an Excel workbook" in out
