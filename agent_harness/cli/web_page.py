@@ -283,8 +283,11 @@ function askCard(e) {
   card.appendChild(details);
   const answer = async (allow, always) => {
     for (const b of card.querySelectorAll("button")) b.disabled = true;
-    const r = await fetch("/answer", {method: "POST", headers: H, body: JSON.stringify({id: e.tool_call_id, allow, always})});
-    title.textContent += !r.ok ? "（這個確認已失效）" : allow ? "（已允許）" : "（已拒絕）";
+    let r;
+    try { r = await fetch("/answer", {method: "POST", headers: H, body: JSON.stringify({id: e.tool_call_id, allow, always})}); }
+    catch { title.textContent += "（沒有送出：連不上 giga，請確認它還在執行後重新整理頁面）"; return; }
+    title.textContent += !r.ok ? "（這個確認已失效）" : always ? "（已允許，這次對話不再詢問同類操作）"
+      : allow ? "（已允許）" : "（已拒絕）";
   };
   const yes = document.createElement("button"); yes.textContent = "允許"; yes.className = "primary";
   yes.onclick = () => answer(true, false);
