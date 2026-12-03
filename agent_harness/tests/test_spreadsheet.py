@@ -104,14 +104,16 @@ def test_long_whole_numbers_keep_every_digit_as_text(tmp_path):
                                      "=HYPERLINK(\"https://intranet/x\",\"x\")", "=SUM(Tbl1[Amt])",
                                      "=Tbl1[[#This Row],[Amt]]*2", "='It''s'!A1", "=A1%", "=\"\"",
                                      "=A1&\"x\"", "=A1<>\"\"", "=A1=\"done\"", "=TEXT(A1,\"0.0\")&\"%\"",
-                                     "=A1&\"(\"", "=A1&\"[1]\"", "=B2&\" \"&C2"])
+                                     "=A1&\"(\"", "=A1&\"[1]\"", "=B2&\" \"&C2", "=SUM(Sales[2024])",
+                                     "=Sales[2024]+Sheet2!A1"])
 def test_valid_formulas_are_kept(tmp_path, formula):
     assert write(tmp_path, sheets=[{"name": "A", "rows": [[formula]]}]).startswith("Wrote")
 
 
 @pytest.mark.parametrize("formula, message", [
     ("=1+", "incomplete"), ("=A1:", "incomplete"), ("=Data!!A1", "incomplete"), ("=''!A1", "incomplete"),
-    ("=SUM(Tbl[Amt)", "unbalanced"), ("=[1]Sheet1!A1", "another workbook"),
+    ("=SUM(Tbl[Amt)", "unbalanced"), ("=[1]Sheet1!A1", "another workbook"), ("='[1]Sheet 1'!A1", "another workbook"),
+    ("=SUM([2]Data!B:B)", "another workbook"),
 ])
 def test_formulas_that_stop_excel_opening_the_file_are_refused(tmp_path, formula, message):
     out = write(tmp_path, sheets=[{"name": "A", "rows": [[formula]]}])

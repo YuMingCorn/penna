@@ -91,7 +91,8 @@ def _check_formula(ref: str, body: str) -> None:
             or re.search(r"(^|[^'])''!", body)):
         raise SpreadsheetError(f"{ref}: formula ={body} is incomplete (it ends with an operator or has an empty "
                                "sheet name)")
-    if re.search(r"\[\d+\]", code_text):
+    # 外部活頁簿的參照是 [1]工作表!A1 或 '[1]工作表 1'!A1；Sales[2024] 這種以年份命名的表格欄位不算
+    if re.search(r"(?<![\w\]])\[\d+\][\w.]*!", code_text) or re.search(r"'\[\d+\][^']*'!", body):
         raise SpreadsheetError(f"{ref}: ={body} links to another workbook; write the value instead")
     if "|" in code_text or _BLOCKED_FUNCTIONS.search(code_text):
         raise SpreadsheetError(f"{ref}: ={body} would run a command or fetch web data when opened. If it is "
