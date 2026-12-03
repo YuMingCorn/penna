@@ -23,10 +23,13 @@ def parse_args(argv=None) -> argparse.Namespace:
         raw = raw[1:]
     if raw and raw[0].lower() == "setup":
         raw = ["--init", *raw[1:]]
+    if raw and raw[0].lower() == "web":
+        raw = ["--web", *raw[1:]]
     p = argparse.ArgumentParser(
         prog="giga", description="GIGA_Harness 本地 coding agent（在目前目錄工作）",
         epilog="子指令（不連線模型）：giga setup　giga config [list|get|set|reset] …　"
-               "giga skills [名稱|add <來源> [名稱…]|remove <名稱>]")
+               "giga skills [名稱|add <來源> [名稱…]|remove <名稱>]　"
+               "giga web（在瀏覽器操作）")
     p.set_defaults(subcommand="")
     p.add_argument("--version", action="version", version=f"giga {__version__}")
     p.add_argument("--init", action="store_true", help="同 giga setup：建立使用者設定檔 ~/.giga/.env 後結束")
@@ -44,6 +47,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--tui", action="store_true",
                    help="全螢幕介面：對話紀錄可捲動，輸入框固定在下方（也可設 AGENT_TUI=1；需要終端機）")
     p.add_argument("--trust", action="store_true", help="直接信任目標工作目錄（非互動模式與 CI 使用）")
+    p.add_argument("--web", action="store_true", help="同 giga web：在這台電腦的瀏覽器裡操作（只聽 127.0.0.1）")
+    p.add_argument("--port", type=int, default=0, help="giga web 的連接埠（預設：自動選一個空的）")
+    p.add_argument("--no-browser", action="store_true", help="giga web 啟動後不自動開瀏覽器")
     if raw and raw[0].lower() in SUBCOMMANDS:
         # 子指令後面只認 --trust 與 --workdir；其餘（含 --model、-1 這類像旗標的值）原樣交給斜線指令
         ns, rest, it = p.parse_args([]), [], iter(raw[1:])

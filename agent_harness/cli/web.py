@@ -1,0 +1,313 @@
+"""giga web：每個人在自己的電腦上用瀏覽器操作 giga。
+
+伺服器只聽 127.0.0.1，和終端機版共用同一個 agent、權限引擎、管理員設定檔與稽核紀錄。
+需要確認的工具呼叫會送到瀏覽器，等使用者按下允許或拒絕。
+
+其他網站也能叫瀏覽器送請求到 127.0.0.1，所以每個請求都要：
+- 帶這次啟動產生的隨機 token（標頭 X-Giga-Token，或下載連結的 ?t=）；
+- Host 是 127.0.0.1 或 localhost 加上這個連接埠（防 DNS rebinding）；
+- 有 Origin 時也必須是這個位址。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import secrets
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+from ..permission.engine import READ_PROBE
+from ..runtime import events as ev
+from ..runtime.executor import PermissionResult
+from ..runtime.loop import query
+from ..tools.base import Tool
+from .web_page import PAGE
+
+MAX_HEADER_BYTES = 64 * 1024
+MAX_BODY_BYTES = 50 * 1024 * 1024     # 上傳檔案上限
+PERMISSION_TIMEOUT_S = 600             # 確認對話框沒人回應時，當成拒絕
+UPLOAD_PROBE = Tool("Write", "", {}, run=None, kind="edit", path_arg="file_path")
+_BAD_NAME_CHARS = set('/\\:*?"<>|') | {chr(c) for c in range(32)}
+
+
+class HttpError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status, self.message = status, message
+
+
+@dataclass
+class Request:
+    method: str
+    path: str
+    query: dict[str, str]
+    headers: dict[str, str]
+    body: bytes = b""
+
+    def json(self) -> dict:
+        try:
+            data = json.loads(self.body.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise HttpError(400, f"request body must be UTF-8 JSON ({e})") from e
+        if not isinstance(data, dict):
+            raise HttpError(400, "request body must be a JSON object")
+        return data
+
+
+_REASONS = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
+            409: "Conflict", 413: "Payload Too Large", 500: "Internal Server Error"}
+
+
+async def read_request(reader: asyncio.StreamReader) -> Request | None:
+    try:
+        head = await reader.readuntil(b"\r\n\r\n")
+    except asyncio.IncompleteReadError:
+        return None
+    except asyncio.LimitOverrunError as e:
+        raise HttpError(400, "request headers too large") from e
+    lines = head.decode("latin-1").split("\r\n")
+    try:
+        method, target, _version = lines[0].split(" ", 2)
+    except ValueError as e:
+        raise HttpError(400, "bad request line") from e
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    try:
+        length = int(headers.get("content-length", "0") or 0)
+    except ValueError as e:
+        raise HttpError(400, "bad Content-Length") from e
+    if length < 0 or length > MAX_BODY_BYTES:
+        raise HttpError(413, f"request body is larger than {MAX_BODY_BYTES // (1024 * 1024)} MB")
+    body = await reader.readexactly(length) if length else b""
+    url = urlsplit(target)
+    query_ = {k: v[0] for k, v in parse_qs(url.query).items()}
+    return Request(method.upper(), url.path, query_, headers, body)
+
+
+def _head(status: int, content_type: str, extra: dict[str, str] | None = None, length: int | None = None) -> bytes:
+    lines = [f"HTTP/1.1 {status} {_REASONS.get(status, 'OK')}", f"Content-Type: {content_type}",
+             "Cache-Control: no-store", "X-Content-Type-Options: nosniff", "Referrer-Policy: no-referrer",
+             "Connection: close"]
+    if length is not None:
+        lines.append(f"Content-Length: {length}")
+    lines += [f"{k}: {v}" for k, v in (extra or {}).items()]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+
+
+async def send(writer: asyncio.StreamWriter, status: int, data, content_type: str = "application/json; charset=utf-8",
+               extra: dict[str, str] | None = None) -> None:
+    body = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode("utf-8")
+    writer.write(_head(status, content_type, extra, len(body)) + body)
+    await writer.drain()
+
+
+def plain_file_name(raw: str) -> str:
+    """只接受工作目錄裡的單純檔名：不能有路徑、不能是 . 或 ..、不能有 Windows 不允許的字元。"""
+    name = raw.strip()
+    if not name or name in (".", "..") or any(ch in _BAD_NAME_CHARS for ch in name) or name.endswith((".", " ")):
+        raise HttpError(400, f"not a plain file name: {raw!r}")
+    return name
+
+
+@dataclass
+class WebApp:
+    ctx: object
+    session: object
+    token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
+    port: int = 0
+    run: object = query
+    running: asyncio.Task | None = None
+    pending: dict[str, asyncio.Future] = field(default_factory=dict)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/?t={self.token}"
+
+    async def start(self, port: int = 0) -> asyncio.base_events.Server:
+        server = await asyncio.start_server(self._client, "127.0.0.1", port, limit=MAX_HEADER_BYTES)
+        self.port = server.sockets[0].getsockname()[1]
+        return server
+
+    # ── 連線與防護 ────────────────────────────────────────────────
+
+    async def _client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            req = await read_request(reader)
+            if req is not None:
+                self._guard(req)
+                await self._route(req, reader, writer)
+        except HttpError as e:
+            await self._try_send(writer, e.status, {"error": e.message})
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    @staticmethod
+    async def _try_send(writer: asyncio.StreamWriter, status: int, data) -> None:
+        try:
+            await send(writer, status, data)
+        except ConnectionError:
+            pass
+
+    def _guard(self, req: Request) -> None:
+        allowed = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
+        if req.headers.get("host", "") not in allowed:
+            raise HttpError(403, "wrong Host")
+        origin = req.headers.get("origin")
+        if origin is not None and origin not in {f"http://{h}" for h in allowed}:
+            raise HttpError(403, "wrong Origin")
+        given = req.headers.get("x-giga-token") or req.query.get("t", "")
+        if not hmac.compare_digest(given.encode(), self.token.encode()):
+            raise HttpError(403, "missing or wrong token; open the address giga printed when it started")
+
+    async def _route(self, req: Request, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        routes = {("GET", "/"): self._page, ("GET", "/files"): self._files, ("GET", "/download"): self._download,
+                  ("POST", "/upload"): self._upload, ("POST", "/ask"): self._ask, ("POST", "/answer"): self._answer,
+                  ("POST", "/stop"): self._stop}
+        handler = routes.get((req.method, req.path))
+        if handler is None:
+            raise HttpError(404 if req.path not in {p for _, p in routes} else 405, f"no route {req.method} {req.path}")
+        await handler(req, reader, writer)
+
+    # ── 檔案：使用者自己的動作，一樣受 deny 規則限制，並寫稽核紀錄 ──────────
+
+    @property
+    def workdir(self) -> Path:
+        return Path(self.ctx.workdir)
+
+    def _audit(self, tool: str, name: str, decision: str, by: str, reason: str = "", error: bool = False) -> None:
+        audit = getattr(self.ctx, "audit", None)
+        if audit is None:
+            return
+        if audit.required and audit.failed:
+            raise HttpError(403, "the audit log cannot be written; tell IT and restart giga")
+        audit.tool_call(session=getattr(self.session, "id", ""), agent="user", workdir=str(self.workdir), model="",
+                        tool=tool, args={"file_path": name}, decision=decision, by=by, reason=reason, is_error=error)
+        if audit.required and audit.failed:
+            raise HttpError(403, "the audit log cannot be written; tell IT and restart giga")
+
+    def _check(self, tool: str, probe: Tool, name: str) -> None:
+        d = self.ctx.permissions.check(probe, {"file_path": name})
+        if d.verdict == "deny":   # ask 不擋：這是使用者自己在瀏覽器按的
+            self._audit(tool, name, "deny", d.source, d.reason, error=True)
+            raise HttpError(403, f"blocked by the permission rules: {d.reason}")
+
+    def _visible(self, name: str) -> bool:
+        return not name.startswith(".") and self.ctx.permissions.check(READ_PROBE, {"file_path": name}).verdict != "deny"
+
+    async def _page(self, req, reader, writer) -> None:
+        nonce = secrets.token_urlsafe(16)
+        csp = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; "
+               "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        await send(writer, 200, PAGE.replace("__NONCE__", nonce).encode("utf-8"), "text/html; charset=utf-8",
+                   {"Content-Security-Policy": csp, "X-Frame-Options": "DENY"})
+
+    async def _files(self, req, reader, writer) -> None:
+        files = sorted((p for p in self.workdir.iterdir() if p.is_file() and self._visible(p.name)),
+                       key=lambda p: p.name.lower())
+        await send(writer, 200, [{"name": p.name, "size": p.stat().st_size} for p in files])
+
+    async def _download(self, req, reader, writer) -> None:
+        name = plain_file_name(req.query.get("name", ""))
+        path = self.workdir / name
+        if not path.is_file():
+            raise HttpError(404, f"no file named {name}")
+        self._check("WebDownload", READ_PROBE, name)
+        data = path.read_bytes()
+        self._audit("WebDownload", name, "allow", "user")
+        await send(writer, 200, data, "application/octet-stream",
+                   {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
+
+    async def _upload(self, req, reader, writer) -> None:
+        name = plain_file_name(unquote(req.headers.get("x-filename", "")))
+        self._check("WebUpload", UPLOAD_PROBE, name)
+        try:
+            with open(self.workdir / name, "xb") as f:   # x：檔案已存在就失敗，不會蓋掉同名檔
+                f.write(req.body)
+        except FileExistsError as e:
+            raise HttpError(409, f"{name} already exists; rename the file before uploading it") from e
+        self._audit("WebUpload", name, "allow", "user")
+        await send(writer, 200, {"name": name, "size": len(req.body)})
+
+    # ── 問答與確認 ────────────────────────────────────────────────
+
+    async def _can_use_tool(self, req: ev.PermissionRequest) -> PermissionResult:
+        future = asyncio.get_running_loop().create_future()
+        self.pending[req.tool_call_id] = future
+        try:
+            return await asyncio.wait_for(future, PERMISSION_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            return PermissionResult(False, "沒有人回應確認對話框")
+        finally:
+            self.pending.pop(req.tool_call_id, None)
+
+    async def _ask(self, req, reader, writer) -> None:
+        prompt = str(req.json().get("prompt", "")).strip()
+        if not prompt:
+            raise HttpError(400, "empty question")
+        if self.running is not None and not self.running.done():
+            raise HttpError(409, "giga is still working on the previous question")
+        writer.write(_head(200, "application/x-ndjson; charset=utf-8"))
+        await writer.drain()
+
+        async def run() -> None:
+            async for e in self.run(prompt, ctx=self.ctx, session=self.session, can_use_tool=self._can_use_tool):
+                writer.write((json.dumps(e.to_dict(), ensure_ascii=False, default=str) + "\n").encode("utf-8"))
+                await writer.drain()
+
+        self.running = asyncio.ensure_future(run())
+        gone = asyncio.ensure_future(reader.read(1))   # 分頁關掉時連線會關閉：停止這次執行
+        try:
+            await asyncio.wait({self.running, gone}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            gone.cancel()
+            if not self.running.done():
+                self.running.cancel()   # 也會取消正在等的確認對話框
+            try:
+                await self.running
+            except (asyncio.CancelledError, ConnectionError):
+                pass
+
+    async def _answer(self, req, reader, writer) -> None:
+        data = req.json()
+        future = self.pending.get(str(data.get("id", "")))
+        if future is None or future.done():
+            raise HttpError(404, "no question is waiting for this answer")
+        if data.get("allow"):
+            future.set_result(PermissionResult(True, remember=bool(data.get("always"))))
+        else:
+            future.set_result(PermissionResult(False, str(data.get("reason") or "使用者拒絕")))
+        await send(writer, 200, {"ok": True})
+
+    async def _stop(self, req, reader, writer) -> None:
+        stopped = self.running is not None and not self.running.done()
+        if stopped:
+            self.running.cancel()
+        await send(writer, 200, {"stopped": stopped})
+
+
+async def serve(ctx, session, console, *, port: int = 0, open_browser: bool = True) -> int:
+    """啟動網頁介面，直到 Ctrl-C。"""
+    from rich.text import Text
+
+    app = WebApp(ctx, session)
+    server = await app.start(port)
+    console.print(Text("giga web 已啟動。用這個網址開啟（網址含密鑰，不要分享給別人）：", style="bold"))
+    console.print(Text(app.url), soft_wrap=True)
+    console.print(Text("按 Ctrl-C 結束。", style="dim"))
+    if open_browser:
+        import webbrowser
+        webbrowser.open(app.url)
+    try:
+        async with server:
+            await server.serve_forever()
+    except asyncio.CancelledError:
+        pass
+    return 0

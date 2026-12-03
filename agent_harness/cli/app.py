@@ -262,7 +262,7 @@ def cycle_permission_mode(ctx: AgentContext) -> str:
 
 def wants_fullscreen(args: argparse.Namespace) -> bool:
     """--tui 或 AGENT_TUI=1，而且是互動模式、stdin 與 stdout 都是終端機。"""
-    if args.prompt or not (args.tui or os.environ.get("AGENT_TUI") == "1"):
+    if args.prompt or getattr(args, "web", False) or not (args.tui or os.environ.get("AGENT_TUI") == "1"):
         return False
     return sys.stdin.isatty() and sys.stdout.isatty()
 
@@ -404,6 +404,8 @@ def ensure_workspace_trust(workdir: Path, console: Console, *, store=None,
 async def amain(argv=None) -> int:
     args = parse_args(argv)
     setup_windows_console()
+    if args.web and args.prompt:
+        raise SystemExit("giga web 不能和 -p 一起用")
     json_out = bool(args.prompt) and args.output_format != "text"
     console = Console(highlight=False, stderr=json_out)
     if args.init:
@@ -447,6 +449,13 @@ async def amain(argv=None) -> int:
                 STATE.context_tokens = served
 
         source = "resume" if (args.resume or args.cont) else "startup"
+        if args.web:
+            if getattr(ctx, "mcp", None) is not None and ctx.mcp.configs:
+                await ctx.mcp.start_all(ctx.tools)
+            for e in await session_start(ctx, session, source):
+                renderer.handle(e)
+            from .web import serve
+            return await serve(ctx, session, console, port=args.port, open_browser=not args.no_browser)
         if args.prompt:
             if getattr(ctx, "mcp", None) is not None and ctx.mcp.configs:
                 await ctx.mcp.start_all(ctx.tools)
