@@ -29,7 +29,9 @@ Bash 複合指令（&& ; | ||）會拆段：deny/ask 任一段命中即生效，
 from __future__ import annotations
 
 import fnmatch
+import itertools
 import re
+import shlex
 import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
@@ -51,8 +53,11 @@ from .bash_policy import (
     bash_outside_paths,
     bash_segments,
     command_index,
+    exact_only,
     exact_rule_spec,
     is_read_only_bash,
+    known_test_command,
+    plain_test_args,
     prefix_rule_covers,
     runs_never_always,
     runs_other_commands,
@@ -146,14 +151,110 @@ def _strip_anchor(path: PurePath) -> tuple[str, str]:
 
 PROTECTED_NAMES = ("agents.md", "agent.md")
 ORDINARY_AGENT_DIRS = ("worktrees", "plans")   # .agent/ 底下不受保護的子資料夾
+# Bash 另外放過 skills/：skill 附帶的腳本要能執行（python .agent/skills/x/run.py）。改 skill 檔案用 Write/Edit 仍受保護。
+BASH_ORDINARY_AGENT_DIRS = (*ORDINARY_AGENT_DIRS, "skills")
 PROTECTED_REASON = "修改 giga 設定、git 或 .env 這類檔案"
-SECRET_ENV_REASON = "讀取 .env 這類放金鑰的檔案"
+SECRET_ENV_REASON = "讀取 .env 或 .agent/settings.local.json 這類放金鑰的檔案"
 _GLOB_CHARS = re.compile(r"[*?\[]")
+
+
+def _norm_part(part: str) -> str:
+    """Windows 把 AGENTS.md:x（資料流）、"AGENTS.md."、".env "（結尾的點與空白會被去掉）都當成同一個檔案。"""
+    return part.split(":")[0].rstrip(" .").lower()
+
+
+def _protected_parts(parts: list[str], ordinary: tuple[str, ...] = ORDINARY_AGENT_DIRS) -> bool:
+    """路徑（各層名稱已經過 _norm_part）是不是改了會改變 giga 行為的檔案：任何 .git、.agent/ 底下 ordinary 以外的東西、
+    專案說明檔、.env。"""
+    if not parts:
+        return False
+    if ".git" in parts:   # sub/.git/hooks，以及名為 .git 的檔案（gitlink，會把 git 導到別的資料夾）
+        return True
+    for i, p in enumerate(parts):
+        if p == ".agent" and (i >= len(parts) - 2 or parts[i + 1] not in ordinary):
+            return True
+    name = parts[-1]
+    return name in PROTECTED_NAMES or name == ".env" or name.startswith(".env.")
+
+
+KEY_FILE = "settings.local.json"   # /config api_key 把端點金鑰寫在 .agent/ 底下的這個檔案
+
+
+def _is_key_file(parts: list[str]) -> bool:
+    """路徑含 .agent/settings.local.json（工作資料夾或家目錄的 .agent 都算；後面接資料流 ::$DATA 也算）。
+    檔名可以是會展開成它的萬用字元（.agent/s*、.agent/*）。"""
+    return any(a == ".agent" and (b == KEY_FILE or (_GLOB_CHARS.search(b) and fnmatch.fnmatchcase(KEY_FILE, b)))
+               for a, b in itertools.pairwise(parts))
+
+
+def _word_parts(word: str) -> list[str]:
+    """一個路徑詞拆成各層：去掉引號（.ag"ent"）、以 / \\ : 分層（HEAD:.env、C:\\x）、合併 . 與 ..
+    （.agent/worktrees/../x 就是 .agent/x）；以點開頭的萬用字元（.ag*、.gi?）會展開成 .agent、.git，就當成它們。"""
+    parts: list[str] = []
+    for raw in re.split(r"[\\/:]", word.replace('"', "").replace("'", "")):
+        p = _norm_part(raw) if raw != ".." else ".."
+        if not p:
+            continue
+        if p == "..":
+            if parts and parts[-1] != "..":
+                parts.pop()
+            else:
+                parts.append(p)
+            continue
+        parts.append(next((n for n in (".agent", ".git") if p.startswith(".") and _GLOB_CHARS.search(p)
+                           and fnmatch.fnmatchcase(n, p)), p))
+    return parts
+
+
+def _bash_path_words(cmd: str) -> list[str]:
+    """Bash 指令裡可能是路徑的詞。依 shell 斷詞：引號包住的字串（commit 訊息 'update AGENTS.md'）是一個詞，
+    不再往下拆；其他詞再依 < > & ( ) = , 拆開（2>.git/x、--out=.agent/x、{.agent,x}）。
+    POSIX shell 的反斜線是跳脫字元（.ag\\ent 是 .agent），所以另外加上去掉反斜線的寫法。"""
+    out: list[str] = []
+    for seg in bash_segments(cmd):
+        try:
+            words = shlex.split(seg, posix=False)
+        except ValueError:
+            words = seg.split()
+        for w in words:
+            pieces = [w[1:-1]] if len(w) >= 2 and w[0] == w[-1] and w[0] in "\"'" else re.split(r"[<>&()=,]+", w)
+            for p in pieces:
+                if p:
+                    out += [p, p.replace("\\", "")] if "\\" in p else [p]
+    return out
+
+
+# 看不出展開後是什麼的詞（$X、`x`、{a,b}）：只要有一層以 .a 或 .g 開頭（.age$X、${X:-.agent}、.g{i,}t），就當成受保護的路徑
+_UNKNOWN_EXPANSION = re.compile(r"[$`{]")
+_DOT_AG = re.compile(r"(?:^|[/\\{,:=-])\.[ag]", re.IGNORECASE)
+
+
+def _bash_touches_protected(cmd: str) -> bool:
+    """指令裡有詞指向受保護的路徑，不論在工作資料夾內外：~/.agent/memory、$HOME/.agent/settings.json、
+    .git/hooks/x、AGENTS.md。只看字面：cd .agent 之後的相對路徑，靠 cd 那一段的 .agent 攔下。
+    擋不住的寫法（python -c 在執行時拼出路徑）列在已知限制。"""
+    return any(_protected_parts(_word_parts(w), BASH_ORDINARY_AGENT_DIRS)
+               or (_UNKNOWN_EXPANSION.search(w) and _DOT_AG.search(w))
+               for w in _bash_path_words(cmd))
+
+
+def _bash_names_key_file(cmd: str) -> bool:
+    """指令會不會讀到 .agent/settings.local.json：直接寫出路徑（含萬用字元、..、跳脫），或是指令裡提到 .agent
+    又寫了 settings.local.json 這個檔名（cd .agent && cat settings.local.json）。"""
+    parts = [_word_parts(w) for w in _bash_path_words(cmd)]
+    if any(_is_key_file(p) for p in parts):
+        return True
+    names_key = any(p and (p[-1] == KEY_FILE or (_GLOB_CHARS.search(p[-1]) and fnmatch.fnmatchcase(KEY_FILE, p[-1])))
+                    for p in parts)
+    return names_key and any(".agent" in p for p in parts)
 
 
 def _bash_mentions_secret_env(cmd: str) -> bool:
     """指令裡有任何一個詞指向 .env 或 .env.*：cat .env、type sub\\.env、--env-file=.env、<.env、HEAD:.env、
-    cat .e"nv"、cat .e*。範本檔（.env.example 等）不算。遞迴搜尋（grep -r KEY .）看不出檔名，不在這裡處理。"""
+    cat .e"nv"、cat .e*。範本檔（.env.example 等）不算。遞迴搜尋（grep -r KEY .）看不出檔名，不在這裡處理。
+    .agent/settings.local.json（放端點金鑰）也算，見 _bash_names_key_file。"""
+    if _bash_names_key_file(cmd):
+        return True
     for seg in bash_segments(cmd):
         try:
             words = split_words(seg)
@@ -325,40 +426,36 @@ class PermissionEngine:
         """改了會改變 giga 自己的行為或之後會執行的檔案：.agent/（設定、記住的 Bash 規則、信任、MCP、skills、
         記憶、對話紀錄、團隊信箱與任務都會被 giga 讀回來）、任何 .git（hooks、gitlink）、.env、專案說明檔。
         .agent/ 底下只有 worktrees/（worktree 任務在裡面改檔）與 plans/ 是一般檔案；新的子資料夾預設受保護。
-        工作資料夾外的檔案本來就會詢問，這裡只看工作資料夾內。"""
+        工作資料夾外只看家目錄的 ~/.agent/（使用者層級的設定、記憶、skills、AGENTS.md）；其他地方本來就會詢問。"""
         path = tool.target_path(args, self.workdir)
         if path is None:
             return False
         try:
-            parts = path.relative_to(self.workdir.resolve()).parts
+            return _protected_parts([_norm_part(p) for p in path.relative_to(self.workdir.resolve()).parts])
+        except ValueError:
+            pass
+        try:
+            parts = path.relative_to(Path.home().resolve()).parts
         except ValueError:
             return False
-        if not parts:
-            return False
-        # Windows 把 AGENTS.md:x（資料流）、"AGENTS.md."、".env "（結尾的點與空白會被去掉）都當成同一個檔案
-        parts = [p.split(":")[0].rstrip(" .").lower() for p in parts]
-        name = parts[-1]
-        if ".git" in parts:   # sub/.git/hooks，以及名為 .git 的檔案（gitlink，會把 git 導到別的資料夾）
-            return True
-        for i, p in enumerate(parts):
-            if p == ".agent" and (i >= len(parts) - 2 or parts[i + 1] not in ORDINARY_AGENT_DIRS):
-                return True
-        return name in PROTECTED_NAMES or name == ".env" or name.startswith(".env.")
+        return bool(parts) and _norm_part(parts[0]) == ".agent"
 
     def _secret_env(self, tool: Tool, args: dict) -> bool:
-        """讀取 .env 或 .env.*（範本 .env.example 等除外）：Read/Grep/Glob 的目標是這個檔案，
-        或 Bash 指令的任何一個詞指向它。不限工作資料夾內；資料夾搜尋會自己略過這些檔案，不在這裡問。"""
+        """讀取 .env 或 .env.*（範本 .env.example 等除外）或 .agent/settings.local.json：Read/Grep/Glob 的目標是這個檔案，
+        或 Bash 指令的任何一個詞指向它。不限工作資料夾內；資料夾搜尋會自己略過這些檔案（.agent 是隱藏資料夾），不在這裡問。"""
         if tool.kind == "bash":
             return _bash_mentions_secret_env(str(args.get("command", "")))
         if tool.kind == "read":
             path = tool.target_path(args, self.workdir)
-            return path is not None and is_secret_env_name(path.name)
+            return path is not None and (is_secret_env_name(path.name)
+                                         or _is_key_file([_norm_part(p) for p in path.parts]))
         return False
 
     def _guarded(self, tool: Tool, args: dict) -> bool:
-        """「一律允許」與 auto 分類器都不涵蓋、每次都問的呼叫：修改受保護的檔案、讀取 .env 這類金鑰檔，
-        或工具自己指定每次都問的呼叫（Tool.guard_reason，例如寫入使用者層級記憶）。"""
+        """「一律允許」與 auto 分類器都不涵蓋、每次都問的呼叫：修改受保護的檔案（Bash 指令提到受保護的路徑也算）、
+        讀取 .env 這類金鑰檔，或工具自己指定每次都問的呼叫（Tool.guard_reason，例如寫入使用者層級記憶）。"""
         return ((tool.kind == "edit" and self._protected(tool, args)) or self._secret_env(tool, args)
+                or (tool.kind == "bash" and _bash_touches_protected(str(args.get("command", ""))))
                 or tool.guard_reason(args) is not None)
 
     def _rule_check(self, tool: Tool, args: dict) -> Decision | None:
@@ -520,18 +617,24 @@ class PermissionEngine:
                 # 只記整段原文的情況：後面沒有詞或下一個詞就是選項（git → git:*、git -C . status → git:* 會放行
                 # git reset）；選項寫在前面的執行器（docker exec -it c sh、timeout 5 x、bash -c）；env 帶選項。
                 # FOO=1 與 env X=1 會一起寫進前綴。
+                # 例外：測試指令的一般用法（pytest -k a、go test ./...）給整個測試指令的前綴 pytest:*，比對時只放行
+                # 一般的測試用法（見 bash_policy.TEST_COMMANDS）；EXACT_ONLY 的破壞性子指令（git push、rsync）只記原文。
                 start = command_index(words)
                 cmd = words[start:] if start >= 0 else []
+                k = known_test_command(cmd)
                 n = 1
-                while n < len(cmd) and re.fullmatch(r"[A-Za-z][\w:.-]*", cmd[n]) and not _looks_like_path(cmd[n]):
-                    n += 1
-                stop = cmd[n] if n < len(cmd) else ""
-                if stop and _looks_like_path(stop) and not stop.startswith("-"):
-                    n += 1
-                elif stop and not stop.startswith("-"):
-                    n = 0   # 停在不是選項、也不是路徑的詞（nixpkgs#hello、'a b'）：看不出它是什麼，只記整段原文
+                if k and plain_test_args(cmd[:k], cmd[k:]):
+                    n = k
+                else:
+                    while n < len(cmd) and re.fullmatch(r"[A-Za-z][\w:.-]*", cmd[n]) and not _looks_like_path(cmd[n]):
+                        n += 1
+                    stop = cmd[n] if n < len(cmd) else ""
+                    if stop and _looks_like_path(stop) and not stop.startswith("-"):
+                        n += 1
+                    elif stop and not stop.startswith("-"):
+                        n = 0   # 停在不是選項、也不是路徑的詞（nixpkgs#hello、'a b'）：看不出它是什麼，只記整段原文
                 rule = Rule(tool.name, exact_rule_spec(seg))
-                if not runs_other_commands(cmd) and n >= 2:
+                if not runs_other_commands(cmd) and not exact_only(cmd) and (n >= 2 or (k and n == k)):
                     spec = " ".join(words[:start + n]) + ":*"
                     # 比對時連這一段都不放行的前綴（帶 > 檔案、uniq IN OUT、去掉引號後對不上原文的 'a b' x），
                     # 給了也是按完下一次又問：改記整段原文

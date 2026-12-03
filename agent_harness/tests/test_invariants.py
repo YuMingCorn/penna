@@ -20,7 +20,7 @@ from hypothesis import strategies as st
 from agent_harness.context.compact import CompactionConfig, select_recent_tail, shrink_for_summary
 from agent_harness.context.session import Session
 from agent_harness.permission.bash_policy import bash_segments, is_read_only_bash
-from agent_harness.permission.engine import MODES, NEVER_ALWAYS, PermissionEngine
+from agent_harness.permission.engine import MODES, NEVER_ALWAYS, PermissionEngine, parse_rule
 from agent_harness.runtime import events as ev
 from agent_harness.runtime import trace as tr
 from agent_harness.runtime.loop import AgentContext, _compact, _Tokens
@@ -221,6 +221,29 @@ def test_protected_files_are_never_auto_allowed(path, variant, upper, mode, tool
     ("docker -H h compose exec web ls", "docker -H h compose exec web rm x"),
     ("mise exec -- ls", "mise exec -- rm x"),
     ("direnv exec . ls", "direnv exec . rm x"),
+    # Step 0：同一類執行器的其他寫法、決定 1 的測試指令、決定 2 的破壞性子指令
+    ("mise x -- ls", "mise x -- rm x"),
+    ("uv tool run --from x ruff", "uv tool run --from x rm x"),
+    ("nix develop -c make", "nix develop -c rm -rf src"),
+    ("pixi run -e dev ls", "pixi run -e dev rm x"),
+    ("pytest -k a", "pytest --basetemp=src"),
+    ("pytest -k a", "pytest -p evil_plugin"),
+    ("pytest -k a", "pytest -c /tmp/x.ini"),
+    ("pytest -k a", "pytest /etc"),
+    ("pytest -k a", "pytest ../up"),
+    ("pytest tests/a.py", "pytest tests/a.py --basetemp=src"),
+    ("python -m pytest -q", "python -m pytest --rootdir=/"),
+    ("go test ./...", "go test -exec rm ./..."),
+    ("go test ./...", "go test -toolexec x ./..."),
+    ("go test ./...", "go test github.com/evil/x"),
+    ("git push origin main", "git push origin main --force"),
+    ("git push", "git push --delete origin main"),
+    ("git clean -n", "git clean -fdx"),
+    ("git reset HEAD~1", "git reset --hard HEAD~1"),
+    ("git branch -a x", "git branch -D x"),
+    ("git rm --cached a", "git rm -rf src"),
+    ("terraform apply plan.out", "terraform apply -auto-approve"),
+    ("rsync src/ dst/", "rsync src/ dst/ --delete"),
 ])
 def test_always_counterexamples(shown, later):
     e = PermissionEngine.from_strings(WD, "default")
@@ -232,7 +255,32 @@ def test_always_counterexamples(shown, later):
     ("git commit -m 'x'", "Bash(git commit:*)"),
     ("npm run test -- -k a", "Bash(npm run test:*)"),
     ("ls && make build", "Bash(make build:*)"),
-    ("pytest tests/test_a.py", "Bash(pytest tests/test_a.py:*)"),
+    ("pytest tests/test_a.py", "Bash(pytest:*)"),          # 決定 1：測試指令的一般用法給整個測試指令
+    ("pytest -k a -x", "Bash(pytest:*)"),
+    ("python -m pytest -q", "Bash(python -m pytest:*)"),
+    ("go test ./...", "Bash(go test:*)"),
+    ("npm test", "Bash(npm test:*)"),
+    ("pytest --cov=src", "Bash(pytest --cov=src)"),          # 不在清單上的選項：只記整段原文
+    ("pytest tests/a.py --cov", "Bash(pytest tests/a.py --cov)"),
+    ("go test github.com/x/y", "Bash(go test github.com/x/y:*)"),
+    ("git push origin main", "Bash(git push origin main)"),   # 決定 2(b)：破壞性子指令只記整段原文
+    ("git clean -n", "Bash(git clean -n)"),
+    ("git reset HEAD~1", "Bash(git reset HEAD~1)"),
+    ("git branch -D x", "Bash(git branch -D x)"),
+    ("git rm --cached a.txt", "Bash(git rm --cached a.txt)"),
+    ("terraform apply -auto-approve", "Bash(terraform apply -auto-approve)"),
+    ("rsync src/ dst/", "Bash(rsync src/ dst/)"),
+    ("FOO=1 git push", "Bash(FOO=1 git push)"),
+    ("/usr/bin/git reset --soft", "Bash(/usr/bin/git reset --soft)"),
+    ("docker compose -f a.yml run web ls", "Bash(docker compose -f a.yml run web ls)"),   # 子指令前夾選項的執行器
+    ("docker -H h compose exec web ls", "Bash(docker -H h compose exec web ls)"),
+    ("mise exec -- ls", "Bash(mise exec -- ls)"),
+    ("mise x -- ls", "Bash(mise x -- ls)"),
+    ("direnv exec . ls", "Bash(direnv exec . ls)"),
+    ("uv tool run ruff", "Bash(uv tool run ruff)"),
+    ("nix develop -c make", "Bash(nix develop -c make)"),
+    ("docker compose up -d", "Bash(docker compose up:*)"),   # 不會執行其他指令的子指令：照常給前綴
+    ("mise run build", "Bash(mise run build:*)"),
     ("python tests/x.py", "Bash(python tests/x.py:*)"),
     ("bundle exec rspec spec/a_spec.rb", "Bash(bundle exec rspec spec/a_spec.rb)"),   # 執行器：只記整段原文
     ("FOO=1 npm run build", "Bash(FOO=1 npm run build:*)"),
@@ -262,6 +310,11 @@ def test_always_prefix_rules_still_offered(cmd, rule):
     ("git commit:*", "git commit -m 'fix rm bug'"),     # commit 訊息裡的 rm 是資料
     ("git commit:*", 'git commit -m "del old (a=b) entries"'),
     ("pytest:*", 'pytest -k "a=b"'),
+    ("pytest:*", "pytest -vx -rA -n4 --tb=short tests/a.py::test_x[1-2]"),
+    ("pytest:*", "pytest -q 2>&1"),
+    ("python -m pytest:*", "python -m pytest -k 'not slow' tests"),
+    ("go test:*", "go test -run TestX -count=1 -race ./pkg/..."),
+    ("go test:*", "go test --timeout=30s ."),
 ])
 def test_prefix_rules_still_cover_ordinary_use(rule, cmd):
     """比對時的檢查不能把正常用法也擋掉。"""
@@ -522,3 +575,209 @@ def test_allow_rule_covers_a_pipeline_into_read_only_commands(cmd):
 def test_rm_hidden_in_syntax_gets_no_always_rule(cmd):
     """大範圍掃描找到的反例：$( )、`、( )、單獨的 & 裡的 rm 不在開頭，曾經得到「一律允許」的整段規則。"""
     assert PermissionEngine.from_strings(WD, "default").suggest_rules(BASH, {"command": cmd}) == []
+
+
+# ---- Step 0：決定 1、決定 2(b)、受保護路徑的最後兩個側門 ---------------------------------------------
+# 威脅清單寫在測試裡，刻意不 import 產品的表（EXACT_ONLY、TEST_COMMANDS），免得跟著它一起漏。
+
+DESTRUCTIVE = ["git clean", "git rm", "git reset", "git push", "git branch", "terraform apply", "rsync"]
+DESTRUCTIVE_WORDS = ["-n", "origin", "main", "src/", "dst/", "--force", "-f", "--hard", "-fdx", "--delete", "-D",
+                     "HEAD~1", "-auto-approve", "x", "--cached", "-av", "-a", "plan.out"]
+
+
+@FAST
+@given(st.sampled_from(DESTRUCTIVE), st.lists(st.sampled_from(DESTRUCTIVE_WORDS), max_size=4),
+       st.lists(st.sampled_from(DESTRUCTIVE_WORDS), max_size=4), st.sampled_from(["", "FOO=1 ", "/usr/bin/"]))
+def test_destructive_subcommands_are_remembered_only_as_typed(head, shown_words, later_words, lead):
+    """決定 2(b)：git push、git clean、rsync 這類指令按了「一律允許」之後，只有一字不差的同一個指令不再問。"""
+    shown = " ".join([lead + head, *shown_words])
+    later = " ".join([lead + head, *later_words])
+    rules = [str(r) for r in PermissionEngine.from_strings(WD, "default").remember(BASH, {"command": shown})]
+    assume(rules)
+    before = verdict("default", later)
+    after = verdict("default", later, allow=rules)
+    if after == "allow" and before != "allow":
+        assert later == shown, (shown, rules, later)
+
+
+TESTERS = {
+    "pytest": {"--basetemp", "-p", "-c", "--config-file", "--rootdir", "-o", "--override-ini", "--confcutdir",
+               "--pastebin", "--junitxml", "--junit-xml", "--pdbcls", "--debug"},
+    "python -m pytest": {"--basetemp", "-p", "-c", "--rootdir", "-o", "--confcutdir", "--pastebin", "--junitxml"},
+    "go test": {"-exec", "--exec", "-toolexec", "-o", "-overlay", "-modfile", "-coverprofile", "-args"},
+}
+OUTSIDE = {"/etc", "../up", "~", "C:/x", "$HOME", "github.com/x/y", ".*", "tests/../../x"}
+TEST_WORDS = ["-q", "-x", "-v", "-k", "a", "tests/a.py", "./...", "./pkg", "-run", "TestX", "-count=1", "--",
+              "--basetemp=src", "--basetemp", "src", "-p", "evil", "-c", "x.ini", "--rootdir=/", "-o", "cache_dir=/",
+              "--pastebin=all", "--junitxml=out.xml", "-exec", "rm", "-toolexec", "-args", *sorted(OUTSIDE)]
+
+
+def _danger(tester: str, words: list[str]) -> Counter:
+    return Counter(w for w in words if w.split("=")[0] in TESTERS[tester] or w in OUTSIDE)
+
+
+@FAST
+@given(st.sampled_from(sorted(TESTERS)), st.lists(st.sampled_from(TEST_WORDS), max_size=4),
+       st.lists(st.sampled_from(TEST_WORDS), max_size=4))
+def test_test_command_rules_never_unlock_deleting_or_outside_options(tester, shown_words, later_words):
+    """決定 1：pytest:*、go test:* 只放行一般的測試用法。--basetemp（先清空目錄）、-p、-exec、-toolexec 與
+    工作資料夾外的路徑，使用者沒看過就不放行。"""
+    shown, later = " ".join([tester, *shown_words]), " ".join([tester, *later_words])
+    rules = [str(r) for r in PermissionEngine.from_strings(WD, "default").remember(BASH, {"command": shown})]
+    assume(rules)
+    before = verdict("default", later)
+    after = verdict("default", later, allow=rules)
+    if after == "allow" and before != "allow":
+        assert not (_danger(tester, later_words) - _danger(tester, shown_words)), (shown, rules, later)
+
+
+class _SpyClassifier:
+    def __init__(self):
+        self.calls = 0
+
+    async def classify(self, tool, args, context):
+        self.calls += 1
+        return "allow", "spy"
+
+
+@pytest.fixture
+def fake_home(tmp_path, monkeypatch) -> Path:
+    home = (tmp_path / "home").resolve()
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    assert Path.home().resolve() == home
+    return home
+
+
+def _never_auto(tool_name: str, args: dict, workdir: Path, modes=("default", "acceptEdits", "auto")) -> None:
+    """P5 的三個條件分開驗：判定不是 allow；按了「一律允許」之後仍然問；auto 模式不交給分類器。"""
+    tool = T.get(tool_name)
+    for mode in modes:
+        e = PermissionEngine.from_strings(workdir, mode)
+        assert e.check(tool, args).verdict != "allow", (mode, args)
+        assert e.suggest_rules(tool, args) == [], (mode, args)
+        e.remember(tool, args)
+        assert e.check(tool, args).verdict != "allow", (mode, args, e.session_allow)
+        spy = _SpyClassifier()
+        e = PermissionEngine.from_strings(workdir, mode)
+        e.classifier = spy
+        assert asyncio.run(e.check_async(tool, args, [])).verdict != "allow", (mode, args)
+        assert spy.calls == 0, (mode, args)
+
+
+HOME_AGENT = ["~/.agent/memory/x.md", "~/.agent/memory/MEMORY.md", "~/.AGENT/memory/x.md", "~/.agent./settings.json",
+              "~/.agent/settings.local.json", "~/.agent/skills/x/SKILL.md", "~/.agent/AGENTS.md", "{home}/.agent/memory/x.md",
+              "{home}\\.agent\\memory\\x.md", "~/.agent/memory/x.md:stream"]
+
+
+@pytest.mark.parametrize("path", HOME_AGENT)
+@pytest.mark.parametrize("tool", ["Write", "Edit"])
+def test_user_level_agent_files_are_never_auto_allowed(fake_home, tmp_path, path, tool):
+    """~/.agent/ 在工作資料夾外：以前 auto 模式會交給分類器，/allow Edit 也會放行，繞過 Memory 工具的使用者層級治理。"""
+    work = tmp_path / "work"
+    work.mkdir()
+    args = {"file_path": path.format(home=fake_home), "content": "x", "old_string": "a", "new_string": "b"}
+    _never_auto(tool, args, work)
+    e = PermissionEngine.from_strings(work, "default", allow=["Edit(~/notes/**)"])
+    e.session_allow.append(parse_rule("Edit"))   # 本次對話記住的沒範圍 Edit 規則也不涵蓋
+    assert e.check(T.get(tool), args).verdict == "ask"
+
+
+BASH_WRITES = ["cp a.txt {}", "sed -i s/a/b/ {}", "tee -a {}", "Set-Content -Path {} -Value x",
+               "python tools/w.py --out={}", "mv a.txt {}", "echo x >> {}"]
+BASH_TARGETS = ["~/.agent/memory/x.md", "$HOME/.agent/memory/MEMORY.md", "${HOME}/.agent/settings.json",
+                "%USERPROFILE%\\.agent\\settings.json", "$env:USERPROFILE\\.agent\\memory\\x.md", "{home}/.agent/memory/x.md",
+                ".agent/settings.local.json", ".agent/settings.json", ".AGENT./memory/x.md", '.ag"ent"/memory/x.md',
+                ".ag*/settings.json", ".agent/trust.json", ".git/hooks/pre-commit", "sub/AGENTS.md", ".agent"]
+
+
+@pytest.mark.parametrize("target", BASH_TARGETS)
+@pytest.mark.parametrize("write", BASH_WRITES)
+def test_bash_writes_to_protected_paths_are_never_auto_allowed(fake_home, tmp_path, write, target):
+    """同一個側門的 Bash 版：cp、sed -i、tee、Set-Content 寫進受保護的路徑，以前會拿到整段原文的「一律允許」，
+    auto 模式也會交給分類器。"""
+    work = tmp_path / "work"
+    work.mkdir()
+    _never_auto("Bash", {"command": write.replace("{}", target.replace("{home}", str(fake_home)))}, work)
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("Read", {"file_path": ".agent/settings.local.json"}),
+    ("Read", {"file_path": ".AGENT/Settings.Local.Json."}),
+    ("Read", {"file_path": "~/.agent/settings.local.json"}),
+    ("Bash", {"command": "cat .agent/settings.local.json"}),
+    ("Bash", {"command": "type .agent\\settings.local.json"}),
+    ("Bash", {"command": "Get-Content -Path:.agent/settings.local.json"}),
+    ("Bash", {"command": 'cat .ag"ent"/settings.local.json'}),
+    ("Bash", {"command": "git show HEAD:.agent/settings.local.json"}),
+])
+def test_reading_the_endpoint_key_file_always_asks(fake_home, tmp_path, tool, args):
+    """/config api_key 把金鑰寫進 .agent/settings.local.json：讀它和讀 .env 一樣每次都問（含 auto 模式）。"""
+    work = tmp_path / "work"
+    (work / ".agent").mkdir(parents=True)
+    _never_auto(tool, args, work)
+
+
+@pytest.mark.parametrize("cmd", ["ls .agent", "cat .agent/settings.json", "git status", "cat .gitignore"])
+def test_reading_ordinary_agent_files_is_still_allowed(tmp_path, cmd):
+    assert PermissionEngine.from_strings(tmp_path, "default").check(BASH, {"command": cmd}).verdict == "allow"
+
+
+@pytest.mark.parametrize("cmd,rule", [
+    ("python .agent/skills/verify-giga/scripts/verify_giga.py",
+     "Bash(python .agent/skills/verify-giga/scripts/verify_giga.py:*)"),   # skill 附帶的腳本照常給規則
+    ("cp a.txt .agent/worktrees/task-1/a.txt", "Bash(cp a.txt .agent/worktrees/task-1/a.txt:*)"),
+    ("cp a.txt .agentic/x", "Bash(cp a.txt .agentic/x:*)"),
+])
+def test_ordinary_agent_paths_still_get_always_rules(tmp_path, cmd, rule):
+    assert [str(r) for r in PermissionEngine.from_strings(tmp_path, "default").suggest_rules(BASH, {"command": cmd})] == [rule]
+
+
+# 獨立審查（Step 0）找到的反例：.. 路徑段、shell 展開、金鑰檔的萬用字元與 cd、commit 訊息誤判
+@pytest.mark.parametrize("cmd", [
+    "cp a.txt .agent/worktrees/../x", "tee .agent/plans/../settings.json", "cp a.txt .agent/./settings.json",
+    "cp a.txt .age{n,}t/x", "tee {.agent,x}/x", r"cp a.txt .ag\ent/x", "cp a.txt .age$X/x", "cp a.txt .ag${X}ent/x",
+    "cp a.txt ${X:-.agent}/x", "cp a.txt .agent{,}/x", "cp a.txt ~/.agent{,}/x", "cp a.txt $HOME/.age{n,}t/x",
+    "cp a.txt .ag`echo`ent/x", "cp a.txt .g{i,}t/hooks/pre-commit", "echo x 2>.git/hooks/a",
+])
+def test_review_bash_spellings_of_protected_paths(fake_home, tmp_path, cmd):
+    work = tmp_path / "work"
+    work.mkdir()
+    _never_auto("Bash", {"command": cmd}, work)
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat .agent/settings.loc*", "cat .agent/s*", "cat .agent/*", "cat .agent/*.json", "cat .agent/./settings.local.json",
+    "cat .agent/worktrees/../settings.local.json", "cd .agent && cat settings.local.json",
+    "cd .agent; cat settings.local.json", "pushd .agent && type settings.local.json", r"cat .agent/settings.local.js\on",
+    "cat .agent/settings.local.json::$DATA",
+])
+def test_review_key_file_reads_always_ask(fake_home, tmp_path, cmd):
+    work = tmp_path / "work"
+    (work / ".agent").mkdir(parents=True)
+    _never_auto("Bash", {"command": cmd}, work)
+
+
+@pytest.mark.parametrize("cmd,rule", [
+    ("git commit -m 'update AGENTS.md'", "Bash(git commit:*)"),
+    ("git commit -m 'fix .env handling'", "Bash(git commit:*)"),
+    ("git commit -m 'a, b=.git'", "Bash(git commit:*)"),
+    ('git commit -m "touch .agent docs"', "Bash(git commit:*)"),
+])
+def test_review_commit_messages_are_not_path_mentions(tmp_path, cmd, rule):
+    assert [str(r) for r in PermissionEngine.from_strings(tmp_path, "default").suggest_rules(BASH, {"command": cmd})] == [rule]
+
+
+@pytest.mark.parametrize("shown,later", [
+    ("pytest -k a", "pytest .* -q"),
+    ("pytest -k a", "pytest @args.txt"),
+])
+def test_review_test_command_counterexamples(shown, later):
+    e = PermissionEngine.from_strings(WD, "default")
+    e.remember(BASH, {"command": shown})
+    assert e.check(BASH, {"command": later}).verdict != "allow", e.session_allow
+
+
+def test_review_go_test_parallel_option_is_ordinary():
+    assert verdict("default", "go test -count=1 -p 4 ./pkg", allow=["Bash(go test:*)"]) == "allow"

@@ -89,9 +89,86 @@ RUNS_OTHER_SUBCOMMANDS = {
     # 執行一支程式或套件（選項常寫在檔名前：deno run -A x.ts）：前綴 deno run:* 等於放行任何程式
     ("deno", "run"), ("nix", "run"), ("nix", "shell"), ("go", "run"), ("cargo", "run"), ("dotnet", "run"),
     ("gradle", "run"), ("bundle", "exec"), ("docker-compose", "run"), ("docker-compose", "exec"),
-    ("docker", "compose", "run"), ("docker", "compose", "exec"), ("mise", "exec"), ("direnv", "exec"),
+    ("docker", "compose", "run"), ("docker", "compose", "exec"), ("mise", "exec"), ("mise", "x"), ("direnv", "exec"),
+    ("uv", "tool", "run"), ("nix", "develop"), ("pixi", "run"), ("pixi", "exec"), ("mamba", "run"),
+    ("micromamba", "run"),
+}
+# 破壞性的指令與子指令：「一律允許」只記整段原文（使用者 2026-12-04 的決定 2(b)）。前綴會放行之後加上的選項：
+# git push origin main:* 放行 --force，git clean -n 記成 git clean:* 會放行 -fdx，git reset:* 放行 --hard，
+# rsync src/ dst/:* 放行 --delete。只影響「一律允許」提供的規則；使用者自己寫的前綴規則照常比對。
+EXACT_ONLY = {
+    ("git", "clean"), ("git", "rm"), ("git", "reset"), ("git", "push"), ("git", "branch"),
+    ("terraform", "apply"), ("rsync",),
 }
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
+
+
+def _relative_inside(word: str) -> bool:
+    """工作資料夾內的相對路徑（或 pytest 的 tests/a.py::test_x[1]）：不是絕對路徑、~、磁碟機，沒有變數，
+    沒有 .. 這一層，也沒有以點開頭的萬用字元（.* 會展開出 ..）。@檔案 不算：pytest 會從那個檔案讀進更多選項。"""
+    parts = re.split(r"[/\\]", word.split("::")[0])
+    return not (re.match(r"[/\\~@]|[A-Za-z]:", word) or re.search(r"[$%`]", word) or ".." in parts
+                or any(p.startswith(".") and re.search(r"[*?\[]", p) for p in parts))
+
+
+def _go_package(word: str) -> bool:
+    """go test 的套件只放行 ./x 寫法：github.com/x/y 會下載並執行網路上的模組。"""
+    return (word == "." or word.startswith(("./", ".\\"))) and _relative_inside(word)
+
+
+# 決定 1：測試指令給整個指令的前綴（pytest:*、go test:*），少問幾次。測試碼本身由專案決定（窄前綴也一樣），
+# 但有些選項會刪資料或執行別的程式：pytest --basetemp=DIR 先清空 DIR、-p 載入任意模組、-c／--rootdir 換設定；
+# go test -exec PROG 用 PROG 執行測試、-toolexec 換掉編譯工具。所以比對時只放行這裡列出的選項與相對路徑。
+# 每一項：(不帶值的選項, 帶值的選項, 單字元選項可以合寫的字元, 位置參數的檢查)。go 的選項寫 - 或 -- 都可以。
+_PYTEST = (
+    {"-q", "-v", "-vv", "-vvv", "-x", "-s", "-l", "--lf", "--last-failed", "--ff", "--failed-first", "--nf",
+     "--new-first", "--sw", "--stepwise", "--co", "--collect-only", "--no-header", "--no-summary", "--showlocals",
+     "--exitfirst", "--quiet", "--verbose", "--cache-clear", "--disable-warnings", "--strict-markers", "--runxfail",
+     "--doctest-modules", "--setup-show", "--full-trace"},
+    {"-k", "-m", "-n", "-r", "--maxfail", "--durations", "--tb", "--color", "--capture", "--count"},
+    "qvxsl", _relative_inside)
+_GO_TEST = (
+    {"-v", "-race", "-short", "-cover", "-failfast", "-benchmem", "-json"},
+    {"-run", "-count", "-timeout", "-bench", "-benchtime", "-p", "-parallel", "-tags", "-skip", "-shuffle", "-cpu",
+     "-covermode"},
+    "", _go_package)
+TEST_COMMANDS = {
+    ("pytest",): _PYTEST, ("py.test",): _PYTEST, ("python", "-m", "pytest"): _PYTEST,
+    ("python3", "-m", "pytest"): _PYTEST, ("py", "-m", "pytest"): _PYTEST, ("go", "test"): _GO_TEST,
+}
+
+
+def known_test_command(words: list[str]) -> int:
+    """words（從指令名稱開始）以 TEST_COMMANDS 的測試指令開頭時，回傳指令本身占幾個詞（pytest 1、python -m pytest 3）。"""
+    for lead in TEST_COMMANDS:
+        got = tuple(_command_name(w) if i == 0 else w.lower() for i, w in enumerate(words[:len(lead)]))
+        if got == lead:
+            return len(lead)
+    return 0
+
+
+def plain_test_args(command: list[str], args: list[str]) -> bool:
+    """測試指令 command 後面的 args 是不是只有 TEST_COMMANDS 列出的選項與相對路徑。"""
+    flags, valued, cluster, positional = TEST_COMMANDS[tuple(
+        _command_name(w) if i == 0 else w.lower() for i, w in enumerate(command))]
+    go = positional is _go_package
+    it, only_positional = iter(args), False
+    for w in it:
+        if only_positional or not w.startswith("-") or w == "-":
+            if not positional(w):
+                return False
+        elif w == "--":
+            only_positional = True
+        else:
+            opt, eq, _ = w.partition("=")
+            opt = "-" + opt.lstrip("-") if go else opt
+            if opt in valued:
+                if not eq and next(it, None) is None:
+                    return False
+            elif eq or not (opt in flags or (cluster and (   # pytest 的短選項：-vx 合寫，-rA、-n4 值黏在後面
+                    re.fullmatch(f"-[{cluster}]+", opt) or any(len(v) == 2 and opt.startswith(v) for v in valued)))):
+                return False
+    return True
 SEGMENT_SPLIT = re.compile(r"\|\||&&|[;|\n]")
 
 
@@ -163,6 +240,12 @@ def runs_other_commands(words: list[str]) -> bool:
         k += 1
     plain = (name, *(w.lower() for w in words[1:k]))
     return k < len(words) and any(len(sub) > len(plain) and sub[:len(plain)] == plain for sub in RUNS_OTHER_SUBCOMMANDS)
+
+
+def exact_only(words: list[str]) -> bool:
+    """words（從指令名稱開始）是不是 EXACT_ONLY 裡的指令：/usr/bin/git PUSH、rsync.exe 也算。"""
+    lead = (_command_name(words[0]), *(w.lower() for w in words[1:2])) if words else ()
+    return any(lead[:len(e)] == e for e in EXACT_ONLY)
 
 
 def exact_rule_spec(text: str) -> str:
@@ -258,6 +341,8 @@ def prefix_rule_covers(spec: str, segment: str) -> bool:
       前綴之後的任何詞（含引號裡的詞）是 rm 這類指令（比對檔名）就不放行。這只擋得住明寫的名稱，
       擋不住 r""m、${X} 這類寫法，所以「一律允許」對這類指令只記整段原文；
     - 開頭是純唯讀工具時只放行唯讀的用法：find:* 不涵蓋 find -delete，sort:* 不涵蓋 sort -o。
+    - 前綴包含整個測試指令（pytest:*、pytest tests/a.py:*、go test:*）時，前綴之後只放行 TEST_COMMANDS 列出的選項與
+      相對路徑：pytest:* 不涵蓋 pytest --basetemp=src，go test:* 不涵蓋 go test -exec rm。
     其他前綴（git commit:*、npm run:*）之後的詞是參數，不是指令：commit 訊息或腳本名稱裡的 rm、format 照常放行。
     整段原文的規則只比對到同一段文字，照常放行。只用在允許規則；ask、deny 規則照原本比對。"""
     if not spec.endswith(":*"):
@@ -275,6 +360,10 @@ def prefix_rule_covers(spec: str, segment: str) -> bool:
     if (start < 0 or runs_other_commands(prefix[start:])) and any(
             _command_name(t) in NEVER_ALWAYS
             for w in words[len(prefix):] for t in re.split(r"[\s;&|()`'\"]+", w) if t):
+        return False
+    cs = command_index(words)
+    k = known_test_command(words[cs:]) if cs >= 0 else 0
+    if k and len(prefix) >= cs + k and not plain_test_args(words[cs:cs + k], words[len(prefix):]):
         return False
     head = _head(words)
     if head in READ_ONLY_COMMANDS or head in READ_ONLY_WINDOWS:
