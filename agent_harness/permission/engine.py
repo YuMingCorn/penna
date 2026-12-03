@@ -137,6 +137,10 @@ def _strip_anchor(path: PurePath) -> tuple[str, str]:
     return drive, path.as_posix()[len(path.anchor.replace("\\", "/")):]
 
 
+PROTECTED_DIRS = (".agent", ".git")
+PROTECTED_NAMES = ("agents.md", "agent.md")
+
+
 def path_spec_matches(spec: str, path: PurePath, workdir: Path) -> bool:
     if spec.startswith("//"):
         # 絕對路徑。Windows 上 //etc/** 對任何磁碟機的 \etc 都成立；
@@ -271,6 +275,22 @@ class PermissionEngine:
             return None
         return {"file_path": str(args[tool.read_path_arg])}
 
+    def _protected(self, tool: Tool, args: dict) -> bool:
+        """改了會改變 giga 自己的行為或之後會執行的檔案：.agent/（含記住的 Bash 規則）、.git/（hooks）、
+        .env、專案說明檔。工作資料夾外的檔案本來就會詢問，這裡只看工作資料夾內。"""
+        path = tool.target_path(args, self.workdir)
+        if path is None:
+            return False
+        try:
+            parts = path.relative_to(self.workdir.resolve()).parts
+        except ValueError:
+            return False
+        if not parts:
+            return False
+        name = parts[-1].lower()
+        return (parts[0].lower() in PROTECTED_DIRS or name in PROTECTED_NAMES
+                or name == ".env" or name.startswith(".env."))
+
     def _rule_check(self, tool: Tool, args: dict) -> Decision | None:
         """規則層與模式層：回傳最終判定，或 None 表示要看各類工具預設。
         deny 規則、硬拒絕清單、工具自帶放行、plan 模式永遠優先於後續的模式。"""
@@ -293,7 +313,10 @@ class PermissionEngine:
             return Decision("ask", f"命中 ask 規則 {r}", "rule")
         if source is not None and (r := self._any(self.ask, READ_PROBE, source)):
             return Decision("ask", f"來源檔命中 ask 規則 {r}", "rule")
-        if r := self._all_allowed(self.allow + self._session_rules(), tool, args):
+        allowed = self.allow + self._session_rules()
+        if tool.kind == "edit" and self._protected(tool, args):
+            allowed = self.allow   # giga 設定、git、.env、專案說明檔：「一律允許」按鈕不涵蓋，每次都問
+        if r := self._all_allowed(allowed, tool, args):
             # 「允許 Edit」只放行寫入；要讀工作區外的來源檔，還是要有 Read 的 allow 規則，否則照一般讀取先問
             if (source is not None and not self._inside(READ_PROBE, source)
                     and not self._all_allowed(self.allow + self._session_rules(), READ_PROBE, source)):
@@ -418,6 +441,9 @@ class PermissionEngine:
         if tool.kind in ("web", "browser") and self._host(tool, args):
             return [Rule(tool.name, f"domain:{self._host(tool, args)}")]
         if tool.kind == "edit":   # 只涵蓋工作資料夾：沒有範圍的 Edit 規則會連 C:\Windows 的檔案都不再詢問
+            source = self._read_source(tool, args)
+            if source is not None and not self._inside(READ_PROBE, source):
+                return []   # 來源檔在工作資料夾外：記住 Edit 也不會讓下一次不問
             return [Rule("Edit", "./**")] if self._inside(tool, args) else []
         if tool.kind in NO_ALWAYS_KINDS:
             return []
@@ -437,7 +463,9 @@ class PermissionEngine:
         if not rules:
             if tool.kind == "edit":   # 工作資料夾外的檔案：只記這一個檔案
                 path = tool.target_path(args, self.workdir)
-                rules = [Rule("Edit", "//" + path.as_posix())] if path is not None else []
+                exact = path is not None and not any(ch in str(path) for ch in "*?[]") \
+                    and not str(path).startswith(("\\\\", "//"))
+                rules = [Rule("Edit", "//" + path.as_posix())] if exact else []
             else:
                 rules = [Rule(tool.name, str(args.get("command", ""))) if tool.kind == "bash" else Rule(tool.name)]
             self.session_allow.extend(rules)
@@ -450,6 +478,8 @@ class PermissionEngine:
 
 
 __all__ = [
+    "PROTECTED_DIRS",
+    "PROTECTED_NAMES",
     "Classifier",
     "DENY_PATTERNS",
     "Decision",

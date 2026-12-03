@@ -242,27 +242,37 @@ const PREVIEWS = {
       if (cells.length > 20) lines.push("另有 " + (cells.length - 20) + " 格，請看詳細內容");
       out.push(block("要改的儲存格（共 " + cells.length + " 格）：", lines.join("\\n"), 20000));
     }
-    for (const r of rows.slice(0, 3)) out.push(line("加在工作表「" + text(r && r.sheet) + "」最後："), grid(r && r.rows));
+    for (const r of rows.slice(0, 3)) out.push(line("加在工作表「" + text(r && r.sheet) + "」最後"
+      + (r && r.start_column ? "（從 " + text(r.start_column) + " 欄開始）" : "") + "："), grid(r && r.rows));
     if (rows.length > 3) out.push(line("另有 " + (rows.length - 3) + " 組要加的列，請看詳細內容"));
     return out;
   },
-  WriteDocument: (a) => {
+  WriteDocument: (a) => {   // 每一段的所有欄位都列出來：同一段可以同時有 text 與表格列或清單項目
     const blocks = Array.isArray(a.blocks) ? a.blocks : [];
-    const lines = blocks.slice(0, 10).map((b) => clip(text(b && (b.text || b.items || b.rows || b.type)), 200));
+    const lines = blocks.slice(0, 10).map((b) => {
+      if (!b || typeof b !== "object") return clip(text(b), 200);
+      const rest = Object.keys(b).filter((k) => k !== "type").map((k) => k + "=" + text(b[k]));
+      return clip("[" + text(b.type) + "] " + rest.join("  "), 300);
+    });
     if (blocks.length > 10) lines.push("另有 " + (blocks.length - 10) + " 段，請看詳細內容");
-    return [block("共 " + blocks.length + " 段：", lines.join("\\n"), 20000)];
+    const out = [];
+    if (a.title) out.push(line("文件標題：" + clip(text(a.title), 300)));
+    out.push(block("共 " + blocks.length + " 段：", lines.join("\\n"), 20000));
+    return out;
   },
   Write: (a) => [block("內容：", a.content, 3000)],
   Edit: (a) => [block("原本的文字：", a.old_string, 2000), block(a.replace_all ? "全部改成：" : "改成：", a.new_string, 2000)],
-  Bash: (a) => [block("", a.command, 4000)],
+  Bash: (a) => [block(a.run_in_background ? "在背景執行：" : "", a.command, 4000)]
+    .concat(a.timeout ? [line("時間上限：" + text(a.timeout) + " 毫秒")] : []),
   WebFetch: (a) => [block("", a.url, 1000)],
 };
 function askCard(e) {
   const card = add("ask", "");
-  const args = e.args && typeof e.args === "object" ? e.args : {}, show = PREVIEWS[e.tool];
+  const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined;   // 工具名稱不會撞到 constructor 這類內建屬性
+  const args = e.args && typeof e.args === "object" ? e.args : {}, show = own(PREVIEWS, e.tool), action = own(ACTIONS, e.tool);
   const target = typeof args.file_path === "string" ? args.file_path : "";
   const title = document.createElement("div");
-  title.textContent = "giga 想要" + (ACTIONS[e.tool] || "使用 " + e.tool) + (target ? "：" + clip(target, 300) : "")
+  title.textContent = "giga 想要" + (action || "使用 " + e.tool) + (target ? "：" + clip(target, 300) : "")
     + (args.overwrite ? "（會取代現有的檔案）" : "");
   card.appendChild(title);
   if (e.reason) { const why = document.createElement("div"); why.textContent = "需要確認的原因：" + e.reason; card.appendChild(why); }
@@ -282,7 +292,7 @@ function askCard(e) {
   if (e.suggestion && e.suggestion.length) {
     const always = document.createElement("button");
     always.textContent = e.suggestion.every((s) => s === "Edit(./**)")   // 只在本次對話、只涵蓋工作資料夾
-      ? "這次對話中修改這個資料夾裡的檔案都不再詢問" : "一律允許（" + e.suggestion.join(", ") + "）";
+      ? "這次對話中修改這個資料夾裡的檔案都不再詢問（設定檔除外）" : "一律允許（" + e.suggestion.join(", ") + "）";
     always.onclick = () => answer(true, true); card.appendChild(always);
   }
   const no = document.createElement("button"); no.textContent = "拒絕"; no.onclick = () => answer(false, false);

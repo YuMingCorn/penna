@@ -211,3 +211,31 @@ def test_always_allowing_an_edit_covers_only_the_workspace(tmp_path):
     assert v(e, "Write", **outside) == "ask"
     e.remember(T.get("Write"), outside)                              # 硬要記：只記這一個檔案
     assert v(e, "Write", **outside) == "allow" and v(e, "Write", **other_outside) == "ask"
+
+
+
+@pytest.mark.parametrize("name", [".agent/settings.local.json", ".git/hooks/pre-commit", ".env", ".env.local",
+                                  "AGENTS.md", "sub/AGENTS.md", "agent.md"])
+def test_always_allow_does_not_cover_giga_settings_git_or_env(tmp_path, name):
+    """「一律允許」按鈕不涵蓋會改變 giga 行為或之後會執行的檔案：每次都問。設定檔裡管理者寫的 allow 規則仍有效。"""
+    e = eng(tmp_path)
+    e.remember(T.get("Write"), {"file_path": "a.txt", "content": "x"})
+    assert v(e, "Write", file_path="report.txt", content="x") == "allow"
+    assert v(e, "Write", file_path=name, content="x") == "ask"
+    assert v(eng(tmp_path, allow=["Edit(./**)"]), "Write", file_path=name, content="x") == "allow"
+
+
+def test_a_single_file_rule_is_not_made_from_a_glob_name(tmp_path):
+    """工作資料夾外的檔名有 * ? [ ]：當成萬用字元會放行別的檔案，所以不記。"""
+    e = eng(tmp_path)
+    outside = tmp_path.parent / "out"
+    assert e.remember(T.get("Write"), {"file_path": str(outside / "a*.txt"), "content": "x"}) == []
+    assert v(e, "Write", file_path=str(outside / "abc.txt"), content="x") == "ask"
+
+
+def test_no_always_when_the_source_workbook_is_outside(tmp_path):
+    """來源檔在工作資料夾外：一律允許 Edit 也不會讓下一次不問，所以不提供。"""
+    e = eng(tmp_path)
+    args = {"source": str(tmp_path.parent / "x.xlsx"), "file_path": "out.xlsx", "cells": []}
+    assert e.suggest_rules(T.get("UpdateSpreadsheet"), args) == []
+    assert [str(r) for r in e.suggest_rules(T.get("UpdateSpreadsheet"), {**args, "source": "in.xlsx"})] == ["Edit(./**)"]
