@@ -1214,6 +1214,8 @@ def apply_config(app: App, key: str, value: Any) -> str:
         app.renderer.show_thinking = value
     elif key == "language":
         ctx.language = value
+    elif key == "profile":
+        ctx.profile = value
     elif key == "permission_mode":
         ctx.permissions.mode = value
     elif key.startswith("repetition_"):

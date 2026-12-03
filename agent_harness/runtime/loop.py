@@ -75,6 +75,7 @@ class AgentContext:
     steer: Callable[[], list[str]] | None = None
     worktrees: object | None = None
     language: str = DEFAULT_LANGUAGE
+    profile: str = "coding"
     usage: UsageLedger = field(default_factory=UsageLedger)
     checkpoints: object | None = None
     model_pool: object | None = None
@@ -211,6 +212,7 @@ class AgentContext:
             inbox=inbox,
             worktrees=self.worktrees,
             language=self.language,
+            profile=self.profile,
             usage=self.usage,
             model_pool=self.model_pool,
             depth=self.depth + 1,
@@ -232,7 +234,8 @@ class AgentContext:
     def system_prompt_blocks(self) -> list[tuple[str, str]]:
         """系統提示拆成 (區塊名稱, 文字)，給 /context 逐區塊估 token。
         `system_prompt()` 就是把它們用空行串起來，兩者輸出逐字相同。"""
-        blocks = system_blocks(self.workdir, self.permissions.mode, "", language=self.language)
+        blocks = system_blocks(self.workdir, self.permissions.mode, "", language=self.language,
+                               profile=self.profile)
         if self.project:
             blocks += self.project.section_texts(tool_names=self.tools.names())
         deferred = self.tools.deferred_catalog()

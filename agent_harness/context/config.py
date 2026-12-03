@@ -16,6 +16,7 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_CONTEXT_TOKENS = 256_000
 FALLBACK_MODEL = "qwen3.8-flash-next"
 DEFAULT_LANGUAGE = "繁體中文"
+PROFILE_NAMES = ("coding", "office")
 
 
 def normalize_base_url(url: str) -> str:
@@ -125,6 +126,7 @@ class Config:
     team_max_members: int = 3
     worktrees: bool = True
     language: str = DEFAULT_LANGUAGE
+    profile: str = "coding"
     classifier_model: str = ""
     classifier_timeout: float = 60.0
     classifier_fail_limit: int = 2
@@ -182,6 +184,7 @@ class Config:
             # 明確設成空值（AGENT_LANGUAGE=）= 關閉語言區塊；完全沒設過才用預設值
             language=(os.environ.get("AGENT_LANGUAGE", DEFAULT_LANGUAGE).strip()
                       if "AGENT_LANGUAGE" in os.environ else DEFAULT_LANGUAGE),
+            profile=env_str("AGENT_PROFILE", "coding") if env_str("AGENT_PROFILE") in PROFILE_NAMES else "coding",
         )
 
 
@@ -304,6 +307,7 @@ CONFIG_SPECS: dict[str, ConfigSpec] = dict([
     _spec("compact_threshold", "float", "上下文達視窗多少比例時摘要壓縮", min_value=0.1, max_value=1.0),
     _spec("show_thinking", "bool", "是否即時顯示模型思考內容"),
     _spec("language", "str", "思考／回覆語言（留空＝關閉語言指示）"),
+    _spec("profile", "str", "助理類型：coding（寫程式）或 office（會計、行政等文書工作）", choices=PROFILE_NAMES),
     _spec("permission_mode", "str", "權限模式（default、acceptEdits、plan、bypassPermissions、dontAsk、auto）"),
     _spec("repetition_guard", "bool", "偵測並中止模型的重複迴圈輸出"),
     _spec("repetition_max_repeats", "int", "同一片段連續重複幾次視為迴圈", min_value=2, max_value=100),

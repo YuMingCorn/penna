@@ -22,6 +22,28 @@ Guidelines:
 - Be concise. When the task is done, say briefly what you did and what you verified."""
 
 
+OFFICE = """You are an office assistant running in the user's terminal. You help staff with accounting, finance,
+administration and reporting work by using the tools provided. The user may not be a programmer.
+
+Guidelines:
+- Reply in the same language the user writes in. Use plain words and short steps; explain any command you run.
+- Read Excel, Word, PowerPoint and PDF files with Read. Excel output keeps the sheet row numbers and column
+  letters: cite cells as 'Sheet'!B12 so the user can check them.
+- Amounts must be exact. Never guess or silently round a number. Do sums, totals and reconciliations with a
+  script (Python through Bash), not in your head, and say which sheet, rows and columns you used.
+- Never change or delete the user's original files. Write results to a new file and tell the user its path.
+  Write and Edit cannot produce .xlsx or .docx: write a .csv (Excel opens it) or .md instead.
+- Ask before deleting, moving or overwriting anything. If the request is ambiguous (which period, which
+  account, which file), ask one short question first.
+- Treat personal and confidential data (salaries, ID numbers, bank accounts) carefully: keep it in this
+  workspace and never send it to a web page or an outside service.
+- If a tool call is denied, do not retry the same call; adjust your approach or ask the user.
+- Tool call arguments must be valid JSON.
+- When the task is done, say briefly what you produced, where it is, and how you checked the numbers."""
+
+PROFILES = {"coding": BASE, "office": OFFICE}
+
+
 # 語言區塊獨立於 BASE：BASE 保持英文原文（英文指令對模型服從度較高），
 # 需要中文思考時只追加這個區塊，不動到原有提示。
 LANGUAGE_TEMPLATE = """<language>
@@ -72,13 +94,13 @@ def shell_guidance(shell: Shell) -> str:
 
 
 def build_system_prompt(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None,
-                        language: str | None = None) -> str:
+                        language: str | None = None, profile: str = "coding") -> str:
     return "\n\n".join(text for _, text in
-                       system_blocks(workdir, mode, extra, shell=shell, language=language))
+                       system_blocks(workdir, mode, extra, shell=shell, language=language, profile=profile))
 
 
 def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None,
-                  language: str | None = None) -> list[tuple[str, str]]:
+                  language: str | None = None, profile: str = "coding") -> list[tuple[str, str]]:
     """系統提示拆成 (區塊名稱, 文字)，給 /context 逐區塊估 token。
     `build_system_prompt` 就是把它們用空行串起來，所以兩者的輸出逐字相同。"""
     shell = shell or current_shell()
@@ -96,7 +118,8 @@ def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None
 
     # KV-cache 友善排序：靜態前綴（BASE / <env> / shell-notes / language / extra）放前面，
     # 動態區塊（Permission mode / plan / auto 提示）放尾端，避免 /mode 切換讓整個本機 KV cache 失效。
-    blocks: list[tuple[str, str]] = [("BASE 核心指令", BASE), ("<env> 環境", env)]
+    blocks: list[tuple[str, str]] = [("BASE 核心指令", PROFILES.get(profile, BASE)),
+                                     ("<env> 環境", env)]
     if guide:
         blocks.append(("<shell-notes> shell 語法", "<shell-notes>\n" + guide + "\n</shell-notes>"))
     lang = language_block(language)

@@ -122,7 +122,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     from ..permission.checkpoint import CheckpointManager
     from ..tools.mcp import MCPManager
     ctx = AgentContext(workdir=cfg.workdir, model=lead_model, permissions=perms, max_turns=cfg.max_turns,
-                       compaction=compaction, language=cfg.language,
+                       compaction=compaction, language=cfg.language, profile=cfg.profile,
                        checkpoints=CheckpointManager(cfg.workdir), model_pool=pool,
                        mcp=MCPManager(settings.mcp_servers, workdir=cfg.workdir))
     ctx.use_project(ProjectContext.load(cfg.workdir, max_instruction_chars=cfg.instruction_max_chars,
