@@ -212,7 +212,8 @@ class WebApp:
             raise HttpError(403, f"公司的權限規則不允許這個動作：{d.reason}")
 
     def _visible(self, name: str) -> bool:
-        return not name.startswith(".") and self.ctx.permissions.check(READ_PROBE, {"file_path": name}).verdict != "deny"
+        # ~$報表.xlsx 是 Excel、Word 開檔時的隱藏鎖定檔，不是使用者的檔案
+        return not name.startswith((".", "~$")) and self.ctx.permissions.check(READ_PROBE, {"file_path": name}).verdict != "deny"
 
     async def _page(self, req, reader, writer) -> None:
         nonce = secrets.token_urlsafe(16)

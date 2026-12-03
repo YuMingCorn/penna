@@ -7,6 +7,8 @@ import sys
 import zipfile
 from pathlib import Path
 
+import os
+
 import pytest
 
 from agent_harness.context.settings import load_settings
@@ -247,7 +249,10 @@ def test_only_a_bare_tilde_or_tilde_slash_means_home(tmp_path):
     home = Path.home()
     assert expand_home("~") == home
     assert expand_home("~/a.txt") == home / "a.txt"
-    assert expand_home("~\\a.txt") == home / "a.txt"
+    if os.name == "nt":   # ~\ 只在 Windows 是家目錄；Linux 上它是一般檔名
+        assert expand_home("~\\a.txt") == home / "a.txt"
+    else:
+        assert expand_home("~\\a.txt") == Path("~\\a.txt")
     assert expand_home("a/~b") == Path("a/~b")
 
 
@@ -255,7 +260,22 @@ def test_bash_policy_treats_a_tilde_name_as_a_workspace_file(tmp_path, monkeypat
     from agent_harness.permission.bash_policy import bash_outside_paths
 
     monkeypatch.setenv("USERNAME", "someone-else")
-    assert bash_outside_paths("type ~草稿.docx", tmp_path) == []
+    assert bash_outside_paths("type ~$total.xlsx", tmp_path) == ["~$total.xlsx"]   # 不會讓檢查整個失敗
+
+
+def test_bash_policy_still_treats_another_users_home_as_outside(tmp_path, monkeypatch):
+    """shell 把 ~root/.ssh 展開成 root 的家目錄：一定算工作目錄外。"""
+    from agent_harness.permission.bash_policy import _shell_path, bash_outside_paths
+
+    monkeypatch.setattr("agent_harness.permission.bash_policy.Path.expanduser",
+                        lambda self: Path("/home/root/.ssh/id_rsa") if str(self).startswith("~root") else self)
+    assert bash_outside_paths("cat ~root/.ssh/id_rsa", tmp_path) == ["~root/.ssh/id_rsa"]
+
+    def no_such_user(self):
+        raise RuntimeError("Could not determine home directory.")
+    monkeypatch.setattr("agent_harness.permission.bash_policy.Path.expanduser", no_such_user)
+    assert _shell_path("~nobody/x") is None   # 認不出的使用者：當成工作目錄外，先詢問
+    assert bash_outside_paths("cat ~nobody/x", tmp_path) == ["~nobody/x"]
 
 
 def test_a_folder_with_a_spreadsheet_name_is_named_as_a_folder(tmp_path):

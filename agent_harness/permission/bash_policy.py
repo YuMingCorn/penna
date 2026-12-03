@@ -7,7 +7,6 @@ import re
 import shlex
 from pathlib import Path
 
-from ..tools.base import expand_home
 
 DENY_PATTERNS = [
     r"\bsudo\b", r"\brm\s+-[a-z]*r[a-z]*f?\s+/(\s|$)", r"\brm\s+-[a-z]*f[a-z]*r\s+/(\s|$)",
@@ -115,6 +114,15 @@ def _looks_like_path(word: str) -> bool:
             or bool(re.match(r"^[A-Za-z]:", word)))
 
 
+def _shell_path(word: str) -> Path | None:
+    """照 shell 的方式展開 ~：~root/.ssh 是 root 的家目錄（算工作目錄外）。
+    Path.expanduser 找不到這個使用者時丟 RuntimeError；Git Bash 可能認得它，所以回傳 None，當成工作目錄外（先詢問）。"""
+    try:
+        return Path(word).expanduser()
+    except RuntimeError:
+        return None
+
+
 def bash_outside_paths(cmd: str, workdir: Path) -> list[str]:
     """Return path arguments (including cd targets and variable paths) pointing outside workdir."""
     workdir = Path(workdir).resolve()
@@ -136,7 +144,11 @@ def bash_outside_paths(cmd: str, workdir: Path) -> list[str]:
                 continue
             if not _looks_like_path(w) and head not in ("cd", "pushd", "set-location", "sl", "chdir"):
                 continue
-            target = (base / expand_home(w)).resolve()
+            shell_path = _shell_path(w)
+            if shell_path is None:
+                outside.append(w)
+                continue
+            target = (base / shell_path).resolve()
             if not target.is_relative_to(workdir):
                 outside.append(w)
             elif head in ("cd", "pushd", "set-location", "sl", "chdir"):

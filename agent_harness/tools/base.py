@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -141,7 +142,7 @@ class Tool:
 def expand_home(path: str) -> Path:
     """只把 ~ 與 ~/、~\\ 開頭換成家目錄。~$報表.xlsx（Office 開檔時的鎖定檔）、~草稿.docx 是一般檔名：
     Path.expanduser 會把它們當成「~使用者名稱」，找不到就丟 RuntimeError，找得到就換成別人的家目錄。"""
-    if path == "~" or path.startswith(("~/", "~\\")):
+    if path == "~" or path.startswith(("~/", "~\\") if os.name == "nt" else "~/"):   # ~\ 只在 Windows 是家目錄
         return Path(path).expanduser()
     return Path(path)
 
