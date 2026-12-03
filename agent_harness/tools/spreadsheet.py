@@ -64,7 +64,7 @@ def _width(text: str) -> int:
 
 def _check_formula(ref: str, body: str) -> None:
     """Excel 遇到一個壞公式就整本打不開，所以先擋明顯的錯：括號、引號不成對，或用 ; 分隔參數。"""
-    depth = braces = 0
+    depth = braces = brackets = 0
     quote = ""
     code = []
     for ch in body:
@@ -78,13 +78,20 @@ def _check_formula(ref: str, body: str) -> None:
         code.append(ch)
         depth += (ch == "(") - (ch == ")")
         braces += (ch == "{") - (ch == "}")
-        if depth < 0 or braces < 0:
+        brackets += (ch == "[") - (ch == "]")   # 表格的結構化參照 Table1[Amt]
+        if depth < 0 or braces < 0 or brackets < 0:
             break
         if ch == ";" and not braces:  # {1;2;3} 陣列常值裡的 ; 是合法的列分隔
             raise SpreadsheetError(f"{ref}: separate formula arguments with commas, not ; (={body})")
-    if quote or depth or braces:
-        raise SpreadsheetError(f"{ref}: formula ={body} has unbalanced quotes, parentheses or braces")
+    if quote or depth or braces or brackets:
+        raise SpreadsheetError(f"{ref}: formula ={body} has unbalanced quotes or brackets")
     code_text = "".join(code)
+    if (code_text.rstrip()[-1:] in tuple("+-*/^&=<>,:(!") or "!!" in code_text
+            or re.search(r"(^|[^'])''!", body)):
+        raise SpreadsheetError(f"{ref}: formula ={body} is incomplete (it ends with an operator or has an empty "
+                               "sheet name)")
+    if re.search(r"\[\d+\]", code_text):
+        raise SpreadsheetError(f"{ref}: ={body} links to another workbook; write the value instead")
     if "|" in code_text or _BLOCKED_FUNCTIONS.search(code_text):
         raise SpreadsheetError(f"{ref}: ={body} would run a command or fetch web data when opened. If it is "
                                "text copied from a file, e-mail or web page, start it with ' to keep it as text")

@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 import zipfile
+from bisect import bisect_left, insort
 from datetime import datetime
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -59,18 +60,25 @@ class _Styles:
     def is_date(self, style: str | None) -> bool:
         return style is not None and int(style) in self.dates
 
-    def date_style(self, fmt_id: int) -> str:
-        if fmt_id in self.added:
-            return self.added[fmt_id]
+    def date_style(self, fmt_id: int, base: str | None = None) -> str:
+        """日期格式的樣式；base 是原本的樣式時複製它（保留粗體、底色、框線），只換數字格式。"""
+        key = (fmt_id, base)
+        if key in self.added:
+            return self.added[key]
         m = re.search(r"<cellXfs\b([^>]*)>(.*?)</cellXfs>", self.xml or "", re.S)
         if not m:
             raise SpreadsheetError("this workbook has no cell styles, so a date cannot be formatted; "
                                    "pass the date as a number or as text starting with '")
-        index = len(re.findall(r"<xf\b", m.group(2)))
+        xfs = re.findall(r"<xf\b[^>]*?(?:/>|>.*?</xf>)", m.group(2), re.S)
+        index = len(xfs)
+        if base is not None and int(base) < index:
+            xf = re.sub(r'\s(?:numFmtId|applyNumberFormat)="[^"]*"', "", xfs[int(base)])
+            xf = xf.replace("<xf", f'<xf numFmtId="{fmt_id}" applyNumberFormat="1"', 1)
+        else:
+            xf = f'<xf numFmtId="{fmt_id}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
         attrs = re.sub(r'\s+count="\d*"', "", m.group(1)) + f' count="{index + 1}"'
-        xf = f'<xf numFmtId="{fmt_id}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
         self.xml = self.xml[:m.start()] + f"<cellXfs{attrs}>{m.group(2)}{xf}</cellXfs>" + self.xml[m.end():]
-        self.added[fmt_id] = str(index)
+        self.added[key] = str(index)
         self.dates.add(index)
         return str(index)
 
@@ -107,7 +115,7 @@ def _cell_xml(ref: str, value, style: str | None, styles: _Styles) -> str | None
         except ValueError as e:
             raise SpreadsheetError(f"{ref}: {text!r} is not a valid date ({e})") from e
         if not styles.is_date(style):
-            style = styles.date_style(_BUILTIN_DATE if hh is None else _BUILTIN_DATETIME)
+            style = styles.date_style(_BUILTIN_DATE if hh is None else _BUILTIN_DATETIME, style)
         return f'<c r="{ref}" s="{style}"><v>{_date_serial(ref, text, when):.15g}</v></c>'
     return f'<c r="{ref}"{s_attr} t="inlineStr"><is><t xml:space="preserve">{escape(text)}</t></is></c>'
 
@@ -142,6 +150,8 @@ class _Sheet:
             self.rows[int(r.group(1))] = {"raw": rm.group(0), "attrs": rm.group(1),
                                           "cells": self._cells(rm.group(2) or ""), "dirty": False}
         self._expect_nothing(body[pos:])
+        self._styled: dict[int, list[int]] = {}   # 欄 → 有樣式的列（排序）；附加很多列時不必每格重掃整張表
+        self._last: int | None = None
 
     def _expect_nothing(self, between: str) -> None:
         if between.strip():
@@ -168,15 +178,21 @@ class _Sheet:
         found = _ATTR_S.search(self.cell(row, col) or "")
         return found.group(1) if found else None
 
+    def _styled_rows(self, col: int) -> list[int]:
+        if col not in self._styled:
+            self._styled[col] = sorted(r for r, row in self.rows.items() if _ATTR_S.search(row["cells"].get(col, "")))
+        return self._styled[col]
+
     def style_above(self, row: int, col: int) -> str | None:
-        for r in sorted((r for r in self.rows if r < row), reverse=True):
-            if (style := self.style_at(r, col)) is not None:
-                return style
-        return None
+        rows = self._styled_rows(col)
+        i = bisect_left(rows, row)
+        return self.style_at(rows[i - 1], col) if i else None
 
     def last_row(self) -> int:
-        return max((r for r, row in self.rows.items() if any(_HAS_VALUE.search(c) for c in row["cells"].values())),
-                   default=0)
+        if self._last is None:
+            self._last = max((r for r, row in self.rows.items()
+                              if any(_HAS_VALUE.search(c) for c in row["cells"].values())), default=0)
+        return self._last
 
     def put(self, row: int, col: int, xml: str | None) -> None:
         entry = self.rows.setdefault(row, {"raw": "", "attrs": f' r="{row}"', "cells": {}, "dirty": True})
@@ -185,6 +201,17 @@ class _Sheet:
             entry["cells"].pop(col, None)
         else:
             entry["cells"][col] = xml
+        if col in self._styled:
+            rows = self._styled[col]
+            if row in rows:
+                rows.remove(row)
+            if xml is not None and _ATTR_S.search(xml):
+                insort(rows, row)
+        if xml is not None and _HAS_VALUE.search(xml):
+            if self._last is not None:
+                self._last = max(self._last, row)
+        else:
+            self._last = None   # 清掉了一格：下次重算最後一列
 
     def render(self, touched: list[tuple[int, int]]) -> str:
         out = []
@@ -269,6 +296,13 @@ def _grow_dimension(xml: str, touched: list[tuple[int, int]]) -> str:
 def _locked_cells(zf: zipfile.ZipFile, part: str, xml: str) -> dict[tuple[int, int], str]:
     """寫了會讓 Excel 修復或內容被藏起來的儲存格：合併儲存格的非左上格、表格的標題列與合計列。"""
     locked: dict[tuple[int, int], str] = {}
+    for attrs in re.findall(r"<f\b([^>]*)>", xml):   # 陣列公式的範圍：內部的格子沒有 <f>，寫了會被 Excel 丟掉
+        ref = re.search(r'\bref="([^"]*)"', attrs)
+        if ref and re.search(r'\bt="array"', attrs):
+            r1, c1, r2, c2 = _range(ref.group(1))
+            for r in range(r1, r2 + 1):
+                for c in range(c1, c2 + 1):
+                    locked[(r, c)] = f"inside the array formula {ref.group(1)}"
     for ref in re.findall(r'<mergeCell\s+ref="([^"]*)"', xml):
         r1, c1, r2, c2 = _range(ref)
         for r in range(r1, r2 + 1):
@@ -294,8 +328,9 @@ def _set_application(parts: dict[str, bytes], names: list[str], added: list[tupl
     tag = f"<Application>{UPDATE_APPLICATION}</Application>"
     if "docProps/app.xml" in names:
         app = parts["docProps/app.xml"].decode("utf-8")
-        if re.search(r"<Application>.*?</Application>", app, re.S):
-            app = re.sub(r"<Application>.*?</Application>", tag, app, count=1, flags=re.S)
+        existing = r"<Application\s*/>|<Application>.*?</Application>"
+        if re.search(existing, app, re.S):
+            app = re.sub(existing, tag, app, count=1, flags=re.S)
         else:
             app = re.sub(r"(<Properties\b[^>]*>)", r"\1" + tag, app, count=1)
         parts["docProps/app.xml"] = app.encode("utf-8")
@@ -321,7 +356,10 @@ def _recalculate_on_open(parts: dict[str, bytes], names: list[str], removed: set
         tag = re.sub(r'\s+fullCalcOnLoad="[^"]*"', "", m.group(0)).replace("<calcPr", '<calcPr fullCalcOnLoad="1"', 1)
         book = book[:m.start()] + tag + book[m.end():]
     else:
-        at = min(i for i in (book.find(t) for t in _AFTER_CALC_PR) if i >= 0)
+        anchors = [i for i in (book.find(t) for t in _AFTER_CALC_PR) if i >= 0]
+        if not anchors:
+            raise SpreadsheetError("workbook.xml uses an XML layout this tool cannot patch; open and save it in Excel")
+        at = min(anchors)
         book = book[:at] + '<calcPr fullCalcOnLoad="1"/>' + book[at:]
     parts["xl/workbook.xml"] = book.encode("utf-8")
     chain = next((n for n in names if n.lower() == "xl/calcchain.xml"), None)

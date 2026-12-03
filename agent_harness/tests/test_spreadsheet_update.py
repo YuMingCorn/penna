@@ -16,7 +16,8 @@ from agent_harness.tools import ToolContext, default_tools
 from agent_harness.tools.bash import JobManager
 from agent_harness.tools.files import _read
 from agent_harness.tools.spreadsheet import _write_spreadsheet, build_xlsx
-from agent_harness.tools.spreadsheet_update import UPDATE_APPLICATION, _recalculate_on_open, _update_spreadsheet
+from agent_harness.tools.spreadsheet_update import (UPDATE_APPLICATION, _locked_cells, _recalculate_on_open,
+                                                    _update_spreadsheet)
 
 REPORT = Path(__file__).parent / "fixtures" / "documents" / "report.xlsx"
 SHEET = "xl/worksheets/sheet1.xml"
@@ -140,6 +141,22 @@ def test_columns_with_new_numbers_are_widened_so_totals_do_not_show_hashes(work)
     assert cols == ('<col min="1" max="1" width="10.69921875" bestFit="1" customWidth="1"/>'
                     '<col min="2" max="2" width="10.296875" customWidth="1"/>'
                     '<col min="3" max="3" width="14" customWidth="1"/><col min="4" max="4" width="14" customWidth="1"/>')
+
+
+def test_date_over_a_styled_cell_keeps_the_rest_of_its_style(work):
+    update(work, cells=[{"sheet": "Sales", "cell": "C3", "value": "2024-05-01"}])
+    styles = parts(work / "out.xlsx")["xl/styles.xml"].decode()
+    assert ('<xf numFmtId="14" applyNumberFormat="1" fontId="0" fillId="0" borderId="0" xfId="0">'
+            '<alignment vertical="center"/></xf></cellXfs>') in styles
+    assert '<c r="C3" s="4">' in parts(work / "out.xlsx")[SHEET].decode()
+
+
+def test_cells_inside_an_array_formula_are_locked():
+    xml = '<worksheet><sheetData><row r="1"><c r="F1"><f t="array" ref="F1:F3">A1:A3*2</f><v>2</v></c></row>' \
+          '</sheetData></worksheet>'
+    with zipfile.ZipFile(REPORT) as zf:
+        locked = _locked_cells(zf, SHEET, xml)
+    assert locked[(2, 6)] == "inside the array formula F1:F3" and (4, 6) not in locked
 
 
 def test_calc_pr_is_added_in_schema_order_when_missing():

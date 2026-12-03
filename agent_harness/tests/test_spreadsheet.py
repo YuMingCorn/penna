@@ -101,9 +101,19 @@ def test_long_whole_numbers_keep_every_digit_as_text(tmp_path):
 
 
 @pytest.mark.parametrize("formula", ["=SUM(A1,B1)", "=IF(A1=\"a;b\",1,2)", "='Q1 (draft)'!A1", "={1;2;3}",
-                                     "=HYPERLINK(\"https://intranet/x\",\"x\")"])
+                                     "=HYPERLINK(\"https://intranet/x\",\"x\")", "=SUM(Tbl1[Amt])",
+                                     "=Tbl1[[#This Row],[Amt]]*2", "='It''s'!A1", "=A1%", "=\"\""])
 def test_valid_formulas_are_kept(tmp_path, formula):
     assert write(tmp_path, sheets=[{"name": "A", "rows": [[formula]]}]).startswith("Wrote")
+
+
+@pytest.mark.parametrize("formula, message", [
+    ("=1+", "incomplete"), ("=A1:", "incomplete"), ("=Data!!A1", "incomplete"), ("=''!A1", "incomplete"),
+    ("=SUM(Tbl[Amt)", "unbalanced"), ("=[1]Sheet1!A1", "another workbook"),
+])
+def test_formulas_that_stop_excel_opening_the_file_are_refused(tmp_path, formula, message):
+    out = write(tmp_path, sheets=[{"name": "A", "rows": [[formula]]}])
+    assert out.startswith("Error:") and message in out
 
 
 @pytest.mark.parametrize("sheets, message", [
