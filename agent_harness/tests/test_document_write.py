@@ -173,3 +173,19 @@ def test_one_float_artefact_does_not_pad_the_whole_column(tmp_path):
     with zipfile.ZipFile(tmp_path / "memo.docx") as zf:
         xml = zf.read("word/document.xml").decode()
     assert ">1,200.00<" in xml and ">118,011.90<" in xml and ">0.30000000000000004<" in xml
+
+
+def test_a_file_open_in_word_is_named_and_nothing_is_left_behind(tmp_path, monkeypatch):
+    """Word 開著 memo.docx 時換名會失敗（WinError 5）：說出原因，原檔不動，不留暫存檔。"""
+    import agent_harness.tools.spreadsheet as sheet
+
+    write(tmp_path)
+    before = (tmp_path / "memo.docx").read_bytes()
+
+    def locked(src, dst):
+        raise PermissionError(13, "Access is denied", str(src))
+    monkeypatch.setattr(sheet.os, "replace", locked)
+    out = write(tmp_path, overwrite=True)
+    assert "open in another program" in out and "memo.docx" in out and ".giga-" not in out
+    assert (tmp_path / "memo.docx").read_bytes() == before
+    assert [p.name for p in tmp_path.iterdir()] == ["memo.docx"]

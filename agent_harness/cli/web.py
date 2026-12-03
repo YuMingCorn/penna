@@ -115,7 +115,8 @@ def plain_file_name(raw: str) -> str:
     name = raw.strip()
     if (not name or name.startswith(".") or any(ch in _BAD_NAME_CHARS for ch in name) or name.endswith((".", " "))
             or name.split(".")[0].strip().upper() in _DEVICE_NAMES or len(name) > 200):
-        raise HttpError(400, f"not a plain file name: {raw!r}")
+        raise HttpError(400, f"「{raw}」不能當作檔名：不能以 . 開頭或結尾、不能有路徑或 \\ / : * ? \" < > | 這些字元、"
+                             "不能是 CON、NUL、COM1 這類裝置名稱，也不能超過 200 個字。請先改名再試一次")
     return name
 
 

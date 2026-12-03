@@ -158,7 +158,7 @@ def test_spreadsheet_write_failure_leaves_no_temp_file(tmp_path, monkeypatch):
     monkeypatch.setattr("agent_harness.tools.spreadsheet.os.replace", boom)
     out = _write_spreadsheet({"file_path": "a.xlsx", "sheets": [{"name": "A", "rows": [[1]]}]},
                              ToolContext(tmp_path, "lead", JobManager()))
-    assert out == "Error: locked by Excel" and list(tmp_path.iterdir()) == []
+    assert "open in another program" in out and "a.xlsx" in out and list(tmp_path.iterdir()) == []
 
 
 def test_audit_user_falls_back_when_os_lookup_fails(monkeypatch):
@@ -228,3 +228,31 @@ def test_invalid_pinned_value_and_optional_audit_failure_are_shown(tmp_path, mon
     build(parse_args(["--workdir", str(tmp_path)]), console)
     shown = console.file.getvalue()
     assert "管理員設定檔讀取失敗" in shown and "稽核紀錄寫入失敗" in shown
+
+
+
+@pytest.mark.parametrize("name", ["~$total.xlsx", "~草稿.docx", "~"  "x"])
+def test_a_name_starting_with_tilde_is_a_file_in_the_workspace(tmp_path, monkeypatch, name):
+    """Office 開檔時會建立 ~$total.xlsx：它是一般檔名，不是「~使用者」的家目錄。
+    Path.expanduser 對找不到的使用者丟 RuntimeError，網頁的檔案清單因此整個失敗。"""
+    from agent_harness.tools.base import resolve_path
+
+    monkeypatch.setenv("USERNAME", "someone-else")   # 讓 Windows 的 expanduser 找不到這個「使用者」
+    assert resolve_path(tmp_path, name) == (tmp_path / name).resolve()
+
+
+def test_only_a_bare_tilde_or_tilde_slash_means_home(tmp_path):
+    from agent_harness.tools.base import expand_home
+
+    home = Path.home()
+    assert expand_home("~") == home
+    assert expand_home("~/a.txt") == home / "a.txt"
+    assert expand_home("~\\a.txt") == home / "a.txt"
+    assert expand_home("a/~b") == Path("a/~b")
+
+
+def test_bash_policy_treats_a_tilde_name_as_a_workspace_file(tmp_path, monkeypatch):
+    from agent_harness.permission.bash_policy import bash_outside_paths
+
+    monkeypatch.setenv("USERNAME", "someone-else")
+    assert bash_outside_paths("type ~草稿.docx", tmp_path) == []

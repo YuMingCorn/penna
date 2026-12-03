@@ -171,6 +171,15 @@ function target(args) {
   for (const k of keys) if (args && args[k]) return String(args[k]).slice(0, 200);
   return "";
 }
+async function download(href, name) {
+  try {
+    const r = await fetch(href, {headers: H});
+    if (!r.ok) { add("tool err", "下載失敗：" + ((await r.json()).error || r.status)); return; }
+    const url = URL.createObjectURL(await r.blob()), a = document.createElement("a");
+    a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (err) { add("tool err", "下載失敗：" + err); }
+}
 async function refreshFiles() {
   const box = document.getElementById("files"); box.textContent = "";
   const r = await fetch("/files", {headers: H});
@@ -179,6 +188,7 @@ async function refreshFiles() {
     const a = document.createElement("a");
     a.href = "/download?name=" + encodeURIComponent(f.name) + "&t=" + encodeURIComponent(token);
     a.download = f.name;   // 下載失敗時留在這一頁，不會換成錯誤訊息
+    a.onclick = (ev) => { ev.preventDefault(); download(a.href, f.name); };   // 先取檔：失敗時才看得到原因（例如 Excel 開著）
     a.textContent = f.name + " ";
     const s = document.createElement("span"); s.textContent = (f.size / 1024).toFixed(1) + " KB";
     a.appendChild(s); box.appendChild(a);

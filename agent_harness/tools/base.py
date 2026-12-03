@@ -138,8 +138,16 @@ class Tool:
         return resolve_path(workdir, str(args.get(self.path_arg) or "."))
 
 
+def expand_home(path: str) -> Path:
+    """只把 ~ 與 ~/、~\\ 開頭換成家目錄。~$報表.xlsx（Office 開檔時的鎖定檔）、~草稿.docx 是一般檔名：
+    Path.expanduser 會把它們當成「~使用者名稱」，找不到就丟 RuntimeError，找得到就換成別人的家目錄。"""
+    if path == "~" or path.startswith(("~/", "~\\")):
+        return Path(path).expanduser()
+    return Path(path)
+
+
 def resolve_path(workdir: Path, path: str) -> Path:
-    p = Path(path).expanduser()
+    p = expand_home(path)
     return (p if p.is_absolute() else workdir / p).resolve()
 
 

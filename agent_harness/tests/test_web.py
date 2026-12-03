@@ -101,7 +101,7 @@ async def test_bad_requests(running):
 @pytest.mark.parametrize("name", ["", ".", "..", "../x.txt", "a/b.txt", "a\\b.txt", "C:x", "x.txt.", "a\x01b",
                                   "NUL", "nul.txt", "COM1", "aux", "LPT1.log", ".env", "x" * 300, "CONIN$", "conout$.txt"])
 def test_only_plain_file_names_are_accepted(name):
-    with pytest.raises(Exception, match="not a plain file name"):
+    with pytest.raises(Exception, match="不能當作檔名"):
         plain_file_name(name)
 
 
@@ -368,3 +368,14 @@ def test_the_page_never_parses_model_text_as_html():
     for api in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "DOMParser", "createContextualFragment"):
         assert api not in PAGE, api
     assert "md(el.raw)" in PAGE and 'class="msg' in PAGE
+
+
+
+@pytest.mark.asyncio
+async def test_an_office_lock_file_does_not_break_the_file_list(running):
+    """Excel 開著 total.xlsx 時資料夾裡有 ~$total.xlsx；以前 /files 因此回 500，頁面顯示「無法列出檔案」。"""
+    app, client = await running()
+    (app.workdir / "total.xlsx").write_bytes(b"x")
+    (app.workdir / "~$total.xlsx").write_bytes(b"lock")
+    r = await client.get("/files")
+    assert r.status_code == 200 and {f["name"] for f in r.json()} >= {"total.xlsx", "~$total.xlsx"}

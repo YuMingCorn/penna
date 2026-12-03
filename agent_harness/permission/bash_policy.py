@@ -7,6 +7,8 @@ import re
 import shlex
 from pathlib import Path
 
+from ..tools.base import expand_home
+
 DENY_PATTERNS = [
     r"\bsudo\b", r"\brm\s+-[a-z]*r[a-z]*f?\s+/(\s|$)", r"\brm\s+-[a-z]*f[a-z]*r\s+/(\s|$)",
     r"\bmkfs(\.\w+)?\b", r"\bdd\s+if=", r">\s*/dev/sd", r"\bshutdown\b", r"\breboot\b",
@@ -134,7 +136,7 @@ def bash_outside_paths(cmd: str, workdir: Path) -> list[str]:
                 continue
             if not _looks_like_path(w) and head not in ("cd", "pushd", "set-location", "sl", "chdir"):
                 continue
-            target = (base / Path(w).expanduser()).resolve()
+            target = (base / expand_home(w)).resolve()
             if not target.is_relative_to(workdir):
                 outside.append(w)
             elif head in ("cd", "pushd", "set-location", "sl", "chdir"):

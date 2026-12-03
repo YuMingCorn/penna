@@ -263,7 +263,12 @@ def write_zip(path: Path, entries: list[tuple[str | zipfile.ZipInfo, str | bytes
             for name, data in entries:
                 zf.writestr(name, data)
         os.chmod(tmp, mode)   # 暫存檔是 0600；寫完才改成一般新檔的權限，同事才讀得到共用資料夾裡的檔案
-        os.replace(tmp, path)
+        try:
+            os.replace(tmp, path)
+        except PermissionError:   # Excel、Word 開著檔案時會鎖住它：原始的 WinError 5 只有兩個長路徑，模型猜不到原因
+            raise PermissionError(13, "the file is open in another program (Excel and Word lock the files they have "
+                                      "open); ask the user to close it and try again, or write a new file",
+                                  path.name) from None
     finally:
         if os.path.exists(tmp):
             try:
