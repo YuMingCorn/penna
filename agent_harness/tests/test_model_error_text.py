@@ -44,3 +44,8 @@ async def test_the_loop_reports_the_explanation(tmp_path):
     errors = [e for e in events if isinstance(e, ev.Error)]
     assert errors and "連不到模型伺服器（http://10.0.0.1:8080/v1）" in errors[0].message
     assert "giga admin check" in errors[0].message
+
+
+def test_a_password_in_the_address_is_masked():
+    text = explain_model_error(httpx.ConnectError("cannot reach https://svc:S3cret@10.0.0.1/v1"), "https://svc:S3cret@10.0.0.1/v1")
+    assert "S3cret" not in text and "https://svc:***@10.0.0.1/v1" in text

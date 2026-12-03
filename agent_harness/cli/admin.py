@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import os
-import re
 import tempfile
 from pathlib import Path
 
@@ -14,20 +13,20 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
+from ..context.config import mask_url_password
 from ..context.settings import load_settings, managed_settings_path
 from ..runtime.audit import AuditLog
 from ..tools.spreadsheet import sibling_temp
 
 USAGE = "用法：giga admin check [管理員設定檔路徑]（不給路徑時檢查 IT 固定的位置）"
 _SECRET_ENDINGS = ("key", "token", "secret", "password")   # api_key 要遮；context_tokens、max_tokens 不用
-_URL_PASSWORD = re.compile(r"(://[^/:@\s]*:)[^/\s]*@")   # https://user:pa@ss@host：比對到最後一個 @，密碼裡的 @ 也遮
 
 
 def _shown(key: str, value) -> Text:
     """設定值原樣顯示（Text 不解讀 [red] 這類標記，規則裡的 [a-z] 才不會被吃掉），密碼與金鑰遮起來。"""
     if key.lower().endswith(_SECRET_ENDINGS) and value:
         return Text("***（已設定）")
-    return Text(_URL_PASSWORD.sub(r"\1***@", str(value)))
+    return Text(mask_url_password(str(value)))
 
 
 def _can_write_file(path: Path) -> bool:

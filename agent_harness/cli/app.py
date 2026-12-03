@@ -419,16 +419,19 @@ async def amain(argv=None) -> int:
     if not ensure_workspace_trust(target_workdir, console, explicit_trust=bool(args.trust),
                                   interactive=False if args.prompt else None):
         return 1
-    if args.shortcut:   # 信任閘門已經問過：選「信任並記住」，之後從捷徑開啟就不會再問
+    if args.shortcut:   # 信任閘門已經問過（或用了 --trust）：建立捷徑就是決定之後常用這個資料夾，所以記住信任
         if not args.web:
             raise SystemExit("--shortcut 要和 giga web 一起用：giga web --shortcut")
+        from ..permission.trust import TrustStore
         from .shortcut import ShortcutError, create_shortcut
         try:
             path = create_shortcut(target_workdir)
         except ShortcutError as e:
             console.print(Text(str(e), style="red"))
             return 1
+        TrustStore.for_workdir(target_workdir).trust(target_workdir)
         console.print(f"已在桌面建立捷徑：{path}")
+        console.print("已記住信任這個資料夾，從捷徑開啟時不會再詢問。")
         console.print("點兩下就會開啟瀏覽器，處理這個資料夾裡的檔案。關掉黑色視窗就會結束 giga。")
         return 0
     try:

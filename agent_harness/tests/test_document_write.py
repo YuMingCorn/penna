@@ -155,3 +155,12 @@ def test_a_read_only_file_is_named_and_nothing_is_left_behind(tmp_path):
         assert [p.name for p in tmp_path.iterdir()] == ["memo.docx"]
     finally:
         os.chmod(tmp_path / "memo.docx", stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_a_column_lines_up_its_decimals_without_rounding(tmp_path):
+    rows = [["客戶", "金額", "筆數"], ["C009", 23855.24, 31], ["合計", 118011.9, 62], ["其他", 1200, 0.0375]]
+    write(tmp_path, blocks=[{"type": "table", "rows": rows}])
+    with zipfile.ZipFile(tmp_path / "memo.docx") as zf:
+        doc = zf.read("word/document.xml").decode()
+    for shown in (">23,855.24<", ">118,011.90<", ">1,200.00<", ">31.0000<", ">62.0000<", ">0.0375<"):
+        assert shown in doc, shown

@@ -8,11 +8,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
+_URL_PASSWORD = re.compile(r"(://[^/:@\s]*:)[^/\s]*@")   # https://user:pa@ss@host：比對到最後一個 @，密碼裡的 @ 也遮
+
+
+def mask_url_password(text: str) -> str:
+    """把網址裡的密碼換成 ***（https://user:***@host），給畫面、錯誤訊息與稽核顯示用。"""
+    return _URL_PASSWORD.sub(r"\1***@", text)
 DEFAULT_CONTEXT_TOKENS = 256_000
 FALLBACK_MODEL = "qwen3.8-flash-next"
 DEFAULT_LANGUAGE = "繁體中文"

@@ -19,7 +19,7 @@ from typing import AsyncIterator, Protocol
 
 import httpx
 
-from ..context.config import FALLBACK_MODEL
+from ..context.config import FALLBACK_MODEL, mask_url_password
 from ..runtime.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta,
                               ToolCallStart, Usage)
 from ..model.repetition import Channel, RepetitionAlert, RepetitionConfig, RepetitionDetector
@@ -44,7 +44,7 @@ class ModelEndpointError(ModelHTTPError):
 
 def explain_model_error(e: Exception, base_url: str = "") -> str:
     """模型呼叫失敗時給使用者的說明：先說發生什麼、該怎麼做（會計與行政人員看得懂），技術細節放在最後給 IT。"""
-    where = f"（{base_url}）" if base_url else ""
+    where = f"（{mask_url_password(base_url)}）" if base_url else ""
     status = getattr(e, "status_code", None)
     if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
         why = (f"連不到模型伺服器{where}。請確認這台電腦有連上公司網路；"
@@ -61,7 +61,7 @@ def explain_model_error(e: Exception, base_url: str = "") -> str:
         why = f"模型伺服器發生錯誤（{status}）。請稍後再試；一直這樣的話，請通知 IT。"
     else:
         why = "模型呼叫失敗。"
-    return f"{why}\n技術細節：{type(e).__name__}: {e}"
+    return f"{why}\n技術細節：{type(e).__name__}: {mask_url_password(str(e))}"
 
 
 _TIMEOUT = httpx.Timeout(600.0, connect=10.0)

@@ -55,22 +55,36 @@ def _para(text: str, style: str | None = None, extra: str = "", bold: bool = Fal
     return f"<w:p>{f'<w:pPr>{props}</w:pPr>' if props else ''}{_runs(text, bold)}</w:p>"
 
 
-def _cell_text(value) -> tuple[str, bool]:
-    """表格儲存格的文字，以及要不要靠右（數字靠右，和 Excel 一樣）。"""
+def _plain(value: float) -> bool:
+    """用一般小數顯示（不是科學記號）的數字：太大或太小時用科學記號（和 Excel 一樣），不展開成幾百位。"""
+    return value == 0 or 1e-6 <= abs(value) < 1e15
+
+
+def _decimals(value) -> int:
+    """這個儲存格顯示的小數位數；不是一般小數時為 0。"""
+    if isinstance(value, bool) or not isinstance(value, float) or not math.isfinite(value) or not _plain(value) \
+            or value == 0:
+        return 0
+    return len(f"{Decimal(repr(value)):f}".partition(".")[2])
+
+
+def _cell_text(value, decimals: int = 0) -> tuple[str, bool]:
+    """表格儲存格的文字，以及要不要靠右（數字靠右，和 Excel 一樣）。
+    decimals：這一欄最多的小數位數。只補零對齊（23,855.24 旁邊的 118,011.9 顯示成 118,011.90），從不四捨五入。"""
     if value is None:
         return "", False
     if isinstance(value, bool):
         return ("是" if value else "否"), False
-    if isinstance(value, int):
-        return f"{value:,}", True
-    if isinstance(value, float):   # 照給的位數顯示，不偷偷四捨五入（0.0375 不會變成 0.04）
-        if not math.isfinite(value):
-            raise DocumentWriteError(f"a table cell holds {value!r}; give a number or text")
-        if value == 0:
-            return "0", True
-        if not 1e-6 <= abs(value) < 1e15:   # 太大或太小時用科學記號（和 Excel 一樣），不展開成幾百位
-            return repr(value), True
-        return f"{Decimal(repr(value)):,f}", True
+    if isinstance(value, float) and not math.isfinite(value):
+        raise DocumentWriteError(f"a table cell holds {value!r}; give a number or text")
+    if isinstance(value, float) and not _plain(value):
+        return repr(value), True
+    if isinstance(value, (int, float)):
+        text = f"{value:,}" if isinstance(value, int) else ("0" if value == 0 else f"{Decimal(repr(value)):,f}")
+        shown = len(text.partition(".")[2])
+        if shown < decimals:
+            text = (text if "." in text else text + ".") + "0" * (decimals - shown)
+        return text, True
     return str(value), False
 
 
@@ -87,11 +101,13 @@ def _table(rows: list, header: bool, where: str) -> str:
     out = [f'<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="{width * cols}" w:type="dxa"/>'
            f'<w:tblLook w:val="04A0" w:firstRow="1" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" '
            f'w:noHBand="0" w:noVBand="1"/></w:tblPr><w:tblGrid>{grid}</w:tblGrid>']
+    body = rows[1:] if header else rows
+    places = [max((_decimals(r[c]) for r in body if c < len(r)), default=0) for c in range(cols)]
     for i, row in enumerate(rows):
         is_head = header and i == 0
         out.append("<w:tr>" + ("<w:trPr><w:tblHeader/></w:trPr>" if is_head else ""))
-        for value in list(row) + [None] * (cols - len(row)):
-            text, right = _cell_text(value)
+        for c, value in enumerate(list(row) + [None] * (cols - len(row))):
+            text, right = _cell_text(value, 0 if is_head else places[c])
             align = '<w:jc w:val="right"/>' if right and not is_head else ""
             out.append(f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/></w:tcPr>'
                        f"{_para(text, extra=align, bold=is_head)}</w:tc>")
