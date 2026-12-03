@@ -3,6 +3,9 @@
 Snapshots the working tree using an isolated temporary `GIT_INDEX_FILE`
 (`git add -A` + `git write-tree`) so the user's real git index, staged changes,
 branches, and commit history (`HEAD`) are never modified.
+
+The harness's own records (`.agent/sessions/`, `.agent/traces/`) are excluded from both the
+snapshot and the restore: a rewind must never delete the transcript or trace of the run it rewinds.
 """
 
 from __future__ import annotations
@@ -13,6 +16,9 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+
+# 不進快照、也不會被 rewind 刪掉的執行紀錄（任何深度的 .agent，工作目錄可能是 repo 的子資料夾）
+RECORD_EXCLUDES = (":(exclude,glob)**/.agent/sessions/**", ":(exclude,glob)**/.agent/traces/**")
 
 
 @dataclass(frozen=True)
@@ -93,7 +99,7 @@ class CheckpointManager:
                         pass
 
             env = {**os.environ, "GIT_INDEX_FILE": str(temp_index)}
-            add_res = self._git("add", "-A", cwd=toplevel, env=env)
+            add_res = self._git("add", "-A", "--", ".", *RECORD_EXCLUDES, cwd=toplevel, env=env)
             if add_res is None or add_res.returncode != 0:
                 return None
 
@@ -137,7 +143,7 @@ class CheckpointManager:
             # Populate temp index with current working tree so read-tree --reset -u
             # accurately updates modified files, recreates deleted files, and removes
             # files created after the checkpoint.
-            add_res = self._git("add", "-A", cwd=toplevel, env=env)
+            add_res = self._git("add", "-A", "--", ".", *RECORD_EXCLUDES, cwd=toplevel, env=env)
             if add_res is None or add_res.returncode != 0:
                 return None
 

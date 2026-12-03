@@ -27,6 +27,37 @@ DEFAULT_CONTEXT_TOKENS = 256_000
 FALLBACK_MODEL = "qwen3.8-flash-next"
 DEFAULT_LANGUAGE = "繁體中文"
 PROFILE_NAMES = ("coding", "office")
+MODEL_PROFILES = ("auto", "local", "frontier")
+_LOCAL_KEYS = {"", "local", "none", "empty", "sk-no-key-required"}   # 本機伺服器常見的佔位金鑰
+
+
+# 前沿模型家族（取 "openai/gpt-4o" 這類名稱的最後一段比對）；gpt-oss 是開源權重，不算
+_FRONTIER_MODEL = re.compile(r"^(?!gpt-oss)(gpt-|chatgpt|o\d+(-|$)|claude|gemini|grok)", re.IGNORECASE)
+
+
+def resolve_model_profile(requested: str, base_url: str, api_key: str, model: str = "") -> str:
+    """模型類型：local（開源／小模型，開啟重複偵測與任務提醒）或 frontier（雲端前沿模型，預設關閉）。
+    requested 是 local 或 frontier 就照用。auto（或不認得的值）時，三個條件都成立才是 frontier：
+    金鑰不是佔位字、端點是公開網路上的主機、模型名稱屬於已知的前沿家族（gpt-、o 系列、claude、gemini、grok）。
+    其餘一律 local，包括雲端上的開源模型（例如 Qwen）與還不知道名稱的模型：判斷不準時偏向 local，維持原本的行為。
+    可以用 AGENT_MODEL_PROFILE 指定。"""
+    req = (requested or "").strip().lower()
+    if req in ("local", "frontier"):
+        return req
+    if (api_key or "").strip().lower() in _LOCAL_KEYS:
+        return "local"
+    if not _FRONTIER_MODEL.match((model or "").strip().rsplit("/", 1)[-1]):
+        return "local"
+    import ipaddress
+    from urllib.parse import urlsplit
+    host = (urlsplit(base_url or "").hostname or "").lower().rstrip(".")   # 完整網域名稱結尾的點不算
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        local_name = not host or host == "localhost" or "." not in host or host.endswith((".local", ".lan", ".internal"))
+        return "local" if local_name else "frontier"
+    shared = ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10")   # CGNAT／Tailscale 的內網位址
+    return "local" if ip.is_private or ip.is_loopback or ip.is_link_local or shared else "frontier"
 
 
 def normalize_base_url(url: str) -> str:
@@ -70,19 +101,47 @@ def init_user_env() -> tuple[Path, bool]:
     return path, True
 
 
+_DOTENV_NAMES: set[str] = set()   # load_env() 自己加進 os.environ 的變數名稱（載入前不存在的）
+# TOKENS（複數，例如 AGENT_CONTEXT_TOKENS）是數量設定，不是金鑰
+_SECRET_NAME = re.compile(r"KEY|TOKEN(?!S)|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
+
+
 def load_env() -> list[str]:
     """載入 .env，回傳實際載入的檔案路徑。
-    優先順序：真實環境變數 > 目前目錄往上找到的 .env > ~/.giga/.env > 套件目錄的 .env。"""
+    優先順序：真實環境變數 > 目前目錄往上找到的 .env > ~/.giga/.env > 套件目錄的 .env。
+    載入前不存在、由 .env 新加進來的變數名稱會記下來，child_env() 靠它不讓子程序拿到 .env 裡的金鑰。"""
     try:
         from dotenv import find_dotenv, load_dotenv
     except ImportError:
         return []
+    before = set(os.environ)
     loaded = []
     for path in (find_dotenv(usecwd=True), str(user_env_path()), str(Path(__file__).resolve().parents[1] / ".env")):
         if path and Path(path).is_file() and path not in loaded:
             load_dotenv(path, override=False)
             loaded.append(path)
+    _DOTENV_NAMES.update(set(os.environ) - before)
     return loaded
+
+
+_CREDENTIALS: set[str] = set()   # harness 實際拿來連線的金鑰值（模型端點的 api_key）
+_MIN_CREDENTIAL_CHARS = 8          # 太短的值（例如 "local"、"none"）不算金鑰，避免誤刪同值的一般變數
+
+
+def register_credential(value: str | None) -> None:
+    """記下 harness 正在用的金鑰值：不論它從 .env 還是真實環境來，child_env() 都不交給子程序。"""
+    value = (value or "").strip()
+    if len(value) >= _MIN_CREDENTIAL_CHARS:
+        _CREDENTIALS.add(value)
+
+
+def child_env() -> dict[str, str]:
+    """給子程序（Bash、hook、MCP 伺服器）的環境變數：os.environ 的副本，去掉兩種變數：
+    .env 帶進來、名稱像金鑰的（名稱含 KEY、TOKEN、SECRET、PASSWORD、PASSWD、CREDENTIAL），
+    以及值等於 harness 正在用的金鑰的（register_credential；例如評測腳本從真實環境傳入的 OPENAI_API_KEY）。
+    其餘真實環境變數、PATH 與非金鑰的 .env 變數都保留。"""
+    return {k: v for k, v in os.environ.items()
+            if not (k in _DOTENV_NAMES and _SECRET_NAME.search(k)) and v.strip() not in _CREDENTIALS}
 
 
 def env_str(name: str, default: str = "") -> str:
@@ -137,6 +196,7 @@ class Config:
     worktrees: bool = True
     language: str = DEFAULT_LANGUAGE
     profile: str = "coding"
+    model_profile: str = "local"   # resolve_model_profile 的結果：local 或 frontier
     classifier_model: str = ""
     classifier_timeout: float = 60.0
     classifier_fail_limit: int = 2
@@ -157,10 +217,12 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
-        return cls(
+        base_url = normalize_base_url(env_str("OPENAI_BASE_URL", DEFAULT_BASE_URL))
+        api_key = env_str("OPENAI_API_KEY", "local")
+        cfg = cls(
             **_sampling_from_env(),
-            base_url=normalize_base_url(env_str("OPENAI_BASE_URL", DEFAULT_BASE_URL)),
-            api_key=env_str("OPENAI_API_KEY", "local"),
+            base_url=base_url,
+            api_key=api_key,
             model=env_str("AGENT_MODEL"),
             temperature=env_float("AGENT_TEMPERATURE", 0.0),
             mode=env_str("AGENT_MODE", "default"),
@@ -197,6 +259,29 @@ class Config:
             profile=env_str("AGENT_PROFILE", "coding").lower() if env_str("AGENT_PROFILE").lower() in PROFILE_NAMES
             else "coding",
         )
+        apply_model_profile(cfg, env_str("AGENT_MODEL_PROFILE", "auto"), env_explicit_profile_fields())
+        return cfg
+
+
+# 只為本機小模型開的護欄：(local 預設, frontier 預設)。JSON 參數修復不在這裡：它對合法 JSON 不做任何事，一律開著。
+PROFILE_DEFAULTS: dict[str, tuple[Any, Any]] = {
+    "repetition_guard": (True, False),     # 前沿模型寫大檔案時，重複的行會被誤判成迴圈
+    "task_reminder_turns": (3, 0),         # 前沿模型不需要每幾輪提醒一次任務清單
+}
+_PROFILE_ENV = {"repetition_guard": "AGENT_REPETITION_GUARD", "task_reminder_turns": "AGENT_TASK_REMINDER_TURNS"}
+
+
+def env_explicit_profile_fields() -> set[str]:
+    return {f for f, name in _PROFILE_ENV.items() if env_str(name)}
+
+
+def apply_model_profile(cfg: "Config", requested: str, explicit: set[str]) -> None:
+    """依目前的端點與金鑰決定 model_profile，並把沒有明確設定（explicit 以外）的護欄欄位設成該類型的預設值。
+    端點可能在 from_env 之後被設定檔或命令列改掉，所以 app 套完所有覆寫後會再呼叫一次。"""
+    cfg.model_profile = resolve_model_profile(requested, cfg.base_url, cfg.api_key, cfg.model)
+    for field, (local, frontier) in PROFILE_DEFAULTS.items():
+        if field not in explicit:
+            setattr(cfg, field, local if cfg.model_profile == "local" else frontier)
 
 
 def compaction_for(cfg: Config, context_tokens: int | None = None):

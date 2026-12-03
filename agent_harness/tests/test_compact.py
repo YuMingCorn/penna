@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from agent_harness.runtime import events as ev
-from agent_harness.context.compact import (CLEARED, CompactionConfig, clear_old_tool_outputs, estimate_tokens,
+from agent_harness.context.compact import (CLEARED, CompactionConfig, clear_old_tool_outputs, estimate_tokens, is_cleared,
                                    is_context_overflow)
 from agent_harness.runtime.loop import AgentContext, PermissionResult, compact_now, query
 from agent_harness.permission.engine import PermissionEngine
@@ -39,7 +39,7 @@ def test_estimate_counts_cjk_heavier():
 def test_clear_keeps_recent_tool_outputs():
     msgs = [{"role": "tool", "tool_call_id": str(i), "content": "x" * 500} for i in range(5)]
     msgs.append({"role": "tool", "tool_call_id": "short", "content": "ok"})
-    assert clear_old_tool_outputs(msgs, keep=2) == 4
+    assert len(clear_old_tool_outputs(msgs, keep=2)) == 4
     assert [m["content"] == CLEARED for m in msgs] == [True, True, True, True, False, False]
 
 
@@ -72,7 +72,7 @@ async def test_clear_layer_replaces_old_tool_outputs(tmp_path):
     done = of(events, ev.CompactionDone)[0]
     assert done.tokens_after < done.tokens_before
     last_req_tools = [m["content"] for m in model.requests[-1] if m["role"] == "tool"]
-    assert last_req_tools[0] == CLEARED and "yyy" in last_req_tools[1]
+    assert is_cleared(last_req_tools[0]) and "yyy" in last_req_tools[1]
     assert events[-1].stop_reason == "end_turn"
 
 
@@ -96,13 +96,14 @@ async def test_summary_layer_and_resume_from_compact_record(tmp_path):
     summary_req = model.requests[1]
     assert model.tools[1] == [] and "保留檔名" in summary_req[-1]["content"]
     final_req = model.requests[2]
-    assert [m["role"] for m in final_req] == ["system", "user"]
+    # 只有一則 user 訊息時，尾段改從工具呼叫的輪次切：最近一輪（Read 與它的結果）保留下來（P0-3）
+    assert [m["role"] for m in final_req] == ["system", "user", "assistant", "tool"]
     assert "<conversation-summary>" in final_req[1]["content"] and "讀 big.txt" in final_req[1]["content"]
     assert events[-1].final_text == "繼續完成"
     # 載入存檔時從 compact 紀錄重新開始
     resumed = Session.load(tmp_path, s.id)
     assert resumed.messages[0]["content"].startswith("<conversation-summary>")
-    assert [m["role"] for m in resumed.messages] == ["user", "assistant"]
+    assert [m["role"] for m in resumed.messages] == ["user", "assistant", "tool", "assistant"]
 
 
 @pytest.mark.asyncio

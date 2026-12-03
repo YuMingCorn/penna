@@ -1,7 +1,8 @@
 """終端機介面：giga（或 python -m agent_harness）
 
 互動模式下的指令見 /help（實作在 commands.py）。
--p "提示" 為單次執行（需要確認的工具一律拒絕，可搭配 --mode acceptEdits / dontAsk / bypassPermissions）。
+-p "提示" 為單次執行（需要確認的工具一律拒絕，可搭配 --mode acceptEdits / dontAsk / bypassPermissions；
+模型用 AskUser 問人時立刻得到「沒有使用者可以回答」，不會等待）。
 """
 
 from __future__ import annotations
@@ -21,15 +22,17 @@ from .. import __version__
 from . import parse_args
 from ..runtime import events as ev
 from ..cli.banner import print_welcome
-from ..cli.commands import (COMMANDS, App, context_estimate, dispatch, refresh_project, repetition_config,
+from ..cli.commands import (COMMANDS, App, dispatch, refresh_project, repetition_config,
                             skill_command_prompt)
+from ..cli.views import context_estimate
 from ..context.project import ProjectContext
 from ..cli.input_layer import Choice, InputRouter, make_history
 from ..task.store import TaskStore
 from ..task.team import Team
 from ..task.worktree import WorktreeManager
 from ..tools.browser import BrowserSession, PlaywrightBackend
-from ..context.config import (PROFILE_NAMES, Config, apply_config_overrides, compaction_for, init_user_env, load_env,
+from ..context.config import (PROFILE_DEFAULTS, PROFILE_NAMES, Config, apply_config_overrides, apply_model_profile,
+                              compaction_for, env_explicit_profile_fields, init_user_env, load_env,
                               normalize_base_url)
 from ..context.state import STATE, reset_state
 from ..runtime.loop import AgentContext, PermissionResult, query, session_end, session_start
@@ -93,6 +96,9 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     pinned_mode = pinned.pop("permission_mode", None)
     for err in apply_config_overrides(cfg, pinned):
         console.print(Text(f"管理員設定檔讀取失敗：{err}", style="red"))
+    # 端點與金鑰到這裡才定案：重新判斷模型類型；環境變數、設定檔、管理員設定明確給的護欄欄位不動
+    explicit = env_explicit_profile_fields() | (set(PROFILE_DEFAULTS) & (set(settings.config) | set(pinned)))
+    apply_model_profile(cfg, os.environ.get("AGENT_MODEL_PROFILE", ""), explicit)
 
     # 與其他設定鍵同一套優先序：--mode > settings 的 defaultMode > AGENT_MODE；管理員設定檔最高
     mode = normalize_mode(pinned_mode or args.mode or settings.default_mode or cfg.mode)
@@ -148,11 +154,12 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     if cfg.browser:
         ctx.use_browser(BrowserSession(PlaywrightBackend(headless=cfg.browser_headless)))
     ctx.hooks.load_settings(settings.hooks)
-    from ..runtime.checks import EDIT_TOOLS_MATCHER, edit_check_hook, parse_checks
+    from ..runtime.checks import EDIT_TOOLS_MATCHER, edit_check_hook, edit_check_timeout, parse_checks
 
     checks, check_errors = parse_checks(settings.post_edit_checks)
     if checks:
-        ctx.hooks.add("PostToolUse", edit_check_hook(checks, cfg.workdir), matcher=EDIT_TOOLS_MATCHER)
+        ctx.hooks.add("PostToolUse", edit_check_hook(checks, cfg.workdir), matcher=EDIT_TOOLS_MATCHER,
+                      timeout=edit_check_timeout(checks))
     for err in [*ctx.hooks.errors, *check_errors]:
         console.print(Text(f"hook 設定錯誤：{err}", style="red"))
     if args.resume:
@@ -295,8 +302,10 @@ def setup_windows_console() -> None:
             pass
 
 
-def make_permission_prompt(console: Console, renderer: Renderer, router: InputRouter):
-    lock = asyncio.Lock()  # 多個 agent 同時詢問時依序問
+def make_permission_prompt(console: Console, renderer: Renderer, router: InputRouter,
+                           lock: asyncio.Lock | None = None):
+    # 多個 agent 同時詢問時依序問；和 make_user_asker 共用同一把鎖，確認與提問不會交錯
+    lock = asyncio.Lock() if lock is None else lock
 
     async def can_use_tool(req: ev.PermissionRequest) -> PermissionResult:
         async with lock:
@@ -330,6 +339,27 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
                     return PermissionResult(False, ans[2:].strip())
                 console.print("  請輸入 y、a 或 n" if can_always else "  請輸入 y 或 n")
     return can_use_tool
+
+
+def make_user_asker(console: Console, renderer: Renderer, router: InputRouter, lock: asyncio.Lock):
+    """AskUser 工具在終端機的回答者：印出問題，選項做成選單（也可以自己打字）；沒有選項就直接問。
+    輸入結束或 Ctrl-C（EOFError）、留空都算沒有回答，回傳 None。"""
+
+    async def ask_user(q: ev.UserQuestion) -> str | None:
+        async with lock:
+            renderer.end_stream()
+            who = "giga" if q.agent == "lead" else q.agent
+            console.print(Text(f"  {who} 想問你：{q.question}", style="cyan"), soft_wrap=True)
+            try:
+                if q.options:
+                    choices = [Choice(str(i), opt, value=opt) for i, opt in enumerate(q.options, 1)]
+                    ans = await router.ask_choice("  你的回答（選一個選項，或自己輸入答案）", choices, allow_free_text=True)
+                else:
+                    ans = await router.ask_text("  你的回答")
+            except EOFError:
+                return None
+        return ans.strip() or None
+    return ask_user
 
 
 async def run_once(prompt: str, ctx: AgentContext, session: Session, renderer: Renderer, can_use_tool) -> ev.Done | None:
@@ -479,7 +509,7 @@ async def amain(argv=None) -> int:
             if getattr(ctx, "mcp", None) is not None and ctx.mcp.configs:
                 await ctx.mcp.start_all(ctx.tools)
             try:
-                prompt = skill_command_prompt(args.prompt, ctx.project) or args.prompt
+                prompt = skill_command_prompt(args.prompt, ctx.project, session) or args.prompt
             except OSError as e:
                 console.print(Text(f"無法讀取 skill：{e}", style="red"))
                 return 1
@@ -514,7 +544,9 @@ async def amain(argv=None) -> int:
         router.start()
         router.on_interrupt = interrupter.interrupt
         router.on_cycle_mode = lambda: cycle_permission_mode(ctx)
-        can_use_tool = make_permission_prompt(console, renderer, router)
+        prompt_lock = asyncio.Lock()   # 確認與提問共用：同一時間只問一個
+        can_use_tool = make_permission_prompt(console, renderer, router, prompt_lock)
+        ctx.ask_user = make_user_asker(console, renderer, router, prompt_lock)   # 先於 Team：成員在建立時複製它
         if cfg.team:
             team = Team(ctx, session, can_use_tool, max_members=cfg.team_max_members, on_event=renderer.handle)
             ctx.use_team(team)

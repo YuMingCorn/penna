@@ -19,7 +19,7 @@ from typing import AsyncIterator, Protocol
 
 import httpx
 
-from ..context.config import FALLBACK_MODEL, mask_url_password
+from ..context.config import FALLBACK_MODEL, mask_url_password, register_credential
 from ..runtime.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta,
                               ToolCallStart, Usage)
 from ..model.repetition import Channel, RepetitionAlert, RepetitionConfig, RepetitionDetector
@@ -215,6 +215,7 @@ class OpenAIModel:
                  transport: httpx.AsyncBaseTransport | None = None) -> None:
         self.base_url = base_url
         self.api_key = api_key or "local"
+        register_credential(self.api_key)       # 子程序（Bash、hook、MCP）的環境變數不會帶這個值
         self.transport = transport
         self._http: httpx.AsyncClient | None = None
         self.name = model
@@ -255,6 +256,7 @@ class OpenAIModel:
             self.base_url = base_url
         if api_key is not None:
             self.api_key = api_key or "local"
+            register_credential(self.api_key)
         if base_url is not None or api_key is not None:
             self._http = None
         if model is not None:

@@ -12,7 +12,19 @@ if (-not $WheelPath) {
         $whl = Get-ChildItem -Path $PSScriptRoot -Filter "giga-*.whl" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     }
     if (-not $whl) {
-        Write-Error "Cannot find giga-*.whl. Build it first with: uv build --package giga --out-dir dist"
+        # A source package has no wheel: build one with uv first (keep this file ASCII; PowerShell 5.1 reads it as ANSI).
+        if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
+            Write-Error "Cannot find giga-*.whl and uv is not installed. Install uv (https://docs.astral.sh/uv/) and run this script again."
+        }
+        Write-Host "Building the giga wheel ..." -ForegroundColor Cyan
+        Push-Location $RepoRoot
+        try {
+            uv build --package giga --wheel --out-dir dist
+            if ($LASTEXITCODE -ne 0) { Write-Error "uv build failed (exit $LASTEXITCODE)" }
+        } finally {
+            Pop-Location
+        }
+        $whl = Get-ChildItem -Path (Join-Path $RepoRoot "dist") -Filter "giga-*.whl" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     }
     $WheelPath = $whl.FullName
 }

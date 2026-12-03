@@ -128,7 +128,11 @@ class WebApp:
     port: int = 0
     run: object = query
     running: asyncio.Task | None = None
-    pending: dict[str, asyncio.Future] = field(default_factory=dict)
+    pending: dict[str, asyncio.Future] = field(default_factory=dict)     # 等使用者按允許或拒絕的工具確認（tool_call_id）
+    questions: dict[str, asyncio.Future] = field(default_factory=dict)   # 等使用者回答的 AskUser 問題（tool_call_id）
+
+    def __post_init__(self) -> None:
+        self.ctx.ask_user = self._ask_user   # 子 agent 與團隊成員在建立時複製它，問題也會送到這一頁
 
     @property
     def url(self) -> str:
@@ -268,6 +272,17 @@ class WebApp:
         finally:
             self.pending.pop(req.tool_call_id, None)
 
+    async def _ask_user(self, q: ev.UserQuestion) -> str | None:
+        """AskUser 的問題已經以 user_question 事件送到頁面；等頁面用 /answer 送回文字。逾時算沒有回答。"""
+        future = asyncio.get_running_loop().create_future()
+        self.questions[q.tool_call_id] = future
+        try:
+            return await asyncio.wait_for(future, PERMISSION_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            self.questions.pop(q.tool_call_id, None)
+
     async def _ask(self, req, reader, writer) -> None:
         prompt = str(req.json().get("prompt", "")).strip()
         if not prompt:
@@ -306,10 +321,17 @@ class WebApp:
 
     async def _answer(self, req, reader, writer) -> None:
         data = req.json()
-        future = self.pending.get(str(data.get("id", "")))
+        key = str(data.get("id", ""))
+        question = self.questions.get(key)
+        future = question if question is not None else self.pending.get(key)
         if future is None or future.done():
             raise HttpError(404, "這個確認已經失效（問題已結束或已停止）")
-        if data.get("allow"):
+        if question is not None:   # 提問用 {id, answer} 回答；{id, allow} 這種確認的格式不能拿來回答它
+            answer = data.get("answer")
+            if not isinstance(answer, str) or not answer.strip():
+                raise HttpError(400, "這是 giga 的提問，請送出文字回答：{id, answer}")
+            future.set_result(answer.strip())
+        elif data.get("allow"):
             future.set_result(PermissionResult(True, remember=bool(data.get("always"))))
         else:
             future.set_result(PermissionResult(False, str(data.get("reason") or "使用者拒絕")))

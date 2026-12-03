@@ -7,7 +7,8 @@
 a) 片語迴圈：尾端出現長度 >= min_pattern_chars 的片段連續重複 max_repeats 次
    （片段含換行時視為多行區塊，改用 max(max_repeats, max_line_repeats) 次，才不會比規則 b 更早觸發）。
 b) 行迴圈：連續 max_line_repeats 行完全相同（去頭尾空白後長度 >= 8 且含英數字）。
-c) 失控長度：單一頻道累積超過 max_channel_chars 字元。
+c) 失控長度：thinking 或 text 頻道累積超過 max_channel_chars 字元。tool_args 不套用：
+   一次寫入大檔（Write 的 content）本來就長，長度不代表失控；工具參數裡的真正迴圈仍由規則 a、b 抓。
 
 只含空白或少數符號的片段（縮排、表格分隔線、`=====`）不算迴圈；最小重複單位短於 8 字元的
 （`None, None, …`、`0x00, 0x00, …` 這類字面值清單）也不算片語迴圈，只由規則 c 兜底。
@@ -107,7 +108,7 @@ class RepetitionDetector:
 
     def _check_runaway(self, channel: Channel, state: _ChannelState) -> RepetitionAlert | None:
         limit = self.config.max_channel_chars
-        if limit > 0 and state.total_chars > limit:
+        if channel != "tool_args" and limit > 0 and state.total_chars > limit:
             return RepetitionAlert(channel=channel, pattern=state.tail[-_RUNAWAY_SAMPLE_CHARS:],
                                    repeat_count=0,
                                    reason=f"runaway: {state.total_chars} chars > {limit}")

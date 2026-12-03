@@ -37,6 +37,7 @@ from rich.console import Console
 from rich.text import Text
 
 from .input_layer import Choice, make_completer
+from .panel import add_panel_bindings, split_lines
 from .render import ACCENT
 
 Fragments = list[tuple[str, str]]
@@ -204,6 +205,10 @@ class _OutputControl(UIControl):
         self.screen = screen
 
     def create_content(self, width: int, height: int) -> UIContent:
+        panel = self.screen.panel
+        if panel is not None:   # Settings 頁開著時佔用整個對話紀錄區
+            rows = split_lines(panel.render(width - 1, height))
+            return UIContent(get_line=lambda i: rows[i] if i < len(rows) else [], line_count=max(1, len(rows)))
         self.screen.resize(width, height)
         rows = self.screen.transcript.view()
         return UIContent(get_line=lambda i: rows[i] if i < len(rows) else [], line_count=max(1, len(rows)))
@@ -256,6 +261,8 @@ class FullScreen:
         self.guard_s = guard_s
         self.clock = clock
         self.question: _Question | None = None
+        self.panel: Any = None                       # 開著的 Settings 頁（cli/panel.py）；開著時取代對話紀錄區
+        self._panel_done: asyncio.Future | None = None
         self.notice = ""
         self.closed = False
         self._exit_requested = False
@@ -383,7 +390,8 @@ class FullScreen:
         kb = KeyBindings()
         picking = Condition(self._picking)
         asking = Condition(lambda: self.question is not None)
-        editing = ~picking & ~is_searching   # Ctrl-R 搜尋中的 Enter／Ctrl-C 交給 prompt_toolkit 內建的搜尋綁定
+        paneling = Condition(lambda: self.panel is not None)
+        editing = ~picking & ~paneling & ~is_searching   # Ctrl-R 搜尋中的 Enter／Ctrl-C 交給 prompt_toolkit 內建的搜尋綁定
 
         @kb.add("enter", filter=editing)
         def _enter(event):
@@ -470,6 +478,8 @@ class FullScreen:
             if ch.isdigit() and 1 <= int(ch) <= len(q.choices):
                 self._pick(int(ch) - 1)
 
+        # 最後加：同一個鍵後加的優先，Settings 頁開著時方向鍵、Enter、Esc、Ctrl-C 都歸它
+        add_panel_bindings(kb, lambda: self.panel, lambda event: self._close_panel(), filter=paneling)
         return kb
 
     def _settled(self) -> bool:
@@ -558,6 +568,28 @@ class FullScreen:
                 buf.set_document(draft, bypass_readonly=True)
                 self.app.invalidate()
 
+    # ---- Settings 頁 ----
+
+    async def open_panel(self, panel: Any) -> bool:
+        """在畫面上開啟 Settings 頁直到使用者關閉（和詢問共用鎖，兩者不會同時出現）。"""
+        async with self._ask_lock:
+            if self.closed:
+                return False
+            self._panel_done = asyncio.get_running_loop().create_future()
+            self.panel = panel
+            self.app.invalidate()
+            try:
+                await self._panel_done
+            finally:
+                self.panel = None
+                self._panel_done = None
+                self.app.invalidate()
+        return True
+
+    def _close_panel(self) -> None:
+        if self._panel_done is not None and not self._panel_done.done():
+            self._panel_done.set_result(None)
+
     # ---- 生命週期 ----
 
     async def run(self) -> None:
@@ -577,6 +609,7 @@ class FullScreen:
             sys.stdout, sys.stderr = saved
             self.closed = True
             self._fail_question()
+            self._close_panel()
             if self.on_submit is not None:
                 self.on_submit(None)
             self.replay()

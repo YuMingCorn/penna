@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<title>giga 架構：逐步組裝</title>
+<style>
+  body { font-family: "Microsoft JhengHei", system-ui, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; color: #1f2937; line-height: 1.7; }
+  h1 { font-size: 1.6rem; }
+  h2 { font-size: 1.2rem; margin-top: 2.5rem; border-top: 1px solid #e5e7eb; padding-top: 1.5rem; }
+  .mermaid { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 1rem; }
+  code { background: #f3f4f6; padding: 0 4px; border-radius: 4px; }
+  .note { color: #6b7280; font-size: 0.9rem; }
+</style>
+</head>
+<body>
+<h1>giga 架構：一張圖一張圖加上去</h1>
+<p class="note">每張圖都是上一張圖再加一個部分。圖用 Mermaid 繪製，需要網路載入 mermaid.js。實際執行一次任務的逐輪案例見 <a href="giga-case-study.html">giga-case-study.html</a>。</p>
+
+<h2>1. 最小的迴圈：沒有工具</h2>
+<p>使用者輸入一段 prompt。<code>query()</code> 把系統提示和對話紀錄送給模型，模型串流回文字。模型沒有呼叫工具，請求就結束。</p>
+<pre class="mermaid">
+flowchart LR
+  d1U["使用者 prompt"] --> d1Q["query() 迴圈　runtime/loop.py"]
+  d1Q -->|"system prompt + 對話紀錄"| d1M["模型端點　OpenAI 相容串流"]
+  d1M -->|"文字串流"| d1Q
+  d1Q -->|"Done(end_turn)"| d1A["最終回答"]
+</pre>
+
+<h2>2. 加上工具：迴圈開始轉</h2>
+<p>模型回應裡有 tool call 時，<code>StreamingToolExecutor</code> 執行它們。結果以 role=tool 寫回對話，<code>query()</code> 再送下一輪。模型不再呼叫工具時才結束。</p>
+<pre class="mermaid">
+flowchart LR
+  d2U["使用者 prompt"] --> d2Q["query() 迴圈"]
+  d2Q -->|"每一輪的請求"| d2M["模型端點"]
+  d2M -->|"文字 + tool calls"| d2Q
+  d2Q -->|"tool calls"| d2X["StreamingToolExecutor　runtime/executor.py"]
+  d2X -->|"執行"| d2T["工具　Bash / Read / Edit / MCP ..."]
+  d2T -->|"結果"| d2X
+  d2X -->|"role=tool 訊息"| d2Q
+  d2Q -->|"沒有 tool call 時 Done"| d2A["最終回答"]
+</pre>
+
+<h2>3. 加上權限與 hooks：每個呼叫先過判定</h2>
+<p>工具執行前，PreToolUse hook 先跑，再由 <code>PermissionEngine</code> 給 allow、ask 或 deny。deny 時，模型收到一筆錯誤結果。ask 時問使用者。auto 模式先問分類器模型。唯讀而且已放行的呼叫，可能在模型還在串流時就提早開始。</p>
+<pre class="mermaid">
+flowchart LR
+  d3Q["query() 迴圈"] <-->|"請求 / 串流"| d3M["模型端點"]
+  d3Q -->|"tool calls"| d3X["StreamingToolExecutor"]
+  d3X --> d3H["PreToolUse hook"]
+  d3H --> d3P["PermissionEngine　deny 規則 → 硬拒絕清單 → 工具自帶放行　→ plan 模式 → ask 規則 → allow 規則　→ 權限模式 → 工具預設"]
+  d3P -->|"deny：錯誤結果"| d3X
+  d3P -->|"ask"| d3UI["使用者確認　或 auto 分類器"]
+  d3P -->|"allow"| d3T["工具"]
+  d3UI -->|"允許"| d3T
+  d3T -->|"結果"| d3X
+  d3X -->|"role=tool 訊息"| d3Q
+</pre>
+
+<h2>4. 加上紀錄與壓縮</h2>
+<p>工具的完整輸出先寫進 trace 的 <code>outputs/</code>，模型才拿到截斷後的頭尾。非增量的事件寫進對話存檔，事件與每輪請求的雜湊寫進 trace。WebFetch 與 Browser 會在寫檔前自己先截斷，被拒絕的呼叫沒有輸出檔。對話太長時，壓縮把舊的工具輸出換成佔位字，佔位字寫著 outputs/ 裡的檔案路徑，模型可以用 Read 讀回。</p>
+<pre class="mermaid">
+flowchart LR
+  d4Q["query() 迴圈"] <-->|"請求 / 串流"| d4M["模型端點"]
+  d4Q -->|"tool calls"| d4X["Executor + 權限"]
+  d4X --> d4T["工具"]
+  d4T -->|"完整輸出"| d4O[("trace outputs/　完整原始輸出")]
+  d4O -->|"截斷成頭尾 + 路徑"| d4X
+  d4X -->|"role=tool 訊息"| d4Q
+  d4Q -->|"非增量事件"| d4S[(".agent/sessions/*.jsonl　對話存檔")]
+  d4Q -->|"事件 + 請求雜湊"| d4TR[(".agent/traces/run-id/　events.jsonl, prompts/, messages/")]
+  d4C["壓縮 _compact　舊輸出換成佔位字"] -->|"佔位字含 outputs/ 路徑"| d4Q
+  d4T -.->|"之後某一輪，模型用 Read 讀回"| d4O
+</pre>
+
+<script type="module">
+  import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+  mermaid.initialize({ startOnLoad: false, theme: "neutral", flowchart: { htmlLabels: false } });
+  const blocks = [...document.querySelectorAll("pre.mermaid")];
+  for (let i = 0; i < blocks.length; i++) {
+    const src = blocks[i].textContent;
+    const { svg } = await mermaid.render("giga-diagram-" + i, src);
+    const div = document.createElement("div");
+    div.className = "mermaid";
+    div.innerHTML = svg;
+    blocks[i].replaceWith(div);
+  }
+</script>
+</body>
+</html>

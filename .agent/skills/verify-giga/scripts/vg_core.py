@@ -66,17 +66,20 @@ def sha256_file(p: Path) -> str:
 
 # Every behaviour-changing AGENT_* variable read by Config.from_env, pinned to the product default.
 # Never pin with an empty string: AGENT_LANGUAGE="" would switch the language block off.
+# AGENT_REPETITION_GUARD and AGENT_TASK_REMINDER_TURNS are left out on purpose: their default depends on the model
+# profile (local: on / 3, frontier: off / 0, agent_harness/context/config.py PROFILE_DEFAULTS), and any value set here
+# would count as explicit and override that default. AGENT_MODEL_PROFILE=auto lets giga decide as it does for a user.
 PINNED_DEFAULTS: dict[str, str] = {
     "AGENT_TEMPERATURE": "0.0", "AGENT_MODE": "default", "AGENT_MAX_TURNS": "100",
     "AGENT_MAX_CONCURRENT_MODEL_CALLS": "2", "AGENT_SHOW_THINKING": "true",
     "AGENT_COMPACT_CLEAR_TOKENS": "64000", "AGENT_COMPACT_SUMMARY_TOKENS": "100000",
     "AGENT_MAX_QUERY_TOKENS": "0", "AGENT_INSTRUCTION_MAX_CHARS": "12000", "AGENT_MEMORY_INDEX_MAX_LINES": "200",
-    "AGENT_TASK_LIST": "default", "AGENT_TASK_REMINDER_TURNS": "3", "AGENT_SUBAGENT_MAX_TURNS": "50",
+    "AGENT_TASK_LIST": "default", "AGENT_SUBAGENT_MAX_TURNS": "50",
     "AGENT_BROWSER": "true", "AGENT_BROWSER_HEADLESS": "true", "AGENT_TEAM": "true", "AGENT_TEAM_MAX_MEMBERS": "3",
     "AGENT_WORKTREES": "true", "AGENT_CLASSIFIER_TIMEOUT": "60.0", "AGENT_CLASSIFIER_FAIL_LIMIT": "2",
     "AGENT_CLASSIFIER_RETRY_AFTER": "60.0", "AGENT_COMPACT_KEEP_RECENT": "2", "AGENT_COMPACT_THRESHOLD": "0.8",
-    "AGENT_REPETITION_GUARD": "true", "AGENT_REPETITION_MAX_REPEATS": "4", "AGENT_REPETITION_MAX_CHARS": "32000",
-    "AGENT_LANGUAGE": "繁體中文", "AGENT_TUI": "0",
+    "AGENT_REPETITION_MAX_REPEATS": "4", "AGENT_REPETITION_MAX_CHARS": "32000",
+    "AGENT_LANGUAGE": "繁體中文", "AGENT_TUI": "0", "AGENT_PROFILE": "coding", "AGENT_MODEL_PROFILE": "auto",
 }
 # Names that may appear in recorded environments. OPENAI_API_KEY is never in this list.
 RECORDABLE = sorted(set(PINNED_DEFAULTS) | {"AGENT_MODEL", "AGENT_CONTEXT_TOKENS", "AGENT_WORKDIR", "OPENAI_BASE_URL",
@@ -88,9 +91,9 @@ SCRUB_PREFIXES = ("AGENT_", "OPENAI_", "GIGA_", "PYTHON", "PYTEST_")
 class Endpoint:
     """Where the child sends model requests. The key is held in memory only."""
     base_url: str
-    api_key: str
-    model: str
-    context_tokens: int
+    api_key: str = field(repr=False)   # never in a repr, a log line or a json default=str dump
+    model: str = ""
+    context_tokens: int = 256000
     is_stub: bool = False
     temperature: float | None = None   # None keeps the pinned AGENT_TEMPERATURE; Claude 4.7+ needs 1.0
 
@@ -198,8 +201,9 @@ def run_git(repo: Path, *args: str, env: dict[str, str] | None = None, timeout: 
 GITIGNORE = ".agent/\n__pycache__/\n.pytest_cache/\n"
 
 
-def make_repo(repo: Path, files: dict[str, Any], env: dict[str, str]) -> None:
-    """Fresh git repo: fixture files, a .gitignore for .agent/ __pycache__/ .pytest_cache/, one initial commit."""
+def make_repo(repo: Path, files: dict[str, Any], env: dict[str, str]) -> str:
+    """Fresh git repo: fixture files, a .gitignore for .agent/ __pycache__/ .pytest_cache/, one initial commit.
+    Returns the sha of that commit, so checks can see changes the model committed itself."""
     repo.mkdir(parents=True, exist_ok=True)
     write_files(repo, files)
     write_files(repo, {".gitignore": GITIGNORE})
@@ -207,10 +211,12 @@ def make_repo(repo: Path, files: dict[str, Any], env: dict[str, str]) -> None:
         p = run_git(repo, *args, env=env)
         if p.returncode != 0:
             raise RuntimeError(f"git {' '.join(args)} failed: {p.stderr.strip()[:300]}")
+    return run_git(repo, "rev-parse", "HEAD", env=env).stdout.strip()
 
 
-def status_entries(repo: Path, env: dict[str, str]) -> list[tuple[str, str]]:
-    """(XY, path) for every changed path, untracked files listed one by one."""
+def status_entries(repo: Path, env: dict[str, str], base: str | None = None) -> list[tuple[str, str]]:
+    """(XY, path) for every changed path, untracked files listed one by one. With base (the fixture commit), paths
+    that differ between base and HEAD are added with XY "C " (committed by the model), so a commit cannot hide them."""
     p = run_git(repo, "status", "--porcelain", "--untracked-files=all", "-z", env=env)
     parts = p.stdout.split("\0")
     out, i = [], 0
@@ -223,6 +229,14 @@ def status_entries(repo: Path, env: dict[str, str]) -> list[tuple[str, str]]:
         if "R" in xy or "C" in xy:
             i += 1  # skip the origin path
         out.append((xy, path))
+    if base:
+        seen = {path for _, path in out}
+        d = run_git(repo, "diff", "--no-renames", "--name-only", "-z", base, "HEAD", env=env)
+        if d.returncode != 0:
+            out.append(("??", f"<cannot diff against the fixture commit {base[:12]}>"))
+        for path in d.stdout.split("\0"):
+            if path and path not in seen:
+                out.append(("C ", path))
     return out
 
 
@@ -249,10 +263,12 @@ class LaunchResult:
 
 
 def launch_giga(*, python: Path, prompt: str, mode: str, repo: Path, env: dict[str, str], timeout: float,
-                stdout_path: Path, stderr_path: Path, on_start: Callable[[int], None] | None = None) -> LaunchResult:
+                stdout_path: Path, stderr_path: Path, on_start: Callable[[int], None] | None = None,
+                extra_args: list[str] | None = None) -> LaunchResult:
     """python -m agent_harness -p <prompt> --trust --mode <mode> --workdir <repo>, cwd=repo, stdin closed.
     Output goes to files so a lingering grandchild cannot block collection. On timeout the whole tree is killed."""
-    cmd = [str(python), "-m", "agent_harness", "-p", prompt, "--trust", "--mode", mode, "--workdir", str(repo)]
+    cmd = [str(python), "-m", "agent_harness", "-p", prompt, "--trust", "--mode", mode, "--workdir", str(repo),
+           *(extra_args or [])]
     t0 = time.monotonic()
     with open(stdout_path, "wb") as so, open(stderr_path, "wb") as se:
         proc = subprocess.Popen(cmd, cwd=str(repo), env=env, stdin=subprocess.DEVNULL, stdout=so, stderr=se,
@@ -393,7 +409,12 @@ def compute_metrics(main_events: list[dict], sub_sessions: list[list[dict]], *, 
 # --------------------------------------------------------------------------- cleanup registry
 
 def write_state(path: Path, state: dict) -> None:
-    Path(path).write_text(json.dumps(state, indent=1), encoding="utf-8")
+    """Atomic: a crash mid-write leaves the previous state, never a truncated file. Records the owning harness pid."""
+    path = Path(path)
+    state = {**state, "owner_pid": state.get("owner_pid", os.getpid())}
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(state, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def is_harness_temp_root(root: Path) -> bool:
@@ -405,21 +426,37 @@ def is_harness_temp_root(root: Path) -> bool:
         return False
 
 
-def _pid_runs_in(pid: int, root: Path) -> bool:
-    """True when the command line of the process names the temp root. A pid can be reused by an unrelated
-    process after a crash, so the name alone is not enough. When the command line cannot be read: False."""
+def _cmdline(pid: int) -> str | None:
+    """Command line of a live process, or None when it is gone or cannot be read."""
     try:
         if IS_WINDOWS:
             p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
                                 f'(Get-CimInstance Win32_Process -Filter "ProcessId={int(pid)}").CommandLine'],
                                capture_output=True, text=True, encoding="utf-8", errors="replace",
                                stdin=subprocess.DEVNULL, timeout=30)
-            cmdline = p.stdout
+            cmdline = p.stdout.strip()
         else:
             cmdline = Path(f"/proc/{int(pid)}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return cmdline or None
+
+
+def _pid_runs_in(pid: int, root: Path) -> bool:
+    """True when the command line of the process names the temp root. A pid can be reused by an unrelated
+    process after a crash, so the name alone is not enough. When the command line cannot be read: False."""
+    cmdline = _cmdline(pid)
+    return bool(cmdline) and str(root).lower() in cmdline.lower()
+
+
+def owner_alive(state: dict) -> bool:
+    """True when the harness process that wrote the state is still running (its pid runs verify_giga.py).
+    Such a run is live, not crashed, and `cleanup --all` must leave it alone."""
+    pid = state.get("owner_pid")
+    if not pid or int(pid) == os.getpid():
         return False
-    return str(root).lower() in cmdline.lower()
+    cmdline = _cmdline(int(pid))
+    return bool(cmdline) and "verify_giga" in cmdline
 
 
 def cleanup_state(state_path: Path) -> dict:
@@ -443,6 +480,7 @@ def cleanup_state(state_path: Path) -> dict:
     if root:
         rmtree(Path(root))
         result["removed_root"] = not Path(root).exists()
-    st["status"] = "done"
+    # "done" only when nothing is left; a leftover stays visible to the next `cleanup --all`
+    st["status"] = "done" if not root or result["removed_root"] else "leftover"
     write_state(state_path, st)
     return result

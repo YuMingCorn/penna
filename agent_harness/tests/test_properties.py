@@ -189,7 +189,7 @@ def test_prop4_clear_old_tool_outputs_preserves_tail_and_shrinks(
     cleared = clear_old_tool_outputs(working, keep=keep)
 
     after_chars = sum(len(m.get("content") or "") for m in working)
-    assert cleared >= 0
+    assert all(isinstance(c, str) for c in cleared)
     assert after_chars <= before_chars
     for idx in protected_indices:
         assert working[idx] == original[idx]

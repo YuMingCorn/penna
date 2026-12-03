@@ -164,6 +164,8 @@ def agent_tool(max_turns: int = 50) -> Tool:
 
         runner = parent.background_tasks
         if background:
+            child.ask_user = None   # 背景子 agent 的事件沒有人看，和權限詢問一樣不能向使用者提問
+
             async def job() -> str:
                 try:
                     done = await _drive(child, sess, prompt, None, None)
@@ -186,7 +188,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
                 lines.append(rec.error)
                 return ToolOutput("\n".join(lines), True)
             lines.append("Its final report will be delivered to you at the start of a later turn "
-                         "when it finishes. Background subagents cannot ask the user for permission.")
+                         "when it finishes. Background subagents cannot ask the user for permission or questions.")
             return ToolOutput("\n".join(lines))
 
         tctx.send(ev.SubagentSpawned(name=name, description=desc))
@@ -215,4 +217,6 @@ def agent_tool(max_turns: int = 50) -> Tool:
              "background": {"type": "boolean",
                             "description": "Run in the background and return a task id immediately (default false)"}},
             ["description", "prompt"]),
-        run, kind="other", read_only=True, auto_allow=True)
+        run, kind="other", read_only=True, auto_allow=True, max_output=RESULT_LIMIT,
+        # 子 agent 不共用檢查點：它可能寫檔時（不是 plan 模式），父 agent 在啟動它之前先拍，/rewind 才救得回來
+        changes_files_fn=lambda args: args.get("permission_mode") != "plan")

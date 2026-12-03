@@ -11,8 +11,11 @@ import codecs
 import itertools
 from dataclasses import dataclass, field
 
-from .base import Tool, ToolContext, ToolOutput, obj, truncate
-from .shell import current_shell, decode, kill_tree, spawn
+from .base import Tool, ToolContext, ToolOutput, obj
+from .shell import ProcessTree, collect, current_shell, decode, spawn
+
+# 背景工作收尾時，等輸出讀取工作結束的上限；到了就取消，shutdown 才能在 1 秒內返回
+SHUTDOWN_WAIT_SECONDS = 0.4
 
 
 @dataclass
@@ -21,6 +24,7 @@ class Job:
     command: str
     agent: str
     proc: asyncio.subprocess.Process
+    tree: ProcessTree
     output: str = ""
     read_pos: int = 0
     done: bool = False
@@ -43,8 +47,8 @@ class JobManager:
     _ids: itertools.count = field(default_factory=lambda: itertools.count(1))
 
     async def start(self, command: str, cwd, agent: str) -> Job:
-        proc = await spawn(command, cwd)
-        job = Job(id=f"bg_{next(self._ids)}", command=command, agent=agent, proc=proc)
+        proc, tree = await spawn(command, cwd)
+        job = Job(id=f"bg_{next(self._ids)}", command=command, agent=agent, proc=proc, tree=tree)
         job.task = asyncio.create_task(self._pump(job))
         self.jobs[job.id] = job
         return job
@@ -52,10 +56,13 @@ class JobManager:
     async def _pump(self, job: Job) -> None:
         assert job.proc.stdout
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        while chunk := await job.proc.stdout.read(4096):
-            job.output += dec.decode(chunk)
-        job.output += dec.decode(b"", final=True)
-        await job.proc.wait()
+        try:
+            while chunk := await job.proc.stdout.read(4096):
+                job.output += dec.decode(chunk)
+            job.output += dec.decode(b"", final=True)
+            await job.proc.wait()
+        finally:
+            job.tree.kill()   # 輸出已關閉：結束還在跑的後代，並釋放 Windows 的 job
         job.done = True
         self.notices.append(JobNotice(job.id, job.command, job.proc.returncode, job.agent,
                                       job.output[-2000:]))
@@ -72,7 +79,7 @@ class JobManager:
         new = job.output[job.read_pos:]
         job.read_pos = len(job.output)
         status = f"exited with code {job.proc.returncode}" if job.done else "running"
-        return truncate(f"[{job_id} {status}]\n{new.strip() or '(no new output)'}")
+        return f"[{job_id} {status}]\n{new.strip() or '(no new output)'}"   # 過長時由執行器保留頭尾
 
     def kill(self, job_id: str) -> str:
         job = self.jobs.get(job_id)
@@ -80,15 +87,20 @@ class JobManager:
             return f"Error: no background job {job_id}"
         if job.done:
             return f"{job_id} already exited with code {job.proc.returncode}"
-        kill_tree(job.proc)
+        job.tree.kill()   # shell 已結束也一樣：孫行程還握著輸出時，整棵樹一起結束
         return f"Killed {job_id}"
 
     async def shutdown(self) -> None:
         for job in self.jobs.values():
-            kill_tree(job.proc)
-        tasks = [j.task for j in self.jobs.values() if j.task]
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            job.tree.kill()
+        tasks = [j.task for j in self.jobs.values() if j.task and not j.task.done()]
+        if not tasks:
+            return
+        _, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_WAIT_SECONDS)
+        for task in pending:   # 逃出行程群組的後代還握著管線：放棄讀取
+            task.cancel()
+        if pending:
+            await asyncio.wait(pending, timeout=SHUTDOWN_WAIT_SECONDS)
 
 
 async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
@@ -98,20 +110,18 @@ async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
         return ToolOutput(f"Started background job {job.id}. You will be notified when it finishes; "
                           f"use BashOutput(job_id=\"{job.id}\") to check output earlier.")
     timeout = max(1, min(int(args.get("timeout") or 120), 600))
-    proc = await spawn(command, ctx.workdir)
-    try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
-    except asyncio.TimeoutError:
-        kill_tree(proc)
-        await proc.wait()
-        return ToolOutput(f"Error: command timed out after {timeout}s", True)
-    except asyncio.CancelledError:
-        kill_tree(proc)
-        raise
-    text = decode(out).strip() or "(no output)"
-    if proc.returncode:
-        return ToolOutput(truncate(f"[exit code {proc.returncode}]\n{text}"), True)
-    return ToolOutput(truncate(text))
+    proc, tree = await spawn(command, ctx.workdir)
+    res = await collect(proc, tree, timeout)   # 邊跑邊收：逾時被砍掉時，已經印出的內容還在
+    text = decode(res.stdout).strip() or "(no output)"
+    if res.timed_out:
+        return ToolOutput(f"Error: command timed out after {timeout}s and was killed. "
+                          f"Output before the timeout:\n{text}", True)
+    if res.lingered:
+        text += ("\n(Processes still running when the command ended were stopped. "
+                 "Use run_in_background=true for servers and other long-running commands.)")
+    if proc.returncode:   # 過長時由執行器保留頭尾，完整輸出在 trace
+        return ToolOutput(f"[exit code {proc.returncode}]\n{text}", True, exit_code=proc.returncode)
+    return ToolOutput(text, exit_code=0)
 
 
 async def _bash_output(args: dict, ctx: ToolContext) -> str:
@@ -126,7 +136,8 @@ def bash_tools() -> list[Tool]:
     return [
         Tool("Bash", f"Run a shell command in the workspace directory and return stdout+stderr. "
                      f"The shell is {current_shell().label}; use its syntax. "
-                     "Set run_in_background=true for long-running commands (dev servers, long test suites).",
+                     "Set run_in_background=true for long-running commands (dev servers, long test suites); "
+                     "processes a foreground command leaves running are stopped when it ends.",
              obj({"command": {"type": "string"},
                   "timeout": {"type": "integer", "description": "Seconds before the command is killed (default 120, max 600)."},
                   "run_in_background": {"type": "boolean"}}, ["command"]),

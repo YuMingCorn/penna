@@ -828,48 +828,6 @@ async def test_response_turn_end_and_stop_hooks_can_end_the_request(tmp_path, ev
 
 # ---- 協作式中斷 --------------------------------------------------------------------
 
-class _StreamProbe:
-    """第一次請求分三段吐文字，並記下串流有沒有被關閉；之後的請求回覆 again。"""
-    name = "probe"
-
-    def __init__(self):
-        self.closed = False
-        self.calls = 0
-
-    async def stream(self, messages, tools):
-        self.calls += 1
-        if self.calls > 1:
-            yield ev.TextDelta(text="again")
-            return
-        try:
-            for part in ("partial", " more", " rest"):
-                yield ev.TextDelta(text=part)
-        finally:
-            self.closed = True
-
-
-class _PlainStream:
-    """不是 async generator 的串流（沒有 aclose）。"""
-
-    def __init__(self, parts):
-        self.parts = list(parts)
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        if not self.parts:
-            raise StopAsyncIteration
-        return ev.TextDelta(text=self.parts.pop(0))
-
-
-class _PlainModel:
-    name = "plain"
-
-    def stream(self, messages, tools):
-        return _PlainStream(["a", "b", "c"])
-
-
 class _CancelledModel:
     name = "cancelled"
 
@@ -878,51 +836,52 @@ class _CancelledModel:
         yield  # pragma: no cover  讓這個函式成為 async generator
 
 
-async def _interrupt_on_first_text(gen, ctx, *, via_event=False) -> list:
-    events = []
-    async for e in gen:
-        events.append(e)
-        if isinstance(e, ev.TextDelta):
-            ctx.interrupt_event.set() if via_event else ctx.request_interrupt()
-    return events
+def _saved_done(s) -> dict:
+    """存檔裡最後一筆 done 事件（取消時 Done 送不出去，只寫進存檔）。"""
+    import json
+    rows = [json.loads(x) for x in s.path.read_text(encoding="utf-8").splitlines()]
+    dones = [r["event"] for r in rows if r.get("kind") == "event" and r["event"].get("type") == "done"]
+    assert dones, "存檔裡沒有 done 事件"
+    return dones[-1]
+
+
+class _HangingModel:
+    """第一次請求吐一段文字後卡住（像慢的模型），之後的請求回覆 again。"""
+    name = "hanging"
+
+    def __init__(self):
+        self.calls = 0
+
+    async def stream(self, messages, tools):
+        self.calls += 1
+        if self.calls > 1:
+            yield ev.TextDelta(text="again")
+            return
+        yield ev.TextDelta(text="partial")
+        await asyncio.sleep(3600)
 
 
 @pytest.mark.asyncio
-async def test_interrupt_before_turn_ends_cleanly_without_calling_model(tmp_path):
-    model = FakeModel(text("later"))
-    ctx, s = make(tmp_path, model)
-    ctx.request_interrupt()
-    ctx.request_interrupt()                      # 重複要求只算一次
-    assert ctx.spawn_child("sub").interrupt_event is None      # 中斷只給這個 agent，不傳給子 agent
-    events = await collect(query("x", ctx=ctx, session=s))
-    done = done_of(events)
-    assert (done.stop_reason, done.turns, done.terminal) == ("interrupted", 0, ev.TerminalInterrupted())
-    assert model.requests == [] and not of(events, ev.TurnStart)
+async def test_cancelling_the_task_mid_stream_records_done_and_discards_partial_turn(tmp_path):
+    ctx, s = make(tmp_path, _HangingModel())
+    seen = []
+
+    async def consume():                             # 和 CLI 一樣：迴圈本體不 await，取消落在產生器裡
+        async for e in query("x", ctx=ctx, session=s):
+            seen.append(e)
+
+    task = asyncio.ensure_future(consume())
+    while not any(isinstance(e, ev.TextDelta) for e in seen):
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    done = _saved_done(s)
+    assert (done["stop_reason"], done["terminal"]["kind"], done["agent"]) == ("interrupted", "interrupted", "lead")
+    assert s.messages[1:] == [{"role": "assistant", "content": INTERRUPTED_NOTE}]
     assert ctx.usage.last_request["stop_reason"] == "interrupted"
-    assert done_of(await collect(query("y", ctx=ctx, session=s))).final_text == "later"   # 中斷已被清掉
-
-
-@pytest.mark.asyncio
-async def test_interrupt_mid_stream_closes_stream_and_discards_partial_turn(tmp_path):
-    model = _StreamProbe()
-    ctx, s = make(tmp_path, model)
-    events = await _interrupt_on_first_text(query("x", ctx=ctx, session=s), ctx)
-    done = done_of(events)
-    assert (done.stop_reason, done.terminal, done.final_text) == ("interrupted", ev.TerminalInterrupted(), "")
-    assert [e.text for e in of(events, ev.TextDelta)] == ["partial"] and model.closed
-    assert not of(events, ev.TurnEnd) and s.messages[1:] == [{"role": "assistant", "content": INTERRUPTED_NOTE}]
-    assert not ctx.interrupt_event.is_set()
     again = done_of(await collect(query("y", ctx=ctx, session=s)))
     assert (again.stop_reason, again.final_text) == ("end_turn", "again")
-
-
-@pytest.mark.asyncio
-async def test_caller_supplied_interrupt_event_stops_a_plain_async_iterator_stream(tmp_path):
-    ctx, s = make(tmp_path, _PlainModel())
-    ctx.interrupt_event = asyncio.Event()
-    events = await _interrupt_on_first_text(query("x", ctx=ctx, session=s), ctx, via_event=True)
-    assert done_of(events).stop_reason == "interrupted"
-    assert [e.text for e in of(events, ev.TextDelta)] == ["a"]
 
 
 @pytest.mark.asyncio
@@ -935,33 +894,16 @@ async def test_closing_query_before_model_call_records_interrupted_request(tmp_p
             break
     await gen.aclose()
     assert model.requests == [] and ctx.usage.last_request["stop_reason"] == "interrupted"
+    assert _saved_done(s)["stop_reason"] == "interrupted"
 
 
 @pytest.mark.asyncio
 async def test_model_cancellation_propagates_and_records_interrupted(tmp_path):
     ctx, s = make(tmp_path, _CancelledModel())
-    ctx.hooks.add("ModelRequest", lambda p: ctx.request_interrupt())     # 串流前就被取消：中斷要求沒被檢查到
     with pytest.raises(asyncio.CancelledError):
         await collect(query("x", ctx=ctx, session=s))
     assert ctx.usage.last_request["stop_reason"] == "interrupted"
-    assert not ctx.interrupt_event.is_set()
-
-
-@pytest.mark.asyncio
-async def test_interrupt_arriving_after_last_check_does_not_leak_into_next_query(tmp_path):
-    ctx, s = make(tmp_path, FakeModel(text("first"), text("second")))
-    ends = []
-
-    def late_interrupt(p):
-        ends.append(p["turn"])
-        if len(ends) == 1:
-            ctx.request_interrupt()          # 這一輪已是最後一輪：之後沒有檢查點
-
-    ctx.hooks.add("TurnEnd", late_interrupt)
-    first = done_of(await collect(query("x", ctx=ctx, session=s)))
-    second = done_of(await collect(query("y", ctx=ctx, session=s)))
-    assert (first.stop_reason, first.final_text) == ("end_turn", "first")
-    assert (second.stop_reason, second.final_text) == ("end_turn", "second")
+    assert _saved_done(s)["stop_reason"] == "interrupted"
 
 
 # ---- 七個 hook 事件的觸發點 ---------------------------------------------------------

@@ -263,6 +263,22 @@ def test_glyph_fallback_changes_icons_but_not_model_text():
     assert wide != narrow
 
 
+@pytest.mark.parametrize("after", [ev.TextDelta(text="答案"),
+                                   ev.ToolCall(id="c1", name="Read", args={"file_path": "a.py"})])
+def test_hidden_thinking_prints_one_count_line_then_continues(after):
+    """/thinking 關閉時：思考內容不印，只在思考結束時印一行字數，之後的輸出照常。"""
+    c = make_console()
+    r = Renderer(c, show_thinking=False)
+    r.handle(ev.ThinkingDelta(text="想一"))
+    r.handle(ev.ThinkingDelta(text="下"))
+    r.handle(after)
+    r.end_stream()
+    t = out(c)
+    assert "想一" not in t
+    assert t.count("✻ 思考 3 字（/thinking 顯示）") == 1
+    assert ("答案" if isinstance(after, ev.TextDelta) else "⏺ Read(") in t
+
+
 def test_tool_result_preview_is_capped_with_overflow_line():
     c = make_console()
     Renderer(c).handle(ev.ToolResult(tool_call_id="c1", name="Bash",

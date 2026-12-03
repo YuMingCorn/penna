@@ -87,6 +87,26 @@ else:
     def _unlock(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
+
+@contextmanager
+def file_lock(path: Path, timeout: float, error=lambda: TimeoutError("file lock timed out")):
+    """跨程序的獨占鎖（path 是鎖檔，永遠不刪）。持有者結束或被殺掉，作業系統就會放掉鎖。
+    每次都開自己的檔案描述符，同一程序的多個執行緒也會互相排斥。等超過 timeout 秒就丟 error() 的例外。"""
+    deadline = time.monotonic() + timeout
+    fd = os.open(path, os.O_RDWR | os.O_CREAT)
+    try:
+        while not _try_lock(fd):
+            if time.monotonic() > deadline:
+                raise error()
+            time.sleep(0.02)
+        try:
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
 STATUSES = ("pending", "in_progress", "completed", "needs_attention")
 ISOLATIONS = ("none", "worktree")
 ICON = {"pending": "○", "in_progress": "✱", "completed": "✓", "needs_attention": "!"}
@@ -135,20 +155,8 @@ class TaskStore:
     def _locked(self):
         self.root.mkdir(parents=True, exist_ok=True)
         lock = self.root / ".lock"
-        deadline = time.monotonic() + 10
-        # 每次取得鎖都開自己的檔案描述符，同一程序的多個執行緒才會互相排斥。
-        fd = os.open(lock, os.O_RDWR | os.O_CREAT)
-        try:
-            while not _try_lock(fd):
-                if time.monotonic() > deadline:
-                    raise TaskError(f"任務清單被鎖住超過 10 秒：{lock}")
-                time.sleep(0.02)
-            try:
-                yield
-            finally:
-                _unlock(fd)
-        finally:
-            os.close(fd)
+        with file_lock(lock, 10, lambda: TaskError(f"任務清單被鎖住超過 10 秒：{lock}")):
+            yield
 
     def _path(self, task_id: str) -> Path:
         return self.root / f"{task_id}.json"
@@ -245,6 +253,14 @@ class TaskStore:
                     if open_:
                         raise TaskError(f"任務 #{task_id} 正在進行中，不能加入未完成的前置 #{', #'.join(open_)}")
                 t.blockedBy = new_blocked
+            # 別人正在做（還活著）的任務：結果仍是 in_progress 時，不能換持有者，也不能重新認領。帶 owner 參數也一樣，
+            # 否則兩個 agent 各自帶 owner 認領，就會同時做同一件事。放回待辦、標成完成，或持有者自己交棒都可以。
+            stays_in_progress = (status if status is not None else old) == "in_progress"
+            # 非持有者重新認領（即使帶的 owner 就是持有者）也算：否則持有者的行程紀錄會被換成呼叫者的
+            takes_over = (owner is not None and owner != old_owner) or status == "in_progress"
+            if (old == "in_progress" and old_owner and old_owner != agent and stays_in_progress and takes_over
+                    and not self._claimer_is_gone(t)):
+                raise TaskError(f"任務 #{task_id} 已由 {old_owner} 認領")
             if owner is not None:
                 t.owner = owner
             if status is not None:
@@ -255,9 +271,7 @@ class TaskStore:
                     if active_deps:
                         raise TaskError(f"任務 #{task_id} 無法改為 {status}，因為 #{', #'.join(active_deps)} 正在進行中")
                 if status == "in_progress" and old == "in_progress" and t.owner and t.owner != agent and owner is None:
-                    if not self._claimer_is_gone(t):
-                        raise TaskError(f"任務 #{task_id} 已由 {t.owner} 認領")
-                    t.owner = agent
+                    t.owner = agent   # 原持有者的程序已結束（上面檢查過）：由呼叫者接手
                 if status == "in_progress" and old != "in_progress":
                     open_ = [b for b in t.blockedBy if tasks.get(b) is None or tasks[b].status != "completed"]
                     if open_:
@@ -266,6 +280,8 @@ class TaskStore:
                         raise TaskError(f"任務 #{task_id} 已由 {t.owner} 認領")
                     t.owner = t.owner or agent
                 t.status = status
+            if t.status == "in_progress" and not t.owner:   # owner="" 不能把進行中的任務變成沒人負責
+                raise TaskError(f"任務 #{task_id} 正在進行中，一定要有持有者；要放回待辦請把 status 改成 pending")
             if t.status != "in_progress":
                 t.ownerPid, t.ownerHost = 0, ""
             elif status == "in_progress" or t.owner != old_owner:

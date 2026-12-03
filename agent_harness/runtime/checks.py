@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..tools.shell import decode, kill_tree, spawn
+from ..tools.shell import LINGER_SECONDS, collect, decode, spawn
 
 EDIT_TOOLS_MATCHER = "Write|Edit"
 DEFAULT_TIMEOUT = 60
@@ -66,24 +67,24 @@ async def _run(check: EditCheck, rel: str, workdir: Path) -> str:
         return f"[check] 略過 {check.command}：檔名 {rel!r} 含 shell 特殊字元，不放進指令執行"
     command = check.command.replace("{file}", f'"./{rel}"')   # ./ 開頭：檔名以 - 開頭時不會被當成選項
     try:
-        proc = await spawn(command, workdir)
+        proc, tree = await spawn(command, workdir)
     except OSError as e:
         return f"[check] {command}: 無法執行（{e}）"
-    try:
-        out, _ = await asyncio.wait_for(proc.communicate(), check.timeout)
-    except asyncio.TimeoutError:
-        kill_tree(proc)
-        await proc.wait()
+    res = await collect(proc, tree, check.timeout)   # 結束時一律收掉整棵行程樹
+    if res.timed_out:
         return f"[check] {command}: 超過 {check.timeout:g} 秒，已中止"
-    except asyncio.CancelledError:
-        kill_tree(proc)
-        raise
-    if proc.returncode == 0:
+    if res.returncode == 0:
         return ""
-    text = decode(out or b"").strip()
+    text = decode(res.stdout).strip()
     if len(text) > MAX_OUTPUT_CHARS:
         text = text[:MAX_OUTPUT_CHARS] + f"\n…（另有 {len(text) - MAX_OUTPUT_CHARS} 字省略）"
     return f"[check] {command} 失敗（exit {proc.returncode}）：\n{text}"
+
+
+def edit_check_timeout(checks: list[EditCheck]) -> int:
+    """編輯後檢查這個 Python hook 的逾時秒數。檢查並行執行，各自有逾時，所以取最長的一個再加上收尾時間；
+    不能用 hook 預設的 60 秒，否則設定 300 秒的檢查會被提早中止。"""
+    return math.ceil(max((c.timeout for c in checks), default=0) + 3 * LINGER_SECONDS) + 5
 
 
 def edit_check_hook(checks: list[EditCheck], workdir: Path):

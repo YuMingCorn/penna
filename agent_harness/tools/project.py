@@ -1,6 +1,7 @@
 """Skill 與 Memory 工具（需要 ProjectContext）。
 
-Memory 的檔案格式：一個主題一個 <name>.md，開頭是 frontmatter（name、description，可另加 tags、always_load），
+Memory 的檔案格式：一個主題一個 <name>.md，開頭是 frontmatter（name、description，可另加 tags、always_load；
+每次寫入還會記下 session（有的話）與 date，更新時換成最後一次寫入的值），
 索引 MEMORY.md 每個主題一行：`- [name](name.md) — description`。
 三層 scope：project（這個 repo）、user（所有專案）、team（與團隊共用，通常是 symlink 目錄）。
 scan 回傳各記憶的 frontmatter 中繼資料（不含內文）。
@@ -10,10 +11,12 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date
 from pathlib import Path
 
 from ..context.memory import TRUE_WORDS, parse_tags, scan_memory_dirs
 from ..context.project import parse_frontmatter, skill_text
+from ..runtime.events import SkillLoaded
 from .base import Tool, ToolContext, ToolOutput, obj
 
 SLUG_RX = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
@@ -33,6 +36,7 @@ def skill_tool(project) -> Tool:
         except OSError as e:
             return ToolOutput(f"Error: cannot read {skill.path}: {e}", True)
         project.record_skill_use(skill, via="tool")
+        ctx.send(SkillLoaded(name=skill.name, source=skill.source, path=str(skill.path), via="tool"))
         return ToolOutput(content)
 
     return Tool("Skill", "Load the full instructions of a skill listed in <available-skills>. "
@@ -86,8 +90,20 @@ def _truthy(raw) -> bool:
     return raw.strip().lower() in TRUE_WORDS if isinstance(raw, str) else bool(raw)
 
 
-def _frontmatter(path: Path, name: str, desc: str, args: dict) -> str:
-    """更新既有記憶時保留原本的 tags 與 always_load（除非這次有明確給）。"""
+def _today() -> str:
+    return date.today().isoformat()
+
+
+def _guard_reason(args: dict) -> str | None:
+    """使用者層級（所有專案共用）的寫入與刪除每次都問：權限引擎不提供「一律允許」，auto 分類器也不處理。"""
+    if args.get("scope") == "user" and args.get("command") in ("write", "delete"):
+        return f"{'寫入' if args['command'] == 'write' else '刪除'}使用者層級記憶（所有專案共用）"
+    return None
+
+
+def _frontmatter(path: Path, name: str, desc: str, args: dict, session_id: str = "") -> str:
+    """更新既有記憶時保留原本的 tags 與 always_load（除非這次有明確給）。
+    session 與 date 記這一次寫入的來源；更新時整個換成這次的值，沒有 session 就不寫那一行。"""
     try:
         old = parse_frontmatter(path.read_text(encoding="utf-8-sig", errors="replace")) if path.is_file() else {}
     except OSError:
@@ -103,6 +119,9 @@ def _frontmatter(path: Path, name: str, desc: str, args: dict) -> str:
         lines.append(f"tags: [{', '.join(tags)}]")
     if _truthy(always):
         lines.append("always_load: true")
+    if session_id:
+        lines.append(f"session: {session_id}")
+    lines.append(f"date: {_today()}")
     return "---\n" + "\n".join(lines) + "\n---\n"
 
 
@@ -138,7 +157,8 @@ def memory_tool(project) -> Tool:
             try:
                 d.mkdir(parents=True, exist_ok=True)
                 existed = path.exists()
-                path.write_text(_frontmatter(path, name, desc, args) + f"\n{content}\n", encoding="utf-8")
+                session_id = str(getattr(ctx.session, "id", "") or "")   # 團隊成員與子 agent 的 session 可能是 None
+                path.write_text(_frontmatter(path, name, desc, args, session_id) + f"\n{content}\n", encoding="utf-8")
                 _update_index(d, name, desc)
             except OSError as e:
                 return ToolOutput(f"Error: cannot write {scope} memory in {d}: {e}", True)
@@ -177,7 +197,8 @@ def memory_tool(project) -> Tool:
                              "description": "write: true to include this memory in every conversation"}},
             ["command"]),
         run, kind="other", read_only=False,
-        read_only_fn=lambda a: a.get("command") in ("list", "read", "scan"))
+        read_only_fn=lambda a: a.get("command") in ("list", "read", "scan"),
+        guard_reason_fn=_guard_reason)
 
 
 def project_tools(project) -> list[Tool]:

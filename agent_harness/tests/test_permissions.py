@@ -148,8 +148,8 @@ def test_always_suggests_prefix_rules(tmp_path):
     e = eng(tmp_path)
     sug = lambda cmd: [str(r) for r in e.suggest_rules(T.get("Bash"), {"command": cmd})]  # noqa: E731
     assert sug("git commit -m 'x'") == ["Bash(git commit:*)"]
-    assert sug("npm run test -- -k a") == ["Bash(npm run:*)"]
-    assert sug("pytest tests/test_a.py") == ["Bash(pytest:*)"]
+    assert sug("npm run test -- -k a") == ["Bash(npm run test:*)"]     # 前綴寫到第一個選項前
+    assert sug("pytest tests/test_a.py") == ["Bash(pytest tests/test_a.py:*)"]   # 加上第一個路徑：python x.py 不涵蓋 python -c
     assert sug("ls && make build") == ["Bash(make build:*)"]       # 唯讀段不用規則
     assert sug("rm -rf build") == []
     assert sug("make && Remove-Item x") == []

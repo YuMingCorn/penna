@@ -93,10 +93,10 @@ async def test_symbol_outline_python_and_js(tmp_path: Path):
 
     assert SymbolOutline.read_only is True
     assert SymbolOutline.kind == "read"
-    assert SymbolOutline.auto_allow is True
+    assert SymbolOutline.auto_allow is False   # 要經過工作區外路徑的詢問（2.1-10）
     assert RepoMap.read_only is True
     assert RepoMap.kind == "read"
-    assert RepoMap.auto_allow is True
+    assert RepoMap.auto_allow is False
     assert [t.name for t in symbol_tools()] == ["SymbolOutline", "RepoMap"]
 
     tctx = _make_tool_ctx(tmp_path)
@@ -220,6 +220,33 @@ async def test_checkpoint_snapshot_and_rewind_preserves_git_history(tmp_path: Pa
     assert head_after == head_before
     assert log_after == log_before
     assert staged_after == staged_before
+
+
+async def test_rewind_never_deletes_transcripts_or_traces(tmp_path: Path):
+    """執行紀錄不進快照：rewind 刪掉快照後新增的檔案時，對話存檔與 trace 要留著（含子資料夾工作目錄）。"""
+    _init_git_repo(tmp_path)
+    sub = tmp_path / "pkg"
+    sub.mkdir()
+    old = tmp_path / ".agent" / "traces" / "run0" / "events.jsonl"
+    old.parent.mkdir(parents=True)
+    old.write_text("before\n", encoding="utf-8")
+    mgr = CheckpointManager(sub)
+    cp = mgr.snapshot(label="before", turn=1)
+    assert cp is not None
+    assert ".agent" not in _git(tmp_path, "ls-tree", "-r", "--name-only", cp.tree_sha).stdout
+
+    old.write_text("before\nafter\n", encoding="utf-8")                  # 快照後追加的紀錄
+    records = [tmp_path / ".agent" / "sessions" / "s1.jsonl", sub / ".agent" / "traces" / "s2" / "events.jsonl",
+               tmp_path / ".agent" / "traces" / "run1" / "outputs" / "000001-Bash.txt"]
+    for p in records:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("record\n", encoding="utf-8")
+    (tmp_path / "extra.tmp").write_text("unwanted\n", encoding="utf-8")
+
+    assert mgr.rewind(cp.id) == cp
+    assert not (tmp_path / "extra.tmp").exists()
+    assert all(p.read_text(encoding="utf-8") == "record\n" for p in records)
+    assert old.read_text(encoding="utf-8") == "before\nafter\n"
 
 
 async def test_checkpoint_manager_non_git_directory_safe(tmp_path: Path):

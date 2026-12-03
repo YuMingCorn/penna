@@ -4,7 +4,7 @@ Every run writes `.agent/sessions/<id>.jsonl` in the working directory. Each lin
 
 ## Sub-features
 
-- `log-events` records non-streaming events with an `agent` field (`lead` for the main agent): `turn_start`, `usage`, `turn_end`, `tool_call`, `permission_decision`, `tool_result`, `compaction_started`, `compaction_done`, `hook_ran`, `error`, `done`.
+- `log-events` records non-streaming events with an `agent` field (`lead` for the main agent): `turn_start`, `usage`, `turn_end`, `tool_call`, `permission_decision`, `tool_result`, `compaction_started`, `compaction_done`, `hook_ran`, `error`, `done`, among others (for example `SkillLoaded`). Lines of kind `message` hold the conversation and lines of kind `compact` a snapshot taken at a summary compaction; loading starts again from the last snapshot.
 - `log-subagent` writes a sub-agent's conversation to `<id>.<name>.jsonl` and forwards its events into the parent file with the sub-agent's name in `agent`.
 - `log-metrics` is what the harness derives: turns, invalid tool calls, Edit failures, compactions, tokens, stop reason.
 
@@ -27,8 +27,8 @@ Preconditions:
 ## Gotchas
 
 - Main-session counts use only events whose `agent` is `lead`. Sub-agent events appear in the parent file too.
-- A call to an unknown tool produces only an error `tool_result`. It has no `tool_call` event, so `tool_sequence` leaves it out.
+- A call to an unknown tool produces only an error `tool_result`. It has no `tool_call` event, so `tool_sequence` leaves it out. Calls with bad JSON or missing keys do have a `tool_call` event (arguments `{"_raw": ...}`): measured `tool_sequence` `["Write", "Write", "Edit"]` for `invalid_calls` on 2026-12-04.
 - Giga adds every `usage` chunk to its totals, and some endpoints repeat the chunk. `prompt_tokens` in `metrics.json` is the sum of the last usage event of each turn. `prompt_tokens_reported` is the raw sum, equal to `done.usage`. Measured on the Gemini endpoint: 138,788 reported against 55,054 per-turn.
-- The summary-compaction call's usage is not recorded. Total cost is therefore a lower bound.
-- The `permission_decision` reason text is Chinese. Match on `source` (`hard_deny`, `non_interactive`, `mode`, `rule`), not on the text.
+- The usage of summary-compaction calls and permission-classifier calls is not recorded. Total cost is therefore a lower bound.
+- The `permission_decision` reason text is Chinese. Match on `source` (`hard_deny`, `non_interactive`, `mode`, `rule`, `classifier`), not on the text. `drive --expect-perm VERDICT:SOURCE` does that for you.
 - The log is written as the run goes, so a killed run still has a usable log. A missing `done` event means the run did not finish.

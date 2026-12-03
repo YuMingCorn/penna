@@ -2,7 +2,7 @@
 
 每行一筆：{"kind": "message", "message": {...}}、{"kind": "event", "event": {...}}
 或 {"kind": "compact", "messages": [...]}（壓縮後的整段訊息，載入時從這筆重新開始）。
-接續對話時只需要 message；event（不含串流增量）留給人檢查。
+接續對話時只需要 message；event（不含串流增量）留給人檢查，也同時寫進 trace（runtime/trace.py）。
 訊息用 OpenAI chat 格式；以 "_" 開頭的鍵（例如 _thinking）只存檔，不送給模型。
 """
 
@@ -11,9 +11,11 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from functools import cached_property
 from pathlib import Path
 
 from ..runtime.events import Event
+from ..runtime.trace import Trace
 
 INTERRUPTED = "Interrupted: the user stopped this tool call before it finished."
 
@@ -77,9 +79,17 @@ class Session:
         self.messages = list(messages)
         self._write({"kind": "compact", "messages": self.messages})
 
-    def record(self, event: Event) -> None:
+    @cached_property
+    def trace(self) -> Trace | None:
+        """這個對話的 trace；persist=False 時是 None。子 agent 的對話共用主對話的 trace。"""
+        return Trace.for_session(self)
+
+    def record(self, event: Event, *, trace: bool = True) -> None:
+        """寫下非增量事件。trace=False：事件已經由送出它的 agent 寫進 trace（轉送上來的子 agent 事件）。"""
         if not event.is_delta:
             self._write({"kind": "event", "event": event.to_dict()})
+            if trace and self.trace is not None:
+                self.trace.event(event)
 
     def model_messages(self) -> list[dict]:
         return [{k: v for k, v in m.items() if not k.startswith("_")} for m in self.messages]

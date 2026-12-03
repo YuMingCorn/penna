@@ -5,7 +5,10 @@ from __future__ import annotations
 import fnmatch
 import re
 import shlex
+import sys
 from pathlib import Path
+
+IS_WINDOWS = sys.platform == "win32"
 
 
 DENY_PATTERNS = [
@@ -13,9 +16,10 @@ DENY_PATTERNS = [
     r"\bmkfs(\.\w+)?\b", r"\bdd\s+if=", r">\s*/dev/sd", r"\bshutdown\b", r"\breboot\b",
     r":\(\)\s*\{\s*:\|:&\s*\};:",
 ]
+# env、printenv 不在清單內：env 會執行後面的指令（env rm -rf src），printenv 會印出金鑰。
 READ_ONLY_COMMANDS = {
     "ls", "pwd", "cat", "head", "tail", "wc", "echo", "which", "whoami", "date",
-    "file", "stat", "tree", "du", "df", "env", "printenv", "uname", "rg", "grep", "find",
+    "file", "stat", "tree", "du", "df", "uname", "rg", "grep", "find",
     "less", "more", "sort", "uniq", "cut", "diff", "cmp", "nl", "basename", "dirname", "realpath",
     "readlink", "md5sum", "sha1sum", "sha256sum", "egrep", "fgrep", "ps", "hostname", "id", "type",
     "cd", "pushd", "popd",
@@ -44,10 +48,50 @@ READ_ONLY_SUBCOMMANDS = {
     "yarn": {"list", "info"}, "cargo": {"tree", "metadata"}, "go": {"version", "env", "list"},
     "uv": {"--version"}, "conda": {"list", "info"},
 }
+# 唯讀指令裡會寫檔或執行其他程式的選項。指令帶了這些選項，就無法確認唯讀，一律當成非唯讀
+# （default 模式詢問、plan 模式拒絕）。比對方式見 _has_option。
+UNSAFE_OPTIONS = {
+    "find": ("-delete", "-exec", "-ok", "-fprint", "-fls"),   # find 的動作是單一破折號的長名稱
+    "rg": ("--pre", "--hostname-bin"),
+    "sort": ("-o", "--output", "--compress-program"),
+    "tree": ("-o",),
+    "date": ("-s", "--set"),
+    "file": ("-C", "--compile"),
+    "less": ("-o", "-O", "--log-file", "--LOG-FILE", "+"),   # +!cmd 會執行 shell 指令
+}
+SUBCOMMAND_UNSAFE_OPTIONS = {
+    ("git", "grep"): ("-O", "--open-files-in-pager"),
+    ("go", "env"): ("-w", "-u"),
+}
+# 運算元（不以 - 開頭的參數）超過上限就會寫入或改設定：uniq IN OUT 寫 OUT，hostname NAME 改主機名稱。
+# 帶參數的選項（uniq -f 1）的參數也算運算元，所以這裡只會多問，不會少問。
+MAX_OPERANDS = {"uniq": 1, "hostname": 0}
 NEVER_ALWAYS = {
     "rm", "rmdir", "del", "erase", "rd", "remove-item", "ri", "shred", "unlink",
     "format", "diskpart", "mkfs", "dd", "chmod", "chown", "icacls", "takeown",
 }
+# 會把後面的參數當成指令執行的程式：包裝指令與 shell。它們的前綴規則（timeout:*、bash:*）等於放行任何指令，
+# 所以「一律允許」只記整段原文；後面每個詞（含 -c 字串裡的詞）都檢查是否為 NEVER_ALWAYS。
+RUNS_OTHER_COMMANDS = {
+    "env", "timeout", "xargs", "nohup", "nice", "ionice", "time", "command", "exec", "builtin", "stdbuf",
+    "watch", "setsid", "flock", "parallel", "chroot", "sudo", "doas", "su", "runas", "start",
+    "start-process", "saps", "invoke-expression", "iex", "invoke-command", "icm", "eval", "source", "ssh",
+    "bash", "sh", "zsh", "dash", "ksh", "fish", "busybox", "cmd", "powershell", "pwsh", "wsl",
+    "npx", "pnpx", "bunx", "uvx", "pipx",
+}
+# 同一類，但是是子指令：uv run X、docker exec C X 會執行 X。前綴規則 uv run:* 等於放行任何指令
+# （名稱可以寫成 r""m、${X}、r*，也可以是不在 NEVER_ALWAYS 裡的 mv、git clean），所以同樣只記整段原文。
+RUNS_OTHER_SUBCOMMANDS = {
+    ("uv", "run"), ("poetry", "run"), ("pipenv", "run"), ("conda", "run"), ("pdm", "run"), ("hatch", "run"),
+    ("npm", "exec"), ("npm", "x"), ("pnpm", "exec"), ("pnpm", "dlx"), ("yarn", "exec"), ("yarn", "dlx"),
+    ("bun", "x"), ("docker", "exec"), ("docker", "run"), ("podman", "exec"), ("podman", "run"),
+    ("kubectl", "exec"), ("kubectl", "run"),
+    # 執行一支程式或套件（選項常寫在檔名前：deno run -A x.ts）：前綴 deno run:* 等於放行任何程式
+    ("deno", "run"), ("nix", "run"), ("nix", "shell"), ("go", "run"), ("cargo", "run"), ("dotnet", "run"),
+    ("gradle", "run"), ("bundle", "exec"), ("docker-compose", "run"), ("docker-compose", "exec"),
+    ("docker", "compose", "run"), ("docker", "compose", "exec"), ("mise", "exec"), ("direnv", "exec"),
+}
+_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 SEGMENT_SPLIT = re.compile(r"\|\||&&|[;|\n]")
 
 
@@ -65,36 +109,182 @@ def _head(words: list[str]) -> str:
     return words[0].lower().removesuffix(".exe") if words else ""
 
 
+def command_index(words: list[str]) -> int:
+    """真正執行的指令在 words 的哪個位置：跳過開頭的 NAME=值（FOO=1 rm x），以及 env 與它的 NAME=值。
+    env 帶選項（-u NAME 這類會吃掉下一個詞）時看不出哪個詞才是指令，回 -1。沒有指令時回 len(words)。"""
+    i = 0
+    while i < len(words) and _ASSIGNMENT.match(words[i]):
+        i += 1
+    if _head(words[i:]) != "env":
+        return i
+    i += 1
+    while i < len(words) and _ASSIGNMENT.match(words[i]):
+        i += 1
+    return -1 if i < len(words) and words[i].startswith("-") else i
+
+
+def command_heads(words: list[str]) -> list[str]:
+    """這一段可能執行的指令名稱。開頭的 NAME=值 不是指令；RUNS_OTHER_COMMANDS 會執行後面的參數，
+    看不出哪個詞才是指令（env -u NAME rm x、bash -c 'rm x'），所以後面每個詞、以及字串裡的每個詞都算。"""
+    i = 0
+    while i < len(words) - 1 and _ASSIGNMENT.match(words[i]):
+        i += 1
+    if not words:
+        return [""]
+    heads = [_command_name(words[0]), _command_name(words[i])]   # 用檔名比：/bin/rm、rm.exe 都是 rm
+    if " " in words[i].strip():   # 引號包住的 "rm -rf src"：整個詞與它的第一個詞都比（"C:\Program Files\...\rm.exe" 要比整個詞）
+        heads.append(_command_name(words[i].split()[0]))
+    if runs_other_commands(words[i:]):
+        heads += [_command_name(t) for w in words[i + 1:] for t in re.split(r"[\s;&|()`'\"]+", w)
+                  if t and not t.startswith("-") and not _ASSIGNMENT.match(t)]
+    return heads
+
+
+def runs_never_always(segment: str, words: list[str]) -> bool:
+    """這一段會不會執行 rm 這類永遠不給「一律允許」的指令。$( )、`、( )、單獨的 & 裡的指令不在開頭，
+    command_heads 看不到（ls & rm x、$(rm x)），所以有這類語法時，段落裡每個詞都比對。"""
+    if any(h in NEVER_ALWAYS for h in command_heads(words)):
+        return True
+    return _hides_effects(segment) and any(
+        _command_name(t) in NEVER_ALWAYS for t in re.split(r"[\s;&|()`'\"<>$]+", segment) if t)
+
+
+def runs_other_commands(words: list[str]) -> bool:
+    """words（從指令名稱開始）會不會把後面的參數當成指令執行：timeout、bash -c、uv run、docker exec 這類。"""
+    if not words:
+        return False
+    name = _command_name(words[0])
+    lead = (name, *(w.lower() for w in words[1:3]))
+    if name in RUNS_OTHER_COMMANDS or any(lead[:len(sub)] == sub for sub in RUNS_OTHER_SUBCOMMANDS):
+        return True
+    # 子指令前面夾了選項（docker compose -f a.yml run、docker -H h exec）：看不出是哪個子指令，當成會執行
+    k = 1
+    while k < len(words) and not words[k].startswith("-"):
+        k += 1
+    plain = (name, *(w.lower() for w in words[1:k]))
+    return k < len(words) and any(len(sub) > len(plain) and sub[:len(plain)] == plain for sub in RUNS_OTHER_SUBCOMMANDS)
+
+
+def exact_rule_spec(text: str) -> str:
+    """把一段指令原文寫成只比對它自己的規則：* ? [ 會被當成萬用字元（rm *.txt 會放行 rm -rf src/x.txt），所以要跳脫。"""
+    return re.sub(r"[*?[]", lambda m: f"[{m.group()}]", text)
+
+
+def _has_option(args: list[str], options: tuple[str, ...]) -> bool:
+    """args 裡有沒有 options 之一。以前綴比對，所以 -oFILE、--pre=x、-fprint0 都算；
+    兩個字元的短選項（-o）也比對合併寫法（tree -ao、date -us）。"""
+    for w in args:
+        for opt in options:
+            if w.startswith(opt):
+                return True
+            if (len(opt) == 2 and opt[0] == "-" and re.fullmatch(r"-[A-Za-z]+", w)
+                    and opt[1] in w[1:]):
+                return True
+    return False
+
+
 def _segment_read_only(words: list[str]) -> bool:
     head = _head(words)
     if not head or "/" in words[0] or "\\" in words[0]:
         return False
     if len(words) == 2 and words[1] == "--version":
         return True
-    if head == "sort":
-        return not any(w.lower() in ("-o", "/o") or w.startswith("--output") for w in words)
+    args = words[1:]
+    if head == "sort" and any(w.lower() in ("/o", "/output") for w in args):   # Windows 的 sort /O 檔名
+        return False
+    if _has_option(args, UNSAFE_OPTIONS.get(head, ())):   # 要在 Windows 白名單之前：sort、more 兩邊都有
+        return False
+    if len(words) >= 2 and _has_option(words[2:], SUBCOMMAND_UNSAFE_OPTIONS.get((head, words[1]), ())):
+        return False
     if head in READ_ONLY_WINDOWS:
         return True
     if head == "git":
         if len(words) < 2:
             return False
         sub, rest = words[1], words[2:]
-        if sub in READ_ONLY_GIT:
-            return "--output" not in " ".join(rest)
+        if sub in READ_ONLY_GIT:   # --ext-diff 會執行設定裡的外部 diff 程式
+            return not _has_option(rest, ("--output", "--ext-diff"))
         if sub in READ_ONLY_GIT_LISTING:
             ok = READ_ONLY_GIT_LISTING[sub]
             return all(w in ok for w in rest) and (sub != "stash" or bool(rest))
         return False
     if head in READ_ONLY_SUBCOMMANDS:
         return len(words) >= 2 and words[1] in READ_ONLY_SUBCOMMANDS[head]
-    if head == "find":
-        return not any(w in ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls") for w in words)
+    if head in MAX_OPERANDS and sum(not w.startswith("-") for w in args) > MAX_OPERANDS[head]:
+        return False
     return head in READ_ONLY_COMMANDS
+
+
+# 只丟掉輸出或合併 fd 的重導向。nul 只在 Windows 是空裝置：POSIX 上 >nul 會建立一個叫 nul 的檔案。
+_SAFE_REDIRECT_ANY = re.compile(r"\d?>&\d|\d?>\s*(?:/dev/null|\$null)(?![\w./\\:-])", re.I)
+_SAFE_REDIRECT_WINDOWS = re.compile(r"\d?>&\d|\d?>\s*(?:/dev/null|\$null|nul)(?![\w./\\:-])", re.I)
+
+
+def _safe_redirect() -> re.Pattern:
+    return _SAFE_REDIRECT_WINDOWS if IS_WINDOWS else _SAFE_REDIRECT_ANY
+
+
+_QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\`]|[\\`].)*\"", re.S)
+
+
+def _unquoted(cmd: str) -> str:
+    """去掉引號內的文字。引號內的括號只是字面文字（grep "foo("）；沒有成對的引號保持原樣。"""
+    return _QUOTED.sub(" ", cmd)
+
+
+def _hides_effects(cmd: str) -> bool:
+    """有沒有看不出會做什麼的語法：$( )、`（雙引號裡照樣執行，所以看原始字串）；引號外的 (：子殼層 (rm x)、
+    PowerShell 子運算式、@(...)；丟掉輸出與合併 fd 之外的 >（會寫檔，含 2> a.py、&> a.py）；
+    && 之外的 &（ls & rm x、|&、結尾的 &：在背景或另一段執行別的指令）。"""
+    if re.search(r"\$\(|`", cmd):
+        return True
+    bare = _unquoted(cmd)
+    if "(" in bare:
+        return True
+    rest = _safe_redirect().sub(" ", bare).replace("&&", " ")
+    return ">" in rest or "&" in rest
+
+
+def _command_name(word: str) -> str:
+    """指令的檔名：/bin/rm、C:\\Windows\\cmd.exe、\\rm、RM.EXE 都還原成 rm、cmd。"""
+    return re.split(r"[/\\]", word)[-1].lower().removesuffix(".exe")
+
+
+def prefix_rule_covers(spec: str, segment: str) -> bool:
+    """允許規則 spec 能不能自動放行 segment。前綴規則（xxx:*）只寫了開頭，後面的部分使用者沒看過，所以：
+    - 有看不出效果的語法（_hides_effects）不放行；
+    - 前綴之後有引號外的 NAME=值 不放行：make build SHELL=rm 會換掉執行 recipe 的 shell；
+    - 前綴本身會執行其他指令時（使用者自己寫的 uv run:*、ssh host:*；「一律允許」不會給這種前綴），
+      前綴之後的任何詞（含引號裡的詞）是 rm 這類指令（比對檔名）就不放行。這只擋得住明寫的名稱，
+      擋不住 r""m、${X} 這類寫法，所以「一律允許」對這類指令只記整段原文；
+    - 開頭是純唯讀工具時只放行唯讀的用法：find:* 不涵蓋 find -delete，sort:* 不涵蓋 sort -o。
+    其他前綴（git commit:*、npm run:*）之後的詞是參數，不是指令：commit 訊息或腳本名稱裡的 rm、format 照常放行。
+    整段原文的規則只比對到同一段文字，照常放行。只用在允許規則；ask、deny 規則照原本比對。"""
+    if not spec.endswith(":*"):
+        return True
+    if _hides_effects(segment):
+        return False
+    try:
+        words, prefix = split_words(segment), split_words(spec[:-2])
+        raw = shlex.split(segment, posix=False)   # 保留引號：引號裡的 a=b 是資料，不是變數設定
+    except ValueError:
+        return False
+    if any(_ASSIGNMENT.match(w) for w in raw[len(prefix):]):
+        return False
+    start = command_index(prefix)
+    if (start < 0 or runs_other_commands(prefix[start:])) and any(
+            _command_name(t) in NEVER_ALWAYS
+            for w in words[len(prefix):] for t in re.split(r"[\s;&|()`'\"]+", w) if t):
+        return False
+    head = _head(words)
+    if head in READ_ONLY_COMMANDS or head in READ_ONLY_WINDOWS:
+        return _segment_read_only(words)
+    return True
 
 
 def is_read_only_bash(cmd: str) -> bool:
     """Return whether every segment in cmd is read-only (outside-workspace paths are checked separately)."""
-    if re.search(r"(?<![0-9&])>|\$\(|`|&\s*$|\{", cmd):
+    if "{" in cmd or _hides_effects(cmd):
         return False
     segments = bash_segments(cmd)
     if not segments:
@@ -135,6 +325,8 @@ def bash_outside_paths(cmd: str, workdir: Path) -> list[str]:
             return [seg]
         head = _head(words)
         for w in words[1:]:
+            if _safe_redirect().fullmatch(w):   # 2>$null、2>/dev/null 不是路徑參數
+                continue
             if w.startswith("-"):
                 if "=" not in w:
                     continue

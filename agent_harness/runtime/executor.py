@@ -16,15 +16,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections import deque
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 
 from . import events as ev
 from .hooks import HookManager, HookResults
 from ..model.client import repair_tool_json
 from ..permission.engine import Decision
-from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry
+from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output
 
 if TYPE_CHECKING:
     from .loop import AgentContext
@@ -157,6 +159,14 @@ def _strict_args(tool: Tool, raw_args: str) -> dict | None:
     if any(k not in args for k in tool.parameters.get("required", [])):
         return None
     return args
+
+
+def _changes_files(tool: Tool, args: dict | None) -> bool:
+    """執行前要不要拍檢查點；判斷失敗（怪參數）時當成會改檔案。"""
+    try:
+        return tool.changes_files(args or {})
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def _read_only(tool: Tool | None, args: dict | None) -> bool:
@@ -409,7 +419,8 @@ class StreamingToolExecutor:
                 if (problem := self._audit(c)):
                     yield ev.Notice(text=problem)
                 yield ev.ToolResult(tool_call_id=c.id, name=c.name, content=c.result.content,
-                                    is_error=c.result.is_error)
+                                    is_error=c.result.is_error, exit_code=c.result.exit_code,
+                                    duration_s=c.result.duration_s, output_path=c.result.output_path)
 
     def _audit(self, c: ToolCallState, interrupted: bool = False) -> str:
         audit = getattr(self.agent, "audit", None)
@@ -477,8 +488,7 @@ class StreamingToolExecutor:
         if checkpoints is None or self.cp_taken is None or self.cp_taken[0]:
             return
         has_mutating = any(
-            c.allowed and not c.error and (t := self.registry.get(c.name)) is not None
-            and not _read_only(t, c.args) and t.kind in ("edit", "bash", "git_merge")
+            c.allowed and not c.error and (t := self.registry.get(c.name)) is not None and _changes_files(t, c.args)
             for c in calls
         )
         if has_mutating:
@@ -553,7 +563,7 @@ class StreamingToolExecutor:
         feedback = "\n".join(x for r in runs for x in (r.reason if r.blocked else "", r.additional_context) if x)
         if feedback:
             content += f"\n\n<post-tool-use-hook>\n{feedback}\n</post-tool-use-hook>"
-        c.result = ToolOutput(content, c.result.is_error)
+        c.result = replace(c.result, content=content)
         for r in runs:
             if r.stop:
                 self.hook_stop.append(r.stop.stop_reason)
@@ -568,6 +578,8 @@ class StreamingToolExecutor:
 
     @staticmethod
     async def _run_tool(tool: Tool, args: dict, tctx: ToolContext) -> ToolOutput:
+        """執行工具；完整輸出先寫進 trace，模型看到的內容再依 tool.max_output 保留頭尾。"""
+        started = time.perf_counter()
         try:
             res = await tool.run(args, tctx)
         except asyncio.CancelledError:
@@ -576,4 +588,18 @@ class StreamingToolExecutor:
             res = ToolOutput(f"Error: {type(e).__name__}: {e}", True)
         if isinstance(res, str):
             res = ToolOutput(res, res.startswith("Error"))
-        return res
+        shown = ""
+        trace = getattr(tctx.session, "trace", None)
+        if trace is not None:
+            full = trace.tool_output(tctx.tool_call_id, tool.name, res.content, agent=tctx.agent_name)
+            shown = _shown_path(full, tctx.workdir)
+        return replace(res, content=limit_output(res.content, tool.max_output, shown), output_path=shown,
+                       duration_s=round(time.perf_counter() - started, 3))
+
+
+def _shown_path(path: Path, workdir: Path) -> str:
+    """給模型看的路徑：在工作目錄內就用相對路徑（Read 不用詢問），否則用絕對路徑。"""
+    try:
+        return Path(path).resolve().relative_to(Path(workdir).resolve()).as_posix()
+    except ValueError:
+        return Path(path).as_posix()

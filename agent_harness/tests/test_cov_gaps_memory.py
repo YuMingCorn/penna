@@ -37,7 +37,7 @@ def entries(tmp_path):
 
 async def _pick(entries, reply, prompt="gamma", max_selected=5):
     picked = await select_relevant_memories(entries, prompt, FakeModel(text(reply)), max_selected=max_selected)
-    return [e.slug for e in picked]
+    return [e.slug for e in picked.entries]
 
 
 # ---------- scanning ----------
@@ -124,7 +124,7 @@ def test_keyword_select_single_cjk_character_and_zero_limit(tmp_path):
 async def test_stream_ignores_non_text_events_from_model(entries):
     model = FakeModel([ev.ToolCallStart(index=0, id="x", name="n"), *text("[0]")])
     picked = await select_relevant_memories(entries, "gamma", model)
-    assert [e.slug for e in picked] == ["alpha"]
+    assert [e.slug for e in picked.entries] == ["alpha"]
 
 
 @pytest.mark.asyncio

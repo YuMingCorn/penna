@@ -18,6 +18,8 @@ main{display:flex;flex-direction:column;min-width:0;border-right:1px solid var(-
 .note{color:var(--warn);font-size:13px}
 .ask{border:1px solid var(--warn);border-radius:8px;padding:10px 12px;margin:8px 0;background:#fff8c5}
 .ask code{display:block;white-space:pre-wrap;font-size:13px;margin:6px 0}
+.ask .opts button{margin:4px 6px 4px 0}
+.ask input{display:block;width:100%;margin:6px 0;font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px}
 .ask table{border-collapse:collapse;margin:6px 0;font-size:13px}.ask td{border:1px solid var(--line);padding:2px 6px}
 .ask details{margin:4px 0 8px;font-size:13px}.ask summary{cursor:pointer;color:var(--muted)}
 form{display:flex;gap:8px;padding:12px 20px;border-top:1px solid var(--line)}
@@ -301,8 +303,31 @@ function askCard(e) {
   const no = document.createElement("button"); no.textContent = "拒絕"; no.onclick = () => answer(false, false);
   card.appendChild(no);
 }
+// 提問卡片：模型用 AskUser 問的問題。每個選項一個按鈕，也可以自己打字；回答後整張卡片停用。
+function questionCard(e) {
+  const card = add("ask", ""), title = document.createElement("div"), opts = document.createElement("div");
+  title.textContent = (e.agent && e.agent !== "lead" ? e.agent : "giga") + " 想問你：" + e.question;
+  opts.className = "opts";
+  const box = document.createElement("input"), send = document.createElement("button");
+  box.type = "text"; box.placeholder = e.options && e.options.length ? "或自己打字回答" : "在這裡打字回答";
+  send.textContent = "送出回答"; send.className = "primary";
+  const answer = async (value) => {
+    value = value.trim(); if (!value) return;
+    for (const el of card.querySelectorAll("button, input")) el.disabled = true;
+    let r;
+    try { r = await fetch("/answer", {method: "POST", headers: H, body: JSON.stringify({id: e.tool_call_id, answer: value})}); }
+    catch { title.textContent += "（沒有送出：連不上 giga，請確認它還在執行後重新整理頁面）"; return; }
+    title.textContent += !r.ok ? "（這個提問已失效）" : "（已回答：" + clip(value, 100) + "）";
+  };
+  for (const opt of Array.isArray(e.options) ? e.options : []) {
+    const b = document.createElement("button"); b.textContent = opt; b.onclick = () => answer(opt); opts.appendChild(b);
+  }
+  send.onclick = () => answer(box.value);
+  box.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.isComposing) { ev.preventDefault(); answer(box.value); } });
+  card.append(title, opts, box, send); box.focus();
+}
 function handle(e) {
-  if (e.agent && e.agent !== "lead" && e.type !== "permission_request") return;
+  if (e.agent && e.agent !== "lead" && e.type !== "permission_request" && e.type !== "user_question") return;
   switch (e.type) {
     case "text_delta":
       if (!current) { current = add("msg md", ""); current.raw = ""; }
@@ -315,6 +340,7 @@ function handle(e) {
     case "tool_call": current = null; add("tool", "· " + e.name + " " + target(e.args)); break;
     case "tool_result": if (e.is_error) add("tool err", "  " + e.name + " 失敗：" + String(e.content).slice(0, 300)); break;
     case "permission_request": current = null; askCard(e); break;
+    case "user_question": current = null; questionCard(e); break;
     case "notice": add("note", e.text); break;
     case "error": add("tool err", "錯誤：" + e.message); break;
     case "done": if (e.stop_reason !== "end_turn") add("note", "（" + e.stop_reason + "）"); break;
@@ -342,7 +368,7 @@ async function ask(prompt) {
   finally {
     for (const el of document.querySelectorAll(".msg.md")) if (el.pending) render(el);   // 回答結束時一定排版到最後一個字
     sendBtn.disabled = false; stopBtn.disabled = true; current = null; refreshFiles();
-    for (const b of document.querySelectorAll(".ask button:not(:disabled)")) b.disabled = true;   // 停止後的確認已失效
+    for (const b of document.querySelectorAll(".ask button:not(:disabled), .ask input:not(:disabled)")) b.disabled = true;   // 停止後的確認與提問已失效
   }
 }
 document.getElementById("form").onsubmit = (ev) => {

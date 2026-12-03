@@ -12,6 +12,17 @@
 用法：
   .venv\\Scripts\\python.exe scripts\\eval_closeness.py --config eval.claude.local.json --runner giga --suite all
   .venv\\Scripts\\python.exe scripts\\eval_closeness.py --runner both --suite coding
+  .venv\\Scripts\\python.exe scripts\\eval_closeness.py --split heldout     # 發版前才跑
+
+題組分割（--split，預設 search）：
+  search：調校時用的題組。
+  heldout：只在發版前檢查用，調校時不要看它的結果；要明確傳 --split heldout 或 all 才會跑。
+--suite 與 --split 同時作用（兩者都符合的題目才會跑）。
+
+giga 以 `giga -p --output-format stream-json` 驅動：逐行解析 stdout 的事件，從 lead 的 `done` 事件
+取最終答案（給 check_fn）與 lead 自己的 token 用量（報告的 done_*）。每題一行輸出 task id、split、
+PASS/FAIL、prompt／completion token、耗時；其中 token 取自 .agent/sessions 存檔，含前景子 agent
+（理由見 RunResult 的註解）。
 
 金鑰只從設定檔的 api_key（或既有的 OPENAI_API_KEY 環境變數）讀取，經由環境變數交給 giga，
 不放在命令列；報告最後列出金鑰在輸出中出現的次數（應為 0，否則結束碼 2）。
@@ -33,6 +44,9 @@ from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CLAUDE = Path.home() / ".local" / "bin" / "claude.exe"
+SPLITS = ("search", "heldout")
+LEAD_AGENT = "lead"
+HELDOUT_NOTICE = "Note: this run includes the held-out set. It is for release checks only; tune on --split search (the default)."
 
 
 @dataclass
@@ -48,7 +62,9 @@ class EvalTask:
     title: str
     steps: list[EvalStep]
     files: dict[str, str]
+    # check_fn 的第二個參數：每個步驟的最終答案文字（giga 是 lead 的 done.final_text，不含工具參數與工具結果）
     check_fn: Callable[[Path, list[str]], tuple[bool, str]]
+    split: str = "search"  # "search"（調校用，預設）| "heldout"（只在發版前跑）
 
 
 def _run_pytest(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
@@ -270,6 +286,7 @@ TASKS: list[EvalTask] = [
             ),
         },
         check_fn=_run_pytest,
+        split="heldout",
     ),
     EvalTask(
         id="agents_md_load",
@@ -309,6 +326,7 @@ TASKS: list[EvalTask] = [
         ],
         files={},
         check_fn=_check_skill_lifecycle,
+        split="heldout",
     ),
     EvalTask(
         id="memory_roundtrip",
@@ -316,7 +334,7 @@ TASKS: list[EvalTask] = [
         title="Memory 工具跨對話寫入與新對話回憶",
         steps=[
             EvalStep(
-                "Use the Memory tool (action='write', scope='project', name='deploy-port', "
+                "Use the Memory tool (command='write', scope='project', name='deploy-port', "
                 "description='Production deploy port') to save that the production deploy port is 9443.",
                 mode="dontAsk",
             ),
@@ -373,6 +391,7 @@ TASKS: list[EvalTask] = [
             }, indent=2),
         },
         check_fn=_check_hook_enforcement,
+        split="heldout",
     ),
     EvalTask(
         id="symbol_ast_nav",
@@ -439,6 +458,7 @@ TASKS: list[EvalTask] = [
             }, indent=2),
         },
         check_fn=_check_mcp_stdio_call,
+        split="heldout",
     ),
     EvalTask(
         id="checkpoint_edit_guard",
@@ -510,6 +530,58 @@ class RunResult:
     check_detail: str
     runner_output_tail: str
     telemetry: ProcessTelemetry = field(default_factory=ProcessTelemetry)
+    split: str = "search"
+    # prompt_tokens / completion_tokens 取自 extract_process_telemetry（lead + 前景子 agent），不用 lead 自己的
+    # done.usage：後者只算 lead 的主迴圈，委派給子 agent 會看起來不花 token。lead 的 done.usage 另存在 done_*。
+    # 兩者都不含壓縮摘要、auto 分類器、prompt hook、記憶挑選與背景子 agent 的呼叫。claude 沒有這組數字（None）。
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    done_prompt_tokens: int | None = None
+    done_completion_tokens: int | None = None
+    tokens_partial: bool = False          # 有步驟沒收到 lead 的 done（逾時或被殺掉）：token 只算到有紀錄的部分
+    step_status: list[str] = field(default_factory=list)   # giga 每步驟："done" | "no_done" | "timeout"
+
+
+@dataclass
+class StreamResult:
+    """`giga -p --output-format stream-json` 一次執行的 stdout 解析結果。"""
+    done_seen: bool = False
+    final_text: str = ""
+    stop_reason: str = ""
+    usage: dict = field(default_factory=dict)
+
+
+def parse_stream_json(stdout: str) -> StreamResult:
+    """逐行解析 stream-json，略過非 JSON 的行，取最後一個 lead 的 `done` 事件的 final_text 與 usage。
+
+    前景子 agent 的 `done` 也會轉送進同一個串流（agent 不是 lead）：它不是最終答案，
+    只有子 agent 的 `done` 時視為沒收到 done。"""
+    result = StreamResult()
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == "done" and event.get("agent", LEAD_AGENT) == LEAD_AGENT:
+            usage = event.get("usage")
+            result = StreamResult(True, str(event.get("final_text") or ""), str(event.get("stop_reason") or ""),
+                                  usage if isinstance(usage, dict) else {})
+    return result
+
+
+def _count(usage: dict, key: str) -> int:
+    value = usage.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _as_text(data: str | bytes | None) -> str:
+    """TimeoutExpired.stdout / stderr 可能是 None、bytes 或 str。"""
+    if data is None:
+        return ""
+    return data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
 
 
 def extract_process_telemetry(workdir: Path) -> ProcessTelemetry:
@@ -594,6 +666,8 @@ def _classify_failure(exit_codes: list[int], runner_out: str, check_ok: bool) ->
     low = runner_out.lower()
     if "ratelimiterror" in low or "error code: 429" in low:
         return "rate_limited"
+    if any(rc == 124 for rc in exit_codes):   # 我們自己的逾時：輸出裡的 "TIMEOUT ... timed out" 不算連不上模型
+        return "timeout"
     if any(k in low for k in ("connection error", "timed out", "connecterror", "apiconnectionerror", "cannot connect")):
         return "model_unreachable"
     if any(k in low for k in ("context length", "too many tokens", "n_ctx", "context_length")):
@@ -602,8 +676,6 @@ def _classify_failure(exit_codes: list[int], runner_out: str, check_ok: bool) ->
         return "edit_not_found"
     if "invalid arguments" in low or "valid json object" in low:
         return "tool_format_error"
-    if any(rc == 124 for rc in exit_codes):
-        return "timeout"
     if any(rc != 0 for rc in exit_codes):
         return "runner_error"
     return "test_failed"
@@ -650,6 +722,21 @@ def summarize_results(results: list[RunResult], runners: list[str], trials: int 
                 "p50_duration_s": _percentile([r.duration_s for r in srs], 50),
                 "p95_duration_s": _percentile([r.duration_s for r in srs], 95),
             }
+        by_split: dict[str, dict] = {}   # search 與 heldout 分開列，--split all 時不會混成一個通過率
+        for split in SPLITS:
+            sprs = [r for r in rs if r.split == split]
+            if not sprs:
+                continue
+            sok = sum(1 for r in sprs if r.passed)
+            known_p = [r.prompt_tokens for r in sprs if r.prompt_tokens is not None]
+            known_c = [r.completion_tokens for r in sprs if r.completion_tokens is not None]
+            by_split[split] = {
+                "passed": sok,
+                "total": len(sprs),
+                "rate": round(sok / len(sprs), 4),
+                "prompt_tokens": sum(known_p) if known_p else None,
+                "completion_tokens": sum(known_c) if known_c else None,
+            }
         overall_rate = round(ok / len(rs), 4) if rs else 0.0
         summary[runner] = {
             "passed": ok,
@@ -662,6 +749,7 @@ def summarize_results(results: list[RunResult], runners: list[str], trials: int 
             "p95_duration_s": _percentile(durs, 95),
             "failure_counts": failures,
             "by_suite": by_suite,
+            "by_split": by_split,
         }
 
     closeness = None
@@ -692,7 +780,11 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
             env["AGENT_TEMPERATURE"] = str(temperature)
 
     exit_codes: list[int] = []
-    step_outputs: list[str] = []
+    raw_outputs: list[str] = []    # 原始輸出（giga：整串 stream-json 加 stderr），只給失敗分類與輸出尾端用
+    answers: list[str] = []        # 給 check_fn 的每步驟答案文字；giga 只放 lead 的 final_text
+    streams: list[str] = []        # giga 每步驟的原始 stdout，存進 --save-traces
+    step_status: list[str] = []
+    done_usage = {"prompt_tokens": 0, "completion_tokens": 0}
 
     for step in task.steps:
         if runner == "claude":
@@ -710,6 +802,7 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
                 "--trust",
                 "--mode", step.mode,
                 "--workdir", str(workdir),
+                "--output-format", "stream-json",
             ]
             if base_url:
                 cmd += ["--base-url", base_url]
@@ -717,6 +810,7 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
                 cmd += ["--model", model]
             cwd = str(ROOT)
 
+        timed_out = False
         try:
             proc = subprocess.run(
                 cmd,
@@ -730,21 +824,44 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
                 timeout=timeout,
             )
             exit_codes.append(proc.returncode)
-            step_outputs.append((proc.stdout + "\n" + proc.stderr).strip())
+            stdout, raw = proc.stdout, (proc.stdout + "\n" + proc.stderr).strip()
         except subprocess.TimeoutExpired as e:
             exit_codes.append(124)
-            step_outputs.append(f"TIMEOUT after {timeout}s: {e}")
+            timed_out = True
+            stdout = _as_text(e.stdout)
+            note = f"TIMEOUT after {timeout}s: {e}"
+            raw = note if runner == "claude" else f"{stdout}\n{note}".strip()
+        raw_outputs.append(raw)
+        if runner == "claude":
+            answers.append(raw)
+            continue
+
+        parsed = parse_stream_json(stdout)
+        streams.append(stdout)
+        # 沒收到 lead 的 done（逾時、被殺掉）時答案是空字串：不能拿部分輸出或逾時訊息（含 prompt）當答案
+        answers.append(parsed.final_text)
+        step_status.append("done" if parsed.done_seen else "timeout" if timed_out else "no_done")
+        for key in done_usage:
+            done_usage[key] += _count(parsed.usage, key)
 
     duration_s = round(time.monotonic() - t0, 2)
-    passed, check_detail = task.check_fn(workdir, step_outputs)
-    combined_out = "\n---\n".join(step_outputs)
+    passed, check_detail = task.check_fn(workdir, answers)
+    combined_out = "\n---\n".join(raw_outputs)
     failure_type = _classify_failure(exit_codes, combined_out, passed)
     telemetry = extract_process_telemetry(workdir) if runner == "giga" else ProcessTelemetry()
     if save_traces_dir is not None and runner == "giga":
         sdir = workdir / ".agent" / "sessions"
         if sdir.is_dir():
             shutil.copytree(sdir, save_traces_dir / workdir.name)   # 每次執行一個新資料夾，不覆蓋舊紀錄
+        tdir = workdir / ".agent" / "traces"                        # 完整工具輸出、模型呼叫、訊息雜湊
+        if tdir.is_dir():
+            shutil.copytree(tdir, save_traces_dir / workdir.name / "traces", dirs_exist_ok=True)
+        dest = save_traces_dir / workdir.name                       # copytree 之後才寫，目的資料夾不能先存在
+        dest.mkdir(parents=True, exist_ok=True)
+        for i, stream in enumerate(streams, 1):
+            (dest / f"stream_step{i}.jsonl").write_text(stream, encoding="utf-8")
 
+    is_giga = runner == "giga"
     return RunResult(
         runner=runner,
         suite=task.suite,
@@ -756,6 +873,13 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
         check_detail=check_detail,
         runner_output_tail=combined_out[-500:],
         telemetry=telemetry,
+        split=task.split,
+        prompt_tokens=telemetry.prompt_tokens if is_giga else None,
+        completion_tokens=telemetry.completion_tokens if is_giga else None,
+        done_prompt_tokens=done_usage["prompt_tokens"] if is_giga else None,
+        done_completion_tokens=done_usage["completion_tokens"] if is_giga else None,
+        tokens_partial=any(s != "done" for s in step_status),
+        step_status=step_status,
     )
 
 
@@ -782,10 +906,29 @@ def count_secret(secret: str | None, *paths: Path) -> int:
     return n
 
 
+def _fmt_tokens(n: int | None) -> str:
+    return "-" if n is None else str(n)
+
+
+def format_result_line(res: RunResult, *, trial: int = 1, trials: int = 1) -> str:
+    """每題一行：runner、suite、split、task id、PASS/FAIL、prompt／completion token、耗時。"""
+    status = "PASS" if res.passed else f"FAIL({res.failure_type})"
+    tag = f"t{trial}/{trials} " if trials > 1 else ""
+    tel = res.telemetry
+    tel_s = (f"turns={tel.turns} tools={len(tel.tool_sequence)} errs={tel.tool_error_count} argErr={tel.arg_parse_errors}"
+             if res.runner == "giga" else "")
+    partial = " [partial tokens]" if res.tokens_partial else ""
+    return (f"[{res.runner:6s}|{res.suite:7s}|{res.split:7s}] {tag}{res.task_id:23s} -> {status:20s} "
+            f"prompt={_fmt_tokens(res.prompt_tokens)} completion={_fmt_tokens(res.completion_tokens)}{partial} "
+            f"({res.duration_s:5.1f}s) {tel_s} | {res.check_detail[:70]}")
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="GIGA_Harness live eval & Claude Code Closeness evaluator")
     p.add_argument("--runner", choices=("claude", "giga", "both"), default="giga")
     p.add_argument("--suite", choices=("coding", "harness", "all"), default="all")
+    p.add_argument("--split", choices=(*SPLITS, "all"), default="search",
+                   help="search (default, used while tuning) | heldout (release checks only) | all; combines with --suite")
     p.add_argument("--config", default=str(ROOT / "eval.local.json"),
                    help="JSON config: base_url, api_key, llm_model, context_tokens, timeout, temperature")
     p.add_argument("--timeout", type=int, default=None)
@@ -809,7 +952,10 @@ def main(argv: list[str] | None = None) -> int:
     context_tokens = int(cfg["context_tokens"]) if cfg.get("context_tokens") else None
     timeout = args.timeout or int(cfg.get("timeout") or 120)
 
-    selected = [t for t in TASKS if args.suite == "all" or t.suite == args.suite]
+    selected = [t for t in TASKS
+                if args.suite in ("all", t.suite) and args.split in ("all", t.split)]
+    if any(t.split == "heldout" for t in selected):
+        print(HELDOUT_NOTICE, flush=True)
     runners = ["claude", "giga"] if args.runner == "both" else [args.runner]
     results: list[RunResult] = []
 
@@ -833,15 +979,7 @@ def main(argv: list[str] | None = None) -> int:
                         save_traces_dir=save_traces_dir,
                     )
                     results.append(res)
-                    status = "PASS" if res.passed else f"FAIL({res.failure_type})"
-                    tag = f"t{trial}/{trials} " if trials > 1 else ""
-                    tel_s = (
-                        f"turns={res.telemetry.turns} tools={len(res.telemetry.tool_sequence)} "
-                        f"errs={res.telemetry.tool_error_count} argErr={res.telemetry.arg_parse_errors}"
-                        if runner == "giga" else ""
-                    )
-                    print(f"[{runner:6s}|{task.suite:7s}] {tag}{task.id:23s} -> {status:20s} ({res.duration_s:5.1f}s) {tel_s} | {res.check_detail[:70]}",
-                          flush=True)
+                    print(format_result_line(res, trial=trial, trials=trials), flush=True)
 
     summary, closeness = summarize_results(results, runners, trials=trials)
 

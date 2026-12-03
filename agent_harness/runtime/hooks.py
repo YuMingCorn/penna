@@ -35,10 +35,11 @@ SessionEnd 比對 reason；其他事件忽略 matcher。
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import json
-import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,7 +48,8 @@ from typing import Any, Awaitable, Callable
 import httpx
 
 from . import events as ev
-from ..tools.shell import decode, kill_tree, spawn
+from ..context.config import child_env
+from ..tools.shell import collect, decode, spawn
 
 EVENTS = (
     "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "UserPromptSubmit", "Notification",
@@ -295,10 +297,11 @@ class HookManager:
     def project_dir(self) -> Path:
         return self.workdir or Path.cwd()
 
-    def add(self, event: str, func: Func, matcher: str = "", name: str = "") -> HookSpec:
+    def add(self, event: str, func: Func, matcher: str = "", name: str = "",
+            timeout: int = DEFAULT_TIMEOUT) -> HookSpec:
         if event not in EVENTS:
             raise ValueError(f"unknown hook event {event!r}; choose from {', '.join(EVENTS)}")
-        spec = HookSpec(event, matcher, func=func, name=name or getattr(func, "__name__", "python"),
+        spec = HookSpec(event, matcher, func=func, timeout=timeout, name=name or getattr(func, "__name__", "python"),
                         source="python", kind="python")
         self.specs.append(spec)
         return spec
@@ -387,23 +390,17 @@ class HookManager:
         return HookRun(spec, outcome, code, int((time.monotonic() - t0) * 1000))
 
     async def _run_command(self, spec: HookSpec, payload: dict) -> tuple[HookOutcome, int | None]:
-        env = {**os.environ, "GIGA_PROJECT_DIR": str(self.project_dir), "AGENT_PROJECT_DIR": str(self.project_dir)}
+        env = {**child_env(), "GIGA_PROJECT_DIR": str(self.project_dir), "AGENT_PROJECT_DIR": str(self.project_dir)}
         try:
-            proc = await spawn(spec.command, self.project_dir, stdin_pipe=True, separate_stderr=True, env=env)
+            proc, tree = await spawn(spec.command, self.project_dir, stdin_pipe=True, separate_stderr=True, env=env)
         except OSError as e:
             return HookOutcome(error=f"無法執行：{e}"), None
         # 用 ASCII 跳脫：Windows 上的 hook 程式常以 cp950 讀 stdin，非 ASCII 字元會解碼失敗
         data = json.dumps(payload, ensure_ascii=True).encode("ascii")
-        try:
-            out, err = await asyncio.wait_for(proc.communicate(data), spec.timeout)
-        except asyncio.TimeoutError:
-            kill_tree(proc)
-            await proc.wait()
+        res = await collect(proc, tree, spec.timeout, data)   # 結束時一律收掉整棵行程樹
+        if res.timed_out:
             return HookOutcome(error=f"逾時（{spec.timeout} 秒）"), None
-        except asyncio.CancelledError:
-            kill_tree(proc)
-            raise
-        return parse_outcome(spec.event, proc.returncode, decode(out or b""), decode(err or b"")), proc.returncode
+        return parse_outcome(spec.event, res.returncode, decode(res.stdout), decode(res.stderr)), res.returncode
 
 
 # ---- 執行類型登錄表 -----------------------------------------------------------
@@ -420,12 +417,45 @@ async def _await_runner(result: Any, timeout: int) -> Any:
     return await asyncio.wait_for(result, timeout) if inspect.isawaitable(result) else result
 
 
+async def _call_in_daemon_thread(func: Callable[[dict], Any], payload: dict, timeout: float) -> Any:
+    """在 daemon 執行緒跑同步函式，最多等 timeout 秒。卡住的函式會被放棄：daemon 執行緒不會擋住行程結束
+    （預設 executor 的執行緒會在 asyncio.run 結束時被 join）。"""
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future = loop.create_future()
+    context = contextvars.copy_context()
+
+    def settle(value: Any, error: BaseException | None) -> None:
+        if not fut.done():
+            fut.set_exception(error) if error is not None else fut.set_result(value)
+
+    def target() -> None:
+        try:
+            value, error = context.run(func, payload), None
+        except Exception as e:  # noqa: BLE001  錯誤照常交給呼叫端
+            value, error = None, e
+        except BaseException as e:  # noqa: BLE001  SystemExit 這類不能放進 Future
+            value, error = None, RuntimeError(f"{type(e).__name__}: {e}")
+        try:
+            loop.call_soon_threadsafe(settle, value, error)
+        except RuntimeError:
+            pass   # 事件迴圈已經關閉：沒有人在等這個結果
+
+    threading.Thread(target=target, name=f"hook-{getattr(func, '__name__', 'python')}", daemon=True).start()
+    return await asyncio.wait_for(fut, timeout)
+
+
 async def _run_python(manager: HookManager, spec: HookSpec, payload: dict) -> tuple[HookOutcome, int | None]:
+    """Python hook 也有逾時（spec.timeout）：非同步函式用 wait_for；同步函式在 daemon 執行緒跑，
+    因為卡在事件迴圈執行緒上的同步函式，wait_for 救不了。逾時由 _run_one 轉成錯誤。"""
     if spec.func is None:
         return HookOutcome(error="Python hook 沒有函式"), None
-    res = spec.func(payload)
+    deadline = time.monotonic() + spec.timeout
+    if inspect.iscoroutinefunction(spec.func):
+        res = spec.func(payload)
+    else:
+        res = await _call_in_daemon_thread(spec.func, payload, spec.timeout)
     if inspect.isawaitable(res):
-        res = await res
+        res = await asyncio.wait_for(res, max(0.0, deadline - time.monotonic()))
     return _coerce(res), 0
 
 

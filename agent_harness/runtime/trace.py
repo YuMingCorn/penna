@@ -1,0 +1,386 @@
+"""無壓縮的執行紀錄（trace）：給人與 agent 用 rg / jq 追查「這次執行為什麼這樣」。
+
+一個主對話一個目錄（子 agent 與團隊成員的對話存檔是 <主對話id>.<名稱>.jsonl，共用主對話的目錄）：
+
+  .agent/traces/<run-id>/
+    manifest.json             schema、run id、對話存檔、工作目錄、harness 版本與原始碼雜湊、Python、平台
+    events.jsonl              每個非增量事件一行（扁平：type、agent、seq、ts 與事件欄位），
+                              另有 process_start、request、model_call、compaction_cleared、
+                              tool_output、request_file 紀錄；seq 嚴格遞增、每個 seq 一行
+                              （行程寫到一半當掉時，殘缺的那行保留，接續時跳過它的序號）
+    outputs/<seq>-<tool>.txt  每次工具呼叫的完整原始輸出，在任何截斷之前寫入；ToolResult.output_path 指向它
+    prompts/<sha12>.txt       系統提示全文（同一雜湊只寫一次）；model_call.prompt_sha 指向它
+    tools/<sha12>.json        送給模型的工具 schema（同一雜湊只寫一次）；model_call.tools_sha 指向它
+    messages/<sha12>.json     主對話送出的每則訊息（同一雜湊只寫一次）；model_call.message_shas 依序列出
+    requests/<seq>-<role>.json 輔助模型呼叫（壓縮摘要、記憶挑選）的完整請求與回應
+
+主對話某一輪送出的請求 = prompts/<prompt_sha> 當系統訊息 + 依 message_shas 讀出的訊息 + tools/<tools_sha>，
+取樣欄位在 model_call.sampling（與請求 JSON 一致；已用本機假伺服器收到的請求逐位元組比對過）。
+壓縮清掉的工具結果、提醒、注入的記憶都在訊息裡，所以不必從對話存檔推回去。
+
+這次請求的上下文是怎麼來的，另有兩種事件（對話存檔裡也有同樣的紀錄）：
+  memory_selected   挑進上下文的記憶（至少一則才寫）：memories（每項 scope、slug、name、path）、candidates（掃到的記憶總數）、
+                    method（model 模型挑、keyword 關鍵字評分含模型失敗後退回、always_load 名額全被 always_load 佔滿）
+  skill_loaded      一次 Skill 載入：name、source（project / personal）、path、via（tool 模型呼叫、slash 使用者打 /<名稱>）；
+                    slash 的在請求開始前寫入，所以排在那次 request 紀錄之前
+
+查詢範例（過濾式用單引號；PowerShell 5.1 會吃掉內層雙引號，請把過濾式存成檔案改用 jq -f）。
+在 .agent/traces/<run-id>/ 底下跑，每個問題一行 JSON；output_path 相對於工作目錄：
+
+  # 哪些工具呼叫失敗：結束碼，以及完整輸出在哪個檔案
+  jq -c 'select(.type=="tool_result" and .is_error) | {seq, agent, name, exit_code, output_path}' events.jsonl
+
+  # 最慢的 5 次工具呼叫（秒）
+  jq -s -c '[.[] | select(.type=="tool_result")] | sort_by(.duration_s) | reverse | .[:5][] | {seq, name, duration_s, exit_code}' events.jsonl
+
+  # 這次執行挑進了哪些記憶，怎麼挑的
+  jq -c 'select(.type=="memory_selected") | {seq, agent, method, candidates, picked: [.memories[] | .scope + "/" + .slug]}' events.jsonl
+
+  # 載入了哪些 Skill
+  jq -c 'select(.type=="skill_loaded") | {seq, agent, name, source, via, path}' events.jsonl
+
+  # 每次請求為什麼停（子 agent 的請求也各有一筆；拿掉 and .agent=="lead" 就全看）
+  jq -c 'select(.type=="done" and .agent=="lead") | {seq, stop_reason, turns, duration_s}' events.jsonl
+
+  # 主 agent 最後一次呼叫模型時的系統提示全文（輔助角色的 model_call 沒有 prompt_sha，所以限定 role 是 turn）
+  sha=$(jq -r 'select(.type=="model_call" and .role=="turn" and .agent=="lead") | .prompt_sha' events.jsonl | tail -n 1)
+  cat prompts/$sha.txt
+
+寫入失敗不會中斷執行：第一個錯誤記在 `failed`，之後照常嘗試。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform
+import re
+import sys
+import time
+from contextlib import ExitStack
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+from ..task.store import file_lock
+
+SCHEMA = 1
+_OPEN: dict[Path, "Trace"] = {}
+_SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def traces_dir(agent_dir: Path) -> Path:
+    """agent_dir 是工作目錄下的 .agent。"""
+    return Path(agent_dir) / "traces"
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+
+
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _dumps(obj: Any) -> str:
+    """JSON 文字，可以照常用 UTF-8 寫入：落單的代理字元（例如工具輸出裡壞掉的位元組）寫成 \\udXXX 跳脫，
+    json.loads 讀回來完全相同。Python 字串裡的代理字元一定是落單的（成對的早已合成一個字元）。"""
+    text = json.dumps(obj, ensure_ascii=False, default=str)
+    return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
+
+
+def _read_from(events: Path, offset: int = 0, base: int = 0) -> tuple[int, list[dict], int]:
+    """讀 events.jsonl 從 offset（一定在行首）起的紀錄；回傳 (最大序號，至少是 base；能解析的紀錄；讀完後的檔案大小)。
+    寫到一半就當掉的行程會留下沒有換行的最後一行：先補一個換行，讓新紀錄從新的一行開始；
+    那行殘缺的紀錄留著，它原本的序號（解析不出來）也算用過，不重用。"""
+    with events.open("rb") as f:
+        f.seek(offset)
+        data = f.read()
+    partial = bool(data) and not data.endswith(b"\n")
+    if partial:
+        with events.open("ab") as f:
+            f.write(b"\n")
+    top = base
+    rows: list[dict] = []
+    for line in data.splitlines():
+        try:
+            row = json.loads(line)
+            top = max(top, int(row["seq"]))
+        except (ValueError, KeyError, TypeError):
+            continue
+        rows.append(row)
+    return top + partial, rows, offset + len(data) + partial
+
+
+_SOURCE_SHA = ""
+
+
+def _source_sha() -> str:
+    """harness 原始碼（agent_harness 底下、tests 以外的 .py）的內容雜湊：版本號相同但改過程式碼時也分得出來。
+    每個行程算一次（約百來個檔案）。"""
+    global _SOURCE_SHA
+    if not _SOURCE_SHA:
+        pkg = Path(__file__).resolve().parents[1]
+        h = hashlib.sha256()
+        try:
+            for p in sorted(pkg.rglob("*.py")):
+                rel = p.relative_to(pkg).as_posix()
+                if not rel.startswith("tests/"):
+                    h.update(rel.encode() + b"\0" + p.read_bytes() + b"\0")
+            _SOURCE_SHA = h.hexdigest()[:12]
+        except OSError:
+            return ""
+    return _SOURCE_SHA
+
+
+def _harness_version() -> str:
+    try:
+        from importlib.metadata import version
+        return version("giga")
+    except Exception:  # noqa: BLE001  沒安裝成套件（直接從原始碼跑）時沒有版本
+        return ""
+
+
+class Trace:
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+        self.failed = ""
+        self._seq = 0
+        self._size = 0                     # 上次讀到或寫到的 events.jsonl 大小；變了表示別的行程寫過
+        self._known: set[str] = set()      # 已寫過的 prompts/ 與 tools/ 檔名
+        # (agent, tool_call_id) → outputs/ 檔案的絕對路徑；同一個 key 出現兩次（模型重用 id）時記 ""，寧可不給也不給錯
+        self._output_paths: dict[tuple[str, str], str] = {}
+
+    # ---- 建立 ---------------------------------------------------------------------
+
+    @classmethod
+    def for_session(cls, session: Any) -> "Trace | None":
+        """依對話存檔找到（或建立）它的 trace；不落盤的對話（persist=False）沒有 trace。
+        同一個目錄在同一個行程裡只有一個 Trace 物件，序號不會撞。"""
+        if not getattr(session, "persist", False):
+            return None
+        run_id = str(session.id).split(".")[0]
+        root = traces_dir(Path(session.path).parent.parent) / run_id
+        t = _OPEN.get(root)
+        if t is None:
+            t = _OPEN[root] = cls(root)
+            t._open(session)
+        return t
+
+    def _open(self, session: Any) -> None:
+        events = self.root / "events.jsonl"
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            if events.is_file():      # 接續對話：序號接在原本最大的序號後面，輸出檔對照表也接回來
+                with ExitStack() as stack:   # 在鎖內讀：別的行程寫到一半的行，不能被當成當掉留下的殘行補上換行
+                    try:
+                        stack.enter_context(file_lock(self.root / "events.lock", 2))
+                    except (TimeoutError, OSError):
+                        pass
+                    self._seq, rows, self._size = _read_from(events)
+                for r in rows:
+                    if r.get("type") == "tool_output" and r.get("agent") and r.get("file"):
+                        self._remember(r["agent"], str(r.get("tool_call_id") or ""), str(self.root / r["file"]))
+            manifest = self.root / "manifest.json"
+            if not manifest.is_file():
+                manifest.write_text(_dumps({
+                    "schema": SCHEMA, "run_id": self.root.name, "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    "workdir": str(Path(session.path).parent.parent.parent),
+                    "session_file": str(session.path), "harness_version": _harness_version(),
+                    "harness_source_sha": _source_sha(),
+                    "python": sys.version.split()[0], "platform": platform.platform(),
+                }) + "\n", encoding="utf-8")
+        except OSError as e:
+            self.failed = self.failed or f"{type(e).__name__}: {e}"
+        try:                          # 獨立處理：寫不成功也不影響上面的接續序號與 manifest
+            ignore = self.root.parent / ".gitignore"   # 完整工具輸出不該被 git add 進任何 repo
+            if not ignore.exists():
+                ignore.write_text("# GIGA 執行紀錄（完整工具輸出），不進版本控制\n*\n", encoding="utf-8")
+        except OSError as e:
+            self.failed = self.failed or f"{type(e).__name__}: {e}"
+        # 接續的對話可能由改過程式碼的另一個行程跑：每個行程都記自己的原始碼雜湊
+        self.record("process_start", pid=os.getpid(), session_file=str(session.path),
+                    harness_version=_harness_version(), harness_source_sha=_source_sha())
+
+    # ---- 寫入 ---------------------------------------------------------------------
+
+    def record(self, type_: str, file_template: str = "", **fields: Any) -> int:
+        """寫一行紀錄；回傳它的序號。每個序號只有一行，序號嚴格遞增。
+        file_template（例如 "outputs/{seq:06d}-Bash.txt"）：用拿到的序號填出這筆紀錄的 file 欄位。
+        兩個行程可能接續同一個對話、寫同一個 trace：取序號與寫入都在跨行程的檔案鎖內，並先讀進別人寫的新紀錄。"""
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(file_lock(self.root / "events.lock", 2))
+            except (TimeoutError, OSError):
+                pass                   # 鎖不到（或目錄建不起來）也照寫：紀錄不該擋住 agent
+            return self._append(type_, file_template, fields)
+
+    def _append(self, type_: str, file_template: str, fields: dict) -> int:
+        events = self.root / "events.jsonl"
+        try:
+            size = events.stat().st_size if events.is_file() else 0
+            if size != self._size:     # 別的行程寫了新紀錄（檔案變小表示被換掉，從頭讀）
+                self._seq, _, self._size = _read_from(events, self._size if size > self._size else 0, self._seq)
+        except OSError as e:
+            self.failed = self.failed or f"{type(e).__name__}: {e}"
+        self._seq += 1
+        seq = self._seq
+        if file_template:
+            fields["file"] = file_template.format(seq=seq)
+        line = _dumps({"seq": seq, "ts": round(time.time(), 3), "type": type_, **fields})
+        try:
+            with events.open("ab") as f:
+                f.write((line + "\n").encode("utf-8", errors="replace"))
+                self._size = f.tell()
+        except (OSError, ValueError) as e:
+            self.failed = self.failed or f"{type(e).__name__}: {e}"
+        return seq
+
+    def event(self, event: Any) -> None:
+        d = event.to_dict()
+        self.record(d.pop("type", "event"), **d)
+
+    def _put(self, rel: str, text: str) -> bool:
+        """寫一個檔案（相對 root）。先編碼再寫，編碼不會失敗（落單代理字元原樣以 surrogatepass 寫出），
+        所以不會留下被截成空白的檔案。回傳是否寫成功。"""
+        path = self.root / rel
+        try:
+            data = text.encode("utf-8", errors="surrogatepass")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            return True
+        except (OSError, ValueError) as e:
+            self.failed = self.failed or f"{type(e).__name__}: {e}"
+            return False
+
+    def _put_once(self, rel: str, text: str) -> None:
+        if rel in self._known or (self.root / rel).is_file():
+            self._known.add(rel)
+        elif self._put(rel, text):       # 寫失敗就不記，下次再試
+            self._known.add(rel)
+
+    def tool_output(self, tool_call_id: str, tool: str, text: str, agent: str = "") -> Path:
+        """寫下一次工具呼叫的完整原始輸出；回傳檔案的絕對路徑。
+        檔名用自己的序號，不用模型給的 tool_call_id（可能重複或含路徑字元）。"""
+        name = _SAFE.sub("_", tool)[:40]      # 只有英數與 _.-，不會有 { }
+        seq = self.record("tool_output", "outputs/{seq:06d}-" + name + ".txt",
+                          agent=agent, tool=tool, tool_call_id=tool_call_id, chars=len(text))
+        rel = f"outputs/{seq:06d}-{name}.txt"
+        self._put(rel, text)
+        path = self.root / rel
+        self._remember(agent, tool_call_id, str(path))
+        return path
+
+    def _remember(self, agent: str, tool_call_id: str, path: str) -> None:
+        if not tool_call_id:
+            return
+        key = (agent, tool_call_id)
+        self._output_paths[key] = path if self._output_paths.get(key, path) == path else ""
+
+    def output_path(self, agent: str, tool_call_id: str) -> str:
+        """這個 agent 這次工具呼叫的完整輸出檔（絕對路徑）；不知道或 id 被重用時回 ""。"""
+        return self._output_paths.get((agent, tool_call_id), "")
+
+    def prompt(self, text: str) -> str:
+        sha = _sha(text)
+        self._put_once(f"prompts/{sha}.txt", text)
+        return sha
+
+    def schemas(self, schemas: list[dict]) -> str:
+        text = _dumps(schemas)
+        sha = _sha(text)
+        self._put_once(f"tools/{sha}.json", text)
+        return sha
+
+    def messages(self, messages: list[dict]) -> list[str]:
+        """每則訊息依內容雜湊存一次（messages/<sha12>.json），回傳依序的雜湊清單。
+        同一則訊息在後續每一輪都會再送，只存一次，所以總量隨對話長度線性成長。"""
+        shas = []
+        for m in messages:
+            text = _dumps(m)
+            sha = _sha(text)
+            self._put_once(f"messages/{sha}.json", text)
+            shas.append(sha)
+        return shas
+
+    def request_file(self, role: str, payload: dict) -> str:
+        name = _SAFE.sub("_", role)[:40]
+        seq = self.record("request_file", "requests/{seq:06d}-" + name + ".json", role=role)
+        rel = f"requests/{seq:06d}-{name}.json"
+        return self._put(rel, _dumps(payload))
+
+
+def model_label(model: Any) -> dict:
+    """model_call 紀錄用的模型識別：名稱與（遮掉密碼的）端點。"""
+    base_url = str(getattr(model, "base_url", "") or "")
+    if base_url:
+        from ..context.config import mask_url_password
+        base_url = mask_url_password(base_url)
+    label = {"model": str(getattr(model, "name", "") or getattr(model, "model", "") or ""), "base_url": base_url}
+    sampling = getattr(model, "sampling", None)            # 角色包裝的 .sampling 已是疊加後的實際值
+    if hasattr(sampling, "request_body"):
+        label["sampling"] = sampling.request_body()       # 跟請求 JSON 裡的取樣欄位一樣
+    return label
+
+
+async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, role: str, model: Any,
+                       messages: list[dict], tools: list[dict], full_request: bool) -> AsyncIterator[Any]:
+    """原樣轉送模型串流，結束（含出錯、取消）時寫一筆 model_call。
+    full_request=False（主對話的每一輪）：系統提示、工具 schema 與每則訊息都依雜湊存一次，
+    model_call 列出依序的訊息雜湊，可以原樣重建這一輪送出的請求。雜湊在串流開始前算，記的是實際送出的內容。
+    full_request=True（輔助呼叫）：完整請求與回應寫進 requests/。"""
+    from . import events as ev
+    sent: dict[str, Any] = {}
+    if not full_request:
+        system = messages[0].get("content") if messages and messages[0].get("role") == "system" else ""
+        sent = {"prompt_sha": trace.prompt(str(system or "")), "tools_sha": trace.schemas(tools),
+                "message_shas": trace.messages(messages[1:] if system else messages)}
+    started = time.perf_counter()
+    text: list[str] = []
+    usage: dict = {}
+    error = finish = ""
+    tool_calls = 0
+    try:
+        async for e in stream:
+            if isinstance(e, ev.TextDelta):
+                text.append(e.text)
+            elif isinstance(e, ev.Usage):
+                usage = {"prompt_tokens": e.prompt_tokens, "completion_tokens": e.completion_tokens}
+            elif isinstance(e, ev.StreamDone):
+                finish = e.finish_reason
+            elif isinstance(e, ev.ToolCallStart):
+                tool_calls += 1
+            yield e
+    except BaseException as e:
+        error = f"{type(e).__name__}: {e}"
+        raise
+    finally:
+        duration = round(time.perf_counter() - started, 3)
+        fields: dict[str, Any] = {"agent": agent, "role": role, **model_label(model), "n_messages": len(messages),
+                                  "usage": usage, "finish": finish, "tool_calls": tool_calls,
+                                  "duration_s": duration, "error": error}
+        if full_request:
+            fields["request_file"] = trace.request_file(role, {
+                "role": role, "agent": agent, "messages": messages, "tools": tools,
+                "response": "".join(text), "usage": usage, "error": error, "duration_s": duration})
+        fields.update(sent)
+        trace.record("model_call", **fields)
+
+
+class TracedModel:
+    """包住輔助角色的模型（壓縮、記憶挑選）：每次 stream 把完整請求與回應寫進 requests/。其餘屬性照原模型。"""
+
+    def __init__(self, model: Any, trace: Trace, role: str, agent: str) -> None:
+        self._model, self._trace, self._role, self._agent = model, trace, role, agent
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._model, name)
+
+    def stream(self, messages: list[dict], tools: list[dict]) -> AsyncIterator[Any]:
+        return trace_stream(self._trace, self._model.stream(messages, tools), agent=self._agent, role=self._role,
+                            model=self._model, messages=messages, tools=tools, full_request=True)
+
+
+def traced(model: Any, session: Any, role: str, agent: str) -> Any:
+    """有 trace 時包成 TracedModel；沒有（不落盤的對話）時原樣回傳。"""
+    trace = getattr(session, "trace", None)
+    return TracedModel(model, trace, role, agent) if trace is not None and model is not None else model

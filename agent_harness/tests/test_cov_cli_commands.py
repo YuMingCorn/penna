@@ -200,7 +200,7 @@ async def test_context_lists_blocks_roles_thinking_and_sources(tmp_path):
     app.ctx.usage.compaction()
     await dispatch("/context", app)
     o = out(app)
-    assert "送給模型的上下文" in o
+    assert "依類別估計的 token 用量" in o
     assert "user × 1" in o and "assistant × 1" in o
     assert "不在上下文裡" in o and "已壓縮 1 次" in o
     assert "Hook" in o

@@ -41,6 +41,7 @@ class Choice:
 
 
 AT_PATH_MAX_ENTRIES = 200
+PANEL_MAX_ROWS = 32   # 一般模式的 Settings 頁最多佔幾列（全螢幕模式用整個畫面）
 
 
 def at_path_candidates(workdir: Path, partial: str) -> list[tuple[str, bool]]:
@@ -539,6 +540,57 @@ class InputRouter:
                 return matched
             if self.console is not None:
                 self.console.print(Text(f"  請輸入有效選項（1-{len(choices)} 或 {keys_hint}）", style="yellow"))
+
+    async def open_panel(self, panel: Any) -> bool:
+        """開啟 Settings 頁（cli/panel.py）直到使用者關閉；沒有互動終端機時回傳 False，呼叫端改印靜態內容。"""
+        if self.eof:
+            return False
+        if self.screen is not None:
+            return await self.screen.open_panel(panel)
+        if not (self.is_interactive_tty and self._started):
+            return False
+        on_set = panel.on_set
+        panel.on_set = lambda key, value: self._call_on_loop(on_set, key, value)
+        try:
+            await self._run_tty(lambda: self._tty_panel_sync(panel))
+        finally:
+            panel.on_set = on_set
+        return True
+
+    def _call_on_loop(self, fn: Callable[..., Any], *args: Any, timeout: float = 30.0) -> Any:
+        """在提示的 worker 執行緒上呼叫：fn 改的是 CLI 的狀態（設定、模型），丟回事件迴圈執行緒執行並等結果。"""
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return fn(*args)
+        done: concurrent.futures.Future[Any] = concurrent.futures.Future()
+
+        def _run() -> None:
+            try:
+                done.set_result(fn(*args))
+            except Exception as exc:  # noqa: BLE001
+                done.set_exception(exc)
+
+        loop.call_soon_threadsafe(_run)
+        return done.result(timeout)
+
+    def _tty_panel_sync(self, panel: Any) -> None:
+        from prompt_toolkit.application import Application
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.layout import Layout
+        from prompt_toolkit.layout.containers import Window
+        from prompt_toolkit.layout.controls import FormattedTextControl
+
+        from .panel import add_panel_bindings
+
+        def render():
+            size = app.output.get_size()
+            return panel.render(size.columns - 1, min(PANEL_MAX_ROWS, max(8, size.rows - 2)))
+
+        kb = KeyBindings()
+        add_panel_bindings(kb, lambda: panel, lambda event: event.app.exit())
+        app = Application(layout=Layout(Window(FormattedTextControl(render, show_cursor=False))),
+                          key_bindings=kb, full_screen=False, erase_when_done=True)
+        app.run()
 
     def _read_repl_line(self) -> str:
         """在 executor 執行緒讀主提示。Ctrl-C 是按鍵事件：交給 on_interrupt，這一行回傳空字串。

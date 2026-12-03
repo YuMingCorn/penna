@@ -73,6 +73,8 @@ def test_eval_closeness_multitrial_summary_and_taxonomy():
     assert ev._classify_failure([0], "old_string not found in app.py", False) == "edit_not_found"
     assert ev._classify_failure([0], "Error: invalid arguments for Read", False) == "tool_format_error"
     assert ev._classify_failure([0], "maximum context length exceeded", False) == "context_overflow"
+    assert ev._classify_failure([0, 124], "TIMEOUT after 60s: Command timed out", False) == "timeout"
+    assert ev._classify_failure([1], "APIConnectionError: request timed out", False) == "model_unreachable"
 
     rs = [
         ev.RunResult("giga", "coding", "t1", True, [0], 2.0, "ok", "ok", ""),

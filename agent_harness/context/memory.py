@@ -33,8 +33,8 @@ TRUE_WORDS = ("true", "yes", "1", "on")
 # IO_REPARSE_TAG_SYMLINK、IO_REPARSE_TAG_MOUNT_POINT（junction）；stat 模組只在 Windows 上提供這兩個常數
 LINK_REPARSE_TAGS = (0xA000000C, 0xA0000003)
 
-__all__ = ["MemoryEntry", "memory_dirs", "team_memory_dir", "parse_tags", "scan_memories", "scan_memory_dirs",
-           "select_relevant_memories", "keyword_select", "render_selected_memories"]
+__all__ = ["MemoryEntry", "MemorySelection", "memory_dirs", "team_memory_dir", "parse_tags", "scan_memories",
+           "scan_memory_dirs", "select_relevant_memories", "keyword_select", "render_selected_memories"]
 
 
 @dataclass(frozen=True)
@@ -247,16 +247,25 @@ def _parse_selection(reply: str, candidates: list[MemoryEntry], limit: int) -> l
     return out[:limit]
 
 
+@dataclass(frozen=True)
+class MemorySelection:
+    """挑選結果。method 是 entries 裡非 always_load 的部分怎麼挑的：model（模型挑，含明確回空清單）、
+    keyword（沒有模型，或模型出錯、回覆無效而退回關鍵字評分）、always_load（名額被 always_load 佔滿或沒有其他候選，
+    沒有評分這一步）、none（沒有任何可挑的）。"""
+    entries: list[MemoryEntry]
+    method: Literal["model", "keyword", "always_load", "none"]
+
+
 async def select_relevant_memories(entries: list[MemoryEntry], user_prompt: str, model: Any = None,
-                                   max_selected: int = 5) -> list[MemoryEntry]:
+                                   max_selected: int = 5) -> MemorySelection:
     """always_load 的先放（最多 max_selected 個），剩下的名額由模型或關鍵字評分挑。"""
     if max_selected <= 0 or not entries:
-        return []
+        return MemorySelection([], "none")
     chosen = [e for e in entries if e.always_load][:max_selected]
     rest = [e for e in entries if not e.always_load]
     room = max_selected - len(chosen)
     if room <= 0 or not rest:
-        return chosen
+        return MemorySelection(chosen, "always_load")
     picked: list[MemoryEntry] | None = None
     if model is not None:
         try:
@@ -264,9 +273,9 @@ async def select_relevant_memories(entries: list[MemoryEntry], user_prompt: str,
             picked = _parse_selection(reply, rest, room)
         except Exception:  # noqa: BLE001  模型錯誤、無效 JSON 都退回關鍵字評分
             picked = None
-    if picked is None:
-        picked = keyword_select(rest, user_prompt, room)
-    return chosen + picked
+    if picked is not None:
+        return MemorySelection(chosen + picked, "model")
+    return MemorySelection(chosen + keyword_select(rest, user_prompt, room), "keyword")
 
 
 def _attr(value: str) -> str:

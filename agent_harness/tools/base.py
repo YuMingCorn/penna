@@ -29,6 +29,9 @@ PRIMARY_ARGS = ("file_path", "path", "command", "pattern", "url", "query", "name
 class ToolOutput:
     content: str
     is_error: bool = False
+    exit_code: int | None = None   # 外部指令的結束碼（Bash 等）；其他工具留 None
+    output_path: str = ""          # 執行器填入：完整原始輸出在 trace 的檔案（相對工作目錄）
+    duration_s: float = 0.0        # 執行器填入：工具執行秒數
 
 
 @dataclass
@@ -89,11 +92,24 @@ class Tool:
     target_host: Callable[[dict], str] | None = None
     defer: bool = False
     needs: str | None = None   # 只有另一個工具能用時才有意義（BashOutput 依附 Bash）
+    max_output: int = MAX_OUTPUT   # 模型看到的輸出上限（字元）；超過時保留頭尾，完整輸出在 trace
     render_call_fn: Callable[[dict], str] | None = None
     render_result_fn: Callable[["str | ToolOutput"], str] | None = None
+    guard_reason_fn: Callable[[dict], str | None] | None = None   # 回傳詢問理由 = 每次都問，「一律允許」與 auto 分類器都不涵蓋
+    # 權限上不算修改、但這次呼叫可能間接改到檔案（例如 Agent 啟動會寫檔的子 agent）：回傳 True 時執行前先拍檢查點
+    changes_files_fn: Callable[[dict], bool] | None = None
 
     def is_read_only(self, args: dict) -> bool:
         return self.read_only_fn(args) if self.read_only_fn else self.read_only
+
+    def changes_files(self, args: dict) -> bool:
+        """這次呼叫可能改到工作目錄的檔案（/rewind 要能還原）。"""
+        if self.changes_files_fn is not None:
+            return bool(self.changes_files_fn(args))
+        return self.kind in ("edit", "bash", "git_merge") and not self.is_read_only(args)
+
+    def guard_reason(self, args: dict) -> str | None:
+        return self.guard_reason_fn(args) if self.guard_reason_fn else None
 
     def render_call(self, args: dict) -> str:
         """一行的呼叫摘要，例如 `Read(src/app.py)`；工具可用 render_call_fn 自訂。"""
@@ -152,6 +168,16 @@ def resolve_path(workdir: Path, path: str) -> Path:
     return (p if p.is_absolute() else workdir / p).resolve()
 
 
+ENV_TEMPLATE_NAMES = (".env.example", ".env.sample", ".env.template")   # 只放範例值，可以讀
+
+
+def is_secret_env_name(name: str) -> bool:
+    """檔名是 .env 或 .env.*（放金鑰的檔案），範本檔 .env.example／.env.sample／.env.template 除外。
+    Windows 會把 ".env:資料流"、".env."、".env "（結尾的點與空白）當成同一個檔案，所以先正規化再比對。"""
+    name = name.split(":")[0].rstrip(" .").lower()
+    return (name == ".env" or name.startswith(".env.")) and name not in ENV_TEMPLATE_NAMES
+
+
 def _rel(workdir: Path, p: Path) -> str:
     try:
         return p.relative_to(workdir).as_posix()
@@ -168,9 +194,20 @@ def _async(fn):
 
 
 def truncate(text: str, limit: int = MAX_OUTPUT) -> str:
+    """工具自己指定的上限（WebFetch 的 max_chars、瀏覽器頁面文字）：只留開頭。一般輸出交給 limit_output。"""
     if len(text) <= limit:
         return text
     return text[:limit] + f"\n... (output truncated, {len(text) - limit} more chars)"
+
+
+def limit_output(text: str, limit: int = MAX_OUTPUT, full_path: str = "") -> str:
+    """模型看到的輸出：超過 limit 時保留開頭與結尾（錯誤訊息、測試摘要多在結尾），中間註明完整輸出在哪個檔案。"""
+    if limit <= 0 or len(text) <= limit:
+        return text
+    head = limit * 2 // 3
+    tail = limit - head
+    where = f"full output ({len(text)} chars): {full_path}" if full_path else "the full output was not saved"
+    return f"{text[:head]}\n\n... [{len(text) - limit} chars omitted; {where}] ...\n\n{text[-tail:]}"
 
 
 def obj(properties: dict, required: list[str] | None = None) -> dict:

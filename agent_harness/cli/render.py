@@ -34,6 +34,7 @@ _GLYPH_FALLBACK = {
     "⏺": "*", "⎿": ">", "✻": "*", "✗": "x", "✓": "+", "✱": "*", "○": "o", "✉": "M",
     "·": ".", "…": "...", "≥": ">=", "≤": "<=", "→": "->", "█": "#", "─": "-",
     "═": "=", "╭": "+", "╮": "+", "╰": "+", "╯": "+", "│": "|", "—": "-",
+    "●": "#", "◎": "-", "■": "#", "❯": ">",
 }
 
 
@@ -270,7 +271,7 @@ class JsonOutput:
 
 STOP_LABELS = {"end_turn": "完成", "interrupted": "已中斷", "max_turns": "達輪數上限",
                "token_budget": "達 token 預算", "blocked": "被 hook 擋下",
-               "hook_stop": "hook 要求停止", "error": "出錯"}
+               "hook_stop": "hook 要求停止", "stop_blocked": "Stop hook 不放行", "error": "出錯"}
 
 
 class Renderer:
@@ -364,8 +365,11 @@ class Renderer:
         return ch if can_print(self.console, ch) else _GLYPH_FALLBACK.get(ch, "?")
 
     def end_stream(self) -> None:
-        if self._kind == "thinking" and not self.show_thinking and self._thinking_chars:
-            self._line(f"✻ 思考 {self._thinking_chars} 字（/thinking 顯示）", "dim italic")
+        hidden = self._thinking_chars if self._kind == "thinking" and not self.show_thinking else 0
+        self._kind = None
+        self._thinking_chars = 0
+        if hidden:
+            self._line(f"✻ 思考 {hidden} 字（/thinking 顯示）", "dim italic")
         if self._mid_line:
             self.console.print()
             self._mid_line = False
@@ -373,8 +377,6 @@ class Renderer:
             if self.console.is_terminal:
                 self.console.file.write("\x1b[2K\r")
             self._on_status_line = False
-        self._kind = None
-        self._thinking_chars = 0
         update_ui(self.ui_store, is_streaming=False)
 
     def _prefix(self, agent: str) -> str:

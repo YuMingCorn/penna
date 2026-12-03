@@ -94,11 +94,24 @@ class PermissionDecision(Event):
 
 
 @dataclass(kw_only=True)
+class UserQuestion(Event):
+    """模型用 AskUser 工具問使用者的問題。消費端（終端機或網頁）接著會被 ctx.ask_user 回呼取得答案。
+    options 是 0 到 4 個簡短選項；使用者也可以自己打字回答。"""
+    tool_call_id: str
+    question: str
+    options: list[str] = field(default_factory=list)
+    type: ClassVar[str] = "user_question"
+
+
+@dataclass(kw_only=True)
 class ToolResult(Event):
     tool_call_id: str
     name: str
-    content: str
+    content: str                    # 模型看到的內容（可能已保留頭尾截短）
     is_error: bool = False
+    exit_code: int | None = None
+    duration_s: float = 0.0
+    output_path: str = ""           # 完整原始輸出的 trace 檔案；沒有 trace 時為空
     type: ClassVar[str] = "tool_result"
 
 
@@ -282,6 +295,28 @@ class RepetitionWarning(Event):
 
 
 @dataclass(kw_only=True)
+class MemorySelected(Event):
+    """這次請求挑進上下文的記憶（至少一則才送）。memories 的每一項是 {scope, slug, name, path}，與 MemoryLoaded hook 相同；
+    candidates 是當時掃到的記憶總數；method 是最後一步怎麼挑的：model（模型挑，含模型明確回空清單）、
+    keyword（沒有模型，或模型出錯、回覆無效時改用關鍵字評分）、always_load（名額全被 always_load 佔滿，沒有評分這一步）。"""
+    memories: list[dict[str, str]]
+    candidates: int
+    method: Literal["model", "keyword", "always_load"]
+    type: ClassVar[str] = "memory_selected"
+
+
+@dataclass(kw_only=True)
+class SkillLoaded(Event):
+    """一次 Skill 載入。via：tool（模型呼叫 Skill 工具）或 slash（使用者打 /<skill 名稱>，
+    這個事件在請求開始前寫進存檔，所以排在那次 request 紀錄之前）。source 是 Skill 所在那層（personal / project）。"""
+    name: str
+    source: str
+    path: str
+    via: Literal["tool", "slash"]
+    type: ClassVar[str] = "skill_loaded"
+
+
+@dataclass(kw_only=True)
 class StreamDone(Event):
     """模型串流的結束標記。finish_reason=repetition_abort 時 alert 是 RepetitionAlert（可能為 None）。"""
     finish_reason: str = "stop"
@@ -334,6 +369,14 @@ class TerminalBlocked:
 
 
 @dataclass(frozen=True, kw_only=True)
+class TerminalStopBlocked:
+    """Stop hook（完成檢查）擋到 max_stop_continuations 次仍不放行：模型說完成了，但檢查沒過。"""
+    kind: Literal["stop_blocked"] = "stop_blocked"
+    stop_reason: Literal["stop_blocked"] = "stop_blocked"
+    reason: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
 class TerminalError:
     kind: Literal["error"] = "error"
     stop_reason: Literal["error"] = "error"
@@ -341,7 +384,7 @@ class TerminalError:
 
 
 Terminal = (TerminalCompleted | TerminalInterrupted | TerminalTokenBudget | TerminalHookStop
-            | TerminalMaxTurns | TerminalBlocked | TerminalError)
+            | TerminalMaxTurns | TerminalBlocked | TerminalStopBlocked | TerminalError)
 
 _TERMINALS: dict[str, type] = {
     "end_turn": TerminalCompleted, "completed": TerminalCompleted,
@@ -350,6 +393,7 @@ _TERMINALS: dict[str, type] = {
     "hook_stop": TerminalHookStop,
     "max_turns": TerminalMaxTurns,
     "blocked": TerminalBlocked,
+    "stop_blocked": TerminalStopBlocked,
     "error": TerminalError,
 }
 
@@ -367,7 +411,8 @@ def make_terminal(stop_reason: str, **kwargs: Any) -> Terminal:
 
 @dataclass(kw_only=True)
 class Done(Event):
-    """一次請求結束。stop_reason: end_turn | max_turns | token_budget | blocked | hook_stop | error | interrupted
+    """一次請求結束。stop_reason: end_turn | max_turns | token_budget | blocked | hook_stop | stop_blocked | error
+    | interrupted
     terminal：對應的 Terminal 變體；沒給時依 stop_reason 自動建立（舊呼叫端不用改）。"""
     final_text: str
     stop_reason: str

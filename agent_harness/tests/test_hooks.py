@@ -200,6 +200,9 @@ async def test_stop_hook_makes_model_continue_with_cap(tmp_path):
     ctx2.hooks.add("Stop", lambda p: HookOutcome(block=True, reason="again"))
     events = await collect(query("x", ctx=ctx2, session=s2))
     assert events[-1].turns == 1 + ctx2.max_stop_continuations
+    # 擋到上限仍不放行：檢查沒過，不能記成完成
+    assert events[-1].stop_reason == "stop_blocked"
+    assert events[-1].terminal == ev.TerminalStopBlocked(reason="again")
 
 
 @pytest.mark.asyncio

@@ -21,17 +21,21 @@ Bash 複合指令（&& ; | ||）會拆段：deny/ask 任一段命中即生效，
   dontAsk            全部允許、不提示使用者，但每次仍發出 PermissionDecision 記錄
   auto               本來要詢問的呼叫交給對話分類器（LLM）決定；失敗或回 ASK 就退回詢問
 規則層永遠優先於模式；建立團隊成員與合併 worktree（NO_ALWAYS_KINDS）在任何模式下都要使用者親自確認。
+讀取 .env 或 .env.*（Read／Grep 指向它，或 Bash 指令提到它；.env.example、.env.sample、.env.template 除外）
+和修改受保護的檔案一樣：「一律允許」與 auto 分類器都不涵蓋，bypassPermissions 與 dontAsk 照舊放行。
+寫入或刪除使用者層級記憶（Memory 的 scope=user，所有專案共用）同樣如此；這類呼叫由工具的 guard_reason 指定。
 """
 
 from __future__ import annotations
 
+import fnmatch
 import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Callable, Literal, Protocol
 
-from ..tools.base import Tool
+from ..tools.base import Tool, is_secret_env_name
 from ..tools.web import url_host
 from .bash_policy import (
     DENY_PATTERNS,
@@ -43,12 +47,15 @@ from .bash_policy import (
     READ_ONLY_WINDOWS,
     SEGMENT_SPLIT,
     _bash_spec_matches,
-    _head,
     _looks_like_path,
-    _segment_read_only,
     bash_outside_paths,
     bash_segments,
+    command_index,
+    exact_rule_spec,
     is_read_only_bash,
+    prefix_rule_covers,
+    runs_never_always,
+    runs_other_commands,
     split_words,
 )
 
@@ -140,6 +147,31 @@ def _strip_anchor(path: PurePath) -> tuple[str, str]:
 PROTECTED_NAMES = ("agents.md", "agent.md")
 ORDINARY_AGENT_DIRS = ("worktrees", "plans")   # .agent/ 底下不受保護的子資料夾
 PROTECTED_REASON = "修改 giga 設定、git 或 .env 這類檔案"
+SECRET_ENV_REASON = "讀取 .env 這類放金鑰的檔案"
+_GLOB_CHARS = re.compile(r"[*?\[]")
+
+
+def _bash_mentions_secret_env(cmd: str) -> bool:
+    """指令裡有任何一個詞指向 .env 或 .env.*：cat .env、type sub\\.env、--env-file=.env、<.env、HEAD:.env、
+    cat .e"nv"、cat .e*。範本檔（.env.example 等）不算。遞迴搜尋（grep -r KEY .）看不出檔名，不在這裡處理。"""
+    for seg in bash_segments(cmd):
+        try:
+            words = split_words(seg)
+        except ValueError:
+            continue
+        for w in words[1:]:
+            if w.startswith("-"):   # --env-file=.env、-Path:.env 取等號或冒號後面
+                w = re.split(r"[=:]", w, maxsplit=1)[1] if re.search(r"[=:]", w) else ""
+            w = w.lstrip("<").replace('"', "").replace("'", "")
+            for name in {re.split(r"[\\/]", w)[-1], re.split(r"[\\/:]", w)[-1]}:
+                if is_secret_env_name(name):
+                    return True
+                low = name.lower()   # 以點開頭的萬用字元（.e*、.*）會展開成 .env；只攔這種：sh／bash 的 * 不含點檔，
+                # 但 PowerShell 與 cmd 的 * 含點檔（Get-Content *、type *.env）——看不出殼層，這裡不處理，列在已知缺口
+                if low.startswith(".") and _GLOB_CHARS.search(low) and any(
+                        fnmatch.fnmatchcase(c, low) for c in (".env", ".env.local")):
+                    return True
+    return False
 
 
 def path_spec_matches(spec: str, path: PurePath, workdir: Path) -> bool:
@@ -229,6 +261,17 @@ class PermissionEngine:
             return bool(host) and (host == dom or host.endswith("." + dom))
         return False
 
+    def _plain_read_only(self, segment: str) -> bool:
+        """這一段單獨執行時不用規則就會放行：唯讀、不碰工作區外的路徑，也不讀 .env 這類金鑰檔
+        （npm run:* 不能順便放行 npm run build && cat .env）。"""
+        return (is_read_only_bash(segment) and not bash_outside_paths(segment, self.workdir)
+                and not _bash_mentions_secret_env(segment))
+
+    def _allows(self, rule: Rule, tool: Tool, args: dict, segment: str) -> bool:
+        """允許規則放不放行這一段：先照一般方式比對，Bash 的前綴規則再看前綴之後的部分（prefix_rule_covers）。"""
+        return (self._match_call(rule, tool, args, segment)
+                and (tool.kind != "bash" or rule.spec is None or prefix_rule_covers(rule.spec, segment)))
+
     def hidden(self, tool: Tool) -> bool:
         """沒有範圍的 deny 規則（例如 "Bash"）整個擋掉的工具：不送給模型，免得小模型一直呼叫、一直被拒絕。"""
         return any(r.spec is None and self._rule_applies(r, tool) for r in self.deny)
@@ -250,7 +293,9 @@ class PermissionEngine:
             return None
         hit = None
         for seg in segs:
-            hit = next((r for r in rules if self._match_call(r, tool, args, seg)), None)
+            if self._plain_read_only(seg):
+                continue   # 自己就會放行的唯讀段（npm run build | tail 的 tail）不需要規則
+            hit = next((r for r in rules if self._allows(r, tool, args, seg)), None)
             if hit is None:
                 return None
         return hit
@@ -300,6 +345,22 @@ class PermissionEngine:
                 return True
         return name in PROTECTED_NAMES or name == ".env" or name.startswith(".env.")
 
+    def _secret_env(self, tool: Tool, args: dict) -> bool:
+        """讀取 .env 或 .env.*（範本 .env.example 等除外）：Read/Grep/Glob 的目標是這個檔案，
+        或 Bash 指令的任何一個詞指向它。不限工作資料夾內；資料夾搜尋會自己略過這些檔案，不在這裡問。"""
+        if tool.kind == "bash":
+            return _bash_mentions_secret_env(str(args.get("command", "")))
+        if tool.kind == "read":
+            path = tool.target_path(args, self.workdir)
+            return path is not None and is_secret_env_name(path.name)
+        return False
+
+    def _guarded(self, tool: Tool, args: dict) -> bool:
+        """「一律允許」與 auto 分類器都不涵蓋、每次都問的呼叫：修改受保護的檔案、讀取 .env 這類金鑰檔，
+        或工具自己指定每次都問的呼叫（Tool.guard_reason，例如寫入使用者層級記憶）。"""
+        return ((tool.kind == "edit" and self._protected(tool, args)) or self._secret_env(tool, args)
+                or tool.guard_reason(args) is not None)
+
     def _rule_check(self, tool: Tool, args: dict) -> Decision | None:
         """規則層與模式層：回傳最終判定，或 None 表示要看各類工具預設。
         deny 規則、硬拒絕清單、工具自帶放行、plan 模式永遠優先於後續的模式。"""
@@ -323,8 +384,8 @@ class PermissionEngine:
         if source is not None and (r := self._any(self.ask, READ_PROBE, source)):
             return Decision("ask", f"來源檔命中 ask 規則 {r}", "rule")
         allowed = self.allow + self._session_rules()
-        if tool.kind == "edit" and self._protected(tool, args):
-            allowed = self.allow   # giga 設定、git、.env、專案說明檔：「一律允許」按鈕不涵蓋，每次都問
+        if self._guarded(tool, args):
+            allowed = self.allow   # giga 設定、git、.env、專案說明檔、讀 .env、使用者層級記憶：「一律允許」按鈕不涵蓋，每次都問
         if r := self._all_allowed(allowed, tool, args):
             # 「允許 Edit」只放行寫入；要讀工作區外的來源檔，還是要有 Read 的 allow 規則，否則照一般讀取先問
             if (source is not None and not self._inside(READ_PROBE, source)
@@ -350,7 +411,7 @@ class PermissionEngine:
         context 是目前的對話（role/content），只給分類器看，規則層不看。"""
         d = self.check(tool, args)
         if d.verdict == "ask" and self.effective_mode == "auto" and d.source != "rule" \
-                and not (tool.kind == "edit" and self._protected(tool, args)):   # 受保護的檔案不交給分類器
+                and not self._guarded(tool, args):   # 受保護的檔案、.env 金鑰檔、使用者層級記憶不交給分類器
             return await self._classify(tool, args, context or [])
         return d
 
@@ -390,6 +451,10 @@ class PermissionEngine:
         return Decision(verdict, reason, "classifier", record=True)
 
     def _default(self, tool: Tool, args: dict) -> Decision:
+        if self._secret_env(tool, args):   # 任何模式（dontAsk 另當別論，見 _dont_ask）都問；Bash 不論是否唯讀
+            return Decision("ask", SECRET_ENV_REASON, "default")
+        if (reason := tool.guard_reason(args)) is not None:   # 工具自己指定每次都問，理由由工具給
+            return Decision("ask", reason, "default")
         if tool.kind == "read":
             return Decision("allow", "", "default") if self._inside(tool, args) else \
                 Decision("ask", "讀取工作區之外的路徑", "default")
@@ -430,6 +495,8 @@ class PermissionEngine:
         """使用者選「一律允許」時要新增的規則。空清單 = 這個呼叫不提供一律允許（例如 rm）。"""
         if self.managed_rules_only:
             return []   # 管理者只允許設定檔裡的規則：記不住，就不提供按鈕
+        if self._guarded(tool, args):
+            return []   # 受保護的檔案、讀 .env、使用者層級記憶：按鈕規則不涵蓋，提供了也沒用
         if tool.kind == "bash":
             rules: list[Rule] = []
             for seg in bash_segments(str(args.get("command", ""))):
@@ -439,16 +506,37 @@ class PermissionEngine:
                     return []
                 if not words:
                     continue
-                if _head(words) in NEVER_ALWAYS or any(re.search(p, seg) for p in DENY_PATTERNS):
+                if (runs_never_always(seg, words)   # env rm、ls & rm x、$(rm x) 也算 rm
+                        or any(re.search(p, seg) for p in DENY_PATTERNS)):
                     return []
-                if _segment_read_only(words) and not bash_outside_paths(seg, self.workdir):
+                if self._plain_read_only(seg):
                     continue
-                if any(self._match_call(r, tool, args, seg) for r in self.allow + self._session_rules()):
+                if any(self._allows(r, tool, args, seg) for r in self.allow + self._session_rules()):
                     continue
-                prefix = words[0]
-                if len(words) > 1 and re.fullmatch(r"[A-Za-z][\w:.-]*", words[1]) and not _looks_like_path(words[1]):
-                    prefix += " " + words[1]
-                rule = Rule(tool.name, f"{prefix}:*")
+                # 前綴取得盡量窄，不靠清單猜哪些指令會執行參數：指令名稱後面連續的普通詞全部寫進前綴，
+                # 再加上第一個路徑（要執行的腳本），遇到選項、引號或 NAME=值 就停。
+                # git commit -m x → git commit:*；npm run test -- -k a → npm run test:*；python tests/x.py →
+                # python tests/x.py:*（不涵蓋 python -c）；bundle exec rspec → bundle exec rspec:*。
+                # 只記整段原文的情況：後面沒有詞或下一個詞就是選項（git → git:*、git -C . status → git:* 會放行
+                # git reset）；選項寫在前面的執行器（docker exec -it c sh、timeout 5 x、bash -c）；env 帶選項。
+                # FOO=1 與 env X=1 會一起寫進前綴。
+                start = command_index(words)
+                cmd = words[start:] if start >= 0 else []
+                n = 1
+                while n < len(cmd) and re.fullmatch(r"[A-Za-z][\w:.-]*", cmd[n]) and not _looks_like_path(cmd[n]):
+                    n += 1
+                stop = cmd[n] if n < len(cmd) else ""
+                if stop and _looks_like_path(stop) and not stop.startswith("-"):
+                    n += 1
+                elif stop and not stop.startswith("-"):
+                    n = 0   # 停在不是選項、也不是路徑的詞（nixpkgs#hello、'a b'）：看不出它是什麼，只記整段原文
+                rule = Rule(tool.name, exact_rule_spec(seg))
+                if not runs_other_commands(cmd) and n >= 2:
+                    spec = " ".join(words[:start + n]) + ":*"
+                    # 比對時連這一段都不放行的前綴（帶 > 檔案、uniq IN OUT、去掉引號後對不上原文的 'a b' x），
+                    # 給了也是按完下一次又問：改記整段原文
+                    if _bash_spec_matches(spec, seg) and prefix_rule_covers(spec, seg):
+                        rule = Rule(tool.name, spec)
                 if rule not in rules:
                     rules.append(rule)
             return rules
@@ -458,8 +546,6 @@ class PermissionEngine:
             source = self._read_source(tool, args)
             if source is not None and not self._inside(READ_PROBE, source):
                 return []   # 來源檔在工作資料夾外：記住 Edit 也不會讓下一次不問
-            if self._protected(tool, args):
-                return []   # giga 設定、git、.env：按鈕規則不涵蓋，提供了也沒用
             return [Rule("Edit", "./**")] if self._inside(tool, args) else []
         if tool.kind in NO_ALWAYS_KINDS:
             return []
@@ -476,10 +562,11 @@ class PermissionEngine:
         rules = self.suggest_rules(tool, args)
         if not rules and tool.kind in NO_ALWAYS_KINDS:
             return []
-        if not rules and tool.kind == "edit":
-            return []   # 工作資料夾外或受保護的檔案：不記，每次都問
+        if not rules and (tool.kind == "edit" or self._guarded(tool, args)):
+            return []   # 工作資料夾外或受保護的檔案、.env 金鑰檔、使用者層級記憶：不記，每次都問
         if not rules:
-            rules = [Rule(tool.name, str(args.get("command", ""))) if tool.kind == "bash" else Rule(tool.name)]
+            rules = [Rule(tool.name, exact_rule_spec(str(args.get("command", "")))) if tool.kind == "bash"
+                     else Rule(tool.name)]
             self.session_allow.extend(rules)
             return rules
         self.session_allow.extend(r for r in rules if r not in self.session_allow)

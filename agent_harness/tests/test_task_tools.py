@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 
 from agent_harness.task.store import TaskStore
-from agent_harness.tools import JobManager, ToolContext
+from agent_harness.tools import ToolContext
+from agent_harness.tools.bash import JobManager
 from agent_harness.tools.tasks import task_tools
 
 

@@ -34,7 +34,7 @@ def tree(tmp_path):
     return home, repo, sub
 
 
-def test_instruction_order_agents_after_claude(tree):
+def test_instruction_order_from_home_down_to_workdir(tree):
     home, repo, sub = tree
     paths = [p.relative_to(home).as_posix() for p in instruction_paths(sub, home) if p.is_relative_to(home)]
     assert paths == [".agent/AGENTS.md", "repo/.agent/AGENTS.md", "repo/AGENTS.md", "repo/sub/agent.md"]

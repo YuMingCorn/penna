@@ -5,6 +5,9 @@ Serves GET /v1/models and streaming POST /v1/chat/completions. A script is a lis
   {"tool_calls": [{"name": "Write", "raw_arguments": "{not json"}]}             deliberately invalid arguments
   {"text": "final answer"}                                                       a final text turn
   optional key "prompt_tokens": int forces the reported prompt tokens for that turn.
+  {"classifier": "ALLOW <reason>"}   not a turn: the text the stub sends back to permission-classifier calls
+                                     (auto mode). The last such entry wins; without one the classifier gets AUX_TEXT,
+                                     which holds no verdict, so giga falls back to asking (a denial in -p).
 Requests without a "tools" list (summary or classifier calls) get a canned text and do not use up a turn.
 When the script is exhausted the stub answers with a flagged final text. It records a summary of every request.
 It never records request headers, so a key sent by a caller cannot be stored.
@@ -19,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 AUX_TEXT = "Stub summary: earlier steps were completed; continue the current request."
 EXHAUSTED_TEXT = "(stub script exhausted)"
+CLASSIFIER_PREFIX = "You are a permission classifier"   # agent_harness/model/classifier.py SYSTEM
 
 
 def _text_of(content) -> str:
@@ -35,7 +39,8 @@ class ScriptedStub(ThreadingHTTPServer):
 
     def __init__(self, turns: list[dict], *, overhead_tokens: int = 3000, port: int = 0):
         super().__init__(("127.0.0.1", port), _Handler)
-        self.turns = list(turns)
+        self.turns = [t for t in turns if "classifier" not in t]
+        self.classifier_text = next((str(t["classifier"]) for t in reversed(turns) if "classifier" in t), AUX_TEXT)
         self.overhead_tokens = overhead_tokens
         self.cursor = 0
         self.exhausted = 0
@@ -116,7 +121,9 @@ class _Handler(BaseHTTPRequestHandler):
             "n_tools": len(req.get("tools") or []), "last_role": last.get("role"),
             "last_excerpt": _text_of(last.get("content"))[:200], "est_prompt_tokens": est}
         if aux:
-            turn, idx = {"text": AUX_TEXT}, None
+            first = _text_of(msgs[0].get("content")) if msgs and msgs[0].get("role") == "system" else ""
+            rec["classifier"] = first.startswith(CLASSIFIER_PREFIX)
+            turn, idx = {"text": srv.classifier_text if rec["classifier"] else AUX_TEXT}, None
         else:
             turn, idx = srv.next_turn()
             if turn is None:

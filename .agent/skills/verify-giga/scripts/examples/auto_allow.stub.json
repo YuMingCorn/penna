@@ -1,0 +1,5 @@
+[
+  {"classifier": "ALLOW the user asked for this file inside the workspace"},
+  {"tool_calls": [{"name": "Write", "arguments": {"file_path": "hello.txt", "content": "hello from the stub\n"}}]},
+  {"text": "Created hello.txt."}
+]

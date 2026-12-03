@@ -13,7 +13,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .base import Tool, ToolContext, _async, _rel, obj, resolve_path, truncate
+from .base import Tool, ToolContext, _async, _rel, is_secret_env_name, obj, resolve_path
 from .documents import (BINARY_DOCUMENTS, DocumentError, decode_text, document_lines, document_suffix,
                         looks_binary)
 
@@ -49,7 +49,7 @@ def _read(args: dict, ctx: ToolContext) -> str:
     rest = len(lines) - (start + len(chunk))
     if rest > 0:
         body += f"\n... ({rest} more lines; use offset={start + len(chunk) + 1})"
-    return truncate(body) + note
+    return body + note   # 過長時由執行器保留頭尾（結尾的 offset 提示會留著）
 
 
 def _refuse_document(p: Path) -> str:
@@ -366,6 +366,7 @@ def _edit(args: dict, ctx: ToolContext) -> str:
 
 PRUNE_DIRS = frozenset({".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
                         ".pytest_cache", ".ruff_cache", ".tox", ".hypothesis", ".idea", ".eggs"})
+RECORD_DIRS = frozenset({"sessions", "traces"})   # 只在 .agent 底下才略過
 _MAGIC = re.compile(r"[*?\[]")
 
 
@@ -394,9 +395,12 @@ def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_dep
                     continue
                 try:
                     if e.is_dir(follow_symlinks=False):
+                        # .agent/sessions、.agent/traces 是執行紀錄（可能很大）：走訪略過，要看就把 path 指進去
+                        if e.name in RECORD_DIRS and os.path.basename(d) == ".agent":
+                            continue
                         if e.name not in skip and (max_depth is None or depth < max_depth):
                             stack.append((e.path, depth + 1))
-                    elif e.is_file():
+                    elif e.is_file() and not is_secret_env_name(e.name):   # 走訪不列 .env 金鑰檔；要看就直接指定檔案
                         yield e
                 except OSError:
                     continue
@@ -500,6 +504,8 @@ def _grep(args: dict, ctx: ToolContext) -> str:
             cmd += ["-C", str(context)]
         if file_glob:
             cmd += ["--glob", file_glob]
+        if base.is_dir():   # 排除 glob 要放在使用者的 glob 後面（後面的優先）；否則 glob="*" 會讓 rg 連 .env 都搜
+            cmd += ["--glob", "!.env", "--glob", "!.env.*"]
         cmd += ["--", pattern, str(base)]
         r = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, errors="replace")
         if r.returncode == 1:
@@ -516,7 +522,7 @@ def _grep(args: dict, ctx: ToolContext) -> str:
         return "(no matches)"
     if len(lines) > limit:
         lines = lines[:limit] + [f"... ({len(lines) - limit} more matches)"]
-    return truncate("\n".join(lines))
+    return "\n".join(lines)   # 過長時由執行器保留頭尾
 
 
 GREP_MODES = ("content", "files_with_matches", "count")
@@ -598,12 +604,14 @@ def file_tools() -> list[Tool]:
                  ["file_path", "old_string", "new_string"]),
              _async(_edit), kind="edit", path_arg="file_path"),
         Tool("Glob", ('Find files by glob pattern (e.g. "**/*.py"), newest first. Skips .git, .venv, '
-                      "node_modules, caches and directories named in .gitignore unless path points inside one."),
+                      "node_modules, caches and directories named in .gitignore unless path points inside one. "
+                      "Skips .env and .env.* files (templates such as .env.example are listed)."),
              obj({"pattern": {"type": "string"}, "path": {"type": "string", "description": "Directory to search."}},
                  ["pattern"]),
              _async(_glob), kind="read", read_only=True, path_arg="path"),
         Tool("Grep", ("Search file contents with a regular expression (ripgrep syntax). Skips hidden, ignored "
-                      "and binary files."),
+                      "and binary files, and never searches .env and .env.* files inside a directory; "
+                      "to search one, set path to that file (the user is asked first)."),
              obj({"pattern": {"type": "string"}, "path": {"type": "string"},
                   "glob": {"type": "string", "description": 'Only files matching this glob, e.g. "*.py".'},
                   "ignore_case": {"type": "boolean"},

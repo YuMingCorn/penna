@@ -449,7 +449,7 @@ class ProjectContext:
         from .memory import render_selected_memories, select_relevant_memories
 
         picked = await select_relevant_memories(self.memories, user_prompt, model, max_selected)
-        return render_selected_memories(picked)
+        return render_selected_memories(picked.entries)
 
     def section_texts(self, tool_names: Iterable[str] | None = None) -> list[tuple[str, str]]:
         """專案上下文拆成 (區塊名稱, 文字)。用這個估 token；`prompt_sections()` 就是把它們

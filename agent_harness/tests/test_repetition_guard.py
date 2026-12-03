@@ -130,7 +130,7 @@ def test_channels_are_independent():
 
 # ── 失控長度 ─────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("channel", CHANNELS)
+@pytest.mark.parametrize("channel", ["thinking", "text"])
 def test_runaway_output_aborts_each_channel(channel):
     d = RepetitionDetector(RepetitionConfig(max_channel_chars=500))
     total = 0
@@ -145,6 +145,21 @@ def test_runaway_output_aborts_each_channel(channel):
     assert alert.channel == channel and alert.repeat_count == 0
     assert alert.reason.startswith("runaway") and "500" in alert.reason
     assert total > 500 and total - len(line) <= 500
+
+
+def test_large_tool_arguments_are_not_a_runaway():
+    """一次 Write 50k 字的檔案：長度不代表失控，不能中止請求。"""
+    d = RepetitionDetector(RepetitionConfig())
+    body = "".join(f"line {i}: {i * 7919 % 104729}\\n" for i in range(4000))   # JSON 字串裡的換行是 \\n
+    assert len(body) > 50_000
+    chunks = [body[k:k + 97] for k in range(0, len(body), 97)]
+    assert all(d.feed("tool_args", c) is None for c in chunks)
+
+
+def test_tool_argument_line_loop_still_aborts():
+    d = RepetitionDetector(RepetitionConfig())
+    alerts = [d.feed("tool_args", "    print('the same line again')\\n") for _ in range(20)]
+    assert any(a is not None and a.channel == "tool_args" for a in alerts)
 
 
 def test_runaway_limit_zero_disables_length_check():

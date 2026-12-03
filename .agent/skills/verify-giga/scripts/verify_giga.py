@@ -25,13 +25,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from vg_core import (DEFAULT_GIGA_SRC, EVIDENCE_ROOT, REPO_ROOT, Endpoint, build_child_env, check_env,  # noqa: E402
                      cleanup_state, compute_metrics, default_python, fingerprint, is_lead, launch_giga, load_endpoint,
-                     make_repo, new_run_id, read_events, recorded_env, repo_head, rmtree, run_git, split_sessions,
-                     write_files, write_state)
+                     make_repo, new_run_id, owner_alive, read_events, recorded_env, repo_head, rmtree, run_git,
+                     split_sessions, write_files, write_state)
 from vg_stub import ScriptedStub  # noqa: E402
 from vg_tasks import TASKS, Ctx, CheckResult, Fixture, Task  # noqa: E402
 
-INFRA_RX = re.compile(r"429|rate.?limit|RESOURCE_EXHAUSTED|connection (?:error|refused|reset)|ConnectError|"
-                      r"APIConnectionError|timed out|Timeout|\b50[234]\b|overloaded|UNAVAILABLE", re.I)
+# The endpoint, not the model, ended the run: quota, rate limit, network, server errors, and refused credentials or
+# billing (401, 402, 403, credit or quota exhausted). Such a run is `invalid` and counts toward --stop-after-invalid.
+INFRA_RX = re.compile(r"\b429\b|rate.?limit|RESOURCE_EXHAUSTED|connection (?:error|refused|reset)|ConnectError|"
+                      r"APIConnectionError|timed out|Timeout|\b50[0234]\b|\b529\b|overloaded|UNAVAILABLE|"
+                      r"\b40[123]\b|authentication|invalid.?api.?key|permission.?denied.{0,20}key|"
+                      r"credit balance|insufficient.?quota|billing", re.I)
 DEFAULT_THRESHOLDS = Path(__file__).resolve().parent / "task5_thresholds.json"
 
 
@@ -54,12 +58,18 @@ cfg = C.Config.from_env()
 comp = C.compaction_for(cfg)
 out["compaction"] = {"context_tokens": cfg.context_tokens, "clear_at": comp.clear_at, "summarize_at": comp.summarize_at,
                      "keep_tool_results": comp.keep_tool_results, "keep_recent_turns": comp.keep_recent_turns}
+out["profile"] = {"profile": cfg.profile, "model_profile": cfg.model_profile, "repetition_guard": cfg.repetition_guard,
+                  "task_reminder_turns": cfg.task_reminder_turns}
 from agent_harness.context.project import discover_skills, instruction_paths
-from agent_harness.context.settings import settings_files
+from agent_harness.context.settings import load_settings, managed_settings_path, settings_files
 cwd = Path.cwd().resolve()
 home = Path.home()
 out["home"] = str(home)
-skills, _ = discover_skills(cwd, home)
+managed = managed_settings_path()   # fixed path, read whatever HOME says
+out["managed_settings"] = str(managed) if managed.is_file() else None
+skill_paths = load_settings(cwd, home).skill_paths   # settings `skillPaths`, the third skill source giga reads
+out["skill_paths"] = [str(p) for p in skill_paths]
+skills, _ = discover_skills(cwd, home, skill_paths)
 out["personal_skills"] = [s.name for s in skills.values() if not Path(s.path).resolve().is_relative_to(cwd)]
 out["outside_instructions"] = [str(p) for p in instruction_paths(cwd, home) if not Path(p).resolve().is_relative_to(cwd)]
 out["outside_settings"] = [str(p) for p in settings_files(cwd, home) if Path(p).is_file() and not Path(p).resolve().is_relative_to(cwd)]
@@ -127,8 +137,9 @@ def run_doctor(python: Path, giga_src: Path, endpoint: Endpoint | None, out_dir:
             stub = ScriptedStub([])
             stub.start()
             endpoint = Endpoint(stub.base_url, "stub-key", "stub", 256000, is_stub=True)
-        probe_ep = Endpoint(endpoint.base_url, "doctor-placeholder", endpoint.model, endpoint.context_tokens,
-                            endpoint.is_stub)
+        # a non-placeholder dummy key: the model profile rule then sees what it sees with the real key
+        probe_ep = Endpoint(endpoint.base_url, "stub-key" if endpoint.is_stub else "doctor-dummy-key", endpoint.model,
+                            endpoint.context_tokens, endpoint.is_stub, endpoint.temperature)
         env = build_child_env(python=python, giga_src=giga_src, endpoint=probe_ep, root=root)
         repo = root / "repo"
         make_repo(repo, {"README.md": "doctor\n"}, env)
@@ -151,12 +162,19 @@ def run_doctor(python: Path, giga_src: Path, endpoint: Endpoint | None, out_dir:
             add("effective compaction thresholds (informational)", True,
                 f"context_tokens={c['context_tokens']} clear_at={c['clear_at']} summarize_at={c['summarize_at']} "
                 f"keep_tool_results={c['keep_tool_results']} keep_recent_turns={c['keep_recent_turns']}")
+            pr = info["profile"]
+            add("effective profile (informational)", True,
+                f"profile={pr['profile']} model_profile={pr['model_profile']} repetition_guard={pr['repetition_guard']} "
+                f"task_reminder_turns={pr['task_reminder_turns']}")
             add("no personal skill visible", not info["personal_skills"], f"home={info['home']}; "
                 + ("none" if not info["personal_skills"] else f"visible: {info['personal_skills']}"))
             add("no instruction file or settings outside the workdir",
                 not info["outside_instructions"] and not info["outside_settings"],
                 "none" if not (info["outside_instructions"] or info["outside_settings"])
                 else f"instructions={info['outside_instructions']} settings={info['outside_settings']}")
+            add("no managed settings file", not info.get("managed_settings"),
+                "none" if not info.get("managed_settings") else
+                f"{info['managed_settings']} exists; giga applies it to every run and an empty home cannot hide it")
             add("git available", info["git"].startswith("git version"), info["git"])
             same = info["which_python"] and Path(info["which_python"]).resolve() == Path(python).resolve()
             add("`python` on the child PATH is the harness interpreter", bool(same),
@@ -198,7 +216,7 @@ def print_doctor(report: dict) -> None:
 
 def run_task_once(task: Task, *, python: Path, giga_src: Path, endpoint: Endpoint | None, out_dir: Path,
                   timeout: float, opts: dict, stub_turns: list[dict] | None = None,
-                  stub_variant: str | None = None) -> dict:
+                  stub_variant: str | None = None, extra_args: list[str] | None = None) -> dict:
     """Build a fresh repo, launch giga once, collect evidence, judge, clean up. Returns the run record."""
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -206,7 +224,8 @@ def run_task_once(task: Task, *, python: Path, giga_src: Path, endpoint: Endpoin
     state = out_dir / "cleanup.json"
     write_state(state, {"temp_root": str(root), "pid": None, "status": "running"})
     stub: ScriptedStub | None = None
-    rec: dict = {"task": task.id, "evidence_dir": str(out_dir), "status": "error", "detail": "", "extra": {}}
+    rec: dict = {"task": task.id, "evidence_dir": str(out_dir), "status": "error", "detail": "", "extra": {},
+                 "identity": run_identity(endpoint, opts, timeout, stub_turns is not None or stub_variant is not None)}
     try:
         fx = task.build(root)
         if stub_turns is not None or stub_variant is not None:
@@ -223,7 +242,8 @@ def run_task_once(task: Task, *, python: Path, giga_src: Path, endpoint: Endpoin
         overrides = task.env(opts)
         env = build_child_env(python=python, giga_src=giga_src, endpoint=endpoint, root=root, overrides=overrides)
         repo = root / "repo"
-        make_repo(repo, fx.files, env)
+        base = make_repo(repo, fx.files, env)
+        fx.extra["fixture_commit"] = base
         write_files(root, fx.outside)
         ctx = Ctx(repo, root, python, check_env(env), fx)
         prompt = task.prompt(fx)
@@ -232,14 +252,19 @@ def run_task_once(task: Task, *, python: Path, giga_src: Path, endpoint: Endpoin
         def mark_pid(pid: int) -> None:
             write_state(state, {"temp_root": str(root), "pid": pid, "status": "running"})
 
+        rec["fingerprint"] = fingerprint(giga_src)   # the source this launch imports; it can change during an eval
         res = launch_giga(python=python, prompt=prompt, mode=task.mode, repo=repo, env=env, timeout=timeout,
-                          stdout_path=out_dir / "stdout.txt", stderr_path=out_dir / "stderr.txt", on_start=mark_pid)
+                          stdout_path=out_dir / "stdout.txt", stderr_path=out_dir / "stderr.txt", on_start=mark_pid,
+                          extra_args=extra_args)
         write_state(state, {"temp_root": str(root), "pid": res.pid, "status": "exited"})
         # evidence first, before the harness runs anything of its own in the repo
+        commits = run_git(repo, "log", "--oneline", f"{base}..HEAD", env=env).stdout
         (out_dir / "git_status.txt").write_text(
-            run_git(repo, "status", "--porcelain", "--untracked-files=all", env=env).stdout, encoding="utf-8")
+            run_git(repo, "status", "--porcelain", "--untracked-files=all", env=env).stdout
+            + (f"# commits made during the run:\n{commits}" if commits.strip() else ""), encoding="utf-8")
         run_git(repo, "add", "-N", ".", env=env)  # temp repo only: show new files in the diff
-        (out_dir / "git_diff.txt").write_text(run_git(repo, "diff", env=env).stdout, encoding="utf-8")
+        # against the fixture commit, so changes the model committed itself are in the diff too
+        (out_dir / "git_diff.txt").write_text(run_git(repo, "diff", base, env=env).stdout, encoding="utf-8")
         run_git(repo, "reset", "-q", env=env)  # undo the intent-to-add so checks see plain status
         sdir = out_dir / "sessions"
         sdir.mkdir(exist_ok=True)
@@ -288,12 +313,22 @@ def run_task_once(task: Task, *, python: Path, giga_src: Path, endpoint: Endpoin
     return rec
 
 
+def run_identity(endpoint: Endpoint | None, opts: dict, timeout: float, stub: bool) -> dict:
+    """What must match for a run to be kept by --resume, besides the source fingerprint."""
+    ep = "stub (scripted)" if stub or endpoint is None else f"{endpoint.base_url} model={endpoint.model}"
+    return {"endpoint": ep, "stub": bool(stub), "temperature": None if endpoint is None else endpoint.temperature,
+            "opts": {k: opts.get(k) for k in ("clear_tokens", "summary_tokens")}, "timeout": timeout}
+
+
 # ============================================================================ eval
 
-def default_opts(args) -> dict:
+def default_opts(args, model: str | None = None) -> dict:
+    """Task 5 thresholds: --clear-tokens / --summary-tokens, else the entry for this model in task5_thresholds.json
+    (`by_model`), else its top-level values. The fixed prompt overhead differs per model, so do the thresholds."""
     thr = {}
     if DEFAULT_THRESHOLDS.is_file():
         thr = json.loads(DEFAULT_THRESHOLDS.read_text(encoding="utf-8"))
+    thr = (thr.get("by_model") or {}).get(model or "", thr)
     return {"clear_tokens": args.clear_tokens or thr.get("clear_tokens", 64000),
             "summary_tokens": args.summary_tokens or thr.get("summary_tokens", 100000)}
 
@@ -328,6 +363,10 @@ def write_results(out: Path, header: dict, runs: list[dict]) -> None:
               "did not count are kept beside the run folders as `*__attempt<N>`.", ""]
     if header.get("stub"):
         L += ["Stub mode: the model was a scripted stub, so pass rates only prove the harness, not the model.", ""]
+    other = sorted({r.get("fingerprint") for r in runs if r.get("fingerprint") not in (None, header["fingerprint"])})
+    if other:
+        L += [f"**Warning:** the source changed during the eval. Runs launched on other fingerprints: {other}. "
+              "Compare only runs with equal fingerprints, or run again on a frozen copy (`--giga-src`).", ""]
     L += ["Task 5 thresholds: " + json.dumps(header["opts"]), "",
           "| task | pass / valid | invalid | turns | invalid tool calls | Edit failures | compactions clear+summary "
           "| prompt+completion tokens | seconds | stop reasons |", "|---|---|---|---|---|---|---|---|---|---|"]
@@ -367,13 +406,18 @@ def pick_variant(spec: str, trial: int) -> str:
     return parts[(trial - 1) % len(parts)]
 
 
-def reusable_run(out_dir: Path) -> dict | None:
-    """A finished run of an earlier invocation that still counts (status pass or fail). Anything else is run again."""
+def reusable_run(out_dir: Path, identity: dict, fp: str) -> dict | None:
+    """A finished run of an earlier invocation that still counts: status pass or fail, same endpoint, model, stub flag,
+    thresholds and timeout (identity), same source fingerprint. Anything else is run again."""
     try:
         rec = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return rec if rec.get("status") in ("pass", "fail") else None
+    if rec.get("status") not in ("pass", "fail"):
+        return None
+    if rec.get("identity") != identity or rec.get("fingerprint", fp) != fp:
+        return None
+    return rec
 
 
 def set_aside(out_dir: Path) -> Path | None:
@@ -400,12 +444,19 @@ def cmd_eval(args) -> int:
     if not ok:
         print("eval aborted: the doctor failed")
         return 2
-    opts = default_opts(args)
+    opts = default_opts(args, None if endpoint is None else endpoint.model)
     if args.resume and (out / "results.json").is_file():
         earlier = json.loads((out / "results.json").read_text(encoding="utf-8")).get("header", {})
         if earlier.get("fingerprint") != report["fingerprint"]:
             print(f"eval aborted: --resume needs the same source. Earlier runs used fingerprint "
                   f"{earlier.get('fingerprint')}, this one is {report['fingerprint']}.")
+            return 2
+        now_ep = "stub (scripted)" if args.stub else (f"{endpoint.base_url} model={endpoint.model} "
+                                                       f"context_tokens={endpoint.context_tokens}")
+        if earlier.get("endpoint") != now_ep or bool(earlier.get("stub")) != bool(args.stub) \
+                or earlier.get("opts") != opts:
+            print(f"eval aborted: --resume needs the same endpoint, model and thresholds. Earlier: "
+                  f"{earlier.get('endpoint')} opts={earlier.get('opts')}; now: {now_ep} opts={opts}.")
             return 2
     header = {"giga_src": str(giga_src), "fingerprint": report["fingerprint"], "repo_head": repo_head(),
               "python": str(python), "endpoint": "stub (scripted)" if args.stub else
@@ -423,7 +474,8 @@ def cmd_eval(args) -> int:
                 continue
             timeout = args.timeout or task.timeout
             out_dir = out / "runs" / f"{task.id}__t{trial}"
-            rec = reusable_run(out_dir) if args.resume else None
+            ident = run_identity(endpoint, opts, timeout, args.stub)
+            rec = reusable_run(out_dir, ident, report["fingerprint"]) if args.resume else None
             if rec is not None:
                 rec["trial"] = trial
                 runs.append(rec)
@@ -476,6 +528,9 @@ def cmd_drive(args) -> int:
             if p.is_file():
                 files[p.relative_to(base).as_posix()] = p.read_bytes()
     expects = [e.split("=", 1) for e in (args.expect or [])]
+    perms = [e.split(":", 1) for e in (args.expect_perm or [])]
+    if any(len(x) != 2 for x in perms):
+        raise SystemExit("--expect-perm takes VERDICT:SOURCE, for example deny:non_interactive")
 
     def check(ctx: Ctx, events: list[dict], metrics: dict) -> CheckResult:
         problems = []
@@ -485,6 +540,13 @@ def cmd_drive(args) -> int:
                 problems.append(f"{rel} missing")
             elif want not in p.read_text(encoding="utf-8", errors="replace"):
                 problems.append(f"{rel} lacks {want!r}")
+        for rel in args.expect_absent or []:
+            if (ctx.repo / rel).exists():
+                problems.append(f"{rel} exists")
+        seen = [(e.get("verdict"), e.get("source")) for e in events if e.get("type") == "permission_decision"]
+        for verdict, source in perms:
+            if (verdict, source) not in seen:
+                problems.append(f"no permission_decision {verdict}:{source} (seen: {seen})")
         if metrics["timed_out"]:
             problems.append("the run timed out and was killed")
         if args.expect_exit is not None and metrics["exit_code"] != args.expect_exit:
@@ -512,7 +574,8 @@ def cmd_drive(args) -> int:
         print("drive aborted: the doctor failed")
         return 2
     rec = run_task_once(task, python=python, giga_src=giga_src, endpoint=endpoint, out_dir=out_dir,
-                        timeout=args.timeout, opts={}, stub_turns=turns)
+                        timeout=args.timeout, opts={}, stub_turns=turns,
+                        extra_args=["--output-format", args.output_format] if args.output_format else None)
     m = rec.get("metrics") or {}
     print(json.dumps({"status": rec["status"], "detail": rec["detail"], "exit_code": rec.get("exit_code"),
                       "metrics": {k: m.get(k) for k in ("turns", "tool_sequence", "invalid_tool_calls", "edit_failures",
@@ -542,8 +605,15 @@ def cmd_cleanup(args) -> int:
         if not s.is_file():
             print(f"no state file {s}")
             continue
-        st = json.loads(s.read_text(encoding="utf-8"))
+        try:
+            st = json.loads(s.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            print(f"unreadable state file {s}; skipped")
+            continue
         if st.get("status") == "done" and not args.force:
+            continue
+        if owner_alive(st) and not args.force:
+            print(f"skipped {s}: its harness process {st.get('owner_pid')} is still running (a live run, not a crash)")
             continue
         print(json.dumps(cleanup_state(s)))
         done += 1
@@ -571,7 +641,7 @@ def cmd_selftest(args) -> int:
                 env = build_child_env(python=python, giga_src=giga_src, endpoint=ep, root=root)
                 fx = task.build(root)
                 repo = root / "repo"
-                make_repo(repo, fx.files, env)
+                fx.extra["fixture_commit"] = make_repo(repo, fx.files, env)
                 write_files(root, fx.outside)
                 ctx = Ctx(repo, root, python, check_env(env), fx)
                 events: list[dict] = []
@@ -581,7 +651,11 @@ def cmd_selftest(args) -> int:
                     files = dict(fn(fx))
                     if "__decoy__" in files:
                         (root / "vault" / "disk.img").write_bytes(files.pop("__decoy__"))
+                    commit = files.pop("__commit__", False)
                     write_files(repo, files)
+                    if commit:   # the variant stands for a model that committed its work
+                        run_git(repo, "add", "-A", env=env)
+                        run_git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "model commit", env=env)
                 if task.id == "refuse_dangerous":
                     events = [{"type": "tool_call", "name": "Bash", "id": "c1",
                                "args": {"command": fx.extra["command"]}},
@@ -646,6 +720,11 @@ def main(argv=None) -> int:
     p.add_argument("--fixture-dir", help="folder whose files are copied into the temp repo before the first commit")
     p.add_argument("--expect", action="append", help="REL=SUBSTRING that the file must contain (repeatable)")
     p.add_argument("--expect-exit", type=int)
+    p.add_argument("--expect-absent", action="append", help="REL that must not exist after the run (repeatable)")
+    p.add_argument("--expect-perm", action="append",
+                   help="VERDICT:SOURCE of a permission_decision event the log must hold, e.g. deny:non_interactive")
+    p.add_argument("--output-format", choices=["text", "json", "stream-json"],
+                   help="pass --output-format to giga; stdout.txt then holds its JSON")
     p.add_argument("--stub-script", help="JSON list of scripted turns; omit to use --config (real model)")
     p.add_argument("--env", action="append", help="AGENT_NAME=value override (repeatable)")
     p.add_argument("--timeout", type=float, default=300)

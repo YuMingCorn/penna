@@ -19,18 +19,20 @@ from typing import Any
 from rich.console import Console, Group
 from rich.text import Text
 
-from ..context.compact import estimate_text, estimate_tokens
+from ..context.compact import estimate_text
 from ..context.config import CONFIG_FIELD, CONFIG_SPECS, SAMPLING_ENV_KEYS, Config, compaction_for, config_value
 from ..context.project import skill_command_message, skill_unmet
 from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
 from ..context.state import STATE, ReactiveStore, UIState
 from ..cli.input_layer import Choice
+from ..cli.panel import ConfigRow, SettingsPanel, rich_lines
 from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
+from ..runtime import events as ev
 from ..runtime.loop import INTERRUPTED_NOTE, AgentContext, compact_now, session_start
 from ..permission.engine import MODES, MODE_LABELS, mode_table, normalize_mode, parse_rule
-from ..cli.render import (ACCENT, Renderer, bar_style, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section,
-                     usage_bar)
+from ..cli.render import ACCENT, Renderer, data_table, fmt_n, kv_table, section
+from ..cli.views import context_grid, context_parts, stats_view, status_view, usage_view
 from ..context.session import Session, sessions_dir
 
 
@@ -188,100 +190,31 @@ def help_text() -> str:
     return "\n".join(lines)
 
 
-def context_estimate(ctx: AgentContext, session: Session) -> int:
-    """目前上下文大小：純估計，與「上次伺服器回報 + 之後新增」取大（同 loop._Tokens 的算法）。"""
-    msgs = session.model_messages()
-    est = estimate_tokens([{"role": "system", "content": ctx.system_prompt()}] + msgs)
-    reported = ctx.usage.last_prompt_tokens
-    if reported:
-        est = max(est, reported)
-    return est
-
-
-@command("/usage", "", "token 用量與上下文使用率（別名 /tokens）", "info", aliases=("/tokens", "/cost"))
-def cmd_usage(app: App, args: str) -> Result:
-    ctx, session, c = app.ctx, app.session, app.console
-    window = getattr(app.cfg, "context_tokens", 0) or 0
-    cur = context_estimate(ctx, session)
-    comp = ctx.compaction
-    t = ctx.usage.totals()
-
-    head = Text()
-    head.append(f"{fmt_k(cur)} / {fmt_k(window)} tokens", style="bold")
-    head.append(f"  {fmt_pct(cur, window)}", style=bar_style(cur / window) if window else "dim")
-    head.append("  ")
-    head.append_text(usage_bar(c, cur, window, width=min(30, max(12, c.width - 46))))
-    rows = [
-        ("壓縮門檻", f"清除舊工具輸出 ≥ {fmt_k(comp.clear_at)}，摘要對話 ≥ {fmt_k(comp.summarize_at)}"),
-        ("已壓縮", f"{ctx.usage.compactions} 次"),
-    ]
-    if ctx.usage.last_prompt_tokens:
-        rows.append(("上次回報", f"伺服器 prompt_tokens = {fmt_n(ctx.usage.last_prompt_tokens)}（上下文估計以它為錨）"))
-    ctx_panel = section(c, "上下文", Group(head, kv_table(rows)),
-                        subtitle=f"{fmt_k(window)} = AGENT_CONTEXT_TOKENS")
-
-    body = Text()
-    body.append(f"{t['requests']} 次請求 · {t['turns']} 輪 · {t['calls']} 次模型呼叫 · {t['tool_calls']} 次工具\n",
-                style="bold")
-    body.append(f"輸入 {fmt_k(t['prompt_tokens'])} + 輸出 {fmt_k(t['completion_tokens'])} = ")
-    body.append(f"{fmt_k(t['total_tokens'])} tokens", style="bold")
-    if t["turns"]:
-        body.append(f"   平均每輪 {fmt_k(t['prompt_tokens'] // t['turns'])} in", style="dim")
-    last = ctx.usage.last_request
-    if last:
-        dur = fmt_s(last.get("duration_s"))
-        body.append(f"\n最近一次：{fmt_k(last['prompt_tokens'])} in / {fmt_k(last['completion_tokens'])} out · "
-                    f"{last['turns']} 輪 · {last['stop_reason']}" + (f" · {dur}" if dur else ""))
-    body_panel = section(c, f"本會話（{ctx.agent_name} 與其他 agent 合計）", body)
-
-    out = [ctx_panel, body_panel]
-    if len(ctx.usage.by_agent) > 1:
-        rows = []
-        for name, u in sorted(ctx.usage.by_agent.items()):
-            rows.append([name, fmt_k(u.prompt_tokens), fmt_k(u.completion_tokens),
-                         fmt_k(u.prompt_tokens + u.completion_tokens), str(u.calls), str(u.turns),
-                         str(u.tool_calls)])
-        rows.append([Text("合計", style="bold"), Text(fmt_k(t["prompt_tokens"]), style="bold"),
-                     Text(fmt_k(t["completion_tokens"]), style="bold"),
-                     Text(fmt_k(t["total_tokens"]), style="bold"), Text(str(t["calls"]), style="bold"),
-                     Text(str(t["turns"]), style="bold"), Text(str(t["tool_calls"]), style="bold")])
-        table = data_table(["agent", "輸入", "輸出", "合計", "呼叫", "輪", "工具"], rows)
-        out.append(section(c, "依 agent", table))
-    for r in out:
-        c.print(r)
+@command("/usage", "", "token 用量與上下文使用率（開啟 Settings 頁的 Usage 分頁）", "info",
+         aliases=("/tokens", "/cost"))
+async def cmd_usage(app: App, args: str) -> Result:
+    if not await open_settings(app, "Usage"):
+        _print_all(app, usage_view(app, app.console))
     return Result()
 
 
-@command("/status", "", "目前模型、模式、上下文、團隊等狀態", "info")
-def cmd_status(app: App, args: str) -> Result:
-    ctx, c = app.ctx, app.console
-    window = getattr(app.cfg, "context_tokens", 0) or 0
-    cur = context_estimate(ctx, app.session)
-    client = getattr(ctx.model, "client", None)
-    rows = [
-        ("模型", ctx.model.name or "(未設定)"),
-        ("服務位址", str(client.base_url) if client else str(getattr(app.cfg, "base_url", ""))),
-        ("權限模式", ctx.permissions.mode),
-        ("工作目錄", str(ctx.workdir)),
-        ("對話", f"{app.session.id}（{len(app.session.messages)} 則訊息）"),
-        ("思考語言", ctx.language or "（未設定，用模型預設）"),
-        ("工具", f"{len(ctx.tools.names())} 個"),
-        ("專案說明檔 / Skill", f"{len(ctx.project.instructions)} / {len(ctx.project.skills)}"
-         if ctx.project else "0 / 0"),
-        ("hook", f"{ctx.hooks.count()} 個"),
-        ("任務", f"{ctx.tasks.open_count()} 個未完成" if ctx.tasks else "無"),
-        ("團隊成員", f"{len(app.team.members)} 個" if app.team else "（關閉）"),
-    ]
-    parts = [kv_table(rows)]
-    head = Text()
-    head.append(f"{fmt_k(cur)} / {fmt_k(window)} tokens", style="bold")
-    head.append(f"  {fmt_pct(cur, window)}", style=bar_style(cur / window) if window else "dim")
-    head.append("  ")
-    head.append_text(usage_bar(c, cur, window, width=24))
-    parts.append(section(c, "上下文", head,
-                         subtitle=f"{fmt_k(window)} = AGENT_CONTEXT_TOKENS" if window else ""))
-    c.print(Group(*parts))
+@command("/status", "", "目前模型、模式、上下文、團隊等狀態（開啟 Settings 頁的 Status 分頁）", "info")
+async def cmd_status(app: App, args: str) -> Result:
+    if not await open_settings(app, "Status"):
+        _print_all(app, status_view(app, app.console))
     return Result()
+
+
+@command("/stats", "", "這個工作目錄所有對話的累計統計與每日活動（開啟 Settings 頁的 Stats 分頁）", "info")
+async def cmd_stats(app: App, args: str) -> Result:
+    if not await open_settings(app, "Stats"):
+        _print_all(app, stats_view(app, app.console))
+    return Result()
+
+
+def _print_all(app: App, renderables: list) -> None:
+    for r in renderables:
+        app.console.print(r)
 
 
 def _list_sessions(workdir: Path) -> list[Path]:
@@ -815,46 +748,22 @@ def _short(path, workdir) -> str:
     return "\\".join(parts[-2:]) if len(parts) > 2 else s
 
 
-@command("/context", "", "列出專案說明檔、Skill、記憶", "info")
+@command("/context", "", "上下文格子圖：各來源佔多少 token，以及專案說明檔、Skill、記憶", "info")
 def cmd_context(app: App, args: str) -> Result:
-    """現在送給模型的上下文由哪些區塊組成、各佔多少 token。"""
+    """現在送給模型的上下文：格子圖每格約佔視窗 1%，顏色對應來源；下面列出各來源的明細。"""
     ctx, session, c = app.ctx, app.session, app.console
     window = getattr(app.cfg, "context_tokens", 0) or 0
+    grid = context_grid(c, context_parts(ctx, session), window, ctx.compaction.summarize_at if window else 0)
+    parts = [grid, Text("")]
 
-    blocks: list[tuple[str, int, bool]] = []
-    sub: list[list] = []
-
-    def add(name: str, n: int, *, bold: bool = False) -> None:
-        blocks.append((name, n, bold))
-
-    for name, text in ctx.system_prompt_blocks():
-        add(name, estimate_text(text))
-    schemas = ctx.tools.schemas(hide=ctx.permissions.hidden if ctx.permissions is not None else None)
-    add(f"工具 schema（{len(schemas)} 個）", estimate_tokens(schemas))
     msgs = session.messages
-    by_role: dict[str, int] = {}
-    msg_total = 0
-    for m in msgs:
-        n = _msg_tokens(m)
-        msg_total += n
-        by_role[m.get("role", "?")] = by_role.get(m.get("role", "?"), 0) + n
-    add(f"對話訊息（{len(msgs)} 則）", msg_total, bold=True)
-    for role in ("user", "assistant", "tool", "system"):
-        if by_role.get(role):
-            count = sum(1 for m in msgs if m.get("role") == role)
-            sub.append([f"{role} × {count}", fmt_n(by_role[role])])
-
-    total = sum(n for _, n, _ in blocks)
-    rows = []
-    for name, n, bold in blocks:
-        style = "bold" if bold else ""
-        rows.append([Text(name, style=style) if style else Text(name),
-                     Text(fmt_n(n), style=style) if style else Text(fmt_n(n)),
-                     Text(fmt_pct(n, total), style="dim")])
-    table = data_table(["上下文區塊", "tokens", "佔比"], rows)
-    parts = [section(c, "送給模型的上下文", table,
-                     subtitle=f"合計約 {fmt_k(total)} tokens"
-                              + (f"（{fmt_pct(total, window)} of {fmt_k(window)}）" if window else ""))]
+    by_role: dict[str, list[int]] = {}
+    for m in session.model_messages():
+        n_count = by_role.setdefault(m.get("role", "?"), [0, 0])
+        n_count[0] += 1
+        n_count[1] += _msg_tokens(m)
+    sub = [[f"{role} × {by_role[role][0]}", fmt_n(by_role[role][1])]
+           for role in ("user", "assistant", "tool", "system") if by_role.get(role)]
     if sub:
         parts.append(section(c, "對話訊息依角色", data_table(["角色", "tokens"], sub)))
 
@@ -1291,13 +1200,55 @@ async def _config_get(app: App, rest: str) -> Result:
     return Result()
 
 
-def _refuse_pinned(app: App, *keys: str) -> bool:
-    """這些設定鍵有任何一個被管理員設定檔固定時，印出原因並回傳 True。"""
+def _pinned_message(app: App, *keys: str) -> str:
+    """這些設定鍵有任何一個被管理員設定檔固定時回傳原因，否則回傳空字串。"""
     s = load_settings(app.ctx.workdir)
     pinned = [k for k in keys if k in s.managed_keys]
+    return f"{'、'.join(pinned)} 由管理員設定檔固定（{s.managed_path}），不能修改" if pinned else ""
+
+
+def _refuse_pinned(app: App, *keys: str) -> bool:
+    """這些設定鍵有任何一個被管理員設定檔固定時，印出原因並回傳 True。"""
+    msg = _pinned_message(app, *keys)
+    if msg:
+        app.console.print(Text(msg, style="red"))
+    return bool(msg)
+
+
+@dataclass
+class ConfigChange:
+    """change_config 的結果。changed：目前生效值已改變（呼叫端要跑 ConfigChange hook）。"""
+    message: str
+    style: str
+    error: bool = False
+    changed: bool = False
+    value: Any = None
+
+
+def change_config(app: App, key: str, raw: Any, scope: str = "local") -> ConfigChange:
+    """把一個設定鍵寫進 scope 的設定檔並套用到目前的對話。/config set 與 Settings 頁共用。"""
+    pinned = _pinned_message(app, key)
     if pinned:
-        app.console.print(Text(f"{'、'.join(pinned)} 由管理員設定檔固定（{s.managed_path}），不能修改", style="red"))
-    return bool(pinned)
+        return ConfigChange(pinned, "red", error=True)
+    spec = CONFIG_SPECS[key]
+    try:
+        value = spec.coerce(raw)
+    except ValueError as e:
+        return ConfigChange(str(e), "red", error=True)
+    workdir = app.ctx.workdir
+    path = settings_path_for_scope(scope, workdir)
+    if not save_setting(key, value, scope, workdir):
+        note = apply_config(app, key, value)
+        return ConfigChange(f"{key} = {spec.format(value)}（設定檔格式異常，僅本次對話有效：{path}）{note}", "yellow",
+                            changed=True, value=value)
+    winner = load_settings(workdir).config_scopes.get(key, scope)
+    if winner != scope:
+        # 寫進較低優先的範圍：下次啟動仍由 winner 決定，本次也維持一致、不改目前值
+        return ConfigChange(f"已寫入 {scope}：{path}；但 {winner} 範圍的設定優先，目前值維持 "
+                            f"{spec.format(live_config_value(app, key))}", "yellow")
+    note = apply_config(app, key, value)
+    return ConfigChange(f"{key} = {spec.format(value)}（已寫入 {scope}：{path}）{note}", "green",
+                        changed=True, value=value)
 
 
 async def _config_set(app: App, rest: str) -> Result:
@@ -1317,32 +1268,11 @@ async def _config_set(app: App, rest: str) -> Result:
     raw = re.sub(r"(?:^|\s)--scope(?:=|\s+)\S*", " ", rest).strip().split(None, 1)[1]
     if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
         raw = raw[1:-1]
-    workdir = app.ctx.workdir
-    if _refuse_pinned(app, key):
-        return Result(error=True)
-    spec = CONFIG_SPECS[key]
-    try:
-        value = spec.coerce(raw)
-    except ValueError as e:
-        c.print(Text(str(e), style="red"))
-        return Result(error=True)
-    path = settings_path_for_scope(scope, workdir)
-    if not save_setting(key, value, scope, workdir):
-        note = apply_config(app, key, value)
-        c.print(Text(f"{key} = {spec.format(value)}（設定檔格式異常，僅本次對話有效：{path}）{note}",
-                     style="yellow"), soft_wrap=True)
-        await _config_changed(app, key, value, scope)
-        return Result()
-    winner = load_settings(workdir).config_scopes.get(key, scope)
-    if winner != scope:
-        # 寫進較低優先的範圍：下次啟動仍由 winner 決定，本次也維持一致、不改目前值
-        c.print(Text(f"已寫入 {scope}：{path}；但 {winner} 範圍的設定優先，目前值維持 "
-                     f"{spec.format(live_config_value(app, key))}", style="yellow"), soft_wrap=True)
-        return Result()
-    note = apply_config(app, key, value)
-    c.print(Text(f"{key} = {spec.format(value)}（已寫入 {scope}：{path}）{note}", style="green"), soft_wrap=True)
-    await _config_changed(app, key, value, scope)
-    return Result()
+    ch = change_config(app, key, raw, scope)
+    c.print(Text(ch.message, style=ch.style), soft_wrap=True)
+    if ch.changed:
+        await _config_changed(app, key, ch.value, scope)
+    return Result(error=ch.error)
 
 
 async def _config_reset(app: App, rest: str) -> Result:
@@ -1379,19 +1309,80 @@ async def _config_reset(app: App, rest: str) -> Result:
     return Result()
 
 
+def config_rows(app: App) -> list[ConfigRow]:
+    """Settings 頁 Config 分頁的每一列：目前生效值、寫在哪個範圍、能不能改。"""
+    s = load_settings(app.ctx.workdir)
+    rows = []
+    for key, spec in CONFIG_SPECS.items():
+        live = live_config_value(app, key)
+        choices = spec.choices
+        if key == "permission_mode":
+            choices = tuple(m for m in MODES if m not in app.ctx.permissions.disabled_modes)
+        kind = "bool" if spec.kind == "bool" else ("choice" if choices else "text")
+        if spec.secret or live is None:
+            raw = ""
+        else:
+            raw = json.dumps(live, ensure_ascii=False) if spec.kind == "json" else str(live)
+        rows.append(ConfigRow(key=key, shown=spec.format(live), raw=raw, kind=kind, choices=tuple(choices),
+                              current=live, scope=s.config_scopes.get(key, "—"), description=spec.description,
+                              locked=key in s.managed_keys, secret=spec.secret))
+    return rows
+
+
+async def open_settings(app: App, tab: str) -> bool:
+    """有互動輸入層時開啟 Settings 頁（Status／Config／Usage／Stats 分頁）並等它關閉；開不了回傳 False，
+    呼叫端改印靜態內容（非 TTY、網頁、-p 模式）。設定頁裡的修改寫進 local 範圍，關閉後才跑 ConfigChange hook。"""
+    opener = getattr(app.input_layer, "open_panel", None)
+    if opener is None or not _can_prompt(app):
+        return False
+    changes: list[tuple[str, Any]] = []
+
+    def on_set(key: str, raw: Any) -> tuple[bool, str]:
+        ch = change_config(app, key, raw, "local")
+        if ch.changed:
+            changes.append((key, ch.value))
+        return not ch.error, ch.message
+
+    def view(builder):
+        return lambda width: rich_lines(builder(app, _measure_console(app, width)), width)
+
+    panel = SettingsPanel(tab=tab, rows=lambda: config_rows(app), on_set=on_set,
+                          views={"Status": view(status_view), "Usage": view(usage_view), "Stats": view(stats_view)})
+    if not await opener(panel):
+        return False
+    for key, value in changes:
+        await _config_changed(app, key, value, "local")
+    if changes:
+        latest = {k: v for k, v in changes}
+        shown = "、".join(f"{k} = {CONFIG_SPECS[k].format(v)}" for k, v in latest.items())
+        app.console.print(Text(f"已修改設定（local）：{shown}", style="green"), soft_wrap=True)
+    return True
+
+
+def _measure_console(app: App, width: int) -> Console:
+    """分頁內容用的量尺：寬度跟著設定頁，編碼跟著真正的終端機（印不出的方塊字元照樣降級）。"""
+    import io
+
+    enc = getattr(app.console, "encoding", None) or "utf-8"
+    file = type("EncodedStringIO", (io.StringIO,), {"encoding": enc})()
+    return Console(file=file, width=width, force_terminal=True, highlight=False)
+
+
 _CONFIG_SUBCOMMANDS: dict[str, Callable[[App, str], Awaitable[Result]]] = {
     "list": _config_list, "get": _config_get, "set": _config_set, "reset": _config_reset,
 }
 
 
 @command("/settings", "[list|get|set|reset] …",
-         "檢視或調整設定並寫入 user/project/local 設定檔（別名 /config）", "config", aliases=("/config",))
+         "開啟 Settings 頁，用方向鍵選設定、Enter 修改；也可用 list/get/set/reset 子指令（別名 /config）", "config", aliases=("/config",))
 async def cmd_settings(app: App, args: str) -> Result:
     """/config list|get|set|reset 調整 CONFIG_SPECS 裡的設定；舊用法 ip|api-key|model 寫入本機設定檔。"""
     from ..context.settings import local_settings_path, save_local_model_settings
 
     raw = args.strip()
     path = app.ctx.permissions.local_settings or local_settings_path(app.ctx.workdir)
+    if not raw and await open_settings(app, "Config"):
+        return Result()
     if not raw:
         clf = app.ctx.permissions.classifier
         clf_desc = ("self（共用主模型）" if clf is not None and clf.model is app.ctx.model
@@ -1511,8 +1502,8 @@ def cmd_rewind(app: App, args: str) -> Result:
 COMMANDS.sort(key=lambda c: _GROUP_ORDER.get(c.group, 99))
 
 
-def skill_command_prompt(line: str, project: Any) -> str | None:
-    """`/<skill 名稱> 其他文字` → 這次請求的使用者訊息（含 skill 全文），並記一次載入。
+def skill_command_prompt(line: str, project: Any, session: Session | None = None) -> str | None:
+    """`/<skill 名稱> 其他文字` → 這次請求的使用者訊息（含 skill 全文），並記一次載入（給了 session 時也寫進對話存檔與 trace）。
     不是 skill（或與內建指令、別名同名，內建優先）時回傳 None。讀不到 skill 檔時丟 OSError。"""
     parts = line.strip().split(None, 1)   # 名稱後面接空格、Tab 或換行都算
     head, rest = (parts + ["", ""])[:2]
@@ -1525,6 +1516,8 @@ def skill_command_prompt(line: str, project: Any) -> str | None:
         return None
     message = skill_command_message(skill, head, rest.strip())
     project.record_skill_use(skill, via="slash")
+    if session is not None:
+        session.record(ev.SkillLoaded(name=skill.name, source=skill.source, path=str(skill.path), via="slash"))
     return message
 
 
@@ -1535,7 +1528,7 @@ async def dispatch(line: str, app: App) -> Result:
     fn = HANDLERS.get(cmd)
     if fn is None:
         try:
-            prompt = skill_command_prompt(line, getattr(app.ctx, "project", None))
+            prompt = skill_command_prompt(line, getattr(app.ctx, "project", None), app.session)
         except OSError as e:
             app.console.print(Text(f"無法讀取 skill：{e}", style="red"))
             return Result()

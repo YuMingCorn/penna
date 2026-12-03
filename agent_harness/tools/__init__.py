@@ -6,6 +6,7 @@ from .base import Tool, ToolContext, ToolOutput, ToolRegistry, tool_search_tool
 def default_tools() -> ToolRegistry:
     from dataclasses import replace
 
+    from .ask_user import ask_user_tools
     from .bash import bash_tools
     from .document_write import document_write_tools
     from .files import file_tools
@@ -18,7 +19,7 @@ def default_tools() -> ToolRegistry:
     reg = ToolRegistry()
     deferred_symbols = [replace(t, defer=True) for t in symbol_tools()]
     reg.add(*bash_tools(), *file_tools(), *spreadsheet_tools(), *spreadsheet_update_tools(), *spreadsheet_calc_tools(),
-            *document_write_tools(), *web_tools(), *deferred_symbols,
+            *document_write_tools(), *web_tools(), *ask_user_tools(), *deferred_symbols,
             tool_search_tool(reg))
     return reg
 

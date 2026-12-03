@@ -184,7 +184,8 @@ async def test_llm_selection_uses_catalog_and_keeps_always_load(tiers):
     entries = scan_memories(repo, home)
     model = FakeModel(text("I pick these:\n```json\n[\"deploy-notes\", 0]\n```"))
     picked = await select_relevant_memories(entries, "怎麼部署到 staging？", model, max_selected=3)
-    assert [e.slug for e in picked] == ["test-runner", "deploy-notes", "user-prefers-zh"]
+    assert [e.slug for e in picked.entries] == ["test-runner", "deploy-notes", "user-prefers-zh"]
+    assert picked.method == "model"
     system, user = model.requests[0]
     assert system["role"] == "system" and "JSON" in system["content"]
     catalog = [json.loads(line) for line in user["content"].split("<memories>\n")[1].split("\n</memories>")[0].splitlines()]
@@ -199,9 +200,10 @@ async def test_llm_selection_accepts_object_and_empty_list(tiers):
     home, repo, _ = tiers
     entries = scan_memories(repo, home)
     picked = await select_relevant_memories(entries, "x", FakeModel(text('{"selected": [1]}')))
-    assert [e.slug for e in picked] == ["test-runner", "db-schema"]
+    assert [e.slug for e in picked.entries] == ["test-runner", "db-schema"]
     picked = await select_relevant_memories(entries, "database orders", FakeModel(text("[]")))
-    assert [e.slug for e in picked] == ["test-runner"]     # 模型明確說沒有相關的：不退回關鍵字
+    assert [e.slug for e in picked.entries] == ["test-runner"]     # 模型明確說沒有相關的：不退回關鍵字
+    assert picked.method == "model"
 
 
 @pytest.mark.asyncio
@@ -210,7 +212,8 @@ async def test_keyword_fallback_is_deterministic(tiers, model):
     home, repo, _ = tiers
     entries = scan_memories(repo, home)
     picked = await select_relevant_memories(entries, "Update database schema for orders", model)
-    assert [e.slug for e in picked] == ["test-runner", "db-schema"]
+    assert [e.slug for e in picked.entries] == ["test-runner", "db-schema"]
+    assert picked.method == "keyword"       # 沒有模型、模型出錯、回覆無效或索引超出範圍，都算關鍵字
 
 
 @pytest.mark.asyncio
@@ -222,9 +225,10 @@ async def test_always_load_capped_by_max_selected_without_model_call(tmp_path):
     entries = scan_memories(repo, home)
     model = FakeModel()
     picked = await select_relevant_memories(entries, "anything", model, max_selected=2)
-    assert [e.slug for e in picked] == ["m0", "m1"] and model.requests == []
-    assert await select_relevant_memories(entries, "x", model, max_selected=0) == []
-    assert await select_relevant_memories([], "x", model) == []
+    assert [e.slug for e in picked.entries] == ["m0", "m1"] and model.requests == []
+    assert picked.method == "always_load"
+    assert (await select_relevant_memories(entries, "x", model, max_selected=0)).entries == []
+    assert (await select_relevant_memories([], "x", model)).entries == []
 
 
 def test_keyword_select_cjk_and_weights(tiers):
@@ -300,7 +304,8 @@ async def test_memory_tool_scan_empty_and_broken_team_link(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_memory_tool_write_keeps_tags_and_always_load(tiers):
+async def test_memory_tool_write_keeps_tags_and_always_load(tiers, monkeypatch):
+    monkeypatch.setattr("agent_harness.tools.project._today", lambda: "2031-04-05")
     home, repo, _ = tiers
     project = ProjectContext.load(repo, home)
     tool = memory_tool(project)
@@ -321,7 +326,7 @@ async def test_memory_tool_write_keeps_tags_and_always_load(tiers):
     plain = await tool.run({"command": "write", "name": "plain", "description": "d", "content": "c"}, tctx)
     assert not plain.is_error
     assert (repo / ".agent/memory/plain.md").read_text(encoding="utf-8") == \
-        "---\nname: plain\ndescription: d\n---\n\nc\n"
+        "---\nname: plain\ndescription: d\ndate: 2031-04-05\n---\n\nc\n"   # tctx 沒有 session：只有 date
 
 
 @pytest.mark.asyncio

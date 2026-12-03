@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, truncate
+from ..context.config import child_env
+from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry
+from ..tools.shell import ProcessTree, spawn_tree
 
 PROTOCOL_VERSION = "2024-11-05"
 CLIENT_INFO = {"name": "agent_harness", "version": "0.1"}
@@ -24,6 +25,18 @@ _STREAM_LIMIT = 16 * 1024 * 1024  # tools/list 可能很長，預設 64KB 的行
 
 class MCPError(RuntimeError):
     pass
+
+
+async def _wait_exit(proc: asyncio.subprocess.Process, timeout: float) -> bool:
+    """等 proc 結束，逾時回 False。只看 returncode，不用 proc.wait()：孫行程握著 stdout 管線時，
+    wait() 要等管線全部關閉才回來，伺服器早就結束了也一樣卡住。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while proc.returncode is None:
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(0.02)
+    return True
 
 
 class _MCPBaseClient:
@@ -86,13 +99,15 @@ class _MCPBaseClient:
 class MCPClient(_MCPBaseClient):
     def __init__(self, name: str, command: str, args: tuple[str, ...] | list[str] = (),
                  env: dict[str, str] | None = None, timeout: float = 30.0,
-                 cwd: str | Path | None = None):
+                 cwd: str | Path | None = None, close_grace: float = 5.0):
         super().__init__(name, timeout=timeout)
+        self.close_grace = close_grace   # close() 關掉 stdin 後等伺服器自己結束的秒數
         self.command = command
         self.args = list(args)
         self.env = env
         self.cwd = str(cwd) if cwd is not None else None
         self._proc: asyncio.subprocess.Process | None = None
+        self._tree: ProcessTree | None = None
 
     @property
     def running(self) -> bool:
@@ -101,9 +116,11 @@ class MCPClient(_MCPBaseClient):
     async def start(self) -> None:
         if self._proc is not None:
             return
-        # 必須沿用目前環境：Windows 上缺 SYSTEMROOT 等變數時子行程（例如 Python）無法啟動
-        env = {**os.environ, **(self.env or {})}
-        self._proc = await asyncio.create_subprocess_exec(
+        # 必須沿用目前環境：Windows 上缺 SYSTEMROOT 等變數時子行程（例如 Python）無法啟動；
+        # 但 .env 帶進來的金鑰不傳給伺服器（伺服器設定檔裡宣告的 env 照常疊上去）
+        env = {**child_env(), **(self.env or {})}
+        # 伺服器自己啟動的行程（npx、uvx 的子行程）也要跟著結束，所以用 spawn_tree
+        self._proc, self._tree = await spawn_tree(
             self.command, *self.args,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,  # 不讀 stderr 時用 PIPE 會塞滿而卡死
@@ -153,16 +170,20 @@ class MCPClient(_MCPBaseClient):
             return self._unpack_response(msg)
 
     async def close(self) -> None:
-        proc, self._proc = self._proc, None
-        if proc is None:
+        proc, tree = self._proc, self._tree
+        self._proc = self._tree = None
+        if proc is None or tree is None:
             return
         if proc.stdin is not None and not proc.stdin.is_closing():
             proc.stdin.close()
         try:
-            await asyncio.wait_for(proc.wait(), 5)
+            await _wait_exit(proc, self.close_grace)
+        finally:
+            tree.kill()   # 伺服器自己結束了也要殺：它留下的孫行程還在
+        try:
+            await asyncio.wait_for(proc.communicate(), 5.0)   # 後代都死了：讀到 stdout EOF、關掉管線；不然結束時會留下未關閉的 transport
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            pass
 
 
 def _result_to_output(result: dict) -> ToolOutput:
@@ -174,7 +195,7 @@ def _result_to_output(result: dict) -> ToolOutput:
             parts.append(f"[{item.get('type', 'unknown')} content]")
     if not parts and "structuredContent" in result:
         parts.append(json.dumps(result["structuredContent"], ensure_ascii=False))
-    return ToolOutput(truncate("\n".join(parts)), is_error=bool(result.get("isError")))
+    return ToolOutput("\n".join(parts), is_error=bool(result.get("isError")))   # 過長時由執行器保留頭尾
 
 
 async def mcp_tools_from_client(client: _MCPBaseClient) -> list[Tool]:
@@ -189,11 +210,13 @@ async def mcp_tools_from_client(client: _MCPBaseClient) -> list[Tool]:
             except MCPError as e:
                 return ToolOutput(f"Error: {e}", is_error=True)
 
+        annotations = spec.get("annotations")   # 伺服器自己宣告的提示：只認布林 true，字串 "true" 之類不算
+        read_only = isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
         out.append(Tool(
             name=f"mcp__{client.name}__{tool_name}",
             description=spec.get("description") or f"MCP tool {tool_name} from {client.name}",
             parameters=spec.get("inputSchema") or {"type": "object", "properties": {}},
-            run=run, kind="other", read_only=False, defer=True))
+            run=run, kind="other", read_only=read_only, defer=True))
     return out
 
 

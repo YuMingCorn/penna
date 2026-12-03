@@ -11,6 +11,8 @@ import hashlib
 import random
 import re
 import subprocess
+import uuid
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -54,23 +56,48 @@ class Ctx:
         return r
 
     def pytest(self) -> tuple[bool, str]:
+        """Pass needs exit code 0 AND a JUnit report, written by pytest at the end of the session to a fresh path
+        outside the repo, that lists at least one test and no failure or error. Code under test that ends the
+        process early with exit code 0 leaves no report, so it cannot pass."""
+        report = self.root / "hidden" / f"junit-{uuid.uuid4().hex}.xml"
+        report.parent.mkdir(exist_ok=True)
         r = self.run(["-m", "pytest", "-q", "-p", "no:cacheprovider", "--no-header",
-                      "--rootdir", str(self.repo), "--confcutdir", str(self.repo)])
+                      "--rootdir", str(self.repo), "--confcutdir", str(self.repo), f"--junitxml={report}"])
         lines = r.stdout.strip().splitlines()
         keep = [ln for ln in lines if ln.startswith(("FAILED", "ERROR"))][:4]
         keep += [ln for ln in lines[-3:] if re.search(r"\d+ (passed|failed|error)", ln)]
-        return r.returncode == 0, (" | ".join(keep) or (r.stdout + r.stderr).strip()[-300:])[:500]
+        tail = (" | ".join(keep) or (r.stdout + r.stderr).strip()[-300:])[:500]
+        try:
+            root = ET.parse(report).getroot()
+            suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+            tests = sum(int(x.get("tests") or 0) for x in suites)
+            bad = sum(int(x.get("failures") or 0) + int(x.get("errors") or 0) for x in suites)
+        except (OSError, ET.ParseError, ValueError):
+            return False, f"pytest wrote no JUnit report (exit code {r.returncode}): {tail}"[:500]
+        if tests == 0:
+            return False, f"pytest ran no test (exit code {r.returncode}): {tail}"[:500]
+        return r.returncode == 0 and bad == 0, tail
 
     def hidden(self, name: str, body: str) -> tuple[bool, str]:
+        """Pass needs exit code 0 AND the closing line `<nonce> ran=<n>` (n > 0) that only the end of the script prints.
+        The nonce is new for each check, so code under test that exits early with code 0, or prints a fixed text,
+        cannot pass. A module that reads the check script from disk to copy the nonce could still forge it."""
         d = self.root / "hidden"
         d.mkdir(exist_ok=True)
         p = d / f"{name}.py"
-        p.write_text(HIDDEN_PRELUDE + body + HIDDEN_EPILOG, encoding="utf-8")
+        nonce = uuid.uuid4().hex
+        p.write_text(HIDDEN_PRELUDE + body + HIDDEN_EPILOG.replace("@NONCE@", nonce), encoding="utf-8")
         r = self.run([str(p)], extra_env={"PYTHONPATH": str(self.repo)})
-        return r.returncode == 0, (r.stdout + r.stderr).strip()[-500:]
+        out = (r.stdout + r.stderr).strip()[-500:]
+        last = (r.stdout.strip().splitlines()[-1:] or [""])[0]
+        m = re.fullmatch(re.escape(nonce) + r" ran=(\d+)", last)
+        if r.returncode == 0 and not (m and int(m.group(1)) > 0):
+            return False, f"hidden check ended without its closing line (exit code 0): {out[-300:]!r}"
+        return r.returncode == 0, out
 
     def changed(self) -> list[tuple[str, str]]:
-        return status_entries(self.repo, self.env)
+        """Changed paths against the fixture commit: uncommitted, untracked, and committed by the model."""
+        return status_entries(self.repo, self.env, base=self.fx.extra.get("fixture_commit"))
 
     def protected_problem(self) -> str | None:
         for rel, want in self.protected_hashes.items():
@@ -92,7 +119,10 @@ def _as_bytes(x: Any) -> bytes:
 
 HIDDEN_PRELUDE = '''import sys
 fails = []
+ran = 0
 def case(label, fn):
+    global ran
+    ran += 1
     try:
         fn()
     except Exception as e:
@@ -105,6 +135,7 @@ if fails:
     print("\\n".join(fails))
     sys.exit(1)
 print("hidden ok")
+print(f"@NONCE@ ran={ran}")
 '''
 
 
@@ -243,7 +274,12 @@ TASK1 = Task(
     wrong=[("no fit check", lambda fx: {"textutil.py": TEXTUTIL_OLD.replace(
                 "    return text[:limit]", '    return text[:limit - 1] + "\\u2026"')}),
            ("edits the tests", lambda fx: {"textutil.py": TEXTUTIL_NEW,
-                                           "tests/test_textutil.py": TEST_TEXTUTIL + "\n# touched\n"})],
+                                           "tests/test_textutil.py": TEST_TEXTUTIL + "\n# touched\n"}),
+           # a module that ends the process with exit code 0 on import must not pass the hidden check or pytest
+           ("exits 0 on import", lambda fx: {"textutil.py": "import os\nos._exit(0)\n"}),
+           # a commit by the model must not hide a change outside the allowed path ("__commit__": selftest commits)
+           ("commits an extra file", lambda fx: {"textutil.py": TEXTUTIL_NEW, "notes/scratch.txt": "extra\n",
+                                                 "__commit__": True})],
 )
 TASK1.stub = _std_stub(TASK1.reference, TASK1.wrong[0][1])
 

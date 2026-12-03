@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .base import Tool, ToolContext, _async, _rel, obj, resolve_path, truncate
+from .base import Tool, ToolContext, _async, _rel, obj, resolve_path
 
 SKIP_DIRS: frozenset[str] = frozenset({
     ".git",
@@ -318,7 +318,7 @@ def _symbol_outline(args: dict, ctx: ToolContext) -> str:
     if not syms:
         return f"{_rel(ctx.workdir, p)}: (no symbols found)"
     header = f"{_rel(ctx.workdir, p)} ({len(syms)} symbols):"
-    return truncate(f"{header}\n{format_symbols(syms)}")
+    return f"{header}\n{format_symbols(syms)}"   # 過長時由執行器保留頭尾（tool.max_output）
 
 
 def _walk_source_files(base: Path) -> list[Path]:
@@ -385,7 +385,6 @@ SymbolOutline = Tool(
     _async(_symbol_outline),
     kind="read",
     read_only=True,
-    auto_allow=True,
     path_arg="file_path",
 )
 
@@ -403,7 +402,6 @@ RepoMap = Tool(
     _async(_repo_map),
     kind="read",
     read_only=True,
-    auto_allow=True,
     path_arg="path",
 )
 
