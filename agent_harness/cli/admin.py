@@ -16,6 +16,7 @@ from rich.text import Text
 
 from ..context.settings import load_settings, managed_settings_path
 from ..runtime.audit import AuditLog
+from ..tools.spreadsheet import sibling_temp
 
 USAGE = "用法：giga admin check [管理員設定檔路徑]（不給路徑時檢查 IT 固定的位置）"
 _SECRET_ENDINGS = ("key", "token", "secret", "password")   # api_key 要遮；context_tokens、max_tokens 不用
@@ -39,13 +40,13 @@ def _can_write_file(path: Path) -> bool:
 
 
 def _writable_dir(path: Path) -> bool:
-    """稽核紀錄的資料夾（或最近一層已存在的上層）這個帳號寫不寫得進去：建一個關閉就消失的暫存檔試試，不碰稽核紀錄本身。"""
+    """稽核紀錄的資料夾（或最近一層已存在的上層）這個帳號寫不寫得進去：建一個空的暫存檔再刪掉，不碰稽核紀錄本身。"""
     folder = path.parent
     while not folder.exists() and folder.parent != folder:
         folder = folder.parent
     try:
-        with tempfile.TemporaryFile(dir=folder):
-            return True
+        sibling_temp(folder).unlink()
+        return True
     except OSError:
         return False
 

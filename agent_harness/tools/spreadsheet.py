@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import re
-import tempfile
+import secrets
 import unicodedata
 import zipfile
 from datetime import datetime
@@ -251,8 +251,10 @@ def write_zip(path: Path, entries: list[tuple[str | zipfile.ZipInfo, str | bytes
     """先寫到同資料夾的暫存檔再換名：寫到一半失敗時，原本的檔案（若有）不受影響。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o666 & ~_umask()
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".giga-", suffix=".xlsx")
-    os.close(fd)
+    try:
+        tmp = sibling_temp(path.parent, path.suffix)
+    except PermissionError:
+        raise PermissionError(13, "this account cannot create files in this folder", str(path.parent)) from None
     try:
         os.chmod(tmp, mode)   # mkstemp 是 0600；改成一般新檔的權限，同事才讀得到共用資料夾裡的檔案
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -262,6 +264,19 @@ def write_zip(path: Path, entries: list[tuple[str | zipfile.ZipInfo, str | bytes
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+def sibling_temp(folder: Path, suffix: str = ".tmp") -> Path:
+    """在 folder 裡建一個新的空檔並回傳路徑。不用 tempfile.mkstemp：Windows 的 ACL 不准建檔時，
+    它把 PermissionError 當成檔名重複，重試約 21 億次，工具就卡死在唯讀的共用資料夾裡。"""
+    for _ in range(10):
+        tmp = folder / f".giga-{secrets.token_hex(8)}{suffix}"
+        try:
+            os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600))
+            return tmp
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"could not create a temporary file in {folder}")
 
 
 def _umask() -> int:

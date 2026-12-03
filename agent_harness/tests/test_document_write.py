@@ -105,3 +105,32 @@ def test_odd_arguments_get_errors_not_crashes(tmp_path):
     assert write(tmp_path, file_path=5).startswith("Error: file_path must be a string")
     assert "already exists" in write(tmp_path, overwrite="false")
     assert write(tmp_path, overwrite="true").startswith("Wrote")
+
+
+def test_a_folder_the_account_cannot_write_fails_fast(tmp_path, monkeypatch):
+    """Windows 的 ACL 不准建檔時，tempfile.mkstemp 會重試約 21 億次；這裡要立刻回報。"""
+    import agent_harness.tools.spreadsheet as sheet
+
+    calls = []
+
+    def denied(path, *a):
+        calls.append(path)
+        raise PermissionError(13, "Access is denied", str(path))
+    monkeypatch.setattr(sheet.os, "open", denied)
+    out = write(tmp_path)
+    assert "cannot create files in this folder" in out and len(calls) == 1
+
+
+def test_a_name_clash_picks_another_temporary_name(tmp_path, monkeypatch):
+    import agent_harness.tools.spreadsheet as sheet
+
+    real, tries = sheet.os.open, []
+
+    def clash_once(path, *a):
+        tries.append(path)
+        if len(tries) == 1:
+            raise FileExistsError(17, "exists", str(path))
+        return real(path, *a)
+    monkeypatch.setattr(sheet.os, "open", clash_once)
+    assert write(tmp_path).startswith("Wrote") and len(tries) == 2
+    assert [p.name for p in tmp_path.iterdir()] == ["memo.docx"]
