@@ -229,14 +229,15 @@ class _Sheet:
         return _grow_dimension(xml, touched)
 
 
-MIN_NUMBER_WIDTH = 14   # 放得下 999,999,999.99；太窄時 Excel 會把合計顯示成 ####
+MIN_NUMBER_WIDTH = 14     # 放得下 999,999,999.99；太窄時 Excel 會把合計顯示成 ####
+MIN_DATETIME_WIDTH = 17   # 放得下 2024/12/31 23:59
 
 
-def widen_columns(xml: str, columns: set[int]) -> str:
-    """讓寫了新數字或公式的欄至少 MIN_NUMBER_WIDTH 寬：只改涵蓋這些欄的 <col>，必要時把範圍拆開。"""
+def widen_columns(xml: str, columns: dict[int, int]) -> str:
+    """讓寫了新數字、公式或日期的欄至少有需要的寬度（欄 → 最小寬度）：只改涵蓋這些欄的 <col>，必要時把範圍拆開。"""
     if not columns:
         return xml
-    columns = set(columns)
+    columns = dict(columns)
     m = re.search(r"<cols>(.*?)</cols>", xml, re.S)
     specs = []   # (min, max, attrs)
     if m:
@@ -248,28 +249,27 @@ def widen_columns(xml: str, columns: set[int]) -> str:
     out, changed = [], False
     for lo, hi, attrs in specs:
         width = re.search(r'\bwidth="([\d.]+)"', attrs)
-        narrow = [c for c in range(lo, hi + 1) if c in columns and (not width or float(width.group(1)) < MIN_NUMBER_WIDTH)]
-        columns -= set(range(lo, hi + 1))
+        narrow = [c for c in range(lo, hi + 1) if c in columns and (not width or float(width.group(1)) < columns[c])]
+        need = {c: columns.pop(c) for c in range(lo, hi + 1) if c in columns}
         if not narrow:
             out.append((lo, hi, attrs))
             continue
         changed = True
-        wide = re.sub(r'\s+(?:min|max|width|customWidth|bestFit)="[^"]*"', "", attrs) + \
-            f' width="{MIN_NUMBER_WIDTH}" customWidth="1"'
+        plain = re.sub(r'\s+(?:min|max|width|customWidth|bestFit)="[^"]*"', "", attrs)
         start = lo
         for c in narrow:   # 拆成「原樣／加寬／原樣」幾段
             if c > start:
                 out.append((start, c - 1, attrs))
-            out.append((c, c, wide))
+            out.append((c, c, plain + f' width="{need[c]}" customWidth="1"'))
             start = c + 1
         if start <= hi:
             out.append((start, hi, attrs))
     default = re.search(r'<sheetFormatPr\b[^>]*\bdefaultColWidth="([\d.]+)"', xml)
-    if default and float(default.group(1)) >= MIN_NUMBER_WIDTH:
-        columns = set()
-    for c in columns:   # 沒有 <col> 的欄用預設寬度（通常約 8.4），太窄
+    for c, width_needed in columns.items():   # 沒有 <col> 的欄用預設寬度（通常約 8.4），太窄
+        if default and float(default.group(1)) >= width_needed:
+            continue
         changed = True
-        out.append((c, c, f' width="{MIN_NUMBER_WIDTH}" customWidth="1"'))
+        out.append((c, c, f' width="{width_needed}" customWidth="1"'))
     if not changed:
         return xml
     body = "".join(f'<col min="{lo}" max="{hi}"' + re.sub(r'\s+(?:min|max)="[^"]*"', "", attrs) + "/>"
@@ -429,7 +429,7 @@ def update_workbook(source: Path, target: Path, cells: list, append: list) -> li
             sheet = _Sheet(zf.read(part).decode("utf-8"), name)
             locked = _locked_cells(zf, part, sheet.xml)
             touched: list[tuple[int, int]] = []
-            number_columns: set[int] = set()
+            number_columns: dict[int, int] = {}   # 欄 → 寫進去的值需要的最小寬度
 
             def write(row: int, col: int, value) -> None:
                 ref = f"{_col_name(col)}{row}"
@@ -446,7 +446,10 @@ def update_workbook(source: Path, target: Path, cells: list, append: list) -> li
                     if styles.is_date(style) and _is_plain_number(value):
                         style = None   # 日期欄下面的合計數字不要變成 1900 年的日期
                     if _is_plain_number(value):
-                        number_columns.add(col)
+                        number_columns[col] = max(number_columns.get(col, 0), MIN_NUMBER_WIDTH)
+                if isinstance(value, str) and (date := _DATE.match(value)):   # 日期蓋過舊格子也要放得下
+                    need = MIN_DATETIME_WIDTH if date.group(4) else MIN_NUMBER_WIDTH
+                    number_columns[col] = max(number_columns.get(col, 0), need)
                 sheet.put(row, col, _cell_xml(ref, value, style, styles))
                 touched.append((row, col))
 

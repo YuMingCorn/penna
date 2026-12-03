@@ -151,6 +151,11 @@ def test_date_over_a_styled_cell_keeps_the_rest_of_its_style(work):
     assert '<c r="C3" s="4">' in parts(work / "out.xlsx")[SHEET].decode()
 
 
+def test_a_date_with_a_time_gets_a_column_wide_enough_to_show_it(work):
+    update(work, cells=[{"sheet": "Sales", "cell": "B3", "value": "2024-05-02 13:45"}])
+    assert '<col min="2" max="2" width="17" customWidth="1"/>' in parts(work / "out.xlsx")[SHEET].decode()
+
+
 def test_cells_inside_an_array_formula_are_locked():
     xml = '<worksheet><sheetData><row r="1"><c r="F1"><f t="array" ref="F1:F3">A1:A3*2</f><v>2</v></c></row>' \
           '</sheetData></worksheet>'
