@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import stat
 
 import pytest
 from rich.console import Console
@@ -20,31 +21,35 @@ def run(path) -> tuple[int, str]:
     return code, out.getvalue()
 
 
-@pytest.fixture
-def read_only(monkeypatch):
-    """測試環境的檔案一定寫得進去；假裝管理員設定檔是唯讀的，其他路徑照常。"""
-    real = os.access
-
-    def access(path, mode):
-        if str(path).endswith("managed-settings.json") and mode == os.W_OK:
-            return False
-        return real(path, mode)
-    monkeypatch.setattr("agent_harness.cli.admin.os.access", access)
+@pytest.fixture(autouse=True)
+def normal_user(monkeypatch):
+    """測試可能在系統管理員帳號下跑；寫入檢查要照一般使用者的情況判斷。"""
+    monkeypatch.setattr("agent_harness.cli.admin._elevated", lambda: False)
 
 
-def write(tmp_path, data) -> object:
+def write(tmp_path, data, locked: bool = True) -> object:
+    """locked：照 IT 該做的把檔案設成唯讀（真的寫不進去，不是假裝）。"""
     path = tmp_path / "managed-settings.json"
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    if locked:
+        path.chmod(stat.S_IREAD)
     return path
 
 
-def test_effective_values_are_shown_and_secrets_masked(tmp_path, read_only):
+@pytest.fixture(autouse=True)
+def unlock(tmp_path):
+    yield
+    for p in tmp_path.rglob("*"):
+        os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+
+
+def test_effective_values_are_shown_and_secrets_masked(tmp_path):
     path = write(tmp_path, {
-        "model": {"base_url": "http://10.0.0.1:8080/v1", "name": "qwen-corp", "api_key": "sk-supersecret",
-                  "context_tokens": 256000},
+        "model": {"base_url": "https://svc:PASSLEAK@10.0.0.1:8080/v1", "name": "qwen-corp",
+                  "api_key": "sk-supersecret", "context_tokens": 256000},
         "config": {"profile": "office", "future_key": 1},
-        "permissions": {"disableBypassPermissionsMode": True, "deny": ["Bash", "WebFetch"],
-                        "allowManagedPermissionRulesOnly": True},
+        "permissions": {"disableBypassPermissionsMode": True, "deny": ["Bash", "WebFetch", "Read(src/[abc]/**)"],
+                        "ask": ["Read([/red])"], "allowManagedPermissionRulesOnly": True},
         "allowManagedHooksOnly": True,
         "auditLog": {"path": str(tmp_path / "audit" / "giga-{user}.jsonl"), "required": True},
     })
@@ -52,7 +57,8 @@ def test_effective_values_are_shown_and_secrets_masked(tmp_path, read_only):
     assert code == 0, out
     assert "profile" in out and "office" in out and "qwen-corp" in out
     assert "sk-supersecret" not in out and "***（已設定）" in out and "256000" in out
-    assert "bypassPermissions" in out and "Bash、WebFetch" in out
+    assert "PASSLEAK" not in out and "https://svc:***@10.0.0.1:8080/v1" in out
+    assert "bypassPermissions" in out and "Bash、WebFetch、Read(src/[abc]/**)" in out and "Read([/red])" in out
     assert re.search(r"只用管理員的 allow／ask 規則\s+是", out) and re.search(r"只執行管理員的 hook\s+是", out)
     assert "giga-" in out and "（必要）" in out and "未知設定鍵 future_key" in out
     assert "✓ giga 會照上面的設定啟動" in out
@@ -63,20 +69,31 @@ def test_a_broken_file_is_reported_as_a_startup_refusal(tmp_path):
     assert code == 1 and "giga 會拒絕啟動" in out and "required" in out
 
 
+def test_a_deeply_nested_file_is_a_startup_refusal_not_a_crash(tmp_path):
+    path = tmp_path / "managed-settings.json"
+    path.write_text("[" * 100_000, encoding="utf-8")
+    code, out = run(path)
+    assert code == 1 and "巢狀層數太深" in out
+
+
 def test_missing_file(tmp_path):
     code, out = run(tmp_path / "nope.json")
     assert code == 1 and "找不到管理員設定檔" in out
 
 
-def test_a_file_users_can_edit_and_an_unwritable_audit_folder_are_problems(tmp_path, monkeypatch):
-    path = write(tmp_path, {"auditLog": {"path": str(tmp_path / "audit" / "x.jsonl"), "required": True}})
-    real = os.access
-    monkeypatch.setattr("agent_harness.cli.admin.os.access",
-                        lambda p, mode: False if str(p).startswith(str(tmp_path)) and "audit" not in str(p)
-                        and str(p) != str(path) else real(p, mode))
+def test_a_file_users_can_edit_and_an_unwritable_audit_folder_are_problems(tmp_path):
+    (tmp_path / "not-a-folder").write_text("x")   # 稽核紀錄的「資料夾」其實是檔案：真的建不了檔
+    path = write(tmp_path, {"auditLog": {"path": str(tmp_path / "not-a-folder" / "x.jsonl"), "required": True}},
+                 locked=False)
     code, out = run(path)
     assert code == 1
     assert "目前帳號可以修改這個檔案" in out and "寫不進稽核紀錄的資料夾：giga 會拒絕啟動" in out
+
+
+def test_an_elevated_run_says_it_cannot_judge_user_rights(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent_harness.cli.admin._elevated", lambda: True)
+    code, out = run(write(tmp_path, {"auditLog": {"path": str(tmp_path / "a.jsonl")}}, locked=False))
+    assert code == 0 and "系統管理員身分執行" in out and "目前帳號可以修改" not in out
 
 
 def test_usage_and_subcommand(tmp_path, capsys):

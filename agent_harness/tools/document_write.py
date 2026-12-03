@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import math
 import re
+from decimal import Decimal
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -15,6 +17,7 @@ from .spreadsheet import _XML_ILLEGAL, made_by_giga, write_zip
 
 DOC_APPLICATION = "giga WriteDocument"
 MAX_BLOCKS = 5000
+MAX_TABLE_COLUMNS = 63
 MAX_CHARS = 2_000_000
 _W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -58,8 +61,12 @@ def _cell_text(value) -> tuple[str, bool]:
         return "", False
     if isinstance(value, bool):
         return ("是" if value else "否"), False
-    if isinstance(value, (int, float)):
-        return (f"{value:,}" if isinstance(value, int) else f"{value:,.2f}"), True
+    if isinstance(value, int):
+        return f"{value:,}", True
+    if isinstance(value, float):   # 照給的位數顯示，不偷偷四捨五入（0.0375 不會變成 0.04）
+        if not math.isfinite(value):
+            raise DocumentWriteError(f"a table cell holds {value!r}; give a number or text")
+        return ("0" if value == 0 else f"{Decimal(repr(value)):,f}"), True
     return str(value), False
 
 
@@ -69,6 +76,8 @@ def _table(rows: list, header: bool, where: str) -> str:
     cols = max(len(r) for r in rows)
     if cols == 0:
         raise DocumentWriteError(f"{where}: the table has no cells")
+    if cols > MAX_TABLE_COLUMNS:   # Word 開不起來超過 63 欄的表格
+        raise DocumentWriteError(f"{where}: a table can have at most {MAX_TABLE_COLUMNS} columns")
     width = _TEXT_WIDTH // cols
     grid = "".join(f'<w:gridCol w:w="{width}"/>' for _ in range(cols))
     out = [f'<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="{width * cols}" w:type="dxa"/>'
@@ -110,7 +119,7 @@ def build_docx(path: Path, blocks: list, title: str = "") -> int:
         kind = block.get("type")
         if kind == "heading":
             level = block.get("level", 1)
-            if level not in (1, 2, 3):
+            if type(level) is not int or level not in (1, 2, 3):   # 2.0 與 True 會變成不存在的樣式
                 raise DocumentWriteError(f"{where}: heading level must be 1, 2 or 3")
             body.append(_para(str(block.get("text", "")), f"Heading{level}"))
         elif kind == "paragraph":
@@ -149,10 +158,13 @@ def build_docx(path: Path, blocks: list, title: str = "") -> int:
 
 
 def _write_document(args: dict, ctx: ToolContext) -> str:
+    if not isinstance(args.get("file_path"), str):
+        return "Error: file_path must be a string ending in .docx"
     p = resolve_path(ctx.workdir, args["file_path"])
     if p.suffix.lower() != ".docx" or p.name.rstrip(" .") != p.name:
         return "Error: file_path must end with .docx"
-    if p.exists() and not args.get("overwrite"):
+    overwrite = args.get("overwrite")
+    if p.exists() and overwrite is not True and str(overwrite).lower() != "true":
         return f"Error: {args['file_path']} already exists; pick a new name or pass overwrite=true"
     if p.exists() and not made_by_giga(p, (DOC_APPLICATION,)):
         return (f"Error: {args['file_path']} was not made by WriteDocument (or was saved in Word since); "

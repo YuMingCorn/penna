@@ -47,7 +47,7 @@ def test_document_has_every_block_and_reads_back(tmp_path):
         assert DOC_APPLICATION in zf.read("docProps/app.xml").decode()
     assert '<w:pStyle w:val="Title"/>' in doc and '<w:pStyle w:val="Heading2"/>' in doc
     assert "<w:b/></w:rPr><w:t xml:space=\"preserve\">增加 12%</w:t>" in doc and "<w:br/>" in doc
-    assert "1,200,000" in doc and "98.50" in doc and '<w:jc w:val="right"/>' in doc
+    assert "1,200,000" in doc and ">98.5<" in doc and '<w:jc w:val="right"/>' in doc
     assert doc.count("<w:tc>") == 12   # 少一欄的列補空白格
     assert '<w:numId w:val="2"/>' in doc and '<w:numId w:val="3"/>' in doc   # 兩個編號清單各自從 1 開始
     assert numbering.count("<w:startOverride") == 2
@@ -63,6 +63,11 @@ def test_document_has_every_block_and_reads_back(tmp_path):
     ([{"type": "bullets", "items": []}], "needs items"),
     ([{"type": "table", "rows": "a,b"}], "needs rows"),
     ([{"type": "table", "rows": [[]]}], "no cells"),
+    ([{"type": "table", "rows": [list(range(64))]}], "at most 63 columns"),
+    ([{"type": "table", "rows": [[float("nan")]]}], "give a number or text"),
+    ([{"type": "table", "rows": [[float("inf")]]}], "give a number or text"),
+    ([{"type": "heading", "text": "x", "level": 2.0}], "level must be"),
+    ([{"type": "heading", "text": "x", "level": True}], "level must be"),
 ])
 def test_bad_blocks_are_refused(tmp_path, blocks, message):
     out = write(tmp_path, blocks=blocks)
@@ -83,3 +88,20 @@ def test_only_its_own_files_are_overwritten(tmp_path):
 def test_is_an_edit_tool_with_a_path():
     tool = default_tools().get("WriteDocument")
     assert tool.kind == "edit" and tool.path_arg == "file_path"
+
+
+@pytest.mark.parametrize("value, shown", [
+    (0.0375, "0.0375"), (1234.5678, "1,234.5678"), (0.125, "0.125"), (1e-9, "0.000000001"),
+    (-0.0, "0"), (-1500.25, "-1,500.25"), (7, "7"),
+])
+def test_numbers_keep_the_digits_given(tmp_path, value, shown):
+    write(tmp_path, blocks=[{"type": "table", "rows": [[value]], "header": False}])
+    with zipfile.ZipFile(tmp_path / "memo.docx") as zf:
+        assert f">{shown}<" in zf.read("word/document.xml").decode()
+
+
+def test_odd_arguments_get_errors_not_crashes(tmp_path):
+    assert write(tmp_path, blocks=[{"type": "paragraph", "text": "a\ud800b"}]).startswith("Wrote")
+    assert write(tmp_path, file_path=5).startswith("Error: file_path must be a string")
+    assert "already exists" in write(tmp_path, overwrite="false")
+    assert write(tmp_path, overwrite="true").startswith("Wrote")

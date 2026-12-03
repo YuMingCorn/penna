@@ -98,7 +98,7 @@ async def test_bad_requests(running):
 
 
 @pytest.mark.parametrize("name", ["", ".", "..", "../x.txt", "a/b.txt", "a\\b.txt", "C:x", "x.txt.", "a\x01b",
-                                  "NUL", "nul.txt", "COM1", "aux", "LPT1.log", ".env", "x" * 300])
+                                  "NUL", "nul.txt", "COM1", "aux", "LPT1.log", ".env", "x" * 300, "CONIN$", "conout$.txt"])
 def test_only_plain_file_names_are_accepted(name):
     with pytest.raises(Exception, match="not a plain file name"):
         plain_file_name(name)

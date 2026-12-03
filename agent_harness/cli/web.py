@@ -31,7 +31,8 @@ MAX_BODY_BYTES = 50 * 1024 * 1024     # 上傳檔案上限
 PERMISSION_TIMEOUT_S = 600             # 確認對話框沒人回應時，當成拒絕
 UPLOAD_PROBE = Tool("Write", "", {}, run=None, kind="edit", path_arg="file_path")
 _BAD_NAME_CHARS = set('/\\:*?"<>|') | {chr(c) for c in range(32)}
-_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(10)), *(f"LPT{i}" for i in range(10))}
+_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
+                 *(f"COM{i}" for i in range(10)), *(f"LPT{i}" for i in range(10))}
 
 
 class HttpError(Exception):

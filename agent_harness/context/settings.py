@@ -316,7 +316,9 @@ def load_settings(workdir: Path, home: Path | None = None, managed: Path | None 
                 problems = [e for e in s.errors[before:] if e.startswith(f"{path}:") and "未知設定鍵" not in e]
                 if problems:   # 管理員設定檔裡任何一處讀不懂（例如打錯的模式名稱）都不能默默略過
                     raise SettingsFormatError("；".join(p.removeprefix(f"{path}: ") for p in problems))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, SettingsFormatError) as e:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, SettingsFormatError, RecursionError) as e:
+            if isinstance(e, RecursionError):
+                e = SettingsFormatError("JSON 巢狀層數太深")
             s.errors.append(f"{path}: {e}")
             if scope == "managed":
                 _fail_closed(s, f"{path}: {e}")
