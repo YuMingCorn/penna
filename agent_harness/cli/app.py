@@ -461,9 +461,8 @@ async def amain(argv=None) -> int:
         router.attach_screen(screen)   # 先接上再開畫面：啟動中送出的那一行也進得了佇列
     screen_task = asyncio.create_task(screen.run()) if screen is not None else None
     try:
-        name = await ctx.model.resolve_name()
+        name, served = await asyncio.gather(ctx.model.resolve_name(), ctx.model.probe_context_window())
         STATE.model = name or STATE.model
-        served = await ctx.model.probe_context_window()
         if served and served != cfg.context_tokens:
             console.print(Text(f"注意：AGENT_CONTEXT_TOKENS={cfg.context_tokens}，但伺服器回報的上下文視窗是 {served}。"
                                "請把 .env 改成和 Strata --context 一致。", style="yellow"))

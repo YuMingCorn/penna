@@ -238,95 +238,73 @@ class OpenAIModel:
         return root[:-3] if root.endswith("/v1") else root
 
     async def probe_backend(self, timeout: float = 3.0) -> BackendInfo:
-        """探測本機推論後端（Strata / llama.cpp / vLLM / Ollama）的模型清單與上下文視窗。"""
+        """探測本機推論後端（Strata / llama.cpp / vLLM / Ollama）的模型清單與上下文視窗。
+
+        三個唯讀端點同時查，遠端伺服器只多等一個來回；判斷順序照舊：vLLM < llama.cpp < Ollama，後者勝出。
+        """
         t0 = time.monotonic()
-        deadline = t0 + max(0.5, timeout)
         root = self._root_url()
-        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-        backend = self.backend if self.backend != "auto" else "openai"
+        auto = self.backend == "auto"
+
+        async def fetch(c: httpx.AsyncClient, path: str) -> tuple[bool, dict, str]:
+            """(回了 200, JSON 物件（失敗是空 dict）, 錯誤訊息)"""
+            try:
+                r = await c.get(root + path)
+            except httpx.HTTPError as e:
+                return False, {}, str(e) or type(e).__name__
+            if r.status_code != 200:
+                return False, {}, ""
+            try:
+                body = r.json()
+            except ValueError as e:
+                return True, {}, str(e)
+            return True, body if isinstance(body, dict) else {}, ""
+
+        backend = "openai" if auto else self.backend
         ctx_tokens: int | None = None
         models: list[str] = []
-        any_ok = False
         last_err = ""
-        unreachable = False
-
-        def _rem() -> float:
-            return max(0.2, deadline - time.monotonic())
-
-        try:
-            async with httpx.AsyncClient(headers=headers, transport=self.transport) as c:
-                try:
-                    r = await c.get(root + "/v1/models", timeout=_rem())
-                    if r.status_code == 200:
-                        any_ok = True
-                        payload = r.json()
-                        for item in payload.get("data") or []:
-                            mid = str(item.get("id") or "").strip()
-                            if mid:
-                                models.append(mid)
-                            max_len = item.get("max_model_len") or item.get("context_length")
-                            if isinstance(max_len, (int, float)) and max_len > 0:
-                                if (self.name and mid == self.name) or (not self.name and ctx_tokens is None):
-                                    ctx_tokens = int(max_len)
-                                if self.backend == "auto" and item.get("max_model_len"):
-                                    backend = "vllm"
-                except (httpx.ConnectError, httpx.ConnectTimeout) as e:
-                    last_err = str(e)
-                    unreachable = True
-                except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
-                    last_err = str(e)
-
-                if not unreachable and time.monotonic() < deadline and (
-                    ctx_tokens is None or self.backend in ("auto", "strata", "llama.cpp")
-                ):
+        async with httpx.AsyncClient(headers={"Authorization": f"Bearer {self.api_key}"},
+                                     transport=self.transport, timeout=max(0.5, timeout)) as c:
+            results = await asyncio.gather(*(fetch(c, p) for p in ("/v1/models", "/props", "/api/tags")))
+            (_, listing, _), (props_ok, props, _), (tags_ok, tags, _) = results
+            any_ok = any(ok for ok, _, _ in results)
+            last_err = next((err for _, _, err in results if err), "")
+            for item in listing.get("data") or []:
+                mid = str(item.get("id") or "").strip() if isinstance(item, dict) else ""
+                if mid:
+                    models.append(mid)
+                max_len = item.get("max_model_len") or item.get("context_length") if isinstance(item, dict) else None
+                if isinstance(max_len, (int, float)) and max_len > 0:
+                    if (self.name and mid == self.name) or (not self.name and ctx_tokens is None):
+                        ctx_tokens = int(max_len)
+                    if auto and item.get("max_model_len"):
+                        backend = "vllm"
+            if props_ok and (ctx_tokens is None or self.backend in ("auto", "strata", "llama.cpp")):
+                n = (props.get("default_generation_settings") or {}).get("n_ctx") or props.get("n_ctx")
+                if isinstance(n, (int, float)) and n > 0:
+                    ctx_tokens = int(n)
+                if auto:
+                    backend = "llama.cpp"
+            if tags_ok and (ctx_tokens is None or not models or self.backend == "ollama"):
+                if auto:
+                    backend = "ollama"
+                for item in tags.get("models") or []:
+                    mname = str(item.get("name") or "").strip() if isinstance(item, dict) else ""
+                    if mname and mname not in models:
+                        models.append(mname)
+                target = self.name or (models[0] if models else "")
+                remaining = t0 + max(0.5, timeout) - time.monotonic()
+                if target and ctx_tokens is None and remaining > 0:
                     try:
-                        r = await c.get(root + "/props", timeout=_rem())
+                        r = await c.post(root + "/api/show", json={"name": target}, timeout=max(0.2, remaining))
                         if r.status_code == 200:
-                            any_ok = True
-                            data = r.json()
-                            n = (data.get("default_generation_settings") or {}).get("n_ctx") or data.get("n_ctx")
-                            if isinstance(n, (int, float)) and n > 0:
-                                ctx_tokens = int(n)
-                            if self.backend == "auto":
-                                backend = "llama.cpp"
-                    except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                            ctx_tokens = _extract_ollama_context(r.json())
+                    except (httpx.HTTPError, ValueError, AttributeError) as e:
                         last_err = last_err or str(e)
-                        unreachable = True
-                    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
-                        last_err = last_err or str(e)
-
-                if not unreachable and time.monotonic() < deadline and (
-                    ctx_tokens is None or not models or self.backend == "ollama"
-                ):
-                    try:
-                        r = await c.get(root + "/api/tags", timeout=_rem())
-                        if r.status_code == 200:
-                            any_ok = True
-                            if self.backend == "auto":
-                                backend = "ollama"
-                            for item in r.json().get("models") or []:
-                                mname = str(item.get("name") or "").strip()
-                                if mname and mname not in models:
-                                    models.append(mname)
-                            target_model = self.name or (models[0] if models else "")
-                            if target_model and ctx_tokens is None and time.monotonic() < deadline:
-                                r2 = await c.post(root + "/api/show", json={"name": target_model}, timeout=_rem())
-                                if r2.status_code == 200:
-                                    ctx_tokens = _extract_ollama_context(r2.json())
-                    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
-                        last_err = last_err or str(e)
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
-            last_err = str(e)
-
-        latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
-        return BackendInfo(
-            backend=backend,
-            context_tokens=ctx_tokens,
-            models=tuple(models),
-            latency_ms=latency_ms,
-            healthy=any_ok,
-            error="" if any_ok else last_err,
-        )
+        return BackendInfo(backend=backend, context_tokens=ctx_tokens, models=tuple(models),
+                           latency_ms=round((time.monotonic() - t0) * 1000.0, 1),
+                           healthy=any_ok, error="" if any_ok else last_err)
 
     async def probe_context_window(self) -> int | None:
         """向伺服器查實際的上下文視窗（支援 llama.cpp/Strata /props、vLLM /v1/models、Ollama /api/show）。"""
