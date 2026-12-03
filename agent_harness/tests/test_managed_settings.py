@@ -234,6 +234,7 @@ def test_managed_rules_only_ignores_user_allow_rules_and_session_rules(tmp_path,
     eng.session_allow.append(eng.allow[0].__class__("Write"))
     assert eng.check(_write_tool(), {"file_path": "a.txt"}).verdict == "ask"
     assert eng.remember(_write_tool(), {"file_path": "a.txt"}) == []
+    assert eng.suggest_rules(_write_tool(), {"file_path": "a.txt"}) == []   # 記不住，就不提供「一律允許」
 
 
 @pytest.mark.asyncio

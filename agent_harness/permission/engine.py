@@ -426,6 +426,8 @@ class PermissionEngine:
 
     def suggest_rules(self, tool: Tool, args: dict) -> list[Rule]:
         """使用者選「一律允許」時要新增的規則。空清單 = 這個呼叫不提供一律允許（例如 rm）。"""
+        if self.managed_rules_only:
+            return []   # 管理者只允許設定檔裡的規則：記不住，就不提供按鈕
         if tool.kind == "bash":
             rules: list[Rule] = []
             for seg in bash_segments(str(args.get("command", ""))):
