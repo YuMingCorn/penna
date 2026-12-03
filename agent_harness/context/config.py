@@ -184,7 +184,8 @@ class Config:
             # 明確設成空值（AGENT_LANGUAGE=）= 關閉語言區塊；完全沒設過才用預設值
             language=(os.environ.get("AGENT_LANGUAGE", DEFAULT_LANGUAGE).strip()
                       if "AGENT_LANGUAGE" in os.environ else DEFAULT_LANGUAGE),
-            profile=env_str("AGENT_PROFILE", "coding") if env_str("AGENT_PROFILE") in PROFILE_NAMES else "coding",
+            profile=env_str("AGENT_PROFILE", "coding").lower() if env_str("AGENT_PROFILE").lower() in PROFILE_NAMES
+            else "coding",
         )
 
 

@@ -63,6 +63,7 @@ class ToolCallState:
     index: int = -1
     hook_context: str = ""
     decision: tuple[str, str, str] = ("", "", "")   # (allow|deny, 誰判的, 理由)，給稽核紀錄
+    audited: bool = False
 
 
 class EventQueue:
@@ -388,12 +389,13 @@ class StreamingToolExecutor:
                             yield e
                     else:
                         outputs = item
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, GeneratorExit):
                 # 被取消的 gather 就算子任務已正常結束也會丟出 CancelledError：先把已完成呼叫的結果留在呼叫上，
                 # 讓上層寫進對話，不要只剩「被中斷」的佔位訊息
                 for c, f in zip(batch, futs):
                     if f.done() and not f.cancelled() and f.exception() is None:
                         c.result = f.result()
+                    self._audit(c, interrupted=c.result is None)
                 raise
             for c, out in zip(batch, outputs):
                 c.result = out
@@ -405,15 +407,16 @@ class StreamingToolExecutor:
                 yield ev.ToolResult(tool_call_id=c.id, name=c.name, content=c.result.content,
                                     is_error=c.result.is_error)
 
-    def _audit(self, c: ToolCallState) -> str:
+    def _audit(self, c: ToolCallState, interrupted: bool = False) -> str:
         audit = getattr(self.agent, "audit", None)
-        if audit is None:
+        if audit is None or c.audited:
             return ""
+        c.audited = True
         verdict, by, reason = c.decision
         return audit.tool_call(session=getattr(self.session, "id", ""), agent=self.agent_name,
-                               model=getattr(self.agent.model, "name", "") or "", tool=c.name, args=c.args,
-                               decision=verdict or "invalid", by=by, reason=reason,
-                               is_error=c.result is None or c.result.is_error)
+                               workdir=str(self.agent.workdir), model=getattr(self.agent.model, "name", "") or "",
+                               tool=c.name, args=c.args, decision=verdict or "invalid", by=by, reason=reason,
+                               is_error=c.result is None or c.result.is_error, interrupted=interrupted)
 
     async def _resolve(self, c: ToolCallState, tool: Tool, d: Decision) -> AsyncIterator[ev.Event]:
         """把權限判定變成 allow／deny：需要詢問時送出 PermissionRequest 並 await can_use_tool。"""

@@ -29,7 +29,7 @@ from ..task.store import TaskStore
 from ..task.team import Team
 from ..task.worktree import WorktreeManager
 from ..tools.browser import BrowserSession, PlaywrightBackend
-from ..context.config import (Config, apply_config_overrides, compaction_for, init_user_env, load_env,
+from ..context.config import (PROFILE_NAMES, Config, apply_config_overrides, compaction_for, init_user_env, load_env,
                               normalize_base_url)
 from ..context.state import STATE, reset_state
 from ..runtime.loop import AgentContext, PermissionResult, query, session_end, session_start
@@ -62,6 +62,10 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     if args.workdir:
         cfg.workdir = Path(args.workdir).expanduser().resolve()
     settings = load_settings(cfg.workdir)
+    if env_profile := os.environ.get("AGENT_PROFILE", "").strip():
+        if env_profile.lower() not in PROFILE_NAMES:
+            console.print(Text(f"AGENT_PROFILE={env_profile} 不是 {'、'.join(PROFILE_NAMES)} 之一，改用 coding",
+                               style="yellow"))
     for err in settings.errors:
         console.print(Text(f"設定檔讀取失敗：{err}", style="red"))
     # settings.json / settings.local.json 裡的 local 模型設定（IP/URL、api_key、model）優先於預設值，
@@ -156,7 +160,12 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     STATE.permission_mode = perms.mode
     if settings.audit_log:
         from ..runtime.audit import AuditLog
-        ctx.audit = AuditLog.from_template(settings.audit_log, workdir=str(cfg.workdir))
+        ctx.audit = AuditLog.from_template(settings.audit_log, required=settings.audit_required)
+        problem = ctx.audit.start(workdir=str(cfg.workdir), profile=cfg.profile)
+        if problem and settings.audit_required:
+            raise SystemExit(f"{problem}\n管理員要求一定要有稽核紀錄，所以 giga 不啟動。請聯絡 IT。")
+        if problem:
+            console.print(Text(problem, style="red"))
     return ctx, session, cfg
 
 

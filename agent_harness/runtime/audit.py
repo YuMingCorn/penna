@@ -9,6 +9,7 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -18,7 +19,16 @@ from pathlib import Path
 
 # 工具參數裡可以當成「目標」記錄的欄位；content、old_string、new_string 這類內容欄位一律不記
 TARGET_FIELDS = ("file_path", "path", "command", "url", "pattern", "glob", "query", "action", "name",
-                 "subagent_type", "description", "task_id", "branch")
+                 "subagent_type", "task_id", "branch")
+# 指令與網址裡常見的密碼、token：只留名稱，值換成 ***
+_SECRETS = [
+    (re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 ***"),
+    (re.compile(r"(?i)((?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|auth)[\"']?\s*[=:]\s*[\"']?)"
+                r"[^\s&\"';]+"), r"\1***"),
+    (re.compile(r"(?i)(--?(?:password|token|api-key|secret)[= ])\S+"), r"\1***"),
+    (re.compile(r"\b(sk|ghp|gho|xox[abp]|AKIA)[-_A-Za-z0-9]{8,}"), r"\1***"),
+    (re.compile(r"(://[^/\s:@]+:)[^@\s/]+@"), r"\1***@"),
+]
 MAX_FIELD_CHARS = 500
 
 
@@ -33,13 +43,19 @@ def _user() -> str:
         return getpass.getuser()
 
 
+def redact(text: str) -> str:
+    for pattern, repl in _SECRETS:
+        text = pattern.sub(repl, text)
+    return text
+
+
 def audit_target(args: dict | None) -> dict[str, str]:
     out = {}
     for key in TARGET_FIELDS:
         value = (args or {}).get(key)
         if value is None or value == "":
             continue
-        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        text = redact(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
         out[key] = text if len(text) <= MAX_FIELD_CHARS else text[:MAX_FIELD_CHARS] + "…"
     return out
 
@@ -47,28 +63,38 @@ def audit_target(args: dict | None) -> dict[str, str]:
 @dataclass
 class AuditLog:
     path: Path
-    workdir: str = ""
+    required: bool = False
     user: str = field(default_factory=_user)
     host: str = field(default_factory=socket.gethostname)
     failed: str = ""
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @classmethod
-    def from_template(cls, template: str, **kw: str) -> "AuditLog":
+    def from_template(cls, template: str, required: bool = False) -> "AuditLog":
         """路徑可以用 {user}、{host}，例如 \\\\fileserver\\audit\\giga-{user}.jsonl。"""
-        log = cls(Path("."), **kw)
+        log = cls(Path("."), required=required)
         log.path = Path(template.replace("{user}", log.user).replace("{host}", log.host)).expanduser()
         return log
 
-    def tool_call(self, *, session: str, agent: str, model: str, tool: str, args: dict | None, decision: str,
-                  by: str, reason: str, is_error: bool) -> str:
+    def tool_call(self, *, session: str, agent: str, workdir: str, model: str, tool: str, args: dict | None,
+                  decision: str, by: str, reason: str, is_error: bool, interrupted: bool = False) -> str:
         """寫一筆；寫入失敗回傳錯誤訊息（只回報第一次，之後安靜略過）。"""
         record = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "user": self.user, "host": self.host,
-            "workdir": self.workdir, "session": session, "agent": agent, "model": model,
+            "workdir": workdir, "session": session, "agent": agent, "model": model,
             "tool": tool, "target": audit_target(args), "decision": decision, "by": by,
-            "reason": reason[:MAX_FIELD_CHARS], "error": is_error,
+            "reason": redact(reason)[:MAX_FIELD_CHARS], "error": is_error,
         }
+        if interrupted:
+            record["interrupted"] = True
+        return self._append(record)
+
+    def start(self, *, workdir: str, profile: str) -> str:
+        """啟動時寫一筆，順便確認寫得進去；required 時寫不進去由呼叫端拒絕啟動。"""
+        return self._append({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "user": self.user, "host": self.host,
+                             "workdir": workdir, "event": "start", "profile": profile})
+
+    def _append(self, record: dict) -> str:
         line = json.dumps(record, ensure_ascii=False) + "\n"
         try:
             with self._lock:

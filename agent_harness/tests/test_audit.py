@@ -38,7 +38,7 @@ async def test_each_tool_call_is_logged_with_decision_and_no_content(tmp_path):
     perms = PermissionEngine.from_strings(tmp_path, "default", deny=["Write(secret/*)"])
     ctx = AgentContext(workdir=tmp_path, model=model, permissions=perms)
     log = tmp_path / "audit" / "giga.jsonl"
-    ctx.audit = AuditLog(log, workdir=str(tmp_path))
+    ctx.audit = AuditLog(log)
     session = Session.create(tmp_path, persist=False)
     await run(ctx, session)
 
@@ -52,6 +52,7 @@ async def test_each_tool_call_is_logged_with_decision_and_no_content(tmp_path):
     assert rows[0]["target"] == {"file_path": "a.txt"}
     assert rows[1]["reason"].startswith("命中 deny 規則")
     assert all(r["session"] == session.id and r["agent"] == "lead" and r["model"] == "fake" for r in rows)
+    assert all(r["workdir"] == str(tmp_path.resolve()) for r in rows)
     raw = log.read_text(encoding="utf-8")
     assert "機密內容" not in raw and "薪資" not in raw
 
@@ -100,3 +101,78 @@ def test_audit_log_comes_only_from_the_managed_file(tmp_path, monkeypatch):
     monkeypatch.setattr("agent_harness.cli.app.load_env", lambda: [])
     ctx, _s, _cfg = build(parse_args(["--workdir", str(work)]), Console(file=io.StringIO()))
     assert isinstance(ctx.audit, AuditLog) and ctx.audit.path.name.startswith("corp-")
+
+
+@pytest.mark.parametrize("command, leaked", [
+    ("curl -H 'Authorization: Bearer sk-SECRET1234567' https://x/?token=abc123", ["SECRET1234567", "abc123"]),
+    ("mysql -u root --password=Hunter22 db", ["Hunter22"]),
+    ("git clone https://bob:pa55word@git.corp/x.git", ["pa55word"]),
+    ("export API_KEY=ghp_abcdefgh12345678", ["abcdefgh12345678"]),
+])
+def test_secrets_in_commands_are_redacted(command, leaked):
+    out = audit_target({"command": command})["command"]
+    assert all(s not in out for s in leaked) and "***" in out
+
+
+def test_description_is_not_logged():
+    assert audit_target({"description": "員工薪資摘要", "name": "notes"}) == {"name": "notes"}
+
+
+@pytest.mark.asyncio
+async def test_interrupted_call_is_still_logged(tmp_path):
+    import asyncio
+    from agent_harness.tools.base import Tool, obj
+
+    started = asyncio.Event()
+
+    async def slow(args, ctx):
+        started.set()
+        await asyncio.sleep(30)
+        return "never"
+
+    model = FakeModel(call("Slow", {"command": "long job"}), text("x"))
+    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine.from_strings(tmp_path, "default",
+                                                                                              allow=["Slow"]))
+    ctx.tools.add(Tool("Slow", "", obj({"command": {"type": "string"}}), slow, kind="bash"))
+    ctx.audit = AuditLog(tmp_path / "audit.jsonl")
+    task = asyncio.create_task(run(ctx, Session.create(tmp_path, persist=False)))
+    await asyncio.wait_for(started.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    rows = records(tmp_path / "audit.jsonl")
+    assert [(r["tool"], r["interrupted"], r["error"]) for r in rows] == [("Slow", True, True)]
+
+
+def test_required_audit_log_that_cannot_be_written_stops_startup(tmp_path, monkeypatch):
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x", encoding="utf-8")
+    managed = tmp_path / "managed-settings.json"
+    managed.write_text(json.dumps({"auditLog": {"path": str(blocker / "a.jsonl"), "required": True}}),
+                       encoding="utf-8")
+    monkeypatch.setattr("agent_harness.context.settings.managed_settings_path", lambda: managed)
+    monkeypatch.setattr("agent_harness.cli.app.load_env", lambda: [])
+    with pytest.raises(SystemExit, match="稽核紀錄"):
+        build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
+
+
+def test_startup_record_and_optional_log_failure_only_warns(tmp_path, monkeypatch):
+    managed = tmp_path / "managed-settings.json"
+    managed.write_text(json.dumps({"auditLog": str(tmp_path / "a.jsonl"), "config": {"profile": "office"}}),
+                       encoding="utf-8")
+    monkeypatch.setattr("agent_harness.context.settings.managed_settings_path", lambda: managed)
+    monkeypatch.setattr("agent_harness.cli.app.load_env", lambda: [])
+    build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
+    [row] = records(tmp_path / "a.jsonl")
+    assert row["event"] == "start" and row["profile"] == "office"
+
+
+def test_invalid_agent_profile_warns(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent_harness.cli.app.load_env", lambda: [])
+    monkeypatch.setenv("AGENT_PROFILE", "Sales")
+    console = Console(file=io.StringIO())
+    _ctx, _s, cfg = build(parse_args(["--workdir", str(tmp_path)]), console)
+    assert cfg.profile == "coding" and "AGENT_PROFILE=Sales" in console.file.getvalue()
+    monkeypatch.setenv("AGENT_PROFILE", "Office")
+    _ctx, _s, cfg = build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
+    assert cfg.profile == "office"

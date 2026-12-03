@@ -83,6 +83,7 @@ class Settings:
     managed_values: dict[str, Any] = field(default_factory=dict)
     managed_rules_only: bool = False
     audit_log: str = ""
+    audit_required: bool = False
 
     @property
     def managed_keys(self) -> set[str]:
@@ -245,6 +246,7 @@ def _apply_managed(s: Settings, data: dict, path: Path, workdir: Path) -> None:
         s.routing.clear()
     raw_audit = data.get("auditLog")
     if isinstance(raw_audit, dict):
+        s.audit_required = raw_audit.get("required") is True
         raw_audit = raw_audit.get("path")
     if isinstance(raw_audit, str) and raw_audit.strip():
         s.audit_log = raw_audit.strip()
