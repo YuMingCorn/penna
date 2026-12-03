@@ -113,9 +113,9 @@ def plain_file_name(raw: str) -> str:
     """只接受工作目錄裡的單純檔名：不能有路徑、不能以 . 開頭（.env 這類設定檔）、不能有 Windows 不允許的字元，
     也不能是 CON、NUL、COM1 這類裝置名稱（寫進去的資料會送到裝置，不會變成檔案）。"""
     name = raw.strip()
-    if (not name or name.startswith(".") or any(ch in _BAD_NAME_CHARS for ch in name) or name.endswith((".", " "))
+    if (not name or name.startswith((".", "~$")) or any(ch in _BAD_NAME_CHARS for ch in name) or name.endswith((".", " "))
             or name.split(".")[0].strip().upper() in _DEVICE_NAMES or len(name) > 200):
-        raise HttpError(400, f"「{raw}」不能當作檔名：不能以 . 開頭或結尾、不能有路徑或 \\ / : * ? \" < > | 這些字元、"
+        raise HttpError(400, f"「{raw}」不能當作檔名：不能以 . 開頭或結尾、不能以 ~$ 開頭（Office 的鎖定檔）、不能有路徑或 \\ / : * ? \" < > | 這些字元、"
                              "不能是 CON、NUL、COM1 這類裝置名稱，也不能超過 200 個字。請先改名再試一次")
     return name
 

@@ -256,7 +256,7 @@ def test_only_a_bare_tilde_or_tilde_slash_means_home(tmp_path):
     assert expand_home("a/~b") == Path("a/~b")
 
 
-def test_bash_policy_treats_a_tilde_name_as_a_workspace_file(tmp_path, monkeypatch):
+def test_bash_policy_does_not_crash_on_an_office_lock_file_name(tmp_path, monkeypatch):
     from agent_harness.permission.bash_policy import bash_outside_paths
 
     monkeypatch.setenv("USERNAME", "someone-else")

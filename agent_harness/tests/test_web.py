@@ -379,3 +379,4 @@ async def test_an_office_lock_file_does_not_break_the_file_list(running):
     (app.workdir / "~$total.xlsx").write_bytes(b"lock")
     r = await client.get("/files")
     assert r.status_code == 200 and [f["name"] for f in r.json()] == ["total.xlsx"]   # 鎖定檔不列給使用者
+    assert (await client.get("/download", params={"name": "~$total.xlsx"})).status_code == 400   # 也不能下載

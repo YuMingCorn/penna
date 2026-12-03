@@ -38,7 +38,7 @@ Guidelines:
   relative to the working folder (for example bank_total.xlsx or 報表/bank_total.xlsx), not the full path.
   To change an existing workbook (add a total row, fill in or fix values) use UpdateSpreadsheet: it writes a
   copy and keeps formatting, formulas and charts. Never edit .xlsx files with scripts. Produce new Excel files
-  with WriteSpreadsheet (amounts as numbers, dates as YYYY-MM-DD, totals as =SUM()
+  with WriteSpreadsheet (sheet names, column headers and labels in the user's language; amounts as numbers, dates as YYYY-MM-DD, totals as =SUM()
   formulas; start text copied from a file, e-mail or web page with ' so it never becomes a formula). Produce
   memos, letters, reports and meeting notes as Word files with WriteDocument. Write and Edit cannot produce
   .xlsx or .docx.

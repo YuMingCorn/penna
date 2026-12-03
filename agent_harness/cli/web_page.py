@@ -18,6 +18,8 @@ main{display:flex;flex-direction:column;min-width:0;border-right:1px solid var(-
 .note{color:var(--warn);font-size:13px}
 .ask{border:1px solid var(--warn);border-radius:8px;padding:10px 12px;margin:8px 0;background:#fff8c5}
 .ask code{display:block;white-space:pre-wrap;font-size:13px;margin:6px 0}
+.ask table{border-collapse:collapse;margin:6px 0;font-size:13px}.ask td{border:1px solid var(--line);padding:2px 6px}
+.ask details{margin:4px 0 8px;font-size:13px}.ask summary{cursor:pointer;color:var(--muted)}
 form{display:flex;gap:8px;padding:12px 20px;border-top:1px solid var(--line)}
 textarea{flex:1;resize:none;height:64px;font:inherit;padding:8px;border:1px solid var(--line);border-radius:6px}
 button{font:inherit;padding:6px 14px;border:1px solid var(--line);border-radius:6px;background:var(--soft);cursor:pointer}
@@ -201,12 +203,41 @@ async function refreshFiles() {
     a.appendChild(s); box.appendChild(a);
   }
 }
+const ACTIONS = {WriteSpreadsheet: "建立 Excel 檔", UpdateSpreadsheet: "另存一份修改過的 Excel 檔",
+  WriteDocument: "建立 Word 檔", Write: "寫入檔案", Edit: "修改檔案", MultiEdit: "修改檔案", Bash: "執行指令",
+  WebFetch: "讀取網頁", WebSearch: "搜尋網路"};
+function preview(args) {   // 給一般使用者看的內容預覽：試算表的前幾列、文件的前幾段、指令本身
+  const out = document.createElement("div");
+  const sheet = Array.isArray(args.sheets) && args.sheets[0];
+  if (sheet && Array.isArray(sheet.rows)) {
+    const t = document.createElement("table");
+    for (const row of sheet.rows.slice(0, 8)) {
+      const tr = t.insertRow();
+      for (const v of (Array.isArray(row) ? row : [row]).slice(0, 8)) tr.insertCell().textContent = v === null ? "" : String(v);
+    }
+    const more = sheet.rows.length > 8 ? "，只顯示前 8 列" : "";
+    out.append("工作表「" + (sheet.name || "Sheet1") + "」共 " + sheet.rows.length + " 列" + more + "：", t);
+  } else if (Array.isArray(args.blocks)) {
+    const texts = args.blocks.map((b) => b && (b.text || (Array.isArray(b.items) && b.items.join("、")) || "")).filter(Boolean);
+    out.textContent = "共 " + args.blocks.length + " 段，開頭：" + texts.slice(0, 3).join(" / ").slice(0, 300);
+  } else if (args.command) {
+    const c = document.createElement("code"); c.textContent = String(args.command).slice(0, 2000); out.appendChild(c);
+  } else if (args.url || args.query) {
+    out.textContent = String(args.url || args.query).slice(0, 500);
+  }
+  return out;
+}
 function askCard(e) {
   const card = add("ask", "");
-  const title = document.createElement("div");
-  title.textContent = "giga 想要使用 " + e.tool + "：" + (e.reason || "");
-  const code = document.createElement("code"); code.textContent = JSON.stringify(e.args, null, 2).slice(0, 2000);
-  card.append(title, code);
+  const title = document.createElement("div"), args = e.args || {};
+  const target = args.file_path || args.path || "";
+  title.textContent = "giga 想要" + (ACTIONS[e.tool] || "使用 " + e.tool) + (target ? "：" + target : "")
+    + (e.reason && !ACTIONS[e.tool] ? "（" + e.reason + "）" : "");
+  const details = document.createElement("details"), summary = document.createElement("summary");
+  summary.textContent = "詳細內容";
+  const code = document.createElement("code"); code.textContent = JSON.stringify(args, null, 2).slice(0, 4000);
+  details.append(summary, code);
+  card.append(title, preview(args), details);
   const answer = async (allow, always) => {
     for (const b of card.querySelectorAll("button")) b.disabled = true;
     const r = await fetch("/answer", {method: "POST", headers: H, body: JSON.stringify({id: e.tool_call_id, allow, always})});
@@ -216,7 +247,9 @@ function askCard(e) {
   yes.onclick = () => answer(true, false);
   card.appendChild(yes);
   if (e.suggestion && e.suggestion.length) {
-    const always = document.createElement("button"); always.textContent = "一律允許（" + e.suggestion.join(", ") + "）";
+    const always = document.createElement("button");
+    always.textContent = e.suggestion.every((s) => s === "Edit") ? "這次對話中修改檔案都不再詢問"   // Edit 規則只在本次對話有效
+      : "一律允許（" + e.suggestion.join(", ") + "）";
     always.onclick = () => answer(true, true); card.appendChild(always);
   }
   const no = document.createElement("button"); no.textContent = "拒絕"; no.onclick = () => answer(false, false);
@@ -246,7 +279,7 @@ async function ask(prompt) {
   sendBtn.disabled = true; stopBtn.disabled = false;
   try {
     const r = await fetch("/ask", {method: "POST", headers: H, body: JSON.stringify({prompt})});
-    if (!r.ok) { add("tool err", "錯誤：" + ((await r.json()).error || r.status)); return; }
+    if (!r.ok) { add("tool err", "錯誤：" + ((await r.json().catch(() => ({}))).error || "HTTP " + r.status)); return; }
     const reader = r.body.getReader(), dec = new TextDecoder();
     let buf = "";
     for (;;) {
@@ -280,7 +313,7 @@ document.getElementById("up").onchange = async (ev) => {
   }
   try {
     const r = await fetch("/upload", {method: "POST", headers: {...H, "X-Filename": encodeURIComponent(f.name)}, body: f});
-    if (!r.ok) add("tool err", "上傳失敗：" + ((await r.json()).error || r.status)); else add("note", "已上傳 " + f.name);
+    if (!r.ok) add("tool err", "上傳失敗：" + ((await r.json().catch(() => ({}))).error || "HTTP " + r.status)); else add("note", "已上傳 " + f.name);
   } catch (err) { add("tool err", "上傳失敗：" + err); }
   ev.target.value = ""; refreshFiles();
 };
