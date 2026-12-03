@@ -762,6 +762,16 @@ async def test_tasks_renders_store(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_tasks_without_a_store_explains_instead_of_crashing(tmp_path):
+    app = make_app(tmp_path)
+    app.ctx.tasks = None   # office 類型不載入任務清單
+    await dispatch("/tasks", app)
+    assert "沒有任務清單" in out(app)
+    await dispatch("/status", app)
+    assert "Traceback" not in out(app)
+
+
+@pytest.mark.asyncio
 async def test_diff_non_git_clean_dirty_and_stat(tmp_path):
     plain = tmp_path / "plain"
     plain.mkdir()

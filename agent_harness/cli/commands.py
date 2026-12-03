@@ -1093,6 +1093,9 @@ def cmd_worktrees(app: App, args: str) -> Result:
 
 @command("/tasks", "", "列出任務清單", "plan")
 def cmd_tasks(app: App, args: str) -> Result:
+    if app.ctx.tasks is None:   # office 類型不載入任務清單
+        app.console.print("這個類型沒有任務清單（任務清單是寫程式用的，profile 設成 coding 才有）。")
+        return Result()
     app.console.print(app.ctx.tasks.render(), soft_wrap=True)
     return Result()
 
