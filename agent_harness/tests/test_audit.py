@@ -14,7 +14,7 @@ from agent_harness.context.session import Session
 from agent_harness.context.settings import load_settings
 from agent_harness.permission.engine import PermissionEngine
 from agent_harness.runtime import events as ev
-from agent_harness.runtime.audit import AuditLog, audit_target, redact
+from agent_harness.runtime.audit import MAX_FIELD_CHARS, AuditLog, audit_target, redact
 from agent_harness.runtime.loop import AgentContext, query
 
 from .fake import FakeModel, call, text
@@ -196,9 +196,28 @@ def test_invalid_agent_profile_warns(tmp_path, monkeypatch):
     ("grep -r token handling src", "grep -r token handling src"),
     ('curl -H "Authorization: Basic dXNlcjpwYXNz"', 'curl -H "Authorization: Basic ***"'),
     ("curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.x.y'", "curl -H 'Authorization: Bearer ***'"),
+    ("docker login -u u -p secretpw", "docker login -u u -p ***"),
+    ("az login -p secretvalue", "az login -p ***"),
+    ("7z a -pSecret123 x.7z", "7z a -p*** x.7z"),
+    ("sqlcmd -U sa -P Pass123", "sqlcmd -U sa -P ***"),
+    ("redis-cli -a mypassword", "redis-cli -a ***"),
+    ("unzip -P pw x.zip", "unzip -P *** x.zip"),
+    ("smbclient -U bob%pass123 //h/s", "smbclient -U bob%*** //h/s"),
+    ("aws configure set aws_secret_access_key abcdEFGH1234", "aws configure set aws_secret_access_key ***"),
+    ("mysql -p'my pass' db", "mysql -p*** db"),
+    ("mysql -P 3306 db", "mysql -P 3306 db"),
+    ("sort -u file:2", "sort -u file:2"),
+    ("zip -r out.zip dir", "zip -r out.zip dir"),
 ])
 def test_redaction_hides_passwords_but_keeps_file_names(text, expected):
     assert redact(text) == expected
+
+
+def test_a_very_long_target_is_redacted_quickly():
+    import time
+    started = time.perf_counter()
+    target = audit_target({"command": "a-" * 50_000 + " DB_PASS=hunter22"})
+    assert time.perf_counter() - started < 1 and len(target["command"]) <= MAX_FIELD_CHARS + 1
 
 
 @pytest.mark.asyncio

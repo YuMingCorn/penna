@@ -21,17 +21,31 @@ from pathlib import Path
 TARGET_FIELDS = ("file_path", "path", "command", "url", "pattern", "glob", "query", "action", "name",
                  "subagent_type", "task_id", "branch")
 # 指令與網址裡常見的密碼、token：只留名稱，值換成 ***
+_VALUE = r"('[^']*'|\"[^\"]*\"|\S+)"   # 密碼可能加引號：mysql -p'my pass'
+# 指令自己的密碼參數：(指令, 參數)；只在這些指令後面才遮，sort -u、ssh -p 22 這類一般參數不動
+_PASSWORD_FLAGS = [
+    (r"curl|wget", r"(?:-u|--user)[= ]?\s*[^\s:/]+:"),
+    (r"sshpass", r"-p\s*"),
+    (r"mysql(?:dump|admin)?", r"-p"),
+    (r"(?:docker|podman|helm)\s+(?:registry\s+)?login", r"(?:-p|--password)[= ]?\s*"),
+    (r"az\s+login", r"(?:-p|--password)[= ]?\s*"),
+    (r"7z|7za", r"-p"),
+    (r"zip|unzip", r"-P\s*"),
+    (r"sqlcmd|bcp", r"-P\s*"),
+    (r"redis-cli", r"-a\s*"),
+    (r"smbclient", r"-U\s*[^\s%]+%"),
+]
 _SECRETS = [
     # 值要像憑證（第一個字之後有數字、大寫或符號），「grep basic configuration」這種一般英文字不遮
     (re.compile(r"\b((?i:bearer|basic|token))\s+(?=[A-Za-z0-9._~+/=-][a-z]*[0-9A-Z._~+/=-])[A-Za-z0-9._~+/=-]{8,}"),
      r"\1 ***"),
-    # NAME=value／name: value；名稱含 pass（DB_PASS、MYSQL_PWD 之類）也算；引號內整段遮掉
-    (re.compile(r"(?i)(\b[\w.-]*(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]*"
+    # NAME=value／name: value；名稱含 pass（DB_PASS、MYSQL_PWD 之類）也算；引號內整段遮掉。
+    # 名稱長度設上限，避免很長的 a-a-a-... 讓比對變成平方時間
+    (re.compile(r"(?i)(\b[\w.-]{0,40}(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]{0,40}"
                 r"[\"']?\s*[=:]\s*|\bauth[\"']?\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s&\"';]+)"), r"\1***"),
-    (re.compile(r"(?i)(--?(?:password|passwd|pass|token|api-key|secret)[= ])\S+"), r"\1***"),
-    (re.compile(r"(?i)(\s(?:-u|--user)[= ]?\s*[^\s:/]+:)\S+"), r"\1***"),           # curl -u user:pass
-    (re.compile(r"(?i)(\bsshpass\s+-p\s*)\S+"), r"\1***"),
-    (re.compile(r"(?i)(\bmysql(?:dump|admin)?\b[^|;&\n]*?\s-p)\S+"), r"\1***"),      # mysql -pSECRET
+    (re.compile(r"(?i)(--?(?:password|passwd|pass|token|api-key|secret)[= ])" + _VALUE), r"\1***"),
+    *[(re.compile(rf"(\b(?:{cmd})\b[^|;&\n]*?\s{flag})" + _VALUE), r"\1***") for cmd, flag in _PASSWORD_FLAGS],
+    (re.compile(r"(?i)(\baws\s+configure\s+set\s+\S*(?:secret|token)\S*\s+)\S+"), r"\1***"),
     (re.compile(r"(?i)(/user:\S+\s+)(?!/)\S+"), r"\1***"),                           # net use ... /user:x pass
     (re.compile(r"\b(sk-|sk_live_|sk_test_|ghp_|gho_|ghs_|github_pat_|xox[abp]-)[A-Za-z0-9_-]{8,}"), r"\1***"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AKIA***"),
@@ -63,7 +77,8 @@ def audit_target(args: dict | None) -> dict[str, str]:
         value = (args or {}).get(key)
         if value is None or value == "":
             continue
-        text = redact(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        text = redact(text[:MAX_FIELD_CHARS * 2])   # 只留 500 字，先截短再遮，很長的輸入也不會拖慢
         out[key] = text if len(text) <= MAX_FIELD_CHARS else text[:MAX_FIELD_CHARS] + "…"
     return out
 
