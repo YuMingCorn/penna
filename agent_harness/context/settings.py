@@ -157,8 +157,13 @@ def _endpoint_from_dict(d: dict) -> str:
 def _read_layer(s: Settings, data: dict, path: Path, scope: str, workdir: Path) -> None:
     """把一個設定檔的內容合併進 s（後讀的檔案優先）。"""
     perms = data.get("permissions") or {}
+    if not isinstance(perms, dict):
+        raise SettingsFormatError("permissions 必須是 JSON 物件")
     for key in ("allow", "ask", "deny"):
-        getattr(s, key).extend(str(r) for r in perms.get(key) or [])
+        rules = perms.get(key) or []
+        if not isinstance(rules, list):   # "deny": "WebFetch" 不能被拆成一個個字元
+            raise SettingsFormatError(f"permissions.{key} 必須是規則清單")
+        getattr(s, key).extend(str(r) for r in rules)
     if perms.get("defaultMode"):
         s.default_mode = str(perms["defaultMode"])
         s.config_scopes["permission_mode"] = scope
@@ -252,11 +257,29 @@ def _apply_managed(s: Settings, data: dict, path: Path, workdir: Path) -> None:
         s.audit_log = raw_audit.strip()
     elif raw_audit is not None:
         s.errors.append(f"{path}: auditLog 必須是檔案路徑")
-    if perms.get("allowManagedPermissionRulesOnly"):
+    # 兩個開關放在最上層或 permissions 裡都算，IT 放錯位置也不會默默失效
+    if data.get("allowManagedPermissionRulesOnly") or perms.get("allowManagedPermissionRulesOnly"):
         s.managed_rules_only = True
         s.allow, s.ask = list(m.allow), list(m.ask)
-    if data.get("allowManagedHooksOnly"):
+    if data.get("allowManagedHooksOnly") or perms.get("allowManagedHooksOnly"):
         s.hooks = list(m.hooks)
+        s.post_edit_checks = list(m.post_edit_checks)   # 編輯後檢查一樣會執行指令
+
+
+class SettingsFormatError(ValueError):
+    pass
+
+
+def _read_json(path: Path):
+    """PowerShell 5.1 的 Out-File 預設寫 UTF-16（含 BOM），Set-Content 寫 BOM 的 UTF-8：兩種都要讀得懂。"""
+    raw = path.read_bytes()
+    text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
+    return json.loads(text)
+
+
+def _fail_closed(s: Settings) -> None:
+    """管理員設定檔讀不懂時從嚴：關掉不詢問的模式。"""
+    s.disabled_modes |= {"bypassPermissions", "dontAsk", "auto"}
 
 
 def load_settings(workdir: Path, home: Path | None = None, managed: Path | None = None) -> Settings:
@@ -267,19 +290,18 @@ def load_settings(workdir: Path, home: Path | None = None, managed: Path | None 
         if not path.is_file():
             continue
         try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"))  # PowerShell 5.1 的 Out-File 會寫 BOM
-        except (OSError, json.JSONDecodeError) as e:
+            data = _read_json(path)
+            if not isinstance(data, dict):
+                raise SettingsFormatError("設定檔必須是 JSON 物件")
+            _read_layer(s, data, path, scope, Path(workdir))
+            if scope == "managed":
+                _apply_managed(s, data, path, Path(workdir))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, SettingsFormatError) as e:
             s.errors.append(f"{path}: {e}")
-            if scope == "managed":   # 管理員設定檔壞掉時從嚴：關掉不詢問的模式
-                s.disabled_modes |= {"bypassPermissions", "dontAsk", "auto"}
-            continue
-        if not isinstance(data, dict):
-            s.errors.append(f"{path}: 設定檔必須是 JSON 物件")
+            if scope == "managed":
+                _fail_closed(s)
             continue
         s.sources.append(path)
-        _read_layer(s, data, path, scope, Path(workdir))
-        if scope == "managed":
-            _apply_managed(s, data, path, Path(workdir))
     mcp_file = Path(workdir) / ".agent" / "mcp.json"
     if mcp_file.is_file():
         try:

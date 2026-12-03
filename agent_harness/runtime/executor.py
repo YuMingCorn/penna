@@ -268,6 +268,10 @@ class StreamingToolExecutor:
             elif hook_decision:
                 verdict, why = hook_decision
                 d = Decision(verdict, f"PreToolUse hook：{why}" if why else "PreToolUse hook", "hook")
+        audit = getattr(self.agent, "audit", None)
+        if audit is not None and audit.required and audit.failed:   # 管理員要求每個呼叫都要有紀錄
+            d = Decision("deny", f"稽核紀錄寫不進去（{audit.failed}），管理員要求必須有紀錄；請通知 IT 後重新啟動",
+                         "audit")
         p.decision = d
 
     async def _hooks(self, event: str, **payload: Any) -> tuple[HookResults, list[ev.HookRan]]:

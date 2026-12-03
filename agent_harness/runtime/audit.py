@@ -23,11 +23,17 @@ TARGET_FIELDS = ("file_path", "path", "command", "url", "pattern", "glob", "quer
 # 指令與網址裡常見的密碼、token：只留名稱，值換成 ***
 _SECRETS = [
     (re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 ***"),
-    (re.compile(r"(?i)((?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|auth)[\"']?\s*[=:]\s*[\"']?)"
-                r"[^\s&\"';]+"), r"\1***"),
-    (re.compile(r"(?i)(--?(?:password|token|api-key|secret)[= ])\S+"), r"\1***"),
-    (re.compile(r"\b(sk|ghp|gho|xox[abp]|AKIA)[-_A-Za-z0-9]{8,}"), r"\1***"),
-    (re.compile(r"(://[^/\s:@]+:)[^@\s/]+@"), r"\1***@"),
+    # NAME=value／name: value；名稱含 pass（DB_PASS、MYSQL_PWD 之類）也算；引號內整段遮掉
+    (re.compile(r"(?i)(\b[\w.-]*(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]*"
+                r"[\"']?\s*[=:]\s*|\bauth[\"']?\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s&\"';]+)"), r"\1***"),
+    (re.compile(r"(?i)(--?(?:password|passwd|pass|token|api-key|secret)[= ])\S+"), r"\1***"),
+    (re.compile(r"(?i)(\s(?:-u|--user)[= ]?\s*[^\s:/]+:)\S+"), r"\1***"),           # curl -u user:pass
+    (re.compile(r"(?i)(\bsshpass\s+-p\s*)\S+"), r"\1***"),
+    (re.compile(r"(?i)(\bmysql(?:dump|admin)?\b[^|;&\n]*?\s-p)\S+"), r"\1***"),      # mysql -pSECRET
+    (re.compile(r"(?i)(/user:\S+\s+)(?!/)\S+"), r"\1***"),                           # net use ... /user:x pass
+    (re.compile(r"\b(sk-|sk_live_|sk_test_|ghp_|gho_|ghs_|github_pat_|xox[abp]-)[A-Za-z0-9_-]{8,}"), r"\1***"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AKIA***"),
+    (re.compile(r"(://[^/\s:@]+:)[^\s/]*@"), r"\1***@"),                              # 密碼裡可以有 @
 ]
 MAX_FIELD_CHARS = 500
 

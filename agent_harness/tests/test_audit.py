@@ -14,7 +14,7 @@ from agent_harness.context.session import Session
 from agent_harness.context.settings import load_settings
 from agent_harness.permission.engine import PermissionEngine
 from agent_harness.runtime import events as ev
-from agent_harness.runtime.audit import AuditLog, audit_target
+from agent_harness.runtime.audit import AuditLog, audit_target, redact
 from agent_harness.runtime.loop import AgentContext, query
 
 from .fake import FakeModel, call, text
@@ -176,3 +176,35 @@ def test_invalid_agent_profile_warns(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_PROFILE", "Office")
     _ctx, _s, cfg = build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
     assert cfg.profile == "office"
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("cat skeleton_template.txt", "cat skeleton_template.txt"),
+    ("ssh-keygen -f sk_maintenance_2024", "ssh-keygen -f sk_maintenance_2024"),
+    ("ssh -p 22 host", "ssh -p 22 host"),
+    ("docker run -p 8080:80 img", "docker run -p 8080:80 img"),
+    ("git log --author=bob", "git log --author=bob"),
+    ("curl -u admin:hunter2 http://x", "curl -u admin:*** http://x"),
+    ("mysql -u root -pS3cretPass db", "mysql -u root -p*** db"),
+    ("sshpass -p hunter22 ssh h", "sshpass -p *** ssh h"),
+    ("DB_PASS=hunter22 ./run", "DB_PASS=*** ./run"),
+    (r"net use Z: \srv\s /user:bob Pa55w0rd", r"net use Z: \srv\s /user:bob ***"),
+    ('PASSWORD="my secret pass here" x', "PASSWORD=*** x"),
+    ("git clone https://u:p@ss@host/r", "git clone https://u:***@host/r"),
+    ("AKIAABCDEFGHIJKLMNOP", "AKIA***"),
+])
+def test_redaction_hides_passwords_but_keeps_file_names(text, expected):
+    assert redact(text) == expected
+
+
+@pytest.mark.asyncio
+async def test_required_log_that_fails_mid_session_blocks_later_calls(tmp_path):
+    blocker = tmp_path / "blocker"
+    blocker.write_text("file, not a folder", encoding="utf-8")
+    model = FakeModel(call("Glob", {"pattern": "*"}, "c1"), call("Glob", {"pattern": "*"}, "c2"), text("ok"))
+    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path))
+    ctx.audit = AuditLog(blocker / "audit.jsonl", required=True)
+    events = await run(ctx, Session.create(tmp_path, persist=False))
+    results = {e.tool_call_id: e for e in events if isinstance(e, ev.ToolResult)}
+    assert not results["c1"].is_error
+    assert results["c2"].is_error and "管理員要求必須有紀錄" in results["c2"].content

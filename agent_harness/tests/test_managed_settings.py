@@ -240,3 +240,29 @@ def test_broken_managed_file_fails_closed(tmp_path, managed):
     mod.managed_settings_path().write_text("{not json", encoding="utf-8")
     s = load_settings(tmp_path, home=tmp_path / "home")
     assert {"bypassPermissions", "dontAsk", "auto"} <= s.disabled_modes
+
+
+@pytest.mark.parametrize("content", ["[1]", "null", '{"permissions": ["x"]}', '{"permissions": {"deny": "WebFetch"}}'])
+def test_managed_file_with_wrong_shape_fails_closed(tmp_path, managed, content):
+    managed({}).write_text(content, encoding="utf-8")
+    s = load_settings(tmp_path, home=tmp_path / "home")
+    assert {"bypassPermissions", "dontAsk", "auto"} <= s.disabled_modes and s.errors
+
+
+def test_managed_file_saved_as_utf16_by_powershell_is_read(tmp_path, managed):
+    path = managed({})
+    path.write_bytes(json.dumps({"permissions": {"disabledModes": ["auto"]}}).encode("utf-16"))
+    s = load_settings(tmp_path, home=tmp_path / "home")
+    assert s.disabled_modes == {"auto"} and not s.errors
+    path.write_bytes(b"\xff\xfe\x00\xd8")   # 壞掉的 UTF-16
+    assert {"bypassPermissions", "dontAsk", "auto"} <= load_settings(tmp_path, home=tmp_path / "home").disabled_modes
+
+
+@pytest.mark.parametrize("where", ["top", "permissions"])
+def test_managed_only_switches_work_at_either_level(tmp_path, managed, where):
+    flags = {"allowManagedHooksOnly": True, "allowManagedPermissionRulesOnly": True}
+    managed({**flags} if where == "top" else {"permissions": flags})
+    _local(tmp_path, {"permissions": {"allow": ["Bash"]}, "hooks": {"PreToolUse": [{"hooks": []}]},
+                      "postEditChecks": [{"glob": "*.py", "command": "echo hi"}]})
+    s = load_settings(tmp_path, home=tmp_path / "home")
+    assert s.managed_rules_only and s.allow == [] and s.hooks == [] and s.post_edit_checks == []
