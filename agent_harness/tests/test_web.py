@@ -358,3 +358,12 @@ async def test_unexpected_errors_are_reported_not_dropped(running, monkeypatch):
     monkeypatch.setattr(app, "_files", boom)
     r = await client.get("/files")
     assert r.status_code == 500 and "bug" in r.json()["error"]
+
+
+def test_the_page_never_parses_model_text_as_html():
+    """模型回答用 createElement 與 textContent 排版；任何會解讀 HTML 的 API 都不能出現在頁面裡。"""
+    from agent_harness.cli.web_page import PAGE
+
+    for api in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "DOMParser", "createContextualFragment"):
+        assert api not in PAGE, api
+    assert "md(el.raw)" in PAGE and 'class="msg' in PAGE

@@ -28,6 +28,16 @@ aside h2{font-size:14px;margin:0 0 8px}
 #files a{display:block;color:var(--accent);text-decoration:none;font-size:14px;margin:3px 0;word-break:break-all}
 #files span{color:var(--muted);font-size:12px}
 .hint{color:var(--muted);font-size:12px}
+.md{white-space:normal}
+.md p{margin:0 0 8px}
+.md h3,.md h4,.md h5,.md h6{margin:12px 0 4px;font-size:15px}
+.md ul,.md ol{margin:0 0 8px;padding-left:22px}
+.md table{border-collapse:collapse;margin:6px 0 10px;font-size:14px}
+.md th,.md td{border:1px solid var(--line);padding:3px 8px;text-align:left}
+.md th{background:var(--soft)}
+.md td.num{text-align:right;font-variant-numeric:tabular-nums}
+.md code{background:var(--soft);padding:0 3px;border-radius:3px;font-size:13px}
+.md pre{background:var(--soft);padding:8px 10px;border-radius:6px;overflow:auto;white-space:pre;font-size:13px}
 </style></head>
 <body>
 <main>
@@ -55,6 +65,80 @@ if (!token) document.querySelector("#log .note").textContent =
 function add(cls, text) {
   const el = document.createElement("div"); el.className = cls; el.textContent = text;
   log.appendChild(el); log.scrollTop = log.scrollHeight; return el;
+}
+// 模型回答的 Markdown：只用 createElement 與 textContent 排版（粗體、程式碼、標題、清單、表格），不解讀任何 HTML。
+function inline(parent, text) {
+  let i = 0;
+  while (i < text.length) {
+    const b = text.indexOf("**", i), c = text.indexOf("`", i);
+    const next = [b, c].filter((x) => x >= 0).sort((x, y) => x - y)[0];
+    if (next === undefined) { parent.append(text.slice(i)); return; }
+    const mark = next === b ? "**" : "`", end = text.indexOf(mark, next + mark.length);
+    if (end < 0) { parent.append(text.slice(i)); return; }
+    parent.append(text.slice(i, next));
+    const el = document.createElement(mark === "**" ? "strong" : "code");
+    el.textContent = text.slice(next + mark.length, end); parent.appendChild(el);
+    i = end + mark.length;
+  }
+}
+const isRow = (s) => s.trim().startsWith("|");
+function cells(s) {
+  let t = s.trim(); if (t.startsWith("|")) t = t.slice(1); if (t.endsWith("|")) t = t.slice(0, -1);
+  return t.split("|").map((x) => x.trim());
+}
+const isRule = (s) => isRow(s) && cells(s).every((x) => x.includes("-") && [...x].every((ch) => "-: ".includes(ch)));
+function isNum(s) {
+  const t = s.split("**").join("").split(",").join("").replace("%", "").trim();
+  return t !== "" && !isNaN(Number(t));
+}
+function listItem(s) {
+  const t = s.trimStart();
+  if (t.startsWith("- ") || t.startsWith("* ") || t.startsWith("+ ")) return ["ul", t.slice(2), 1];
+  const dot = t.indexOf(". ");
+  if (dot > 0 && dot < 4 && [...t.slice(0, dot)].every((ch) => ch >= "0" && ch <= "9")) return ["ol", t.slice(dot + 2), Number(t.slice(0, dot))];
+  return null;
+}
+function md(text) {
+  const out = document.createDocumentFragment(), lines = text.split("\\n");
+  let para = null, list = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i], t = line.trim();
+    if (t.startsWith("```")) {
+      para = list = null;
+      const pre = document.createElement("pre"), body = [];
+      for (i++; i < lines.length && !lines[i].trim().startsWith("```"); i++) body.push(lines[i]);
+      pre.textContent = body.join("\\n"); out.appendChild(pre); continue;
+    }
+    if (isRow(line) && i + 1 < lines.length && isRule(lines[i + 1])) {
+      para = list = null;
+      const table = document.createElement("table"), head = table.createTHead().insertRow();
+      for (const h of cells(line)) { const th = document.createElement("th"); inline(th, h); head.appendChild(th); }
+      const body = table.createTBody();
+      for (i += 2; i < lines.length && isRow(lines[i]); i++) {
+        const row = body.insertRow();
+        for (const v of cells(lines[i])) { const td = row.insertCell(); inline(td, v); if (isNum(v)) td.className = "num"; }
+      }
+      i--; out.appendChild(table); continue;
+    }
+    if (!t) { para = list = null; continue; }
+    let level = 0; while (level < t.length && t[level] === "#") level++;
+    if (level >= 1 && level <= 6 && t[level] === " ") {
+      para = list = null;
+      const h = document.createElement("h" + Math.min(level + 2, 6)); inline(h, t.slice(level + 1)); out.appendChild(h); continue;
+    }
+    const item = listItem(line);
+    if (item) {
+      para = null;
+      if (!list || list.tagName.toLowerCase() !== item[0]) {
+        list = document.createElement(item[0]); if (item[0] === "ol") list.start = item[2]; out.appendChild(list);
+      }
+      const li = document.createElement("li"); inline(li, item[1]); list.appendChild(li); continue;
+    }
+    list = null;
+    if (para) para.appendChild(document.createElement("br")); else { para = document.createElement("p"); out.appendChild(para); }
+    inline(para, t);
+  }
+  return out;
 }
 function target(args) {
   const keys = ["file_path", "path", "source", "command", "url", "pattern", "query"];
@@ -99,8 +183,13 @@ function handle(e) {
   if (e.agent && e.agent !== "lead" && e.type !== "permission_request") return;
   switch (e.type) {
     case "text_delta":
-      if (!current) current = add("msg", "");
-      current.textContent += e.text; log.scrollTop = log.scrollHeight; break;
+      if (!current) { current = add("msg md", ""); current.raw = ""; }
+      current.raw += e.text;
+      if (!current.pending) {   // 一個畫面只排版一次，長回答串流時不會卡
+        const el = current; el.pending = true;
+        requestAnimationFrame(() => { el.pending = false; el.replaceChildren(md(el.raw)); log.scrollTop = log.scrollHeight; });
+      }
+      break;
     case "tool_call": current = null; add("tool", "· " + e.name + " " + target(e.args)); break;
     case "tool_result": if (e.is_error) add("tool err", "  " + e.name + " 失敗：" + String(e.content).slice(0, 300)); break;
     case "permission_request": current = null; askCard(e); break;
