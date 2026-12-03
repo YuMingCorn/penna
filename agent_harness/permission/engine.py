@@ -15,7 +15,7 @@ Bash 複合指令（&& ; | ||）會拆段：deny/ask 任一段命中即生效，
 
 六種模式（MODES，說明見 MODE_LABELS）：
   default            標準互動模式，使用者逐一批准
-  acceptEdits        工作區內的檔案編輯自動批准（.git、.agent、.env、AGENTS.md 仍提示），其他變更操作仍提示
+  acceptEdits        工作區內的檔案編輯自動批准（.git、.agent 裡的設定與 skills、.env、AGENTS.md 仍提示），其他變更操作仍提示
   plan               唯讀，所有變更操作被擋下
   bypassPermissions  一切允許、不詢問（deny 規則與硬拒絕清單仍生效）；僅內部／測試用
   dontAsk            全部允許、不提示使用者，但每次仍發出 PermissionDecision 記錄
@@ -58,7 +58,7 @@ MODES = ("default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto
 MODE_ALIASES = {"bypass": "bypassPermissions"}
 MODE_LABELS: dict[str, str] = {
     "default": "標準互動模式。使用者逐一批准每個操作。",
-    "acceptEdits": "檔案編輯自動批准（.git、.agent、.env、AGENTS.md 除外）；其他所有變更操作需提示。",
+    "acceptEdits": "檔案編輯自動批准（.git、.agent 裡的設定與 skills、.env、AGENTS.md 除外）；其他所有變更操作需提示。",
     "plan": "唯讀。所有變更操作被阻擋。",
     "bypassPermissions": "一切允許。不檢查。僅內部/測試用。",
     "dontAsk": "全部允許，但仍記錄。不提示使用者。",

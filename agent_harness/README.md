@@ -229,7 +229,7 @@ office 類型不載入寫程式用的任務清單與 worktree 工具。以預設
 | 模式 | 行為 |
 |---|---|
 | `default` | 標準互動模式。使用者逐一批准每個操作。 |
-| `acceptEdits` | 檔案編輯自動批准（.git、.agent、.env、AGENTS.md 除外）；其他所有變更操作需提示。 |
+| `acceptEdits` | 檔案編輯自動批准（.git、.agent 裡的設定與 skills、.env、AGENTS.md 除外）；其他所有變更操作需提示。 |
 | `plan` | 唯讀。所有變更操作被阻擋。 |
 | `bypassPermissions` | 一切允許。不檢查。僅內部/測試用。 |
 | `dontAsk` | 全部允許，但仍記錄。不提示使用者。 |

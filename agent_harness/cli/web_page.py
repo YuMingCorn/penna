@@ -292,7 +292,7 @@ function askCard(e) {
   if (e.suggestion && e.suggestion.length) {
     const always = document.createElement("button");
     always.textContent = e.suggestion.every((s) => s === "Edit(./**)")   // 只在本次對話、只涵蓋工作資料夾
-      ? "這次對話中修改這個資料夾裡的檔案都不再詢問（設定檔除外）" : "一律允許（" + e.suggestion.join(", ") + "）";
+      ? "這次對話中修改這個資料夾裡的檔案都不再詢問（giga 設定、.git、.env、AGENTS.md 除外）" : "一律允許（" + e.suggestion.join(", ") + "）";
     always.onclick = () => answer(true, true); card.appendChild(always);
   }
   const no = document.createElement("button"); no.textContent = "拒絕"; no.onclick = () => answer(false, false);
