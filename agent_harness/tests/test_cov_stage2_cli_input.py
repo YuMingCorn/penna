@@ -12,7 +12,6 @@ from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
-from openai import RateLimitError
 from rich.console import Console
 
 from agent_harness.cli import app as cli_app
@@ -80,48 +79,18 @@ async def test_model_client_final_branches(monkeypatch):
     finally:
         srv.shutdown()
 
-    # RateLimitError with numeric Retry-After recovers on 2nd attempt + text after tool_call
-    req_obj = httpx.Request("POST", "http://127.0.0.1:8080/v1/chat/completions")
-    rl_resp = httpx.Response(429, headers={"retry-after": "0.1"}, request=req_obj)
+    # 429 with a numeric Retry-After recovers on the 2nd attempt; text after a tool call still streams
+    from agent_harness.tests.fake import chunk, sse_transport
     sleeps = []
     async def _sleep(s):
         sleeps.append(s)
     monkeypatch.setattr(asyncio, "sleep", _sleep)
-
-    class _Resp:
-        def __init__(self, chunks):
-            self._chunks = list(chunks)
-        def __aiter__(self):
-            return self
-        async def __anext__(self):
-            if not self._chunks:
-                raise StopAsyncIteration
-            return self._chunks.pop(0)
-
-    tc_chunk = SimpleNamespace(
-        usage=None,
-        choices=[SimpleNamespace(delta=SimpleNamespace(
-            content=None,
-            tool_calls=[SimpleNamespace(index=0, id="c1", function=SimpleNamespace(name="Read", arguments='{}'), model_extra={})],
-            model_extra={},
-        ))],
-    )
-    txt_chunk = SimpleNamespace(
-        usage=None,
-        choices=[SimpleNamespace(delta=SimpleNamespace(content="tail text", tool_calls=None, model_extra={}))],
-    )
-    calls = {"n": 0}
-    async def _create(**kw):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise RateLimitError("slow down", response=rl_resp, body=None)
-        return _Resp([tc_chunk, txt_chunk])
-
-    m2 = OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local", model="qwen")
-    m2.client = SimpleNamespace(base_url="http://127.0.0.1:8080/v1",
-                                chat=SimpleNamespace(completions=SimpleNamespace(create=_create)))
+    tool_call = {"index": 0, "id": "c1", "function": {"name": "Read", "arguments": "{}"}}
+    m2 = OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local", model="qwen",
+                     transport=sse_transport(httpx.Response(429, headers={"retry-after": "0.1"}),
+                                             [chunk(tool_calls=[tool_call]), chunk("tail text")]))
     evs = [e async for e in m2.stream([{"role": "user", "content": "hi"}], [])]
-    assert len(sleeps) == 1
+    assert sleeps == [4.0]
     assert any(isinstance(e, ev.ToolCallStart) and e.name == "Read" for e in evs)
     assert any(isinstance(e, ev.TextDelta) and "tail text" in e.text for e in evs)
 

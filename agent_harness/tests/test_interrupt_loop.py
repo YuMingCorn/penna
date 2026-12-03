@@ -126,7 +126,7 @@ async def test_cancel_while_real_client_is_streaming(tmp_path, monkeypatch):
         server_gate.release.set()
         server.close()
         await server.wait_closed()
-        await model.client.close()
+        await model.http.aclose()
 
     assert [m["role"] for m in session.messages] == ["user"]      # the half-written answer is dropped
     assert_valid_history(session.messages)

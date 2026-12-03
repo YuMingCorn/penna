@@ -734,10 +734,10 @@ async def test_config_set_sampling_reaches_every_pool_node_and_reset_unsets(work
     assert lead.sampling == Sampling(temperature=0.5, top_p=0.9)
     assert pool.for_node("edge").sampling.top_p == 0.3   # 節點自己的設定優先
     await run(app, '/config set extra_body {"mirostat": 2}')
-    assert lead.sampling.request_kwargs()["extra_body"] == {"mirostat": 2}
+    assert lead.sampling.request_body()["mirostat"] == 2
     assert "需要 JSON 物件" in await run(app, "/config set extra_body [1]")
     await run(app, "/config reset top_p")
-    assert lead.sampling.top_p is None and "top_p" not in lead.sampling.request_kwargs()
+    assert lead.sampling.top_p is None and "top_p" not in lead.sampling.request_body()
 
 
 @pytest.mark.asyncio

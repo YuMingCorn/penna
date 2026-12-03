@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -271,8 +270,8 @@ def test_config_defaults_and_package_exports():
 
 # ── OpenAIModel.stream() 中止流程 ─────────────────────────────────────────────
 
-class _FakeStream:
-    """假的 OpenAI 串流：記錄被拉了幾個 chunk、有沒有被關閉；limit=None 時無止盡。"""
+class _FakeStream(httpx.AsyncByteStream):
+    """假的 SSE 回應主體：每拉一次送一個 chunk，記錄拉了幾次、有沒有被關閉；limit=None 時無止盡。"""
 
     def __init__(self, make_chunk, limit: int | None = None, close_error: Exception | None = None):
         self.make_chunk = make_chunk
@@ -281,45 +280,38 @@ class _FakeStream:
         self.pulls = 0
         self.closed = False
 
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
+    async def __aiter__(self):
         # 防呆上限：防護失效時讓測試失敗，而不是卡死
-        if self.pulls >= (self.limit if self.limit is not None else 5000):
-            raise StopAsyncIteration
-        chunk = self.make_chunk(self.pulls)
-        self.pulls += 1
-        return chunk
+        while self.pulls < (self.limit if self.limit is not None else 5000):
+            chunk = self.make_chunk(self.pulls)
+            self.pulls += 1
+            yield f"data: {json.dumps(chunk)}\n\n".encode()
+        yield b"data: [DONE]\n\n"
 
-    async def close(self):
+    async def aclose(self):
         self.closed = True
         if self.close_error is not None:
             raise self.close_error
 
 
 def _chunk(*, content=None, reasoning=None, tool_args=None):
-    tool_calls = None
+    delta: dict = {"content": content}
+    if reasoning:
+        delta["reasoning_content"] = reasoning
     if tool_args is not None:
-        tool_calls = [SimpleNamespace(index=0, id="call_1", model_extra={},
-                                      function=SimpleNamespace(name="Write", arguments=tool_args))]
-    delta = SimpleNamespace(content=content, tool_calls=tool_calls,
-                            model_extra={"reasoning_content": reasoning} if reasoning else {})
-    return SimpleNamespace(usage=None, choices=[SimpleNamespace(delta=delta, finish_reason=None)])
+        delta["tool_calls"] = [{"index": 0, "id": "call_1", "function": {"name": "Write", "arguments": tool_args}}]
+    return {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
 
 
 def _model(streams: list, config: RepetitionConfig | None = None) -> OpenAIModel:
-    m = OpenAIModel(base_url="http://127.0.0.1:9/v1", api_key="local", model="edge", repetition_config=config)
-
-    async def create(**kw):
+    def handler(request: httpx.Request) -> httpx.Response:
         nxt = streams.pop(0)
         if isinstance(nxt, Exception):
             raise nxt
-        return nxt
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=nxt)
 
-    m.client = SimpleNamespace(base_url="http://127.0.0.1:9/v1",
-                               chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-    return m
+    return OpenAIModel(base_url="http://127.0.0.1:9/v1", api_key="local", model="edge", repetition_config=config,
+                       transport=httpx.MockTransport(handler))
 
 
 async def _collect(m: OpenAIModel) -> list[ev.Event]:
@@ -417,7 +409,7 @@ async def test_next_stream_resets_alert():
     assert "".join(e.text for e in events if isinstance(e, ev.TextDelta)) == "".join(
         f"answer part {i}. " for i in range(5))
     assert not any(isinstance(e, (StreamDone, ev.Notice)) for e in events)
-    assert not clean.closed
+    assert clean.pulls == 5 and clean.closed
 
 
 @pytest.mark.asyncio
@@ -437,7 +429,7 @@ async def test_disabled_config_passes_loop_through():
     events = await _collect(m)
     assert sum(isinstance(e, ev.TextDelta) for e in events) == 30
     assert not any(isinstance(e, (StreamDone, ev.Notice)) for e in events)
-    assert m.last_repetition_alert is None and not resp.closed
+    assert m.last_repetition_alert is None and resp.pulls == 30
 
 
 @pytest.mark.asyncio

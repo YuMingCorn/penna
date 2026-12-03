@@ -1,7 +1,7 @@
 """取樣參數：一個不可變的值，依「全域 < 節點 < 角色」疊加後放進 chat completions 請求。
 
-未設定一律是 None，不會送出；0 是合法值（seed 0、penalty 0）。OpenAI 標準欄位直接放進請求，
-llama.cpp / vLLM 自訂的 top_k、min_p、repetition_penalty 與使用者的 extra_body 放進 extra_body。
+未設定一律是 None，不會送出；0 是合法值（seed 0、penalty 0）。OpenAI 標準欄位、llama.cpp / vLLM
+自訂的 top_k、min_p、repetition_penalty 與使用者 extra_body 的各鍵，全部攤平放進請求 JSON。
 """
 
 from __future__ import annotations
@@ -35,13 +35,10 @@ class Sampling:
         merged["extra_body"] = {**(base.extra_body or {}), **(self.extra_body or {})} or None   # {} 等於沒設
         return Sampling(**merged)
 
-    def request_kwargs(self) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {k: getattr(self, k) for k in STANDARD_FIELDS if getattr(self, k) is not None}
-        extra = {k: getattr(self, k) for k in SERVER_FIELDS if getattr(self, k) is not None}
-        extra.update(self.extra_body or {})
-        if extra:
-            kwargs["extra_body"] = extra
-        return kwargs
+    def request_body(self) -> dict[str, Any]:
+        """放進請求 JSON 的欄位：標準欄位、伺服器自訂欄位，最後是 extra_body（同名時它勝出）。"""
+        body = {k: getattr(self, k) for k in STANDARD_FIELDS + SERVER_FIELDS if getattr(self, k) is not None}
+        return {**body, **(self.extra_body or {})}
 
     def to_dict(self) -> dict[str, Any]:
         return {f.name: getattr(self, f.name) for f in fields(self) if getattr(self, f.name) is not None}

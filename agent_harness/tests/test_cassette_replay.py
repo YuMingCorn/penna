@@ -239,7 +239,7 @@ async def test_cassette1_openai_standard_content_tool_calls_and_usage():
                 )
             ]
         finally:
-            await model.client.close()
+            await model.http.aclose()
 
     texts = "".join(e.text for e in events if isinstance(e, ev.TextDelta))
     starts = [e for e in events if isinstance(e, ev.ToolCallStart)]
@@ -317,7 +317,7 @@ async def test_cassette2_gemini_thought_signature_echoed_in_turn2(tmp_path: Path
             session = Session.create(tmp_path, persist=False)
             events = [e async for e in query("read note.txt", ctx=ctx, session=session)]
         finally:
-            await model.client.close()
+            await model.http.aclose()
 
     starts = [e for e in events if isinstance(e, ev.ToolCallStart)]
     assert len(starts) == 1
@@ -342,7 +342,7 @@ async def test_cassette2_gemini_thought_signature_echoed_in_turn2(tmp_path: Path
 
 
 # ---------------------------------------------------------------------------
-# Cassette 3: HTTP 429 RateLimitError + Retry-After recovery (<0.1s)
+# Cassette 3: HTTP 429 + Retry-After recovery (<0.1s)
 # ---------------------------------------------------------------------------
 
 async def test_cassette3_http_429_retry_after_recovery(monkeypatch: pytest.MonkeyPatch):
@@ -373,14 +373,12 @@ async def test_cassette3_http_429_retry_after_recovery(monkeypatch: pytest.Monke
     t0 = time.monotonic()
     async with CassetteServer(cassette) as server:
         model = OpenAIModel(base_url=server.base_url, api_key="test-key", model="gpt-4o-mini")
-        # Force OpenAI SDK not to swallow 429 internally so OpenAIModel.stream()'s own handler runs
-        model.client.max_retries = 0
         try:
             events = [
                 e async for e in model.stream([{"role": "user", "content": "ping"}], [])
             ]
         finally:
-            await model.client.close()
+            await model.http.aclose()
     elapsed = time.monotonic() - t0
 
     text = "".join(e.text for e in events if isinstance(e, ev.TextDelta))
@@ -457,7 +455,7 @@ async def test_cassette4_strata_qwen_thinking_and_tool_call_not_resent(tmp_path:
             session = Session.create(tmp_path, persist=False)
             events = [e async for e in query("read hello.txt", ctx=ctx, session=session)]
         finally:
-            await model.client.close()
+            await model.http.aclose()
 
     thinking = "".join(e.text for e in events if isinstance(e, ev.ThinkingDelta))
     visible_text = "".join(e.text for e in events if isinstance(e, ev.TextDelta))

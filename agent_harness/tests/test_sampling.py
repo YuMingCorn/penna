@@ -1,9 +1,8 @@
-"""取樣參數（roadmap B）：全域 /config < 節點 < 角色，未設定不送出，伺服器自訂欄位走 extra_body。"""
+"""取樣參數（roadmap B）：全域 /config < 節點 < 角色，未設定不送出，伺服器自訂欄位與 extra_body 攤平進請求。"""
 
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 
 import pytest
 
@@ -14,27 +13,13 @@ from agent_harness.model.pool import ModelPool
 from agent_harness.model.sampling import Sampling
 
 
-class _Recorder:
-    """假的 chat.completions.create：記下每次請求的參數，回一段空串流。"""
+def _record(model: OpenAIModel) -> list[dict]:
+    """把模型接到假傳輸層，回傳之後每次送出的請求 JSON。"""
+    from agent_harness.tests.fake import sse_transport
 
-    def __init__(self) -> None:
-        self.calls: list[dict] = []
-
-    async def create(self, **kw):
-        self.calls.append(kw)
-
-        async def _empty():
-            return
-            yield
-
-        return _empty()
-
-
-def _record(model: OpenAIModel) -> _Recorder:
-    rec = _Recorder()
-    model.client = SimpleNamespace(base_url=model.base_url,
-                                   chat=SimpleNamespace(completions=SimpleNamespace(create=rec.create)))
-    return rec
+    sent: list[dict] = []
+    model.transport, model._http = sse_transport([], requests=sent), None
+    return sent
 
 
 async def _drain(model) -> None:
@@ -42,19 +27,19 @@ async def _drain(model) -> None:
         pass
 
 
-def _sent(rec: _Recorder) -> dict:
-    keys = ("temperature", "top_p", "presence_penalty", "max_tokens", "seed", "extra_body")
-    return {k: v for k, v in rec.calls[-1].items() if k in keys}
+def _sent(sent: list[dict]) -> dict:
+    """最後一次請求裡的取樣欄位（去掉 model、messages、stream 這些固定欄位）。"""
+    return {k: v for k, v in sent[-1].items() if k not in ("model", "messages", "stream", "stream_options", "tools")}
 
 
-def test_request_kwargs_split_standard_and_server_fields_and_keep_zero():
+def test_request_body_flattens_all_fields_and_keeps_zero():
     s = Sampling(temperature=0.0, top_p=0.9, top_k=20, min_p=0.0, presence_penalty=0.0,
-                 repetition_penalty=1.05, max_tokens=512, seed=0, extra_body={"mirostat": 2})
-    assert s.request_kwargs() == {
+                 repetition_penalty=1.05, max_tokens=512, seed=0, extra_body={"mirostat": 2, "top_k": 40})
+    assert s.request_body() == {
         "temperature": 0.0, "top_p": 0.9, "presence_penalty": 0.0, "max_tokens": 512, "seed": 0,
-        "extra_body": {"top_k": 20, "min_p": 0.0, "repetition_penalty": 1.05, "mirostat": 2},
+        "top_k": 40, "min_p": 0.0, "repetition_penalty": 1.05, "mirostat": 2,
     }
-    assert Sampling().request_kwargs() == {}
+    assert Sampling().request_body() == {}
 
 
 def test_over_layers_fields_and_merges_extra_body():
@@ -96,7 +81,7 @@ async def test_model_sends_only_set_fields():
                     sampling=Sampling(top_k=20))
     rec = _record(m)
     await _drain(m)
-    assert _sent(rec) == {"temperature": 0.3, "extra_body": {"top_k": 20}}
+    assert _sent(rec) == {"temperature": 0.3, "top_k": 20}
 
 
 def _pool_from(tmp_path, cfg: Config, settings_json: dict) -> ModelPool:
@@ -165,4 +150,4 @@ def test_set_base_sampling_keeps_node_overrides_and_temperature(tmp_path):
 def test_empty_extra_body_counts_as_unset():
     base = Sampling(extra_body={"mirostat": 2})
     assert Sampling(extra_body={}).over(base).extra_body == {"mirostat": 2}
-    assert Sampling(extra_body={}).over(Sampling()).request_kwargs() == {}
+    assert Sampling(extra_body={}).over(Sampling()).request_body() == {}

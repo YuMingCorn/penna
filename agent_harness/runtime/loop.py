@@ -440,13 +440,12 @@ async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt:
         if tail and len(tail) < len(msgs):
             to_summarize = msgs[:-len(tail)]
     import httpx
-    import openai
     try:
         text = await summarize(compact_model, system, to_summarize, "\n".join(extra_ctx),
                                on_usage=lambda p, c: ctx.usage.call(ctx.agent_name, p, c))
     except asyncio.CancelledError:
         raise
-    except (openai.OpenAIError, httpx.HTTPError, OSError, RuntimeError, ValueError) as e:
+    except (httpx.HTTPError, OSError, RuntimeError, ValueError) as e:
         new = [summary_message("(摘要失敗，較早的對話已捨棄)", prompt, _task_state(ctx))]
         detail = f"摘要失敗，已捨棄較早的對話：{type(e).__name__}"
     else:

@@ -8,7 +8,7 @@ GIGA_Harness 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系
 - 啟動指令：`giga`、`giga-harness`、`giga harness` 或 `python -m agent_harness`
 - 品牌外觀：`GIGA_Harness` 與亮藍色大 `G` 圖標（`#3b82f6`）
 - 版本：`0.8.0`（定義於 `agent_harness/__init__.py`）
-- 執行環境：Python 3.11 以上，核心執行期依賴僅 `openai`、`httpx`、`rich`、`python-dotenv`
+- 執行環境：Python 3.11 以上，核心執行期依賴僅 `httpx`、`rich`、`python-dotenv`、`prompt_toolkit`
 
 ## 1. 七大概念子套件架構
 

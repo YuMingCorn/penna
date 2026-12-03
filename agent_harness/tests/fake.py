@@ -34,3 +34,37 @@ class FakeModel:
             raise AssertionError("FakeModel ran out of scripted turns")
         for e in self.turns.pop(0):
             yield e
+
+
+def chunk(content: str | None = None, *, tool_calls: list | None = None, finish: str | None = None,
+          usage: dict | None = None, **delta) -> dict:
+    """一個 chat.completion.chunk：delta 放 content / tool_calls / 其他自訂欄位（例如 reasoning_content）。"""
+    if content is not None:
+        delta["content"] = content
+    if tool_calls is not None:
+        delta["tool_calls"] = tool_calls
+    out: dict = {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+    if usage is not None:
+        out["usage"] = usage
+    return out
+
+
+def sse_transport(*replies, requests: list | None = None):
+    """httpx 假傳輸層：每個 POST 依序取下一個回覆（chunk 清單會編成 SSE，httpx.Response 原樣回傳）。
+
+    最後一個回覆會一直重複；`requests` 收集每次 POST 的 JSON 內容。
+    """
+    import httpx
+
+    queue = list(replies)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and requests is not None:
+            requests.append(json.loads(request.content))
+        reply = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(reply, httpx.Response):
+            return reply
+        body = "".join(f"data: {json.dumps(c, ensure_ascii=False)}\n\n" for c in reply) + "data: [DONE]\n\n"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+
+    return httpx.MockTransport(handler)

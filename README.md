@@ -8,7 +8,7 @@ GIGA_Harness is a local coding agent that runs on OpenAI-compatible models such 
 - CLI commands: `giga`, `giga-harness`, `giga harness`, or `python -m agent_harness`
 - Branding: `GIGA_Harness` with a blue `G` logo (`#3b82f6`)
 - Version: `0.8.0` (`agent_harness/__init__.py`)
-- Runtime requirements: Python 3.11 or newer, plus `openai`, `httpx`, `rich`, and `python-dotenv`
+- Runtime requirements: Python 3.11 or newer, plus `httpx`, `rich`, `python-dotenv`, and `prompt_toolkit`
 - Architecture: six-domain design (UI, Tools, Tasks, State, Memory, Hooks) over a hand-written async generator (see [ADR 0001](docs/adr/0001-async-generator-core-without-langgraph.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
 
 ```text

@@ -3,7 +3,7 @@
 仿 Claude Code 的本地 coding agent，跑在 OpenAI 相容的本機模型（Strata 上的 Qwen）之上。
 
 - 核心是 `query()`：一個 async generator，把一次使用者請求跑成一條型別化的事件流（思考、文字、工具呼叫、權限、壓縮等過程事件）。CLI 只是這條事件流的一個消費端。
-- 不使用 LangGraph；模型層直接使用 openai SDK 串流，以取得 Qwen 的 `reasoning_content`。
+- 不使用 LangGraph；模型層直接用 httpx 讀 chat completions 的 SSE 串流（不用 openai SDK），可直接取得 Qwen 的 `reasoning_content`。
 - 工具名稱與權限規則語法沿用 Claude Code；giga 的設定、Skill 與說明檔都放在 `.agent/`。
 
 | 文件 | 內容 |

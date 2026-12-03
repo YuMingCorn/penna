@@ -9,11 +9,10 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 
 import httpx
 import pytest
-from openai import BadRequestError, RateLimitError
 
 from agent_harness.runtime import events as ev
 from agent_harness.permission.checkpoint import Checkpoint, CheckpointManager
@@ -67,66 +66,37 @@ def test_checkpoint_rewind_failure_branches(tmp_path: Path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_model_stream_rate_limit_bad_request_and_flush(monkeypatch):
-    req_obj = httpx.Request("POST", "http://127.0.0.1:8080/v1/chat/completions")
-    m = OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local", model="qwen")
+    from agent_harness.model.client import ModelHTTPError
+    from agent_harness.tests.fake import chunk, sse_transport
 
-    # 1) BadRequestError unrelated to stream_options re-raises immediately
-    bad_resp = httpx.Response(400, request=req_obj)
-    async def _create_bad(**kw):
-        raise BadRequestError("invalid temperature", response=bad_resp, body=None)
-    m.client = SimpleNamespace(base_url="http://127.0.0.1:8080/v1",
-                               chat=SimpleNamespace(completions=SimpleNamespace(create=_create_bad)))
-    with pytest.raises(BadRequestError):
-        async for _ in m.stream([{"role": "user", "content": "hi"}], []):
-            pass
+    def model(*replies):
+        return OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local", model="qwen",
+                           transport=sse_transport(*replies))
 
-    # 2) RateLimitError with invalid Retry-After header eventually raises after retries
-    rl_resp = httpx.Response(429, headers={"retry-after": "not-a-number"}, request=req_obj)
+    async def drain(m):
+        return [e async for e in m.stream([{"role": "user", "content": "hi"}], [])]
+
+    # 1) a 400 unrelated to stream_options is raised at once, with the server's message and status
+    with pytest.raises(ModelHTTPError, match="invalid temperature") as bad:
+        await drain(model(httpx.Response(400, json={"error": {"message": "invalid temperature"}})))
+    assert bad.value.status_code == 400
+
+    # 2) 429 with an unparsable Retry-After follows the backoff table, then raises
     sleeps = []
     async def _fast_sleep(sec):
         sleeps.append(sec)
     monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+    with pytest.raises(ModelHTTPError) as rl:
+        await drain(model(httpx.Response(429, headers={"retry-after": "not-a-number"}, text="slow down")))
+    assert rl.value.status_code == 429
+    assert sleeps == [4.0, 8.0, 16.0, 30.0]
 
-    async def _create_429(**kw):
-        raise RateLimitError("rate limited", response=rl_resp, body=None)
-    m.client = SimpleNamespace(base_url="http://127.0.0.1:8080/v1",
-                               chat=SimpleNamespace(completions=SimpleNamespace(create=_create_429)))
-    with pytest.raises(RateLimitError):
-        async for _ in m.stream([{"role": "user", "content": "hi"}], []):
-            pass
-    assert len(sleeps) == 4
-
-    # 3) Chunk with delta=None + unclosed <think> tag flushes ThinkingDelta on stream end
-    class _FakeResp:
-        def __init__(self, chunks):
-            self._chunks = list(chunks)
-        def __aiter__(self):
-            return self
-        async def __anext__(self):
-            if not self._chunks:
-                raise StopAsyncIteration
-            return self._chunks.pop(0)
-
-    chunks = [
-        SimpleNamespace(usage=None, choices=[SimpleNamespace(delta=None)]),
-        SimpleNamespace(usage=None, choices=[SimpleNamespace(delta=SimpleNamespace(content="<think>unfinished", tool_calls=None, model_extra={}))]),
-    ]
-    async def _create_think(**kw):
-        return _FakeResp(chunks)
-    m.client = SimpleNamespace(base_url="http://127.0.0.1:8080/v1",
-                               chat=SimpleNamespace(completions=SimpleNamespace(create=_create_think)))
-    evs = [e async for e in m.stream([{"role": "user", "content": "hi"}], [])]
+    # 3) a chunk with no delta is skipped; an unclosed <think> tag is flushed as thinking at the end
+    evs = await drain(model([{"choices": [{"index": 0}]}, chunk("<think>unfinished")]))
     assert any(isinstance(e, ev.ThinkingDelta) and "unfinished" in e.text for e in evs)
 
-    # 4) Trailing partial tag in text flushes TextDelta on stream end
-    chunks2 = [
-        SimpleNamespace(usage=None, choices=[SimpleNamespace(delta=SimpleNamespace(content="hello <thi", tool_calls=None, model_extra={}))]),
-    ]
-    async def _create_partial(**kw):
-        return _FakeResp(chunks2)
-    m.client = SimpleNamespace(base_url="http://127.0.0.1:8080/v1",
-                               chat=SimpleNamespace(completions=SimpleNamespace(create=_create_partial)))
-    evs2 = [e async for e in m.stream([{"role": "user", "content": "hi"}], [])]
+    # 4) a trailing partial tag in text is flushed as text at the end
+    evs2 = await drain(model([chunk("hello <thi")]))
     assert "".join(e.text for e in evs2 if isinstance(e, ev.TextDelta)) == "hello <thi"
 
 

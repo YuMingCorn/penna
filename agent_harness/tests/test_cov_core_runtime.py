@@ -434,81 +434,48 @@ def test_files_grep_both_rg_and_python_paths(tmp_path: Path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_model_stream_inline_tool_call_and_error_handling():
-    from types import SimpleNamespace
     import httpx
-    from openai import BadRequestError, NotFoundError, RateLimitError
+    from agent_harness.model.client import ModelEndpointError
+    from agent_harness.tests.fake import chunk, sse_transport
 
-    # 1) Inline <tool_call> emitted via TextDelta
-    class _FakeResp:
-        def __init__(self, chunks):
-            self._chunks = chunks
-        def __aiter__(self):
-            return self
-        async def __anext__(self):
-            if not self._chunks:
-                raise StopAsyncIteration
-            return self._chunks.pop(0)
+    def model(*replies, requests=None, **kw):
+        kw.setdefault("model", "qwen")
+        return OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local",
+                           transport=sse_transport(*replies, requests=requests), **kw)
 
-    def _chunk(content=None, reasoning=None):
-        delta = SimpleNamespace(content=content, tool_calls=None, model_extra={"reasoning_content": reasoning} if reasoning else {})
-        return SimpleNamespace(usage=None, choices=[SimpleNamespace(delta=delta)])
+    async def drain(m):
+        return [e async for e in m.stream([{"role": "user", "content": "hi"}], [])]
 
-    m = OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local", model="qwen")
-
-    async def _create_inline(**kw):
-        return _FakeResp([
-            _chunk(reasoning="thinking"),
-            _chunk(content='<tool_call>{"name": "Read", "arguments": {"file_path": "x.py"}}</tool_call>'),
-        ])
-
-    m.client = SimpleNamespace(
-        base_url="http://127.0.0.1:8080/v1",
-        chat=SimpleNamespace(completions=SimpleNamespace(create=_create_inline)),
-    )
-    evs = [e async for e in m.stream([{"role": "user", "content": "hi"}], [])]
+    # 1) reasoning_content becomes ThinkingDelta; an inline <tool_call> in text becomes a tool call
+    evs = await drain(model([
+        chunk(reasoning_content="thinking"),
+        chunk('<tool_call>{"name": "Read", "arguments": {"file_path": "x.py"}}</tool_call>'),
+    ]))
     assert any(isinstance(e, ev.ThinkingDelta) for e in evs)
     assert any(isinstance(e, ev.ToolCallStart) and e.name == "Read" for e in evs)
 
-    # 2) BadRequestError on stream_options falls back cleanly
-    req_obj = httpx.Request("POST", "http://127.0.0.1:8080/v1/chat/completions")
-    bad_resp = httpx.Response(400, request=req_obj)
-    attempts = []
-
-    async def _create_bad_stream_opts(**kw):
-        attempts.append(dict(kw))
-        if "stream_options" in kw:
-            raise BadRequestError("unknown field stream_options", response=bad_resp, body=None)
-        return _FakeResp([_chunk(content="ok")])
-
-    m.client = SimpleNamespace(
-        base_url="http://127.0.0.1:8080/v1",
-        chat=SimpleNamespace(completions=SimpleNamespace(create=_create_bad_stream_opts)),
-    )
-    evs2 = [e async for e in m.stream([{"role": "user", "content": "hi"}], [])]
+    # 2) a 400 about stream_options is retried once without it, and later requests omit it
+    sent: list[dict] = []
+    m = model(httpx.Response(400, json={"error": {"message": "unknown field stream_options"}}),
+              [chunk("ok")], requests=sent)
+    evs2 = await drain(m)
     assert any(isinstance(e, ev.TextDelta) and e.text == "ok" for e in evs2)
+    assert "stream_options" in sent[0] and "stream_options" not in sent[1]
     assert not m._stream_usage
 
-    # 3) NotFoundError converts to ModelEndpointError
-    from agent_harness.model.client import ModelEndpointError
-    nf_resp = httpx.Response(404, request=req_obj)
+    # 3) 404 becomes ModelEndpointError that names the URL
+    with pytest.raises(ModelEndpointError, match="chat/completions"):
+        await drain(model(httpx.Response(404, json={"error": {"message": "no such model"}})))
 
-    async def _create_404(**kw):
-        raise NotFoundError("not found", response=nf_resp, body=None)
-
-    m.client = SimpleNamespace(
-        base_url="http://127.0.0.1:8080/v1",
-        chat=SimpleNamespace(completions=SimpleNamespace(create=_create_404)),
-    )
-    with pytest.raises(ModelEndpointError):
-        async for _ in m.stream([{"role": "user", "content": "hi"}], []):
-            pass
-
-    # 4) resolve_name fallback when /models fails
-    m2 = OpenAIModel(base_url="http://127.0.0.1:1/v1", api_key="local", model="", fallback_model="fb-m")
-    async def _fail_models():
-        raise RuntimeError("offline")
-    m2.client = SimpleNamespace(models=SimpleNamespace(list=_fail_models))
+    # 4) resolve_name falls back when /models fails, and uses the first id when it answers
+    def offline(request):
+        raise httpx.ConnectError("offline", request=request)
+    m2 = OpenAIModel(base_url="http://127.0.0.1:1/v1", api_key="local", model="", fallback_model="fb-m",
+                     transport=httpx.MockTransport(offline))
     assert await m2.resolve_name() == "fb-m"
+    m3 = OpenAIModel(base_url="http://h/v1", api_key="k", model="", transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"data": [{"id": "served-model"}]})))
+    assert await m3.resolve_name() == "served-model"
 
 
 def test_permissions_extra_branches(tmp_path: Path):
