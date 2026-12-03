@@ -266,3 +266,16 @@ def test_managed_only_switches_work_at_either_level(tmp_path, managed, where):
                       "postEditChecks": [{"glob": "*.py", "command": "echo hi"}]})
     s = load_settings(tmp_path, home=tmp_path / "home")
     assert s.managed_rules_only and s.allow == [] and s.hooks == [] and s.post_edit_checks == []
+
+
+def test_broken_managed_file_stops_startup(tmp_path, managed, monkeypatch):
+    managed({}).write_text('{"permissions": {"deny": "WebFetch"}}', encoding="utf-8")
+    with pytest.raises(SystemExit, match="管理員設定檔無法使用"):
+        _build(tmp_path, monkeypatch)
+
+
+def test_rejected_settings_file_contributes_no_rules(tmp_path, managed):
+    managed({})
+    _local(tmp_path, {"permissions": {"allow": ["Bash"], "deny": "WebFetch"}})
+    s = load_settings(tmp_path, home=tmp_path / "home")
+    assert s.allow == [] and s.errors and not s.managed_error

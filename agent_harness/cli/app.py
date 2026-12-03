@@ -62,6 +62,9 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     if args.workdir:
         cfg.workdir = Path(args.workdir).expanduser().resolve()
     settings = load_settings(cfg.workdir)
+    if settings.managed_error:
+        raise SystemExit(f"管理員設定檔無法使用：{settings.managed_error}\n"
+                         "少了它，IT 設定的規則與稽核紀錄都不會生效，所以 giga 不啟動。請聯絡 IT。")
     if env_profile := os.environ.get("AGENT_PROFILE", "").strip():
         if env_profile.lower() not in PROFILE_NAMES:
             console.print(Text(f"AGENT_PROFILE={env_profile} 不是 {'、'.join(PROFILE_NAMES)} 之一，改用 coding",

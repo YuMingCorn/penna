@@ -22,7 +22,9 @@ TARGET_FIELDS = ("file_path", "path", "command", "url", "pattern", "glob", "quer
                  "subagent_type", "task_id", "branch")
 # 指令與網址裡常見的密碼、token：只留名稱，值換成 ***
 _SECRETS = [
-    (re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 ***"),
+    # 值要像憑證（第一個字之後有數字、大寫或符號），「grep basic configuration」這種一般英文字不遮
+    (re.compile(r"\b((?i:bearer|basic|token))\s+(?=[A-Za-z0-9._~+/=-][a-z]*[0-9A-Z._~+/=-])[A-Za-z0-9._~+/=-]{8,}"),
+     r"\1 ***"),
     # NAME=value／name: value；名稱含 pass（DB_PASS、MYSQL_PWD 之類）也算；引號內整段遮掉
     (re.compile(r"(?i)(\b[\w.-]*(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]*"
                 r"[\"']?\s*[=:]\s*|\bauth[\"']?\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s&\"';]+)"), r"\1***"),

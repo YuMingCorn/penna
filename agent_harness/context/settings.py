@@ -84,6 +84,7 @@ class Settings:
     managed_rules_only: bool = False
     audit_log: str = ""
     audit_required: bool = False
+    managed_error: str = ""   # 管理員設定檔讀不懂：giga 拒絕啟動
 
     @property
     def managed_keys(self) -> set[str]:
@@ -159,10 +160,11 @@ def _read_layer(s: Settings, data: dict, path: Path, scope: str, workdir: Path) 
     perms = data.get("permissions") or {}
     if not isinstance(perms, dict):
         raise SettingsFormatError("permissions 必須是 JSON 物件")
-    for key in ("allow", "ask", "deny"):
-        rules = perms.get(key) or []
+    lists = {key: perms.get(key) or [] for key in ("allow", "ask", "deny")}
+    for key, rules in lists.items():   # 先全部檢查再合併：被拒絕的檔案不能留下一半的規則
         if not isinstance(rules, list):   # "deny": "WebFetch" 不能被拆成一個個字元
             raise SettingsFormatError(f"permissions.{key} 必須是規則清單")
+    for key, rules in lists.items():
         getattr(s, key).extend(str(r) for r in rules)
     if perms.get("defaultMode"):
         s.default_mode = str(perms["defaultMode"])
@@ -277,8 +279,10 @@ def _read_json(path: Path):
     return json.loads(text)
 
 
-def _fail_closed(s: Settings) -> None:
-    """管理員設定檔讀不懂時從嚴：關掉不詢問的模式。"""
+def _fail_closed(s: Settings, error: str) -> None:
+    """管理員設定檔讀不懂時從嚴：關掉不詢問的模式，並記下錯誤讓 CLI 拒絕啟動
+    （否則 deny 規則、固定端點與必要的稽核紀錄都會悄悄消失）。"""
+    s.managed_error = error
     s.disabled_modes |= {"bypassPermissions", "dontAsk", "auto"}
 
 
@@ -299,7 +303,7 @@ def load_settings(workdir: Path, home: Path | None = None, managed: Path | None 
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, SettingsFormatError) as e:
             s.errors.append(f"{path}: {e}")
             if scope == "managed":
-                _fail_closed(s)
+                _fail_closed(s, f"{path}: {e}")
             continue
         s.sources.append(path)
     mcp_file = Path(workdir) / ".agent" / "mcp.json"

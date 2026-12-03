@@ -192,6 +192,10 @@ def test_invalid_agent_profile_warns(tmp_path, monkeypatch):
     ('PASSWORD="my secret pass here" x', "PASSWORD=*** x"),
     ("git clone https://u:p@ss@host/r", "git clone https://u:***@host/r"),
     ("AKIAABCDEFGHIJKLMNOP", "AKIA***"),
+    ("grep basic configuration docs", "grep basic configuration docs"),
+    ("grep -r token handling src", "grep -r token handling src"),
+    ('curl -H "Authorization: Basic dXNlcjpwYXNz"', 'curl -H "Authorization: Basic ***"'),
+    ("curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.x.y'", "curl -H 'Authorization: Bearer ***'"),
 ])
 def test_redaction_hides_passwords_but_keeps_file_names(text, expected):
     assert redact(text) == expected
