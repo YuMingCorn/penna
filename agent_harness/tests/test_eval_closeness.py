@@ -37,3 +37,40 @@ def test_eval_closeness_has_14_unique_tasks(tmp_path: Path):
     for ok, detail in results:
         assert isinstance(ok, bool)
         assert isinstance(detail, str)
+
+
+def test_missing_config_stops_instead_of_using_default_endpoint(tmp_path: Path):
+    import pytest
+
+    mod = _load_eval_module()
+    with pytest.raises(SystemExit, match="nope.json"):
+        mod._load_eval_config(tmp_path / "nope.json")
+
+
+def test_api_key_reaches_giga_through_env_not_argv(tmp_path: Path, monkeypatch):
+    import subprocess
+
+    mod = _load_eval_module()
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append((cmd, kw.get("env") or {}))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    task = mod.TASKS[0]
+    wd = mod._prepare_dir(task, tmp_path, "giga")
+    mod.run_one("giga", task, wd, timeout=5, claude_bin=Path("claude"), base_url="http://h/v1",
+                api_key="sk-SECRET", model="m", temperature=1.0)
+    cmd, env = seen[0]
+    assert "sk-SECRET" not in " ".join(cmd) and "--api-key" not in cmd
+    assert env["OPENAI_API_KEY"] == "sk-SECRET" and env["AGENT_TEMPERATURE"] == "1.0"
+
+
+def test_count_secret_scans_report_and_trace_folder(tmp_path: Path):
+    mod = _load_eval_module()
+    (tmp_path / "report.json").write_text("sk-SECRET", encoding="utf-8")
+    (tmp_path / "traces" / "t1").mkdir(parents=True)
+    (tmp_path / "traces" / "t1" / "s.jsonl").write_text("x sk-SECRET y sk-SECRET", encoding="utf-8")
+    assert mod.count_secret("sk-SECRET", tmp_path / "report.json", tmp_path / "traces") == 3
+    assert mod.count_secret(None, tmp_path) == 0

@@ -10,8 +10,11 @@
    - hook_enforcement：設定 .agent/settings.json PreToolUse hook 阻擋禁寫檔，模型改寫允許檔
 
 用法：
-  .venv\\Scripts\\python.exe scripts\\eval_closeness.py --runner giga --suite all
+  .venv\\Scripts\\python.exe scripts\\eval_closeness.py --config eval.claude.local.json --runner giga --suite all
   .venv\\Scripts\\python.exe scripts\\eval_closeness.py --runner both --suite coding
+
+金鑰只從設定檔的 api_key（或既有的 OPENAI_API_KEY 環境變數）讀取，經由環境變數交給 giga，
+不放在命令列；報告最後列出金鑰在輸出中出現的次數（應為 0，否則結束碼 2）。
 """
 
 from __future__ import annotations
@@ -675,12 +678,18 @@ def summarize_results(results: list[RunResult], runners: list[str], trials: int 
 def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
             claude_bin: Path, base_url: str | None, api_key: str | None,
             model: str | None, context_tokens: int | None = None,
+            temperature: float | None = None,
             save_traces_dir: Path | None = None) -> RunResult:
     t0 = time.monotonic()
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     if context_tokens:
         env["AGENT_CONTEXT_TOKENS"] = str(context_tokens)
+    if runner == "giga":
+        if api_key:
+            env["OPENAI_API_KEY"] = api_key   # 不放命令列：命令列會出現在行程清單裡
+        if temperature is not None:
+            env["AGENT_TEMPERATURE"] = str(temperature)
 
     exit_codes: list[int] = []
     step_outputs: list[str] = []
@@ -704,8 +713,6 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
             ]
             if base_url:
                 cmd += ["--base-url", base_url]
-            if api_key:
-                cmd += ["--api-key", api_key]
             if model:
                 cmd += ["--model", model]
             cwd = str(ROOT)
@@ -736,10 +743,7 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
     if save_traces_dir is not None and runner == "giga":
         sdir = workdir / ".agent" / "sessions"
         if sdir.is_dir():
-            dst = save_traces_dir / task.id
-            if dst.exists():
-                shutil.rmtree(dst)
-            shutil.copytree(sdir, dst)
+            shutil.copytree(sdir, save_traces_dir / workdir.name)   # 每次執行一個新資料夾，不覆蓋舊紀錄
 
     return RunResult(
         runner=runner,
@@ -756,38 +760,51 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
 
 
 def _load_eval_config(path: Path) -> dict:
-    if not path.is_file():
-        return {}
+    """讀評測設定；檔案不存在或格式錯誤直接報錯，不默默退回預設端點。"""
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+    except (OSError, json.JSONDecodeError) as e:
+        raise SystemExit(f"無法讀取評測設定 {path}：{e}") from e
+    if not isinstance(data, dict):
+        raise SystemExit(f"評測設定 {path} 必須是 JSON 物件")
+    return data
+
+
+def count_secret(secret: str | None, *paths: Path) -> int:
+    """金鑰在報告與紀錄檔中出現的次數（應為 0）。"""
+    if not secret:
+        return 0
+    n = 0
+    for root in paths:
+        files = [root] if root.is_file() else [f for f in root.rglob("*") if f.is_file()] if root.is_dir() else []
+        for f in files:
+            n += f.read_text(encoding="utf-8", errors="replace").count(secret)
+    return n
 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="GIGA_Harness live eval & Claude Code Closeness evaluator")
     p.add_argument("--runner", choices=("claude", "giga", "both"), default="giga")
     p.add_argument("--suite", choices=("coding", "harness", "all"), default="all")
-    p.add_argument("--config", default=str(ROOT / ".agent" / "eval.local.json"),
-                   help="JSON config containing base_url, api_key, llm_model, context_tokens, timeout")
+    p.add_argument("--config", default=str(ROOT / "eval.local.json"),
+                   help="JSON config: base_url, api_key, llm_model, context_tokens, timeout, temperature")
     p.add_argument("--timeout", type=int, default=None)
     p.add_argument("--claude-bin", default=str(DEFAULT_CLAUDE))
     p.add_argument("--base-url", default=None)
-    p.add_argument("--api-key", default=None)
     p.add_argument("--model", default=None)
     p.add_argument("--trials", type=int, default=1, help="Number of trials per task for pass@1 / pass^k")
     p.add_argument("--enforce-gates", action="store_true", help="Exit 1 if suite pass@1 gates fail")
     p.add_argument("--save-traces", default=str(ROOT / "temp" / "eval_traces"),
-                   help="Directory to copy session JSONL traces for post-run audit")
+                   help="Directory for session JSONL traces; each run gets a new timestamped subfolder")
     p.add_argument("--out", default=str(ROOT / "temp" / "eval_closeness_report.json"))
     args = p.parse_args(argv)
     trials = max(1, int(args.trials))
-    save_traces_dir = Path(args.save_traces) if args.save_traces else None
+    save_traces_dir = Path(args.save_traces) / time.strftime("%Y%m%d-%H%M%S") if args.save_traces else None
 
     cfg = _load_eval_config(Path(args.config))
     base_url = args.base_url or (str(cfg.get("base_url") or "").strip() or None)
-    api_key = args.api_key or (str(cfg.get("api_key") or "").strip() or None)
+    api_key = str(cfg.get("api_key") or "").strip() or os.environ.get("OPENAI_API_KEY") or None
+    temperature = float(cfg["temperature"]) if cfg.get("temperature") is not None else None
     model = args.model or (str(cfg.get("llm_model") or cfg.get("model") or "").strip() or None)
     context_tokens = int(cfg["context_tokens"]) if cfg.get("context_tokens") else None
     timeout = args.timeout or int(cfg.get("timeout") or 120)
@@ -812,6 +829,7 @@ def main(argv: list[str] | None = None) -> int:
                         api_key=api_key,
                         model=model,
                         context_tokens=context_tokens,
+                        temperature=temperature,
                         save_traces_dir=save_traces_dir,
                     )
                     results.append(res)
@@ -837,8 +855,12 @@ def main(argv: list[str] | None = None) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    leaks = count_secret(api_key, out_path, *([save_traces_dir] if save_traces_dir else []))
     print("\n--- SUMMARY ---")
-    print(json.dumps({"summary": summary, "coding_closeness": closeness, "report": str(out_path)}, ensure_ascii=False, indent=2))
+    print(json.dumps({"summary": summary, "coding_closeness": closeness, "report": str(out_path),
+                      "model": model, "api_key_occurrences_in_outputs": leaks}, ensure_ascii=False, indent=2))
+    if leaks:
+        return 2
     if args.enforce_gates and "giga" in summary:
         by_s = summary["giga"]["by_suite"]
         if "coding" in by_s and by_s["coding"]["pass_at_1"] < 0.90:
