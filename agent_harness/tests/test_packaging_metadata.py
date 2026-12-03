@@ -119,7 +119,9 @@ def test_session_does_not_import_the_task_layer():
 
 
 def test_help_and_version_do_not_load_the_agent():
-    """`giga --help` / `--version` only parse arguments: no event loop, HTTP client, renderer or agent loop."""
+    """`giga --help` / `--version` only parse arguments: no event loop, HTTP client, renderer or agent loop.
+    The output is UTF-8 even on a cp950 machine, so the child gets no PYTHONIOENCODING / PYTHONUTF8 from the shell."""
+    import os
     import subprocess
 
     code = ("import sys\nfrom agent_harness.cli import main\n"
@@ -127,5 +129,7 @@ def test_help_and_version_do_not_load_the_agent():
             "    try:\n        main(argv)\n    except SystemExit:\n        pass\n"
             "heavy = {'asyncio', 'httpx', 'rich', 'prompt_toolkit', 'agent_harness.cli.app', 'agent_harness.runtime.loop'}\n"
             "print(sorted(heavy & set(sys.modules)))")
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8", check=True)
-    assert out.stdout.strip().splitlines()[-1] == "[]"
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8",
+                         check=True, env=env)
+    assert "giga" in out.stdout and out.stdout.strip().splitlines()[-1] == "[]"

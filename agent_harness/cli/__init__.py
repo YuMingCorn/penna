@@ -74,6 +74,12 @@ def parse_args(argv=None) -> argparse.Namespace:
 def main(argv=None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
     if {"-h", "--help", "--version"} & set(args):
+        if sys.platform == "win32":   # 和 cli.app 的 setup_windows_console 一樣輸出 UTF-8；不然接到管線時是 cp950
+            for stream in (sys.stdout, sys.stderr):
+                try:
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+                except (OSError, AttributeError):
+                    pass
         parse_args(args)   # argparse 印出說明或版本後結束；子指令後面的旗標照常交給 app
     if args and args[0].lower() == "admin":   # 不連線模型、不需要信任資料夾
         from .admin import main as admin_main

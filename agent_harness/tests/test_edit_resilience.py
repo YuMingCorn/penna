@@ -276,9 +276,11 @@ def test_perf_5000_lines(tmp_path, label, eol, old, new):
         r = _edit(_edit_args(p.name, old, new), c)
         assert r.startswith(f"Edited {p.name} (1 replacement(s))"), r
 
+    def io_only():
+        # 只量檔案 I/O：檔案剛寫完就開來讀，Windows 的即時防毒掃描在這一步要 20–30 ms，與 Edit 本身無關
+        p.write_bytes(original)
+        p.read_bytes()
+
     run()  # 暖機
-    t0 = time.perf_counter()
-    p.write_bytes(original)
-    write_cost = time.perf_counter() - t0
-    elapsed = _best_of(run) - write_cost
+    elapsed = _best_of(run) - _best_of(io_only)
     assert elapsed < 0.025, f"{label}: {elapsed * 1000:.1f} ms"
