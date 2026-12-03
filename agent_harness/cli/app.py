@@ -154,6 +154,9 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
         session = Session.create(cfg.workdir)
     reset_state().configure_from_config(cfg, session_id=session.id)
     STATE.permission_mode = perms.mode
+    if settings.audit_log:
+        from ..runtime.audit import AuditLog
+        ctx.audit = AuditLog.from_template(settings.audit_log, workdir=str(cfg.workdir))
     return ctx, session, cfg
 
 

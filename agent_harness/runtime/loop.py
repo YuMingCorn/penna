@@ -76,6 +76,7 @@ class AgentContext:
     worktrees: object | None = None
     language: str = DEFAULT_LANGUAGE
     profile: str = "coding"
+    audit: object | None = None
     usage: UsageLedger = field(default_factory=UsageLedger)
     checkpoints: object | None = None
     model_pool: object | None = None
@@ -213,6 +214,7 @@ class AgentContext:
             worktrees=self.worktrees,
             language=self.language,
             profile=self.profile,
+            audit=self.audit,
             usage=self.usage,
             model_pool=self.model_pool,
             depth=self.depth + 1,

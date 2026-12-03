@@ -82,6 +82,7 @@ class Settings:
     disabled_modes: set[str] = field(default_factory=set)
     managed_values: dict[str, Any] = field(default_factory=dict)
     managed_rules_only: bool = False
+    audit_log: str = ""
 
     @property
     def managed_keys(self) -> set[str]:
@@ -242,6 +243,13 @@ def _apply_managed(s: Settings, data: dict, path: Path, workdir: Path) -> None:
         s.errors.append(f"管理員設定檔固定了模型端點，略過使用者設定的模型節點：{', '.join(s.nodes)}")
         s.nodes.clear()
         s.routing.clear()
+    raw_audit = data.get("auditLog")
+    if isinstance(raw_audit, dict):
+        raw_audit = raw_audit.get("path")
+    if isinstance(raw_audit, str) and raw_audit.strip():
+        s.audit_log = raw_audit.strip()
+    elif raw_audit is not None:
+        s.errors.append(f"{path}: auditLog 必須是檔案路徑")
     if perms.get("allowManagedPermissionRulesOnly"):
         s.managed_rules_only = True
         s.allow, s.ask = list(m.allow), list(m.ask)

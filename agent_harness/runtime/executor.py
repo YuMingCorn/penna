@@ -62,6 +62,7 @@ class ToolCallState:
     result: ToolOutput | None = None
     index: int = -1
     hook_context: str = ""
+    decision: tuple[str, str, str] = ("", "", "")   # (allow|deny, 誰判的, 理由)，給稽核紀錄
 
 
 class EventQueue:
@@ -399,8 +400,20 @@ class StreamingToolExecutor:
             for c in batch:
                 async for e in self._post(c):
                     yield e
+                if (problem := self._audit(c)):
+                    yield ev.Notice(text=problem)
                 yield ev.ToolResult(tool_call_id=c.id, name=c.name, content=c.result.content,
                                     is_error=c.result.is_error)
+
+    def _audit(self, c: ToolCallState) -> str:
+        audit = getattr(self.agent, "audit", None)
+        if audit is None:
+            return ""
+        verdict, by, reason = c.decision
+        return audit.tool_call(session=getattr(self.session, "id", ""), agent=self.agent_name,
+                               model=getattr(self.agent.model, "name", "") or "", tool=c.name, args=c.args,
+                               decision=verdict or "invalid", by=by, reason=reason,
+                               is_error=c.result is None or c.result.is_error)
 
     async def _resolve(self, c: ToolCallState, tool: Tool, d: Decision) -> AsyncIterator[ev.Event]:
         """把權限判定變成 allow／deny：需要詢問時送出 PermissionRequest 並 await can_use_tool。"""
@@ -435,16 +448,19 @@ class StreamingToolExecutor:
                 perms.remember(tool, c.args)
             c.allowed = ans.allow
             reason = ans.message or ("" if ans.allow else "使用者拒絕")
+            c.decision = ("allow" if ans.allow else "deny", source, reason)
             yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name,
                                         verdict="allow" if ans.allow else "deny", reason=reason, source=source)
             if not ans.allow:
                 c.error = f"Permission denied ({source}): {reason}"
         elif d.verdict == "deny":
+            c.decision = ("deny", d.source, d.reason)
             c.error = f"Permission denied: {d.reason}" if d.source != "hook" else d.reason
             yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name, verdict="deny",
                                         reason=d.reason, source=d.source)
         else:
             c.allowed = True
+            c.decision = ("allow", d.source, d.reason)
             if d.record:
                 yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name, verdict="allow",
                                             reason=d.reason, source=d.source)
