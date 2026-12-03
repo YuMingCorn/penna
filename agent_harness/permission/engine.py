@@ -15,7 +15,7 @@ Bash 複合指令（&& ; | ||）會拆段：deny/ask 任一段命中即生效，
 
 六種模式（MODES，說明見 MODE_LABELS）：
   default            標準互動模式，使用者逐一批准
-  acceptEdits        工作區內的檔案編輯自動批准，其他變更操作仍提示
+  acceptEdits        工作區內的檔案編輯自動批准（.git、.agent、.env、AGENTS.md 仍提示），其他變更操作仍提示
   plan               唯讀，所有變更操作被擋下
   bypassPermissions  一切允許、不詢問（deny 規則與硬拒絕清單仍生效）；僅內部／測試用
   dontAsk            全部允許、不提示使用者，但每次仍發出 PermissionDecision 記錄
@@ -58,7 +58,7 @@ MODES = ("default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto
 MODE_ALIASES = {"bypass": "bypassPermissions"}
 MODE_LABELS: dict[str, str] = {
     "default": "標準互動模式。使用者逐一批准每個操作。",
-    "acceptEdits": "檔案編輯自動批准；其他所有變更操作需提示。",
+    "acceptEdits": "檔案編輯自動批准（.git、.agent、.env、AGENTS.md 除外）；其他所有變更操作需提示。",
     "plan": "唯讀。所有變更操作被阻擋。",
     "bypassPermissions": "一切允許。不檢查。僅內部/測試用。",
     "dontAsk": "全部允許，但仍記錄。不提示使用者。",
@@ -287,10 +287,11 @@ class PermissionEngine:
             return False
         if not parts:
             return False
-        parts = [p.split(":")[0].lower() for p in parts]   # AGENTS.md:x 是同一個檔案的資料流
+        # Windows 把 AGENTS.md:x（資料流）、"AGENTS.md."、".env "（結尾的點與空白會被去掉）都當成同一個檔案
+        parts = [p.split(":")[0].rstrip(" .").lower() for p in parts]
         name = parts[-1]
-        return (any(p in PROTECTED_DIRS for p in parts[:-1]) or name in PROTECTED_NAMES   # sub/.git/hooks 也算
-                or name == ".env" or name.startswith(".env."))
+        return (any(p in PROTECTED_DIRS for p in parts)   # sub/.git/hooks，以及名為 .git 的檔案（會把 git 導到別的資料夾）
+                or name in PROTECTED_NAMES or name == ".env" or name.startswith(".env."))
 
     def _rule_check(self, tool: Tool, args: dict) -> Decision | None:
         """規則層與模式層：回傳最終判定，或 None 表示要看各類工具預設。
@@ -465,14 +466,10 @@ class PermissionEngine:
         rules = self.suggest_rules(tool, args)
         if not rules and tool.kind in NO_ALWAYS_KINDS:
             return []
+        if not rules and tool.kind == "edit":
+            return []   # 工作資料夾外或受保護的檔案：不記，每次都問
         if not rules:
-            if tool.kind == "edit":   # 工作資料夾外的檔案：只記這一個檔案
-                path = tool.target_path(args, self.workdir)
-                exact = path is not None and not any(ch in str(path) for ch in "*?[]") \
-                    and not str(path).startswith(("\\\\", "//"))
-                rules = [Rule("Edit", "//" + path.as_posix())] if exact else []
-            else:
-                rules = [Rule(tool.name, str(args.get("command", ""))) if tool.kind == "bash" else Rule(tool.name)]
+            rules = [Rule(tool.name, str(args.get("command", ""))) if tool.kind == "bash" else Rule(tool.name)]
             self.session_allow.extend(rules)
             return rules
         self.session_allow.extend(r for r in rules if r not in self.session_allow)

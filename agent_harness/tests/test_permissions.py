@@ -209,14 +209,15 @@ def test_always_allowing_an_edit_covers_only_the_workspace(tmp_path):
     e.remember(T.get("Write"), inside)
     assert v(e, "Write", file_path="sub/b.txt", content="x") == "allow"
     assert v(e, "Write", **outside) == "ask"
-    e.remember(T.get("Write"), outside)                              # 硬要記：只記這一個檔案
-    assert v(e, "Write", **outside) == "allow" and v(e, "Write", **other_outside) == "ask"
+    assert e.remember(T.get("Write"), outside) == []                 # 硬要記也不記：每次都問
+    assert v(e, "Write", **outside) == "ask" and v(e, "Write", **other_outside) == "ask"
 
 
 
 @pytest.mark.parametrize("name", [".agent/settings.local.json", ".git/hooks/pre-commit", ".env", ".env.local",
                                   "AGENTS.md", "sub/AGENTS.md", "agent.md", "sub/.git/hooks/pre-commit",
-                                  "sub/.agent/settings.local.json", "AGENTS.md:x", ".GIT/hooks/x"])
+                                  "sub/.agent/settings.local.json", "AGENTS.md:x", ".GIT/hooks/x",
+                                  "AGENTS.md.", ".env ", ".git./hooks/x", ".git", "sub/.git"])
 def test_always_allow_does_not_cover_giga_settings_git_or_env(tmp_path, name):
     """「一律允許」按鈕不涵蓋會改變 giga 行為或之後會執行的檔案：每次都問。設定檔裡管理者寫的 allow 規則仍有效。"""
     e = eng(tmp_path)
