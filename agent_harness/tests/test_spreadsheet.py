@@ -80,7 +80,43 @@ def test_leading_apostrophe_keeps_formula_like_text_literal(tmp_path):
     assert "1	=1+1	abc	[=1+1]" in out
 
 
+def test_dates_before_march_1900_use_excel_serials(tmp_path):
+    write(tmp_path, sheets=[{"name": "A", "rows": [["1900-01-01", "1900-02-28", "1900-03-01", "2024-01-03 10:20:59"]]}],
+          header=False)
+    with zipfile.ZipFile(tmp_path / "out.xlsx") as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode()
+    values = [v.split("</v>")[0] for v in sheet.split("<v>")[1:]]
+    assert values[:3] == ["1", "59", "61"]
+    assert abs(float(values[3]) - 45294.43124) < 1e-5 and len(values[3].split(".")[1]) > 8
+    out = _read({"file_path": "out.xlsx"}, _ctx(tmp_path))
+    assert "1900-01-01	1900-02-28	1900-03-01	2024-01-03 10:20:59" in out
+
+
+def test_long_whole_numbers_keep_every_digit_as_text(tmp_path):
+    write(tmp_path, sheets=[{"name": "A", "rows": [[123456789012345678, 999999999999999]]}], header=False)
+    out = _read({"file_path": "out.xlsx"}, _ctx(tmp_path))
+    assert "1	123456789012345678	999999999999999" in out
+    with zipfile.ZipFile(tmp_path / "out.xlsx") as zf:
+        assert "<v>999999999999999</v>" in zf.read("xl/worksheets/sheet1.xml").decode()
+
+
+@pytest.mark.parametrize("formula", ["=SUM(A1,B1)", "=IF(A1=\"a;b\",1,2)", "='Q1 (draft)'!A1", "={1;2;3}",
+                                     "=HYPERLINK(\"https://intranet/x\",\"x\")"])
+def test_valid_formulas_are_kept(tmp_path, formula):
+    assert write(tmp_path, sheets=[{"name": "A", "rows": [[formula]]}]).startswith("Wrote")
+
+
 @pytest.mark.parametrize("sheets, message", [
+    ([{"name": "A", "rows": [["=SUM(A1;B1)"]]}], "commas, not ;"),
+    ([{"name": "A", "rows": [["=SUM(A1:"]]}], "unbalanced"),
+    ([{"name": "A", "rows": [["=\"abc"]]}], "unbalanced"),
+    ([{"name": "A", "rows": [["=cmd|' /C calc'!A0"]]}], "start it with '"),
+    ([{"name": "A", "rows": [["=WEBSERVICE(\"http://x\")"]]}], "fetch web data"),
+    ([{"name": "A", "rows": [["1899-12-31"]]}], "before 1900-01-01"),
+    ([{"name": "ab", "rows": []}], "control characters"),
+    ([{"name": "a'", "rows": []}], "sheet name"),
+    ([{"name": "A", "rows": [[1] * 16_385]}], "16,384 columns"),
+    ([{"name": "A", "rows": 5}], "rows must be a list"),
     ([], "non-empty list"),
     ([{"name": "a/b", "rows": []}], "sheet name"),
     ([{"name": "x" * 32, "rows": []}], "sheet name"),

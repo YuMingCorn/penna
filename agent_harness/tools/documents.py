@@ -259,6 +259,9 @@ def read_xlsx(path: Path) -> list[str]:
             cut = len(rows) > budget
             rows = rows[:budget]
             hidden = f", {state}" if state != "visible" else ""
+            if not rows and cut:   # 預算用完了，不是空的工作表
+                lines.append(f"... (stopped after {MAX_LINES} lines)")
+                break
             if not rows:
                 lines.append(f'=== Sheet "{title}" (empty{hidden}) ===')
                 continue

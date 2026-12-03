@@ -172,3 +172,12 @@ def test_write_refuses_names_windows_would_turn_into_documents(tmp_path, name):
 def test_unsupported_office_formats_get_save_as_message(tmp_path):
     (tmp_path / "a.ods").write_bytes(b"PK\x03\x04")
     assert read(tmp_path, "a.ods") == "Error: the old binary .ods format is not supported; save it as .xlsx first"
+
+
+def test_sheet_after_the_line_cap_is_not_reported_empty(tmp_path, monkeypatch):
+    from agent_harness.tools.spreadsheet import build_xlsx
+    build_xlsx(tmp_path / "two.xlsx", [{"name": "A", "rows": [[1], [2], [3]]}, {"name": "B", "rows": [[9]]}],
+               header=False)
+    monkeypatch.setattr("agent_harness.tools.documents.MAX_LINES", 6)
+    out = read(tmp_path, "two.xlsx")
+    assert '"B" (empty' not in out and "stopped after 6 lines" in out

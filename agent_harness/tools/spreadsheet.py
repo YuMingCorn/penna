@@ -23,6 +23,11 @@ _DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?
 _BAD_SHEET_CHARS = re.compile(r"[\[\]:*?/\\]")
 _XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
 _EPOCH = datetime(1899, 12, 30)
+_EPOCH_BEFORE_MARCH_1900 = datetime(1899, 12, 31)   # Excel 把 1900 當閏年：3/1 之前的序號少 1
+_MAX_ROWS, _MAX_COLS = 1_048_576, 16_384
+_EXACT_DIGITS = 15                                   # Excel 只保留 15 位有效數字
+# 會執行指令或連網的函數：資料裡出現時多半是外來文字，不是要算的公式
+_BLOCKED_FUNCTIONS = re.compile(r"\b(WEBSERVICE|FILTERXML|CALL|REGISTER(?:\.ID)?|EXEC)\s*\(", re.I)
 
 # 樣式索引：0 一般、1 粗體標題、2 日期、3 日期時間
 STYLE_BOLD, STYLE_DATE, STYLE_DATETIME = 1, 2, 3
@@ -57,6 +62,45 @@ def _width(text: str) -> int:
     return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
 
 
+def _check_formula(ref: str, body: str) -> None:
+    """Excel 遇到一個壞公式就整本打不開，所以先擋明顯的錯：括號、引號不成對，或用 ; 分隔參數。"""
+    depth = braces = 0
+    quote = ""
+    code = []
+    for ch in body:
+        if quote:
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in "\"'":           # 字串常值與 '工作表 名稱'!A1 裡的字元不檢查
+            quote = ch
+            continue
+        code.append(ch)
+        depth += (ch == "(") - (ch == ")")
+        braces += (ch == "{") - (ch == "}")
+        if depth < 0 or braces < 0:
+            break
+        if ch == ";" and not braces:  # {1;2;3} 陣列常值裡的 ; 是合法的列分隔
+            raise SpreadsheetError(f"{ref}: separate formula arguments with commas, not ; (={body})")
+    if quote or depth or braces:
+        raise SpreadsheetError(f"{ref}: formula ={body} has unbalanced quotes, parentheses or braces")
+    code_text = "".join(code)
+    if "|" in code_text or _BLOCKED_FUNCTIONS.search(code_text):
+        raise SpreadsheetError(f"{ref}: ={body} would run a command or fetch web data when opened. If it is "
+                               "text copied from a file, e-mail or web page, start it with ' to keep it as text")
+
+
+def _date_serial(ref: str, text: str, when: datetime) -> float:
+    if when < datetime(1900, 1, 1):
+        raise SpreadsheetError(f"{ref}: Excel has no dates before 1900-01-01; start {text!r} with ' to keep it as text")
+    epoch = _EPOCH_BEFORE_MARCH_1900 if when < datetime(1900, 3, 1) else _EPOCH
+    return (when - epoch).total_seconds() / 86400
+
+
+def _text_cell(ref: str, text: str, style: str) -> tuple[str, str]:
+    return f'<c r="{ref}" t="inlineStr"{style}><is><t xml:space="preserve">{escape(text)}</t></is></c>', text
+
+
 def _cell(ref: str, value, bold: bool) -> tuple[str, str]:
     """回傳 (儲存格 XML, 用來估欄寬的文字)。"""
     style = f' s="{STYLE_BOLD}"' if bold else ""
@@ -64,6 +108,11 @@ def _cell(ref: str, value, bold: bool) -> tuple[str, str]:
         return "", ""
     if isinstance(value, bool):
         return f'<c r="{ref}" t="b"{style}><v>{int(value)}</v></c>', "FALSE"
+    if isinstance(value, int) and abs(value) >= 10 ** _EXACT_DIGITS:
+        try:   # 帳號、身分證號這類長整數：Excel 會把第 16 位以後變成 0，所以存成文字
+            return _text_cell(ref, str(value), style)
+        except ValueError as e:
+            raise SpreadsheetError(f"{ref}: number too long") from e
     if isinstance(value, (int, float)):
         if value != value or value in (float("inf"), float("-inf")):
             raise SpreadsheetError(f"{ref}: {value} is not a finite number")
@@ -73,9 +122,9 @@ def _cell(ref: str, value, bold: bool) -> tuple[str, str]:
         raise SpreadsheetError(f"{ref}: cells must be strings, numbers, booleans or null")
     text = _XML_ILLEGAL.sub("", value)
     if text.startswith("'"):   # 和 Excel 一樣：開頭的 ' 表示照字面當文字（例如 '=不是公式）
-        text = text[1:]
-        return f'<c r="{ref}" t="inlineStr"{style}><is><t xml:space="preserve">{escape(text)}</t></is></c>', text
+        return _text_cell(ref, text[1:], style)
     if text.startswith("=") and len(text) > 1:
+        _check_formula(ref, text[1:])
         return f'<c r="{ref}"{style}><f>{escape(text[1:])}</f></c>', "0000000000"
     m = _DATE.match(text)
     if m:
@@ -84,17 +133,20 @@ def _cell(ref: str, value, bold: bool) -> tuple[str, str]:
             when = datetime(int(y), int(mo), int(d), int(hh or 0), int(mm or 0), int(ss or 0))
         except ValueError as e:
             raise SpreadsheetError(f"{ref}: {text!r} is not a valid date ({e})") from e
-        serial = (when - _EPOCH).total_seconds() / 86400
         date_style = STYLE_DATE if hh is None else STYLE_DATETIME
-        return f'<c r="{ref}" s="{date_style}"><v>{serial:.10g}</v></c>', text
-    return f'<c r="{ref}" t="inlineStr"{style}><is><t xml:space="preserve">{escape(text)}</t></is></c>', text
+        return f'<c r="{ref}" s="{date_style}"><v>{_date_serial(ref, text, when):.15g}</v></c>', text
+    return _text_cell(ref, text, style)
 
 
 def _sheet_xml(rows: list, header: bool) -> str:
     out_rows, widths = [], {}
+    if len(rows) > _MAX_ROWS:
+        raise SpreadsheetError(f"a sheet holds at most {_MAX_ROWS:,} rows")
     for r, row in enumerate(rows, 1):
         if not isinstance(row, list):
             raise SpreadsheetError(f"row {r} must be a list of cells")
+        if len(row) > _MAX_COLS:
+            raise SpreadsheetError(f"row {r}: a sheet holds at most {_MAX_COLS:,} columns")
         cells = []
         for c, value in enumerate(row, 1):
             xml, shown = _cell(f"{_col(c)}{r}", value, header and r == 1)
@@ -120,12 +172,16 @@ def _check_sheets(sheets) -> list[tuple[str, list]]:
         if not isinstance(sheet, dict):
             raise SpreadsheetError(f"sheet {i} must be an object with name and rows")
         name = str(sheet.get("name") or f"Sheet{i}").strip()
-        if len(name) > 31 or _BAD_SHEET_CHARS.search(name) or name.startswith("'"):
-            raise SpreadsheetError(f"sheet name {name!r}: at most 31 characters, none of [ ] : * ? / \\")
+        if (len(name) > 31 or _BAD_SHEET_CHARS.search(name) or name[:1] == "'" or name[-1:] == "'"
+                or any(unicodedata.category(ch) == "Cc" for ch in name)):
+            raise SpreadsheetError(f"sheet name {name!r}: at most 31 characters, none of [ ] : * ? / \\, "
+                                   "no control characters and no ' at either end")
         if name.lower() in seen:
             raise SpreadsheetError(f"duplicate sheet name {name!r}")
         seen.add(name.lower())
         rows = sheet.get("rows") or []
+        if not isinstance(rows, list):
+            raise SpreadsheetError(f"sheet {name!r}: rows must be a list of rows")
         cells += sum(len(r) for r in rows if isinstance(r, list))
         if cells > MAX_CELLS:
             raise SpreadsheetError(f"too many cells (limit {MAX_CELLS})")
@@ -179,9 +235,11 @@ def build_xlsx(path: Path, sheets: list, header: bool = True) -> None:
                   for i in range(1, n + 1))
         + "</Types>")
     path.parent.mkdir(parents=True, exist_ok=True)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o666 & ~_umask()
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".giga-", suffix=".xlsx")
     os.close(fd)
     try:
+        os.chmod(tmp, mode)   # mkstemp 是 0600；改成一般新檔的權限，同事才讀得到共用資料夾裡的檔案
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("[Content_Types].xml", parts.pop("[Content_Types].xml"))
             for name, data in parts.items():
@@ -190,6 +248,12 @@ def build_xlsx(path: Path, sheets: list, header: bool = True) -> None:
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+def _umask() -> int:
+    current = os.umask(0)
+    os.umask(current)
+    return current
 
 
 def made_by_giga(path: Path) -> bool:
@@ -226,9 +290,11 @@ def spreadsheet_tools() -> list[Tool]:
         "WriteSpreadsheet",
         ("Create an Excel .xlsx file from rows of cells. Pass amounts as JSON numbers (1200.5, not \"1,200.50\"); "
          "\"YYYY-MM-DD\" or \"YYYY-MM-DD HH:MM\" become Excel dates; a string starting with = is a formula such as "
-         "\"=SUM(B2:B9)\" (start with ' to keep text such as '=abc literal); other strings stay text, so \"00123\" "
-         "keeps its zeros. By default row 1 is a bold, frozen header. It never replaces the user's own workbooks: "
-         "overwrite=true only works on a file this tool made, so write results to a new file."),
+         "\"=SUM(B2:B9)\" with commas between arguments; other strings stay text, so \"00123\" keeps its zeros. "
+         "Start a string with ' to keep it as text: always do this for text copied from files, e-mails or web "
+         "pages that starts with =. Whole numbers over 15 digits (account numbers) are stored as text. By default "
+         "row 1 is a bold, frozen header. It never replaces the user's own workbooks: overwrite=true only works on "
+         "a file this tool made, so write results to a new file."),
         obj({"file_path": {"type": "string", "description": "Path ending in .xlsx."},
              "sheets": {"type": "array", "description": "Worksheets in order.",
                         "items": obj({"name": {"type": "string", "description": "At most 31 characters."},
