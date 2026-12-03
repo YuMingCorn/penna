@@ -129,6 +129,76 @@ notepad $HOME\.giga\.env
 
 判定順序與各工具的預設行為見 [status.md §2.4](../docs/status.md#24-權限permissionspysettingspy)。
 
+### 管理員設定檔（給 IT）
+
+IT 可以放一個使用者改不到的設定檔。它最後讀取，優先序高於上面三個檔案、環境變數、`.env` 與命令列旗標。位置寫死，不能用環境變數改：
+
+| 系統 | 位置 |
+|---|---|
+| Windows | `C:\ProgramData\giga\managed-settings.json` |
+| macOS | `/Library/Application Support/giga/managed-settings.json` |
+| 其他 | `/etc/giga/managed-settings.json` |
+
+請把檔案權限設成一般使用者只能讀。
+
+```json
+{
+  "model": {"base_url": "http://10.0.0.1:8080/v1", "name": "qwen-corp"},
+  "config": {"profile": "office"},
+  "permissions": {
+    "deny": ["WebFetch", "Bash(curl *)"],
+    "disableBypassPermissionsMode": true,
+    "disabledModes": ["dontAsk", "auto"],
+    "allowManagedPermissionRulesOnly": true
+  },
+  "allowManagedHooksOnly": true,
+  "auditLog": {"path": "\\\\fileserver\\audit\\giga-{user}.jsonl", "required": true}
+}
+```
+
+| 欄位 | 作用 |
+|---|---|
+| `model`、`config` 裡的鍵 | 固定這些設定。`/config set`、`/settings`、`/model` 與命令列旗標都改不了。固定端點、模型或 API key 時，使用者設定檔裡的模型節點會被忽略 |
+| `permissions.deny` | 和其他 deny 規則合併；deny 一律優先於 allow 規則與 hook |
+| `disableBypassPermissionsMode`、`disabledModes` | 停用這些權限模式（`default` 與 `plan` 不能停用）。不管模式從哪裡被設定，都當成 `default` 處理 |
+| `allowManagedPermissionRulesOnly` | 只採用這個檔案的 allow / ask 規則；`/allow` 與「一律允許」不生效 |
+| `allowManagedHooksOnly` | 只採用這個檔案的 hooks |
+| `auditLog` | 稽核紀錄路徑，可用 `{user}`、`{host}`。`required: true` 時寫不進去就不啟動 |
+
+檔案格式壞掉時從嚴處理：停用 `bypassPermissions`、`dontAsk`、`auto`。
+
+這個檔案是給一般員工的政策，不是沙箱：除非 deny 規則擋住，Bash 仍可連網路。
+
+### 稽核紀錄
+
+只能由管理員設定檔開啟。每個工具呼叫（含子 agent 與團隊成員）寫一行 JSON：時間、作業系統帳號、主機、工作目錄、對話 ID、agent、模型、工具、目標、權限判定與判定者、是否失敗；被中斷的呼叫標 `"interrupted": true`。每次啟動另寫一行 `"event": "start"`。
+
+不記檔案內容、修改內容與工具輸出。目標只留 `file_path`、`command`、`url` 等欄位，最多 500 字；指令與網址裡的密碼、token、API key 會換成 `***`。
+
+限制：紀錄檔用使用者自己的帳號寫入，要防竄改，請把位置設成只能新增（例如網路磁碟的 append-only 權限）。`required` 只在啟動時檢查。程序被強制結束時，執行中的那個呼叫不會留下紀錄。
+
+### 助理類型（profile）
+
+`profile` 決定系統提示的開頭：
+
+| 值 | 給誰 | 行為 |
+|---|---|---|
+| `coding`（預設） | 工程人員 | 原本的寫程式提示 |
+| `office` | 會計、行政 | 用白話回答；以 `'工作表'!B12` 標出儲存格；金額用腳本計算；不改原始檔；結果另存新檔；刪除前先問；個資留在本機 |
+
+設定方式：`/config set profile office`、環境變數 `AGENT_PROFILE`，或由管理員設定檔依部門固定。子 agent 與團隊成員沿用同一個類型。
+
+### Office 文件
+
+`Read` 可以讀 `.xlsx`、`.docx`、`.pptx`、`.pdf`：
+
+- Excel：每個工作表一段，保留列號與欄名，日期顯示為 `YYYY-MM-DD`，公式顯示為 `[=SUM(...)]`，隱藏的工作表會標出來。
+- Word：標題、清單、表格。PowerPoint：依投影片順序。PDF：逐頁文字（掃描檔沒有文字辨識）。
+- 文字檔除了 UTF-8，也認得 Big5（cp950）與 UTF-16，台灣 Excel 匯出的 CSV 可以直接讀。
+- `.xls`、`.doc`、`.ppt` 等舊格式會提示先另存新格式。
+
+`Write` 與 `Edit` 拒絕寫入這些格式，避免把活頁簿換成純文字。要產生 Excel 用 `WriteSpreadsheet`：數字是數值，`YYYY-MM-DD` 是日期，`=` 開頭是公式（開頭加 `'` 則照字面當文字）。它只會覆寫自己產生、之後沒被 Excel 另存過的檔案，所以不會蓋掉使用者的活頁簿。
+
 ### 六種權限模式
 
 規則層（`deny` → 硬拒絕清單 → 工具自帶放行 → `plan` 唯讀限制 → `ask` → `allow`）永遠優先於模式；

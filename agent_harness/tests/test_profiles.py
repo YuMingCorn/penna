@@ -52,3 +52,13 @@ def test_managed_file_pins_profile_for_a_department(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_PROFILE", "coding")
     ctx, _s, cfg = build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
     assert cfg.profile == "office" and ctx.system_prompt().startswith(OFFICE)
+
+
+def test_office_env_names_a_python_that_exists(tmp_path):
+    import re
+    import sys
+    from pathlib import Path
+    text = build_system_prompt(tmp_path, "default", profile="office")
+    m = re.search(r'Python for calculation scripts: "(.+)"', text)
+    assert m and Path(m.group(1)) == Path(sys.executable) and Path(m.group(1)).is_file()
+    assert "Python for calculation scripts" not in build_system_prompt(tmp_path, "default")

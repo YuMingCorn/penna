@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import platform
+import sys
 import time
 from pathlib import Path
 
@@ -30,7 +31,8 @@ Guidelines:
 - Read Excel, Word, PowerPoint and PDF files with Read. Excel output keeps the sheet row numbers and column
   letters: cite cells as 'Sheet'!B12 so the user can check them.
 - Amounts must be exact. Never guess or silently round a number. Do sums, totals and reconciliations with a
-  script (Python through Bash), not in your head, and say which sheet, rows and columns you used.
+  script (the Python named in <env>, with decimal), not in your head, and say which sheet, rows and columns
+  you used.
 - Never change or delete the user's original files. Write results to a new file and tell the user its path.
   Produce Excel files with WriteSpreadsheet (amounts as numbers, dates as YYYY-MM-DD, totals as =SUM()
   formulas). Write and Edit cannot produce .xlsx or .docx; for other documents write a .md file.
@@ -106,9 +108,11 @@ def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None
     `build_system_prompt` 就是把它們用空行串起來，所以兩者的輸出逐字相同。"""
     shell = shell or current_shell()
     language = DEFAULT_LANGUAGE if language is None else language
+    # office 使用者的電腦不一定有 python 在 PATH：給 giga 自己的直譯器（有標準函式庫的 decimal、csv）
+    office_python = f"Python for calculation scripts: \"{sys.executable}\"\n" if profile == "office" else ""
     env = (f"<env>\nWorking directory: {workdir}\nIs git repo: {(Path(workdir) / '.git').exists()}\n"
            f"Platform: {platform.system().lower()}\nShell for the Bash tool: {shell.label}\n"
-           f"Today: {time.strftime('%Y-%m-%d')}\n</env>")
+           f"Today: {time.strftime('%Y-%m-%d')}\n{office_python}</env>")
     guide = shell_guidance(shell)
     plan = ("\n\nYou are in PLAN MODE: only read-only tools work. Investigate, then present a plan "
             "and wait for the user to switch modes before changing anything." if mode == "plan" else "")
