@@ -165,7 +165,7 @@ IT 可以放一個使用者改不到的設定檔。它最後讀取，優先序�
 | `allowManagedHooksOnly` | 只採用這個檔案的 hooks 與 `postEditChecks`（放在最上層或 `permissions` 裡都可以） |
 | `auditLog` | 稽核紀錄路徑，可用 `{user}`、`{host}`。`required: true` 時寫不進去就不啟動 |
 
-檔案讀不懂（JSON 錯誤、欄位型別不對、編碼無法辨識）時 giga 不啟動，並顯示錯誤，避免規則與稽核紀錄悄悄失效。UTF-8 與 PowerShell 預設的 UTF-16 都可以。
+檔案讀不懂（JSON 錯誤、欄位型別不對、打錯的規則或模式名稱、`required` 寫成字串、編碼無法辨識）時 giga 不啟動，並顯示錯誤，避免規則與稽核紀錄悄悄失效。`config` 裡不認得的設定鍵只警告，新版設定檔發到舊版 giga 也能啟動。UTF-8 與 PowerShell 預設的 UTF-16 都可以。
 
 這個檔案是給一般員工的政策，不是沙箱：除非 deny 規則擋住，Bash 仍可連網路。
 

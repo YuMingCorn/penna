@@ -161,9 +161,15 @@ def _read_layer(s: Settings, data: dict, path: Path, scope: str, workdir: Path) 
     if not isinstance(perms, dict):
         raise SettingsFormatError("permissions 必須是 JSON 物件")
     lists = {key: perms.get(key) or [] for key in ("allow", "ask", "deny")}
+    from ..permission.engine import parse_rule
     for key, rules in lists.items():   # 先全部檢查再合併：被拒絕的檔案不能留下一半的規則
         if not isinstance(rules, list):   # "deny": "WebFetch" 不能被拆成一個個字元
             raise SettingsFormatError(f"permissions.{key} 必須是規則清單")
+        for rule in rules:   # 打錯的規則（例如 "Bash("）在這裡就擋下，不要等到建立權限引擎才丟出 traceback
+            try:
+                parse_rule(str(rule))
+            except ValueError as e:
+                raise SettingsFormatError(f"permissions.{key} 裡的 {rule!r} 不是有效的規則（{e}）") from e
     for key, rules in lists.items():
         getattr(s, key).extend(str(r) for r in rules)
     if perms.get("defaultMode"):
@@ -253,12 +259,17 @@ def _apply_managed(s: Settings, data: dict, path: Path, workdir: Path) -> None:
         s.routing.clear()
     raw_audit = data.get("auditLog")
     if isinstance(raw_audit, dict):
-        s.audit_required = raw_audit.get("required") is True
+        required = raw_audit.get("required", False)
+        if not isinstance(required, bool):   # "true"（字串）不能被當成 False 悄悄關掉
+            raise SettingsFormatError("auditLog.required 必須是 true 或 false")
+        s.audit_required = required
         raw_audit = raw_audit.get("path")
+        if raw_audit is None:
+            raise SettingsFormatError("auditLog 缺少 path")
     if isinstance(raw_audit, str) and raw_audit.strip():
         s.audit_log = raw_audit.strip()
     elif raw_audit is not None:
-        s.errors.append(f"{path}: auditLog 必須是檔案路徑")
+        raise SettingsFormatError("auditLog 必須是檔案路徑")
     # 兩個開關放在最上層或 permissions 裡都算，IT 放錯位置也不會默默失效
     if data.get("allowManagedPermissionRulesOnly") or perms.get("allowManagedPermissionRulesOnly"):
         s.managed_rules_only = True
@@ -297,9 +308,14 @@ def load_settings(workdir: Path, home: Path | None = None, managed: Path | None 
             data = _read_json(path)
             if not isinstance(data, dict):
                 raise SettingsFormatError("設定檔必須是 JSON 物件")
+            before = len(s.errors)
             _read_layer(s, data, path, scope, Path(workdir))
             if scope == "managed":
                 _apply_managed(s, data, path, Path(workdir))
+                # 未知設定鍵只警告：新版的管理員設定檔發到還沒更新的電腦時，不該讓 giga 開不起來
+                problems = [e for e in s.errors[before:] if e.startswith(f"{path}:") and "未知設定鍵" not in e]
+                if problems:   # 管理員設定檔裡任何一處讀不懂（例如打錯的模式名稱）都不能默默略過
+                    raise SettingsFormatError("；".join(p.removeprefix(f"{path}: ") for p in problems))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, SettingsFormatError) as e:
             s.errors.append(f"{path}: {e}")
             if scope == "managed":

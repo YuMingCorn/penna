@@ -64,8 +64,35 @@ def test_managed_file_wins_over_user_files_and_merges_rules(tmp_path, managed):
 def test_default_and_plan_cannot_be_disabled(tmp_path, managed):
     managed({"permissions": {"disabledModes": ["default", "plan", "bypass"]}})
     s = load_settings(tmp_path, home=tmp_path / "home")
-    assert s.disabled_modes == {"bypassPermissions"}
-    assert sum("不能停用" in e for e in s.errors) == 2
+    assert "不能停用 default 模式" in s.managed_error and "不能停用 plan 模式" in s.managed_error
+
+
+@pytest.mark.parametrize("data", [
+    {"permissions": {"disabledModes": "bypassPermissions"}},
+    {"permissions": {"disabledModes": ["bypassPermission"]}},
+    {"auditLog": 5},
+    {"auditLog": {"path": "a.log", "required": "true"}},
+    {"auditLog": {"required": True}},
+    {"permissions": {"deny": ["Bash("]}},
+    {"skillPaths": "skills"},
+])
+def test_any_problem_in_the_managed_file_stops_startup(tmp_path, managed, data):
+    managed(data)
+    s = load_settings(tmp_path, home=tmp_path / "home")
+    assert s.managed_error and {"bypassPermissions", "dontAsk", "auto"} <= s.disabled_modes
+
+
+def test_unknown_config_key_in_the_managed_file_only_warns(tmp_path, managed):
+    managed({"config": {"some_future_setting": 1}})
+    s = load_settings(tmp_path, home=tmp_path / "home")
+    assert not s.managed_error and any("未知設定鍵" in e for e in s.errors)
+
+
+def test_user_file_with_a_typo_rule_is_skipped_not_a_crash(tmp_path, managed, monkeypatch):
+    managed({})
+    _local(tmp_path / "repo", {"permissions": {"allow": ["Read"], "deny": ["Bash("]}})
+    ctx, _, _ = _build(tmp_path, monkeypatch)
+    assert ctx.permissions.allow == []
 
 
 def test_disabled_mode_acts_as_default_even_when_set_directly(tmp_path):
