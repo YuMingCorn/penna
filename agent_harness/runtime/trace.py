@@ -62,7 +62,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from ..task.store import file_lock
+from ..utils.file_lock import file_lock
 
 SCHEMA = 1
 _OPEN: dict[Path, "Trace"] = {}

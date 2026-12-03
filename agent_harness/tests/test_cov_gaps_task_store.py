@@ -9,6 +9,7 @@ import pytest
 
 from agent_harness.task import store as store_mod
 from agent_harness.task.store import Task, TaskError, TaskStore
+from agent_harness.utils import file_lock as lock_mod
 
 
 @pytest.fixture
@@ -94,9 +95,9 @@ def test_render_empty_store_message(st):
 
 def test_lock_timeout_raises_instead_of_hanging(st, monkeypatch):
     clock = iter(range(0, 1000, 6))
-    monkeypatch.setattr(store_mod, "_try_lock", lambda fd: False)
-    monkeypatch.setattr(store_mod.time, "monotonic", lambda: next(clock))
-    monkeypatch.setattr(store_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(lock_mod, "_try_lock", lambda fd: False)
+    monkeypatch.setattr(lock_mod.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(lock_mod.time, "sleep", lambda s: None)
     with pytest.raises(TaskError, match="10"):
         st.list()
 
@@ -106,11 +107,11 @@ def test_second_descriptor_cannot_take_a_held_file_lock(tmp_path):
     fd1 = os.open(lock, os.O_RDWR | os.O_CREAT)
     fd2 = os.open(lock, os.O_RDWR | os.O_CREAT)
     try:
-        assert store_mod._try_lock(fd1) is True
-        assert store_mod._try_lock(fd2) is False
-        store_mod._unlock(fd1)
-        assert store_mod._try_lock(fd2) is True
-        store_mod._unlock(fd2)
+        assert lock_mod._try_lock(fd1) is True
+        assert lock_mod._try_lock(fd2) is False
+        lock_mod._unlock(fd1)
+        assert lock_mod._try_lock(fd2) is True
+        lock_mod._unlock(fd2)
     finally:
         os.close(fd1)
         os.close(fd2)

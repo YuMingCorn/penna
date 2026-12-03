@@ -101,6 +101,23 @@ def test_no_claude_path_or_env_references_in_runtime_code():
     assert offenders == [], f"發現殘留 .claude/CLAUDE 參照：{offenders}"
 
 
+def test_every_subpackage_is_listed_for_setuptools():
+    """packages 與 package-dir 是手寫的清單：漏列的子套件在原始碼樹裡測試全過，安裝後卻 ImportError。"""
+    pkg_toml = _load_toml(PKG_DIR / "pyproject.toml")["tool"]["setuptools"]
+    found = {f"agent_harness.{p.parent.name}" for p in PKG_DIR.glob("*/__init__.py") if p.parent.name != "tests"}
+    assert found <= set(pkg_toml["packages"])
+    assert found <= set(pkg_toml["package-dir"])
+
+
+def test_session_does_not_import_the_task_layer():
+    """context.session → runtime.trace 只需要檔案鎖；檔案鎖在 utils，不會把 task.store 一起載入。"""
+    import subprocess
+
+    code = "import sys, agent_harness.context.session\nprint('agent_harness.task.store' in sys.modules)"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "False"
+
+
 def test_help_and_version_do_not_load_the_agent():
     """`giga --help` / `--version` only parse arguments: no event loop, HTTP client, renderer or agent loop."""
     import subprocess
