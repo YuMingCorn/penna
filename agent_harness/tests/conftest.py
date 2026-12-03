@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import pytest
 
+from agent_harness.context.settings import managed_settings_path as REAL_MANAGED_SETTINGS_PATH
+
 
 @pytest.fixture(autouse=True)
 def _no_machine_managed_settings(tmp_path_factory, monkeypatch):

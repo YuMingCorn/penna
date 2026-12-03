@@ -188,9 +188,7 @@ def _write_spreadsheet(args: dict, ctx: ToolContext) -> str:
         return f"Error: {args['file_path']} already exists; pick a new name or pass overwrite=true"
     try:
         build_xlsx(p, args.get("sheets"), header=args.get("header", True) is not False)
-    except SpreadsheetError as e:
-        return f"Error: {e}"
-    except OSError as e:
+    except (SpreadsheetError, OSError) as e:
         return f"Error: {e}"
     sheets = args["sheets"]
     summary = ", ".join(f'"{s.get("name") or f"Sheet{i}"}" ({len(s.get("rows") or [])} rows)'
