@@ -11,14 +11,16 @@ import re
 import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
+from itertools import islice
 from typing import Callable, Iterator
 from xml.etree import ElementTree as ET
 
-MAX_XML_BYTES = 256 * 1024 * 1024
+MAX_XML_BYTES = 32 * 1024 * 1024
 MAX_LINES = 200_000
 
 LEGACY_FORMATS = {
-    ".xls": ".xlsx", ".doc": ".docx", ".ppt": ".pptx",
+    ".xls": ".xlsx", ".doc": ".docx", ".ppt": ".pptx", ".xlsb": ".xlsx",
+    ".ods": ".xlsx", ".odt": ".docx", ".odp": ".pptx",
 }
 
 _BUILTIN_DATE_FMTS = set(range(14, 23)) | set(range(27, 37)) | set(range(45, 48)) | set(range(50, 59)) \
@@ -66,18 +68,27 @@ def _rel_id(el: ET.Element) -> str:
     return el.get(f"{{{_REL_NS}}}id") or el.get(f"{{{_REL_NS_STRICT}}}id") or ""
 
 
+_ALWAYS_SKIP = frozenset({"Fallback"})   # mc:AlternateContent 的備用內容，與 Choice 重複
+
+
 def _text_of(el: ET.Element, skip: frozenset[str] = frozenset()) -> str:
-    parts = []
-    for node in el.iter():
+    """收集文字；skip 裡的元素連同整個子樹略過（例如 rPh 注音標注）。"""
+    parts: list[str] = []
+    skip = skip | _ALWAYS_SKIP
+
+    def walk(node: ET.Element) -> None:
         name = _local(node.tag)
         if name in skip:
-            continue
+            return
         if name == "t" and node.text:
             parts.append(node.text)
         elif name == "tab":
             parts.append("\t")
         elif name in ("br", "cr"):
             parts.append("\n")
+        for child in node:
+            walk(child)
+    walk(el)
     return "".join(parts)
 
 
@@ -92,18 +103,23 @@ def _number(raw: str) -> str:
 
 
 def _is_date_format(code: str) -> bool:
-    if code.lower() == "general":
-        return False
     stripped = re.sub(r'"[^"]*"|\\.|_.|\*.', "", code)
     stripped = re.sub(r"\[(?![hms]+\])[^\]]*\]", "", stripped, flags=re.IGNORECASE).lower()
     stripped = stripped.split(";")[0]
+    if stripped.strip() in ("", "general"):
+        return False
     if re.search(r"[ydhse]", stripped.replace("e+", "").replace("e-", "")):
         return True
     return "m" in stripped and not re.search(r"[0#?]", stripped)
 
 
-def _serial_to_text(serial: float, date1904: bool) -> str:
-    when = (_EPOCH_1904 if date1904 else _EPOCH_1900) + timedelta(seconds=round(serial * 86400))
+def _serial_to_text(serial: float, date1904: bool) -> str | None:
+    if serial < 0:
+        return None
+    epoch = _EPOCH_1904 if date1904 else _EPOCH_1900
+    if not date1904 and serial < 60:   # Excel 把 1900 當閏年：60 之前的序號要往後挪一天
+        epoch += timedelta(days=1)
+    when = epoch + timedelta(seconds=round(serial * 86400))
     if serial < 1:
         return when.strftime("%H:%M:%S")
     if when.hour == when.minute == when.second == 0:
@@ -179,7 +195,7 @@ def _cell_value(c: ET.Element, strings: list[str], dates: set[int], date1904: bo
         value = ""
     elif int(c.get("s", "0") or 0) in dates:
         try:
-            value = _serial_to_text(float(v), date1904)
+            value = _serial_to_text(float(v), date1904) or _number(v)
         except (ValueError, OverflowError):
             value = _number(v)
     else:
@@ -227,13 +243,19 @@ def read_xlsx(path: Path) -> list[str]:
         lines: list[str] = []
         sheets = [el for el in book.iter() if _local(el.tag) == "sheet"]
         for sheet in sheets:
+            if len(lines) >= MAX_LINES:
+                lines.append(f"... (stopped after {MAX_LINES} lines)")
+                break
             title = sheet.get("name", "?")
             state = sheet.get("state", "visible")
             part = rels.get(_rel_id(sheet), "")
             if part not in names:
                 lines.append(f'=== Sheet "{title}" (not a worksheet; skipped) ===')
                 continue
-            rows = list(_sheet_rows(zf, part, strings, dates, date1904))
+            budget = max(MAX_LINES - len(lines) - 2, 0)
+            rows = list(islice(_sheet_rows(zf, part, strings, dates, date1904), budget + 1))
+            cut = len(rows) > budget
+            rows = rows[:budget]
             hidden = f", {state}" if state != "visible" else ""
             if not rows:
                 lines.append(f'=== Sheet "{title}" (empty{hidden}) ===')
@@ -242,11 +264,10 @@ def read_xlsx(path: Path) -> list[str]:
             lines.append(f'=== Sheet "{title}" (rows {rows[0][0]}-{rows[-1][0]}, columns A-{_col_name(width)}'
                          f"{hidden}) ===")
             lines.append("row\t" + "\t".join(_col_name(i) for i in range(1, width + 1)))
-            for row_no, cells in rows:
-                lines.append(f"{row_no}\t" + "\t".join(cells))
-                if len(lines) >= MAX_LINES:
-                    lines.append(f"... (stopped after {MAX_LINES} lines)")
-                    return lines
+            lines.extend(f"{row_no}\t" + "\t".join(cells) for row_no, cells in rows)
+            if cut:
+                lines.append(f"... (stopped after {MAX_LINES} lines)")
+                break
         return lines
 
 
@@ -309,6 +330,9 @@ def read_docx(path: Path) -> list[str]:
         body = next((el for el in root if _local(el.tag) == "body"), None)
         lines: list[str] = []
         for el in body if body is not None else []:
+            if len(lines) >= MAX_LINES:
+                lines.append(f"... (stopped after {MAX_LINES} lines)")
+                break
             _docx_block(el, lines, styles)
         while lines and lines[-1] == "":
             lines.pop()
@@ -322,6 +346,9 @@ def read_pptx(path: Path) -> list[str]:
         order = [rels.get(_rel_id(el), "") for el in pres.iter() if _local(el.tag) == "sldId"]
         lines: list[str] = []
         for n, part in enumerate((p for p in order if p in zf.namelist()), 1):
+            if len(lines) >= MAX_LINES:
+                lines.append(f"... (stopped after {MAX_LINES} lines)")
+                break
             lines.append(f"=== Slide {n} ===")
             for para in (el for el in _xml(zf, part).iter() if _local(el.tag) == "p"):
                 text = _text_of(para)
@@ -333,7 +360,6 @@ def read_pptx(path: Path) -> list[str]:
 def read_pdf(path: Path) -> list[str]:
     try:
         from pypdf import PdfReader
-        from pypdf.errors import PdfReadError
     except ImportError as e:
         raise DocumentError("reading PDF needs the pypdf package (pip install pypdf)") from e
     try:
@@ -347,7 +373,9 @@ def read_pdf(path: Path) -> list[str]:
             found_text = found_text or bool(text.strip())
             lines.append(f"=== Page {n} ===")
             lines.extend(text.splitlines())
-    except PdfReadError as e:
+    except DocumentError:
+        raise
+    except Exception as e:   # pypdf 對壞檔會丟各種例外（PdfReadError、DependencyError、KeyError…）
         raise DocumentError(f"cannot read PDF: {e}") from e
     if not found_text:
         lines.append("(no text layer: this looks like a scanned PDF; text recognition (OCR) is not available)")
@@ -379,6 +407,8 @@ def document_lines(path: Path) -> list[str] | None:
         raise DocumentError(f"not a valid {suffix} file ({e})") from e
     except ET.ParseError as e:
         raise DocumentError(f"broken XML inside {suffix} file ({e})") from e
+    except (ValueError, KeyError, IndexError, RecursionError) as e:
+        raise DocumentError(f"unexpected content in {suffix} file ({e})") from e
 
 
 def decode_text(data: bytes) -> tuple[str, str]:
@@ -395,6 +425,12 @@ def decode_text(data: bytes) -> tuple[str, str]:
         return data.decode("cp950"), "cp950"
     except UnicodeDecodeError:
         return data.decode("utf-8", errors="replace"), "utf-8 (invalid bytes replaced)"
+
+
+def document_suffix(path: Path) -> str:
+    """Windows 會吃掉結尾的點與空白，冒號後是 NTFS 資料流：都先去掉再看副檔名。"""
+    name = path.name.split(":", 1)[0].rstrip(" .")
+    return Path(name).suffix.lower()
 
 
 def looks_binary(data: bytes) -> bool:

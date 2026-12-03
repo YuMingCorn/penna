@@ -14,7 +14,8 @@ import subprocess
 from pathlib import Path
 
 from .base import Tool, ToolContext, _async, _rel, obj, resolve_path, truncate
-from .documents import BINARY_DOCUMENTS, DocumentError, decode_text, document_lines, looks_binary
+from .documents import (BINARY_DOCUMENTS, DocumentError, decode_text, document_lines, document_suffix,
+                        looks_binary)
 
 MAX_MATCHES = 200
 
@@ -52,9 +53,10 @@ def _read(args: dict, ctx: ToolContext) -> str:
 
 
 def _refuse_document(p: Path) -> str:
-    if p.suffix.lower() not in BINARY_DOCUMENTS:
+    suffix = document_suffix(p)
+    if suffix not in BINARY_DOCUMENTS:
         return ""
-    return (f"Error: {p.suffix.lower()} is a binary document format; writing text into it would corrupt the file. "
+    return (f"Error: {suffix} is a binary document format; writing text into it would corrupt the file. "
             "Write a .csv or .md file instead, or produce the document with a script.")
 
 
