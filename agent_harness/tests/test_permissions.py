@@ -195,3 +195,19 @@ def test_settings_with_utf8_bom(tmp_path):
     (tmp_path / ".agent/settings.json").write_bytes(b"\xef\xbb\xbf" + b'{"permissions": {"allow": ["Bash(make)"]}}')
     assert load_settings(tmp_path, home=tmp_path / "nohome").allow == ["Bash(make)"]
     assert add_local_allow(tmp_path / ".agent/settings.json", ["Bash(x)"])
+
+
+
+def test_always_allowing_an_edit_covers_only_the_workspace(tmp_path):
+    """「一律允許」修改檔案：只涵蓋工作資料夾。沒有範圍的 Edit 規則會讓工作資料夾外的檔案也不再詢問。"""
+    e = eng(tmp_path)
+    inside = {"file_path": "a.txt", "content": "x"}
+    outside = {"file_path": str(tmp_path.parent / "elsewhere" / "x.txt"), "content": "x"}
+    other_outside = {"file_path": str(tmp_path.parent / "other.txt"), "content": "x"}
+    assert [str(r) for r in e.suggest_rules(T.get("Write"), inside)] == ["Edit(./**)"]
+    assert e.suggest_rules(T.get("Write"), outside) == []          # 工作資料夾外：不提供一律允許
+    e.remember(T.get("Write"), inside)
+    assert v(e, "Write", file_path="sub/b.txt", content="x") == "allow"
+    assert v(e, "Write", **outside) == "ask"
+    e.remember(T.get("Write"), outside)                              # 硬要記：只記這一個檔案
+    assert v(e, "Write", **outside) == "allow" and v(e, "Write", **other_outside) == "ask"

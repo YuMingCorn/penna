@@ -417,8 +417,8 @@ class PermissionEngine:
             return rules
         if tool.kind in ("web", "browser") and self._host(tool, args):
             return [Rule(tool.name, f"domain:{self._host(tool, args)}")]
-        if tool.kind == "edit":
-            return [Rule("Edit")]
+        if tool.kind == "edit":   # 只涵蓋工作資料夾：沒有範圍的 Edit 規則會連 C:\Windows 的檔案都不再詢問
+            return [Rule("Edit", "./**")] if self._inside(tool, args) else []
         if tool.kind in NO_ALWAYS_KINDS:
             return []
         return [Rule(tool.name)]
@@ -435,7 +435,11 @@ class PermissionEngine:
         if not rules and tool.kind in NO_ALWAYS_KINDS:
             return []
         if not rules:
-            rules = [Rule(tool.name, str(args.get("command", ""))) if tool.kind == "bash" else Rule(tool.name)]
+            if tool.kind == "edit":   # 工作資料夾外的檔案：只記這一個檔案
+                path = tool.target_path(args, self.workdir)
+                rules = [Rule("Edit", "//" + path.as_posix())] if path is not None else []
+            else:
+                rules = [Rule(tool.name, str(args.get("command", ""))) if tool.kind == "bash" else Rule(tool.name)]
             self.session_allow.extend(rules)
             return rules
         self.session_allow.extend(r for r in rules if r not in self.session_allow)

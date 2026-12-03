@@ -203,41 +203,74 @@ async function refreshFiles() {
     a.appendChild(s); box.appendChild(a);
   }
 }
+// 確認卡片：給一般使用者看「會發生什麼事」。原則是什麼都不藏——原因一定顯示、會取代現有檔案時說出來、
+// 截斷一定標出來；沒有專用預覽的工具直接展開完整參數。
 const ACTIONS = {WriteSpreadsheet: "建立 Excel 檔", UpdateSpreadsheet: "另存一份修改過的 Excel 檔",
-  WriteDocument: "建立 Word 檔", Write: "寫入檔案", Edit: "修改檔案", MultiEdit: "修改檔案", Bash: "執行指令",
-  WebFetch: "讀取網頁", WebSearch: "搜尋網路"};
-function preview(args) {   // 給一般使用者看的內容預覽：試算表的前幾列、文件的前幾段、指令本身
-  const out = document.createElement("div");
-  const sheet = Array.isArray(args.sheets) && args.sheets[0];
-  if (sheet && Array.isArray(sheet.rows)) {
-    const t = document.createElement("table");
-    for (const row of sheet.rows.slice(0, 8)) {
-      const tr = t.insertRow();
-      for (const v of (Array.isArray(row) ? row : [row]).slice(0, 8)) tr.insertCell().textContent = v === null ? "" : String(v);
-    }
-    const more = sheet.rows.length > 8 ? "，只顯示前 8 列" : "";
-    out.append("工作表「" + (sheet.name || "Sheet1") + "」共 " + sheet.rows.length + " 列" + more + "：", t);
-  } else if (Array.isArray(args.blocks)) {
-    const texts = args.blocks.map((b) => b && (b.text || (Array.isArray(b.items) && b.items.join("、")) || "")).filter(Boolean);
-    out.textContent = "共 " + args.blocks.length + " 段，開頭：" + texts.slice(0, 3).join(" / ").slice(0, 300);
-  } else if (args.command) {
-    const c = document.createElement("code"); c.textContent = String(args.command).slice(0, 2000); out.appendChild(c);
-  } else if (args.url || args.query) {
-    out.textContent = String(args.url || args.query).slice(0, 500);
-  }
-  return out;
+  WriteDocument: "建立 Word 檔", Write: "寫入檔案", Edit: "修改檔案", Bash: "執行指令", WebFetch: "讀取網頁"};
+const clip = (s, n) => s.length > n ? s.slice(0, n) + "…（已截斷，共 " + s.length + " 字）" : s;
+const text = (v) => v === null || v === undefined ? "" : typeof v === "string" ? v : JSON.stringify(v);
+function block(label, value, n) {
+  const d = document.createElement("div"); if (label) d.append(label);
+  const c = document.createElement("code"); c.textContent = clip(text(value), n); d.appendChild(c); return d;
 }
+function line(t) { const d = document.createElement("div"); d.textContent = t; return d; }
+function grid(rows) {   // 最多 8 列 × 8 欄，有截斷就寫出來
+  const d = document.createElement("div"), t = document.createElement("table"), list = Array.isArray(rows) ? rows : [];
+  let wide = false;
+  for (const row of list.slice(0, 8)) {
+    const cells = Array.isArray(row) ? row : [row]; wide = wide || cells.length > 8;
+    const tr = t.insertRow();
+    for (const v of cells.slice(0, 8)) tr.insertCell().textContent = clip(text(v), 200);
+  }
+  d.appendChild(t);
+  const cut = [list.length > 8 ? "只顯示前 8 列（共 " + list.length + " 列）" : "", wide ? "只顯示前 8 欄" : ""].filter(Boolean);
+  if (cut.length) d.append(cut.join("，"));
+  return d;
+}
+const PREVIEWS = {
+  WriteSpreadsheet: (a) => {
+    const sheets = Array.isArray(a.sheets) ? a.sheets : [], out = [line("共 " + sheets.length + " 個工作表")];
+    for (const s of sheets.slice(0, 5)) out.push(line("工作表「" + clip(text(s && s.name) || "Sheet1", 100) + "」"), grid(s && s.rows));
+    if (sheets.length > 5) out.push(line("另有 " + (sheets.length - 5) + " 個工作表沒有顯示，請看詳細內容"));
+    return out;
+  },
+  UpdateSpreadsheet: (a) => {
+    const cells = Array.isArray(a.cells) ? a.cells : [], rows = Array.isArray(a.append) ? a.append : [];
+    const out = [line("來源：" + text(a.source) + " → 另存為：" + text(a.file_path))];
+    if (cells.length) {
+      const lines = cells.slice(0, 20).map((c) => "'" + text(c && c.sheet) + "'!" + text(c && c.cell) + " ← " + clip(text(c && c.value), 200));
+      if (cells.length > 20) lines.push("另有 " + (cells.length - 20) + " 格，請看詳細內容");
+      out.push(block("要改的儲存格（共 " + cells.length + " 格）：", lines.join("\\n"), 20000));
+    }
+    for (const r of rows.slice(0, 3)) out.push(line("加在工作表「" + text(r && r.sheet) + "」最後："), grid(r && r.rows));
+    if (rows.length > 3) out.push(line("另有 " + (rows.length - 3) + " 組要加的列，請看詳細內容"));
+    return out;
+  },
+  WriteDocument: (a) => {
+    const blocks = Array.isArray(a.blocks) ? a.blocks : [];
+    const lines = blocks.slice(0, 10).map((b) => clip(text(b && (b.text || b.items || b.rows || b.type)), 200));
+    if (blocks.length > 10) lines.push("另有 " + (blocks.length - 10) + " 段，請看詳細內容");
+    return [block("共 " + blocks.length + " 段：", lines.join("\\n"), 20000)];
+  },
+  Write: (a) => [block("內容：", a.content, 3000)],
+  Edit: (a) => [block("原本的文字：", a.old_string, 2000), block(a.replace_all ? "全部改成：" : "改成：", a.new_string, 2000)],
+  Bash: (a) => [block("", a.command, 4000)],
+  WebFetch: (a) => [block("", a.url, 1000)],
+};
 function askCard(e) {
   const card = add("ask", "");
-  const title = document.createElement("div"), args = e.args || {};
-  const target = args.file_path || args.path || "";
-  title.textContent = "giga 想要" + (ACTIONS[e.tool] || "使用 " + e.tool) + (target ? "：" + target : "")
-    + (e.reason && !ACTIONS[e.tool] ? "（" + e.reason + "）" : "");
+  const args = e.args && typeof e.args === "object" ? e.args : {}, show = PREVIEWS[e.tool];
+  const target = typeof args.file_path === "string" ? args.file_path : "";
+  const title = document.createElement("div");
+  title.textContent = "giga 想要" + (ACTIONS[e.tool] || "使用 " + e.tool) + (target ? "：" + clip(target, 300) : "")
+    + (args.overwrite ? "（會取代現有的檔案）" : "");
+  card.appendChild(title);
+  if (e.reason) { const why = document.createElement("div"); why.textContent = "需要確認的原因：" + e.reason; card.appendChild(why); }
+  if (show) card.append(...show(args));
   const details = document.createElement("details"), summary = document.createElement("summary");
-  summary.textContent = "詳細內容";
-  const code = document.createElement("code"); code.textContent = JSON.stringify(args, null, 2).slice(0, 4000);
-  details.append(summary, code);
-  card.append(title, preview(args), details);
+  summary.textContent = "詳細內容"; details.open = !show || args !== e.args;   // 沒有專用預覽或參數不是物件：直接展開
+  details.append(summary, block("", JSON.stringify(e.args, null, 2), 20000));
+  card.appendChild(details);
   const answer = async (allow, always) => {
     for (const b of card.querySelectorAll("button")) b.disabled = true;
     const r = await fetch("/answer", {method: "POST", headers: H, body: JSON.stringify({id: e.tool_call_id, allow, always})});
@@ -248,8 +281,8 @@ function askCard(e) {
   card.appendChild(yes);
   if (e.suggestion && e.suggestion.length) {
     const always = document.createElement("button");
-    always.textContent = e.suggestion.every((s) => s === "Edit") ? "這次對話中修改檔案都不再詢問"   // Edit 規則只在本次對話有效
-      : "一律允許（" + e.suggestion.join(", ") + "）";
+    always.textContent = e.suggestion.every((s) => s === "Edit(./**)")   // 只在本次對話、只涵蓋工作資料夾
+      ? "這次對話中修改這個資料夾裡的檔案都不再詢問" : "一律允許（" + e.suggestion.join(", ") + "）";
     always.onclick = () => answer(true, true); card.appendChild(always);
   }
   const no = document.createElement("button"); no.textContent = "拒絕"; no.onclick = () => answer(false, false);
