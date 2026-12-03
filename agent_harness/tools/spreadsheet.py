@@ -234,6 +234,12 @@ def build_xlsx(path: Path, sheets: list, header: bool = True) -> None:
                   'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
                   for i in range(1, n + 1))
         + "</Types>")
+    content_types = parts.pop("[Content_Types].xml")
+    write_zip(path, [("[Content_Types].xml", content_types), *parts.items()])
+
+
+def write_zip(path: Path, entries: list[tuple[str | zipfile.ZipInfo, str | bytes]]) -> None:
+    """先寫到同資料夾的暫存檔再換名：寫到一半失敗時，原本的檔案（若有）不受影響。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o666 & ~_umask()
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".giga-", suffix=".xlsx")
@@ -241,8 +247,7 @@ def build_xlsx(path: Path, sheets: list, header: bool = True) -> None:
     try:
         os.chmod(tmp, mode)   # mkstemp 是 0600；改成一般新檔的權限，同事才讀得到共用資料夾裡的檔案
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("[Content_Types].xml", parts.pop("[Content_Types].xml"))
-            for name, data in parts.items():
+            for name, data in entries:
                 zf.writestr(name, data)
         os.replace(tmp, path)
     finally:
@@ -256,13 +261,14 @@ def _umask() -> int:
     return current
 
 
-def made_by_giga(path: Path) -> bool:
-    """只有這個工具寫出、之後沒被 Excel 另存過的檔案才可以覆寫：Excel 存檔會把 Application 改掉。"""
+def made_by_giga(path: Path, apps: tuple[str, ...] = (APPLICATION,)) -> bool:
+    """只有 giga 寫出、之後沒被 Excel 另存過的檔案才可以覆寫：Excel 存檔會把 Application 改掉。"""
     try:
         with zipfile.ZipFile(path) as zf:
-            return f"<Application>{APPLICATION}</Application>" in zf.read("docProps/app.xml").decode("utf-8")
+            app_xml = zf.read("docProps/app.xml").decode("utf-8")
     except (OSError, KeyError, zipfile.BadZipFile, UnicodeDecodeError):
         return False
+    return any(f"<Application>{app}</Application>" in app_xml for app in apps)
 
 
 def _write_spreadsheet(args: dict, ctx: ToolContext) -> str:

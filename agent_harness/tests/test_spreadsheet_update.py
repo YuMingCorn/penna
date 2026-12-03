@@ -1,0 +1,155 @@
+"""UpdateSpreadsheet：把改動寫進既有活頁簿的複本；沒改到的部分逐位元組相同，來源檔不動。
+
+report.xlsx 是用 Excel 產生的：合併儲存格標題、表格（標題列在第 2 列）、共用公式、條件格式、圖表與 calcChain。
+"""
+
+from __future__ import annotations
+
+import shutil
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from agent_harness.permission.engine import PermissionEngine
+from agent_harness.tools import ToolContext, default_tools
+from agent_harness.tools.bash import JobManager
+from agent_harness.tools.files import _read
+from agent_harness.tools.spreadsheet import _write_spreadsheet, build_xlsx
+from agent_harness.tools.spreadsheet_update import UPDATE_APPLICATION, _recalculate_on_open, _update_spreadsheet
+
+REPORT = Path(__file__).parent / "fixtures" / "documents" / "report.xlsx"
+SHEET = "xl/worksheets/sheet1.xml"
+
+
+def _ctx(root: Path) -> ToolContext:
+    return ToolContext(root, "lead", JobManager())
+
+
+@pytest.fixture
+def work(tmp_path):
+    shutil.copy(REPORT, tmp_path / "report.xlsx")
+    return tmp_path
+
+
+def update(root: Path, **args) -> str:
+    return _update_spreadsheet({"source": "report.xlsx", "file_path": "out.xlsx", **args}, _ctx(root))
+
+
+def parts(path: Path) -> dict[str, bytes]:
+    with zipfile.ZipFile(path) as zf:
+        return {n: zf.read(n) for n in zf.namelist()}
+
+
+def test_append_total_row_keeps_everything_else(work):
+    before = (work / "report.xlsx").read_bytes()
+    out = update(work, append=[{"sheet": "Sales", "rows": [["Total", None, "=SUM(C3:C8)", "=SUM(D3:D8)"]]}])
+    assert out.startswith("Wrote out.xlsx") and "appended row(s) 9-9" in out
+    assert (work / "report.xlsx").read_bytes() == before
+    old, new = parts(work / "report.xlsx"), parts(work / "out.xlsx")
+    changed = {"xl/workbook.xml", "xl/_rels/workbook.xml.rels", "[Content_Types].xml", "docProps/app.xml", SHEET}
+    assert set(old) - set(new) == {"xl/calcChain.xml"} and set(new) <= set(old)
+    assert all(new[n] == old[n] for n in new if n not in changed)
+    sheet = new[SHEET].decode()
+    assert '<c r="C9" s="3"><f>SUM(C3:C8)</f></c>' in sheet        # 沿用 C8 的 #,##0.00
+    assert '<c r="A9" s="2" t="inlineStr"><is><t xml:space="preserve">Total</t></is></c>' in sheet
+    assert '<dimension ref="A1:D9"/>' in sheet
+    assert old[SHEET].decode().split("<sheetData>")[1].split("</sheetData>")[0] in sheet   # 舊列原文不變
+    assert 'fullCalcOnLoad="1"' in new["xl/workbook.xml"].decode()
+    assert b"calcChain" not in new["xl/_rels/workbook.xml.rels"] + new["[Content_Types].xml"]
+    text = _read({"file_path": "out.xlsx"}, _ctx(work))
+    assert "9\tTotal\t\t[=SUM(C3:C8)]\t[=SUM(D3:D8)]" in text
+
+
+def test_set_cells_on_two_sheets_and_dates_get_a_date_format(work):
+    out = update(work, cells=[{"sheet": "notes", "cell": "b1", "value": "2024-05-01"},
+                              {"sheet": "Sales", "cell": "C3", "value": 999.5}])
+    assert '"Notes": set 1 cell(s)' in out and '"Sales": set 1 cell(s)' in out
+    text = _read({"file_path": "out.xlsx"}, _ctx(work))
+    assert "1\tkept\t2024-05-01" in text and "3\t2024-01-02\tC3\t999.5" in text
+    styles = parts(work / "out.xlsx")["xl/styles.xml"].decode()
+    assert '<xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>' in styles
+
+
+@pytest.mark.parametrize("cell, message", [
+    ("B1", "merged cells A1:D1"),
+    ("B2", "header or totals cell of table SalesTable"),
+    ("D5", "shared or array formula"),
+    ("ZZZZ1", "not a cell reference"),
+])
+def test_cells_that_excel_would_repair_are_refused(work, cell, message):
+    out = update(work, cells=[{"sheet": "Sales", "cell": cell, "value": 1}])
+    assert out.startswith("Error:") and message in out
+    assert not (work / "out.xlsx").exists()
+
+
+@pytest.mark.parametrize("args, message", [
+    ({"cells": [{"sheet": "Nope", "cell": "A1", "value": 1}]}, "sheets are: Sales, Notes"),
+    ({}, "nothing to change"),
+    ({"cells": [{"sheet": "Sales", "cell": "A20", "value": 1}, {"sheet": "Sales", "cell": "a20", "value": 2}]},
+     "given twice"),
+    ({"append": [{"sheet": "Sales", "rows": ["x"]}]}, "must be a list"),
+    ({"cells": [{"sheet": "Sales", "cell": "A20", "value": "=SUM(A1;A2)"}]}, "commas"),
+    ({"source": "missing.xlsx", "cells": [{"sheet": "Sales", "cell": "A20", "value": 1}]}, "does not exist"),
+    ({"file_path": "out.csv", "cells": [{"sheet": "Sales", "cell": "A20", "value": 1}]}, "must end with .xlsx"),
+])
+def test_bad_requests_are_errors(work, args, message):
+    out = update(work, **args)
+    assert out.startswith("Error:") and message in out
+
+
+def test_never_replaces_a_workbook_giga_did_not_make(work):
+    shutil.copy(REPORT, work / "out.xlsx")
+    out = update(work, cells=[{"sheet": "Sales", "cell": "A20", "value": 1}], overwrite=True)
+    assert "not a copy giga made" in out and (work / "out.xlsx").read_bytes() == REPORT.read_bytes()
+
+
+def test_own_copy_can_be_updated_again_but_not_flattened(work):
+    update(work, cells=[{"sheet": "Sales", "cell": "A20", "value": 1}])
+    assert "already exists" in update(work, cells=[{"sheet": "Sales", "cell": "A21", "value": 2}])
+    again = _update_spreadsheet({"source": "out.xlsx", "file_path": "out.xlsx", "overwrite": True,
+                                 "cells": [{"sheet": "Sales", "cell": "A21", "value": 2}]}, _ctx(work))
+    assert again.startswith("Wrote")
+    text = _read({"file_path": "out.xlsx"}, _ctx(work))
+    assert "20\t1" in text and "21\t2" in text and UPDATE_APPLICATION.encode() in parts(work / "out.xlsx")[
+        "docProps/app.xml"]
+    flat = _write_spreadsheet({"file_path": "out.xlsx", "overwrite": True, "sheets": [{"name": "A", "rows": [[1]]}]},
+                              _ctx(work))
+    assert "was not made by WriteSpreadsheet" in flat
+
+
+def test_updates_a_workbook_made_by_write_spreadsheet(tmp_path):
+    build_xlsx(tmp_path / "a.xlsx", [{"name": "S", "rows": [["x", 1], ["y", 2]]}])
+    out = _update_spreadsheet({"source": "a.xlsx", "file_path": "b.xlsx",
+                               "append": [{"sheet": "S", "rows": [["sum", "=SUM(B2:B3)"]]}]}, _ctx(tmp_path))
+    assert "appended row(s) 3-3" in out
+    assert "3\tsum\t[=SUM(B2:B3)]" in _read({"file_path": "b.xlsx"}, _ctx(tmp_path))
+
+
+def test_numbers_under_a_date_column_do_not_become_dates(work):
+    update(work, cells=[{"sheet": "Sales", "cell": "A20", "value": 7},
+                        {"sheet": "Sales", "cell": "A21", "value": "2024-02-01"}])
+    text = _read({"file_path": "out.xlsx"}, _ctx(work))
+    assert "20\t7\n" in text and "21\t2024-02-01" in text
+    assert '<c r="A21" s="2">' in parts(work / "out.xlsx")[SHEET].decode()   # 日期沿用上方的日期格式
+
+
+def test_calc_pr_is_added_in_schema_order_when_missing():
+    book = ('<workbook xmlns="x"><sheets><sheet name="A" sheetId="1"/></sheets><definedNames/>'
+            '<extLst/></workbook>').encode()
+    parts_ = {"xl/workbook.xml": book}
+    _recalculate_on_open(parts_, ["xl/workbook.xml"], set())
+    assert parts_["xl/workbook.xml"].decode().endswith('<definedNames/><calcPr fullCalcOnLoad="1"/><extLst/></workbook>')
+
+
+def test_source_is_checked_like_a_read(tmp_path):
+    tool = default_tools().get("UpdateSpreadsheet")
+    args = {"source": "secret/pay.xlsx", "file_path": "out.xlsx", "cells": []}
+    eng = PermissionEngine.from_strings(tmp_path, "acceptEdits", deny=["Read(secret/**)"])
+    d = eng.check(tool, args)
+    assert d.verdict == "deny" and "來源檔" in d.reason
+    eng = PermissionEngine.from_strings(tmp_path, "acceptEdits")
+    assert eng.check(tool, args).verdict == "allow"
+    outside = dict(args, source=str(tmp_path.parent / "elsewhere.xlsx"))
+    assert eng.check(tool, outside).verdict == "ask"
+    assert PermissionEngine.from_strings(tmp_path, "default").check(tool, args).verdict == "ask"

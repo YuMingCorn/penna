@@ -83,6 +83,7 @@ class Tool:
     read_only: bool = False
     auto_allow: bool = False
     path_arg: str | None = None
+    read_path_arg: str | None = None   # 另一個會被讀取的路徑（例如來源活頁簿）：權限照 Read 判定
     read_only_fn: Callable[[dict], bool] | None = None
     target_host: Callable[[dict], str] | None = None
     defer: bool = False

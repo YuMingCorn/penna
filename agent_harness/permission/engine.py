@@ -80,6 +80,10 @@ def normalize_mode(mode: str) -> str:
     return mode
 
 
+
+# 只用來比對 Read 規則的替身（不會被執行）
+READ_PROBE = Tool("Read", "", {}, run=None, kind="read", read_only=True, path_arg="file_path")
+
 @dataclass(frozen=True)
 class Rule:
     tool: str
@@ -257,11 +261,20 @@ class PermissionEngine:
             return is_read_only_bash(str(args.get("command", "")))
         return tool.is_read_only(args)
 
+    def _read_source(self, tool: Tool, args: dict) -> dict | None:
+        """工具另外會讀的檔案，改寫成 Read 的參數，讓 Read 的 deny／ask 規則也管得到它。"""
+        if not tool.read_path_arg or not args.get(tool.read_path_arg):
+            return None
+        return {"file_path": str(args[tool.read_path_arg])}
+
     def _rule_check(self, tool: Tool, args: dict) -> Decision | None:
         """規則層與模式層：回傳最終判定，或 None 表示要看各類工具預設。
         deny 規則、硬拒絕清單、工具自帶放行、plan 模式永遠優先於後續的模式。"""
         if r := self._any(self.deny, tool, args):
             return Decision("deny", f"命中 deny 規則 {r}", "rule")
+        source = self._read_source(tool, args)
+        if source is not None and (r := self._any(self.deny, READ_PROBE, source)):
+            return Decision("deny", f"來源檔命中 deny 規則 {r}", "rule")
         if tool.kind == "bash":
             cmd = str(args.get("command", ""))
             for pat in DENY_PATTERNS:
@@ -274,6 +287,8 @@ class PermissionEngine:
             return Decision("deny", "plan 模式只允許唯讀操作；請先提出計畫，等使用者切換模式", "mode")
         if r := self._any(self.ask, tool, args):
             return Decision("ask", f"命中 ask 規則 {r}", "rule")
+        if source is not None and (r := self._any(self.ask, READ_PROBE, source)):
+            return Decision("ask", f"來源檔命中 ask 規則 {r}", "rule")
         if r := self._all_allowed(self.allow + self._session_rules(), tool, args):
             return Decision("allow", f"命中 allow 規則 {r}", "rule")
         if self.effective_mode == "bypassPermissions":
@@ -348,6 +363,9 @@ class PermissionEngine:
         if tool.kind == "edit":
             if not self._inside(tool, args):
                 return Decision("ask", "修改工作區之外的檔案", "default")
+            source = self._read_source(tool, args)
+            if source is not None and not self._inside(READ_PROBE, source):
+                return Decision("ask", "讀取工作區之外的路徑", "default")
             if self.effective_mode == "acceptEdits":
                 return Decision("allow", "acceptEdits 模式", "mode")
             return Decision("ask", "修改檔案", "default")
