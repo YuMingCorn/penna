@@ -162,7 +162,7 @@ IT 可以放一個使用者改不到的設定檔。它最後讀取，優先序�
 | `permissions.deny` | 和其他 deny 規則合併；deny 一律優先於 allow 規則與 hook |
 | `disableBypassPermissionsMode`、`disabledModes` | 停用這些權限模式（`default` 與 `plan` 不能停用）。不管模式從哪裡被設定，都當成 `default` 處理 |
 | `allowManagedPermissionRulesOnly` | 只採用這個檔案的 allow / ask 規則；`/allow` 與「一律允許」不生效 |
-| `allowManagedHooksOnly` | 只採用這個檔案的 hooks |
+| `allowManagedHooksOnly` | 只採用這個檔案的 hooks 與 `postEditChecks`（放在最上層或 `permissions` 裡都可以） |
 | `auditLog` | 稽核紀錄路徑，可用 `{user}`、`{host}`。`required: true` 時寫不進去就不啟動 |
 
 檔案格式壞掉時從嚴處理：停用 `bypassPermissions`、`dontAsk`、`auto`。
@@ -175,7 +175,7 @@ IT 可以放一個使用者改不到的設定檔。它最後讀取，優先序�
 
 不記檔案內容、修改內容與工具輸出。目標只留 `file_path`、`command`、`url` 等欄位，最多 500 字；指令與網址裡的密碼、token、API key 會換成 `***`。
 
-限制：紀錄檔用使用者自己的帳號寫入，要防竄改，請把位置設成只能新增（例如網路磁碟的 append-only 權限）。`required` 只在啟動時檢查。程序被強制結束時，執行中的那個呼叫不會留下紀錄。
+限制：紀錄檔用使用者自己的帳號寫入，要防竄改，請把位置設成只能新增（例如網路磁碟的 append-only 權限）。`required` 時，紀錄中途寫不進去之後的工具呼叫一律拒絕。程序被強制結束時，執行中的那個呼叫不會留下紀錄。
 
 ### 助理類型（profile）
 
