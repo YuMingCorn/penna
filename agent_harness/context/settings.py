@@ -12,6 +12,7 @@ permissions.defaultMode，讓舊的讀取路徑與 /settings ip 等指令維持�
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -23,6 +24,16 @@ SCOPES: tuple[str, ...] = ("user", "project", "local")
 # 存在 "model" 區塊的設定鍵，以及 load_settings 認得的各種別名（reset 時一併清掉）
 _MODEL_BLOCK_KEYS = {"model": ("name", "model"), "base_url": ("base_url", "baseUrl", "url", "ip", "host", "port"),
                      "api_key": ("api_key", "apiKey"), "context_tokens": ("context_tokens", "contextTokens")}
+
+
+def managed_settings_path() -> Path:
+    """管理員放的強制設定檔：優先序最高，使用者的設定、命令列旗標與 /config 都蓋不過它。
+    位置寫死，不讀環境變數（包括 %ProgramData%），否則使用者指向空檔案就能繞過。"""
+    if sys.platform == "win32":
+        return Path(r"C:\ProgramData\giga\managed-settings.json")
+    if sys.platform == "darwin":
+        return Path("/Library/Application Support/giga/managed-settings.json")
+    return Path("/etc/giga/managed-settings.json")
 
 
 def settings_files(workdir: Path, home: Path | None = None) -> list[Path]:
@@ -67,6 +78,14 @@ class Settings:
     errors: list[str] = field(default_factory=list)
     config: dict[str, Any] = field(default_factory=dict)
     config_scopes: dict[str, str] = field(default_factory=dict)
+    managed_path: Path | None = None
+    disabled_modes: set[str] = field(default_factory=set)
+    managed_nodes: bool = False
+
+    @property
+    def managed_keys(self) -> set[str]:
+        """被管理員設定檔固定的設定鍵（/config set 不能改）。"""
+        return {k for k, scope in self.config_scopes.items() if scope == "managed"}
 
     def saved_value(self, key: str) -> Any:
         """設定鍵在設定檔裡的有效值（高優先範圍勝出）；沒存過回傳 None。"""
@@ -99,6 +118,20 @@ def _read_config_block(s: Settings, block: Any, path: Path, scope: str) -> None:
         s.config_scopes[key] = scope
 
 
+def _read_disabled_modes(s: Settings, perms: dict, path: Path) -> None:
+    raw = perms.get("disabledModes") or []
+    if not isinstance(raw, list):
+        s.errors.append(f"{path}: disabledModes 必須是模式清單")
+        raw = []
+    names = [str(m) for m in raw] + (["bypassPermissions"] if perms.get("disableBypassPermissionsMode") else [])
+    for name in names:
+        mode = {"bypass": "bypassPermissions"}.get(name, name)
+        if mode in ("default", "plan"):
+            s.errors.append(f"{path}: 不能停用 {mode} 模式")
+        else:
+            s.disabled_modes.add(mode)
+
+
 def _endpoint_from_dict(d: dict) -> str:
     """從設定物件取出端點位址：支援 base_url / baseUrl / url / ip / host (+ port)。"""
     from ..context.config import normalize_base_url
@@ -113,9 +146,11 @@ def _endpoint_from_dict(d: dict) -> str:
     return normalize_base_url(raw)
 
 
-def load_settings(workdir: Path, home: Path | None = None) -> Settings:
+def load_settings(workdir: Path, home: Path | None = None, managed: Path | None = None) -> Settings:
     s = Settings()
-    for scope, path in zip(SCOPES, settings_files(Path(workdir), home)):
+    managed = managed or managed_settings_path()
+    layers = [*zip(SCOPES, settings_files(Path(workdir), home)), ("managed", managed)]
+    for scope, path in layers:
         if not path.is_file():
             continue
         try:
@@ -125,6 +160,9 @@ def load_settings(workdir: Path, home: Path | None = None) -> Settings:
             continue
         s.sources.append(path)
         perms = data.get("permissions") or {}
+        if scope == "managed":
+            s.managed_path = path
+            _read_disabled_modes(s, perms, path)
         for key in ("allow", "ask", "deny"):
             getattr(s, key).extend(str(r) for r in perms.get(key) or [])
         if perms.get("defaultMode"):
@@ -167,6 +205,9 @@ def load_settings(workdir: Path, home: Path | None = None) -> Settings:
         models_block = data.get("models") if isinstance(data.get("models"), dict) else {}
         raw_nodes = models_block.get("nodes")
         if isinstance(raw_nodes, dict):
+            if scope == "managed":
+                s.nodes.clear()
+                s.managed_nodes = True
             for nname, ncfg in raw_nodes.items():
                 if isinstance(ncfg, dict):
                     s.nodes[str(nname).strip()] = dict(ncfg)
@@ -188,6 +229,10 @@ def load_settings(workdir: Path, home: Path | None = None) -> Settings:
             for sname, scfg in raw_mcp.items():
                 if isinstance(scfg, dict):
                     s.mcp_servers[str(sname).strip()] = dict(scfg)
+    if "base_url" in s.managed_keys and s.nodes and not s.managed_nodes:
+        s.errors.append(f"管理員設定檔固定了模型端點，略過使用者設定的模型節點：{', '.join(s.nodes)}")
+        s.nodes.clear()
+        s.routing.clear()
     mcp_file = Path(workdir) / ".agent" / "mcp.json"
     if mcp_file.is_file():
         try:

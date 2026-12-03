@@ -180,6 +180,7 @@ class PermissionEngine:
     classifier_fail_limit: int = 2
     classifier_retry_after: float = 60.0
     pre_plan_mode: str | None = None
+    disabled_modes: frozenset[str] = frozenset()
     _classifier_failures: int = field(default=0, repr=False)
     _classifier_paused_until: float = field(default=0.0, repr=False)
     _clock: "Callable[[], float]" = field(default=time.monotonic, repr=False)
@@ -188,6 +189,11 @@ class PermissionEngine:
     def from_strings(cls, workdir: Path, mode: str = "default", allow=(), ask=(), deny=()) -> "PermissionEngine":
         return cls(Path(workdir).resolve(), normalize_mode(mode),
                    [parse_rule(r) for r in allow], [parse_rule(r) for r in ask], [parse_rule(r) for r in deny])
+
+    @property
+    def effective_mode(self) -> str:
+        """實際用來判定的模式：管理員停用的模式一律當 default，不管 mode 被誰改成什麼。"""
+        return "default" if self.mode in self.disabled_modes else self.mode
 
     def _rule_applies(self, rule: Rule, tool: Tool) -> bool:
         if rule.tool == tool.name:
@@ -259,13 +265,13 @@ class PermissionEngine:
         if tool.auto_allow:
             return Decision("allow", "", "tool")
         plan_ok = self._is_read_only_call(tool, args) or (tool.kind == "browser" and args.get("action") == "navigate")
-        if self.mode == "plan" and not plan_ok:
+        if self.effective_mode == "plan" and not plan_ok:
             return Decision("deny", "plan 模式只允許唯讀操作；請先提出計畫，等使用者切換模式", "mode")
         if r := self._any(self.ask, tool, args):
             return Decision("ask", f"命中 ask 規則 {r}", "rule")
         if r := self._all_allowed(self.allow + self.session_allow, tool, args):
             return Decision("allow", f"命中 allow 規則 {r}", "rule")
-        if self.mode == "bypassPermissions":
+        if self.effective_mode == "bypassPermissions":
             return Decision("allow", "bypassPermissions 模式", "mode")
         return None
 
@@ -275,7 +281,7 @@ class PermissionEngine:
         d = self._rule_check(tool, args)
         if d is not None:
             return d
-        if self.mode == "dontAsk":
+        if self.effective_mode == "dontAsk":
             return self._dont_ask(tool, args)
         return self._default(tool, args)
 
@@ -283,7 +289,7 @@ class PermissionEngine:
         """Agent 迴圈用的判定：auto 模式在這裡呼叫分類器（需要 await）。
         context 是目前的對話（role/content），只給分類器看，規則層不看。"""
         d = self.check(tool, args)
-        if d.verdict == "ask" and self.mode == "auto" and d.source != "rule":
+        if d.verdict == "ask" and self.effective_mode == "auto" and d.source != "rule":
             return await self._classify(tool, args, context or [])
         return d
 
@@ -337,7 +343,7 @@ class PermissionEngine:
         if tool.kind == "edit":
             if not self._inside(tool, args):
                 return Decision("ask", "修改工作區之外的檔案", "default")
-            if self.mode == "acceptEdits":
+            if self.effective_mode == "acceptEdits":
                 return Decision("allow", "acceptEdits 模式", "mode")
             return Decision("ask", "修改檔案", "default")
         if tool.kind == "web":

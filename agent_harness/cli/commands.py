@@ -565,11 +565,15 @@ async def cmd_mode(app: App, args: str) -> Result:
             c.print(mode_table())
             return Result()
     try:
-        app.ctx.permissions.mode = normalize_mode(want)
+        mode = normalize_mode(want)
     except ValueError as e:
         c.print(Text(str(e), style="red"))
         c.print(mode_table())
         return Result()
+    if mode in app.ctx.permissions.disabled_modes:
+        c.print(Text(f"{mode} 模式已被管理員停用", style="red"))
+        return Result(error=True)
+    app.ctx.permissions.mode = mode
     c.print(f"權限模式：{app.ctx.permissions.mode}")
     return Result()
 
@@ -678,6 +682,9 @@ async def cmd_model(app: App, args: str) -> Result:
         info = await probe()
         c.print(f"後端：{info.backend} | 視窗：{info.context_tokens or '未知'} | 模型：{', '.join(info.models) or '(無)'}")
         return Result()
+
+    if _refuse_pinned(app, "base_url", "model"):
+        return Result(error=True)
 
     if sub == "add":
         if len(parts) < 3:
@@ -1275,6 +1282,15 @@ async def _config_get(app: App, rest: str) -> Result:
     return Result()
 
 
+def _refuse_pinned(app: App, *keys: str) -> bool:
+    """這些設定鍵有任何一個被管理員設定檔固定時，印出原因並回傳 True。"""
+    s = load_settings(app.ctx.workdir)
+    pinned = [k for k in keys if k in s.managed_keys]
+    if pinned:
+        app.console.print(Text(f"{'、'.join(pinned)} 由管理員設定檔固定（{s.managed_path}），不能修改", style="red"))
+    return bool(pinned)
+
+
 async def _config_set(app: App, rest: str) -> Result:
     c = app.console
     try:
@@ -1292,13 +1308,15 @@ async def _config_set(app: App, rest: str) -> Result:
     raw = re.sub(r"(?:^|\s)--scope(?:=|\s+)\S*", " ", rest).strip().split(None, 1)[1]
     if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
         raw = raw[1:-1]
+    workdir = app.ctx.workdir
+    if _refuse_pinned(app, key):
+        return Result(error=True)
     spec = CONFIG_SPECS[key]
     try:
         value = spec.coerce(raw)
     except ValueError as e:
         c.print(Text(str(e), style="red"))
         return Result(error=True)
-    workdir = app.ctx.workdir
     path = settings_path_for_scope(scope, workdir)
     if not save_setting(key, value, scope, workdir):
         note = apply_config(app, key, value)
@@ -1326,6 +1344,8 @@ async def _config_reset(app: App, rest: str) -> Result:
         c.print(Text(str(e), style="red"))
         return Result(error=True)
     key = _config_key(app, words, "用法：/config reset <鍵> [--scope user|project|local]")
+    if key is not None and _refuse_pinned(app, key):
+        return Result(error=True)
     if key is None:
         return Result(error=True)
     workdir, spec = app.ctx.workdir, CONFIG_SPECS[key]
@@ -1392,6 +1412,8 @@ async def cmd_settings(app: App, args: str) -> Result:
     key = _LEGACY_KEYS.get(sub_l)
     if key is None:
         app.console.print(Text(f"未知設定項目 {sub}；支援 ip、api-key、model，或 /config set <鍵> <值>", style="red"))
+        return Result(error=True)
+    if _refuse_pinned(app, key):
         return Result(error=True)
     value = CONFIG_SPECS[key].coerce(val)
     apply_config(app, key, value)

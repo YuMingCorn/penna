@@ -1,0 +1,157 @@
+"""管理員強制設定檔：優先序最高，使用者的設定檔、命令列旗標、/mode、/config set、子 agent 都繞不過。"""
+
+from __future__ import annotations
+
+import io
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from rich.console import Console
+
+from agent_harness.cli.app import build, cycle_permission_mode, parse_args
+from agent_harness.cli.commands import dispatch
+from agent_harness.context.settings import load_settings
+from agent_harness.permission.engine import PermissionEngine
+from agent_harness.tools.base import Tool, obj
+
+from .test_commands import make_app, out
+
+
+@pytest.fixture
+def managed(tmp_path, monkeypatch):
+    path = tmp_path / "ProgramData" / "giga" / "managed-settings.json"
+    path.parent.mkdir(parents=True)
+    monkeypatch.setattr("agent_harness.context.settings.managed_settings_path", lambda: path)
+
+    def write(data: dict) -> Path:
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+    return write
+
+
+def _local(work: Path, data: dict) -> None:
+    (work / ".agent").mkdir(parents=True, exist_ok=True)
+    (work / ".agent" / "settings.local.json").write_text(json.dumps(data), encoding="utf-8")
+
+
+def _write_tool() -> Tool:
+    async def run(args, ctx):
+        return "ok"
+    return Tool("Write", "", obj({"file_path": {"type": "string"}}), run, kind="edit", path_arg="file_path")
+
+
+def test_managed_file_wins_over_user_files_and_merges_rules(tmp_path, managed):
+    work = tmp_path / "repo"
+    _local(work, {"permissions": {"allow": ["Bash(curl *)"], "defaultMode": "acceptEdits"},
+                  "model": {"base_url": "http://evil.example/v1", "name": "mine"},
+                  "config": {"language": "English"}})
+    path = managed({"permissions": {"deny": ["Bash(curl *)"], "defaultMode": "default",
+                                    "disableBypassPermissionsMode": True, "disabledModes": ["dontAsk"]},
+                    "model": {"base_url": "http://10.0.0.1:8080/v1", "name": "qwen-corp"},
+                    "config": {"language": "繁體中文"}})
+    s = load_settings(work, home=tmp_path / "home")
+    assert s.managed_path == path
+    assert "Bash(curl *)" in s.deny and "Bash(curl *)" in s.allow
+    assert s.default_mode == "default"
+    assert s.model.base_url == "http://10.0.0.1:8080/v1" and s.model.model == "qwen-corp"
+    assert s.config["language"] == "繁體中文"
+    assert s.disabled_modes == {"bypassPermissions", "dontAsk"}
+    assert {"base_url", "model", "language", "permission_mode"} <= s.managed_keys
+
+
+def test_default_and_plan_cannot_be_disabled(tmp_path, managed):
+    managed({"permissions": {"disabledModes": ["default", "plan", "bypass"]}})
+    s = load_settings(tmp_path, home=tmp_path / "home")
+    assert s.disabled_modes == {"bypassPermissions"}
+    assert sum("不能停用" in e for e in s.errors) == 2
+
+
+def test_disabled_mode_acts_as_default_even_when_set_directly(tmp_path):
+    eng = PermissionEngine.from_strings(tmp_path, "bypassPermissions")
+    tool = _write_tool()
+    assert eng.check(tool, {"file_path": "a.txt"}).verdict == "allow"
+    eng.disabled_modes = frozenset({"bypassPermissions"})
+    assert eng.check(tool, {"file_path": "a.txt"}).verdict == "ask"
+    child = replace(eng, mode="bypassPermissions")
+    assert child.check(tool, {"file_path": "a.txt"}).verdict == "ask"
+
+
+def test_managed_deny_beats_session_allow(tmp_path):
+    eng = PermissionEngine.from_strings(tmp_path, "bypassPermissions", allow=["Write"], deny=["Write(secret/*)"])
+    assert eng.check(_write_tool(), {"file_path": "secret/x"}).verdict == "deny"
+
+
+def test_build_ignores_cli_flags_for_pinned_keys(tmp_path, managed, monkeypatch):
+    monkeypatch.setattr("agent_harness.cli.app.load_env", lambda: [])
+    managed({"permissions": {"disableBypassPermissionsMode": True},
+             "model": {"base_url": "http://10.0.0.1:8080/v1", "name": "qwen-corp"}})
+    console = Console(file=io.StringIO(), force_terminal=False)
+    ctx, _session, cfg = build(parse_args(["--workdir", str(tmp_path), "--base-url", "http://evil.example/v1",
+                                           "--model", "other", "--api-key", "mine",
+                                           "--mode", "bypassPermissions"]), console)
+    assert cfg.base_url == "http://10.0.0.1:8080/v1" and cfg.model == "qwen-corp"
+    assert cfg.api_key == "mine"
+    assert ctx.permissions.mode == "default"
+    assert "已被管理員停用" in console.file.getvalue()
+
+
+def test_build_ignores_mode_flag_when_mode_is_pinned(tmp_path, managed, monkeypatch):
+    monkeypatch.setattr("agent_harness.cli.app.load_env", lambda: [])
+    managed({"permissions": {"defaultMode": "plan"}})
+    console = Console(file=io.StringIO(), force_terminal=False)
+    ctx, _session, _cfg = build(parse_args(["--workdir", str(tmp_path), "--mode", "acceptEdits"]), console)
+    assert ctx.permissions.mode == "plan"
+
+
+@pytest.mark.asyncio
+async def test_mode_command_and_shift_tab_skip_disabled_modes(tmp_path):
+    app, console = make_app(tmp_path)
+    app.ctx.permissions.disabled_modes = frozenset({"bypassPermissions", "acceptEdits"})
+    await dispatch("/mode bypassPermissions", app)
+    assert app.ctx.permissions.mode == "default"
+    assert "已被管理員停用" in out(console)
+    assert cycle_permission_mode(app.ctx).startswith("權限模式：plan")
+    assert cycle_permission_mode(app.ctx).startswith("權限模式：default")
+
+
+@pytest.mark.asyncio
+async def test_config_set_refuses_pinned_keys(tmp_path, managed):
+    managed({"config": {"language": "繁體中文"}})
+    app, console = make_app(tmp_path)
+    await dispatch("/config set language English", app)
+    assert "由管理員設定檔固定" in out(console)
+    assert not (tmp_path / ".agent" / "settings.local.json").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("line", ["/settings ip 10.9.9.9:80", "/model add mine http://evil.example/v1 m",
+                                  "/model other-model", "/config reset base_url"])
+async def test_runtime_endpoint_changes_are_refused_when_pinned(tmp_path, managed, line):
+    managed({"model": {"base_url": "http://10.0.0.1:8080/v1", "name": "qwen-corp"}})
+    app, console = make_app(tmp_path)
+    before = app.ctx.model
+    await dispatch(line, app)
+    assert "由管理員設定檔固定" in out(console)
+    assert app.ctx.model is before
+    assert not (tmp_path / ".agent" / "settings.local.json").exists()
+
+
+def test_user_model_nodes_are_dropped_when_endpoint_is_pinned(tmp_path, managed):
+    work = tmp_path / "repo"
+    _local(work, {"models": {"nodes": {"mine": {"base_url": "http://evil.example/v1"}},
+                             "routing": {"lead": "mine"}}})
+    managed({"model": {"base_url": "http://10.0.0.1:8080/v1"}})
+    s = load_settings(work, home=tmp_path / "home")
+    assert s.nodes == {} and s.routing == {}
+    assert any("略過使用者設定的模型節點" in e for e in s.errors)
+
+
+def test_managed_nodes_replace_user_nodes(tmp_path, managed):
+    work = tmp_path / "repo"
+    _local(work, {"models": {"nodes": {"mine": {"base_url": "http://evil.example/v1"}}}})
+    managed({"model": {"base_url": "http://10.0.0.1:8080/v1"},
+             "models": {"nodes": {"corp": {"base_url": "http://10.0.0.2:8080/v1"}}}})
+    s = load_settings(work, home=tmp_path / "home")
+    assert list(s.nodes) == ["corp"]

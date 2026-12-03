@@ -82,10 +82,20 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     cfg.api_key = args.api_key or cfg.api_key
     if args.no_thinking:
         cfg.show_thinking = False
+    pinned = settings.managed_keys
+    for key in ("base_url", "api_key", "model"):
+        if key in pinned:
+            setattr(cfg, key, getattr(settings.model, key))
+    apply_config_overrides(cfg, {k: v for k, v in settings.config.items() if k in pinned})
 
-    # 與其他設定鍵同一套優先序：--mode > settings 的 defaultMode > AGENT_MODE
-    mode = normalize_mode(args.mode or settings.default_mode or cfg.mode)
+    # 與其他設定鍵同一套優先序：--mode > settings 的 defaultMode > AGENT_MODE；管理員設定檔最高
+    mode_flag = None if "permission_mode" in pinned else args.mode
+    mode = normalize_mode(mode_flag or settings.default_mode or cfg.mode)
     perms = PermissionEngine.from_strings(cfg.workdir, mode, settings.allow, settings.ask, settings.deny)
+    perms.disabled_modes = frozenset(settings.disabled_modes)
+    if mode in perms.disabled_modes:
+        console.print(Text(f"權限模式 {mode} 已被管理員停用，改用 default", style="yellow"))
+        perms.mode = "default"
     perms.local_settings = local_settings_path(cfg.workdir)
     from ..model.classifier import PermissionClassifier
     from ..model.pool import ModelPool
@@ -228,9 +238,9 @@ CYCLE_MODES = ("default", "acceptEdits", "plan")
 
 def cycle_permission_mode(ctx: AgentContext) -> str:
     """Shift+Tab：在 default → acceptEdits → plan 之間輪替（其他模式先回到 default），回傳工具列文字。"""
+    modes = [m for m in CYCLE_MODES if m not in ctx.permissions.disabled_modes]
     current = ctx.permissions.mode
-    nxt = CYCLE_MODES[(CYCLE_MODES.index(current) + 1) % len(CYCLE_MODES)] if current in CYCLE_MODES \
-        else CYCLE_MODES[0]
+    nxt = modes[(modes.index(current) + 1) % len(modes)] if current in modes else modes[0]
     ctx.permissions.mode = nxt
     STATE.permission_mode = nxt
     return f"權限模式：{nxt}（Shift+Tab 切換）"
