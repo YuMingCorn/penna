@@ -38,7 +38,7 @@ from ..context.state import STATE, reset_state
 from ..runtime.loop import AgentContext, PermissionResult, query, session_end, session_start
 from ..model.client import OpenAIModel
 from ..permission.engine import MODES, MODE_ALIASES, PermissionEngine, normalize_mode
-from ..cli.render import STOP_LABELS, JsonOutput, Renderer, fmt_args, status_line, task_status_bits
+from ..cli.render import STOP_LABELS, JsonOutput, Renderer, fmt_args, safe, status_line, task_status_bits
 from ..context.session import Session
 from ..context.settings import load_settings, local_settings_path
 from ..tools.shell import current_shell
@@ -259,12 +259,16 @@ async def wait_prompt_or_mail(router: InputRouter, team: Team | None) -> tuple[s
 CYCLE_MODES = ("default", "acceptEdits", "plan")
 
 
-def cycle_permission_mode(ctx: AgentContext) -> str:
-    """Shift+Tab：在 default → acceptEdits → plan 之間輪替（其他模式先回到 default），回傳工具列文字。"""
+def cycle_permission_mode(ctx: AgentContext, session: Session | None = None) -> str:
+    """Shift+Tab：在 default → acceptEdits → plan 之間輪替（其他模式先回到 default），回傳工具列文字。
+    給了 session 就把這次切換記進它的 trace。"""
     modes = [m for m in CYCLE_MODES if m not in ctx.permissions.disabled_modes]
     current = ctx.permissions.mode
     nxt = modes[(modes.index(current) + 1) % len(modes)] if current in modes else modes[0]
     ctx.permissions.mode = nxt
+    if session is not None:
+        session.record(ev.SettingChanged(scope="session", key="permission_mode", old=current, new=nxt,
+                                         source="shift_tab"))
     STATE.permission_mode = nxt
     return f"權限模式：{nxt}（Shift+Tab 切換）"
 
@@ -360,6 +364,16 @@ def make_user_asker(console: Console, renderer: Renderer, router: InputRouter, l
                 return None
         return ans.strip() or None
     return ask_user
+
+
+def warn_trace_failure(session: Session | None, console: Console) -> None:
+    """trace 寫不進去時（磁碟滿、權限不足）告訴使用者，每個失敗只講一次：執行照常，但事後追查會缺紀錄。
+    用 console 印：-p 的 json 格式下 console 是 stderr，stdout 維持每行都能解析。"""
+    trace = getattr(session, "trace", None)
+    failed = trace.take_failure() if trace is not None else ""
+    if failed:
+        console.print(Text(safe(console, f"注意：這次執行的 trace 寫不進去，事後追查會缺紀錄（{trace.root}）：{failed}"),
+                           style="bold yellow"), soft_wrap=True)
 
 
 async def run_once(prompt: str, ctx: AgentContext, session: Session, renderer: Renderer, can_use_tool) -> ev.Done | None:
@@ -472,6 +486,7 @@ async def amain(argv=None) -> int:
         console.print(Text(str(e), style="red"))
         return 2
     if args.subcommand:
+        session.persist = False   # giga config / skills 是一次性指令，不屬於任何一次執行：不建對話存檔，也沒有 trace 可寫
         app = App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=cfg)
         return 1 if (await dispatch(args.subcommand, app)).error else 0
     screen = open_screen(ctx.workdir) if wants_fullscreen(args) else None
@@ -517,6 +532,7 @@ async def amain(argv=None) -> int:
             for e in await session_start(ctx, session, source):
                 out.handle(e)
             done = await run_once(prompt, ctx, session, out, None)
+            warn_trace_failure(session, console)
             return 0 if done and done.stop_reason == "end_turn" else 1
 
         print_welcome(console, version=__version__, model=name, base_url=cfg.base_url,
@@ -543,7 +559,7 @@ async def amain(argv=None) -> int:
             console.print(Text(f"· {router.fallback_notice}", style="dim"))
         router.start()
         router.on_interrupt = interrupter.interrupt
-        router.on_cycle_mode = lambda: cycle_permission_mode(ctx)
+        router.on_cycle_mode = lambda: cycle_permission_mode(ctx, session)
         prompt_lock = asyncio.Lock()   # 確認與提問共用：同一時間只問一個
         can_use_tool = make_permission_prompt(console, renderer, router, prompt_lock)
         ctx.ask_user = make_user_asker(console, renderer, router, prompt_lock)   # 先於 Team：成員在建立時複製它
@@ -628,6 +644,7 @@ async def amain(argv=None) -> int:
                 console.print(Text("· 已中斷", style="dim"))
             else:
                 task.result()
+            warn_trace_failure(session, console)
             if refresh_project(app):
                 console.print(Text("· 專案說明檔或 Skill 有變動，已重新載入", style="dim"))
 
@@ -637,6 +654,7 @@ async def amain(argv=None) -> int:
             app.session = session
             res = await dispatch(text, app)
             session = app.session
+            warn_trace_failure(session, console)   # 斜線指令的事件也寫 trace
             if res.exit:
                 return True
             if res.run_prompt:

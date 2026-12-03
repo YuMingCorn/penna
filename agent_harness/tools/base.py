@@ -32,6 +32,7 @@ class ToolOutput:
     exit_code: int | None = None   # 外部指令的結束碼（Bash 等）；其他工具留 None
     output_path: str = ""          # 執行器填入：完整原始輸出在 trace 的檔案（相對工作目錄）
     duration_s: float = 0.0        # 執行器填入：工具執行秒數
+    raw: str | None = None         # 工具自己先截短 content 時（WebFetch、Browser），截短前的完整原文；執行器寫進 trace 後清掉
 
 
 @dataclass

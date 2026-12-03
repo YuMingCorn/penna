@@ -59,8 +59,8 @@ async def _web_fetch(args: dict, ctx: ToolContext) -> ToolOutput:
         return ToolOutput(f"Error: {e}", True)
     ctype = r.headers.get("content-type", "")
     body = html_to_text(r.text) if "html" in ctype else r.text
-    head = f"[{r.status_code} {url}]\n"
-    return ToolOutput(truncate(head + body, int(args.get("max_chars") or 30_000)), r.status_code >= 400)
+    full = f"[{r.status_code} {url}]\n" + body
+    return ToolOutput(truncate(full, int(args.get("max_chars") or 30_000)), r.status_code >= 400, raw=full)
 
 
 def web_tools() -> list[Tool]:

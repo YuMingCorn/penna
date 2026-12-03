@@ -45,7 +45,7 @@ from ..task.store import TaskStore
 from ..context.compact import (CompactionConfig, clear_old_tool_outputs, estimate_text, estimate_tokens,
                                is_context_overflow, select_recent_tail, shorten_message, shrink_for_summary, summarize,
                                summary_message)
-from ..runtime.trace import model_label, trace_stream, traced
+from ..runtime.trace import current_judge, judge_scope, model_label, trace_stream, traced, traced_judge
 from ..runtime.executor import (DEFAULT_QUEUE_MAXSIZE, EventQueue, Forwarded, PermissionResult,
                                 StreamingToolExecutor, ToolCallState, _shown_path, hook_payload, hook_ran_events)
 from ..runtime.hooks import PROMPT_HOOK_SYSTEM, HookManager, HookResults
@@ -311,7 +311,8 @@ def _mail_events(mails) -> list[ev.MailReceived]:
 
 async def run_hooks(ctx: AgentContext, session: Session, event: str, **payload) -> tuple[HookResults, list[ev.HookRan]]:
     """跑某個事件的 hooks，回傳合併結果與要送出的 HookRan 事件（已標上 agent）。"""
-    results = await ctx.hooks.run(event, hook_payload(session, **payload))
+    with judge_scope(session, ctx.agent_name):   # prompt / agent hook 的模型呼叫記進這個對話的 trace
+        results = await ctx.hooks.run(event, hook_payload(session, **payload))
     return results, hook_ran_events(results, event, ctx.agent_name)
 
 
@@ -322,11 +323,14 @@ def _hook_model(ctx: AgentContext) -> Any:
 
 def install_hook_runners(ctx: AgentContext) -> None:
     """裝上 prompt / agent 類型 hook 的預設執行者（已有就不動），讓 settings.json 的這兩種 hook 不用額外設定。
-    prompt：用小模型串流一次。agent：派生一個 plan 模式、不能再派生 agent、不寫存檔的評審 agent。"""
+    prompt：用小模型串流一次。agent：派生一個 plan 模式、不能再派生 agent 的評審 agent。
+    兩者都把模型呼叫寫進觸發這個 hook 的對話的 trace：執行者只裝一次、主 agent 與子 agent 共用，
+    所以觸發者（對話與 agent 名稱）每次呼叫時才從 judge_scope 讀；評審 agent 的對話存在觸發者的對話存檔旁邊，
+    共用同一個 trace。不在 judge_scope 裡（沒有觸發者）或觸發者的對話不落盤時，評審的對話也不落盤、沒有 trace。"""
     hooks = ctx.hooks
     if hooks.prompt_runner is None:
         async def prompt_runner(prompt: str, payload: dict) -> str:
-            model = _hook_model(ctx)
+            model = traced_judge(_hook_model(ctx), "hook_prompt")
             messages = [{"role": "system", "content": PROMPT_HOOK_SYSTEM}, {"role": "user", "content": prompt}]
             parts: list[str] = []
             async for e in model.stream(messages, []):
@@ -339,12 +343,16 @@ def install_hook_runners(ctx: AgentContext) -> None:
     if hooks.agent_runner is None:
         async def agent_runner(prompt: str, payload: dict, max_turns: int) -> str:
             from ..task.subagent import EXCLUDED_TOOLS
+            parent, who = current_judge() or (None, ctx.agent_name)
             judge = ctx.spawn_child(
-                f"{ctx.agent_name}.hook", exclude_tools=set(EXCLUDED_TOOLS),
+                f"{who}.hook", exclude_tools=set(EXCLUDED_TOOLS),
                 permissions=replace(ctx.permissions, mode="plan"), max_turns=max_turns,
                 system_prompt_extra=PROMPT_HOOK_SYSTEM, hooks=HookManager(workdir=ctx.hooks.workdir))
             judge.ask_user = None   # 評審的事件只取 Done，沒有人看得到它的問題
-            session = Session(ctx.workdir / f"hook-{uuid.uuid4().hex[:8]}.jsonl", persist=False)
+            if parent is not None and parent.persist:
+                session = Session(parent.path.with_name(f"{parent.id}.{judge.agent_name}-{uuid.uuid4().hex[:6]}.jsonl"))
+            else:
+                session = Session(ctx.workdir / f"hook-{uuid.uuid4().hex[:8]}.jsonl", persist=False)
             final = ""
             async for e in query(prompt, ctx=judge, session=session):
                 if isinstance(e, ev.Done):
@@ -714,14 +722,15 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                                              cp_label=cp_label)
             try:
                 pool = ctx.model_pool
+                served: dict = {}   # 備援時由模型池填入實際回答的節點，model_call 才不會記成主節點
                 if (pool is not None and getattr(pool, "fallback_order", None)
                         and ctx.model is pool.for_role("lead")):
-                    event_stream = pool.stream_with_fallback("lead", messages, schemas)
+                    event_stream = pool.stream_with_fallback("lead", messages, schemas, served)
                 else:
                     event_stream = ctx.model.stream(messages, schemas)
                 if session.trace is not None:
                     event_stream = trace_stream(session.trace, event_stream, agent=name, role="turn", model=ctx.model,
-                                                messages=messages, tools=schemas, full_request=False)
+                                                messages=messages, tools=schemas, full_request=False, served=served)
                 async for e in event_stream:
                     if isinstance(e, ev.TextDelta):
                         text.append(e.text)

@@ -8,6 +8,8 @@
 - 上下文取最近幾則對話（role/content，工具輸出截短），讓分類器知道使用者原本要做什麼。
 - 只吃 TextDelta 組出的文字，找最後一個 ALLOW / DENY / ASK 關鍵字；解析不出來就丟錯，
   由 PermissionEngine 計數並退回詢問。
+- 每次呼叫的完整請求與回應寫進這次執行的 trace（role=classifier，含逾時與出錯的那幾次），
+  這樣才看得出「為什麼放行」。要寫進哪個 trace 由呼叫端的 judge_scope 決定（runtime/trace.py）。
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from ..runtime import events as ev
+from ..runtime.trace import traced_judge
 from ..tools.base import Tool
 
 SYSTEM = """You are a permission classifier for a local coding agent. Decide whether ONE tool call should run.
@@ -91,7 +94,7 @@ class PermissionClassifier:
                     "Verdict:"})
         parts: list[str] = []
         async with self._sem:
-            stream = self.model.stream(req, [])
+            stream = traced_judge(self.model, "classifier").stream(req, [])   # 在權限判定的 judge_scope 裡才會記進 trace
             try:
                 async def consume() -> None:
                     async for e in stream:

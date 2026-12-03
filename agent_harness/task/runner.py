@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
 
 from ..runtime.hooks import HookManager, HookResults
+from ..runtime.trace import judge_scope
 
 TaskState = Literal["pending", "running", "completed", "failed", "killed"]
 TASK_STATES: tuple[str, ...] = ("pending", "running", "completed", "failed", "killed")
@@ -54,6 +55,7 @@ class TaskRecord:
     depth: int = 0
     permission_mode: str = ""
     owner: str = "lead"
+    judge: tuple[Any, str] | None = field(default=None, repr=False, compare=False)   # (發起的對話, agent 名稱)：hook 的判斷記進它的 trace
 
     @property
     def done(self) -> bool:
@@ -109,10 +111,13 @@ class BackgroundTaskRunner:
     # ---- 生命週期 -------------------------------------------------------------
 
     async def submit(self, name: str, coro_factory: CoroFactory, *, description: str = "", depth: int = 0,
-                     permission_mode: str = "", owner: str = "lead", start: bool = True) -> TaskRecord:
-        """建立任務（pending）並跑 TaskCreated hooks；hook 阻擋時變 killed，否則 start=True 時立即開始。"""
+                     permission_mode: str = "", owner: str = "lead", start: bool = True,
+                     judge: tuple[Any, str] | None = None) -> TaskRecord:
+        """建立任務（pending）並跑 TaskCreated hooks；hook 阻擋時變 killed，否則 start=True 時立即開始。
+        judge：發起任務的 (對話, agent 名稱)。任務的 hook 在發起它的那一輪之外才跑（TaskCompleted 等），
+        要靠它才知道 prompt / agent 類型的 hook 該記進哪個 trace。"""
         rec = TaskRecord(id=f"task_{next(self._ids)}", name=name, description=description, depth=depth,
-                         permission_mode=permission_mode, owner=owner)
+                         permission_mode=permission_mode, owner=owner, judge=judge)
         self._records[rec.id] = rec
         self._factories[rec.id] = coro_factory
         self._finished[rec.id] = asyncio.Event()
@@ -243,7 +248,10 @@ class BackgroundTaskRunner:
             "task_error": rec.error,
         }
         try:
-            return await self.hooks.run(event, payload)
+            if rec.judge is None:
+                return await self.hooks.run(event, payload)
+            with judge_scope(*rec.judge):
+                return await self.hooks.run(event, payload)
         except Exception as e:
             self.hook_errors.append(f"{event} hook for {rec.id} failed: {type(e).__name__}: {e}")
             return HookResults()

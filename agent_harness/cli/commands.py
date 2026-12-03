@@ -20,7 +20,8 @@ from rich.console import Console, Group
 from rich.text import Text
 
 from ..context.compact import estimate_text
-from ..context.config import CONFIG_FIELD, CONFIG_SPECS, SAMPLING_ENV_KEYS, Config, compaction_for, config_value
+from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, SAMPLING_ENV_KEYS, Config, compaction_for, config_value,
+                              mask_url_password)
 from ..context.project import skill_command_message, skill_unmet
 from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
 from ..context.state import STATE, ReactiveStore, UIState
@@ -30,6 +31,7 @@ from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
 from ..runtime import events as ev
 from ..runtime.loop import INTERRUPTED_NOTE, AgentContext, compact_now, session_start
+from ..runtime.trace import judge_scope
 from ..permission.engine import MODES, MODE_LABELS, mode_table, normalize_mode, parse_rule
 from ..cli.render import ACCENT, Renderer, data_table, fmt_n, kv_table, section
 from ..cli.views import context_grid, context_parts, stats_view, status_view, usage_view
@@ -92,6 +94,30 @@ def refresh_project(app: App) -> bool:
         return False
     app.ctx.use_project(app.ctx.project.reloaded())
     return True
+
+
+def _masked(key: str, value: Any) -> Any:
+    """進 trace 與對話存檔的值：秘密欄位只留遮過的樣子，網址裡的密碼遮掉。"""
+    spec = CONFIG_SPECS.get(key)
+    if spec is not None and spec.secret:
+        return spec.format(value)
+    if key == "base_url" and isinstance(value, str):
+        return mask_url_password(value)
+    return value
+
+
+def record_setting(app: App, scope: str, key: str, old: Any, new: Any, source: str) -> None:
+    """把一次設定、權限模式或規則的改動寫進對話存檔與 trace。斜線指令與設定頁都在 agent 迴圈之外，
+    只有 app.session.record 這條路進得了 trace（和 skill_command_prompt 記 SkillLoaded 一樣）。
+    scope：user / project / local 是寫進哪一層設定檔，session 是只有本次對話有效。"""
+    app.session.record(ev.SettingChanged(scope=scope, key=key, old=_masked(key, old), new=_masked(key, new),
+                                         source=source))
+
+
+def _set_mode(app: App, mode: str, source: str) -> None:
+    old = app.ctx.permissions.mode
+    app.ctx.permissions.mode = mode
+    record_setting(app, "session", "permission_mode", old, mode, source)
 
 
 GROUP_LABELS = {
@@ -339,7 +365,7 @@ def cmd_plan(app: App, args: str) -> Result:
     """切到 plan 模式（唯讀）並請模型規劃，結果可持久化到 .agent/plans/<session>.md。"""
     prev = app.ctx.permissions.mode
     app.ctx.permissions.pre_plan_mode = prev
-    app.ctx.permissions.mode = "plan"
+    _set_mode(app, "plan", "/plan")
     plan_file = _plan_path(app)
     plan_file.parent.mkdir(parents=True, exist_ok=True)
     ask = args.strip() or "根據目前對話的脈絡，提出接下來的執行計畫。"
@@ -387,7 +413,7 @@ async def cmd_build(app: App, args: str) -> Result:
     if was_plan:
         back = p.pre_plan_mode or "default"
         p.pre_plan_mode = None
-        p.mode = back
+        _set_mode(app, back, "/build")
         app.console.print(f"已切回 {back} 模式"
                           + ("（寫入類工具會再詢問）" if back == "default" else ""))
     mgr = getattr(app.ctx, "checkpoints", None)
@@ -507,7 +533,7 @@ async def cmd_mode(app: App, args: str) -> Result:
     if mode in app.ctx.permissions.disabled_modes:
         c.print(Text(f"{mode} 模式已被管理員停用", style="red"))
         return Result(error=True)
-    app.ctx.permissions.mode = mode
+    _set_mode(app, mode, "/mode")
     c.print(f"權限模式：{app.ctx.permissions.mode}")
     return Result()
 
@@ -527,13 +553,15 @@ def cmd_permissions(app: App, args: str) -> Result:
     return Result()
 
 
-def _add_permission_rule(app: App, raw: str, target: list, label: str) -> Result:
+def _add_permission_rule(app: App, raw: str, target: list, label: str, key: str, source: str) -> Result:
     try:
         rule = parse_rule(raw.strip())
     except ValueError as e:
         app.console.print(Text(str(e), style="red"))
         return Result()
+    old = [str(r) for r in target]
     target.append(rule)
+    record_setting(app, "session", key, old, [*old, str(rule)], source)
     app.console.print(f"本次對話{label}：{rule}")
     return Result()
 
@@ -543,12 +571,12 @@ def cmd_allow(app: App, args: str) -> Result:
     if app.ctx.permissions.managed_rules_only:
         app.console.print(Text("管理員設定檔只允許它自己的 allow 規則，/allow 不會生效", style="red"))
         return Result(error=True)
-    return _add_permission_rule(app, args, app.ctx.permissions.session_allow, "一律允許")
+    return _add_permission_rule(app, args, app.ctx.permissions.session_allow, "一律允許", "permissions.allow", "/allow")
 
 
 @command("/deny", "<規則>", "本次對話一律拒絕，例：/deny Bash(rm *)", "perm")
 def cmd_deny(app: App, args: str) -> Result:
-    return _add_permission_rule(app, args, app.ctx.permissions.deny, "一律拒絕")
+    return _add_permission_rule(app, args, app.ctx.permissions.deny, "一律拒絕", "permissions.deny", "/deny")
 
 
 @command("/tools", "", "列出已註冊的工具", "perm")
@@ -1145,11 +1173,21 @@ def apply_config(app: App, key: str, value: Any) -> str:
     return ""
 
 
+def _apply_and_record(app: App, key: str, value: Any, scope: str, source: str) -> str:
+    """apply_config，並把改前改後的生效值記進 trace；回傳 apply_config 的提示文字。"""
+    old = live_config_value(app, key)
+    note = apply_config(app, key, value)
+    record_setting(app, scope, key, old, value, source)
+    return note
+
+
 async def _config_changed(app: App, key: str, value: Any, scope: str) -> None:
     """設定的生效值改變後跑 ConfigChange hook（只通知，不能擋下已套用的變更）。"""
     hooks = getattr(app.ctx, "hooks", None)
     if hooks is not None:
-        await hooks.run("ConfigChange", {"key": key, "value": value, "scope": scope})
+        # prompt / agent 類型的 ConfigChange hook 也要記進 trace，hook 的輸入會跟著進去，所以秘密只給遮過的樣子
+        with judge_scope(app.session, "lead"):
+            await hooks.run("ConfigChange", {"key": key, "value": _masked(key, value), "scope": scope})
 
 
 def _parse_scope(rest: str) -> tuple[list[str], str]:
@@ -1225,8 +1263,9 @@ class ConfigChange:
     value: Any = None
 
 
-def change_config(app: App, key: str, raw: Any, scope: str = "local") -> ConfigChange:
-    """把一個設定鍵寫進 scope 的設定檔並套用到目前的對話。/config set 與 Settings 頁共用。"""
+def change_config(app: App, key: str, raw: Any, scope: str = "local", source: str = "/config set") -> ConfigChange:
+    """把一個設定鍵寫進 scope 的設定檔並套用到目前的對話。/config set 與 Settings 頁共用；
+    生效值有變時記一筆 SettingChanged（source 是誰改的）。寫不進設定檔時 scope 記 session：只有本次對話有效。"""
     pinned = _pinned_message(app, key)
     if pinned:
         return ConfigChange(pinned, "red", error=True)
@@ -1238,7 +1277,7 @@ def change_config(app: App, key: str, raw: Any, scope: str = "local") -> ConfigC
     workdir = app.ctx.workdir
     path = settings_path_for_scope(scope, workdir)
     if not save_setting(key, value, scope, workdir):
-        note = apply_config(app, key, value)
+        note = _apply_and_record(app, key, value, "session", source)
         return ConfigChange(f"{key} = {spec.format(value)}（設定檔格式異常，僅本次對話有效：{path}）{note}", "yellow",
                             changed=True, value=value)
     winner = load_settings(workdir).config_scopes.get(key, scope)
@@ -1246,7 +1285,7 @@ def change_config(app: App, key: str, raw: Any, scope: str = "local") -> ConfigC
         # 寫進較低優先的範圍：下次啟動仍由 winner 決定，本次也維持一致、不改目前值
         return ConfigChange(f"已寫入 {scope}：{path}；但 {winner} 範圍的設定優先，目前值維持 "
                             f"{spec.format(live_config_value(app, key))}", "yellow")
-    note = apply_config(app, key, value)
+    note = _apply_and_record(app, key, value, scope, source)
     return ConfigChange(f"{key} = {spec.format(value)}（已寫入 {scope}：{path}）{note}", "green",
                         changed=True, value=value)
 
@@ -1303,7 +1342,7 @@ async def _config_reset(app: App, rest: str) -> Result:
     except ValueError as e:
         c.print(Text(f"{head}；但回復後的值不合法，目前值維持不變：{e}", style="red"), soft_wrap=True)
         return Result()
-    note = apply_config(app, key, value)
+    note = _apply_and_record(app, key, value, scope, "/config reset")
     c.print(Text(f"{head}；目前值 {spec.format(value)}{note}", style="green"), soft_wrap=True)
     await _config_changed(app, key, value, scope)
     return Result()
@@ -1338,7 +1377,7 @@ async def open_settings(app: App, tab: str) -> bool:
     changes: list[tuple[str, Any]] = []
 
     def on_set(key: str, raw: Any) -> tuple[bool, str]:
-        ch = change_config(app, key, raw, "local")
+        ch = change_config(app, key, raw, "local", "settings_panel")
         if ch.changed:
             changes.append((key, ch.value))
         return not ch.error, ch.message
@@ -1416,8 +1455,10 @@ async def cmd_settings(app: App, args: str) -> Result:
     if _refuse_pinned(app, key):
         return Result(error=True)
     value = CONFIG_SPECS[key].coerce(val)
+    old = live_config_value(app, key)
     apply_config(app, key, value)
     saved = save_local_model_settings(path, **{key: value})
+    record_setting(app, "local" if saved else "session", key, old, value, "/settings")
     note = f"（已寫入 {path.name}）" if saved else "（設定檔格式異常，僅本次對話有效）"
     shown = CONFIG_SPECS[key].format(value)
     app.console.print(Text(f"{_LEGACY_MESSAGES[key].format(shown)} {note}", style="green"))
@@ -1494,6 +1535,7 @@ def cmd_rewind(app: App, args: str) -> Result:
     if cp is None:
         c.print(Text(f"找不到檢查點快照：{raw}（用 /rewind 查看清單）", style="red"))
         return Result()
+    app.session.record(ev.WorkspaceRewound(checkpoint_id=cp.id, label=cp.label, tree_sha=cp.tree_sha, turn=cp.turn))
     label = f"「{cp.label}」" if cp.label else ""
     c.print(Text(f"已回溯工作區至檢查點 #{cp.id} {label}（tree {cp.tree_sha[:8]}，git HEAD 未更動）", style="green"))
     return Result()

@@ -196,10 +196,10 @@ def browser_tool(session: BrowserSession) -> Tool:
                 if not b.url:
                     return ToolOutput("Error: no page is open; use action=navigate first", True)
                 title, text, elements = await b.read(args.get("selector") or None)
-                parts = [f"URL: {b.url}", f"Title: {title}", "", truncate(text.strip(), TEXT_LIMIT)]
-                if elements:
-                    parts += ["", "Interactive elements (kind  selector  text):", *elements]
-                return ToolOutput("\n".join(parts))
+                head = [f"URL: {b.url}", f"Title: {title}", ""]
+                tail = ["", "Interactive elements (kind  selector  text):", *elements] if elements else []
+                shown = "\n".join([*head, truncate(text.strip(), TEXT_LIMIT), *tail])
+                return ToolOutput(shown, raw="\n".join([*head, text.strip(), *tail]))   # raw：頁面文字截短之前的樣子，給 trace
             if action in ("click", "type"):
                 sel = str(args.get("selector") or "")
                 if not sel:

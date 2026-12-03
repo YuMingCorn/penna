@@ -336,15 +336,20 @@ class ModelPool:
         return dict(zip(names, infos))
 
     async def stream_with_fallback(
-        self, role: str, messages: list[dict], tools: list[dict]
+        self, role: str, messages: list[dict], tools: list[dict], served: dict | None = None
     ) -> AsyncIterator[ev.Event]:
-        """依角色串流呼叫模型；若節點斷線或 503 且未輸出任何事件，依 fallback_order 切換備援節點。"""
+        """依角色串流呼叫模型；若節點斷線或 503 且未輸出任何事件，依 fallback_order 切換備援節點。
+        served：呼叫端給的空 dict，每試一個節點就填入 {"node": 節點名稱, "model": 實際送請求的模型}，
+        串流結束時留在裡面的就是回答的那個節點（trace 的 model_call 用它）。放在每次呼叫自己的 dict 而不是池的屬性上，
+        因為沒有自己路由的子 agent 與 lead 拿到同一個模型物件，兩邊可能同時走到這裡。"""
         primary = self.role_node_name(role)
         chain = [primary] + [n for n in self.fallback_order if n in self.models and n != primary]
         last_exc: BaseException | None = None
         overrides = self.role_sampling.get(role)
         for idx, node_name in enumerate(chain):
             model = self.models[node_name]
+            if served is not None:   # 取樣欄位要和實際送出的一致：角色有覆寫時疊上去
+                served.update(node=node_name, model=model if overrides is None else RoleModel(model, overrides))
             emitted = False
             stream = model.stream(messages, tools) if overrides is None else \
                 model.stream(messages, tools, sampling=overrides)

@@ -179,7 +179,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
 
             rec = await runner.submit(
                 f"Agent {name}: {desc}", job, description=prompt[:500], depth=child.depth,
-                permission_mode=mode, owner=parent.task_owner)
+                permission_mode=mode, owner=parent.task_owner, judge=(parent_session or sess, parent.agent_name))
             tctx.send(ev.SubagentSpawned(name=name, description=f"{desc} (background {rec.id})"))
             lines = [f"[subagent {name} started in background: task_id={rec.id}, state={rec.state}]"]
             if note:

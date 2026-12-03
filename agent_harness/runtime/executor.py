@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 
 from . import events as ev
 from .hooks import HookManager, HookResults
+from .trace import judge_scope
 from ..model.client import repair_tool_json
 from ..permission.engine import Decision
 from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output
@@ -270,7 +271,8 @@ class StreamingToolExecutor:
         if results.updated_input:
             run_args.update(results.updated_input)
         p.run_args = run_args
-        d = await self.check_permission(tool, run_args, self.session.messages)
+        with judge_scope(self.session, self.agent_name):   # auto 分類器的模型呼叫記進這個對話的 trace
+            d = await self.check_permission(tool, run_args, self.session.messages)
         hook_decision = results.permission_decision
         if d.verdict != "deny":
             if results.blocked:
@@ -285,7 +287,8 @@ class StreamingToolExecutor:
         p.decision = d
 
     async def _hooks(self, event: str, **payload: Any) -> tuple[HookResults, list[ev.HookRan]]:
-        results = await self.hooks.run(event, hook_payload(self.session, **payload))
+        with judge_scope(self.session, self.agent_name):   # prompt / agent hook 的模型呼叫記進這個對話的 trace
+            results = await self.hooks.run(event, hook_payload(self.session, **payload))
         return results, hook_ran_events(results, event, self.agent_name)
 
     def _call_ctx(self, call_id: str, name: str) -> ToolContext:
@@ -462,13 +465,15 @@ class StreamingToolExecutor:
                     yield e
                 ans = await self.can_use_tool(req)
                 source = "user"
+            rules: list[str] = []
             if ans.allow and ans.remember and req.suggestion:   # 只記有提供「一律允許」的呼叫（網頁可以送任何回答）
-                perms.remember(tool, c.args)
+                rules = [str(r) for r in perms.remember(tool, c.args) or []]
             c.allowed = ans.allow
             reason = ans.message or ("" if ans.allow else "使用者拒絕")
             c.decision = ("allow" if ans.allow else "deny", source, reason)
             yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name,
-                                        verdict="allow" if ans.allow else "deny", reason=reason, source=source)
+                                        verdict="allow" if ans.allow else "deny", reason=reason, source=source,
+                                        remember=bool(ans.allow and ans.remember), rules=rules)
             if not ans.allow:
                 c.error = f"Permission denied ({source}): {reason}"
         elif d.verdict == "deny":
@@ -590,11 +595,12 @@ class StreamingToolExecutor:
             res = ToolOutput(res, res.startswith("Error"))
         shown = ""
         trace = getattr(tctx.session, "trace", None)
-        if trace is not None:
-            full = trace.tool_output(tctx.tool_call_id, tool.name, res.content, agent=tctx.agent_name)
+        if trace is not None:   # 工具自己先截短過的（WebFetch、Browser）把截短前的原文放在 raw：trace 存的才是完整原始輸出
+            raw = res.content if res.raw is None else res.raw
+            full = trace.tool_output(tctx.tool_call_id, tool.name, raw, agent=tctx.agent_name)
             shown = _shown_path(full, tctx.workdir)
         return replace(res, content=limit_output(res.content, tool.max_output, shown), output_path=shown,
-                       duration_s=round(time.perf_counter() - started, 3))
+                       duration_s=round(time.perf_counter() - started, 3), raw=None)
 
 
 def _shown_path(path: Path, workdir: Path) -> str:

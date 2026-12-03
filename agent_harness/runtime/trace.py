@@ -12,11 +12,21 @@
     prompts/<sha12>.txt       系統提示全文（同一雜湊只寫一次）；model_call.prompt_sha 指向它
     tools/<sha12>.json        送給模型的工具 schema（同一雜湊只寫一次）；model_call.tools_sha 指向它
     messages/<sha12>.json     主對話送出的每則訊息（同一雜湊只寫一次）；model_call.message_shas 依序列出
-    requests/<seq>-<role>.json 輔助模型呼叫（壓縮摘要、記憶挑選）的完整請求與回應
+    requests/<seq>-<role>.json 輔助模型呼叫的完整請求與回應；role：compact（壓縮摘要）、memory_select（記憶挑選）、
+                              classifier（auto 模式的權限分類器）、hook_prompt（prompt 類型 hook）；
+                              對應的 model_call.request_file 是這個檔案相對於 trace 目錄的路徑（寫入失敗時是 ""）
+    agent hook 的評審 agent 是一個子 agent：事件、model_call 與工具輸出都在這個目錄，agent 欄位是 <觸發者>.hook，
+    它的對話存檔是 <主對話id>.<觸發者>.hook-<隨機碼>.jsonl
 
 主對話某一輪送出的請求 = prompts/<prompt_sha> 當系統訊息 + 依 message_shas 讀出的訊息 + tools/<tools_sha>，
 取樣欄位在 model_call.sampling（與請求 JSON 一致；已用本機假伺服器收到的請求逐位元組比對過）。
 壓縮清掉的工具結果、提醒、注入的記憶都在訊息裡，所以不必從對話存檔推回去。
+走模型池備援時，model / base_url / sampling 是實際回答的那個節點的，node 是它的節點名稱；沒走備援的呼叫沒有 node。
+
+使用者與 harness 在 agent 迴圈之外做的決定也是事件（對話存檔裡也有同樣的紀錄）：
+  permission_decision  除了 verdict、source，還有 remember（使用者選了「一律允許」）與 rules（真正寫下去的規則）
+  setting_changed      設定、權限模式、權限規則清單的改動：scope、key、old、new、source（秘密與網址密碼已遮掉）
+  workspace_rewound    /rewind 還原到哪個檢查點：checkpoint_id、label、tree_sha、turn
 
 這次請求的上下文是怎麼來的，另有兩種事件（對話存檔裡也有同樣的紀錄）：
   memory_selected   挑進上下文的記憶（至少一則才寫）：memories（每項 scope、slug、name、path）、candidates（掃到的記憶總數）、
@@ -46,7 +56,13 @@
   sha=$(jq -r 'select(.type=="model_call" and .role=="turn" and .agent=="lead") | .prompt_sha' events.jsonl | tail -n 1)
   cat prompts/$sha.txt
 
-寫入失敗不會中斷執行：第一個錯誤記在 `failed`，之後照常嘗試。
+  # 這次執行裡權限分類器與 hook 評審各被問了什麼、怎麼答的（完整請求與回應在 request_file）
+  jq -c 'select(.type=="model_call" and (.role=="classifier" or .role=="hook_prompt")) | {seq, agent, role, model, error, request_file}' events.jsonl
+
+  # 誰在什麼時候改了設定、權限模式或規則
+  jq -c 'select(.type=="setting_changed") | {seq, scope, key, old, new, source}' events.jsonl
+
+寫入失敗不會中斷執行：第一個錯誤記在 `failed`，之後照常嘗試；CLI 與 -p 在請求結束時用 take_failure() 告訴使用者一次。
 """
 
 from __future__ import annotations
@@ -58,15 +74,21 @@ import platform
 import re
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Iterator
 
 from ..utils.file_lock import file_lock
 
 SCHEMA = 1
 _OPEN: dict[Path, "Trace"] = {}
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
+# 正在替哪個 (對話, agent) 做權限判定或跑 hook：auto 分類器與 prompt / agent hook 的執行者讀它，
+# 才知道要把自己的模型呼叫寫進哪個 trace。分類器在對話之前就建好、hook 管理器與執行者由主 agent 與子 agent 共用，
+# 所以不能在建立時綁定；/new 與 /resume 還會換對話。用 ContextVar 而不是改 check_permission 的簽名，
+# 因為自訂的 check_permission（測試、擴充）只收 (tool, args, messages) 三個參數。
+_JUDGE: ContextVar[tuple[Any, str] | None] = ContextVar("trace_judge", default=None)
 
 
 def traces_dir(agent_dir: Path) -> Path:
@@ -144,6 +166,7 @@ class Trace:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
         self.failed = ""
+        self._told = ""                    # 已經告訴使用者的那個失敗；標在 Trace 上，共用這個 trace 的子對話才不會各講一次
         self._seq = 0
         self._size = 0                     # 上次讀到或寫到的 events.jsonl 大小；變了表示別的行程寫過
         self._known: set[str] = set()      # 已寫過的 prompts/ 與 tools/ 檔名
@@ -239,6 +262,14 @@ class Trace:
         d = event.to_dict()
         self.record(d.pop("type", "event"), **d)
 
+    def take_failure(self) -> str:
+        """還沒告訴使用者的寫入失敗訊息；每個失敗只回傳一次，之後回 ""。寫入失敗不會中斷執行，
+        但事後追查會缺紀錄，所以請求結束時由 CLI 呼叫它，把這件事講出來。"""
+        if self.failed and self.failed != self._told:
+            self._told = self.failed
+            return self.failed
+        return ""
+
     def _put(self, rel: str, text: str) -> bool:
         """寫一個檔案（相對 root）。先編碼再寫，編碼不會失敗（落單代理字元原樣以 surrogatepass 寫出），
         所以不會留下被截成空白的檔案。回傳是否寫成功。"""
@@ -303,10 +334,11 @@ class Trace:
         return shas
 
     def request_file(self, role: str, payload: dict) -> str:
+        """寫一筆輔助呼叫的完整請求與回應；回傳檔案相對於 trace 目錄的路徑，寫入失敗時回 ""。"""
         name = _SAFE.sub("_", role)[:40]
         seq = self.record("request_file", "requests/{seq:06d}-" + name + ".json", role=role)
         rel = f"requests/{seq:06d}-{name}.json"
-        return self._put(rel, _dumps(payload))
+        return rel if self._put(rel, _dumps(payload)) else ""
 
 
 def model_label(model: Any) -> dict:
@@ -323,11 +355,14 @@ def model_label(model: Any) -> dict:
 
 
 async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, role: str, model: Any,
-                       messages: list[dict], tools: list[dict], full_request: bool) -> AsyncIterator[Any]:
+                       messages: list[dict], tools: list[dict], full_request: bool,
+                       served: dict | None = None) -> AsyncIterator[Any]:
     """原樣轉送模型串流，結束（含出錯、取消）時寫一筆 model_call。
     full_request=False（主對話的每一輪）：系統提示、工具 schema 與每則訊息都依雜湊存一次，
     model_call 列出依序的訊息雜湊，可以原樣重建這一輪送出的請求。雜湊在串流開始前算，記的是實際送出的內容。
-    full_request=True（輔助呼叫）：完整請求與回應寫進 requests/。"""
+    full_request=True（輔助呼叫）：完整請求與回應寫進 requests/。
+    served：模型池備援時由 stream_with_fallback 填入 {"node", "model"}（每換一個節點就更新一次）；
+    有的話 model_call 記實際回答的那個節點，沒有就記 model 參數。每次串流各用各的 dict，並行的呼叫不會互相蓋掉。"""
     from . import events as ev
     sent: dict[str, Any] = {}
     if not full_request:
@@ -355,9 +390,12 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
         raise
     finally:
         duration = round(time.perf_counter() - started, 3)
-        fields: dict[str, Any] = {"agent": agent, "role": role, **model_label(model), "n_messages": len(messages),
+        answered = served.get("model", model) if served else model
+        fields: dict[str, Any] = {"agent": agent, "role": role, **model_label(answered), "n_messages": len(messages),
                                   "usage": usage, "finish": finish, "tool_calls": tool_calls,
                                   "duration_s": duration, "error": error}
+        if served and "node" in served:
+            fields["node"] = served["node"]
         if full_request:
             fields["request_file"] = trace.request_file(role, {
                 "role": role, "agent": agent, "messages": messages, "tools": tools,
@@ -367,7 +405,8 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
 
 
 class TracedModel:
-    """包住輔助角色的模型（壓縮、記憶挑選）：每次 stream 把完整請求與回應寫進 requests/。其餘屬性照原模型。"""
+    """包住輔助角色的模型（壓縮、記憶挑選、權限分類器、prompt hook）：每次 stream 把完整請求與回應寫進 requests/。
+    其餘屬性照原模型。"""
 
     def __init__(self, model: Any, trace: Trace, role: str, agent: str) -> None:
         self._model, self._trace, self._role, self._agent = model, trace, role, agent
@@ -384,3 +423,26 @@ def traced(model: Any, session: Any, role: str, agent: str) -> Any:
     """有 trace 時包成 TracedModel；沒有（不落盤的對話）時原樣回傳。"""
     trace = getattr(session, "trace", None)
     return TracedModel(model, trace, role, agent) if trace is not None and model is not None else model
+
+
+@contextmanager
+def judge_scope(session: Any, agent: str) -> Iterator[None]:
+    """範圍內跑的權限判定與 hook，輔助模型呼叫都記進 session 的 trace，agent 欄位寫 agent。
+    必須在協程裡使用（不要包在 async generator 的 yield 外面），reset 才會在同一個 context 裡跑。"""
+    token = _JUDGE.set((session, agent))
+    try:
+        yield
+    finally:
+        _JUDGE.reset(token)
+
+
+def current_judge() -> tuple[Any, str] | None:
+    """目前的 (對話, agent)；不在 judge_scope 裡（直接呼叫 HookManager.run 或分類器的測試與擴充）時是 None。
+    背景任務的 hook 在 BackgroundTaskRunner._fire 裡用發起者的 (對話, agent) 開 judge_scope，所以也有。"""
+    return _JUDGE.get()
+
+
+def traced_judge(model: Any, role: str) -> Any:
+    """輔助判斷（分類器、prompt hook）在串流前呼叫：在 judge_scope 裡且對話有 trace 時包成 TracedModel，否則原樣回傳。"""
+    scope = _JUDGE.get()
+    return traced(model, scope[0], role, scope[1]) if scope is not None else model

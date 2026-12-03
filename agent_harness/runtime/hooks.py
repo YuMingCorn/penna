@@ -48,6 +48,7 @@ from typing import Any, Awaitable, Callable
 import httpx
 
 from . import events as ev
+from .trace import traced_judge
 from ..context.config import child_env
 from ..tools.shell import collect, decode, spawn
 
@@ -466,7 +467,7 @@ async def _run_command_hook(manager: HookManager, spec: HookSpec, payload: dict)
 async def _ask_model(model: Any, prompt: str) -> str:
     messages = [{"role": "system", "content": PROMPT_HOOK_SYSTEM}, {"role": "user", "content": prompt}]
     parts: list[str] = []
-    async for e in model.stream(messages, []):
+    async for e in traced_judge(model, "hook_prompt").stream(messages, []):
         if isinstance(e, ev.TextDelta):
             parts.append(e.text)
     return "".join(parts)

@@ -85,11 +85,15 @@ class PermissionRequest(Event):
 
 @dataclass(kw_only=True)
 class PermissionDecision(Event):
+    """一次權限判定的結果。remember：使用者選了「一律允許」；rules：這次真正寫進引擎（與設定檔）的規則，
+    引擎拒絕記住（受保護的檔案、管理員只允許自己的規則）時是空清單，所以 remember=True 而 rules=[] 就是「想記但沒記」。"""
     tool_call_id: str
     tool: str
     verdict: str
     reason: str = ""
     source: str = ""
+    remember: bool = False
+    rules: list[str] = field(default_factory=list)
     type: ClassVar[str] = "permission_decision"
 
 
@@ -314,6 +318,30 @@ class SkillLoaded(Event):
     path: str
     via: Literal["tool", "slash"]
     type: ClassVar[str] = "skill_loaded"
+
+
+@dataclass(kw_only=True)
+class SettingChanged(Event):
+    """使用者在 agent 迴圈之外改了會影響這次執行的東西：設定鍵、權限模式或權限規則清單。
+    scope：user / project / local（寫進哪一層設定檔）、session（只有本次對話有效）；
+    key：設定鍵、permission_mode，或 permissions.allow / permissions.deny（本次對話的規則清單）；
+    old / new：改前改後的值（秘密欄位與網址密碼已遮掉）；source：誰改的（/mode、/config set、settings_panel、shift_tab …）。"""
+    scope: str
+    key: str
+    old: Any = None
+    new: Any = None
+    source: str = ""
+    type: ClassVar[str] = "setting_changed"
+
+
+@dataclass(kw_only=True)
+class WorkspaceRewound(Event):
+    """/rewind 把工作區檔案還原到某個檢查點（不動 git 歷史）。tree_sha 是快照的 git tree，turn 是拍快照時的輪次。"""
+    checkpoint_id: int
+    label: str
+    tree_sha: str
+    turn: int
+    type: ClassVar[str] = "workspace_rewound"
 
 
 @dataclass(kw_only=True)
