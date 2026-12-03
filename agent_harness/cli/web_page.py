@@ -49,6 +49,8 @@ const H = {"X-Giga-Token": token};
 const log = document.getElementById("log"), q = document.getElementById("q");
 const sendBtn = document.getElementById("send"), stopBtn = document.getElementById("stop");
 let current = null;
+if (!token) document.querySelector("#log .note").textContent =
+  "這個分頁沒有 giga 的密鑰。請用 giga 啟動時在終端機印出的網址重新開啟。";
 
 function add(cls, text) {
   const el = document.createElement("div"); el.className = cls; el.textContent = text;
@@ -66,6 +68,7 @@ async function refreshFiles() {
   for (const f of await r.json()) {
     const a = document.createElement("a");
     a.href = "/download?name=" + encodeURIComponent(f.name) + "&t=" + encodeURIComponent(token);
+    a.download = f.name;   // 下載失敗時留在這一頁，不會換成錯誤訊息
     a.textContent = f.name + " ";
     const s = document.createElement("span"); s.textContent = (f.size / 1024).toFixed(1) + " KB";
     a.appendChild(s); box.appendChild(a);
@@ -79,8 +82,8 @@ function askCard(e) {
   card.append(title, code);
   const answer = async (allow, always) => {
     for (const b of card.querySelectorAll("button")) b.disabled = true;
-    await fetch("/answer", {method: "POST", headers: H, body: JSON.stringify({id: e.tool_call_id, allow, always})});
-    title.textContent += allow ? "（已允許）" : "（已拒絕）";
+    const r = await fetch("/answer", {method: "POST", headers: H, body: JSON.stringify({id: e.tool_call_id, allow, always})});
+    title.textContent += !r.ok ? "（這個確認已失效）" : allow ? "（已允許）" : "（已拒絕）";
   };
   const yes = document.createElement("button"); yes.textContent = "允許"; yes.className = "primary";
   yes.onclick = () => answer(true, false);
@@ -125,7 +128,10 @@ async function ask(prompt) {
       }
     }
   } catch (err) { add("tool err", "連線中斷：" + err); }
-  finally { sendBtn.disabled = false; stopBtn.disabled = true; current = null; refreshFiles(); }
+  finally {
+    sendBtn.disabled = false; stopBtn.disabled = true; current = null; refreshFiles();
+    for (const b of document.querySelectorAll(".ask button:not(:disabled)")) b.disabled = true;   // 停止後的確認已失效
+  }
 }
 document.getElementById("form").onsubmit = (ev) => {
   ev.preventDefault(); const text = q.value.trim(); if (!text || sendBtn.disabled) return; q.value = ""; ask(text);
@@ -136,8 +142,10 @@ q.addEventListener("keydown", (ev) => {
 stopBtn.onclick = () => fetch("/stop", {method: "POST", headers: H});
 document.getElementById("up").onchange = async (ev) => {
   const f = ev.target.files[0]; if (!f) return;
-  const r = await fetch("/upload", {method: "POST", headers: {...H, "X-Filename": encodeURIComponent(f.name)}, body: f});
-  if (!r.ok) add("tool err", "上傳失敗：" + ((await r.json()).error || r.status)); else add("note", "已上傳 " + f.name);
+  try {
+    const r = await fetch("/upload", {method: "POST", headers: {...H, "X-Filename": encodeURIComponent(f.name)}, body: f});
+    if (!r.ok) add("tool err", "上傳失敗：" + ((await r.json()).error || r.status)); else add("note", "已上傳 " + f.name);
+  } catch (err) { add("tool err", "上傳失敗：" + err); }
   ev.target.value = ""; refreshFiles();
 };
 refreshFiles();

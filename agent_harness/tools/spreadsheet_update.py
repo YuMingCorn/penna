@@ -238,10 +238,12 @@ def widen_columns(xml: str, columns: dict[int, int]) -> str:
     if not columns:
         return xml
     columns = dict(columns)
-    m = re.search(r"<cols>(.*?)</cols>", xml, re.S)
+    m = re.search(r"<cols\s*/>|<cols>(.*?)</cols>", xml, re.S)
+    if not m and "<sheetData" not in xml:
+        return xml   # 看不懂的版面就不加寬，寧可顯示 #### 也不寫出壞檔
     specs = []   # (min, max, attrs)
     if m:
-        for cm in re.finditer(r"<col\b([^>]*?)/>", m.group(1)):
+        for cm in re.finditer(r"<col\b([^>]*?)(?:/>|>\s*</col>)", m.group(1) or ""):
             lo, hi = re.search(r'\bmin="(\d+)"', cm.group(1)), re.search(r'\bmax="(\d+)"', cm.group(1))
             if not lo or not hi:
                 return xml

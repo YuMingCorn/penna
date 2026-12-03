@@ -96,3 +96,9 @@ def test_is_a_read_only_tool_allowed_inside_the_workspace(tmp_path):
     assert eng.check(tool, {"file_path": "a.xlsx", "ranges": ["C:C"]}).verdict == "allow"
     eng = PermissionEngine.from_strings(tmp_path, "default", deny=["Read(secret/**)"])
     assert eng.check(tool, {"file_path": "secret/pay.xlsx", "ranges": ["C:C"]}).verdict == "deny"
+
+
+def test_a_comma_condition_is_text_not_a_number(tmp_path):
+    build_xlsx(tmp_path / "t.xlsx", [{"name": "S", "rows": [["k", "v"], [15, 10], ["1,5", 20]]}])
+    out = calc(tmp_path, file_path="t.xlsx", ranges=["B2:B3"], match_column="A", match_value="1,5")
+    assert "1 numbers, sum 20" in out

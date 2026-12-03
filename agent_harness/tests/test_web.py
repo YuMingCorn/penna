@@ -97,7 +97,8 @@ async def test_bad_requests(running):
     assert (await client.post("/stop")).json() == {"stopped": False}
 
 
-@pytest.mark.parametrize("name", ["", ".", "..", "../x.txt", "a/b.txt", "a\\b.txt", "C:x", "x.txt.", "a\x01b"])
+@pytest.mark.parametrize("name", ["", ".", "..", "../x.txt", "a/b.txt", "a\\b.txt", "C:x", "x.txt.", "a\x01b",
+                                  "NUL", "nul.txt", "COM1", "aux", "LPT1.log", ".env", "x" * 300])
 def test_only_plain_file_names_are_accepted(name):
     with pytest.raises(Exception, match="not a plain file name"):
         plain_file_name(name)
@@ -302,3 +303,58 @@ def test_web_and_print_cannot_be_combined():
     from agent_harness.cli.app import amain
     with pytest.raises(SystemExit, match="giga web"):
         asyncio.run(amain(["web", "-p", "x"]))
+
+
+@pytest.mark.asyncio
+async def test_windows_file_errors_get_readable_answers(running, monkeypatch):
+    app, client = await running()
+    (Path(app.ctx.workdir) / "book.xlsx").write_bytes(b"x")
+
+    def locked(self):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(Path, "read_bytes", locked)
+    r = await client.get("/download", params={"name": "book.xlsx"})
+    assert r.status_code == 409 and "close it" in r.json()["error"]
+
+    def no_space(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr("agent_harness.cli.web.open", no_space, raising=False)
+    r = await client.post("/upload", headers={"X-Filename": "new.csv"}, content=b"x")
+    assert r.status_code == 409 and "No space left" in r.json()["error"]
+
+
+@pytest.mark.asyncio
+async def test_upload_is_refused_before_writing_when_the_audit_log_is_broken(running):
+    app, client = await running()
+    app.ctx.audit.required, app.ctx.audit.failed = True, "disk full"
+    r = await client.post("/upload", headers={"X-Filename": "new.csv"}, content=b"x")
+    assert r.status_code == 403 and not (Path(app.ctx.workdir) / "new.csv").exists()
+
+
+@pytest.mark.asyncio
+async def test_the_page_reloads_without_the_token_in_the_address(running):
+    app, _client = await running()
+    async with httpx.AsyncClient(timeout=10) as bare:
+        r = await bare.get(f"http://127.0.0.1:{app.port}/")
+        assert r.status_code == 200 and "沒有 giga 的密鑰" in r.text
+        assert (await bare.get(f"http://127.0.0.1:{app.port}/files")).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_unexpected_errors_are_reported_not_dropped(running, monkeypatch):
+    from agent_harness.runtime import events as ev
+
+    async def broken_run(prompt, **kw):
+        yield ev.TextDelta(text="partial")
+        raise RuntimeError("hook exploded")
+    app, client = await running()
+    app.run = broken_run
+    async with client.stream("POST", "/ask", content=b'{"prompt":"x"}') as r:
+        events = [e async for e in lines(r)]
+    assert events[-1] == {"type": "error", "message": "RuntimeError: hook exploded"}
+
+    async def boom(*a):
+        raise RuntimeError("bug")
+    monkeypatch.setattr(app, "_files", boom)
+    r = await client.get("/files")
+    assert r.status_code == 500 and "bug" in r.json()["error"]

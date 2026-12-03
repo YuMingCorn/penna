@@ -27,6 +27,7 @@ _RANGE = re.compile(r"^([A-Z]{1,3})([0-9]*)(?::([A-Z]{1,3})([0-9]*))?$")
 # 只認 ASCII 數字（\d 也會比對到阿拉伯文、印度文數字）；(1,200.00) 是負數，括號裡不能再有正負號
 _CSV_DIGITS = r"(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]*)?|\.[0-9]+)"
 _CSV_NUMBER = re.compile(rf"^(?:\({_CSV_DIGITS}\)|[-+]?{_CSV_DIGITS})$")
+_PLAIN_NUMBER = re.compile(r"^[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
 
 
 @dataclass
@@ -226,10 +227,8 @@ def aggregate(path: Path, sheet: str, ranges: list[str], match_column: str = "",
         if lo <= row <= hi and col in wanted:
             rows.setdefault(row, {})[col] = cell
     target = str(match_value).strip().casefold() if match_value is not None else None
-    try:   # 像 SUMIF：條件是數字時，1 也比對得到 1.0
-        target_number = Decimal(target.replace(",", "")) if target is not None else None
-    except InvalidOperation:
-        target_number = None
+    # 像 SUMIF：條件是數字時，1 也比對得到 1.0。只認 ASCII 數字，1,5、1_000 這類寫法照文字比對
+    target_number = Decimal(target) if target is not None and _PLAIN_NUMBER.match(target) else None
 
     def matches(cell: Cell) -> bool:
         if target_number is not None and target_number.is_finite() and cell.value is not None:

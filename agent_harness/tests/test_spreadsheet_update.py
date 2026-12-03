@@ -18,7 +18,7 @@ from agent_harness.tools.bash import JobManager
 from agent_harness.tools.files import _read
 from agent_harness.tools.spreadsheet import _write_spreadsheet, build_xlsx
 from agent_harness.tools.spreadsheet_update import (UPDATE_APPLICATION, _locked_cells, _recalculate_on_open,
-                                                    _update_spreadsheet)
+                                                    _update_spreadsheet, widen_columns)
 
 REPORT = Path(__file__).parent / "fixtures" / "documents" / "report.xlsx"
 SHEET = "xl/worksheets/sheet1.xml"
@@ -284,3 +284,15 @@ def test_not_a_workbook(tmp_path):
         zf.writestr("hello.txt", "x")
     out = update(tmp_path, cells=[{"sheet": "Sales", "cell": "B12", "value": 1}])
     assert out.startswith("Error:") and "not an Excel workbook" in out
+
+
+@pytest.mark.parametrize("xml, expected", [
+    ('<worksheet><cols/><sheetData/></worksheet>',
+     '<worksheet><cols><col min="2" max="2" width="14" customWidth="1"/></cols><sheetData/></worksheet>'),
+    ('<worksheet><cols><col min="1" max="3" width="5"></col></cols><sheetData/></worksheet>',
+     '<worksheet><cols><col min="1" max="1" width="5"/><col min="2" max="2" width="14" customWidth="1"/>'
+     '<col min="3" max="3" width="5"/></cols><sheetData/></worksheet>'),
+    ('<x:worksheet xmlns:x="u"><x:sheetData/></x:worksheet>', '<x:worksheet xmlns:x="u"><x:sheetData/></x:worksheet>'),
+])
+def test_widen_columns_handles_unusual_layouts(xml, expected):
+    assert widen_columns(xml, {2: 14}) == expected

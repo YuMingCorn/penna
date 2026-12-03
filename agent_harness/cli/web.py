@@ -31,6 +31,7 @@ MAX_BODY_BYTES = 50 * 1024 * 1024     # 上傳檔案上限
 PERMISSION_TIMEOUT_S = 600             # 確認對話框沒人回應時，當成拒絕
 UPLOAD_PROBE = Tool("Write", "", {}, run=None, kind="edit", path_arg="file_path")
 _BAD_NAME_CHARS = set('/\\:*?"<>|') | {chr(c) for c in range(32)}
+_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(10)), *(f"LPT{i}" for i in range(10))}
 
 
 class HttpError(Exception):
@@ -108,9 +109,11 @@ async def send(writer: asyncio.StreamWriter, status: int, data, content_type: st
 
 
 def plain_file_name(raw: str) -> str:
-    """只接受工作目錄裡的單純檔名：不能有路徑、不能是 . 或 ..、不能有 Windows 不允許的字元。"""
+    """只接受工作目錄裡的單純檔名：不能有路徑、不能以 . 開頭（.env 這類設定檔）、不能有 Windows 不允許的字元，
+    也不能是 CON、NUL、COM1 這類裝置名稱（寫進去的資料會送到裝置，不會變成檔案）。"""
     name = raw.strip()
-    if not name or name in (".", "..") or any(ch in _BAD_NAME_CHARS for ch in name) or name.endswith((".", " ")):
+    if (not name or name.startswith(".") or any(ch in _BAD_NAME_CHARS for ch in name) or name.endswith((".", " "))
+            or name.split(".")[0].strip().upper() in _DEVICE_NAMES or len(name) > 200):
         raise HttpError(400, f"not a plain file name: {raw!r}")
     return name
 
@@ -146,6 +149,8 @@ class WebApp:
             await self._try_send(writer, e.status, {"error": e.message})
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
+        except Exception as e:   # 不讓連線默默斷掉：瀏覽器至少看得到錯誤
+            await self._try_send(writer, 500, {"error": f"{type(e).__name__}: {e}"})
         finally:
             writer.close()
 
@@ -163,6 +168,8 @@ class WebApp:
         origin = req.headers.get("origin")
         if origin is not None and origin not in {f"http://{h}" for h in allowed}:
             raise HttpError(403, "wrong Origin")
+        if req.method == "GET" and req.path == "/":
+            return   # 頁面本身沒有機密，重新整理（F5）時網址裡已經沒有 token；頁面用分頁裡記住的 token 呼叫其他路徑
         given = req.headers.get("x-giga-token") or req.query.get("t", "")
         if not hmac.compare_digest(given.encode(), self.token.encode()):
             raise HttpError(403, "missing or wrong token; open the address giga printed when it started")
@@ -182,16 +189,19 @@ class WebApp:
     def workdir(self) -> Path:
         return Path(self.ctx.workdir)
 
+    def _audit_ready(self) -> None:
+        audit = getattr(self.ctx, "audit", None)
+        if audit is not None and audit.required and audit.failed:
+            raise HttpError(403, "the audit log cannot be written; tell IT and restart giga")
+
     def _audit(self, tool: str, name: str, decision: str, by: str, reason: str = "", error: bool = False) -> None:
         audit = getattr(self.ctx, "audit", None)
         if audit is None:
             return
-        if audit.required and audit.failed:
-            raise HttpError(403, "the audit log cannot be written; tell IT and restart giga")
+        self._audit_ready()
         audit.tool_call(session=getattr(self.session, "id", ""), agent="user", workdir=str(self.workdir), model="",
                         tool=tool, args={"file_path": name}, decision=decision, by=by, reason=reason, is_error=error)
-        if audit.required and audit.failed:
-            raise HttpError(403, "the audit log cannot be written; tell IT and restart giga")
+        self._audit_ready()
 
     def _check(self, tool: str, probe: Tool, name: str) -> None:
         d = self.ctx.permissions.check(probe, {"file_path": name})
@@ -220,7 +230,11 @@ class WebApp:
         if not path.is_file():
             raise HttpError(404, f"no file named {name}")
         self._check("WebDownload", READ_PROBE, name)
-        data = path.read_bytes()
+        try:
+            data = path.read_bytes()
+        except OSError as e:   # Excel 開著活頁簿時會鎖住檔案
+            raise HttpError(409, f"cannot read {name}; if it is open in Excel or another program, close it "
+                                 f"and try again ({e.strerror or e})") from e
         self._audit("WebDownload", name, "allow", "user")
         await send(writer, 200, data, "application/octet-stream",
                    {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
@@ -228,11 +242,14 @@ class WebApp:
     async def _upload(self, req, reader, writer) -> None:
         name = plain_file_name(unquote(req.headers.get("x-filename", "")))
         self._check("WebUpload", UPLOAD_PROBE, name)
+        self._audit_ready()   # 稽核紀錄寫不進去時，先拒絕再寫檔，不留下沒有紀錄的檔案
         try:
             with open(self.workdir / name, "xb") as f:   # x：檔案已存在就失敗，不會蓋掉同名檔
                 f.write(req.body)
         except FileExistsError as e:
             raise HttpError(409, f"{name} already exists; rename the file before uploading it") from e
+        except OSError as e:
+            raise HttpError(409, f"cannot save {name} ({e.strerror or e})") from e
         self._audit("WebUpload", name, "allow", "user")
         await send(writer, 200, {"name": name, "size": len(req.body)})
 
@@ -257,9 +274,18 @@ class WebApp:
         writer.write(_head(200, "application/x-ndjson; charset=utf-8"))
         await writer.drain()
 
+        def emit(data: dict) -> None:
+            writer.write((json.dumps(data, ensure_ascii=False, default=str) + "\n").encode("utf-8"))
+
         async def run() -> None:
-            async for e in self.run(prompt, ctx=self.ctx, session=self.session, can_use_tool=self._can_use_tool):
-                writer.write((json.dumps(e.to_dict(), ensure_ascii=False, default=str) + "\n").encode("utf-8"))
+            try:
+                async for e in self.run(prompt, ctx=self.ctx, session=self.session, can_use_tool=self._can_use_tool):
+                    emit(e.to_dict())
+                    await writer.drain()
+            except (asyncio.CancelledError, ConnectionError):
+                raise
+            except Exception as e:   # 迴圈本身沒處理到的錯誤（例如 hook 出錯）也要讓頁面知道
+                emit({"type": "error", "message": f"{type(e).__name__}: {e}"})
                 await writer.drain()
 
         self.running = asyncio.ensure_future(run())

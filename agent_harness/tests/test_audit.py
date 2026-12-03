@@ -203,6 +203,7 @@ def test_invalid_agent_profile_warns(tmp_path, monkeypatch):
     ("redis-cli -a mypassword", "redis-cli -a ***"),
     ("unzip -P pw x.zip", "unzip -P *** x.zip"),
     ("zip -rP pw a.zip b", "zip -rP *** a.zip b"),
+    ("zip -9rP secret o.zip d", "zip -9rP *** o.zip d"),
     ("smbclient -U bob%pass123 //h/s", "smbclient -U bob%*** //h/s"),
     ("aws configure set aws_secret_access_key abcdEFGH1234", "aws configure set aws_secret_access_key ***"),
     ("mysql -p'my pass' db", "mysql -p*** db"),

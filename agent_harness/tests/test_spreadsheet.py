@@ -114,6 +114,7 @@ def test_valid_formulas_are_kept(tmp_path, formula):
     ("=1+", "incomplete"), ("=A1:", "incomplete"), ("=Data!!A1", "incomplete"), ("=''!A1", "incomplete"),
     ("=SUM(Tbl[Amt)", "unbalanced"), ("=[1]Sheet1!A1", "another workbook"), ("='[1]Sheet 1'!A1", "another workbook"),
     ("=SUM([2]Data!B:B)", "another workbook"),
+    ("='[1]Bob''s Sheet'!A1", "another workbook"),
 ])
 def test_formulas_that_stop_excel_opening_the_file_are_refused(tmp_path, formula, message):
     out = write(tmp_path, sheets=[{"name": "A", "rows": [[formula]]}])
