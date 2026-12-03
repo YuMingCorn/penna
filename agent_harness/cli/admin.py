@@ -20,7 +20,7 @@ from ..tools.spreadsheet import sibling_temp
 
 USAGE = "用法：giga admin check [管理員設定檔路徑]（不給路徑時檢查 IT 固定的位置）"
 _SECRET_ENDINGS = ("key", "token", "secret", "password")   # api_key 要遮；context_tokens、max_tokens 不用
-_URL_PASSWORD = re.compile(r"(://[^/:@\s]*:)[^@/\s]*@")   # https://user:password@host
+_URL_PASSWORD = re.compile(r"(://[^/:@\s]*:)[^/\s]*@")   # https://user:pa@ss@host：比對到最後一個 @，密碼裡的 @ 也遮
 
 
 def _shown(key: str, value) -> Text:

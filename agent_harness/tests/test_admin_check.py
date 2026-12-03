@@ -45,7 +45,7 @@ def unlock(tmp_path):
 
 def test_effective_values_are_shown_and_secrets_masked(tmp_path):
     path = write(tmp_path, {
-        "model": {"base_url": "https://svc:PASSLEAK@10.0.0.1:8080/v1", "name": "qwen-corp",
+        "model": {"base_url": "https://svc:PASS@LEAK@10.0.0.1:8080/v1", "name": "qwen-corp",
                   "api_key": "sk-supersecret", "context_tokens": 256000},
         "config": {"profile": "office", "future_key": 1},
         "permissions": {"disableBypassPermissionsMode": True, "deny": ["Bash", "WebFetch", "Read(src/[abc]/**)"],
@@ -57,7 +57,7 @@ def test_effective_values_are_shown_and_secrets_masked(tmp_path):
     assert code == 0, out
     assert "profile" in out and "office" in out and "qwen-corp" in out
     assert "sk-supersecret" not in out and "***（已設定）" in out and "256000" in out
-    assert "PASSLEAK" not in out and "https://svc:***@10.0.0.1:8080/v1" in out
+    assert "PASS" not in out and "LEAK" not in out and "https://svc:***@10.0.0.1:8080/v1" in out
     assert "bypassPermissions" in out and "Bash、WebFetch、Read(src/[abc]/**)" in out and "Read([/red])" in out
     assert re.search(r"只用管理員的 allow／ask 規則\s+是", out) and re.search(r"只執行管理員的 hook\s+是", out)
     assert "giga-" in out and "（必要）" in out and "未知設定鍵 future_key" in out

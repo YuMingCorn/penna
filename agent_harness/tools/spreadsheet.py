@@ -251,19 +251,26 @@ def write_zip(path: Path, entries: list[tuple[str | zipfile.ZipInfo, str | bytes
     """先寫到同資料夾的暫存檔再換名：寫到一半失敗時，原本的檔案（若有）不受影響。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o666 & ~_umask()
+    if path.exists() and not os.access(path, os.W_OK):   # 唯讀屬性的檔案：先說清楚，不留暫存檔
+        raise PermissionError(13, "the file is read-only; clear its read-only attribute or write a new file",
+                              str(path))
     try:
         tmp = sibling_temp(path.parent, path.suffix)
     except PermissionError:
         raise PermissionError(13, "this account cannot create files in this folder", str(path.parent)) from None
     try:
-        os.chmod(tmp, mode)   # mkstemp 是 0600；改成一般新檔的權限，同事才讀得到共用資料夾裡的檔案
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
             for name, data in entries:
                 zf.writestr(name, data)
+        os.chmod(tmp, mode)   # 暫存檔是 0600；寫完才改成一般新檔的權限，同事才讀得到共用資料夾裡的檔案
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
-            os.unlink(tmp)
+            try:
+                os.chmod(tmp, 0o600)
+                os.unlink(tmp)
+            except OSError:
+                pass   # 清不掉暫存檔不能蓋掉真正的錯誤
 
 
 def sibling_temp(folder: Path, suffix: str = ".tmp") -> Path:

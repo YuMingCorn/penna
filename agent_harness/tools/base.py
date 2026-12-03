@@ -191,10 +191,10 @@ class ToolRegistry:
                 done.append(n)
         return done
 
-    def deferred_catalog(self) -> list[tuple[str, str]]:
-        """尚未啟用的延遲工具 (name, description)。"""
+    def deferred_catalog(self, hide: Callable[["Tool"], bool] | None = None) -> list[tuple[str, str]]:
+        """尚未啟用的延遲工具 (name, description)；hide 擋掉的不列出（啟用了也不會送給模型）。"""
         return [(t.name, t.description) for t in self.tools.values()
-                if t.defer and t.name not in self._activated]
+                if t.defer and t.name not in self._activated and not (hide is not None and hide(t))]
 
     def schemas(self, include_deferred: bool = True, hide: Callable[["Tool"], bool] | None = None) -> list[dict]:
         """hide：不送給模型的工具（例如被 deny 規則整個擋掉的）；依附它的工具（Tool.needs）一起隱藏。"""
@@ -237,9 +237,10 @@ def tool_search_tool(registry: ToolRegistry | None = None, max_results: int = 10
         if not query:
             return ToolOutput("Error: query is required", is_error=True)
         limit = int(args.get("max_results") or max_results)
-        found = _match_deferred(reg, query)[:max(1, limit)]
+        hide = getattr(getattr(getattr(ctx, "agent", None), "permissions", None), "hidden", None)
+        found = [t for t in _match_deferred(reg, query) if hide is None or not hide(t)][:max(1, limit)]
         if not found:
-            remaining = ", ".join(n for n, _ in reg.deferred_catalog()) or "(none)"
+            remaining = ", ".join(n for n, _ in reg.deferred_catalog(hide)) or "(none)"
             return ToolOutput(f"No deferred tools match {query!r}. Deferred tools: {remaining}")
         reg.activate([t.name for t in found])
         lines = [f"Activated {len(found)} tool(s); they are callable from the next turn:"]

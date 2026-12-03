@@ -25,7 +25,7 @@ def test_command_quotes_paths_and_pauses_on_failure(tmp_path):
 
 
 @pytest.mark.parametrize("folder, name", [
-    (Path(r"D:\月結"), "giga（月結）.lnk"), (Path("D:/"), "giga（D:）.lnk".replace(":", "_")),
+    (Path(r"D:\月結"), "giga（月結）.lnk"), (Path("D:/"), "giga（D）.lnk"),
 ])
 def test_names_are_valid_file_names(folder, name):
     assert shortcut_name(folder) == name
@@ -72,3 +72,20 @@ def test_cli_creates_the_shortcut_after_the_trust_check(tmp_path, monkeypatch, c
     assert made == [tmp_path.resolve()] and "已在桌面建立捷徑" in capsys.readouterr().out
     with pytest.raises(SystemExit, match="giga web"):
         main(["--shortcut", "--workdir", str(tmp_path)])
+
+
+def test_a_drive_root_keeps_its_closing_quote():
+    _, args = shortcut_command(Path("D:\\"), python=r"C:\py\python.exe")
+    assert args == r'/c ""C:\py\python.exe" -m agent_harness web --workdir "D:\." || pause"'
+
+
+@windows
+def test_same_named_folders_get_separate_shortcuts(tmp_path):
+    a, b = tmp_path / "finance" / "Reports", tmp_path / "admin" / "Reports"
+    a.mkdir(parents=True)
+    b.mkdir(parents=True)
+    first = create_shortcut(a, folder=tmp_path)
+    again = create_shortcut(a, folder=tmp_path)
+    second = create_shortcut(b, folder=tmp_path)
+    assert first == again == tmp_path / "giga（Reports）.lnk"
+    assert second == tmp_path / "giga（Reports - admin）.lnk"

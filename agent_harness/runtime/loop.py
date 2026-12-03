@@ -240,7 +240,7 @@ class AgentContext:
                                profile=self.profile)
         if self.project:
             blocks += self.project.section_texts(tool_names=self.tools.names())
-        deferred = self.tools.deferred_catalog()
+        deferred = self.tools.deferred_catalog(self.permissions.hidden if self.permissions is not None else None)
         if deferred:
             names = ", ".join(tname for tname, _ in deferred)
             blocks.append(("延遲載入工具目錄", f"<deferred-tools>Load via ToolSearch: {names}</deferred-tools>"))

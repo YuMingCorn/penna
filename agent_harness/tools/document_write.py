@@ -66,7 +66,11 @@ def _cell_text(value) -> tuple[str, bool]:
     if isinstance(value, float):   # 照給的位數顯示，不偷偷四捨五入（0.0375 不會變成 0.04）
         if not math.isfinite(value):
             raise DocumentWriteError(f"a table cell holds {value!r}; give a number or text")
-        return ("0" if value == 0 else f"{Decimal(repr(value)):,f}"), True
+        if value == 0:
+            return "0", True
+        if not 1e-6 <= abs(value) < 1e15:   # 太大或太小時用科學記號（和 Excel 一樣），不展開成幾百位
+            return repr(value), True
+        return f"{Decimal(repr(value)):,f}", True
     return str(value), False
 
 

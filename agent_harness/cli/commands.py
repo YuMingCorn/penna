@@ -828,7 +828,7 @@ def cmd_context(app: App, args: str) -> Result:
 
     for name, text in ctx.system_prompt_blocks():
         add(name, estimate_text(text))
-    schemas = ctx.tools.schemas()
+    schemas = ctx.tools.schemas(hide=ctx.permissions.hidden if ctx.permissions is not None else None)
     add(f"工具 schema（{len(schemas)} 個）", estimate_tokens(schemas))
     msgs = session.messages
     by_role: dict[str, int] = {}

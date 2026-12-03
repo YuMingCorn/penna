@@ -16,8 +16,10 @@ _BAD_NAME = re.compile(r'[\\/:*?"<>|]')
 _PS = (
     "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; "
     "$dir = if ($env:GIGA_LNK_DIR) { $env:GIGA_LNK_DIR } else { [Environment]::GetFolderPath('Desktop') }; "
-    "$path = Join-Path $dir $env:GIGA_LNK_NAME; "
-    "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($path); "
+    "$shell = New-Object -ComObject WScript.Shell; $path = Join-Path $dir $env:GIGA_LNK_NAME; "
+    "if ((Test-Path -LiteralPath $path) -and $shell.CreateShortcut($path).WorkingDirectory -ne $env:GIGA_LNK_WORKDIR) "
+    "{ $path = Join-Path $dir $env:GIGA_LNK_NAME2 }; "
+    "$s = $shell.CreateShortcut($path); "
     "$s.TargetPath = $env:GIGA_LNK_TARGET; $s.Arguments = $env:GIGA_LNK_ARGS; "
     "$s.WorkingDirectory = $env:GIGA_LNK_WORKDIR; $s.Description = $env:GIGA_LNK_DESC; $s.Save(); $path"
 )
@@ -33,11 +35,18 @@ def shortcut_command(workdir: Path, python: str | None = None) -> tuple[str, str
     if "%" in str(workdir) or "%" in python:
         raise ShortcutError(f"資料夾路徑含有 %，捷徑無法正確開啟：{workdir}")
     cmd = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe")
-    return cmd, f'/c ""{python}" -m agent_harness web --workdir "{workdir}" || pause"'
+    folder = str(workdir)
+    if folder.endswith("\\"):   # D:\ 結尾的反斜線會讓 \" 變成引號字元；D:\. 是同一個資料夾
+        folder += "."
+    return cmd, f'/c ""{python}" -m agent_harness web --workdir "{folder}" || pause"'
 
 
-def shortcut_name(workdir: Path) -> str:
-    label = _BAD_NAME.sub("_", workdir.name or workdir.drive or "giga").strip() or "giga"
+def shortcut_name(workdir: Path, with_parent: bool = False) -> str:
+    """with_parent：桌面上已有同名、但開別的資料夾的捷徑時，加上上一層資料夾名稱區分。"""
+    label = workdir.name or workdir.drive.rstrip(":") or "giga"
+    if with_parent and workdir.name:
+        label += f" - {workdir.parent.name or workdir.parent.drive.rstrip(':')}"
+    label = _BAD_NAME.sub("_", label).strip() or "giga"
     return f"giga（{label}）.lnk"
 
 
@@ -47,7 +56,8 @@ def create_shortcut(workdir: Path, folder: Path | None = None, run=subprocess.ru
         raise ShortcutError("目前只支援 Windows 的桌面捷徑。")
     workdir = Path(workdir).resolve()
     target, arguments = shortcut_command(workdir)
-    env = dict(os.environ, GIGA_LNK_NAME=shortcut_name(workdir), GIGA_LNK_TARGET=target, GIGA_LNK_ARGS=arguments,
+    env = dict(os.environ, GIGA_LNK_NAME=shortcut_name(workdir), GIGA_LNK_NAME2=shortcut_name(workdir, True),
+               GIGA_LNK_TARGET=target, GIGA_LNK_ARGS=arguments,
                GIGA_LNK_WORKDIR=str(workdir), GIGA_LNK_DESC=f"用 giga 處理 {workdir} 裡的檔案（瀏覽器介面）",
                GIGA_LNK_DIR=str(folder) if folder else "")
     done = run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS], env=env,

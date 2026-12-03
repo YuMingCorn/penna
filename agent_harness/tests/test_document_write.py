@@ -91,7 +91,7 @@ def test_is_an_edit_tool_with_a_path():
 
 
 @pytest.mark.parametrize("value, shown", [
-    (0.0375, "0.0375"), (1234.5678, "1,234.5678"), (0.125, "0.125"), (1e-9, "0.000000001"),
+    (0.0375, "0.0375"), (1234.5678, "1,234.5678"), (0.125, "0.125"), (1e-9, "1e-09"), (0.000001, "0.000001"),
     (-0.0, "0"), (-1500.25, "-1,500.25"), (7, "7"),
 ])
 def test_numbers_keep_the_digits_given(tmp_path, value, shown):
@@ -134,3 +134,24 @@ def test_a_name_clash_picks_another_temporary_name(tmp_path, monkeypatch):
     monkeypatch.setattr(sheet.os, "open", clash_once)
     assert write(tmp_path).startswith("Wrote") and len(tries) == 2
     assert [p.name for p in tmp_path.iterdir()] == ["memo.docx"]
+
+
+@pytest.mark.parametrize("value, shown", [(1.5e300, "1.5e+300"), (5e-324, "5e-324"), (123456789012345.0, "123,456,789,012,345.0")])
+def test_extreme_numbers_stay_short(tmp_path, value, shown):
+    write(tmp_path, blocks=[{"type": "table", "rows": [[value]], "header": False}])
+    with zipfile.ZipFile(tmp_path / "memo.docx") as zf:
+        assert f">{shown}<" in zf.read("word/document.xml").decode()
+
+
+def test_a_read_only_file_is_named_and_nothing_is_left_behind(tmp_path):
+    import os
+    import stat
+
+    assert write(tmp_path).startswith("Wrote")
+    os.chmod(tmp_path / "memo.docx", stat.S_IREAD)
+    try:
+        out = write(tmp_path, overwrite=True)
+        assert "read-only" in out and "memo.docx" in out
+        assert [p.name for p in tmp_path.iterdir()] == ["memo.docx"]
+    finally:
+        os.chmod(tmp_path / "memo.docx", stat.S_IREAD | stat.S_IWRITE)

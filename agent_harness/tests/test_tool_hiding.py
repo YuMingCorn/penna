@@ -48,3 +48,18 @@ def test_office_profile_has_no_task_or_worktree_tools(tmp_path, managed, monkeyp
     coding, _, _ = _build(tmp_path, monkeypatch)
     assert "TaskCreate" not in office.tools.names() and "MergeTaskWorktree" not in office.tools.names()
     assert "TaskCreate" in coding.tools.names()
+
+
+
+@pytest.mark.asyncio
+async def test_hidden_deferred_tools_are_not_offered_or_activated(tmp_path):
+    from agent_harness.tools.base import ToolContext
+    from agent_harness.tools.bash import JobManager
+
+    perms = PermissionEngine.from_strings(tmp_path, "default", deny=["Read"])
+    ctx = AgentContext(workdir=tmp_path, model=FakeModel(text("ok")), permissions=perms)
+    assert "SymbolOutline" not in ctx.system_prompt()
+    search = ctx.tools.get("ToolSearch")
+    out = await search.run({"query": "select:SymbolOutline"}, ToolContext(tmp_path, "lead", JobManager(), agent=ctx))
+    assert out.content.endswith("Deferred tools: (none)")
+    assert "SymbolOutline" not in names(ctx.tools.schemas(include_deferred=False, hide=perms.hidden))
