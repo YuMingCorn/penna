@@ -262,8 +262,8 @@ const PREVIEWS = {
   },
   Write: (a) => [block("內容：", a.content, 3000)],
   Edit: (a) => [block("原本的文字：", a.old_string, 2000), block(a.replace_all ? "全部改成：" : "改成：", a.new_string, 2000)],
-  Bash: (a) => [block(a.run_in_background ? "在背景執行：" : "", a.command, 4000)]
-    .concat(a.timeout ? [line("時間上限：" + text(a.timeout) + " 毫秒")] : []),
+  Bash: (a) => [block(a.run_in_background === true ? "在背景執行：" : "", a.command, 4000)]
+    .concat(a.timeout ? [line("時間上限：" + text(a.timeout) + " 秒")] : []),   // Bash 的 timeout 單位是秒
   WebFetch: (a) => [block("", a.url, 1000)],
 };
 function askCard(e) {

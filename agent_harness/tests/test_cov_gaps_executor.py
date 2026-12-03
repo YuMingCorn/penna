@@ -42,9 +42,10 @@ class FakeHooks:
 class FakePerms:
     def __init__(self):
         self.remembered = []
+        self.suggestions = []
 
     def suggest_rules(self, tool, args):
-        return []
+        return self.suggestions
 
     def persists(self, tool):
         return False
@@ -325,10 +326,27 @@ async def test_user_answer_allow_and_remember_updates_permissions(tmp_path):
         return PermissionResult(True, "", remember=True)
 
     ex = _make(tmp_path, _tool(), check=ask, can_use_tool=user)
+    ex.agent.permissions.suggestions = ["Read"]
     events = await _drain(ex, [_call(0)])
     assert ex.agent.permissions.remembered == [{"x": "1"}]
     assert _results_of(events)[0].content == "ran Read 1"
     assert any(isinstance(e, ev.PermissionRequest) for e in events)
+
+
+
+@pytest.mark.asyncio
+async def test_always_is_not_remembered_when_it_was_not_offered(tmp_path):
+    """網頁可以送任何回答：沒有提供「一律允許」的呼叫（例如 rm）就算回答 always 也不記。"""
+    async def ask(tool, args, messages):
+        return Decision("ask", "confirm")
+
+    async def user(req):
+        return PermissionResult(True, "", remember=True)
+
+    ex = _make(tmp_path, _tool(), check=ask, can_use_tool=user)
+    events = await _drain(ex, [_call(0)])
+    assert ex.agent.permissions.remembered == []
+    assert _results_of(events)[0].content == "ran Read 1"
 
 
 # ---------- checkpoints ----------

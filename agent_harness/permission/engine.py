@@ -287,8 +287,9 @@ class PermissionEngine:
             return False
         if not parts:
             return False
-        name = parts[-1].lower()
-        return (parts[0].lower() in PROTECTED_DIRS or name in PROTECTED_NAMES
+        parts = [p.split(":")[0].lower() for p in parts]   # AGENTS.md:x 是同一個檔案的資料流
+        name = parts[-1]
+        return (any(p in PROTECTED_DIRS for p in parts[:-1]) or name in PROTECTED_NAMES   # sub/.git/hooks 也算
                 or name == ".env" or name.startswith(".env."))
 
     def _rule_check(self, tool: Tool, args: dict) -> Decision | None:
@@ -398,6 +399,8 @@ class PermissionEngine:
             if source is not None and not self._inside(READ_PROBE, source):
                 return Decision("ask", "讀取工作區之外的路徑", "default")
             if self.effective_mode == "acceptEdits":
+                if self._protected(tool, args):   # .git/hooks、giga 設定、.env：自動接受修改的模式也要問
+                    return Decision("ask", "修改 giga 設定、git 或 .env 這類檔案", "default")
                 return Decision("allow", "acceptEdits 模式", "mode")
             return Decision("ask", "修改檔案", "default")
         if tool.kind == "web":
@@ -444,6 +447,8 @@ class PermissionEngine:
             source = self._read_source(tool, args)
             if source is not None and not self._inside(READ_PROBE, source):
                 return []   # 來源檔在工作資料夾外：記住 Edit 也不會讓下一次不問
+            if self._protected(tool, args):
+                return []   # giga 設定、git、.env：按鈕規則不涵蓋，提供了也沒用
             return [Rule("Edit", "./**")] if self._inside(tool, args) else []
         if tool.kind in NO_ALWAYS_KINDS:
             return []

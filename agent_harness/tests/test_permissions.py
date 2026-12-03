@@ -215,7 +215,8 @@ def test_always_allowing_an_edit_covers_only_the_workspace(tmp_path):
 
 
 @pytest.mark.parametrize("name", [".agent/settings.local.json", ".git/hooks/pre-commit", ".env", ".env.local",
-                                  "AGENTS.md", "sub/AGENTS.md", "agent.md"])
+                                  "AGENTS.md", "sub/AGENTS.md", "agent.md", "sub/.git/hooks/pre-commit",
+                                  "sub/.agent/settings.local.json", "AGENTS.md:x", ".GIT/hooks/x"])
 def test_always_allow_does_not_cover_giga_settings_git_or_env(tmp_path, name):
     """「一律允許」按鈕不涵蓋會改變 giga 行為或之後會執行的檔案：每次都問。設定檔裡管理者寫的 allow 規則仍有效。"""
     e = eng(tmp_path)
@@ -239,3 +240,13 @@ def test_no_always_when_the_source_workbook_is_outside(tmp_path):
     args = {"source": str(tmp_path.parent / "x.xlsx"), "file_path": "out.xlsx", "cells": []}
     assert e.suggest_rules(T.get("UpdateSpreadsheet"), args) == []
     assert [str(r) for r in e.suggest_rules(T.get("UpdateSpreadsheet"), {**args, "source": "in.xlsx"})] == ["Edit(./**)"]
+
+
+
+def test_protected_files_get_no_always_and_ask_in_accept_edits(tmp_path):
+    e = eng(tmp_path)
+    assert e.suggest_rules(T.get("Write"), {"file_path": ".git/hooks/pre-commit", "content": "x"}) == []
+    accept = eng(tmp_path, mode="acceptEdits")
+    assert v(accept, "Write", file_path="report.txt", content="x") == "allow"
+    assert v(accept, "Write", file_path=".git/hooks/pre-commit", content="x") == "ask"
+    assert v(accept, "Write", file_path="AGENTS.md", content="x") == "ask"

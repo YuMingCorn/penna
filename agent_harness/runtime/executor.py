@@ -451,7 +451,7 @@ class StreamingToolExecutor:
                     yield e
                 ans = await self.can_use_tool(req)
                 source = "user"
-            if ans.allow and ans.remember:
+            if ans.allow and ans.remember and req.suggestion:   # 只記有提供「一律允許」的呼叫（網頁可以送任何回答）
                 perms.remember(tool, c.args)
             c.allowed = ans.allow
             reason = ans.message or ("" if ans.allow else "使用者拒絕")
