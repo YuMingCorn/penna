@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 
 from .base import Tool, ToolContext, _async, _rel, obj, resolve_path, truncate
+from .documents import BINARY_DOCUMENTS, DocumentError, decode_text, document_lines, looks_binary
 
 MAX_MATCHES = 200
 
@@ -21,20 +22,40 @@ MAX_MATCHES = 200
 def _read(args: dict, ctx: ToolContext) -> str:
     p = resolve_path(ctx.workdir, args["file_path"])
     offset, limit = int(args.get("offset") or 1), int(args.get("limit") or 2000)
+    note = ""
     try:
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = document_lines(p)
+        if lines is None:
+            data = p.read_bytes()
+            if looks_binary(data):
+                return f"Error: {args['file_path']} is a binary file ({len(data)} bytes); Read shows text only."
+            text, encoding = decode_text(data)
+            lines = text.splitlines()
+            if encoding not in ("utf-8", "utf-8-sig"):
+                note = f"\n(decoded as {encoding}; Edit only works on UTF-8 files)"
+        else:
+            note = f"\n(text extracted from {p.suffix.lower()}; Write/Edit cannot change this file)"
     except OSError as e:
+        return f"Error: {e}"
+    except DocumentError as e:
         return f"Error: {e}"
     _remember_mtime(ctx, p)
     if not lines:
-        return "(empty file)"
+        return "(empty file)" + note
     start = max(offset, 1) - 1
     chunk = lines[start:start + limit]
     body = "\n".join(f"{i:>6}\t{line}" for i, line in enumerate(chunk, start + 1))
     rest = len(lines) - (start + len(chunk))
     if rest > 0:
         body += f"\n... ({rest} more lines; use offset={start + len(chunk) + 1})"
-    return truncate(body)
+    return truncate(body) + note
+
+
+def _refuse_document(p: Path) -> str:
+    if p.suffix.lower() not in BINARY_DOCUMENTS:
+        return ""
+    return (f"Error: {p.suffix.lower()} is a binary document format; writing text into it would corrupt the file. "
+            "Write a .csv or .md file instead, or produce the document with a script.")
 
 
 def _syntax_diagnostic(p: Path, text: str) -> str:
@@ -69,6 +90,8 @@ def _syntax_diagnostic(p: Path, text: str) -> str:
 def _write(args: dict, ctx: ToolContext) -> str:
     p = resolve_path(ctx.workdir, args["file_path"])
     content = args.get("content", "")
+    if refusal := _refuse_document(p):
+        return refusal
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
@@ -270,6 +293,8 @@ def _edit(args: dict, ctx: ToolContext) -> str:
     path_s = args["file_path"]
     old, new = args.get("old_string", ""), args.get("new_string", "")
     replace_all = bool(args.get("replace_all"))
+    if refusal := _refuse_document(p):
+        return refusal
     try:
         # 以位元組讀寫，保留原檔的行尾格式（不讓 Python 做換行轉換）
         text = p.read_bytes().decode("utf-8")
@@ -552,7 +577,9 @@ def _with_context(rel: str, lines: list[str], hits: list[int], context: int) -> 
 
 def file_tools() -> list[Tool]:
     return [
-        Tool("Read", "Read a text file. Output lines are prefixed with line numbers (cat -n style).",
+        Tool("Read", ("Read a text file, or the text of an Excel (.xlsx), Word (.docx), PowerPoint (.pptx) or PDF file. "
+                      "Output lines are prefixed with line numbers (cat -n style). Excel rows keep their sheet row "
+                      "numbers and column letters; dates show as YYYY-MM-DD and formulas as [=...]."),
              obj({"file_path": {"type": "string", "description": "Path, relative to the workspace or absolute."},
                   "offset": {"type": "integer", "description": "1-based line to start from."},
                   "limit": {"type": "integer", "description": "Max lines to return (default 2000)."}},

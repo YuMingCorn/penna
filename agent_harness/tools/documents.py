@@ -1,0 +1,401 @@
+"""把 Office 文件與 PDF 轉成文字行，讓 Read 工具能讀給模型看。
+
+xlsx、docx、pptx 是 zip 包 XML，用標準函式庫解析；PDF 交給 pypdf。
+每個讀取函式回傳文字行，Read 再用原本的 offset / limit 分頁。
+"""
+
+from __future__ import annotations
+
+import posixpath
+import re
+import zipfile
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Callable, Iterator
+from xml.etree import ElementTree as ET
+
+MAX_XML_BYTES = 256 * 1024 * 1024
+MAX_LINES = 200_000
+
+LEGACY_FORMATS = {
+    ".xls": ".xlsx", ".doc": ".docx", ".ppt": ".pptx",
+}
+
+_BUILTIN_DATE_FMTS = set(range(14, 23)) | set(range(27, 37)) | set(range(45, 48)) | set(range(50, 59)) \
+    | set(range(71, 82))
+_EPOCH_1900 = datetime(1899, 12, 30)
+_EPOCH_1904 = datetime(1904, 1, 1)
+_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_REL_NS_STRICT = "http://purl.oclc.org/ooxml/officeDocument/relationships"
+
+
+class DocumentError(Exception):
+    pass
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _xml(zf: zipfile.ZipFile, name: str) -> ET.Element:
+    try:
+        info = zf.getinfo(name)
+    except KeyError as e:
+        raise DocumentError(f"missing part {name}") from e
+    if info.file_size > MAX_XML_BYTES:
+        raise DocumentError(f"part {name} is too large ({info.file_size} bytes)")
+    return ET.fromstring(zf.read(info))
+
+
+def _rels(zf: zipfile.ZipFile, part: str) -> dict[str, str]:
+    folder, base = posixpath.split(part)
+    rels_name = posixpath.join(folder, "_rels", base + ".rels")
+    if rels_name not in zf.namelist():
+        return {}
+    out = {}
+    for rel in _xml(zf, rels_name):
+        target = rel.get("Target", "")
+        if rel.get("TargetMode") == "External":
+            continue
+        path = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join(folder, target))
+        out[rel.get("Id", "")] = path
+    return out
+
+
+def _rel_id(el: ET.Element) -> str:
+    return el.get(f"{{{_REL_NS}}}id") or el.get(f"{{{_REL_NS_STRICT}}}id") or ""
+
+
+def _text_of(el: ET.Element, skip: frozenset[str] = frozenset()) -> str:
+    parts = []
+    for node in el.iter():
+        name = _local(node.tag)
+        if name in skip:
+            continue
+        if name == "t" and node.text:
+            parts.append(node.text)
+        elif name == "tab":
+            parts.append("\t")
+        elif name in ("br", "cr"):
+            parts.append("\n")
+    return "".join(parts)
+
+
+def _number(raw: str) -> str:
+    try:
+        x = float(raw)
+    except ValueError:
+        return raw
+    if x.is_integer() and abs(x) < 1e15:
+        return str(int(x))
+    return f"{x:.15g}"
+
+
+def _is_date_format(code: str) -> bool:
+    if code.lower() == "general":
+        return False
+    stripped = re.sub(r'"[^"]*"|\\.|_.|\*.', "", code)
+    stripped = re.sub(r"\[(?![hms]+\])[^\]]*\]", "", stripped, flags=re.IGNORECASE).lower()
+    stripped = stripped.split(";")[0]
+    if re.search(r"[ydhse]", stripped.replace("e+", "").replace("e-", "")):
+        return True
+    return "m" in stripped and not re.search(r"[0#?]", stripped)
+
+
+def _serial_to_text(serial: float, date1904: bool) -> str:
+    when = (_EPOCH_1904 if date1904 else _EPOCH_1900) + timedelta(seconds=round(serial * 86400))
+    if serial < 1:
+        return when.strftime("%H:%M:%S")
+    if when.hour == when.minute == when.second == 0:
+        return when.strftime("%Y-%m-%d")
+    return when.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _col_index(ref: str) -> int:
+    n = 0
+    for ch in ref:
+        if not ch.isalpha():
+            break
+        n = n * 26 + (ord(ch.upper()) - 64)
+    return n
+
+
+def _col_name(index: int) -> str:
+    name = ""
+    while index:
+        index, rem = divmod(index - 1, 26)
+        name = chr(65 + rem) + name
+    return name
+
+
+def _shared_strings(zf: zipfile.ZipFile, part: str | None) -> list[str]:
+    if not part or part not in zf.namelist():
+        return []
+    return [_text_of(si, frozenset({"rPh"})) for si in _xml(zf, part) if _local(si.tag) == "si"]
+
+
+def _date_styles(zf: zipfile.ZipFile, part: str | None) -> set[int]:
+    if not part or part not in zf.namelist():
+        return set()
+    root = _xml(zf, part)
+    custom: dict[int, str] = {}
+    dates: set[int] = set()
+    for el in root:
+        if _local(el.tag) == "numFmts":
+            for fmt in el:
+                custom[int(fmt.get("numFmtId", "0"))] = fmt.get("formatCode", "")
+        elif _local(el.tag) == "cellXfs":
+            for i, xf in enumerate(x for x in el if _local(x.tag) == "xf"):
+                fid = int(xf.get("numFmtId", "0"))
+                if fid in _BUILTIN_DATE_FMTS or (fid in custom and _is_date_format(custom[fid])):
+                    dates.add(i)
+    return dates
+
+
+def _cell_value(c: ET.Element, strings: list[str], dates: set[int], date1904: bool) -> str:
+    kind = c.get("t", "n")
+    v = f = None
+    inline = ""
+    for child in c:
+        name = _local(child.tag)
+        if name == "v":
+            v = child.text or ""
+        elif name == "f":
+            f = child.text
+        elif name == "is":
+            inline = _text_of(child, frozenset({"rPh"}))
+    if kind == "s" and v is not None:
+        try:
+            value = strings[int(v)]
+        except (ValueError, IndexError):
+            value = v
+    elif kind == "inlineStr":
+        value = inline
+    elif kind == "b":
+        value = "TRUE" if v == "1" else "FALSE"
+    elif kind in ("str", "e"):
+        value = v or ""
+    elif v is None or v == "":
+        value = ""
+    elif int(c.get("s", "0") or 0) in dates:
+        try:
+            value = _serial_to_text(float(v), date1904)
+        except (ValueError, OverflowError):
+            value = _number(v)
+    else:
+        value = _number(v)
+    value = value.replace("\r\n", "\n").replace("\n", " / ").replace("\t", " ")
+    return f"{value} [={f}]" if f else value
+
+
+def _sheet_rows(zf: zipfile.ZipFile, part: str, strings: list[str], dates: set[int],
+                date1904: bool) -> Iterator[tuple[int, list[str]]]:
+    info = zf.getinfo(part)
+    if info.file_size > MAX_XML_BYTES:
+        raise DocumentError(f"sheet {part} is too large ({info.file_size} bytes)")
+    with zf.open(info) as fh:
+        row_no = 0
+        for _, el in ET.iterparse(fh, events=("end",)):
+            if _local(el.tag) != "row":
+                continue
+            row_no = int(el.get("r") or row_no + 1)
+            cells: list[str] = []
+            for c in el:
+                if _local(c.tag) != "c":
+                    continue
+                col = _col_index(c.get("r", "")) or len(cells) + 1
+                value = _cell_value(c, strings, dates, date1904)
+                if value:
+                    cells.extend([""] * (col - 1 - len(cells)))
+                    cells.append(value)
+            el.clear()
+            if cells:
+                yield row_no, cells
+
+
+def read_xlsx(path: Path) -> list[str]:
+    with zipfile.ZipFile(path) as zf:
+        book_part = next((n for n in ("xl/workbook.xml",) if n in zf.namelist()), None)
+        if book_part is None:
+            raise DocumentError("not an Excel workbook (xl/workbook.xml missing)")
+        book = _xml(zf, book_part)
+        rels = _rels(zf, book_part)
+        date1904 = any(_local(el.tag) == "workbookPr" and el.get("date1904") in ("1", "true") for el in book)
+        names = zf.namelist()
+        strings = _shared_strings(zf, next((p for p in rels.values() if p.endswith("sharedStrings.xml")), None))
+        dates = _date_styles(zf, next((p for p in rels.values() if p.endswith("styles.xml")), None))
+        lines: list[str] = []
+        sheets = [el for el in book.iter() if _local(el.tag) == "sheet"]
+        for sheet in sheets:
+            title = sheet.get("name", "?")
+            state = sheet.get("state", "visible")
+            part = rels.get(_rel_id(sheet), "")
+            if part not in names:
+                lines.append(f'=== Sheet "{title}" (not a worksheet; skipped) ===')
+                continue
+            rows = list(_sheet_rows(zf, part, strings, dates, date1904))
+            hidden = f", {state}" if state != "visible" else ""
+            if not rows:
+                lines.append(f'=== Sheet "{title}" (empty{hidden}) ===')
+                continue
+            width = max(len(cells) for _, cells in rows)
+            lines.append(f'=== Sheet "{title}" (rows {rows[0][0]}-{rows[-1][0]}, columns A-{_col_name(width)}'
+                         f"{hidden}) ===")
+            lines.append("row\t" + "\t".join(_col_name(i) for i in range(1, width + 1)))
+            for row_no, cells in rows:
+                lines.append(f"{row_no}\t" + "\t".join(cells))
+                if len(lines) >= MAX_LINES:
+                    lines.append(f"... (stopped after {MAX_LINES} lines)")
+                    return lines
+        return lines
+
+
+def _attr(el: ET.Element, name: str) -> str:
+    return next((v for k, v in el.attrib.items() if _local(k) == name), "")
+
+
+def _docx_style_names(zf: zipfile.ZipFile) -> dict[str, str]:
+    """styleId -> 內建英文名稱。中文版 Word 的 styleId 是 "1"、"2"，但 name 仍是 "heading 1"。"""
+    if "word/styles.xml" not in zf.namelist():
+        return {}
+    names = {}
+    for style in _xml(zf, "word/styles.xml"):
+        if _local(style.tag) == "style":
+            label = next((_attr(x, "val") for x in style if _local(x.tag) == "name"), "")
+            names[_attr(style, "styleId")] = label
+    return names
+
+
+def _docx_block(el: ET.Element, lines: list[str], styles: dict[str, str]) -> None:
+    name = _local(el.tag)
+    if name == "p":
+        style = ""
+        numbered = False
+        for ppr in (x for x in el if _local(x.tag) == "pPr"):
+            for prop in ppr:
+                if _local(prop.tag) == "pStyle":
+                    style_id = _attr(prop, "val")
+                    style = styles.get(style_id) or style_id
+                elif _local(prop.tag) == "numPr":
+                    numbered = True
+        text = _text_of(el)
+        if not text.strip():
+            if lines and lines[-1] != "":
+                lines.append("")
+            return
+        level = re.match(r"(?i)heading\s*(\d)", style)
+        if level:
+            text = "#" * int(level.group(1)) + " " + text
+        elif style.lower() == "title":
+            text = "# " + text
+        elif numbered:
+            text = "- " + text
+        lines.extend(text.split("\n"))
+    elif name == "tbl":
+        for tr in (x for x in el if _local(x.tag) == "tr"):
+            cells = [" ".join(_text_of(tc).split()) for tc in tr if _local(tc.tag) == "tc"]
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
+    elif name == "sdt":
+        for content in (x for x in el if _local(x.tag) == "sdtContent"):
+            for child in content:
+                _docx_block(child, lines, styles)
+
+
+def read_docx(path: Path) -> list[str]:
+    with zipfile.ZipFile(path) as zf:
+        root = _xml(zf, "word/document.xml")
+        styles = _docx_style_names(zf)
+        body = next((el for el in root if _local(el.tag) == "body"), None)
+        lines: list[str] = []
+        for el in body if body is not None else []:
+            _docx_block(el, lines, styles)
+        while lines and lines[-1] == "":
+            lines.pop()
+        return lines
+
+
+def read_pptx(path: Path) -> list[str]:
+    with zipfile.ZipFile(path) as zf:
+        pres = _xml(zf, "ppt/presentation.xml")
+        rels = _rels(zf, "ppt/presentation.xml")
+        order = [rels.get(_rel_id(el), "") for el in pres.iter() if _local(el.tag) == "sldId"]
+        lines: list[str] = []
+        for n, part in enumerate((p for p in order if p in zf.namelist()), 1):
+            lines.append(f"=== Slide {n} ===")
+            for para in (el for el in _xml(zf, part).iter() if _local(el.tag) == "p"):
+                text = _text_of(para)
+                if text.strip():
+                    lines.extend(text.split("\n"))
+        return lines
+
+
+def read_pdf(path: Path) -> list[str]:
+    try:
+        from pypdf import PdfReader
+        from pypdf.errors import PdfReadError
+    except ImportError as e:
+        raise DocumentError("reading PDF needs the pypdf package (pip install pypdf)") from e
+    try:
+        reader = PdfReader(path)
+        if reader.is_encrypted and not reader.decrypt(""):
+            raise DocumentError("the PDF is password-protected")
+        lines: list[str] = []
+        found_text = False
+        for n, page in enumerate(reader.pages, 1):
+            text = page.extract_text() or ""
+            found_text = found_text or bool(text.strip())
+            lines.append(f"=== Page {n} ===")
+            lines.extend(text.splitlines())
+    except PdfReadError as e:
+        raise DocumentError(f"cannot read PDF: {e}") from e
+    if not found_text:
+        lines.append("(no text layer: this looks like a scanned PDF; text recognition (OCR) is not available)")
+    return lines
+
+
+READERS: dict[str, Callable[[Path], list[str]]] = {
+    ".xlsx": read_xlsx, ".xlsm": read_xlsx, ".xltx": read_xlsx, ".xltm": read_xlsx,
+    ".docx": read_docx, ".docm": read_docx, ".dotx": read_docx,
+    ".pptx": read_pptx, ".pptm": read_pptx,
+    ".pdf": read_pdf,
+}
+
+BINARY_DOCUMENTS = frozenset(READERS) | frozenset(LEGACY_FORMATS)
+
+
+def document_lines(path: Path) -> list[str] | None:
+    """副檔名是支援的文件格式時回傳文字行；不是文件格式回傳 None。讀不了就丟 DocumentError。"""
+    suffix = path.suffix.lower()
+    if suffix in LEGACY_FORMATS:
+        raise DocumentError(f"the old binary {suffix} format is not supported; save it as "
+                            f"{LEGACY_FORMATS[suffix]} first")
+    reader = READERS.get(suffix)
+    if reader is None:
+        return None
+    try:
+        return reader(path)
+    except zipfile.BadZipFile as e:
+        raise DocumentError(f"not a valid {suffix} file ({e})") from e
+    except ET.ParseError as e:
+        raise DocumentError(f"broken XML inside {suffix} file ({e})") from e
+
+
+def decode_text(data: bytes) -> tuple[str, str]:
+    """猜文字檔編碼：BOM、UTF-8、cp950（Big5，台灣 Excel 匯出的 CSV 常見），最後 UTF-8 取代亂碼。"""
+    if data.startswith(b"\xef\xbb\xbf"):
+        return data[3:].decode("utf-8", errors="replace"), "utf-8-sig"
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace"), "utf-16"
+    try:
+        return data.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    try:
+        return data.decode("cp950"), "cp950"
+    except UnicodeDecodeError:
+        return data.decode("utf-8", errors="replace"), "utf-8 (invalid bytes replaced)"
+
+
+def looks_binary(data: bytes) -> bool:
+    return b"\x00" in data[:8192] and not data.startswith((b"\xff\xfe", b"\xfe\xff"))
