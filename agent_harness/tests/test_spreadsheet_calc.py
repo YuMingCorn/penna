@@ -60,6 +60,21 @@ def test_big5_csv_with_thousands_separators_and_bracket_negatives(tmp_path):
     assert "B5='約 5 元'" in out
 
 
+@pytest.mark.parametrize("value, counted", [
+    ("(-5)", False), ("٣", False), ("१२", False), (".5", True), ("-.5", True), ("5.", True), ("(5)", True),
+])
+def test_csv_numbers_are_ascii_and_brackets_hold_no_sign(tmp_path, value, counted):
+    (tmp_path / "x.csv").write_text(f"v\n{value}\n", encoding="utf-8")
+    out = calc(tmp_path, file_path="x.csv", ranges=["A2"])
+    assert out.startswith("A2: 1 numbers") == counted
+
+
+def test_a_number_condition_matches_like_sumif(tmp_path):
+    build_xlsx(tmp_path / "t.xlsx", [{"name": "S", "rows": [["k", "v"], [1.0, 10], [2, 20], [1, 5]]}])
+    out = calc(tmp_path, file_path="t.xlsx", ranges=["B2:B4"], match_column="A", match_value=1)
+    assert "2 numbers, sum 15" in out
+
+
 @pytest.mark.parametrize("args, message", [
     ({"ranges": ["C2:C9"], "sheet": "Nope"}, "sheets are: 銷貨"),
     ({"ranges": ["2:9"], "sheet": "銷貨"}, "must look like"),

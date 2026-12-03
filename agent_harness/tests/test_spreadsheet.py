@@ -102,7 +102,9 @@ def test_long_whole_numbers_keep_every_digit_as_text(tmp_path):
 
 @pytest.mark.parametrize("formula", ["=SUM(A1,B1)", "=IF(A1=\"a;b\",1,2)", "='Q1 (draft)'!A1", "={1;2;3}",
                                      "=HYPERLINK(\"https://intranet/x\",\"x\")", "=SUM(Tbl1[Amt])",
-                                     "=Tbl1[[#This Row],[Amt]]*2", "='It''s'!A1", "=A1%", "=\"\""])
+                                     "=Tbl1[[#This Row],[Amt]]*2", "='It''s'!A1", "=A1%", "=\"\"",
+                                     "=A1&\"x\"", "=A1<>\"\"", "=A1=\"done\"", "=TEXT(A1,\"0.0\")&\"%\"",
+                                     "=A1&\"(\"", "=A1&\"[1]\"", "=B2&\" \"&C2"])
 def test_valid_formulas_are_kept(tmp_path, formula):
     assert write(tmp_path, sheets=[{"name": "A", "rows": [[formula]]}]).startswith("Wrote")
 

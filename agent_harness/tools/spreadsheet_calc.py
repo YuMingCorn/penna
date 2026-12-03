@@ -24,7 +24,9 @@ from .documents import (MAX_XML_BYTES, DocumentError, _col_index, _col_name, _da
 MAX_GROUPS = 1000
 _RANGE = re.compile(r"^([A-Z]{1,3})([0-9]*)(?::([A-Z]{1,3})([0-9]*))?$")
 # CSV 裡的金額是文字：允許千分位、正負號與會計格式的括號負數，例如 (1,200.50)
-_CSV_NUMBER = re.compile(r"^\(?[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\)?$")
+# 只認 ASCII 數字（\d 也會比對到阿拉伯文、印度文數字）；(1,200.00) 是負數，括號裡不能再有正負號
+_CSV_DIGITS = r"(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]*)?|\.[0-9]+)"
+_CSV_NUMBER = re.compile(rf"^(?:\({_CSV_DIGITS}\)|[-+]?{_CSV_DIGITS})$")
 
 
 @dataclass
@@ -73,6 +75,8 @@ def _xlsx_cells(path: Path, sheet: str) -> tuple[str, Iterator[tuple[int, int, C
     book = _xml(zf, "xl/workbook.xml")
     rels = _rels(zf, "xl/workbook.xml")
     sheets = {el.get("name", ""): rels.get(_rel_id(el), "") for el in book.iter() if _local(el.tag) == "sheet"}
+    if not sheet.strip() and len(sheets) == 1:   # 只有一張工作表時不必指定
+        sheet = next(iter(sheets))
     name = next((n for n in sheets if n.lower() == sheet.strip().lower()), None)
     if name is None:
         zf.close()
@@ -130,6 +134,8 @@ def _xlsx_cell(c: ET.Element, strings: list[str], dates: set[int], date1904: boo
         number = _excel_decimal(v)
     except (ValueError, InvalidOperation):
         return Cell("text", v)
+    if not number.is_finite():   # Excel 不會存 NaN 或 inf；別的程式寫的就當成文字回報
+        return Cell("text", v)
     if int(c.get("s", "0") or 0) in dates:
         return Cell("date", _serial_to_text(float(v), date1904) or _number(v))
     return Cell("number", _number(v), number, cached_formula=bool(f))
@@ -142,7 +148,7 @@ def _csv_cells(path: Path) -> Iterator[tuple[int, int, Cell]]:
             value = raw.strip()
             if not value:
                 yield row_no, col, Cell("blank", "")
-            elif _CSV_NUMBER.match(value) and value.count("(") == value.count(")"):
+            elif _CSV_NUMBER.match(value):
                 number = Decimal(value.strip("()").replace(",", ""))
                 yield row_no, col, Cell("number", value, -number if value.startswith("(") else number)
             else:
@@ -220,13 +226,22 @@ def aggregate(path: Path, sheet: str, ranges: list[str], match_column: str = "",
         if lo <= row <= hi and col in wanted:
             rows.setdefault(row, {})[col] = cell
     target = str(match_value).strip().casefold() if match_value is not None else None
+    try:   # 像 SUMIF：條件是數字時，1 也比對得到 1.0
+        target_number = Decimal(target.replace(",", "")) if target is not None else None
+    except InvalidOperation:
+        target_number = None
+
+    def matches(cell: Cell) -> bool:
+        if target_number is not None and target_number.is_finite() and cell.value is not None:
+            return cell.value == target_number
+        return cell.text.strip().casefold() == target
+
     out, matched_rows = [], 0
     for label, (r1, c1, r2, c2) in parsed:
         stats, groups = Stats(), {}
         for row in sorted(r for r in rows if r1 <= r <= r2):
             cells_in_row = rows[row]
-            if target is not None and cells_in_row.get(key_cols["match_column"], Cell("blank", "")).text.strip(
-                    ).casefold() != target:
+            if target is not None and not matches(cells_in_row.get(key_cols["match_column"], Cell("blank", ""))):
                 continue
             matched_rows += 1
             for col in range(c1, c2 + 1):

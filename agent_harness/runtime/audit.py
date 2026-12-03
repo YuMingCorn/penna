@@ -30,7 +30,7 @@ _PASSWORD_FLAGS = [
     (r"(?:docker|podman|helm)\s+(?:registry\s+)?login", r"(?:-p|--password)[= ]?\s*"),
     (r"az\s+login", r"(?:-p|--password)[= ]?\s*"),
     (r"7z|7za", r"-p"),
-    (r"zip|unzip", r"-P\s*"),
+    (r"zip|unzip", r"-[A-Za-z]*P\s*"),   # 也包含合併的旗標 zip -rP pw
     (r"sqlcmd|bcp", r"-P\s*"),
     (r"redis-cli", r"-a\s*"),
     (r"smbclient", r"-U\s*[^\s%]+%"),

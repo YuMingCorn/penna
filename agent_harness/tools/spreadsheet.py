@@ -71,6 +71,7 @@ def _check_formula(ref: str, body: str) -> None:
         if quote:
             if ch == quote:
                 quote = ""
+                code.append("x")   # 字串本身算一個值：=A1&"x" 不是「結尾是運算子」
             continue
         if ch in "\"'":           # 字串常值與 '工作表 名稱'!A1 裡的字元不檢查
             quote = ch
