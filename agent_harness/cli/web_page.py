@@ -68,6 +68,14 @@ function add(cls, text) {
   log.appendChild(el); log.scrollTop = log.scrollHeight; return el;
 }
 // 模型回答的 Markdown：只用 createElement 與 textContent 排版（粗體、程式碼、標題、清單、表格），不解讀任何 HTML。
+function closeRun(text, from, n) {   // 下一段剛好 n 個反引號的位置（` 不會和 `` 的第一個配對）
+  for (let j = text.indexOf("`", from); j >= 0; ) {
+    let k = j; while (text[k] === "`") k++;
+    if (k - j === n) return j;
+    j = text.indexOf("`", k);
+  }
+  return -1;
+}
 function inline(parent, text) {
   let i = 0, b = -2, c = -2;   // 下一個 ** 與 ` 的位置只在走過頭時重找：沒有反引號的長行也不會每次掃到行尾
   while (i < text.length) {
@@ -75,8 +83,12 @@ function inline(parent, text) {
     if (c !== -1 && c < i) c = text.indexOf("`", i);
     const next = [b, c].filter((x) => x >= 0).sort((x, y) => x - y)[0];
     if (next === undefined) { parent.append(text.slice(i)); return; }
-    const mark = next === b ? "**" : "`", end = text.indexOf(mark, next + mark.length);
-    if (end < 0) { parent.append(text.slice(i)); return; }
+    let mark = "**";
+    if (next !== b) { let n = 1; while (text[next + n] === "`") n++; mark = "`".repeat(n); }   // ``` 只和 ``` 配對
+    const end = mark === "**" ? text.indexOf(mark, next + 2) : closeRun(text, next + mark.length, mark.length);
+    if (end < 0 || !text.slice(next + mark.length, end).trim()) {   // 沒有配對或內容是空的：照原文顯示，後面的標記照常處理
+      parent.append(text.slice(i, next + mark.length)); i = next + mark.length; continue;
+    }
     parent.append(text.slice(i, next));
     const el = document.createElement(mark === "**" ? "strong" : "code");
     el.textContent = text.slice(next + mark.length, end); parent.appendChild(el);

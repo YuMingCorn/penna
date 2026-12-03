@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 from ..runtime import events as ev
 
 # 中斷時寫進對話：否則下一個問題前面留著一個沒回答的問題，模型會先把使用者已經停掉的回答重寫一遍
-INTERRUPTED_NOTE = "（這個回答被使用者中斷，沒有完成。除非使用者再要求，不要接著寫完。）"
+INTERRUPTED_NOTE = "Interrupted: the user stopped this answer before it finished. Do not continue it unless the user asks."
 
 
 def _note_interruption(session) -> None:
