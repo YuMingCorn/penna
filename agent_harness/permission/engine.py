@@ -137,7 +137,6 @@ def _strip_anchor(path: PurePath) -> tuple[str, str]:
     return drive, path.as_posix()[len(path.anchor.replace("\\", "/")):]
 
 
-PROTECTED_DIRS = (".agent", ".git")
 PROTECTED_NAMES = ("agents.md", "agent.md")
 
 
@@ -276,8 +275,10 @@ class PermissionEngine:
         return {"file_path": str(args[tool.read_path_arg])}
 
     def _protected(self, tool: Tool, args: dict) -> bool:
-        """改了會改變 giga 自己的行為或之後會執行的檔案：.agent/（含記住的 Bash 規則）、.git/（hooks）、
-        .env、專案說明檔。工作資料夾外的檔案本來就會詢問，這裡只看工作資料夾內。"""
+        """改了會改變 giga 自己的行為或之後會執行的檔案：.agent/ 底下的設定（settings*.json 含記住的 Bash 規則、
+        trust.json、mcp.json、AGENTS.md）與 skills/、任何 .git（hooks、gitlink）、.env、專案說明檔。
+        .agent/ 底下的記憶、計畫與 worktrees 是一般檔案：worktree 任務的修改就在 .agent/worktrees/ 裡。
+        工作資料夾外的檔案本來就會詢問，這裡只看工作資料夾內。"""
         path = tool.target_path(args, self.workdir)
         if path is None:
             return False
@@ -290,8 +291,13 @@ class PermissionEngine:
         # Windows 把 AGENTS.md:x（資料流）、"AGENTS.md."、".env "（結尾的點與空白會被去掉）都當成同一個檔案
         parts = [p.split(":")[0].rstrip(" .").lower() for p in parts]
         name = parts[-1]
-        return (any(p in PROTECTED_DIRS for p in parts)   # sub/.git/hooks，以及名為 .git 的檔案（會把 git 導到別的資料夾）
-                or name in PROTECTED_NAMES or name == ".env" or name.startswith(".env."))
+        if ".git" in parts:   # sub/.git/hooks，以及名為 .git 的檔案（gitlink，會把 git 導到別的資料夾）
+            return True
+        for i, p in enumerate(parts):
+            # .agent 本身、直接放在 .agent/ 裡的設定檔、.agent/skills/
+            if p == ".agent" and (i >= len(parts) - 2 or parts[i + 1] == "skills"):
+                return True
+        return name in PROTECTED_NAMES or name == ".env" or name.startswith(".env.")
 
     def _rule_check(self, tool: Tool, args: dict) -> Decision | None:
         """規則層與模式層：回傳最終判定，或 None 表示要看各類工具預設。
@@ -480,7 +486,6 @@ class PermissionEngine:
 
 
 __all__ = [
-    "PROTECTED_DIRS",
     "PROTECTED_NAMES",
     "Classifier",
     "DENY_PATTERNS",

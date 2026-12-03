@@ -304,7 +304,9 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
             who = "" if req.agent == "lead" else f"[{req.agent}] "
             console.print(Text(f"  {who}{req.tool}({fmt_args(req.args)})", style="yellow"), soft_wrap=True)
             can_always = bool(req.suggestion)
-            suggestion = ", ".join(req.suggestion) if can_always else ""
+            # Edit(./**) 對一般人看不懂：用和網頁按鈕一樣的說法
+            suggestion = ", ".join("修改這個資料夾裡的檔案（設定檔除外）" if s == "Edit(./**)" else s
+                                   for s in req.suggestion) if can_always else ""
             if can_always:
                 where = "寫進 .agent/settings.local.json，之後都不再問" if req.persist else "本次對話有效"
                 console.print(Text(f"  [a] 會一律允許：{suggestion}（{where}）", style="dim"), soft_wrap=True)

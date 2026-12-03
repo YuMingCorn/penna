@@ -115,7 +115,7 @@ Permission modes (rule checks always run before the mode default):
 | Mode | Behavior |
 |---|---|
 | `default` | Asks you to approve each mutating operation. |
-| `acceptEdits` | Auto-approves file edits inside the workspace and asks for other mutations. |
+| `acceptEdits` | Auto-approves file edits inside the workspace (except `.git`, giga settings and skills under `.agent/`, `.env` and `AGENTS.md`) and asks for other mutations. |
 | `plan` | Allows read-only tools and blocks all mutations. |
 | `bypassPermissions` | Allows all tool calls except deny rules and the hard deny list. |
 | `dontAsk` | Allows tool calls without prompting while still emitting `PermissionDecision` events. |

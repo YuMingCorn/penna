@@ -251,3 +251,16 @@ def test_protected_files_get_no_always_and_ask_in_accept_edits(tmp_path):
     assert v(accept, "Write", file_path="report.txt", content="x") == "allow"
     assert v(accept, "Write", file_path=".git/hooks/pre-commit", content="x") == "ask"
     assert v(accept, "Write", file_path="AGENTS.md", content="x") == "ask"
+
+
+
+@pytest.mark.parametrize("name, protected", [
+    (".agent/settings.local.json", True), (".agent/trust.json", True), (".agent/AGENTS.md", True),
+    (".agent/skills/x/SKILL.md", True), ("sub/.agent/settings.json", True),
+    (".agent/worktrees/task-1/src/app.py", False),   # worktree 任務的修改：一般檔案
+    (".agent/worktrees/task-1/.git", True),           # worktree 的 gitlink
+    (".agent/memory/notes.md", False), (".agent/plans/s1.md", False),
+])
+def test_only_settings_and_skills_under_dot_agent_are_protected(tmp_path, name, protected):
+    accept = eng(tmp_path, mode="acceptEdits")
+    assert v(accept, "Write", file_path=name, content="x") == ("ask" if protected else "allow")
