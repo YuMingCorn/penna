@@ -137,11 +137,13 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
                                         skill_paths=settings.skill_paths))
     for err in ctx.project.errors:
         console.print(Text(f"Skill 讀取問題：{err}", style="yellow"))
-    ctx.use_tasks(TaskStore.for_workdir(cfg.workdir, cfg.task_list), cfg.task_reminder_turns)
+    office = cfg.profile == "office"   # 任務清單與 worktree 是寫程式用的：會計、行政用不到，少送幾個工具給模型
+    if not office:
+        ctx.use_tasks(TaskStore.for_workdir(cfg.workdir, cfg.task_list), cfg.task_reminder_turns)
     if perms.classifier is not None:
         perms.classifier.on_usage = lambda p, c: ctx.usage.call("classifier", p, c)
     ctx.enable_subagents(cfg.subagent_max_turns)
-    if cfg.worktrees:
+    if cfg.worktrees and not office:
         ctx.use_worktrees(WorktreeManager(cfg.workdir))
     if cfg.browser:
         ctx.use_browser(BrowserSession(PlaywrightBackend(headless=cfg.browser_headless)))

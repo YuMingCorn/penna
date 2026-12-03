@@ -224,6 +224,10 @@ class PermissionEngine:
             return bool(host) and (host == dom or host.endswith("." + dom))
         return False
 
+    def hidden(self, tool: Tool) -> bool:
+        """沒有範圍的 deny 規則（例如 "Bash"）整個擋掉的工具：不送給模型，免得小模型一直呼叫、一直被拒絕。"""
+        return any(r.spec is None and self._rule_applies(r, tool) for r in self.deny)
+
     def _any(self, rules: list[Rule], tool: Tool, args: dict) -> Rule | None:
         if tool.kind == "bash":
             for seg in bash_segments(str(args.get("command", ""))) or [""]:

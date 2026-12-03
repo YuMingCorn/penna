@@ -87,6 +87,7 @@ class Tool:
     read_only_fn: Callable[[dict], bool] | None = None
     target_host: Callable[[dict], str] | None = None
     defer: bool = False
+    needs: str | None = None   # 只有另一個工具能用時才有意義（BashOutput 依附 Bash）
     render_call_fn: Callable[[dict], str] | None = None
     render_result_fn: Callable[["str | ToolOutput"], str] | None = None
 
@@ -195,9 +196,12 @@ class ToolRegistry:
         return [(t.name, t.description) for t in self.tools.values()
                 if t.defer and t.name not in self._activated]
 
-    def schemas(self, include_deferred: bool = True) -> list[dict]:
+    def schemas(self, include_deferred: bool = True, hide: Callable[["Tool"], bool] | None = None) -> list[dict]:
+        """hide：不送給模型的工具（例如被 deny 規則整個擋掉的）；依附它的工具（Tool.needs）一起隱藏。"""
+        hidden = {t.name for t in self.tools.values() if hide is not None and hide(t)}
         return [t.schema() for t in self.tools.values()
-                if include_deferred or not t.defer or t.name in self._activated]
+                if (include_deferred or not t.defer or t.name in self._activated)
+                and t.name not in hidden and t.needs not in hidden]
 
     def names(self) -> list[str]:
         return list(self.tools)

@@ -159,7 +159,7 @@ IT 可以放一個使用者改不到的設定檔。它最後讀取，優先序�
 | 欄位 | 作用 |
 |---|---|
 | `model`、`config` 裡的鍵 | 固定這些設定。`/config set`、`/settings`、`/model` 與命令列旗標都改不了。固定端點、模型或 API key 時，使用者設定檔裡的模型節點會被忽略 |
-| `permissions.deny` | 和其他 deny 規則合併；deny 一律優先於 allow 規則與 hook |
+| `permissions.deny` | 和其他 deny 規則合併；deny 一律優先於 allow 規則與 hook。沒有範圍的 deny（例如 `"Bash"`）會讓這個工具（和依附它的 BashOutput、KillShell）根本不送給模型，小模型就不會一直嘗試被拒絕的呼叫 |
 | `disableBypassPermissionsMode`、`disabledModes` | 停用這些權限模式（`default` 與 `plan` 不能停用）。不管模式從哪裡被設定，都當成 `default` 處理 |
 | `allowManagedPermissionRulesOnly` | 只採用這個檔案的 allow / ask 規則；`/allow` 與「一律允許」不生效 |
 | `allowManagedHooksOnly` | 只採用這個檔案的 hooks 與 `postEditChecks`（放在最上層或 `permissions` 裡都可以） |
@@ -187,6 +187,8 @@ IT 可以放一個使用者改不到的設定檔。它最後讀取，優先序�
 |---|---|---|
 | `coding`（預設） | 工程人員 | 原本的寫程式提示 |
 | `office` | 會計、行政 | 用白話回答；以 `'工作表'!B12` 標出儲存格；金額用腳本計算；不改原始檔；結果另存新檔；刪除前先問；個資留在本機 |
+
+office 類型不載入寫程式用的任務清單與 worktree 工具，送給模型的工具從 22 個減為 17 個。
 
 設定方式：`/config set profile office`、環境變數 `AGENT_PROFILE`，或由管理員設定檔依部門固定。子 agent 與團隊成員沿用同一個類型。
 

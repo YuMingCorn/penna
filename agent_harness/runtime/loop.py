@@ -618,7 +618,8 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
             async for e in _compact(ctx, session, tokens, prompt):
                 yield out(e)
             messages = [{"role": "system", "content": ctx.system_prompt()}] + session.model_messages()
-            schemas = ctx.tools.schemas(include_deferred=False)
+            perms = getattr(ctx, "permissions", None)
+            schemas = ctx.tools.schemas(include_deferred=False, hide=perms.hidden if perms is not None else None)
             results, hook_events = await run_hooks(ctx, session, "ModelRequest", turn=turns,
                                                    message_count=len(messages), tool_count=len(schemas))
             for e in hook_events:

@@ -133,8 +133,8 @@ def bash_tools() -> list[Tool]:
              _bash, kind="bash"),
         Tool("BashOutput", "Read new output from a background job started with Bash run_in_background.",
              obj({"job_id": {"type": "string"}}, ["job_id"]),
-             _bash_output, read_only=True, auto_allow=True),
+             _bash_output, read_only=True, auto_allow=True, needs="Bash"),
         Tool("KillShell", "Kill a running background job.",
              obj({"job_id": {"type": "string"}}, ["job_id"]),
-             _kill_shell, auto_allow=True),
+             _kill_shell, auto_allow=True, needs="Bash"),
     ]
