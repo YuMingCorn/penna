@@ -15,7 +15,7 @@ Bash 複合指令（&& ; | ||）會拆段：deny/ask 任一段命中即生效，
 
 六種模式（MODES，說明見 MODE_LABELS）：
   default            標準互動模式，使用者逐一批准
-  acceptEdits        工作區內的檔案編輯自動批准（.git、.agent 裡的設定與 skills、.env、AGENTS.md 仍提示），其他變更操作仍提示
+  acceptEdits        工作區內的檔案編輯自動批准（.git、.agent、.env、AGENTS.md 仍提示），其他變更操作仍提示
   plan               唯讀，所有變更操作被擋下
   bypassPermissions  一切允許、不詢問（deny 規則與硬拒絕清單仍生效）；僅內部／測試用
   dontAsk            全部允許、不提示使用者，但每次仍發出 PermissionDecision 記錄
@@ -58,7 +58,7 @@ MODES = ("default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto
 MODE_ALIASES = {"bypass": "bypassPermissions"}
 MODE_LABELS: dict[str, str] = {
     "default": "標準互動模式。使用者逐一批准每個操作。",
-    "acceptEdits": "檔案編輯自動批准（.git、.agent 裡的設定與 skills、.env、AGENTS.md 除外）；其他所有變更操作需提示。",
+    "acceptEdits": "檔案編輯自動批准（.git、.agent、.env、AGENTS.md 除外）；其他所有變更操作需提示。",
     "plan": "唯讀。所有變更操作被阻擋。",
     "bypassPermissions": "一切允許。不檢查。僅內部/測試用。",
     "dontAsk": "全部允許，但仍記錄。不提示使用者。",
@@ -138,6 +138,8 @@ def _strip_anchor(path: PurePath) -> tuple[str, str]:
 
 
 PROTECTED_NAMES = ("agents.md", "agent.md")
+ORDINARY_AGENT_DIRS = ("worktrees", "plans")   # .agent/ 底下不受保護的子資料夾
+PROTECTED_REASON = "修改 giga 設定、git 或 .env 這類檔案"
 
 
 def path_spec_matches(spec: str, path: PurePath, workdir: Path) -> bool:
@@ -275,9 +277,9 @@ class PermissionEngine:
         return {"file_path": str(args[tool.read_path_arg])}
 
     def _protected(self, tool: Tool, args: dict) -> bool:
-        """改了會改變 giga 自己的行為或之後會執行的檔案：.agent/ 底下的設定（settings*.json 含記住的 Bash 規則、
-        trust.json、mcp.json、AGENTS.md）與 skills/、任何 .git（hooks、gitlink）、.env、專案說明檔。
-        .agent/ 底下的記憶、計畫與 worktrees 是一般檔案：worktree 任務的修改就在 .agent/worktrees/ 裡。
+        """改了會改變 giga 自己的行為或之後會執行的檔案：.agent/（設定、記住的 Bash 規則、信任、MCP、skills、
+        記憶、對話紀錄、團隊信箱與任務都會被 giga 讀回來）、任何 .git（hooks、gitlink）、.env、專案說明檔。
+        .agent/ 底下只有 worktrees/（worktree 任務在裡面改檔）與 plans/ 是一般檔案；新的子資料夾預設受保護。
         工作資料夾外的檔案本來就會詢問，這裡只看工作資料夾內。"""
         path = tool.target_path(args, self.workdir)
         if path is None:
@@ -294,8 +296,7 @@ class PermissionEngine:
         if ".git" in parts:   # sub/.git/hooks，以及名為 .git 的檔案（gitlink，會把 git 導到別的資料夾）
             return True
         for i, p in enumerate(parts):
-            # .agent 本身、直接放在 .agent/ 裡的設定檔、.agent/skills/
-            if p == ".agent" and (i >= len(parts) - 2 or parts[i + 1] == "skills"):
+            if p == ".agent" and (i >= len(parts) - 2 or parts[i + 1] not in ORDINARY_AGENT_DIRS):
                 return True
         return name in PROTECTED_NAMES or name == ".env" or name.startswith(".env.")
 
@@ -348,7 +349,8 @@ class PermissionEngine:
         """Agent 迴圈用的判定：auto 模式在這裡呼叫分類器（需要 await）。
         context 是目前的對話（role/content），只給分類器看，規則層不看。"""
         d = self.check(tool, args)
-        if d.verdict == "ask" and self.effective_mode == "auto" and d.source != "rule":
+        if d.verdict == "ask" and self.effective_mode == "auto" and d.source != "rule" \
+                and not (tool.kind == "edit" and self._protected(tool, args)):   # 受保護的檔案不交給分類器
             return await self._classify(tool, args, context or [])
         return d
 
@@ -405,9 +407,9 @@ class PermissionEngine:
             source = self._read_source(tool, args)
             if source is not None and not self._inside(READ_PROBE, source):
                 return Decision("ask", "讀取工作區之外的路徑", "default")
+            if self._protected(tool, args):   # .git/hooks、giga 設定、.env：acceptEdits 與 auto 也要問
+                return Decision("ask", PROTECTED_REASON, "default")
             if self.effective_mode == "acceptEdits":
-                if self._protected(tool, args):   # .git/hooks、giga 設定、.env：自動接受修改的模式也要問
-                    return Decision("ask", "修改 giga 設定、git 或 .env 這類檔案", "default")
                 return Decision("allow", "acceptEdits 模式", "mode")
             return Decision("ask", "修改檔案", "default")
         if tool.kind == "web":

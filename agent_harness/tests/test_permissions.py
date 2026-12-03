@@ -259,8 +259,28 @@ def test_protected_files_get_no_always_and_ask_in_accept_edits(tmp_path):
     (".agent/skills/x/SKILL.md", True), ("sub/.agent/settings.json", True),
     (".agent/worktrees/task-1/src/app.py", False),   # worktree 任務的修改：一般檔案
     (".agent/worktrees/task-1/.git", True),           # worktree 的 gitlink
-    (".agent/memory/notes.md", False), (".agent/plans/s1.md", False),
+    (".agent/memory/notes.md", True), (".agent/team-memory/x.md", True),   # 會被載入提示
+    (".agent/sessions/s.jsonl", True), (".agent/mailboxes/a.jsonl", True), (".agent/new-folder/x", True),
+    (".agent/plans/s1.md", False),
 ])
-def test_only_settings_and_skills_under_dot_agent_are_protected(tmp_path, name, protected):
+def test_dot_agent_is_protected_except_worktrees_and_plans(tmp_path, name, protected):
     accept = eng(tmp_path, mode="acceptEdits")
     assert v(accept, "Write", file_path=name, content="x") == ("ask" if protected else "allow")
+
+
+
+class _AllowAll:
+    async def classify(self, tool, args, context):
+        return "allow", "looks fine"
+
+
+@pytest.mark.asyncio
+async def test_auto_mode_never_hands_protected_files_to_the_classifier(tmp_path):
+    """分類器是模型，會被提示注入說服：.git/hooks、AGENTS.md 這類檔案一定問使用者。"""
+    e = eng(tmp_path, mode="auto")
+    e.classifier = _AllowAll()
+    ordinary = await e.check_async(T.get("Write"), {"file_path": "report.txt", "content": "x"})
+    assert ordinary.verdict == "allow"
+    for name in (".git/hooks/pre-commit", "AGENTS.md", ".agent/settings.json"):
+        d = await e.check_async(T.get("Write"), {"file_path": name, "content": "x"})
+        assert d.verdict == "ask" and d.reason == "修改 giga 設定、git 或 .env 這類檔案"
