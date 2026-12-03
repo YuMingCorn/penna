@@ -113,7 +113,7 @@ def test_valid_formulas_are_kept(tmp_path, formula):
     ([{"name": "A", "rows": [["=cmd|' /C calc'!A0"]]}], "start it with '"),
     ([{"name": "A", "rows": [["=WEBSERVICE(\"http://x\")"]]}], "fetch web data"),
     ([{"name": "A", "rows": [["1899-12-31"]]}], "before 1900-01-01"),
-    ([{"name": "ab", "rows": []}], "control characters"),
+    ([{"name": "a\x01b", "rows": []}], "control characters"),
     ([{"name": "a'", "rows": []}], "sheet name"),
     ([{"name": "A", "rows": [[1] * 16_385]}], "16,384 columns"),
     ([{"name": "A", "rows": 5}], "rows must be a list"),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 PKG = Path(__file__).resolve().parents[1]
@@ -82,3 +83,11 @@ def test_no_disallowed_lint_or_type_suppressions_in_runtime_code():
                 if any(pat in low for pat in forbidden):
                     offenders.append(f"{py.relative_to(PKG)}:{tok.start[0]} {tok.string}")
     assert not offenders, "Disallowed suppressions found:\n" + "\n".join(offenders)
+
+
+def test_no_raw_control_characters_in_python_sources():
+    """寫成跳脫序列（例如 "\x01"）才看得見；原始控制字元會在編輯時悄悄壞掉或變成別的字。"""
+    bad = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+    offenders = [f"{py.relative_to(PKG)}:{n}" for py in sorted(PKG.rglob("*.py"))
+                 for n, line in enumerate(py.read_text(encoding="utf-8").splitlines(), 1) if bad.search(line)]
+    assert offenders == []

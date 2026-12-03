@@ -134,6 +134,14 @@ def test_numbers_under_a_date_column_do_not_become_dates(work):
     assert '<c r="A21" s="2">' in parts(work / "out.xlsx")[SHEET].decode()   # 日期沿用上方的日期格式
 
 
+def test_columns_with_new_numbers_are_widened_so_totals_do_not_show_hashes(work):
+    update(work, append=[{"sheet": "Sales", "rows": [["Total", None, "=SUM(C3:C8)", "=SUM(D3:D8)"]]}])
+    cols = parts(work / "out.xlsx")[SHEET].decode().split("<cols>")[1].split("</cols>")[0]
+    assert cols == ('<col min="1" max="1" width="10.69921875" bestFit="1" customWidth="1"/>'
+                    '<col min="2" max="2" width="10.296875" customWidth="1"/>'
+                    '<col min="3" max="3" width="14" customWidth="1"/><col min="4" max="4" width="14" customWidth="1"/>')
+
+
 def test_calc_pr_is_added_in_schema_order_when_missing():
     book = ('<workbook xmlns="x"><sheets><sheet name="A" sheetId="1"/></sheets><definedNames/>'
             '<extLst/></workbook>').encode()

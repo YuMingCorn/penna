@@ -202,6 +202,57 @@ class _Sheet:
         return _grow_dimension(xml, touched)
 
 
+MIN_NUMBER_WIDTH = 14   # 放得下 999,999,999.99；太窄時 Excel 會把合計顯示成 ####
+
+
+def widen_columns(xml: str, columns: set[int]) -> str:
+    """讓寫了新數字或公式的欄至少 MIN_NUMBER_WIDTH 寬：只改涵蓋這些欄的 <col>，必要時把範圍拆開。"""
+    if not columns:
+        return xml
+    columns = set(columns)
+    m = re.search(r"<cols>(.*?)</cols>", xml, re.S)
+    specs = []   # (min, max, attrs)
+    if m:
+        for cm in re.finditer(r"<col\b([^>]*?)/>", m.group(1)):
+            lo, hi = re.search(r'\bmin="(\d+)"', cm.group(1)), re.search(r'\bmax="(\d+)"', cm.group(1))
+            if not lo or not hi:
+                return xml
+            specs.append((int(lo.group(1)), int(hi.group(1)), cm.group(1)))
+    out, changed = [], False
+    for lo, hi, attrs in specs:
+        width = re.search(r'\bwidth="([\d.]+)"', attrs)
+        narrow = [c for c in range(lo, hi + 1) if c in columns and (not width or float(width.group(1)) < MIN_NUMBER_WIDTH)]
+        columns -= set(range(lo, hi + 1))
+        if not narrow:
+            out.append((lo, hi, attrs))
+            continue
+        changed = True
+        wide = re.sub(r'\s+(?:min|max|width|customWidth|bestFit)="[^"]*"', "", attrs) + \
+            f' width="{MIN_NUMBER_WIDTH}" customWidth="1"'
+        start = lo
+        for c in narrow:   # 拆成「原樣／加寬／原樣」幾段
+            if c > start:
+                out.append((start, c - 1, attrs))
+            out.append((c, c, wide))
+            start = c + 1
+        if start <= hi:
+            out.append((start, hi, attrs))
+    default = re.search(r'<sheetFormatPr\b[^>]*\bdefaultColWidth="([\d.]+)"', xml)
+    if default and float(default.group(1)) >= MIN_NUMBER_WIDTH:
+        columns = set()
+    for c in columns:   # 沒有 <col> 的欄用預設寬度（通常約 8.4），太窄
+        changed = True
+        out.append((c, c, f' width="{MIN_NUMBER_WIDTH}" customWidth="1"'))
+    if not changed:
+        return xml
+    body = "".join(f'<col min="{lo}" max="{hi}"' + re.sub(r'\s+(?:min|max)="[^"]*"', "", attrs) + "/>"
+                   for lo, hi, attrs in sorted(out))
+    if m:
+        return xml[:m.start()] + f"<cols>{body}</cols>" + xml[m.end():]
+    at = xml.find("<sheetData")
+    return xml[:at] + f"<cols>{body}</cols>" + xml[at:]
+
+
 def _grow_dimension(xml: str, touched: list[tuple[int, int]]) -> str:
     m = re.search(r'<dimension\s+ref="([^"]*)"\s*/>', xml)
     if not m or not touched:
@@ -340,6 +391,7 @@ def update_workbook(source: Path, target: Path, cells: list, append: list) -> li
             sheet = _Sheet(zf.read(part).decode("utf-8"), name)
             locked = _locked_cells(zf, part, sheet.xml)
             touched: list[tuple[int, int]] = []
+            number_columns: set[int] = set()
 
             def write(row: int, col: int, value) -> None:
                 ref = f"{_col_name(col)}{row}"
@@ -355,6 +407,8 @@ def update_workbook(source: Path, target: Path, cells: list, append: list) -> li
                     style = sheet.style_above(row, col)
                     if styles.is_date(style) and _is_plain_number(value):
                         style = None   # 日期欄下面的合計數字不要變成 1900 年的日期
+                    if _is_plain_number(value):
+                        number_columns.add(col)
                 sheet.put(row, col, _cell_xml(ref, value, style, styles))
                 touched.append((row, col))
 
@@ -369,7 +423,7 @@ def update_workbook(source: Path, target: Path, cells: list, append: list) -> li
                     for offset, value in enumerate(values):
                         write(row, start + offset, value)
                     added_rows.append(row)
-            parts[part] = sheet.render(touched).encode("utf-8")
+            parts[part] = widen_columns(sheet.render(touched), number_columns).encode("utf-8")
             done = [f"set {len(todo['set'])} cell(s)"] if todo["set"] else []
             if added_rows:
                 done.append(f"appended row(s) {added_rows[0]}-{added_rows[-1]}")
