@@ -82,17 +82,16 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     cfg.api_key = args.api_key or cfg.api_key
     if args.no_thinking:
         cfg.show_thinking = False
-    pinned = settings.managed_keys
-    for key in ("base_url", "api_key", "model"):
-        if key in pinned:
-            setattr(cfg, key, getattr(settings.model, key))
-    apply_config_overrides(cfg, {k: v for k, v in settings.config.items() if k in pinned})
+    pinned = dict(settings.managed_values)
+    pinned_mode = pinned.pop("permission_mode", None)
+    for err in apply_config_overrides(cfg, pinned):
+        console.print(Text(f"管理員設定檔讀取失敗：{err}", style="red"))
 
     # 與其他設定鍵同一套優先序：--mode > settings 的 defaultMode > AGENT_MODE；管理員設定檔最高
-    mode_flag = None if "permission_mode" in pinned else args.mode
-    mode = normalize_mode(mode_flag or settings.default_mode or cfg.mode)
+    mode = normalize_mode(pinned_mode or args.mode or settings.default_mode or cfg.mode)
     perms = PermissionEngine.from_strings(cfg.workdir, mode, settings.allow, settings.ask, settings.deny)
     perms.disabled_modes = frozenset(settings.disabled_modes)
+    perms.managed_rules_only = settings.managed_rules_only
     if mode in perms.disabled_modes:
         console.print(Text(f"權限模式 {mode} 已被管理員停用，改用 default", style="yellow"))
         perms.mode = "default"

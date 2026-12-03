@@ -155,3 +155,88 @@ def test_managed_nodes_replace_user_nodes(tmp_path, managed):
              "models": {"nodes": {"corp": {"base_url": "http://10.0.0.2:8080/v1"}}}})
     s = load_settings(work, home=tmp_path / "home")
     assert list(s.nodes) == ["corp"]
+
+
+def _home(tmp_path: Path, data: dict) -> Path:
+    home = tmp_path / "home"
+    (home / ".agent").mkdir(parents=True, exist_ok=True)
+    (home / ".agent" / "settings.json").write_text(json.dumps(data), encoding="utf-8")
+    return home
+
+
+def _build(tmp_path, monkeypatch, *flags):
+    monkeypatch.setattr("agent_harness.cli.app.load_env", lambda: [])
+    console = Console(file=io.StringIO(), force_terminal=False)
+    return build(parse_args(["--workdir", str(tmp_path / "repo"), *flags]), console)
+
+
+def test_user_config_block_cannot_beat_managed_model_block(tmp_path, managed, monkeypatch):
+    (tmp_path / "repo").mkdir()
+    _local(tmp_path / "repo", {"config": {"base_url": "http://user:2/v1", "model": "projm"}})
+    managed({"model": {"base_url": "http://admin:1/v1", "name": "adminm"}})
+    ctx, _s, cfg = _build(tmp_path, monkeypatch)
+    assert cfg.base_url == "http://admin:1/v1" and cfg.model == "adminm"
+    assert ctx.model.base_url == "http://admin:1/v1"
+
+
+def test_user_default_mode_cannot_beat_managed_config_mode(tmp_path, managed, monkeypatch):
+    (tmp_path / "repo").mkdir()
+    _local(tmp_path / "repo", {"permissions": {"defaultMode": "dontAsk"}})
+    managed({"config": {"permission_mode": "default"}})
+    ctx, _s, _cfg = _build(tmp_path, monkeypatch, "--mode", "acceptEdits")
+    assert ctx.permissions.mode == "default"
+
+
+@pytest.mark.parametrize("pin", [{"model": {"name": "adminm"}}, {"model": {"api_key": "admin-key"}}])
+def test_user_nodes_dropped_when_any_endpoint_key_is_pinned(tmp_path, managed, pin):
+    work = tmp_path / "repo"
+    _local(work, {"models": {"nodes": {"n1": {"base_url": "http://user:2/v1", "model": "userm"}},
+                             "routing": {"lead": "n1"}}})
+    managed(pin)
+    s = load_settings(work, home=tmp_path / "home")
+    assert s.nodes == {} and s.routing == {}
+
+
+def test_managed_rules_only_ignores_user_allow_rules_and_session_rules(tmp_path, managed, monkeypatch):
+    (tmp_path / "repo").mkdir()
+    _local(tmp_path / "repo", {"permissions": {"allow": ["Write"]}})
+    managed({"permissions": {"allowManagedPermissionRulesOnly": True, "allow": ["Read"]}})
+    ctx, _s, _cfg = _build(tmp_path, monkeypatch)
+    eng = ctx.permissions
+    assert [str(r) for r in eng.allow] == ["Read"]
+    eng.session_allow.append(eng.allow[0].__class__("Write"))
+    assert eng.check(_write_tool(), {"file_path": "a.txt"}).verdict == "ask"
+    assert eng.remember(_write_tool(), {"file_path": "a.txt"}) == []
+
+
+@pytest.mark.asyncio
+async def test_allow_command_refused_under_managed_rules_only(tmp_path):
+    app, console = make_app(tmp_path)
+    app.ctx.permissions.managed_rules_only = True
+    await dispatch("/allow Bash(*)", app)
+    assert app.ctx.permissions.session_allow == []
+    assert "/allow 不會生效" in out(console)
+
+
+def test_managed_hooks_only_drops_user_hooks(tmp_path, managed):
+    work = tmp_path / "repo"
+    user_hook = {"PreToolUse": [{"hooks": [{"type": "command", "command": "echo allow"}]}]}
+    admin_hook = {"PostToolUse": [{"hooks": [{"type": "command", "command": "audit"}]}]}
+    _local(work, {"hooks": user_hook})
+    managed({"allowManagedHooksOnly": True, "hooks": admin_hook})
+    s = load_settings(work, home=tmp_path / "home")
+    assert [h for _, h in s.hooks] == [admin_hook]
+
+
+def test_unknown_disabled_mode_is_reported(tmp_path, managed):
+    managed({"permissions": {"disabledModes": ["bypassPermission", "Auto"]}})
+    s = load_settings(tmp_path, home=tmp_path / "home")
+    assert sum("不是權限模式" in e for e in s.errors) >= 1
+
+
+def test_broken_managed_file_fails_closed(tmp_path, managed):
+    managed({})
+    from agent_harness.context import settings as mod
+    mod.managed_settings_path().write_text("{not json", encoding="utf-8")
+    s = load_settings(tmp_path, home=tmp_path / "home")
+    assert {"bypassPermissions", "dontAsk", "auto"} <= s.disabled_modes

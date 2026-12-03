@@ -606,6 +606,9 @@ def _add_permission_rule(app: App, raw: str, target: list, label: str) -> Result
 
 @command("/allow", "<規則>", "本次對話一律允許，例：/allow Bash(git *)", "perm")
 def cmd_allow(app: App, args: str) -> Result:
+    if app.ctx.permissions.managed_rules_only:
+        app.console.print(Text("管理員設定檔只允許它自己的 allow 規則，/allow 不會生效", style="red"))
+        return Result(error=True)
     return _add_permission_rule(app, args, app.ctx.permissions.session_allow, "一律允許")
 
 
@@ -683,7 +686,7 @@ async def cmd_model(app: App, args: str) -> Result:
         c.print(f"後端：{info.backend} | 視窗：{info.context_tokens or '未知'} | 模型：{', '.join(info.models) or '(無)'}")
         return Result()
 
-    if _refuse_pinned(app, "base_url", "model"):
+    if _refuse_pinned(app, "base_url", "model", "api_key"):
         return Result(error=True)
 
     if sub == "add":

@@ -181,6 +181,7 @@ class PermissionEngine:
     classifier_retry_after: float = 60.0
     pre_plan_mode: str | None = None
     disabled_modes: frozenset[str] = frozenset()
+    managed_rules_only: bool = False
     _classifier_failures: int = field(default=0, repr=False)
     _classifier_paused_until: float = field(default=0.0, repr=False)
     _clock: "Callable[[], float]" = field(default=time.monotonic, repr=False)
@@ -194,6 +195,10 @@ class PermissionEngine:
     def effective_mode(self) -> str:
         """實際用來判定的模式：管理員停用的模式一律當 default，不管 mode 被誰改成什麼。"""
         return "default" if self.mode in self.disabled_modes else self.mode
+
+    def _session_rules(self) -> list[Rule]:
+        """/allow 與「一律允許」加的規則；管理員要求只用它的規則時不算數。"""
+        return [] if self.managed_rules_only else self.session_allow
 
     def _rule_applies(self, rule: Rule, tool: Tool) -> bool:
         if rule.tool == tool.name:
@@ -269,7 +274,7 @@ class PermissionEngine:
             return Decision("deny", "plan 模式只允許唯讀操作；請先提出計畫，等使用者切換模式", "mode")
         if r := self._any(self.ask, tool, args):
             return Decision("ask", f"命中 ask 規則 {r}", "rule")
-        if r := self._all_allowed(self.allow + self.session_allow, tool, args):
+        if r := self._all_allowed(self.allow + self._session_rules(), tool, args):
             return Decision("allow", f"命中 allow 規則 {r}", "rule")
         if self.effective_mode == "bypassPermissions":
             return Decision("allow", "bypassPermissions 模式", "mode")
@@ -375,7 +380,7 @@ class PermissionEngine:
                     return []
                 if _segment_read_only(words) and not bash_outside_paths(seg, self.workdir):
                     continue
-                if any(self._match_call(r, tool, args, seg) for r in self.allow + self.session_allow):
+                if any(self._match_call(r, tool, args, seg) for r in self.allow + self._session_rules()):
                     continue
                 prefix = words[0]
                 if len(words) > 1 and re.fullmatch(r"[A-Za-z][\w:.-]*", words[1]) and not _looks_like_path(words[1]):
@@ -398,6 +403,8 @@ class PermissionEngine:
 
     def remember(self, tool: Tool, args: dict) -> list[Rule]:
         """使用者選「一律允許」：加入本次對話的規則，Bash / WebFetch 也寫進 local_settings。"""
+        if self.managed_rules_only:
+            return []
         rules = self.suggest_rules(tool, args)
         if not rules and tool.kind in NO_ALWAYS_KINDS:
             return []

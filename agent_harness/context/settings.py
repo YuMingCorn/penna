@@ -80,12 +80,13 @@ class Settings:
     config_scopes: dict[str, str] = field(default_factory=dict)
     managed_path: Path | None = None
     disabled_modes: set[str] = field(default_factory=set)
-    managed_nodes: bool = False
+    managed_values: dict[str, Any] = field(default_factory=dict)
+    managed_rules_only: bool = False
 
     @property
     def managed_keys(self) -> set[str]:
         """被管理員設定檔固定的設定鍵（/config set 不能改）。"""
-        return {k for k, scope in self.config_scopes.items() if scope == "managed"}
+        return set(self.managed_values)
 
     def saved_value(self, key: str) -> Any:
         """設定鍵在設定檔裡的有效值（高優先範圍勝出）；沒存過回傳 None。"""
@@ -124,8 +125,13 @@ def _read_disabled_modes(s: Settings, perms: dict, path: Path) -> None:
         s.errors.append(f"{path}: disabledModes 必須是模式清單")
         raw = []
     names = [str(m) for m in raw] + (["bypassPermissions"] if perms.get("disableBypassPermissionsMode") else [])
+    from ..permission.engine import normalize_mode
     for name in names:
-        mode = {"bypass": "bypassPermissions"}.get(name, name)
+        try:
+            mode = normalize_mode(name)
+        except ValueError:
+            s.errors.append(f"{path}: disabledModes 裡的 {name!r} 不是權限模式")
+            continue
         if mode in ("default", "plan"):
             s.errors.append(f"{path}: 不能停用 {mode} 模式")
         else:
@@ -146,6 +152,103 @@ def _endpoint_from_dict(d: dict) -> str:
     return normalize_base_url(raw)
 
 
+def _read_layer(s: Settings, data: dict, path: Path, scope: str, workdir: Path) -> None:
+    """把一個設定檔的內容合併進 s（後讀的檔案優先）。"""
+    perms = data.get("permissions") or {}
+    for key in ("allow", "ask", "deny"):
+        getattr(s, key).extend(str(r) for r in perms.get(key) or [])
+    if perms.get("defaultMode"):
+        s.default_mode = str(perms["defaultMode"])
+        s.config_scopes["permission_mode"] = scope
+    if data.get("hooks"):
+        s.hooks.append((str(path), data["hooks"]))
+    if "postEditChecks" in data:
+        s.post_edit_checks.append((str(path), data["postEditChecks"]))
+    raw_skill_paths = data.get("skillPaths")
+    if isinstance(raw_skill_paths, list):
+        for raw in raw_skill_paths:
+            p = Path(str(raw).strip()).expanduser()
+            p = p if p.is_absolute() else Path(workdir) / p
+            if str(raw).strip() and p not in s.skill_paths:
+                s.skill_paths.append(p)
+    elif raw_skill_paths is not None:
+        s.errors.append(f"{path}: skillPaths 必須是路徑清單")
+    model_block = data.get("model") if isinstance(data.get("model"), dict) else {}
+    for src in (data, model_block):
+        ep = _endpoint_from_dict(src)
+        if ep:
+            s.model.base_url = ep
+            s.config_scopes["base_url"] = scope
+        key = src.get("api_key") or src.get("apiKey")
+        if key:
+            s.model.api_key = str(key).strip()
+            s.config_scopes["api_key"] = scope
+        ctx_tok = src.get("context_tokens") or src.get("contextTokens")
+        if isinstance(ctx_tok, int) and ctx_tok > 0:
+            s.model.context_tokens = ctx_tok
+            s.config_scopes["context_tokens"] = scope
+    m_name = model_block.get("name") or model_block.get("model") or (
+        data.get("model") if isinstance(data.get("model"), str) else ""
+    )
+    if m_name:
+        s.model.model = str(m_name).strip()
+        s.config_scopes["model"] = scope
+    _read_config_block(s, data.get("config"), path, scope)
+    models_block = data.get("models") if isinstance(data.get("models"), dict) else {}
+    raw_nodes = models_block.get("nodes")
+    if isinstance(raw_nodes, dict):
+        if scope == "managed":
+            s.nodes.clear()
+        for nname, ncfg in raw_nodes.items():
+            if isinstance(ncfg, dict):
+                s.nodes[str(nname).strip()] = dict(ncfg)
+    raw_routing = models_block.get("routing")
+    if isinstance(raw_routing, dict):
+        for rname, target in raw_routing.items():
+            if str(target or "").strip():
+                s.routing[str(rname).strip()] = str(target).strip()
+    raw_sampling = models_block.get("sampling")
+    if isinstance(raw_sampling, dict):
+        for rname, params in raw_sampling.items():
+            if isinstance(params, dict):
+                s.role_sampling.setdefault(str(rname).strip(), {}).update(params)
+    raw_fb = models_block.get("fallback_order")
+    if isinstance(raw_fb, list):
+        s.fallback_order = [str(x).strip() for x in raw_fb if str(x or "").strip()]
+    raw_mcp = data.get("mcpServers") or data.get("mcp_servers")
+    if isinstance(raw_mcp, dict):
+        for sname, scfg in raw_mcp.items():
+            if isinstance(scfg, dict):
+                s.mcp_servers[str(sname).strip()] = dict(scfg)
+
+
+ENDPOINT_KEYS = ("base_url", "model", "api_key")
+
+
+def _apply_managed(s: Settings, data: dict, path: Path, workdir: Path) -> None:
+    """管理員設定檔：另外讀成一份，記下它固定的值，並讓這些值蓋過其他範圍的同名設定。"""
+    m = Settings()
+    _read_layer(m, data, path, "managed", workdir)
+    perms = data.get("permissions") or {}
+    s.managed_path = path
+    _read_disabled_modes(s, perms, path)
+    s.managed_values = {k: m.saved_value(k) for k in m.config_scopes}
+    for key, value in s.managed_values.items():
+        s.config[key] = value
+        s.config_scopes[key] = "managed"
+    if "permission_mode" in s.managed_values:
+        s.default_mode = str(s.managed_values["permission_mode"])
+    if any(k in s.managed_values for k in ENDPOINT_KEYS) and not m.nodes and s.nodes:
+        s.errors.append(f"管理員設定檔固定了模型端點，略過使用者設定的模型節點：{', '.join(s.nodes)}")
+        s.nodes.clear()
+        s.routing.clear()
+    if perms.get("allowManagedPermissionRulesOnly"):
+        s.managed_rules_only = True
+        s.allow, s.ask = list(m.allow), list(m.ask)
+    if data.get("allowManagedHooksOnly"):
+        s.hooks = list(m.hooks)
+
+
 def load_settings(workdir: Path, home: Path | None = None, managed: Path | None = None) -> Settings:
     s = Settings()
     managed = managed or managed_settings_path()
@@ -157,82 +260,16 @@ def load_settings(workdir: Path, home: Path | None = None, managed: Path | None 
             data = json.loads(path.read_text(encoding="utf-8-sig"))  # PowerShell 5.1 的 Out-File 會寫 BOM
         except (OSError, json.JSONDecodeError) as e:
             s.errors.append(f"{path}: {e}")
+            if scope == "managed":   # 管理員設定檔壞掉時從嚴：關掉不詢問的模式
+                s.disabled_modes |= {"bypassPermissions", "dontAsk", "auto"}
+            continue
+        if not isinstance(data, dict):
+            s.errors.append(f"{path}: 設定檔必須是 JSON 物件")
             continue
         s.sources.append(path)
-        perms = data.get("permissions") or {}
+        _read_layer(s, data, path, scope, Path(workdir))
         if scope == "managed":
-            s.managed_path = path
-            _read_disabled_modes(s, perms, path)
-        for key in ("allow", "ask", "deny"):
-            getattr(s, key).extend(str(r) for r in perms.get(key) or [])
-        if perms.get("defaultMode"):
-            s.default_mode = str(perms["defaultMode"])
-            s.config_scopes["permission_mode"] = scope
-        if data.get("hooks"):
-            s.hooks.append((str(path), data["hooks"]))
-        if "postEditChecks" in data:
-            s.post_edit_checks.append((str(path), data["postEditChecks"]))
-        raw_skill_paths = data.get("skillPaths")
-        if isinstance(raw_skill_paths, list):
-            for raw in raw_skill_paths:
-                p = Path(str(raw).strip()).expanduser()
-                p = p if p.is_absolute() else Path(workdir) / p
-                if str(raw).strip() and p not in s.skill_paths:
-                    s.skill_paths.append(p)
-        elif raw_skill_paths is not None:
-            s.errors.append(f"{path}: skillPaths 必須是路徑清單")
-        model_block = data.get("model") if isinstance(data.get("model"), dict) else {}
-        for src in (data, model_block):
-            ep = _endpoint_from_dict(src)
-            if ep:
-                s.model.base_url = ep
-                s.config_scopes["base_url"] = scope
-            key = src.get("api_key") or src.get("apiKey")
-            if key:
-                s.model.api_key = str(key).strip()
-                s.config_scopes["api_key"] = scope
-            ctx_tok = src.get("context_tokens") or src.get("contextTokens")
-            if isinstance(ctx_tok, int) and ctx_tok > 0:
-                s.model.context_tokens = ctx_tok
-                s.config_scopes["context_tokens"] = scope
-        m_name = model_block.get("name") or model_block.get("model") or (
-            data.get("model") if isinstance(data.get("model"), str) else ""
-        )
-        if m_name:
-            s.model.model = str(m_name).strip()
-            s.config_scopes["model"] = scope
-        _read_config_block(s, data.get("config"), path, scope)
-        models_block = data.get("models") if isinstance(data.get("models"), dict) else {}
-        raw_nodes = models_block.get("nodes")
-        if isinstance(raw_nodes, dict):
-            if scope == "managed":
-                s.nodes.clear()
-                s.managed_nodes = True
-            for nname, ncfg in raw_nodes.items():
-                if isinstance(ncfg, dict):
-                    s.nodes[str(nname).strip()] = dict(ncfg)
-        raw_routing = models_block.get("routing")
-        if isinstance(raw_routing, dict):
-            for rname, target in raw_routing.items():
-                if str(target or "").strip():
-                    s.routing[str(rname).strip()] = str(target).strip()
-        raw_sampling = models_block.get("sampling")
-        if isinstance(raw_sampling, dict):
-            for rname, params in raw_sampling.items():
-                if isinstance(params, dict):
-                    s.role_sampling.setdefault(str(rname).strip(), {}).update(params)
-        raw_fb = models_block.get("fallback_order")
-        if isinstance(raw_fb, list):
-            s.fallback_order = [str(x).strip() for x in raw_fb if str(x or "").strip()]
-        raw_mcp = data.get("mcpServers") or data.get("mcp_servers")
-        if isinstance(raw_mcp, dict):
-            for sname, scfg in raw_mcp.items():
-                if isinstance(scfg, dict):
-                    s.mcp_servers[str(sname).strip()] = dict(scfg)
-    if "base_url" in s.managed_keys and s.nodes and not s.managed_nodes:
-        s.errors.append(f"管理員設定檔固定了模型端點，略過使用者設定的模型節點：{', '.join(s.nodes)}")
-        s.nodes.clear()
-        s.routing.clear()
+            _apply_managed(s, data, path, Path(workdir))
     mcp_file = Path(workdir) / ".agent" / "mcp.json"
     if mcp_file.is_file():
         try:
