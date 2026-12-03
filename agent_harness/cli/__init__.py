@@ -50,6 +50,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--web", action="store_true", help="同 giga web：在這台電腦的瀏覽器裡操作（只聽 127.0.0.1）")
     p.add_argument("--port", type=int, default=0, help="giga web 的連接埠（預設：自動選一個空的）")
     p.add_argument("--no-browser", action="store_true", help="giga web 啟動後不自動開瀏覽器")
+    p.add_argument("--shortcut", action="store_true",
+                   help="和 giga web 一起用：在桌面建立捷徑，點兩下就用這個資料夾（或 --workdir）開啟 giga web")
     if raw and raw[0].lower() in SUBCOMMANDS:
         # 子指令後面只認 --trust 與 --workdir；其餘（含 --model、-1 這類像旗標的值）原樣交給斜線指令
         ns, rest, it = p.parse_args([]), [], iter(raw[1:])
