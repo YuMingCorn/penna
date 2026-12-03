@@ -1,0 +1,94 @@
+"""WriteSpreadsheet：寫出的 .xlsx 用 Read 讀回來要一致；不合法的輸入給清楚的錯誤，不覆蓋既有檔案。"""
+
+from __future__ import annotations
+
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from agent_harness.permission.engine import PermissionEngine
+from agent_harness.tools import ToolContext, default_tools
+from agent_harness.tools.bash import JobManager
+from agent_harness.tools.files import _read
+from agent_harness.tools.spreadsheet import _write_spreadsheet
+
+
+def _ctx(root: Path) -> ToolContext:
+    return ToolContext(root, "lead", JobManager())
+
+
+def write(root: Path, **args) -> str:
+    return _write_spreadsheet({"file_path": "out.xlsx", **args}, _ctx(root))
+
+
+SHEETS = [{"name": "銷貨彙總", "rows": [["日期", "客戶", "金額", "備註"],
+                                       ["2024-01-03", "甲公司", 1200.5, "00123"],
+                                       ["2024-02-29 13:45", "乙公司 & <丙>", 0.1, True],
+                                       [None, "合計", "=SUM(C2:C3)", None]]},
+          {"name": "Notes", "rows": [["a\tb"], [3]]}]
+
+
+def test_round_trip_through_read(tmp_path):
+    assert write(tmp_path, sheets=SHEETS) == 'Wrote out.xlsx: "銷貨彙總" (4 rows), "Notes" (2 rows)'
+    out = _read({"file_path": "out.xlsx"}, _ctx(tmp_path))
+    assert "2\t2024-01-03\t甲公司\t1200.5\t00123" in out
+    assert "3\t2024-02-29 13:45:00\t乙公司 & <丙>\t0.1\tTRUE" in out
+    assert "4\t\t合計\t[=SUM(C2:C3)]" in out
+    assert '=== Sheet "Notes"' in out and "a b" in out
+
+
+def test_header_is_bold_and_frozen_unless_disabled(tmp_path):
+    write(tmp_path, sheets=SHEETS)
+    with zipfile.ZipFile(tmp_path / "out.xlsx") as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode()
+    assert 'state="frozen"' in sheet and '<c r="A1" t="inlineStr" s="1">' in sheet
+    write(tmp_path, sheets=SHEETS, header=False, overwrite=True)
+    with zipfile.ZipFile(tmp_path / "out.xlsx") as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode()
+    assert "frozen" not in sheet and 's="1"' not in sheet
+
+
+def test_column_width_counts_wide_characters(tmp_path):
+    write(tmp_path, sheets=[{"name": "S", "rows": [["中文中文中文中文中文", "ab"]]}])
+    with zipfile.ZipFile(tmp_path / "out.xlsx") as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode()
+    assert '<col min="1" max="1" width="22"' in sheet and '<col min="2" max="2" width="8"' in sheet
+
+
+def test_existing_file_is_not_replaced_without_overwrite(tmp_path):
+    (tmp_path / "out.xlsx").write_bytes(b"original")
+    assert "already exists" in write(tmp_path, sheets=SHEETS)
+    assert (tmp_path / "out.xlsx").read_bytes() == b"original"
+    assert write(tmp_path, sheets=SHEETS, overwrite=True).startswith("Wrote")
+
+
+@pytest.mark.parametrize("sheets, message", [
+    ([], "non-empty list"),
+    ([{"name": "a/b", "rows": []}], "sheet name"),
+    ([{"name": "x" * 32, "rows": []}], "sheet name"),
+    ([{"name": "A", "rows": []}, {"name": "a", "rows": []}], "duplicate sheet name"),
+    ([{"name": "A", "rows": [["2024-02-30"]]}], "not a valid date"),
+    ([{"name": "A", "rows": [[float("nan")]]}], "not a finite number"),
+    ([{"name": "A", "rows": [[{"x": 1}]]}], "cells must be"),
+    ([{"name": "A", "rows": ["not a row"]}], "row 1 must be a list"),
+])
+def test_bad_input_is_an_error_and_writes_nothing(tmp_path, sheets, message):
+    out = write(tmp_path, sheets=sheets)
+    assert out.startswith("Error:") and message in out
+    assert not (tmp_path / "out.xlsx").exists()
+    assert not any(p.name.startswith(".giga-") for p in tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("name", ["out.csv", "out.xlsx.", "out.xls"])
+def test_only_xlsx_paths(tmp_path, name):
+    out = _write_spreadsheet({"file_path": name, "sheets": SHEETS}, _ctx(tmp_path))
+    assert out == "Error: file_path must end with .xlsx"
+
+
+def test_is_an_edit_tool_that_asks_in_default_mode(tmp_path):
+    tool = default_tools().get("WriteSpreadsheet")
+    eng = PermissionEngine.from_strings(tmp_path, "default")
+    assert eng.check(tool, {"file_path": "out.xlsx", "sheets": SHEETS}).verdict == "ask"
+    assert PermissionEngine.from_strings(tmp_path, "acceptEdits").check(
+        tool, {"file_path": "out.xlsx", "sheets": SHEETS}).verdict == "allow"

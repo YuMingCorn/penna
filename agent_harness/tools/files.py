@@ -57,7 +57,7 @@ def _refuse_document(p: Path) -> str:
     if suffix not in BINARY_DOCUMENTS:
         return ""
     return (f"Error: {suffix} is a binary document format; writing text into it would corrupt the file. "
-            "Write a .csv or .md file instead, or produce the document with a script.")
+            "For a spreadsheet use WriteSpreadsheet (.xlsx); otherwise write a .csv or .md file instead.")
 
 
 def _syntax_diagnostic(p: Path, text: str) -> str:

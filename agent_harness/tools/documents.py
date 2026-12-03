@@ -201,7 +201,9 @@ def _cell_value(c: ET.Element, strings: list[str], dates: set[int], date1904: bo
     else:
         value = _number(v)
     value = value.replace("\r\n", "\n").replace("\n", " / ").replace("\t", " ")
-    return f"{value} [={f}]" if f else value
+    if not f:
+        return value
+    return f"{value} [={f}]" if value else f"[={f}]"
 
 
 def _sheet_rows(zf: zipfile.ZipFile, part: str, strings: list[str], dates: set[int],
