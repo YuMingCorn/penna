@@ -33,7 +33,7 @@ from ..context.compact import (CompactionConfig, clear_old_tool_outputs, estimat
 from ..runtime.executor import (DEFAULT_QUEUE_MAXSIZE, EventQueue, Forwarded, PermissionResult,
                                 StreamingToolExecutor, ToolCallState, hook_payload, hook_ran_events)
 from ..runtime.hooks import PROMPT_HOOK_SYSTEM, HookManager, HookResults
-from ..model.client import REPETITION_ABORT, ModelClient
+from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error
 from ..permission.engine import PermissionEngine
 from ..context.prompt import system_blocks
 from ..context.session import Session
@@ -702,7 +702,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                         yield out(ce)
                     continue
                 stop = "error"
-                details = {"message": f"模型呼叫失敗：{type(e).__name__}: {e}"}
+                details = {"message": explain_model_error(e, str(getattr(ctx.model, "base_url", "") or ""))}
                 yield out(ev.Error(message=details["message"]))
                 break
 
