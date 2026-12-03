@@ -56,27 +56,33 @@ def test_owner_conflict(tmp_path):
         st.claim(t.id, "bob")
 
 
-def _claim_worker(root: str, task_id: str, name: str, q) -> None:
+def _claim_worker(root: str, task_id: str, name: str, q, release) -> None:
     st = TaskStore(Path(root))
     try:
         st.claim(task_id, name)
         q.put(name)
     except TaskError:
         q.put(None)
+    # 贏家要活到大家都搶過：程序結束後，認領本來就會被下一個人接手（_claimer_is_gone）
+    release.wait(30)
 
 
 def test_concurrent_claim_only_one_wins(tmp_path):
     st = TaskStore.for_workdir(tmp_path)
     t = st.create("搶這個")
     ctx = mp.get_context("spawn")
-    q = ctx.Queue()
-    procs = [ctx.Process(target=_claim_worker, args=(str(st.root), t.id, f"w{i}", q)) for i in range(6)]
+    q, release = ctx.Queue(), ctx.Event()
+    procs = [ctx.Process(target=_claim_worker, args=(str(st.root), t.id, f"w{i}", q, release)) for i in range(6)]
     for p in procs:
         p.start()
-    for p in procs:
-        p.join(30)
-    winners = [w for w in (q.get(timeout=5) for _ in procs) if w]
-    assert len(winners) == 1 and st.get(t.id).owner == winners[0]
+    try:
+        winners = [w for w in (q.get(timeout=30) for _ in procs) if w]
+        owner = st.get(t.id).owner
+    finally:
+        release.set()
+        for p in procs:
+            p.join(30)
+    assert len(winners) == 1 and owner == winners[0]
 
 
 def test_stale_lock_is_broken(tmp_path):
