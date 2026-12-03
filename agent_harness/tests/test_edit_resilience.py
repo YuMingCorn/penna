@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from agent_harness.tools import JobManager, ToolContext, default_tools
+from agent_harness.tools import ToolContext, default_tools
+from agent_harness.tools.bash import JobManager
 from agent_harness.tools.files import _edit, _read
 
 

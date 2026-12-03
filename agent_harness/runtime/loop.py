@@ -38,7 +38,8 @@ from ..permission.engine import PermissionEngine
 from ..context.prompt import system_blocks
 from ..context.session import Session
 from ..runtime.usage import UsageLedger
-from ..tools import JobManager, ToolRegistry, default_tools
+from ..tools import ToolRegistry, default_tools
+from ..tools.bash import JobManager
 
 if TYPE_CHECKING:
     from ..task.runner import BackgroundTaskRunner

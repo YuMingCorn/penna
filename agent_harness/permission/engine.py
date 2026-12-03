@@ -25,7 +25,6 @@ Bash 複合指令（&& ; | ||）會拆段：deny/ask 任一段命中即生效，
 
 from __future__ import annotations
 
-import asyncio
 import re
 import time
 from dataclasses import dataclass, field
@@ -308,9 +307,7 @@ class PermissionEngine:
             return Decision("ask", f"auto 模式：分類器暫停中（{left}s 後重試），改回詢問", "classifier")
         try:
             verdict, reason = await self.classifier.classify(tool, args, context)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001  CancelledError 不是 Exception，取消照常往外傳
             self._classifier_failures += 1
             note = ""
             if self.classifier_fail_limit and self._classifier_failures >= self.classifier_fail_limit:

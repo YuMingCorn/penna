@@ -13,7 +13,8 @@ from agent_harness.runtime.loop import AgentContext, query
 from agent_harness.model.client import OpenAIModel
 from agent_harness.context.session import Session
 from agent_harness.model.thinking import ThinkSplitter
-from agent_harness.tools import JobManager, ToolContext, default_tools
+from agent_harness.tools import ToolContext, default_tools
+from agent_harness.tools.bash import JobManager
 from agent_harness.tools.web import html_to_text
 
 

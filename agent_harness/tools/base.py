@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 from dataclasses import dataclass, field
@@ -151,6 +150,8 @@ def _rel(workdir: Path, p: Path) -> str:
 
 def _async(fn):
     async def run(args: dict, ctx: ToolContext) -> str:
+        import asyncio   # 執行到這裡時事件迴圈已在跑；模組層不匯入，權限引擎與 --help 就不必載入 asyncio
+
         return await asyncio.to_thread(fn, args, ctx)
     return run
 

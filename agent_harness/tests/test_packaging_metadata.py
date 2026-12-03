@@ -99,3 +99,16 @@ def test_no_claude_path_or_env_references_in_runtime_code():
         if pattern.search(text):
             offenders.append(str(py.relative_to(pkg_root)))
     assert offenders == [], f"發現殘留 .claude/CLAUDE 參照：{offenders}"
+
+
+def test_help_and_version_do_not_load_the_agent():
+    """`giga --help` / `--version` only parse arguments: no event loop, HTTP client, renderer or agent loop."""
+    import subprocess
+
+    code = ("import sys\nfrom agent_harness.cli import main\n"
+            "for argv in (['--help'], ['--version']):\n"
+            "    try:\n        main(argv)\n    except SystemExit:\n        pass\n"
+            "heavy = {'asyncio', 'httpx', 'rich', 'prompt_toolkit', 'agent_harness.cli.app', 'agent_harness.runtime.loop'}\n"
+            "print(sorted(heavy & set(sys.modules)))")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8", check=True)
+    assert out.stdout.strip().splitlines()[-1] == "[]"

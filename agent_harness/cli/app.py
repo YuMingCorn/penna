@@ -18,6 +18,7 @@ from rich.console import Console
 from rich.text import Text
 
 from .. import __version__
+from . import parse_args
 from ..runtime import events as ev
 from ..cli.banner import print_welcome
 from ..cli.commands import (COMMANDS, App, context_estimate, dispatch, refresh_project, repetition_config,
@@ -38,56 +39,6 @@ from ..cli.render import STOP_LABELS, JsonOutput, Renderer, fmt_args, status_lin
 from ..context.session import Session
 from ..context.settings import load_settings, local_settings_path
 from ..tools.shell import current_shell
-
-SUBCOMMANDS = {"config": "/config", "skills": "/skills"}
-OUTPUT_FORMATS = ("text", "json", "stream-json")
-
-
-def parse_args(argv=None) -> argparse.Namespace:
-    raw = list(sys.argv[1:] if argv is None else argv)
-    if raw and raw[0].lower() == "harness":
-        raw = raw[1:]
-    if raw and raw[0].lower() == "setup":
-        raw = ["--init", *raw[1:]]
-    p = argparse.ArgumentParser(
-        prog="giga", description="GIGA_Harness 本地 coding agent（在目前目錄工作）",
-        epilog="子指令（不連線模型）：giga setup　giga config [list|get|set|reset] …　"
-               "giga skills [名稱|add <來源> [名稱…]|remove <名稱>]")
-    p.set_defaults(subcommand="")
-    p.add_argument("--version", action="version", version=f"giga {__version__}")
-    p.add_argument("--init", action="store_true", help="同 giga setup：建立使用者設定檔 ~/.giga/.env 後結束")
-    p.add_argument("-p", "--print", dest="prompt", help="單次執行這個提示後結束")
-    p.add_argument("--output-format", choices=OUTPUT_FORMATS, default="text",
-                   help="-p 的輸出格式：text、json（結束時一個結果物件）、stream-json（每個事件一行 JSON）")
-    p.add_argument("--workdir", help="工作目錄（預設：目前目錄）")
-    p.add_argument("--mode", choices=list(MODES) + list(MODE_ALIASES))
-    p.add_argument("--base-url")
-    p.add_argument("--model")
-    p.add_argument("--api-key")
-    p.add_argument("--continue", dest="cont", action="store_true", help="接續這個工作目錄最近一段對話")
-    p.add_argument("--resume", metavar="ID", help="接續指定的對話存檔")
-    p.add_argument("--no-thinking", action="store_true", help="不顯示模型思考內容")
-    p.add_argument("--tui", action="store_true",
-                   help="全螢幕介面：對話紀錄可捲動，輸入框固定在下方（也可設 AGENT_TUI=1；需要終端機）")
-    p.add_argument("--trust", action="store_true", help="直接信任目標工作目錄（非互動模式與 CI 使用）")
-    if raw and raw[0].lower() in SUBCOMMANDS:
-        # 子指令後面只認 --trust 與 --workdir；其餘（含 --model、-1 這類像旗標的值）原樣交給斜線指令
-        ns, rest, it = p.parse_args([]), [], iter(raw[1:])
-        for a in it:
-            if a == "--trust":
-                ns.trust = True
-            elif a == "--workdir":
-                ns.workdir = next(it, None)
-            elif a.startswith("--workdir="):
-                ns.workdir = a.split("=", 1)[1]
-            else:
-                rest.append(a)
-        # 空值或含空白的值包一層引號：/config set 只去掉最外層一對引號，內容原樣保留
-        ns.subcommand = " ".join([SUBCOMMANDS[raw[0].lower()],
-                                  *(f'"{a}"' if a == "" or any(ch.isspace() for ch in a) else a for a in rest)])
-        return ns
-    return p.parse_args(raw)
-
 
 _STATE_COUNTERS: tuple[tuple[type, str], ...] = (
     (ev.ToolCall, "tool_calls"), (ev.TurnEnd, "turns"), (ev.CompactionDone, "compactions"), (ev.HookRan, "hook_runs"),
