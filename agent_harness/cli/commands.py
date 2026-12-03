@@ -27,7 +27,7 @@ from ..context.state import STATE, ReactiveStore, UIState
 from ..cli.input_layer import Choice
 from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
-from ..runtime.loop import AgentContext, compact_now, session_start
+from ..runtime.loop import INTERRUPTED_NOTE, AgentContext, compact_now, session_start
 from ..permission.engine import MODES, MODE_LABELS, mode_table, normalize_mode, parse_rule
 from ..cli.render import (ACCENT, Renderer, bar_style, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section,
                      usage_bar)
@@ -467,7 +467,8 @@ async def cmd_build(app: App, args: str) -> Result:
     if was_plan:
         # 只有在離開 plan 模式時，才把最後一則計畫回覆寫進計畫檔並附給 /build
         for m in reversed(app.session.messages):
-            if m.get("role") == "assistant" and str(m.get("content") or "").strip():
+            if m.get("role") == "assistant" and str(m.get("content") or "").strip() \
+                    and m.get("content") != INTERRUPTED_NOTE:   # 寫計畫時按了停止：說明不是計畫
                 plan_file.parent.mkdir(parents=True, exist_ok=True)
                 plan_file.write_text(str(m["content"]).strip() + "\n", encoding="utf-8")
                 has_assistant_plan = True

@@ -38,6 +38,7 @@ aside h2{font-size:14px;margin:0 0 8px}
 .md td.num{text-align:right;font-variant-numeric:tabular-nums}
 .md code{background:var(--soft);padding:0 3px;border-radius:3px;font-size:13px}
 .md pre{background:var(--soft);padding:8px 10px;border-radius:6px;overflow:auto;white-space:pre;font-size:13px}
+.md pre.plain{white-space:pre-wrap;overflow-wrap:anywhere;background:none;padding:0;font:inherit}
 </style></head>
 <body>
 <main>
@@ -109,7 +110,7 @@ function listItem(s) {
 function md(text) {
   const out = document.createDocumentFragment(), lines = text.split("\\n");
   if (text.length > 200000) {   // 太長的回答照原文顯示：幾十萬個排版元素會讓瀏覽器卡上好幾秒
-    const pre = document.createElement("pre"); pre.textContent = text; out.appendChild(pre); return out;
+    const pre = document.createElement("pre"); pre.className = "plain"; pre.textContent = text; out.appendChild(pre); return out;
   }
   let para = null, list = null;
   for (let i = 0; i < lines.length; i++) {
@@ -245,6 +246,9 @@ q.addEventListener("keydown", (ev) => {
 stopBtn.onclick = () => fetch("/stop", {method: "POST", headers: H});
 document.getElementById("up").onchange = async (ev) => {
   const f = ev.target.files[0]; if (!f) return;
+  if (f.size > __MAX_MB__ * 1024 * 1024) {   // 先在頁面擋：伺服器拒絕後關掉連線，瀏覽器常只顯示 Failed to fetch
+    add("tool err", "上傳失敗：" + f.name + " 超過 __MAX_MB__ MB，請改用較小的檔案"); ev.target.value = ""; return;
+  }
   try {
     const r = await fetch("/upload", {method: "POST", headers: {...H, "X-Filename": encodeURIComponent(f.name)}, body: f});
     if (!r.ok) add("tool err", "上傳失敗：" + ((await r.json()).error || r.status)); else add("note", "已上傳 " + f.name);

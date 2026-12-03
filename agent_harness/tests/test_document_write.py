@@ -164,3 +164,12 @@ def test_a_column_lines_up_its_decimals_without_rounding(tmp_path):
         doc = zf.read("word/document.xml").decode()
     for shown in (">23,855.24<", ">118,011.90<", ">1,200.00<", ">31.0000<", ">62.0000<", ">0.0375<"):
         assert shown in doc, shown
+
+
+
+def test_one_float_artefact_does_not_pad_the_whole_column(tmp_path):
+    """0.1+0.2 = 0.30000000000000004：照原樣顯示，其他格仍只補到兩位。"""
+    write(tmp_path, blocks=[{"type": "table", "rows": [["金額"], [1200], [0.1 + 0.2], [23855.24], [118011.9]]}])
+    with zipfile.ZipFile(tmp_path / "memo.docx") as zf:
+        xml = zf.read("word/document.xml").decode()
+    assert ">1,200.00<" in xml and ">118,011.90<" in xml and ">0.30000000000000004<" in xml

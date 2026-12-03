@@ -274,3 +274,19 @@ async def test_cancel_in_later_model_stream_does_not_repeat_earlier_tool_results
     assert tool_messages(session) == {"ca": "A-REAL-RESULT", "cb": "B-REAL-RESULT"}
     assert_valid_history(session.messages)
     await assert_clean_teardown(session=session, baseline_tasks=baseline)
+
+
+
+@pytest.mark.asyncio
+async def test_a_stop_after_the_answer_is_complete_adds_no_note(tmp_path):
+    """回答已經寫進對話才停止（例如 Stop hook 還在跑）：不加中斷說明，不會有兩則連續的 assistant 訊息。"""
+    from .fake import FakeModel
+
+    session = Session.create(tmp_path)
+    gen = query("q1", ctx=AgentContext(workdir=tmp_path, model=FakeModel(text("42"))), session=session)
+    async for e in gen:
+        if isinstance(e, ev.TurnEnd):
+            await gen.aclose()
+            break
+    assert [m["role"] for m in session.messages] == ["user", "assistant"]
+    assert session.messages[-1]["content"] == "42"

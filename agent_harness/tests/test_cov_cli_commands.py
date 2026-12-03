@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from agent_harness.runtime.loop import INTERRUPTED_NOTE
 import asyncio
 import io
 import json
@@ -818,6 +819,8 @@ async def test_plan_then_build_round_trip(tmp_path):
     assert plan_file.is_file()
 
     app.session.append({"role": "assistant", "content": "1. 改 cli.py\n2. 跑測試"})
+    app.session.append({"role": "user", "content": "再補細節"})
+    app.session.append({"role": "assistant", "content": INTERRUPTED_NOTE})   # 寫計畫時按了停止
     res = await dispatch("/build", app)
     assert app.ctx.permissions.mode == "acceptEdits"
     assert "<approved-plan" in res.run_prompt and "改 cli.py" in res.run_prompt

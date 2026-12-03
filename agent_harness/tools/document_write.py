@@ -60,6 +60,9 @@ def _plain(value: float) -> bool:
     return value == 0 or 1e-6 <= abs(value) < 1e15
 
 
+MAX_PAD_DECIMALS = 6
+
+
 def _decimals(value) -> int:
     """這個儲存格顯示的小數位數；不是一般小數時為 0。"""
     if isinstance(value, bool) or not isinstance(value, float) or not math.isfinite(value) or not _plain(value) \
@@ -102,7 +105,9 @@ def _table(rows: list, header: bool, where: str) -> str:
            f'<w:tblLook w:val="04A0" w:firstRow="1" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" '
            f'w:noHBand="0" w:noVBand="1"/></w:tblPr><w:tblGrid>{grid}</w:tblGrid>']
     body = rows[1:] if header else rows
-    places = [max((_decimals(r[c]) for r in body if c < len(r)), default=0) for c in range(cols)]
+    # 補零對齊只看 6 位以內的小數：0.30000000000000004 這種浮點誤差照原樣顯示，不讓整欄補到 17 位
+    places = [max((d for r in body if c < len(r) and (d := _decimals(r[c])) <= MAX_PAD_DECIMALS), default=0)
+              for c in range(cols)]
     for i, row in enumerate(rows):
         is_head = header and i == 0
         out.append("<w:tr>" + ("<w:trPr><w:tblHeader/></w:trPr>" if is_head else ""))

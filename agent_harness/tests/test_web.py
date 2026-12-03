@@ -81,6 +81,7 @@ async def test_requests_without_the_token_or_from_other_sites_are_refused(runnin
     assert "frame-ancestors 'none'" in csp and "script-src 'nonce-" in csp
     nonce = csp.split("'nonce-")[1].split("'")[0]
     assert f'<script nonce="{nonce}">' in page.text and "__NONCE__" not in page.text
+    assert "f.size > 50 * 1024 * 1024" in page.text and "__MAX_MB__" not in page.text   # 頁面先擋太大的檔案
     assert app.url == f"http://127.0.0.1:{app.port}/?t={app.token}"
 
 
@@ -139,7 +140,7 @@ async def test_required_audit_log_that_fails_blocks_file_actions(running):
     (Path(app.ctx.workdir) / "a.txt").write_text("x", encoding="utf-8")
     app.ctx.audit.required, app.ctx.audit.failed = True, "disk full"
     r = await client.get("/download", params={"name": "a.txt"})
-    assert r.status_code == 403 and "audit" in r.json()["error"]
+    assert r.status_code == 403 and "稽核紀錄" in r.json()["error"]
 
 
 async def _ask_and_answer(client: httpx.AsyncClient, answer: dict | None) -> list[dict]:
@@ -314,7 +315,7 @@ async def test_windows_file_errors_get_readable_answers(running, monkeypatch):
         raise PermissionError(13, "Permission denied")
     monkeypatch.setattr(Path, "read_bytes", locked)
     r = await client.get("/download", params={"name": "book.xlsx"})
-    assert r.status_code == 409 and "close it" in r.json()["error"]
+    assert r.status_code == 409 and "請先關掉" in r.json()["error"]
 
     def no_space(*a, **k):
         raise OSError(28, "No space left on device")

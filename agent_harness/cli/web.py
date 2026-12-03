@@ -85,7 +85,7 @@ async def read_request(reader: asyncio.StreamReader) -> Request | None:
     except ValueError as e:
         raise HttpError(400, "bad Content-Length") from e
     if length < 0 or length > MAX_BODY_BYTES:
-        raise HttpError(413, f"request body is larger than {MAX_BODY_BYTES // (1024 * 1024)} MB")
+        raise HttpError(413, f"檔案或內容超過 {MAX_BODY_BYTES // (1024 * 1024)} MB，請改用較小的檔案")
     body = await reader.readexactly(length) if length else b""
     url = urlsplit(target)
     query_ = {k: v[0] for k, v in parse_qs(url.query).items()}
@@ -173,7 +173,7 @@ class WebApp:
             return   # 頁面本身沒有機密，重新整理（F5）時網址裡已經沒有 token；頁面用分頁裡記住的 token 呼叫其他路徑
         given = req.headers.get("x-giga-token") or req.query.get("t", "")
         if not hmac.compare_digest(given.encode(), self.token.encode()):
-            raise HttpError(403, "missing or wrong token; open the address giga printed when it started")
+            raise HttpError(403, "網址不對或已過期：請用 giga 啟動時顯示的網址（或桌面捷徑）重新開啟")
 
     async def _route(self, req: Request, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         routes = {("GET", "/"): self._page, ("GET", "/files"): self._files, ("GET", "/download"): self._download,
@@ -193,7 +193,7 @@ class WebApp:
     def _audit_ready(self) -> None:
         audit = getattr(self.ctx, "audit", None)
         if audit is not None and audit.required and audit.failed:
-            raise HttpError(403, "the audit log cannot be written; tell IT and restart giga")
+            raise HttpError(403, "稽核紀錄寫不進去，為了安全先停止動作。請通知 IT，處理後重新開啟 giga")
 
     def _audit(self, tool: str, name: str, decision: str, by: str, reason: str = "", error: bool = False) -> None:
         audit = getattr(self.ctx, "audit", None)
@@ -208,7 +208,7 @@ class WebApp:
         d = self.ctx.permissions.check(probe, {"file_path": name})
         if d.verdict == "deny":   # ask 不擋：這是使用者自己在瀏覽器按的
             self._audit(tool, name, "deny", d.source, d.reason, error=True)
-            raise HttpError(403, f"blocked by the permission rules: {d.reason}")
+            raise HttpError(403, f"公司的權限規則不允許這個動作：{d.reason}")
 
     def _visible(self, name: str) -> bool:
         return not name.startswith(".") and self.ctx.permissions.check(READ_PROBE, {"file_path": name}).verdict != "deny"
@@ -217,7 +217,7 @@ class WebApp:
         nonce = secrets.token_urlsafe(16)
         csp = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; "
                "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-        await send(writer, 200, PAGE.replace("__NONCE__", nonce).encode("utf-8"), "text/html; charset=utf-8",
+        await send(writer, 200, PAGE.replace("__NONCE__", nonce).replace("__MAX_MB__", str(MAX_BODY_BYTES // (1024 * 1024))).encode("utf-8"), "text/html; charset=utf-8",
                    {"Content-Security-Policy": csp, "X-Frame-Options": "DENY"})
 
     async def _files(self, req, reader, writer) -> None:
@@ -229,13 +229,13 @@ class WebApp:
         name = plain_file_name(req.query.get("name", ""))
         path = self.workdir / name
         if not path.is_file():
-            raise HttpError(404, f"no file named {name}")
+            raise HttpError(404, f"資料夾裡沒有 {name}")
         self._check("WebDownload", READ_PROBE, name)
         try:
             data = path.read_bytes()
         except OSError as e:   # Excel 開著活頁簿時會鎖住檔案
-            raise HttpError(409, f"cannot read {name}; if it is open in Excel or another program, close it "
-                                 f"and try again ({e.strerror or e})") from e
+            raise HttpError(409, f"讀不到 {name}。如果它正開在 Excel 或其他程式裡，請先關掉再試一次"
+                                 f"（{e.strerror or e}）") from e
         self._audit("WebDownload", name, "allow", "user")
         await send(writer, 200, data, "application/octet-stream",
                    {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
@@ -248,9 +248,9 @@ class WebApp:
             with open(self.workdir / name, "xb") as f:   # x：檔案已存在就失敗，不會蓋掉同名檔
                 f.write(req.body)
         except FileExistsError as e:
-            raise HttpError(409, f"{name} already exists; rename the file before uploading it") from e
+            raise HttpError(409, f"資料夾裡已經有 {name}，為了不蓋掉它，請先把要上傳的檔案改名再上傳") from e
         except OSError as e:
-            raise HttpError(409, f"cannot save {name} ({e.strerror or e})") from e
+            raise HttpError(409, f"無法存放 {name}（{e.strerror or e}）") from e
         self._audit("WebUpload", name, "allow", "user")
         await send(writer, 200, {"name": name, "size": len(req.body)})
 
@@ -269,9 +269,9 @@ class WebApp:
     async def _ask(self, req, reader, writer) -> None:
         prompt = str(req.json().get("prompt", "")).strip()
         if not prompt:
-            raise HttpError(400, "empty question")
+            raise HttpError(400, "請先輸入問題")
         if self.running is not None and not self.running.done():
-            raise HttpError(409, "giga is still working on the previous question")
+            raise HttpError(409, "giga 還在處理上一個問題，請等它完成或按「停止」")
         writer.write(_head(200, "application/x-ndjson; charset=utf-8"))
         await writer.drain()
 
@@ -306,7 +306,7 @@ class WebApp:
         data = req.json()
         future = self.pending.get(str(data.get("id", "")))
         if future is None or future.done():
-            raise HttpError(404, "no question is waiting for this answer")
+            raise HttpError(404, "這個確認已經失效（問題已結束或已停止）")
         if data.get("allow"):
             future.set_result(PermissionResult(True, remember=bool(data.get("always"))))
         else:
