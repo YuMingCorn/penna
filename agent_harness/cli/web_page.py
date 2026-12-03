@@ -174,16 +174,23 @@ function target(args) {
 async function download(href, name) {
   try {
     const r = await fetch(href, {headers: H});
-    if (!r.ok) { add("tool err", "下載失敗：" + ((await r.json()).error || r.status)); return; }
+    if (!r.ok) { add("tool err", "下載失敗：" + ((await r.json().catch(() => ({}))).error || "HTTP " + r.status)); return; }
     const url = URL.createObjectURL(await r.blob()), a = document.createElement("a");
     a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   } catch (err) { add("tool err", "下載失敗：" + err); }
 }
+let listError = "";
 async function refreshFiles() {
   const box = document.getElementById("files"); box.textContent = "";
   const r = await fetch("/files", {headers: H});
-  if (!r.ok) { box.textContent = "無法列出檔案"; return; }
+  if (!r.ok) {   // 例如 giga 重新啟動後的舊網址：馬上說明原因，不必等到送出問題才知道
+    box.textContent = "無法列出檔案";
+    const why = (await r.json().catch(() => ({}))).error || "HTTP " + r.status;
+    if (why && why !== listError) add("tool err", why);
+    listError = why; return;
+  }
+  listError = "";
   for (const f of await r.json()) {
     const a = document.createElement("a");
     a.href = "/download?name=" + encodeURIComponent(f.name) + "&t=" + encodeURIComponent(token);

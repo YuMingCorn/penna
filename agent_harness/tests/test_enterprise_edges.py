@@ -256,3 +256,12 @@ def test_bash_policy_treats_a_tilde_name_as_a_workspace_file(tmp_path, monkeypat
 
     monkeypatch.setenv("USERNAME", "someone-else")
     assert bash_outside_paths("type ~草稿.docx", tmp_path) == []
+
+
+def test_a_folder_with_a_spreadsheet_name_is_named_as_a_folder(tmp_path):
+    from agent_harness.tools.spreadsheet import write_zip
+
+    (tmp_path / "a.xlsx").mkdir()
+    with pytest.raises(IsADirectoryError, match="is a folder"):
+        write_zip(tmp_path / "a.xlsx", [("x.txt", "1")])
+    assert [p.name for p in tmp_path.iterdir()] == ["a.xlsx"]   # 沒有留下暫存檔

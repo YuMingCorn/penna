@@ -251,6 +251,8 @@ def write_zip(path: Path, entries: list[tuple[str | zipfile.ZipInfo, str | bytes
     """先寫到同資料夾的暫存檔再換名：寫到一半失敗時，原本的檔案（若有）不受影響。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o666 & ~_umask()
+    if path.is_dir():
+        raise IsADirectoryError(21, "this name is a folder; write to a file name instead", path.name)
     if path.exists() and not os.access(path, os.W_OK):   # 唯讀屬性的檔案：先說清楚，不留暫存檔
         raise PermissionError(13, "the file is read-only; clear its read-only attribute or write a new file",
                               str(path))
