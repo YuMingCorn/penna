@@ -1,4 +1,4 @@
-"""AST architectural layer boundary lint for the 8 concept-aligned subpackages."""
+"""AST architectural layer boundary lint for the 7 concept-aligned subpackages."""
 
 from __future__ import annotations
 
@@ -7,12 +7,12 @@ from pathlib import Path
 
 PKG = Path(__file__).resolve().parents[1]
 
-DOMAIN_SUBPKGS = ("runtime", "model", "context", "permission", "task", "tools", "cli", "tui")
+DOMAIN_SUBPKGS = ("runtime", "model", "context", "permission", "task", "tools", "cli")
 
-# Subpackages that must never import presentation layers (cli / tui)
+# Subpackages that must never import the presentation layer (cli)
 NO_UI_SUBPKGS = ("runtime", "model", "context", "permission", "task", "tools")
 
-# Lower-level subpackages that must never import task orchestration or cli/tui
+# Lower-level subpackages that must never import task orchestration or cli
 LOWER_SUBPKGS = ("model", "context", "permission")
 
 
@@ -37,7 +37,7 @@ def _imported_subpackages(py_file: Path) -> set[str]:
     return hits
 
 
-def test_all_eight_concept_subpackages_exist():
+def test_all_seven_concept_subpackages_exist():
     for sp in DOMAIN_SUBPKGS:
         assert (PKG / sp / "__init__.py").is_file(), f"Missing subpackage {sp}"
     # No stray legacy flat domain modules left at package root
@@ -45,11 +45,11 @@ def test_all_eight_concept_subpackages_exist():
     assert root_py == {"__init__.py", "__main__.py"}, f"Unexpected root .py files: {root_py}"
 
 
-def test_domain_layers_never_import_cli_or_tui():
+def test_domain_layers_never_import_cli():
     violations: list[str] = []
     for sp in NO_UI_SUBPKGS:
         for f in sorted((PKG / sp).rglob("*.py")):
-            bad = _imported_subpackages(f) & {"cli", "tui"}
+            bad = _imported_subpackages(f) & {"cli"}
             if bad:
                 violations.append(f"{sp}/{f.relative_to(PKG / sp)} imports {sorted(bad)}")
     assert not violations, "Layer violations:\n" + "\n".join(violations)
@@ -59,7 +59,7 @@ def test_lower_layers_never_import_task_or_ui():
     violations: list[str] = []
     for sp in LOWER_SUBPKGS:
         for f in sorted((PKG / sp).rglob("*.py")):
-            bad = _imported_subpackages(f) & {"task", "cli", "tui"}
+            bad = _imported_subpackages(f) & {"task", "cli"}
             if bad:
                 violations.append(f"{sp}/{f.relative_to(PKG / sp)} imports {sorted(bad)}")
     assert not violations, "Layer violations:\n" + "\n".join(violations)

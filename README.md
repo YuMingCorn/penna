@@ -32,7 +32,6 @@ agent_harness/              Installable Python package (giga v0.8.0)
 ├── task/                   File-locked task graph, subagents, long-lived teammates, git worktree isolation
 ├── tools/                  24+ tools, deferred ToolSearch, 3-pass fuzzy Edit + diagnostics, AST symbols, Playwright, MCP (stdio + HTTP/SSE)
 ├── cli/                    CLI app, 31 slash commands (/model, /mcp, /diff, /plan, /build, /rewind), InputRouter, Rich renderer
-├── tui/                    4-layer terminal React renderer (library)
 ├── tests/                  536+ offline unit, property, cassette, and AST layer tests
 └── demos/                  Step-by-step live model verification guides
 
@@ -45,7 +44,7 @@ scripts/test_scorecard.py   Unified coverage, unit pass-rate, and live eval qual
 Regenerate the file and line counts with this command:
 
 ```bash
-python -c "import glob; from pathlib import Path; [print(g, len(glob.glob(p)), sum(len(Path(f).read_text(encoding='utf-8').splitlines()) for f in glob.glob(p))) for g, p in [('core','agent_harness/*.py'),('tools','agent_harness/tools/*.py'),('tui','agent_harness/tui/*.py')]]"
+python -c "import glob; from pathlib import Path; [print(g, len(glob.glob(p)), sum(len(Path(f).read_text(encoding='utf-8').splitlines()) for f in glob.glob(p))) for g, p in [('core','agent_harness/*.py'),('tools','agent_harness/tools/*.py')]]"
 ```
 
 ## 2. Capabilities
@@ -60,7 +59,6 @@ python -c "import glob; from pathlib import Path; [print(g, len(glob.glob(p)), s
 | Token ledger and status line | Shares one usage ledger across lead, subagents, and teammates. Renders a live single-line status bar in TTY mode and omits ANSI control codes in pipes. | `usage.py`, `render.py`, `cli.py` |
 | Interactive CLI input | Uses a single stdin owner (`InputRouter`) with arrow-key choice menus, `/` command completion, `/menu`, and exact non-TTY fallback when `prompt_toolkit` is absent or stdin is piped. | `input_layer.py`, `commands.py` |
 | Full-screen TUI | `--tui` or `AGENT_TUI=1` opens a full-screen layout: a scrollable transcript (PgUp/PgDn, mouse wheel), a status line, and an input box fixed at the bottom. Lines sent while a request runs become steering input. Keys pressed in the first 0.5 s after a permission prompt opens are ignored. The transcript is printed back to the terminal on exit. | `cli/screen.py` |
-| Terminal React renderer | Implements a pure-Python four-layer TUI engine: cell rasterizer, flexbox layout, React reconciler with hooks and subtree blit caching, and host components. | `tui/` |
 | Project context | Loads layered `AGENTS.md`, `agent.md`, and `CLAUDE.md` files with `@import`, on-demand `SKILL.md` files, and `MEMORY.md` indices. | `context.py`, `tools/project.py` |
 | Hooks | Supports 10 lifecycle events via `settings.json` shell commands or Python callbacks. Exit code 2 or `{"decision": "block"}` blocks the action. | `hooks.py` |
 | Tasks, teams, and worktrees | Stores file-locked dependency graphs in `.agent/tasks/`, supports one-shot subagents and long-lived teammates with mailboxes, and isolates `isolation=worktree` tasks in dedicated git branches. | `tasks.py`, `subagent.py`, `team.py`, `worktree.py` |
@@ -158,7 +156,7 @@ One wheel provides both the CLI (`giga` and `giga-harness`) and the Python libra
 uv build --package giga --out-dir dist
 ```
 
-This command builds `dist/giga-0.8.0-py3-none-any.whl` and `dist/giga-0.8.0.tar.gz`. The wheel includes `agent_harness/.env.example`, `agent_harness/tools/`, and `agent_harness/tui/`, and excludes `.env`.
+This command builds `dist/giga-0.8.0-py3-none-any.whl` and `dist/giga-0.8.0.tar.gz`. The wheel includes `agent_harness/.env.example` and `agent_harness/tools/`, and excludes `.env`.
 
 ### Install from the wheel
 

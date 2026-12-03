@@ -45,7 +45,6 @@ packages = [
     "agent_harness.task",
     "agent_harness.tools",
     "agent_harness.cli",
-    "agent_harness.tui",
 ]
 
 [tool.setuptools.package-dir]
@@ -57,7 +56,6 @@ packages = [
 "agent_harness.task" = "task"
 "agent_harness.tools" = "tools"
 "agent_harness.cli" = "cli"
-"agent_harness.tui" = "tui"
 
 [tool.setuptools.package-data]
 agent_harness = [".env.example"]

@@ -2,7 +2,7 @@
 
 [English README](README.md) | [Windows 安裝、分發與 IP/API Key 設定手冊](docs/SETUP_AND_DISTRIBUTION.md) | [文件索引](docs/README.md)
 
-GIGA_Harness 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系統。它同時支援本機推論引擎（例如 Strata、llama.cpp、Ollama）與雲端 OpenAI 相容端點，提供型別化事件流迴圈、24 個內建工具、延遲工具載入（ToolSearch）、JSON-RPC 2.0 MCP 客戶端、AST 符號地圖、六種權限模式、共用主模型分類器、專案內工作區信任閘門、git-tree 檢查點回溯、三層上下文壓縮、10 種生命週期 hooks、長期記憶、任務依賴圖、團隊信箱、git worktree 隔離、即時狀態列、互動選單與四層終端 React 渲染器。
+GIGA_Harness 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系統。它同時支援本機推論引擎（例如 Strata、llama.cpp、Ollama）與雲端 OpenAI 相容端點，提供型別化事件流迴圈、24 個內建工具、延遲工具載入（ToolSearch）、JSON-RPC 2.0 MCP 客戶端、AST 符號地圖、六種權限模式、共用主模型分類器、專案內工作區信任閘門、git-tree 檢查點回溯、三層上下文壓縮、10 種生命週期 hooks、長期記憶、任務依賴圖、團隊信箱、git worktree 隔離、即時狀態列與互動選單。
 
 - 套件名稱：`giga`（Python 匯入名稱 `agent_harness`）
 - 啟動指令：`giga`、`giga-harness`、`giga harness` 或 `python -m agent_harness`
@@ -10,7 +10,7 @@ GIGA_Harness 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系
 - 版本：`0.8.0`（定義於 `agent_harness/__init__.py`）
 - 執行環境：Python 3.11 以上，核心執行期依賴僅 `openai`、`httpx`、`rich`、`python-dotenv`
 
-## 1. 八大概念子套件架構
+## 1. 七大概念子套件架構
 
 完整架構圖（含八層相依圖、多節點分流圖與請求生命週期時序圖）見 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，層級邊界由 [test_architecture_layers.py](agent_harness/tests/test_architecture_layers.py) 自動強制檢查。
 
@@ -23,7 +23,6 @@ GIGA_Harness 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系
 | `task/` | 4 檔 / 883 行 | 檔案鎖任務依賴圖、可分流節點的一次性子 agent、長駐團隊信箱、git worktree 隔離（`store.py`、`subagent.py`、`team.py`、`worktree.py`） |
 | `tools/` | 11 檔 / 2,386 行 | 24+ 內建工具、延遲載入 `ToolSearch`、三階段模糊 `Edit` 含語法診斷與 diff、AST `SymbolOutline`/`RepoMap`、Playwright 瀏覽器、MCP stdio 與 Streamable HTTP/SSE（`files.py`、`mcp.py`、`symbols.py`、`browser.py` 等） |
 | `cli/` | 5 檔 / 2,610 行 | CLI 主程式、31 個斜線指令（`/model`、`/mcp`、`/plan`、`/build`、`/diff`、`/rewind` 等）、`InputRouter`、Rich 渲染與大藍色 G 啟動畫面（`app.py`、`commands.py`、`input_layer.py`、`render.py`、`banner.py`） |
-| `tui/` | 8 檔 / 2,913 行 | 純 Python 四層終端 React 渲染器與 DECSTBM 捲動最佳化（函式庫；`--tui` 全螢幕介面在 `cli/screen.py`） |
 
 ## 2. 給其他人使用：Windows 安裝與設定 IP / API Key
 

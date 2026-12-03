@@ -7,9 +7,9 @@
 - 語言與版本：Python `>=3.11`，以 `uv` workspace 管理（根目錄 `pyproject.toml` 納入成員 `agent_harness/`）。
 - 套件與 CLI 進入點：核心套件位於 `agent_harness/`，提供 CLI 指令 `giga` 與 `giga-harness`（對應 `agent_harness.cli.app:main`）。
 
-## 八大子套件與架構邊界
+## 七大子套件與架構邊界
 
-`agent_harness/` 依概念分為八個子套件，邊界由 `agent_harness/tests/test_architecture_layers.py` 以 AST 靜態測試強制檢查：
+`agent_harness/` 依概念分為七個子套件，邊界由 `agent_harness/tests/test_architecture_layers.py` 以 AST 靜態測試強制檢查：
 
 | 子套件 | 職責 |
 |---|---|
@@ -20,12 +20,11 @@
 | `task/` | 檔案鎖任務依賴圖、一次性子 agent、團隊成員與信箱、git worktree 隔離 |
 | `tools/` | 檔案、Bash、Shell、網頁、瀏覽器、AST 符號、任務、worktree 與 MCP 工具 |
 | `cli/` | CLI 進入點、斜線指令、互動輸入層 `InputRouter`、Rich 渲染器與狀態列 |
-| `tui/` | 純 Python 四層終端機 React 渲染器 |
 
 ### 強制依賴規則
 
-1. `runtime/`、`model/`、`context/`、`permission/`、`task/`、`tools/` 絕不可匯入 `cli/` 或 `tui/`。
-2. `model/`、`context/`、`permission/` 絕不可匯入 `task/`、`cli/` 或 `tui/`。
+1. `runtime/`、`model/`、`context/`、`permission/`、`task/`、`tools/` 絕不可匯入 `cli/`。
+2. `model/`、`context/`、`permission/` 絕不可匯入 `task/` 或 `cli/`。
 3. 套件根目錄 `agent_harness/` 只允許保留 `__init__.py` 與 `__main__.py`，不得放置其他頂層 `.py` 模組。
 
 ## 開發與驗證指令
@@ -57,7 +56,7 @@ uv build --package giga --out-dir dist
 
 | 規則 | 強制層級 | 實際執行位置 |
 |---|---|---|
-| 八大子套件依賴邊界與根目錄模組限制 | CI AST 測試 | `agent_harness/tests/test_architecture_layers.py` |
+| 七大子套件依賴邊界與根目錄模組限制 | CI AST 測試 | `agent_harness/tests/test_architecture_layers.py` |
 | 禁止殘留 `.claude`、`CLAUDE.md`、`CLAUDE_PROJECT_DIR` | CI 靜態掃描（全子套件） | `agent_harness/tests/test_packaging_metadata.py` |
 | 禁止 `# noqa: E731`、`# noqa: F401` 與 `# type: ignore` | CI Token 掃描 | `agent_harness/tests/test_architecture_layers.py` |
 | 斜線指令單一註冊來源（不須手動同步） | 架構設計 | `agent_harness/cli/commands.py` `@command` 裝飾器 |

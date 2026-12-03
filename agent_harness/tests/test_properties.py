@@ -1,11 +1,10 @@
 """Property-based verification suite (Hypothesis) for core agent_harness invariants.
 
-9 properties × 150 examples = 1,350+ automated edge-case checks per pytest run.
+7 properties × 150 examples = 1,050+ automated edge-case checks per pytest run.
 """
 
 from __future__ import annotations
 
-import math
 import tempfile
 from pathlib import Path
 
@@ -20,9 +19,6 @@ from agent_harness.context.session import Session
 from agent_harness.task.store import TaskStore
 from agent_harness.tools.base import Tool
 from agent_harness.permission.trust import normalize_dir
-from agent_harness.tui.cell import FLAG_TRAIL, FLAG_WIDE, CellBuffer
-from agent_harness.tui.layout import LayoutNode, LayoutStyle, compute_layout
-from agent_harness.tui.textwidth import slice_to_width, text_width
 
 SETTINGS = settings(max_examples=150, deadline=None)
 
@@ -303,138 +299,7 @@ def test_prop6_task_store_rejects_cycles_and_preserves_state(
 
 
 # ---------------------------------------------------------------------------
-# Property 7: tui/textwidth.py & tui/cell.py — Unicode width & CellBuffer safety
-# ---------------------------------------------------------------------------
-
-_UNICODE_ALPHABET = st.one_of(
-    st.characters(min_codepoint=0x20, max_codepoint=0x7E),      # ASCII
-    st.characters(min_codepoint=0x4E00, max_codepoint=0x9FFF),  # CJK Unified Ideographs
-    st.characters(min_codepoint=0x0300, max_codepoint=0x036F),  # Combining Diacritical Marks
-    st.sampled_from(["\u200b", "\u200d", "\ufe0f", "\u2705", "\U0001f680"]),  # ZWJ/VS/emoji
-)
-_UNICODE_TEXT = st.text(alphabet=_UNICODE_ALPHABET, min_size=0, max_size=60)
-
-
-@SETTINGS
-@given(
-    s=_UNICODE_TEXT,
-    max_w=st.integers(min_value=0, max_value=50),
-    buf_w=st.integers(min_value=0, max_value=40),
-    buf_h=st.integers(min_value=0, max_value=8),
-    x=st.integers(min_value=-5, max_value=45),
-    y=st.integers(min_value=-2, max_value=10),
-    put_max_w=st.one_of(st.none(), st.integers(min_value=-2, max_value=45)),
-)
-def test_prop7_textwidth_and_cellbuffer_bounds_safety(
-    s: str,
-    max_w: int,
-    buf_w: int,
-    buf_h: int,
-    x: int,
-    y: int,
-    put_max_w: int | None,
-):
-    w = text_width(s)
-    assert w >= 0
-    sliced = slice_to_width(s, max_w)
-    assert text_width(sliced) <= max_w
-
-    buf = CellBuffer(buf_w, buf_h)
-    written = buf.put_text(x, y, s, max_width=put_max_w)
-    assert written >= 0
-    assert len(buf.ch) == buf.width * buf.height
-    assert len(buf.flags) == buf.width * buf.height
-
-    # Verify WIDE/TRAIL pairing invariants across the entire buffer
-    for row in range(buf.height):
-        base = row * buf.width
-        for col in range(buf.width):
-            fl = buf.flags[base + col]
-            if fl == FLAG_WIDE:
-                assert col + 1 < buf.width
-                assert buf.flags[base + col + 1] == FLAG_TRAIL
-            elif fl == FLAG_TRAIL:
-                assert col - 1 >= 0
-                assert buf.flags[base + col - 1] == FLAG_WIDE
-
-
-# ---------------------------------------------------------------------------
-# Property 8: tui/layout.py — compute_layout produces non-negative finite Rects
-# ---------------------------------------------------------------------------
-
-_EDGES = st.one_of(
-    st.integers(min_value=0, max_value=4),
-    st.tuples(st.integers(0, 4), st.integers(0, 4)),
-    st.tuples(st.integers(0, 4), st.integers(0, 4), st.integers(0, 4), st.integers(0, 4)),
-)
-_DIM = st.one_of(
-    st.none(),
-    st.integers(min_value=0, max_value=60),
-    st.integers(min_value=0, max_value=100).map(lambda p: f"{p}%"),
-)
-
-
-@st.composite
-def _layout_style(draw) -> LayoutStyle:
-    return LayoutStyle(
-        direction=draw(st.sampled_from(["row", "column"])),
-        flex_grow=draw(st.floats(min_value=0.0, max_value=5.0, allow_nan=False, allow_infinity=False)),
-        flex_shrink=draw(st.floats(min_value=0.0, max_value=5.0, allow_nan=False, allow_infinity=False)),
-        flex_basis=draw(_DIM),
-        width=draw(_DIM),
-        height=draw(_DIM),
-        min_width=draw(st.integers(min_value=0, max_value=10)),
-        max_width=draw(st.one_of(st.none(), st.integers(min_value=10, max_value=100))),
-        min_height=draw(st.integers(min_value=0, max_value=10)),
-        max_height=draw(st.one_of(st.none(), st.integers(min_value=10, max_value=100))),
-        padding=draw(_EDGES),
-        margin=draw(_EDGES),
-        justify_content=draw(
-            st.sampled_from(["flex-start", "center", "flex-end", "space-between", "space-around"])
-        ),
-        align_items=draw(st.sampled_from(["flex-start", "center", "flex-end", "stretch"])),
-        flex_wrap=draw(st.sampled_from(["nowrap", "wrap"])),
-        gap=draw(st.integers(min_value=0, max_value=4)),
-    )
-
-
-_LAYOUT_TREE = st.recursive(
-    _layout_style().map(lambda s: LayoutNode(style=s)),
-    lambda children: st.builds(
-        LayoutNode,
-        style=_layout_style(),
-        children=st.lists(children, min_size=0, max_size=4),
-    ),
-    max_leaves=12,
-)
-
-
-def _walk_nodes(node: LayoutNode):
-    yield node
-    for child in node.children:
-        yield from _walk_nodes(child)
-
-
-@SETTINGS
-@given(
-    root=_LAYOUT_TREE,
-    avail_w=st.integers(min_value=0, max_value=200),
-    avail_h=st.integers(min_value=0, max_value=100),
-)
-def test_prop8_compute_layout_non_negative_finite_rects(
-    root: LayoutNode,
-    avail_w: int,
-    avail_h: int,
-):
-    rect = compute_layout(root, avail_w, avail_h)
-    assert rect == root.rect
-    for node in _walk_nodes(root):
-        assert math.isfinite(node.rect.width) and node.rect.width >= 0
-        assert math.isfinite(node.rect.height) and node.rect.height >= 0
-
-
-# ---------------------------------------------------------------------------
-# Property 9: config.py & trust.py — normalize_base_url & normalize_dir
+# Property 7: config.py & trust.py — normalize_base_url & normalize_dir
 # ---------------------------------------------------------------------------
 
 _HOST = st.sampled_from(["localhost", "127.0.0.1", "api.openai.com", "10.0.0.5", "my-host.local"])

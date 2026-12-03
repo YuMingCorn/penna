@@ -348,7 +348,7 @@ asyncio.run(main())
 
 ## 架構
 
-`agent_harness/` 分成八個子套件，依賴方向由 `tests/test_architecture_layers.py` 強制檢查：
+`agent_harness/` 分成七個子套件，依賴方向由 `tests/test_architecture_layers.py` 強制檢查：
 
 | 子套件 | 責任 |
 |---|---|
@@ -359,9 +359,8 @@ asyncio.run(main())
 | `task/` | 任務儲存與依賴圖、子 agent、團隊成員與信箱、git worktree |
 | `tools/` | 檔案、Bash、Shell、網頁、瀏覽器、AST 符號、任務、worktree 與 MCP 工具 |
 | `cli/` | `giga` 進入點、斜線指令、輸入層、Rich 渲染器與狀態列 |
-| `tui/` | 純 Python 四層終端機渲染器（函式庫；全螢幕介面改用 prompt_toolkit，見 `cli/screen.py`） |
 
-規則：前六個子套件不匯入 `cli/` 與 `tui/`；`model/`、`context/`、`permission/` 也不匯入 `task/`。
+規則：前六個子套件不匯入 `cli/`；`model/`、`context/`、`permission/` 也不匯入 `task/`。
 
 ## 開發
 
