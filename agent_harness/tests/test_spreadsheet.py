@@ -59,8 +59,25 @@ def test_column_width_counts_wide_characters(tmp_path):
 def test_existing_file_is_not_replaced_without_overwrite(tmp_path):
     (tmp_path / "out.xlsx").write_bytes(b"original")
     assert "already exists" in write(tmp_path, sheets=SHEETS)
+    assert "was not made by WriteSpreadsheet" in write(tmp_path, sheets=SHEETS, overwrite=True)
     assert (tmp_path / "out.xlsx").read_bytes() == b"original"
-    assert write(tmp_path, sheets=SHEETS, overwrite=True).startswith("Wrote")
+
+
+def test_overwrite_only_replaces_files_this_tool_made(tmp_path):
+    excel_made = Path(__file__).parent / "fixtures" / "documents" / "ledger.xlsx"
+    (tmp_path / "out.xlsx").write_bytes(excel_made.read_bytes())
+    assert "was not made by WriteSpreadsheet" in write(tmp_path, sheets=SHEETS, overwrite=True)
+    assert (tmp_path / "out.xlsx").read_bytes() == excel_made.read_bytes()
+    (tmp_path / "out.xlsx").unlink()
+    assert write(tmp_path, sheets=SHEETS).startswith("Wrote")
+    assert write(tmp_path, sheets=[{"name": "B", "rows": [[1]]}], overwrite=True).startswith("Wrote")
+    assert 'Sheet "B"' in _read({"file_path": "out.xlsx"}, _ctx(tmp_path))
+
+
+def test_leading_apostrophe_keeps_formula_like_text_literal(tmp_path):
+    write(tmp_path, sheets=[{"name": "A", "rows": [["'=1+1", "'abc", "=1+1"]]}], header=False)
+    out = _read({"file_path": "out.xlsx"}, _ctx(tmp_path))
+    assert "1	=1+1	abc	[=1+1]" in out
 
 
 @pytest.mark.parametrize("sheets, message", [

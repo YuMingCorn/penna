@@ -18,6 +18,7 @@ from xml.sax.saxutils import escape
 from .base import Tool, ToolContext, _async, obj, resolve_path
 
 MAX_CELLS = 1_000_000
+APPLICATION = "giga WriteSpreadsheet"
 _DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$")
 _BAD_SHEET_CHARS = re.compile(r"[\[\]:*?/\\]")
 _XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
@@ -71,6 +72,9 @@ def _cell(ref: str, value, bold: bool) -> tuple[str, str]:
     if not isinstance(value, str):
         raise SpreadsheetError(f"{ref}: cells must be strings, numbers, booleans or null")
     text = _XML_ILLEGAL.sub("", value)
+    if text.startswith("'"):   # 和 Excel 一樣：開頭的 ' 表示照字面當文字（例如 '=不是公式）
+        text = text[1:]
+        return f'<c r="{ref}" t="inlineStr"{style}><is><t xml:space="preserve">{escape(text)}</t></is></c>', text
     if text.startswith("=") and len(text) > 1:
         return f'<c r="{ref}"{style}><f>{escape(text[1:])}</f></c>', "0000000000"
     m = _DATE.match(text)
@@ -148,11 +152,17 @@ def build_xlsx(path: Path, sheets: list, header: bool = True) -> None:
         + f'<Relationship Id="rId{n + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
           'relationships/styles" Target="styles.xml"/></Relationships>')
     parts["xl/styles.xml"] = _STYLES
+    parts["docProps/app.xml"] = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
+        f"<Application>{APPLICATION}</Application></Properties>")
     parts["_rels/.rels"] = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
         '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
-        'officeDocument" Target="xl/workbook.xml"/></Relationships>')
+        'officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" '
+        'Target="docProps/app.xml"/></Relationships>')
     parts["[Content_Types].xml"] = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -160,6 +170,8 @@ def build_xlsx(path: Path, sheets: list, header: bool = True) -> None:
         '<Default Extension="xml" ContentType="application/xml"/>'
         '<Override PartName="/xl/workbook.xml" '
         'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/docProps/app.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>'
         '<Override PartName="/xl/styles.xml" '
         'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
         + "".join(f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
@@ -180,12 +192,24 @@ def build_xlsx(path: Path, sheets: list, header: bool = True) -> None:
             os.unlink(tmp)
 
 
+def made_by_giga(path: Path) -> bool:
+    """只有這個工具寫出、之後沒被 Excel 另存過的檔案才可以覆寫：Excel 存檔會把 Application 改掉。"""
+    try:
+        with zipfile.ZipFile(path) as zf:
+            return f"<Application>{APPLICATION}</Application>" in zf.read("docProps/app.xml").decode("utf-8")
+    except (OSError, KeyError, zipfile.BadZipFile, UnicodeDecodeError):
+        return False
+
+
 def _write_spreadsheet(args: dict, ctx: ToolContext) -> str:
     p = resolve_path(ctx.workdir, args["file_path"])
     if p.suffix.lower() != ".xlsx" or p.name.rstrip(" .") != p.name:
         return "Error: file_path must end with .xlsx"
     if p.exists() and not args.get("overwrite"):
         return f"Error: {args['file_path']} already exists; pick a new name or pass overwrite=true"
+    if p.exists() and not made_by_giga(p):
+        return (f"Error: {args['file_path']} was not made by WriteSpreadsheet (or was saved in Excel since); "
+                "rebuilding it from text would lose its formatting and data. Write to a new file name.")
     try:
         build_xlsx(p, args.get("sheets"), header=args.get("header", True) is not False)
     except (SpreadsheetError, OSError) as e:
@@ -202,8 +226,9 @@ def spreadsheet_tools() -> list[Tool]:
         "WriteSpreadsheet",
         ("Create an Excel .xlsx file from rows of cells. Pass amounts as JSON numbers (1200.5, not \"1,200.50\"); "
          "\"YYYY-MM-DD\" or \"YYYY-MM-DD HH:MM\" become Excel dates; a string starting with = is a formula such as "
-         "\"=SUM(B2:B9)\"; other strings stay text, so \"00123\" keeps its zeros. By default row 1 is a bold, "
-         "frozen header. Refuses to replace an existing file unless overwrite is true."),
+         "\"=SUM(B2:B9)\" (start with ' to keep text such as '=abc literal); other strings stay text, so \"00123\" "
+         "keeps its zeros. By default row 1 is a bold, frozen header. It never replaces the user's own workbooks: "
+         "overwrite=true only works on a file this tool made, so write results to a new file."),
         obj({"file_path": {"type": "string", "description": "Path ending in .xlsx."},
              "sheets": {"type": "array", "description": "Worksheets in order.",
                         "items": obj({"name": {"type": "string", "description": "At most 31 characters."},
