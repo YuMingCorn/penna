@@ -15,6 +15,7 @@ class AgentUsage:
     calls: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cached_tokens: int = 0   # prompt_tokens 裡伺服器從 KV cache 讀到的部分（沒回報就是 0）
     requests: int = 0
     turns: int = 0
     tool_calls: int = 0
@@ -34,11 +35,12 @@ class UsageLedger:
             u = self.by_agent[name] = AgentUsage()
         return u
 
-    def call(self, agent: str, prompt_tokens: int, completion_tokens: int) -> None:
+    def call(self, agent: str, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> None:
         u = self.agent(agent)
         u.calls += 1
         u.prompt_tokens += prompt_tokens or 0
         u.completion_tokens += completion_tokens or 0
+        u.cached_tokens += cached_tokens or 0
         if prompt_tokens:
             self.last_prompt_tokens = prompt_tokens
 
@@ -85,11 +87,13 @@ class UsageLedger:
         self.compactions = 0
 
     def totals(self) -> dict:
-        out = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "requests": 0, "turns": 0, "tool_calls": 0}
+        out = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "requests": 0, "turns": 0,
+               "tool_calls": 0}
         for u in self.by_agent.values():
             out["calls"] += u.calls
             out["prompt_tokens"] += u.prompt_tokens
             out["completion_tokens"] += u.completion_tokens
+            out["cached_tokens"] += u.cached_tokens
             out["requests"] += u.requests
             out["turns"] += u.turns
             out["tool_calls"] += u.tool_calls

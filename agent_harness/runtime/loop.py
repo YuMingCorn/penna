@@ -341,7 +341,7 @@ def install_hook_runners(ctx: AgentContext) -> None:
                 if isinstance(e, ev.TextDelta):
                     parts.append(e.text)
                 elif isinstance(e, ev.Usage):
-                    ctx.usage.call("hook", e.prompt_tokens, e.completion_tokens)
+                    ctx.usage.call("hook", e.prompt_tokens, e.completion_tokens, e.cached_tokens)
             return "".join(parts)
         hooks.prompt_runner = prompt_runner
     if hooks.agent_runner is None:
@@ -757,7 +757,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                         usage_total["prompt_tokens"] += e.prompt_tokens
                         usage_total["completion_tokens"] += e.completion_tokens
                         usage_total["last_prompt_tokens"] = e.prompt_tokens
-                        ctx.usage.call(name, e.prompt_tokens, e.completion_tokens)
+                        ctx.usage.call(name, e.prompt_tokens, e.completion_tokens, e.cached_tokens)
                         if e.prompt_tokens:
                             tokens.report(e.prompt_tokens, sent_count)
                     got_output = True

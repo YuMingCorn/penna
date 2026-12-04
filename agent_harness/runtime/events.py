@@ -55,10 +55,13 @@ class ToolCallArgsDelta(Event):
 
 @dataclass(kw_only=True)
 class Usage(Event):
-    """伺服器回報的 token 用量（之後壓縮門檻以它為準）。"""
+    """伺服器回報的 token 用量（之後壓縮門檻以它為準）。
+    cached_tokens：prompt_tokens 裡從伺服器 KV cache 讀到的部分（OpenAI／vLLM 的 prompt_tokens_details.cached_tokens、
+    llama.cpp 的 timings.cache_n）；伺服器沒回報就是 0。"""
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
+    cached_tokens: int = 0
     type: ClassVar[str] = "usage"
 
 

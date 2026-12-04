@@ -427,12 +427,15 @@ class OpenAIModel:
         text_buf: list[str] = []
         detector = RepetitionDetector(self.repetition_config)
         alert: RepetitionAlert | None = None
+        usage: dict | None = None   # 最後一個 usage 物件；cache_n（llama.cpp）可能在別的 chunk，所以串流結束才送出
+        cache_n: int | None = None
         async for chunk in _sse_chunks(resp):
             pending: list[Event] = []
             if u := chunk.get("usage"):
-                pending.append(Usage(prompt_tokens=u.get("prompt_tokens") or 0,
-                                     completion_tokens=u.get("completion_tokens") or 0,
-                                     total_tokens=u.get("total_tokens") or 0))
+                usage = u
+            timings = chunk.get("timings")
+            if isinstance(timings, dict) and isinstance(timings.get("cache_n"), int):
+                cache_n = timings["cache_n"]
             choice = (chunk.get("choices") or [None])[0]
             delta = choice.get("delta") if choice else None
             if choice and choice.get("finish_reason"):
@@ -465,6 +468,8 @@ class OpenAIModel:
                 yield event
             if alert is not None:
                 break
+        if usage is not None:
+            yield _usage_event(usage, cache_n)
         if alert is not None:
             # 迴圈中止：不再讀串流（stream() 會關掉連線讓伺服器停止生成）、不 flush 殘餘內容、不抽 inline 工具呼叫
             self.last_repetition_alert = alert
@@ -490,6 +495,17 @@ class OpenAIModel:
                 cid = f"call_{uuid.uuid4().hex[:12]}"
                 yield ToolCallStart(index=idx, id=cid, name=cname)
                 yield ToolCallArgsDelta(index=idx, text=json.dumps(cargs, ensure_ascii=False))
+
+
+def _usage_event(u: dict, cache_n: int | None) -> Usage:
+    """usage 物件轉成事件。快取命中數先看 OpenAI／vLLM 的 prompt_tokens_details.cached_tokens，
+    沒有才用 llama.cpp 的 timings.cache_n（cache_n）；都沒有就是 0。"""
+    details = u.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if cached is None:
+        cached = cache_n
+    return Usage(prompt_tokens=u.get("prompt_tokens") or 0, completion_tokens=u.get("completion_tokens") or 0,
+                 total_tokens=u.get("total_tokens") or 0, cached_tokens=int(cached or 0))
 
 
 def _guard_event(detector: RepetitionDetector, event: Event) -> RepetitionAlert | None:

@@ -51,7 +51,7 @@ _STATE_COUNTERS: tuple[tuple[type, str], ...] = (
 def track_state(e: ev.Event) -> None:
     """把事件累加進 STATE 的 token 與遙測計數（所有 agent 合計）。"""
     if isinstance(e, ev.Usage):
-        STATE.record_usage(e.prompt_tokens, e.completion_tokens)
+        STATE.record_usage(e.prompt_tokens, e.completion_tokens, e.cached_tokens)
         return
     for kind, key in _STATE_COUNTERS:
         if isinstance(e, kind):

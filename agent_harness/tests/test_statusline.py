@@ -82,6 +82,7 @@ def test_snapshot_resets_to_zero():
         "calls": 0,
         "prompt_tokens": 0,
         "completion_tokens": 0,
+        "cached_tokens": 0,
         "total_tokens": 0,
         "requests": 0,
         "turns": 0,

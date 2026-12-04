@@ -20,6 +20,8 @@
 
 主對話某一輪送出的請求 = prompts/<prompt_sha> 當系統訊息 + 依 message_shas 讀出的訊息 + tools/<tools_sha>，
 取樣欄位在 model_call.sampling（與請求 JSON 一致；已用本機假伺服器收到的請求逐位元組比對過）。
+model_call.usage 是伺服器回報的 prompt_tokens、completion_tokens，以及 cached_tokens（prompt 裡從伺服器 KV cache 讀到的部分，
+OpenAI／vLLM 的 prompt_tokens_details.cached_tokens 或 llama.cpp 的 timings.cache_n；沒回報就是 0）。
 壓縮清掉的工具結果、提醒、注入的記憶都在訊息裡，所以不必從對話存檔推回去。
 走模型池備援時，model / base_url / sampling 是實際回答的那個節點的，node 是它的節點名稱；沒走備援的呼叫沒有 node。
 
@@ -379,7 +381,8 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
             if isinstance(e, ev.TextDelta):
                 text.append(e.text)
             elif isinstance(e, ev.Usage):
-                usage = {"prompt_tokens": e.prompt_tokens, "completion_tokens": e.completion_tokens}
+                usage = {"prompt_tokens": e.prompt_tokens, "completion_tokens": e.completion_tokens,
+                         "cached_tokens": e.cached_tokens}
             elif isinstance(e, ev.StreamDone):
                 finish = e.finish_reason
             elif isinstance(e, ev.ToolCallStart):
