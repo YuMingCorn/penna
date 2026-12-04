@@ -80,11 +80,12 @@ notepad $HOME\.giga\.env
 | `AGENT_INSTRUCTION_MAX_CHARS` | `12000` | 專案說明檔合計放進系統提示的字元上限 |
 | `AGENT_MEMORY_INDEX_MAX_LINES` | `200` | 記憶索引放進系統提示的行數上限 |
 | `AGENT_TASK_LIST` | `default` | 任務清單名稱（`.agent/tasks/<名稱>/`） |
-| `AGENT_MODEL_PROFILE` | `auto` | 模型類型 `local`（開源／小模型）或 `frontier`（雲端前沿模型）；`auto` 依端點、金鑰與模型名稱判斷。下面四個開關沒明確設定時，依模型類型取預設值（local／frontier） |
+| `AGENT_MODEL_PROFILE` | `auto` | 模型類型 `local`（開源／小模型）或 `frontier`（雲端前沿模型）；`auto` 依端點、金鑰與模型名稱判斷。下面標著「local／frontier 預設」的開關沒明確設定時，依模型類型取預設值 |
 | `AGENT_REPETITION_GUARD` | `true`／`false` | 偵測並中止模型的重複迴圈輸出（local／frontier 預設） |
 | `AGENT_TASK_REMINDER_TURNS` | `3`／`0` | 連續幾輪沒碰任務工具就提醒，`0` 關閉（local／frontier 預設） |
 | `AGENT_INLINE_TOOL_CALLS` | `true`／`false` | 把文字裡的 `<tool_call>…</tool_call>` 當工具呼叫（本機模型的補救；local／frontier 預設） |
 | `AGENT_EDIT_REINDENT` | `true`／`false` | Edit 找不到 old_string 時，容許整段縮排位移再比對（本機模型的補救；local／frontier 預設） |
+| `AGENT_MEMORY_SELECT` | `true`／`false` | 每次請求前挑出相關記憶放進訊息（有模型池時多一次 classifier 模型呼叫）；`false` 只留系統提示裡的記憶索引，模型自己用 `Memory` 工具讀全文（local／frontier 預設） |
 | `AGENT_SUBAGENT_MAX_TURNS` | `50` | 子 agent 的輪數上限 |
 | `AGENT_BROWSER` | `true` | 是否提供 Browser 工具 |
 | `AGENT_BROWSER_HEADLESS` | `true` | `false` 時顯示瀏覽器視窗 |

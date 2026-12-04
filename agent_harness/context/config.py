@@ -204,6 +204,7 @@ class Config:
     compact_keep_recent: int = 2
     compact_threshold: float = 0.8
     compact_clear_ratio: float = 0.5
+    memory_select: bool = True   # 登記表的列（local 預設）：每次請求前挑出相關記憶；關掉就只留系統提示裡的記憶索引
     repetition_guard: bool = True
     inline_tool_calls: bool = True   # 把文字裡的 <tool_call>…</tool_call> 當工具呼叫（本機模型的補救）
     edit_reindent: bool = True       # Edit 找不到時，容許整段縮排位移再比對（本機模型的補救）
@@ -293,6 +294,9 @@ PROFILE_REGISTRY: dict[str, ProfileRow] = {
     # 前沿模型的長上下文可靠，完全照視窗比例（clear_ratio、compact_threshold）
     "compact_clear_tokens": ProfileRow(64_000, 0, "AGENT_COMPACT_CLEAR_TOKENS"),
     "compact_summary_tokens": ProfileRow(100_000, 0, "AGENT_COMPACT_SUMMARY_TOKENS"),
+    # 每次請求前挑記憶（有模型池時是多打一次 classifier 角色的模型，要等它回來才送出主請求），挑到的內文放進使用者訊息，
+    # 每次都不同、前綴快取用不上。前沿模型不需要：系統提示裡已有記憶索引，要看全文自己用 Memory 工具讀
+    "memory_select": ProfileRow(True, False, "AGENT_MEMORY_SELECT"),
 }
 
 

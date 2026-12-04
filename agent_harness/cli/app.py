@@ -150,7 +150,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     ctx = AgentContext(workdir=cfg.workdir, model=lead_model, permissions=perms, max_turns=cfg.max_turns,
                        tools=default_tools(edit_reindent=cfg.edit_reindent),
                        compaction=compaction, language=cfg.language, profile=cfg.profile,
-                       guards=profile_guards(cfg),
+                       guards=profile_guards(cfg), memory_select=cfg.memory_select,
                        checkpoints=CheckpointManager(cfg.workdir), model_pool=pool,
                        mcp=MCPManager(settings.mcp_servers, workdir=cfg.workdir))
     ctx.use_project(ProjectContext.load(cfg.workdir, max_instruction_chars=cfg.instruction_max_chars,

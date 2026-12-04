@@ -96,6 +96,7 @@ class AgentContext:
     language: str = DEFAULT_LANGUAGE
     profile: str = "coding"
     guards: dict = field(default_factory=dict)   # context.config.profile_guards(cfg)：app 建立；trace 的 request 紀錄它
+    memory_select: bool = True           # false = 每次請求前不挑記憶（沒有那一次模型呼叫、沒有 <selected-memories>），索引照舊
     audit: object | None = None
     usage: UsageLedger = field(default_factory=UsageLedger)
     checkpoints: object | None = None
@@ -226,6 +227,7 @@ class AgentContext:
             language=self.language,
             profile=self.profile,
             guards=self.guards,
+            memory_select=self.memory_select,
             audit=self.audit,
             usage=self.usage,
             model_pool=self.model_pool,
@@ -376,7 +378,10 @@ def install_hook_runners(ctx: AgentContext) -> None:
 
 async def _select_memories(ctx: AgentContext, session: Session, prompt: str) -> tuple[str, list[ev.Event]]:
     """有記憶時才挑出和這次輸入相關的幾則，回傳 <selected-memories> 區塊與 MemoryLoaded hook 事件。
-    有模型池時用 classifier 角色挑；沒有時只用關鍵字評分，不多打一次模型。"""
+    有模型池時用 classifier 角色挑；沒有時只用關鍵字評分，不多打一次模型。
+    ctx.memory_select 是 false 時整段略過（連 always_load 的也不送）：模型看系統提示裡的記憶索引，要全文自己讀。"""
+    if not ctx.memory_select:
+        return "", []
     entries = list(getattr(ctx.project, "memories", None) or []) if ctx.project is not None else []
     if not entries or not prompt.strip():
         return "", []
