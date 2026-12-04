@@ -174,9 +174,7 @@ class Team:
 
     def inbox_for(self, name: str):
         """給 AgentContext.inbox 用：取出這個 agent 的信並轉成注入文字。"""
-        def drain() -> list[Mail]:
-            return self.mailbox(name).drain()
-        return drain
+        return self.mailbox(name).drain
 
     def spawn(self, name: str, role: str, prompt: str, require_plan_approval: bool = False) -> Teammate:
         from ..runtime.loop import AgentContext

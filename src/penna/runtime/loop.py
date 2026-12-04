@@ -47,11 +47,11 @@ from ..task.store import TaskStore
 from ..context.compact import (CompactionConfig, clear_old_tool_outputs, collect_kept, estimate_text, estimate_tokens,
                                is_context_overflow, kept_context, merge_kept, parse_kept, select_recent_tail,
                                shorten_message, shrink_for_summary, summarize, summary_message)
-from ..runtime.trace import current_judge, judge_scope, model_label, trace_stream, traced, traced_judge
+from ..runtime.trace import current_judge, judge_scope, model_label, trace_stream, traced
 from ..runtime.trace import engine_label
 from ..runtime.executor import (DEFAULT_QUEUE_MAXSIZE, EventQueue, Forwarded, PermissionResult,
                                 StreamingToolExecutor, ToolCallState, _shown_path, hook_payload, hook_ran_events)
-from ..runtime.hooks import PROMPT_HOOK_SYSTEM, HookManager, HookResults
+from ..runtime.hooks import PROMPT_HOOK_SYSTEM, HookManager, HookResults, ask_model
 from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error
 from ..model.dialect import WindowFact
 from ..permission.engine import PermissionEngine
@@ -323,10 +323,6 @@ def _task_state(ctx: "AgentContext") -> str:
         return ""
 
 
-def _mail_text(mails) -> str:
-    return "\n\n".join(m.render() for m in mails)
-
-
 def _steer_text(lines) -> str:
     """使用者中途打的字：包成一個區塊，讓模型知道這是跑到一半的方向修正，不是新的提問。"""
     if not lines:
@@ -342,10 +338,6 @@ def _drain_steer(ctx: "AgentContext") -> list[str]:
         return [x.strip() for x in ctx.steer() if x and x.strip()]
     except Exception:  # noqa: BLE001  輸入層壞了不能讓整個請求掛掉
         return []
-
-
-def _mail_events(mails) -> list[ev.MailReceived]:
-    return [ev.MailReceived(sender=m.sender, kind=m.kind, preview=m.content[:120]) for m in mails]
 
 
 async def run_hooks(ctx: AgentContext, session: Session, event: str, **payload) -> tuple[HookResults, list[ev.HookRan]]:
@@ -370,15 +362,8 @@ def install_hook_runners(ctx: AgentContext) -> None:
     hooks = ctx.hooks
     if hooks.prompt_runner is None:
         async def prompt_runner(prompt: str, payload: dict) -> str:
-            model = traced_judge(_hook_model(ctx), "hook_prompt")
-            messages = [{"role": "system", "content": PROMPT_HOOK_SYSTEM}, {"role": "user", "content": prompt}]
-            parts: list[str] = []
-            async for e in model.stream(messages, []):
-                if isinstance(e, ev.TextDelta):
-                    parts.append(e.text)
-                elif isinstance(e, ev.Usage):
-                    ctx.usage.call("hook", e.prompt_tokens, e.completion_tokens, e.cached_tokens)
-            return "".join(parts)
+            return await ask_model(_hook_model(ctx), prompt,   # ask_model 自己把模型包進 judge trace
+                                   lambda u: ctx.usage.call("hook", u.prompt_tokens, u.completion_tokens, u.cached_tokens))
         hooks.prompt_runner = prompt_runner
     if hooks.agent_runner is None:
         async def agent_runner(prompt: str, payload: dict, max_turns: int) -> str:
@@ -654,14 +639,14 @@ def inject_turn_inputs(
     for r in finished:
         events.append(ev.Notice(text=f"背景任務 {r.id} {r.state}：{r.name}"))
     mails = ctx.inbox() if ctx.inbox else []
-    events.extend(_mail_events(mails))
+    events.extend(ev.MailReceived(sender=m.sender, kind=m.kind, preview=m.content[:120]) for m in mails)
     steers: list[str] = []
     if turn > 0:
         steers = _drain_steer(ctx)
         for s in steers:
             events.append(ev.SteeringInjected(text=s, turn=turn))
-    content = "\n\n".join(x for x in (_notice_text(notices), _background_task_text(finished), _mail_text(mails),
-                                      _steer_text(steers), prompt, memory_context) if x)
+    content = "\n\n".join(x for x in (_notice_text(notices), _background_task_text(finished),
+                                      "\n\n".join(m.render() for m in mails), _steer_text(steers), prompt, memory_context) if x)
     if hook_context:
         content += f"\n\n<user-prompt-submit-hook>\n{hook_context}\n</user-prompt-submit-hook>"
     if turn == 0 or content:

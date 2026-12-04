@@ -460,16 +460,15 @@ async def _run_python(manager: HookManager, spec: HookSpec, payload: dict) -> tu
     return _coerce(res), 0
 
 
-async def _run_command_hook(manager: HookManager, spec: HookSpec, payload: dict) -> tuple[HookOutcome, int | None]:
-    return await manager._run_command(spec, payload)
-
-
-async def _ask_model(model: Any, prompt: str) -> str:
+async def ask_model(model: Any, prompt: str, on_usage: Callable[[ev.Usage], None] | None = None) -> str:
+    """用小模型串流一次 prompt hook 的判斷；on_usage 給呼叫端記帳。"""
     messages = [{"role": "system", "content": PROMPT_HOOK_SYSTEM}, {"role": "user", "content": prompt}]
     parts: list[str] = []
     async for e in traced_judge(model, "hook_prompt").stream(messages, []):
         if isinstance(e, ev.TextDelta):
             parts.append(e.text)
+        elif on_usage is not None and isinstance(e, ev.Usage):
+            on_usage(e)
     return "".join(parts)
 
 
@@ -478,7 +477,7 @@ async def _run_prompt(manager: HookManager, spec: HookSpec, payload: dict) -> tu
     if manager.prompt_runner is not None:
         reply = await _await_runner(manager.prompt_runner(prompt, payload), spec.timeout)
     elif manager.model is not None:
-        reply = await asyncio.wait_for(_ask_model(manager.model, prompt), spec.timeout)
+        reply = await asyncio.wait_for(ask_model(manager.model, prompt), spec.timeout)
     else:
         return HookOutcome(error="prompt hook 沒有可用的 prompt_runner 或 model，已略過"), None
     return _with_code(decision_outcome(spec.event, reply))
@@ -508,7 +507,7 @@ async def _run_http(manager: HookManager, spec: HookSpec, payload: dict) -> tupl
 
 EXECUTORS: dict[str, Executor] = {
     "python": _run_python,
-    "command": _run_command_hook,
+    "command": HookManager._run_command,
     "prompt": _run_prompt,
     "agent": _run_agent,
     "http": _run_http,

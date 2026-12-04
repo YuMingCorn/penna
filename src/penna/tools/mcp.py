@@ -43,8 +43,6 @@ class _MCPBaseClient:
     def __init__(self, name: str, timeout: float = 30.0):
         self.name = name
         self.timeout = timeout
-        self.server_info: dict = {}
-        self.capabilities: dict = {}
         self._next_id = 0
         self._lock = asyncio.Lock()
 
@@ -60,6 +58,15 @@ class _MCPBaseClient:
     async def close(self) -> None:
         raise NotImplementedError
 
+    @staticmethod
+    def _envelope(method: str, params: dict | None, rid: int | None = None) -> dict[str, Any]:
+        msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if rid is not None:
+            msg["id"] = rid
+        if params is not None:
+            msg["params"] = params
+        return msg
+
     def _unpack_response(self, msg: dict) -> dict:
         if "error" in msg:
             err = msg["error"] or {}
@@ -70,8 +77,6 @@ class _MCPBaseClient:
         await self.start()
         result = await self.request("initialize", {
             "protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": CLIENT_INFO})
-        self.server_info = result.get("serverInfo") or {}
-        self.capabilities = result.get("capabilities") or {}
         await self.notify("notifications/initialized")
         return result
 
@@ -134,19 +139,13 @@ class MCPClient(_MCPBaseClient):
         await self._proc.stdin.drain()
 
     async def notify(self, method: str, params: dict | None = None) -> None:
-        msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
-        if params is not None:
-            msg["params"] = params
-        await self._send(msg)
+        await self._send(self._envelope(method, params))
 
     async def request(self, method: str, params: dict | None = None) -> dict:
         async with self._lock:
             self._next_id += 1
             rid = self._next_id
-            msg: dict[str, Any] = {"jsonrpc": "2.0", "id": rid, "method": method}
-            if params is not None:
-                msg["params"] = params
-            await self._send(msg)
+            await self._send(self._envelope(method, params, rid))
             try:
                 return await asyncio.wait_for(self._read_response(rid), self.timeout)
             except asyncio.TimeoutError:
@@ -281,11 +280,8 @@ class MCPHttpClient(_MCPBaseClient):
         if self._client is None:
             raise MCPError(f"MCP HTTP server {self.name!r} is not started")
         import httpx
-        msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
-        if params is not None:
-            msg["params"] = params
         try:
-            await self._client.post(self.url, json=msg, headers=self._req_headers())
+            await self._client.post(self.url, json=self._envelope(method, params), headers=self._req_headers())
         except httpx.HTTPError:
             pass
 
@@ -296,12 +292,10 @@ class MCPHttpClient(_MCPBaseClient):
         async with self._lock:
             self._next_id += 1
             rid = self._next_id
-            msg: dict[str, Any] = {"jsonrpc": "2.0", "id": rid, "method": method}
-            if params is not None:
-                msg["params"] = params
             try:
                 r = await asyncio.wait_for(
-                    self._client.post(self.url, json=msg, headers=self._req_headers()),
+                    self._client.post(self.url, json=self._envelope(method, params, rid),
+                                      headers=self._req_headers()),
                     timeout=self.timeout,
                 )
             except asyncio.TimeoutError:
@@ -338,11 +332,13 @@ class MCPManager:
         self.clients: dict[str, MCPClient | MCPHttpClient] = {}
         self.statuses: dict[str, MCPServerStatus] = {}
 
+    def _record(self, name: str, **fields: Any) -> MCPServerStatus:
+        st = self.statuses[name] = MCPServerStatus(name=name, **fields)
+        return st
+
     async def start_one(self, name: str, cfg: dict, registry: ToolRegistry) -> MCPServerStatus:
         if cfg.get("disabled"):
-            st = MCPServerStatus(name=name, connected=False, error="disabled")
-            self.statuses[name] = st
-            return st
+            return self._record(name, connected=False, error="disabled")
         url = str(cfg.get("url") or "").strip()
         cmd = str(cfg.get("command") or "").strip()
         timeout = float(cfg.get("timeout") or 30.0)
@@ -356,20 +352,16 @@ class MCPManager:
             cwd = cfg.get("cwd") or self.workdir
             client = MCPClient(name, cmd, args, env=env, timeout=timeout, cwd=cwd)
         else:
-            st = MCPServerStatus(name=name, connected=False, error="missing stdio command or url")
-            self.statuses[name] = st
-            return st
+            return self._record(name, connected=False, error="missing stdio command or url")
         try:
             await client.initialize()
             tools = await mcp_tools_from_client(client)
             registry.add(*tools)
             self.clients[name] = client
-            st = MCPServerStatus(name=name, connected=True, tool_count=len(tools))
+            return self._record(name, connected=True, tool_count=len(tools))
         except Exception as e:  # noqa: BLE001
             await client.close()
-            st = MCPServerStatus(name=name, connected=False, error=str(e))
-        self.statuses[name] = st
-        return st
+            return self._record(name, connected=False, error=str(e))
 
     async def start_all(self, registry: ToolRegistry) -> list[MCPServerStatus]:
         if not self.configs:
@@ -397,11 +389,8 @@ class MCPManager:
         return out
 
     def status_list(self) -> list[MCPServerStatus]:
-        out: list[MCPServerStatus] = []
-        for name in self.configs:
-            st = self.statuses.get(name) or MCPServerStatus(name=name, connected=False, error="not started")
-            out.append(st)
-        return out
+        return [self.statuses.get(name) or MCPServerStatus(name=name, connected=False, error="not started")
+                for name in self.configs]
 
     async def close_all(self) -> None:
         clients = list(self.clients.items())
@@ -411,4 +400,4 @@ class MCPManager:
                 await c.close()
             except Exception:  # noqa: BLE001
                 pass
-            self.statuses[name] = MCPServerStatus(name=name, connected=False, error="closed")
+            self._record(name, connected=False, error="closed")

@@ -174,6 +174,13 @@ def _endpoint_from_dict(d: dict) -> str:
     return normalize_base_url(raw)
 
 
+def _merge_mcp_servers(s: Settings, raw: Any) -> None:
+    if isinstance(raw, dict):
+        for sname, scfg in raw.items():
+            if isinstance(scfg, dict):
+                s.mcp_servers[str(sname).strip()] = dict(scfg)
+
+
 def _read_layer(s: Settings, data: dict, path: Path, scope: str, workdir: Path) -> None:
     """把一個設定檔的內容合併進 s（後讀的檔案優先）。"""
     perms = data.get("permissions") or {}
@@ -249,11 +256,7 @@ def _read_layer(s: Settings, data: dict, path: Path, scope: str, workdir: Path) 
     raw_fb = models_block.get("fallback_order")
     if isinstance(raw_fb, list):
         s.fallback_order = [str(x).strip() for x in raw_fb if str(x or "").strip()]
-    raw_mcp = data.get("mcpServers") or data.get("mcp_servers")
-    if isinstance(raw_mcp, dict):
-        for sname, scfg in raw_mcp.items():
-            if isinstance(scfg, dict):
-                s.mcp_servers[str(sname).strip()] = dict(scfg)
+    _merge_mcp_servers(s, data.get("mcpServers") or data.get("mcp_servers"))
 
 
 ENDPOINT_KEYS = ("base_url", "model", "api_key")
@@ -484,10 +487,8 @@ def load_settings(workdir: Path, home: Path | None = None, managed: Path | None 
                 raw_mcp = mdata
             if restrict_project:
                 s.skipped.extend(_mcp_items(raw_mcp, str(mcp_file)))
-            elif isinstance(raw_mcp, dict):
-                for sname, scfg in raw_mcp.items():
-                    if isinstance(scfg, dict):
-                        s.mcp_servers[str(sname).strip()] = dict(scfg)
+            else:
+                _merge_mcp_servers(s, raw_mcp)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
             s.errors.append(f"{mcp_file}: {e}")
     return s
@@ -514,6 +515,14 @@ def _write_local_json(path: Path, mutate) -> bool:
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
     return True
+
+
+def _dict_block(data: dict, name: str) -> dict:
+    block = data.get(name)
+    if not isinstance(block, dict):
+        block = {}
+        data[name] = block
+    return block
 
 
 def add_local_allow(path: Path, rules: list[str]) -> bool:
@@ -559,15 +568,7 @@ def save_local_model_settings(path: Path, *, base_url: str | None = None, api_ke
 def save_local_node(path: Path, name: str, node_dict: dict) -> bool:
     """把多節點定義寫入 settings.local.json 的 models.nodes.<name>。"""
     def _mutate(data: dict) -> bool:
-        models = data.setdefault("models", {})
-        if not isinstance(models, dict):
-            models = {}
-            data["models"] = models
-        nodes = models.setdefault("nodes", {})
-        if not isinstance(nodes, dict):
-            nodes = {}
-            models["nodes"] = nodes
-        nodes[name.strip()] = dict(node_dict)
+        _dict_block(_dict_block(data, "models"), "nodes")[name.strip()] = dict(node_dict)
         return True
     return _write_local_json(path, _mutate)
 
@@ -575,25 +576,9 @@ def save_local_node(path: Path, name: str, node_dict: dict) -> bool:
 def save_local_routing(path: Path, role: str, node_name: str) -> bool:
     """把角色分流設定寫入 settings.local.json 的 models.routing.<role>。"""
     def _mutate(data: dict) -> bool:
-        models = data.setdefault("models", {})
-        if not isinstance(models, dict):
-            models = {}
-            data["models"] = models
-        routing = models.setdefault("routing", {})
-        if not isinstance(routing, dict):
-            routing = {}
-            models["routing"] = routing
-        routing[role.strip()] = node_name.strip()
+        _dict_block(_dict_block(data, "models"), "routing")[role.strip()] = node_name.strip()
         return True
     return _write_local_json(path, _mutate)
-
-
-def _dict_block(data: dict, name: str) -> dict:
-    block = data.get(name)
-    if not isinstance(block, dict):
-        block = {}
-        data[name] = block
-    return block
 
 
 def save_setting(key: str, value: Any, scope: Scope = "local", workdir: Path | None = None,

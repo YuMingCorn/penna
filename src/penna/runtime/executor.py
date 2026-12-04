@@ -92,13 +92,13 @@ class EventQueue:
         return self._queue.empty() and not self._overflow
 
     def put(self, event: Any) -> None:
-        if not self._overflow:
+        if self._overflow:
+            self._overflow.append(event)
+        else:
             try:
                 self._queue.put_nowait(event)
             except asyncio.QueueFull:
-                self._spill(event)
-        else:
-            self._spill(event)
+                self._overflow.append(event)
         self.high_water = max(self.high_water, len(self))
         if self.maxsize and self._queue.full():
             self._space.clear()
@@ -118,9 +118,6 @@ class EventQueue:
         item = await self._queue.get()
         self._refill()
         return item
-
-    def _spill(self, event: Any) -> None:
-        self._overflow.append(event)
 
     def _refill(self) -> None:
         while self._overflow:
@@ -376,7 +373,7 @@ class StreamingToolExecutor:
         batches: list[list[ToolCallState]] = []
         last_parallel = False
         for c in calls:
-            parallel = self._parallel_safe(c)
+            parallel = c.error is None and c.allowed and _read_only(self.registry.get(c.name), c.args)
             if parallel and last_parallel and batches:
                 batches[-1].append(c)
             else:
@@ -492,9 +489,6 @@ class StreamingToolExecutor:
         if has_mutating:
             self.cp_taken[0] = True
             await asyncio.to_thread(checkpoints.snapshot, self.cp_label, self.turn)
-
-    def _parallel_safe(self, c: ToolCallState) -> bool:
-        return c.error is None and c.allowed and _read_only(self.registry.get(c.name), c.args)
 
     async def _drain_while(self, aw: Awaitable[Any]) -> AsyncIterator[Any]:
         """等待 aw 的同時轉送佇列裡的事件；最後產生 aw 的結果。被取消時一併取消 aw。"""

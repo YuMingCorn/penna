@@ -172,7 +172,7 @@ async def test_mcp_client_end_to_end(tmp_path, mock_server):
     client = MCPClient("mock", sys.executable, ("-u", str(mock_server)), timeout=15)
     try:
         init = await client.initialize()
-        assert init["serverInfo"]["name"] == "mock" and client.server_info["version"] == "1"
+        assert init["serverInfo"]["name"] == "mock"
 
         listed = await client.list_tools()
         assert [t["name"] for t in listed] == ["echo", "fail"]
