@@ -11,12 +11,12 @@
 | P1-2 與 P1-3a 套回後 | `2f7ca40` | 2334 passed, 3 skipped |
 | Step 1 全部套回後 | `49e07d5` | 2532 passed, 3 skipped |
 | 加上 AskUser 與工作區信任 | `92371b7` | 2900 passed, 3 skipped |
-| 全部完成（含 P1-4） | `7203a99` | **2935 passed, 3 skipped, 0 failed** |
+| 全部完成（含 P1-4 與最後的修正） | `d0893c8` | **2937 passed, 3 skipped, 0 failed** |
 
-- 全部在 cp950 主控台、不設 `PYTHONUTF8` 與 `PYTHONIOENCODING` 下執行。最後一次耗時 4 分 49 秒。
-- 記分卡（`7203a99`，跑測試期間沒有改任何檔案）：
+- 全部在 cp950 主控台、不設 `PYTHONUTF8` 與 `PYTHONIOENCODING` 下執行。最後一次耗時 4 分 54 秒。
+- 記分卡（`d0893c8`，跑測試期間沒有改任何檔案）：
   - 行覆蓋率 95.6%（門檻 95%）、分支覆蓋率 91.8%（門檻 90%），9 個核心模組全部達標。
-  - `suite_wall_time` 289 秒，門檻 90 秒，未達。見下方 CI 的決定。
+  - `suite_wall_time` 294 秒，門檻 90 秒，未達。見下方 CI 的決定。
   - 中途有一次量到 `context/compact.py` 只有 93.0%／75.5%：那是我在覆蓋率還在跑的時候改了這個檔案，coverage.py 把執行過的行對到改過的檔案上。
     重新在乾淨的樹上量是 98.9%／97.1%。
 - 有一次完整執行時 `test_race_claim.py::test_task_claimed_by_killed_process_can_be_claimed_again` 因 Windows 檔案鎖失敗（PermissionError），
@@ -54,7 +54,7 @@ Step 0 封板之後，commit `1f394b9` 又改了 `bash_policy.py`。原因是獨
   - CI 參數改為 `--enforce`。
 - `.agent/skills/verify-giga/scripts/vg_core.py` 不再固定任何模型類型登記表的變數（`2f7ca40` 加了測試）。
   否則 frontier 的 A/B 會被蓋成 local 的值。
-- **CI 的 `--enforce` 還沒加進 workflow。** 記分卡要求 `suite_wall_time ≤ 90 s`，最後一次實測 289 秒，加了 CI 一定失敗。
+- **CI 的 `--enforce` 還沒加進 workflow。** 記分卡要求 `suite_wall_time ≤ 90 s`，最後一次實測 294 秒，加了 CI 一定失敗。
   這需要你決定：(a) 把門檻放寬到約 360 秒，或 (b) 耗時只報告、不當門檻。其他門檻目前全部達標。
 
 ### P1-3a KV cache 與 schema 減負（`1046ba8`..`fd4d6a5`）
