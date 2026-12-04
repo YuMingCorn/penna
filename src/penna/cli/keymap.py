@@ -126,6 +126,16 @@ def next_word_offset(document: Any, count: int = 1) -> int:
 
 # ---- 共用綁定 ----
 
+def ctrl_backspace_data(app: Any) -> str:
+    """c-h 的 event.data 等於這個字串時，使用者按的是 Ctrl+Backspace（不是 Backspace）。
+
+    VT 輸入（Linux／macOS、Windows Terminal、ConPTY）：Backspace 送 \\x7f，Ctrl+Backspace 送 \\x08。
+    Windows 舊式主控台讀取器（prompt_toolkit 的 ConsoleInputReader，只有開不了 VT 輸入時才用）剛好相反：
+    Backspace 是 \\x08，Ctrl+Backspace 是 \\x7f。弄反的話，一般的 Backspace 會一次刪掉一個詞。"""
+    reader = getattr(getattr(app, "input", None), "console_input_reader", None)
+    return "\x7f" if type(reader).__name__ == "ConsoleInputReader" else "\x08"
+
+
 def add_edit_bindings(kb: Any, *, filter: Any = True) -> None:
     """Ctrl+Z 復原、Ctrl+W／Ctrl+Backspace／Ctrl+Delete 依統一詞邊界刪詞。對當下取得焦點的 Buffer 生效，唯讀時不動。"""
     from prompt_toolkit.filters import is_read_only, to_filter
@@ -154,10 +164,10 @@ def add_edit_bindings(kb: Any, *, filter: Any = True) -> None:
     def _delete_next_word(event: Any) -> None:
         kill(event, next_word_offset(event.current_buffer.document, event.arg))
 
-    # Backspace 與 Ctrl+Backspace 在 prompt_toolkit 裡都是 c-h：\x7f 是 Backspace，\x08 是 Ctrl+Backspace
+    # Backspace 與 Ctrl+Backspace 在 prompt_toolkit 裡都是 c-h，只能用 event.data 分辨（見 ctrl_backspace_data）
     @kb.add("c-h", filter=editable, save_before=lambda event: not event.is_repeat)
     def _backspace(event: Any) -> None:
-        if event.data == "\x08":
+        if event.data == ctrl_backspace_data(event.app):
             kill(event, previous_word_offset(event.current_buffer.document, event.arg))
         else:
             get_by_name("backward-delete-char").call(event)

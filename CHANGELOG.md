@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.12
+
+- 修正兩個邊界：Windows 舊式主控台讀取器的 Backspace 與 Ctrl+Backspace 位元組相反，不再讓 Backspace 刪掉整個詞；AskUser 題目的略過與單選狀態改由欄位文字變化維護，Ctrl+Y 取回的字也一致
+
 ## 0.0.11
 
 - AskUser 表單的自己輸入欄位改用 prompt_toolkit 的 Buffer：游標、詞跳轉、Delete、復原、貼上與中文寬度都正常；有字時 ←/→ 移動游標，Tab 切換題目

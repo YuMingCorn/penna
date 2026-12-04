@@ -212,6 +212,23 @@ def test_the_cursor_is_drawn_inside_the_typed_text_and_the_hint_names_the_arrow_
     assert ("reverse", "a") in f.render()
 
 
+def test_text_that_enters_the_field_by_any_path_unskips_the_question_and_replaces_a_single_choice_pick():
+    """Ctrl+Y 取回、輸入法等路徑不經過 QuestionForm._type，狀態還是要一致（由欄位的 on_text_changed 維護）。"""
+    f = press(form(YEAR, NOTE), ESC)                                                 # 年度：略過
+    assert f.skipped[0] and brief(f.answers())[0] == ("年度", [], None, True)
+    f.fields[0].insert_text("x")                                                     # Ctrl+Y 在 Buffer 上做的事
+    assert not f.skipped[0] and brief(f.answers())[0] == ("年度", [], "x", False)
+
+    g = press(form(YEAR, NOTE), ENTER)                                               # 年度：選第一個選項，到下一題
+    assert g.picked[0] == {0}
+    g.fields[0].insert_text("y")                                                     # 單選：打字和選項二選一
+    assert g.picked[0] == set() and brief(g.answers())[0] == ("年度", [], "y", False)
+
+    m = press(form(FORMAT, NOTE), ENTER)                                             # 多選：勾選和文字可以並存
+    m.fields[0].insert_text("z")
+    assert m.picked[0] == {0} and brief(m.answers())[0][1:3] == (["Excel"], "z")
+
+
 def test_undo_steps_follow_each_typed_chunk_and_a_skipped_question_forgets_its_text():
     f = press(form(NOTE), "a", "b")
     f.handle_text("cd")

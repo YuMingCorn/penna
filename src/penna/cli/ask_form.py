@@ -97,8 +97,10 @@ class QuestionForm:
         self.tab = 0
         self.cursor = [0] * n                           # 每題目前停在哪一列
         self.picked: list[set[int]] = [set() for _ in range(n)]
-        self.fields = [Buffer(multiline=False) for _ in range(n)]   # 每題「自己輸入」那一列的文字
         self.skipped = [False] * n
+        # 每題「自己輸入」那一列的文字。文字一變（打字、貼上、Ctrl+Y 取回、輸入法）就由 _text_changed 更新答題狀態，
+        # 這樣不論字是怎麼進到 Buffer 的，狀態都一致
+        self.fields = [Buffer(multiline=False, on_text_changed=lambda _buffer, i=i: self._text_changed(i)) for i in range(n)]
         self.review_cursor = 0                          # 送出步驟：0 送出、1 取消
         self.done = False
         self.cancelled = False
@@ -205,9 +207,14 @@ class QuestionForm:
         field = self.fields[i]
         field.save_to_undo_stack()                    # 和 prompt_toolkit 自己打字時一樣，每次輸入是一個復原步驟
         field.insert_text(text)
+
+    def _text_changed(self, i: int) -> None:
+        """欄位有字了：這題不再是「略過」；單選時打字和選項二選一，選項的勾選拿掉。（欄位清空時不動。）"""
+        if not self.fields[i].text:
+            return
         self.skipped[i] = False
         if not self.questions[i].multi_select:
-            self.picked[i].clear()                    # 單選：打字和選項二選一
+            self.picked[i].clear()
 
     def _activate(self, i: int, row: int) -> None:
         q = self.questions[i]

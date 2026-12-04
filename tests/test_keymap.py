@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 from prompt_toolkit.document import Document
 from prompt_toolkit.input import vt100_parser as vp
@@ -183,6 +185,38 @@ async def test_ctrl_delete_deletes_up_to_the_ctrl_right_stop(tmp_path):
 async def test_plain_backspace_still_deletes_one_character(tmp_path):
     deleted, _ = await _keys_on(tmp_path, "hello world", BACKSPACE)
     assert deleted == "hello worlZ"
+
+
+class _FakeApp:
+    def __init__(self, reader) -> None:
+        self.input = type("FakeInput", (), {"console_input_reader": reader})()
+
+
+def test_ctrl_backspace_is_x08_for_vt_input_and_x7f_for_the_legacy_windows_reader():
+    class Vt100ConsoleInputReader: ...
+
+    class ConsoleInputReader: ...
+
+    assert keymap.ctrl_backspace_data(_FakeApp(Vt100ConsoleInputReader())) == "\x08"
+    assert keymap.ctrl_backspace_data(_FakeApp(ConsoleInputReader())) == "\x7f"
+    assert keymap.ctrl_backspace_data(object()) == "\x08"           # 管線輸入等沒有主控台讀取器的輸入
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="prompt_toolkit 的 Windows 讀取器只在 Windows 載得進來")
+def test_the_legacy_reader_class_name_the_backspace_rule_looks_for_still_exists():
+    from prompt_toolkit.input import win32
+
+    assert win32.ConsoleInputReader.__name__ == "ConsoleInputReader"
+    assert win32.Vt100ConsoleInputReader.__name__ != "ConsoleInputReader"
+
+
+@pytest.mark.asyncio
+async def test_with_the_legacy_reader_plain_backspace_x08_deletes_a_character_and_x7f_deletes_a_word(tmp_path, monkeypatch):
+    monkeypatch.setattr(keymap, "ctrl_backspace_data", lambda app: "\x7f")        # 舊式讀取器：兩個位元組的意思對調
+    one, _ = await _keys_on(tmp_path, "hello world", CTRL_BACKSPACE)
+    assert one == "hello worlZ"
+    word, _ = await _keys_on(tmp_path, "hello world", BACKSPACE)
+    assert word == "hello Z"
 
 
 # ---- 復原 ----
