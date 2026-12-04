@@ -61,5 +61,7 @@ async def test_hidden_deferred_tools_are_not_offered_or_activated(tmp_path):
     assert "SymbolOutline" not in ctx.system_prompt()
     search = ctx.tools.get("ToolSearch")
     out = await search.run({"query": "select:SymbolOutline"}, ToolContext(tmp_path, "lead", JobManager(), agent=ctx))
-    assert out.content.endswith("Deferred tools: (none)")
+    offered = out.content.partition("Deferred tools:")[2]
+    assert out.content.startswith("No deferred tools match") and "SymbolOutline" not in offered
+    assert "RepoMap" not in offered                   # 目錄裡只剩 coding 助理類型延遲載入的辦公室工具
     assert "SymbolOutline" not in names(ctx.tools.schemas(include_deferred=False, hide=perms.hidden))

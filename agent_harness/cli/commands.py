@@ -1156,7 +1156,7 @@ def apply_config(app: App, key: str, value: Any) -> str:
     elif key == "language":
         ctx.language = value
     elif key == "profile":
-        ctx.profile = value
+        ctx.set_profile(value)
     elif key == "permission_mode":
         ctx.permissions.mode = value
     elif key.startswith("repetition_"):

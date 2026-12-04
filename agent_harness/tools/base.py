@@ -13,9 +13,9 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
 from ..runtime.events import ToolProgress
 
@@ -237,6 +237,13 @@ class ToolRegistry:
                 self._activated.add(n)
                 done.append(n)
         return done
+
+    def set_deferred(self, names: Iterable[str], deferred: bool) -> None:
+        """把指定工具設成（或取消）延遲載入；登錄表裡沒有的名稱略過。工具換成新物件，原本的位置不變。"""
+        for n in names:
+            t = self.tools.get(n)
+            if t is not None and t.defer != deferred:
+                self.tools[n] = replace(t, defer=deferred)
 
     def deferred_catalog(self, hide: Callable[["Tool"], bool] | None = None) -> list[tuple[str, str]]:
         """尚未啟用的延遲工具 (name, description)；hide 擋掉的不列出（啟用了也不會送給模型）。"""

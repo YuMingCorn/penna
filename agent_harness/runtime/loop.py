@@ -54,7 +54,7 @@ from ..permission.engine import PermissionEngine
 from ..context.prompt import mode_blocks, system_blocks
 from ..context.session import Session
 from ..runtime.usage import UsageLedger
-from ..tools import ToolRegistry, default_tools
+from ..tools import ToolRegistry, apply_profile, default_tools
 from ..tools.bash import JobManager
 
 if TYPE_CHECKING:
@@ -116,6 +116,12 @@ class AgentContext:
             self.permissions = PermissionEngine(self.workdir)
         if self.hooks.workdir is None:   # 子 agent／成員／worktree 共用同一個 HookManager，專案目錄維持 lead 的
             self.hooks.workdir = self.workdir
+        apply_profile(self.tools, self.profile)
+
+    def set_profile(self, profile: str) -> None:
+        """換助理類型（/config set profile）：系統提示與要送給模型的工具一起換。"""
+        self.profile = profile
+        apply_profile(self.tools, profile)
 
     def use_tasks(self, store: TaskStore, reminder_every: int = 3) -> None:
         """掛上任務清單：註冊 TaskCreate/TaskUpdate/TaskList/TaskGet 與內建的任務提醒 hook。"""

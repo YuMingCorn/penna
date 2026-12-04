@@ -2,6 +2,16 @@
 
 from .base import Tool, ToolContext, ToolOutput, ToolRegistry, tool_search_tool
 
+# 辦公室助理類型才每輪送 schema 的工具；其他助理類型把它們放進延遲載入目錄（ToolSearch 載入）。
+# test_office_tools_deferred 會核對這份名單與四個工具模組一致。
+OFFICE_TOOL_NAMES = ("WriteSpreadsheet", "UpdateSpreadsheet", "AggregateCells", "WriteDocument")
+
+
+def apply_profile(reg: ToolRegistry, profile: str) -> None:
+    """依助理類型決定辦公室工具要不要延遲載入：office 每輪都送，其他（coding）延遲載入。
+    這是唯一做這個判斷的地方：AgentContext 建立時、/config set profile 切換時、子 agent 繼承時都走這裡。"""
+    reg.set_deferred(OFFICE_TOOL_NAMES, profile != "office")
+
 
 def default_tools() -> ToolRegistry:
     from dataclasses import replace
@@ -21,7 +31,9 @@ def default_tools() -> ToolRegistry:
     reg.add(*bash_tools(), *file_tools(), *spreadsheet_tools(), *spreadsheet_update_tools(), *spreadsheet_calc_tools(),
             *document_write_tools(), *web_tools(), *ask_user_tools(), *deferred_symbols,
             tool_search_tool(reg))
+    apply_profile(reg, "coding")   # 預設是 coding；AgentContext 會依自己的助理類型再套一次
     return reg
 
 
-__all__ = ["Tool", "ToolContext", "ToolOutput", "ToolRegistry", "default_tools", "tool_search_tool"]
+__all__ = ["OFFICE_TOOL_NAMES", "Tool", "ToolContext", "ToolOutput", "ToolRegistry", "apply_profile", "default_tools",
+           "tool_search_tool"]
