@@ -130,6 +130,7 @@ AGENT_CONTEXT_TOKENS=65536
 | `PENNA_BROWSER_PATH` | 空 | 指定既有的 Chromium／Chrome 執行檔 |
 | `AGENT_TEAM` | `true` | 是否提供團隊工具（`SpawnTeammate`、`SendMessage`、`TeamStatus`） |
 | `AGENT_TEAM_MAX_MEMBERS` | `3` | 同時在線的團隊成員上限 |
+| `AGENT_HISTORY_SIZE` | `100` | 輸入歷史（↑ 叫出）保留的筆數 |
 | `AGENT_WORKTREES` | `true` | `isolation=worktree` 的任務是否建立 git worktree、是否提供 `MergeTaskWorktree` |
 | `AGENT_MODE` | `default` | 權限模式：`default` `acceptEdits` `plan` `bypassPermissions` `dontAsk` `auto`（`bypass` 是舊別名） |
 | `AGENT_CLASSIFIER_MODEL` | 空 | `auto` 模式的對話分類器用哪個模型；留空 = 用 `AGENT_MODEL` 同一個 |
@@ -467,7 +468,7 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 
 | 按鍵 | 作用 |
 |---|---|
-| ↑ ↓、Ctrl-R | 歷史紀錄與反向搜尋；歷史存在 `~/.penna/history`，跨對話保留 |
+| ↑ ↓、Ctrl-R | 歷史紀錄與反向搜尋；歷史存在 `~/.penna/input_history.jsonl`（所有專案共用），跨對話保留。只記主提示送出的行：最多 100 筆（`/config set history_size <筆數>`，下次啟動生效）、連續相同的只記一次、多行輸入算一筆；權限詢問的回答與執行中的插話不記；`/settings api-key …`、`/config set` 的鍵名含 `key`／`token`／`secret`，以及長得像金鑰（`sk-`、`gsk_`、`xai-`、`ghp_`、`Bearer …`）的輸入不記。舊的 `~/.penna/history` 不再讀取，也不會被搬移或刪除 |
 | `@` 加路徑開頭 | 補完工作目錄下的檔案與資料夾（略過 `.git`、`node_modules` 等） |
 | Esc Enter 或 Ctrl-J | 換行但不送出；貼上多行文字會整段送出 |
 | Shift-Tab | 在 `default` → `acceptEdits` → `plan` 之間切換權限模式 |

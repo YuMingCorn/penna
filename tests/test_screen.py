@@ -344,7 +344,7 @@ async def test_cli_runs_a_prompt_in_fullscreen(tmp_path, monkeypatch):
     with create_pipe_input() as inp:
         made: list[FullScreen] = []
 
-        def _open(workdir):
+        def _open(workdir, history_size=100):
             made.append(FullScreen(workdir=workdir, input=inp, output=DummyOutput(), guard_s=0))
             return made[0]
 

@@ -1293,7 +1293,7 @@ _LIVE_VALUES: dict[str, Callable[[App], Any]] = {
     "team_max_members": lambda app: (app.team.max_members if app.team is not None
                                      else config_value(app.cfg, "team_max_members")),
 }
-_NEXT_START_KEYS = ("browser", "worktrees", "classifier_model")
+_NEXT_START_KEYS = ("browser", "worktrees", "classifier_model", "history_size")
 _LEGACY_KEYS = {"ip": "base_url", "host": "base_url", "url": "base_url", "base_url": "base_url",
                 "base-url": "base_url", "endpoint": "base_url",
                 "api-key": "api_key", "api_key": "api_key", "apikey": "api_key", "key": "api_key",

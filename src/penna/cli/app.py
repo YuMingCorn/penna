@@ -27,7 +27,8 @@ from ..cli.commands import (COMMANDS, App, dispatch, refresh_project, repetition
                             skill_command_prompt)
 from ..cli.views import context_estimate, effective_window, window_fact, window_warnings
 from ..context.project import ProjectContext
-from ..cli.input_layer import Choice, InputRouter, make_history
+from ..cli.history import DEFAULT_HISTORY_SIZE, make_history
+from ..cli.input_layer import Choice, InputRouter
 from ..task.store import TaskStore
 from ..task.team import Team
 from ..task.worktree import WorktreeManager
@@ -329,9 +330,10 @@ def wants_fullscreen(args: argparse.Namespace) -> bool:
     return tui and sys.stdin.isatty() and sys.stdout.isatty()
 
 
-def open_screen(workdir: Path):
+def open_screen(workdir: Path, history_size: int = DEFAULT_HISTORY_SIZE):
     from .screen import FullScreen
-    return FullScreen(commands=[(c.name, c.desc) for c in COMMANDS], workdir=workdir, history=make_history())
+    return FullScreen(commands=[(c.name, c.desc) for c in COMMANDS], workdir=workdir,
+                      history=make_history(history_size))
 
 
 LEAD_WAKE_PROMPT = ("(Mail from teammates arrived above while you were idle. Handle it: reply with SendMessage "
@@ -561,7 +563,7 @@ async def amain(argv=None) -> int:
         session.persist = False   # penna config / skills 是一次性指令，不屬於任何一次執行：不建對話存檔，也沒有 trace 可寫
         app = App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=cfg)
         return 1 if (await dispatch(args.subcommand, app)).error else 0
-    screen = open_screen(ctx.workdir) if wants_fullscreen(args) else None
+    screen = open_screen(ctx.workdir, cfg.history_size) if wants_fullscreen(args) else None
     if screen is not None:
         console = screen.console   # 之後所有輸出（歡迎畫面、事件、斜線指令）都進全螢幕的對話紀錄
     renderer = Renderer(console, show_thinking=cfg.show_thinking, window=lambda: effective_window(ctx, cfg),
@@ -569,9 +571,11 @@ async def amain(argv=None) -> int:
     renderer.on_event = lambda e: track_state(e, lambda: effective_window(ctx, cfg))
     team = None
     interrupter = RequestInterrupter()
-    router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=ctx.workdir)
+    router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=ctx.workdir,
+                         history_size=cfg.history_size)
     if screen is not None:
         router.attach_screen(screen)   # 先接上再開畫面：啟動中送出的那一行也進得了佇列
+        screen.records_history = lambda: interrupter.request is None   # 請求執行中送出的是插話，不記進輸入歷史
     screen_task = asyncio.create_task(screen.run()) if screen is not None else None
     try:
         name, _, _ = await asyncio.gather(ctx.model.resolve_name(), ctx.model.probe_context_window(),

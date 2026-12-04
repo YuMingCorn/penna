@@ -264,6 +264,8 @@ class FullScreen:
         self.on_submit: Callable[[str | None], None] | None = None
         self.on_interrupt: Callable[[], bool] | None = None
         self.on_cycle_mode: Callable[[], str] | None = None
+        # 現在送出的這一行算不算「主提示送出」。請求執行中打的是中途插話，不進輸入歷史（amain 接上「沒有請求在跑」）
+        self.records_history: Callable[[], bool] = lambda: True
         self.guard_s = guard_s
         self.clock = clock
         self.question: _Question | None = None
@@ -516,6 +518,9 @@ class FullScreen:
             buf.document = Document(continued + "\n")
             return
         blank = not text.strip()
+        record = getattr(buf.history, "record", None)   # PennaHistory：只記主提示送出的行（Buffer 自己的 append 它不理）
+        if record is not None and not blank and self.records_history():
+            record(text)
         buf.reset(append_to_history=not blank)
         # reset 會清空可搜尋的歷史，prompt_toolkit 要等下次重繪才重新載入；
         # 送出後馬上按 Ctrl-R（或貼上一串按鍵）時會搜不到剛剛那一行，所以現在就開始載入

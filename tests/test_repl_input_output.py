@@ -59,20 +59,6 @@ def test_completer_merges_at_and_slash(tmp_path, monkeypatch):
     assert list(comp.get_completions(_doc("plain"), None)) == []
 
 
-def test_history_file_written(tmp_path, monkeypatch):
-    _, session = _session(tmp_path, monkeypatch)
-    session.history.append_string("hello 歷史")
-    assert "hello 歷史" in (tmp_path / "home" / "history").read_text(encoding="utf-8")
-
-
-def test_history_falls_back_to_memory_on_oserror(tmp_path, monkeypatch):
-    blocker = tmp_path / "home"
-    blocker.write_text("not a dir", encoding="utf-8")
-    monkeypatch.setenv("PENNA_HOME", str(blocker))
-    from prompt_toolkit.history import InMemoryHistory
-    assert isinstance(il.make_history(), InMemoryHistory)
-
-
 def test_key_bindings_registered(tmp_path, monkeypatch):
     router, _ = _session(tmp_path, monkeypatch)
     from prompt_toolkit.keys import Keys

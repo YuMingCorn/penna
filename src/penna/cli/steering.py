@@ -507,9 +507,8 @@ class SteerInput:
 
         install_vt_parser_guard()
         r = self.router
-        history = getattr(r._tty_session, "history", None) or InMemoryHistory()
         session = PromptSession(
-            history=history,
+            history=InMemoryHistory(),     # 插話不是主提示送出的行：不借主提示的輸入歷史，也不寫進去
             completer=make_completer(list(r._commands), r.workdir),
             complete_while_typing=Condition(self._wants_completion),
             key_bindings=self._key_bindings(),

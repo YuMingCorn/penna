@@ -385,6 +385,7 @@ def tty_router(pipe) -> InputRouter:
     router._loop = asyncio.get_running_loop()
     router._started = True
     router._tty_session = DeadSession()
+    router._ask_session = DeadSession()           # 詢問用不接輸入歷史的另一個提示（InputRouter._ask_prompt_session）
     assert router.is_interactive_tty
     return router
 

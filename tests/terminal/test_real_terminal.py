@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from wcwidth import wcswidth
 
@@ -122,6 +124,43 @@ def test_up_arrow_recalls_the_previous_entry(penna):
     penna.send(DOWN)
     penna.wait_until(lambda: prompt_text(penna) == "/tasks", 10, "↓ 回到 /tasks")
     assert prompt_text(penna) == "/tasks"
+
+
+def test_the_draft_survives_a_trip_into_the_history_and_back(penna):
+    _submit(penna, "/session")
+    penna.send("打到一半的草稿")                  # 不是斜線開頭：不會跳出補全選單搶走 ↑ ↓
+    penna.wait_for("> 打到一半的草稿")
+    penna.send(UP)
+    penna.wait_until(lambda: prompt_text(penna) == "/session", 10, "↑ 叫出 /session")
+    penna.send(DOWN)
+    penna.wait_until(lambda: prompt_text(penna) == "打到一半的草稿", 10, "↓ 回到草稿")
+    assert prompt_text(penna) == "打到一半的草稿"
+
+
+def test_a_multi_line_entry_is_stored_once_and_recalled_whole(penna, penna_dirs):
+    """反斜線續行的兩行是歷史裡的一筆（檔案裡一行 JSON，換行在 text 裡），↑ 一次叫出兩行。
+    兩行都以斜線開頭：送出後是「未知指令」，不會呼叫假端點。"""
+    penna.send("/session\\")
+    penna.wait_for("> /session\\")
+    penna.send(ENTER)
+    penna.wait_until(lambda: any(line.startswith("...") for line in penna.screen_lines()), 10, "出現續行提示 ...")
+    penna.send("/tasks")
+    penna.wait_for("/tasks")
+    penna.send(ENTER)
+    penna.wait_for("未知指令")                    # 兩行接成一個指令送出
+    penna.wait_until(lambda: prompt_text(penna) == "", 15, "出現新的提示列")
+
+    history_file = penna_dirs.home / "input_history.jsonl"
+    records = [json.loads(line) for line in history_file.read_text(encoding="utf-8").splitlines()]
+    assert records[-1]["text"] == "/session\n/tasks"
+    assert [r["text"] for r in records].count("/session\n/tasks") == 1
+    assert not (penna_dirs.home / "history").exists()          # 舊的 history 檔不讀也不寫
+
+    penna.send(UP)
+    penna.wait_until(lambda: prompt_text(penna) == "/session", 10, "↑ 叫出多行項目的第一行")
+    row = prompt_row(penna)
+    penna.wait_until(lambda: penna.screen_lines()[row + 1].strip() == "/tasks", 10, "第二行 /tasks 同時叫出")
+    assert penna.cursor()[1] == row + 1                         # 游標在最後一行
 
 
 # ---- (7) 中日韓文字：游標欄位 = wcwidth 加總 ----

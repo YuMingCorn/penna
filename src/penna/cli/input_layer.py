@@ -25,10 +25,10 @@ from typing import Any, Callable
 from rich.console import Console
 from rich.text import Text
 
-from ..context.config import user_config_dir
 from ..runtime import events as ev
 from ..tools.files import ignored_dirs
 from .ask_form import QuestionForm, parse_reply, print_question, skipped_answer
+from .history import DEFAULT_HISTORY_SIZE, make_history
 from .keymap import (ESC_TIMEOUT_S, add_edit_bindings, add_ignore_alt_chords, add_prompt_bindings,
                      add_single_line_paste, focus_window, hidden_field, install_vt_parser_guard, strip_continuation)
 from .steering import InputGuard, SteerInput
@@ -86,21 +86,6 @@ def at_path_candidates(workdir: Path, partial: str) -> list[tuple[str, bool]]:
 
 def _has_prompt_toolkit() -> bool:
     return importlib.util.find_spec("prompt_toolkit") is not None
-
-
-def make_history() -> Any:
-    """跨 session 的輸入歷史：寫在 user_config_dir()/history；目錄建不起來就退回記憶體歷史。"""
-    from prompt_toolkit import history as pt_history
-
-    file_history = getattr(pt_history, "FileHistory", None)
-    if file_history is not None:
-        try:
-            path = user_config_dir() / "history"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            return file_history(str(path))
-        except OSError:
-            pass
-    return pt_history.InMemoryHistory()
 
 
 def make_completer(commands: list[tuple[str, str]], workdir: Path) -> Any:
@@ -176,8 +161,10 @@ class InputRouter:
         workdir: Path | None = None,
         pt_input: Any = None,
         pt_output: Any = None,
+        history_size: int = DEFAULT_HISTORY_SIZE,
     ) -> None:
         self.console = console
+        self.history_size = history_size
         self._pt_input = pt_input     # 測試用：prompt_toolkit 選單的輸入（管線）與輸出；None 就用真的終端機
         self._pt_output = pt_output
         self.workdir = Path(workdir) if workdir is not None else Path.cwd()
@@ -194,6 +181,8 @@ class InputRouter:
         self._stdin = stdin
         self._started = False
         self._tty_session: Any = None
+        self._history: Any = None            # 主提示的輸入歷史（PennaHistory）；只有主提示接它，見 _prompt_line_sync
+        self._ask_session: Any = None        # 權限詢問等單行問答用的提示：不接輸入歷史
         self._tty_executor: ThreadPoolExecutor | None = None
         self._tty_lock: asyncio.Lock | None = None
         self.screen: Any = None
@@ -312,8 +301,9 @@ class InputRouter:
         from prompt_toolkit import PromptSession
 
         install_vt_parser_guard()
+        self._history = make_history(self.history_size)
         return PromptSession(
-            history=make_history(),
+            history=self._history,
             completer=make_completer(list(self._commands), self.workdir),
             complete_while_typing=True,
             key_bindings=self._make_key_bindings(),
@@ -368,8 +358,30 @@ class InputRouter:
                 finally:
                     self._active_guard = None
 
+    def _ask_prompt_session(self) -> Any:
+        """權限詢問與其他單行問答用的提示：和主提示分開，不接輸入歷史
+        （↑ 不會翻出主提示打過的指令，回答也不會被記下來）。"""
+        if self._ask_session is None:
+            from prompt_toolkit import PromptSession
+            from prompt_toolkit.history import InMemoryHistory
+
+            install_vt_parser_guard()
+            self._ask_session = PromptSession(
+                history=InMemoryHistory(),
+                key_bindings=self._make_key_bindings(),
+                bottom_toolbar=lambda: self._toolbar_text or None,
+            )
+        return self._ask_session
+
+    def _record_history(self, text: str) -> None:
+        record = getattr(self._history, "record", None)
+        if record is not None:
+            record(text)
+
     def _prompt_line_sync(self, prompt_text: str, *, default: str = "", use_completer: bool = False) -> str:
-        session = self._tty_session
+        """use_completer=True 是主提示：續行接成一筆，照原樣（含換行）記進輸入歷史一次；
+        其他（權限詢問、ask_text）用不接歷史的另一個提示，什麼都不記。"""
+        session = self._tty_session if use_completer else self._ask_prompt_session()
         kwargs: dict[str, Any] = {"default": default}
         if not use_completer:
             kwargs["completer"] = None
@@ -387,7 +399,10 @@ class InputRouter:
                 continue
             lines.append(part)
             break
-        return "\n".join(lines)
+        entry = "\n".join(lines)
+        if use_completer:
+            self._record_history(entry)
+        return entry
 
     async def ask(self, prompt: str, *, eof_ends_input: bool = True) -> str:
         """權限詢問或其他單行輸入：印出提示並拿下一行。

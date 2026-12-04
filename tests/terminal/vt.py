@@ -78,9 +78,12 @@ class MainPrompt:
 
 
 @contextlib.asynccontextmanager
-async def main_prompt(workdir: Path) -> AsyncIterator[MainPrompt]:
+async def main_prompt(workdir: Path, history: tuple[str, ...] = ()) -> AsyncIterator[MainPrompt]:
+    """history：提示開起來之前，先以主提示送出的方式記進輸入歷史的字串（舊的在前）。"""
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         session = InputRouter(None, workdir=workdir)._build_prompt_session()
+        for entry in history:
+            session.history.record(entry)
         task = asyncio.create_task(session.prompt_async("> "))
         try:
             require(await wait_until(lambda: session.app.is_running, 5), "主提示沒有啟動")
