@@ -378,3 +378,41 @@ def test_jdump_never_aborts_the_writer_when_a_reader_blocks_the_atomic_replace(t
     vg.jdump({"newer": 2}, target)                                  # 重試用完：就地寫入，不丟例外
     assert json.loads(target.read_text(encoding="utf-8")) == {"newer": 2}
     assert not (tmp_path / "results.json.tmp").exists()             # 不留暫存檔
+
+
+def test_trace_summary_sums_cached_tokens_and_marks_an_older_harness_as_not_recorded(tmp_path: Path):
+    """cached_tokens 是伺服器從 KV cache 讀到的 prompt token。舊版 harness 的 model_call 沒有這個欄位：
+    那是「沒記錄」（None），不是 0，否則 A/B 會把舊版看成「完全沒命中快取」。"""
+    _vg, vg = _load_vg()
+
+    def trace(name: str, usages: list[dict]) -> Path:
+        d = tmp_path / name / "run-1"
+        d.mkdir(parents=True)
+        (d / "manifest.json").write_text(json.dumps({"harness_source_sha": "e" * 12}), encoding="utf-8")
+        rows = [{"type": "model_call", "usage": u} for u in usages]
+        (d / "events.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        return tmp_path / name
+
+    new = vg.trace_summary(trace("new", [{"prompt_tokens": 1000, "completion_tokens": 5, "cached_tokens": 0},
+                                         {"prompt_tokens": 1200, "completion_tokens": 5, "cached_tokens": 900}]))
+    assert new["cached_tokens"] == 900 and new["prompt_tokens"] == 2200
+    old = vg.trace_summary(trace("old", [{"prompt_tokens": 1000, "completion_tokens": 5}]))
+    assert old["cached_tokens"] is None
+
+
+def test_compare_shows_the_cache_hit_share_of_each_run(two_versions, capsys, tmp_path: Path):
+    """每個 run 一行快取命中比例（cached ÷ prompt，取自 trace）；沒記錄的版本顯示 n/a。"""
+    vg = two_versions["vg"]
+    template = two_versions["ra"]["runs"][0]
+    header = two_versions["ra"]["header"]
+    old_run = _derive(template, "t1", "pass", 1010, 1.0, sha="a" * 12)
+    old_run["trace"].pop("cached_tokens", None)
+    new_run = _derive(template, "t1", "pass", 1010, 1.0, sha="b" * 12)
+    new_run["trace"]["cached_tokens"] = 250                     # 1000 prompt tokens, a quarter from the cache
+    a = _write_output(vg, tmp_path / "old", header, [old_run])
+    b = _write_output(vg, tmp_path / "new", header, [new_run])
+    assert vg.main(["compare", str(a), str(b), "--json-out", str(tmp_path / "c.json")]) == 0
+    text = capsys.readouterr().out
+    runs = json.loads((tmp_path / "c.json").read_text(encoding="utf-8"))["runs"]
+    assert [r["cache_hit"] for r in runs] == [None, 0.25]
+    assert "cache-hit=n/a" in text and "cache-hit=25.0%" in text

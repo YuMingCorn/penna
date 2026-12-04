@@ -507,10 +507,13 @@ def trace_summary(traces_root: Path) -> dict:
       the harness's business, this function copies the dict as it is). Only when no request carries it, the
       `guards` of process_start, then of manifest.json. Missing is {}.
     - model_calls, prompt_tokens, completion_tokens, model_seconds: sums over every `model_call` record, all agents
-      and roles, so compaction summaries, classifier and hook calls count (the session log omits those)."""
+      and roles, so compaction summaries, classifier and hook calls count (the session log omits those).
+    - cached_tokens: the part of prompt_tokens the server read from its KV cache, summed the same way. None when no
+      model_call carries the field (a harness older than the field), which is not the same as 0 (no cache hits)."""
     shas: set[str] = set()
     model, guards, start_guards, manifest_guards = "", {}, {}, {}
     calls = prompt = completion = 0
+    cached: int | None = None
     seconds = 0.0
     dirs = sorted(d for d in Path(traces_root).iterdir() if d.is_dir()) if Path(traces_root).is_dir() else []
     for d in dirs:
@@ -536,9 +539,11 @@ def trace_summary(traces_root: Path) -> dict:
                 usage = r.get("usage") or {}
                 prompt += int(usage.get("prompt_tokens") or 0)
                 completion += int(usage.get("completion_tokens") or 0)
+                if "cached_tokens" in usage:
+                    cached = (cached or 0) + int(usage.get("cached_tokens") or 0)
                 seconds += float(r.get("duration_s") or 0)
     return {"harness_source_sha": ",".join(sorted(shas - {""})), "model": model, "guards": guards or start_guards or manifest_guards,
-            "model_calls": calls, "prompt_tokens": prompt, "completion_tokens": completion,
+            "model_calls": calls, "prompt_tokens": prompt, "completion_tokens": completion, "cached_tokens": cached,
             "model_seconds": round(seconds, 3)}
 
 

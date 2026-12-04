@@ -68,6 +68,14 @@ def _tokens(rec: dict) -> tuple[int | None, str]:
     return None, "none"
 
 
+def cache_hit(runs: list[dict]) -> float | None:
+    """Share of prompt tokens the server read from its KV cache, over every run of one output that recorded it
+    (trace cached_tokens / trace prompt_tokens). None when no run recorded it (an older harness), not 0."""
+    traces = [t for t in (r.get("trace") or {} for r in runs) if t.get("cached_tokens") is not None]
+    prompt = sum(int(t.get("prompt_tokens") or 0) for t in traces)
+    return round(sum(int(t["cached_tokens"]) for t in traces) / prompt, 4) if prompt else None
+
+
 def _mean(values: list[float], digits: int) -> float | None:
     return round(sum(values) / len(values), digits) if values else None
 
@@ -128,7 +136,7 @@ def compare(outputs: list[dict]) -> dict:
         sources = sorted({s for st in stats.values() for s in st["tokens_sources"] if s != "none"})
         runs.append({"label": label, "source": out["source"], "harness_source_sha": ident["harness_source_sha"],
                      "model": ident["model"], "guards": ident["guards"], "fingerprint": out["header"].get("fingerprint") or "",
-                     "stub": bool(out["header"].get("stub")),
+                     "stub": bool(out["header"].get("stub")), "cache_hit": cache_hit(out["runs"]),
                      "tokens_source": sources[0] if len(sources) == 1 else "mixed" if sources else "none",
                      "totals": {"tasks": len(stats), "pass": sum(st["pass"] for st in stats.values()),
                                 "valid": sum(st["valid"] for st in stats.values()),
@@ -208,7 +216,8 @@ def format_compare(cmp: dict) -> str:
     lines = [f"Runs (baseline: {base})"]
     for r in cmp["runs"]:
         lines.append(f"  {r['label']}  sha={r['harness_source_sha'] or '-'}  model={r['model'] or '-'}  "
-                     f"guards={_guards_text(r['guards'])}  tokens-from={r['tokens_source']}  [{r['source']}]")
+                     f"guards={_guards_text(r['guards'])}  tokens-from={r['tokens_source']}  "
+                     f"cache-hit={'n/a' if r['cache_hit'] is None else format(r['cache_hit'], '.1%')}  [{r['source']}]")
     if cmp["guards_diff"]:
         width = max(len(row["key"]) for row in cmp["guards_diff"])
         lines += ["", "Guards that differ (n/a = not recorded)"]
