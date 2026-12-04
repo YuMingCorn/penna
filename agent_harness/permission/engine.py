@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Callable, Literal, Protocol
 
+from ..context.config import user_config_dir
 from ..context.project import memory_root
 from ..tools.base import Tool, is_secret_env_name
 from ..tools.web import url_host
@@ -164,12 +165,15 @@ def _norm_part(part: str) -> str:
     return part.split(":")[0].rstrip(" .").lower()
 
 
+USER_CONFIG_DIR_NAME = ".giga"   # 使用者設定資料夾的預設名稱（~/.giga）；GIGA_HOME 搬到別處的情況另外用真正的路徑比對
+
+
 def _protected_parts(parts: list[str], ordinary: tuple[str, ...] = ORDINARY_AGENT_DIRS) -> bool:
-    """路徑（各層名稱已經過 _norm_part）是不是改了會改變 giga 行為的檔案：任何 .git、.agent/ 底下 ordinary 以外的東西、
-    專案說明檔、.env。"""
+    """路徑（各層名稱已經過 _norm_part）是不是改了會改變 giga 行為的檔案：任何 .git、.giga（使用者設定資料夾：
+    放金鑰的 .env 與信任清單）、.agent/ 底下 ordinary 以外的東西、專案說明檔、.env。"""
     if not parts:
         return False
-    if ".git" in parts:   # sub/.git/hooks，以及名為 .git 的檔案（gitlink，會把 git 導到別的資料夾）
+    if ".git" in parts or USER_CONFIG_DIR_NAME in parts:   # sub/.git/hooks，以及名為 .git 的檔案（gitlink，會把 git 導到別的資料夾）
         return True
     for i, p in enumerate(parts):
         if p == ".agent" and (i >= len(parts) - 2 or parts[i + 1] not in ordinary):
@@ -190,8 +194,9 @@ def _is_key_file(parts: list[str]) -> bool:
 
 def _word_parts(word: str) -> list[str]:
     """一個路徑詞拆成各層：去掉引號（.ag"ent"）、以 / \\ : 分層（HEAD:.env、C:\\x）、合併 . 與 ..
-    （.agent/worktrees/../x 就是 .agent/x）；以點開頭的萬用字元（.ag*、.gi?）會展開成 .agent、.git，就當成它們。"""
+    （.agent/worktrees/../x 就是 .agent/x）；以點開頭的萬用字元（.ag*、.gi?、.gig*）會展開成 .agent、.git、.giga，就當成它們。"""
     parts: list[str] = []
+    dot_names = (".agent", ".git", USER_CONFIG_DIR_NAME)
     for raw in re.split(r"[\\/:]", word.replace('"', "").replace("'", "")):
         p = _norm_part(raw) if raw != ".." else ".."
         if not p:
@@ -202,7 +207,7 @@ def _word_parts(word: str) -> list[str]:
             else:
                 parts.append(p)
             continue
-        parts.append(next((n for n in (".agent", ".git") if p.startswith(".") and _GLOB_CHARS.search(p)
+        parts.append(next((n for n in dot_names if p.startswith(".") and _GLOB_CHARS.search(p)
                            and fnmatch.fnmatchcase(n, p)), p))
     return parts
 
@@ -228,6 +233,42 @@ def _bash_path_words(cmd: str) -> list[str]:
 # 看不出展開後是什麼的詞（$X、`x`、{a,b}）：只要有一層以 .a 或 .g 開頭（.age$X、${X:-.agent}、.g{i,}t），就當成受保護的路徑
 _UNKNOWN_EXPANSION = re.compile(r"[$`{]")
 _DOT_AG = re.compile(r"(?:^|[/\\{,:=-])\.[ag]", re.IGNORECASE)
+
+
+_GIGA_HOME_REF = re.compile(r"giga_home", re.IGNORECASE)   # $GIGA_HOME、${GIGA_HOME}、%GIGA_HOME%、$env:GIGA_HOME
+
+
+def _squash(text: str) -> str:
+    """路徑寫法抹平：反斜線改正斜線、去掉引號、小寫。"""
+    return text.replace("\\", "/").replace('"', "").replace("'", "").lower()
+
+
+def _is_prefix(prefix: list[str], parts: list[str]) -> bool:
+    return bool(prefix) and parts[:len(prefix)] == prefix
+
+
+def _config_dir_prefixes(workdir: Path) -> list[list[str]]:
+    """使用者設定資料夾（user_config_dir()，GIGA_HOME 可改位置）在路徑詞裡的樣子：絕對路徑，以及它在工作資料夾裡面時的
+    相對路徑（giga-data/trust.json、cd giga-data）。每次呼叫才解析，GIGA_HOME 改了就跟著改。"""
+    cfg = user_config_dir().resolve()
+    prefixes = [_word_parts(str(cfg))]
+    try:
+        prefixes.append(_word_parts(str(cfg.relative_to(workdir.resolve()))))
+    except ValueError:
+        pass
+    return [p for p in prefixes if p]
+
+
+def _bash_touches_config_dir(cmd: str, workdir: Path) -> bool:
+    """指令裡有詞指向使用者設定資料夾：寫出它的路徑（絕對或相對於工作資料夾），或用 GIGA_HOME 這個環境變數稱呼它。
+    預設位置 ~/.giga 靠 _protected_parts 的 .giga 層名稱攔下，和 ~/.agent 同一套寫法（~、$HOME、%USERPROFILE%、引號、大小寫）。"""
+    prefixes = _config_dir_prefixes(workdir)
+    if any(_GIGA_HOME_REF.search(w) or any(_is_prefix(p, _word_parts(w)) for p in prefixes)
+           for w in _bash_path_words(cmd)):
+        return True
+    # 路徑中間有空白（C:\Users\Jo Chen\giga）時，依空白斷詞會把它切開；再用整行指令比對一次絕對路徑的寫法
+    cfg = _squash(str(user_config_dir().resolve()))
+    return bool(cfg) and re.search(re.escape(cfg) + r"(?![\w.-])", _squash(cmd)) is not None
 
 
 def _bash_touches_protected(cmd: str) -> bool:
@@ -428,10 +469,14 @@ class PermissionEngine:
         記憶、對話紀錄、團隊信箱與任務都會被 giga 讀回來）、任何 .git（hooks、gitlink）、.env、專案說明檔。
         .agent/ 底下只有 worktrees/（worktree 任務在裡面改檔）與 plans/ 是一般檔案；新的子資料夾預設受保護。
         工作資料夾外看兩處：git repo 根（從子資料夾啟動時，專案記憶與 .agent/ 設定在那裡，見 context/project.py
-        memory_root）與家目錄的 ~/.agent/（使用者層級的設定、記憶、skills、AGENTS.md）；其他地方本來就會詢問。"""
+        memory_root）、家目錄的 ~/.agent/（使用者層級的設定、記憶、skills、AGENTS.md），以及使用者設定資料夾
+        （~/.giga 或 GIGA_HOME：金鑰與信任清單）；其他地方本來就會詢問。"""
         path = tool.target_path(args, self.workdir)
         if path is None:
             return False
+        # 使用者設定資料夾（~/.giga 或 GIGA_HOME）：放金鑰的 .env 與信任清單。要先比，GIGA_HOME 可能就在工作資料夾裡面
+        if _is_prefix(_word_parts(str(user_config_dir().resolve())), _word_parts(str(path))):
+            return True
         for base in dict.fromkeys((self.workdir.resolve(), memory_root(self.workdir).resolve())):
             try:
                 return _protected_parts([_norm_part(p) for p in path.relative_to(base).parts])
@@ -441,7 +486,7 @@ class PermissionEngine:
             parts = path.relative_to(Path.home().resolve()).parts
         except ValueError:
             return False
-        return bool(parts) and _norm_part(parts[0]) == ".agent"
+        return bool(parts) and _norm_part(parts[0]) in (".agent", USER_CONFIG_DIR_NAME)
 
     def _secret_env(self, tool: Tool, args: dict) -> bool:
         """讀取 .env 或 .env.*（範本 .env.example 等除外）或 .agent/settings.local.json：Read/Grep/Glob 的目標是這個檔案，
@@ -458,7 +503,8 @@ class PermissionEngine:
         """「一律允許」與 auto 分類器都不涵蓋、每次都問的呼叫：修改受保護的檔案（Bash 指令提到受保護的路徑也算）、
         讀取 .env 這類金鑰檔，或工具自己指定每次都問的呼叫（Tool.guard_reason，例如寫入使用者層級記憶）。"""
         return ((tool.kind == "edit" and self._protected(tool, args)) or self._secret_env(tool, args)
-                or (tool.kind == "bash" and _bash_touches_protected(str(args.get("command", ""))))
+                or (tool.kind == "bash" and (_bash_touches_protected(str(args.get("command", "")))
+                                             or _bash_touches_config_dir(str(args.get("command", "")), self.workdir)))
                 or tool.guard_reason(args) is not None)
 
     def _rule_check(self, tool: Tool, args: dict) -> Decision | None:
