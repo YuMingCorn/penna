@@ -29,7 +29,8 @@ from ..context.config import user_config_dir
 from ..runtime import events as ev
 from ..tools.files import ignored_dirs
 from .ask_form import QuestionForm, parse_reply, print_question, skipped_answer
-from .keymap import add_prompt_bindings, install_vt_parser_guard, strip_continuation
+from .keymap import (ESC_TIMEOUT_S, add_prompt_bindings, focus_window, hidden_field, install_vt_parser_guard,
+                     strip_continuation)
 from .steering import InputGuard, SteerInput
 
 FALLBACK_NOTICE = "互動選單未啟用（未安裝 prompt_toolkit）"
@@ -709,20 +710,27 @@ class InputRouter:
     def _tty_panel_sync(self, panel: Any) -> None:
         from prompt_toolkit.application import Application
         from prompt_toolkit.key_binding import KeyBindings
-        from prompt_toolkit.layout import Layout
+        from prompt_toolkit.layout import HSplit, Layout
         from prompt_toolkit.layout.containers import Window
         from prompt_toolkit.layout.controls import FormattedTextControl
 
         from .panel import add_panel_bindings
 
+        install_vt_parser_guard()
+
         def render():
             size = app.output.get_size()
             return panel.render(size.columns - 1, min(PANEL_MAX_ROWS, max(8, size.rows - 2)))
 
+        # 面板自己畫文字與游標；編輯中焦點交給持有 panel.field 的隱藏視窗，編輯鍵就是 Buffer 的內建綁定
+        page = Window(FormattedTextControl(render, show_cursor=False))
+        field_window, field_container = hidden_field(panel.field)
         kb = KeyBindings()
-        add_panel_bindings(kb, lambda: panel, lambda event: event.app.exit())
-        app = Application(layout=Layout(Window(FormattedTextControl(render, show_cursor=False))),
+        add_panel_bindings(kb, lambda: panel, lambda event: event.app.exit(),
+                           on_edit_change=lambda event, editing: focus_window(event.app, field_window if editing else page))
+        app = Application(layout=Layout(HSplit([page, field_container]), focused_element=page),
                           key_bindings=kb, full_screen=False, erase_when_done=True)
+        app.timeoutlen = ESC_TIMEOUT_S
         app.run()
 
     def _read_repl_line(self) -> str:

@@ -10,8 +10,11 @@ CTRL_LEFT, CTRL_RIGHT = "\x1b[1;5D", "\x1b[1;5C"
 ALT_LEFT = "\x1b\x1b[D"          # macOS Terminal、tmux 的 Alt+←
 ALT_B = "\x1bb"                  # emacs 風格的往前一個詞
 DELETE = "\x1b[3~"
+HOME, END = "\x1b[H", "\x1b[F"
 UNKNOWN_CSI = "\x1b[99;5~"       # 沒有任何程式認得的序列
-CTRL_E, CTRL_U, CTRL_W, CTRL_Z = "\x05", "\x15", "\x17", "\x1a"
+CTRL_A, CTRL_E, CTRL_K, CTRL_U, CTRL_W, CTRL_Z = "\x01", "\x05", "\x0b", "\x15", "\x17", "\x1a"
+CTRL_BACKSPACE = "\x08"          # Windows Terminal、xterm 的 Ctrl+Backspace
+ALT_BACKSPACE = "\x1b\x7f"       # 不少終端機的 Ctrl+Backspace（Esc DEL）
 PASTE_START, PASTE_END = "\x1b[200~", "\x1b[201~"
 
 

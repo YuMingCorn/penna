@@ -22,10 +22,11 @@ from typing import Any, Callable
 from prompt_toolkit.application import Application
 from prompt_toolkit.completion import DynamicCompleter
 from prompt_toolkit.document import Document
-from prompt_toolkit.filters import Condition, is_searching
+from prompt_toolkit.filters import Condition, Never, is_searching
 from prompt_toolkit.formatted_text import ANSI, FormattedText, to_formatted_text
 from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.layout import ConditionalContainer, Float, FloatContainer, HSplit, Layout, Window, WindowAlign
+from prompt_toolkit.layout import (ConditionalContainer, DynamicContainer, Float, FloatContainer, HSplit, Layout, Window,
+                                   WindowAlign)
 from prompt_toolkit.layout.controls import FormattedTextControl, UIContent, UIControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.layout.menus import CompletionsMenu
@@ -37,11 +38,14 @@ from rich.console import Console
 from rich.text import Text
 
 from .input_layer import Choice, make_completer
-from .keymap import add_prompt_bindings, install_vt_parser_guard, strip_continuation
+from .keymap import (ESC_TIMEOUT_S, add_prompt_bindings, focus_window, hidden_field, install_vt_parser_guard,
+                     strip_continuation)
 from .panel import add_panel_bindings, split_lines
 from .render import ACCENT
 
 Fragments = list[tuple[str, str]]
+
+_NO_FIELD = ConditionalContainer(Window(), filter=Never())      # Settings 頁沒開時，DynamicContainer 放這個空位
 
 MAX_LINES = 5000
 CHOICE_GUARD_S = 0.5
@@ -282,8 +286,11 @@ class FullScreen:
             complete_while_typing=Condition(lambda: self.question is None),
             height=Dimension(min=1, max=10), dont_extend_height=True,
         )   # 選單中不設唯讀：唯讀緩衝區上 emacs 的 n／N／／／? 綁定會蓋過選項熱鍵（[n] 拒絕會失效）
+        self._output_window = Window(_OutputControl(self))
+        self._panel_field: tuple[Window, Any] | None = None   # 編輯 Settings 欄位時持有焦點的隱藏視窗（open_panel 才建）
         body = HSplit([
-            Window(_OutputControl(self)),
+            self._output_window,
+            DynamicContainer(lambda: self._panel_field[1] if self._panel_field is not None else _NO_FIELD),
             Window(FormattedTextControl(self._rule_fragments), height=1, char="─", style="fg:#4b5563",
                    align=WindowAlign.RIGHT),
             ConditionalContainer(Window(FormattedTextControl(self._choice_fragments), dont_extend_height=True,
@@ -477,8 +484,14 @@ class FullScreen:
                 self._pick(int(ch) - 1)
 
         # 最後加：同一個鍵後加的優先，Settings 頁開著時方向鍵、Enter、Esc、Ctrl-C 都歸它
-        add_panel_bindings(kb, lambda: self.panel, lambda event: self._close_panel(), filter=paneling)
+        add_panel_bindings(kb, lambda: self.panel, lambda event: self._close_panel(), filter=paneling,
+                           on_edit_change=lambda event, editing: self._focus_panel(editing))
         return kb
+
+    def _focus_panel(self, editing: bool) -> None:
+        """Settings 頁開著時，焦點不在輸入框（打的字不會落進後面的草稿）；編輯欄位時交給欄位的隱藏視窗。"""
+        if self._panel_field is not None:
+            focus_window(self.app, self._panel_field[0] if editing else self._output_window)
 
     def _settled(self) -> bool:
         """詢問開啟後要先停手 guard_s 秒，按鍵才算數；太快的鍵被吞掉，並且重新計時。"""
@@ -576,12 +589,18 @@ class FullScreen:
                 return False
             self._panel_done = asyncio.get_running_loop().create_future()
             self.panel = panel
+            self._panel_field = hidden_field(panel.field)
+            timeoutlen, self.app.timeoutlen = self.app.timeoutlen, ESC_TIMEOUT_S    # 單獨的 Esc 不要等太久
+            self._focus_panel(False)
             self.app.invalidate()
             try:
                 await self._panel_done
             finally:
                 self.panel = None
                 self._panel_done = None
+                focus_window(self.app, self.input_area.window)
+                self._panel_field = None
+                self.app.timeoutlen = timeoutlen
                 self.app.invalidate()
         return True
 

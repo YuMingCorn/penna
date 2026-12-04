@@ -4,27 +4,26 @@
 哨兵出現了，代表前面的按鍵都處理完了，所以不必靠固定的 sleep 等逾時。
 
 規格要求：這些按鍵不可以把亂碼打進欄位、不可以取消編輯；方向鍵與詞跳轉要移動游標。
-目前欄位是一個沒有游標位置的字串（cli/panel.py 的 editing），所以全部是已知的失敗。
-Phase 2 改用 prompt_toolkit 的 Buffer 之後會 XPASS，到時把標記拿掉。
+欄位是 prompt_toolkit 的 Buffer（cli/panel.py 的 field），編輯鍵是它的內建綁定加 cli/keymap.py 的共用綁定。
+Phase 2 以前欄位是沒有游標位置的字串，這些全部是已知失敗；括號裡的註解是當時量到的結果。
 """
 
 from __future__ import annotations
 
 import pytest
 
-from .keys import ALT_B, ALT_LEFT, CTRL_LEFT, DELETE, LEFT, UNKNOWN_CSI
+from .keys import (ALT_B, ALT_BACKSPACE, ALT_LEFT, BACKSPACE, CTRL_A, CTRL_BACKSPACE, CTRL_E, CTRL_K, CTRL_LEFT, CTRL_U, CTRL_W,
+                   CTRL_Z, DELETE, END, ENTER, ESC, HOME, LEFT, UNKNOWN_CSI, bracketed)
 from .vt import require, settings_panel
-
-PHASE2 = pytest.mark.xfail(strict=True, raises=AssertionError, reason="Phase 2: panel field has no cursor")
 
 # (名稱, 送出的序列, 打完哨兵 c 之後欄位應該是什麼)
 CASES = [
-    pytest.param("ctrl+left", CTRL_LEFT, "cab", id="ctrl+left", marks=PHASE2),       # 目前量到 ab[1;5Dc
-    pytest.param("alt+b", ALT_B, "cab", id="alt+b", marks=PHASE2),                    # 目前整個編輯被取消
-    pytest.param("alt+left", ALT_LEFT, "cab", id="alt+left", marks=PHASE2),           # 目前整個編輯被取消
-    pytest.param("delete", DELETE, "abc", id="delete-at-end", marks=PHASE2),           # 目前量到 ab[3~c
-    pytest.param("unknown", UNKNOWN_CSI, "abc", id="unknown-csi", marks=PHASE2),       # 目前整個編輯被取消
-    pytest.param("left", LEFT, "acb", id="plain-left", marks=PHASE2),                  # 目前沒有作用，c 接在尾端
+    pytest.param("ctrl+left", CTRL_LEFT, "cab", id="ctrl+left"),       # 以前量到 ab[1;5Dc
+    pytest.param("alt+b", ALT_B, "cab", id="alt+b"),                    # 以前整個編輯被取消
+    pytest.param("alt+left", ALT_LEFT, "cab", id="alt+left"),           # 以前整個編輯被取消
+    pytest.param("delete", DELETE, "abc", id="delete-at-end"),           # 以前量到 ab[3~c
+    pytest.param("unknown", UNKNOWN_CSI, "abc", id="unknown-csi"),       # 以前整個編輯被取消
+    pytest.param("left", LEFT, "acb", id="plain-left"),                  # 以前沒有作用，c 接在尾端
 ]
 
 
@@ -40,5 +39,78 @@ async def test_editing_keys_in_the_settings_text_field(tmp_path, name, sequence,
         # 哨兵 c 出現在欄位裡，或編輯已經被取消（那時 c 不會出現），兩種情況都表示按鍵處理完了
         await page.wait(lambda: not page.editing or "c" in (page.field() or ""))
 
-        # 唯一預期會失敗的斷言放最後：還在編輯，而且欄位內容和預期完全一致
+        # 還在編輯，而且欄位內容和預期完全一致
         assert (page.editing, page.field()) == (True, expected)
+
+
+# ---- 更多編輯鍵：Home/End、Ctrl+A/E/U/K/W/Z、Ctrl+Backspace、CJK ----
+
+# (送出的序列, 打完哨兵 c 之後欄位應該是什麼)；欄位預填 a，打了 b，游標在最後
+EDIT_KEYS = [
+    pytest.param(HOME, "cab", id="home"),
+    pytest.param(CTRL_A, "cab", id="ctrl+a"),
+    pytest.param(LEFT + END, "abc", id="end"),
+    pytest.param(LEFT + CTRL_E, "abc", id="ctrl+e"),
+    pytest.param(CTRL_U, "c", id="ctrl+u"),
+    pytest.param(LEFT + CTRL_K, "ac", id="ctrl+k"),
+    pytest.param(CTRL_W, "c", id="ctrl+w"),
+    pytest.param(CTRL_BACKSPACE, "c", id="ctrl+backspace"),
+    pytest.param(ALT_BACKSPACE, "c", id="alt+backspace"),
+    pytest.param(HOME + "\x1b[3;5~", "c", id="ctrl+delete"),
+    pytest.param(CTRL_Z, "ac", id="ctrl+z-undoes-the-last-typed-character"),
+    pytest.param(BACKSPACE, "ac", id="backspace"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sequence,expected", EDIT_KEYS)
+async def test_line_editing_keys_in_the_settings_text_field(tmp_path, sequence, expected):
+    async with settings_panel(tmp_path) as page:
+        await page.edit_model_field()
+        await page.send("b")
+        require(await page.wait(lambda: page.field() == "ab"), page.screen())
+        await page.send(sequence + "c")
+        await page.wait(lambda: not page.editing or "c" in (page.field() or ""))
+        assert (page.editing, page.field()) == (True, expected)
+
+
+@pytest.mark.asyncio
+async def test_cjk_text_is_edited_by_character_and_stays_inside_the_field(tmp_path):
+    async with settings_panel(tmp_path) as page:
+        await page.edit_model_field()
+        await page.send("中文" + LEFT + "X")
+        await page.wait(lambda: "X" in (page.field() or ""))
+        assert page.panel.field.text == "a中X文" and page.panel.field.cursor_position == 3
+
+
+@pytest.mark.asyncio
+async def test_escape_restores_the_original_value_and_leaves_edit_mode(tmp_path):
+    async with settings_panel(tmp_path) as page:
+        await page.edit_model_field()
+        await page.send("xyz")
+        require(await page.wait(lambda: page.field() == "axyz"), page.screen())
+        await page.send(ESC)                                  # 單獨的 Esc：要等一下確定後面沒有接字元
+        assert await page.wait(lambda: not page.editing, 3), page.screen()
+        assert page.field() == "a" and page.panel.field.text == "a"        # 原值，打的字不見了
+        await page.send(ENTER)
+        require(await page.wait(lambda: page.editing), "沒有再進入編輯")
+        assert page.field() == "a"                                         # 再進入編輯，預填的是原值
+
+
+@pytest.mark.asyncio
+async def test_alt_key_in_the_field_is_not_taken_as_escape(tmp_path):
+    async with settings_panel(tmp_path) as page:
+        await page.edit_model_field()
+        await page.send("b" + ALT_B + "c")
+        await page.wait(lambda: not page.editing or "c" in (page.field() or ""))
+        assert (page.editing, page.field()) == (True, "cab")
+
+
+@pytest.mark.asyncio
+async def test_bracketed_paste_into_the_field_turns_newlines_into_spaces_and_never_commits(tmp_path):
+    async with settings_panel(tmp_path) as page:
+        await page.edit_model_field()
+        await page.send(bracketed("x\r\ny\nz") + "c")
+        await page.wait(lambda: "c" in (page.field() or ""))
+        assert page.editing and page.panel.field.text == "ax y zc"
+        assert not page.panel.closed

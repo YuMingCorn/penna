@@ -49,9 +49,16 @@ KEYS = {"up", "down", "left", "right", "tab", "s-tab", "pageup", "pagedown", "ho
 
 
 def press(panel: SettingsPanel, *items: str) -> None:
-    """按鍵名稱走 handle()，其他字串當成打字或貼上走 insert()（和真的按鍵綁定一樣）。"""
+    """按鍵名稱走 handle()，其他字串當成打字或貼上走 insert()（和真的按鍵綁定一樣）。
+    編輯中的刪字（backspace、c-u）在真的介面是欄位 Buffer 的內建綁定；這裡沒有 Application，直接呼叫同樣的 Buffer 方法。"""
     for item in items:
-        panel.handle(item) if item in KEYS else panel.insert(item)
+        if panel.editing and item in ("backspace", "c-u"):
+            field = panel.field
+            field.delete_before_cursor(1 if item == "backspace" else len(field.document.current_line_before_cursor))
+        elif item in KEYS:
+            panel.handle(item)
+        else:
+            panel.insert(item)
 
 
 class PanelLayer:
@@ -110,8 +117,8 @@ def test_enter_toggles_bool_picks_choice_and_edits_text():
     press(panel, "enter")                       # show_thinking：True → False
     press(panel, "down", " ", "right", "enter")  # profile：開選擇器 → office → 確定
     press(panel, "down", "enter")               # model：進入編輯，預填目前值
-    assert panel.editing == "a"
-    press(panel, "backspace", "qwen", "-", "3", "right", "q")   # 編輯中方向鍵不動，q 是字元不是關閉
+    assert panel.editing and panel.field.text == "a"
+    press(panel, "backspace", "qwen", "-", "3", "right", "q")   # 編輯中 q 是字元不是關閉（游標已在最後，→ 不動）
     assert "qwen-3q" in text(panel.render(100, 20)) and not panel.closed
     press(panel, "enter")
     assert calls == [("show_thinking", False), ("profile", "office"), ("model", "qwen-3q")]
@@ -134,9 +141,9 @@ def test_pasted_text_that_looks_like_a_key_name_is_just_text():
     press(panel, "down", "down", "enter", "c-u")
     for pasted in ("end", "home", "q", "enter", "escape"):
         panel.insert(pasted)
-    assert panel.editing == "endhomeqenterescape" and calls == [] and not panel.closed
+    assert panel.field.text == "endhomeqenterescape" and calls == [] and not panel.closed
     panel.insert("ab\ncd", pasted=True)                               # 貼上的換行變空白，不會送出
-    assert panel.editing.endswith("ab cd") and calls == []
+    assert panel.field.text.endswith("ab cd") and calls == []
 
 
 def test_empty_secret_submit_keeps_the_old_key():
@@ -155,9 +162,48 @@ def test_ctrl_d_closes_the_page_instead_of_ending_the_session():
 def test_escape_cancels_edit_first_then_closes():
     panel, calls = make_panel()
     press(panel, "down", "down", "enter", "x", "escape")
-    assert panel.editing is None and not panel.closed and calls == []
+    assert not panel.editing and not panel.closed and calls == []
     press(panel, "escape")
     assert panel.closed
+
+
+def test_escape_restores_the_original_value_and_editing_starts_again_from_it():
+    panel, calls = make_panel()
+    press(panel, "down", "down", "enter", "c-u", "xyz")
+    assert panel.field.text == "xyz"
+    press(panel, "escape")
+    assert not panel.editing and panel.field.text == "a" and calls == []       # 欄位回到原值，設定沒有動過
+    assert "model" in text(panel.render(100, 20)) and "xyz" not in text(panel.render(100, 20))
+    press(panel, "enter")
+    assert panel.editing and panel.field.text == "a" and panel.field.cursor_position == 1   # 再進入：預填原值，游標在最後
+    press(panel, "enter")
+    assert calls == [("model", "a")]
+
+
+def test_the_cursor_is_drawn_where_the_buffer_cursor_is():
+    panel, _ = make_panel()
+    press(panel, "down", "down", "enter", "bcd")
+    panel.field.cursor_position = 2                                            # a b|c d
+    frags = [(style, t) for style, t in panel.render(100, 20) if style in ("underline", "reverse") and t.strip()]
+    assert frags == [("underline", "ab"), ("reverse", "c"), ("underline", "d")]
+
+
+@pytest.mark.parametrize("content,cursor,width,expected", [
+    ("abc", 3, 10, ("abc", " ", "")),                       # 游標在最後：一個空白當游標
+    ("abc", 1, 10, ("a", "b", "c")),
+    ("中文abc", 2, 10, ("中文", "a", "bc")),
+    ("abcdefghij", 10, 5, ("ghij", " ", "")),               # 太長：游標一定看得到
+    ("abcdefghij", 0, 5, ("", "a", "bcde")),                # 左邊到開頭，空間還給右邊
+    ("abcdefghij", 5, 6, ("cde", "f", "gh")),
+    ("中文中文中文", 6, 7, ("文中文", " ", "")),            # 全形字算兩格
+], ids=["end", "middle", "cjk", "long-end", "long-start", "long-middle", "cjk-long"])
+def test_cursor_view_keeps_the_cursor_inside_the_width(content, cursor, width, expected):
+    from penna.cli.panel import cursor_view
+
+    before, at, after = cursor_view(content, cursor, width)
+    assert (before, at, after) == expected
+    from prompt_toolkit.utils import get_cwidth
+    assert get_cwidth(before) + get_cwidth(at) + get_cwidth(after) <= width
 
 
 def test_cursor_scrolls_long_config_list_and_shows_description():
@@ -173,7 +219,7 @@ def test_locked_row_is_not_changed():
     locked = ConfigRow(key="model", shown="a", raw="a", kind="text", current="a", locked=True)
     panel, calls = make_panel(rows=[locked])
     panel.handle("enter")
-    assert panel.editing is None and calls == []
+    assert not panel.editing and calls == []
     assert "管理員" in text(panel.render(100, 20))
 
 
@@ -352,6 +398,52 @@ async def test_fullscreen_page_takes_arrow_keys_and_closes_on_escape(tmp_path):
             inp.send_text("\x1b")
             assert await asyncio.wait_for(opened, 5) is True
             assert screen.panel is None
+        finally:
+            screen.close()
+            await task
+
+
+@pytest.mark.asyncio
+async def test_fullscreen_page_edits_a_text_field_with_cursor_keys_and_never_touches_the_draft(tmp_path):
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from penna.cli.screen import FullScreen
+
+    async def until(predicate, what):
+        for _ in range(500):
+            if predicate():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"逾時：{what}")
+
+    with create_pipe_input() as inp:
+        screen = FullScreen(workdir=tmp_path, input=inp, output=DummyOutput(), guard_s=0)
+        router = InputRouter(None, workdir=tmp_path)
+        router.attach_screen(screen)
+        router.start()
+        task = asyncio.create_task(screen.run())
+        try:
+            await until(lambda: screen.app.is_running, "全螢幕啟動")
+            screen.input_area.buffer.insert_text("草稿")
+            panel, calls = make_panel(tab="Config")
+            opened = asyncio.create_task(router.open_panel(panel))
+            await until(lambda: screen.panel is not None, "Settings 頁打開")
+            inp.send_text("xyz" + "\x1b[B\x1b[B" + "\r")       # 不在編輯時打字：不會落進草稿；↓↓ Enter：編輯 model（預填 a）
+            await until(lambda: panel.editing, "進入編輯")
+            inp.send_text("b" + "\x1b[1;5D" + "c" + "\x1b[99;5~")   # b、Ctrl+←、c，再來一個未知序列
+            await until(lambda: panel.field.text == "cab", f"欄位是 cab：{panel.field.text!r}")
+            assert panel.editing and screen.input_area.text == "草稿"
+            inp.send_text("\x1a")                               # Ctrl+Z：復原最後打的 c
+            await until(lambda: panel.field.text == "ab", "Ctrl+Z 復原")
+            inp.send_text("\x1b[H" + "\x1b[3~" + "\r")          # Home、Delete（刪掉 a）、Enter 確定
+            await until(lambda: calls, "確定後寫入設定")
+            assert calls == [("model", "b")] and not panel.editing
+            inp.send_text("\x1b")                               # 不在編輯時的 Esc 關閉頁面
+            assert await asyncio.wait_for(opened, 5) is True
+            assert screen.panel is None and screen.input_area.text == "草稿"
+            assert screen.app.layout.current_window is screen.input_area.window     # 焦點還給輸入框
+            assert screen.app.timeoutlen == 1.0                                      # 恢復成預設
         finally:
             screen.close()
             await task

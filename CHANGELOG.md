@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.9
+
+- Settings 頁的文字欄位改用 prompt_toolkit 的 Buffer：游標、詞跳轉、Home/End、Ctrl+U/K/W/Z、CJK 寬度都正常；Esc 還原原值且不用 eager，Alt+鍵不再取消編輯
+
 ## 0.0.8
 
 - 新增 cli/keymap.py：丟掉未知的 CSI 序列（可掛 hook 記錄）、統一詞邊界、共用的換行／復原／刪詞綁定，主提示、插話框與 --tui 輸入框改用同一份

@@ -1,8 +1,7 @@
 """在真的偽終端機裡跑 penna：Windows 用 ConPTY，Linux／macOS 用 pty，畫面一律由 pyte 還原後再斷言。
 
-這是輸入規格的 7 個場景（Phase 0）。目前已經正確的場景要通過，之後當回歸測試；
-目前就是錯的場景標成 xfail(strict=True)：修好時它會變成 XPASS 而讓測試失敗，提醒你把標記拿掉。
-xfail 一律加 raises=AssertionError，所以逾時、啟動失敗這類壞掉的方式不會被誤當成「預期中的失敗」。
+這是輸入規格的 7 個場景（Phase 0）。Phase 2 以前，場景 (3) Settings 欄位的 Ctrl+← 與 (5) 未知序列是已知失敗（xfail），
+現在 7 個全部通過，當回歸測試。
 
 整個模組共用一個 penna 行程（見 conftest.py 的 penna fixture），每個測試開始前提示列都是空的。
 """
@@ -62,7 +61,6 @@ def test_ctrl_left_and_right_jump_by_word_in_the_main_prompt(penna):
 
 # ---- (3) Settings 欄位的 Ctrl+← ----
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Phase 2: panel field has no cursor")
 def test_ctrl_left_moves_the_cursor_in_a_settings_field(penna):
     penna.send("/config" + ENTER)
     penna.wait_until(lambda: panel_open(penna), 10, "Settings 頁打開")
@@ -73,8 +71,9 @@ def test_ctrl_left_moves_the_cursor_in_a_settings_field(penna):
 
     penna.send(CTRL_LEFT + "9")                 # 9 同時當哨兵：它出現了，前面的按鍵就都處理完了
     penna.wait_until(lambda: "9" in (settings_value(penna, "temperature") or ""), 10, "欄位出現哨兵 9")
-    # 修好之後：游標跳到 0.5 的開頭，9 插在最前面。目前量到的是 0.5[1;5D9（亂碼寫進欄位）
-    assert settings_value(penna, "temperature") == "90.5"
+    # 游標往前跳一個詞，9 插在那裡。詞邊界和主提示的 Ctrl+← 同一個（keymap.previous_word_offset，. 也是邊界），
+    # 所以從 0.5 的結尾停在 5 前面，得到 0.95；以前量到的是 0.5[1;5D9（亂碼寫進欄位）
+    assert settings_value(penna, "temperature") == "0.95"
 
 
 # ---- (4) bracketed paste 的多行文字不會送出 ----
