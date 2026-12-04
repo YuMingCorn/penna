@@ -1,0 +1,174 @@
+# Step 1 與 Step 2 報告（2026-12-04）
+
+分支 `feat/enterprise-office`。Step 1 的範圍是 `1f394b9..ca55e9f`，Step 2 從 `3ce49c9` 開始。
+本輪沒有呼叫任何真實模型：所有測試都用離線 stub，A/B 指令只列出、尚未執行。
+
+## 1. 測試結果
+
+| 時點 | commit | 結果 |
+|---|---|---|
+| Step 0 結束（基準） | `1f394b9` | 2260 passed, 3 skipped |
+| P1-2 與 P1-3a 套回後 | `2f7ca40` | 2334 passed, 3 skipped |
+| Step 1 全部套回後 | `49e07d5` | 2532 passed, 3 skipped |
+| 加上 AskUser 與工作區信任 | `92371b7` | 2900 passed, 3 skipped |
+
+- 全部在 cp950 主控台、不設 `PYTHONUTF8` 與 `PYTHONIOENCODING` 下執行。耗時約 4 分 38 秒。
+- 循環匯入：用 `ast` 掃 `agent_harness` 的模組層級匯入（75 個模組、184 條匯入），Step 1 前後都是 0 個循環。
+  故意加一條循環時，腳本會找到它。
+
+## 2. Step 1 修改摘要
+
+### P1-1 Trace 觀測（`961e9e5`，已在 Step 0 之前完成）
+
+權限分類器、prompt hook 與 agent hook 都寫進父 trace。`/allow`、`/deny`、`/mode`、`/rewind` 與設定頁的變更都會送事件。
+尚未記錄的：`/new`、`/clear`、`/resume`、`/compact`、`/model` 與網頁介面的同類操作。
+
+### P1-2 Eval 分工（`f1e1089`）
+
+- verify-giga 是版本比較的主引擎。
+  - 同一個 `--out` 資料夾有檔案鎖，第二個行程會以結束碼 4 退出。
+  - 新增 `compare` 子指令：依 `harness_source_sha`、模型與 guards，輸出每題 Pass/Fail、tokens、耗時的差異表。
+- `scripts/eval_closeness.py` 是快速冒煙測試。
+  - 報告只增不改，並帶版本指紋。
+  - 移除了 `CHEAT` 誤判，門檻只剩一張 `GATES` 表。
+  - `compaction_recall` 真的會觸發壓縮，trace 裡有 compaction 事件。
+  - CI 參數改為 `--enforce`。
+- `.agent/skills/verify-giga/scripts/vg_core.py` 不再固定任何模型類型登記表的變數（`2f7ca40` 加了測試）。
+  否則 frontier 的 A/B 會被蓋成 local 的值。
+- **CI 的 `--enforce` 還沒加進 workflow。** 記分卡要求 `suite_wall_time ≤ 90 s`，實測約 250 到 280 秒，加了 CI 一定失敗。
+  這需要你決定：(a) 把門檻放寬到約 360 秒，或 (b) 耗時只報告、不當門檻。
+
+### P1-3a KV cache 與 schema 減負（`1046ba8`..`fd4d6a5`）
+
+- 系統提示的權限模式區塊與延遲載入工具目錄移到最後。`/mode` 切換時，前面的固定前綴可以重用 KV cache。
+  限制：這只保住系統訊息的前綴；切換後，對話歷史在伺服器端仍要重新 prefill。
+- coding profile 延遲載入 4 個 Office 工具的 schema。
+- 語言區塊只規定回覆語言，不規定模型內部推理語言。
+- `.env.example` 不再直接設定模型類型登記表的變數；測試會從登記表自動檢查。
+- 新增 `Usage.cached_tokens`：讀 `prompt_tokens_details.cached_tokens`，沒有就讀 llama.cpp 的 `timings.cache_n`。
+- 一張模型類型登記表 `PROFILE_REGISTRY`：每一列有 local 值、frontier 值與環境變數名稱。
+  trace 的 `request.guards` 直接從這張表產生。
+
+### P1-3b 推論引擎方言 `EngineDialect`（`1749cd1`..`b397d84`）
+
+`agent_harness/model/dialect.py` 有一張表，列出 vllm、sglang、ollama、llamacpp、generic。
+表裡只放確實因引擎而不同的欄位，測試會逐欄檢查。
+
+| 方言 | 預設並發 | 視窗查法 | 偵測訊號 |
+|---|---|---|---|
+| vllm | 8 | `/v1/models` | `owned_by=vllm`；項目有 `max_model_len` |
+| sglang | 8 | `/v1/models` | `owned_by=sglang`；`/get_model_info` 有 `model_path` |
+| llamacpp | 2（有 `total_slots` 就用它） | `/props`，再 `/v1/models` | `owned_by=llamacpp`；`/props` 有 `n_ctx` 等鍵 |
+| ollama | 2 | `/v1/models`，再 `/api/show` | `/api/tags` 有 `models` |
+| generic | 2 | `/v1/models` | 無 |
+
+- 選擇引擎：`AGENT_ENGINE` 或節點 `engine` 設定 > 自動偵測 > generic。
+  偵測強度依序是 `owned_by`、原生端點的特徵鍵、`/v1/models` 的欄位形狀。對任何路徑都回 200 的伺服器不會被誤判。
+- 並發上限：節點 `max_concurrency` > 明確設定的 `AGENT_MAX_CONCURRENT_MODEL_CALLS` > llama.cpp 回報的槽位數 > 方言預設。
+  指向同一個 `base_url` 的節點共用一個上限，所以 lead、分類器與壓縮呼叫不會一起擠爆同一台伺服器。舊的全域固定值 2 已移除。
+- 四項行為各引擎都一樣，所以寫成一般程式碼、不放進表：
+  - `reasoning_content` 與 `reasoning` 兩個欄位都讀。
+  - 行內 `<think>` 一律拆開。
+  - 不送 `parallel_tool_calls`。
+  - 不送預設的 `extra_body`。
+  引擎專屬參數（例如 vLLM／SGLang 的 `chat_template_kwargs`）請寫在使用者自己的 `extra_body`。
+- **Ollama 的視窗**：官方文件說 OpenAI 相容介面不能設定視窗，所以沒有做 `options.num_ctx`。
+  改成在啟動時警告：當視窗不是明確設定、也不是從 `num_ctx` 讀到的，就提醒使用者設 `OLLAMA_CONTEXT_LENGTH`。
+  取捨：`AGENT_CONTEXT_TOKENS=256000`（範本預設值）被視為「沒有明確設定」，所以刻意填 256000 的人也會看到警告。
+- trace 的 request 記錄生效的方言、它是怎麼選出來的，以及並發上限；每次 model_call 也記錄方言。
+- 未查證、只依記憶：各引擎 `owned_by` 的實際值與 SGLang `/get_model_info` 的回應形狀。vLLM／SGLang 預設 8 是 giga 自訂的政策值。
+
+### P1-3c 記憶與壓縮（`0f8830c`..`49e07d5`、`ca55e9f`、`092ed66`）
+
+- `AGENT_MEMORY_SELECT`：local 預設開、frontier 預設關。
+  關掉時不再於每次請求前呼叫模型挑記憶；系統提示仍有記憶索引，模型可以用 `Memory` 工具自己讀全文。
+- 專案記憶改放在 git repo 根目錄。
+  - 從子資料夾啟動也會讀到同一份記憶。
+  - git worktree（`.git` 是檔案）會指回主 repo，所以共用主 repo 的記憶。
+  - 沒有 `.git` 就用工作目錄。
+  - 不執行 git，只看檔案系統。
+  - 過去存在 `<子資料夾>/.agent/memory` 的記憶不會再被讀到，也沒有做遷移。
+- 壓縮門檻跟視窗成比例：清除點是視窗的 0.5 倍，摘要點是視窗的 0.8 倍。
+  local 另外封頂在 64k／100k；frontier 預設不封頂。
+
+  | 視窗 | local（清除／摘要） | frontier（清除／摘要） |
+  |---|---|---|
+  | 32k | 16k／26k | 16k／26k |
+  | 128k | 64k／100k | 64k／105k |
+  | 256k | 64k／100k | 128k／205k |
+  | 1M | 64k／100k | 500k／800k |
+
+- 已載入的 Skill 全文與 AskUser 的問答不會被「清舊工具輸出」清掉。
+  摘要時，每個 Skill 的最新全文與每筆問答的原文會帶進摘要標頭；預算是摘要點的四分之一，超過就丟最舊的，並留一行指向完整原文。
+- 整合時修了兩個問題：
+  - `ca55e9f`：記憶改放 repo 根之後，從子資料夾啟動時，auto 模式會把「寫入根目錄的 `.agent/memory`」交給分類器，分類器可能放行。
+    在工作資料夾內的同一個寫入則每次都問（P5）。現在 repo 根的 `.agent/` 與 `.git` 一樣受保護。這個問題由獨立檢查代理找到，我用實測確認。
+  - `092ed66`：壓縮保留與新的 AskUser 格式是平行開發的，保留區塊原本讀不到新格式的問題與選項。
+
+### 獨立檢查
+
+獨立檢查代理審了 Step 1 的 diff，找到三點，處理如下：
+
+- 記憶保護退化：已修（見上）。
+- 8k 小視窗壓縮後可能仍超過門檻：這是推論，而且 `tail_budget` 的 4000 下限在本輪之前就存在。
+  系統提示加工具說明約 8k token，所以 8k 視窗本來就跑不動 giga。我沒有改程式，在 README 寫明建議視窗至少 32k。
+- 代理伺服器對每個路徑都回同一個含 `models` 鍵的 JSON 時，會被誤判成 Ollama：只影響並發預設值，接受這個風險。
+
+## 3. Step 2 進度
+
+- **P1-5 AskUser 六項升級**（`3ce49c9`..`bbc0f29`）
+  - 一次 1 到 4 題，每題有短標題；選項附說明；可多選；回答是結構化 JSON；`-p` 模式不把 AskUser 給模型。
+  - 終端機有鍵盤選單，網頁有分頁卡片。
+  - 在無選項題按 Ctrl-D 只略過這一題，不再結束整個 giga（ConPTY 實測）。
+  - 前景子 agent 可以問；背景子 agent 與團隊成員不能問，改成回報卡住的地方（團隊成員用 SendMessage 寄給 lead）。
+- **輕量工作區信任**（`bd25eca`..`92371b7`）
+  - 只有專案有啟動風險時才問：command 或 http hook、postEditChecks、專案 MCP、端點或模型名稱覆寫。
+  - 不信任時進入受限模式：仍可對話與讀寫檔案，但略過上面那些項目。
+  - 實測：沒有 `--trust` 時，專案 hook 沒有執行，giga 正常回答、結束碼 0。
+  - 信任清單改放在使用者設定資料夾 `~/.giga/trust.json`，並和 `~/.agent` 一樣受保護。
+  - 專案只設定模型名稱也算風險。我保留這條：使用付費雲端 API 的人可能被不明 repo 悄悄換成昂貴的模型。
+- **團隊分發**（`1f52135`）
+  - README 新增「連到推論引擎」一節，涵蓋 vLLM、SGLang、Ollama、llama.cpp、LM Studio 與雲端 API；`.env.example` 也同步更新。
+  - 在隔離資料夾實測 `uv tool install ./agent_harness`：安裝 9 秒，`giga --version`、`giga setup` 正常，重跑 `setup` 不覆寫既有設定。
+- **P1-4 執行中插話**：實作中，完成後補在這裡。
+
+## 4. 建議的 A/B 比較指令（尚未執行）
+
+「舊」是 Step 1 之前的 `1f394b9`，「新」是目前的分支。兩邊用同一個模型設定檔（下面寫作 `eval.local.json`，換成你的設定檔）。
+
+```powershell
+# 0. 建一份舊版本的工作樹（只在本機，不影響目前分支）
+git worktree add ..\giga-before-step1 1f394b9
+
+# 1. verify-giga：7 題 × 3 次，舊 vs 新，再比較
+$vg = ".agent\skills\verify-giga\scripts\verify_giga.py"
+.venv\Scripts\python.exe $vg eval --config eval.local.json --trials 3 --giga-src ..\giga-before-step1\agent_harness --out temp\verify-giga\ab-old
+.venv\Scripts\python.exe $vg eval --config eval.local.json --trials 3 --out temp\verify-giga\ab-new
+.venv\Scripts\python.exe $vg compare temp\verify-giga\ab-old temp\verify-giga\ab-new
+
+# 2. eval_closeness：10 題冒煙測試，舊 vs 新
+#    這支腳本從自己所在的 repo 根啟動 giga，所以舊版本要把新腳本複製進舊工作樹、在那裡執行
+Copy-Item scripts\eval_closeness.py ..\giga-before-step1\scripts\eval_closeness.py
+.venv\Scripts\python.exe ..\giga-before-step1\scripts\eval_closeness.py --config (Resolve-Path eval.local.json) --runner giga --out temp\eval_closeness\ab-old
+.venv\Scripts\python.exe scripts\eval_closeness.py --config eval.local.json --runner giga --out temp\eval_closeness\ab-new
+
+# 3.（選用）同一份新程式，local 與 frontier 兩組預設值對比。eval_closeness 會把環境變數傳給 giga
+$env:AGENT_MODEL_PROFILE = "frontier"; .venv\Scripts\python.exe scripts\eval_closeness.py --config eval.local.json --runner giga --out temp\eval_closeness\ab-frontier; Remove-Item env:AGENT_MODEL_PROFILE
+```
+
+已確認的前提：
+
+- verify-giga 用 `--giga-src` 指定的程式執行，而且子行程的工作目錄是暫存 repo。
+- 新的 `eval_closeness.py` 放在舊工作樹裡可以執行，並匯入舊的程式。
+
+注意：verify-giga 會清掉所有繼承來的 `AGENT_*` 變數，所以第 3 種對比只能用 eval_closeness 做。
+
+### 配額估計
+
+- verify-giga（實測基準）：上一次用 Haiku 跑 7 題各 1 次，共 75.7 萬 prompt token、1.9 萬 completion token，約 2 分鐘。
+  - 上面第 1 步是 2 個版本 × 3 次，約 6 倍：**約 450 萬 prompt token、11 萬 completion token**。
+  - 建議先用 `--trials 1` 跑一輪（約 150 萬 prompt token），確定兩邊都正常再跑 3 次。
+- eval_closeness（推估，本機沒有歷史報告）：10 題，每題估 5 到 15 萬 prompt token。每個版本約 50 到 150 萬，兩個版本約 100 到 300 萬。
+- 用本機引擎只花 GPU 時間；Qwen 這類本機模型通常比 Haiku 慢數倍。
+  用付費 API 時，以上 token 數乘以該模型的單價（未查價，請以供應商公告為準）。
+- Prompt token 的大頭是每輪重送的上下文。新版本會記錄 `cached_tokens`，可以看出伺服器重用了多少前綴。
