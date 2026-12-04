@@ -25,7 +25,7 @@ from rich.text import Text
 from ..context.config import user_config_dir
 from ..runtime import events as ev
 from ..tools.files import ignored_dirs
-from .ask_form import parse_reply, print_question, skipped_answer
+from .ask_form import QuestionForm, parse_reply, print_question, skipped_answer
 
 FALLBACK_NOTICE = "互動選單未啟用（未安裝 prompt_toolkit）"
 
@@ -164,8 +164,12 @@ class InputRouter:
         force_fallback: bool = False,
         stdin: Any = None,
         workdir: Path | None = None,
+        pt_input: Any = None,
+        pt_output: Any = None,
     ) -> None:
         self.console = console
+        self._pt_input = pt_input     # 測試用：prompt_toolkit 選單的輸入（管線）與輸出；None 就用真的終端機
+        self._pt_output = pt_output
         self.workdir = Path(workdir) if workdir is not None else Path.cwd()
         self.on_cycle_mode: Callable[[], str] | None = None   # Shift+Tab：切換權限模式，回傳要顯示的文字（在事件迴圈執行緒呼叫）
         self._toolbar_text = ""
@@ -545,9 +549,60 @@ class InputRouter:
             if self.console is not None:
                 self.console.print(Text(f"  請輸入有效選項（1-{len(choices)} 或 {keys_hint}）", style="yellow"))
 
+    def _tty_form_sync(self, form: QuestionForm) -> list[ev.QuestionAnswer]:
+        """AskUser 的選單（在 executor 執行緒跑）：每個按鍵交給 QuestionForm.handle，畫面是 form.render()。
+        Ctrl-D、Esc 只略過一題，Ctrl-C 全部略過；這裡不設定 self.eof，也不丟 EOFError。"""
+        from prompt_toolkit.application import Application
+        from prompt_toolkit.keys import Keys
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.layout import Layout
+        from prompt_toolkit.layout.containers import Window
+        from prompt_toolkit.layout.controls import FormattedTextControl
+
+        kb = KeyBindings()
+
+        def dispatch(event, key: str) -> None:
+            form.handle(key)
+            if form.done:
+                event.app.exit()
+
+        for name in ("up", "down", "left", "right", "tab", "s-tab", "enter", "escape", "c-d", "c-c", "backspace"):
+            kb.add(name)(lambda event, name=name: dispatch(event, name))
+
+        @kb.add(Keys.BracketedPaste)
+        def _paste(event):
+            form.handle_text(event.data)
+
+        @kb.add("<any>")
+        def _any(event):
+            data = event.data
+            if len(data) == 1:
+                dispatch(event, data)
+            elif data and data.isprintable():     # 輸入法一次送來的一段字
+                form.handle_text(data)
+
+        app = Application(
+            layout=Layout(Window(FormattedTextControl(form.render, show_cursor=False), wrap_lines=True)),
+            key_bindings=kb, full_screen=False, erase_when_done=True,
+            input=self._pt_input, output=self._pt_output,
+        )
+        try:
+            app.run()
+        except KeyboardInterrupt:
+            form.handle("c-c")
+        return form.answers()
+
     async def ask_questions(self, questions: list[ev.Question], *, who: str = "giga") -> list[ev.QuestionAnswer]:
         """AskUser：向使用者問一組題目，每題回傳一個回答。使用者略過（留空、Esc、Ctrl-D）或輸入已經結束的題目標成略過；
         這裡的 Ctrl-D 只表示略過這一題，不會讓整個輸入層結束，也不丟 EOFError。"""
+        if self.eof:
+            return [skipped_answer(q) for q in questions]
+        if self.screen is None and self.is_interactive_tty and self._started:
+            form = QuestionForm(questions, who=who)
+            try:
+                return await self._run_tty(lambda: self._tty_form_sync(form))
+            except Exception:  # noqa: BLE001
+                pass  # 終端機不支援控制碼時退回一行一行問
         answers: list[ev.QuestionAnswer] = []
         for index, q in enumerate(questions, 1):
             if self.eof:

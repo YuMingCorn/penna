@@ -1,10 +1,12 @@
-"""AskUser 在終端機的問答：文字路徑（非 TTY、輸入被導向，或沒有 prompt_toolkit）。
+"""AskUser 在終端機的問答。
 
-每題印出問題與編號選項（說明淡色接在標籤下面），再讀一行回答：
-- 單選：打編號或選項文字就是選了它；其他任何字都是自己的回答。
-- 多選：用逗號（, ， 、）分隔編號或選項文字，例如 `1,3`；其他任何字都是自己的回答。
-- 留空或輸入結束 = 略過這一題。
-TTY 的選單（分頁標籤、方向鍵）在這個模組的 QuestionForm。
+- 文字路徑（非 TTY、輸入被導向，或沒有 prompt_toolkit）：每題印出問題與編號選項（說明淡色接在標籤下面），再讀一行回答。
+  單選：打編號或選項文字就是選了它，其他任何字都是自己的回答；多選：用逗號（, ， 、）分隔編號或選項文字，例如 `1,3`；
+  留空或輸入結束 = 略過這一題。
+- QuestionForm：TTY 的選單（也給全螢幕模式用）。版面照 Claude Code：最上面一排題目標籤（答完打勾）、最後一步是「送出」，
+  選項有編號、說明淡色接在標籤下面，多選用核取方塊，最後一列可以自己輸入，最下面一行是按鍵提示。
+  只有一題單選時沒有標籤和送出步驟，選了就結束。它是純狀態機：handle() 收按鍵名稱，render() 回傳要畫的樣式片段，
+  所以不用真的終端機就能測。Esc 與 Ctrl-D 只表示略過這一題，Ctrl-C 是全部略過；沒有任何按鍵能讓輸入層結束。
 """
 
 from __future__ import annotations
@@ -15,8 +17,15 @@ from rich.console import Console
 from rich.text import Text
 
 from ..runtime import events as ev
+from .render import ACCENT
 
+Fragments = list[tuple[str, str]]
+
+DIM = "fg:#888888"
+HIGHLIGHT = f"bold fg:{ACCENT}"
+TAB_ON = "reverse bold"
 _SEPARATORS = re.compile(r"[,，、;；]")
+_BLANKS = re.compile(r"\s+")
 
 
 def skipped_answer(q: ev.Question) -> ev.QuestionAnswer:
@@ -68,3 +77,240 @@ def print_question(console: Console | None, who: str, index: int, total: int, q:
     else:
         hint = "輸入編號選擇，或直接打字回答；留空略過"
     console.print(Text(f"  {hint}", style="dim"), soft_wrap=True)
+
+
+class QuestionForm:
+    """一組 AskUser 題目的選單狀態。分頁 0..n-1 是各題，n 是最後的「送出」步驟（只有一題單選時沒有）。
+    每題的列：選項 0..k-1、第 k 列是自己輸入、多選的最後一列是「下一步」。"""
+
+    def __init__(self, questions: list[ev.Question], who: str = "giga") -> None:
+        self.questions = list(questions)
+        self.who = who
+        n = len(self.questions)
+        self.steps = n > 1 or self.questions[0].multi_select
+        self.tab = 0
+        self.cursor = [0] * n                           # 每題目前停在哪一列
+        self.picked: list[set[int]] = [set() for _ in range(n)]
+        self.texts = [""] * n
+        self.skipped = [False] * n
+        self.review_cursor = 0                          # 送出步驟：0 送出、1 取消
+        self.done = False
+        self.cancelled = False
+
+    # ---- 回答 ----
+
+    def _has(self, i: int) -> bool:
+        return bool(self.picked[i]) or bool(self.texts[i].strip())
+
+    def picked_labels(self, i: int) -> list[str]:
+        return [self.questions[i].options[j].label for j in sorted(self.picked[i])]
+
+    def answers(self) -> list[ev.QuestionAnswer]:
+        out: list[ev.QuestionAnswer] = []
+        for i, q in enumerate(self.questions):
+            if self.cancelled or self.skipped[i] or not self._has(i):
+                out.append(skipped_answer(q))
+            else:
+                out.append(ev.QuestionAnswer(header=q.header, question=q.question, selected=self.picked_labels(i),
+                                             text=self.texts[i].strip() or None))
+        return out
+
+    # ---- 按鍵 ----
+
+    def handle(self, key: str) -> None:
+        """key 是 prompt_toolkit 的按鍵名稱（up、down、left、right、tab、s-tab、enter、escape、c-d、c-c、backspace），
+        或一個可以印出的字元（空白也是）；其他的按鍵不處理。"""
+        if self.done:
+            return
+        if key == "c-c":
+            self._finish(cancel=True)
+        elif self.tab >= len(self.questions):
+            self._review_key(key)
+        else:
+            self._question_key(self.tab, key)
+
+    def handle_text(self, text: str) -> None:
+        """貼上的文字：一律進「自己輸入」那一列（換行與連續空白壓成一個空白），不當成數字鍵。"""
+        i = self.tab
+        if self.done or i >= len(self.questions):
+            return
+        clean = "".join(ch for ch in _BLANKS.sub(" ", text) if ch.isprintable())
+        if clean:
+            self.cursor[i] = len(self.questions[i].options)
+            self._type(i, clean)
+
+    def _question_key(self, i: int, key: str) -> None:
+        q = self.questions[i]
+        text_row = len(q.options)
+        rows = text_row + 1 + (1 if q.multi_select else 0)
+        row = self.cursor[i]
+        if key == "up":
+            self.cursor[i] = (row - 1) % rows
+        elif key == "down":
+            self.cursor[i] = (row + 1) % rows
+        elif key in ("left", "s-tab"):
+            if self.steps:
+                self._go(i - 1)
+        elif key in ("right", "tab"):
+            if self.steps:
+                self._go(i + 1)
+        elif key in ("escape", "c-d"):
+            self._skip(i)
+        elif key == "enter":
+            self._activate(i, row)
+        elif key == "backspace":
+            if row == text_row and self.texts[i]:
+                self.texts[i] = self.texts[i][:-1]
+        elif len(key) == 1 and key.isprintable():
+            self._char(i, key, row, text_row)
+
+    def _char(self, i: int, ch: str, row: int, text_row: int) -> None:
+        if row == text_row:
+            self._type(i, ch)
+        elif ch == " ":
+            self._activate(i, row)
+        elif ch.isdecimal():                          # 數字鍵：選那個選項；「自己輸入」那一列的號碼只是移過去
+            n = int(ch) - 1
+            if n < text_row:
+                self.cursor[i] = n
+                self._activate(i, n)
+            elif n == text_row:
+                self.cursor[i] = text_row
+        else:                                         # 直接打字就是自己輸入
+            self.cursor[i] = text_row
+            self._type(i, ch)
+
+    def _type(self, i: int, text: str) -> None:
+        self.texts[i] += text
+        self.skipped[i] = False
+        if not self.questions[i].multi_select:
+            self.picked[i].clear()                    # 單選：打字和選項二選一
+
+    def _activate(self, i: int, row: int) -> None:
+        q = self.questions[i]
+        text_row = len(q.options)
+        if row < text_row:
+            self.skipped[i] = False
+            if q.multi_select:
+                self.picked[i] ^= {row}
+            else:
+                self.picked[i] = {row}
+                self.texts[i] = ""
+                self._advance(i)
+        elif row == text_row:
+            if self.texts[i].strip():
+                if q.multi_select:
+                    self.cursor[i] = text_row + 1     # 打完字：移到「下一步」
+                else:
+                    self._advance(i)
+        else:
+            self._advance(i)
+
+    def _skip(self, i: int) -> None:
+        self.picked[i].clear()
+        self.texts[i] = ""
+        self.skipped[i] = True
+        self._advance(i)
+
+    def _advance(self, i: int) -> None:
+        if self.steps:
+            self._go(i + 1)
+        else:
+            self._finish()
+
+    def _go(self, tab: int) -> None:
+        self.tab = max(0, min(tab, len(self.questions)))
+
+    def _finish(self, cancel: bool = False) -> None:
+        self.cancelled = cancel
+        self.done = True
+
+    def _review_key(self, key: str) -> None:
+        if key in ("up", "down"):
+            self.review_cursor = 1 - self.review_cursor
+        elif key in ("left", "s-tab", "escape", "c-d"):
+            self._go(len(self.questions) - 1)         # 回到最後一題：答案都還在
+        elif key == "enter":
+            self._finish(cancel=bool(self.review_cursor))
+        elif key in ("1", "2"):
+            self._finish(cancel=key == "2")
+
+    # ---- 畫面 ----
+
+    def render(self) -> Fragments:
+        out: Fragments = []
+        if self.who != "giga":
+            out.append((DIM, f"{self.who} 想問你\n"))
+        if self.steps:
+            out += self._chips()
+        out += self._review() if self.tab >= len(self.questions) else self._question(self.tab)
+        return out
+
+    def _chips(self) -> Fragments:
+        n = len(self.questions)
+        out: Fragments = [(DIM, "←")]
+        for i, q in enumerate(self.questions):
+            mark = "⊘" if self.skipped[i] else "✔" if self._has(i) else "☐"
+            out.append((TAB_ON if self.tab == i else "", f" {mark} {q.header} "))
+        everything = all(self._has(i) or self.skipped[i] for i in range(n))
+        out.append((TAB_ON if self.tab == n else "", f" {'✔ ' if everything else ''}送出 "))
+        out.append((DIM, "→\n\n"))
+        return out
+
+    def _question(self, i: int) -> Fragments:
+        q = self.questions[i]
+        text_row = len(q.options)
+        out: Fragments = [("bold", q.question)]
+        if q.multi_select:
+            out.append((DIM, "（可多選）"))
+        out.append(("", "\n\n"))
+        box = "[{}] " if q.multi_select else ""
+        for j, option in enumerate(q.options):
+            on = self.cursor[i] == j
+            mark = box.format("✔" if j in self.picked[i] else " ")
+            out.append((HIGHLIGHT if on else "", f"{'❯ ' if on else '  '}{j + 1}. {mark}{option.label}\n"))
+            if option.description:
+                out.append((DIM, f"{' ' * (5 + len(mark))}{option.description}\n"))
+        on = self.cursor[i] == text_row
+        typed = self.texts[i]
+        out.append((HIGHLIGHT if on else "",
+                    f"{'❯ ' if on else '  '}{text_row + 1}. {box.format('✔' if typed.strip() else ' ')}"))
+        if on:
+            out += [("", typed + "█")] + ([] if typed else [(DIM, "自己輸入…")])
+        else:
+            out.append(("" if typed else DIM, typed or "自己輸入…"))
+        out.append(("", "\n"))
+        if q.multi_select:
+            on = self.cursor[i] == text_row + 1
+            out.append((DIM, "  " + "─" * 12 + "\n"))
+            out.append((HIGHLIGHT if on else "", f"{'❯ ' if on else '  '}下一步 →\n"))
+        out.append(("", "\n"))
+        out.append((DIM, self._hint(i)))
+        return out
+
+    def _hint(self, i: int) -> str:
+        q = self.questions[i]
+        on_text = self.cursor[i] == len(q.options)
+        parts = ["輸入文字 · Enter 確認 · ↑/↓ 移動"] if on_text else (
+            ["Space/Enter 勾選 · ↑/↓ 移動"] if q.multi_select else ["Enter 選擇 · ↑/↓ 移動 · 數字鍵直接選"])
+        if self.steps:
+            parts.append("←/→ 切換題目")
+        parts.append("Esc 略過這題")
+        return " · ".join(parts)
+
+    def _review(self) -> Fragments:
+        out: Fragments = [("bold", "確認你的回答\n\n")]
+        for a in self.answers():
+            out.append(("", f"● {a.header}：{a.question}\n"))
+            out.append((DIM if a.skipped else "", f"  → {'（略過）' if a.skipped else _answer_line(a)}\n"))
+        out.append(("", "\n確定要送出這些回答嗎？\n\n"))
+        for j, label in enumerate(("送出回答", "取消（全部略過）")):
+            on = self.review_cursor == j
+            out.append((HIGHLIGHT if on else "", f"{'❯ ' if on else '  '}{j + 1}. {label}\n"))
+        out.append(("", "\n"))
+        out.append((DIM, "Enter 確認 · ↑/↓ 移動 · ←/Esc 回到上一題 · Ctrl-C 全部略過"))
+        return out
+
+
+def _answer_line(a: ev.QuestionAnswer) -> str:
+    return "、".join([*a.selected, *([a.text] if a.text else [])])
