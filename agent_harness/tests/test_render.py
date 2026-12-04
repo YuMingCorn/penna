@@ -356,11 +356,13 @@ def test_agent_context_extra_and_hook_add_one_block_each(tmp_path):
     ctx.system_prompt_extra = "  worktree 備註  "
     ctx.hook_context = "hook 加的上下文"
     blocks = ctx.system_prompt_blocks()
-    assert blocks[:len(base)] == base
-    assert blocks[-2] == ("額外上下文（system_prompt_extra）", "worktree 備註")   # 會 strip
-    assert blocks[-1] == ("SessionStart hook 上下文", "hook 加的上下文")
+    # 兩個區塊接在專案上下文之後、延遲載入工具目錄與權限模式（最常變的）之前
+    cut = [n for n, _ in base].index("延遲載入工具目錄")
+    assert blocks[:cut] == base[:cut] and blocks[cut + 2:] == base[cut:]
+    assert blocks[cut] == ("額外上下文（system_prompt_extra）", "worktree 備註")   # 會 strip
+    assert blocks[cut + 1] == ("SessionStart hook 上下文", "hook 加的上下文")
     assert ctx.system_prompt() == "\n\n".join(t for _, t in blocks)
-    assert ctx.system_prompt().endswith("hook 加的上下文")
+    assert ctx.system_prompt().endswith("Permission mode: acceptEdits")
     # 只有空白等於沒給：不產生多餘區塊
     ctx.system_prompt_extra = ctx.hook_context = "   "
     assert ctx.system_prompt_blocks() == base

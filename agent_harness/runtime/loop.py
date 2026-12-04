@@ -51,7 +51,7 @@ from ..runtime.executor import (DEFAULT_QUEUE_MAXSIZE, EventQueue, Forwarded, Pe
 from ..runtime.hooks import PROMPT_HOOK_SYSTEM, HookManager, HookResults
 from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error
 from ..permission.engine import PermissionEngine
-from ..context.prompt import system_blocks
+from ..context.prompt import mode_blocks, system_blocks
 from ..context.session import Session
 from ..runtime.usage import UsageLedger
 from ..tools import ToolRegistry, default_tools
@@ -238,20 +238,24 @@ class AgentContext:
 
     def system_prompt_blocks(self) -> list[tuple[str, str]]:
         """系統提示拆成 (區塊名稱, 文字)，給 /context 逐區塊估 token。
-        `system_prompt()` 就是把它們用空行串起來，兩者輸出逐字相同。"""
+        `system_prompt()` 就是把它們用空行串起來，兩者輸出逐字相同。
+
+        順序照「多久變一次」由慢到快排，本機伺服器的 KV cache 靠前綴比對：
+        固定的指令與環境 → 專案說明檔、Skill、記憶索引 → 額外上下文與 hook 上下文
+        → 延遲載入工具目錄（ToolSearch 啟用工具時會縮短）→ 權限模式（/mode 會改）。"""
         blocks = system_blocks(self.workdir, self.permissions.mode, "", language=self.language,
-                               profile=self.profile)
+                               profile=self.profile, with_mode=False)
         if self.project:
             blocks += self.project.section_texts(tool_names=self.tools.names())
-        deferred = self.tools.deferred_catalog(self.permissions.hidden if self.permissions is not None else None)
-        if deferred:
-            names = ", ".join(tname for tname, _ in deferred)
-            blocks.append(("延遲載入工具目錄", f"<deferred-tools>Load via ToolSearch: {names}</deferred-tools>"))
         if self.system_prompt_extra.strip():
             blocks.append(("額外上下文（system_prompt_extra）", self.system_prompt_extra.strip()))
         if self.hook_context.strip():
             blocks.append(("SessionStart hook 上下文", self.hook_context.strip()))
-        return blocks
+        deferred = self.tools.deferred_catalog(self.permissions.hidden if self.permissions is not None else None)
+        if deferred:
+            names = ", ".join(tname for tname, _ in deferred)
+            blocks.append(("延遲載入工具目錄", f"<deferred-tools>Load via ToolSearch: {names}</deferred-tools>"))
+        return blocks + mode_blocks(self.permissions.mode)
 
     def system_prompt(self) -> str:
         return "\n\n".join(text for _, text in self.system_prompt_blocks())

@@ -108,10 +108,26 @@ def build_system_prompt(workdir: Path, mode: str, extra: str = "", shell: Shell 
                        system_blocks(workdir, mode, extra, shell=shell, language=language, profile=profile))
 
 
+def mode_blocks(mode: str) -> list[tuple[str, str]]:
+    """權限模式的區塊（模式名稱，plan／auto 另加提示）。/mode 會改它們，所以一律放在系統訊息的最尾端：
+    本機伺服器的 KV cache 靠前綴比對，這段以前的位元組不變，切換模式只需要重算尾巴。"""
+    blocks = [("權限模式", f"Permission mode: {mode}")]
+    if mode == "plan":
+        blocks.append(("plan 模式提示", "You are in PLAN MODE: only read-only tools work. Investigate, then present a plan "
+                                        "and wait for the user to switch modes before changing anything."))
+    if mode == "auto":
+        blocks.append(("auto 模式提示", "Permission mode is AUTO: calls that would normally prompt are judged by a permission "
+                                        "classifier, which may allow, deny, or still ask. Write your plan in your reply as usual, so "
+                                        "the classifier can tell what the user asked for; never assume a call is pre-approved."))
+    return blocks
+
+
 def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None,
-                  language: str | None = None, profile: str = "coding") -> list[tuple[str, str]]:
+                  language: str | None = None, profile: str = "coding",
+                  with_mode: bool = True) -> list[tuple[str, str]]:
     """系統提示拆成 (區塊名稱, 文字)，給 /context 逐區塊估 token。
-    `build_system_prompt` 就是把它們用空行串起來，所以兩者的輸出逐字相同。"""
+    `build_system_prompt` 就是把它們用空行串起來，所以兩者的輸出逐字相同。
+    with_mode=False：不含權限模式區塊。AgentContext 還要在後面接專案上下文與工具目錄，模式區塊由它放到最後。"""
     shell = shell or current_shell()
     language = DEFAULT_LANGUAGE if language is None else language
     # office 使用者的電腦不一定有 python 在 PATH：給 giga 自己的直譯器（有標準函式庫的 decimal、csv）
@@ -120,12 +136,6 @@ def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None
            f"Platform: {platform.system().lower()}\nShell for the Bash tool: {shell.label}\n"
            f"Today: {time.strftime('%Y-%m-%d')}\n{office_python}</env>")
     guide = shell_guidance(shell)
-    plan = ("\n\nYou are in PLAN MODE: only read-only tools work. Investigate, then present a plan "
-            "and wait for the user to switch modes before changing anything." if mode == "plan" else "")
-    auto = ("\n\nPermission mode is AUTO: calls that would normally prompt are judged by a permission "
-            "classifier, which may allow, deny, or still ask. Write your plan in your reply as usual, so "
-            "the classifier can tell what the user asked for; never assume a call is pre-approved."
-            if mode == "auto" else "")
 
     # KV-cache 友善排序：靜態前綴（BASE / <env> / shell-notes / language / extra）放前面，
     # 動態區塊（Permission mode / plan / auto 提示）放尾端，避免 /mode 切換讓整個本機 KV cache 失效。
@@ -138,9 +148,6 @@ def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None
         blocks.append((f"<language> 思考語言：{language}", lang))
     if extra.strip():
         blocks.append(("專案上下文（說明檔 / Skill / 記憶）", extra.strip()))
-    blocks.append(("權限模式", f"Permission mode: {mode}"))
-    if plan:
-        blocks.append(("plan 模式提示", plan.strip("\n")))
-    if auto:
-        blocks.append(("auto 模式提示", auto.strip("\n")))
+    if with_mode:
+        blocks += mode_blocks(mode)
     return blocks
