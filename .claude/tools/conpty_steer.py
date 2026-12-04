@@ -80,10 +80,14 @@ class Term:
         for ch in text:
             self.send(ch, gap)
 
-    def snap(self, label: str) -> None:
-        shown = [ln for ln in self.lines() if ln.strip()]
-        print(f"--- 畫面（{label}，t={time.time() - self.t0:.1f}s）---")
-        print("\n".join(shown[-14:]))
+    def snap(self, label: str, full: bool = False) -> None:
+        """full=True：印整個畫面（含空白列，列號在左），才看得出輸入框與工具列之間有沒有空白帶。"""
+        size = f"，完整 {ROWS} 列" if full else ""
+        print(f"--- 畫面（{label}，t={time.time() - self.t0:.1f}s{size}）---")
+        if full:
+            print("\n".join(f"{i:2d}|{ln}" for i, ln in enumerate(self.lines())))
+        else:
+            print("\n".join([ln for ln in self.lines() if ln.strip()][-14:]))
         print("---")
 
 
@@ -150,7 +154,13 @@ def scenario_a(t: Term, stub: ScriptedStub, check: Check, work: Path) -> None:
     t.snap("工具執行中，還沒打字")
     t.type("改用 tab 縮排")
     t.snap("工具執行中，輸入框有字（還沒按 Enter）")
+    t.snap("同一刻的完整畫面（含空白列）", full=True)
     check("輸入框在畫面上而且看得到打的字", "改用 tab 縮排" in t.text())
+    rows = t.lines()
+    arrow = max(i for i, ln in enumerate(rows) if ln.startswith("↳"))
+    hint = max(i for i, ln in enumerate(rows) if ln.startswith("請求執行中"))
+    check("請求執行中狀態列還看得到（在輸入框底下的工具列上）",
+          any("in /" in ln and "out" in ln and "ctx" in ln for ln in rows[arrow + 1:hint]))
     t.send("\r", 0.8)
     t.snap("按下 Enter 之後")
     check("畫面有「已排入」的確認行", "已排入" in t.text() and "改用 tab 縮排" in t.text())
@@ -196,6 +206,11 @@ def scenario_b(t: Term, stub: ScriptedStub, check: Check, work: Path) -> None:
     check("n 才是回答：拒絕、檔案沒建立", not target.exists())
     draft = typed + "y"
     check("選單收起後輸入框（↳）回來，草稿（含選單出現後打的字與被吞掉的 y）都還在", f"↳ {draft}" in t.text())
+    t.snap("輸入框回來時的完整畫面（畫面已滿，看輸入框與工具列之間有沒有空白帶）", full=True)
+    rows = t.lines()
+    arrow = max(i for i, ln in enumerate(rows) if ln.startswith("↳"))
+    hint = max(i for i, ln in enumerate(rows) if ln.startswith("請求執行中"))
+    check("輸入框與工具列之間沒有空白帶（只隔狀態列那一行）", hint - arrow <= 2)
     t.send("\r", 1.0)
     t.snap("按 Enter 送出草稿")
     check("草稿被排入（請求還在跑，所以是中途指示）", "已排入" in t.text())
