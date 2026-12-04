@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Callable, Literal, Protocol
 
+from ..context.project import memory_root
 from ..tools.base import Tool, is_secret_env_name
 from ..tools.web import url_host
 from .bash_policy import (
@@ -426,14 +427,16 @@ class PermissionEngine:
         """改了會改變 giga 自己的行為或之後會執行的檔案：.agent/（設定、記住的 Bash 規則、信任、MCP、skills、
         記憶、對話紀錄、團隊信箱與任務都會被 giga 讀回來）、任何 .git（hooks、gitlink）、.env、專案說明檔。
         .agent/ 底下只有 worktrees/（worktree 任務在裡面改檔）與 plans/ 是一般檔案；新的子資料夾預設受保護。
-        工作資料夾外只看家目錄的 ~/.agent/（使用者層級的設定、記憶、skills、AGENTS.md）；其他地方本來就會詢問。"""
+        工作資料夾外看兩處：git repo 根（從子資料夾啟動時，專案記憶與 .agent/ 設定在那裡，見 context/project.py
+        memory_root）與家目錄的 ~/.agent/（使用者層級的設定、記憶、skills、AGENTS.md）；其他地方本來就會詢問。"""
         path = tool.target_path(args, self.workdir)
         if path is None:
             return False
-        try:
-            return _protected_parts([_norm_part(p) for p in path.relative_to(self.workdir.resolve()).parts])
-        except ValueError:
-            pass
+        for base in dict.fromkeys((self.workdir.resolve(), memory_root(self.workdir).resolve())):
+            try:
+                return _protected_parts([_norm_part(p) for p in path.relative_to(base).parts])
+            except ValueError:
+                continue
         try:
             parts = path.relative_to(Path.home().resolve()).parts
         except ValueError:

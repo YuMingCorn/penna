@@ -256,3 +256,27 @@ def test_permission_asks_for_direct_file_access_to_root_memory_from_a_subfolder(
     engine = PermissionEngine(sub, mode="default")
     assert engine.check(memory, {"command": "read", "name": "x"}).verdict == "allow"
     assert engine.check(memory, {"command": "write", "name": "x", "description": "d", "content": "c"}).verdict == "ask"
+
+
+
+class _AllowingClassifier:
+    async def classify(self, tool, args, context):
+        return "allow", "looks fine"
+
+
+def test_repo_root_giga_files_stay_protected_from_a_subfolder(tmp_path):
+    """記憶改放 repo 根之後，從子資料夾啟動時根目錄的 .agent/ 落在工作資料夾外。它仍是 giga 會讀回來的設定與記憶，
+    所以和在工作資料夾裡時一樣受保護（P5）：auto 模式不交給分類器、每次都問。根目錄的一般檔案照舊交給分類器。"""
+    root = _repo(tmp_path)
+    sub = root / "service"
+    sub.mkdir()
+    write = default_tools().get("Write")
+    engine = PermissionEngine(sub, mode="auto")
+    engine.classifier = _AllowingClassifier()
+
+    def decide(rel: str):
+        return asyncio.run(engine.check_async(write, {"file_path": str(root / rel), "content": "x"}))
+
+    for rel in (".agent/memory/x.md", ".agent/memory/MEMORY.md", ".agent/settings.json", ".git/hooks/pre-commit"):
+        assert decide(rel).verdict == "ask", rel
+    assert decide("README.txt").verdict == "allow"
