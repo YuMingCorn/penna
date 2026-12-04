@@ -518,6 +518,73 @@ async def test_a_background_subagent_has_no_ask_tool_and_a_call_gets_the_fallbac
     await ctx.background_tasks.shutdown()
 
 
+def system_prompt(model: FakeModel, request: int = 0) -> str:
+    return str(model.requests[request][0]["content"])
+
+
+@pytest.mark.asyncio
+async def test_a_foreground_subagent_that_can_ask_is_told_to_ask_only_what_the_user_alone_decides(tmp_path):
+    async def reply(q):
+        return None
+
+    lead = FakeModel(call("Agent", {"description": "選色", "prompt": "選一個顏色"}, "a1"), text("好"))
+    sub = FakeModel(text("選好了"))
+    ctx, session = make(tmp_path, RoutedModel(lead, sub), ask_user=reply, subagents=True)
+
+    await run(ctx, session)
+
+    prompt = system_prompt(sub)
+    assert "AskUser" in sent_tools(sub, 0)
+    assert "AskUser" in prompt and "only the user" in prompt and "cannot ask the user" not in prompt
+    assert "subagent launched by another agent" in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background, asker", [(True, True), (False, False)], ids=["background", "no-user-print-mode"])
+async def test_a_subagent_that_cannot_ask_is_told_to_report_the_blocker_and_the_options(tmp_path, background, asker):
+    """背景子 agent，或整個 agent 沒有回答者（-p）時的前景子 agent：沒有 AskUser，提示要它停下來、
+    在最後的回報裡寫出卡住的決定與選項，而不是猜一個繼續做。"""
+    async def reply(q):
+        return None
+
+    lead = FakeModel(call("Agent", {"description": "查", "prompt": "查", "background": background}, "a1"), text("好"))
+    sub = FakeModel(text("報告"))
+    ctx, session = make(tmp_path, RoutedModel(lead, sub), ask_user=reply if asker else None, subagents=True)
+
+    await run(ctx, session)
+    if background:
+        await ctx.background_tasks.wait("task_1", timeout=TIMEOUT_S)
+        await ctx.background_tasks.shutdown()
+
+    prompt = system_prompt(sub)
+    assert "AskUser" not in sent_tools(sub, 0)
+    assert "cannot ask the user" in prompt
+    assert "blocker" in prompt and "options" in prompt and "final" in prompt
+    assert "subagent launched by another agent" in prompt
+
+
+@pytest.mark.asyncio
+async def test_a_teammate_has_no_ask_tool_and_is_told_to_send_blockers_and_options_to_lead(tmp_path):
+    """團隊成員自己跑、輸出不帶來源標示，沒有人會看到它的問題：不給 AskUser，卡住時改寄信給 lead。"""
+    from .test_team import RoutedModel as TeamModel, make as make_team, until as team_until
+
+    async def reply(q):
+        raise AssertionError("成員不該問到使用者")
+
+    mate = FakeModel(text("待命"))
+    ctx, _, team = make_team(tmp_path, TeamModel(FakeModel(), w=mate))
+    ctx.ask_user = reply
+    m = team.spawn("w", "worker", "待命")
+    await team_until(lambda: m.state == "idle")
+
+    assert m.ctx.ask_user is None
+    assert "AskUser" not in sent_tools(mate, 0) and "SendMessage" in sent_tools(mate, 0)
+    prompt = system_prompt(mate)
+    assert "cannot ask the user" in prompt and "blocker" in prompt and "options" in prompt
+    assert 'SendMessage(to="lead"' in prompt
+    await team.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_the_agent_hook_judge_cannot_ask_the_user(tmp_path):
     asked: list = []

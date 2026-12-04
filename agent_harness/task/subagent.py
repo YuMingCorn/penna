@@ -5,10 +5,12 @@
   父 agent 已在 max_depth 時直接拒絕派生。團隊工具一律不給。
 - permission_mode（可選）替這次派生指定權限模式；比父 agent 寬鬆的模式會被收斂成父 agent 的模式。
 - background=true 時交給背景任務執行器（pending → running → completed | failed | killed），立即回傳任務 id；
-  結果在父 agent 下一輪開頭注入。背景子 agent 不能向使用者詢問權限（需要確認的呼叫一律拒絕）。
+  結果在父 agent 下一輪開頭注入。背景子 agent 不能向使用者詢問權限（需要確認的呼叫一律拒絕），也沒有 AskUser；
+  提示要它卡在使用者才能決定的事時停下來，把卡住的地方和選項寫進最後的回報。
   子 agent 結束時，它自己派出、還沒交付的背景任務轉給父 agent（回報裡會註明任務 id）。
 - 派生前跑 SubagentStart hooks：阻擋時不派生；additional_context 附在子 agent 的任務後面。
 - 權限詢問走父 agent 的同一個 can_use_tool 回呼；PermissionRequest 事件帶子 agent 的名字。
+  前景子 agent 的 AskUser 也走父 agent 的同一個 ask_user 回呼（同一把提示鎖），UserQuestion 事件帶子 agent 的名字。
 - 前景子 agent 的事件即時轉送到父 agent 的事件流（agent 欄位是子 agent 的名字），佇列滿時等消費端（背壓）。
 - 對話存在 .agent/sessions/<父對話 id>.<子 agent 名字>.jsonl。
 - 子 agent 不再呼叫工具時跑 SubagentStop hooks（取代 Stop），語意與 Stop 相同。
@@ -34,8 +36,21 @@ TRUE_STRINGS = {"1", "true", "yes", "on"}
 
 SUBAGENT_PROMPT = """You are a subagent launched by another agent to handle one focused task.
 - You have your own fresh context: the parent agent's conversation is NOT visible to you; everything you need is in the task below.
-- Work autonomously with the tools you have. You cannot ask the user questions.
+- Work autonomously with the tools you have. {ask_note}
 - When finished, reply with a concise final report: what you did, what you found, file paths and key results. That report is the only thing the parent agent will see."""
+
+# 前景子 agent 有 AskUser（問題走父 agent 的同一個回答者與同一把提示鎖，畫面上標出子 agent 的名字）；
+# 背景子 agent、或整個 agent 沒有回答者（-p）時沒有，提示要它改成在最後的回報裡寫出卡住的決定
+ASK_NOTE = ("You can ask the user with AskUser, but only for a decision only the user can make (a missing requirement "
+            "or a choice between real alternatives); your name is shown with the question. Never use it to confirm "
+            "your plan or to ask permission. Decide everything else yourself.")
+NO_ASK_NOTE = ("You cannot ask the user questions: AskUser is not available to you. If you are blocked on a decision "
+               "only the user can make, stop and report the blocker and the options in your final result instead of "
+               "guessing; the parent agent will ask the user.")
+
+
+def subagent_prompt(can_ask: bool) -> str:
+    return SUBAGENT_PROMPT.format(ask_note=ASK_NOTE if can_ask else NO_ASK_NOTE)
 
 Forward = Callable[[Any], Awaitable[None]]
 
@@ -135,6 +150,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
         else:
             child_model = parent.model
         parent.ensure_background_tasks()
+        can_ask = not background and parent.ask_user is not None   # 子 agent 會複製父 agent 的回答者；背景的在下面拿掉
         perms = parent.permissions if mode == parent.permissions.mode else replace(parent.permissions, mode=mode)
         child = parent.spawn_child(
             name,
@@ -142,7 +158,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
             exclude_tools=child_excluded_tools(parent),
             permissions=perms,
             max_turns=min(parent.max_turns, max_turns),
-            system_prompt_extra=SUBAGENT_PROMPT,
+            system_prompt_extra=subagent_prompt(can_ask),
             stop_event="SubagentStop",
         )
         parent_session: Session | None = tctx.session
@@ -164,7 +180,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
 
         runner = parent.background_tasks
         if background:
-            child.ask_user = None   # 背景子 agent 的事件沒有人看，和權限詢問一樣不能向使用者提問
+            child.ask_user = None   # 背景子 agent 的事件沒有人看，和權限詢問一樣不能向使用者提問；AskUser 也不送給它
 
             async def job() -> str:
                 try:

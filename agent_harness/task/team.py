@@ -12,6 +12,7 @@
       lead 回 plan_approval_response approve=true 時成員切回一般權限模式並開始實作，false 時附理由要求修改。
 - 成員閒置（沒有信、沒有工作）時會自動認領任務清單中可做的任務。
 - 成員的事件放進 Team.events，CLI 在背景把它們畫出來；權限詢問走同一個 can_use_tool，標明發出者。
+- 成員沒有 AskUser（ask_user 設為 None，工具也不送給它）：提示要它卡在使用者才能決定的事時，把卡住的地方和選項寄給 lead。
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ TEAMMATE_EXCLUDED = {"SpawnTeammate", "MergeTaskWorktree"}
 TEAMMATE_PROMPT = """You are "{name}", a member of an agent team led by "lead". Your role: {role}
 - You keep running across several tasks. Messages from other agents arrive automatically in <mail> blocks at the start of a turn.
 - Use SendMessage to talk to "lead" or other teammates. Report results to lead when you finish something.
+- You cannot ask the user questions: AskUser is not available to you, only lead talks to the user. If you are blocked on a decision only the user can make, stop that task and send the blocker and the options to lead with SendMessage(to="lead", content=...); lead can ask the user.
 - Use the shared task list (TaskList / TaskUpdate). Mark a task in_progress when you start it and completed when done.
 - If you receive a shutdown_request, reply with SendMessage(kind="shutdown_response", request_id=..., approve=true) unless you are in the middle of something that must not be interrupted (then approve=false with a reason).
 {plan_note}"""
@@ -199,6 +201,7 @@ class Team:
             team=self,
             inbox=self.inbox_for(name),
         )
+        ctx.ask_user = None   # 成員自己跑、事件沒有人即時看：不給 AskUser；卡住的決定改寄信給 lead，由 lead 去問
         sess = Session(self.lead_session.path.with_name(f"{self.lead_session.id}.{name}.jsonl"),
                        persist=self.lead_session.persist)
         mate = Teammate(name, role, ctx, sess, awaiting_plan=require_plan_approval)
