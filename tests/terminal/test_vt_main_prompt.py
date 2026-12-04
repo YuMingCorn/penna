@@ -4,8 +4,7 @@
 為什麼不是裸的 PromptSession：penna 的主提示在預設之上加了自己的綁定（Esc+Enter、Ctrl+J、Shift+Tab）、
 補全器與歷史，要量的是使用者實際會遇到的那一個。工廠要一個 InputRouter 實例，建構它不需要終端機。
 
-目前已經正確的行為（詞跳轉、bracketed paste）寫成會通過的測試，當回歸測試；
-目前就是錯的行為標成 xfail(strict=True, raises=AssertionError)，修好時變 XPASS，提醒你把標記拿掉。
+詞跳轉與 bracketed paste 本來就正確，是回歸測試；Ctrl+Z、未知序列、Ctrl+W 是 Phase 2 修好的行為（cli/keymap.py）。
 """
 
 from __future__ import annotations
@@ -45,9 +44,8 @@ async def test_bracketed_paste_of_two_lines_stays_two_lines_and_is_not_submitted
         assert not prompt.submitted
 
 
-# ---- 目前是錯的：已知失敗 ----
+# ---- 共用按鍵表（cli/keymap.py）帶來的行為 ----
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Phase 2: Ctrl+Z is not bound to undo")
 @pytest.mark.asyncio
 async def test_ctrl_z_undoes_the_last_edit(tmp_path):
     async with main_prompt(tmp_path) as prompt:
@@ -58,19 +56,15 @@ async def test_ctrl_z_undoes_the_last_edit(tmp_path):
         assert prompt.text != "hello world" and "hello world".startswith(prompt.text), repr(prompt.text)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="Phase 2: unknown CSI sequences are inserted as text")
 @pytest.mark.asyncio
 async def test_unknown_sequence_inserts_nothing(tmp_path):
     async with main_prompt(tmp_path) as prompt:
         await prompt.type("abc")
         await prompt.send(UNKNOWN_CSI + "Z")
         require(await prompt.wait(lambda: "Z" in prompt.text), f"哨兵 Z 沒有出現：{prompt.text!r}")
-        assert prompt.text == "abcZ", repr(prompt.text)       # 目前量到 'abc[99;5~Z'
+        assert prompt.text == "abcZ", repr(prompt.text)       # 沒有擋掉未知序列時量到 'abc[99;5~Z'
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="Phase 2: Ctrl+W uses whitespace-only word boundaries, unlike Ctrl+Left")
 @pytest.mark.asyncio
 async def test_ctrl_w_stops_at_the_same_boundary_as_ctrl_left(tmp_path):
     async with main_prompt(tmp_path) as prompt:
@@ -82,5 +76,5 @@ async def test_ctrl_w_stops_at_the_same_boundary_as_ctrl_left(tmp_path):
         await prompt.type(TEXT)
         await prompt.send(CTRL_W)
         require(await prompt.wait(lambda: prompt.text != TEXT), "Ctrl+W 沒有刪任何東西")
-        # Ctrl+W 往前刪一個詞，剩下的應該正好是 Ctrl+Left 停點之前的文字；目前整個 中文abc 被刪掉
+        # Ctrl+W 往前刪一個詞，剩下的應該正好是 Ctrl+Left 停點之前的文字（以前只用空白分詞，會整個 中文abc 一起刪掉）
         assert prompt.text == boundary, repr(prompt.text)

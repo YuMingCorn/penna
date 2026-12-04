@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 
 from rich.text import Text
 
+from .keymap import add_prompt_bindings, install_vt_parser_guard
 from .render import can_print, safe
 
 if TYPE_CHECKING:
@@ -504,6 +505,7 @@ class SteerInput:
 
         from .input_layer import make_completer
 
+        install_vt_parser_guard()
         r = self.router
         history = getattr(r._tty_session, "history", None) or InMemoryHistory()
         session = PromptSession(
@@ -528,21 +530,17 @@ class SteerInput:
         kb = KeyBindings()
         blank = Condition(lambda: not get_app().current_buffer.text.strip())
 
-        @kb.add("escape", "enter")
-        @kb.add("c-j")
-        def _newline(event):
-            event.current_buffer.insert_text("\n")
-
-        @kb.add("enter", filter=blank)
-        def _empty_enter(event):
-            """空行按 Enter：什麼都不送，輸入框也不必收起再開。"""
-
-        @kb.add("s-tab")
         def _cycle_mode(event):
             hook = self.router.on_cycle_mode
             if hook is not None:
                 self.hint = str(hook() or "")
                 event.app.invalidate()
+
+        add_prompt_bindings(kb, on_cycle_mode=_cycle_mode)      # 換行、復原、刪詞、Shift+Tab：和主提示同一份（cli/keymap.py）
+
+        @kb.add("enter", filter=blank)
+        def _empty_enter(event):
+            """空行按 Enter：什麼都不送，輸入框也不必收起再開。"""
 
         @kb.add("c-c")
         def _interrupt(event):

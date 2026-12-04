@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.8
+
+- 新增 cli/keymap.py：丟掉未知的 CSI 序列（可掛 hook 記錄）、統一詞邊界、共用的換行／復原／刪詞綁定，主提示、插話框與 --tui 輸入框改用同一份
+
 ## 0.0.7
 
 - 第一個回應之後視窗更新時，STATE 的視窗複本跟著更新；/model ctx 建好還沒載入的衍生模型時不再誤導使用者去設訓練上限

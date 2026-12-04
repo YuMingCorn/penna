@@ -37,6 +37,7 @@ from rich.console import Console
 from rich.text import Text
 
 from .input_layer import Choice, make_completer
+from .keymap import add_prompt_bindings, install_vt_parser_guard, strip_continuation
 from .panel import add_panel_bindings, split_lines
 from .render import ACCENT
 
@@ -243,6 +244,7 @@ class FullScreen:
     def __init__(self, *, commands: list[tuple[str, str]] | None = None, workdir: Path | None = None,
                  history: Any = None, input: Any = None, output: Any = None, mouse: bool = True,
                  guard_s: float = CHOICE_GUARD_S, clock: Callable[[], float] = time.monotonic) -> None:
+        install_vt_parser_guard()
         if output is None:
             from prompt_toolkit.output import create_output
             output = create_output(stdout=sys.stdout)
@@ -397,10 +399,12 @@ class FullScreen:
         def _enter(event):
             self._submit()
 
-        @kb.add("escape", "enter", filter=editing)
-        @kb.add("c-j", filter=editing)
-        def _newline(event):
-            self.input_area.buffer.insert_text("\n")
+        def _cycle(event):
+            if self.on_cycle_mode is not None:
+                self.notice = self.on_cycle_mode()
+                self._status_cache = (-1e9, -1, [])
+
+        add_prompt_bindings(kb, on_cycle_mode=_cycle, filter=editing)   # 換行、復原、刪詞、Shift+Tab：和主提示同一份（cli/keymap.py）
 
         @kb.add("pageup")
         def _page_up(event):
@@ -409,12 +413,6 @@ class FullScreen:
         @kb.add("pagedown")
         def _page_down(event):
             self.scroll(-(self.transcript.height - 1))
-
-        @kb.add("s-tab")
-        def _cycle(event):
-            if self.on_cycle_mode is not None:
-                self.notice = self.on_cycle_mode()
-                self._status_cache = (-1e9, -1, [])
 
         @kb.add("c-c", filter=~is_searching)
         def _ctrl_c(event):
@@ -500,8 +498,9 @@ class FullScreen:
             if self._settled():
                 self._answer(text.strip() if self.question.choices else text, text.strip())
             return
-        if text.endswith("\\"):   # 行尾反斜線：換行繼續打（與一般互動模式相同）
-            buf.document = Document(text[:-1] + "\n")
+        continued = strip_continuation(text)   # 行尾反斜線：換行繼續打（與一般互動模式相同）
+        if continued is not None:
+            buf.document = Document(continued + "\n")
             return
         blank = not text.strip()
         buf.reset(append_to_history=not blank)

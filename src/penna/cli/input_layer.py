@@ -29,6 +29,7 @@ from ..context.config import user_config_dir
 from ..runtime import events as ev
 from ..tools.files import ignored_dirs
 from .ask_form import QuestionForm, parse_reply, print_question, skipped_answer
+from .keymap import add_prompt_bindings, install_vt_parser_guard, strip_continuation
 from .steering import InputGuard, SteerInput
 
 FALLBACK_NOTICE = "互動選單未啟用（未安裝 prompt_toolkit）"
@@ -270,25 +271,20 @@ class InputRouter:
         threading.Thread(target=self._reader, daemon=True).start()
 
     def _make_key_bindings(self) -> Any:
-        """Esc+Enter／Ctrl+J 插入換行不送出；Shift+Tab 呼叫 on_cycle_mode 並把結果顯示在底部工具列。"""
+        """共用的提示綁定（換行、復原、刪詞，見 cli/keymap.py）；Shift+Tab 呼叫 on_cycle_mode 並把結果顯示在底部工具列。"""
         try:
             from prompt_toolkit.key_binding import KeyBindings
         except ImportError:
             return None
         kb = KeyBindings()
 
-        @kb.add("escape", "enter")
-        @kb.add("c-j")
-        def _newline(event):
-            event.current_buffer.insert_text("\n")
-
-        @kb.add("s-tab")
         def _cycle_mode(event):
             text = self._cycle_mode_from_prompt_thread()
             if text is not None:
                 self._toolbar_text = text
                 event.app.invalidate()
 
+        add_prompt_bindings(kb, on_cycle_mode=_cycle_mode)
         return kb
 
     def _cycle_mode_from_prompt_thread(self, timeout: float = 2.0) -> str | None:
@@ -314,6 +310,7 @@ class InputRouter:
     def _build_prompt_session(self) -> Any:
         from prompt_toolkit import PromptSession
 
+        install_vt_parser_guard()
         return PromptSession(
             history=make_history(),
             completer=make_completer(list(self._commands), self.workdir),
@@ -382,8 +379,9 @@ class InputRouter:
             self._toolbar_text = ""   # Shift+Tab 的提示只顯示到這一行送出，之後 /mode 等改了也不會殘留舊值
             kwargs["default"] = ""
             kwargs["completer"] = None
-            if use_completer and part.endswith("\\"):
-                lines.append(part[:-1])
+            continued = strip_continuation(part) if use_completer else None
+            if continued is not None:
+                lines.append(continued)
                 current_prompt = "... "
                 continue
             lines.append(part)

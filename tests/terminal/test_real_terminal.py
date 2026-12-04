@@ -93,13 +93,12 @@ def test_bracketed_multiline_paste_does_not_submit(penna):
 
 # ---- (5) 未知序列不會插入任何東西 ----
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Phase 2: unknown CSI sequences are inserted as text")
 def test_unknown_sequence_inserts_nothing_in_the_main_prompt(penna):
     penna.send("abc")
     penna.wait_for("> abc")
     penna.send(UNKNOWN_CSI + "Z")
     penna.wait_until(lambda: "Z" in (prompt_text(penna) or ""), 10, "提示列出現哨兵 Z")
-    assert prompt_text(penna) == "abcZ"          # 目前量到 abc[99;5~Z
+    assert prompt_text(penna) == "abcZ"          # 沒有擋掉未知序列時量到 abc[99;5~Z
 
 
 # ---- (6) 歷史：↑ 叫出上一筆 ----
