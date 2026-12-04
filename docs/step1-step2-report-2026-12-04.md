@@ -159,9 +159,7 @@ Step 0 封板之後，commit `1f394b9` 又改了 `bash_policy.py`。原因是獨
     和輸入框兩個讀者搶鍵盤。現在閒置提示會真的關掉，打到一半的字交給輸入框。
     舊的子行程測試正是在這個「兩個讀者」的狀態下按 Ctrl-C，所以改寫成檢查新行為（`7203a99`），並確認它對舊程式會失敗。
   - ConPTY 實測（真的 Windows 虛擬終端機加 stub 模型，在合併後的分支上重跑）：28 項全部通過。
-    - 工具執行中打「改用 tab 縮排」按 Enter：stub 收到的下一個請求最後一則是 `<user-steering>
-改用 tab 縮排
-</user-steering>`。
+    - 工具執行中打「改用 tab 縮排」按 Enter：stub 收到的下一個請求最後一則是 `<user-steering>` 區塊，內容就是「改用 tab 縮排」。
     - 打字途中 Write 確認選單跳出：誤按的 y 與 Enter 沒有答到選單，檔案沒建立；按 n 才拒絕；草稿還在，之後送出成為中途指示。
     - Ctrl-D 在空行只顯示提示；Ctrl-C 中斷請求後回到主提示，草稿帶過去。
   - 未測：POSIX 終端機、舊版 conhost、沒有 prompt_toolkit 時的文字選單退路。
