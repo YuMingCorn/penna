@@ -17,6 +17,7 @@ from penna.cli.input_layer import InputRouter
 from penna.runtime import events as ev
 from penna.tools.ask_user import parse_questions
 
+from .terminal import keys as vt            # VT 序列（和 Settings 欄位、選單自由輸入的測試共用）
 from .test_ask_user import FORMAT, NOTE, YEAR
 from .test_screen import Harness, transcript_text, until
 
@@ -160,12 +161,64 @@ def test_typing_on_an_option_row_jumps_to_the_typing_row_and_digits_there_are_te
     assert brief(f.answers()) == [("年度", [], "前年的20", False)]
 
 
-def test_backspace_edits_the_typed_text_and_an_empty_text_is_not_an_answer():
-    f = press(form(NOTE), "a", "b", BACKSPACE, BACKSPACE, ENTER)
+def backspace(f: QuestionForm, count: int = 1) -> QuestionForm:
+    """Backspace 是題目欄位 Buffer 的內建綁定（QuestionForm.handle 不處理它）；沒有 Application 時直接呼叫同一個方法。"""
+    f.fields[f.tab].delete_before_cursor(count)
+    return f
+
+
+def test_deleting_the_typed_text_edits_the_field_and_an_empty_text_is_not_an_answer():
+    f = press(form(NOTE), "a", "b")
+    backspace(f, 2)
+    press(f, ENTER)
 
     assert not f.done                                                               # 打完又刪光：Enter 不算回答
-    press(f, "好", BACKSPACE, "了", ENTER)
-    assert brief(f.answers()) == [("備註", [], "了", False)]
+    press(f, "好", "x")
+    backspace(f)
+    press(f, "了", ENTER)
+    assert brief(f.answers()) == [("備註", [], "好了", False)]
+
+
+def test_backspace_is_not_a_form_key_any_more():
+    f = press(form(NOTE), "a", BACKSPACE)                                           # 欄位 Buffer 的綁定才處理刪字
+
+    assert f.texts == ["a"]
+
+
+def test_the_cursor_moves_inside_the_typed_text_and_typing_inserts_at_the_cursor():
+    f = press(form(NOTE, YEAR), "a", "b", "c", "left", "left", "X")
+
+    assert f.texts[0] == "aXbc" and f.tab == 0 and f.fields[0].cursor_position == 2   # 有字時 ←/→ 移動游標，不切換題目
+    press(f, "right", "right", "right", "right", "Y")                                  # 到最後再按 → 不動
+    assert f.texts[0] == "aXbcY" and f.tab == 0
+
+
+def test_left_and_right_switch_questions_while_the_typing_row_is_empty_and_tab_always_does():
+    f = press(form(NOTE, YEAR), "right")
+    assert f.tab == 1
+    press(f, "left", "a", "tab")                                                      # 有字的時候 Tab 照樣切換題目
+    assert f.tab == 1 and f.texts[0] == "a"
+    press(f, "s-tab")
+    assert f.tab == 0
+
+
+def test_the_cursor_is_drawn_inside_the_typed_text_and_the_hint_names_the_arrow_keys():
+    f = press(form(NOTE, YEAR), "a", "b", "c")
+    assert "abc█" in screen(f) and "←/→ 移動游標 · Tab 切換題目" in screen(f)
+    press(f, "left")
+    frags = f.render()
+    assert ("reverse", "c") in frags and "abc█" not in screen(f)
+    press(f, "left", "left")                                                          # 游標在最前面：反白第一個字
+    assert ("reverse", "a") in f.render()
+
+
+def test_undo_steps_follow_each_typed_chunk_and_a_skipped_question_forgets_its_text():
+    f = press(form(NOTE), "a", "b")
+    f.handle_text("cd")
+    f.fields[0].undo()                                                                # 貼上／輸入法的一段字是一個復原步驟
+    assert f.texts == ["ab"]
+    press(f, "escape")
+    assert f.done and f.texts == [""] and f.fields[0].cursor_position == 0
 
 
 def test_typing_over_a_picked_option_replaces_it_for_a_single_choice_but_not_for_multi_select():
@@ -419,3 +472,65 @@ async def test_fullscreen_asks_line_by_line_and_ctrl_d_skips_only_that_question(
 
         assert brief(answers) == [("年度", [], None, True), ("備註", [], "好", False)]
         assert h.router.eof is False and h.screen.app.is_running
+
+
+# ---- 自己輸入那一列的編輯鍵：欄位是 prompt_toolkit 的 Buffer（InputRouter._tty_form_sync 把焦點交給它）----
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("typed,expected", [
+    ("hello world" + vt.CTRL_LEFT + "X", "hello Xworld"),          # Ctrl+← 詞跳轉
+    ("ab cd" + vt.ALT_B + "X", "ab Xcd"),                          # Alt+B 不是 Esc：不會略過這題
+    ("ab cd" + vt.ALT_LEFT + "X", "ab Xcd"),
+    ("abc" + vt.LEFT + vt.DELETE, "ab"),                           # Delete 刪游標後面的字
+    ("abc" + vt.BACKSPACE, "ab"),
+    ("abc" + vt.LEFT + "X", "abXc"),
+    ("abc" + vt.HOME + "X", "Xabc"),
+    ("abc" + vt.LEFT + vt.END + "X", "abcX"),
+    ("中文" + vt.LEFT + "X", "中X文"),
+    ("ab" + vt.UNKNOWN_CSI + "c", "abc"),                          # 未知序列不寫進文字，也不略過這題
+    ("hello world" + vt.CTRL_W, "hello"),
+    ("hello world" + vt.CTRL_BACKSPACE, "hello"),
+    ("abc" + vt.CTRL_U + "z", "z"),
+    ("abc" + vt.CTRL_Z, "ab"),
+    ("a" + vt.bracketed("b\r\nc") + "d", "ab cd"),                 # 貼上的換行變空白，不會送出
+], ids=["ctrl+left", "alt+b", "alt+left", "delete", "backspace", "left", "home", "end", "cjk", "unknown-csi",
+        "ctrl+w", "ctrl+backspace", "ctrl+u", "ctrl+z", "paste"])
+async def test_the_typing_row_is_edited_like_a_text_field(typed, expected):
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe)
+        pipe.send_text(typed + vt.ENTER)
+
+        answers = await ask(router, NOTE)
+
+        assert brief(answers) == [("備註", [], expected, False)] and router.eof is False
+
+
+@pytest.mark.asyncio
+async def test_tab_moves_the_focus_to_the_next_questions_field_and_a_lone_esc_still_skips():
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe)
+        # 年度：打「好」（跳到自己輸入列）；Tab 到備註；備註打 ab、Ctrl+←、X；Enter 到送出步驟；Enter 送出
+        pipe.send_text("好" + "\t" + "ab" + vt.CTRL_LEFT + "X" + vt.ENTER * 2)
+
+        answers = await ask(router, YEAR, NOTE)
+
+        assert brief(answers) == [("年度", [], "好", False), ("備註", [], "Xab", False)]
+
+        task = asyncio.create_task(ask(router, NOTE))
+        await asyncio.sleep(0.3)
+        pipe.send_text("寫到一半")
+        await asyncio.sleep(0.3)
+        pipe.send_text(vt.ESC)                                      # 單獨的 Esc：略過這題，已經打的字不算
+        assert brief(await task) == [("備註", [], None, True)]
+
+
+@pytest.mark.asyncio
+async def test_arrow_keys_switch_questions_while_the_row_is_empty_and_move_the_cursor_once_there_is_text():
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe)
+        # 年度（沒動）→ 備註：空的所以 → 切題；打 abc 以後 ←← 移到 a|bc，插入 X（aX|bc），→ 移過 b（aXb|c）再插入 Y，不會換題
+        pipe.send_text(vt.RIGHT + "abc" + vt.LEFT + vt.LEFT + "X" + vt.RIGHT + "Y" + vt.ENTER * 2)
+
+        answers = await ask(router, YEAR, NOTE)
+
+        assert brief(answers) == [("年度", [], None, True), ("備註", [], "aXbYc", False)]

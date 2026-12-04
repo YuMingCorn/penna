@@ -619,14 +619,23 @@ class InputRouter:
         """AskUser 的選單（在 executor 執行緒跑）：每個按鍵交給 QuestionForm.handle，畫面是 form.render()。
         Ctrl-D、Esc 只略過一題，Ctrl-C 全部略過；這裡不設定 self.eof，也不丟 EOFError。"""
         from prompt_toolkit.application import Application
+        from prompt_toolkit.filters import Condition
         from prompt_toolkit.keys import Keys
         from prompt_toolkit.key_binding import KeyBindings
-        from prompt_toolkit.layout import Layout
+        from prompt_toolkit.layout import HSplit, Layout
         from prompt_toolkit.layout.containers import Window
         from prompt_toolkit.layout.controls import FormattedTextControl
 
+        install_vt_parser_guard()
         kb = KeyBindings()
         guard = self._active_guard
+        page = Window(FormattedTextControl(form.render, show_cursor=False), wrap_lines=True)
+        hidden = [hidden_field(field) for field in form.fields]     # 每題一個看不見的欄位視窗，只在輪到那題打字時拿焦點
+
+        def sync(event) -> None:
+            """游標在目前這題「自己輸入」那一列時，焦點交給那題的 Buffer（編輯鍵由它處理）；其他時候回到頁面。"""
+            target = hidden[form.tab][0] if form.on_text_row and not form.done else page
+            focus_window(event.app, target)
 
         def held(data: str) -> bool:
             """從輸入框手上借走終端機時：使用者還在打字，Enter 與可印字元先吞掉（見 InputGuard）。"""
@@ -638,14 +647,17 @@ class InputRouter:
             form.handle(key)
             if form.done:
                 event.app.exit()
+            else:
+                sync(event)
 
-        for name in ("up", "down", "left", "right", "tab", "s-tab", "enter", "escape", "c-d", "c-c", "backspace"):
+        for name in ("up", "down", "left", "right", "tab", "s-tab", "enter", "escape", "c-d", "c-c"):
             kb.add(name)(lambda event, name=name: dispatch(event, name))
 
         @kb.add(Keys.BracketedPaste)
         def _paste(event):
             if not held(event.data):
                 form.handle_text(event.data)
+                sync(event)
 
         @kb.add("<any>")
         def _any(event):
@@ -654,12 +666,17 @@ class InputRouter:
                 dispatch(event, data)
             elif data and data.isprintable() and not held(data):     # 輸入法一次送來的一段字
                 form.handle_text(data)
+                sync(event)
 
+        # 刪字、詞跳轉、Home/End、Ctrl+U/K/W/Z 等：焦點在題目的 Buffer 時是它的內建綁定加共用綁定
+        add_edit_bindings(kb, filter=Condition(lambda: form.on_text_row and not form.done))
         app = Application(
-            layout=Layout(Window(FormattedTextControl(form.render, show_cursor=False), wrap_lines=True)),
+            layout=Layout(HSplit([page, *(container for _, container in hidden)]),
+                          focused_element=hidden[form.tab][0] if form.on_text_row else page),
             key_bindings=kb, full_screen=False, erase_when_done=True,
             input=self._pt_input, output=self._pt_output,
         )
+        app.timeoutlen = ESC_TIMEOUT_S
         try:
             app.run()
         except KeyboardInterrupt:
