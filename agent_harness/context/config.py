@@ -181,8 +181,8 @@ class Config:
     max_turns: int
     max_concurrent_model_calls: int | None   # None＝沒明確設定：由引擎回報的槽位數或方言預設值決定（model/endpoint.py）
     show_thinking: bool
-    compact_clear_tokens: int = 64_000
-    compact_summary_tokens: int = 100_000
+    compact_clear_tokens: int = 64_000     # 登記表的列（local 預設）；0 = 不封頂
+    compact_summary_tokens: int = 100_000  # 同上
     max_query_tokens: int = 0
     instruction_max_chars: int = 12_000
     memory_index_max_lines: int = 200
@@ -203,6 +203,7 @@ class Config:
     classifier_retry_after: float = 60.0
     compact_keep_recent: int = 2
     compact_threshold: float = 0.8
+    compact_clear_ratio: float = 0.5
     repetition_guard: bool = True
     inline_tool_calls: bool = True   # 把文字裡的 <tool_call>…</tool_call> 當工具呼叫（本機模型的補救）
     edit_reindent: bool = True       # Edit 找不到時，容許整段縮排位移再比對（本機模型的補救）
@@ -234,8 +235,6 @@ class Config:
             max_turns=env_int("AGENT_MAX_TURNS", 100),
             max_concurrent_model_calls=env_int("AGENT_MAX_CONCURRENT_MODEL_CALLS", 0) or None,
             show_thinking=env_bool("AGENT_SHOW_THINKING", True),
-            compact_clear_tokens=env_int("AGENT_COMPACT_CLEAR_TOKENS", 64_000),
-            compact_summary_tokens=env_int("AGENT_COMPACT_SUMMARY_TOKENS", 100_000),
             max_query_tokens=env_int("AGENT_MAX_QUERY_TOKENS", 0),
             instruction_max_chars=env_int("AGENT_INSTRUCTION_MAX_CHARS", 12_000),
             memory_index_max_lines=env_int("AGENT_MEMORY_INDEX_MAX_LINES", 200),
@@ -252,6 +251,7 @@ class Config:
             classifier_retry_after=env_float("AGENT_CLASSIFIER_RETRY_AFTER", 60.0),
             compact_keep_recent=env_int("AGENT_COMPACT_KEEP_RECENT", 2),
             compact_threshold=env_float("AGENT_COMPACT_THRESHOLD", 0.8),
+            compact_clear_ratio=env_float("AGENT_COMPACT_CLEAR_RATIO", 0.5),
             repetition_max_repeats=env_int("AGENT_REPETITION_MAX_REPEATS", 4),
             repetition_max_chars=env_int("AGENT_REPETITION_MAX_CHARS", 32_000),
             # 明確設成空值（AGENT_LANGUAGE=）= 關閉語言區塊；完全沒設過才用預設值
@@ -289,6 +289,10 @@ PROFILE_REGISTRY: dict[str, ProfileRow] = {
     "inline_tool_calls": ProfileRow(True, False, "AGENT_INLINE_TOOL_CALLS"),
     # 前沿模型的 old_string 會精確比對；縮排位移容錯是本機模型的補救
     "edit_reindent": ProfileRow(True, False, "AGENT_EDIT_REINDENT"),
+    # 壓縮門檻的封頂（token 數，0 = 不封頂）：本機量化模型在長上下文會變慢、變笨，所以 local 另外封頂在 64k／100k；
+    # 前沿模型的長上下文可靠，完全照視窗比例（clear_ratio、compact_threshold）
+    "compact_clear_tokens": ProfileRow(64_000, 0, "AGENT_COMPACT_CLEAR_TOKENS"),
+    "compact_summary_tokens": ProfileRow(100_000, 0, "AGENT_COMPACT_SUMMARY_TOKENS"),
 }
 
 
@@ -329,15 +333,15 @@ def apply_model_profile(cfg: "Config", requested: str, explicit: set[str]) -> No
 
 
 def compaction_for(cfg: Config, context_tokens: int | None = None):
-    """依 Config 產生 CompactionConfig：視窗門檻、保留最近輪數與摘要門檻比例。"""
+    """依 Config 產生 CompactionConfig：門檻 = 視窗 × 比例（compact_clear_ratio、compact_threshold），
+    再用 compact_clear_tokens／compact_summary_tokens 封頂（0 = 不封頂）；加上保留最近輪數。"""
     from .compact import CompactionConfig
 
     window = cfg.context_tokens if context_tokens is None else context_tokens
     comp = CompactionConfig.for_window(window, cfg.compact_clear_tokens, cfg.compact_summary_tokens,
-                                       cfg.max_query_tokens)
+                                       cfg.max_query_tokens, clear_ratio=cfg.compact_clear_ratio,
+                                       summary_ratio=cfg.compact_threshold)
     comp.keep_recent_turns = max(0, int(cfg.compact_keep_recent))
-    if window > 0 and 0 < cfg.compact_threshold < 1:
-        comp.summarize_at = max(comp.clear_at, min(comp.summarize_at, int(window * cfg.compact_threshold)))
     return comp
 
 
@@ -445,6 +449,7 @@ CONFIG_SPECS: dict[str, ConfigSpec] = dict([
     _spec("context_tokens", "int", "模型上下文視窗大小（tokens）", min_value=1024),
     _spec("compact_keep_recent", "int", "摘要壓縮時原樣保留的最近輪數", min_value=0, max_value=50),
     _spec("compact_threshold", "float", "上下文達視窗多少比例時摘要壓縮", min_value=0.1, max_value=1.0),
+    _spec("compact_clear_ratio", "float", "上下文達視窗多少比例時清除較舊的工具輸出", min_value=0.05, max_value=1.0),
     _spec("show_thinking", "bool", "是否即時顯示模型思考內容"),
     _spec("language", "str", "回覆語言（留空＝關閉語言指示）"),
     _spec("profile", "str", "助理類型：coding（寫程式）或 office（會計、行政等文書工作）", choices=PROFILE_NAMES),

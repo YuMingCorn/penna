@@ -1159,7 +1159,8 @@ def apply_config(app: App, key: str, value: Any) -> str:
             model.sampling = replace(base, temperature=model.sampling.temperature)
     elif key == "max_turns":
         ctx.max_turns = value
-    elif key in ("context_tokens", "max_query_tokens", "compact_keep_recent", "compact_threshold"):
+    elif key in ("context_tokens", "max_query_tokens", "compact_keep_recent", "compact_threshold",
+                 "compact_clear_ratio"):
         ctx.compaction = compaction_for(cfg)
         app.renderer.window = cfg.context_tokens
     elif key == "show_thinking":

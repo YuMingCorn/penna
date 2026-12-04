@@ -75,7 +75,6 @@ def sha256_file(p: Path) -> str:
 PINNED_DEFAULTS: dict[str, str] = {
     "AGENT_TEMPERATURE": "0.0", "AGENT_MODE": "default", "AGENT_MAX_TURNS": "100",
     "AGENT_SHOW_THINKING": "true",
-    "AGENT_COMPACT_CLEAR_TOKENS": "64000", "AGENT_COMPACT_SUMMARY_TOKENS": "100000",
     "AGENT_MAX_QUERY_TOKENS": "0", "AGENT_INSTRUCTION_MAX_CHARS": "12000", "AGENT_MEMORY_INDEX_MAX_LINES": "200",
     "AGENT_TASK_LIST": "default", "AGENT_SUBAGENT_MAX_TURNS": "50",
     "AGENT_BROWSER": "true", "AGENT_BROWSER_HEADLESS": "true", "AGENT_TEAM": "true", "AGENT_TEAM_MAX_MEMBERS": "3",
@@ -87,7 +86,9 @@ PINNED_DEFAULTS: dict[str, str] = {
 # Names that may appear in recorded environments. OPENAI_API_KEY is never in this list.
 RECORDABLE = sorted(set(PINNED_DEFAULTS) | {"AGENT_MODEL", "AGENT_CONTEXT_TOKENS", "AGENT_WORKDIR", "OPENAI_BASE_URL",
                                             "AGENT_ENGINE", "AGENT_MAX_CONCURRENT_MODEL_CALLS",   # only set by an override
-                                            "GIGA_HOME", "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE"})
+                                            "GIGA_HOME", "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE",
+                                            # registry rows, no longer pinned: a task that sets them still records them
+                                            "AGENT_COMPACT_CLEAR_TOKENS", "AGENT_COMPACT_SUMMARY_TOKENS"})
 SCRUB_PREFIXES = ("AGENT_", "OPENAI_", "GIGA_", "PYTHON", "PYTEST_")
 
 

@@ -49,6 +49,10 @@ OVERFLOW_MARKERS = ("context length", "context_length", "maximum context", "cont
                     "input is too long")
 
 
+DEFAULT_CLEAR_RATIO = 0.5     # 清除舊工具輸出的點：視窗的一半
+DEFAULT_SUMMARY_RATIO = 0.8   # 請模型摘要的點：視窗的 80%
+
+
 @dataclass
 class CompactionConfig:
     clear_at: int = 64_000
@@ -59,14 +63,25 @@ class CompactionConfig:
     repeat_failure_limit: int = 3
 
     @classmethod
-    def for_window(cls, context_tokens: int, clear_at: int = 64_000, summarize_at: int = 100_000,
-                   max_query_tokens: int = 0) -> "CompactionConfig":
-        """門檻不超過視窗的 50% / 80%，避免視窗設得比門檻小時永遠壓縮不到。"""
+    def for_window(cls, context_tokens: int, clear_cap: int = 64_000, summary_cap: int = 100_000,
+                   max_query_tokens: int = 0, clear_ratio: float = DEFAULT_CLEAR_RATIO,
+                   summary_ratio: float = DEFAULT_SUMMARY_RATIO) -> "CompactionConfig":
+        """門檻跟著視窗成比例：清除點 = 視窗 × clear_ratio，摘要點 = 視窗 × summary_ratio；各自再用 clear_cap／summary_cap
+        封頂（封頂 <= 0 = 不封頂）。摘要點不低於清除點。視窗未知（<= 0）時沒有比例可算，直接用封頂，封頂也是 0 就用預設值。
+        比例不在 (0, 1] 內（含 nan）退回預設比例。門檻不會是 0：0 會讓每一輪都壓縮。"""
+        clear_ratio = clear_ratio if 0 < clear_ratio <= 1 else DEFAULT_CLEAR_RATIO
+        summary_ratio = summary_ratio if 0 < summary_ratio <= 1 else DEFAULT_SUMMARY_RATIO
+        defaults = cls()
         if context_tokens > 0:
-            clear_at = min(clear_at, context_tokens // 2)
-            summarize_at = min(summarize_at, context_tokens * 4 // 5)
-        return cls(clear_at=clear_at, summarize_at=max(summarize_at, clear_at),
-                   max_query_tokens=max_query_tokens)
+            clear_at, summarize_at = (max(1, int(context_tokens * r)) for r in (clear_ratio, summary_ratio))
+            if clear_cap > 0:
+                clear_at = min(clear_at, clear_cap)
+            if summary_cap > 0:
+                summarize_at = min(summarize_at, summary_cap)
+        else:
+            clear_at = clear_cap if clear_cap > 0 else defaults.clear_at
+            summarize_at = summary_cap if summary_cap > 0 else defaults.summarize_at
+        return cls(clear_at=clear_at, summarize_at=max(summarize_at, clear_at), max_query_tokens=max_query_tokens)
 
 
 def estimate_text(text: str) -> int:

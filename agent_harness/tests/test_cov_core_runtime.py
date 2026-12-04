@@ -122,7 +122,7 @@ async def test_model_pool_fallback_non_failover_raises():
 
 @pytest.mark.asyncio
 async def test_compact_edge_cases():
-    cfg = CompactionConfig.for_window(0, clear_at=1000, summarize_at=2000)
+    cfg = CompactionConfig.for_window(0, clear_cap=1000, summary_cap=2000)
     assert cfg.clear_at == 1000 and cfg.summarize_at == 2000
 
     class _413(Exception):
