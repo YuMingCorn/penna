@@ -212,8 +212,11 @@ class OpenAIModel:
                  backend: str = "auto",
                  repetition_config: RepetitionConfig | None = None,
                  sampling: Sampling | None = None,
+                 inline_tool_calls: bool = True,
                  transport: httpx.AsyncBaseTransport | None = None) -> None:
         self.base_url = base_url
+        # 本機模型把工具呼叫印成文字 <tool_call>…</tool_call> 時，抽出來當工具呼叫（前沿 API 不需要，model_profile 預設關閉）
+        self.inline_tool_calls = inline_tool_calls
         self.api_key = api_key or "local"
         register_credential(self.api_key)       # 子程序（Bash、hook、MCP）的環境變數不會帶這個值
         self.transport = transport
@@ -489,7 +492,7 @@ class OpenAIModel:
                 if not seen:
                     text_buf.append(text)
                 yield TextDelta(text=text)
-        if not seen and text_buf:
+        if self.inline_tool_calls and not seen and text_buf:
             inline_calls = extract_inline_tool_calls("".join(text_buf))
             for idx, (cname, cargs) in enumerate(inline_calls):
                 cid = f"call_{uuid.uuid4().hex[:12]}"

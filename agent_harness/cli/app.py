@@ -31,7 +31,7 @@ from ..task.store import TaskStore
 from ..task.team import Team
 from ..task.worktree import WorktreeManager
 from ..tools.browser import BrowserSession, PlaywrightBackend
-from ..context.config import (PROFILE_DEFAULTS, PROFILE_NAMES, Config, apply_config_overrides, apply_model_profile,
+from ..context.config import (PROFILE_NAMES, PROFILE_REGISTRY, Config, apply_config_overrides, apply_model_profile,
                               compaction_for, env_explicit_profile_fields, init_user_env, load_env,
                               normalize_base_url)
 from ..context.state import STATE, reset_state
@@ -41,6 +41,7 @@ from ..permission.engine import MODES, MODE_ALIASES, PermissionEngine, normalize
 from ..cli.render import STOP_LABELS, JsonOutput, Renderer, fmt_args, safe, status_line, task_status_bits
 from ..context.session import Session
 from ..context.settings import load_settings, local_settings_path
+from ..tools import default_tools
 from ..tools.shell import current_shell
 
 _STATE_COUNTERS: tuple[tuple[type, str], ...] = (
@@ -97,7 +98,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     for err in apply_config_overrides(cfg, pinned):
         console.print(Text(f"管理員設定檔讀取失敗：{err}", style="red"))
     # 端點與金鑰到這裡才定案：重新判斷模型類型；環境變數、設定檔、管理員設定明確給的護欄欄位不動
-    explicit = env_explicit_profile_fields() | (set(PROFILE_DEFAULTS) & (set(settings.config) | set(pinned)))
+    explicit = env_explicit_profile_fields() | (set(PROFILE_REGISTRY) & (set(settings.config) | set(pinned)))
     apply_model_profile(cfg, os.environ.get("AGENT_MODEL_PROFILE", ""), explicit)
 
     # 與其他設定鍵同一套優先序：--mode > settings 的 defaultMode > AGENT_MODE；管理員設定檔最高
@@ -115,8 +116,10 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
 
     model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key, model=cfg.model,
                         temperature=cfg.temperature, max_concurrency=cfg.max_concurrent_model_calls,
-                        repetition_config=repetition_config(cfg), sampling=Sampling.from_config(cfg))
-    pool = ModelPool.from_settings(settings, cfg, model, repetition_config=repetition_config(cfg))
+                        repetition_config=repetition_config(cfg), sampling=Sampling.from_config(cfg),
+                        inline_tool_calls=cfg.inline_tool_calls)
+    pool = ModelPool.from_settings(settings, cfg, model, repetition_config=repetition_config(cfg),
+                                   inline_tool_calls=cfg.inline_tool_calls)
     for err in pool.errors:
         console.print(Text(f"設定檔讀取失敗：{err}", style="red"))
     lead_model = pool.for_role("lead")
@@ -124,7 +127,8 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
         classifier_model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key,
                                        model=cfg.classifier_model,
                                        temperature=0.0, max_concurrency=1,
-                                       repetition_config=repetition_config(cfg))
+                                       repetition_config=repetition_config(cfg),
+                                       inline_tool_calls=cfg.inline_tool_calls)
         classifier_model.semaphore = lead_model.semaphore
     else:
         classifier_model = pool.for_role("classifier")
@@ -135,6 +139,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     from ..permission.checkpoint import CheckpointManager
     from ..tools.mcp import MCPManager
     ctx = AgentContext(workdir=cfg.workdir, model=lead_model, permissions=perms, max_turns=cfg.max_turns,
+                       tools=default_tools(edit_reindent=cfg.edit_reindent),
                        compaction=compaction, language=cfg.language, profile=cfg.profile,
                        checkpoints=CheckpointManager(cfg.workdir), model_pool=pool,
                        mcp=MCPManager(settings.mcp_servers, workdir=cfg.workdir))

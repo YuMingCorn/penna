@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+from functools import partial
 from pathlib import Path
 
 from .base import Tool, ToolContext, _async, _rel, is_secret_env_name, obj, resolve_path
@@ -290,7 +291,8 @@ def _diff_snippet(before: str, after: str, label: str, max_lines: int = DIFF_MAX
     return "\n".join(lines)
 
 
-def _edit(args: dict, ctx: ToolContext) -> str:
+def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
+    """reindent=False（model_profile 為前沿模型時）：不做縮排位移容錯，找不到就是一般的 not found 錯誤。"""
     p = resolve_path(ctx.workdir, args["file_path"])
     path_s = args["file_path"]
     old, new = args.get("old_string", ""), args.get("new_string", "")
@@ -337,7 +339,7 @@ def _edit(args: dict, ctx: ToolContext) -> str:
             n_rep = len(use)
             note = "matched after normalizing line endings / trailing whitespace"
         else:
-            spans3 = _find_indent_shifted(fl, old)
+            spans3 = _find_indent_shifted(fl, old) if reindent else []
             if not spans3:
                 return f"Error: old_string not found in {path_s}"
             if len(spans3) > 1 and not replace_all:
@@ -583,7 +585,10 @@ def _with_context(rel: str, lines: list[str], hits: list[int], context: int) -> 
     return out
 
 
-def file_tools() -> list[Tool]:
+def file_tools(edit_reindent: bool = True) -> list[Tool]:
+    """edit_reindent：Edit 要不要容許整段縮排位移（本機模型的補救）。關閉時行為和描述都當作沒有這個功能。"""
+    reindent_note = (" and a uniformly shifted indentation of whole lines (new_string is re-indented to match)"
+                     if edit_reindent else "")
     return [
         Tool("Read", ("Read a text file, or the text of an Excel (.xlsx), Word (.docx), PowerPoint (.pptx) or PDF file. "
                       "Output lines are prefixed with line numbers (cat -n style). Excel rows keep their sheet row "
@@ -597,12 +602,11 @@ def file_tools() -> list[Tool]:
              obj({"file_path": {"type": "string"}, "content": {"type": "string"}}, ["file_path", "content"]),
              _async(_write), kind="edit", path_arg="file_path"),
         Tool("Edit", ("Replace exact text in a file. old_string must appear exactly once unless replace_all is true. "
-                      "Tolerates CRLF/LF and trailing-whitespace differences, and a uniformly shifted indentation "
-                      "of whole lines (new_string is re-indented to match). Read the file first."),
+                      f"Tolerates CRLF/LF and trailing-whitespace differences{reindent_note}. Read the file first."),
              obj({"file_path": {"type": "string"}, "old_string": {"type": "string"},
                   "new_string": {"type": "string"}, "replace_all": {"type": "boolean"}},
                  ["file_path", "old_string", "new_string"]),
-             _async(_edit), kind="edit", path_arg="file_path"),
+             _async(partial(_edit, reindent=edit_reindent)), kind="edit", path_arg="file_path"),
         Tool("Glob", ('Find files by glob pattern (e.g. "**/*.py"), newest first. Skips .git, .venv, '
                       "node_modules, caches and directories named in .gitignore unless path points inside one. "
                       "Skips .env and .env.* files (templates such as .env.example are listed)."),

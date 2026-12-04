@@ -118,8 +118,10 @@ class ModelPool:
         repetition_config: RepetitionConfig | None = None,
         base_sampling: Sampling | None = None,
         role_sampling: dict[str, Sampling] | None = None,
+        inline_tool_calls: bool = True,
     ) -> None:
         self.repetition_config = repetition_config
+        self.inline_tool_calls = inline_tool_calls   # 池自己建立的節點模型用同一個開關
         self.base_sampling = base_sampling or Sampling()
         self.role_sampling: dict[str, Sampling] = dict(role_sampling or {})
         self._role_views: dict[tuple[str, str], RoleModel] = {}
@@ -148,6 +150,7 @@ class ModelPool:
             backend=cfg.backend,
             repetition_config=replace(rc) if rc is not None else None,
             sampling=self._node_sampling(cfg),
+            inline_tool_calls=self.inline_tool_calls,
         )
 
     def set_base_sampling(self, base: Sampling) -> None:
@@ -181,7 +184,8 @@ class ModelPool:
 
     @classmethod
     def from_settings(cls, settings, cfg, default_model: OpenAIModel, *,
-                      repetition_config: RepetitionConfig | None = None) -> "ModelPool":
+                      repetition_config: RepetitionConfig | None = None,
+                      inline_tool_calls: bool = True) -> "ModelPool":
         pool_nodes: dict[str, ModelNodeConfig] = {}
         errors: list[str] = []
 
@@ -239,6 +243,7 @@ class ModelPool:
             repetition_config=repetition_config,
             base_sampling=Sampling.from_config(cfg),
             role_sampling=role_sampling,
+            inline_tool_calls=inline_tool_calls,
         )
         pool.errors = errors
         return pool

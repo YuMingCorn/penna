@@ -11,7 +11,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 _URL_PASSWORD = re.compile(r"(://[^/:@\s]*:)[^/\s]*@")   # https://user:pa@ss@host：比對到最後一個 @，密碼裡的 @ 也遮
@@ -204,6 +204,8 @@ class Config:
     compact_keep_recent: int = 2
     compact_threshold: float = 0.8
     repetition_guard: bool = True
+    inline_tool_calls: bool = True   # 把文字裡的 <tool_call>…</tool_call> 當工具呼叫（本機模型的補救）
+    edit_reindent: bool = True       # Edit 找不到時，容許整段縮排位移再比對（本機模型的補救）
     repetition_max_repeats: int = 4
     repetition_max_chars: int = 32_000
     top_p: float | None = None
@@ -219,8 +221,7 @@ class Config:
     def from_env(cls) -> "Config":
         base_url = normalize_base_url(env_str("OPENAI_BASE_URL", DEFAULT_BASE_URL))
         api_key = env_str("OPENAI_API_KEY", "local")
-        cfg = cls(
-            **_sampling_from_env(),
+        values: dict[str, Any] = dict(
             base_url=base_url,
             api_key=api_key,
             model=env_str("AGENT_MODEL"),
@@ -237,7 +238,6 @@ class Config:
             instruction_max_chars=env_int("AGENT_INSTRUCTION_MAX_CHARS", 12_000),
             memory_index_max_lines=env_int("AGENT_MEMORY_INDEX_MAX_LINES", 200),
             task_list=env_str("AGENT_TASK_LIST", "default"),
-            task_reminder_turns=env_int("AGENT_TASK_REMINDER_TURNS", 3),
             subagent_max_turns=env_int("AGENT_SUBAGENT_MAX_TURNS", 50),
             browser=env_bool("AGENT_BROWSER", True),
             browser_headless=env_bool("AGENT_BROWSER_HEADLESS", True),
@@ -250,7 +250,6 @@ class Config:
             classifier_retry_after=env_float("AGENT_CLASSIFIER_RETRY_AFTER", 60.0),
             compact_keep_recent=env_int("AGENT_COMPACT_KEEP_RECENT", 2),
             compact_threshold=env_float("AGENT_COMPACT_THRESHOLD", 0.8),
-            repetition_guard=env_bool("AGENT_REPETITION_GUARD", True),
             repetition_max_repeats=env_int("AGENT_REPETITION_MAX_REPEATS", 4),
             repetition_max_chars=env_int("AGENT_REPETITION_MAX_CHARS", 32_000),
             # 明確設成空值（AGENT_LANGUAGE=）= 關閉語言區塊；完全沒設過才用預設值
@@ -259,29 +258,63 @@ class Config:
             profile=env_str("AGENT_PROFILE", "coding").lower() if env_str("AGENT_PROFILE").lower() in PROFILE_NAMES
             else "coding",
         )
+        values.update(_sampling_from_env())
+        values.update(_profile_from_env())   # 登記表的欄位由登記表讀，蓋過上面同名的手寫讀法：加一列不會撞出重複參數
+        cfg = cls(**values)
         apply_model_profile(cfg, env_str("AGENT_MODEL_PROFILE", "auto"), env_explicit_profile_fields())
         return cfg
 
 
-# 只為本機小模型開的護欄：(local 預設, frontier 預設)。JSON 參數修復不在這裡：它對合法 JSON 不做任何事，一律開著。
-PROFILE_DEFAULTS: dict[str, tuple[Any, Any]] = {
-    "repetition_guard": (True, False),     # 前沿模型寫大檔案時，重複的行會被誤判成迴圈
-    "task_reminder_turns": (3, 0),         # 前沿模型不需要每幾輪提醒一次任務清單
+class ProfileRow(NamedTuple):
+    local: Any      # local 模型的預設值
+    frontier: Any   # frontier（雲端前沿）模型的預設值
+    env: str        # 明確設定它的環境變數；設了就不套 model_profile 的預設
+
+
+# 模型類型的行為開關，全部登記在這一張表：欄位名稱（Config 的欄位）-> (local 預設, frontier 預設, 環境變數)。
+# 新增一個開關只改這裡（和 Config 欄位）：環境變數的讀取、profile 預設值的套用、明確設定的判斷、
+# .env.example 的檢查、trace 的 guards 記錄都從這張表算出來。
+# JSON 參數修復不在這裡：它對合法 JSON 不做任何事，一律開著。
+PROFILE_REGISTRY: dict[str, ProfileRow] = {
+    # 前沿模型寫大檔案時，重複的行會被誤判成迴圈
+    "repetition_guard": ProfileRow(True, False, "AGENT_REPETITION_GUARD"),
+    # 前沿模型不需要每幾輪提醒一次任務清單
+    "task_reminder_turns": ProfileRow(3, 0, "AGENT_TASK_REMINDER_TURNS"),
+    # 前沿 API 會回結構化的工具呼叫；文字裡的 <tool_call> 是本機模型的補救
+    "inline_tool_calls": ProfileRow(True, False, "AGENT_INLINE_TOOL_CALLS"),
+    # 前沿模型的 old_string 會精確比對；縮排位移容錯是本機模型的補救
+    "edit_reindent": ProfileRow(True, False, "AGENT_EDIT_REINDENT"),
 }
-_PROFILE_ENV = {"repetition_guard": "AGENT_REPETITION_GUARD", "task_reminder_turns": "AGENT_TASK_REMINDER_TURNS"}
+
+
+def _profile_from_env() -> dict[str, Any]:
+    """登錄表每個欄位讀自己的環境變數（型別跟 local 預設一樣，bool 要先於 int 判斷）；
+    沒設就是 local 預設，apply_model_profile 之後再依模型類型換掉沒有明確設定的。"""
+    out: dict[str, Any] = {}
+    for field, row in PROFILE_REGISTRY.items():
+        default = row.local
+        if isinstance(default, bool):
+            out[field] = env_bool(row.env, default)
+        elif isinstance(default, int):
+            out[field] = env_int(row.env, default)
+        elif isinstance(default, float):
+            out[field] = env_float(row.env, default)
+        else:
+            out[field] = env_str(row.env, default)
+    return out
 
 
 def env_explicit_profile_fields() -> set[str]:
-    return {f for f, name in _PROFILE_ENV.items() if env_str(name)}
+    return {f for f, row in PROFILE_REGISTRY.items() if env_str(row.env)}
 
 
 def apply_model_profile(cfg: "Config", requested: str, explicit: set[str]) -> None:
     """依目前的端點與金鑰決定 model_profile，並把沒有明確設定（explicit 以外）的護欄欄位設成該類型的預設值。
     端點可能在 from_env 之後被設定檔或命令列改掉，所以 app 套完所有覆寫後會再呼叫一次。"""
     cfg.model_profile = resolve_model_profile(requested, cfg.base_url, cfg.api_key, cfg.model)
-    for field, (local, frontier) in PROFILE_DEFAULTS.items():
+    for field, row in PROFILE_REGISTRY.items():
         if field not in explicit:
-            setattr(cfg, field, local if cfg.model_profile == "local" else frontier)
+            setattr(cfg, field, row.local if cfg.model_profile == "local" else row.frontier)
 
 
 def compaction_for(cfg: Config, context_tokens: int | None = None):

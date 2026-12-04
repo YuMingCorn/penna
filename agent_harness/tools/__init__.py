@@ -13,7 +13,8 @@ def apply_profile(reg: ToolRegistry, profile: str) -> None:
     reg.set_deferred(OFFICE_TOOL_NAMES, profile != "office")
 
 
-def default_tools() -> ToolRegistry:
+def default_tools(*, edit_reindent: bool = True) -> ToolRegistry:
+    """edit_reindent：交給 file_tools（Edit 的縮排位移容錯，本機模型的補救；前沿模型由 app 傳 False）。"""
     from dataclasses import replace
 
     from .ask_user import ask_user_tools
@@ -28,7 +29,7 @@ def default_tools() -> ToolRegistry:
 
     reg = ToolRegistry()
     deferred_symbols = [replace(t, defer=True) for t in symbol_tools()]
-    reg.add(*bash_tools(), *file_tools(), *spreadsheet_tools(), *spreadsheet_update_tools(), *spreadsheet_calc_tools(),
+    reg.add(*bash_tools(), *file_tools(edit_reindent), *spreadsheet_tools(), *spreadsheet_update_tools(), *spreadsheet_calc_tools(),
             *document_write_tools(), *web_tools(), *ask_user_tools(), *deferred_symbols,
             tool_search_tool(reg))
     apply_profile(reg, "coding")   # 預設是 coding；AgentContext 會依自己的助理類型再套一次
