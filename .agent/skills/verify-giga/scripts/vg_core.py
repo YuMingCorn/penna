@@ -86,6 +86,7 @@ PINNED_DEFAULTS: dict[str, str] = {
 }
 # Names that may appear in recorded environments. OPENAI_API_KEY is never in this list.
 RECORDABLE = sorted(set(PINNED_DEFAULTS) | {"AGENT_MODEL", "AGENT_CONTEXT_TOKENS", "AGENT_WORKDIR", "OPENAI_BASE_URL",
+                                            "AGENT_ENGINE", "AGENT_MAX_CONCURRENT_MODEL_CALLS",   # only set by an override
                                             "GIGA_HOME", "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE"})
 SCRUB_PREFIXES = ("AGENT_", "OPENAI_", "GIGA_", "PYTHON", "PYTEST_")
 
