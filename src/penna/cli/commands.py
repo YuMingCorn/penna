@@ -20,8 +20,8 @@ from rich.console import Console, Group
 from rich.text import Text
 
 from ..context.compact import estimate_text
-from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS, Config, compaction_for,
-                              config_value, mask_url_password, profile_guards)
+from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, DEFAULT_CONTEXT_TOKENS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
+                              Config, compaction_for, config_value, mask_url_password, profile_guards)
 from ..context.project import skill_command_message, skill_unmet
 from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
 from ..context.state import STATE, ReactiveStore, UIState
@@ -34,7 +34,8 @@ from ..runtime.loop import INTERRUPTED_NOTE, AgentContext, compact_now, session_
 from ..runtime.trace import judge_scope
 from ..permission.engine import MODES, MODE_LABELS, mode_table, normalize_mode, parse_rule
 from ..cli.render import ACCENT, Renderer, data_table, fmt_n, kv_table, section
-from ..cli.views import context_grid, context_parts, stats_view, status_view, usage_view
+from ..cli.views import (context_grid, context_parts, effective_window, stats_view, status_view, usage_view,
+                         window_fact)
 from ..context.session import Session, sessions_dir
 
 
@@ -58,6 +59,7 @@ class App:
 def sync_state(app: App) -> None:
     """讓 STATE 反映目前的設定與即時物件（/mode、/language、/thinking、/model 只改 ctx 或 renderer）。"""
     STATE.configure_from_config(app.cfg, session_id=getattr(app.session, "id", ""))
+    STATE.context_tokens = effective_window(app.ctx, app.cfg)   # configure_from_config 複製的是使用者設的值；生效的是節點的視窗
     STATE.model = getattr(app.ctx.model, "name", "") or STATE.model
     STATE.permission_mode = app.ctx.permissions.mode
     STATE.language = app.ctx.language
@@ -597,6 +599,101 @@ def _engine_cell(model: Any, setting: str) -> str:
     return setting if setting != "auto" or dialect is None else f"auto→{dialect.name}"
 
 
+async def _reprobe_node(app: App, model: Any) -> None:
+    """換了節點、模型或新增節點之後，重新探測那個節點，並印出它現在的視窗（與警告）。
+    視窗是節點的事實：探測結果一套用，壓縮門檻、狀態列分母、/context 與子 agent 讀到的就是新的值，不用另外通知它們。"""
+    refresh = getattr(model, "refresh_probe", None)
+    if refresh is None:   # 測試用的假模型沒有探測
+        return
+    info = await refresh()
+    fact = model.window
+    STATE.context_tokens = effective_window(app.ctx, app.cfg)
+    app.console.print(Text(f"· 上下文視窗 {fact.tokens:,} tokens（{fact.label}）", style="dim"))
+    if fact.warning:
+        app.console.print(Text(fact.warning, style="yellow"), soft_wrap=True)
+    elif not info.healthy:   # 這次探測失敗，但視窗沿用了之前的探測結果：仍然要說探測失敗了
+        app.console.print(Text(f"無法探測 {mask_url_password(model.base_url)}（{info.error or '沒有回應'}）", style="yellow"),
+                          soft_wrap=True)
+
+
+_CTX_USAGE = "用法：/model ctx <tokens>（例如 /model ctx 32768 或 /model ctx 32k）"
+
+
+def _parse_tokens(raw: str) -> int | None:
+    """32768 或 32k（k = 1024）；不是數字、小於 1024 都回 None（和 context_tokens 的下限一致）。"""
+    m = re.fullmatch(r"(\d+)\s*([kK]?)", raw.strip())
+    if m is None:
+        return None
+    n = int(m.group(1)) * (1024 if m.group(2) else 1)
+    return n if n >= 1024 else None
+
+
+def _derived_model_name(base: str, n: int, known: tuple[str, ...]) -> tuple[str, str]:
+    """(來源模型, 衍生模型名稱)：<base>-<N/1024>k。base 本身若是之前建的衍生模型（-32k 結尾，而且去掉後綴的名字伺服器上有），
+    就回到原模型再建，名稱不會變成 qwen3-32k-64k。N 不是 1024 的倍數時後綴用 N 本身。"""
+    stripped = re.sub(r"-\d+k$", "", base)
+    root = stripped if stripped != base and stripped in known else base
+    return root, f"{root}-{n // 1024}k" if n % 1024 == 0 else f"{root}-{n}"
+
+
+async def _model_ctx(app: App, pool: Any, args: list[str]) -> Result:
+    """/model ctx <N>：把目前（lead）節點的上下文視窗設成 N tokens。
+
+    Ollama 的 OpenAI 相容介面不能設定視窗，所以先說明會發生什麼並請使用者確認：在伺服器上建立帶 num_ctx 的衍生模型
+    （POST /api/create，這是 penna 唯一會寫伺服器的動作），再把這個節點改用它並重新探測。
+    其他引擎：什麼都不建立，只印出在那個引擎上怎麼設，並重新探測（使用者設好、重啟之後再執行一次就看得到新的值）。"""
+    c = app.console
+    n = _parse_tokens(args[0]) if len(args) == 1 else None
+    if n is None:
+        c.print(Text(_CTX_USAGE, style="yellow"))
+        return Result()
+    model = app.ctx.model
+    dialect = getattr(model, "dialect", None)
+    if dialect is None or not hasattr(model, "refresh_probe"):
+        c.print(Text("目前模型不支援探測或設定上下文視窗", style="yellow"))
+        return Result()
+    if not dialect.create_path:
+        fix = dialect.context_fix.format(n=n) if dialect.context_fix else "這個引擎沒有已知的設定方式，請查它的文件。"
+        c.print(f"{dialect.name} 的上下文視窗要在伺服器端設定，penna 不會代勞。{fix}")
+        c.print(Text("設好並重新啟動之後，再執行一次 /model ctx 或 /model probe，penna 會讀到新的視窗。", style="dim"))
+        await _reprobe_node(app, model)
+        return Result()
+
+    if _refuse_pinned(app, "model"):   # 建好之後要把節點改成新的模型名稱
+        return Result(error=True)
+    base = await model.resolve_name()
+    known = getattr(getattr(model, "last_probe", None), "models", ()) or ()
+    root, new_name = _derived_model_name(base, n, tuple(known))
+    c.print(f"將在 Ollama 伺服器 {mask_url_password(model.base_url)} 上建立衍生模型：\n"
+            f"  名稱     {new_name}\n  來源     {root}\n  num_ctx  {n:,}\n"
+            "這會改動那台伺服器的模型清單；依 Ollama 的設計應該只共用同一份權重，不會複製（未驗證）。\n"
+            f"建立後 penna 改用 {new_name}（只有這次對話）並重新探測視窗。", soft_wrap=True)
+    if not _can_prompt(app):
+        c.print(Text("需要在互動模式確認，沒有建立任何東西。", style="yellow"))
+        return Result()
+    try:
+        answer = (await app.input_layer.ask_choice("建立衍生模型？", [Choice("y", "建立並切換"), Choice("n", "取消")],
+                                                   default="n")).strip().lower()
+    except EOFError:
+        answer = "n"
+    if answer not in ("y", "yes", "是"):
+        c.print(Text("已取消，沒有建立任何東西。", style="dim"))
+        return Result()
+    err = await model.create_context_model(root, new_name, n)
+    if err:
+        c.print(Text(f"建立衍生模型失敗：{err}", style="red"), soft_wrap=True)
+        return Result(error=True)
+    if pool is not None:
+        pool.set_node_model(pool.lead_node_name(), new_name)
+    else:
+        model.name = new_name
+    record_setting(app, "session", "model", base, new_name, "/model ctx")
+    c.print(Text(f"已建立 {new_name}（num_ctx={n:,}）並切換；只有這次對話使用它，要長期使用請 /config set model {new_name}",
+                 style="green"), soft_wrap=True)
+    await _reprobe_node(app, model)
+    return Result()
+
+
 @command("/model", "[名稱]", "顯示或切換模型", "config")
 async def cmd_model(app: App, args: str) -> Result:
     """檢視或切換模型與多節點分流：/model [node|model|node:model | probe | add ... | route <role> <node>]。"""
@@ -624,8 +721,8 @@ async def cmd_model(app: App, args: str) -> Result:
                 ])
             c.print(section(c, "模型節點與角色分流",
                             data_table(["節點", "引擎", "層級", "模型", "位址", "角色"], rows, align="left")))
-            c.print(Text("用法：/model <節點或模型> | /model probe | /model add <名稱> <位址> [模型] [層級] | /model route <角色> <節點>",
-                         style="dim"))
+            c.print(Text("用法：/model <節點或模型> | /model probe | /model add <名稱> <位址> [模型] [層級] | "
+                         "/model route <角色> <節點> | /model ctx <tokens>", style="dim"))
             return Result()
         c.print(f"目前模型：{app.ctx.model.name or '(未設定)'}")
         return Result()
@@ -654,6 +751,9 @@ async def cmd_model(app: App, args: str) -> Result:
         c.print(f"引擎：{info.dialect} | 視窗：{info.context_tokens or '未知'} | 模型：{', '.join(info.models) or '(無)'}")
         return Result()
 
+    if sub == "ctx":   # 要在「把未知的字當成模型名」之前處理；會改模型名稱的那一支自己檢查管理員固定的設定
+        return await _model_ctx(app, pool, parts[1:])
+
     if _refuse_pinned(app, "base_url", "model", "api_key"):
         return Result(error=True)
 
@@ -677,6 +777,7 @@ async def cmd_model(app: App, args: str) -> Result:
         saved = save_local_node(path, nname, pool.configs[nname].to_dict())
         note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
         c.print(Text(f"已新增節點 {nname} → {pool.configs[nname].base_url} [{ntier}] {note}", style="green"))
+        await _reprobe_node(app, pool.models[nname])   # 新節點的引擎與視窗都還不知道
         return Result()
 
     if sub == "route":
@@ -689,17 +790,14 @@ async def cmd_model(app: App, args: str) -> Result:
             return Result()
         node_name, new_model = pool.switch_role(role, target)
         if role == "lead":
-            app.ctx.model = new_model
-            ncfg = pool.configs.get(node_name)
-            if ncfg and ncfg.context_tokens > 0:
-                app.cfg.context_tokens = ncfg.context_tokens
-                app.ctx.compaction = compaction_for(app.cfg)
+            app.ctx.model = new_model   # 壓縮門檻與狀態列分母從這個模型的視窗現算，不用另外更新
         elif role == "classifier" and app.ctx.permissions.classifier is not None:
             app.ctx.permissions.classifier.model = new_model
         saved = save_local_routing(path, role, node_name)
         note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
         c.print(Text(f"已將角色 {role} 分流至節點 {node_name}（{new_model.name or new_model.base_url}）{note}",
                      style="green"))
+        await _reprobe_node(app, new_model)   # 子 agent、壓縮等角色換到的節點，視窗也要是它自己的
         return Result()
 
     if pool is not None:
@@ -710,11 +808,8 @@ async def cmd_model(app: App, args: str) -> Result:
         classifier = getattr(app.ctx.permissions, "classifier", None)
         if classifier is not None and getattr(app.cfg, "classifier_model", "") == "" and not pool.routing.classifier:
             classifier.model = pool.for_role("classifier")
-        ncfg = pool.configs.get(node_name)
-        if ncfg and ncfg.context_tokens > 0:
-            app.cfg.context_tokens = ncfg.context_tokens
-            app.ctx.compaction = compaction_for(app.cfg)
         c.print(f"已切換模型：{name}（節點 {node_name}）")
+        await _reprobe_node(app, new_model)   # 另一個模型的視窗可能不同：重新探測，壓縮門檻與狀態列分母跟著變
         return Result()
 
     app.ctx.model.name = raw
@@ -725,6 +820,7 @@ async def cmd_model(app: App, args: str) -> Result:
     if classifier is not None and getattr(app.cfg, "classifier_model", "") == "":
         classifier.model.name = raw
     c.print(f"已切換模型：{name}")
+    await _reprobe_node(app, app.ctx.model)
     return Result()
 
 
@@ -786,9 +882,15 @@ def _short(path, workdir) -> str:
 def cmd_context(app: App, args: str) -> Result:
     """現在送給模型的上下文：格子圖每格約佔視窗 1%，顏色對應來源；下面列出各來源的明細。"""
     ctx, session, c = app.ctx, app.session, app.console
-    window = getattr(app.cfg, "context_tokens", 0) or 0
-    grid = context_grid(c, context_parts(ctx, session), window, ctx.compaction.summarize_at if window else 0)
+    window = effective_window(ctx, app.cfg)
+    grid = context_grid(c, context_parts(ctx, session), window, ctx.effective_compaction().summarize_at if window else 0)
     parts = [grid, Text("")]
+    fact = window_fact(ctx)
+    if fact is not None:   # 視窗從哪來：引擎回報、使用者設定或預設值；不確定的話連警告一起列出
+        parts.append(Text(f"視窗 {fact.tokens:,} tokens（{fact.label}）", style="dim"))
+        if fact.warning:
+            parts.append(Text(fact.warning, style="yellow"))
+        parts.append(Text(""))
 
     msgs = session.messages
     by_role: dict[str, list[int]] = {}
@@ -1161,8 +1263,16 @@ def apply_config(app: App, key: str, value: Any) -> str:
         ctx.max_turns = value
     elif key in ("context_tokens", "max_query_tokens", "compact_keep_recent", "compact_threshold",
                  "compact_clear_ratio"):
+        if key == "context_tokens":
+            # 這是使用者的設定，不是視窗本身：等於預設值的不算設定（和 Config.from_env 同一條規則）。
+            # 節點的視窗由「設定＋探測結果」現算，壓縮門檻、狀態列分母跟著變，這裡不用另外通知它們
+            cfg.context_explicit = value != DEFAULT_CONTEXT_TOKENS
+            set_pool = getattr(ctx.model_pool, "set_window_setting", None)
+            if set_pool is not None:
+                set_pool(value if cfg.context_explicit else None)
+            elif hasattr(model, "window_setting"):
+                model.window_setting = value if cfg.context_explicit else None
         ctx.compaction = compaction_for(cfg)
-        app.renderer.window = cfg.context_tokens
     elif key == "show_thinking":
         app.renderer.show_thinking = value
     elif key == "language":
@@ -1442,7 +1552,7 @@ async def cmd_settings(app: App, args: str) -> Result:
             ("端點位址", app.cfg.base_url),
             ("API Key", _mask_api_key(app.cfg.api_key)),
             ("模型", app.ctx.model.name or app.cfg.model or "(自動偵測)"),
-            ("上下文視窗", f"{app.cfg.context_tokens:,} tokens"),
+            ("上下文視窗", f"{effective_window(app.ctx, app.cfg):,} tokens"),
             ("分類器", clf_desc),
             ("本機設定檔", str(path)),
         ]

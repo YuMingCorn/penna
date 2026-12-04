@@ -35,6 +35,7 @@ class FakeOllama:
         self.loaded, self.loaded_after_chat, self.model = loaded, loaded_after_chat, model
         self.train_limit, self.ps_status, self.prompt_tokens, self.create, self.down = (
             train_limit, ps_status, prompt_tokens, create, down)
+        self.installed = [model]                   # 伺服器上有的模型；/api/create 會加一個
         self.calls: list[tuple[str, str, bytes]] = []
 
     def to(self, path: str, method: str | None = None) -> list[bytes]:
@@ -47,9 +48,9 @@ class FakeOllama:
             if self.down is not None:
                 raise self.down
             if path == "/v1/models":
-                return httpx.Response(200, json={"data": [{"id": self.model, "owned_by": "library"}]})
+                return httpx.Response(200, json={"data": [{"id": n, "owned_by": "library"} for n in self.installed]})
             if path == "/api/tags":
-                return httpx.Response(200, json={"models": [{"name": self.model}]})
+                return httpx.Response(200, json={"models": [{"name": n} for n in self.installed]})
             if path == "/api/ps":
                 models = [{"name": self.model, "model": self.model, "context_length": self.loaded}] if self.loaded else []
                 return httpx.Response(self.ps_status, json={"models": models})
@@ -57,6 +58,10 @@ class FakeOllama:
                 info = {"model_info": {"qwen3.context_length": self.train_limit}} if self.train_limit else {}
                 return httpx.Response(200, json=info)
             if path == "/api/create":
+                if self.create[0] == 200 and b'"error"' not in self.create[1]:   # 建好了：伺服器多了這個模型，並以 num_ctx 載入
+                    made = json.loads(request.content)
+                    self.model, self.loaded = made["model"], made["parameters"]["num_ctx"]
+                    self.installed.append(self.model)
                 return httpx.Response(self.create[0], content=self.create[1])
             if path.endswith("/chat/completions"):
                 if self.loaded_after_chat:
@@ -69,8 +74,8 @@ class FakeOllama:
             return httpx.Response(404, json={})
         return httpx.MockTransport(handler)
 
-    def model_client(self, **kw) -> OpenAIModel:
-        return OpenAIModel(base_url=URL, api_key="local", model=self.model, transport=self.transport(), **kw)
+    def model_client(self, url: str = URL, **kw) -> OpenAIModel:
+        return OpenAIModel(base_url=url, api_key="local", model=self.model, transport=self.transport(), **kw)
 
 
 def make_ctx(tmp_path, model: OpenAIModel, pool: ModelPool | None = None) -> AgentContext:

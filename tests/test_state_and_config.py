@@ -16,6 +16,7 @@ from penna import context as context_pkg
 from penna.cli.app import build, parse_args, track_state
 from penna.cli.commands import App, dispatch, repetition_config
 from penna.cli.render import Renderer
+from penna.cli.views import effective_window
 from penna.context.compact import CompactionConfig
 from penna.context.config import (CONFIG_FIELD, CONFIG_SPECS, Config, apply_config_overrides,
                                           compaction_for)
@@ -66,8 +67,9 @@ def make_app(workdir: Path, model=None, *, team=None, **cfg_over) -> App:
                        permissions=PermissionEngine.from_strings(workdir, "default"),
                        max_turns=cfg.max_turns, compaction=compaction_for(cfg), language=cfg.language)
     console = Console(force_terminal=False, width=220, file=io.StringIO())
+    # 和 app.py 一樣傳函式：視窗會隨設定與模型節點而變，不能是建立時的快照
     return App(console=console, ctx=ctx, session=Session.create(workdir, persist=False),
-               renderer=Renderer(console, window=cfg.context_tokens), cfg=cfg, team=team)
+               renderer=Renderer(console, window=lambda: effective_window(ctx, cfg)), cfg=cfg, team=team)
 
 
 async def run(app: App, line: str) -> str:

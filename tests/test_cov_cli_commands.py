@@ -507,11 +507,13 @@ async def test_model_add_route_switch_and_errors(tmp_path):
 
     import dataclasses
     pool.configs["fast1"] = dataclasses.replace(pool.configs["fast1"], context_tokens=32_000)
+    pool.apply_window_settings()          # 節點自己的設定改了：重新放給模型
     reset_out(app)
     await dispatch("/model route lead fast1", app)
     assert app.ctx.model is pool.models["fast1"]
-    assert app.cfg.context_tokens == 32_000
-    assert "已將角色 lead 分流至節點 fast1" in out(app)
+    assert app.ctx.window_tokens() == 32_000        # 視窗是節點的事實；不再改寫使用者的設定值 cfg.context_tokens
+    assert app.cfg.context_tokens == 100_000
+    assert "已將角色 lead 分流至節點 fast1" in out(app) and "無法探測" in out(app)   # 探測不到（沒有伺服器）也要說
 
     await dispatch("/model route subagent fast1", app)
     assert pool.role_node_name("subagent") == "fast1"
