@@ -64,3 +64,22 @@ def test_a_fresh_user_env_does_not_make_any_profile_field_explicit(tmp_path, mon
     assert cfg.model_profile == "frontier"
     for field, row in PROFILE_REGISTRY.items():
         assert getattr(cfg, field) == row.frontier, field
+
+
+def test_verify_giga_never_pins_a_profile_registry_variable():
+    """verify-giga 的 PINNED_DEFAULTS 會原樣放進每次評測的環境：釘了登記表的變數就等於明確設定，
+    frontier 的 A/B 比較會被蓋成 local 的值。驗證器刻意不 import agent_harness，所以在這裡核對兩邊。"""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / ".agent" / "skills" / "verify-giga" / "scripts" / "vg_core.py"
+    spec = importlib.util.spec_from_file_location("vg_core_for_env_check", path)
+    vg_core = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = vg_core   # 模組裡的 dataclass 要從 sys.modules 找到自己
+    try:
+        spec.loader.exec_module(vg_core)
+    finally:
+        sys.modules.pop(spec.name, None)
+    pinned = sorted(row.env for row in PROFILE_REGISTRY.values() if row.env in vg_core.PINNED_DEFAULTS)
+    assert not pinned, f"verify-giga 不可釘住登記表的變數：{pinned}"

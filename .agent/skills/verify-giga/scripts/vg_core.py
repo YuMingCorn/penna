@@ -67,9 +67,9 @@ def sha256_file(p: Path) -> str:
 
 # Every behaviour-changing AGENT_* variable read by Config.from_env, pinned to the product default.
 # Never pin with an empty string: AGENT_LANGUAGE="" would switch the language block off.
-# AGENT_REPETITION_GUARD and AGENT_TASK_REMINDER_TURNS are left out on purpose: their default depends on the model
-# profile (local: on / 3, frontier: off / 0, agent_harness/context/config.py PROFILE_DEFAULTS), and any value set here
-# would count as explicit and override that default. AGENT_MODEL_PROFILE=auto lets giga decide as it does for a user.
+# Every variable of agent_harness/context/config.py PROFILE_REGISTRY is left out on purpose: its default depends on the
+# model profile (local or frontier), and any value set here would count as explicit and override that default.
+# agent_harness/tests/test_env_template.py checks this. AGENT_MODEL_PROFILE=auto lets giga decide as it does for a user.
 PINNED_DEFAULTS: dict[str, str] = {
     "AGENT_TEMPERATURE": "0.0", "AGENT_MODE": "default", "AGENT_MAX_TURNS": "100",
     "AGENT_MAX_CONCURRENT_MODEL_CALLS": "2", "AGENT_SHOW_THINKING": "true",
