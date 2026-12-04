@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -230,7 +233,6 @@ def test_check_fn_receives_each_steps_final_text_not_the_raw_stream(tmp_path: Pa
 
 
 @pytest.mark.parametrize("task_id, token_text", [
-    ("compaction_recall", "SERVICE_TOKEN=PORT_8899"),
     ("symbol_ast_nav", "BillingEngine compute_tax"),
     ("subagent_research_offload", "ALPHA BETA alpha beta"),
 ])
@@ -324,21 +326,27 @@ def test_task_splits_partition_the_14_tasks_and_both_suites_are_held_out():
     assert {"coding", "harness"} <= {t.suite for t in search}       # 調校題組也兩邊都有
 
 
-def _run_main(mod, monkeypatch, tmp_path: Path, capsys, *args: str):
-    """跑 main 但不跑模型：run_one 換成只記下題目，回傳固定 token 的結果。回傳（跑過的 task id、stdout、報告）。"""
+def _run_main(mod, monkeypatch, tmp_path: Path, capsys, *args: str, out: Path | None = None, failing=(),
+              result_kw=None, expect_code: int = 0):
+    """跑 main 但不跑模型：run_one 換成只記下題目，回傳固定 token 的結果（failing 裡的 task id 不通過）。
+    回傳（跑過的 task id、stdout、這次新增的那一份報告）。--out 是報告資料夾，每次執行只新增一個檔案。"""
     ran: list[str] = []
 
     def fake_run_one(runner, task, workdir, **kw):
         ran.append(task.id)
-        return mod.RunResult(runner, task.suite, task.id, True, [0], 1.5, "ok", "ok", "", split=task.split,
-                             prompt_tokens=100, completion_tokens=7, done_prompt_tokens=90, done_completion_tokens=7)
+        extra = (result_kw(task) if callable(result_kw) else result_kw) or {}
+        return mod.RunResult(runner, task.suite, task.id, task.id not in failing, [0], 1.5, "ok", "ok", "",
+                             split=task.split, prompt_tokens=100, completion_tokens=7, done_prompt_tokens=90,
+                             done_completion_tokens=7, **extra)
 
     monkeypatch.setattr(mod, "run_one", fake_run_one)
-    config, report = tmp_path / "eval.json", tmp_path / "report.json"
+    config, report_dir = tmp_path / "eval.json", out or tmp_path / "reports"
     config.write_text("{}", encoding="utf-8")
-    argv = ["--config", str(config), "--out", str(report), "--save-traces", str(tmp_path / "traces"), *args]
-    assert mod.main(argv) == 0
-    return ran, capsys.readouterr().out, json.loads(report.read_text(encoding="utf-8"))
+    before = set(report_dir.glob("*.json")) if report_dir.is_dir() else set()
+    argv = ["--config", str(config), "--out", str(report_dir), "--save-traces", str(tmp_path / "traces"), *args]
+    assert mod.main(argv) == expect_code
+    (new,) = set(report_dir.glob("*.json")) - before
+    return ran, capsys.readouterr().out, json.loads(new.read_text(encoding="utf-8"))
 
 
 def test_default_split_runs_only_search_tasks(tmp_path: Path, monkeypatch, capsys):
@@ -392,3 +400,284 @@ def test_claude_results_have_unknown_tokens_and_the_line_says_so():
     partial = mod.RunResult("giga", "harness", "t2", False, [124], 2.0, "timeout", "bad", "", tokens_partial=True,
                             prompt_tokens=5, completion_tokens=1)
     assert "[partial tokens]" in mod.format_result_line(partial)
+
+
+# ---------------------------------------------------------------------------
+# 報告只增不改、sha / 模型 / trace 路徑、--enforce、門檻單一來源、CHEAT 移除、compaction_recall
+# ---------------------------------------------------------------------------
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_script(rel: str, name: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_each_run_writes_a_new_report_file_and_never_touches_an_earlier_one(tmp_path: Path, monkeypatch, capsys):
+    mod = _load_eval_module()
+    out = tmp_path / "reports"
+    _run_main(mod, monkeypatch, tmp_path, capsys, out=out)
+    (first,) = list(out.glob("*.json"))
+    before = first.read_bytes()
+    _run_main(mod, monkeypatch, tmp_path, capsys, out=out)
+    after = list(out.glob("*.json"))
+    assert len(after) == 2 and first in after and first.read_bytes() == before
+
+
+def test_write_new_report_never_reuses_a_name(tmp_path: Path):
+    mod = _load_eval_module()
+    p1 = mod.write_new_report(tmp_path, "run1", {"n": 1})
+    p2 = mod.write_new_report(tmp_path, "run1", {"n": 2})       # 同一個名字（同一秒、同一個後綴）也不能蓋掉
+    assert p1 != p2 and json.loads(p1.read_text(encoding="utf-8"))["n"] == 1
+    assert json.loads(p2.read_text(encoding="utf-8"))["n"] == 2
+
+
+def test_out_pointing_at_an_existing_json_file_is_refused_not_overwritten(tmp_path: Path):
+    mod = _load_eval_module()
+    old = tmp_path / "report.json"
+    old.write_text("{}", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        mod.main(["--out", str(old), "--config", str(tmp_path / "none.json")])
+    assert exc.value.code == 2 and old.read_text(encoding="utf-8") == "{}"
+
+
+def test_report_names_the_harness_source_the_model_and_the_trace_paths_of_every_run(tmp_path: Path, monkeypatch, capsys):
+    mod = _load_eval_module()
+
+    def fields(task):
+        return {"model": "m-x", "harness_source_sha": "abc123def456", "trace_paths": [f"/saved/{task.id}/traces/run-1"]}
+
+    _, _, report = _run_main(mod, monkeypatch, tmp_path, capsys, result_kw=fields)
+    assert report["harness_source_sha"] == "abc123def456" and report["model"] == "m-x"
+    for r in report["results"]:
+        assert (r["model"], r["harness_source_sha"]) == ("m-x", "abc123def456")
+        assert r["trace_paths"] == [f"/saved/{r['task_id']}/traces/run-1"]
+
+
+def test_a_report_over_runs_of_two_sources_lists_both_instead_of_picking_one(tmp_path: Path, monkeypatch, capsys):
+    mod = _load_eval_module()
+
+    def fields(task):
+        return {"model": "m", "harness_source_sha": "aaa111aaa111" if task.suite == "coding" else "bbb222bbb222"}
+
+    _, _, report = _run_main(mod, monkeypatch, tmp_path, capsys, result_kw=fields)
+    assert report["harness_source_sha"] == "aaa111aaa111,bbb222bbb222"
+
+
+def test_enforce_exit_code_follows_the_gates(tmp_path: Path, monkeypatch, capsys):
+    mod = _load_eval_module()
+    # search 題組：harness 8 題、coding 2 題。7/8 = 0.875 過 0.85；兩題失敗 6/8 = 0.75 不過；coding 1/2 = 0.5 不過 0.90
+    one_harness = {"agents_md_load"}
+    two_harness = {"agents_md_load", "memory_roundtrip"}
+    _run_main(mod, monkeypatch, tmp_path, capsys, "--enforce", failing=one_harness, expect_code=0)
+    _, out, report = _run_main(mod, monkeypatch, tmp_path, capsys, "--enforce", failing=two_harness, expect_code=1)
+    assert "harness" in out and "0.85" in out                     # 說出哪一道門檻沒過
+    assert [g["suite"] for g in report["gates"] if not g["passed"]] == ["harness"]
+    _run_main(mod, monkeypatch, tmp_path, capsys, "--enforce", failing={"bugfix_slug"}, expect_code=1)
+    _run_main(mod, monkeypatch, tmp_path, capsys, failing=two_harness, expect_code=0)    # 不加 --enforce 只報告
+
+
+def test_enforce_with_no_gated_suite_fails_because_nothing_was_checked(tmp_path: Path, monkeypatch, capsys):
+    mod = _load_eval_module()
+    _run_main(mod, monkeypatch, tmp_path, capsys, "--runner", "claude", expect_code=0)
+    _run_main(mod, monkeypatch, tmp_path, capsys, "--runner", "claude", "--enforce", expect_code=1)
+
+
+def test_the_old_enforce_gates_flag_is_gone_not_aliased():
+    mod = _load_eval_module()
+    with pytest.raises(SystemExit) as exc:
+        mod.main(["--enforce-gates"])
+    assert exc.value.code == 2
+
+
+def test_gate_thresholds_live_in_one_place(tmp_path: Path, monkeypatch, capsys):
+    mod = _load_eval_module()                                       # 先載入：記分卡 import 到的 eval_closeness 就是這個物件
+    sc = _load_script("scripts/test_scorecard.py", "test_scorecard_gates")
+
+    def report(coding: float, harness: float) -> dict:
+        return {"summary": {"giga": {"by_suite": {"coding": {"pass_at_1": coding}, "harness": {"pass_at_1": harness}}}}}
+
+    assert mod.GATES == {"coding": 0.90, "harness": 0.85}
+    assert sc.evaluate_scorecard(eval_report=report(0.90, 0.85))[0]
+    assert not sc.evaluate_scorecard(eval_report=report(0.90, 0.84))[0]
+    monkeypatch.setitem(mod.GATES, "harness", 0.5)                  # 只改一處，記分卡與 --enforce 都跟著變
+    assert sc.evaluate_scorecard(eval_report=report(0.90, 0.6))[0]
+    _run_main(mod, monkeypatch, tmp_path, capsys, "--enforce", failing={"agents_md_load", "memory_roundtrip"})
+
+
+def test_audit_never_calls_a_run_that_skipped_a_named_tool_cheating(tmp_path: Path):
+    audit = _load_script("scripts/audit_live_traces.py", "audit_live_traces_mod")
+    runs = [
+        # 失敗的題、沒有任何 telemetry：舊版照樣寫「passed without invoking …」
+        {"runner": "giga", "task_id": "symbol_ast_nav", "passed": False, "duration_s": 3.0, "telemetry": {}},
+        {"runner": "giga", "task_id": "mcp_stdio_echo", "passed": True, "duration_s": 3.0,
+         "telemetry": {"turns": 2, "tool_sequence": ["Read"]}},
+        {"runner": "giga", "task_id": "subagent_research_offload", "passed": True, "duration_s": 3.0,
+         "telemetry": {"turns": 2, "subagent_spawns": 0}},
+    ]
+    path = tmp_path / "r.json"
+    path.write_text(json.dumps({"results": runs}), encoding="utf-8")
+    text = audit.audit(path)
+    assert "CHEAT" not in text and "BYPASS" not in text
+    assert "No anomalies detected" in text
+    runs.append({"runner": "giga", "task_id": "x", "passed": True, "duration_s": 99.0, "telemetry": {"turns": 12}})
+    path.write_text(json.dumps({"results": runs}), encoding="utf-8")
+    assert "HIGH TURN COUNT (x)" in audit.audit(path)               # 真正的異常檢查（迴圈、工具錯誤）照舊
+
+
+def test_audit_picks_the_newest_report_by_name_when_none_is_given(tmp_path: Path):
+    audit = _load_script("scripts/audit_live_traces.py", "audit_live_traces_mod2")
+    for name in ("20261203-100000-aaaa.json", "20261204-090000-bbbb.json", "20261203-235959-cccc.json"):
+        (tmp_path / name).write_text("{}", encoding="utf-8")
+    assert audit.latest_report(tmp_path).name == "20261204-090000-bbbb.json"
+    with pytest.raises(SystemExit):
+        audit.latest_report(tmp_path / "empty")
+
+
+# ---- compaction_recall -----------------------------------------------------------------------------------------
+
+def _write_trace(wd: Path, rows: list[dict]) -> None:
+    d = wd / ".agent" / "traces" / "run-1"
+    d.mkdir(parents=True)
+    lines = [json.dumps({"seq": i + 1, "ts": 0, "agent": "lead", **r}) for i, r in enumerate(rows)]
+    (d / "events.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _read(call_id: str, path: str) -> dict:
+    return {"type": "tool_call", "id": call_id, "name": "Read", "args": {"file_path": path}}
+
+
+def test_compaction_recall_passes_only_when_the_final_answer_has_the_token_and_the_config_output_left_the_context(
+        tmp_path: Path):
+    mod = _load_eval_module()
+    task = next(t for t in mod.TASKS if t.id == "compaction_recall")
+    reads = [_read("c1", "config.txt"), _read("c2", "notes/part_1.txt")]
+    no_op_clear = [{"type": "compaction_started", "kind": "clear", "reason": "threshold", "tokens_before": 9000},
+                   {"type": "compaction_done", "kind": "clear", "tokens_before": 9000, "tokens_after": 800}]
+    final = ["done", "PORT_8899"]
+
+    def run(name: str, rows: list[dict] | None, answers: list[str]) -> tuple[bool, str]:
+        wd = tmp_path / name
+        wd.mkdir()
+        if rows is not None:
+            _write_trace(wd, rows)
+        return task.check_fn(wd, answers)
+
+    ok, detail = run("no_trace", None, final)
+    assert not ok and "compaction" in detail                       # 沒有 trace：不算通過
+    assert not run("no_op_clear", [*reads, *no_op_clear], final)[0]    # 只有「清掉 0 筆」的 clear，沒有 compaction_cleared
+    cleared = {"type": "compaction_cleared", "tool_call_ids": ["c1"]}
+    assert run("cleared", [*reads, *no_op_clear, cleared], final)[0]
+    assert not run("answer1", [*reads, cleared], ["the token is PORT_8899", "I do not know"])[0]   # 只看最後一步的答案
+    other = {"type": "compaction_cleared", "tool_call_ids": ["c2"]}
+    assert not run("other_file", [*reads, other], final)[0]        # 清掉的是別的檔，config.txt 的輸出還在上下文
+    summary = {"type": "compaction_done", "kind": "summary", "tokens_before": 30000, "tokens_after": 900}
+    assert run("summary", [*reads, summary], final)[0]             # 摘要壓縮也算：細節只剩摘要裡的一句話
+
+
+def test_compaction_recall_is_a_two_step_conversation_whose_fixture_can_cross_its_thresholds():
+    mod = _load_eval_module()
+    task = next(t for t in mod.TASKS if t.id == "compaction_recall")
+    assert [s.cont for s in task.steps] == [False, True]            # 第二步接續同一段對話，上下文才會一路累積
+    assert {t.id for t in mod.TASKS if any(s.cont for s in t.steps)} == {"compaction_recall"}   # 其他題靠新對話
+    # 視窗、門檻、模型類型都由題目自己明說：不靠預設值，壓縮規則改成「視窗比例、再用門檻封頂」之後也照樣觸發
+    assert task.env["AGENT_MODEL_PROFILE"] == "local"
+    window = int(task.env["AGENT_CONTEXT_TOKENS"])
+    clear, summary = (int(task.env[k]) for k in ("AGENT_COMPACT_CLEAR_TOKENS", "AGENT_COMPACT_SUMMARY_TOKENS"))
+    ratio = float(task.env["AGENT_COMPACT_THRESHOLD"])
+    assert clear < summary
+    assert window >= 200_000 and summary <= window * ratio         # 視窗夠大，比例算出的門檻不會比明說的門檻低
+    assert clear <= window // 10                                    # 清除門檻只要視窗的 1/10，連很小的清除比例也頂得住
+    files = task.files
+    assert "PORT_8899" in files["config.txt"] and len(files["config.txt"]) > 200      # 清除只換掉超過 200 字元的輸出
+    filler = sum(len(v) for k, v in files.items() if k != "config.txt") // 4         # 約 4 字元 1 token
+    assert filler > clear                                           # 光是檔案內容就越過清除門檻
+    assert filler + 8_000 < summary                                 # 加上最大的固定開銷（約 7.9k）仍低於摘要門檻：只清除，不會每輪都摘要
+    assert "PORT_8899" not in " ".join(s.prompt for s in task.steps)
+
+
+def test_continue_and_the_task_env_reach_giga_only_where_the_task_asks_for_them(tmp_path: Path, monkeypatch):
+    mod = _load_eval_module()
+    for key in ("AGENT_CONTEXT_TOKENS", "AGENT_COMPACT_CLEAR_TOKENS", "AGENT_COMPACT_SUMMARY_TOKENS",
+                "AGENT_COMPACT_THRESHOLD", "AGENT_MODEL_PROFILE"):
+        monkeypatch.delenv(key, raising=False)
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_run(cmd, **kw):
+        calls.append((list(cmd), dict(kw.get("env") or {})))
+        return subprocess.CompletedProcess(cmd, 0, _stream(_done("x")), "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    task, wd = _task(mod, tmp_path, "compaction_recall")
+    _run_giga(mod, task, wd)
+    (cmd1, env1), (cmd2, env2) = calls
+    assert "--continue" not in cmd1 and "--continue" in cmd2
+    assert set(task.env) == {"AGENT_CONTEXT_TOKENS", "AGENT_COMPACT_CLEAR_TOKENS", "AGENT_COMPACT_SUMMARY_TOKENS",
+                             "AGENT_COMPACT_THRESHOLD", "AGENT_MODEL_PROFILE"}
+    for env in (env1, env2):
+        assert all(env[key] == value for key, value in task.env.items())
+    calls.clear()
+    other, other_wd = _task(mod, tmp_path, "bugfix_slug")
+    _run_giga(mod, other, other_wd)
+    cmd, env = calls[0]                                            # 之後的呼叫是這題自己的 pytest 檢查
+    assert "--continue" not in cmd and "AGENT_COMPACT_CLEAR_TOKENS" not in env
+
+
+def _recall_against_the_stub(mod, tmp_path: Path, monkeypatch, task):
+    """用 vg_stub 的假模型伺服器真的跑一次 giga 子行程（離線）；回傳 RunResult。"""
+    vg_stub = _load_script(".agent/skills/verify-giga/scripts/vg_stub.py", "vg_stub_for_eval")
+    for key in list(os.environ):                                    # 不讓使用者自己的 giga 設定、金鑰、家目錄混進來
+        if key.upper().startswith(("AGENT_", "OPENAI_", "GIGA_")):
+            monkeypatch.delenv(key)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("GIGA_HOME", str(tmp_path / "giga_home"))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    reads = ["config.txt", *sorted(p for p in task.files if p != "config.txt")]
+    turns = [{"tool_calls": [{"name": "Read", "arguments": {"file_path": p}}]} for p in reads]
+    turns += [{"text": "done"}, {"text": "The token is PORT_8899"}]     # 第一步讀完全部檔案；第二步憑記憶答
+    stub = vg_stub.ScriptedStub(turns)
+    stub.start()
+    try:
+        wd = mod._prepare_dir(task, tmp_path, "giga")
+        return mod.run_one("giga", task, wd, timeout=120, claude_bin=Path("claude"), base_url=stub.base_url,
+                           api_key="stub-key", model="stub-model-x", save_traces_dir=tmp_path / "saved")
+    finally:
+        stub.stop()
+
+
+def test_compaction_recall_against_the_stub_leaves_a_compaction_in_the_trace(tmp_path: Path, monkeypatch):
+    mod = _load_eval_module()
+    task = next(t for t in mod.TASKS if t.id == "compaction_recall")
+    res = _recall_against_the_stub(mod, tmp_path, monkeypatch, task)
+    assert res.passed, res.check_detail
+    assert res.step_status == ["done", "done"]
+    (trace,) = [Path(p) for p in res.trace_paths]                   # 兩步同一段對話、同一個 trace 資料夾
+    assert trace.is_dir() and (tmp_path / "saved") in trace.parents
+    manifest = json.loads((trace / "manifest.json").read_text(encoding="utf-8"))
+    assert re.fullmatch(r"[0-9a-f]{12}", res.harness_source_sha) and res.harness_source_sha == manifest["harness_source_sha"]
+    assert res.model == "stub-model-x"
+    rows = [json.loads(line) for line in (trace / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    cleared = [r for r in rows if r["type"] == "compaction_cleared"]
+    assert cleared and cleared[0]["tool_call_ids"] and any(r["type"] == "compaction_done" for r in rows)
+
+
+def test_with_thresholds_above_the_context_the_same_stub_run_has_no_compaction_and_fails(tmp_path: Path, monkeypatch):
+    import dataclasses
+
+    mod = _load_eval_module()
+    real = next(t for t in mod.TASKS if t.id == "compaction_recall")
+    # 同樣明說視窗與門檻（不靠預設值：預設值之後會變），只是門檻遠高於這段對話的約 25k tokens；
+    # 視窗也放大：門檻若改成「視窗比例、再用上限封頂」，視窗小時比例算出的清除點可能低到進入這段對話
+    task = dataclasses.replace(real, env={**real.env, "AGENT_CONTEXT_TOKENS": "2000000",
+                                          "AGENT_COMPACT_CLEAR_TOKENS": "100000",
+                                          "AGENT_COMPACT_SUMMARY_TOKENS": "150000"})
+    res = _recall_against_the_stub(mod, tmp_path, monkeypatch, task)
+    assert not res.passed and "recalled_PORT_8899=True" in res.check_detail    # 答案對，但壓縮根本沒發生
+    rows = [json.loads(line) for p in res.trace_paths for line in (Path(p) / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert not any(r["type"].startswith("compaction") for r in rows)

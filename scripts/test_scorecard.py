@@ -1,7 +1,7 @@
 """Unified quality scorecard for GIGA_Harness.
 
 Aggregates JUnit XML (test pass rate & duration), coverage.py JSON (overall and
-core-module line + branch coverage), and optional live eval_closeness_report.json
+core-module line + branch coverage), and optional live eval_closeness report (one <run-id>.json from temp/eval_closeness/)
 (pass@1, pass^k, Closeness, latency p50/p95, failure taxonomy) into a single
 machine-checked JSON + Markdown scorecard.
 """
@@ -14,6 +14,15 @@ import sys
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+# 通過率門檻只在 eval_closeness.GATES 定義一份（--enforce 也用它）。這支腳本可能由 importlib 以路徑載入，
+# scripts/ 不一定在 sys.path 上，所以先暫時加進去再拿掉，不留下副作用
+_HERE = str(Path(__file__).resolve().parent)
+sys.path.insert(0, _HERE)
+try:
+    from eval_closeness import GATES
+finally:
+    sys.path.remove(_HERE)
 
 CORE_MODULES = (
     "runtime/loop.py",
@@ -162,22 +171,15 @@ def evaluate_scorecard(
     if eval_report is not None:
         giga = (eval_report.get("summary") or {}).get("giga") or {}
         by_suite = giga.get("by_suite") or {}
-        if "coding" in by_suite:
-            rate = float(by_suite["coding"].get("pass_at_1", by_suite["coding"].get("rate", 0.0))) * 100.0
-            gates.append(GateResult(
-                name="live_eval_coding_pass_at_1",
-                measured=f"{rate:.1f}%",
-                target=">= 90.0%",
-                passed=rate >= 90.0,
-            ))
-        if "harness" in by_suite:
-            rate = float(by_suite["harness"].get("pass_at_1", by_suite["harness"].get("rate", 0.0))) * 100.0
-            gates.append(GateResult(
-                name="live_eval_harness_pass_at_1",
-                measured=f"{rate:.1f}%",
-                target=">= 85.0%",
-                passed=rate >= 85.0,
-            ))
+        for suite, target in GATES.items():
+            if suite in by_suite:
+                rate = float(by_suite[suite].get("pass_at_1", by_suite[suite].get("rate", 0.0)))
+                gates.append(GateResult(
+                    name=f"live_eval_{suite}_pass_at_1",
+                    measured=f"{rate * 100:.1f}%",
+                    target=f">= {target * 100:.1f}%",
+                    passed=rate >= target,    # 都用 0 到 1 的比例比，不乘 100 再比，免得浮點誤差讓剛好等於門檻的值沒過
+                ))
     all_ok = all(g.passed for g in gates) if gates else False
     return all_ok, gates
 
@@ -216,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="GIGA_Harness unified quality scorecard")
     p.add_argument("--junit", default="", help="Path to pytest JUnit XML")
     p.add_argument("--coverage", default="", help="Path to coverage.py JSON report")
-    p.add_argument("--eval", dest="eval_path", default="", help="Path to eval_closeness_report.json")
+    p.add_argument("--eval", dest="eval_path", default="", help="Path to one eval_closeness report (a <run-id>.json under temp/eval_closeness/)")
     p.add_argument("--line-target", type=float, default=95.0)
     p.add_argument("--branch-target", type=float, default=90.0)
     p.add_argument("--out-json", default="temp/scorecard.json")

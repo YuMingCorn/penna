@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -155,6 +156,75 @@ def check_env(child_env: dict[str, str]) -> dict[str, str]:
 
 def recorded_env(env: dict[str, str]) -> dict[str, str]:
     return {k: env[k] for k in RECORDABLE if k in env}
+
+
+# --------------------------------------------------------------------------- --out directory lock
+
+LOCK_NAME = ".verify-giga.lock"
+if IS_WINDOWS:
+    import msvcrt
+
+    def _try_lock(fd: int) -> bool:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+
+    def _unlock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _try_lock(fd: int) -> bool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        return True
+
+    def _unlock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+class OutDirBusy(RuntimeError):
+    """Another verify_giga process holds the --out directory."""
+
+
+@contextmanager
+def out_dir_lock(out_dir: Path):
+    """Exclusive, non-blocking lock on an --out directory for the whole run. The operating system drops it when the
+    holder exits or is killed, so a crash leaves nothing stuck. It fails fast instead of waiting: a run lasts minutes
+    to hours, and a waiting second run would then overwrite results.json and runs/<task>__t<N> of the first one.
+    The holder is described in a side file, because a byte-range lock on Windows stops other processes from reading
+    the lock file itself. This is a local copy of agent_harness/utils/file_lock.py on purpose: the verifier must not
+    import the package it verifies (--giga-src may point at another version)."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    owner = out_dir / (LOCK_NAME + ".owner")
+    fd = os.open(out_dir / LOCK_NAME, os.O_RDWR | os.O_CREAT)
+    if not _try_lock(fd):
+        os.close(fd)
+        try:
+            who = json.loads(owner.read_text(encoding="utf-8"))
+            held = f"pid {who.get('pid')}, started {who.get('started')}, command: {who.get('command')}"
+        except (OSError, ValueError):
+            held = "its owner is not recorded"
+        raise OutDirBusy(f"{out_dir} is in use by another verify_giga run ({held}). Wait for it to finish or pick "
+                         f"another --out. This run did not start and wrote nothing.")
+    try:
+        owner.write_text(json.dumps({"pid": os.getpid(), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                     "command": " ".join(sys.argv[1:3])}), encoding="utf-8")
+        yield
+    finally:
+        try:
+            owner.unlink()      # before the unlock, so a new holder's file is never removed by the old one
+        except OSError:
+            pass
+        _unlock(fd)
+        os.close(fd)
 
 
 # --------------------------------------------------------------------------- filesystem helpers
@@ -404,6 +474,68 @@ def compute_metrics(main_events: list[dict], sub_sessions: list[list[dict]], *, 
     m["subagent_sessions"] = len(sub_sessions)
     m["subagent_turns"] = sum(1 for s in sub_sessions for e in s if e.get("type") == "turn_start")
     return m
+
+
+# --------------------------------------------------------------------------- trace (agent_harness/runtime/trace.py)
+
+def _trace_rows(trace_dir: Path) -> list[dict]:
+    try:
+        text = (trace_dir / "events.jsonl").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    rows = []
+    for line in text.splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue    # the last line of a killed process can be cut off
+    return rows
+
+
+def trace_summary(traces_root: Path) -> dict:
+    """What the harness itself recorded about a run: the source hash, the model, the guards and every model call.
+    traces_root holds one <run-id>/ folder per main session (the copy of .agent/traces). A missing trace gives
+    empty values, never a guess.
+    - harness_source_sha: manifest.json and every process_start (a resumed session logs one per process); more than
+      one value are all listed, comma separated.
+    - model: the model of the first lead `request` record.
+    - guards: `guards` of the first lead `request` record (the harness writes its switches there; the keys are
+      the harness's business, this function copies the dict as it is). Only when no request carries it, the
+      `guards` of process_start, then of manifest.json. Missing is {}.
+    - model_calls, prompt_tokens, completion_tokens, model_seconds: sums over every `model_call` record, all agents
+      and roles, so compaction summaries, classifier and hook calls count (the session log omits those)."""
+    shas: set[str] = set()
+    model, guards, start_guards, manifest_guards = "", {}, {}, {}
+    calls = prompt = completion = 0
+    seconds = 0.0
+    dirs = sorted(d for d in Path(traces_root).iterdir() if d.is_dir()) if Path(traces_root).is_dir() else []
+    for d in dirs:
+        try:
+            manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = {}
+        shas.add(str(manifest.get("harness_source_sha") or ""))
+        if isinstance(manifest.get("guards"), dict):
+            manifest_guards = manifest_guards or manifest["guards"]
+        for r in _trace_rows(d):
+            kind = r.get("type")
+            if kind == "process_start":
+                shas.add(str(r.get("harness_source_sha") or ""))
+                if isinstance(r.get("guards"), dict):
+                    start_guards = start_guards or r["guards"]
+            elif kind == "request" and r.get("agent", "lead") == "lead":
+                model = model or str(r.get("model") or "")
+                if isinstance(r.get("guards"), dict) and not guards:
+                    guards = r["guards"]
+            elif kind == "model_call":
+                calls += 1
+                usage = r.get("usage") or {}
+                prompt += int(usage.get("prompt_tokens") or 0)
+                completion += int(usage.get("completion_tokens") or 0)
+                seconds += float(r.get("duration_s") or 0)
+    return {"harness_source_sha": ",".join(sorted(shas - {""})), "model": model, "guards": guards or start_guards or manifest_guards,
+            "model_calls": calls, "prompt_tokens": prompt, "completion_tokens": completion,
+            "model_seconds": round(seconds, 3)}
 
 
 # --------------------------------------------------------------------------- cleanup registry

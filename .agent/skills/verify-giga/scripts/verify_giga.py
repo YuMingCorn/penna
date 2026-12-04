@@ -1,7 +1,9 @@
 #!/usr/bin/env python
 """verify_giga.py: drive `giga -p` in throw-away git repos and judge the result by file state.
 
-Subcommands: doctor, drive, eval, cleanup, selftest, scan-secret. Run `verify_giga.py <sub> --help`.
+Subcommands: doctor, drive, eval, compare, cleanup, selftest, scan-secret. Run `verify_giga.py <sub> --help`.
+doctor, drive and eval take an exclusive lock on their --out folder for the whole run: a second run on the same --out
+exits with code 4 before it writes anything. `compare` reads two or more eval outputs and prints a per-task table.
 Standard library only. The API key is read in-process from the JSON config and passed to the child only as the
 environment variable OPENAI_API_KEY. It is never printed, never put on a command line and never written anywhere.
 """
@@ -23,10 +25,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from vg_core import (DEFAULT_GIGA_SRC, EVIDENCE_ROOT, REPO_ROOT, Endpoint, build_child_env, check_env,  # noqa: E402
-                     cleanup_state, compute_metrics, default_python, fingerprint, is_lead, launch_giga, load_endpoint,
-                     make_repo, new_run_id, owner_alive, read_events, recorded_env, repo_head, rmtree, run_git,
-                     split_sessions, write_files, write_state)
+from vg_compare import CompareError, compare, format_compare, load_output, output_labels  # noqa: E402
+from vg_core import (DEFAULT_GIGA_SRC, EVIDENCE_ROOT, REPO_ROOT, Endpoint, OutDirBusy, build_child_env,  # noqa: E402
+                     check_env, cleanup_state, compute_metrics, default_python, fingerprint, is_lead, launch_giga,
+                     load_endpoint, make_repo, new_run_id, out_dir_lock, owner_alive, read_events, recorded_env,
+                     repo_head, rmtree, run_git, split_sessions, trace_summary, write_files, write_state)
 from vg_stub import ScriptedStub  # noqa: E402
 from vg_tasks import TASKS, Ctx, CheckResult, Fixture, Task  # noqa: E402
 
@@ -37,10 +40,35 @@ INFRA_RX = re.compile(r"\b429\b|rate.?limit|RESOURCE_EXHAUSTED|connection (?:err
                       r"\b40[123]\b|authentication|invalid.?api.?key|permission.?denied.{0,20}key|"
                       r"credit balance|insufficient.?quota|billing", re.I)
 DEFAULT_THRESHOLDS = Path(__file__).resolve().parent / "task5_thresholds.json"
+EXIT_OUT_BUSY = 4   # another verify_giga run holds the --out folder
 
 
 def jdump(obj, path: Path) -> None:
-    Path(path).write_text(json.dumps(obj, indent=1, ensure_ascii=False, default=str), encoding="utf-8")
+    """Atomic where it can be: `compare` may read results.json while an eval rewrites it after every run.
+    On Windows os.replace raises PermissionError while a reader holds the target open (Python's open() does not share
+    delete access). A long eval must not die because of a reader, so retry briefly and then write in place."""
+    path = Path(path)
+    text = json.dumps(obj, indent=1, ensure_ascii=False, default=str)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(0.05 * (attempt + 1))
+    path.write_text(text, encoding="utf-8")
+    tmp.unlink(missing_ok=True)
+
+
+def locked(label: str, out: Path, fn) -> int:
+    """Run fn() with the exclusive --out lock held; refuse (exit code 4) when another run holds it."""
+    try:
+        with out_dir_lock(out):
+            return fn()
+    except OutDirBusy as e:
+        print(f"{label} refused: {e}", file=sys.stderr)
+        return EXIT_OUT_BUSY
 
 
 # ============================================================================ doctor
@@ -273,6 +301,10 @@ def run_task_once(task: Task, *, python: Path, giga_src: Path, endpoint: Endpoin
             shutil.copy2(p, sdir / p.name)
             copied.append(sdir / p.name)
         main_s, sub_s = split_sessions(copied)
+        traces = repo / ".agent" / "traces"     # what the harness recorded itself: source sha, model, guards, every model call
+        if traces.is_dir():
+            shutil.copytree(traces, out_dir / "traces", dirs_exist_ok=True)
+        rec["trace"] = trace_summary(out_dir / "traces")
         main_events = [e for p in main_s for e in read_events(p)]
         metrics = compute_metrics(main_events, [read_events(p) for p in sub_s], timed_out=res.timed_out,
                                   exit_code=res.exit_code, seconds=res.seconds)
@@ -350,9 +382,15 @@ def fmt_list(vals) -> str:
 
 
 def write_results(out: Path, header: dict, runs: list[dict]) -> None:
+    ident = output_labels(header, runs)     # recorded by the harness itself, so `compare` can label the output
+    header = {**header, "harness_source_sha": ident["harness_source_sha"], "model": ident["model"],
+              "guards": ident["guards"]}
     jdump({"header": header, "runs": runs}, out / "results.json")
     L = ["# verify-giga eval results", "",
          f"- giga source: `{header['giga_src']}`", f"- fingerprint: `{header['fingerprint']}`",
+         f"- harness_source_sha (from the trace): `{header['harness_source_sha'] or '-'}`",
+         f"- model (from the trace): `{header['model'] or '-'}`",
+         f"- guards (from the trace): `{json.dumps(header['guards']) if header['guards'] else '-'}`",
          f"- repo HEAD: `{header['repo_head']}`", f"- python: `{header['python']}`",
          f"- model endpoint: {header['endpoint']}", f"- trials per task: {header['trials']}",
          f"- started: {header['started']}", ""]
@@ -433,10 +471,13 @@ def set_aside(out_dir: Path) -> Path | None:
 
 
 def cmd_eval(args) -> int:
+    out = Path(args.out).resolve() if args.out else EVIDENCE_ROOT / new_run_id("eval")
+    return locked("eval", out, lambda: _run_eval(args, out))
+
+
+def _run_eval(args, out: Path) -> int:
     python = Path(args.python).resolve()
     giga_src = Path(args.giga_src).resolve()
-    run_id = new_run_id("eval")
-    out = Path(args.out).resolve() if args.out else EVIDENCE_ROOT / run_id
     out.mkdir(parents=True, exist_ok=True)
     endpoint = None if args.stub else load_endpoint(Path(args.config))
     ok, report = run_doctor(python, giga_src, endpoint, out)
@@ -461,6 +502,7 @@ def cmd_eval(args) -> int:
     header = {"giga_src": str(giga_src), "fingerprint": report["fingerprint"], "repo_head": repo_head(),
               "python": str(python), "endpoint": "stub (scripted)" if args.stub else
               f"{endpoint.base_url} model={endpoint.model} context_tokens={endpoint.context_tokens}",
+              "model": "stub" if args.stub else endpoint.model,   # fallback; the trace of each run is what write_results trusts
               "trials": args.trials, "started": time.strftime("%Y-%m-%d %H:%M:%S"), "stub": args.stub, "opts": opts}
     runs: list[dict] = []
     kept = launched = invalid_in_a_row = 0
@@ -566,8 +608,12 @@ def cmd_drive(args) -> int:
         turns = json.loads(Path(args.stub_script).read_text(encoding="utf-8"))
     else:
         endpoint = load_endpoint(Path(args.config))
-    run_id = new_run_id("drive")
-    out_dir = Path(args.out).resolve() if args.out else EVIDENCE_ROOT / run_id
+    out_dir = Path(args.out).resolve() if args.out else EVIDENCE_ROOT / new_run_id("drive")
+    return locked("drive", out_dir, lambda: _run_drive(args, python, giga_src, task, endpoint, turns, out_dir))
+
+
+def _run_drive(args, python: Path, giga_src: Path, task: Task, endpoint: Endpoint | None, turns: list | None,
+               out_dir: Path) -> int:
     ok, report = run_doctor(python, giga_src, endpoint, out_dir)
     print_doctor(report)
     if not ok:
@@ -591,10 +637,29 @@ def cmd_drive(args) -> int:
 def cmd_doctor(args) -> int:
     endpoint = None if args.stub else load_endpoint(Path(args.config))
     out = Path(args.out).resolve() if args.out else EVIDENCE_ROOT / new_run_id("doctor")
-    ok, report = run_doctor(Path(args.python).resolve(), Path(args.giga_src).resolve(), endpoint, out)
-    print_doctor(report)
-    print(f"report: {out / 'doctor.json'}")
-    return 0 if ok else 1
+
+    def run() -> int:
+        ok, report = run_doctor(Path(args.python).resolve(), Path(args.giga_src).resolve(), endpoint, out)
+        print_doctor(report)
+        print(f"report: {out / 'doctor.json'}")
+        return 0 if ok else 1
+
+    return locked("doctor", out, run)
+
+
+def cmd_compare(args) -> int:
+    """Read-only: needs no lock. results.json is replaced atomically (see jdump), so an eval that is still running is safe to read."""
+    try:
+        cmp = compare([load_output(p) for p in args.outputs])
+    except CompareError as e:
+        print(f"compare: {e}", file=sys.stderr)
+        return 2
+    print(format_compare(cmp))
+    jpath = Path(args.json_out) if args.json_out else EVIDENCE_ROOT / f"{new_run_id('compare')}.json"
+    jpath.parent.mkdir(parents=True, exist_ok=True)
+    jdump(cmp, jpath)
+    print(f"json: {jpath}")
+    return 0
 
 
 def cmd_cleanup(args) -> int:
@@ -747,6 +812,11 @@ def main(argv=None) -> int:
     p.add_argument("--out")
     p.set_defaults(fn=cmd_eval)
 
+    p = sub.add_parser("compare", help="per-task table of two or more eval outputs (first = baseline), plus JSON")
+    p.add_argument("outputs", nargs="+", help="an eval --out folder (or its results.json), two or more")
+    p.add_argument("--json-out", help="where to write the machine-readable result (default: temp/verify-giga/<timestamp>-compare-<id>.json)")
+    p.set_defaults(fn=cmd_compare)
+
     p = sub.add_parser("cleanup", help="remove leftover temp repos and homes of crashed runs; evidence is kept")
     p.add_argument("--evidence-root", default=str(EVIDENCE_ROOT))
     p.add_argument("--run-id")
@@ -770,6 +840,8 @@ def main(argv=None) -> int:
         ap.error("give --config (real model) or --stub / --stub-script")
     if args.cmd == "cleanup" and not (args.all or args.run_id):
         ap.error("give --run-id or --all")
+    if args.cmd == "compare" and len(args.outputs) < 2:
+        ap.error("give two or more eval outputs to compare")
     return args.fn(args)
 
 

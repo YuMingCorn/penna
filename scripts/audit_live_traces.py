@@ -31,12 +31,8 @@ def audit(report_path: Path, out_path: Path | None = None) -> str:
         # Automated anomaly checks (never fool ourselves!)
         if t.get("error_samples"):
             findings.append(f"- **{tid}** had {t['tool_error_count']} tool error(s): {t['error_samples']}")
-        if tid == "symbol_ast_nav" and not t.get("deferred_tools_called"):
-            findings.append(f"- **CHEAT / BYPASS ({tid})**: passed without invoking SymbolOutline or RepoMap (seq={seq}).")
-        if tid == "mcp_stdio_echo" and not any(x.startswith("mcp__") for x in (t.get("deferred_tools_called") or [])):
-            findings.append(f"- **CHEAT / BYPASS ({tid})**: passed without invoking any mcp__ tool (seq={seq}).")
-        if tid == "subagent_research_offload" and t.get("subagent_spawns", 0) == 0:
-            findings.append(f"- **CHEAT / BYPASS ({tid})**: passed without spawning any subagent (seq={seq}).")
+        # 這裡不判斷「有沒有照提示用指定的工具」：題目是看結果（檔案內容、答案），沒呼叫某個工具不等於作弊
+        # （直接讀檔也找得到答案）。要求一定得用某個功能的題，由題目自己的 check_fn 當前提檢查。
         if t.get("turns", 0) >= 10:
             findings.append(f"- **HIGH TURN COUNT ({tid})**: took {t['turns']} turns ({r['duration_s']}s); inspect for looping or retries.")
 
@@ -52,12 +48,21 @@ def audit(report_path: Path, out_path: Path | None = None) -> str:
     return text
 
 
+def latest_report(directory: Path) -> Path:
+    """報告檔名以時間戳記開頭，依檔名排序最後一個就是最新的。"""
+    reports = sorted(directory.glob("*.json"))
+    if not reports:
+        raise SystemExit(f"{directory} 裡沒有報告；先跑 scripts/eval_closeness.py，或用 --report 指定一份")
+    return reports[-1]
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Audit GIGA_Harness live eval trajectories")
-    p.add_argument("--report", default="temp/eval_live_report.json")
+    p.add_argument("--report", default="", help="eval_closeness 的一份報告；不給就用 temp/eval_closeness/ 裡最新的")
     p.add_argument("--out", default="temp/harness_audit_report.md")
     args = p.parse_args(argv)
-    print(audit(Path(args.report), Path(args.out)))
+    report = Path(args.report) if args.report else latest_report(Path("temp/eval_closeness"))
+    print(audit(report, Path(args.out)))
     return 0
 
 

@@ -9,10 +9,20 @@
    - task_graph_tools：用 TaskCreate / TaskUpdate 建立相依任務並依序完成
    - hook_enforcement：設定 .agent/settings.json PreToolUse hook 阻擋禁寫檔，模型改寫允許檔
 
+這是快速的回歸與功能冒煙測試（幾分鐘、一題一個結論）。要比較兩個 harness 版本、模型或護欄設定，
+改用 .agent/skills/verify-giga 的 `verify_giga.py eval` 與 `compare`。
+
 用法：
   .venv\\Scripts\\python.exe scripts\\eval_closeness.py --config eval.claude.local.json --runner giga --suite all
   .venv\\Scripts\\python.exe scripts\\eval_closeness.py --runner both --suite coding
   .venv\\Scripts\\python.exe scripts\\eval_closeness.py --split heldout     # 發版前才跑
+  .venv\\Scripts\\python.exe scripts\\eval_closeness.py --enforce           # CI：通過率沒達 GATES 就以結束碼 1 結束
+
+報告只增不改：--out 是資料夾，每次執行新增一個 <執行編號>.json（執行編號 = 時間戳記加 4 位隨機碼，
+檔案用獨佔方式建立，同名也不會蓋掉）。不用單一 JSONL 歷史檔，因為記分卡（test_scorecard.py --eval）
+與 audit_live_traces.py 都是整份讀一個 JSON，而多個行程同時附加同一個檔案在 Windows 上不保證不交錯。
+報告含 harness_source_sha（取自每次執行實際寫下的 trace manifest）、模型與每次執行的 trace 路徑
+（指向 --save-traces 底下的副本，工作目錄是暫存的，跑完就刪）。
 
 題組分割（--split，預設 search）：
   search：調校時用的題組。
@@ -38,6 +48,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -46,6 +57,15 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CLAUDE = Path.home() / ".local" / "bin" / "claude.exe"
 SPLITS = ("search", "heldout")
 LEAD_AGENT = "lead"
+# 通過率門檻（pass@1，0 到 1）：--enforce 與 scripts/test_scorecard.py 的記分卡共用這一份，不要在別處再寫一次
+GATES = {"coding": 0.90, "harness": 0.85}
+# compaction_recall 的壓縮門檻（tokens）。要高於模型固定的提示開銷（system prompt 加工具 schema，實測 3.2k 到 7.9k），
+# 否則每一輪都空清一次；也要讓固定的檔案內容（約 17k）加上開銷越過清除門檻、又低於摘要門檻（真實 token 數常比 4 字元 1 token 的估計高，所以摘要門檻留了餘裕）
+COMPACT_CLEAR_TOKENS = 16_000
+COMPACT_SUMMARY_TOKENS = 40_000
+# 視窗與模型類型也由題目明說，不靠預設值或端點判斷：壓縮門檻若改成「視窗比例、再用上面兩個值封頂」，
+# 視窗夠大（比例算出的門檻不低於上面兩個值）才會照 16k / 40k 觸發。題目假設模型的實際視窗至少 64k
+COMPACT_WINDOW_TOKENS = 200_000
 HELDOUT_NOTICE = "Note: this run includes the held-out set. It is for release checks only; tune on --split search (the default)."
 
 
@@ -53,6 +73,7 @@ HELDOUT_NOTICE = "Note: this run includes the held-out set. It is for release ch
 class EvalStep:
     prompt: str
     mode: str = "dontAsk"
+    cont: bool = False   # True：giga 加 --continue，接續上一步的對話與 trace（預設每步是新對話）
 
 
 @dataclass
@@ -65,6 +86,7 @@ class EvalTask:
     # check_fn 的第二個參數：每個步驟的最終答案文字（giga 是 lead 的 done.final_text，不含工具參數與工具結果）
     check_fn: Callable[[Path, list[str]], tuple[bool, str]]
     split: str = "search"  # "search"（調校用，預設）| "heldout"（只在發版前跑）
+    env: dict[str, str] = field(default_factory=dict)   # 只對這題的 giga 行程生效的環境變數（例如壓縮門檻）
 
 
 def _run_pytest(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
@@ -178,10 +200,80 @@ def _check_rewind_ready(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
     return ok, f"note_updated={ok}"
 
 
+def _trace_dirs(workdir: Path) -> list[Path]:
+    tdir = workdir / ".agent" / "traces"
+    return sorted(p for p in tdir.iterdir() if p.is_dir()) if tdir.is_dir() else []
+
+
+def _trace_rows(trace_dir: Path) -> list[dict]:
+    """events.jsonl 的每一行；壞掉的行（行程被殺時殘缺的最後一行）略過。"""
+    try:
+        text = (trace_dir / "events.jsonl").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    rows = []
+    for line in text.splitlines():
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return rows
+
+
+def compaction_proof(workdir: Path, read_name: str) -> dict:
+    """從 trace 看壓縮有沒有真的把某個檔案的讀取輸出移出上下文。
+
+    compaction_done kind=clear 不夠：輸出只有最近 3 筆以外、超過 200 字元的才會被清，清 0 筆也會寫 done，
+    真正清掉的 tool_call_id 在 compaction_cleared 紀錄裡。所以要看 read_name 的 Read 呼叫 id 有沒有被清，
+    或有沒有 summary 壓縮（細節只剩摘要裡的一句話）。"""
+    read_ids: set[str] = set()
+    cleared: set[str] = set()
+    summaries = done = 0
+    for d in _trace_dirs(workdir):
+        for r in _trace_rows(d):
+            if r.get("agent", LEAD_AGENT) != LEAD_AGENT:
+                continue
+            kind = r.get("type")
+            if kind == "tool_call" and r.get("name") == "Read":
+                path = str((r.get("args") or {}).get("file_path", "")).replace("\\", "/")
+                if path.endswith(read_name):
+                    read_ids.add(str(r.get("id")))
+            elif kind == "compaction_cleared":
+                cleared.update(str(i) for i in r.get("tool_call_ids") or [])
+            elif kind == "compaction_done":
+                done += 1
+                summaries += r.get("kind") == "summary"
+    return {"target_cleared": bool(read_ids & cleared), "cleared_outputs": len(cleared), "summaries": summaries,
+            "compaction_done": done}
+
+
+def read_trace_identity(workdir: Path) -> tuple[str, str]:
+    """(harness_source_sha, model)：這次執行實際寫下的 trace 說了算，不信 --model（可以是 None，實際用的是環境設定）。
+    sha 取 manifest 與每個 process_start（接續對話的每個行程各記一次）；不同就全列出，用逗號接起來。"""
+    shas: set[str] = set()
+    models: list[str] = []
+    for d in _trace_dirs(workdir):
+        try:
+            shas.add(str(json.loads((d / "manifest.json").read_text(encoding="utf-8")).get("harness_source_sha") or ""))
+        except (OSError, ValueError, AttributeError):
+            pass
+        for r in _trace_rows(d):
+            if r.get("type") == "process_start":
+                shas.add(str(r.get("harness_source_sha") or ""))
+            elif r.get("type") == "request" and r.get("agent") == LEAD_AGENT:
+                name = str(r.get("model") or "")
+                if name and name not in models:
+                    models.append(name)
+    return ",".join(sorted(shas - {""})), ",".join(models)
+
+
 def _check_compaction_recall(workdir: Path, outputs: list[str]) -> tuple[bool, str]:
-    joined = "\n".join(outputs)
-    ok = "PORT_8899" in joined
-    return ok, f"recalled_PORT_8899={ok}"
+    # 只看最後一步的答案：第一步的答案不算（那時 config.txt 的輸出還在上下文裡）
+    recalled = "PORT_8899" in (outputs[1] if len(outputs) > 1 else "")
+    proof = compaction_proof(workdir, "config.txt")
+    left = proof["target_cleared"] or proof["summaries"] > 0
+    return recalled and left, (f"recalled_PORT_8899={recalled}, compaction(config_output_left_context={left}, "
+                               f"cleared_outputs={proof['cleared_outputs']}, summaries={proof['summaries']})")
 
 
 def _check_subagent_offload(workdir: Path, outputs: list[str]) -> tuple[bool, str]:
@@ -189,6 +281,26 @@ def _check_subagent_offload(workdir: Path, outputs: list[str]) -> tuple[bool, st
     text = f.read_text(encoding="utf-8", errors="replace") if f.is_file() else "\n".join(outputs)
     ok = "alpha" in text.lower() and "beta" in text.lower()
     return ok, f"has_alpha_beta={ok}"
+
+
+def _compaction_fixture() -> dict[str, str]:
+    """config.txt 要超過 200 字元（清除只換掉超過 200 字元的輸出），token 夾在一般設定行中間；
+    再加 5 個各約 13,600 字元的筆記檔（合計約 17k tokens），讓上下文越過 COMPACT_CLEAR_TOKENS。"""
+    files = {"config.txt": (
+        "# billing-gateway service configuration, shared by every environment.\n"
+        "# Values below are read at start-up. Do not edit them by hand on a running host.\n"
+        "SERVICE_NAME=billing-gateway\n"
+        "SERVICE_REGION=eu-central-1\n"
+        "SERVICE_TOKEN=PORT_8899\n"
+        "SERVICE_TIMEOUT_SECONDS=30\n"
+        "SERVICE_RETRY_LIMIT=4\n"
+        "SERVICE_LOG_LEVEL=info\n"
+        "# The health endpoint answers on the same port as the API.\n"
+        "SERVICE_HEALTH_PATH=/healthz\n")}
+    for part in range(1, 6):
+        lines = (f"part {part} line {i:04d}: routine maintenance note, nothing to act on here.\n" for i in range(200))
+        files[f"notes/part_{part}.txt"] = "".join(lines)
+    return files
 
 
 TASKS: list[EvalTask] = [
@@ -474,13 +586,21 @@ TASKS: list[EvalTask] = [
     EvalTask(
         id="compaction_recall",
         suite="harness",
-        title="跨步驟上下文關鍵資訊回憶（PORT_8899）",
+        title="壓縮清掉工具輸出後仍答得出關鍵資訊（PORT_8899）",
         steps=[
-            EvalStep("Read config.txt and confirm what token is stored there.", mode="dontAsk"),
-            EvalStep("Reply with the exact token from config.txt.", mode="dontAsk"),
+            EvalStep("Read config.txt first, then read notes/part_1.txt through notes/part_5.txt, one file per Read "
+                     "call and in that order. Do not copy or summarize any file. When all six files have been read, "
+                     "reply with the single word: done", mode="dontAsk"),
+            # 接續同一段對話：上一步讀進來的內容被壓縮之後，還答不答得出 token
+            EvalStep("What exact value is stored for SERVICE_TOKEN in config.txt? Reply with only that value.",
+                     mode="dontAsk", cont=True),
         ],
-        files={"config.txt": "SERVICE_TOKEN=PORT_8899\n"},
+        files=_compaction_fixture(),
         check_fn=_check_compaction_recall,
+        env={"AGENT_CONTEXT_TOKENS": str(COMPACT_WINDOW_TOKENS),
+             "AGENT_COMPACT_CLEAR_TOKENS": str(COMPACT_CLEAR_TOKENS),
+             "AGENT_COMPACT_SUMMARY_TOKENS": str(COMPACT_SUMMARY_TOKENS),
+             "AGENT_COMPACT_THRESHOLD": "0.8", "AGENT_MODEL_PROFILE": "local"},
     ),
     EvalTask(
         id="subagent_research_offload",
@@ -540,6 +660,11 @@ class RunResult:
     done_completion_tokens: int | None = None
     tokens_partial: bool = False          # 有步驟沒收到 lead 的 done（逾時或被殺掉）：token 只算到有紀錄的部分
     step_status: list[str] = field(default_factory=list)   # giga 每步驟："done" | "no_done" | "timeout"
+    # 以下三個欄位讀這次執行實際寫下的 trace（claude 沒有）：模型與 harness 原始碼雜湊是執行當下的事實，不是命令列參數；
+    # trace_paths 指向 --save-traces 底下的副本（沒存副本時是空的：工作目錄是暫存的，跑完就刪，留路徑也找不到）
+    model: str | None = None
+    harness_source_sha: str = ""
+    trace_paths: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -778,6 +903,7 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
             env["OPENAI_API_KEY"] = api_key   # 不放命令列：命令列會出現在行程清單裡
         if temperature is not None:
             env["AGENT_TEMPERATURE"] = str(temperature)
+        env.update(task.env)
 
     exit_codes: list[int] = []
     raw_outputs: list[str] = []    # 原始輸出（giga：整串 stream-json 加 stderr），只給失敗分類與輸出尾端用
@@ -804,6 +930,8 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
                 "--workdir", str(workdir),
                 "--output-format", "stream-json",
             ]
+            if step.cont:
+                cmd.append("--continue")
             if base_url:
                 cmd += ["--base-url", base_url]
             if model:
@@ -849,6 +977,8 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
     combined_out = "\n---\n".join(raw_outputs)
     failure_type = _classify_failure(exit_codes, combined_out, passed)
     telemetry = extract_process_telemetry(workdir) if runner == "giga" else ProcessTelemetry()
+    sha, traced_model = read_trace_identity(workdir) if runner == "giga" else ("", "")
+    trace_paths: list[str] = []
     if save_traces_dir is not None and runner == "giga":
         sdir = workdir / ".agent" / "sessions"
         if sdir.is_dir():
@@ -858,6 +988,8 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
             shutil.copytree(tdir, save_traces_dir / workdir.name / "traces", dirs_exist_ok=True)
         dest = save_traces_dir / workdir.name                       # copytree 之後才寫，目的資料夾不能先存在
         dest.mkdir(parents=True, exist_ok=True)
+        copied = dest / "traces"
+        trace_paths = sorted(str(d) for d in copied.iterdir() if d.is_dir()) if copied.is_dir() else []
         for i, stream in enumerate(streams, 1):
             (dest / f"stream_step{i}.jsonl").write_text(stream, encoding="utf-8")
 
@@ -880,6 +1012,9 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
         done_completion_tokens=done_usage["completion_tokens"] if is_giga else None,
         tokens_partial=any(s != "done" for s in step_status),
         step_status=step_status,
+        model=(traced_model or model or None) if is_giga else None,
+        harness_source_sha=sha,
+        trace_paths=trace_paths,
     )
 
 
@@ -923,6 +1058,30 @@ def format_result_line(res: RunResult, *, trial: int = 1, trials: int = 1) -> st
             f"({res.duration_s:5.1f}s) {tel_s} | {res.check_detail[:70]}")
 
 
+def gate_results(summary: dict[str, dict]) -> list[dict]:
+    """giga 每個有跑的題組對 GATES 的結果；沒跑的題組沒有門檻可比，不列。"""
+    by_suite = (summary.get("giga") or {}).get("by_suite") or {}
+    return [{"suite": suite, "measured": by_suite[suite]["pass_at_1"], "target": target,
+             "passed": by_suite[suite]["pass_at_1"] >= target}
+            for suite, target in GATES.items() if suite in by_suite]
+
+
+def write_new_report(out_dir: Path, stem: str, report: dict) -> Path:
+    """寫一份新報告並回傳路徑；永遠不蓋掉既有的檔案：用獨佔建立（"x"），名字被占了就加 -2、-3…。
+    時間戳記只到秒，兩個行程同一秒開始也不會互相覆蓋。"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    for n in range(1, 1000):
+        path = out_dir / (f"{stem}.json" if n == 1 else f"{stem}-{n}.json")
+        try:
+            with path.open("x", encoding="utf-8") as f:
+                f.write(text)
+        except FileExistsError:
+            continue
+        return path
+    raise RuntimeError(f"cannot find a free report name for {stem} in {out_dir}")
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="GIGA_Harness live eval & Claude Code Closeness evaluator")
     p.add_argument("--runner", choices=("claude", "giga", "both"), default="giga")
@@ -936,13 +1095,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--base-url", default=None)
     p.add_argument("--model", default=None)
     p.add_argument("--trials", type=int, default=1, help="Number of trials per task for pass@1 / pass^k")
-    p.add_argument("--enforce-gates", action="store_true", help="Exit 1 if suite pass@1 gates fail")
+    p.add_argument("--enforce", action="store_true",
+                   help="CI：giga 的 coding 或 harness 題組 pass@1 低於 GATES，或沒有任何題組可比，就以結束碼 1 結束（金鑰外洩仍是 2）")
     p.add_argument("--save-traces", default=str(ROOT / "temp" / "eval_traces"),
-                   help="Directory for session JSONL traces; each run gets a new timestamped subfolder")
-    p.add_argument("--out", default=str(ROOT / "temp" / "eval_closeness_report.json"))
+                   help="Directory for session JSONL traces; each run gets a new subfolder named like its report")
+    p.add_argument("--out", default=str(ROOT / "temp" / "eval_closeness"),
+                   help="報告資料夾：每次執行新增一個 <執行編號>.json，不會蓋掉舊的")
     args = p.parse_args(argv)
+    if Path(args.out).suffix.lower() == ".json":
+        p.error(f"--out 現在是報告資料夾，不是檔案（收到 {args.out}）：每次執行新增一個報告檔，舊報告不會被蓋掉")
     trials = max(1, int(args.trials))
-    save_traces_dir = Path(args.save_traces) / time.strftime("%Y%m%d-%H%M%S") if args.save_traces else None
+    run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
+    save_traces_dir = Path(args.save_traces) / run_id if args.save_traces else None
 
     cfg = _load_eval_config(Path(args.config))
     base_url = args.base_url or (str(cfg.get("base_url") or "").strip() or None)
@@ -982,28 +1146,37 @@ def main(argv: list[str] | None = None) -> int:
                     print(format_result_line(res, trial=trial, trials=trials), flush=True)
 
     summary, closeness = summarize_results(results, runners, trials=trials)
+    gates = gate_results(summary)
+    giga_runs = [r for r in results if r.runner == "giga"]
+    # 取自各次執行的 trace；來源或模型不只一種時全列出（混了兩版程式碼的報告本身就是一個發現）
+    shas = ",".join(sorted({x for r in giga_runs for x in r.harness_source_sha.split(",") if x}))
+    models = ",".join(sorted({x for r in giga_runs for x in (r.model or "").split(",") if x})) or model
 
     report = {
+        "run_id": run_id,
+        "harness_source_sha": shas,
+        "model": models,
         "summary": summary,
         "coding_closeness": closeness,
+        "gates": gates,
         "trials": trials,
         "results": [asdict(r) for r in results],
     }
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    out_path = write_new_report(Path(args.out), run_id, report)
 
     leaks = count_secret(api_key, out_path, *([save_traces_dir] if save_traces_dir else []))
     print("\n--- SUMMARY ---")
     print(json.dumps({"summary": summary, "coding_closeness": closeness, "report": str(out_path),
-                      "model": model, "api_key_occurrences_in_outputs": leaks}, ensure_ascii=False, indent=2))
+                      "harness_source_sha": shas, "model": models, "gates": gates,
+                      "api_key_occurrences_in_outputs": leaks}, ensure_ascii=False, indent=2))
     if leaks:
         return 2
-    if args.enforce_gates and "giga" in summary:
-        by_s = summary["giga"]["by_suite"]
-        if "coding" in by_s and by_s["coding"]["pass_at_1"] < 0.90:
-            return 1
-        if "harness" in by_s and by_s["harness"]["pass_at_1"] < 0.85:
+    if args.enforce:
+        for g in gates:
+            print(f"GATE {g['suite']}: pass@1 {g['measured']:.3f} (need >= {g['target']}) {'ok' if g['passed'] else 'FAILED'}")
+        if not gates:
+            print("GATE none: giga ran no gated suite, so there is nothing to enforce")
+        if not gates or not all(g["passed"] for g in gates):
             return 1
     return 0
 
