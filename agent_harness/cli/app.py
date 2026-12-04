@@ -39,6 +39,8 @@ from ..runtime.loop import AgentContext, PermissionResult, query, session_end, s
 from ..model.client import OpenAIModel
 from ..model.dialect import window_warning
 from ..permission.engine import MODES, MODE_ALIASES, PermissionEngine, normalize_mode
+from ..permission.trust import (Trust, TrustDecision, TrustStore, WorkspaceRiskSummary, scan_workspace_risks,
+                                without_project_dotenv)
 from ..cli.render import STOP_LABELS, JsonOutput, Renderer, fmt_args, safe, status_line, task_status_bits
 from ..context.session import Session
 from ..context.settings import load_settings, local_settings_path
@@ -62,11 +64,18 @@ def track_state(e: ev.Event) -> None:
 
 
 def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Session, Config]:
-    load_env()
+    # args.restricted 由信任閘門（amain）設定：受限模式不載入專案的 .env、command / http hook、編輯後檢查、
+    # MCP 伺服器與端點設定；使用者層設定、說明檔與 Skill 照常。沒設定時（直接呼叫 build）完整載入。
+    restricted = bool(getattr(args, "restricted", False))
+    if restricted:
+        with without_project_dotenv():
+            load_env()
+    else:
+        load_env()
     cfg = Config.from_env()
     if args.workdir:
         cfg.workdir = Path(args.workdir).expanduser().resolve()
-    settings = load_settings(cfg.workdir)
+    settings = load_settings(cfg.workdir, restrict_project=restricted)
     if settings.managed_error:
         raise SystemExit(f"管理員設定檔無法使用：{settings.managed_error}\n"
                          "少了它，IT 設定的規則與稽核紀錄都不會生效，所以 giga 不啟動。請聯絡 IT。")
@@ -398,63 +407,79 @@ async def run_once(prompt: str, ctx: AgentContext, session: Session, renderer: R
     return done
 
 
-def ensure_workspace_trust(workdir: Path, console: Console, *, store=None,
-                           explicit_trust: bool = False, interactive: bool | None = None,
-                           input_fn=None) -> bool:
-    """開啟專案前的資料夾信任閘門：在載入專案 .env、settings.json hooks 與說明檔之前詢問。"""
+def _risk_lines(console: Console, risks: WorkspaceRiskSummary) -> Text:
+    """風險清單，一項一行。內容來自專案檔案、不可信：當成純文字加上去（不解析 Rich 標記），印不出的字元換掉。"""
+    out = Text()
+    for line in risks.bullets():
+        out.append(f"  · {safe(console, line)}\n")
+    return out
+
+
+def _restricted_notice(console: Console, root: Path, risks: WorkspaceRiskSummary, how_to_trust: str) -> None:
+    """受限模式的通知，一次印完：略過了什麼，以及怎麼信任。"""
+    note = Text(f"受限模式：{safe(console, str(root))}\n這個資料夾還沒有信任，已略過它會自動執行的內容與端點設定：\n",
+                style="yellow")
+    note.append_text(_risk_lines(console, risks))
+    note.append(f"聊天、讀寫檔案、說明檔與 Skill 照常可用。{how_to_trust}")
+    console.print(note)
+
+
+def _ask_trust(console: Console, root: Path, risks: WorkspaceRiskSummary, input_fn) -> str:
+    """列出風險並詢問；回傳小寫的答案。Ctrl-C 與 EOF 當作沒回答（空字串＝預設的受限）。"""
     from rich.panel import Panel
     from ..cli.render import ACCENT
-    from ..permission.trust import TrustStore, scan_workspace_risks
 
+    body = Text(f"你是否信任這個專案資料夾？\n\n  {safe(console, str(root))}\n\n"
+                "它帶有下列設定，信任後 GIGA_Harness 才會執行或採用：\n")
+    body.append_text(_risk_lines(console, risks))
+    body.append("\n  [1 / y] 信任並記住（寫入使用者層的 trust.json）\n"
+                "  [2 / s] 僅本次對話信任\n"
+                "  [3 / n] 不信任（預設）：以受限模式繼續，略過上面這些；聊天、讀寫檔案、說明檔與 Skill 照常")
+    console.print(Panel(body, title="工作區信任確認 · GIGA_Harness", border_style=ACCENT, expand=False,
+                        padding=(1, 2)))
+    try:
+        console.print("請選擇 [1/y, 2/s, 3/n]（預設 3）：", end="")
+        return ((input_fn or input)() or "").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        console.print()
+        return ""
+
+
+def ensure_workspace_trust(workdir: Path, console: Console, *, store=None,
+                           explicit_trust: bool = False, interactive: bool | None = None,
+                           input_fn=None) -> TrustDecision:
+    """開啟專案前的資料夾信任閘門：在載入專案 .env、settings.json 與說明檔之前執行。
+
+    沒有啟動風險（command / http hook、編輯後檢查、MCP 伺服器、端點覆寫）的資料夾直接開，不問。有風險而且還沒信任：
+    互動模式詢問（預設不信任）；非互動（-p、web、stdin 不是終端機）不問，直接受限並通知一次怎麼信任。
+    受限是繼續執行不是離開：結果的 restricted 為 True 時，build() 略過專案的那些項目。"""
     root = Path(workdir).expanduser().resolve()
     env_trust = os.environ.get("AGENT_TRUST", "").strip().lower() in ("1", "true", "yes", "on")
     if explicit_trust or env_trust:
-        return True
+        return TrustDecision(Trust.SESSION, WorkspaceRiskSummary(root))
     store = store or TrustStore.load()
     if store.is_trusted(root):
-        return True
+        return TrustDecision(Trust.REMEMBERED, WorkspaceRiskSummary(root))
 
-    summary = scan_workspace_risks(root)
-    is_tty = sys.stdin.isatty() if interactive is None else interactive
-    if not is_tty:
-        console.print(Text(
-            f"資料夾尚未信任：{root}\n"
-            "非互動模式不會自動載入未信任專案的 hooks 或設定。請先以互動模式開啟一次，或加上 --trust / AGENT_TRUST=1。",
-            style="yellow",
-        ))
-        return False
+    risks = scan_workspace_risks(root)
+    if not risks.has_risks:
+        return TrustDecision(Trust.OPEN, risks)
+    if not (sys.stdin.isatty() if interactive is None else interactive):
+        _restricted_notice(console, root, risks, "要載入這些設定，請加上 --trust 或設定 AGENT_TRUST=1。")
+        return TrustDecision(Trust.RESTRICTED, risks)
 
-    lines = [
-        f"你是否信任這個專案資料夾的內容？\n\n  {root}\n",
-        "信任後，GIGA_Harness 會載入這個資料夾內的專案設定、shell hooks、說明檔與 Skill。",
-    ]
-    bullets = summary.bullets()
-    if bullets:
-        lines.append("\n偵測到的專案檔案：")
-        for b in bullets:
-            lines.append(f"  · {b}")
-    lines.append("\n  [1 / y] 信任此資料夾並記住（寫入 .agent/trust.json）")
-    lines.append("  [2 / s] 僅本次對話信任")
-    lines.append("  [3 / n] 不信任並離開（預設）")
-    console.print(Panel("\n".join(lines), title="工作區信任確認 · GIGA_Harness",
-                        border_style=ACCENT, expand=False, padding=(1, 2)))
-
-    reader = input_fn or input
-    try:
-        console.print("請選擇 [1/y, 2/s, 3/n]（預設 n）：", end="")
-        ans = (reader() or "").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        return False
-
-    if ans in ("1", "y", "yes"):
-        store.trust(root)
-        console.print(Text(f"· 已信任並記錄至 {store.path}", style="green"))
-        return True
-    if ans in ("2", "s", "session"):
+    answer = _ask_trust(console, root, risks, input_fn)
+    if answer in ("1", "y", "yes"):
+        if store.trust(root):
+            console.print(Text(f"· 已信任並記錄至 {store.path}", style="green"))
+            return TrustDecision(Trust.REMEMBERED, risks)
+        console.print(Text(f"· 無法寫入 {store.path}，只有這次對話信任這個資料夾。", style="yellow"))
+        return TrustDecision(Trust.SESSION, risks)
+    if answer in ("2", "s", "session"):
         console.print(Text("· 僅本次對話信任此資料夾。", style="dim"))
-        return True
-    console.print(Text("已取消開啟未信任的資料夾。", style="dim"))
-    return False
+        return TrustDecision(Trust.SESSION, risks)
+    _restricted_notice(console, root, risks, "之後要信任這個資料夾，請輸入 /trust add 後重新啟動 giga。")
+    return TrustDecision(Trust.RESTRICTED, risks)
 
 
 async def settle_other_nodes(ctx: AgentContext) -> None:
@@ -477,22 +502,29 @@ async def amain(argv=None) -> int:
         console.print("用文字編輯器打開它，填好 OPENAI_BASE_URL（和需要的話 OPENAI_API_KEY）後執行 giga。")
         return 0
     target_workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
-    if not ensure_workspace_trust(target_workdir, console, explicit_trust=bool(args.trust),
-                                  interactive=False if args.prompt else None):
-        return 1
-    if args.shortcut:   # 信任閘門已經問過（或用了 --trust）：建立捷徑就是決定之後常用這個資料夾，所以記住信任
+    # -p、web 與 stdin 不是終端機時沒有人可以問：通知印在 stderr（-p 的 text 模式 stdout 是給回答的）
+    non_interactive = bool(args.prompt or args.web) or not sys.stdin.isatty()
+    decision = ensure_workspace_trust(target_workdir, Console(highlight=False, stderr=True) if non_interactive
+                                      else console, explicit_trust=bool(args.trust), interactive=not non_interactive)
+    args.restricted = decision.restricted   # 受限不是離開：build() 略過專案的 hook、MCP 伺服器與端點設定
+    if args.shortcut:
         if not args.web:
             raise SystemExit("--shortcut 要和 giga web 一起用：giga web --shortcut")
-        from ..permission.trust import TrustStore
         from .shortcut import ShortcutError, create_shortcut
         try:
             path = create_shortcut(target_workdir)
         except ShortcutError as e:
             console.print(Text(str(e), style="red"))
             return 1
-        TrustStore.load().trust(target_workdir)
         console.print(f"已在桌面建立捷徑：{path}")
-        console.print("已記住信任這個資料夾，從捷徑開啟時不會再詢問。")
+        if decision.granted:   # 只有明確信任過才記住：建立捷徑本身不是信任，不然 web 不詢問，就等於默默永久信任
+            if TrustStore.load().trust(target_workdir):
+                console.print("已記住信任這個資料夾，從捷徑開啟時不會再詢問。")
+            else:
+                console.print(Text("無法寫入信任清單，從捷徑開啟時可能要再信任一次。", style="yellow"))
+        elif decision.restricted:
+            console.print(Text("這個資料夾含有未信任的設定（見上方說明），沒有記住信任，從捷徑開啟時仍是受限模式。"
+                               "要信任它，請加上 --trust 再建立一次捷徑。", style="yellow"))
         console.print("點兩下就會開啟瀏覽器，處理這個資料夾裡的檔案。關掉黑色視窗就會結束 giga。")
         return 0
     try:

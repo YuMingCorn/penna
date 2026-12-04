@@ -187,10 +187,13 @@ async def test_single_shot_prompt_starting_with_a_skill_name_loads_the_skill(iso
     assert [(u["name"], u["via"]) for u in _usage_lines(work)] == [("release", "slash")]
 
 
-async def test_single_shot_in_an_untrusted_workspace_does_not_load_the_project_skill(isolated_env, monkeypatch):
+async def test_single_shot_in_restricted_mode_still_loads_the_project_skill(isolated_env, monkeypatch):
+    """沒信任、專案帶 command hook：受限模式只略過 hook、MCP 與端點設定；skill 只是文字，照常載入，giga 照常回答。"""
     work = isolated_env
     monkeypatch.delenv("AGENT_TRUST", raising=False)
     _skill(work, "release", "發版流程", BODY)
+    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"SessionStart": [
+        {"hooks": [{"type": "command", "command": "echo hi"}]}]}}), encoding="utf-8")
     routes = {("GET", "/v1/models"): (200, {"data": [{"id": "m"}]}),
               ("POST", "/v1/chat/completions"): (200, _sse("好"))}
     server, url, hits = await _start_stub(routes)
@@ -199,9 +202,9 @@ async def test_single_shot_in_an_untrusted_workspace_does_not_load_the_project_s
     finally:
         server.close()
         await server.wait_closed()
-    assert code == 1
-    assert not any("chat/completions" in str(h) for h in hits)
-    assert _usage_lines(work) == []
+    assert code == 0
+    assert any("chat/completions" in str(h) for h in hits)
+    assert [(u["name"], u["via"]) for u in _usage_lines(work)] == [("release", "slash")]
 
 
 async def test_single_shot_keeps_other_slash_text_unchanged(isolated_env):

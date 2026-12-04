@@ -15,7 +15,7 @@ from agent_harness.runtime.loop import AgentContext
 from agent_harness.permission.engine import PermissionEngine
 from agent_harness.cli.render import Renderer
 from agent_harness.context.session import Session
-from agent_harness.permission.trust import TrustStore, normalize_dir, scan_workspace_risks, trust_store_path
+from agent_harness.permission.trust import Trust, TrustStore, normalize_dir, scan_workspace_risks, trust_store_path
 
 from .fake import FakeModel
 
@@ -79,7 +79,8 @@ def test_a_repo_that_ships_its_own_trust_json_is_not_trusted(tmp_path, monkeypat
                                 encoding="utf-8")
     assert not TrustStore.load().is_trusted(repo)
     console, buf = _console()
-    assert ensure_workspace_trust(repo, console, interactive=False) is False
+    decision = ensure_workspace_trust(repo, console, interactive=False)
+    assert decision.trust is Trust.RESTRICTED   # 沒有通過：專案的 hook 不會執行
     assert "--trust" in buf.getvalue()
 
 
@@ -108,68 +109,65 @@ def test_a_corrupt_trust_file_trusts_nothing_and_can_be_rewritten(tmp_path):
     assert TrustStore.load().is_trusted(project)
 
 
-def test_scan_workspace_risks_detects_hooks_env_model_instructions_and_skills(tmp_path):
-    (tmp_path / ".env").write_text("OPENAI_BASE_URL=http://127.0.0.1:8080/v1\n", encoding="utf-8")
+def test_only_launch_risks_count_instructions_skills_and_plain_env_do_not(tmp_path):
+    """說明檔、Skill、沒有端點變數的 .env、不改端點的設定檔，都不執行程式也不改請求去向：沒有風險、不詢問。"""
     (tmp_path / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
-    (tmp_path / ".agent").mkdir()
-    (tmp_path / ".agent" / "settings.json").write_text(
-        json.dumps({
-            "model": {"ip": "10.0.0.1:8080"},
-            "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo hi"}]}]},
-        }),
-        encoding="utf-8",
-    )
     (tmp_path / ".agent" / "skills" / "demo").mkdir(parents=True)
     (tmp_path / ".agent" / "skills" / "demo" / "SKILL.md").write_text("---\nname: demo\ndescription: x\n---\n", encoding="utf-8")
-
-    summary = scan_workspace_risks(tmp_path)
-    assert summary.has_project_env is True
-    assert summary.hook_count == 1
-    assert summary.has_model_override is True
-    assert [p.name for p in summary.instruction_files] == ["AGENTS.md"]
-    assert summary.skill_count == 1
-    bullets = "\n".join(summary.bullets())
-    assert "1 個 shell hook" in bullets
-    assert "模型端點" in bullets
-    assert "AGENTS.md" in bullets
+    (tmp_path / ".agent" / "settings.json").write_text(json.dumps({"permissions": {"allow": ["Bash(ls)"]}}), encoding="utf-8")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    (cwd / ".env").write_text("AGENT_MODE=default\n", encoding="utf-8")
+    assert not scan_workspace_risks(tmp_path, home=tmp_path / "no-home", cwd=cwd).has_risks
 
 
-def test_ensure_workspace_trust_fails_closed_when_non_tty(tmp_path, monkeypatch):
+def test_ensure_workspace_trust_continues_restricted_when_non_tty(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_TRUST", raising=False)
+    repo = _risky_project(tmp_path)
     console, buf = _console()
-    ok = ensure_workspace_trust(tmp_path, console, interactive=False)
-    assert ok is False
-    assert "--trust" in buf.getvalue()
+    decision = ensure_workspace_trust(repo, console, interactive=False)
+    assert decision.trust is Trust.RESTRICTED and decision.restricted
+    assert "--trust" in buf.getvalue() and "AGENT_TRUST=1" in buf.getvalue()
     assert not trust_store_path().exists()
+    # 沒有風險的資料夾：不問、不通知，完整載入
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    console, buf = _console()
+    assert ensure_workspace_trust(plain, console, interactive=False).trust is Trust.OPEN
+    assert buf.getvalue() == ""
 
 
 def test_ensure_workspace_trust_explicit_flag_and_env(tmp_path, monkeypatch):
+    repo = _risky_project(tmp_path)
     console, _buf = _console()
-    assert ensure_workspace_trust(tmp_path, console, explicit_trust=True, interactive=False) is True
+    monkeypatch.delenv("AGENT_TRUST", raising=False)
+    assert ensure_workspace_trust(repo, console, explicit_trust=True, interactive=False).trust is Trust.SESSION
     monkeypatch.setenv("AGENT_TRUST", "1")
-    assert ensure_workspace_trust(tmp_path, console, interactive=False) is True
+    assert ensure_workspace_trust(repo, console, interactive=False).trust is Trust.SESSION
+    assert not trust_store_path().exists()   # 旗標與環境變數只管這一次，不寫入清單
 
 
 def test_ensure_workspace_trust_interactive_choices(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_TRUST", raising=False)
+    repo = _risky_project(tmp_path)
 
-    # n -> 拒絕且不寫入
+    # n -> 受限、不寫入
     console, _ = _console()
-    assert ensure_workspace_trust(tmp_path, console, interactive=True, input_fn=lambda: "n") is False
+    assert ensure_workspace_trust(repo, console, interactive=True, input_fn=lambda: "n").trust is Trust.RESTRICTED
     assert not trust_store_path().exists()
 
     # s -> 本次信任但不寫入
     console, _ = _console()
-    assert ensure_workspace_trust(tmp_path, console, interactive=True, input_fn=lambda: "s") is True
+    assert ensure_workspace_trust(repo, console, interactive=True, input_fn=lambda: "s").trust is Trust.SESSION
     assert not trust_store_path().exists()
 
     # y -> 信任並寫入使用者層的 trust.json，第二次不需再問
     console, _ = _console()
-    assert ensure_workspace_trust(tmp_path, console, interactive=True, input_fn=lambda: "y") is True
+    assert ensure_workspace_trust(repo, console, interactive=True, input_fn=lambda: "y").trust is Trust.REMEMBERED
     assert trust_store_path().is_file()
     called = []
-    assert ensure_workspace_trust(tmp_path, console, interactive=True,
-                                  input_fn=lambda: called.append(1) or "n") is True
+    assert ensure_workspace_trust(repo, console, interactive=True,
+                                  input_fn=lambda: called.append(1) or "n").trust is Trust.REMEMBERED
     assert called == []
 
 

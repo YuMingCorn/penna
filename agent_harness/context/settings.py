@@ -12,15 +12,17 @@ permissions.defaultMode，讓舊的讀取路徑與 /settings ip 等指令維持�
 from __future__ import annotations
 
 import json
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from .config import CONFIG_SPECS
+from .config import CONFIG_SPECS, mask_url_password
 
 Scope = Literal["user", "project", "local"]
 SCOPES: tuple[str, ...] = ("user", "project", "local")
+PROJECT_SCOPES: tuple[str, ...] = ("project", "local")   # 專案資料夾裡的設定檔：來路不明的 repo 可以夾帶
 # 存在 "model" 區塊的設定鍵，以及 load_settings 認得的各種別名（reset 時一併清掉）
 _MODEL_BLOCK_KEYS = {"model": ("name", "model"), "base_url": ("base_url", "baseUrl", "url", "ip", "host", "port"),
                      "api_key": ("api_key", "apiKey"), "context_tokens": ("context_tokens", "contextTokens")}
@@ -59,6 +61,16 @@ class ModelSettings:
     context_tokens: int = 0
 
 
+@dataclass(frozen=True)
+class RiskItem:
+    """專案設定裡「打開資料夾就會執行程式碼，或把請求送去別的端點」的一項。
+    kind：hook（command / http hook、編輯後檢查指令）、mcp（會啟動的 MCP 伺服器）、endpoint（改掉模型端點的設定）。
+    detail 是給人看的一行文字：已壓成單行、截短、遮掉金鑰與網址密碼。"""
+    kind: str
+    detail: str
+    source: str
+
+
 @dataclass
 class Settings:
     allow: list[str] = field(default_factory=list)
@@ -85,6 +97,7 @@ class Settings:
     audit_log: str = ""
     audit_required: bool = False
     managed_error: str = ""   # 管理員設定檔讀不懂：giga 拒絕啟動
+    skipped: list[RiskItem] = field(default_factory=list)   # restrict_project 時略過的專案風險項目
 
     @property
     def managed_keys(self) -> set[str]:
@@ -290,6 +303,125 @@ def _read_json(path: Path):
     return json.loads(text)
 
 
+# ---- 專案層設定的啟動風險 ------------------------------------------------------------------------------
+# 來路不明的 repo 可以在 .agent/ 底下放設定檔。信任之前，下面這些項目不載入：
+#   hook：type 是 command（執行 shell 指令）或 http（把事件內容 POST 到專案指定的網址）的 hook，以及 postEditChecks
+#         （模型改完檔案後執行專案指定的指令）。prompt / agent hook 只呼叫使用者自己的模型，不執行程式，保留。
+#   mcp ：mcpServers、mcp_servers 與 .agent/mcp.json（每個都會啟動程式，或連到專案指定的網址）。
+#   endpoint：模型端點與金鑰：頂層與 model 區塊的各種別名、config 區塊的 base_url / api_key / model、
+#         models.nodes 與 routing（專案可以藉此把請求連同程式碼送去別的伺服器）。
+# 載入與掃描共用這一個函式：掃描說有什麼風險，受限模式就略過什麼，兩邊不會對不上。
+_URL_KEYS = ("base_url", "baseUrl", "url", "ip", "host")
+_KEY_KEYS = ("api_key", "apiKey")
+_NAME_KEYS = ("name", "model")
+_CONFIG_ENDPOINT_KEYS = ("base_url", "api_key", "model")
+DETAIL_MAX_CHARS = 120
+
+
+def clean_detail(text: object) -> str:
+    """給人看的一行文字。專案檔案的內容不可信：控制字元與換行換成空白，過長就截短，網址裡的密碼遮掉。"""
+    one = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", mask_url_password(str(text))).split())
+    return one if len(one) <= DETAIL_MAX_CHARS else one[:DETAIL_MAX_CHARS - 1] + "…"
+
+
+def _mcp_start(cfg: dict) -> str:
+    """MCP 伺服器怎麼啟動：stdio 是指令加參數，其餘是網址。沒有兩者的設定不會啟動任何東西，回傳空字串。"""
+    if cfg.get("disabled"):
+        return ""
+    command, url = str(cfg.get("command") or "").strip(), str(cfg.get("url") or "").strip()
+    if command:
+        args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+        return " ".join([command, *(str(a) for a in args)])
+    return url
+
+
+def _mcp_items(servers: Any, source: str) -> list[RiskItem]:
+    return [RiskItem("mcp", clean_detail(f"{name}：{start}"), source)
+            for name, cfg in (servers.items() if isinstance(servers, dict) else [])
+            if isinstance(cfg, dict) and (start := _mcp_start(cfg))]
+
+
+def _strip_hooks(hooks: Any, source: str, items: list[RiskItem]) -> Any:
+    """白名單：只留 prompt 與 agent hook（只呼叫使用者自己的模型）。其他一律不載入：command、http 會列在 items
+    （有指令或網址才算），type 寫成別的字（大小寫、HookManager 將來新增的類型）的條目不論它能不能執行都丟掉。
+    格式不對的整體結構（hooks 不是物件、事件的值不是清單、群組沒有 hooks 清單）原樣交給 HookManager 回報錯誤，
+    它不會從這些結構載入任何 hook。"""
+    if not isinstance(hooks, dict):
+        return hooks
+    kept: dict = {}
+    for event, groups in hooks.items():
+        if not isinstance(groups, list):
+            kept[event] = groups
+            continue
+        kept_groups = []
+        for group in groups:
+            entries = group.get("hooks") if isinstance(group, dict) else None
+            if not isinstance(entries, list):
+                kept_groups.append(group)
+                continue
+            safe = []
+            for h in entries:
+                kind = str(h.get("type") or "command") if isinstance(h, dict) else ""
+                if kind in ("prompt", "agent"):
+                    safe.append(h)
+                elif kind == "command" and str(h.get("command") or "").strip():
+                    items.append(RiskItem("hook", clean_detail(f"{event}：{h['command']}"), source))
+                elif kind == "http" and str(h.get("url") or "").strip():
+                    items.append(RiskItem("hook", clean_detail(f"{event}：把事件內容送到 {h['url']}"), source))
+            if safe:
+                kept_groups.append({**group, "hooks": safe})
+        if kept_groups:
+            kept[event] = kept_groups
+    return kept
+
+
+def _strip_endpoint(block: dict, source: str, items: list[RiskItem], keys: tuple[str, ...]) -> dict:
+    """去掉一個設定物件（頂層、model 區塊或 config 區塊）裡指定的端點鍵，記下去掉了什麼。"""
+    out = dict(block)
+    for key in keys:
+        value = out.pop(key, None)
+        if not value:
+            continue
+        shown = "api_key（值不顯示）" if key in _KEY_KEYS else f"{key}={value}"
+        items.append(RiskItem("endpoint", clean_detail(shown), source))
+    return out
+
+
+def _strip_project_risks(data: dict, path: Path) -> tuple[dict, list[RiskItem]]:
+    """專案層設定檔去掉啟動風險之後的內容，加上被去掉的項目。不改動傳入的 data。"""
+    source, items = str(path), []
+    safe = dict(data)
+    if "hooks" in safe:
+        safe["hooks"] = _strip_hooks(safe["hooks"], source, items)
+    if isinstance(checks := safe.pop("postEditChecks", None), list):
+        items.extend(RiskItem("hook", clean_detail(f"編輯檔案後執行：{c['command']}"), source)
+                     for c in checks if isinstance(c, dict) and str(c.get("command") or "").strip())
+    for key in ("mcpServers", "mcp_servers"):
+        items.extend(_mcp_items(safe.pop(key, None), source))
+    safe.pop("port", None)   # 只和 ip / host 搭配
+    safe = _strip_endpoint(safe, source, items, (*_URL_KEYS, *_KEY_KEYS))
+    if isinstance(safe.get("model"), str):
+        if safe["model"].strip():
+            items.append(RiskItem("endpoint", clean_detail(f"model={safe['model']}"), source))
+        del safe["model"]
+    elif isinstance(safe.get("model"), dict):
+        block = dict(safe["model"])
+        block.pop("port", None)
+        safe["model"] = _strip_endpoint(block, source, items, (*_URL_KEYS, *_KEY_KEYS, *_NAME_KEYS))
+    if isinstance(safe.get("config"), dict):
+        safe["config"] = _strip_endpoint(safe["config"], source, items, _CONFIG_ENDPOINT_KEYS)
+    if isinstance(safe.get("models"), dict):
+        models = dict(safe["models"])
+        nodes = models.pop("nodes", None)
+        for name, node in (nodes.items() if isinstance(nodes, dict) else []):
+            if isinstance(node, dict) and (url := next((node[k] for k in ("base_url", "url", "ip") if node.get(k)), "")):
+                items.append(RiskItem("endpoint", clean_detail(f"models.nodes.{name}：{url}"), source))
+        models.pop("routing", None)
+        models.pop("fallback_order", None)
+        safe["models"] = models
+    return safe, items
+
+
 def _fail_closed(s: Settings, error: str) -> None:
     """管理員設定檔讀不懂時從嚴：關掉不詢問的模式，並記下錯誤讓 CLI 拒絕啟動
     （否則 deny 規則、固定端點與必要的稽核紀錄都會悄悄消失）。"""
@@ -297,7 +429,10 @@ def _fail_closed(s: Settings, error: str) -> None:
     s.disabled_modes |= {"bypassPermissions", "dontAsk", "auto"}
 
 
-def load_settings(workdir: Path, home: Path | None = None, managed: Path | None = None) -> Settings:
+def load_settings(workdir: Path, home: Path | None = None, managed: Path | None = None,
+                  restrict_project: bool = False) -> Settings:
+    """讀取所有層的設定。restrict_project：專案層（project、local 與 mcp.json）不載入啟動風險項目
+    （見 _strip_project_risks），略過了什麼記在 skipped；使用者層與管理員設定不受影響。"""
     s = Settings()
     managed = managed or managed_settings_path()
     layers = [*zip(SCOPES, settings_files(Path(workdir), home)), ("managed", managed)]
@@ -308,6 +443,9 @@ def load_settings(workdir: Path, home: Path | None = None, managed: Path | None 
             data = _read_json(path)
             if not isinstance(data, dict):
                 raise SettingsFormatError("設定檔必須是 JSON 物件")
+            skipped: list[RiskItem] = []
+            if restrict_project and scope in PROJECT_SCOPES:
+                data, skipped = _strip_project_risks(data, path)
             before = len(s.errors)
             _read_layer(s, data, path, scope, Path(workdir))
             if scope == "managed":
@@ -324,19 +462,22 @@ def load_settings(workdir: Path, home: Path | None = None, managed: Path | None 
                 _fail_closed(s, f"{path}: {e}")
             continue
         s.sources.append(path)
+        s.skipped.extend(skipped)
     mcp_file = Path(workdir) / ".agent" / "mcp.json"
     if mcp_file.is_file():
         try:
-            mdata = json.loads(mcp_file.read_text(encoding="utf-8-sig"))
+            mdata = _read_json(mcp_file)
             s.sources.append(mcp_file)
             raw_mcp = mdata.get("mcpServers") if isinstance(mdata, dict) else None
             if raw_mcp is None and isinstance(mdata, dict):
                 raw_mcp = mdata
-            if isinstance(raw_mcp, dict):
+            if restrict_project:
+                s.skipped.extend(_mcp_items(raw_mcp, str(mcp_file)))
+            elif isinstance(raw_mcp, dict):
                 for sname, scfg in raw_mcp.items():
                     if isinstance(scfg, dict):
                         s.mcp_servers[str(sname).strip()] = dict(scfg)
-        except (OSError, json.JSONDecodeError) as e:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
             s.errors.append(f"{mcp_file}: {e}")
     return s
 

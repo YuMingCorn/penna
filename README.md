@@ -123,7 +123,7 @@ Subcommands:
 | `giga web [--port N] [--no-browser] [--shortcut]` | Runs giga in the browser on this computer. `--shortcut` creates a desktop shortcut on Windows. |
 | `giga admin check [file]` | Validates a managed settings file without a model connection. It exits with code `1` when the file has a problem. |
 
-Single-shot mode (`-p`) runs without interactive prompts and denies any tool call that requires confirmation. Pass `--trust` (or set `AGENT_TRUST=1`) when targeting an untrusted folder in non-interactive mode. It exits with code `0` on `end_turn` and `1` otherwise.
+Single-shot mode (`-p`) runs without interactive prompts and denies any tool call that requires confirmation. A folder that has no project command hooks, no project MCP servers and no model-endpoint override opens with no trust question. A folder that has any of them and is not yet trusted opens in restricted mode: giga skips those project items, prints one notice on stderr that says how to trust the folder, and chat and file work run as usual. Pass `--trust` (or set `AGENT_TRUST=1`) to load them in non-interactive mode. The trust list lives in `~/.giga/trust.json` (`GIGA_HOME` moves it). It exits with code `0` on `end_turn` and `1` otherwise.
 
 Interactive mode registers 33 slash commands with the `@command` decorator in `agent_harness/cli/commands.py`. `test_commands.py::test_help_lists_every_handler` checks that `/help` lists every handler.
 

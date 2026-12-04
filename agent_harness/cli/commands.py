@@ -1487,7 +1487,8 @@ def cmd_trust(app: App, args: str) -> Result:
     store = TrustStore.load()
     if sub in ("add", "yes", "on"):
         ok = store.trust(app.ctx.workdir)
-        msg = f"已信任並寫入 {store.path}" if ok else "寫入失敗"
+        msg = (f"已信任並寫入 {store.path}。專案的 hook、MCP 伺服器與端點設定要重新啟動 giga 才會載入。"
+               if ok else "寫入失敗")
         app.console.print(Text(msg, style="green" if ok else "red"))
         return Result()
     if sub in ("remove", "rm", "revoke", "off"):
@@ -1502,7 +1503,7 @@ def cmd_trust(app: App, args: str) -> Result:
     trusted = store.is_trusted(app.ctx.workdir)
     rows = [
         ("目前工作區", normalize_dir(app.ctx.workdir)),
-        ("信任狀態", "已信任（持久化）" if trusted else "未持久化（本次對話）"),
+        ("信任狀態", "已信任（持久化）" if trusted else "未持久化（沒有信任記錄；專案有 hook、MCP 或端點設定時受限）"),
         ("狀態檔位置", str(store.path)),
     ]
     app.console.print(section(app.console, "工作區信任狀態", kv_table(rows)))

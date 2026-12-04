@@ -221,28 +221,31 @@ async def test_cli_wait_prompt_or_mail_and_permission_prompt(tmp_path: Path):
 
 
 def test_cli_ensure_workspace_trust_interactive_paths(tmp_path: Path):
-    from agent_harness.permission.trust import TrustStore
+    from agent_harness.permission.trust import Trust, TrustStore
 
     (tmp_path / ".agent").mkdir()
-    (tmp_path / ".agent" / "settings.json").write_text('{"hooks": {}}', encoding="utf-8")
+    (tmp_path / ".agent" / "settings.json").write_text(
+        '{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}', encoding="utf-8")
     store = TrustStore(tmp_path / "trust.json")
     console = Console(record=True, width=100)
 
-    # 3 / n -> False
-    assert not cli_app.ensure_workspace_trust(tmp_path, console, store=store, interactive=True, input_fn=lambda: "n")
-    # EOFError -> False
-    assert not cli_app.ensure_workspace_trust(
-        tmp_path, console, store=store, interactive=True,
-        input_fn=lambda: (_ for _ in ()).throw(EOFError()),
-    )
-    # 2 / s -> True (session only, not persisted)
-    assert cli_app.ensure_workspace_trust(tmp_path, console, store=store, interactive=True, input_fn=lambda: "s")
+    def gate(**kw):
+        return cli_app.ensure_workspace_trust(tmp_path, console, store=store, **kw).trust
+
+    # 3 / n -> 受限（繼續執行，不是離開）
+    assert gate(interactive=True, input_fn=lambda: "n") is Trust.RESTRICTED
+    # EOFError -> 受限
+    assert gate(interactive=True, input_fn=lambda: (_ for _ in ()).throw(EOFError())) is Trust.RESTRICTED
+    # Ctrl-C -> 受限
+    assert gate(interactive=True, input_fn=lambda: (_ for _ in ()).throw(KeyboardInterrupt())) is Trust.RESTRICTED
+    # 2 / s -> 僅本次（不寫入清單）
+    assert gate(interactive=True, input_fn=lambda: "s") is Trust.SESSION
     assert not store.is_trusted(tmp_path)
-    # 1 / y -> True (persisted)
-    assert cli_app.ensure_workspace_trust(tmp_path, console, store=store, interactive=True, input_fn=lambda: "y")
+    # 1 / y -> 寫入清單
+    assert gate(interactive=True, input_fn=lambda: "y") is Trust.REMEMBERED
     assert store.is_trusted(tmp_path)
-    # Subsequent call auto-trusted
-    assert cli_app.ensure_workspace_trust(tmp_path, console, store=store, interactive=False)
+    # 之後直接信任
+    assert gate(interactive=False) is Trust.REMEMBERED
 
 
 @pytest.mark.asyncio

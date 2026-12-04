@@ -31,6 +31,7 @@ from agent_harness.tools.mcp import MCPManager
 from agent_harness.model.client import OpenAIModel
 from agent_harness.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from agent_harness.permission.engine import PermissionEngine
+from agent_harness.permission.trust import Trust
 from agent_harness.cli.render import Renderer
 from agent_harness.context.session import Session, sessions_dir
 from agent_harness.context.settings import local_settings_path
@@ -1153,14 +1154,18 @@ def test_build_reports_bad_hooks_and_settings_errors(isolated_env):
     assert "設定檔讀取失敗" in console.file.getvalue()
 
 
-def test_trust_gate_non_interactive_denied_vs_flag(isolated_env, monkeypatch):
+def test_trust_gate_non_interactive_restricted_vs_flag(isolated_env, monkeypatch):
     work = isolated_env
+    assert ensure_workspace_trust(work, _console(), interactive=False).trust is Trust.OPEN   # 沒有風險：不用旗標
+    (work / ".agent").mkdir()
+    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"SessionStart": [
+        {"hooks": [{"type": "command", "command": "echo hi"}]}]}}), encoding="utf-8")
     console = _console()
-    assert ensure_workspace_trust(work, console, interactive=False) is False
-    assert "非互動模式不會自動載入" in console.file.getvalue()
-    assert ensure_workspace_trust(work, _console(), explicit_trust=True, interactive=False) is True
+    assert ensure_workspace_trust(work, console, interactive=False).trust is Trust.RESTRICTED
+    assert "受限模式" in console.file.getvalue() and "--trust" in console.file.getvalue()
+    assert ensure_workspace_trust(work, _console(), explicit_trust=True, interactive=False).trust is Trust.SESSION
     monkeypatch.setenv("AGENT_TRUST", "yes")
-    assert ensure_workspace_trust(work, _console(), interactive=False) is True
+    assert ensure_workspace_trust(work, _console(), interactive=False).trust is Trust.SESSION
 
 
 @pytest.mark.asyncio
@@ -1202,10 +1207,18 @@ async def test_single_shot_exit_0_on_end_turn(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_single_shot_exit_1_when_untrusted(isolated_env):
-    code, hits = await _amain_with_stub(isolated_env, {})
-    assert code == 1
-    assert hits == []   # 信任閘門在連線模型前就擋下
+async def test_single_shot_untrusted_folder_runs_restricted_instead_of_exiting(isolated_env, capsys):
+    """沒信任的資料夾不再 exit 1：專案那個會擋下提問的 hook 被略過，giga 照常回答（和下一個測試對照）。"""
+    work = isolated_env
+    script = work.parent / "block.py"
+    script.write_text("import sys\nsys.stderr.write('不准')\nsys.exit(2)\n", encoding="utf-8")
+    (work / ".agent").mkdir()
+    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"UserPromptSubmit": [
+        {"hooks": [{"type": "command", "command": f'"{sys.executable}" "{script}"'}]}]}}), encoding="utf-8")
+    code, hits = await _amain_with_stub(work, {("POST", "/v1/chat/completions"): (200, _sse("好的"))})
+    assert code == 0
+    assert ("POST", "/v1/chat/completions") in hits
+    assert "--trust" in capsys.readouterr().err   # 怎麼信任的通知印在 stderr
 
 
 @pytest.mark.asyncio
