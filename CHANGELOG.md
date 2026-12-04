@@ -24,3 +24,9 @@
 - 專案從 giga（`agent_harness`、`GIGA_Harness`）改名為 penna，版本號重新開始。
 - 指令只剩 `penna`；移除 `giga`、`giga-harness` 與 `giga harness`。
 - 環境變數 `GIGA_*` 改成 `PENNA_*`；使用者設定資料夾 `~/.giga` 改成 `~/.penna`，不自動搬移舊資料夾。
+- 這台電腦以外也會受影響的名稱一併改掉，舊的不再被讀取：
+  - 管理員設定檔：`C:\ProgramData\penna\managed-settings.json`（macOS `/Library/Application Support/penna/`，Linux `/etc/penna/`）。放在舊 `giga` 路徑的設定檔會被忽略。
+  - `penna web` 的 token 標頭改成 `X-Penna-Token`。
+  - 桌面捷徑改名為 `penna（資料夾）.lnk`；舊的 giga 捷徑要自己刪除或重建。
+  - 寫出的 Excel／Word 檔標記改成 `penna Write…`；舊 giga 寫出的檔案會被當成別人的檔案，不會被覆寫。
+- `scripts/install_windows.ps1` 安裝前會移除舊的全域 `giga` 工具（uv 或 pipx）。

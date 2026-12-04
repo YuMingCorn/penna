@@ -16,7 +16,7 @@ sys.path.insert(0, str(HERE))
 from prefilter import numbered, slice_lines  # noqa: E402
 from run_small_llm_audit import ground, parse_json_object  # noqa: E402
 
-WEB = HERE.parents[1] / "penna" / "cli" / "web.py"
+WEB = HERE.parents[1] / "src" / "penna" / "cli" / "web.py"
 LINES = WEB.read_text(encoding="utf-8").splitlines()
 REAL = "if self.running is not None and not self.running.done():"   # the /ask busy check in _ask
 

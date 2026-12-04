@@ -5,7 +5,7 @@
   help       : python -m penna --help
   config     : python -m penna config list --trust   (no model)
   print_stub : python -m penna -p hi against a local stub OpenAI server
-也印出原始碼行數（penna/ 不含 tests）。環境變數：
+也印出原始碼行數（src/penna/）。環境變數：
   STUB_LATENCY_MS  假伺服器每個請求的延遲（模擬遠端端點）；/props 與 /api/tags 回 404
   BENCH_ONLY       只跑這些項目，例如 print_stub,help
   BENCH_PY         指定 python（預設 <repo>/.venv/Scripts/python.exe）
@@ -120,7 +120,7 @@ def main() -> None:
         r = subprocess.run(c, cwd=work, env=env, capture_output=True, text=True, encoding="utf-8")
         mods[k] = next((line.split("=")[1] for line in r.stderr.splitlines() if line.startswith("MODS=")), "?")
     srv.shutdown()
-    src = [p for p in (REPO / "src" / "penna").rglob("*.py")]
+    src = list((REPO / "src" / "penna").rglob("*.py"))
     lines = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in src)
     out = {"repo": str(REPO), "latency_ms": LATENCY * 1000, "n": N, "source_lines": lines, "source_files": len(src), "stub_posts": Stub.calls - calls_before}
     for k, v in times.items():

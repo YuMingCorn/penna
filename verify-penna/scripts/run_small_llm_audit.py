@@ -225,7 +225,7 @@ class Client:
 # ============================================================================ main
 
 def user_message(sl: dict) -> str:
-    return (f"File: penna/{sl['path']} (lines {sl['start']}-{sl['end']})\n\n```python\n{sl['text']}\n```\n\n"
+    return (f"File: src/penna/{sl['path']} (lines {sl['start']}-{sl['end']})\n\n```python\n{sl['text']}\n```\n\n"
             "Return the JSON object now.")
 
 

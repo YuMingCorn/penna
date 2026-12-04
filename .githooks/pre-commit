@@ -1,4 +1,11 @@
 #!/bin/sh
 # Refuse a commit that changes src/penna/ without bumping the version.
 # Enable once per clone: git config core.hooksPath .githooks
-exec python "$(git rev-parse --show-toplevel)/scripts/bump_version.py" --check-staged
+script="$(git rev-parse --show-toplevel)/scripts/bump_version.py"
+for py in python python3 py; do
+    if command -v "$py" >/dev/null 2>&1; then
+        exec "$py" "$script" --check-staged
+    fi
+done
+echo "pre-commit: no python, python3 or py on PATH; cannot check the version bump." >&2
+exit 1

@@ -83,3 +83,9 @@ def test_the_commit_check_refuses_a_code_change_without_a_bump(tmp_path: Path):
     mod.main(["--root", str(root), "add x"])
     git("add", "-A")
     assert mod.check_staged(root) == 0                                  # bumped and staged: allowed
+    git("commit", "-q", "-m", "x")
+
+    (root / "src" / "penna" / "中文 模組").mkdir()
+    (root / "src" / "penna" / "中文 模組" / "y.py").write_text("Y = 1\n", encoding="utf-8")
+    git("add", "-A")
+    assert mod.check_staged(root) == 1                                  # git quotes such paths unless -z

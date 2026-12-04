@@ -63,7 +63,7 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
 
 
 def check_staged(root: Path) -> int:
-    staged = _git(root, "diff", "--cached", "--name-only").stdout.split()
+    staged = _git(root, "diff", "--cached", "--name-only", "-z").stdout.split("\0")   # -z: 中文或空白路徑不加引號
     if not any(name.startswith("src/penna/") for name in staged):
         return 0
     head = _git(root, "show", f"HEAD:{INIT.as_posix()}")
