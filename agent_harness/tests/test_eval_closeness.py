@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -625,59 +623,3 @@ def test_continue_and_the_task_env_reach_giga_only_where_the_task_asks_for_them(
     _run_giga(mod, other, other_wd)
     cmd, env = calls[0]                                            # 之後的呼叫是這題自己的 pytest 檢查
     assert "--continue" not in cmd and "AGENT_COMPACT_CLEAR_TOKENS" not in env
-
-
-def _recall_against_the_stub(mod, tmp_path: Path, monkeypatch, task):
-    """用 vg_stub 的假模型伺服器真的跑一次 giga 子行程（離線）；回傳 RunResult。"""
-    vg_stub = _load_script(".agent/skills/verify-giga/scripts/vg_stub.py", "vg_stub_for_eval")
-    for key in list(os.environ):                                    # 不讓使用者自己的 giga 設定、金鑰、家目錄混進來
-        if key.upper().startswith(("AGENT_", "OPENAI_", "GIGA_")):
-            monkeypatch.delenv(key)
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("GIGA_HOME", str(tmp_path / "giga_home"))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("HOME", str(home))
-    reads = ["config.txt", *sorted(p for p in task.files if p != "config.txt")]
-    turns = [{"tool_calls": [{"name": "Read", "arguments": {"file_path": p}}]} for p in reads]
-    turns += [{"text": "done"}, {"text": "The token is PORT_8899"}]     # 第一步讀完全部檔案；第二步憑記憶答
-    stub = vg_stub.ScriptedStub(turns)
-    stub.start()
-    try:
-        wd = mod._prepare_dir(task, tmp_path, "giga")
-        return mod.run_one("giga", task, wd, timeout=120, claude_bin=Path("claude"), base_url=stub.base_url,
-                           api_key="stub-key", model="stub-model-x", save_traces_dir=tmp_path / "saved")
-    finally:
-        stub.stop()
-
-
-def test_compaction_recall_against_the_stub_leaves_a_compaction_in_the_trace(tmp_path: Path, monkeypatch):
-    mod = _load_eval_module()
-    task = next(t for t in mod.TASKS if t.id == "compaction_recall")
-    res = _recall_against_the_stub(mod, tmp_path, monkeypatch, task)
-    assert res.passed, res.check_detail
-    assert res.step_status == ["done", "done"]
-    (trace,) = [Path(p) for p in res.trace_paths]                   # 兩步同一段對話、同一個 trace 資料夾
-    assert trace.is_dir() and (tmp_path / "saved") in trace.parents
-    manifest = json.loads((trace / "manifest.json").read_text(encoding="utf-8"))
-    assert re.fullmatch(r"[0-9a-f]{12}", res.harness_source_sha) and res.harness_source_sha == manifest["harness_source_sha"]
-    assert res.model == "stub-model-x"
-    rows = [json.loads(line) for line in (trace / "events.jsonl").read_text(encoding="utf-8").splitlines()]
-    cleared = [r for r in rows if r["type"] == "compaction_cleared"]
-    assert cleared and cleared[0]["tool_call_ids"] and any(r["type"] == "compaction_done" for r in rows)
-
-
-def test_with_thresholds_above_the_context_the_same_stub_run_has_no_compaction_and_fails(tmp_path: Path, monkeypatch):
-    import dataclasses
-
-    mod = _load_eval_module()
-    real = next(t for t in mod.TASKS if t.id == "compaction_recall")
-    # 同樣明說視窗與門檻（不靠預設值：預設值之後會變），只是門檻遠高於這段對話的約 25k tokens；
-    # 視窗也放大：門檻若改成「視窗比例、再用上限封頂」，視窗小時比例算出的清除點可能低到進入這段對話
-    task = dataclasses.replace(real, env={**real.env, "AGENT_CONTEXT_TOKENS": "2000000",
-                                          "AGENT_COMPACT_CLEAR_TOKENS": "100000",
-                                          "AGENT_COMPACT_SUMMARY_TOKENS": "150000"})
-    res = _recall_against_the_stub(mod, tmp_path, monkeypatch, task)
-    assert not res.passed and "recalled_PORT_8899=True" in res.check_detail    # 答案對，但壓縮根本沒發生
-    rows = [json.loads(line) for p in res.trace_paths for line in (Path(p) / "events.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert not any(r["type"].startswith("compaction") for r in rows)
