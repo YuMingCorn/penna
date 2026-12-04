@@ -409,7 +409,7 @@ penna -p "說明這個專案" --mode plan     # 單次執行；需要詢問的�
 penna --continue                        # 接續此目錄最近一段對話
 penna --resume 20261201-031500-a1b2c3   # 接續指定對話
 penna --workdir D:\code\repo
-penna --tui                             # 全螢幕：對話紀錄可捲動，輸入框固定在下方（或設 AGENT_TUI=1）
+penna --no-tui                          # 不用全螢幕，輸出直接印在終端機的捲動區（或設 AGENT_TUI=0）
 penna -p "跑測試" --output-format json  # 結束時在 stdout 印一個 JSON 結果物件（stream-json＝每個事件一行）
 penna config list                       # 不連線模型，列出、讀取或寫入設定（同 /config）
 penna config set max_turns 50 --scope user
@@ -427,7 +427,7 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 | `--base-url` `--model` `--api-key` | 覆寫對應的環境變數 |
 | `--continue` / `--resume ID` | 接續對話 |
 | `--no-thinking` | 不顯示思考 |
-| `--tui` | 全螢幕介面（需要終端機；`-p` 與管線輸入時不啟用）。PgUp／PgDn 或滑鼠滾輪捲動對話紀錄；請求執行中仍可輸入，送出的文字成為中途指示；權限詢問出現後 0.5 秒內的按鍵不算數。離開時對話紀錄會印回主畫面。滑鼠啟用時，多數終端機要按住 Shift 才能選取文字 |
+| `--tui` / `--no-tui` | 全螢幕介面，在終端機裡預設開啟；`--no-tui` 或 `AGENT_TUI=0` 改用行內介面，`--tui` 可蓋過 `AGENT_TUI=0`（`-p`、`penna web` 與管線輸入時不啟用）。PgUp／PgDn 或滑鼠滾輪捲動對話紀錄；請求執行中仍可輸入，送出的文字成為中途指示；權限詢問出現後 0.5 秒內的按鍵不算數。離開時對話紀錄會印回主畫面。滑鼠啟用時，多數終端機要按住 Shift 才能選取文字 |
 
 互動模式的指令（`/help` 隨時可看；實作在 `cli/commands.py`，用 `@command` 裝飾器註冊，不必另外同步清單）：
 
@@ -473,7 +473,7 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 | Shift-Tab | 在 `default` → `acceptEdits` → `plan` 之間切換權限模式 |
 | Tab | 補完斜線指令 |
 
-**邊做邊調整方向（中途指示）**：模型還在跑的時候直接打字，那些字會在下一輪開始時注入成一句使用者訊息（`<user-steering>` 區塊），模型立刻看得到，不用等整段請求跑完。畫面會顯示「· 已注入你的中途指示：…」讓你確認字沒有被吃掉。跑到一半打的斜線指令不會注入模型，而是先排著，這次請求結束（或被 Ctrl-C 中斷）後依序執行。預設模式（不是 `--tui`）的終端機上，請求執行中畫面底部會有一行「↳」輸入框，狀態列改畫在它底下的工具列：Enter 之後出現「↳ 已排入：…」；Ctrl-C 照舊中斷這次請求；Ctrl-D 在請求執行中不會結束 penna；沒送出的字會留到下一個提示。確認選單或 AskUser 跳出來時輸入框先收起、字先記著，選單前 0.5 秒內的 Enter 與字母鍵不算數（那些字還給輸入框），問完輸入框再回來。串流中的回覆在輸入框開著時改成一行一行出現。見 [status.md §2.16](status.md#216-中途指示steeringloopyclipy)。
+**邊做邊調整方向（中途指示）**：模型還在跑的時候直接打字，那些字會在下一輪開始時注入成一句使用者訊息（`<user-steering>` 區塊），模型立刻看得到，不用等整段請求跑完。畫面會顯示「· 已注入你的中途指示：…」讓你確認字沒有被吃掉。跑到一半打的斜線指令不會注入模型，而是先排著，這次請求結束（或被 Ctrl-C 中斷）後依序執行。行內模式（`--no-tui`）的終端機上，請求執行中畫面底部會有一行「↳」輸入框，狀態列改畫在它底下的工具列：Enter 之後出現「↳ 已排入：…」；Ctrl-C 照舊中斷這次請求；Ctrl-D 在請求執行中不會結束 penna；沒送出的字會留到下一個提示。確認選單或 AskUser 跳出來時輸入框先收起、字先記著，選單前 0.5 秒內的 Enter 與字母鍵不算數（那些字還給輸入框），問完輸入框再回來。串流中的回覆在輸入框開著時改成一行一行出現。見 [status.md §2.16](status.md#216-中途指示steeringloopyclipy)。
 
 **Glob／Grep 的搜尋範圍**：不進入 `.git`、`.venv`、`node_modules`、快取資料夾，以及 `.gitignore` 裡不含萬用字元的單層資料夾名稱（`path` 或樣式開頭直接指進去時例外）。Grep 另外略過隱藏檔與二進位檔，並支援 `output_mode`（`content`、`files_with_matches`、`count`）、`context`（前後文行數）與 `head_limit`。
 

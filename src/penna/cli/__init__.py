@@ -42,8 +42,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--continue", dest="cont", action="store_true", help="接續這個工作目錄最近一段對話")
     p.add_argument("--resume", metavar="ID", help="接續指定的對話存檔")
     p.add_argument("--no-thinking", action="store_true", help="不顯示模型思考內容")
-    p.add_argument("--tui", action="store_true",
-                   help="全螢幕介面：對話紀錄可捲動，輸入框固定在下方（也可設 AGENT_TUI=1；需要終端機）")
+    p.add_argument("--tui", action=argparse.BooleanOptionalAction,
+                   help="全螢幕介面（預設）：對話紀錄可捲動，輸入框固定在下方；--no-tui 或 AGENT_TUI=0 改用行內介面")
     p.add_argument("--trust", action="store_true", help="直接信任目標工作目錄（非互動模式與 CI 使用）")
     p.add_argument("--web", action="store_true", help="同 penna web：在這台電腦的瀏覽器裡操作（只聽 127.0.0.1）")
     p.add_argument("--port", type=int, default=0, help="penna web 的連接埠（預設：自動選一個空的）")

@@ -358,15 +358,19 @@ async def test_cli_runs_a_prompt_in_fullscreen(tmp_path, monkeypatch):
     assert made[0].status_fn is not None and made[0].closed
 
 
-def test_wants_fullscreen_needs_flag_and_terminal(monkeypatch):
-    args = cli_app.parse_args(["--tui"])
+def test_wants_fullscreen_is_default_on_a_terminal(monkeypatch):
+    def full(*argv):
+        return cli_app.wants_fullscreen(cli_app.parse_args(list(argv)))
+
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
     monkeypatch.delenv("AGENT_TUI", raising=False)
-    assert cli_app.wants_fullscreen(args)
-    assert not cli_app.wants_fullscreen(cli_app.parse_args([]))
-    assert not cli_app.wants_fullscreen(cli_app.parse_args(["--tui", "-p", "hi"]))
+    assert full() and full("--tui")
+    assert not full("--no-tui")
+    assert not full("-p", "hi") and not full("--tui", "-p", "hi") and not full("--web")
+    monkeypatch.setenv("AGENT_TUI", "0")
+    assert not full() and full("--tui")
     monkeypatch.setenv("AGENT_TUI", "1")
-    assert cli_app.wants_fullscreen(cli_app.parse_args([]))
+    assert full() and not full("--no-tui")
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False, raising=False)
-    assert not cli_app.wants_fullscreen(args)
+    assert not full() and not full("--tui")

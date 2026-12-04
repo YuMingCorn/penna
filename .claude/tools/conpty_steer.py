@@ -131,7 +131,7 @@ def run_penna(scenario, turns: list[dict], mode: str, settings: dict | None = No
         path = loaded_path(env)
         print(f"子行程載入的 penna：{path}")
         check("penna 來自這個 worktree", path.lower().startswith(str(ROOT).lower()))
-        t = Term([str(PY), "-m", "penna", "--trust", "--mode", mode], work, env)
+        t = Term([str(PY), "-m", "penna", "--trust", "--no-tui", "--mode", mode], work, env)
         try:
             check("啟動完成（看到 > 提示）", t.wait(">", 40))
             time.sleep(1.0)

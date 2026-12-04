@@ -17,7 +17,7 @@ The coding side has a typed async-generator agent loop, deferred tool loading (`
 User -> cli/app.py, cli/screen.py, cli/web.py -> runtime/loop.query() -> model stream -> typed Event stream
                                                        |                                 |
                                                        +-> permissions, tools,           +-> cli/render.py (Rich + status line)
-                                                           compaction, hooks, audit log  +-> cli/screen.py (--tui), cli/web.py (penna web)
+                                                           compaction, hooks, audit log  +-> cli/screen.py (default), cli/web.py (penna web)
 ```
 
 ## 1. Repository layout
@@ -67,7 +67,7 @@ python -c "from pathlib import Path; fs=[f for d in ['runtime','model','context'
 | Context compaction | Runs three layers: clears old tool outputs at 64k tokens, summarizes conversation at 100k tokens, and retries once after forced compaction on overflow. | `context/compact.py`, `runtime/loop.py` |
 | Token ledger and status line | Shares one usage ledger across lead, subagents, and teammates. Renders a live single-line status bar in TTY mode and omits ANSI control codes in pipes. | `runtime/usage.py`, `cli/render.py`, `cli/app.py` |
 | Interactive CLI input | Uses a single stdin owner (`InputRouter`) with arrow-key choice menus, `/` command completion, `/menu`, and exact non-TTY fallback when stdin is piped. While a request runs, an input line stays open at the bottom: lines sent with Enter become steering input for the next turn, and a permission prompt or AskUser form that appears takes the terminal over (the typed draft is kept, and keys pressed in the first 0.5 s do not answer it). | `cli/input_layer.py`, `cli/steering.py`, `cli/commands.py` |
-| Full-screen TUI | `--tui` or `AGENT_TUI=1` opens a full-screen layout: a scrollable transcript (PgUp/PgDn, mouse wheel), a status line, and an input box fixed at the bottom. Lines sent while a request runs become steering input. Keys pressed in the first 0.5 s after a permission prompt opens are ignored. The transcript is printed back to the terminal on exit. | `cli/screen.py` |
+| Full-screen TUI | The default in a terminal (`--no-tui` or `AGENT_TUI=0` turns it off; `-p` and piped input never use it). A full-screen layout: a scrollable transcript (PgUp/PgDn, mouse wheel), a status line, and an input box fixed at the bottom. Lines sent while a request runs become steering input. Keys pressed in the first 0.5 s after a permission prompt opens are ignored. The transcript is printed back to the terminal on exit. | `cli/screen.py` |
 | Project context | Loads layered `.agent/AGENTS.md`, `AGENTS.md`, and `agent.md` files with `@import`, on-demand `SKILL.md` files, and `MEMORY.md` indices. | `context/project.py`, `tools/project.py` |
 | Hooks | Supports 27 lifecycle events via `settings.json` shell commands or Python callbacks. Exit code 2 or `{"decision": "block"}` blocks the action. | `runtime/hooks.py` |
 | Tasks, teams, and worktrees | Stores file-locked dependency graphs in `.agent/tasks/`, supports one-shot subagents and long-lived teammates with mailboxes, and isolates `isolation=worktree` tasks in dedicated git branches. | `task/store.py`, `task/subagent.py`, `task/team.py`, `task/worktree.py` |
@@ -96,10 +96,10 @@ uv run penna --init
 uv run penna --workdir D:\code\your-repo
 ```
 
-4. To use the full-screen layout (scrollable transcript, input box fixed at the bottom), pass `--tui`:
+4. In a terminal, penna opens the full-screen layout (scrollable transcript, input box fixed at the bottom). To print into the terminal's own scrollback instead, pass `--no-tui` or set `AGENT_TUI=0`:
 
 ```bash
-uv run penna --tui --workdir D:\code\your-repo
+uv run penna --no-tui --workdir D:\code\your-repo
 ```
 
 5. To work in a browser instead of a terminal, run `penna web`. It opens a page on `127.0.0.1`:
@@ -112,7 +112,7 @@ Your model endpoint must support streaming OpenAI-compatible `/chat/completions`
 
 ## 4. CLI flags and slash commands
 
-Flags: `--init`, `-p` / `--print`, `--output-format text|json|stream-json`, `--workdir`, `--mode`, `--base-url`, `--model`, `--api-key`, `--continue`, `--resume ID`, `--no-thinking`, `--tui`, `--trust`, `--web`, `--port`, `--no-browser`, `--shortcut`, `--version`.
+Flags: `--init`, `-p` / `--print`, `--output-format text|json|stream-json`, `--workdir`, `--mode`, `--base-url`, `--model`, `--api-key`, `--continue`, `--resume ID`, `--no-thinking`, `--tui` / `--no-tui`, `--trust`, `--web`, `--port`, `--no-browser`, `--shortcut`, `--version`.
 
 Subcommands:
 

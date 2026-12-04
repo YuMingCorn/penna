@@ -73,7 +73,7 @@ def main() -> int:
         work = Path(tmp)
         env = dict(os.environ, AGENT_MODEL="fake-model", OPENAI_BASE_URL="http://127.0.0.1:9/v1",
                    AGENT_BASE_URL="http://127.0.0.1:9/v1", PYTHONUTF8="1", PYTHONPATH=str(ROOT))
-        argv = [sys.executable, "-m", "penna", "--trust"] + (["--tui"] if a.tui else [])
+        argv = [sys.executable, "-m", "penna", "--trust"] + (["--tui"] if a.tui else ["--no-tui"])
         t = Term(argv, work, env)
         ok = True
 

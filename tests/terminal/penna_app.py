@@ -38,7 +38,7 @@ def penna_env(home: Path) -> dict[str, str]:
 
 def start_penna(home: Path, workdir: Path, *, timeout: float = 60.0) -> TerminalSession:
     """啟動 penna，等到歡迎畫面與空的提示列都出現才回傳。逾時會丟 TerminalTimeout（附畫面）。"""
-    term = TerminalSession.start([sys.executable, "-m", "penna", "--trust", "--workdir", str(workdir)],
+    term = TerminalSession.start([sys.executable, "-m", "penna", "--trust", "--no-tui", "--workdir", str(workdir)],
                                  penna_env(home), workdir)
     try:
         term.wait_for("Welcome to penna", timeout)

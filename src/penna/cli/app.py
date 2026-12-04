@@ -33,7 +33,7 @@ from ..task.team import Team
 from ..task.worktree import WorktreeManager
 from ..tools.browser import BrowserSession, PlaywrightBackend
 from ..context.config import (PROFILE_NAMES, PROFILE_REGISTRY, Config, apply_config_overrides, apply_model_profile,
-                              compaction_for, env_explicit_profile_fields, init_user_env, load_env,
+                              compaction_for, env_bool, env_explicit_profile_fields, init_user_env, load_env,
                               normalize_base_url, profile_guards)
 from ..context.state import STATE, reset_state
 from ..runtime.loop import AgentContext, PermissionResult, query, session_end, session_start
@@ -321,10 +321,12 @@ def cycle_permission_mode(ctx: AgentContext, session: Session | None = None) -> 
 
 
 def wants_fullscreen(args: argparse.Namespace) -> bool:
-    """--tui 或 AGENT_TUI=1，而且是互動模式、stdin 與 stdout 都是終端機。"""
-    if args.prompt or getattr(args, "web", False) or not (args.tui or os.environ.get("AGENT_TUI") == "1"):
+    """互動模式預設全螢幕；--no-tui 或 AGENT_TUI=0 改用行內介面，--tui 蓋過 AGENT_TUI=0。
+    -p、--web，或 stdin／stdout 不是終端機時一律不用全螢幕。"""
+    if args.prompt or getattr(args, "web", False):
         return False
-    return sys.stdin.isatty() and sys.stdout.isatty()
+    tui = env_bool("AGENT_TUI", True) if args.tui is None else args.tui
+    return tui and sys.stdin.isatty() and sys.stdout.isatty()
 
 
 def open_screen(workdir: Path):

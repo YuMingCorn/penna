@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.20
+
+- 直接執行 penna 在終端機裡預設開全螢幕介面；新增 --no-tui（或 AGENT_TUI=0）改回行內介面，--tui 可蓋過 AGENT_TUI=0。-p、penna web 與非終端機輸入照舊不用全螢幕。
+
 ## 0.0.19
 
 - 新增 events.stream_text，prompt hook、記憶挑選、壓縮摘要與權限分類器共用它把模型串流收成文字。
