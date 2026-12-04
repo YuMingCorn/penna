@@ -2,8 +2,8 @@
 
 層級（memory_dirs 的順序）：
   user     ~/.agent/memory/
-  project  <工作目錄>/.agent/memory/
-  team     明確指定的目錄、環境變數 AGENT_TEAM_MEMORY_DIR，或 <工作目錄>/.agent/team-memory/
+  project  <repo 根>/.agent/memory/（repo 根見 project.git_repo_root；不在 repo 裡就是工作目錄）
+  team     明確指定的目錄、環境變數 AGENT_TEAM_MEMORY_DIR，或 <repo 根>/.agent/team-memory/
            （通常是指向共用目錄的 symlink 或 Windows junction；壞掉或循環的連結會被略過，不會讓掃描失敗）
 
 每個主題一個 .md（索引 MEMORY.md 本身不算），frontmatter 可有：

@@ -305,7 +305,7 @@ stdin 收到事件的 JSON；exit 2 表示阻擋（stderr 為理由），stdout 
 |---|---|---|
 | 專案說明檔 | `~/.agent/AGENTS.md`，以及根目錄到工作目錄每一層的 `.agent/AGENTS.md`、`AGENTS.md`、`agent.md` | 全文（上限 `AGENT_INSTRUCTION_MAX_CHARS`）；同層以 `agent.md` 優先，較深的目錄優先；支援 `@路徑` 匯入。`/init` 可以請模型掃描專案後寫出 `AGENTS.md` |
 | Skill | settings 的 `skillPaths`、`~/.agent/skills/`、`<workdir>/.agent/skills/` 下的 `<名稱>/SKILL.md`（優先度由低到高） | 只有名稱與描述；模型用 `Skill` 工具載入全文。使用者輸入 `/<名稱> [文字]`（互動模式或 `-p`）會直接把全文放進這次的使用者訊息，清除舊工具輸出時不會被清掉；內建指令同名時內建優先。frontmatter 可加 `platforms`（`windows`、`macos`、`linux`、`posix`）與 `requires-tools`（giga 工具名稱），條件不符的 Skill 不列入清單，但仍可用 `/<名稱>` 載入 |
-| 記憶 | `~/.agent/memory/`（user）、`<workdir>/.agent/memory/`（project），索引 `MEMORY.md` | 索引（上限 `AGENT_MEMORY_INDEX_MAX_LINES` 行）；內文用 `Memory` 工具讀寫 |
+| 記憶 | `~/.agent/memory/`（user）、`<repo 根>/.agent/memory/`（project；repo 根 = 從工作目錄往上第一個有 `.git` 的祖先，git worktree 指回主 repo，沒有 `.git` 就是工作目錄），索引 `MEMORY.md` | 索引（上限 `AGENT_MEMORY_INDEX_MAX_LINES` 行）；內文用 `Memory` 工具讀寫 |
 
 說明檔或 `SKILL.md` 在對話中改變（`/init`、手動編輯、安裝 Skill）時，互動模式會在這次請求結束後重新載入，下一輪就生效。細節見 [status.md §2.6](../docs/status.md#26-專案說明檔skill記憶contextpytoolsprojectpy)。
 

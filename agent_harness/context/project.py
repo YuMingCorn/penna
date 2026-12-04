@@ -15,8 +15,10 @@ Skill
   系統提示只放名稱與描述，全文由 Skill 工具載入。
 
 記憶
-  三層：使用者層 ~/.agent/memory/、專案層 <工作目錄>/.agent/memory/、團隊層（AGENT_TEAM_MEMORY_DIR 或
-  <工作目錄>/.agent/team-memory/，通常是指向共用目錄的 symlink）。一個主題一個 .md，加上索引 MEMORY.md。
+  三層：使用者層 ~/.agent/memory/、專案層 <repo 根>/.agent/memory/、團隊層（AGENT_TEAM_MEMORY_DIR 或
+  <repo 根>/.agent/team-memory/，通常是指向共用目錄的 symlink）。一個主題一個 .md，加上索引 MEMORY.md。
+  repo 根 = 從工作目錄往上找到第一個有 .git 的祖先（git_repo_root）：從子資料夾啟動也看到同一份記憶；
+  git worktree（.git 是檔案）指回主 repo 的根，所以共用主 repo 的記憶；不在 repo 裡就是工作目錄。
   索引合計最多 AGENT_MEMORY_INDEX_MAX_LINES（預設 200）行放進系統提示；每次組系統提示都重讀，
   所以 Memory 工具寫入後下一輪就看得到。啟動時另外掃描各主題的 frontmatter（見 context/memory.py），
   供依使用者輸入挑選相關記憶。
@@ -318,20 +320,72 @@ def render_skills(skills: dict[str, Skill], *, platform: str | None = None,
 TEAM_MEMORY_ENV = "AGENT_TEAM_MEMORY_DIR"
 
 
-def team_memory_dir(workdir: Path, team_dir: Path | str | None = None) -> Path:
-    """團隊層記憶目錄：明確指定 > 環境變數 AGENT_TEAM_MEMORY_DIR > <工作目錄>/.agent/team-memory。
+def _main_repo_root(dotgit: Path) -> Path:
+    """.git 是檔案（git worktree 或 submodule）：照 gitdir 與 commondir 找到主 repo 的根。
+    worktree 的 gitdir 是 <主>/.git/worktrees/<名>，裡面的 commondir 指回 <主>/.git，根就是它的上一層。
+    沒有 commondir（submodule、--separate-git-dir）、commondir 不是名叫 .git 的資料夾（bare repo）、
+    或檔案讀不到、看不懂：這個資料夾自己就是根。"""
+    here = dotgit.parent
+    try:
+        first = (dotgit.read_text(encoding="utf-8", errors="replace").strip().splitlines() or [""])[0]
+        raw = first.removeprefix("gitdir:").strip() if first.startswith("gitdir:") else ""
+        if not raw:
+            return here
+        gitdir = (here / raw).resolve(strict=True)    # raw 是絕對路徑時 here / raw 就是 raw
+        common = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8", errors="replace").strip()).resolve()
+        return common.parent if common.name == ".git" and common.is_dir() else here
+    except (OSError, ValueError):
+        return here
+
+
+def git_repo_root(workdir: Path | str) -> Path:
+    """從工作目錄往上找第一個有 .git 的祖先，回傳 repo 的根目錄（已解析的絕對路徑）。
+    .git 是資料夾：那個祖先就是根。.git 是檔案（git worktree，例如 giga 自己的 .agent/worktrees/task-<id>）：
+    指回主 repo 的根，讓 worktree 共用主 repo 的專案記憶。哪裡都沒有 .git：回傳工作目錄。
+    純檔案系統判斷、不執行 git。"""
+    start = Path(workdir).resolve()
+    for d in (start, *start.parents):
+        dotgit = d / ".git"
+        try:
+            if dotgit.is_dir():
+                return d
+            if dotgit.is_file():
+                return _main_repo_root(dotgit)
+        except OSError:
+            continue
+    return start
+
+
+def memory_root(workdir: Path | str, home: Path | str | None = None) -> Path:
+    """專案層與團隊層記憶所在的根：git repo 根。不在 repo 裡就是工作目錄；根剛好是家目錄（dotfiles repo）時
+    專案層會和使用者層撞成同一個資料夾，也退回工作目錄。根就是工作目錄時原樣回傳傳入的路徑。"""
+    here = Path(workdir).resolve()
+    root = git_repo_root(here)
+    home_dir = Path(home) if home is not None else Path.home()
+    try:
+        at_home = root == home_dir.resolve()
+    except OSError:
+        at_home = False
+    return Path(workdir) if root == here or at_home else root
+
+
+def team_memory_dir(workdir: Path, team_dir: Path | str | None = None, root: Path | None = None) -> Path:
+    """團隊層記憶目錄：明確指定 > 環境變數 AGENT_TEAM_MEMORY_DIR > <repo 根>/.agent/team-memory（root 是 memory_root）。
     回傳設定的路徑本身（可能是 symlink）；掃描時才安全地解析。"""
     raw = team_dir or os.environ.get(TEAM_MEMORY_ENV, "").strip()
     if raw:
         return Path(raw).expanduser()
-    return Path(workdir) / ".agent" / "team-memory"
+    return Path(root if root is not None else memory_root(workdir)) / ".agent" / "team-memory"
 
 
-def memory_dirs(workdir: Path, home: Path | None = None, team_dir: Path | str | None = None) -> dict[str, Path]:
-    """三層記憶目錄（順序即優先度由低到高）：user → project → team。"""
+def memory_dirs(workdir: Path, home: Path | None = None, team_dir: Path | str | None = None,
+                root: Path | None = None) -> dict[str, Path]:
+    """三層記憶目錄（順序即優先度由低到高）：user → project → team。project 與 team 在 repo 根
+    （root 沒給就現場找：memory_root）；ProjectContext 載入時只找一次，之後每次組系統提示都不再走訪檔案系統。"""
     home = Path(home) if home is not None else Path.home()
-    return {"user": home / ".agent" / "memory", "project": Path(workdir) / ".agent" / "memory",
-            "team": team_memory_dir(workdir, team_dir)}
+    root = Path(root) if root is not None else memory_root(workdir, home)
+    return {"user": home / ".agent" / "memory", "project": root / ".agent" / "memory",
+            "team": team_memory_dir(workdir, team_dir, root)}
 
 
 def render_memory_index(dirs: dict[str, Path], max_lines: int) -> str:
@@ -371,6 +425,11 @@ class ProjectContext:
     memories: list["MemoryEntry"] = field(default_factory=list)
     skill_paths: tuple[Path, ...] = ()
     stamp: tuple = ()
+    memory_root: Path | None = None   # 專案層與團隊層記憶的根（git repo 根）；載入時決定，不填就現場找
+
+    def __post_init__(self) -> None:
+        if self.memory_root is None:
+            self.memory_root = memory_root(self.workdir, self.home)
 
     @classmethod
     def load(cls, workdir: Path, home: Path | None = None, max_instruction_chars: int = 12_000,
@@ -382,9 +441,10 @@ class ProjectContext:
         extra = tuple(Path(p).expanduser() for p in skill_paths)
         skills, errors = discover_skills(workdir, home, extra)
         team = Path(team_dir) if team_dir else None
-        memories = scan_memory_dirs(memory_dirs(workdir, home, team), errors)
+        root = memory_root(workdir, home)
+        memories = scan_memory_dirs(memory_dirs(workdir, home, team, root), errors)
         ctx = cls(workdir, home, max_instruction_chars, max_memory_index_lines,
-                  load_instructions(workdir, home), skills, errors, team, memories, extra)
+                  load_instructions(workdir, home), skills, errors, team, memories, extra, memory_root=root)
         ctx.stamp = ctx.source_stamp()
         return ctx
 
@@ -410,7 +470,7 @@ class ProjectContext:
 
     @property
     def memory_dirs(self) -> dict[str, Path]:
-        return memory_dirs(self.workdir, self.home, self.team_dir)
+        return memory_dirs(self.workdir, self.home, self.team_dir, self.memory_root)
 
     def find_skill(self, name: str) -> Skill | None:
         """依名稱找 Skill：先找完全相同的名稱，再找忽略大小寫後唯一符合的那一個。"""
