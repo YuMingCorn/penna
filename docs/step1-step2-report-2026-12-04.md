@@ -11,9 +11,17 @@
 | P1-2 與 P1-3a 套回後 | `2f7ca40` | 2334 passed, 3 skipped |
 | Step 1 全部套回後 | `49e07d5` | 2532 passed, 3 skipped |
 | 加上 AskUser 與工作區信任 | `92371b7` | 2900 passed, 3 skipped |
+| 全部完成（含 P1-4） | `7203a99` | **2935 passed, 3 skipped, 0 failed** |
 
-- 全部在 cp950 主控台、不設 `PYTHONUTF8` 與 `PYTHONIOENCODING` 下執行。耗時約 4 分 38 秒。
-- 循環匯入：用 `ast` 掃 `agent_harness` 的模組層級匯入（75 個模組、184 條匯入），Step 1 前後都是 0 個循環。
+- 全部在 cp950 主控台、不設 `PYTHONUTF8` 與 `PYTHONIOENCODING` 下執行。最後一次耗時 4 分 49 秒。
+- 記分卡（`7203a99`，跑測試期間沒有改任何檔案）：
+  - 行覆蓋率 95.6%（門檻 95%）、分支覆蓋率 91.8%（門檻 90%），9 個核心模組全部達標。
+  - `suite_wall_time` 289 秒，門檻 90 秒，未達。見下方 CI 的決定。
+  - 中途有一次量到 `context/compact.py` 只有 93.0%／75.5%：那是我在覆蓋率還在跑的時候改了這個檔案，coverage.py 把執行過的行對到改過的檔案上。
+    重新在乾淨的樹上量是 98.9%／97.1%。
+- 有一次完整執行時 `test_race_claim.py::test_task_claimed_by_killed_process_can_be_claimed_again` 因 Windows 檔案鎖失敗（PermissionError），
+  單獨重跑三次都通過，最後一次完整執行也通過；判斷為既有的偶發測試，和本輪改動無關。
+- 循環匯入：用 `ast` 掃 `agent_harness` 的模組層級匯入，Step 1 之前與最後的樹（77 個模組、199 條匯入）都是 0 個循環。
   故意加一條循環時，腳本會找到它。
 
 ## 2. Step 0 補記：`bash_policy.py` 在封板後又改了一次
@@ -46,8 +54,8 @@ Step 0 封板之後，commit `1f394b9` 又改了 `bash_policy.py`。原因是獨
   - CI 參數改為 `--enforce`。
 - `.agent/skills/verify-giga/scripts/vg_core.py` 不再固定任何模型類型登記表的變數（`2f7ca40` 加了測試）。
   否則 frontier 的 A/B 會被蓋成 local 的值。
-- **CI 的 `--enforce` 還沒加進 workflow。** 記分卡要求 `suite_wall_time ≤ 90 s`，實測約 250 到 280 秒，加了 CI 一定失敗。
-  這需要你決定：(a) 把門檻放寬到約 360 秒，或 (b) 耗時只報告、不當門檻。
+- **CI 的 `--enforce` 還沒加進 workflow。** 記分卡要求 `suite_wall_time ≤ 90 s`，最後一次實測 289 秒，加了 CI 一定失敗。
+  這需要你決定：(a) 把門檻放寬到約 360 秒，或 (b) 耗時只報告、不當門檻。其他門檻目前全部達標。
 
 ### P1-3a KV cache 與 schema 減負（`1046ba8`..`fd4d6a5`）
 
@@ -141,7 +149,22 @@ Step 0 封板之後，commit `1f394b9` 又改了 `bash_policy.py`。原因是獨
 - **團隊分發**（`1f52135`）
   - README 新增「連到推論引擎」一節，涵蓋 vLLM、SGLang、Ollama、llama.cpp、LM Studio 與雲端 API；`.env.example` 也同步更新。
   - 在隔離資料夾實測 `uv tool install ./agent_harness`：安裝 9 秒，`giga --version`、`giga setup` 正常，重跑 `setup` 不覆寫既有設定。
-- **P1-4 執行中插話**：實作中，完成後補在這裡。
+- **P1-4 執行中插話**（`5a6f595`..`ed0c32d`、`1958d69`、`7203a99`）
+  - 根因：預設的終端機模式只有在等下一個指令時才讀鍵盤，請求執行中沒有人讀，所以中途指示永遠是空的；
+    打的字留在終端機緩衝區，到下一個提示（常是權限確認選單）才被讀走，Enter 或 y 就誤答了確認。
+  - 現在請求執行中下方保持一行輸入框：Enter 排入，畫面出現「↳ 已排入：…」，下一輪模型收到 `<user-steering>`。
+  - 確認選單或 AskUser 表單要用終端機時，輸入框先收起並記住草稿；選單剛跳出時誤按的鍵被吞掉，不會誤答。
+  - 斜線指令在請求結束後才執行；空行按 Ctrl-D 不會結束 giga；Ctrl-C 照常中斷這次請求，沒送出的草稿帶到下一個提示。
+  - 整合時另外修了一個團隊模式的問題（`1958d69`）：成員的信叫醒 lead 時，原本只取消等待，閒置提示的執行緒仍在讀鍵盤，
+    和輸入框兩個讀者搶鍵盤。現在閒置提示會真的關掉，打到一半的字交給輸入框。
+    舊的子行程測試正是在這個「兩個讀者」的狀態下按 Ctrl-C，所以改寫成檢查新行為（`7203a99`），並確認它對舊程式會失敗。
+  - ConPTY 實測（真的 Windows 虛擬終端機加 stub 模型，在合併後的分支上重跑）：28 項全部通過。
+    - 工具執行中打「改用 tab 縮排」按 Enter：stub 收到的下一個請求最後一則是 `<user-steering>
+改用 tab 縮排
+</user-steering>`。
+    - 打字途中 Write 確認選單跳出：誤按的 y 與 Enter 沒有答到選單，檔案沒建立；按 n 才拒絕；草稿還在，之後送出成為中途指示。
+    - Ctrl-D 在空行只顯示提示；Ctrl-C 中斷請求後回到主提示，草稿帶過去。
+  - 未測：POSIX 終端機、舊版 conhost、沒有 prompt_toolkit 時的文字選單退路。
 
 ## 5. 和你的規格不同的地方
 
