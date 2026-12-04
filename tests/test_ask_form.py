@@ -523,6 +523,18 @@ async def test_the_typing_row_is_edited_like_a_text_field(typed, expected):
 
 
 @pytest.mark.asyncio
+async def test_alt_plus_an_unbound_key_neither_skips_the_question_nor_types_into_the_next_one():
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe)
+        # 年度（選項列）：Alt+x 沒作用；打「好」；備註：Alt+x 沒作用，打 ab；Enter、Enter
+        pipe.send_text("\x1bx" + "好" + "\t" + "\x1bx" + "ab" + vt.ENTER * 2)
+
+        answers = await ask(router, YEAR, NOTE)
+
+        assert brief(answers) == [("年度", [], "好", False), ("備註", [], "ab", False)]
+
+
+@pytest.mark.asyncio
 async def test_tab_moves_the_focus_to_the_next_questions_field_and_a_lone_esc_still_skips():
     with create_pipe_input() as pipe:
         router = tty_router(pipe)

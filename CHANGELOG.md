@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.13
+
+- Alt 加沒有綁定的鍵（Esc 加那個鍵）在設定頁、選單與 AskUser 表單整組丟掉：不再取消編輯、略過題目、或讓 Alt+q 關掉整頁
+
 ## 0.0.12
 
 - 修正兩個邊界：Windows 舊式主控台讀取器的 Backspace 與 Ctrl+Backspace 位元組相反，不再讓 Backspace 刪掉整個詞；AskUser 題目的略過與單選狀態改由欄位文字變化維護，Ctrl+Y 取回的字也一致

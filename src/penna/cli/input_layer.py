@@ -29,8 +29,8 @@ from ..context.config import user_config_dir
 from ..runtime import events as ev
 from ..tools.files import ignored_dirs
 from .ask_form import QuestionForm, parse_reply, print_question, skipped_answer
-from .keymap import (ESC_TIMEOUT_S, add_edit_bindings, add_prompt_bindings, add_single_line_paste, focus_window,
-                     hidden_field, install_vt_parser_guard, strip_continuation)
+from .keymap import (ESC_TIMEOUT_S, add_edit_bindings, add_ignore_alt_chords, add_prompt_bindings,
+                     add_single_line_paste, focus_window, hidden_field, install_vt_parser_guard, strip_continuation)
 from .steering import InputGuard, SteerInput
 
 FALLBACK_NOTICE = "互動選單未啟用（未安裝 prompt_toolkit）"
@@ -553,6 +553,7 @@ class InputRouter:
 
         add_edit_bindings(kb, filter=free_mode)
         add_single_line_paste(kb, filter=free_mode)
+        add_ignore_alt_chords(kb)                    # Alt+沒綁定的鍵：不離開自由輸入、不取消選單、也不當成選項鍵
         app = Application(
             layout=Layout(HSplit([options, free_row]), focused_element=options),
             key_bindings=kb,
@@ -670,6 +671,7 @@ class InputRouter:
 
         # 刪字、詞跳轉、Home/End、Ctrl+U/K/W/Z 等：焦點在題目的 Buffer 時是它的內建綁定加共用綁定
         add_edit_bindings(kb, filter=Condition(lambda: form.on_text_row and not form.done))
+        add_ignore_alt_chords(kb)                    # Alt+沒綁定的鍵：不略過這題，字也不會打到下一題
         app = Application(
             layout=Layout(HSplit([page, *(container for _, container in hidden)]),
                           focused_element=hidden[form.tab][0] if form.on_text_row else page),

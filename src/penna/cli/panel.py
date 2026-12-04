@@ -22,7 +22,7 @@ from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 from prompt_toolkit.utils import get_cwidth
 from rich.console import Console, RenderableType
 
-from .keymap import add_edit_bindings, paste_as_one_line
+from .keymap import add_edit_bindings, add_ignore_alt_chords, paste_as_one_line
 from .render import ACCENT
 
 Fragments = list[tuple[str, str]]
@@ -417,6 +417,7 @@ def add_panel_bindings(kb: Any, get_panel: Callable[[], SettingsPanel | None], o
     kb.add("q", filter=nav)(lambda event: feed(event, text="q"))
     kb.add(" ", filter=nav)(lambda event: feed(event, text=" "))
     add_edit_bindings(kb, filter=edit)
+    add_ignore_alt_chords(kb, filter=base)          # Alt+沒綁定的鍵：不取消編輯，Alt+q 也不會把整頁關掉
 
     @kb.add(Keys.BracketedPaste, filter=base)
     def _paste(event: Any) -> None:

@@ -51,6 +51,15 @@ async def test_free_text_is_edited_like_a_text_field(keys, expected):
 
 
 @pytest.mark.asyncio
+async def test_alt_plus_an_unbound_key_is_dropped_in_free_text_and_in_the_menu():
+    """Alt+y 是 Esc 加 y：不能離開自由輸入、不能取消選單，也不能被當成選項鍵 y。"""
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe)
+        pipe.send_text("\x1by" + "\x1bq" + ":ab" + "\x1by" + "c" + ENTER)     # 選單裡兩次、自由輸入裡一次
+        assert await ask(router) == "abc"
+
+
+@pytest.mark.asyncio
 async def test_escape_leaves_free_text_and_restores_the_empty_field():
     with create_pipe_input() as pipe:
         router = tty_router(pipe)

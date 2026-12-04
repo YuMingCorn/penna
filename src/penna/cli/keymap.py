@@ -10,6 +10,7 @@
 | Ctrl+Z | 復原（Ctrl+_ 也還是復原） | add_edit_bindings |
 | Ctrl+W、Ctrl+Backspace（\\x1b\\x7f 與 \\x08）、Ctrl+Delete | 依「詞邊界」刪詞 | add_edit_bindings |
 | 未知的 CSI 序列 | 丟掉，不插進文字，也不當成 Esc | install_vt_parser_guard |
+| Alt+沒有綁定的鍵（Esc 加那個鍵） | 設定頁、選單、AskUser 表單：整組丟掉，不取消、不略過、不打字 | add_ignore_alt_chords |
 
 詞邊界只有一個定義：prompt_toolkit Document 的 find_previous_word_beginning(WORD=False) 與 find_next_word_ending(WORD=False)，
 也就是 Ctrl+←／→ 內建用的那一個。中英交界、網址裡的 - 與 / 都算邊界；Ctrl+W 與 Ctrl+Delete 停在同一個地方。
@@ -188,6 +189,19 @@ def add_prompt_bindings(kb: Any, *, on_cycle_mode: Callable[[Any], None] | None 
     add_edit_bindings(kb, filter=filter)
     if on_cycle_mode is not None:
         kb.add("s-tab")(on_cycle_mode)
+
+
+def add_ignore_alt_chords(kb: Any, *, filter: Any = True) -> None:
+    """Esc 後面緊接著一個沒有其他綁定的鍵（Alt+其他鍵，終端機一次送來 Esc 加那個鍵）：整組丟掉。
+
+    沒有這條的話，prompt_toolkit 會把它拆成「單獨的 Esc」和「那個鍵」：Esc 在欄位裡是取消編輯、在表單裡是略過這題，
+    後面的鍵又照常處理（例如設定頁的 q 關掉整頁）。Alt+B、Alt+F、Esc+Enter 等有綁定的組合不受影響（精確綁定優先於 <any>）。
+    單獨按 Esc 照舊：它還是 Esc 加任意鍵的前綴，等 timeoutlen 過了才當成單獨的 Esc。"""
+    from prompt_toolkit.keys import Keys
+
+    @kb.add("escape", Keys.Any, filter=filter)
+    def _ignore(event: Any) -> None:
+        pass
 
 
 def add_single_line_paste(kb: Any, *, filter: Any = True) -> None:

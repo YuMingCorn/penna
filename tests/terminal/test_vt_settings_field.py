@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pytest
 
-from .keys import (ALT_B, ALT_BACKSPACE, ALT_LEFT, BACKSPACE, CTRL_A, CTRL_BACKSPACE, CTRL_E, CTRL_K, CTRL_LEFT, CTRL_U, CTRL_W,
+from .keys import (ALT_B, ALT_BACKSPACE, ALT_LEFT, ALT_Q, ALT_X, BACKSPACE, CTRL_A, CTRL_BACKSPACE, CTRL_E, CTRL_K, CTRL_LEFT, CTRL_U, CTRL_W,
                    CTRL_Z, DELETE, END, ENTER, ESC, HOME, LEFT, UNKNOWN_CSI, bracketed)
 from .vt import require, settings_panel
 
@@ -59,6 +59,9 @@ EDIT_KEYS = [
     pytest.param(HOME + "\x1b[3;5~", "c", id="ctrl+delete"),
     pytest.param(CTRL_Z, "ac", id="ctrl+z-undoes-the-last-typed-character"),
     pytest.param(BACKSPACE, "ac", id="backspace"),
+    pytest.param(ALT_X, "abc", id="alt+x-unbound-does-nothing"),            # 以前：Esc 取消編輯，x 掉到外面
+    pytest.param("\x1bZ", "abc", id="alt+shift+z-unbound-does-nothing"),
+    pytest.param(ALT_Q, "abc", id="alt+q-does-not-close-the-page"),
 ]
 
 
@@ -95,6 +98,23 @@ async def test_escape_restores_the_original_value_and_leaves_edit_mode(tmp_path)
         await page.send(ENTER)
         require(await page.wait(lambda: page.editing), "沒有再進入編輯")
         assert page.field() == "a"                                         # 再進入編輯，預填的是原值
+
+
+@pytest.mark.asyncio
+async def test_alt_q_in_the_field_neither_cancels_the_edit_nor_closes_the_page(tmp_path):
+    async with settings_panel(tmp_path) as page:
+        await page.edit_model_field()
+        await page.send("b" + ALT_Q + "c")
+        await page.wait(lambda: not page.editing or "c" in (page.field() or ""))
+        assert (page.editing, page.field(), page.panel.closed) == (True, "abc", False)
+
+
+@pytest.mark.asyncio
+async def test_alt_x_in_navigation_mode_does_not_close_the_page(tmp_path):
+    async with settings_panel(tmp_path) as page:
+        await page.send(ALT_Q + ALT_X + "\x1b[B")                     # Alt+q、Alt+x 都沒作用；後面的 ↓ 還是照常處理
+        await page.wait(lambda: page.panel.cursor == 1)
+        assert not page.panel.closed and not page.editing
 
 
 @pytest.mark.asyncio
