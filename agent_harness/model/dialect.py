@@ -10,7 +10,8 @@ giga 只有一個模型用戶端（client.py 的 OpenAIModel）說 OpenAI 相容
 
 選擇一個節點的引擎（優先序由高到低）：
   1. 設定：環境變數 AGENT_ENGINE，或設定檔 models.nodes.<名稱>.engine。不是 auto 就照用，偵測不會蓋過它。
-  2. 偵測（auto，預設）：啟動探測時，依下面的訊號強度挑；訊號互相矛盾時強的勝出，同強度依本表的順序。
+  2. 偵測（auto，預設）：啟動探測時，依下面的訊號強度挑；訊號互相矛盾時強的勝出，同強度依本表的順序
+     （llama.cpp 在 Ollama 前面：/props 同時給視窗與槽位數，比 /api/tags 具體；舊程式碼在 /v1/models 有模型時也是 llama.cpp 勝）。
        強度 3  /v1/models 項目的 owned_by 自稱（vllm、sglang、llamacpp）：這是 giga 實際送請求的那個端點說的。
        強度 2  引擎專屬的原生端點回了看得懂的內容（Ollama /api/tags、llama.cpp /props、SGLang /get_model_info）。
                什麼路徑都回 200 的伺服器（或代理的預設頁）不算：回應要有該引擎的特徵鍵。
@@ -26,8 +27,8 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 _OLLAMA_CAVEAT = (
-    "Ollama 的 OpenAI 相容介面不能設定上下文視窗。giga 現在用的 {window} tokens 只是模型訓練時的上限，"
-    "伺服器實際的視窗可能只有 4k（顯存不足 24 GiB 時的預設值）。"
+    "Ollama 的 OpenAI 相容介面不能設定上下文視窗。giga 現在用的 {window} tokens 不是伺服器回報的實際視窗"
+    "（可能只是模型的訓練上限，或 giga 的預設值），伺服器實際的視窗可能只有 4k（顯存不足 24 GiB 時的預設值）。"
     "請在 Ollama 伺服器設定環境變數 OLLAMA_CONTEXT_LENGTH（或在 Modelfile 寫 PARAMETER num_ctx），"
     "並把 giga 的 AGENT_CONTEXT_TOKENS 設成同一個數字。")
 
@@ -45,16 +46,16 @@ class EngineDialect:
     context_caveat: str = ""                   # 探測到的視窗只是訓練上限、不是實際視窗時給使用者的警告（{window} 會被換掉）
 
 
-# 順序有意義：同強度的訊號互相矛盾時，排前面的勝出（Ollama 在 llama.cpp 前面，維持原本的判斷順序）。
+# 順序有意義：同強度的訊號互相矛盾時，排前面的勝出。
 DIALECTS: dict[str, EngineDialect] = {d.name: d for d in (
     # vLLM、SGLang：連續批次處理，多個請求同時跑是設計目的，所以預設比較大
     EngineDialect("vllm", 8, ("models",), owned_by=("vllm",), listing_keys=("max_model_len",)),
     EngineDialect("sglang", 8, ("models",), owned_by=("sglang",),
                   native_path="/get_model_info", native_keys=("model_path",)),
-    EngineDialect("ollama", 2, ("models", "show"), native_path="/api/tags", native_keys=("models",),
-                  context_caveat=_OLLAMA_CAVEAT),
     EngineDialect("llamacpp", 2, ("props", "models"), owned_by=("llamacpp", "llama.cpp"), native_path="/props",
                   native_keys=("default_generation_settings", "n_ctx", "total_slots"), slots_key="total_slots"),
+    EngineDialect("ollama", 2, ("models", "show"), native_path="/api/tags", native_keys=("models",),
+                  context_caveat=_OLLAMA_CAVEAT),
     EngineDialect("generic", 2, ("models",)),
 )}
 

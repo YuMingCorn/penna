@@ -150,7 +150,10 @@ DETECT_CASES = [
                                              get("/props", LLAMA_PROPS)), "llamacpp"),
     ("owned-by-sglang-beats-vllm-shape", routes_of(get("/v1/models", listing(owned_by="sglang", max_model_len=8192))),
      "sglang"),
-    ("two-natives-registry-order", routes_of(get("/props", LLAMA_PROPS), get("/api/tags", OLLAMA_TAGS)), "ollama"),
+    # 兩個原生端點都答、/v1/models 也有模型：/props 同時給視窗與槽位數，llama.cpp 勝（舊程式碼也是這個結果）
+    ("two-natives-llamacpp-first", routes_of(get("/v1/models", listing(owned_by="library")),
+                                             get("/props", LLAMA_PROPS), get("/api/tags", OLLAMA_TAGS)), "llamacpp"),
+    ("two-natives-without-listing", routes_of(get("/props", LLAMA_PROPS), get("/api/tags", OLLAMA_TAGS)), "llamacpp"),
 ]
 
 
