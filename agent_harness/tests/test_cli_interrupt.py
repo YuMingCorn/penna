@@ -230,13 +230,15 @@ def test_startup_interrupted_runs_cleanup(run_child):
 
 # ---- C: the prompt_toolkit key-event path ----------------------------------------------------------------------
 
-def test_prompt_toolkit_ctrl_c_during_a_request_interrupts_it_like_sigint(run_child):
-    # The user hits Ctrl-C at a prompt that is still open while a request runs (a lead turn woken by team mail).
-    r = run_child("ptk_key_event")
+def test_team_mail_closes_the_idle_prompt_before_the_lead_turn(run_child):
+    # Team mail wakes the lead while the idle prompt waits on its executor thread. The prompt is closed first,
+    # so no prompt is left reading the keyboard beside the steering line while the lead handles the mail.
+    # (Ctrl-C during a request now comes from the steering line: tests/test_steer_input.py.)
+    r = run_child("ptk_mail_wake")
     assert "收到團隊成員的信" in r.stdout, "scenario did not reach the lead wake-up request"
-    assert r.interrupts == 1, r.stdout[-1500:]
-    assert "FINISHED-NORMALLY" not in r.stdout, "the request ran on after Ctrl-C"
-    assert "QUICK-OK" in r.stdout, "the REPL did not continue after the interrupt"
+    assert r.obs["idle_prompt_open_during_mail_turn"] is False, "the idle prompt was still open during the mail turn"
+    assert "MAIL-OK" in r.stdout and "QUICK-OK" in r.stdout, "the REPL did not continue after the mail turn"
+    assert r.interrupts == 0
     assert r.code == 0, f"exit code {r.code}\n{r.stderr[-1500:]}"
     assert_cleanup_complete(r, team=True)
 

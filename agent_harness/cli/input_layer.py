@@ -781,12 +781,15 @@ class InputRouter:
                 self._steer.keep_draft(str(session.default_buffer.text))
                 app.exit(exception=_PromptClosed())
 
-        if app is not None and app.is_running and app.loop is not None:
-            app.loop.call_soon_threadsafe(_close)
-        else:
-            self._idle_closed = True
+        # 提示可能還在排隊（旗標讓它不開），也可能剛開始、還沒標成執行中：每隔一下再請一次，直到它真的結束
         try:
-            line = await getter
+            while not getter.done():
+                if app is not None and app.is_running and app.loop is not None:
+                    app.loop.call_soon_threadsafe(_close)
+                else:
+                    self._idle_closed = True
+                await asyncio.wait({getter}, timeout=0.2)
+            line = getter.result()
         except (EOFError, asyncio.CancelledError):
             return None
         finally:

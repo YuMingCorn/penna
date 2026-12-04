@@ -55,8 +55,8 @@ SCENARIOS: dict[str, dict] = {
     # B：啟動階段
     "startup_raises": {"lines": ["QUICK one"], "startup": "raise", "team": True},
     "startup_interrupted": {"lines": ["QUICK one"], "startup": "sigint", "team": True},
-    # C：prompt_toolkit 路徑的 KeyboardInterrupt（假的 prompt_toolkit 模組）
-    "ptk_key_event": {"ptk": True, "team": True, "mail": True, "after_key": ["QUICK four", "/exit"]},
+    # C：prompt_toolkit 路徑（假的 prompt_toolkit 模組）：團隊信件叫醒 lead 時，閒置的主提示先被關掉，lead 才處理信件
+    "ptk_mail_wake": {"ptk": True, "team": True, "mail": True, "after_mail": ["QUICK four", "/exit"]},
     # 收尾步驟自己丟例外：後面的步驟仍要跑完
     "team_shutdown_raises": {"lines": ["QUICK one"], "team": True, "cleanup_raise": "team_shutdown"},
     "session_end_raises": {"lines": ["QUICK one"], "team": True, "cleanup_raise": "session_end"},
@@ -69,6 +69,7 @@ OBS: dict = {"order": [], "requests": [], "bg": {}}
 BG: dict = {"task": None, "count": 0, "cancelled": False}
 STATE: dict = {"loop": None, "ctx": None, "session": None}
 PTK_Q: "queue.Queue[str]" = queue.Queue()
+PTK_OPEN = {"n": 0}   # 假的主提示現在開著幾個
 
 
 def fire(n: int = 1) -> None:
@@ -138,14 +139,17 @@ class ScriptedModel:
             yield ev.ToolCallArgsDelta(index=0, text="{}")
             yield ev.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
             return
-        if text.startswith("HANG") or "Mail from teammates" in text:
+        if "Mail from teammates" in text:
+            # 信件叫醒 lead：這時閒置的主提示必須已經關掉（不然它和請求執行中的輸入框會搶鍵盤）
+            OBS["idle_prompt_open_during_mail_turn"] = PTK_OPEN["n"] > 0
+            for item in SCEN.get("after_mail", []):
+                PTK_Q.put(item)
+            yield ev.TextDelta(text="MAIL-OK")
+            yield ev.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+            return
+        if text.startswith("HANG"):
             yield ev.TextDelta(text="partial ")
-            if text.startswith("HANG"):
-                fire(2 if text.startswith("HANG2") else 1)
-            else:
-                # prompt_toolkit 路徑：模型走到這裡，使用者在還開著的提示上按 Ctrl-C
-                for item in ["<KI>", *SCEN.get("after_key", [])]:
-                    PTK_Q.put(item)
+            fire(2 if text.startswith("HANG2") else 1)
             await hang()
             yield ev.TextDelta(text="FINISHED-NORMALLY")
             return
@@ -224,19 +228,46 @@ class ScriptedRouter(InputRouter):
 def install_fake_prompt_toolkit() -> None:
     """只提供 input_layer 會用到的三個名稱。PromptSession.prompt 在 executor 執行緒裡阻塞，等腳本給下一項。"""
 
+    class Future:
+        def __init__(self):
+            self.finished = False
+
+        def done(self):
+            return self.finished
+
+    class App:
+        """InputRouter.close_idle_prompt 用到的部分：is_running、loop、future 與 exit（在 loop 上呼叫）。"""
+
+        def __init__(self):
+            self.is_running, self.loop, self.future = False, None, None
+
+        def exit(self, result=None, exception=None):
+            PTK_Q.put(exception if exception is not None else result)
+
     class PromptSession:
         def __init__(self, **kw):
             self.calls = 0
+            self.app = App()
+            self.default_buffer = types.SimpleNamespace(text="")
 
         def prompt(self, text="", **kw):
             self.calls += 1
-            if self.calls == 1 and SCEN.get("mail"):
-                # 輸入層第一次在提示上等待：此時 lead 收到一封信（事件觸發，不靠計時器）
-                STATE["loop"].call_soon_threadsafe(lambda: STATE["ctx"].team.send("bob", "lead", "ping"))
-            item = PTK_Q.get(timeout=60)
-            if item == "<KI>":
-                raise KeyboardInterrupt
-            return item
+            self.app.loop, self.app.future, self.app.is_running = STATE["loop"], Future(), True
+            PTK_OPEN["n"] += 1
+            try:
+                if self.calls == 1 and SCEN.get("mail"):
+                    # 輸入層第一次在提示上等待：此時 lead 收到一封信（事件觸發，不靠計時器）
+                    STATE["loop"].call_soon_threadsafe(lambda: STATE["ctx"].team.send("bob", "lead", "ping"))
+                item = PTK_Q.get(timeout=60)
+                if isinstance(item, BaseException):
+                    raise item
+                if item == "<KI>":
+                    raise KeyboardInterrupt
+                return item
+            finally:
+                PTK_OPEN["n"] -= 1
+                self.app.is_running = False
+                self.app.future.finished = True
 
     class Completer:
         pass
