@@ -70,9 +70,11 @@ def sha256_file(p: Path) -> str:
 # Every variable of agent_harness/context/config.py PROFILE_REGISTRY is left out on purpose: its default depends on the
 # model profile (local or frontier), and any value set here would count as explicit and override that default.
 # agent_harness/tests/test_env_template.py checks this. AGENT_MODEL_PROFILE=auto lets giga decide as it does for a user.
+# AGENT_MAX_CONCURRENT_MODEL_CALLS is not pinned either: it is no longer a product default (the limit comes from the engine).
+# AGENT_ENGINE is left unset for the same reason: the eval detects the engine like a user's run does.
 PINNED_DEFAULTS: dict[str, str] = {
     "AGENT_TEMPERATURE": "0.0", "AGENT_MODE": "default", "AGENT_MAX_TURNS": "100",
-    "AGENT_MAX_CONCURRENT_MODEL_CALLS": "2", "AGENT_SHOW_THINKING": "true",
+    "AGENT_SHOW_THINKING": "true",
     "AGENT_COMPACT_CLEAR_TOKENS": "64000", "AGENT_COMPACT_SUMMARY_TOKENS": "100000",
     "AGENT_MAX_QUERY_TOKENS": "0", "AGENT_INSTRUCTION_MAX_CHARS": "12000", "AGENT_MEMORY_INDEX_MAX_LINES": "200",
     "AGENT_TASK_LIST": "default", "AGENT_SUBAGENT_MAX_TURNS": "50",
