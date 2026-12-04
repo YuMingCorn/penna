@@ -135,12 +135,10 @@ def test_model_pool_nodes_get_the_same_switch():
     settings = Settings()
     settings.nodes = {"side": {"base_url": "http://127.0.0.1:9/v1", "model": "q"}}
     cfg = Config.from_env()
-    default = OpenAIModel(base_url=cfg.base_url, api_key="local", model="m", inline_tool_calls=False)
-    pool = ModelPool.from_settings(settings, cfg, default, inline_tool_calls=False)
+    pool = ModelPool.from_settings(settings, cfg, inline_tool_calls=False)
     assert set(pool.models) == {"default", "side"}
     assert all(m.inline_tool_calls is False for m in pool.models.values())
-    assert all(m.inline_tool_calls is True
-               for m in ModelPool.from_settings(settings, cfg, default).models.values() if m is not default)
+    assert all(m.inline_tool_calls is True for m in ModelPool.from_settings(settings, cfg).models.values())
 
 
 # ---- (b) Edit 的縮排位移容錯 ------------------------------------------------

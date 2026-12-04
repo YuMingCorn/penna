@@ -90,26 +90,48 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
         console.print(Text(f"設定檔讀取失敗：{err}", style="red"))
     # settings.json / settings.local.json 裡的 local 模型設定（IP/URL、api_key、model）優先於預設值，
     # 但命令列旗標（--base-url / --api-key / --model）永遠最高優先。
+    above_env: set[str] = set()   # base_url、model、api_key 之中，比環境變數更高層的來源給了值的欄位（預設節點只蓋過環境變數）
     if settings.model.base_url:
         cfg.base_url = settings.model.base_url
+        above_env.add("base_url")
     if settings.model.api_key:
         cfg.api_key = settings.model.api_key
+        above_env.add("api_key")
     if settings.model.model:
         cfg.model = settings.model.model
+        above_env.add("model")
     if settings.model.context_tokens > 0:
         cfg.context_tokens = settings.model.context_tokens
     # settings 的 config 區塊（/config set 寫入）蓋過環境變數與 model 區塊，命令列旗標仍最高優先
     for err in apply_config_overrides(cfg, settings.config):
         console.print(Text(f"設定檔讀取失敗：{err}", style="red"))
+    above_env |= {k for k in ("base_url", "model", "api_key") if k in settings.config}
     cfg.base_url = normalize_base_url(args.base_url) if args.base_url else cfg.base_url
     cfg.model = args.model or cfg.model
     cfg.api_key = args.api_key or cfg.api_key
+    above_env |= {k for k, flag in (("base_url", args.base_url), ("model", args.model), ("api_key", args.api_key)) if flag}
     if args.no_thinking:
         cfg.show_thinking = False
     pinned = dict(settings.managed_values)
     pinned_mode = pinned.pop("permission_mode", None)
     for err in apply_config_overrides(cfg, pinned):
         console.print(Text(f"管理員設定檔讀取失敗：{err}", style="red"))
+    above_env |= {k for k in ("base_url", "model", "api_key") if k in pinned}
+    cfg.endpoint_explicit = frozenset(above_env)
+    from ..model.dialect import parse_engine
+    from ..model.pool import ModelPool, default_node_config, resolve_api_key
+
+    try:   # 環境變數的舊值（llama.cpp、strata）在這裡轉成方言名稱；不認得的值提醒一次，當 auto
+        cfg.engine = parse_engine(cfg.engine)
+    except ValueError as e:
+        console.print(Text(f"AGENT_ENGINE：{e}；改用 auto", style="red"))
+        cfg.engine = "auto"
+    # 預設節點只有這一個來源（models.nodes.default 與環境變數、命令列、管理員設定的合併）：把定案的端點寫回 cfg，
+    # 下面判斷模型類型、狀態列與分類器都讀同一份值
+    node_errors: list[str] = []
+    default_node = default_node_config(settings, cfg, node_errors)
+    cfg.base_url, cfg.model, cfg.engine = default_node.base_url, default_node.model, default_node.engine
+    cfg.api_key = resolve_api_key(default_node)[0]
     # 端點與金鑰到這裡才定案：重新判斷模型類型；環境變數、設定檔、管理員設定明確給的護欄欄位不動
     explicit = env_explicit_profile_fields() | (set(PROFILE_REGISTRY) & (set(settings.config) | set(pinned)))
     apply_model_profile(cfg, os.environ.get("AGENT_MODEL_PROFILE", ""), explicit)
@@ -124,33 +146,25 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
         perms.mode = "default"
     perms.local_settings = local_settings_path(cfg.workdir)
     from ..model.classifier import PermissionClassifier
-    from ..model.dialect import parse_engine
-    from ..model.pool import ModelPool
-    from ..model.sampling import Sampling
 
-    try:   # 環境變數的舊值（llama.cpp、strata）在這裡轉成方言名稱；不認得的值提醒一次，當 auto
-        cfg.engine = parse_engine(cfg.engine)
-    except ValueError as e:
-        console.print(Text(f"AGENT_ENGINE：{e}；改用 auto", style="red"))
-        cfg.engine = "auto"
     # 視窗是不是使用者明確設的：環境變數（from_env 已記）、設定檔的 model 區塊或 config 區塊、管理員固定的值。
     # 只有明確設的才是「設定」：cfg.context_tokens 之後不會再被改寫，真正生效的視窗是各模型節點的 window
     cfg.context_explicit = (cfg.context_explicit or settings.model.context_tokens > 0
                             or "context_tokens" in settings.config or "context_tokens" in pinned)
 
-    model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key, model=cfg.model,
-                        temperature=cfg.temperature, engine=cfg.engine, repetition_config=repetition_config(cfg),
-                        sampling=Sampling.from_config(cfg), inline_tool_calls=cfg.inline_tool_calls)
-    pool = ModelPool.from_settings(settings, cfg, model, repetition_config=repetition_config(cfg),
+    pool = ModelPool.from_settings(settings, cfg, default_node=default_node, repetition_config=repetition_config(cfg),
                                    inline_tool_calls=cfg.inline_tool_calls)
-    for err in pool.errors:
+    for err in [*node_errors, *pool.errors]:
         console.print(Text(f"設定檔讀取失敗：{err}", style="red"))
+    for warning in pool.warnings:
+        console.print(Text(warning, style="yellow"))
     lead_model = pool.for_role("lead")
     if cfg.classifier_model and cfg.classifier_model != cfg.model:
+        default_model = pool.for_node("default")
         classifier_model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key,
                                        model=cfg.classifier_model,
-                                       temperature=0.0, max_concurrency=model.concurrency_setting,
-                                       engine=model.engine, repetition_config=repetition_config(cfg),
+                                       temperature=0.0, max_concurrency=default_model.concurrency_setting,
+                                       engine=default_model.engine, repetition_config=repetition_config(cfg),
                                        inline_tool_calls=cfg.inline_tool_calls)
         pool.attach(classifier_model)   # 同一個端點的模型共用並發上限（和 lead 搶同一份槽位）
     else:

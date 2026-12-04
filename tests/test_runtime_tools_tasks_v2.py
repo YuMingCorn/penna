@@ -1079,8 +1079,7 @@ def test_model_pool_gives_every_node_its_own_repetition_config():
     settings = Settings(nodes={"gpu": {"base_url": "127.0.0.1:9"}, "blank": {}})
     cfg = SimpleNamespace(max_concurrent_model_calls=2, temperature=0.0, base_url="http://127.0.0.1:8/v1",
                           model="m", api_key="local", context_tokens=0)
-    lead = OpenAIModel(base_url="http://127.0.0.1:8/v1", api_key="local", model="m")
-    loaded = ModelPool.from_settings(settings, cfg, lead, repetition_config=rc)
+    loaded = ModelPool.from_settings(settings, cfg, repetition_config=rc)
     assert set(loaded.models) == {"gpu", "default"} and loaded.models["gpu"].repetition_config.max_repeats == 7
 
 

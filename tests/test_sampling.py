@@ -88,9 +88,7 @@ def _pool_from(tmp_path, cfg: Config, settings_json: dict) -> ModelPool:
     (tmp_path / ".agent").mkdir(exist_ok=True)
     (tmp_path / ".agent" / "settings.json").write_text(json.dumps(settings_json), encoding="utf-8")
     settings = load_settings(tmp_path, home=tmp_path / "home")
-    default = OpenAIModel(base_url=cfg.base_url, api_key="local", model="m", temperature=cfg.temperature,
-                          sampling=Sampling.from_config(cfg))
-    return ModelPool.from_settings(settings, cfg, default)
+    return ModelPool.from_settings(settings, cfg)
 
 
 @pytest.mark.asyncio

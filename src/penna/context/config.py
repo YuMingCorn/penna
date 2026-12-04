@@ -224,6 +224,9 @@ class Config:
     extra_body: dict | None = None
     engine: str = "auto"            # AGENT_ENGINE：引擎方言（auto 或 model/dialect.py 的名稱）；app 會用 parse_engine 檢查
     context_explicit: bool = False  # context_tokens 是使用者明確設的（環境變數的值不是預設值、設定檔）：Ollama 的視窗警告用
+    # base_url、model、api_key 之中，比環境變數更高層（models 區塊、config 區塊、命令列旗標、管理員設定檔）給了值的欄位。
+    # 預設節點（models.nodes.default）只蓋過環境變數的值，不蓋過這些欄位；app.build 設定，model/pool.default_node_config 讀
+    endpoint_explicit: frozenset = frozenset()
 
     @classmethod
     def from_env(cls) -> "Config":

@@ -623,6 +623,10 @@ async def _reprobe_node(app: App, model: Any, *, expect: int = 0) -> None:
 
 
 _CTX_USAGE = "用法：/model ctx <tokens>（例如 /model ctx 32768 或 /model ctx 32k）"
+_MODEL_ADD_USAGE = ("用法：/model add <節點名稱> <位址> [模型名稱] [primary|fast|low] "
+                    "[--key-env 環境變數名稱] [--ctx 視窗tokens] [--engine 引擎] [--timeout 秒]\n"
+                    "API key 請放在環境變數，用 --key-env 指給節點（金鑰不會寫進設定檔）。")
+_ENV_NAME_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 
 
 def _parse_tokens(raw: str) -> int | None:
@@ -640,6 +644,54 @@ def _derived_model_name(base: str, n: int, known: tuple[str, ...]) -> tuple[str,
     stripped = re.sub(r"-\d+k$", "", base)
     root = stripped if stripped != base and stripped in known else base
     return root, f"{root}-{n // 1024}k" if n % 1024 == 0 else f"{root}-{n}"
+
+
+def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
+    """/model add 的參數：(位置參數, ModelNodeConfig 的選項, 錯誤說明)。選項可以放在任何位置，--旗標=值 也可以。
+    --key-env 只收環境變數的名稱（不是金鑰本身），--ctx 接受 32768 或 32k，--timeout 是秒。"""
+    from ..model.dialect import parse_engine
+
+    flags = {"--key-env": "api_key_env", "--ctx": "context_tokens", "--engine": "engine", "--timeout": "timeout_s"}
+    positional: list[str] = []
+    opts: dict = {}
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        if not tok.startswith("--"):
+            positional.append(tok)
+            continue
+        flag, eq, value = tok.partition("=")
+        if flag not in flags:
+            return [], {}, f"不認得的選項 {flag}。\n{_MODEL_ADD_USAGE}"
+        if not eq:
+            if i >= len(tokens) or tokens[i].startswith("--"):
+                return [], {}, f"{flag} 後面要接一個值。\n{_MODEL_ADD_USAGE}"
+            value, i = tokens[i], i + 1
+        key = flags[flag]
+        if key == "api_key_env":
+            if not _ENV_NAME_RX.fullmatch(value):
+                return [], {}, "--key-env 要填環境變數的名稱（例如 OPENAI_API_KEY），不是金鑰本身。"
+            opts[key] = value
+        elif key == "context_tokens":
+            n = _parse_tokens(value)
+            if n is None:
+                return [], {}, "--ctx 要填 1024 以上的 tokens 數（例如 32768 或 32k）。"
+            opts[key] = n
+        elif key == "engine":
+            try:
+                opts[key] = parse_engine(value)
+            except ValueError as e:
+                return [], {}, str(e)
+        else:
+            try:
+                seconds = float(value)
+            except ValueError:
+                seconds = 0.0
+            if seconds <= 0:
+                return [], {}, "--timeout 要填大於 0 的秒數（例如 120）。"
+            opts[key] = seconds
+    return positional, opts, ""
 
 
 async def _model_ctx(app: App, pool: Any, args: list[str]) -> Result:
@@ -727,7 +779,8 @@ async def cmd_model(app: App, args: str) -> Result:
                 ])
             c.print(section(c, "模型節點與角色分流",
                             data_table(["節點", "引擎", "層級", "模型", "位址", "角色"], rows, align="left")))
-            c.print(Text("用法：/model <節點或模型> | /model probe | /model add <名稱> <位址> [模型] [層級] | "
+            c.print(Text("用法：/model <節點或模型> | /model probe | /model add <名稱> <位址> [模型] [層級] "
+                         "[--key-env 變數] [--ctx N] [--engine 名稱] [--timeout 秒] | "
                          "/model route <角色> <節點> | /model ctx <tokens>", style="dim"))
             return Result()
         c.print(f"目前模型：{app.ctx.model.name or '(未設定)'}")
@@ -764,25 +817,33 @@ async def cmd_model(app: App, args: str) -> Result:
         return Result(error=True)
 
     if sub == "add":
-        if len(parts) < 3:
-            c.print(Text("用法：/model add <節點名稱> <位址> [模型名稱] [primary|fast|low]", style="yellow"))
+        positional, opts, bad = _parse_model_add(parts[1:])
+        if bad:
+            c.print(Text(bad, style="yellow"))
             return Result()
-        nname, nurl = parts[1], parts[2]
-        nmodel = parts[3] if len(parts) >= 4 else ""
-        ntier = parts[4] if len(parts) >= 5 else "fast"
+        if len(positional) < 2 or len(positional) > 4:
+            c.print(Text(_MODEL_ADD_USAGE, style="yellow"))
+            return Result()
+        nname, nurl = positional[0], positional[1]
+        nmodel = positional[2] if len(positional) >= 3 else ""
+        ntier = positional[3] if len(positional) >= 4 else "fast"
         if pool is None:
             from ..model.pool import ModelPool
             pool = ModelPool.single(app.ctx.model)
             app.ctx.model_pool = pool
-        ncfg = ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier)
+        ncfg = ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier, **opts)
+        warned = len(pool.warnings)
         pool.add_node(ncfg)
+        for warning in pool.warnings[warned:]:   # 例如 --key-env 指的環境變數沒設：只說變數名稱，不印任何金鑰
+            c.print(Text(warning, style="yellow"), soft_wrap=True)
         if pool.role_node_name("lead") == nname:
             app.ctx.model = pool.for_role("lead")
         if pool.role_node_name("classifier") == nname and app.ctx.permissions.classifier is not None:
             app.ctx.permissions.classifier.model = pool.for_role("classifier")
         saved = save_local_node(path, nname, pool.configs[nname].to_dict())
         note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
-        c.print(Text(f"已新增節點 {nname} → {pool.configs[nname].base_url} [{ntier}] {note}", style="green"))
+        key_note = f"，API key 讀自環境變數 {ncfg.api_key_env}" if ncfg.api_key_env else ""
+        c.print(Text(f"已新增節點 {nname} → {pool.configs[nname].base_url} [{ntier}]{key_note} {note}", style="green"))
         await _reprobe_node(app, pool.models[nname])   # 新節點的引擎與視窗都還不知道
         return Result()
 
@@ -807,6 +868,7 @@ async def cmd_model(app: App, args: str) -> Result:
         return Result()
 
     if pool is not None:
+        known = set(pool.configs)
         node_name, new_model = pool.switch_role("lead", raw)
         app.ctx.model = new_model
         resolve = getattr(new_model, "resolve_name", None)
@@ -815,6 +877,8 @@ async def cmd_model(app: App, args: str) -> Result:
         if classifier is not None and getattr(app.cfg, "classifier_model", "") == "" and not pool.routing.classifier:
             classifier.model = pool.for_role("classifier")
         c.print(f"已切換模型：{name}（節點 {node_name}）")
+        if node_name not in known:   # 別的角色明確用同一個節點：複製成 lead 自己的，它們的模型不變
+            c.print(Text(f"其他角色仍使用原節點的模型，沒有被改到（lead 改用複製出來的節點 {node_name}）。", style="dim"))
         await _reprobe_node(app, new_model)   # 另一個模型的視窗可能不同：重新探測，壓縮門檻與狀態列分母跟著變
         return Result()
 

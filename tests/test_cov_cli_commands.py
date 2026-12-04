@@ -518,11 +518,12 @@ async def test_model_add_route_switch_and_errors(tmp_path):
     await dispatch("/model route subagent fast1", app)
     assert pool.role_node_name("subagent") == "fast1"
 
-    # 直接切換：<node>:<model>
+    # 直接切換：<node>:<model>。subagent 明確分流到同一個節點，所以 lead 改用複製出來的自己的節點，subagent 的模型不變
     reset_out(app)
     await dispatch("/model fast1:qwen-other", app)
-    assert app.ctx.model.name == "qwen-other"
-    assert "已切換模型：qwen-other（節點 fast1）" in out(app)
+    assert app.ctx.model.name == "qwen-other" and app.ctx.model is pool.models["fast1-lead"]
+    assert "已切換模型：qwen-other（節點 fast1-lead）" in out(app) and "其他角色仍使用原節點的模型" in out(app)
+    assert pool.for_role("subagent").name == "qwen-fast"
 
 
 @pytest.mark.asyncio

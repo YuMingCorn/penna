@@ -317,6 +317,26 @@ stdin 收到事件的 JSON；exit 2 表示阻擋（stderr 為理由），stdout 
 
 `Write` 或 `Edit` 成功後，符合 `glob`（比對相對路徑或檔名）的檢查會並行執行；`{file}` 換成加了引號、以 `./` 開頭的相對路徑。結束碼不是 0 或逾時（預設 60 秒）時，輸出（最多 3000 字）附在工具結果後面給模型看；通過的檢查不輸出任何東西。工作目錄外的檔案不檢查；檔名只能含文字、數字、空白與 `_ . / - @ + , = # ( ) [ ]`，含其他字元（例如 `$`、引號、`;`、`%`）時不放進指令，該檢查會略過並告訴模型原因。和 hooks 一樣，專案的 `.agent/settings.json` 裡的 `postEditChecks` 在你信任資料夾後才會執行（沒信任時是受限模式，會略過），開啟別人的專案前先看過。
 
+### 多個模型節點與 API key
+
+`models.nodes.<名稱>` 可以掛多個推論節點，`models.routing` 決定哪個角色（`lead`、`subagent`、`classifier`、`compact`、`teammate`）用哪個節點。節點名稱叫 `default` 的那一筆就是主模型的節點，它只蓋過環境變數；`--base-url`、`--model`、`--api-key`、`models` 與 `config` 區塊、管理員設定檔的值都比它高。節點可以寫的欄位：
+
+| 欄位 | 說明 |
+|---|---|
+| `base_url`、`model`、`tier` | 位址（只填主機:埠會自動補 `/v1`）、模型名稱、層級（`primary`、`fast`、`low`） |
+| `api_key_env` | API key 所在的環境變數名稱。**建議用這個**：設定檔裡不會留下金鑰，penna 每次建立這個節點的連線時才從環境變數讀。變數沒設時啟動會警告（只寫變數名稱，不寫值） |
+| `api_key` | 直接寫金鑰。還能用，但金鑰會明文留在設定檔；有 `api_key_env` 時以環境變數為準，`to_dict` 也不會寫出字面金鑰 |
+| `timeout_s` | 這個節點的讀取逾時（秒）。沒設用全域預設（讀取 600 秒、連線 10 秒）；只影響這個節點 |
+| `context_tokens`、`engine`、`max_concurrency` | 這個節點的視窗設定、引擎方言、同時請求上限 |
+
+不必手改 JSON：`/model add <節點名稱> <位址> [模型名稱] [primary|fast|low] [--key-env 變數名稱] [--ctx N] [--engine 名稱] [--timeout 秒]`。`--ctx` 接受 `32768` 或 `32k`。例：
+
+```
+/model add side http://10.0.0.5:11434 qwen3:8b low --key-env SIDE_API_KEY --ctx 32k --engine ollama --timeout 120
+```
+
+節點寫進 `settings.local.json` 時只存 `api_key_env`，不存金鑰。在 `/model` 為某個角色換模型（`/model <節點>:<模型>`、`/model <模型>`）時只動那個角色：如果別的角色也在用同一個節點，penna 會複製出這個角色自己的節點（名稱像 `default-subagent`），原節點與其他角色的模型不變。
+
 ### 取樣參數
 
 `temperature` 以外的取樣參數預設都不送出，由伺服器決定。設定分三層，後者優先：
@@ -433,7 +453,7 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 | `/allow <規則>` | 本次對話一律允許，例：`/allow Bash(git *)` |
 | `/deny <規則>` | 本次對話一律拒絕，例：`/deny Edit(src/**)` |
 | `/tools` | 列出已註冊的工具與它的 kind／唯讀標記 |
-| `/model [名稱]` | 顯示或切換模型 |
+| `/model [名稱]` | 顯示或切換模型；`/model add` 新增節點（`--key-env`、`--ctx`、`--engine`、`--timeout`），`/model route <角色> <節點>` 分流 |
 | `/thinking` | 切換思考顯示 |
 | `/language [語言]` | 顯示或切換回覆語言（`/language` 空值關閉，下一輪起生效） |
 | `/hooks` | 列出已載入的 hooks 與來源 |

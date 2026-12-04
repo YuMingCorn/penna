@@ -200,8 +200,10 @@ class OpenAIModel:
                  repetition_config: RepetitionConfig | None = None,
                  sampling: Sampling | None = None,
                  inline_tool_calls: bool = True,
+                 timeout_s: float | None = None,
                  transport: httpx.AsyncBaseTransport | None = None) -> None:
         self.base_url = base_url
+        self.timeout_s = timeout_s   # 這個節點的讀取逾時（秒）；None＝用全域預設 _TIMEOUT（600 秒讀取、10 秒連線）
         # 本機模型把工具呼叫印成文字 <tool_call>…</tool_call> 時，抽出來當工具呼叫（前沿 API 不需要，model_profile 預設關閉）
         self.inline_tool_calls = inline_tool_calls
         self.api_key = api_key or "local"
@@ -301,11 +303,18 @@ class OpenAIModel:
         self.sampling = replace(self.sampling, temperature=value)
 
     @property
+    def request_timeout(self) -> httpx.Timeout:
+        """聊天請求的逾時：節點自己設了讀取逾時就用它（連線逾時不變），否則是全域預設。只影響這個節點的用戶端。"""
+        if self.timeout_s and self.timeout_s > 0:
+            return httpx.Timeout(self.timeout_s, connect=_TIMEOUT.connect)
+        return _TIMEOUT
+
+    @property
     def http(self) -> httpx.AsyncClient:
         """共用連線池，用到才建立；換端點或金鑰時重建。"""
         if self._http is None:
             self._http = httpx.AsyncClient(headers={"Authorization": f"Bearer {self.api_key}"},
-                                           timeout=_TIMEOUT, transport=self.transport)
+                                           timeout=self.request_timeout, transport=self.transport)
         return self._http
 
     def _url(self, path: str) -> str:

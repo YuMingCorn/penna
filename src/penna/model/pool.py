@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import dataclass, replace
 from typing import AsyncIterator
 
@@ -53,6 +54,8 @@ class ModelNodeConfig:
     base_url: str
     model: str = ""
     api_key: str = "local"
+    api_key_env: str = ""   # 金鑰所在的環境變數名稱；有設就每次建立用戶端時從它讀，設定檔裡不留金鑰（優先於字面的 api_key）
+    timeout_s: float | None = None   # 這個節點的讀取逾時（秒）；None＝全域預設（600 秒讀取、10 秒連線）
     engine: str = AUTO
     tier: str = "primary"
     context_tokens: int = 0
@@ -72,8 +75,12 @@ class ModelNodeConfig:
             d["max_concurrency"] = self.max_concurrency
         if self.model:
             d["model"] = self.model
-        if self.api_key and self.api_key != "local":
+        if self.api_key_env:   # 有環境變數參照時只存參照，字面的金鑰一個字都不寫進設定檔
+            d["api_key_env"] = self.api_key_env
+        elif self.api_key and self.api_key != "local":
             d["api_key"] = self.api_key
+        if self.timeout_s:
+            d["timeout_s"] = self.timeout_s
         if self.context_tokens > 0:
             d["context_tokens"] = self.context_tokens
         if self.temperature:
@@ -101,6 +108,117 @@ class RoleRouting:
 
     def to_dict(self) -> dict[str, str]:
         return {r: getattr(self, r) for r in VALID_ROLES if getattr(self, r)}
+
+
+def resolve_api_key(cfg: ModelNodeConfig) -> tuple[str, str]:
+    """(金鑰, 警告)。api_key_env 有設時每次都從環境變數讀；讀不到就退回字面的 api_key（沒有就是 local），
+    警告只寫變數名稱，不寫任何金鑰的值。沒設 api_key_env 時沒有警告。"""
+    fallback = cfg.api_key or "local"
+    env = (cfg.api_key_env or "").strip()
+    if not env:
+        return fallback, ""
+    value = os.environ.get(env, "").strip()
+    if value:
+        return value, ""
+    return fallback, (f"節點 {cfg.name} 的 API key 要從環境變數 {env} 讀取，但這個變數沒有設定（或是空的）。"
+                      f"請設定 {env} 之後重新啟動 penna。")
+
+
+def _parse_sampling(where: str, raw: dict, errors: list[str]) -> Sampling:
+    try:
+        return replace(Sampling.from_mapping(raw), temperature=None)
+    except ValueError as e:
+        errors.append(f"{where}：{e}")
+        return Sampling()
+
+
+def _parse_engine_setting(where: str, ncfg: dict, errors: list[str]) -> str:
+    """節點的 engine；舊的 backend 鍵與舊值在這裡被接受（engine 勝過 backend）。不認得的值記進 errors，當 auto。"""
+    try:
+        return parse_engine(ncfg.get("engine") or ncfg.get("backend"))
+    except ValueError as e:
+        errors.append(f"{where}：{e}")
+        return AUTO
+
+
+def _parse_limit(where: str, raw, errors: list[str]) -> int | None:
+    """節點明確設的並發上限；沒設或不合法都是 None（不合法的記進 errors）。"""
+    if raw in (None, ""):
+        return None
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
+        return None
+
+
+def _parse_timeout(where: str, raw, errors: list[str]) -> float | None:
+    """節點的讀取逾時（秒）；沒設是 None（用全域預設）。要正數，不合法的記進 errors 並當沒設。"""
+    if raw in (None, ""):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = 0.0
+    if value <= 0:
+        errors.append(f"{where}：timeout_s 需要大於 0 的秒數，收到 {raw!r}")
+        return None
+    return value
+
+
+def _entry_url(entry: dict) -> str:
+    return str(entry.get("base_url") or entry.get("url") or entry.get("ip") or "").strip()
+
+
+def _node_from_entry(nname: str, entry: dict, cfg, errors: list[str], *, base_url: str, model: str, api_key: str,
+                     api_key_env: str, engine: str) -> ModelNodeConfig:
+    """settings 的一筆節點定義轉成 ModelNodeConfig。位址、模型、金鑰與引擎由呼叫端決定（預設節點要和 cfg 合併），
+    其餘欄位（層級、視窗、並發上限、逾時、溫度、取樣）一律從這筆定義讀，所以每個節點只有這一條解析路徑。"""
+    where = f"models.nodes.{nname}"
+    node_temp = entry.get("temperature")
+    return ModelNodeConfig(
+        name=nname,
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        api_key_env=api_key_env,
+        timeout_s=_parse_timeout(where, entry.get("timeout_s"), errors),
+        engine=engine,
+        tier=str(entry.get("tier") or "primary").strip(),
+        context_tokens=int(entry.get("context_tokens") or 0),
+        # 只有節點自己的設定；AGENT_MAX_CONCURRENT_MODEL_CALLS 由池持有（global_concurrency），優先序見 endpoint.py
+        max_concurrency=_parse_limit(where, entry.get("max_concurrency"), errors),
+        temperature=float(cfg.temperature if node_temp is None else node_temp),
+        sampling=_parse_sampling(where, entry, errors),
+    )
+
+
+def default_node_config(settings, cfg, errors: list[str] | None = None) -> ModelNodeConfig:
+    """預設節點（default）設定的唯一來源：app 與 ModelPool.from_settings 都只從這裡拿它，不在別處另外建。
+
+    位址、模型與金鑰的優先序：管理員設定檔、命令列旗標、設定檔的 models 與 config 區塊（這些都已經併在 cfg 裡，
+    cfg.endpoint_explicit 記著哪些欄位來自它們）高於設定檔的 models.nodes.default，它又高於環境變數。
+    引擎：節點自己的設定高於環境變數 AGENT_ENGINE。其他欄位（層級、視窗、並發上限、逾時、取樣）只有節點定義有。"""
+    errors = errors if errors is not None else []
+    entry = dict((getattr(settings, "nodes", None) or {}).get("default") or {})
+    above_env = getattr(cfg, "endpoint_explicit", frozenset())
+
+    def pick(key: str, from_entry: str, from_cfg: str) -> str:
+        return from_cfg if key in above_env or not from_entry else from_entry
+
+    entry_url = _entry_url(entry)
+    base_url = pick("base_url", normalize_base_url(entry_url) if entry_url else "", cfg.base_url)
+    model = pick("model", str(entry.get("model") or entry.get("name") or "").strip(), cfg.model)
+    if "api_key" in above_env:   # 命令列、設定檔或管理員給了字面的金鑰：它蓋過節點的任何金鑰寫法
+        api_key, api_key_env = cfg.api_key, ""
+    else:
+        api_key = str(entry.get("api_key") or entry.get("apiKey") or "").strip() or cfg.api_key
+        api_key_env = str(entry.get("api_key_env") or "").strip()
+    engine = _parse_engine_setting("models.nodes.default", entry, errors)
+    if engine == AUTO:
+        engine = getattr(cfg, "engine", AUTO) or AUTO
+    return _node_from_entry("default", entry, cfg, errors, base_url=base_url, model=model, api_key=api_key,
+                            api_key_env=api_key_env, engine=engine)
 
 
 def _is_failover_error(exc: BaseException) -> bool:
@@ -139,6 +257,7 @@ class ModelPool:
         self.role_sampling: dict[str, Sampling] = dict(role_sampling or {})
         self._role_views: dict[tuple[str, str], RoleModel] = {}
         self.errors: list[str] = []
+        self.warnings: list[str] = []   # 建立節點時發現的問題（例如 api_key_env 指的環境變數沒設）；呼叫端印給使用者看
         self.configs: dict[str, ModelNodeConfig] = dict(nodes or {})
         self.routing: RoleRouting = routing or RoleRouting()
         self.fallback_order: list[str] = list(fallback_order or [])
@@ -186,9 +305,13 @@ class ModelPool:
 
     def _build_model(self, cfg: ModelNodeConfig) -> OpenAIModel:
         rc = self.repetition_config
+        api_key, warning = resolve_api_key(cfg)   # 每次建立節點的用戶端都重新讀環境變數
+        if warning and warning not in self.warnings:
+            self.warnings.append(warning)
         return OpenAIModel(
             base_url=normalize_base_url(cfg.base_url),
-            api_key=cfg.api_key or "local",
+            api_key=api_key,
+            timeout_s=cfg.timeout_s,
             model=cfg.model,
             temperature=cfg.temperature,
             max_concurrency=cfg.max_concurrency,
@@ -222,6 +345,7 @@ class ModelPool:
             model=getattr(model, "name", ""),
             api_key=getattr(model, "api_key", "local"),
             engine=getattr(model, "engine", AUTO),
+            timeout_s=getattr(model, "timeout_s", None),
             max_concurrency=getattr(model, "concurrency_setting", None),
             context_tokens=context_tokens,
         )
@@ -229,37 +353,13 @@ class ModelPool:
                    repetition_config=repetition_config, global_concurrency=getattr(model, "global_concurrency", None))
 
     @classmethod
-    def from_settings(cls, settings, cfg, default_model: OpenAIModel, *,
+    def from_settings(cls, settings, cfg, *, default_node: ModelNodeConfig | None = None,
                       repetition_config: RepetitionConfig | None = None,
                       inline_tool_calls: bool = True) -> "ModelPool":
+        """從設定檔與 cfg 建池。預設節點只由 default_node_config 決定（app 已經先算過就用 default_node 傳進來，
+        避免算兩次），其他節點由設定檔的 models.nodes 逐筆解析；每個節點的模型都只由池的 _build_model 建立。"""
         pool_nodes: dict[str, ModelNodeConfig] = {}
         errors: list[str] = []
-
-        def parse_sampling(where: str, raw: dict) -> Sampling:
-            try:
-                return replace(Sampling.from_mapping(raw), temperature=None)
-            except ValueError as e:
-                errors.append(f"{where}：{e}")
-                return Sampling()
-
-        def parse_engine_setting(where: str, ncfg: dict) -> str:
-            """節點的 engine；舊的 backend 鍵與舊值在這裡被接受（engine 勝過 backend）。不認得的值記進 errors，當 auto。"""
-            try:
-                return parse_engine(ncfg.get("engine") or ncfg.get("backend"))
-            except ValueError as e:
-                errors.append(f"{where}：{e}")
-                return AUTO
-
-        def parse_limit(where: str, raw) -> int | None:
-            """節點明確設的並發上限；沒設或不合法都是 None（不合法的記進 errors）。"""
-            if raw in (None, ""):
-                return None
-            try:
-                return max(1, int(raw))
-            except (TypeError, ValueError):
-                errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
-                return None
-
         role_sampling: dict[str, Sampling] = {}
         for role, raw in settings.role_sampling.items():
             if role not in VALID_ROLES:
@@ -270,23 +370,17 @@ class ModelPool:
             except ValueError as e:
                 errors.append(f"models.sampling.{role}：{e}")
         for nname, ncfg in settings.nodes.items():
-            raw_url = str(ncfg.get("base_url") or ncfg.get("url") or ncfg.get("ip") or "").strip()
-            if not raw_url:
+            raw_url = _entry_url(ncfg)
+            if not raw_url or nname == "default":   # 沒有位址的節點略過；default 另由 default_node_config 決定
                 continue
-            node_temp = ncfg.get("temperature")
-            pool_nodes[nname] = ModelNodeConfig(
-                name=nname,
+            where = f"models.nodes.{nname}"
+            pool_nodes[nname] = _node_from_entry(
+                nname, ncfg, cfg, errors,
                 base_url=normalize_base_url(raw_url),
                 model=str(ncfg.get("model") or ncfg.get("name") or "").strip(),
                 api_key=str(ncfg.get("api_key") or ncfg.get("apiKey") or "local").strip(),
-                engine=parse_engine_setting(f"models.nodes.{nname}", ncfg),
-                tier=str(ncfg.get("tier") or "primary").strip(),
-                context_tokens=int(ncfg.get("context_tokens") or 0),
-                # 只有節點自己的設定；AGENT_MAX_CONCURRENT_MODEL_CALLS 由池持有（global_concurrency），優先序見 endpoint.py
-                max_concurrency=parse_limit(f"models.nodes.{nname}", ncfg.get("max_concurrency")),
-                temperature=float(cfg.temperature if node_temp is None else node_temp),
-                sampling=parse_sampling(f"models.nodes.{nname}", ncfg),
-            )
+                api_key_env=str(ncfg.get("api_key_env") or "").strip(),
+                engine=_parse_engine_setting(where, ncfg, errors))
         routing = RoleRouting(
             lead=settings.routing.get("lead") or "default",
             subagent=settings.routing.get("subagent") or "",
@@ -296,22 +390,11 @@ class ModelPool:
         )
         # cfg.context_tokens 永遠有值（沒設就是預設值），只有使用者明確設的才是「設定」：預設值不當成設定寫進節點
         window_setting = cfg.context_tokens if getattr(cfg, "context_explicit", False) and cfg.context_tokens > 0 else None
-        if "default" not in pool_nodes:
-            pool_nodes["default"] = ModelNodeConfig(
-                name="default", base_url=cfg.base_url, model=cfg.model, api_key=cfg.api_key,
-                engine=getattr(cfg, "engine", AUTO), temperature=cfg.temperature, context_tokens=window_setting or 0,
-            )
-        elif isinstance(default_model, OpenAIModel):   # 設定檔寫了 default 節點：它的引擎與上限設定也套在預設模型上
-            node = pool_nodes["default"]
-            if node.engine != AUTO:
-                default_model.engine = node.engine
-            if node.max_concurrency:
-                default_model.concurrency_setting = node.max_concurrency
+        pool_nodes["default"] = default_node if default_node is not None else default_node_config(settings, cfg, errors)
         pool = cls(
             pool_nodes,
             routing=routing,
             fallback_order=settings.fallback_order,
-            instances={"default": default_model},
             repetition_config=repetition_config,
             base_sampling=Sampling.from_config(cfg),
             role_sampling=role_sampling,
@@ -367,6 +450,8 @@ class ModelPool:
             base_url=normalize_base_url(cfg.base_url),
             model=cfg.model.strip(),
             api_key=cfg.api_key or "local",
+            api_key_env=cfg.api_key_env.strip(),
+            timeout_s=cfg.timeout_s,
             engine=cfg.engine or AUTO,
             tier=cfg.tier or "primary",
             context_tokens=cfg.context_tokens,
@@ -389,8 +474,46 @@ class ModelPool:
         self.configs[node_name] = replace(self.configs[node_name], model=model_name)
         return m
 
+    def _roles_sharing(self, role: str, node_name: str) -> list[str]:
+        """改 role 在 node_name 上的模型名稱時，會一起被改到的其他角色。
+        lead 換模型時，沒有自己分流的角色（路由是空字串＝繼承 lead）本來就跟著 lead 走，不算共用；
+        其他角色（包括明確分流到同一個節點的）都算。"""
+        follow = {r for r in VALID_ROLES if not self.routing.get(r)} if role == "lead" else set()
+        return [r for r in VALID_ROLES if r != role and r not in follow and self.role_node_name(r) == node_name]
+
+    def _clone_node(self, node_name: str, role: str, model_name: str) -> str:
+        """複製節點 node_name 成 role 自己的節點（只有模型名稱不同）：位址相同所以共用同一個伺服器的並發上限，
+        但它有自己的 OpenAIModel，探測結果與視窗各算各的。回傳新節點的名稱。"""
+        name, n = f"{node_name}-{role}", 2
+        while name in self.configs:
+            name, n = f"{node_name}-{role}{n}", n + 1
+        src, src_cfg = self.models[node_name], self.configs[node_name]
+        clone = self.add_node(replace(src_cfg, name=name, model=model_name))
+        if isinstance(src, OpenAIModel):   # 測試用的假模型沒有這些狀態
+            # 執行期改過的狀態（/config set 換位址或金鑰、取樣、重複偵測、引擎）也要一樣，只有模型名稱不同
+            if clone.base_url != src.base_url or (not src_cfg.api_key_env and clone.api_key != src.api_key):
+                clone.reconfigure(base_url=src.base_url, api_key=src.api_key)
+            clone.engine, clone.sampling = src.engine, src.sampling
+            clone.concurrency_setting, clone.transport = src.concurrency_setting, src.transport
+            clone.repetition_config = replace(src.repetition_config)
+            self.wire()
+        return name
+
+    def _set_role_model(self, role: str, node_name: str, model_name: str) -> str:
+        """role 改用 model_name，回傳 role 最後使用的節點。沒有別的角色共用這個節點就直接改節點的模型；
+        有的話複製成 role 自己的節點再改，其他角色的模型不變。"""
+        if self._roles_sharing(role, node_name):
+            node_name = self._clone_node(node_name, role, model_name)
+            self.routing.set(role, node_name)
+            return node_name
+        m = self.models[node_name]
+        m.name = model_name
+        self.configs[node_name] = replace(self.configs[node_name], model=m.name)
+        return node_name
+
     def switch_role(self, role: str, target: str) -> tuple[str, OpenAIModel]:
         """熱切換某角色的節點或模型：支援 `<node>`、`<node>:<model>` 或 `<model>`。
+        只動這個角色：換模型時，若別的角色也用同一個節點，就複製成這個角色自己的節點，不去改共用的節點。
         回傳 (節點名稱, for_role(role))：角色有取樣覆寫時是同一個 RoleModel，loop 的 failover 判斷才認得它。"""
         if role not in VALID_ROLES:
             raise ValueError(f"Unknown role {role!r}; valid: {', '.join(VALID_ROLES)}")
@@ -407,15 +530,9 @@ class ModelPool:
             prefix, _, rest = raw.partition(":")
             if prefix in self.models and rest.strip():
                 self.routing.set(role, prefix)
-                m = self.models[prefix]
-                m.name = rest.strip()
-                self.configs[prefix] = replace(self.configs[prefix], model=m.name)
-                return prefix, self.for_role(role)
+                return self._set_role_model(role, prefix, rest.strip()), self.for_role(role)
 
-        node_name = self.role_node_name(role)
-        m = self.models[node_name]
-        m.name = raw
-        self.configs[node_name] = replace(self.configs[node_name], model=m.name)
+        node_name = self._set_role_model(role, self.role_node_name(role), raw)
         return node_name, self.for_role(role)
 
     async def probe_all(self, timeout: float = 3.0) -> dict[str, EngineProbe]:

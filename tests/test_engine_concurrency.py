@@ -36,8 +36,7 @@ def pool_from(cfg: Config, nodes: dict | None = None, routing: dict | None = Non
     settings = Settings()
     settings.nodes = nodes or {}
     settings.routing = routing or {}
-    default = OpenAIModel(base_url=cfg.base_url, api_key="local", model="m")
-    return ModelPool.from_settings(settings, cfg, default)
+    return ModelPool.from_settings(settings, cfg)
 
 
 def probe(**kw):

@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.14
+
+- 節點設定：API key 可用環境變數參照（api_key_env）、每個節點自己的逾時（timeout_s）；/model add 新增 --key-env、--ctx、--engine、--timeout；預設節點只由 default_node_config 建立；switch_role 換模型時不再改到共用的節點（別的角色用同一個節點就複製成自己的）
+
 ## 0.0.13
 
 - Alt 加沒有綁定的鍵（Esc 加那個鍵）在設定頁、選單與 AskUser 表單整組丟掉：不再取消編輯、略過題目、或讓 Alt+q 關掉整頁
