@@ -4,6 +4,9 @@
 - 單一 stdin 擁有者：非 TTY 或未安裝 prompt_toolkit 時走原本的 input() daemon 執行緒；
   TTY 且已安裝 prompt_toolkit 時改由 PromptSession 在單一 executor 執行緒讀取，絕不兩邊搶 stdin。
 - 非 TTY / -p 行為與既有 InputRouter 100% 相容。
+- TTY + prompt_toolkit 的輸入是「拉」的（只有 next_prompt 會開提示），請求執行中沒有人讀 stdin；
+  所以 steering() 範圍（cli/steering.py）在請求執行期間保持一行輸入框，打的字進 prompts 佇列成為中途指示，
+  確認選單與 AskUser 表單要用終端機時由 _run_tty 先請輸入框收起，用完才讓它回來。
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from ..context.config import user_config_dir
 from ..runtime import events as ev
 from ..tools.files import ignored_dirs
 from .ask_form import QuestionForm, parse_reply, print_question, skipped_answer
+from .steering import InputGuard, SteerInput
 
 FALLBACK_NOTICE = "互動選單未啟用（未安裝 prompt_toolkit）"
 
@@ -187,6 +191,27 @@ class InputRouter:
         self._tty_executor: ThreadPoolExecutor | None = None
         self._tty_lock: asyncio.Lock | None = None
         self.screen: Any = None
+        self.prompt_lock: asyncio.Lock | None = None   # app.py 給確認與提問共用的鎖：它被持有時，請求執行中的輸入框不回來
+        self.on_notice: Callable[[str], None] | None = None   # 輸入框要印的提示行（Renderer.note：不會黏在狀態列或半行文字後面）
+        self._active_guard: InputGuard | None = None   # 正在跑的選單／表單的防誤觸（只有從輸入框手上借走時才有）
+        self._steer = SteerInput(self)
+
+    def steering(self):
+        """請求執行期間讓輸入框保持開著：打的字進 prompts 佇列，成為下一輪的中途指示（見 cli/steering.py）。
+        不是互動 TTY（非 TTY、-p、全螢幕）時什麼都不做。"""
+        return self._steer.scope()
+
+    @property
+    def steer_live(self) -> bool:
+        return self._steer.live
+
+    @property
+    def steer_draft(self) -> str:
+        return self._steer.draft_text
+
+    @property
+    def steer_hint(self) -> str:
+        return self._steer.hint
 
     def attach_screen(self, screen: Any) -> None:
         """全螢幕模式（cli/screen.py）：輸入框取代 stdin 讀取。送出的每一行都進 prompts 佇列，
@@ -324,8 +349,16 @@ class InputRouter:
         if self._tty_session is None:
             self._tty_session = self._build_prompt_session()
         loop = asyncio.get_running_loop()
-        async with self._tty_lock:
-            return await loop.run_in_executor(self._tty_executor, fn)
+        # 請求執行中輸入框是開著的：先請它收起（草稿記下來），用完才讓它回來；沒開的時候 guard 是 None
+        async with self._steer.suspended() as guard:
+            async with self._tty_lock:
+                if guard is not None:
+                    guard.arm()
+                self._active_guard = guard
+                try:
+                    return await loop.run_in_executor(self._tty_executor, fn)
+                finally:
+                    self._active_guard = None
 
     def _prompt_line_sync(self, prompt_text: str, *, default: str = "", use_completer: bool = False) -> str:
         session = self._tty_session
@@ -433,6 +466,11 @@ class InputRouter:
             return frags
 
         kb = KeyBindings()
+        guard = self._active_guard
+
+        def held(data: str) -> bool:
+            """從輸入框手上借走終端機時：使用者還在打字，Enter 與可印字元先吞掉（見 InputGuard）。"""
+            return guard is not None and not guard.accept(data)
 
         @kb.add("up")
         def _up(event):
@@ -446,6 +484,8 @@ class InputRouter:
 
         @kb.add("enter")
         def _enter(event):
+            if held("\r"):
+                return
             if state["free_mode"]:
                 state["result"] = state["free_buf"].strip()
             else:
@@ -475,7 +515,7 @@ class InputRouter:
         @kb.add("<any>")
         def _any(event):
             ch_in = event.data
-            if not ch_in or len(ch_in) != 1 or ord(ch_in) < 32:
+            if not ch_in or len(ch_in) != 1 or ord(ch_in) < 32 or held(ch_in):
                 return
             if state["free_mode"]:
                 state["free_buf"] += ch_in
@@ -493,6 +533,7 @@ class InputRouter:
             layout=Layout(Window(FormattedTextControl(render_text))),
             key_bindings=kb,
             full_screen=False,
+            input=self._pt_input, output=self._pt_output,
         )
         app.run()
         if state["cancelled"]:
@@ -560,8 +601,15 @@ class InputRouter:
         from prompt_toolkit.layout.controls import FormattedTextControl
 
         kb = KeyBindings()
+        guard = self._active_guard
+
+        def held(data: str) -> bool:
+            """從輸入框手上借走終端機時：使用者還在打字，Enter 與可印字元先吞掉（見 InputGuard）。"""
+            return guard is not None and not guard.accept(data)
 
         def dispatch(event, key: str) -> None:
+            if (key == "enter" or len(key) == 1) and held("\r" if key == "enter" else key):
+                return
             form.handle(key)
             if form.done:
                 event.app.exit()
@@ -571,14 +619,15 @@ class InputRouter:
 
         @kb.add(Keys.BracketedPaste)
         def _paste(event):
-            form.handle_text(event.data)
+            if not held(event.data):
+                form.handle_text(event.data)
 
         @kb.add("<any>")
         def _any(event):
             data = event.data
             if len(data) == 1:
                 dispatch(event, data)
-            elif data and data.isprintable():     # 輸入法一次送來的一段字
+            elif data and data.isprintable() and not held(data):     # 輸入法一次送來的一段字
                 form.handle_text(data)
 
         app = Application(
@@ -672,7 +721,7 @@ class InputRouter:
         """在 executor 執行緒讀主提示。Ctrl-C 是按鍵事件：交給 on_interrupt，這一行回傳空字串。
         在這裡（而不是等 await 的那一端）處理，因為提示還開著時，等它的 task 可能已被取消，例外會被丟掉。"""
         try:
-            return self._prompt_line_sync("\n> ", use_completer=True)
+            return self._prompt_line_sync("\n> ", use_completer=True, default=self._steer.take_carry())
         except KeyboardInterrupt:
             loop, hook = self._loop, self.on_interrupt
             if loop is not None and hook is not None:

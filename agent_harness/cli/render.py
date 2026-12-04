@@ -361,6 +361,10 @@ class Renderer:
         self.end_stream()
         self.console.print(Text(safe(self.console, text), style=style), soft_wrap=True)
 
+    def note(self, text: str, style: str = "dim") -> None:
+        """在事件之外印一行提示：先收掉串流到一半的字與狀態列，不會黏在它們後面（輸入層的「已排入」用）。"""
+        self._line(text, style)
+
     def _g(self, ch: str) -> str:
         """圖示字元（⏺ ⎿ ✻ …）：終端機印不出來時換成 ASCII 對應字。"""
         return ch if can_print(self.console, ch) else _GLYPH_FALLBACK.get(ch, "?")

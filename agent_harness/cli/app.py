@@ -616,6 +616,8 @@ async def amain(argv=None) -> int:
         router.on_interrupt = interrupter.interrupt
         router.on_cycle_mode = lambda: cycle_permission_mode(ctx, session)
         prompt_lock = asyncio.Lock()   # 確認與提問共用：同一時間只問一個
+        router.prompt_lock = prompt_lock   # 請求執行中的輸入框：這把鎖被持有時它收起來，整個確認或提問結束才回來
+        router.on_notice = renderer.note   # 輸入框的「已排入」提示走 Renderer，才不會黏在狀態列後面
         can_use_tool = make_permission_prompt(console, renderer, router, prompt_lock)
         ctx.ask_user = make_user_asker(console, renderer, router, prompt_lock)   # 前景子 agent 在建立時複製它；背景子 agent 與團隊成員會把它拿掉
         if cfg.team:
@@ -687,7 +689,8 @@ async def amain(argv=None) -> int:
             task = asyncio.create_task(run_once(text, ctx, session, renderer, can_use_tool))
             interrupter.request = task
             try:
-                await asyncio.wait({task})
+                async with router.steering():   # 請求執行中輸入框保持開著：打的字成為下一輪的中途指示
+                    await asyncio.wait({task})
             except asyncio.CancelledError:
                 # 被取消的是主 task 自己（閒置時的 Ctrl-C 要結束 CLI），不是請求被中斷：收掉請求，再把取消往外丟
                 task.cancel()
