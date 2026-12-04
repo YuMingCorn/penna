@@ -228,6 +228,8 @@ class OpenAIModel:
         self._good_probe: EngineProbe | None = None   # 最近一次連得上的探測：之後一次探測失敗時，視窗不退回預設值
         self._reprobe_pending = False                  # 模型還沒載入（/api/ps 是空的）：第一個回應之後再探測一次
         self._reprobed = False
+        self._background: set[asyncio.Task] = set()    # 背景的再探測任務：強引用，結束時才不會被回收；收尾時要取消
+        self.pending_notices: list[Notice] = []        # 背景任務留下、還沒送出的通知；由 loop 在下一輪開始時取走
         self._stream_usage = True
         # 邊緣模型重複輸出防護；最近一次串流的結束原因與重複警示供呼叫端檢查
         self.repetition_config = repetition_config or RepetitionConfig()
@@ -269,6 +271,7 @@ class OpenAIModel:
         if self._name and value != self._name:   # 換成另一個模型：之前的探測結果是別的模型的，不能再拿來算視窗
             self.last_probe = self._good_probe = None
             self._reprobe_pending = self._reprobed = False
+            self.pending_notices.clear()          # 還沒送出的視窗通知說的是舊的模型
         self._name = value
 
     @property
@@ -331,6 +334,7 @@ class OpenAIModel:
                 Endpoint().adopt(self)
                 self.last_probe = self._good_probe = None
                 self._reprobe_pending = self._reprobed = False
+                self.pending_notices.clear()
         if api_key is not None:
             self.api_key = api_key or "local"
             register_credential(self.api_key)
@@ -443,17 +447,53 @@ class OpenAIModel:
         self.apply_probe(info)
         return info
 
-    async def _reprobe_after_first_response(self) -> Notice | None:
+    def _start_reprobe(self) -> None:
         """Ollama 的 /api/ps 在模型還沒載入時是空的；第一個回應之後模型已載入，再探測一次（只這一次）。
-        視窗因此改變時回一則提示，沒有改變就不出聲。"""
+        在背景跑，這一回合不等它（探測最久要 3 秒）：做完就更新視窗（視窗是現算的，下一次讀就是新值），
+        視窗因此改變時留一則通知在 pending_notices，沒有改變就不出聲。旗標先同步翻掉，同時結束的兩個串流只會啟動一個任務。"""
         self._reprobe_pending, self._reprobed = False, True
-        before = self.window
-        await self.refresh_probe()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:   # 沒有事件迴圈（不該發生；stream 本身就是協程）
+            return
+        # 鍵與探測前的視窗在這裡（同步）記下：任務還沒開始跑就換了模型，結果也要認得是舊的
+        task = loop.create_task(self._reprobe_in_background((self.name, self.base_url), self.window),
+                                name=f"reprobe-{self.name}")
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _reprobe_in_background(self, key: tuple[str, str], before: WindowFact) -> None:
+        try:
+            info = await self.probe_engine()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001  背景任務沒有人接例外；探測失敗就維持現有的視窗
+            return
+        if (self.name, self.base_url) != key:   # 探測期間換了模型或位址：這個結果是舊的那個的，不能套在新的上面
+            return
+        self.apply_probe(info)
         after = self.window
-        if after == before:
-            return None
-        text = f"上下文長度更新為 {after.tokens:,} tokens（{after.label}）"
-        return Notice(text=text + (f"。{after.warning}" if after.warning else ""))
+        if after != before:
+            text = f"上下文長度更新為 {after.tokens:,} tokens（{after.label}）"
+            self.pending_notices.append(Notice(text=text + (f"。{after.warning}" if after.warning else "")))
+
+    def drain_notices(self) -> list[Notice]:
+        """取走背景任務留下的通知（loop 在每一輪開始時呼叫）。"""
+        out, self.pending_notices = self.pending_notices, []
+        return out
+
+    async def settle_background(self) -> None:
+        """等背景的再探測做完（測試與需要確定視窗已更新的地方用）。"""
+        if self._background:
+            await asyncio.gather(*self._background, return_exceptions=True)
+
+    async def aclose_background(self) -> None:
+        """收尾：取消還沒做完的背景任務並等它們結束，關閉時不留任務。"""
+        tasks = list(self._background)
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def create_context_model(self, base: str, name: str, num_ctx: int, *, timeout: float = 300.0) -> str:
         """在伺服器上建立帶 num_ctx 的衍生模型 name（以 base 為基礎）；成功回空字串，失敗回原因。
@@ -561,10 +601,8 @@ class OpenAIModel:
                     await resp.aclose()   # 中止時讓伺服器停止生成；關閉失敗不影響結果
                 except (httpx.HTTPError, OSError, RuntimeError):
                     pass
-        if self._reprobe_pending:   # 第一個回應成功了：模型現在載入了，Ollama 的 /api/ps 有實際視窗可讀
-            notice = await self._reprobe_after_first_response()
-            if notice is not None:
-                yield notice
+        if self._reprobe_pending:   # 第一個回應成功了：模型現在載入了，Ollama 的 /api/ps 有實際視窗可讀；在背景讀，不拖慢這一回合
+            self._start_reprobe()
 
     async def _read(self, resp: httpx.Response) -> AsyncIterator[Event]:
         splitter = ThinkSplitter()

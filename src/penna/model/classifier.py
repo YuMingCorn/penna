@@ -84,6 +84,7 @@ class PermissionClassifier:
     model: object
     timeout: float = 20.0
     on_usage: Callable[[int, int], None] | None = None
+    pool: object | None = None   # 模型池：給了就讓分類器的呼叫走池的備援與斷路器（模型不在節點表裡時沒有備援）
     _sem: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1), repr=False)
 
     async def classify(self, tool: Tool, args: dict, context: list[dict]) -> tuple[str, str]:
@@ -94,7 +95,9 @@ class PermissionClassifier:
                     "Verdict:"})
         parts: list[str] = []
         async with self._sem:
-            stream = traced_judge(self.model, "classifier").stream(req, [])   # 在權限判定的 judge_scope 裡才會記進 trace
+            failover = getattr(self.pool, "failover", None)
+            model = failover(self.model) if failover is not None else self.model
+            stream = traced_judge(model, "classifier").stream(req, [])   # 在權限判定的 judge_scope 裡才會記進 trace
             try:
                 async def consume() -> None:
                     async for e in stream:

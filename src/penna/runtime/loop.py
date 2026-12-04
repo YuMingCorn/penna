@@ -162,6 +162,9 @@ class AgentContext:
             await self.mcp.close_all()
         if self.background_tasks is not None and (self.depth == 0 or self._owns_background_tasks):
             await self.background_tasks.shutdown()
+        pool_close = getattr(self.model_pool, "aclose", None) if self.depth == 0 else None   # 模型池是 lead 的，子 agent 不收
+        if pool_close is not None:
+            await pool_close()   # 取消背景的再探測，關閉時不留任務
         await self.jobs.shutdown()
 
     def ensure_background_tasks(self) -> "BackgroundTaskRunner":
@@ -354,7 +357,8 @@ async def run_hooks(ctx: AgentContext, session: Session, event: str, **payload) 
 
 def _hook_model(ctx: AgentContext) -> Any:
     """給 prompt hook 與記憶挑選用的小模型：有模型池時用 classifier 角色，否則用 agent 自己的模型。"""
-    return ctx.model_pool.for_role("classifier") if ctx.model_pool is not None else ctx.model
+    pool = ctx.model_pool
+    return pool.failover(pool.for_role("classifier")) if pool is not None else ctx.model
 
 
 def install_hook_runners(ctx: AgentContext) -> None:
@@ -407,7 +411,8 @@ async def _select_memories(ctx: AgentContext, session: Session, prompt: str) -> 
     if not entries or not prompt.strip():
         return "", []
     from ..context.memory import render_selected_memories, select_relevant_memories
-    model = ctx.model_pool.for_role("classifier") if ctx.model_pool is not None else None
+    pool = ctx.model_pool
+    model = pool.failover(pool.for_role("classifier")) if pool is not None else None
     selection = await select_relevant_memories(entries, prompt, traced(model, session, "memory_select", ctx.agent_name))
     picked = selection.entries
     if not picked:
@@ -550,7 +555,8 @@ async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt:
     clear_old_tool_outputs(msgs, 0 if reason == "overflow" else cfg.keep_tool_results, _output_path_for(ctx, session),
                            protect=())
     detail = ""
-    compact_model = traced(ctx.model_pool.for_role("compact") if ctx.model_pool is not None else ctx.model,
+    pool = ctx.model_pool
+    compact_model = traced(pool.failover(pool.for_role("compact")) if pool is not None else ctx.model,
                            session, "compact", ctx.agent_name)
     overflow = reason == "overflow"
     if overflow:   # 原本的內容放不進上下文：過長的訊息先截成頭尾，尾段才放得進較小的預算
@@ -619,6 +625,14 @@ async def compact_now(ctx: AgentContext, session: Session, extra: str = "") -> A
         e.agent = ctx.agent_name
         session.record(e)
         yield e
+
+
+def _late_notices(ctx: AgentContext) -> list[ev.Notice]:
+    """不在串流裡產生的通知：輔助呼叫的備援與斷路器、背景的再探測（視窗更新）。每一輪開始時取走並送出。
+    沒有模型池的 agent（測試用的假模型）沒有這些通知。只有 lead（depth 0）取：池的佇列是整個池共用的，
+    子 agent 或背景子 agent 的事件沒有人讀，讓它們取走就等於吞掉使用者該看到的通知。"""
+    drain = getattr(ctx.model_pool, "drain_notices", None)
+    return list(drain()) if drain is not None and ctx.depth == 0 else []
 
 
 def inject_turn_inputs(
@@ -751,6 +765,8 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
             if turns:
                 for e in inject_turn_inputs(ctx, session, turn=turns):
                     yield out(e)
+            for e in _late_notices(ctx):
+                yield out(e)
             async for e in _compact(ctx, session, tokens, prompt):
                 yield out(e)
             messages = [{"role": "system", "content": ctx.system_prompt()}] + session.model_messages()
@@ -786,9 +802,9 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
             try:
                 pool = ctx.model_pool
                 served: dict = {}   # 備援時由模型池填入實際回答的節點，model_call 才不會記成主節點
-                if (pool is not None and getattr(pool, "fallback_order", None)
-                        and ctx.model is pool.for_role("lead")):
-                    event_stream = pool.stream_with_fallback("lead", messages, schemas, served)
+                stream_model = getattr(pool, "stream_model", None)
+                if stream_model is not None:   # 每個角色（lead、子 agent、成員）的模型都走池的備援與斷路器；不在節點表裡的模型池直接呼叫
+                    event_stream = stream_model(ctx.model, messages, schemas, served)
                 else:
                     event_stream = ctx.model.stream(messages, schemas)
                 if session.trace is not None:

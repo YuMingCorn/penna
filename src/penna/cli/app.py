@@ -169,7 +169,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
         pool.attach(classifier_model)   # 同一個端點的模型共用並發上限（和 lead 搶同一份槽位）
     else:
         classifier_model = pool.for_role("classifier")
-    perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout)
+    perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout, pool=pool)
     perms.classifier_fail_limit = cfg.classifier_fail_limit
     perms.classifier_retry_after = cfg.classifier_retry_after
     compaction = compaction_for(cfg)

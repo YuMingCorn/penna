@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, replace
@@ -670,7 +671,8 @@ def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
             value, i = tokens[i], i + 1
         key = flags[flag]
         if key == "api_key_env":
-            if not _ENV_NAME_RX.fullmatch(value):
+            # 慣例上環境變數全大寫；含小寫的只在這個變數確實已設定時才收，免得把貼錯的金鑰（例如 gsk_abc123）當成名稱存下來、印出來
+            if not _ENV_NAME_RX.fullmatch(value) or (value != value.upper() and value not in os.environ):
                 return [], {}, "--key-env 要填環境變數的名稱（例如 OPENAI_API_KEY），不是金鑰本身。"
             opts[key] = value
         elif key == "context_tokens":
@@ -776,9 +778,10 @@ async def cmd_model(app: App, args: str) -> Result:
                     m.name or "(自動)",
                     m.base_url,
                     ", ".join(roles) or "—",
+                    pool.circuit_label(nname),
                 ])
             c.print(section(c, "模型節點與角色分流",
-                            data_table(["節點", "引擎", "層級", "模型", "位址", "角色"], rows, align="left")))
+                            data_table(["節點", "引擎", "層級", "模型", "位址", "角色", "狀態"], rows, align="left")))
             c.print(Text("用法：/model <節點或模型> | /model probe | /model add <名稱> <位址> [模型] [層級] "
                          "[--key-env 變數] [--ctx N] [--engine 名稱] [--timeout 秒] | "
                          "/model route <角色> <節點> | /model ctx <tokens>", style="dim"))

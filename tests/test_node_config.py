@@ -215,6 +215,23 @@ async def test_model_add_rejects_bad_options_without_adding_a_node(tmp_path, lin
 
 
 @pytest.mark.asyncio
+async def test_a_pasted_key_without_hyphens_is_rejected_and_never_echoed(tmp_path, monkeypatch):
+    monkeypatch.delenv("gsk_abc123XYZ", raising=False)
+    app = make_app(tmp_path)
+    await dispatch("/model add n http://x.test/v1 --key-env gsk_abc123XYZ", app)
+    assert "不是金鑰本身" in out(app) and "gsk_abc123XYZ" not in out(app)
+    assert set(app.ctx.model_pool.configs) == {"default"}
+
+
+@pytest.mark.asyncio
+async def test_a_lower_case_variable_name_is_accepted_only_when_the_variable_is_set(tmp_path, monkeypatch):
+    monkeypatch.setenv("my_node_key", "value-not-printed")
+    app = make_app(tmp_path)
+    await dispatch("/model add n http://x.test/v1 --key-env my_node_key", app)
+    assert app.ctx.model_pool.configs["n"].api_key_env == "my_node_key" and "value-not-printed" not in out(app)
+
+
+@pytest.mark.asyncio
 async def test_the_usage_text_lists_every_flag_and_steers_to_the_env_form(tmp_path):
     app = make_app(tmp_path)
     await dispatch("/model add onlyname", app)

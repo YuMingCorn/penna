@@ -335,6 +335,8 @@ stdin 收到事件的 JSON；exit 2 表示阻擋（stderr 為理由），stdout 
 /model add side http://10.0.0.5:11434 qwen3:8b low --key-env SIDE_API_KEY --ctx 32k --engine ollama --timeout 120
 ```
 
+**備援與斷路器。** `models.fallback_order`（節點名稱清單）決定某個節點連不上時改用哪些節點。每個角色（`lead`、`subagent`、`classifier`、`compact`、`teammate`）的模型都適用：先試該角色的節點，再依清單試其他節點（略過重複）。只有可切換的錯誤（502、503、504、連線失敗、逾時）才會切換，而且只在這次請求還沒輸出任何內容時。每個節點有斷路器：連續 2 次這類錯誤之後暫停使用 60 秒，期間備援排序會略過它；暫停結束後放行一次試探請求，成功就恢復，失敗就再暫停。如果所有候選節點都在暫停中（例如只有一個節點），penna 仍然會照原順序試，不會沒試就失敗。節點暫停與恢復時會顯示一則通知，`/model` 列表的「狀態」欄也看得到。輔助角色（壓縮、分類器）的通知會在下一輪開始時才顯示。獨立指定的 `AGENT_CLASSIFIER_MODEL` 不在節點表裡，沒有備援。
+
 節點寫進 `settings.local.json` 時只存 `api_key_env`，不存金鑰。在 `/model` 為某個角色換模型（`/model <節點>:<模型>`、`/model <模型>`）時只動那個角色：如果別的角色也在用同一個節點，penna 會複製出這個角色自己的節點（名稱像 `default-subagent`），原節點與其他角色的模型不變。
 
 ### 取樣參數

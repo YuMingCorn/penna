@@ -213,12 +213,17 @@ async def test_ps_empty_at_startup_reports_a_value_after_the_first_response_and_
     ctx = make_ctx(tmp_path, m)
     await m.probe_context_window()
     assert ctx.window_tokens() == 131072 and ctx.effective_compaction().summarize_at == 100_000   # 只知道訓練上限
-    notices = [e async for e in m.stream([{"role": "user", "content": "hi"}], []) if isinstance(e, ev.Notice)]
+    in_stream = [e async for e in m.stream([{"role": "user", "content": "hi"}], []) if isinstance(e, ev.Notice)]
+    assert in_stream == []                          # 再探測在背景跑：串流本身不等它，通知另外留著
+    await m.settle_background()
+    notices = m.drain_notices()
     assert len(notices) == 1 and "4,096" in notices[0].text and "引擎回報" in notices[0].text
     assert ctx.window_tokens() == 4096 and ctx.effective_compaction().summarize_at == 3276
     assert m.window.warning == "" and m.window.source == "engine"
     assert len(engine.to("/api/ps")) == 2                                       # 啟動一次、第一個回應之後一次
-    assert [e async for e in m.stream([{"role": "user", "content": "again"}], []) if isinstance(e, ev.Notice)] == []
+    [e async for e in m.stream([{"role": "user", "content": "again"}], [])]
+    await m.settle_background()
+    assert m.drain_notices() == []
     assert len(engine.to("/api/ps")) == 2                                       # 只再探測這一次
 
 
@@ -229,6 +234,8 @@ async def test_the_one_reprobe_stays_silent_when_the_window_did_not_change_and_d
     await m.probe_context_window()
     for _ in range(3):
         assert [e async for e in m.stream([{"role": "user", "content": "hi"}], []) if isinstance(e, ev.Notice)] == []
+        await m.settle_background()
+        assert m.drain_notices() == []
     assert len(engine.to("/api/ps")) == 2
 
 
@@ -367,10 +374,14 @@ async def test_the_reprobe_also_fires_when_the_model_is_driven_through_the_agent
     ctx = make_ctx(tmp_path, m)
     await m.probe_context_window()
     assert ctx.window_tokens() == 131072
-    events = await run_query(ctx, tmp_path, "hi")
-    updates = [e.text for e in events if isinstance(e, ev.Notice) and "上下文長度更新為" in e.text]
-    assert len(updates) == 1 and "4,096" in updates[0]
+    first = await run_query(ctx, tmp_path, "hi")
+    assert not [e for e in first if isinstance(e, ev.Notice) and "上下文長度更新為" in e.text]   # 這一回合不等再探測
+    await m.settle_background()
     assert ctx.window_tokens() == 4096 and ctx.effective_compaction().summarize_at == 3276
+    assert len(engine.to("/api/ps")) == 2
+    second = await run_query(ctx, tmp_path, "again")      # 通知在下一次請求的第一輪開始時送出
+    updates = [e.text for e in second if isinstance(e, ev.Notice) and "上下文長度更新為" in e.text]
+    assert len(updates) == 1 and "4,096" in updates[0]
     assert len(engine.to("/api/ps")) == 2
 
 
@@ -409,12 +420,22 @@ async def test_startup_never_prints_a_password_from_the_url(tmp_path, monkeypatc
 
 @pytest.mark.asyncio
 async def test_the_session_state_copy_of_the_window_follows_the_in_stream_reprobe(tmp_path, monkeypatch, capsys):
-    """STATE.context_tokens 是一份複本（hook 與外部讀它）；第一個回應之後視窗更新時它也要跟著更新。"""
+    """STATE.context_tokens 是一份複本（hook 與外部讀它）；第一個回應之後視窗更新時它也要跟著更新：
+    再探測在背景做完，通知在下一次請求的第一輪送出，track_state 在那時重抄視窗。"""
+    from penna.cli.app import track_state
     from penna.context.state import STATE
 
     engine = FakeOllama(loaded=None, loaded_after_chat=4096)
-    out = await run_amain(tmp_path, monkeypatch, capsys, engine)
-    assert "上下文長度更新為 4,096" in out
+    m = engine.model_client()
+    ctx = make_ctx(tmp_path, m)
+    await m.probe_context_window()
+    STATE.context_tokens = ctx.window_tokens()
+    assert STATE.context_tokens == 131072
+    for e in await run_query(ctx, tmp_path, "hi"):
+        track_state(e, ctx.window_tokens)
+    await m.settle_background()
+    for e in await run_query(ctx, tmp_path, "again"):
+        track_state(e, ctx.window_tokens)
     assert STATE.context_tokens == 4096
 
 

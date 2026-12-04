@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import AsyncIterator
 
@@ -232,6 +234,80 @@ def _is_failover_error(exc: BaseException) -> bool:
     return any(k in msg for k in ("connection error", "connection refused", "timed out", "service unavailable"))
 
 
+BREAKER_FAILURES = 2          # 連續幾次可切換的錯誤（502、503、504、連線、逾時）之後斷路
+BREAKER_COOLDOWN_S = 60.0     # 斷路之後暫停使用的秒數；之後放行一次試探請求
+
+
+class CircuitBreaker:
+    """一個節點的斷路器。closed（正常）→ 連續 BREAKER_FAILURES 次可切換的錯誤 → open（暫停 BREAKER_COOLDOWN_S 秒）
+    → half-open（冷卻過了，放行一次試探請求）：成功就回到 closed，失敗就重新 open。
+    時鐘由外面注入（單調時鐘），測試不用睡覺。只記狀態，不做 I/O。"""
+
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self.clock = clock
+        self.failures = 0
+        self.opened_at: float | None = None
+        self.trial = False   # 半開時有一個試探請求正在跑
+
+    def state(self) -> str:
+        if self.opened_at is None:
+            return "closed"
+        return "open" if self.clock() - self.opened_at < BREAKER_COOLDOWN_S else "half-open"
+
+    def retry_in(self) -> float:
+        """open 時還要等幾秒才會試探；其他狀態是 0。"""
+        if self.opened_at is None:
+            return 0.0
+        return max(0.0, BREAKER_COOLDOWN_S - (self.clock() - self.opened_at))
+
+    def usable(self) -> bool:
+        """備援排序要不要放這個節點：正常的放；暫停中的略過；半開時只放一個試探，已經有人在試就略過。"""
+        state = self.state()
+        return state == "closed" or (state == "half-open" and not self.trial)
+
+    def begin(self) -> None:
+        """要對這個節點送請求前呼叫：半開時佔下唯一的試探名額。"""
+        if self.state() == "half-open":
+            self.trial = True
+
+    def release(self) -> None:
+        """請求結束但沒有成功也沒有可切換的失敗（被取消、不屬於連線問題的錯誤）：讓出試探名額，狀態不變。"""
+        self.trial = False
+
+    def success(self) -> bool:
+        """這個節點回應了：連續失敗歸零。回傳是不是剛從暫停（open 或 half-open）恢復。"""
+        recovered = self.opened_at is not None
+        self.failures, self.opened_at, self.trial = 0, None, False
+        return recovered
+
+    def failure(self) -> bool:
+        """可切換的錯誤。回傳這次是不是讓斷路器新開啟（半開的試探失敗只是重新計冷卻，回傳 False）。"""
+        was_open = self.opened_at is not None
+        self.trial = False
+        self.failures += 1
+        if was_open:
+            self.opened_at = self.clock()
+            return False
+        if self.failures >= BREAKER_FAILURES:
+            self.opened_at = self.clock()
+            return True
+        return False
+
+
+class FailoverModel:
+    """給輔助角色（壓縮、分類器、記憶挑選、prompt hook）用的模型：stream 走模型池的備援與斷路器，其餘屬性照原模型。
+    這些呼叫的消費者只讀文字與用量，所以備援與斷路器的通知改放進池的晚到通知，由 loop 在下一輪開始時送出。"""
+
+    def __init__(self, pool: "ModelPool", model) -> None:
+        self._pool, self._model = pool, model
+
+    def __getattr__(self, name: str):
+        return getattr(self._model, name)
+
+    def stream(self, messages: list[dict], tools: list[dict]):
+        return self._pool.stream_model(self._model, messages, tools, notify=self._pool.post_notice)
+
+
 class ModelPool:
     """管理多個推論節點與角色對應，支援執行期熱切換與故障切換。"""
 
@@ -248,7 +324,11 @@ class ModelPool:
         inline_tool_calls: bool = True,
         global_concurrency: int | None = None,
         window_setting: int | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        self.clock = clock   # 斷路器的時鐘（單調）；測試換成假的，不用睡覺
+        self._breakers: dict[str, CircuitBreaker] = {}
+        self.late_notices: list[ev.Notice] = []   # 不在串流裡產生的通知（輔助呼叫的備援與斷路器）；loop 每一輪開始時取走
         self.global_concurrency = global_concurrency   # AGENT_MAX_CONCURRENT_MODEL_CALLS（沒明確設是 None）：全部節點共同的明確上限
         self.window_setting = window_setting   # 使用者明確設的上下文視窗（環境變數、設定檔、管理員）；沒設是 None。節點自己的設定勝過它
         self.repetition_config = repetition_config
@@ -558,19 +638,93 @@ class ModelPool:
                 apply(info)
         return dict(zip(names, infos))
 
-    async def stream_with_fallback(
+    def breaker(self, node_name: str) -> CircuitBreaker:
+        """節點的斷路器（第一次用到才建立；時鐘永遠讀池現在的 clock）。"""
+        br = self._breakers.get(node_name)
+        if br is None:
+            br = self._breakers[node_name] = CircuitBreaker(lambda: self.clock())
+        return br
+
+    def circuit_label(self, node_name: str) -> str:
+        """/model 列表的斷路器欄：正常、暫停（還要幾秒才試探）、試探中。"""
+        br = self.breaker(node_name)
+        state = br.state()
+        if state == "open":
+            return f"暫停（{br.retry_in():.0f} 秒後試探）"
+        return "試探中" if state == "half-open" else "正常"
+
+    def post_notice(self, notice: ev.Notice) -> None:
+        self.late_notices.append(notice)
+
+    def drain_notices(self) -> list[ev.Notice]:
+        """取走晚到的通知：池自己的，加上各節點模型的背景任務（再探測）留下的。loop 在每一輪開始時呼叫。"""
+        out, self.late_notices = self.late_notices, []
+        for m in [*self.models.values(), *self.attached]:
+            if isinstance(m, OpenAIModel):
+                out.extend(m.drain_notices())
+        return out
+
+    async def settle_background(self) -> None:
+        """等各節點的背景再探測做完。"""
+        await asyncio.gather(*(m.settle_background() for m in [*self.models.values(), *self.attached]
+                               if isinstance(m, OpenAIModel)))
+
+    async def aclose(self) -> None:
+        """收尾：取消各節點還在跑的背景任務，不留任務。"""
+        await asyncio.gather(*(m.aclose_background() for m in [*self.models.values(), *self.attached]
+                               if isinstance(m, OpenAIModel)))
+
+    def node_of(self, model) -> str | None:
+        """這個模型物件（或包著節點模型的角色視圖）是哪個節點；不在節點表裡（分類器專用的模型、假模型）回 None。"""
+        base = getattr(model, "base", model)
+        return next((name for name, m in self.models.items() if m is base), None)
+
+    def failover(self, model):
+        """輔助角色要用的模型：在節點表裡就包成走備援與斷路器的 FailoverModel；不在就原樣回傳（沒有備援）。"""
+        return FailoverModel(self, model) if self.node_of(model) is not None else model
+
+    def stream_model(self, model, messages: list[dict], tools: list[dict], served: dict | None = None,
+                     notify: Callable[[ev.Notice], None] | None = None) -> AsyncIterator[ev.Event]:
+        """串流呼叫 model（任何角色用的節點模型或角色視圖），帶備援與斷路器；不在節點表裡的模型直接呼叫它自己。
+        角色視圖的取樣覆寫跟著模型走（備援到別的節點時也一樣疊上去）。"""
+        node = self.node_of(model)
+        if node is None:
+            return model.stream(messages, tools)
+        return self._stream_chain(node, getattr(model, "overrides", None), messages, tools, served, notify)
+
+    def stream_with_fallback(
         self, role: str, messages: list[dict], tools: list[dict], served: dict | None = None
     ) -> AsyncIterator[ev.Event]:
-        """依角色串流呼叫模型；若節點斷線或 503 且未輸出任何事件，依 fallback_order 切換備援節點。
+        """依角色串流呼叫模型，帶備援與斷路器（見 _stream_chain）。"""
+        return self._stream_chain(self.role_node_name(role), self.role_sampling.get(role), messages, tools, served, None)
+
+    async def _stream_chain(
+        self, primary: str, overrides: Sampling | None, messages: list[dict], tools: list[dict],
+        served: dict | None, notify: Callable[[ev.Notice], None] | None,
+    ) -> AsyncIterator[ev.Event]:
+        """從 primary 節點開始串流；若節點斷線或 503 且還沒輸出任何事件，依 fallback_order 切換備援節點（略過重複）。
+        每個節點有斷路器：連續兩次可切換的錯誤就暫停 60 秒，期間排序時略過它；全部都暫停時照原順序全試，不會沒試就失敗。
+        成功＝串流乾淨結束；以可切換的錯誤結束（含已經輸出之後）就是失敗；試探名額在任何結束方式（含被取消）都會還回去。
         served：呼叫端給的空 dict，每試一個節點就填入 {"node": 節點名稱, "model": 實際送請求的模型}，
         串流結束時留在裡面的就是回答的那個節點（trace 的 model_call 用它）。放在每次呼叫自己的 dict 而不是池的屬性上，
-        因為沒有自己路由的子 agent 與 lead 拿到同一個模型物件，兩邊可能同時走到這裡。"""
-        primary = self.role_node_name(role)
-        chain = [primary] + [n for n in self.fallback_order if n in self.models and n != primary]
+        因為沒有自己路由的子 agent 與 lead 拿到同一個模型物件，兩邊可能同時走到這裡。
+        notify：給了就把池自己產生的通知（切換、斷路、恢復）交給它而不是放進串流（輔助呼叫的消費者讀不到串流裡的通知）。"""
+        full = [primary] + [n for n in self.fallback_order if n in self.models and n != primary]
+        chain = [n for n in full if self.breaker(n).usable()] or full
+
+        def say(text: str) -> list[ev.Event]:
+            notice = ev.Notice(text=text)
+            if notify is None:
+                return [notice]
+            notify(notice)
+            return []
+
         last_exc: BaseException | None = None
-        overrides = self.role_sampling.get(role)
         for idx, node_name in enumerate(chain):
             model = self.models[node_name]
+            br = self.breaker(node_name)
+            br.begin()
+            decided = False   # 這個節點這次已經記過成功或失敗；沒記過就要把試探名額還回去
             if served is not None:   # 取樣欄位要和實際送出的一致：角色有覆寫時疊上去
                 served.update(node=node_name, model=model if overrides is None else RoleModel(model, overrides))
             emitted = False
@@ -580,12 +734,27 @@ class ModelPool:
                 async for event in stream:
                     emitted = True
                     yield event
+                decided = True   # 串流乾淨結束＝這一次成功（連續失敗歸零）；中途斷線也算失敗，所以不以第一個事件為準
+                if br.success():
+                    for n in say(f"節點 {node_name} 已恢復，繼續使用"):
+                        yield n
                 return
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
-                if emitted or idx >= len(chain) - 1 or not _is_failover_error(exc):
+                if not _is_failover_error(exc):
+                    raise
+                decided = True
+                if br.failure():
+                    for n in say(f"節點 {node_name} 連續 {BREAKER_FAILURES} 次連線失敗，暫停使用 {BREAKER_COOLDOWN_S:.0f} 秒"
+                                 "（之後會試探一次）"):
+                        yield n
+                if emitted or idx >= len(chain) - 1:
                     raise
                 nxt = chain[idx + 1]
-                yield ev.Notice(text=f"節點 {node_name} 連線異常，自動切換至備援節點 {nxt}")
+                for n in say(f"節點 {node_name} 連線異常，自動切換至備援節點 {nxt}"):
+                    yield n
+            finally:
+                if not decided:
+                    br.release()
         if last_exc is not None:
             raise last_exc
