@@ -1,4 +1,4 @@
-"""在真的 Windows 虛擬終端機（ConPTY）裡啟動 giga，按鍵操作 Settings 頁，檢查畫面與寫入的設定檔。
+"""在真的 Windows 虛擬終端機（ConPTY）裡啟動 penna，按鍵操作 Settings 頁，檢查畫面與寫入的設定檔。
 
 用法：uv run --with pywinpty python .claude/tools/conpty_run.py [--tui]
 不會呼叫模型：只打斜線指令。模型名稱給固定值，端點指向不存在的位址。
@@ -67,13 +67,13 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--tui", action="store_true")
     a = ap.parse_args()
-    from agent_harness.context.config import CONFIG_SPECS
+    from penna.context.config import CONFIG_SPECS
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         env = dict(os.environ, AGENT_MODEL="fake-model", OPENAI_BASE_URL="http://127.0.0.1:9/v1",
                    AGENT_BASE_URL="http://127.0.0.1:9/v1", PYTHONUTF8="1", PYTHONPATH=str(ROOT))
-        argv = [sys.executable, "-m", "agent_harness", "--trust"] + (["--tui"] if a.tui else [])
+        argv = [sys.executable, "-m", "penna", "--trust"] + (["--tui"] if a.tui else [])
         t = Term(argv, work, env)
         ok = True
 

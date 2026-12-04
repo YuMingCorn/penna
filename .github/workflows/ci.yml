@@ -25,34 +25,33 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
 
       - name: Sync workspace dependencies
-        run: uv sync --python ${{ matrix.python-version }} --package giga --extra test
+        run: uv sync --python ${{ matrix.python-version }} --package penna --extra test
 
       - name: Run test suite with coverage and scorecard
         run: |
-          uv run --python ${{ matrix.python-version }} pytest agent_harness/tests --cov=agent_harness --cov-branch --cov-report=term-missing --cov-report=json:temp/coverage.json --junitxml=temp/junit.xml -q
+          uv run --python ${{ matrix.python-version }} pytest penna/tests --cov=penna --cov-branch --cov-report=term-missing --cov-report=json:temp/coverage.json --junitxml=temp/junit.xml -q
           uv run --python ${{ matrix.python-version }} python scripts/test_scorecard.py --junit temp/junit.xml --coverage temp/coverage.json
 
-      - name: Build giga wheel
-        run: uv build --package giga --out-dir dist
+      - name: Build penna wheel
+        run: uv build --package penna --out-dir dist
 
       - name: Smoke-test built wheel in clean venv
         shell: bash
         run: |
           uv venv smoke-venv --python ${{ matrix.python-version }}
-          uv pip install --python smoke-venv dist/giga-*.whl
+          uv pip install --python smoke-venv dist/penna-*.whl
           if [ -d "smoke-venv/Scripts" ]; then
             BIN_DIR="smoke-venv/Scripts"
           else
             BIN_DIR="smoke-venv/bin"
           fi
-          "$BIN_DIR/giga" --version
-          "$BIN_DIR/giga-harness" --version
-          "$BIN_DIR/giga" --help > /dev/null
-          GIGA_HOME="$(mktemp -d)"
-          export GIGA_HOME
-          "$BIN_DIR/giga" --init
-          test -f "$GIGA_HOME/.env"
-          "$BIN_DIR/giga" --init
-          test -f "$GIGA_HOME/.env"
-          "$BIN_DIR/giga" setup
-          test -f "$GIGA_HOME/.env"
+          "$BIN_DIR/penna" --version
+          "$BIN_DIR/penna" --help > /dev/null
+          PENNA_HOME="$(mktemp -d)"
+          export PENNA_HOME
+          "$BIN_DIR/penna" --init
+          test -f "$PENNA_HOME/.env"
+          "$BIN_DIR/penna" --init
+          test -f "$PENNA_HOME/.env"
+          "$BIN_DIR/penna" setup
+          test -f "$PENNA_HOME/.env"

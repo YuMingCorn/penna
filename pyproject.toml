@@ -1,23 +1,23 @@
 [project]
-name = "giga-harness-dev"
+name = "penna-dev"
 version = "0.0.0"
-description = "GIGA_Harness development workspace (package lives in agent_harness/)"
+description = "penna development workspace (package lives in penna/)"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
 
 [tool.uv.workspace]
-members = ["agent_harness"]
+members = ["penna"]
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-asyncio>=0.23", "pytest-cov>=5", "hypothesis>=6"]
 
 [tool.coverage.run]
-source = ["agent_harness"]
+source = ["penna"]
 branch = true
 omit = [
-    "agent_harness/tests/*",
-    "agent_harness/demos/*",
+    "penna/tests/*",
+    "penna/demos/*",
 ]
 
 [tool.coverage.report]

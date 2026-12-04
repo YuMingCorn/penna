@@ -1,7 +1,7 @@
 """列出 Markdown 報告裡每個 `path:line` 引用對應的原始碼行，方便核對行號沒有過期。
 
 用法：uv run python .claude/tools/check_citations.py <報告.md>
-路徑先找 repo 根目錄，再找 agent_harness/ 底下。只寫 `:123` 的接續引用沿用同一個反引號裡前一個檔案。
+路徑先找 repo 根目錄，再找 penna/ 底下。只寫 `:123` 的接續引用沿用同一個反引號裡前一個檔案。
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ CITE = re.compile(r"([\w./-]+\.(?:py|yml|toml|example|md))?:(\d+)(?:-(\d+))?")
 
 
 def resolve(rel: str) -> Path | None:
-    for base in (ROOT, ROOT / "agent_harness"):
+    for base in (ROOT, ROOT / "penna"):
         p = base / rel
         if p.is_file():
             return p

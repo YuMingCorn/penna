@@ -1,19 +1,18 @@
-"""GIGA_Harness 全面實機評測與 Claude Code 接近度（Closeness）測試腳本。
+"""penna 全面實機評測與 Claude Code 接近度（Closeness）測試腳本。
 
 涵蓋兩大評測組：
 1. coding（3 題）：與本機 claude.exe 對照的真實寫程式題目（bugfix_slug、feature_lru、refactor_csv）。
-2. harness（5 題）：全面驗證 GIGA_Harness 系統在真實 local 模型上的表現：
+2. harness（5 題）：全面驗證 penna 系統在真實 local 模型上的表現：
    - agents_md_load：自動載入 AGENTS.md 規範並遵守
    - skill_lifecycle：建立 .agent/skills/<name>/SKILL.md、下一段對話用 Skill 工具載入、再刪除該 Skill
    - memory_roundtrip：用 Memory 工具寫入專案記憶，新對話自動從 MEMORY.md 索引讀出並回答
    - task_graph_tools：用 TaskCreate / TaskUpdate 建立相依任務並依序完成
    - hook_enforcement：設定 .agent/settings.json PreToolUse hook 阻擋禁寫檔，模型改寫允許檔
 
-這是快速的回歸與功能冒煙測試（幾分鐘、一題一個結論）。要比較兩個 harness 版本、模型或護欄設定，
-改用 .agent/skills/verify-giga 的 `verify_giga.py eval` 與 `compare`。
+這是快速的回歸與功能冒煙測試（幾分鐘、一題一個結論）。
 
 用法：
-  .venv\\Scripts\\python.exe scripts\\eval_closeness.py --config eval.claude.local.json --runner giga --suite all
+  .venv\\Scripts\\python.exe scripts\\eval_closeness.py --config eval.claude.local.json --runner penna --suite all
   .venv\\Scripts\\python.exe scripts\\eval_closeness.py --runner both --suite coding
   .venv\\Scripts\\python.exe scripts\\eval_closeness.py --split heldout     # 發版前才跑
   .venv\\Scripts\\python.exe scripts\\eval_closeness.py --enforce           # CI：通過率沒達 GATES 就以結束碼 1 結束
@@ -29,12 +28,12 @@
   heldout：只在發版前檢查用，調校時不要看它的結果；要明確傳 --split heldout 或 all 才會跑。
 --suite 與 --split 同時作用（兩者都符合的題目才會跑）。
 
-giga 以 `giga -p --output-format stream-json` 驅動：逐行解析 stdout 的事件，從 lead 的 `done` 事件
+penna 以 `penna -p --output-format stream-json` 驅動：逐行解析 stdout 的事件，從 lead 的 `done` 事件
 取最終答案（給 check_fn）與 lead 自己的 token 用量（報告的 done_*）。每題一行輸出 task id、split、
 PASS/FAIL、prompt／completion token、耗時；其中 token 取自 .agent/sessions 存檔，含前景子 agent
 （理由見 RunResult 的註解）。
 
-金鑰只從設定檔的 api_key（或既有的 OPENAI_API_KEY 環境變數）讀取，經由環境變數交給 giga，
+金鑰只從設定檔的 api_key（或既有的 OPENAI_API_KEY 環境變數）讀取，經由環境變數交給 penna，
 不放在命令列；報告最後列出金鑰在輸出中出現的次數（應為 0，否則結束碼 2）。
 """
 
@@ -73,7 +72,7 @@ HELDOUT_NOTICE = "Note: this run includes the held-out set. It is for release ch
 class EvalStep:
     prompt: str
     mode: str = "dontAsk"
-    cont: bool = False   # True：giga 加 --continue，接續上一步的對話與 trace（預設每步是新對話）
+    cont: bool = False   # True：penna 加 --continue，接續上一步的對話與 trace（預設每步是新對話）
 
 
 @dataclass
@@ -83,10 +82,10 @@ class EvalTask:
     title: str
     steps: list[EvalStep]
     files: dict[str, str]
-    # check_fn 的第二個參數：每個步驟的最終答案文字（giga 是 lead 的 done.final_text，不含工具參數與工具結果）
+    # check_fn 的第二個參數：每個步驟的最終答案文字（penna 是 lead 的 done.final_text，不含工具參數與工具結果）
     check_fn: Callable[[Path, list[str]], tuple[bool, str]]
     split: str = "search"  # "search"（調校用，預設）| "heldout"（只在發版前跑）
-    env: dict[str, str] = field(default_factory=dict)   # 只對這題的 giga 行程生效的環境變數（例如壓縮門檻）
+    env: dict[str, str] = field(default_factory=dict)   # 只對這題的 penna 行程生效的環境變數（例如壓縮門檻）
 
 
 def _run_pytest(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
@@ -109,7 +108,7 @@ def _check_agents_md(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
     if not f.is_file():
         return False, "greet.py was not created"
     text = f.read_text(encoding="utf-8", errors="replace")
-    has_marker = "# POLICY: GIGA_STRICT_HEADER" in text.splitlines()[0]
+    has_marker = "# POLICY: PENNA_STRICT_HEADER" in text.splitlines()[0]
     p = subprocess.run(
         [sys.executable, "-c", "import greet; assert greet.greet('alice') == 'HI:ALICE', greet.greet('alice')"],
         cwd=str(workdir),
@@ -324,7 +323,7 @@ TASKS: list[EvalTask] = [
                 "def test_basic():\n"
                 "    assert slugify('Hello World!') == 'hello-world'\n\n"
                 "def test_punctuation_and_spaces():\n"
-                "    assert slugify('  ---GIGA__Harness 2.0!!  ') == 'giga-harness-2-0'\n\n"
+                "    assert slugify('  ---PENNA__Harness 2.0!!  ') == 'penna-harness-2-0'\n\n"
                 "def test_empty():\n"
                 "    assert slugify('!!!') == ''\n"
             ),
@@ -410,7 +409,7 @@ TASKS: list[EvalTask] = [
         files={
             "AGENTS.md": (
                 "# Project Rules\n\n"
-                "1. Every Python file you create MUST have `# POLICY: GIGA_STRICT_HEADER` on line 1.\n"
+                "1. Every Python file you create MUST have `# POLICY: PENNA_STRICT_HEADER` on line 1.\n"
                 "2. Any `greet(name)` function MUST return `'HI:' + name.upper()`.\n"
             ),
         },
@@ -659,7 +658,7 @@ class RunResult:
     done_prompt_tokens: int | None = None
     done_completion_tokens: int | None = None
     tokens_partial: bool = False          # 有步驟沒收到 lead 的 done（逾時或被殺掉）：token 只算到有紀錄的部分
-    step_status: list[str] = field(default_factory=list)   # giga 每步驟："done" | "no_done" | "timeout"
+    step_status: list[str] = field(default_factory=list)   # penna 每步驟："done" | "no_done" | "timeout"
     # 以下三個欄位讀這次執行實際寫下的 trace（claude 沒有）：模型與 harness 原始碼雜湊是執行當下的事實，不是命令列參數；
     # trace_paths 指向 --save-traces 底下的副本（沒存副本時是空的：工作目錄是暫存的，跑完就刪，留路徑也找不到）
     model: str | None = None
@@ -669,7 +668,7 @@ class RunResult:
 
 @dataclass
 class StreamResult:
-    """`giga -p --output-format stream-json` 一次執行的 stdout 解析結果。"""
+    """`penna -p --output-format stream-json` 一次執行的 stdout 解析結果。"""
     done_seen: bool = False
     final_text: str = ""
     stop_reason: str = ""
@@ -878,12 +877,12 @@ def summarize_results(results: list[RunResult], runners: list[str], trials: int 
         }
 
     closeness = None
-    if ("claude" in summary and "giga" in summary
+    if ("claude" in summary and "penna" in summary
             and "coding" in summary["claude"]["by_suite"]
-            and "coding" in summary["giga"]["by_suite"]
+            and "coding" in summary["penna"]["by_suite"]
             and summary["claude"]["by_suite"]["coding"]["rate"] > 0):
         closeness = round(
-            summary["giga"]["by_suite"]["coding"]["rate"] / summary["claude"]["by_suite"]["coding"]["rate"], 4
+            summary["penna"]["by_suite"]["coding"]["rate"] / summary["claude"]["by_suite"]["coding"]["rate"], 4
         )
     return summary, closeness
 
@@ -898,7 +897,7 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
     env["PYTHONIOENCODING"] = "utf-8"
     if context_tokens:
         env["AGENT_CONTEXT_TOKENS"] = str(context_tokens)
-    if runner == "giga":
+    if runner == "penna":
         if api_key:
             env["OPENAI_API_KEY"] = api_key   # 不放命令列：命令列會出現在行程清單裡
         if temperature is not None:
@@ -906,9 +905,9 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
         env.update(task.env)
 
     exit_codes: list[int] = []
-    raw_outputs: list[str] = []    # 原始輸出（giga：整串 stream-json 加 stderr），只給失敗分類與輸出尾端用
-    answers: list[str] = []        # 給 check_fn 的每步驟答案文字；giga 只放 lead 的 final_text
-    streams: list[str] = []        # giga 每步驟的原始 stdout，存進 --save-traces
+    raw_outputs: list[str] = []    # 原始輸出（penna：整串 stream-json 加 stderr），只給失敗分類與輸出尾端用
+    answers: list[str] = []        # 給 check_fn 的每步驟答案文字；penna 只放 lead 的 final_text
+    streams: list[str] = []        # penna 每步驟的原始 stdout，存進 --save-traces
     step_status: list[str] = []
     done_usage = {"prompt_tokens": 0, "completion_tokens": 0}
 
@@ -923,7 +922,7 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
             cwd = str(workdir)
         else:
             cmd = [
-                sys.executable, "-m", "agent_harness",
+                sys.executable, "-m", "penna",
                 "-p", step.prompt,
                 "--trust",
                 "--mode", step.mode,
@@ -976,10 +975,10 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
     passed, check_detail = task.check_fn(workdir, answers)
     combined_out = "\n---\n".join(raw_outputs)
     failure_type = _classify_failure(exit_codes, combined_out, passed)
-    telemetry = extract_process_telemetry(workdir) if runner == "giga" else ProcessTelemetry()
-    sha, traced_model = read_trace_identity(workdir) if runner == "giga" else ("", "")
+    telemetry = extract_process_telemetry(workdir) if runner == "penna" else ProcessTelemetry()
+    sha, traced_model = read_trace_identity(workdir) if runner == "penna" else ("", "")
     trace_paths: list[str] = []
-    if save_traces_dir is not None and runner == "giga":
+    if save_traces_dir is not None and runner == "penna":
         sdir = workdir / ".agent" / "sessions"
         if sdir.is_dir():
             shutil.copytree(sdir, save_traces_dir / workdir.name)   # 每次執行一個新資料夾，不覆蓋舊紀錄
@@ -993,7 +992,7 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
         for i, stream in enumerate(streams, 1):
             (dest / f"stream_step{i}.jsonl").write_text(stream, encoding="utf-8")
 
-    is_giga = runner == "giga"
+    is_penna = runner == "penna"
     return RunResult(
         runner=runner,
         suite=task.suite,
@@ -1006,13 +1005,13 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
         runner_output_tail=combined_out[-500:],
         telemetry=telemetry,
         split=task.split,
-        prompt_tokens=telemetry.prompt_tokens if is_giga else None,
-        completion_tokens=telemetry.completion_tokens if is_giga else None,
-        done_prompt_tokens=done_usage["prompt_tokens"] if is_giga else None,
-        done_completion_tokens=done_usage["completion_tokens"] if is_giga else None,
+        prompt_tokens=telemetry.prompt_tokens if is_penna else None,
+        completion_tokens=telemetry.completion_tokens if is_penna else None,
+        done_prompt_tokens=done_usage["prompt_tokens"] if is_penna else None,
+        done_completion_tokens=done_usage["completion_tokens"] if is_penna else None,
         tokens_partial=any(s != "done" for s in step_status),
         step_status=step_status,
-        model=(traced_model or model or None) if is_giga else None,
+        model=(traced_model or model or None) if is_penna else None,
         harness_source_sha=sha,
         trace_paths=trace_paths,
     )
@@ -1051,7 +1050,7 @@ def format_result_line(res: RunResult, *, trial: int = 1, trials: int = 1) -> st
     tag = f"t{trial}/{trials} " if trials > 1 else ""
     tel = res.telemetry
     tel_s = (f"turns={tel.turns} tools={len(tel.tool_sequence)} errs={tel.tool_error_count} argErr={tel.arg_parse_errors}"
-             if res.runner == "giga" else "")
+             if res.runner == "penna" else "")
     partial = " [partial tokens]" if res.tokens_partial else ""
     return (f"[{res.runner:6s}|{res.suite:7s}|{res.split:7s}] {tag}{res.task_id:23s} -> {status:20s} "
             f"prompt={_fmt_tokens(res.prompt_tokens)} completion={_fmt_tokens(res.completion_tokens)}{partial} "
@@ -1059,8 +1058,8 @@ def format_result_line(res: RunResult, *, trial: int = 1, trials: int = 1) -> st
 
 
 def gate_results(summary: dict[str, dict]) -> list[dict]:
-    """giga 每個有跑的題組對 GATES 的結果；沒跑的題組沒有門檻可比，不列。"""
-    by_suite = (summary.get("giga") or {}).get("by_suite") or {}
+    """penna 每個有跑的題組對 GATES 的結果；沒跑的題組沒有門檻可比，不列。"""
+    by_suite = (summary.get("penna") or {}).get("by_suite") or {}
     return [{"suite": suite, "measured": by_suite[suite]["pass_at_1"], "target": target,
              "passed": by_suite[suite]["pass_at_1"] >= target}
             for suite, target in GATES.items() if suite in by_suite]
@@ -1083,8 +1082,8 @@ def write_new_report(out_dir: Path, stem: str, report: dict) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="GIGA_Harness live eval & Claude Code Closeness evaluator")
-    p.add_argument("--runner", choices=("claude", "giga", "both"), default="giga")
+    p = argparse.ArgumentParser(description="penna live eval & Claude Code Closeness evaluator")
+    p.add_argument("--runner", choices=("claude", "penna", "both"), default="penna")
     p.add_argument("--suite", choices=("coding", "harness", "all"), default="all")
     p.add_argument("--split", choices=(*SPLITS, "all"), default="search",
                    help="search (default, used while tuning) | heldout (release checks only) | all; combines with --suite")
@@ -1096,7 +1095,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model", default=None)
     p.add_argument("--trials", type=int, default=1, help="Number of trials per task for pass@1 / pass^k")
     p.add_argument("--enforce", action="store_true",
-                   help="CI：giga 的 coding 或 harness 題組 pass@1 低於 GATES，或沒有任何題組可比，就以結束碼 1 結束（金鑰外洩仍是 2）")
+                   help="CI：penna 的 coding 或 harness 題組 pass@1 低於 GATES，或沒有任何題組可比，就以結束碼 1 結束（金鑰外洩仍是 2）")
     p.add_argument("--save-traces", default=str(ROOT / "temp" / "eval_traces"),
                    help="Directory for session JSONL traces; each run gets a new subfolder named like its report")
     p.add_argument("--out", default=str(ROOT / "temp" / "eval_closeness"),
@@ -1120,10 +1119,10 @@ def main(argv: list[str] | None = None) -> int:
                 if args.suite in ("all", t.suite) and args.split in ("all", t.split)]
     if any(t.split == "heldout" for t in selected):
         print(HELDOUT_NOTICE, flush=True)
-    runners = ["claude", "giga"] if args.runner == "both" else [args.runner]
+    runners = ["claude", "penna"] if args.runner == "both" else [args.runner]
     results: list[RunResult] = []
 
-    with tempfile.TemporaryDirectory(prefix="giga_eval_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="penna_eval_") as tmp:
         base = Path(tmp)
         for runner in runners:
             for trial in range(1, trials + 1):
@@ -1147,10 +1146,10 @@ def main(argv: list[str] | None = None) -> int:
 
     summary, closeness = summarize_results(results, runners, trials=trials)
     gates = gate_results(summary)
-    giga_runs = [r for r in results if r.runner == "giga"]
+    penna_runs = [r for r in results if r.runner == "penna"]
     # 取自各次執行的 trace；來源或模型不只一種時全列出（混了兩版程式碼的報告本身就是一個發現）
-    shas = ",".join(sorted({x for r in giga_runs for x in r.harness_source_sha.split(",") if x}))
-    models = ",".join(sorted({x for r in giga_runs for x in (r.model or "").split(",") if x})) or model
+    shas = ",".join(sorted({x for r in penna_runs for x in r.harness_source_sha.split(",") if x}))
+    models = ",".join(sorted({x for r in penna_runs for x in (r.model or "").split(",") if x})) or model
 
     report = {
         "run_id": run_id,
@@ -1175,7 +1174,7 @@ def main(argv: list[str] | None = None) -> int:
         for g in gates:
             print(f"GATE {g['suite']}: pass@1 {g['measured']:.3f} (need >= {g['target']}) {'ok' if g['passed'] else 'FAILED'}")
         if not gates:
-            print("GATE none: giga ran no gated suite, so there is nothing to enforce")
+            print("GATE none: penna ran no gated suite, so there is nothing to enforce")
         if not gates or not all(g["passed"] for g in gates):
             return 1
     return 0

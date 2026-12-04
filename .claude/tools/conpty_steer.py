@@ -3,8 +3,8 @@
 用法（pywinpty 與 pyte 不裝進共用的 venv，用 uv 的離線快取）：
   uv run --offline --no-project --with pywinpty --with pyte python .claude/tools/conpty_steer.py [A|B|all]
 
-不呼叫真的模型：用 .agent/skills/verify-giga/scripts/vg_stub.py 的 ScriptedStub（只讀使用）當模型伺服器。
-子行程用共用 venv 的 python，PYTHONPATH 指向這個 worktree，並印出子行程實際載入的 agent_harness 路徑。
+不呼叫真的模型：用 .agent/skills/verify-penna/scripts/vg_stub.py 的 ScriptedStub（只讀使用）當模型伺服器。
+子行程用共用 venv 的 python，PYTHONPATH 指向這個 worktree，並印出子行程實際載入的 penna 路徑。
   A  第一輪跑一個要 6 秒的 Bash（bypassPermissions）；跑到一半打一行字、按 Enter；
      檢查 stub 收到的「下一個請求」帶著 <user-steering> 與那行字。
   B  第一輪跑 sleep（規則允許），第二輪要寫檔（需要確認）。使用者在確認選單跳出來的前後還在打字，
@@ -26,10 +26,10 @@ import pyte
 from winpty import PtyProcess
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / ".agent" / "skills" / "verify-giga" / "scripts"))
+sys.path.insert(0, str(ROOT / ".agent" / "skills" / "verify-penna" / "scripts"))
 from vg_stub import ScriptedStub  # noqa: E402
 
-PY = Path(os.environ.get("GIGA_PY", r"D:\Projects\agent_harness\.venv\Scripts\python.exe"))
+PY = Path(os.environ.get("PENNA_PY", r"D:\Projects\agent_harness\.venv\Scripts\python.exe"))
 ROWS, COLS = 30, 110
 
 
@@ -92,9 +92,9 @@ class Term:
 
 
 def clean_env(home: Path, base_url: str, extra: dict | None = None) -> dict:
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENT_", "OPENAI_", "GIGA_", "PYTHON"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENT_", "OPENAI_", "PENNA_", "PYTHON"))}
     env.update(PYTHONUTF8="1", PYTHONPATH=str(ROOT), OPENAI_BASE_URL=base_url, OPENAI_API_KEY="stub-not-a-key",
-               AGENT_MODEL="stub", GIGA_HOME=str(home), AGENT_CONTEXT_TOKENS="32768", HOME=str(home),
+               AGENT_MODEL="stub", PENNA_HOME=str(home), AGENT_CONTEXT_TOKENS="32768", HOME=str(home),
                USERPROFILE=str(home))
     env.update(extra or {})
     return env
@@ -102,7 +102,7 @@ def clean_env(home: Path, base_url: str, extra: dict | None = None) -> dict:
 
 def loaded_path(env: dict) -> str:
     import subprocess
-    out = subprocess.run([str(PY), "-c", "import agent_harness; print(agent_harness.__file__)"], env=env,
+    out = subprocess.run([str(PY), "-c", "import penna; print(penna.__file__)"], env=env,
                          capture_output=True, text=True, check=True)
     return out.stdout.strip()
 
@@ -116,7 +116,7 @@ class Check:
         print(("PASS " if cond else "FAIL ") + label)
 
 
-def run_giga(scenario, turns: list[dict], mode: str, settings: dict | None = None) -> bool:
+def run_penna(scenario, turns: list[dict], mode: str, settings: dict | None = None) -> bool:
     stub = ScriptedStub(turns)
     base_url = stub.start()
     check = Check()
@@ -129,9 +129,9 @@ def run_giga(scenario, turns: list[dict], mode: str, settings: dict | None = Non
             (work / ".agent" / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
         env = clean_env(home, base_url)
         path = loaded_path(env)
-        print(f"子行程載入的 agent_harness：{path}")
-        check("agent_harness 來自這個 worktree", path.lower().startswith(str(ROOT).lower()))
-        t = Term([str(PY), "-m", "agent_harness", "--trust", "--mode", mode], work, env)
+        print(f"子行程載入的 penna：{path}")
+        check("penna 來自這個 worktree", path.lower().startswith(str(ROOT).lower()))
+        t = Term([str(PY), "-m", "penna", "--trust", "--mode", mode], work, env)
         try:
             check("啟動完成（看到 > 提示）", t.wait(">", 40))
             time.sleep(1.0)
@@ -227,9 +227,9 @@ def scenario_c(t: Term, stub: ScriptedStub, check: Check, work: Path) -> None:
     t.send("請跑一個很久的指令\r", 0.2)
     check("工具開始執行", t.wait("Bash(", 15))
     time.sleep(1.0)
-    t.send("\x04", 0.6)                      # 空行上的 Ctrl-D（一般提示上這會結束 giga）
+    t.send("\x04", 0.6)                      # 空行上的 Ctrl-D（一般提示上這會結束 penna）
     t.snap("請求執行中，空的輸入框按 Ctrl-D")
-    check("Ctrl-D 只出現提示，giga 還活著", "Ctrl-D 不會結束" in t.text() and t.p.isalive())
+    check("Ctrl-D 只出現提示，penna 還活著", "Ctrl-D 不會結束" in t.text() and t.p.isalive())
     t.type("/us")
     t.snap("輸入框裡打 /us（斜線指令補全）")
     t.send("\x15", 0.3)                      # Ctrl-U：清掉 /us
@@ -237,7 +237,7 @@ def scenario_c(t: Term, stub: ScriptedStub, check: Check, work: Path) -> None:
     t.send("\x03", 1.5)                      # Ctrl-C：在原始模式下是按鍵，不是 SIGINT
     t.snap("請求執行中按 Ctrl-C")
     check("Ctrl-C 中斷這次請求", t.wait("已中斷", 10))
-    check("回到主提示，giga 還活著", t.p.isalive() and t.wait("\n>", 5) or t.text().rstrip().splitlines()[-1].startswith(">"))
+    check("回到主提示，penna 還活著", t.p.isalive() and t.wait("\n>", 5) or t.text().rstrip().splitlines()[-1].startswith(">"))
     check("沒送出的草稿帶到主提示", any(ln.startswith(">") and "草稿" in ln for ln in t.lines()))
 
 
@@ -257,13 +257,13 @@ def main() -> int:
     results = []
     if which in ("A", "all"):
         print("===== 情境 A：工具執行中打字，下一輪帶 <user-steering> =====")
-        results.append(run_giga(scenario_a, A_TURNS, "bypassPermissions"))
+        results.append(run_penna(scenario_a, A_TURNS, "bypassPermissions"))
     if which in ("B", "all"):
         print("===== 情境 B：確認選單在使用者打字時跳出來 =====")
-        results.append(run_giga(scenario_b, B_TURNS, "default", {"permissions": {"allow": ["Bash(sleep *)"]}}))
+        results.append(run_penna(scenario_b, B_TURNS, "default", {"permissions": {"allow": ["Bash(sleep *)"]}}))
     if which in ("C", "all"):
         print("===== 情境 C：請求執行中的 Ctrl-D 與 Ctrl-C =====")
-        results.append(run_giga(scenario_c, C_TURNS, "bypassPermissions"))
+        results.append(run_penna(scenario_c, C_TURNS, "bypassPermissions"))
     return 0 if all(results) else 1
 
 

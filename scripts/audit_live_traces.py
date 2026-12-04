@@ -1,4 +1,4 @@
-"""Forensic trajectory auditor for GIGA_Harness live evaluation reports and JSONL traces."""
+"""Forensic trajectory auditor for penna live evaluation reports and JSONL traces."""
 
 from __future__ import annotations
 
@@ -10,14 +10,14 @@ from pathlib import Path
 def audit(report_path: Path, out_path: Path | None = None) -> str:
     data = json.loads(report_path.read_text(encoding="utf-8"))
     lines = [
-        "# GIGA_Harness Live Trajectory Forensic Audit",
+        "# penna Live Trajectory Forensic Audit",
         "",
         "| Task | Pass | Time | Turns | Tool Sequence | Subagents (ok/fail) | ToolSearch / Deferred | Hook Blocks | Errors |",
         "|---|---|---|---|---|---|---|---|---|",
     ]
     findings: list[str] = []
     for r in data.get("results") or []:
-        if r.get("runner") != "giga":
+        if r.get("runner") != "penna":
             continue
         t = r.get("telemetry") or {}
         tid = r["task_id"]
@@ -57,7 +57,7 @@ def latest_report(directory: Path) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Audit GIGA_Harness live eval trajectories")
+    p = argparse.ArgumentParser(description="Audit penna live eval trajectories")
     p.add_argument("--report", default="", help="eval_closeness 的一份報告；不給就用 temp/eval_closeness/ 裡最新的")
     p.add_argument("--out", default="temp/harness_audit_report.md")
     args = p.parse_args(argv)

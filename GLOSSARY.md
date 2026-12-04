@@ -1,6 +1,6 @@
-# GIGA Harness
+# penna
 
-GIGA Harness（`giga`）是在本機給單一開發者使用的 coding agent，以 OpenAI 相容端點（例如自架的 Qwen）為主要模型來源。
+penna 是在本機給單一開發者使用的 coding agent，以 OpenAI 相容端點（例如自架的 Qwen）為主要模型來源。
 
 ## Language
 

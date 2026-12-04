@@ -1,4 +1,4 @@
-"""Unified quality scorecard for GIGA_Harness.
+"""Unified quality scorecard for penna.
 
 Aggregates JUnit XML (test pass rate & duration), coverage.py JSON (overall and
 core-module line + branch coverage), and optional live eval_closeness report (one <run-id>.json from temp/eval_closeness/)
@@ -154,7 +154,7 @@ def evaluate_scorecard(
         files = coverage["files"]
         failing_core: list[str] = []
         for suffix in CORE_MODULES:
-            matched = [v for k, v in files.items() if k.endswith("/" + suffix) or k == f"agent_harness/{suffix}"]
+            matched = [v for k, v in files.items() if k.endswith("/" + suffix) or k == f"penna/{suffix}"]
             if not matched:
                 failing_core.append(f"{suffix}(missing)")
                 continue
@@ -169,8 +169,8 @@ def evaluate_scorecard(
             detail=", ".join(failing_core) if failing_core else "all core modules pass",
         ))
     if eval_report is not None:
-        giga = (eval_report.get("summary") or {}).get("giga") or {}
-        by_suite = giga.get("by_suite") or {}
+        penna = (eval_report.get("summary") or {}).get("penna") or {}
+        by_suite = penna.get("by_suite") or {}
         for suite, target in GATES.items():
             if suite in by_suite:
                 rate = float(by_suite[suite].get("pass_at_1", by_suite[suite].get("rate", 0.0)))
@@ -186,7 +186,7 @@ def evaluate_scorecard(
 
 def render_markdown(all_ok: bool, gates: list[GateResult], coverage: dict | None) -> str:
     lines = [
-        f"# GIGA_Harness Quality Scorecard ({'PASS' if all_ok else 'FAIL'})",
+        f"# penna Quality Scorecard ({'PASS' if all_ok else 'FAIL'})",
         "",
         "| Gate | Measured | Target | Status | Detail |",
         "|---|---|---|---|---|",
@@ -215,7 +215,7 @@ def render_markdown(all_ok: bool, gates: list[GateResult], coverage: dict | None
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="GIGA_Harness unified quality scorecard")
+    p = argparse.ArgumentParser(description="penna unified quality scorecard")
     p.add_argument("--junit", default="", help="Path to pytest JUnit XML")
     p.add_argument("--coverage", default="", help="Path to coverage.py JSON report")
     p.add_argument("--eval", dest="eval_path", default="", help="Path to one eval_closeness report (a <run-id>.json under temp/eval_closeness/)")

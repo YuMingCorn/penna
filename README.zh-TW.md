@@ -1,18 +1,18 @@
-# GIGA_Harness（繁體中文說明）
+# penna（繁體中文說明）
 
 [English README](README.md) | [Windows 安裝、分發與 IP/API Key 設定手冊](docs/SETUP_AND_DISTRIBUTION.md) | [文件索引](docs/README.md)
 
-GIGA_Harness 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系統。它同時支援本機推論引擎（例如 Strata、llama.cpp、Ollama）與雲端 OpenAI 相容端點，提供型別化事件流迴圈、24 個內建工具、延遲工具載入（ToolSearch）、JSON-RPC 2.0 MCP 客戶端、AST 符號地圖、六種權限模式、共用主模型分類器、使用者層的工作區信任閘門（受限模式）、git-tree 檢查點回溯、三層上下文壓縮、10 種生命週期 hooks、長期記憶、任務依賴圖、團隊信箱、git worktree 隔離、即時狀態列與互動選單。
+penna 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系統。它同時支援本機推論引擎（例如 Strata、llama.cpp、Ollama）與雲端 OpenAI 相容端點，提供型別化事件流迴圈、24 個內建工具、延遲工具載入（ToolSearch）、JSON-RPC 2.0 MCP 客戶端、AST 符號地圖、六種權限模式、共用主模型分類器、使用者層的工作區信任閘門（受限模式）、git-tree 檢查點回溯、三層上下文壓縮、10 種生命週期 hooks、長期記憶、任務依賴圖、團隊信箱、git worktree 隔離、即時狀態列與互動選單。
 
-- 套件名稱：`giga`（Python 匯入名稱 `agent_harness`）
-- 啟動指令：`giga`、`giga-harness`、`giga harness` 或 `python -m agent_harness`
-- 品牌外觀：`GIGA_Harness` 與亮藍色大 `G` 圖標（`#3b82f6`）
-- 版本：`0.8.0`（定義於 `agent_harness/__init__.py`）
+- 套件名稱：`penna`（Python 匯入名稱相同）
+- 啟動指令：`penna` 或 `python -m penna`
+- 品牌外觀：`penna` 與亮藍色大 `G` 圖標（`#3b82f6`）
+- 版本：`0.0.0`（定義於 `penna/__init__.py`）
 - 執行環境：Python 3.11 以上，核心執行期依賴僅 `httpx`、`rich`、`python-dotenv`、`prompt_toolkit`
 
 ## 1. 七大概念子套件架構
 
-完整架構圖（含八層相依圖、多節點分流圖與請求生命週期時序圖）見 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，層級邊界由 [test_architecture_layers.py](agent_harness/tests/test_architecture_layers.py) 自動強制檢查。
+完整架構圖（含八層相依圖、多節點分流圖與請求生命週期時序圖）見 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，層級邊界由 [test_architecture_layers.py](penna/tests/test_architecture_layers.py) 自動強制檢查。
 
 | 子套件 | 檔案數 / 行數 | 職責與核心模組 |
 |---|---|---|
@@ -36,7 +36,7 @@ GIGA_Harness 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系
 powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
 ```
 
-重開終端機後，即可在任何目錄直接輸入 `giga harness`、`giga-harness` 或 `giga` 啟動。
+重開終端機後，即可在任何目錄直接輸入 `penna` 啟動。
 
 ### 步驟 2：設定模型 IP、API Key 與模型名稱
 
@@ -49,19 +49,19 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
 /settings
 ```
 
-純輸入 IP 與埠（例如 `192.168.1.50:8080`）會自動正規化成 `http://192.168.1.50:8080/v1`，畫面顯示時金鑰會自動遮罩。若需要一次設定跨專案預設值，請執行 `giga --init` 編輯 `%USERPROFILE%\.giga\.env`。
+純輸入 IP 與埠（例如 `192.168.1.50:8080`）會自動正規化成 `http://192.168.1.50:8080/v1`，畫面顯示時金鑰會自動遮罩。若需要一次設定跨專案預設值，請執行 `penna --init` 編輯 `%USERPROFILE%\.penna\.env`。
 
 ### 步驟 3：首次開啟專案的資料夾信任確認
 
 只有帶著下列內容的資料夾才會詢問：專案的 command hook 或編輯後檢查指令、專案的 MCP 伺服器、專案（`.agent/settings.json` 或 `.env`）改掉的模型端點與金鑰。沒有這些的資料夾直接開啟，不問任何問題。
 
-有這些內容而且還沒信任時，GIGA_Harness 會在載入它們之前先顯示確認框，逐項列出偵測到的內容。請選擇：
+有這些內容而且還沒信任時，penna 會在載入它們之前先顯示確認框，逐項列出偵測到的內容。請選擇：
 
-1. 輸入 `1` 或 `y`：信任此資料夾並記住（寫入使用者層的 `~/.giga/trust.json`，`GIGA_HOME` 可以改位置）。
+1. 輸入 `1` 或 `y`：信任此資料夾並記住（寫入使用者層的 `~/.penna/trust.json`，`PENNA_HOME` 可以改位置）。
 2. 輸入 `2` 或 `s`：僅本次對話信任，不寫入磁碟。
-3. 輸入 `3` 或 `n`：不信任（預設）。GIGA_Harness 以受限模式繼續：略過上面那些專案項目，聊天、讀寫檔案、說明檔與 Skill 照常。
+3. 輸入 `3` 或 `n`：不信任（預設）。penna 以受限模式繼續：略過上面那些專案項目，聊天、讀寫檔案、說明檔與 Skill 照常。
 
-非互動模式（`-p`、`giga web` 或 stdin 不是終端機）不詢問：直接以受限模式繼續，並在 stderr 印一次怎麼信任的說明，結束碼不受影響。要載入那些項目，請加上 `--trust` 或設定 `AGENT_TRUST=1`。信任清單不放在專案資料夾裡，所以 repo 夾帶的 `.agent/trust.json` 不會生效（也不會從舊位置搬移：以前信任過的資料夾，有上述內容時會再問一次）。
+非互動模式（`-p`、`penna web` 或 stdin 不是終端機）不詢問：直接以受限模式繼續，並在 stderr 印一次怎麼信任的說明，結束碼不受影響。要載入那些項目，請加上 `--trust` 或設定 `AGENT_TRUST=1`。信任清單不放在專案資料夾裡，所以 repo 夾帶的 `.agent/trust.json` 不會生效（也不會從舊位置搬移：以前信任過的資料夾，有上述內容時會再問一次）。
 
 ## 3. 常用斜線指令（共 29 個）
 
@@ -79,7 +79,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
 執行完整自動化測試（不需真實模型，含 Hypothesis 屬性測試與 SSE Cassette 重播）：
 
 ```bash
-python -m pytest agent_harness/tests -q
+python -m pytest penna/tests -q
 ```
 
 目前實測基線（commit `d6d8987`）：
