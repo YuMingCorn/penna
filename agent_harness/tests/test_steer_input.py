@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import io
 import sys
+import time
 
 import pytest
 from prompt_toolkit.application import get_app_or_none
@@ -204,14 +205,25 @@ async def test_a_slash_command_typed_mid_run_is_held_until_the_request_ends():
 
 
 @pytest.mark.asyncio
-async def test_enter_on_an_empty_line_queues_nothing():
+async def test_enter_on_an_empty_line_queues_nothing_and_the_line_stays_open():
+    """空行按 Enter：不排入任何東西，輸入框也不收起再重開（重開會閃一下畫面）。"""
     with create_pipe_input() as pipe:
         router = tty_router(pipe)
+        opened: list[int] = []
+        read_one = router._steer._read_one
+
+        async def counting():
+            opened.append(1)
+            return await read_one()
+
+        router._steer._read_one = counting
         async with router.steering():
             await live(router)
             keys(pipe, "\r   \r好\r")
             await until(lambda: router.prompts.qsize() == 1)
             assert router.drain_steer() == ["好"]
+            await until(lambda: len(opened) == 2)         # 只有送出「好」才重開一次；兩次空 Enter 沒有
+            assert "已排入" not in shown(router).replace("已排入：好", "")
 
 
 @pytest.mark.asyncio
@@ -478,11 +490,14 @@ async def test_two_prompts_never_draw_at_once():
         router._steer.guard_s = 0
         order: list[str] = []
         running = 0
+        most = 0
 
         def menu(prompt, choices, *, default, allow_free_text):
-            nonlocal running
+            nonlocal running, most
             running += 1
-            order.append(f"menu live={router.steer_live} running={running}")
+            most = max(most, running)
+            order.append(f"menu live={router.steer_live}")
+            time.sleep(0.1)                               # 畫面佔著的這段時間，另一個提問若也開始就會被數到
             running -= 1
             return "y"
 
@@ -493,7 +508,7 @@ async def test_two_prompts_never_draw_at_once():
             second = asyncio.create_task(router.ask_choice("二", CHOICES, default="y"))
             await asyncio.wait_for(asyncio.gather(first, second), 5)
             await live(router)
-        assert order == ["menu live=False running=1"] * 2
+        assert order == ["menu live=False"] * 2 and most == 1
 
 
 # ---- 狀態列與補全 ----------------------------------------------------------------
