@@ -30,7 +30,6 @@ from ..cli.input_layer import Choice, InputRouter, make_history
 from ..task.store import TaskStore
 from ..task.team import Team
 from ..task.worktree import WorktreeManager
-from ..tools.ask_user import answer_text
 from ..tools.browser import BrowserSession, PlaywrightBackend
 from ..context.config import (PROFILE_NAMES, PROFILE_REGISTRY, Config, apply_config_overrides, apply_model_profile,
                               compaction_for, env_explicit_profile_fields, init_user_env, load_env,
@@ -364,17 +363,14 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
 def make_user_asker(console: Console, renderer: Renderer, router: InputRouter, lock: asyncio.Lock):
     """AskUser 工具在終端機的回答者：把一組題目交給輸入層問（選項、多選、自己打字），回傳每題一個回答。
     和權限確認共用同一把鎖，所以子 agent 的問題不會插進正在等回答的確認提示中間，畫面上標明是誰在問。
-    使用者略過（留空、Esc、Ctrl-D）的題目標成略過；問完把每題的回答印一行，對話紀錄裡留得下來。"""
+    使用者略過（留空、Esc、Ctrl-D）的題目標成略過。問完不另外印回答：選單收起後，對話紀錄裡留的是緊接著的
+    AskUser 結果那一行（每題「標題：回答」），終端機、網頁與重播都一樣。"""
 
     async def ask_user(q: ev.UserQuestion) -> list[ev.QuestionAnswer]:
         async with lock:
             renderer.end_stream()
             who = "giga" if q.agent == "lead" else q.agent
-            answers = await router.ask_questions(q.questions, who=who)
-            for a in answers:
-                mark = "⊘" if a.skipped else "✔"
-                console.print(Text(safe(console, f"  {mark} {a.header}：{answer_text(a)}"), style="dim"), soft_wrap=True)
-        return answers
+            return await router.ask_questions(q.questions, who=who)
     return ask_user
 
 

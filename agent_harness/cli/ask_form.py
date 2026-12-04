@@ -273,8 +273,9 @@ class QuestionForm:
                 out.append((DIM, f"{' ' * (5 + len(mark))}{option.description}\n"))
         on = self.cursor[i] == text_row
         typed = self.texts[i]
+        number = f"{text_row + 1}. " if q.options else ""        # 只有打字這一列的題目不編號
         out.append((HIGHLIGHT if on else "",
-                    f"{'❯ ' if on else '  '}{text_row + 1}. {box.format('✔' if typed.strip() else ' ')}"))
+                    f"{'❯ ' if on else '  '}{number}{box.format('✔' if typed.strip() else ' ')}"))
         if on:
             out += [("", typed + "█")] + ([] if typed else [(DIM, "自己輸入…")])
         else:

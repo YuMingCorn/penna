@@ -67,6 +67,13 @@ def test_one_single_choice_question_shows_numbered_options_with_dimmed_descripti
     assert "Enter 選擇" in lines[-1] and "Esc" in lines[-1]                       # 最後一行是按鍵提示
 
 
+def test_a_question_without_options_shows_one_unnumbered_typing_row():
+    lines = screen(form(NOTE)).splitlines()
+
+    assert lines[0] == "還有什麼要交代的？" and "❯ █自己輸入…" in lines
+    assert not any(line.lstrip("❯ ").startswith("1.") for line in lines)
+
+
 def test_the_description_line_is_dimmed_and_the_highlighted_row_is_marked():
     f = form(YEAR)
     styles = {t.strip(): s for s, t in f.render() if t.strip()}

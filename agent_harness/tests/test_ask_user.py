@@ -716,13 +716,14 @@ async def test_terminal_names_the_subagent_that_asks():
 
 
 @pytest.mark.asyncio
-async def test_terminal_prints_the_answers_after_the_last_question():
+async def test_terminal_does_not_echo_the_answers_again_because_the_result_line_carries_them():
+    """選單收起後留在對話紀錄的是 AskUser 結果那一行（renderer 畫的）；回答者自己不再另外印一份。"""
     router, out, _, ask = terminal()
 
-    await drive(router, ask(uq(YEAR, NOTE)), "2", "")
+    answers = await drive(router, ask(uq(YEAR, NOTE)), "2", "")
 
-    shown = out.getvalue()
-    assert "年度：2024 年" in shown and "備註：略過" in shown
+    assert brief(answers) == [("年度", ["2024 年"], None, False), ("備註", [], None, True)]
+    assert "✔" not in out.getvalue() and "⊘" not in out.getvalue()
 
 
 @pytest.mark.asyncio
