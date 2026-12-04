@@ -1,4 +1,0 @@
-[
-  {"tool_calls": [{"name": "Bash", "arguments": {"command": "echo hi > note.txt"}}]},
-  {"text": "Tried to write note.txt."}
-]

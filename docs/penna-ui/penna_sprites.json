@@ -1,0 +1,320 @@
+{
+  "name": "penna",
+  "etymology": "Latin penna — feather wing & quill pen",
+  "themes": {
+    "obsidian": {
+      "feather": "#3e4a5e",
+      "feather_dark": "#263042",
+      "feather_light": "#7686a0",
+      "spine": "#bac8de",
+      "silver_hi": "#ecf2f8",
+      "silver": "#94a3b8",
+      "silver_dark": "#4a586e",
+      "gold": "#facc15",
+      "brass": "#c48408",
+      "glint": "#ffffff",
+      "ink": "#38bdf8",
+      "error": "#ef4444"
+    },
+    "violet": {
+      "feather": "#6d28d9",
+      "feather_dark": "#4c1d95",
+      "feather_light": "#a78bfa",
+      "spine": "#ddd6fe",
+      "silver_hi": "#f1f5f9",
+      "silver": "#94a3b8",
+      "silver_dark": "#475569",
+      "gold": "#fde047",
+      "brass": "#d97706",
+      "glint": "#ffffff",
+      "ink": "#84f030",
+      "error": "#ef4444"
+    },
+    "aurora": {
+      "feather": "#3894e4",
+      "feather_dark": "#2558b0",
+      "feather_light": "#7dd3fc",
+      "spine": "#e0f2fe",
+      "silver_hi": "#f1f5f9",
+      "silver": "#94a3b8",
+      "silver_dark": "#475569",
+      "gold": "#fde047",
+      "brass": "#d97706",
+      "glint": "#ffffff",
+      "ink": "#34d399",
+      "error": "#f43f5e"
+    },
+    "ivory": {
+      "feather": "#cbd5e1",
+      "feather_dark": "#94a3b8",
+      "feather_light": "#f8fafc",
+      "spine": "#ffffff",
+      "silver_hi": "#94a3b8",
+      "silver": "#64748b",
+      "silver_dark": "#334155",
+      "gold": "#facc15",
+      "brass": "#ca8a04",
+      "glint": "#ffffff",
+      "ink": "#38bdf8",
+      "error": "#ef4444"
+    }
+  },
+  "glyphs": {
+    "idle": "✒",
+    "thinking": "◈",
+    "success": "✦",
+    "error": "✖"
+  },
+  "frames_8r": {
+    "idle": [
+      [
+        "...........HHFF.",
+        ".........HHFFQF.",
+        "........HFFQFEE.",
+        "........FFQFFEE.",
+        ".......HFFQFFEE.",
+        "......HFFQFFEE..",
+        "......FFQFFE....",
+        ".....HFWSFFE....",
+        ".....FSMSFE.....",
+        "....FSMDE.......",
+        "....SMD.........",
+        "...SMD..........",
+        "...MD...........",
+        "..WGA...........",
+        ".GGA............",
+        ".G.............."
+      ],
+      [
+        "...........HHFF.",
+        ".........HHFFQF.",
+        "........HFFQFEE.",
+        "........FFQFFEE.",
+        ".......HFFQFFEE.",
+        "......HFFQFFEE..",
+        "......FFQFFE....",
+        ".....HFSSFFE....",
+        ".....FWSWFE.....",
+        "....FSMDE.......",
+        "....SMD.........",
+        "...SMD..........",
+        "...MD...........",
+        "..GGA...........",
+        ".WGA............",
+        ".W.............."
+      ]
+    ],
+    "thinking": [
+      [
+        "...........HHFF.",
+        ".........HHFFQF.",
+        "........HFFQFEE.",
+        "........FFQFFEE.",
+        ".......HFFQFFEE.",
+        "......HFFWFFEE..",
+        "......FFWFFE....",
+        ".....HFWSFFE....",
+        ".....FSMSFE.....",
+        "....FSMDE.......",
+        "....SMD.........",
+        "...SMD..........",
+        "...MD...........",
+        "..WGA...........",
+        ".GGA............",
+        ".W.C............"
+      ],
+      [
+        "...........HHFF.",
+        ".........HHFFQF.",
+        "........HFFWFEE.",
+        "........FFWFFEE.",
+        ".......HFFWFFEE.",
+        "......HFFQFFEE..",
+        "......FFQFFE....",
+        ".....HFWSFFE....",
+        ".....FSMSFE.....",
+        "....FSMDE.......",
+        "....SMD.........",
+        "...SMD..........",
+        "...MD...........",
+        "..WGA...........",
+        ".GGA............",
+        ".G.C.C.........."
+      ],
+      [
+        "...........WWQH.",
+        ".........HHWWQF.",
+        "........HFFQFEE.",
+        "........FFQFFEE.",
+        ".......HFFQFFEE.",
+        "......HFFQFFEE..",
+        "......FFQFFE....",
+        ".....HFWSFFE....",
+        ".....FSMSFE.....",
+        "....FSMDE.......",
+        "....SMD.........",
+        "...SMD..........",
+        "...MD...........",
+        "..WGA...........",
+        ".GGA............",
+        ".W..C.C.W......."
+      ]
+    ],
+    "success": [
+      [
+        "...........HHFF.",
+        ".........HHFFQF.",
+        "........HFFQFEE.",
+        "........FFQFFEE.",
+        ".......HFFQFFEE.",
+        "......HFFQFFEE..",
+        "......FFQFFE....",
+        ".....HFWSFFE....",
+        ".....FSMSFE.....",
+        "....FSMDE.......",
+        "....SMD.........",
+        "...SMD..........",
+        "...MD...........",
+        "..WGA..G........",
+        ".GGA..GWG.......",
+        ".W.....G........"
+      ],
+      [
+        "...........WWFF.",
+        ".........HHWWQF.",
+        "........HFFQFEE.",
+        "........FFQFFEE.",
+        ".......HFFQFFEE.",
+        "......HFFQFFEE..",
+        "......FFQFFE....",
+        ".....HFWSFFE....",
+        ".....FSMSFE.....",
+        "....FSMDE.......",
+        "....SMD.........",
+        "...SMD..........",
+        "...MD...........",
+        "..WGA..W........",
+        ".GGA..WGW.......",
+        ".G.....W........"
+      ]
+    ],
+    "error": [
+      [
+        "...........HHFF.",
+        ".........HHFFQF.",
+        "........HFFQFEE.",
+        "........FFQFFEE.",
+        ".......HFFQFFEE.",
+        "......HFFQFFEE..",
+        "......FFQFFE....",
+        ".....HFWSFFE....",
+        ".....FSMSFE.....",
+        "....FSMDE.......",
+        "....SMD.........",
+        "...SMD..........",
+        "...RD...........",
+        "..WRA...........",
+        ".RRA............",
+        ".R.............."
+      ],
+      [
+        "...........HHFF.",
+        ".........HHFFQF.",
+        "........HFFQFEE.",
+        "........FFQFFEE.",
+        ".......HFFQFFEE.",
+        "......HFFQFFEE..",
+        "......FFQFFE....",
+        ".....HFWSFFE....",
+        ".....FSMSFE.....",
+        "....FSMDE.......",
+        "....SMD.........",
+        "...SMD..........",
+        "...WD...........",
+        "..RRA...........",
+        ".WRA............",
+        ".W.............."
+      ]
+    ]
+  },
+  "frames_6r": {
+    "idle": [
+      [
+        "........HHF.",
+        "......HHFQF.",
+        "......FQFFE.",
+        ".....HFQFE..",
+        "....HFQFE...",
+        "....FWSFE...",
+        "...FSME.....",
+        "...SMD......",
+        "..SMD.......",
+        "..WGA.......",
+        ".GGA........",
+        ".G.........."
+      ]
+    ],
+    "thinking": [
+      [
+        "........HHF.",
+        "......HHFQF.",
+        "......FQFFE.",
+        ".....HFWFE..",
+        "....HFWFE...",
+        "....FWSFE...",
+        "...FSME.....",
+        "...SMD......",
+        "..SMD.......",
+        "..WGA.......",
+        ".GGA........",
+        ".W.C........"
+      ],
+      [
+        "........WWQ.",
+        "......HHWQF.",
+        "......FQFFE.",
+        ".....HFQFE..",
+        "....HFQFE...",
+        "....FWSFE...",
+        "...FSME.....",
+        "...SMD......",
+        "..SMD.......",
+        "..WGA.......",
+        ".GGA........",
+        ".G.C.W......"
+      ]
+    ],
+    "success": [
+      [
+        "........HHF.",
+        "......HHFQF.",
+        "......FQFFE.",
+        ".....HFQFE..",
+        "....HFQFE...",
+        "....FWSFE...",
+        "...FSME.....",
+        "...SMD......",
+        "..SMD.......",
+        "..WGA.G.....",
+        ".GGA.GWG....",
+        ".W....G....."
+      ]
+    ],
+    "error": [
+      [
+        "........HHF.",
+        "......HHFQF.",
+        "......FQFFE.",
+        ".....HFQFE..",
+        "....HFQFE...",
+        "....FWSFE...",
+        "...FSME.....",
+        "...SMD......",
+        "..RMD.......",
+        "..WRA.......",
+        ".RRA........",
+        ".R.........."
+      ]
+    ]
+  }
+}

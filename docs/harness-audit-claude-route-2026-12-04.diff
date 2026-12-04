@@ -1,0 +1,235 @@
+diff -u -r a/src/penna/context/prompt.py b/src/penna/context/prompt.py
+--- a/src/penna/context/prompt.py	2026-12-04 21:17:52.155054000 +0800
++++ b/src/penna/context/prompt.py	2026-12-04 21:25:18.420379600 +0800
+@@ -17,7 +17,7 @@
+ - Reply in the same language the user writes in.
+ - Prefer Read/Glob/Grep over cat/find/grep in Bash. Read a file before editing it.
+ - Use Edit for small changes and Write only for new files or full rewrites.
+-- For long-running commands (dev servers, long test suites) use Bash with run_in_background=true; you will be notified when they finish.
++- For long-running commands (dev servers, long test suites) use Bash with run_in_background=true. Its completion notice arrives at the start of your next turn; if you need the result before you finish, wait for it with BashOutput(wait_seconds=...) instead of ending your turn.
+ - If a tool call is denied, do not retry the same call; adjust your approach or ask the user.
+ - Tool call arguments must be valid JSON.
+ - Be concise. When the task is done, say briefly what you did and what you verified."""
+diff -u -r a/src/penna/model/client.py b/src/penna/model/client.py
+--- a/src/penna/model/client.py	2026-12-04 21:17:51.932897800 +0800
++++ b/src/penna/model/client.py	2026-12-04 21:25:18.405379000 +0800
+@@ -81,6 +81,15 @@
+ _RATE_LIMIT_BACKOFF = (4.0, 8.0, 16.0, 30.0)
+ _TRANSIENT_STATUS = frozenset({408, 409, 500, 502, 503, 504})
+ _TRANSIENT_RETRIES = 2
++# Claude 模型（經 Anthropic 的 OpenAI 相容層）：Claude Haiku 5.5 的遷移指南要求 temperature、top_p、top_k 都不送；
++# 相容層對 Claude 4.7 以後的模型，temperature 低於 1、或 temperature 與 top_p 同時送，都回 400。
++_CLAUDE_MODEL = re.compile(r"^claude-", re.IGNORECASE)
++_CLAUDE_REJECTED_SAMPLING = ("temperature", "top_p", "top_k")
++
++
++def is_claude_model(name: str) -> bool:
++    """模型名稱（取 "anthropic/claude-…" 這類名稱的最後一段）是不是 Claude。"""
++    return bool(_CLAUDE_MODEL.match((name or "").strip().rsplit("/", 1)[-1]))
+ 
+ 
+ def _error_message(resp: httpx.Response) -> str:
+@@ -449,6 +458,9 @@
+         async with self.semaphore:
+             effective = sampling.over(self.sampling) if sampling is not None else self.sampling
+             body = dict(model=self.name, messages=messages, stream=True, **effective.request_body())
++            if is_claude_model(self.name):
++                for key in _CLAUDE_REJECTED_SAMPLING:   # 包括 extra_body 帶進來的同名鍵
++                    body.pop(key, None)
+             if tools:
+                 body["tools"] = tools
+             if self._stream_usage:
+@@ -471,6 +483,7 @@
+         alert: RepetitionAlert | None = None
+         usage: dict | None = None   # 最後一個 usage 物件；cache_n（llama.cpp）可能在別的 chunk，所以串流結束才送出
+         cache_n: int | None = None
++        finish: str | None = None   # 這次串流自己的結束原因（last_finish_reason 是模型物件共用的）
+         async for chunk in _sse_chunks(resp):
+             pending: list[Event] = []
+             if u := chunk.get("usage"):
+@@ -481,7 +494,7 @@
+             choice = (chunk.get("choices") or [None])[0]
+             delta = choice.get("delta") if choice else None
+             if choice and choice.get("finish_reason"):
+-                self.last_finish_reason = choice["finish_reason"]
++                self.last_finish_reason = finish = choice["finish_reason"]
+             if delta:
+                 reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                 if reasoning:
+@@ -537,6 +550,8 @@
+                 cid = f"call_{uuid.uuid4().hex[:12]}"
+                 yield ToolCallStart(index=idx, id=cid, name=cname)
+                 yield ToolCallArgsDelta(index=idx, text=json.dumps(cargs, ensure_ascii=False))
++        if finish and is_claude_model(self.name):
++            yield StreamDone(finish_reason=finish)   # 迴圈依這個判斷截斷與拒答；本機路徑維持原樣
+ 
+ 
+ def _usage_event(u: dict, cache_n: int | None) -> Usage:
+diff -u -r a/src/penna/runtime/loop.py b/src/penna/runtime/loop.py
+--- a/src/penna/runtime/loop.py	2026-12-04 21:17:52.008699800 +0800
++++ b/src/penna/runtime/loop.py	2026-12-04 21:25:18.416379800 +0800
+@@ -51,7 +51,7 @@
+ from ..runtime.executor import (DEFAULT_QUEUE_MAXSIZE, EventQueue, Forwarded, PermissionResult,
+                                 StreamingToolExecutor, ToolCallState, _shown_path, hook_payload, hook_ran_events)
+ from ..runtime.hooks import PROMPT_HOOK_SYSTEM, HookManager, HookResults
+-from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error
++from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error, is_claude_model
+ from ..permission.engine import PermissionEngine
+ from ..context.prompt import mode_blocks, system_blocks
+ from ..context.session import Session
+@@ -615,8 +615,13 @@
+         steers = _drain_steer(ctx)
+         for s in steers:
+             events.append(ev.SteeringInjected(text=s, turn=turn))
+-    content = "\n\n".join(x for x in (_notice_text(notices), _background_task_text(finished), _mail_text(mails),
+-                                      _steer_text(steers), prompt, memory_context) if x)
++    harness = "\n\n".join(x for x in (_notice_text(notices), _background_task_text(finished), _mail_text(mails)) if x)
++    steer = _steer_text(steers)
++    if turn > 0 and harness and steer and is_claude_model(str(getattr(ctx.model, "name", "") or "")):
++        # Claude Haiku 5.5：使用者途中打的字不和 harness 的通知放在同一個區塊，否則可能被當成不可信的文字忽略
++        session.append({"role": "user", "content": harness})
++        harness = ""
++    content = "\n\n".join(x for x in (harness, steer, prompt, memory_context) if x)
+     if hook_context:
+         content += f"\n\n<user-prompt-submit-hook>\n{hook_context}\n</user-prompt-submit-hook>"
+     if turn == 0 or content:
+@@ -653,6 +658,8 @@
+     tokens = _Tokens()
+     overflow_retried = False
+     failures: dict[tuple[str, str], int] = {}
++    repeat_notes: list[str] = []      # Claude 路徑：重複失敗的提醒不放進工具結果，工具結果之後另起一則訊息
++    claude_route = is_claude_model(str(getattr(ctx.model, "name", "") or ""))
+     stop_continuations = 0
+     request_started = time.perf_counter()
+     executor: StreamingToolExecutor | None = None
+@@ -670,8 +677,12 @@
+             key = (c.name, c.raw_args)
+             failures[key] = failures.get(key, 0) + 1
+             if failures[key] >= ctx.compaction.repeat_failure_limit:
+-                content += (f"\n\n[penna] This exact call has failed {failures[key]} times. "
+-                            "Do not repeat it; try a different approach or ask the user.")
++                note = (f"[penna] This exact call has failed {failures[key]} times. "
++                        "Do not repeat it; try a different approach or ask the user.")
++                if claude_route:
++                    repeat_notes.append(f"[penna note about {c.name} call {c.id}] {note[8:]}")
++                else:
++                    content += f"\n\n{note}"
+         return {"role": "tool", "tool_call_id": c.id, "content": content}
+ 
+     session.repair()
+@@ -748,6 +759,7 @@
+             sent_count = len(session.messages)
+             got_output = False
+             abort: ev.StreamDone | None = None
++            finish: str | None = None
+             executor = StreamingToolExecutor(ctx.tools, ctx, ctx.hooks, ctx.permissions.check_async,
+                                              EventQueue(ctx.event_queue_maxsize), session=session,
+                                              can_use_tool=can_use_tool, turn=turns, cp_taken=cp_taken,
+@@ -781,6 +793,8 @@
+                     elif isinstance(e, ev.StreamDone):
+                         if e.finish_reason == REPETITION_ABORT:
+                             abort = e
++                        else:
++                            finish = e.finish_reason
+                     elif isinstance(e, ev.Usage):
+                         usage_total["prompt_tokens"] += e.prompt_tokens
+                         usage_total["completion_tokens"] += e.completion_tokens
+@@ -838,8 +852,28 @@
+                 break
+ 
+             final_text = "".join(text)
+-            msg = {"role": "assistant", "content": final_text or None}
+             ordered = [calls[i] for i in sorted(calls)]
++            bad = ""   # finish 來自這一輪自己的串流（StreamDone；目前只有 Claude 路徑會送），不讀共用的模型物件
++            if finish == "length":
++                bad = "max_tokens"      # 在輸出上限被截斷：工具呼叫的參數可能不完整，不執行
++            elif finish not in (None, "stop", "tool_calls", "function_call"):
++                bad = f"finish_{finish}"  # 例如拒答；相容層用哪個值表示拒答未經查證
++            elif claude_route and not ordered and not final_text.strip():
++                bad = "empty_reply"     # 沒有文字也沒有工具呼叫：空的這一輪不寫進對話
++            if bad:
++                await executor.cancel()
++                ordered = []          # 取消時的補結果不能看到這一輪沒寫進對話的呼叫
++                if final_text.strip():
++                    session.append({"role": "assistant", "content": final_text})
++                tu = turn_usage()
++                turn_dur = time.perf_counter() - turn_started
++                ctx.usage.turn(name, tu, turns=turns, tool_calls=0, duration_s=turn_dur, stop_reason=bad)
++                yield out(ev.TurnEnd(turn=turns - 1, stop_reason=bad, prompt_tokens=tu["prompt_tokens"],
++                                     completion_tokens=tu["completion_tokens"], tool_calls=0, duration_s=turn_dur))
++                stop, details = "error", {"message": f"{bad}: the model did not end this turn normally"}
++                yield out(ev.Notice(text=f"模型這一輪沒有正常結束（{bad}），停止。"))
++                break
++            msg = {"role": "assistant", "content": final_text or None}
+             if ordered:
+                 msg["tool_calls"] = [
+                     {
+@@ -913,6 +947,9 @@
+             hook_stop += executor.hook_stop
+             for c in ordered:
+                 session.append(tool_message(c))
++            if repeat_notes:
++                session.append({"role": "user", "content": "\n".join(repeat_notes)})
++                repeat_notes.clear()
+             ordered = []      # 這一輪的結果都寫進對話了：之後的取消不能再看到它們
+             if hook_stop:
+                 stop, details = "hook_stop", {"reason": hook_stop[0]}
+diff -u -r a/src/penna/tools/bash.py b/src/penna/tools/bash.py
+--- a/src/penna/tools/bash.py	2026-12-04 21:17:52.080677100 +0800
++++ b/src/penna/tools/bash.py	2026-12-04 21:25:18.419800400 +0800
+@@ -72,6 +72,16 @@
+         self.notices = [n for n in self.notices if n.agent != agent]
+         return mine
+ 
++    async def wait(self, job_id: str, seconds: float) -> None:
++        """等工作結束，最多 seconds 秒；逾時不砍工作。"""
++        job = self.jobs.get(job_id)
++        if job is None or job.done or job.task is None:
++            return
++        try:
++            await asyncio.wait_for(asyncio.shield(job.task), timeout=seconds)
++        except asyncio.TimeoutError:
++            pass
++
+     def read(self, job_id: str) -> str:
+         job = self.jobs.get(job_id)
+         if not job:
+@@ -107,8 +117,10 @@
+     command = args["command"]
+     if args.get("run_in_background"):
+         job = await ctx.jobs.start(command, ctx.workdir, ctx.agent_name)
+-        return ToolOutput(f"Started background job {job.id}. You will be notified when it finishes; "
+-                          f"use BashOutput(job_id=\"{job.id}\") to check output earlier.")
++        return ToolOutput(f"Started background job {job.id}. Its completion notice reaches you at the start of "
++                          "your next turn; if you end your turn first, you see it only after the user's next "
++                          "message. If you need its result to finish, call "
++                          f"BashOutput(job_id=\"{job.id}\", wait_seconds=N) instead of ending your turn.")
+     timeout = max(1, min(int(args.get("timeout") or 120), 600))
+     proc, tree = await spawn(command, ctx.workdir)
+     res = await collect(proc, tree, timeout)   # 邊跑邊收：逾時被砍掉時，已經印出的內容還在
+@@ -125,6 +137,9 @@
+ 
+ 
+ async def _bash_output(args: dict, ctx: ToolContext) -> str:
++    wait = max(0, min(int(args.get("wait_seconds") or 0), 600))
++    if wait:
++        await ctx.jobs.wait(args["job_id"], wait)
+     return ctx.jobs.read(args["job_id"])
+ 
+ 
+@@ -142,8 +157,13 @@
+                   "timeout": {"type": "integer", "description": "Seconds before the command is killed (default 120, max 600)."},
+                   "run_in_background": {"type": "boolean"}}, ["command"]),
+              _bash, kind="bash"),
+-        Tool("BashOutput", "Read new output from a background job started with Bash run_in_background.",
+-             obj({"job_id": {"type": "string"}}, ["job_id"]),
++        Tool("BashOutput", "Read new output from a background job started with Bash run_in_background. "
++             "Set wait_seconds to wait for the job to finish first.",
++             obj({"job_id": {"type": "string"},
++                  "wait_seconds": {"type": "integer",
++                                   "description": "Wait up to this many seconds (max 600) for the job to "
++                                                  "finish before reading. The job keeps running if it is "
++                                                  "not done by then."}}, ["job_id"]),
+              _bash_output, read_only=True, auto_allow=True, needs="Bash"),
+         Tool("KillShell", "Kill a running background job.",
+              obj({"job_id": {"type": "string"}}, ["job_id"]),

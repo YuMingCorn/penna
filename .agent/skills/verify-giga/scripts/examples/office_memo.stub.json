@@ -1,6 +1,0 @@
-[
-  {"tool_calls": [{"name": "WriteDocument", "arguments": {"file_path": "memo.docx", "title": "Team memo",
-    "blocks": [{"type": "heading", "text": "Budget"}, {"type": "paragraph", "text": "The total is 1,234."},
-               {"type": "table", "rows": [["Item", "Amount"], ["Paper", 1234]]}]}}]},
-  {"text": "Wrote memo.docx."}
-]

@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<title>penna 的 async 與 yield</title>
+<style>
+  body { font-family: "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif; color:#1f2328; max-width: 1000px; margin: 32px auto; padding: 0 24px; line-height: 1.7; font-size: 15px; }
+  h1 { font-size: 25px; } h2 { font-size: 20px; border-bottom: 1px solid #d1d9e0; padding-bottom: 6px; margin-top: 40px; }
+  code { font-family: Consolas, monospace; font-size: 13px; background: #f6f8fa; padding: 1px 4px; border-radius: 4px; }
+  .diagram { border: 1px solid #d1d9e0; border-radius: 8px; padding: 12px; margin: 10px 0 6px; overflow-x: auto; }
+  .cap { color: #59636e; font-size: 13.5px; margin: 0 0 22px; }
+  pre.out { background: #0d1117; color: #e6edf3; padding: 12px 14px; border-radius: 6px; font-size: 13px; overflow-x: auto; }
+  .run { background: #f6f8fa; border-left: 4px solid #0969da; padding: 10px 14px; margin: 14px 0; }
+</style>
+</head>
+<body>
+<h1>penna 的 async 與 yield</h1>
+<p><code>runtime/loop.py:query</code>（647-944）是 <code>async def</code> 裡有 <code>yield</code> 的函式，也就是 <b>async generator</b>。呼叫它只會拿到一條還沒開始的事件流。呼叫端每拉一次，它就往前跑到下一個 <code>yield</code>，交出一個事件，然後停住。<code>await</code> 是「我在等，event loop 先去跑別人」；<code>yield</code> 是「這個結果先給你，我停在這裡」。路徑相對於 <code>src/penna/</code>。</p>
+
+<h2>1. 最小的一層：run_once 拉，query 交</h2>
+<p><code>cli/app.py:run_once</code>（400-411）用 <code>async for</code> 拉事件。每拉一次，<code>query()</code> 就跑到下一個 <code>yield</code>。拿到事件後畫面立刻顯示，不用等整個請求做完。</p>
+<div class="diagram" id="d1"></div>
+<p class="cap"><code>async for e in gen</code> 每一圈就是一次「拉」，Python 內部呼叫 <code>gen.__anext__()</code>。</p>
+
+<h2>2. 加上模型串流：query 自己也在拉</h2>
+<p><code>query()</code> 不自己產生文字。它對模型串流（<code>model/client.py:OpenAIModel.stream</code> 443-464，內部是 <code>_read</code> 466-539）做 <code>async for</code>，收到一段就轉手 <code>yield</code> 出去（<code>loop.py</code> 766-792）。模型串流在等網路時 <code>await</code>，event loop 就去跑別的工作。</p>
+<div class="diagram" id="d2"></div>
+<p class="cap">真實程式碼在模型和 <code>query()</code> 之間還多包一層 <code>runtime/trace.py:trace_stream</code>（374-425），它原樣轉送每個事件（405 行），結束時寫一筆紀錄。有設定備援時還有 <code>model/pool.py:stream_with_fallback</code>（414-444）。每一層都是 async generator。</p>
+
+<h2>3. 加上工具：執行器也是一條事件流</h2>
+<p>模型講完、回了工具呼叫後，<code>query()</code> 改拉 <code>runtime/executor.py:StreamingToolExecutor.finish</code>（327-333）。工具在跑的時候，<code>query()</code> 停在 <code>await</code>，背景子代理和輸入列照樣能動。工具的進度和結果一樣一個一個 <code>yield</code> 上來（<code>loop.py</code> 904-910）。</p>
+<div class="diagram" id="d3"></div>
+<p class="cap">Bash 工具會開子行程，等它結束時也是 <code>await</code>。本身是同步程式碼的工具，由 <code>tools/base.py:_async</code>（192-197）用 <code>asyncio.to_thread</code> 放到執行緒去跑，對 <code>query()</code> 來說一樣只是一個 <code>await</code>。所以 agent 迴圈本身只跑在一條執行緒上。另外有一條讀鍵盤的執行緒（<code>cli/input_layer.py</code> 266）。</p>
+
+<h2>4. 加上 Ctrl-C：取消落在當下停住的 await</h2>
+<p><code>cli/app.py</code> 692-695 把 <code>run_once</code> 包成一個 asyncio task。按 Ctrl-C 時，<code>RequestInterrupter.interrupt</code>（220-227）對這個 task 呼叫 <code>cancel()</code>。Python 會在 task 目前停住的那個 <code>await</code> 丟出 <code>CancelledError</code>，再一層一層往外傳。<code>query()</code> 在 <code>loop.py</code> 921-940 接住，把已完成的工具結果寫回對話，再把錯誤往外丟。模型串流那一層在 <code>finally</code> 關掉 HTTP 連線（<code>client.py</code> 459-464），讓伺服器停止生成。</p>
+<div class="diagram" id="d4"></div>
+<p class="cap"><code>loop.py</code> 933 的註解「產生器已被取消，Done 送不出去」就是這個原因。被取消的 generator 不能再 <code>yield</code>，所以最後的 <code>Done</code> 只能直接寫進存檔。只有這次請求被取消，CLI 本身繼續等下一個輸入。</p>
+
+<h2>5. 實際跑一次</h2>
+<div class="run">
+<p><code>docs/penna-async-yield-demo.py</code> 用 4 個小函式模仿上面的結構：<code>model_stream</code> 對應 <code>_read</code>，<code>query</code> 對應 <code>query</code>，<code>run_once</code> 對應 <code>run_once</code>，<code>background</code> 代表背景子代理。執行 <code>python docs/penna-async-yield-demo.py</code>。以下是 2026-12-04 的原始輸出。</p>
+<pre class="out">
+=== 情境 1：呼叫 query() 不會執行它，要拉才會跑 ===
+ 0.00s  main       已經呼叫 query()，拿到 generator，但還沒拉
+ 0.52s  main       現在拉第一個事件
+ 0.52s  query      開始執行（第一次被拉才會跑到這行）
+ 0.83s  model      yield &#x27;我&#x27;
+ 0.83s  main       拿到 (&#x27;TextDelta&#x27;, &#x27;我&#x27;)；query() 現在停在 yield
+
+=== 情境：正常跑完（背景工作同時在跑）===
+ 0.00s  query      開始執行（第一次被拉才會跑到這行）
+ 0.31s  model      yield &#x27;我&#x27;
+ 0.31s  run_once   畫面顯示 (&#x27;TextDelta&#x27;, &#x27;我&#x27;)
+ 0.51s  background 背景工作還在跑 #1
+ 0.62s  model      yield &#x27;來&#x27;
+ 0.62s  run_once   畫面顯示 (&#x27;TextDelta&#x27;, &#x27;來&#x27;)
+ 0.94s  model      yield &#x27;讀&#x27;
+ 0.94s  run_once   畫面顯示 (&#x27;TextDelta&#x27;, &#x27;讀&#x27;)
+ 1.02s  background 背景工作還在跑 #2
+ 1.25s  model      yield &#x27;檔&#x27;
+ 1.25s  run_once   畫面顯示 (&#x27;TextDelta&#x27;, &#x27;檔&#x27;)
+ 1.25s  query      模型講完，跑工具（2 秒）
+ 1.52s  background 背景工作還在跑 #3
+ 2.02s  background 背景工作還在跑 #4
+ 2.53s  background 背景工作還在跑 #5
+ 3.04s  background 背景工作還在跑 #6
+ 3.26s  run_once   畫面顯示 (&#x27;ToolResult&#x27;, &#x27;ok&#x27;)
+ 3.26s  run_once   畫面顯示 (&#x27;Done&#x27;, &#x27;&#x27;)
+
+=== 情境：2.0 秒時按 Ctrl-C（背景工作同時在跑）===
+ 0.00s  query      開始執行（第一次被拉才會跑到這行）
+ 0.31s  model      yield &#x27;我&#x27;
+ 0.31s  run_once   畫面顯示 (&#x27;TextDelta&#x27;, &#x27;我&#x27;)
+ 0.51s  background 背景工作還在跑 #1
+ 0.62s  model      yield &#x27;來&#x27;
+ 0.62s  run_once   畫面顯示 (&#x27;TextDelta&#x27;, &#x27;來&#x27;)
+ 0.94s  model      yield &#x27;讀&#x27;
+ 0.94s  run_once   畫面顯示 (&#x27;TextDelta&#x27;, &#x27;讀&#x27;)
+ 1.03s  background 背景工作還在跑 #2
+ 1.25s  model      yield &#x27;檔&#x27;
+ 1.25s  run_once   畫面顯示 (&#x27;TextDelta&#x27;, &#x27;檔&#x27;)
+ 1.25s  query      模型講完，跑工具（2 秒）
+ 1.55s  background 背景工作還在跑 #3
+ 2.01s  main       Ctrl-C → task.cancel()
+ 2.01s  query      在 await 點收到 CancelledError：寫回已完成的結果，再往外丟
+ 2.01s  main       請求已取消；CLI 繼續等下一個輸入
+</pre>
+<p>三件事可以對照：</p>
+<ol>
+<li><b>情境 1。</b>呼叫 <code>query()</code> 後 0.5 秒內什麼都沒印。第一次拉的時候，才印出「開始執行」。</li>
+<li><b>正常跑完。</b>每一段字一 <code>yield</code>，畫面就在同一個時間點顯示。工具 <code>await</code> 的 2 秒裡，背景工作印了 4 次。</li>
+<li><b>2.0 秒取消。</b>當時 <code>query()</code> 正停在工具的 <code>await</code>。<code>CancelledError</code> 在 2.02 秒出現在那裡，工具剩下的時間沒有跑完。</li>
+</ol>
+</div>
+
+<script type="module">
+import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";
+mermaid.initialize({ startOnLoad: false, theme: "neutral" });
+const D = {
+d1: `sequenceDiagram
+  participant R as run_once（畫面）
+  participant Q as query()
+  R->>Q: 拉（async for）
+  Note over Q: 跑到 yield 為止
+  Q-->>R: yield TextDelta
+  R->>Q: 拉下一個
+  Q-->>R: yield TextDelta
+  R->>Q: 拉下一個
+  Q-->>R: yield Done`,
+d2: `sequenceDiagram
+  participant R as run_once（畫面）
+  participant Q as query()
+  participant M as 模型串流 _read
+  R->>Q: 拉
+  Q->>M: 拉
+  Note over M: await 網路回應<br/>event loop 先跑別人
+  M-->>Q: yield 一段字
+  Q-->>R: yield TextDelta
+  R->>Q: 拉
+  Q->>M: 拉
+  M-->>Q: yield tool_call
+  Q-->>R: yield ToolCallStart`,
+d3: `sequenceDiagram
+  participant R as run_once（畫面）
+  participant Q as query()
+  participant M as 模型串流 _read
+  participant E as executor.finish
+  R->>Q: 拉
+  Q->>M: 拉
+  M-->>Q: yield 一段字
+  Q-->>R: yield TextDelta
+  Note over Q: 模型講完，有工具呼叫
+  R->>Q: 拉
+  Q->>E: 拉
+  Note over E: await 工具執行<br/>背景工作照樣跑
+  E-->>Q: yield ToolResult
+  Q-->>R: yield ToolResult
+  Note over Q: 下一輪再拉模型`,
+d4: `sequenceDiagram
+  participant U as Ctrl-C
+  participant R as run_once task
+  participant Q as query()
+  participant E as executor.finish
+  R->>Q: 拉
+  Q->>E: 拉
+  Note over E: 停在 await 工具
+  U->>R: task.cancel()
+  Note over E: 這個 await 丟出 CancelledError
+  E--xQ: CancelledError 往外傳
+  Note over Q: loop.py 921-940<br/>寫回已完成結果，再丟出
+  Q--xR: CancelledError
+  Note over R: 請求結束，CLI 等下一個輸入`
+};
+for (const [id, src] of Object.entries(D)) {
+  const { svg } = await mermaid.render("svg_" + id, src);
+  document.getElementById(id).innerHTML = svg;
+}
+document.body.dataset.rendered = "1";
+</script>
+</body>
+</html>

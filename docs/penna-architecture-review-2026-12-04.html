@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<title>penna 架構自我審查與核心導讀（2026-12-04）</title>
+<style>
+  :root { --fg:#1f2328; --muted:#59636e; --line:#d1d9e0; --bg:#ffffff; --soft:#f6f8fa; --ok:#1a7f37; --warn:#9a6700; --bad:#cf222e; }
+  body { font-family: "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif; color:var(--fg); background:var(--bg);
+         max-width: 1180px; margin: 32px auto; padding: 0 24px; line-height: 1.65; font-size: 15px; }
+  h1 { font-size: 26px; margin-bottom: 4px; }
+  h2 { font-size: 21px; border-bottom: 1px solid var(--line); padding-bottom: 6px; margin-top: 44px; }
+  h3 { font-size: 17px; margin-top: 28px; }
+  .sub { color: var(--muted); margin-top: 0; }
+  code { font-family: Consolas, "Cascadia Mono", monospace; font-size: 13px; background: var(--soft); padding: 1px 4px; border-radius: 4px; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0 20px; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 7px 9px; vertical-align: top; text-align: left; }
+  th { background: var(--soft); }
+  .diagram { border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin: 10px 0 6px; background: #fff; overflow-x: auto; }
+  .cap { color: var(--muted); font-size: 13.5px; margin: 0 0 22px; }
+  .ok { color: var(--ok); font-weight: 600; } .warn { color: var(--warn); font-weight: 600; } .bad { color: var(--bad); font-weight: 600; }
+  .note { background: #fff8c5; border: 1px solid #d4a72c55; border-radius: 6px; padding: 10px 14px; margin: 14px 0; }
+  .run { background: var(--soft); border-left: 4px solid #0969da; padding: 10px 14px; margin: 14px 0; }
+  pre.out { background: #0d1117; color: #e6edf3; padding: 12px 14px; border-radius: 6px; font-size: 13px; overflow-x: auto; }
+  ol li, ul li { margin: 3px 0; }
+</style>
+</head>
+<body>
+
+<h1>penna 架構自我審查與核心導讀</h1>
+<p class="sub">2026-12-04．分支 <code>feat/penna-rename</code>（commit 81d2456 加上工作樹）．所有路徑相對於 <code>src/penna/</code>，另有標示者除外．函式與類別的行號範圍由 Python <code>ast</code> 從目前原始碼產生；函式內的子範圍（例如 <code>loop.py</code> 795-806）是直接讀原始碼記下的</p>
+
+<div class="note">
+<b>一句話結論。</b>penna 是一個 <b>Agent Loop（B 型）</b>：一個 <code>while True</code> 迴圈，每一輪把整段對話送給模型，由模型決定下一步呼叫哪些工具。程式碼只負責四件事：權限把關、並行安全的工具執行、對話壓縮、把每一步寫進磁碟。它有 C 型框架的幾個零件（對話存檔、人工審核、git 快照、任務依賴圖、多角色團隊），但沒有「步驟級的持久化執行」，所以異常中斷後只能接續對話，不能從斷點續跑。
+</div>
+
+<!-- ============================================================ -->
+<h2>一、執行骨架與最小閱讀路徑</h2>
+
+<h3>1. 一次完整任務的控制流與資料流（四張圖，每張多加一個元件）</h3>
+
+<p><b>第 1 張：最小骨架。</b>入口把使用者輸入交給 <code>query()</code>。<code>query()</code> 呼叫模型，模型只回文字時就結束。</p>
+<div class="diagram" id="d1"></div>
+<p class="cap">入口 <code>cli/app.py:amain</code>（496-786）→ <code>run_once</code>（400-411）→ <code>runtime/loop.py:query</code>（647-944）。<code>query()</code> 是 async generator，對外只輸出事件，最後一個事件是 <code>Done</code>。</p>
+
+<p><b>第 2 張：加上工具迴圈。</b>模型回了 tool_calls 時，執行器先做權限判定，再執行工具，把結果當成 <code>role=tool</code> 訊息寫回對話，然後回到迴圈頂端呼叫下一輪模型。</p>
+<div class="diagram" id="d2"></div>
+<p class="cap">工具執行器 <code>runtime/executor.py:StreamingToolExecutor._finish</code>（335-426）；權限 <code>permission/engine.py:PermissionEngine.check_async</code>（553-560）；需要詢問時 <code>_resolve</code>（439-489）await <code>can_use_tool</code>（<code>cli/app.py:make_permission_prompt</code> 337-373）。結果寫回對話在 <code>loop.py</code> 914-915。</p>
+
+<p><b>第 3 張：加上狀態落地。</b>每一則訊息和每一個非串流事件都立即追加寫入兩個地方：對話存檔（給接續用）和 trace（給除錯用）。每一輪開頭先檢查要不要壓縮對話。第一次改檔前拍一個 git tree 快照。</p>
+<div class="diagram" id="d3"></div>
+<p class="cap">對話存檔 <code>context/session.py:Session._write</code>（66-71）用追加模式寫 JSONL；trace <code>runtime/trace.py:Trace</code>（172-348）；壓縮 <code>loop.py:_compact</code>（486-581）；快照 <code>executor.py:_checkpoint</code>（491-501）→ <code>permission/checkpoint.py:CheckpointManager.snapshot</code>（81-117）。</p>
+
+<p><b>第 4 張：加上子代理與模型池。</b>子代理就是 <code>Agent</code> 工具。它建立一個子 <code>AgentContext</code>，然後重新進入同一個 <code>query()</code>。所有模型呼叫都要先拿到「同一個伺服器共用的」semaphore。使用主節點模型物件的代理，在還沒輸出任何事件前遇到連線錯誤，可以換到備援節點。</p>
+<div class="diagram" id="d4"></div>
+<p class="cap">子代理 <code>task/subagent.py:agent_tool</code>（124-238）→ <code>loop.py:AgentContext.spawn_child</code>（187-239）；semaphore <code>model/endpoint.py:ResizableSemaphore</code>（22-70），在 <code>model/client.py:OpenAIModel.stream</code>（443-464）取得；備援 <code>model/pool.py:ModelPool.stream_with_fallback</code>（414-444），在 <code>loop.py</code> 756-762 啟用。啟用條件是 <code>ctx.model is pool.for_role("lead")</code>：主代理一定符合；子代理沒有另外指定節點、而且 subagent 角色和 lead 落在同一節點且沒有取樣覆寫時，拿到的是同一個模型物件，也會走備援（<code>model/pool.py:for_role</code> 323-332）。壓縮和分類器直接呼叫 <code>.stream</code>，不走備援（<code>context/compact.py:summarize</code> 163、<code>model/classifier.py</code> 97）。</p>
+
+<h3>2. 最關鍵的 5 個核心檔案（按執行順序）</h3>
+<table>
+<tr><th>#</th><th>檔案</th><th>核心角色</th><th>先看這 1-2 個符號</th></tr>
+<tr><td>1</td><td><code>cli/app.py</code></td><td>組裝。讀設定，建出模型、權限引擎、hook、對話存檔，放進一個 <code>AgentContext</code>；再決定是單次執行（<code>-p</code>）、網頁或互動 REPL。</td><td><code>build</code>（66-205）、<code>amain</code>（496-786）</td></tr>
+<tr><td>2</td><td><code>runtime/loop.py</code></td><td>Agent 迴圈。所有停止條件、壓縮、hook 時機、重複迴圈中止、取消處理都在這一個函式裡。</td><td><code>query</code>（647-944）、<code>AgentContext</code>（75-280）</td></tr>
+<tr><td>3</td><td><code>model/client.py</code></td><td>和 OpenAI 相容伺服器的 HTTP 串流。負責重試、SSE 解析、修補壞掉的工具 JSON、偵測模型輸出重複迴圈。</td><td><code>OpenAIModel._open_stream</code>（403-441）、<code>_read</code>（466-539）</td></tr>
+<tr><td>4</td><td><code>runtime/executor.py</code></td><td>一輪內的工具執行。依序做 hook 與權限，唯讀呼叫分批並行，改檔呼叫一個一個跑。</td><td><code>StreamingToolExecutor._finish</code>（335-426）、<code>_run_tool</code>（585-603）</td></tr>
+<tr><td>5</td><td><code>permission/engine.py</code></td><td>每個工具呼叫的 allow／ask／deny 判定。規則、模式、受保護路徑、auto 模式的 LLM 分類器。</td><td><code>_rule_check</code>（508-541）、<code>_default</code>（597-636）</td></tr>
+</table>
+<p>讀完這 5 個再看 <code>context/session.py</code>（106 行，整個持久化就在這裡）和 <code>task/subagent.py</code>。</p>
+
+<!-- ============================================================ -->
+<h2>二、四大編排問題實作追蹤</h2>
+
+<h3>1. 並行（Concurrency）</h3>
+<p>全部是單一行程、單一 asyncio event loop。沒有 worker 行程、沒有外部佇列。外部行程只有 Bash／MCP 子行程和 git 指令。</p>
+<table>
+<tr><th>什麼會並行</th><th>技術</th><th>位置</th><th>上限</th></tr>
+<tr><td>同一輪裡相鄰的唯讀工具呼叫</td><td><code>asyncio.gather</code>，連續的「唯讀且已放行」呼叫合成一批；改檔呼叫自成一批，所以副作用順序和模型給的順序一致</td><td><code>executor.py:_finish</code> 383-426、<code>_parallel_safe</code>（503-504）</td><td class="bad">無上限</td></tr>
+<tr><td>模型還在串流時就先跑唯讀工具</td><td><code>asyncio.ensure_future</code>；只有「從第一個呼叫起連續都是唯讀」的前綴才提早跑，<code>Agent</code> 工具除外（<code>NO_EARLY_LAUNCH</code>，executor.py:36）</td><td><code>maybe_launch</code>（234-250）、<code>_prepare_early</code>（252-263）、<code>loop.py</code> 771-775</td><td>同上</td></tr>
+<tr><td>同一輪多個 <code>Agent</code>（子代理）</td><td><code>Agent</code> 工具標成 read_only，所以走同一個 gather</td><td><code>task/subagent.py:agent_tool</code>（124-238）</td><td>深度上限 3（<code>loop.py:68</code>，檢查在 subagent.py 137-139）；<span class="bad">數量無上限</span></td></tr>
+<tr><td>背景子代理、背景 Bash</td><td>每個一個 asyncio task；結果在父代理下一輪開頭注入</td><td><code>task/runner.py:BackgroundTaskRunner.submit</code>（113-132）、<code>tools/bash.py:JobManager</code>（44-103）、<code>loop.py:inject_turn_inputs</code>（593-624）</td><td class="bad">無上限</td></tr>
+<tr><td>團隊成員（預設關閉）</td><td>每個成員一個 asyncio task，跑自己的 <code>query()</code>；閒置時每 2 秒等信箱</td><td><code>task/team.py:Team.spawn</code>（181-211）、<code>Team._run</code>（225-247）</td><td>同時在線 3 人（<code>context/config.py:251</code>，可設 1-16）</td></tr>
+<tr><td>所有模型 HTTP 呼叫</td><td>同一個 base_url 共用一個可調整上限的 semaphore（主代理、子代理、分類器、壓縮都算）</td><td><code>model/endpoint.py:ResizableSemaphore</code>（22-70）、<code>Endpoint.refresh</code>（88-97）</td><td>使用者設定 &gt; 引擎回報的 slot 數 &gt; 方言預設（vllm／sglang 8，llama.cpp／ollama／generic 2，<code>model/dialect.py</code> 49-58）</td></tr>
+</table>
+<p><b>資源控管的實際情況。</b>唯一真正的閘門是模型 semaphore。標成「無上限」的依據：在 <code>src/penna/task</code>、<code>tools</code>、<code>runtime</code> 搜尋 <code>Semaphore|max_background|MAX_TASKS|max_parallel</code> 沒有結果，<code>_finish</code> 383-426 的 gather 也沒有批次大小限制。工具並行、子代理數量、背景任務數量都沒有上限。因為模型呼叫會排隊，失控的速度受到 GPU slot 限制，但同時開著的子行程（Bash、MCP）沒有限制。</p>
+<p>下圖是分批的例子。模型一輪回了 5 個呼叫：</p>
+<div class="diagram" id="d5"></div>
+<p class="cap">相鄰且唯讀的呼叫才會合批。第 4、5 個雖然唯讀，但被第 3 個 Edit 隔開，所以等 Edit 完成後才一起跑。</p>
+
+<h3>2. 依賴（Dependency）</h3>
+<ul>
+<li><b>步驟順序由 LLM 每一輪動態決定。</b><code>loop.py:query</code> 709-920 是一個沒有計畫、沒有 DAG、沒有固定階段的 <code>while True</code>。資料傳遞方式只有一種：工具結果寫成 <code>role=tool</code> 訊息，下一輪整段對話再送給模型。</li>
+<li><b>一輪之內</b>，順序就是模型給的順序。hook 和權限依序處理（<code>executor.py:_finish</code> 358-379），執行依上一節分批。</li>
+<li><b>子代理</b>只拿到一段 prompt 字串，回傳一段文字報告（上限 <code>RESULT_LIMIT = 100_000</code> 字元，<code>task/subagent.py:34</code>；<code>_report</code> 109-121）。它看不到父代理的對話。</li>
+<li><b>有一個真正的依賴圖，但它是給 LLM 用的待辦清單，不是排程器。</b><code>task/store.py</code> 的任務有 <code>blockedBy</code>；<code>_check_graph</code>（158-174）拒絕自我依賴、不存在的任務和循環；<code>available</code>（272-276）只回傳前置都完成的任務；寫入時有檔案鎖（<code>_locked</code> 113-117）。誰去做、何時做，仍是模型呼叫 <code>TaskUpdate</code> 決定。唯一的自動化是閒置的團隊成員會自己認領（<code>task/team.py:_claim_next</code> 284-293）。</li>
+</ul>
+
+<h3>3. 失敗處理（Failure Handling）</h3>
+<table>
+<tr><th>失敗種類</th><th>程式碼怎麼做</th><th>次數／間隔／timeout</th><th>位置</th></tr>
+<tr><td>開啟模型串流時 429</td><td>退避後重試；<code>Retry-After</code> 較長就用它（最多 60 秒）</td><td>4 次：4、8、16、30 秒</td><td><code>model/client.py:81</code>、<code>_open_stream</code>（403-441）</td></tr>
+<tr><td>開啟串流時連線錯誤或 408／409／5xx</td><td>快速重試</td><td>2 次：0.5、1.0 秒</td><td><code>client.py:82-83</code>、<code>_open_stream</code></td></tr>
+<tr><td>HTTP timeout</td><td>整個請求 600 秒，連線 10 秒</td><td>固定</td><td><code>client.py:80</code></td></tr>
+<tr><td><b>串流中途斷線</b></td><td class="bad">不重試。<code>query()</code> 以 <code>stop="error"</code> 結束整個請求，把錯誤翻成白話</td><td>0 次</td><td><code>loop.py</code> 795-806、<code>explain_model_error</code>（client.py 51-77）</td></tr>
+<tr><td>上下文溢位（413 或特定錯誤字串），而且還沒有任何輸出</td><td>強制壓縮後重送這一輪</td><td>每個請求 1 次</td><td><code>loop.py</code> 797-802、<code>context/compact.py:is_context_overflow</code>（145-149）</td></tr>
+<tr><td>主節點連不上（502／503／504、connect、timeout）</td><td>切換到 <code>fallback_order</code> 的下一個節點（降級／換來源）</td><td>每節點 1 次；只在還沒輸出事件時；<span class="warn">只限用 lead 模型物件的代理</span>（主代理，以及沒另外路由的子代理）；壓縮、分類器、另外路由的子代理不走備援</td><td><code>model/pool.py:_is_failover_error</code>（106-114）、<code>stream_with_fallback</code>（414-444）、<code>loop.py</code> 756-762</td></tr>
+<tr><td>模型輸出重複迴圈或過長</td><td>中斷串流、丟掉這一輪所有工具呼叫、截掉重複文字，請求以 error 結束</td><td>不重試</td><td><code>client.py:_read</code>（466-539）、<code>loop.py</code> 808-838、<code>model/repetition.py:RepetitionConfig</code>（36-42）</td></tr>
+<tr><td>工具丟出例外</td><td>包成 <code>Error: ...</code> 字串當工具結果，交給模型下一輪自己決定</td><td>不重試</td><td><code>executor.py:_run_tool</code>（585-603）</td></tr>
+<tr><td>工具參數 JSON 壞掉</td><td>先修補（去 markdown 框、尾逗號、雙重編碼），不行就回錯誤要模型重叫</td><td>修補 1 次</td><td><code>client.py:repair_tool_json</code>（117-148）、<code>executor.py</code> 347-355</td></tr>
+<tr><td>同一個呼叫（同名同參數）一直失敗</td><td>第 3 次起在結果後加一句「不要再重複」</td><td><code>repeat_failure_limit = 3</code></td><td><code>loop.py</code> 667-675、<code>context/compact.py:68</code></td></tr>
+<tr><td>工具執行太久</td><td>只有個別工具自己有 timeout：Bash 預設 120 秒、最多 600 秒並殺掉整棵行程樹；WebFetch 30 秒；MCP 30 秒；hook 60 秒</td><td class="warn">執行器沒有通用 timeout</td><td><code>tools/bash.py:112-118</code>、<code>tools/web.py:55</code>、<code>tools/mcp.py:43</code>、<code>runtime/hooks.py:68</code></td></tr>
+<tr><td>auto 模式的分類器失敗</td><td>退回「詢問使用者」；連續失敗後暫停一段時間</td><td>連續失敗 2 次後暫停 60 秒；分類器 timeout 60 秒（<code>context/config.py</code> 205-207）</td><td><code>permission/engine.py:_classify</code>（571-595）</td></tr>
+<tr><td>壓縮時摘要失敗</td><td>丟掉較早的對話，保留最近幾輪，並在標頭寫出完整紀錄檔的位置</td><td>不重試</td><td><code>loop.py:_compact</code> 539-546</td></tr>
+</table>
+<p><b>結論。</b>重試只發生在「開啟 HTTP 連線」這一層。從迴圈這一層看，模型失敗就結束請求，工具失敗就交給模型自己處理。沒有「換另一個工具」或「換另一個模型重跑同一步」的程式邏輯。</p>
+
+<h3>4. 中斷復原（Resumability）</h3>
+<p><b>答案：能接續對話，不能從斷點續跑。</b>跑 20 分鐘後異常中斷，已完成的工具結果和已寫入的檔案都在。重新啟動用 <code>penna --continue</code> 或 <code>--resume &lt;id&gt;</code>（<code>cli/app.py:build</code> 189-194）載回對話。被中斷的那個工具呼叫會得到一個「Interrupted」佔位結果。原本那個請求不會自動重跑，要使用者再輸入一句（例如「繼續」），模型再根據對話決定下一步。</p>
+
+<div class="run">
+<b>實際執行（2026-12-04，在本機跑過）。</b>用腳本化的假模型驅動真的 <code>query()</code>。第 1 輪用 Write 寫 <code>step1.txt</code>，第 2 輪呼叫一個要跑 600 秒的工具。工具開始後，driver 用 <code>Popen.kill()</code> 硬殺子行程，所以沒有任何 <code>finally</code> 或取消清理有機會執行。然後在另一個行程用 <code>Session.latest</code> 載回。兩支腳本附在本節最後。
+<pre class="out">killed, exit code 1
+--- 磁碟上的 message 紀錄（殺掉前寫入的）
+  user 做兩步  
+  assistant  ['c1'] 
+  tool Wrote 4 chars to step1.txt  c1
+  assistant  ['c2'] 
+step1.txt 存在： True
+--- Session.latest 載入後（repair 補上的）
+  user 做兩步 
+  assistant  
+  tool Wrote 4 chars to step1.txt c1
+  assistant  
+  tool Interrupted: the user stopped this tool call before it finis c2</pre>
+<p>以上是原始輸出（每則內容只印前 40 或 60 個字元）。殺掉前，c2 只有呼叫、沒有結果；載入後由 <code>repair()</code> 補上 Interrupted。</p>
+腳本化的部分：模型的回答（假模型）。真實的部分：<code>query()</code>、執行器、Write 工具、對話存檔、硬殺、重新載入。正常的 Ctrl-C 取消另有測試覆蓋：<code>tests/test_core.py:196</code>（<code>test_cancel_repairs_session_and_resume</code>）。
+<details><summary>child.py（被殺的行程）</summary><pre class="out"># 子行程：第 1 輪寫檔（完成），第 2 輪跑一個很慢的工具，途中會被硬殺
+import asyncio, sys
+from pathlib import Path
+sys.path.insert(0, r&quot;D:/Projects/agent_harness&quot;)
+from tests.fake import FakeModel, call, text
+from penna.runtime.loop import AgentContext, query
+from penna.permission.engine import PermissionEngine
+from penna.context.session import Session
+from penna.tools.base import Tool, obj
+
+work = Path(sys.argv[1])
+async def slow(args, tctx):
+    print(&quot;SLOW_STARTED&quot;, flush=True)
+    await asyncio.sleep(600)
+    return &quot;never&quot;
+model = FakeModel(call(&quot;Write&quot;, {&quot;file_path&quot;: &quot;step1.txt&quot;, &quot;content&quot;: &quot;done&quot;}, &quot;c1&quot;),
+                  call(&quot;Slow&quot;, {}, &quot;c2&quot;), text(&quot;unreachable&quot;))
+ctx = AgentContext(workdir=work, model=model,
+                   permissions=PermissionEngine(work, mode=&quot;bypassPermissions&quot;))
+ctx.tools.add(Tool(&quot;Slow&quot;, &quot;slow&quot;, obj({}), slow, read_only=True))
+s = Session.create(work)
+async def main():
+    async for e in query(&quot;做兩步&quot;, ctx=ctx, session=s):
+        pass
+asyncio.run(main())
+</pre></details>
+<details><summary>driver.py（啟動、硬殺、載回）</summary><pre class="out">import subprocess, sys, json, time
+from pathlib import Path
+sys.path.insert(0, r&quot;D:/Projects/agent_harness&quot;)
+work = Path(sys.argv[1]); child = sys.argv[2]
+p = subprocess.Popen([sys.executable, child, str(work)], stdout=subprocess.PIPE, text=True)
+for line in p.stdout:
+    if &quot;SLOW_STARTED&quot; in line: break
+p.kill(); p.wait()                     # 硬殺：不跑任何 finally / CancelledError 清理
+print(&quot;killed, exit code&quot;, p.returncode)
+f = sorted((work/&quot;.agent/sessions&quot;).glob(&quot;*.jsonl&quot;))[-1]
+recs = [json.loads(l) for l in f.read_text(encoding=&quot;utf-8&quot;).splitlines()]
+print(&quot;--- 磁碟上的 message 紀錄（殺掉前寫入的）&quot;)
+for r in recs:
+    if r[&quot;kind&quot;] == &quot;message&quot;:
+        m = r[&quot;message&quot;]; print(&quot; &quot;, m[&quot;role&quot;], (m.get(&quot;content&quot;) or &quot;&quot;)[:40], [t[&quot;id&quot;] for t in m.get(&quot;tool_calls&quot;) or []] or &quot;&quot;, m.get(&quot;tool_call_id&quot;,&quot;&quot;))
+print(&quot;step1.txt 存在：&quot;, (work/&quot;step1.txt&quot;).exists())
+from penna.context.session import Session
+s = Session.latest(work)
+print(&quot;--- Session.latest 載入後（repair 補上的）&quot;)
+for m in s.messages: print(&quot; &quot;, m[&quot;role&quot;], (m.get(&quot;content&quot;) or &quot;&quot;)[:60], m.get(&quot;tool_call_id&quot;,&quot;&quot;))
+</pre></details>
+</div>
+
+<table>
+<tr><th>狀態</th><th>存在哪裡</th><th>中斷後</th></tr>
+<tr><td>對話訊息（含工具結果）</td><td><code>.agent/sessions/&lt;id&gt;.jsonl</code>，每則訊息追加一行；壓縮時寫一筆 <code>compact</code> 紀錄，載入時從那裡重來（<code>session.py:load</code> 40-56）</td><td class="ok">保留，可接續</td></tr>
+<tr><td>Trace（每個事件、完整工具輸出、每次模型請求）</td><td><code>.agent/traces/&lt;run-id&gt;/</code>，seq 遞增；接續時沿用序號</td><td class="ok">保留（只給人看，不參與接續）；殘缺的最後一行保留，接續時跳過它的序號（<code>runtime/trace.py:_read_from</code> 122-142）</td></tr>
+<tr><td>任務清單與依賴圖</td><td><code>.agent/tasks/&lt;清單&gt;/&lt;id&gt;.json</code>，先寫暫存檔再改名</td><td class="ok">保留；認領者的 pid 確定不存在才能被接手（<code>task/store.py:_claimer_is_gone</code> 255-257）</td></tr>
+<tr><td>子代理、團隊成員的對話</td><td><code>&lt;主對話id&gt;.&lt;名稱&gt;.jsonl</code>（subagent.py 165-169）</td><td class="warn">檔案保留，但沒有程式會重新跑它們；<code>Session.latest</code> 還刻意略過它們（session.py 60）</td></tr>
+<tr><td>正在跑的模型串流、正在跑的工具</td><td>記憶體</td><td class="bad">遺失；工具得到 Interrupted 佔位結果</td></tr>
+<tr><td>背景子代理、背景 Bash</td><td>記憶體：<code>BackgroundTaskRunner._records</code>（runner.py:76）、<code>JobManager.jobs</code>（bash.py:45）</td><td class="bad">遺失，也不會通知模型它們沒做完</td></tr>
+<tr><td>團隊成員與信箱佇列</td><td>記憶體；信箱檔只是紀錄，不會重送（team.py <code>Mailbox</code> 68-100）</td><td class="bad">遺失；<code>/resume</code> 只印出「團隊成員仍指向舊對話」（cli/commands.py:276）</td></tr>
+<tr><td><code>/rewind</code> 的快照清單</td><td>git tree 物件在 repo 裡，但清單在記憶體：<code>CheckpointManager._checkpoints</code>（checkpoint.py:38）</td><td class="bad">清單遺失，重啟後 <code>/rewind</code> 找不到中斷前的快照</td></tr>
+<tr><td>這次對話的「一律允許」規則</td><td>記憶體：<code>PermissionEngine.session_allow</code>（engine.py:359）</td><td class="warn">遺失，重新詢問（偏安全）</td></tr>
+<tr><td>用量與遙測</td><td>記憶體：<code>context/state.py:STATE</code>（83）</td><td class="warn">遺失</td></tr>
+</table>
+<p class="note">小問題：硬殺後補上的佔位文字寫的是「the user stopped this tool call」（<code>context/session.py:20</code>），但其實是行程當掉，不是使用者停止。模型會以為使用者主動中斷。</p>
+
+<!-- ============================================================ -->
+<h2>三、五大核心機制程式碼體檢表</h2>
+<table>
+<tr><th style="width:8%">機制</th><th style="width:13%">關鍵問題</th><th style="width:20%">實作位置（檔案／符號）</th><th style="width:25%">白話運作方式</th><th style="width:8%">現況</th><th style="width:26%">潛在風險與盲點</th></tr>
+<tr>
+<td><b>狀態管理</b></td>
+<td>執行狀態存哪裡？如何持久化與序列化？</td>
+<td><code>context/session.py:Session</code>（27-106）；<code>runtime/trace.py:Trace</code>（172-348）；<code>task/store.py:TaskStore</code>（105-285）；<code>context/state.py:STATE</code>（83）；<code>runtime/loop.py:AgentContext</code>（75-280）</td>
+<td>持久狀態只有一種：OpenAI chat 格式的訊息清單，每則訊息以 JSON 一行追加到 JSONL。壓縮時寫一筆整段快照。任務清單是每個任務一個 JSON 檔。其他執行中狀態（背景任務、團隊、快照清單、用量）全在記憶體，掛在 <code>AgentContext</code> 或全域 <code>STATE</code> 上。</td>
+<td class="warn">⚠️ 雛形<br>（對話 ✅，其餘 ❌）</td>
+<td>「狀態」等於「對話」，所以接續的品質取決於模型能不能從對話看懂自己做到哪。<code>AgentContext</code> 有 37 個欄位，其中 7 個型別是 <code>object | None</code>，子代理、團隊、hook 評審都共用或複製它。<code>STATE</code> 是全行程單例，多個代理同時跑時共用。</td>
+</tr>
+<tr>
+<td><b>任務調度</b></td>
+<td>誰決定下一步（程式碼 vs LLM）？並行與串行如何編排？</td>
+<td><code>runtime/loop.py:query</code>（647-944）；<code>runtime/executor.py:StreamingToolExecutor._finish</code>（335-426）；<code>task/store.py:available</code>（272-276）；<code>task/team.py:_claim_next</code>（284-293）</td>
+<td>LLM 決定下一步。程式碼只決定「怎麼安全地執行模型要的東西」：唯讀呼叫合批並行，改檔呼叫串行；停止條件是模型不再呼叫工具、輪數上限 100、token 預算、hook 要求停止、錯誤或中斷（<code>query</code> 內共 9 個 <code>break</code>）。</td>
+<td class="ok">✅ 完整<br>（以 Agent Loop 的標準）</td>
+<td>沒有程式碼層的計畫或 DAG 執行器；依賴圖只是給模型看的清單。工具並行、子代理數、背景任務數都沒有上限。token 預算預設 0 等於不限（<code>context/compact.py:67</code>），子代理只受 50 輪上限約束。</td>
+</tr>
+<tr>
+<td><b>異常恢復</b></td>
+<td>重試、降級、切換來源、斷點續跑是否閉環？</td>
+<td><code>model/client.py:_open_stream</code>（403-441）；<code>model/pool.py:stream_with_fallback</code>（414-444）；<code>runtime/loop.py:query</code> 795-838；<code>context/session.py:load</code>（40-56）、<code>repair</code>（97-106）</td>
+<td>HTTP 層：429 退避 4 次，連線錯誤與 5xx 重試 2 次。使用主節點模型物件的代理（主代理，以及沒另外路由的子代理）可在還沒輸出前換備援節點。上下文溢位壓縮後重送 1 次。其他失敗都結束請求或交給模型。中斷後載回對話，補上佔位結果。</td>
+<td class="warn">⚠️ 雛形</td>
+<td>串流中途斷線直接結束請求，長任務最怕的就是這個。壓縮、分類器、另外路由的子代理不走備援。執行器沒有通用工具 timeout。斷點續跑 ❌ 未實作：背景子代理、團隊、快照清單都不會復原，也不會提醒模型（在 <code>task</code>、<code>runtime</code>、<code>context</code>、<code>permission</code> 搜尋 <code>replay|reattach|restore</code> 只找到 checkpoint.py 的一行說明文字）。</td>
+</tr>
+<tr>
+<td><b>權限控制</b></td>
+<td>Agent 能動哪些檔案、命令、外部 API？有無沙盒或人工審核？</td>
+<td><code>permission/engine.py:PermissionEngine</code>（353-726），重點 <code>_rule_check</code>（508-541）、<code>_default</code>（597-636）、<code>_classify</code>（571-595）；<code>permission/bash_policy.py:is_read_only_bash</code>（385-399）；<code>runtime/executor.py:_resolve</code>（439-489）；<code>permission/checkpoint.py:CheckpointManager</code>（32-157）；<code>permission/trust.py:TrustStore</code>（164-214）、<code>scan_workspace_risks</code>（135-143）；<code>cli/app.py:ensure_workspace_trust</code>（452-486）</td>
+<td>6 種模式（<code>engine.py:71</code>）。判定順序（<code>_rule_check</code> 508-541）：deny 規則 → Bash 硬性黑名單 → 工具自動放行 → plan 模式擋寫入 → ask 規則 → allow 規則（受保護路徑不吃本次對話的「一律允許」）→ bypassPermissions → 依工具種類預設（<code>_default</code> 597-636）（工作區內讀取放行；Bash 只有唯讀且路徑都在工作區內才放行；編輯要問）。<code>.git</code>、<code>.agent</code>、<code>.env</code>、設定目錄永遠要問。HITL 節點：<code>_resolve</code> 送出 PermissionRequest 並等使用者回答；非互動模式一律拒絕。陌生 repo 先過信任閘門。第一次改檔前拍 git tree 快照，<code>/rewind</code> 可還原。</td>
+<td class="ok">✅ 完整<br>（沙盒 ❌，<b>已決定不做</b>）</td>
+<td>沒有 OS 沙盒：在 <code>src/penna</code> 搜尋 <code>sandbox|bwrap|firejail|seccomp|AppContainer</code> 沒有結果。Bash 以使用者權限執行，路徑檢查是字串分析。這是使用者 2026-12-04 的定位決定（個人工具，只防模型失手和陌生 repo），<code>bash_policy.py</code> 已封存。快照每個請求只拍一次（第一次改檔前），不在 git repo 裡就不拍。外部 API（WebFetch、MCP）走同一套 allow／ask／deny，沒有額外的網路隔離。</td>
+</tr>
+<tr>
+<td><b>評估機制</b></td>
+<td>怎麼驗證結果對不對？有無事實核查、Trace、Eval 或回歸測試？</td>
+<td><code>runtime/trace.py:Trace</code>（172-348）；<code>runtime/audit.py:AuditLog</code>（87-132）；<code>runtime/checks.py:edit_check_hook</code>（90-109）；repo 根目錄的 <code>scripts/eval_closeness.py</code>（<code>GATES</code> 第 60 行）、<code>scripts/audit_live_traces.py</code>、<code>scripts/test_scorecard.py</code>；<code>tests/</code>（約 120 個測試檔）；<code>.github/workflows/ci.yml</code>；<code>.githooks/pre-commit</code></td>
+<td>執行中：Stop hook 可以擋下「做完了」並要求繼續（最多 3 次，<code>loop.py</code> 884-901）；<code>post_edit_checks</code> 在改檔後跑使用者設定的檢查（<code>runtime/checks.py:edit_check_hook</code> 90-109，接線在 <code>cli/app.py</code> 181-186）。事後：trace 記下每個事件和完整工具輸出。回歸：hypothesis 不變量測試（<code>tests/test_invariants.py</code>）、SSE 錄放測試（<code>tests/test_cassette_replay.py</code>）、分層 import 檢查（<code>tests/test_architecture_layers.py</code>），CI 在 Ubuntu／Windows × Python 3.11-3.13 跑。實機評測 14 題（<code>scripts/eval_closeness.py</code> 的 <code>TASKS</code>，第 305 行起），有通過率門檻。</td>
+<td class="warn">⚠️ 雛形<br>（確定性部分 ✅）</td>
+<td>CI 只跑確定性測試；<code>eval_closeness.py --enforce</code> 沒有進 CI（在 <code>ci.yml</code> 搜尋 <code>eval_closeness|enforce</code> 沒有結果），要手動跑，而且只有 14 題。沒有對模型答案的事實核查。框架本身沒有「這一步做對了嗎」的程式判斷，正確性靠模型自己加上可選的 hook。<code>.agent/skills/verify-giga/</code> 在工作樹裡已刪除，不算現行機制。</td>
+</tr>
+</table>
+
+<!-- ============================================================ -->
+<h2>四、選型匹配度與長期維護成本診斷</h2>
+
+<h3>1. 定位判斷：B（Agent Loop），帶有部分 C 的零件</h3>
+<p>核心是 B。下一步永遠由模型決定（<code>loop.py:query</code> 709-920），程式碼不知道任務有幾步。它有 C 的幾個零件：持久對話、HITL 權限、git 快照、任務依賴圖、多角色團隊（<code>task/team.py</code>）。但缺少 C 最關鍵的一項：每一步的輸入、輸出、狀態落地，中斷後能從某一步重跑。依專案的定位（個人工具，連本機模型做日常寫程式與文書工作），B 是對的選擇：任務不確定性高，固定流程（A）寫不出來，而完整編排框架（C）的狀態機成本對單人使用不划算。</p>
+
+<h3>2. 架構錯配檢查</h3>
+<table>
+<tr><th>方向</th><th>模組</th><th>觀察</th></tr>
+<tr><td>可能過度設計</td><td><code>runtime/hooks.py</code>（<code>EVENTS</code> 55-61）</td><td>27 種 hook 事件、4 種 hook 類型（command、prompt、agent、http）。<code>query()</code> 裡有 7 處 <code>run_hooks</code> 呼叫，執行器裡還有 6 處 <code>_hooks</code> 呼叫（用 <code>ast</code> 數函式本體裡的呼叫）。每加一個事件，迴圈就多一個「hook 可能要求停止」的分支。對個人工具來說，多數事件可能沒有使用者（推論；程式碼無法證明有沒有人用）。</td></tr>
+<tr><td>可能過度設計</td><td><code>task/team.py</code>（359 行）＋信箱＋計畫核准協議</td><td>預設關閉。它是長時間、多代理、彼此傳訊的功能，但底下的狀態全在記憶體（見下一列）。重量級的功能放在輕量級的狀態基礎上。</td></tr>
+<tr><td>設計不足</td><td>背景子代理、團隊成員 vs. <code>context/session.py</code></td><td>系統允許「長時間、多代理同時跑」，但持久化只做到單一對話的訊息。背景任務、團隊、快照清單都不落地。任務越長、代理越多，中斷時遺失越多，而且模型不會被告知。</td></tr>
+<tr><td>設計不足</td><td><code>loop.py</code> 795-806</td><td>串流中途斷線就結束請求。本機模型伺服器重啟、OOM、網路閃斷都會造成這種情況，長任務很容易遇到。</td></tr>
+<tr><td>相稱</td><td><code>runtime/executor.py</code>、<code>model/endpoint.py</code></td><td>提早執行唯讀工具和「每個伺服器一個 semaphore」都直接對應本機模型 slot 很少的情況。git log 有記錄 slot 設計的原因（1749cd1：「so classifier and compact share the lead's slots」）。</td></tr>
+</table>
+
+<h3>3. 維護地雷 Top 3（按優先級）</h3>
+
+<p><b>1. 中斷後的「看不見的遺失」。</b><code>permission/checkpoint.py:CheckpointManager._checkpoints</code>（38）、<code>task/runner.py:BackgroundTaskRunner._records</code>（76）、<code>task/team.py:Mailbox</code>（68-100）都只在記憶體。重啟後 <code>/rewind</code> 找不到中斷前的快照，背景子代理消失，而對話裡只看得到一個說「使用者停止了」的佔位結果（<code>context/session.py:20</code>）。功能越往長任務、多代理走，這個缺口越大。<br>
+<i>最小補強：</i>（a）快照建立時在對話存檔追加一筆 <code>{"kind":"checkpoint", ...}</code>，<code>Session.load</code> 讀回後交給 <code>CheckpointManager</code>；tree 物件本來就在 repo 裡，只缺索引。（b）背景任務在 submit 和結束時各寫一筆事件；載入時找出「有開始、沒結束」的任務，注入一則訊息告訴模型它們沒做完。（c）把佔位文字改成中性的「這個工具呼叫沒有完成（行程中斷或使用者停止）」。三項都只動 <code>session.py</code> 和兩個寫入點，不改迴圈結構。</p>
+
+<p><b>2. <code>runtime/loop.py:query</code>（647-944，約 300 行）是所有功能的交會點。</b>停止條件（9 個 <code>break</code>）、7 處 hook 呼叫、重複迴圈中止、溢位重送、取消處理、用量記帳都寫在同一個函式裡。新功能幾乎都要改這裡，而且每加一個分支，就多一種「停止原因 × hook 回應 × 取消時機」的組合。<br>
+<i>最小補強：</i>不急著拆函式。先寫一個表格驅動測試：列出 <code>runtime/events.py</code> 裡每一種 <code>Terminal</code> 停止原因，各用假模型觸發一次，斷言 <code>Done.stop_reason</code>、對話存檔最後一則訊息、trace 結尾都正確。之後改迴圈時，這個測試會先失敗。</p>
+
+<p><b>3. <code>runtime/loop.py:AgentContext</code>（75-280）是一個什麼都放的共用物件。</b>37 個欄位，其中 7 個型別是 <code>object | None</code>（例如 <code>team</code>、<code>browser</code>、<code>audit</code>、<code>checkpoints</code>、<code>model_pool</code>、<code>mcp</code>、<code>worktrees</code>）。<code>spawn_child</code>（187-239）決定哪些欄位繼承、哪些重設，hook 評審代理和團隊成員又各自建立。新加一個欄位時，很容易忘記決定子代理要不要繼承它，而型別檢查抓不到。<br>
+<i>最小補強：</i>（a）把 7 個 <code>object</code> 欄位改成具體型別或 <code>Protocol</code>（只在 <code>TYPE_CHECKING</code> 下 import，不影響分層測試）。（b）加一個測試，用 <code>dataclasses.fields(AgentContext)</code> 列出所有欄位，要求每個欄位都明確登記為「繼承」或「重設」；漏登記就失敗。</p>
+
+<p class="cap">刻意不列入：OS 沙盒和 <code>bash_policy.py</code> 的黑名單擴充。兩者是使用者 2026-12-04 的定位決定，不是遺漏。</p>
+
+<h3>附註：設計緣由的紀錄來源</h3>
+<p>以上「為什麼」來自 git 紀錄。2026-12-01 到 12-02 的 commit 多半只有標題，所以並行執行、resume、任務與團隊「為什麼這樣設計」紀錄沒有寫。最早的 commit 1c85d82 是「baseline snapshot (giga 0.8.0, M1-M7 complete)」，在它之前的歷史沒有紀錄。有寫原因的例子：1749cd1（每個伺服器一個 semaphore）、093d213（模型錯誤翻成白話，起因是使用者只看到 ConnectError）、bd25eca（信任清單移出 repo，因為 cloned repo 可以自己附一份 trust.json）、0dff396（不送模型用不到的工具，原本兩種 profile 都送 22 個工具、16,814 字元）。</p>
+
+<script type="module">
+import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";
+mermaid.initialize({ startOnLoad: false, theme: "neutral", flowchart: { htmlLabels: true, curve: "basis" } });
+const D = {
+d1: `flowchart LR
+  U["使用者輸入"] --> A["cli/app.py<br/>amain → run_once"]
+  A --> Q["runtime/loop.py<br/>query() 迴圈"]
+  Q -->|"整段對話 + 工具清單"| M["model/client.py<br/>OpenAIModel.stream"]
+  M -->|"文字串流"| Q
+  Q -->|"沒有工具呼叫"| D["Done 事件 → 畫面"]`,
+d2: `flowchart LR
+  U["使用者輸入"] --> A["cli/app.py<br/>amain → run_once"]
+  A --> Q["runtime/loop.py<br/>query() 迴圈"]
+  Q -->|"整段對話 + 工具清單"| M["model/client.py<br/>OpenAIModel.stream"]
+  M -->|"文字 + tool_calls"| Q
+  Q -->|"沒有工具呼叫"| D["Done 事件 → 畫面"]
+  Q -->|"有 tool_calls"| E["executor.py<br/>StreamingToolExecutor"]
+  E --> P{"PermissionEngine<br/>allow / ask / deny"}
+  P -->|"ask"| H["使用者確認<br/>can_use_tool"]
+  H --> T["tool.run"]
+  P -->|"allow"| T
+  P -->|"deny"| R
+  T --> R["role=tool 結果"]
+  R -->|"寫回對話，下一輪"| Q
+  style E fill:#ddf4ff,stroke:#0969da
+  style P fill:#ddf4ff,stroke:#0969da
+  style H fill:#ddf4ff,stroke:#0969da
+  style T fill:#ddf4ff,stroke:#0969da
+  style R fill:#ddf4ff,stroke:#0969da`,
+d3: `flowchart LR
+  U["使用者輸入"] --> A["cli/app.py<br/>amain → run_once"]
+  A --> Q["runtime/loop.py<br/>query() 迴圈"]
+  Q --> C["_compact<br/>每輪開頭檢查"]
+  C -->|"整段對話 + 工具清單"| M["model/client.py<br/>OpenAIModel.stream"]
+  M -->|"文字 + tool_calls"| Q
+  Q -->|"沒有工具呼叫"| D["Done 事件 → 畫面"]
+  Q -->|"有 tool_calls"| E["executor.py<br/>StreamingToolExecutor"]
+  E --> P{"權限判定"}
+  P --> T["tool.run"]
+  T --> R["role=tool 結果"]
+  R -->|"寫回對話"| Q
+  E -.->|"第一次改檔前"| CP[("git tree 快照<br/>清單在記憶體")]
+  Q -.->|"每則訊息追加"| S[(".agent/sessions/id.jsonl")]
+  Q -.->|"每個事件"| TR[(".agent/traces/run-id/")]
+  style C fill:#fff8c5,stroke:#9a6700
+  style S fill:#fff8c5,stroke:#9a6700
+  style TR fill:#fff8c5,stroke:#9a6700
+  style CP fill:#fff8c5,stroke:#9a6700`,
+d4: `flowchart LR
+  U["使用者輸入"] --> A["cli/app.py"]
+  A --> Q["query() 迴圈<br/>lead, depth 0"]
+  Q --> M["OpenAIModel.stream"]
+  M --> Q
+  Q --> E["StreamingToolExecutor"]
+  E --> T["tool.run"]
+  T --> Q
+  Q -.-> S[("sessions / traces")]
+  T -->|"Agent 工具"| SC["spawn_child<br/>depth + 1，最多 3 層"]
+  SC --> Q2["同一個 query()<br/>子代理，最多 50 輪"]
+  Q2 -->|"文字報告"| T
+  Q2 -.-> S2[("id.subN.jsonl")]
+  M --- SEM["每個 base_url 一個 semaphore<br/>lead、子代理、分類器、壓縮共用"]
+  Q2 --- SEM
+  M -->|"還沒輸出就 502/503/504 或連線錯誤<br/>只限用 lead 模型物件的代理"| FB["ModelPool<br/>換備援節點"]
+  style SC fill:#ffebe9,stroke:#cf222e
+  style Q2 fill:#ffebe9,stroke:#cf222e
+  style S2 fill:#ffebe9,stroke:#cf222e
+  style SEM fill:#ffebe9,stroke:#cf222e
+  style FB fill:#ffebe9,stroke:#cf222e`,
+d5: `flowchart LR
+  subgraph B1["第 1 批：gather 並行"]
+    c1["1 Read a.py"]
+    c2["2 Grep foo"]
+  end
+  subgraph B2["第 2 批：單獨"]
+    c3["3 Edit a.py"]
+  end
+  subgraph B3["第 3 批：gather 並行"]
+    c4["4 Read b.py"]
+    c5["5 Glob *.md"]
+  end
+  B1 --> B2 --> B3`
+};
+for (const [id, src] of Object.entries(D)) {
+  const { svg } = await mermaid.render("svg_" + id, src);
+  document.getElementById(id).innerHTML = svg;
+}
+document.body.dataset.rendered = "1";
+</script>
+</body>
+</html>
