@@ -42,9 +42,9 @@ from ..context.config import DEFAULT_LANGUAGE
 from ..context.project import ProjectContext
 from ..context.state import STATE
 from ..task.store import TaskStore
-from ..context.compact import (CompactionConfig, clear_old_tool_outputs, estimate_text, estimate_tokens,
-                               is_context_overflow, select_recent_tail, shorten_message, shrink_for_summary, summarize,
-                               summary_message)
+from ..context.compact import (CompactionConfig, clear_old_tool_outputs, collect_kept, estimate_text, estimate_tokens,
+                               is_context_overflow, kept_context, merge_kept, parse_kept, select_recent_tail,
+                               shorten_message, shrink_for_summary, summarize, summary_message)
 from ..runtime.trace import current_judge, judge_scope, model_label, trace_stream, traced, traced_judge
 from ..runtime.trace import engine_label
 from ..runtime.executor import (DEFAULT_QUEUE_MAXSIZE, EventQueue, Forwarded, PermissionResult,
@@ -505,8 +505,11 @@ async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt:
     for e in hook_events:
         yield e
     extra_ctx = [x for x in (results.additional_context, extra) if x]
-    msgs = [dict(m) for m in session.model_messages()]
-    clear_old_tool_outputs(msgs, 0 if reason == "overflow" else cfg.keep_tool_results, _output_path_for(ctx, session))
+    originals = session.model_messages()   # Skill 全文與 AskUser 回答要從原始訊息取（下面的清除與截短會動到副本）
+    msgs = [dict(m) for m in originals]
+    # protect=()：Skill、AskUser 的舊結果在摘要的輸入裡也清成佔位字（原文另外帶進標頭，摘要不必再讀一遍）
+    clear_old_tool_outputs(msgs, 0 if reason == "overflow" else cfg.keep_tool_results, _output_path_for(ctx, session),
+                           protect=())
     detail = ""
     compact_model = traced(ctx.model_pool.for_role("compact") if ctx.model_pool is not None else ctx.model,
                            session, "compact", ctx.agent_name)
@@ -535,7 +538,17 @@ async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt:
         detail = f"摘要失敗，已捨棄較早的對話（保留最近 {len(tail)} 則訊息）：{type(e).__name__}"
     # 目前的請求原文一定要留著：尾段裡沒有它（例如尾段從背景通知或 stop hook 回饋開始）就寫進摘要標頭
     request = "" if _contains_text(tail, prompt) else prompt
-    header = summary_message(text, request, _task_state(ctx), _record_sources(ctx, session))
+    sources = _record_sources(ctx, session)
+    # 每個 Skill 的最新全文與每一筆 AskUser 的問答原文：接上前一次標頭帶的。尾段裡原文還完整看得到的不重複帶
+    # （尾段是清除、截短之後的副本：那邊已被換成佔位字或截短的，原文照帶）；目前的請求已逐字在標頭裡的 /<名稱> 內文也不重複。
+    # 預算是摘要預算的四分之一（溢位時摘要預算減半），放不下就丟並留一行指向完整原文
+    in_tail = {item.slot: item.text for item in collect_kept(tail)}
+    carried = [item for item in merge_kept(parse_kept(originals), collect_kept(originals))
+               if in_tail.get(item.slot) != item.text
+               and not (request and item.kind == "skill" and not item.call_id and item.text in request)]
+    kept_budget = (cfg.summarize_at // 2 if overflow else cfg.summarize_at) // 4
+    kept = kept_context(carried, kept_budget, _output_path_for(ctx, session), sources)
+    header = summary_message(text, request, _task_state(ctx), sources, kept)
     if tail and tail[0].get("role") != "user":
         new = [header, *tail]   # 尾段從 assistant 的輪次開始：摘要自成一則 user 訊息，順序仍是 user、assistant
     elif tail:

@@ -88,9 +88,8 @@ async def test_slash_loaded_body_survives_tool_output_clearing(dirs):
     assert_valid_history(app.session.messages)
 
 
-async def test_contrast_body_loaded_by_the_skill_tool_is_cleared_by_the_same_layer(dirs):
-    """對照組：模型自己用 Skill 工具載入時，內文是工具輸出，同樣的設定會把它清掉。
-    證明上一個測試的清除條件真的會清掉 skill 內文（這條路徑是之後另列的一項）。"""
+async def test_body_loaded_by_the_skill_tool_also_survives_tool_output_clearing(dirs):
+    """模型自己用 Skill 工具載入時，內文是工具輸出；清除層不清 Skill 與 AskUser 的結果（其他工具輸出照清）。"""
     home, work = dirs
     _skill(work, "release", "發版流程", BODY)
     model = FakeModel(call("Skill", {"name": "release"}, "s1"), call("Big", {}, "c1"), call("Big", {}, "c2"),
@@ -100,7 +99,9 @@ async def test_contrast_body_loaded_by_the_skill_tool_is_cleared_by_the_same_lay
     app.ctx.compaction = CompactionConfig(clear_at=10, summarize_at=10**9, keep_tool_results=1)
     await run_once("做發版", app.ctx, app.session, app.renderer, None)
     last = model.requests[-1]
-    assert not any(BODY in (m.get("content") or "") for m in last)
+    assert any(m.get("role") == "tool" and m.get("content") == CLEARED for m in last), "清除層沒有跑到"
+    assert any(m.get("role") == "tool" and BODY in (m.get("content") or "") for m in last)
+    assert_valid_history(app.session.messages)
 
 
 async def test_builtin_command_wins_over_a_skill_with_the_same_name(dirs):

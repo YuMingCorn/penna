@@ -72,8 +72,8 @@ notepad $HOME\.giga\.env
 | `AGENT_TOP_P` `AGENT_TOP_K` `AGENT_MIN_P` `AGENT_PRESENCE_PENALTY` `AGENT_REPETITION_PENALTY` `AGENT_MAX_TOKENS` `AGENT_SEED` | 空 | 取樣參數；空 = 不送出，用伺服器預設。見下方「取樣參數」 |
 | `AGENT_EXTRA_BODY` | 空 | 原樣附加到請求的 JSON 物件，例如 `{"mirostat": 2}` |
 | `AGENT_CONTEXT_TOKENS` | `256000` | **上下文視窗的唯一事實來源**，必須等於 Strata 的 `--context`。啟動時與伺服器 `/props` 比對 |
-| `AGENT_COMPACT_CLEAR_RATIO` | `0.5` | 壓縮第 1 層門檻（清舊工具輸出）= 視窗 × 這個比例 |
-| `AGENT_COMPACT_THRESHOLD` | `0.8` | 壓縮第 2 層門檻（摘要）= 視窗 × 這個比例 |
+| `AGENT_COMPACT_CLEAR_RATIO` | `0.5` | 壓縮第 1 層門檻（清舊工具輸出）= 視窗 × 這個比例；`Skill` 載入的全文與 `AskUser` 的回答不清 |
+| `AGENT_COMPACT_THRESHOLD` | `0.8` | 壓縮第 2 層門檻（摘要）= 視窗 × 這個比例；每個 Skill 的最新全文與每筆 `AskUser` 問答原文帶進摘要標頭（上限為這個門檻的四分之一，放不下就丟最舊的並指向完整原文） |
 | `AGENT_COMPACT_CLEAR_TOKENS` | `64000`／`0` | 第 1 層門檻的上限，`0` 不封頂（local／frontier 預設） |
 | `AGENT_COMPACT_SUMMARY_TOKENS` | `100000`／`0` | 第 2 層門檻的上限，`0` 不封頂（local／frontier 預設） |
 | `AGENT_MAX_QUERY_TOKENS` | `0` | 單次請求累計 token 上限，`0` 表示不限 |
