@@ -233,9 +233,17 @@ def test_protected_files_are_never_auto_allowed(path, variant, upper, mode, tool
     ("pytest -k a", "pytest ../up"),
     ("pytest tests/a.py", "pytest tests/a.py --basetemp=src"),
     ("python -m pytest -q", "python -m pytest --rootdir=/"),
+    ("pytest -k a", "pytest -k --basetemp=src"),          # 隨機抽樣找到：帶值選項後面接的是選項
+    ("pytest -k a", "pytest -- --rootdir=/"),             # -- 之後的位置參數：= 後面的值也要在工作資料夾內
     ("go test ./...", "go test -exec rm ./..."),
     ("go test ./...", "go test -toolexec x ./..."),
     ("go test ./...", "go test github.com/evil/x"),
+    ("npm test", "npm test --prefix /x"),               # 換成另一個資料夾的 package.json 測試腳本
+    ("npm test", "npm test -w ../other"),
+    ("npm test", "npm test --script-shell=evil"),
+    ("npm t", "npm t --prefix /x"),                     # 別名
+    ("npm test -- -t a", "npm test -- --config=/etc/x"),   # -- 之後交給專案的測試腳本：路徑仍不能在外面
+    ("npm test -- -t a", "npm test -- ../up"),
     ("git push origin main", "git push origin main --force"),
     ("git push", "git push --delete origin main"),
     ("git clean -n", "git clean -fdx"),
@@ -260,6 +268,8 @@ def test_always_counterexamples(shown, later):
     ("python -m pytest -q", "Bash(python -m pytest:*)"),
     ("go test ./...", "Bash(go test:*)"),
     ("npm test", "Bash(npm test:*)"),
+    ("npm test -- -t a", "Bash(npm test:*)"),
+    ("npm test --prefix /x", "Bash(npm test --prefix /x)"),   # 不在清單上的 npm 選項：只記整段原文
     ("pytest --cov=src", "Bash(pytest --cov=src)"),          # 不在清單上的選項：只記整段原文
     ("pytest tests/a.py --cov", "Bash(pytest tests/a.py --cov)"),
     ("go test github.com/x/y", "Bash(go test github.com/x/y:*)"),
@@ -315,6 +325,8 @@ def test_always_prefix_rules_still_offered(cmd, rule):
     ("python -m pytest:*", "python -m pytest -k 'not slow' tests"),
     ("go test:*", "go test -run TestX -count=1 -race ./pkg/..."),
     ("go test:*", "go test --timeout=30s ."),
+    ("npm test:*", "npm test -- -t 'adds two' --watch=false src/a.test.js"),
+    ("npm test:*", "npm test --silent"),
 ])
 def test_prefix_rules_still_cover_ordinary_use(rule, cmd):
     """比對時的檢查不能把正常用法也擋掉。"""
@@ -605,23 +617,40 @@ TESTERS = {
                "--pastebin", "--junitxml", "--junit-xml", "--pdbcls", "--debug"},
     "python -m pytest": {"--basetemp", "-p", "-c", "--rootdir", "-o", "--confcutdir", "--pastebin", "--junitxml"},
     "go test": {"-exec", "--exec", "-toolexec", "-o", "-overlay", "-modfile", "-coverprofile", "-args"},
+    "npm test": {"--prefix", "-C", "-w", "--workspace", "--workspaces", "--script-shell", "--userconfig"},
 }
-OUTSIDE = {"/etc", "../up", "~", "C:/x", "$HOME", "github.com/x/y", ".*", "tests/../../x"}
+OUTSIDE = {"/etc", "../up", "~", "C:/x", "$HOME", ".*", "tests/../../x"}
+GO_REMOTE = "github.com/x/y"   # 只有 go test 會把它當成網路上的模組下載執行；其他指令眼中它是工作資料夾內的路徑
 TEST_WORDS = ["-q", "-x", "-v", "-k", "a", "tests/a.py", "./...", "./pkg", "-run", "TestX", "-count=1", "--",
               "--basetemp=src", "--basetemp", "src", "-p", "evil", "-c", "x.ini", "--rootdir=/", "-o", "cache_dir=/",
-              "--pastebin=all", "--junitxml=out.xml", "-exec", "rm", "-toolexec", "-args", *sorted(OUTSIDE)]
+              "--pastebin=all", "--junitxml=out.xml", "-exec", "rm", "-toolexec", "-args", "--prefix", "-w",
+              "--script-shell=sh", "--config=/etc/x", "--silent", GO_REMOTE, *sorted(OUTSIDE)]
+
+
+# 值不是路徑的選項：-k 是關鍵字表達式、-run 是名稱的正規式、go test -p 是平行數。它們的值寫成 $HOME 也碰不到檔案。
+NOT_A_PATH = {"pytest": {"-k"}, "python -m pytest": {"-k"}, "go test": {"-run", "-p"}, "npm test": set()}
 
 
 def _danger(tester: str, words: list[str]) -> Counter:
-    return Counter(w for w in words if w.split("=")[0] in TESTERS[tester] or w in OUTSIDE)
+    """會刪資料、執行別的程式或碰到工作資料夾外的詞。-- 之後的詞是位置參數（pytest 當成路徑、npm test 交給
+    專案的測試腳本），所以選項只算 -- 之前的；工作資料夾外的路徑（含 --x=/etc 的值）除了上面那些選項的值，哪裡都算。"""
+    cut = words.index("--") if "--" in words and tester != "go test" else len(words)   # go 的 -- 沒驗證過：全算
+    found = Counter()
+    for i, w in enumerate(words):
+        is_value = 0 < i < cut and words[i - 1] in NOT_A_PATH[tester]
+        if (i < cut and w.split("=")[0] in TESTERS[tester]) or (not is_value and (
+                w in OUTSIDE or (w == GO_REMOTE and tester == "go test")
+                or any(v in OUTSIDE or v.startswith("/") for v in w.split("=")[1:]))):
+            found[w] += 1
+    return found
 
 
 @FAST
 @given(st.sampled_from(sorted(TESTERS)), st.lists(st.sampled_from(TEST_WORDS), max_size=4),
        st.lists(st.sampled_from(TEST_WORDS), max_size=4))
 def test_test_command_rules_never_unlock_deleting_or_outside_options(tester, shown_words, later_words):
-    """決定 1：pytest:*、go test:* 只放行一般的測試用法。--basetemp（先清空目錄）、-p、-exec、-toolexec 與
-    工作資料夾外的路徑，使用者沒看過就不放行。"""
+    """決定 1：pytest:*、go test:*、npm test:* 只放行一般的測試用法。--basetemp（先清空目錄）、-p、-exec、-toolexec 與
+    npm test --prefix／-w（換成別的 package.json）與工作資料夾外的路徑，使用者沒看過就不放行。"""
     shown, later = " ".join([tester, *shown_words]), " ".join([tester, *later_words])
     rules = [str(r) for r in PermissionEngine.from_strings(WD, "default").remember(BASH, {"command": shown})]
     assume(rules)

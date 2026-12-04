@@ -116,7 +116,13 @@ def _go_package(word: str) -> bool:
     return (word == "." or word.startswith(("./", ".\\"))) and _relative_inside(word)
 
 
-# 決定 1：測試指令給整個指令的前綴（pytest:*、go test:*），少問幾次。測試碼本身由專案決定（窄前綴也一樣），
+def _script_arg(word: str) -> bool:
+    """位置參數（pytest 的路徑、npm test -- 之後交給專案測試腳本的詞）：詞本身與 = 後面的值都要在工作資料夾內，
+    擋 npm test -- --config=/etc/x 與 pytest -- --rootdir=/。"""
+    return all(_relative_inside(part) for part in word.split("=", 1) if part)
+
+
+# 決定 1：測試指令給整個指令的前綴（pytest:*、go test:*、npm test:*），少問幾次。測試碼本身由專案決定（窄前綴也一樣），
 # 但有些選項會刪資料或執行別的程式：pytest --basetemp=DIR 先清空 DIR、-p 載入任意模組、-c／--rootdir 換設定；
 # go test -exec PROG 用 PROG 執行測試、-toolexec 換掉編譯工具。所以比對時只放行這裡列出的選項與相對路徑。
 # 每一項：(不帶值的選項, 帶值的選項, 單字元選項可以合寫的字元, 位置參數的檢查)。go 的選項寫 - 或 -- 都可以。
@@ -126,15 +132,18 @@ _PYTEST = (
      "--exitfirst", "--quiet", "--verbose", "--cache-clear", "--disable-warnings", "--strict-markers", "--runxfail",
      "--doctest-modules", "--setup-show", "--full-trace"},
     {"-k", "-m", "-n", "-r", "--maxfail", "--durations", "--tb", "--color", "--capture", "--count"},
-    "qvxsl", _relative_inside)
+    "qvxsl", _script_arg)
 _GO_TEST = (
     {"-v", "-race", "-short", "-cover", "-failfast", "-benchmem", "-json"},
     {"-run", "-count", "-timeout", "-bench", "-benchtime", "-p", "-parallel", "-tags", "-skip", "-shuffle", "-cpu",
      "-covermode"},
     "", _go_package)
+# npm test 自己的選項只放行不換資料夾、不換 shell 的幾個：--prefix、-w 會跑另一個 package.json 的測試腳本
+_NPM_TEST = ({"--silent", "-s", "--if-present", "--quiet", "-q"}, set(), "", _script_arg)
 TEST_COMMANDS = {
     ("pytest",): _PYTEST, ("py.test",): _PYTEST, ("python", "-m", "pytest"): _PYTEST,
     ("python3", "-m", "pytest"): _PYTEST, ("py", "-m", "pytest"): _PYTEST, ("go", "test"): _GO_TEST,
+    ("npm", "test"): _NPM_TEST, ("npm", "t"): _NPM_TEST,   # npm t 是 npm test 的別名
 }
 
 
@@ -163,8 +172,10 @@ def plain_test_args(command: list[str], args: list[str]) -> bool:
             opt, eq, _ = w.partition("=")
             opt = "-" + opt.lstrip("-") if go else opt
             if opt in valued:
-                if not eq and next(it, None) is None:
-                    return False
+                if not eq:
+                    value = next(it, None)
+                    if value is None or value.startswith("-"):   # -k --basetemp=src：值像選項時不放行
+                        return False
             elif eq or not (opt in flags or (cluster and (   # pytest 的短選項：-vx 合寫，-rA、-n4 值黏在後面
                     re.fullmatch(f"-[{cluster}]+", opt) or any(len(v) == 2 and opt.startswith(v) for v in valued)))):
                 return False
