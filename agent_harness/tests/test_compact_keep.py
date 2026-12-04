@@ -431,3 +431,12 @@ def test_an_item_that_can_never_fit_is_dropped_first_so_a_small_answer_is_not_lo
     block = kept_context(collect_kept(msgs), 500)
     assert "pytest" in block and "S" * 100 not in block and "R" * 100 not in block
     assert "2 item(s) did not fit" in block and 'skill "tdd"' in block and 'skill "review"' in block
+
+
+@pytest.mark.parametrize("bad", [5, "not a list", [{"question": "q", "options": 7}], [{"question": "q", "options": "ab"}], None])
+def test_malformed_askuser_arguments_in_history_do_not_break_compaction(bad):
+    """本機模型可能送出格式錯誤的 AskUser 參數：工具會回錯誤，但原本的呼叫留在對話裡，之後壓縮照樣要能跑。"""
+    msgs = [_calls_message(("a1", "AskUser", {"questions": bad})),
+            {"role": "tool", "tool_call_id": "a1", "content": "Error: invalid arguments for AskUser"}]
+    [item] = collect_kept(msgs)
+    assert item.kind == "ask" and item.text.startswith("Error:")
