@@ -29,8 +29,8 @@ from ..context.config import user_config_dir
 from ..runtime import events as ev
 from ..tools.files import ignored_dirs
 from .ask_form import QuestionForm, parse_reply, print_question, skipped_answer
-from .keymap import (ESC_TIMEOUT_S, add_prompt_bindings, focus_window, hidden_field, install_vt_parser_guard,
-                     strip_continuation)
+from .keymap import (ESC_TIMEOUT_S, add_edit_bindings, add_prompt_bindings, add_single_line_paste, focus_window,
+                     hidden_field, install_vt_parser_guard, strip_continuation)
 from .steering import InputGuard, SteerInput
 
 FALLBACK_NOTICE = "互動選單未啟用（未安裝 prompt_toolkit）"
@@ -443,11 +443,15 @@ class InputRouter:
         allow_free_text: bool,
     ) -> str:
         from prompt_toolkit.application import Application
+        from prompt_toolkit.buffer import Buffer
+        from prompt_toolkit.filters import Condition
         from prompt_toolkit.key_binding import KeyBindings
-        from prompt_toolkit.layout import Layout
+        from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, VSplit
         from prompt_toolkit.layout.containers import Window
-        from prompt_toolkit.layout.controls import FormattedTextControl
+        from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+        from prompt_toolkit.utils import get_cwidth
 
+        install_vt_parser_guard()
         idx = 0
         if default is not None:
             low_def = default.lower()
@@ -456,7 +460,9 @@ class InputRouter:
                     idx = i
                     break
 
-        state: dict[str, Any] = {"idx": idx, "free_mode": False, "free_buf": "", "result": None, "cancelled": False}
+        state: dict[str, Any] = {"idx": idx, "free_mode": False, "result": None, "cancelled": False}
+        free = Buffer(multiline=False)       # 自由輸入的文字：游標、詞跳轉、復原都由 Buffer 與 keymap 的綁定負責
+        free_mode = Condition(lambda: state["free_mode"])
 
         def render_text():
             frags: list[tuple[str, str]] = [("bold", f"{prompt}\n")]
@@ -464,15 +470,22 @@ class InputRouter:
                 pointer = "❯ " if i == state["idx"] and not state["free_mode"] else "  "
                 style = "reverse" if i == state["idx"] and not state["free_mode"] else ""
                 desc = f" — {ch.description}" if ch.description else ""
-                frags.append((style, f"{pointer}[{ch.key}] {ch.label}{desc}\n"))
-            if state["free_mode"]:
-                frags.append(("bold", f"輸入：{state['free_buf']}█\n"))
-            else:
+                frags.append((style, f"{pointer}[{ch.key}] {ch.label}{desc}"))
+                if i < len(choices) - 1 or not state["free_mode"]:
+                    frags.append(("", "\n"))
+            if not state["free_mode"]:
                 hint = "↑/↓ 移動 · Enter 確認 · 直接按選項鍵"
                 if allow_free_text:
                     hint += " · 按 : 進入自由輸入"
                 frags.append(("fg:#888888", hint))
             return frags
+
+        label = "輸入："
+        options = Window(FormattedTextControl(render_text))
+        free_window = Window(BufferControl(buffer=free), wrap_lines=True, dont_extend_height=True)
+        free_row = ConditionalContainer(
+            VSplit([Window(FormattedTextControl([("bold", label)]), width=get_cwidth(label), dont_extend_width=True),
+                    free_window]), filter=free_mode)
 
         kb = KeyBindings()
         guard = self._active_guard
@@ -496,7 +509,7 @@ class InputRouter:
             if held("\r"):
                 return
             if state["free_mode"]:
-                state["result"] = state["free_buf"].strip()
+                state["result"] = free.text.strip()
             else:
                 state["result"] = choices[state["idx"]].resolved_value()
             event.app.exit()
@@ -511,39 +524,42 @@ class InputRouter:
         def _esc(event):
             if state["free_mode"]:
                 state["free_mode"] = False
-                state["free_buf"] = ""
+                free.reset()                         # 離開自由輸入：欄位回到原本的空白
+                focus_window(event.app, options)
             else:
                 state["cancelled"] = True
                 event.app.exit()
 
-        @kb.add("backspace")
-        def _bs(event):
-            if state["free_mode"] and state["free_buf"]:
-                state["free_buf"] = state["free_buf"][:-1]
-
         @kb.add("<any>")
         def _any(event):
-            ch_in = event.data
-            if not ch_in or len(ch_in) != 1 or ord(ch_in) < 32 or held(ch_in):
-                return
+            data = event.data
             if state["free_mode"]:
-                state["free_buf"] += ch_in
+                # 可印字元（含輸入法一次送來的一段字）插進欄位；其他的鍵（方向鍵、Ctrl+…）是 Buffer 的內建綁定
+                if data and data.isprintable() and not held(data):
+                    free.save_to_undo_stack()
+                    free.insert_text(data)
                 return
-            if allow_free_text and ch_in == ":":
+            if not data or len(data) != 1 or ord(data) < 32 or held(data):
+                return
+            if allow_free_text and data == ":":
                 state["free_mode"] = True
-                state["free_buf"] = ""
+                free.reset()
+                focus_window(event.app, free_window)
                 return
-            matched = _match_choice(ch_in, choices, default=None, allow_free_text=False)
+            matched = _match_choice(data, choices, default=None, allow_free_text=False)
             if matched is not None:
                 state["result"] = matched
                 event.app.exit()
 
+        add_edit_bindings(kb, filter=free_mode)
+        add_single_line_paste(kb, filter=free_mode)
         app = Application(
-            layout=Layout(Window(FormattedTextControl(render_text))),
+            layout=Layout(HSplit([options, free_row]), focused_element=options),
             key_bindings=kb,
             full_screen=False,
             input=self._pt_input, output=self._pt_output,
         )
+        app.timeoutlen = ESC_TIMEOUT_S
         app.run()
         if state["cancelled"]:
             raise EOFError
