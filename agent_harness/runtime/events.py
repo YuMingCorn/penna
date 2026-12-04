@@ -101,12 +101,39 @@ class PermissionDecision(Event):
 
 
 @dataclass(kw_only=True)
-class UserQuestion(Event):
-    """模型用 AskUser 工具問使用者的問題。消費端（終端機或網頁）接著會被 ctx.ask_user 回呼取得答案。
-    options 是 0 到 4 個簡短選項；使用者也可以自己打字回答。"""
-    tool_call_id: str
+class QuestionOption:
+    """AskUser 一個選項：label 是短標籤（回答時回傳的就是它），description 是一行說明（可以留空）。"""
+    label: str
+    description: str = ""
+
+
+@dataclass(kw_only=True)
+class Question:
+    """AskUser 的一個問題。header 是最多 12 個字的短標題（畫面上的分頁標籤，也是回答的名字）；
+    options 是 0 到 4 個選項（沒有選項就是純文字題）；multi_select 表示可以勾選多個。使用者隨時也能自己打字回答。"""
+    header: str
     question: str
-    options: list[str] = field(default_factory=list)
+    options: list[QuestionOption] = field(default_factory=list)
+    multi_select: bool = False
+
+
+@dataclass(kw_only=True)
+class QuestionAnswer:
+    """一個問題的回答：selected 是選了哪些選項的 label，text 是使用者自己打的字（沒有就是 None），
+    skipped 表示使用者略過了這一題（這時 selected 是空的、text 是 None）。"""
+    header: str
+    question: str
+    selected: list[str] = field(default_factory=list)
+    text: str | None = None
+    skipped: bool = False
+
+
+@dataclass(kw_only=True)
+class UserQuestion(Event):
+    """模型用 AskUser 工具問使用者的問題（一次 1 到 4 題）。消費端（終端機或網頁）接著會被 ctx.ask_user 回呼取得答案：
+    每題一個 QuestionAnswer。"""
+    tool_call_id: str
+    questions: list[Question]
     type: ClassVar[str] = "user_question"
 
 

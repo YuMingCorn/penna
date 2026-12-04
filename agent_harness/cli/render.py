@@ -23,6 +23,7 @@ from rich.text import Text
 
 from ..context.state import ReactiveStore, UIState, create_ui_store, update_ui
 from ..runtime import events as ev
+from ..tools.ask_user import call_headers, result_summary
 
 RESULT_PREVIEW_LINES = 4
 DIFF_PREVIEW_LINES = 16
@@ -34,7 +35,7 @@ _GLYPH_FALLBACK = {
     "⏺": "*", "⎿": ">", "✻": "*", "✗": "x", "✓": "+", "✱": "*", "○": "o", "✉": "M",
     "·": ".", "…": "...", "≥": ">=", "≤": "<=", "→": "->", "█": "#", "─": "-",
     "═": "=", "╭": "+", "╮": "+", "╰": "+", "╯": "+", "│": "|", "—": "-",
-    "●": "#", "◎": "-", "■": "#", "❯": ">",
+    "●": "#", "◎": "-", "■": "#", "❯": ">", "✔": "+", "☐": "o", "⊘": "-", "←": "<-",
 }
 
 
@@ -419,8 +420,8 @@ class Renderer:
             line.append(self._prefix(e.agent) + e.name, style="bold cyan")
             if "_raw" in e.args:
                 line.append("(格式錯誤的參數)", style="red")
-            else:
-                line.append(f"({fmt_args(e.args)})")
+            else:   # AskUser 的參數是一大包問題：只顯示各題的標題
+                line.append(f"({(call_headers(e.args) if e.name == 'AskUser' else '') or fmt_args(e.args)})")
             self.console.print(line, soft_wrap=True)
             if self.console.is_terminal:
                 self.print_status(inline=True)
@@ -434,6 +435,8 @@ class Renderer:
             if key in ui.progress:
                 update_ui(self.ui_store, progress={k: v for k, v in ui.progress.items() if k != key})
             lines = e.content.strip().splitlines() or ["(no output)"]
+            if e.name == "AskUser" and (summary := result_summary(e.content)):   # 回答已經由回答者印在畫面上：一行就夠
+                lines = [summary]
             is_diff = (not e.is_error and any(ln.startswith("+++ ") for ln in lines[:4])
                        and any(ln.startswith("@@") for ln in lines))
             if is_diff:

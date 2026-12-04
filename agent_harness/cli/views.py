@@ -297,8 +297,7 @@ def context_parts(ctx: Any, session: Session) -> list[ContextPart]:
     sizes: dict[str, int] = {k: 0 for k in _PART_COLORS}
     for name, text in ctx.system_prompt_blocks():
         sizes[_block_part(name)] += estimate_text(text)
-    hide = ctx.permissions.hidden if ctx.permissions is not None else None
-    for schema in ctx.tools.schemas(include_deferred=False, hide=hide):
+    for schema in ctx.tools.schemas(include_deferred=False, hide=ctx.hides_tool):
         fn = schema.get("function", schema)
         key = "MCP 工具" if str(fn.get("name", "")).startswith("mcp__") else "系統工具"
         sizes[key] += estimate_tokens([schema])

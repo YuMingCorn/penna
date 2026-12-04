@@ -23,6 +23,7 @@ from ..permission.engine import READ_PROBE
 from ..runtime import events as ev
 from ..runtime.executor import PermissionResult
 from ..runtime.loop import query
+from ..tools.ask_user import answers_from_payload
 from ..tools.base import Tool
 from .web_page import PAGE
 
@@ -121,6 +122,13 @@ def plain_file_name(raw: str) -> str:
 
 
 @dataclass
+class PendingQuestion:
+    """頁面正在回答的 AskUser 問題：留著題目，才能檢查頁面送回來的回答是不是這幾題的選項。"""
+    asked: ev.UserQuestion
+    future: asyncio.Future
+
+
+@dataclass
 class WebApp:
     ctx: object
     session: object
@@ -129,10 +137,10 @@ class WebApp:
     run: object = query
     running: asyncio.Task | None = None
     pending: dict[str, asyncio.Future] = field(default_factory=dict)     # 等使用者按允許或拒絕的工具確認（tool_call_id）
-    questions: dict[str, asyncio.Future] = field(default_factory=dict)   # 等使用者回答的 AskUser 問題（tool_call_id）
+    questions: dict[str, PendingQuestion] = field(default_factory=dict)   # 等使用者回答的 AskUser 問題（tool_call_id）
 
     def __post_init__(self) -> None:
-        self.ctx.ask_user = self._ask_user   # 子 agent 與團隊成員在建立時複製它，問題也會送到這一頁
+        self.ctx.ask_user = self._ask_user   # 前景子 agent 在建立時複製它，問題也會送到這一頁
 
     @property
     def url(self) -> str:
@@ -272,10 +280,11 @@ class WebApp:
         finally:
             self.pending.pop(req.tool_call_id, None)
 
-    async def _ask_user(self, q: ev.UserQuestion) -> str | None:
-        """AskUser 的問題已經以 user_question 事件送到頁面；等頁面用 /answer 送回文字。逾時算沒有回答。"""
+    async def _ask_user(self, q: ev.UserQuestion) -> list[ev.QuestionAnswer] | None:
+        """AskUser 的問題已經以 user_question 事件送到頁面；等頁面用 /answer 一次送回所有題目的回答。
+        整組題目共用一個逾時（和確認對話框一樣），逾時算每一題都沒有回答。"""
         future = asyncio.get_running_loop().create_future()
-        self.questions[q.tool_call_id] = future
+        self.questions[q.tool_call_id] = PendingQuestion(q, future)
         try:
             return await asyncio.wait_for(future, PERMISSION_TIMEOUT_S)
         except asyncio.TimeoutError:
@@ -323,14 +332,14 @@ class WebApp:
         data = req.json()
         key = str(data.get("id", ""))
         question = self.questions.get(key)
-        future = question if question is not None else self.pending.get(key)
+        future = question.future if question is not None else self.pending.get(key)
         if future is None or future.done():
             raise HttpError(404, "這個確認已經失效（問題已結束或已停止）")
-        if question is not None:   # 提問用 {id, answer} 回答；{id, allow} 這種確認的格式不能拿來回答它
-            answer = data.get("answer")
-            if not isinstance(answer, str) or not answer.strip():
-                raise HttpError(400, "這是 giga 的提問，請送出文字回答：{id, answer}")
-            future.set_result(answer.strip())
+        if question is not None:   # 提問用 {id, answers} 回答；{id, allow} 這種確認的格式不能拿來回答它
+            answers = answers_from_payload(question.asked.questions, data.get("answers"))
+            if isinstance(answers, str):
+                raise HttpError(400, f"這是 giga 的提問，請送出每一題的回答：{{id, answers}}（{answers}）")
+            future.set_result(answers)
         elif data.get("allow"):
             future.set_result(PermissionResult(True, remember=bool(data.get("always"))))
         else:

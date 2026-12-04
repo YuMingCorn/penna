@@ -23,7 +23,9 @@ from rich.console import Console
 from rich.text import Text
 
 from ..context.config import user_config_dir
+from ..runtime import events as ev
 from ..tools.files import ignored_dirs
+from .ask_form import parse_reply, print_question, skipped_answer
 
 FALLBACK_NOTICE = "互動選單未啟用（未安裝 prompt_toolkit）"
 
@@ -341,8 +343,9 @@ class InputRouter:
             break
         return "\n".join(lines)
 
-    async def ask(self, prompt: str) -> str:
-        """權限詢問或其他單行輸入：印出提示並拿下一行。"""
+    async def ask(self, prompt: str, *, eof_ends_input: bool = True) -> str:
+        """權限詢問或其他單行輸入：印出提示並拿下一行。
+        eof_ends_input=False：這一行上的 Ctrl-D 只表示「這個問題不回答」（AskUser 的問題），不會讓整個輸入層結束。"""
         if self.eof:
             raise EOFError
         if self.screen is not None:
@@ -353,7 +356,8 @@ class InputRouter:
             except KeyboardInterrupt as exc:
                 raise EOFError from exc
             except EOFError:
-                self.eof = True
+                if eof_ends_input:
+                    self.eof = True
                 raise
         if self.console is not None:
             self.console.print(prompt, end="")
@@ -540,6 +544,23 @@ class InputRouter:
                 return matched
             if self.console is not None:
                 self.console.print(Text(f"  請輸入有效選項（1-{len(choices)} 或 {keys_hint}）", style="yellow"))
+
+    async def ask_questions(self, questions: list[ev.Question], *, who: str = "giga") -> list[ev.QuestionAnswer]:
+        """AskUser：向使用者問一組題目，每題回傳一個回答。使用者略過（留空、Esc、Ctrl-D）或輸入已經結束的題目標成略過；
+        這裡的 Ctrl-D 只表示略過這一題，不會讓整個輸入層結束，也不丟 EOFError。"""
+        answers: list[ev.QuestionAnswer] = []
+        for index, q in enumerate(questions, 1):
+            if self.eof:
+                answers.append(skipped_answer(q))
+                continue
+            print_question(self.console, who, index, len(questions), q)
+            try:
+                raw = await self.ask("  你的回答：", eof_ends_input=False)
+            except EOFError:
+                answers.append(skipped_answer(q))
+                continue
+            answers.append(parse_reply(raw, q))
+        return answers
 
     async def open_panel(self, panel: Any) -> bool:
         """開啟 Settings 頁（cli/panel.py）直到使用者關閉；沒有互動終端機時回傳 False，呼叫端改印靜態內容。"""

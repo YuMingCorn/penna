@@ -9,7 +9,8 @@
 送出 RepetitionWarning 並跑 RepetitionDetected hook，然後以 error 結束。
 需要使用者確認時，先送出 PermissionRequest 事件並跑 PermissionRequest hook（可直接 allow／deny）；hook 沒決定時
 跑 Notification hook，再 await `can_use_tool` 回呼；沒有回呼（非互動模式）就一律拒絕。
-模型用 AskUser 工具問使用者時，問題以 UserQuestion 事件送出並 await `ctx.ask_user` 回呼；沒有回呼就立刻回覆沒有使用者可以回答。
+模型用 AskUser 工具問使用者時，問題以 UserQuestion 事件送出並 await `ctx.ask_user` 回呼；沒有回呼（-p、評審、背景子 agent、團隊成員）時
+AskUser 不送給模型，模型照樣呼叫它也立刻得到「沒有使用者可以回答」。
 中斷一律是取消這個產生器所在的 asyncio task：已完成的工具結果寫回對話，Done(stop_reason="interrupted") 只寫進存檔
 （產生器已被取消，送不出去），然後重新丟出 CancelledError。
 Stop hook 連續擋下達 max_stop_continuations 次仍不放行時，以 stop_blocked 結束，不當成完成。
@@ -66,7 +67,7 @@ __all__ = ["AgentContext", "AskUserFn", "CanUseTool", "EventQueue", "PermissionR
 
 DEFAULT_MAX_DEPTH = 3
 CanUseTool = Callable[[ev.PermissionRequest], Awaitable[PermissionResult]]
-AskUserFn = Callable[[ev.UserQuestion], Awaitable[str | None]]   # 使用者的回答；None = 使用者沒有回答
+AskUserFn = Callable[[ev.UserQuestion], Awaitable[list[ev.QuestionAnswer] | None]]   # 每題一個回答；None = 全都沒有回答
 _TASK_OWNER_IDS = itertools.count(1)
 
 
@@ -91,7 +92,7 @@ class AgentContext:
     team: object | None = None
     inbox: Callable[[], list] | None = None
     steer: Callable[[], list[str]] | None = None
-    ask_user: AskUserFn | None = None    # AskUser 工具的答案來源；None（例如 -p 單次執行）= 沒有使用者可以回答
+    ask_user: AskUserFn | None = None    # AskUser 工具的答案來源；None（例如 -p 單次執行）= 沒有使用者可以回答，也不送這個工具給模型
     worktrees: object | None = None
     language: str = DEFAULT_LANGUAGE
     profile: str = "coding"
@@ -237,6 +238,13 @@ class AgentContext:
             background_tasks=self.background_tasks,
         )
 
+    def hides_tool(self, tool) -> bool:
+        """這個工具不送給模型：被沒有範圍的 deny 規則整個擋掉，或它要有人回答（AskUser）而這個 agent 沒有回答者。
+        只管送給模型的清單；模型照樣呼叫時由工具自己回覆（AskUser 回「沒有使用者可以回答」）。"""
+        if tool.needs_user and self.ask_user is None:
+            return True
+        return self.permissions is not None and self.permissions.hidden(tool)
+
     def enable_subagents(self, max_turns: int = 50) -> None:
         from ..task.subagent import agent_tool
         self.tools.add(agent_tool(max_turns))
@@ -262,7 +270,7 @@ class AgentContext:
             blocks.append(("額外上下文（system_prompt_extra）", self.system_prompt_extra.strip()))
         if self.hook_context.strip():
             blocks.append(("SessionStart hook 上下文", self.hook_context.strip()))
-        deferred = self.tools.deferred_catalog(self.permissions.hidden if self.permissions is not None else None)
+        deferred = self.tools.deferred_catalog(self.hides_tool)
         if deferred:
             names = ", ".join(tname for tname, _ in deferred)
             blocks.append(("延遲載入工具目錄", f"<deferred-tools>Load via ToolSearch: {names}</deferred-tools>"))
@@ -715,8 +723,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
             async for e in _compact(ctx, session, tokens, prompt):
                 yield out(e)
             messages = [{"role": "system", "content": ctx.system_prompt()}] + session.model_messages()
-            perms = getattr(ctx, "permissions", None)
-            schemas = ctx.tools.schemas(include_deferred=False, hide=perms.hidden if perms is not None else None)
+            schemas = ctx.tools.schemas(include_deferred=False, hide=ctx.hides_tool)
             results, hook_events = await run_hooks(ctx, session, "ModelRequest", turn=turns,
                                                    message_count=len(messages), tool_count=len(schemas))
             for e in hook_events:

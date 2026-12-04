@@ -20,6 +20,20 @@ main{display:flex;flex-direction:column;min-width:0;border-right:1px solid var(-
 .ask code{display:block;white-space:pre-wrap;font-size:13px;margin:6px 0}
 .ask .opts button{margin:4px 6px 4px 0}
 .ask input{display:block;width:100%;margin:6px 0;font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px}
+.ask .q-who{font-size:13px;color:var(--warn);margin-bottom:6px}
+.ask .q-chips{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
+.ask .chip{padding:2px 10px;border-radius:12px;font-size:13px;background:#fff;margin:0}
+.ask .chip.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.ask .q-title{font-weight:600;margin:4px 0 6px;white-space:pre-wrap}
+.ask .opt{display:block;padding:4px 6px;border-radius:6px;cursor:pointer}
+.ask .opt:hover{background:#fff1a8}
+.ask .opt input[type=radio],.ask .opt input[type=checkbox]{display:inline;width:auto;margin:0 8px 0 0}
+.ask .opt input.q-text{display:inline-block;width:calc(100% - 90px);margin:0}
+.ask .d{display:block;margin-left:26px;color:var(--muted);font-size:13px}
+.ask .q-nav{margin-top:8px}.ask .q-nav button{margin-right:6px}
+.ask .q-hint{color:var(--muted);font-size:12px;margin-top:6px}
+.ask .q-err{color:var(--bad);font-size:13px;margin-top:6px}
+.ask .rev{margin:4px 0}
 .ask table{border-collapse:collapse;margin:6px 0;font-size:13px}.ask td{border:1px solid var(--line);padding:2px 6px}
 .ask details{margin:4px 0 8px;font-size:13px}.ask summary{cursor:pointer;color:var(--muted)}
 form{display:flex;gap:8px;padding:12px 20px;border-top:1px solid var(--line)}
@@ -303,28 +317,115 @@ function askCard(e) {
   const no = document.createElement("button"); no.textContent = "拒絕"; no.onclick = () => answer(false, false);
   card.appendChild(no);
 }
-// 提問卡片：模型用 AskUser 問的問題。每個選項一個按鈕，也可以自己打字；回答後整張卡片停用。
+// 提問卡片：模型用 AskUser 問的問題。版面照 Claude Code：最上面一排題目標籤（答完打勾），最後一步是「送出」；
+// 選項有編號、說明淡色接在標籤下面，多選用核取方塊，最後一列可以自己輸入。送出後整張卡片換成回答摘要。
 function questionCard(e) {
-  const card = add("ask", ""), title = document.createElement("div"), opts = document.createElement("div");
-  title.textContent = (e.agent && e.agent !== "lead" ? e.agent : "giga") + " 想問你：" + e.question;
-  opts.className = "opts";
-  const box = document.createElement("input"), send = document.createElement("button");
-  box.type = "text"; box.placeholder = e.options && e.options.length ? "或自己打字回答" : "在這裡打字回答";
-  send.textContent = "送出回答"; send.className = "primary";
-  const answer = async (value) => {
-    value = value.trim(); if (!value) return;
-    for (const el of card.querySelectorAll("button, input")) el.disabled = true;
-    let r;
-    try { r = await fetch("/answer", {method: "POST", headers: H, body: JSON.stringify({id: e.tool_call_id, answer: value})}); }
-    catch { title.textContent += "（沒有送出：連不上 giga，請確認它還在執行後重新整理頁面）"; return; }
-    title.textContent += !r.ok ? "（這個提問已失效）" : "（已回答：" + clip(value, 100) + "）";
+  const qs = (Array.isArray(e.questions) ? e.questions : []).map((q) => ({
+    header: String(q.header || ""), question: String(q.question || ""), multi: q.multi_select === true,
+    options: (Array.isArray(q.options) ? q.options : []).map((o) => ({label: String(o.label || ""), description: String(o.description || "")}))}));
+  const who = e.agent && e.agent !== "lead" ? e.agent : "giga";
+  const card = add("ask", "");
+  const steps = qs.length > 1 || (qs.length === 1 && qs[0].multi);   // 只有一題單選：選了就送出，沒有分頁和送出這一步
+  const st = qs.map(() => ({picked: [], text: "", skipped: false}));
+  let tab = 0, busy = false, error = "";
+  const has = (i) => st[i].picked.length > 0 || st[i].text.trim() !== "";
+  const mark = (i) => st[i].skipped ? "⊘" : has(i) ? "✔" : "☐";
+  const say = (i) => !has(i) ? "略過" : st[i].picked.concat(st[i].text.trim() ? [st[i].text.trim()] : []).join("、");
+  const el = (tag, cls, txt) => {
+    const x = document.createElement(tag); if (cls) x.className = cls; if (txt !== undefined) x.textContent = txt; return x;
   };
-  for (const opt of Array.isArray(e.options) ? e.options : []) {
-    const b = document.createElement("button"); b.textContent = opt; b.onclick = () => answer(opt); opts.appendChild(b);
+  const payload = () => qs.map((q, i) => has(i) && !st[i].skipped
+    ? {selected: st[i].picked, text: st[i].text.trim() || null, skipped: false} : {selected: [], text: null, skipped: true});
+  const barHost = el("div", "q-chips");
+  function drawBar() {
+    barHost.replaceChildren();
+    qs.forEach((q, i) => {
+      const b = el("button", "chip" + (tab === i ? " on" : ""), mark(i) + " " + q.header);
+      b.type = "button"; b.onclick = () => go(i); barHost.appendChild(b);
+    });
+    const done = qs.every((_, i) => has(i) || st[i].skipped);
+    const s = el("button", "chip" + (tab === qs.length ? " on" : ""), (done ? "✔ " : "") + "送出");
+    s.type = "button"; s.onclick = () => go(qs.length); barHost.appendChild(s);
   }
-  send.onclick = () => answer(box.value);
-  box.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.isComposing) { ev.preventDefault(); answer(box.value); } });
-  card.append(title, opts, box, send); box.focus();
+  function go(n) { tab = Math.max(0, Math.min(n, qs.length)); error = ""; render(); }
+  function next(i) { if (steps) go(i + 1); else submit(false); }
+  function skip(i) { st[i].picked = []; st[i].text = ""; st[i].skipped = true; next(i); }
+  function summary(lead) {
+    card.replaceChildren(el("div", "q-who", lead));
+    qs.forEach((q, i) => card.appendChild(el("div", "rev", (st[i].skipped || !has(i) ? "⊘ " : "✔ ") + q.header + "：" + say(i))));
+  }
+  async function submit(cancel) {
+    if (busy) return;
+    if (cancel) st.forEach((s) => { s.picked = []; s.text = ""; s.skipped = true; });
+    busy = true;
+    for (const x of card.querySelectorAll("button, input")) x.disabled = true;
+    let r;
+    try { r = await fetch("/answer", {method: "POST", headers: H, body: JSON.stringify({id: e.tool_call_id, answers: payload()})}); }
+    catch { busy = false; error = "沒有送出：連不上 giga，請確認它還在執行後再試一次"; render(); return; }
+    summary(who + " 問過你" + (r.ok ? "" : "（這個提問已失效）"));
+  }
+  function renderQuestion(i) {
+    const q = qs[i], s = st[i], boxes = [];
+    card.appendChild(el("div", "q-title", q.question + (q.multi ? "（可多選）" : "")));
+    q.options.forEach((o, k) => {
+      const row = el("label", "opt"), box = el("input");
+      box.type = q.multi ? "checkbox" : "radio"; box.name = "q" + i; box.checked = s.picked.includes(o.label);
+      box.addEventListener("change", () => {
+        s.skipped = false;
+        if (q.multi) s.picked = box.checked ? s.picked.concat([o.label]) : s.picked.filter((x) => x !== o.label);
+        else { s.picked = [o.label]; s.text = ""; typed.value = ""; other.checked = false; }
+        drawBar();
+        if (!q.multi) next(i);
+      });
+      boxes.push(box); row.append(box, el("span", "", (k + 1) + ". " + o.label));
+      if (o.description) row.appendChild(el("span", "d", o.description));
+      card.appendChild(row);
+    });
+    const row = el("label", "opt"), other = el("input"), typed = el("input", "q-text");
+    other.type = q.multi ? "checkbox" : "radio"; other.name = "q" + i; other.disabled = true; other.checked = s.text.trim() !== "";
+    typed.type = "text"; typed.value = s.text; typed.placeholder = "自己輸入答案…";
+    typed.addEventListener("input", () => {
+      s.text = typed.value; s.skipped = false; other.checked = s.text.trim() !== "";
+      if (!q.multi && other.checked) { s.picked = []; for (const b of boxes) b.checked = false; }
+      drawBar();
+    });
+    typed.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.isComposing) { ev.preventDefault(); if (has(i)) next(i); }
+    });
+    row.append(other, typed); card.appendChild(row);
+    const nav = el("div", "q-nav");
+    const addBtn = (label, cls, fn) => { const b = el("button", cls, label); b.type = "button"; b.onclick = fn; nav.appendChild(b); };
+    if (steps && i > 0) addBtn("← 上一題", "", () => go(i - 1));
+    addBtn("略過這題", "", () => skip(i));
+    if (steps) addBtn(i + 1 < qs.length ? "下一題 →" : "檢查回答 →", "primary", () => go(i + 1));
+    else addBtn("送出回答", "primary", () => { if (has(i)) submit(false); });
+    card.append(nav, el("div", "q-hint", (steps ? "←/→ 切換題目 · " : "") + "點選項回答，也可以自己輸入 · Enter 確認 · Esc 略過這題"));
+  }
+  function renderReview() {
+    card.appendChild(el("div", "q-title", "確認你的回答"));
+    qs.forEach((q, i) => {
+      const r = el("div", "rev"); r.appendChild(el("div", "", "● " + q.header + "：" + q.question));
+      r.appendChild(el("div", "d", "→ " + (has(i) && !st[i].skipped ? say(i) : "（略過）"))); card.appendChild(r);
+    });
+    card.appendChild(el("div", "q-hint", "確定要送出這些回答嗎？沒回答的題目會當作略過。"));
+    const nav = el("div", "q-nav"), ok = el("button", "primary", "送出回答"), no = el("button", "", "取消（全部略過）");
+    ok.type = no.type = "button"; ok.onclick = () => submit(false); no.onclick = () => submit(true); nav.append(ok, no); card.appendChild(nav);
+  }
+  function render() {
+    card.replaceChildren(el("div", "q-who", who + " 想問你"));
+    if (steps) { drawBar(); card.appendChild(barHost); }
+    if (tab < qs.length) renderQuestion(tab); else renderReview();
+    if (error) card.appendChild(el("div", "q-err", error));
+  }
+  card.addEventListener("keydown", (ev) => {   // 打字、選單選項上的方向鍵照瀏覽器原本的行為，只有在按鈕上才切換題目
+    if (busy) return;
+    if (ev.key === "Escape" && tab < qs.length) { ev.preventDefault(); skip(tab); }
+    else if (steps && ev.target.tagName !== "INPUT") {
+      if (ev.key === "ArrowRight") go(tab + 1);
+      else if (ev.key === "ArrowLeft") go(tab - 1);
+    }
+  });
+  render();
 }
 function handle(e) {
   if (e.agent && e.agent !== "lead" && e.type !== "permission_request" && e.type !== "user_question") return;

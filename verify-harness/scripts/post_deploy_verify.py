@@ -6,7 +6,8 @@ X-Giga-Token or ?t=), a Host check and an Origin check. Routes (web.py:184-186):
   GET /            page (no token needed)          GET /files       visible files of the workdir
   GET /download    ?name=<plain file name>         POST /upload     body = bytes, header X-Filename
   POST /ask        {"prompt": ...} -> NDJSON event stream; 409 while a run is going
-  POST /answer     {"id", "allow", "always"} for a permission card, {"id", "answer"} for an AskUser question
+  POST /answer     {"id", "allow", "always"} for a permission card, {"id", "answers": [{selected, text, skipped}]}
+                   (one entry per question) for an AskUser question
   POST /stop       cancels the run and every pending card
 
 Two modes:
@@ -560,9 +561,12 @@ def t_stop(R: Results, T: Target, E: Env) -> None:
 
 
 def t_ask_user(R: Results, T: Target, E: Env) -> None:
-    R.test("ask_user_answer_shape", "an AskUser question accepts only {id, answer}: a permission-shaped answer or an "
-                                    "empty text is 400, the first real answer wins, a second is 404")
-    E.stub.push(_tool_turn("call_q_1", "AskUser", {"question": "Which colour?", "options": ["red", "blue"]}),
+    R.test("ask_user_answer_shape", "an AskUser question accepts only {id, answers: [...]}: a permission-shaped answer, "
+                                    "a blank entry or an option that is not offered is 400, the first real answer wins, "
+                                    "a second is 404")
+    E.stub.push(_tool_turn("call_q_1", "AskUser", {"questions": [{
+        "header": "Colour", "question": "Which colour?",
+        "options": [{"label": "red", "description": "warm"}, {"label": "blue", "description": "cool"}]}]}),
                 {"text": "Noted."})
     n_model = len(E.stub.requests)
     s = AskStream(T, "Ask me a colour.")
@@ -571,11 +575,16 @@ def t_ask_user(R: Results, T: Target, E: Env) -> None:
     if q is None:
         return
     qid = q.get("tool_call_id")
+    def pick(*labels: str) -> dict:
+        return {"id": qid, "answers": [{"selected": list(labels), "text": None, "skipped": False}]}
+
     for label, payload, want in [("permission shape {allow: true}", {"id": qid, "allow": True}, 400),
-                                 ("blank answer", {"id": qid, "answer": "   "}, 400),
-                                 ("non-string answer", {"id": qid, "answer": 7}, 400),
-                                 ("real answer", {"id": qid, "answer": "blue"}, 200),
-                                 ("second answer", {"id": qid, "answer": "red"}, 404)]:
+                                 ("blank answer", {"id": qid, "answers": [{"selected": [], "text": "   ",
+                                                                           "skipped": False}]}, 400),
+                                 ("non-list answers", {"id": qid, "answers": 7}, 400),
+                                 ("option that is not offered", pick("green"), 400),
+                                 ("real answer", pick("blue"), 200),
+                                 ("second answer", pick("red"), 404)]:
         r = T.post_json("/answer", payload)
         R.check(f"{label} -> {want}", r.status == want, r)
     R.check("run finishes", s.wait_for("done", 60) is not None, s.events[-2:])

@@ -30,6 +30,7 @@ from ..cli.input_layer import Choice, InputRouter, make_history
 from ..task.store import TaskStore
 from ..task.team import Team
 from ..task.worktree import WorktreeManager
+from ..tools.ask_user import answer_text
 from ..tools.browser import BrowserSession, PlaywrightBackend
 from ..context.config import (PROFILE_NAMES, PROFILE_REGISTRY, Config, apply_config_overrides, apply_model_profile,
                               compaction_for, env_explicit_profile_fields, init_user_env, load_env,
@@ -361,23 +362,19 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
 
 
 def make_user_asker(console: Console, renderer: Renderer, router: InputRouter, lock: asyncio.Lock):
-    """AskUser 工具在終端機的回答者：印出問題，選項做成選單（也可以自己打字）；沒有選項就直接問。
-    輸入結束或 Ctrl-C（EOFError）、留空都算沒有回答，回傳 None。"""
+    """AskUser 工具在終端機的回答者：把一組題目交給輸入層問（選項、多選、自己打字），回傳每題一個回答。
+    和權限確認共用同一把鎖，所以子 agent 的問題不會插進正在等回答的確認提示中間，畫面上標明是誰在問。
+    使用者略過（留空、Esc、Ctrl-D）的題目標成略過；問完把每題的回答印一行，對話紀錄裡留得下來。"""
 
-    async def ask_user(q: ev.UserQuestion) -> str | None:
+    async def ask_user(q: ev.UserQuestion) -> list[ev.QuestionAnswer]:
         async with lock:
             renderer.end_stream()
             who = "giga" if q.agent == "lead" else q.agent
-            console.print(Text(f"  {who} 想問你：{q.question}", style="cyan"), soft_wrap=True)
-            try:
-                if q.options:
-                    choices = [Choice(str(i), opt, value=opt) for i, opt in enumerate(q.options, 1)]
-                    ans = await router.ask_choice("  你的回答（選一個選項，或自己輸入答案）", choices, allow_free_text=True)
-                else:
-                    ans = await router.ask_text("  你的回答")
-            except EOFError:
-                return None
-        return ans.strip() or None
+            answers = await router.ask_questions(q.questions, who=who)
+            for a in answers:
+                mark = "⊘" if a.skipped else "✔"
+                console.print(Text(safe(console, f"  {mark} {a.header}：{answer_text(a)}"), style="dim"), soft_wrap=True)
+        return answers
     return ask_user
 
 
