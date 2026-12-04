@@ -271,13 +271,17 @@ async def wait_prompt_or_mail(router: InputRouter, team: Team | None) -> tuple[s
         waits.add(mail)
     try:
         await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
-    finally:
+    except BaseException:
         for t in waits:
-            if not t.done():
-                t.cancel()
-    if getter.done() and not getter.cancelled():
+            t.cancel()
+        raise
+    if getter.done():
+        if mail is not None:
+            mail.cancel()
         return "line", getter.result()   # EOFError 會在這裡拋出
-    return "mail", None
+    # 信先到：主提示要真的關掉（不只取消 task），否則它和接著開的輸入框會搶鍵盤。剛好送出的那一行照常處理，信留到下一輪
+    line = await router.close_idle_prompt(getter)
+    return ("line", line) if line is not None else ("mail", None)
 
 
 CYCLE_MODES = ("default", "acceptEdits", "plan")

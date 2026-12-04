@@ -250,6 +250,10 @@ class SteerInput:
             return str(self._session.default_buffer.text)
         return self._draft_text
 
+    def keep_draft(self, text: str) -> None:
+        """別處收起來的半行字（例如被信件關掉的主提示）：輸入框下次開起來時接著用。"""
+        self._draft_text, self._draft_cursor = text, len(text)
+
     def take_carry(self) -> str:
         """請求結束時還沒送出的草稿：交給下一個主提示當預設文字（只帶一次）。"""
         text, self._draft_text, self._draft_cursor = self._draft_text, "", 0

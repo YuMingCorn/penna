@@ -591,3 +591,71 @@ async def test_menus_that_nobody_took_over_from_the_input_line_react_at_once():
         router = tty_router(pipe)
         keys(pipe, "n")
         assert await asyncio.wait_for(router.ask_choice("允許？", CHOICES, default="y"), 5) == "n"
+
+
+# ---- 團隊模式：信件叫醒 lead 時，閒置的主提示要真的關掉 ------------------------------------
+
+class _Box:
+    def __init__(self) -> None:
+        self.arrived = asyncio.Event()
+
+    async def wait(self) -> None:
+        await self.arrived.wait()
+
+    def pending(self) -> int:
+        return 1
+
+
+class _Team:
+    def __init__(self) -> None:
+        self.box = _Box()
+
+    def mailbox(self, name: str) -> _Box:
+        return self.box
+
+
+@pytest.mark.asyncio
+async def test_mail_closes_the_idle_prompt_so_only_the_steering_line_reads_the_keyboard():
+    """主提示在 executor 執行緒讀鍵盤。以前信件先到時只取消等它的 task，那個執行緒上的提示還開著；
+    接著 lead 處理信件、輸入框也開起來，兩個讀者搶同一個鍵盤。現在主提示會真的關掉，打到一半的字改由輸入框接著用。"""
+    from prompt_toolkit import PromptSession
+
+    from agent_harness.cli.app import wait_prompt_or_mail
+
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe)
+        idle = PromptSession(input=pipe, output=DummyOutput())
+        router._tty_session = idle
+        team = _Team()
+        waiting = asyncio.create_task(wait_prompt_or_mail(router, team))
+        await until(lambda: idle.app.is_running)
+        keys(pipe, "寫一半")
+        await until(lambda: idle.default_buffer.text == "寫一半")
+        team.box.arrived.set()
+        assert await asyncio.wait_for(waiting, 5) == ("mail", None)
+        assert not idle.app.is_running                    # 舊提示已經關掉，不再讀鍵盤
+        async with router.steering():                      # lead 處理信件：輸入框開起來，帶著剛才的草稿
+            await live(router)
+            assert router.steer_draft == "寫一半"
+            keys(pipe, "的句子\r")
+            await until(lambda: router.prompts.qsize() == 1)
+            assert router.drain_steer() == ["寫一半的句子"]
+
+
+@pytest.mark.asyncio
+async def test_a_line_sent_just_as_the_mail_arrives_is_kept():
+    """信和 Enter 幾乎同時到：已經送出的那一行要照常處理，不能因為信先被看到就丟掉；還沒開的主提示也不再開。"""
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe)
+        getter = asyncio.get_running_loop().create_future()
+        asyncio.get_running_loop().call_later(0.05, getter.set_result, "剛送出的一行")
+        assert await router.close_idle_prompt(getter) == "剛送出的一行"
+        assert router._idle_closed is False
+
+
+@pytest.mark.asyncio
+async def test_without_a_terminal_closing_the_idle_prompt_only_cancels_the_wait():
+    router = InputRouter(Console(file=io.StringIO()), stdin=io.StringIO())
+    getter = asyncio.get_running_loop().create_future()
+    assert await router.close_idle_prompt(getter) is None
+    assert getter.cancelled()
