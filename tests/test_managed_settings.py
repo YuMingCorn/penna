@@ -302,6 +302,39 @@ def test_broken_managed_file_stops_startup(tmp_path, managed, monkeypatch):
         _build(tmp_path, monkeypatch)
 
 
+@pytest.fixture
+def legacy(tmp_path, monkeypatch):
+    path = tmp_path / "ProgramData" / "giga" / "managed-settings.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"permissions": {"deny": ["Bash"]}}), encoding="utf-8")
+    monkeypatch.setattr("penna.context.settings.legacy_managed_settings_path", lambda: path)
+    return path
+
+
+def test_the_pre_rename_managed_file_stops_startup(tmp_path, managed, legacy, monkeypatch):
+    s = load_settings(tmp_path, home=tmp_path / "home")
+    assert str(legacy) in s.managed_error and {"bypassPermissions", "dontAsk", "auto"} <= s.disabled_modes
+    with pytest.raises(SystemExit, match="改名前的管理員設定檔位置"):
+        _build(tmp_path, monkeypatch)
+
+
+def test_the_pre_rename_file_still_stops_startup_after_the_new_file_exists(tmp_path, managed, legacy):
+    managed({"permissions": {"deny": ["Bash"]}})
+    assert str(legacy) in load_settings(tmp_path, home=tmp_path / "home").managed_error
+
+
+def test_an_explicit_managed_file_ignores_the_pre_rename_location(tmp_path, managed, legacy):
+    path = managed({"permissions": {"deny": ["Bash"]}})
+    assert not load_settings(tmp_path, home=tmp_path / "home", managed=path).managed_error
+
+
+def test_admin_check_reports_the_pre_rename_file(managed, legacy):
+    from penna.cli.admin import check
+    buf = io.StringIO()
+    assert check(None, Console(file=buf, width=300)) == 1
+    assert "penna 會拒絕啟動" in buf.getvalue() and "改名前" in buf.getvalue()
+
+
 def test_rejected_settings_file_contributes_no_rules(tmp_path, managed):
     managed({})
     _local(tmp_path, {"permissions": {"allow": ["Bash"], "deny": "WebFetch"}})

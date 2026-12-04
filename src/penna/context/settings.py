@@ -38,6 +38,12 @@ def managed_settings_path() -> Path:
     return Path("/etc/penna/managed-settings.json")
 
 
+def legacy_managed_settings_path() -> Path:
+    """改名前（giga）的管理員設定檔位置。penna 不讀它；檔案還在代表管理員的規則還沒搬過來，
+    照常啟動就等於悄悄拿掉那些規則，所以 load_settings 會從嚴並讓 CLI 拒絕啟動。"""
+    return managed_settings_path().parents[1] / "giga" / "managed-settings.json"
+
+
 def settings_files(workdir: Path, home: Path | None = None) -> list[Path]:
     home = home or Path.home()
     return [home / ".agent/settings.json",
@@ -434,6 +440,11 @@ def load_settings(workdir: Path, home: Path | None = None, managed: Path | None 
     """讀取所有層的設定。restrict_project：專案層（project、local 與 mcp.json）不載入啟動風險項目
     （見 _strip_project_risks），略過了什麼記在 skipped；使用者層與管理員設定不受影響。"""
     s = Settings()
+    if managed is None:
+        legacy = legacy_managed_settings_path()
+        if legacy.is_file():
+            _fail_closed(s, f"{legacy}：這是改名前的管理員設定檔位置，penna 不再讀取；"
+                            f"請管理員把它搬到 {managed_settings_path()}")
     managed = managed or managed_settings_path()
     layers = [*zip(SCOPES, settings_files(Path(workdir), home)), ("managed", managed)]
     for scope, path in layers:

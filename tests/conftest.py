@@ -10,6 +10,8 @@ def _no_machine_managed_settings(tmp_path_factory, monkeypatch):
     """開發機上若真的有管理員設定檔，不讓它影響測試；要測時由測試自己指向檔案。"""
     missing = tmp_path_factory.getbasetemp() / "no-managed-settings.json"
     monkeypatch.setattr("penna.context.settings.managed_settings_path", lambda: missing)
+    monkeypatch.setattr("penna.context.settings.legacy_managed_settings_path",
+                        lambda: tmp_path_factory.getbasetemp() / "no-legacy-managed-settings.json")
 
 
 @pytest.fixture(autouse=True)
