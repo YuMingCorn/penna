@@ -54,7 +54,7 @@ def test_imports_expand_and_skip_code(tree, tmp_path):
 def test_prompt_contains_instructions_in_priority_order(tree):
     home, repo, sub = tree
     p = ProjectContext.load(sub, home)
-    text_ = p.prompt_sections()
+    text_ = "\n\n".join(t for _, t in p.section_texts())
     order = [text_.index(x) for x in ("使用者層", "repo .agent AGENTS", "repo AGENTS", "風格：snake_case", "sub：這裡是前端")]
     assert order == sorted(order) and "以後面的為準" in text_
 
@@ -147,7 +147,7 @@ async def test_memory_update_and_delete_keep_index_clean(tree):
     assert "[b](b.md)" in (home / ".agent/memory/MEMORY.md").read_text(encoding="utf-8")
     out = await mem.run({"command": "delete", "name": "a"}, tctx)
     assert "Deleted" in out.content and "[a](a.md)" not in (repo / ".agent/memory/MEMORY.md").read_text(encoding="utf-8")
-    sections = project.prompt_sections()
+    sections = "\n\n".join(t for _, t in project.section_texts())
     assert 'scope="user"' in sections and "bb" in sections
 
 
@@ -157,5 +157,5 @@ def test_memory_index_line_limit(tree):
     d.mkdir(parents=True)
     (d / "MEMORY.md").write_text("\n".join(f"- [m{i}](m{i}.md) — x" for i in range(10)), encoding="utf-8")
     p = ProjectContext.load(repo, home, max_memory_index_lines=3)
-    s = p.prompt_sections()
+    s = "\n\n".join(t for _, t in p.section_texts())
     assert "m2" in s and "m3" not in s and "還有 7 行" in s

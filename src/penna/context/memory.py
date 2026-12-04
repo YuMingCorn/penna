@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from ..runtime import events as ev
-from .project import memory_dirs, parse_frontmatter, strip_frontmatter, team_memory_dir
+from .project import memory_dirs, parse_frontmatter, strip_frontmatter
 
 Scope = Literal["project", "user", "team"]
 SCOPES = ("project", "user", "team")
@@ -32,9 +32,6 @@ INDEX_NAME = "MEMORY.md"
 TRUE_WORDS = ("true", "yes", "1", "on")
 # IO_REPARSE_TAG_SYMLINK、IO_REPARSE_TAG_MOUNT_POINT（junction）；stat 模組只在 Windows 上提供這兩個常數
 LINK_REPARSE_TAGS = (0xA000000C, 0xA0000003)
-
-__all__ = ["MemoryEntry", "MemorySelection", "memory_dirs", "team_memory_dir", "parse_tags", "scan_memories",
-           "scan_memory_dirs", "select_relevant_memories", "keyword_select", "render_selected_memories"]
 
 
 @dataclass(frozen=True)

@@ -32,7 +32,7 @@ import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .memory import MemoryEntry
@@ -504,16 +504,9 @@ class ProjectContext:
         self.errors.extend(e for e in found if e not in self.errors)
         return self.memories
 
-    async def relevant_memories(self, user_prompt: str, model: Any = None, max_selected: int = 5) -> str:
-        """依使用者輸入挑出相關記憶，回傳 <selected-memories> 區塊（沒有時回傳空字串）。"""
-        from .memory import render_selected_memories, select_relevant_memories
-
-        picked = await select_relevant_memories(self.memories, user_prompt, model, max_selected)
-        return render_selected_memories(picked.entries)
-
     def section_texts(self, tool_names: Iterable[str] | None = None) -> list[tuple[str, str]]:
-        """專案上下文拆成 (區塊名稱, 文字)。用這個估 token；`prompt_sections()` 就是把它們
-        用空行串起來，所以兩者輸出逐字相同（說明的檔案是一個整區塊，逐檔大小看 instruction_sizes）。"""
+        """專案上下文拆成 (區塊名稱, 文字)；用空行串起來就是系統提示裡的專案上下文
+        （說明的檔案是一個整區塊，逐檔大小看 instruction_sizes）。"""
         out: list[tuple[str, str]] = []
         n = len(self.instructions)
         block = render_instructions(self.instructions, self.max_instruction_chars)
@@ -531,6 +524,3 @@ class ProjectContext:
     def instruction_sizes(self) -> list[tuple[str, str]]:
         """每個專案說明檔（已套用長度上限）的 (路徑, 文字)；被整檔丟掉的不在這裡。"""
         return [(p, t) for p, t in instruction_blocks(self.instructions, self.max_instruction_chars)[0] if t]
-
-    def prompt_sections(self, tool_names: Iterable[str] | None = None) -> str:
-        return "\n\n".join(text for _, text in self.section_texts(tool_names))

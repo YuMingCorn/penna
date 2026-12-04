@@ -181,7 +181,7 @@ def test_a_session_started_in_a_subfolder_finds_memories_saved_at_the_repo_root(
     ctx = ProjectContext.load(sub, home)
     assert [(e.scope, e.slug) for e in ctx.memories] == [("project", "deploy")]
     assert [e.slug for e in scan_memories(sub, home)] == ["deploy"]
-    index = ctx.prompt_sections()
+    index = "\n\n".join(t for _, t in ctx.section_texts())
     assert "[deploy](deploy.md)" in index and f'dir="{root.resolve() / ".agent" / "memory"}"' in index
 
 
@@ -230,7 +230,7 @@ def test_the_root_is_resolved_once_per_load_not_per_prompt(tmp_path, monkeypatch
     real = project_module.git_repo_root
     monkeypatch.setattr(project_module, "git_repo_root", lambda p: calls.append(p) or real(p))
     for _ in range(5):
-        ctx.prompt_sections()
+        ctx.section_texts()
         _ = ctx.memory_dirs
     assert calls == []
 

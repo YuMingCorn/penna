@@ -117,7 +117,6 @@ async def test_maybe_launch_rejects_unparsable_incomplete_and_non_object_argumen
     assert ex3.maybe_launch(0, "c0", "Read", "{}") is False  # missing required argument
     ex4 = _make(tmp_path, _tool())
     assert ex4.maybe_launch(0, "c0", "Nope", "{}") is False
-    assert ex4.launched == []
 
 
 @pytest.mark.asyncio
@@ -132,11 +131,10 @@ async def test_maybe_launch_refuses_mutating_agent_and_misbehaving_read_only_pro
 
 
 @pytest.mark.asyncio
-async def test_maybe_launch_is_idempotent_per_index_and_reports_launched(tmp_path):
+async def test_maybe_launch_is_idempotent_per_index(tmp_path):
     ex = _make(tmp_path, _tool())
     assert ex.maybe_launch(0, "c0", "Read", '{"x": "1"}') is True
     assert ex.maybe_launch(0, "c0", "Read", '{"x": "1"}') is True
-    assert ex.launched == [0]
     events = await _drain(ex, [_call(0)])
     assert _results_of(events)[0].content == "ran Read 1"
     assert ex.started_early == 1
@@ -205,7 +203,7 @@ async def test_cancel_stops_pending_early_work_and_clears_launches(tmp_path):
     assert ex.maybe_launch(0, "c0", "Read", '{"x": "1"}')
     await asyncio.sleep(0)
     await ex.cancel()
-    assert ex.launched == []
+    assert not ex._launched
     ex2 = _make(tmp_path, _tool(), check=slow_check)
     ex2.maybe_launch(0, "c0", "Read", '{"x": "1"}')
     await asyncio.sleep(0)

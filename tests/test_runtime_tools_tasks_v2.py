@@ -325,7 +325,7 @@ async def test_event_queue_spills_in_order_and_aput_waits_for_space():
     q = EventQueue(2)
     for i in range(5):
         q.put(i)
-    assert len(q) == 5 and q.spilled == 3 and q.high_water == 5
+    assert len(q) == 5 and q.high_water == 5
     assert [q.get_nowait() for _ in range(5)] == [0, 1, 2, 3, 4] and q.empty()
     q = EventQueue(1)
     q.put("a")
@@ -373,7 +373,6 @@ async def test_background_runner_lifecycle_and_hooks():
     assert a.finished_at >= a.started_at >= a.created_at
     assert [f for f in fired if f[1] == a.id] == [("TaskCreated", a.id, "pending"), ("TaskCompleted", a.id, "completed")]
     assert [f for f in fired if f[1] == b.id] == [("TaskCreated", b.id, "pending"), ("TaskFailed", b.id, "failed")]
-    assert [r.id for r in runner.list_tasks()] == [a.id, b.id] and runner.list_tasks("failed") == [b]
     assert {r.id for r in runner.drain("lead")} == {a.id, b.id} and runner.drain("lead") == []
 
 
@@ -396,8 +395,6 @@ async def test_runner_rejects_illegal_lifecycle_calls():
     assert runner.kill(rec.id) is False
     with pytest.raises(KeyError):
         runner.start("task_99")
-    with pytest.raises(ValueError):
-        runner.list_tasks("bogus")
 
 
 @pytest.mark.asyncio

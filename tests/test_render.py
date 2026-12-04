@@ -399,11 +399,10 @@ def test_project_context_prompt_sections_equals_join(tmp_path, budget):
     home, repo = _project_tree(tmp_path)
     project = ProjectContext.load(repo, home, max_instruction_chars=budget)
     texts = project.section_texts()
-    assert project.prompt_sections() == "\n\n".join(t for _, t in texts)
     names = [n for n, _ in texts]
     assert names[0].startswith("專案說明檔") and names[1].startswith("Skill 清單")
     assert names[-1] == "記憶索引"
-    joined = project.prompt_sections()
+    joined = "\n\n".join(t for _, t in project.section_texts())
     assert "<project-instructions>" in joined and "- deploy: 發版流程" in joined
     assert "[t](t.md)" in joined
     if budget >= 12_000:

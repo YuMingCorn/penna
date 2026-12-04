@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.17
+
+- 刪掉沒有人用的程式碼：coerce_setting、ReactiveStore.subscribe、EventQueue.spilled、StreamingToolExecutor.launched、BackgroundTaskRunner.list_tasks、ProjectContext.relevant_memories／prompt_sections、多餘的 __all__。
+
 ## 0.0.16
 
 - 主模型在共用節點與其他模型之間來回切換時，重用同一個沒人用的複製節點，不再一直多出 default-lead2、default-lead3…；補上 -p 結束時會收掉 context（MCP、背景工作、模型池）的回歸測試

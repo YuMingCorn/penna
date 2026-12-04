@@ -21,7 +21,6 @@ from ..runtime.hooks import HookManager, HookResults
 from ..runtime.trace import judge_scope
 
 TaskState = Literal["pending", "running", "completed", "failed", "killed"]
-TASK_STATES: tuple[str, ...] = ("pending", "running", "completed", "failed", "killed")
 TERMINAL_STATES = frozenset({"completed", "failed", "killed"})
 TRANSITIONS: dict[str, frozenset[str]] = {
     "pending": frozenset({"running", "killed"}),
@@ -83,12 +82,6 @@ class BackgroundTaskRunner:
 
     def get(self, task_id: str) -> TaskRecord | None:
         return self._records.get(task_id)
-
-    def list_tasks(self, state: str | None = None) -> list[TaskRecord]:
-        """依建立順序列出任務；給 state 時只列該狀態。"""
-        if state is not None and state not in TASK_STATES:
-            raise ValueError(f"unknown task state {state!r}; choose from {', '.join(TASK_STATES)}")
-        return [r for r in self._records.values() if state is None or r.state == state]
 
     def drain(self, owner: str) -> list[TaskRecord]:
         """取出 owner 發起、已結束且還沒通知過的任務。"""
@@ -255,14 +248,3 @@ class BackgroundTaskRunner:
         except Exception as e:
             self.hook_errors.append(f"{event} hook for {rec.id} failed: {type(e).__name__}: {e}")
             return HookResults()
-
-
-__all__ = [
-    "TASK_STATES",
-    "TERMINAL_STATES",
-    "TRANSITIONS",
-    "BackgroundTaskRunner",
-    "TaskRecord",
-    "TaskState",
-    "check_transition",
-]

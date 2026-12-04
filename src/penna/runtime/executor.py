@@ -83,7 +83,6 @@ class EventQueue:
         self._overflow: deque[Any] = deque()
         self._space = asyncio.Event()
         self._space.set()
-        self.spilled = 0
         self.high_water = 0
 
     def __len__(self) -> int:
@@ -122,7 +121,6 @@ class EventQueue:
 
     def _spill(self, event: Any) -> None:
         self._overflow.append(event)
-        self.spilled += 1
 
     def _refill(self) -> None:
         while self._overflow:
@@ -225,11 +223,6 @@ class StreamingToolExecutor:
         self._running: set[asyncio.Future[Any]] = set()
 
     # ---- 串流中 -------------------------------------------------------------------
-
-    @property
-    def launched(self) -> list[int]:
-        """已提早處理（hook + 權限，可能已在執行）的呼叫 index。"""
-        return sorted(self._launched)
 
     def maybe_launch(self, call_index: int, call_id: str, name: str, raw_args: str) -> bool:
         """參數已完整的呼叫：符合條件就在背景開始處理並回傳 True。不會 await，串流不會被卡住。"""

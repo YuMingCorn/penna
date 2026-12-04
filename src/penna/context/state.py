@@ -1,7 +1,7 @@
 """兩層狀態：會話層基礎設施單例 STATE，與極簡的反應式 UI store。
 
 第一層 SessionState：整個行程共用、可直接改的會話資料（模型、端點、token、遙測計數）。
-第二層 ReactiveStore：Zustand 風格的不可變 UI 狀態，set_state 換掉整個值並通知訂閱者。
+第二層 ReactiveStore：Zustand 風格的不可變 UI 狀態，set_state 換掉整個值。
 """
 
 from __future__ import annotations
@@ -96,11 +96,10 @@ def reset_state() -> SessionState:
 
 
 class ReactiveStore(Generic[T]):
-    """Zustand 風格的最小 store：get_state / set_state / subscribe，值沒變就不通知。"""
+    """Zustand 風格的最小 store：get_state / set_state，值沒變就回傳原物件。"""
 
     def __init__(self, initial: T):
         self._state = initial
-        self._listeners: list[Callable[[T, T], None]] = []
 
     def get_state(self) -> T:
         return self._state
@@ -111,17 +110,7 @@ class ReactiveStore(Generic[T]):
         if nxt is prev or nxt == prev:
             return prev
         self._state = nxt
-        for listener in list(self._listeners):
-            listener(nxt, prev)
         return nxt
-
-    def subscribe(self, listener: Callable[[T, T], None]) -> Callable[[], None]:
-        self._listeners.append(listener)
-
-        def unsubscribe() -> None:
-            if listener in self._listeners:
-                self._listeners.remove(listener)
-        return unsubscribe
 
 
 @dataclass(frozen=True)

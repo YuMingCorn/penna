@@ -495,13 +495,6 @@ def config_value(cfg: Any, key: str) -> Any:
     return getattr(cfg, CONFIG_FIELD.get(key, key), None)
 
 
-def coerce_setting(key: str, raw: Any) -> Any:
-    spec = CONFIG_SPECS.get(key)
-    if spec is None:
-        raise KeyError(key)
-    return spec.coerce(raw)
-
-
 def apply_config_overrides(cfg: Config, overrides: dict[str, Any]) -> list[str]:
     """把 settings.json 的 config 區塊套進 Config；不合法的值略過並回傳錯誤訊息。"""
     errors: list[str] = []

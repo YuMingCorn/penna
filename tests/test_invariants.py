@@ -19,8 +19,8 @@ from hypothesis import strategies as st
 
 from penna.context.compact import CompactionConfig, select_recent_tail, shrink_for_summary
 from penna.context.session import Session
-from penna.permission.bash_policy import bash_segments, is_read_only_bash
-from penna.permission.engine import MODES, NEVER_ALWAYS, PermissionEngine, parse_rule
+from penna.permission.bash_policy import NEVER_ALWAYS, bash_segments, is_read_only_bash
+from penna.permission.engine import MODES, PermissionEngine, parse_rule
 from penna.runtime import events as ev
 from penna.runtime import trace as tr
 from penna.runtime.loop import AgentContext, _compact, _Tokens

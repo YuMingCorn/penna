@@ -23,7 +23,7 @@ from penna.context.config import (CONFIG_FIELD, CONFIG_SPECS, Config, apply_conf
 from penna.context.session import Session
 from penna.context.settings import (load_settings, reset_setting, save_local_model_settings,
                                             save_setting, settings_path_for_scope)
-from penna.context.state import (STATE, ReactiveStore, SessionState, UIState, create_ui_store, get_state,
+from penna.context.state import (STATE, SessionState, UIState, create_ui_store, get_state,
                                          reset_state, update_ui)
 from penna.model.client import OpenAIModel
 from penna.model.repetition import RepetitionConfig
@@ -151,56 +151,20 @@ def test_track_state_counts_runtime_events():
 # 第二層：ReactiveStore 與 UIState
 # ---------------------------------------------------------------------------
 
-def test_reactive_store_notifies_only_on_change_and_unsubscribes():
-    store: ReactiveStore[int] = ReactiveStore(1)
-    calls: list[tuple[int, int]] = []
-    unsubscribe = store.subscribe(lambda new, old: calls.append((new, old)))
-    assert store.set_state(1) == 1
-    assert calls == []
-    assert store.set_state(2) == 2
-    assert store.set_state(lambda s: s + 1) == 3
-    assert calls == [(2, 1), (3, 2)]
-    unsubscribe()
-    unsubscribe()   # 重複取消不出錯
-    store.set_state(4)
-    assert store.get_state() == 4 and calls == [(2, 1), (3, 2)]
-
-
-def test_reactive_store_listener_may_unsubscribe_during_notify():
-    store: ReactiveStore[int] = ReactiveStore(0)
-    seen: list[str] = []
-    unsub_a = None
-
-    def a(new, old):
-        seen.append("a")
-        unsub_a()
-
-    unsub_a = store.subscribe(a)
-    store.subscribe(lambda new, old: seen.append("b"))
-    store.set_state(1)
-    store.set_state(2)
-    assert seen == ["a", "b", "b"]
-
-
 def test_ui_state_is_immutable_and_update_ui_replaces_value():
     store = create_ui_store()
     first = store.get_state()
-    notified: list[UIState] = []
-    store.subscribe(lambda new, old: notified.append(new))
     with pytest.raises(dataclasses.FrozenInstanceError):
         first.status_text = "x"
     second = update_ui(store, status_text="執行 Read", active_tools=("Read",))
     assert first.status_text == "" and second.active_tools == ("Read",)
-    update_ui(store, status_text="執行 Read")   # 值相同：不通知
-    assert notified == [second]
+    assert update_ui(store, status_text="執行 Read") is second   # 值相同：回傳原物件
     assert UIState().progress is not UIState().progress
     assert create_ui_store(second).get_state() is second
 
 
 def test_renderer_drives_ui_store_through_events(work):
     store = create_ui_store()
-    changes: list[UIState] = []
-    store.subscribe(lambda new, old: changes.append(new))
     r = Renderer(Console(force_terminal=False, width=120, file=io.StringIO()), ui_store=store)
     assert r.ui_store is store
     assert Renderer(Console(file=io.StringIO())).ui_store is not store
@@ -243,7 +207,6 @@ def test_renderer_drives_ui_store_through_events(work):
     s = store.get_state()
     assert (s.active_tools, s.input_mode, s.pending_approval, s.is_streaming) == ((), "normal", None, False)
     assert s.status_text == "達輪數上限"
-    assert len(changes) >= 10
 
 
 def test_app_ui_store_is_shared_with_renderer(work):

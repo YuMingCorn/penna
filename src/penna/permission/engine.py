@@ -43,13 +43,6 @@ from ..tools.base import Tool, is_secret_env_name
 from ..tools.web import url_host
 from .bash_policy import (
     DENY_PATTERNS,
-    NEVER_ALWAYS,
-    READ_ONLY_COMMANDS,
-    READ_ONLY_GIT,
-    READ_ONLY_GIT_LISTING,
-    READ_ONLY_SUBCOMMANDS,
-    READ_ONLY_WINDOWS,
-    SEGMENT_SPLIT,
     _bash_spec_matches,
     _looks_like_path,
     bash_outside_paths,
@@ -724,35 +717,3 @@ class PermissionEngine:
             from ..context.settings import add_local_allow
             add_local_allow(self.local_settings, [str(r) for r in rules])
         return rules
-
-
-__all__ = [
-    "PROTECTED_NAMES",
-    "Classifier",
-    "DENY_PATTERNS",
-    "Decision",
-    "MODES",
-    "MODE_ALIASES",
-    "MODE_LABELS",
-    "MODE_ORDER",
-    "NEVER_ALWAYS",
-    "NO_ALWAYS_KINDS",
-    "PermissionEngine",
-    "READ_ONLY_COMMANDS",
-    "READ_ONLY_GIT",
-    "READ_ONLY_GIT_LISTING",
-    "READ_ONLY_SUBCOMMANDS",
-    "READ_ONLY_WINDOWS",
-    "RULE_RX",
-    "Rule",
-    "SEGMENT_SPLIT",
-    "Verdict",
-    "bash_outside_paths",
-    "bash_segments",
-    "is_read_only_bash",
-    "mode_table",
-    "normalize_mode",
-    "parse_rule",
-    "path_spec_matches",
-    "split_words",
-]

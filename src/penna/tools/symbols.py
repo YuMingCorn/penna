@@ -408,6 +408,3 @@ RepoMap = Tool(
 
 def symbol_tools() -> list[Tool]:
     return [SymbolOutline, RepoMap]
-
-
-__all__ = ["RepoMap", "SKIP_DIRS", "Symbol", "SymbolOutline", "extract_symbols", "format_symbols", "symbol_tools"]

@@ -161,7 +161,7 @@ def test_project_context_loads_memories_and_index_backward_compatible(tiers):
     home, repo, _ = tiers
     project = ProjectContext.load(repo, home, max_memory_index_lines=50)
     assert {e.slug for e in project.memories} == {"user-prefers-zh", "test-runner", "db-schema", "deploy-notes"}
-    sections = project.prompt_sections()
+    sections = "\n\n".join(t for _, t in project.section_texts())
     assert 'scope="project"' in sections and 'scope="team"' in sections and "How the team deploys" in sections
     assert render_memory_index(memory_dirs(repo, home), 1).count("<memory-index") == 1
     bare = ProjectContext(workdir=repo, home=home)
@@ -238,17 +238,12 @@ def test_keyword_select_cjk_and_weights(tiers):
     assert keyword_select(entries, "!!!", 5) == [] and keyword_select(entries, "sql", 0) == []
 
 
-@pytest.mark.asyncio
-async def test_render_selected_memories_and_project_shortcut(tiers):
-    home, repo, _ = tiers
+def test_render_selected_memories():
     assert render_selected_memories([]) == ""
     entry = MemoryEntry("team", "q", Path("q.md"), 'say "hi" <now>', "d", (), False, "內文", True)
     block = render_selected_memories([entry])
     assert block.startswith("<selected-memories>") and block.endswith("</selected-memories>")
     assert 'name="say &quot;hi&quot; &lt;now>"' in block and "\n內文\n" in block
-    project = ProjectContext.load(repo, home)
-    out = await project.relevant_memories("deploy to staging")
-    assert "先跑 `make deploy-staging`" in out and "uv run pytest -q" in out and "orders" not in out
 
 
 # ---- 記憶：Memory 工具 -------------------------------------------------------
