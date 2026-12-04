@@ -17,6 +17,7 @@ from rich.text import Text
 
 from ..context.compact import estimate_text, estimate_tokens
 from ..context.session import Session, sessions_dir
+from ..model.dialect import WindowFact
 from .render import bar_style, can_print, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section, usage_bar
 
 
@@ -30,8 +31,43 @@ def context_estimate(ctx: Any, session: Session) -> int:
     return est
 
 
+def effective_window(ctx: Any, cfg: Any = None) -> int:
+    """上下文視窗的唯一讀取點：目前這個 agent 的模型節點的視窗（狀態列、/context、橫幅、壓縮門檻都從這裡來）。
+    模型沒有視窗事實（測試用的假模型）時，退到使用者設的值 cfg.context_tokens。"""
+    window_tokens = getattr(ctx, "window_tokens", None)
+    return (window_tokens() if callable(window_tokens) else 0) or int(getattr(cfg, "context_tokens", 0) or 0)
+
+
+def window_fact(ctx: Any) -> WindowFact | None:
+    fact = getattr(ctx.model, "window", None)
+    return fact if isinstance(fact, WindowFact) else None
+
+
+def window_warnings(ctx: Any) -> list[str]:
+    """啟動時要印的視窗警告：lead 的警告原文，其他節點在前面加上節點名稱。探測失敗、視窗只是訓練上限或與設定不一致都在這裡。"""
+    out: list[str] = []
+    lead = window_fact(ctx)
+    if lead is not None and lead.warning:
+        out.append(lead.warning)
+    pool = getattr(ctx, "model_pool", None)
+    mine = getattr(ctx.model, "base", ctx.model)
+    for name, m in (pool.models.items() if pool is not None else ()):
+        fact = getattr(m, "window", None)
+        if m is not mine and isinstance(fact, WindowFact) and fact.warning:
+            out.append(f"[{name}] {fact.warning}")
+    return out
+
+
 def _window(app: Any) -> int:
-    return getattr(app.cfg, "context_tokens", 0) or 0
+    return effective_window(app.ctx, app.cfg)
+
+
+def _window_source(app: Any, window: int) -> str:
+    """區塊副標題：視窗的來源。有節點的視窗事實就說它從哪來；沒有（假模型）時視窗就是使用者設的 AGENT_CONTEXT_TOKENS。"""
+    if not window:
+        return ""
+    fact = window_fact(app.ctx)
+    return f"{fmt_k(window)} = {fact.label}" if fact is not None else f"{fmt_k(window)} = AGENT_CONTEXT_TOKENS"
 
 
 def _context_head(c: Console, cur: int, window: int, bar_width: int) -> Text:
@@ -68,8 +104,10 @@ def status_view(app: Any, c: Console) -> list[RenderableType]:
         ("團隊成員", f"{len(app.team.members)} 個" if app.team else "（關閉）"),
     ]
     parts: list[RenderableType] = [kv_table(rows)]
-    parts.append(section(c, "上下文", _context_head(c, cur, window, 24),
-                         subtitle=f"{fmt_k(window)} = AGENT_CONTEXT_TOKENS" if window else ""))
+    parts.append(section(c, "上下文", _context_head(c, cur, window, 24), subtitle=_window_source(app, window)))
+    fact = window_fact(ctx)
+    if fact is not None and fact.warning:
+        parts.append(Text(fact.warning, style="yellow"))
     return [Group(*parts)]
 
 
@@ -79,7 +117,7 @@ def usage_view(app: Any, c: Console) -> list[RenderableType]:
     ctx = app.ctx
     window = _window(app)
     cur = context_estimate(ctx, app.session)
-    comp = ctx.compaction
+    comp = ctx.effective_compaction() if hasattr(ctx, "effective_compaction") else ctx.compaction
     t = ctx.usage.totals()
 
     head = _context_head(c, cur, window, min(30, max(12, c.width - 46)))
@@ -90,7 +128,7 @@ def usage_view(app: Any, c: Console) -> list[RenderableType]:
     if ctx.usage.last_prompt_tokens:
         rows.append(("上次回報", f"伺服器 prompt_tokens = {fmt_n(ctx.usage.last_prompt_tokens)}（上下文估計以它為錨）"))
     out: list[RenderableType] = [section(c, "上下文", Group(head, kv_table(rows)),
-                                         subtitle=f"{fmt_k(window)} = AGENT_CONTEXT_TOKENS")]
+                                         subtitle=_window_source(app, window))]
 
     body = Text()
     body.append(f"{t['requests']} 次請求 · {t['turns']} 輪 · {t['calls']} 次模型呼叫 · {t['tool_calls']} 次工具\n",

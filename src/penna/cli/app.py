@@ -24,7 +24,7 @@ from ..runtime import events as ev
 from ..cli.banner import print_welcome
 from ..cli.commands import (COMMANDS, App, dispatch, refresh_project, repetition_config,
                             skill_command_prompt)
-from ..cli.views import context_estimate
+from ..cli.views import context_estimate, effective_window, window_fact, window_warnings
 from ..context.project import ProjectContext
 from ..cli.input_layer import Choice, InputRouter, make_history
 from ..task.store import TaskStore
@@ -37,7 +37,6 @@ from ..context.config import (PROFILE_NAMES, PROFILE_REGISTRY, Config, apply_con
 from ..context.state import STATE, reset_state
 from ..runtime.loop import AgentContext, PermissionResult, query, session_end, session_start
 from ..model.client import OpenAIModel
-from ..model.dialect import window_warning
 from ..permission.engine import MODES, MODE_ALIASES, PermissionEngine, normalize_mode
 from ..permission.trust import (Trust, TrustDecision, TrustStore, WorkspaceRiskSummary, scan_workspace_risks,
                                 without_project_dotenv)
@@ -130,8 +129,10 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     except ValueError as e:
         console.print(Text(f"AGENT_ENGINE：{e}；改用 auto", style="red"))
         cfg.engine = "auto"
-    # 視窗是不是使用者明確設的：環境變數（from_env 已記）、設定檔的 model 區塊或 config 區塊（含管理員固定的值）
-    cfg.context_explicit = cfg.context_explicit or settings.model.context_tokens > 0 or "context_tokens" in settings.config
+    # 視窗是不是使用者明確設的：環境變數（from_env 已記）、設定檔的 model 區塊或 config 區塊、管理員固定的值。
+    # 只有明確設的才是「設定」：cfg.context_tokens 之後不會再被改寫，真正生效的視窗是各模型節點的 window
+    cfg.context_explicit = (cfg.context_explicit or settings.model.context_tokens > 0
+                            or "context_tokens" in settings.config or "context_tokens" in pinned)
 
     model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key, model=cfg.model,
                         temperature=cfg.temperature, engine=cfg.engine, repetition_config=repetition_config(cfg),
@@ -543,7 +544,7 @@ async def amain(argv=None) -> int:
     screen = open_screen(ctx.workdir) if wants_fullscreen(args) else None
     if screen is not None:
         console = screen.console   # 之後所有輸出（歡迎畫面、事件、斜線指令）都進全螢幕的對話紀錄
-    renderer = Renderer(console, show_thinking=cfg.show_thinking, window=cfg.context_tokens,
+    renderer = Renderer(console, show_thinking=cfg.show_thinking, window=lambda: effective_window(ctx, cfg),
                         context_fn=lambda: context_estimate(ctx, session))
     renderer.on_event = track_state
     team = None
@@ -553,23 +554,14 @@ async def amain(argv=None) -> int:
         router.attach_screen(screen)   # 先接上再開畫面：啟動中送出的那一行也進得了佇列
     screen_task = asyncio.create_task(screen.run()) if screen is not None else None
     try:
-        name, served, _ = await asyncio.gather(ctx.model.resolve_name(), ctx.model.probe_context_window(),
-                                               settle_other_nodes(ctx))
+        name, _, _ = await asyncio.gather(ctx.model.resolve_name(), ctx.model.probe_context_window(),
+                                          settle_other_nodes(ctx))
         STATE.model = name or STATE.model
-        probe = getattr(ctx.model, "last_probe", None)   # 假模型沒有探測結果：照舊當成伺服器實際的視窗
-        if served and served != cfg.context_tokens:
-            if getattr(probe, "context_exact", True):   # 只知道訓練上限的數字不是伺服器的設定，不拿來叫使用者對齊
-                console.print(Text(f"注意：AGENT_CONTEXT_TOKENS={cfg.context_tokens}，但伺服器回報的上下文視窗是 {served}。"
-                                   "請把 AGENT_CONTEXT_TOKENS 改成和伺服器的上下文設定一致。", style="yellow"))
-            if served < cfg.context_tokens:   # 以較小的值計算壓縮門檻，避免先撞到伺服器上限
-                cfg.context_tokens = served
-                ctx.compaction = compaction_for(cfg)
-                STATE.context_tokens = served
-        dialect = getattr(ctx.model, "dialect", None)
-        if dialect is not None:
-            note = window_warning(dialect, probe, explicit=cfg.context_explicit, window=cfg.context_tokens)
-            if note:
-                console.print(Text(note, style="yellow"))
+        # 視窗是各模型節點的事實（探測結果加使用者設定），壓縮門檻、狀態列分母、/context 都從它算；這裡不改寫任何設定值。
+        # 探測失敗、只知道訓練上限、或使用者設的比伺服器大，都在這裡印出來
+        STATE.context_tokens = effective_window(ctx, cfg)
+        for note in window_warnings(ctx):
+            console.print(Text(note, style="yellow"))
 
         source = "resume" if (args.resume or args.cont) else "startup"
         if args.web:
@@ -594,8 +586,10 @@ async def amain(argv=None) -> int:
             warn_trace_failure(session, console)
             return 0 if done and done.stop_reason == "end_turn" else 1
 
+        fact = window_fact(ctx)
         print_welcome(console, version=__version__, model=name, base_url=cfg.base_url,
-                      context_tokens=cfg.context_tokens, workdir=str(ctx.workdir), mode=ctx.permissions.mode,
+                      context_tokens=effective_window(ctx, cfg), context_source=fact.label if fact else "",
+                      workdir=str(ctx.workdir), mode=ctx.permissions.mode,
                       session_id=session.id, resumed_messages=len(session.messages),
                       shell=current_shell().label)
         loaded = [f"{len(ctx.project.instructions)} 個專案說明檔" if ctx.project.instructions else "",
@@ -671,7 +665,7 @@ async def amain(argv=None) -> int:
                     task_bits=bits,
                     usage=app.ctx.usage.snapshot(),
                     ctx_tokens=context_estimate(app.ctx, app.session),
-                    window=cfg.context_tokens,
+                    window=effective_window(app.ctx, cfg),
                 )
 
             if screen is None:

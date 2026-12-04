@@ -16,7 +16,8 @@ def _fmt_tokens(n: int) -> str:
 
 
 def welcome(*, encoding: str | None = "utf-8", version: str, model: str, base_url: str, context_tokens: int,
-            workdir: str, mode: str, shell: str = "", session_id: str, resumed_messages: int = 0) -> Panel:
+            workdir: str, mode: str, shell: str = "", session_id: str, resumed_messages: int = 0,
+            context_source: str = "") -> Panel:
     # 框裡的符號（✻ 與 ·）也要降級：cp950 / ascii 終端機印不出 ✻，
     # 不處理的話 console.print 會直接 UnicodeEncodeError，整個啟動畫面崩掉。
     head = Text()
@@ -27,7 +28,7 @@ def welcome(*, encoding: str | None = "utf-8", version: str, model: str, base_ur
         ("模型", model),
         ("Shell", shell),
         ("服務", base_url),
-        ("上下文", f"{_fmt_tokens(context_tokens)} tokens"),
+        ("上下文", f"{_fmt_tokens(context_tokens)} tokens" + (f"（{context_source}）" if context_source else "")),
         ("工作目錄", workdir),
         ("權限模式", mode),
         ("對話", session_id + (f"（接續，{resumed_messages} 則訊息）" if resumed_messages else "")),

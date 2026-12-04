@@ -19,7 +19,7 @@ import hashlib
 import html
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 from ..runtime import events as ev
@@ -58,6 +58,15 @@ DEFAULT_CLEAR_RATIO = 0.5     # 清除舊工具輸出的點：視窗的一半
 DEFAULT_SUMMARY_RATIO = 0.8   # 請模型摘要的點：視窗的 80%
 
 
+@dataclass(frozen=True)
+class WindowPolicy:
+    """門檻怎麼從視窗算出來（比例與封頂）。CompactionConfig 帶著它，換了模型（視窗不同）就能重算，不必回頭找 Config。"""
+    clear_ratio: float
+    summary_ratio: float
+    clear_cap: int
+    summary_cap: int
+
+
 @dataclass
 class CompactionConfig:
     clear_at: int = 64_000
@@ -66,6 +75,7 @@ class CompactionConfig:
     keep_recent_turns: int = 2
     max_query_tokens: int = 0
     repeat_failure_limit: int = 3
+    policy: WindowPolicy | None = None   # for_window 建出來的才有：門檻跟著視窗走；直接寫死 clear_at／summarize_at 的就是固定值
 
     @classmethod
     def for_window(cls, context_tokens: int, clear_cap: int = 64_000, summary_cap: int = 100_000,
@@ -86,7 +96,17 @@ class CompactionConfig:
         else:
             clear_at = clear_cap if clear_cap > 0 else defaults.clear_at
             summarize_at = summary_cap if summary_cap > 0 else defaults.summarize_at
-        return cls(clear_at=clear_at, summarize_at=max(summarize_at, clear_at), max_query_tokens=max_query_tokens)
+        return cls(clear_at=clear_at, summarize_at=max(summarize_at, clear_at), max_query_tokens=max_query_tokens,
+                   policy=WindowPolicy(clear_ratio, summary_ratio, clear_cap, summary_cap))
+
+    def at_window(self, context_tokens: int) -> "CompactionConfig":
+        """同一套政策、另一個視窗的門檻（新物件）。固定值的設定（沒有 policy）或視窗未知時原樣回傳。"""
+        if self.policy is None or context_tokens <= 0:
+            return self
+        p = self.policy
+        fresh = CompactionConfig.for_window(context_tokens, p.clear_cap, p.summary_cap, clear_ratio=p.clear_ratio,
+                                            summary_ratio=p.summary_ratio)
+        return replace(self, clear_at=fresh.clear_at, summarize_at=fresh.summarize_at)
 
 
 def estimate_text(text: str) -> int:

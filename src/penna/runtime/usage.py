@@ -28,6 +28,7 @@ class UsageLedger:
     last_turn: dict = field(default_factory=dict)
     last_prompt_tokens: int = 0
     compactions: int = 0
+    truncation_warned: set[str] = field(default_factory=set)   # 已提醒過「疑似被引擎截斷」的節點（每個節點每個會話一次）
 
     def agent(self, name: str) -> AgentUsage:
         u = self.by_agent.get(name)

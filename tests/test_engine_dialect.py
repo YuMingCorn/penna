@@ -262,7 +262,7 @@ async def test_a_dead_endpoint_is_unhealthy_and_keeps_the_conservative_dialect()
     assert "refused" in info.error
 
 
-# ---- Ollama 的視窗警告 --------------------------------------------------------------------
+# ---- 視窗的事實（resolve_window）與 Ollama 的警告 -------------------------------------------
 
 def _probe(**kw):
     from penna.model.dialect import EngineProbe
@@ -270,35 +270,74 @@ def _probe(**kw):
     return EngineProbe(**kw)
 
 
-def test_ollama_warns_when_the_window_is_only_the_trained_maximum():
-    from penna.model.dialect import DIALECTS, window_warning
+def _resolve(setting, probe, default=256000, url="http://engine.test:8000/v1"):
+    from penna.model.dialect import resolve_window
 
-    text = window_warning(DIALECTS["ollama"], _probe(dialect="ollama", context_tokens=131072, context_exact=False),
-                          explicit=False, window=131072)
-    assert "4k" in text and "OLLAMA_CONTEXT_LENGTH" in text and "AGENT_CONTEXT_TOKENS" in text
-    assert "131,072" in text
+    return resolve_window(setting, probe, default, url=url)
+
+
+def test_ollama_warns_when_the_window_is_only_the_trained_maximum():
+    fact = _resolve(None, _probe(dialect="ollama", context_tokens=131072, context_exact=False))
+    assert (fact.tokens, fact.source, fact.engine_tokens, fact.setting_tokens) == (131072, "engine-train-limit", None, None)
+    text = fact.warning
+    assert "4k" in text and "131,072" in text
+    assert "OLLAMA_CONTEXT_LENGTH=131072" in text and "重新啟動" in text   # 伺服器端的做法：環境變數加重啟
     assert "options" not in text and "num_ctx" in text        # num_ctx 只出現在 Modelfile 的說明，不說 API 參數有效
 
 
+def test_a_setting_does_not_silence_the_ollama_warning_when_only_the_trained_maximum_is_known():
+    """使用者設的值沒辦法對照伺服器實際載入的視窗（可能只有 4k）：只知道訓練上限時一律警告（審計 1.1 的因果鏈第 3 步）。"""
+    fact = _resolve(8192, _probe(dialect="ollama", context_tokens=131072, context_exact=False))
+    assert (fact.tokens, fact.source, fact.setting_tokens) == (8192, "setting", 8192)
+    assert "OLLAMA_CONTEXT_LENGTH=8192" in fact.warning
+
+
 def test_ollama_also_warns_when_nothing_could_be_read():
-    from penna.model.dialect import DIALECTS, window_warning
-
-    assert window_warning(DIALECTS["ollama"], _probe(dialect="ollama"), explicit=False, window=256000)
-    assert window_warning(DIALECTS["ollama"], None, explicit=False, window=256000)
+    fact = _resolve(None, _probe(dialect="ollama"))   # 連得上，但模型還沒載入、/api/show 也沒有視窗
+    assert (fact.tokens, fact.source) == (256000, "default") and "OLLAMA_CONTEXT_LENGTH=256000" in fact.warning
 
 
-@pytest.mark.parametrize("name,probe,explicit", [
-    ("ollama", dict(context_tokens=8192, context_exact=True), False),         # 來自 num_ctx 參數
-    ("ollama", dict(context_tokens=131072, context_exact=False), True),       # 使用者明確設了視窗
-    ("vllm", dict(context_tokens=65536, context_exact=True), False),
-    ("llamacpp", dict(context_tokens=32768, context_exact=True), False),
-    ("generic", dict(), False),
-    ("sglang", dict(), False),
+@pytest.mark.parametrize("name,probe", [
+    ("ollama", dict(context_tokens=8192, context_exact=True)),         # 來自 /api/ps 或 num_ctx 參數
+    ("vllm", dict(context_tokens=65536, context_exact=True)),
+    ("llamacpp", dict(context_tokens=32768, context_exact=True)),
+    ("generic", dict()),                                                # 連得上但引擎不回報視窗：和過去一樣不吵
+    ("sglang", dict()),
 ])
-def test_no_warning_when_the_window_is_known_or_set_explicitly(name, probe, explicit):
-    from penna.model.dialect import DIALECTS, window_warning
+def test_no_warning_when_the_window_is_known_or_the_engine_never_reports_one(name, probe):
+    assert _resolve(None, _probe(dialect=name, **probe)).warning == ""
 
-    assert window_warning(DIALECTS[name], _probe(dialect=name, **probe), explicit=explicit, window=8192) == ""
+
+def test_an_exact_engine_window_wins_and_a_smaller_setting_is_the_users_choice():
+    probe = _probe(dialect="vllm", context_tokens=65536, context_exact=True)
+    exact = _resolve(None, probe)
+    assert (exact.tokens, exact.source, exact.engine_tokens, exact.setting_tokens) == (65536, "engine", 65536, None)
+    smaller = _resolve(8192, probe)
+    assert (smaller.tokens, smaller.source, smaller.engine_tokens, smaller.setting_tokens) == (8192, "setting", 65536, 8192)
+    assert smaller.warning == ""
+
+
+@pytest.mark.parametrize("name,fix", [("ollama", "OLLAMA_CONTEXT_LENGTH=50000"), ("vllm", "--max-model-len 50000"),
+                                      ("sglang", "--context-length 50000"), ("llamacpp", "-c 50000")])
+def test_a_setting_larger_than_the_server_is_called_out_with_the_server_side_fix(name, fix):
+    fact = _resolve(50000, _probe(dialect=name, context_tokens=4096, context_exact=True))
+    assert (fact.tokens, fact.source, fact.engine_tokens) == (4096, "engine", 4096)
+    assert "50,000" in fact.warning and "4,096" in fact.warning and fix in fact.warning
+
+
+def test_an_unreachable_server_is_never_silent():
+    fact = _resolve(None, _probe(healthy=False, error="connection refused"))
+    assert (fact.tokens, fact.source) == (256000, "default")
+    assert "無法探測 http://engine.test:8000/v1" in fact.warning and "connection refused" in fact.warning
+    assert "256,000" in fact.warning and "預設值" in fact.warning
+    assert _resolve(32768, _probe(healthy=False, error="x")).tokens == 32768        # 有設定就用設定，警告照樣有
+    assert "你的設定" in _resolve(32768, _probe(healthy=False, error="x")).warning
+    assert "尚未探測" in _resolve(None, None).warning and _resolve(None, None).tokens == 256000
+
+
+def test_the_exact_value_the_engine_reported_is_kept_even_when_the_setting_clamps_it():
+    fact = _resolve(1000, _probe(dialect="llamacpp", context_tokens=4096, context_exact=True))
+    assert (fact.tokens, fact.engine_tokens, fact.setting_tokens) == (1000, 4096, 1000)
 
 
 # ---- 啟動時走一遍真的流程：偵測、視窗警告只印一次 -----------------------------------------------
@@ -353,9 +392,12 @@ async def test_startup_warns_once_when_ollama_reports_only_the_trained_maximum(t
 
 
 @pytest.mark.asyncio
-async def test_startup_does_not_warn_when_the_window_is_set_explicitly(tmp_path, monkeypatch, capsys):
+async def test_startup_still_warns_when_the_window_is_set_but_the_server_only_reports_the_trained_maximum(
+        tmp_path, monkeypatch, capsys):
+    """以前的行為是「使用者明確設了視窗就不警告」；但設定值沒辦法對照伺服器實際載入的視窗，所以現在仍然警告，
+    警告裡的伺服器端做法用使用者設的值。"""
     out = await run_startup(tmp_path, monkeypatch, capsys, OLLAMA_ROUTES, AGENT_CONTEXT_TOKENS="8192")
-    assert "OLLAMA_CONTEXT_LENGTH" not in out
+    assert out.count("OLLAMA_CONTEXT_LENGTH=8192") == 1
 
 
 @pytest.mark.asyncio

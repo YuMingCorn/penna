@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.5
+
+- 視窗成為節點的事實：Ollama 探測 /api/ps、探測失敗在啟動時明確警告、壓縮門檻與狀態列分母改讀節點的視窗、疑似截斷警告
+
 ## 0.0.4
 
 - 偵測到改名前的管理員設定檔（C:\ProgramData\giga\managed-settings.json 等）還在時拒絕啟動，penna admin check 也會指出；否則 IT 的規則會在改名後悄悄失效。

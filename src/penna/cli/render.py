@@ -277,18 +277,19 @@ STOP_LABELS = {"end_turn": "完成", "interrupted": "已中斷", "max_turns": "�
 
 class Renderer:
     def __init__(self, console: Console | None = None, show_thinking: bool = True, *,
-                 window: int = 0, context_fn=None,
+                 window: int | Callable[[], int] = 0, context_fn=None,
                  status_fn: Callable[[], Text | None] | None = None,
                  on_event: Callable[[ev.Event], None] | None = None,
                  ui_store: ReactiveStore[UIState] | None = None,
                  result_preview_lines: int = RESULT_PREVIEW_LINES,
                  diff_preview_lines: int = DIFF_PREVIEW_LINES):
-        """window / context_fn 只用來在結束摘要裡顯示上下文佔比（給 /usage 同一套算法）。"""
+        """window / context_fn 只用來在結束摘要裡顯示上下文佔比（給 /usage 同一套算法）。
+        window 可以是數字，或回傳數字的函式：視窗是模型節點的事實，會隨探測結果與換模型而變，傳函式才不會拿到過期的快照。"""
         self.console = console or Console(highlight=False)
         self.show_thinking = show_thinking
         self.result_preview_lines = result_preview_lines
         self.diff_preview_lines = diff_preview_lines
-        self.window = window
+        self._window = window
         self.context_fn = context_fn
         self.status_fn = status_fn
         self.status_sink: Callable[[Text], bool] | None = None   # 回傳 True 表示狀態列已由別處畫了（輸入框的工具列）
@@ -298,6 +299,16 @@ class Renderer:
         self._mid_line = False
         self._on_status_line = False
         self._thinking_chars = 0
+
+    @property
+    def window(self) -> int:
+        """目前的上下文視窗（tokens）；建立時給的是函式就每次現算。"""
+        w = self._window
+        return int((w() if callable(w) else w) or 0)
+
+    @window.setter
+    def window(self, value: int | Callable[[], int]) -> None:
+        self._window = value
 
     def print_status(self, *, inline: bool = True) -> None:
         """印出即時狀態列；inline=True 且為 TTY 時原地覆寫，否則換行印純文字。"""
@@ -345,9 +356,10 @@ class Renderer:
                 cur = self.context_fn() or 0
             except (RuntimeError, ValueError, TypeError, OSError):
                 cur = 0
-        if cur and self.window:
-            line.append(f" · 上下文 {fmt_k(cur)}/{fmt_k(self.window)} ")
-            line.append_text(usage_bar(self.console, cur, self.window, width=16))
+        window = self.window
+        if cur and window:
+            line.append(f" · 上下文 {fmt_k(cur)}/{fmt_k(window)} ")
+            line.append_text(usage_bar(self.console, cur, window, width=16))
         self.console.print(line, soft_wrap=True)
 
     def _w(self, text: str, style: str = "") -> None:

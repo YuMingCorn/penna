@@ -22,11 +22,12 @@ from typing import AsyncIterator, Protocol
 
 import httpx
 
-from ..context.config import FALLBACK_MODEL, mask_url_password, register_credential
+from ..context.config import DEFAULT_CONTEXT_TOKENS, FALLBACK_MODEL, mask_url_password, register_credential
 from ..runtime.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta,
                               ToolCallStart, Usage)
-from ..model.dialect import (AUTO, DIALECTS, EngineDialect, EngineProbe, context_from_listing, context_from_props,
-                             context_from_show, detect, native_paths)
+from ..model.dialect import (AUTO, DIALECTS, EngineDialect, EngineProbe, WindowFact, context_from_listing,
+                             context_from_props, context_from_ps, context_from_show, detect, native_paths,
+                             ps_lists_models, resolve_window)
 from ..model.endpoint import Endpoint
 from ..model.repetition import Channel, RepetitionAlert, RepetitionConfig, RepetitionDetector
 from ..model.sampling import Sampling
@@ -207,7 +208,7 @@ class OpenAIModel:
         register_credential(self.api_key)       # 子程序（Bash、hook、MCP）的環境變數不會帶這個值
         self.transport = transport
         self._http: httpx.AsyncClient | None = None
-        self.name = model
+        self._name = model
         self.sampling = replace(sampling or Sampling(), temperature=temperature)
         self.fallback_model = fallback_model
         self.engine = _engine_name(engine)   # auto 或方言名稱（使用者設定的）；實際生效的看 dialect
@@ -218,6 +219,13 @@ class OpenAIModel:
         self.endpoint.members.append(self)
         self.endpoint.refresh()
         self.last_probe: EngineProbe | None = None
+        # 視窗是這個節點自己的事實：使用者設的值（節點或全域，沒設是 None）加上最近的探測結果，算法見 dialect.resolve_window。
+        # 不存算好的數字：探測結果或設定一變，window 立刻跟著變，沒有哪裡要記得去更新它
+        self.window_setting: int | None = None
+        self.window_default = DEFAULT_CONTEXT_TOKENS
+        self._good_probe: EngineProbe | None = None   # 最近一次連得上的探測：之後一次探測失敗時，視窗不退回預設值
+        self._reprobe_pending = False                  # 模型還沒載入（/api/ps 是空的）：第一個回應之後再探測一次
+        self._reprobed = False
         self._stream_usage = True
         # 邊緣模型重複輸出防護；最近一次串流的結束原因與重複警示供呼叫端檢查
         self.repetition_config = repetition_config or RepetitionConfig()
@@ -250,11 +258,34 @@ class OpenAIModel:
         """沒有明確設定時的上限：引擎回報的槽位數，否則方言的預設值。"""
         return max(1, self.endpoint.slots or self.dialect.max_concurrency)
 
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @name.setter
+    def name(self, value: str) -> None:
+        if self._name and value != self._name:   # 換成另一個模型：之前的探測結果是別的模型的，不能再拿來算視窗
+            self.last_probe = self._good_probe = None
+            self._reprobe_pending = self._reprobed = False
+        self._name = value
+
+    @property
+    def window(self) -> WindowFact:
+        """這個節點現在的上下文視窗（壓縮門檻、狀態列、/context、子 agent 都讀這裡）。
+        最近一次探測連不上時，沿用上一次連得上的結果，不退回預設值。"""
+        probe = self.last_probe
+        if probe is not None and not probe.healthy and self._good_probe is not None:
+            probe = self._good_probe
+        return resolve_window(self.window_setting, probe, self.window_default, url=mask_url_password(self.base_url))
+
     def apply_probe(self, info: EngineProbe) -> None:
-        """把探測結果記下來：偵測到的方言與槽位數是伺服器共有的，並依新資訊重算同一個伺服器的上限。連不上的結果不套用。"""
+        """把探測結果記下來：偵測到的方言與槽位數是伺服器共有的，並依新資訊重算同一個伺服器的上限。
+        連不上的結果只記在 last_probe（視窗的警告用），不動偵測到的方言與槽位數。"""
         self.last_probe = info
         if not info.healthy:
             return
+        self._good_probe = info
+        self._reprobe_pending = info.window_pending and not self._reprobed
         if info.source == "detected":
             self.endpoint.detected = info.dialect
         if info.slots:
@@ -289,7 +320,8 @@ class OpenAIModel:
             self.base_url = base_url
             if moved:
                 Endpoint().adopt(self)
-                self.last_probe = None
+                self.last_probe = self._good_probe = None
+                self._reprobe_pending = self._reprobed = False
         if api_key is not None:
             self.api_key = api_key or "local"
             register_credential(self.api_key)
@@ -322,7 +354,7 @@ class OpenAIModel:
             except httpx.HTTPError as e:
                 return False, {}, str(e) or type(e).__name__
             if r.status_code != 200:
-                return False, {}, ""
+                return False, {}, f"HTTP {r.status_code}"
             try:
                 body = r.json()
             except ValueError as e:
@@ -336,7 +368,8 @@ class OpenAIModel:
             (_, listing, _), *rest = results
             native = {p: body for p, (ok, body, _) in zip(paths, rest) if ok}
             any_ok = any(ok for ok, _, _ in results)
-            last_err = next((err for _, _, err in results if err), "")
+            errors = [err for _, _, err in results if err]   # 連線錯誤比 HTTP 狀態碼更能說明原因，排在前面
+            last_err = next((e for e in errors if not e.startswith("HTTP ")), errors[0] if errors else "")
             raw_items = listing.get("data")
             items = [i for i in raw_items if isinstance(i, dict)] if isinstance(raw_items, list) else []
             models = [mid for mid in (str(i.get("id") or "").strip() for i in items) if mid]
@@ -353,36 +386,93 @@ class OpenAIModel:
             dialect = DIALECTS[name]
             ctx_tokens: int | None = None
             exact = False
+            pending = False
+            target = self.name or (models[0] if models else "")
             for src in dialect.context_sources:   # 依方言指定的順序試，第一個有值的為準
                 if ctx_tokens is not None:
                     break
+                remaining = t0 + max(0.5, timeout) - time.monotonic()
                 if src == "models":
                     ctx_tokens = context_from_listing(items, self.name)
                     exact = ctx_tokens is not None
                 elif src == "props":
                     ctx_tokens = context_from_props(native.get("/props", {}))
                     exact = ctx_tokens is not None
-                elif src == "show":
-                    target = self.name or (models[0] if models else "")
-                    remaining = t0 + max(0.5, timeout) - time.monotonic()
-                    if target and remaining > 0:
-                        try:
-                            r = await c.post(root + "/api/show", json={"name": target}, timeout=max(0.2, remaining))
-                            if r.status_code == 200:
-                                ctx_tokens, exact = context_from_show(r.json())
-                        except (httpx.HTTPError, ValueError, AttributeError) as e:
-                            last_err = last_err or str(e)
+                elif src == "ps" and target and remaining > 0:
+                    try:
+                        r = await c.get(root + "/api/ps", timeout=max(0.2, remaining))
+                        if r.status_code == 200:
+                            body = r.json()
+                            ctx_tokens = context_from_ps(body, target)
+                            exact = ctx_tokens is not None
+                            # 答了、清單看得懂、卻沒有這個模型：模型還沒載入。是「未知」，不是 0
+                            pending = ctx_tokens is None and ps_lists_models(body)
+                    except (httpx.HTTPError, ValueError, AttributeError) as e:
+                        last_err = last_err or str(e)
+                elif src == "show" and target and remaining > 0:
+                    try:
+                        r = await c.post(root + "/api/show", json={"name": target}, timeout=max(0.2, remaining))
+                        if r.status_code == 200:
+                            ctx_tokens, exact = context_from_show(r.json())
+                    except (httpx.HTTPError, ValueError, AttributeError) as e:
+                        last_err = last_err or str(e)
             slots = native.get(dialect.native_path, {}).get(dialect.slots_key) if dialect.slots_key else None
             slots = int(slots) if isinstance(slots, int) and not isinstance(slots, bool) and slots > 0 else None
         return EngineProbe(dialect=name, source=source, context_tokens=ctx_tokens, context_exact=exact, slots=slots,
                            models=tuple(models), latency_ms=round((time.monotonic() - t0) * 1000.0, 1),
-                           healthy=any_ok, error="" if any_ok else last_err)
+                           healthy=any_ok, error="" if any_ok else mask_url_password(last_err),
+                           window_pending=pending)
 
     async def probe_context_window(self) -> int | None:
         """啟動時問伺服器實際的上下文視窗，並套用探測結果（偵測到的引擎、槽位數、並發上限）。"""
-        info = await self.probe_engine()
-        self.apply_probe(info)
+        info = await self.refresh_probe()
         return info.context_tokens
+
+    async def refresh_probe(self, timeout: float = 3.0) -> EngineProbe:
+        """探測並套用結果；換了節點或模型之後呼叫，視窗（window）就是新的。探測失敗不丟例外，結果記在 last_probe。"""
+        info = await self.probe_engine(timeout=timeout)
+        self.apply_probe(info)
+        return info
+
+    async def _reprobe_after_first_response(self) -> Notice | None:
+        """Ollama 的 /api/ps 在模型還沒載入時是空的；第一個回應之後模型已載入，再探測一次（只這一次）。
+        視窗因此改變時回一則提示，沒有改變就不出聲。"""
+        self._reprobe_pending, self._reprobed = False, True
+        before = self.window
+        await self.refresh_probe()
+        after = self.window
+        if after == before:
+            return None
+        text = f"上下文長度更新為 {after.tokens:,} tokens（{after.label}）"
+        return Notice(text=text + (f"。{after.warning}" if after.warning else ""))
+
+    async def create_context_model(self, base: str, name: str, num_ctx: int, *, timeout: float = 300.0) -> str:
+        """在伺服器上建立帶 num_ctx 的衍生模型 name（以 base 為基礎）；成功回空字串，失敗回原因。
+
+        【未對真實 Ollama 驗證】請求格式 {"model", "from", "parameters": {"num_ctx"}} 依 Ollama 官方文件
+        （POST /api/create）撰寫，只用假伺服器測過。Ollama 預設用 NDJSON 串流回報進度，所以不把整個回應當 JSON 解析：
+        狀態碼不是 200 或任何一行有 error 就算失敗。這是 penna 唯一會「寫」伺服器的呼叫，只由使用者確認過的 /model ctx 觸發。"""
+        path = self.dialect.create_path
+        if not path:
+            return "這個引擎不能由 penna 建立衍生模型"
+        body = {"model": name, "from": base, "parameters": {"num_ctx": num_ctx}}
+        try:
+            async with httpx.AsyncClient(headers={"Authorization": f"Bearer {self.api_key}"}, transport=self.transport,
+                                         timeout=httpx.Timeout(timeout, connect=10.0)) as c:
+                async with c.stream("POST", self._root_url() + path, json=body) as r:
+                    if r.status_code != 200:
+                        await r.aread()
+                        return f"HTTP {r.status_code}：{_error_message(r)}"
+                    async for line in r.aiter_lines():
+                        try:
+                            obj = json.loads(line) if line.strip() else None
+                        except ValueError:
+                            continue
+                        if isinstance(obj, dict) and obj.get("error"):
+                            return mask_url_password(str(obj["error"]))
+        except httpx.HTTPError as e:
+            return mask_url_password(str(e) or type(e).__name__)
+        return ""
 
     async def list_models(self) -> list[str]:
         """查詢端點目前可用模型名稱清單。"""
@@ -462,6 +552,10 @@ class OpenAIModel:
                     await resp.aclose()   # 中止時讓伺服器停止生成；關閉失敗不影響結果
                 except (httpx.HTTPError, OSError, RuntimeError):
                     pass
+        if self._reprobe_pending:   # 第一個回應成功了：模型現在載入了，Ollama 的 /api/ps 有實際視窗可讀
+            notice = await self._reprobe_after_first_response()
+            if notice is not None:
+                yield notice
 
     async def _read(self, resp: httpx.Response) -> AsyncIterator[Event]:
         splitter = ThinkSplitter()

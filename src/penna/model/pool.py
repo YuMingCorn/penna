@@ -129,8 +129,10 @@ class ModelPool:
         role_sampling: dict[str, Sampling] | None = None,
         inline_tool_calls: bool = True,
         global_concurrency: int | None = None,
+        window_setting: int | None = None,
     ) -> None:
         self.global_concurrency = global_concurrency   # AGENT_MAX_CONCURRENT_MODEL_CALLS（沒明確設是 None）：全部節點共同的明確上限
+        self.window_setting = window_setting   # 使用者明確設的上下文視窗（環境變數、設定檔、管理員）；沒設是 None。節點自己的設定勝過它
         self.repetition_config = repetition_config
         self.inline_tool_calls = inline_tool_calls   # 池自己建立的節點模型用同一個開關
         self.base_sampling = base_sampling or Sampling()
@@ -148,6 +150,22 @@ class ModelPool:
         if self.configs and self.routing.lead not in self.configs:
             self.routing.lead = next(iter(self.configs))
         self.wire()
+        self.apply_window_settings()
+
+    def apply_window_settings(self) -> None:
+        """把使用者設的視窗放給每個節點的模型：節點自己的 context_tokens 勝過全域的設定，兩者都沒有就是 None（交給探測與預設值）。
+        視窗本身（WindowFact）由各模型依這個設定加上它的探測結果算出來；設定改了（/config set）或節點的設定改了之後呼叫。
+        測試用的假模型沒有視窗，略過。"""
+        for name, m in self.models.items():
+            if isinstance(m, OpenAIModel):
+                node = self.configs.get(name)
+                m.window_setting = (node.context_tokens if node is not None and node.context_tokens > 0 else None) \
+                    or self.window_setting or None
+
+    def set_window_setting(self, tokens: int | None) -> None:
+        """使用者改了全域的視窗設定（/config set context_tokens）；None＝清掉設定，回到引擎回報的值。"""
+        self.window_setting = tokens if tokens and tokens > 0 else None
+        self.apply_window_settings()
 
     def wire(self) -> None:
         """base_url 相同的模型共用一個 semaphore 與偵測結果（冪等）；新增節點、換位址之後再呼叫一次。
@@ -276,10 +294,12 @@ class ModelPool:
             compact=settings.routing.get("compact") or "",
             teammate=settings.routing.get("teammate") or "",
         )
+        # cfg.context_tokens 永遠有值（沒設就是預設值），只有使用者明確設的才是「設定」：預設值不當成設定寫進節點
+        window_setting = cfg.context_tokens if getattr(cfg, "context_explicit", False) and cfg.context_tokens > 0 else None
         if "default" not in pool_nodes:
             pool_nodes["default"] = ModelNodeConfig(
                 name="default", base_url=cfg.base_url, model=cfg.model, api_key=cfg.api_key,
-                engine=getattr(cfg, "engine", AUTO), temperature=cfg.temperature, context_tokens=cfg.context_tokens,
+                engine=getattr(cfg, "engine", AUTO), temperature=cfg.temperature, context_tokens=window_setting or 0,
             )
         elif isinstance(default_model, OpenAIModel):   # 設定檔寫了 default 節點：它的引擎與上限設定也套在預設模型上
             node = pool_nodes["default"]
@@ -297,6 +317,7 @@ class ModelPool:
             role_sampling=role_sampling,
             inline_tool_calls=inline_tool_calls,
             global_concurrency=cfg.max_concurrent_model_calls,
+            window_setting=window_setting,
         )
         pool.errors = errors
         return pool
@@ -357,6 +378,15 @@ class ModelPool:
         m = self._build_model(norm)
         self.models[norm.name] = m
         self.wire()
+        self.apply_window_settings()
+        return m
+
+    def set_node_model(self, node_name: str, model_name: str) -> OpenAIModel:
+        """把節點改用另一個模型名稱（例如 /model ctx 建好的衍生模型）；探測結果隨名稱作廢，呼叫端要重新探測。
+        直接指定節點與名稱，不經過 switch_role 的 <節點>:<模型> 解析（Ollama 的模型名本身就含冒號）。"""
+        m = self.for_node(node_name)
+        m.name = model_name
+        self.configs[node_name] = replace(self.configs[node_name], model=model_name)
         return m
 
     def switch_role(self, role: str, target: str) -> tuple[str, OpenAIModel]:
@@ -393,15 +423,15 @@ class ModelPool:
         return await self._probe(list(self.models), timeout)
 
     async def settle(self, lead: OpenAIModel | None = None, timeout: float = 3.0) -> dict[str, EngineProbe]:
-        """啟動時探測 lead 以外的伺服器：每個伺服器只問一個節點（同一個伺服器的結果是共有的），
-        lead 所在的伺服器由呼叫端自己探測，略過。"""
-        seen = {id(lead.semaphore)} if hasattr(lead, "semaphore") else set()
-        names: list[str] = []
-        for name, m in self.models.items():
-            if isinstance(m, OpenAIModel) and id(m.semaphore) not in seen:
-                seen.add(id(m.semaphore))
-                names.append(name)
+        """啟動時探測 lead 以外的每個節點（並行）；lead 由呼叫端自己探測，略過。
+        視窗是節點的事實（模型名稱不同、視窗就可能不同），所以同一個伺服器上的每個節點都要自己問，不能共用一個答案。"""
+        mine = getattr(lead, "base", lead)   # lead 有角色層取樣覆寫時是 RoleModel，真正的節點模型在 .base
+        names = [name for name, m in self.models.items() if isinstance(m, OpenAIModel) and m is not mine]
         return await self._probe(names, timeout) if names else {}
+
+    async def refresh_node(self, node_name: str, timeout: float = 3.0) -> EngineProbe:
+        """重新探測一個節點並套用結果（換了節點的模型、新增節點之後）；它的視窗與依視窗算的門檻立刻是新的。"""
+        return (await self._probe([node_name], timeout))[node_name]
 
     async def _probe(self, names: list[str], timeout: float) -> dict[str, EngineProbe]:
         infos = await asyncio.gather(*(self.models[n].probe_engine(timeout=timeout) for n in names))

@@ -273,28 +273,30 @@ async def test_pool_probe_all_applies_what_it_finds_to_every_node(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_settle_probes_each_other_server_once_and_skips_the_lead_server(monkeypatch):
+async def test_settle_probes_every_node_but_the_lead_because_a_window_belongs_to_a_node(monkeypatch):
+    """視窗是節點的事實（同一個伺服器上不同模型的視窗可以不同），所以不再「每個伺服器只問一個節點」：
+    lead 以外的每個節點各問一次；lead 自己由呼叫端探測。伺服器共有的資訊（槽位數、並發上限）照舊共用。"""
     cfg = cfg_with(monkeypatch)
     pool = pool_from(cfg, {"e1": {"base_url": EDGE}, "e2": {"base_url": EDGE, "model": "other"},
                            "side": {"base_url": cfg.base_url, "model": "small"}})
     asked: list[str] = []
     props = {"default_generation_settings": {"n_ctx": 4096}, "total_slots": 3}
 
-    def counting(host: str) -> httpx.MockTransport:
+    def counting(node: str) -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
-            asked.append(f"{host}{request.url.path}")
+            asked.append(f"{node}{request.url.path}")
             return httpx.Response(200, json=props) if request.url.path == "/props" else httpx.Response(404, json={})
         return httpx.MockTransport(handler)
 
-    for name in ("e1", "e2"):
-        pool.for_node(name).transport = counting("edge")
-    for name in ("default", "side"):
-        pool.for_node(name).transport = counting("lead")
+    for name in ("e1", "e2", "default", "side"):
+        pool.for_node(name).transport = counting(name)
     infos = await pool.settle(lead=pool.for_role("lead"))
-    assert list(infos) == ["e1"]                                  # 同一個伺服器只問一個節點
-    assert not [a for a in asked if a.startswith("lead")]         # lead 所在的伺服器由呼叫端自己探測
+    assert sorted(infos) == ["e1", "e2", "side"]
+    assert not [a for a in asked if a.startswith("default")]      # lead 由呼叫端自己探測
+    assert {a.split("/")[0] for a in asked} == {"e1", "e2", "side"}
     assert pool.for_node("e1").max_concurrency == pool.for_node("e2").max_concurrency == 3
-    assert pool.for_node("default").max_concurrency == 2
+    assert pool.for_node("default").max_concurrency == 3          # side 在 lead 的伺服器上：槽位數是伺服器共有的
+    assert pool.for_node("e1").window.engine_tokens == pool.for_node("e2").window.engine_tokens == 4096
 
 
 def test_reconfiguring_the_base_url_leaves_the_old_group_and_forgets_the_detection(monkeypatch):

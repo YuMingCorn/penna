@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import json
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -52,6 +53,7 @@ from ..runtime.executor import (DEFAULT_QUEUE_MAXSIZE, EventQueue, Forwarded, Pe
                                 StreamingToolExecutor, ToolCallState, _shown_path, hook_payload, hook_ran_events)
 from ..runtime.hooks import PROMPT_HOOK_SYSTEM, HookManager, HookResults
 from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error
+from ..model.dialect import WindowFact
 from ..permission.engine import PermissionEngine
 from ..context.prompt import mode_blocks, system_blocks
 from ..context.session import Session
@@ -121,6 +123,17 @@ class AgentContext:
         if self.hooks.workdir is None:   # 子 agent／成員／worktree 共用同一個 HookManager，專案目錄維持 lead 的
             self.hooks.workdir = self.workdir
         apply_profile(self.tools, self.profile)
+
+    def window_tokens(self) -> int:
+        """這個 agent 的模型現在的上下文視窗（tokens）。模型沒有視窗事實（測試用的假模型）時回 0。
+        視窗是模型節點的事實，不是全域設定：子 agent 與團隊成員各自讀自己節點的值。"""
+        fact = getattr(self.model, "window", None)
+        return fact.tokens if isinstance(fact, WindowFact) else 0
+
+    def effective_compaction(self) -> CompactionConfig:
+        """現在生效的壓縮門檻：同一套比例與封頂，套在這個 agent 的模型現在的視窗上。
+        每次用到才算，所以探測結果、換節點、使用者改視窗之後不用另外「重算」。固定值的設定（沒有 policy）原樣回傳。"""
+        return self.compaction.at_window(self.window_tokens())
 
     def set_profile(self, profile: str) -> None:
         """換助理類型（/config set profile）：系統提示與要送給模型的工具一起換。"""
@@ -483,10 +496,28 @@ def _contains_text(messages: list[dict], text: str) -> bool:
     return False
 
 
+def truncation_notice(ctx: AgentContext, model: Any, messages: list[dict], schemas: list[dict],
+                      usage: ev.Usage) -> ev.Notice | None:
+    """疑似被引擎截斷：本機估計送出的提示比引擎實際的視窗大，引擎回報處理的 prompt_tokens 卻沒超過視窗。
+    只警告，不自動壓縮（本機估計對中文與程式碼有誤差）。只在視窗來自引擎回報的精確值時檢查；每個節點每個會話一次。"""
+    fact = getattr(model, "window", None)
+    if not isinstance(fact, WindowFact) or fact.source != "engine" or not fact.engine_tokens or usage.prompt_tokens <= 0:
+        return None
+    key = f"{getattr(model, 'base_url', '')}|{getattr(model, 'name', '')}"
+    if key in ctx.usage.truncation_warned or usage.prompt_tokens > fact.engine_tokens:
+        return None
+    sent = estimate_tokens(messages) + estimate_text(json.dumps(schemas, ensure_ascii=False))
+    if sent <= fact.engine_tokens:
+        return None
+    ctx.usage.truncation_warned.add(key)
+    return ev.Notice(text=f"疑似被引擎截斷：送出約 {sent} tokens，引擎只處理了 {usage.prompt_tokens}。"
+                          f"引擎的視窗是 {fact.engine_tokens}；請用 /compact 壓縮對話，或調大伺服器的視窗（/model ctx）。")
+
+
 async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt: str,
                    force_reason: str | None = None, extra: str = "") -> AsyncIterator[ev.Event]:
     """依門檻（或 force_reason="overflow" 時強制）壓縮。產生 Compaction 事件。"""
-    cfg = ctx.compaction
+    cfg = ctx.effective_compaction()
     system = ctx.system_prompt()
     before = tokens.current(system, session.messages)
     reason = force_reason or "threshold"
@@ -764,6 +795,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                     event_stream = trace_stream(session.trace, event_stream, agent=name, role="turn", model=ctx.model,
                                                 messages=messages, tools=schemas, full_request=False, served=served)
                 async for e in event_stream:
+                    cut_notice: ev.Notice | None = None
                     if isinstance(e, ev.TextDelta):
                         text.append(e.text)
                     elif isinstance(e, ev.ThinkingDelta):
@@ -788,8 +820,11 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                         ctx.usage.call(name, e.prompt_tokens, e.completion_tokens, e.cached_tokens)
                         if e.prompt_tokens:
                             tokens.report(e.prompt_tokens, sent_count)
+                        cut_notice = truncation_notice(ctx, served.get("model") or ctx.model, messages, schemas, e)
                     got_output = True
                     yield out(e)
+                    if cut_notice is not None:
+                        yield out(cut_notice)
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
