@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.16
+
+- 主模型在共用節點與其他模型之間來回切換時，重用同一個沒人用的複製節點，不再一直多出 default-lead2、default-lead3…；補上 -p 結束時會收掉 context（MCP、背景工作、模型池）的回歸測試
+
 ## 0.0.15
 
 - 韌性：每個角色（子 agent、分類器、壓縮、成員）的模型都有備援；每個節點有斷路器（連續 2 次可切換錯誤就暫停 60 秒，之後試探一次），/model 列表顯示狀態並在暫停與恢復時通知；第一個回應之後的視窗再探測改在背景做，不拖慢回合；補上 resolve_window 邊界與每個節點啟動警告的測試；`/model add --key-env` 只收環境變數名稱（含小寫的名稱要該變數已設定才收，貼錯的金鑰不會被存下或印出）；備援與背景再探測的延後通知只由 lead 取走

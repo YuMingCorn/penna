@@ -564,11 +564,17 @@ class ModelPool:
     def _clone_node(self, node_name: str, role: str, model_name: str) -> str:
         """複製節點 node_name 成 role 自己的節點（只有模型名稱不同）：位址相同所以共用同一個伺服器的並發上限，
         但它有自己的 OpenAIModel，探測結果與視窗各算各的。回傳新節點的名稱。"""
-        name, n = f"{node_name}-{role}", 2
-        while name in self.configs:
-            name, n = f"{node_name}-{role}{n}", n + 1
         src, src_cfg = self.models[node_name], self.configs[node_name]
-        clone = self.add_node(replace(src_cfg, name=name, model=model_name))
+        if (name := self._idle_clone(node_name, role)) is not None:
+            # 同一個角色之前複製過、現在沒有角色在用：重用它，來回切換才不會一直多出 -lead2、-lead3…
+            self.configs[name] = replace(src_cfg, name=name, model=model_name)
+            clone = self.models[name]
+            clone.name = model_name
+        else:
+            name, n = f"{node_name}-{role}", 2
+            while name in self.configs:
+                name, n = f"{node_name}-{role}{n}", n + 1
+            clone = self.add_node(replace(src_cfg, name=name, model=model_name))
         if isinstance(src, OpenAIModel):   # 測試用的假模型沒有這些狀態
             # 執行期改過的狀態（/config set 換位址或金鑰、取樣、重複偵測、引擎）也要一樣，只有模型名稱不同
             if clone.base_url != src.base_url or (not src_cfg.api_key_env and clone.api_key != src.api_key):
@@ -578,6 +584,15 @@ class ModelPool:
             clone.repetition_config = replace(src.repetition_config)
             self.wire()
         return name
+
+    def _idle_clone(self, node_name: str, role: str) -> str | None:
+        """role 之前從 node_name 複製出來、現在沒有任何角色在用的節點（<節點>-<角色> 或 <節點>-<角色>N）。"""
+        prefix = f"{node_name}-{role}"
+        in_use = {self.role_node_name(r) for r in VALID_ROLES}
+        for name in self.configs:
+            if (name == prefix or (name.startswith(prefix) and name[len(prefix):].isdigit())) and name not in in_use:
+                return name
+        return None
 
     def _set_role_model(self, role: str, node_name: str, model_name: str) -> str:
         """role 改用 model_name，回傳 role 最後使用的節點。沒有別的角色共用這個節點就直接改節點的模型；

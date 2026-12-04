@@ -375,6 +375,15 @@ def test_the_lead_switching_models_does_not_change_a_role_explicitly_routed_to_t
     assert pool.for_role("subagent").name == "old" and pool.for_node("default").name == "old"
 
 
+def test_toggling_the_lead_back_and_forth_reuses_one_clone_instead_of_piling_them_up():
+    pool = shared_pool(subagent="default")
+    for i in range(5):
+        pool.switch_role("lead", "default")               # 回到共用節點
+        node, lead = pool.switch_role("lead", f"m{i}")    # 再換模型：要複製，但重用上次那個沒人用的複製節點
+        assert lead.name == f"m{i}" and pool.for_role("subagent").name == "old"
+    assert set(pool.configs) == {"default", "default-lead"}
+
+
 def test_roles_that_follow_the_lead_still_follow_it_when_the_lead_changes_models():
     pool = shared_pool()                                  # 沒有人明確分流：subagent、compact… 是「繼承 lead」
     node, lead = pool.switch_role("lead", "x")
