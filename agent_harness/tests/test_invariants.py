@@ -711,9 +711,13 @@ def test_bash_writes_to_protected_paths_are_never_auto_allowed(fake_home, tmp_pa
     ("Bash", {"command": "Get-Content -Path:.agent/settings.local.json"}),
     ("Bash", {"command": 'cat .ag"ent"/settings.local.json'}),
     ("Bash", {"command": "git show HEAD:.agent/settings.local.json"}),
+    ("Write", {"file_path": ".agent/settings.local.json", "content": "{}"}),
+    ("Edit", {"file_path": ".agent/settings.local.json", "old_string": "a", "new_string": "b"}),
+    ("Write", {"file_path": ".AGENT/Settings.Local.Json.", "content": "{}"}),
 ])
-def test_reading_the_endpoint_key_file_always_asks(fake_home, tmp_path, tool, args):
-    """/config api_key 把金鑰寫進 .agent/settings.local.json：讀它和讀 .env 一樣每次都問（含 auto 模式）。"""
+def test_reading_or_writing_the_endpoint_key_file_always_asks(fake_home, tmp_path, tool, args):
+    """/config api_key 把金鑰寫進 .agent/settings.local.json：讀它和讀 .env 一樣每次都問（含 auto 模式），
+    寫它也一樣。"""
     work = tmp_path / "work"
     (work / ".agent").mkdir(parents=True)
     _never_auto(tool, args, work)
