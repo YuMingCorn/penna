@@ -410,7 +410,7 @@ def ensure_workspace_trust(workdir: Path, console: Console, *, store=None,
     env_trust = os.environ.get("AGENT_TRUST", "").strip().lower() in ("1", "true", "yes", "on")
     if explicit_trust or env_trust:
         return True
-    store = store or TrustStore.for_workdir(root)
+    store = store or TrustStore.load()
     if store.is_trusted(root):
         return True
 
@@ -490,7 +490,7 @@ async def amain(argv=None) -> int:
         except ShortcutError as e:
             console.print(Text(str(e), style="red"))
             return 1
-        TrustStore.for_workdir(target_workdir).trust(target_workdir)
+        TrustStore.load().trust(target_workdir)
         console.print(f"已在桌面建立捷徑：{path}")
         console.print("已記住信任這個資料夾，從捷徑開啟時不會再詢問。")
         console.print("點兩下就會開啟瀏覽器，處理這個資料夾裡的檔案。關掉黑色視窗就會結束 giga。")

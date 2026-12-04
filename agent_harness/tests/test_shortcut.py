@@ -71,7 +71,7 @@ def test_cli_creates_the_shortcut_after_the_trust_check(tmp_path, monkeypatch, c
     assert stop.value.code == 0
     assert made == [tmp_path.resolve()] and "已在桌面建立捷徑" in capsys.readouterr().out
     from agent_harness.permission.trust import TrustStore
-    assert TrustStore.for_workdir(tmp_path).is_trusted(tmp_path)   # 從捷徑開啟時不會再問
+    assert TrustStore.load().is_trusted(tmp_path)   # 從捷徑開啟時不會再問
     with pytest.raises(SystemExit, match="giga web"):
         main(["--shortcut", "--workdir", str(tmp_path)])
 

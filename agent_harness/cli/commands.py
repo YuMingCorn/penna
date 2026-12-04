@@ -1478,13 +1478,13 @@ async def cmd_settings(app: App, args: str) -> Result:
     return Result()
 
 
-@command("/trust", "[add|remove]", "檢視或管理本專案資料夾的信任狀態（.agent/trust.json）", "perm")
+@command("/trust", "[add|remove]", "檢視或管理本專案資料夾的信任狀態（使用者層的 trust.json）", "perm")
 def cmd_trust(app: App, args: str) -> Result:
-    """檢視、加入或移除目前工作區在 .agent/trust.json 中的信任記錄。"""
+    """檢視、加入或移除目前工作區在使用者層 trust.json 中的信任記錄。"""
     from ..permission.trust import TrustStore, normalize_dir
 
     sub = args.strip().lower()
-    store = TrustStore.for_workdir(app.ctx.workdir)
+    store = TrustStore.load()
     if sub in ("add", "yes", "on"):
         ok = store.trust(app.ctx.workdir)
         msg = f"已信任並寫入 {store.path}" if ok else "寫入失敗"

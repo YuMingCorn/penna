@@ -1,9 +1,10 @@
 """工作區資料夾信任閘門（仿 Claude Code / Antigravity）。
 
 安全邊界：在載入專案的 `.env`、`.agent/settings*.json`（含 shell hooks 與端點設定）
-與專案說明檔／Skill 之前執行。狀態保存在專案內部的 `<workdir>/.agent/trust.json`
-（`.agent/` 已在 `.gitignore`），以本機正規化後的絕對路徑比對，避免複製下來的 repo
-夾帶假設定檔就自動通過信任。
+與專案說明檔／Skill 之前執行。信任清單放在使用者層：`<user_config_dir>/trust.json`
+（預設 `~/.giga/trust.json`，`GIGA_HOME` 可改位置），以本機正規化後的絕對路徑為鍵。
+清單不放在專案資料夾裡，所以複製下來的 repo 無法夾帶自己的信任檔讓自己通過；
+專案內的 `.agent/trust.json` 完全不讀。
 """
 
 from __future__ import annotations
@@ -13,7 +14,10 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..context.config import user_config_dir
+
 TRUST_SCHEMA_VERSION = 1
+TRUST_FILE_NAME = "trust.json"
 
 
 def normalize_dir(path: Path | str) -> str:
@@ -22,9 +26,9 @@ def normalize_dir(path: Path | str) -> str:
     return os.path.normcase(resolved).replace("\\", "/")
 
 
-def trust_file_path(workdir: Path | str) -> Path:
-    """專案內部的信任狀態檔：`<workdir>/.agent/trust.json`。"""
-    return Path(workdir).expanduser().resolve() / ".agent" / "trust.json"
+def trust_store_path() -> Path:
+    """使用者層的信任清單：`<user_config_dir>/trust.json`。每次呼叫才解析，GIGA_HOME 改了就跟著改。"""
+    return user_config_dir() / TRUST_FILE_NAME
 
 
 @dataclass
@@ -115,48 +119,53 @@ def scan_workspace_risks(workdir: Path | str) -> WorkspaceRiskSummary:
 
 
 class TrustStore:
-    """讀取與原子寫入 `<workdir>/.agent/trust.json`。"""
+    """讀取與原子寫入使用者層的 `trust.json`（所有專案、所有 giga 行程共用）。"""
 
     def __init__(self, path: Path, trusted: list[str] | None = None) -> None:
         self.path = path
         self._trusted: list[str] = list(trusted or [])
 
     @classmethod
-    def for_workdir(cls, workdir: Path | str, path: Path | None = None) -> "TrustStore":
-        target = path or trust_file_path(workdir)
-        trusted: list[str] = []
-        if target.is_file():
-            try:
-                data = json.loads(target.read_text(encoding="utf-8-sig"))
-                if isinstance(data, dict) and isinstance(data.get("trusted"), list):
-                    trusted = [str(x) for x in data["trusted"] if isinstance(x, str) and x.strip()]
-            except (OSError, json.JSONDecodeError):
-                trusted = []
-        return cls(target, trusted)
+    def load(cls, path: Path | None = None) -> "TrustStore":
+        store = cls(path or trust_store_path())
+        store._trusted = store._read()
+        return store
+
+    def _read(self) -> list[str]:
+        """檔案裡的清單；不存在、讀不懂或格式不對就是空清單（什麼都沒信任）。"""
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(data, dict) or not isinstance(data.get("trusted"), list):
+            return []
+        return [x for x in data["trusted"] if isinstance(x, str) and x.strip()]
 
     def is_trusted(self, workdir: Path | str) -> bool:
         return normalize_dir(workdir) in self._trusted
 
-    def _save(self) -> bool:
+    def _write(self, trusted: list[str]) -> bool:
+        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")   # 行程各用自己的暫存檔，不互相蓋掉
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".json.tmp")
-            payload = {"version": TRUST_SCHEMA_VERSION, "trusted": self._trusted}
+            payload = {"version": TRUST_SCHEMA_VERSION, "trusted": trusted}
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            tmp.replace(self.path)
+            os.replace(tmp, self.path)
             return True
         except OSError:
+            tmp.unlink(missing_ok=True)
             return False
+
+    def _update(self, change) -> bool:
+        """寫入前重讀檔案：另一個行程剛信任的資料夾不會被這次寫入蓋掉。"""
+        fresh = change(self._read())
+        self._trusted = fresh
+        return self._write(fresh)
 
     def trust(self, workdir: Path | str) -> bool:
         norm = normalize_dir(workdir)
-        if norm not in self._trusted:
-            self._trusted.append(norm)
-        return self._save()
+        return self._update(lambda cur: cur if norm in cur else [*cur, norm])
 
     def untrust(self, workdir: Path | str) -> bool:
         norm = normalize_dir(workdir)
-        if norm not in self._trusted:
-            return True
-        self._trusted = [x for x in self._trusted if x != norm]
-        return self._save()
+        return self._update(lambda cur: [x for x in cur if x != norm])
