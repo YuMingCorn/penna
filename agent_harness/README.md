@@ -86,7 +86,7 @@ AGENT_MODEL=qwen3-coder:30b
 AGENT_CONTEXT_TOKENS=65536
 ```
 
-- **視窗大小**：系統提示加工具說明約佔 8k token（以 Haiku 實測；不同模型的分詞會有差異），建議視窗至少 32k，64k 以上較順手。視窗只有 8k 時，壓縮之後仍可能放不下。
+- **視窗大小**：第一次請求（系統提示、全部工具說明加上任務本身）平均約 8k token（用 Haiku 跑 7 題評測的實測值；不同模型的分詞會有差異）。建議視窗至少 32k，64k 以上較順手；8k 的視窗連第一次請求都很難放下。
 - **引擎（`AGENT_ENGINE`）**：預設 `auto`，啟動時從伺服器的回應判斷是 vllm、sglang、ollama、llamacpp 或 generic；判斷錯了才需要指定。引擎只影響兩件事：同時送出幾個請求（vLLM、SGLang 預設 8，其他預設 2；llama.cpp 會改用伺服器回報的槽位數）與上下文視窗怎麼查。指向同一個伺服器的模型節點共用這個上限。
 - **模型類型（`AGENT_MODEL_PROFILE`）**：`local`（開源或小模型）或 `frontier`（雲端前沿模型），預設 `auto` 依端點、金鑰與模型名稱判斷。它決定一組補救開關的預設值（重複迴圈偵測、任務提醒、文字裡的 `<tool_call>`、Edit 縮排比對、每次請求前挑記憶、壓縮門檻上限），見下方環境變數表中標著「local／frontier 預設」的列。判斷錯了就明確設 `local` 或 `frontier`。
 - 換端點不必重新安裝：改 `~/.giga/.env`，或在 giga 裡用 `/model` 與 `/config`。

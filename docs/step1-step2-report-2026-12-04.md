@@ -1,6 +1,6 @@
 # Step 1 與 Step 2 報告（2026-12-04）
 
-分支 `feat/enterprise-office`。Step 1 的範圍是 `1f394b9..ca55e9f`，Step 2 從 `3ce49c9` 開始。
+分支 `feat/enterprise-office`。Step 1 主體是 `f1e1089..ca55e9f`；套回 Step 2 之後另外補了三個 Step 1 的修正（`092ed66`、`123942a`、`9cdd575`），所以 Step 1 與 Step 2 的 commit 在歷史上交錯。Step 2 從 `3ce49c9` 開始。
 本輪沒有呼叫任何真實模型：所有測試都用離線 stub，A/B 指令只列出、尚未執行。
 
 ## 1. 測試結果
@@ -16,7 +16,18 @@
 - 循環匯入：用 `ast` 掃 `agent_harness` 的模組層級匯入（75 個模組、184 條匯入），Step 1 前後都是 0 個循環。
   故意加一條循環時，腳本會找到它。
 
-## 2. Step 1 修改摘要
+## 2. Step 0 補記：`bash_policy.py` 在封板後又改了一次
+
+Step 0 封板之後，commit `1f394b9` 又改了 `bash_policy.py`。原因是獨立檢查發現一個違反 P6 的缺口：
+記住 `npm test` 之後，`npm test --prefix /x` 也會放行（`--prefix` 會跑別的資料夾的測試腳本）。
+
+- 修法：`npm test` 與 `npm t` 也走 pytest、go test 用的允許清單，參數只能是工作資料夾內的路徑與已知的安全選項。
+- 同時收緊 pytest：`pytest -k --basetemp=src`（`-k` 的值看起來像選項）與 `pytest -- --rootdir=/`（`--` 之後的詞也要在工作資料夾內）不再被 `pytest:*` 放行。
+- 仍然會放行的（已實測，依封板決定只回報、不再改）：記住 `Bash(npm run test:*)` 之後，`npm run test --prefix /x` 會放行。
+  `npm run <腳本>` 不在測試指令的允許清單裡，用的是一般的前綴規則；所有一般前綴規則都有同樣的性質。
+- 歸屬說明：部分 commit 由實作子代理產生，結尾是 `Co-Authored-By: Claude Sonnet 5.5`，那是實際寫程式的模型，我沒有改寫。
+
+## 3. Step 1 修改摘要
 
 ### P1-1 Trace 觀測（`961e9e5`，已在 Step 0 之前完成）
 
@@ -114,7 +125,7 @@
   系統提示加工具說明約 8k token，所以 8k 視窗本來就跑不動 giga。我沒有改程式，在 README 寫明建議視窗至少 32k。
 - 代理伺服器對每個路徑都回同一個含 `models` 鍵的 JSON 時，會被誤判成 Ollama：只影響並發預設值，接受這個風險。
 
-## 3. Step 2 進度
+## 4. Step 2 進度
 
 - **P1-5 AskUser 六項升級**（`3ce49c9`..`bbc0f29`）
   - 一次 1 到 4 題，每題有短標題；選項附說明；可多選；回答是結構化 JSON；`-p` 模式不把 AskUser 給模型。
@@ -126,15 +137,39 @@
   - 不信任時進入受限模式：仍可對話與讀寫檔案，但略過上面那些項目。
   - 實測：沒有 `--trust` 時，專案 hook 沒有執行，giga 正常回答、結束碼 0。
   - 信任清單改放在使用者設定資料夾 `~/.giga/trust.json`，並和 `~/.agent` 一樣受保護。
-  - 專案只設定模型名稱也算風險。我保留這條：使用付費雲端 API 的人可能被不明 repo 悄悄換成昂貴的模型。
+  - 專案只設定模型名稱也算風險。我先前說要拿掉這條，後來改變主意保留：使用付費雲端 API 的人可能被不明 repo 悄悄換成昂貴的模型。
 - **團隊分發**（`1f52135`）
   - README 新增「連到推論引擎」一節，涵蓋 vLLM、SGLang、Ollama、llama.cpp、LM Studio 與雲端 API；`.env.example` 也同步更新。
   - 在隔離資料夾實測 `uv tool install ./agent_harness`：安裝 9 秒，`giga --version`、`giga setup` 正常，重跑 `setup` 不覆寫既有設定。
 - **P1-4 執行中插話**：實作中，完成後補在這裡。
 
-## 4. 建議的 A/B 比較指令（尚未執行）
+## 5. 和你的規格不同的地方
+
+- **`supports_parallel_tool_calls`**：沒有做成方言欄位。四個引擎在這一點上沒有經過查證的差異，所以 giga 一律不送 `parallel_tool_calls`。
+- **`<tool_call>` 文字抽取與 Edit 縮排比對**：只依模型類型（local／frontier）切換，不依引擎方言切換。這兩個是在補模型的毛病，不是引擎的差異。
+- **Ollama `options.num_ctx`**：沒有做。官方文件說 OpenAI 相容介面不能設定視窗，所以改成啟動警告。
+- **工作區信任的觸發條件**：你只列了 command hook 與專案 MCP。實作還多了三類：
+  - 端點覆寫（網址、金鑰、模型名稱）；
+  - http hook 與 postEditChecks；
+  - 專案 `.env` 裡的端點與 proxy 變數。
+  副作用：用 `/config` 把端點寫進專案的 `settings.local.json` 之後，自己的資料夾也會被問一次（選「信任並記住」後就不再問）。
+- **8k 小視窗**：沒有改壓縮程式。獨立檢查實測：在精簡的工作資料夾，32k 視窗壓縮後離摘要門檻還有約 9k、64k 約 22k，不會立刻再觸發；
+  專案記憶或說明檔很大時，32k 的餘裕會縮小（未實測）。README 建議至少 32k 是依此推論的建議值。
+
+## 6. 建議的 A/B 比較指令（尚未執行）
 
 「舊」是 Step 1 之前的 `1f394b9`，「新」是目前的分支。兩邊用同一個模型設定檔（下面寫作 `eval.local.json`，換成你的設定檔）。
+
+注意「新」也包含 Step 2：AskUser 在 `-p` 模式不送給模型，工具清單因此變短，token 會略減。
+只想看 Step 1 的效果，就再建一份停在 `ca55e9f` 的工作樹，把 verify-giga 的 `--giga-src` 指向它。
+
+已用 stub 模型（不花配額）實際跑過一次第 1 步的流程：
+- 兩邊都 7/7 通過，`compare` 顯示兩個不同的來源雜湊，guards 逐項列出差異（舊版沒記錄的欄位顯示 n/a）。
+- 會出現一則警告「B 的 runs 記錄了不同的 guards」：這是預期的，因為壓縮題自己設定了門檻。
+
+`compare` 現在每個 run 多一欄 `cache-hit`（伺服器從 KV cache 讀到的 prompt token 比例）。
+舊版沒有記錄這個欄位，會顯示 n/a，所以快取效果只能看新版的絕對值，不能直接和舊版相減。
+沒有任何一題會切換 `/mode`，所以「切換模式不破壞前綴」這一點不在 A/B 的量測範圍內。
 
 ```powershell
 # 0. 建一份舊版本的工作樹（只在本機，不影響目前分支）
