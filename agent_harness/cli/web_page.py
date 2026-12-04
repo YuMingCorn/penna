@@ -343,8 +343,7 @@ function questionCard(e) {
       const b = el("button", "chip" + (tab === i ? " on" : ""), mark(i) + " " + q.header);
       b.type = "button"; b.onclick = () => go(i); barHost.appendChild(b);
     });
-    const done = qs.every((_, i) => has(i) || st[i].skipped);
-    const s = el("button", "chip" + (tab === qs.length ? " on" : ""), (done ? "✔ " : "") + "送出");
+    const s = el("button", "chip" + (tab === qs.length ? " on" : ""), "✔ 送出");   // Claude Code 的送出分頁一直帶打勾
     s.type = "button"; s.onclick = () => go(qs.length); barHost.appendChild(s);
   }
   function go(n) { tab = Math.max(0, Math.min(n, qs.length)); error = ""; render(); }

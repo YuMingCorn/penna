@@ -85,16 +85,16 @@ def test_the_description_line_is_dimmed_and_the_highlighted_row_is_marked():
 def test_several_questions_show_tabs_with_a_mark_for_each_and_a_submit_step():
     f = form(YEAR, FORMAT, NOTE)
 
-    assert screen(f).splitlines()[0].split() == ["←", "☐", "年度", "☐", "格式", "☐", "備註", "送出", "→"]
+    assert screen(f).splitlines()[0].split() == ["←", "☐", "年度", "☐", "格式", "☐", "備註", "✔", "送出", "→"]
     press(f, "2")                                                       # 單選：選了就到下一題
-    assert screen(f).splitlines()[0].split() == ["←", "✔", "年度", "☐", "格式", "☐", "備註", "送出", "→"]
+    assert screen(f).splitlines()[0].split() == ["←", "✔", "年度", "☐", "格式", "☐", "備註", "✔", "送出", "→"]
     assert f.tab == 1
 
 
 def test_a_single_multi_select_question_still_has_tabs_and_a_submit_step():
     text = screen(form(FORMAT))
 
-    assert text.splitlines()[0].split() == ["←", "☐", "格式", "送出", "→"]
+    assert text.splitlines()[0].split() == ["←", "☐", "格式", "✔", "送出", "→"]
 
 
 def test_multi_select_options_have_checkboxes_and_a_next_row():

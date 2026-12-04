@@ -115,7 +115,7 @@ def test_three_questions_walk_through_tabs_a_review_step_and_one_submit(tmp_path
         h.click("送出回答"); await h.settle();
         return {{start, second, picked, review, after: h.summary(), fetches: h.fetches}};""")
 
-    assert out["start"]["chips"] == ["☐ 年度", "☐ 格式", "☐ 備註", "送出"]
+    assert out["start"]["chips"] == ["☐ 年度", "☐ 格式", "☐ 備註", "✔ 送出"]
     assert "要輸出哪些格式？（可多選）" in out["second"]["text"] and out["second"]["chips"][0] == "✔ 年度"
     assert [o[1] for o in out["second"]["options"]] == ["checkbox"] * 4        # 多選用核取方塊（含自己輸入那一列）
     assert out["picked"]["chips"][1] == "✔ 格式" and out["picked"]["typed"] == "加摘要"
@@ -140,7 +140,7 @@ def test_a_question_left_untouched_is_skipped_on_submit(tmp_path):
         h.click("送出回答"); await h.settle();
         return {{review, fetches: h.fetches}};""")
 
-    assert "→ （略過）" in out["review"]["text"] and out["review"]["chips"][2] == "送出"   # 還有沒答的：送出不打勾
+    assert "→ （略過）" in out["review"]["text"] and out["review"]["chips"][2] == "✔ 送出"   # 送出分頁一直帶打勾（和 Claude Code 一樣），沒答的題目照樣略過
     assert answers_sent(out) == [{"selected": [], "text": None, "skipped": True}] * 2
 
 

@@ -252,8 +252,7 @@ class QuestionForm:
         for i, q in enumerate(self.questions):
             mark = "⊘" if self.skipped[i] else "✔" if self._has(i) else "☐"
             out.append((TAB_ON if self.tab == i else "", f" {mark} {q.header} "))
-        everything = all(self._has(i) or self.skipped[i] for i in range(n))
-        out.append((TAB_ON if self.tab == n else "", f" {'✔ ' if everything else ''}送出 "))
+        out.append((TAB_ON if self.tab == n else "", " ✔ 送出 "))   # Claude Code 的送出分頁一直帶打勾
         out.append((DIM, "→\n\n"))
         return out
 
