@@ -6,7 +6,7 @@ penna 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系統。�
 
 - 套件名稱：`penna`（Python 匯入名稱相同）
 - 啟動指令：`penna` 或 `python -m penna`
-- 品牌外觀：`penna` 與亮藍色大 `G` 圖標（`#3b82f6`）
+- 品牌外觀：`penna` 與羽毛筆圖示，主色天藍（`#38bdf8`）；設計原稿在 `docs/penna-ui/`
 - 版本：只定義在 `src/penna/__init__.py`，`penna --version` 會印出
 - 執行環境：Python 3.11 以上，核心執行期依賴僅 `httpx`、`rich`、`python-dotenv`、`prompt_toolkit`
 
@@ -22,7 +22,7 @@ penna 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系統。�
 | `permission/` | 3 檔 / 878 行 | 六種權限模式與規則引擎、資料夾信任閘門、非侵入式 git-tree 檢查點回溯（`engine.py`、`trust.py`、`checkpoint.py`） |
 | `task/` | 4 檔 / 883 行 | 檔案鎖任務依賴圖、可分流節點的一次性子 agent、長駐團隊信箱、git worktree 隔離（`store.py`、`subagent.py`、`team.py`、`worktree.py`） |
 | `tools/` | 11 檔 / 2,386 行 | 24+ 內建工具、延遲載入 `ToolSearch`、三階段模糊 `Edit` 含語法診斷與 diff、AST `SymbolOutline`/`RepoMap`、Playwright 瀏覽器、MCP stdio 與 Streamable HTTP/SSE（`files.py`、`mcp.py`、`symbols.py`、`browser.py` 等） |
-| `cli/` | 5 檔 / 2,610 行 | CLI 主程式、31 個斜線指令（`/model`、`/mcp`、`/plan`、`/build`、`/diff`、`/rewind` 等）、`InputRouter`、Rich 渲染與大藍色 G 啟動畫面（`app.py`、`commands.py`、`input_layer.py`、`render.py`、`banner.py`） |
+| `cli/` | 5 檔 / 2,610 行 | CLI 主程式、31 個斜線指令（`/model`、`/mcp`、`/plan`、`/build`、`/diff`、`/rewind` 等）、`InputRouter`、Rich 渲染與羽毛筆啟動畫面（`app.py`、`commands.py`、`input_layer.py`、`render.py`、`banner.py`） |
 
 ## 2. 給其他人使用：Windows 安裝與設定 IP / API Key
 

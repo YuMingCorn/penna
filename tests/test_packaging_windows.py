@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from penna.cli import banner
+from penna.cli.quill import quill
 from penna.context import config
 from penna.permission.engine import is_read_only_bash
 from penna.tools.shell import Shell, decode, detect_shell
@@ -86,9 +86,9 @@ def test_user_env_is_loaded(tmp_path, monkeypatch):
         monkeypatch.delenv("AGENT_MODEL", raising=False)
 
 
-@pytest.mark.parametrize("enc,block", [("utf-8", True), ("latin-1", False), ("ascii", False)])
+@pytest.mark.parametrize("enc,block", [("utf-8", True), ("cp950", False), ("latin-1", False), ("ascii", False)])
 def test_banner_logo_fallback(enc, block):
-    assert ("█" in banner._logo(enc)) is block
+    assert ("▀" in quill(enc).plain) is block
 
 
 @pytest.mark.parametrize("raw,expected", [

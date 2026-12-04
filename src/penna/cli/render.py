@@ -28,7 +28,7 @@ from ..tools.ask_user import call_headers, result_summary
 RESULT_PREVIEW_LINES = 4
 DIFF_PREVIEW_LINES = 16
 ARG_PREVIEW_CHARS = 80
-ACCENT = "#3b82f6"
+ACCENT = "#38bdf8"
 
 # 印不出方塊／符號字元的終端機（例如舊版 cmd 的 cp950）改用 ASCII 對應字。
 _GLYPH_FALLBACK = {

@@ -8,7 +8,7 @@ The coding side has a typed async-generator agent loop, deferred tool loading (`
 
 - Package name: `penna` (also the Python import name)
 - CLI commands: `penna` or `python -m penna`
-- Branding: `penna` with a blue `G` logo (`#3b82f6`)
+- Branding: `penna` with a feather quill icon and a sky-blue accent (`#38bdf8`); design source in `docs/penna-ui/`
 - Version: defined once in `src/penna/__init__.py`; `penna --version` prints it
 - Runtime requirements: Python 3.11 or newer, plus `httpx`, `rich`, `python-dotenv`, `prompt_toolkit`, and `pypdf`
 - Architecture: seven subpackages over a hand-written async generator. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

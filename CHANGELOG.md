@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.3
+
+- 啟動畫面左邊的大 G 換成 penna 的靜態羽毛筆（obsidian 配色）；印不出半格方塊的終端機（例如 cp950）改用 ASCII 版。主色改成羽毛筆配色的天藍 #38bdf8。
+
 ## 0.0.2
 
 - 設定資料夾名稱 .penna 與環境變數 PENNA_HOME 只定義在 context/config.py，權限規則直接引用，兩邊不會再對不上。

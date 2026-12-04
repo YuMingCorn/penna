@@ -1,4 +1,4 @@
-"""啟動畫面：仿 Claude Code 的歡迎框，左邊大大的 G，右邊模型與版本資訊。"""
+"""啟動畫面：仿 Claude Code 的歡迎框，左邊是 penna 的羽毛筆，右邊模型與版本資訊。"""
 
 from __future__ import annotations
 
@@ -8,30 +8,7 @@ from rich.table import Table
 from rich.text import Text
 
 from ..cli.render import ACCENT, kv_table, safe
-
-LOGO = """\
- ██████╗ 
-██╔════╝ 
-██║  ███╗
-██║   ██║
-╚██████╔╝
- ╚═════╝ """
-
-ASCII_LOGO = """\
-  ######  
- ##       
- ##  #### 
- ##    ## 
-  ######  """
-
-
-def _logo(encoding: str | None) -> str:
-    """主控台編碼印不出方塊字元時（例如舊版 cmd 的 cp950）改用 ASCII。"""
-    try:
-        LOGO.encode(encoding or "utf-8")
-        return LOGO
-    except (UnicodeEncodeError, LookupError):
-        return ASCII_LOGO
+from .quill import quill
 
 
 def _fmt_tokens(n: int) -> str:
@@ -59,7 +36,7 @@ def welcome(*, encoding: str | None = "utf-8", version: str, model: str, base_ur
     grid = Table.grid(padding=(0, 3))
     grid.add_column(no_wrap=True)
     grid.add_column(overflow="fold")
-    grid.add_row(Text(_logo(encoding), style=f"bold {ACCENT}"), info)
+    grid.add_row(quill(encoding, ascii_style=f"bold {ACCENT}"), info)
     tips = Text(safe(encoding, "/help 看指令 · /mode 切換權限 · /thinking 顯示思考 · Ctrl-C 中斷 · Ctrl-D 離開"),
                 style="dim")
     return Panel(Group(grid, Text(""), tips), border_style=ACCENT, padding=(1, 2), expand=False)

@@ -3,11 +3,11 @@
 守三件事：
 1. 兩欄資訊的**對齊**——全形中文 label 不會把值推到錯位（這是 #6 把排版交給
    `render.kv_table` 的主要理由；舊寫法用字串 padding 會跑）。
-2. **字元降級**——印不出方塊字元的終端機（舊 cmd 的 cp950、ascii）logo 換 ASCII。
+2. **字元降級**——印不出半格方塊的終端機（舊 cmd 的 cp950、ascii）羽毛筆換 ASCII 版。
 3. **樣式層共用**——主色與兩欄表格都取自 `render.py`，banner 不另做一套。
 
 輸出寫到記憶體再比字串：`force_terminal=False` 時 Rich 不插 ANSI，比對穩定。
-注意 StringIO 的 `encoding` 只影響 `Console.encoding`（也就是 `can_print`/`_logo` 的判斷），
+注意 StringIO 的 `encoding` 只影響 `Console.encoding`（也就是 `can_print`/`quill` 的判斷），
 Rich 寫 StringIO 時不會真的編碼，所以這裡不會看到 `?` 取代字元。
 """
 
@@ -127,16 +127,20 @@ def test_long_workdir_does_not_break_the_other_rows():
 
 # ---- C. 字元降級 --------------------------------------------------------
 
+BLOCK_MARK, ASCII_MARK = "▀", "/_,-'"
+
+
 @pytest.mark.parametrize("encoding,logo_marker", [
-    (None, "██████"),       # cp950 之類有方塊字元的編碼保留原 logo
-    ("ascii", "######"),
-    ("big5", "######"),     # 注意：big5 沒有方塊字元，cp950（MS 延伸）才有
-    ("cp1252", "######"),
+    (None, BLOCK_MARK),     # 印得出半格方塊：彩色羽毛筆
+    ("ascii", ASCII_MARK),
+    ("big5", ASCII_MARK),
+    ("cp950", ASCII_MARK),  # cp950 有 █ 與 ▄，但沒有 ▀，所以也要改用 ASCII 版
+    ("cp1252", ASCII_MARK),
 ])
 def test_logo_falls_back_with_the_console_encoding(encoding, logo_marker):
     t = render_welcome(make_console(encoding))
     assert logo_marker in t
-    other = "######" if logo_marker == "██████" else "██████"
+    other = ASCII_MARK if logo_marker == BLOCK_MARK else BLOCK_MARK
     assert other not in t
 
 
@@ -166,7 +170,7 @@ def test_print_welcome_survives_a_cp950_stream():
 # ---- D. 樣式層共用：主色與兩欄表格都來自 render.py ----------------------
 
 def test_accent_is_the_shared_style_layer_constant():
-    assert banner.ACCENT == render_mod.ACCENT == "#3b82f6"
+    assert banner.ACCENT == render_mod.ACCENT == "#38bdf8"
 
 
 def test_welcome_panel_border_uses_the_accent():
@@ -196,7 +200,7 @@ def test_print_welcome_passes_the_console_encoding_to_the_logo():
     banner.print_welcome(c, version="0.8.0", model="m", base_url="http://x/v1",
                          context_tokens=8192, workdir="repo", mode="plan", session_id="s1")
     t = out(c)
-    assert "######" in t and "██████" not in t
+    assert ASCII_MARK in t and BLOCK_MARK not in t
     assert "8k tokens" in t and "plan" in t
 
 
