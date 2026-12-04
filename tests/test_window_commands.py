@@ -23,9 +23,10 @@ from penna.context.state import STATE
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from penna.permission.engine import PermissionEngine
+from penna.runtime import events as ev
 from penna.runtime.loop import AgentContext
 
-from .test_window_fact import MODEL, URL, FakeOllama
+from .test_window_fact import MODEL, URL, FakeOllama, run_query
 
 BIG_URL = "http://big.test:11434/v1"
 
@@ -293,3 +294,40 @@ async def test_model_ctx_on_an_engine_with_a_fake_model_without_probing_is_a_pol
               cfg=SimpleNamespace(context_tokens=0))
     await dispatch("/model ctx 8192", app)
     assert "不支援" in out(app)
+
+
+@pytest.mark.asyncio
+async def test_model_ctx_on_a_server_that_loads_lazily_does_not_mislead_and_the_next_response_corrects_the_window(tmp_path):
+    """真的 Ollama 要到第一個聊天回應才載入新建的模型：建好當下 /api/ps 看不到它。
+    這個節點在這之前已經用掉它的那一次再探測（啟動時是空的、第一個回應之後有了），換模型必須讓它重新生效。"""
+    engine = FakeOllama(loaded=None, loaded_after_chat=4096, lazy_create=True)
+    app = await started(tmp_path, engine, input_layer=ScriptedInput("y"))
+    ctx = app.ctx
+    await run_query(ctx, tmp_path, "hi")                       # 用掉那一次再探測
+    assert ctx.window_tokens() == 4096 and len(engine.to("/api/ps")) == 2
+
+    clear(app)
+    await dispatch("/model ctx 8192", app)
+    o = out(app)
+    assert json.loads(engine.to("/api/create")[0])["parameters"] == {"num_ctx": 8192}
+    assert "OLLAMA_CONTEXT_LENGTH" not in o                    # 使用者剛要求 8192，不能叫他去設訓練上限
+    assert "新模型還沒載入" in o and "預期 8,192 tokens" in o
+
+    events = await run_query(ctx, tmp_path, "again")
+    updates = [e.text for e in events if isinstance(e, ev.Notice) and "上下文長度更新為" in e.text]
+    assert len(updates) == 1 and "8,192" in updates[0]
+    assert ctx.window_tokens() == 8192 and ctx.effective_compaction().summarize_at == 6553
+
+
+@pytest.mark.asyncio
+async def test_switching_the_model_on_a_node_that_spent_its_reprobe_re_arms_it(tmp_path):
+    engine = FakeOllama(loaded=None, loaded_after_chat=4096)
+    app = await started(tmp_path, engine)
+    await run_query(app.ctx, tmp_path, "hi")
+    assert app.ctx.window_tokens() == 4096
+    engine.model, engine.loaded, engine.loaded_after_chat = "gemma3:4b", None, 2048      # 新模型：還沒載入
+    engine.installed.append("gemma3:4b")
+    await dispatch("/model gemma3:4b", app)
+    assert app.ctx.model.name == "gemma3:4b" and app.ctx.window_tokens() == 131072      # 暫時只知道訓練上限
+    await run_query(app.ctx, tmp_path, "again")
+    assert app.ctx.window_tokens() == 2048

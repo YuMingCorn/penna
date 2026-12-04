@@ -31,7 +31,10 @@ class FakeOllama:
 
     def __init__(self, *, loaded: int | None = 4096, loaded_after_chat: int | None = None, model: str = MODEL,
                  train_limit: int | None = 131072, ps_status: int = 200, prompt_tokens: int = 10,
-                 create: tuple[int, bytes] = (200, b'{"status":"success"}\n'), down: Exception | None = None) -> None:
+                 create: tuple[int, bytes] = (200, b'{"status":"success"}\n'), down: Exception | None = None,
+                 lazy_create: bool = False) -> None:
+        """lazy_create：像真的 Ollama，新建的模型要到第一個聊天回應才載入（建好當下 /api/ps 看不到它）。"""
+        self.lazy_create = lazy_create
         self.loaded, self.loaded_after_chat, self.model = loaded, loaded_after_chat, model
         self.train_limit, self.ps_status, self.prompt_tokens, self.create, self.down = (
             train_limit, ps_status, prompt_tokens, create, down)
@@ -62,6 +65,8 @@ class FakeOllama:
                     made = json.loads(request.content)
                     self.model, self.loaded = made["model"], made["parameters"]["num_ctx"]
                     self.installed.append(self.model)
+                    if self.lazy_create:
+                        self.loaded, self.loaded_after_chat = None, made["parameters"]["num_ctx"]
                 return httpx.Response(self.create[0], content=self.create[1])
             if path.endswith("/chat/completions"):
                 if self.loaded_after_chat:
@@ -352,3 +357,79 @@ async def test_startup_says_so_when_the_user_set_more_than_the_server_serves(tmp
     out = await run_amain(tmp_path, monkeypatch, capsys, FakeOllama(loaded=4096), AGENT_CONTEXT_TOKENS="32768")
     assert out.count("你設定的上下文長度 32,768 超過伺服器實際提供的 4,096") == 1
     assert "OLLAMA_CONTEXT_LENGTH=32768" in out
+
+
+@pytest.mark.asyncio
+async def test_the_reprobe_also_fires_when_the_model_is_driven_through_the_agent_loop(tmp_path):
+    """真實路徑是 query() 讀 model.stream()；再探測在最後一個事件之後，迴圈不能在終止事件就停止讀取。"""
+    engine = FakeOllama(loaded=None, loaded_after_chat=4096)
+    m = engine.model_client()
+    ctx = make_ctx(tmp_path, m)
+    await m.probe_context_window()
+    assert ctx.window_tokens() == 131072
+    events = await run_query(ctx, tmp_path, "hi")
+    updates = [e.text for e in events if isinstance(e, ev.Notice) and "上下文長度更新為" in e.text]
+    assert len(updates) == 1 and "4,096" in updates[0]
+    assert ctx.window_tokens() == 4096 and ctx.effective_compaction().summarize_at == 3276
+    assert len(engine.to("/api/ps")) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_role_model_wrapper_reads_and_writes_the_window_of_its_node(tmp_path):
+    """lead 有角色層取樣覆寫時，ctx.model 是 RoleModel（包著節點的模型）；視窗必須穿過它，不能悄悄變成 0 或預設值。"""
+    from penna.model.pool import RoleModel
+    from penna.model.sampling import Sampling
+
+    node = FakeOllama(loaded=4096).model_client()
+    await node.probe_context_window()
+    role = RoleModel(node, Sampling(temperature=0.7))
+    ctx = make_ctx(tmp_path, role)                     # type: ignore[arg-type]
+    assert ctx.window_tokens() == 4096 and ctx.effective_compaction().summarize_at == 3276
+    role.window_setting = 2048                         # 寫入也落在節點上
+    assert node.window_setting == 2048 and ctx.window_tokens() == 2048
+    assert ctx.spawn_child("c", model=role).window_tokens() == 2048
+
+
+@pytest.mark.asyncio
+async def test_the_probe_warning_never_prints_a_password_from_the_url_or_the_error_text():
+    url = "http://user:hunter2@down.test:11434/v1"
+    m = FakeOllama(down=httpx.ConnectError(f"cannot reach {url}")).model_client(url)
+    await m.refresh_probe()
+    warning = m.window.warning
+    assert "無法探測" in warning and "down.test" in warning and "hunter2" not in warning
+
+
+@pytest.mark.asyncio
+async def test_startup_never_prints_a_password_from_the_url(tmp_path, monkeypatch, capsys):
+    url = "http://user:hunter2@ollama.test:11434/v1"
+    out = await run_amain(tmp_path, monkeypatch, capsys, FakeOllama(down=httpx.ConnectError(f"cannot reach {url}")),
+                          OPENAI_BASE_URL=url)
+    assert "無法探測" in out and "hunter2" not in out
+
+
+@pytest.mark.asyncio
+async def test_the_session_state_copy_of_the_window_follows_the_in_stream_reprobe(tmp_path, monkeypatch, capsys):
+    """STATE.context_tokens 是一份複本（hook 與外部讀它）；第一個回應之後視窗更新時它也要跟著更新。"""
+    from penna.context.state import STATE
+
+    engine = FakeOllama(loaded=None, loaded_after_chat=4096)
+    out = await run_amain(tmp_path, monkeypatch, capsys, engine)
+    assert "上下文長度更新為 4,096" in out
+    assert STATE.context_tokens == 4096
+
+
+def test_track_state_copies_the_window_on_notices_and_turn_ends_only_when_given_an_accessor():
+    from penna.cli.app import track_state
+    from penna.context.state import STATE
+
+    STATE.context_tokens = 111
+    track_state(ev.Notice(text="x"))
+    assert STATE.context_tokens == 111                 # 沒給取得視窗的函式：不動
+    track_state(ev.Notice(text="x"), lambda: 222)
+    assert STATE.context_tokens == 222
+    track_state(ev.TurnEnd(turn=1, stop_reason="stop"), lambda: 333)
+    assert STATE.context_tokens == 333
+    track_state(ev.TurnEnd(turn=2, stop_reason="stop"), lambda: 0)
+    assert STATE.context_tokens == 333                 # 0＝不知道，不蓋掉
+    track_state(ev.TextDelta(text="x"), lambda: 444)
+    assert STATE.context_tokens == 333                 # 其他事件不重抄

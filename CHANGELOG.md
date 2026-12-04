@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.7
+
+- 第一個回應之後視窗更新時，STATE 的視窗複本跟著更新；/model ctx 建好還沒載入的衍生模型時不再誤導使用者去設訓練上限
+
 ## 0.0.6
 
 - 換節點、換模型、新增節點與 /config set 都會重新探測並更新視窗；新增 /model ctx <N>（Ollama 確認後建立衍生模型，其他引擎只印設定方式）

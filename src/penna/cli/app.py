@@ -13,6 +13,7 @@ import os
 import signal
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 from rich.console import Console
@@ -51,8 +52,11 @@ _STATE_COUNTERS: tuple[tuple[type, str], ...] = (
 )
 
 
-def track_state(e: ev.Event) -> None:
-    """把事件累加進 STATE 的 token 與遙測計數（所有 agent 合計）。"""
+def track_state(e: ev.Event, window: Callable[[], int] | None = None) -> None:
+    """把事件累加進 STATE 的 token 與遙測計數（所有 agent 合計）。
+    window：回傳目前生效視窗的函式。視窗會在串流中被再探測更新（第一個回應之後），STATE 只是一份複本，所以每回合結束與通知時重抄。"""
+    if window is not None and isinstance(e, (ev.TurnEnd, ev.Notice)):
+        STATE.context_tokens = window() or STATE.context_tokens
     if isinstance(e, ev.Usage):
         STATE.record_usage(e.prompt_tokens, e.completion_tokens, e.cached_tokens)
         return
@@ -546,7 +550,7 @@ async def amain(argv=None) -> int:
         console = screen.console   # 之後所有輸出（歡迎畫面、事件、斜線指令）都進全螢幕的對話紀錄
     renderer = Renderer(console, show_thinking=cfg.show_thinking, window=lambda: effective_window(ctx, cfg),
                         context_fn=lambda: context_estimate(ctx, session))
-    renderer.on_event = track_state
+    renderer.on_event = lambda e: track_state(e, lambda: effective_window(ctx, cfg))
     team = None
     interrupter = RequestInterrupter()
     router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=ctx.workdir)
@@ -651,7 +655,7 @@ async def amain(argv=None) -> int:
                 task_cache = None
 
             def _on_renderer_event(e: ev.Event) -> None:
-                track_state(e)
+                track_state(e, lambda: effective_window(app.ctx, cfg))
                 if isinstance(e, ev.TaskChanged):
                     _invalidate_tasks()
 

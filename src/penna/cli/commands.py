@@ -599,15 +599,21 @@ def _engine_cell(model: Any, setting: str) -> str:
     return setting if setting != "auto" or dialect is None else f"auto→{dialect.name}"
 
 
-async def _reprobe_node(app: App, model: Any) -> None:
+async def _reprobe_node(app: App, model: Any, *, expect: int = 0) -> None:
     """換了節點、模型或新增節點之後，重新探測那個節點，並印出它現在的視窗（與警告）。
-    視窗是節點的事實：探測結果一套用，壓縮門檻、狀態列分母、/context 與子 agent 讀到的就是新的值，不用另外通知它們。"""
+    視窗是節點的事實：探測結果一套用，壓縮門檻、狀態列分母、/context 與子 agent 讀到的就是新的值，不用另外通知它們。
+    expect：剛用 /model ctx 建好的衍生模型的 num_ctx。Ollama 要到第一個回應才載入它，這時 /api/ps 還沒有它，
+    只能退到訓練上限；若照常印出「請設 OLLAMA_CONTEXT_LENGTH=訓練上限」，會在使用者剛要求 N 之後誤導他，所以改說明稍後會更正。"""
     refresh = getattr(model, "refresh_probe", None)
     if refresh is None:   # 測試用的假模型沒有探測
         return
     info = await refresh()
     fact = model.window
     STATE.context_tokens = effective_window(app.ctx, app.cfg)
+    if expect and info.healthy and info.window_pending:
+        app.console.print(Text(f"· 新模型還沒載入；第一個回應之後 penna 會再讀一次實際的視窗（預期 {expect:,} tokens）", style="dim"),
+                          soft_wrap=True)
+        return
     app.console.print(Text(f"· 上下文視窗 {fact.tokens:,} tokens（{fact.label}）", style="dim"))
     if fact.warning:
         app.console.print(Text(fact.warning, style="yellow"), soft_wrap=True)
@@ -690,7 +696,7 @@ async def _model_ctx(app: App, pool: Any, args: list[str]) -> Result:
     record_setting(app, "session", "model", base, new_name, "/model ctx")
     c.print(Text(f"已建立 {new_name}（num_ctx={n:,}）並切換；只有這次對話使用它，要長期使用請 /config set model {new_name}",
                  style="green"), soft_wrap=True)
-    await _reprobe_node(app, model)
+    await _reprobe_node(app, model, expect=n)
     return Result()
 
 
