@@ -3,9 +3,11 @@
 伺服器的槽位是共用的，所以指向同一個 base_url 的模型節點（lead、compact、分類器…）共用一個 semaphore，
 也共用偵測到的引擎與槽位數。上限只有啟動探測之後才知道，所以 semaphore 的上限可以隨時調整。
 
-並發上限的優先序（高到低）：節點設定的 max_concurrency > 明確設了的 AGENT_MAX_CONCURRENT_MODEL_CALLS
-（兩者都是「使用者明確設的值」，節點設定先）> 引擎回報的槽位數（llama.cpp /props 的 total_slots）> 方言的預設值。
-同一個伺服器上的節點設了不同的明確值時取較小的（伺服器的槽位只有一份）；沒設的節點不參與，預設值不會壓低別人的明確設定。
+並發上限的優先序（高到低）：節點設定的 max_concurrency > 明確設了的 AGENT_MAX_CONCURRENT_MODEL_CALLS（全域值）
+> 引擎回報的槽位數（llama.cpp /props 的 total_slots）> 方言的預設值。
+兩個明確值是分開記的：節點設定在 OpenAIModel.concurrency_setting，全域值由 ModelPool 放在 global_concurrency，
+所以同一個伺服器上有的節點設了值、全域值也設了時，節點設定勝出（不會被全域值的 min 蓋掉）。
+同一個伺服器上的節點設了不同的節點值時取較小的（伺服器的槽位只有一份）；沒設的節點不參與。
 都沒有明確值時，成員之間取較大的推算值：已指定引擎（或已偵測到）的節點比還沒偵測出來的 generic 知道得多。
 """
 
@@ -75,7 +77,7 @@ def endpoint_key(base_url: str) -> str:
 
 
 class Endpoint:
-    """一個伺服器的共用狀態。members 是用它的模型（OpenAIModel）：需要 concurrency_setting 與 derived_concurrency()。"""
+    """一個伺服器的共用狀態。members 是用它的模型（OpenAIModel）：需要 concurrency_setting、global_concurrency 與 derived_concurrency()。"""
 
     def __init__(self) -> None:
         self.semaphore = ResizableSemaphore(1)
@@ -84,11 +86,15 @@ class Endpoint:
         self.members: list[Any] = []
 
     def refresh(self) -> None:
-        """依成員的設定重算並套用上限。"""
+        """依成員的設定重算並套用上限：節點設定 > 全域值 > 推算值（槽位數或方言預設值）。"""
         if not self.members:
             return
-        explicit = [m.concurrency_setting for m in self.members if m.concurrency_setting]
-        self.semaphore.set_limit(min(explicit) if explicit else max(m.derived_concurrency() for m in self.members))
+        for tier in ("concurrency_setting", "global_concurrency"):
+            explicit = [getattr(m, tier) for m in self.members if getattr(m, tier)]
+            if explicit:
+                self.semaphore.set_limit(min(explicit))
+                return
+        self.semaphore.set_limit(max(m.derived_concurrency() for m in self.members))
 
     def adopt(self, member: Any) -> None:
         """成員改用這個伺服器的狀態；原本那個伺服器重新計算（少了一個成員）。"""

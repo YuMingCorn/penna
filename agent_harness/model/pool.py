@@ -128,7 +128,9 @@ class ModelPool:
         base_sampling: Sampling | None = None,
         role_sampling: dict[str, Sampling] | None = None,
         inline_tool_calls: bool = True,
+        global_concurrency: int | None = None,
     ) -> None:
+        self.global_concurrency = global_concurrency   # AGENT_MAX_CONCURRENT_MODEL_CALLS（沒明確設是 None）：全部節點共同的明確上限
         self.repetition_config = repetition_config
         self.inline_tool_calls = inline_tool_calls   # 池自己建立的節點模型用同一個開關
         self.base_sampling = base_sampling or Sampling()
@@ -149,8 +151,11 @@ class ModelPool:
 
     def wire(self) -> None:
         """base_url 相同的模型共用一個 semaphore 與偵測結果（冪等）；新增節點、換位址之後再呼叫一次。
-        測試用的假模型沒有 endpoint，略過。"""
-        wire(m for m in [*self.models.values(), *self.attached] if isinstance(m, OpenAIModel))
+        全域的明確上限也在這裡放給每個模型（節點設定仍然勝過它）。測試用的假模型沒有 endpoint，略過。"""
+        real = [m for m in [*self.models.values(), *self.attached] if isinstance(m, OpenAIModel)]
+        for m in real:
+            m.global_concurrency = self.global_concurrency
+        wire(real)
 
     def attach(self, model: OpenAIModel) -> OpenAIModel:
         """讓節點表以外的模型（例如專用的分類器模型）也依 base_url 加入共用。"""
@@ -203,7 +208,7 @@ class ModelPool:
             context_tokens=context_tokens,
         )
         return cls({name: cfg}, RoleRouting(lead=name), instances={name: model},
-                   repetition_config=repetition_config)
+                   repetition_config=repetition_config, global_concurrency=getattr(model, "global_concurrency", None))
 
     @classmethod
     def from_settings(cls, settings, cfg, default_model: OpenAIModel, *,
@@ -259,9 +264,8 @@ class ModelPool:
                 engine=parse_engine_setting(f"models.nodes.{nname}", ncfg),
                 tier=str(ncfg.get("tier") or "primary").strip(),
                 context_tokens=int(ncfg.get("context_tokens") or 0),
-                # 節點設定 > 明確設了的 AGENT_MAX_CONCURRENT_MODEL_CALLS（沒設是 None）；都沒有就由探測值與方言預設值決定
-                max_concurrency=parse_limit(f"models.nodes.{nname}", ncfg.get("max_concurrency"))
-                or cfg.max_concurrent_model_calls,
+                # 只有節點自己的設定；AGENT_MAX_CONCURRENT_MODEL_CALLS 由池持有（global_concurrency），優先序見 endpoint.py
+                max_concurrency=parse_limit(f"models.nodes.{nname}", ncfg.get("max_concurrency")),
                 temperature=float(cfg.temperature if node_temp is None else node_temp),
                 sampling=parse_sampling(f"models.nodes.{nname}", ncfg),
             )
@@ -275,8 +279,7 @@ class ModelPool:
         if "default" not in pool_nodes:
             pool_nodes["default"] = ModelNodeConfig(
                 name="default", base_url=cfg.base_url, model=cfg.model, api_key=cfg.api_key,
-                engine=getattr(cfg, "engine", AUTO), max_concurrency=cfg.max_concurrent_model_calls,
-                temperature=cfg.temperature, context_tokens=cfg.context_tokens,
+                engine=getattr(cfg, "engine", AUTO), temperature=cfg.temperature, context_tokens=cfg.context_tokens,
             )
         elif isinstance(default_model, OpenAIModel):   # 設定檔寫了 default 節點：它的引擎與上限設定也套在預設模型上
             node = pool_nodes["default"]
@@ -293,6 +296,7 @@ class ModelPool:
             base_sampling=Sampling.from_config(cfg),
             role_sampling=role_sampling,
             inline_tool_calls=inline_tool_calls,
+            global_concurrency=cfg.max_concurrent_model_calls,
         )
         pool.errors = errors
         return pool

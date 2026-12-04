@@ -213,6 +213,7 @@ class OpenAIModel:
         self.engine = _engine_name(engine)   # auto 或方言名稱（使用者設定的）；實際生效的看 dialect
         # max_concurrency 是使用者明確設的上限（None＝沒設）；實際上限在 endpoint.semaphore，由設定、探測值與方言預設值決定
         self.concurrency_setting = max(1, max_concurrency) if max_concurrency else None
+        self.global_concurrency: int | None = None   # AGENT_MAX_CONCURRENT_MODEL_CALLS（明確設了才有值）：由 ModelPool.wire 放進來，節點設定勝過它
         self.endpoint = Endpoint()   # 同一個 base_url 的模型由 ModelPool.wire 接到同一個 Endpoint，共用 semaphore 與偵測結果
         self.endpoint.members.append(self)
         self.endpoint.refresh()

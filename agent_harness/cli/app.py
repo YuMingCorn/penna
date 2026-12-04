@@ -125,8 +125,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     cfg.context_explicit = cfg.context_explicit or settings.model.context_tokens > 0 or "context_tokens" in settings.config
 
     model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key, model=cfg.model,
-                        temperature=cfg.temperature, max_concurrency=cfg.max_concurrent_model_calls,
-                        engine=cfg.engine, repetition_config=repetition_config(cfg),
+                        temperature=cfg.temperature, engine=cfg.engine, repetition_config=repetition_config(cfg),
                         sampling=Sampling.from_config(cfg), inline_tool_calls=cfg.inline_tool_calls)
     pool = ModelPool.from_settings(settings, cfg, model, repetition_config=repetition_config(cfg),
                                    inline_tool_calls=cfg.inline_tool_calls)

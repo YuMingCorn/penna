@@ -36,7 +36,7 @@ def pool_from(cfg: Config, nodes: dict | None = None, routing: dict | None = Non
     settings = Settings()
     settings.nodes = nodes or {}
     settings.routing = routing or {}
-    default = OpenAIModel(base_url=cfg.base_url, api_key="local", model="m", max_concurrency=cfg.max_concurrent_model_calls)
+    default = OpenAIModel(base_url=cfg.base_url, api_key="local", model="m")
     return ModelPool.from_settings(settings, cfg, default)
 
 
@@ -173,6 +173,22 @@ def test_a_node_named_default_in_settings_configures_the_default_model(monkeypat
     pool = pool_from(cfg, {"default": {"base_url": cfg.base_url, "engine": "ollama", "max_concurrency": 3}})
     default = pool.for_node("default")
     assert (default.dialect.name, default.max_concurrency) == ("ollama", 3)
+
+
+@pytest.mark.parametrize("node,env,want", [(5, "3", 5), (2, "5", 2), (None, "3", 3), (None, None, 2)])
+def test_a_node_setting_beats_the_environment_even_on_a_shared_server(monkeypatch, node, env, want):
+    """節點設定與全域的環境變數分開記：lead 與 side 在同一個伺服器上，side 設了 5、環境變數是 3，結果是 5（不是 min）。"""
+    cfg = cfg_with(monkeypatch, **({"AGENT_MAX_CONCURRENT_MODEL_CALLS": env} if env else {}))
+    entry = {"base_url": cfg.base_url, **({"max_concurrency": node} if node else {})}
+    pool = pool_from(cfg, {"side": entry})
+    assert pool.for_node("default").max_concurrency == pool.for_node("side").max_concurrency == want
+    assert pool.configs["side"].max_concurrency == node                  # 環境變數的值不會被當成節點自己的設定存起來
+
+
+def test_nodes_added_later_follow_the_environment_too(monkeypatch):
+    pool = pool_from(cfg_with(monkeypatch, AGENT_MAX_CONCURRENT_MODEL_CALLS="3"))
+    added = pool.add_node(ModelNodeConfig("edge", EDGE, model="x"))
+    assert added.max_concurrency == 3 and pool.configs["edge"].to_dict().get("max_concurrency") is None
 
 
 # ---- 同一個 base_url 共用一個 semaphore ----------------------------------------------------
