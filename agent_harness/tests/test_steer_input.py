@@ -673,8 +673,42 @@ async def test_cancelling_the_caller_while_the_idle_prompt_closes_propagates():
         closing.cancel()
         with pytest.raises(asyncio.CancelledError):
             await closing
-        assert router._idle_closed is False
+        assert getter.cancelled()
 
         cancelled = asyncio.get_running_loop().create_future()
         cancelled.cancel()
         assert await router.close_idle_prompt(cancelled) is None
+
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_close_keeps_a_queued_idle_prompt_from_opening():
+    """主提示還在 executor 上排隊（還沒開起來）時，關它的呼叫者被取消（例如使用者剛好要結束 giga）：
+    取消往外傳，但那個提示之後輪到時也不能開起來，否則會留下一個沒人等的提示繼續讀鍵盤。"""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe)
+        opened: list[bool] = []
+
+        class Session:
+            def prompt(self, *args, **kwargs):
+                opened.append(True)
+                return "不該開起來"
+
+        router._tty_session = Session()
+        router._tty_executor = ThreadPoolExecutor(max_workers=1)
+        busy = threading.Event()
+        router._tty_executor.submit(busy.wait, 5)        # 讓主提示排在後面
+        getter = asyncio.ensure_future(router.next_prompt())
+        await asyncio.sleep(0.05)
+        closing = asyncio.create_task(router.close_idle_prompt(getter))
+        await asyncio.sleep(0.05)                          # 已經要求過一次收起
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        busy.set()                                         # 輪到主提示
+        await asyncio.get_running_loop().run_in_executor(router._tty_executor, lambda: None)
+        assert opened == []
+        router._tty_executor.shutdown()

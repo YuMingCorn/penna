@@ -782,15 +782,23 @@ class InputRouter:
                 app.exit(exception=_PromptClosed())
 
         # 提示可能還在排隊（旗標讓它不開），也可能剛開始、還沒標成執行中：每隔一下再請一次，直到它真的結束
+        def _request_close() -> None:
+            if app is not None and app.is_running and app.loop is not None:
+                app.loop.call_soon_threadsafe(_close)
+            else:
+                self._idle_closed = True
+
         try:
             while not getter.done():
-                if app is not None and app.is_running and app.loop is not None:
-                    app.loop.call_soon_threadsafe(_close)
-                else:
-                    self._idle_closed = True
-                await asyncio.wait({getter}, timeout=0.2)   # 呼叫者被取消時，取消照常往外傳
-        finally:
-            self._idle_closed = False
+                _request_close()
+                await asyncio.wait({getter}, timeout=0.2)
+        except asyncio.CancelledError:
+            # 呼叫者被取消（例如 giga 正在結束）：取消照常往外傳，但提示仍要收起，不能留一個沒人等的提示繼續讀鍵盤。
+            # 還沒開起來的提示由旗標擋下（它讀到旗標時會清掉），所以這條路不清旗標
+            _request_close()
+            getter.cancel()
+            raise
+        self._idle_closed = False
         if getter.cancelled():
             return None
         try:
