@@ -18,7 +18,7 @@ import pytest
 
 from penna.runtime import hooks
 from penna.runtime.checks import EditCheck, _run as run_check
-from penna.tests.test_mcp_process_tree import _force_kill, _wait_gone
+from tests.test_mcp_process_tree import _force_kill, _wait_gone
 from penna.tools.base import ToolContext
 from penna.tools.bash import JobManager, _bash
 
@@ -180,7 +180,7 @@ def test_blocking_sync_python_hook_is_abandoned_and_process_can_exit(tmp_path):
     """同步 hook 卡在事件迴圈執行緒上時，wait_for 救不了；要能放棄它，而且行程仍能正常結束。"""
     script = tmp_path / "stuck_hook.py"
     script.write_text(STUCK_SYNC_HOOK, encoding="utf-8")
-    root = Path(__file__).resolve().parents[2]
+    root = Path(__file__).resolve().parents[1] / "src"
     try:
         done = subprocess.run([sys.executable, str(script)], cwd=root, capture_output=True, text=True,
                               encoding="utf-8", timeout=20, env={**os.environ, "PYTHONIOENCODING": "utf-8"})

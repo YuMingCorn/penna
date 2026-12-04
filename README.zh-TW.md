@@ -7,12 +7,12 @@ penna 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系統。�
 - 套件名稱：`penna`（Python 匯入名稱相同）
 - 啟動指令：`penna` 或 `python -m penna`
 - 品牌外觀：`penna` 與亮藍色大 `G` 圖標（`#3b82f6`）
-- 版本：`0.0.0`（定義於 `penna/__init__.py`）
+- 版本：只定義在 `src/penna/__init__.py`，`penna --version` 會印出
 - 執行環境：Python 3.11 以上，核心執行期依賴僅 `httpx`、`rich`、`python-dotenv`、`prompt_toolkit`
 
 ## 1. 七大概念子套件架構
 
-完整架構圖（含八層相依圖、多節點分流圖與請求生命週期時序圖）見 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，層級邊界由 [test_architecture_layers.py](penna/tests/test_architecture_layers.py) 自動強制檢查。
+完整架構圖（含八層相依圖、多節點分流圖與請求生命週期時序圖）見 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，層級邊界由 [test_architecture_layers.py](tests/test_architecture_layers.py) 自動強制檢查。
 
 | 子套件 | 檔案數 / 行數 | 職責與核心模組 |
 |---|---|---|
@@ -79,7 +79,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
 執行完整自動化測試（不需真實模型，含 Hypothesis 屬性測試與 SSE Cassette 重播）：
 
 ```bash
-python -m pytest penna/tests -q
+python -m pytest -q
 ```
 
 目前實測基線（commit `d6d8987`）：

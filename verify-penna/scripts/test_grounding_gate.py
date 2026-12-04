@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests of the grounding gate in run_small_llm_audit.py, against the real penna/cli/web.py.
+"""Unit tests of the grounding gate in run_small_llm_audit.py, against the real src/penna/cli/web.py.
 
 Run: python verify-penna/scripts/test_grounding_gate.py   (standard library unittest; exit 0 = all pass)
 """

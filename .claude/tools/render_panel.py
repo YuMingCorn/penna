@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from penna.cli.commands import dispatch
-from penna.tests.test_cov_cli_commands import make_app, out
+from tests.test_cov_cli_commands import make_app, out
 
 
 def plain(frags) -> str:

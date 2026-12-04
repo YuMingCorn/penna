@@ -19,7 +19,7 @@ if (-not $WheelPath) {
         Write-Host "Building the penna wheel ..." -ForegroundColor Cyan
         Push-Location $RepoRoot
         try {
-            uv build --package penna --wheel --out-dir dist
+            uv build --wheel --out-dir dist
             if ($LASTEXITCODE -ne 0) { Write-Error "uv build failed (exit $LASTEXITCODE)" }
         } finally {
             Pop-Location

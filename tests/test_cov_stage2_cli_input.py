@@ -80,7 +80,7 @@ async def test_model_client_final_branches(monkeypatch):
         srv.shutdown()
 
     # 429 with a numeric Retry-After recovers on the 2nd attempt; text after a tool call still streams
-    from penna.tests.fake import chunk, sse_transport
+    from tests.fake import chunk, sse_transport
     sleeps = []
     async def _sleep(s):
         sleeps.append(s)

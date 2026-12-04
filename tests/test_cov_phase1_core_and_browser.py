@@ -67,7 +67,7 @@ def test_checkpoint_rewind_failure_branches(tmp_path: Path, monkeypatch):
 @pytest.mark.asyncio
 async def test_model_stream_rate_limit_bad_request_and_flush(monkeypatch):
     from penna.model.client import ModelHTTPError
-    from penna.tests.fake import chunk, sse_transport
+    from tests.fake import chunk, sse_transport
 
     def model(*replies):
         return OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local", model="qwen",

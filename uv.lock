@@ -6,12 +6,6 @@ resolution-markers = [
     "python_full_version < '3.12' or sys_platform != 'emscripten'",
 ]
 
-[manifest]
-members = [
-    "penna",
-    "penna-dev",
-]
-
 [[package]]
 name = "anyio"
 version = "4.16.0"
@@ -426,7 +420,7 @@ wheels = [
 
 [[package]]
 name = "penna"
-source = { editable = "penna" }
+source = { editable = "." }
 dependencies = [
     { name = "httpx" },
     { name = "prompt-toolkit" },
@@ -449,6 +443,14 @@ test = [
     { name = "pytest-cov" },
 ]
 
+[package.dev-dependencies]
+dev = [
+    { name = "hypothesis" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "pytest-cov" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
@@ -464,21 +466,6 @@ requires-dist = [
     { name = "rich", specifier = ">=13" },
 ]
 provides-extras = ["test", "browser", "interactive"]
-
-[[package]]
-name = "penna-dev"
-version = "0.0.0"
-source = { virtual = "." }
-
-[package.dev-dependencies]
-dev = [
-    { name = "hypothesis" },
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "pytest-cov" },
-]
-
-[package.metadata]
 
 [package.metadata.requires-dev]
 dev = [

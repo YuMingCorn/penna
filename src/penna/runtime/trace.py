@@ -146,7 +146,7 @@ _SOURCE_SHA = ""
 
 
 def _source_sha() -> str:
-    """harness 原始碼（penna 底下、tests 以外的 .py）的內容雜湊：版本號相同但改過程式碼時也分得出來。
+    """harness 原始碼（penna 套件裡的 .py）的內容雜湊：版本號相同但改過程式碼時也分得出來。
     每個行程算一次（約百來個檔案）。"""
     global _SOURCE_SHA
     if not _SOURCE_SHA:
@@ -154,9 +154,7 @@ def _source_sha() -> str:
         h = hashlib.sha256()
         try:
             for p in sorted(pkg.rglob("*.py")):
-                rel = p.relative_to(pkg).as_posix()
-                if not rel.startswith("tests/"):
-                    h.update(rel.encode() + b"\0" + p.read_bytes() + b"\0")
+                h.update(p.relative_to(pkg).as_posix().encode() + b"\0" + p.read_bytes() + b"\0")
             _SOURCE_SHA = h.hexdigest()[:12]
         except OSError:
             return ""

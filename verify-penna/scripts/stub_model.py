@@ -5,7 +5,7 @@ self-hosted mode of post_deploy_verify.py puts this stub behind penna instead. T
 (for example "call Write on raced.txt") before it sends POST /ask, so every run is deterministic.
 
 Wire format: streaming chat completions (SSE `data:` chunks, `[DONE]`), the same subset penna's client reads
-(penna/model/client.py): role, content, tool_calls (id, name, arguments in parts), finish_reason, usage.
+(src/penna/model/client.py): role, content, tool_calls (id, name, arguments in parts), finish_reason, usage.
 Requests without a `tools` list (summary or permission-classifier calls) get `aux_text` and use no turn.
 """
 

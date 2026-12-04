@@ -15,7 +15,7 @@ CITE = re.compile(r"([\w./-]+\.(?:py|yml|toml|example|md))?:(\d+)(?:-(\d+))?")
 
 
 def resolve(rel: str) -> Path | None:
-    for base in (ROOT, ROOT / "penna"):
+    for base in (ROOT, ROOT / "src" / "penna"):
         p = base / rel
         if p.is_file():
             return p

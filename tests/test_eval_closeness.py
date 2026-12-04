@@ -16,7 +16,7 @@ from penna.runtime import events as ev
 
 def _load_eval_module():
     import sys
-    path = Path(__file__).resolve().parents[2] / "scripts" / "eval_closeness.py"
+    path = Path(__file__).resolve().parents[1] / "scripts" / "eval_closeness.py"
     spec = importlib.util.spec_from_file_location("eval_closeness", path)
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
@@ -404,7 +404,7 @@ def test_claude_results_have_unknown_tokens_and_the_line_says_so():
 # 報告只增不改、sha / 模型 / trace 路徑、--enforce、門檻單一來源、CHEAT 移除、compaction_recall
 # ---------------------------------------------------------------------------
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_script(rel: str, name: str):

@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 def _load(rel: str, name: str):
-    path = Path(__file__).resolve().parents[2] / rel
+    path = Path(__file__).resolve().parents[1] / rel
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader

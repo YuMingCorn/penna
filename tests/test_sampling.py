@@ -15,7 +15,7 @@ from penna.model.sampling import Sampling
 
 def _record(model: OpenAIModel) -> list[dict]:
     """把模型接到假傳輸層，回傳之後每次送出的請求 JSON。"""
-    from penna.tests.fake import sse_transport
+    from tests.fake import sse_transport
 
     sent: list[dict] = []
     model.transport, model._http = sse_transport([], requests=sent), None

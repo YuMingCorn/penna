@@ -1,4 +1,4 @@
-"""Packaging, uv workspace, and distribution metadata checks."""
+"""Packaging and distribution metadata checks."""
 
 from __future__ import annotations
 
@@ -11,7 +11,8 @@ import penna
 from penna.context import config
 
 PKG_DIR = Path(penna.__file__).resolve().parent
-REPO_ROOT = PKG_DIR.parent
+REPO_ROOT = PKG_DIR.parents[1]
+PYPROJECT = REPO_ROOT / "pyproject.toml"
 
 
 def _load_toml(path: Path) -> dict:
@@ -33,25 +34,10 @@ def test_env_example_exists_and_env_template_reads_it():
     assert "OPENAI_BASE_URL" in template
 
 
-def test_pyproject_dependencies_match_requirements_txt():
-    pkg_toml = _load_toml(PKG_DIR / "pyproject.toml")
-    pyproject_deps = [dep.strip() for dep in pkg_toml["project"]["dependencies"]]
-
-    req_lines = (PKG_DIR / "requirements.txt").read_text(encoding="utf-8").splitlines()
-    requirements_deps = [
-        line.strip()
-        for line in req_lines
-        if line.strip() and not line.lstrip().startswith("#")
-    ]
-
-    assert pyproject_deps == requirements_deps
-
-
-def test_root_pyproject_declares_uv_workspace():
-    root_toml = _load_toml(REPO_ROOT / "pyproject.toml")
-    assert root_toml["project"]["requires-python"] == ">=3.11"
-    members = root_toml["tool"]["uv"]["workspace"]["members"]
-    assert "penna" in members
+def test_root_pyproject_is_the_penna_project():
+    project = _load_toml(PYPROJECT)["project"]
+    assert project["name"] == "penna"
+    assert project["requires-python"] == ">=3.11"
 
 
 def test_gitignore_excludes_env_and_package_data_omits_env():
@@ -61,7 +47,7 @@ def test_gitignore_excludes_env_and_package_data_omits_env():
     ]
     assert ".env" in gitignore_lines
 
-    pkg_toml = _load_toml(PKG_DIR / "pyproject.toml")
+    pkg_toml = _load_toml(PYPROJECT)
     package_data = pkg_toml.get("tool", {}).get("setuptools", {}).get("package-data", {})
     all_entries = [entry for entries in package_data.values() for entry in entries]
     assert ".env" not in all_entries
@@ -69,7 +55,7 @@ def test_gitignore_excludes_env_and_package_data_omits_env():
 
 
 def test_console_script_defines_penna_only():
-    pkg_toml = _load_toml(PKG_DIR / "pyproject.toml")
+    pkg_toml = _load_toml(PYPROJECT)
     scripts = pkg_toml["project"]["scripts"]
     assert scripts.get("penna") in ("penna.cli:main", "penna.cli.app:main")
     assert set(scripts) == {"penna"}
@@ -90,23 +76,11 @@ def test_no_claude_path_or_env_references_in_runtime_code():
     import re
 
     pattern = re.compile(r"\.claude|CLAUDE_PROJECT_DIR|CLAUDE\.md")
-    pkg_root = Path(__file__).resolve().parents[1]
     offenders: list[str] = []
-    for py in sorted(pkg_root.rglob("*.py")):
-        if "tests" in py.relative_to(pkg_root).parts:
-            continue
-        text = py.read_text(encoding="utf-8")
-        if pattern.search(text):
-            offenders.append(str(py.relative_to(pkg_root)))
+    for py in sorted(PKG_DIR.rglob("*.py")):
+        if pattern.search(py.read_text(encoding="utf-8")):
+            offenders.append(str(py.relative_to(PKG_DIR)))
     assert offenders == [], f"發現殘留 .claude/CLAUDE 參照：{offenders}"
-
-
-def test_every_subpackage_is_listed_for_setuptools():
-    """packages 與 package-dir 是手寫的清單：漏列的子套件在原始碼樹裡測試全過，安裝後卻 ImportError。"""
-    pkg_toml = _load_toml(PKG_DIR / "pyproject.toml")["tool"]["setuptools"]
-    found = {f"penna.{p.parent.name}" for p in PKG_DIR.glob("*/__init__.py") if p.parent.name != "tests"}
-    assert found <= set(pkg_toml["packages"])
-    assert found <= set(pkg_toml["package-dir"])
 
 
 def test_session_does_not_import_the_task_layer():

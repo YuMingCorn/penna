@@ -437,7 +437,7 @@ def test_files_grep_both_rg_and_python_paths(tmp_path: Path, monkeypatch):
 async def test_model_stream_inline_tool_call_and_error_handling():
     import httpx
     from penna.model.client import ModelEndpointError
-    from penna.tests.fake import chunk, sse_transport
+    from tests.fake import chunk, sse_transport
 
     def model(*replies, requests=None, **kw):
         kw.setdefault("model", "qwen")

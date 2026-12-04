@@ -25,15 +25,15 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
 
       - name: Sync workspace dependencies
-        run: uv sync --python ${{ matrix.python-version }} --package penna --extra test
+        run: uv sync --python ${{ matrix.python-version }} --extra test
 
       - name: Run test suite with coverage and scorecard
         run: |
-          uv run --python ${{ matrix.python-version }} pytest penna/tests --cov=penna --cov-branch --cov-report=term-missing --cov-report=json:temp/coverage.json --junitxml=temp/junit.xml -q
+          uv run --python ${{ matrix.python-version }} pytest tests --cov=penna --cov-branch --cov-report=term-missing --cov-report=json:temp/coverage.json --junitxml=temp/junit.xml -q
           uv run --python ${{ matrix.python-version }} python scripts/test_scorecard.py --junit temp/junit.xml --coverage temp/coverage.json
 
       - name: Build penna wheel
-        run: uv build --package penna --out-dir dist
+        run: uv build --out-dir dist
 
       - name: Smoke-test built wheel in clean venv
         shell: bash

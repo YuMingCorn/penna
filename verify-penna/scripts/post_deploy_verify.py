@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Post-deploy verification of `penna web` (penna/cli/web.py) with real HTTP requests.
+"""Post-deploy verification of `penna web` (src/penna/cli/web.py) with real HTTP requests.
 
 penna's only network service is `penna web`: one server per user, on 127.0.0.1, protected by a random token (header
 X-Penna-Token or ?t=), a Host check and an Origin check. Routes (web.py:184-186):

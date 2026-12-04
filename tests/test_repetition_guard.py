@@ -14,7 +14,7 @@ from penna.model.client import REPETITION_ABORT, OpenAIModel, StreamDone
 from penna.runtime import events as ev
 from penna.runtime.loop import AgentContext, query
 
-PKG = Path(__file__).resolve().parents[1]
+PKG = Path(__file__).resolve().parents[1] / "src" / "penna"
 CHANNELS = ("thinking", "text", "tool_args")
 NO_RUNAWAY = RepetitionConfig(max_channel_chars=0)
 

@@ -8,14 +8,14 @@
 
 | 文件 | 內容 |
 |---|---|
-| [docs/status.md](../docs/status.md) | **目前實作的確切行為**、已做／未做、與設計的差異、已知限制 |
-| [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) | 分層、模組依賴圖、一次 `query()` 的時序、工具階段、事件契約、模組責任表 |
-| [docs/design.md](../docs/design.md) | 設計與里程碑 |
-| [docs/statechart.md](../docs/statechart.md) | 迴圈、權限、壓縮、任務的狀態圖 |
-| [docs/README.md](../docs/README.md) | 文件索引與維護規則（改了程式要更新哪份文件） |
+| [docs/status.md](status.md) | **目前實作的確切行為**、已做／未做、與設計的差異、已知限制 |
+| [docs/ARCHITECTURE.md](ARCHITECTURE.md) | 分層、模組依賴圖、一次 `query()` 的時序、工具階段、事件契約、模組責任表 |
+| [docs/design.md](design.md) | 設計與里程碑 |
+| [docs/statechart.md](statechart.md) | 迴圈、權限、壓縮、任務的狀態圖 |
+| [docs/README.md](README.md) | 文件索引與維護規則（改了程式要更新哪份文件） |
 | [GLOSSARY.md](../GLOSSARY.md) | 專案詞彙 |
 
-已完成與未完成的範圍見 [status.md §1](../docs/status.md#1-里程碑進度)。
+已完成與未完成的範圍見 [status.md §1](status.md#1-里程碑進度)。
 
 ---
 
@@ -32,10 +32,10 @@
 ### 方式 A：直接從原始碼執行
 
 ```powershell
-# 解壓 penna.zip，得到 <dir>\penna\
+# 解壓原始碼，得到 <dir>\（裡面有 pyproject.toml）
 cd <dir>
 py -m venv .venv
-.venv\Scripts\python.exe -m pip install -r penna\requirements.txt
+.venv\Scripts\python.exe -m pip install -e .
 .venv\Scripts\python.exe -m penna --workdir D:\code\your-repo
 ```
 
@@ -172,7 +172,7 @@ AGENT_CONTEXT_TOKENS=65536
 | `WebFetch(domain:x.com)` | 網域與子網域 |
 | `Browser(domain:x.com)` | 瀏覽器在該網域上的所有動作 |
 
-判定順序與各工具的預設行為見 [status.md §2.4](../docs/status.md#24-權限permissionspysettingspy)。
+判定順序與各工具的預設行為見 [status.md §2.4](status.md#24-權限permissionspysettingspy)。
 
 ### 管理員設定檔（給 IT）
 
@@ -299,7 +299,7 @@ office 類型不載入寫程式用的任務清單與 worktree 工具。以預設
 }
 ```
 
-stdin 收到事件的 JSON；exit 2 表示阻擋（stderr 為理由），stdout 可回傳 `{"decision": "block", "reason": ...}`、`{"continue": false}` 或 `hookSpecificOutput`。hook 類型有 `command`、`prompt`、`agent`、`http`，事件清單見 `runtime/hooks.py` 的 `EVENTS`。各事件的觸發點與效果見 [status.md §2.5](../docs/status.md#25-hookshookspy)。
+stdin 收到事件的 JSON；exit 2 表示阻擋（stderr 為理由），stdout 可回傳 `{"decision": "block", "reason": ...}`、`{"continue": false}` 或 `hookSpecificOutput`。hook 類型有 `command`、`prompt`、`agent`、`http`，事件清單見 `runtime/hooks.py` 的 `EVENTS`。各事件的觸發點與效果見 [status.md §2.5](status.md#25-hookshookspy)。
 程式介面可用 `ctx.hooks.add("PreToolUse", func, matcher="Bash")` 註冊 Python hook。
 
 ### 編輯後檢查
@@ -345,7 +345,7 @@ stdin 收到事件的 JSON；exit 2 表示阻擋（stderr 為理由），stdout 
 | Skill | settings 的 `skillPaths`、`~/.agent/skills/`、`<workdir>/.agent/skills/` 下的 `<名稱>/SKILL.md`（優先度由低到高） | 只有名稱與描述；模型用 `Skill` 工具載入全文。使用者輸入 `/<名稱> [文字]`（互動模式或 `-p`）會直接把全文放進這次的使用者訊息，清除舊工具輸出時不會被清掉；內建指令同名時內建優先。frontmatter 可加 `platforms`（`windows`、`macos`、`linux`、`posix`）與 `requires-tools`（penna 工具名稱），條件不符的 Skill 不列入清單，但仍可用 `/<名稱>` 載入 |
 | 記憶 | `~/.agent/memory/`（user）、`<repo 根>/.agent/memory/`（project；repo 根 = 從工作目錄往上第一個有 `.git` 的祖先，git worktree 指回主 repo，沒有 `.git` 就是工作目錄），索引 `MEMORY.md` | 索引（上限 `AGENT_MEMORY_INDEX_MAX_LINES` 行）；內文用 `Memory` 工具讀寫 |
 
-說明檔或 `SKILL.md` 在對話中改變（`/init`、手動編輯、安裝 Skill）時，互動模式會在這次請求結束後重新載入，下一輪就生效。細節見 [status.md §2.6](../docs/status.md#26-專案說明檔skill記憶contextpytoolsprojectpy)。
+說明檔或 `SKILL.md` 在對話中改變（`/init`、手動編輯、安裝 Skill）時，互動模式會在這次請求結束後重新載入，下一輪就生效。細節見 [status.md §2.6](status.md#26-專案說明檔skill記憶contextpytoolsprojectpy)。
 
 **安裝別人寫的 Skill**：
 
@@ -361,7 +361,7 @@ penna skills remove tdd [--scope user]
 
 ### 任務與子 agent
 
-模型用 `TaskCreate` / `TaskUpdate` / `TaskList` / `TaskGet` 管理存在 `.agent/tasks/<清單>/` 的任務（有依賴關係與認領鎖，不經權限詢問），用 `Agent` 派出獨立上下文的子 agent 並只拿回最後報告。見 [status.md §2.7–2.8](../docs/status.md#27-任務系統taskspytoolstaskspy)。
+模型用 `TaskCreate` / `TaskUpdate` / `TaskList` / `TaskGet` 管理存在 `.agent/tasks/<清單>/` 的任務（有依賴關係與認領鎖，不經權限詢問），用 `Agent` 派出獨立上下文的子 agent 並只拿回最後報告。見 [status.md §2.7–2.8](status.md#27-任務系統taskspytoolstaskspy)。
 
 ### 瀏覽器（選用）
 
@@ -369,15 +369,15 @@ penna skills remove tdd [--scope user]
 pip install playwright && python -m playwright install chromium     # 或 pip install ".[browser]"
 ```
 
-`Browser` 工具可開網頁、讀渲染後的文字與可點元素、輸入、點擊、截圖。讀取與截圖不用確認；開網頁、點擊、輸入依網域詢問，可用 `Browser(domain:example.com)` 規則放行。見 [status.md §2.9](../docs/status.md#29-瀏覽器toolsbrowserpy)。
+`Browser` 工具可開網頁、讀渲染後的文字與可點元素、輸入、點擊、截圖。讀取與截圖不用確認；開網頁、點擊、輸入依網域詢問，可用 `Browser(domain:example.com)` 規則放行。見 [status.md §2.9](status.md#29-瀏覽器toolsbrowserpy)。
 
 ### 團隊成員
 
-lead 用 `SpawnTeammate` 建立有固定名字的長駐成員（每個都要你確認，不提供一律允許，同時最多 `AGENT_TEAM_MAX_MEMBERS` 個）。成員和 lead 並行工作，用 `SendMessage` 互相寄信；信在收件者下一輪開始時自動注入上下文，lead 閒置時收到信會自動醒來處理。成員閒置時會從任務清單認領可做的任務。協定訊息：`shutdown_request` / `shutdown_response`（請成員關機）、`plan_approval_request` / `plan_approval_response`（以 `require_plan_approval` 建立的成員要先送計畫、核准後才能改檔）。見 [status.md §2.10](../docs/status.md#210-團隊信箱teampy)。
+lead 用 `SpawnTeammate` 建立有固定名字的長駐成員（每個都要你確認，不提供一律允許，同時最多 `AGENT_TEAM_MAX_MEMBERS` 個）。成員和 lead 並行工作，用 `SendMessage` 互相寄信；信在收件者下一輪開始時自動注入上下文，lead 閒置時收到信會自動醒來處理。成員閒置時會從任務清單認領可做的任務。協定訊息：`shutdown_request` / `shutdown_response`（請成員關機）、`plan_approval_request` / `plan_approval_response`（以 `require_plan_approval` 建立的成員要先送計畫、核准後才能改檔）。見 [status.md §2.10](status.md#210-團隊信箱teampy)。
 
 ### 任務 worktree
 
-`TaskCreate(isolation="worktree")` 的任務在認領時會建立 git worktree（`.agent/worktrees/task-<id>`，分支 `agent/task-<id>`），自動認領的成員就在那裡工作，彼此不會改到同一份檔案。標成完成前必須在 worktree 裡 commit。lead 用 `MergeTaskWorktree` 合併回主目錄，每次都要你確認；有衝突時自動 `git merge --abort`、主目錄不變，任務改成 needs_attention 交給你處理。工作目錄不是 git repo 時直接失敗，不會退回主目錄工作。見 [status.md §2.11](../docs/status.md#211-任務-worktreeworktreepytoolsworktreepy)。
+`TaskCreate(isolation="worktree")` 的任務在認領時會建立 git worktree（`.agent/worktrees/task-<id>`，分支 `agent/task-<id>`），自動認領的成員就在那裡工作，彼此不會改到同一份檔案。標成完成前必須在 worktree 裡 commit。lead 用 `MergeTaskWorktree` 合併回主目錄，每次都要你確認；有衝突時自動 `git merge --abort`、主目錄不變，任務改成 needs_attention 交給你處理。工作目錄不是 git repo 時直接失敗，不會退回主目錄工作。見 [status.md §2.11](status.md#211-任務-worktreeworktreepytoolsworktreepy)。
 
 ## 使用
 
@@ -451,7 +451,7 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 | Shift-Tab | 在 `default` → `acceptEdits` → `plan` 之間切換權限模式 |
 | Tab | 補完斜線指令 |
 
-**邊做邊調整方向（中途指示）**：模型還在跑的時候直接打字，那些字會在下一輪開始時注入成一句使用者訊息（`<user-steering>` 區塊），模型立刻看得到，不用等整段請求跑完。畫面會顯示「· 已注入你的中途指示：…」讓你確認字沒有被吃掉。跑到一半打的斜線指令不會注入模型，而是先排著，這次請求結束（或被 Ctrl-C 中斷）後依序執行。預設模式（不是 `--tui`）的終端機上，請求執行中畫面底部會有一行「↳」輸入框，狀態列改畫在它底下的工具列：Enter 之後出現「↳ 已排入：…」；Ctrl-C 照舊中斷這次請求；Ctrl-D 在請求執行中不會結束 penna；沒送出的字會留到下一個提示。確認選單或 AskUser 跳出來時輸入框先收起、字先記著，選單前 0.5 秒內的 Enter 與字母鍵不算數（那些字還給輸入框），問完輸入框再回來。串流中的回覆在輸入框開著時改成一行一行出現。見 [status.md §2.16](../docs/status.md#216-中途指示steeringloopyclipy)。
+**邊做邊調整方向（中途指示）**：模型還在跑的時候直接打字，那些字會在下一輪開始時注入成一句使用者訊息（`<user-steering>` 區塊），模型立刻看得到，不用等整段請求跑完。畫面會顯示「· 已注入你的中途指示：…」讓你確認字沒有被吃掉。跑到一半打的斜線指令不會注入模型，而是先排著，這次請求結束（或被 Ctrl-C 中斷）後依序執行。預設模式（不是 `--tui`）的終端機上，請求執行中畫面底部會有一行「↳」輸入框，狀態列改畫在它底下的工具列：Enter 之後出現「↳ 已排入：…」；Ctrl-C 照舊中斷這次請求；Ctrl-D 在請求執行中不會結束 penna；沒送出的字會留到下一個提示。確認選單或 AskUser 跳出來時輸入框先收起、字先記著，選單前 0.5 秒內的 Enter 與字母鍵不算數（那些字還給輸入框），問完輸入框再回來。串流中的回覆在輸入框開著時改成一行一行出現。見 [status.md §2.16](status.md#216-中途指示steeringloopyclipy)。
 
 **Glob／Grep 的搜尋範圍**：不進入 `.git`、`.venv`、`node_modules`、快取資料夾，以及 `.gitignore` 裡不含萬用字元的單層資料夾名稱（`path` 或樣式開頭直接指進去時例外）。Grep 另外略過隱藏檔與二進位檔，並支援 `output_mode`（`content`、`files_with_matches`、`count`）、`context`（前後文行數）與 `head_limit`。
 
@@ -502,10 +502,10 @@ asyncio.run(main())
 ## 開發
 
 ```bash
-# 在 penna 的上一層目錄（uv workspace 根目錄）
-uv sync --package penna --extra test
-uv run pytest penna/tests -q    # 全部使用假模型與假 SSE 伺服器，不需真的模型
-uv run pytest penna/tests --cov=penna --cov-branch --cov-report=json:temp/coverage.json --junitxml=temp/junit.xml -q
+# 在專案根目錄（pyproject.toml 所在處）
+uv sync --extra test
+uv run pytest -q    # 全部使用假模型與假 SSE 伺服器，不需真的模型
+uv run pytest tests --cov=penna --cov-branch --cov-report=json:temp/coverage.json --junitxml=temp/junit.xml -q
 uv run python scripts/test_scorecard.py --junit temp/junit.xml --coverage temp/coverage.json
 ```
 

@@ -1,4 +1,4 @@
-"""penna/.env.example 會原樣複製成 ~/.penna/.env（init_user_env），而環境變數只要有設就算「明確設定」，
+"""src/penna/.env.example 會原樣複製成 ~/.penna/.env（init_user_env），而環境變數只要有設就算「明確設定」，
 會蓋過模型類型（local／frontier）的預設值。所以範本裡登記表（PROFILE_REGISTRY）的變數一律要註解掉。
 測試從登記表算出名稱，之後新增的開關自動受檢。"""
 

@@ -6,7 +6,7 @@ import ast
 import re
 from pathlib import Path
 
-PKG = Path(__file__).resolve().parents[1]
+PKG = Path(__file__).resolve().parents[1] / "src" / "penna"
 
 DOMAIN_SUBPKGS = ("runtime", "model", "context", "permission", "task", "tools", "cli")
 
@@ -74,8 +74,6 @@ def test_no_disallowed_lint_or_type_suppressions_in_runtime_code():
     forbidden = ("noqa: e731", "noqa: f401", "type: ignore")
     offenders: list[str] = []
     for py in sorted(PKG.rglob("*.py")):
-        if "tests" in py.relative_to(PKG).parts:
-            continue
         src = py.read_text(encoding="utf-8")
         for tok in tokenize.generate_tokens(io.StringIO(src).readline):
             if tok.type == tokenize.COMMENT:

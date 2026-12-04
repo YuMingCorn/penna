@@ -120,7 +120,7 @@ def main() -> None:
         r = subprocess.run(c, cwd=work, env=env, capture_output=True, text=True, encoding="utf-8")
         mods[k] = next((line.split("=")[1] for line in r.stderr.splitlines() if line.startswith("MODS=")), "?")
     srv.shutdown()
-    src = [p for p in (REPO / "penna").rglob("*.py") if "tests" not in p.parts]
+    src = [p for p in (REPO / "src" / "penna").rglob("*.py")]
     lines = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in src)
     out = {"repo": str(REPO), "latency_ms": LATENCY * 1000, "n": N, "source_lines": lines, "source_files": len(src), "stub_posts": Stub.calls - calls_before}
     for k, v in times.items():

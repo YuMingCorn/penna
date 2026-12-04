@@ -9,7 +9,7 @@ The coding side has a typed async-generator agent loop, deferred tool loading (`
 - Package name: `penna` (also the Python import name)
 - CLI commands: `penna` or `python -m penna`
 - Branding: `penna` with a blue `G` logo (`#3b82f6`)
-- Version: `0.0.0` (`penna/__init__.py`)
+- Version: defined once in `src/penna/__init__.py`; `penna --version` prints it
 - Runtime requirements: Python 3.11 or newer, plus `httpx`, `rich`, `python-dotenv`, `prompt_toolkit`, and `pypdf`
 - Architecture: seven subpackages over a hand-written async generator. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -22,10 +22,10 @@ User -> cli/app.py, cli/screen.py, cli/web.py -> runtime/loop.query() -> model s
 
 ## 1. Repository layout
 
-`penna` has 7 subpackages with 58 modules and 18,259 lines, not counting `__init__.py` files. `penna/tests/test_architecture_layers.py` enforces the import boundaries between them.
+`penna` has 7 subpackages with 58 modules and 18,259 lines, not counting `__init__.py` files. `tests/test_architecture_layers.py` enforces the import boundaries between them.
 
 ```text
-penna/              Installable Python package (penna v0.0.0)
+src/penna/                  Installable Python package
 ├── __init__.py __main__.py Public library API (query, AgentContext, Event) and CLI entry
 ├── runtime/                Agent loop, typed events, hooks, usage ledger, audit log, post-edit checks
 ├── model/                  httpx SSE client (Strata, llama.cpp, Ollama, vLLM), ModelPool, sampling, thinking, classifier
@@ -33,8 +33,9 @@ penna/              Installable Python package (penna v0.0.0)
 ├── permission/             Six-mode rule engine, protected files, Bash policy, workspace trust gate, git-tree checkpoints
 ├── task/                   File-locked task graph, subagents, long-lived teammates, git worktree isolation
 ├── tools/                  Files, Bash, web, browser, AST symbols, Office documents, spreadsheets, Word output, tasks, MCP
-├── cli/                    CLI, 33 slash commands, InputRouter, Rich renderer, full-screen TUI, penna web, admin check
-└── tests/                  80 offline test files: unit, property, cassette, and AST layer tests
+└── cli/                    CLI, 33 slash commands, InputRouter, Rich renderer, full-screen TUI, penna web, admin check
+
+tests/                      Offline test suite: unit, property, cassette, and AST layer tests
 
 docs/                       Architecture (with Mermaid diagrams), status, statecharts, setup guide
 scripts/eval_closeness.py   14-task multi-trial local-model parity benchmark (pass@1, pass^k, p50/p95)
@@ -46,7 +47,7 @@ scripts/bench_startup.py    Startup time benchmark against a local stub server
 Regenerate the module and line counts with this command:
 
 ```bash
-python -c "from pathlib import Path; fs=[f for d in ['runtime','model','context','permission','task','tools','cli'] for f in Path('penna', d).glob('*.py') if f.name != '__init__.py']; print(len(fs), sum(len(f.read_text(encoding='utf-8').splitlines()) for f in fs))"
+python -c "from pathlib import Path; fs=[f for d in ['runtime','model','context','permission','task','tools','cli'] for f in Path('src', 'penna', d).glob('*.py') if f.name != '__init__.py']; print(len(fs), sum(len(f.read_text(encoding='utf-8').splitlines()) for f in fs))"
 ```
 
 ## 2. Capabilities
@@ -71,7 +72,7 @@ python -c "from pathlib import Path; fs=[f for d in ['runtime','model','context'
 | Hooks | Supports 27 lifecycle events via `settings.json` shell commands or Python callbacks. Exit code 2 or `{"decision": "block"}` blocks the action. | `runtime/hooks.py` |
 | Tasks, teams, and worktrees | Stores file-locked dependency graphs in `.agent/tasks/`, supports one-shot subagents and long-lived teammates with mailboxes, and isolates `isolation=worktree` tasks in dedicated git branches. | `task/store.py`, `task/subagent.py`, `task/team.py`, `task/worktree.py` |
 
-[penna/README.md](penna/README.md) describes the managed settings file, the audit log, the profiles, the Office tools, and `penna web` in detail (in Traditional Chinese).
+[docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) describes the managed settings file, the audit log, the profiles, the Office tools, and `penna web` in detail (in Traditional Chinese).
 
 ## 3. Quickstart
 
@@ -80,7 +81,7 @@ Run these commands to install dependencies, create your configuration file, and 
 1. Sync the workspace with `uv` (or install in editable mode with `pip`):
 
 ```bash
-uv sync --package penna --extra test
+uv sync --extra test
 ```
 
 2. Create the user configuration file at `~/.penna/.env` (Windows: `%USERPROFILE%\.penna\.env`):
@@ -125,7 +126,7 @@ Subcommands:
 
 Single-shot mode (`-p`) runs without interactive prompts and denies any tool call that requires confirmation. A folder that has no project command hooks, no project MCP servers and no model-endpoint override opens with no trust question. A folder that has any of them and is not yet trusted opens in restricted mode: penna skips those project items, prints one notice on stderr that says how to trust the folder, and chat and file work run as usual. Pass `--trust` (or set `AGENT_TRUST=1`) to load them in non-interactive mode. The trust list lives in `~/.penna/trust.json` (`PENNA_HOME` moves it). It exits with code `0` on `end_turn` and `1` otherwise.
 
-Interactive mode registers 33 slash commands with the `@command` decorator in `penna/cli/commands.py`. `test_commands.py::test_help_lists_every_handler` checks that `/help` lists every handler.
+Interactive mode registers 33 slash commands with the `@command` decorator in `src/penna/cli/commands.py`. `test_commands.py::test_help_lists_every_handler` checks that `/help` lists every handler.
 
 | Group | Commands |
 |---|---|
@@ -157,7 +158,7 @@ See [docs/README.md](docs/README.md) for the full documentation index and mainte
 
 | Document | Purpose |
 |---|---|
-| [penna/README.md](penna/README.md) | Package manual covering installation, environment variables, permission rules, managed settings, the audit log, Office files, `penna web`, hooks, and Python API. |
+| [docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) | Package manual covering installation, environment variables, permission rules, managed settings, the audit log, Office files, `penna web`, hooks, and Python API. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layer overview, import dependency graph, `query()` sequence, disk state, and module responsibilities. |
 | [docs/status.md](docs/status.md) | Authoritative reference of implemented behavior, test baseline, and known limits. |
 | [docs/statechart.md](docs/statechart.md) | State diagrams for the loop, permissions, compaction, teammates, and tasks. |
@@ -170,7 +171,7 @@ See [docs/README.md](docs/README.md) for the full documentation index and mainte
 Run the full automated test suite from the repository root:
 
 ```bash
-python -m pytest penna/tests -q
+python -m pytest -q
 ```
 
 All tests run offline without a live LLM server. On Windows with a cp950 locale, set `PYTHONUTF8=1` first.
@@ -184,15 +185,15 @@ One wheel provides both the CLI (`penna`) and the Python library (`from penna im
 ### Build from the repository root
 
 ```bash
-uv build --package penna --out-dir dist
+uv build --out-dir dist
 ```
 
-This command builds `dist/penna-0.0.0-py3-none-any.whl` and `dist/penna-0.0.0.tar.gz`. The wheel includes `penna/.env.example` and `penna/tools/`, and excludes `.env`.
+This command builds `dist/penna-<version>-py3-none-any.whl` and `dist/penna-<version>.tar.gz`. The wheel includes `penna/.env.example` and every `penna` subpackage, and excludes `.env`.
 
 ### Install from the wheel
 
 ```bash
-uv tool install dist/penna-0.0.0-py3-none-any.whl
+uv tool install dist/penna-<version>-py3-none-any.whl
 ```
 
 Optional extras:
@@ -208,7 +209,7 @@ pip install "penna[test]"                                     # Test dependencie
 
 ```bash
 uv venv smoke --python 3.12
-uv pip install --python smoke/Scripts/python.exe dist/penna-0.0.0-py3-none-any.whl
+uv pip install --python smoke/Scripts/python.exe dist/penna-<version>-py3-none-any.whl
 smoke/Scripts/penna.exe --version
 PENNA_HOME="$PWD/smoke_home" smoke/Scripts/penna.exe --init
 ```

@@ -20,7 +20,7 @@ import traceback
 import types
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from penna.cli import app as cli_app  # noqa: E402
 from penna.cli.input_layer import InputRouter  # noqa: E402

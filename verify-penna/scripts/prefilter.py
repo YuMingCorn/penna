@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Select high-risk source files and cut them into small, line-numbered slices that a small model can audit.
 
-A small model cannot hold a whole file of this project in mind (penna/runtime/loop.py alone is over
+A small model cannot hold a whole file of this project in mind (src/penna/runtime/loop.py alone is over
 900 lines). This script scores every Python file of the package by the risk patterns below, keeps the files above
 --min-score, and cuts each into slices of --slice lines (default 180, allowed 150-200) with --overlap lines
 (default 30) shared between neighbours. Every slice line keeps its real file line number ("  290| ..."), so a
@@ -75,7 +75,7 @@ def numbered(lines: list[str], start: int, end: int) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--root", default=str(REPO / "penna"), help="package folder to scan")
+    ap.add_argument("--root", default=str(REPO / "src" / "penna"), help="package folder to scan")
     ap.add_argument("--slice", type=int, default=180, help="lines per slice (150-200)")
     ap.add_argument("--overlap", type=int, default=30, help="lines shared by neighbouring slices")
     ap.add_argument("--min-score", type=int, default=40, help="keep files with at least this risk score")
