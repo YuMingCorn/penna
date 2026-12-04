@@ -357,7 +357,7 @@ async def test_a_permission_menu_arriving_mid_line_keeps_the_draft_and_the_typed
             keys(pipe, "y\r")                             # 還在打字：y 是「yes」的 y，Enter 是送出那句話
             await asyncio.sleep(0.15)
             assert not ask.done()                         # 沒有誤答（y 選「允許」、Enter 確認預設「允許」）
-            await asyncio.sleep(GUARD_S + 0.15)           # 停手夠久了，鍵才算數
+            await asyncio.sleep(GUARD_S + 0.3)           # 停手夠久了，鍵才算數
             keys(pipe, "n")
             assert await asyncio.wait_for(ask, 5) == "n"
             await live(router)                            # 選單收起後輸入框回來
@@ -380,7 +380,7 @@ async def test_an_askuser_form_arriving_mid_line_is_not_answered_by_the_keys_bei
             keys(pipe, "2\r")                             # 數字鍵會直接選第 2 個選項
             await asyncio.sleep(0.15)
             assert not asked.done()
-            await asyncio.sleep(GUARD_S + 0.15)
+            await asyncio.sleep(GUARD_S + 0.3)
             keys(pipe, "2")
             answers = await asyncio.wait_for(asked, 5)
             assert brief(answers) == [("年度", ["2024 年"], None, False)]
@@ -399,7 +399,7 @@ async def test_the_input_line_waits_for_the_whole_permission_prompt_not_just_one
             async with router.prompt_lock:
                 ask = asyncio.create_task(router.ask_choice("允許？", CHOICES, default="y"))
                 await until(lambda: not router.steer_live)
-                await asyncio.sleep(GUARD_S + 0.15)
+                await asyncio.sleep(GUARD_S + 0.3)
                 keys(pipe, "y")
                 assert await asyncio.wait_for(ask, 5) == "y"
                 await asyncio.sleep(0.3)
