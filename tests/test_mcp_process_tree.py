@@ -116,11 +116,11 @@ async def _start(tmp_path: Path, mode: str, tools=(PLAIN_TOOL,), **kwargs) -> tu
                        timeout=15, **kwargs)
     try:
         await client.initialize()
-        return client, int(pid_file.read_text())
+        return client, int(pid_file.read_text(encoding="utf-8"))
     except BaseException:   # 啟動到一半失敗也不能留下睡不醒的行程
         await client.close()
         if pid_file.exists():
-            _force_kill(int(pid_file.read_text()))
+            _force_kill(int(pid_file.read_text(encoding="utf-8")))
         raise
 
 
@@ -232,7 +232,7 @@ def test_closing_then_exiting_at_once_leaves_no_unclosed_transport(tmp_path):
                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     finally:
         if pid_file.exists():
-            _force_kill(int(pid_file.read_text()))
+            _force_kill(int(pid_file.read_text(encoding="utf-8")))
     assert done.returncode == 0 and done.stderr.strip() == ""
 
 

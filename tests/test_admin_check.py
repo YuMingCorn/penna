@@ -82,7 +82,7 @@ def test_missing_file(tmp_path):
 
 
 def test_a_file_users_can_edit_and_an_unwritable_audit_folder_are_problems(tmp_path):
-    (tmp_path / "not-a-folder").write_text("x")   # 稽核紀錄的「資料夾」其實是檔案：真的建不了檔
+    (tmp_path / "not-a-folder").write_text("x", encoding="utf-8")   # 稽核紀錄的「資料夾」其實是檔案：真的建不了檔
     path = write(tmp_path, {"auditLog": {"path": str(tmp_path / "not-a-folder" / "x.jsonl"), "required": True}},
                  locked=False)
     code, out = run(path)

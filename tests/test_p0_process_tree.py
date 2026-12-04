@@ -51,7 +51,7 @@ async def _pid(pid_file: Path, timeout: float = 10.0) -> int:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if pid_file.exists():
-            return int(pid_file.read_text())
+            return int(pid_file.read_text(encoding="utf-8"))
         await asyncio.sleep(0.05)
     raise AssertionError("孫行程沒有啟動")
 
@@ -66,7 +66,7 @@ async def test_foreground_bash_kills_grandchild_and_does_not_hang(tmp_path):
     t0 = time.monotonic()
     out = await _bash({"command": cmd, "timeout": 30}, _ctx(tmp_path))
     elapsed = time.monotonic() - t0
-    pid = int(pid_file.read_text())
+    pid = int(pid_file.read_text(encoding="utf-8"))
     try:
         assert await _wait_gone(pid, 3), "前景 Bash 結束後，孫行程還活著"
         assert elapsed < 10, f"shell 已結束，卻等孫行程等了 {elapsed:.1f} 秒"
@@ -79,7 +79,7 @@ async def test_foreground_bash_kills_grandchild_and_does_not_hang(tmp_path):
 async def test_foreground_bash_timeout_kills_grandchild(tmp_path):
     cmd, pid_file = _command(tmp_path, stay=True)
     out = await _bash({"command": cmd, "timeout": 1}, _ctx(tmp_path))
-    pid = int(pid_file.read_text())
+    pid = int(pid_file.read_text(encoding="utf-8"))
     try:
         assert await _wait_gone(pid, 3), "逾時被終止後，孫行程還活著"
         assert "timed out" in out.content and "started" in out.content
@@ -125,7 +125,7 @@ async def test_kill_shell_kills_grandchild_after_shell_exited(tmp_path):
 async def test_edit_check_kills_grandchild(tmp_path):
     cmd, pid_file = _command(tmp_path)
     msg = await asyncio.wait_for(run_check(EditCheck("*", cmd, 1), "a.py", tmp_path), 10)
-    pid = int(pid_file.read_text())
+    pid = int(pid_file.read_text(encoding="utf-8"))
     try:
         assert await _wait_gone(pid, 3), "編輯後檢查結束後，孫行程還活著"
         assert msg == "" or "已中止" in msg
@@ -139,7 +139,7 @@ async def test_command_hook_kills_grandchild(tmp_path):
     mgr = hooks.HookManager(workdir=tmp_path)
     spec = mgr.add_command("PreToolUse", cmd, timeout=1)
     await asyncio.wait_for(mgr._run_command(spec, {}), 10)
-    pid = int(pid_file.read_text())
+    pid = int(pid_file.read_text(encoding="utf-8"))
     try:
         assert await _wait_gone(pid, 3), "command hook 結束後，孫行程還活著"
     finally:
