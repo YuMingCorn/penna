@@ -176,6 +176,15 @@ Step 0 封板之後，commit `1f394b9` 又改了 `bash_policy.py`。原因是獨
   副作用：用 `/config` 把端點寫進專案的 `settings.local.json` 之後，自己的資料夾也會被問一次（選「信任並記住」後就不再問）。
 - **8k 小視窗**：沒有改壓縮程式。獨立檢查實測：在精簡的工作資料夾，32k 視窗壓縮後離摘要門檻還有約 9k、64k 約 22k，不會立刻再觸發；
   專案記憶或說明檔很大時，32k 的餘裕會縮小（未實測）。README 建議至少 32k 是依此推論的建議值。
+- **AskUser 的畫面只有部分照抄 Claude Code**：從本機 claude 程式讀到並照改的只有分頁列（`← … ✔ Submit →`）與輸入框提示文字。
+  每題的勾選符號、什麼情況隱藏 Submit 分頁、按鍵語意都是憑記憶，沒有對照過。
+- **P1-4 改變了所有互動回覆的顯示方式**：請求執行中輸入框開著時，回覆改成一行一行出現（不是逐字）。
+  短螢幕上輸入框與底部工具列之間可能有空白列（prompt_toolkit 把工具列放在最後一列）。
+- **其他沒做或另外決定的**：
+  - 舊的專案內 `.agent/trust.json` 不讀、不遷移；有風險的資料夾會重問一次。
+  - 網頁的 AskUser 卡片整組題目共用一個 600 秒逾時。
+  - AskUser 的測試多數是先寫程式再補的；關鍵的 Ctrl-D 回歸測試有用「改回舊行為就失敗」的方式確認有效。
+  - 團隊模式「信件叫醒 lead 時關掉閒置提示」只用管線與子行程測試，沒有在 ConPTY 實測。
 
 ## 6. 建議的 A/B 比較指令（尚未執行）
 
@@ -190,6 +199,7 @@ Step 0 封板之後，commit `1f394b9` 又改了 `bash_policy.py`。原因是獨
 
 `compare` 現在每個 run 多一欄 `cache-hit`（伺服器從 KV cache 讀到的 prompt token 比例）。
 舊版沒有記錄這個欄位，會顯示 n/a，所以快取效果只能看新版的絕對值，不能直接和舊版相減。
+已用 stub 在目前的樹上跑一題確認：舊版顯示 `cache-hit=n/a`，新版顯示 `cache-hit=0.0%`（stub 不回報快取，所以是 0）。
 沒有任何一題會切換 `/mode`，所以「切換模式不破壞前綴」這一點不在 A/B 的量測範圍內。
 
 ```powershell
@@ -215,7 +225,8 @@ $env:AGENT_MODEL_PROFILE = "frontier"; .venv\Scripts\python.exe scripts\eval_clo
 已確認的前提：
 
 - verify-giga 用 `--giga-src` 指定的程式執行，而且子行程的工作目錄是暫存 repo。
-- 新的 `eval_closeness.py` 放在舊工作樹裡可以執行，並匯入舊的程式。
+- 新的 `eval_closeness.py` 放在舊工作樹裡可以啟動（`--help`），而且匯入的是舊的程式。
+  沒有用 stub 實際跑過一題，所以第 2 步的舊版那一側仍可能遇到沒預料到的問題。
 
 注意：verify-giga 會清掉所有繼承來的 `AGENT_*` 變數，所以第 3 種對比只能用 eval_closeness 做。
 
