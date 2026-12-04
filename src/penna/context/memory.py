@@ -185,11 +185,7 @@ async def _ask_model(model: Any, catalog: list[dict[str, Any]], user_prompt: str
                 {"role": "user", "content": f"Pick at most {limit}.\n<memories>\n"
                  + "\n".join(json.dumps(c, ensure_ascii=False) for c in catalog)
                  + f"\n</memories>\n<user-message>\n{user_prompt}\n</user-message>"}]
-    parts: list[str] = []
-    async for e in model.stream(messages, []):
-        if isinstance(e, ev.TextDelta):
-            parts.append(e.text)
-    return "".join(parts)
+    return await ev.stream_text(model.stream(messages, []))
 
 
 def _extract_json(text: str) -> Any:

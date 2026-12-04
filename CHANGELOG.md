@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.19
+
+- 新增 events.stream_text，prompt hook、記憶挑選、壓縮摘要與權限分類器共用它把模型串流收成文字。
+
 ## 0.0.18
 
 - settings 合併邏輯、MCP JSON-RPC 外框與 prompt hook 的模型呼叫各只寫一次；內聯只有一個呼叫端的小函式。

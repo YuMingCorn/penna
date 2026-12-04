@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields
-from typing import Any, ClassVar, Literal
+from typing import Any, Callable, ClassVar, Literal
 
 
 @dataclass(kw_only=True)
@@ -483,3 +483,14 @@ class Done(Event):
     def __post_init__(self) -> None:
         if self.terminal is None:
             self.terminal = make_terminal(self.stop_reason)
+
+
+async def stream_text(stream: Any, on_usage: Callable[[Usage], None] | None = None) -> str:
+    """把模型串流收成純文字；每個 Usage 事件交給 on_usage（含 cached_tokens），給呼叫端記帳。"""
+    parts: list[str] = []
+    async for e in stream:
+        if isinstance(e, TextDelta):
+            parts.append(e.text)
+        elif isinstance(e, Usage) and on_usage is not None:
+            on_usage(e)
+    return "".join(parts)

@@ -93,19 +93,13 @@ class PermissionClassifier:
         req.append({"role": "user", "content":
                     f"Tool: {tool.name}\nKind: {tool.kind}\nArguments: {_args_text(args)}\n"
                     "Verdict:"})
-        parts: list[str] = []
+        record = None if self.on_usage is None else lambda u: self.on_usage(u.prompt_tokens, u.completion_tokens)
         async with self._sem:
             failover = getattr(self.pool, "failover", None)
             model = failover(self.model) if failover is not None else self.model
             stream = traced_judge(model, "classifier").stream(req, [])   # 在權限判定的 judge_scope 裡才會記進 trace
             try:
-                async def consume() -> None:
-                    async for e in stream:
-                        if isinstance(e, ev.TextDelta):
-                            parts.append(e.text)
-                        elif isinstance(e, ev.Usage) and self.on_usage is not None:
-                            self.on_usage(e.prompt_tokens, e.completion_tokens)
-                await asyncio.wait_for(consume(), timeout=self.timeout)
+                reply = await asyncio.wait_for(ev.stream_text(stream, record), timeout=self.timeout)
             except asyncio.CancelledError:
                 raise
             finally:
@@ -113,4 +107,4 @@ class PermissionClassifier:
                     await stream.aclose()
                 except Exception:  # noqa: BLE001
                     pass
-        return parse_verdict("".join(parts))
+        return parse_verdict(reply)

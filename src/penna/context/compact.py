@@ -179,13 +179,8 @@ async def summarize(model, system_prompt: str, messages: list[dict], extra_instr
         req = [{"role": "system", "content": system_prompt}, *messages[:-1], merged]
     else:
         req = [{"role": "system", "content": system_prompt}, *messages, {"role": "user", "content": prompt}]
-    parts: list[str] = []
-    async for e in model.stream(req, []):
-        if isinstance(e, ev.TextDelta):
-            parts.append(e.text)
-        elif isinstance(e, ev.Usage) and on_usage is not None:
-            on_usage(e.prompt_tokens, e.completion_tokens)
-    text = "".join(parts).strip()
+    record = None if on_usage is None else lambda u: on_usage(u.prompt_tokens, u.completion_tokens)
+    text = (await ev.stream_text(model.stream(req, []), record)).strip()
     if not text:
         raise RuntimeError("模型回傳空白摘要")
     return text

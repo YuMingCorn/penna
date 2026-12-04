@@ -107,3 +107,16 @@ def test_track_state_records_cached_tokens():
     track_state(ev.Usage(prompt_tokens=100, completion_tokens=5, total_tokens=105, cached_tokens=30))
     assert (STATE.input_tokens, STATE.output_tokens, STATE.cached_tokens) == (100, 5, 30)
     reset_state()
+
+
+@pytest.mark.asyncio
+async def test_stream_text_joins_the_text_and_hands_every_usage_event_to_the_caller():
+    async def stream():
+        yield ev.TextDelta(text="he")
+        yield ev.TextDelta(text="llo")
+        yield ev.Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12, cached_tokens=7)
+
+    seen: list[ev.Usage] = []
+    assert await ev.stream_text(stream(), seen.append) == "hello"
+    assert [(u.prompt_tokens, u.completion_tokens, u.cached_tokens) for u in seen] == [(10, 2, 7)]
+    assert await ev.stream_text(stream()) == "hello"

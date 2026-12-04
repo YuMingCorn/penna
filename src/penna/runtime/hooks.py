@@ -463,13 +463,7 @@ async def _run_python(manager: HookManager, spec: HookSpec, payload: dict) -> tu
 async def ask_model(model: Any, prompt: str, on_usage: Callable[[ev.Usage], None] | None = None) -> str:
     """用小模型串流一次 prompt hook 的判斷；on_usage 給呼叫端記帳。"""
     messages = [{"role": "system", "content": PROMPT_HOOK_SYSTEM}, {"role": "user", "content": prompt}]
-    parts: list[str] = []
-    async for e in traced_judge(model, "hook_prompt").stream(messages, []):
-        if isinstance(e, ev.TextDelta):
-            parts.append(e.text)
-        elif on_usage is not None and isinstance(e, ev.Usage):
-            on_usage(e)
-    return "".join(parts)
+    return await ev.stream_text(traced_judge(model, "hook_prompt").stream(messages, []), on_usage)
 
 
 async def _run_prompt(manager: HookManager, spec: HookSpec, payload: dict) -> tuple[HookOutcome, int | None]:
