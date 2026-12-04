@@ -200,7 +200,7 @@ def test_language_block_keeps_base_prompt_intact():
     # BASE 原文不被改寫，語言只是追加
     assert zh.startswith(BASE)
     assert "<language>" in zh and "繁體中文" in zh
-    assert "Think and answer in 繁體中文" in zh and "never translate" in zh
+    assert "Reply to the user in 繁體中文" in zh and "never translate" in zh
     # 留空 = 完全保持原有提示；不傳參數 = 用預設語言
     off = build_system_prompt(Path("."), "default", shell=sh, language="")
     assert "<language>" not in off

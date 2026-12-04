@@ -435,7 +435,7 @@ CONFIG_SPECS: dict[str, ConfigSpec] = dict([
     _spec("compact_keep_recent", "int", "摘要壓縮時原樣保留的最近輪數", min_value=0, max_value=50),
     _spec("compact_threshold", "float", "上下文達視窗多少比例時摘要壓縮", min_value=0.1, max_value=1.0),
     _spec("show_thinking", "bool", "是否即時顯示模型思考內容"),
-    _spec("language", "str", "思考／回覆語言（留空＝關閉語言指示）"),
+    _spec("language", "str", "回覆語言（留空＝關閉語言指示）"),
     _spec("profile", "str", "助理類型：coding（寫程式）或 office（會計、行政等文書工作）", choices=PROFILE_NAMES),
     _spec("permission_mode", "str", "權限模式（default、acceptEdits、plan、bypassPermissions、dontAsk、auto）"),
     _spec("repetition_guard", "bool", "偵測並中止模型的重複迴圈輸出"),

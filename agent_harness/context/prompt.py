@@ -54,16 +54,15 @@ PROFILES = {"coding": BASE, "office": OFFICE}
 
 
 # 語言區塊獨立於 BASE：BASE 保持英文原文（英文指令對模型服從度較高），
-# 需要中文思考時只追加這個區塊，不動到原有提示。
+# 需要指定回覆語言時只追加這個區塊，不動到原有提示。它只管回覆給使用者的語言，不管模型內部怎麼推理：
+# 要求用某種語言推理會拉長推理、也會讓小模型的工具呼叫變差。
 LANGUAGE_TEMPLATE = """<language>
-- Think and answer in {language}. This includes your internal reasoning (the thinking / reasoning stream):
-  write it in {language} too, not English. Do not switch to English just because the tools, code and
+- Reply to the user in {language}. Do not switch to English just because the tools, code and
   system messages are in English.
 - Keep these exactly as they are, never translate them: code you write or edit, file paths, shell commands,
   tool arguments, identifiers, log and error output you quote, and the contents of files you read.
 - Technical terms may stay in English inside a {language} sentence when that is clearer.
-- If the user writes in a different language, follow their language for the reply, but keep the reasoning
-  language above unless they ask otherwise.
+- If the user writes in a different language, reply in their language instead.
 </language>"""
 
 
@@ -145,7 +144,7 @@ def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None
         blocks.append(("<shell-notes> shell 語法", "<shell-notes>\n" + guide + "\n</shell-notes>"))
     lang = language_block(language)
     if lang:
-        blocks.append((f"<language> 思考語言：{language}", lang))
+        blocks.append((f"<language> 回覆語言：{language}", lang))
     if extra.strip():
         blocks.append(("專案上下文（說明檔 / Skill / 記憶）", extra.strip()))
     if with_mode:

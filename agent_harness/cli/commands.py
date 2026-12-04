@@ -722,7 +722,7 @@ async def cmd_model(app: App, args: str) -> Result:
     return Result()
 
 
-@command("/language", "[語言]", "顯示或切換思考／回覆語言（留空 = 關閉）", "config")
+@command("/language", "[語言]", "顯示或切換回覆語言（留空 = 關閉）", "config")
 async def cmd_language(app: App, args: str) -> Result:
     if not args.strip():
         if _can_prompt(app):
@@ -734,7 +734,7 @@ async def cmd_language(app: App, args: str) -> Result:
                 Choice("5", "自訂", "自行輸入語言", value="__custom__"),
             ]
             try:
-                picked = (await app.input_layer.ask_choice("選擇思考／回覆語言：", choices,
+                picked = (await app.input_layer.ask_choice("選擇回覆語言：", choices,
                                                            allow_free_text=True)).strip()
             except EOFError:
                 return Result()
@@ -746,13 +746,13 @@ async def cmd_language(app: App, args: str) -> Result:
                     return Result()
             app.ctx.language = picked
             app.console.print(
-                f"思考／回覆語言：{app.ctx.language or '（未設定，用模型預設）'}（下一輪起生效；/language '' 關閉）"
+                f"回覆語言：{app.ctx.language or '（未設定，用模型預設）'}（下一輪起生效；/language '' 關閉）"
             )
             return Result()
-        app.console.print(f"思考／回覆語言：{app.ctx.language or '（未設定，用模型預設）'}")
+        app.console.print(f"回覆語言：{app.ctx.language or '（未設定，用模型預設）'}")
         return Result()
     app.ctx.language = args.strip()
-    app.console.print(f"思考／回覆語言：{app.ctx.language}（下一輪起生效；/language '' 關閉）")
+    app.console.print(f"回覆語言：{app.ctx.language}（下一輪起生效；/language '' 關閉）")
     return Result()
 
 

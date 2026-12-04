@@ -59,7 +59,7 @@ def status_view(app: Any, c: Console) -> list[RenderableType]:
         ("權限模式", ctx.permissions.mode),
         ("工作目錄", str(ctx.workdir)),
         ("對話", f"{app.session.id}（{len(app.session.messages)} 則訊息）"),
-        ("思考語言", ctx.language or "（未設定，用模型預設）"),
+        ("回覆語言", ctx.language or "（未設定，用模型預設）"),
         ("工具", f"{len(ctx.tools.names())} 個"),
         ("專案說明檔 / Skill", f"{len(ctx.project.instructions)} / {len(ctx.project.skills)}"
          if ctx.project else "0 / 0"),

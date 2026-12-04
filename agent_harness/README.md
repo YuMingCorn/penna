@@ -99,7 +99,7 @@ notepad $HOME\.giga\.env
 | `AGENT_MAX_TURNS` | `100` | 單次請求的模型呼叫輪數上限 |
 | `AGENT_MAX_CONCURRENT_MODEL_CALLS` | `2` | 全域同時模型呼叫上限（lead、子 agent、團隊成員共用） |
 | `AGENT_SHOW_THINKING` | `true` | 是否顯示思考內容（CLI 內 `/thinking` 切換） |
-| `AGENT_LANGUAGE` | `繁體中文` | 思考與回覆的語言（系統提示的 `<language>` 區塊）。留空 = 不加這個區塊，完全保持原有英文提示 |
+| `AGENT_LANGUAGE` | `繁體中文` | 回覆使用的語言（系統提示的 `<language>` 區塊，只管回覆語言，不管模型內部推理）。留空 = 不加這個區塊，完全保持原有英文提示 |
 | `GIGA_SHELL` | 自動偵測 | Bash 工具使用的 shell，例如 `pwsh` 或 Git Bash 的完整路徑 |
 | `GIGA_HOME` | `~/.giga` | 使用者層設定目錄 |
 
@@ -394,7 +394,7 @@ giga setup                             # 建立 ~/.giga/.env 後結束
 | `/tools` | 列出已註冊的工具與它的 kind／唯讀標記 |
 | `/model [名稱]` | 顯示或切換模型 |
 | `/thinking` | 切換思考顯示 |
-| `/language [語言]` | 顯示或切換思考／回覆語言（`/language` 空值關閉，下一輪起生效） |
+| `/language [語言]` | 顯示或切換回覆語言（`/language` 空值關閉，下一輪起生效） |
 | `/hooks` | 列出已載入的 hooks 與來源 |
 | `/team` | 列出團隊成員與狀態 |
 | `/worktrees` | 列出任務的 worktree |
