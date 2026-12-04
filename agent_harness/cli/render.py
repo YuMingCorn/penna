@@ -291,6 +291,7 @@ class Renderer:
         self.window = window
         self.context_fn = context_fn
         self.status_fn = status_fn
+        self.status_sink: Callable[[Text], bool] | None = None   # 回傳 True 表示狀態列已由別處畫了（輸入框的工具列）
         self.on_event = on_event
         self.ui_store = ui_store if ui_store is not None else create_ui_store()
         self._kind: str | None = None
@@ -305,6 +306,8 @@ class Renderer:
         bar = self.status_fn()
         if bar is None:
             return
+        if self.status_sink is not None and self.status_sink(bar):
+            return   # 請求執行中的輸入框把狀態列畫在它自己的工具列：這裡不在輸出流裡留一行不換行的字
         if self._mid_line:
             self.console.print()
             self._mid_line = False

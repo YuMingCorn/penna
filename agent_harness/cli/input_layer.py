@@ -193,6 +193,7 @@ class InputRouter:
         self.screen: Any = None
         self.prompt_lock: asyncio.Lock | None = None   # app.py 給確認與提問共用的鎖：它被持有時，請求執行中的輸入框不回來
         self.on_notice: Callable[[str], None] | None = None   # 輸入框要印的提示行（Renderer.note：不會黏在狀態列或半行文字後面）
+        self.on_status_flush: Callable[[], None] | None = None   # 輸入框收起後補印最後一版狀態列（Renderer.print_status）
         self._active_guard: InputGuard | None = None   # 正在跑的選單／表單的防誤觸（只有從輸入框手上借走時才有）
         self._steer = SteerInput(self)
 
@@ -200,6 +201,10 @@ class InputRouter:
         """請求執行期間讓輸入框保持開著：打的字進 prompts 佇列，成為下一輪的中途指示（見 cli/steering.py）。
         不是互動 TTY（非 TTY、-p、全螢幕）時什麼都不做。"""
         return self._steer.scope()
+
+    def take_status(self, bar: Any) -> bool:
+        """Renderer 的狀態列出口：請求執行中的輸入框開著時由它的工具列畫，回傳 True。"""
+        return self._steer.take_status(bar)
 
     @property
     def steer_live(self) -> bool:

@@ -16,6 +16,8 @@ import sys
 
 import pytest
 from prompt_toolkit.application import get_app_or_none
+from prompt_toolkit.application.current import set_app
+from prompt_toolkit.formatted_text import fragment_list_to_text, to_formatted_text
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
@@ -23,7 +25,7 @@ from rich.text import Text
 
 from agent_harness.cli.input_layer import Choice, InputRouter
 from agent_harness.cli.render import Renderer
-from agent_harness.cli.steering import InputGuard
+from agent_harness.cli.steering import HINT, InputGuard
 from agent_harness.context.session import Session
 from agent_harness.permission.engine import PermissionEngine
 from agent_harness.runtime import events as ev
@@ -84,6 +86,28 @@ async def live(router: InputRouter) -> None:
 
 def keys(pipe, text_: str) -> None:
     pipe.send_text(text_)
+
+
+def fake_clock(router: InputRouter) -> list[float]:
+    """防誤觸的停手時間改由測試撥動：不靠真的 sleep，機器忙的時候也不會因為鍵讀得慢而偶爾失敗。"""
+    now = [100.0]
+    router._steer.clock = lambda: now[0]
+    return now
+
+
+async def swallowed(router: InputRouter, expected: list[str]) -> None:
+    """等到對話框吞掉了預期的鍵。鍵依序處理，所以最後一個鍵被吞掉就表示前面的 Enter 也處理過了。"""
+    await until(lambda: router._active_guard is not None and router._active_guard.swallowed == expected)
+
+
+async def hands_off(router: InputRouter, now: list[float]) -> None:
+    """對話框真的開始（防誤觸已起算）之後，把假時鐘撥過停手時間：從這之後的鍵才算數。"""
+    await until(lambda: router._active_guard is not None)
+    now[0] += 10
+
+
+def toolbar(router: InputRouter) -> str:
+    return fragment_list_to_text(to_formatted_text(router._steer._toolbar()))
 
 
 # ---- S1：請求執行中打的字，下一輪帶進 <user-steering> ----------------------------------
@@ -348,18 +372,23 @@ async def test_a_permission_menu_arriving_mid_line_keeps_the_draft_and_the_typed
     選單結束後輸入框回來，草稿加上被吞掉的字都還在。"""
     with create_pipe_input() as pipe:
         router = tty_router(pipe)
+        now = fake_clock(router)
         async with router.steering():
             await live(router)
             keys(pipe, "先看")
             await until(lambda: router.steer_draft == "先看")
             ask = asyncio.create_task(router.ask_choice("允許？", CHOICES, default="y"))
-            await until(lambda: not router.steer_live)
-            keys(pipe, "y\r")                             # 還在打字：y 是「yes」的 y，Enter 是送出那句話
-            await asyncio.sleep(0.15)
-            assert not ask.done()                         # 沒有誤答（y 選「允許」、Enter 確認預設「允許」）
-            await asyncio.sleep(GUARD_S + 0.3)           # 停手夠久了，鍵才算數
-            keys(pipe, "n")
-            assert await asyncio.wait_for(ask, 5) == "n"
+            try:
+                await until(lambda: not router.steer_live)
+                keys(pipe, "\ry")                         # 還在打字：Enter 是送出那句話，y 是「yes」的 y
+                await swallowed(router, ["y"])
+                assert not ask.done()                     # 沒有誤答（Enter 確認預設「允許」、y 選「允許」）
+                await hands_off(router, now)              # 停手夠久了，鍵才算數
+                keys(pipe, "n")
+                assert await asyncio.wait_for(ask, 5) == "n"
+            finally:
+                if not ask.done():
+                    keys(pipe, RAW["c-c"])                # 失敗時也要放開選單的執行緒，不然收尾會卡住
             await live(router)                            # 選單收起後輸入框回來
             assert router.steer_draft == "先看y"          # 草稿還在，被吞掉的可印字元也還給草稿；Enter 丟掉
             keys(pipe, "測試\r")
@@ -368,22 +397,51 @@ async def test_a_permission_menu_arriving_mid_line_keeps_the_draft_and_the_typed
 
 
 @pytest.mark.asyncio
+async def test_a_key_pressed_at_once_on_an_empty_line_is_dropped_not_kept_as_a_draft():
+    """輸入框是空的時候選單跳出來，那個「馬上按的 y」不是打給輸入框的；吞掉之後不能變成之後主提示裡的 > y。"""
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe)
+        now = fake_clock(router)
+        async with router.steering():
+            await live(router)
+            ask = asyncio.create_task(router.ask_choice("允許？", CHOICES, default="y"))
+            try:
+                await until(lambda: not router.steer_live)
+                keys(pipe, "y")
+                await swallowed(router, ["y"])
+                assert not ask.done()
+                await hands_off(router, now)
+                keys(pipe, "n")
+                assert await asyncio.wait_for(ask, 5) == "n"
+            finally:
+                if not ask.done():
+                    keys(pipe, RAW["c-c"])
+            await live(router)
+            assert router.steer_draft == ""
+
+
+@pytest.mark.asyncio
 async def test_an_askuser_form_arriving_mid_line_is_not_answered_by_the_keys_being_typed():
     with create_pipe_input() as pipe:
         router = tty_router(pipe)
+        now = fake_clock(router)
         async with router.steering():
             await live(router)
             keys(pipe, "補充")
             await until(lambda: router.steer_draft == "補充")
             asked = asyncio.create_task(router.ask_questions(questions(YEAR), who="giga"))
-            await until(lambda: not router.steer_live)
-            keys(pipe, "2\r")                             # 數字鍵會直接選第 2 個選項
-            await asyncio.sleep(0.15)
-            assert not asked.done()
-            await asyncio.sleep(GUARD_S + 0.3)
-            keys(pipe, "2")
-            answers = await asyncio.wait_for(asked, 5)
-            assert brief(answers) == [("年度", ["2024 年"], None, False)]
+            try:
+                await until(lambda: not router.steer_live)
+                keys(pipe, "\r2")                         # 數字鍵會直接選第 2 個選項
+                await swallowed(router, ["2"])
+                assert not asked.done()
+                await hands_off(router, now)
+                keys(pipe, "2")
+                answers = await asyncio.wait_for(asked, 5)
+                assert brief(answers) == [("年度", ["2024 年"], None, False)]
+            finally:
+                if not asked.done():
+                    keys(pipe, RAW["c-c"])
             await live(router)
             assert router.steer_draft == "補充2"
 
@@ -394,14 +452,19 @@ async def test_the_input_line_waits_for_the_whole_permission_prompt_not_just_one
     with create_pipe_input() as pipe:
         router = tty_router(pipe)
         router.prompt_lock = asyncio.Lock()
+        now = fake_clock(router)
         async with router.steering():
             await live(router)
             async with router.prompt_lock:
                 ask = asyncio.create_task(router.ask_choice("允許？", CHOICES, default="y"))
-                await until(lambda: not router.steer_live)
-                await asyncio.sleep(GUARD_S + 0.3)
-                keys(pipe, "y")
-                assert await asyncio.wait_for(ask, 5) == "y"
+                try:
+                    await until(lambda: not router.steer_live)
+                    await hands_off(router, now)
+                    keys(pipe, "y")
+                    assert await asyncio.wait_for(ask, 5) == "y"
+                finally:
+                    if not ask.done():
+                        keys(pipe, RAW["c-c"])
                 await asyncio.sleep(0.3)
                 assert not router.steer_live              # 選單收起了，但整個提問還沒結束：輸入框先不回來
             await live(router)                            # 鎖放開之後輸入框回來
@@ -431,6 +494,57 @@ async def test_two_prompts_never_draw_at_once():
             await asyncio.wait_for(asyncio.gather(first, second), 5)
             await live(router)
         assert order == ["menu live=False running=1"] * 2
+
+
+# ---- 狀態列與補全 ----------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_status_bar_is_drawn_in_the_toolbar_while_the_line_is_open_and_printed_back_after():
+    """狀態列是不換行的一行，寫進輸出流會被「只寫完整行」的規則一直扣著，請求執行中就看不到狀態列了。"""
+    buf = io.StringIO()
+    console = Console(file=buf, width=100, highlight=False, force_terminal=True, color_system=None)
+    renderer = Renderer(console, status_fn=lambda: Text("狀態列 3 輪"))
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe, console=console)
+        renderer.status_sink = router.take_status
+        router.on_status_flush = renderer.print_status
+        assert router.take_status(Text("x")) is False         # 沒有輸入框的時候不接手：照舊印在輸出流裡
+        async with router.steering():
+            await live(router)
+            renderer.print_status(inline=True)
+            assert "狀態列 3 輪" in toolbar(router) and HINT in toolbar(router)
+            assert "狀態列" not in buf.getvalue()             # 沒有寫進輸出流
+        assert "狀態列 3 輪" in buf.getvalue()                 # 工具列收起來時，最後一版狀態列照舊印出
+
+
+@pytest.mark.asyncio
+async def test_slash_commands_still_complete_while_typing_but_plain_text_does_not():
+    """邊打邊補全一開，prompt_toolkit 就在輸入行底下固定留 8 列空白給選單（真的 ConPTY 上看到過）。
+    只在打 / 或 @ 的時候才開補全，平常輸入框只佔一行。"""
+    with create_pipe_input() as pipe:
+        router = InputRouter(Console(file=io.StringIO(), width=100, highlight=False), stdin=FakeTTY(), pt_input=pipe,
+                             pt_output=DummyOutput(), commands=[("/usage", "用量"), ("/help", "說明")])
+        router._loop = asyncio.get_running_loop()
+        router._started = True
+        router._tty_session = NeverSession()
+        async with router.steering():
+            await live(router)
+            buffer = router._steer._session.default_buffer
+            keys(pipe, "abc")
+            await until(lambda: router.steer_draft == "abc")
+            with set_app(router._steer._app):
+                assert not buffer.complete_while_typing()      # 普通的字：不開補全，也就不留 8 列空白
+            keys(pipe, "\x15")                                # Ctrl-U：清掉這一行
+            await until(lambda: router.steer_draft == "")
+            keys(pipe, "/us")
+            await until(lambda: buffer.complete_state is not None)
+            assert [c.text for c in buffer.complete_state.completions] == ["/usage"]
+            with set_app(router._steer._app):
+                assert buffer.complete_while_typing()
+            keys(pipe, "\x15@x")
+            await until(lambda: router.steer_draft == "@x")
+            with set_app(router._steer._app):
+                assert buffer.complete_while_typing()          # @ 檔案路徑也一樣
 
 
 # ---- 防誤觸 ---------------------------------------------------------------------
