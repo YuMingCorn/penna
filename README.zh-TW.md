@@ -82,6 +82,8 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
 python -m pytest -q
 ```
 
+每個改到 `src/penna/` 的 commit 都要升版號：執行 `python scripts/bump_version.py "說明"`，它會升版並在 [CHANGELOG.md](CHANGELOG.md) 加一段。每個 clone 執行一次 `git config core.hooksPath .githooks`，忘了升版的 commit 就會被擋下。
+
 目前實測基線（commit `d6d8987`）：
 
 - 388 passed, 1 skipped, 0 failed, 0 warnings（skipped 為未安裝 Chromium 時的選用 Playwright 測試）。

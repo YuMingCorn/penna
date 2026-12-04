@@ -168,6 +168,8 @@ See [docs/README.md](docs/README.md) for the full documentation index and mainte
 
 ## 6. Development and testing
 
+Every commit that changes `src/penna/` bumps the version: run `python scripts/bump_version.py "what changed"`, which raises the version and adds an entry to [CHANGELOG.md](CHANGELOG.md). Run `git config core.hooksPath .githooks` once per clone, and a commit that forgets the bump is refused.
+
 Run the full automated test suite from the repository root:
 
 ```bash

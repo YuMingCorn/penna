@@ -1,0 +1,4 @@
+#!/bin/sh
+# Refuse a commit that changes src/penna/ without bumping the version.
+# Enable once per clone: git config core.hooksPath .githooks
+exec python "$(git rev-parse --show-toplevel)/scripts/bump_version.py" --check-staged
