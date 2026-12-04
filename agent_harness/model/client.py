@@ -5,6 +5,9 @@
 Qwen/Strata 的 `reasoning_content` 這類非標準欄位直接讀得到。
 
 `ModelClient` 是協定：測試用假模型實作同一個介面。
+
+引擎（vLLM、SGLang、Ollama、llama.cpp 或其他）的差異不在這裡分支：用戶端只有一個，差異是 dialect.py 的資料表；
+同一個伺服器的模型共用的並發上限與偵測結果在 endpoint.py。這裡只負責探測（probe_engine）與套用探測結果。
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ import json
 import re
 import time
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import AsyncIterator, Protocol
 
 import httpx
@@ -22,6 +25,9 @@ import httpx
 from ..context.config import FALLBACK_MODEL, mask_url_password, register_credential
 from ..runtime.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta,
                               ToolCallStart, Usage)
+from ..model.dialect import (AUTO, DIALECTS, EngineDialect, EngineProbe, context_from_listing, context_from_props,
+                             context_from_show, detect, native_paths)
+from ..model.endpoint import Endpoint
 from ..model.repetition import Channel, RepetitionAlert, RepetitionConfig, RepetitionDetector
 from ..model.sampling import Sampling
 from ..model.thinking import ThinkSplitter
@@ -103,17 +109,6 @@ async def _sse_chunks(resp: httpx.Response) -> AsyncIterator[dict]:
         yield chunk
 
 
-@dataclass(frozen=True)
-class BackendInfo:
-    """本機推論後端探測結果（Strata / llama.cpp / Ollama / vLLM / OpenAI 相容）。"""
-    backend: str = "openai"
-    context_tokens: int | None = None
-    models: tuple[str, ...] = ()
-    latency_ms: float = 0.0
-    healthy: bool = True
-    error: str = ""
-
-
 _FENCE_RX = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.S | re.I)
 _TRAILING_COMMA_RX = re.compile(r",\s*([}\]])")
 _INLINE_TOOL_CALL_RX = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S | re.I)
@@ -181,22 +176,6 @@ def extract_inline_tool_calls(text: str) -> list[tuple[str, dict]]:
     return out
 
 
-def _extract_ollama_context(data: dict) -> int | None:
-    """從 Ollama /api/show 回應取出 context_length 或 num_ctx。"""
-    params = str(data.get("parameters") or "")
-    m = re.search(r"\bnum_ctx\s+(\d+)", params)
-    if m:
-        val = int(m.group(1))
-        if val > 0:
-            return val
-    info = data.get("model_info")
-    if isinstance(info, dict):
-        for k, v in info.items():
-            if k.endswith("context_length") and isinstance(v, (int, float)) and v > 0:
-                return int(v)
-    return None
-
-
 class ModelClient(Protocol):
     name: str
 
@@ -205,11 +184,18 @@ class ModelClient(Protocol):
         ...
 
 
+def _engine_name(engine: str) -> str:
+    """用戶端只認得 auto 與方言的正式名稱；舊值（llama.cpp、strata）只在設定檔與環境變數的解析邊界（parse_engine）被接受。"""
+    if engine != AUTO and engine not in DIALECTS:
+        raise ValueError(f"engine 必須是 {AUTO}、{'、'.join(DIALECTS)} 之一，收到 {engine!r}")
+    return engine
+
+
 class OpenAIModel:
     def __init__(self, *, base_url: str, api_key: str, model: str = "",
-                 temperature: float = 0.0, max_concurrency: int = 2,
+                 temperature: float = 0.0, max_concurrency: int | None = None,
                  fallback_model: str = FALLBACK_MODEL,
-                 backend: str = "auto",
+                 engine: str = AUTO,
                  repetition_config: RepetitionConfig | None = None,
                  sampling: Sampling | None = None,
                  inline_tool_calls: bool = True,
@@ -224,14 +210,55 @@ class OpenAIModel:
         self.name = model
         self.sampling = replace(sampling or Sampling(), temperature=temperature)
         self.fallback_model = fallback_model
-        self.backend = backend
-        # 全域同時呼叫上限：同一個 OpenAIModel 給所有 agent（與分類器）共用
-        self.semaphore = asyncio.Semaphore(max(1, max_concurrency))
+        self.engine = _engine_name(engine)   # auto 或方言名稱（使用者設定的）；實際生效的看 dialect
+        # max_concurrency 是使用者明確設的上限（None＝沒設）；實際上限在 endpoint.semaphore，由設定、探測值與方言預設值決定
+        self.concurrency_setting = max(1, max_concurrency) if max_concurrency else None
+        self.endpoint = Endpoint()   # 同一個 base_url 的模型由 ModelPool.wire 接到同一個 Endpoint，共用 semaphore 與偵測結果
+        self.endpoint.members.append(self)
+        self.endpoint.refresh()
+        self.last_probe: EngineProbe | None = None
         self._stream_usage = True
         # 邊緣模型重複輸出防護；最近一次串流的結束原因與重複警示供呼叫端檢查
         self.repetition_config = repetition_config or RepetitionConfig()
         self.last_repetition_alert: RepetitionAlert | None = None
         self.last_finish_reason: str | None = None
+
+    @property
+    def semaphore(self):
+        """同時呼叫上限：同一個伺服器的所有模型（lead、子 agent、分類器、compact…）共用。"""
+        return self.endpoint.semaphore
+
+    @property
+    def max_concurrency(self) -> int:
+        """目前生效的同時呼叫上限。"""
+        return self.endpoint.semaphore.limit
+
+    @property
+    def dialect(self) -> EngineDialect:
+        """生效的引擎方言：設定的，或啟動探測偵測到的；都沒有就是保守的 generic。"""
+        return DIALECTS[self.engine if self.engine != AUTO else (self.endpoint.detected or "generic")]
+
+    @property
+    def engine_source(self) -> str:
+        """方言怎麼來的：setting（設定）、detected（偵測到）、default（沒有訊號）。"""
+        if self.engine != AUTO:
+            return "setting"
+        return "detected" if self.endpoint.detected else "default"
+
+    def derived_concurrency(self) -> int:
+        """沒有明確設定時的上限：引擎回報的槽位數，否則方言的預設值。"""
+        return max(1, self.endpoint.slots or self.dialect.max_concurrency)
+
+    def apply_probe(self, info: EngineProbe) -> None:
+        """把探測結果記下來：偵測到的方言與槽位數是伺服器共有的，並依新資訊重算同一個伺服器的上限。連不上的結果不套用。"""
+        self.last_probe = info
+        if not info.healthy:
+            return
+        if info.source == "detected":
+            self.endpoint.detected = info.dialect
+        if info.slots:
+            self.endpoint.slots = info.slots
+        self.endpoint.refresh()
 
     @property
     def temperature(self) -> float | None:
@@ -253,10 +280,15 @@ class OpenAIModel:
         return f"{self.base_url.rstrip('/')}/{path}"
 
     def reconfigure(self, *, base_url: str | None = None, api_key: str | None = None,
-                    model: str | None = None, backend: str | None = None) -> None:
-        """熱切換 local 模型端點（IP/URL、api_key 或模型名稱），保留同一個實例與 semaphore。"""
+                    model: str | None = None, engine: str | None = None) -> None:
+        """熱切換 local 模型端點（IP/URL、api_key 或模型名稱）或引擎設定，保留同一個實例。
+        換到另一個伺服器時離開原本共用的 semaphore，偵測結果與槽位數也重來；ModelPool.wire 之後會把同一個位址的模型重新接在一起。"""
         if base_url is not None:
+            moved = base_url != self.base_url
             self.base_url = base_url
+            if moved:
+                Endpoint().adopt(self)
+                self.last_probe = None
         if api_key is not None:
             self.api_key = api_key or "local"
             register_credential(self.api_key)
@@ -264,21 +296,23 @@ class OpenAIModel:
             self._http = None
         if model is not None:
             self.name = model
-        if backend is not None:
-            self.backend = backend
+        if engine is not None:
+            self.engine = _engine_name(engine)
+            self.endpoint.refresh()
 
     def _root_url(self) -> str:
         root = self.base_url.rstrip("/")
         return root[:-3] if root.endswith("/v1") else root
 
-    async def probe_backend(self, timeout: float = 3.0) -> BackendInfo:
-        """探測本機推論後端（Strata / llama.cpp / vLLM / Ollama）的模型清單與上下文視窗。
+    async def probe_engine(self, timeout: float = 3.0) -> EngineProbe:
+        """探測伺服器：模型清單、引擎（auto 時偵測）、上下文視窗與槽位數。唯讀；結果用 apply_probe 套用。
 
-        三個唯讀端點同時查，遠端伺服器只多等一個來回；判斷順序照舊：vLLM < llama.cpp < Ollama，後者勝出。
+        要問的端點同時查，遠端伺服器只多等一個來回：/v1/models，加上引擎專屬的原生端點
+        （auto 問所有方言的；明確指定引擎時只問它自己的）。偵測規則與優先序見 dialect.py。
         """
         t0 = time.monotonic()
         root = self._root_url()
-        auto = self.backend == "auto"
+        fixed = self.engine != AUTO
 
         async def fetch(c: httpx.AsyncClient, path: str) -> tuple[bool, dict, str]:
             """(回了 200, JSON 物件（失敗是空 dict）, 錯誤訊息)"""
@@ -294,60 +328,64 @@ class OpenAIModel:
                 return True, {}, str(e)
             return True, body if isinstance(body, dict) else {}, ""
 
-        backend = "openai" if auto else self.backend
-        ctx_tokens: int | None = None
-        models: list[str] = []
-        last_err = ""
+        paths = native_paths([self.engine] if fixed else None)
         async with httpx.AsyncClient(headers={"Authorization": f"Bearer {self.api_key}"},
                                      transport=self.transport, timeout=max(0.5, timeout)) as c:
-            results = await asyncio.gather(*(fetch(c, p) for p in ("/v1/models", "/props", "/api/tags")))
-            (_, listing, _), (props_ok, props, _), (tags_ok, tags, _) = results
+            results = await asyncio.gather(*(fetch(c, p) for p in ["/v1/models", *paths]))
+            (_, listing, _), *rest = results
+            native = {p: body for p, (ok, body, _) in zip(paths, rest) if ok}
             any_ok = any(ok for ok, _, _ in results)
             last_err = next((err for _, _, err in results if err), "")
-            for item in listing.get("data") or []:
-                mid = str(item.get("id") or "").strip() if isinstance(item, dict) else ""
-                if mid:
-                    models.append(mid)
-                max_len = item.get("max_model_len") or item.get("context_length") if isinstance(item, dict) else None
-                if isinstance(max_len, (int, float)) and max_len > 0:
-                    if (self.name and mid == self.name) or (not self.name and ctx_tokens is None):
-                        ctx_tokens = int(max_len)
-                    if auto and item.get("max_model_len"):
-                        backend = "vllm"
-            if props_ok and (ctx_tokens is None or self.backend in ("auto", "strata", "llama.cpp")):
-                n = (props.get("default_generation_settings") or {}).get("n_ctx") or props.get("n_ctx")
-                if isinstance(n, (int, float)) and n > 0:
-                    ctx_tokens = int(n)
-                if auto:
-                    backend = "llama.cpp"
-            if tags_ok and (ctx_tokens is None or not models or self.backend == "ollama"):
-                if auto:
-                    backend = "ollama"
-                for item in tags.get("models") or []:
+            raw_items = listing.get("data")
+            items = [i for i in raw_items if isinstance(i, dict)] if isinstance(raw_items, list) else []
+            models = [mid for mid in (str(i.get("id") or "").strip() for i in items) if mid]
+            for body in native.values():   # 原生端點的 models 清單（Ollama /api/tags）也算可用模型
+                for item in body.get("models") if isinstance(body.get("models"), list) else []:
                     mname = str(item.get("name") or "").strip() if isinstance(item, dict) else ""
                     if mname and mname not in models:
                         models.append(mname)
-                target = self.name or (models[0] if models else "")
-                remaining = t0 + max(0.5, timeout) - time.monotonic()
-                if target and ctx_tokens is None and remaining > 0:
-                    try:
-                        r = await c.post(root + "/api/show", json={"name": target}, timeout=max(0.2, remaining))
-                        if r.status_code == 200:
-                            ctx_tokens = _extract_ollama_context(r.json())
-                    except (httpx.HTTPError, ValueError, AttributeError) as e:
-                        last_err = last_err or str(e)
-        return BackendInfo(backend=backend, context_tokens=ctx_tokens, models=tuple(models),
-                           latency_ms=round((time.monotonic() - t0) * 1000.0, 1),
+            if fixed:
+                name, source = self.engine, "setting"
+            else:
+                found = detect(items, native)
+                name, source = (found, "detected") if found else ("generic", "default")
+            dialect = DIALECTS[name]
+            ctx_tokens: int | None = None
+            exact = False
+            for src in dialect.context_sources:   # 依方言指定的順序試，第一個有值的為準
+                if ctx_tokens is not None:
+                    break
+                if src == "models":
+                    ctx_tokens = context_from_listing(items, self.name)
+                    exact = ctx_tokens is not None
+                elif src == "props":
+                    ctx_tokens = context_from_props(native.get("/props", {}))
+                    exact = ctx_tokens is not None
+                elif src == "show":
+                    target = self.name or (models[0] if models else "")
+                    remaining = t0 + max(0.5, timeout) - time.monotonic()
+                    if target and remaining > 0:
+                        try:
+                            r = await c.post(root + "/api/show", json={"name": target}, timeout=max(0.2, remaining))
+                            if r.status_code == 200:
+                                ctx_tokens, exact = context_from_show(r.json())
+                        except (httpx.HTTPError, ValueError, AttributeError) as e:
+                            last_err = last_err or str(e)
+            slots = native.get(dialect.native_path, {}).get(dialect.slots_key) if dialect.slots_key else None
+            slots = int(slots) if isinstance(slots, int) and not isinstance(slots, bool) and slots > 0 else None
+        return EngineProbe(dialect=name, source=source, context_tokens=ctx_tokens, context_exact=exact, slots=slots,
+                           models=tuple(models), latency_ms=round((time.monotonic() - t0) * 1000.0, 1),
                            healthy=any_ok, error="" if any_ok else last_err)
 
     async def probe_context_window(self) -> int | None:
-        """向伺服器查實際的上下文視窗（支援 llama.cpp/Strata /props、vLLM /v1/models、Ollama /api/show）。"""
-        info = await self.probe_backend()
+        """啟動時問伺服器實際的上下文視窗，並套用探測結果（偵測到的引擎、槽位數、並發上限）。"""
+        info = await self.probe_engine()
+        self.apply_probe(info)
         return info.context_tokens
 
     async def list_models(self) -> list[str]:
         """查詢端點目前可用模型名稱清單。"""
-        info = await self.probe_backend()
+        info = await self.probe_engine()
         return list(info.models)
 
     async def resolve_name(self) -> str:

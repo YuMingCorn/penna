@@ -37,6 +37,7 @@ from ..context.config import (PROFILE_NAMES, PROFILE_REGISTRY, Config, apply_con
 from ..context.state import STATE, reset_state
 from ..runtime.loop import AgentContext, PermissionResult, query, session_end, session_start
 from ..model.client import OpenAIModel
+from ..model.dialect import window_warning
 from ..permission.engine import MODES, MODE_ALIASES, PermissionEngine, normalize_mode
 from ..cli.render import STOP_LABELS, JsonOutput, Renderer, fmt_args, safe, status_line, task_status_bits
 from ..context.session import Session
@@ -111,13 +112,22 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
         perms.mode = "default"
     perms.local_settings = local_settings_path(cfg.workdir)
     from ..model.classifier import PermissionClassifier
+    from ..model.dialect import parse_engine
     from ..model.pool import ModelPool
     from ..model.sampling import Sampling
 
+    try:   # 環境變數的舊值（llama.cpp、strata）在這裡轉成方言名稱；不認得的值提醒一次，當 auto
+        cfg.engine = parse_engine(cfg.engine)
+    except ValueError as e:
+        console.print(Text(f"AGENT_ENGINE：{e}；改用 auto", style="red"))
+        cfg.engine = "auto"
+    # 視窗是不是使用者明確設的：環境變數（from_env 已記）、設定檔的 model 區塊或 config 區塊（含管理員固定的值）
+    cfg.context_explicit = cfg.context_explicit or settings.model.context_tokens > 0 or "context_tokens" in settings.config
+
     model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key, model=cfg.model,
                         temperature=cfg.temperature, max_concurrency=cfg.max_concurrent_model_calls,
-                        repetition_config=repetition_config(cfg), sampling=Sampling.from_config(cfg),
-                        inline_tool_calls=cfg.inline_tool_calls)
+                        engine=cfg.engine, repetition_config=repetition_config(cfg),
+                        sampling=Sampling.from_config(cfg), inline_tool_calls=cfg.inline_tool_calls)
     pool = ModelPool.from_settings(settings, cfg, model, repetition_config=repetition_config(cfg),
                                    inline_tool_calls=cfg.inline_tool_calls)
     for err in pool.errors:
@@ -126,10 +136,10 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     if cfg.classifier_model and cfg.classifier_model != cfg.model:
         classifier_model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key,
                                        model=cfg.classifier_model,
-                                       temperature=0.0, max_concurrency=1,
-                                       repetition_config=repetition_config(cfg),
+                                       temperature=0.0, max_concurrency=model.concurrency_setting,
+                                       engine=model.engine, repetition_config=repetition_config(cfg),
                                        inline_tool_calls=cfg.inline_tool_calls)
-        classifier_model.semaphore = lead_model.semaphore
+        pool.attach(classifier_model)   # 同一個端點的模型共用並發上限（和 lead 搶同一份槽位）
     else:
         classifier_model = pool.for_role("classifier")
     perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout)
@@ -455,6 +465,13 @@ def ensure_workspace_trust(workdir: Path, console: Console, *, store=None,
     return False
 
 
+async def settle_other_nodes(ctx: AgentContext) -> None:
+    """lead 以外的伺服器也探測一次，偵測到的引擎與槽位數才會用在它們的並發上限（沒有模型池的假模型略過）。"""
+    pool = getattr(ctx, "model_pool", None)
+    if pool is not None and len(pool.models) > 1:
+        await pool.settle(lead=ctx.model)
+
+
 async def amain(argv=None) -> int:
     args = parse_args(argv)
     setup_windows_console()
@@ -508,15 +525,23 @@ async def amain(argv=None) -> int:
         router.attach_screen(screen)   # 先接上再開畫面：啟動中送出的那一行也進得了佇列
     screen_task = asyncio.create_task(screen.run()) if screen is not None else None
     try:
-        name, served = await asyncio.gather(ctx.model.resolve_name(), ctx.model.probe_context_window())
+        name, served, _ = await asyncio.gather(ctx.model.resolve_name(), ctx.model.probe_context_window(),
+                                               settle_other_nodes(ctx))
         STATE.model = name or STATE.model
+        probe = getattr(ctx.model, "last_probe", None)   # 假模型沒有探測結果：照舊當成伺服器實際的視窗
         if served and served != cfg.context_tokens:
-            console.print(Text(f"注意：AGENT_CONTEXT_TOKENS={cfg.context_tokens}，但伺服器回報的上下文視窗是 {served}。"
-                               "請把 .env 改成和 Strata --context 一致。", style="yellow"))
+            if getattr(probe, "context_exact", True):   # 只知道訓練上限的數字不是伺服器的設定，不拿來叫使用者對齊
+                console.print(Text(f"注意：AGENT_CONTEXT_TOKENS={cfg.context_tokens}，但伺服器回報的上下文視窗是 {served}。"
+                                   "請把 AGENT_CONTEXT_TOKENS 改成和伺服器的上下文設定一致。", style="yellow"))
             if served < cfg.context_tokens:   # 以較小的值計算壓縮門檻，避免先撞到伺服器上限
                 cfg.context_tokens = served
                 ctx.compaction = compaction_for(cfg)
                 STATE.context_tokens = served
+        dialect = getattr(ctx.model, "dialect", None)
+        if dialect is not None:
+            note = window_warning(dialect, probe, explicit=cfg.context_explicit, window=cfg.context_tokens)
+            if note:
+                console.print(Text(note, style="yellow"))
 
         source = "resume" if (args.resume or args.cont) else "startup"
         if args.web:

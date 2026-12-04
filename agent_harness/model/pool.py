@@ -1,8 +1,12 @@
 """多節點模型池（ModelPool）與角色分流（RoleRouting）。
 
-支援在同一份設定中掛載多個本機或區域網路推論節點（Strata / llama.cpp / Ollama / vLLM），
-每個節點各自持有獨立的 OpenAIModel 與並發 semaphore，讓 classifier、compact、subagent
-與 teammate 可以下放到低算力節點，不搶佔主 GPU 槽位。
+支援在同一份設定中掛載多個本機或區域網路推論節點（vLLM / SGLang / Ollama / llama.cpp 或其他 OpenAI 相容引擎），
+每個節點各自持有獨立的 OpenAIModel，讓 classifier、compact、subagent 與 teammate 可以下放到低算力節點，
+不搶佔主 GPU 槽位。並發上限是伺服器的，不是節點的：指向同一個 base_url 的節點共用一個 semaphore（endpoint.py），
+所以 classifier 與 compact 用的端點和 lead 相同時，也和 lead 搶同一份槽位。
+
+每個節點用 engine 選引擎方言（auto 或 dialect.py 的名稱）。設定檔舊的 backend 鍵與舊值（llama.cpp、strata、openai）
+只在 from_settings 這個解析邊界被接受（parse_engine），之後一律是正式的方言名稱。
 """
 
 from __future__ import annotations
@@ -13,7 +17,9 @@ from typing import AsyncIterator
 
 from ..runtime import events as ev
 from ..context.config import normalize_base_url
-from ..model.client import BackendInfo, OpenAIModel
+from ..model.client import OpenAIModel
+from ..model.dialect import AUTO, EngineProbe, parse_engine
+from ..model.endpoint import wire
 from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
 
@@ -47,20 +53,23 @@ class ModelNodeConfig:
     base_url: str
     model: str = ""
     api_key: str = "local"
-    backend: str = "auto"
+    engine: str = AUTO
     tier: str = "primary"
     context_tokens: int = 0
-    max_concurrency: int = 2
+    max_concurrency: int | None = None   # 使用者明確設的上限；None＝沒設（由探測值或方言預設值決定）
     temperature: float = 0.0
     sampling: Sampling = Sampling()
 
     def to_dict(self) -> dict:
+        """存進設定檔的樣子：沒設的值不寫，否則存下來的預設值會變成永遠明確的設定。"""
         d: dict = {
             "base_url": self.base_url,
-            "backend": self.backend,
             "tier": self.tier,
-            "max_concurrency": self.max_concurrency,
         }
+        if self.engine != AUTO:
+            d["engine"] = self.engine
+        if self.max_concurrency:
+            d["max_concurrency"] = self.max_concurrency
         if self.model:
             d["model"] = self.model
         if self.api_key and self.api_key != "local":
@@ -130,11 +139,24 @@ class ModelPool:
         self.routing: RoleRouting = routing or RoleRouting()
         self.fallback_order: list[str] = list(fallback_order or [])
         self.models: dict[str, OpenAIModel] = {}
+        self.attached: list[OpenAIModel] = []   # 不在節點表裡、但要和同一個伺服器共用並發上限的模型（例如分類器專用的模型）
         provided = instances or {}
         for name, cfg in self.configs.items():
             self.models[name] = provided.get(name) or self._build_model(cfg)
         if self.configs and self.routing.lead not in self.configs:
             self.routing.lead = next(iter(self.configs))
+        self.wire()
+
+    def wire(self) -> None:
+        """base_url 相同的模型共用一個 semaphore 與偵測結果（冪等）；新增節點、換位址之後再呼叫一次。
+        測試用的假模型沒有 endpoint，略過。"""
+        wire(m for m in [*self.models.values(), *self.attached] if isinstance(m, OpenAIModel))
+
+    def attach(self, model: OpenAIModel) -> OpenAIModel:
+        """讓節點表以外的模型（例如專用的分類器模型）也依 base_url 加入共用。"""
+        self.attached.append(model)
+        self.wire()
+        return model
 
     def _node_sampling(self, cfg: ModelNodeConfig) -> Sampling:
         return replace(cfg.sampling.over(self.base_sampling), temperature=cfg.temperature)
@@ -147,7 +169,7 @@ class ModelPool:
             model=cfg.model,
             temperature=cfg.temperature,
             max_concurrency=cfg.max_concurrency,
-            backend=cfg.backend,
+            engine=cfg.engine,
             repetition_config=replace(rc) if rc is not None else None,
             sampling=self._node_sampling(cfg),
             inline_tool_calls=self.inline_tool_calls,
@@ -176,7 +198,8 @@ class ModelPool:
             base_url=getattr(model, "base_url", "http://127.0.0.1:8080/v1"),
             model=getattr(model, "name", ""),
             api_key=getattr(model, "api_key", "local"),
-            backend=getattr(model, "backend", "auto"),
+            engine=getattr(model, "engine", AUTO),
+            max_concurrency=getattr(model, "concurrency_setting", None),
             context_tokens=context_tokens,
         )
         return cls({name: cfg}, RoleRouting(lead=name), instances={name: model},
@@ -195,6 +218,24 @@ class ModelPool:
             except ValueError as e:
                 errors.append(f"{where}：{e}")
                 return Sampling()
+
+        def parse_engine_setting(where: str, ncfg: dict) -> str:
+            """節點的 engine；舊的 backend 鍵與舊值在這裡被接受（engine 勝過 backend）。不認得的值記進 errors，當 auto。"""
+            try:
+                return parse_engine(ncfg.get("engine") or ncfg.get("backend"))
+            except ValueError as e:
+                errors.append(f"{where}：{e}")
+                return AUTO
+
+        def parse_limit(where: str, raw) -> int | None:
+            """節點明確設的並發上限；沒設或不合法都是 None（不合法的記進 errors）。"""
+            if raw in (None, ""):
+                return None
+            try:
+                return max(1, int(raw))
+            except (TypeError, ValueError):
+                errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
+                return None
 
         role_sampling: dict[str, Sampling] = {}
         for role, raw in settings.role_sampling.items():
@@ -215,10 +256,12 @@ class ModelPool:
                 base_url=normalize_base_url(raw_url),
                 model=str(ncfg.get("model") or ncfg.get("name") or "").strip(),
                 api_key=str(ncfg.get("api_key") or ncfg.get("apiKey") or "local").strip(),
-                backend=str(ncfg.get("backend") or "auto").strip(),
+                engine=parse_engine_setting(f"models.nodes.{nname}", ncfg),
                 tier=str(ncfg.get("tier") or "primary").strip(),
                 context_tokens=int(ncfg.get("context_tokens") or 0),
-                max_concurrency=max(1, int(ncfg.get("max_concurrency") or cfg.max_concurrent_model_calls)),
+                # 節點設定 > 明確設了的 AGENT_MAX_CONCURRENT_MODEL_CALLS（沒設是 None）；都沒有就由探測值與方言預設值決定
+                max_concurrency=parse_limit(f"models.nodes.{nname}", ncfg.get("max_concurrency"))
+                or cfg.max_concurrent_model_calls,
                 temperature=float(cfg.temperature if node_temp is None else node_temp),
                 sampling=parse_sampling(f"models.nodes.{nname}", ncfg),
             )
@@ -232,9 +275,15 @@ class ModelPool:
         if "default" not in pool_nodes:
             pool_nodes["default"] = ModelNodeConfig(
                 name="default", base_url=cfg.base_url, model=cfg.model, api_key=cfg.api_key,
-                max_concurrency=cfg.max_concurrent_model_calls, temperature=cfg.temperature,
-                context_tokens=cfg.context_tokens,
+                engine=getattr(cfg, "engine", AUTO), max_concurrency=cfg.max_concurrent_model_calls,
+                temperature=cfg.temperature, context_tokens=cfg.context_tokens,
             )
+        elif isinstance(default_model, OpenAIModel):   # 設定檔寫了 default 節點：它的引擎與上限設定也套在預設模型上
+            node = pool_nodes["default"]
+            if node.engine != AUTO:
+                default_model.engine = node.engine
+            if node.max_concurrency:
+                default_model.concurrency_setting = node.max_concurrency
         pool = cls(
             pool_nodes,
             routing=routing,
@@ -293,16 +342,17 @@ class ModelPool:
             base_url=normalize_base_url(cfg.base_url),
             model=cfg.model.strip(),
             api_key=cfg.api_key or "local",
-            backend=cfg.backend or "auto",
+            engine=cfg.engine or AUTO,
             tier=cfg.tier or "primary",
             context_tokens=cfg.context_tokens,
-            max_concurrency=max(1, cfg.max_concurrency),
+            max_concurrency=max(1, cfg.max_concurrency) if cfg.max_concurrency else None,
             temperature=cfg.temperature,
             sampling=cfg.sampling,
         )
         self.configs[norm.name] = norm
         m = self._build_model(norm)
         self.models[norm.name] = m
+        self.wire()
         return m
 
     def switch_role(self, role: str, target: str) -> tuple[str, OpenAIModel]:
@@ -334,10 +384,27 @@ class ModelPool:
         self.configs[node_name] = replace(self.configs[node_name], model=m.name)
         return node_name, self.for_role(role)
 
-    async def probe_all(self, timeout: float = 3.0) -> dict[str, BackendInfo]:
-        """並行探測所有節點的後端類型、可用模型與上下文視窗。"""
-        names = list(self.models)
-        infos = await asyncio.gather(*(self.models[n].probe_backend(timeout=timeout) for n in names))
+    async def probe_all(self, timeout: float = 3.0) -> dict[str, EngineProbe]:
+        """並行探測所有節點的引擎、可用模型與上下文視窗，並套用結果（偵測到的方言與槽位數）。"""
+        return await self._probe(list(self.models), timeout)
+
+    async def settle(self, lead: OpenAIModel | None = None, timeout: float = 3.0) -> dict[str, EngineProbe]:
+        """啟動時探測 lead 以外的伺服器：每個伺服器只問一個節點（同一個伺服器的結果是共有的），
+        lead 所在的伺服器由呼叫端自己探測，略過。"""
+        seen = {id(lead.semaphore)} if hasattr(lead, "semaphore") else set()
+        names: list[str] = []
+        for name, m in self.models.items():
+            if isinstance(m, OpenAIModel) and id(m.semaphore) not in seen:
+                seen.add(id(m.semaphore))
+                names.append(name)
+        return await self._probe(names, timeout) if names else {}
+
+    async def _probe(self, names: list[str], timeout: float) -> dict[str, EngineProbe]:
+        infos = await asyncio.gather(*(self.models[n].probe_engine(timeout=timeout) for n in names))
+        for n, info in zip(names, infos):
+            apply = getattr(self.models[n], "apply_probe", None)   # 測試用的假模型沒有
+            if apply is not None:
+                apply(info)
         return dict(zip(names, infos))
 
     async def stream_with_fallback(

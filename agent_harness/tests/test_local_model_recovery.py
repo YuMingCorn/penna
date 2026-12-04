@@ -1,4 +1,4 @@
-"""Unit tests for PR-03: multi-backend probing (Strata/llama.cpp/vLLM/Ollama) and tool-call recovery."""
+"""Unit tests for PR-03: multi-engine probing (llama.cpp/vLLM/Ollama) and tool-call recovery."""
 
 from __future__ import annotations
 
@@ -80,16 +80,16 @@ def test_extract_inline_tool_calls():
 
 
 @pytest.mark.asyncio
-async def test_probe_backend_llamacpp_strata():
+async def test_probe_engine_llamacpp():
     srv, url = _start_server({
         ("GET", "/v1/models"): (200, {"data": [{"id": "qwen3-coder"}]}),
         ("GET", "/props"): (200, {"default_generation_settings": {"n_ctx": 131072}}),
     })
     try:
         m = OpenAIModel(base_url=url, api_key="local")
-        info = await m.probe_backend()
+        info = await m.probe_engine()
         assert info.healthy
-        assert info.backend == "llama.cpp"
+        assert info.dialect == "llamacpp"
         assert info.context_tokens == 131072
         assert info.models == ("qwen3-coder",)
         assert await m.probe_context_window() == 131072
@@ -98,15 +98,15 @@ async def test_probe_backend_llamacpp_strata():
 
 
 @pytest.mark.asyncio
-async def test_probe_backend_vllm():
+async def test_probe_engine_vllm():
     srv, url = _start_server({
         ("GET", "/v1/models"): (200, {"data": [{"id": "Qwen/Qwen2.5-Coder-32B", "max_model_len": 65536}]}),
     })
     try:
         m = OpenAIModel(base_url=url, api_key="local")
-        info = await m.probe_backend()
+        info = await m.probe_engine()
         assert info.healthy
-        assert info.backend == "vllm"
+        assert info.dialect == "vllm"
         assert info.context_tokens == 65536
         assert info.models == ("Qwen/Qwen2.5-Coder-32B",)
     finally:
@@ -114,16 +114,16 @@ async def test_probe_backend_vllm():
 
 
 @pytest.mark.asyncio
-async def test_probe_backend_ollama():
+async def test_probe_engine_ollama():
     srv, url = _start_server({
         ("GET", "/api/tags"): (200, {"models": [{"name": "qwen2.5-coder:7b"}]}),
         ("POST", "/api/show"): (200, {"model_info": {"qwen2.context_length": 32768}}),
     })
     try:
         m = OpenAIModel(base_url=url, api_key="local", model="qwen2.5-coder:7b")
-        info = await m.probe_backend()
+        info = await m.probe_engine()
         assert info.healthy
-        assert info.backend == "ollama"
+        assert info.dialect == "ollama"
         assert info.context_tokens == 32768
         assert "qwen2.5-coder:7b" in info.models
     finally:

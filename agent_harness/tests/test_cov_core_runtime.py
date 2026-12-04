@@ -19,7 +19,6 @@ from agent_harness.context.compact import CompactionConfig, is_context_overflow,
 from agent_harness.tools.mcp import MCPClient, MCPError, MCPManager, _result_to_output
 from agent_harness.model.client import (
     OpenAIModel,
-    _extract_ollama_context,
     extract_inline_tool_calls,
     repair_tool_json,
 )
@@ -33,7 +32,7 @@ from agent_harness.tools.files import _edit, _glob, _grep, _py_grep, _read, _rel
 def test_model_pool_config_serialization_and_edge_cases():
     cfg = ModelNodeConfig(
         name="n1", base_url="http://10.0.0.1:8080/v1", model="m1", api_key="secret",
-        backend="vllm", tier="primary", context_tokens=65536, max_concurrency=3, temperature=0.2,
+        engine="vllm", tier="primary", context_tokens=65536, max_concurrency=3, temperature=0.2,
     )
     d = cfg.to_dict()
     assert d["api_key"] == "secret"
@@ -207,16 +206,18 @@ def test_model_helpers_edge_cases():
     calls = extract_inline_tool_calls(text)
     assert calls == [("Read", {}), ("Glob", {})]
 
-    # _extract_ollama_context
-    assert _extract_ollama_context({"parameters": "num_ctx 16384\ntemperature 0"}) == 16384
-    assert _extract_ollama_context({"model_info": {"llama.context_length": 8192}}) == 8192
-    assert _extract_ollama_context({}) is None
+    # context_from_show：num_ctx 是實際設定，model_info 只是訓練上限
+    from agent_harness.model.dialect import context_from_show
 
-    # reconfigure with backend
-    m = OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="k1", model="m1", backend="auto")
-    m.reconfigure(base_url="http://127.0.0.1:9090/v1", api_key="k2", model="m2", backend="vllm")
+    assert context_from_show({"parameters": "num_ctx 16384\ntemperature 0"}) == (16384, True)
+    assert context_from_show({"model_info": {"llama.context_length": 8192}}) == (8192, False)
+    assert context_from_show({}) == (None, False)
+
+    # reconfigure with engine
+    m = OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="k1", model="m1", engine="auto")
+    m.reconfigure(base_url="http://127.0.0.1:9090/v1", api_key="k2", model="m2", engine="vllm")
     assert m.base_url == "http://127.0.0.1:9090/v1"
-    assert m.api_key == "k2" and m.name == "m2" and m.backend == "vllm"
+    assert m.api_key == "k2" and m.name == "m2" and m.engine == "vllm"
 
 
 @pytest.mark.asyncio
@@ -225,7 +226,7 @@ async def test_model_probe_unreachable_fast_fail(monkeypatch):
 
     refuse_port(monkeypatch, 1)
     m = OpenAIModel(base_url="http://127.0.0.1:1/v1", api_key="local", model="x")
-    info = await m.probe_backend(timeout=1.5)
+    info = await m.probe_engine(timeout=1.5)
     assert not info.healthy
     assert info.context_tokens is None
     assert await m.list_models() == []

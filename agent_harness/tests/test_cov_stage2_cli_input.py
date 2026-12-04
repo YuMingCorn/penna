@@ -72,8 +72,8 @@ async def test_model_client_final_branches(monkeypatch):
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        m = OpenAIModel(base_url=f"http://127.0.0.1:{port}/v1", api_key="local", model="target-m", backend="ollama")
-        info = await m.probe_backend(timeout=3.0)
+        m = OpenAIModel(base_url=f"http://127.0.0.1:{port}/v1", api_key="local", model="target-m", engine="ollama")
+        info = await m.probe_engine(timeout=3.0)
         assert info.healthy and info.context_tokens == 65536
         assert "target-m" in info.models and "extra-m" in info.models
     finally:

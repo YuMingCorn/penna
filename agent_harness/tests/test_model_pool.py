@@ -12,7 +12,7 @@ from agent_harness import AgentContext
 from agent_harness.runtime import events as ev
 from agent_harness.cli.commands import App, dispatch
 from agent_harness.context.config import Config
-from agent_harness.model.client import BackendInfo
+from agent_harness.model.dialect import EngineProbe
 from agent_harness.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from agent_harness.permission.engine import PermissionEngine
 from agent_harness.cli.render import Renderer
@@ -25,17 +25,16 @@ class _StubModel:
         self.name = name
         self.base_url = base_url
         self.api_key = "local"
-        self.backend = "auto"
+        self.engine = "auto"
         self.fail_connect = fail_connect
         self.text = text
-        self.semaphore = object()
 
     async def resolve_name(self) -> str:
         return self.name
 
-    async def probe_backend(self, timeout: float = 3.0) -> BackendInfo:
-        return BackendInfo(
-            backend="ollama" if "11434" in self.base_url else "llama.cpp",
+    async def probe_engine(self, timeout: float = 3.0) -> EngineProbe:
+        return EngineProbe(
+            dialect="ollama" if "11434" in self.base_url else "llamacpp",
             context_tokens=32768 if "11434" in self.base_url else 131072,
             models=(self.name,),
             latency_ms=4.2,
@@ -51,8 +50,8 @@ class _StubModel:
 
 def test_model_pool_role_routing_and_independent_semaphores():
     nodes = {
-        "main": ModelNodeConfig("main", "http://127.0.0.1:8080/v1", model="qwen-32b", backend="strata", tier="primary", max_concurrency=2),
-        "edge": ModelNodeConfig("edge", "http://192.168.1.50:11434/v1", model="qwen-7b", backend="ollama", tier="low", max_concurrency=4),
+        "main": ModelNodeConfig("main", "http://127.0.0.1:8080/v1", model="qwen-32b", engine="llamacpp", tier="primary", max_concurrency=2),
+        "edge": ModelNodeConfig("edge", "http://192.168.1.50:11434/v1", model="qwen-7b", engine="ollama", tier="low", max_concurrency=4),
     }
     pool = ModelPool(nodes, RoleRouting(lead="main", subagent="edge", classifier="edge", compact="edge"))
     assert pool.for_role("lead") is pool.for_node("main")
@@ -67,7 +66,7 @@ def test_model_pool_role_routing_and_independent_semaphores():
 def test_model_pool_hot_switch_node_and_node_colon_model():
     nodes = {
         "main": ModelNodeConfig("main", "http://127.0.0.1:8080/v1", model="qwen-32b"),
-        "vllm": ModelNodeConfig("vllm", "http://10.0.0.2:8000/v1", model="llama-70b", backend="vllm"),
+        "vllm": ModelNodeConfig("vllm", "http://10.0.0.2:8000/v1", model="llama-70b", engine="vllm"),
     }
     pool = ModelPool(nodes, RoleRouting(lead="main"))
 
@@ -99,7 +98,7 @@ async def test_model_pool_failover_and_probe_all():
 
     infos = await pool.probe_all()
     assert not infos["main"].healthy
-    assert infos["fast"].healthy and infos["fast"].backend == "ollama"
+    assert infos["fast"].healthy and infos["fast"].dialect == "ollama"
 
 
 def test_settings_layered_nodes_and_persistence(tmp_path: Path):
@@ -110,13 +109,13 @@ def test_settings_layered_nodes_and_persistence(tmp_path: Path):
 
     (home / ".agent" / "settings.json").write_text(json.dumps({
         "models": {
-            "nodes": {"home-gpu": {"base_url": "http://10.0.0.1:8080/v1", "backend": "strata"}},
+            "nodes": {"home-gpu": {"base_url": "http://10.0.0.1:8080/v1", "engine": "llamacpp"}},
             "routing": {"lead": "home-gpu"},
         }
     }), encoding="utf-8")
 
     local_path = work / ".agent" / "settings.local.json"
-    assert save_local_node(local_path, "edge", {"base_url": "http://127.0.0.1:11434/v1", "backend": "ollama", "tier": "low"})
+    assert save_local_node(local_path, "edge", {"base_url": "http://127.0.0.1:11434/v1", "engine": "ollama", "tier": "low"})
     assert save_local_routing(local_path, "classifier", "edge")
 
     s = load_settings(work, home=home)

@@ -179,7 +179,7 @@ class Config:
     workdir: Path
     context_tokens: int
     max_turns: int
-    max_concurrent_model_calls: int
+    max_concurrent_model_calls: int | None   # None＝沒明確設定：由引擎回報的槽位數或方言預設值決定（model/endpoint.py）
     show_thinking: bool
     compact_clear_tokens: int = 64_000
     compact_summary_tokens: int = 100_000
@@ -216,6 +216,8 @@ class Config:
     max_tokens: int | None = None
     seed: int | None = None
     extra_body: dict | None = None
+    engine: str = "auto"            # AGENT_ENGINE：引擎方言（auto 或 model/dialect.py 的名稱）；app 會用 parse_engine 檢查
+    context_explicit: bool = False  # context_tokens 是使用者明確設的（環境變數的值不是預設值、設定檔）：Ollama 的視窗警告用
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -230,7 +232,7 @@ class Config:
             workdir=Path(env_str("AGENT_WORKDIR", os.getcwd())).expanduser().resolve(),
             context_tokens=env_int("AGENT_CONTEXT_TOKENS", DEFAULT_CONTEXT_TOKENS),
             max_turns=env_int("AGENT_MAX_TURNS", 100),
-            max_concurrent_model_calls=env_int("AGENT_MAX_CONCURRENT_MODEL_CALLS", 2),
+            max_concurrent_model_calls=env_int("AGENT_MAX_CONCURRENT_MODEL_CALLS", 0) or None,
             show_thinking=env_bool("AGENT_SHOW_THINKING", True),
             compact_clear_tokens=env_int("AGENT_COMPACT_CLEAR_TOKENS", 64_000),
             compact_summary_tokens=env_int("AGENT_COMPACT_SUMMARY_TOKENS", 100_000),
@@ -259,6 +261,9 @@ class Config:
             else "coding",
         )
         values.update(_sampling_from_env())
+        # .env.example 把 AGENT_CONTEXT_TOKENS 設成預設值：等於預設值的不算使用者明確設的視窗，否則 giga --init 之後永遠不警告
+        values.update(engine=env_str("AGENT_ENGINE", "auto"),
+                      context_explicit=env_int("AGENT_CONTEXT_TOKENS", DEFAULT_CONTEXT_TOKENS) != DEFAULT_CONTEXT_TOKENS)
         values.update(_profile_from_env())   # 登記表的欄位由登記表讀，蓋過上面同名的手寫讀法：加一列不會撞出重複參數
         cfg = cls(**values)
         apply_model_profile(cfg, env_str("AGENT_MODEL_PROFILE", "auto"), env_explicit_profile_fields())

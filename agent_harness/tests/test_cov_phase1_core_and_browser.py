@@ -294,7 +294,7 @@ def test_core_final_three_to_95_90(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_model_probe_malformed_json_and_explicit_backends():
+async def test_model_probe_malformed_json_and_explicit_engines():
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -319,8 +319,8 @@ async def test_model_probe_malformed_json_and_explicit_backends():
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        m = OpenAIModel(base_url=f"http://127.0.0.1:{port}/v1", api_key="local", model="m1", backend="ollama")
-        info = await m.probe_backend(timeout=2.0)
+        m = OpenAIModel(base_url=f"http://127.0.0.1:{port}/v1", api_key="local", model="m1", engine="ollama")
+        info = await m.probe_engine(timeout=2.0)
         assert info.healthy and info.context_tokens is None
     finally:
         srv.shutdown()

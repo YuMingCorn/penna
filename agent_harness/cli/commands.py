@@ -591,6 +591,12 @@ def cmd_tools(app: App, args: str) -> Result:
     return Result()
 
 
+def _engine_cell(model: Any, setting: str) -> str:
+    """/model 表格的引擎欄：設定值；auto 的節點加上目前生效的方言（還沒探測出來是 generic）。"""
+    dialect = getattr(model, "dialect", None)
+    return setting if setting != "auto" or dialect is None else f"auto→{dialect.name}"
+
+
 @command("/model", "[名稱]", "顯示或切換模型", "config")
 async def cmd_model(app: App, args: str) -> Result:
     """檢視或切換模型與多節點分流：/model [node|model|node:model | probe | add ... | route <role> <node>]。"""
@@ -610,14 +616,14 @@ async def cmd_model(app: App, args: str) -> Result:
                 roles = [r for r in VALID_ROLES if pool.role_node_name(r) == nname]
                 rows.append([
                     nname,
-                    ncfg.backend,
+                    _engine_cell(m, ncfg.engine),
                     ncfg.tier,
                     m.name or "(自動)",
                     m.base_url,
                     ", ".join(roles) or "—",
                 ])
             c.print(section(c, "模型節點與角色分流",
-                            data_table(["節點", "後端", "層級", "模型", "位址", "角色"], rows, align="left")))
+                            data_table(["節點", "引擎", "層級", "模型", "位址", "角色"], rows, align="left")))
             c.print(Text("用法：/model <節點或模型> | /model probe | /model add <名稱> <位址> [模型] [層級] | /model route <角色> <節點>",
                          style="dim"))
             return Result()
@@ -636,16 +642,16 @@ async def cmd_model(app: App, args: str) -> Result:
                 status = f"OK ({info.latency_ms:.0f}ms)" if info.healthy else f"ERR: {info.error[:40]}"
                 ctx_s = f"{info.context_tokens:,}" if info.context_tokens else "—"
                 models_s = ", ".join(info.models[:3]) + ("…" if len(info.models) > 3 else "")
-                rows.append([nname, info.backend, ncfg.tier, ctx_s, models_s or "(無)", status])
-            c.print(section(c, "節點健康與後端探測",
-                            data_table(["節點", "後端", "層級", "視窗", "可用模型", "狀態"], rows, align="left")))
+                rows.append([nname, info.dialect, ncfg.tier, ctx_s, models_s or "(無)", status])
+            c.print(section(c, "節點健康與引擎探測",
+                            data_table(["節點", "引擎", "層級", "視窗", "可用模型", "狀態"], rows, align="left")))
             return Result()
-        probe = getattr(app.ctx.model, "probe_backend", None)
+        probe = getattr(app.ctx.model, "probe_engine", None)
         if probe is None:
-            c.print("目前模型不支援後端探測")
+            c.print("目前模型不支援引擎探測")
             return Result()
         info = await probe()
-        c.print(f"後端：{info.backend} | 視窗：{info.context_tokens or '未知'} | 模型：{', '.join(info.models) or '(無)'}")
+        c.print(f"引擎：{info.dialect} | 視窗：{info.context_tokens or '未知'} | 模型：{', '.join(info.models) or '(無)'}")
         return Result()
 
     if _refuse_pinned(app, "base_url", "model", "api_key"):
@@ -1137,6 +1143,9 @@ def apply_config(app: App, key: str, value: Any) -> str:
     if key in ("model", "base_url", "api_key"):
         if hasattr(model, "reconfigure"):
             model.reconfigure(**{key: value})
+            wire = getattr(ctx.model_pool, "wire", None)   # 換了位址：重新依位址分組，共用並發上限
+            if key == "base_url" and wire is not None:
+                wire()
         elif key == "model":
             model.name = value
     elif key == "temperature" and hasattr(model, "temperature"):

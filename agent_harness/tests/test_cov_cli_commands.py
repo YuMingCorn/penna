@@ -472,7 +472,7 @@ async def test_model_without_pool_show_probe_and_switch(tmp_path):
     assert "目前模型：fake" in out(app)
     reset_out(app)
     await dispatch("/model probe", app)
-    assert "不支援後端探測" in out(app)
+    assert "不支援引擎探測" in out(app)
     await dispatch("/model qwen-new", app)
     assert app.ctx.model.name == "qwen-new"
     assert "已切換模型：qwen-new" in out(app)
@@ -572,7 +572,7 @@ async def _start_stub(routes):
 
 
 @pytest.mark.asyncio
-async def test_model_probe_with_pool_and_direct_backend(tmp_path, monkeypatch):
+async def test_model_probe_with_pool_and_direct_engine(tmp_path, monkeypatch):
     from .net_helpers import refuse_port
 
     refuse_port(monkeypatch, 9)
@@ -584,14 +584,14 @@ async def test_model_probe_with_pool_and_direct_backend(tmp_path, monkeypatch):
         # 無 pool：直接探測主模型
         app = make_app(tmp_path, model)
         await dispatch("/model probe", app)
-        assert "後端：vllm" in out(app) and "視窗：4096" in out(app)
+        assert "引擎：vllm" in out(app) and "視窗：4096" in out(app)
 
         app.ctx.model_pool = ModelPool.single(model)
         await dispatch("/model add dead http://127.0.0.1:9/v1", app)
         reset_out(app)
         await dispatch("/model probe", app)
         o = squash(out(app))
-        assert "節點健康與後端探測" in o
+        assert "節點健康與引擎探測" in o
         assert "OK(" in o and "ERR:" in o and "m1,m2,m3…" in o
     finally:
         server.close()
