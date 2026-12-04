@@ -33,7 +33,7 @@ from ..task.worktree import WorktreeManager
 from ..tools.browser import BrowserSession, PlaywrightBackend
 from ..context.config import (PROFILE_NAMES, PROFILE_REGISTRY, Config, apply_config_overrides, apply_model_profile,
                               compaction_for, env_explicit_profile_fields, init_user_env, load_env,
-                              normalize_base_url)
+                              normalize_base_url, profile_guards)
 from ..context.state import STATE, reset_state
 from ..runtime.loop import AgentContext, PermissionResult, query, session_end, session_start
 from ..model.client import OpenAIModel
@@ -141,6 +141,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     ctx = AgentContext(workdir=cfg.workdir, model=lead_model, permissions=perms, max_turns=cfg.max_turns,
                        tools=default_tools(edit_reindent=cfg.edit_reindent),
                        compaction=compaction, language=cfg.language, profile=cfg.profile,
+                       guards=profile_guards(cfg),
                        checkpoints=CheckpointManager(cfg.workdir), model_pool=pool,
                        mcp=MCPManager(settings.mcp_servers, workdir=cfg.workdir))
     ctx.use_project(ProjectContext.load(cfg.workdir, max_instruction_chars=cfg.instruction_max_chars,

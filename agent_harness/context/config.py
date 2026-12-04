@@ -304,6 +304,12 @@ def _profile_from_env() -> dict[str, Any]:
     return out
 
 
+def profile_guards(cfg: "Config") -> dict[str, Any]:
+    """這次實際生效的模型類型與登記表每個欄位的值（trace 的 request.guards，拿來分組比較）。
+    欄位從 PROFILE_REGISTRY 算，不手寫清單；要在所有覆寫（環境變數、設定檔、命令列、管理員）套完之後呼叫。"""
+    return {"model_profile": cfg.model_profile, **{field: getattr(cfg, field) for field in PROFILE_REGISTRY}}
+
+
 def env_explicit_profile_fields() -> set[str]:
     return {f for f, row in PROFILE_REGISTRY.items() if env_str(row.env)}
 

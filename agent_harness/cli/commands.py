@@ -20,8 +20,8 @@ from rich.console import Console, Group
 from rich.text import Text
 
 from ..context.compact import estimate_text
-from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, SAMPLING_ENV_KEYS, Config, compaction_for, config_value,
-                              mask_url_password)
+from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS, Config, compaction_for,
+                              config_value, mask_url_password, profile_guards)
 from ..context.project import skill_command_message, skill_unmet
 from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
 from ..context.state import STATE, ReactiveStore, UIState
@@ -1132,6 +1132,8 @@ def apply_config(app: App, key: str, value: Any) -> str:
     """把已轉型的值套進 app.cfg 與對應的即時物件；只在下次啟動生效時回傳提示文字。"""
     cfg, ctx, model = app.cfg, app.ctx, app.ctx.model
     setattr(cfg, CONFIG_FIELD.get(key, key), value)
+    if key in PROFILE_REGISTRY:   # trace 的 request.guards 記的是生效值，改了就重算
+        ctx.guards = profile_guards(cfg)
     if key in ("model", "base_url", "api_key"):
         if hasattr(model, "reconfigure"):
             model.reconfigure(**{key: value})

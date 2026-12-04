@@ -94,6 +94,7 @@ class AgentContext:
     worktrees: object | None = None
     language: str = DEFAULT_LANGUAGE
     profile: str = "coding"
+    guards: dict = field(default_factory=dict)   # context.config.profile_guards(cfg)：app 建立；trace 的 request 紀錄它
     audit: object | None = None
     usage: UsageLedger = field(default_factory=UsageLedger)
     checkpoints: object | None = None
@@ -223,6 +224,7 @@ class AgentContext:
             worktrees=self.worktrees,
             language=self.language,
             profile=self.profile,
+            guards=self.guards,
             audit=self.audit,
             usage=self.usage,
             model_pool=self.model_pool,
@@ -428,13 +430,6 @@ class _Tokens:
         if self.reported:
             est = max(est, self.reported + estimate_tokens(messages[self.count_at_report:]))
         return est
-
-
-def _guards(ctx: AgentContext) -> dict:
-    """這次請求實際生效的本機模型護欄（model_profile 決定預設值，可被明確設定覆蓋）；trace 用來分組比較。"""
-    rep = getattr(getattr(ctx.model, "repetition_config", None), "enabled", None)
-    return {"repetition_guard": rep,
-            "task_reminder": any(s.name == "task_reminder" for s in ctx.hooks.specs)}
 
 
 def _output_path_for(ctx: AgentContext, session: Session):
@@ -656,7 +651,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
     if session.trace is not None:
         session.trace.record("request", agent=name, depth=ctx.depth, prompt=prompt, **model_label(ctx.model),
                              permission_mode=ctx.permissions.mode, profile=ctx.profile, language=ctx.language,
-                             max_turns=ctx.max_turns, workdir=str(ctx.workdir), guards=_guards(ctx))
+                             max_turns=ctx.max_turns, workdir=str(ctx.workdir), guards=ctx.guards)
     results, hook_events = await run_hooks(ctx, session, "UserPromptSubmit", prompt=prompt)
     for e in hook_events:
         yield out(e)
