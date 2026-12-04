@@ -788,13 +788,15 @@ class InputRouter:
                     app.loop.call_soon_threadsafe(_close)
                 else:
                     self._idle_closed = True
-                await asyncio.wait({getter}, timeout=0.2)
-            line = getter.result()
-        except (EOFError, asyncio.CancelledError):
-            return None
+                await asyncio.wait({getter}, timeout=0.2)   # 呼叫者被取消時，取消照常往外傳
         finally:
             self._idle_closed = False
-        return line or None
+        if getter.cancelled():
+            return None
+        try:
+            return getter.result() or None
+        except EOFError:          # next_prompt 已記下 eof，下一次讀會再丟一次
+            return None
 
     def drain_steer(self) -> list[str]:
         """非阻塞取出已經打進來、還沒被讀走的輸入，當成這次請求的中途指示。

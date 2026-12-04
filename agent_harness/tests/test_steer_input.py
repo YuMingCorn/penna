@@ -659,3 +659,22 @@ async def test_without_a_terminal_closing_the_idle_prompt_only_cancels_the_wait(
     getter = asyncio.get_running_loop().create_future()
     assert await router.close_idle_prompt(getter) is None
     assert getter.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_caller_while_the_idle_prompt_closes_propagates():
+    """關主提示的途中，呼叫它的 task 被取消（例如 giga 正在結束）：取消要往外傳，不能被當成「信到了」吞掉。
+    只有 next_prompt 自己被取消，才算「沒有讀到一行」。"""
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe)
+        getter = asyncio.get_running_loop().create_future()      # 一直不結束的主提示
+        closing = asyncio.create_task(router.close_idle_prompt(getter))
+        await asyncio.sleep(0.05)
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        assert router._idle_closed is False
+
+        cancelled = asyncio.get_running_loop().create_future()
+        cancelled.cancel()
+        assert await router.close_idle_prompt(cancelled) is None
