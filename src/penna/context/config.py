@@ -78,9 +78,13 @@ def normalize_base_url(url: str) -> str:
     return out if out not in ("http:", "https:") else DEFAULT_BASE_URL
 
 
+USER_CONFIG_DIR_NAME = ".penna"   # 使用者設定資料夾的預設名稱；權限規則也用這個名稱保護它
+USER_CONFIG_DIR_ENV = "PENNA_HOME"  # 指定使用者設定資料夾位置的環境變數
+
+
 def user_config_dir() -> Path:
     """使用者層設定目錄：~/.penna（Windows 是 %USERPROFILE%\\.penna）。可用 PENNA_HOME 改位置。"""
-    return Path(os.environ.get("PENNA_HOME") or Path.home() / ".penna").expanduser()
+    return Path(os.environ.get(USER_CONFIG_DIR_ENV) or Path.home() / USER_CONFIG_DIR_NAME).expanduser()
 
 
 def user_env_path() -> Path:

@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.2
+
+- 設定資料夾名稱 .penna 與環境變數 PENNA_HOME 只定義在 context/config.py，權限規則直接引用，兩邊不會再對不上。
+
 ## 0.0.1
 
 - 改成標準的 Python 專案結構：套件在 `src/penna/`，測試在 `tests/`，根目錄只有一個 `pyproject.toml`。

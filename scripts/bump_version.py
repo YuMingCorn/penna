@@ -80,6 +80,8 @@ def check_staged(root: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):   # 和 penna 的 CLI 一樣輸出 UTF-8；不然接到管線時是 cp950
+        stream.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("message", nargs="?", help="CHANGELOG 裡這個版本的說明")
     p.add_argument("--minor", action="store_true", help="升中間那一位（里程碑），最後一位歸零")

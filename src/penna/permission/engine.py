@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Callable, Literal, Protocol
 
-from ..context.config import user_config_dir
+from ..context.config import USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, user_config_dir
 from ..context.project import memory_root
 from ..tools.base import Tool, is_secret_env_name
 from ..tools.web import url_host
@@ -165,9 +165,6 @@ def _norm_part(part: str) -> str:
     return part.split(":")[0].rstrip(" .").lower()
 
 
-USER_CONFIG_DIR_NAME = ".penna"   # 使用者設定資料夾的預設名稱（~/.penna）；PENNA_HOME 搬到別處的情況另外用真正的路徑比對
-
-
 def _protected_parts(parts: list[str], ordinary: tuple[str, ...] = ORDINARY_AGENT_DIRS) -> bool:
     """路徑（各層名稱已經過 _norm_part）是不是改了會改變 penna 行為的檔案：任何 .git、.penna（使用者設定資料夾：
     放金鑰的 .env 與信任清單）、.agent/ 底下 ordinary 以外的東西、專案說明檔、.env。"""
@@ -235,7 +232,8 @@ _UNKNOWN_EXPANSION = re.compile(r"[$`{]")
 _DOT_AG = re.compile(r"(?:^|[/\\{,:=-])\.[ag]", re.IGNORECASE)
 
 
-_PENNA_HOME_REF = re.compile(r"penna_home", re.IGNORECASE)   # $PENNA_HOME、${PENNA_HOME}、%PENNA_HOME%、$env:PENNA_HOME
+# $PENNA_HOME、${PENNA_HOME}、%PENNA_HOME%、$env:PENNA_HOME；搬到別處的設定資料夾另外用真正的路徑比對
+_USER_CONFIG_ENV_REF = re.compile(re.escape(USER_CONFIG_DIR_ENV), re.IGNORECASE)
 
 
 def _squash(text: str) -> str:
@@ -263,7 +261,7 @@ def _bash_touches_config_dir(cmd: str, workdir: Path) -> bool:
     """指令裡有詞指向使用者設定資料夾：寫出它的路徑（絕對或相對於工作資料夾），或用 PENNA_HOME 這個環境變數稱呼它。
     預設位置 ~/.penna 靠 _protected_parts 的 .penna 層名稱攔下，和 ~/.agent 同一套寫法（~、$HOME、%USERPROFILE%、引號、大小寫）。"""
     prefixes = _config_dir_prefixes(workdir)
-    if any(_PENNA_HOME_REF.search(w) or any(_is_prefix(p, _word_parts(w)) for p in prefixes)
+    if any(_USER_CONFIG_ENV_REF.search(w) or any(_is_prefix(p, _word_parts(w)) for p in prefixes)
            for w in _bash_path_words(cmd)):
         return True
     # 路徑中間有空白（C:\Users\Jo Chen\penna）時，依空白斷詞會把它切開；再用整行指令比對一次絕對路徑的寫法
