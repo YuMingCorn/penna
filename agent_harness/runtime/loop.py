@@ -46,6 +46,7 @@ from ..context.compact import (CompactionConfig, clear_old_tool_outputs, estimat
                                is_context_overflow, select_recent_tail, shorten_message, shrink_for_summary, summarize,
                                summary_message)
 from ..runtime.trace import current_judge, judge_scope, model_label, trace_stream, traced, traced_judge
+from ..runtime.trace import engine_label
 from ..runtime.executor import (DEFAULT_QUEUE_MAXSIZE, EventQueue, Forwarded, PermissionResult,
                                 StreamingToolExecutor, ToolCallState, _shown_path, hook_payload, hook_ran_events)
 from ..runtime.hooks import PROMPT_HOOK_SYSTEM, HookManager, HookResults
@@ -651,7 +652,8 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
     if session.trace is not None:
         session.trace.record("request", agent=name, depth=ctx.depth, prompt=prompt, **model_label(ctx.model),
                              permission_mode=ctx.permissions.mode, profile=ctx.profile, language=ctx.language,
-                             max_turns=ctx.max_turns, workdir=str(ctx.workdir), guards=ctx.guards)
+                             max_turns=ctx.max_turns, workdir=str(ctx.workdir), guards=ctx.guards,
+                             **engine_label(ctx.model))
     results, hook_events = await run_hooks(ctx, session, "UserPromptSubmit", prompt=prompt)
     for e in hook_events:
         yield out(e)

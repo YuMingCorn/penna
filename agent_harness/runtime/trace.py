@@ -27,6 +27,10 @@ model_call.usage 是伺服器回報的 prompt_tokens、completion_tokens，以�
 OpenAI／vLLM 的 prompt_tokens_details.cached_tokens 或 llama.cpp 的 timings.cache_n；沒回報就是 0）。
 壓縮清掉的工具結果、提醒、注入的記憶都在訊息裡，所以不必從對話存檔推回去。
 走模型池備援時，model / base_url / sampling 是實際回答的那個節點的，node 是它的節點名稱；沒走備援的呼叫沒有 node。
+request.engine 是這次請求開始時主模型生效的引擎方言：name（vllm、sglang、ollama、llamacpp、generic）、
+source（setting 使用者設定、detected 啟動探測偵測到、default 沒有訊號所以用保守的 generic）、
+max_concurrency（這個伺服器目前實際的同時呼叫上限；同一個 base_url 的節點共用，來源與優先序見 model/endpoint.py）。
+model_call.engine 是回答那次呼叫的節點的方言名稱（走備援時是備援節點的）。沒有引擎資訊的模型（測試用的假模型）兩者都沒有。
 
 使用者與 harness 在 agent 迴圈之外做的決定也是事件（對話存檔裡也有同樣的紀錄）：
   permission_decision  除了 verdict、source，還有 remember（使用者選了「一律允許」）與 rules（真正寫下去的規則）
@@ -346,6 +350,16 @@ class Trace:
         return rel if self._put(rel, _dumps(payload)) else ""
 
 
+def engine_label(model: Any) -> dict:
+    """request 紀錄用：{"engine": {name, source, max_concurrency}}，生效的引擎方言、怎麼選的（setting 設定、
+    detected 偵測到、default 沒有訊號）與目前實際的並發上限。沒有引擎資訊的模型（測試用的假模型）回空 dict。"""
+    dialect = getattr(model, "dialect", None)
+    if dialect is None:
+        return {}
+    return {"engine": {"name": dialect.name, "source": getattr(model, "engine_source", ""),
+                       "max_concurrency": getattr(model, "max_concurrency", 0)}}
+
+
 def model_label(model: Any) -> dict:
     """model_call 紀錄用的模型識別：名稱與（遮掉密碼的）端點。"""
     base_url = str(getattr(model, "base_url", "") or "")
@@ -402,6 +416,9 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
                                   "duration_s": duration, "error": error}
         if served and "node" in served:
             fields["node"] = served["node"]
+        engine = getattr(getattr(answered, "dialect", None), "name", "")
+        if engine:   # 回答的那個節點的引擎（走備援時是備援節點的）
+            fields["engine"] = engine
         if full_request:
             fields["request_file"] = trace.request_file(role, {
                 "role": role, "agent": agent, "messages": messages, "tools": tools,
