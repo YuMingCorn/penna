@@ -1,0 +1,20 @@
+"""終端機按鍵序列（xterm／Windows Terminal 送出的 VT 序列），VT 單元測試與真終端機測試共用。"""
+
+from __future__ import annotations
+
+ESC = "\x1b"
+ENTER = "\r"
+BACKSPACE = "\x7f"
+UP, DOWN, RIGHT, LEFT = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"
+CTRL_LEFT, CTRL_RIGHT = "\x1b[1;5D", "\x1b[1;5C"
+ALT_LEFT = "\x1b\x1b[D"          # macOS Terminal、tmux 的 Alt+←
+ALT_B = "\x1bb"                  # emacs 風格的往前一個詞
+DELETE = "\x1b[3~"
+UNKNOWN_CSI = "\x1b[99;5~"       # 沒有任何程式認得的序列
+CTRL_E, CTRL_U, CTRL_W, CTRL_Z = "\x05", "\x15", "\x17", "\x1a"
+PASTE_START, PASTE_END = "\x1b[200~", "\x1b[201~"
+
+
+def bracketed(text: str) -> str:
+    """終端機在 bracketed paste 模式下貼上時，會用這兩個標記把內容框起來。"""
+    return PASTE_START + text + PASTE_END
