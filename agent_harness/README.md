@@ -1,6 +1,6 @@
 # giga（agent_harness）
 
-仿 Claude Code 的本地 coding agent，跑在 OpenAI 相容的本機模型（Strata 上的 Qwen）之上。
+仿 Claude Code 的本地 coding agent，跑在任何 OpenAI 相容的 chat completions 端點之上：本機推論引擎（vLLM、SGLang、Ollama、llama.cpp、LM Studio 上的 Qwen 等模型）或雲端 API。見[連到推論引擎](#連到推論引擎)。
 
 - 核心是 `query()`：一個 async generator，把一次使用者請求跑成一條型別化的事件流（思考、文字、工具呼叫、權限、壓縮等過程事件）。CLI 只是這條事件流的一個消費端。
 - 不使用 LangGraph；模型層直接用 httpx 讀 chat completions 的 SSE 串流（不用 openai SDK），可直接取得 Qwen 的 `reasoning_content`。
@@ -22,12 +22,12 @@
 ## 需求
 
 - Python 3.11 以上
-- 一個 OpenAI 相容的 chat completions 端點（支援串流與 function calling），例如 Strata
+- 一個 OpenAI 相容的 chat completions 端點（支援串流與 function calling），例如 vLLM、SGLang、Ollama、llama.cpp 或雲端 API
 - 選用：`rg`（ripgrep，Grep 較快）、Git for Windows（Windows 上 Bash 工具優先使用 Git Bash；`giga skills add <git 網址>` 也需要 git）、Playwright（Browser 工具）
 
 ## 安裝
 
-> 狀態：`python -m agent_harness` 已在 Windows 實機使用；`pipx install` 流程尚未在實機驗證。
+> 狀態：`python -m agent_harness` 已在 Windows 實機使用；`uv tool install` 已在乾淨的暫存環境實測（安裝約 12 秒，`giga --version`、`giga --help`、`giga setup` 正常）；`pipx install` 尚未實測。
 
 ### 方式 A：直接從原始碼執行
 
@@ -43,6 +43,16 @@ Linux／macOS 把路徑換成 `.venv/bin/python` 即可。
 
 ### 方式 B：安裝成 `giga` 指令
 
+用 [uv](https://docs.astral.sh/uv/)（一行裝好，含獨立的 Python 環境）：
+
+```powershell
+uv tool install <dir>\agent_harness     # 更新版本：加 --force
+giga setup                              # 建立 %USERPROFILE%\.giga\.env
+notepad $HOME\.giga\.env                # 填端點，見「連到推論引擎」
+```
+
+或用 pipx：
+
 ```powershell
 py -m pip install --user pipx
 py -m pipx ensurepath           # 執行後重開終端機
@@ -52,7 +62,34 @@ giga setup                      # 建立 %USERPROFILE%\.giga\.env（舊名 giga 
 notepad $HOME\.giga\.env
 ```
 
-找不到 `giga` 時，代表 Python 的 Scripts 目錄不在 `PATH`；可改用 `py -m agent_harness`。
+找不到 `giga` 時，代表 Python 的 Scripts 目錄不在 `PATH`（uv 可用 `uv tool update-shell` 修正）；可改用 `py -m agent_harness`。
+
+## 連到推論引擎
+
+giga 只說一種協定：OpenAI 相容的 chat completions（串流加 function calling）。每個人連自己的伺服器，設定都在 `~/.giga/.env`（`giga setup` 建立）。
+三件事一定要對：`OPENAI_BASE_URL` 指到伺服器的 `/v1`、伺服器有開工具呼叫、`AGENT_CONTEXT_TOKENS` 等於伺服器實際的上下文視窗。
+
+| 引擎 | `OPENAI_BASE_URL` | 伺服器端要注意 |
+|---|---|---|
+| vLLM | `http://127.0.0.1:8000/v1` | 工具呼叫要加 `--enable-auto-tool-choice --tool-call-parser <parser>`：Qwen2.5 用 `hermes`，Qwen3-Coder 用 `qwen3_xml`。視窗由 `--max-model-len` 決定 |
+| SGLang | 伺服器的 `/v1` | 照 SGLang 官方文件為你的模型開啟 tool call parser |
+| Ollama | `http://127.0.0.1:11434/v1` | 金鑰隨便填（例如 `ollama`）。**OpenAI 相容介面不能設定視窗**，伺服器預設很小（顯存不足 24 GiB 時是 4k）：在伺服器設 `OLLAMA_CONTEXT_LENGTH`（建議 65536 以上），giga 的 `AGENT_CONTEXT_TOKENS` 設成同一個數字。沒設時 giga 啟動會警告 |
+| llama.cpp（`llama-server`） | `http://127.0.0.1:<port>/v1` | 工具呼叫要加 `--jinja`；視窗用 `-c`。預設埠號在不同版本變過，請用 `--port` 明確指定 |
+| LM Studio | `http://127.0.0.1:1234/v1` | 在 LM Studio 的伺服器頁啟動 |
+| 雲端 API | 供應商的 OpenAI 相容網址 | `OPENAI_API_KEY` 填金鑰；`AGENT_MODEL` 填模型名稱 |
+
+```ini
+# ~/.giga/.env 範例：本機 Ollama 上的 Qwen
+OPENAI_BASE_URL=http://127.0.0.1:11434/v1
+OPENAI_API_KEY=ollama
+AGENT_MODEL=qwen3-coder:30b
+AGENT_CONTEXT_TOKENS=65536
+```
+
+- **視窗大小**：系統提示加工具說明約佔 8k token（以 Haiku 實測；不同模型的分詞會有差異），建議視窗至少 32k，64k 以上較順手。視窗只有 8k 時，壓縮之後仍可能放不下。
+- **引擎（`AGENT_ENGINE`）**：預設 `auto`，啟動時從伺服器的回應判斷是 vllm、sglang、ollama、llamacpp 或 generic；判斷錯了才需要指定。引擎只影響兩件事：同時送出幾個請求（vLLM、SGLang 預設 8，其他預設 2；llama.cpp 會改用伺服器回報的槽位數）與上下文視窗怎麼查。指向同一個伺服器的模型節點共用這個上限。
+- **模型類型（`AGENT_MODEL_PROFILE`）**：`local`（開源或小模型）或 `frontier`（雲端前沿模型），預設 `auto` 依端點、金鑰與模型名稱判斷。它決定一組補救開關的預設值（重複迴圈偵測、任務提醒、文字裡的 `<tool_call>`、Edit 縮排比對、每次請求前挑記憶、壓縮門檻上限），見下方環境變數表中標著「local／frontier 預設」的列。判斷錯了就明確設 `local` 或 `frontier`。
+- 換端點不必重新安裝：改 `~/.giga/.env`，或在 giga 裡用 `/model` 與 `/config`。
 
 ## 設定
 
@@ -66,12 +103,13 @@ notepad $HOME\.giga\.env
 | 變數 | 預設 | 說明 |
 |---|---|---|
 | `OPENAI_BASE_URL` | `http://127.0.0.1:8080/v1` | 端點。只填 `host:port` 時自動補 `http://` 與 `/v1` |
-| `OPENAI_API_KEY` | `local` | Strata 以 `--api-key` 啟動時填同一個值 |
+| `OPENAI_API_KEY` | `local` | 伺服器以 `--api-key` 啟動時填同一個值；Ollama 隨便填；雲端 API 填金鑰 |
+| `AGENT_ENGINE` | `auto` | 推論引擎：`auto`（啟動時偵測）、`vllm`、`sglang`、`ollama`、`llamacpp`、`generic`。見「連到推論引擎」 |
 | `AGENT_MODEL` | 空 | 空字串時向 `/models` 查詢第一個模型 |
 | `AGENT_TEMPERATURE` | `0` | |
 | `AGENT_TOP_P` `AGENT_TOP_K` `AGENT_MIN_P` `AGENT_PRESENCE_PENALTY` `AGENT_REPETITION_PENALTY` `AGENT_MAX_TOKENS` `AGENT_SEED` | 空 | 取樣參數；空 = 不送出，用伺服器預設。見下方「取樣參數」 |
 | `AGENT_EXTRA_BODY` | 空 | 原樣附加到請求的 JSON 物件，例如 `{"mirostat": 2}` |
-| `AGENT_CONTEXT_TOKENS` | `256000` | **上下文視窗的唯一事實來源**，必須等於 Strata 的 `--context`。啟動時與伺服器 `/props` 比對 |
+| `AGENT_CONTEXT_TOKENS` | `256000` | **上下文視窗的唯一事實來源**，必須等於伺服器實際的視窗（vLLM `--max-model-len`、llama.cpp `-c`、Ollama `OLLAMA_CONTEXT_LENGTH`）。啟動時向伺服器查得到就比對 |
 | `AGENT_COMPACT_CLEAR_RATIO` | `0.5` | 壓縮第 1 層門檻（清舊工具輸出）= 視窗 × 這個比例；`Skill` 載入的全文與 `AskUser` 的回答不清 |
 | `AGENT_COMPACT_THRESHOLD` | `0.8` | 壓縮第 2 層門檻（摘要）= 視窗 × 這個比例；每個 Skill 的最新全文與每筆 `AskUser` 問答原文帶進摘要標頭（上限為這個門檻的四分之一，放不下就丟最舊的並指向完整原文） |
 | `AGENT_COMPACT_CLEAR_TOKENS` | `64000`／`0` | 第 1 層門檻的上限，`0` 不封頂（local／frontier 預設） |
@@ -100,7 +138,7 @@ notepad $HOME\.giga\.env
 | `AGENT_CLASSIFIER_RETRY_AFTER` | `60` | 暫停多久之後再給分類器一次機會（秒） |
 | `AGENT_WORKDIR` | 目前目錄 | 工作目錄 |
 | `AGENT_MAX_TURNS` | `100` | 單次請求的模型呼叫輪數上限 |
-| `AGENT_MAX_CONCURRENT_MODEL_CALLS` | `2` | 全域同時模型呼叫上限（lead、子 agent、團隊成員共用） |
+| `AGENT_MAX_CONCURRENT_MODEL_CALLS` | 依引擎 | 同一個伺服器同時處理的模型請求上限（lead、子 agent、團隊成員共用）。沒設時：llama.cpp 用伺服器回報的槽位數，否則 vLLM、SGLang 為 8，其他為 2。設定檔的節點 `max_concurrency` 優先 |
 | `AGENT_SHOW_THINKING` | `true` | 是否顯示思考內容（CLI 內 `/thinking` 切換） |
 | `AGENT_LANGUAGE` | `繁體中文` | 回覆使用的語言（系統提示的 `<language>` 區塊，只管回覆語言，不管模型內部推理）。留空 = 不加這個區塊，完全保持原有英文提示 |
 | `GIGA_SHELL` | 自動偵測 | Bash 工具使用的 shell，例如 `pwsh` 或 Git Bash 的完整路徑 |
@@ -482,7 +520,8 @@ Windows 繁中系統（cp950）跑測試前先設 `PYTHONUTF8=1`。記分卡門�
 | 現象 | 原因與處理 |
 |---|---|
 | 啟動時 404 | `OPENAI_BASE_URL` 少了 `/v1`，或模型名稱不存在 |
-| 啟動畫面警告上下文不一致 | `AGENT_CONTEXT_TOKENS` 與 Strata `--context` 不同，改 `.env` |
+| 啟動畫面警告上下文不一致 | `AGENT_CONTEXT_TOKENS` 與伺服器實際的視窗不同，改 `.env` |
+| 啟動時警告 Ollama 的視窗可能只有 4k | 在 Ollama 伺服器設 `OLLAMA_CONTEXT_LENGTH`，giga 的 `AGENT_CONTEXT_TOKENS` 設成同一個數字 |
 | PowerShell 中 `&&` 報錯 | Windows PowerShell 5.1 不支援；安裝 Git for Windows 或 PowerShell 7，或設定 `GIGA_SHELL` |
 | 中文亂碼 | 使用 Windows Terminal；giga 會把主控台與 PowerShell 輸出切到 UTF-8 |
 | 想撤銷一律允許的規則 | 編輯 `<workdir>/.agent/settings.local.json` 的 `permissions.allow` |
