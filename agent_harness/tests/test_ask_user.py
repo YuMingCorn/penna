@@ -338,6 +338,7 @@ BAD_INPUTS = [
     ({"questions": [q_with(options=[{"label": "  "}])]}, "questions[0].options[0].label is required"),
     ({"questions": [q_with(options=[{"label": "甲", "description": 5}])]}, "options[0].description must be text"),
     ({"questions": [q_with(options=[{"label": "甲"}, {"label": "甲"}])]}, "same label"),
+    ({"questions": [q_with(options=[{"label": "Excel"}, {"label": "excel"}])]}, "same label"),   # 只差大小寫：打字選項時分不出來
     ({"questions": [q_with(multi_select="maybe")]}, "multi_select must be true or false"),
     ({"questions": [q_with(multi_select=True, options=[{"label": "甲"}])]}, "multi_select needs at least 2 options"),
     ({"questions": [q_with(multi_select=True, options=[])]}, "multi_select needs at least 2 options"),

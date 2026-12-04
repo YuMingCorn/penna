@@ -61,7 +61,7 @@ def _parse_options(item: dict, where: str) -> list[ev.QuestionOption] | str:
         description = o.get("description")
         if description is not None and not isinstance(description, str):
             return f"{spot}.description must be text (one line saying what the option means)"
-        if any(label == x.label for x in options):
+        if any(label.casefold() == x.label.casefold() for x in options):   # 終端機打字選項時不分大小寫，所以只差大小寫也算重複
             return f"{where} has two options with the same label {label!r}; make each label different"
         options.append(ev.QuestionOption(label=label, description=_text(description)))
     return options
