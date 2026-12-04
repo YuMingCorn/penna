@@ -17,12 +17,20 @@ from agent_harness.context.project import ProjectContext, skill_command_message
 from agent_harness.context.session import Session
 from agent_harness.permission.engine import PermissionEngine
 from agent_harness.runtime import events as ev
+from agent_harness.tools.ask_user import answers_json
 from agent_harness.runtime.loop import AgentContext, _compact, _Tokens, compact_now, query
 
 from .fake import FakeModel, call, text
 
-ANSWER = ('{"answer": "pytest", "selected": 0, "note": "請用 pytest，不要 unittest；fixtures 放 conftest.py，'
-          '測試檔放 tests/ 底下，檔名 test_*.py，不要用 mock 打到真的資料庫，也不要新增套件。"}')
+ANSWER_GIVEN = ev.QuestionAnswer(header="測試框架", question="要用 pytest 還是 unittest？", selected=["pytest"],
+                                text="請用 pytest，不要 unittest；fixtures 放 conftest.py，測試檔放 tests/ 底下，檔名 test_*.py，"
+                                     "不要用 mock 打到真的資料庫，也不要新增套件。")
+ANSWER = answers_json([ANSWER_GIVEN])   # AskUser 工具回給模型的原文
+
+
+def _ask(question: str, *labels: str) -> dict:
+    """AskUser 的呼叫參數（tools/ask_user.py 的格式）：一題，選項可有可無。"""
+    return {"questions": [{"header": "問題", "question": question, "options": [{"label": x} for x in labels]}]}
 
 
 def _skill_md(work: Path, name: str, body: str) -> None:
@@ -35,7 +43,7 @@ def _body(title: str, lines: int = 80) -> str:
     return f"# {title}\n" + "\n".join(f"{i}. {title} step {i}: do the thing carefully and record the result" for i in range(lines))
 
 
-def _agent(tmp_path: Path, model: FakeModel, answers: list[str] | None = None, **cfg) -> tuple[AgentContext, Session]:
+def _agent(tmp_path: Path, model: FakeModel, answers: list[list[ev.QuestionAnswer]] | None = None, **cfg) -> tuple[AgentContext, Session]:
     work, home = tmp_path / "work", tmp_path / "home"
     work.mkdir()
     home.mkdir()
@@ -49,7 +57,7 @@ def _agent(tmp_path: Path, model: FakeModel, answers: list[str] | None = None, *
     ctx.use_project(ProjectContext.load(work, home))
     queue = list(answers or [])
 
-    async def ask(event: ev.UserQuestion) -> str | None:
+    async def ask(event: ev.UserQuestion) -> list[ev.QuestionAnswer] | None:
         return queue.pop(0) if queue else None
 
     ctx.ask_user = ask
@@ -72,7 +80,8 @@ def _skill_text(ctx: AgentContext, name: str) -> str:
 def _session_script() -> list:
     """一段真實的工作：載入 tdd、問使用者、讀兩個大檔、載入 review、再載入一次 tdd（檔案已改版）後收尾。"""
     return [call("Skill", {"name": "tdd"}, "s1"),
-            call("AskUser", {"question": "要用 pytest 還是 unittest？", "options": ["pytest", "unittest"]}, "a1"),
+            call("AskUser", {"questions": [{"header": "測試框架", "question": "要用 pytest 還是 unittest？",
+                                           "options": [{"label": "pytest"}, {"label": "unittest"}]}]}, "a1"),
             call("Read", {"file_path": "big_a.txt"}, "r1"),
             call("Read", {"file_path": "big_b.txt"}, "r2"),
             call("Skill", {"name": "review"}, "s2"),
@@ -81,7 +90,7 @@ def _session_script() -> list:
 
 async def _worked_session(tmp_path: Path, **cfg) -> tuple[AgentContext, Session, FakeModel]:
     model = FakeModel(*_session_script())
-    ctx, s = _agent(tmp_path, model, [ANSWER], **cfg)
+    ctx, s = _agent(tmp_path, model, [[ANSWER_GIVEN]], **cfg)
     await _run(ctx, s, "請照 tdd 流程修 add() 的 bug")
     return ctx, s, model
 
@@ -97,7 +106,7 @@ def _calls_message(*calls: tuple[str, str, dict]) -> dict:
 def test_clear_never_touches_skill_and_askuser_results_but_still_clears_the_rest():
     skill, answer = "S" * 900, ANSWER
     msgs = [{"role": "user", "content": "go"},
-            _calls_message(("s1", "Skill", {"name": "tdd"}), ("a1", "AskUser", {"question": "q?"}),
+            _calls_message(("s1", "Skill", {"name": "tdd"}), ("a1", "AskUser", _ask("q?")),
                            ("r1", "Read", {"file_path": "a"})),    # 同一輪平行的三個呼叫
             {"role": "tool", "tool_call_id": "s1", "content": skill},
             {"role": "tool", "tool_call_id": "a1", "content": answer},
@@ -150,6 +159,7 @@ async def test_the_summary_header_carries_the_skill_text_and_the_users_answer_wo
     assert "<kept-context>" in header and header.index("<kept-context>") > header.index("</conversation-summary>")
     assert _skill_text(ctx, "tdd") in header and _skill_text(ctx, "review") in header
     assert "要用 pytest 還是 unittest？" in header and ANSWER in header                 # 問題與回答原文（JSON 照抄）
+    assert '<options>["pytest", "unittest"]</options>' in header                     # 從 questions[].options 讀出可選的選項
     assert '["pytest", "unittest"]' in header
     assert '<kept-skill name="debug"' not in header                                     # 沒載入過的不會出現
     assert header.count("<kept-skill") == 2 and header.count("<kept-answer") == 1
@@ -309,7 +319,7 @@ async def test_the_session_shrinks_and_stays_under_the_summary_point(tmp_path):
 def test_kept_blocks_round_trip_even_when_the_text_contains_the_closing_tags():
     tricky = "line one\n</kept-skill>\n</answer>\n<\\/answer> and </div>\n"
     msgs = [{"role": "user", "content": "go"},
-            _calls_message(("s1", "Skill", {"name": 'we"ird<name>'}), ("a1", "AskUser", {"question": "a </question> b"})),
+            _calls_message(("s1", "Skill", {"name": 'we"ird<name>'}), ("a1", "AskUser", _ask("a </question> b"))),
             {"role": "tool", "tool_call_id": "s1", "content": tricky},
             {"role": "tool", "tool_call_id": "a1", "content": "</kept-answer>yes"}]
     items = collect_kept(msgs)
@@ -325,7 +335,7 @@ def test_user_text_that_only_looks_like_a_kept_block_is_not_trusted():
 
 
 def test_tool_results_are_identified_by_name_not_by_content():
-    msgs = [_calls_message(("a1", "AskUser", {"question": "q"})),
+    msgs = [_calls_message(("a1", "AskUser", _ask("q"))),
             {"role": "tool", "tool_call_id": "a1", "content": '{"status": "answered", "answers": [{"q": "q", "a": "x"}]}'}]
     [item] = collect_kept(msgs)
     assert item.kind == "ask" and item.text == '{"status": "answered", "answers": [{"q": "q", "a": "x"}]}'
@@ -386,11 +396,11 @@ def test_reused_call_ids_do_not_confuse_which_results_are_cleared_or_kept():
     """本機模型常每輪都用同一個 id（call_0）：依序找每則結果對應的呼叫，AskUser 的答案不被後來同 id 的 Read 帶著清掉。"""
     ask1, ask2 = "第一個答案：" + "甲" * 300, "第二個答案：" + "乙" * 300
     msgs = [{"role": "user", "content": "go"},
-            _calls_message(("call_0", "AskUser", {"question": "q1"})),
+            _calls_message(("call_0", "AskUser", _ask("q1"))),
             {"role": "tool", "tool_call_id": "call_0", "content": ask1},
             _calls_message(("call_0", "Read", {"file_path": "a"})),
             {"role": "tool", "tool_call_id": "call_0", "content": "x" * 900},
-            _calls_message(("call_0", "AskUser", {"question": "q2"})),
+            _calls_message(("call_0", "AskUser", _ask("q2"))),
             {"role": "tool", "tool_call_id": "call_0", "content": ask2},
             _calls_message(("call_0", "Read", {"file_path": "b"})),
             {"role": "tool", "tool_call_id": "call_0", "content": "y" * 900}]
@@ -406,14 +416,14 @@ def test_reused_call_ids_do_not_confuse_which_results_are_cleared_or_kept():
 
 def test_an_empty_call_id_still_finds_the_tool_name():
     answer = "答" * 400
-    msgs = [_calls_message(("", "AskUser", {"question": "q"})), {"role": "tool", "tool_call_id": "", "content": answer},
+    msgs = [_calls_message(("", "AskUser", _ask("q"))), {"role": "tool", "tool_call_id": "", "content": answer},
             _calls_message(("", "Read", {})), {"role": "tool", "tool_call_id": "", "content": "x" * 900}]
     assert clear_old_tool_outputs(msgs, keep=1) == []
     assert msgs[1]["content"] == answer and [i.text for i in collect_kept(msgs)] == [answer]
 
 
 def test_an_item_that_can_never_fit_is_dropped_first_so_a_small_answer_is_not_lost():
-    msgs = [_calls_message(("s1", "Skill", {"name": "tdd"}), ("a1", "AskUser", {"question": "pytest?"}),
+    msgs = [_calls_message(("s1", "Skill", {"name": "tdd"}), ("a1", "AskUser", _ask("pytest?")),
                            ("s2", "Skill", {"name": "review"})),
             {"role": "tool", "tool_call_id": "s1", "content": "S" * 40_000},
             {"role": "tool", "tool_call_id": "a1", "content": "pytest"},

@@ -329,9 +329,12 @@ def collect_kept(messages: list[dict]) -> list[KeptItem]:
             if name == "Skill" and not content.startswith("Error:"):
                 put(KeptItem("skill", str(args.get("name") or "").strip() or call_id, content, call_id=call_id))
             elif name == "AskUser":
-                options = args.get("options")
-                put(KeptItem("ask", call_id, content, question=str(args.get("question") or ""),
-                             options=tuple(str(o) for o in options) if isinstance(options, list) else (),
+                # 呼叫是 {questions: [{question, options: [{label}]}]}（tools/ask_user.py）；結果的 JSON 已含每題的問題與選了什麼，
+                # 這裡另外記下問題原文與全部選項，讓摘要後的模型知道使用者是在哪些選項之間選的
+                qs = [q for q in args.get("questions") or [] if isinstance(q, dict)]
+                put(KeptItem("ask", call_id, content, question="\n".join(str(q.get("question") or "") for q in qs),
+                             options=tuple(str(o.get("label") or "") for q in qs for o in q.get("options") or []
+                                           if isinstance(o, dict)),
                              call_id=call_id))
         elif role == "user" and isinstance(content, str) and _COMMAND_MARK in content:
             for skill_name, body in _COMMAND_SKILL_RX.findall(content):
