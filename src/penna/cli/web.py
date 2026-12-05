@@ -35,8 +35,9 @@ PERMISSION_TIMEOUT_S = 600             # 確認對話框沒人回應時，當成
 DUPLICATE_ID_REASON = "同一個編號同時有兩個確認在等，無法分辨使用者回答的是哪一個，所以都拒絕"
 UPLOAD_PROBE = Tool("Write", "", {}, run=None, kind="edit", path_arg="file_path")
 _BAD_NAME_CHARS = set('/\\:*?"<>|') | {chr(c) for c in range(32)}
+_DEVICE_DIGITS = "0123456789¹²³"
 _DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
-                 *(f"COM{i}" for i in range(10)), *(f"LPT{i}" for i in range(10))}
+                 *(f"COM{d}" for d in _DEVICE_DIGITS), *(f"LPT{d}" for d in _DEVICE_DIGITS)}
 
 
 class HttpError(Exception):

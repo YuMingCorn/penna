@@ -9,6 +9,7 @@ from collections.abc import Awaitable
 import httpx
 import pytest
 
+from penna.cli.web import HttpError, plain_file_name
 from penna.runtime import events as ev
 
 from .fake import call, text
@@ -174,3 +175,14 @@ async def test_a_denied_name_is_refused_the_same_way_whether_or_not_the_file_exi
     assert existing.status_code == missing.status_code == 403
     assert existing.json() == missing.json()
     assert (await client.get("/download", params={"name": "open-missing.txt"})).status_code == 404
+
+
+@pytest.mark.parametrize("name", ["COM¹", "COM².txt", "COM³", "LPT¹.log", "lpt²", "LPT³.tar.gz", "com¹ .txt"])
+def test_superscript_device_names_are_not_file_names(name):
+    with pytest.raises(HttpError, match="不能當作檔名"):
+        plain_file_name(name)
+
+
+@pytest.mark.parametrize("name", ["COM", "COM10.txt", "LPT.txt", "COM¹a.txt", "xCOM¹.txt", "報表.txt"])
+def test_names_that_only_look_like_devices_are_file_names(name):
+    assert plain_file_name(name) == name
