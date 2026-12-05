@@ -213,6 +213,46 @@ BAD = [
                 f.write(text)
             os.replace(tmp, path)
         """),
+    ("PL012", """
+        import json
+        def _parsed(text):
+            try:
+                return json.loads(text)
+            except ValueError:
+                return None
+        """),
+    ("PL012", """
+        import json
+        def _strict_args(raw_args):
+            try:
+                args = json.loads(raw_args or "{}")
+            except (json.JSONDecodeError, ValueError):
+                return None
+            return args
+        """),
+    ("PL013", """
+        import time
+        def turn(run):
+            started = time.monotonic()
+            run()
+            return time.monotonic() - started
+        """),
+    ("PL014", """
+        def explain_model_error(e, base_url=""):
+            where = f"({base_url})" if base_url else ""
+            return f"cannot reach the model {where}: {e}"
+        """),
+    ("PL014", """
+        def added(c, pool, name):
+            c.print(f"added {name} -> {pool.configs[name].base_url}")
+        """),
+    ("PL015", """
+        import shutil
+        def grep(pattern):
+            if shutil.which("rg"):
+                return ["rg", pattern]
+            return ["grep", pattern]
+        """),
 ]
 
 GOOD = [
@@ -363,6 +403,54 @@ GOOD = [
         def note(path):
             tmp = path.with_suffix(".tmp")
             return tmp.read_text(encoding="utf-8")
+        """),
+    ("PL012", """
+        import json
+        def _parsed(text):
+            try:
+                return json.loads(text)
+            except (ValueError, RecursionError):
+                return None
+        def lenient(text):
+            try:
+                return json.loads(text)
+            except Exception:
+                return None
+        def unguarded(text):
+            return json.loads(text)
+        def unrelated(text):
+            try:
+                return int(text)
+            except ValueError:
+                return 0
+        """),
+    ("PL013", """
+        import time
+        def turn(run, deadline):
+            started = time.perf_counter()
+            run()
+            remaining = deadline - time.monotonic()
+            later = started + 5 - time.monotonic()
+            return time.perf_counter() - started, remaining, later
+        """),
+    ("PL014", """
+        from penna.context.config import mask_url_password
+        class Client:
+            def __init__(self, base_url):
+                self.base_url = base_url
+            def url(self, path):
+                return f"{self.base_url.rstrip('/')}/{path}"
+        def explain(base_url):
+            return f"cannot reach {mask_url_password(base_url)}"
+        """),
+    ("PL015", """
+        import functools, shutil
+        _RG = shutil.which("rg")
+        @functools.cache
+        def ripgrep():
+            return shutil.which("rg")
+        def detect(which=shutil.which):
+            return which("bash")
         """),
 ]
 

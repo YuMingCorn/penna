@@ -7,7 +7,7 @@ src/penna/tools/files.py:PL001:_grep|subprocess.run(cmd, cwd=workdir, capture_ou
 # PL002 tempfile-in-target-folder: the input-history trim writes beside the history file (a user-owned folder); sibling_temp() is the replacement.
 src/penna/cli/history.py:PL002:PennaHistory._trim|tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent)
 
-# PL003 wait-for-drops-result: each wraps a coroutine whose result matters; none is a tool call (the executor already uses asyncio.timeout). Retire by moving to asyncio.timeout.
+# PL003 wait-for-drops-result: baseline, not reviewed one by one. None wraps a tool call (the executor already uses asyncio.timeout); retire each by moving to asyncio.timeout.
 src/penna/model/classifier.py:PL003:PermissionClassifier.classify|asyncio.wait_for(ev.stream_text(stream, record), timeout=self.timeout)
 src/penna/runtime/hooks.py:PL003:_run_prompt|asyncio.wait_for(manager.prompt_runner(prompt), spec.timeout)
 src/penna/tools/mcp.py:PL003:MCPClient.close|asyncio.wait_for(proc.communicate(), 5.0)
@@ -54,3 +54,42 @@ src/penna/cli/web.py:PL010:WebApp._upload|open(self.workdir / name, "xb")
 # PL011 fixed-temp-name-replace: S1. settings.py is the real one (395655e makes the name unique and takes a lock). task/store.py writes only under the store's cross-process file lock (_locked), so its fixed name is safe while locked; retire by a unique name.
 src/penna/context/settings.py:PL011:_write_local_json|path.with_suffix(".json.tmp")
 src/penna/task/store.py:PL011:TaskStore._write|self._path(task.id).with_suffix(".json.tmp")
+
+# PL012 json-decode-only-catches-value-error: baseline, not reviewed one by one. cli/web.py (request body) and runtime/executor.py _strict_args (model-sent arguments) take untrusted text and are the likely real bugs, because deeply nested JSON raises RecursionError; the rest read local files. Retire by catching (ValueError, RecursionError).
+src/penna/cli/history.py:PL012:PennaHistory._scan|json.loads(line)
+src/penna/cli/views.py:PL012:collect_stats|json.loads(line)
+src/penna/cli/web.py:PL012:Request.json|json.loads(self.body.decode("utf-8") or "{}")
+src/penna/context/compact.py:PL012:_tool_args|json.loads(raw)
+src/penna/context/config.py:PL012:ConfigSpec.coerce|json.loads(raw)
+src/penna/context/memory.py:PL012:_extract_json|json.loads(s)
+src/penna/context/memory.py:PL012:_extract_json|json.loads(s[a:b + 1])
+src/penna/context/session.py:PL012:_read_records|json.loads(line)
+src/penna/context/settings.py:PL012:_write_local_json|json.loads(path.read_text(encoding="utf-8-sig") or "{}")
+src/penna/context/skill_usage.py:PL012:read_totals|json.loads(line)
+src/penna/model/client.py:PL012:OpenAIModel.create_context_model|json.loads(line)
+src/penna/model/client.py:PL012:repair_tool_json|json.loads(cand)
+src/penna/model/client.py:PL012:repair_tool_json|json.loads(parsed)
+src/penna/permission/trust.py:PL012:TrustStore._read|json.loads(self.path.read_text(encoding="utf-8-sig"))
+src/penna/runtime/executor.py:PL012:_strict_args|json.loads(raw_args or "{}")
+src/penna/runtime/hooks.py:PL012:_loads_object|json.loads(text)
+src/penna/runtime/trace.py:PL012:_read_from|json.loads(line)
+src/penna/tools/ask_user.py:PL012:result_summary|json.loads(output.content if isinstance(output, ToolOutput) else str(output))
+src/penna/tools/files.py:PL012:_syntax_diagnostic|json.loads(clean)
+src/penna/tools/mcp.py:PL012:MCPClient._read_response|json.loads(line)
+src/penna/tools/mcp.py:PL012:MCPHttpClient._parse_body|json.loads(raw)
+src/penna/tools/mcp.py:PL012:MCPHttpClient._parse_body|json.loads(text)
+
+# PL013 elapsed-time-from-monotonic: baseline, not reviewed one by one. The cli/screen.py lines are UI throttles where a 15.6 ms tick does not matter; retire the others with time.perf_counter().
+src/penna/cli/screen.py:PL013:FullScreen._busy|time.monotonic() - self._last_write
+src/penna/cli/screen.py:PL013:FullScreen._refresh_status|time.monotonic() - at
+src/penna/cli/screen.py:PL013:FullScreen._status_fragments|time.monotonic() - at
+src/penna/model/client.py:PL013:OpenAIModel.probe_engine|time.monotonic() - t0
+src/penna/runtime/hooks.py:PL013:HookDispatcher._run_one|time.monotonic() - t0
+
+# PL014 unmasked-base-url-in-message: /model add and /model route print the node's base_url as is, so a URL with a password reaches the terminal; wrap it in mask_url_password().
+src/penna/cli/commands.py:PL014:cmd_model|new_model.base_url
+src/penna/cli/commands.py:PL014:cmd_model|pool.configs[nname].base_url
+
+# PL015 path-search-per-call: speed lane. tools/files.py _grep pays shutil.which("rg") on every call; context/prompt.py pays shutil.which("python") on every system-prompt build. Cache the result.
+src/penna/context/prompt.py:PL015:calculation_python|shutil.which("python")
+src/penna/tools/files.py:PL015:_grep|shutil.which("rg")

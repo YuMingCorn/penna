@@ -669,7 +669,78 @@ def _exclusive_create_leaves_partial_file(src: Source) -> Iterator[Hit]:
             yield call, "a file opened with mode 'x' is written without cleanup on failure"
 
 
-_UNIQUE_TEMP_PARTS = ("getpid", "token_", "uuid", "random", "urandom", "mkstemp", "time")
+def _handled_types(src: Source, try_node: ast.Try) -> set[str]:
+    names: set[str] = set()
+    for h in try_node.handlers:
+        caught = [] if h.type is None else (h.type.elts if isinstance(h.type, ast.Tuple) else [h.type])
+        names |= {src.canonical(t) or "" for t in caught} or {"BaseException"}
+    return names
+
+
+@rule("PL012", "json-decode-only-catches-value-error",
+      bug="json.loads on nested-too-deep text raises RecursionError, not ValueError; a handler that only expects "
+          "ValueError lets a hostile or looping model's JSON crash the caller",
+      use="catch (ValueError, RecursionError) around json.loads / json.load",
+      evidence="e3b310f fc95978")
+def _json_decode_only_catches_value_error(src: Source) -> Iterator[Hit]:
+    value_errors = {"ValueError", "json.JSONDecodeError", "json.decoder.JSONDecodeError"}
+    for try_node in src.of(ast.Try):
+        handled = _handled_types(src, try_node)
+        if handled & value_errors and not handled & {"RecursionError", "Exception", "BaseException"}:
+            for stmt in try_node.body:
+                for call in (n for n in ast.walk(stmt) if isinstance(n, ast.Call)):
+                    if src.canonical(call.func) in _JSON_SOURCES:
+                        yield call, f"{src.canonical(call.func)}() is guarded against ValueError only"
+
+
+@rule("PL013", "elapsed-time-from-monotonic",
+      bug="time.monotonic() ticks every ~15.6 ms on Windows, so a short duration measured with it reads 0.0 s",
+      use="time.perf_counter() for a duration that is shown, recorded or compared",
+      evidence="1acf127")
+def _elapsed_time_from_monotonic(src: Source) -> Iterator[Hit]:
+    for sub in src.of(ast.BinOp):
+        if isinstance(sub.op, ast.Sub) and isinstance(sub.left, ast.Call) and src.canonical(sub.left.func) == "time.monotonic" \
+                and not (isinstance(sub.right, ast.Call) and src.canonical(sub.right.func) == "time.monotonic"):
+            yield sub, "time.monotonic() minus a start time measures a duration"
+
+
+@rule("PL014", "unmasked-base-url-in-message",
+      bug="a configured base_url may carry credentials (https://user:password@host), so printing or raising it as is puts "
+          "the password on the page, the terminal and the session file",
+      use="mask_url_password(base_url) from context/config.py",
+      evidence="6f8ec15 fc95978")
+def _unmasked_base_url_in_message(src: Source) -> Iterator[Hit]:
+    for text in src.of(ast.JoinedStr):
+        if any(isinstance(v, ast.Constant) and str(v.value).startswith("/") for v in text.values):
+            continue
+        for part in (v for v in text.values if isinstance(v, ast.FormattedValue)):
+            for n in ast.walk(part.value):
+                if (isinstance(n, ast.Attribute) and n.attr == "base_url") or (isinstance(n, ast.Name) and n.id == "base_url"):
+                    chain = list(src.ancestors(n))
+                    masked = any(isinstance(a, ast.Call) and (src.canonical(a.func) or "").endswith("mask_url_password")
+                                 for a in chain[: chain.index(part) if part in chain else len(chain)])
+                    if not masked:
+                        yield n, "base_url is interpolated into a message without masking"
+
+
+def _cached(fn: ast.AST) -> bool:
+    return any("cache" in (ast.unparse(d) if hasattr(d, "lineno") else "") for d in getattr(fn, "decorator_list", []))
+
+
+@rule("PL015", "path-search-per-call",
+      bug="shutil.which scans every PATH entry for every PATHEXT suffix (about 5 ms on Windows); called inside a function it "
+          "is paid on every call of that function, such as every Grep or every system-prompt build",
+      use="a module-level result, or a @functools.cache function that does the lookup once",
+      evidence="speed lane: tools/files.py _grep")
+def _path_search_per_call(src: Source) -> Iterator[Hit]:
+    for call in src.calls:
+        if src.canonical(call.func) == "shutil.which":
+            fn = src.enclosing_function(call)
+            if fn is not None and not _cached(fn):
+                yield call, "shutil.which() runs inside a function that is not cached"
+
+
+_UNIQUE_TEMP_PARTS =("getpid", "token_", "uuid", "random", "urandom", "mkstemp", "time")
 
 
 def _fixed_temp_name(src: Source, value: ast.AST) -> bool:
