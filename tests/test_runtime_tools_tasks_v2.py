@@ -37,6 +37,7 @@ from penna.context.config import LoadedEnv
 from .fake import FakeModel, call, text
 from .test_state_and_config import make_app, run as run_command
 from .agent_factory import make_agent
+from .runner_helpers import wait_task, task_record
 
 
 def make(tmp_path, model, *tools: Tool, mode: str = "default", subagents: bool = False):
@@ -231,7 +232,7 @@ async def test_read_only_tool_starts_while_model_is_still_streaming(tmp_path):
     events = await collect(query("x", ctx))
     assert done_of(events).stop_reason == "end_turn"
     assert [(r.tool_call_id, r.content) for r in of(events, ev.ToolResult)] == [("c1", "probe a"), ("c2", "probe b")]
-    assert seen == ["a", "b"] and ctx.scope.usage.telemetry.get("tools_started_early") == 1
+    assert seen == ["a", "b"]
 
 
 @pytest.mark.asyncio
@@ -284,7 +285,6 @@ async def test_mutating_calls_run_serially_and_block_later_reads(tmp_path):
     ctx, s = make(tmp_path, model, w, r, mode="bypassPermissions")
     await collect(query("x", ctx))
     assert log == ["start a", "end a", "start b", "end b", "read c"]
-    assert ctx.scope.usage.telemetry.get("tools_started_early", 0) == 0     # 前面有會修改狀態的呼叫：讀取不提早跑
 
 
 @pytest.mark.asyncio
@@ -303,7 +303,6 @@ async def test_before_tool_updated_input_applies_to_early_and_late_calls(tmp_pat
     events = await collect(query("x", ctx))
     assert sorted(seen) == [("c1", "a.md"), ("c2", "b.md")]
     assert [e.args["path"] for e in of(events, ev.ToolCall)] == ["a.txt", "b.txt"]   # ToolCall 顯示模型原本的參數
-    assert ctx.scope.usage.telemetry.get("tools_started_early") == 1
 
 
 @pytest.mark.asyncio
@@ -311,7 +310,7 @@ async def test_event_queue_spills_in_order_and_aput_waits_for_space():
     q = EventQueue(2)
     for i in range(5):
         q.put(i)
-    assert len(q) == 5 and q.high_water == 5
+    assert len(q) == 5
     assert [q.get_nowait() for _ in range(5)] == [0, 1, 2, 3, 4] and q.empty()
     q = EventQueue(1)
     q.put("a")
@@ -350,8 +349,8 @@ async def test_background_runner_lifecycle():
     a = await runner.submit("ok", ok, description="d", depth=1, permission_mode="plan")
     b = await runner.submit("bad", bad)
     assert a.started_at is not None and (a.depth, a.permission_mode) == (1, "plan")
-    assert (await runner.wait(a.id, timeout=2)).state == "completed" and a.result == 42
-    assert (await runner.wait(b.id, timeout=2)).state == "failed" and b.error == "ValueError: boom"
+    assert (await wait_task(runner, a.id, timeout=2)).state == "completed" and a.result == 42
+    assert (await wait_task(runner, b.id, timeout=2)).state == "failed" and b.error == "ValueError: boom"
     assert a.finished_at >= a.started_at >= a.created_at
     assert {r.id for r in runner.drain("lead")} == {a.id, b.id} and runner.drain("lead") == []
 
@@ -365,11 +364,11 @@ async def test_runner_rejects_illegal_lifecycle_calls():
 
     rec = await runner.submit("x", work, start=False)
     assert rec.state == "pending" and rec.started_at is None
-    assert (await runner.wait(rec.id, timeout=0.05)).state == "pending"   # 逾時回傳當下的紀錄
+    assert (await wait_task(runner, rec.id, timeout=0.05)).state == "pending"   # 逾時回傳當下的紀錄
     runner.start(rec.id)
     with pytest.raises(ValueError):
         runner.start(rec.id)                      # running → running
-    assert (await runner.wait(rec.id, timeout=2)).state == "completed"
+    assert (await wait_task(runner, rec.id, timeout=2)).state == "completed"
     with pytest.raises(ValueError):
         runner.start(rec.id)                      # completed → running
     assert runner.kill(rec.id) is False
@@ -393,18 +392,18 @@ async def test_kill_running_pending_and_not_yet_started_tasks():
     running = await runner.submit("forever", forever)
     await asyncio.wait_for(entered.wait(), 2)
     assert runner.kill(running.id) is True and running.state == "killed"
-    rec = await runner.wait(running.id, timeout=2)
+    rec = await wait_task(runner, running.id, timeout=2)
     assert rec.state == "killed" and cancelled == [True] and rec.finished_at is not None
     assert runner.kill(running.id) is False
 
     pending = await runner.submit("later", forever, start=False)
-    assert runner.kill(pending.id) is True and (await runner.wait(pending.id, timeout=1)).state == "killed"
+    assert runner.kill(pending.id) is True and (await wait_task(runner, pending.id, timeout=1)).state == "killed"
     with pytest.raises(ValueError):
         runner.start(pending.id)
 
     early = await runner.submit("early", forever)   # 協程還沒開始就被 kill
     assert runner.kill(early.id) is True
-    assert (await runner.wait(early.id, timeout=1)).state == "killed"
+    assert (await wait_task(runner, early.id, timeout=1)).state == "killed"
 
     last = await runner.submit("shutdown", forever)
     await runner.shutdown()
@@ -512,10 +511,10 @@ async def test_agent_background_returns_task_id_and_reports_later(tmp_path):
     assert done_of(events).stop_reason == "end_turn"           # 父 agent 沒等背景子 agent
 
     runner = ctx.services.background_tasks
-    rec = runner.get("task_1")
+    rec = task_record(runner, "task_1")
     assert rec.state == "running" and (rec.depth, rec.owner) == (1, "lead")
     gate.set()
-    rec = await runner.wait("task_1", timeout=5)
+    rec = await wait_task(runner, "task_1", timeout=5)
     assert rec.state == "completed" and "bg report" in rec.result
 
     events = await collect(query("繼續", ctx))
@@ -539,7 +538,7 @@ async def test_background_subagent_cannot_ask_user_for_permission(tmp_path):
         return PermissionResult(True)
 
     await collect(query("x", ctx, can_use_tool=answer))
-    rec = await ctx.services.background_tasks.wait("task_1", timeout=5)
+    rec = await wait_task(ctx.services.background_tasks, "task_1", timeout=5)
     assert rec.state == "completed" and asked == [] and not (tmp_path / "bg.txt").exists()
     await ctx.services.background_tasks.shutdown()
 
@@ -568,17 +567,17 @@ async def test_runner_reassign_moves_unfinished_and_undelivered_tasks():
         return "ok"
 
     delivered = await runner.submit("a", work, owner="sub1")
-    await runner.wait(delivered.id, timeout=2)
+    await wait_task(runner, delivered.id, timeout=2)
     assert runner.drain("sub1") == [delivered]                 # 已經通知過
     undelivered = await runner.submit("b", work, owner="sub1")
-    await runner.wait(undelivered.id, timeout=2)
+    await wait_task(runner, undelivered.id, timeout=2)
     unfinished = await runner.submit("c", work, owner="sub1", start=False)
     other = await runner.submit("d", work, owner="alice", start=False)
     assert runner.reassign("sub1", "lead") == [undelivered.id, unfinished.id]
     assert [r.owner for r in (delivered, undelivered, unfinished, other)] == ["sub1", "lead", "lead", "alice"]
     assert runner.drain("lead") == [undelivered] and runner.drain("sub1") == []
     runner.start(unfinished.id)
-    await runner.wait(unfinished.id, timeout=2)
+    await wait_task(runner, unfinished.id, timeout=2)
     assert runner.drain("lead") == [unfinished]                # 之後才結束的任務也送到新的 owner
     assert runner.reassign("lead", "lead") == []
     await runner.shutdown()
@@ -598,10 +597,10 @@ async def test_grandchild_background_report_reaches_lead_after_child_ends(tmp_pa
     report = [r for r in of(events, ev.ToolResult) if r.agent == "lead"][0].content
     assert "task_1" in report and "handed over to you" in report
     runner = ctx.services.background_tasks
-    assert runner.get("task_1").owner == "lead" and runner.get("task_1").state == "running"
+    assert task_record(runner, "task_1").owner == "lead" and task_record(runner, "task_1").state == "running"
 
     gate.set()
-    rec = await runner.wait("task_1", timeout=5)
+    rec = await wait_task(runner, "task_1", timeout=5)
     assert rec.state == "completed" and "leaf report" in rec.result
     await collect(query("繼續", ctx))
     injected = lead.requests[-1][-1]["content"]
@@ -622,11 +621,11 @@ async def test_background_chain_hands_reports_up_past_ended_parents(tmp_path):
     await collect(query("x", ctx))             # sub1 結束：task_1 轉給 lead
     runner = ctx.services.background_tasks
     g_b.set()
-    assert (await runner.wait("task_1", timeout=5)).state == "completed"
-    second = runner.get("task_2")                              # sub1.sub2 派出、它結束時轉給 task_1 目前的 owner
+    assert (await wait_task(runner, "task_1", timeout=5)).state == "completed"
+    second = task_record(runner, "task_2")                              # sub1.sub2 派出、它結束時轉給 task_1 目前的 owner
     assert second is not None and second.depth == 3 and second.owner == "lead"
     g_c.set()
-    assert (await runner.wait("task_2", timeout=5)).state == "completed"
+    assert (await wait_task(runner, "task_2", timeout=5)).state == "completed"
     await collect(query("繼續", ctx))
     injected = lead.requests[-1][-1]["content"]
     assert '<background-task-done id="task_1"' in injected and '<background-task-done id="task_2"' in injected
@@ -649,7 +648,7 @@ async def test_two_same_named_agents_keep_separate_task_queues(tmp_path):
     events = await collect(query("x", ctx))
     assert of(events, ev.SubagentSpawned)[0].name == "sub1" and rec.owner == mate.scope.task_owner
     runner.start(rec.id)
-    await runner.wait(rec.id, timeout=2)
+    await wait_task(runner, rec.id, timeout=2)
     assert runner.drain("lead") == [] and runner.drain(mate.scope.task_owner) == [rec]
 
 

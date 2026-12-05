@@ -4,6 +4,7 @@ import pytest
 
 from penna.task import runner as task_runner
 from penna.task.runner import BackgroundTaskRunner
+from .runner_helpers import wait_task, task_record
 
 
 async def _report() -> str:
@@ -14,7 +15,7 @@ async def _run_to_completion(runner: BackgroundTaskRunner, count: int, owner: st
     ids = []
     for _ in range(count):
         record = await runner.submit("work", _report, owner=owner)
-        await runner.wait(record.id, timeout=5)
+        await wait_task(runner, record.id, timeout=5)
         ids.append(record.id)
     return ids
 
@@ -25,7 +26,7 @@ async def test_delivered_task_records_are_forgotten_beyond_the_kept_limit(monkey
     runner = BackgroundTaskRunner()
     ids = await _run_to_completion(runner, 8)
     assert [r.id for r in runner.drain("lead")] == ids
-    assert [runner.get(i) is not None for i in ids] == [False] * 5 + [True] * 3
+    assert [task_record(runner, i) is not None for i in ids] == [False] * 5 + [True] * 3
 
 
 @pytest.mark.asyncio

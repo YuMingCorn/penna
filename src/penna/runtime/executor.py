@@ -150,7 +150,6 @@ class EventQueue:
         self._overflow: deque[Any] = deque()
         self._space = asyncio.Event()
         self._space.set()
-        self.high_water = 0
 
     def __len__(self) -> int:
         return self._queue.qsize() + len(self._overflow)
@@ -166,7 +165,6 @@ class EventQueue:
                 self._queue.put_nowait(event)
             except asyncio.QueueFull:
                 self._overflow.append(event)
-        self.high_water = max(self.high_water, len(self))
         if self.maxsize and self._queue.full():
             self._space.clear()
 
@@ -280,7 +278,6 @@ class StreamingToolExecutor:
         self.agent_name = agent.scope.name
         self.origin = HookOrigin(self.session, agent.scope.name, agent.scope.depth)
         self.hook_stop: list[str] = []
-        self.started_early = 0           # 在串流中就開始執行的工具數
         self.tctx = ToolContext(workdir=agent.scope.workdir, agent_name=agent.scope.name, jobs=agent.services.jobs,
                                 emit=self.queue.put, aemit=self.queue.aput, can_use_tool=can_use_tool,
                                 agent=agent, session=self.session, turn=turn, child_env=agent.services.child_env,
@@ -331,7 +328,6 @@ class StreamingToolExecutor:
         if not ok or self._closed or tool is None or p.run_args is None:
             return False
         p.task = asyncio.ensure_future(self._run_tool(tool, p.run_args, self._call_ctx(p.id, p.name)))
-        self.started_early += 1
         return True
 
     async def _prepare(self, p: _Prepared) -> None:

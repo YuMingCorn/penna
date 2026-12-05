@@ -166,8 +166,6 @@ async def test_usage_and_tokens_alias_include_per_agent_ledger(tmp_path):
     app = make_app(tmp_path)
     u = app.agent.scope.usage
     u.call(1200, 300)
-    u.turn({"prompt_tokens": 1200, "completion_tokens": 300}, turns=1, tool_calls=2, duration_s=1.0,
-           stop_reason="end_turn")
     u.request({"prompt_tokens": 1200, "completion_tokens": 300, "last_prompt_tokens": 1200}, 1,
               "end_turn", duration_s=2.5)
     u.child("classifier").call(50, 5)

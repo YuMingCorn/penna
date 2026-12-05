@@ -118,7 +118,6 @@ async def test_the_tool_limit_holds_when_an_early_started_call_is_not_reused(tmp
             events.append(ev.ToolCallArgsDelta(index=i - 1, text=" "))
     agent = make_agent(tmp_path, FakeModel(events, text("done")), tools=[probe_tool(peak, seconds=0.1)])
     await run_all(agent)
-    assert agent.scope.usage.telemetry["tools_started_early"] == 8
     assert peak.total == 18 and peak.peak == 8      # 8 次提早啟動（沒被認領）＋ 10 次正式執行
 
 
@@ -404,7 +403,6 @@ async def test_the_fourth_identical_failing_call_is_refused_even_on_the_early_st
              for n in range(4)] + [text("stop")]
     agent = make_agent(tmp_path, FakeModel(*turns), tools=[failing_tool(runs, lambda a: a["i"] == 1)])
     outcomes = results(await run_all(agent), "Probe")
-    assert agent.scope.usage.telemetry["tools_started_early"] == 3  # 前三輪的 {"i": 1} 都是提早啟動的
     assert runs.count({"i": 1}) == 3 and len(runs) == 7             # 第四輪的 {"i": 1} 沒有執行，{"i": 13} 有
     assert outcomes[6].content.startswith("Error: [circuit_open] tool=Probe consecutive_failures=3")
     assert outcomes[7].content == "fixed"

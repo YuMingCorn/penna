@@ -127,7 +127,7 @@ async def test_maybe_launch_is_idempotent_per_index(tmp_path):
     assert ex.maybe_launch(0, "c0", "Read", '{"x": "1"}') is True
     events = await _drain(ex, [_call(0)])
     assert _results_of(events)[0].content == "ran Read 1"
-    assert ex.started_early == 1
+    assert len(_results_of(events)) == 1
 
 
 @pytest.mark.asyncio
@@ -137,7 +137,6 @@ async def test_chained_early_launches_wait_for_previous_decision(tmp_path):
     assert ex.maybe_launch(1, "c1", "Read", '{"x": "b"}')
     events = await _drain(ex, [_call(0, raw='{"x": "a"}'), _call(1, raw='{"x": "b"}')])
     assert [r.content for r in _results_of(events)] == ["ran Read a", "ran Read b"]
-    assert ex.started_early == 2
 
 
 @pytest.mark.asyncio
@@ -158,7 +157,6 @@ async def test_early_prepared_call_that_needs_permission_runs_nothing_early(tmp_
     ex = _make(tmp_path, _tool(), check=ask)  # no can_use_tool -> non-interactive denial
     assert ex.maybe_launch(0, "c0", "Read", '{"x": "1"}')
     events = await _drain(ex, [_call(0)])
-    assert ex.started_early == 0
     decisions = [e for e in events if isinstance(e, ev.PermissionDecision)]
     assert decisions[0].verdict == "deny" and decisions[0].source == "non_interactive"
     assert _results_of(events)[0].is_error is True

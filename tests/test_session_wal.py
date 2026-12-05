@@ -22,6 +22,7 @@ from penna.tools.base import Tool, ToolContext, obj
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
+from .runner_helpers import wait_task
 
 DONE = ev.Done(final_text="", stop_reason="end_turn", turns=1)
 OTHER = "999-deadbeef"   # 另一個（已經結束的）行程
@@ -292,7 +293,7 @@ async def test_a_background_task_stopped_before_it_started_still_records_its_fin
 
     rec = await runner.submit("Agent sub1: w", never_runs, wal=s.log)
     runner.kill(rec.id)                                  # 同一個時間點就停掉：協程還沒開始
-    await runner.wait(rec.id, 2)
+    await wait_task(runner, rec.id, 2)
     s.record(DONE)
     monkeypatch.setattr(session_module, "PROCESS_ID", "restarted-process")
     assert Session.load(tmp_path, "s1").recovery.orphans == ()

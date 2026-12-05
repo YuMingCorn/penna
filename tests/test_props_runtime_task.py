@@ -18,6 +18,7 @@ from penna.task.runner import BackgroundTaskRunner, TaskLimitError
 from penna.task.store import Task, TaskError, TaskStore
 from penna.task.subagent import agent_tool
 from penna.task.worktree import WorktreeManager
+from .runner_helpers import task_record
 
 PROFILE = settings(max_examples=60, deadline=None, derandomize=True, database=None,
                    suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])
@@ -345,7 +346,7 @@ def test_background_runner_follows_its_state_model_and_delivers_each_result_and_
                     notices.setdefault(new, []).extend(i for i in moved if i in undelivered)
                 assert runner.reassign(old, new) == moved
             for task in model:
-                record = runner.get(task["id"])
+                record = task_record(runner, task["id"])
                 assert record is not None and record.state == task["state"]
             assert runner.live_count() == live()
 
@@ -365,10 +366,10 @@ def test_background_runner_follows_its_state_model_and_delivers_each_result_and_
         for task in model:
             with pytest.raises(ValueError):
                 runner.start(task["id"])
-            assert runner.get(task["id"]).state == task["state"] and not runner.kill(task["id"])
+            assert task_record(runner, task["id"]).state == task["state"] and not runner.kill(task["id"])
         assert Counter(drained) == Counter(t["id"] for t in model)
         for task in model:
-            assert runner.get(task["id"]).state == task["state"] and runner.get(task["id"]).done
+            assert task_record(runner, task["id"]).state == task["state"] and task_record(runner, task["id"]).done
             pairs = [(kind, state) for kind, task_id, state in wal_log if task_id == task["id"]]
             if task["wal"]:
                 assert pairs == [("bg_task_started", ""), ("bg_task_finished", task["state"])]

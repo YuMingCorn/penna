@@ -41,12 +41,10 @@ def _clean_glyph_cache(monkeypatch):
 
 # ---- A. UsageTracker.snapshot() ------------------------------------------
 
-def test_snapshot_aggregates_across_agents_and_copies_last_turn():
+def test_snapshot_aggregates_across_agents():
     ledger = UsageTracker()
     ledger.call(10_000, 1_500)
     ledger.tools(2)
-    ledger.turn({"prompt_tokens": 10_000, "completion_tokens": 1_500},
-                turns=1, tool_calls=2, duration_s=1.2, stop_reason="tool_use")
     ledger.request({"prompt_tokens": 10_000, "completion_tokens": 1_500, "last_prompt_tokens": 10_000},
                    turns=2, stop_reason="end_turn", duration_s=2.5)
 
@@ -63,18 +61,11 @@ def test_snapshot_aggregates_across_agents_and_copies_last_turn():
     assert snap["tool_calls"] == 3
     assert snap["requests"] == 2
     assert snap["last_prompt_tokens"] == 10_000      # 每個 agent 自己上一次呼叫的 prompt，不被子 agent 的呼叫蓋掉
-    assert snap["last_turn"]["agent"] == "lead"
-
-    # last_turn 必須是複本，改快照不影響帳本內部狀態
-    snap["last_turn"]["agent"] = "mutated"
-    assert ledger.last_turn["agent"] == "lead"
 
 
 def test_snapshot_resets_to_zero():
     ledger = UsageTracker()
     ledger.call(5_000, 800)
-    ledger.turn({"prompt_tokens": 5_000, "completion_tokens": 800},
-                turns=1, tool_calls=1, duration_s=0.5, stop_reason="end_turn")
     ledger.request({"prompt_tokens": 5_000, "completion_tokens": 800}, turns=1, stop_reason="end_turn")
 
     ledger.reset()
@@ -88,7 +79,6 @@ def test_snapshot_resets_to_zero():
         "requests": 0,
         "turns": 0,
         "tool_calls": 0,
-        "last_turn": {},
         "last_prompt_tokens": 0,
         "last_request_s": 0.0,
     }

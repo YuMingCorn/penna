@@ -260,7 +260,6 @@ async def test_early_launch_waits_when_an_argument_needs_converting_and_finish_c
     events = await drain(ex, [pending(0, "Count", '{"n": "5"}')])
     assert seen == [{"n": 5}] and type(seen[0]["n"]) is int
     assert results(events)[0].content == "counted 5" and not results(events)[0].is_error
-    assert ex.started_early == 0
 
 
 @pytest.mark.asyncio
@@ -269,7 +268,7 @@ async def test_early_launch_still_starts_a_call_whose_arguments_are_already_vali
     ex = executor(tmp_path, tool)
     assert ex.maybe_launch(0, "c0", "Count", '{"n": 5, "label": "x"}') is True
     events = await drain(ex, [pending(0, "Count", '{"n": 5, "label": "x"}')])
-    assert ex.started_early == 1 and results(events)[0].content == "counted 5"
+    assert len(seen) == 1 and results(events)[0].content == "counted 5"
 
 
 @pytest.mark.asyncio

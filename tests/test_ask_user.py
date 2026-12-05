@@ -26,6 +26,7 @@ from .test_cov_cli_commands import drive, isolated_env  # noqa: F811
 from .test_input_layer import make_console
 from .test_web import lines, running  # noqa: F811
 from .agent_factory import make_agent
+from .runner_helpers import wait_task
 
 TIMEOUT_S = 10   # 沒有回答者時工具必須馬上回來；掛住就是 bug，不能讓測試跟著掛
 
@@ -510,7 +511,7 @@ async def test_a_background_subagent_has_no_ask_tool_and_a_call_gets_the_fallbac
     ctx, session = make(tmp_path, RoutedModel(lead, sub), ask_user=reply, subagents=True)
 
     await run(ctx, session)
-    rec = await ctx.services.background_tasks.wait("task_1", timeout=TIMEOUT_S)
+    rec = await wait_task(ctx.services.background_tasks, "task_1", timeout=TIMEOUT_S)
 
     assert rec.state == "completed" and asked == []
     assert "AskUser" not in sent_tools(sub, 0)
@@ -553,7 +554,7 @@ async def test_a_subagent_that_cannot_ask_is_told_to_report_the_blocker_and_the_
 
     await run(ctx, session)
     if background:
-        await ctx.services.background_tasks.wait("task_1", timeout=TIMEOUT_S)
+        await wait_task(ctx.services.background_tasks, "task_1", timeout=TIMEOUT_S)
         await ctx.services.background_tasks.shutdown()
 
     prompt = system_prompt(sub)

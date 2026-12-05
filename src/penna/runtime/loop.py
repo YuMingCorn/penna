@@ -756,8 +756,6 @@ class TurnRunner:
         prompt = self.usage_total["prompt_tokens"] - turn.usage_base[0]
         completion = self.usage_total["completion_tokens"] - turn.usage_base[1]
         duration = time.perf_counter() - turn.started
-        self.agent.scope.usage.turn({"prompt_tokens": prompt, "completion_tokens": completion}, turns=self.turns,
-                                    tool_calls=tool_calls, duration_s=duration, stop_reason=stop_reason)
         return self.out(ev.TurnEnd(turn=turn.index, stop_reason=stop_reason, prompt_tokens=prompt,
                                    completion_tokens=completion, tool_calls=tool_calls, duration_s=duration))
 
@@ -775,8 +773,6 @@ class TurnRunner:
                 yield e.event
             else:
                 yield self.out(e)
-        if turn.executor.started_early:
-            usage.count("tools_started_early", turn.executor.started_early)
         turn.hook_stop = turn.executor.hook_stop[0] if turn.executor.hook_stop else None
         for c in calls:
             self.session.append(self._tool_message(c))

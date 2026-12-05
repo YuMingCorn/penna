@@ -440,14 +440,10 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
 
 
 class TracedModel:
-    """包住輔助角色的模型（壓縮、記憶挑選、權限分類器、prompt hook）：每次 stream 把完整請求與回應寫進 requests/。
-    其餘屬性照原模型。"""
+    """包住輔助角色的模型（壓縮、記憶挑選、權限分類器、prompt hook）：每次 stream 把完整請求與回應寫進 requests/；只提供 stream。"""
 
     def __init__(self, model: Any, trace: Trace, role: str, agent: str) -> None:
         self._model, self._trace, self._role, self._agent = model, trace, role, agent
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._model, name)
 
     def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> AsyncIterator[Any]:
         return trace_stream(self._trace, self._model.stream(messages, tools), agent=self._agent, role=self._role,

@@ -616,17 +616,14 @@ QUEUE_OPS = st.lists(st.one_of(st.tuples(st.just("put"), st.integers()), st.tupl
 def test_event_queue_never_blocks_keeps_order_and_bounds_its_inner_queue(maxsize, ops):
     queue = EventQueue(maxsize)
     model: deque[int] = deque()
-    peak = 0
     for op, value in ops:
         if op == "put":
             queue.put(value)
             model.append(value)
         elif model:
             assert queue.get_nowait() == model.popleft()
-        peak = max(peak, len(model))
         assert len(queue) == len(model) and queue.empty() == (not model)
         assert maxsize == 0 or queue._queue.qsize() <= maxsize
-    assert queue.high_water == peak
     drained = []
     while not queue.empty():
         drained.append(queue.get_nowait())

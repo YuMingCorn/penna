@@ -57,9 +57,6 @@ class TaskRecord:
     def done(self) -> bool:
         return self.state in TERMINAL_STATES
 
-    def summary(self) -> str:
-        """一行狀態摘要，例如 `task_1 [running] research API`。"""
-        return f"{self.id} [{self.state}] {self.name}"
 
 
 DEFAULT_BACKGROUND_TASKS = 8
@@ -84,9 +81,6 @@ class BackgroundTaskRunner:
         self._delivered: deque[str] = deque()
 
     # ---- 查詢 ---------------------------------------------------------------
-
-    def get(self, task_id: str) -> TaskRecord | None:
-        return self._records.get(task_id)
 
     def live_count(self) -> int:
         """還沒結束（pending 或 running）的任務數。"""
@@ -169,20 +163,6 @@ class BackgroundTaskRunner:
         else:
             self._settle(rec)
         return True
-
-    async def wait(self, task_id: str, timeout: float | None = None) -> TaskRecord:
-        """等任務結束後回傳紀錄；timeout 到了還沒結束就回傳當下的紀錄（呼叫端看 `.done`）。
-        pending 且沒人呼叫 start 的任務不會自己結束。"""
-        rec = self._require(task_id)
-        finished = self._finished[task_id]
-        if timeout is None:
-            await finished.wait()
-        else:
-            try:
-                await asyncio.wait_for(finished.wait(), timeout)
-            except asyncio.TimeoutError:
-                pass
-        return rec
 
     async def shutdown(self) -> None:
         """kill 所有還沒結束的任務，並等它們的協程收尾。"""

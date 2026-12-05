@@ -40,7 +40,6 @@ class UsageTracker:
     children: dict[str, UsageTracker] = field(default_factory=dict, repr=False)
     telemetry: dict[str, int] = field(default_factory=dict)   # 自己加上底下所有 tracker 的合計
     last_request: dict[str, Any] = field(default_factory=dict)
-    last_turn: dict[str, Any] = field(default_factory=dict)
     last_prompt_tokens: int = 0   # 這個 agent 自己上一次呼叫的 prompt_tokens（上下文估計的錨點）
     compactions: int = 0
     truncation_warned: set[str] = field(default_factory=set)   # 根才用：已提醒過「疑似被引擎截斷」的節點
@@ -90,18 +89,6 @@ class UsageTracker:
         for node in self._chain():
             node.telemetry[key] = node.telemetry.get(key, 0) + n
 
-    def turn(self, usage: dict[str, int], *, turns: int, tool_calls: int, duration_s: float, stop_reason: str) -> None:
-        """一輪結束時記錄該輪的 token 與耗時（usage 是該輪的增量，不是累計）。"""
-        self.last_turn = {
-            "agent": self.name,
-            "turn": turns - 1,
-            "prompt_tokens": usage.get("prompt_tokens", 0),
-            "completion_tokens": usage.get("completion_tokens", 0),
-            "tool_calls": tool_calls,
-            "duration_s": duration_s,
-            "stop_reason": stop_reason,
-        }
-
     def request(self, usage: dict[str, int], turns: int, stop_reason: str, *, duration_s: float = 0.0) -> None:
         self.own.requests += 1
         self.own.turns += turns
@@ -129,7 +116,6 @@ class UsageTracker:
         self.children.clear()
         self.telemetry.clear()
         self.last_request = {}
-        self.last_turn = {}
         self.last_prompt_tokens = 0
         self.compactions = 0
 
@@ -150,7 +136,6 @@ class UsageTracker:
     def snapshot(self) -> dict[str, Any]:
         """純資料的即時用量快照（給狀態列與 UI 使用，不依賴 Rich）：整棵樹的合計加上自己上一輪。"""
         out: dict[str, Any] = dict(self.totals())
-        out["last_turn"] = dict(self.last_turn)
         out["last_prompt_tokens"] = self.last_prompt_tokens
         out["last_request_s"] = float(self.last_request.get("duration_s") or 0.0)   # 上一次請求花的秒數（finalize 記的，和 Done 同一個值）
         return out
