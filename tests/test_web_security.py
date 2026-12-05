@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Awaitable
 
 import httpx
 import pytest
+
+from penna.runtime import events as ev
 
 from .fake import call, text
 from .test_web import lines, running  # noqa: F401
@@ -90,3 +93,73 @@ async def test_ask_needs_a_string_prompt(running, prompt):
 async def test_answer_needs_a_string_id(running, card_id):
     app, client = await running()
     assert (await post_answer(client, id=card_id, allow=True)).status_code == 400
+
+
+def permission_request(card_id: str, tool: str) -> ev.PermissionRequest:
+    return ev.PermissionRequest(tool_call_id=card_id, tool=tool, args={}, reason="需要確認")
+
+
+def user_question(card_id: str) -> ev.UserQuestion:
+    return ev.UserQuestion(tool_call_id=card_id, questions=[ev.Question(header="顏色", question="哪一個？")])
+
+
+async def wait_until(condition, seconds: float = 2.0) -> None:
+    deadline = asyncio.get_running_loop().time() + seconds
+    while not condition():
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+
+async def settle(*tasks: asyncio.Future, seconds: float = 2.0) -> None:
+    done, waiting = await asyncio.wait(tasks, timeout=seconds)
+    for task in waiting:
+        task.cancel()
+    assert not waiting, "a waiting confirmation was left unanswered"
+
+
+@pytest.mark.asyncio
+async def test_two_confirmations_with_one_id_are_both_refused_so_one_click_cannot_release_the_other(running):
+    app, client = await running()
+    harmless = asyncio.ensure_future(app._can_use_tool(permission_request("dup", "Write")))
+    await wait_until(lambda: "dup" in app.pending)
+    dangerous = asyncio.ensure_future(app._can_use_tool(permission_request("dup", "Bash")))
+    clicked_allow = await post_answer(client, id="dup", allow=True)
+    await settle(harmless, dangerous)
+    assert clicked_allow.status_code == 404
+    assert [harmless.result().allow, dangerous.result().allow] == [False, False]
+    assert not app.pending
+
+
+@pytest.mark.asyncio
+async def test_a_question_and_a_confirmation_with_one_id_are_both_refused(running):
+    app, client = await running()
+    card = asyncio.ensure_future(app._can_use_tool(permission_request("dup", "Bash")))
+    await wait_until(lambda: "dup" in app.pending)
+    question = asyncio.ensure_future(app._ask_user(user_question("dup")))
+    clicked_allow = await post_answer(client, id="dup", allow=True)
+    await settle(card, question)
+    assert clicked_allow.status_code == 404
+    assert card.result().allow is False and question.result() is None
+    assert not app.pending and not app.questions
+
+
+@pytest.mark.asyncio
+async def test_two_questions_with_one_id_are_both_left_unanswered(running):
+    app, client = await running()
+    first = asyncio.ensure_future(app._ask_user(user_question("dup")))
+    await wait_until(lambda: "dup" in app.questions)
+    second = asyncio.ensure_future(app._ask_user(user_question("dup")))
+    await settle(first, second)
+    assert first.result() is None and second.result() is None
+    assert not app.questions
+
+
+@pytest.mark.asyncio
+async def test_an_id_can_be_reused_once_its_confirmation_is_answered(running):
+    app, client = await running()
+    for allow in (True, False):
+        card = asyncio.ensure_future(app._can_use_tool(permission_request("again", "Write")))
+        await wait_until(lambda: "again" in app.pending)
+        assert (await post_answer(client, id="again", allow=allow)).status_code == 200
+        await settle(card)
+        assert card.result().allow is allow

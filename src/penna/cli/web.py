@@ -32,6 +32,7 @@ from .web_page import PAGE
 MAX_HEADER_BYTES = 64 * 1024
 MAX_BODY_BYTES = 50 * 1024 * 1024     # 上傳檔案上限
 PERMISSION_TIMEOUT_S = 600             # 確認對話框沒人回應時，當成拒絕
+DUPLICATE_ID_REASON = "同一個編號同時有兩個確認在等，無法分辨使用者回答的是哪一個，所以都拒絕"
 UPLOAD_PROBE = Tool("Write", "", {}, run=None, kind="edit", path_arg="file_path")
 _BAD_NAME_CHARS = set('/\\:*?"<>|') | {chr(c) for c in range(32)}
 _DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
@@ -287,27 +288,49 @@ class WebApp:
 
     # ── 問答與確認 ────────────────────────────────────────────────
 
+    def _id_is_waiting(self, key: str) -> bool:
+        question = self.questions.get(key)
+        return any(f is not None and not f.done() for f in (self.pending.get(key), question and question.future))
+
+    def _refuse_waiting(self, key: str) -> None:
+        card = self.pending.get(key)
+        if card is not None and not card.done():
+            card.set_result(PermissionResult(False, DUPLICATE_ID_REASON))
+        question = self.questions.get(key)
+        if question is not None and not question.future.done():
+            question.future.set_result(None)
+
     async def _can_use_tool(self, req: ev.PermissionRequest) -> PermissionResult:
+        key = req.tool_call_id
+        if self._id_is_waiting(key):
+            self._refuse_waiting(key)
+            return PermissionResult(False, DUPLICATE_ID_REASON)
         future = asyncio.get_running_loop().create_future()
-        self.pending[req.tool_call_id] = future
+        self.pending[key] = future
         try:
             return await asyncio.wait_for(future, PERMISSION_TIMEOUT_S)
         except asyncio.TimeoutError:
             return PermissionResult(False, "沒有人回應確認對話框")
         finally:
-            self.pending.pop(req.tool_call_id, None)
+            if self.pending.get(key) is future:
+                del self.pending[key]
 
     async def _ask_user(self, q: ev.UserQuestion) -> list[ev.QuestionAnswer] | None:
         """AskUser 的問題已經以 user_question 事件送到頁面；等頁面用 /answer 一次送回所有題目的回答。
         整組題目共用一個逾時（和確認對話框一樣），逾時算每一題都沒有回答。"""
+        key = q.tool_call_id
+        if self._id_is_waiting(key):
+            self._refuse_waiting(key)
+            return None
         future = asyncio.get_running_loop().create_future()
-        self.questions[q.tool_call_id] = PendingQuestion(q, future)
+        entry = self.questions[key] = PendingQuestion(q, future)
         try:
             return await asyncio.wait_for(future, PERMISSION_TIMEOUT_S)
         except asyncio.TimeoutError:
             return None
         finally:
-            self.questions.pop(q.tool_call_id, None)
+            if self.questions.get(key) is entry:
+                del self.questions[key]
 
     async def _ask(self, req, reader, writer) -> None:
         prompt = string_field(req.json(), "prompt").strip()
