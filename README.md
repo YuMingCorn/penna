@@ -27,7 +27,7 @@ User -> cli/app.py, cli/screen.py, cli/web.py -> runtime/loop.query() -> model s
 ```text
 src/penna/                  Installable Python package
 ├── __init__.py __main__.py Public library API (query, Agent, Event) and CLI entry
-├── runtime/                Agent loop, typed events, hooks, usage ledger, audit log, post-edit checks
+├── runtime/                Agent loop (TurnRunner), the Agent object, typed events, run limits and token budget, hooks, usage ledger, audit log, post-edit checks
 ├── model/                  httpx SSE client (Strata, llama.cpp, Ollama, vLLM), ModelPool, sampling, thinking, classifier
 ├── context/                Config, layered and managed settings, prompt profiles, AGENTS.md, skills, memory, compaction, sessions
 ├── permission/             Six-mode rule engine, protected files, Bash policy, workspace trust gate, git-tree checkpoints
@@ -58,7 +58,7 @@ scripts/verify.py           Fast test loop while you change code; --full is the 
 | Model errors | When a model call fails, penna says in plain Chinese what happened and what to do, then gives the technical detail for IT. Passwords in URLs are masked. | `model/client.py` |
 | Tools | With default settings, the `coding` profile registers tools for files, Bash with background jobs, web fetch, Playwright browser, AST symbols, skills, memory, tasks, subagents, worktree merges, and the Office tools below. `SymbolOutline` and `RepoMap` load on demand through `ToolSearch`. A deny rule without a scope, such as `"Bash"`, hides that tool from the model. | `tools/` |
 | Office documents | `Read` reads `.xlsx`, `.docx`, `.pptx`, and `.pdf` files, and text in Big5 or UTF-16. `WriteSpreadsheet` creates Excel files and `WriteDocument` creates Word files. `UpdateSpreadsheet` writes changes into a copy of a workbook and leaves the source file unchanged. `AggregateCells` computes exact totals, filtered sums, and group subtotals without Bash. | `tools/documents.py`, `tools/spreadsheet.py`, `tools/spreadsheet_update.py`, `tools/spreadsheet_calc.py`, `tools/document_write.py` |
-| Assistant profiles | `profile=office` replaces the coding prompt with one for accounting and admin staff and drops the task and worktree tools. `coding` is the default. | `context/prompt.py`, `cli/app.py` |
+| Assistant profiles | `profile=office` replaces the coding prompt with one for accounting and admin staff and drops the task and worktree tools. It also sends the four Office tools on every turn, which `coding` loads on demand through `ToolSearch`. `coding` is the default. | `context/prompt.py`, `cli/app.py` |
 | Permission governance | Combines allow, ask, and deny rules, a hard deny list, a read-only command whitelist, and six modes (`default`, `acceptEdits`, `plan`, `bypassPermissions`, `dontAsk`, `auto`). Edits to `.git`, `.env`, `AGENTS.md`, and `.agent/` (except `worktrees/` and `plans/`) ask in `default`, `acceptEdits`, and `auto` mode, and **Always allow** does not cover them. **Always allow** on an ordinary edit adds `Edit(./**)`, which covers only the workspace. | `permission/engine.py`, `model/classifier.py`, `context/settings.py` |
 | Managed settings and audit log | IT places a managed settings file at a fixed path. It pins model and config keys, adds deny rules, disables permission modes, and can require a JSON Lines audit log of every tool call. If the file cannot be read, penna does not start. `penna admin check` validates the file before you deploy it. | `context/settings.py`, `runtime/audit.py`, `cli/admin.py` |
 | Browser UI | `penna web` serves a page on `127.0.0.1` with a random token per launch. It runs the same agent, permission rules, and audit log as the terminal. Uploads and downloads also obey the permission rules. `penna web --shortcut` puts a desktop shortcut for a folder on Windows. | `cli/web.py`, `cli/web_page.py`, `cli/shortcut.py` |
@@ -108,6 +108,17 @@ uv run penna web --workdir D:\code\your-folder
 
 Your model endpoint must support streaming OpenAI-compatible `/chat/completions` and function calling. Set `AGENT_CONTEXT_TOKENS` in `.env` to match your server `--context` limit. At startup, penna queries `/props` and warns if the values differ.
 
+### Upgrading from 0.0.21 or earlier
+
+Version 0.0.22 to 0.0.33 rebuilt the runtime. Check these items when you upgrade:
+
+- **Hooks.** `settings.json` hooks accept only five events: `before_tool`, `after_tool`, `after_edit`, `on_stop`, and `on_error`. Old names such as `PreToolUse`, `PostToolUse`, and `Stop` are not loaded, and penna shows an error at startup. Rename `PreToolUse` to `before_tool`, `PostToolUse` to `after_tool` (or `after_edit` when the hook only needs to run after a file edit), and `Stop` to `on_stop`. The other old events have no replacement.
+- **Hook types.** The `agent` hook type is removed. Use `command`, `http`, or `prompt`.
+- **Team.** The team feature is removed: the `SpawnTeammate`, `SendMessage`, and `TeamStatus` tools, the `/team` command, `AGENT_TEAM`, `AGENT_TEAM_MAX_MEMBERS`, and the `teammate` model role. penna ignores `teammate` in `models.routing` and reports it as an error in `models.sampling`.
+- **Token budget.** `AGENT_MAX_QUERY_TOKENS=0` now means automatic (the context window × 100, or 5 million when the window is unknown). It no longer means unlimited.
+- **Python API.** `AgentContext` is now `Agent`, built with `Agent.create(...)`. `query()` takes the agent (`query(prompt, agent, can_use_tool=...)`) instead of `ctx=` and `session=`.
+- **Behaviour.** With one model node, a broken stream is now sent again up to 2 times. The first repetition loop in a request is cut and the model answers again with a warning; only a second loop in a row stops the request.
+
 ## 4. CLI flags and slash commands
 
 Flags: `--init`, `-p` / `--print`, `--output-format text|json|stream-json`, `--workdir`, `--mode`, `--base-url`, `--model`, `--api-key`, `--continue`, `--resume ID`, `--no-thinking`, `--tui` / `--no-tui`, `--trust`, `--web`, `--port`, `--no-browser`, `--shortcut`, `--version`.
@@ -141,11 +152,42 @@ Permission modes (rule checks always run before the mode default):
 
 A managed settings file can disable any mode except `default` and `plan`. penna then treats a disabled mode as `default`.
 
+### Python library
+
+The same package works as a library. `query()` yields the same typed events that the CLI renders:
+
+```python
+import asyncio
+from pathlib import Path
+from penna import Agent, PermissionResult, query
+from penna.model.client import OpenAIModel
+from penna.context.session import Session
+
+async def main():
+    workdir = Path(".")
+    model = OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local")
+    agent = Agent.create(workdir, model, Session.create(workdir))
+
+    async def can_use_tool(req):              # req: events.PermissionRequest
+        return PermissionResult(allow=True)   # or PermissionResult(False, "reason")
+
+    try:
+        async for event in query("Fix the tests", agent, can_use_tool=can_use_tool):
+            print(event.type, event.to_dict())
+    finally:
+        await agent.services.aclose()
+
+asyncio.run(main())
+```
+
+An `Agent` has three parts. `agent.config` (`RunConfig`) is the frozen settings: permission mode, turn limit, token budget, and run limits; change it with `agent.reconfigure(...)`. `agent.services` (`RuntimeServices`) holds what the whole agent tree shares: permissions, hooks, the model pool, background work, checkpoints, and the audit log. `agent.scope` (`AgentScope`) holds what each agent owns: its working directory, model, tools, session, and usage. The manual lists the `use_project`, `use_tasks`, `enable_subagents`, `use_browser`, and `use_worktrees` helpers.
+
 ## 5. Documentation map
 
 | Document | Purpose |
 |---|---|
-| [docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) | Package manual covering installation, environment variables, permission rules, managed settings, the audit log, Office files, `penna web`, hooks, and Python API. |
+| [docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) | Package manual covering installation, environment variables, permission rules, managed settings, the audit log, Office files, `penna web`, hooks, model failover, run limits, the session log and crash recovery, and the Python API. |
+| [docs/penna-architecture-surgery-report-2026-12-05.md](docs/penna-architecture-surgery-report-2026-12-05.md) | Before-and-after measurements of the runtime rebuild in 0.0.22 to 0.0.33, with the command output (Traditional Chinese). |
 | [verify-penna/README.md](verify-penna/README.md) | The code audit and post-deploy verification tool for `penna web`, and its known findings. |
 | [CHANGELOG.md](CHANGELOG.md) | One entry per version. |
 
@@ -161,6 +203,10 @@ python scripts/verify.py --full   # before you land: every test in parallel, the
 ```
 
 `scripts/verify.py` sets `PYTHONUTF8=1`. When you call pytest yourself on a Windows cp950 locale, set it first.
+
+CI has two jobs in [.github/workflows/ci.yml](.github/workflows/ci.yml). The `gates` job (Ubuntu, Python 3.13) runs `mypy --strict` on `runtime`, `context`, and `model`, the layering and concurrency-bound tests, the deterministic eval and cassette replay, the SIGKILL crash-recovery test, the run-limit and breaker tests, and the failover tests. The `test-and-package` job runs the full suite with branch coverage, the scorecard, the wheel build, and a clean-venv smoke test (see section 7).
+
+Python 3.11 is the oldest supported version, and some `asyncio` behaviour differs there. Before you land a change to asyncio code, also run the suite on 3.11 (`uv sync --python 3.11 --extra test`).
 
 ## 7. Packaging and distribution
 

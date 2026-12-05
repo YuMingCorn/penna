@@ -37,7 +37,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
 /settings
 ```
 
-純輸入 IP 與埠（例如 `192.168.1.50:8080`）會自動正規化成 `http://192.168.1.50:8080/v1`，畫面顯示時金鑰會自動遮罩。若需要一次設定跨專案預設值，請執行 `penna --init` 編輯 `%USERPROFILE%\.penna\.env`。
+純輸入 IP 與埠（例如 `192.168.1.50:8080`）會自動正規化成 `http://192.168.1.50:8080/v1`，畫面顯示時金鑰會自動遮罩。若需要一次設定跨專案預設值，請執行 `penna setup`（舊名 `--init`）後編輯 `%USERPROFILE%\.penna\.env`。
 
 ### 步驟 3：首次開啟專案的資料夾信任確認
 
@@ -55,7 +55,26 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
 
 在 penna 裡輸入 `/help` 會列出全部斜線指令（`test_commands.py::test_help_lists_every_handler` 檢查清單完整）。
 
-## 4. 測試與驗證金字塔
+## 4. 從 0.0.21 或更早的版本升級
+
+0.0.22 到 0.0.33 重建了執行期。升級時請檢查下列項目：
+
+- **Hooks**：`settings.json` 的 hooks 只接受五個事件：`before_tool`、`after_tool`、`after_edit`、`on_stop`、`on_error`。舊名稱（例如 `PreToolUse`、`PostToolUse`、`Stop`）不會載入，啟動時會顯示錯誤。請把 `PreToolUse` 改成 `before_tool`，`PostToolUse` 改成 `after_tool`（只需要在改檔後執行時用 `after_edit`），`Stop` 改成 `on_stop`。其他舊事件沒有替代。
+- **Hook 類型**：`agent` 類型已移除，改用 `command`、`http` 或 `prompt`。
+- **team 功能**：已移除，包括 `SpawnTeammate`、`SendMessage`、`TeamStatus` 工具、`/team` 指令、`AGENT_TEAM`、`AGENT_TEAM_MAX_MEMBERS`，以及模型角色 `teammate`。`models.routing` 裡的 `teammate` 會被忽略，`models.sampling` 裡的會在啟動時列為錯誤。
+- **token 預算**：`AGENT_MAX_QUERY_TOKENS=0` 現在是「自動」（模型視窗 × 100，視窗未知時 500 萬），不再是不限。
+- **Python 介面**：`AgentContext` 改名 `Agent`，用 `Agent.create(...)` 建立；`query()` 直接收 agent（`query(prompt, agent, can_use_tool=...)`），不再收 `ctx=` 與 `session=`。範例見 [README.md](README.md) 的 Python library 一節。
+- **行為**：只有一個模型節點時，串流中途斷線也會重送，最多 2 次。一次請求裡第一次出現重複迴圈時，penna 截掉重複的回覆，附上警告請模型重答；連續第二次才結束請求。
+
+## 5. 執行上限、崩潰復原與模型備援
+
+- **執行上限**：每個工具呼叫都有時間上限（預設 120 秒，個別工具最多 3600 秒）。同時執行的工具、子 agent 與背景工作都有硬上限，同一個呼叫連續失敗 3 次後直接拒絕。
+- **崩潰復原**：對話存成只往後附加的事件日誌。penna 崩潰或被強制結束後，用 `--continue` 或 `--resume` 接續時，會說明哪些工具沒做完、哪些背景工作的結果不會回來，`/rewind` 也能回到崩潰前的檢查點。
+- **模型備援**：所有模型呼叫（主 agent、子 agent、壓縮、分類器、記憶挑選、prompt hook）都有備援節點。回覆輸出到一半才斷線時，作廢已輸出的部分並重送，最多 2 次。
+
+詳細的預設值與行為見[使用手冊](docs/penna-manual.zh-TW.md)的「執行上限」「對話存檔與崩潰復原」「多個模型節點與 API key」三節。各項改動前後的量測見 [docs/penna-architecture-surgery-report-2026-12-05.md](docs/penna-architecture-surgery-report-2026-12-05.md)。
+
+## 6. 測試與驗證金字塔
 
 測試都在離線狀態執行，不需要真實模型：
 
@@ -65,3 +84,5 @@ python scripts/verify.py --full   # 落地前：平行跑全部測試，再跑 v
 ```
 
 每個改到 `src/penna/` 的 commit 都要升版號：執行 `python scripts/bump_version.py "說明"`，它會升版並在 [CHANGELOG.md](CHANGELOG.md) 加一段。每個 clone 執行一次 `git config core.hooksPath .githooks`，忘了升版的 commit 就會被擋下。
+
+CI 的 `gates` 工作另外檢查 `mypy --strict`（`runtime`、`context`、`model`）、分層與並行上限、確定性 eval 與 cassette 回放、SIGKILL 崩潰復原、執行上限與熔斷、全角色備援。專案支援的最低版本是 Python 3.11，部分 `asyncio` 行為在 3.11 上不同：改到 asyncio 相關程式時，落地前也用 3.11 跑一次測試（`uv sync --python 3.11 --extra test`）。
