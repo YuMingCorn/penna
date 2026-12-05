@@ -29,17 +29,6 @@ if (-not $WheelPath) {
     $WheelPath = $whl.FullName
 }
 
-# The project used to be called giga: remove an old global install so only `penna` is left.
-# Not installed is the normal case: errors are ignored (PowerShell 5.1 turns native stderr into errors under Stop).
-foreach ($tool in @("uv", "pipx")) {
-    if (Get-Command $tool -ErrorAction SilentlyContinue) {
-        try {
-            if ($tool -eq "uv") { & uv tool uninstall giga *> $null } else { & pipx uninstall giga *> $null }
-        } catch {}
-    }
-}
-$global:LASTEXITCODE = 0
-
 Write-Host "Installing penna from $WheelPath ..." -ForegroundColor Cyan
 
 if (Get-Command uv -ErrorAction SilentlyContinue) {
