@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, NamedTuple
 
+from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
 from ..utils.redact import redact_secrets
 
 if TYPE_CHECKING:
@@ -111,8 +112,8 @@ def init_user_env() -> tuple[Path, bool]:
     path = user_env_path()
     if path.exists():
         return path, False
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(env_template(), encoding="utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIR_MODE)
+    create_private_text(path, env_template())
     return path, True
 
 

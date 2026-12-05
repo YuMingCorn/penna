@@ -90,6 +90,7 @@ from typing import Any, AsyncIterator, Iterator
 
 from ..context.config import scrub_error_text
 from ..utils.file_lock import file_lock
+from ..utils.private_files import PRIVATE_DIR_MODE
 
 SCHEMA = 1
 _OPEN: dict[Path, "Trace"] = {}
@@ -200,7 +201,7 @@ class Trace:
     def _open(self, session: Any) -> None:
         events = self.root / "events.jsonl"
         try:
-            self.root.mkdir(parents=True, exist_ok=True)
+            self.root.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIR_MODE)
             if events.is_file():      # 接續對話：序號接在原本最大的序號後面，輸出檔對照表也接回來
                 with ExitStack() as stack:   # 在鎖內讀：別的行程寫到一半的行，不能被當成當掉留下的殘行補上換行
                     try:
