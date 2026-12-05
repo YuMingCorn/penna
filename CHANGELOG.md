@@ -13,6 +13,10 @@
 - 0.0.26、0.0.28、0.0.30 沒有發佈。這三個號碼在開發中途重新編號時跳過，主線上沒有對應的 commit。
 - 0.0.0 以前是改名前的 giga 時期，不在這份紀錄裡。
 
+## 0.0.168
+
+- session load skips a record nested too deeply with a warning instead of crashing
+
 ## 0.0.167
 
 - trace 不再查 WMI 取平台名稱、重複的訊息雜湊沿用上一輪、代理字元的正則只在編碼失敗時才跑，Grep 的 rg 查詢快取，提示的平台名稱不再問系統

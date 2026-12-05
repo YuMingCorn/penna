@@ -363,3 +363,13 @@ def test_switching_to_a_new_conversation_empties_the_checkpoint_list(tmp_path):
     assert [c.id for c in mgr.list()] == [3]
     agent.adopt_session(Session.create(tmp_path, persist=False))
     assert mgr.list() == []
+
+
+def test_a_record_nested_too_deeply_is_skipped_with_a_warning_instead_of_crashing_the_load(tmp_path):
+    path = sessions_dir(tmp_path) / "s1.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'{"kind": "message", "message": {"role": "user", "content": ' + b"[" * 100_000 + b"]" * 100_000 + b"}}\n"
+                     + b'{"kind": "message", "message": {"role": "user", "content": "ok"}}\n')
+    loaded = Session.load(tmp_path, "s1")
+    assert [m["content"] for m in loaded.messages][0] == "ok"
+    assert loaded.recovery.warnings

@@ -36,7 +36,6 @@ src/penna/cli/web.py:PL009:WebApp._download|path.is_file()
 src/penna/cli/history.py:PL012:PennaHistory._scan|json.loads(line)
 src/penna/cli/views.py:PL012:collect_stats|json.loads(line)
 src/penna/context/config.py:PL012:ConfigSpec.coerce|json.loads(raw)
-src/penna/context/session.py:PL012:_read_records|json.loads(line)
 src/penna/context/skill_usage.py:PL012:read_totals|json.loads(line)
 src/penna/permission/trust.py:PL012:TrustStore._read|json.loads(self.path.read_text(encoding="utf-8-sig"))
 src/penna/runtime/trace.py:PL012:_read_from|json.loads(line)
@@ -53,7 +52,6 @@ src/penna/runtime/hooks.py:PL013:HookDispatcher._run_one|time.monotonic() - t0
 
 # PL015 path-search-per-call: speed lane. tools/files.py _grep pays shutil.which("rg") on every call; context/prompt.py pays shutil.which("python") on every system-prompt build. Cache the result.
 src/penna/context/prompt.py:PL015:calculation_python|shutil.which("python")
-src/penna/tools/files.py:PL015:_grep|shutil.which("rg")
 
 # PL016 unicode-line-split-on-protocol-data: context/session.py (C1) and model/client.py (C4, two SSE streams) are the confirmed ones (prove lane); skill_usage, trace, views and mcp parse JSONL or SSE the same way. Retire each by splitting on a newline only.
 src/penna/runtime/trace.py:PL016:_read_from|data.splitlines()

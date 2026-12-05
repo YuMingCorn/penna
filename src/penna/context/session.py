@@ -24,7 +24,6 @@ proc 是寫下紀錄的行程（PROCESS_ID）：背景工作的 id 每個行程�
 from __future__ import annotations
 
 import io
-import json
 import os
 import time
 import uuid
@@ -35,7 +34,7 @@ from typing import Any, Iterator
 
 from ..runtime.events import Event
 from ..runtime.trace import Trace
-from ..utils.json_text import dumps_utf8_safe
+from ..utils.json_text import dumps_utf8_safe, loads_untrusted
 from ..utils.private_files import PRIVATE_FILE_MODE
 
 INTERRUPTED = "Interrupted: the user stopped this tool call before it finished."
@@ -131,8 +130,8 @@ def _parse_records(data: bytes, name: str, warnings: list[str],
         if not line.strip() or _is_unneeded(line, only_prefixes):
             continue
         try:
-            rec = json.loads(line.decode("utf-8", errors="replace"))
-        except json.JSONDecodeError:
+            rec = loads_untrusted(line.decode("utf-8", errors="replace"))
+        except ValueError:
             warnings.append(f"{name} 第 {n} 行不是完整的紀錄，已略過。")
             continue
         if isinstance(rec, dict):
