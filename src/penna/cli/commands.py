@@ -189,9 +189,8 @@ def print_help(console: Console) -> None:
 
 
 @command("/help", "", "顯示說明", "general")
-def cmd_help(app: App, args: str) -> Result:
+def cmd_help(app: App, args: str) -> Result | None:
     print_help(app.console)
-    return Result()
 
 
 @command("/exit", "", "離開（也可按 Ctrl-D）", "general", aliases=("/quit", "/q"))
@@ -201,24 +200,21 @@ def cmd_exit(app: App, args: str) -> Result:
 
 @command("/usage", "", "token 用量與上下文使用率（開啟 Settings 頁的 Usage 分頁）", "info",
          aliases=("/tokens", "/cost"))
-async def cmd_usage(app: App, args: str) -> Result:
+async def cmd_usage(app: App, args: str) -> Result | None:
     if not await open_settings(app, "Usage"):
         _print_all(app, usage_view(app, app.console))
-    return Result()
 
 
 @command("/status", "", "目前模型、模式、上下文等狀態（開啟 Settings 頁的 Status 分頁）", "info")
-async def cmd_status(app: App, args: str) -> Result:
+async def cmd_status(app: App, args: str) -> Result | None:
     if not await open_settings(app, "Status"):
         _print_all(app, status_view(app, app.console))
-    return Result()
 
 
 @command("/stats", "", "這個工作目錄所有對話的累計統計與每日活動（開啟 Settings 頁的 Stats 分頁）", "info")
-async def cmd_stats(app: App, args: str) -> Result:
+async def cmd_stats(app: App, args: str) -> Result | None:
     if not await open_settings(app, "Stats"):
         _print_all(app, stats_view(app, app.console))
-    return Result()
 
 
 def _print_all(app: App, renderables: list) -> None:
@@ -235,7 +231,7 @@ def _list_sessions(workdir: Path) -> list[Path]:
 
 
 @command("/sessions", "", "列出這個工作目錄的對話存檔", "session", aliases=("/ls-sessions",))
-def cmd_sessions(app: App, args: str) -> Result:
+def cmd_sessions(app: App, args: str) -> Result | None:
     c = app.console
     d = sessions_dir(app.agent.scope.workdir)
     files = _list_sessions(app.agent.scope.workdir)
@@ -251,7 +247,6 @@ def cmd_sessions(app: App, args: str) -> Result:
     if len(files) > 20:
         c.print(Text(f"  … 只列最近 20 個（共 {len(files)} 個）", style="dim"))
     c.print(Text("接續：/resume <id>", style="dim"))
-    return Result()
 
 
 async def _switch_session(app: App, new: Session) -> Result:
@@ -268,11 +263,10 @@ async def cmd_new(app: App, args: str) -> Result:
 
 
 @command("/clear", "", "清空目前對話的上下文", "session")
-async def cmd_clear(app: App, args: str) -> Result:
+async def cmd_clear(app: App, args: str) -> Result | None:
     app.agent.scope.session.replace([])
     app.agent.scope.usage.reset()
     app.console.print("已清空目前對話的上下文（存檔仍保留在舊的 compact 紀錄之前）")
-    return Result()
 
 
 @command("/resume", "<id>", "接續指定的對話存檔", "session", interactive_empty=True)
@@ -303,7 +297,7 @@ async def cmd_resume(app: App, args: str) -> Result:
 
 
 @command("/compact", "[指示]", "立刻摘要壓縮目前對話", "session")
-async def cmd_compact(app: App, args: str) -> Result:
+async def cmd_compact(app: App, args: str) -> Result | None:
     if not app.agent.scope.session.messages:
         app.console.print("還沒有對話可以壓縮")
         return Result()
@@ -329,7 +323,6 @@ async def cmd_compact(app: App, args: str) -> Result:
             extra = picked
     async for e in compact_now(app.agent, extra=extra):
         app.renderer.handle(e)
-    return Result()
 
 
 def _plan_path(app: App) -> Path:
@@ -416,7 +409,7 @@ async def cmd_build(app: App, args: str) -> Result:
 
 
 @command("/diff", "[stat]", "檢視目前工作區尚未 commit 的 git diff", "plan")
-def cmd_diff(app: App, args: str) -> Result:
+def cmd_diff(app: App, args: str) -> Result | None:
     """顯示工作區目前尚未 commit 的 git diff（支援 /diff stat）。"""
     import subprocess
     from rich.syntax import Syntax
@@ -444,11 +437,10 @@ def cmd_diff(app: App, args: str) -> Result:
         c.print(section(c, "工作區變更統計（git diff --stat）", Text(out)))
     else:
         c.print(section(c, "工作區變更（git diff）", Syntax(out, "diff", theme="ansi_dark", word_wrap=False)))
-    return Result()
 
 
 @command("/mcp", "[status|reconnect]", "檢視或重新連線設定好的 MCP 伺服器", "config")
-async def cmd_mcp(app: App, args: str) -> Result:
+async def cmd_mcp(app: App, args: str) -> Result | None:
     """檢視或重新連線設定好的 MCP 伺服器。"""
     c = app.console
     mgr = app.agent.services.mcp
@@ -477,11 +469,10 @@ async def cmd_mcp(app: App, args: str) -> Result:
     c.print(section(c, "MCP 伺服器狀態",
                     data_table(["名稱", "狀態", "工具數", "備註"], rows, align="left")))
     c.print(Text("用法：/mcp | /mcp reconnect [名稱]", style="dim"))
-    return Result()
 
 
 @command("/mode", "[模式]", "切換權限模式（不給參數＝列出六種模式）", "perm")
-async def cmd_mode(app: App, args: str) -> Result:
+async def cmd_mode(app: App, args: str) -> Result | None:
     c = app.console
     want = args.strip()
     if not want:
@@ -505,11 +496,10 @@ async def cmd_mode(app: App, args: str) -> Result:
         return Result(error=True)
     _set_mode(app, mode, "/mode")
     c.print(f"權限模式：{app.agent.config.mode}")
-    return Result()
 
 
 @command("/permissions", "", "列出權限模式與 allow / ask / deny 規則", "perm", aliases=("/perm", "/rules"))
-def cmd_permissions(app: App, args: str) -> Result:
+def cmd_permissions(app: App, args: str) -> Result | None:
     p, c = app.agent.services.permissions, app.console
     mode = app.agent.config.mode
     c.print(f"權限模式：{mode}")
@@ -521,7 +511,6 @@ def cmd_permissions(app: App, args: str) -> Result:
     if p.local_settings:
         c.print(Text(f"「一律允許」寫入：{p.local_settings}", style="dim"))
     c.print(Text("新增規則：/allow Bash(git *) 或 /deny Edit(src/**)", style="dim"))
-    return Result()
 
 
 def _add_permission_rule(app: App, raw: str, target: list, label: str, key: str, source: str) -> Result:
@@ -551,7 +540,7 @@ def cmd_deny(app: App, args: str) -> Result:
 
 
 @command("/tools", "", "列出已註冊的工具", "perm")
-def cmd_tools(app: App, args: str) -> Result:
+def cmd_tools(app: App, args: str) -> Result | None:
     c = app.console
     tools = sorted(app.agent.scope.tools.tools.values(), key=lambda t: t.name)
     rows = [[t.name, "唯讀" if t.read_only else t.kind, t.description.splitlines()[0]] for t in tools]
@@ -559,7 +548,6 @@ def cmd_tools(app: App, args: str) -> Result:
                     data_table(["名稱", "種類", "說明"],
                                [[r[0], r[1], Text(r[2], style="dim")] for r in rows],
                                align="left", wrap_columns=(2,))))
-    return Result()
 
 
 def _engine_cell(model: Any, setting: str) -> str:
@@ -719,7 +707,7 @@ async def _model_ctx(app: App, pool: Any, args: list[str]) -> Result:
 
 
 @command("/model", "[名稱]", "顯示或切換模型", "config")
-async def cmd_model(app: App, args: str) -> Result:
+async def cmd_model(app: App, args: str) -> Result | None:
     """檢視或切換模型與多節點分流：/model [node|model|node:model | probe | add ... | route <role> <node>]。"""
     from ..model.pool import ModelNodeConfig, VALID_ROLES
     from ..context.settings import local_settings_path, save_local_node, save_local_routing
@@ -858,11 +846,10 @@ async def cmd_model(app: App, args: str) -> Result:
         classifier.model.name = raw
     c.print(f"已切換模型：{name}")
     await _reprobe_node(app, app.agent.scope.model)
-    return Result()
 
 
 @command("/language", "[語言]", "顯示或切換回覆語言（留空 = 關閉）", "config")
-async def cmd_language(app: App, args: str) -> Result:
+async def cmd_language(app: App, args: str) -> Result | None:
     if not args.strip():
         if _can_prompt(app):
             choices = [
@@ -892,7 +879,6 @@ async def cmd_language(app: App, args: str) -> Result:
         return Result()
     app.agent.reconfigure(language=args.strip())
     app.console.print(f"回覆語言：{app.agent.config.language}（下一輪起生效；/language '' 關閉）")
-    return Result()
 
 
 def _short(path, workdir) -> str:
@@ -911,7 +897,7 @@ def _short(path, workdir) -> str:
 
 
 @command("/context", "", "上下文格子圖：各來源佔多少 token，以及專案說明檔、Skill、記憶", "info")
-def cmd_context(app: App, args: str) -> Result:
+def cmd_context(app: App, args: str) -> Result | None:
     """現在送給模型的上下文：格子圖每格約佔視窗 1%，顏色對應來源；下面列出各來源的明細。"""
     agent, session, c = app.agent, app.agent.scope.session, app.console
     window = effective_window(agent, app.cfg)
@@ -962,7 +948,6 @@ def cmd_context(app: App, args: str) -> Result:
     parts.append(section(c, "Hook", kv_table([("已載入", f"{agent.services.hooks.count()} 個（/hooks 查看）")])))
 
     _print_all(app, parts)
-    return Result()
 
 
 _SOURCE_LABELS = {"extra": "skillPaths", "personal": "個人端", "project": "專案端"}
@@ -1078,7 +1063,7 @@ def _skills_remove(app: App, rest: str) -> Result:
 
 @command("/skills", "[名稱|add|remove]", "列出 Skill 的來源、可用狀態與使用次數；給名稱則顯示內容；add/remove 安裝或移除",
          "info")
-def cmd_skills(app: App, args: str) -> Result:
+def cmd_skills(app: App, args: str) -> Result | None:
     c, p = app.console, app.agent.services.project
     verb, _, rest = args.strip().partition(" ")
     if verb in ("add", "remove") and p is not None:
@@ -1118,22 +1103,20 @@ def cmd_skills(app: App, args: str) -> Result:
                              data_table(["名稱", "來源", "路徑", "取代者"], replaced, align="left",
                                         wrap_columns=(2, 3))))
     _print_all(app, parts)
-    return Result()
 
 
 @command("/hooks", "", "列出已載入的 hooks", "config")
-def cmd_hooks(app: App, args: str) -> Result:
+def cmd_hooks(app: App, args: str) -> Result | None:
     c = app.console
     if not app.agent.services.hooks.specs:
         c.print("沒有設定任何 hook")
     for spec in app.agent.services.hooks.specs:
         m = f"[{spec.matcher}] " if spec.matcher else ""
         c.print(f"  {spec.event:<17} {m}{spec.name}  ({spec.source})", soft_wrap=True)
-    return Result()
 
 
 @command("/worktrees", "", "列出任務的 worktree", "config")
-def cmd_worktrees(app: App, args: str) -> Result:
+def cmd_worktrees(app: App, args: str) -> Result | None:
     c = app.console
     wts = app.agent.services.worktrees.list() if app.agent.services.worktrees else []
     if app.agent.services.worktrees is None:
@@ -1145,26 +1128,23 @@ def cmd_worktrees(app: App, args: str) -> Result:
     rows = [[f"#{w.task_id}", w.branch, str(w.path)] for w in wts]
     c.print(section(c, f"任務 worktree（{len(wts)} 個）",
                     data_table(["任務", "分支", "路徑"], rows, align="left", wrap_columns=(2,))))
-    return Result()
 
 
 @command("/tasks", "", "列出任務清單", "plan")
-def cmd_tasks(app: App, args: str) -> Result:
+def cmd_tasks(app: App, args: str) -> Result | None:
     if app.agent.services.tasks is None:   # office 類型不載入任務清單
         app.console.print("這個類型沒有任務清單（任務清單是寫程式用的，profile 設成 coding 才有）。")
         return Result()
     app.console.print(app.agent.services.tasks.render(), soft_wrap=True)
-    return Result()
 
 
 @command("/session", "", "顯示對話存檔位置", "info")
-def cmd_session(app: App, args: str) -> Result:
+def cmd_session(app: App, args: str) -> Result | None:
     app.console.print(str(app.agent.scope.session.path), soft_wrap=True)
-    return Result()
 
 
 @command("/theme", "[名稱]", "檢視或切換 TUI 配色主題（nebula / sunset / forest / sakura）", "config")
-def cmd_theme(app: App, args: str) -> Result:
+def cmd_theme(app: App, args: str) -> Result | None:
     from .quill import quill
 
     name = args.strip().lower()
@@ -1190,7 +1170,6 @@ def cmd_theme(app: App, args: str) -> Result:
         return Result(error=True)
     app.console.print(quill(app.console.encoding, ascii_style=f"bold {th.accent}"))
     app.console.print(Text(f"已切換 TUI 主題為 {th.name}（{th.label}）", style=f"bold {th.accent}"))
-    return Result()
 
 
 @command("/menu", "", "開啟互動指令選單", "general")
@@ -1547,7 +1526,7 @@ _CONFIG_SUBCOMMANDS: dict[str, Callable[[App, str], Awaitable[Result]]] = {
 
 @command("/settings", "[list|get|set|reset] …",
          "開啟 Settings 頁，用方向鍵選設定、Enter 修改；也可用 list/get/set/reset 子指令（別名 /config）", "config", aliases=("/config",))
-async def cmd_settings(app: App, args: str) -> Result:
+async def cmd_settings(app: App, args: str) -> Result | None:
     """/config list|get|set|reset 調整 CONFIG_SPECS 裡的設定；舊用法 ip|api-key|model 寫入本機設定檔。"""
     from ..context.settings import local_settings_path, save_local_model_settings
 
@@ -1595,11 +1574,10 @@ async def cmd_settings(app: App, args: str) -> Result:
     note = f"（已寫入 {path.name}）" if saved else "（設定檔格式異常，僅本次對話有效）"
     shown = CONFIG_SPECS[key].format(value)
     app.console.print(Text(f"{_LEGACY_MESSAGES[key].format(shown)} {note}", style="green"))
-    return Result()
 
 
 @command("/trust", "[add|remove]", "檢視或管理本專案資料夾的信任狀態（使用者層的 trust.json）", "perm")
-def cmd_trust(app: App, args: str) -> Result:
+def cmd_trust(app: App, args: str) -> Result | None:
     """檢視、加入或移除目前工作區在使用者層 trust.json 中的信任記錄。"""
     from ..permission.trust import TrustStore, normalize_dir
 
@@ -1628,11 +1606,10 @@ def cmd_trust(app: App, args: str) -> Result:
     ]
     app.console.print(section(app.console, "工作區信任狀態", kv_table(rows)))
     app.console.print(Text("用法：/trust add 寫入信任 | /trust remove 移除信任", style="dim"))
-    return Result()
 
 
 @command("/rewind", "[id]", "回溯工作區檔案到先前的檢查點快照（不動 git 歷史）", "session")
-def cmd_rewind(app: App, args: str) -> Result:
+def cmd_rewind(app: App, args: str) -> Result | None:
     """列出檢查點快照，或回溯工作區檔案到指定的檢查點（不動 git 歷史）。"""
     from ..permission.checkpoint import CheckpointManager
 
@@ -1671,7 +1648,6 @@ def cmd_rewind(app: App, args: str) -> Result:
     app.agent.scope.session.record(ev.WorkspaceRewound(checkpoint_id=cp.id, label=cp.label, tree_sha=cp.tree_sha, turn=cp.turn))
     label = f"「{cp.label}」" if cp.label else ""
     c.print(Text(f"已回溯工作區至檢查點 #{cp.id} {label}（tree {cp.tree_sha[:8]}，git HEAD 未更動）", style="green"))
-    return Result()
 
 
 COMMANDS.sort(key=lambda c: _GROUP_ORDER.get(c.group, 99))
@@ -1713,4 +1689,4 @@ async def dispatch(line: str, app: App) -> Result:
     out = fn(app, rest)
     if hasattr(out, "__await__"):
         out = await out
-    return out
+    return Result() if out is None else out   # 預設結果：處理函式直接結束就回 None
