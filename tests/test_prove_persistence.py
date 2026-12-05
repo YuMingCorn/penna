@@ -194,9 +194,6 @@ def test_every_persisted_event_survives_the_session_file_unchanged(cls, tmp_path
     assert event.to_dict()["type"] == cls.type
 
 
-@pytest.mark.xfail(strict=True, reason="_read_records splits the file with str.splitlines, which also breaks on "
-                                       "U+2028, U+2029 and U+0085 that json.dumps(ensure_ascii=False) writes raw: "
-                                       "the message is silently dropped on load (context/session.py:112)")
 @pytest.mark.parametrize("separator", LINE_SEPARATORS_OUTSIDE_JSON_ESCAPING, ids=lambda c: f"U+{ord(c):04X}")
 def test_a_message_containing_a_unicode_line_separator_survives_load(separator, tmp_path):
     session, expected = play(tmp_path, (("user", f"before{separator}after"), ("assistant", "ok")))

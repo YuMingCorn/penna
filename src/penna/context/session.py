@@ -109,7 +109,7 @@ def _read_records(path: Path, warnings: list[str]) -> list[dict[str, Any]]:
         warnings.append(f"{path.name}：最後一筆紀錄只寫了一半（{len(data) - keep} bytes），已截掉。")
         data = data[:keep]
     records: list[dict[str, Any]] = []
-    for n, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+    for n, line in enumerate(data.decode("utf-8", errors="replace").split("\n"), 1):
         if not line.strip():
             continue
         try:
