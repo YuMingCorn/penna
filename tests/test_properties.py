@@ -234,7 +234,7 @@ def _interrupted_session_messages(draw) -> list[dict]:
 def test_prop5_session_repair_completes_every_tool_call(msgs: list[dict]):
     session = Session(Path("dummy.jsonl"), messages=msgs, persist=False)
     repaired = session.repair()
-    assert repaired >= 0
+    assert not any(t.stopped_by_user for t in repaired)   # 沒有 turn_cancelled 紀錄：都算崩潰，不算使用者停止
 
     for idx, m in enumerate(session.messages):
         if m.get("role") == "assistant":
@@ -248,7 +248,7 @@ def test_prop5_session_repair_completes_every_tool_call(msgs: list[dict]):
 
     # Repair is idempotent
     snapshot = list(session.messages)
-    assert session.repair() == 0
+    assert session.repair() == []
     assert session.messages == snapshot
 
 

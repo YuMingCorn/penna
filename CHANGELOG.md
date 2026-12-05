@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.29
+
+- Phase 5：對話存檔改為事件日誌，崩潰復原與重啟後 /rewind
+
 ## 0.0.27
 
 - Phase 4：硬上限、通用工具逾時、同參數熔斷（改狀態的成功呼叫會清掉計數）、共用 token 帳本

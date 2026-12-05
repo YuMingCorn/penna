@@ -78,6 +78,7 @@ class BackgroundTaskRunner:
         self._tasks: dict[str, asyncio.Task] = {}
         self._finished: dict[str, asyncio.Event] = {}
         self._notices: dict[str, list[str]] = {}
+        self._wal: dict[str, Callable[..., None]] = {}   # task_id → 發起 agent 的對話存檔 log（見 submit）
 
     # ---- 查詢 ---------------------------------------------------------------
 
@@ -113,8 +114,10 @@ class BackgroundTaskRunner:
 
     async def submit(self, name: str, coro_factory: CoroFactory, *, description: str = "", depth: int = 0,
                      permission_mode: str = "", owner: str = "lead", start: bool = True,
-                     limit: int = DEFAULT_BACKGROUND_TASKS) -> TaskRecord:
-        """建立任務（pending）；start=True 時立即開始。還沒結束的任務已有 limit 個時丟 TaskLimitError。"""
+                     limit: int = DEFAULT_BACKGROUND_TASKS, wal: Callable[..., None] | None = None) -> TaskRecord:
+        """建立任務（pending）；start=True 時立即開始。還沒結束的任務已有 limit 個時丟 TaskLimitError。
+        wal：發起 agent 的對話存檔的 log。建立時寫 bg_task_started，任務以任何方式結束時（_settle，含開始前就被停掉）
+        寫 bg_task_finished，所以重啟後不會把正常結束的任務誤報成孤兒。"""
         if not self.has_room(limit):
             raise TaskLimitError(f"{self.live_count()} background tasks are already running (limit {limit}); "
                                  "wait for one to finish or stop one first")
@@ -123,6 +126,9 @@ class BackgroundTaskRunner:
         self._records[rec.id] = rec
         self._factories[rec.id] = coro_factory
         self._finished[rec.id] = asyncio.Event()
+        if wal is not None:
+            self._wal[rec.id] = wal
+            wal("bg_task_started", task_id=rec.id, task_kind="subagent", name=name)
         if start:
             self.start(rec.id)
         return rec
@@ -198,6 +204,9 @@ class BackgroundTaskRunner:
         finished.set()
         self._tasks.pop(rec.id, None)
         self._notices.setdefault(rec.owner, []).append(rec.id)
+        wal = self._wal.pop(rec.id, None)
+        if wal is not None:
+            wal("bg_task_finished", task_id=rec.id, state=rec.state)
 
     def _on_task_done(self, rec: TaskRecord) -> None:
         """協程還沒開始就被取消時 _run 的 finally 不會執行，這裡補上收尾。"""

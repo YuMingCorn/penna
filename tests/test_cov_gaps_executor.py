@@ -352,6 +352,9 @@ class FakeCheckpoints:
     def snapshot(self, label, turn):
         self.snapshots.append((label, turn))
 
+    def adopt(self, records):
+        self.adopted = list(records)
+
 
 @pytest.mark.asyncio
 async def test_checkpoint_taken_once_before_first_mutating_call_only(tmp_path):

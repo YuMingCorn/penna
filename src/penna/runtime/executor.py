@@ -520,7 +520,9 @@ class StreamingToolExecutor:
         )
         if has_mutating:
             self.cp_taken[0] = True
-            await asyncio.to_thread(checkpoints.snapshot, self.cp_label, self.turn)
+            cp = await asyncio.to_thread(checkpoints.snapshot, self.cp_label, self.turn)
+            if cp is not None:
+                self.session.log("checkpoint", **cp.record())
 
     async def _drain_while(self, aw: Awaitable[Any]) -> AsyncIterator[Any]:
         """等待 aw 的同時轉送佇列裡的事件；最後產生 aw 的結果。被取消時一併取消 aw。"""
@@ -583,6 +585,8 @@ class StreamingToolExecutor:
         完整輸出先寫進 trace，模型看到的內容再依 tool.max_output 保留頭尾。"""
         limit = tool.timeout_s if tool.timeout_s is not None else self.agent.config.tool_timeout_s
         async with self._slots:
+            self.session.log("tool_started", tool_call_id=tctx.tool_call_id, name=tool.name,
+                             read_only=_read_only(tool, args))   # 崩潰後載入時才分得出「跑到一半」與「唯讀」
             started = time.perf_counter()
             try:
                 res = await asyncio.wait_for(_call_tool(tool, args, tctx), limit)

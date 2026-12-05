@@ -254,6 +254,7 @@ async def test_new_and_clear_reset_conversation(tmp_path):
 async def test_resume_valid_invalid_and_missing_arg(tmp_path):
     app = make_app(tmp_path, persist=True)
     app.agent.scope.session.append({"role": "user", "content": "第一段"})
+    app.agent.scope.session.record(ev.Done(final_text="", stop_reason="end_turn", turns=1))   # 請求有結束
     first = app.agent.scope.session.id
     await dispatch("/new", app)
     assert app.agent.scope.session.id != first
@@ -1103,6 +1104,7 @@ def test_build_resume_and_continue(isolated_env):
     work = isolated_env
     s = Session.create(work)
     s.append({"role": "user", "content": "舊對話"})
+    s.record(ev.Done(final_text="", stop_reason="end_turn", turns=1))   # 請求有結束
     ctx, _cfg = build(parse_args(["--workdir", str(work), "--resume", s.id]), _console())
     session = ctx.scope.session
     assert session.id == s.id and len(session.messages) == 1

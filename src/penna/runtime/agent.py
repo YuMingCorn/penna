@@ -276,7 +276,17 @@ class Agent:
                            run=new_run_limits(cfg, 0), subagent_slots=asyncio.Semaphore(cfg.max_concurrent_subagents),
                            name=name, task_owner=name, system_prompt_extra=system_prompt_extra, ask_user=ask_user,
                            steer=steer)
-        return cls(cfg, services if services is not None else RuntimeServices.for_workdir(root), scope)
+        agent = cls(cfg, services if services is not None else RuntimeServices.for_workdir(root), scope)
+        agent.adopt_session(session)
+        return agent
+
+    def adopt_session(self, session: Session) -> None:
+        """換成另一段對話（啟動時、/new、/resume）：用量從零開始，檢查點清單換成這段對話存檔裡的，
+        所以重啟後 /rewind 還找得到崩潰前的快照。"""
+        self.scope.session = session
+        self.scope.usage.reset()
+        if self.services.checkpoints is not None:
+            self.services.checkpoints.adopt(session.checkpoint_records())
 
     # ---- 設定 -------------------------------------------------------------------
 
@@ -304,9 +314,11 @@ class Agent:
         self.scope.run = new_run_limits(self.config, self.window_tokens())
 
     def record_model_call(self, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> None:
-        """記一次這個 agent 的模型呼叫：用量樹與這次請求的 token 帳本在同一個地方記，兩者不會不一致。"""
+        """記一次這個 agent 的模型呼叫：用量樹、這次請求的 token 帳本與對話存檔（usage_delta）在同一個地方記，不會不一致。"""
         self.scope.usage.call(prompt_tokens, completion_tokens, cached_tokens)
         self.scope.run.ledger.charge((prompt_tokens or 0) + (completion_tokens or 0))
+        self.scope.session.log("usage_delta", agent=self.scope.name, prompt_tokens=prompt_tokens or 0,
+                               completion_tokens=completion_tokens or 0, cached_tokens=cached_tokens or 0)
 
     def effective_compaction(self) -> CompactionConfig:
         """現在生效的壓縮門檻：同一套比例與封頂，套在這個 agent 的模型現在的視窗上。"""

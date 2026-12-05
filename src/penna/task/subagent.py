@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -180,11 +181,18 @@ def agent_tool(max_turns: int = 50) -> Tool:
         )
 
         jobs = parent.services.jobs
+        wal = scope.session   # 開始與結束紀錄都寫在派出它的 agent 的存檔
         if background:
             async def job() -> str:
+                state = "failed"
                 try:
                     done = await _drive(child, prompt, None, None)
+                    state = "completed" if done is not None and done.stop_reason == "end_turn" else "failed"
+                except asyncio.CancelledError:
+                    state = "killed"
+                    raise
                 finally:
+                    wal.log("subagent_finished", name=name, stop_reason=state)
                     # 交給這個背景任務目前的 owner：發起的父 agent 若已結束，任務早已轉給更上層
                     handed = runner.reassign(child.scope.task_owner, rec.owner)
                     stopped = jobs.kill_owned_by(child.scope.name)
@@ -196,9 +204,11 @@ def agent_tool(max_turns: int = 50) -> Tool:
             try:
                 rec = await runner.submit(
                     f"Agent {name}: {desc}", job, description=prompt[:500], depth=child.scope.depth,
-                    permission_mode=mode, owner=scope.task_owner, limit=cfg.max_background_tasks)
+                    permission_mode=mode, owner=scope.task_owner, limit=cfg.max_background_tasks, wal=wal.log)
             except TaskLimitError as e:   # 上面已檢查過；這裡是保險
                 return ToolOutput(f"Error: {e}", True)
+            wal.log("subagent_started", name=name, tool_call_id=tctx.tool_call_id, mode=mode, background=True,
+                    session=child.scope.session.id)
             tctx.send(ev.SubagentSpawned(name=name, description=f"{desc} (background {rec.id})"))
             lines = [f"[subagent {name} started in background: task_id={rec.id}, state={rec.state}]"]
             if note:
@@ -212,9 +222,13 @@ def agent_tool(max_turns: int = 50) -> Tool:
 
         async with scope.subagent_slots:   # 這個 agent 同時在跑的前景子 agent；多的在這裡等
             tctx.send(ev.SubagentSpawned(name=name, description=desc))
+            wal.log("subagent_started", name=name, tool_call_id=tctx.tool_call_id, mode=mode, background=False,
+                    session=child.scope.session.id)
+            done = None
             try:
                 done = await _drive(child, prompt, tctx.can_use_tool, tctx.forward)
             finally:
+                wal.log("subagent_finished", name=name, stop_reason=done.stop_reason if done else "interrupted")
                 handed = runner.reassign(child.scope.task_owner, scope.task_owner)
                 stopped = jobs.kill_owned_by(child.scope.name)
         text, stop, turns, final = _report(name, done, _with_stopped_jobs(_with_handover(note, handed), stopped))

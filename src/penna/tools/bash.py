@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import itertools
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .base import DEFAULT_BACKGROUND_JOBS, Tool, ToolContext, ToolOutput, obj
@@ -29,6 +30,7 @@ class Job:
     read_pos: int = 0
     done: bool = False
     task: asyncio.Task | None = None
+    wal: Callable[..., None] | None = None   # 對話存檔的 log：寫背景工作的開始與結束紀錄
 
 
 @dataclass
@@ -61,7 +63,7 @@ class JobManager:
         return sum(1 for j in self.jobs.values() if not j.done) + self._starting
 
     async def start(self, command: str, cwd, agent: str, env: dict[str, str], *,
-                    limit: int = DEFAULT_BACKGROUND_JOBS) -> Job:
+                    limit: int = DEFAULT_BACKGROUND_JOBS, wal: Callable[..., None] | None = None) -> Job:
         if self.live_count() >= limit:
             raise JobLimitError(f"{self.live_count()} background jobs are already running (limit {limit}); "
                                 "wait for one to finish or stop one with KillShell first")
@@ -70,7 +72,9 @@ class JobManager:
             proc, tree = await spawn(command, cwd, env=env)
         finally:
             self._starting -= 1
-        job = Job(id=f"bg_{next(self._ids)}", command=command, agent=agent, proc=proc, tree=tree)
+        job = Job(id=f"bg_{next(self._ids)}", command=command, agent=agent, proc=proc, tree=tree, wal=wal)
+        if wal is not None:
+            wal("bg_task_started", task_id=job.id, task_kind="bash", name=command[:200])
         job.task = asyncio.create_task(self._pump(job))
         self.jobs[job.id] = job
         return job
@@ -92,6 +96,9 @@ class JobManager:
             await job.proc.wait()
         finally:
             job.tree.kill()   # 輸出已關閉：結束還在跑的後代，並釋放 Windows 的 job
+            if job.wal is not None:
+                code = job.proc.returncode
+                job.wal("bg_task_finished", task_id=job.id, state="killed" if code is None else f"exited {code}")
         job.done = True
         self.notices.append(JobNotice(job.id, job.command, job.proc.returncode, job.agent,
                                       job.output[-2000:]))
@@ -137,7 +144,8 @@ async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
     if args.get("run_in_background"):
         try:
             job = await ctx.jobs.start(command, ctx.workdir, ctx.agent_name, ctx.child_env.build(),
-                                       limit=ctx.max_background_jobs)
+                                       limit=ctx.max_background_jobs,
+                                       wal=ctx.session.log if ctx.session is not None else None)
         except JobLimitError as e:
             return ToolOutput(f"Error: {e}", True)
         return ToolOutput(f"Started background job {job.id}. You will be notified when it finishes; "

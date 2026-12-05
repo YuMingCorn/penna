@@ -57,10 +57,12 @@ def test_checkpoint_rewind_failure_branches(tmp_path: Path, monkeypatch):
     seq2 = iter([
         subprocess.CompletedProcess([], 0, "", ""),
         subprocess.CompletedProcess([], 0, "deadbeef\n", ""),
+        subprocess.CompletedProcess([], 0, "a.txt\nsrc/b.py\n", ""),   # 和 HEAD 不同的檔案（檔案摘要）
     ])
     monkeypatch.setattr(mgr, "_git", lambda *a, **kw: next(seq2))
     cp = mgr.snapshot("copy-err")
     assert cp is not None and cp.tree_sha == "deadbeef"
+    assert cp.files == ("a.txt", "src/b.py") and cp.file_count == 2
 
 
 # ---- model.py -> >=96% L / >=91% B ----

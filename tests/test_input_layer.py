@@ -279,8 +279,10 @@ async def test_resume_interactive_picker_and_fallback(tmp_path):
     # 建立兩個可載入的對話存檔
     s1 = Session(tmp_path / ".agent" / "sessions" / "sess-one.jsonl")
     s1.append({"role": "user", "content": "hi 1"})
+    s1.record(ev.Done(final_text="", stop_reason="end_turn", turns=1))   # 請求有結束
     s2 = Session(tmp_path / ".agent" / "sessions" / "sess-two.jsonl")
     s2.append({"role": "user", "content": "hi 2"})
+    s2.record(ev.Done(final_text="", stop_reason="end_turn", turns=1))
 
     fake = FakeInputLayer(choices=["sess-one"])
     app, _ = make_app(tmp_path, input_layer=fake)

@@ -341,7 +341,7 @@ def inject_turn_inputs(
     memory_context: str = "",
 ) -> list[ev.Event]:
     """取出背景工作通知與（非首輪的）中途指示，組成使用者訊息寫入 agent.scope.session。
-    memory_context（挑出的相關記憶）接在使用者輸入後面。"""
+    memory_context（挑出的相關記憶）接在使用者輸入後面。首輪的最前面放接續對話時發現的孤兒工作說明（如果有）。"""
     events: list[ev.Event] = []
     services, scope = agent.services, agent.scope
     notices = services.jobs.drain(scope.name)
@@ -355,7 +355,8 @@ def inject_turn_inputs(
         steers = _drain_steer(agent)
         for s in steers:
             events.append(ev.SteeringInjected(text=s, turn=turn))
-    content = "\n\n".join(x for x in (_notice_text(notices), _background_task_text(finished),
+    recovered = scope.session.take_recovery_note() if turn == 0 else ""
+    content = "\n\n".join(x for x in (recovered, _notice_text(notices), _background_task_text(finished),
                                       _steer_text(steers), prompt, memory_context) if x)
     if turn == 0 or content:
         scope.session.append({"role": "user", "content": content})
@@ -753,20 +754,28 @@ class TurnRunner:
                                 usage=self.usage_total, duration_s=duration, terminal=terminal))
 
     def interrupt(self) -> None:
-        """取消（Esc、Ctrl+C、關閉產生器）：停掉還在跑的工具，已有結果的依呼叫順序寫進對話，其餘由 repair 補上，
-        記下使用者停止了；Done 只寫進存檔（產生器已被取消，送不出去）。不能 await 或 yield。"""
+        """取消（Esc、Ctrl+C、關閉產生器）：先寫 turn_cancelled（之後補上的結果都算使用者停止），停掉還在跑的工具，
+        已有結果的寫進對話，其餘由 repair 補上，記下使用者停止了；Done 只寫進存檔（產生器已被取消，送不出去）。
+        不能 await 或 yield。"""
+        self.session.log("turn_cancelled", turn=self.turns)
+        self._close_pending()
+        _note_interruption(self.session)
+        self._record_end(ev.TerminalInterrupted())
+
+    def crash(self, exc: Exception) -> None:
+        """某個階段發生預期外的例外（程式錯誤）：和取消一樣收尾，但沒有結果的呼叫標成崩潰而不是使用者停止；
+        存檔照樣以 Done(error) 結尾，例外由呼叫端繼續往外丟。"""
+        self._close_pending()
+        self._record_end(ev.TerminalError(message=f"internal error: {type(exc).__name__}: {exc}"))
+
+    def _close_pending(self) -> None:
+        """停掉還在跑的工具，已有結果的依呼叫順序寫進對話，其餘由 session.repair 補上。"""
         if self.executor is not None:
             self.executor.cancel_nowait()
         for c in self.pending:
             if c.result is not None:
                 self.session.append(self._tool_message(c))
         self.session.repair()
-        _note_interruption(self.session)
-        self._record_end(ev.TerminalInterrupted())
-
-    def crash(self, exc: Exception) -> None:
-        """某個階段發生預期外的例外（程式錯誤）：存檔照樣以 Done(error) 結尾，例外由呼叫端繼續往外丟。"""
-        self._record_end(ev.TerminalError(message=f"internal error: {type(exc).__name__}: {exc}"))
 
     def _record_end(self, terminal: ev.Terminal) -> None:
         try:

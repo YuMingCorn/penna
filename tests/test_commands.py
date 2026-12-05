@@ -195,6 +195,7 @@ async def test_new_and_resume_switch_sessions(tmp_path):
     # /sessions 用 persist=False 不會真的寫檔，改用手動建立可載入的存檔
     s = Session(tmp_path / ".agent" / "sessions" / "fixed.jsonl")
     s.append({"role": "user", "content": "回來的"})
+    s.record(ev.Done(final_text="", stop_reason="end_turn", turns=1))   # 請求有結束（沒有 done 的存檔，載入時會當成請求被中斷）
     res = await run(app, "/resume fixed")
     assert app.agent.scope.session.id == "fixed" and len(app.agent.scope.session.messages) == 1
     await run(app, "/resume does-not-exist")

@@ -263,9 +263,10 @@ def cmd_sessions(app: App, args: str) -> Result:
 
 
 async def _switch_session(app: App, new: Session, source: str) -> Result:
-    app.agent.scope.session = new
-    app.agent.scope.usage.reset()
+    app.agent.adopt_session(new)
     app.console.print(f"目前對話：{new.id}（{len(new.messages)} 則訊息）  {new.path}", soft_wrap=True)
+    for line in new.recovery.notices():
+        app.console.print(Text(line, style="yellow"), soft_wrap=True)
     return Result()
 
 
@@ -404,6 +405,7 @@ async def cmd_build(app: App, args: str) -> Result:
     if mgr is not None:
         cp = await asyncio.to_thread(mgr.snapshot, "pre-build", len(app.agent.scope.session.messages))
         if cp is not None:
+            app.agent.scope.session.log("checkpoint", **cp.record())
             app.console.print(Text(f"· 已建立 pre-build 檢查點 #{cp.id}（可用 /rewind {cp.id} 還原）", style="dim"))
     plan_file = _plan_path(app)
     has_assistant_plan = False
