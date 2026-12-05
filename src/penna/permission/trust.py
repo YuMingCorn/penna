@@ -24,9 +24,11 @@ from pathlib import Path
 
 from ..context.config import user_config_dir, user_env_path
 from ..context.settings import RiskItem, clean_detail, load_settings
+from ..utils.file_lock import file_lock
 
 TRUST_SCHEMA_VERSION = 1
 TRUST_FILE_NAME = "trust.json"
+TRUST_LOCK_SECONDS = 10
 # .env 裡會改掉模型端點的變數。後四個是 httpx（模型連線用的函式庫）預設會讀的 proxy 與憑證設定：
 # 專案 .env 設了它們，請求就改走專案指定的中繼站（或用專案指定的憑證驗證）。
 ENDPOINT_ENV_KEYS = ("OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL",
@@ -171,14 +173,19 @@ class TrustStore:
     @classmethod
     def load(cls, path: Path | None = None) -> "TrustStore":
         store = cls(path or trust_store_path())
-        store._trusted = store._read()
+        store._trusted = store._read_or_empty()
         return store
 
+    def _read_or_empty(self) -> list[str]:
+        try:
+            return self._read()
+        except OSError:
+            return []
+
     def _read(self) -> list[str]:
-        """檔案裡的清單；不存在、讀不懂或格式不對就是空清單（什麼都沒信任）。"""
         try:
             data = json.loads(self.path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
+        except (FileNotFoundError, ValueError):
             return []
         if not isinstance(data, dict) or not isinstance(data.get("trusted"), list):
             return []
@@ -200,10 +207,14 @@ class TrustStore:
             return False
 
     def _update(self, change) -> bool:
-        """寫入前重讀檔案：另一個行程剛信任的資料夾不會被這次寫入蓋掉。"""
-        fresh = change(self._read())
-        self._trusted = fresh
-        return self._write(fresh)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with file_lock(self.path.with_name(f"{self.path.name}.lock"), TRUST_LOCK_SECONDS):
+                fresh = change(self._read())
+                self._trusted = fresh
+                return self._write(fresh)
+        except OSError:
+            return False
 
     def trust(self, workdir: Path | str) -> bool:
         norm = normalize_dir(workdir)

@@ -12,12 +12,15 @@ permissions.defaultMode，讓舊的讀取路徑與 /settings ip 等指令維持�
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+from ..utils.file_lock import file_lock
 from .config import CONFIG_SPECS, RETIRED_CONFIG_KEYS, mask_url_password
 
 Scope = Literal["user", "project", "local"]
@@ -521,7 +524,19 @@ def local_settings_path(workdir: Path) -> Path:
     return Path(workdir) / ".agent" / "settings.local.json"
 
 
+LOCAL_SETTINGS_LOCK_SECONDS = 10
+
+
 def _write_local_json(path: Path, mutate: Callable[[dict[str, Any]], bool]) -> bool:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(path.with_name(f"{path.name}.lock"), LOCAL_SETTINGS_LOCK_SECONDS):
+            return _mutate_json_file(path, mutate)
+    except OSError:
+        return False
+
+
+def _mutate_json_file(path: Path, mutate: Callable[[dict[str, Any]], bool]) -> bool:
     data: dict[str, Any] = {}
     if path.is_file():
         try:
@@ -532,11 +547,19 @@ def _write_local_json(path: Path, mutate: Callable[[dict[str, Any]], bool]) -> b
             return False
     if not mutate(data):
         return True
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    _replace_with_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     return True
+
+
+def _replace_with_text(path: Path, text: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp:
+            tmp.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def _dict_block(data: dict[str, Any], name: str) -> dict[str, Any]:

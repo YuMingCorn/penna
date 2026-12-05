@@ -93,7 +93,7 @@ def test_trust_writes_merge_with_other_processes_and_leave_no_temp_file(tmp_path
     reloaded = TrustStore.load()
     assert reloaded.is_trusted(a) and reloaded.is_trusted(b)
     assert second.is_trusted(a)   # 寫入時重讀，記憶體裡的清單也跟著更新
-    assert [p.name for p in reloaded.path.parent.iterdir()] == ["trust.json"]   # 原子寫入：沒有留下 .tmp
+    assert sorted(p.name for p in reloaded.path.parent.iterdir()) == ["trust.json", "trust.json.lock"]
     assert second.untrust(a) and TrustStore.load().is_trusted(b) and not TrustStore.load().is_trusted(a)
 
 
