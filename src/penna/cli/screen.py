@@ -50,6 +50,7 @@ from .keymap import (ESC_TIMEOUT_S, add_prompt_bindings, focus_window, hidden_fi
 from .term import (DECRQM_SYNC, ESU, SyncOutput, flag_cells, is_vt_output, parse_sync_reply, replay_text,
                    set_flag_cells, split_raw_lines, supports_sync, sync_override)
 from .theme import ACCENT
+from .tui_state import AppStateStore
 
 # 第一幀之前只匯入 prompt_toolkit 和這幾個很小的模組：Rich、補全器、Settings 頁的按鍵都等到用到才載入
 # （終端機第一幀不必等它們；見 console、_completer、_ensure_panel_bindings）。pathlib 也一樣：匯入要好幾毫秒
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
     from rich.console import Console
     from rich.text import Text
 
+    from .bootstrap import BootstrapState
     from .input_layer import Choice
 
 Fragments = list[tuple[str, str]]
@@ -469,13 +471,22 @@ class _Question:
     future: asyncio.Future | None = None
 
 
+@dataclass(frozen=True)
+class UiContext:
+    """全螢幕建好時產生一份，之後元件要讀的介面資料都從這裡拿；只放這三樣。"""
+
+    boot: BootstrapState | None
+    store: AppStateStore
+    transcript: Transcript
+
+
 class FullScreen:
     """全螢幕應用程式。由 InputRouter.attach_screen 接上 on_submit／on_interrupt／on_cycle_mode。"""
 
     def __init__(self, *, commands: list[tuple[str, str]] | None = None, workdir: Path | None = None,
                  history: Any = None, input: Any = None, output: Any = None, mouse: bool = True,
                  guard_s: float = CHOICE_GUARD_S, clock: Callable[[], float] = time.monotonic,
-                 defer_completion: bool = False) -> None:
+                 defer_completion: bool = False, boot: BootstrapState | None = None) -> None:
         install_vt_parser_guard()
         if output is None:
             from prompt_toolkit.output import create_output
@@ -495,6 +506,8 @@ class FullScreen:
             set_flag_cells(cells)
         size = output.get_size()
         self.transcript = Transcript(width=size.columns, height=size.rows)
+        self.ui = UiContext(boot, AppStateStore(), self.transcript)
+        self.ui.store.listen(self._request_frame)   # 狀態真的變了才畫；和輸出一樣走合併重繪，不直接 invalidate
         self.sink = TranscriptSink(self)
         self._console: Console | None = None             # Rich 第一次用到才匯入並建立（console、_status_console 屬性）
         self._status_con: Console | None = None
@@ -1080,6 +1093,7 @@ class FullScreen:
         """跑到 close() 或終端機出錯為止。結束時：還原 stdout／stderr、通知輸入端 EOF、把對話紀錄印回主畫面。"""
         self._loop = asyncio.get_running_loop()
         self._thread_id = threading.get_ident()
+        self.ui.store.bind(self._loop)
         saved = sys.stdout, sys.stderr
         sys.stdout = sys.stderr = self.sink
         # 終端機對 DECRQM 的回覆是 keymap 丟掉的「完整未知序列」，由這個 hook 收。原本的 hook（沒有就是 None）記起來：

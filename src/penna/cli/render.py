@@ -2,7 +2,7 @@
 
 - 思考：淡色斜體串流；關閉顯示時只在結束後印一行「思考 N 字」（/thinking 切換）
 - 過程事件：以「·」開頭的單行淡色文字
-- 同時把串流／工具／權限確認／任務進度寫進 `ui_store`（UIState），供其他介面訂閱
+- 同時把正在做的事／執行中的工具／等待確認的權限寫進 `ui_store`（AppState），供全螢幕介面訂閱
 
 下半部是「共用樣式層」：`/usage`、`/context`、`/status` 與事件渲染都用同一組
 表格、token 數字格式與上下文條，避免各指令各刻一套、中文全形字元對齊跑掉。
@@ -11,8 +11,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 import json
+import time
 
 from rich import box
 from rich.cells import cell_len
@@ -21,10 +23,10 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from ..context.state import ReactiveStore, UIState, create_ui_store, update_ui
 from ..runtime import events as ev
 from ..tools.ask_user import call_headers, result_summary
 from .theme import ACCENT      # 定義在 theme.py；其他模組照舊從這裡匯入 ACCENT
+from .tui_state import Activity, AppState, AppStateStore, Approval, RunningTool, idle
 
 RESULT_PREVIEW_LINES = 4
 DIFF_PREVIEW_LINES = 16
@@ -269,10 +271,20 @@ class JsonOutput:
     def end_stream(self) -> None:
         pass
 
+    def end_request(self) -> None:
+        pass
+
 
 STOP_LABELS = {"end_turn": "完成", "interrupted": "已中斷", "max_turns": "達輪數上限",
                "token_budget": "達 token 預算",
                "hook_stop": "hook 要求停止", "stop_blocked": "on_stop hook 不放行", "error": "出錯"}
+
+
+def _doing(state: AppState, label: str) -> AppState:
+    """lead 現在在做 label。標籤沒變就原樣回傳：沿用 started，狀態也不變，不會通知畫面。"""
+    if state.activity is not None and state.activity.label == label:
+        return state
+    return replace(state, activity=Activity(label, time.monotonic()))
 
 
 class Renderer:
@@ -280,7 +292,7 @@ class Renderer:
                  window: int | Callable[[], int] = 0, context_fn=None,
                  status_fn: Callable[[], Text | None] | None = None,
                  on_event: Callable[[ev.Event], None] | None = None,
-                 ui_store: ReactiveStore[UIState] | None = None,
+                 ui_store: AppStateStore | None = None,
                  result_preview_lines: int = RESULT_PREVIEW_LINES,
                  diff_preview_lines: int = DIFF_PREVIEW_LINES):
         """window / context_fn 只用來在結束摘要裡顯示上下文佔比（給 /usage 同一套算法）。
@@ -294,7 +306,7 @@ class Renderer:
         self.status_fn = status_fn
         self.status_sink: Callable[[Text], bool] | None = None   # 回傳 True 表示狀態列已由別處畫了（輸入框的工具列）
         self.on_event = on_event
-        self.ui_store = ui_store if ui_store is not None else create_ui_store()
+        self.ui_store = ui_store if ui_store is not None else AppStateStore()
         self._kind: str | None = None
         self._mid_line = False
         self._on_status_line = False
@@ -397,7 +409,10 @@ class Renderer:
             if self.console.is_terminal:
                 self.console.file.write("\x1b[2K\r")
             self._on_status_line = False
-        update_ui(self.ui_store, is_streaming=False)
+
+    def end_request(self) -> None:
+        """請求結束（不論怎麼結束）：清掉正在做的事、執行中的工具與等待確認。被中斷的請求不會送出 Done，只靠 Done 清不到。"""
+        self.ui_store.update(idle)
 
     def _prefix(self, agent: str) -> str:
         return "" if agent == "lead" else f"[{agent}] "
@@ -414,12 +429,12 @@ class Renderer:
         if e.agent != "lead" and isinstance(e, (ev.ThinkingDelta, ev.TextDelta, ev.StreamRestart, ev.Done,
                                                 ev.TurnStart, ev.TurnEnd)):
             return
-        ui = self.ui_store.get_state()
+        update = self.ui_store.update
         if isinstance(e, ev.ThinkingDelta):
             if self._kind != "thinking":
                 self.end_stream()
                 self._kind = "thinking"
-                update_ui(self.ui_store, is_streaming=True, status_text="思考中")
+                update(lambda s: _doing(s, "思考中"))
                 if self.show_thinking:
                     self._w(self._g("✻") + " ", "dim")
             self._thinking_chars += len(e.text)
@@ -429,12 +444,13 @@ class Renderer:
             if self._kind != "text":
                 self.end_stream()
                 self._kind = "text"
-                update_ui(self.ui_store, is_streaming=True, status_text="回覆中")
+                update(lambda s: _doing(s, "回覆中"))
             self._w(e.text)
         elif isinstance(e, ev.ToolCall):
             self.end_stream()
-            update_ui(self.ui_store, active_tools=ui.active_tools + (e.name,),
-                      status_text=f"執行 {self._prefix(e.agent)}{e.name}")
+            tool = RunningTool(e.id, e.name, e.agent)
+            update(lambda s: _doing(replace(s, tools=(*(t for t in s.tools if t.id != e.id), tool)),
+                                    f"執行 {self._prefix(e.agent)}{e.name}"))
             line = Text()
             line.append(self._g("⏺") + " ", style="green")
             line.append(self._prefix(e.agent) + e.name, style="bold cyan")
@@ -447,13 +463,7 @@ class Renderer:
                 self.print_status(inline=True)
         elif isinstance(e, ev.ToolResult):
             self.end_stream()
-            if e.name in ui.active_tools:
-                tools = list(ui.active_tools)
-                tools.remove(e.name)
-                update_ui(self.ui_store, active_tools=tuple(tools))
-            key = f"tool:{e.tool_call_id}"
-            if key in ui.progress:
-                update_ui(self.ui_store, progress={k: v for k, v in ui.progress.items() if k != key})
+            update(lambda s: replace(s, tools=tuple(t for t in s.tools if t.id != e.tool_call_id)))
             lines = e.content.strip().splitlines() or ["(no output)"]
             if e.name == "AskUser" and (summary := result_summary(e.content)):   # 回答已經由回答者印在畫面上：一行就夠
                 lines = [summary]
@@ -471,27 +481,29 @@ class Renderer:
                 self.console.print(Text(f"    {self._g('…')} 另 {len(lines) - limit} 行"
                                         f"（共 {fmt_n(len(e.content))} 字）", style="dim"))
         elif isinstance(e, ev.PermissionRequest):
-            update_ui(self.ui_store, input_mode="approval", pending_approval={
-                "tool_call_id": e.tool_call_id, "agent": e.agent, "tool": e.tool,
-                "args": e.args, "reason": e.reason})
+            approval = Approval(e.tool_call_id, e.agent, e.tool, e.reason)
+            update(lambda s: replace(s, approval=approval))
             self._line(f"? {self._prefix(e.agent)}{e.tool} 需要確認：{e.reason}", "yellow")
         elif isinstance(e, ev.PermissionDecision):
-            pending = ui.pending_approval
-            if pending is not None and pending.get("tool_call_id") == e.tool_call_id:
-                update_ui(self.ui_store, input_mode="normal", pending_approval=None)
+            update(lambda s: replace(s, approval=None)
+                   if s.approval is not None and s.approval.tool_call_id == e.tool_call_id else s)
             if e.verdict == "deny" and e.source != "user":
                 self._line(f"· 已拒絕 {e.tool}：{e.reason}", "red dim")
         elif isinstance(e, ev.ToolProgress):
-            # 進度更新頻繁，不逐筆印行：只寫進 ui_store（progress 以 tool:<id> 為鍵）並刷新狀態列
+            # 進度更新頻繁，不逐筆印行：只寫進 ui_store（那個工具的 progress 與正在做的事）並刷新狀態列
             pct = f" {e.percent:.0f}%" if e.percent is not None else ""
             text = f"{e.message}{pct}".strip()
-            update_ui(self.ui_store, progress={**ui.progress, f"tool:{e.tool_call_id}": text},
-                      status_text=f"{self._prefix(e.agent)}{e.name}：{text}" if text else
-                      f"執行 {self._prefix(e.agent)}{e.name}")
+            label = f"{self._prefix(e.agent)}{e.name}：{text}" if text else f"執行 {self._prefix(e.agent)}{e.name}"
+
+            def progress(s: AppState) -> AppState:
+                tools = tuple(replace(t, progress=text) if t.id == e.tool_call_id else t for t in s.tools)
+                return _doing(replace(s, tools=tools), label)
+
+            update(progress)
             if self.console.is_terminal:
                 self.print_status(inline=True)
         elif isinstance(e, ev.RepetitionWarning):
-            update_ui(self.ui_store, status_text="重複輸出已中止")
+            update(lambda s: _doing(s, "重複輸出已中止"))
             pattern = " ".join(e.pattern.split())
             pattern = pattern if len(pattern) <= 60 else pattern[:59] + "…"
             detail = f"，重複 {e.repeat_count} 次" if e.repeat_count else ""
@@ -515,7 +527,6 @@ class Renderer:
             elif e.additional_context:
                 self._line(f"· {who} 加入上下文（{len(e.additional_context)} 字）", "dim")
         elif isinstance(e, ev.TaskChanged):
-            update_ui(self.ui_store, progress={**ui.progress, e.task_id: e.status})
             icon = {"pending": "○", "in_progress": "✱", "completed": "✓", "needs_attention": "!"}.get(e.status, "?")
             icon = self._g(icon)
             verb = "新增任務" if e.action == "created" else "任務"
@@ -536,7 +547,7 @@ class Renderer:
             self._line(f"· 任務 #{e.task_id} 的 worktree {what}（分支 {e.branch} 保留）", "cyan dim")
         elif isinstance(e, ev.StreamRestart):   # 已印出的字收不回來：另起一行標明作廢，重送的回覆從新的一行開始
             self._line("· 上面這段回覆不完整，已作廢", "dim")
-            update_ui(self.ui_store, status_text="重送中")
+            update(lambda s: _doing(s, "重送中"))
         elif isinstance(e, ev.SteeringInjected):
             preview = e.text.replace("\n", " ")[:80]
             self._line(f"· 已注入你的中途指示：{preview}", "cyan")
@@ -559,7 +570,6 @@ class Renderer:
             self._line(f"✗ {e.message}", "bold red")
         elif isinstance(e, ev.Done):
             self.end_stream()
-            update_ui(self.ui_store, active_tools=(), input_mode="normal", pending_approval=None,
-                      status_text=STOP_LABELS.get(e.stop_reason, e.stop_reason))
+            update(idle)
             self._done_summary(e)
             self.print_status(inline=self.console.is_terminal)

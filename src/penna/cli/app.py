@@ -42,7 +42,7 @@ from ..runtime.loop import PermissionResult, query
 from ..model.client import OpenAIModel
 from ..permission.engine import PermissionEngine, normalize_mode
 from ..permission.trust import TrustDecision, TrustStore, without_project_dotenv
-from ..cli.render import STOP_LABELS, JsonOutput, Renderer, fmt_args, safe, status_line, task_status_bits
+from ..cli.render import JsonOutput, Renderer, fmt_args, safe, status_line, task_status_bits
 from ..context.session import Session
 from ..context.settings import load_settings, local_settings_path
 from ..tools import default_tools
@@ -364,6 +364,7 @@ async def run_once(prompt: str, agent: Agent, renderer: Renderer | JsonOutput, c
     finally:
         await gen.aclose()
         renderer.end_stream()
+        renderer.end_request()
     return done
 
 
@@ -450,7 +451,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     已經開好並正在跑的全螢幕，`console` 是它的對話紀錄；畫面由呼叫端最後關，這裡的收尾訊息才進得了對話紀錄。"""
     json_out = bool(args.prompt) and args.output_format != "text"
     renderer = Renderer(console, show_thinking=cfg.show_thinking, window=lambda: effective_window(agent, cfg),
-                        context_fn=lambda: context_estimate(agent))
+                        context_fn=lambda: context_estimate(agent),
+                        ui_store=screen.ui.store if screen is not None else None)
     interrupter = RequestInterrupter()
     router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=agent.scope.workdir,
                          history_size=cfg.history_size)
@@ -515,7 +517,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         router.on_status_flush = renderer.print_status
         can_use_tool = make_permission_prompt(console, renderer, router, prompt_lock)
         agent.scope.ask_user = make_user_asker(console, renderer, router, prompt_lock)   # 前景子 agent 在建立時複製它；背景子 agent 會把它拿掉
-        app = App(console=console, agent=agent, renderer=renderer, cfg=cfg, input_layer=router)
+        app = App(console=console, agent=agent, renderer=renderer, cfg=cfg, input_layer=router,
+                  ui=screen.ui if screen is not None else None)
         # 只有 lead 掛中途指示：子 agent 的 agent 各自建立，不共用這個佇列。
         agent.scope.steer = router.drain_steer
 
@@ -567,10 +570,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     line = _build_status()
                     if interrupter.request is None:
                         return line
-                    doing = renderer.ui_store.get_state().status_text
-                    if not doing or doing in STOP_LABELS.values():   # 還是上一次請求的結束標籤
-                        doing = "處理中"
-                    busy = Text(f"{doing}… ", style="yellow")
+                    activity = renderer.ui_store.get().activity
+                    busy = Text(f"{activity.label if activity else '處理中'}… ", style="yellow")
                     return busy.append_text(line) if line is not None else busy
 
                 screen.status_fn = _screen_status

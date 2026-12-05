@@ -189,13 +189,14 @@ async def test_tool_progress_flows_through_query_before_result(tmp_path):
 def test_renderer_tracks_tool_progress_and_prints_repetition_warning():
     buf = io.StringIO()
     r = Renderer(console=Console(file=buf, width=160, color_system=None))
+    r.handle(ev.ToolCall(id="c1", name="Slow", args={}))
     r.handle(ev.ToolProgress(tool_call_id="c1", name="Slow", message="indexing", percent=42.4))
-    state = r.ui_store.get_state()
-    assert state.progress["tool:c1"] == "indexing 42%" and "Slow" in state.status_text
+    state = r.ui_store.get()
+    assert [t.progress for t in state.tools] == ["indexing 42%"] and "Slow" in state.activity.label
     r.handle(ev.ToolResult(tool_call_id="c1", name="Slow", content="done"))
-    assert "tool:c1" not in r.ui_store.get_state().progress
+    assert r.ui_store.get().tools == ()
     r.handle(ev.RepetitionWarning(channel="text", pattern="loop loop", repeat_count=7, reason="repeat"))
-    assert "重複 7 次" in buf.getvalue() and r.ui_store.get_state().status_text == "重複輸出已中止"
+    assert "重複 7 次" in buf.getvalue() and r.ui_store.get().activity.label == "重複輸出已中止"
 
 
 # ---- 串流工具執行器 ---------------------------------------------------------------

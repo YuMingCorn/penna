@@ -1,7 +1,8 @@
-"""UI 狀態（ReactiveStore／UIState）與可調整設定（CONFIG_SPECS、多範圍設定檔、/config）測試。"""
+"""Renderer 寫進 UI 狀態（AppStateStore）與可調整設定（CONFIG_SPECS、多範圍設定檔、/config）測試。"""
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import io
 import json
@@ -11,7 +12,8 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from penna.cli.app import build, parse_args
+from penna.cli.app import build, parse_args, run_once
+from penna.cli.tui_state import AppState, AppStateStore, Approval, RunningTool
 from penna.cli.commands import App, dispatch, repetition_config
 from penna.cli.render import Renderer
 from penna.cli.views import effective_window
@@ -21,13 +23,14 @@ from penna.context.config import (CONFIG_FIELD, CONFIG_SPECS, Config, apply_conf
 from penna.context.session import Session
 from penna.context.settings import (load_settings, reset_setting, save_local_model_settings,
                                             save_setting, settings_path_for_scope)
-from penna.context.state import UIState, create_ui_store, update_ui
 from penna.model.client import OpenAIModel
 from penna.model.repetition import RepetitionConfig
 from penna.runtime import events as ev
 from penna.context.config import LoadedEnv
 
-from .fake import FakeModel
+from penna.tools.base import Tool, obj
+
+from .fake import FakeModel, call, text
 from .agent_factory import make_agent
 
 SECRET = "sk-supersecret1234"
@@ -78,72 +81,149 @@ def read_json(path: Path) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# ReactiveStore 與 UIState
+# Renderer 把事件寫進 AppStateStore
 # ---------------------------------------------------------------------------
 
-def test_ui_state_is_immutable_and_update_ui_replaces_value():
-    store = create_ui_store()
-    first = store.get_state()
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        first.status_text = "x"
-    second = update_ui(store, status_text="執行 Read", active_tools=("Read",))
-    assert first.status_text == "" and second.active_tools == ("Read",)
-    assert update_ui(store, status_text="執行 Read") is second   # 值相同：回傳原物件
-    assert UIState().progress is not UIState().progress
-    assert create_ui_store(second).get_state() is second
+class Notified:
+    """數 store 通知了 listener 幾次。"""
+
+    def __init__(self, store: AppStateStore) -> None:
+        self.count = 0
+        store.listen(lambda: setattr(self, "count", self.count + 1))
 
 
-def test_renderer_drives_ui_store_through_events(work):
-    store = create_ui_store()
-    r = Renderer(Console(force_terminal=False, width=120, file=io.StringIO()), ui_store=store)
-    assert r.ui_store is store
+def make_renderer() -> tuple[Renderer, AppStateStore, Notified]:
+    store = AppStateStore()
+    renderer = Renderer(Console(force_terminal=False, width=120, file=io.StringIO()), ui_store=store)
+    return renderer, store, Notified(store)
+
+
+def test_renderer_uses_the_given_store_and_makes_its_own_otherwise():
+    store = AppStateStore()
+    assert Renderer(Console(file=io.StringIO()), ui_store=store).ui_store is store
     assert Renderer(Console(file=io.StringIO())).ui_store is not store
 
-    r.handle(ev.TextDelta(text="hi", agent="sub-1"))   # 非 lead 的串流內容不影響 UI 狀態
-    assert store.get_state() == UIState()
+
+def test_renderer_records_what_the_lead_is_doing():
+    r, store, _ = make_renderer()
+    r.handle(ev.TextDelta(text="hi", agent="sub-1"))   # 子 agent 的串流內容不算 lead 在做的事
+    assert store.get() == AppState()
     r.handle(ev.TextDelta(text="hi"))
-    assert store.get_state().is_streaming and store.get_state().status_text == "回覆中"
+    assert store.get().activity.label == "回覆中"
     r.handle(ev.ThinkingDelta(text="hmm"))
-    assert store.get_state().status_text == "思考中"
+    assert store.get().activity.label == "思考中"
 
+
+def test_the_activity_clock_keeps_running_while_the_label_stays_the_same():
+    r, store, notified = make_renderer()
+    r.handle(ev.TextDelta(text="a"))
+    first, count = store.get().activity, notified.count
+    r.handle(ev.TextDelta(text="b"))
+    r.end_stream()
+    r.handle(ev.TextDelta(text="c"))   # 又一段回覆：標籤沒變
+    assert store.get().activity is first and notified.count == count
+    r.handle(ev.ThinkingDelta(text="d"))
+    assert store.get().activity is not first
+
+
+def test_renderer_tracks_running_tools_by_call_id():
+    r, store, notified = make_renderer()
     r.handle(ev.ToolCall(id="c1", name="Read", args={"path": "a"}))
-    s = store.get_state()
-    assert s.active_tools == ("Read",) and not s.is_streaming and s.status_text == "執行 Read"
+    assert store.get().tools == (RunningTool("c1", "Read", "lead"),)
+    assert store.get().activity.label == "執行 Read"
     r.handle(ev.ToolCall(id="c2", name="Bash", args={"command": "ls"}, agent="sub-1"))
-    assert store.get_state().active_tools == ("Read", "Bash")
-    assert store.get_state().status_text == "執行 [sub-1] Bash"
+    r.handle(ev.ToolCall(id="c3", name="Read", args={"path": "b"}))
+    assert [t.id for t in store.get().tools] == ["c1", "c2", "c3"]
+    assert store.get().tools[1] == RunningTool("c2", "Bash", "sub-1")
+    r.handle(ev.ToolResult(tool_call_id="c3", name="Read", content="ok"))   # 同名的兩個呼叫：依 id 移除，不是依名字
+    assert [t.id for t in store.get().tools] == ["c1", "c2"]
+    count = notified.count
+    r.handle(ev.ToolResult(tool_call_id="c9", name="Grep", content="x"))   # 不在清單內的結果：沒有東西改變
+    assert [t.id for t in store.get().tools] == ["c1", "c2"] and notified.count == count
     r.handle(ev.ToolResult(tool_call_id="c1", name="Read", content="ok"))
-    assert store.get_state().active_tools == ("Bash",)
-    r.handle(ev.ToolResult(tool_call_id="c9", name="Grep", content="x"))   # 不在清單內的工具不出錯
-    assert store.get_state().active_tools == ("Bash",)
+    r.handle(ev.ToolResult(tool_call_id="c2", name="Bash", content="ok"))
+    assert store.get().tools == ()
 
+
+def test_tool_label_names_the_sub_agent_that_runs_it():
+    r, store, _ = make_renderer()
+    r.handle(ev.ToolCall(id="c2", name="Bash", args={}, agent="sub-1"))
+    assert store.get().activity.label == "執行 [sub-1] Bash"
+
+
+def test_tool_progress_updates_that_tool_and_the_label():
+    r, store, notified = make_renderer()
+    r.handle(ev.ToolCall(id="c1", name="Slow", args={}))
+    r.handle(ev.ToolCall(id="c2", name="Other", args={}))
+    r.handle(ev.ToolProgress(tool_call_id="c1", name="Slow", message="indexing", percent=42.4))
+    state = store.get()
+    assert [(t.id, t.progress) for t in state.tools] == [("c1", "indexing 42%"), ("c2", "")]
+    assert state.activity.label == "Slow：indexing 42%"
+    count = notified.count
+    r.handle(ev.ToolProgress(tool_call_id="c1", name="Slow", message="indexing", percent=42.4))
+    assert notified.count == count                                         # 同樣的進度再來一次：不通知
+    r.handle(ev.ToolProgress(tool_call_id="c1", name="Slow", message="", percent=None))
+    assert store.get().activity.label == "執行 Slow" and store.get().tools[0].progress == ""
+
+
+def test_renderer_records_the_pending_approval_until_that_call_is_decided():
+    r, store, _ = make_renderer()
     r.handle(ev.PermissionRequest(tool_call_id="p1", tool="Bash", args={"command": "rm x"}, reason="需要確認"))
-    s = store.get_state()
-    assert s.input_mode == "approval"
-    assert s.pending_approval == {"tool_call_id": "p1", "agent": "lead", "tool": "Bash",
-                                  "args": {"command": "rm x"}, "reason": "需要確認"}
+    assert store.get().approval == Approval("p1", "lead", "Bash", "需要確認")
     r.handle(ev.PermissionDecision(tool_call_id="other", tool="Bash", verdict="allow"))
-    assert store.get_state().input_mode == "approval"
+    assert store.get().approval is not None
     r.handle(ev.PermissionDecision(tool_call_id="p1", tool="Bash", verdict="allow", source="user"))
-    assert store.get_state().input_mode == "normal" and store.get_state().pending_approval is None
+    assert store.get().approval is None
 
+
+def test_repetition_warning_and_stream_restart_change_the_label():
+    r, store, _ = make_renderer()
+    r.handle(ev.RepetitionWarning(channel="text", pattern="loop loop", repeat_count=7, reason="repeat"))
+    assert store.get().activity.label == "重複輸出已中止"
+    r.handle(ev.StreamRestart(attempt=1, node="b", reason="ConnectError: x"))
+    assert store.get().activity.label == "重送中"
+
+
+def test_task_changes_do_not_touch_the_ui_state():
+    r, store, notified = make_renderer()
     r.handle(ev.TaskChanged(task_id="1", subject="寫測試", status="in_progress", action="created"))
-    before = store.get_state().progress
     r.handle(ev.TaskChanged(task_id="1", subject="寫測試", status="completed"))
-    assert store.get_state().progress == {"1": "completed"} and before == {"1": "in_progress"}
+    assert store.get() == AppState() and notified.count == 0
 
+
+def test_done_leaves_no_activity_tool_or_approval_behind():
+    r, store, _ = make_renderer()
+    r.handle(ev.TextDelta(text="hi"))
+    r.handle(ev.ToolCall(id="c1", name="Read", args={}))
     r.handle(ev.PermissionRequest(tool_call_id="p2", tool="Write", args={}, reason="r"))
+    assert store.get().activity and store.get().tools and store.get().approval
     r.handle(ev.Done(final_text="", stop_reason="max_turns", turns=3))
-    s = store.get_state()
-    assert (s.active_tools, s.input_mode, s.pending_approval, s.is_streaming) == ((), "normal", None, False)
-    assert s.status_text == "達輪數上限"
+    assert store.get() == AppState()   # 上一次請求的標籤不會留到下一次，狀態列不需要再過濾
 
 
-def test_app_ui_store_is_shared_with_renderer(work):
-    app = make_app(work)
-    assert app.ui_store is app.renderer.ui_store
-    app.renderer.handle(ev.ToolCall(id="c1", name="Read", args={}))
-    assert app.ui_store.get_state().active_tools == ("Read",)
+@pytest.mark.asyncio
+async def test_an_interrupted_request_leaves_nothing_running_in_the_store(work):
+    """被 Ctrl-C 中斷的請求取消了產生器，Done 送不出去：請求一結束就要清掉，否則殘留的確認會畫出一個沒人在等的確認。"""
+    started = asyncio.Event()
+
+    async def hang(args, tctx):
+        started.set()
+        await asyncio.Event().wait()
+
+    app = make_app(work, FakeModel(call("Hang", {}, "c1"), text("never")))
+    app.agent.scope.tools.add(Tool("Hang", "hang", obj({}), hang, kind="other", read_only=True))
+    store = app.renderer.ui_store
+    task = asyncio.create_task(run_once("go", app.agent, app.renderer, None))
+    await asyncio.wait_for(started.wait(), 5)
+    for _ in range(500):   # 執行器在 ToolCall 事件被畫面讀走之前就可能開始跑工具
+        if store.get().tools:
+            break
+        await asyncio.sleep(0.01)
+    app.renderer.handle(ev.PermissionRequest(tool_call_id="p1", tool="Hang", args={}, reason="r"))
+    assert [t.name for t in store.get().tools] == ["Hang"] and store.get().approval is not None
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert store.get() == AppState()
 
 
 # ---------------------------------------------------------------------------

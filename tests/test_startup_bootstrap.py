@@ -20,7 +20,7 @@ from penna.permission.modes import MODE_ALIASES, MODES
 from tests.terminal.penna_app import penna_env
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "penna"
-STDLIB_ONLY = [SRC / "cli" / "bootstrap.py", SRC / "permission" / "modes.py"]
+STDLIB_ONLY = [SRC / "cli" / "bootstrap.py", SRC / "cli" / "tui_state.py", SRC / "permission" / "modes.py"]
 
 
 def _run(args: list[str], env: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess:
@@ -42,7 +42,7 @@ def test_stage_zero_modules_import_only_the_standard_library(path):
 
 
 def test_importing_the_cli_package_does_not_load_the_engine_or_the_ui(tmp_path):
-    code = ("import sys, penna.cli, penna.cli.bootstrap\n"
+    code = ("import sys, penna.cli, penna.cli.bootstrap, penna.cli.tui_state\n"
             "heavy = ('penna.permission.engine', 'prompt_toolkit', 'rich')\n"
             "print(__import__('json').dumps([m for m in heavy if m in sys.modules]))")
     r = _run(["-c", code], cwd=tmp_path)

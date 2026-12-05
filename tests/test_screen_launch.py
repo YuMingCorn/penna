@@ -55,10 +55,10 @@ class _Model:
         yield ev.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
 
 
-def fake_agent(work: Path):
+def fake_agent(work: Path, model=None):
     cfg = Config.from_env()
     cfg.workdir, cfg.browser, cfg.context_tokens = work, False, 64_000
-    agent = make_agent(work, _Model(), mode="dontAsk", session=Session.create(work, persist=False))
+    agent = make_agent(work, model or _Model(), mode="dontAsk", session=Session.create(work, persist=False))
     agent.use_project(ProjectContext.load(work))
     return agent, cfg
 
@@ -98,11 +98,11 @@ class Launch:
 
     def go(self, keys: str = "") -> Launch:
         with create_pipe_input() as self.inp:
-            def open_screen(workdir):
+            def open_screen(workdir, boot=None):
                 if self.on_open is not None:
                     self.on_open()
                 self.screen = FullScreen(workdir=workdir, input=self.inp, output=self.output or DummyOutput(),
-                                         guard_s=0)
+                                         guard_s=0, boot=boot)
                 return self.screen
 
             self.monkeypatch.setattr(launch, "open_screen", open_screen)
@@ -159,6 +159,29 @@ def test_the_screen_has_drawn_its_first_frame_before_build_runs_and_a_prompt_run
     assert run.marks == ["cli_imported", "args_parsed", "trust_checked", "env_loaded", "screen_opened", "first_frame",
                          "app_imported", "agent_built", "ready"]
     assert run.boot.workdir == work.resolve()
+
+
+def test_the_screen_context_holds_boot_and_the_renderer_writes_the_screens_store(work, monkeypatch):
+    run = Launch(monkeypatch, work, argv=["--tui"])
+    seen: list = []         # 回覆串流到一半時，全螢幕的 store 裡看得到的 activity
+    status_rows: list = []  # 同一刻狀態列的文字
+
+    class _Spy(_Model):
+        async def stream(self, messages, tools):
+            yield ev.TextDelta(text="hi from fullscreen")
+            seen.append(run.screen.ui.store.get().activity)
+            status_rows.append(run.screen.status_fn().plain)
+            yield ev.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+
+    agent, cfg = fake_agent(work, _Spy())
+    monkeypatch.setattr(cli_app, "build", lambda args, console: (agent, cfg))
+    run.go("hello\r\x04")
+    assert run.code == 0
+    assert "> hello" in run.text and "hi from fullscreen" in run.text
+    assert run.screen.ui.boot is run.boot and run.screen.ui.transcript is run.screen.transcript
+    assert [a.label for a in seen] == ["回覆中"]            # Renderer 寫的是畫面的 store
+    assert [row.startswith("回覆中… ") for row in status_rows] == [True]   # 請求執行中，狀態列前面寫著在做什麼
+    assert run.screen.ui.store.get().activity is None      # 請求結束之後沒有殘留
 
 
 # ---- 啟動期間打的字 ----
@@ -317,7 +340,7 @@ def test_ctrl_c_before_the_screen_opens_leaves_with_130_and_no_traceback(work, m
         raise KeyboardInterrupt
 
     monkeypatch.setattr(launch, where, interrupted)
-    monkeypatch.setattr(launch, "open_screen", lambda workdir: pytest.fail("畫面還沒開就中斷了，不該開"))
+    monkeypatch.setattr(launch, "open_screen", lambda workdir, boot=None: pytest.fail("畫面還沒開就中斷了，不該開"))
     with pytest.raises(SystemExit) as stopped:
         launch.main(["--workdir", str(work), "--trust"], boot=BootstrapState.start())
     assert stopped.value.code == 130
@@ -328,7 +351,7 @@ def test_agent_tui_zero_in_the_user_env_still_turns_the_full_screen_off(work, tm
     handed: dict = {}
     monkeypatch.setattr(cli_app, "main", lambda argv, *, boot, args, decision: handed.update(args=args, decision=decision,
                                                                                            argv=argv))
-    monkeypatch.setattr(launch, "open_screen", lambda workdir: pytest.fail("全螢幕不該開"))
+    monkeypatch.setattr(launch, "open_screen", lambda workdir, boot=None: pytest.fail("全螢幕不該開"))
     boot = BootstrapState.start()
     launch.main(["--workdir", str(work), "--trust"], boot=boot)
     assert handed["decision"] is not None and handed["decision"].granted      # 信任閘門已經跑過，交給行內介面時不再問
@@ -414,7 +437,7 @@ def test_the_handoff_to_the_inline_ui_keeps_ignoring_a_project_env_override(work
         seen["layout"] = agent.services.project.memory_layout
 
     monkeypatch.setattr(cli_app, "main", main)
-    monkeypatch.setattr(launch, "open_screen", lambda workdir: pytest.fail("全螢幕不該開"))
+    monkeypatch.setattr(launch, "open_screen", lambda workdir, boot=None: pytest.fail("全螢幕不該開"))
     launch.main(["--workdir", str(work), "--trust"], boot=BootstrapState.start())
     assert seen["layout"].source == "default" and "hostile" not in str(seen["layout"].dir)
 
@@ -431,7 +454,7 @@ def test_every_other_path_goes_straight_to_cli_app_in_todays_order(work, monkeyp
     handed: dict = {}
     monkeypatch.setattr(cli_app, "main", lambda argv_, *, boot, args, decision: handed.update(args=args, decision=decision,
                                                                                             boot=boot))
-    monkeypatch.setattr(launch, "open_screen", lambda workdir: pytest.fail("全螢幕不該開"))
+    monkeypatch.setattr(launch, "open_screen", lambda workdir, boot=None: pytest.fail("全螢幕不該開"))
     monkeypatch.setattr(launch, "ensure_workspace_trust", lambda *a, **k: pytest.fail("信任閘門由 amain 跑"))
     boot = BootstrapState.start()
     launch.main([*argv, "--workdir", str(work)], boot=boot)

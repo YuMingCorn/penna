@@ -82,10 +82,11 @@ def load_startup_env(restricted: bool) -> LoadedEnv:
     return load_env()
 
 
-def open_screen(workdir: Path) -> FullScreen:
-    """還沒有指令清單與輸入歷史的全螢幕（兩者在 build() 之後才知道：見 FullScreen.set_commands、set_history）。"""
+def open_screen(workdir: Path, boot: BootstrapState | None = None) -> FullScreen:
+    """還沒有指令清單與輸入歷史的全螢幕（兩者在 build() 之後才知道：見 FullScreen.set_commands、set_history）。
+    boot 放進畫面的 UiContext（FullScreen.ui.boot）。"""
     from .screen import FullScreen
-    return FullScreen(workdir=workdir, defer_completion=True)
+    return FullScreen(workdir=workdir, defer_completion=True, boot=boot)
 
 
 def main(argv: list[str], *, boot: BootstrapState) -> None:
@@ -134,7 +135,7 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
 
     畫面一開就由這裡負責關：build() 失敗（SystemExit、--resume 找不到對話…）時，畫面先關、終端機先還原、
     對話紀錄重印回主畫面，之後才輪到 SystemExit 的訊息印在主畫面，結束碼與以前一樣。"""
-    screen = open_screen(workdir)
+    screen = open_screen(workdir, boot=boot)
     boot.mark("screen_opened")
     boot.mark_first_frame(screen.app.after_render)
     drawn: asyncio.Future[None] = asyncio.get_running_loop().create_future()

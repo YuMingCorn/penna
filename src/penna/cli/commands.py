@@ -15,7 +15,7 @@ import re
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rich.console import Console, Group
 from rich.text import Text
@@ -25,7 +25,6 @@ from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, DEFAULT_CONTEXT_TOKENS
                               Config, compaction_for, config_value, mask_url_password, profile_guards)
 from ..context.project import skill_command_message, skill_unmet
 from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
-from ..context.state import ReactiveStore, UIState
 from ..cli.input_layer import Choice
 from ..cli.panel import ConfigRow, SettingsPanel, rich_lines
 from ..model.repetition import RepetitionConfig
@@ -39,6 +38,9 @@ from ..cli.views import (context_grid, context_parts, effective_window, stats_vi
                          window_fact)
 from ..context.session import Session, sessions_dir
 
+if TYPE_CHECKING:
+    from .screen import UiContext
+
 
 @dataclass
 class App:
@@ -48,11 +50,7 @@ class App:
     renderer: Renderer
     cfg: Any = None
     input_layer: Any = None
-
-    @property
-    def ui_store(self) -> ReactiveStore[UIState] | None:
-        """UI 狀態 store：與 Renderer 共用同一個，Renderer 更新、其他介面訂閱。"""
-        return getattr(self.renderer, "ui_store", None)
+    ui: UiContext | None = None   # 全螢幕才有；它的 store 與 Renderer 共用同一個
 
 
 def repetition_config(cfg: Any, base: RepetitionConfig | None = None) -> RepetitionConfig:
