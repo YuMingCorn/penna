@@ -1,0 +1,86 @@
+name: Release
+
+# Push a tag such as v0.0.73 to build the wheel, the sdist and single-file executables,
+# and attach them to a GitHub release for that tag.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  dist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build the wheel and sdist
+        run: uv build --out-dir dist
+
+      - name: Upload the wheel and sdist
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+
+  executable:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: penna-windows-x64.zip
+          - os: ubuntu-latest
+            asset: penna-linux-x64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build the executable with PyInstaller
+        run: uv run --python 3.12 --no-project --with . --with pyinstaller pyinstaller packaging/penna.spec --noconfirm --distpath exe --workpath build-exe
+
+      - name: Check the executable
+        shell: bash
+        run: |
+          ./exe/penna --version
+          PENNA_HOME="$PWD/smoke_home" ./exe/penna setup
+          test -s smoke_home/.env
+
+      - name: Pack the Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path exe/penna.exe -DestinationPath ${{ matrix.asset }}
+
+      - name: Pack the Linux executable
+        if: runner.os == 'Linux'
+        run: tar -czf ${{ matrix.asset }} -C exe penna
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  release:
+    needs: [dist, executable]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the build outputs
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Create the GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
