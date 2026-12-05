@@ -34,6 +34,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, Literal, cast, get_args
 
+from ..utils.json_text import loads_untrusted
 from .config import user_config_dir
 from .project import git_repo_root, parse_frontmatter, strip_frontmatter
 
@@ -459,15 +460,15 @@ def _extract_json(text: str) -> Any:
     if fence:
         s = fence.group(1).strip()
     try:
-        return json.loads(s)
-    except json.JSONDecodeError:
+        return loads_untrusted(s)
+    except ValueError:
         pass
     for open_, close in (("[", "]"), ("{", "}")):
         a, b = s.find(open_), s.rfind(close)
         if a != -1 and b > a:
             try:
-                return json.loads(s[a:b + 1])
-            except json.JSONDecodeError:
+                return loads_untrusted(s[a:b + 1])
+            except ValueError:
                 continue
     raise ValueError("no JSON in model reply")
 

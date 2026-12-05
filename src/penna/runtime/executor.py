@@ -42,6 +42,7 @@ from ..model.client import repair_tool_json
 from ..permission.engine import Decision
 from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output
 from ..tools.schema import validate_args
+from ..utils.json_text import loads_untrusted
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -204,8 +205,8 @@ def _strict_args(tool: Tool, raw_args: str) -> dict[str, Any] | None:
     """嚴格解析（不修補）：要是 JSON 物件、對照 schema 沒有錯誤而且不需要轉型，否則回傳 None（留給 finish 處理）。
     轉型要靠 JSON 文字比對才看得出來：True == 1、5 == 5.0 在 Python 裡相等。"""
     try:
-        args = json.loads(raw_args or "{}")
-    except (json.JSONDecodeError, ValueError):
+        args = loads_untrusted(raw_args or "{}")
+    except ValueError:
         return None
     if not isinstance(args, dict):
         return None

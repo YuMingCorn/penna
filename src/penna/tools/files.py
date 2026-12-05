@@ -155,6 +155,8 @@ def _syntax_diagnostic(p: Path, text: str) -> str:
             json.loads(clean)
         except json.JSONDecodeError as e:
             return f"[diagnostic] JSONDecodeError at line {e.lineno}, col {e.colno}: {e.msg}"
+        except RecursionError:
+            return ""
     return ""
 
 

@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..runtime import events as ev
+from ..utils.json_text import loads_untrusted
 
 if TYPE_CHECKING:
     from ..model.client import ModelClient
@@ -316,8 +317,8 @@ def _unesc(text: str) -> str:
 
 def _tool_args(raw: str | dict[str, Any] | None) -> dict[str, Any]:
     try:
-        data = json.loads(raw) if isinstance(raw, str) else raw
-    except json.JSONDecodeError:
+        data = loads_untrusted(raw) if isinstance(raw, str) else raw
+    except ValueError:
         return {}
     return data if isinstance(data, dict) else {}
 

@@ -1,0 +1,96 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import httpx
+import pytest
+
+from penna.context.compact import collect_kept
+from penna.context.memory import _extract_json
+from penna.model.client import OpenAIModel, extract_inline_tool_calls, repair_tool_json
+from penna.runtime import events as ev
+from penna.runtime.hooks import _loads_object
+from penna.runtime.loop import query
+from penna.tools.files import _syntax_diagnostic
+from penna.tools.mcp import MCPError, MCPHttpClient
+
+from .agent_factory import make_agent
+from .fake import FakeModel, call, text
+
+DEPTH = 50_000
+DEEP_ARRAY = "[" * DEPTH + "]" * DEPTH
+DEEP_ARGUMENTS = '{"file_path": ' + DEEP_ARRAY + "}"
+
+
+def test_a_deeply_nested_tool_argument_string_gives_an_error_result_and_the_run_continues(tmp_path):
+    async def main() -> list[ev.Event]:
+        agent = make_agent(tmp_path, FakeModel(call("Read", DEEP_ARGUMENTS, "c1"), text("done")))
+        return [e async for e in query("go", agent)]
+
+    events = asyncio.run(main())
+    [result] = [e for e in events if isinstance(e, ev.ToolResult)]
+    assert "invalid arguments for Read" in result.content
+    assert events[-1].final_text == "done"
+
+
+@pytest.mark.parametrize("raw", [DEEP_ARRAY, DEEP_ARGUMENTS], ids=["array", "object"])
+def test_repair_tool_json_reports_a_deeply_nested_string_as_a_value_error(raw):
+    with pytest.raises(ValueError):
+        repair_tool_json(raw)
+
+
+def test_an_inline_tool_call_with_deeply_nested_arguments_is_skipped():
+    assert extract_inline_tool_calls(f"<tool_call>{DEEP_ARGUMENTS}</tool_call>") == []
+
+
+@pytest.mark.parametrize("data", ["{not json", DEEP_ARRAY], ids=["malformed", "deeply_nested"])
+def test_a_stream_chunk_that_cannot_be_parsed_ends_the_stream_with_a_value_error(data):
+    model = OpenAIModel(base_url="http://stream.invalid/v1", api_key="k", model="m")
+
+    async def main() -> None:
+        response = httpx.Response(200, content=f"data: {data}\n\n".encode())
+        [_ async for _ in model._read(response)]
+
+    with pytest.raises(ValueError):
+        asyncio.run(main())
+
+
+def test_a_memory_selection_reply_with_deeply_nested_json_is_reported_as_no_json():
+    with pytest.raises(ValueError, match="no JSON"):
+        _extract_json(DEEP_ARRAY)
+
+
+def test_a_hook_reply_with_deeply_nested_json_is_not_an_object():
+    assert _loads_object(DEEP_ARRAY) is None
+
+
+def test_compaction_skips_the_deeply_nested_arguments_of_an_old_tool_call():
+    messages = [{"role": "assistant", "content": "",
+                 "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "Skill", "arguments": DEEP_ARGUMENTS}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "Error: bad arguments"}]
+    assert collect_kept(messages) == []
+
+
+def test_a_deeply_nested_json_file_gets_no_syntax_diagnostic():
+    assert _syntax_diagnostic(Path("data.json"), DEEP_ARRAY) == ""
+
+
+@pytest.mark.parametrize("content_type, body", [
+    ("application/json", DEEP_ARRAY),
+    ("text/event-stream", f"data: {DEEP_ARRAY}\n\n"),
+], ids=["json", "event_stream"])
+def test_an_mcp_http_reply_with_deeply_nested_json_is_an_mcp_error(content_type, body):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": content_type}, content=body.encode())
+
+    async def main() -> None:
+        client = MCPHttpClient("remote", "https://h.example/mcp", timeout=5.0)
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            await client.request("ping")
+        finally:
+            await client._client.aclose()
+
+    with pytest.raises(MCPError):
+        asyncio.run(main())

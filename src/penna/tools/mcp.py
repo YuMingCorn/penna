@@ -19,6 +19,7 @@ from ..context.config import ChildEnv, scrub_error_text
 from ..runtime.limits import IO_FANOUT, bounded_gather
 from ..tools.base import MAX_TOOL_TIMEOUT, MCP_TOOL_PREFIX, Tool, ToolContext, ToolOutput, ToolRegistry
 from ..tools.shell import ProcessTree, spawn_tree
+from ..utils.json_text import loads_untrusted
 
 PROTOCOL_VERSION = "2024-11-05"
 CLIENT_INFO = {"name": "penna", "version": "0.1"}
@@ -168,8 +169,8 @@ class MCPClient(_MCPBaseClient):
             if not line:
                 continue
             try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
+                msg = loads_untrusted(line)
+            except ValueError:
                 continue
             if not isinstance(msg, dict) or msg.get("id") != rid or "method" in msg:
                 continue
@@ -270,16 +271,16 @@ class MCPHttpClient(_MCPBaseClient):
                 if not raw:
                     continue
                 try:
-                    msg = json.loads(raw)
-                except json.JSONDecodeError:
+                    msg = loads_untrusted(raw)
+                except ValueError:
                     continue
                 if not isinstance(msg, dict) or msg.get("id") != rid or "method" in msg:
                     continue
                 return self._unpack_response(msg)
             raise MCPError(f"MCP {self.name!r}: no matching response in SSE stream")
         try:
-            msg = json.loads(text)
-        except json.JSONDecodeError as e:
+            msg = loads_untrusted(text)
+        except ValueError as e:
             raise MCPError(f"MCP {self.name!r}: invalid JSON response: {e}") from None
         if not isinstance(msg, dict) or "method" in msg or (msg.get("id") is not None and msg.get("id") != rid):
             raise MCPError(f"MCP {self.name!r}: unexpected JSON-RPC response for id {rid}")

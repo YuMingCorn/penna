@@ -34,6 +34,7 @@ from ..model.repetition import Channel, RepetitionAlert, RepetitionConfig, Repet
 from ..model.sampling import Sampling
 from ..runtime.limits import IO_FANOUT, bounded_gather, settle
 from ..model.thinking import ThinkSplitter
+from ..utils.json_text import loads_untrusted
 
 REPETITION_ABORT = "repetition_abort"
 
@@ -148,7 +149,7 @@ async def _sse_chunks(resp: httpx.Response, secrets: tuple[str, ...] = ()) -> As
             return
         if not data:
             continue
-        chunk = json.loads(data)
+        chunk = loads_untrusted(data)
         if isinstance(chunk, dict) and chunk.get("error"):
             err = chunk["error"]
             message = str(err.get("message") or err) if isinstance(err, dict) else str(err)
@@ -184,9 +185,9 @@ def repair_tool_json(raw: str) -> dict[str, Any]:
     last_err: Exception | None = None
     for cand in candidates:
         try:
-            parsed = json.loads(cand)
+            parsed = loads_untrusted(cand)
             if isinstance(parsed, str):
-                parsed = json.loads(parsed)
+                parsed = loads_untrusted(parsed)
             if isinstance(parsed, dict):
                 return parsed
             last_err = ValueError("arguments must be a JSON object")
@@ -584,7 +585,7 @@ class OpenAIModel:
                         return f"HTTP {r.status_code}：{self._without_key(_error_message(r))}"
                     async for line in _protocol_lines(r):
                         try:
-                            obj = json.loads(line) if line.strip() else None
+                            obj = loads_untrusted(line) if line.strip() else None
                         except ValueError:
                             continue
                         if isinstance(obj, dict) and obj.get("error"):

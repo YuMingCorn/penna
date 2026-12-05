@@ -52,6 +52,7 @@ from .limits import IO_FANOUT, bounded_gather
 from .trace import judge_scope, traced_judge
 from ..context.config import ChildEnv, scrub_error_text
 from ..tools.shell import collect, decode, spawn
+from ..utils.json_text import loads_untrusted
 
 HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied"]
 HOOK_EVENTS: tuple[HookEvent, ...] = ("before_tool", "after_tool", "after_edit", "on_stop", "on_error",
@@ -214,8 +215,8 @@ class HookOrigin:
 
 def _loads_object(text: str) -> dict[str, Any] | None:
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
+        data = loads_untrusted(text)
+    except ValueError:
         return None
     return data if isinstance(data, dict) else None
 
