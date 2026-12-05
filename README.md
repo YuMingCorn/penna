@@ -4,7 +4,7 @@
 
 penna is a local agent that runs on OpenAI-compatible models, such as Qwen on Strata or a cloud API. It started as a coding agent for one developer. It also serves accounting and admin staff: it reads Excel, Word, PowerPoint, and PDF files and writes Excel and Word files, runs in a browser with `penna web`, and gives IT a managed settings file and an audit log.
 
-The coding side has a typed async-generator agent loop, deferred tool loading (`ToolSearch`), an MCP client (stdio and Streamable HTTP), AST `SymbolOutline` and `RepoMap`, six permission modes with an LLM classifier, a folder trust gate, git-tree checkpoints (`/rewind`), three-layer context compaction, hooks, persistent memory, task dependency graphs, subagents, team mailboxes, git worktree isolation, a live status line, and a full-screen TUI.
+The coding side has a typed async-generator agent loop, deferred tool loading (`ToolSearch`), an MCP client (stdio and Streamable HTTP), AST `SymbolOutline` and `RepoMap`, six permission modes with an LLM classifier, a folder trust gate, git-tree checkpoints (`/rewind`), three-layer context compaction, hooks, persistent memory, task dependency graphs, subagents with hard limits, git worktree isolation, a crash-safe session event log, model failover for every role, a live status line, and a full-screen TUI.
 
 - Package name: `penna` (also the Python import name)
 - CLI commands: `penna` or `python -m penna`
@@ -26,12 +26,12 @@ User -> cli/app.py, cli/screen.py, cli/web.py -> runtime/loop.query() -> model s
 
 ```text
 src/penna/                  Installable Python package
-├── __init__.py __main__.py Public library API (query, AgentContext, Event) and CLI entry
+├── __init__.py __main__.py Public library API (query, Agent, Event) and CLI entry
 ├── runtime/                Agent loop, typed events, hooks, usage ledger, audit log, post-edit checks
 ├── model/                  httpx SSE client (Strata, llama.cpp, Ollama, vLLM), ModelPool, sampling, thinking, classifier
 ├── context/                Config, layered and managed settings, prompt profiles, AGENTS.md, skills, memory, compaction, sessions
 ├── permission/             Six-mode rule engine, protected files, Bash policy, workspace trust gate, git-tree checkpoints
-├── task/                   File-locked task graph, subagents, long-lived teammates, git worktree isolation
+├── task/                   File-locked task graph, subagents, background tasks, git worktree isolation
 ├── tools/                  Files, Bash, web, browser, AST symbols, Office documents, spreadsheets, Word output, tasks, MCP
 └── cli/                    CLI, slash commands, InputRouter, Rich renderer, full-screen TUI, penna web, admin check
 
@@ -49,23 +49,26 @@ scripts/verify.py           Fast test loop while you change code; --full is the 
 
 | Capability | Current behavior | Key modules |
 |---|---|---|
-| Agent loop | Runs each request as a typed async event stream with stop reasons `end_turn`, `max_turns`, `token_budget`, `blocked`, `hook_stop`, `error`, and `interrupted`. When you stop an answer, the transcript records it, so the model does not continue that answer unless you ask. | `runtime/loop.py`, `runtime/events.py` |
+| Agent loop | Runs each request as a typed async event stream with stop reasons `end_turn`, `max_turns`, `token_budget`, `stop_blocked`, `hook_stop`, `error`, and `interrupted`. When you stop an answer, the transcript records it, so the model does not continue that answer unless you ask. | `runtime/loop.py`, `runtime/events.py` |
+| Session log and crash recovery | Writes each session as an append-only event log (`.jsonl`): messages, compactions, checkpoints, cancelled turns, the start and end of subagents, background tasks and background Bash jobs, and usage. Loading a session after a crash cuts a torn last line, closes each tool call that never finished (it says whether you stopped it or the process ended, and for a tool that can change files, that the state on disk is unknown), rebuilds the `/rewind` list, and tells the model which background work was lost. | `context/session.py`, `permission/checkpoint.py` |
+| Limits | Every tool call has a time limit: 120 s by default, and a tool can set its own of at most 3600 s. Default hard limits: 8 tool calls at once per agent, 4 subagents at once, 16 subagents per request, a depth of 3, 8 background subagents and 8 background Bash jobs. After the same call (same tool and arguments) fails 3 times in a row, penna refuses to run it again until a call that can change files succeeds. Each request has a token budget (`AGENT_MAX_QUERY_TOKENS`; 0 means automatic, never unlimited) that its subagents draw from. | `runtime/agent.py`, `runtime/executor.py`, `runtime/limits.py` |
 | Thinking output | Separates `reasoning_content` or `<think>` blocks from final text. Toggle display with `/thinking`. Thinking stays in the transcript and is not resent to the model. | `model/thinking.py`, `model/client.py` |
 | Model client | Streams `/chat/completions` over `httpx` and parses the SSE stream itself. The `openai` SDK is no longer a dependency. Startup probes the backend endpoints concurrently, and `--help` and `--version` answer without loading the agent. | `model/client.py`, `cli/__init__.py` |
+| Model failover | Every model call goes through the model pool: the lead, subagents, compaction, the permission classifier, memory selection, and prompt hooks. A connection error, timeout, 502, 503, or 504 switches to a backup node. When a stream breaks after the answer has started, penna discards the partial answer and sends the request again after a backoff (0.5 s, then 1 s, at most 2 times), on a backup node when there is one. When the model repeats itself in a loop, penna cuts the output and asks once more with a warning. A second loop in a row stops the request. | `model/pool.py`, `runtime/loop.py` |
 | Model errors | When a model call fails, penna says in plain Chinese what happened and what to do, then gives the technical detail for IT. Passwords in URLs are masked. | `model/client.py` |
-| Tools | With default settings, the `coding` profile registers tools for files, Bash with background jobs, web fetch, Playwright browser, AST symbols, skills, memory, tasks, subagents, worktree merges, and the Office tools below. `SymbolOutline` and `RepoMap` load on demand through `ToolSearch`. The terminal REPL adds 3 team tools. A deny rule without a scope, such as `"Bash"`, hides that tool from the model. | `tools/` |
+| Tools | With default settings, the `coding` profile registers tools for files, Bash with background jobs, web fetch, Playwright browser, AST symbols, skills, memory, tasks, subagents, worktree merges, and the Office tools below. `SymbolOutline` and `RepoMap` load on demand through `ToolSearch`. A deny rule without a scope, such as `"Bash"`, hides that tool from the model. | `tools/` |
 | Office documents | `Read` reads `.xlsx`, `.docx`, `.pptx`, and `.pdf` files, and text in Big5 or UTF-16. `WriteSpreadsheet` creates Excel files and `WriteDocument` creates Word files. `UpdateSpreadsheet` writes changes into a copy of a workbook and leaves the source file unchanged. `AggregateCells` computes exact totals, filtered sums, and group subtotals without Bash. | `tools/documents.py`, `tools/spreadsheet.py`, `tools/spreadsheet_update.py`, `tools/spreadsheet_calc.py`, `tools/document_write.py` |
 | Assistant profiles | `profile=office` replaces the coding prompt with one for accounting and admin staff and drops the task and worktree tools. `coding` is the default. | `context/prompt.py`, `cli/app.py` |
 | Permission governance | Combines allow, ask, and deny rules, a hard deny list, a read-only command whitelist, and six modes (`default`, `acceptEdits`, `plan`, `bypassPermissions`, `dontAsk`, `auto`). Edits to `.git`, `.env`, `AGENTS.md`, and `.agent/` (except `worktrees/` and `plans/`) ask in `default`, `acceptEdits`, and `auto` mode, and **Always allow** does not cover them. **Always allow** on an ordinary edit adds `Edit(./**)`, which covers only the workspace. | `permission/engine.py`, `model/classifier.py`, `context/settings.py` |
 | Managed settings and audit log | IT places a managed settings file at a fixed path. It pins model and config keys, adds deny rules, disables permission modes, and can require a JSON Lines audit log of every tool call. If the file cannot be read, penna does not start. `penna admin check` validates the file before you deploy it. | `context/settings.py`, `runtime/audit.py`, `cli/admin.py` |
 | Browser UI | `penna web` serves a page on `127.0.0.1` with a random token per launch. It runs the same agent, permission rules, and audit log as the terminal. Uploads and downloads also obey the permission rules. `penna web --shortcut` puts a desktop shortcut for a folder on Windows. | `cli/web.py`, `cli/web_page.py`, `cli/shortcut.py` |
 | Context compaction | Runs three layers: clears old tool outputs at 64k tokens, summarizes conversation at 100k tokens, and retries once after forced compaction on overflow. | `context/compact.py`, `runtime/loop.py` |
-| Token ledger and status line | Shares one usage ledger across lead, subagents, and teammates. Renders a live single-line status bar in TTY mode and omits ANSI control codes in pipes. | `runtime/usage.py`, `cli/render.py`, `cli/app.py` |
+| Token ledger and status line | Each agent keeps its own usage record, and a subagent's usage adds up into its lead's. Renders a live single-line status bar in TTY mode and omits ANSI control codes in pipes. | `runtime/usage.py`, `cli/render.py`, `cli/app.py` |
 | Interactive CLI input | Uses a single stdin owner (`InputRouter`) with arrow-key choice menus, `/` command completion, `/menu`, and exact non-TTY fallback when stdin is piped. While a request runs, an input line stays open at the bottom: lines sent with Enter become steering input for the next turn, and a permission prompt or AskUser form that appears takes the terminal over (the typed draft is kept, and keys pressed in the first 0.5 s do not answer it). | `cli/input_layer.py`, `cli/steering.py`, `cli/commands.py` |
 | Full-screen TUI | The default in a terminal (`--no-tui` or `AGENT_TUI=0` turns it off; `-p` and piped input never use it). A full-screen layout: a scrollable transcript (PgUp/PgDn, mouse wheel), a status line, and an input box fixed at the bottom. Lines sent while a request runs become steering input. Keys pressed in the first 0.5 s after a permission prompt opens are ignored. The transcript is printed back to the terminal on exit. | `cli/screen.py` |
 | Project context | Loads layered `.agent/AGENTS.md`, `AGENTS.md`, and `agent.md` files with `@import`, on-demand `SKILL.md` files, and `MEMORY.md` indices. | `context/project.py`, `tools/project.py` |
-| Hooks | Supports the lifecycle events listed in `EVENTS` (`runtime/hooks.py`) via `settings.json` shell commands or Python callbacks. Exit code 2 or `{"decision": "block"}` blocks the action. | `runtime/hooks.py` |
-| Tasks, teams, and worktrees | Stores file-locked dependency graphs in `.agent/tasks/`, supports one-shot subagents and long-lived teammates with mailboxes, and isolates `isolation=worktree` tasks in dedicated git branches. | `task/store.py`, `task/subagent.py`, `task/team.py`, `task/worktree.py` |
+| Hooks | Supports five lifecycle events (`before_tool`, `after_tool`, `after_edit`, `on_stop`, `on_error`) through `settings.json` hooks of type `command`, `http`, or `prompt` (one model call), or Python callbacks. Every hook has a time limit. Exit code 2 or `{"decision": "block"}` blocks the action. | `runtime/hooks.py` |
+| Tasks and worktrees | Stores file-locked dependency graphs in `.agent/tasks/`, runs one-shot subagents in the foreground or the background, and isolates `isolation=worktree` tasks in dedicated git branches. | `task/store.py`, `task/subagent.py`, `task/runner.py`, `task/worktree.py` |
 
 [docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) describes the managed settings file, the audit log, the profiles, the Office tools, and `penna web` in detail (in Traditional Chinese).
 
@@ -161,7 +164,7 @@ python scripts/verify.py --full   # before you land: every test in parallel, the
 
 ## 7. Packaging and distribution
 
-One wheel provides both the CLI (`penna`) and the Python library (`from penna import query, AgentContext, Event`). All runtime dependencies are pure Python, so the build produces a single cross-platform `py3-none-any` wheel.
+One wheel provides both the CLI (`penna`) and the Python library (`from penna import query, Agent, Event`). All runtime dependencies are pure Python, so the build produces a single cross-platform `py3-none-any` wheel.
 
 ### Build from the repository root
 

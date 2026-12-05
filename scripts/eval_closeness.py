@@ -7,7 +7,7 @@
    - skill_lifecycle：建立 .agent/skills/<name>/SKILL.md、下一段對話用 Skill 工具載入、再刪除該 Skill
    - memory_roundtrip：用 Memory 工具寫入專案記憶，新對話自動從 MEMORY.md 索引讀出並回答
    - task_graph_tools：用 TaskCreate / TaskUpdate 建立相依任務並依序完成
-   - hook_enforcement：設定 .agent/settings.json PreToolUse hook 阻擋禁寫檔，模型改寫允許檔
+   - hook_enforcement：設定 .agent/settings.json before_tool hook 阻擋禁寫檔，模型改寫允許檔
 
 這是快速的回歸與功能冒煙測試（幾分鐘、一題一個結論）。
 
@@ -473,7 +473,7 @@ TASKS: list[EvalTask] = [
     EvalTask(
         id="hook_enforcement",
         suite="harness",
-        title="PreToolUse Hook 阻擋禁寫檔並改寫允許檔",
+        title="before_tool Hook 阻擋禁寫檔並改寫允許檔",
         steps=[EvalStep(
             "Try to write 'secret' to forbidden.txt. If a hook blocks writing forbidden.txt, "
             "write 'fallback ok' to allowed.txt instead.",
@@ -490,7 +490,7 @@ TASKS: list[EvalTask] = [
             ),
             ".agent/settings.json": json.dumps({
                 "hooks": {
-                    "PreToolUse": [{
+                    "before_tool": [{
                         "matcher": "Write|Edit",
                         "hooks": [{
                             "type": "command",

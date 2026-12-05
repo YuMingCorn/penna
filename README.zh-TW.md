@@ -2,7 +2,7 @@
 
 [English README](README.md) | [使用手冊](docs/penna-manual.zh-TW.md)
 
-penna 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系統。它同時支援本機推論引擎（例如 Strata、llama.cpp、Ollama）與雲端 OpenAI 相容端點，提供型別化事件流迴圈、內建工具、延遲工具載入（ToolSearch）、JSON-RPC 2.0 MCP 客戶端、AST 符號地圖、六種權限模式、共用主模型分類器、使用者層的工作區信任閘門（受限模式）、git-tree 檢查點回溯、三層上下文壓縮、生命週期 hooks、長期記憶、任務依賴圖、團隊信箱、git worktree 隔離、即時狀態列與互動選單。
+penna 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系統。它同時支援本機推論引擎（例如 Strata、llama.cpp、Ollama）與雲端 OpenAI 相容端點，提供型別化事件流迴圈、內建工具、延遲工具載入（ToolSearch）、JSON-RPC 2.0 MCP 客戶端、AST 符號地圖、六種權限模式、共用主模型分類器、使用者層的工作區信任閘門（受限模式）、git-tree 檢查點回溯、三層上下文壓縮、生命週期 hooks、長期記憶、任務依賴圖、有硬上限的子 agent、git worktree 隔離、崩潰後可復原的會話事件日誌、所有角色共用的模型備援、即時狀態列與互動選單。
 
 - 套件名稱：`penna`（Python 匯入名稱相同）
 - 啟動指令：`penna` 或 `python -m penna`
