@@ -27,6 +27,7 @@ from ..runtime.executor import PermissionResult
 from ..runtime.loop import query
 from ..tools.ask_user import answers_from_payload
 from ..tools.base import Tool
+from ..utils.json_text import dumps_utf8_safe
 from .web_page import PAGE
 
 MAX_HEADER_BYTES = 64 * 1024
@@ -165,7 +166,7 @@ def _head(status: int, content_type: str, extra: dict[str, str] | None = None, l
 
 async def send(writer: asyncio.StreamWriter, status: int, data, content_type: str = "application/json; charset=utf-8",
                extra: dict[str, str] | None = None) -> None:
-    body = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode("utf-8")
+    body = data if isinstance(data, bytes) else dumps_utf8_safe(data).encode("utf-8")
     writer.write(_head(status, content_type, extra, len(body)) + body)
     await writer.drain()
 
@@ -420,7 +421,7 @@ class WebApp:
             raise HttpError(409, "penna 還在處理上一個問題，請等它完成或按「停止」")
 
         def emit(data: dict) -> None:
-            writer.write((json.dumps(data, ensure_ascii=False, default=str) + "\n").encode("utf-8"))
+            writer.write((dumps_utf8_safe(data, default=str) + "\n").encode("utf-8"))
 
         async def run() -> None:
             writer.write(_head(200, "application/x-ndjson; charset=utf-8"))

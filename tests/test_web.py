@@ -378,3 +378,29 @@ async def test_an_office_lock_file_does_not_break_the_file_list(running):
     r = await client.get("/files")
     assert r.status_code == 200 and [f["name"] for f in r.json()] == ["total.xlsx"]   # 鎖定檔不列給使用者
     assert (await client.get("/download", params={"name": "~$total.xlsx"})).status_code == 400   # 也不能下載
+
+
+@pytest.mark.asyncio
+async def test_a_lone_surrogate_in_the_model_text_does_not_break_the_event_stream(running):
+    app, client = await running(text("a\ud800b"))
+    async with client.stream("POST", "/ask", content=b'{"prompt":"x"}') as r:
+        events = [e async for e in lines(r)]
+    assert events and not any(e["type"] == "error" for e in events)
+    assert not app.running.done() or app.running.exception() is None
+
+
+@pytest.mark.asyncio
+async def test_send_writes_a_lone_surrogate_instead_of_raising():
+    from penna.cli.web import send
+
+    chunks: list[bytes] = []
+
+    class Writer:
+        def write(self, data: bytes) -> None:
+            chunks.append(data)
+
+        async def drain(self) -> None:
+            pass
+
+    await send(Writer(), 200, {"text": "a\ud800b"})
+    assert json.loads(chunks[0].split(b"\r\n\r\n", 1)[1].decode("utf-8")) == {"text": "a\ud800b"}
