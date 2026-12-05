@@ -11,7 +11,7 @@ import pytest
 
 from penna.context.config import Config
 from penna.context.memory import (INDEX_MAX_BYTES, INDEX_MAX_LINES, INDEX_TRUNCATED, MAX_HEADERS, MAX_KEY_CHARS,
-                                  MemoryLayout, PathTraversalError, is_auto_memory_enabled, legacy_memory_notice,
+                                  MemoryLayout, PathTraversalError, is_auto_memory_enabled,
                                   load_index, memory_prompt_section, resolve_layout, sanitize_path_key, scan_headers,
                                   validate_memory_path)
 from penna.context.project import ProjectContext
@@ -580,28 +580,3 @@ async def test_with_auto_memory_off_nothing_is_recalled_even_if_files_exist(tmp_
     sent = "\n".join(str(m.get("content")) for m in model.requests[0])
     assert "run make deploy-staging" not in sent and "<memory>" not in sent
     assert not [e for e in events if isinstance(e, ev.MemorySelected)]
-
-
-# ---- 舊資料夾的提示 --------------------------------------------------------------------
-
-def test_a_notice_names_old_folders_that_still_hold_files_and_leaves_them_alone(tmp_path):
-    work, home = tmp_path / "repo", tmp_path / "home"
-    (work / ".git").mkdir(parents=True)
-    layout = resolve_layout(work, config_dir=tmp_path / "cfg")
-    assert legacy_memory_notice(work, layout, home) == ""
-    old_repo, old_user = work / ".agent" / "memory" / "x.md", home / ".agent" / "memory" / "y.md"
-    write_md(old_repo, "old", name="x", description="d")
-    write_md(old_user, "old", name="y", description="d")
-    notice = legacy_memory_notice(work, layout, home)
-    assert "\n" not in notice and str(old_repo.parent) in notice and str(old_user.parent) in notice and str(layout.dir) in notice
-    assert old_repo.is_file() and old_user.is_file()                       # 不搬、不刪
-
-
-def test_no_notice_when_the_old_folders_are_empty_or_auto_memory_is_off(tmp_path):
-    work, home = tmp_path / "repo", tmp_path / "home"
-    (work / ".agent" / "memory").mkdir(parents=True)
-    layout = resolve_layout(work, config_dir=tmp_path / "cfg")
-    assert legacy_memory_notice(work, layout, home) == ""
-    write_md(work / ".agent" / "memory" / "x.md", "old", name="x", description="d")
-    assert legacy_memory_notice(work, resolve_layout(work, enabled=False, config_dir=tmp_path / "cfg"), home) == ""
-    assert legacy_memory_notice(work, layout, home) != ""

@@ -368,8 +368,8 @@ def test_a_saved_node_does_not_pin_the_defaults():
 # ---- 設定檔的邊界：舊的 backend 鍵與值 -----------------------------------------------------
 
 @pytest.mark.parametrize("entry,want", [
-    ({"backend": "strata"}, "llamacpp"), ({"backend": "llama.cpp"}, "llamacpp"), ({"backend": "ollama"}, "ollama"),
-    ({"backend": "openai"}, "generic"), ({"backend": "auto"}, "auto"), ({"engine": "vllm"}, "vllm"),
+    ({"backend": "llamacpp"}, "llamacpp"), ({"backend": "ollama"}, "ollama"),
+    ({"backend": "generic"}, "generic"), ({"backend": "auto"}, "auto"), ({"engine": "vllm"}, "vllm"),
     ({"engine": "sglang", "backend": "ollama"}, "sglang"),       # 新鍵勝過舊鍵
     ({}, "auto"),
 ])
@@ -407,7 +407,7 @@ def build_app(tmp_path, monkeypatch, **env: str):
 
 
 def test_the_engine_environment_variable_picks_the_dialect(tmp_path, monkeypatch):
-    for raw, want in (("vllm", "vllm"), ("llama.cpp", "llamacpp"), ("STRATA", "llamacpp"), ("", "auto")):
+    for raw, want in (("vllm", "vllm"), ("LlamaCpp", "llamacpp"), ("", "auto")):
         ctx, cfg, printed = build_app(tmp_path, monkeypatch, AGENT_ENGINE=raw)
         assert cfg.engine == want and ctx.scope.model.engine == want and printed == ""
     ctx, cfg, _ = build_app(tmp_path, monkeypatch, AGENT_ENGINE="sglang")

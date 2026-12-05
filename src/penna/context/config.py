@@ -530,8 +530,6 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
 ]}
 
 CONFIG_FIELD = {"permission_mode": "mode"}
-# 已經移除的設定鍵：舊設定檔裡還有它不是錯誤，靜靜略過（show_thinking 在 0.0.70 移除，思考改成可展開的區塊）
-RETIRED_CONFIG_KEYS = frozenset({"show_thinking"})
 SAMPLING_ENV_KEYS = ("top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens", "seed",
                      "extra_body")
 
@@ -553,13 +551,12 @@ def config_value(cfg: Any, key: str) -> Any:
 
 
 def apply_config_overrides(cfg: Config, overrides: dict[str, Any]) -> list[str]:
-    """把 settings.json 的 config 區塊套進 Config；不合法的值略過並回傳錯誤訊息，已移除的設定鍵靜靜略過。"""
+    """把 settings.json 的 config 區塊套進 Config；不合法的值略過並回傳錯誤訊息。"""
     errors: list[str] = []
     for key, raw in overrides.items():
         spec = CONFIG_SPECS.get(key)
         if spec is None:
-            if key not in RETIRED_CONFIG_KEYS:
-                errors.append(f"未知設定鍵 {key}")
+            errors.append(f"未知設定鍵 {key}")
             continue
         try:
             setattr(cfg, CONFIG_FIELD.get(key, key), spec.coerce(raw))

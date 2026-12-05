@@ -201,26 +201,6 @@ def test_build_honors_an_override_from_the_users_own_environment(dirs, tmp_path,
     assert (layout.dir, layout.source) == (mine, "env")
 
 
-def test_build_prints_one_notice_when_the_old_folders_still_hold_files(dirs, tmp_path, monkeypatch):
-    work, home = dirs
-    write_md(work / ".agent" / "memory" / "old.md", "old", name="old", description="d")
-    write_md(home / ".agent" / "memory" / "older.md", "old", name="older", description="d")
-    _build_env(monkeypatch, tmp_path, LoadedEnv([], set()))
-    layout, out = _build(tmp_path)
-    assert out.count("不會再被讀取") == 1 and str(work / ".agent" / "memory") in out
-    assert str(layout.dir) in out
-    assert (work / ".agent" / "memory" / "old.md").is_file() and (home / ".agent" / "memory" / "older.md").is_file()
-
-
-def test_build_prints_no_notice_without_old_files_or_with_auto_memory_off(dirs, tmp_path, monkeypatch):
-    work, _home = dirs
-    _build_env(monkeypatch, tmp_path, LoadedEnv([], set()))
-    assert "不會再被讀取" not in _build(tmp_path)[1]
-    write_md(work / ".agent" / "memory" / "old.md", "old", name="old", description="d")
-    monkeypatch.setenv("PENNA_DISABLE_AUTO_MEMORY", "1")
-    assert "不會再被讀取" not in _build(tmp_path)[1]
-
-
 def test_build_tells_which_project_dotenv_names_were_ignored(dirs, tmp_path, monkeypatch):
     _build_env(monkeypatch, tmp_path, LoadedEnv([], set(), frozenset(), frozenset({"RIPGREP_CONFIG_PATH", "BASH_ENV"})))
     _layout, out = _build(tmp_path)

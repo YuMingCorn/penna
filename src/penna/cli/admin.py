@@ -14,7 +14,7 @@ from rich.table import Table
 from rich.text import Text
 
 from ..context.config import mask_url_password
-from ..context.settings import legacy_managed_settings_path, load_settings, managed_settings_path
+from ..context.settings import load_settings, managed_settings_path
 from ..runtime.audit import AuditLog
 from ..utils.temp_files import sibling_temp
 
@@ -60,11 +60,6 @@ def _elevated() -> bool:
 
 def check(path: Path | None, console: Console) -> int:
     managed = Path(path) if path else managed_settings_path()
-    legacy = legacy_managed_settings_path()
-    if path is None and legacy.is_file():
-        console.print(Text(f"✗ penna 會拒絕啟動：改名前的管理員設定檔 {legacy} 還在；"
-                           f"請把它搬到 {managed}", style="red"))
-        return 1
     if not managed.is_file():
         console.print(Text(f"找不到管理員設定檔：{managed}", style="red"))
         if path is None:

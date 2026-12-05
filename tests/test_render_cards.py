@@ -360,27 +360,7 @@ def test_each_thinking_run_is_its_own_block():
     assert c.blocks["think3"] == "✻ 思考 2 字（Ctrl+O 展開）"
 
 
-# ---- 已移除的設定不會讓舊設定檔出錯 ----
-
-def test_the_retired_show_thinking_key_is_ignored_silently_by_the_overrides():
-    from penna.context.config import Config, apply_config_overrides
-
-    cfg = Config.from_env()
-    assert apply_config_overrides(cfg, {"show_thinking": False, "max_turns": 7}) == []
-    assert cfg.max_turns == 7 and not hasattr(cfg, "show_thinking")
-    assert apply_config_overrides(cfg, {"no_such_key": 1}) == ["未知設定鍵 no_such_key"]   # 真正未知的鍵照舊回報
-
-
-def test_a_settings_file_that_still_has_show_thinking_loads_without_errors(tmp_path):
-    from penna.context.settings import load_settings
-
-    (tmp_path / ".agent").mkdir()
-    (tmp_path / ".agent" / "settings.json").write_text(
-        json.dumps({"config": {"show_thinking": False, "max_turns": 9, "nope": 1}}), encoding="utf-8")
-    settings = load_settings(tmp_path)
-    assert settings.config == {"max_turns": 9}
-    assert [e for e in settings.errors if "show_thinking" in e] == []
-    assert any("nope" in e for e in settings.errors)
+# ---- 已移除的設定 ----
 
 
 def test_an_old_env_variable_does_not_break_the_config(monkeypatch):

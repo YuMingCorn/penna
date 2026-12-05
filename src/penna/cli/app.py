@@ -107,7 +107,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     from ..model.dialect import parse_engine
     from ..model.pool import ModelPool, default_node_config, resolve_api_key
 
-    try:   # 環境變數的舊值（llama.cpp、strata）在這裡轉成方言名稱；不認得的值提醒一次，當 auto
+    try:   # 環境變數的值在這裡檢查；不認得的值提醒一次，當 auto
         cfg.engine = parse_engine(cfg.engine)
     except ValueError as e:
         console.print(Text(f"AGENT_ENGINE：{e}；改用 auto", style="red"))
@@ -174,7 +174,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
                                child_env=child_env)
     agent = Agent.create(cfg.workdir, lead_model, session, config=run_config, services=services,
                          tools=default_tools(edit_reindent=cfg.edit_reindent))
-    from ..context.memory import is_auto_memory_enabled, legacy_memory_notice, resolve_layout
+    from ..context.memory import is_auto_memory_enabled, resolve_layout
 
     # 記憶資料夾的位置只聽使用者自己的來源：環境變數（專案 .env 帶進來的不算）與使用者、管理員的 settings
     layout = resolve_layout(cfg.workdir, enabled=is_auto_memory_enabled(cfg), team=cfg.team_memory,
@@ -184,8 +184,6 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
                                           skill_paths=settings.skill_paths, memory_layout=layout))
     for err in agent.services.project.errors:
         console.print(Text(f"Skill 讀取問題：{err}", style="yellow"))
-    if notice := legacy_memory_notice(cfg.workdir, layout):   # 舊位置還有檔案：提醒一行，不搬也不刪
-        console.print(Text(notice, style="yellow"), soft_wrap=True)
     if loaded.ignored_names:
         console.print(Text(f"· 專案 .env 裡的 {'、'.join(sorted(loaded.ignored_names))} 已忽略（控制程式行為的名稱只信任你自己的環境）",
                            style="yellow"), soft_wrap=True)

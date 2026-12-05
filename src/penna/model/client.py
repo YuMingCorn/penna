@@ -241,7 +241,7 @@ class ModelClient(Protocol):
 
 
 def _engine_name(engine: str) -> str:
-    """用戶端只認得 auto 與方言的正式名稱；舊值（llama.cpp、strata）只在設定檔與環境變數的解析邊界（parse_engine）被接受。"""
+    """用戶端只認得 auto 與方言的正式名稱；設定值只在設定檔與環境變數的解析邊界（parse_engine）被檢查。"""
     if engine != AUTO and engine not in DIALECTS:
         raise ValueError(f"engine 必須是 {AUTO}、{'、'.join(DIALECTS)} 之一，收到 {engine!r}")
     return engine

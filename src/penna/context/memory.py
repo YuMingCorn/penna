@@ -309,26 +309,6 @@ def load_index(layout: MemoryLayout) -> str:
     return "\n".join(shown)
 
 
-def legacy_memory_notice(workdir: Path | str, layout: MemoryLayout, home: Path | None = None) -> str:
-    """舊版放在 <repo 根>/.agent/memory 與 ~/.agent/memory 的記憶：還有 .md 檔就回一行提示，沒有就回空字串。
-    penna 不再讀它們，也不搬、不刪。"""
-    if not layout.enabled:
-        return ""
-    candidates = [git_repo_root(workdir) / ".agent" / "memory", (home if home is not None else Path.home()) / ".agent" / "memory"]
-    found: list[tuple[Path, int]] = []
-    for d in dict.fromkeys(candidates):
-        try:
-            n = sum(1 for p in d.rglob("*.md") if p.is_file())
-        except OSError:
-            continue
-        if n:
-            found.append((d, n))
-    if not found:
-        return ""
-    where = "、".join(f"{d}（{n} 個 .md）" for d, n in found)
-    return f"舊的記憶資料夾 {where} 不會再被讀取，penna 也不會搬動或刪除。新的記憶資料夾是 {layout.dir}；需要的話請自己複製過去。"
-
-
 # ---- 系統提示段落 ------------------------------------------------------------
 
 _TYPES_TEXT = """\

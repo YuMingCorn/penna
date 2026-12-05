@@ -17,7 +17,6 @@ penna 只有一個模型用戶端（client.py 的 OpenAIModel）說 OpenAI 相�
                什麼路徑都回 200 的伺服器（或代理的預設頁）不算：回應要有該引擎的特徵鍵。
        強度 1  /v1/models 項目的欄位形狀（max_model_len 是 vLLM 的欄位）：別的引擎也可能抄，所以最弱。
   3. 都沒有訊號：generic（保守的預設值）。
-舊設定檔的 backend 鍵與舊值（llama.cpp、strata、openai）只在 parse_engine 這個解析邊界被接受。
 """
 
 from __future__ import annotations
@@ -69,13 +68,11 @@ DIALECTS: dict[str, EngineDialect] = {d.name: d for d in (
 )}
 
 AUTO = "auto"
-_LEGACY_ENGINES = {"llama.cpp": "llamacpp", "strata": "llamacpp", "openai": "generic"}
 
 
 def parse_engine(raw: Any) -> str:
-    """設定值轉成 auto 或方言名稱；不認得就丟 ValueError。舊 backend 值（llama.cpp、strata、openai）只在這裡被接受。"""
+    """設定值轉成 auto 或方言名稱；不認得就丟 ValueError。"""
     value = str(raw or "").strip().lower() or AUTO
-    value = _LEGACY_ENGINES.get(value, value)
     if value != AUTO and value not in DIALECTS:
         raise ValueError(f"引擎必須是 {AUTO}、{'、'.join(DIALECTS)} 之一，收到 {raw!r}")
     return value

@@ -32,7 +32,6 @@ class World:
         n = next(_RUNS)
         self.home, self.work = base / f"home{n}", base / f"work{n}"
         self.managed = base / f"managed{n}" / "managed-settings.json"
-        self.legacy = base / f"managed{n}" / "legacy" / "managed-settings.json"
         for folder in (self.home / ".agent", self.work / ".agent", self.managed.parent):
             folder.mkdir(parents=True)
 
@@ -350,22 +349,6 @@ def test_a_rejected_settings_file_contributes_nothing_and_never_stops_startup(sa
     got, expected = with_bad.load(), without_bad.load()
     assert got.managed_error == "" and got.errors
     assert summary(got) == summary(expected)
-
-
-@settings(PROPS, max_examples=25)
-@given(st.binary(max_size=40), st.booleans(), st.booleans())
-def test_a_leftover_pre_rename_managed_file_stops_startup_whatever_it_contains(sandbox, raw, legacy_exists, explicit_managed):
-    world = World(sandbox)
-    world.legacy.parent.mkdir(parents=True, exist_ok=True)
-    if legacy_exists:
-        world.legacy.write_bytes(raw)
-    with mock.patch("penna.context.settings.legacy_managed_settings_path", return_value=world.legacy), \
-            mock.patch("penna.context.settings.managed_settings_path", return_value=world.managed):
-        s = load_settings(world.work, home=world.home, managed=world.managed if explicit_managed else None)
-    closed = legacy_exists and not explicit_managed
-    assert bool(s.managed_error) == closed
-    if closed:
-        assert str(world.legacy) in s.managed_error and STRICT_MODES <= s.disabled_modes
 
 
 SCOPES = ("user", "project", "local")

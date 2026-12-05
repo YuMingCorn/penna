@@ -5,8 +5,7 @@
 不搶佔主 GPU 槽位。並發上限是伺服器的，不是節點的：指向同一個 base_url 的節點共用一個 semaphore（endpoint.py），
 所以 classifier 與 compact 用的端點和 lead 相同時，也和 lead 搶同一份槽位。
 
-每個節點用 engine 選引擎方言（auto 或 dialect.py 的名稱）。設定檔舊的 backend 鍵與舊值（llama.cpp、strata、openai）
-只在 from_settings 這個解析邊界被接受（parse_engine），之後一律是正式的方言名稱。
+每個節點用 engine 選引擎方言（auto 或 dialect.py 的名稱）。設定檔的值只在 from_settings 這個解析邊界被接受（parse_engine），之後一律是正式的方言名稱。
 """
 
 from __future__ import annotations

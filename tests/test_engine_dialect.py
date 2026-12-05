@@ -83,13 +83,12 @@ def test_the_dialect_table_is_frozen():
         DIALECTS["vllm"].max_concurrency = 99   # type: ignore[misc]
 
 
-# ---- 設定值的解析：舊名稱只在這個邊界被接受 ------------------------------------------------
+# ---- 設定值的解析 ------------------------------------------------
 
 @pytest.mark.parametrize("raw,want", [("", "auto"), (None, "auto"), (" AUTO ", "auto"), ("vllm", "vllm"),
                                       ("SGLang", "sglang"), ("ollama", "ollama"), ("llamacpp", "llamacpp"),
-                                      ("generic", "generic"),
-                                      ("llama.cpp", "llamacpp"), ("strata", "llamacpp"), ("openai", "generic")])
-def test_parse_engine_maps_the_old_backend_values(raw, want):
+                                      ("generic", "generic")])
+def test_parse_engine_normalises_the_value(raw, want):
     from penna.model.dialect import parse_engine
 
     assert parse_engine(raw) == want
@@ -104,7 +103,7 @@ def test_parse_engine_rejects_unknown_names_and_lists_the_valid_ones():
 
 
 def test_the_client_only_takes_canonical_names():
-    """舊值 llama.cpp / strata 只在設定檔與環境變數的解析邊界被接受，用戶端本身不認得。"""
+    """用戶端本身只認得正式名稱；llama.cpp 與 strata 都不是。"""
     with pytest.raises(ValueError):
         OpenAIModel(base_url=URL, api_key="local", engine="llama.cpp")
     with pytest.raises(ValueError):

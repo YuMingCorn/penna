@@ -22,7 +22,7 @@ from typing import Any, Callable, Literal
 from ..permission.modes import MODE_ALIASES, UNPROMPTED_MODES
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
-from .config import CONFIG_SPECS, RETIRED_CONFIG_KEYS, mask_url_password
+from .config import CONFIG_SPECS, mask_url_password
 
 Scope = Literal["user", "project", "local"]
 SCOPES: tuple[str, ...] = ("user", "project", "local")
@@ -40,12 +40,6 @@ def managed_settings_path() -> Path:
     if sys.platform == "darwin":
         return Path("/Library/Application Support/penna/managed-settings.json")
     return Path("/etc/penna/managed-settings.json")
-
-
-def legacy_managed_settings_path() -> Path:
-    """改名前（giga）的管理員設定檔位置。penna 不讀它；檔案還在代表管理員的規則還沒搬過來，
-    照常啟動就等於悄悄拿掉那些規則，所以 load_settings 會從嚴並讓 CLI 拒絕啟動。"""
-    return managed_settings_path().parents[1] / "giga" / "managed-settings.json"
 
 
 def settings_files(workdir: Path, home: Path | None = None) -> list[Path]:
@@ -128,7 +122,7 @@ class Settings:
 
 
 def _read_config_block(s: Settings, block: Any, path: Path, scope: str) -> None:
-    """"config" 區塊：逐鍵用 CONFIG_SPECS 轉型；未知鍵與不合法的值記進 errors 後略過，已移除的鍵（RETIRED_CONFIG_KEYS）靜靜略過。"""
+    """"config" 區塊：逐鍵用 CONFIG_SPECS 轉型；未知鍵與不合法的值記進 errors 後略過。"""
     if block is None:
         return
     if not isinstance(block, dict):
@@ -137,8 +131,7 @@ def _read_config_block(s: Settings, block: Any, path: Path, scope: str) -> None:
     for key, raw in block.items():
         spec = CONFIG_SPECS.get(key)
         if spec is None:
-            if key not in RETIRED_CONFIG_KEYS:
-                s.errors.append(f"{path}: 未知設定鍵 {key}")
+            s.errors.append(f"{path}: 未知設定鍵 {key}")
             continue
         try:
             s.config[key] = spec.coerce(raw)
@@ -493,11 +486,6 @@ def load_settings(workdir: Path, home: Path | None = None, managed: Path | None 
     """讀取所有層的設定。restrict_project：專案層（project、local 與 mcp.json）不載入啟動風險項目
     （見 _strip_project_risks），略過了什麼記在 skipped；使用者層與管理員設定不受影響。"""
     s = Settings()
-    if managed is None:
-        legacy = legacy_managed_settings_path()
-        if legacy.is_file():
-            _fail_closed(s, f"{legacy}：這是改名前的管理員設定檔位置，penna 不再讀取；"
-                            f"請管理員把它搬到 {managed_settings_path()}")
     managed = managed or managed_settings_path()
     layers = [*zip(SCOPES, settings_files(Path(workdir), home)), ("managed", managed)]
     for scope, path in layers:
