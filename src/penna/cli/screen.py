@@ -7,7 +7,7 @@
 - 重繪節奏：閒置時一幀都不畫；輸出（write）觸發的重繪合併成最多約每 FRAME_S 一幀；按鍵、捲動、詢問立刻重繪；
   請求執行中由狀態計時器每 TICK_S 看一次狀態列，變了才重繪（細節在 FullScreen 的「重繪節奏」一節）。
 - 輸入框一直可以打字：請求跑到一半送出的文字進 InputRouter 的佇列，成為中途指示。排著的行畫在輸入框正上方，
-  輸入框是空的時候按 ↑ 取回最後送出的那一行（預覽與取回都讀 InputRouter 的同一份佇列，見 waiting、take_back）。
+  輸入框是空的時候按 ↑ 取回最後一則待送的行（預覽與取回都讀 InputRouter 的同一份佇列，見 waiting、take_back）。
 - 詢問（ask_text / ask_choice）是輸入框的另一個狀態。開啟時先收起草稿；之後要先停手 guard_s 秒，
   Enter 與選項鍵才算數（每吞掉一個鍵就重新計時），避免正在打的字誤按到「允許」。
 """
@@ -504,8 +504,8 @@ class FullScreen:
         self._pending: list[str | None] = []
         self.on_interrupt: Callable[[], bool] | None = None
         self.on_cycle_mode: Callable[[], str] | None = None
-        # InputRouter.attach_screen 接上：waiting 回傳 (排著要注入模型的行, 排著要執行的斜線指令)；take_back 把最後送出的一行
-        # 交還（沒有就 None）。還沒接上就是空的
+        # InputRouter.attach_screen 接上：waiting 回傳 (排著要注入模型的行, 排著要執行的斜線指令)；take_back 把最後一則
+        # 待送的行交還（沒有就 None）。還沒接上就是空的
         self.waiting: Callable[[], tuple[list[str], list[str]]] = lambda: ([], [])
         self.take_back: Callable[[], str | None] = lambda: None
         # 現在送出的這一行算不算「主提示送出」。請求執行中打的是中途插話，不進輸入歷史（amain 接上「沒有請求在跑」）
@@ -874,11 +874,12 @@ class FullScreen:
             else:
                 self._deliver(None)
 
-        @kb.add("up", filter=~asking & ~paneling & ~is_searching)
+        @kb.add("up", filter=~asking & ~paneling & ~is_searching & Condition(lambda: not self.input_area.text))
         def _pull_back(event):
-            """輸入框是空的、又有行在排隊：最後送出的那一行回到輸入框，游標在最後。其餘情況照原本的 ↑（歷史、游標上移）。"""
+            """輸入框是空的：有行在排隊就把最後一則待送的行放回輸入框，游標在最後；沒有就照原本的 ↑（翻歷史）。
+            輸入框有字時這個綁定不接手，↑ 完全是 prompt_toolkit 原本的（游標上移、翻歷史、取消選取）。"""
             buf = self.input_area.buffer
-            line = None if buf.text else self.take_back()
+            line = self.take_back()
             if line is None:
                 buf.auto_up(count=event.arg)
                 return

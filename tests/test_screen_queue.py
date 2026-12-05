@@ -194,3 +194,25 @@ async def test_ctrl_d_after_a_queued_line_still_ends_the_main_loop(tmp_path):
 
 def test_waiting_rows_show_nothing_when_nothing_waits():
     assert waiting_rows([], [], 80) == []
+
+
+@pytest.mark.asyncio
+async def test_up_with_a_selection_in_the_input_still_cancels_the_selection(tmp_path):
+    async with Harness(tmp_path) as h:
+        await submit(h, "排著的")
+        h.keys("abc" + "\x1b[1;2D")                                          # 打字，再按 Shift+Left 選取最後一個字
+        await until(lambda: h.screen.input_area.buffer.selection_state is not None)
+        h.keys(UP)
+        await until(lambda: h.screen.input_area.buffer.selection_state is None)   # 原本的 ↑：取消選取
+        assert h.router.prompts.qsize() == 1                                 # 排隊的行沒被動到（文字會被原本的 ↑ 換成歷史，不在這裡驗）
+
+
+@pytest.mark.asyncio
+async def test_up_takes_back_the_last_waiting_line_not_a_slash_command_still_in_the_queue(tmp_path):
+    async with Harness(tmp_path) as h:
+        await submit(h, "/usage", "改成 B", "/mode plan")
+        await until(lambda: len(preview(h)) == 3)
+        assert preview(h) == ["↳ 待送：改成 B", "↳ 待執行：/usage", "↳ +1 則待送"]
+        h.keys(UP)
+        await until(lambda: h.screen.input_area.text == "改成 B")             # 預覽裡最後一則「待送」，不是最後打的 /mode plan
+        assert h.router.drain_steer() == [] and h.router.take_held() == ["/usage", "/mode plan"]

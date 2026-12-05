@@ -139,6 +139,11 @@ def _match_choice(raw: str, choices: list[Choice], *, default: str | None, allow
     return None
 
 
+def _is_command(line: str) -> bool:
+    """排隊的行是斜線指令：不注入模型，等請求結束再執行（drain_steer 收進 _held）。"""
+    return line.strip().startswith("/")
+
+
 class WaitingLines(asyncio.Queue):
     """排隊等著送出的輸入，None 是輸入結束的記號。InputRouter.prompts 就是它：全螢幕的預覽、↑ 取回、
     drain_steer 讀的是同一份，所以畫面上看到的就是會送出去的，沒有第二份可以對不上。每次增減都呼叫 on_change。"""
@@ -164,11 +169,11 @@ class WaitingLines(asyncio.Queue):
         """目前排著的行，依送出順序，不含輸入結束的記號。"""
         return [line for line in self._queue if line is not None]
 
-    def pop_last(self) -> str | None:
-        """取走最後送出的一行；輸入結束的記號留在原處（主迴圈照常結束）。沒有行就回傳 None。"""
+    def pop_last(self, accept: Callable[[str], bool] = lambda line: True) -> str | None:
+        """取走最後一個 accept 的行；輸入結束的記號與不 accept 的行留在原處。沒有就回傳 None。"""
         for i in range(len(self._queue) - 1, -1, -1):
             line = self._queue[i]
-            if line is not None:
+            if line is not None and accept(line):
                 del self._queue[i]
                 self._changed()
                 return line
@@ -894,15 +899,15 @@ class InputRouter:
         commands = list(self._held)
         for line in self.prompts.snapshot():
             line = line.strip()
-            if line.startswith("/"):
+            if _is_command(line):
                 commands.append(line)
             elif line:
                 lines.append(line)
         return lines, commands
 
     def take_back(self) -> str | None:
-        """↑ 取回：最後送出、還沒被讀走的一行離開佇列，由呼叫端放回輸入框。已收進 _held 的指令不取。"""
-        return self.prompts.pop_last()
+        """↑ 取回：預覽裡最後一則「待送」的行離開佇列，由呼叫端放回輸入框。斜線指令（已收進 _held 的，和還在佇列裡的）不取。"""
+        return self.prompts.pop_last(lambda line: bool(line.strip()) and not _is_command(line))
 
     def _waiting_changed(self) -> None:
         if self.screen is not None:
