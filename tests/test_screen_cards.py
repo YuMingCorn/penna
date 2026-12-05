@@ -12,6 +12,7 @@ from penna.cli.render import Renderer
 from penna.runtime import events as ev
 
 from .test_screen import Harness, plain, transcript_text, until
+from .test_screen_launch import Launch, fake_agent, work  # noqa: F401   work 是 fixture：pytest 從這個模組的名稱表找
 
 
 def calls(*ids: str, name: str = "Read") -> list[ev.ToolCall]:
@@ -250,3 +251,42 @@ async def test_expanding_a_thinking_above_a_scrolled_view_does_not_move_the_top_
         h.keys("\x0f")
         await until(lambda: "  想 29" in transcript_text(h.screen))
         assert plain(h.screen.transcript.view())[0] == before
+
+
+def test_the_fullscreen_launch_wires_cards_and_ctrl_o(work, monkeypatch):
+    """走真的啟動流程（launch.main → run_session）：假模型先想一下、再讀一個檔案。全螢幕裡工具呼叫是一張卡片
+    （結果在標題正下方），思考收合，接上的 Ctrl+O 回呼能展開最新一個可展開的項目。"""
+    from penna.cli import app as cli_app
+
+    from .fake import FakeModel, call, text
+
+    (work / "a.txt").write_text("".join(f"第 {i} 行" + chr(10) for i in range(1, 12)), encoding="utf-8")
+
+    class _Model(FakeModel):
+        base_url = "http://127.0.0.1:8080/v1"
+
+        async def resolve_name(self):
+            return "fake"
+
+        async def probe_context_window(self):
+            return 64_000
+
+    model = _Model([ev.ThinkingDelta(text="先讀檔案")] + call("Read", {"file_path": str(work / "a.txt")}),
+                   text("讀完了"))
+    agent, cfg = fake_agent(work, model)
+    monkeypatch.setattr(cli_app, "build", lambda args, console: (agent, cfg))
+    run = Launch(monkeypatch, work, argv=["--tui"]).go("讀 a.txt" + chr(13) + chr(4))
+
+    assert run.code == 0
+    screen = run.screen
+    lines = plain(screen.transcript.logical_lines())
+    at = next(i for i, ln in enumerate(lines) if ln.startswith("⏺ Read("))
+    assert sum(ln.startswith("⏺ Read(") for ln in lines) == 1            # 一次呼叫就是一張卡片，不是標題與結果各印一份
+    assert lines[at + 1].startswith("  ⎿ ") and "第 1 行" in lines[at + 1]  # 結果在自己的標題正下方
+    assert lines[at + 5].endswith("（Ctrl+O 展開）") and "第 11 行" not in transcript_text(screen)
+    assert any(ln.startswith("✻ 思考 4 字（Ctrl+O 展開）") for ln in lines[:at])   # 思考收合成一行，排在工具卡片前面
+    assert screen.on_toggle_expand is not None
+    screen.on_toggle_expand()                                            # 最新可展開的是 Read 的卡片
+    assert "第 11 行" in transcript_text(screen) and "（Ctrl+O 收合）" in transcript_text(screen)
+
+

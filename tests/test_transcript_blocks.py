@@ -267,7 +267,7 @@ def test_any_sequence_of_writes_and_block_puts_matches_rebuilding_from_scratch(o
     fresh.write("".join(f"{ln}\n" for ln in model.lines()[:len(model.lines()) - (1 if model.open else 0)])
                 + model.open)
     assert plain(t.logical_lines()) == plain(fresh.logical_lines())
-    assert plain(t.view()) == plain(t.view()) and len(t.view()) <= height
+    assert len(t.view()) <= height
     assert len(t.raws) == len(t.lines) == len(t.wraps)
     for key, (start, count) in t.blocks.items():
         assert start >= t.base                         # max_lines 夠大，沒有被裁掉的
