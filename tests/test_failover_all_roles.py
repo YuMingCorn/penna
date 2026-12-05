@@ -8,6 +8,7 @@ import asyncio
 import io
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -15,7 +16,7 @@ import pytest
 from rich.console import Console
 
 from penna.cli.render import Renderer
-from penna.context.compact import summarize
+from penna.context.compact import CompactionConfig, summarize
 from penna.context.session import Session
 from penna.model.classifier import PermissionClassifier
 from penna.model.pool import ModelPool, RoleRouting
@@ -251,3 +252,127 @@ def test_the_terminal_marks_the_lost_text_and_starts_the_retry_on_a_new_line():
         renderer.handle(e)
     renderer.end_stream()
     assert buf.getvalue().splitlines() == ["half an ans", "· 上面這段回覆不完整，已作廢", f"· {notice}", "full answer"]
+
+
+NODE_HARNESS = """
+const log = {children: [], scrollTop: 0, scrollHeight: 0, appendChild(el) { this.children.push(el); }};
+const document = {createElement: () => ({className: "", textContent: "",
+  remove() { log.children.splice(log.children.indexOf(this), 1); }})};
+let current = null;
+function render(el) { el.pending = false; el.textContent = el.raw; }
+function setTimeout(f) { f(); }
+function target() { return ""; }
+%s
+%s
+for (const e of %s) handle(e);
+console.log(JSON.stringify(log.children.map(c => [c.className, c.textContent])));
+"""
+
+
+def test_the_web_page_removes_the_lost_text_and_shows_the_retry_in_a_new_message(tmp_path):
+    """執行頁面真正的 add 與 handle（node 加最小的假 DOM）：作廢的半段回覆從畫面移除，重送的回覆另起一則。"""
+    import shutil
+    import subprocess
+
+    from penna.cli.web_page import PAGE
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("沒有 node，無法執行頁面的 JS")
+    add = "function add(cls, text) {" + PAGE.split("function add(cls, text) {")[1].split("\n}\n")[0] + "\n}"
+    handle = "function handle(e) {" + PAGE.split("function handle(e) {")[1].split("\nasync function ask(")[0]
+    stream = [ev.TextDelta(text="half an ans"), ev.StreamRestart(attempt=1, node="b", reason="ConnectError: x"),
+              ev.Notice(text="重送"), ev.TextDelta(text="full answer"),
+              ev.Done(final_text="full answer", stop_reason="end_turn", turns=1)]
+    script = tmp_path / "page_handle.js"
+    script.write_text(NODE_HARNESS % (add, handle, json.dumps([e.to_dict() for e in stream], default=str)),
+                      encoding="utf-8")
+    run = subprocess.run([node, str(script)], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout) == [["note", "重送"], ["msg md", "full answer"]]
+
+
+def lead_reads_then_answers(node: str, messages: list[dict[str, Any]]) -> list[ev.Event]:
+    """lead：先讀一個大檔（讓上下文超過摘要門檻），看到工具結果後回答。"""
+    if messages[-1].get("role") == "tool":
+        return text("lead done")
+    return call("Read", {"file_path": "big.txt"}, "r1")
+
+
+def compacting_agent(tmp_path, a, b):
+    (tmp_path / "big.txt").write_text("z" * 4000, encoding="utf-8")
+    lead = FlakyNode("c", lead_reads_then_answers)
+    pool = pool_of(a, b, lead, routing=RoleRouting(lead="c", compact="a"), fallback=["b"])
+    agent = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False,
+                       compaction=CompactionConfig(clear_at=500, summarize_at=600), session=Session.create(tmp_path))
+    return agent, pool
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", FAILURES)
+async def test_compaction_in_the_agent_loop_summarizes_on_the_fallback_node(tmp_path, failure):
+    a, b, _ = nodes(failure)
+    agent, _ = compacting_agent(tmp_path, a, b)
+    events = await run_query(agent, "read big.txt")
+    [done] = [e for e in events if isinstance(e, ev.CompactionDone) and e.kind == "summary"]
+    header = agent.scope.session.messages[0]["content"]
+    assert done.detail == "" and "<conversation-summary>" in header and "answer from b" in header
+    assert "partial" not in header and (a.calls, b.calls) == (1, 1)              # 斷線前的字不混進摘要
+    assert events[-1].final_text == "lead done"
+
+
+@pytest.mark.asyncio
+async def test_compaction_degrades_to_the_recent_turns_and_the_record_files_when_every_node_fails(tmp_path):
+    a, b = FlakyNode("a", decide, "503", "503", "503"), FlakyNode("b", decide, "503", "503", "503")
+    agent, pool = compacting_agent(tmp_path, a, b)
+    events = await run_query(agent, "read big.txt")
+    [done] = [e for e in events if isinstance(e, ev.CompactionDone) and e.kind == "summary"]
+    session = agent.scope.session
+    header = session.messages[0]["content"]
+    assert done.detail.startswith("摘要失敗") and pool.slept == [0.5, 1.0] and a.calls + b.calls == 4
+    assert "(摘要失敗" in header and Path(session.path).name in header             # 降級：附紀錄檔路徑
+    assert [m["role"] for m in session.messages][-3:] == ["assistant", "tool", "assistant"]   # 最近一輪保留
+    assert events[-1].final_text == "lead done"
+
+
+def replies(reply: str) -> Decide:
+    return lambda node, messages: text(reply)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", FAILURES)
+async def test_memory_selection_in_the_agent_loop_picks_on_the_fallback_node(tmp_path, failure):
+    from penna.context.project import ProjectContext
+
+    memory = tmp_path / ".agent" / "memory"
+    memory.mkdir(parents=True)
+    (memory / "deploy.md").write_text("---\nname: deploy\ndescription: how to deploy the api server\n"
+                                      "tags: [deploy]\n---\n\nrun make deploy-staging\n", encoding="utf-8")
+    (memory / "MEMORY.md").write_text("- [deploy](deploy.md) — how to deploy the api server\n", encoding="utf-8")
+    a, b, lead = FlakyNode("a", replies("[0]"), failure), FlakyNode("b", replies("[0]")), FlakyNode("c", decide)
+    pool = pool_of(a, b, lead, routing=RoleRouting(lead="c", classifier="a"), fallback=["b"])
+    agent = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=True)
+    agent.use_project(ProjectContext.load(tmp_path, tmp_path / "home"))
+    events = await run_query(agent, "how do I deploy the api server?")
+    [selected] = [e for e in events if isinstance(e, ev.MemorySelected)]
+    assert selected.method == "model" and (a.calls, b.calls) == (1, 1)    # 備援節點挑的，不是退回關鍵字評分
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", FAILURES)
+async def test_a_prompt_hook_in_the_agent_loop_judges_on_the_fallback_node(tmp_path, failure):
+    (tmp_path / "notes.txt").write_text("hello", encoding="utf-8")
+    verdict = '{"ok": false, "reason": "backup node says no"}'
+    a, b = FlakyNode("a", replies(verdict), failure), FlakyNode("b", replies(verdict))
+
+    def lead_reads(node: str, messages: list[dict[str, Any]]) -> list[ev.Event]:
+        return text("lead done") if messages[-1].get("role") == "tool" else call("Read", {"file_path": "notes.txt"}, "r1")
+
+    pool = pool_of(a, b, FlakyNode("c", lead_reads), routing=RoleRouting(lead="c", classifier="a"), fallback=["b"])
+    agent = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False)
+    agent.services.hooks.load_settings([("s.json", {"before_tool": [{"matcher": "Read", "hooks": [
+        {"type": "prompt", "prompt": "Is {{tool_name}} safe?"}]}]})])
+    events = await run_query(agent, "read notes.txt")
+    [result] = [e for e in events if isinstance(e, ev.ToolResult) and e.name == "Read"]
+    assert result.is_error and "backup node says no" in result.content and "hello" not in result.content
+    assert (a.calls, b.calls) == (1, 1)

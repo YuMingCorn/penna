@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.32
+
+- 網頁版移除作廢的半段回覆；壓縮、記憶挑選、prompt hook 的備援接線改由走真實迴圈的測試涵蓋
+
 ## 0.0.31
 
 - Phase 6：所有角色走同一個備援入口，串流中途斷線重送，重複迴圈自救一次；重送時終端機標明作廢的回覆，trace 只記留下的回覆

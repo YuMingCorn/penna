@@ -436,7 +436,7 @@ def make_terminal(stop_reason: str, **kwargs: Any) -> Terminal:
 
 @dataclass(kw_only=True)
 class Done(Event):
-    """一次請求結束。stop_reason: end_turn | max_turns | token_budget | blocked | hook_stop | stop_blocked | error
+    """一次請求結束。stop_reason: end_turn | max_turns | token_budget | hook_stop | stop_blocked | error
     | interrupted
     terminal：對應的 Terminal 變體；沒給時依 stop_reason 自動建立（舊呼叫端不用改）。"""
     final_text: str

@@ -437,6 +437,9 @@ function handle(e) {
         setTimeout(() => render(el), 60);   // 不用 requestAnimationFrame：實測它可能一直不觸發，回答就停在空白
       }
       break;
+    case "stream_restart":   // 串流中途斷線、模型池重送：這次回覆已收到的部分作廢，從畫面拿掉
+      if (current) { current.remove(); current = null; }
+      break;
     case "tool_call": current = null; add("tool", "· " + e.name + " " + target(e.args)); break;
     case "tool_result": if (e.is_error) add("tool err", "  " + e.name + " 失敗：" + String(e.content).slice(0, 300)); break;
     case "permission_request": current = null; askCard(e); break;
