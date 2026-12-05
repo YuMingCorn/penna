@@ -98,7 +98,7 @@ async def test_model_pool_fallback_non_failover_raises():
         instances={"a": _BadModel(), "b": _BadModel()},
     )
     with pytest.raises(ValueError, match="syntax error"):
-        async for _ in pool.stream_with_fallback("lead", [], []):
+        async for _ in pool.stream_with_fallback(pool.for_role("lead"), [], [], role="lead"):
             pass
 
     # All nodes fail with connection error -> re-raises last ConnectionError
@@ -115,7 +115,7 @@ async def test_model_pool_fallback_non_failover_raises():
         instances={"a": _ConnErrModel(), "b": _ConnErrModel()},
     )
     with pytest.raises(ConnectionError):
-        async for _ in pool2.stream_with_fallback("lead", [], []):
+        async for _ in pool2.stream_with_fallback(pool2.for_role("lead"), [], [], role="lead"):
             pass
 
 

@@ -380,7 +380,8 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
     model_call 列出依序的訊息雜湊，可以原樣重建這一輪送出的請求。雜湊在串流開始前算，記的是實際送出的內容。
     full_request=True（輔助呼叫）：完整請求與回應寫進 requests/。
     served：模型池備援時由 stream_with_fallback 填入 {"node", "model"}（每換一個節點就更新一次）；
-    有的話 model_call 記實際回答的那個節點，沒有就記 model 參數。每次串流各用各的 dict，並行的呼叫不會互相蓋掉。"""
+    有的話 model_call 記實際回答的那個節點，沒有就記 model 參數。每次串流各用各的 dict，並行的呼叫不會互相蓋掉。
+    StreamRestart（串流中途斷線後重送）：之前收到的文字與工具呼叫作廢，不算進這筆紀錄；restarts 記重送了幾次。"""
     from . import events as ev
     sent: dict[str, Any] = {}
     if not full_request:
@@ -391,11 +392,14 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
     text: list[str] = []
     usage: dict[str, int] = {}
     error = finish = ""
-    tool_calls = 0
+    tool_calls = restarts = 0
     try:
         async for e in stream:
             if isinstance(e, ev.TextDelta):
                 text.append(e.text)
+            elif isinstance(e, ev.StreamRestart):
+                text.clear()
+                tool_calls, finish, restarts = 0, "", restarts + 1
             elif isinstance(e, ev.Usage):
                 usage = {"prompt_tokens": e.prompt_tokens, "completion_tokens": e.completion_tokens,
                          "cached_tokens": e.cached_tokens}
@@ -415,6 +419,8 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
                                   "duration_s": duration, "error": error}
         if served and "node" in served:
             fields["node"] = served["node"]
+        if restarts:
+            fields["restarts"] = restarts
         engine = getattr(getattr(answered, "dialect", None), "name", "")
         if engine:   # 回答的那個節點的引擎（走備援時是備援節點的）
             fields["engine"] = engine

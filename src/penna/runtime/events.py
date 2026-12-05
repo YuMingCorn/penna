@@ -340,6 +340,16 @@ class WorkspaceRewound(Event):
 
 
 @dataclass(kw_only=True)
+class StreamRestart(Event):
+    """模型串流中途斷線，模型池要重新送出同一個請求（attempt 是第幾次重試，node 是接手的節點）：
+    之前收到的這次回覆（文字、思考、工具呼叫）全部作廢，消費端要丟掉已經累積的部分。"""
+    attempt: int
+    node: str
+    reason: str
+    type: ClassVar[str] = "stream_restart"
+
+
+@dataclass(kw_only=True)
 class StreamDone(Event):
     """模型串流的結束標記。finish_reason=repetition_abort 時 alert 是 RepetitionAlert（可能為 None）。"""
     finish_reason: str = "stop"
@@ -443,11 +453,14 @@ class Done(Event):
 
 
 async def stream_text(stream: Any, on_usage: Callable[[Usage], None] | None = None) -> str:
-    """把模型串流收成純文字；每個 Usage 事件交給 on_usage（含 cached_tokens），給呼叫端記帳。"""
+    """把模型串流收成純文字；每個 Usage 事件交給 on_usage（含 cached_tokens），給呼叫端記帳。
+    StreamRestart（中途斷線後重送）時丟掉已經收到的文字。"""
     parts: list[str] = []
     async for e in stream:
         if isinstance(e, TextDelta):
             parts.append(e.text)
+        elif isinstance(e, StreamRestart):
+            parts.clear()
         elif isinstance(e, Usage) and on_usage is not None:
             on_usage(e)
     return "".join(parts)

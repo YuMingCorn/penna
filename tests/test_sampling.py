@@ -120,7 +120,7 @@ async def test_role_view_is_cached_and_shares_node_state(tmp_path):
     view.name = "renamed"
     assert pool.for_node("default").name == "renamed" and view.semaphore is pool.for_node("default").semaphore
     rec = _record(pool.for_node("default"))
-    async for _ in pool.stream_with_fallback("lead", [], []):
+    async for _ in pool.stream_with_fallback(pool.for_role("lead"), [], [], role="lead"):
         pass
     assert _sent(rec)["top_p"] == 0.5
 

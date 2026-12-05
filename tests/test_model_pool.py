@@ -90,7 +90,7 @@ async def test_model_pool_failover_and_probe_all():
     pool = ModelPool(nodes, RoleRouting(lead="main"), fallback_order=["main", "fast"],
                      instances={"main": m_main, "fast": m_fast})
 
-    events = [e async for e in pool.stream_with_fallback("lead", [], [])]
+    events = [e async for e in pool.stream_with_fallback(pool.for_role("lead"), [], [], role="lead")]
     assert any(isinstance(e, ev.Notice) and "fast" in e.text for e in events)
     assert any(isinstance(e, ev.TextDelta) and e.text == "from-backup" for e in events)
 

@@ -17,7 +17,7 @@ import pytest
 from penna.context.session import INTERRUPTED, Session
 from penna.model.client import REPETITION_ABORT
 from penna.runtime import events as ev
-from penna.runtime.loop import (INTERRUPTED_NOTE, Answered, FirstTurn, ModelFailed, NextTurn, RepetitionCut, Stop,
+from penna.runtime.loop import (INTERRUPTED_NOTE, REPETITION_RESCUE_NOTE, Answered, FirstTurn, ModelFailed, NextTurn, RepetitionCut, Stop,
                                 ToolsRan, TurnRunner)
 from penna.runtime.executor import ToolCallState
 from penna.tools.base import Tool, ToolOutput
@@ -127,18 +127,45 @@ async def test_a_model_error_emits_error_then_on_error_hooks_then_done_and_no_tu
     assert isinstance(events[-1].terminal, ev.TerminalError) and "engine exploded" in events[-1].terminal.message
 
 
+def _looping_turn() -> list[ev.Event]:
+    return text("loop loop loop") + call("Glob", {"pattern": "*"}) + [ev.StreamDone(finish_reason=REPETITION_ABORT)]
+
+
 @pytest.mark.asyncio
-async def test_a_repetition_cut_emits_warning_then_turn_end_then_on_error_hooks_then_done(tmp_path):
-    model = FakeModel(text("loop loop loop") + call("Glob", {"pattern": "*"})
-                      + [ev.StreamDone(finish_reason=REPETITION_ABORT)])
-    agent = make_agent(tmp_path, model)
+async def test_a_repetition_cut_twice_in_a_row_emits_warnings_then_on_error_hooks_then_done(tmp_path):
+    agent = make_agent(tmp_path, FakeModel(_looping_turn(), _looping_turn()))
     add_hook(agent, "on_error", {})
     events = await _events(agent)
     assert _kinds(events, ev.RepetitionWarning, ev.TurnEnd, ev.HookRan, ev.Done) == [
-        ev.RepetitionWarning, ev.TurnEnd, ev.HookRan, ev.Done]
-    assert not any(isinstance(e, ev.ToolResult) for e in events)   # 這一輪的工具呼叫丟棄，不執行
+        ev.RepetitionWarning, ev.TurnEnd, ev.RepetitionWarning, ev.TurnEnd, ev.HookRan, ev.Done]
+    assert not any(isinstance(e, ev.ToolResult) for e in events)   # 兩輪的工具呼叫都丟棄，不執行
     assert isinstance(events[-1].terminal, ev.TerminalError)
     assert REPETITION_ABORT in events[-1].terminal.message
+
+
+@pytest.mark.asyncio
+async def test_one_repetition_cut_is_rescued_with_a_warning_to_the_model(tmp_path):
+    model = FakeModel(_looping_turn(), text("a fresh answer"))
+    agent = make_agent(tmp_path, model)
+    events = await _events(agent)
+    assert events[-1].stop_reason == "end_turn" and events[-1].final_text == "a fresh answer"
+    assert any(isinstance(e, ev.Notice) and "自動重試一次" in e.text for e in events)
+    rescue = model.requests[1]
+    assert rescue[-1] == {"role": "user", "content": REPETITION_RESCUE_NOTE}
+    assert rescue[-2]["role"] == "assistant" and "tool_calls" not in rescue[-2]   # 重複的那一輪已丟掉工具呼叫
+
+
+@pytest.mark.asyncio
+async def test_the_rescue_is_allowed_again_after_a_turn_that_did_not_repeat(tmp_path):
+    run = _runner(tmp_path)
+    run.turns = 1
+    assert isinstance(await run.evaluate_termination(RepetitionCut("loop")), NextTurn)
+    assert isinstance(await run.evaluate_termination(RepetitionCut("loop")), Stop)      # 連續第二次：停止
+    run2 = _runner(tmp_path)
+    run2.turns = 1
+    await run2.evaluate_termination(RepetitionCut("loop"))
+    await run2.evaluate_termination(ToolsRan(None))                                    # 中間有一輪正常
+    assert isinstance(await run2.evaluate_termination(RepetitionCut("loop")), NextTurn)
 
 
 # ---- 每個階段單獨測：不經過 query() ------------------------------------------------------------
@@ -157,7 +184,7 @@ DECISIONS = [
     (ModelFailed("too long", overflow=True, got_output=False), NextTurn, None, {}, None),
     (ModelFailed("too long", overflow=True, got_output=True), Stop, ev.TerminalError, {"message": "too long"}, ev.Error),
     (ModelFailed("refused", overflow=False, got_output=False), Stop, ev.TerminalError, {"message": "refused"}, ev.Error),
-    (RepetitionCut("loop"), Stop, ev.TerminalError, {"message": "loop"}, None),
+    (RepetitionCut("loop"), NextTurn, None, {}, ev.Notice),   # 第一次自救；連續第二次才停止（見下面的測試）
 ]
 
 

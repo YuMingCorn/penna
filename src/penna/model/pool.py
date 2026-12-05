@@ -11,10 +11,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from functools import partial
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
@@ -244,6 +245,8 @@ def _is_failover_error(exc: BaseException) -> bool:
 
 BREAKER_FAILURES = 2          # 連續幾次可切換的錯誤（502、503、504、連線、逾時）之後斷路
 BREAKER_COOLDOWN_S = 60.0     # 斷路之後暫停使用的秒數；之後放行一次試探請求
+STREAM_RETRIES = 2            # 可切換的錯誤之後最多再送幾次（串流中途斷線，或已經沒有沒試過的備援節點時）
+RETRY_BACKOFF_S = 0.5         # 第 n 次重送之前等 RETRY_BACKOFF_S × 2^(n-1) 秒
 
 
 class CircuitBreaker:
@@ -303,19 +306,20 @@ class CircuitBreaker:
 
 
 class FailoverModel:
-    """給輔助角色（壓縮、分類器、記憶挑選、prompt hook）用的模型：stream 走模型池的備援與斷路器，其餘屬性照原模型。
+    """給輔助角色（壓縮、分類器、記憶挑選、prompt hook）用的模型：stream 走 ModelPool.stream_with_fallback，其餘屬性照原模型。
     這些呼叫的消費者只讀文字與用量，所以備援與斷路器的通知改放進池的晚到通知，由 loop 在下一輪開始時送出。"""
 
     name: str   # 讀取轉給原模型（見 __getattr__）；這裡只宣告型別，讓 FailoverModel 符合 ModelClient
 
-    def __init__(self, pool: "ModelPool", model: ModelClient) -> None:
-        self._pool, self._model = pool, model
+    def __init__(self, pool: "ModelPool", model: ModelClient, role: str) -> None:
+        self._pool, self._model, self._role = pool, model, role
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._model, name)
 
     def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> AsyncIterator[ev.Event]:
-        return self._pool.stream_model(self._model, messages, tools, notify=self._pool.post_notice)
+        return self._pool.stream_with_fallback(self._model, messages, tools, role=self._role,
+                                               notify=self._pool.post_notice)
 
 
 class ModelPool:
@@ -339,6 +343,8 @@ class ModelPool:
     ) -> None:
         self.child_env = child_env if child_env is not None else ChildEnv()   # 節點的金鑰登記在這裡：子程序的環境變數不帶它們
         self.clock = clock   # 斷路器的時鐘（單調）；測試換成假的，不用睡覺
+        self.sleep: Callable[[float], Awaitable[None]] = asyncio.sleep   # 重送前的退避；測試換成假的
+        self.stream_retries = STREAM_RETRIES   # 可切換的錯誤之後最多重送幾次（見 _stream_chain）
         self._breakers: dict[str, CircuitBreaker] = {}
         self.late_notices: list[ev.Notice] = []   # 不在串流裡產生的通知（輔助呼叫的備援與斷路器）；loop 每一輪開始時取走
         self.global_concurrency = global_concurrency   # AGENT_MAX_CONCURRENT_MODEL_CALLS（沒明確設是 None）：全部節點共同的明確上限
@@ -717,37 +723,36 @@ class ModelPool:
         base = getattr(model, "base", model)
         return next((name for name, m in self.models.items() if m is base), None)
 
-    def failover(self, model: ModelClient) -> ModelClient:
-        """輔助角色要用的模型：在節點表裡就包成走備援與斷路器的 FailoverModel；不在就原樣回傳（沒有備援）。"""
-        return FailoverModel(self, model) if self.node_of(model) is not None else model
+    def failover(self, model: ModelClient, *, role: str) -> ModelClient:
+        """輔助角色要用的模型：在節點表裡就包成走 stream_with_fallback 的 FailoverModel；不在就原樣回傳（沒有備援）。"""
+        return FailoverModel(self, model, role) if self.node_of(model) is not None else model
 
-    def stream_model(self, model: ModelClient, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-                     served: dict[str, Any] | None = None,
-                     notify: Callable[[ev.Notice], None] | None = None) -> AsyncIterator[ev.Event]:
-        """串流呼叫 model（任何角色用的節點模型或角色視圖），帶備援與斷路器；不在節點表裡的模型直接呼叫它自己。
-        角色視圖的取樣覆寫跟著模型走（備援到別的節點時也一樣疊上去）。"""
+    def stream_with_fallback(self, model: ModelClient, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+                             *, role: str, served: dict[str, Any] | None = None,
+                             notify: Callable[[ev.Notice], None] | None = None) -> AsyncIterator[ev.Event]:
+        """每個角色（lead、subagent、compact、classifier……）呼叫模型的唯一入口：model 是這個角色現在用的節點模型
+        或角色視圖，帶備援節點、斷路器與退避重送（見 _stream_chain）；角色視圖的取樣覆寫跟著請求走，換節點也一樣。
+        不在節點表裡的模型（分類器專用的模型、測試的假模型）直接呼叫它自己。role 寫進池產生的通知。"""
         node = self.node_of(model)
         if node is None:
             return model.stream(messages, tools)
-        return self._stream_chain(node, getattr(model, "overrides", None), messages, tools, served, notify)
-
-    def stream_with_fallback(
-        self, role: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]], served: dict[str, Any] | None = None
-    ) -> AsyncIterator[ev.Event]:
-        """依角色串流呼叫模型，帶備援與斷路器（見 _stream_chain）。"""
-        return self._stream_chain(self.role_node_name(role), self.role_sampling.get(role), messages, tools, served, None)
+        return self._stream_chain(node, getattr(model, "overrides", None), messages, tools, served, notify, role)
 
     async def _stream_chain(
         self, primary: str, overrides: Sampling | None, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-        served: dict[str, Any] | None, notify: Callable[[ev.Notice], None] | None,
+        served: dict[str, Any] | None, notify: Callable[[ev.Notice], None] | None, role: str,
     ) -> AsyncIterator[ev.Event]:
-        """從 primary 節點開始串流；若節點斷線或 503 且還沒輸出任何事件，依 fallback_order 切換備援節點（略過重複）。
+        """從 primary 節點開始串流。遇到可切換的錯誤（502、503、504、連線、逾時）時：
+        - 還沒輸出、而且有沒試過的節點（primary 之後依 fallback_order，略過重複）：立刻換下一個；
+        - 已經輸出（串流中途斷線），或節點都試過了：退避後重送，最多 self.stream_retries 次，優先用沒試過的節點，
+          都試過就輪到下一個。已經輸出時先送 StreamRestart，消費端丟掉這次回覆已收到的部分再接新的；
+        - 重送次數用完就把最後的錯誤往外丟。其他錯誤直接往外丟，不重送。
         每個節點有斷路器：連續兩次可切換的錯誤就暫停 60 秒，期間排序時略過它；全部都暫停時照原順序全試，不會沒試就失敗。
-        成功＝串流乾淨結束；以可切換的錯誤結束（含已經輸出之後）就是失敗；試探名額在任何結束方式（含被取消）都會還回去。
+        成功＝串流乾淨結束；中途斷線也算失敗；試探名額在任何結束方式（含被取消）都會還回去。
         served：呼叫端給的空 dict，每試一個節點就填入 {"node": 節點名稱, "model": 實際送請求的模型}，
         串流結束時留在裡面的就是回答的那個節點（trace 的 model_call 用它）。放在每次呼叫自己的 dict 而不是池的屬性上，
         因為沒有自己路由的子 agent 與 lead 拿到同一個模型物件，兩邊可能同時走到這裡。
-        notify：給了就把池自己產生的通知（切換、斷路、恢復）交給它而不是放進串流（輔助呼叫的消費者讀不到串流裡的通知）。"""
+        notify：給了就把池自己產生的通知（切換、斷路、恢復、重送）交給它而不是放進串流（輔助呼叫的消費者讀不到串流裡的通知）。"""
         full = [primary] + [n for n in self.fallback_order if n in self.models and n != primary]
         chain = [n for n in full if self.breaker(n).usable()] or full
 
@@ -758,8 +763,11 @@ class ModelPool:
             notify(notice)
             return []
 
-        last_exc: BaseException | None = None
-        for idx, node_name in enumerate(chain):
+        tried: list[str] = []
+        retries = 0
+        node_name = chain[0]
+        while True:
+            tried.append(node_name)
             model = self.models[node_name]
             br = self.breaker(node_name)
             br.begin()
@@ -779,7 +787,6 @@ class ModelPool:
                         yield n
                 return
             except Exception as exc:  # noqa: BLE001
-                last_exc = exc
                 if not _is_failover_error(exc):
                     raise
                 decided = True
@@ -787,13 +794,25 @@ class ModelPool:
                     for n in say(f"節點 {node_name} 連續 {BREAKER_FAILURES} 次連線失敗，暫停使用 {BREAKER_COOLDOWN_S:.0f} 秒"
                                  "（之後會試探一次）"):
                         yield n
-                if emitted or idx >= len(chain) - 1:
+                untried = [n for n in chain if n not in tried]
+                if not emitted and untried:
+                    for n in say(f"節點 {node_name} 連線異常，自動切換至備援節點 {untried[0]}"):
+                        yield n
+                    node_name = untried[0]
+                    continue
+                if retries >= self.stream_retries:
                     raise
-                nxt = chain[idx + 1]
-                for n in say(f"節點 {node_name} 連線異常，自動切換至備援節點 {nxt}"):
+                retries += 1
+                nxt = untried[0] if untried else chain[(chain.index(node_name) + 1) % len(chain)]
+                delay = RETRY_BACKOFF_S * 2 ** (retries - 1)
+                if emitted:
+                    yield ev.StreamRestart(attempt=retries, node=nxt, reason=f"{type(exc).__name__}: {exc}")
+                what = "串流中途斷線" if emitted else "連線異常"
+                for n in say(f"{role}：節點 {node_name} {what}，{delay:g} 秒後由節點 {nxt} 重送"
+                             f"（第 {retries}/{self.stream_retries} 次）"):
                     yield n
+                await self.sleep(delay)
+                node_name = nxt
             finally:
                 if not decided:
                     br.release()
-        if last_exc is not None:
-            raise last_exc

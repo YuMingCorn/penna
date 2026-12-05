@@ -411,7 +411,8 @@ class Renderer:
                 self.print_status(inline=True)
             return
         # 子 agent 的思考與文字不即時顯示（只顯示它的工具呼叫與最後結果），避免和主 agent 的輸出交錯
-        if e.agent != "lead" and isinstance(e, (ev.ThinkingDelta, ev.TextDelta, ev.Done, ev.TurnStart, ev.TurnEnd)):
+        if e.agent != "lead" and isinstance(e, (ev.ThinkingDelta, ev.TextDelta, ev.StreamRestart, ev.Done,
+                                                ev.TurnStart, ev.TurnEnd)):
             return
         ui = self.ui_store.get_state()
         if isinstance(e, ev.ThinkingDelta):
@@ -533,6 +534,9 @@ class Renderer:
         elif isinstance(e, ev.WorktreeRemoved):
             what = "已合併並刪除" if e.merged else "已刪除"
             self._line(f"· 任務 #{e.task_id} 的 worktree {what}（分支 {e.branch} 保留）", "cyan dim")
+        elif isinstance(e, ev.StreamRestart):   # 已印出的字收不回來：另起一行標明作廢，重送的回覆從新的一行開始
+            self._line("· 上面這段回覆不完整，已作廢", "dim")
+            update_ui(self.ui_store, status_text="重送中")
         elif isinstance(e, ev.SteeringInjected):
             preview = e.text.replace("\n", " ")[:80]
             self._line(f"· 已注入你的中途指示：{preview}", "cyan")

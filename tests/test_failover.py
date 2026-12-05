@@ -62,17 +62,27 @@ class Clock:
 
 
 def pool_of(*nodes: Node, routing: RoleRouting | None = None, fallback: list[str] | None = None,
-            clock: Clock | None = None, **kw) -> ModelPool:
+            clock: Clock | None = None, retries: int | None = None, **kw) -> ModelPool:
+    """假節點組成的池。退避不真的睡，等待的秒數記在 pool.slept。retries=0：一次請求只送一次（只看斷路器的測試用）。"""
     configs = {n.name: ModelNodeConfig(n.name, f"http://{n.name}.test/v1", model=n.name) for n in nodes}
     pool = ModelPool(configs, routing or RoleRouting(lead=nodes[0].name), fallback_order=fallback or [],
                      instances={n.name: n for n in nodes}, **kw)
     if clock is not None:
         pool.clock = clock
+    if retries is not None:
+        pool.stream_retries = retries
+    slept: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    pool.sleep = fake_sleep
+    pool.slept = slept
     return pool
 
 
 async def run(pool: ModelPool, model=None) -> list[ev.Event]:
-    return [e async for e in pool.stream_model(model or pool.for_role("lead"), [], [])]
+    return [e async for e in pool.stream_with_fallback(model or pool.for_role("lead"), [], [], role="lead")]
 
 
 def texts(events) -> list[str]:
@@ -106,7 +116,7 @@ async def test_the_compaction_role_fails_over_and_its_notice_goes_to_the_late_qu
 
     a, b = Node("a", down()), Node("b", "ok")
     pool = pool_of(a, b, routing=RoleRouting(lead="b", compact="a"), fallback=["b"])
-    got = await summarize(pool.failover(pool.for_role("compact")), "sys", [{"role": "user", "content": "x"}])
+    got = await summarize(pool.failover(pool.for_role("compact"), role="compact"), "sys", [{"role": "user", "content": "x"}])
     assert got == "from b"                                       # 備援節點回的字，通知不混進文字
     assert [n.text for n in pool.drain_notices() if "自動切換至備援節點 b" in n.text]
     assert pool.drain_notices() == []                            # 取走就沒了
@@ -155,14 +165,14 @@ async def test_a_subagent_turn_leaves_the_late_queue_for_the_lead(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_failover_only_happens_before_any_output_and_only_for_failover_errors():
+async def test_a_stream_cut_after_output_restarts_on_the_next_node_and_only_failover_errors_retry():
     a, b = Node("a", "half"), Node("b", "ok")
     pool = pool_of(a, b, fallback=["b"])
-    got: list[ev.Event] = []
-    with pytest.raises(httpx.ConnectError):
-        async for e in pool.stream_model(pool.for_role("lead"), [], []):
-            got.append(e)
-    assert texts(got) == ["from a"] and b.calls == 0                        # 已經輸出：不切換，錯誤照丟
+    got = await run(pool)
+    restarts = [e for e in got if isinstance(e, ev.StreamRestart)]
+    assert texts(got) == ["from a", "from b"] and b.calls == 1              # 中途斷線：作廢重送，由備援節點接手
+    assert [(r.attempt, r.node) for r in restarts] == [(1, "b")] and pool.slept == [0.5]
+    assert got.index(restarts[0]) < [i for i, e in enumerate(got) if isinstance(e, ev.TextDelta)][1]
 
     c, d = Node("c", Http400("bad request")), Node("d", "ok")
     pool2 = pool_of(c, d, fallback=["d"])
@@ -186,10 +196,10 @@ async def test_a_model_outside_the_node_table_streams_directly_without_fallback(
     a, b = Node("a", "ok"), Node("b", "ok")
     pool = pool_of(a, b, fallback=["b"])
     stranger = Node("stranger", down())
-    assert pool.failover(stranger) is stranger and pool.node_of(stranger) is None
+    assert pool.failover(stranger, role="classifier") is stranger and pool.node_of(stranger) is None
     with pytest.raises(httpx.ConnectError):
         await run(pool, stranger)
-    assert isinstance(pool.failover(pool.for_role("lead")), FailoverModel)
+    assert isinstance(pool.failover(pool.for_role("lead"), role="lead"), FailoverModel)
 
 
 @pytest.mark.asyncio
@@ -257,7 +267,7 @@ async def test_a_successful_trial_closes_the_circuit_and_says_so():
 @pytest.mark.asyncio
 async def test_the_only_node_is_still_tried_while_its_circuit_is_open():
     clock, a = Clock(), Node("a", down())
-    pool = pool_of(a, clock=clock)                                           # 沒有備援，單一節點
+    pool = pool_of(a, clock=clock, retries=0)                                           # 沒有備援，單一節點
     for _ in range(3):
         with pytest.raises(httpx.ConnectError):
             await run(pool)
@@ -267,7 +277,7 @@ async def test_the_only_node_is_still_tried_while_its_circuit_is_open():
 @pytest.mark.asyncio
 async def test_when_every_node_is_open_they_are_all_tried_in_order():
     clock, a, b = Clock(), Node("a", down()), Node("b", down())
-    pool = pool_of(a, b, fallback=["b"], clock=clock)
+    pool = pool_of(a, b, fallback=["b"], clock=clock, retries=0)
     for _ in range(2):
         with pytest.raises(httpx.ConnectError):
             await run(pool)
@@ -319,7 +329,7 @@ async def test_only_one_trial_runs_at_a_time_and_a_cancelled_trial_gives_its_slo
 @pytest.mark.asyncio
 async def test_an_error_after_output_counts_and_releases_the_trial():
     clock, a, b = Clock(), Node("a", down(), down(), "half"), Node("b", "ok")
-    pool = pool_of(a, b, fallback=["b"], clock=clock)
+    pool = pool_of(a, b, fallback=["b"], clock=clock, retries=0)
     await run(pool), await run(pool)
     clock.now += BREAKER_COOLDOWN_S
     with pytest.raises(httpx.ConnectError):
@@ -343,7 +353,7 @@ async def test_the_agent_loop_reads_each_stream_to_its_end_so_success_resets_the
     暫停後的試探成功要關閉斷路器並在這一輪的事件裡說「已恢復」。"""
     clock = Clock()
     a = Node("a", down(), "ok", down(), down(), "ok")
-    pool = pool_of(a, clock=clock)
+    pool = pool_of(a, clock=clock, retries=0)   # 只看斷路器：一次請求只送一次
     ctx = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False)
     for _ in range(3):                                   # 失敗、成功、失敗：中間的成功把連續失敗歸零
         await query_events(ctx, tmp_path)
@@ -357,7 +367,7 @@ async def test_the_agent_loop_reads_each_stream_to_its_end_so_success_resets_the
 
 @pytest.mark.asyncio
 async def test_a_single_node_pool_is_tracked_and_reports_the_circuit_through_the_agent_loop(tmp_path):
-    pool = pool_of(Node("a", down()), clock=Clock())
+    pool = pool_of(Node("a", down()), clock=Clock(), retries=0)   # 只看斷路器：一次請求只送一次
     ctx = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False)
     first, second = await query_events(ctx, tmp_path), await query_events(ctx, tmp_path)
     assert not any("暫停" in n for n in notices(first))

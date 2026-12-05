@@ -26,7 +26,7 @@ from penna.runtime import events as ev
 from penna.runtime.executor import EventQueue
 from penna.runtime.hooks import HookOutcome
 from penna.runtime.agent import Agent
-from penna.runtime.loop import (INTERRUPTED_NOTE, PermissionResult, _compact, _repetition_warning, _task_state,
+from penna.runtime.loop import (INTERRUPTED_NOTE, REPETITION_RESCUE_NOTE, PermissionResult, _compact, _repetition_warning, _task_state,
                                         install_hook_runners, query)
 from penna.task.runner import BackgroundTaskRunner, check_transition
 from penna.task.subagent import agent_tool, child_excluded_tools, child_permission_mode
@@ -687,17 +687,17 @@ async def test_repetition_abort_discards_calls_without_corrupting_history(tmp_pa
 
     tool = Tool("Probe", "p", obj({"q": {"type": "string"}}, ["q"]), probe, kind="other", read_only=True)
     alert = RepetitionAlert("text", "loop! ", 10, "repeat")
-    model = FakeModel([ev.TextDelta(text="intro. " + "loop! " * 10)]
-                      + call("Probe", {"q": "a"}, "c1", 0) + call("Probe", {"q": "b"}, "c2", 1)
-                      + [ev.StreamDone(finish_reason=REPETITION_ABORT, alert=alert)],
-                      text("重新來過"))
+    looping = ([ev.TextDelta(text="intro. " + "loop! " * 10)]
+               + call("Probe", {"q": "a"}, "c1", 0) + call("Probe", {"q": "b"}, "c2", 1)
+               + [ev.StreamDone(finish_reason=REPETITION_ABORT, alert=alert)])
+    model = FakeModel(looping, looping, text("重新來過"))   # 自救的那一輪又重複：停止
     ctx, s = make(tmp_path, model, tool)
     errors: list[dict] = []
     ctx.services.hooks.add("on_error", errors.append, name="error-probe")
     events = await collect(query("x", ctx))
 
     warning = of(events, ev.RepetitionWarning)
-    assert [(w.channel, w.repeat_count, w.reason) for w in warning] == [("text", 10, "repeat")]
+    assert [(w.channel, w.repeat_count, w.reason) for w in warning] == [("text", 10, "repeat")] * 2
     done = done_of(events)
     assert done.stop_reason == "error" and isinstance(done.terminal, ev.TerminalError)
     assert REPETITION_ABORT in done.terminal.message
@@ -706,24 +706,26 @@ async def test_repetition_abort_discards_calls_without_corrupting_history(tmp_pa
     assert REPETITION_ABORT in errors[0]["error"]
     assert [h.event for h in of(events, ev.HookRan)] == ["on_error"]
     assert not of(events, ev.ToolCall) and not of(events, ev.ToolResult)
-    assert ctx.scope.usage.telemetry["repetition_aborts"] == 1
+    assert ctx.scope.usage.telemetry["repetition_aborts"] == 2
     await asyncio.sleep(0.4)
     assert finished == []                                      # 已提早啟動的工具被取消
     roles = [m["role"] for m in s.messages]
-    assert roles == ["user", "assistant"] and "tool_calls" not in s.messages[-1]
+    assert roles == ["user", "assistant", "user", "assistant"]
+    assert not any("tool_calls" in m for m in s.messages) and s.messages[2]["content"] == REPETITION_RESCUE_NOTE
     content = s.messages[-1]["content"]
     assert content.startswith("intro. loop!") and content.count("loop!") == 1 and "[penna] Output cut off" in content
 
     events = await collect(query("再試一次", ctx))
     assert done_of(events).stop_reason == "end_turn"
-    assert [m["role"] for m in model.requests[-1]] == ["system", "user", "assistant", "user"]
+    assert [m["role"] for m in model.requests[-1]] == ["system", "user", "assistant", "user", "assistant", "user"]
 
 
 @pytest.mark.asyncio
 async def test_repetition_abort_in_thinking_keeps_text_and_trims_thinking(tmp_path):
     alert = RepetitionAlert("thinking", "spin ", 8, "repeat")
-    model = FakeModel([ev.ThinkingDelta(text="plan " + "spin " * 8), ev.TextDelta(text="answer so far"),
-                       ev.StreamDone(finish_reason=REPETITION_ABORT, alert=alert)])
+    looping = [ev.ThinkingDelta(text="plan " + "spin " * 8), ev.TextDelta(text="answer so far"),
+               ev.StreamDone(finish_reason=REPETITION_ABORT, alert=alert)]
+    model = FakeModel(looping, looping)   # 自救的那一輪又重複：停止
     ctx, s = make(tmp_path, model)
     done = done_of(await collect(query("x", ctx)))
     assert done.stop_reason == "error" and "thinking loop" in done.terminal.message

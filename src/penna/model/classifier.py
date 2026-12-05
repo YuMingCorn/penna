@@ -98,7 +98,7 @@ class PermissionClassifier:
         on_usage = self.on_usage
         record = None if on_usage is None else lambda u: on_usage(u.prompt_tokens, u.completion_tokens)
         async with self._sem:
-            model = self.pool.failover(self.model) if self.pool is not None else self.model
+            model = self.pool.failover(self.model, role="classifier") if self.pool is not None else self.model
             stream = traced_judge(model, "classifier").stream(req, [])   # 在權限判定的 judge_scope 裡才會記進 trace
             try:
                 reply = await asyncio.wait_for(ev.stream_text(stream, record), timeout=self.timeout)

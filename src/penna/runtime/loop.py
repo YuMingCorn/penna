@@ -49,6 +49,10 @@ if TYPE_CHECKING:
     from ..tools.bash import JobNotice
 
 # 中斷時寫進對話：否則下一個問題前面留著一個沒回答的問題，模型會先把使用者已經停掉的回答重寫一遍
+REPETITION_RESCUE_NOTE = (
+    "<repetition-warning>\nYour previous reply got stuck repeating the same text and was cut off; any tool calls in it "
+    "were discarded. Do not repeat that text. Continue the task from where the useful part ended: say something new, "
+    "or call a tool.\n</repetition-warning>")
 INTERRUPTED_NOTE = "Interrupted: the user stopped this answer before it finished. Do not continue it unless the user asks."
 
 
@@ -114,7 +118,7 @@ def _drain_steer(agent: Agent) -> list[str]:
 def _hook_model(agent: Agent) -> ModelClient:
     """給 prompt hook 與記憶挑選用的小模型：有模型池時用 classifier 角色，否則用 agent 自己的模型。"""
     pool = agent.services.model_pool
-    return pool.failover(pool.for_role("classifier")) if pool is not None else agent.scope.model
+    return pool.failover(pool.for_role("classifier"), role="classifier") if pool is not None else agent.scope.model
 
 
 def install_hook_runners(agent: Agent) -> None:
@@ -140,7 +144,7 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
         return "", []
     from ..context.memory import render_selected_memories, select_relevant_memories
     pool = agent.services.model_pool
-    model = pool.failover(pool.for_role("classifier")) if pool is not None else None
+    model = pool.failover(pool.for_role("classifier"), role="classifier") if pool is not None else None
     selection = await select_relevant_memories(entries, prompt,
                                                traced(model, agent.scope.session, "memory_select", agent.scope.name))
     picked, method = selection.entries, selection.method
@@ -262,7 +266,8 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
                            protect=())
     detail = ""
     pool = agent.services.model_pool
-    compact_model = traced(pool.failover(pool.for_role("compact")) if pool is not None else agent.scope.model,
+    compact_model = traced(pool.failover(pool.for_role("compact"), role="compact") if pool is not None
+                           else agent.scope.model,
                            session, "compact", name)
     overflow = reason == "overflow"
     if overflow:   # 原本的內容放不進上下文：過長的訊息先截成頭尾，尾段才放得進較小的預算
@@ -494,6 +499,7 @@ class TurnRunner:
         self.turns = 0                      # 已開始的輪數（溢位重試的那一輪不算）
         self.final_text = ""
         self.overflow_retried = False
+        self.repetition_rescued = False   # 上一輪是重複迴圈的自救：這一輪又重複就停止
         self.stop_continuations = 0
         self.breaker = CallBreaker(agent.config.repeat_failure_limit)   # 每一輪的執行器共用：連續失敗跨輪計算
         self.started = time.perf_counter()
@@ -527,8 +533,11 @@ class TurnRunner:
     async def evaluate_termination(self, outcome: TurnOutcome) -> TurnDecision:
         """唯一決定請求要不要結束的地方：看上一輪的結果與上限，回傳 NextTurn 或 Stop（事件還沒送出）。
         hook 要求停止（工具的 after_tool、回答後的 on_stop）勝過上限；上限（輪數、token 預算）只在本來要再跑一輪時才檢查。
-        決策用的計數也在這裡更新：stop hook 已要求繼續幾次、溢位是否已重試、溢位重試退回的那一輪。"""
+        決策用的計數也在這裡更新：stop hook 已要求繼續幾次、溢位是否已重試、溢位重試退回的那一輪、
+        重複迴圈是否剛自救過（自救一次；連續兩輪都重複才停止）。"""
         cfg = self.agent.config
+        if not isinstance(outcome, RepetitionCut):
+            self.repetition_rescued = False
         match outcome:
             case ToolsRan(hook_stop=str(reason)):
                 return Stop(ev.TerminalHookStop(reason=reason),
@@ -556,7 +565,11 @@ class TurnRunner:
                     return self._within_limits(NextTurn(compact="overflow"))
                 return await self._failed(message, (ev.Error(message=message),))
             case RepetitionCut(message=message):
-                return await self._failed(message, ())
+                if self.repetition_rescued:
+                    return await self._failed(message, ())
+                self.repetition_rescued = True   # 重複的部分已經丟掉（_discard_repetition）：提醒模型後再跑一輪
+                notice = ev.Notice(text=f"偵測到重複迴圈（{message}）：已丟掉重複的輸出，提醒模型後自動重試一次")
+                return self._within_limits(NextTurn((notice,), user_note=REPETITION_RESCUE_NOTE))
         assert_never(outcome)
 
     async def _failed(self, message: str, events: tuple[ev.Event, ...]) -> Stop:
@@ -596,15 +609,18 @@ class TurnRunner:
 
     def begin_turn(self) -> ModelTurn:
         """開始新的一輪：建立這一輪的執行器。先記在 self.executor：串流中取消時要停掉它已經啟動的工具。"""
-        agent = self.agent
         index = self.turns
         self.turns += 1
-        self.executor = StreamingToolExecutor(agent.scope.tools, agent, agent.services.hooks,
-                                              emit=EventQueue(agent.config.event_queue_maxsize),
-                                              can_use_tool=self.can_use_tool, turn=self.turns,
-                                              cp_taken=self.cp_taken, cp_label=self.cp_label, breaker=self.breaker)
+        self.executor = self._new_executor()
         return ModelTurn(index, self.executor, time.perf_counter(),
                          (self.usage_total["prompt_tokens"], self.usage_total["completion_tokens"]))
+
+    def _new_executor(self) -> StreamingToolExecutor:
+        agent = self.agent
+        return StreamingToolExecutor(agent.scope.tools, agent, agent.services.hooks,
+                                     emit=EventQueue(agent.config.event_queue_maxsize), can_use_tool=self.can_use_tool,
+                                     turn=self.turns, cp_taken=self.cp_taken, cp_label=self.cp_label,
+                                     breaker=self.breaker)
 
     async def stream_model_turn(self, turn: ModelTurn) -> AsyncIterator[ev.Event]:
         """串流模型的回覆：文字、思考、工具呼叫（參數完整的先在背景啟動）、用量。
@@ -648,9 +664,11 @@ class TurnRunner:
 
     def _model_stream(self, messages: list[dict[str, Any]], schemas: list[dict[str, Any]],
                       served: dict[str, Any]) -> AsyncIterator[ev.Event]:
-        """這一輪的模型串流：有模型池就走池的備援與斷路器（不在節點表裡的模型池直接呼叫）；有 trace 就記下來。"""
+        """這一輪的模型串流：有模型池就走 stream_with_fallback（備援、斷路器、中途斷線重送；不在節點表裡的模型
+        池直接呼叫）；有 trace 就記下來。"""
         model, pool, trace = self.agent.scope.model, self.agent.services.model_pool, self.session.trace
-        stream = pool.stream_model(model, messages, schemas, served) if pool is not None \
+        role = "lead" if self.agent.scope.depth == 0 else "subagent"
+        stream = pool.stream_with_fallback(model, messages, schemas, role=role, served=served) if pool is not None \
             else model.stream(messages, schemas)
         if trace is not None:
             stream = trace_stream(trace, stream, agent=self.name, role="turn", model=model, messages=messages,
@@ -678,6 +696,15 @@ class TurnRunner:
         elif isinstance(e, ev.StreamDone):
             if e.finish_reason == REPETITION_ABORT:
                 turn.abort = e
+        elif isinstance(e, ev.StreamRestart):   # 模型池要重送：這次回覆作廢（只可能有提前啟動的唯讀工具在跑）
+            turn.executor.cancel_nowait()
+            turn.executor = self.executor = self._new_executor()
+            turn.text.clear()
+            turn.thinking.clear()
+            turn.calls.clear()
+            turn.abort = None
+            turn.got_output = False
+            return None
         elif isinstance(e, ev.Usage):
             total = self.usage_total
             total["prompt_tokens"] += e.prompt_tokens
