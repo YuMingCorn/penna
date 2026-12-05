@@ -1,0 +1,223 @@
+"""架構指標：重構前後用同一支腳本量，數字才能比較。
+
+用法：python scripts/arch_metrics.py [--mypy] [--json]
+
+量的東西（全部從原始碼的 AST 算，不靠人工清點）：
+  query_lines / query_breaks   runtime/loop.py 的 query() 行數與它自己函式本體裡的 break 數（不含巢狀函式）
+  agent_objects                AgentContext 或拆開後的 RunConfig / RuntimeServices / AgentScope 各有幾個欄位
+  object_optional              runtime/、context/、model/ 裡型別註記含 `object` 的欄位或參數數
+  hook_events                  hooks.py 的事件名稱數（EVENTS 常數）
+  hook_hooks / hook_kinds      hook 執行類型數（EXECUTORS 登錄表）
+  hook_calls                   runtime/ 的迴圈與執行器模組裡，函式名稱含 hook 的呼叫數
+  gather_fanout                src/penna 裡對動態集合（*args 或產生器）呼叫 asyncio.gather 的位置數，不含 runtime/limits.py
+  spawn_count                  asyncio.ensure_future / create_task 的位置數
+  semaphores                   asyncio.Semaphore / ResizableSemaphore 的建立位置數
+  module_singletons            runtime/、context/、model/、task/ 模組層級的可變單例（模組層級把類別實例或 count() 指派給名字）
+  mypy_strict_errors           （--mypy）mypy --strict 對 runtime/、context/、model/ 的錯誤數
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PKG = ROOT / "src" / "penna"
+CORE = ("runtime", "context", "model")
+LOOP_MODULES = ("runtime/loop.py", "runtime/executor.py", "runtime/turn.py", "runtime/hooks.py")
+IMMUTABLE_CALLS = {"frozenset", "tuple", "compile", "TypeVar", "Timeout", "Literal", "field", "namedtuple",
+                   "getLogger", "ContextVar", "Path", "dict", "str", "int", "float", "MappingProxyType", "object"}
+
+
+def _parse(rel: str) -> ast.Module | None:
+    path = PKG / rel
+    return ast.parse(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def _function(tree: ast.Module, name: str) -> ast.AST | None:
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            return node
+    return None
+
+
+def _own_nodes(fn: ast.AST):
+    """函式自己的節點：不進入巢狀的函式、lambda 與類別。"""
+    stack = list(ast.iter_child_nodes(fn))
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def query_metrics() -> dict:
+    tree = _parse("runtime/loop.py")
+    fn = _function(tree, "query") if tree else None
+    if fn is None:
+        return {"query_lines": None, "query_breaks": None, "query_hook_calls": None}
+    return {"query_lines": fn.end_lineno - fn.lineno + 1,
+            "query_breaks": sum(isinstance(n, ast.Break) for n in _own_nodes(fn)),
+            "query_hook_calls": sum(isinstance(n, ast.Call) and "hook" in _dotted(n.func).lower()
+                                    for n in _own_nodes(fn))}
+
+
+def _dataclass_fields(cls: ast.ClassDef) -> list[str]:
+    out = []
+    for node in cls.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            ann = ast.unparse(node.annotation)
+            if not ann.startswith("ClassVar"):
+                out.append(node.target.id)
+    return out
+
+
+def agent_objects() -> dict:
+    found: dict[str, int] = {}
+    for py in sorted((PKG / "runtime").glob("*.py")):
+        tree = ast.parse(py.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name in ("AgentContext", "RunConfig", "RuntimeServices",
+                                                                "AgentScope", "Agent"):
+                found[node.name] = len(_dataclass_fields(node))
+    return found
+
+
+def object_optional() -> dict:
+    hits: list[str] = []
+    for sub in CORE:
+        for py in sorted((PKG / sub).rglob("*.py")):
+            tree = ast.parse(py.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                anns = []
+                if isinstance(node, ast.AnnAssign):
+                    anns.append(node.annotation)
+                elif isinstance(node, ast.arg) and node.annotation is not None:
+                    anns.append(node.annotation)
+                for ann in anns:
+                    text = ast.unparse(ann)
+                    if re.search(r"\bobject\b", text):
+                        hits.append(f"{py.relative_to(PKG).as_posix()}:{node.lineno}: {text}")
+    return {"object_annotations": len(hits), "object_annotation_site_list": hits}
+
+
+def _tuple_len(tree: ast.Module, names: tuple[str, ...]) -> int | None:
+    for node in tree.body:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+        for t in targets:
+            if isinstance(t, ast.Name) and t.id in names and isinstance(node.value, (ast.Tuple, ast.List, ast.Dict)):
+                v = node.value
+                return len(v.keys) if isinstance(v, ast.Dict) else len(v.elts)
+    return None
+
+
+def _dotted(func: ast.AST) -> str:
+    parts = []
+    while isinstance(func, ast.Attribute):
+        parts.append(func.attr)
+        func = func.value
+    if isinstance(func, ast.Name):
+        parts.append(func.id)
+    return ".".join(reversed(parts))
+
+
+def hook_metrics() -> dict:
+    tree = _parse("runtime/hooks.py")
+    events = _tuple_len(tree, ("EVENTS", "HOOK_EVENTS")) if tree else None
+    kinds = _tuple_len(tree, ("EXECUTORS",)) if tree else None
+    sites: dict[str, int] = {}
+    for rel in ("runtime/loop.py", "runtime/executor.py", "runtime/turn.py"):
+        mod = _parse(rel)
+        if mod is None:
+            continue
+        n = 0
+        for node in ast.walk(mod):
+            if isinstance(node, ast.Call) and "hook" in _dotted(node.func).lower():
+                n += 1
+        sites[rel] = n
+    return {"hook_events": events, "hook_kinds": kinds, "hook_calls": sites}
+
+
+def concurrency() -> dict:
+    fanout, spawns, sems = [], [], []
+    for py in sorted(PKG.rglob("*.py")):
+        rel = py.relative_to(PKG).as_posix()
+        tree = ast.parse(py.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = _dotted(node.func)
+            if name.endswith("asyncio.gather") or name == "gather":
+                dynamic = any(isinstance(a, (ast.Starred, ast.GeneratorExp)) for a in node.args)
+                if dynamic and rel != "runtime/limits.py":
+                    fanout.append(f"{rel}:{node.lineno}")
+            elif name.split(".")[-1] in ("ensure_future", "create_task"):
+                spawns.append(f"{rel}:{node.lineno}")
+            elif name.split(".")[-1] in ("Semaphore", "BoundedSemaphore", "ResizableSemaphore"):
+                sems.append(f"{rel}:{node.lineno}")
+    return {"gather_fanout": len(fanout), "gather_fanout_site_list": fanout, "spawn_count": len(spawns),
+            "spawn_site_list": spawns, "semaphores": len(sems), "semaphore_site_list": sems}
+
+
+def module_singletons() -> dict:
+    hits = []
+    for sub in (*CORE, "task"):
+        for py in sorted((PKG / sub).rglob("*.py")):
+            tree = ast.parse(py.read_text(encoding="utf-8"))
+            for node in tree.body:
+                if not isinstance(node, (ast.Assign, ast.AnnAssign)) or not isinstance(node.value, ast.Call):
+                    continue
+                callee = _dotted(node.value.func).split(".")[-1]
+                if callee in IMMUTABLE_CALLS or callee.isupper():
+                    continue
+                if callee[:1].isupper() or callee in ("count", "defaultdict", "deque", "set", "list", "OrderedDict"):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    names = ",".join(ast.unparse(t) for t in targets)
+                    hits.append(f"{py.relative_to(PKG).as_posix()}:{node.lineno}: {names} = {callee}(...)")
+    return {"module_singletons": len(hits), "module_singleton_site_list": hits}
+
+
+def mypy_errors() -> int | None:
+    cmd = [sys.executable, "-m", "mypy", "--strict", *(f"src/penna/{s}" for s in CORE)]
+    try:
+        out = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+    except OSError:
+        return None
+    m = re.search(r"Found (\d+) errors?", out)
+    if m:
+        return int(m.group(1))
+    return 0 if "Success" in out else None
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mypy", action="store_true", help="也跑 mypy --strict（約 30 秒）")
+    ap.add_argument("--json", action="store_true", help="輸出完整 JSON（含每個位置）")
+    args = ap.parse_args()
+    data: dict = {}
+    data.update(query_metrics())
+    data["agent_objects"] = agent_objects()
+    data.update(object_optional())
+    data.update(hook_metrics())
+    data.update(concurrency())
+    data.update(module_singletons())
+    if args.mypy:
+        data["mypy_strict_errors"] = mypy_errors()
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    for k, v in data.items():
+        if k.endswith("_list"):
+            continue
+        print(f"{k:22} {v}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
