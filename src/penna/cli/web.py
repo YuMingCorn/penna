@@ -259,10 +259,10 @@ class WebApp:
 
     async def _download(self, req, reader, writer) -> None:
         name = plain_file_name(req.query.get("name", ""))
+        self._check("WebDownload", READ_PROBE, name)
         path = self.workdir / name
         if not path.is_file():
             raise HttpError(404, f"資料夾裡沒有 {name}")
-        self._check("WebDownload", READ_PROBE, name)
         try:
             data = path.read_bytes()
         except OSError as e:   # Excel 開著活頁簿時會鎖住檔案

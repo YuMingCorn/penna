@@ -163,3 +163,14 @@ async def test_an_id_can_be_reused_once_its_confirmation_is_answered(running):
         assert (await post_answer(client, id="again", allow=allow)).status_code == 200
         await settle(card)
         assert card.result().allow is allow
+
+
+@pytest.mark.asyncio
+async def test_a_denied_name_is_refused_the_same_way_whether_or_not_the_file_exists(running):
+    app, client = await running(deny=["Read(secret*)"])
+    (app.workdir / "secret.txt").write_text("x", encoding="utf-8")
+    existing = await client.get("/download", params={"name": "secret.txt"})
+    missing = await client.get("/download", params={"name": "secret-missing.txt"})
+    assert existing.status_code == missing.status_code == 403
+    assert existing.json() == missing.json()
+    assert (await client.get("/download", params={"name": "open-missing.txt"})).status_code == 404
