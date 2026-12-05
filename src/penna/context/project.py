@@ -417,8 +417,9 @@ class ProjectContext:
             out.append(Block(f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
         layout = self.memory_layout
         if layout is not None and layout.enabled:
-            from .memory import load_index, memory_prompt_section
+            from .memory import load_index, memory_prompt_section, sync_index
 
+            sync_index(layout)
             out.append(Block("記憶", memory_prompt_section(layout, load_index(layout))))
         return out
 

@@ -30,6 +30,7 @@ MAX_HEADERS = 200
 MAX_SCAN_DEPTH = 3
 INDEX_MAX_LINES = 200
 INDEX_MAX_BYTES = 25 * 1024
+INDEX_LINE_MAX = 150            # penna 自動補上的一行索引最多幾個字
 MAX_KEY_CHARS = 100             # 專案鍵的長度上限，超過時截斷並加短雜湊（Windows 路徑上限 260）
 INDEX_TRUNCATED = (f"[Index truncated: it has more than {INDEX_MAX_LINES} lines or {INDEX_MAX_BYTES // 1024} KB. "
                    "Merge or remove entries in MEMORY.md to shorten it.]")
@@ -229,6 +230,55 @@ def _index_lines(path: Path, layout: MemoryLayout) -> tuple[list[str], bool]:
     return (lines[:-1] if over else lines), over
 
 
+_LINK = re.compile(r"\]\(\s*(?:\./)?([^)\s]+)\s*\)")
+
+
+def _index_entry(name: str, link: str, description: str) -> str:
+    """一行索引：`- [name](link) — description`，超過 INDEX_LINE_MAX 字時把描述截斷並加「…」。"""
+    line = f"- [{name}]({link})" + (f" — {description}" if description else "")
+    return line if len(line) <= INDEX_LINE_MAX else line[:INDEX_LINE_MAX - 1].rstrip() + "…"
+
+
+def sync_index(layout: MemoryLayout) -> None:
+    """讓 MEMORY.md 跟上主題檔：沒有索引行的主題檔補一行（取 frontmatter 的 name 與 description），
+    連到已不存在的 .md 檔的清單行刪掉。其他行（標題、手寫的說明、使用者改過的描述）不改、不排序。
+    團隊檔寫進 team/MEMORY.md，連結相對於 team/；寫成從記憶資料夾算起的 team/x.md 也算已列出。
+    小模型常用 Bash 改寫或刪掉索引，所以索引改由 penna 維護，模型只寫主題檔。"""
+    if not layout.enabled or not layout.dir.is_dir():
+        return
+    team = TEAM_DIR_NAME + "/"
+    folders = [(layout.dir, "")] + ([(layout.team_dir, team)] if layout.team_dir is not None else [])
+    headers = scan_headers(layout)
+    for folder, prefix in folders:
+        mine = [h for h in headers if (h.rel.startswith(team) == bool(prefix))]
+        index = folder / INDEX_NAME
+        try:
+            validate_memory_path(index, layout)
+            text = index.read_text(encoding="utf-8-sig") if index.is_file() else ""
+        except (PathTraversalError, OSError):
+            continue
+        kept = [ln for ln in text.splitlines() if not _dead_entry(ln, folder, layout.dir)]
+        listed = {m.group(1) for ln in kept for m in _LINK.finditer(ln)}
+        missing = [h for h in sorted(mine, key=lambda h: (h.mtime, h.rel))
+                   if h.rel[len(prefix):] not in listed and h.rel not in listed]
+        new = kept + [_index_entry(h.name, h.rel[len(prefix):], h.description) for h in missing]
+        if new == text.splitlines():
+            continue
+        try:
+            index.write_text("".join(ln + "\n" for ln in new), encoding="utf-8", newline="\n")
+        except OSError:
+            continue
+
+
+def _dead_entry(line: str, folder: Path, root: Path) -> bool:
+    """清單行（- 開頭）連到一個 .md 檔，而它在這個資料夾和記憶資料夾裡都不存在。"""
+    if not line.lstrip().startswith(("- ", "* ")):
+        return False
+    links = [m.group(1) for m in _LINK.finditer(line)]
+    return bool(links) and all(ln.lower().endswith(".md") and "://" not in ln
+                               and not (folder / ln).is_file() and not (root / ln).is_file() for ln in links)
+
+
 def load_index(layout: MemoryLayout) -> str:
     if not layout.enabled:
         return ""
@@ -270,15 +320,14 @@ Even if the user asks you to save one of these, ask what was surprising or non-o
 
 _SAVE_TEXT = """\
 ## How to save a memory
-Saving takes two steps.
-1. Write the memory to its own file in the directory above, named `<type>_<topic>.md` (for example `feedback_testing.md`), with this frontmatter and then the body:
+Write the memory to its own file in the directory above with the Write tool, named `<type>_<topic>.md` (for example `feedback_testing.md`), with this frontmatter and then the body:
 ---
 name: short title
 description: one line that lets a later conversation judge whether the memory is relevant
 type: user | feedback | project | reference
 ---
-2. Add one line to `MEMORY.md` in the same directory: `- [Title](file.md) — one-line hook`, under 150 characters. MEMORY.md is only an index: it has no frontmatter and never holds a memory itself.
-Before you write, look for an existing memory on the same topic (Glob, Grep, Read) and update it instead of creating a duplicate. Delete a memory, and its MEMORY.md line, when it turns out to be wrong or outdated.
+That is the whole save: penna adds the file's line to MEMORY.md from its name and description. Do not edit MEMORY.md yourself.
+Before you write, look for an existing memory on the same topic (Glob, Grep, Read) and update it instead of creating a duplicate. When a memory turns out to be wrong or outdated, update its file, or delete the file if nothing in it is still true.
 MEMORY.md is loaded into every conversation."""
 
 _USE_TEXT = """\

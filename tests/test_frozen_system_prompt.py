@@ -28,6 +28,12 @@ OLD_LINE = "- [t](t.md) — 測試用 pytest -q"
 NEW_LINE = "- [new](new.md) — 剛存下來的記憶"
 
 
+@pytest.fixture(autouse=True)
+def _no_index_sync(monkeypatch):
+    """這裡驗的是系統提示何時重建；索引行指向的主題檔不存在，關掉 sync_index，索引照測試寫的內容顯示。"""
+    monkeypatch.setattr("penna.context.memory.sync_index", lambda layout: None)
+
+
 def _tree(tmp_path: Path) -> tuple[Path, Path, Path]:
     """(home, repo, MEMORY.md)：repo 有一個索引行 OLD_LINE 的記憶資料夾。"""
     home = tmp_path / "home"

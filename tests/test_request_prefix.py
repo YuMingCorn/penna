@@ -36,6 +36,8 @@ def _project_tree(tmp_path: Path) -> tuple[Path, Path]:
     (repo / "AGENTS.md").write_text(AGENTS_TEXT, encoding="utf-8")
     (repo / ".agent" / "skills" / "deploy" / "SKILL.md").write_text(
         "---\nname: deploy\ndescription: 發版流程\n---\n1. 跑測試", encoding="utf-8")
+    (memory / "t.md").write_text("---\nname: t\ndescription: 測試用 pytest -q\ntype: feedback\n---\nbody\n",
+                                 encoding="utf-8")
     (memory / "MEMORY.md").write_text("- [t](t.md) — 測試用 pytest -q", encoding="utf-8")
     return home, repo
 

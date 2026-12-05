@@ -456,7 +456,7 @@ def test_the_prompt_section_tells_the_model_where_how_and_what_to_save(mem):
     assert str(mem.dir) in section and "Read, Write, Edit" in section and "do not write them with Bash" in section
     for kind in ("user", "feedback", "project", "reference"):
         assert f"- {kind}:" in section
-    for needle in ("**Why:**", "**How to apply:**", "absolute dates", "YYYY-MM-DD", "<type>_<topic>.md", "150 characters",
+    for needle in ("**Why:**", "**How to apply:**", "absolute dates", "YYYY-MM-DD", "<type>_<topic>.md", "Do not edit MEMORY.md",
                    "MEMORY.md", "Secrets", "AGENTS.md", "Git history", "Debugging solutions",
                    "age warning", "update it instead of creating a duplicate"):
         assert needle in section, needle
