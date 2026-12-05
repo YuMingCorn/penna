@@ -225,7 +225,7 @@ class TaskStore:
             takes_over = (owner is not None and owner != old_owner) or status == "in_progress"
             if (old == "in_progress" and old_owner and old_owner != agent and stays_in_progress and takes_over
                     and not self._claimer_is_gone(t)):
-                raise TaskError(f"任務 #{task_id} 已由 {old_owner} 認領")
+                raise TaskError(f"任務 #{task_id} 已由 {old_owner} 認領。若確定對方已停手：先把 status 設成 pending，再帶 owner 重新認領")
             if owner is not None:
                 t.owner = owner
             if status is not None:
@@ -242,7 +242,7 @@ class TaskStore:
                     if open_:
                         raise TaskError(f"任務 #{task_id} 還被 #{', #'.join(open_)} 擋住，不能開始")
                     if t.owner and t.owner != agent and owner is None:
-                        raise TaskError(f"任務 #{task_id} 已由 {t.owner} 認領")
+                        raise TaskError(f"任務 #{task_id} 已由 {t.owner} 認領。若確定對方已停手：先把 status 設成 pending，再帶 owner 重新認領")
                     t.owner = t.owner or agent
                 t.status = status
             if t.status == "in_progress" and not t.owner:   # owner="" 不能把進行中的任務變成沒人負責

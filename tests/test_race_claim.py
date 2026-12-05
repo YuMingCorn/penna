@@ -321,3 +321,16 @@ def test_claim_by_live_other_process_is_still_refused(tmp_path):
         assert holder.poll() is None
     finally:
         kids.kill_all()
+
+
+def test_the_refusal_names_the_release_path_and_that_path_works(tmp_path):
+    store = TaskStore.for_workdir(tmp_path)
+    t = store.create("stuck")
+    store.claim(t.id, "ghost")
+    _rewrite_task(store, t.id, ownerPid=_finished_process_pid(), ownerHost="some-other-host")
+    with pytest.raises(TaskError) as refused:
+        store.claim(t.id, "heir")
+    assert "pending" in str(refused.value) and "owner" in str(refused.value)
+    store.update(t.id, agent="heir", status="pending")
+    store.update(t.id, agent="heir", status="in_progress", owner="heir")
+    assert store.get(t.id).owner == "heir"
