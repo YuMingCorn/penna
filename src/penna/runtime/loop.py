@@ -809,6 +809,7 @@ class TurnRunner:
     def _close_pending(self) -> None:
         """停掉還在跑的工具，已有結果的依呼叫順序寫進對話，其餘由 session.repair 補上。"""
         if self.executor is not None:
+            self.executor.adopt_finished_early_results(self.pending)
             self.executor.cancel_nowait()
         for c in self.pending:
             if c.result is not None:

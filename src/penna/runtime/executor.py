@@ -362,6 +362,14 @@ class StreamingToolExecutor:
         early = [t for p in self._launched.values() for t in (p.prep, p.task) if t is not None]
         return [t for t in (*early, *self._running) if not t.done()]
 
+    def adopt_finished_early_results(self, calls: list[ToolCallState]) -> None:
+        for c in calls:
+            p = self._claim(c)
+            task = p.task if p is not None else None
+            if (c.result is None and c.error is None and task is not None and task.done()
+                    and not task.cancelled() and task.exception() is None):
+                c.result = task.result()
+
     def cancel_nowait(self) -> None:
         """同步取消所有提早啟動的工作（給 CancelledError／GeneratorExit 處理用，不 await）。"""
         self._closed = True

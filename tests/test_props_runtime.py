@@ -7,7 +7,7 @@ from collections import Counter, deque
 from pathlib import Path
 from typing import Any
 
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from penna.context.session import INTERRUPTED, Session
@@ -193,6 +193,7 @@ def test_every_tool_call_gets_one_result_in_call_order_and_state_changing_calls_
 @PROFILE
 @given(scripts(), st.sampled_from([ev.Event, ev.TurnEnd, ev.ToolCall, ev.ToolResult, ev.TurnStart]), st.integers(0, 6),
        st.sampled_from(["aclose", "cancel", "trip"]))
+@example([[("c0", "trip", 0), ("c1", "badjson", 0), ("c2", "badjson", 0)], [("c3", "badjson", 0)], [("c4", "badjson", 0)]], ev.Event, 0, "trip")
 def test_a_cancel_at_any_event_leaves_a_valid_history_that_keeps_every_finished_result(script, stop_type, skip, mode):
     zoo = Zoo()
     with tempfile.TemporaryDirectory() as td:
