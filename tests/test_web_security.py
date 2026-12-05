@@ -14,7 +14,7 @@ from penna.cli.web import HttpError, Request, plain_file_name
 from penna.runtime import events as ev
 
 from .fake import call, text
-from .test_web import audit_rows, lines, raw, running  # noqa: F401
+from .test_web import lines, raw, running  # noqa: F401
 
 
 async def stream_ask(client: httpx.AsyncClient, on_event, prompt: str = "寫檔") -> list[dict]:
@@ -245,7 +245,6 @@ async def test_a_failed_write_leaves_no_partial_file_and_the_name_stays_usable(r
     failed = await client.post("/upload", headers={"X-Filename": "report.csv"}, content=b"a,b\n")
     assert failed.status_code == 409 and "No space left" in failed.json()["error"]
     assert not (app.workdir / "report.csv").exists()
-    assert [row["error"] for row in audit_rows(app)] == [False, True]
     monkeypatch.undo()
     retried = await client.post("/upload", headers={"X-Filename": "report.csv"}, content=b"a,b\n")
     assert retried.status_code == 200 and (app.workdir / "report.csv").read_bytes() == b"a,b\n"
@@ -259,28 +258,6 @@ async def test_an_upload_that_hits_an_existing_name_never_touches_that_file(runn
     refused = await client.post("/upload", headers={"X-Filename": "report.csv"}, content=b"new")
     assert refused.status_code == 409
     assert (app.workdir / "report.csv").read_bytes() == b"original"
-
-
-@pytest.mark.asyncio
-async def test_an_upload_whose_audit_record_cannot_be_written_leaves_no_file_when_the_audit_is_required(running, tmp_path):
-    app, client = await running()
-    blocker = tmp_path / "not-a-folder"
-    blocker.write_text("x", encoding="utf-8")
-    audit = app.agent.services.audit
-    audit.path, audit.required = blocker / "audit.jsonl", True
-    refused = await client.post("/upload", headers={"X-Filename": "report.csv"}, content=b"a,b\n")
-    assert refused.status_code == 403 and "稽核紀錄" in refused.json()["error"]
-    assert not (app.workdir / "report.csv").exists()
-
-
-@pytest.mark.asyncio
-async def test_an_upload_still_works_when_an_optional_audit_log_cannot_be_written(running, tmp_path):
-    app, client = await running()
-    blocker = tmp_path / "not-a-folder"
-    blocker.write_text("x", encoding="utf-8")
-    app.agent.services.audit.path = blocker / "audit.jsonl"
-    stored = await client.post("/upload", headers={"X-Filename": "report.csv"}, content=b"a,b\n")
-    assert stored.status_code == 200 and (app.workdir / "report.csv").read_bytes() == b"a,b\n"
 
 
 class MemoryWriter:

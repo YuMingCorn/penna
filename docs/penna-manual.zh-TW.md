@@ -168,55 +168,7 @@ AGENT_CONTEXT_TOKENS=65536
 | `WebFetch(domain:x.com)` | 網域與子網域 |
 | `Browser(domain:x.com)` | 瀏覽器在該網域上的所有動作 |
 
-### 管理員設定檔（給 IT）
-
-IT 可以放一個使用者改不到的設定檔。它最後讀取，優先序高於上面三個檔案、環境變數、`.env` 與命令列旗標。位置寫死，不能用環境變數改：
-
-| 系統 | 位置 |
-|---|---|
-| Windows | `C:\ProgramData\penna\managed-settings.json` |
-| macOS | `/Library/Application Support/penna/managed-settings.json` |
-| 其他 | `/etc/penna/managed-settings.json` |
-
-請把檔案權限設成一般使用者只能讀。
-
-```json
-{
-  "model": {"base_url": "http://10.0.0.1:8080/v1", "name": "qwen-corp"},
-  "config": {"profile": "office"},
-  "permissions": {
-    "deny": ["WebFetch", "Bash(curl *)"],
-    "disableBypassPermissionsMode": true,
-    "disabledModes": ["dontAsk", "auto"],
-    "allowManagedPermissionRulesOnly": true
-  },
-  "allowManagedHooksOnly": true,
-  "auditLog": {"path": "\\\\fileserver\\audit\\penna-{user}.jsonl", "required": true}
-}
-```
-
-| 欄位 | 作用 |
-|---|---|
-| `model`、`config` 裡的鍵 | 固定這些設定。`/config set`、`/settings`、`/model` 與命令列旗標都改不了。固定端點、模型或 API key 時，使用者設定檔裡的模型節點會被忽略 |
-| `permissions.deny` | 和其他 deny 規則合併；deny 一律優先於 allow 規則與 hook。沒有範圍的 deny（例如 `"Bash"`）會讓這個工具（和依附它的 BashOutput、KillShell）根本不送給模型，小模型就不會一直嘗試被拒絕的呼叫 |
-| `disableBypassPermissionsMode`、`disabledModes` | 停用這些權限模式（`default` 與 `plan` 不能停用）。不管模式從哪裡被設定，都當成 `default` 處理 |
-| `allowManagedPermissionRulesOnly` | 只採用這個檔案的 allow / ask 規則；`/allow` 與「一律允許」不生效 |
-| `allowManagedHooksOnly` | 只採用這個檔案的 hooks 與 `postEditChecks`（放在最上層或 `permissions` 裡都可以） |
-| `auditLog` | 稽核紀錄路徑，可用 `{user}`、`{host}`。`required: true` 時寫不進去就不啟動 |
-
-檔案讀不懂（JSON 錯誤、欄位型別不對、打錯的規則或模式名稱、`required` 寫成字串、編碼無法辨識）時 penna 不啟動，並顯示錯誤，避免規則與稽核紀錄悄悄失效。`config` 裡不認得的設定鍵只警告，新版設定檔發到舊版 penna 也能啟動。UTF-8 與 PowerShell 預設的 UTF-16 都可以。
-
-這個檔案是給一般員工的政策，不是沙箱：除非 deny 規則擋住，Bash 仍可連網路。
-
-發佈前先用 `penna admin check [檔案]` 檢查（不給路徑時檢查上面的固定位置）。它只讀這個檔案（不讀使用者或專案的設定），不連線模型，列出實際生效的固定設定（API key 只顯示「已設定」）、停用的模式、規則、兩個「只用管理員的」開關與稽核紀錄路徑。檔案讀不懂、目前帳號寫不進稽核紀錄的資料夾、或目前帳號可以修改這個檔案時，會顯示原因並以結束代碼 1 結束，可以放進部署腳本。
-
-### 稽核紀錄
-
-只能由管理員設定檔開啟。每個工具呼叫（含子 agent）寫一行 JSON：時間、作業系統帳號、主機、工作目錄、對話 ID、agent、模型、工具、目標、權限判定與判定者、是否失敗；被中斷的呼叫標 `"interrupted": true`。每次啟動另寫一行 `"event": "start"`。
-
-不記檔案內容、修改內容與工具輸出。目標只留 `file_path`、`command`、`url` 等欄位，最多 500 字；指令與網址裡的密碼、token、API key 會換成 `***`。
-
-限制：紀錄檔用使用者自己的帳號寫入，要防竄改，請把位置設成只能新增（例如網路磁碟的 append-only 權限）。`required` 時，紀錄中途寫不進去之後的工具呼叫一律拒絕。程序被強制結束時，執行中的那個呼叫不會留下紀錄。
+deny 一律優先於 allow 規則與 hook。沒有範圍的 deny（例如 `"Bash"`）會讓這個工具（和依附它的 BashOutput、KillShell）根本不送給模型，小模型就不會一直嘗試被拒絕的呼叫。
 
 ### 助理類型（profile）
 
@@ -229,7 +181,7 @@ IT 可以放一個使用者改不到的設定檔。它最後讀取，優先序�
 
 office 類型不載入寫程式用的任務清單與 worktree 工具，而且每輪都送出辦公室工具（`WriteSpreadsheet`、`UpdateSpreadsheet`、`AggregateCells`、`WriteDocument`）；coding 類型把這四個工具延遲載入，模型要用時透過 `ToolSearch` 取得。以預設設定量測，coding 送給模型 19 個工具，office 送 18 個，IT 再禁止 Bash 時是 15 個。
 
-設定方式：`/config set profile office`、環境變數 `AGENT_PROFILE`，或由管理員設定檔依部門固定。子 agent 沿用同一個類型。
+設定方式：`/config set profile office`、環境變數 `AGENT_PROFILE`。子 agent 沿用同一個類型。
 
 ### Office 文件
 
@@ -253,12 +205,12 @@ office 類型不載入寫程式用的任務清單與 worktree 工具，而且每
 不想用終端機的人可以在資料夾裡執行 `penna web`。penna 會開啟瀏覽器，畫面左邊問問題、右邊列出資料夾裡的檔案，可以上傳與下載。需要確認的動作（例如寫檔）會在頁面上顯示「允許／一律允許／拒絕」。
 
 - 只聽 `127.0.0.1`，別台電腦連不進來。每次啟動產生一組隨機密鑰放在網址裡，其他網站無法替使用者送指令；不要把網址分享給別人。
-- 和終端機版是同一個 agent：管理員設定檔、權限規則、稽核紀錄、助理類型全部相同。上傳與下載也要通過權限規則（例如 `Read(機密/**)` 的 deny 也擋下載），並寫進稽核紀錄（工具名稱 `WebUpload`、`WebDownload`，agent 為 `user`）。
+- 和終端機版是同一個 agent：權限規則、助理類型全部相同。上傳與下載也要通過權限規則（例如 `Read(機密/**)` 的 deny 也擋下載）。
 - 回答裡的表格、粗體、標題、清單與程式碼會排版顯示，表格裡的數字靠右對齊。排版只用瀏覽器的 DOM API，不把模型的文字當成 HTML，所以回答裡的 `<script>` 或 `<img onerror>` 只會顯示成文字。
 - 上傳不會覆蓋同名檔案。確認對話框 10 分鐘沒有回應、或分頁被關掉時，當成拒絕並停止這次執行。
 - 桌面捷徑：在要處理的資料夾執行一次 `penna web --shortcut`（或 `penna web --shortcut --workdir D:\共用\月結`），桌面就會出現「penna（月結）」。之後點兩下即可開啟，不必再開終端機；關掉黑色視窗就結束 penna。資料夾若沒有專案 hook、MCP 伺服器或端點設定，從捷徑開啟不會問任何問題；若有，`penna web` 沒有終端機可以回答，會以受限模式開啟（略過那些專案項目）。要讓捷徑信任並載入它們，建立捷徑時加上 `--trust`：`penna web --shortcut --trust --workdir 資料夾`，penna 會把信任記在使用者層的 `~/.penna/trust.json`，從捷徑開啟時就不再受限。IT 用部署腳本替使用者建立時也用這個寫法。penna 啟動失敗時視窗會停住，顯示錯誤訊息。目前只支援 Windows。
 - 選項：`--port 8080` 固定連接埠，`--no-browser` 不自動開瀏覽器，`--workdir` 指定資料夾。
-- 這是給每個人在自己電腦上用的。不要放在共用伺服器給多人用：那樣 agent 會用服務帳號執行，能讀到每個人的檔案，稽核紀錄裡的使用者也會變成服務帳號。
+- 這是給每個人在自己電腦上用的。不要放在共用伺服器給多人用：那樣 agent 會用服務帳號執行，能讀到每個人的檔案。
 
 ### 六種權限模式
 
@@ -328,7 +280,7 @@ office 類型不載入寫程式用的任務清單與 worktree 工具，而且每
 
 ### 多個模型節點與 API key
 
-`models.nodes.<名稱>` 可以掛多個推論節點，`models.routing` 決定哪個角色（`lead`、`subagent`、`classifier`、`compact`）用哪個節點。節點名稱叫 `default` 的那一筆就是主模型的節點，它只蓋過環境變數；`--base-url`、`--model`、`--api-key`、`models` 與 `config` 區塊、管理員設定檔的值都比它高。節點可以寫的欄位：
+`models.nodes.<名稱>` 可以掛多個推論節點，`models.routing` 決定哪個角色（`lead`、`subagent`、`classifier`、`compact`）用哪個節點。節點名稱叫 `default` 的那一筆就是主模型的節點，它只蓋過環境變數；`--base-url`、`--model`、`--api-key`、`models` 與 `config` 區塊的值都比它高。節點可以寫的欄位：
 
 | 欄位 | 說明 |
 |---|---|
@@ -555,7 +507,7 @@ asyncio.run(main())
 `Agent` 由三個物件組成：
 
 - `agent.config`（`RunConfig`）：不可變的設定，例如權限模式、輪數、token 預算、各項執行上限與工具時間上限。要改時用 `agent.reconfigure(max_turns=50)` 換掉整組設定。
-- `agent.services`（`RuntimeServices`）：整棵 agent 樹共用的服務，例如權限引擎 `permissions`、`hooks`（`HookDispatcher`）、模型池、背景工作、檢查點、稽核紀錄、MCP。
+- `agent.services`（`RuntimeServices`）：整棵 agent 樹共用的服務，例如權限引擎 `permissions`、`hooks`（`HookDispatcher`）、模型池、背景工作、檢查點、MCP。
 - `agent.scope`（`AgentScope`）：每個 agent 自己的狀態，例如工作目錄、模型（實作 `ModelClient` 協定即可）、工具、對話、用量 `usage`。子 agent 的用量會加總到上層。
 
 擴充功能：專案說明檔用 `agent.use_project(ProjectContext.load(workdir))`，任務用 `agent.use_tasks(TaskStore.for_workdir(workdir))`，子 agent 用 `agent.enable_subagents()`，瀏覽器用 `agent.use_browser()`，worktree 用 `agent.use_worktrees(WorktreeManager(workdir))`（在 `use_tasks` 之後）。結束時 `await agent.services.aclose()`。

@@ -39,7 +39,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         prog="penna", description="penna 本地 coding agent（在目前目錄工作）",
         epilog="子指令（不連線模型）：penna setup　penna config [list|get|set|reset] …　"
                "penna skills [名稱|add <來源> [名稱…]|remove <名稱>]　"
-               "penna web（在瀏覽器操作）　penna admin check [檔案]（IT 檢查管理員設定檔）")
+               "penna web（在瀏覽器操作）")
     p.set_defaults(subcommand="")
     p.add_argument("--version", action="version", version=f"penna {__version__}")
     p.add_argument("--init", action="store_true", help="同 penna setup：建立使用者設定檔 ~/.penna/.env 後結束")
@@ -93,9 +93,6 @@ def main(argv=None) -> None:
                 except (OSError, AttributeError):
                     pass
         parse_args(args)   # argparse 印出說明或版本後結束；子指令後面的旗標照常交給 app
-    if args and args[0].lower() == "admin":   # 不連線模型、不需要信任資料夾
-        from .admin import main as admin_main
-        raise SystemExit(admin_main(args[1:]))
     from .bootstrap import BootstrapState
 
     boot = BootstrapState.start(_IMPORTED_AT)

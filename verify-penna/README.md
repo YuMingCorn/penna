@@ -137,7 +137,6 @@ stateDiagram-v2
 | `.agent/tasks/<list>/*.json` | 多個 agent 與程序 | 跨程序的檔案鎖（`msvcrt.locking` 或 `fcntl.flock`，`store.py:54-88`），加上 tmp 檔與 `os.replace`（`:156-160`） | 鎖超過 10 秒會丟 TaskError（`:138-144`） |
 | `.agent/settings.local.json`（記住的「一律允許」） | 多個 agent 與程序 | **沒有鎖**：先讀、再改、再用固定的 `.json.tmp` 取代（`context/settings.py:349-363`） | 兩個程序同時寫入時可能遺失其中一筆（lost update） |
 | `trust.json` | 每個 penna 程序 | **沒有鎖**：清單在啟動時讀一次（`permission/trust.py:124-135`），`_save` 用 tmp 加 replace，並把 OSError 吞掉（`:141-149`） | 兩個程序各自存檔時，後寫的覆蓋先寫的 |
-| 稽核紀錄（`auditLog`，只能由管理員設定檔指定） | 同一程序的所有 agent | `threading.Lock`，但只在程序內有效（`runtime/audit.py:93, 120-126`）；多個程序靠作業系統的 append | 稽核寫入失敗時的完整性（見 1.3） |
 | session jsonl | 每個 session 一個檔；團隊成員各自一檔 | 沒有鎖，直接 append（`context/session.py:66-71`） | 讀取時會略過寫到一半的最後一行（`:45-49`） |
 | 模型呼叫並行數 | 所有 agent | 每個模型實例一個 `asyncio.Semaphore(max_concurrency)`（`model/client.py`）；分類器有自己的 `Semaphore(1)` | — |
 | MCP 請求 | 同一個 server 的呼叫者 | 每個 client 一把 `asyncio.Lock`（`tools/mcp.py`） | 逾時之後，伺服器端的呼叫可能還在跑 |
@@ -150,8 +149,7 @@ stateDiagram-v2
 | 工具執行 | 迴圈不重試工具 | 早發射的只限唯讀工具（`runtime/executor.py:242-262`） |
 | MCP | 預設 30 秒逾時；不會取消伺服器端的呼叫 | 逾時後重新呼叫，可能讓伺服器端執行兩次（**盲區**） |
 | Hooks（`runtime/hooks.py:372-390`） | 不重試；逾時或例外會變成 `HookOutcome(error=...)` | 不會擋下動作 |
-| 稽核紀錄（`runtime/audit.py:120-132`） | 不重試；只回報第一次失敗，之後安靜略過 | 開啟 required 時，**之後**的呼叫會被拒絕，但已經執行的那一次不會撤回 |
-| penna web 上傳 | 不重試 | 先佔住檔名，再寫稽核紀錄，最後寫內容；任何一步失敗都會刪掉剛建立的檔案 |
+| penna web 上傳 | 不重試 | 先佔住檔名，再寫內容；任何一步失敗都會刪掉剛建立的檔案 |
 
 ### 1.4 不變量（部署後驗證會檢查的項目）
 
@@ -198,7 +196,6 @@ prefilter.py ──> out/slices.json ──> run_small_llm_audit.py ──> out/
 - **附掛模式**：使用 `--url` 和 `--workdir`。只執行不需要假模型的測試（auth、route、上傳競態、邊界、不需要假模型的已知發現檢查、不變量）。
   - 它不會送出 `/stop`，所以不會中斷使用者正在進行的執行。
   - 它會在工作目錄裡建立以 `vh-<執行 id>-` 為前綴的測試檔案，結束時只刪除這些檔案。
-  - 稽核紀錄（如果有開）會多出這些上傳和下載的紀錄。
   - 「沒有新檔案出現」這項檢查只看這次上傳可能產生的檔名，所以使用者同時存檔也不會造成誤判。
 
 | 測試 | 內容 |
@@ -219,7 +216,6 @@ prefilter.py ──> out/slices.json ──> run_small_llm_audit.py ──> out/
 ## 驗證盲區
 
 - **跨程序的競態**（`settings.local.json`、`trust.json`、任務清單）：部署後驗證只測一個 penna web 程序，沒有同時啟動兩個 penna 去寫同一個 `settings.local.json` 或 `trust.json`。
-- **管理員設定檔**：`auditLog` 只能放在系統路徑 `C:\ProgramData\penna\managed-settings.json`。這個工具不會寫入系統路徑，所以稽核寫入失敗的情況只有靜態確認。
 - **真實模型的行為**：自架模式使用假模型，所以測的是 penna web 的協定與狀態機，不測模型會不會亂呼叫工具。
 - **附掛模式**看不到伺服器內部，所以跳過 4 個需要假模型的測試，也跳過 `security_regressions` 裡需要假模型的檢查（deny 規則、字串形式的 `allow` 與 `always`）。
 - **MCP 伺服器在逾時後是否還在執行**、**hook 指令是否冪等**：這兩項取決於使用者自己設定的外部程式。

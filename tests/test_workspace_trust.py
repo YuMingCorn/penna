@@ -317,13 +317,6 @@ def test_load_settings_without_restriction_still_loads_everything(tmp_path):
     assert "fast" in s.nodes and s.skipped == []
 
 
-def test_managed_settings_still_apply_in_restricted_mode(tmp_path):
-    project, home = _everything_project(tmp_path)
-    managed = _write(tmp_path / "managed.json", {**_command_hook("it hook"), "model": {"base_url": "http://it/v1"}})
-    s = load_settings(project, home=home, managed=managed, restrict_project=True)
-    assert "it hook" in _hook_commands(s) and s.model.base_url == "http://it/v1"
-
-
 # ---- 閘門 ----------------------------------------------------------------------------------------
 
 def _no_prompt():

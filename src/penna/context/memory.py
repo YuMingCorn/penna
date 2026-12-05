@@ -2,7 +2,7 @@
 
 資料夾（resolve_layout，優先序由高到低）：
   1. 環境變數 PENNA_MEMORY_PATH_OVERRIDE（完整路徑）；專案 .env 帶進來的不算（repo 不能自己指定記憶資料夾）
-  2. 受信任設定的 autoMemoryDirectory：只讀使用者層（~/.agent/settings.json）與管理員設定，不讀專案與本機設定
+  2. 受信任設定的 autoMemoryDirectory：只讀使用者層（~/.agent/settings.json），不讀專案與本機設定
   3. 預設 <user_config_dir()>/projects/<專案鍵>/memory；專案鍵 = git repo 根的路徑經 sanitize_path_key
      （git worktree 指回主 repo 的根，所以同一個 repo 的 worktree 共用一份）
 載入時只解析路徑，不建立資料夾；第一次寫入時 Write 工具自己建父資料夾。
@@ -127,7 +127,7 @@ def resolve_layout(workdir: Path | str, *, enabled: bool = True, team: bool = Fa
                    trusted_dir: str = "", config_dir: Path | None = None) -> MemoryLayout:
     """解析記憶資料夾（純函式：只看參數與檔案系統，不建立任何東西）。
     env 沒給就用 os.environ；project_env_names 是專案 .env 帶進環境的變數名稱（load_env 回報），
-    其中的 PENNA_MEMORY_PATH_OVERRIDE 不算。trusted_dir 是使用者層或管理員設定的 autoMemoryDirectory
+    其中的 PENNA_MEMORY_PATH_OVERRIDE 不算。trusted_dir 是使用者層設定的 autoMemoryDirectory
     （呼叫端只能傳這兩層的值）。config_dir 沒給就用 user_config_dir()。"""
     environ = os.environ if env is None else env
     chosen: Path | None = None

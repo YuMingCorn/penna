@@ -56,7 +56,7 @@ def test_a_system_exit_from_build_leaves_the_screen_first_then_prints_the_messag
     with start([str(CHILD), "--trust", "--workdir", str(work)], home, work) as term:
         assert term.wait_exit(60) == 1
         tail = after_leaving_the_alternate_screen(term.raw).replace("\r\n", "")
-        assert "管理員設定檔無法使用：測試用的假錯誤" in tail and "所以 penna 不啟動" in tail
+        assert "啟動失敗：測試用的假錯誤" in tail and "所以 penna 不啟動" in tail
 
 
 def test_a_slash_typed_right_after_spawn_gets_its_command_menu_once_startup_is_done(dirs):

@@ -7,11 +7,10 @@
 
 penna is an agent that runs on any OpenAI-compatible chat completions endpoint. The endpoint can be a model on your own machine or network (vLLM, SGLang, Ollama, llama.cpp, LM Studio) or a cloud API. penna sends your request to the model, runs the tools that the model calls, asks you before it changes anything, and shows the work as it happens.
 
-penna started as a coding agent for one developer. It now serves three groups of users:
+penna started as a coding agent for one developer. It now serves two groups of users:
 
 - Developers who want a coding agent on a local or self-hosted model. penna edits files, runs commands, searches code, and uses subagents and git worktrees for larger tasks.
 - Accounting and admin staff. penna reads Excel, Word, PowerPoint, and PDF files, writes Excel and Word files, and runs in a browser with `penna web`.
-- IT staff who deploy it. A managed settings file pins the model and the rules, and an audit log records every tool call.
 
 Each person installs penna on their own computer and connects it to their own model server. Do not run penna as a shared service for many users: the agent would then act with the service account's access to every user's files.
 
@@ -31,7 +30,7 @@ The code is seven subpackages under `src/penna/`. `tests/test_architecture_layer
 User -> cli/app.py, cli/screen.py, cli/web.py -> runtime/loop.query() -> model stream -> typed Event stream
                                                        |                                 |
                                                        +-> permissions, tools,           +-> cli/render.py (Rich + status line)
-                                                           compaction, hooks, audit log  +-> cli/screen.py (default), cli/web.py (penna web)
+                                                           compaction, hooks             +-> cli/screen.py (default), cli/web.py (penna web)
 ```
 
 To learn more, read these two documents (both in Traditional Chinese):
@@ -149,13 +148,13 @@ pip install "penna[test]"                                     # Test dependencie
 ```text
 src/penna/                  Installable Python package
 ├── __init__.py __main__.py Public library API (query, Agent, Event) and CLI entry
-├── runtime/                Agent loop (TurnRunner), the Agent object, typed events, run limits and token budget, hooks, usage ledger, audit log, post-edit checks
+├── runtime/                Agent loop (TurnRunner), the Agent object, typed events, run limits and token budget, hooks, usage ledger, post-edit checks
 ├── model/                  httpx SSE client (vLLM, SGLang, Ollama, llama.cpp), ModelPool, sampling, thinking, classifier
-├── context/                Config, layered and managed settings, prompt profiles, AGENTS.md, skills, memory, compaction, sessions
+├── context/                Config, layered settings, prompt profiles, AGENTS.md, skills, memory, compaction, sessions
 ├── permission/             Six-mode rule engine, protected files, Bash policy, workspace trust gate, git-tree checkpoints
 ├── task/                   File-locked task graph, subagents, background tasks, git worktree isolation
 ├── tools/                  Files, Bash, web, browser, AST symbols, Office documents, spreadsheets, Word output, tasks, MCP
-└── cli/                    CLI, slash commands, InputRouter, Rich renderer, full-screen TUI, color themes, penna web, admin check
+└── cli/                    CLI, slash commands, InputRouter, Rich renderer, full-screen TUI, color themes, penna web
 
 tests/                      Offline test suite: unit, property, cassette, and AST layer tests
 docs/                       Manual, subsystem map, and architecture walkthrough (Traditional Chinese)
@@ -191,8 +190,7 @@ verify-penna/               Code audit and post-deploy verification tool for pen
 | Office documents | `Read` reads `.xlsx`, `.docx`, `.pptx`, and `.pdf` files, and text in Big5 or UTF-16. `WriteSpreadsheet` creates Excel files and `WriteDocument` creates Word files. `UpdateSpreadsheet` writes changes into a copy of a workbook and leaves the source file unchanged. `AggregateCells` computes exact totals, filtered sums, and group subtotals without Bash. | `tools/documents.py`, `tools/spreadsheet.py`, `tools/spreadsheet_update.py`, `tools/spreadsheet_calc.py`, `tools/document_write.py` |
 | Assistant profiles | `profile=office` replaces the coding prompt with one for accounting and admin staff and drops the task and worktree tools. It also sends the four Office tools on every turn, which `coding` loads on demand through `ToolSearch`. `coding` is the default. | `context/prompt.py`, `cli/app.py` |
 | Permission governance | Combines allow, ask, and deny rules, a hard deny list, a read-only command whitelist, and six modes (`default`, `acceptEdits`, `plan`, `bypassPermissions`, `dontAsk`, `auto`). Edits to `.git`, `.env`, `AGENTS.md`, and `.agent/` (except `worktrees/` and `plans/`) ask in `default`, `acceptEdits`, and `auto` mode, and **Always allow** does not cover them. **Always allow** on an ordinary edit adds `Edit(./**)`, which covers only the workspace. | `permission/engine.py`, `model/classifier.py`, `context/settings.py` |
-| Managed settings and audit log | IT places a managed settings file at a fixed path. It pins model and config keys, adds deny rules, disables permission modes, and can require a JSON Lines audit log of every tool call. If the file cannot be read, penna does not start. `penna admin check` validates the file before you deploy it. | `context/settings.py`, `runtime/audit.py`, `cli/admin.py` |
-| Browser UI | `penna web` serves a page on `127.0.0.1` with a random token per launch. It runs the same agent, permission rules, and audit log as the terminal. Uploads and downloads also obey the permission rules. `penna web --shortcut` puts a desktop shortcut for a folder on Windows. | `cli/web.py`, `cli/web_page.py`, `cli/shortcut.py` |
+| Browser UI | `penna web` serves a page on `127.0.0.1` with a random token per launch. It runs the same agent and permission rules as the terminal. Uploads and downloads also obey the permission rules. `penna web --shortcut` puts a desktop shortcut for a folder on Windows. | `cli/web.py`, `cli/web_page.py`, `cli/shortcut.py` |
 | Context compaction | Runs three layers: clears old tool outputs at 64k tokens, summarizes conversation at 100k tokens, and retries once after forced compaction on overflow. | `context/compact.py`, `runtime/loop.py` |
 | Token ledger and status line | Each agent keeps its own usage record, and a subagent's usage adds up into its lead's. Renders a live single-line status bar in TTY mode and omits ANSI control codes in pipes. | `runtime/usage.py`, `cli/render.py`, `cli/app.py` |
 | Interactive CLI input | Uses a single stdin owner (`InputRouter`) with arrow-key choice menus, `/` command completion, `/menu`, and exact non-TTY fallback when stdin is piped. While a request runs, an input line stays open at the bottom: lines sent with Enter become steering input for the next turn, and a permission prompt or AskUser form that appears takes the terminal over (the typed draft is kept, and keys pressed in the first 0.5 s do not answer it). | `cli/input_layer.py`, `cli/steering.py`, `cli/commands.py` |
@@ -201,7 +199,7 @@ verify-penna/               Code audit and post-deploy verification tool for pen
 | Hooks | Supports six lifecycle events (`before_tool`, `after_tool`, `after_edit`, `on_stop`, `on_error`, `on_permission_denied`) through `settings.json` hooks of type `command`, `http`, or `prompt` (one model call), or Python callbacks. Every hook has a time limit. Exit code 2 or `{"decision": "block"}` blocks the action. | `runtime/hooks.py` |
 | Tasks and worktrees | Stores file-locked dependency graphs in `.agent/tasks/`, runs one-shot subagents in the foreground or the background, and isolates `isolation=worktree` tasks in dedicated git branches. | `task/store.py`, `task/subagent.py`, `task/runner.py`, `task/worktree.py` |
 
-[docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) describes every environment variable, the managed settings file, the audit log, the profiles, the Office tools, and `penna web` in detail (in Traditional Chinese).
+[docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) describes every environment variable, the profiles, the Office tools, and `penna web` in detail (in Traditional Chinese).
 
 ### CLI flags and slash commands
 
@@ -213,13 +211,10 @@ Flags: `--init`, `-p` / `--print`, `--output-format text|json|stream-json`, `--w
 | `penna config [list|get|set|reset] ...` | Runs `/config` without a model connection. |
 | `penna skills [name|add <source>|remove <name>]` | Lists, installs, or removes skills. |
 | `penna web [--port N] [--no-browser] [--shortcut]` | Runs penna in the browser on this computer. `--shortcut` creates a desktop shortcut on Windows. |
-| `penna admin check [file]` | Validates a managed settings file without a model connection. It exits with code `1` when the file has a problem. |
 
 Single-shot mode (`-p`) runs without interactive prompts and denies any tool call that requires confirmation. A folder that has no project command hooks, no project MCP servers and no model-endpoint override opens with no trust question. A folder that has any of them and is not yet trusted opens in restricted mode: penna skips those project items, prints one notice on stderr that says how to trust the folder, and chat and file work run as usual. Pass `--trust` (or set `AGENT_TRUST=1`) to load them in non-interactive mode. The trust list lives in `~/.penna/trust.json` (`PENNA_HOME` moves it). It exits with code `0` on `end_turn` and `1` otherwise.
 
 Interactive mode registers its slash commands with the `@command` decorator in `src/penna/cli/commands.py`. Type `/help` for the full list; `test_commands.py::test_help_lists_every_handler` checks that it lists every handler.
-
-When a managed settings file sets `allowManagedPermissionRulesOnly`, `/allow` and **Always allow** have no effect, and the confirmation prompt does not offer **Always allow**.
 
 Permission modes (rule checks always run before the mode default):
 
@@ -231,8 +226,6 @@ Permission modes (rule checks always run before the mode default):
 | `bypassPermissions` | Allows all tool calls except deny rules and the hard deny list. |
 | `dontAsk` | Allows tool calls without prompting while still emitting `PermissionDecision` events. |
 | `auto` | Routes prompts to an independent LLM classifier (`model/classifier.py`) and falls back to asking on timeout or `ASK`. Edits to protected files never go to the classifier. |
-
-A managed settings file can disable any mode except `default` and `plan`. penna then treats a disabled mode as `default`.
 
 ### Python library
 
@@ -262,7 +255,7 @@ async def main():
 asyncio.run(main())
 ```
 
-An `Agent` has three parts. `agent.config` (`RunConfig`) is the frozen settings: permission mode, turn limit, token budget, and run limits; change it with `agent.reconfigure(...)`. `agent.services` (`RuntimeServices`) holds what the whole agent tree shares: permissions, hooks, the model pool, background work, checkpoints, and the audit log. `agent.scope` (`AgentScope`) holds what each agent owns: its working directory, model, tools, session, and usage. The manual lists the `use_project`, `use_tasks`, `enable_subagents`, `use_browser`, and `use_worktrees` helpers.
+An `Agent` has three parts. `agent.config` (`RunConfig`) is the frozen settings: permission mode, turn limit, token budget, and run limits; change it with `agent.reconfigure(...)`. `agent.services` (`RuntimeServices`) holds what the whole agent tree shares: permissions, hooks, the model pool, background work, and checkpoints. `agent.scope` (`AgentScope`) holds what each agent owns: its working directory, model, tools, session, and usage. The manual lists the `use_project`, `use_tasks`, `enable_subagents`, `use_browser`, and `use_worktrees` helpers.
 
 ### Upgrading from 0.0.21 or earlier
 
@@ -315,7 +308,7 @@ Push a tag such as `v0.0.74` to publish a release. [.github/workflows/release.ym
 
 | Document | Purpose |
 |---|---|
-| [docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) | Package manual covering installation, inference engines, environment variables, permission rules, managed settings, the audit log, Office files, `penna web`, hooks, model failover, run limits, the session log and crash recovery, and the Python API. |
+| [docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) | Package manual covering installation, inference engines, environment variables, permission rules, Office files, `penna web`, hooks, model failover, run limits, the session log and crash recovery, and the Python API. |
 | [docs/penna-subsystems.zh-TW.md](docs/penna-subsystems.zh-TW.md) | Where the common agent subsystems (Engine, Tools, Skills, Plugins, Permissions, Hooks, Commands, MCP, Memory, Coordinator) live in penna, and which of them penna does not have. |
 | [docs/penna-architecture-six-subsystems.html](docs/penna-architecture-six-subsystems.html) | The query loop, tools, tasks, state, memory, and hooks, built up one subsystem at a time in diagrams, with one real run from [docs/penna-architecture-demo.py](docs/penna-architecture-demo.py). |
 | [verify-penna/README.md](verify-penna/README.md) | The code audit and post-deploy verification tool for `penna web`, and its findings. |

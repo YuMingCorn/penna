@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
-import pytest
+import io
 
+import pytest
+from rich.console import Console
+
+from penna.cli.app import build, parse_args
+from penna.context.config import LoadedEnv
 from penna.context.session import Session
 from penna.runtime.loop import query
 from penna.tools import default_tools
 
 from .fake import FakeModel, text
-from .test_managed_settings import _build, managed  # noqa: F401
 from .agent_factory import make_agent, scoped_engine
+
+
+def _build(tmp_path, monkeypatch):
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
+    return build(parse_args(["--workdir", str(tmp_path / "repo")]), Console(file=io.StringIO(), force_terminal=False))
 
 
 def names(schemas: list[dict]) -> set[str]:
@@ -40,7 +49,7 @@ async def test_the_model_never_sees_a_denied_tool(tmp_path):
     assert "Bash" not in sent and "BashOutput" not in sent and "Read" in sent
 
 
-def test_office_profile_has_no_task_or_worktree_tools(tmp_path, managed, monkeypatch):  # noqa: F811
+def test_office_profile_has_no_task_or_worktree_tools(tmp_path, monkeypatch):
     (tmp_path / "repo").mkdir()
     monkeypatch.setenv("AGENT_PROFILE", "office")
     office, _ = _build(tmp_path, monkeypatch)

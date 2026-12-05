@@ -267,33 +267,6 @@ def test_a_missing_resume_id_prints_the_error_on_the_main_screen_and_exits_2(wor
     assert "no-such-session.jsonl" in re.sub(r"\x1b\[[0-9;]*m|\r\n", "", main_screen)      # 折行與顏色碼拿掉之後
 
 
-def _managed(tmp_path: Path, monkeypatch, content: str) -> None:
-    path = tmp_path / "managed-settings.json"
-    path.write_text(content, encoding="utf-8")
-    monkeypatch.setattr("penna.context.settings.managed_settings_path", lambda: path)
-
-
-def test_a_broken_managed_settings_file_closes_the_screen_and_stops_with_the_message(work, tmp_path, monkeypatch):
-    _managed(tmp_path, monkeypatch, '{"permissions": {"deny": "WebFetch"}}')
-    term, output = recording_output()
-    run = Launch(monkeypatch, work, output=output).go()
-    assert "管理員設定檔無法使用" in run.code and "所以 penna 不啟動" in run.code    # 訊息交給直譯器印在主畫面，結束碼 1
-    assert run.screen.closed
-    assert_restored(term, sync=False)
-
-
-def test_a_required_audit_log_that_cannot_be_written_closes_the_screen_and_stops_with_the_message(
-        work, tmp_path, monkeypatch):
-    blocker = tmp_path / "blocker"
-    blocker.write_text("a file, not a folder", encoding="utf-8")
-    _managed(tmp_path, monkeypatch, json.dumps({"auditLog": {"path": str(blocker / "audit.jsonl"), "required": True}}))
-    term, output = recording_output()
-    run = Launch(monkeypatch, work, output=output).go()
-    assert "管理員要求一定要有稽核紀錄" in run.code
-    assert run.screen.closed
-    assert_restored(term, sync=False)
-
-
 # ---- .env：和以前一樣在 build() 之前生效，名稱也照舊記進 dotenv_names ----
 
 def _user_env(monkeypatch, tmp_path: Path, text: str) -> None:

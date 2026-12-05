@@ -524,10 +524,6 @@ async def play(args: argparse.Namespace, k: int, out_dir: Path) -> dict[str, Any
             record["server_busy_at_start"] = True
             log("WARNING: server still busy at start; this run is contaminated")
         with isolated_env(root, work, extra) as env:
-            from penna.context import settings as settings_mod
-            for name in ("managed_settings_path",):   # 這台機器的管理員設定檔不能影響量測
-                if hasattr(settings_mod, name):
-                    setattr(settings_mod, name, lambda root=root, name=name: root / f"no-{name}.json")
             cli_args = parse_args(["--workdir", str(work), "--base-url", args.base_url, "--model", args.model,
                                    "--mode", "bypassPermissions", "--trust"])
             cli_args.restricted = False

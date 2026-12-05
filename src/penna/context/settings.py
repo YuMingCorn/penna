@@ -14,7 +14,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -30,16 +29,6 @@ PROJECT_SCOPES: tuple[str, ...] = ("project", "local")   # 專案資料夾裡的
 # 存在 "model" 區塊的設定鍵，以及 load_settings 認得的各種別名（reset 時一併清掉）
 _MODEL_BLOCK_KEYS = {"model": ("name", "model"), "base_url": ("base_url", "baseUrl", "url", "ip", "host", "port"),
                      "api_key": ("api_key", "apiKey"), "context_tokens": ("context_tokens", "contextTokens")}
-
-
-def managed_settings_path() -> Path:
-    """管理員放的強制設定檔：優先序最高，使用者的設定、命令列旗標與 /config 都蓋不過它。
-    位置寫死，不讀環境變數（包括 %ProgramData%），否則使用者指向空檔案就能繞過。"""
-    if sys.platform == "win32":
-        return Path(r"C:\ProgramData\penna\managed-settings.json")
-    if sys.platform == "darwin":
-        return Path("/Library/Application Support/penna/managed-settings.json")
-    return Path("/etc/penna/managed-settings.json")
 
 
 def settings_files(workdir: Path, home: Path | None = None) -> list[Path]:
@@ -80,7 +69,7 @@ class Settings:
     allow: list[str] = field(default_factory=list)
     ask: list[str] = field(default_factory=list)
     deny: list[str] = field(default_factory=list)
-    # allow / ask / deny 每一筆規則來自哪個設定檔範圍（managed、user、project、local），和上面三個清單逐筆對應
+    # allow / ask / deny 每一筆規則來自哪個設定檔範圍（user、project、local），和上面三個清單逐筆對應
     rule_sources: dict[str, list[str]] = field(default_factory=lambda: {"allow": [], "ask": [], "deny": []})
     default_mode: str | None = None
     model: ModelSettings = field(default_factory=ModelSettings)
@@ -95,20 +84,8 @@ class Settings:
     errors: list[str] = field(default_factory=list)
     config: dict[str, Any] = field(default_factory=dict)
     config_scopes: dict[str, str] = field(default_factory=dict)
-    managed_path: Path | None = None
-    disabled_modes: set[str] = field(default_factory=set)
-    managed_values: dict[str, Any] = field(default_factory=dict)
-    managed_rules_only: bool = False
-    audit_log: str = ""
-    audit_required: bool = False
-    managed_error: str = ""   # 管理員設定檔讀不懂：penna 拒絕啟動
     skipped: list[RiskItem] = field(default_factory=list)   # restrict_project 時略過的專案風險項目
-    auto_memory_directory: str = ""   # autoMemoryDirectory：只認使用者與管理員的設定檔（專案層的忽略並警告）
-
-    @property
-    def managed_keys(self) -> set[str]:
-        """被管理員設定檔固定的設定鍵（/config set 不能改）。"""
-        return set(self.managed_values)
+    auto_memory_directory: str = ""   # autoMemoryDirectory：只認使用者的設定檔（專案層的忽略並警告）
 
     def saved_value(self, key: str) -> Any:
         """設定鍵在設定檔裡的有效值（高優先範圍勝出）；沒存過回傳 None。"""
@@ -141,25 +118,6 @@ def _read_config_block(s: Settings, block: Any, path: Path, scope: str) -> None:
         s.config_scopes[key] = scope
 
 
-def _read_disabled_modes(s: Settings, perms: dict[str, Any], path: Path) -> None:
-    raw = perms.get("disabledModes") or []
-    if not isinstance(raw, list):
-        s.errors.append(f"{path}: disabledModes 必須是模式清單")
-        raw = []
-    names = [str(m) for m in raw] + (["bypassPermissions"] if perms.get("disableBypassPermissionsMode") else [])
-    from ..permission.engine import normalize_mode
-    for name in names:
-        try:
-            mode = normalize_mode(name)
-        except ValueError:
-            s.errors.append(f"{path}: disabledModes 裡的 {name!r} 不是權限模式")
-            continue
-        if mode in ("default", "plan"):
-            s.errors.append(f"{path}: 不能停用 {mode} 模式")
-        else:
-            s.disabled_modes.add(mode)
-
-
 def _endpoint_from_dict(d: dict[str, Any]) -> str:
     """從設定物件取出端點位址：支援 base_url / baseUrl / url / ip / host (+ port)。"""
     from ..context.config import normalize_base_url
@@ -181,10 +139,10 @@ def _merge_mcp_servers(s: Settings, raw: Any) -> None:
 
 
 def _read_memory_directory(s: Settings, raw: Any, path: Path, scope: str) -> None:
-    """autoMemoryDirectory 決定模型能不經詢問寫入的資料夾，所以只有使用者自己與管理員的設定檔算數；
-    專案與本機專案設定檔（來路不明的 repo 可以夾帶）一律忽略，並警告一次。後讀的層優先（管理員最後）。"""
+    """autoMemoryDirectory 決定模型能不經詢問寫入的資料夾，所以只有使用者自己的設定檔算數；
+    專案與本機專案設定檔（來路不明的 repo 可以夾帶）一律忽略，並警告一次。"""
     if scope in PROJECT_SCOPES:
-        s.errors.append(f"{path}: autoMemoryDirectory 只在使用者或管理員的設定檔有效，專案設定檔裡的這一項已忽略")
+        s.errors.append(f"{path}: autoMemoryDirectory 只在使用者的設定檔有效，專案設定檔裡的這一項已忽略")
     elif isinstance(raw, str) and raw.strip():
         s.auto_memory_directory = raw.strip()
     else:
@@ -251,8 +209,6 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
     models_block = raw_models if isinstance(raw_models, dict) else {}
     raw_nodes = models_block.get("nodes")
     if isinstance(raw_nodes, dict):
-        if scope == "managed":
-            s.nodes.clear()
         for nname, ncfg in raw_nodes.items():
             if isinstance(ncfg, dict):
                 s.nodes[str(nname).strip()] = dict(ncfg)
@@ -270,50 +226,6 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
     if isinstance(raw_fb, list):
         s.fallback_order = [str(x).strip() for x in raw_fb if str(x or "").strip()]
     _merge_mcp_servers(s, data.get("mcpServers") or data.get("mcp_servers"))
-
-
-ENDPOINT_KEYS = ("base_url", "model", "api_key")
-
-
-def _apply_managed(s: Settings, data: dict[str, Any], path: Path, workdir: Path) -> None:
-    """管理員設定檔：另外讀成一份，記下它固定的值，並讓這些值蓋過其他範圍的同名設定。"""
-    m = Settings()
-    _read_layer(m, data, path, "managed", workdir)
-    perms = data.get("permissions") or {}
-    s.managed_path = path
-    _read_disabled_modes(s, perms, path)
-    s.managed_values = {k: m.saved_value(k) for k in m.config_scopes}
-    for key, value in s.managed_values.items():
-        s.config[key] = value
-        s.config_scopes[key] = "managed"
-    if "permission_mode" in s.managed_values:
-        s.default_mode = str(s.managed_values["permission_mode"])
-    if any(k in s.managed_values for k in ENDPOINT_KEYS) and not m.nodes and s.nodes:
-        s.errors.append(f"管理員設定檔固定了模型端點，略過使用者設定的模型節點：{', '.join(s.nodes)}")
-        s.nodes.clear()
-        s.routing.clear()
-    raw_audit = data.get("auditLog")
-    if isinstance(raw_audit, dict):
-        required = raw_audit.get("required", False)
-        if not isinstance(required, bool):   # "true"（字串）不能被當成 False 悄悄關掉
-            raise SettingsFormatError("auditLog.required 必須是 true 或 false")
-        s.audit_required = required
-        raw_audit = raw_audit.get("path")
-        if raw_audit is None:
-            raise SettingsFormatError("auditLog 缺少 path")
-    if isinstance(raw_audit, str) and raw_audit.strip():
-        s.audit_log = raw_audit.strip()
-    elif raw_audit is not None:
-        raise SettingsFormatError("auditLog 必須是檔案路徑")
-    # 兩個開關放在最上層或 permissions 裡都算，IT 放錯位置也不會默默失效
-    if data.get("allowManagedPermissionRulesOnly") or perms.get("allowManagedPermissionRulesOnly"):
-        s.managed_rules_only = True
-        s.allow, s.ask = list(m.allow), list(m.ask)
-        s.rule_sources["allow"] = list(m.rule_sources["allow"])
-        s.rule_sources["ask"] = list(m.rule_sources["ask"])
-    if data.get("allowManagedHooksOnly") or perms.get("allowManagedHooksOnly"):
-        s.hooks = list(m.hooks)
-        s.post_edit_checks = list(m.post_edit_checks)   # 編輯後檢查一樣會執行指令
 
 
 class SettingsFormatError(ValueError):
@@ -474,21 +386,11 @@ def _strip_project_risks(data: dict[str, Any], path: Path) -> tuple[dict[str, An
     return _strip_unprompted_mode(_strip_project_allow(safe, source, items), source, items), items
 
 
-def _fail_closed(s: Settings, error: str) -> None:
-    """管理員設定檔讀不懂時從嚴：關掉不詢問的模式，並記下錯誤讓 CLI 拒絕啟動
-    （否則 deny 規則、固定端點與必要的稽核紀錄都會悄悄消失）。"""
-    s.managed_error = error
-    s.disabled_modes |= {"bypassPermissions", "dontAsk", "auto"}
-
-
-def load_settings(workdir: Path, home: Path | None = None, managed: Path | None = None,
-                  restrict_project: bool = False) -> Settings:
+def load_settings(workdir: Path, home: Path | None = None, restrict_project: bool = False) -> Settings:
     """讀取所有層的設定。restrict_project：專案層（project、local 與 mcp.json）不載入啟動風險項目
-    （見 _strip_project_risks），略過了什麼記在 skipped；使用者層與管理員設定不受影響。"""
+    （見 _strip_project_risks），略過了什麼記在 skipped；使用者層不受影響。"""
     s = Settings()
-    managed = managed or managed_settings_path()
-    layers = [*zip(SCOPES, settings_files(Path(workdir), home)), ("managed", managed)]
-    for scope, path in layers:
+    for scope, path in zip(SCOPES, settings_files(Path(workdir), home)):
         if not path.is_file():
             continue
         try:
@@ -498,20 +400,11 @@ def load_settings(workdir: Path, home: Path | None = None, managed: Path | None 
             skipped: list[RiskItem] = []
             if restrict_project and scope in PROJECT_SCOPES:
                 data, skipped = _strip_project_risks(data, path)
-            before = len(s.errors)
             _read_layer(s, data, path, scope, Path(workdir))
-            if scope == "managed":
-                _apply_managed(s, data, path, Path(workdir))
-                # 未知設定鍵只警告：新版的管理員設定檔發到還沒更新的電腦時，不該讓 penna 開不起來
-                problems = [e for e in s.errors[before:] if e.startswith(f"{path}:") and "未知設定鍵" not in e]
-                if problems:   # 管理員設定檔裡任何一處讀不懂（例如打錯的模式名稱）都不能默默略過
-                    raise SettingsFormatError("；".join(p.removeprefix(f"{path}: ") for p in problems))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, SettingsFormatError, RecursionError) as e:
             if isinstance(e, RecursionError):
                 e = SettingsFormatError("JSON 巢狀層數太深")
             s.errors.append(f"{path}: {e}")
-            if scope == "managed":
-                _fail_closed(s, f"{path}: {e}")
             continue
         s.skipped.extend(skipped)
     mcp_file = Path(workdir) / ".agent" / "mcp.json"

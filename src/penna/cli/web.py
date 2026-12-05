@@ -1,6 +1,6 @@
 """penna web：每個人在自己的電腦上用瀏覽器操作 penna。
 
-伺服器只聽 127.0.0.1，和終端機版共用同一個 agent、權限引擎、管理員設定檔與稽核紀錄。
+伺服器只聽 127.0.0.1，和終端機版共用同一個 agent 與權限引擎。
 需要確認的工具呼叫會送到瀏覽器，等使用者按下允許或拒絕。
 
 其他網站也能叫瀏覽器送請求到 127.0.0.1，所以每個請求都要：
@@ -269,30 +269,15 @@ class WebApp:
             raise HttpError(404 if req.path not in {p for _, p in routes} else 405, f"no route {req.method} {req.path}")
         return handler
 
-    # ── 檔案：使用者自己的動作，一樣受 deny 規則限制，並寫稽核紀錄 ──────────
+    # ── 檔案：使用者自己的動作，一樣受 deny 規則限制 ──────────
 
     @property
     def workdir(self) -> Path:
         return self.agent.scope.workdir
 
-    def _audit_ready(self) -> None:
-        audit = self.agent.services.audit
-        if audit is not None and audit.required and audit.failed:
-            raise HttpError(403, "稽核紀錄寫不進去，為了安全先停止動作。請通知 IT，處理後重新開啟 penna")
-
-    def _audit(self, tool: str, name: str, decision: str, by: str, reason: str = "", error: bool = False) -> None:
-        audit = self.agent.services.audit
-        if audit is None:
-            return
-        self._audit_ready()
-        audit.tool_call(session=self.agent.scope.session.id, agent="user", workdir=str(self.workdir), model="",
-                        tool=tool, args={"file_path": name}, decision=decision, by=by, reason=reason, is_error=error)
-        self._audit_ready()
-
-    def _check(self, tool: str, probe: Tool, name: str) -> None:
+    def _check(self, probe: Tool, name: str) -> None:
         d = self.agent.services.permissions.check(self.agent.check_scope(), probe, {"file_path": name})
         if d.verdict == "deny":   # ask 不擋：這是使用者自己在瀏覽器按的
-            self._audit(tool, name, "deny", d.source, d.reason, error=True)
             raise HttpError(403, f"權限規則不允許這個動作：{d.reason}")
 
     def _visible(self, name: str) -> bool:
@@ -321,7 +306,7 @@ class WebApp:
 
     async def _download(self, req, reader, writer) -> None:
         name = plain_file_name(req.query.get("name", ""))
-        self._check("WebDownload", READ_PROBE, name)
+        self._check(READ_PROBE, name)
         path = self.workdir / name
         if not path.is_file():
             raise HttpError(404, f"資料夾裡沒有 {name}")
@@ -329,14 +314,13 @@ class WebApp:
         if canonical is None:
             raise HttpError(403, f"{name} 指向資料夾以外的位置，不提供下載")
         name = plain_file_name(canonical)
-        self._check("WebDownload", READ_PROBE, name)
+        self._check(READ_PROBE, name)
         path = self.workdir / name
         try:
             data = path.read_bytes()
         except OSError as e:   # Excel 開著活頁簿時會鎖住檔案
             raise HttpError(409, f"讀不到 {name}。如果它正開在 Excel 或其他程式裡，請先關掉再試一次"
                                  f"（{e.strerror or e}）") from e
-        self._audit("WebDownload", name, "allow", "user")
         await send(writer, 200, data, "application/octet-stream",
                    {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
 
@@ -350,20 +334,14 @@ class WebApp:
             raise HttpError(409, f"無法存放 {name}（{e.strerror or e}）") from e
         try:
             with file:
-                self._audit("WebUpload", name, "allow", "user")
                 file.write(body)
-        except HttpError:
-            path.unlink(missing_ok=True)
-            raise
         except OSError as e:
             path.unlink(missing_ok=True)
-            self._audit("WebUpload", name, "allow", "user", f"寫入失敗：{e.strerror or e}", error=True)
             raise HttpError(409, f"無法存放 {name}（{e.strerror or e}）") from e
 
     async def _upload(self, req, reader, writer) -> None:
         name = plain_file_name(unquote(req.headers.get("x-filename", "")))
-        self._check("WebUpload", UPLOAD_PROBE, name)
-        self._audit_ready()
+        self._check(UPLOAD_PROBE, name)
         self._store_upload(name, req.body)
         await send(writer, 200, {"name": name, "size": len(req.body)})
 

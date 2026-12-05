@@ -1,15 +1,15 @@
+"""Redaction of passwords and tokens in command text (utils/redact.py), which scrub_error_text relies on:
+every planted secret form is hidden, ordinary commands are left alone, and the work is idempotent and bounded."""
+
 from __future__ import annotations
 
-import itertools
-import json
 import time
-from pathlib import Path
 
 import pytest
 from hypothesis import HealthCheck, Phase, given, settings
 from hypothesis import strategies as st
 
-from penna.runtime.audit import AuditLog, audit_target, redact
+from penna.utils.redact import redact
 
 PROPS = settings(max_examples=100, deadline=None, derandomize=True, database=None,
                  suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])
@@ -18,9 +18,6 @@ TIMING = settings(max_examples=12, deadline=None, derandomize=True, database=Non
 
 ALNUM = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 UPPER_DIGITS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-LOGGED_FIELDS = ("file_path", "path", "command", "url", "pattern", "glob", "query", "action", "name",
-                 "subagent_type", "task_id", "branch")
-NEVER_LOGGED_FIELDS = ("content", "old_string", "new_string", "description", "text", "prompt", "body")
 
 credential = st.text(alphabet=ALNUM, min_size=8, max_size=24).filter(lambda s: any(not c.islower() for c in s[1:]))
 credential_with_at = st.tuples(credential, credential).map("@".join)
@@ -125,24 +122,7 @@ mixed_text = st.lists(st.one_of(secret_form_text, benign_commands(), junk_text),
 
 PATHOLOGICAL_UNITS = ["a-", "a.", "a=", "-p", "pass ", "token ", "mysql ", "zip -", "'\"", "://a:", "/user:x ", "x:y ",
                       "a_", "AB-", "0-"]
-SURROGATES = ["\ud800", "\udbff", "\udc00", "\udfff"]
 
-
-_FILES = itertools.count()
-
-
-@pytest.fixture(scope="module")
-def audit_folder(tmp_path_factory) -> Path:
-    return tmp_path_factory.mktemp("audit")
-
-
-def logged_row(folder: Path, args: dict, reason: str = "") -> tuple[dict, str]:
-    path = folder / f"audit-{next(_FILES)}.jsonl"
-    problem = AuditLog(path).tool_call(session="s", agent="lead", workdir="w", model="m", tool="Bash", args=args,
-                                       decision="allow", by="default", reason=reason, is_error=False)
-    assert problem == ""
-    line = path.read_text(encoding="utf-8")
-    return json.loads(line), line
 
 
 def cpu_seconds(work) -> float:
@@ -158,27 +138,7 @@ def test_planted_secret_never_survives_redaction_in_any_command_form(cases, befo
         text_in = " ; ".join([*before, form_in, *after])
         text_out = " ; ".join([*before, form_out, *after])
         assert redact(text_in) == text_out
-        assert audit_target({"command": text_in}) == {"command": text_out}
         assert secret not in redact(text_in)
-
-
-@settings(PROPS, max_examples=40)
-@given(secret_sets(), st.integers(0, len(SECRET_FORMS) - 1), st.sampled_from(LOGGED_FIELDS), surrounding)
-def test_planted_secret_never_reaches_the_audit_line_in_any_field_or_the_reason(audit_folder, cases, index, field, before):
-    form_in, form_out, secret = cases[index]
-    text_in, text_out = " ; ".join([*before, form_in]), " ; ".join([*before, form_out])
-    row, line = logged_row(audit_folder, {field: text_in}, reason=text_in)
-    assert row["target"][field] == text_out
-    assert row["reason"] == text_out
-    assert secret not in line
-
-
-@PROPS
-@given(benign_commands(), surrounding)
-def test_ordinary_commands_are_logged_unchanged(command, before):
-    text = " ; ".join([*before, command])
-    assert redact(text) == text
-    assert audit_target({"command": text}) == {"command": text}
 
 
 @PROPS
@@ -196,56 +156,55 @@ def test_redaction_cpu_time_is_bounded_on_pathological_text(units, length, tail)
     assert cpu_seconds(lambda: redact(text)) < 1.0
 
 
-@TIMING
-@given(st.sampled_from(PATHOLOGICAL_UNITS), st.integers(60_000, 150_000))
-def test_audit_target_cpu_time_does_not_grow_with_field_length(unit, length):
-    text = unit * (length // len(unit)) + " DB_PASS=Hunter22"
-    assert cpu_seconds(lambda: audit_target({"command": text, "url": text})) < 0.3
+@pytest.mark.parametrize("command, leaked", [
+    ("curl -H 'Authorization: Bearer sk-SECRET1234567' https://x/?token=abc123", ["SECRET1234567", "abc123"]),
+    ("mysql -u root --password=Hunter22 db", ["Hunter22"]),
+    ("git clone https://bob:pa55word@git.corp/x.git", ["pa55word"]),
+    ("export API_KEY=ghp_abcdefgh12345678", ["abcdefgh12345678"]),
+])
+def test_secrets_in_commands_are_redacted(command, leaked):
+    out = redact(command)
+    assert all(s not in out for s in leaked) and "***" in out
 
 
-@PROPS
-@given(st.dictionaries(st.sampled_from([*LOGGED_FIELDS, *NEVER_LOGGED_FIELDS]),
-                       st.one_of(st.text(max_size=40), st.integers(), st.booleans(), st.none(),
-                                 st.lists(st.integers(), max_size=3)), max_size=8))
-def test_audit_target_records_only_target_fields_and_keeps_them_short(args):
-    out = audit_target(args)
-    assert set(out) == {k for k in args if k in LOGGED_FIELDS and args[k] is not None and args[k] != ""}
-    assert all(len(v) <= 501 for v in out.values())
+@pytest.mark.parametrize("text, expected", [
+    ("cat skeleton_template.txt", "cat skeleton_template.txt"),
+    ("ssh-keygen -f sk_maintenance_2024", "ssh-keygen -f sk_maintenance_2024"),
+    ("ssh -p 22 host", "ssh -p 22 host"),
+    ("docker run -p 8080:80 img", "docker run -p 8080:80 img"),
+    ("git log --author=bob", "git log --author=bob"),
+    ("curl -u admin:hunter2 http://x", "curl -u admin:*** http://x"),
+    ("mysql -u root -pS3cretPass db", "mysql -u root -p*** db"),
+    ("sshpass -p hunter22 ssh h", "sshpass -p *** ssh h"),
+    ("DB_PASS=hunter22 ./run", "DB_PASS=*** ./run"),
+    (r"net use Z: \srv\s /user:bob Pa55w0rd", r"net use Z: \srv\s /user:bob ***"),
+    ('PASSWORD="my secret pass here" x', "PASSWORD=*** x"),
+    ("git clone https://u:p@ss@host/r", "git clone https://u:***@host/r"),
+    ("AKIAABCDEFGHIJKLMNOP", "AKIA***"),
+    ("grep basic configuration docs", "grep basic configuration docs"),
+    ("grep -r token handling src", "grep -r token handling src"),
+    ('curl -H "Authorization: Basic dXNlcjpwYXNz"', 'curl -H "Authorization: Basic ***"'),
+    ("curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.x.y'", "curl -H 'Authorization: Bearer ***'"),
+    ("docker login -u u -p secretpw", "docker login -u u -p ***"),
+    ("az login -p secretvalue", "az login -p ***"),
+    ("7z a -pSecret123 x.7z", "7z a -p*** x.7z"),
+    ("sqlcmd -U sa -P Pass123", "sqlcmd -U sa -P ***"),
+    ("redis-cli -a mypassword", "redis-cli -a ***"),
+    ("unzip -P pw x.zip", "unzip -P *** x.zip"),
+    ("zip -rP pw a.zip b", "zip -rP *** a.zip b"),
+    ("zip -9rP secret o.zip d", "zip -9rP *** o.zip d"),
+    ("smbclient -U bob%pass123 //h/s", "smbclient -U bob%*** //h/s"),
+    ("aws configure set aws_secret_access_key abcdEFGH1234", "aws configure set aws_secret_access_key ***"),
+    ("mysql -p'my pass' db", "mysql -p*** db"),
+    ("mysql -P 3306 db", "mysql -P 3306 db"),
+    ("sort -u file:2", "sort -u file:2"),
+    ("zip -r out.zip dir", "zip -r out.zip dir"),
+])
+def test_redaction_hides_passwords_but_keeps_file_names(text, expected):
+    assert redact(text) == expected
 
 
-@settings(PROPS, max_examples=40)
-@given(st.sampled_from(NEVER_LOGGED_FIELDS), credential, st.sampled_from(["command", "path", "url"]))
-def test_free_text_fields_are_never_written_to_the_audit_line(audit_folder, field, marker, kept):
-    row, line = logged_row(audit_folder, {field: f"內容 {marker}", kept: "ls"})
-    assert marker not in line and row["target"] == {kept: "ls"}
-
-
-@settings(PROPS, max_examples=40)
-@given(st.text(alphabet=st.characters(blacklist_categories=("Cs",)), max_size=60),
-       st.sampled_from(LOGGED_FIELDS))
-def test_any_unicode_text_is_written_without_error(audit_folder, text, field):
-    row, _ = logged_row(audit_folder, {field: text}, reason=text)
-    assert isinstance(row["target"], dict)
-
-
-@settings(TIMING)
-@given(st.integers(0, 300), st.integers(1100, 1500), st.sampled_from(["TOKEN", "API_KEY", "DB_PASS"]),
-       st.sampled_from(['"', "'"]), st.sampled_from(["assignment", "url"]))
-def test_secret_cut_by_the_field_limit_does_not_leak(pad, secret_length, name, quote, form):
-    secret = ("Ab1" * secret_length)[:secret_length]
-    padding = "x" * pad
-    text = (f'{padding} export {name}={quote}{secret}{quote}' if form == "assignment"
-            else f"{padding} git clone https://bob:{secret}@git.corp/x.git")
-    out = audit_target({"command": text})["command"]
-    assert secret[:12] not in out
-
-
-@settings(TIMING)
-@given(st.sampled_from(SURROGATES), st.text(alphabet="abc 123", max_size=10), st.sampled_from(["command", "path", "reason"]))
-def test_logging_never_raises_for_a_lone_surrogate_in_the_arguments(audit_folder, surrogate, around, where):
-    text = around + surrogate + around
-    log = AuditLog(audit_folder / f"audit-{next(_FILES)}.jsonl")
-    result = log.tool_call(session="s", agent="lead", workdir="w", model="m", tool="Bash",
-                           args={} if where == "reason" else {where: text}, decision="allow", by="default",
-                           reason=text if where == "reason" else "", is_error=False)
-    assert isinstance(result, str)
+def test_a_very_long_command_is_redacted_quickly():
+    started = time.perf_counter()
+    out = redact("a-" * 50_000 + " DB_PASS=hunter22")
+    assert time.perf_counter() - started < 1 and "hunter22" not in out

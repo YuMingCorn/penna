@@ -206,7 +206,7 @@ def _node_from_entry(nname: str, entry: dict[str, Any], cfg: "Config", errors: l
 def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] | None = None) -> ModelNodeConfig:
     """預設節點（default）設定的唯一來源：app 與 ModelPool.from_settings 都只從這裡拿它，不在別處另外建。
 
-    位址、模型與金鑰的優先序：管理員設定檔、命令列旗標、設定檔的 models 與 config 區塊（這些都已經併在 cfg 裡，
+    位址、模型與金鑰的優先序：命令列旗標、設定檔的 models 與 config 區塊（這些都已經併在 cfg 裡，
     cfg.endpoint_explicit 記著哪些欄位來自它們）高於設定檔的 models.nodes.default，它又高於環境變數。
     引擎：節點自己的設定高於環境變數 AGENT_ENGINE。其他欄位（層級、視窗、並發上限、逾時、取樣）只有節點定義有。"""
     errors = errors if errors is not None else []
@@ -219,7 +219,7 @@ def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] |
     entry_url = _entry_url(entry)
     base_url = pick("base_url", normalize_base_url(entry_url) if entry_url else "", cfg.base_url)
     model = pick("model", str(entry.get("model") or entry.get("name") or "").strip(), cfg.model)
-    if "api_key" in above_env:   # 命令列、設定檔或管理員給了字面的金鑰：它蓋過節點的任何金鑰寫法
+    if "api_key" in above_env:   # 命令列或設定檔給了字面的金鑰：它蓋過節點的任何金鑰寫法
         api_key, api_key_env = cfg.api_key, ""
     else:
         api_key = str(entry.get("api_key") or entry.get("apiKey") or "").strip() or cfg.api_key
@@ -347,7 +347,7 @@ class ModelPool:
         self._breakers: dict[str, CircuitBreaker] = {}
         self.late_notices: list[ev.Notice] = []   # 不在串流裡產生的通知（輔助呼叫的備援與斷路器）；loop 每一輪開始時取走
         self.global_concurrency = global_concurrency   # AGENT_MAX_CONCURRENT_MODEL_CALLS（沒明確設是 None）：全部節點共同的明確上限
-        self.window_setting = window_setting   # 使用者明確設的上下文視窗（環境變數、設定檔、管理員）；沒設是 None。節點自己的設定勝過它
+        self.window_setting = window_setting   # 使用者明確設的上下文視窗（環境變數、設定檔）；沒設是 None。節點自己的設定勝過它
         self.repetition_config = repetition_config
         self.inline_tool_calls = inline_tool_calls   # 池自己建立的節點模型用同一個開關
         self.base_sampling = base_sampling or Sampling()

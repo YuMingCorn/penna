@@ -1,26 +1,20 @@
-"""文件讀寫、管理員設定檔與稽核紀錄的邊界情況：壞檔、加密、掃描檔、格式錯誤的設定。"""
+"""文件讀寫的邊界情況：壞檔、加密、掃描檔、格式錯誤的檔案。"""
 
 from __future__ import annotations
 
-import json
+import os
 import sys
 import zipfile
 from pathlib import Path
 
-import os
-
 import pytest
 
-from penna.context.settings import load_settings
-from penna.runtime import audit as audit_mod
 from penna.tools import ToolContext
 from penna.tools.bash import JobManager
 from penna.tools.documents import decode_text
 from penna.tools.files import _read
 from penna.tools.spreadsheet import MAX_CELLS, _write_spreadsheet
-from penna.context.config import LoadedEnv
 
-from .conftest import REAL_MANAGED_SETTINGS_PATH
 from .test_documents import _xlsx
 
 
@@ -125,27 +119,6 @@ def test_undecodable_text_falls_back_to_replacement():
     assert encoding.startswith("utf-8 (invalid") and "ok" in text
 
 
-@pytest.mark.parametrize("platform, expected", [("win32", "ProgramData"), ("darwin", "/Library/"),
-                                                ("linux", "/etc/penna/")])
-def test_managed_path_is_fixed_per_platform(monkeypatch, platform, expected):
-    monkeypatch.setattr("penna.context.settings.sys.platform", platform)
-    monkeypatch.setenv("ProgramData", "D:/elsewhere")
-    path = str(REAL_MANAGED_SETTINGS_PATH()).replace("\\", "/")
-    assert expected.replace("\\", "/") in path and "elsewhere" not in path
-
-
-@pytest.mark.parametrize("data, message", [
-    ({"permissions": {"disabledModes": "bypass"}}, "disabledModes 必須是模式清單"),
-    ({"auditLog": 3}, "auditLog 必須是檔案路徑"),
-    ([1, 2], "設定檔必須是 JSON 物件"),
-])
-def test_malformed_managed_file_is_reported(tmp_path, monkeypatch, data, message):
-    managed = tmp_path / "managed.json"
-    managed.write_text(json.dumps(data), encoding="utf-8")
-    s = load_settings(tmp_path, home=tmp_path / "home", managed=managed)
-    assert any(message in e for e in s.errors)
-
-
 def test_spreadsheet_rejects_bad_sheet_objects_and_too_many_cells(tmp_path, monkeypatch):
     ctx = ToolContext(tmp_path, "lead", JobManager())
     out = _write_spreadsheet({"file_path": "a.xlsx", "sheets": ["x"]}, ctx)
@@ -162,15 +135,6 @@ def test_spreadsheet_write_failure_leaves_no_temp_file(tmp_path, monkeypatch):
     out = _write_spreadsheet({"file_path": "a.xlsx", "sheets": [{"name": "A", "rows": [[1]]}]},
                              ToolContext(tmp_path, "lead", JobManager()))
     assert "open in another program" in out and "a.xlsx" in out and list(tmp_path.iterdir()) == []
-
-
-def test_audit_user_falls_back_when_os_lookup_fails(monkeypatch):
-    def fail():
-        raise OSError("no login")
-    monkeypatch.setattr(audit_mod.sys, "platform", "win32")
-    monkeypatch.setattr(audit_mod.os, "getlogin", fail)
-    monkeypatch.setattr(audit_mod.getpass, "getuser", lambda: "fallback")
-    assert audit_mod._user() == "fallback"
 
 
 def test_docx_line_breaks_split_lines(tmp_path):
@@ -207,31 +171,6 @@ def test_line_cap_across_sheets(tmp_path, monkeypatch):
 def test_corrupt_pdf_is_an_error(tmp_path):
     (tmp_path / "bad.pdf").write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 9 0 R >> endobj\ntrailer<<>>\n%%EOF")
     assert read(tmp_path, "bad.pdf").startswith("Error: cannot read PDF")
-
-
-def test_audit_user_on_posix_without_pwd(monkeypatch):
-    monkeypatch.setattr(audit_mod.sys, "platform", "linux")
-    monkeypatch.setitem(sys.modules, "pwd", None)
-    monkeypatch.setattr(audit_mod.getpass, "getuser", lambda: "fallback")
-    assert audit_mod._user() == "fallback"
-
-
-def test_invalid_pinned_value_and_optional_audit_failure_are_shown(tmp_path, monkeypatch):
-    import io
-    from rich.console import Console
-    from penna.cli.app import build, parse_args
-    blocker = tmp_path / "blocker"
-    blocker.write_text("x", encoding="utf-8")
-    managed = tmp_path / "managed.json"
-    managed.write_text(json.dumps({"model": {"context_tokens": 500}, "auditLog": str(blocker / "a.jsonl")}),
-                       encoding="utf-8")
-    monkeypatch.setattr("penna.context.settings.managed_settings_path", lambda: managed)
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
-    console = Console(file=io.StringIO(), width=200)
-    build(parse_args(["--workdir", str(tmp_path)]), console)
-    shown = console.file.getvalue()
-    assert "管理員設定檔讀取失敗" in shown and "稽核紀錄寫入失敗" in shown
-
 
 
 @pytest.mark.parametrize("name", ["~$total.xlsx", "~草稿.docx", "~"  "x"])

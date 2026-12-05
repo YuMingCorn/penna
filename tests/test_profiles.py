@@ -1,17 +1,11 @@
-"""助理類型（profile）：office 給會計、行政，coding 維持原本的寫程式提示；管理員可固定。"""
+"""助理類型（profile）：office 給會計、行政，coding 維持原本的寫程式提示。"""
 
 from __future__ import annotations
 
-import io
-import json
-
 import pytest
-from rich.console import Console
 
-from penna.cli.app import build, parse_args
 from penna.cli.commands import dispatch
 from penna.context.prompt import BASE, OFFICE
-from penna.context.config import LoadedEnv
 
 from .prompt_helpers import build_system_prompt
 from .test_commands import make_app, out
@@ -44,16 +38,6 @@ async def test_config_set_profile_switches_live_prompt(tmp_path, monkeypatch):
     assert app.agent.config.profile == "office" and app.agent.system_prompt().startswith(OFFICE)
     await dispatch("/config set profile sales", app)
     assert "coding, office" in out(console)
-
-
-def test_managed_file_pins_profile_for_a_department(tmp_path, monkeypatch):
-    managed = tmp_path / "managed-settings.json"
-    managed.write_text(json.dumps({"config": {"profile": "office"}}), encoding="utf-8")
-    monkeypatch.setattr("penna.context.settings.managed_settings_path", lambda: managed)
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
-    monkeypatch.setenv("AGENT_PROFILE", "coding")
-    ctx, cfg = build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
-    assert cfg.profile == "office" and ctx.system_prompt().startswith(OFFICE)
 
 
 def test_office_env_names_a_python_that_exists(tmp_path):

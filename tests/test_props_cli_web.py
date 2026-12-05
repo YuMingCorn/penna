@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 
-from penna.cli import admin
 from penna.cli.web import HttpError, WebApp, plain_file_name
 
 PROFILE = dict(deadline=None, derandomize=True, database=None,
@@ -51,38 +50,6 @@ def test_plain_file_name_accepts_exactly_the_names_no_path_device_or_hidden_file
     with pytest.raises(HttpError) as refused:
         plain_file_name(raw)
     assert refused.value.status == 400
-
-
-SECRET_KEY_ENDINGS = ["key", "token", "secret", "password"]
-key_names = st.builds(lambda stem, ending, upper: (stem + ending).upper() if upper else stem + ending,
-                      st.sampled_from(["api_", "model.", "db_", ""]), st.sampled_from(SECRET_KEY_ENDINGS), st.booleans())
-plain_keys = st.sampled_from(["context_tokens", "max_tokens", "model", "permissions.defaultMode", "keyboard", "tokenizer"])
-secret_text = st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cc", "Zs"), blacklist_characters="/"),
-                      min_size=3, max_size=10)
-
-
-@props(150)
-@given(key=key_names, value=st.one_of(secret_text, st.integers(1, 10**6)))
-def test_admin_check_masks_every_value_stored_under_a_secret_key_name(key, value):
-    shown = admin._shown(key, value).plain
-    assert shown == "***（已設定）"
-
-
-@props(200)
-@given(key=plain_keys, scheme=st.sampled_from(["http", "https", "postgres"]), user=st.sampled_from(["bob", "u-1", ""]),
-       password=secret_text.filter(lambda s: not any(c.isspace() for c in s)),
-       host=st.sampled_from(["example.com", "10.0.0.5:8080", "localhost"]),
-       path=st.sampled_from(["", "/v1", "/a/b?c=d"]))
-def test_admin_check_masks_a_url_password_and_keeps_the_rest_of_the_value(key, scheme, user, password, host, path):
-    value = f"{scheme}://{user}:{password}@{host}{path}"
-    assert admin._shown(key, value).plain == f"{scheme}://{user}:***@{host}{path}"
-
-
-@props(150)
-@given(key=plain_keys, value=st.one_of(st.text(alphabet=st.sampled_from(list("[]red/ab 中 .:-_0")), max_size=20),
-                                        st.integers(), st.booleans(), st.none()))
-def test_admin_check_shows_an_ordinary_value_exactly_as_it_is_even_when_it_looks_like_markup(key, value):
-    assert admin._shown(key, value).plain == str(value)
 
 
 permission_verdicts = st.sampled_from(["allow", "ask", "deny"])

@@ -131,8 +131,7 @@ class ToolCallState:
     result: ToolOutput | None = None
     index: int = -1
     hook_context: str = ""
-    decision: tuple[str, str, str] = ("", "", "")   # (allow|deny, 誰判的, 理由)，給稽核紀錄
-    audited: bool = False
+    decision: tuple[str, str, str] = ("", "", "")   # (allow|deny, 誰判的, 理由)
     circuit_key: CallKey | None = None               # 有值 = 這個呼叫會被執行，結果要記進 CallBreaker
 
 
@@ -347,10 +346,6 @@ class StreamingToolExecutor:
             else:
                 d = Decision(gate.verdict, f"before_tool hook：{gate.reason}" if gate.reason else "before_tool hook",
                              "hook")
-        audit = self.agent.services.audit
-        if audit is not None and audit.required and audit.failed:   # 管理員要求每個呼叫都要有紀錄
-            d = Decision("deny", f"稽核紀錄寫不進去（{audit.failed}），管理員要求必須有紀錄；請通知 IT 後重新啟動",
-                         "audit")
         p.decision = d
 
     def _call_ctx(self, call_id: str, name: str) -> ToolContext:
@@ -483,8 +478,6 @@ class StreamingToolExecutor:
                         yield item
             except (asyncio.CancelledError, GeneratorExit):
                 # 已完成的呼叫，結果在完成時就寫在呼叫上：上層把它們寫進對話，不會只剩「被中斷」的佔位訊息
-                for c in batch:
-                    self._audit(c, interrupted=c.result is None)
                 raise
             for c in batch:
                 result = c.result
@@ -497,8 +490,6 @@ class StreamingToolExecutor:
                     self.breaker.forget_denials()
                 async for e in self._post(c):
                     yield e
-                if (problem := self._audit(c)):
-                    yield ev.Notice(text=problem)
                 result = c.result if c.result is not None else result
                 yield ev.ToolResult(tool_call_id=c.id, name=c.name, content=result.content,
                                     is_error=result.is_error, exit_code=result.exit_code,
@@ -510,17 +501,6 @@ class StreamingToolExecutor:
             c.result = await p.task
         else:
             c.result = await self._execute(c)
-
-    def _audit(self, c: ToolCallState, interrupted: bool = False) -> str:
-        audit = self.agent.services.audit
-        if audit is None or c.audited:
-            return ""
-        c.audited = True
-        verdict, by, reason = c.decision
-        return audit.tool_call(session=self.session.id, agent=self.agent_name,
-                               workdir=str(self.agent.scope.workdir), model=self.agent.scope.model.name or "",
-                               tool=c.name, args=c.args, decision=verdict or "invalid", by=by, reason=reason,
-                               is_error=c.result is None or c.result.is_error, interrupted=interrupted)
 
     async def _resolve(self, c: ToolCallState, tool: Tool, d: Decision, key: CallKey) -> AsyncIterator[ev.Event]:
         """把權限判定變成 allow／deny：需要詢問時送出 PermissionRequest 並 await can_use_tool。"""

@@ -303,7 +303,7 @@ class Config:
     extra_body: dict[str, Any] | None = None
     engine: str = "auto"            # AGENT_ENGINE：引擎方言（auto 或 model/dialect.py 的名稱）；app 會用 parse_engine 檢查
     context_explicit: bool = False  # context_tokens 是使用者明確設的（環境變數的值不是預設值、設定檔）：Ollama 的視窗警告用
-    # base_url、model、api_key 之中，比環境變數更高層（models 區塊、config 區塊、命令列旗標、管理員設定檔）給了值的欄位。
+    # base_url、model、api_key 之中，比環境變數更高層（models 區塊、config 區塊、命令列旗標）給了值的欄位。
     # 預設節點（models.nodes.default）只蓋過環境變數的值，不蓋過這些欄位；app.build 設定，model/pool.default_node_config 讀
     endpoint_explicit: frozenset[str] = frozenset()
 
@@ -381,7 +381,7 @@ def _profile_from_env() -> dict[str, Any]:
 
 def profile_guards(cfg: "Config") -> dict[str, Any]:
     """這次實際生效的模型類型與登記表每個欄位的值（trace 的 request.guards，拿來分組比較）。
-    欄位從 PROFILE_REGISTRY 算，不手寫清單；要在所有覆寫（環境變數、設定檔、命令列、管理員）套完之後呼叫。"""
+    欄位從 PROFILE_REGISTRY 算，不手寫清單；要在所有覆寫（環境變數、設定檔、命令列）套完之後呼叫。"""
     return {"model_profile": cfg.model_profile, **{field: getattr(cfg, field) for field in PROFILE_REGISTRY}}
 
 

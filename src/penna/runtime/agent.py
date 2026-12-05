@@ -52,7 +52,6 @@ from ..tools.base import DEFAULT_BACKGROUND_JOBS, MAX_TOOL_TIMEOUT, Tool
 from ..tools.bash import JobManager
 from ..tools.browser import BrowserSession
 from ..tools.mcp import MCPManager
-from .audit import AuditLog
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -169,7 +168,6 @@ class RuntimeServices:
     tasks: TaskStore | None = _policy(Inherit.INHERIT, default=None)
     browser: BrowserSession | None = _policy(Inherit.INHERIT, default=None)
     worktrees: WorktreeManager | None = _policy(Inherit.INHERIT, default=None)
-    audit: AuditLog | None = _policy(Inherit.INHERIT, default=None)
     checkpoints: CheckpointManager | None = _policy(Inherit.INHERIT, default=None)   # 只有 depth 0 的 agent 拍
     mcp: MCPManager | None = _policy(Inherit.INHERIT, default=None)
     child_env: ChildEnv = _policy(Inherit.INHERIT, default_factory=ChildEnv)   # 子程序的環境變數規則（金鑰不外傳）

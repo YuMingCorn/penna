@@ -136,15 +136,6 @@ def test_deny_beats_ask_beats_allow_for_every_mode_and_rule_combination(call, wo
     assert violations == []
 
 
-@pytest.mark.parametrize("call", sorted(call for call in RULE_TEXTS if call != "merge_worktree"))
-def test_a_disabled_mode_judges_exactly_like_default(call, workdir):
-    tool, args = call_table(workdir)[call]
-    default = scoped_engine(workdir, "default").check(tool, args).verdict
-    for mode in (m for m in MODES if m not in ("default", "plan")):
-        engine = scoped_engine(workdir, mode, disabled_modes=frozenset({mode}))
-        assert engine.check(tool, args).verdict == default, mode
-
-
 def registry_tools(workdir: Path) -> list[Tool]:
     return [*default_tools().tools.values(), *task_tools(TaskStore.for_workdir(workdir)), agent_tool(), MERGE_TOOL]
 

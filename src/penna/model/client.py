@@ -62,7 +62,7 @@ def explain_model_error(e: Exception, base_url: str = "") -> str:
         why = f"模型伺服器{where}的憑證無法驗證。這需要 IT 處理（模型伺服器的憑證設定，或這台電腦信任的憑證）。"
     elif isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
         why = (f"連不到模型伺服器{where}。請確認位址正確、模型伺服器正在執行，而且這台電腦連得到它；"
-               "一直這樣的話，請 IT 用 penna admin check 檢查模型設定。")
+               "一直這樣的話，請通知 IT 檢查模型設定。")
     elif isinstance(e, (httpx.RemoteProtocolError, httpx.ReadError)):
         why = f"和模型伺服器{where}的連線中途斷掉。請再試一次；一直這樣的話，請通知 IT。"
     elif isinstance(e, httpx.PoolTimeout):

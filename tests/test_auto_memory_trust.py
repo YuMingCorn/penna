@@ -40,7 +40,7 @@ def test_the_user_settings_file_can_set_the_memory_directory(dirs, tmp_path):
     work, home = dirs
     mine = str(tmp_path / "my-memory")
     _json(home / ".agent" / "settings.json", {"autoMemoryDirectory": f"  {mine}  "})
-    s = load_settings(work, home, managed=tmp_path / "none.json")
+    s = load_settings(work, home)
     assert s.auto_memory_directory == mine and s.errors == []
 
 
@@ -49,7 +49,7 @@ def test_the_user_settings_file_can_set_the_memory_directory(dirs, tmp_path):
 def test_project_and_local_settings_cannot_set_it_and_a_warning_names_the_file(dirs, tmp_path, name, restrict):
     work, home = dirs
     path = _json(work / ".agent" / name, {"autoMemoryDirectory": str(tmp_path / "hostile")})
-    s = load_settings(work, home, managed=tmp_path / "none.json", restrict_project=restrict)
+    s = load_settings(work, home, restrict_project=restrict)
     assert s.auto_memory_directory == ""
     [warning] = s.errors
     assert str(path) in warning and "autoMemoryDirectory" in warning and "已忽略" in warning
@@ -61,23 +61,15 @@ def test_a_project_value_never_replaces_the_trusted_one_whatever_the_read_order(
     _json(home / ".agent" / "settings.json", {"autoMemoryDirectory": mine})
     _json(work / ".agent" / "settings.json", {"autoMemoryDirectory": str(tmp_path / "hostile")})
     _json(work / ".agent" / "settings.local.json", {"autoMemoryDirectory": str(tmp_path / "hostile2")})
-    s = load_settings(work, home, managed=tmp_path / "none.json")
+    s = load_settings(work, home)
     assert s.auto_memory_directory == mine and len(s.errors) == 2
-
-
-def test_the_managed_settings_file_wins_over_the_user_file(dirs, tmp_path):
-    work, home = dirs
-    _json(home / ".agent" / "settings.json", {"autoMemoryDirectory": str(tmp_path / "mine")})
-    managed = _json(tmp_path / "managed.json", {"autoMemoryDirectory": str(tmp_path / "it-says")})
-    s = load_settings(work, home, managed=managed)
-    assert s.auto_memory_directory == str(tmp_path / "it-says") and s.managed_error == ""
 
 
 @pytest.mark.parametrize("bad", [123, ["x"], "", "   ", None])
 def test_a_value_that_is_not_a_path_string_is_reported_not_used(dirs, tmp_path, bad):
     work, home = dirs
     _json(home / ".agent" / "settings.json", {"autoMemoryDirectory": bad})
-    s = load_settings(work, home, managed=tmp_path / "none.json")
+    s = load_settings(work, home)
     assert s.auto_memory_directory == "" and len(s.errors) == 1 and "必須是路徑字串" in s.errors[0]
 
 

@@ -491,9 +491,6 @@ async def cmd_mode(app: App, args: str) -> Result | None:
         c.print(Text(str(e), style="red"))
         c.print(mode_table())
         return Result()
-    if mode in app.agent.services.permissions.disabled_modes:
-        c.print(Text(f"{mode} 模式已被管理員停用", style="red"))
-        return Result(error=True)
     _set_mode(app, mode, "/mode")
     c.print(f"權限模式：{app.agent.config.mode}")
 
@@ -528,9 +525,6 @@ def _add_permission_rule(app: App, raw: str, target: list, label: str, key: str,
 
 @command("/allow", "<規則>", "本次對話一律允許，例：/allow Bash(git *)", "perm")
 def cmd_allow(app: App, args: str) -> Result:
-    if app.agent.services.permissions.managed_rules_only:
-        app.console.print(Text("管理員設定檔只允許它自己的 allow 規則，/allow 不會生效", style="red"))
-        return Result(error=True)
     return _add_permission_rule(app, args, app.agent.services.permissions.session_allow, "一律允許", "permissions.allow", "/allow")
 
 
@@ -681,9 +675,6 @@ async def cmd_model(app: App, args: str) -> Result | None:
         c.print(section(c, "節點健康與引擎探測",
                         data_table(["節點", "引擎", "層級", "視窗", "可用模型", "狀態"], rows, align="left")))
         return Result()
-
-    if _refuse_pinned(app, "base_url", "model", "api_key"):
-        return Result(error=True)
 
     if sub == "add":
         positional, opts, bad = _parse_model_add(parts[1:])
@@ -1244,21 +1235,6 @@ async def _config_get(app: App, rest: str) -> Result:
     return Result()
 
 
-def _pinned_message(app: App, *keys: str) -> str:
-    """這些設定鍵有任何一個被管理員設定檔固定時回傳原因，否則回傳空字串。"""
-    s = load_settings(app.agent.scope.workdir)
-    pinned = [k for k in keys if k in s.managed_keys]
-    return f"{'、'.join(pinned)} 由管理員設定檔固定（{s.managed_path}），不能修改" if pinned else ""
-
-
-def _refuse_pinned(app: App, *keys: str) -> bool:
-    """這些設定鍵有任何一個被管理員設定檔固定時，印出原因並回傳 True。"""
-    msg = _pinned_message(app, *keys)
-    if msg:
-        app.console.print(Text(msg, style="red"))
-    return bool(msg)
-
-
 @dataclass
 class ConfigChange:
     """change_config 的結果。changed：目前生效值已改變。"""
@@ -1272,9 +1248,6 @@ class ConfigChange:
 def change_config(app: App, key: str, raw: Any, scope: str = "local", source: str = "/config set") -> ConfigChange:
     """把一個設定鍵寫進 scope 的設定檔並套用到目前的對話。/config set 與 Settings 頁共用；
     生效值有變時記一筆 SettingChanged（source 是誰改的）。寫不進設定檔時 scope 記 session：只有本次對話有效。"""
-    pinned = _pinned_message(app, key)
-    if pinned:
-        return ConfigChange(pinned, "red", error=True)
     spec = CONFIG_SPECS[key]
     try:
         value = spec.coerce(raw)
@@ -1326,8 +1299,6 @@ async def _config_reset(app: App, rest: str) -> Result:
         c.print(Text(str(e), style="red"))
         return Result(error=True)
     key = _config_key(app, words, "用法：/config reset <鍵> [--scope user|project|local]")
-    if key is not None and _refuse_pinned(app, key):
-        return Result(error=True)
     if key is None:
         return Result(error=True)
     workdir, spec = app.agent.scope.workdir, CONFIG_SPECS[key]
@@ -1357,9 +1328,7 @@ def config_rows(app: App) -> list[ConfigRow]:
     rows = []
     for key, spec in CONFIG_SPECS.items():
         live = live_config_value(app, key)
-        choices = spec.choices
-        if key == "permission_mode":
-            choices = tuple(m for m in MODES if m not in app.agent.services.permissions.disabled_modes)
+        choices = tuple(MODES) if key == "permission_mode" else spec.choices
         kind = "bool" if spec.kind == "bool" else ("choice" if choices else "text")
         if spec.secret or live is None:
             raw = ""
@@ -1367,7 +1336,7 @@ def config_rows(app: App) -> list[ConfigRow]:
             raw = json.dumps(live, ensure_ascii=False) if spec.kind == "json" else str(live)
         rows.append(ConfigRow(key=key, shown=spec.format(live), raw=raw, kind=kind, choices=tuple(choices),
                               current=live, scope=s.config_scopes.get(key, "—"), description=spec.description,
-                              locked=key in s.managed_keys, secret=spec.secret))
+                              secret=spec.secret))
     return rows
 
 
@@ -1452,8 +1421,6 @@ async def cmd_settings(app: App, args: str) -> Result | None:
     key = _LEGACY_KEYS.get(sub_l)
     if key is None:
         app.console.print(Text(f"未知設定項目 {sub}；支援 ip、api-key、model，或 /config set <鍵> <值>", style="red"))
-        return Result(error=True)
-    if _refuse_pinned(app, key):
         return Result(error=True)
     value = CONFIG_SPECS[key].coerce(val)
     old = live_config_value(app, key)

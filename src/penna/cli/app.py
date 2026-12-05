@@ -70,9 +70,6 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     if args.workdir:
         cfg.workdir = Path(args.workdir).expanduser().resolve()
     settings = load_settings(cfg.workdir, restrict_project=restricted)
-    if settings.managed_error:
-        raise SystemExit(f"管理員設定檔無法使用：{settings.managed_error}\n"
-                         "少了它，IT 設定的規則與稽核紀錄都不會生效，所以 penna 不啟動。請聯絡 IT。")
     if env_profile := os.environ.get("AGENT_PROFILE", "").strip():
         if env_profile.lower() not in PROFILE_NAMES:
             console.print(Text(f"AGENT_PROFILE={env_profile} 不是 {'、'.join(PROFILE_NAMES)} 之一，改用 coding",
@@ -99,10 +96,6 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     cfg.model = args.model or cfg.model
     cfg.api_key = args.api_key or cfg.api_key
     above_env |= {k for k, flag in (("base_url", args.base_url), ("model", args.model), ("api_key", args.api_key)) if flag}
-    pinned = dict(settings.managed_values)
-    pinned_mode = pinned.pop("permission_mode", None)
-    _print_errors(console, apply_config_overrides(cfg, pinned), "管理員設定檔讀取失敗")
-    above_env |= {k for k in ("base_url", "model", "api_key") if k in pinned}
     cfg.endpoint_explicit = frozenset(above_env)
     from ..model.dialect import parse_engine
     from ..model.pool import ModelPool, default_node_config, resolve_api_key
@@ -112,31 +105,26 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     except ValueError as e:
         console.print(Text(f"AGENT_ENGINE：{e}；改用 auto", style="red"))
         cfg.engine = "auto"
-    # 預設節點只有這一個來源（models.nodes.default 與環境變數、命令列、管理員設定的合併）：把定案的端點寫回 cfg，
+    # 預設節點只有這一個來源（models.nodes.default 與環境變數、命令列的合併）：把定案的端點寫回 cfg，
     # 下面判斷模型類型、狀態列與分類器都讀同一份值
     node_errors: list[str] = []
     default_node = default_node_config(settings, cfg, node_errors)
     cfg.base_url, cfg.model, cfg.engine = default_node.base_url, default_node.model, default_node.engine
     cfg.api_key = resolve_api_key(default_node)[0]
-    # 端點與金鑰到這裡才定案：重新判斷模型類型；環境變數、設定檔、管理員設定明確給的護欄欄位不動
-    explicit = env_explicit_profile_fields() | (set(PROFILE_REGISTRY) & (set(settings.config) | set(pinned)))
+    # 端點與金鑰到這裡才定案：重新判斷模型類型；環境變數、設定檔明確給的護欄欄位不動
+    explicit = env_explicit_profile_fields() | (set(PROFILE_REGISTRY) & set(settings.config))
     apply_model_profile(cfg, os.environ.get("AGENT_MODEL_PROFILE", ""), explicit)
 
-    # 與其他設定鍵同一套優先序：--mode > settings 的 defaultMode > AGENT_MODE；管理員設定檔最高
-    mode = normalize_mode(pinned_mode or args.mode or settings.default_mode or cfg.mode)
+    # 與其他設定鍵同一套優先序：--mode > settings 的 defaultMode > AGENT_MODE
+    mode = normalize_mode(args.mode or settings.default_mode or cfg.mode)
     perms = PermissionEngine.from_strings(settings.allow, settings.ask, settings.deny, settings.rule_sources)
-    perms.disabled_modes = frozenset(settings.disabled_modes)
-    perms.managed_rules_only = settings.managed_rules_only
-    if mode in perms.disabled_modes:
-        console.print(Text(f"權限模式 {mode} 已被管理員停用，改用 default", style="yellow"))
-        mode = "default"
     perms.local_settings = local_settings_path(cfg.workdir)
     from ..model.classifier import PermissionClassifier
 
-    # 視窗是不是使用者明確設的：環境變數（from_env 已記）、設定檔的 model 區塊或 config 區塊、管理員固定的值。
+    # 視窗是不是使用者明確設的：環境變數（from_env 已記）、設定檔的 model 區塊或 config 區塊。
     # 只有明確設的才是「設定」：cfg.context_tokens 之後不會再被改寫，真正生效的視窗是各模型節點的 window
     cfg.context_explicit = (cfg.context_explicit or settings.model.context_tokens > 0
-                            or "context_tokens" in settings.config or "context_tokens" in pinned)
+                            or "context_tokens" in settings.config)
 
     pool = ModelPool.from_settings(settings, cfg, default_node=default_node, repetition_config=repetition_config(cfg),
                                    inline_tool_calls=cfg.inline_tool_calls, child_env=child_env)
@@ -176,7 +164,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
                          tools=default_tools(edit_reindent=cfg.edit_reindent))
     from ..context.memory import is_auto_memory_enabled, resolve_layout
 
-    # 記憶資料夾的位置只聽使用者自己的來源：環境變數（專案 .env 帶進來的不算）與使用者、管理員的 settings
+    # 記憶資料夾的位置只聽使用者自己的來源：環境變數（專案 .env 帶進來的不算）與使用者的 settings
     layout = resolve_layout(cfg.workdir, enabled=is_auto_memory_enabled(cfg), team=cfg.team_memory,
                             daily_log=cfg.memory_daily_log, trusted_dir=settings.auto_memory_directory,
                             project_env_names=project_env_names)
@@ -207,14 +195,6 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         agent.services.hooks.add("after_edit", edit_check_hook(checks, cfg.workdir, child_env),
                                  timeout=edit_check_timeout(checks))
     _print_errors(console, [*agent.services.hooks.errors, *check_errors], "hook 設定錯誤")
-    if settings.audit_log:
-        from ..runtime.audit import AuditLog
-        agent.services.audit = AuditLog.from_template(settings.audit_log, required=settings.audit_required)
-        problem = agent.services.audit.start(workdir=str(cfg.workdir), profile=cfg.profile)
-        if problem and settings.audit_required:
-            raise SystemExit(f"{problem}\n管理員要求一定要有稽核紀錄，所以 penna 不啟動。請聯絡 IT。")
-        if problem:
-            console.print(Text(problem, style="red"))
     return agent, cfg
 
 
@@ -280,9 +260,8 @@ CYCLE_MODES = ("default", "acceptEdits", "plan")
 def cycle_permission_mode(agent: Agent) -> str:
     """Shift+Tab：在 default → acceptEdits → plan 之間輪替（其他模式先回到 default），回傳工具列文字。
     這次切換記進對話的 trace。"""
-    modes = [m for m in CYCLE_MODES if m not in agent.services.permissions.disabled_modes]
     current = agent.config.mode
-    nxt = modes[(modes.index(current) + 1) % len(modes)] if current in modes else modes[0]
+    nxt = CYCLE_MODES[(CYCLE_MODES.index(current) + 1) % len(CYCLE_MODES)] if current in CYCLE_MODES else CYCLE_MODES[0]
     agent.reconfigure(mode=nxt)
     agent.scope.session.record(ev.SettingChanged(scope="session", key="permission_mode", old=current, new=nxt,
                                                  source="shift_tab"))

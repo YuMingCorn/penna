@@ -212,14 +212,6 @@ def test_cursor_scrolls_long_config_list_and_shows_description():
     assert "❯ k30" in screen and "k0 " not in screen
 
 
-def test_locked_row_is_not_changed():
-    locked = ConfigRow(key="model", shown="a", raw="a", kind="text", current="a", locked=True)
-    panel, calls = make_panel(rows=[locked])
-    panel.handle("enter")
-    assert not panel.editing and calls == []
-    assert "管理員" in text(panel.render(100, 20))
-
-
 # ---- 指令：五個指令開同一頁的不同分頁 ----
 
 @pytest.mark.asyncio

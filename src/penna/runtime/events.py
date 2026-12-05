@@ -87,7 +87,7 @@ class PermissionRequest(Event):
 @dataclass(kw_only=True)
 class PermissionDecision(Event):
     """一次權限判定的結果。remember：使用者選了「一律允許」；rules：這次真正寫進引擎（與設定檔）的規則，
-    引擎拒絕記住（受保護的檔案、管理員只允許自己的規則）時是空清單，所以 remember=True 而 rules=[] 就是「想記但沒記」。"""
+    引擎拒絕記住（受保護的檔案）時是空清單，所以 remember=True 而 rules=[] 就是「想記但沒記」。"""
     tool_call_id: str
     tool: str
     verdict: str

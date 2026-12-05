@@ -309,15 +309,6 @@ def test_the_models_block_and_config_block_beat_the_default_node(tmp_path):
     assert (default.base_url, default.name) == ("http://cfgblock.test/v1", "block-model")
 
 
-def test_managed_settings_beat_the_default_node_and_everything_else(tmp_path, monkeypatch):
-    managed = tmp_path / "managed.json"
-    managed.write_text(json.dumps({"config": {"base_url": "http://managed.test/v1"}}), encoding="utf-8")
-    monkeypatch.setattr("penna.context.settings.managed_settings_path", lambda: managed)
-    write_settings(tmp_path, {"models": {"nodes": {"default": {"base_url": EDGE}}}})
-    ctx, cfg, _ = built(tmp_path, "--base-url", "http://cli.test/v1")
-    assert ctx.services.model_pool.for_node("default").base_url == "http://managed.test/v1" and cfg.base_url == "http://managed.test/v1"
-
-
 def test_a_default_node_without_env_key_warns_by_name_when_building(tmp_path):
     write_settings(tmp_path, {"models": {"nodes": {"default": {"base_url": EDGE, "api_key_env": "NODE_TEST_KEY"}}}})
     _, _, printed = built(tmp_path)

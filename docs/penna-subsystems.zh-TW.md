@@ -2,7 +2,7 @@
 
 這份文件回答一個問題：常見的 coding agent 子系統表（Engine、Tools、Skills、Plugins、Permissions、Hooks、Commands、MCP、Memory、Coordinator），在 penna 裡分別對應到哪些程式碼？
 
-先講結論：十個子系統裡，八個有直接對應，Coordinator 只有部分對應，Plugins 沒有對應。penna 另外有四個子系統不在這張表裡：模型、介面、設定、稽核與執行紀錄。
+先講結論：十個子系統裡，八個有直接對應，Coordinator 只有部分對應，Plugins 沒有對應。penna 另外有四個子系統不在這張表裡：模型、介面、設定、執行紀錄。
 
 文中的數字都是 0.0.73 實測的結果，量測方法見最後一節。數字會隨版本改變，要以重新量測的結果為準。
 
@@ -144,7 +144,6 @@
 
 - **資料夾信任**（`permission/trust.py`）：專案帶有會執行程式的設定（command 或 http hook、編輯後檢查、MCP 伺服器）或改掉模型端點時，第一次開啟會先詢問。不信任就用受限模式繼續，略過這些項目。
 - **檢查點**（`permission/checkpoint.py`、`runtime/executor.py`）：一個請求裡第一次有會改檔的工具要執行時，主 agent 先用獨立的 git index 拍下工作區快照；每個請求最多拍一次。子 agent 不拍；主 agent 在派生可能寫檔的子 agent 之前先拍。`/rewind` 可以回到快照，不動 git 歷史。
-- **管理員設定檔與稽核紀錄**（`context/settings.py`、`runtime/audit.py`）：IT 可以用管理員設定檔強制規則，並開啟每個工具呼叫一行的稽核紀錄。
 
 相關指令：`/mode`、`/permissions`、`/allow`、`/deny`、`/trust`、`/rewind`。
 
@@ -188,7 +187,7 @@ Hook 的類型（`runtime/hooks.py`）：
 另外兩類不算在 33 個裡面：
 
 - **Skill 指令**：每個可用的 Skill 都能用 `/<名稱>` 呼叫（第 4 節）。
-- **命令列子指令**：在終端機直接執行、不連線模型。`penna setup`、`penna config [list|get|set|reset]`、`penna skills [名稱|add|remove]`、`penna web`、`penna admin check`。
+- **命令列子指令**：在終端機直接執行、不連線模型。`penna setup`、`penna config [list|get|set|reset]`、`penna skills [名稱|add|remove]`、`penna web`。
 
 所有指令都在 `cli/commands.py` 用同一個註冊器登記。`/help` 的清單由 `tests/test_commands.py` 檢查是否完整。
 
@@ -255,8 +254,8 @@ penna 只實作 MCP 的工具部分，沒有實作 resources 與 prompts。
 |---|---|---|
 | 模型 | 只說 OpenAI 相容的 chat completions。多節點模型池、角色分流（主 agent、子 agent、壓縮、分類器可以用不同節點）、備援與中途重送、斷路器、引擎差異表（vLLM、SGLang、Ollama、llama.cpp）、`<think>` 分離、重複輸出偵測 | `model/` |
 | 介面 | 全螢幕終端機介面（預設）、行內介面（`--no-tui`）、瀏覽器介面（`penna web`）、`-p` 單次執行；Settings 頁、AskUser 表單、輸入歷史 | `cli/` |
-| 設定 | `.env` 與環境變數、三層 `settings.json`（使用者、專案、本機）、管理員設定檔 | `context/config.py`、`context/settings.py` |
-| 稽核與執行紀錄 | 管理員開啟的稽核紀錄（不記內容）；每次執行的完整 trace，放在 `.agent/traces/<run-id>/`，用 `rg` 或 `jq` 查 | `runtime/audit.py`、`runtime/trace.py` |
+| 設定 | `.env` 與環境變數、三層 `settings.json`（使用者、專案、本機） | `context/config.py`、`context/settings.py` |
+| 執行紀錄 | 每次執行的完整 trace，放在 `.agent/traces/<run-id>/`，用 `rg` 或 `jq` 查 | `runtime/trace.py` |
 
 使用者層的檔案分在兩個資料夾，容易混淆：
 

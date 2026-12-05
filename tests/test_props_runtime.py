@@ -36,30 +36,11 @@ NAME_OF = {"quick": "Quick", "writer": "Writer", "boom": "Boom", "swallow": "Swa
 RESULT_OF = {"quick": "ok:{}", "writer": "ok:{}", "swallow": "swallowed:{}", "trip": "tripped:{}"}
 
 
-class SpyAudit:
-    def __init__(self, required: bool = False, failed: str = "") -> None:
-        self.required, self.failed = required, failed
-        self.records: list[dict[str, Any]] = []
-
-    def tool_call(self, **fields: Any) -> str:
-        self.records.append(fields)
-        return ""
-
-
 class Zoo:
     def __init__(self) -> None:
         self.log: list[tuple[str, str]] = []
         self.finished: dict[str, str] = {}
-        self.audit = SpyAudit()
         self.on_trip: Any = None
-
-    def audited(self) -> dict[str, list[dict[str, Any]]]:
-        tagged: dict[str, list[dict[str, Any]]] = {}
-        for record in self.audit.records:
-            tag = (record["args"] or {}).get("tag")
-            if tag is not None:
-                tagged.setdefault(tag, []).append(record)
-        return tagged
 
     def tools(self) -> list[Tool]:
         zoo = self
@@ -137,7 +118,6 @@ def ids_of(script: list[list[tuple[str, str, int]]]) -> list[str]:
 
 def new_agent(workdir: Path, script: list[list[tuple[str, str, int]]], zoo: Zoo):
     agent = make_agent(workdir, FakeModel(*model_turns(script)), tools=zoo.tools(), mode="bypassPermissions")
-    agent.services.audit = zoo.audit
     return agent
 
 
@@ -184,10 +164,6 @@ def test_every_tool_call_gets_one_result_in_call_order_and_state_changing_calls_
                 if NAME_OF[ek] in WRITERS or NAME_OF[lk] in WRITERS:
                     assert last[earlier] < first[later]
     assert isinstance(events[-1], ev.Done) and events[-1].stop_reason == "end_turn"
-    audited = zoo.audited()
-    assert {c: len(r) for c, r in audited.items()} == {c: 1 for c, k in kinds.items() if k not in ("unknown", "badjson")}
-    assert all(not r[0].get("interrupted") and r[0]["is_error"] == (kinds[c] == "boom") for c, r in audited.items())
-    assert len(zoo.audit.records) - len(audited) == sum(k in ("unknown", "badjson") for k in kinds.values())
 
 
 @PROFILE
@@ -235,9 +211,6 @@ def test_a_cancel_at_any_event_leaves_a_valid_history_that_keeps_every_finished_
             assert content == finished[call_id]
         else:
             assert content == INTERRUPTED or content.startswith("Error:")
-    for call_id, records in zoo.audited().items():
-        assert len(records) == 1
-        assert bool(records[0].get("interrupted")) == (by_id[call_id] == INTERRUPTED)
     if stopped:
         last = messages[-1]
         assert last["role"] == "assistant" and not last.get("tool_calls")
@@ -528,29 +501,6 @@ def test_judge_scopes_nest_restore_and_stay_separate_between_concurrent_tasks(st
         enter = list(scopes)
         assert seen == [*enter, *reversed(enter)]
     assert tr._JUDGE.get() is None
-
-
-@LIGHT
-@given(scripts(), st.booleans(), st.sampled_from(["", "disk full"]))
-def test_a_required_audit_log_that_failed_denies_every_tool_call(script, required, failed):
-    zoo = Zoo()
-    zoo.audit = SpyAudit(required, failed)
-    with tempfile.TemporaryDirectory() as td:
-        agent = new_agent(Path(td), script, zoo)
-
-        async def run() -> None:
-            async for _ in query("go", agent):
-                pass
-
-        asyncio.run(run())
-        messages = agent.scope.session.messages
-    runnable = {c for batch in script for c, k, _ in batch if k not in ("unknown", "badjson")}
-    denied = {m["tool_call_id"] for m in messages if m["role"] == "tool" and m["content"].startswith("Permission denied")}
-    executed = {c for what, c in zoo.log if what == "start"}
-    if required and failed:
-        assert executed == set() and denied == runnable
-    else:
-        assert executed == runnable and denied == set()
 
 
 BASH_COMMANDS = ["npm run build", "rm -rf build", "git push origin main", "ls -la", "pytest -q tests", "bash -c 'rm x'",

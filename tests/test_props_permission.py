@@ -315,15 +315,10 @@ OFFERED_BY_DEFAULT = [CALLS[0], CALLS[1], CALLS[4], CALLS[6], CALLS[7]]
 
 @PROPS
 @given(st.sampled_from(CALLS), st.sampled_from(["default", "acceptEdits", "auto"]))
-def test_with_managed_rules_only_nothing_is_offered_remembered_or_trusted_from_the_session(call, mode):
+def test_the_engine_offers_to_remember_a_call_and_trusts_the_session_rules(call, mode):
     tool, args = TOOLS.get(call[0]), call[1]
     session = [parse_rule(r) for r in BLANKET_SESSION_RULES]
-    managed = scoped_engine(WORK, mode, managed_rules_only=True, session_allow=list(session))
     baseline = scoped_engine(WORK, mode)
-    assert managed.suggest_rules(tool, args) == []
-    assert managed.remember(tool, args) == []
-    assert managed.engine.session_allow == session
-    assert managed.check(tool, args).verdict == baseline.check(tool, args).verdict
     if call in OFFERED_BY_DEFAULT:
         assert baseline.suggest_rules(tool, args)
         assert scoped_engine(WORK, mode, session_allow=list(session)).check(tool, args).verdict == "allow"

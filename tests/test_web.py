@@ -14,7 +14,6 @@ from rich.console import Console
 
 from penna.cli import parse_args
 from penna.cli.web import WebApp, plain_file_name, serve
-from penna.runtime.audit import AuditLog
 
 from .fake import FakeModel, call, text
 from .test_cov_cli_commands import isolated_env  # noqa: F811
@@ -24,13 +23,7 @@ from .agent_factory import make_agent, scoped_engine
 def make_app(root: Path, *turns, deny=(), mode="default") -> WebApp:
     perms = scoped_engine(root, mode, deny=list(deny))
     ctx = make_agent(root, FakeModel(*turns), mode=mode, permissions=perms)
-    ctx.services.audit = AuditLog(root.parent / f"{root.name}-audit.jsonl")
     return WebApp(ctx)
-
-
-def audit_rows(app: WebApp) -> list[dict]:
-    path = app.agent.services.audit.path
-    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
 
 @pytest_asyncio.fixture
@@ -104,7 +97,7 @@ def test_only_plain_file_names_are_accepted(name):
 
 
 @pytest.mark.asyncio
-async def test_files_downloads_and_uploads_follow_the_rules_and_are_audited(running):
+async def test_files_downloads_and_uploads_follow_the_rules(running):
     app, client = await running(deny=["Read(secret.txt)", "Write(blocked.txt)"])
     root = Path(app.agent.scope.workdir)
     (root / "報表.txt").write_text("內容", encoding="utf-8")
@@ -125,20 +118,6 @@ async def test_files_downloads_and_uploads_follow_the_rules_and_are_audited(runn
     assert (await client.post("/upload", headers={"X-Filename": "%E6%96%B0.csv"}, content=b"x")).status_code == 409
     assert (await client.post("/upload", headers={"X-Filename": "blocked.txt"}, content=b"x")).status_code == 403
     assert not (root / "blocked.txt").exists()
-
-    rows = [(r["tool"], r["decision"], r["target"]["file_path"]) for r in audit_rows(app)]
-    assert rows == [("WebDownload", "allow", "報表.txt"), ("WebDownload", "deny", "secret.txt"),
-                    ("WebUpload", "allow", "新.csv"), ("WebUpload", "deny", "blocked.txt")]
-    assert all(r["agent"] == "user" for r in audit_rows(app))
-
-
-@pytest.mark.asyncio
-async def test_required_audit_log_that_fails_blocks_file_actions(running):
-    app, client = await running()
-    (Path(app.agent.scope.workdir) / "a.txt").write_text("x", encoding="utf-8")
-    app.agent.services.audit.required, app.agent.services.audit.failed = True, "disk full"
-    r = await client.get("/download", params={"name": "a.txt"})
-    assert r.status_code == 403 and "稽核紀錄" in r.json()["error"]
 
 
 async def _ask_and_answer(client: httpx.AsyncClient, answer: dict | None) -> list[dict]:
@@ -264,14 +243,6 @@ async def test_an_unanswered_confirmation_is_a_refusal(running, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_without_an_audit_log_file_actions_still_work(running):
-    app, client = await running()
-    app.agent.services.audit = None
-    (Path(app.agent.scope.workdir) / "a.txt").write_text("x", encoding="utf-8")
-    assert (await client.get("/download", params={"name": "a.txt"})).status_code == 200
-
-
-@pytest.mark.asyncio
 async def test_penna_web_starts_from_the_command_line(isolated_env, capsys):
     from penna.cli.app import amain
 
@@ -320,14 +291,6 @@ async def test_windows_file_errors_get_readable_answers(running, monkeypatch):
     monkeypatch.setattr("penna.cli.web.open", no_space, raising=False)
     r = await client.post("/upload", headers={"X-Filename": "new.csv"}, content=b"x")
     assert r.status_code == 409 and "No space left" in r.json()["error"]
-
-
-@pytest.mark.asyncio
-async def test_upload_is_refused_before_writing_when_the_audit_log_is_broken(running):
-    app, client = await running()
-    app.agent.services.audit.required, app.agent.services.audit.failed = True, "disk full"
-    r = await client.post("/upload", headers={"X-Filename": "new.csv"}, content=b"x")
-    assert r.status_code == 403 and not (Path(app.agent.scope.workdir) / "new.csv").exists()
 
 
 @pytest.mark.asyncio

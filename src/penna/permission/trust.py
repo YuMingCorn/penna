@@ -127,7 +127,7 @@ def _env_endpoint_items(env_file: Path) -> list[RiskItem]:
 def scan_workspace_risks(workdir: Path | str, *, home: Path | None = None,
                          cwd: Path | str | None = None) -> WorkspaceRiskSummary:
     """純唯讀掃描：專案設定檔（.agent/settings.json、settings.local.json、mcp.json）裡受限模式會略過的項目，
-    加上 load_env 會載入的專案 .env 裡的端點變數。使用者層與管理員設定不是風險。"""
+    加上 load_env 會載入的專案 .env 裡的端點變數。使用者層設定不是風險。"""
     root = Path(workdir).expanduser().resolve()
     items = list(load_settings(root, home=home, restrict_project=True).skipped)
     if env_file := project_env_file(cwd):

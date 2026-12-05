@@ -288,8 +288,8 @@ def test_restricted_loading_drops_exactly_the_launch_risks_and_reports_each_kind
     (work / ".agent" / "settings.json").write_text(json.dumps(project), encoding="utf-8")
     (work / ".agent" / "settings.local.json").write_text(json.dumps(local), encoding="utf-8")
     missing = base / "no-managed.json"
-    restricted = load_settings(work, home=home, managed=missing, restrict_project=True)
-    open_ = load_settings(work, home=home, managed=missing)
+    restricted = load_settings(work, home=home, restrict_project=True)
+    open_ = load_settings(work, home=home)
 
     assert {item.kind for item in restricted.skipped} == reference_risk_kinds(project) | reference_risk_kinds(local)
     assert set(restricted.mcp_servers) == {"user-mcp"}
@@ -324,7 +324,7 @@ def test_a_single_hook_shape_is_a_risk_only_when_it_would_run_a_command_or_call_
     name = "settings.json" if scope == "project" else "settings.local.json"
     doc = {"hooks": {event: [{"hooks": [entry, *neighbours]}]}}
     (work / ".agent" / name).write_text(json.dumps(doc), encoding="utf-8")
-    restricted = load_settings(work, home=home, managed=base / "none.json", restrict_project=True)
+    restricted = load_settings(work, home=home, restrict_project=True)
     kinds = {item.kind for item in restricted.skipped}
     assert kinds == reference_risk_kinds(doc)
     survivors = loaded_hook_types(restricted)

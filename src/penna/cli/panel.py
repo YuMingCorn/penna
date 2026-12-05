@@ -46,7 +46,6 @@ class ConfigRow:
     current: Any = None
     scope: str = "—"
     description: str = ""
-    locked: bool = False
     secret: bool = False
 
 
@@ -171,9 +170,7 @@ class SettingsPanel:
             self._activate(self.rows[self.cursor])
 
     def _activate(self, row: ConfigRow) -> None:
-        if row.locked:
-            self.message = ("fg:#ef4444", f"{row.key} 由管理員設定檔固定，不能修改")
-        elif row.kind == "bool":
+        if row.kind == "bool":
             self._commit(row.key, not bool(row.current))
         elif row.kind == "choice" and row.choices:
             self.picking = row.choices.index(row.current) if row.current in row.choices else 0
@@ -296,7 +293,7 @@ class SettingsPanel:
                 line += self._choice_fragments(r, value_w)
             else:
                 value_style = _value_style(r) + (" bold" if on else "")
-                line.append((value_style, fit(r.shown + ("（管理員固定）" if r.locked else ""), value_w)))
+                line.append((value_style, fit(r.shown, value_w)))
             line.append((DIM, " " + fit(r.scope, scope_w)))
             out.append(line)
         cur = rows[self.cursor]

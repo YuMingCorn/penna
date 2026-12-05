@@ -72,13 +72,6 @@ def test_loop_2_config_override_errors_use_the_same_prefix(work):
     assert _printed(work, lambda s: s.config.update({"bogus_cfg": 1})) == ["設定檔讀取失敗：未知設定鍵 bogus_cfg"]
 
 
-def test_loop_3_managed_override_errors_have_their_own_prefix(work):
-    assert _printed(work, lambda s: s.managed_values.update({"bogus_pin": 1})) == [
-        "管理員設定檔讀取失敗：未知設定鍵 bogus_pin"]
-    assert _printed(work, lambda s: s.managed_values.update({"max_turns": "x"})) == [
-        "管理員設定檔讀取失敗：max_turns 需要整數，收到 'x'"]
-
-
 def test_loop_4_node_and_pool_errors_use_the_settings_prefix(work):
     _settings(work, {"models": {"nodes": {"default": {"engine": "bogus"}}}})
     assert _printed(work) == [
@@ -117,10 +110,9 @@ def test_all_kinds_together_come_out_in_loop_order(work):
 
     def mutate(s):
         s.config.update({"bogus_cfg": 1})
-        s.managed_values.update({"bogus_pin": 1})
 
     assert [line.split("：")[0] for line in _printed(work, mutate)] == [
-        "設定檔讀取失敗", "設定檔讀取失敗", "管理員設定檔讀取失敗", "設定檔讀取失敗", "Skill 讀取問題", "hook 設定錯誤"]
+        "設定檔讀取失敗", "設定檔讀取失敗", "設定檔讀取失敗", "Skill 讀取問題", "hook 設定錯誤"]
 
 
 # ---- run_session: the slash-command path of the interactive loop ----------------------------------

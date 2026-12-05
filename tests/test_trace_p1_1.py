@@ -179,8 +179,8 @@ async def test_permission_decision_says_whether_and_which_rules_were_remembered(
 
 @pytest.mark.asyncio
 async def test_always_allow_that_the_engine_refuses_records_no_rules(tmp_path):
-    ctx, s = _agent(tmp_path, FakeModel(call("Danger", {}), text("done")))
-    ctx.services.permissions.managed_rules_only = True                                    # 管理員只允許自己的規則：什麼都記不住
+    ctx, s = _agent(tmp_path, FakeModel(call("Merge", {}), text("done")))
+    ctx.scope.tools.add(Tool("Merge", "merges a worktree", obj({}), _merge_run, kind="git_merge"))   # 合併 worktree：引擎不提供一律允許
 
     async def can_use_tool(req):
         return PermissionResult(True, remember=True)
@@ -190,6 +190,10 @@ async def test_always_allow_that_the_engine_refuses_records_no_rules(tmp_path):
     [row] = _of(s, "permission_decision")
     assert (row["verdict"], row["remember"], row["rules"]) == ("allow", True, [])   # 想記、但沒有規則寫下去
     assert ctx.services.permissions.session_allow == []
+
+
+async def _merge_run(args, ctx):
+    return "merged"
 
 
 def _app(tmp_path: Path, layer=None):
@@ -222,10 +226,6 @@ async def test_commands_that_change_nothing_record_nothing(tmp_path):
     app = _app(tmp_path)
     await dispatch("/allow not a rule!!", app)                      # 規則不合法
     await dispatch("/mode no-such-mode", app)                       # 模式不存在
-    app.agent.services.permissions.disabled_modes = frozenset({"bypassPermissions"})
-    await dispatch("/mode bypassPermissions", app)                  # 管理員停用的模式
-    app.agent.services.permissions.managed_rules_only = True
-    await dispatch("/allow Bash(ls *)", app)                        # 管理員只允許自己的規則
     await dispatch("/config set max_turns 0", app)                  # 值不合法
     await dispatch("/config set no_such_key 1", app)                # 沒有這個設定鍵
     await dispatch("/rewind 99", app)                               # 沒有這個檢查點

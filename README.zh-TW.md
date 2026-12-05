@@ -7,11 +7,10 @@
 
 penna 是一個 agent，可以連任何 OpenAI 相容的 chat completions 端點：本機或區網上的模型（vLLM、SGLang、Ollama、llama.cpp、LM Studio），或雲端 API。penna 把你的需求交給模型，執行模型呼叫的工具，在改動任何東西之前先問你，並即時顯示它在做什麼。
 
-penna 一開始是給一位開發者用的 coding agent，現在服務三種使用者：
+penna 一開始是給一位開發者用的 coding agent，現在服務兩種使用者：
 
 - 想在本機或自架模型上用 coding agent 的開發者。penna 會改檔、執行指令、搜尋程式碼，大一點的工作可以用子 agent 與 git worktree。
 - 會計與行政人員。penna 讀 Excel、Word、PowerPoint、PDF，寫 Excel 與 Word，也能用 `penna web` 在瀏覽器裡使用。
-- 負責部署的 IT。管理員設定檔可以固定模型與規則，稽核紀錄記下每一個工具呼叫。
 
 每個人在自己的電腦上安裝 penna，連自己的模型伺服器。不要把 penna 架成多人共用的服務：那樣 agent 會用服務帳號執行，能讀到每個人的檔案。
 

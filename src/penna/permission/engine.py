@@ -110,7 +110,7 @@ class Rule:
         return self.tool if self.spec is None else f"{self.tool}({self.spec})"
 
     def labeled(self) -> str:
-        """規則加上來源，給要顯示的訊息用：Bash(rm *)（來自 managed）；沒記來源就只有規則。"""
+        """規則加上來源，給要顯示的訊息用：Bash(rm *)（來自 user）；沒記來源就只有規則。"""
         return f"{self}（來自 {self.source}）" if self.source else str(self)
 
 
@@ -577,8 +577,6 @@ class PermissionEngine:
     classifier: "Classifier | None" = None
     classifier_fail_limit: int = 2
     classifier_retry_after: float = 60.0
-    disabled_modes: frozenset[str] = frozenset()
-    managed_rules_only: bool = False
     memory_layout: MemoryLayout | None = None   # 自動記憶資料夾（Agent.use_project 設定）；None 或 enabled=False 時沒有免詢問的通道
     _classifier_failures: int = field(default=0, repr=False)
     _classifier_paused_until: float = field(default=0.0, repr=False)
@@ -591,14 +589,6 @@ class PermissionEngine:
             layers = (sources or {}).get(kind, [])
             return [parse_rule(r, layers[i] if i < len(layers) else "") for i, r in enumerate(items)]
         return cls(build("allow", allow), build("ask", ask), build("deny", deny))
-
-    def effective_mode(self, mode: str) -> str:
-        """實際用來判定的模式：管理員停用的模式一律當 default，不管 mode 被誰改成什麼。"""
-        return "default" if mode in self.disabled_modes else mode
-
-    def _session_rules(self) -> list[Rule]:
-        """/allow 與「一律允許」加的規則；管理員要求只用它的規則時不算數。"""
-        return [] if self.managed_rules_only else self.session_allow
 
     def _rule_applies(self, rule: Rule, tool: Tool) -> bool:
         if rule.tool == tool.name:
@@ -739,7 +729,7 @@ class PermissionEngine:
         None = 不是記憶資料夾（或通道關閉），照一般規則；allow = 目標通過三層驗證，不詢問；
         deny = 字面上在資料夾裡卻驗證失敗（.. 或指向外面的連結），fail-closed。Bash 不走這條。"""
         layout = self.memory_layout
-        if (layout is None or not layout.enabled or self.managed_rules_only or tool.kind not in ("read", "edit")
+        if (layout is None or not layout.enabled or tool.kind not in ("read", "edit")
                 or not tool.path_arg or self._read_source(tool, args) is not None):
             return None
         raw = args.get(tool.path_arg)
@@ -800,7 +790,7 @@ class PermissionEngine:
         if tool.auto_allow:
             return Decision("allow", "", "tool")
         plan_ok = self._is_read_only_call(tool, args) or (tool.kind == "browser" and args.get("action") == "navigate")
-        if self.effective_mode(at.mode) == "plan" and not plan_ok:
+        if at.mode == "plan" and not plan_ok:
             return Decision("deny", "plan 模式只允許唯讀操作；請先提出計畫，等使用者切換模式", "mode")
         if r := self._any(at, self.ask, tool, args):
             return Decision("ask", f"命中 ask 規則 {r}", "rule")
@@ -810,16 +800,16 @@ class PermissionEngine:
             return Decision("ask", "指令包在 bash -c、xargs、eval 裡或無法解析，看不出實際執行的內容", "rule")
         if (memory := self._memory_decision(at, tool, args)) is not None:   # 要在受保護路徑的判定之前：預設位置在 ~/.penna 底下
             return memory
-        allowed = self.allow + self._session_rules()
+        allowed = self.allow + self.session_allow
         if self._guarded(at, tool, args):
             allowed = self.allow   # penna 設定、git、.env、專案說明檔、讀 .env：「一律允許」按鈕不涵蓋，每次都問
         if r := self._all_allowed(at, allowed, tool, args):
             # 「允許 Edit」只放行寫入；要讀工作區外的來源檔，還是要有 Read 的 allow 規則，否則照一般讀取先問
             if (source is not None and not self._inside(at, READ_PROBE, source)
-                    and not self._all_allowed(at, self.allow + self._session_rules(), READ_PROBE, source)):
+                    and not self._all_allowed(at, self.allow + self.session_allow, READ_PROBE, source)):
                 return Decision("ask", "讀取工作區之外的路徑", "default")
             return Decision("allow", f"命中 allow 規則 {r}", "rule")
-        if self.effective_mode(at.mode) == "bypassPermissions" and tool.kind not in NO_ALWAYS_KINDS:
+        if at.mode == "bypassPermissions" and tool.kind not in NO_ALWAYS_KINDS:
             return Decision("allow", "bypassPermissions 模式", "mode")
         return None
 
@@ -829,7 +819,7 @@ class PermissionEngine:
         d = self._rule_check(at, tool, args)
         if d is not None:
             return d
-        if self.effective_mode(at.mode) == "dontAsk":
+        if at.mode == "dontAsk":
             return self._dont_ask(at, tool, args)
         return self._default(at, tool, args)
 
@@ -837,7 +827,7 @@ class PermissionEngine:
         """Agent 迴圈用的判定：auto 模式在這裡呼叫分類器（需要 await）。
         context 是目前的對話（role/content），只給分類器看，規則層不看。"""
         d = self.check(at, tool, args)
-        if d.verdict == "ask" and self.effective_mode(at.mode) == "auto" and d.source != "rule" \
+        if d.verdict == "ask" and at.mode == "auto" and d.source != "rule" \
                 and tool.kind not in NO_ALWAYS_KINDS \
                 and not self._guarded(at, tool, args):   # 受保護的檔案與 .env 金鑰檔不交給分類器
             return await self._classify(tool, args, context or [])
@@ -900,7 +890,7 @@ class PermissionEngine:
                 return Decision("ask", "讀取工作區之外的路徑", "default")
             if self._protected(at, tool, args):   # .git/hooks、penna 設定、.env：acceptEdits 與 auto 也要問
                 return Decision("ask", PROTECTED_REASON, "default")
-            if self.effective_mode(at.mode) == "acceptEdits":
+            if at.mode == "acceptEdits":
                 return Decision("allow", "acceptEdits 模式", "mode")
             return Decision("ask", "修改檔案", "default")
         if tool.kind == "web":
@@ -917,8 +907,6 @@ class PermissionEngine:
 
     def suggest_rules(self, at: CheckScope, tool: Tool, args: dict) -> list[Rule]:
         """使用者選「一律允許」時要新增的規則。空清單 = 這個呼叫不提供一律允許（例如 rm）。"""
-        if self.managed_rules_only:
-            return []   # 管理者只允許設定檔裡的規則：記不住，就不提供按鈕
         if self._guarded(at, tool, args):
             return []   # 受保護的檔案、讀 .env：按鈕規則不涵蓋，提供了也沒用
         if tool.kind == "bash":
@@ -937,7 +925,7 @@ class PermissionEngine:
                     return []
                 if self._plain_read_only(at, seg):
                     continue
-                if any(self._allows(at, r, tool, args, seg) for r in self.allow + self._session_rules()):
+                if any(self._allows(at, r, tool, args, seg) for r in self.allow + self.session_allow):
                     continue
                 # 前綴取得盡量窄，不靠清單猜哪些指令會執行參數：指令名稱後面連續的普通詞全部寫進前綴，
                 # 再加上第一個路徑（要執行的腳本），遇到選項、引號或 NAME=值 就停。
@@ -989,8 +977,6 @@ class PermissionEngine:
 
     def remember(self, at: CheckScope, tool: Tool, args: dict) -> list[Rule]:
         """使用者選「一律允許」：加入本次對話的規則，Bash / WebFetch 也寫進 local_settings。"""
-        if self.managed_rules_only:
-            return []
         rules = [replace(r, source="session") for r in self.suggest_rules(at, tool, args)]
         if not rules and tool.kind in NO_ALWAYS_KINDS:
             return []

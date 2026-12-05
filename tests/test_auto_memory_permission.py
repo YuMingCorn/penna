@@ -241,13 +241,6 @@ def test_deny_and_ask_rules_still_beat_the_channel(world):
     assert verdict(work, layout, "Write", args, deny=["Read"]) == "allow"          # 不相干的 deny 不影響
 
 
-def test_a_managed_rules_only_policy_turns_the_channel_off(world):
-    work, _hidden, layout = world
-    args = {"file_path": str(layout.dir / "feedback_x.md"), "content": "x"}
-    assert verdict(work, layout, "Write", args, managed_rules_only=True) == "ask"
-    assert verdict(work, layout, "Write", args, managed_rules_only=True, allow=["Edit(//**)"]) == "allow"
-
-
 def test_a_tool_that_reads_another_file_does_not_use_the_channel(world, tmp_path):
     work, _hidden, layout = world
     tool = TOOLS.get("UpdateSpreadsheet")

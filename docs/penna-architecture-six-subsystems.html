@@ -40,7 +40,7 @@
 <table>
 <tr><th>部分</th><th>型別</th><th>內容</th><th>為什麼分開</th></tr>
 <tr><td><code>config</code></td><td><code>RunConfig</code>（frozen）</td><td>權限模式、<code>max_turns</code>、token 預算、逾時、並行上限</td><td>用到時才讀，執行中改設定立刻生效</td></tr>
-<tr><td><code>services</code></td><td><code>RuntimeServices</code></td><td>權限引擎、鉤子、模型池、背景工作、任務清單、專案上下文（記憶）、檢查點、稽核</td><td>整棵 agent 樹共用同一份</td></tr>
+<tr><td><code>services</code></td><td><code>RuntimeServices</code></td><td>權限引擎、鉤子、模型池、背景工作、任務清單、專案上下文（記憶）、檢查點</td><td>整棵 agent 樹共用同一份</td></tr>
 <tr><td><code>scope</code></td><td><code>AgentScope</code></td><td>模型、工具登錄表、對話、用量、名稱、深度</td><td>每個 agent 一份，子 agent 依規則重算</td></tr>
 </table>
 <p>這個分法讓子 agent 可以直接重用整個迴圈：派生時 <code>services</code> 照抄，<code>scope</code> 換成子 agent 自己的，<code>config</code> 的權限模式不能比上層寬鬆，<code>max_turns</code> 取兩者較小值。</p>
@@ -115,7 +115,7 @@
 <table>
 <tr><th>來源</th><th>位置</th></tr>
 <tr><td>環境變數</td><td><code>PENNA_MEMORY_PATH_OVERRIDE</code>（專案 <code>.env</code> 帶進來的不算）</td></tr>
-<tr><td>受信任的設定</td><td>使用者層或管理員設定的 <code>autoMemoryDirectory</code></td></tr>
+<tr><td>受信任的設定</td><td>使用者層設定的 <code>autoMemoryDirectory</code></td></tr>
 <tr><td>預設</td><td><code>~/.penna/projects/&lt;專案鍵&gt;/memory/</code>。專案鍵來自 git repo 根目錄的路徑，所以同一個 repo 的 git worktree 共用一份</td></tr>
 </table>
 <p>資料夾裡有索引檔 <code>MEMORY.md</code>（一個主題一行）和各主題檔。開啟 <code>AGENT_TEAM_MEMORY</code> 時另有 <code>team/</code> 子資料夾放團隊記憶。掃描只讀每個檔案的前 30 行，每則記憶變成一個 <code>MemoryHeader</code>：<code>rel</code>、<code>path</code>、<code>name</code>、<code>description</code>、<code>type</code>、<code>ownership</code>、<code>mtime</code>。</p>
@@ -129,7 +129,7 @@
 <p>系統提示的區塊順序是：核心指示、<code>&lt;env&gt;</code>、shell 說明、<code>&lt;language&gt;</code>、專案指示檔（AGENTS.md）、Skill 清單、記憶索引、額外指示、延遲工具目錄、權限模式。順序是由變化慢的排到變化快的，因為本機伺服器的 KV cache 依前綴比對，切換權限模式時只需要重算最後一段。</p>
 
 <h2>7. 鉤子（Hooks）</h2>
-<p>鉤子是使用者或管理員掛在 agent 生命週期上的外部程式，格式和 Claude Code 的相同。<code>runtime/hooks.py</code> 的 <code>HookDispatcher</code> 負責全部。六個事件：</p>
+<p>鉤子是使用者掛在 agent 生命週期上的外部程式，格式和 Claude Code 的相同。<code>runtime/hooks.py</code> 的 <code>HookDispatcher</code> 負責全部。六個事件：</p>
 <table>
 <tr><th>事件</th><th>什麼時候</th><th>收到</th><th>可以做什麼</th></tr>
 <tr><td><code>before_tool</code></td><td>權限判定前</td><td><code>tool_name</code>、<code>tool_input</code></td><td>擋下（變成 deny）、給 allow／deny／ask、用 <code>updatedInput</code> 改寫參數、附上 <code>additionalContext</code>、<code>continue:false</code> 在這一批跑完後結束請求</td></tr>
@@ -146,7 +146,7 @@
 <li><b>prompt</b>：問一次 classifier 小模型，不會多輪、不能呼叫工具。</li>
 <li><b>python</b>：程式內部用 <code>add()</code> 註冊的函式，例如任務提醒。不能從設定檔載入。</li>
 </ul>
-<p>設定寫在 <code>~/.agent/settings.json</code>、<code>&lt;工作目錄&gt;/.agent/settings.json</code>、<code>settings.local.json</code>（後者優先），另有管理員的 managed-settings：</p>
+<p>設定寫在 <code>~/.agent/settings.json</code>、<code>&lt;工作目錄&gt;/.agent/settings.json</code>、<code>settings.local.json</code>（後者優先）：</p>
 <pre>{"hooks": {"before_tool": [{"matcher": "Bash|Edit",
                              "hooks": [{"type": "command", "command": "python check.py", "timeout": 60}]}]}}</pre>
 <p><code>matcher</code> 是正規表示式，完整比對工具名稱，空字串或 <code>*</code> 代表全部。同一事件符合的鉤子並行執行，結果依註冊順序合併；多個鉤子給出不同的權限決定時，deny 勝過 ask 勝過 allow。</p>

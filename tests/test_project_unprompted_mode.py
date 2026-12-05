@@ -23,7 +23,7 @@ def project_with(tmp_path: Path, settings: dict, name: str = "settings.json") ->
 
 
 def load(project: Path, tmp_path: Path, restrict: bool):
-    return load_settings(project, home=tmp_path / "home", managed=tmp_path / "no-managed.json", restrict_project=restrict)
+    return load_settings(project, home=tmp_path / "home", restrict_project=restrict)
 
 
 @pytest.mark.parametrize("mode", UNPROMPTED_MODES)
