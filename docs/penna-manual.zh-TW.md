@@ -103,12 +103,12 @@ AGENT_CONTEXT_TOKENS=65536
 | `AGENT_COMPACT_THRESHOLD` | `0.8` | 壓縮第 2 層門檻（摘要）= 視窗 × 這個比例；每個 Skill 的最新全文與每筆 `AskUser` 問答原文帶進摘要標頭（上限為這個門檻的四分之一，放不下就丟最舊的並指向完整原文） |
 | `AGENT_COMPACT_CLEAR_TOKENS` | `64000`／`0` | 第 1 層門檻的上限，`0` 不封頂（local／frontier 預設） |
 | `AGENT_COMPACT_SUMMARY_TOKENS` | `100000`／`0` | 第 2 層門檻的上限，`0` 不封頂（local／frontier 預設） |
-| `AGENT_MAX_QUERY_TOKENS` | `0` | 單次請求累計 token 上限，`0` 表示不限 |
+| `AGENT_MAX_QUERY_TOKENS` | `0` | 單次請求（含子 agent）的 token 預算。`0` 是自動：模型視窗 × 100，視窗未知時 500 萬；沒有「不限」。子 agent 用掉的 token 也從這份預算扣，用完時請求結束（停止原因 `token_budget`） |
 | `AGENT_INSTRUCTION_MAX_CHARS` | `12000` | 專案說明檔合計放進系統提示的字元上限 |
 | `AGENT_MEMORY_INDEX_MAX_LINES` | `200` | 記憶索引放進系統提示的行數上限 |
 | `AGENT_TASK_LIST` | `default` | 任務清單名稱（`.agent/tasks/<名稱>/`） |
 | `AGENT_MODEL_PROFILE` | `auto` | 模型類型 `local`（開源／小模型）或 `frontier`（雲端前沿模型）；`auto` 依端點、金鑰與模型名稱判斷。下面標著「local／frontier 預設」的開關沒明確設定時，依模型類型取預設值 |
-| `AGENT_REPETITION_GUARD` | `true`／`false` | 偵測並中止模型的重複迴圈輸出（local／frontier 預設） |
+| `AGENT_REPETITION_GUARD` | `true`／`false` | 偵測模型的重複迴圈輸出：第一次截掉重複的回覆，附上警告請模型重答；連續第二次才結束請求（local／frontier 預設） |
 | `AGENT_TASK_REMINDER_TURNS` | `3`／`0` | 連續幾輪沒碰任務工具就提醒，`0` 關閉（local／frontier 預設） |
 | `AGENT_INLINE_TOOL_CALLS` | `true`／`false` | 把文字裡的 `<tool_call>…</tool_call>` 當工具呼叫（本機模型的補救；local／frontier 預設） |
 | `AGENT_EDIT_REINDENT` | `true`／`false` | Edit 找不到 old_string 時，容許整段縮排位移再比對（本機模型的補救；local／frontier 預設） |
@@ -117,8 +117,6 @@ AGENT_CONTEXT_TOKENS=65536
 | `AGENT_BROWSER` | `true` | 是否提供 Browser 工具 |
 | `AGENT_BROWSER_HEADLESS` | `true` | `false` 時顯示瀏覽器視窗 |
 | `PENNA_BROWSER_PATH` | 空 | 指定既有的 Chromium／Chrome 執行檔 |
-| `AGENT_TEAM` | `true` | 是否提供團隊工具（`SpawnTeammate`、`SendMessage`、`TeamStatus`） |
-| `AGENT_TEAM_MAX_MEMBERS` | `3` | 同時在線的團隊成員上限 |
 | `AGENT_HISTORY_SIZE` | `100` | 輸入歷史（↑ 叫出）保留的筆數 |
 | `AGENT_WORKTREES` | `true` | `isolation=worktree` 的任務是否建立 git worktree、是否提供 `MergeTaskWorktree` |
 | `AGENT_MODE` | `default` | 權限模式：`default` `acceptEdits` `plan` `bypassPermissions` `dontAsk` `auto`（`bypass` 是舊別名） |
@@ -128,7 +126,7 @@ AGENT_CONTEXT_TOKENS=65536
 | `AGENT_CLASSIFIER_RETRY_AFTER` | `60` | 暫停多久之後再給分類器一次機會（秒） |
 | `AGENT_WORKDIR` | 目前目錄 | 工作目錄 |
 | `AGENT_MAX_TURNS` | `100` | 單次請求的模型呼叫輪數上限 |
-| `AGENT_MAX_CONCURRENT_MODEL_CALLS` | 依引擎 | 同一個伺服器同時處理的模型請求上限（lead、子 agent、團隊成員共用）。沒設時：llama.cpp 用伺服器回報的槽位數，否則 vLLM、SGLang 為 8，其他為 2。設定檔的節點 `max_concurrency` 優先 |
+| `AGENT_MAX_CONCURRENT_MODEL_CALLS` | 依引擎 | 同一個伺服器同時處理的模型請求上限（lead 與子 agent 共用）。沒設時：llama.cpp 用伺服器回報的槽位數，否則 vLLM、SGLang 為 8，其他為 2。設定檔的節點 `max_concurrency` 優先 |
 | `AGENT_SHOW_THINKING` | `true` | 是否顯示思考內容（CLI 內 `/thinking` 切換） |
 | `AGENT_LANGUAGE` | `繁體中文` | 回覆使用的語言（系統提示的 `<language>` 區塊，只管回覆語言，不管模型內部推理）。留空 = 不加這個區塊，完全保持原有英文提示 |
 | `PENNA_SHELL` | 自動偵測 | Bash 工具使用的 shell，例如 `pwsh` 或 Git Bash 的完整路徑 |
@@ -206,7 +204,7 @@ IT 可以放一個使用者改不到的設定檔。它最後讀取，優先序�
 
 ### 稽核紀錄
 
-只能由管理員設定檔開啟。每個工具呼叫（含子 agent 與團隊成員）寫一行 JSON：時間、作業系統帳號、主機、工作目錄、對話 ID、agent、模型、工具、目標、權限判定與判定者、是否失敗；被中斷的呼叫標 `"interrupted": true`。每次啟動另寫一行 `"event": "start"`。
+只能由管理員設定檔開啟。每個工具呼叫（含子 agent）寫一行 JSON：時間、作業系統帳號、主機、工作目錄、對話 ID、agent、模型、工具、目標、權限判定與判定者、是否失敗；被中斷的呼叫標 `"interrupted": true`。每次啟動另寫一行 `"event": "start"`。
 
 不記檔案內容、修改內容與工具輸出。目標只留 `file_path`、`command`、`url` 等欄位，最多 500 字；指令與網址裡的密碼、token、API key 會換成 `***`。
 
@@ -223,7 +221,7 @@ IT 可以放一個使用者改不到的設定檔。它最後讀取，優先序�
 
 office 類型不載入寫程式用的任務清單與 worktree 工具。以預設設定量測，送給模型的工具從 23 個減為 18 個（工具說明少 15%）；IT 再禁止 Bash 時是 15 個。
 
-設定方式：`/config set profile office`、環境變數 `AGENT_PROFILE`，或由管理員設定檔依部門固定。子 agent 與團隊成員沿用同一個類型。
+設定方式：`/config set profile office`、環境變數 `AGENT_PROFILE`，或由管理員設定檔依部門固定。子 agent 沿用同一個類型。
 
 ### Office 文件
 
@@ -257,7 +255,7 @@ office 類型不載入寫程式用的任務清單與 worktree 工具。以預設
 ### 六種權限模式
 
 規則層（`deny` → 硬拒絕清單 → 工具自帶放行 → `plan` 唯讀限制 → `ask` → `allow`）永遠優先於模式；
-建立團隊成員與合併 worktree（`NO_ALWAYS_KINDS`）在任何模式下都要使用者親自確認。
+合併 worktree（`NO_ALWAYS_KINDS`）在任何模式下都要使用者親自確認。
 
 | 模式 | 行為 |
 |---|---|
@@ -275,20 +273,34 @@ office 類型不載入寫程式用的任務清單與 worktree 工具。以預設
 
 ### Hooks
 
-同樣寫在上述 settings.json：
+同樣寫在上述 settings.json。事件只有下面五個；其他名稱（包括舊版的 `PreToolUse`、`PostToolUse`、`Stop`）不會載入，啟動時會顯示錯誤。
+
+| 事件 | 時機 | 能做什麼 |
+|---|---|---|
+| `before_tool` | 權限判定前 | 擋下這次呼叫、改寫權限判定（allow／deny／ask）、改寫工具輸入（`updatedInput`）、附上額外上下文；`{"continue": false}` 讓這一批工具跑完後結束請求 |
+| `after_tool` | 每個執行過的工具呼叫之後（成功或失敗都跑） | 回饋附在工具結果後面 |
+| `after_edit` | 改檔工具成功之後 | 例如格式化、lint；回饋附在工具結果後面 |
+| `on_stop` | 模型不再呼叫工具、準備結束時（主 agent 與子 agent 都跑） | 擋下＝把理由交給模型繼續做，最多 3 次 |
+| `on_error` | 工具結果是錯誤，或請求因模型呼叫失敗、重複迴圈而結束 | 工具錯誤時回饋附在結果後面；請求結束時只通知 |
 
 ```json
 {
   "hooks": {
-    "PreToolUse":  [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python .agent/hooks/guard.py"}]}],
-    "PostToolUse": [{"matcher": "Write|Edit", "hooks": [{"type": "command", "command": "python .agent/hooks/pycheck.py", "timeout": 30}]}],
-    "Stop":        [{"hooks": [{"type": "command", "command": "python .agent/hooks/acceptance.py"}]}]
+    "before_tool": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python .agent/hooks/guard.py"}]}],
+    "after_edit":  [{"matcher": "Write|Edit", "hooks": [{"type": "command", "command": "python .agent/hooks/pycheck.py", "timeout": 30}]}],
+    "on_stop":     [{"hooks": [{"type": "command", "command": "python .agent/hooks/acceptance.py"}]}]
   }
 }
 ```
 
-stdin 收到事件的 JSON；exit 2 表示阻擋（stderr 為理由），stdout 可回傳 `{"decision": "block", "reason": ...}`、`{"continue": false}` 或 `hookSpecificOutput`。hook 類型有 `command`、`prompt`、`agent`、`http`，事件清單見 `runtime/hooks.py` 的 `EVENTS`。
-程式介面可用 `ctx.hooks.add("PreToolUse", func, matcher="Bash")` 註冊 Python hook。
+`matcher` 是正規表示式（完整比對），空字串或 `*` 代表全部；`on_stop` 以外的事件比對工具名稱。hook 類型有三種：
+
+- `command`：shell 指令。stdin 收到事件的 JSON；exit 2 表示擋下（stderr 為理由）；exit 0 時 stdout 可回傳 `{"decision": "block", "reason": ...}`、`{"continue": false}` 或 `hookSpecificOutput`；其他結束碼或逾時算錯誤，但不擋下。
+- `http`：用 POST 送出事件的 JSON；2xx 回應的本文照 `command` 的 stdout 規則處理，其他狀態碼算錯誤，但不擋下。
+- `prompt`：請模型判斷一次（只呼叫一次模型，不呼叫工具、不派生 agent），和其他模型呼叫一樣有備援節點。
+
+舊版的 `agent` 類型已移除。每個 hook 都有逾時：預設 60 秒，`command`／`http` 最多 600 秒，`prompt` 最多 60 秒。一個事件最多 16 個設定檔 hook；符合 matcher 的 hooks 並行執行。
+程式介面可用 `agent.services.hooks.add("before_tool", func, matcher="Bash")` 註冊 Python hook。
 
 ### 編輯後檢查
 
@@ -307,7 +319,7 @@ stdin 收到事件的 JSON；exit 2 表示阻擋（stderr 為理由），stdout 
 
 ### 多個模型節點與 API key
 
-`models.nodes.<名稱>` 可以掛多個推論節點，`models.routing` 決定哪個角色（`lead`、`subagent`、`classifier`、`compact`、`teammate`）用哪個節點。節點名稱叫 `default` 的那一筆就是主模型的節點，它只蓋過環境變數；`--base-url`、`--model`、`--api-key`、`models` 與 `config` 區塊、管理員設定檔的值都比它高。節點可以寫的欄位：
+`models.nodes.<名稱>` 可以掛多個推論節點，`models.routing` 決定哪個角色（`lead`、`subagent`、`classifier`、`compact`）用哪個節點。節點名稱叫 `default` 的那一筆就是主模型的節點，它只蓋過環境變數；`--base-url`、`--model`、`--api-key`、`models` 與 `config` 區塊、管理員設定檔的值都比它高。節點可以寫的欄位：
 
 | 欄位 | 說明 |
 |---|---|
@@ -323,7 +335,13 @@ stdin 收到事件的 JSON；exit 2 表示阻擋（stderr 為理由），stdout 
 /model add side http://10.0.0.5:11434 qwen3:8b low --key-env SIDE_API_KEY --ctx 32k --engine ollama --timeout 120
 ```
 
-**備援與斷路器。** `models.fallback_order`（節點名稱清單）決定某個節點連不上時改用哪些節點。每個角色（`lead`、`subagent`、`classifier`、`compact`、`teammate`）的模型都適用：先試該角色的節點，再依清單試其他節點（略過重複）。只有可切換的錯誤（502、503、504、連線失敗、逾時）才會切換，而且只在這次請求還沒輸出任何內容時。每個節點有斷路器：連續 2 次這類錯誤之後暫停使用 60 秒，期間備援排序會略過它；暫停結束後放行一次試探請求，成功就恢復，失敗就再暫停。如果所有候選節點都在暫停中（例如只有一個節點），penna 仍然會照原順序試，不會沒試就失敗。節點暫停與恢復時會顯示一則通知，`/model` 列表的「狀態」欄也看得到。輔助角色（壓縮、分類器）的通知會在下一輪開始時才顯示。獨立指定的 `AGENT_CLASSIFIER_MODEL` 不在節點表裡，沒有備援。
+**備援、重送與斷路器。** `models.fallback_order`（節點名稱清單）決定某個節點連不上時改用哪些節點。每個呼叫模型的地方都走同一套備援：lead、子 agent、壓縮摘要、`auto` 模式的分類器、記憶挑選與 `prompt` 類型的 hook。先試該角色的節點，再依清單試其他節點（略過重複）。只有可切換的錯誤（502、503、504、連線失敗、逾時）才會切換或重送，其他錯誤直接回報：
+
+- 回覆還沒開始輸出時，立刻換下一個還沒試過的節點。
+- 回覆輸出到一半串流才中斷，或所有節點都試過了：等一下再重送（第 1 次等 0.5 秒、第 2 次等 1 秒），最多重送 2 次，優先用還沒試過的節點。只有一個節點時也會重送。輸出到一半的那段回覆會作廢：終端機另起一行標明「· 上面這段回覆不完整，已作廢」，瀏覽器介面直接把它拿掉。那段回覆裡已經提早開始的唯讀工具會被取消；會改檔的工具要等回覆完整才執行，所以不會被作廢的回覆觸發。
+- 重送用完仍失敗時，這次請求以錯誤結束。壓縮摘要例外：所有節點都失敗時捨棄較早的對話、保留最近幾輪，並在摘要的位置註明摘要失敗與完整紀錄的檔案。
+
+每個節點有斷路器：連續 2 次這類錯誤之後暫停使用 60 秒，期間備援排序會略過它；暫停結束後放行一次試探請求，成功就恢復，失敗就再暫停。如果所有候選節點都在暫停中（例如只有一個節點），penna 仍然會照原順序試，不會沒試就失敗。節點暫停與恢復時會顯示一則通知，`/model` 列表的「狀態」欄也看得到。輔助角色（壓縮、分類器）的通知會在下一輪開始時才顯示。獨立指定的 `AGENT_CLASSIFIER_MODEL` 不在節點表裡，沒有備援。
 
 節點寫進 `settings.local.json` 時只存 `api_key_env`，不存金鑰。在 `/model` 為某個角色換模型（`/model <節點>:<模型>`、`/model <模型>`）時只動那個角色：如果別的角色也在用同一個節點，penna 會複製出這個角色自己的節點（名稱像 `default-subagent`），原節點與其他角色的模型不變。
 
@@ -333,7 +351,7 @@ stdin 收到事件的 JSON；exit 2 表示阻擋（stderr 為理由），stdout 
 
 1. 全域：`/config set top_p 0.9`（或 `penna config set …`、`AGENT_TOP_P`）。
 2. 節點：`models.nodes.<名稱>` 裡直接寫同名欄位。
-3. 角色：`models.sampling.<角色>`，角色是 `lead`、`subagent`、`classifier`、`compact`、`teammate`。
+3. 角色：`models.sampling.<角色>`，角色是 `lead`、`subagent`、`classifier`、`compact`。
 
 ```json
 {
@@ -371,7 +389,25 @@ penna skills remove tdd [--scope user]
 
 ### 任務與子 agent
 
-模型用 `TaskCreate` / `TaskUpdate` / `TaskList` / `TaskGet` 管理存在 `.agent/tasks/<清單>/` 的任務（有依賴關係與認領鎖，不經權限詢問），用 `Agent` 派出獨立上下文的子 agent 並只拿回最後報告。
+模型用 `TaskCreate` / `TaskUpdate` / `TaskList` / `TaskGet` 管理存在 `.agent/tasks/<清單>/` 的任務（有依賴關係與認領鎖，不經權限詢問），用 `Agent` 派出獨立上下文的子 agent 並只拿回最後報告。子 agent 的數量與深度有上限，見下一節。
+
+### 執行上限
+
+每個上限都有預設值，不能設成無限。「同時」類的上限，超過的呼叫會排隊等；總數、深度與背景工作的上限，超過時直接回傳錯誤給模型，模型會看到原因並換做法。
+
+| 項目 | 預設 |
+|---|---|
+| 單一工具呼叫的時間 | 120 秒；個別工具可以自己宣告，最多 3600 秒。逾時就取消這次呼叫並回報逾時 |
+| 一個 agent 同時執行的工具呼叫 | 8 個 |
+| 一個 agent 同時執行的子 agent | 4 個 |
+| 一次請求最多派生的子 agent（含背景） | 16 個 |
+| 子 agent 的巢狀深度 | 3 層 |
+| 同時在跑的背景子 agent | 8 個 |
+| 同時在跑的背景 Bash | 8 個 |
+| 同一個呼叫（同工具、同參數）連續失敗 | 3 次之後，一模一樣的呼叫直接拒絕、不執行；有一個不是唯讀的呼叫（可能改了工作區）成功後重新計算。每次請求、每個 agent 各自計算 |
+| 一次請求（含子 agent）的 token | `AGENT_MAX_QUERY_TOKENS`；`0`（預設）＝模型視窗 × 100，視窗未知時 500 萬 |
+
+token 預算以外的上限目前只能從程式介面的 `RunConfig` 調整。結束 penna 時，還在跑的背景 Bash 會連同它們的子行程一起終止。
 
 ### 瀏覽器（選用）
 
@@ -381,13 +417,20 @@ pip install playwright && python -m playwright install chromium     # 或 pip in
 
 `Browser` 工具可開網頁、讀渲染後的文字與可點元素、輸入、點擊、截圖。讀取與截圖不用確認；開網頁、點擊、輸入依網域詢問，可用 `Browser(domain:example.com)` 規則放行。
 
-### 團隊成員
-
-lead 用 `SpawnTeammate` 建立有固定名字的長駐成員（每個都要你確認，不提供一律允許，同時最多 `AGENT_TEAM_MAX_MEMBERS` 個）。成員和 lead 並行工作，用 `SendMessage` 互相寄信；信在收件者下一輪開始時自動注入上下文，lead 閒置時收到信會自動醒來處理。成員閒置時會從任務清單認領可做的任務。協定訊息：`shutdown_request` / `shutdown_response`（請成員關機）、`plan_approval_request` / `plan_approval_response`（以 `require_plan_approval` 建立的成員要先送計畫、核准後才能改檔）。
-
 ### 任務 worktree
 
-`TaskCreate(isolation="worktree")` 的任務在認領時會建立 git worktree（`.agent/worktrees/task-<id>`，分支 `agent/task-<id>`），自動認領的成員就在那裡工作，彼此不會改到同一份檔案。標成完成前必須在 worktree 裡 commit。lead 用 `MergeTaskWorktree` 合併回主目錄，每次都要你確認；有衝突時自動 `git merge --abort`、主目錄不變，任務改成 needs_attention 交給你處理。工作目錄不是 git repo 時直接失敗，不會退回主目錄工作。
+`TaskCreate(isolation="worktree")` 的任務在認領時會建立 git worktree（`.agent/worktrees/task-<id>`，分支 `agent/task-<id>`），認領任務（標成進行中）的 agent 會拿到 worktree 的路徑並在那裡工作，不會改到主目錄的檔案。標成完成前必須在 worktree 裡 commit。lead 用 `MergeTaskWorktree` 合併回主目錄，每次都要你確認；有衝突時自動 `git merge --abort`、主目錄不變，任務改成 needs_attention 交給你處理。工作目錄不是 git repo 時直接失敗，不會退回主目錄工作。
+
+### 對話存檔與崩潰復原
+
+每段對話存成 `.agent/sessions/<id>.jsonl`，只會往後附加：訊息、壓縮、檢查點、被使用者中斷的回合、子 agent／背景子 agent／背景 Bash 的開始與結束、用量。`/session` 顯示目前的檔案。
+
+penna 崩潰或被強制結束後，用 `--continue` 或 `--resume` 接續時：
+
+- 最後一行若只寫了一半，會被截掉並顯示警告，對話照常載入。
+- 畫面顯示「上次執行沒有正常結束（行程崩潰或被終止）。」沒有執行完的工具會補上結果，寫明是行程結束而不是使用者中斷；會改檔的工具另外提醒「繼續前先檢查檔案與 git status」。
+- 當時還在跑的背景子 agent 與背景 Bash 會列出來；下一次請求時也會告訴模型它們的結果不會回來了，需要的話重新執行。
+- `/rewind` 的檢查點清單從存檔重建，可以回到崩潰前拍下的檔案快照。
 
 ## 使用
 
@@ -427,8 +470,9 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 | `/build [指示]` | 離開 `plan` 模式，請模型照剛才的計畫實作 |
 | `/init [補充說明]` | 請模型掃描專案並寫出根目錄的 `AGENTS.md`；檔案已存在時先列出要改的地方，等你確認後才寫入 |
 | `/tasks` | 列出任務清單 |
-| `/usage` | token 用量與上下文使用率（別名 `/tokens`、`/cost`）；有子 agent／成員時依 agent 拆分 |
-| `/status` | 模型、服務位址、權限模式、上下文、語言、任務、團隊等狀態 |
+| `/usage` | token 用量與上下文使用率（別名 `/tokens`、`/cost`）；有子 agent 時依 agent 拆分 |
+| `/status` | 模型、服務位址、權限模式、上下文、語言、任務等狀態 |
+| `/stats` | 這個工作目錄所有對話的累計統計與每日活動 |
 | `/context` | 列出已載入的專案說明檔、Skill、記憶 |
 | `/skills [名稱\|add\|remove]` | 列出 Skill 的來源、可用狀態（`platforms`／`requires-tools` 不符時標出原因）與使用次數；給名稱則顯示路徑、條件與內容預覽；`add`／`remove` 安裝或移除 |
 | `/config [list\|get\|set\|reset] …` | 檢視或調整設定並寫入 user／project／local 設定檔（別名 `/settings`） |
@@ -437,6 +481,7 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 | `/new` | 展開新對話（舊存檔保留），並重置 token 帳本 |
 | `/resume <id>` | 接續指定的對話存檔 |
 | `/clear` | 清空目前對話的上下文 |
+| `/rewind [id]` | 把工作區的檔案回溯到先前的檢查點快照（不動 git 歷史）；接續對話後（包括崩潰之後）也能用 |
 | `/compact [指示]` | 立即摘要壓縮；`[指示]` 會當成摘要的額外要求（例：`/compact 保留所有檔案路徑`） |
 | `/mode [模式]` | 切換權限模式；不給參數就列出六種模式與說明 |
 | `/permissions` | 列出權限模式與 allow / ask / deny 規則（別名 `/perm`、`/rules`） |
@@ -447,8 +492,11 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 | `/thinking` | 切換思考顯示 |
 | `/language [語言]` | 顯示或切換回覆語言（`/language` 空值關閉，下一輪起生效） |
 | `/hooks` | 列出已載入的 hooks 與來源 |
-| `/team` | 列出團隊成員與狀態 |
 | `/worktrees` | 列出任務的 worktree |
+| `/diff [stat]` | 檢視工作區尚未 commit 的 git diff |
+| `/mcp [status\|reconnect]` | 檢視或重新連線設定好的 MCP 伺服器 |
+| `/trust [add\|remove]` | 檢視或管理這個專案資料夾的信任狀態（`~/.penna/trust.json`） |
+| `/menu` | 開啟互動指令選單 |
 | Ctrl-C | 只中斷目前這次請求 |
 
 輸入列的按鍵（prompt_toolkit 已是必要相依）：
@@ -468,30 +516,41 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 `/plan` 與 `/build` 是一組：`/plan` 把權限切到 `plan`（寫入類工具被擋）並送出一個要求計畫的提示，看完計畫後用 `/build` 切回 `default` 並開始實作。
 `/usage` 的上下文算法與壓縮門檻相同（伺服器回報的 `prompt_tokens` 與純估計取大），所以數字和實際觸發壓縮的判斷一致。
 
-權限詢問的回答：`y` 允許一次；成員發出的詢問前面標有 `[名字]`；`a` 一律允許（會顯示將新增的規則與存放位置，刪除類指令不提供；修改檔案只記住這個資料夾裡的檔案，`.git`、`.agent/`（worktrees 與 plans 除外）、`.env`、`AGENTS.md` 每次都問，工作資料夾外的檔案不提供）；`n` 拒絕，`n <理由>` 會把理由交給模型。
+權限詢問的回答：`y` 允許一次；子 agent 發出的詢問前面標有 `[名字]`；`a` 一律允許（會顯示將新增的規則與存放位置，刪除類指令不提供；修改檔案只記住這個資料夾裡的檔案，`.git`、`.agent/`（worktrees 與 plans 除外）、`.env`、`AGENTS.md` 每次都問，工作資料夾外的檔案不提供）；`n` 拒絕，`n <理由>` 會把理由交給模型。
 
 ## 程式介面
 
 ```python
 import asyncio
-from penna import AgentContext, PermissionResult, query
+from pathlib import Path
+from penna import Agent, PermissionResult, query
 from penna.model.client import OpenAIModel
 from penna.context.session import Session
 
 async def main():
-    ctx = AgentContext(workdir=".", model=OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local"))
+    workdir = Path(".")
+    model = OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local")
+    agent = Agent.create(workdir, model, Session.create(workdir))
 
     async def can_use_tool(req):              # req: events.PermissionRequest
         return PermissionResult(allow=True)   # 或 PermissionResult(False, "理由")、remember=True
 
-    async for event in query("修好測試", ctx=ctx, session=Session.create(ctx.workdir),
-                             can_use_tool=can_use_tool):
-        print(event.type, event.to_dict())
+    try:
+        async for event in query("修好測試", agent, can_use_tool=can_use_tool):
+            print(event.type, event.to_dict())
+    finally:
+        await agent.services.aclose()
 
 asyncio.run(main())
 ```
 
-`AgentContext` 的主要欄位：`workdir`、`model`（實作 `ModelClient` 協定即可）、`tools`、`permissions`、`jobs`、`agent_name`、`max_turns`、`system_prompt_extra`、`compaction`（`CompactionConfig`）、`hooks`（`HookManager`）、`project`（`ProjectContext`，用 `ctx.use_project(ProjectContext.load(workdir))` 掛上）、`tasks`（`ctx.use_tasks(TaskStore.for_workdir(workdir))`）、`hook_context`。子 agent 用 `ctx.enable_subagents()` 開啟，瀏覽器用 `ctx.use_browser()`，團隊用 `ctx.use_team(Team(ctx, session, can_use_tool))`（`from penna.task.team import Team`），worktree 用 `ctx.use_worktrees(WorktreeManager(workdir))`（在 `use_tasks` 之後）；結束時 `await ctx.aclose()`。
+`Agent` 由三個物件組成：
+
+- `agent.config`（`RunConfig`）：不可變的設定，例如權限模式、輪數、token 預算、各項執行上限與工具時間上限。要改時用 `agent.reconfigure(max_turns=50)` 換掉整組設定。
+- `agent.services`（`RuntimeServices`）：整棵 agent 樹共用的服務，例如權限引擎 `permissions`、`hooks`（`HookDispatcher`）、模型池、背景工作、檢查點、稽核紀錄、MCP。
+- `agent.scope`（`AgentScope`）：每個 agent 自己的狀態，例如工作目錄、模型（實作 `ModelClient` 協定即可）、工具、對話、用量 `usage`。子 agent 的用量會加總到上層。
+
+擴充功能：專案說明檔用 `agent.use_project(ProjectContext.load(workdir))`，任務用 `agent.use_tasks(TaskStore.for_workdir(workdir))`，子 agent 用 `agent.enable_subagents()`，瀏覽器用 `agent.use_browser()`，worktree 用 `agent.use_worktrees(WorktreeManager(workdir))`（在 `use_tasks` 之後）。結束時 `await agent.services.aclose()`。
 
 ## 架構
 
@@ -499,11 +558,11 @@ asyncio.run(main())
 
 | 子套件 | 責任 |
 |---|---|
-| `runtime/` | `query()` 迴圈與 `AgentContext`、事件型別、工具執行器、生命週期 hook、編輯後檢查（`checks.py`）、token 帳本 |
-| `model/` | OpenAI 相容串流客戶端、取樣參數（`sampling.py`）、多節點 `ModelPool` 與角色分流、`<think>` 分離、重複輸出偵測、`auto` 模式分類器 |
-| `context/` | `.env` 與設定、settings.json、系統提示、專案說明檔／Skill／記憶、Skill 安裝（`skill_install.py`）、三層壓縮、對話存檔 |
+| `runtime/` | `query()` 與 `TurnRunner`（每一輪分成準備、串流、執行工具、判斷是否結束、收尾）、`Agent`（`agent.py`）、事件型別、工具執行器（時間上限與熔斷）、執行上限與 token 預算（`limits.py`）、`HookDispatcher`（`hooks.py`）、編輯後檢查（`checks.py`）、用量（`usage.py`） |
+| `model/` | OpenAI 相容串流客戶端、取樣參數（`sampling.py`）、多節點 `ModelPool`（角色分流、備援、重送、斷路器）、`<think>` 分離、重複輸出偵測、`auto` 模式分類器 |
+| `context/` | `.env` 與設定、settings.json、系統提示、專案說明檔／Skill／記憶、Skill 安裝（`skill_install.py`）、三層壓縮、對話存檔（只往後附加的事件日誌與崩潰復原） |
 | `permission/` | 六種權限模式、allow/ask/deny 規則、唯讀 Bash 白名單、資料夾信任、git-tree 檢查點 |
-| `task/` | 任務儲存與依賴圖、子 agent、團隊成員與信箱、git worktree |
+| `task/` | 任務儲存與依賴圖、子 agent 與背景子 agent、git worktree |
 | `tools/` | 檔案、Bash、Shell、網頁、瀏覽器、AST 符號、任務、worktree 與 MCP 工具 |
 | `cli/` | `penna` 進入點、斜線指令、輸入層、Rich 渲染器與狀態列 |
 
@@ -521,6 +580,8 @@ uv run python scripts/test_scorecard.py --junit temp/junit.xml --coverage temp/c
 
 Windows 繁中系統（cp950）跑測試前先設 `PYTHONUTF8=1`。記分卡門檻：通過率 100%、總時間 90 秒內、行覆蓋率 95%、分支覆蓋率 90%，核心模組各 95%／90%。
 
+CI（`.github/workflows/ci.yml`）另有 `gates` 工作：`mypy --strict`（`runtime`、`context`、`model`）、分層與並行上限檢查、確定性 eval 與 cassette 回放、SIGKILL 崩潰復原、執行上限與熔斷、全角色備援。
+
 - 測試用的腳本化假模型在 `tests/fake.py`：`FakeModel(call("Read", {...}), text("..."))`，每次 `stream()` 吐出下一組事件，並記下收到的請求。
 - 新功能的完成標準：假模型測試全過、記分卡全部通過。
 - 打包：在上一層目錄重建 `penna.zip`，排除 `.env`、`.agent/`、`__pycache__/`。
@@ -534,4 +595,5 @@ Windows 繁中系統（cp950）跑測試前先設 `PYTHONUTF8=1`。記分卡門�
 | 啟動時警告 Ollama 的視窗可能只有 4k | 在 Ollama 伺服器設 `OLLAMA_CONTEXT_LENGTH`，penna 的 `AGENT_CONTEXT_TOKENS` 設成同一個數字 |
 | PowerShell 中 `&&` 報錯 | Windows PowerShell 5.1 不支援；安裝 Git for Windows 或 PowerShell 7，或設定 `PENNA_SHELL` |
 | 中文亂碼 | 使用 Windows Terminal；penna 會把主控台與 PowerShell 輸出切到 UTF-8 |
+| 接續對話時顯示「上次執行沒有正常結束」 | 上次 penna 崩潰或被強制結束。照提示檢查列出的檔案與 `git status`；需要時用 `/rewind` 回到先前的檢查點。見「對話存檔與崩潰復原」 |
 | 想撤銷一律允許的規則 | 編輯 `<workdir>/.agent/settings.local.json` 的 `permissions.allow` |
