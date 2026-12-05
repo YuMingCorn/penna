@@ -1354,8 +1354,9 @@ def _child_probe(out_path: str) -> None:
     Path(out_path).write_text(json.dumps(probe_sync_output()), encoding="utf-8")   # 寬度探測要真的終端機：壓測替身一律回 1;1
 
 
-def _term_query(query: str, done: str, timeout: float = 0.5) -> str:
-    """把終端機切到 raw 模式，送出 query，讀回覆直到符合正規式 done 或逾時。回傳讀到的原始字串。"""
+def _term_query(query: str, done: str, timeout: float = 0.5, pre: str = "", settle: float = 0.0) -> str:
+    """把終端機切到 raw 模式，先送 pre 並等 settle 秒（讓終端機先畫完），再送出 query，
+    讀回覆直到符合正規式 done 或逾時。回傳讀到的原始字串。"""
     got = ""
     if sys.platform == "win32":
         import ctypes
@@ -1369,6 +1370,10 @@ def _term_query(query: str, done: str, timeout: float = 0.5) -> str:
         k.SetConsoleMode(hin, 0x0200)                     # ENABLE_VIRTUAL_TERMINAL_INPUT，關掉行緩衝與回顯
         k.SetConsoleMode(hout, old_out.value | 0x0004)    # ENABLE_VIRTUAL_TERMINAL_PROCESSING
         try:
+            if pre:
+                sys.stdout.write(pre)
+                sys.stdout.flush()
+                time.sleep(settle)
             sys.stdout.write(query)
             sys.stdout.flush()
             end = time.time() + timeout
@@ -1390,6 +1395,9 @@ def _term_query(query: str, done: str, timeout: float = 0.5) -> str:
         old = termios.tcgetattr(fd)
         try:
             tty.setraw(fd)
+            if pre:
+                os.write(sys.stdout.fileno(), pre.encode())
+                time.sleep(settle)
             os.write(sys.stdout.fileno(), query.encode())
             end = time.time() + timeout
             while time.time() < end:
@@ -1433,7 +1441,8 @@ def probe_widths(timeout: float = 0.5) -> dict:
 
     out: dict = {}
     for name, text in WIDTH_SAMPLES.items():
-        got = _term_query("\r\x1b[2K" + text + "\x1b[6n", r"\x1b\[\d+;\d+R", timeout)
+        # 先印、等 30 ms 再問游標位置：Windows 上中間隔著 ConPTY，要讓外層終端機先畫完這個樣本
+        got = _term_query("\x1b[6n", r"\x1b\[\d+;\d+R", timeout, pre="\r\x1b[2K" + text, settle=0.03)
         m = re.search(r"\x1b\[\d+;(\d+)R", got)
         out[name] = {"codepoints": " ".join(f"U+{ord(c):04X}" for c in text),
                      "terminal": int(m[1]) - 1 if m else None,
@@ -1441,6 +1450,8 @@ def probe_widths(timeout: float = 0.5) -> dict:
                      "wcwidth": wcswidth(text), "rich": cell_len(text)}
     sys.stdout.write("\r\x1b[2K")
     sys.stdout.flush()
+    # 可信的前提：ASCII 量到 1 格、中文量到 2 格。否則回覆不是畫完樣本之後的游標位置（例如中間有人代答）
+    out["valid"] = out["ascii"]["terminal"] == 1 and out["cjk"]["terminal"] == 2
     return out
 
 
