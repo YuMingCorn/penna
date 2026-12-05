@@ -1,4 +1,4 @@
-"""全螢幕介面的終端機層：同步輸出（DEC 2026）、終端機還原、離開時的重印方式。
+"""全螢幕介面的終端機層：同步輸出（DEC 2026）、終端機還原、離開時的重印方式、國旗的寬度。
 
 用 prompt_toolkit 的 pipe input 驅動真的 Application，輸出是一個 Vt100_Output（開著滑鼠追蹤）寫進「錄音終端機」：
 每一次 flush 記成一筆，所以能檢查「BSU、整幀、ESU 在同一次寫入裡」，也能檢查整段位元組結尾是不是還原好了。
@@ -19,11 +19,12 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.output.vt100 import Vt100_Output
+from prompt_toolkit.utils import get_cwidth
 from rich.text import Text
 
 from penna.cli import keymap
 from penna.cli.screen import FullScreen
-from penna.cli.term import BSU, DECRQM_SYNC, ESU, SyncOutput, parse_sync_reply, sync_override
+from penna.cli.term import BSU, DECRQM_SYNC, ESU, SyncOutput, flag_cells, parse_sync_reply, sync_override
 
 from .test_screen import until
 
@@ -395,3 +396,65 @@ async def test_an_explicit_color_depth_wins_over_colorterm(tmp_path, monkeypatch
     await s.finish("close")
     last = s.term.writes[-1]
     assert "38;2;" not in last and "38;5;" in last
+
+
+# ---- 國旗的寬度 ----
+
+FLAG = "\U0001F1F9\U0001F1FC"           # 🇹🇼
+
+
+def clear_width_caches() -> None:
+    from prompt_toolkit.layout import screen as pt_screen
+    from prompt_toolkit.utils import _CHAR_SIZES_CACHE
+
+    _CHAR_SIZES_CACHE.clear()
+    pt_screen._CHAR_CACHE.clear()
+
+
+@pytest.fixture
+def prompt_toolkit_widths(monkeypatch):
+    """每個測試從 prompt_toolkit 原本的字寬開始，結束後也還原（字寬快取是整個行程共用的）。"""
+    for name in ("TERM_PROGRAM", "PENNA_FLAG_WIDTH"):
+        monkeypatch.delenv(name, raising=False)
+    clear_width_caches()
+    yield
+    clear_width_caches()
+
+
+def test_flag_width_comes_from_the_override_then_the_terminal():
+    assert flag_cells({}) is None
+    assert flag_cells({"TERM_PROGRAM": "vscode"}) == 2
+    assert flag_cells({"TERM_PROGRAM": "vscode", "PENNA_FLAG_WIDTH": "4"}) == 4
+    assert flag_cells({"PENNA_FLAG_WIDTH": " 2 "}) == 2
+    assert flag_cells({"TERM_PROGRAM": "WezTerm", "PENNA_FLAG_WIDTH": "3"}) is None
+
+
+def test_in_vscode_a_flag_is_wrapped_as_the_two_cells_the_terminal_draws(tmp_path, monkeypatch, prompt_toolkit_widths):
+    """VS Code 的終端機把一面國旗畫成 2 格（實測）；prompt_toolkit 原本算 4 格，換行會在國旗中間切開。"""
+    monkeypatch.setenv("TERM_PROGRAM", "vscode")
+    assert get_cwidth(FLAG) == 4
+    screen = FullScreen(workdir=tmp_path, output=DummyOutput())
+    assert get_cwidth(FLAG) == 2 and get_cwidth("中" + FLAG + "👍") == 6       # 其他寬字不變
+    t = screen.transcript
+    t.resize(5, 3)
+    t.write("ab" + FLAG + "cd")
+    assert ["".join(text for _, text in row) for row in t.view() if row] == ["ab" + FLAG + "c", "d"]
+
+
+def test_an_explicit_flag_width_wins_over_the_terminal(tmp_path, monkeypatch, prompt_toolkit_widths):
+    monkeypatch.setenv("TERM_PROGRAM", "vscode")
+    monkeypatch.setenv("PENNA_FLAG_WIDTH", "4")
+    FullScreen(workdir=tmp_path, output=DummyOutput())
+    assert get_cwidth(FLAG) == 4
+
+
+def test_other_terminals_keep_prompt_toolkit_widths(tmp_path, prompt_toolkit_widths):
+    FullScreen(workdir=tmp_path, output=DummyOutput())
+    assert get_cwidth(FLAG) == 4
+
+
+def test_the_wrapper_can_be_copied():
+    import copy
+
+    out = copy.copy(SyncOutput(FakeOutput()))
+    assert out.get_size() == Size(rows=1, columns=2)

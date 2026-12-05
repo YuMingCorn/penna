@@ -51,8 +51,8 @@ from .keymap import (ESC_TIMEOUT_S, add_prompt_bindings, focus_window, hidden_fi
                      set_unhandled_key_hook, strip_continuation)
 from .panel import add_panel_bindings, split_lines
 from .render import ACCENT
-from .term import (DECRQM_SYNC, ESU, SyncOutput, is_vt_output, parse_sync_reply, replay_text, split_raw_lines,
-                   supports_sync, sync_override)
+from .term import (DECRQM_SYNC, ESU, SyncOutput, flag_cells, is_vt_output, parse_sync_reply, replay_text,
+                   set_flag_cells, split_raw_lines, supports_sync, sync_override)
 
 Fragments = list[tuple[str, str]]
 
@@ -444,6 +444,9 @@ class FullScreen:
             self.sync.enabled = True
         self._sync_query_pending = self.sync is not None and self._sync_override is None
         self._prev_key_hook: Callable[[str], None] | None = None
+        cells = flag_cells()                 # 對話紀錄還沒有任何一行換過行、畫面一個字都還沒畫之前定好國旗的寬度
+        if cells is not None:
+            set_flag_cells(cells)
         size = output.get_size()
         self.transcript = Transcript(width=size.columns, height=size.rows)
         self.sink = TranscriptSink(self)

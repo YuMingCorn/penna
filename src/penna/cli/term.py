@@ -1,4 +1,4 @@
-"""全螢幕介面和終端機之間的兩件事：同步輸出（DEC 2026），以及離開全螢幕時把對話紀錄原樣印回去。
+"""全螢幕介面和終端機之間的三件事：同步輸出（DEC 2026）、國旗的寬度，以及離開全螢幕時把對話紀錄原樣印回去。
 
 純函式與一個薄薄的 Output 包裝；不依賴 screen.py。
 
@@ -17,7 +17,7 @@ from __future__ import annotations
 import os
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 BSU = "\x1b[?2026h"                 # begin synchronized update
@@ -84,6 +84,8 @@ class SyncOutput:
         self.inner.flush()
 
     def __getattr__(self, name: str) -> Any:
+        if name == "inner":                 # 還沒設 inner（copy／pickle 先建空物件再查屬性）：不要自己呼叫自己
+            raise AttributeError(name)
         return getattr(self.inner, name)
 
     @property
@@ -92,6 +94,36 @@ class SyncOutput:
         舊式主控台視窗裡真正的滑鼠記錄）用 isinstance 判斷輸出的種類，不成立就當作沒有處理器：包了之後滑鼠會整個失效。
         isinstance(output, SyncOutput) 仍然成立（isinstance 先看 type(output)）。"""
         return type(self.inner)
+
+
+# ---- 國旗的寬度 ----
+
+REGIONAL_INDICATORS = range(0x1F1E6, 0x1F200)     # 國旗由兩個區域指示符號組成（🇹🇼 = U+1F1F9 U+1F1FC）
+
+
+def flag_cells(env: Mapping[str, str] | None = None) -> int | None:
+    """國旗在終端機上佔幾格。PENNA_FLAG_WIDTH=2 或 4 直接指定；沒指定時，VS Code 的終端機是 2，其他終端機回傳 None，
+    也就是照 prompt_toolkit 的算法（每個區域指示符號 2 格，一面國旗 4 格）。
+    VS Code 是實測的（docs/bench/phase1-runs/probe-vscode-terminal.json）：其他 Emoji 的寬度它和 prompt_toolkit 都一致，只有國旗不同。"""
+    env = os.environ if env is None else env
+    value = env.get("PENNA_FLAG_WIDTH", "").strip()
+    if value in ("2", "4"):
+        return int(value)
+    return 2 if env.get("TERM_PROGRAM") == "vscode" else None
+
+
+def set_flag_cells(cells: int) -> None:
+    """讓 prompt_toolkit 算寬度時，一面國旗佔 cells 格（每個區域指示符號 cells // 2 格）。整個行程共用。
+    兩層快取都要清掉：字寬快取也存了含這些字元的字串總寬，畫面的 Char 快取存了每個字的寬度。已經是這個寬度就不動。"""
+    from prompt_toolkit.layout import screen as pt_screen
+    from prompt_toolkit.utils import _CHAR_SIZES_CACHE
+
+    width = cells // 2
+    if all(_CHAR_SIZES_CACHE.get(chr(cp)) == width for cp in REGIONAL_INDICATORS):
+        return
+    _CHAR_SIZES_CACHE.clear()
+    _CHAR_SIZES_CACHE.update({chr(cp): width for cp in REGIONAL_INDICATORS})
+    pt_screen._CHAR_CACHE.clear()
 
 
 # ---- 原始 ANSI：寫入時切行 ----
