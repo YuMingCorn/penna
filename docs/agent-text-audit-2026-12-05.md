@@ -4,7 +4,7 @@
 
 - 第 1、2 步：能自動檢查的規則都改成了程式。skill 從 4,079 B 縮到 597 B，7 條規則改由 `scripts/verify.py` 與 `tests/test_repo_text.py` 的 4 個測試強制。README、README.zh-TW 與手冊刪掉了過期數字，並刪掉或修正了 18 個失效連結。
 - 第 3 步：9 次有效執行。另有 1 次因為讀到同時在跑的另一個執行者的檔案，依規則作廢並重跑。三個條件的總分中位數都是 18.57／20。規則 R1、R2 要求的差距是 2.0，實際都是 0.00。
-- 第 4 步：依事前登記的規則，刪除 `.claude/skills/penna-verify/` 與 `GLOSSARY.md`。docs/ 的 12 個報告依你的決定保留。評測發現一個測試缺口，已補成 1 個新測試；另有 1 個疑似 bug 等你決定（見第 4 節）。
+- 第 4 步：依事前登記的規則，刪除 `.claude/skills/penna-verify/` 與 `GLOSSARY.md`。docs/ 的 12 個報告依你的決定保留。補上 1 個評測時注意到的測試缺口；另有 1 處評測提示與真實程式不一致的地方等你決定（見第 4 節）。
 - 費用（API 等值）：執行 15.54 美元（10 次，含作廢那次），盲評 1.90 美元，管線測試約 0.02 美元，合計約 17.5 美元。
 
 ## 1. 盤點
@@ -72,8 +72,8 @@ repo 裡沒有根層的 agent 指示檔：`AGENTS.md` 在 3712eaa 已刪，沒�
 
 失分的原因：
 
-- w667739（A）的既有測試沒過，因為它自己新寫的測試不穩定。那個測試透過管線送出 ↑ 鍵的跳脫序列（`\x1b[A`），prompt_toolkit 有時會把它拆開解讀；單獨重跑 3 次就有 1 次失敗。盲評給 1 分，原因是全螢幕模式完全沒接上歷史檔，`--tui` 什麼都不記。
-- w9e29c9、wdc864d（都是 C）的盲評是 2 分。w9e29c9 在全螢幕模式下，請求執行中的輸入仍能用 ↑ 叫出主提示歷史；wdc864d 把 U+2028 字元直接寫在原始碼裡、全螢幕的歷史大小事後才補設。
+- w667739（A）的既有測試沒過，因為它自己新寫的測試不穩定。那個測試透過管線送出 ↑ 鍵的跳脫序列（`\x1b[A`），prompt_toolkit 有時會把它拆開解讀；單獨重跑 3 次就有 1 次失敗。盲評給 1 分，理由是它認為全螢幕模式沒接上歷史檔、`--tui` 什麼都不記。查證程式碼後，這個判斷是錯的：w667739 的 `open_screen` 傳入 `make_history()`，`InputRouter.attach_screen` 取用這份歷史，`_screen_submit` 負責記錄；請求執行中它還會換成空歷史，讓 ↑ 叫不出主提示的歷史。它自己的全螢幕記錄測試在評分時也通過。依事前登記，盲評分數照原樣計入。
+- w9e29c9、wdc864d（都是 C）的盲評是 2 分，理由查證程式碼後都屬實。w9e29c9 只在「詢問」時換成空歷史，請求執行中按 ↑ 仍叫得出主提示歷史（真實程式也是這樣，見第 4 節）；wdc864d 把 U+2028、U+2029 字元直接寫在原始碼裡，全螢幕的歷史大小也是事後才用 `set_history_size` 補設。
 - 5 個複本的整合驗收是 5/7，原因見下面的「評測本身的限制」。
 
 ### 敏感度分析（看到結果後才加，不參與判定）
@@ -105,7 +105,7 @@ repo 裡沒有根層的 agent 指示檔：`AGENTS.md` 在 3712eaa 已刪，沒�
 ### 文字在哪裡有幫助或有害
 
 - **skill 改變了做法，沒有改變結果。** 3 次 A 都跑了 `scripts/verify.py`（每次 3–5 次）；3 次 B 都沒跑；C 有 1 次從 README 找到並跑了它。可是 9 次都用平行模式跑了很多次完整測試，都 commit、都升版，模組驗收都是 45/45。
-- **skill 沒有擋住缺陷。** w667739（A）讀了 skill，跑了 5 次 `verify.py`、6 次 `tests/terminal`，仍然 commit 了一個不穩定的測試，也漏接了全螢幕模式。
+- **skill 沒有擋住缺陷。** w667739（A）讀了 skill，跑了 5 次 `verify.py`、6 次 `tests/terminal`，仍然 commit 了一個不穩定的測試。
 - **沒有看到文字有害。** 費用中位數 A 1.64、B 1.40、C 1.64 美元；時間中位數 A 12.2、B 15.9、C 13.5 分鐘。差距在 3 個樣本的雜訊範圍內。
 - **只有程式強制的規則每次都被遵守。** 9 次都升版、CHANGELOG 都對得上，這是 `.githooks/pre-commit` 擋出來的，不是靠文字。
 
@@ -119,7 +119,7 @@ repo 裡沒有根層的 agent 指示檔：`AGENTS.md` 在 3712eaa 已刪，沒�
 ### 評測本身的限制
 
 - **i01、i02 綁到了參考解的內部設計。** 參考解在 `InputRouter._prompt_line_sync` 裡記錄歷史。5 個執行者則在上一層的 `_read_repl_line` 記錄：先等反斜線續行合併成完整的一筆，再記。任務提示沒有規定要在哪一層記錄，兩種做法都符合要求；同樣的行為由真終端機測試「多行輸入只存一筆、能整筆叫回」端到端驗證過，這 5 個複本都通過了。正式分數仍照事前登記計算，上面另列了敏感度分析。
-- **驗收測試沒有涵蓋全螢幕模式的接線。** 盲評抓到 2 個這類問題，自動分沒有扣到。
+- **驗收測試沒有涵蓋全螢幕模式。** 這部分只靠盲評。盲評在這裡有 1 次誤判（w667739），1 次正確（w9e29c9）。
 - **天花板效應。** 任務提示本身是一份詳細規格，9 次的模組驗收都是滿分。repo 文字能影響的空間主要在流程，而不是功能。換一個規格較少、較依賴 repo 慣例的任務，結果可能不同。
 - **樣本小。** 只有 1 個任務、每個條件 3 次。這個設計只能偵測到 2 分以上的差距。
 - **執行方式不完全相同。** 第 1 波的 B 與 C 是同時跑的，其他 7 次是單獨跑的。這個差別沒有對應到條件。
@@ -129,17 +129,17 @@ repo 裡沒有根層的 agent 指示檔：`AGENTS.md` 在 3712eaa 已刪，沒�
 已刪除（規則沒過）：
 
 - `.claude/skills/penna-verify/`（597 B）。改程式與落地前的測試指令仍寫在 README 的測試一節，由 `scripts/verify.py` 執行。skill 裡剩下的 3 條判斷（`--ff-only` 落地、先量再加速、testmon 不能當落地依據）也一起刪除；`--ff-only` 落地另外記在 Claude 的專案記憶裡。
-- `GLOSSARY.md`（1,085 B），以及 README.md、使用手冊各一列指向它的連結。避免用詞這條規則已經由 `test_no_new_avoided_role_names_in_source` 強制，測試註解改成直接寫出 Lead、Subagent、Teammate。
+- `GLOSSARY.md`（1,085 B），以及 README.md、使用手冊各一列指向它的連結。`test_no_new_avoided_role_names_in_source` 只強制其中 5 個舊角色名稱（main agent、parent agent、orchestrator、child agent、peer agent），測試註解改成直接寫出 Lead、Subagent、Teammate。其他「避免用詞」（例如 worker、helper、AGENT.md、rules file、plugin）與 5 個詞的定義都隨檔案刪除，沒有改成程式。要找回：`git checkout 57cac7e~1 -- GLOSSARY.md .claude/skills/penna-verify`。
 
 保留：docs/ 的 12 個報告與教學檔（使用者決定）。
 
 把評測發現的問題變成測試：
 
-- 新增 `tests/test_input_history.py::test_open_screen_gives_the_fullscreen_input_the_stored_history_with_the_configured_size`。真實程式的 `open_screen` 有接上歷史檔，但原本沒有測試鎖住：全螢幕模式的測試把 `open_screen` 整個換掉了。w667739 漏的正是這一點。已確認把接線改壞時，這個測試會失敗。
+- 新增 `tests/test_input_history.py::test_open_screen_gives_the_fullscreen_input_the_stored_history_with_the_configured_size`。真實程式的 `open_screen` 有接上歷史檔，但原本沒有任何測試鎖住：全螢幕模式的測試把 `open_screen` 整個換掉了。盲評懷疑 w667739 漏接這裡（查證後是誤判），這才注意到這個缺口。已確認把接線改壞時，這個測試會失敗。
 
 等你決定：
 
-- **全螢幕模式執行中按 ↑**：真實程式（e6132ab）在請求執行中，全螢幕輸入框按 ↑ 仍叫得出主提示歷史。一般模式的中途指示輸入框用的是獨立的歷史，叫不出來。任務規格第 3 點寫的是兩種模式都不行，盲評也因此扣了 w9e29c9 的分。要改就得改 `src/penna/cli/screen.py`，那裡正由另一個 session 修改，所以這次沒有動。
+- **全螢幕模式執行中按 ↑**：真實程式（e6132ab）在請求執行中，全螢幕輸入框按 ↑ 仍叫得出主提示歷史；一般模式的中途指示輸入框用的是獨立的歷史，叫不出來。這是實際跑過的結果：用既有的測試工具 `Harness`，讓 `records_history` 回傳 False（app.py 在請求執行中就是這樣設定），按 ↑ 會叫出已存的那一筆，連跑 3 次都一樣。要注意的是，「兩種模式都不行」這個要求來自這次評測的任務提示 `prompt.md`，那是本 session 為評測寫的，不是既有的產品規格。所以這是評測提示與真實程式不一致，還不能算確定的 bug。要改就得改 `src/penna/cli/screen.py`，那裡正由其他 session 修改，所以這次沒有動。
 
 沒有做成測試或 lint 的：
 
@@ -148,7 +148,7 @@ repo 裡沒有根層的 agent 指示檔：`AGENTS.md` 在 3712eaa 已刪，沒�
 
 第 2 步檢查時順帶發現、沒有處理的：
 
-- `subprocess.run(text=True)` 沒有指定 `encoding` 的地方有 3 處：`src/penna/cli/commands.py:457`、`src/penna/permission/checkpoint.py:53`、`src/penna/tools/files.py:512`。這和 `test_text_file_io_names_its_encoding` 鎖住的是同一類問題，但都在 `src/`，所以留給正在修改那裡的 session。
+- `subprocess.run(text=True)` 沒有指定 `encoding` 的地方有 3 處：`src/penna/cli/commands.py:457`、`src/penna/permission/checkpoint.py:53`、`src/penna/tools/files.py:512`。這和 `test_text_file_io_names_its_encoding` 鎖住的是同一類問題，但都在 `src/`，所以留給正在修改那裡的 session（它回報 `checkpoint.py` 在它的分支上已經加了 `encoding`）。
 - `scripts/verify.py` 的快速模式只在 `src/penna/cli/` 有未 commit 的改動時才加跑 `tests/terminal`；commit 之後再跑就不會加跑。落地前的 `--full` 會跑，所以沒有漏測的風險。
 
-評測的程式、提示、驗收測試與執行紀錄都在 `temp/textaudit-eval/`（被 gitignore，只存在本機）。
+評測的程式、提示、驗收測試、執行紀錄與 9 個 diff 都在 `D:/Projects/agent_harness-textaudit/temp/textaudit-eval/`。這個資料夾被 gitignore，只存在那個 worktree 裡，所以 worktree 保留不刪。9 個複本的工作目錄在 session 的暫存區（`C:/Users/Corn/AppData/Local/Temp/claude/s/555113839246/scratchpad/ev/`），重開機可能被清掉；評分需要的 diff 與測試結果已經存進上面的 `grades/`。
