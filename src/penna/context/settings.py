@@ -106,6 +106,7 @@ class Settings:
     audit_required: bool = False
     managed_error: str = ""   # 管理員設定檔讀不懂：penna 拒絕啟動
     skipped: list[RiskItem] = field(default_factory=list)   # restrict_project 時略過的專案風險項目
+    auto_memory_directory: str = ""   # autoMemoryDirectory：只認使用者與管理員的設定檔（專案層的忽略並警告）
 
     @property
     def managed_keys(self) -> set[str]:
@@ -182,6 +183,17 @@ def _merge_mcp_servers(s: Settings, raw: Any) -> None:
                 s.mcp_servers[str(sname).strip()] = dict(scfg)
 
 
+def _read_memory_directory(s: Settings, raw: Any, path: Path, scope: str) -> None:
+    """autoMemoryDirectory 決定模型能不經詢問寫入的資料夾，所以只有使用者自己與管理員的設定檔算數；
+    專案與本機專案設定檔（來路不明的 repo 可以夾帶）一律忽略，並警告一次。後讀的層優先（管理員最後）。"""
+    if scope in PROJECT_SCOPES:
+        s.errors.append(f"{path}: autoMemoryDirectory 只在使用者或管理員的設定檔有效，專案設定檔裡的這一項已忽略")
+    elif isinstance(raw, str) and raw.strip():
+        s.auto_memory_directory = raw.strip()
+    else:
+        s.errors.append(f"{path}: autoMemoryDirectory 必須是路徑字串")
+
+
 def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workdir: Path) -> None:
     """把一個設定檔的內容合併進 s（後讀的檔案優先）。"""
     perms = data.get("permissions") or {}
@@ -207,6 +219,8 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
         s.hooks.append((str(path), data["hooks"]))
     if "postEditChecks" in data:
         s.post_edit_checks.append((str(path), data["postEditChecks"]))
+    if "autoMemoryDirectory" in data:
+        _read_memory_directory(s, data["autoMemoryDirectory"], path, scope)
     raw_skill_paths = data.get("skillPaths")
     if isinstance(raw_skill_paths, list):
         for raw in raw_skill_paths:

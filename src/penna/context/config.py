@@ -116,23 +116,36 @@ _MIN_CREDENTIAL_CHARS = 8   # 太短的值（例如 "local"、"none"）不算金
 class LoadedEnv(NamedTuple):
     files: list[str]    # 實際載入的 .env 檔案路徑
     names: set[str]     # 這次呼叫新加進 os.environ 的變數名稱（載入前不存在的）
+    project_names: frozenset[str] = frozenset()   # 其中由專案資料夾的 .env（不是 ~/.penna 或套件目錄的）帶進來的
+
+
+def _same_file(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
 def load_env() -> LoadedEnv:
     """載入 .env，回傳實際載入的檔案路徑與這次新加進環境的變數名稱。
     優先順序：真實環境變數 > 目前目錄往上找到的 .env > ~/.penna/.env > 套件目錄的 .env。
-    變數名稱由呼叫端交給 ChildEnv.dotenv_names，ChildEnv.build() 靠它不讓子程序拿到 .env 裡的金鑰。"""
+    變數名稱由呼叫端交給 ChildEnv.dotenv_names，ChildEnv.build() 靠它不讓子程序拿到 .env 裡的金鑰。
+    project_names 是專案 .env 單獨帶進來的名稱：專案資料夾來路不明，有些設定（記憶資料夾的位置）不能聽它的。
+    名稱若專案 .env 與 ~/.penna/.env 都有，先載入的專案 .env 勝出，所以算專案的（寧可忽略，不採信）。"""
     try:
         from dotenv import find_dotenv, load_dotenv
     except ImportError:
         return LoadedEnv([], set())
     before = set(os.environ)
     loaded: list[str] = []
-    for path in (find_dotenv(usecwd=True), str(user_env_path()), str(Path(__file__).resolve().parents[1] / ".env")):
+    project: set[str] = set()
+    package_env = str(Path(__file__).resolve().parents[1] / ".env")
+    first = find_dotenv(usecwd=True)
+    for path in (first, str(user_env_path()), package_env):
         if path and Path(path).is_file() and path not in loaded:
+            seen = set(os.environ)
             load_dotenv(path, override=False)
+            if path == first and not _same_file(path, str(user_env_path())) and not _same_file(path, package_env):
+                project |= set(os.environ) - seen
             loaded.append(path)
-    return LoadedEnv(loaded, set(os.environ) - before)
+    return LoadedEnv(loaded, set(os.environ) - before, frozenset(project))
 
 
 @dataclass

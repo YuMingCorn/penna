@@ -172,14 +172,18 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
                                child_env=child_env)
     agent = Agent.create(cfg.workdir, lead_model, session, config=run_config, services=services,
                          tools=default_tools(edit_reindent=cfg.edit_reindent))
-    from ..context.memory import is_auto_memory_enabled, resolve_layout
+    from ..context.memory import is_auto_memory_enabled, legacy_memory_notice, resolve_layout
 
+    # 記憶資料夾的位置只聽使用者自己的來源：環境變數（專案 .env 帶進來的不算）與使用者、管理員的 settings
     layout = resolve_layout(cfg.workdir, enabled=is_auto_memory_enabled(cfg), team=cfg.team_memory,
-                            daily_log=cfg.memory_daily_log)
+                            daily_log=cfg.memory_daily_log, trusted_dir=settings.auto_memory_directory,
+                            project_env_names=loaded.project_names)
     agent.use_project(ProjectContext.load(cfg.workdir, max_instruction_chars=cfg.instruction_max_chars,
                                           skill_paths=settings.skill_paths, memory_layout=layout))
     for err in agent.services.project.errors:
         console.print(Text(f"Skill 讀取問題：{err}", style="yellow"))
+    if notice := legacy_memory_notice(cfg.workdir, layout):   # 舊位置還有檔案：提醒一行，不搬也不刪
+        console.print(Text(notice, style="yellow"), soft_wrap=True)
     for line in session.recovery.notices():   # 接續的對話上次沒有正常結束
         console.print(Text(line, style="yellow"), soft_wrap=True)
     office = cfg.profile == "office"   # 任務清單與 worktree 是寫程式用的：會計、行政用不到，少送幾個工具給模型
