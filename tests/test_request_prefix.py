@@ -57,7 +57,7 @@ async def _sent_body(repo: Path, home: Path, mode: str) -> dict:
     async for _ in query("hello", ctx):
         pass
     await model.http.aclose()
-    return bodies[0]
+    return next(b for b in bodies if b.get("tools"))   # 記憶挑選的側邊請求不帶 tools，先送出時略過它
 
 
 @pytest.mark.asyncio
