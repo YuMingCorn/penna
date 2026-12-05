@@ -120,6 +120,24 @@ LINGER_SECONDS = 1.0
 CAPTURE_LIMIT = 1_000_000
 
 
+def _incomplete_utf8_tail(data: bytes) -> int:
+    for back in range(1, min(4, len(data)) + 1):
+        byte = data[-back]
+        if byte < 0x80:
+            return 0
+        if byte >= 0xC0:
+            needed = 2 if byte < 0xE0 else 3 if byte < 0xF0 else 4
+            return back if back < needed else 0
+    return 0
+
+
+def _stray_utf8_head(data: bytes) -> int:
+    count = 0
+    while count < min(3, len(data)) and 0x80 <= data[count] < 0xC0:
+        count += 1
+    return count
+
+
 class _HeadAndTail:
     def __init__(self, limit: int) -> None:
         self._head_room = limit * 2 // 3
@@ -142,7 +160,10 @@ class _HeadAndTail:
     def value(self) -> bytes:
         if not self._omitted:
             return bytes(self._head + self._tail)
-        return bytes(self._head) + f"\n\n... [{self._omitted} bytes omitted] ...\n\n".encode() + bytes(self._tail)
+        head = bytes(self._head[:len(self._head) - _incomplete_utf8_tail(self._head)])
+        tail = bytes(self._tail[_stray_utf8_head(self._tail):])
+        omitted = self._omitted + len(self._head) - len(head) + len(self._tail) - len(tail)
+        return head + f"\n\n... [{omitted} bytes omitted] ...\n\n".encode() + tail
 
 
 @dataclass
@@ -201,8 +222,9 @@ async def collect(proc: asyncio.subprocess.Process, tree: "ProcessTree", timeout
         # 樹結束後管線就會關閉；逃出行程群組的後代（setsid）可能還握著，所以等待有上限，到了就放棄讀取
         for waiting in (lambda: io, proc.wait):
             try:
-                await asyncio.wait_for(waiting(), LINGER_SECONDS)
-            except (asyncio.TimeoutError, OSError, ValueError):
+                async with asyncio.timeout(LINGER_SECONDS):
+                    await waiting()
+            except (TimeoutError, OSError, ValueError):
                 pass
     return Collected(out.value(), err.value(), proc.returncode, timed_out, lingered)
 
