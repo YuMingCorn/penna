@@ -10,7 +10,7 @@ import pytest
 
 from penna.context.session import Session
 from penna.context.settings import load_settings
-from penna.permission.engine import RULE_SOURCES, CheckScope, PermissionEngine, Rule, parse_rule
+from penna.permission.engine import CheckScope, PermissionEngine, Rule, parse_rule
 from penna.runtime import events as ev
 from penna.runtime.loop import query
 from penna.tools.base import Tool, obj
@@ -53,7 +53,6 @@ def test_the_source_is_not_part_of_what_makes_two_rules_the_same():
     assert str(Rule("Bash", "ls", "managed")) == "Bash(ls)"
     assert Rule("Bash").source == "" and Rule("Bash", "ls", "project").labeled() == "Bash(ls)（來自 project）"
     assert Rule("Bash", "ls").labeled() == "Bash(ls)"
-    assert set(RULE_SOURCES) == {"managed", "user", "project", "local", "cli", "session"}
 
 
 def test_every_rule_from_the_settings_files_knows_its_layer(layers):

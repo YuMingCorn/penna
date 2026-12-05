@@ -39,7 +39,6 @@ DEFAULT_CONTEXT_TOKENS = 256_000
 FALLBACK_MODEL = "qwen3.8-flash-next"
 DEFAULT_LANGUAGE = "繁體中文"
 PROFILE_NAMES = ("coding", "office")
-MODEL_PROFILES = ("auto", "local", "frontier")
 _LOCAL_KEYS = {"", "local", "none", "empty", "sk-no-key-required"}   # 本機伺服器常見的佔位金鑰
 
 

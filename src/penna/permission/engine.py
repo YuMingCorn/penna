@@ -99,8 +99,6 @@ def normalize_mode(mode: str) -> str:
 # 只用來比對 Read 規則的替身（不會被執行）
 READ_PROBE = Tool("Read", "", {}, run=None, kind="read", read_only=True, path_arg="file_path")
 
-RULE_SOURCES = ("managed", "user", "project", "local", "cli", "session")   # 規則來自哪一層（"" = 沒記錄）
-
 
 @dataclass(frozen=True)
 class Rule:
