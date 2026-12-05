@@ -174,6 +174,25 @@ def test_a_glob_pattern_that_climbs_out_of_the_folder_is_not_exempt(world):
     assert verdict(work, layout, "Grep", {"pattern": "x", "glob": "../*.md", "path": str(layout.dir)}) == "ask"
 
 
+def test_file_content_with_dot_dot_in_it_does_not_cost_the_write_its_channel(world):
+    """Write 的 content、Edit 的 old_string／new_string 是檔案內容，不是路徑：記憶裡常有 src/../tests 這類字。"""
+    work, _hidden, layout = world
+    topic = str(layout.dir / "reference_paths.md")
+    for body in ("see src/../tests", "C:\\a\\..\\b", "../relative/start", "..", "a/./../b"):
+        assert verdict(work, layout, "Write", {"file_path": topic, "content": body}) == "allow", body
+    assert verdict(work, layout, "Edit", {"file_path": topic, "old_string": "../a", "new_string": "x/../y"}) == "allow"
+
+
+def test_an_untrusted_custom_root_is_fully_inert_not_even_a_deny(world):
+    """指到家目錄或 .agent 底下的自訂位置：通道什麼都不給，也不替那裡的 .. 或連結路徑下拒絕令；照一般規則問。"""
+    work, _hidden, _layout = world
+    folder = work / ".agent" / "memory"
+    folder.mkdir(parents=True)
+    sneaky = str(folder) + os.sep + "sub" + os.sep + ".." + os.sep + "x.md"
+    for target in (str(folder / "x.md"), sneaky):
+        assert verdict(work, _custom(folder), "Write", {"file_path": target, "content": "x"}, "acceptEdits") == "ask", target
+
+
 # ---- 資料夾裡仍受保護的名稱 ---------------------------------------------------------------
 
 @pytest.mark.parametrize("rel", [".env", ".env.local", "AGENTS.md", "agent.md", ".git/hooks/pre-commit",
@@ -342,6 +361,9 @@ async def test_a_model_uses_all_five_file_tools_on_its_memories_with_no_permissi
     assert asked == []                                          # 一次都沒問
     results = [e for e in events if isinstance(e, ev.ToolResult)]
     assert [r.is_error for r in results] == [False] * 5, [r.content for r in results]
+    by_id = {r.tool_call_id: r.content for r in results}
+    assert "use pytest" in by_id["r"]                           # Read 真的讀到內容
+    assert "feedback_testing.md" in by_id["g"] and "feedback_testing.md" in by_id["o"]   # "(no matches)" 不是錯誤，所以要看內容
     assert "use pytest -q" in topic.read_text(encoding="utf-8")
     assert hidden.is_dir() and ".penna" in str(memdir)
 

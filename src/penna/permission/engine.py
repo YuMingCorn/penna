@@ -523,17 +523,18 @@ class PermissionEngine:
         raw = args.get(tool.path_arg)
         if not isinstance(raw, str) or not raw.strip():
             return None   # Grep、Glob 沒給 path：搜尋工作資料夾，不是記憶資料夾
+        if not self._memory_root_trusted(at, layout):
+            return None   # 不可信的自訂位置：通道完全不作用，連拒絕都不做
         try:
             target = memory_target(raw, at.workdir, layout)
         except PathTraversalError as e:
             return Decision("deny", f"記憶資料夾的路徑不合格：{e}", "memory")
         if target is None:
             return None
-        # 其他字串參數（Glob 的 pattern）有 .. 一層：Glob 會把樣式開頭不含萬用字元的幾層接在 path 後面，.. 就走出資料夾了
-        for key, value in args.items():
-            if key != tool.path_arg and isinstance(value, str) and ".." in re.split(r"[\\/]", value):
-                return None
-        if not self._memory_root_trusted(at, layout):
+        # 搜尋工具的樣式參數有 .. 一層：Glob 會把樣式開頭不含萬用字元的幾層接在 path 後面，.. 就走出資料夾了。
+        # 只看這兩個參數：Write 的 content、Edit 的 old_string 是檔案內容，寫了 a/../b 也不能因此失去通道
+        if tool.kind == "read" and any(isinstance(args.get(k), str) and ".." in re.split(r"[\\/]", args[k])
+                                       for k in ("pattern", "glob")):
             return None
         try:
             parts = [_norm_part(p) for p in target.relative_to(Path(os.path.abspath(layout.dir))).parts]
