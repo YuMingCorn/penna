@@ -60,8 +60,7 @@ class CallBreaker:
     只有真的執行過的呼叫才算成功或失敗；被它拒絕、被權限拒絕或參數錯誤的呼叫都不算。
     成功的呼叫清掉自己的計數；成功而且可能改了狀態（不是唯讀）的呼叫清掉全部計數：工作區變了，
     同樣的參數可能有不同的結果（例如改完程式再跑一次同一個測試指令）。
-    使用者在詢問時拒絕的呼叫另外記在 denied（連同當時的權限模式）：同一次請求裡一模一樣的重複呼叫，
-    在還會再問的情況下直接拒絕、不再詢問；使用者中途下新指示或換權限模式就清掉。
+    使用者在詢問時拒絕的呼叫另記在 denied：同一次請求、同一個權限模式下一模一樣的重複呼叫不再詢問，直接拒絕。
     一次請求、一個 agent 一份：TurnRunner 建立，傳給每一輪的執行器。"""
     limit: int
     streaks: dict[CallKey, int] = field(default_factory=dict)
@@ -489,6 +488,8 @@ class StreamingToolExecutor:
                 if c.circuit_key is not None:
                     self.breaker.record(c.circuit_key, result.is_error,
                                         changed_state=not _read_only(self.registry.get(c.name), c.args))
+                if (asked := self.registry.get(c.name)) is not None and asked.needs_user and not result.is_error:
+                    self.breaker.forget_denials()
                 async for e in self._post(c):
                     yield e
                 if (problem := self._audit(c)):

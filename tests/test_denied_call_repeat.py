@@ -120,3 +120,20 @@ async def test_changing_the_permission_mode_asks_again_when_the_call_still_needs
     results = _results(await _run("go", agent, asker))
     assert len(asker.requests) == 2
     assert all(r.content.startswith("Permission denied") for r in results)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_to_an_ask_user_question_lets_the_refused_call_ask_again(tmp_path: Path):
+    question = {"questions": [{"header": "Write?", "question": "May I write x.txt?",
+                               "options": [{"label": "Yes"}, {"label": "No"}]}]}
+
+    async def answer(event: ev.UserQuestion):
+        return [ev.QuestionAnswer(header="Write?", question="May I write x.txt?", selected=["Yes"])]
+
+    model = FakeModel(call("Write", WRITE, "a"), call("AskUser", question, "q"), call("Write", WRITE, "b"), text("done"))
+    agent = make_agent(tmp_path, model, ask_user=answer)
+    asker = Asker(False, True)
+    results = _results(await _run("go", agent, asker))
+    assert len(asker.requests) == 2
+    assert results[0].content.startswith("Permission denied") and not results[2].is_error
+    assert (tmp_path / "x.txt").exists()
