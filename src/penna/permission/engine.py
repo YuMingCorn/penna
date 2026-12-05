@@ -526,7 +526,7 @@ def bash_views(command: str, depth: int = 0, finds: bool = False) -> tuple[list[
             shlex.split(command, posix=True)
         except ValueError:
             opaque = True
-    finds = finds or bool(_FIND_WORD.search(command))
+    finds = finds or bool(_FIND_WORD.search(_bare(command)))
     for fragment in _FINE_SPLIT.split(command):
         fragment = fragment.strip()
         if not fragment:

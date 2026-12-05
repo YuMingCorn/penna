@@ -27,6 +27,9 @@ FIND_DELETE = [
     "timeout 5 find . -delete",
     "bash -c 'find . -delete'",
     "ls && find . -delete",
+    "f'i'nd . -delete",
+    "\"find\" . -delete",
+    "fi\"n\"d . \\( -name x \\) -delete",
 ]
 FIND_EXEC_RM = [
     "find . -exec rm {} +",
@@ -44,6 +47,8 @@ FIND_EXEC_RM = [
     "find . -exec unbuffer rm {} +",
     "/usr/bin/find . -exec rm {} +",
     "timeout 5 find . -exec rm {} +",
+    "fi'n'd . -exec rm {} \\;",
+    "f\"i\"nd . -regex '(a|b)c' -exec rm {} +",
 ]
 FIND_THAT_REMOVES = [*FIND_DELETE, *FIND_EXEC_RM]
 
