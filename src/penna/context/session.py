@@ -13,6 +13,7 @@ import time
 import uuid
 from functools import cached_property
 from pathlib import Path
+from typing import Any
 
 from ..runtime.events import Event
 from ..runtime.trace import Trace
@@ -25,10 +26,10 @@ def sessions_dir(workdir: Path) -> Path:
 
 
 class Session:
-    def __init__(self, path: Path, messages: list[dict] | None = None, persist: bool = True):
+    def __init__(self, path: Path, messages: list[dict[str, Any]] | None = None, persist: bool = True):
         self.path = path
         self.id = path.stem
-        self.messages: list[dict] = messages or []
+        self.messages: list[dict[str, Any]] = messages or []
         self.persist = persist
 
     @classmethod
@@ -41,7 +42,7 @@ class Session:
         path = sessions_dir(workdir) / f"{session_id.removesuffix('.jsonl')}.jsonl"
         if not path.is_file():
             raise FileNotFoundError(f"找不到對話存檔 {path}")
-        messages = []
+        messages: list[dict[str, Any]] = []
         for line in path.read_text(encoding="utf-8").splitlines():
             try:
                 rec = json.loads(line)
@@ -63,18 +64,18 @@ class Session:
             raise FileNotFoundError("這個工作目錄還沒有對話存檔")
         return cls.load(workdir, files[-1].stem)
 
-    def _write(self, rec: dict) -> None:
+    def _write(self, rec: dict[str, Any]) -> None:
         if not self.persist:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-    def append(self, message: dict) -> None:
+    def append(self, message: dict[str, Any]) -> None:
         self.messages.append(message)
         self._write({"kind": "message", "message": message})
 
-    def replace(self, messages: list[dict]) -> None:
+    def replace(self, messages: list[dict[str, Any]]) -> None:
         """壓縮後換掉整段訊息。存檔寫一筆 compact 紀錄，載入時從這裡重新開始。"""
         self.messages = list(messages)
         self._write({"kind": "compact", "messages": self.messages})
@@ -91,7 +92,7 @@ class Session:
             if trace and self.trace is not None:
                 self.trace.event(event)
 
-    def model_messages(self) -> list[dict]:
+    def model_messages(self) -> list[dict[str, Any]]:
         return [{k: v for k, v in m.items() if not k.startswith("_")} for m in self.messages]
 
     def repair(self) -> int:

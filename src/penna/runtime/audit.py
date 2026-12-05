@@ -16,6 +16,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 # 工具參數裡可以當成「目標」記錄的欄位；content、old_string、new_string 這類內容欄位一律不記
 TARGET_FIELDS = ("file_path", "path", "command", "url", "pattern", "glob", "query", "action", "name",
@@ -71,8 +72,8 @@ def redact(text: str) -> str:
     return text
 
 
-def audit_target(args: dict | None) -> dict[str, str]:
-    out = {}
+def audit_target(args: dict[str, Any] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
     for key in TARGET_FIELDS:
         value = (args or {}).get(key)
         if value is None or value == "":
@@ -99,7 +100,8 @@ class AuditLog:
         log.path = Path(template.replace("{user}", log.user).replace("{host}", log.host)).expanduser()
         return log
 
-    def tool_call(self, *, session: str, agent: str, workdir: str, model: str, tool: str, args: dict | None,
+    def tool_call(self, *, session: str, agent: str, workdir: str, model: str, tool: str,
+                  args: dict[str, Any] | None,
                   decision: str, by: str, reason: str, is_error: bool, interrupted: bool = False) -> str:
         """寫一筆；寫入失敗回傳錯誤訊息（只回報第一次，之後安靜略過）。"""
         record = {
@@ -117,7 +119,7 @@ class AuditLog:
         return self._append({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "user": self.user, "host": self.host,
                              "workdir": workdir, "event": "start", "profile": profile})
 
-    def _append(self, record: dict) -> str:
+    def _append(self, record: dict[str, Any]) -> str:
         line = json.dumps(record, ensure_ascii=False) + "\n"
         try:
             with self._lock:

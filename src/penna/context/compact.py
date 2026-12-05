@@ -20,9 +20,12 @@ import html
 import json
 import re
 from dataclasses import dataclass, replace
-from typing import Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from ..runtime import events as ev
+
+if TYPE_CHECKING:
+    from ..model.client import ModelClient
 
 CLEARED = "[舊的工具輸出已清除以節省上下文；需要的話請重新執行工具取得]"
 _CLEARED_HEAD = "[舊的工具輸出已清除以節省上下文"
@@ -35,7 +38,7 @@ def cleared_placeholder(path: str = "") -> str:
     return f"{_CLEARED_HEAD}；完整輸出存在 {path}，需要時用 Read 讀取（可用 offset/limit 分段）]"
 
 
-def is_cleared(content) -> bool:
+def is_cleared(content: object) -> bool:
     return isinstance(content, str) and content.startswith(_CLEARED_HEAD)
 
 SUMMARY_PROMPT = """Your context window is almost full, so this conversation will be compacted.
@@ -114,7 +117,7 @@ def estimate_text(text: str) -> int:
     return ascii_chars // 4 + (len(text) - ascii_chars)
 
 
-def estimate_tokens(messages: list[dict]) -> int:
+def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     return sum(estimate_text(json.dumps(m, ensure_ascii=False)) + 4 for m in messages)
 
 
@@ -123,7 +126,7 @@ def estimate_tokens(messages: list[dict]) -> int:
 KEPT_TOOLS = ("Skill", "AskUser")
 
 
-def _result_names(messages: list[dict]) -> dict[int, str]:
+def _result_names(messages: list[dict[str, Any]]) -> dict[int, str]:
     """每則工具結果訊息（索引）-> 發出它的工具名稱：往前找最近一則帶同一個 id 的 assistant tool_calls。
     工具結果自己不帶名稱；本機模型常重用 call id（每輪都是 call_0），所以要依序解析，不能用一張全域的 id 對照表。"""
     bound: dict[str, str] = {}
@@ -137,7 +140,7 @@ def _result_names(messages: list[dict]) -> dict[int, str]:
     return out
 
 
-def clear_old_tool_outputs(messages: list[dict], keep: int,
+def clear_old_tool_outputs(messages: list[dict[str, Any]], keep: int,
                            path_for: Callable[[str], str] | None = None,
                            protect: tuple[str, ...] = KEPT_TOOLS) -> list[str]:
     """就地把較舊的工具輸出換成佔位字。回傳被清掉的 tool_call_id（依序）。
@@ -169,7 +172,7 @@ def is_context_overflow(exc: BaseException) -> bool:
     return any(k in msg for k in OVERFLOW_MARKERS) and ("token" in msg or "context" in msg or "length" in msg)
 
 
-async def summarize(model, system_prompt: str, messages: list[dict], extra_instructions: str = "",
+async def summarize(model: "ModelClient", system_prompt: str, messages: list[dict[str, Any]], extra_instructions: str = "",
                     on_usage: Callable[[int, int], None] | None = None) -> str:
     prompt = SUMMARY_PROMPT + (f"\n\nAdditional instructions:\n{extra_instructions}" if extra_instructions else "")
     # 避免 messages 以 user 結尾時再補一則 user 訊息，造成嚴格 chat template（Llama/Mistral/Qwen）報錯
@@ -186,13 +189,13 @@ async def summarize(model, system_prompt: str, messages: list[dict], extra_instr
     return text
 
 
-def _turn_starts(messages: list[dict]) -> list[int]:
+def _turn_starts(messages: list[dict[str, Any]]) -> list[int]:
     """可以切段的位置（不含 0）：每則 user 或 assistant 訊息的開頭。工具結果跟在發出它的 assistant 後面，
     所以從這些位置切，永遠不會拆散 tool_calls 與工具結果的配對。"""
     return [i for i, m in enumerate(messages) if i > 0 and m.get("role") in ("user", "assistant")]
 
 
-def _suffix_tokens(messages: list[dict]) -> list[int]:
+def _suffix_tokens(messages: list[dict[str, Any]]) -> list[int]:
     """suffix[i] = estimate_tokens(messages[i:])，一次算完，避免每個切點重算整段。"""
     suffix = [0] * (len(messages) + 1)
     for i in range(len(messages) - 1, -1, -1):
@@ -200,7 +203,7 @@ def _suffix_tokens(messages: list[dict]) -> list[int]:
     return suffix
 
 
-def select_recent_tail(messages: list[dict], keep_turns: int, max_tokens: int = 0) -> list[dict]:
+def select_recent_tail(messages: list[dict[str, Any]], keep_turns: int, max_tokens: int = 0) -> list[dict[str, Any]]:
     """從對話尾端切出最近的完整輪次（不拆散 tool_calls 與工具結果的配對），回傳複本；第一則訊息永遠不在尾段裡。
     先試最近 keep_turns 則 user 請求的完整內容。放不進 max_tokens，或只有一則 user 訊息（長任務）時，
     改從工具呼叫的輪次切：有預算時保留放得進預算的最多輪，沒有預算時保留最近 keep_turns 輪。"""
@@ -231,7 +234,7 @@ def _shorten_text(text: str, head: int = SHRINK_HEAD_CHARS, tail: int = SHRINK_T
     return f"{text[:head]}\n…[省略 {cut} 字]…\n{text[-tail:]}"
 
 
-def shorten_message(message: dict, head: int = SHRINK_HEAD_CHARS) -> dict:
+def shorten_message(message: dict[str, Any], head: int = SHRINK_HEAD_CHARS) -> dict[str, Any]:
     """過長的文字只留頭（head 字）尾（head/2 字）。工具呼叫的參數改成一段仍是合法 JSON 的說明
     （本機模型的 chat template 會解析它）。"""
     m = dict(message)
@@ -249,7 +252,7 @@ def shorten_message(message: dict, head: int = SHRINK_HEAD_CHARS) -> dict:
     return m
 
 
-def shrink_for_summary(messages: list[dict], max_tokens: int) -> list[dict]:
+def shrink_for_summary(messages: list[dict[str, Any]], max_tokens: int) -> list[dict[str, Any]]:
     """讓要摘要的訊息放得進 max_tokens（上下文溢位時，原本的內容本身就送不出去）。先把過長的訊息截成頭尾；
     還放不下，就從最舊的輪次開始丟掉，換成一則說明；只剩最後一輪仍放不下（一輪裡有好幾個超長的工具呼叫），
     再把留下的訊息截得更短。不拆散 tool_calls 與工具結果；不修改 messages。"""
@@ -313,7 +316,7 @@ def _unesc(text: str) -> str:
     return _UNESC.sub(lambda m: f"<{m.group(1)}/{m.group(2)}>", text)
 
 
-def _tool_args(raw) -> dict:
+def _tool_args(raw: object) -> dict[str, Any]:
     try:
         data = json.loads(raw) if isinstance(raw, str) else raw
     except json.JSONDecodeError:
@@ -321,11 +324,11 @@ def _tool_args(raw) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def collect_kept(messages: list[dict]) -> list[KeptItem]:
+def collect_kept(messages: list[dict[str, Any]]) -> list[KeptItem]:
     """從訊息找出要帶過壓縮的內容，依時間由舊到新：每個 Skill 的最新全文（Skill 工具的結果，或使用者用 /<名稱> 載入的
     <skill> 區塊；一個名稱一份）與每一筆 AskUser 的問題和回答。用工具名稱判斷，結果的內容原樣複製、不解析；
     失敗的 Skill 載入（Error: 開頭）不算。要用原始訊息呼叫（不是清除或截短之後的）。"""
-    calls: dict[str, tuple[str, dict]] = {}
+    calls: dict[str, tuple[str, dict[str, Any]]] = {}
     items: dict[str, KeptItem] = {}
 
     def put(item: KeptItem) -> None:
@@ -358,11 +361,11 @@ def collect_kept(messages: list[dict]) -> list[KeptItem]:
     return list(items.values())
 
 
-def _as_list(value) -> list:
+def _as_list(value: object) -> list[object]:
     return value if isinstance(value, list) else []
 
 
-def parse_kept(messages: list[dict]) -> list[KeptItem]:
+def parse_kept(messages: list[dict[str, Any]]) -> list[KeptItem]:
     """前一次摘要標頭（<conversation-summary> 開頭的 user 訊息）裡 <kept-context> 帶著的內容；再壓縮一次時從這裡接回來，
     不然第二次摘要就把它們丟了。別的 user 訊息裡長得像的區塊不採信。"""
     items: list[KeptItem] = []
@@ -442,7 +445,7 @@ def kept_context(items: list[KeptItem], budget: int, path_for: Callable[[str], s
     return "\n".join(parts)
 
 
-def summary_message(summary: str, current_request: str, tasks: str = "", sources: str = "", kept: str = "") -> dict:
+def summary_message(summary: str, current_request: str, tasks: str = "", sources: str = "", kept: str = "") -> dict[str, Any]:
     """摘要後唯一的一則訊息。tasks：目前的任務清單（有未完成任務時附上，避免摘要漏掉進度）。
     sources：原始紀錄在哪裡（對話存檔與 trace 的路徑），模型缺細節時可以自己讀回來。
     kept：kept_context 的結果（Skill 全文、AskUser 問答原文），接在摘要後面。"""

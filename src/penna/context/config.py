@@ -11,7 +11,10 @@ import os
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
+
+if TYPE_CHECKING:
+    from .compact import CompactionConfig
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 _URL_PASSWORD = re.compile(r"(://[^/:@\s]*:)[^/\s]*@")   # https://user:pa@ss@host：比對到最後一個 @，密碼裡的 @ 也遮
@@ -226,12 +229,12 @@ class Config:
     repetition_penalty: float | None = None
     max_tokens: int | None = None
     seed: int | None = None
-    extra_body: dict | None = None
+    extra_body: dict[str, Any] | None = None
     engine: str = "auto"            # AGENT_ENGINE：引擎方言（auto 或 model/dialect.py 的名稱）；app 會用 parse_engine 檢查
     context_explicit: bool = False  # context_tokens 是使用者明確設的（環境變數的值不是預設值、設定檔）：Ollama 的視窗警告用
     # base_url、model、api_key 之中，比環境變數更高層（models 區塊、config 區塊、命令列旗標、管理員設定檔）給了值的欄位。
     # 預設節點（models.nodes.default）只蓋過環境變數的值，不蓋過這些欄位；app.build 設定，model/pool.default_node_config 讀
-    endpoint_explicit: frozenset = frozenset()
+    endpoint_explicit: frozenset[str] = frozenset()
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -347,7 +350,7 @@ def apply_model_profile(cfg: "Config", requested: str, explicit: set[str]) -> No
             setattr(cfg, field, row.local if cfg.model_profile == "local" else row.frontier)
 
 
-def compaction_for(cfg: Config, context_tokens: int | None = None):
+def compaction_for(cfg: Config, context_tokens: int | None = None) -> "CompactionConfig":
     """依 Config 產生 CompactionConfig：門檻 = 視窗 × 比例（compact_clear_ratio、compact_threshold），
     再用 compact_clear_tokens／compact_summary_tokens 封頂（0 = 不封頂）；加上保留最近輪數。"""
     from .compact import CompactionConfig

@@ -15,7 +15,7 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from ..context.config import ChildEnv
 from ..tools.shell import LINGER_SECONDS, collect, decode, spawn
@@ -87,12 +87,13 @@ def edit_check_timeout(checks: list[EditCheck]) -> int:
     return math.ceil(max((c.timeout for c in checks), default=0) + 3 * LINGER_SECONDS) + 5
 
 
-def edit_check_hook(checks: list[EditCheck], workdir: Path, child_env: ChildEnv):
+def edit_check_hook(checks: list[EditCheck], workdir: Path,
+                    child_env: ChildEnv) -> Callable[[dict[str, Any]], Awaitable[str | None]]:
     """after_edit hook：對剛寫入的檔案跑符合的檢查（同一個檔案的檢查並行），回傳失敗的輸出。
     child_env 是檢查指令的子程序環境變數規則（.env 帶進來的金鑰不傳給它）。"""
     root = Path(workdir).resolve()
 
-    async def post_edit_checks(payload: dict) -> str | None:
+    async def post_edit_checks(payload: dict[str, Any]) -> str | None:
         raw = str((payload.get("tool_input") or {}).get("file_path") or "")
         if not raw:
             return None

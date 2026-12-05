@@ -16,15 +16,19 @@ import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from ..runtime import events as ev
 from ..context.config import ChildEnv, normalize_base_url
-from ..model.client import OpenAIModel
+from ..model.client import ModelClient, OpenAIModel
 from ..model.dialect import AUTO, EngineProbe, parse_engine
 from ..model.endpoint import wire
 from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
+
+if TYPE_CHECKING:
+    from ..context.config import Config
+    from ..context.settings import Settings
 
 VALID_ROLES = ("lead", "subagent", "classifier", "compact")
 
@@ -32,21 +36,25 @@ VALID_ROLES = ("lead", "subagent", "classifier", "compact")
 class RoleModel:
     """角色層取樣覆寫：共用節點模型的連線、semaphore、名稱與狀態，只在呼叫時疊上這個角色的取樣參數。"""
 
+    base: OpenAIModel         # 兩個欄位用 object.__setattr__ 設定（__setattr__ 會把其他屬性轉給 base）；這裡只宣告型別
+    overrides: Sampling
+    name: str                 # 讀寫都轉給 base；宣告型別是為了讓 RoleModel 符合 ModelClient
+
     def __init__(self, base: OpenAIModel, overrides: Sampling) -> None:
         object.__setattr__(self, "base", base)
         object.__setattr__(self, "overrides", overrides)
 
-    def __getattr__(self, name: str):
+    def __getattr__(self, name: str) -> Any:
         return getattr(self.base, name)
 
-    def __setattr__(self, name: str, value) -> None:
+    def __setattr__(self, name: str, value: Any) -> None:
         setattr(self.base, name, value)
 
     @property
     def sampling(self) -> Sampling:
         return self.overrides.over(self.base.sampling)
 
-    def stream(self, messages: list[dict], tools: list[dict]):
+    def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> AsyncIterator[ev.Event]:
         return self.base.stream(messages, tools, sampling=self.overrides)
 
 
@@ -65,9 +73,9 @@ class ModelNodeConfig:
     temperature: float = 0.0
     sampling: Sampling = Sampling()
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         """存進設定檔的樣子：沒設的值不寫，否則存下來的預設值會變成永遠明確的設定。"""
-        d: dict = {
+        d: dict[str, Any] = {
             "base_url": self.base_url,
             "tier": self.tier,
         }
@@ -125,7 +133,7 @@ def resolve_api_key(cfg: ModelNodeConfig) -> tuple[str, str]:
                       f"請設定 {env} 之後重新啟動 penna。")
 
 
-def _parse_sampling(where: str, raw: dict, errors: list[str]) -> Sampling:
+def _parse_sampling(where: str, raw: dict[str, Any], errors: list[str]) -> Sampling:
     try:
         return replace(Sampling.from_mapping(raw), temperature=None)
     except ValueError as e:
@@ -133,7 +141,7 @@ def _parse_sampling(where: str, raw: dict, errors: list[str]) -> Sampling:
         return Sampling()
 
 
-def _parse_engine_setting(where: str, ncfg: dict, errors: list[str]) -> str:
+def _parse_engine_setting(where: str, ncfg: dict[str, Any], errors: list[str]) -> str:
     """節點的 engine；舊的 backend 鍵與舊值在這裡被接受（engine 勝過 backend）。不認得的值記進 errors，當 auto。"""
     try:
         return parse_engine(ncfg.get("engine") or ncfg.get("backend"))
@@ -142,7 +150,7 @@ def _parse_engine_setting(where: str, ncfg: dict, errors: list[str]) -> str:
         return AUTO
 
 
-def _parse_limit(where: str, raw, errors: list[str]) -> int | None:
+def _parse_limit(where: str, raw: Any, errors: list[str]) -> int | None:
     """節點明確設的並發上限；沒設或不合法都是 None（不合法的記進 errors）。"""
     if raw in (None, ""):
         return None
@@ -153,7 +161,7 @@ def _parse_limit(where: str, raw, errors: list[str]) -> int | None:
         return None
 
 
-def _parse_timeout(where: str, raw, errors: list[str]) -> float | None:
+def _parse_timeout(where: str, raw: Any, errors: list[str]) -> float | None:
     """節點的讀取逾時（秒）；沒設是 None（用全域預設）。要正數，不合法的記進 errors 並當沒設。"""
     if raw in (None, ""):
         return None
@@ -167,12 +175,12 @@ def _parse_timeout(where: str, raw, errors: list[str]) -> float | None:
     return value
 
 
-def _entry_url(entry: dict) -> str:
+def _entry_url(entry: dict[str, Any]) -> str:
     return str(entry.get("base_url") or entry.get("url") or entry.get("ip") or "").strip()
 
 
-def _node_from_entry(nname: str, entry: dict, cfg, errors: list[str], *, base_url: str, model: str, api_key: str,
-                     api_key_env: str, engine: str) -> ModelNodeConfig:
+def _node_from_entry(nname: str, entry: dict[str, Any], cfg: "Config", errors: list[str], *, base_url: str,
+                     model: str, api_key: str, api_key_env: str, engine: str) -> ModelNodeConfig:
     """settings 的一筆節點定義轉成 ModelNodeConfig。位址、模型、金鑰與引擎由呼叫端決定（預設節點要和 cfg 合併），
     其餘欄位（層級、視窗、並發上限、逾時、溫度、取樣）一律從這筆定義讀，所以每個節點只有這一條解析路徑。"""
     where = f"models.nodes.{nname}"
@@ -194,7 +202,7 @@ def _node_from_entry(nname: str, entry: dict, cfg, errors: list[str], *, base_ur
     )
 
 
-def default_node_config(settings, cfg, errors: list[str] | None = None) -> ModelNodeConfig:
+def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] | None = None) -> ModelNodeConfig:
     """預設節點（default）設定的唯一來源：app 與 ModelPool.from_settings 都只從這裡拿它，不在別處另外建。
 
     位址、模型與金鑰的優先序：管理員設定檔、命令列旗標、設定檔的 models 與 config 區塊（這些都已經併在 cfg 裡，
@@ -202,7 +210,7 @@ def default_node_config(settings, cfg, errors: list[str] | None = None) -> Model
     引擎：節點自己的設定高於環境變數 AGENT_ENGINE。其他欄位（層級、視窗、並發上限、逾時、取樣）只有節點定義有。"""
     errors = errors if errors is not None else []
     entry = dict((getattr(settings, "nodes", None) or {}).get("default") or {})
-    above_env = getattr(cfg, "endpoint_explicit", frozenset())
+    above_env: frozenset[str] = getattr(cfg, "endpoint_explicit", frozenset())
 
     def pick(key: str, from_entry: str, from_cfg: str) -> str:
         return from_cfg if key in above_env or not from_entry else from_entry
@@ -297,13 +305,15 @@ class FailoverModel:
     """給輔助角色（壓縮、分類器、記憶挑選、prompt hook）用的模型：stream 走模型池的備援與斷路器，其餘屬性照原模型。
     這些呼叫的消費者只讀文字與用量，所以備援與斷路器的通知改放進池的晚到通知，由 loop 在下一輪開始時送出。"""
 
-    def __init__(self, pool: "ModelPool", model) -> None:
+    name: str   # 讀取轉給原模型（見 __getattr__）；這裡只宣告型別，讓 FailoverModel 符合 ModelClient
+
+    def __init__(self, pool: "ModelPool", model: ModelClient) -> None:
         self._pool, self._model = pool, model
 
-    def __getattr__(self, name: str):
+    def __getattr__(self, name: str) -> Any:
         return getattr(self._model, name)
 
-    def stream(self, messages: list[dict], tools: list[dict]):
+    def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> AsyncIterator[ev.Event]:
         return self._pool.stream_model(self._model, messages, tools, notify=self._pool.post_notice)
 
 
@@ -443,7 +453,7 @@ class ModelPool:
                    child_env=child_env)
 
     @classmethod
-    def from_settings(cls, settings, cfg, *, default_node: ModelNodeConfig | None = None,
+    def from_settings(cls, settings: "Settings", cfg: "Config", *, default_node: ModelNodeConfig | None = None,
                       repetition_config: RepetitionConfig | None = None,
                       inline_tool_calls: bool = True, child_env: ChildEnv | None = None) -> "ModelPool":
         """從設定檔與 cfg 建池。預設節點只由 default_node_config 決定（app 已經先算過就用 default_node 傳進來，
@@ -514,7 +524,7 @@ class ModelPool:
             raise KeyError(f"Unknown model node {name!r}; available: {', '.join(self.models)}")
         return self.models[name]
 
-    def for_role(self, role: str) -> OpenAIModel:
+    def for_role(self, role: str) -> OpenAIModel | RoleModel:
         """角色的模型；這個角色有取樣覆寫時回傳快取的 RoleModel（同一角色與節點永遠是同一個物件）。"""
         node = self.role_node_name(role)
         overrides = self.role_sampling.get(role)
@@ -525,7 +535,7 @@ class ModelPool:
             view = self._role_views[(role, node)] = RoleModel(self.models[node], overrides)
         return view
 
-    def for_tier(self, tier: str) -> OpenAIModel:
+    def for_tier(self, tier: str) -> OpenAIModel | RoleModel:
         t = (tier or "").strip().lower()
         if t in self.models:
             return self.models[t]
@@ -617,7 +627,7 @@ class ModelPool:
         self.configs[node_name] = replace(self.configs[node_name], model=m.name)
         return node_name
 
-    def switch_role(self, role: str, target: str) -> tuple[str, OpenAIModel]:
+    def switch_role(self, role: str, target: str) -> tuple[str, OpenAIModel | RoleModel]:
         """熱切換某角色的節點或模型：支援 `<node>`、`<node>:<model>` 或 `<model>`。
         只動這個角色：換模型時，若別的角色也用同一個節點，就複製成這個角色自己的節點，不去改共用的節點。
         回傳 (節點名稱, for_role(role))：角色有取樣覆寫時是同一個 RoleModel，loop 的 failover 判斷才認得它。"""
@@ -645,7 +655,7 @@ class ModelPool:
         """並行探測所有節點的引擎、可用模型與上下文視窗，並套用結果（偵測到的方言與槽位數）。"""
         return await self._probe(list(self.models), timeout)
 
-    async def settle(self, lead: OpenAIModel | None = None, timeout: float = 3.0) -> dict[str, EngineProbe]:
+    async def settle(self, lead: ModelClient | None = None, timeout: float = 3.0) -> dict[str, EngineProbe]:
         """啟動時探測 lead 以外的每個節點（並行）；lead 由呼叫端自己探測，略過。
         視窗是節點的事實（模型名稱不同、視窗就可能不同），所以同一個伺服器上的每個節點都要自己問，不能共用一個答案。"""
         mine = getattr(lead, "base", lead)   # lead 有角色層取樣覆寫時是 RoleModel，真正的節點模型在 .base
@@ -700,16 +710,17 @@ class ModelPool:
         await asyncio.gather(*(m.aclose_background() for m in [*self.models.values(), *self.attached]
                                if isinstance(m, OpenAIModel)))
 
-    def node_of(self, model) -> str | None:
+    def node_of(self, model: object) -> str | None:
         """這個模型物件（或包著節點模型的角色視圖）是哪個節點；不在節點表裡（分類器專用的模型、假模型）回 None。"""
         base = getattr(model, "base", model)
         return next((name for name, m in self.models.items() if m is base), None)
 
-    def failover(self, model):
+    def failover(self, model: ModelClient) -> ModelClient:
         """輔助角色要用的模型：在節點表裡就包成走備援與斷路器的 FailoverModel；不在就原樣回傳（沒有備援）。"""
         return FailoverModel(self, model) if self.node_of(model) is not None else model
 
-    def stream_model(self, model, messages: list[dict], tools: list[dict], served: dict | None = None,
+    def stream_model(self, model: ModelClient, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+                     served: dict[str, Any] | None = None,
                      notify: Callable[[ev.Notice], None] | None = None) -> AsyncIterator[ev.Event]:
         """串流呼叫 model（任何角色用的節點模型或角色視圖），帶備援與斷路器；不在節點表裡的模型直接呼叫它自己。
         角色視圖的取樣覆寫跟著模型走（備援到別的節點時也一樣疊上去）。"""
@@ -719,14 +730,14 @@ class ModelPool:
         return self._stream_chain(node, getattr(model, "overrides", None), messages, tools, served, notify)
 
     def stream_with_fallback(
-        self, role: str, messages: list[dict], tools: list[dict], served: dict | None = None
+        self, role: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]], served: dict[str, Any] | None = None
     ) -> AsyncIterator[ev.Event]:
         """依角色串流呼叫模型，帶備援與斷路器（見 _stream_chain）。"""
         return self._stream_chain(self.role_node_name(role), self.role_sampling.get(role), messages, tools, served, None)
 
     async def _stream_chain(
-        self, primary: str, overrides: Sampling | None, messages: list[dict], tools: list[dict],
-        served: dict | None, notify: Callable[[ev.Notice], None] | None,
+        self, primary: str, overrides: Sampling | None, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+        served: dict[str, Any] | None, notify: Callable[[ev.Notice], None] | None,
     ) -> AsyncIterator[ev.Event]:
         """從 primary 節點開始串流；若節點斷線或 503 且還沒輸出任何事件，依 fallback_order 切換備援節點（略過重複）。
         每個節點有斷路器：連續兩次可切換的錯誤就暫停 60 秒，期間排序時略過它；全部都暫停時照原順序全試，不會沒試就失敗。

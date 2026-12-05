@@ -26,7 +26,7 @@ class ResizableSemaphore:
     def __init__(self, limit: int) -> None:
         self._limit = max(1, limit)
         self._active = 0
-        self._waiters: deque[asyncio.Future] = deque()
+        self._waiters: deque[asyncio.Future[None]] = deque()
 
     @property
     def limit(self) -> int:

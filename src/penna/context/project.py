@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .memory import MemoryEntry
+    from .skill_usage import SkillUse
 
 INSTRUCTION_NAMES = (".agent/AGENTS.md", "AGENTS.md", "agent.md")
 IMPORT_RX = re.compile(r"(?<![\w`])@((?:~/|\.{1,2}/|/)?[\w./\\-]+\.\w+)")
@@ -83,9 +84,14 @@ def expand_imports(text: str, base: Path, home: Path, seen: set[Path], depth: in
             continue
         # 行內程式碼 `...` 裡的 @ 不處理：先把行內程式碼換成佔位
         spans: list[str] = []
-        masked = re.sub(r"`[^`]*`", lambda m: spans.append(m.group(0)) or f"\0{len(spans) - 1}\0", line)
 
-        def repl(m: re.Match) -> str:
+        def mask(m: re.Match[str]) -> str:
+            spans.append(m.group(0))
+            return f"\0{len(spans) - 1}\0"
+
+        masked = re.sub(r"`[^`]*`", mask, line)
+
+        def repl(m: re.Match[str]) -> str:
             raw = m.group(1)
             target = (home / raw[2:]) if raw.startswith("~/") else (base / raw)
             try:
@@ -120,7 +126,7 @@ def load_instructions(workdir: Path, home: Path) -> list[InstructionFile]:
 def instruction_blocks(files: list[InstructionFile], max_chars: int) -> tuple[list[tuple[str, str]], int]:
     """拆成 (path, 內容) 並套用長度上限（超過時先截優先度最低的檔案）。回傳 (區塊, 整個被丟掉的檔案數)。
     `render_instructions` 就是把它們包進外框，所以輸出逐字相同。"""
-    blocks = [[f.path, f.text] for f in files]
+    blocks = [[str(f.path), f.text] for f in files]
     total = sum(len(t) for _, t in blocks)
     dropped = 0
     i = 0
@@ -135,7 +141,7 @@ def instruction_blocks(files: list[InstructionFile], max_chars: int) -> tuple[li
             blocks[i][1] = "…（前段因長度上限省略）\n" + text[over + 20:]
             total = sum(len(t) for _, t in blocks)
         i += 1
-    return [(str(path), text) for path, text in blocks], dropped
+    return [(path, text) for path, text in blocks], dropped
 
 
 def render_instructions(files: list[InstructionFile], max_chars: int) -> str:
@@ -424,7 +430,7 @@ class ProjectContext:
     team_dir: Path | None = None
     memories: list["MemoryEntry"] = field(default_factory=list)
     skill_paths: tuple[Path, ...] = ()
-    stamp: tuple = ()
+    stamp: tuple[tuple[str, int], ...] = ()
     memory_root: Path | None = None   # 專案層與團隊層記憶的根（git repo 根）；載入時決定，不填就現場找
 
     def __post_init__(self) -> None:
@@ -453,7 +459,7 @@ class ProjectContext:
         return ProjectContext.load(self.workdir, self.home, self.max_instruction_chars, self.max_memory_index_lines,
                                    self.team_dir, self.skill_paths)
 
-    def source_stamp(self) -> tuple:
+    def source_stamp(self) -> tuple[tuple[str, int], ...]:
         """說明檔與 SKILL.md 的 (路徑, 修改時間)。只做 stat，不讀內容。"""
         files = [*instruction_paths(self.workdir, self.home),
                  *(md for d, _ in skill_roots(self.workdir, self.home, self.skill_paths) for md in skill_files(d))]
@@ -490,7 +496,7 @@ class ProjectContext:
 
         append_use(self.skill_usage_file(skill.source), skill.name, via)
 
-    def skill_usage(self, source: str) -> dict:
+    def skill_usage(self, source: str) -> dict[str, "SkillUse"]:
         from .skill_usage import read_totals
 
         return read_totals(self.skill_usage_file(source))

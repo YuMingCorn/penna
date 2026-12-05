@@ -18,7 +18,7 @@ import re
 import time
 import uuid
 from dataclasses import replace
-from typing import AsyncIterator, Protocol
+from typing import Any, AsyncIterator, Protocol
 
 import httpx
 
@@ -28,7 +28,7 @@ from ..runtime.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelt
 from ..model.dialect import (AUTO, DIALECTS, EngineDialect, EngineProbe, WindowFact, context_from_listing,
                              context_from_props, context_from_ps, context_from_show, detect, native_paths,
                              ps_lists_models, resolve_window)
-from ..model.endpoint import Endpoint
+from ..model.endpoint import Endpoint, ResizableSemaphore
 from ..model.repetition import Channel, RepetitionAlert, RepetitionConfig, RepetitionDetector
 from ..model.sampling import Sampling
 from ..model.thinking import ThinkSplitter
@@ -93,7 +93,7 @@ def _error_message(resp: httpx.Response) -> str:
     return str(err.get("message") or err) if isinstance(err, dict) else str(err)
 
 
-async def _sse_chunks(resp: httpx.Response) -> AsyncIterator[dict]:
+async def _sse_chunks(resp: httpx.Response) -> AsyncIterator[dict[str, Any]]:
     """逐一取出 `data:` 行的 JSON；`[DONE]` 結束，串流中的 error 物件丟 ModelHTTPError。"""
     async for line in resp.aiter_lines():
         if not line.startswith("data:"):
@@ -115,7 +115,7 @@ _TRAILING_COMMA_RX = re.compile(r",\s*([}\]])")
 _INLINE_TOOL_CALL_RX = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S | re.I)
 
 
-def repair_tool_json(raw: str) -> dict:
+def repair_tool_json(raw: str) -> dict[str, Any]:
     """確定性修復本機模型常見的 JSON 工具參數瑕疵（markdown fence、尾隨逗號、雙重編碼）。"""
     s = (raw or "").strip()
     if not s:
@@ -149,11 +149,11 @@ def repair_tool_json(raw: str) -> dict:
     raise last_err or ValueError("arguments must be a JSON object")
 
 
-def extract_inline_tool_calls(text: str) -> list[tuple[str, dict]]:
+def extract_inline_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
     """當本機模型把工具呼叫印在文字中的 <tool_call>...</tool_call> 區塊時，抽出 (name, args)。"""
     if "<tool_call>" not in (text or "").lower():
         return []
-    out: list[tuple[str, dict]] = []
+    out: list[tuple[str, dict[str, Any]]] = []
     for match in _INLINE_TOOL_CALL_RX.finditer(text):
         body = match.group(1).strip()
         try:
@@ -180,7 +180,7 @@ def extract_inline_tool_calls(text: str) -> list[tuple[str, dict]]:
 class ModelClient(Protocol):
     name: str
 
-    def stream(self, messages: list[dict], tools: list[dict]) -> AsyncIterator[Event]:
+    def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> AsyncIterator[Event]:
         """串流輸出 ThinkingDelta / TextDelta / ToolCallStart / ToolCallArgsDelta / Usage。"""
         ...
 
@@ -227,7 +227,7 @@ class OpenAIModel:
         self._good_probe: EngineProbe | None = None   # 最近一次連得上的探測：之後一次探測失敗時，視窗不退回預設值
         self._reprobe_pending = False                  # 模型還沒載入（/api/ps 是空的）：第一個回應之後再探測一次
         self._reprobed = False
-        self._background: set[asyncio.Task] = set()    # 背景的再探測任務：強引用，結束時才不會被回收；收尾時要取消
+        self._background: set[asyncio.Task[None]] = set()    # 背景的再探測任務：強引用，結束時才不會被回收；收尾時要取消
         self.pending_notices: list[Notice] = []        # 背景任務留下、還沒送出的通知；由 loop 在下一輪開始時取走
         self._stream_usage = True
         # 邊緣模型重複輸出防護；最近一次串流的結束原因與重複警示供呼叫端檢查
@@ -236,7 +236,7 @@ class OpenAIModel:
         self.last_finish_reason: str | None = None
 
     @property
-    def semaphore(self):
+    def semaphore(self) -> ResizableSemaphore:
         """同時呼叫上限：同一個伺服器的所有模型（lead、子 agent、分類器、compact…）共用。"""
         return self.endpoint.semaphore
 
@@ -358,7 +358,7 @@ class OpenAIModel:
         root = self._root_url()
         fixed = self.engine != AUTO
 
-        async def fetch(c: httpx.AsyncClient, path: str) -> tuple[bool, dict, str]:
+        async def fetch(c: httpx.AsyncClient, path: str) -> tuple[bool, dict[str, Any], str]:
             """(回了 200, JSON 物件（失敗是空 dict）, 錯誤訊息)"""
             try:
                 r = await c.get(root + path)
@@ -385,7 +385,8 @@ class OpenAIModel:
             items = [i for i in raw_items if isinstance(i, dict)] if isinstance(raw_items, list) else []
             models = [mid for mid in (str(i.get("id") or "").strip() for i in items) if mid]
             for body in native.values():   # 原生端點的 models 清單（Ollama /api/tags）也算可用模型
-                for item in body.get("models") if isinstance(body.get("models"), list) else []:
+                native_models = body.get("models")
+                for item in native_models if isinstance(native_models, list) else []:
                     mname = str(item.get("name") or "").strip() if isinstance(item, dict) else ""
                     if mname and mname not in models:
                         models.append(mname)
@@ -537,7 +538,7 @@ class OpenAIModel:
                 self.name = self.fallback_model
         return self.name
 
-    async def _open_stream(self, body: dict) -> httpx.Response:
+    async def _open_stream(self, body: dict[str, Any]) -> httpx.Response:
         """送出串流請求並等到回應標頭；429 依退避表（或 Retry-After）重試，連線錯誤與 5xx 快速重試兩次。"""
         url = self._url("chat/completions")
         rate_limited = transient = 0
@@ -577,7 +578,7 @@ class OpenAIModel:
                 raise ModelHTTPError(status, message, resp.headers)
             await asyncio.sleep(wait)
 
-    async def stream(self, messages: list[dict], tools: list[dict], *,
+    async def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
                      sampling: Sampling | None = None) -> AsyncIterator[Event]:
         """sampling：這次呼叫的取樣覆寫（角色層），疊在模型自己的取樣設定上。"""
         self.last_repetition_alert = None
@@ -608,7 +609,7 @@ class OpenAIModel:
         text_buf: list[str] = []
         detector = RepetitionDetector(self.repetition_config)
         alert: RepetitionAlert | None = None
-        usage: dict | None = None   # 最後一個 usage 物件；cache_n（llama.cpp）可能在別的 chunk，所以串流結束才送出
+        usage: dict[str, Any] | None = None   # 最後一個 usage 物件；cache_n（llama.cpp）可能在別的 chunk，所以串流結束才送出
         cache_n: int | None = None
         async for chunk in _sse_chunks(resp):
             pending: list[Event] = []
@@ -678,7 +679,7 @@ class OpenAIModel:
                 yield ToolCallArgsDelta(index=idx, text=json.dumps(cargs, ensure_ascii=False))
 
 
-def _usage_event(u: dict, cache_n: int | None) -> Usage:
+def _usage_event(u: dict[str, Any], cache_n: int | None) -> Usage:
     """usage 物件轉成事件。快取命中數先看 OpenAI／vLLM 的 prompt_tokens_details.cached_tokens，
     沒有才用 llama.cpp 的 timings.cache_n（cache_n）；都沒有就是 0。"""
     details = u.get("prompt_tokens_details")

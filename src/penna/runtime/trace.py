@@ -119,7 +119,7 @@ def _dumps(obj: Any) -> str:
     return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
 
 
-def _read_from(events: Path, offset: int = 0, base: int = 0) -> tuple[int, list[dict], int]:
+def _read_from(events: Path, offset: int = 0, base: int = 0) -> tuple[int, list[dict[str, Any]], int]:
     """讀 events.jsonl 從 offset（一定在行首）起的紀錄；回傳 (最大序號，至少是 base；能解析的紀錄；讀完後的檔案大小)。
     寫到一半就當掉的行程會留下沒有換行的最後一行：先補一個換行，讓新紀錄從新的一行開始；
     那行殘缺的紀錄留著，它原本的序號（解析不出來）也算用過，不重用。"""
@@ -131,7 +131,7 @@ def _read_from(events: Path, offset: int = 0, base: int = 0) -> tuple[int, list[
         with events.open("ab") as f:
             f.write(b"\n")
     top = base
-    rows: list[dict] = []
+    rows: list[dict[str, Any]] = []
     for line in data.splitlines():
         try:
             row = json.loads(line)
@@ -244,7 +244,7 @@ class Trace:
                 pass                   # 鎖不到（或目錄建不起來）也照寫：紀錄不該擋住 agent
             return self._append(type_, file_template, fields)
 
-    def _append(self, type_: str, file_template: str, fields: dict) -> int:
+    def _append(self, type_: str, file_template: str, fields: dict[str, Any]) -> int:
         events = self.root / "events.jsonl"
         try:
             size = events.stat().st_size if events.is_file() else 0
@@ -323,13 +323,13 @@ class Trace:
         self._put_once(f"prompts/{sha}.txt", text)
         return sha
 
-    def schemas(self, schemas: list[dict]) -> str:
+    def schemas(self, schemas: list[dict[str, Any]]) -> str:
         text = _dumps(schemas)
         sha = _sha(text)
         self._put_once(f"tools/{sha}.json", text)
         return sha
 
-    def messages(self, messages: list[dict]) -> list[str]:
+    def messages(self, messages: list[dict[str, Any]]) -> list[str]:
         """每則訊息依內容雜湊存一次（messages/<sha12>.json），回傳依序的雜湊清單。
         同一則訊息在後續每一輪都會再送，只存一次，所以總量隨對話長度線性成長。"""
         shas = []
@@ -340,7 +340,7 @@ class Trace:
             shas.append(sha)
         return shas
 
-    def request_file(self, role: str, payload: dict) -> str:
+    def request_file(self, role: str, payload: dict[str, Any]) -> str:
         """寫一筆輔助呼叫的完整請求與回應；回傳檔案相對於 trace 目錄的路徑，寫入失敗時回 ""。"""
         name = _SAFE.sub("_", role)[:40]
         seq = self.record("request_file", "requests/{seq:06d}-" + name + ".json", role=role)
@@ -348,7 +348,7 @@ class Trace:
         return rel if self._put(rel, _dumps(payload)) else ""
 
 
-def engine_label(model: Any) -> dict:
+def engine_label(model: Any) -> dict[str, Any]:
     """request 紀錄用：{"engine": {name, source, max_concurrency}}，生效的引擎方言、怎麼選的（setting 設定、
     detected 偵測到、default 沒有訊號）與目前實際的並發上限。沒有引擎資訊的模型（測試用的假模型）回空 dict。"""
     dialect = getattr(model, "dialect", None)
@@ -358,22 +358,23 @@ def engine_label(model: Any) -> dict:
                        "max_concurrency": getattr(model, "max_concurrency", 0)}}
 
 
-def model_label(model: Any) -> dict:
+def model_label(model: Any) -> dict[str, Any]:
     """model_call 紀錄用的模型識別：名稱與（遮掉密碼的）端點。"""
     base_url = str(getattr(model, "base_url", "") or "")
     if base_url:
         from ..context.config import mask_url_password
         base_url = mask_url_password(base_url)
-    label = {"model": str(getattr(model, "name", "") or getattr(model, "model", "") or ""), "base_url": base_url}
+    label: dict[str, Any] = {"model": str(getattr(model, "name", "") or getattr(model, "model", "") or ""),
+                             "base_url": base_url}
     sampling = getattr(model, "sampling", None)            # 角色包裝的 .sampling 已是疊加後的實際值
-    if hasattr(sampling, "request_body"):
+    if sampling is not None and hasattr(sampling, "request_body"):
         label["sampling"] = sampling.request_body()       # 跟請求 JSON 裡的取樣欄位一樣
     return label
 
 
 async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, role: str, model: Any,
-                       messages: list[dict], tools: list[dict], full_request: bool,
-                       served: dict | None = None) -> AsyncIterator[Any]:
+                       messages: list[dict[str, Any]], tools: list[dict[str, Any]], full_request: bool,
+                       served: dict[str, Any] | None = None) -> AsyncIterator[Any]:
     """原樣轉送模型串流，結束（含出錯、取消）時寫一筆 model_call。
     full_request=False（主對話的每一輪）：系統提示、工具 schema 與每則訊息都依雜湊存一次，
     model_call 列出依序的訊息雜湊，可以原樣重建這一輪送出的請求。雜湊在串流開始前算，記的是實際送出的內容。
@@ -388,7 +389,7 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
                 "message_shas": trace.messages(messages[1:] if system else messages)}
     started = time.perf_counter()
     text: list[str] = []
-    usage: dict = {}
+    usage: dict[str, int] = {}
     error = finish = ""
     tool_calls = 0
     try:
@@ -435,7 +436,7 @@ class TracedModel:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._model, name)
 
-    def stream(self, messages: list[dict], tools: list[dict]) -> AsyncIterator[Any]:
+    def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> AsyncIterator[Any]:
         return trace_stream(self._trace, self._model.stream(messages, tools), agent=self._agent, role=self._role,
                             model=self._model, messages=messages, tools=tools, full_request=True)
 

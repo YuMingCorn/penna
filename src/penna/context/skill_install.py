@@ -16,7 +16,8 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from types import TracebackType
+from typing import Any, Callable, Iterable
 
 from .project import parse_frontmatter
 
@@ -85,7 +86,8 @@ def _is_link(path: Path) -> bool:
     return bool(tag) and tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 
 
-def _clear_readonly(func, path, exc) -> None:
+def _clear_readonly(func: Callable[..., Any], path: str,
+                    exc: BaseException | tuple[type[BaseException], BaseException, TracebackType | None]) -> None:
     """rmtree 的錯誤處理：只對「刪不掉」的唯讀檔取消唯讀後重試；其他錯誤照常丟出。"""
     if func not in (os.unlink, os.remove, os.rmdir):
         raise exc[1] if isinstance(exc, tuple) else exc
@@ -102,9 +104,11 @@ def _remove(path: Path) -> None:
         except OSError:
             os.rmdir(path)   # Windows 的資料夾連結與 junction
     elif path.is_dir():
-        handler = {"onexc": _clear_readonly} if sys.version_info >= (3, 12) else {"onerror": _clear_readonly}
         try:
-            shutil.rmtree(path, **handler)
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=_clear_readonly)
+            else:
+                shutil.rmtree(path, onerror=_clear_readonly)
         except OSError:
             if not path.exists():
                 raise

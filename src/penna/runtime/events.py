@@ -40,7 +40,7 @@ class ToolCallStart(Event):
     index: int
     id: str
     name: str
-    extra_content: dict | None = None
+    extra_content: dict[str, Any] | None = None
     type: ClassVar[str] = "tool_call_start"
     is_delta: ClassVar[bool] = True
 
@@ -70,7 +70,7 @@ class ToolCall(Event):
     """一個參數已完整解析的工具呼叫。"""
     id: str
     name: str
-    args: dict
+    args: dict[str, Any]
     type: ClassVar[str] = "tool_call"
 
 
@@ -79,7 +79,7 @@ class PermissionRequest(Event):
     """需要使用者確認的工具呼叫。消費端接著會被 can_use_tool 回呼詢問。"""
     tool_call_id: str
     tool: str
-    args: dict
+    args: dict[str, Any]
     reason: str
     suggestion: list[str] = field(default_factory=list)
     persist: bool = False
@@ -402,7 +402,7 @@ class TerminalError:
 Terminal = (TerminalCompleted | TerminalInterrupted | TerminalTokenBudget | TerminalHookStop
             | TerminalMaxTurns | TerminalStopBlocked | TerminalError)
 
-_TERMINALS: dict[str, type] = {
+_TERMINALS: dict[str, type[Terminal]] = {
     "end_turn": TerminalCompleted, "completed": TerminalCompleted,
     "interrupted": TerminalInterrupted,
     "token_budget": TerminalTokenBudget,
@@ -432,7 +432,7 @@ class Done(Event):
     final_text: str
     stop_reason: str
     turns: int
-    usage: dict = field(default_factory=dict)
+    usage: dict[str, int] = field(default_factory=dict)
     duration_s: float = 0.0
     terminal: Terminal | None = None
     type: ClassVar[str] = "done"

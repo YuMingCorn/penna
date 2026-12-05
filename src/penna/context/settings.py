@@ -16,7 +16,7 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from .config import CONFIG_SPECS, mask_url_password
 
@@ -84,15 +84,15 @@ class Settings:
     deny: list[str] = field(default_factory=list)
     default_mode: str | None = None
     model: ModelSettings = field(default_factory=ModelSettings)
-    nodes: dict[str, dict] = field(default_factory=dict)
+    nodes: dict[str, dict[str, Any]] = field(default_factory=dict)
     routing: dict[str, str] = field(default_factory=dict)
     fallback_order: list[str] = field(default_factory=list)
-    role_sampling: dict[str, dict] = field(default_factory=dict)
+    role_sampling: dict[str, dict[str, Any]] = field(default_factory=dict)
     skill_paths: list[Path] = field(default_factory=list)
     post_edit_checks: list[tuple[str, Any]] = field(default_factory=list)   # (來源路徑, postEditChecks 原始值)
-    mcp_servers: dict[str, dict] = field(default_factory=dict)
+    mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     sources: list[Path] = field(default_factory=list)
-    hooks: list[tuple[str, dict]] = field(default_factory=list)
+    hooks: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     config: dict[str, Any] = field(default_factory=dict)
     config_scopes: dict[str, str] = field(default_factory=dict)
@@ -141,7 +141,7 @@ def _read_config_block(s: Settings, block: Any, path: Path, scope: str) -> None:
         s.config_scopes[key] = scope
 
 
-def _read_disabled_modes(s: Settings, perms: dict, path: Path) -> None:
+def _read_disabled_modes(s: Settings, perms: dict[str, Any], path: Path) -> None:
     raw = perms.get("disabledModes") or []
     if not isinstance(raw, list):
         s.errors.append(f"{path}: disabledModes 必須是模式清單")
@@ -160,12 +160,11 @@ def _read_disabled_modes(s: Settings, perms: dict, path: Path) -> None:
             s.disabled_modes.add(mode)
 
 
-def _endpoint_from_dict(d: dict) -> str:
+def _endpoint_from_dict(d: dict[str, Any]) -> str:
     """從設定物件取出端點位址：支援 base_url / baseUrl / url / ip / host (+ port)。"""
     from ..context.config import normalize_base_url
 
-    raw = d.get("base_url") or d.get("baseUrl") or d.get("url") or d.get("ip") or d.get("host") or ""
-    raw = str(raw).strip()
+    raw = str(d.get("base_url") or d.get("baseUrl") or d.get("url") or d.get("ip") or d.get("host") or "").strip()
     if not raw:
         return ""
     port = d.get("port")
@@ -181,7 +180,7 @@ def _merge_mcp_servers(s: Settings, raw: Any) -> None:
                 s.mcp_servers[str(sname).strip()] = dict(scfg)
 
 
-def _read_layer(s: Settings, data: dict, path: Path, scope: str, workdir: Path) -> None:
+def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workdir: Path) -> None:
     """把一個設定檔的內容合併進 s（後讀的檔案優先）。"""
     perms = data.get("permissions") or {}
     if not isinstance(perms, dict):
@@ -214,28 +213,28 @@ def _read_layer(s: Settings, data: dict, path: Path, scope: str, workdir: Path) 
                 s.skill_paths.append(p)
     elif raw_skill_paths is not None:
         s.errors.append(f"{path}: skillPaths 必須是路徑清單")
-    model_block = data.get("model") if isinstance(data.get("model"), dict) else {}
+    raw_model = data.get("model")
+    model_block = raw_model if isinstance(raw_model, dict) else {}
     for src in (data, model_block):
         ep = _endpoint_from_dict(src)
         if ep:
             s.model.base_url = ep
             s.config_scopes["base_url"] = scope
-        key = src.get("api_key") or src.get("apiKey")
-        if key:
-            s.model.api_key = str(key).strip()
+        api_key = src.get("api_key") or src.get("apiKey")
+        if api_key:
+            s.model.api_key = str(api_key).strip()
             s.config_scopes["api_key"] = scope
         ctx_tok = src.get("context_tokens") or src.get("contextTokens")
         if isinstance(ctx_tok, int) and ctx_tok > 0:
             s.model.context_tokens = ctx_tok
             s.config_scopes["context_tokens"] = scope
-    m_name = model_block.get("name") or model_block.get("model") or (
-        data.get("model") if isinstance(data.get("model"), str) else ""
-    )
+    m_name = model_block.get("name") or model_block.get("model") or (raw_model if isinstance(raw_model, str) else "")
     if m_name:
         s.model.model = str(m_name).strip()
         s.config_scopes["model"] = scope
     _read_config_block(s, data.get("config"), path, scope)
-    models_block = data.get("models") if isinstance(data.get("models"), dict) else {}
+    raw_models = data.get("models")
+    models_block = raw_models if isinstance(raw_models, dict) else {}
     raw_nodes = models_block.get("nodes")
     if isinstance(raw_nodes, dict):
         if scope == "managed":
@@ -262,7 +261,7 @@ def _read_layer(s: Settings, data: dict, path: Path, scope: str, workdir: Path) 
 ENDPOINT_KEYS = ("base_url", "model", "api_key")
 
 
-def _apply_managed(s: Settings, data: dict, path: Path, workdir: Path) -> None:
+def _apply_managed(s: Settings, data: dict[str, Any], path: Path, workdir: Path) -> None:
     """管理員設定檔：另外讀成一份，記下它固定的值，並讓這些值蓋過其他範圍的同名設定。"""
     m = Settings()
     _read_layer(m, data, path, "managed", workdir)
@@ -305,7 +304,7 @@ class SettingsFormatError(ValueError):
     pass
 
 
-def _read_json(path: Path):
+def _read_json(path: Path) -> Any:
     """PowerShell 5.1 的 Out-File 預設寫 UTF-16（含 BOM），Set-Content 寫 BOM 的 UTF-8：兩種都要讀得懂。"""
     raw = path.read_bytes()
     text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
@@ -333,13 +332,14 @@ def clean_detail(text: str) -> str:
     return one if len(one) <= DETAIL_MAX_CHARS else one[:DETAIL_MAX_CHARS - 1] + "…"
 
 
-def _mcp_start(cfg: dict) -> str:
+def _mcp_start(cfg: dict[str, Any]) -> str:
     """MCP 伺服器怎麼啟動：stdio 是指令加參數，其餘是網址。沒有兩者的設定不會啟動任何東西，回傳空字串。"""
     if cfg.get("disabled"):
         return ""
     command, url = str(cfg.get("command") or "").strip(), str(cfg.get("url") or "").strip()
     if command:
-        args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+        raw_args = cfg.get("args")
+        args = raw_args if isinstance(raw_args, list) else []
         return " ".join([command, *(str(a) for a in args)])
     return url
 
@@ -357,7 +357,7 @@ def _strip_hooks(hooks: Any, source: str, items: list[RiskItem]) -> Any:
     它不會從這些結構載入任何 hook。"""
     if not isinstance(hooks, dict):
         return hooks
-    kept: dict = {}
+    kept: dict[str, Any] = {}
     for event, groups in hooks.items():
         if not isinstance(groups, list):
             kept[event] = groups
@@ -384,7 +384,8 @@ def _strip_hooks(hooks: Any, source: str, items: list[RiskItem]) -> Any:
     return kept
 
 
-def _strip_endpoint(block: dict, source: str, items: list[RiskItem], keys: tuple[str, ...]) -> dict:
+def _strip_endpoint(block: dict[str, Any], source: str, items: list[RiskItem],
+                    keys: tuple[str, ...]) -> dict[str, Any]:
     """去掉一個設定物件（頂層、model 區塊或 config 區塊）裡指定的端點鍵，記下去掉了什麼。"""
     out = dict(block)
     for key in keys:
@@ -396,9 +397,10 @@ def _strip_endpoint(block: dict, source: str, items: list[RiskItem], keys: tuple
     return out
 
 
-def _strip_project_risks(data: dict, path: Path) -> tuple[dict, list[RiskItem]]:
+def _strip_project_risks(data: dict[str, Any], path: Path) -> tuple[dict[str, Any], list[RiskItem]]:
     """專案層設定檔去掉啟動風險之後的內容，加上被去掉的項目。不改動傳入的 data。"""
-    source, items = str(path), []
+    source = str(path)
+    items: list[RiskItem] = []
     safe = dict(data)
     if "hooks" in safe:
         safe["hooks"] = _strip_hooks(safe["hooks"], source, items)
@@ -499,8 +501,8 @@ def local_settings_path(workdir: Path) -> Path:
     return Path(workdir) / ".agent" / "settings.local.json"
 
 
-def _write_local_json(path: Path, mutate) -> bool:
-    data: dict = {}
+def _write_local_json(path: Path, mutate: Callable[[dict[str, Any]], bool]) -> bool:
+    data: dict[str, Any] = {}
     if path.is_file():
         try:
             data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
@@ -517,7 +519,7 @@ def _write_local_json(path: Path, mutate) -> bool:
     return True
 
 
-def _dict_block(data: dict, name: str) -> dict:
+def _dict_block(data: dict[str, Any], name: str) -> dict[str, Any]:
     block = data.get(name)
     if not isinstance(block, dict):
         block = {}
@@ -527,7 +529,7 @@ def _dict_block(data: dict, name: str) -> dict:
 
 def add_local_allow(path: Path, rules: list[str]) -> bool:
     """把規則加進 settings.local.json 的 permissions.allow（去重）。檔案壞掉時不覆寫，回傳 False。"""
-    def _mutate(data: dict) -> bool:
+    def _mutate(data: dict[str, Any]) -> bool:
         perms = data.setdefault("permissions", {})
         allow = perms.setdefault("allow", [])
         added = [r for r in rules if r not in allow]
@@ -543,7 +545,7 @@ def save_local_model_settings(path: Path, *, base_url: str | None = None, api_ke
     """把 local 模型端點（IP/URL、api_key、模型名、context_tokens）原子寫入 settings.local.json。"""
     from ..context.config import normalize_base_url
 
-    def _mutate(data: dict) -> bool:
+    def _mutate(data: dict[str, Any]) -> bool:
         block = data.get("model")
         if not isinstance(block, dict):
             block = {"name": block} if isinstance(block, str) and block else {}
@@ -565,9 +567,9 @@ def save_local_model_settings(path: Path, *, base_url: str | None = None, api_ke
     return _write_local_json(path, _mutate)
 
 
-def save_local_node(path: Path, name: str, node_dict: dict) -> bool:
+def save_local_node(path: Path, name: str, node_dict: dict[str, Any]) -> bool:
     """把多節點定義寫入 settings.local.json 的 models.nodes.<name>。"""
-    def _mutate(data: dict) -> bool:
+    def _mutate(data: dict[str, Any]) -> bool:
         _dict_block(_dict_block(data, "models"), "nodes")[name.strip()] = dict(node_dict)
         return True
     return _write_local_json(path, _mutate)
@@ -575,7 +577,7 @@ def save_local_node(path: Path, name: str, node_dict: dict) -> bool:
 
 def save_local_routing(path: Path, role: str, node_name: str) -> bool:
     """把角色分流設定寫入 settings.local.json 的 models.routing.<role>。"""
-    def _mutate(data: dict) -> bool:
+    def _mutate(data: dict[str, Any]) -> bool:
         _dict_block(_dict_block(data, "models"), "routing")[role.strip()] = node_name.strip()
         return True
     return _write_local_json(path, _mutate)
@@ -594,7 +596,7 @@ def save_setting(key: str, value: Any, scope: Scope = "local", workdir: Path | N
     if key in _MODEL_BLOCK_KEYS:
         return save_local_model_settings(path, **{key: val})
 
-    def _mutate(data: dict) -> bool:
+    def _mutate(data: dict[str, Any]) -> bool:
         if key == "permission_mode":
             _dict_block(data, "permissions")["defaultMode"] = val
         else:
@@ -621,7 +623,7 @@ def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
                     del d[name]
                     removed = True
 
-    def _mutate(data: dict) -> bool:
+    def _mutate(data: dict[str, Any]) -> bool:
         if key in _MODEL_BLOCK_KEYS:
             if key == "model" and isinstance(data.get("model"), str):
                 _pop(data, ("model",))

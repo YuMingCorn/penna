@@ -18,7 +18,7 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 from ..runtime import events as ev
 from ..runtime.trace import traced_judge
@@ -44,16 +44,16 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def _args_text(args: dict) -> str:
+def _args_text(args: dict[str, Any]) -> str:
     try:
         return _clip(json.dumps(args, ensure_ascii=False), MAX_ARG_CHARS)
     except (TypeError, ValueError):
         return _clip(str(args), MAX_ARG_CHARS)
 
 
-def context_window(messages: list[dict]) -> list[dict]:
+def context_window(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """最近幾則對話，去掉工具輸出這類又長又沒決策資訊的內容。"""
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     for m in reversed(messages or []):
         role = m.get("role")
         if role not in ("user", "assistant"):
@@ -89,13 +89,14 @@ class PermissionClassifier:
     pool: ModelPool | None = None   # 模型池：給了就讓分類器的呼叫走池的備援與斷路器（模型不在節點表裡時沒有備援）
     _sem: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1), repr=False)
 
-    async def classify(self, tool: Tool, args: dict, context: list[dict]) -> tuple[str, str]:
+    async def classify(self, tool: Tool, args: dict[str, Any], context: list[dict[str, Any]]) -> tuple[str, str]:
         req = [{"role": "system", "content": SYSTEM}]
         req.extend(context_window(context))
         req.append({"role": "user", "content":
                     f"Tool: {tool.name}\nKind: {tool.kind}\nArguments: {_args_text(args)}\n"
                     "Verdict:"})
-        record = None if self.on_usage is None else lambda u: self.on_usage(u.prompt_tokens, u.completion_tokens)
+        on_usage = self.on_usage
+        record = None if on_usage is None else lambda u: on_usage(u.prompt_tokens, u.completion_tokens)
         async with self._sem:
             model = self.pool.failover(self.model) if self.pool is not None else self.model
             stream = traced_judge(model, "classifier").stream(req, [])   # 在權限判定的 judge_scope 裡才會記進 trace
