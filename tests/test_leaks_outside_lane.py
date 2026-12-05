@@ -16,8 +16,6 @@ MIB = 1024 * 1024
 BASH = bash_tools()[0]
 
 
-@pytest.mark.xfail(strict=True, reason="shell.collect keeps all of a foreground command's stdout in memory; "
-                                       "src/penna/tools/shell.py is outside the leaks lane")
 @pytest.mark.asyncio
 async def test_foreground_bash_does_not_return_an_unbounded_amount_of_stdout(tmp_path: Path):
     script = tmp_path / "flood.py"
@@ -30,6 +28,33 @@ async def test_foreground_bash_does_not_return_an_unbounded_amount_of_stdout(tmp
     command = f'"{Path(sys.executable).as_posix()}" "{script.as_posix()}"'
     out = await BASH.run({"command": command, "timeout": 60}, ToolContext(workdir=tmp_path, agent_name="lead", jobs=JobManager()))
     assert len(out.content) <= 4 * MIB
+
+
+@pytest.mark.asyncio
+async def test_foreground_bash_keeps_the_start_and_the_end_of_a_flood_and_says_what_it_dropped(tmp_path: Path):
+    script = tmp_path / "flood_with_ends.py"
+    script.write_text(textwrap.dedent(f"""
+        import sys
+        out = sys.stdout.buffer
+        out.write(b"FIRST-LINE\\n")
+        block = b"x" * 65536 + b"\\n"
+        for _ in range({12 * MIB} // len(block) + 1):
+            out.write(block)
+        out.write(b"LAST-LINE\\n")
+    """), encoding="utf-8")
+    command = f'"{Path(sys.executable).as_posix()}" "{script.as_posix()}"'
+    out = await BASH.run({"command": command, "timeout": 60}, ToolContext(workdir=tmp_path, agent_name="lead", jobs=JobManager()))
+    assert out.content.startswith("FIRST-LINE")
+    assert out.content.endswith("LAST-LINE")
+    assert "bytes omitted" in out.content
+    assert len(out.content) <= 2 * MIB
+    assert not out.is_error
+
+
+@pytest.mark.asyncio
+async def test_a_small_foreground_output_is_returned_whole(tmp_path: Path):
+    out = await BASH.run({"command": "echo small output", "timeout": 30}, ToolContext(workdir=tmp_path, agent_name="lead", jobs=JobManager()))
+    assert out.content == "small output"
 
 
 class _SilentTree:

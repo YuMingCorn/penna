@@ -117,6 +117,34 @@ async def spawn(command: str, cwd, *, env: dict[str, str], stdin_pipe: bool = Fa
 LINGER_SECONDS = 1.0
 
 
+CAPTURE_LIMIT = 1_000_000
+
+
+class _HeadAndTail:
+    def __init__(self, limit: int) -> None:
+        self._head_room = limit * 2 // 3
+        self._tail_room = limit - self._head_room
+        self._head = bytearray()
+        self._tail = bytearray()
+        self._omitted = 0
+
+    def add(self, chunk: bytes) -> None:
+        fits = self._head_room - len(self._head)
+        if fits > 0:
+            self._head += chunk[:fits]
+            chunk = chunk[fits:]
+        self._tail += chunk
+        excess = len(self._tail) - self._tail_room
+        if excess > 0:
+            del self._tail[:excess]
+            self._omitted += excess
+
+    def value(self) -> bytes:
+        if not self._omitted:
+            return bytes(self._head + self._tail)
+        return bytes(self._head) + f"\n\n... [{self._omitted} bytes omitted] ...\n\n".encode() + bytes(self._tail)
+
+
 @dataclass
 class Collected:
     stdout: bytes
@@ -137,12 +165,12 @@ async def collect(proc: asyncio.subprocess.Process, tree: "ProcessTree", timeout
                   data: bytes | None = None) -> Collected:
     """把 data 寫進 stdin，邊跑邊收 stdout／stderr，直到 shell 結束或逾時。不論結果，最後都結束整棵行程樹，
     所以不會留下孤兒行程，也不會因為孫行程握著管線而一直等。逾時時回傳逾時前收到的輸出。"""
-    out, err = bytearray(), bytearray()
+    out, err = _HeadAndTail(CAPTURE_LIMIT), _HeadAndTail(CAPTURE_LIMIT)
 
-    async def read(stream, buf: bytearray) -> None:
+    async def read(stream, buf: _HeadAndTail) -> None:
         if stream is not None:
             while chunk := await stream.read(65536):
-                buf += chunk
+                buf.add(chunk)
 
     async def feed() -> None:
         if proc.stdin is None:
@@ -176,7 +204,7 @@ async def collect(proc: asyncio.subprocess.Process, tree: "ProcessTree", timeout
                 await asyncio.wait_for(waiting(), LINGER_SECONDS)
             except (asyncio.TimeoutError, OSError, ValueError):
                 pass
-    return Collected(bytes(out), bytes(err), proc.returncode, timed_out, lingered)
+    return Collected(out.value(), err.value(), proc.returncode, timed_out, lingered)
 
 
 def kill_tree(proc: asyncio.subprocess.Process) -> None:
