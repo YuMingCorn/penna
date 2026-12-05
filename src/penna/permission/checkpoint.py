@@ -11,6 +11,7 @@ snapshot and the restore: a rewind must never delete the transcript or trace of 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -22,6 +23,7 @@ from typing import Any
 # 不進快照、也不會被 rewind 刪掉的執行紀錄（任何深度的 .agent，工作目錄可能是 repo 的子資料夾）
 RECORD_EXCLUDES = (":(exclude,glob)**/.agent/sessions/**", ":(exclude,glob)**/.agent/traces/**")
 SUMMARY_FILES = 50   # 檔案摘要最多列幾個路徑
+TREE_ID = re.compile(r"[0-9a-f]{1,64}")
 
 
 @dataclass(frozen=True)
@@ -142,7 +144,10 @@ class CheckpointManager:
         adopted: list[Checkpoint] = []
         for r in records:
             try:
-                adopted.append(Checkpoint(id=int(r["id"]), tree_sha=str(r["tree_sha"]), label=str(r.get("label") or ""),
+                tree_sha = str(r["tree_sha"])
+                if not TREE_ID.fullmatch(tree_sha):
+                    continue
+                adopted.append(Checkpoint(id=int(r["id"]), tree_sha=tree_sha, label=str(r.get("label") or ""),
                                           turn=int(r.get("turn") or 0), files=tuple(str(f) for f in r.get("files") or ()),
                                           file_count=int(r.get("file_count") or 0)))
             except (KeyError, TypeError, ValueError):
