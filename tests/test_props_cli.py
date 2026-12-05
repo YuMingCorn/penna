@@ -446,7 +446,7 @@ def test_status_bar_goes_to_the_sink_or_the_output_exactly_once(bar, sink, strea
         assert written == streamed
 
 
-async def reprobe_output(expect, healthy, pending, tokens, warning):
+async def reprobe_output(healthy, pending, tokens, warning):
     console = make_console(width=200)
     info = SimpleNamespace(healthy=healthy, window_pending=pending, error="down")
     model = SimpleNamespace(base_url="http://127.0.0.1:1/v1",
@@ -457,24 +457,18 @@ async def reprobe_output(expect, healthy, pending, tokens, warning):
         return info
 
     model.refresh_probe = refresh
-    await commands._reprobe_node(SimpleNamespace(console=console), model, expect=expect)
+    await commands._reprobe_node(SimpleNamespace(console=console), model)
     return console.file.getvalue()
 
 
 @props(60)
-@given(expect=st.sampled_from([0, 1024, 32768, 65536]), healthy=st.booleans(), pending=st.booleans(),
-       tokens=st.integers(1, 2_000_000), warning=st.sampled_from(["", "set OLLAMA_CONTEXT_LENGTH=131072"]))
-def test_model_ctx_never_prints_the_trained_maximum_hint_before_the_new_model_loads(expect, healthy, pending,
-                                                                                    tokens, warning):
-    shown = asyncio.run(reprobe_output(expect, healthy, pending, tokens, warning))
-    waiting_for_load = bool(expect) and healthy and pending
-    if waiting_for_load:
-        assert f"預期 {expect:,} tokens" in shown
-        assert "OLLAMA_CONTEXT_LENGTH" not in shown and "上下文視窗" not in shown
-    else:
-        assert f"上下文視窗 {tokens:,} tokens" in shown
-        assert ("OLLAMA_CONTEXT_LENGTH" in shown) == bool(warning)
-        assert ("無法探測" in shown) == (not healthy and not warning)
+@given(healthy=st.booleans(), pending=st.booleans(), tokens=st.integers(1, 2_000_000),
+       warning=st.sampled_from(["", "set OLLAMA_CONTEXT_LENGTH=131072"]))
+def test_reprobe_always_prints_the_window_then_the_warning_or_the_probe_failure(healthy, pending, tokens, warning):
+    shown = asyncio.run(reprobe_output(healthy, pending, tokens, warning))
+    assert f"上下文視窗 {tokens:,} tokens" in shown
+    assert ("OLLAMA_CONTEXT_LENGTH" in shown) == bool(warning)
+    assert ("無法探測" in shown) == (not healthy and not warning)
 
 
 PRE_SCREEN_STAGES = ["parse_args", "setup_windows_console", "wants_fullscreen", "ensure_workspace_trust",

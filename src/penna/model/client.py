@@ -564,34 +564,6 @@ class OpenAIModel:
             t.cancel()
         await settle(tasks)
 
-    async def create_context_model(self, base: str, name: str, num_ctx: int, *, timeout: float = 300.0) -> str:
-        """在伺服器上建立帶 num_ctx 的衍生模型 name（以 base 為基礎）；成功回空字串，失敗回原因。
-
-        【未對真實 Ollama 驗證】請求格式 {"model", "from", "parameters": {"num_ctx"}} 依 Ollama 官方文件
-        （POST /api/create）撰寫，只用假伺服器測過。Ollama 預設用 NDJSON 串流回報進度，所以不把整個回應當 JSON 解析：
-        狀態碼不是 200 或任何一行有 error 就算失敗。這是 penna 唯一會「寫」伺服器的呼叫，只由使用者確認過的 /model ctx 觸發。"""
-        path = self.dialect.create_path
-        if not path:
-            return "這個引擎不能由 penna 建立衍生模型"
-        body = {"model": name, "from": base, "parameters": {"num_ctx": num_ctx}}
-        try:
-            async with httpx.AsyncClient(headers={"Authorization": f"Bearer {self.api_key}"}, transport=self.transport,
-                                         timeout=httpx.Timeout(timeout, connect=10.0)) as c:
-                async with c.stream("POST", self._root_url() + path, json=body) as r:
-                    if r.status_code != 200:
-                        await r.aread()
-                        return f"HTTP {r.status_code}：{self._without_key(_error_message(r))}"
-                    async for line in _protocol_lines(r):
-                        try:
-                            obj = loads_untrusted(line) if line.strip() else None
-                        except ValueError:
-                            continue
-                        if isinstance(obj, dict) and obj.get("error"):
-                            return self._without_key(str(obj["error"]))
-        except httpx.HTTPError as e:
-            return self._without_key(str(e) or type(e).__name__)
-        return ""
-
     async def resolve_name(self) -> str:
         """模型名留空時向 /models 查詢第一個；查不到用預設名。"""
         if not self.name:

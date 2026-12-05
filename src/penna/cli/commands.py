@@ -556,20 +556,14 @@ def _engine_cell(model: Any, setting: str) -> str:
     return setting if setting != "auto" or dialect is None else f"auto→{dialect.name}"
 
 
-async def _reprobe_node(app: App, model: Any, *, expect: int = 0) -> None:
+async def _reprobe_node(app: App, model: Any) -> None:
     """換了節點、模型或新增節點之後，重新探測那個節點，並印出它現在的視窗（與警告）。
-    視窗是節點的事實：探測結果一套用，壓縮門檻、狀態列分母、/context 與子 agent 讀到的就是新的值，不用另外通知它們。
-    expect：剛用 /model ctx 建好的衍生模型的 num_ctx。Ollama 要到第一個回應才載入它，這時 /api/ps 還沒有它，
-    只能退到訓練上限；若照常印出「請設 OLLAMA_CONTEXT_LENGTH=訓練上限」，會在使用者剛要求 N 之後誤導他，所以改說明稍後會更正。"""
+    視窗是節點的事實：探測結果一套用，壓縮門檻、狀態列分母、/context 與子 agent 讀到的就是新的值，不用另外通知它們。"""
     refresh = getattr(model, "refresh_probe", None)
     if refresh is None:   # 測試用的假模型沒有探測
         return
     info = await refresh()
     fact = model.window
-    if expect and info.healthy and info.window_pending:
-        app.console.print(Text(f"· 新模型還沒載入；第一個回應之後 penna 會再讀一次實際的視窗（預期 {expect:,} tokens）", style="dim"),
-                          soft_wrap=True)
-        return
     app.console.print(Text(f"· 上下文視窗 {fact.tokens:,} tokens（{fact.label}）", style="dim"))
     if fact.warning:
         app.console.print(Text(fact.warning, style="yellow"), soft_wrap=True)
@@ -578,7 +572,6 @@ async def _reprobe_node(app: App, model: Any, *, expect: int = 0) -> None:
                           soft_wrap=True)
 
 
-_CTX_USAGE = "用法：/model ctx <tokens>（例如 /model ctx 32768 或 /model ctx 32k）"
 _MODEL_ADD_USAGE = ("用法：/model add <節點名稱> <位址> [模型名稱] [primary|fast|low] "
                     "[--key-env 環境變數名稱] [--ctx 視窗tokens] [--engine 引擎] [--timeout 秒]\n"
                     "API key 請放在環境變數，用 --key-env 指給節點（金鑰不會寫進設定檔）。")
@@ -592,14 +585,6 @@ def _parse_tokens(raw: str) -> int | None:
         return None
     n = int(m.group(1)) * (1024 if m.group(2) else 1)
     return n if n >= 1024 else None
-
-
-def _derived_model_name(base: str, n: int, known: tuple[str, ...]) -> tuple[str, str]:
-    """(來源模型, 衍生模型名稱)：<base>-<N/1024>k。base 本身若是之前建的衍生模型（-32k 結尾，而且去掉後綴的名字伺服器上有），
-    就回到原模型再建，名稱不會變成 qwen3-32k-64k。N 不是 1024 的倍數時後綴用 N 本身。"""
-    stripped = re.sub(r"-\d+k$", "", base)
-    root = stripped if stripped != base and stripped in known else base
-    return root, f"{root}-{n // 1024}k" if n % 1024 == 0 else f"{root}-{n}"
 
 
 def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
@@ -651,58 +636,6 @@ def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
     return positional, opts, ""
 
 
-async def _model_ctx(app: App, pool: Any, args: list[str]) -> Result:
-    """/model ctx <N>：把目前（lead）節點的上下文視窗設成 N tokens。
-
-    Ollama 的 OpenAI 相容介面不能設定視窗，所以先說明會發生什麼並請使用者確認：在伺服器上建立帶 num_ctx 的衍生模型
-    （POST /api/create，這是 penna 唯一會寫伺服器的動作），再把這個節點改用它並重新探測。
-    其他引擎：什麼都不建立，只印出在那個引擎上怎麼設，並重新探測（使用者設好、重啟之後再執行一次就看得到新的值）。"""
-    c = app.console
-    n = _parse_tokens(args[0]) if len(args) == 1 else None
-    if n is None:
-        c.print(Text(_CTX_USAGE, style="yellow"))
-        return Result()
-    model = app.agent.scope.model
-    dialect = getattr(model, "dialect", None)
-    if dialect is None or not hasattr(model, "refresh_probe"):
-        c.print(Text("目前模型不支援探測或設定上下文視窗", style="yellow"))
-        return Result()
-    if not dialect.create_path:
-        fix = dialect.context_fix.format(n=n) if dialect.context_fix else "這個引擎沒有已知的設定方式，請查它的文件。"
-        c.print(f"{dialect.name} 的上下文視窗要在伺服器端設定，penna 不會代勞。{fix}")
-        c.print(Text("設好並重新啟動之後，再執行一次 /model ctx 或 /model probe，penna 會讀到新的視窗。", style="dim"))
-        await _reprobe_node(app, model)
-        return Result()
-
-    if _refuse_pinned(app, "model"):   # 建好之後要把節點改成新的模型名稱
-        return Result(error=True)
-    base = await model.resolve_name()
-    known = getattr(getattr(model, "last_probe", None), "models", ()) or ()
-    root, new_name = _derived_model_name(base, n, tuple(known))
-    c.print(f"將在 Ollama 伺服器 {mask_url_password(model.base_url)} 上建立衍生模型：\n"
-            f"  名稱     {new_name}\n  來源     {root}\n  num_ctx  {n:,}\n"
-            "這會改動那台伺服器的模型清單；依 Ollama 的設計應該只共用同一份權重，不會複製（未驗證）。\n"
-            f"建立後 penna 改用 {new_name}（只有這次對話）並重新探測視窗。", soft_wrap=True)
-    if not _can_prompt(app):
-        c.print(Text("需要在互動模式確認，沒有建立任何東西。", style="yellow"))
-        return Result()
-    answer = (await _ask(app.input_layer.ask_choice, "建立衍生模型？",
-                         [Choice("y", "建立並切換"), Choice("n", "取消")], default="n")).lower()
-    if answer not in ("y", "yes", "是"):
-        c.print(Text("已取消，沒有建立任何東西。", style="dim"))
-        return Result()
-    err = await model.create_context_model(root, new_name, n)
-    if err:
-        c.print(Text(f"建立衍生模型失敗：{err}", style="red"), soft_wrap=True)
-        return Result(error=True)
-    pool.set_node_model(pool.lead_node_name(), new_name)
-    record_setting(app, "session", "model", base, new_name, "/model ctx")
-    c.print(Text(f"已建立 {new_name}（num_ctx={n:,}）並切換；只有這次對話使用它，要長期使用請 /config set model {new_name}",
-                 style="green"), soft_wrap=True)
-    await _reprobe_node(app, model, expect=n)
-    return Result()
-
-
 @command("/model", "[名稱]", "顯示或切換模型", "config")
 async def cmd_model(app: App, args: str) -> Result | None:
     """檢視或切換模型與多節點分流：/model [node|model|node:model | probe | add ... | route <role> <node>]。"""
@@ -732,7 +665,7 @@ async def cmd_model(app: App, args: str) -> Result | None:
                         data_table(["節點", "引擎", "層級", "模型", "位址", "角色", "狀態"], rows, align="left")))
         c.print(Text("用法：/model <節點或模型> | /model probe | /model add <名稱> <位址> [模型] [層級] "
                      "[--key-env 變數] [--ctx N] [--engine 名稱] [--timeout 秒] | "
-                     "/model route <角色> <節點> | /model ctx <tokens>", style="dim"))
+                     "/model route <角色> <節點>", style="dim"))
         return Result()
 
     parts = raw.split()
@@ -748,9 +681,6 @@ async def cmd_model(app: App, args: str) -> Result | None:
         c.print(section(c, "節點健康與引擎探測",
                         data_table(["節點", "引擎", "層級", "視窗", "可用模型", "狀態"], rows, align="left")))
         return Result()
-
-    if sub == "ctx":   # 要在「把未知的字當成模型名」之前處理；會改模型名稱的那一支自己檢查管理員固定的設定
-        return await _model_ctx(app, pool, parts[1:])
 
     if _refuse_pinned(app, "base_url", "model", "api_key"):
         return Result(error=True)

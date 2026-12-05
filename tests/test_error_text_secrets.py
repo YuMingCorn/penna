@@ -51,14 +51,6 @@ async def test_a_key_echoed_by_the_endpoint_does_not_reach_the_error_text(config
     assert "Invalid proxy server token passed" in shown
 
 
-@pytest.mark.asyncio
-async def test_a_key_echoed_while_creating_a_derived_model_is_masked():
-    model = echoing_model(GATEWAY_STYLE_KEY, GATEWAY_STYLE_KEY)
-    model.engine = "ollama"
-    reason = await model.create_context_model("base", "derived", 8192)
-    assert reason.startswith("HTTP 401") and GATEWAY_STYLE_KEY not in reason
-
-
 def test_a_bearer_token_inside_a_foreign_exception_is_masked():
     shown = explain_model_error(ValueError(f"upstream said Authorization: Bearer {UPSTREAM_KEY}"))
     assert UPSTREAM_KEY not in shown and "ValueError" in shown

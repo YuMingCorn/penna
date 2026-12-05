@@ -570,14 +570,6 @@ class ModelPool:
         self.register_credentials()
         return m
 
-    def set_node_model(self, node_name: str, model_name: str) -> OpenAIModel:
-        """把節點改用另一個模型名稱（例如 /model ctx 建好的衍生模型）；探測結果隨名稱作廢，呼叫端要重新探測。
-        直接指定節點與名稱，不經過 switch_role 的 <節點>:<模型> 解析（Ollama 的模型名本身就含冒號）。"""
-        m = self.for_node(node_name)
-        m.name = model_name
-        self.configs[node_name] = replace(self.configs[node_name], model=model_name)
-        return m
-
     def _roles_sharing(self, role: str, node_name: str) -> list[str]:
         """改 role 在 node_name 上的模型名稱時，會一起被改到的其他角色。
         lead 換模型時，沒有自己分流的角色（路由是空字串＝繼承 lead）本來就跟著 lead 走，不算共用；

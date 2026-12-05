@@ -245,7 +245,7 @@ def truncation_notice(agent: Agent, model: Any, messages: list[dict[str, Any]], 
         return None
     warned.add(key)
     return ev.Notice(text=f"疑似被引擎截斷：送出約 {sent} tokens，引擎只處理了 {usage.prompt_tokens}。"
-                          f"引擎的視窗是 {fact.engine_tokens}；請用 /compact 壓縮對話，或調大伺服器的視窗（/model ctx）。")
+                          f"引擎的視窗是 {fact.engine_tokens}；請用 /compact 壓縮對話，或調大伺服器的視窗。")
 
 
 async def _compact(agent: Agent, tokens: _Tokens, prompt: str,

@@ -432,3 +432,11 @@ def test_config_marks_the_window_explicit_only_when_it_is_not_the_default(monkey
     assert Config.from_env().context_explicit is False
     monkeypatch.setenv("AGENT_CONTEXT_TOKENS", "8192")
     assert Config.from_env().context_explicit is True
+
+
+@pytest.mark.parametrize("name,flag", [("vllm", "--max-model-len 65536"), ("llamacpp", "-c 65536"),
+                                       ("sglang", "--context-length 65536"), ("ollama", "OLLAMA_CONTEXT_LENGTH=65536")])
+def test_each_engine_says_how_to_set_the_window_on_the_server(name, flag):
+    from penna.model.dialect import DIALECTS
+
+    assert flag in DIALECTS[name].context_fix.format(n=65536)

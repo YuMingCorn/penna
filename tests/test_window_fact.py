@@ -32,14 +32,10 @@ class FakeOllama:
 
     def __init__(self, *, loaded: int | None = 4096, loaded_after_chat: int | None = None, model: str = MODEL,
                  train_limit: int | None = 131072, ps_status: int = 200, prompt_tokens: int = 10,
-                 create: tuple[int, bytes] = (200, b'{"status":"success"}\n'), down: Exception | None = None,
-                 lazy_create: bool = False) -> None:
-        """lazy_create：像真的 Ollama，新建的模型要到第一個聊天回應才載入（建好當下 /api/ps 看不到它）。"""
-        self.lazy_create = lazy_create
+                 down: Exception | None = None) -> None:
         self.loaded, self.loaded_after_chat, self.model = loaded, loaded_after_chat, model
-        self.train_limit, self.ps_status, self.prompt_tokens, self.create, self.down = (
-            train_limit, ps_status, prompt_tokens, create, down)
-        self.installed = [model]                   # 伺服器上有的模型；/api/create 會加一個
+        self.train_limit, self.ps_status, self.prompt_tokens, self.down = train_limit, ps_status, prompt_tokens, down
+        self.installed = [model]                   # 伺服器上有的模型
         self.calls: list[tuple[str, str, bytes]] = []
 
     def to(self, path: str, method: str | None = None) -> list[bytes]:
@@ -61,14 +57,6 @@ class FakeOllama:
             if path == "/api/show":
                 info = {"model_info": {"qwen3.context_length": self.train_limit}} if self.train_limit else {}
                 return httpx.Response(200, json=info)
-            if path == "/api/create":
-                if self.create[0] == 200 and b'"error"' not in self.create[1]:   # 建好了：伺服器多了這個模型，並以 num_ctx 載入
-                    made = json.loads(request.content)
-                    self.model, self.loaded = made["model"], made["parameters"]["num_ctx"]
-                    self.installed.append(self.model)
-                    if self.lazy_create:
-                        self.loaded, self.loaded_after_chat = None, made["parameters"]["num_ctx"]
-                return httpx.Response(self.create[0], content=self.create[1])
             if path.endswith("/chat/completions"):
                 if self.loaded_after_chat:
                     self.loaded, self.loaded_after_chat = self.loaded_after_chat, None

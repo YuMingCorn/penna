@@ -4,7 +4,6 @@ import itertools
 import json
 from collections import Counter
 from pathlib import Path
-from unittest import mock
 
 import pytest
 from hypothesis import HealthCheck, given, settings

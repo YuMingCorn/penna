@@ -1,12 +1,10 @@
-"""換節點、換模型、新增節點、/config set、/model ctx：每一條改變「哪個節點在用」的路徑都要重新探測，
+"""換節點、換模型、新增節點、/config set：每一條改變「哪個節點在用」的路徑都要重新探測，
 壓縮門檻、狀態列分母、/context 跟著新節點的視窗走。用假的 Ollama 與 vLLM（httpx.MockTransport），不連網。"""
 
 from __future__ import annotations
 
 import io
-import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -21,9 +19,8 @@ from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
-from penna.runtime import events as ev
 
-from .test_window_fact import MODEL, URL, FakeOllama, run_query
+from .test_window_fact import URL, FakeOllama, run_query
 from .agent_factory import make_agent
 
 BIG_URL = "http://big.test:11434/v1"
@@ -175,144 +172,6 @@ async def test_config_set_context_tokens_is_a_setting_that_caps_but_never_raises
     await dispatch(f"/config set context_tokens {DEFAULT_CONTEXT_TOKENS}", app)   # 等於預設值＝沒有設定
     assert app.cfg.context_explicit is False and app.agent.scope.model.window.setting_tokens is None
     assert app.agent.window_tokens() == 4096
-
-
-# ---- /model ctx ---------------------------------------------------------------------------------------
-
-CREATED = {"model": "qwen3:8b-8k", "from": "qwen3:8b", "parameters": {"num_ctx": 8192}}
-
-
-@pytest.mark.asyncio
-async def test_model_ctx_on_ollama_declined_sends_no_post(tmp_path):
-    engine = FakeOllama(loaded=4096)
-    layer = ScriptedInput("n")
-    app = await started(tmp_path, engine, input_layer=layer)
-    await dispatch("/model ctx 8192", app)
-    assert engine.to("/api/create") == []
-    assert app.agent.scope.model.name == MODEL and app.agent.window_tokens() == 4096
-    o = out(app)
-    assert "qwen3:8b-8k" in o and "num_ctx  8,192" in o and "qwen3:8b" in o      # 先說明會發生什麼
-    assert "已取消，沒有建立任何東西" in o
-    assert layer.asked == [("建立衍生模型？", ["y", "n"], "n")]                    # 預設是不建立
-
-
-@pytest.mark.asyncio
-async def test_model_ctx_on_ollama_accepted_posts_the_specified_body_switches_and_reprobes(tmp_path):
-    engine = FakeOllama(loaded=4096)
-    app = await started(tmp_path, engine, input_layer=ScriptedInput("y"))
-    await dispatch("/model ctx 8192", app)
-    posts = engine.to("/api/create", "POST")
-    assert [json.loads(b) for b in posts] == [CREATED]
-    assert app.agent.scope.model.name == "qwen3:8b-8k"                                    # 節點改用衍生模型
-    assert app.agent.services.model_pool.configs["main"].model == "qwen3:8b-8k"
-    assert app.agent.window_tokens() == 8192 and app.agent.scope.model.window.source == "engine"   # 重新探測
-    assert app.agent.effective_compaction().summarize_at == 6553
-    assert "已建立 qwen3:8b-8k" in out(app)
-
-
-@pytest.mark.asyncio
-async def test_model_ctx_accepts_k_and_names_a_non_multiple_of_1024_exactly(tmp_path):
-    engine = FakeOllama(loaded=4096)
-    app = await started(tmp_path, engine, input_layer=ScriptedInput("y", "y"))
-    await dispatch("/model ctx 32k", app)
-    assert json.loads(engine.to("/api/create")[0]) == {"model": "qwen3:8b-32k", "from": "qwen3:8b",
-                                                       "parameters": {"num_ctx": 32768}}
-    await dispatch("/model ctx 5000", app)     # 再建一次：從原模型建，不是 qwen3:8b-32k-5000
-    assert json.loads(engine.to("/api/create")[1]) == {"model": "qwen3:8b-5000", "from": "qwen3:8b",
-                                                       "parameters": {"num_ctx": 5000}}
-
-
-@pytest.mark.asyncio
-async def test_model_ctx_without_an_interactive_layer_creates_nothing(tmp_path):
-    engine = FakeOllama(loaded=4096)
-    app = await started(tmp_path, engine)          # 沒有輸入層：沒辦法確認，就當作拒絕
-    await dispatch("/model ctx 8192", app)
-    assert engine.to("/api/create") == [] and "沒有建立任何東西" in out(app)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("create", [(500, b'{"error":"boom"}'), (200, b'{"status":"pulling"}\n{"error":"disk full"}\n')])
-async def test_model_ctx_reports_a_failed_create_and_keeps_the_old_model(tmp_path, create):
-    engine = FakeOllama(loaded=4096, create=create)
-    app = await started(tmp_path, engine, input_layer=ScriptedInput("y"))
-    result = await dispatch("/model ctx 8192", app)
-    assert result.error and "建立衍生模型失敗" in out(app)
-    assert app.agent.scope.model.name == MODEL and app.agent.window_tokens() == 4096
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("arg", ["", "abc", "512", "8192 extra", "-5"])
-async def test_model_ctx_rejects_bad_arguments_before_asking_anything(tmp_path, arg):
-    engine = FakeOllama(loaded=4096)
-    layer = ScriptedInput()
-    app = await started(tmp_path, engine, input_layer=layer)
-    await dispatch(f"/model ctx {arg}".strip(), app)
-    assert "用法：/model ctx" in out(app) and layer.asked == [] and engine.to("/api/create") == []
-    assert app.agent.scope.model.name == MODEL            # 沒有被當成模型名稱
-
-
-@pytest.mark.asyncio
-async def test_model_ctx_on_other_engines_creates_nothing_prints_the_how_to_and_reprobes(tmp_path):
-    seen: list[tuple[str, str]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append((request.method, request.url.path))
-        if request.url.path == "/v1/models":
-            return httpx.Response(200, json={"data": [{"id": "m", "owned_by": "vllm", "max_model_len": 32768}]})
-        return httpx.Response(404, json={})
-
-    lead = OpenAIModel(base_url="http://vllm.test:8000/v1", api_key="local", model="m",
-                       transport=httpx.MockTransport(handler))
-    layer = ScriptedInput()
-    app = make_app(tmp_path, lead, input_layer=layer)
-    await lead.probe_context_window()
-    seen.clear()
-    await dispatch("/model ctx 65536", app)
-    assert "--max-model-len 65536" in out(app) and "penna 不會代勞" in out(app)
-    assert not [s for s in seen if s[0] == "POST"] and layer.asked == []      # 什麼都沒建立、沒有確認
-    assert ("GET", "/v1/models") in seen                                       # 重新探測了
-    assert app.agent.window_tokens() == 32768
-    for name, flag in (("llamacpp", "-c 65536"), ("sglang", "--context-length 65536")):
-        from penna.model.dialect import DIALECTS
-
-        assert flag in DIALECTS[name].context_fix.format(n=65536)
-
-
-@pytest.mark.asyncio
-async def test_model_ctx_on_an_engine_with_a_fake_model_without_probing_is_a_polite_no(tmp_path):
-    from .fake import FakeModel
-
-    ctx = make_agent(tmp_path, FakeModel(), mode="default", session=Session.create(tmp_path, persist=False))
-    console = Console(force_terminal=False, width=120, file=io.StringIO())
-    app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=SimpleNamespace(context_tokens=0))
-    await dispatch("/model ctx 8192", app)
-    assert "不支援" in out(app)
-
-
-@pytest.mark.asyncio
-async def test_model_ctx_on_a_server_that_loads_lazily_does_not_mislead_and_the_next_response_corrects_the_window(tmp_path):
-    """真的 Ollama 要到第一個聊天回應才載入新建的模型：建好當下 /api/ps 看不到它。
-    這個節點在這之前已經用掉它的那一次再探測（啟動時是空的、第一個回應之後有了），換模型必須讓它重新生效。"""
-    engine = FakeOllama(loaded=None, loaded_after_chat=4096, lazy_create=True)
-    app = await started(tmp_path, engine, input_layer=ScriptedInput("y"))
-    ctx = app.agent
-    await run_query(ctx, tmp_path, "hi")                       # 用掉那一次再探測（在背景做）
-    await ctx.services.model_pool.settle_background()
-    assert ctx.window_tokens() == 4096 and len(engine.to("/api/ps")) == 2
-
-    clear(app)
-    await dispatch("/model ctx 8192", app)
-    o = out(app)
-    assert json.loads(engine.to("/api/create")[0])["parameters"] == {"num_ctx": 8192}
-    assert "OLLAMA_CONTEXT_LENGTH" not in o                    # 使用者剛要求 8192，不能叫他去設訓練上限
-    assert "新模型還沒載入" in o and "預期 8,192 tokens" in o
-
-    await run_query(ctx, tmp_path, "again")
-    await ctx.services.model_pool.settle_background()
-    assert ctx.window_tokens() == 8192 and ctx.effective_compaction().summarize_at == 6553
-    events = await run_query(ctx, tmp_path, "third")           # 通知在下一次請求的第一輪送出；換模型之前留下的 4,096 通知已經作廢
-    updates = [e.text for e in events if isinstance(e, ev.Notice) and "上下文長度更新為" in e.text]
-    assert len(updates) == 1 and "8,192" in updates[0]
 
 
 @pytest.mark.asyncio

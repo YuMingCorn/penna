@@ -191,14 +191,3 @@ def test_a_raw_unicode_line_separator_inside_a_data_line_reaches_the_text(separa
     assert folded(asyncio.run(read_events([body])))[0] == f"a{separator}b"
 
 
-@pytest.mark.parametrize("separator", RAW_LINE_SEPARATORS, ids=lambda c: f"U+{ord(c):04X}")
-def test_a_derived_model_error_with_a_raw_unicode_line_separator_is_reported(separator):
-    error = json.dumps({"error": f"no{separator}room"}, ensure_ascii=False)
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=(error + "\n").encode())
-
-    model = OpenAIModel(base_url="http://stream.invalid/v1", api_key="k", model="m",
-                        transport=httpx.MockTransport(handler))
-    model.engine = "ollama"
-    assert asyncio.run(model.create_context_model("base", "derived", 8192)) == f"no{separator}room"

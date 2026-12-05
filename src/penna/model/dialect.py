@@ -30,9 +30,9 @@ _OLLAMA_CAVEAT = (
     "Ollama 的 OpenAI 相容介面不能設定上下文視窗。penna 現在用的 {window} tokens 不是伺服器回報的實際視窗"
     "（可能只是模型的訓練上限，或 penna 的預設值），伺服器實際的視窗可能只有 4k（顯存不足 24 GiB 時的預設值）。")
 
-# 各引擎在伺服器端設定視窗的方式（{n} 是要設的 tokens 數）；視窗太小、或使用者設的比伺服器大時，警告與 /model ctx 都引用它
+# 各引擎在伺服器端設定視窗的方式（{n} 是要設的 tokens 數）；視窗太小、或使用者設的比伺服器大時，警告引用它
 _OLLAMA_FIX = ("請在 Ollama 伺服器設定環境變數 OLLAMA_CONTEXT_LENGTH={n}（或在 Modelfile 寫 PARAMETER num_ctx {n}），"
-               "然後重新啟動 Ollama；也可以在 penna 執行 /model ctx {n}，由 penna 建立帶這個視窗的衍生模型。")
+               "然後重新啟動 Ollama。")
 
 
 @dataclass(frozen=True)
@@ -47,7 +47,6 @@ class EngineDialect:
     slots_key: str = ""                        # 原生端點回應裡的槽位數（同時能處理的請求數）的鍵
     context_caveat: str = ""                   # 探測到的視窗只是訓練上限、不是實際視窗時給使用者的警告（{window} 會被換掉）
     context_fix: str = ""                      # 在伺服器端設定視窗的做法（{n} 是 tokens 數）；空字串＝不知道這個引擎怎麼設
-    create_path: str = ""                      # 能在伺服器上建立帶視窗的衍生模型的原生端點（只有 Ollama）；空字串＝只能印設定方式
 
 
 # 順序有意義：同強度的訊號互相矛盾時，排前面的勝出。
@@ -63,7 +62,7 @@ DIALECTS: dict[str, EngineDialect] = {d.name: d for d in (
                   context_fix="啟動 llama.cpp（llama-server）時加上 -c {n}，然後重新啟動它。"),
     # Ollama：/api/ps 回報實際載入的視窗（模型還沒載入時是空的）；/api/show 只有訓練上限（除非 Modelfile 設了 num_ctx）
     EngineDialect("ollama", 2, ("models", "ps", "show"), native_path="/api/tags", native_keys=("models",),
-                  context_caveat=_OLLAMA_CAVEAT, context_fix=_OLLAMA_FIX, create_path="/api/create"),
+                  context_caveat=_OLLAMA_CAVEAT, context_fix=_OLLAMA_FIX),
     EngineDialect("generic", 2, ("models",)),
 )}
 

@@ -16,7 +16,6 @@ from penna.context.config import PROFILE_REGISTRY, LoadedEnv, load_env
 from penna.context.memory import resolve_layout
 from penna.context.settings import load_settings
 
-from .memory_helpers import write_md
 
 OVERRIDE = "PENNA_MEMORY_PATH_OVERRIDE"
 
