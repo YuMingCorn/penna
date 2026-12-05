@@ -212,8 +212,8 @@ def hook_metrics() -> dict:
 
 # 每一個 ensure_future / create_task 的上限從哪裡來（鍵是「檔案:所在函式」）。新增一個沒列在這裡的就算沒有上限。
 SPAWN_BOUNDS: dict[str, str] = {
-    "cli/app.py:amain": "one full-screen task per process",
     "cli/app.py:run_prompt": "one request at a time: the task is awaited before the next prompt",
+    "cli/launch.py:run_fullscreen": "one full-screen task per process",
     "cli/steering.py:scope": "one input reader per running request",
     "cli/steering.py:_kick": "one pump; a new one starts only after the previous one is done",
     "cli/web.py:_ask": "one running request and one disconnect watcher per page request",

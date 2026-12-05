@@ -1,7 +1,8 @@
 """penna.cli subpackage：penna 指令的進入點。
 
-`penna --version` 不建 argparse，`--help` 只需要參數解析，都在這裡直接回答；其他情況才匯入完整的 cli.app
-（rich、agent 迴圈、httpx…）。所以這個檔案的頂層只匯入 sys、os、time 與權限模式名稱表：
+`penna --version` 不建 argparse，`--help` 只需要參數解析，都在這裡直接回答；其他情況交給 cli.launch：
+全螢幕先畫出第一幀，才匯入完整的 cli.app（rich、agent 迴圈、httpx…），其他路徑直接匯入它。
+所以這個檔案的頂層只匯入 sys、os、time 與權限模式名稱表：
 argparse、pathlib、dataclasses 各要 10 毫秒以上，用到才在函式裡匯入。
 """
 
@@ -99,12 +100,11 @@ def main(argv=None) -> None:
     from .bootstrap import BootstrapState
 
     boot = BootstrapState.start(_IMPORTED_AT)
-    from .app import main as run
+    from .launch import main as run   # launch 很輕：全螢幕在第一幀之後才匯入 cli.app，其他路徑由它匯入並交棒
 
-    boot.mark("app_imported")
     try:
         run(args, boot=boot)
-    finally:   # app.main 一律以 sys.exit 離開，所以印在 finally；全螢幕這時已經關了，表不會混進對話紀錄
+    finally:   # launch.main 一律以 sys.exit 離開，所以印在 finally；全螢幕這時已經關了，表不會混進對話紀錄
         if os.environ.get("PENNA_PROFILE_STARTUP") == "1":
             boot.mark("exit")
             print(boot.report(), file=sys.__stderr__)

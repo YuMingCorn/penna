@@ -17,7 +17,7 @@ from prompt_toolkit.output import DummyOutput
 from rich.text import Text
 
 from penna.cli import app as cli_app
-from penna.cli.bootstrap import BootstrapState
+from penna.cli import launch
 from penna.cli.input_layer import Choice, InputRouter
 from penna.cli.screen import FullScreen, Transcript, wrap_fragments
 from penna.runtime import events as ev
@@ -317,60 +317,9 @@ async def test_status_line_and_question_after_close(tmp_path):
         await h.screen.ask_text("還在嗎")
 
 
-@pytest.mark.asyncio
-async def test_cli_runs_a_prompt_in_fullscreen(tmp_path, monkeypatch):
-    from penna.context.config import Config
-    from penna.context.project import ProjectContext
-    from penna.context.session import Session
-    from penna.permission.engine import PermissionEngine
-
-    class _FakeModel:
-        name = "local-qwen"
-        base_url = "http://127.0.0.1:8080/v1"
-
-        async def resolve_name(self):
-            return "local-qwen"
-
-        async def probe_context_window(self):
-            return 64_000
-
-        async def stream(self, messages, tools):
-            yield ev.TextDelta(text="hi from fullscreen")
-            yield ev.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
-
-    cfg = Config.from_env()
-    cfg.workdir, cfg.browser, cfg.context_tokens = tmp_path, False, 64_000
-    ctx = make_agent(tmp_path, _FakeModel(), mode="dontAsk", session=Session.create(tmp_path, persist=False))
-    ctx.use_project(ProjectContext.load(tmp_path))
-    sess = ctx.scope.session
-    monkeypatch.setattr(cli_app, "build", lambda args, console: (ctx, cfg))
-    monkeypatch.setattr(cli_app, "setup_windows_console", lambda: None)
-    monkeypatch.setattr(cli_app, "wants_fullscreen", lambda args: True)
-
-    with create_pipe_input() as inp:
-        made: list[FullScreen] = []
-
-        def _open(workdir, history_size=100):
-            made.append(FullScreen(workdir=workdir, input=inp, output=DummyOutput(), guard_s=0))
-            return made[0]
-
-        monkeypatch.setattr(cli_app, "open_screen", _open)
-        boot = BootstrapState.start()
-        inp.send_text("hello\r\x04")
-        rc = await asyncio.wait_for(cli_app.amain(["--workdir", str(tmp_path), "--trust", "--tui"], boot=boot), 30)
-
-    assert rc == 0
-    text = transcript_text(made[0])
-    assert "> hello" in text and "hi from fullscreen" in text
-    assert made[0].status_fn is not None and made[0].closed
-    assert [n for n, _ in boot.marks] == ["cli_imported", "args_parsed", "trust_checked", "agent_built",
-                                           "screen_opened", "first_frame"]
-    assert boot.workdir == tmp_path.resolve()
-
-
 def test_wants_fullscreen_is_default_on_a_terminal(monkeypatch):
     def full(*argv):
-        return cli_app.wants_fullscreen(cli_app.parse_args(list(argv)))
+        return launch.wants_fullscreen(cli_app.parse_args(list(argv)))
 
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)

@@ -69,6 +69,9 @@ class _WinptyBackend:
     def write(self, data: str) -> None:
         self._proc.write(data)
 
+    def exit_code(self) -> int | None:
+        return None if self._proc.isalive() else self._proc.exitstatus
+
     def stop(self) -> None:
         try:
             self._proc.terminate(force=True)
@@ -123,6 +126,9 @@ class _PosixPtyBackend:
         while raw:
             raw = raw[os.write(self._fd, raw):]
 
+    def exit_code(self) -> int | None:
+        return self._proc.poll()
+
     def stop(self) -> None:
         """結束子程序。它結束後從端關閉，讀取執行緒會因為 EIO 而離開 read()。"""
         if self._proc.poll() is None:
@@ -161,6 +167,7 @@ class TerminalSession:
         self._lock = threading.Lock()
         self._last_output = time.monotonic()
         self._eof = False
+        self._raw: list[str] = []          # 程式寫出的原始字串（含控制碼），pyte 看不到的順序（進出另一個螢幕）靠它驗證
         session = self
 
         class _Screen(pyte.Screen):
@@ -189,6 +196,7 @@ class TerminalSession:
                 self._eof = True
                 return
             with self._lock:
+                self._raw.append(data)
                 self._stream.feed(data)
                 self._last_output = time.monotonic()
 
@@ -216,6 +224,17 @@ class TerminalSession:
     @property
     def exited(self) -> bool:
         return self._eof
+
+    @property
+    def raw(self) -> str:
+        """到目前為止程式寫出的全部原始輸出（含控制碼）。"""
+        with self._lock:
+            return "".join(self._raw)
+
+    def wait_exit(self, timeout: float = 30.0) -> int:
+        """等程式結束並回傳結束碼；逾時丟 TerminalTimeout（附整個畫面）。"""
+        self.wait_until(lambda: self._eof and self._backend.exit_code() is not None, timeout, "程式結束")
+        return self._backend.exit_code()
 
     def dump(self) -> str:
         """給錯誤訊息用：帶列號的畫面（略過全空白的列）與游標位置。"""

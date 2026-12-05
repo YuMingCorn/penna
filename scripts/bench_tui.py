@@ -1225,11 +1225,17 @@ def _patch_cli(mod):
     for n in ("setup_windows_console", "ensure_workspace_trust", "build", "open_screen"):
         _wrap(mod, n)
 
+def _patch_launch(mod):
+    # 全螢幕前段（第一幀之前）在 cli/launch.py：信任閘門、.env、開畫面都從這裡量
+    _marks["cli_launch_imported"] = time.time()
+    for n in ("setup_windows_console", "ensure_workspace_trust", "load_startup_env", "open_screen"):
+        _wrap(mod, n)
+
 def _patch_cli_pkg(mod):
     _marks["cli_pkg_imported"] = time.time()
 
 _PATCH = {"prompt_toolkit.application.application": _patch_app, "penna.cli.app": _patch_cli,
-          "penna.cli": _patch_cli_pkg}
+          "penna.cli.launch": _patch_launch, "penna.cli": _patch_cli_pkg}
 
 class _Finder:
     def find_spec(self, name, path=None, target=None):

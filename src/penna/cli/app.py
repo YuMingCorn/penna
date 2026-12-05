@@ -27,9 +27,8 @@ from ..cli.commands import (COMMANDS, App, dispatch, refresh_project, repetition
                             skill_command_prompt)
 from ..cli.views import context_estimate, effective_window, window_fact, window_warnings
 from ..context.project import ProjectContext
-from ..cli.history import DEFAULT_HISTORY_SIZE, make_history
 from ..cli.input_layer import Choice, InputRouter
-from .launch import setup_windows_console, wants_fullscreen
+from .launch import setup_windows_console
 from .trust_gate import ensure_workspace_trust
 from ..task.store import TaskStore
 from ..task.worktree import WorktreeManager
@@ -42,7 +41,7 @@ from ..runtime.hooks import HookDispatcher
 from ..runtime.loop import PermissionResult, query
 from ..model.client import OpenAIModel
 from ..permission.engine import PermissionEngine, normalize_mode
-from ..permission.trust import TrustStore, without_project_dotenv
+from ..permission.trust import TrustDecision, TrustStore, without_project_dotenv
 from ..cli.render import STOP_LABELS, JsonOutput, Renderer, fmt_args, safe, status_line, task_status_bits
 from ..context.session import Session
 from ..context.settings import load_settings, local_settings_path
@@ -59,7 +58,9 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
             loaded = load_env()
     else:
         loaded = load_env()
-    child_env.dotenv_names |= loaded.names
+    # 全螢幕啟動在第一幀之前就載入過 .env（launch.py）：這裡的 load_env 只會回報「這次新加」的名稱，所以前一次的名稱由 args 帶來
+    child_env.dotenv_names |= loaded.names | set(getattr(args, "dotenv_names", ()))
+    project_env_names = loaded.project_names | frozenset(getattr(args, "dotenv_project_names", ()))   # 同上：專案 .env 帶進來的
     cfg = Config.from_env()
     if args.workdir:
         cfg.workdir = Path(args.workdir).expanduser().resolve()
@@ -179,7 +180,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     # 記憶資料夾的位置只聽使用者自己的來源：環境變數（專案 .env 帶進來的不算）與使用者、管理員的 settings
     layout = resolve_layout(cfg.workdir, enabled=is_auto_memory_enabled(cfg), team=cfg.team_memory,
                             daily_log=cfg.memory_daily_log, trusted_dir=settings.auto_memory_directory,
-                            project_env_names=loaded.project_names)
+                            project_env_names=project_env_names)
     agent.use_project(ProjectContext.load(cfg.workdir, max_instruction_chars=cfg.instruction_max_chars,
                                           skill_paths=settings.skill_paths, memory_layout=layout))
     for err in agent.services.project.errors:
@@ -289,14 +290,6 @@ def cycle_permission_mode(agent: Agent) -> str:
     return f"權限模式：{nxt}（Shift+Tab 切換）"
 
 
-def open_screen(workdir: Path, history_size: int = DEFAULT_HISTORY_SIZE):
-    from .screen import FullScreen
-    return FullScreen(commands=[(c.name, c.desc) for c in COMMANDS], workdir=workdir,
-                      history=make_history(history_size))
-
-
-
-
 def make_permission_prompt(console: Console, renderer: Renderer, router: InputRouter,
                            lock: asyncio.Lock | None = None):
     # 多個 agent 同時詢問時依序問；和 make_user_asker 共用同一把鎖，確認與提問不會交錯
@@ -381,15 +374,28 @@ async def settle_other_nodes(agent: Agent) -> None:
         await pool.settle(lead=agent.scope.model)
 
 
-async def amain(argv=None, *, boot: BootstrapState | None = None) -> int:
+def try_build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config] | None:
+    """build() 的使用者錯誤（找不到要接續的對話、設定值不合法）印成紅字並回傳 None；SystemExit 與其他例外照舊往外丟。"""
+    try:
+        return build(args, console)
+    except (FileNotFoundError, ValueError) as e:
+        console.print(Text(str(e), style="red"))
+        return None
+
+
+async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
+                decision: TrustDecision | None = None) -> int:
+    """`args` 與 `decision` 由 launch.main 交棒時才有：它已經解析過參數，全螢幕前段也已經跑過信任閘門
+    （.env 把全螢幕關掉時，這一步改走行內介面），所以這裡不重跑。全螢幕本身走 launch.run_fullscreen，不經過這裡。"""
     boot = boot if boot is not None else BootstrapState.start()   # 測試直接呼叫 amain 時沒有人傳進來
-    args = parse_args(argv)
+    args = args if args is not None else parse_args(argv)
     setup_windows_console()
     if args.web and args.prompt:
         raise SystemExit("penna web 不能和 -p 一起用")
     json_out = bool(args.prompt) and args.output_format != "text"
     console = Console(highlight=False, stderr=json_out)
-    boot.mark("args_parsed")
+    if decision is None:
+        boot.mark("args_parsed")
     if args.init:
         path, created = init_user_env()
         console.print(f"{'已建立' if created else '已存在，未覆寫'}：{path}")
@@ -400,10 +406,12 @@ async def amain(argv=None, *, boot: BootstrapState | None = None) -> int:
     non_interactive = bool(args.prompt or args.web) or not sys.stdin.isatty()
     boot.workdir = target_workdir
     boot.stdin_tty, boot.stdout_tty = (bool(s and s.isatty()) for s in (sys.stdin, sys.stdout))   # 串流可能是 None（沒有 stdin 的行程）
-    decision = ensure_workspace_trust(target_workdir, Console(highlight=False, stderr=True) if non_interactive
-                                      else console, explicit_trust=bool(args.trust), interactive=not non_interactive)
+    if decision is None:
+        decision = ensure_workspace_trust(target_workdir, Console(highlight=False, stderr=True) if non_interactive
+                                          else console, explicit_trust=bool(args.trust),
+                                          interactive=not non_interactive)
+        boot.mark("trust_checked")
     args.restricted = decision.restricted   # 受限不是離開：build() 略過專案的 hook、MCP 伺服器與端點設定
-    boot.mark("trust_checked")
     if args.shortcut:
         if not args.web:
             raise SystemExit("--shortcut 要和 penna web 一起用：penna web --shortcut")
@@ -424,31 +432,31 @@ async def amain(argv=None, *, boot: BootstrapState | None = None) -> int:
                                "要信任它，請加上 --trust 再建立一次捷徑。", style="yellow"))
         console.print("點兩下就會開啟瀏覽器，處理這個資料夾裡的檔案。關掉黑色視窗就會結束 penna。")
         return 0
-    try:
-        agent, cfg = build(args, console)
-    except (FileNotFoundError, ValueError) as e:
-        console.print(Text(str(e), style="red"))
+    built = try_build(args, console)
+    if built is None:
         return 2
+    agent, cfg = built
     boot.mark("agent_built")
     if args.subcommand:
         agent.scope.session.persist = False   # penna config / skills 是一次性指令，不屬於任何一次執行：不建對話存檔，也沒有 trace 可寫
         app = App(console=console, agent=agent, renderer=Renderer(console), cfg=cfg)
         return 1 if (await dispatch(args.subcommand, app)).error else 0
-    screen = open_screen(agent.scope.workdir, cfg.history_size) if wants_fullscreen(args) else None
-    if screen is not None:
-        console = screen.console   # 之後所有輸出（歡迎畫面、事件、斜線指令）都進全螢幕的對話紀錄
+    return await run_session(args, boot, console, agent, cfg)
+
+
+async def run_session(args: argparse.Namespace, boot: BootstrapState, console: Console, agent: Agent, cfg: Config, *,
+                      screen=None) -> int:
+    """agent 建好之後的所有事：探測模型、-p 與 web、歡迎畫面、互動迴圈。`screen` 是呼叫端（launch.run_fullscreen）
+    已經開好並正在跑的全螢幕，`console` 是它的對話紀錄；畫面由呼叫端最後關，這裡的收尾訊息才進得了對話紀錄。"""
+    json_out = bool(args.prompt) and args.output_format != "text"
     renderer = Renderer(console, show_thinking=cfg.show_thinking, window=lambda: effective_window(agent, cfg),
                         context_fn=lambda: context_estimate(agent))
     interrupter = RequestInterrupter()
     router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=agent.scope.workdir,
                          history_size=cfg.history_size)
     if screen is not None:
-        router.attach_screen(screen)   # 先接上再開畫面：啟動中送出的那一行也進得了佇列
+        router.attach_screen(screen)   # 接上時一併取走啟動期間打的行（見 FullScreen.take_pending）
         screen.records_history = lambda: interrupter.request is None   # 請求執行中送出的是插話，不記進輸入歷史
-    screen_task = asyncio.create_task(screen.run()) if screen is not None else None
-    if screen is not None:
-        boot.mark("screen_opened")
-        boot.mark_first_frame(screen.app.after_render)
     try:
         name, _, _ = await asyncio.gather(agent.scope.model.resolve_name(), agent.scope.model.probe_context_window(),
                                           settle_other_nodes(agent))
@@ -599,6 +607,7 @@ async def amain(argv=None, *, boot: BootstrapState | None = None) -> int:
                 await run_prompt(res.run_prompt)
             return False
 
+        boot.mark("ready")   # 輸入層接好，主迴圈接著等輸入
         # 互動迴圈期間由 REPL 自己接管 SIGINT（清理階段在 finally 還給 asyncio）
         interrupter.serve(asyncio.get_running_loop(), asyncio.current_task())
         while True:
@@ -637,18 +646,13 @@ async def amain(argv=None, *, boot: BootstrapState | None = None) -> int:
         return 130
     finally:
         interrupter.release()
-        # 收尾步驟各自獨立：前一步丟例外或被取消，後面的仍要跑完；全螢幕最後關，收尾訊息才進得了對話紀錄
-        try:
-            await agent.services.aclose()
-        finally:
-            if screen_task is not None:
-                screen.close()
-                await screen_task
+        await agent.services.aclose()
     return 0
 
 
-def main(argv=None, *, boot: BootstrapState | None = None) -> None:
+def main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
+         decision: TrustDecision | None = None) -> None:
     try:
-        sys.exit(asyncio.run(amain(argv, boot=boot)))
+        sys.exit(asyncio.run(amain(argv, boot=boot, args=args, decision=decision)))
     except KeyboardInterrupt:
         sys.exit(130)
