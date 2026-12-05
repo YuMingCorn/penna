@@ -15,7 +15,7 @@ import asyncio
 import hmac
 import json
 import secrets
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -31,6 +31,10 @@ from .web_page import PAGE
 
 MAX_HEADER_BYTES = 64 * 1024
 MAX_BODY_BYTES = 50 * 1024 * 1024     # 上傳檔案上限
+BODY_CHUNK_BYTES = 256 * 1024
+MAX_DISCARDED_BODY_BYTES = 1024 * 1024
+READ_TIMEOUT_S = 30
+MAX_CONNECTIONS = 64
 PERMISSION_TIMEOUT_S = 600             # 確認對話框沒人回應時，當成拒絕
 DUPLICATE_ID_REASON = "同一個編號同時有兩個確認在等，無法分辨使用者回答的是哪一個，所以都拒絕"
 UPLOAD_PROBE = Tool("Write", "", {}, run=None, kind="edit", path_arg="file_path")
@@ -53,6 +57,7 @@ class Request:
     query: dict[str, str]
     headers: dict[str, str]
     body: bytes = b""
+    unread: int = 0
 
     def json(self) -> dict:
         try:
@@ -78,7 +83,8 @@ def confirmation_from(data: dict) -> PermissionResult:
 
 
 _REASONS = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
-            409: "Conflict", 413: "Payload Too Large", 500: "Internal Server Error"}
+            408: "Request Timeout", 409: "Conflict", 413: "Payload Too Large", 500: "Internal Server Error",
+            503: "Service Unavailable"}
 
 
 def content_length_of(headers: dict[str, str]) -> int:
@@ -90,9 +96,16 @@ def content_length_of(headers: dict[str, str]) -> int:
     return int(raw)
 
 
-async def read_request(reader: asyncio.StreamReader) -> Request | None:
+async def read_within_timeout(read) -> bytes:
     try:
-        head = await reader.readuntil(b"\r\n\r\n")
+        return await asyncio.wait_for(read, READ_TIMEOUT_S)
+    except asyncio.TimeoutError as e:
+        raise HttpError(408, "request timed out") from e
+
+
+async def read_head(reader: asyncio.StreamReader) -> Request | None:
+    try:
+        head = await read_within_timeout(reader.readuntil(b"\r\n\r\n"))
     except asyncio.IncompleteReadError:
         return None
     except asyncio.LimitOverrunError as e:
@@ -100,6 +113,7 @@ async def read_request(reader: asyncio.StreamReader) -> Request | None:
     lines = head.decode("latin-1").split("\r\n")
     try:
         method, target, _version = lines[0].split(" ", 2)
+        url = urlsplit(target)
     except ValueError as e:
         raise HttpError(400, "bad request line") from e
     headers = {}
@@ -110,10 +124,28 @@ async def read_request(reader: asyncio.StreamReader) -> Request | None:
     length = content_length_of(headers)
     if length > MAX_BODY_BYTES:
         raise HttpError(413, f"檔案或內容超過 {MAX_BODY_BYTES // (1024 * 1024)} MB，請改用較小的檔案")
-    body = await reader.readexactly(length) if length else b""
-    url = urlsplit(target)
     query_ = {k: v[0] for k, v in parse_qs(url.query).items()}
-    return Request(method.upper(), url.path, query_, headers, body)
+    return Request(method.upper(), url.path, query_, headers, unread=length)
+
+
+async def read_body(reader: asyncio.StreamReader, req: Request) -> None:
+    chunks = []
+    while req.unread:
+        chunk = await read_within_timeout(reader.read(min(req.unread, BODY_CHUNK_BYTES)))
+        if not chunk:
+            raise asyncio.IncompleteReadError(b"".join(chunks), req.unread)
+        chunks.append(chunk)
+        req.unread -= len(chunk)
+    req.body = b"".join(chunks)
+
+
+async def discard_unread_body(reader: asyncio.StreamReader, req: Request | None) -> None:
+    if req is None or not 0 < req.unread <= MAX_DISCARDED_BODY_BYTES:
+        return
+    try:
+        await read_within_timeout(reader.readexactly(req.unread))
+    except (HttpError, ConnectionError, asyncio.IncompleteReadError):
+        pass
 
 
 def _head(status: int, content_type: str, extra: dict[str, str] | None = None, length: int | None = None) -> bytes:
@@ -160,6 +192,7 @@ class WebApp:
     running: asyncio.Task | None = None
     pending: dict[str, asyncio.Future] = field(default_factory=dict)     # 等使用者按允許或拒絕的工具確認（tool_call_id）
     questions: dict[str, PendingQuestion] = field(default_factory=dict)   # 等使用者回答的 AskUser 問題（tool_call_id）
+    connections: int = 0
 
     def __post_init__(self) -> None:
         self.agent.scope.ask_user = self._ask_user   # 前景子 agent 在建立時複製它，問題也會送到這一頁
@@ -176,18 +209,29 @@ class WebApp:
     # ── 連線與防護 ────────────────────────────────────────────────
 
     async def _client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self.connections >= MAX_CONNECTIONS:
+            await self._try_send(writer, 503, {"error": "too many connections"})
+            writer.close()
+            return
+        self.connections += 1
+        req = None
         try:
-            req = await read_request(reader)
+            req = await read_head(reader)
             if req is not None:
                 self._guard(req)
-                await self._route(req, reader, writer)
+                handler = self._handler_for(req)
+                await read_body(reader, req)
+                await handler(req, reader, writer)
         except HttpError as e:
             await self._try_send(writer, e.status, {"error": e.message})
+            if e.status != 408:
+                await discard_unread_body(reader, req)
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
         except Exception as e:   # 不讓連線默默斷掉：瀏覽器至少看得到錯誤
             await self._try_send(writer, 500, {"error": f"{type(e).__name__}: {e}"})
         finally:
+            self.connections -= 1
             writer.close()
 
     @staticmethod
@@ -210,14 +254,14 @@ class WebApp:
         if not hmac.compare_digest(given.encode(), self.token.encode()):
             raise HttpError(403, "網址不對或已過期：請用 penna 啟動時顯示的網址（或桌面捷徑）重新開啟")
 
-    async def _route(self, req: Request, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    def _handler_for(self, req: Request) -> Callable[..., Awaitable[None]]:
         routes = {("GET", "/"): self._page, ("GET", "/files"): self._files, ("GET", "/download"): self._download,
                   ("POST", "/upload"): self._upload, ("POST", "/ask"): self._ask, ("POST", "/answer"): self._answer,
                   ("POST", "/stop"): self._stop}
         handler = routes.get((req.method, req.path))
         if handler is None:
             raise HttpError(404 if req.path not in {p for _, p in routes} else 405, f"no route {req.method} {req.path}")
-        await handler(req, reader, writer)
+        return handler
 
     # ── 檔案：使用者自己的動作，一樣受 deny 規則限制，並寫稽核紀錄 ──────────
 

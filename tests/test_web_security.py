@@ -351,3 +351,86 @@ async def test_the_end_of_one_ask_does_not_cancel_an_ask_that_started_just_befor
     await second[0]
     assert second_cancelled == []
     assert b'"text": "b"' in second_writer.sent()
+
+
+async def exchange(app: WebApp, head: str, body: bytes = b"", *, seconds: float = 3.0) -> bytes:
+    reader, writer = await asyncio.open_connection("127.0.0.1", app.port)
+    try:
+        writer.write(head.encode("latin-1") + b"\r\n\r\n" + body)
+        await writer.drain()
+        status_and_headers = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), seconds)
+        length = int(next(line.split(b":")[1] for line in status_and_headers.split(b"\r\n")
+                          if line.lower().startswith(b"content-length")))
+        return status_and_headers + await asyncio.wait_for(reader.readexactly(length), seconds)
+    finally:
+        writer.close()
+
+
+def head_lines(app: WebApp, request_line: str, *headers: str, token: str | None = None) -> str:
+    token = app.token if token is None else token
+    return "\r\n".join([request_line, f"Host: 127.0.0.1:{app.port}", f"X-Penna-Token: {token}", *headers])
+
+
+@pytest.mark.asyncio
+async def test_a_wrong_token_is_refused_without_waiting_for_the_body(running):
+    app, _client = await running()
+    head = head_lines(app, "POST /upload HTTP/1.1", "X-Filename: n.txt", "Content-Length: 1000000", token="wrong")
+    assert b" 403 " in await exchange(app, head)
+    assert not (app.workdir / "n.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_request_with_a_body_still_gets_its_answer(running):
+    app, _client = await running()
+    body = b"x" * 900_000
+    head = head_lines(app, "POST /upload HTTP/1.1", "X-Filename: n.txt", f"Content-Length: {len(body)}", token="wrong")
+    assert b" 403 " in await exchange(app, head, body)
+    assert not (app.workdir / "n.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_foreign_host_never_gets_its_body_read(running):
+    app, _client = await running()
+    head = "\r\n".join(["POST /upload HTTP/1.1", f"Host: evil.example:{app.port}", f"X-Penna-Token: {app.token}",
+                        "X-Filename: n.txt", "Content-Length: 1000000"])
+    assert b" 403 " in await exchange(app, head)
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_request_head_times_out(running, monkeypatch):
+    monkeypatch.setattr("penna.cli.web.READ_TIMEOUT_S", 0.2)
+    app, _client = await running()
+    reader, writer = await asyncio.open_connection("127.0.0.1", app.port)
+    writer.write(b"GET /files HTTP/1.1\r\nHost:")
+    await writer.drain()
+    assert b" 408 " in await asyncio.wait_for(reader.read(), 3)
+    writer.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_request_body_times_out_and_stores_nothing(running, monkeypatch):
+    monkeypatch.setattr("penna.cli.web.READ_TIMEOUT_S", 0.2)
+    app, _client = await running()
+    head = head_lines(app, "POST /upload HTTP/1.1", "X-Filename: n.txt", "Content-Length: 10")
+    assert b" 408 " in await exchange(app, head, b"abc")
+    assert not (app.workdir / "n.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_connections_beyond_the_limit_are_turned_away_until_others_close(running, monkeypatch):
+    monkeypatch.setattr("penna.cli.web.MAX_CONNECTIONS", 2)
+    app, _client = await running()
+    idle = [await asyncio.open_connection("127.0.0.1", app.port) for _ in range(2)]
+    await wait_until(lambda: app.connections == 2)
+    assert b" 503 " in await exchange(app, head_lines(app, "GET /files HTTP/1.1"))
+    for _reader, writer in idle:
+        writer.close()
+    await wait_until(lambda: app.connections == 0)
+    assert b" 200 " in await exchange(app, head_lines(app, "GET /files HTTP/1.1"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["//[", "http://[::1", "//[::1]x/"])
+async def test_a_malformed_request_target_is_a_400_not_a_server_error(running, target):
+    app, _client = await running()
+    assert b" 400 " in await exchange(app, head_lines(app, f"GET {target} HTTP/1.1"))
