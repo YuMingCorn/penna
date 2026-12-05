@@ -4,6 +4,9 @@ import pytest
 
 from penna.context.settings import managed_settings_path as REAL_MANAGED_SETTINGS_PATH
 
+# tests/fixtures/ 放的是資料與給別的程式跑的小專案（bench_repo 刻意帶一個失敗的測試）：不是這個專案的測試，不收集
+collect_ignore = ["fixtures"]
+
 
 @pytest.fixture(autouse=True)
 def _no_machine_managed_settings(tmp_path_factory, monkeypatch):
