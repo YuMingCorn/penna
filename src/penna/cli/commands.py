@@ -127,7 +127,6 @@ class Cmd:
     args: str
     desc: str
     group: str = "general"
-    handler: Callable[[App, str], Any] | None = None
     aliases: tuple[str, ...] = ()
     interactive_empty: bool = False
 
@@ -148,7 +147,7 @@ def command(
 ):
     """單一事實來源的斜線指令註冊器：同步填入 COMMANDS、ALIASES 與 HANDLERS。"""
     def _wrap(fn: Callable[[App, str], Any]):
-        COMMANDS.append(Cmd(name, args, desc, group, handler=fn, aliases=aliases, interactive_empty=interactive_empty))
+        COMMANDS.append(Cmd(name, args, desc, group, aliases=aliases, interactive_empty=interactive_empty))
         HANDLERS[name] = fn
         for alias in aliases:
             ALIASES[alias] = name
@@ -194,16 +193,6 @@ def cmd_help(app: App, args: str) -> Result:
 @command("/exit", "", "離開（也可按 Ctrl-D）", "general", aliases=("/quit", "/q"))
 def cmd_exit(app: App, args: str) -> Result:
     return Result(exit=True)
-
-
-def help_text() -> str:
-    """純文字版（測試用，也給 /help 之外的場合）。"""
-    lines = [HELP_TITLE]
-    for c in COMMANDS:
-        lines.append(f"{c.name} {c.args}".strip() + "  " + c.desc)
-    lines.append(SKILL_NOTE)
-    lines.append(CTRL_NOTE)
-    return "\n".join(lines)
 
 
 @command("/usage", "", "token 用量與上下文使用率（開啟 Settings 頁的 Usage 分頁）", "info",

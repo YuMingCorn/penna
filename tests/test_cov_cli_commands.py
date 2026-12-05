@@ -22,7 +22,7 @@ from rich.console import Console
 
 from penna.runtime import events as ev
 from penna.cli.app import amain, build, ensure_workspace_trust, parse_args, run_once
-from penna.cli.commands import App, Result, dispatch, help_text
+from penna.cli.commands import App, Result, dispatch
 from penna.context.config import Config
 from penna.context.project import ProjectContext
 from penna.cli.input_layer import FALLBACK_NOTICE, Choice, InputRouter, _match_choice
@@ -137,7 +137,6 @@ async def test_help_prints_every_command_and_aliases_exit(tmp_path):
     o = out(app)
     for name in ("/plan", "/model", "/settings", "/mcp", "/trust", "/rewind", "/diff"):
         assert name in o
-    assert "/settings" in help_text()
     for alias in ("/exit", "/quit", "/q", "/EXIT"):
         assert (await dispatch(alias, app)).exit is True
 
@@ -669,7 +668,9 @@ async def test_thinking_command_is_gone(tmp_path):
     app = make_app(tmp_path)
     res = await dispatch("/thinking", app)
     assert not res.exit and "未知指令" in app.console.file.getvalue()
-    assert "/thinking" not in help_text()
+    reset_out(app)
+    await dispatch("/help", app)
+    assert "/thinking" not in out(app)
 
 
 @pytest.mark.asyncio

@@ -21,13 +21,13 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from penna.cli import banner
-from penna.cli.commands import dispatch, help_text
+from penna.cli.commands import dispatch
 from penna.cli.render import card_text
 from penna.cli.screen import FullScreen
 from penna.cli.theme import current_theme, list_themes, set_theme
 from penna.cli.tui_state import ToolCard
 
-from .test_cov_cli_commands import make_app, out
+from .test_cov_cli_commands import make_app, out, reset_out
 
 HEX = re.compile(r"^#[0-9a-f]{6}$")
 
@@ -86,7 +86,9 @@ async def test_the_theme_command_lists_the_themes_and_marks_the_current_one(tmp_
     assert not res.error
     assert f"目前主題：{current_theme().name}" in text
     assert all(th.name in text for th in list_themes())
-    assert "/theme" in help_text()
+    reset_out(app)
+    await dispatch("/help", app)
+    assert "/theme" in out(app)
 
 
 @pytest.mark.asyncio
