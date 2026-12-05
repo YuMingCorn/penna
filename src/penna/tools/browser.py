@@ -80,11 +80,15 @@ class BrowserBackend(Protocol):
 
 
 async def _close_quietly(*closers: Callable[[], Awaitable[None]]) -> None:
-    for close in closers:
-        try:
-            await close()
-        except Exception as exc:
-            warnings.warn(f"瀏覽器收尾時出錯，已略過：{exc!r}", RuntimeWarning, stacklevel=2)
+    if not closers:
+        return
+    first, *rest = closers
+    try:
+        await first()
+    except Exception as exc:
+        warnings.warn(f"瀏覽器收尾時出錯，已略過：{exc!r}", RuntimeWarning, stacklevel=2)
+    finally:
+        await _close_quietly(*rest)
 
 
 class PlaywrightBackend:

@@ -139,7 +139,8 @@ async def test_closing_stops_the_driver_even_when_the_browser_is_already_dead(wo
     world.fail_close = True
     backend = PlaywrightBackend()
     await backend.navigate("https://example.test/")
-    await backend.close()
+    with pytest.warns(RuntimeWarning, match="browser already dead"):
+        await backend.close()
     assert world.leaked()[0] == []
     assert backend.url == ""
     await backend.close()

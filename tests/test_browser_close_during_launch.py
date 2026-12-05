@@ -103,3 +103,25 @@ async def test_a_failing_browser_close_is_reported_and_playwright_still_stops(mo
     with pytest.warns(RuntimeWarning, match="browser already gone"):
         await backend.close()
     assert launcher.stopped == ["playwright"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_close_while_the_browser_stops_still_stops_playwright(monkeypatch):
+    launcher = _GatedLauncher()
+    launcher.release.set()
+    launcher.install(monkeypatch)
+    backend = PlaywrightBackend()
+    await backend.navigate("https://example.com")
+    browser_closing = asyncio.Event()
+
+    async def hanging_close() -> None:
+        browser_closing.set()
+        await asyncio.sleep(60)
+
+    backend._browser.close = hanging_close
+    closing = asyncio.create_task(backend.close())
+    await asyncio.wait_for(browser_closing.wait(), 5)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert launcher.stopped == ["playwright"]
