@@ -17,6 +17,8 @@ from .shell import LINGER_SECONDS, ProcessTree, collect, current_shell, decode, 
 
 # 背景工作收尾時，等輸出讀取工作結束的上限；到了就取消，shutdown 才能在 1 秒內返回
 SHUTDOWN_WAIT_SECONDS = 0.4
+FINISHED_JOBS_KEPT = 32
+JOB_OUTPUT_LIMIT = 1_000_000
 
 
 @dataclass
@@ -28,9 +30,20 @@ class Job:
     tree: ProcessTree
     output: str = ""
     read_pos: int = 0
+    unseen_dropped: int = 0
     done: bool = False
+    notify: bool = True
     task: asyncio.Task | None = None
     wal: Callable[..., None] | None = None   # 對話存檔的 log：寫背景工作的開始與結束紀錄
+
+    def append_output(self, text: str) -> None:
+        self.output += text
+        if len(self.output) <= 2 * JOB_OUTPUT_LIMIT:
+            return
+        cut = len(self.output) - JOB_OUTPUT_LIMIT
+        self.unseen_dropped += max(0, cut - self.read_pos)
+        self.output = self.output[cut:]
+        self.read_pos = max(0, self.read_pos - cut)
 
 
 @dataclass
@@ -73,9 +86,13 @@ class JobManager:
         finally:
             self._starting -= 1
         job = Job(id=f"bg_{next(self._ids)}", command=command, agent=agent, proc=proc, tree=tree, wal=wal)
-        if wal is not None:
-            wal("bg_task_started", task_id=job.id, task_kind="bash", name=command[:200])
-        job.task = asyncio.create_task(self._pump(job))
+        try:
+            if wal is not None:
+                wal("bg_task_started", task_id=job.id, task_kind="bash", name=command[:200])
+            job.task = asyncio.create_task(self._pump(job))
+        except BaseException:
+            tree.kill()
+            raise
         self.jobs[job.id] = job
         return job
 
@@ -83,16 +100,22 @@ class JobManager:
         """結束 agent 派出、還在跑的背景工作（整棵行程樹），回傳它們的 id。"""
         ids = [j.id for j in self.jobs.values() if j.agent == agent and not j.done]
         for job_id in ids:
+            self.jobs[job_id].notify = False
             self.jobs[job_id].tree.kill()
         return ids
+
+    def _evict_finished(self) -> None:
+        finished = [job_id for job_id, job in self.jobs.items() if job.done]
+        for job_id in finished[:-FINISHED_JOBS_KEPT]:
+            del self.jobs[job_id]
 
     async def _pump(self, job: Job) -> None:
         assert job.proc.stdout
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         try:
             while chunk := await job.proc.stdout.read(4096):
-                job.output += dec.decode(chunk)
-            job.output += dec.decode(b"", final=True)
+                job.append_output(dec.decode(chunk))
+            job.append_output(dec.decode(b"", final=True))
             await job.proc.wait()
         finally:
             job.tree.kill()   # 輸出已關閉：結束還在跑的後代，並釋放 Windows 的 job
@@ -100,8 +123,10 @@ class JobManager:
                 code = job.proc.returncode
                 job.wal("bg_task_finished", task_id=job.id, state="killed" if code is None else f"exited {code}")
         job.done = True
-        self.notices.append(JobNotice(job.id, job.command, job.proc.returncode, job.agent,
-                                      job.output[-2000:]))
+        if job.notify:
+            self.notices.append(JobNotice(job.id, job.command, job.proc.returncode, job.agent,
+                                          job.output[-2000:]))
+        self._evict_finished()
 
     def drain(self, agent: str) -> list[JobNotice]:
         mine = [n for n in self.notices if n.agent == agent]
@@ -114,8 +139,12 @@ class JobManager:
             return f"Error: no background job {job_id}"
         new = job.output[job.read_pos:]
         job.read_pos = len(job.output)
+        dropped, job.unseen_dropped = job.unseen_dropped, 0
         status = f"exited with code {job.proc.returncode}" if job.done else "running"
-        return f"[{job_id} {status}]\n{new.strip() or '(no new output)'}"   # 過長時由執行器保留頭尾
+        body = new.strip() or "(no new output)"
+        if dropped:
+            body = f"[{dropped} characters of earlier output were dropped]\n{body}"
+        return f"[{job_id} {status}]\n{body}"   # 過長時由執行器保留頭尾
 
     def kill(self, job_id: str) -> str:
         job = self.jobs.get(job_id)
