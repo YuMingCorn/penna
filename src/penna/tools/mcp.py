@@ -103,9 +103,9 @@ class _MCPBaseClient:
 class MCPClient(_MCPBaseClient):
     def __init__(self, name: str, command: str, args: tuple[str, ...] | list[str] = (),
                  env: dict[str, str] | None = None, timeout: float = 30.0,
-                 cwd: str | Path | None = None, close_grace: float = 5.0, child_env: ChildEnv | None = None):
+                 cwd: str | Path | None = None, exit_grace_s: float = 5.0, child_env: ChildEnv | None = None):
         super().__init__(name, timeout=timeout)
-        self.close_grace = close_grace
+        self.exit_grace_s = exit_grace_s
         self.command = command
         self.args = list(args)
         self.env = env
@@ -175,7 +175,7 @@ class MCPClient(_MCPBaseClient):
         if proc.stdin is not None and not proc.stdin.is_closing():
             proc.stdin.close()
         try:
-            await _wait_exit(proc, self.close_grace)
+            await _wait_exit(proc, self.exit_grace_s)
         finally:
             tree.kill()
         try:
@@ -196,6 +196,9 @@ def _result_to_output(result: dict) -> ToolOutput:
     return ToolOutput("\n".join(parts), is_error=bool(result.get("isError")))
 
 
+_SERVER_ERROR_MARGIN_S = 10
+
+
 async def mcp_tools_from_client(client: _MCPBaseClient) -> list[Tool]:
     out = []
     for spec in await client.list_tools():
@@ -214,7 +217,7 @@ async def mcp_tools_from_client(client: _MCPBaseClient) -> list[Tool]:
             description=spec.get("description") or f"MCP tool {tool_name} from {client.name}",
             parameters=spec.get("inputSchema") or {"type": "object", "properties": {}},
             run=run, kind="other", read_only=read_only, defer=True,
-            timeout_s=min(MAX_TOOL_TIMEOUT, client.timeout + 10)))
+            timeout_s=min(MAX_TOOL_TIMEOUT, client.timeout + _SERVER_ERROR_MARGIN_S)))
     return out
 
 

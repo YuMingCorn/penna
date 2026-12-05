@@ -6,9 +6,9 @@ import re
 from typing import Any
 
 KNOWN_TYPES = frozenset({"string", "integer", "number", "boolean", "array", "object", "null"})
-OPAQUE_KEYS = ("$ref", "anyOf", "oneOf", "allOf", "not", "if", "then", "else", "const")
-SHOWN_CHARS = 60
-SHOWN_ENUM = 8
+PASSTHROUGH_KEYS = ("$ref", "anyOf", "oneOf", "allOf", "not", "if", "then", "else", "const")
+ERROR_VALUE_MAX_CHARS = 60
+ERROR_ENUM_MAX_CHOICES = 8
 _INT_RX = re.compile(r"[+-]?[0-9]+")
 _NUM_RX = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
@@ -18,7 +18,7 @@ def _show(value: Any) -> str:
         text = json.dumps(value, ensure_ascii=False, default=str)
     except (ValueError, RecursionError):
         return f"<{type(value).__name__}>"
-    return text if len(text) <= SHOWN_CHARS else text[:SHOWN_CHARS - 1] + "…"
+    return text if len(text) <= ERROR_VALUE_MAX_CHARS else text[:ERROR_VALUE_MAX_CHARS - 1] + "…"
 
 
 def _is_number(value: Any) -> bool:
@@ -35,7 +35,7 @@ def _parsed(text: str, opener: str) -> Any:
         return None
 
 
-def _fit(kind: str, value: Any) -> tuple[bool, Any]:
+def _coerce_lossless(kind: str, value: Any) -> tuple[bool, Any]:
     if kind == "string":
         if isinstance(value, str):
             return True, value
@@ -82,23 +82,23 @@ def _fit(kind: str, value: Any) -> tuple[bool, Any]:
     return False, value
 
 
-def _same(a: Any, b: Any) -> bool:
+def _enum_equal(a: Any, b: Any) -> bool:
     return isinstance(a, bool) == isinstance(b, bool) and a == b
 
 
-def _understood(schema: Any) -> bool:
-    return isinstance(schema, dict) and not any(k in schema for k in OPAQUE_KEYS)
+def _is_checkable_schema(schema: Any) -> bool:
+    return isinstance(schema, dict) and not any(k in schema for k in PASSTHROUGH_KEYS)
 
 
-def _check(schema: Any, value: Any, path: str, items_too: bool) -> tuple[Any, list[str]]:
-    if value is None or not _understood(schema):
+def _check(schema: Any, value: Any, path: str, check_items: bool) -> tuple[Any, list[str]]:
+    if value is None or not _is_checkable_schema(schema):
         return value, []
     kind = schema.get("type")
     if kind is not None and not (isinstance(kind, str) and kind in KNOWN_TYPES):
         return value, []
     if kind is not None:
         try:
-            ok, fitted = _fit(kind, value)
+            ok, fitted = _coerce_lossless(kind, value)
         except (ValueError, OverflowError, RecursionError):
             ok, fitted = False, value
         if not ok:
@@ -106,7 +106,7 @@ def _check(schema: Any, value: Any, path: str, items_too: bool) -> tuple[Any, li
         value = fitted
     errors: list[str] = []
     items = schema.get("items")
-    if kind == "array" and items_too and _understood(items):
+    if kind == "array" and check_items and _is_checkable_schema(items):
         fitted = []
         for i, element in enumerate(value):
             element, problems = _check(items, element, f"{path}[{i}]", False)
@@ -114,8 +114,8 @@ def _check(schema: Any, value: Any, path: str, items_too: bool) -> tuple[Any, li
             errors += problems
         value = fitted
     enum = schema.get("enum")
-    if isinstance(enum, list) and not any(_same(value, e) for e in enum):
-        shown = ", ".join(_show(e) for e in enum[:SHOWN_ENUM]) + (", …" if len(enum) > SHOWN_ENUM else "")
+    if isinstance(enum, list) and not any(_enum_equal(value, e) for e in enum):
+        shown = ", ".join(_show(e) for e in enum[:ERROR_ENUM_MAX_CHOICES]) + (", …" if len(enum) > ERROR_ENUM_MAX_CHOICES else "")
         errors.append(f"{path}: expected one of {shown}, received {_show(value)}")
     return value, errors
 

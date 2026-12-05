@@ -1,21 +1,21 @@
-"""Pins two branches that no other test reaches (prune-l2 B7): schema._fit with a "null" type, and
+"""Pins two branches that no other test reaches (prune-l2 B7): schema._coerce_lossless with a "null" type, and
 AggregateCells taking a single `range` argument when `ranges` is missing."""
 from __future__ import annotations
 
 from penna.tools import ToolContext
 from penna.tools.bash import JobManager
-from penna.tools.schema import _fit, validate_args
+from penna.tools.schema import _coerce_lossless, validate_args
 from penna.tools.spreadsheet_calc import _aggregate_cells
 
 
 def test_fit_null_accepts_only_none():
-    assert _fit("null", 0) == (False, 0)
-    assert _fit("null", "") == (False, "")
-    assert _fit("null", "null") == (False, "null")
+    assert _coerce_lossless("null", 0) == (False, 0)
+    assert _coerce_lossless("null", "") == (False, "")
+    assert _coerce_lossless("null", "null") == (False, "null")
 
 
 def test_fit_unknown_kind_is_a_miss():
-    assert _fit("nonsense", 5) == (False, 5)
+    assert _coerce_lossless("nonsense", 5) == (False, 5)
 
 
 def test_a_null_typed_property_rejects_a_value_through_validate_args():

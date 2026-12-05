@@ -22,7 +22,7 @@ from penna.tools.ask_user import answers_from_payload, final_answers, parse_ques
 from penna.tools.base import Tool, ToolContext, ToolRegistry, expand_home, is_secret_env_name, obj, resolve_path
 from penna.tools.bash import JobManager
 from penna.tools.mcp import MCPError, MCPHttpClient
-from penna.tools.schema import OPAQUE_KEYS, SHOWN_CHARS, validate_args
+from penna.tools.schema import ERROR_VALUE_MAX_CHARS, PASSTHROUGH_KEYS, validate_args
 
 PROP = settings(max_examples=50, deadline=None, derandomize=True, database=None,
                 suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])
@@ -91,7 +91,7 @@ def field_schemas():
     enums = st.lists(json_scalars().filter(lambda v: v == v), max_size=10).map(lambda e: {"enum": e})
     typed_enums = st.tuples(st.sampled_from(KINDS), st.lists(st.integers(), max_size=3)).map(
         lambda t: {"type": t[0], "enum": t[1]})
-    opaque = st.tuples(st.sampled_from(OPAQUE_KEYS), st.sampled_from(KINDS + (None,))).map(
+    opaque = st.tuples(st.sampled_from(PASSTHROUGH_KEYS), st.sampled_from(KINDS + (None,))).map(
         lambda t: {t[0]: [], **({"type": t[1]} if t[1] else {})})
     odd = st.sampled_from([{"type": ["string", "null"]}, {"type": "mystery"}, {}, {"type": 5}, "text", None, 5, []])
     return st.one_of(typed, arrays, enums, typed_enums, opaque, odd)
@@ -177,7 +177,7 @@ def test_a_value_of_the_wrong_type_is_reported_with_field_type_and_shortened_val
     fixed, errors = validate_args(obj({"field": {"type": kind}}), {"field": value})
     head = f"field: expected {kind}, received "
     assert len(errors) == 1 and errors[0].startswith(head)
-    assert len(errors[0]) <= len(head) + SHOWN_CHARS
+    assert len(errors[0]) <= len(head) + ERROR_VALUE_MAX_CHARS
     assert fixed["field"] is value
 
 
@@ -192,7 +192,7 @@ def test_enum_accepts_members_and_never_counts_a_boolean_as_an_integer_member(me
 
 @PROP
 @given(st.one_of(
-    st.sampled_from(OPAQUE_KEYS).flatmap(lambda key: st.sampled_from(KINDS + (None,)).map(
+    st.sampled_from(PASSTHROUGH_KEYS).flatmap(lambda key: st.sampled_from(KINDS + (None,)).map(
         lambda kind: {key: [], "enum": ["never"], **({"type": kind} if kind else {})})),
     st.sampled_from([{"type": ["string", "null"]}, {"type": "mystery"}, {}, {"type": 5}, {"type": ["integer"], "enum": [1]},
                      {"type": "array", "items": {"anyOf": []}}, {"type": "array", "items": {"$ref": "#/x"}}])),
@@ -511,7 +511,7 @@ text_lines = st.one_of(st.text(alphabet=plain_chars, max_size=40), st.text(alpha
 @PROP_FS
 @given(st.lists(text_lines, max_size=30), st.integers(1, 40), st.one_of(st.none(), st.integers(1, 12)))
 def test_read_pages_reproduce_the_file_in_whole_lines_within_the_output_limit(lines, start, limit):
-    budget = READ_LIMIT - files.READ_RESERVE
+    budget = READ_LIMIT - files.READ_FOOTER_RESERVE
     with workspace() as (root, ctx), mock.patch.object(files, "READ_MAX_OUTPUT", READ_LIMIT):
         put_bytes(root / "f.txt", ("\n".join(lines) + "\n").encode("utf-8") if lines else b"")
         consumed, offset = [], start

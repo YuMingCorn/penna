@@ -5,7 +5,7 @@ import re
 import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable, Iterator, NamedTuple
 from xml.etree import ElementTree as ET
 
 MAX_XML_BYTES = 32 * 1024 * 1024
@@ -169,7 +169,14 @@ def _date_styles(zf: zipfile.ZipFile, part: str | None) -> set[int]:
     return dates
 
 
-def _cell_parts(c: ET.Element) -> tuple[str, str | None, str | None, str]:
+class CellParts(NamedTuple):
+    t_attribute: str
+    v_text: str | None
+    f_text: str | None
+    inline_string: str
+
+
+def _cell_parts(c: ET.Element) -> CellParts:
     v = f = None
     inline = ""
     for child in c:
@@ -180,7 +187,7 @@ def _cell_parts(c: ET.Element) -> tuple[str, str | None, str | None, str]:
             f = child.text or ""
         elif name == "is":
             inline = _text_of(child, frozenset({"rPh"}))
-    return c.get("t", "n"), v, f, inline
+    return CellParts(c.get("t", "n"), v, f, inline)
 
 
 def _shared_text(strings: list[str], index: str) -> str:

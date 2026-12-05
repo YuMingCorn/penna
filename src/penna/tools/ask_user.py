@@ -26,6 +26,12 @@ def _text(value) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def _lenient_bool(value):
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    return value
+
+
 def _parse_options(item: dict, where: str) -> list[ev.QuestionOption] | str:
     raw = item.get("options")
     if raw is None:
@@ -81,9 +87,7 @@ def parse_questions(args) -> list[ev.Question] | str:
         options = _parse_options(item, where)
         if isinstance(options, str):
             return options
-        multi = item.get("multi_select", False)
-        if isinstance(multi, str) and multi.strip().lower() in ("true", "false"):
-            multi = multi.strip().lower() == "true"
+        multi = _lenient_bool(item.get("multi_select", False))
         if multi is None:
             multi = False
         if not isinstance(multi, bool):

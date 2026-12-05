@@ -6,6 +6,7 @@ import unicodedata
 import zipfile
 from datetime import datetime
 from pathlib import Path
+from typing import Literal, NamedTuple
 from xml.sax.saxutils import escape
 
 from ..utils.temp_files import sibling_temp
@@ -22,8 +23,8 @@ _XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
 _EPOCH = datetime(1899, 12, 30)
 _EPOCH_BEFORE_MARCH_1900 = datetime(1899, 12, 31)   # Excel 把 1900 當閏年：3/1 之前的序號少 1
 _MAX_ROWS, _MAX_COLS = 1_048_576, 16_384
-_EXACT_DIGITS = 15
-_BLOCKED_FUNCTIONS = re.compile(r"\b(WEBSERVICE|FILTERXML|CALL|REGISTER(?:\.ID)?|EXEC)\s*\(", re.I)
+_EXCEL_SIGNIFICANT_DIGITS = 15
+_COMMAND_OR_NETWORK_FUNCTIONS = re.compile(r"\b(WEBSERVICE|FILTERXML|CALL|REGISTER(?:\.ID)?|EXEC)\s*\(", re.I)
 
 STYLE_BOLD, STYLE_DATE, STYLE_DATETIME = 1, 2, 3
 _STYLES = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -49,7 +50,7 @@ def _width(text: str) -> int:
     return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
 
 
-def _check_formula(ref: str, body: str) -> None:
+def _reject_unopenable_formula(ref: str, body: str) -> None:
     depth = braces = brackets = 0
     quote = ""
     code = []
@@ -80,7 +81,7 @@ def _check_formula(ref: str, body: str) -> None:
     # 外部活頁簿的參照是 [1]工作表!A1 或 '[1]工作表 1'!A1；Sales[2024] 這種以年份命名的表格欄位不算
     if re.search(r"(?<![\w\]])\[\d+\][\w.]*!", code_text) or re.search(r"'\[\d+\](?:[^']|'')*'!", body):
         raise SpreadsheetError(f"{ref}: ={body} links to another workbook; write the value instead")
-    if "|" in code_text or _BLOCKED_FUNCTIONS.search(code_text):
+    if "|" in code_text or _COMMAND_OR_NETWORK_FUNCTIONS.search(code_text):
         raise SpreadsheetError(f"{ref}: ={body} would run a command or fetch web data when opened. If it is "
                                "text copied from a file, e-mail or web page, start it with ' to keep it as text")
 
@@ -92,16 +93,24 @@ def _date_serial(ref: str, text: str, when: datetime) -> float:
     return (when - epoch).total_seconds() / 86400
 
 
-def _text_cell(ref: str, text: str, style: str) -> tuple[str, str]:
-    return f'<c r="{ref}" t="inlineStr"{style}><is><t xml:space="preserve">{escape(text)}</t></is></c>', text
+class CellXml(NamedTuple):
+    xml: str
+    shown: str
 
 
-def _classify(ref: str, value, noun: str) -> tuple[str, object]:
+def _text_cell(ref: str, text: str, style: str) -> CellXml:
+    return CellXml(f'<c r="{ref}" t="inlineStr"{style}><is><t xml:space="preserve">{escape(text)}</t></is></c>', text)
+
+
+CellKind = Literal["blank", "bool", "long", "number", "text", "formula", "date"]
+
+
+def _classify(ref: str, value, noun: str) -> tuple[CellKind, object]:
     if value is None or value == "":
         return "blank", None
     if isinstance(value, bool):
         return "bool", value
-    if isinstance(value, int) and abs(value) >= 10 ** _EXACT_DIGITS:
+    if isinstance(value, int) and abs(value) >= 10 ** _EXCEL_SIGNIFICANT_DIGITS:
         try:   # 帳號、身分證號這類長整數：Excel 會把第 16 位以後變成 0，所以存成文字
             return "long", str(value)
         except ValueError as e:
@@ -116,7 +125,7 @@ def _classify(ref: str, value, noun: str) -> tuple[str, object]:
     if text.startswith("'"):
         return "text", text[1:]
     if text.startswith("=") and len(text) > 1:
-        _check_formula(ref, text[1:])
+        _reject_unopenable_formula(ref, text[1:])
         return "formula", text[1:]
     if m := _DATE.match(text):
         y, mo, d, hh, mm, ss = m.groups()
@@ -128,21 +137,21 @@ def _classify(ref: str, value, noun: str) -> tuple[str, object]:
     return "text", text
 
 
-def _cell(ref: str, value, bold: bool) -> tuple[str, str]:
+def _cell(ref: str, value, bold: bool) -> CellXml:
     style = f' s="{STYLE_BOLD}"' if bold else ""
     kind, x = _classify(ref, value, "cells")
     if kind == "blank":
-        return "", ""
+        return CellXml("", "")
     if kind == "bool":
-        return f'<c r="{ref}" t="b"{style}><v>{int(x)}</v></c>', "FALSE"
+        return CellXml(f'<c r="{ref}" t="b"{style}><v>{int(x)}</v></c>', "FALSE")
     if kind == "number":
         shown = repr(x) if isinstance(x, float) else str(x)
-        return f'<c r="{ref}"{style}><v>{shown}</v></c>', shown
+        return CellXml(f'<c r="{ref}"{style}><v>{shown}</v></c>', shown)
     if kind == "formula":
-        return f'<c r="{ref}"{style}><f>{escape(x)}</f></c>', "0000000000"
+        return CellXml(f'<c r="{ref}"{style}><f>{escape(x)}</f></c>', "0000000000")
     if kind == "date":
         text, date_only, serial = x
-        return f'<c r="{ref}" s="{STYLE_DATE if date_only else STYLE_DATETIME}"><v>{serial:.15g}</v></c>', text
+        return CellXml(f'<c r="{ref}" s="{STYLE_DATE if date_only else STYLE_DATETIME}"><v>{serial:.15g}</v></c>', text)
     return _text_cell(ref, x, style)
 
 
@@ -241,7 +250,7 @@ def build_xlsx(path: Path, sheets: list, header: bool = True) -> None:
                   for i in range(1, n + 1))
         + "</Types>")
     content_types = parts.pop("[Content_Types].xml")
-    write_zip(path, [("[Content_Types].xml", content_types), *parts.items()])
+    write_zip_atomic(path, [("[Content_Types].xml", content_types), *parts.items()])
 
 
 def app_xml(application: str) -> str:
@@ -250,7 +259,7 @@ def app_xml(application: str) -> str:
             f"<Application>{application}</Application></Properties>")
 
 
-def write_zip(path: Path, entries: list[tuple[str | zipfile.ZipInfo, str | bytes]]) -> None:
+def write_zip_atomic(path: Path, entries: list[tuple[str | zipfile.ZipInfo, str | bytes]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o666 & ~_umask()
     if path.is_dir():

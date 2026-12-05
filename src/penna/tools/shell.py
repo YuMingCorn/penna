@@ -40,9 +40,12 @@ class Shell:
         if self.kind in ("sh", "bash"):
             return [self.exe, "-c", command]
         if self.kind == "powershell":
-            prefix = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; "
-            return [self.exe, "-NoProfile", "-NonInteractive", "-Command", prefix + command]
+            return [self.exe, "-NoProfile", "-NonInteractive", "-Command", _PWSH_FORCE_UTF8_OUTPUT + command]
         return [self.exe, "/d", "/s", "/c", command]
+
+
+_PWSH_FORCE_UTF8_OUTPUT = (
+    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; ")
 
 
 def _classify(exe: str) -> Shell:
@@ -101,7 +104,7 @@ async def spawn(command: str, cwd, *, env: dict[str, str], stdin_pipe: bool = Fa
     return await spawn_tree(*shell.argv(command), **common)
 
 
-LINGER_SECONDS = 1.0
+PIPE_CLOSE_GRACE_S = 1.0
 
 
 CAPTURE_LIMIT = 1_000_000
@@ -159,7 +162,7 @@ class Collected:
     stderr: bytes
     returncode: int | None
     timed_out: bool = False
-    lingered: bool = False
+    killed_background_descendants: bool = False
 
 
 async def _exited(proc: asyncio.subprocess.Process, interval: float = 0.05) -> None:
@@ -191,7 +194,7 @@ async def collect(proc: asyncio.subprocess.Process, tree: "ProcessTree", timeout
             proc.stdin.close()
 
     io = asyncio.ensure_future(asyncio.gather(read(proc.stdout, out), read(proc.stderr, err), feed()))
-    timed_out = lingered = False
+    timed_out = killed_background_descendants = False
     try:
         try:
             await asyncio.wait_for(_exited(proc), timeout)
@@ -199,19 +202,19 @@ async def collect(proc: asyncio.subprocess.Process, tree: "ProcessTree", timeout
             timed_out = True
         else:
             try:
-                await asyncio.wait_for(asyncio.shield(io), LINGER_SECONDS)
+                await asyncio.wait_for(asyncio.shield(io), PIPE_CLOSE_GRACE_S)
             except asyncio.TimeoutError:
-                lingered = True
+                killed_background_descendants = True
     finally:
         tree.kill()
         # 樹結束後管線就會關閉；逃出行程群組的後代（setsid）可能還握著，所以等待有上限，到了就放棄讀取
         for waiting in (lambda: io, proc.wait):
             try:
-                async with asyncio.timeout(LINGER_SECONDS):
+                async with asyncio.timeout(PIPE_CLOSE_GRACE_S):
                     await waiting()
             except (TimeoutError, OSError, ValueError):
                 pass
-    return Collected(out.value(), err.value(), proc.returncode, timed_out, lingered)
+    return Collected(out.value(), err.value(), proc.returncode, timed_out, killed_background_descendants)
 
 
 def kill_tree(proc: asyncio.subprocess.Process) -> None:
@@ -252,6 +255,7 @@ if sys.platform == "win32":
     _ntdll = ctypes.WinDLL("ntdll")
     _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
     _ntdll.NtResumeProcess.restype = ctypes.c_long
+    _NTSTATUS_SUCCESS = 0
     _CREATE_SUSPENDED = 0x00000004
     _PROCESS_TERMINATE = 0x0001
     _PROCESS_SET_QUOTA = 0x0100
@@ -299,7 +303,7 @@ if sys.platform == "win32":
             raise OSError(f"cannot open process {pid} (error {ctypes.get_last_error()})")
         try:
             job = _new_job(process)
-            if _ntdll.NtResumeProcess(process) != 0:
+            if _ntdll.NtResumeProcess(process) != _NTSTATUS_SUCCESS:
                 if job is not None:
                     _end_job(job)
                 raise OSError(f"cannot resume process {pid}")

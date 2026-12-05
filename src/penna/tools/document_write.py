@@ -4,10 +4,11 @@ import math
 import re
 from decimal import Decimal
 from pathlib import Path
+from typing import NamedTuple
 from xml.sax.saxutils import escape
 
 from .base import Tool, ToolContext, _async, obj, resolve_path
-from .spreadsheet import _XML_ILLEGAL, APP_OVERRIDE, app_xml, made_by_penna, write_zip
+from .spreadsheet import _XML_ILLEGAL, APP_OVERRIDE, app_xml, made_by_penna, write_zip_atomic
 
 DOC_APPLICATION = "penna WriteDocument"
 MAX_BLOCKS = 5000
@@ -17,9 +18,13 @@ MAX_INTEGER_BITS = 14_000
 _W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _BOLD = re.compile(r"\*\*(.+?)\*\*", re.S)
-_PAGE = '<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" ' \
-        'w:header="851" w:footer="992" w:gutter="0"/>'
-_TEXT_WIDTH = 11906 - 2 * 1440
+A4_WIDTH_TWIPS = 11906
+A4_HEIGHT_TWIPS = 16838
+MARGIN_TWIPS = 1440
+_PAGE = (f'<w:pgSz w:w="{A4_WIDTH_TWIPS}" w:h="{A4_HEIGHT_TWIPS}"/>'
+         f'<w:pgMar w:top="{MARGIN_TWIPS}" w:right="{MARGIN_TWIPS}" w:bottom="{MARGIN_TWIPS}" '
+         f'w:left="{MARGIN_TWIPS}" w:header="851" w:footer="992" w:gutter="0"/>')
+_TEXT_WIDTH = A4_WIDTH_TWIPS - 2 * MARGIN_TWIPS
 
 
 class DocumentWriteError(ValueError):
@@ -63,22 +68,27 @@ def _decimals(value) -> int:
     return len(f"{Decimal(repr(value)):f}".partition(".")[2])
 
 
-def _cell_text(value, decimals: int = 0) -> tuple[str, bool]:
+class CellText(NamedTuple):
+    text: str
+    right_aligned: bool
+
+
+def _cell_text(value, pad_to_decimals: int = 0) -> CellText:
     if value is None:
-        return "", False
+        return CellText("", False)
     if isinstance(value, bool):
-        return ("是" if value else "否"), False
+        return CellText("是" if value else "否", False)
     if isinstance(value, float) and not math.isfinite(value):
         raise DocumentWriteError(f"a table cell holds {value!r}; give a number or text")
     if isinstance(value, float) and not _plain(value):
-        return f"{Decimal(repr(value)).normalize():e}", True
+        return CellText(f"{Decimal(repr(value)).normalize():e}", True)
     if isinstance(value, (int, float)):
         text = f"{value:,}" if isinstance(value, int) else ("0" if value == 0 else f"{Decimal(repr(value)):,f}")
         shown = len(text.partition(".")[2])
-        if shown < decimals:
-            text = (text if "." in text else text + ".") + "0" * (decimals - shown)
-        return text, True
-    return str(value), False
+        if shown < pad_to_decimals:
+            text = (text if "." in text else text + ".") + "0" * (pad_to_decimals - shown)
+        return CellText(text, True)
+    return CellText(str(value), False)
 
 
 def _table(rows: list, header: bool, where: str) -> str:
@@ -95,13 +105,13 @@ def _table(rows: list, header: bool, where: str) -> str:
            f'<w:tblLook w:val="04A0" w:firstRow="1" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" '
            f'w:noHBand="0" w:noVBand="1"/></w:tblPr><w:tblGrid>{grid}</w:tblGrid>']
     body = rows[1:] if header else rows
-    places = [max((d for r in body if c < len(r) and (d := _decimals(r[c])) <= MAX_PAD_DECIMALS), default=0)
+    pad_decimals_by_col = [max((d for r in body if c < len(r) and (d := _decimals(r[c])) <= MAX_PAD_DECIMALS), default=0)
               for c in range(cols)]
     for i, row in enumerate(rows):
         is_head = header and i == 0
         out.append("<w:tr>" + ("<w:trPr><w:tblHeader/></w:trPr>" if is_head else ""))
         for c, value in enumerate(list(row) + [None] * (cols - len(row))):
-            text, right = _cell_text(value, 0 if is_head else places[c])
+            text, right = _cell_text(value, 0 if is_head else pad_decimals_by_col[c])
             align = '<w:jc w:val="right"/>' if right and not is_head else ""
             out.append(f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/></w:tcPr>'
                        f"{_para(text, extra=align, bold=is_head)}</w:tc>")
@@ -176,7 +186,7 @@ def build_docx(path: Path, blocks: list, title: str = "") -> int:
         "word/numbering.xml": _NUMBERING.replace("</w:numbering>", nums + "</w:numbering>"),
         "docProps/app.xml": app_xml(DOC_APPLICATION),
     }
-    write_zip(path, list(parts.items()))
+    write_zip_atomic(path, list(parts.items()))
     return len(blocks)
 
 

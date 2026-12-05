@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .base import DEFAULT_BACKGROUND_JOBS, Tool, ToolContext, ToolOutput, obj
-from .shell import LINGER_SECONDS, ProcessTree, collect, current_shell, decode, spawn
+from .shell import PIPE_CLOSE_GRACE_S, ProcessTree, collect, current_shell, decode, spawn
 
 SHUTDOWN_WAIT_SECONDS = 0.4
 FINISHED_JOBS_KEPT = 32
@@ -49,7 +49,7 @@ class JobNotice:
 
 
 BASH_MAX_TIMEOUT = 600
-BASH_TOOL_TIMEOUT = BASH_MAX_TIMEOUT + 2 * LINGER_SECONDS + 30
+BASH_TOOL_TIMEOUT = BASH_MAX_TIMEOUT + 2 * PIPE_CLOSE_GRACE_S + 30
 
 
 class JobLimitError(RuntimeError):
@@ -61,21 +61,21 @@ class JobManager:
     jobs: dict[str, Job] = field(default_factory=dict)
     notices: list[JobNotice] = field(default_factory=list)
     _ids: itertools.count = field(default_factory=lambda: itertools.count(1))
-    _starting: int = 0
+    _reserved_slots: int = 0
 
     def live_count(self) -> int:
-        return sum(1 for j in self.jobs.values() if not j.done) + self._starting
+        return sum(1 for j in self.jobs.values() if not j.done) + self._reserved_slots
 
     async def start(self, command: str, cwd, agent: str, env: dict[str, str], *,
                     limit: int = DEFAULT_BACKGROUND_JOBS, wal: Callable[..., None] | None = None) -> Job:
         if self.live_count() >= limit:
             raise JobLimitError(f"{self.live_count()} background jobs are already running (limit {limit}); "
                                 "wait for one to finish or stop one with KillShell first")
-        self._starting += 1
+        self._reserved_slots += 1
         try:
             proc, tree = await spawn(command, cwd, env=env)
         finally:
-            self._starting -= 1
+            self._reserved_slots -= 1
         job = Job(id=f"bg_{next(self._ids)}", command=command, agent=agent, proc=proc, tree=tree, wal=wal)
         try:
             if wal is not None:
@@ -177,7 +177,7 @@ async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
     if res.timed_out:
         return ToolOutput(f"Error: command timed out after {timeout}s and was killed. "
                           f"Output before the timeout:\n{text}", True)
-    if res.lingered:
+    if res.killed_background_descendants:
         text += ("\n(Processes still running when the command ended were stopped. "
                  "Use run_in_background=true for servers and other long-running commands.)")
     if proc.returncode:

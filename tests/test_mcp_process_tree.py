@@ -130,7 +130,7 @@ async def _start(tmp_path: Path, mode: str, tools=(PLAIN_TOOL,), **kwargs) -> tu
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode, grace", [("hang", 0.3), ("orphan", 30.0)])
 async def test_close_ends_every_process_the_server_started(tmp_path, mode, grace):
-    client, grandchild = await _start(tmp_path, mode, close_grace=grace)
+    client, grandchild = await _start(tmp_path, mode, exit_grace_s=grace)
     try:
         assert _alive(grandchild)   # 前提：孫行程確實在跑，測試才不是空轉
         started = time.monotonic()
@@ -146,7 +146,7 @@ async def test_close_ends_every_process_the_server_started(tmp_path, mode, grace
 
 @pytest.mark.asyncio
 async def test_close_is_idempotent_and_safe_after_server_exit(tmp_path):
-    client, grandchild = await _start(tmp_path, "orphan", close_grace=30.0)
+    client, grandchild = await _start(tmp_path, "orphan", exit_grace_s=30.0)
     try:
         await client.close()
         await client.close()
@@ -159,7 +159,7 @@ async def test_close_is_idempotent_and_safe_after_server_exit(tmp_path):
 @pytest.mark.asyncio
 async def test_windows_falls_back_to_taskkill_when_the_job_cannot_be_made(tmp_path, monkeypatch):
     monkeypatch.setattr(shell, "_new_job", lambda process: None)
-    client, grandchild = await _start(tmp_path, "hang", close_grace=0.3)
+    client, grandchild = await _start(tmp_path, "hang", exit_grace_s=0.3)
     try:
         await client.close()
         assert await _wait_gone(grandchild)   # 伺服器還活著時，taskkill /T 找得到整棵樹
@@ -179,7 +179,7 @@ async def test_windows_server_is_held_until_it_is_in_the_job(tmp_path, monkeypat
         return real(pid)
 
     monkeypatch.setattr(shell, "_launch", slow_launch)
-    client, grandchild = await _start(tmp_path, "orphan", close_grace=30.0)
+    client, grandchild = await _start(tmp_path, "orphan", exit_grace_s=30.0)
     try:
         await client.close()
         assert await _wait_gone(grandchild)
@@ -222,7 +222,7 @@ def test_closing_then_exiting_at_once_leaves_no_unclosed_transport(tmp_path):
         "from penna.tools.mcp import MCPClient\n"
         "async def main():\n"
         "    c = MCPClient('fake', sys.executable, ('-u', sys.argv[1], 'orphan', sys.argv[2], sys.argv[3]),\n"
-        "                  timeout=15, close_grace=30)\n"
+        "                  timeout=15, exit_grace_s=30)\n"
         "    await c.initialize()\n"
         "    await c.close()\n"
         "asyncio.run(main())\n")
@@ -253,7 +253,7 @@ HINTED_TOOLS = [
 
 @pytest.mark.asyncio
 async def test_only_a_boolean_true_read_only_hint_skips_the_permission_prompt(tmp_path):
-    client, grandchild = await _start(tmp_path, "orphan", tools=HINTED_TOOLS, close_grace=30.0)
+    client, grandchild = await _start(tmp_path, "orphan", tools=HINTED_TOOLS, exit_grace_s=30.0)
     try:
         tools = {t.name.removeprefix("mcp__fake__"): t for t in await mcp_tools_from_client(client)}
         engine = scoped_engine(tmp_path)   # 預設模式
@@ -275,7 +275,7 @@ async def test_only_a_boolean_true_read_only_hint_skips_the_permission_prompt(tm
 
 @pytest.mark.asyncio
 async def test_stdio_requests_from_parallel_calls_are_serialized(tmp_path):
-    client, grandchild = await _start(tmp_path, "orphan", close_grace=30.0)
+    client, grandchild = await _start(tmp_path, "orphan", exit_grace_s=30.0)
     try:
         results = await asyncio.gather(*(client.call_tool("echo", {"text": f"t{i}"}) for i in range(8)))
         assert [r["content"][0]["text"] for r in results] == [f"t{i}" for i in range(8)]

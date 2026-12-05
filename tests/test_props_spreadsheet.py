@@ -24,7 +24,7 @@ from penna.tools.bash import JobManager
 from penna.tools.documents import _col_index, _col_name
 from penna.tools.files import _read
 from penna.tools.spreadsheet import (SpreadsheetError, _date_serial, _write_spreadsheet, build_xlsx, sibling_temp,
-                                     write_zip)
+                                     write_zip_atomic)
 from penna.tools.spreadsheet_calc import _aggregate_cells, _parse_range, _xlsx_cells
 from penna.tools.spreadsheet_update import (UPDATE_APPLICATION, _Sheet, _locked_cells, _recalculate_on_open, _set_application,
                                             _update_spreadsheet, widen_columns)
@@ -348,7 +348,7 @@ def test_a_failed_zip_write_leaves_the_folder_and_the_original_file_as_they_were
         before = sorted(os.listdir(root))
         entries = [("a.xml", "<a/>")] if failure == "locked" else [("a.xml", object())]
         with mock.patch.object(os, "replace", locked if failure == "locked" else os.replace):
-            error = captured(write_zip, target, entries)
+            error = captured(write_zip_atomic, target, entries)
         assert error is not None and sorted(os.listdir(root)) == before
         assert (target.read_bytes() == original) if original is not None else not target.exists()
     if failure == "locked":
@@ -364,7 +364,7 @@ def test_writing_over_a_read_only_file_names_the_problem_and_leaves_no_temporary
         os.chmod(target, stat.S_IREAD)
         try:
             assume(not os.access(target, os.W_OK))
-            error = captured(write_zip, target, [("a.xml", "<a/>")])
+            error = captured(write_zip_atomic, target, [("a.xml", "<a/>")])
             names, data = sorted(os.listdir(root)), target.read_bytes()
         finally:
             os.chmod(target, stat.S_IREAD | stat.S_IWRITE)

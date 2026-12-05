@@ -18,7 +18,7 @@ from xml.sax.saxutils import escape
 from .base import Tool, ToolContext, _async, obj, resolve_path
 from .documents import MAX_PACKAGE_BYTES, MAX_XML_BYTES, DocumentError, _col_index, _col_name, _date_styles, _local, _rel_id, _rels, _xml
 from .spreadsheet import (APP_OVERRIDE, APPLICATION, _DATE, _MAX_COLS, _MAX_ROWS, SpreadsheetError, _classify, app_xml,
-                          made_by_penna, write_zip)
+                          made_by_penna, write_zip_atomic)
 
 UPDATE_APPLICATION = "penna UpdateSpreadsheet"
 _ROW = re.compile(r"<row\b([^>]*?)(?:/>|>(.*?)</row>)", re.S)
@@ -128,7 +128,7 @@ class _Sheet:
             self.rows[int(r.group(1))] = {"raw": rm.group(0), "attrs": rm.group(1),
                                           "cells": self._cells(rm.group(2) or ""), "dirty": False}
         self._expect_nothing(body[pos:])
-        self._styled: dict[int, list[int]] = {}
+        self._styled_rows_by_col: dict[int, list[int]] = {}
         self._last: int | None = None
 
     def _expect_nothing(self, between: str) -> None:
@@ -157,9 +157,9 @@ class _Sheet:
         return found.group(1) if found else None
 
     def _styled_rows(self, col: int) -> list[int]:
-        if col not in self._styled:
-            self._styled[col] = sorted(r for r, row in self.rows.items() if _ATTR_S.search(row["cells"].get(col, "")))
-        return self._styled[col]
+        if col not in self._styled_rows_by_col:
+            self._styled_rows_by_col[col] = sorted(r for r, row in self.rows.items() if _ATTR_S.search(row["cells"].get(col, "")))
+        return self._styled_rows_by_col[col]
 
     def style_above(self, row: int, col: int) -> str | None:
         rows = self._styled_rows(col)
@@ -179,8 +179,8 @@ class _Sheet:
             entry["cells"].pop(col, None)
         else:
             entry["cells"][col] = xml
-        if col in self._styled:
-            rows = self._styled[col]
+        if col in self._styled_rows_by_col:
+            rows = self._styled_rows_by_col[col]
             if row in rows:
                 rows.remove(row)
             if xml is not None and _ATTR_S.search(xml):
@@ -346,7 +346,7 @@ def _recalculate_on_open(parts: dict[str, bytes], names: list[str], removed: set
     parts["[Content_Types].xml"] = re.sub(r"<Override\b[^>]*calcChain\.xml\"[^>]*/>", "", types).encode("utf-8")
 
 
-def _group(cells, append) -> dict[str, dict]:
+def _plan_by_sheet(cells, append) -> dict[str, dict]:
     plan: dict[str, dict] = {}
     if not isinstance(cells, list) or not isinstance(append, list):
         raise SpreadsheetError("cells and append must be lists")
@@ -374,7 +374,7 @@ def _group(cells, append) -> dict[str, dict]:
 
 
 def update_workbook(source: Path, target: Path, cells: list, append: list) -> list[str]:
-    plan = _group(cells, append)
+    plan = _plan_by_sheet(cells, append)
     with zipfile.ZipFile(source) as zf:
         infos = zf.infolist()
         names = [i.filename for i in infos]
@@ -403,7 +403,7 @@ def update_workbook(source: Path, target: Path, cells: list, append: list) -> li
             sheet = _Sheet(zf.read(part).decode("utf-8"), name)
             locked = _locked_cells(zf, part, sheet.xml)
             touched: list[tuple[int, int]] = []
-            number_columns: dict[int, int] = {}
+            min_width_by_col: dict[int, int] = {}
 
             def write(row: int, col: int, value) -> None:
                 ref = f"{_col_name(col)}{row}"
@@ -420,10 +420,10 @@ def update_workbook(source: Path, target: Path, cells: list, append: list) -> li
                     if styles.is_date(style) and _is_plain_number(value):
                         style = None
                     if _is_plain_number(value):
-                        number_columns[col] = max(number_columns.get(col, 0), MIN_NUMBER_WIDTH)
+                        min_width_by_col[col] = max(min_width_by_col.get(col, 0), MIN_NUMBER_WIDTH)
                 if isinstance(value, str) and (date := _DATE.match(value)):
                     need = MIN_DATETIME_WIDTH if date.group(4) else MIN_NUMBER_WIDTH
-                    number_columns[col] = max(number_columns.get(col, 0), need)
+                    min_width_by_col[col] = max(min_width_by_col.get(col, 0), need)
                 sheet.put(row, col, _cell_xml(ref, value, style, styles))
                 touched.append((row, col))
 
@@ -438,7 +438,7 @@ def update_workbook(source: Path, target: Path, cells: list, append: list) -> li
                     for offset, value in enumerate(values):
                         write(row, start + offset, value)
                     added_rows.append(row)
-            parts[part] = widen_columns(sheet.render(touched), number_columns).encode("utf-8")
+            parts[part] = widen_columns(sheet.render(touched), min_width_by_col).encode("utf-8")
             done = [f"set {len(todo['set'])} cell(s)"] if todo["set"] else []
             if added_rows:
                 done.append(f"appended row(s) {added_rows[0]}-{added_rows[-1]}")
@@ -450,7 +450,7 @@ def update_workbook(source: Path, target: Path, cells: list, append: list) -> li
         _recalculate_on_open(parts, names, removed)
         _set_application(parts, names, added)
         entries = [(info, parts.get(info.filename) or zf.read(info)) for info in infos if info.filename not in removed]
-    write_zip(target, [*entries, *added])
+    write_zip_atomic(target, [*entries, *added])
     return report
 
 

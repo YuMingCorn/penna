@@ -5,7 +5,7 @@ import os
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Literal
 
 from ..context.config import ChildEnv
 
@@ -62,13 +62,16 @@ class ToolContext:
 Runner = Callable[[dict, ToolContext], Awaitable["str | ToolOutput"]]
 
 
+ToolKind = Literal["bash", "read", "edit", "web", "browser", "git_merge", "other"]
+
+
 @dataclass
 class Tool:
     name: str
     description: str
     parameters: dict
     run: Runner
-    kind: str = "other"
+    kind: ToolKind = "other"
     read_only: bool = False
     auto_allow: bool = False
     path_arg: str | None = None

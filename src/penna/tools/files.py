@@ -22,7 +22,8 @@ MAX_MATCHES = 200
 
 
 READ_MAX_OUTPUT = MAX_OUTPUT
-READ_RESERVE = 400
+READ_FOOTER_RESERVE = 400
+SYNTAX_CHECK_MAX_CHARS = 100_000
 
 
 def _whole_lines(rows, budget: int) -> list[str]:
@@ -39,7 +40,7 @@ def _whole_lines(rows, budget: int) -> list[str]:
 
 
 def _page(rows, total: int, start: int, note: str = "") -> str:
-    shown = _whole_lines(rows, READ_MAX_OUTPUT - READ_RESERVE)
+    shown = _whole_lines(rows, READ_MAX_OUTPUT - READ_FOOTER_RESERVE)
     body = "\n".join(shown) + note
     rest = total - (start + len(shown))
     if rest > 0:
@@ -123,7 +124,7 @@ def _refuse_document(p: Path) -> str:
 def _syntax_diagnostic(p: Path, text: str) -> str:
     import warnings
 
-    if len(text) > 100_000:
+    if len(text) > SYNTAX_CHECK_MAX_CHARS:
         return ""
     clean = text.lstrip("\ufeff")
     ext = p.suffix.lower()
@@ -440,7 +441,7 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
 
 PRUNE_DIRS = frozenset({".git", ".hg", ".svn", ".bzr", ".jj", ".sl", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
                         ".pytest_cache", ".ruff_cache", ".tox", ".hypothesis", ".idea", ".eggs"})
-RECORD_DIRS = frozenset({"sessions", "traces"})
+AGENT_RECORD_DIRS = frozenset({"sessions", "traces"})
 _MAGIC = re.compile(r"[*?\[]")
 
 
@@ -477,7 +478,7 @@ def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_dep
                     continue
                 try:
                     if e.is_dir(follow_symlinks=False):
-                        if e.name in RECORD_DIRS and os.path.basename(d) == ".agent":
+                        if e.name in AGENT_RECORD_DIRS and os.path.basename(d) == ".agent":
                             continue
                         if e.name not in skip and (max_depth is None or depth < max_depth):
                             stack.append((e.path, depth + 1))

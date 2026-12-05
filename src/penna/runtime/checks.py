@@ -10,7 +10,7 @@ from typing import Any, Awaitable, Callable
 
 from ..context.config import ChildEnv
 from .limits import IO_FANOUT, bounded_gather
-from ..tools.shell import LINGER_SECONDS, collect, decode, spawn
+from ..tools.shell import PIPE_CLOSE_GRACE_S, collect, decode, spawn
 
 DEFAULT_TIMEOUT = 60
 MAX_OUTPUT_CHARS = 3000
@@ -73,7 +73,7 @@ async def _run(check: EditCheck, rel: str, workdir: Path, child_env: ChildEnv) -
 
 
 def edit_check_timeout(checks: list[EditCheck]) -> int:
-    return math.ceil(max((c.timeout for c in checks), default=0) + 3 * LINGER_SECONDS) + 5
+    return math.ceil(max((c.timeout for c in checks), default=0) + 3 * PIPE_CLOSE_GRACE_S) + 5
 
 
 def edit_check_hook(checks: list[EditCheck], workdir: Path,

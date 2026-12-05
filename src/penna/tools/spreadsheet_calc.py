@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from pathlib import Path
+from typing import Literal, NamedTuple
 
 from .base import Tool, ToolContext, _async, obj, resolve_path
 from .documents import (MAX_TEXT_FILE_BYTES, MAX_XML_BYTES, DocumentError, _cell_parts, _col_index, _col_name, _date_styles, _local,
@@ -17,13 +18,13 @@ from .documents import (MAX_TEXT_FILE_BYTES, MAX_XML_BYTES, DocumentError, _cell
 MAX_GROUPS = 1000
 _RANGE = re.compile(r"^([A-Z]{1,3})([0-9]*)(?::([A-Z]{1,3})([0-9]*))?$")
 _CSV_DIGITS = r"(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]*)?|\.[0-9]+)"
-_CSV_NUMBER = re.compile(rf"^(?:\({_CSV_DIGITS}\)|[-+]?{_CSV_DIGITS})$")
+_CSV_ACCOUNTING_NUMBER = re.compile(rf"^(?:\({_CSV_DIGITS}\)|[-+]?{_CSV_DIGITS})$")
 _PLAIN_NUMBER = re.compile(r"^[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
 
 
 @dataclass
 class Cell:
-    kind: str
+    kind: Literal["number", "text", "date", "bool", "error", "blank", "uncalculated"]
     text: str
     value: Decimal | None = None
     cached_formula: bool = False
@@ -38,7 +39,7 @@ class Stats:
     skipped: dict[str, int] = field(default_factory=dict)
     skipped_refs: list[str] = field(default_factory=list)
     cached: int = 0
-    places: int = 0
+    max_decimal_places: int = 0
 
     def add(self, ref: str, cell: Cell) -> None:
         if cell.kind != "number" or cell.value is None:
@@ -50,7 +51,7 @@ class Stats:
         self.total += cell.value
         exponent = cell.value.as_tuple().exponent
         if isinstance(exponent, int) and exponent < 0:
-            self.places = max(self.places, -exponent)
+            self.max_decimal_places = max(self.max_decimal_places, -exponent)
         self.cached += cell.cached_formula
         if self.low is None or cell.value < self.low[0]:
             self.low = (cell.value, ref)
@@ -129,14 +130,21 @@ def _csv_cells(path: Path) -> Iterator[tuple[int, int, Cell]]:
             value = raw.strip()
             if not value:
                 yield row_no, col, Cell("blank", "")
-            elif _CSV_NUMBER.match(value):
+            elif _CSV_ACCOUNTING_NUMBER.match(value):
                 number = Decimal(value.strip("()").replace(",", ""))
                 yield row_no, col, Cell("number", value, -number if value.startswith("(") else number)
             else:
                 yield row_no, col, Cell("text", value)
 
 
-def _parse_range(text: str) -> tuple[int, int, int, int]:
+class CellRange(NamedTuple):
+    first_row: int
+    first_col: int
+    last_row: int
+    last_col: int
+
+
+def _parse_range(text: str) -> CellRange:
     m = _RANGE.match(str(text).replace("$", "").strip().upper())
     if not m:
         raise DocumentError(f"range {text!r} must look like C2:C300, C:C or B2:D20")
@@ -146,13 +154,13 @@ def _parse_range(text: str) -> tuple[int, int, int, int]:
     first_row = int(r1) if r1 else 1
     last_row = int(r2) if r2 else 10 ** 9
     left, right = sorted((_col_index(c1), _col_index(c2)))
-    return min(first_row, last_row), left, max(first_row, last_row), right
+    return CellRange(min(first_row, last_row), left, max(first_row, last_row), right)
 
 
-def _fmt(value: Decimal, places: int = 0) -> str:
+def _format_amount_padded(value: Decimal, pad_to_decimals: int = 0) -> str:
     exponent = value.as_tuple().exponent
-    if isinstance(exponent, int) and -exponent < places:
-        value = value.quantize(Decimal(1).scaleb(-places))
+    if isinstance(exponent, int) and -exponent < pad_to_decimals:
+        value = value.quantize(Decimal(1).scaleb(-pad_to_decimals))
     return f"{value:,f}"
 
 
@@ -161,8 +169,8 @@ def _summary(label: str, s: Stats) -> str:
         line = f"{label}: no numbers"
     else:
         avg = (s.total / s.numbers).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
-        line = (f"{label}: {s.numbers} numbers, sum {_fmt(s.total, s.places)}, min {_fmt(s.low[0])} at {s.low[1]}, "
-                f"max {_fmt(s.high[0])} at {s.high[1]}, average {_fmt(avg)} (rounded to 4 decimals)")
+        line = (f"{label}: {s.numbers} numbers, sum {_format_amount_padded(s.total, s.max_decimal_places)}, min {_format_amount_padded(s.low[0])} at {s.low[1]}, "
+                f"max {_format_amount_padded(s.high[0])} at {s.high[1]}, average {_format_amount_padded(avg)} (rounded to 4 decimals)")
     skipped = ", ".join(f"{n} {k}" for k, n in sorted(s.skipped.items()))
     if skipped:
         line += f"\n  not counted: {skipped}" + (f" (e.g. {', '.join(s.skipped_refs)})" if s.skipped_refs else "")
@@ -234,7 +242,7 @@ def aggregate(path: Path, sheet: str, ranges: list[str], match_column: str = "",
             out.append(f"by column {group_by.upper()} ({len(groups)} groups):\nkey\tcount\tsum")
             for key in sorted(groups)[:MAX_GROUPS]:
                 g = groups[key]
-                out.append(f"{key}\t{g.numbers}\t{_fmt(g.total, stats.places)}")
+                out.append(f"{key}\t{g.numbers}\t{_format_amount_padded(g.total, stats.max_decimal_places)}")
             if len(groups) > MAX_GROUPS:
                 out.append(f"... ({len(groups) - MAX_GROUPS} more groups not shown)")
     if target is not None and not matched_rows:
