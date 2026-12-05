@@ -125,13 +125,22 @@ class RunConfig:
             raise ValueError(f"token_budget must be >= 1 or 'auto', got {self.token_budget}")
 
 
-async def run_all_then_raise_first_failure(closers: Iterable[Callable[[], Awaitable[None]]]) -> None:
+async def run_all_closers(closers: Iterable[Callable[[], Awaitable[None]]]) -> None:
     failures: list[BaseException] = []
     for close in closers:
         try:
             await close()
         except BaseException as exc:  # noqa: BLE001
             failures.append(exc)
+    interrupts = [failure for failure in failures if not isinstance(failure, Exception)]
+    if interrupts:
+        winner = next((failure for failure in interrupts if isinstance(failure, asyncio.CancelledError)), interrupts[0])
+        others = [failure for failure in failures if failure is not winner]
+        if others:
+            raise winner from BaseExceptionGroup("other closers also failed", others)
+        raise winner
+    if len(failures) > 1:
+        raise ExceptionGroup("closers failed", failures)
     if failures:
         raise failures[0]
 
@@ -165,7 +174,7 @@ class RuntimeServices:
 
     async def aclose(self) -> None:
         """釋放資源：瀏覽器、MCP 伺服器、背景任務、模型池的背景再探測、背景工作。"""
-        await run_all_then_raise_first_failure([
+        await run_all_closers([
             *([self.browser.close] if self.browser is not None else []),
             *([self.mcp.close_all] if self.mcp is not None else []),
             self.background_tasks.shutdown,
