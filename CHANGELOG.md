@@ -13,6 +13,10 @@
 - 0.0.26、0.0.28、0.0.30 沒有發佈。這三個號碼在開發中途重新編號時跳過，主線上沒有對應的 commit。
 - 0.0.0 以前是改名前的 giga 時期，不在這份紀錄裡。
 
+## 0.0.56
+
+- 把信任閘門、Windows 主控台設定與全螢幕判斷搬到不匯入 Rich 的 trust_gate.py 與 launch.py（行為不變），為第一幀先於匯入 cli.app 做準備
+
 ## 0.0.55
 
 - 全螢幕畫出第一幀之前只匯入 prompt_toolkit 和幾個很小的模組：Rich、補全器、Settings 頁按鍵改成用到才載入（匯入成本約 150 毫秒降到約 8 毫秒）；FullScreen 新增 set_commands 與 set_history 可以事後接上指令清單與輸入歷史；ACCENT 移到 cli/theme.py

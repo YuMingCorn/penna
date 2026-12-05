@@ -50,6 +50,16 @@ def test_importing_the_cli_package_does_not_load_the_engine_or_the_ui(tmp_path):
     assert json.loads(r.stdout) == []
 
 
+def test_the_trust_gate_and_the_launcher_load_neither_rich_nor_the_agent(tmp_path):
+    """全螢幕在第一幀之前要跑信任閘門與啟動前段：它們不能把 Rich、httpx、runtime 或 cli.app 帶進來。"""
+    code = ("import sys, penna.cli.launch, penna.cli.trust_gate\n"
+            "heavy = ('rich', 'httpx', 'penna.runtime', 'penna.cli.app', 'penna.cli.commands', 'penna.cli.render')\n"
+            "print(__import__('json').dumps([m for m in heavy if any(n == m or n.startswith(m + '.') for n in sys.modules)]))")
+    r = _run(["-c", code], cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == []
+
+
 def test_version_prints_the_name_and_number_and_exits_0(tmp_path):
     r = _run(["-m", "penna", "--version"], cwd=tmp_path)
     assert (r.returncode, r.stdout) == (0, f"penna {__version__}\n")
