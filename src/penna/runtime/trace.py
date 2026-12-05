@@ -471,11 +471,6 @@ def judge_scope(session: Any, agent: str) -> Iterator[None]:
         _JUDGE.reset(token)
 
 
-def current_judge() -> tuple[Any, str] | None:
-    """目前的 (對話, agent)；不在 judge_scope 裡（直接呼叫分類器的測試與擴充）時是 None。"""
-    return _JUDGE.get()
-
-
 def traced_judge(model: Any, role: str) -> Any:
     """輔助判斷（分類器、prompt hook）在串流前呼叫：在 judge_scope 裡且對話有 trace 時包成 TracedModel，否則原樣回傳。"""
     scope = _JUDGE.get()

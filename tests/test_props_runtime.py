@@ -495,13 +495,13 @@ def test_judge_scopes_nest_restore_and_stay_separate_between_concurrent_tasks(st
         if depth == len(scopes):
             return
         with tr.judge_scope(*scopes[depth]):
-            assert tr.current_judge() == scopes[depth]
+            assert tr._JUDGE.get() == scopes[depth]
             descend(scopes, depth + 1)
-            assert tr.current_judge() == scopes[depth]
-        assert tr.current_judge() == (scopes[depth - 1] if depth else None)
+            assert tr._JUDGE.get() == scopes[depth]
+        assert tr._JUDGE.get() == (scopes[depth - 1] if depth else None)
 
     descend(stack)
-    assert tr.current_judge() is None
+    assert tr._JUDGE.get() is None
 
     async def worker(scopes: list[tuple[str, str]]) -> list[tuple[str, str] | None]:
         seen: list[tuple[str, str] | None] = []
@@ -511,10 +511,10 @@ def test_judge_scopes_nest_restore_and_stay_separate_between_concurrent_tasks(st
                 return
             with tr.judge_scope(*scopes[depth]):
                 await asyncio.sleep(0)
-                seen.append(tr.current_judge())
+                seen.append(tr._JUDGE.get())
                 await nested(depth + 1)
                 await asyncio.sleep(0)
-                seen.append(tr.current_judge())
+                seen.append(tr._JUDGE.get())
 
         await nested(0)
         return seen
@@ -526,7 +526,7 @@ def test_judge_scopes_nest_restore_and_stay_separate_between_concurrent_tasks(st
     for scopes, seen in zip(per_task, results):
         enter = list(scopes)
         assert seen == [*enter, *reversed(enter)]
-    assert tr.current_judge() is None
+    assert tr._JUDGE.get() is None
 
 
 @LIGHT
