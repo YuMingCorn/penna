@@ -253,7 +253,7 @@ class Results:
         print(f"\n## {name}: SKIPPED ({why})")
 
     def check(self, label: str, ok: bool, detail="", known: str | None = None) -> bool:
-        """known: the README finding id this check proves. A failing known check is reported as KNOWN and does not
+        """known: the id (F1-F5) of the known, still open finding this check proves; see t_known_findings. A failing known check is reported as KNOWN and does not
         change the exit code unless --strict; once the product is fixed it simply passes."""
         self.cur["checks"].append({"check": label, "ok": bool(ok), "detail": str(detail)[:600], "known": known})
         tag = "PASS" if ok else (f"KNOWN {known}" if known else "FAIL")
@@ -668,7 +668,7 @@ def _card_for_write(T: Target, E: Env, call_id: str, name: str) -> tuple[AskStre
 
 
 def t_known_findings(R: Results, T: Target, E: Env) -> None:
-    R.test("known_findings", "secure behaviour for the findings listed in README (初始盤點發現); a failing check "
+    R.test("known_findings", "secure behaviour for the known findings F1-F5 (still open); a failing check "
                              "here is KNOWN, not FAIL, unless --strict")
     # F5: Content-Length goes through int(), which also accepts "1_0", "+5" and non-ASCII digits (web.py:84)
     name = f"{E.prefix}cl-underscore.txt"
@@ -781,7 +781,7 @@ def main(argv=None) -> int:
     ap.add_argument("--concurrency", type=int, default=16, help="requests per burst")
     ap.add_argument("--start-timeout", type=float, default=90)
     ap.add_argument("--out", default=str(HERE.parent / "out" / "post_deploy_results.json"))
-    ap.add_argument("--strict", action="store_true", help="also fail (exit 1) on the known findings listed in README")
+    ap.add_argument("--strict", action="store_true", help="also fail (exit 1) on the known findings that are still open")
     args = ap.parse_args(argv)
     if args.url and not args.workdir:
         ap.error("--url needs --workdir")
@@ -821,7 +821,7 @@ def main(argv=None) -> int:
     Path(args.out).write_text(json.dumps(out, indent=1, ensure_ascii=False), encoding="utf-8")
     passed = summary["checks"] - summary["failed"] - summary["known_open"]
     print(f"\n{passed}/{summary['checks']} checks passed, {summary['known_open']} known finding(s) still open "
-          f"(see README), {summary['skipped']} test(s) skipped; teardown {teardown}; results: {args.out}")
+          f"(listed below as KNOWN), {summary['skipped']} test(s) skipped; teardown {teardown}; results: {args.out}")
     for f in summary["known_open_checks"]:
         print(f"KNOWN:  {f}")
     for f in summary["failed_checks"]:

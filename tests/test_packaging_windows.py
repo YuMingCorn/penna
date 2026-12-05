@@ -92,9 +92,9 @@ def test_banner_logo_fallback(enc, block):
 
 
 @pytest.mark.parametrize("raw,expected", [
-    ("http://10.161.135.7:8080", "http://10.161.135.7:8080/v1"),
-    ("http://10.161.135.7:8080/", "http://10.161.135.7:8080/v1"),
-    ("10.161.135.7:8080", "http://10.161.135.7:8080/v1"),
+    ("http://10.0.0.5:8080", "http://10.0.0.5:8080/v1"),
+    ("http://10.0.0.5:8080/", "http://10.0.0.5:8080/v1"),
+    ("10.0.0.5:8080", "http://10.0.0.5:8080/v1"),
     ("http://127.0.0.1:8080/v1/", "http://127.0.0.1:8080/v1"),
     ("https://api.example.com/openai/v1", "https://api.example.com/openai/v1"),
     ("", "http://127.0.0.1:8080/v1"),

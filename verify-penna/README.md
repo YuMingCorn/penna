@@ -5,7 +5,7 @@
 1. **靜態稽核**：先挑出高風險檔案，切成有真實行號的小片段，再交給小模型（7B 級或 Haiku 級）依四個面向檢查，最後用 **Grounding Gate** 丟掉引文對不上原始碼的發現。
 2. **部署後驗證**：對真正在執行的 `penna web` 送出真實的 HTTP 請求。驗證內容包括同時湧入的競態請求、重放、非法狀態轉換、邊界與越權輸入，以及壓測之後的不變量。
 
-這個專案唯一能「部署」的網路服務是 `penna web`（`src/penna/cli/web.py`）。它只聽 127.0.0.1，每次啟動會產生一個隨機 token。專案裡沒有資料庫，也沒有付款或庫存服務，所以部署後驗證只針對它。所有腳本都只用 Python 3 標準函式庫和 Bash，而且不修改 `src/penna/` 的任何程式碼。發現只記錄在本文件最後的「初始盤點發現」。
+這個專案唯一能「部署」的網路服務是 `penna web`（`src/penna/cli/web.py`）。它只聽 127.0.0.1，每次啟動會產生一個隨機 token。專案裡沒有資料庫，也沒有付款或庫存服務，所以部署後驗證只針對它。所有腳本都只用 Python 3 標準函式庫和 Bash，而且不修改 `src/penna/` 的任何程式碼。這份文件說明檢查什麼、怎麼執行，不列出個別的稽核發現。
 
 ## 目錄
 
@@ -51,7 +51,9 @@ bash verify-penna/run_all.sh --post-deploy --strict
 
 部署後驗證的自架模式不需要任何環境變數。它會清掉繼承來的 `AGENT_*`、`OPENAI_*`、`PENNA_*` 變數，把 `HOME` 和 `USERPROFILE` 指到暫存資料夾，再把 penna 指向假模型。
 
-## Step 1：盤點（以 2026-12-04 的工作樹為準）
+## Step 1：盤點
+
+下面的行號是撰寫這份盤點時的位置，程式改過之後可能已經移動。
 
 ### 1.1 狀態機
 
@@ -83,8 +85,8 @@ stateDiagram-v2
 | 同一張卡回答兩次 | 第二次 404 | 404 | `:327-328`（`future.done()`）；`race_answer` 有 16 個同時的回答 |
 | 用確認卡格式回答提問 | 400 | 400 | `:329-332`；`ask_user_answer_shape` |
 | 停止後才回答 | 404 | 404 | `:273` 的 finally 會 pop；`stop_cancels_card` |
-| `{"allow": "false"}`（字串） | 拒絕 | **允許** | `:334` 只判斷真假值 → **F1** |
-| `{"always": "false"}` | 不記住 | **記住** | `:335` 用 `bool()` → **F2** |
+| `{"allow": "false"}`（字串） | 拒絕 | 由 `known_findings` 檢查 | `:334` |
+| `{"always": "false"}` | 不記住 | 由 `known_findings` 檢查 | `:335` |
 
 會不會卡住：這三個欄位都只存在記憶體裡。程序結束後全部消失，不會留下需要回收的中間狀態。卡片和提問各有 600 秒逾時（`:31`），所以 `pending` 和 `questions` 不會永遠留著。
 
@@ -122,7 +124,7 @@ stateDiagram-v2
     in_progress --> in_progress: 認領者的 pid 在本機已結束 → 可以接手（store.py:287-289）
 ```
 
-可能卡住的情況：認領任務的程序如果在**另一台主機**上結束，它的任務會永遠停在 `in_progress`。原因是 `_claimer_is_gone` 對其他主機一律回 False（`store.py:287-289`），見 **S5**。
+可能卡住的情況：認領任務的程序如果在**另一台主機**上結束，它的任務會永遠停在 `in_progress`。原因是 `_claimer_is_gone` 對其他主機一律回 False（`store.py:287-289`）。
 
 **D. Agent 迴圈的終止原因**（`runtime/events.py`；`runtime/loop.py:902` 會送出 Done）共有八種：`end_turn`、`interrupted`、`token_budget`、`hook_stop`、`max_turns`、`blocked`、`stop_blocked`、`error`。執行被取消時，Done 只會寫進 session 檔，不會送給呼叫端（`loop.py:892-898`）。所以 penna web 停止之後，頁面不會收到 done 事件。
 
@@ -130,12 +132,12 @@ stateDiagram-v2
 
 | 資源 | 寫入者 | 保護方式 | 風險 |
 |---|---|---|---|
-| `WebApp.running`、`pending`、`questions` | 每個 HTTP 連線各自的協程 | 單一事件迴圈；檢查與指派之間沒有 `await` 會讓出執行權（見 R1） | 低（實測 16 個同時請求都正確） |
+| `WebApp.running`、`pending`、`questions` | 每個 HTTP 連線各自的協程 | 單一事件迴圈；檢查與指派之間沒有 `await` 會讓出執行權 | 低（實測 16 個同時請求都正確） |
 | 上傳檔案 | 多個 `/upload` | `open(..., "xb")`，也就是 O_EXCL（`web.py:254`） | 實測 16 個同時上傳，只有 1 個成功 |
 | `.agent/tasks/<list>/*.json` | 多個 agent 與程序 | 跨程序的檔案鎖（`msvcrt.locking` 或 `fcntl.flock`，`store.py:54-88`），加上 tmp 檔與 `os.replace`（`:156-160`） | 鎖超過 10 秒會丟 TaskError（`:138-144`） |
-| `.agent/settings.local.json`（記住的「一律允許」） | 多個 agent 與程序 | **沒有鎖**：先讀、再改、再用固定的 `.json.tmp` 取代（`context/settings.py:349-363`） | **S1** lost update |
-| `trust.json` | 每個 penna 程序 | **沒有鎖**：清單在啟動時讀一次（`permission/trust.py:124-135`），`_save` 用 tmp 加 replace，並把 OSError 吞掉（`:141-149`） | **S2** |
-| 稽核紀錄（`auditLog`，只能由管理員設定檔指定） | 同一程序的所有 agent | `threading.Lock`，但只在程序內有效（`runtime/audit.py:93, 120-126`）；多個程序靠作業系統的 append | **F7** |
+| `.agent/settings.local.json`（記住的「一律允許」） | 多個 agent 與程序 | **沒有鎖**：先讀、再改、再用固定的 `.json.tmp` 取代（`context/settings.py:349-363`） | 兩個程序同時寫入時可能遺失其中一筆（lost update） |
+| `trust.json` | 每個 penna 程序 | **沒有鎖**：清單在啟動時讀一次（`permission/trust.py:124-135`），`_save` 用 tmp 加 replace，並把 OSError 吞掉（`:141-149`） | 兩個程序各自存檔時，後寫的覆蓋先寫的 |
+| 稽核紀錄（`auditLog`，只能由管理員設定檔指定） | 同一程序的所有 agent | `threading.Lock`，但只在程序內有效（`runtime/audit.py:93, 120-126`）；多個程序靠作業系統的 append | 稽核寫入失敗時的完整性（見 1.3） |
 | session jsonl | 每個 session 一個檔；團隊成員各自一檔 | 沒有鎖，直接 append（`context/session.py:66-71`） | 讀取時會略過寫到一半的最後一行（`:45-49`） |
 | 模型呼叫並行數 | 所有 agent | 每個模型實例一個 `asyncio.Semaphore(max_concurrency)`（`model/client.py`）；分類器有自己的 `Semaphore(1)` | — |
 | MCP 請求 | 同一個 server 的呼叫者 | 每個 client 一把 `asyncio.Lock`（`tools/mcp.py`） | 逾時之後，伺服器端的呼叫可能還在跑 |
@@ -148,8 +150,8 @@ stateDiagram-v2
 | 工具執行 | 迴圈不重試工具 | 早發射的只限唯讀工具（`runtime/executor.py:242-262`） |
 | MCP | 預設 30 秒逾時；不會取消伺服器端的呼叫 | 逾時後重新呼叫，可能讓伺服器端執行兩次（**盲區**） |
 | Hooks（`runtime/hooks.py:372-390`） | 不重試；逾時或例外會變成 `HookOutcome(error=...)` | 不會擋下動作 |
-| 稽核紀錄（`runtime/audit.py:120-132`） | 不重試；只回報第一次失敗，之後安靜略過 | 開啟 required 時，**之後**的呼叫會被拒絕，但已經執行的那一次不會撤回（F7） |
-| penna web 上傳（`cli/web.py:249-261`） | 不重試 | 先寫檔，再寫稽核紀錄；寫檔失敗時，只寫了一半的檔案會留下（F6） |
+| 稽核紀錄（`runtime/audit.py:120-132`） | 不重試；只回報第一次失敗，之後安靜略過 | 開啟 required 時，**之後**的呼叫會被拒絕，但已經執行的那一次不會撤回 |
+| penna web 上傳（`cli/web.py:249-261`） | 不重試 | 先寫檔，再寫稽核紀錄；寫檔失敗時，只寫了一半的檔案會留下 |
 
 ### 1.4 不變量（部署後驗證會檢查的項目）
 
@@ -170,7 +172,7 @@ prefilter.py ──> out/slices.json ──> run_small_llm_audit.py ──> out/
    atomic_file/retry/...)    user=程式片段)             真實位置；其餘放進 rejected_hallucinations
 ```
 
-- `prefilter.py` 的預設門檻是 `--min-score 40`。2026-12-04 實際執行：掃描 71 個檔案，保留 27 個，切成 95 段。`--include` 可以強制保留某個檔案，`--top N` 只取分數最高的 N 個。
+- `prefilter.py` 的預設門檻是 `--min-score 40`。一次實際執行的例子：掃描 71 個檔案，保留 27 個，切成 95 段。`--include` 可以強制保留某個檔案，`--top N` 只取分數最高的 N 個。
 - `run_small_llm_audit.py`：
   - 每次呼叫都送 `temperature: 0.0` 與 `response_format: {"type": "json_object"}`。
   - 伺服器回 400 並提到 response_format 時，之後的呼叫改用嚴格的 `json_schema`（Anthropic 端點只接受這種）。再被拒絕一次，就不送 response_format。
@@ -186,14 +188,14 @@ prefilter.py ──> out/slices.json ──> run_small_llm_audit.py ──> out/
   - 如果不是整行，至少要有 20 個字元，而且要涵蓋該行至少一半。
   - 少於 30 個字元的引文如果在片段裡對到多行，就會被拒絕，因為無法判斷模型指的是哪一行。
   - 行號不合理時（例如 `Infinity`），改用引文的真實位置。
-- **被接受的發現只是線索，不是已證實的缺陷**。Grounding Gate 只能證明「引文是真的」，不能證明「推論是對的」。每一項都要經過人工分類（見初始盤點發現的最後一節）。
+- **被接受的發現只是線索，不是已證實的缺陷**。Grounding Gate 只能證明「引文是真的」，不能證明「推論是對的」。每一項都要經過人工分類：成立、假設、被實測推翻，或屬於刻意的設計。
 
 ## Step 3：部署後驗證
 
 `post_deploy_verify.py` 有兩種模式：
 
 - **自架模式（預設）**：在暫存資料夾建立工作目錄，放進種子檔案和 deny 規則（`Write(vh-blocked*)`、`Read(vh-private*)`）。接著啟動假模型，再用 `python -m penna web --no-browser --trust --mode default` 啟動 penna web，從它的輸出讀出網址和 token，然後執行所有測試。最後終止整個程序樹，並刪除暫存資料夾。teardown 的結果會寫進 JSON。
-- **附掛模式**：使用 `--url` 和 `--workdir`。只執行不需要假模型的測試（auth、route、上傳競態、邊界、F4、F5、不變量）。
+- **附掛模式**：使用 `--url` 和 `--workdir`。只執行不需要假模型的測試（auth、route、上傳競態、邊界、不需要假模型的已知發現檢查、不變量）。
   - 它不會送出 `/stop`，所以不會中斷使用者正在進行的執行。
   - 它會在工作目錄裡建立以 `vh-<執行 id>-` 為前綴的測試檔案，結束時只刪除這些檔案。
   - 稽核紀錄（如果有開）會多出這些上傳和下載的紀錄。
@@ -209,67 +211,17 @@ prefilter.py ──> out/slices.json ──> run_small_llm_audit.py ──> out/
 | `stop_cancels_card` | 非法轉換：停止之後才回答 → 404；工具沒有執行；閒置時 `/stop` 回 `stopped:false`；下一個 `/ask` 可以正常完成 |
 | `ask_user_answer_shape` | 提問只接受 `{id, answer}` 格式 |
 | `boundary_inputs` | 17 種不合法檔名、Content-Length 為 -1 或超過上限、沒有 body、壞掉的 JSON、無效的 UTF-8、路徑穿越下載、deny 規則；另有兩項正向對照（Unicode 檔名、會被裁掉的前後空白） |
-| `known_findings` | F1–F5 的安全行為。失敗時標成 `KNOWN Fn`，預設不影響 exit code，`--strict` 時才算失敗 |
+| `known_findings` | 已知、尚未修好的發現所對應的安全行為，編號 F1–F5；每一項檢查什麼寫在 `scripts/post_deploy_verify.py` 的 `t_known_findings`。失敗時標成 `KNOWN Fn`，預設不影響 exit code，`--strict` 時才算失敗 |
 | `post_burst_invariants` | I7 |
 
 輸出：終端機摘要，加上 `out/post_deploy_results.json`（每項檢查的 ok、detail 與 known 欄位，以及 teardown 結果；有失敗時附上 penna web 輸出的最後一段）。所有檢查都通過時 exit 0，否則 exit 1。
 
-## 自我驗證（2026-12-04 實測）
-
-| 項目 | 結果 |
-|---|---|
-| `py_compile`（5 個 .py 檔）與 `bash -n run_all.sh` | 通過（`run_all.sh --selftest`） |
-| `prefilter.py` 實跑 | 71 個檔案 → 保留 27 個 → 95 段；`cli/web.py` 切成 1-180、151-330、301-364 |
-| 提示詞大小 | 每個提示詞單獨送到 `claude-haiku-5-5`，`max_tokens` 1，用回報的 `prompt_tokens` 減去 1 個字元基準（11 token）：256、267、277、280 token。實測每個 token 約 2.55–2.81 個字元，比 chars/4 的估算多出約 40%。`--selftest` 會檢查每個檔案不超過 750 字元，並保留必要的輸出要求 |
-| `test_grounding_gate.py` | 16/16 通過（含提示詞大小檢查）：接受真實引文；拒絕偽造引文、改過一個字的引文、在片段範圍外的引文、太短的引文、一行裡的短片段、會對到多行的短引文；接受多行引文；修正錯誤的行號；容許模型多抄的「123\|」前綴；`"line": Infinity` 不會讓程式崩潰 |
-| 靜態稽核實跑（`claude-haiku-5-5`，只有 `cli/web.py`，3 段 × 4 個提示詞） | 12 次呼叫，0 錯誤；約 4.7 萬 input token、1.3 萬 output token；17 項發現通過 Grounding Gate，0 項被拒絕，1 項重複被合併。端點拒絕了 `json_object` 和 temperature，腳本自動退回並記錄。之後加強 Grounding Gate（短片段、會對到多行的短引文）時，把這 17 項存檔的發現重新跑過一次新的 gate，17 項都仍然被接受（沒有重新呼叫模型）。注意：這次實跑用的是提示詞精簡前的版本 |
-| 稽核客戶端故障注入（假伺服器輪流回 200 HTML、200 JSON 陣列、401 並在錯誤內容附帶金鑰、正常回覆） | 程式沒有崩潰，報告照常寫出；金鑰被遮蔽成 `[LLM_API_KEY]`；`"line": Infinity` 的合法發現被接受，行號改成真實的 290；exit 1 |
-| `run_all.sh --all`（沒有 LLM_* 變數） | selftest 通過；static 失敗並說明缺少哪些變數；post-deploy 照常執行並通過；exit 1 |
-| 部署後驗證（自架模式，N=16） | 135/140 通過，5 項 KNOWN（F1–F5），0 項 FAIL；teardown：penna web 已停止、暫存資料夾已刪除 |
-| 部署後驗證（附掛模式，對另外啟動的 penna web） | 93/95 通過，2 項 KNOWN（F4、F5），跳過 4 個測試；結束後只刪除自己的 6 個 `vh-<id>-` 檔案，工作目錄恢復原狀 |
-
 ## 驗證盲區
 
-- **跨程序的競態**（S1、S2、任務清單）：部署後驗證只測一個 penna web 程序，沒有同時啟動兩個 penna 去寫同一個 `settings.local.json` 或 `trust.json`。
-- **管理員設定檔**：`auditLog` 只能放在系統路徑 `C:\ProgramData\penna\managed-settings.json`。這個工具不會寫入系統路徑，所以 F7（稽核寫入失敗）只有靜態確認。
+- **跨程序的競態**（`settings.local.json`、`trust.json`、任務清單）：部署後驗證只測一個 penna web 程序，沒有同時啟動兩個 penna 去寫同一個 `settings.local.json` 或 `trust.json`。
+- **管理員設定檔**：`auditLog` 只能放在系統路徑 `C:\ProgramData\penna\managed-settings.json`。這個工具不會寫入系統路徑，所以稽核寫入失敗的情況只有靜態確認。
 - **真實模型的行為**：自架模式使用假模型，所以測的是 penna web 的協定與狀態機，不測模型會不會亂呼叫工具。
-- **附掛模式**看不到伺服器內部，所以跳過 4 個需要假模型的測試，也跳過 F1–F3。
+- **附掛模式**看不到伺服器內部，所以跳過 4 個需要假模型的測試，也跳過需要假模型的已知發現檢查（F1–F3）。
 - **MCP 伺服器在逾時後是否還在執行**、**hook 指令是否冪等**：這兩項取決於使用者自己設定的外部程式。
 - **Grounding Gate 的限制**：它只擋得住捏造的引文，擋不住推論錯誤；也可能讓一段真實、但與結論無關的引文通過。
-- **作業系統差異**：F4 只在 Windows 上會發生；CRLF 換行（`tools/files.py:99` 用文字模式寫檔）也只在 Windows 上出現，測試比對前已經先正規化。
-
-## 初始盤點發現
-
-表中的 `file:line` 都相對於 `penna/`。證明等級分三種：**實測重現**（`post_deploy_verify.py` 的 `known_findings` 會重現它）、**靜態確認**（讀程式碼確認，沒有執行）、**假設**（有可能，但沒有重現）。嚴重度以「只有持有 token 的本機使用者能送出請求」為前提評估。
-
-| ID | 嚴重度 | 類別 | 發現 | 證據 | 證明 |
-|---|---|---|---|---|---|
-| F1 | 中 | 輸入驗證／權限 | `/answer` 用真假值判斷 `allow`，所以 JSON 字串 `"false"` 會**允許**工具執行 | `cli/web.py:334` `elif data.get("allow"):` | 實測重現：送出 `{"allow": "false"}` 之後，檔案被寫入 |
-| F2 | 中 | 輸入驗證／權限 | `always` 經過 `bool()`，所以 `"false"` 也會被記成「一律允許」；之後同樣的寫入不再詢問 | `cli/web.py:335`、`runtime/executor.py:465` | 實測重現，並有對照組：`"always": false`（布林值）之後，同一個檔案的第二次寫入會再詢問；`"always": "false"`（字串）之後不會 |
-| F3 | 低 | 資訊洩漏 | `/download` 先檢查檔案是否存在（回 404），才檢查 deny 規則（回 403），所以可以用回應碼判斷被禁止讀取的檔案是否存在 | `cli/web.py:237` 先於 `:239` | 實測重現：不存在 → 404，存在 → 403 |
-| F4 | 低 | 邊界（Windows） | `COM¹`、`LPT²` 這類上標數字的名稱，Windows 也當成裝置，但 `_DEVICE_NAMES` 只列了 ASCII 數字；結果是回 409「無法存放」，而不是設計上的 400 說明 | `cli/web.py:34-35`、`:117` | 實測重現（409）；Python 直接 `open("COM¹.txt","xb")` 會得到 FileNotFoundError，檔案不會建立 |
-| F5 | 低 | 協定解析 | Content-Length 用 `int()` 解析，所以 `1_0`、`+5`、阿拉伯－印度數字都會被接受 | `cli/web.py:84` | 實測重現：`Content-Length: 1_0` → 200，寫入 10 位元組 |
-| F6 | 低 | 部分失敗 | 上傳時 `open(...,"xb")` 成功、但 `f.write` 失敗（例如磁碟已滿），只寫了一半的檔案會留下；之後再上傳同名檔案會得到 409 | `cli/web.py:254-259`，沒有任何 unlink | 靜態確認 |
-| F7 | 中 | 稽核完整性 | 上傳先寫檔（`:254`），再寫稽核紀錄（`:260`）。如果稽核寫入在這兩步之間失敗：沒有開 required 時，檔案留下但沒有稽核紀錄，也沒有任何提示（`_audit` 忽略 `tool_call` 的回傳值）；開了 required 時，使用者收到 403，但檔案已經存在 | `cli/web.py:203-210`、`:252-260`；`runtime/audit.py:120-132` | 靜態確認（需要管理員設定檔才能實測，見盲區） |
-| S1 | 中 | 競態（跨程序） | 「一律允許」寫進 `settings.local.json` 時是先讀、再改、再寫，沒有鎖，而且 tmp 檔名固定。兩個 penna 同時記住規則時，其中一條會遺失；兩邊也可能同時寫同一個 `.json.tmp` | `context/settings.py:349-363` | 靜態確認 |
-| S2 | 低 | 競態（跨程序）／吞掉錯誤 | `trust.json` 的清單只在啟動時讀一次，存檔時整份覆寫，所以兩個程序各自信任不同資料夾時，後寫的會蓋掉先寫的；`_save` 遇到 OSError 只回 False | `permission/trust.py:124-135`、`:141-149` | 靜態確認 |
-| S3 | 低 | 狀態機 | 任務清單沒有轉換表，任何狀態都能轉成任何狀態（例如 completed → pending），只受依賴、認領等守衛限制 | `task/store.py:259-265` | 靜態確認（看起來是刻意的設計，列出來供確認） |
-| S4 | 低 | 狀態可見性 | TaskCompleted hook 阻擋時，任務先寫成 completed，再寫回 in_progress。這是兩次分開的加鎖寫入，其他 agent 在中間可能讀到 completed | `tools/tasks.py:50` 與 `:75` | 靜態確認 |
-| S5 | 低 | 卡死狀態 | 認領任務的程序如果在別台主機上結束，任務會永遠停在 in_progress，因為 `_claimer_is_gone` 對其他主機一律回 False | `task/store.py:287-289` | 靜態確認 |
-| H1 | 低 | 競態（假設） | `/ask` 在 `:290` 檢查之後、`:309` 指派之前會執行 `await writer.drain()`。`drain()` 只在連線已經在關閉中時才會讓出執行權（`await sleep(0)`）。如果用戶端 A 送出 `/ask` 後立刻 RST，B 可能在這個空檔通過檢查；A 的 `finally` 接著會取消 `self.running`，而那時它可能已經是 B 的執行 | `cli/web.py:290-320` | 假設，沒有重現 |
-| H2 | 低 | 狀態覆蓋（假設） | `pending` 和 `questions` 以 `tool_call_id` 為鍵。如果兩個並行的呼叫使用同一個 id，後一個會覆蓋前一個，而前一個在 `finally` 會 pop 掉後一個 | `cli/web.py:267`、`:273` | 假設；id 由模型決定 |
-| R1 | — | 已推翻 | 「兩個同時送出的 `/ask` 會同時開始執行」：在正常連線上，`:290` 到 `:309` 之間沒有任何讓出執行權的點（見 H1 的例外） | `race_ask` 測試 | 實測：16 個同時請求，兩次都剛好 1 個 200、15 個 409 |
-
-**小模型線索的分類**（Haiku，只有 `cli/web.py`，17 項）：
-
-- 第 334、335 行 → 成立，即 F1、F2。
-- 第 237 行 → 成立，即 F3。
-- 第 116 行 → 成立，即 F4。
-- 第 84 行 → 成立，即 F5。
-- 第 255 行 → 成立，即 F6。
-- 第 260 行 → 成立，即 F7。
-- 第 273 行（兩項）→ 歸為假設 H2。
-- 第 290 和 309 行（五項：290 出自 01、02、04 號提示詞，309 出自 01、02 號）→ 已推翻，即 R1，另外衍生出 H1。
-- 第 159、319、338 行 → 不算缺陷：用戶端斷線時吞掉 CancelledError 或 ConnectionError 是刻意的設計；回應送到一半時再送錯誤，也只會被瀏覽器丟棄。（前一次執行還報過第 156 行，屬於同一類。）
-
-7 項成立，2 項是假設，5 項被實測推翻，3 項屬於設計。這說明小模型的線索需要「Grounding Gate 加人工分類」這兩層，不能只靠其中一層。
+- **作業系統差異**：上標數字的裝置名稱（`COM¹` 這類）只在 Windows 上是保留名稱；CRLF 換行（`tools/files.py:99` 用文字模式寫檔）也只在 Windows 上出現，測試比對前已經先正規化。

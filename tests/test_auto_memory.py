@@ -37,8 +37,8 @@ def _abs(tmp_path: Path, name: str) -> Path:
 # ---- sanitize_path_key ----------------------------------------------------------
 
 def test_a_plain_path_becomes_a_readable_key_without_a_hash():
-    key = sanitize_path_key("C:\\Projects\\agent_harness")
-    assert key == "C--Projects-agent_harness"
+    key = sanitize_path_key("C:\\code\\my_project")
+    assert key == "C--code-my_project"
     assert sanitize_path_key("/home/me/my.proj") == "-home-me-my-proj"
 
 
