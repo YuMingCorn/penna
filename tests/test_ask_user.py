@@ -712,6 +712,21 @@ async def test_a_question_waits_for_a_permission_prompt_that_is_already_open():
 
 
 @pytest.mark.asyncio
+async def test_the_text_permission_prompt_lists_deny_first_and_an_empty_answer_denies():
+    router, out, console, _ = terminal()
+    can_use_tool = make_permission_prompt(console, Renderer(console), router)
+    req = ev.PermissionRequest(tool_call_id="p1", tool="Bash", args={"command": "rm x"}, reason="x",
+                               suggestion=["Bash(rm:*)"])
+
+    result = await drive(router, can_use_tool(req), "")
+
+    assert not result.allow
+    shown = out.getvalue()
+    assert shown.index("[n] 拒絕") < shown.index("[y] 允許") < shown.index("[a] 一律允許")
+    assert "[n] 拒絕" in next(line for line in shown.splitlines() if "（預設）" in line)
+
+
+@pytest.mark.asyncio
 async def test_the_permission_prompt_still_builds_its_own_lock_when_none_is_given():
     router, _, console, _ = terminal()
     can_use_tool = make_permission_prompt(console, Renderer(console), router)   # 舊的三個參數呼叫

@@ -19,9 +19,14 @@ from rich.text import Text
 from penna.cli import app as cli_app
 from penna.cli import launch
 from penna.cli.input_layer import Choice, InputRouter
+from penna.cli.render import Renderer
 from penna.cli.screen import FullScreen, Transcript, wrap_fragments
 from penna.runtime import events as ev
 from .agent_factory import make_agent
+
+
+PERMISSION_REQUEST = ev.PermissionRequest(tool_call_id="p1", tool="Bash", args={"command": "rm x"},
+                                         reason="需要確認", suggestion=["Bash(rm:*)"])
 
 
 def plain(rows) -> list[str]:
@@ -204,6 +209,42 @@ async def test_choice_counts_only_after_typing_pauses(tmp_path):
         now[0] = 101.5
         h.keys("n")
         assert await asyncio.wait_for(ask, 5) == "n"
+
+
+@pytest.mark.asyncio
+async def test_permission_prompt_lists_deny_first_and_enter_denies(tmp_path):
+    """權限確認最安全的選項排第一也是預設：等夠久之後按 Enter 是拒絕，按 y 才是允許。"""
+    now = [100.0]
+    async with Harness(tmp_path, guard_s=0.5, clock=lambda: now[0]) as h:
+        can_use_tool = cli_app.make_permission_prompt(h.screen.console, Renderer(h.screen.console), h.router)
+        for key, allowed in (("\r", False), ("y", True)):
+            ask = asyncio.create_task(can_use_tool(PERMISSION_REQUEST))
+            await until(lambda: h.screen.question is not None)
+            options = "".join(t for _, t in h.screen._choice_fragments()).splitlines()[1:]
+            assert options[0].startswith("❯ [n] 拒絕") and options[1].startswith("  [y] 允許")
+            now[0] += 0.1
+            h.keys("\r")                        # 開啟後還沒停手滿 guard_s：這一下被吞掉，不算回答
+            await until(lambda: h.screen.question.quiet_since == now[0])
+            assert not ask.done()
+            now[0] += 1
+            h.keys(key)
+            assert (await asyncio.wait_for(ask, 5)).allow is allowed
+
+
+@pytest.mark.asyncio
+async def test_permission_prompt_stays_open_while_paging_the_transcript(tmp_path):
+    async with Harness(tmp_path) as h:
+        for i in range(200):
+            h.screen.console.print(f"line {i}")
+        can_use_tool = cli_app.make_permission_prompt(h.screen.console, Renderer(h.screen.console), h.router)
+        ask = asyncio.create_task(can_use_tool(PERMISSION_REQUEST))
+        await until(lambda: h.screen.question is not None)
+        h.keys("\x1b[5~")
+        await until(lambda: not h.screen.transcript.at_bottom())
+        assert "第" in "".join(t for _, t in h.screen._rule_fragments())
+        assert h.screen.question is not None and not ask.done()
+        h.keys("\r")
+        assert not (await asyncio.wait_for(ask, 5)).allow
 
 
 @pytest.mark.asyncio

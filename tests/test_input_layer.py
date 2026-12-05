@@ -218,14 +218,14 @@ async def test_make_permission_prompt_choices_and_results():
 
     r1 = await ask_perm(req_no_sug)
     assert r1.allow is True and r1.remember is False
-    assert [c.key for c in fake.choice_calls[0][1]] == ["y", "n"]
-    assert fake.choice_calls[0][2] == "y"
+    assert [c.key for c in fake.choice_calls[0][1]] == ["n", "y"]
+    assert fake.choice_calls[0][2] == "n"
     assert fake.choice_calls[0][3] is True
 
     r2 = await ask_perm(req_with_sug)
     assert r2.allow is True and r2.remember is True
-    assert [c.key for c in fake.choice_calls[1][1]] == ["y", "a", "n"]
-    assert "Bash(git status:*)" in fake.choice_calls[1][1][1].label
+    assert [c.key for c in fake.choice_calls[1][1]] == ["n", "y", "a"]
+    assert "Bash(git status:*)" in fake.choice_calls[1][1][2].label
 
     r3 = await ask_perm(req_with_sug)
     assert r3.allow is False and r3.message == "使用者拒絕"

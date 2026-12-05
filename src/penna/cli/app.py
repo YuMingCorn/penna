@@ -307,13 +307,13 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
             if can_always:
                 where = "寫進 .agent/settings.local.json，之後都不再問" if req.persist else "本次對話有效"
                 console.print(Text(f"  [a] 會一律允許：{suggestion}（{where}）", style="dim"), soft_wrap=True)
-            choices = [Choice("y", "允許")]
+            # 最安全的選項排第一也是預設：沒看清楚就按 Enter 只會拒絕
+            choices = [Choice("n", "拒絕", "可輸入 n <理由>"), Choice("y", "允許")]
             if can_always:
                 choices.append(Choice("a", f"一律允許 ({suggestion})"))
-            choices.append(Choice("n", "拒絕", "可輸入 n <理由>"))
             while True:
                 try:
-                    ans = (await router.ask_choice("  允許？", choices, default="y", allow_free_text=True)).strip()
+                    ans = (await router.ask_choice("  允許？", choices, default="n", allow_free_text=True)).strip()
                 except EOFError:
                     return PermissionResult(False, "使用者取消")
                 low = ans.lower()
@@ -325,7 +325,7 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
                     return PermissionResult(False, "使用者拒絕")
                 if low.startswith("n ") or low.startswith("n:"):
                     return PermissionResult(False, ans[2:].strip())
-                console.print("  請輸入 y、a 或 n" if can_always else "  請輸入 y 或 n")
+                console.print("  請輸入 n、y 或 a" if can_always else "  請輸入 n 或 y")
     return can_use_tool
 
 
