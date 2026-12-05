@@ -4,7 +4,7 @@ Renderer 依事件更新它，畫面（cli/screen.py）訂閱它：狀態真的�
 只有標準函式庫，任何啟動階段都能匯入。會話本身的資料不放在這裡：設定在 agent.config、服務在 agent.services、
 每個 agent 自己的狀態與用量在 agent.scope。
 
-只存事實，不存由時鐘算出來的值（已經過幾秒由畫的時候從 `started` 算），沒變的狀態才會和上一份相等。
+只存事實，不存由時鐘算出來的值（已經過幾秒由畫的時候從 `request_started` 算），沒變的狀態才會和上一份相等。
 """
 
 from __future__ import annotations
@@ -20,9 +20,8 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class Activity:
-    """lead agent 現在在做什麼。`started` 是 time.monotonic()，標籤沒變就沿用，所以計時從這個標籤開始算。"""
+    """lead agent 現在在做什麼。計時不在這裡：已經過的秒數是整個請求的，換標籤不歸零（AppState.request_started）。"""
     label: str
-    started: float
 
 
 @dataclass(frozen=True)
@@ -45,6 +44,7 @@ class Approval:
 @dataclass(frozen=True)
 class AppState:
     activity: Activity | None = None
+    request_started: float | None = None   # 這次請求開始的時刻（time.monotonic()），請求結束清掉；活動列的已經過秒數從它算
     tools: tuple[RunningTool, ...] = ()
     approval: Approval | None = None
     unseen_output: bool = False   # 畫面捲在上面時有新輸出寫進來，還沒看到；由畫面寫入（捲回底部清掉），不屬於請求，idle 不動它
@@ -56,8 +56,8 @@ def unseen(value: bool) -> Callable[[AppState], AppState]:
 
 
 def idle(state: AppState) -> AppState:
-    """一次請求結束後：沒有在做的事、沒有執行中的工具、沒有等著的確認。"""
-    return replace(state, activity=None, tools=(), approval=None)
+    """一次請求結束後：沒有在做的事、沒有請求計時、沒有執行中的工具、沒有等著的確認。"""
+    return replace(state, activity=None, request_started=None, tools=(), approval=None)
 
 
 class AppStateStore:

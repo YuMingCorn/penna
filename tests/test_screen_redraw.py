@@ -394,11 +394,12 @@ class FakeClock:
 
 
 def set_activity(h: Harness, label: str, started: float) -> None:
-    h.screen.ui.store.update(lambda s: replace(s, activity=Activity(label, started)))
+    """started 是整個請求開始的時刻（AppState.request_started），不是這個標籤開始的時刻。"""
+    h.screen.ui.store.update(lambda s: replace(s, activity=Activity(label), request_started=started))
 
 
 def clear_activity(h: Harness) -> None:
-    h.screen.ui.store.update(lambda s: replace(s, activity=None))
+    h.screen.ui.store.update(lambda s: replace(s, activity=None, request_started=None))
 
 
 def activity_row(h: Harness) -> str | None:
@@ -466,7 +467,7 @@ def test_activity_row_stays_one_row_and_within_the_width_at_every_width(tmp_path
     with create_pipe_input() as inp:
         screen = FullScreen(workdir=tmp_path, input=inp, output=_Dummy(), clock=clock)
         long_label = "執行 " + "很長的工具名稱" * 6 + "：" + "進度說明" * 8
-        screen.ui.store.update(lambda s: replace(s, activity=Activity(long_label, clock() - 125.0)))
+        screen.ui.store.update(lambda s: replace(s, activity=Activity(long_label), request_started=clock() - 125.0))
         for width in (120, 60, 40, 30, 20, 12, 8, 4, 2):
             screen.transcript.resize(width, 24)
             text = "".join(t for _, t in screen._activity_fragments())
@@ -474,10 +475,33 @@ def test_activity_row_stays_one_row_and_within_the_width_at_every_width(tmp_path
         screen.transcript.resize(30, 24)
         text = "".join(t for _, t in screen._activity_fragments())
         assert text.startswith("· 執行 很長") and "…" in text and text.endswith("(125s)")   # 窄了先丟「Ctrl-C 中斷」，標籤縮短，秒數還在
-        screen.ui.store.update(lambda s: replace(s, activity=Activity("執行 Read", clock() - 125.0)))
+        screen.ui.store.update(lambda s: replace(s, activity=Activity("執行 Read"), request_started=clock() - 125.0))
         screen.transcript.resize(80, 24)
         short = "".join(t for _, t in screen._activity_fragments())
         assert short.endswith("執行 Read… (125s · Ctrl-C 中斷)")
+
+
+def test_the_activity_row_shows_the_time_since_the_request_began_across_label_changes(tmp_path):
+    from prompt_toolkit.output import DummyOutput as _Dummy
+
+    clock = FakeClock()
+    with create_pipe_input() as inp:
+        screen = FullScreen(workdir=tmp_path, input=inp, output=_Dummy(), clock=clock)
+        screen.transcript.resize(80, 24)
+        began = clock()
+        screen.ui.store.update(lambda s: replace(s, activity=Activity("處理中"), request_started=began))
+
+        def shown() -> str:
+            return "".join(t for _, t in screen._activity_fragments())
+
+        clock.now += 7.0
+        assert shown().endswith("處理中… (7.0s · Ctrl-C 中斷)")
+        screen.ui.store.update(lambda s: replace(s, activity=Activity("回覆中")))   # 換階段，計時不歸零
+        clock.now += 8.0
+        assert shown().endswith("回覆中… (15s · Ctrl-C 中斷)")
+        screen.ui.store.update(lambda s: replace(s, activity=Activity("執行 Read")))
+        clock.now += 30.0
+        assert shown().endswith("執行 Read… (45s · Ctrl-C 中斷)")
 
 
 @pytest.mark.asyncio

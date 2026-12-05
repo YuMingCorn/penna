@@ -19,7 +19,7 @@ from ..context.compact import estimate_text, estimate_tokens
 from ..context.session import sessions_dir
 from ..model.dialect import WindowFact
 from ..runtime.agent import Agent
-from .render import bar_style, can_print, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section, usage_bar
+from .render import can_print, context_level, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section, usage_bar
 
 if TYPE_CHECKING:
     from .commands import App
@@ -73,12 +73,14 @@ def _window_source(app: App, window: int) -> str:
     return f"{fmt_k(window)} = {fact.label}" if fact is not None else f"{fmt_k(window)} = AGENT_CONTEXT_TOKENS"
 
 
-def _context_head(c: Console, cur: int, window: int, bar_width: int) -> Text:
+def _context_head(c: Console, cur: int, window: int, bar_width: int, comp) -> Text:
+    """上下文那一列。顏色和狀態列同一套（真正的壓縮門檻 comp.clear_at／summarize_at 的水位）。"""
+    level = context_level(cur, window, comp.clear_at, comp.summarize_at)
     head = Text()
     head.append(f"{fmt_k(cur)} / {fmt_k(window)} tokens", style="bold")
-    head.append(f"  {fmt_pct(cur, window)}", style=bar_style(cur / window) if window else "dim")
+    head.append(f"  {fmt_pct(cur, window)}", style=level)
     head.append("  ")
-    head.append_text(usage_bar(c, cur, window, width=bar_width))
+    head.append_text(usage_bar(c, cur, window, width=bar_width, style=level))
     return head
 
 
@@ -106,7 +108,7 @@ def status_view(app: App, c: Console) -> list[RenderableType]:
         ("任務", f"{agent.services.tasks.open_count()} 個未完成" if agent.services.tasks else "無"),
     ]
     parts: list[RenderableType] = [kv_table(rows)]
-    parts.append(section(c, "上下文", _context_head(c, cur, window, 24), subtitle=_window_source(app, window)))
+    parts.append(section(c, "上下文", _context_head(c, cur, window, 24, agent.effective_compaction()), subtitle=_window_source(app, window)))
     fact = window_fact(agent)
     if fact is not None and fact.warning:
         parts.append(Text(fact.warning, style="yellow"))
@@ -123,7 +125,7 @@ def usage_view(app: App, c: Console) -> list[RenderableType]:
     usage = agent.scope.usage
     t = usage.totals()
 
-    head = _context_head(c, cur, window, min(30, max(12, c.width - 46)))
+    head = _context_head(c, cur, window, min(30, max(12, c.width - 46)), comp)
     rows = [
         ("壓縮門檻", f"清除舊工具輸出 ≥ {fmt_k(comp.clear_at)}，摘要對話 ≥ {fmt_k(comp.summarize_at)}"),
         ("已壓縮", f"{usage.compactions} 次"),

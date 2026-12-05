@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -359,6 +360,7 @@ def micro(lines: int = 10_000) -> dict:
 
     # 狀態列：status_line 組字＋Rich capture＋ANSI 解析（FullScreen._status_fragments 的成本，不含 status_fn 的資料來源）
     from penna.cli.render import status_line
+    from penna.cli.tui_state import Activity, idle
     from penna.context.compact import estimate_tokens
 
     scon = _console(io.StringIO())
@@ -613,7 +615,8 @@ async def drive_app(screen, *, send_key=None, resize=None, status: str = "heavy"
         return loop_t() - t0[0]
 
     # 模擬 amain：串流時段「有請求在跑」（records_history 是「沒有請求在跑」），其餘時間閒置。
-    # 請求執行中狀態列前面多一段「處理中 N…」，N 大約每 0.5 秒變一次；閒置時狀態列固定不變。
+    # 狀態列函式不再帶「處理中 N…」：請求執行中，目前在做什麼由畫面自己的活動列畫（AppState.activity，約 5 Hz 轉圈與計時），
+    # 所以這裡在請求開始時把活動寫進 store、結束時用 idle 清掉，狀態列函式本身整段都回同一行。
     state = {"busy": False}
     screen.records_history = lambda: not state["busy"]
     status_calls: dict[str, int] = {}
@@ -625,10 +628,7 @@ async def drive_app(screen, *, send_key=None, resize=None, status: str = "heavy"
         status_calls[phase] = status_calls.get(phase, 0) + 1
         line = status_line(screen._status_console, task_bits=None, usage=usage,
                            ctx_tokens=estimate_tokens(msgs) if msgs else 23_000, window=128_000)
-        if not state["busy"]:
-            return line
-        busy = Text(f"處理中 {int(rel() / 0.5)}… ", style="yellow")
-        return busy.append_text(line) if line is not None else busy
+        return line
 
     screen.status_fn = status_text
     run_task = asyncio.create_task(screen.run())
@@ -646,6 +646,7 @@ async def drive_app(screen, *, send_key=None, resize=None, status: str = "heavy"
         while rel() < start:
             await asyncio.sleep(0.002)
         state["busy"] = True
+        screen.ui.store.update(lambda s: replace(s, activity=Activity("回覆中"), request_started=time.monotonic()))
         i = 0
         while rel() < end and i < len(chunks):
             due = int((rel() - start) * rate)
@@ -654,6 +655,7 @@ async def drive_app(screen, *, send_key=None, resize=None, status: str = "heavy"
                 i += 1
             await asyncio.sleep(0.002)
         state["busy"] = False
+        screen.ui.store.update(idle)
         sent["chunks"] = i
 
     async def typer() -> None:

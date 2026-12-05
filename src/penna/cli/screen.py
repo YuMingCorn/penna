@@ -762,15 +762,17 @@ class FullScreen:
         return self.ui.store.get().activity is not None
 
     def _activity_fragments(self) -> Fragments:
-        """活動列：`✻ 思考中… (12s · Ctrl-C 中斷)`，永遠一列。已經過的秒數畫的時候才從 started 算，不存。
+        """活動列：`✻ 思考中… (12s · Ctrl-C 中斷)`，永遠一列。已經過的秒數是整個請求的（AppState.request_started），畫的時候才算，不存。
         窄了先丟「Ctrl-C 中斷」，再縮短標籤，最後連秒數都放不下才只剩標籤。"""
-        activity = self.ui.store.get().activity
+        state = self.ui.store.get()
+        activity = state.activity
         if activity is None:
             return []
         width = max(1, self.transcript.width)
         head = f"{SPINNER[self._spin % len(SPINNER)]} "
         label = f"{activity.label}…"
-        elapsed = fmt_elapsed(self.clock() - activity.started)
+        now = self.clock()
+        elapsed = fmt_elapsed(now - (state.request_started if state.request_started is not None else now))
         tail = ""
         for tail in (f" ({elapsed} · Ctrl-C 中斷)", f" ({elapsed})"):
             if get_cwidth(head) + get_cwidth(label) + get_cwidth(tail) <= width:

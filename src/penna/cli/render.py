@@ -117,6 +117,14 @@ def water_style(tokens: int, clear_at: int, summarize_at: int) -> str:
     return "yellow" if tokens >= clear_at else "green"
 
 
+def context_level(tokens: int, window: int, clear_at: int = 0, summarize_at: int = 0) -> str:
+    """上下文百分比與進度條的顏色。狀態列、/usage、/status 都走這一個：同一個 token 數到處同一個顏色。
+    有真正的壓縮門檻就照水位（water_style），沒給就照佔比（bar_style）；沒有視窗就是 dim。"""
+    if window <= 0:
+        return "dim"
+    return water_style(tokens, clear_at, summarize_at) if clear_at > 0 and summarize_at > 0 else bar_style(tokens / window)
+
+
 def usage_bar(console: Console, cur: int, window: int, width: int | None = None, *, style: str | None = None) -> Text:
     """上下文使用條，寬度依終端機自動縮，印不出方塊時用 # 與 .。style 預設照佔比（bar_style），水位條自己給。"""
     if window <= 0:
@@ -184,17 +192,27 @@ def task_status_bits(console: Console, tasks: list) -> list[Text]:
     return [Text("idle", style="dim")]
 
 
+def _crop_cells(line: Text, cells: int) -> None:
+    """就地把 line 截到不超過 cells 格。全形字切在半個的時候直接不要它：Rich 的 truncate 會補一個空白，
+    結尾的 … 前面就多出一格空白。"""
+    keep = len(line.plain)
+    while keep and cell_len(line.plain[:keep]) > cells:
+        keep -= 1
+    line.right_crop(len(line.plain) - keep)
+
+
 def _clip(console: Console, line: Text, width: int) -> None:
     """就地把 line 截到 width 格；印得出 … 就用它結尾，否則用 ...。"""
     if line.cell_len <= width:
         return
     if can_print(console, "…"):
-        line.truncate(width, overflow="ellipsis")
+        _crop_cells(line, width - 1)
+        line.append("…")
     elif width >= 3:
-        line.truncate(width - 3, overflow="crop")
+        _crop_cells(line, width - 3)
         line.append("...", style="dim")
     else:
-        line.truncate(width, overflow="crop")
+        _crop_cells(line, width)
 
 
 MIN_BAR_CELLS = 4    # 狀態列太窄時先把上下文進度條縮到這麼寬，再縮短任務
@@ -230,10 +248,7 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         hint = f"{safe(console, '⏵⏵')} {mode}（Shift+Tab 切換）" if mode != "default" else "Shift+Tab 切換模式"
         segs["hint"] = Text(hint, style="dim" if mode == "default" else "yellow", no_wrap=True)
 
-    level = ""
-    if window > 0:
-        level = (water_style(ctx_tokens, clear_at, summarize_at) if clear_at > 0 and summarize_at > 0
-                 else bar_style(ctx_tokens / window))
+    level = context_level(ctx_tokens, window, clear_at, summarize_at) if window > 0 else ""
 
     def ctx_seg(bar_w: int) -> Text:
         t = Text(no_wrap=True)
@@ -356,10 +371,12 @@ STOP_LABELS = {"end_turn": "完成", "interrupted": "已中斷", "max_turns": "�
 
 
 def _doing(state: AppState, label: str) -> AppState:
-    """lead 現在在做 label。標籤沒變就原樣回傳：沿用 started，狀態也不變，不會通知畫面。"""
+    """lead 現在在做 label。標籤沒變就原樣回傳，狀態不變，不會通知畫面。請求計時只在還沒開始時補上
+    （正常由 begin_request 先記好），換標籤不會讓已經過的秒數歸零。"""
     if state.activity is not None and state.activity.label == label:
         return state
-    return replace(state, activity=Activity(label, time.monotonic()))
+    started = state.request_started if state.request_started is not None else time.monotonic()
+    return replace(state, activity=Activity(label), request_started=started)
 
 
 class Renderer:
@@ -487,7 +504,8 @@ class Renderer:
 
     def begin_request(self) -> None:
         """請求開始：第一輪的 TurnStart 之前還有 hook、壓縮這些不吐字的步驟，活動列先寫「處理中」，不要空白。"""
-        self.ui_store.update(lambda s: _doing(s, "處理中"))
+        now = time.monotonic()
+        self.ui_store.update(lambda s: _doing(replace(s, request_started=now), "處理中"))
 
     def end_request(self) -> None:
         """請求結束（不論怎麼結束）：清掉正在做的事、執行中的工具與等待確認。被中斷的請求不會送出 Done，只靠 Done 清不到。"""

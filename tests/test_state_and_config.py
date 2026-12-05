@@ -114,16 +114,36 @@ def test_renderer_records_what_the_lead_is_doing():
     assert store.get().activity.label == "思考中"
 
 
-def test_a_request_starts_as_processing_and_keeps_the_clock_until_the_label_changes():
+def test_a_request_starts_as_processing_and_the_clock_starts_with_the_request():
     """hook、壓縮這些不吐字的步驟都在第一輪 TurnStart 之前：請求一開始活動列就有「處理中」，計時從請求開始算起。"""
     r, store, notified = make_renderer()
     r.begin_request()
-    first = store.get().activity
-    assert first.label == "處理中" and notified.count == 1
+    first = store.get()
+    assert first.activity.label == "處理中" and first.request_started is not None and notified.count == 1
     r.handle(ev.TurnStart(turn=0))
-    assert store.get().activity is first and notified.count == 1     # 標籤沒變：沿用開始的時間，不重複通知
+    assert store.get() is first and notified.count == 1              # 標籤沒變：狀態不變，不重複通知
     r.end_request()
-    assert store.get() == AppState()
+    assert store.get() == AppState()                                  # 請求結束：活動與計時一起清掉
+
+
+def test_changing_the_label_during_a_request_does_not_restart_the_elapsed_time(monkeypatch):
+    """活動列顯示的是整個請求花了多久，不是目前這個階段花了多久。"""
+    from penna.cli import render as render_mod
+    now = [100.0]
+    monkeypatch.setattr(render_mod.time, "monotonic", lambda: now[0])
+    r, store, _ = make_renderer()
+    r.begin_request()
+    for step, event in enumerate([ev.TurnStart(turn=0), ev.ThinkingDelta(text="a"), ev.TextDelta(text="b"),
+                                  ev.ToolCall(id="c1", name="Read", args={}),
+                                  ev.ToolResult(tool_call_id="c1", name="Read", content="x"), ev.TurnStart(turn=1)]):
+        now[0] += 5.0
+        r.handle(event)
+        assert store.get().request_started == 100.0, (step, event)
+    assert store.get().activity.label == "處理中"
+    r.end_request()
+    now[0] += 1.0
+    r.begin_request()                                                  # 下一次請求從頭算
+    assert store.get().request_started == 131.0
 
 
 def test_a_turn_start_shows_waiting_for_the_model_until_the_first_word_arrives():
@@ -141,16 +161,17 @@ def test_a_turn_start_shows_waiting_for_the_model_until_the_first_word_arrives()
     assert store.get().activity.label == "處理中"
 
 
-def test_the_activity_clock_keeps_running_while_the_label_stays_the_same():
+def test_the_request_clock_is_filled_in_when_the_first_activity_arrives_without_begin_request():
     r, store, notified = make_renderer()
     r.handle(ev.TextDelta(text="a"))
-    first, count = store.get().activity, notified.count
+    first, count = store.get(), notified.count
+    assert first.request_started is not None
     r.handle(ev.TextDelta(text="b"))
     r.end_stream()
     r.handle(ev.TextDelta(text="c"))   # 又一段回覆：標籤沒變
-    assert store.get().activity is first and notified.count == count
+    assert store.get() is first and notified.count == count
     r.handle(ev.ThinkingDelta(text="d"))
-    assert store.get().activity is not first
+    assert store.get().activity.label == "思考中" and store.get().request_started == first.request_started
 
 
 def test_renderer_tracks_running_tools_by_call_id():

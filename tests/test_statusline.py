@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from rich.cells import cell_len
 from rich.console import Console
+from rich.text import Text
 
 from penna.runtime import events as ev
 from penna.cli import render as render_mod
@@ -305,6 +306,29 @@ async def test_new_and_clear_reset_usage_snapshot(tmp_path: Path):
     assert snap_after_clear["last_prompt_tokens"] == 0
 
 
+@pytest.mark.parametrize("view", ["usage_view", "status_view"])
+def test_usage_and_status_color_the_context_bar_with_the_same_water_levels_as_the_status_row(tmp_path: Path, monkeypatch, view):
+    """256k 視窗、64k 清除、100k 摘要：70k 只有 27%，照佔比是綠，照水位已經是黃，和狀態列同一個顏色。"""
+    from types import SimpleNamespace
+    from penna.cli import views
+
+    app = _make_app(tmp_path)
+    monkeypatch.setattr(views, "context_estimate", lambda agent: tokens[0])
+    monkeypatch.setattr(views, "effective_window", lambda agent, cfg=None: 256_000)
+    monkeypatch.setattr(app.agent, "effective_compaction", lambda: SimpleNamespace(clear_at=64_000, summarize_at=100_000))
+    colors = {"green": "\x1b[32m", "yellow": "\x1b[33m", "red": "\x1b[31m"}
+    for tokens_now, level in ((50_000, "green"), (70_000, "yellow"), (120_000, "red")):
+        tokens = [tokens_now]
+        c = Console(file=io.StringIO(), width=100, force_terminal=True, color_system="standard")
+        c.print(*getattr(views, view)(app, c))
+        text = out(c)
+        pct = render_mod.fmt_pct(tokens_now, 256_000)
+        assert f"{colors[level]}  {pct}" in text, (view, tokens_now, level)
+        assert f"{colors[level]}█" in text, (view, tokens_now, level)
+        row = status_line(c, task_bits=None, usage={}, ctx_tokens=tokens_now, window=256_000, clear_at=64_000, summarize_at=100_000)
+        assert {sp.style for sp in row.spans} & set(colors) == {level}      # 狀態列是同一個顏色
+
+
 # ---- E. 狀態列永遠一列：窄了依序丟片段；水位顏色看真正的壓縮門檻 ----------------
 
 def telemetry(width: int, *, mode: str | None = "default", last_s: float = 12.4, tasks: bool = True,
@@ -342,6 +366,25 @@ def test_status_row_keeps_the_context_level_at_every_narrow_width():
     assert "█" in telemetry(60).plain and "(lead)" in telemetry(60).plain       # 60：只縮進度條，任務原樣
     assert "…" in telemetry(40, subject=long_subject).plain                     # 40：進度條縮到底之後才縮短任務
     assert telemetry(24).plain == "⏺ ctx 44% 115.0k/256.0k"                    # 24：連任務都讓出來，水位還在
+
+
+def test_a_clipped_cjk_task_ends_with_the_ellipsis_and_no_stray_space_before_it():
+    """全形字被切在半個的位置時，不能補一個空白在 … 前面（寬度 40、42、44… 都會碰到）。"""
+    subject = "這是一個非常非常非常非常非常非常長的任務標題"
+    clipped = 0
+    for width in range(30, 60):
+        line = telemetry(width, subject=subject)
+        assert cell_len(line.plain) <= width, (width, line.plain)
+        assert " …" not in line.plain and "  " not in line.plain, (width, line.plain)
+        clipped += "…" in line.plain
+    assert clipped > 5
+    assert "這是… · ctx" in telemetry(41, subject=subject).plain and "這是一… · ctx" in telemetry(43, subject=subject).plain
+
+
+def test_a_clipped_cjk_line_on_an_ascii_console_has_no_stray_space_either():
+    c = make_console("ascii", width=20)
+    line = status_line(c, task_bits=[Text("這是一個非常非常非常非常長的任務標題")], usage={}, ctx_tokens=0, window=0)
+    assert line.plain.endswith("...") and cell_len(line.plain) <= 20 and " ..." not in line.plain
 
 
 def test_status_row_shows_the_mode_only_when_asked_and_names_a_non_default_mode():

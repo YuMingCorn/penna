@@ -23,8 +23,8 @@ def counted(store: AppStateStore) -> list[int]:
     return count
 
 
-def doing(label: str, started: float = 1.0):
-    return lambda s: replace(s, activity=Activity(label, started))
+def doing(label: str):
+    return lambda s: replace(s, activity=Activity(label))
 
 
 def asking(reason: str):
@@ -34,14 +34,14 @@ def asking(reason: str):
 
 def test_a_new_store_starts_empty():
     assert AppStateStore().get() == AppState(activity=None, tools=(), approval=None)
-    first = AppState(activity=Activity("回覆中", 1.0))
+    first = AppState(activity=Activity("回覆中"))
     assert AppStateStore(first).get() is first
 
 
 def test_the_state_cannot_be_changed_in_place():
     state = AppStateStore().get()
     with pytest.raises(dataclasses.FrozenInstanceError):
-        state.activity = Activity("x", 0.0)     # type: ignore[misc]
+        state.activity = Activity("x")     # type: ignore[misc]
 
 
 def test_an_update_that_changes_nothing_notifies_nobody():
@@ -78,7 +78,7 @@ def test_the_listener_can_be_replaced_or_removed():
 
 
 def test_idle_clears_what_belongs_to_one_request():
-    busy = AppState(Activity("執行 Bash", 1.0), (RunningTool("c1", "Bash", "lead"),), Approval("p1", "lead", "Bash", "r"))
+    busy = AppState(Activity("執行 Bash"), 1.0, (RunningTool("c1", "Bash", "lead"),), Approval("p1", "lead", "Bash", "r"))
     assert idle(busy) == AppState()
 
 
@@ -93,7 +93,7 @@ async def test_an_update_from_another_thread_is_applied_on_the_loop_thread():
 
     def change(s: AppState) -> AppState:
         ran_on.append(threading.get_ident())
-        return replace(s, activity=Activity("回覆中", 1.0))
+        return replace(s, activity=Activity("回覆中"))
 
     worker = threading.Thread(target=lambda: store.update(change))
     worker.start()
