@@ -279,16 +279,8 @@ def spelling_cases(rule_tool: str):
         yield pytest.param(rule_tool, "secrets/**", spelling, id=f"{rule_tool}-directory-{spelling}")
 
 
-CASE_SENSITIVE_ONLY_GAPS = {("*.py", "NEW.PY"), ("*.py", "New.Py"), ("secrets/**", "SECRETS/x.txt"),
-                            ("secrets/**", "Secrets/X.TXT")}
-
-
 def case_param(spec: str, spelling: str, tool_name: str):
-    marks = [pytest.mark.xfail(strict=True, reason=(
-        "rule globs are matched case-sensitively although the file system is not, so a different spelling of the "
-        "same new path skips the deny rule (permission/engine.py:130-149 and 344-345, regex without IGNORECASE)"))] \
-        if (spec, spelling) in CASE_SENSITIVE_ONLY_GAPS else []
-    return pytest.param(spec, spelling, tool_name, marks=marks, id=f"{tool_name}-{spec}-{spelling}")
+    return pytest.param(spec, spelling, tool_name, id=f"{tool_name}-{spec}-{spelling}")
 
 
 @pytest.mark.skipif(sys.platform not in ("win32", "darwin"), reason="case-insensitive file systems only")

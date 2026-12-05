@@ -172,8 +172,6 @@ def test_web_state_machine_holds_for_every_operation_sequence_with_distinct_card
     assert explore(UNIQUE_ASKS, ALL_CHECKS).found == {}
 
 
-@pytest.mark.xfail(strict=True, reason="two cards with one tool_call_id overwrite each other in WebApp.pending "
-                                       "(cli/web.py:279, 285): the first card can never be answered")
 def test_cards_sharing_a_tool_call_id_are_each_reachable():
     assert explore(SHARED_ID_ASKS, {"cards_reachable"}).found == {}
 
@@ -195,8 +193,6 @@ def test_a_second_ask_is_refused_while_the_first_runs_when_drain_does_not_suspen
     assert probe.max_active == 1
 
 
-@pytest.mark.xfail(strict=True, reason="WebApp._ask checks self.running, then awaits writer.drain() before assigning "
-                                       "self.running (cli/web.py:303-322): a back-pressured socket admits two runs")
 def test_a_second_ask_is_refused_while_the_first_runs_when_drain_suspends():
     probe, tasks = asyncio.run(start_two_asks_without_yielding(drain_suspends=True))
     assert probe.max_active == 1
