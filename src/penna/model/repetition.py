@@ -81,13 +81,7 @@ class RepetitionDetector:
         self._max_line_repeats = max(2, cfg.max_line_repeats)
         self._block_repeats = max(self._max_repeats, self._max_line_repeats)
         self._tail_cap = self._window * self._block_repeats
-        self._states: dict[str, _ChannelState] = {}
-        self.last_alert: RepetitionAlert | None = None
-        self.reset()
-
-    def reset(self) -> None:
-        self._states = {ch: _ChannelState() for ch in CHANNELS}
-        self.last_alert = None
+        self._states: dict[str, _ChannelState] = {ch: _ChannelState() for ch in CHANNELS}
 
     def feed(self, channel: Channel, delta: str) -> RepetitionAlert | None:
         """餵入一段增量；偵測到迴圈時回傳 `RepetitionAlert`，否則回傳 None。"""
@@ -99,12 +93,9 @@ class RepetitionDetector:
         state.total_chars += len(delta)
         state.tail = (state.tail + delta)[-self._tail_cap:]
 
-        alert = (self._check_lines(channel, state, delta)
-                 or self._check_phrase(channel, state)
-                 or self._check_runaway(channel, state))
-        if alert is not None:
-            self.last_alert = alert
-        return alert
+        return (self._check_lines(channel, state, delta)
+                or self._check_phrase(channel, state)
+                or self._check_runaway(channel, state))
 
     def _check_runaway(self, channel: Channel, state: _ChannelState) -> RepetitionAlert | None:
         limit = self.config.max_channel_chars

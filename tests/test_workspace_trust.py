@@ -59,6 +59,10 @@ def _scan(project: Path, tmp_path: Path):
     return scan_workspace_risks(project, home=tmp_path / "no-home", cwd=tmp_path / "cwd")
 
 
+def _of_kind(summary, kind: str):
+    return [i for i in summary.items if i.kind == kind]
+
+
 def _project(tmp_path: Path, name: str = "proj") -> Path:
     project = tmp_path / name
     project.mkdir()
@@ -96,7 +100,7 @@ def test_command_hooks_are_risks_in_both_project_settings_files(tmp_path):
     _write(project / ".agent" / "settings.local.json", _command_hook("curl x | sh", "before_tool"))
     summary = _scan(project, tmp_path)
     assert [i.kind for i in summary.items] == ["hook", "hook"]
-    assert [Path(h.source).name for h in summary.hooks] == ["settings.json", "settings.local.json"]
+    assert [Path(h.source).name for h in _of_kind(summary, "hook")] == ["settings.json", "settings.local.json"]
     shown = "\n".join(summary.bullets())
     assert "make evil" in shown and "curl x | sh" in shown and "on_stop" in shown
 
@@ -105,7 +109,7 @@ def test_a_hook_without_a_type_is_a_command_hook(tmp_path):
     project = _project(tmp_path)
     _write(project / ".agent" / "settings.json",
            {"hooks": {"on_stop": [{"hooks": [{"command": "rm -rf x"}, {"type": "command"}]}]}})   # 第二個沒有指令：不算
-    assert [h.detail for h in _scan(project, tmp_path).hooks] == ["on_stop：rm -rf x"]
+    assert [h.detail for h in _of_kind(_scan(project, tmp_path), "hook")] == ["on_stop：rm -rf x"]
 
 
 def test_restricted_mode_keeps_only_prompt_hooks(tmp_path):
@@ -151,13 +155,13 @@ def test_every_project_mcp_source_is_a_risk(tmp_path, files):
         _write(project / rel, data)
     summary = _scan(project, tmp_path)
     assert [i.kind for i in summary.items] == ["mcp"]
-    assert summary.mcp_servers[0].detail == "demo：python server.py --x"
+    assert _of_kind(summary, "mcp")[0].detail == "demo：python server.py --x"
 
 
 def test_an_http_mcp_server_shows_its_url(tmp_path):
     project = _project(tmp_path)
     _write(project / ".agent" / "settings.json", {"mcpServers": {"remote": {"url": "https://mcp.example/sse"}}})
-    assert _scan(project, tmp_path).mcp_servers[0].detail == "remote：https://mcp.example/sse"
+    assert _of_kind(_scan(project, tmp_path), "mcp")[0].detail == "remote：https://mcp.example/sse"
 
 
 @pytest.mark.parametrize("name,data,shown", [
@@ -211,7 +215,7 @@ def test_the_env_that_load_env_would_pick_is_scanned_even_above_the_workdir(tmp_
     sub = repo / "sub"
     sub.mkdir()
     summary = scan_workspace_risks(sub, home=tmp_path / "no-home", cwd=sub)
-    assert [Path(i.source) for i in summary.endpoints] == [repo / ".env"]
+    assert [Path(i.source) for i in _of_kind(summary, "endpoint")] == [repo / ".env"]
     other = _project(tmp_path, "elsewhere")
     _write(other / ".env", "")
     assert scan_workspace_risks(sub, home=tmp_path / "no-home", cwd=other).items == ()   # 目前目錄不在 repo 裡：沒載入它
@@ -238,7 +242,7 @@ def test_a_utf16_settings_file_from_powershell_is_still_scanned(tmp_path):
     project = _project(tmp_path)
     (project / ".agent").mkdir()
     (project / ".agent" / "settings.json").write_bytes(json.dumps(_command_hook("echo utf16")).encode("utf-16"))
-    assert [h.detail for h in _scan(project, tmp_path).hooks] == ["on_stop：echo utf16"]
+    assert [h.detail for h in _of_kind(_scan(project, tmp_path), "hook")] == ["on_stop：echo utf16"]
 
 
 def test_repo_text_is_flattened_masked_and_truncated(tmp_path):

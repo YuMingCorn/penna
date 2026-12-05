@@ -45,7 +45,6 @@ def test_phrase_loop_fires_exactly_at_max_repeats():
     alert = d.feed("text", PHRASE)
     assert alert is not None
     assert (alert.channel, alert.reason, alert.pattern, alert.repeat_count) == ("text", "phrase_loop", PHRASE, 4)
-    assert d.last_alert is alert
 
 
 @pytest.mark.parametrize("unit", [
@@ -255,16 +254,6 @@ def test_disabled_config_never_alerts():
     d = RepetitionDetector(RepetitionConfig(enabled=False, max_channel_chars=100))
     for channel in CHANNELS:
         assert _feed_all(d, channel, PHRASE * 200 + "Same line again here.\n" * 50, 7) is None
-    assert d.last_alert is None
-
-
-def test_reset_clears_buffers_and_last_alert():
-    d = RepetitionDetector()
-    assert _feed_all(d, "text", PHRASE * 10, len(PHRASE)) is not None
-    d.reset()
-    assert d.last_alert is None
-    for _ in range(3):
-        assert d.feed("text", PHRASE) is None
 
 
 def test_empty_delta_and_unknown_channel():
@@ -338,15 +327,14 @@ def _assert_clean_abort(events: list[ev.Event], resp: _FakeStream, m: OpenAIMode
     assert isinstance(events[-1], StreamDone) and events[-1].finish_reason == REPETITION_ABORT == "repetition_abort"
     assert isinstance(events[-2], ev.Notice) and channel in events[-2].text
     assert sum(isinstance(e, StreamDone) for e in events) == 1
-    assert m.last_repetition_alert is not None and m.last_repetition_alert.channel == channel
-    assert m.last_finish_reason == REPETITION_ABORT
+    assert events[-1].alert is not None and events[-1].alert.channel == channel
 
 
 def test_openai_model_default_and_custom_config():
     assert _model([]).repetition_config == RepetitionConfig()
     custom = RepetitionConfig(max_repeats=8)
     m = _model([], custom)
-    assert m.repetition_config is custom and m.last_repetition_alert is None
+    assert m.repetition_config is custom
 
 
 @pytest.mark.asyncio
@@ -357,7 +345,7 @@ async def test_stream_aborts_text_loop_without_yielding_trigger_delta():
     _assert_clean_abort(events, resp, m, "text")
     text_deltas = [e for e in events if isinstance(e, ev.TextDelta)]
     assert len(text_deltas) == resp.pulls - 1  # 觸發中止的那段增量不往外送
-    assert m.last_repetition_alert.reason == "phrase_loop"
+    assert events[-1].alert.reason == "phrase_loop"
     assert "重複迴圈" in events[-2].text
 
 
@@ -407,7 +395,7 @@ async def test_stream_aborts_runaway_length_with_length_notice():
     m = _model([resp], RepetitionConfig(max_channel_chars=300))
     events = await _collect(m)
     _assert_clean_abort(events, resp, m, "text")
-    assert m.last_repetition_alert.reason.startswith("runaway")
+    assert events[-1].alert.reason.startswith("runaway")
     assert "長度超過上限" in events[-2].text and "重複迴圈" not in events[-2].text
     assert sum(len(e.text) for e in events if isinstance(e, ev.TextDelta)) <= 300
 
@@ -417,24 +405,13 @@ async def test_next_stream_resets_alert():
     loop = _FakeStream(lambda i: _chunk(content=PHRASE))
     clean = _FakeStream(lambda i: _chunk(content=f"answer part {i}. "), limit=5)
     m = _model([loop, clean])
-    await _collect(m)
-    assert m.last_repetition_alert is not None
+    first = await _collect(m)
+    assert isinstance(first[-1], StreamDone) and first[-1].alert is not None
     events = await _collect(m)
-    assert m.last_repetition_alert is None and m.last_finish_reason is None
     assert "".join(e.text for e in events if isinstance(e, ev.TextDelta)) == "".join(
         f"answer part {i}. " for i in range(5))
     assert not any(isinstance(e, (StreamDone, ev.Notice)) for e in events)
     assert clean.pulls == 5 and clean.closed
-
-
-@pytest.mark.asyncio
-async def test_alert_reset_even_when_request_fails():
-    m = _model([_FakeStream(lambda i: _chunk(content=PHRASE)), RuntimeError("server down")])
-    await _collect(m)
-    assert m.last_repetition_alert is not None
-    with pytest.raises(RuntimeError):
-        await _collect(m)
-    assert m.last_repetition_alert is None
 
 
 @pytest.mark.asyncio
@@ -444,7 +421,7 @@ async def test_disabled_config_passes_loop_through():
     events = await _collect(m)
     assert sum(isinstance(e, ev.TextDelta) for e in events) == 30
     assert not any(isinstance(e, (StreamDone, ev.Notice)) for e in events)
-    assert m.last_repetition_alert is None and resp.pulls == 30
+    assert resp.pulls == 30
 
 
 @pytest.mark.asyncio

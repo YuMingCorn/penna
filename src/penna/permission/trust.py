@@ -63,18 +63,6 @@ class WorkspaceRiskSummary:
     items: tuple[RiskItem, ...] = ()
 
     @property
-    def hooks(self) -> tuple[RiskItem, ...]:
-        return tuple(i for i in self.items if i.kind == "hook")
-
-    @property
-    def mcp_servers(self) -> tuple[RiskItem, ...]:
-        return tuple(i for i in self.items if i.kind == "mcp")
-
-    @property
-    def endpoints(self) -> tuple[RiskItem, ...]:
-        return tuple(i for i in self.items if i.kind == "endpoint")
-
-    @property
     def has_risks(self) -> bool:
         return bool(self.items)
 

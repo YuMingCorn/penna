@@ -372,19 +372,12 @@ PROFILE_REGISTRY: dict[str, ProfileRow] = {
 
 
 def _profile_from_env() -> dict[str, Any]:
-    """登錄表每個欄位讀自己的環境變數（型別跟 local 預設一樣，bool 要先於 int 判斷）；
+    """登錄表每個欄位讀自己的環境變數（型別跟 local 預設一樣：bool 或 int，bool 要先於 int 判斷）；
     沒設就是 local 預設，apply_model_profile 之後再依模型類型換掉沒有明確設定的。"""
     out: dict[str, Any] = {}
     for field, row in PROFILE_REGISTRY.items():
         default = row.local
-        if isinstance(default, bool):
-            out[field] = env_bool(row.env, default)
-        elif isinstance(default, int):
-            out[field] = env_int(row.env, default)
-        elif isinstance(default, float):
-            out[field] = env_float(row.env, default)
-        else:
-            out[field] = env_str(row.env, default)
+        out[field] = env_bool(row.env, default) if isinstance(default, bool) else env_int(row.env, default)
     return out
 
 

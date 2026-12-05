@@ -287,10 +287,8 @@ class OpenAIModel:
         self.pending_notices: list[Notice] = []        # 背景任務與拒收參數留下、還沒送出的通知；由 loop 在下一輪開始時取走
         self._stream_usage = True
         self.rejected_params: set[str] = set()       # 這個模型回 400 說不接受的取樣參數：之後的請求都不帶（換模型或伺服器就重來）
-        # 邊緣模型重複輸出防護；最近一次串流的結束原因與重複警示供呼叫端檢查
+        # 邊緣模型重複輸出防護；偵測到迴圈時由 StreamDone 帶出警示
         self.repetition_config = repetition_config or RepetitionConfig()
-        self.last_repetition_alert: RepetitionAlert | None = None
-        self.last_finish_reason: str | None = None
 
     @property
     def semaphore(self) -> ResizableSemaphore:
@@ -658,8 +656,6 @@ class OpenAIModel:
     async def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
                      sampling: Sampling | None = None) -> AsyncIterator[Event]:
         """sampling：這次呼叫的取樣覆寫（角色層），疊在模型自己的取樣設定上。"""
-        self.last_repetition_alert = None
-        self.last_finish_reason = None
         await self.resolve_name()
         async with self.semaphore:
             effective = sampling.over(self.sampling) if sampling is not None else self.sampling
@@ -698,8 +694,6 @@ class OpenAIModel:
                 cache_n = timings["cache_n"]
             choice = (chunk.get("choices") or [None])[0]
             delta = choice.get("delta") if choice else None
-            if choice and choice.get("finish_reason"):
-                self.last_finish_reason = choice["finish_reason"]
             if delta:
                 reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                 if reasoning:
@@ -732,8 +726,6 @@ class OpenAIModel:
             yield _usage_event(usage, cache_n)
         if alert is not None:
             # 迴圈中止：不再讀串流（stream() 會關掉連線讓伺服器停止生成）、不 flush 殘餘內容、不抽 inline 工具呼叫
-            self.last_repetition_alert = alert
-            self.last_finish_reason = REPETITION_ABORT
             if alert.reason.startswith("runaway"):
                 notice = f"模型輸出長度超過上限（{alert.channel}：{alert.reason}），已中止這次串流。"
             else:

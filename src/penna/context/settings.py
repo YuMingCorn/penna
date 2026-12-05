@@ -97,7 +97,6 @@ class Settings:
     skill_paths: list[Path] = field(default_factory=list)
     post_edit_checks: list[tuple[str, Any]] = field(default_factory=list)   # (來源路徑, postEditChecks 原始值)
     mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
-    sources: list[Path] = field(default_factory=list)
     hooks: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     config: dict[str, Any] = field(default_factory=dict)
@@ -526,13 +525,11 @@ def load_settings(workdir: Path, home: Path | None = None, managed: Path | None 
             if scope == "managed":
                 _fail_closed(s, f"{path}: {e}")
             continue
-        s.sources.append(path)
         s.skipped.extend(skipped)
     mcp_file = Path(workdir) / ".agent" / "mcp.json"
     if mcp_file.is_file():
         try:
             mdata = _read_json(mcp_file)
-            s.sources.append(mcp_file)
             raw_mcp = mdata.get("mcpServers") if isinstance(mdata, dict) else None
             if raw_mcp is None and isinstance(mdata, dict):
                 raw_mcp = mdata
