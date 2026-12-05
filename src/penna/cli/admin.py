@@ -16,7 +16,7 @@ from rich.text import Text
 from ..context.config import mask_url_password
 from ..context.settings import legacy_managed_settings_path, load_settings, managed_settings_path
 from ..runtime.audit import AuditLog
-from ..tools.spreadsheet import sibling_temp
+from ..utils.temp_files import sibling_temp
 
 USAGE = "用法：penna admin check [管理員設定檔路徑]（不給路徑時檢查 IT 固定的位置）"
 _SECRET_ENDINGS = ("key", "token", "secret", "password")   # api_key 要遮；context_tokens、max_tokens 不用

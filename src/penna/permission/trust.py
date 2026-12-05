@@ -25,6 +25,7 @@ from pathlib import Path
 from ..context.config import user_config_dir, user_env_path
 from ..context.settings import RiskItem, clean_detail, load_settings
 from ..utils.file_lock import file_lock
+from ..utils.temp_files import sibling_temp
 
 TRUST_SCHEMA_VERSION = 1
 TRUST_FILE_NAME = "trust.json"
@@ -196,15 +197,17 @@ class TrustStore:
         return normalize_dir(workdir) in self._trusted
 
     def _write(self, trusted: list[str]) -> bool:
-        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")   # 行程各用自己的暫存檔，不互相蓋掉
+        tmp: Path | None = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = sibling_temp(self.path.parent)   # 每次建一個新的暫存檔，行程之間不互相蓋掉
             payload = {"version": TRUST_SCHEMA_VERSION, "trusted": trusted}
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             os.replace(tmp, self.path)
             return True
         except OSError:
-            tmp.unlink(missing_ok=True)
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
             return False
 
     def _update(self, change) -> bool:

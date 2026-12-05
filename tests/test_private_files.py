@@ -92,7 +92,6 @@ def test_trace_files_are_unreadable_by_other_users(tmp_path, permissive_umask):
 
 
 @posix_only
-@pytest.mark.xfail(strict=True, reason="context/settings.py writes settings.local.json with the default umask")
 def test_the_saved_api_key_file_is_owner_only(tmp_path, permissive_umask):
     path = tmp_path / ".agent" / "settings.local.json"
     assert save_local_model_settings(path, api_key="sk-abcdefghijklmnop")
@@ -105,3 +104,20 @@ def test_the_session_transcript_is_owner_only(tmp_path, permissive_umask):
     session = Session.create(tmp_path)
     session.append({"role": "user", "content": "paste of a private file"})
     assert group_and_other_bits(session.path) == 0
+
+
+def test_settings_local_json_is_written_through_an_owner_only_temp_file(tmp_path, requested_file_modes):
+    path = tmp_path / ".agent" / "settings.local.json"
+    assert save_local_model_settings(path, api_key="sk-abcdefghijklmnop")
+    temp_modes = [mode for name, mode in requested_file_modes if Path(name).parent == path.parent and name.endswith(".tmp")]
+    assert temp_modes == [PRIVATE_FILE_MODE]
+
+
+@posix_only
+def test_an_existing_world_readable_settings_file_becomes_owner_only(tmp_path, permissive_umask):
+    path = tmp_path / ".agent" / "settings.local.json"
+    path.parent.mkdir()
+    path.write_text("{}", encoding="utf-8")
+    path.chmod(0o644)
+    assert save_local_model_settings(path, api_key="sk-abcdefghijklmnop")
+    assert group_and_other_bits(path) == 0

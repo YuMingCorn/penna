@@ -15,13 +15,13 @@ import json
 import os
 import re
 import sys
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
 
 from ..permission.modes import MODE_ALIASES, UNPROMPTED_MODES
 from ..utils.file_lock import file_lock
+from ..utils.temp_files import sibling_temp
 from .config import CONFIG_SPECS, RETIRED_CONFIG_KEYS, mask_url_password
 
 Scope = Literal["user", "project", "local"]
@@ -578,13 +578,12 @@ def _mutate_json_file(path: Path, mutate: Callable[[dict[str, Any]], bool]) -> b
 
 
 def _replace_with_text(path: Path, text: str) -> None:
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".tmp")
+    tmp = sibling_temp(path.parent, ".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as tmp:
-            tmp.write(text)
-        os.replace(tmp_name, path)
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
     except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
         raise
 
 
