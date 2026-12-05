@@ -454,6 +454,9 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     renderer = Renderer(console, show_thinking=cfg.show_thinking, window=lambda: effective_window(agent, cfg),
                         context_fn=lambda: context_estimate(agent),
                         ui_store=screen.ui.store if screen is not None else None)
+    if screen is not None:   # 全螢幕：每次工具呼叫是對話紀錄裡一張就地更新的卡片，Ctrl+O 展開或收合最新一張被截短的
+        renderer.card_sink = screen.put_card
+        screen.on_toggle_expand = renderer.toggle_latest_card
     interrupter = RequestInterrupter()
     router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=agent.scope.workdir,
                          history_size=cfg.history_size)

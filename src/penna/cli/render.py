@@ -26,10 +26,13 @@ from rich.text import Text
 from ..runtime import events as ev
 from ..tools.ask_user import call_headers, result_summary
 from .theme import ACCENT      # 定義在 theme.py；其他模組照舊從這裡匯入 ACCENT
-from .tui_state import Activity, AppState, AppStateStore, Approval, RunningTool, idle
+from .tui_state import (Activity, AppState, AppStateStore, Approval, RunningTool, ToolCard, cancel_running, idle, put_card,
+                        toggle_expanded)
 
 RESULT_PREVIEW_LINES = 4
 DIFF_PREVIEW_LINES = 16
+CARD_EXPANDED_LINES = 400   # 展開後最多畫幾行，再多的標明沒畫幾行
+BAD_ARGS = "格式錯誤的參數"   # 卡片標題的括號裡放這個字，表示模型給的參數解析不出來（標紅）
 ARG_PREVIEW_CHARS = 80
 
 # 印不出方塊／符號字元的終端機（例如舊版 cmd 的 cp950）改用 ASCII 對應字。
@@ -65,6 +68,11 @@ def can_print(target: str | Console | None, ch: str) -> bool:
             v = False
         _CAN_PRINT[key] = v
     return v
+
+
+def glyph(target: str | Console | None, ch: str) -> str:
+    """圖示字元（⏺ ⎿ ✻ …）：終端機印不出來時換成 ASCII 對應字。"""
+    return ch if can_print(target, ch) else _GLYPH_FALLBACK.get(ch, "?")
 
 
 def safe(target: str | Console | None, text: str) -> str:
@@ -338,6 +346,86 @@ def fmt_args(args: dict) -> str:
     return s if len(s) <= ARG_PREVIEW_CHARS else s[: ARG_PREVIEW_CHARS - 1] + "…"
 
 
+def classify_result(e: ev.ToolResult) -> tuple[str, bool]:
+    """(要顯示的內容, 是不是 diff)。AskUser 的回答已經由回答者印在畫面上，只留一行摘要；diff 要沒出錯、
+    開頭幾行有 +++ 檔頭、而且有 @@ 區段標頭。"""
+    content = e.content
+    if e.name == "AskUser" and (summary := result_summary(e.content)):
+        content = summary
+    lines = content.strip().splitlines() or ["(no output)"]
+    is_diff = (not e.is_error and any(ln.startswith("+++ ") for ln in lines[:4])
+               and any(ln.startswith("@@") for ln in lines))
+    return content, is_diff
+
+
+def output_lines(content: str, is_diff: bool) -> list[str]:
+    """工具輸出的行；diff 去掉每個檔案的檔頭。空輸出是一行 (no output)。"""
+    lines = content.strip().splitlines() or ["(no output)"]
+    return strip_diff_headers(lines) if is_diff else lines
+
+
+def result_rows(console: Console, lines: list[str], *, is_diff: bool, is_error: bool, limit: int,
+                chars: int, left_out: str = "另 {n} 行",
+                hint: str = "") -> tuple[list[tuple[str, str]], tuple[str, str] | None]:
+    """工具結果要畫的 (文字, 樣式)：前 limit 行，以及行數超過時「另 N 行」那一行（沒超過是 None）。
+    卡片與非卡片模式的終端機輸出共用，兩邊的字一樣。"""
+    mark = safe(console, "✗ ") if is_error else ""
+    rows = []
+    for i, ln in enumerate(lines[:limit]):
+        pre = f"  {glyph(console, '⎿')} " if i == 0 else "    "
+        style = "red" if is_error else (diff_line_style(ln) if is_diff and i else "dim")
+        rows.append((pre + mark + ln, style))
+    more = None
+    if len(lines) > limit:
+        more = (f"    {glyph(console, '…')} {left_out.format(n=len(lines) - limit)}（共 {fmt_n(chars)} 字）{hint}", "dim")
+    return rows, more
+
+
+def is_cut(card: ToolCard, preview_lines: int = RESULT_PREVIEW_LINES, diff_lines: int = DIFF_PREVIEW_LINES) -> bool:
+    """這張卡片的輸出被截短了嗎（Ctrl+O 才有東西可以展開）。執行中與已中斷的卡片沒有輸出。"""
+    if card.state not in ("success", "error"):
+        return False
+    return len(output_lines(card.content, card.is_diff)) > (diff_lines if card.is_diff else preview_lines)
+
+
+CARD_STATE_STYLE = {"running": "yellow", "success": "green", "error": "red", "canceled": "dim"}
+
+
+def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines: int = RESULT_PREVIEW_LINES,
+              diff_lines: int = DIFF_PREVIEW_LINES) -> Text:
+    """一張工具卡片的完整文字：標題（⏺ 的顏色看狀態），再來是結果（和非卡片模式同一個格式）、執行中或已中斷。
+    輸出被截短時「另 N 行」那一行帶（Ctrl+O 展開）；展開時畫到 CARD_EXPANDED_LINES 行，並帶（Ctrl+O 收合）。"""
+    t = Text()
+    t.append(glyph(console, "⏺") + " ", style=CARD_STATE_STYLE[card.state])
+    t.append(("" if card.agent == "lead" else f"[{card.agent}] ") + card.name, style="bold cyan")
+    if card.args_summary == BAD_ARGS:
+        t.append(f"({BAD_ARGS})", style="red")
+    else:
+        t.append(f"({card.args_summary})")
+    body: list[tuple[str, str]] = []
+    if card.state == "running":
+        body.append((f"  {glyph(console, '⎿')} 執行中…" + (f" {card.progress}" if card.progress else ""), "dim"))
+    elif card.state == "canceled":
+        body.append((f"  {glyph(console, '⎿')} 已中斷", "dim"))
+    else:
+        lines = output_lines(card.content, card.is_diff)
+        cut = len(lines) > (diff_lines if card.is_diff else preview_lines)
+        error = card.state == "error"
+        if expanded and cut:
+            body, more = result_rows(console, lines, is_diff=card.is_diff, is_error=error, limit=CARD_EXPANDED_LINES,
+                                     chars=len(card.content), left_out="另 {n} 行未顯示", hint="（Ctrl+O 收合）")
+            more = more or (f"    {glyph(console, '…')} 已全部展開（共 {fmt_n(len(card.content))} 字）（Ctrl+O 收合）", "dim")
+        else:
+            body, more = result_rows(console, lines, is_diff=card.is_diff, is_error=error, chars=len(card.content),
+                                     limit=diff_lines if card.is_diff else preview_lines, hint="（Ctrl+O 展開）")
+        if more is not None:
+            body.append(more)
+    for text, style in body:
+        t.append("\n")
+        t.append(text, style=style)
+    return t
+
+
 class JsonOutput:
     """-p 的機器可讀輸出：stream=True 每個事件一行 JSON；否則結束時只印一個 result 物件。"""
 
@@ -397,6 +485,10 @@ class Renderer:
         self.context_fn = context_fn
         self.status_fn = status_fn
         self.status_sink: Callable[[Text], bool] | None = None   # 回傳 True 表示狀態列已由別處畫了（輸入框的工具列）
+        # 全螢幕接上它：工具呼叫變成一張卡片，用 (卡片 id, 卡片文字) 新增或就地更新；沒接上（--no-tui、-p）就照舊逐行印
+        self.card_sink: Callable[[str, Text], None] | None = None
+        self._card_seq = 0
+        self._call_cards: dict[str, str] = {}   # 還沒回結果的工具呼叫：tool_call_id → 卡片 id
         self.on_event = on_event
         self.ui_store = ui_store if ui_store is not None else AppStateStore()
         self._kind: str | None = None
@@ -485,8 +577,44 @@ class Renderer:
         self._line(text, style)
 
     def _g(self, ch: str) -> str:
-        """圖示字元（⏺ ⎿ ✻ …）：終端機印不出來時換成 ASCII 對應字。"""
-        return ch if can_print(self.console, ch) else _GLYPH_FALLBACK.get(ch, "?")
+        return glyph(self.console, ch)
+
+    def _show_card(self, card: ToolCard) -> None:
+        expanded = card.id in self.ui_store.get().expanded
+        self.card_sink(card.id, card_text(self.console, card, expanded, preview_lines=self.result_preview_lines,
+                                          diff_lines=self.diff_preview_lines))
+
+    def _set_card(self, card: ToolCard) -> None:
+        self.ui_store.update(put_card(card))
+        self._show_card(card)
+
+    def _card_for(self, tool_call_id: str) -> ToolCard | None:
+        card_id = self._call_cards.get(tool_call_id)
+        return next((c for c in reversed(self.ui_store.get().cards) if c.id == card_id), None) if card_id else None
+
+    def toggle_latest_card(self) -> bool:
+        """Ctrl+O：展開或收合最新一張輸出被截短的卡片，回傳有沒有這樣的卡片。"""
+        if self.card_sink is None:
+            return False
+        card = next((c for c in reversed(self.ui_store.get().cards)
+                     if is_cut(c, self.result_preview_lines, self.diff_preview_lines)), None)
+        if card is None:
+            return False
+        self.ui_store.update(toggle_expanded(card.id))
+        self._show_card(card)
+        return True
+
+    def _cancel_running_cards(self) -> None:
+        """請求結束了還在執行中的卡片：結果不會再來，標成已中斷並更新畫面上那一塊。被中斷的請求不會送出 Done，所以 end_request 也要做。"""
+        self._call_cards.clear()
+        if self.card_sink is None:
+            return
+        running = {c.id for c in self.ui_store.get().cards if c.state == "running"}
+        if running:
+            self.ui_store.update(cancel_running)
+            for card in self.ui_store.get().cards:
+                if card.id in running:
+                    self._show_card(card)
 
     def end_stream(self) -> None:
         hidden = self._thinking_chars if self._kind == "thinking" and not self.show_thinking else 0
@@ -510,6 +638,7 @@ class Renderer:
     def end_request(self) -> None:
         """請求結束（不論怎麼結束）：清掉正在做的事、執行中的工具與等待確認。被中斷的請求不會送出 Done，只靠 Done 清不到。"""
         self.ui_store.update(idle)
+        self._cancel_running_cards()
 
     def _prefix(self, agent: str) -> str:
         return "" if agent == "lead" else f"[{agent}] "
@@ -548,35 +677,47 @@ class Renderer:
             tool = RunningTool(e.id, e.name, e.agent)
             update(lambda s: _doing(replace(s, tools=(*(t for t in s.tools if t.id != e.id), tool)),
                                     f"執行 {self._prefix(e.agent)}{e.name}"))
-            line = Text()
-            line.append(self._g("⏺") + " ", style="green")
-            line.append(self._prefix(e.agent) + e.name, style="bold cyan")
-            if "_raw" in e.args:
-                line.append("(格式錯誤的參數)", style="red")
-            else:   # AskUser 的參數是一大包問題：只顯示各題的標題
-                line.append(f"({(call_headers(e.args) if e.name == 'AskUser' else '') or fmt_args(e.args)})")
-            self.console.print(line, soft_wrap=True)
+            # AskUser 的參數是一大包問題：只顯示各題的標題
+            summary = (BAD_ARGS if "_raw" in e.args
+                       else (call_headers(e.args) if e.name == "AskUser" else "") or fmt_args(e.args))
+            if self.card_sink is not None:
+                self._card_seq += 1
+                card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, summary)
+                self._call_cards[e.id] = card.id
+                self._set_card(card)
+            else:
+                line = Text()
+                line.append(self._g("⏺") + " ", style="green")
+                line.append(self._prefix(e.agent) + e.name, style="bold cyan")
+                if summary == BAD_ARGS and "_raw" in e.args:
+                    line.append("(格式錯誤的參數)", style="red")
+                else:
+                    line.append(f"({summary})")
+                self.console.print(line, soft_wrap=True)
             if self.console.is_terminal:
                 self.print_status(inline=True)
         elif isinstance(e, ev.ToolResult):
-            self.end_stream()
             update(lambda s: replace(s, tools=tuple(t for t in s.tools if t.id != e.tool_call_id)))
-            lines = e.content.strip().splitlines() or ["(no output)"]
-            if e.name == "AskUser" and (summary := result_summary(e.content)):   # 回答已經由回答者印在畫面上：一行就夠
-                lines = [summary]
-            is_diff = (not e.is_error and any(ln.startswith("+++ ") for ln in lines[:4])
-                       and any(ln.startswith("@@") for ln in lines))
-            if is_diff:
-                lines = strip_diff_headers(lines)
-            limit = self.diff_preview_lines if is_diff else self.result_preview_lines
-            mark = safe(self.console, "✗ ") if e.is_error else ""
-            for i, ln in enumerate(lines[:limit]):
-                pre = f"  {self._g('⎿')} " if i == 0 else "    "
-                style = "red" if e.is_error else (diff_line_style(ln) if is_diff and i else "dim")
-                self.console.print(Text(pre + mark + ln, style=style), soft_wrap=True)
-            if len(lines) > limit:
-                self.console.print(Text(f"    {self._g('…')} 另 {len(lines) - limit} 行"
-                                        f"（共 {fmt_n(len(e.content))} 字）", style="dim"))
+            content, is_diff = classify_result(e)
+            state = "error" if e.is_error else "success"
+            if self.card_sink is not None:
+                # 結果填進它自己那張卡片（平行呼叫的結果不照順序回來）；沒有對應的呼叫才另開一張。更新不打斷串流中的那一行
+                card = self._card_for(e.tool_call_id)
+                if card is None:
+                    self.end_stream()
+                    self._card_seq += 1
+                    card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, "")
+                self._call_cards.pop(e.tool_call_id, None)
+                self._set_card(replace(card, state=state, content=content, is_diff=is_diff, progress=""))
+            else:
+                self.end_stream()
+                limit = self.diff_preview_lines if is_diff else self.result_preview_lines
+                rows, more = result_rows(self.console, output_lines(content, is_diff), is_diff=is_diff,
+                                         is_error=e.is_error, limit=limit, chars=len(e.content))
+                for text, style in rows:
+                    self.console.print(Text(text, style=style), soft_wrap=True)
+                if more is not None:
+                    self.console.print(Text(more[0], style=more[1]))
         elif isinstance(e, ev.PermissionRequest):
             approval = Approval(e.tool_call_id, e.agent, e.tool, e.reason)
             update(lambda s: replace(s, approval=approval))
@@ -597,6 +738,9 @@ class Renderer:
                 return _doing(replace(s, tools=tools), label)
 
             update(progress)
+            if self.card_sink is not None and (card := self._card_for(e.tool_call_id)) is not None \
+                    and card.progress != text:
+                self._set_card(replace(card, progress=text))
             if self.console.is_terminal:
                 self.print_status(inline=True)
         elif isinstance(e, ev.RepetitionWarning):
@@ -670,5 +814,6 @@ class Renderer:
         elif isinstance(e, ev.Done):
             self.end_stream()
             update(idle)
+            self._cancel_running_cards()
             self._done_summary(e)
             self.print_status(inline=self.console.is_terminal)

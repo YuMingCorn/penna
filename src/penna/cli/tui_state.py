@@ -12,7 +12,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     import asyncio
@@ -41,6 +41,24 @@ class Approval:
     reason: str
 
 
+CardState = Literal["running", "success", "error", "canceled"]
+MAX_CARDS = 200   # 留在狀態裡的卡片數；再舊的畫面上還看得到，但不能再展開
+
+
+@dataclass(frozen=True)
+class ToolCard:
+    """對話紀錄裡的一張工具卡片（一次工具呼叫）。id 是卡片自己的編號（畫面上那一塊的鍵），不是模型給的 tool_call_id：
+    模型給的 id 不保證不重複。content 是要顯示的輸出全文（AskUser 是一行摘要）；is_diff 在結果到的時候就定好。"""
+    id: str
+    name: str
+    agent: str
+    args_summary: str
+    state: CardState = "running"
+    content: str = ""
+    is_diff: bool = False
+    progress: str = ""
+
+
 @dataclass(frozen=True)
 class AppState:
     activity: Activity | None = None
@@ -48,6 +66,34 @@ class AppState:
     tools: tuple[RunningTool, ...] = ()
     approval: Approval | None = None
     unseen_output: bool = False   # 畫面捲在上面時有新輸出寫進來，還沒看到；由畫面寫入（捲回底部清掉），不屬於請求，idle 不動它
+    cards: tuple[ToolCard, ...] = ()  # 依出現順序，最新的在最後，最多 MAX_CARDS 張；卡片是對話的一部分，idle 不動它們
+    expanded: frozenset[str] = frozenset()   # 展開中的卡片 id
+
+
+def put_card(card: ToolCard) -> Callable[[AppState], AppState]:
+    """新增或更新一張卡片（依 id）。新卡片接在最後；超過 MAX_CARDS 就丟掉最舊的，連同它的展開記號。"""
+    def update(state: AppState) -> AppState:
+        cards = state.cards
+        at = next((i for i in range(len(cards) - 1, -1, -1) if cards[i].id == card.id), None)
+        if at is not None:
+            return replace(state, cards=(*cards[:at], card, *cards[at + 1:]))
+        cards = (*cards, card)[-MAX_CARDS:]
+        keep = {c.id for c in cards}
+        expanded = state.expanded if state.expanded <= keep else state.expanded & keep
+        return replace(state, cards=cards, expanded=expanded)
+    return update
+
+
+def toggle_expanded(card_id: str) -> Callable[[AppState], AppState]:
+    return lambda state: replace(state, expanded=state.expanded ^ {card_id})
+
+
+def cancel_running(state: AppState) -> AppState:
+    """請求結束了還在執行中的工具卡片：結果不會再來（被中斷或出錯），標成已中斷。"""
+    if not any(c.state == "running" for c in state.cards):
+        return state
+    return replace(state, cards=tuple(replace(c, state="canceled") if c.state == "running" else c
+                                      for c in state.cards))
 
 
 def unseen(value: bool) -> Callable[[AppState], AppState]:
@@ -56,7 +102,7 @@ def unseen(value: bool) -> Callable[[AppState], AppState]:
 
 
 def idle(state: AppState) -> AppState:
-    """一次請求結束後：沒有在做的事、沒有請求計時、沒有執行中的工具、沒有等著的確認。"""
+    """一次請求結束後：沒有在做的事、沒有請求計時、沒有執行中的工具、沒有等著的確認。對話裡的卡片留著。"""
     return replace(state, activity=None, request_started=None, tools=(), approval=None)
 
 

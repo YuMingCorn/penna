@@ -4,6 +4,8 @@
   prompt_toolkit 的樣式片段；換行與捲動自己算（全形字寬度用 get_cwidth），不靠游標位置。
 - 捲動位置記成「錨點」（邏輯行號＋行內第幾列）：None 表示跟著最新輸出；往上捲之後有新輸出，畫面停在原處；
   畫面又看到最後一列時自動貼回底部。檢視、捲動與改寬的成本只和畫面高度有關，和歷史長度無關。
+- 區塊（put_block／put_card）：工具卡片是一段整行，之後可以就地換成新版本（執行中 → 結果），畫面停在同樣的內容上；
+  Ctrl+O 展開或收合最新一張被截短的卡片，畫面最上面的邏輯行不動（hold_top）。卡片的內容與樣式由 Renderer 決定，畫面只收 Rich 文字。
 - 重繪節奏：閒置時一幀都不畫；輸出（write）觸發的重繪合併成最多約每 FRAME_S 一幀；按鍵、捲動、詢問立刻重繪；
   請求執行中由狀態計時器每 TICK_S 看一次狀態列，變了才重繪（細節在 FullScreen 的「重繪節奏」一節）。
 - 輸入框一直可以打字：請求跑到一半送出的文字進 InputRouter 的佇列，成為中途指示。排著的行畫在輸入框正上方，
@@ -177,6 +179,8 @@ class Transcript:
     - open：還沒結束的最後一行，片段的 list（唯一的 list）。open_rows 是它已換好的列，串流時只重排最後一列。
     - base：已裁掉的行數；行號 = base + 索引，所以裁掉舊行後錨點仍然有效。
     - anchor：None＝跟著最新輸出；否則 (行號, 行內第幾列) 是畫面最上面那一列。
+    - blocks：區塊（工具卡片、思考）的鍵 → (起始行號, 行數)。區塊是一段整行，之後可以整塊換掉（put_block）；
+      新區塊永遠接在最後，所以字典的順序就是起始行號的順序。起始行被裁掉的區塊記著不刪，之後對它的更新直接忽略。
 
     寫入、Resize 都不重排歷史；view()、scroll()、position() 只換行它們走過的行。
     畫面看到最後一列時錨點會自動變回 None（貼回底部），不會停在「看得到底卻還在往上捲」的狀態。
@@ -195,6 +199,7 @@ class Transcript:
         self.open_width = self.width         # open_rows 是用這個寬度換的
         self.base = 0
         self.anchor: tuple[int, int] | None = None
+        self.blocks: dict[str, tuple[int, int]] = {}
 
     # ---- 寫入 ----
 
@@ -226,6 +231,9 @@ class Transcript:
                     line.append((style, part))
                 pending.append((style, part))
         self._extend_open(pending)
+        self._trim()
+
+    def _trim(self) -> None:
         extra = len(self.lines) - self.max_lines          # 最後一行還開著，不算在上限內
         if extra > 0:
             del self.lines[:extra]
@@ -235,6 +243,66 @@ class Transcript:
             if self.anchor is not None and self.anchor[0] < self.base:
                 self.anchor = (self.base, 0)              # 錨點的行被裁掉：夾到第一個留下的行
                 self._settle()
+
+    # ---- 區塊 ----
+
+    def put_block(self, key: str, text: str) -> bool:
+        """新增或整塊換掉一個區塊（text 是 Rich 產生的 ANSI，每一行都是完整的邏輯行）。
+        沒見過的鍵：先結束還開著的那一行，再把這些行接在最後，回傳 True。見過的鍵：就地換掉那幾行，其後區塊的起點跟著位移，
+        畫面停在同樣的內容上，回傳 False：錨點在區塊之後就隨行數差位移；錨點在區塊裡就移到區塊的第一行（舊的那一列已經不存在）。
+        起始行已被裁掉的區塊不再更新（回傳 False）。換掉時不重排歷史：新行沒有換行快取，用到才算。"""
+        text = text.replace("\r\n", "\n").replace("\r", "")
+        raws = split_raw_lines(text)
+        if raws and not raws[-1]:
+            raws.pop()                                   # 文字以換行結尾：最後那個空片段不是一行
+        lines = [tuple((st, part) for st, part in (ansi_fragments(raw) if _ESCAPES.search(raw) else ((("", raw),))) if part)
+                 if raw else () for raw in raws]
+        old = self.blocks.get(key)
+        if old is None:
+            if self.open:
+                self._close(None)
+            self.open_raw = []
+            self.blocks[key] = (self.base + len(self.lines), len(lines))
+            self.lines.extend(lines)
+            self.raws.extend(raws)
+            self.wraps.extend([None] * len(lines))
+            self._trim()
+            return True
+        start, count = old
+        at = start - self.base
+        if at < 0:
+            return False
+        diff = len(lines) - count
+        self.lines[at:at + count] = lines
+        self.raws[at:at + count] = raws
+        self.wraps[at:at + count] = [None] * len(lines)
+        if diff:
+            self.blocks[key] = (start, len(lines))
+            for later in reversed(self.blocks):          # 順序就是起點的順序：往回走到這一塊為止
+                if later == key:
+                    break
+                s, c = self.blocks[later]
+                self.blocks[later] = (s + diff, c)
+        a = self.anchor
+        if a is not None:
+            if a[0] >= start + count:
+                self.anchor = (a[0] + diff, a[1])
+            elif a[0] >= start:
+                self.anchor = (start, 0)
+        self._trim()
+        self._settle()
+        return False
+
+    def hold_top(self, change: Callable[[], None]) -> None:
+        """跑 change 之前先把畫面最上面那一列釘成錨點，跑完再整理（看得到最後一列就貼回底部）：
+        change 改了對話紀錄的內容，畫面最上面那個邏輯行也不會變。跟著底部時不釘的話，展開一大塊輸出會把標題推出畫面。"""
+        if self.anchor is None and self._count():
+            _, k, skip = self._tail()
+            self.anchor = (self.base + k, skip)
+        try:
+            change()
+        finally:
+            self._settle()
 
     def _extend_open(self, pending: Fragments) -> None:
         """讓 open_rows 追上 open：寬度沒變就只從最後一列的開頭重排；改過寬就整行重排。"""
@@ -538,6 +606,7 @@ class FullScreen:
         self._pending: list[str | None] = []
         self.on_interrupt: Callable[[], bool] | None = None
         self.on_cycle_mode: Callable[[], str] | None = None
+        self.on_toggle_expand: Callable[[], Any] | None = None   # Ctrl+O：展開或收合最新一張被截短的卡片（amain 接上，畫面不認得卡片）
         # InputRouter.attach_screen 接上：waiting 回傳 (排著要注入模型的行, 排著要執行的斜線指令)；take_back 把最後一則
         # 待送的行交還（沒有就 None）。還沒接上就是空的
         self.waiting: Callable[[], tuple[list[str], list[str]]] = lambda: ([], [])
@@ -701,6 +770,23 @@ class FullScreen:
             return
         self.transcript.write(text)
         if not self.transcript.at_bottom():
+            self.ui.store.update(unseen(True))
+        self._writes += 1
+        self._last_write = time.monotonic()
+        self._request_frame()
+
+    def put_card(self, key: str, text: Text) -> None:
+        """新增或就地更新對話紀錄裡的一個區塊（工具卡片）。和 write 一樣：其他執行緒的轉回事件迴圈執行緒，並要求一幀。
+        新區塊捲在上面時算「沒看到的輸出」；更新既有的區塊不算（工具結果填進一張已經存在的卡片）。"""
+        if self._loop is not None and threading.get_ident() != self._thread_id:
+            try:
+                self._loop.call_soon_threadsafe(self.put_card, key, text)
+            except RuntimeError:
+                pass
+            return
+        with self._status_console.capture() as cap:
+            self._status_console.print(text, end="", soft_wrap=True)
+        if self.transcript.put_block(key, cap.get() + "\n") and not self.transcript.at_bottom():
             self.ui.store.update(unseen(True))
         self._writes += 1
         self._last_write = time.monotonic()
@@ -956,6 +1042,13 @@ class FullScreen:
         @kb.add("pagedown")
         def _page_down(event):
             self.scroll(-(self.transcript.height - 1))
+
+        @kb.add("c-o", filter=~paneling)       # 輸入框裡沒有 Ctrl+O 的用途；打字中也可以按，不會插入任何字
+        def _toggle_expand(event):
+            if self.on_toggle_expand is not None:
+                self.transcript.hold_top(self.on_toggle_expand)
+                self._clear_unseen()
+                self.app.invalidate()
 
         @kb.add("c-home")       # 單獨的 End／Home 還是輸入框的行首行尾，只有加 Ctrl 才捲對話紀錄
         def _to_top(event):
