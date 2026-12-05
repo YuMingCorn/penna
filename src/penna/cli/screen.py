@@ -26,7 +26,8 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Callable
 
 from prompt_toolkit.application import Application
-from prompt_toolkit.completion import DynamicCompleter
+from prompt_toolkit.application.current import set_app
+from prompt_toolkit.completion import CompleteEvent, DynamicCompleter
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition, Never, is_searching
 from prompt_toolkit.formatted_text import ANSI, FormattedText, to_formatted_text
@@ -435,7 +436,8 @@ class FullScreen:
 
     def __init__(self, *, commands: list[tuple[str, str]] | None = None, workdir: Path | None = None,
                  history: Any = None, input: Any = None, output: Any = None, mouse: bool = True,
-                 guard_s: float = CHOICE_GUARD_S, clock: Callable[[], float] = time.monotonic) -> None:
+                 guard_s: float = CHOICE_GUARD_S, clock: Callable[[], float] = time.monotonic,
+                 defer_completion: bool = False) -> None:
         install_vt_parser_guard()
         if output is None:
             from prompt_toolkit.output import create_output
@@ -490,6 +492,9 @@ class FullScreen:
         self._commands = list(commands or [])            # 補全器第一次要補全時才建（匯入 input_layer）；set_commands 可以事後換掉
         self._workdir = os.fspath(workdir) if workdir else os.getcwd()     # 補全器建的時候才轉成 Path
         self._completer_obj: Any = None
+        # 啟動時指令清單還沒有（cli.app 在背景執行緒匯入）：每個按鍵都會要補全，補全器第一次建要匯入 input_layer，
+        # 事件迴圈執行緒會卡在匯入鎖等背景執行緒。所以先不補全，set_commands 到了才開始
+        self._completion_deferred = defer_completion
         search = SearchToolbar(text_if_not_searching="")
         self.input_area = TextArea(
             multiline=True, wrap_lines=True, prompt=self._prompt_fragments, history=history, search_field=search,
@@ -542,13 +547,25 @@ class FullScreen:
         return self._status_con
 
     def set_commands(self, commands: list[tuple[str, str]]) -> None:
-        """事後換掉斜線指令清單（補全用）。下一次補全時用新的清單重建補全器。"""
+        """事後換掉斜線指令清單（補全用）。下一次補全時用新的清單重建補全器。
+        建構時設了 defer_completion 的話，這是第一次可以補全：啟動期間已經打在輸入框的草稿補上選單
+        （不補的話使用者要多打一個字才看得到）。要在事件迴圈的執行緒呼叫。"""
         self._commands = list(commands)
         self._completer_obj = None
+        if self._completion_deferred:
+            self._completion_deferred = False
+            self._complete_draft()
+
+    def _complete_draft(self) -> None:
+        """已經打在輸入框的草稿補上選單：啟動期間打的字，或 set_history 的 reset 清掉的選單。"""
+        buf = self.input_area.buffer
+        if buf.text and self.question is None and not self._completion_deferred and self.app.is_running:
+            with set_app(self.app):   # start_completion 用 get_app()；啟動協程不在應用程式的 context 裡
+                buf.start_completion(select_first=False, complete_event=CompleteEvent(text_inserted=True))
 
     def _completer(self) -> Any:
-        """DynamicCompleter 每次補全前問一次：詢問開著時不補全；補全器在第一次要補全時才建。"""
-        if self.question is not None:
+        """DynamicCompleter 每次補全前問一次：詢問開著時、或啟動還沒拿到指令清單時不補全；補全器在第一次要補全時才建。"""
+        if self.question is not None or self._completion_deferred:
             return None
         if self._completer_obj is None:
             from pathlib import Path
@@ -560,7 +577,7 @@ class FullScreen:
     def set_history(self, history: Any) -> None:
         """事後接上輸入歷史（建構時還沒有設定檔，歷史晚一點才知道）。已經打在輸入框的草稿和游標原樣留著；
         Buffer 在 reset 時取消舊的載入，下一幀（或這裡馬上）重新載入新歷史，↑ 與 Ctrl-R 就看得到檔案裡的紀錄。
-        reset 同時會清掉復原堆疊與開著的補全選單。要在事件迴圈的執行緒呼叫。
+        reset 同時會清掉復原堆疊與開著的補全選單，草稿還在的話選單隨後補上。要在事件迴圈的執行緒呼叫。
         接上之前送出、還在等 on_submit 的行都是主提示送出的（那時沒有請求在跑），這裡補記進新歷史：
         所以要在 take_pending（InputRouter.attach_screen）之前呼叫。"""
         buf = self.input_area.buffer
@@ -574,6 +591,7 @@ class FullScreen:
         if self.app.is_running:
             buf.load_history_if_not_yet_loaded()
             self.app.invalidate()
+            self._complete_draft()
 
     def take_pending(self) -> list[str | None]:
         """取走 on_submit 接上之前送出的行（依序；None 表示輸入已經結束），清空等待佇列。"""

@@ -85,7 +85,7 @@ def load_startup_env(restricted: bool) -> LoadedEnv:
 def open_screen(workdir: Path) -> FullScreen:
     """還沒有指令清單與輸入歷史的全螢幕（兩者在 build() 之後才知道：見 FullScreen.set_commands、set_history）。"""
     from .screen import FullScreen
-    return FullScreen(workdir=workdir)
+    return FullScreen(workdir=workdir, defer_completion=True)
 
 
 def main(argv: list[str], *, boot: BootstrapState) -> None:

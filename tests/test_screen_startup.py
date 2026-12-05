@@ -119,6 +119,33 @@ async def test_a_screen_without_commands_still_completes_file_paths(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_a_deferred_screen_completes_nothing_until_the_commands_arrive_and_then_menus_the_draft(tmp_path, monkeypatch):
+    from penna.cli import input_layer
+
+    built: list = []
+    real = input_layer.make_completer
+    monkeypatch.setattr(input_layer, "make_completer", lambda *a, **k: built.append(a) or real(*a, **k))
+    async with running(tmp_path, defer_completion=True) as (screen, inp):
+        inp.send_text("/he")
+        await until(lambda: screen.input_area.text == "/he")
+        await asyncio.sleep(0.2)                                  # 補全若會跑，這段時間夠它跑完
+        assert offered(screen) == [] and built == []              # 指令清單還沒到：不補全，也不建補全器（不匯入 input_layer）
+        screen.set_commands([("/help", "說明"), ("/history", "歷史")])
+        await until(lambda: offered(screen) == ["/help"])          # 草稿原樣留著，選單不必再打一個字就出現
+        assert screen.input_area.text == "/he"
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_screen_with_an_empty_draft_opens_no_menu_when_the_commands_arrive(tmp_path):
+    async with running(tmp_path, defer_completion=True) as (screen, inp):
+        screen.set_commands([("/help", "說明")])
+        await asyncio.sleep(0.2)
+        assert offered(screen) == []
+        inp.send_text("/h")
+        await until(lambda: offered(screen) == ["/help"])          # 之後照常邊打邊補
+
+
+@pytest.mark.asyncio
 async def test_no_completion_runs_while_a_question_is_open(tmp_path):
     async with running(tmp_path, commands=[("/help", "說明")]) as (screen, inp):
         asked = asyncio.create_task(screen.ask_text("名字？"))

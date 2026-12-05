@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from .driver import TerminalSession
-from .keys import CTRL_D
+from .keys import CTRL_D, CTRL_U
 from .penna_app import penna_env
 
 pytestmark = pytest.mark.terminal
@@ -57,6 +57,17 @@ def test_a_system_exit_from_build_leaves_the_screen_first_then_prints_the_messag
         assert term.wait_exit(60) == 1
         tail = after_leaving_the_alternate_screen(term.raw).replace("\r\n", "")
         assert "管理員設定檔無法使用：測試用的假錯誤" in tail and "所以 penna 不啟動" in tail
+
+
+def test_a_slash_typed_right_after_spawn_gets_its_command_menu_once_startup_is_done(dirs):
+    home, work = dirs
+    with start(["-m", "penna", "--trust", "--workdir", str(work)], home, work) as term:
+        term.send("/h")                          # 第一幀之前：指令清單還沒有，補全要等 cli.app 匯入之後
+        term.wait_for("列出已載入的 hooks", 60)   # /hooks 的說明在選單裡：不必再打一個字，選單就出現
+        assert "> /h" in "\n".join(term.screen_lines())
+        term.send(CTRL_U)                        # 輸入框有字時 Ctrl-D 不離開：先清掉草稿
+        term.send(CTRL_D)
+        assert term.wait_exit(60) == 0
 
 
 def test_lines_typed_right_after_spawn_are_handled_after_startup_and_the_checkpoints_follow_the_new_order(dirs):
