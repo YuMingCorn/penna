@@ -286,6 +286,19 @@ def test_a_known_module_cycle_that_shrank_must_be_shrunk(tmp_path):
         assert_known_module_cycles(graph, [{"a", "b", "c"}])
 
 
+def test_a_cycle_closed_by_one_import_names_only_that_import(tmp_path):
+    graph = build(tmp_path, {
+        "events.py": "def f():\n    from . import loop\n",
+        "loop.py": "from . import events, hooks\n",
+        "hooks.py": "from . import events\n",
+    })
+    with pytest.raises(AssertionError) as caught:
+        assert_known_module_cycles(graph, [])
+    message = str(caught.value)
+    assert "pkg/events.py:2  pkg.events imports pkg.loop" in message
+    assert "pkg/loop.py" not in message and "pkg/hooks.py" not in message
+
+
 def test_a_known_module_cycle_that_grew_names_only_the_new_imports(tmp_path):
     graph = build(tmp_path, {**CYCLE_PACKAGE, "c.py": "from . import a, d\n", "d.py": "from . import c\n"})
     with pytest.raises(AssertionError) as caught:

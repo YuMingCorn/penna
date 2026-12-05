@@ -47,6 +47,20 @@ def assert_ratchet(rule: str, violations: Iterable, allowed: Collection[tuple[st
     assert not problems, "\n".join(problems)
 
 
+def _imports_closing_new_cycle(graph, cluster: frozenset[str], expected: set[frozenset[str]]):
+    c = coupling()
+    runtime_imports = list(graph.imports_of_kind(c.RUNTIME))
+    uncovered = [imp for imp in runtime_imports
+                 if {imp.source, imp.target} <= cluster and not any({imp.source, imp.target} <= k for k in expected)]
+
+    def leaves_only_known_cycles_without(pair: tuple[str, str]) -> bool:
+        rest = [imp for imp in runtime_imports if (imp.source, imp.target) != pair]
+        return all(any(found <= k for k in expected) for found in c.strongly_connected_components(c.adjacency(rest)))
+
+    closing = [imp for imp in uncovered if leaves_only_known_cycles_without((imp.source, imp.target))]
+    return uncovered, closing
+
+
 def assert_known_module_cycles(graph, known: Collection[Collection[str]]) -> None:
     """Module cycles over top-level and deferred imports must be exactly the `known` clusters (module names without the package prefix)."""
     c = coupling()
@@ -55,13 +69,15 @@ def assert_known_module_cycles(graph, known: Collection[Collection[str]]) -> Non
     actual = set(c.import_cycles(graph, c.RUNTIME))
     problems = []
     for cluster in sorted(actual - expected, key=sorted):
-        uncovered = [imp for imp in graph.imports_of_kind(c.RUNTIME)
-                     if {imp.source, imp.target} <= cluster and not any({imp.source, imp.target} <= k for k in expected)]
-        if uncovered:
-            problems.append("New 'module-cycle' violations; imports on the cycle that no known cycle covers:\n"
-                            + "\n".join(f"  {imp.location}  {imp.source} imports {imp.target}" for imp in uncovered))
-        else:
+        uncovered, closing = _imports_closing_new_cycle(graph, cluster, expected)
+        if not uncovered:
             problems.append(f"A known 'module-cycle' shrank to {sorted(cluster)}; shrink the allowlist")
+        elif closing:
+            problems.append("New 'module-cycle' violations; each import below alone closes a cycle that no known cycle covers:\n"
+                            + "\n".join(f"  {imp.location}  {imp.source} imports {imp.target}" for imp in closing))
+        else:
+            problems.append("New 'module-cycle' violations; no single import closes the cycle, these lie on it:\n"
+                            + "\n".join(f"  {imp.location}  {imp.source} imports {imp.target}" for imp in uncovered))
     for cluster in sorted(expected - actual, key=sorted):
         if not any(cluster & now for now in actual - expected):
             problems.append(f"The known 'module-cycle' {sorted(cluster)} is gone; shrink the allowlist")
