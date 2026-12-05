@@ -2,7 +2,7 @@
 
 只有兩種專案內容需要信任：打開資料夾就會執行程式碼的（command / http hook、編輯後檢查指令、MCP 伺服器），
 和把請求改送去別的模型端點的（專案的 .env 或設定檔裡的端點與金鑰）。沒有這些的資料夾不問任何問題。
-說明檔、Skill、權限規則、prompt / agent hook 不算：它們不執行程式，也不改變請求送去哪裡。
+說明檔、Skill、權限規則（不含讓 penna 不再詢問的權限模式）、prompt / agent hook 不算：它們不執行程式，也不改變請求送去哪裡。
 
 掃描結果（WorkspaceRiskSummary）直接來自設定載入器自己的略過清單（settings.load_settings 的 restrict_project），
 所以「掃描說有風險」與「受限模式略過」永遠是同一批東西。使用者的決定有三種（Trust）：記住信任、僅本次信任、受限；
@@ -33,7 +33,8 @@ TRUST_LOCK_SECONDS = 10
 # 專案 .env 設了它們，請求就改走專案指定的中繼站（或用專案指定的憑證驗證）。
 ENDPOINT_ENV_KEYS = ("OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL",
                      "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR")
-RISK_LABELS = {"hook": "會自動執行的 hook 或檢查指令", "mcp": "會啟動的 MCP 伺服器", "endpoint": "改掉模型端點的設定"}
+RISK_LABELS = {"hook": "會自動執行的 hook 或檢查指令", "mcp": "會啟動的 MCP 伺服器", "endpoint": "改掉模型端點的設定",
+               "permission": "讓 penna 不再詢問就動手的權限模式"}
 
 
 class Trust(str, Enum):

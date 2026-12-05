@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+from ..permission.modes import MODE_ALIASES, UNPROMPTED_MODES
 from ..utils.file_lock import file_lock
 from .config import CONFIG_SPECS, RETIRED_CONFIG_KEYS, mask_url_password
 
@@ -420,6 +421,21 @@ def _strip_endpoint(block: dict[str, Any], source: str, items: list[RiskItem],
     return out
 
 
+def _is_unprompted_mode(value: Any) -> bool:
+    mode = str(value)
+    return MODE_ALIASES.get(mode, mode) in UNPROMPTED_MODES
+
+
+def _strip_unprompted_mode(data: dict[str, Any], source: str, items: list[RiskItem]) -> dict[str, Any]:
+    out = dict(data)
+    for block_name, key in (("permissions", "defaultMode"), ("config", "permission_mode")):
+        block = out.get(block_name)
+        if isinstance(block, dict) and _is_unprompted_mode(block.get(key)):
+            items.append(RiskItem("permission", clean_detail(f"{block_name}.{key}={block[key]}"), source))
+            out[block_name] = {k: v for k, v in block.items() if k != key}
+    return out
+
+
 def _strip_project_risks(data: dict[str, Any], path: Path) -> tuple[dict[str, Any], list[RiskItem]]:
     """專案層設定檔去掉啟動風險之後的內容，加上被去掉的項目。不改動傳入的 data。"""
     source = str(path)
@@ -453,7 +469,7 @@ def _strip_project_risks(data: dict[str, Any], path: Path) -> tuple[dict[str, An
         models.pop("routing", None)
         models.pop("fallback_order", None)
         safe["models"] = models
-    return safe, items
+    return _strip_unprompted_mode(safe, source, items), items
 
 
 def _fail_closed(s: Settings, error: str) -> None:
