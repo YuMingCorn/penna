@@ -28,6 +28,14 @@ def append_use(path: Path, name: str, via: str, ts: float | None = None) -> None
         pass
 
 
+def _has_local_time(ts: float) -> bool:
+    try:
+        time.localtime(ts)
+    except (ValueError, OverflowError, OSError):
+        return False
+    return True
+
+
 def read_totals(path: Path) -> dict[str, SkillUse]:
     totals: dict[str, SkillUse] = {}
     try:
@@ -38,10 +46,9 @@ def read_totals(path: Path) -> dict[str, SkillUse]:
         try:
             rec = json.loads(line)
             name, ts = rec["name"], float(rec["ts"])
-            time.localtime(ts)
-        except (ValueError, TypeError, KeyError, OverflowError, OSError):
+        except (ValueError, TypeError, KeyError, OverflowError):
             continue
-        if not isinstance(name, str):
+        if not isinstance(name, str) or not _has_local_time(ts):
             continue
         use = totals.setdefault(name, SkillUse())
         use.count += 1

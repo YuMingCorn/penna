@@ -169,10 +169,10 @@ class Trace:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
         self.failed = ""
-        self._told = ""
+        self._failure_already_reported = ""
         self._seq = 0
-        self._size = 0
-        self._known: set[str] = set()
+        self._events_file_size = 0
+        self._files_known_to_exist: set[str] = set()
         self._last_messages: dict[str, tuple[list[dict[str, Any]], list[str]]] = {}
         self._output_paths: dict[tuple[str, str], str] = {}
 
@@ -200,7 +200,7 @@ class Trace:
                         stack.enter_context(file_lock(self.root / "events.lock", 2))
                     except (TimeoutError, OSError):
                         pass
-                    self._seq, rows, self._size = _read_from(events)
+                    self._seq, rows, self._events_file_size = _read_from(events)
                 for r in rows:
                     if r.get("type") == "tool_output" and r.get("agent") and r.get("file"):
                         self._remember(r["agent"], str(r.get("tool_call_id") or ""), str(self.root / r["file"]))
@@ -239,8 +239,9 @@ class Trace:
         events = self.root / "events.jsonl"
         try:
             size = events.stat().st_size if events.is_file() else 0
-            if size != self._size:
-                self._seq, _, self._size = _read_from(events, self._size if size > self._size else 0, self._seq)
+            if size != self._events_file_size:
+                from_offset = self._events_file_size if size > self._events_file_size else 0
+                self._seq, _, self._events_file_size = _read_from(events, from_offset, self._seq)
         except OSError as e:
             self.failed = self.failed or f"{type(e).__name__}: {e}"
         self._seq += 1
@@ -251,7 +252,7 @@ class Trace:
         try:
             with events.open("ab") as f:
                 f.write((line + "\n").encode("utf-8", errors="replace"))
-                self._size = f.tell()
+                self._events_file_size = f.tell()
         except (OSError, ValueError) as e:
             self.failed = self.failed or f"{type(e).__name__}: {e}"
         return seq
@@ -263,8 +264,8 @@ class Trace:
     def take_failure(self) -> str:
         """還沒告訴使用者的寫入失敗訊息；每個失敗只回傳一次，之後回 ""。寫入失敗不會中斷執行，
         但事後追查會缺紀錄，所以請求結束時由 CLI 呼叫它，把這件事講出來。"""
-        if self.failed and self.failed != self._told:
-            self._told = self.failed
+        if self.failed and self.failed != self._failure_already_reported:
+            self._failure_already_reported = self.failed
             return self.failed
         return ""
 
@@ -280,10 +281,10 @@ class Trace:
             return False
 
     def _put_once(self, rel: str, text: str) -> None:
-        if rel in self._known or (self.root / rel).is_file():
-            self._known.add(rel)
+        if rel in self._files_known_to_exist or (self.root / rel).is_file():
+            self._files_known_to_exist.add(rel)
         elif self._put(rel, text):
-            self._known.add(rel)
+            self._files_known_to_exist.add(rel)
 
     def tool_output(self, tool_call_id: str, tool: str, text: str, agent: str = "") -> Path:
         name = _SAFE.sub("_", tool)[:40]
