@@ -47,7 +47,6 @@ UPWARD_IMPORT_EXCEPTIONS = frozenset({
     ("task.subagent", "tools.base"),
     ("tools.ask_user", "runtime.events"),
     ("tools.base", "runtime.agent"),
-    ("tools.base", "runtime.events"),
     ("tools.mcp", "runtime.limits"),
     ("tools.project", "runtime.events"),
     ("tools.tasks", "runtime.events"),

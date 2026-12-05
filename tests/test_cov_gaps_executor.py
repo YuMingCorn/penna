@@ -300,7 +300,7 @@ async def test_events_queued_during_after_tool_hooks_are_forwarded_before_the_re
 @pytest.mark.asyncio
 async def test_tool_progress_emitted_by_tool_is_forwarded_before_the_result(tmp_path):
     async def report(args, ctx):
-        ctx.report_progress("working", 10)
+        ctx.send(ev.ToolProgress(tool_call_id=ctx.tool_call_id, name=ctx.tool_name, message="working", percent=10.0))
         return "done"
 
     ex = _make(tmp_path, _tool(run=report))

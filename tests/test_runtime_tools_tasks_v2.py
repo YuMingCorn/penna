@@ -159,23 +159,18 @@ def test_tool_render_call_and_result_helpers():
 
 
 @pytest.mark.asyncio
-async def test_report_progress_clamps_and_forward_keeps_agent(tmp_path):
+async def test_forward_keeps_agent(tmp_path):
     sent: list = []
     tctx = ToolContext(workdir=tmp_path, agent_name="lead", jobs=None, emit=sent.append,
                        tool_call_id="c9", tool_name="Slow")
-    tctx.report_progress("half", 150)
-    tctx.report_progress("named", -3, tool_call_id="x1", name="Other")
-    assert [(e.tool_call_id, e.name, e.message, e.percent, e.agent) for e in sent] == [
-        ("c9", "Slow", "half", 100.0, "lead"), ("x1", "Other", "named", 0.0, "lead")]
     await tctx.forward(ev.Notice(text="from child", agent="sub7"))
     assert sent[-1].agent == "sub7"
-    ToolContext(workdir=tmp_path, agent_name="lead", jobs=None).report_progress("no emit")   # 不會出錯
 
 
 @pytest.mark.asyncio
 async def test_tool_progress_flows_through_query_before_result(tmp_path):
     async def slow(args, tctx):
-        tctx.report_progress("indexing", 50)
+        tctx.send(ev.ToolProgress(tool_call_id=tctx.tool_call_id, name=tctx.tool_name, message="indexing", percent=50.0))
         return "indexed"
 
     tool = Tool("Slow", "s", obj({}), slow, kind="other", read_only=True)

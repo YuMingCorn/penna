@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable
 
 from ..context.config import ChildEnv
-from ..runtime.events import ToolProgress
 
 if TYPE_CHECKING:
     from ..runtime.agent import Agent
@@ -72,16 +71,6 @@ class ToolContext:
             await self.aemit(event)
         elif self.emit is not None:
             self.emit(event)
-
-    def report_progress(self, message: str, percent: float | None = None, *,
-                        tool_call_id: str = "", name: str = "") -> None:
-        """送出 ToolProgress 事件；percent 會被夾在 0–100。沒有 emit 時什麼都不做。"""
-        if self.emit is None:
-            return
-        if percent is not None:
-            percent = max(0.0, min(100.0, float(percent)))
-        self.send(ToolProgress(tool_call_id=tool_call_id or self.tool_call_id, name=name or self.tool_name,
-                               message=str(message), percent=percent))
 
 
 Runner = Callable[[dict, ToolContext], Awaitable["str | ToolOutput"]]
