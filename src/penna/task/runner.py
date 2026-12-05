@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
 
@@ -62,6 +63,7 @@ class TaskRecord:
 
 
 DEFAULT_BACKGROUND_TASKS = 8
+DELIVERED_TASKS_KEPT = 32
 
 
 class TaskLimitError(RuntimeError):
@@ -79,6 +81,7 @@ class BackgroundTaskRunner:
         self._finished: dict[str, asyncio.Event] = {}
         self._notices: dict[str, list[str]] = {}
         self._wal: dict[str, Callable[..., None]] = {}   # task_id → 發起 agent 的對話存檔 log（見 submit）
+        self._delivered: deque[str] = deque()
 
     # ---- 查詢 ---------------------------------------------------------------
 
@@ -95,7 +98,16 @@ class BackgroundTaskRunner:
     def drain(self, owner: str) -> list[TaskRecord]:
         """取出 owner 發起、已結束且還沒通知過的任務。"""
         ids = self._notices.pop(owner, [])
-        return [self._records[i] for i in ids]
+        delivered = [self._records[i] for i in ids]
+        self._delivered.extend(ids)
+        self._forget_old_delivered()
+        return delivered
+
+    def _forget_old_delivered(self) -> None:
+        while len(self._delivered) > DELIVERED_TASKS_KEPT:
+            task_id = self._delivered.popleft()
+            self._records.pop(task_id, None)
+            self._finished.pop(task_id, None)
 
     def reassign(self, old_owner: str, new_owner: str) -> list[str]:
         """把 old_owner 名下還沒結束的任務與還沒通知的結果轉給 new_owner，回傳轉移的任務 id（依建立順序）。"""
