@@ -76,20 +76,21 @@ async def _drive(child: Agent, prompt: str, can_use_tool: Any, forward: Forward 
     return done
 
 
-def _with_note(note: str, names: list[str], message: str) -> str:
-    if not names:
-        return note
-    extra = message.format(", ".join(names))
+def _append_note(note: str, extra: str) -> str:
     return f"{note}; {extra}" if note else extra
 
 
 def _with_handover(note: str, handed: list[str]) -> str:
-    return _with_note(note, handed, "background task(s) {} launched by this subagent were handed over to you; "
-                                    "their reports arrive at the start of a later turn")
+    if not handed:
+        return note
+    return _append_note(note, f"background task(s) {', '.join(handed)} launched by this subagent were handed over to you; "
+                              "their reports arrive at the start of a later turn")
 
 
 def _with_stopped_jobs(note: str, stopped: list[str]) -> str:
-    return _with_note(note, stopped, "background job(s) {} started by this subagent were stopped when it finished")
+    if not stopped:
+        return note
+    return _append_note(note, f"background job(s) {', '.join(stopped)} started by this subagent were stopped when it finished")
 
 
 def _report(name: str, done: ev.Done | None, note: str) -> tuple[str, str, int, str]:

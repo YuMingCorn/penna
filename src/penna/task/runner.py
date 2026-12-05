@@ -65,7 +65,7 @@ class BackgroundTaskRunner:
         self._tasks: dict[str, asyncio.Task] = {}
         self._finished: dict[str, asyncio.Event] = {}
         self._notices: dict[str, list[str]] = {}
-        self._wal: dict[str, Callable[..., None]] = {}
+        self._session_log_by_task_id: dict[str, Callable[..., None]] = {}
         self._delivered: deque[str] = deque()
 
     def live_count(self) -> int:
@@ -114,7 +114,7 @@ class BackgroundTaskRunner:
         self._factories[rec.id] = coro_factory
         self._finished[rec.id] = asyncio.Event()
         if wal is not None:
-            self._wal[rec.id] = wal
+            self._session_log_by_task_id[rec.id] = wal
             wal("bg_task_started", task_id=rec.id, task_kind="subagent", name=name)
         if start:
             self.start(rec.id)
@@ -172,7 +172,7 @@ class BackgroundTaskRunner:
         finished.set()
         self._tasks.pop(rec.id, None)
         self._notices.setdefault(rec.owner, []).append(rec.id)
-        wal = self._wal.pop(rec.id, None)
+        wal = self._session_log_by_task_id.pop(rec.id, None)
         if wal is not None:
             wal("bg_task_finished", task_id=rec.id, state=rec.state)
 

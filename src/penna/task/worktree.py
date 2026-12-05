@@ -97,7 +97,7 @@ class WorktreeManager:
             rel = Path() if str(rel) == "." else rel
         return wt_root / rel
 
-    def _exclude_agent_dir(self) -> None:
+    def _add_agent_dir_to_git_exclude(self) -> None:
         common = self._git("rev-parse", "--git-common-dir").stdout.strip()
         exclude = (self.workdir / common).resolve() / "info" / "exclude" if not Path(common).is_absolute() \
             else Path(common) / "info" / "exclude"
@@ -114,7 +114,7 @@ class WorktreeManager:
         path, branch = self.path_for(task_id), self.branch_for(task_id)
         if path.exists() and any(path.iterdir()):
             raise WorktreeError(f"{path} 已存在但不是這個 repo 的 worktree；請手動處理後再認領")
-        self._exclude_agent_dir()
+        self._add_agent_dir_to_git_exclude()
         path.parent.mkdir(parents=True, exist_ok=True)
         has_branch = self._git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode == 0
         if has_branch:
