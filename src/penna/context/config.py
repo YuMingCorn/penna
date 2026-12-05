@@ -11,7 +11,9 @@ import os
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Iterable, NamedTuple
+
+from ..utils.redact import redact_secrets
 
 if TYPE_CHECKING:
     from .compact import CompactionConfig
@@ -26,6 +28,12 @@ _QUERY_SECRET = re.compile(r"([?&](?:api[_-]?key|key|token|access_token|password
 def mask_url_password(text: str) -> str:
     """把網址裡的密碼與查詢字串裡的金鑰換成 ***（https://user:***@host、?api_key=***），給畫面與錯誤訊息用。"""
     return _QUERY_SECRET.sub(r"\1***", _URL_PASSWORD.sub(r"\1***@", text))
+
+
+def scrub_error_text(text: str, known_secrets: Iterable[str] = ()) -> str:
+    return redact_secrets(mask_url_password(text), known_secrets)
+
+
 DEFAULT_CONTEXT_TOKENS = 256_000
 FALLBACK_MODEL = "qwen3.8-flash-next"
 DEFAULT_LANGUAGE = "繁體中文"

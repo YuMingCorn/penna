@@ -88,6 +88,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, AsyncIterator, Iterator
 
+from ..context.config import scrub_error_text
 from ..utils.file_lock import file_lock
 
 SCHEMA = 1
@@ -409,7 +410,7 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
                 tool_calls += 1
             yield e
     except BaseException as e:
-        error = f"{type(e).__name__}: {e}"
+        error = scrub_error_text(f"{type(e).__name__}: {e}")
         raise
     finally:
         duration = round(time.perf_counter() - started, 3)

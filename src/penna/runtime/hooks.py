@@ -50,7 +50,7 @@ import httpx
 from . import events as ev
 from .limits import IO_FANOUT, bounded_gather
 from .trace import judge_scope, traced_judge
-from ..context.config import ChildEnv
+from ..context.config import ChildEnv, scrub_error_text
 from ..tools.shell import collect, decode, spawn
 
 HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied"]
@@ -511,7 +511,7 @@ class HookDispatcher:
         except asyncio.TimeoutError:
             outcome, code = HookOutcome(error=f"逾時（{spec.timeout} 秒）"), None
         except Exception as e:  # noqa: BLE001
-            outcome, code = HookOutcome(error=f"{type(e).__name__}: {e}"), None
+            outcome, code = HookOutcome(error=scrub_error_text(f"{type(e).__name__}: {e}")), None
         return HookRun(spec, outcome, code, int((time.monotonic() - t0) * 1000))
 
     async def _run_command(self, spec: HookSpec, payload: dict[str, Any]) -> tuple[HookOutcome, int | None]:
@@ -610,9 +610,9 @@ async def _run_http(manager: HookDispatcher, spec: HookSpec,
     except httpx.TimeoutException:
         return HookOutcome(error=f"逾時（{spec.timeout} 秒）"), None
     except httpx.HTTPError as e:
-        return HookOutcome(error=f"HTTP 請求失敗：{type(e).__name__}: {e}"), None
+        return HookOutcome(error=scrub_error_text(f"HTTP 請求失敗：{type(e).__name__}: {e}")), None
     if not resp.is_success:
-        return HookOutcome(error=f"HTTP {resp.status_code}：{resp.text.strip()[:200]}"), None
+        return HookOutcome(error=scrub_error_text(f"HTTP {resp.status_code}：{resp.text.strip()[:200]}")), None
     return _with_code(parse_outcome(spec.event, 0, resp.text, ""))
 
 

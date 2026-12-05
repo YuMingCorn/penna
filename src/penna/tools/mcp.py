@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..context.config import ChildEnv
+from ..context.config import ChildEnv, scrub_error_text
 from ..runtime.limits import IO_FANOUT, bounded_gather
 from ..tools.base import MAX_TOOL_TIMEOUT, MCP_TOOL_PREFIX, Tool, ToolContext, ToolOutput, ToolRegistry
 from ..tools.shell import ProcessTree, spawn_tree
@@ -306,7 +306,7 @@ class MCPHttpClient(_MCPBaseClient):
             except asyncio.TimeoutError:
                 raise MCPError(f"MCP {self.name!r}: {method} timed out after {self.timeout}s") from None
             except httpx.HTTPError as e:
-                raise MCPError(f"MCP {self.name!r}: HTTP request failed: {e}") from None
+                raise MCPError(scrub_error_text(f"MCP {self.name!r}: HTTP request failed: {e}")) from None
             if r.status_code >= 400:
                 raise MCPError(f"MCP {self.name!r}: HTTP {r.status_code}")
             sid = r.headers.get("mcp-session-id")
@@ -368,7 +368,7 @@ class MCPManager:
             return self._record(name, connected=True, tool_count=len(tools))
         except Exception as e:  # noqa: BLE001
             await client.close()
-            return self._record(name, connected=False, error=str(e))
+            return self._record(name, connected=False, error=scrub_error_text(str(e)))
 
     async def start_all(self, registry: ToolRegistry) -> list[MCPServerStatus]:
         if not self.configs:

@@ -23,7 +23,7 @@ from typing import Any, AsyncIterator, Protocol
 
 import httpx
 
-from ..context.config import DEFAULT_CONTEXT_TOKENS, FALLBACK_MODEL, mask_url_password
+from ..context.config import DEFAULT_CONTEXT_TOKENS, FALLBACK_MODEL, mask_url_password, scrub_error_text
 from ..runtime.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta,
                               ToolCallStart, Usage)
 from ..model.dialect import (AUTO, DIALECTS, EngineDialect, EngineProbe, WindowFact, context_from_listing,
@@ -42,6 +42,7 @@ class ModelHTTPError(RuntimeError):
     """模型端點回了錯誤狀態碼，或串流裡出現 error 物件（status_code 為 0）。"""
 
     def __init__(self, status_code: int, message: str, headers: httpx.Headers | None = None) -> None:
+        message = scrub_error_text(message)
         super().__init__(f"Error code: {status_code} - {message}" if status_code else message)
         self.status_code = status_code
         self.headers = headers if headers is not None else httpx.Headers()
@@ -77,7 +78,7 @@ def explain_model_error(e: Exception, base_url: str = "") -> str:
         why = f"模型伺服器發生錯誤（{status}）。請稍後再試；一直這樣的話，請通知 IT。"
     else:
         why = "模型呼叫失敗。"
-    return f"{why}\n技術細節：{type(e).__name__}: {mask_url_password(str(e))}"
+    return f"{why}\n技術細節：{type(e).__name__}: {scrub_error_text(str(e))}"
 
 
 _TIMEOUT = httpx.Timeout(600.0, connect=10.0)
@@ -120,7 +121,7 @@ def _rejected_param(body: dict[str, Any], message: str) -> str | None:
     return None
 
 
-async def _sse_chunks(resp: httpx.Response) -> AsyncIterator[dict[str, Any]]:
+async def _sse_chunks(resp: httpx.Response, secrets: tuple[str, ...] = ()) -> AsyncIterator[dict[str, Any]]:
     """逐一取出 `data:` 行的 JSON；`[DONE]` 結束，串流中的 error 物件丟 ModelHTTPError。"""
     async for line in resp.aiter_lines():
         if not line.startswith("data:"):
@@ -133,7 +134,8 @@ async def _sse_chunks(resp: httpx.Response) -> AsyncIterator[dict[str, Any]]:
         chunk = json.loads(data)
         if isinstance(chunk, dict) and chunk.get("error"):
             err = chunk["error"]
-            raise ModelHTTPError(0, str(err.get("message") or err) if isinstance(err, dict) else str(err))
+            message = str(err.get("message") or err) if isinstance(err, dict) else str(err)
+            raise ModelHTTPError(0, scrub_error_text(message, secrets))
         yield chunk
 
 
@@ -351,6 +353,9 @@ class OpenAIModel:
     def _url(self, path: str) -> str:
         return f"{self.base_url.rstrip('/')}/{path}"
 
+    def _without_key(self, text: str) -> str:
+        return scrub_error_text(text, (self.api_key,))
+
     def reconfigure(self, *, base_url: str | None = None, api_key: str | None = None,
                     model: str | None = None, engine: str | None = None) -> None:
         """熱切換 local 模型端點（IP/URL、api_key 或模型名稱）或引擎設定，保留同一個實例。
@@ -538,16 +543,16 @@ class OpenAIModel:
                 async with c.stream("POST", self._root_url() + path, json=body) as r:
                     if r.status_code != 200:
                         await r.aread()
-                        return f"HTTP {r.status_code}：{_error_message(r)}"
+                        return f"HTTP {r.status_code}：{self._without_key(_error_message(r))}"
                     async for line in r.aiter_lines():
                         try:
                             obj = json.loads(line) if line.strip() else None
                         except ValueError:
                             continue
                         if isinstance(obj, dict) and obj.get("error"):
-                            return mask_url_password(str(obj["error"]))
+                            return self._without_key(str(obj["error"]))
         except httpx.HTTPError as e:
-            return mask_url_password(str(e) or type(e).__name__)
+            return self._without_key(str(e) or type(e).__name__)
         return ""
 
     async def list_models(self) -> list[str]:
@@ -586,8 +591,8 @@ class OpenAIModel:
             status, message = resp.status_code, _error_message(resp)
             if status == 404:
                 raise ModelEndpointError(
-                    status, f"{message}。找不到 {url}：請確認 OPENAI_BASE_URL 是否正確（通常以 /v1 結尾），"
-                            f"以及模型名稱 {self.name!r} 是否存在", resp.headers)
+                    status, self._without_key(f"{message}。找不到 {url}：請確認 OPENAI_BASE_URL 是否正確（通常以 /v1 結尾），"
+                                              f"以及模型名稱 {self.name!r} 是否存在"), resp.headers)
             if status == 400 and "stream_options" in body and "stream_options" in message:
                 self._stream_usage = False  # 有些伺服器不認 stream_options
                 body.pop("stream_options")
@@ -613,7 +618,7 @@ class OpenAIModel:
                 transient += 1
                 wait = 0.5 * transient
             else:
-                raise ModelHTTPError(status, message, resp.headers)
+                raise ModelHTTPError(status, self._without_key(message), resp.headers)
             await asyncio.sleep(wait)
 
     async def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
@@ -650,7 +655,7 @@ class OpenAIModel:
         alert: RepetitionAlert | None = None
         usage: dict[str, Any] | None = None   # 最後一個 usage 物件；cache_n（llama.cpp）可能在別的 chunk，所以串流結束才送出
         cache_n: int | None = None
-        async for chunk in _sse_chunks(resp):
+        async for chunk in _sse_chunks(resp, (self.api_key,)):
             pending: list[Event] = []
             if u := chunk.get("usage"):
                 usage = u
