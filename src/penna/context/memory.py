@@ -209,6 +209,27 @@ def validate_memory_path(candidate: str | Path, layout: MemoryLayout) -> Path:
     return Path(absolute)
 
 
+def memory_target(raw: str, base: Path | str, layout: MemoryLayout) -> Path | None:
+    """權限引擎用：工具的路徑參數（相對路徑從 base，也就是工作資料夾算起，和工具自己的解析一致）指向記憶資料夾嗎？
+    回傳 None：不在資料夾的字面範圍裡，照一般規則判定。回傳路徑：在裡面，而且三層驗證都過。
+    丟 PathTraversalError：字面上在資料夾裡，卻驗證失敗（引擎要拒絕，不能退回一般規則）。
+    `..` 要用原字串檢查：先被 abspath 抹平的話，symlink 加 .. 實際會落在別處。"""
+    if not layout.enabled or not isinstance(raw, str):
+        return None
+    text = raw
+    if text == "~" or text.startswith(("~/", "~\\") if os.name == "nt" else "~/"):
+        text = os.path.expanduser(text)
+    try:
+        absolute = os.path.abspath(text if os.path.isabs(text) else os.path.join(base, text))
+        root = os.path.abspath(layout.dir)
+    except (ValueError, OSError):
+        return None
+    if not _within(os.path.normcase(absolute), os.path.normcase(root)):
+        return None
+    _clean_input(raw)
+    return validate_memory_path(absolute, layout)
+
+
 # ---- 掃描與索引 --------------------------------------------------------------
 
 def _read_head(path: Path) -> str:

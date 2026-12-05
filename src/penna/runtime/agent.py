@@ -351,6 +351,7 @@ class Agent:
         """掛上專案上下文並註冊 Skill 工具。記憶沒有專屬工具：記憶資料夾用既有的檔案工具讀寫。"""
         from ..tools.project import skill_tool
         self.services.project = project
+        self.services.permissions.memory_layout = project.memory_layout   # 記憶資料夾的免詢問通道（permission/engine.py）
         self.scope.tools.add(skill_tool(project))
 
     def enable_subagents(self, max_turns: int = 50) -> None:

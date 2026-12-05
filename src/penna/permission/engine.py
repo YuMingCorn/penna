@@ -9,7 +9,7 @@
   WebFetch(domain:x.com)   網域（含子網域）
   其他工具名稱             整個工具
 
-判定順序：deny 規則 → 硬拒絕清單 → 工具自帶放行 → plan 模式擋非唯讀 → ask 規則 → allow 規則（含本次對話記住的）
+判定順序：deny 規則 → 硬拒絕清單 → 工具自帶放行 → plan 模式擋非唯讀 → ask 規則 → 自動記憶資料夾 → allow 規則（含本次對話記住的）
           → 權限模式（bypassPermissions / dontAsk）→ 各類工具預設 → auto 模式的分類器。
 Bash 複合指令（&& ; | ||）會拆段：deny/ask 任一段命中即生效，allow 需每一段都被允許。
 
@@ -21,6 +21,9 @@ Bash 複合指令（&& ; | ||）會拆段：deny/ask 任一段命中即生效，
   dontAsk            全部允許、不提示使用者，但每次仍發出 PermissionDecision 記錄
   auto               本來要詢問的呼叫交給對話分類器（LLM）決定；失敗或回 ASK 就退回詢問
 規則層永遠優先於模式；合併 worktree（NO_ALWAYS_KINDS）在任何模式下都要使用者親自確認。
+自動記憶資料夾（見 context/memory.py）：Read、Glob、Grep、Write、Edit 的目標通過 validate_memory_path 的三層驗證就不詢問，
+並且不算受保護的檔案（它在 ~/.penna 底下，否則會被當成使用者設定資料夾）；字面上在資料夾裡卻驗證失敗（.. 或指向外面的連結）就拒絕。
+資料夾裡的 .env、.git、.agent、AGENTS.md 這類名稱仍走一般判定；Bash 碰到資料夾仍照 Bash 的規則（擋寫入 ~/.penna）。
 讀取 .env 或 .env.*（Read／Grep 指向它，或 Bash 指令提到它；.env.example、.env.sample、.env.template 除外）
 和修改受保護的檔案一樣：「一律允許」與 auto 分類器都不涵蓋，bypassPermissions 與 dontAsk 照舊放行。
 """
@@ -29,6 +32,7 @@ from __future__ import annotations
 
 import fnmatch
 import itertools
+import os
 import re
 import shlex
 import time
@@ -37,6 +41,7 @@ from pathlib import Path, PurePath
 from typing import Callable, Literal, Protocol
 
 from ..context.config import USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, user_config_dir
+from ..context.memory import MemoryLayout, PathTraversalError, memory_target
 from ..context.project import guard_root
 from ..tools.base import Tool, is_secret_env_name
 from ..tools.web import url_host
@@ -369,6 +374,7 @@ class PermissionEngine:
     classifier_retry_after: float = 60.0
     disabled_modes: frozenset[str] = frozenset()
     managed_rules_only: bool = False
+    memory_layout: MemoryLayout | None = None   # 自動記憶資料夾（Agent.use_project 設定）；None 或 enabled=False 時沒有免詢問的通道
     _classifier_failures: int = field(default=0, repr=False)
     _classifier_paused_until: float = field(default=0.0, repr=False)
     _clock: "Callable[[], float]" = field(default=time.monotonic, repr=False)
@@ -477,8 +483,10 @@ class PermissionEngine:
         guard_root）、家目錄的 ~/.agent/（使用者層級的設定、skills、AGENTS.md），以及使用者設定資料夾
         （~/.penna 或 PENNA_HOME：金鑰與信任清單）；其他地方本來就會詢問。"""
         path = tool.target_path(args, at.workdir)
-        if path is None:
-            return False
+        return path is not None and self._protected_path(at, path)
+
+    def _protected_path(self, at: CheckScope, path: Path) -> bool:
+        """_protected 的路徑部分：path 是已解析的絕對路徑。"""
         # 使用者設定資料夾（~/.penna 或 PENNA_HOME）：放金鑰的 .env 與信任清單。要先比，PENNA_HOME 可能就在工作資料夾裡面
         if _is_prefix(_word_parts(str(user_config_dir().resolve())), _word_parts(str(path))):
             return True
@@ -492,6 +500,48 @@ class PermissionEngine:
         except ValueError:
             return False
         return bool(parts) and _norm_part(parts[0]) in (".agent", USER_CONFIG_DIR_NAME)
+
+    def _memory_root_trusted(self, at: CheckScope, layout: MemoryLayout) -> bool:
+        """記憶資料夾本身可不可以享有免詢問：預設位置（設定資料夾/projects/<專案>/memory）一定可以。
+        使用者用環境變數或設定檔指到別處時，那裡不能是受保護的位置（.agent、.git、~/.penna…），
+        也不能是家目錄或設定資料夾的上層（指到 ~ 或磁碟根目錄就等於整個家目錄都免詢問）。"""
+        if layout.source == "default":
+            return True
+        root = Path(os.path.abspath(layout.dir)).resolve()
+        if self._protected_path(at, root):
+            return False
+        return not any(guarded.resolve().is_relative_to(root) for guarded in (Path.home(), user_config_dir()))
+
+    def _memory_decision(self, at: CheckScope, tool: Tool, args: dict) -> Decision | None:
+        """自動記憶資料夾的通道：Read、Glob、Grep、Write、Edit 這類以路徑參數指定目標的檔案工具。
+        None = 不是記憶資料夾（或通道關閉），照一般規則；allow = 目標通過三層驗證，不詢問；
+        deny = 字面上在資料夾裡卻驗證失敗（.. 或指向外面的連結），fail-closed。Bash 不走這條。"""
+        layout = self.memory_layout
+        if (layout is None or not layout.enabled or self.managed_rules_only or tool.kind not in ("read", "edit")
+                or not tool.path_arg or self._read_source(tool, args) is not None):
+            return None
+        raw = args.get(tool.path_arg)
+        if not isinstance(raw, str) or not raw.strip():
+            return None   # Grep、Glob 沒給 path：搜尋工作資料夾，不是記憶資料夾
+        try:
+            target = memory_target(raw, at.workdir, layout)
+        except PathTraversalError as e:
+            return Decision("deny", f"記憶資料夾的路徑不合格：{e}", "memory")
+        if target is None:
+            return None
+        # 其他字串參數（Glob 的 pattern）有 .. 一層：Glob 會把樣式開頭不含萬用字元的幾層接在 path 後面，.. 就走出資料夾了
+        for key, value in args.items():
+            if key != tool.path_arg and isinstance(value, str) and ".." in re.split(r"[\\/]", value):
+                return None
+        if not self._memory_root_trusted(at, layout):
+            return None
+        try:
+            parts = [_norm_part(p) for p in target.relative_to(Path(os.path.abspath(layout.dir))).parts]
+        except ValueError:
+            return None
+        if _protected_parts(parts) or _is_key_file(parts) or (parts and is_secret_env_name(parts[-1])):
+            return None   # 資料夾裡的 .env、.git、.agent、AGENTS.md 這類名稱：和別處一樣走一般判定
+        return Decision("allow", "自動記憶資料夾", "memory")
 
     def _secret_env(self, at: CheckScope, tool: Tool, args: dict) -> bool:
         """讀取 .env 或 .env.*（範本 .env.example 等除外）或 .agent/settings.local.json：Read/Grep/Glob 的目標是這個檔案，
@@ -533,6 +583,8 @@ class PermissionEngine:
             return Decision("ask", f"命中 ask 規則 {r}", "rule")
         if source is not None and (r := self._any(at, self.ask, READ_PROBE, source)):
             return Decision("ask", f"來源檔命中 ask 規則 {r}", "rule")
+        if (memory := self._memory_decision(at, tool, args)) is not None:   # 要在受保護路徑的判定之前：預設位置在 ~/.penna 底下
+            return memory
         allowed = self.allow + self._session_rules()
         if self._guarded(at, tool, args):
             allowed = self.allow   # penna 設定、git、.env、專案說明檔、讀 .env：「一律允許」按鈕不涵蓋，每次都問
