@@ -1,0 +1,365 @@
+{
+ "env": {
+  "commit": "5ef5588",
+  "src_dirty": false,
+  "python": "3.14.3",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "prompt_toolkit": "3.0.53",
+  "rich": "15.0.0",
+  "wcwidth": "0.9.5",
+  "cpus": 20,
+  "when": "2026-12-05 08:54:46"
+ },
+ "conpty": {
+  "frames_total": 576,
+  "warm": {
+   "frames": 2,
+   "fps": 2.0,
+   "d_render_flush": {
+    "n": 2,
+    "p50": 2.5025,
+    "p95": 19.0796,
+    "max": 19.0796,
+    "mean": 10.7911
+   },
+   "flush_only": {
+    "n": 2,
+    "p50": 0.1707,
+    "p95": 0.417,
+    "max": 0.417,
+    "mean": 0.2939
+   },
+   "view_in_frame": {
+    "n": 2,
+    "p50": 0.0122,
+    "p95": 0.0125,
+    "max": 0.0125,
+    "mean": 0.0123
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 5745.5,
+    "max": 11469
+   }
+  },
+  "stream": {
+   "frames": 547,
+   "fps": 91.2,
+   "d_render_flush": {
+    "n": 547,
+    "p50": 2.8842,
+    "p95": 9.0818,
+    "max": 82.4233,
+    "mean": 3.8452
+   },
+   "flush_only": {
+    "n": 547,
+    "p50": 0.1922,
+    "p95": 0.4743,
+    "max": 5.1209,
+    "mean": 0.2477
+   },
+   "view_in_frame": {
+    "n": 547,
+    "p50": 0.0244,
+    "p95": 0.0689,
+    "max": 0.391,
+    "mean": 0.0318
+   },
+   "gc_in_frame_max_ms": 78.88,
+   "bytes_per_frame": {
+    "p50": 58,
+    "max": 11124
+   }
+  },
+  "stream_resize": {
+   "frames": 2,
+   "fps": 1.0,
+   "d_render_flush": {
+    "n": 2,
+    "p50": 2.5521,
+    "p95": 1032.4271,
+    "max": 1032.4271,
+    "mean": 517.4896
+   },
+   "flush_only": {
+    "n": 2,
+    "p50": 0.1414,
+    "p95": 0.7874,
+    "max": 0.7874,
+    "mean": 0.4644
+   },
+   "view_in_frame": {
+    "n": 2,
+    "p50": 0.0198,
+    "p95": 0.0365,
+    "max": 0.0365,
+    "mean": 0.0282
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 1566.5,
+    "max": 3111
+   }
+  },
+  "cooldown": {
+   "frames": 4,
+   "fps": 4.0,
+   "d_render_flush": {
+    "n": 4,
+    "p50": 6.5036,
+    "p95": 520.6602,
+    "max": 520.6602,
+    "mean": 133.2142
+   },
+   "flush_only": {
+    "n": 4,
+    "p50": 0.1758,
+    "p95": 0.6667,
+    "max": 0.6667,
+    "mean": 0.2667
+   },
+   "view_in_frame": {
+    "n": 4,
+    "p50": 0.021,
+    "p95": 0.0277,
+    "max": 0.0277,
+    "mean": 0.0194
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 1692.0,
+    "max": 3437
+   }
+  },
+  "idle": {
+   "frames": 20,
+   "fps": 2.0,
+   "d_render_flush": {
+    "n": 20,
+    "p50": 2.2618,
+    "p95": 5.0166,
+    "max": 5.3941,
+    "mean": 2.7291
+   },
+   "flush_only": {
+    "n": 20,
+    "p50": 0.1549,
+    "p95": 0.2822,
+    "max": 0.5695,
+    "mean": 0.1815
+   },
+   "view_in_frame": {
+    "n": 20,
+    "p50": 0.029,
+    "p95": 0.0425,
+    "max": 0.1158,
+    "mean": 0.0345
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 22.0,
+    "max": 22
+   }
+  },
+  "after": {
+   "frames": 1,
+   "fps": 1.0,
+   "d_render_flush": {
+    "n": 1,
+    "p50": 2.4546,
+    "p95": 2.4546,
+    "max": 2.4546,
+    "mean": 2.4546
+   },
+   "flush_only": {
+    "n": 1,
+    "p50": 0.8302,
+    "p95": 0.8302,
+    "max": 0.8302,
+    "mean": 0.8302
+   },
+   "view_in_frame": {
+    "n": 1,
+    "p50": 0.0,
+    "p95": 0.0,
+    "max": 0.0,
+    "mean": 0.0
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 864,
+    "max": 864
+   }
+  },
+  "resize_frames": {
+   "n": 3,
+   "d_render_flush": {
+    "n": 3,
+    "p50": 520.6602,
+    "p95": 1032.4271,
+    "max": 1032.4271,
+    "mean": 519.1544
+   },
+   "transcript_resize_in_frame": {
+    "n": 3,
+    "p50": 1.3755,
+    "p95": 5.9171,
+    "max": 5.9171,
+    "mean": 2.4313
+   },
+   "get_size_in_frame": {
+    "n": 3,
+    "p50": 0.1764,
+    "p95": 512.0567,
+    "max": 512.0567,
+    "mean": 170.7574
+   }
+  },
+  "transcript_resize_calls": {
+   "n": 575,
+   "p50": 0.0023,
+   "p95": 0.0036,
+   "max": 5.9171,
+   "mean": 0.0154
+  },
+  "get_size_calls": {
+   "n": 615,
+   "p50": 0.0546,
+   "p95": 0.1904,
+   "max": 512.0567,
+   "mean": 1.7184
+  },
+  "gc_pauses": {
+   "n": 86,
+   "p50": 0.0013,
+   "p95": 3.3353,
+   "max": 78.8842,
+   "mean": 1.406,
+   "over_8ms": 1
+  },
+  "slowest_frames": [
+   {
+    "flush": 0.79,
+    "bytes": 3111,
+    "view": 0.02,
+    "resize": 5.92,
+    "get_size": 0.18,
+    "gc": 0.0,
+    "dur": 1032.43,
+    "rel": 8.55464649999999,
+    "phase": "stream_resize",
+    "size": [
+     79,
+     36
+    ]
+   },
+   {
+    "flush": 0.67,
+    "bytes": 3362,
+    "view": 0.01,
+    "resize": 1.38,
+    "get_size": 512.06,
+    "gc": 0.0,
+    "dur": 520.66,
+    "rel": 9.0754265999999,
+    "phase": "cooldown",
+    "size": [
+     99,
+     36
+    ]
+   },
+   {
+    "flush": 0.22,
+    "bytes": 22,
+    "view": 0.03,
+    "resize": 0.0,
+    "get_size": 0.04,
+    "gc": 78.88,
+    "dur": 82.42,
+    "rel": 6.179170999999997,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ]
+   },
+   {
+    "flush": 0.52,
+    "bytes": 4385,
+    "view": 0.01,
+    "resize": 0.0,
+    "get_size": 0.14,
+    "gc": 0.0,
+    "dur": 22.41,
+    "rel": 3.7081035999999585,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ]
+   },
+   {
+    "flush": 0.42,
+    "bytes": 11469,
+    "view": 0.01,
+    "resize": 0.0,
+    "get_size": 0.02,
+    "gc": 0.0,
+    "dur": 19.08,
+    "rel": 0.0,
+    "phase": "warm",
+    "size": [
+     119,
+     37
+    ]
+   }
+  ],
+  "sent": {
+   "chunks": 1083,
+   "keys": 0
+  },
+  "transcript_lines": 211,
+  "idle_after_render_10s": 20,
+  "offset_after": 68,
+  "t0_perf": 2007.9803647,
+  "stalls": [
+   {
+    "samples": [
+     "  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio\\base_events.py\", line 706, in run_until_complete\n    self.run_forever()\n  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio\\base_events.py\", line 677, in run_forever\n    self._run_once()\n  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio\\base_events.py\", line 2046, in _run_once\n    handle._run()\n  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio\\events.py\", line 94, in _run\n    self._context.run(self._callback, *self._args)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\application\\application.py\", line 1228, in _poll_output_size\n    new_size = self.output.get_size()\n  File \"D:\\Projects\\agent_harness\\scripts\\bench_tui.py\", line 403, in get_size\n    size = orig_get_size()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\win32.py\", line 141, in get_size\n    info = self.get_win32_screen_buffer_info()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\win32.py\", line 210, in get_win32_screen_buffer_info\n    success = windll.kernel32.GetConsoleScreenBufferInfo(\n",
+     "  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio\\base_events.py\", line 706, in run_until_complete\n    self.run_forever()\n  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio\\base_events.py\", line 677, in run_forever\n    self._run_once()\n  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio\\base_events.py\", line 2046, in _run_once\n    handle._run()\n  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio\\events.py\", line 94, in _run\n    self._context.run(self._callback, *self._args)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\application\\application.py\", line 1228, in _poll_output_size\n    new_size = self.output.get_size()\n  File \"D:\\Projects\\agent_harness\\scripts\\bench_tui.py\", line 403, in get_size\n    size = orig_get_size()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\win32.py\", line 141, in get_size\n    info = self.get_win32_screen_buffer_info()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\win32.py\", line 210, in get_win32_screen_buffer_info\n    success = windll.kernel32.GetConsoleScreenBufferInfo(\n",
+     "  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio\\base_events.py\", line 706, in run_until_complete\n    self.run_forever()\n  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio\\base_events.py\", line 677, in run_forever\n    self._run_once()\n  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio\\base_events.py\", line 2046, in _run_once\n    handle._run()\n  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio\\events.py\", line 94, in _run\n    self._context.run(self._callback, *self._args)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\application\\application.py\", line 1228, in _poll_output_size\n    new_size = self.output.get_size()\n  File \"D:\\Projects\\agent_harness\\scripts\\bench_tui.py\", line 403, in get_size\n    size = orig_get_size()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\win32.py\", line 141, in get_size\n    info = self.get_win32_screen_buffer_info()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\win32.py\", line 210, in get_win32_screen_buffer_info\n    success = windll.kernel32.GetConsoleScreenBufferInfo(\n",
+     "  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\eventloop\\utils.py\", line 79, in schedule\n    func()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\application\\application.py\", line 467, in redraw\n    self._redraw()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\application\\application.py\", line 539, in _redraw\n    self.context.copy().run(run_in_context)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\application\\application.py\", line 522, in run_in_context\n    self.renderer.render(self, self.layout)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 629, in render\n    size = output.get_size()\n  File \"D:\\Projects\\agent_harness\\scripts\\bench_tui.py\", line 403, in get_size\n    size = orig_get_size()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\win32.py\", line 141, in get_size\n    info = self.get_win32_screen_buffer_info()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\win32.py\", line 210, in get_win32_screen_buffer_info\n    success = windll.kernel32.GetConsoleScreenBufferInfo(\n",
+     "  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\eventloop\\utils.py\", line 79, in schedule\n    func()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\application\\application.py\", line 467, in redraw\n    self._redraw()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\application\\application.py\", line 539, in _redraw\n    self.context.copy().run(run_in_context)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\application\\application.py\", line 522, in run_in_context\n    self.renderer.render(self, self.layout)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 629, in render\n    size = output.get_size()\n  File \"D:\\Projects\\agent_harness\\scripts\\bench_tui.py\", line 403, in get_size\n    size = orig_get_size()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\win32.py\", line 141, in get_size\n    info = self.get_win32_screen_buffer_info()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\win32.py\", line 210, in get_win32_screen_buffer_info\n    success = windll.kernel32.GetConsoleScreenBufferInfo(\n",
+     "  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio\\events.py\", line 94, in _run\n    self._context.run(self._callback, *self._args)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\eventloop\\utils.py\", line 79, in schedule\n    func()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\application\\application.py\", line 467, in redraw\n    self._redraw()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\application\\application.py\", line 539, in _redraw\n    self.context.copy().run(run_in_context)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\application\\application.py\", line 522, in run_in_context\n    self.renderer.render(self, self.layout)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 727, in render\n    output.flush()\n  File \"D:\\Projects\\agent_harness\\scripts\\bench_tui.py\", line 371, in flush\n    orig_flush()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\windows10.py\", line 50, in flush\n    windll.kernel32.GetConsoleMode(self._hconsole, byref(original_mode))\n"
+    ],
+    "age_s": 2.071,
+    "start_rel_s": 7.04,
+    "phase": "stream_resize"
+   }
+  ],
+  "output_class": "Windows10_Output",
+  "input_class": "Win32Input",
+  "key_latency": {
+   "n": 159,
+   "sent": 159,
+   "send_to_frame": {
+    "n": 159,
+    "p50": 13.0255,
+    "p95": 1610.4834,
+    "max": 2016.3593,
+    "mean": 277.0326
+   }
+  },
+  "pty_bytes_read_by_parent": 357343
+ },
+ "probe_conpty": {
+  "raw_reply": "",
+  "decrqm_2026": null,
+  "supported": false,
+  "got_da1": false,
+  "term_program": "vscode",
+  "wt_session": false,
+  "query_passed_through_to_host": true
+ }
+}

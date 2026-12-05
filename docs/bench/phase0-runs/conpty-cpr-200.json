@@ -1,0 +1,353 @@
+{
+ "env": {
+  "commit": "5ef5588",
+  "src_dirty": false,
+  "python": "3.14.3",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "prompt_toolkit": "3.0.53",
+  "rich": "15.0.0",
+  "wcwidth": "0.9.5",
+  "cpus": 20,
+  "when": "2026-12-05 08:56:25"
+ },
+ "conpty": {
+  "frames_total": 747,
+  "warm": {
+   "frames": 2,
+   "fps": 2.0,
+   "d_render_flush": {
+    "n": 2,
+    "p50": 3.6744,
+    "p95": 20.1531,
+    "max": 20.1531,
+    "mean": 11.9137
+   },
+   "flush_only": {
+    "n": 2,
+    "p50": 0.2004,
+    "p95": 0.5156,
+    "max": 0.5156,
+    "mean": 0.358
+   },
+   "view_in_frame": {
+    "n": 2,
+    "p50": 0.0136,
+    "p95": 0.0215,
+    "max": 0.0215,
+    "mean": 0.0175
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 5745.5,
+    "max": 11469
+   }
+  },
+  "stream": {
+   "frames": 546,
+   "fps": 91.0,
+   "d_render_flush": {
+    "n": 546,
+    "p50": 3.1216,
+    "p95": 8.5087,
+    "max": 63.8712,
+    "mean": 4.0787
+   },
+   "flush_only": {
+    "n": 546,
+    "p50": 0.2101,
+    "p95": 0.5417,
+    "max": 8.7286,
+    "mean": 0.2665
+   },
+   "view_in_frame": {
+    "n": 546,
+    "p50": 0.0236,
+    "p95": 0.0787,
+    "max": 0.2366,
+    "mean": 0.0325
+   },
+   "gc_in_frame_max_ms": 61.26,
+   "bytes_per_frame": {
+    "p50": 57.0,
+    "max": 11156
+   }
+  },
+  "stream_resize": {
+   "frames": 175,
+   "fps": 87.5,
+   "d_render_flush": {
+    "n": 175,
+    "p50": 2.6882,
+    "p95": 6.6046,
+    "max": 56.0771,
+    "mean": 3.5745
+   },
+   "flush_only": {
+    "n": 175,
+    "p50": 0.1962,
+    "p95": 0.4102,
+    "max": 16.6322,
+    "mean": 0.3104
+   },
+   "view_in_frame": {
+    "n": 175,
+    "p50": 0.0354,
+    "p95": 0.0852,
+    "max": 0.3049,
+    "mean": 0.0412
+   },
+   "gc_in_frame_max_ms": 51.57,
+   "bytes_per_frame": {
+    "p50": 22,
+    "max": 4509
+   }
+  },
+  "cooldown": {
+   "frames": 3,
+   "fps": 3.0,
+   "d_render_flush": {
+    "n": 3,
+    "p50": 3.3326,
+    "p95": 7.445,
+    "max": 7.445,
+    "mean": 4.5536
+   },
+   "flush_only": {
+    "n": 3,
+    "p50": 0.2246,
+    "p95": 0.2964,
+    "max": 0.2964,
+    "mean": 0.2266
+   },
+   "view_in_frame": {
+    "n": 3,
+    "p50": 0.0412,
+    "p95": 0.0426,
+    "max": 0.0426,
+    "mean": 0.0409
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 22,
+    "max": 22
+   }
+  },
+  "idle": {
+   "frames": 20,
+   "fps": 2.0,
+   "d_render_flush": {
+    "n": 20,
+    "p50": 2.4502,
+    "p95": 6.5266,
+    "max": 10.4369,
+    "mean": 3.2342
+   },
+   "flush_only": {
+    "n": 20,
+    "p50": 0.1532,
+    "p95": 0.4358,
+    "max": 0.5737,
+    "mean": 0.2058
+   },
+   "view_in_frame": {
+    "n": 20,
+    "p50": 0.0356,
+    "p95": 0.1905,
+    "max": 0.2002,
+    "mean": 0.0551
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 22.0,
+    "max": 22
+   }
+  },
+  "after": {
+   "frames": 1,
+   "fps": 1.0,
+   "d_render_flush": {
+    "n": 1,
+    "p50": 2.3588,
+    "p95": 2.3588,
+    "max": 2.3588,
+    "mean": 2.3588
+   },
+   "flush_only": {
+    "n": 1,
+    "p50": 0.6704,
+    "p95": 0.6704,
+    "max": 0.6704,
+    "mean": 0.6704
+   },
+   "view_in_frame": {
+    "n": 1,
+    "p50": 0.0,
+    "p95": 0.0,
+    "max": 0.0,
+    "mean": 0.0
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 862,
+    "max": 862
+   }
+  },
+  "resize_frames": {
+   "n": 5,
+   "d_render_flush": {
+    "n": 5,
+    "p50": 11.9967,
+    "p95": 14.1084,
+    "max": 14.1084,
+    "mean": 10.4991
+   },
+   "transcript_resize_in_frame": {
+    "n": 5,
+    "p50": 1.4668,
+    "p95": 1.7619,
+    "max": 1.7619,
+    "mean": 1.2611
+   },
+   "get_size_in_frame": {
+    "n": 5,
+    "p50": 0.271,
+    "p95": 3.6269,
+    "max": 3.6269,
+    "mean": 0.9001
+   }
+  },
+  "transcript_resize_calls": {
+   "n": 746,
+   "p50": 0.0025,
+   "p95": 0.0049,
+   "max": 1.7619,
+   "mean": 0.0116
+  },
+  "get_size_calls": {
+   "n": 791,
+   "p50": 0.0564,
+   "p95": 0.2012,
+   "max": 3.6269,
+   "mean": 0.0794
+  },
+  "gc_pauses": {
+   "n": 110,
+   "p50": 0.0013,
+   "p95": 4.6384,
+   "max": 61.2554,
+   "mean": 1.5973,
+   "over_8ms": 3
+  },
+  "slowest_frames": [
+   {
+    "flush": 0.32,
+    "bytes": 22,
+    "view": 0.03,
+    "resize": 0.01,
+    "get_size": 0.05,
+    "gc": 61.26,
+    "dur": 63.87,
+    "rel": 6.081335000000308,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ]
+   },
+   {
+    "flush": 0.17,
+    "bytes": 22,
+    "view": 0.06,
+    "resize": 0.0,
+    "get_size": 0.06,
+    "gc": 51.57,
+    "dur": 56.08,
+    "rel": 8.299261900000147,
+    "phase": "stream_resize",
+    "size": [
+     119,
+     36
+    ]
+   },
+   {
+    "flush": 16.63,
+    "bytes": 22,
+    "view": 0.19,
+    "resize": 0.0,
+    "get_size": 0.21,
+    "gc": 0.0,
+    "dur": 25.68,
+    "rel": 7.6227670000002945,
+    "phase": "stream_resize",
+    "size": [
+     59,
+     35
+    ]
+   },
+   {
+    "flush": 1.12,
+    "bytes": 5060,
+    "view": 0.18,
+    "resize": 0.0,
+    "get_size": 0.43,
+    "gc": 0.0,
+    "dur": 23.47,
+    "rel": 1.8429882000000362,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ]
+   },
+   {
+    "flush": 0.24,
+    "bytes": 59,
+    "view": 0.02,
+    "resize": 0.0,
+    "get_size": 0.09,
+    "gc": 11.65,
+    "dur": 20.99,
+    "rel": 3.074558600000273,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ]
+   }
+  ],
+  "sent": {
+   "chunks": 1439,
+   "keys": 0
+  },
+  "transcript_lines": 211,
+  "idle_after_render_10s": 20,
+  "offset_after": 130,
+  "t0_perf": 2107.2966613,
+  "stalls": [],
+  "output_class": "Windows10_Output",
+  "input_class": "Win32Input",
+  "key_latency": {
+   "n": 159,
+   "sent": 159,
+   "send_to_frame": {
+    "n": 159,
+    "p50": 10.2108,
+    "p95": 23.736,
+    "max": 40.7269,
+    "mean": 10.9716
+   }
+  },
+  "pty_bytes_read_by_parent": 370637,
+  "parent_answered_cpr": true,
+  "cpr_queries_seen": 4
+ },
+ "probe_conpty": {
+  "raw_reply": "",
+  "decrqm_2026": null,
+  "supported": false,
+  "got_da1": false,
+  "term_program": "vscode",
+  "wt_session": false,
+  "query_passed_through_to_host": true
+ }
+}

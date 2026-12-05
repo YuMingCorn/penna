@@ -1,0 +1,103 @@
+{
+ "env": {
+  "commit": "5ef5588",
+  "src_dirty": false,
+  "python": "3.14.3",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "prompt_toolkit": "3.0.53",
+  "rich": "?",
+  "cpus": 20,
+  "when": "2026-12-05 08:41:21"
+ },
+ "startup": {
+  "runs_per_variant": 5,
+  "note": "每個變體先跑 1 次暖身不計，之後 5 次交錯執行；5 次樣本的 P95 等於最大值",
+  "python_pass": {
+   "ok": 5,
+   "ttfi_ms": [
+    46.3,
+    64.3,
+    64.7,
+    74.1,
+    74.4
+   ],
+   "p50": 64.7,
+   "max_as_p95": 74.4,
+   "marks_ms_median": {
+    "site": 64.7
+   }
+  },
+  "min_ptk": {
+   "ok": 5,
+   "ttfi_ms": [
+    341.4,
+    374.0,
+    374.6,
+    453.0,
+    485.8
+   ],
+   "p50": 374.6,
+   "max_as_p95": 485.8,
+   "marks_ms_median": {
+    "site": 57.4,
+    "app_init": 367.7,
+    "first_render": 374.6
+   }
+  },
+  "python -m penna": {
+   "ok": 5,
+   "ttfi_ms": [
+    638.7,
+    643.1,
+    649.1,
+    675.6,
+    808.3
+   ],
+   "p50": 649.1,
+   "max_as_p95": 808.3,
+   "marks_ms_median": {
+    "site": 63.4,
+    "cli_pkg_imported": 177.8,
+    "cli_app_imported": 590.3,
+    "setup_windows_console:start": 592.6,
+    "setup_windows_console:end": 592.7,
+    "ensure_workspace_trust:start": 595.2,
+    "ensure_workspace_trust:end": 595.2,
+    "build:start": 595.2,
+    "build:end": 631.4,
+    "open_screen:start": 631.4,
+    "open_screen:end": 644.8,
+    "app_init": 644.8,
+    "first_render": 649.1
+   }
+  },
+  "penna.exe": {
+   "ok": 5,
+   "ttfi_ms": [
+    649.7,
+    662.3,
+    687.3,
+    689.7,
+    737.8
+   ],
+   "p50": 687.3,
+   "max_as_p95": 737.8,
+   "marks_ms_median": {
+    "site": 76.7,
+    "cli_pkg_imported": 163.2,
+    "cli_app_imported": 602.9,
+    "setup_windows_console:start": 605.7,
+    "setup_windows_console:end": 605.8,
+    "ensure_workspace_trust:start": 608.4,
+    "ensure_workspace_trust:end": 608.5,
+    "build:start": 608.5,
+    "build:end": 638.2,
+    "open_screen:start": 638.2,
+    "open_screen:end": 676.9,
+    "app_init": 676.9,
+    "first_render": 687.3
+   }
+  },
+  "early_typing_abc_visible": true
+ }
+}

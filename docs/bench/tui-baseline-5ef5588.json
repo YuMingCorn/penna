@@ -1,0 +1,2064 @@
+{
+ "env": {
+  "commit": "5ef5588",
+  "src_dirty": false,
+  "python": "3.14.3",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "prompt_toolkit": "3.0.53",
+  "rich": "15.0.0",
+  "wcwidth": "0.9.5",
+  "cpus": 20,
+  "when": "2026-12-05 08:58:56"
+ },
+ "micro": {
+  "lines": 10000,
+  "default_max_lines": 5000,
+  "a_rich_print_line": {
+   "n": 10000,
+   "p50": 0.0676,
+   "p95": 0.1956,
+   "max": 19.9724,
+   "mean": 0.096
+  },
+  "b_ansi_parse_line": {
+   "n": 10000,
+   "p50": 0.0446,
+   "p95": 0.2381,
+   "max": 1.5779,
+   "mean": 0.0611
+  },
+  "fragments_per_line": {
+   "mean": 7.95,
+   "max": 111,
+   "chars_per_fragment": 9.94
+  },
+  "ansi_bytes_total": 3166036,
+  "a_rich_print_chunk": {
+   "n": 5000,
+   "p50": 0.0188,
+   "p95": 0.0298,
+   "max": 0.3762,
+   "mean": 0.0209
+  },
+  "b_ansi_parse_chunk": {
+   "n": 5000,
+   "p50": 0.004,
+   "p95": 0.0058,
+   "max": 0.1669,
+   "mean": 0.0042
+  },
+  "c_write_line_fill": {
+   "n": 10000,
+   "p50": 0.0553,
+   "p95": 0.2965,
+   "max": 28.5086,
+   "mean": 0.0809
+  },
+  "rows_at_120": 14484,
+  "c_view_tail": {
+   "n": 2000,
+   "p50": 0.003,
+   "p95": 0.0037,
+   "max": 0.0263,
+   "mean": 0.0031
+  },
+  "c_view_scroll_random": {
+   "n": 2000,
+   "p50": 0.7353,
+   "p95": 2.9418,
+   "max": 25.0764,
+   "mean": 1.0401
+  },
+  "c_view_top": {
+   "n": 50,
+   "p50": 1.3228,
+   "p95": 1.934,
+   "max": 8.5614,
+   "mean": 1.5332
+  },
+  "c_resize_frame_by_width": {
+   "80": {
+    "n": 3,
+    "p50": 68.3351,
+    "p95": 69.4084,
+    "max": 69.4084,
+    "mean": 67.8739
+   },
+   "60": {
+    "n": 3,
+    "p50": 77.3602,
+    "p95": 117.0519,
+    "max": 117.0519,
+    "mean": 88.2704
+   },
+   "120": {
+    "n": 3,
+    "p50": 81.7175,
+    "p95": 84.8322,
+    "max": 84.8322,
+    "mean": 80.6545
+   },
+   "100": {
+    "n": 3,
+    "p50": 68.5988,
+    "p95": 82.1931,
+    "max": 82.1931,
+    "mean": 72.9685
+   }
+  },
+  "c_resize_frame_all": {
+   "n": 12,
+   "p50": 75.4139,
+   "p95": 84.8322,
+   "max": 117.0519,
+   "mean": 77.4418
+  },
+  "e2e_chunk_print_to_transcript": {
+   "n": 3000,
+   "p50": 0.0371,
+   "p95": 0.0951,
+   "max": 3.3592,
+   "mean": 0.0442
+  },
+  "c_write_line_at_cap": {
+   "n": 2000,
+   "p50": 0.0836,
+   "p95": 0.4249,
+   "max": 2.2044,
+   "mean": 0.1134
+  },
+  "e2e_longline_chunk_by_length": {
+   "0-1k": {
+    "n": 250,
+    "p50": 0.0848,
+    "p95": 0.3632,
+    "max": 2.3938,
+    "mean": 0.1432
+   },
+   "1k-5k": {
+    "n": 1000,
+    "p50": 0.292,
+    "p95": 0.4405,
+    "max": 1.5542,
+    "mean": 0.2983
+   },
+   "5k-10k": {
+    "n": 1250,
+    "p50": 0.68,
+    "p95": 0.8675,
+    "max": 2.9602,
+    "mean": 0.6859
+   },
+   "10k-20k": {
+    "n": 2500,
+    "p50": 1.3271,
+    "p95": 2.5613,
+    "max": 9.5469,
+    "mean": 1.4446
+   }
+  },
+  "status_bar_render": {
+   "n": 500,
+   "p50": 0.2418,
+   "p95": 0.4167,
+   "max": 1.3578,
+   "mean": 0.2505
+  },
+  "status_context_estimate_200msgs": {
+   "n": 20,
+   "p50": 4.2776,
+   "p95": 4.7311,
+   "max": 5.4976,
+   "mean": 4.203
+  },
+  "status_context_estimate_bytes": 322159
+ },
+ "render_status_heavy": {
+  "frames_total": 427,
+  "warm": {
+   "frames": 2,
+   "fps": 2.0,
+   "d_render_flush": {
+    "n": 2,
+    "p50": 6.6643,
+    "p95": 25.0143,
+    "max": 25.0143,
+    "mean": 15.8393
+   },
+   "flush_only": {
+    "n": 2,
+    "p50": 0.0453,
+    "p95": 0.1008,
+    "max": 0.1008,
+    "mean": 0.0731
+   },
+   "view_in_frame": {
+    "n": 2,
+    "p50": 0.0207,
+    "p95": 0.0226,
+    "max": 0.0226,
+    "mean": 0.0217
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 4220.0,
+    "max": 8418
+   }
+  },
+  "stream": {
+   "frames": 316,
+   "fps": 52.7,
+   "d_render_flush": {
+    "n": 316,
+    "p50": 5.7248,
+    "p95": 16.7475,
+    "max": 163.6655,
+    "mean": 8.0711
+   },
+   "flush_only": {
+    "n": 316,
+    "p50": 0.0271,
+    "p95": 0.1065,
+    "max": 0.9679,
+    "mean": 0.046
+   },
+   "view_in_frame": {
+    "n": 316,
+    "p50": 0.0475,
+    "p95": 0.1153,
+    "max": 0.41,
+    "mean": 0.0581
+   },
+   "gc_in_frame_max_ms": 152.3,
+   "bytes_per_frame": {
+    "p50": 67.0,
+    "max": 8768
+   }
+  },
+  "stream_resize": {
+   "frames": 85,
+   "fps": 42.5,
+   "d_render_flush": {
+    "n": 85,
+    "p50": 4.8772,
+    "p95": 14.9168,
+    "max": 300.6573,
+    "mean": 15.5627
+   },
+   "flush_only": {
+    "n": 85,
+    "p50": 0.0236,
+    "p95": 0.0839,
+    "max": 0.1472,
+    "mean": 0.0314
+   },
+   "view_in_frame": {
+    "n": 85,
+    "p50": 0.0548,
+    "p95": 0.0801,
+    "max": 0.4319,
+    "mean": 0.0626
+   },
+   "gc_in_frame_max_ms": 120.82,
+   "bytes_per_frame": {
+    "p50": 27,
+    "max": 4791
+   }
+  },
+  "cooldown": {
+   "frames": 3,
+   "fps": 3.0,
+   "d_render_flush": {
+    "n": 3,
+    "p50": 5.7266,
+    "p95": 13.9584,
+    "max": 13.9584,
+    "mean": 8.3617
+   },
+   "flush_only": {
+    "n": 3,
+    "p50": 0.0206,
+    "p95": 0.0234,
+    "max": 0.0234,
+    "mean": 0.0212
+   },
+   "view_in_frame": {
+    "n": 3,
+    "p50": 0.0816,
+    "p95": 0.1163,
+    "max": 0.1163,
+    "mean": 0.0881
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 22,
+    "max": 22
+   }
+  },
+  "idle": {
+   "frames": 20,
+   "fps": 2.0,
+   "d_render_flush": {
+    "n": 20,
+    "p50": 4.1656,
+    "p95": 5.7348,
+    "max": 10.1332,
+    "mean": 4.1415
+   },
+   "flush_only": {
+    "n": 20,
+    "p50": 0.0177,
+    "p95": 0.0428,
+    "max": 0.1019,
+    "mean": 0.0234
+   },
+   "view_in_frame": {
+    "n": 20,
+    "p50": 0.0609,
+    "p95": 0.0933,
+    "max": 0.1222,
+    "mean": 0.0609
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 22.0,
+    "max": 22
+   }
+  },
+  "after": {
+   "frames": 1,
+   "fps": 1.0,
+   "d_render_flush": {
+    "n": 1,
+    "p50": 3.931,
+    "p95": 3.931,
+    "max": 3.931,
+    "mean": 3.931
+   },
+   "flush_only": {
+    "n": 1,
+    "p50": 0.0316,
+    "p95": 0.0316,
+    "max": 0.0316,
+    "mean": 0.0316
+   },
+   "view_in_frame": {
+    "n": 1,
+    "p50": 0.0,
+    "p95": 0.0,
+    "max": 0.0,
+    "mean": 0.0
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 835,
+    "max": 835
+   }
+  },
+  "resize_frames": {
+   "n": 5,
+   "d_render_flush": {
+    "n": 5,
+    "p50": 189.2992,
+    "p95": 300.6573,
+    "max": 300.6573,
+    "mean": 174.7561
+   },
+   "transcript_resize_in_frame": {
+    "n": 5,
+    "p50": 173.293,
+    "p95": 286.0935,
+    "max": 286.0935,
+    "mean": 161.9661
+   },
+   "get_size_in_frame": {
+    "n": 5,
+    "p50": 0.0003,
+    "p95": 0.0024,
+    "max": 0.0024,
+    "mean": 0.0007
+   }
+  },
+  "transcript_resize_calls": {
+   "n": 426,
+   "p50": 0.0049,
+   "p95": 0.009,
+   "max": 286.0935,
+   "mean": 1.9066
+  },
+  "get_size_calls": {
+   "n": 474,
+   "p50": 0.0029,
+   "p95": 0.0045,
+   "max": 0.8467,
+   "mean": 0.0052
+  },
+  "gc_pauses": {
+   "n": 150,
+   "p50": 0.0022,
+   "p95": 3.485,
+   "max": 152.2974,
+   "mean": 2.2912,
+   "over_8ms": 5
+  },
+  "slowest_frames": [
+   {
+    "flush": 0.06,
+    "bytes": 3089,
+    "view": 0.02,
+    "resize": 286.09,
+    "get_size": 0.0,
+    "gc": 120.82,
+    "dur": 300.66,
+    "rel": 7.3078669999999875,
+    "phase": "stream_resize",
+    "size": [
+     80,
+     36
+    ]
+   },
+   {
+    "flush": 0.09,
+    "bytes": 3066,
+    "view": 0.02,
+    "resize": 226.8,
+    "get_size": 0.0,
+    "gc": 26.93,
+    "dur": 237.32,
+    "rel": 7.7389053000001695,
+    "phase": "stream_resize",
+    "size": [
+     60,
+     36
+    ]
+   },
+   {
+    "flush": 0.06,
+    "bytes": 4790,
+    "view": 0.06,
+    "resize": 173.29,
+    "get_size": 0.0,
+    "gc": 15.64,
+    "dur": 189.3,
+    "rel": 8.194001899999876,
+    "phase": "stream_resize",
+    "size": [
+     120,
+     36
+    ]
+   },
+   {
+    "flush": 0.03,
+    "bytes": 22,
+    "view": 0.09,
+    "resize": 0.01,
+    "get_size": 0.0,
+    "gc": 152.3,
+    "dur": 163.67,
+    "rel": 4.766909699999815,
+    "phase": "stream",
+    "size": [
+     120,
+     37
+    ]
+   },
+   {
+    "flush": 0.08,
+    "bytes": 3400,
+    "view": 0.04,
+    "resize": 123.64,
+    "get_size": 0.0,
+    "gc": 14.3,
+    "dur": 140.05,
+    "rel": 8.642260799999804,
+    "phase": "stream_resize",
+    "size": [
+     100,
+     36
+    ]
+   }
+  ],
+  "sent": {
+   "chunks": 1438,
+   "keys": 133
+  },
+  "transcript_lines": 10011,
+  "idle_after_render_10s": 20,
+  "offset_after": 129,
+  "t0_perf": 2274.9148393,
+  "key_latency": {
+   "n": 133,
+   "sent": 133,
+   "send_to_frame": {
+    "n": 133,
+    "p50": 14.3383,
+    "p95": 27.7867,
+    "max": 195.8482,
+    "mean": 15.5481
+   }
+  },
+  "bytes_total": 3414083,
+  "gc_freeze": false
+ },
+ "render_status_stub": {
+  "frames_total": 524,
+  "warm": {
+   "frames": 2,
+   "fps": 2.0,
+   "d_render_flush": {
+    "n": 2,
+    "p50": 2.2862,
+    "p95": 12.5472,
+    "max": 12.5472,
+    "mean": 7.4167
+   },
+   "flush_only": {
+    "n": 2,
+    "p50": 0.0121,
+    "p95": 0.0689,
+    "max": 0.0689,
+    "mean": 0.0405
+   },
+   "view_in_frame": {
+    "n": 2,
+    "p50": 0.0107,
+    "p95": 0.0117,
+    "max": 0.0117,
+    "mean": 0.0112
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 4223.0,
+    "max": 8424
+   }
+  },
+  "stream": {
+   "frames": 387,
+   "fps": 64.5,
+   "d_render_flush": {
+    "n": 387,
+    "p50": 2.2583,
+    "p95": 6.0023,
+    "max": 111.6659,
+    "mean": 3.1256
+   },
+   "flush_only": {
+    "n": 387,
+    "p50": 0.0107,
+    "p95": 0.0434,
+    "max": 0.1025,
+    "mean": 0.0165
+   },
+   "view_in_frame": {
+    "n": 387,
+    "p50": 0.0224,
+    "p95": 0.0522,
+    "max": 0.2094,
+    "mean": 0.0291
+   },
+   "gc_in_frame_max_ms": 109.17,
+   "bytes_per_frame": {
+    "p50": 67,
+    "max": 8768
+   }
+  },
+  "stream_resize": {
+   "frames": 111,
+   "fps": 55.5,
+   "d_render_flush": {
+    "n": 111,
+    "p50": 2.4162,
+    "p95": 7.823,
+    "max": 136.1955,
+    "mean": 6.5153
+   },
+   "flush_only": {
+    "n": 111,
+    "p50": 0.012,
+    "p95": 0.0437,
+    "max": 0.1752,
+    "mean": 0.0173
+   },
+   "view_in_frame": {
+    "n": 111,
+    "p50": 0.0262,
+    "p95": 0.0427,
+    "max": 0.2026,
+    "mean": 0.0289
+   },
+   "gc_in_frame_max_ms": 41.23,
+   "bytes_per_frame": {
+    "p50": 27,
+    "max": 4810
+   }
+  },
+  "cooldown": {
+   "frames": 3,
+   "fps": 3.0,
+   "d_render_flush": {
+    "n": 3,
+    "p50": 2.1796,
+    "p95": 2.7485,
+    "max": 2.7485,
+    "mean": 2.3555
+   },
+   "flush_only": {
+    "n": 3,
+    "p50": 0.0121,
+    "p95": 0.0127,
+    "max": 0.0127,
+    "mean": 0.012
+   },
+   "view_in_frame": {
+    "n": 3,
+    "p50": 0.0288,
+    "p95": 0.0288,
+    "max": 0.0288,
+    "mean": 0.0287
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 22,
+    "max": 27
+   }
+  },
+  "idle": {
+   "frames": 20,
+   "fps": 2.0,
+   "d_render_flush": {
+    "n": 20,
+    "p50": 2.1192,
+    "p95": 2.2879,
+    "max": 6.9345,
+    "mean": 2.3115
+   },
+   "flush_only": {
+    "n": 20,
+    "p50": 0.0112,
+    "p95": 0.0147,
+    "max": 0.0186,
+    "mean": 0.0117
+   },
+   "view_in_frame": {
+    "n": 20,
+    "p50": 0.0296,
+    "p95": 0.0594,
+    "max": 0.1904,
+    "mean": 0.0391
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 22.0,
+    "max": 22
+   }
+  },
+  "after": {
+   "frames": 1,
+   "fps": 1.0,
+   "d_render_flush": {
+    "n": 1,
+    "p50": 1.546,
+    "p95": 1.546,
+    "max": 1.546,
+    "mean": 1.546
+   },
+   "flush_only": {
+    "n": 1,
+    "p50": 0.0196,
+    "p95": 0.0196,
+    "max": 0.0196,
+    "mean": 0.0196
+   },
+   "view_in_frame": {
+    "n": 1,
+    "p50": 0.0,
+    "p95": 0.0,
+    "max": 0.0,
+    "mean": 0.0
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 856,
+    "max": 856
+   }
+  },
+  "resize_frames": {
+   "n": 5,
+   "d_render_flush": {
+    "n": 5,
+    "p50": 83.6678,
+    "p95": 136.1955,
+    "max": 136.1955,
+    "mean": 85.5683
+   },
+   "transcript_resize_in_frame": {
+    "n": 5,
+    "p50": 78.497,
+    "p95": 129.4427,
+    "max": 129.4427,
+    "mean": 80.4612
+   },
+   "get_size_in_frame": {
+    "n": 5,
+    "p50": 0.0002,
+    "p95": 0.0009,
+    "max": 0.0009,
+    "mean": 0.0003
+   }
+  },
+  "transcript_resize_calls": {
+   "n": 523,
+   "p50": 0.002,
+   "p95": 0.0037,
+   "max": 129.4427,
+   "mean": 0.7717
+  },
+  "get_size_calls": {
+   "n": 572,
+   "p50": 0.0016,
+   "p95": 0.0027,
+   "max": 0.0684,
+   "mean": 0.0018
+  },
+  "gc_pauses": {
+   "n": 163,
+   "p50": 0.0012,
+   "p95": 1.832,
+   "max": 109.1748,
+   "mean": 1.4888,
+   "over_8ms": 6
+  },
+  "slowest_frames": [
+   {
+    "flush": 0.05,
+    "bytes": 3006,
+    "view": 0.03,
+    "resize": 129.44,
+    "get_size": 0.0,
+    "gc": 41.23,
+    "dur": 136.2,
+    "rel": 7.650614200000291,
+    "phase": "stream_resize",
+    "size": [
+     60,
+     35
+    ]
+   },
+   {
+    "flush": 0.06,
+    "bytes": 4810,
+    "view": 0.02,
+    "resize": 117.17,
+    "get_size": 0.0,
+    "gc": 41.17,
+    "dur": 122.46,
+    "rel": 8.123053100000106,
+    "phase": "stream_resize",
+    "size": [
+     120,
+     36
+    ]
+   },
+   {
+    "flush": 0.01,
+    "bytes": 67,
+    "view": 0.03,
+    "resize": 0.0,
+    "get_size": 0.0,
+    "gc": 109.17,
+    "dur": 111.67,
+    "rel": 5.936893000000055,
+    "phase": "stream",
+    "size": [
+     120,
+     37
+    ]
+   },
+   {
+    "flush": 0.06,
+    "bytes": 3421,
+    "view": 0.03,
+    "resize": 78.5,
+    "get_size": 0.0,
+    "gc": 0.02,
+    "dur": 83.67,
+    "rel": 8.587893100000201,
+    "phase": "stream_resize",
+    "size": [
+     100,
+     36
+    ]
+   },
+   {
+    "flush": 0.03,
+    "bytes": 3103,
+    "view": 0.01,
+    "resize": 77.2,
+    "get_size": 0.0,
+    "gc": 0.02,
+    "dur": 81.1,
+    "rel": 7.082001700000092,
+    "phase": "stream_resize",
+    "size": [
+     80,
+     36
+    ]
+   }
+  ],
+  "sent": {
+   "chunks": 1439,
+   "keys": 148
+  },
+  "transcript_lines": 10011,
+  "idle_after_render_10s": 20,
+  "offset_after": 129,
+  "t0_perf": 2299.0418526,
+  "key_latency": {
+   "n": 148,
+   "sent": 148,
+   "send_to_frame": {
+    "n": 148,
+    "p50": 11.2975,
+    "p95": 17.2427,
+    "max": 121.4898,
+    "mean": 10.9273
+   }
+  },
+  "bytes_total": 3434778,
+  "gc_freeze": false
+ },
+ "render_status_stub_gc_freeze": {
+  "frames_total": 508,
+  "warm": {
+   "frames": 2,
+   "fps": 2.0,
+   "d_render_flush": {
+    "n": 2,
+    "p50": 3.3857,
+    "p95": 12.1284,
+    "max": 12.1284,
+    "mean": 7.757
+   },
+   "flush_only": {
+    "n": 2,
+    "p50": 0.0221,
+    "p95": 0.1236,
+    "max": 0.1236,
+    "mean": 0.0729
+   },
+   "view_in_frame": {
+    "n": 2,
+    "p50": 0.0152,
+    "p95": 0.0173,
+    "max": 0.0173,
+    "mean": 0.0163
+   },
+   "gc_in_frame_max_ms": 0.25,
+   "bytes_per_frame": {
+    "p50": 4223.0,
+    "max": 8424
+   }
+  },
+  "stream": {
+   "frames": 375,
+   "fps": 62.5,
+   "d_render_flush": {
+    "n": 375,
+    "p50": 2.9922,
+    "p95": 11.0595,
+    "max": 20.4194,
+    "mean": 4.345
+   },
+   "flush_only": {
+    "n": 375,
+    "p50": 0.0144,
+    "p95": 0.0948,
+    "max": 0.3867,
+    "mean": 0.0294
+   },
+   "view_in_frame": {
+    "n": 375,
+    "p50": 0.0284,
+    "p95": 0.0748,
+    "max": 0.3576,
+    "mean": 0.0382
+   },
+   "gc_in_frame_max_ms": 10.33,
+   "bytes_per_frame": {
+    "p50": 64,
+    "max": 8763
+   }
+  },
+  "stream_resize": {
+   "frames": 108,
+   "fps": 54.0,
+   "d_render_flush": {
+    "n": 108,
+    "p50": 2.6995,
+    "p95": 7.8072,
+    "max": 193.3473,
+    "mean": 7.5707
+   },
+   "flush_only": {
+    "n": 108,
+    "p50": 0.0138,
+    "p95": 0.0493,
+    "max": 0.0588,
+    "mean": 0.0175
+   },
+   "view_in_frame": {
+    "n": 108,
+    "p50": 0.0295,
+    "p95": 0.0523,
+    "max": 0.2078,
+    "mean": 0.0341
+   },
+   "gc_in_frame_max_ms": 15.78,
+   "bytes_per_frame": {
+    "p50": 27.0,
+    "max": 4811
+   }
+  },
+  "cooldown": {
+   "frames": 2,
+   "fps": 2.0,
+   "d_render_flush": {
+    "n": 2,
+    "p50": 1.9448,
+    "p95": 2.641,
+    "max": 2.641,
+    "mean": 2.2929
+   },
+   "flush_only": {
+    "n": 2,
+    "p50": 0.0114,
+    "p95": 0.0123,
+    "max": 0.0123,
+    "mean": 0.0118
+   },
+   "view_in_frame": {
+    "n": 2,
+    "p50": 0.0288,
+    "p95": 0.0355,
+    "max": 0.0355,
+    "mean": 0.0321
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 22.0,
+    "max": 22
+   }
+  },
+  "idle": {
+   "frames": 20,
+   "fps": 2.0,
+   "d_render_flush": {
+    "n": 20,
+    "p50": 2.2857,
+    "p95": 3.6226,
+    "max": 4.6685,
+    "mean": 2.5749
+   },
+   "flush_only": {
+    "n": 20,
+    "p50": 0.0133,
+    "p95": 0.0188,
+    "max": 0.0255,
+    "mean": 0.0139
+   },
+   "view_in_frame": {
+    "n": 20,
+    "p50": 0.0345,
+    "p95": 0.0521,
+    "max": 0.0569,
+    "mean": 0.0367
+   },
+   "gc_in_frame_max_ms": 2.3,
+   "bytes_per_frame": {
+    "p50": 22.0,
+    "max": 22
+   }
+  },
+  "after": {
+   "frames": 1,
+   "fps": 1.0,
+   "d_render_flush": {
+    "n": 1,
+    "p50": 1.4382,
+    "p95": 1.4382,
+    "max": 1.4382,
+    "mean": 1.4382
+   },
+   "flush_only": {
+    "n": 1,
+    "p50": 0.025,
+    "p95": 0.025,
+    "max": 0.025,
+    "mean": 0.025
+   },
+   "view_in_frame": {
+    "n": 1,
+    "p50": 0.0,
+    "p95": 0.0,
+    "max": 0.0,
+    "mean": 0.0
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 855,
+    "max": 855
+   }
+  },
+  "resize_frames": {
+   "n": 5,
+   "d_render_flush": {
+    "n": 5,
+    "p50": 99.7125,
+    "p95": 193.3473,
+    "max": 193.3473,
+    "mean": 104.0609
+   },
+   "transcript_resize_in_frame": {
+    "n": 5,
+    "p50": 92.9304,
+    "p95": 186.0628,
+    "max": 186.0628,
+    "mean": 97.7384
+   },
+   "get_size_in_frame": {
+    "n": 5,
+    "p50": 0.0003,
+    "p95": 0.0041,
+    "max": 0.0041,
+    "mean": 0.001
+   }
+  },
+  "transcript_resize_calls": {
+   "n": 507,
+   "p50": 0.0028,
+   "p95": 0.0064,
+   "max": 186.0628,
+   "mean": 0.9671
+  },
+  "get_size_calls": {
+   "n": 556,
+   "p50": 0.0021,
+   "p95": 0.0042,
+   "max": 0.343,
+   "mean": 0.003
+  },
+  "gc_pauses": {
+   "n": 160,
+   "p50": 0.9056,
+   "p95": 3.8592,
+   "max": 10.3262,
+   "mean": 1.3329,
+   "over_8ms": 2
+  },
+  "slowest_frames": [
+   {
+    "flush": 0.05,
+    "bytes": 3006,
+    "view": 0.02,
+    "resize": 186.06,
+    "get_size": 0.0,
+    "gc": 15.78,
+    "dur": 193.35,
+    "rel": 7.698417700000391,
+    "phase": "stream_resize",
+    "size": [
+     60,
+     35
+    ]
+   },
+   {
+    "flush": 0.05,
+    "bytes": 3103,
+    "view": 0.03,
+    "resize": 125.98,
+    "get_size": 0.0,
+    "gc": 14.93,
+    "dur": 132.58,
+    "rel": 7.136987300000328,
+    "phase": "stream_resize",
+    "size": [
+     80,
+     36
+    ]
+   },
+   {
+    "flush": 0.06,
+    "bytes": 3421,
+    "view": 0.02,
+    "resize": 92.93,
+    "get_size": 0.0,
+    "gc": 9.2,
+    "dur": 99.71,
+    "rel": 8.601478900000075,
+    "phase": "stream_resize",
+    "size": [
+     100,
+     36
+    ]
+   },
+   {
+    "flush": 0.05,
+    "bytes": 4810,
+    "view": 0.02,
+    "resize": 83.71,
+    "get_size": 0.0,
+    "gc": 7.3,
+    "dur": 88.86,
+    "rel": 8.09353740000006,
+    "phase": "stream_resize",
+    "size": [
+     120,
+     36
+    ]
+   },
+   {
+    "flush": 0.39,
+    "bytes": 4255,
+    "view": 0.03,
+    "resize": 0.0,
+    "get_size": 0.0,
+    "gc": 0.0,
+    "dur": 20.42,
+    "rel": 2.04845720000003,
+    "phase": "stream",
+    "size": [
+     120,
+     37
+    ]
+   }
+  ],
+  "sent": {
+   "chunks": 1439,
+   "keys": 147
+  },
+  "transcript_lines": 10011,
+  "idle_after_render_10s": 20,
+  "offset_after": 129,
+  "t0_perf": 2323.6866757,
+  "key_latency": {
+   "n": 147,
+   "sent": 147,
+   "send_to_frame": {
+    "n": 147,
+    "p50": 11.8001,
+    "p95": 19.7318,
+    "max": 202.1086,
+    "mean": 12.8831
+   }
+  },
+  "bytes_total": 3422736,
+  "gc_freeze": true
+ },
+ "conpty": {
+  "frames_total": 523,
+  "warm": {
+   "frames": 2,
+   "fps": 2.0,
+   "d_render_flush": {
+    "n": 2,
+    "p50": 2.7343,
+    "p95": 14.7192,
+    "max": 14.7192,
+    "mean": 8.7267
+   },
+   "flush_only": {
+    "n": 2,
+    "p50": 0.1169,
+    "p95": 0.3826,
+    "max": 0.3826,
+    "mean": 0.2498
+   },
+   "view_in_frame": {
+    "n": 2,
+    "p50": 0.0127,
+    "p95": 0.0127,
+    "max": 0.0127,
+    "mean": 0.0127
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 4219.5,
+    "max": 8417
+   }
+  },
+  "stream": {
+   "frames": 375,
+   "fps": 62.5,
+   "d_render_flush": {
+    "n": 375,
+    "p50": 3.6555,
+    "p95": 11.7485,
+    "max": 75.7407,
+    "mean": 5.4144
+   },
+   "flush_only": {
+    "n": 375,
+    "p50": 0.2255,
+    "p95": 0.6272,
+    "max": 5.5511,
+    "mean": 0.3146
+   },
+   "view_in_frame": {
+    "n": 375,
+    "p50": 0.0332,
+    "p95": 0.0709,
+    "max": 0.446,
+    "mean": 0.0385
+   },
+   "gc_in_frame_max_ms": 71.49,
+   "bytes_per_frame": {
+    "p50": 64,
+    "max": 8524
+   }
+  },
+  "stream_resize": {
+   "frames": 121,
+   "fps": 60.5,
+   "d_render_flush": {
+    "n": 121,
+    "p50": 2.5094,
+    "p95": 5.4717,
+    "max": 111.6219,
+    "mean": 5.5321
+   },
+   "flush_only": {
+    "n": 121,
+    "p50": 0.1524,
+    "p95": 0.372,
+    "max": 0.6482,
+    "mean": 0.1914
+   },
+   "view_in_frame": {
+    "n": 121,
+    "p50": 0.0235,
+    "p95": 0.0414,
+    "max": 0.1138,
+    "mean": 0.0262
+   },
+   "gc_in_frame_max_ms": 19.67,
+   "bytes_per_frame": {
+    "p50": 27,
+    "max": 4673
+   }
+  },
+  "cooldown": {
+   "frames": 4,
+   "fps": 4.0,
+   "d_render_flush": {
+    "n": 4,
+    "p50": 2.2505,
+    "p95": 6.8368,
+    "max": 6.8368,
+    "mean": 3.3365
+   },
+   "flush_only": {
+    "n": 4,
+    "p50": 0.1819,
+    "p95": 0.3549,
+    "max": 0.3549,
+    "mean": 0.1977
+   },
+   "view_in_frame": {
+    "n": 4,
+    "p50": 0.027,
+    "p95": 0.027,
+    "max": 0.027,
+    "mean": 0.0251
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 22.0,
+    "max": 3433
+   }
+  },
+  "idle": {
+   "frames": 20,
+   "fps": 2.0,
+   "d_render_flush": {
+    "n": 20,
+    "p50": 2.666,
+    "p95": 7.1811,
+    "max": 13.7475,
+    "mean": 3.6168
+   },
+   "flush_only": {
+    "n": 20,
+    "p50": 0.1891,
+    "p95": 0.4231,
+    "max": 0.4309,
+    "mean": 0.2267
+   },
+   "view_in_frame": {
+    "n": 20,
+    "p50": 0.0326,
+    "p95": 0.1899,
+    "max": 0.2147,
+    "mean": 0.0491
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 22.0,
+    "max": 22
+   }
+  },
+  "after": {
+   "frames": 1,
+   "fps": 1.0,
+   "d_render_flush": {
+    "n": 1,
+    "p50": 1.9927,
+    "p95": 1.9927,
+    "max": 1.9927,
+    "mean": 1.9927
+   },
+   "flush_only": {
+    "n": 1,
+    "p50": 0.5431,
+    "p95": 0.5431,
+    "max": 0.5431,
+    "mean": 0.5431
+   },
+   "view_in_frame": {
+    "n": 1,
+    "p50": 0.0,
+    "p95": 0.0,
+    "max": 0.0,
+    "mean": 0.0
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 859,
+    "max": 859
+   }
+  },
+  "resize_frames": {
+   "n": 5,
+   "d_render_flush": {
+    "n": 5,
+    "p50": 80.7654,
+    "p95": 111.6219,
+    "max": 111.6219,
+    "mean": 72.4169
+   },
+   "transcript_resize_in_frame": {
+    "n": 5,
+    "p50": 71.1082,
+    "p95": 102.4782,
+    "max": 102.4782,
+    "mean": 64.8222
+   },
+   "get_size_in_frame": {
+    "n": 5,
+    "p50": 0.0865,
+    "p95": 0.2519,
+    "max": 0.2519,
+    "mean": 0.1306
+   }
+  },
+  "transcript_resize_calls": {
+   "n": 522,
+   "p50": 0.0029,
+   "p95": 0.0069,
+   "max": 102.4782,
+   "mean": 0.6248
+  },
+  "get_size_calls": {
+   "n": 567,
+   "p50": 0.0675,
+   "p95": 0.2307,
+   "max": 10.1031,
+   "mean": 0.1103
+  },
+  "gc_pauses": {
+   "n": 164,
+   "p50": 0.0015,
+   "p95": 1.5743,
+   "max": 71.4934,
+   "mean": 1.4989,
+   "over_8ms": 6
+  },
+  "slowest_frames": [
+   {
+    "flush": 0.46,
+    "bytes": 3079,
+    "view": 0.02,
+    "resize": 102.48,
+    "get_size": 0.09,
+    "gc": 19.67,
+    "dur": 111.62,
+    "rel": 7.136720499999683,
+    "phase": "stream_resize",
+    "size": [
+     79,
+     36
+    ]
+   },
+   {
+    "flush": 0.24,
+    "bytes": 2835,
+    "view": 0.02,
+    "resize": 82.49,
+    "get_size": 0.06,
+    "gc": 11.35,
+    "dur": 88.92,
+    "rel": 7.635687099999814,
+    "phase": "stream_resize",
+    "size": [
+     59,
+     35
+    ]
+   },
+   {
+    "flush": 0.28,
+    "bytes": 4634,
+    "view": 0.02,
+    "resize": 71.11,
+    "get_size": 0.2,
+    "gc": 0.02,
+    "dur": 80.77,
+    "rel": 8.122658899999806,
+    "phase": "stream_resize",
+    "size": [
+     119,
+     36
+    ]
+   },
+   {
+    "flush": 0.21,
+    "bytes": 68,
+    "view": 0.11,
+    "resize": 0.01,
+    "get_size": 0.09,
+    "gc": 71.49,
+    "dur": 75.74,
+    "rel": 4.932633899999928,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ]
+   },
+   {
+    "flush": 0.21,
+    "bytes": 3393,
+    "view": 0.02,
+    "resize": 67.87,
+    "get_size": 0.25,
+    "gc": 0.02,
+    "dur": 74.89,
+    "rel": 8.625381199999993,
+    "phase": "stream_resize",
+    "size": [
+     99,
+     36
+    ]
+   }
+  ],
+  "sent": {
+   "chunks": 1439,
+   "keys": 0
+  },
+  "transcript_lines": 10011,
+  "idle_after_render_10s": 20,
+  "offset_after": 131,
+  "t0_perf": 2348.9031899,
+  "stalls": [
+   {
+    "samples": [
+     "  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 164, in print_formatted_text\n    render()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 798, in print_formatted_text\n    attrs = attrs_for_style_string[style_str]\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 286, in __missing__\n    attrs = self.get_attrs_for_style_str(style_str)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 405, in get_attrs_for_style_str\n    return self._merged_style.get_attrs_for_style_str(style_str, default)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 318, in get_attrs_for_style_str\n    inline_attrs = _parse_style_str(part)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 178, in _parse_style_str\n    attrs = attrs._replace(color=parse_color(part))\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 50, in parse_color\n    return _named_colors_lowercase[text.lower()]\n",
+     "  File \"D:\\Projects\\agent_harness\\src\\penna\\cli\\screen.py\", line 638, in run\n    self.replay()\n  File \"D:\\Projects\\agent_harness\\src\\penna\\cli\\screen.py\", line 652, in replay\n    print_formatted_text(FormattedText(frags), end=\"\", output=self.output)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 164, in print_formatted_text\n    render()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 798, in print_formatted_text\n    attrs = attrs_for_style_string[style_str]\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 286, in __missing__\n    attrs = self.get_attrs_for_style_str(style_str)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 405, in get_attrs_for_style_str\n    return self._merged_style.get_attrs_for_style_str(style_str, default)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 319, in get_attrs_for_style_str\n    list_of_attrs.append(inline_attrs)\n",
+     "  File \"D:\\Projects\\agent_harness\\src\\penna\\cli\\screen.py\", line 652, in replay\n    print_formatted_text(FormattedText(frags), end=\"\", output=self.output)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 164, in print_formatted_text\n    render()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 798, in print_formatted_text\n    attrs = attrs_for_style_string[style_str]\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 286, in __missing__\n    attrs = self.get_attrs_for_style_str(style_str)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 405, in get_attrs_for_style_str\n    return self._merged_style.get_attrs_for_style_str(style_str, default)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 318, in get_attrs_for_style_str\n    inline_attrs = _parse_style_str(part)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 164, in _parse_style_str\n    elif part.startswith(\"border:\"):\n",
+     "  File \"D:\\Projects\\agent_harness\\src\\penna\\cli\\screen.py\", line 652, in replay\n    print_formatted_text(FormattedText(frags), end=\"\", output=self.output)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 164, in print_formatted_text\n    render()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 821, in print_formatted_text\n    output.flush()\n  File \"D:\\Projects\\agent_harness\\scripts\\bench_tui.py\", line 371, in flush\n    orig_flush()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\windows10.py\", line 59, in flush\n    self.vt100_output.flush()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\vt100.py\", line 707, in flush\n    flush_stdout(self.stdout, data)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\flush_stdout.py\", line 34, in flush_stdout\n    stdout.buffer.write(data.encode(stdout.encoding or \"utf-8\", \"replace\"))\n",
+     "  File \"D:\\Projects\\agent_harness\\src\\penna\\cli\\screen.py\", line 652, in replay\n    print_formatted_text(FormattedText(frags), end=\"\", output=self.output)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 164, in print_formatted_text\n    render()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 821, in print_formatted_text\n    output.flush()\n  File \"D:\\Projects\\agent_harness\\scripts\\bench_tui.py\", line 371, in flush\n    orig_flush()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\windows10.py\", line 59, in flush\n    self.vt100_output.flush()\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\vt100.py\", line 707, in flush\n    flush_stdout(self.stdout, data)\n  File \"D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\flush_stdout.py\", line 38, in flush_stdout\n    stdout.flush()\n"
+    ],
+    "age_s": 1.593,
+    "start_rel_s": 20.9,
+    "phase": "exit_replay"
+   }
+  ],
+  "output_class": "Windows10_Output",
+  "input_class": "Win32Input",
+  "key_latency": {
+   "n": 158,
+   "sent": 158,
+   "send_to_frame": {
+    "n": 158,
+    "p50": 12.8987,
+    "p95": 43.6563,
+    "max": 125.2339,
+    "mean": 17.4892
+   }
+  },
+  "pty_bytes_read_by_parent": 3021953,
+  "parent_answered_cpr": true,
+  "cpr_queries_seen": 4
+ },
+ "probe_conpty": {
+  "raw_reply": "",
+  "decrqm_2026": null,
+  "supported": false,
+  "got_da1": false,
+  "term_program": "vscode",
+  "wt_session": false,
+  "query_passed_through_to_host": true
+ },
+ "startup": {
+  "runs_per_variant": 5,
+  "note": "每個變體先跑 1 次暖身不計，之後 5 次交錯執行；5 次樣本的 P95 等於最大值",
+  "python_pass": {
+   "ok": 5,
+   "ttfi_ms": [
+    50.1,
+    55.6,
+    58.1,
+    69.6,
+    72.9
+   ],
+   "p50": 58.1,
+   "max_as_p95": 72.9,
+   "marks_ms_median": {
+    "site": 58.1
+   }
+  },
+  "min_ptk": {
+   "ok": 5,
+   "ttfi_ms": [
+    336.5,
+    354.4,
+    371.2,
+    381.9,
+    520.4
+   ],
+   "p50": 371.2,
+   "max_as_p95": 520.4,
+   "marks_ms_median": {
+    "site": 55.6,
+    "app_init": 365.2,
+    "first_render": 371.2
+   }
+  },
+  "python -m penna": {
+   "ok": 5,
+   "ttfi_ms": [
+    596.8,
+    601.0,
+    634.5,
+    685.8,
+    720.0
+   ],
+   "p50": 634.5,
+   "max_as_p95": 720.0,
+   "marks_ms_median": {
+    "site": 64.2,
+    "cli_pkg_imported": 150.3,
+    "cli_app_imported": 568.4,
+    "setup_windows_console:start": 572.3,
+    "setup_windows_console:end": 572.5,
+    "ensure_workspace_trust:start": 576.7,
+    "ensure_workspace_trust:end": 577.1,
+    "build:start": 577.2,
+    "open_screen:start": 613.7,
+    "build:end": 613.7,
+    "open_screen:end": 629.4,
+    "app_init": 629.4,
+    "first_render": 634.5
+   }
+  },
+  "penna.exe": {
+   "ok": 5,
+   "ttfi_ms": [
+    650.6,
+    651.0,
+    663.9,
+    685.0,
+    716.4
+   ],
+   "p50": 663.9,
+   "max_as_p95": 716.4,
+   "marks_ms_median": {
+    "site": 68.3,
+    "cli_pkg_imported": 168.2,
+    "cli_app_imported": 602.3,
+    "setup_windows_console:start": 604.7,
+    "setup_windows_console:end": 604.8,
+    "ensure_workspace_trust:start": 607.7,
+    "build:start": 607.8,
+    "ensure_workspace_trust:end": 607.8,
+    "open_screen:start": 642.1,
+    "build:end": 642.1,
+    "open_screen:end": 658.3,
+    "app_init": 658.3,
+    "first_render": 663.9
+   }
+  },
+  "early_typing_abc_visible": true
+ },
+ "importtime": {
+  "modules_before_first_frame": 543,
+  "import_self_total_ms_profiled": 636.3,
+  "top15_cumulative": [
+   {
+    "module": "penna.cli.app",
+    "cum_ms": 495.6,
+    "self_ms": 1.1,
+    "depth": 0
+   },
+   {
+    "module": "penna.cli.commands",
+    "cum_ms": 345.8,
+    "self_ms": 3.0,
+    "depth": 1
+   },
+   {
+    "module": "penna.cli.input_layer",
+    "cum_ms": 208.5,
+    "self_ms": 1.1,
+    "depth": 2
+   },
+   {
+    "module": "penna.cli.history",
+    "cum_ms": 187.6,
+    "self_ms": 1.1,
+    "depth": 3
+   },
+   {
+    "module": "prompt_toolkit.history",
+    "cum_ms": 186.5,
+    "self_ms": 0.0,
+    "depth": 4
+   },
+   {
+    "module": "prompt_toolkit",
+    "cum_ms": 186.4,
+    "self_ms": 1.8,
+    "depth": 5
+   },
+   {
+    "module": "prompt_toolkit.application",
+    "cum_ms": 166.8,
+    "self_ms": 2.4,
+    "depth": 6
+   },
+   {
+    "module": "prompt_toolkit.application.application",
+    "cum_ms": 163.6,
+    "self_ms": 1.8,
+    "depth": 7
+   },
+   {
+    "module": "prompt_toolkit.buffer",
+    "cum_ms": 125.3,
+    "self_ms": 1.8,
+    "depth": 8
+   },
+   {
+    "module": "penna.runtime.loop",
+    "cum_ms": 118.4,
+    "self_ms": 2.6,
+    "depth": 2
+   },
+   {
+    "module": "prompt_toolkit.completion",
+    "cum_ms": 102.0,
+    "self_ms": 1.1,
+    "depth": 9
+   },
+   {
+    "module": "prompt_toolkit.completion.base",
+    "cum_ms": 93.3,
+    "self_ms": 1.5,
+    "depth": 10
+   },
+   {
+    "module": "prompt_toolkit.formatted_text",
+    "cum_ms": 91.8,
+    "self_ms": 0.8,
+    "depth": 11
+   },
+   {
+    "module": "penna.cli",
+    "cum_ms": 82.6,
+    "self_ms": 0.3,
+    "depth": 0
+   },
+   {
+    "module": "penna.runtime.executor",
+    "cum_ms": 80.8,
+    "self_ms": 2.3,
+    "depth": 3
+   }
+  ],
+  "top15_self": [
+   {
+    "module": "penna.runtime.events",
+    "self_ms": 13.8
+   },
+   {
+    "module": "_ctypes",
+    "self_ms": 8.1
+   },
+   {
+    "module": "urllib.request",
+    "self_ms": 6.1
+   },
+   {
+    "module": "_ssl",
+    "self_ms": 5.1
+   },
+   {
+    "module": "sysconfig",
+    "self_ms": 4.8
+   },
+   {
+    "module": "_colorize",
+    "self_ms": 4.5
+   },
+   {
+    "module": "xml.dom.minidom",
+    "self_ms": 4.4
+   },
+   {
+    "module": "rich.panel",
+    "self_ms": 4.4
+   },
+   {
+    "module": "html.entities",
+    "self_ms": 4.4
+   },
+   {
+    "module": "ctypes",
+    "self_ms": 4.4
+   },
+   {
+    "module": "penna.context.settings",
+    "self_ms": 4.0
+   },
+   {
+    "module": "logging",
+    "self_ms": 3.5
+   },
+   {
+    "module": "wcwidth.sgr_state",
+    "self_ms": 3.5
+   },
+   {
+    "module": "penna.context.config",
+    "self_ms": 3.4
+   },
+   {
+    "module": "http",
+    "self_ms": 3.3
+   }
+  ],
+  "self_by_package_ms": [
+   {
+    "package": "prompt_toolkit",
+    "self_ms": 142.4
+   },
+   {
+    "package": "rich",
+    "self_ms": 56.9
+   },
+   {
+    "package": "wcwidth",
+    "self_ms": 38.4
+   },
+   {
+    "package": "asyncio",
+    "self_ms": 26.2
+   },
+   {
+    "package": "xml",
+    "self_ms": 25.9
+   },
+   {
+    "package": "httpx",
+    "self_ms": 25.9
+   },
+   {
+    "package": "penna.runtime",
+    "self_ms": 24.9
+   },
+   {
+    "package": "penna.tools",
+    "self_ms": 18.8
+   },
+   {
+    "package": "email",
+    "self_ms": 17.6
+   },
+   {
+    "package": "penna.context",
+    "self_ms": 16.8
+   },
+   {
+    "package": "penna.cli",
+    "self_ms": 16.0
+   },
+   {
+    "package": "penna.model",
+    "self_ms": 10.7
+   },
+   {
+    "package": "ctypes",
+    "self_ms": 10.4
+   },
+   {
+    "package": "urllib",
+    "self_ms": 9.9
+   },
+   {
+    "package": "html",
+    "self_ms": 8.6
+   },
+   {
+    "package": "_ctypes",
+    "self_ms": 8.1
+   },
+   {
+    "package": "http",
+    "self_ms": 7.6
+   },
+   {
+    "package": "penna.permission",
+    "self_ms": 6.3
+   },
+   {
+    "package": "penna.task",
+    "self_ms": 5.6
+   },
+   {
+    "package": "concurrent",
+    "self_ms": 5.5
+   }
+  ],
+  "first_frame_profiled_ms": 717.1,
+  "heavy_loaded_at_first_frame": [
+   "httpx",
+   "penna.cli.commands",
+   "penna.model.client",
+   "penna.permission.engine",
+   "penna.runtime.loop",
+   "penna.tools.mcp",
+   "rich.console"
+  ],
+  "subprocesses_before_first_frame": [],
+  "dir_scans_before_first_frame": [
+   [
+    0.00068,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Local\\Temp\\tmpbggqr11l\\work"
+   ],
+   [
+    0.00252,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\importlib"
+   ],
+   [
+    0.00452,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\src"
+   ],
+   [
+    0.00535,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\src\\penna"
+   ],
+   [
+    0.0152,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\re"
+   ],
+   [
+    0.03039,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\src\\penna\\permission"
+   ],
+   [
+    0.07889,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\pathlib"
+   ],
+   [
+    0.08763,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\src\\penna\\context"
+   ],
+   [
+    0.09309,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\json"
+   ],
+   [
+    0.10406,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\src\\penna\\tools"
+   ],
+   [
+    0.10603,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\src\\penna\\runtime"
+   ],
+   [
+    0.14881,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\html"
+   ],
+   [
+    0.15775,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\urllib"
+   ],
+   [
+    0.16864,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\src\\penna\\cli"
+   ],
+   [
+    0.17108,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio"
+   ],
+   [
+    0.17533,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\concurrent"
+   ],
+   [
+    0.17758,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\concurrent\\futures"
+   ],
+   [
+    0.27618,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\compression"
+   ],
+   [
+    0.27695,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\compression\\_common"
+   ],
+   [
+    0.28152,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\compression\\zstd"
+   ],
+   [
+    0.29187,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\rich"
+   ],
+   [
+    0.31725,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\rich\\_unicode_data"
+   ],
+   [
+    0.36503,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\zipfile"
+   ],
+   [
+    0.36588,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\zipfile\\_path"
+   ],
+   [
+    0.36732,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\xml"
+   ],
+   [
+    0.36822,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\xml\\etree"
+   ],
+   [
+    0.37454,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit"
+   ],
+   [
+    0.3756,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\application"
+   ],
+   [
+    0.3789,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\eventloop"
+   ],
+   [
+    0.38232,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\clipboard"
+   ],
+   [
+    0.38478,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\filters"
+   ],
+   [
+    0.39274,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\completion"
+   ],
+   [
+    0.39388,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\formatted_text"
+   ],
+   [
+    0.39615,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\output"
+   ],
+   [
+    0.39888,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\key_binding"
+   ],
+   [
+    0.40324,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\wcwidth"
+   ],
+   [
+    0.40588,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\wcwidth\\table_grapheme_overrides"
+   ],
+   [
+    0.43624,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles"
+   ],
+   [
+    0.45224,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\xml\\dom"
+   ],
+   [
+    0.46837,
+    "os.listdir",
+    "D:\\Projects\\agent_harness\\.venv\\Lib\\site-packages\\prompt_toolkit\\input"
+   ]
+  ],
+  "dir_scan_count": 58,
+  "file_opens_before_first_frame": [],
+  "file_open_count": 0,
+  "network_before_first_frame": [
+   [
+    0.66322,
+    "socket.connect",
+    "<socket.socket fd=584, family=2, type=1, proto=0>"
+   ]
+  ]
+ }
+}
