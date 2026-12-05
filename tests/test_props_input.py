@@ -398,7 +398,6 @@ class QuestionFormMachine(RuleBasedStateMachine):
             assert not any(re.match(r"^(❯ |  )\d+\. ", line) for line in lines)
 
 
-@pytest.mark.xfail(strict=True, reason="digit 0 picks option -1 (the last option) and moves the cursor to row -1, ask_form.py:208-211")
 @props()
 @given(questions=question_lists(2), digit=st.sampled_from(list("0123456789")))
 def test_a_digit_key_never_selects_an_option_that_does_not_exist(questions, digit):

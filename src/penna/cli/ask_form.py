@@ -206,7 +206,7 @@ class QuestionForm:
             self._activate(i, row)
         elif ch.isdecimal():                          # 數字鍵：選那個選項；「自己輸入」那一列的號碼只是移過去
             n = int(ch) - 1
-            if n < text_row:
+            if 0 <= n < text_row:
                 self.cursor[i] = n
                 self._activate(i, n)
             elif n == text_row:
