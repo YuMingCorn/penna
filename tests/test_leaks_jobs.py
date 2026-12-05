@@ -112,6 +112,18 @@ async def test_killing_a_finished_agents_jobs_leaves_no_undeliverable_notice(tmp
 
 
 @pytest.mark.asyncio
+async def test_finished_agents_undelivered_notices_are_dropped_and_others_are_kept(tmp_path):
+    jobs = JobManager()
+    command = _python_command(tmp_path, "print('done')")
+    finished_by_itself = await _start(jobs, tmp_path, command, agent="sub1")
+    lead_job = await _start(jobs, tmp_path, command, agent="lead")
+    await _finished(finished_by_itself)
+    await _finished(lead_job)
+    assert jobs.kill_owned_by("sub1") == []
+    assert [n.job_id for n in jobs.notices] == [lead_job.id]
+
+
+@pytest.mark.asyncio
 async def test_job_that_finishes_on_its_own_still_notifies_its_agent(tmp_path):
     jobs = JobManager()
     job = await _start(jobs, tmp_path, _python_command(tmp_path, "print('done')"), agent="sub1")

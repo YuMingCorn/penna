@@ -102,6 +102,7 @@ class JobManager:
         for job_id in ids:
             self.jobs[job_id].notify = False
             self.jobs[job_id].tree.kill()
+        self.notices = [n for n in self.notices if n.agent != agent]
         return ids
 
     def _evict_finished(self) -> None:
