@@ -56,12 +56,9 @@ src/penna/context/prompt.py:PL015:calculation_python|shutil.which("python")
 src/penna/tools/files.py:PL015:_grep|shutil.which("rg")
 
 # PL016 unicode-line-split-on-protocol-data: context/session.py (C1) and model/client.py (C4, two SSE streams) are the confirmed ones (prove lane); skill_usage, trace, views and mcp parse JSONL or SSE the same way. Retire each by splitting on a newline only.
-src/penna/context/skill_usage.py:PL016:read_totals|text.splitlines()
 src/penna/runtime/trace.py:PL016:_read_from|data.splitlines()
 
 # PL017 strict-utf-8-write-of-raw-json: session.py (C3) and the web and MCP stream writers carry model text; settings.py, trust.py and task/store.py write local state and rarely meet a lone surrogate. Retire with errors="replace".
-src/penna/cli/web.py:PL017:WebApp._ask.emit|(json.dumps(data, ensure_ascii=False, default=str) + "\n").encode("utf-8")
-src/penna/cli/web.py:PL017:send|json.dumps(data, ensure_ascii=False).encode("utf-8")
 src/penna/permission/trust.py:PL017:TrustStore._write|tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 src/penna/task/store.py:PL017:TaskStore._write|tmp.write_text(json.dumps(asdict(task), ensure_ascii=False, indent=2), encoding="utf-8")
 src/penna/tools/mcp.py:PL017:MCPClient._send|(json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
