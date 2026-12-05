@@ -62,3 +62,12 @@ def test_a_key_in_the_query_string_is_masked():
 
     assert mask_url_password("https://h/v1?api_key=sk-123&x=1#k") == "https://h/v1?api_key=***&x=1#k"
     assert mask_url_password("https://h/v1?Token=abc") == "https://h/v1?Token=***"
+
+
+def test_a_bare_key_parameter_is_masked_as_a_whole_name_only():
+    from penna.context.config import scrub_error_text
+
+    assert scrub_error_text("Client error for https://h/v1beta?alt=sse&key=AIzaSyABC123") == \
+        "Client error for https://h/v1beta?alt=sse&key=***"
+    assert scrub_error_text("https://h/v1?key=AIza1") == "https://h/v1?key=***"
+    assert scrub_error_text("https://h/?monkey=banana&turkey=1") == "https://h/?monkey=banana&turkey=1"
