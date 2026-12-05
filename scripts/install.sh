@@ -1,6 +1,6 @@
 #!/bin/sh
 # penna installer for Linux and macOS:
-#   curl -fsSL https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/<repository>/master/scripts/install.sh | sh
 #
 # It installs uv when uv is missing, then installs the `penna` command with `uv tool install`.
 # Source, in this order: $PENNA_SOURCE (a git URL, a wheel path or URL, or a local folder),

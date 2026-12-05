@@ -1,5 +1,5 @@
 # penna installer for Windows. Run it in PowerShell:
-#   irm https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/<repository>/master/scripts/install.ps1 | iex
 #
 # It installs uv when uv is missing, then installs the `penna` command with `uv tool install`.
 # Source, in this order: $env:PENNA_SOURCE (a git URL, a wheel path or URL, or a local folder),
@@ -15,7 +15,8 @@ function Install-Penna {
 
     if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
         Write-Host "Installing uv ..." -ForegroundColor Cyan
-        Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
+        # The official uv installer, run the way uv's documentation shows it.
+        powershell -NoProfile -ExecutionPolicy ByPass -Command "irm https://astral.sh/uv/install.ps1 | iex"
         $env:Path = "$HOME\.local\bin;$env:Path"
         if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
             throw "uv was installed but is not on PATH. Open a new terminal and run this installer again."

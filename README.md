@@ -62,10 +62,14 @@ To learn more, read these two documents (both in Traditional Chinese):
 3. Open `~/.penna/.env` and point penna at your model server:
 
    ```ini
-   OPENAI_BASE_URL=http://127.0.0.1:11434/v1   # the server's OpenAI-compatible /v1 address
-   OPENAI_API_KEY=ollama                       # the server's API key; any value for a local server without one
-   AGENT_MODEL=qwen3-coder:30b                 # leave empty to use the first model the server lists
-   AGENT_CONTEXT_TOKENS=65536                  # must equal the server's real context window
+   # The server's OpenAI-compatible /v1 address
+   OPENAI_BASE_URL=http://127.0.0.1:11434/v1
+   # The server's API key; any value for a local server without one
+   OPENAI_API_KEY=ollama
+   # Leave empty to use the first model the server lists
+   AGENT_MODEL=qwen3-coder:30b
+   # Must equal the server's real context window
+   AGENT_CONTEXT_TOKENS=65536
    ```
 
 4. Go to the folder you want to work in and start penna:

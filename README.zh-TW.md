@@ -55,10 +55,14 @@ penna 有 25 個內建工具，涵蓋檔案、shell 指令、網頁、Playwright
 3. 打開 `~/.penna/.env`，填好模型伺服器：
 
    ```ini
-   OPENAI_BASE_URL=http://127.0.0.1:11434/v1   # 伺服器 OpenAI 相容介面的 /v1 位址
-   OPENAI_API_KEY=ollama                       # 伺服器的金鑰；本機伺服器沒有金鑰時隨便填
-   AGENT_MODEL=qwen3-coder:30b                 # 留空就用伺服器列出的第一個模型
-   AGENT_CONTEXT_TOKENS=65536                  # 必須等於伺服器實際的上下文視窗
+   # 伺服器 OpenAI 相容介面的 /v1 位址
+   OPENAI_BASE_URL=http://127.0.0.1:11434/v1
+   # 伺服器的金鑰；本機伺服器沒有金鑰時隨便填
+   OPENAI_API_KEY=ollama
+   # 留空就用伺服器列出的第一個模型
+   AGENT_MODEL=qwen3-coder:30b
+   # 必須等於伺服器實際的上下文視窗
+   AGENT_CONTEXT_TOKENS=65536
    ```
 
 4. 到要工作的資料夾啟動 penna：
@@ -125,6 +129,13 @@ pip install -e ".[test]"          # 或：用 pip 裝進你自己的虛擬環境
 Windows 上也可以執行 repo 根目錄的 `install.bat`：它用 uv 建置 wheel，再從 wheel 安裝 `penna` 指令。
 
 ## 5. 參考
+
+### 套件資訊
+
+- 套件名稱：`penna`（Python 匯入名稱相同）。啟動指令：`penna` 或 `python -m penna`。
+- 版本：只定義在 `src/penna/__init__.py`，`penna --version` 會印出。
+- 執行期依賴：`httpx`、`rich`、`python-dotenv`、`prompt_toolkit`、`pypdf`。
+- 品牌外觀：羽毛筆圖示在 `assets/penna-icon.svg`。配色主題在 `src/penna/cli/theme.py`，預設主題 `nebula` 的主色是天藍（`#38bdf8`）。
 
 ### 在 penna 裡設定模型 IP、API Key 與模型名稱
 
