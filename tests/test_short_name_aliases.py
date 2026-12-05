@@ -1,0 +1,52 @@
+from __future__ import annotations
+
+import pytest
+
+from penna.permission.engine import CheckScope, PermissionEngine, Rule
+from penna.tools import default_tools
+
+BASH = default_tools().get("Bash")
+
+
+def decide(tmp_path, command: str, mode: str = "default", session_allow=()):
+    engine = PermissionEngine()
+    engine.session_allow.extend(Rule("Bash", spec) for spec in session_allow)
+    return engine, engine.check(CheckScope(mode, tmp_path), BASH, {"command": command})
+
+
+@pytest.mark.parametrize("command", [
+    "cat ENV~1",
+    "type .\\ENV~1",
+    "cat ENV~1.LOC",
+    "cat AGENT~1/SETTIN~1.JSO",
+    "head -c 100 agent~1/settin~1.jso",
+])
+def test_reading_a_secrets_file_by_its_short_name_asks(tmp_path, command):
+    _, decision = decide(tmp_path, command)
+
+    assert decision.verdict == "ask"
+
+
+@pytest.mark.parametrize("command", [
+    "echo x > AGENT~1/settings.json",
+    "echo x > GIT~1/hooks/pre-commit",
+    "echo x > PENNA~1/trust.json",
+    "cp evil.json AGENT~1/hooks.json",
+])
+def test_a_remembered_rule_does_not_cover_writing_a_protected_folder_by_its_short_name(tmp_path, command):
+    engine, decision = decide(tmp_path, command, session_allow=["echo:*", "cp:*"])
+
+    assert decision.verdict == "ask"
+    assert engine.suggest_rules(CheckScope("default", tmp_path), BASH, {"command": command}) == []
+
+
+@pytest.mark.parametrize("command", [
+    "git diff HEAD~1",
+    "git log main~2 -- src",
+    "git show abc123~1:notes.txt",
+    "git diff feature~10 feature",
+])
+def test_git_revision_syntax_is_not_mistaken_for_a_short_name(tmp_path, command):
+    _, decision = decide(tmp_path, command)
+
+    assert decision.verdict == "allow"

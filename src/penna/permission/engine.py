@@ -35,6 +35,8 @@ import itertools
 import os
 import re
 import shlex
+import socket
+import sys
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePath
@@ -127,6 +129,41 @@ class Decision:
     record: bool = False
 
 
+CASE_INSENSITIVE_PATHS = sys.platform in ("win32", "darwin")
+_EXTENDED_PREFIX = re.compile(r"^\\\\[?.]\\(?:(UNC)\\)?", re.IGNORECASE)
+_ADMIN_SHARE = re.compile(r"^\\\\([^\\]+)\\([A-Za-z])\$(?=\\|$)")
+
+
+def _local_computer_names() -> frozenset[str]:
+    names = {"localhost", "127.0.0.1", socket.gethostname().lower(), os.environ.get("COMPUTERNAME", "").lower()}
+    return frozenset(names - {""})
+
+
+def _without_stream_and_trailing_dots(part: str) -> str:
+    return part.split(":")[0].rstrip(" .")
+
+
+def canonical_target(path: Path) -> Path:
+    if os.name != "nt":
+        return path
+    text = str(path)
+    if prefix := _EXTENDED_PREFIX.match(text):
+        text = ("\\\\" if prefix.group(1) else "") + text[prefix.end():]
+    if (share := _ADMIN_SHARE.match(text)) and share.group(1).lower() in _local_computer_names():
+        text = f"{share.group(2)}:" + text[share.end():]
+    canonical = Path(text).resolve() if text != str(path) else path
+    names = [name for name in map(_without_stream_and_trailing_dots, canonical.parts[1:]) if name]
+    return Path(canonical.anchor, *names)
+
+
+def normalized_host(host: str) -> str:
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        pass
+    return host.lower().rstrip(".")
+
+
 def _glob_to_regex(pattern: str) -> re.Pattern:
     out, i = "", 0
     while i < len(pattern):
@@ -146,7 +183,7 @@ def _glob_to_regex(pattern: str) -> re.Pattern:
         else:
             out += re.escape(c)
             i += 1
-    return re.compile(out + "$")
+    return re.compile(out + "$", re.IGNORECASE if CASE_INSENSITIVE_PATHS else 0)
 
 
 def _strip_anchor(path: PurePath) -> tuple[str, str]:
@@ -164,9 +201,27 @@ SECRET_ENV_REASON = "讀取 .env 或 .agent/settings.local.json 這類放金鑰�
 _GLOB_CHARS = re.compile(r"[*?\[]")
 
 
+_SHORT_NAME_ALIAS = re.compile(r"^([^~.]+)~\d+(?:\.([^.]*))?$")
+_SHORT_STEM_TO_LONG_NAME = {"agent": ".agent", "git": ".git", USER_CONFIG_DIR_NAME.lstrip("."): USER_CONFIG_DIR_NAME}
+
+
+def _long_form(name: str) -> str:
+    alias = _SHORT_NAME_ALIAS.match(name)
+    if alias is None:
+        return name
+    stem, ext = alias.groups()
+    if ext is None and stem in _SHORT_STEM_TO_LONG_NAME:
+        return _SHORT_STEM_TO_LONG_NAME[stem]
+    if stem == "env":
+        return ".env" if ext is None else f".env.{ext}"
+    if stem == "settin" and ext == "jso":
+        return KEY_FILE
+    return name
+
+
 def _norm_part(part: str) -> str:
     """Windows 把 AGENTS.md:x（資料流）、"AGENTS.md."、".env "（結尾的點與空白會被去掉）都當成同一個檔案。"""
-    return part.split(":")[0].rstrip(" .").lower()
+    return _long_form(part.split(":")[0].rstrip(" .").lower())
 
 
 def _protected_parts(parts: list[str], ordinary: tuple[str, ...] = ORDINARY_AGENT_DIRS) -> bool:
@@ -309,7 +364,7 @@ def _bash_mentions_secret_env(cmd: str) -> bool:
                 w = re.split(r"[=:]", w, maxsplit=1)[1] if re.search(r"[=:]", w) else ""
             w = w.lstrip("<").replace('"', "").replace("'", "")
             for name in {re.split(r"[\\/]", w)[-1], re.split(r"[\\/:]", w)[-1]}:
-                if is_secret_env_name(name):
+                if is_secret_env_name(_long_form(name.lower())):
                     return True
                 low = name.lower()   # 以點開頭的萬用字元（.e*、.*）會展開成 .env；只攔這種：sh／bash 的 * 不含點檔，
                 # 但 PowerShell 與 cmd 的 * 含點檔（Get-Content *、type *.env）——看不出殼層，這裡不處理，列在已知缺口
@@ -407,10 +462,10 @@ class PermissionEngine:
         if tool.kind == "bash":
             return segment is not None and _bash_spec_matches(rule.spec, segment)
         if tool.kind in ("read", "edit"):
-            path = tool.target_path(args, at.workdir)
+            path = self._target(at, tool, args)
             return path is not None and path_spec_matches(rule.spec, path, at.workdir)
         if tool.kind in ("web", "browser") and rule.spec.startswith("domain:"):
-            host, dom = self._host(tool, args), rule.spec[7:].lower()
+            host, dom = self._host(tool, args), normalized_host(rule.spec[7:])
             return bool(host) and (host == dom or host.endswith("." + dom))
         return False
 
@@ -456,11 +511,16 @@ class PermissionEngine:
     @staticmethod
     def _host(tool: Tool, args: dict) -> str:
         if tool.kind == "browser" and tool.target_host is not None:
-            return tool.target_host(args)
-        return url_host(args)
+            return normalized_host(tool.target_host(args))
+        return normalized_host(url_host(args))
+
+    @staticmethod
+    def _target(at: CheckScope, tool: Tool, args: dict) -> Path | None:
+        path = tool.target_path(args, at.workdir)
+        return None if path is None else canonical_target(path)
 
     def _inside(self, at: CheckScope, tool: Tool, args: dict) -> bool:
-        p = tool.target_path(args, at.workdir)
+        p = self._target(at, tool, args)
         return p is None or p.is_relative_to(at.workdir)
 
     def _is_read_only_call(self, tool: Tool, args: dict) -> bool:
@@ -481,7 +541,7 @@ class PermissionEngine:
         工作資料夾外看兩處：git repo 根（從子資料夾啟動時，repo 根的 .agent/ 與 AGENTS.md 也會被讀進來，見 context/project.py
         guard_root）、家目錄的 ~/.agent/（使用者層級的設定、skills、AGENTS.md），以及使用者設定資料夾
         （~/.penna 或 PENNA_HOME：金鑰與信任清單）；其他地方本來就會詢問。"""
-        path = tool.target_path(args, at.workdir)
+        path = self._target(at, tool, args)
         return path is not None and self._protected_path(at, path)
 
     def _protected_path(self, at: CheckScope, path: Path) -> bool:
@@ -549,7 +609,7 @@ class PermissionEngine:
         if tool.kind == "bash":
             return _bash_mentions_secret_env(str(args.get("command", "")))
         if tool.kind == "read":
-            path = tool.target_path(args, at.workdir)
+            path = self._target(at, tool, args)
             return path is not None and (is_secret_env_name(path.name)
                                          or _is_key_file([_norm_part(p) for p in path.parts]))
         return False
