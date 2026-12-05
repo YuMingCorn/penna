@@ -102,3 +102,37 @@ def test_rendering_reads_the_body_now_and_drops_files_that_vanished_or_escape(me
     assert render_selected_memories([gone], memdir) == ""     # 檔案在掃描之後被刪掉：略過，不丟錯
     other = layout_at(tmp_path / "elsewhere")
     assert render_selected_memories(headers[1:], other) == ""     # 路徑不在給定的資料夾裡：整段略過
+
+
+@pytest.mark.asyncio
+async def test_the_selector_asks_for_precision_and_sees_the_recent_tools(memdir):
+    headers = scan_headers(memdir)
+    model = FakeModel(text("[]"))
+    picked = await select_relevant_memories(headers, "fix the grep call", model, recent_tools=["Grep", "Read", "Grep"])
+    assert picked.headers == [] and picked.method == "model"
+    system, user = model.requests[0]
+    assert "would change what the assistant does" in system["content"] and "[] is a normal answer" in system["content"]
+    assert "<recent-tools>" in system["content"]
+    assert "<recent-tools>Grep, Read</recent-tools>" in user["content"]
+    assert user["content"].index("</memories>") < user["content"].index("<recent-tools>") \
+        < user["content"].index("<user-message>")
+
+
+@pytest.mark.asyncio
+async def test_no_recent_tools_leaves_the_line_out(memdir):
+    model = FakeModel(text("[]"))
+    await select_relevant_memories(scan_headers(memdir), "hello", model)
+    assert "<recent-tools>" not in model.requests[0][1]["content"]
+
+
+def test_recent_tool_names_come_from_the_latest_assistant_tool_calls():
+    from penna.runtime.loop import _recent_tool_names
+
+    def turn(*names):
+        return {"role": "assistant", "content": "", "tool_calls": [
+            {"id": n, "type": "function", "function": {"name": n, "arguments": "{}"}} for n in names]}
+
+    msgs = [turn("Bash"), {"role": "tool", "content": "x"}, turn("Read", "Grep"), {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "done"}, turn("Grep")]
+    assert _recent_tool_names(msgs) == ["Grep", "Read", "Bash"]
+    assert _recent_tool_names(msgs, turns=1) == ["Grep"]

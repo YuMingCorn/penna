@@ -100,6 +100,20 @@ def install_hook_runners(agent: Agent) -> None:
         hooks.prompt_runner = prompt_runner
 
 
+def _recent_tool_names(messages: list[dict[str, Any]], turns: int = 5) -> list[str]:
+    """最近幾則助理訊息呼叫過的工具名稱，新的在前、去重。"""
+    names: list[str] = []
+    seen = 0
+    for m in reversed(messages):
+        if m.get("role") != "assistant" or not m.get("tool_calls"):
+            continue
+        names += [str((c.get("function") or {}).get("name") or "") for c in m["tool_calls"]]
+        seen += 1
+        if seen >= turns:
+            break
+    return [n for n in dict.fromkeys(names) if n]
+
+
 async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Event]]:
     """有記憶時才挑出和這次輸入相關的幾則，回傳 <selected-memories> 區塊與 MemorySelected 事件。
     有模型池時用 classifier 角色挑；沒有時只用關鍵字評分，不多打一次模型。
@@ -116,7 +130,8 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
     pool = agent.services.model_pool
     model = pool.failover(pool.for_role("classifier"), role="classifier") if pool is not None else None
     selection = await select_relevant_memories(list(headers), prompt,
-                                               traced(model, agent.scope.session, "memory_select", agent.scope.name))
+                                               traced(model, agent.scope.session, "memory_select", agent.scope.name),
+                                               recent_tools=_recent_tool_names(agent.scope.session.messages))
     picked, method = selection.headers, selection.method
     if not picked or method == "none":
         return "", []

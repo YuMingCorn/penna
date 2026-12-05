@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
@@ -398,7 +398,13 @@ def keyword_select(headers: list[MemoryHeader], user_prompt: str, limit: int) ->
 
 SELECT_SYSTEM = ("You pick which saved memories are relevant to the user's next message. "
                  "Reply with JSON only: a list of the chosen entries' index numbers, e.g. [0, 3]. "
-                 "Reply [] when none is relevant.")
+                 "Reply [] when none is relevant.\n"
+                 # 下面兩段在本地模型的回憶語料上量過：誤選從 69 降到 34，F1 0.523 → 0.696（tests/fixtures/memory_eval）
+                 "A memory is relevant only if it would change what the assistant does or says for this message. "
+                 "Most messages need zero to two memories; [] is a normal answer. Do not pick a memory just because "
+                 "it shares a topic or a word with the message.\n"
+                 "The assistant is already using the tools listed in <recent-tools>. Do not pick reference memories "
+                 "that only explain how to use those tools; warnings or rules about behavior can still be relevant.")
 
 
 def _catalog(h: MemoryHeader, index: int) -> dict[str, Any]:
@@ -406,13 +412,15 @@ def _catalog(h: MemoryHeader, index: int) -> dict[str, Any]:
             "type": h.type}
 
 
-async def _ask_model(model: Any, catalog: list[dict[str, Any]], user_prompt: str, limit: int) -> str:
+async def _ask_model(model: Any, catalog: list[dict[str, Any]], user_prompt: str, limit: int,
+                     recent_tools: list[str]) -> str:
     from ..runtime import events as ev
 
+    tools = f"<recent-tools>{', '.join(recent_tools)}</recent-tools>\n" if recent_tools else ""
     messages = [{"role": "system", "content": SELECT_SYSTEM},
                 {"role": "user", "content": f"Pick at most {limit}.\n<memories>\n"
                  + "\n".join(json.dumps(c, ensure_ascii=False) for c in catalog)
-                 + f"\n</memories>\n<user-message>\n{user_prompt}\n</user-message>"}]
+                 + f"\n</memories>\n{tools}<user-message>\n{user_prompt}\n</user-message>"}]
     return await ev.stream_text(model.stream(messages, []))
 
 
@@ -474,12 +482,14 @@ class MemorySelection:
 
 
 async def select_relevant_memories(headers: list[MemoryHeader], user_prompt: str, model: Any = None,
-                                   max_selected: int = 5) -> MemorySelection:
+                                   max_selected: int = 5, recent_tools: Iterable[str] = ()) -> MemorySelection:
+    """recent_tools：這段對話最近用過的工具名稱（去重、保留順序），讓模型不挑只在說明這些工具用法的記憶。"""
     if max_selected <= 0 or not headers:
         return MemorySelection([], "none")
     if model is not None:
         try:
-            reply = await _ask_model(model, [_catalog(h, i) for i, h in enumerate(headers)], user_prompt, max_selected)
+            reply = await _ask_model(model, [_catalog(h, i) for i, h in enumerate(headers)], user_prompt, max_selected,
+                                     list(dict.fromkeys(recent_tools)))
             return MemorySelection(_parse_selection(reply, headers, max_selected), "model")
         except Exception:  # noqa: BLE001
             pass
