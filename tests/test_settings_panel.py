@@ -307,6 +307,15 @@ def test_collect_stats_counts_lead_requests_and_all_tokens(tmp_path):
     assert st.tools == {"Read": 2, "Bash": 1} and st.days == {"2026-12-01": 2}
 
 
+def test_collect_stats_counts_a_request_whose_text_holds_a_unicode_line_separator(tmp_path):
+    d = tmp_path / ".agent" / "sessions"
+    d.mkdir(parents=True)
+    finished = _done()
+    finished["event"]["final_text"] = "before after"
+    (d / "20261201-100000-aaaaaa.jsonl").write_text(json.dumps(finished, ensure_ascii=False) + "\n", encoding="utf-8")
+    assert collect_stats(tmp_path).requests == 1
+
+
 def test_stats_view_shows_overview_and_streak(tmp_path):
     d = tmp_path / ".agent" / "sessions"
     d.mkdir(parents=True)

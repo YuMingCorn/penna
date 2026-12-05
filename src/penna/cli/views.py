@@ -202,7 +202,7 @@ def collect_stats(workdir: Path) -> HistoryStats:
         st.sessions += 1
         day, requests = _session_day(path.stem), 0
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
         except OSError:
             continue
         for line in lines:
