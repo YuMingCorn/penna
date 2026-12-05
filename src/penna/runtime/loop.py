@@ -605,6 +605,8 @@ class TurnRunner:
             self.session.append({"role": "user", "content": decision.user_note})
         if self.turns:
             for e in inject_turn_inputs(agent, turn=self.turns):
+                if isinstance(e, ev.SteeringInjected):
+                    self.breaker.forget_denials()
                 yield self.out(e)
         for e in _late_notices(agent):
             yield self.out(e)

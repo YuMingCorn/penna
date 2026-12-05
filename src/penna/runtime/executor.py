@@ -60,9 +60,12 @@ class CallBreaker:
     只有真的執行過的呼叫才算成功或失敗；被它拒絕、被權限拒絕或參數錯誤的呼叫都不算。
     成功的呼叫清掉自己的計數；成功而且可能改了狀態（不是唯讀）的呼叫清掉全部計數：工作區變了，
     同樣的參數可能有不同的結果（例如改完程式再跑一次同一個測試指令）。
+    使用者在詢問時拒絕的呼叫另外記在 denied（連同當時的權限模式）：同一次請求裡一模一樣的重複呼叫，
+    在還會再問的情況下直接拒絕、不再詢問；使用者中途下新指示或換權限模式就清掉。
     一次請求、一個 agent 一份：TurnRunner 建立，傳給每一輪的執行器。"""
     limit: int
     streaks: dict[CallKey, int] = field(default_factory=dict)
+    denied: dict[CallKey, str] = field(default_factory=dict)
 
     @staticmethod
     def key(name: str, args: dict[str, Any] | None, raw_args: str) -> CallKey:
@@ -85,6 +88,20 @@ class CallBreaker:
     def refusal(self, key: CallKey) -> str:
         return (f"Error: [circuit_open] tool={key[0]} consecutive_failures={self.streaks.get(key, 0)}. "
                 "The same call with exactly these arguments failed every time, so this call was not run. "
+                "Do not repeat it: change the arguments, use a different tool or approach, or ask the user.")
+
+    def note_denied(self, key: CallKey, mode: str) -> None:
+        self.denied[key] = mode
+
+    def forget_denials(self) -> None:
+        self.denied.clear()
+
+    def repeats_denied(self, key: CallKey, mode: str) -> bool:
+        return self.denied.get(key) == mode
+
+    def denied_refusal(self, key: CallKey) -> str:
+        return (f"Error: [denied_repeat] tool={key[0]}. The user already refused this exact call, so it was not run "
+                "and the user was not asked again. "
                 "Do not repeat it: change the arguments, use a different tool or approach, or ask the user.")
 
 
@@ -432,7 +449,7 @@ class StreamingToolExecutor:
                 self.hook_stop.append(gate.stop_reason)
             c.args = p.run_args
             c.hook_context = gate.context if gate is not None else ""
-            async for event in self._resolve(c, tool, d):
+            async for event in self._resolve(c, tool, d, key):
                 yield event
             if c.decision[0] == "deny":   # 只在這裡通知一次；參數錯誤與斷路器拒絕不經過這裡，也不算權限拒絕
                 for e in await self.hooks.on_permission_denied(self.origin, tool_name=c.name, tool_input=c.args or {},
@@ -499,12 +516,15 @@ class StreamingToolExecutor:
                                tool=c.name, args=c.args, decision=verdict or "invalid", by=by, reason=reason,
                                is_error=c.result is None or c.result.is_error, interrupted=interrupted)
 
-    async def _resolve(self, c: ToolCallState, tool: Tool, d: Decision) -> AsyncIterator[ev.Event]:
+    async def _resolve(self, c: ToolCallState, tool: Tool, d: Decision, key: CallKey) -> AsyncIterator[ev.Event]:
         """把權限判定變成 allow／deny：需要詢問時送出 PermissionRequest 並 await can_use_tool。"""
         perms = self.agent.services.permissions
         at = self.agent.check_scope()
         args = c.args if c.args is not None else {}
         if d.verdict == "ask":
+            if self.breaker.repeats_denied(key, at.mode):
+                c.error = self.breaker.denied_refusal(key)
+                return
             req = ev.PermissionRequest(tool_call_id=c.id, tool=c.name, args=args, reason=d.reason,
                                        suggestion=[str(r) for r in perms.suggest_rules(at, tool, args)],
                                        persist=perms.persists(tool))
@@ -526,6 +546,8 @@ class StreamingToolExecutor:
                                         remember=bool(ans.allow and ans.remember), rules=rules)
             if not ans.allow:
                 c.error = f"Permission denied ({source}): {reason}"
+                if source == "user":
+                    self.breaker.note_denied(key, at.mode)
         elif d.verdict == "deny":
             c.decision = ("deny", d.source, d.reason)
             c.error = f"Permission denied: {d.reason}" if d.source != "hook" else d.reason
