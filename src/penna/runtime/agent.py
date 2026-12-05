@@ -125,24 +125,36 @@ class RunConfig:
             raise ValueError(f"token_budget must be >= 1 or 'auto', got {self.token_budget}")
 
 
-async def run_all_closers(closers: Iterable[Callable[[], Awaitable[None]]]) -> None:
-    failures: list[BaseException] = []
-    for close in closers:
-        try:
-            await close()
-        except BaseException as exc:  # noqa: BLE001
-            failures.append(exc)
+def _most_urgent_failure(failures: list[BaseException]) -> BaseException:
     interrupts = [failure for failure in failures if not isinstance(failure, Exception)]
-    if interrupts:
-        winner = next((failure for failure in interrupts if isinstance(failure, asyncio.CancelledError)), interrupts[0])
-        others = [failure for failure in failures if failure is not winner]
-        if others:
-            raise winner from BaseExceptionGroup("other closers also failed", others)
-        raise winner
-    if len(failures) > 1:
-        raise ExceptionGroup("closers failed", failures)
-    if failures:
-        raise failures[0]
+    if not interrupts:
+        return failures[0] if len(failures) == 1 else ExceptionGroup("closers failed", failures)
+    winner = next((failure for failure in interrupts if isinstance(failure, asyncio.CancelledError)), interrupts[0])
+    others = [failure for failure in failures if failure is not winner]
+    if others:
+        winner.__cause__ = BaseExceptionGroup("other closers also failed", others)
+    return winner
+
+
+async def run_all_closers(closers: Iterable[Callable[[], Awaitable[None]]]) -> None:
+    pending = list(closers)
+    failures: list[BaseException] = []
+
+    async def close_from(position: int) -> None:
+        if position == len(pending):
+            return
+        try:
+            await pending[position]()
+        except BaseException as failure:
+            failures.append(failure)
+            raise
+        finally:
+            await close_from(position + 1)
+
+    try:
+        await close_from(0)
+    except BaseException:
+        raise _most_urgent_failure(failures)
 
 
 @dataclass(eq=False)

@@ -90,3 +90,22 @@ async def test_no_failure_raises_nothing():
     ran: list[str] = []
     await run_all_closers([_closer(ran, "a"), _closer(ran, "b")])
     assert ran == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_task_during_a_closer_still_runs_the_later_closers_and_ends_cancelled():
+    ran: list[str] = []
+    started = asyncio.Event()
+
+    async def slow() -> None:
+        ran.append("slow")
+        started.set()
+        await asyncio.sleep(60)
+
+    closing = asyncio.create_task(run_all_closers([slow, _closer(ran, "after"), _closer(ran, "last", ValueError("boom"))]))
+    await asyncio.wait_for(started.wait(), 5)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert ran == ["slow", "after", "last"]
+    assert closing.cancelled()
