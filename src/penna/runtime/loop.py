@@ -16,7 +16,7 @@ from ..model.dialect import WindowFact
 from ..runtime import events as ev
 from ..runtime.agent import Agent
 from ..runtime.executor import (CallBreaker, EventQueue, Forwarded, PermissionResult, StreamingToolExecutor,
-                                ToolCallState, _shown_path)
+                                ToolCallState, _workdir_relative_path)
 from ..runtime.hooks import HookOrigin, ask_model
 from ..runtime.trace import engine_label, model_label, trace_stream, traced
 
@@ -164,7 +164,7 @@ def _output_path_for(agent: Agent) -> Callable[[str], str] | None:
 
     def path_for(call_id: str) -> str:
         full = trace.output_path(name, call_id)
-        return _shown_path(Path(full), workdir) if full else ""
+        return _workdir_relative_path(Path(full), workdir) if full else ""
     return path_for
 
 
@@ -172,9 +172,9 @@ def _record_sources(agent: Agent) -> str:
     session, workdir = agent.scope.session, agent.scope.workdir
     parts = []
     if session.persist:
-        parts.append(f"the conversation file {_shown_path(Path(session.path), workdir)}")
+        parts.append(f"the conversation file {_workdir_relative_path(Path(session.path), workdir)}")
     if session.trace is not None:
-        parts.append(f"the trace directory {_shown_path(Path(session.trace.root), workdir)} "
+        parts.append(f"the trace directory {_workdir_relative_path(Path(session.trace.root), workdir)} "
                      "(full tool outputs and model requests)")
     if not parts:
         return ""
@@ -191,8 +191,8 @@ def _contains_text(messages: list[dict[str, Any]], text: str) -> bool:
     return False
 
 
-def truncation_notice(agent: Agent, model: Any, messages: list[dict[str, Any]], schemas: list[dict[str, Any]],
-                      usage: ev.Usage) -> ev.Notice | None:
+def suspected_engine_truncation_notice(agent: Agent, model: Any, messages: list[dict[str, Any]],
+                                       schemas: list[dict[str, Any]], usage: ev.Usage) -> ev.Notice | None:
     fact = getattr(model, "window", None)
     if not isinstance(fact, WindowFact) or fact.source != "engine" or not fact.engine_tokens or usage.prompt_tokens <= 0:
         return None
@@ -406,8 +406,8 @@ class ModelTurn:
     index: int
     executor: StreamingToolExecutor
     started: float
-    usage_base: tuple[int, int]
-    sent_count: int = 0
+    usage_at_turn_start: tuple[int, int]
+    messages_sent_count: int = 0
     text: list[str] = field(default_factory=list)
     thinking: list[str] = field(default_factory=list)
     calls: dict[int, ToolCallState] = field(default_factory=dict)
@@ -568,7 +568,7 @@ class TurnRunner:
         messages = [{"role": "system", "content": agent.system_prompt()}, *session.model_messages()]
         schemas = agent.scope.tools.schemas(include_deferred=False, hide=agent.hides_tool)
         yield self.out(ev.TurnStart(turn=turn.index))
-        turn.sent_count = len(session.messages)
+        turn.messages_sent_count = len(session.messages)
         served: dict[str, Any] = {}
         try:
             async for event in self._model_stream(messages, schemas, served):
@@ -646,8 +646,9 @@ class TurnRunner:
             total["last_prompt_tokens"] = e.prompt_tokens
             self.agent.record_model_call(e.prompt_tokens, e.completion_tokens, e.cached_tokens)
             if e.prompt_tokens:
-                self.tokens.report(e.prompt_tokens, turn.sent_count)
-            notice = truncation_notice(self.agent, served.get("model") or self.agent.scope.model, messages, schemas, e)
+                self.tokens.report(e.prompt_tokens, turn.messages_sent_count)
+            notice = suspected_engine_truncation_notice(
+                self.agent, served.get("model") or self.agent.scope.model, messages, schemas, e)
         turn.got_output = True
         return notice
 
@@ -669,8 +670,8 @@ class TurnRunner:
                                  f"(x{warning.repeat_count}, {warning.reason})")
 
     def _turn_end(self, turn: ModelTurn, stop_reason: str, tool_calls: int) -> ev.TurnEnd:
-        prompt = self.usage_total["prompt_tokens"] - turn.usage_base[0]
-        completion = self.usage_total["completion_tokens"] - turn.usage_base[1]
+        prompt = self.usage_total["prompt_tokens"] - turn.usage_at_turn_start[0]
+        completion = self.usage_total["completion_tokens"] - turn.usage_at_turn_start[1]
         duration = time.perf_counter() - turn.started
         return self.out(ev.TurnEnd(turn=turn.index, stop_reason=stop_reason, prompt_tokens=prompt,
                                    completion_tokens=completion, tool_calls=tool_calls, duration_s=duration))

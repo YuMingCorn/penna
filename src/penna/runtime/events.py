@@ -4,6 +4,8 @@ import re
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Callable, ClassVar, Literal
 
+from ..model.repetition import RepetitionAlert
+
 
 @dataclass(kw_only=True)
 class Event:
@@ -154,14 +156,14 @@ class SteeringInjected(Event):
 
 @dataclass(kw_only=True)
 class CompactionStarted(Event):
-    kind: str
+    kind: Literal["clear", "summary"]
     reason: str
     tokens_before: int
 
 
 @dataclass(kw_only=True)
 class CompactionDone(Event):
-    kind: str
+    kind: Literal["clear", "summary"]
     tokens_before: int
     tokens_after: int
     detail: str = ""
@@ -185,7 +187,7 @@ class TaskChanged(Event):
     subject: str
     status: str
     owner: str = ""
-    action: str = "updated"
+    action: Literal["created", "updated"] = "updated"
 
 
 @dataclass(kw_only=True)
@@ -309,7 +311,7 @@ class StreamRestart(Event):
 @dataclass(kw_only=True)
 class StreamDone(Event):
     finish_reason: str = "stop"
-    alert: Any = None
+    alert: RepetitionAlert | None = None
     is_delta: ClassVar[bool] = True
 
 

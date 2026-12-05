@@ -28,7 +28,7 @@ class ToolOutput:
     exit_code: int | None = None
     output_path: str = ""
     duration_s: float = 0.0
-    raw: str | None = None
+    untruncated: str | None = None
 
 
 @dataclass

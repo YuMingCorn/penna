@@ -57,8 +57,8 @@ async def test_the_model_sees_the_byte_limit_note_when_the_text_is_also_cut_to_m
     out = await WEB_FETCH.run({"url": "https://example.test/big"}, _ctx(tmp_path))
     assert "output truncated" in out.content
     assert out.content.endswith(f"[stopped reading after {10 * CHUNK} bytes]")
-    assert out.raw.endswith(f"[stopped reading after {10 * CHUNK} bytes]")
-    assert len(out.raw) > 10 * CHUNK
+    assert out.untruncated.endswith(f"[stopped reading after {10 * CHUNK} bytes]")
+    assert len(out.untruncated) > 10 * CHUNK
 
 
 @pytest.mark.asyncio

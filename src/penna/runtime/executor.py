@@ -7,7 +7,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, NamedTuple
 
 from . import events as ev
 from .limits import bounded_gather, settle
@@ -84,6 +84,12 @@ class Forwarded:
     event: ev.Event
 
 
+class CallDecision(NamedTuple):
+    verdict: str
+    decided_by: str
+    reason: str
+
+
 @dataclass
 class ToolCallState:
     id: str
@@ -96,7 +102,7 @@ class ToolCallState:
     result: ToolOutput | None = None
     index: int = -1
     hook_context: str = ""
-    decision: tuple[str, str, str] = ("", "", "")
+    decision: CallDecision = CallDecision("", "", "")
     circuit_key: CallKey | None = None
 
 
@@ -184,7 +190,7 @@ def _invalid_arguments(tool: Tool, problems: list[str], registry: ToolRegistry) 
     return text
 
 
-def _changes_files(tool: Tool, args: dict[str, Any] | None) -> bool:
+def _may_change_files(tool: Tool, args: dict[str, Any] | None) -> bool:
     try:
         return tool.changes_files(args or {})
     except Exception:  # noqa: BLE001
@@ -471,7 +477,7 @@ class StreamingToolExecutor:
                 rules = [str(r) for r in perms.remember(at, tool, args) or []]
             c.allowed = ans.allow
             reason = ans.message or ("" if ans.allow else "使用者拒絕")
-            c.decision = ("allow" if ans.allow else "deny", source, reason)
+            c.decision = CallDecision("allow" if ans.allow else "deny", source, reason)
             yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name,
                                         verdict="allow" if ans.allow else "deny", reason=reason, source=source,
                                         remember=bool(ans.allow and ans.remember), rules=rules)
@@ -480,13 +486,13 @@ class StreamingToolExecutor:
                 if source == "user":
                     self.breaker.note_denied(key, at.mode)
         elif d.verdict == "deny":
-            c.decision = ("deny", d.source, d.reason)
+            c.decision = CallDecision("deny", d.source, d.reason)
             c.error = f"Permission denied: {d.reason}" if d.source != "hook" else d.reason
             yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name, verdict="deny",
                                         reason=d.reason, source=d.source)
         else:
             c.allowed = True
-            c.decision = ("allow", d.source, d.reason)
+            c.decision = CallDecision("allow", d.source, d.reason)
             if d.record:
                 yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name, verdict="allow",
                                             reason=d.reason, source=d.source)
@@ -496,7 +502,7 @@ class StreamingToolExecutor:
         if checkpoints is None or self.cp_taken is None or self.cp_taken[0]:
             return
         has_mutating = any(
-            c.allowed and not c.error and (t := self.registry.get(c.name)) is not None and _changes_files(t, c.args)
+            c.allowed and not c.error and (t := self.registry.get(c.name)) is not None and _may_change_files(t, c.args)
             for c in calls
         )
         if has_mutating:
@@ -583,11 +589,11 @@ class StreamingToolExecutor:
         shown = ""
         trace = getattr(tctx.session, "trace", None)
         if trace is not None:
-            raw = res.content if res.raw is None else res.raw
+            raw = res.content if res.untruncated is None else res.untruncated
             full = trace.tool_output(tctx.tool_call_id, tool.name, raw, agent=tctx.agent_name)
-            shown = _shown_path(full, tctx.workdir)
+            shown = _workdir_relative_path(full, tctx.workdir)
         return replace(res, content=limit_output(res.content, tool.max_output, shown), output_path=shown,
-                       duration_s=round(time.perf_counter() - started, 3), raw=None)
+                       duration_s=round(time.perf_counter() - started, 3), untruncated=None)
 
 
 async def _call_tool(tool: Tool, args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
@@ -600,7 +606,7 @@ async def _call_tool(tool: Tool, args: dict[str, Any], tctx: ToolContext) -> Too
     return ToolOutput(res, res.startswith("Error")) if isinstance(res, str) else res
 
 
-def _shown_path(path: Path, workdir: Path) -> str:
+def _workdir_relative_path(path: Path, workdir: Path) -> str:
     try:
         return Path(path).resolve().relative_to(Path(workdir).resolve()).as_posix()
     except ValueError:

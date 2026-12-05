@@ -85,7 +85,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, AsyncIterator, Iterator
+from typing import Any, AsyncIterator, Iterator, NamedTuple
 
 from ..context.config import scrub_error_text
 from ..utils.file_lock import file_lock
@@ -106,7 +106,13 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
-def _read_from(events: Path, offset: int = 0, base: int = 0) -> tuple[int, list[dict[str, Any]], int]:
+class EventsRead(NamedTuple):
+    seq: int
+    rows: list[dict[str, Any]]
+    size: int
+
+
+def _read_from(events: Path, offset: int = 0, base: int = 0) -> EventsRead:
     with events.open("rb") as f:
         f.seek(offset)
         data = f.read()
@@ -123,7 +129,7 @@ def _read_from(events: Path, offset: int = 0, base: int = 0) -> tuple[int, list[
         except (ValueError, KeyError, TypeError):
             continue
         rows.append(row)
-    return top + partial, rows, offset + len(data) + partial
+    return EventsRead(top + partial, rows, offset + len(data) + partial)
 
 
 _SOURCE_SHA = ""
@@ -405,7 +411,7 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
         trace.record("model_call", **fields)
 
 
-class TracedModel:
+class TracedAuxModel:
     def __init__(self, model: Any, trace: Trace, role: str, agent: str) -> None:
         self._model, self._trace, self._role, self._agent = model, trace, role, agent
 
@@ -416,7 +422,7 @@ class TracedModel:
 
 def traced(model: Any, session: Any, role: str, agent: str) -> Any:
     trace = getattr(session, "trace", None)
-    return TracedModel(model, trace, role, agent) if trace is not None and model is not None else model
+    return TracedAuxModel(model, trace, role, agent) if trace is not None and model is not None else model
 
 
 @contextmanager

@@ -37,8 +37,8 @@ if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
 DEFAULT_MAX_DEPTH = 3
-DEFAULT_TOOL_TIMEOUT = 120.0
-BUDGET_WINDOWS = 100
+DEFAULT_TOOL_TIMEOUT_S = 120.0
+AUTO_BUDGET_WINDOW_MULTIPLE = 100
 FALLBACK_TOKEN_BUDGET = 5_000_000
 POSITIVE_LIMITS = ("max_turns", "max_depth", "repeat_failure_limit", "max_parallel_tools", "max_concurrent_subagents",
                    "max_total_subagents", "max_background_tasks", "max_background_jobs")
@@ -81,7 +81,7 @@ class RunConfig:
     event_queue_maxsize: int = _policy(Inherit.INHERIT, default=DEFAULT_QUEUE_MAXSIZE)
     token_budget: int | Literal["auto"] = _policy(Inherit.INHERIT, default="auto")
     repeat_failure_limit: int = _policy(Inherit.INHERIT, default=3)
-    tool_timeout_s: float = _policy(Inherit.INHERIT, default=DEFAULT_TOOL_TIMEOUT)
+    tool_timeout_s: float = _policy(Inherit.INHERIT, default=DEFAULT_TOOL_TIMEOUT_S)
     max_parallel_tools: int = _policy(Inherit.INHERIT, default=8)
     max_concurrent_subagents: int = _policy(Inherit.INHERIT, default=4)
     max_total_subagents: int = _policy(Inherit.INHERIT, default=16)
@@ -149,7 +149,7 @@ class RuntimeServices:
     owner_ids: Iterator[int] = _policy(Inherit.INHERIT, default_factory=lambda: itertools.count(1), repr=False)
 
     @classmethod
-    def for_workdir(cls, workdir: Path, model: ModelClient, model_pool: ModelPool | None = None) -> RuntimeServices:
+    def minimal(cls, workdir: Path, model: ModelClient, model_pool: ModelPool | None = None) -> RuntimeServices:
         child_env = ChildEnv()
         return cls(permissions=PermissionEngine(), hooks=HookDispatcher(workdir, child_env=child_env),
                    model_pool=model_pool or ModelPool.single(model, child_env=child_env), child_env=child_env)
@@ -243,7 +243,7 @@ def derive(cls: type[D], current: D, derivations: Mapping[str, Derivation], pare
 def resolve_token_budget(config: RunConfig, window_tokens: int) -> int:
     if config.token_budget != "auto":
         return config.token_budget
-    return window_tokens * BUDGET_WINDOWS if window_tokens > 0 else FALLBACK_TOKEN_BUDGET
+    return window_tokens * AUTO_BUDGET_WINDOW_MULTIPLE if window_tokens > 0 else FALLBACK_TOKEN_BUDGET
 
 
 def new_run_limits(config: RunConfig, window_tokens: int) -> RunLimits:
@@ -273,7 +273,7 @@ class Agent:
                            run=new_run_limits(cfg, 0), subagent_slots=asyncio.Semaphore(cfg.max_concurrent_subagents),
                            name=name, task_owner=name, system_prompt_extra=system_prompt_extra, ask_user=ask_user,
                            steer=steer)
-        agent = cls(cfg, services if services is not None else RuntimeServices.for_workdir(root, model), scope)
+        agent = cls(cfg, services if services is not None else RuntimeServices.minimal(root, model), scope)
         agent.adopt_session(session)
         return agent
 

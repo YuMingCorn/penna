@@ -190,7 +190,7 @@ def browser_tool(session: BrowserSession) -> Tool:
                 head = [f"URL: {b.url}", f"Title: {title}", ""]
                 tail = ["", "Interactive elements (kind  selector  text):", *elements] if elements else []
                 shown = "\n".join([*head, truncate(text.strip(), TEXT_LIMIT), *tail])
-                return ToolOutput(shown, raw="\n".join([*head, text.strip(), *tail]))
+                return ToolOutput(shown, untruncated="\n".join([*head, text.strip(), *tail]))
             if action in ("click", "type"):
                 sel = str(args.get("selector") or "")
                 if not sel:

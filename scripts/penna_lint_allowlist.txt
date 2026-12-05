@@ -70,7 +70,7 @@ src/penna/cli/steering.py:PL018:SteerInput._fold_typeahead|Exception
 src/penna/context/memory.py:PL018:select_relevant_memories|Exception
 src/penna/model/classifier.py:PL018:PermissionClassifier.classify|Exception
 src/penna/model/client.py:PL018:OpenAIModel._reprobe_in_background|Exception
-src/penna/runtime/executor.py:PL018:_changes_files|Exception
+src/penna/runtime/executor.py:PL018:_may_change_files|Exception
 src/penna/runtime/executor.py:PL018:_read_only|Exception
 src/penna/runtime/loop.py:PL018:TurnRunner._record_end|Exception
 src/penna/runtime/trace.py:PL018:_harness_version|Exception
@@ -93,7 +93,7 @@ src/penna/model/classifier.py:PL019:PermissionClassifier.classify|# noqa: BLE001
 src/penna/model/client.py:PL019:OpenAIModel._reprobe_in_background|# noqa: BLE001
 src/penna/model/pool.py:PL019:ModelPool._stream_chain|# noqa: BLE001
 src/penna/runtime/executor.py:PL019:_call_tool|# noqa: BLE001
-src/penna/runtime/executor.py:PL019:_changes_files|# noqa: BLE001
+src/penna/runtime/executor.py:PL019:_may_change_files|# noqa: BLE001
 src/penna/runtime/hooks.py:PL019:HookDispatcher._run_one|# noqa: BLE001
 src/penna/runtime/hooks.py:PL019:_call_in_daemon_thread.target|# noqa: BLE001
 src/penna/runtime/loop.py:PL019:TurnRunner._record_end|# noqa: BLE001
