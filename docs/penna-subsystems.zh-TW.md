@@ -238,7 +238,7 @@ penna 只實作 MCP 的工具部分，沒有實作 resources 與 prompts。
 | 任務清單 | 存在磁碟、多個 agent 共用的工作項目，有 `blockedBy` 依賴；用檔案鎖保證同一任務只有一個 agent 認領成功 | `task/store.py`、`tools/tasks.py` |
 | git worktree 隔離 | `isolation=worktree` 的任務在 `.agent/worktrees/task-<id>` 建立獨立分支；`MergeTaskWorktree` 合併回來，任何模式都要使用者親自確認 | `task/worktree.py`、`tools/worktree.py` |
 
-`Agent` 工具的參數：`description`、`prompt`（必填），`node`（把子 agent 放到別的模型節點）、`permission_mode`（只能比主 agent 嚴格）、`background`（選填）。
+`Agent` 工具的參數：`description`、`prompt`（必填），`node`（把子 agent 放到別的模型節點）、`permission_mode`（只能比主 agent 嚴格；主 agent 在 bypassPermissions、acceptEdits、auto 或 plan 模式時忽略這個參數，子 agent 一律用主 agent 的模式，和 Claude Code 相同）、`background`（選填）。
 
 子 agent 共用主 agent 的模型池、權限引擎、hooks 與任務清單。它的對話存在 `.agent/sessions/<主對話 id>.<子 agent 名稱>.jsonl`。
 

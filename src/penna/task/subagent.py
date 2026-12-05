@@ -36,9 +36,13 @@ def subagent_prompt(can_ask: bool) -> str:
 Forward = Callable[[Any], Awaitable[None]]
 
 
+PARENT_MODE_WINS = frozenset({"bypassPermissions", "acceptEdits", "auto", "plan"})
+
+
 def child_permission_mode(parent_mode: str, requested: Any) -> tuple[str | None, str]:
     """決定子 agent 的權限模式，回傳 (模式, 說明)。
-    沒指定時沿用父 agent；不認得的模式回傳 (None, 錯誤訊息)；比父 agent 寬鬆時收斂成父 agent 的模式並附說明。"""
+    沒指定時沿用父 agent；不認得的模式回傳 (None, 錯誤訊息)。父 agent 在 PARENT_MODE_WINS 裡的模式時，子 agent
+    一律用父 agent 的模式（同 Claude Code）；其他父模式下，比父 agent 寬鬆的要求收斂成父 agent 的模式並附說明。"""
     raw = str(requested or "").strip()
     if not raw:
         return parent_mode, ""
@@ -46,6 +50,9 @@ def child_permission_mode(parent_mode: str, requested: Any) -> tuple[str | None,
         mode = normalize_mode(raw)
     except ValueError as e:
         return None, str(e)
+    if parent_mode in PARENT_MODE_WINS and mode != parent_mode:
+        return parent_mode, (f"the parent runs in {parent_mode!r}, so the subagent does too; "
+                             f"permission_mode {mode!r} is ignored")
     if parent_mode in MODE_ORDER and MODE_ORDER.index(mode) < MODE_ORDER.index(parent_mode):
         return parent_mode, (f"permission_mode {mode!r} is more permissive than the parent's {parent_mode!r}; "
                              f"using {parent_mode!r}")
@@ -211,16 +218,18 @@ def agent_tool(max_turns: int = 50) -> Tool:
         "across many files, or do a self-contained change), and get back only its final report. Use it to keep "
         "your own context small. The subagent cannot see this conversation, so the prompt must contain every "
         "detail it needs. Several Agent calls in one turn run in parallel, a limited number at a time. "
-        "Set permission_mode to run the subagent under a stricter mode (e.g. 'plan' for read-only research).",
+        "Set permission_mode to run the subagent under a stricter mode (e.g. 'plan' for read-only research); "
+        "it applies only when you run in default or dontAsk mode, otherwise the subagent runs in your mode.",
         obj({"description": {"type": "string", "description": "3-6 word summary shown to the user"},
              "prompt": {"type": "string", "description": "Complete, self-contained task for the subagent"},
              "node": {"type": "string", "description": "Optional model node name or tier ('primary', 'fast', 'low') to offload this subagent"},
              "permission_mode": {"type": "string", "enum": list(MODES),
-                                 "description": "Optional permission mode for this subagent; cannot be more permissive than yours"},
+                                 "description": "Optional permission mode for this subagent; cannot be more permissive than "
+                                                "yours, and ignored unless you run in default or dontAsk mode"},
              "background": {"type": "boolean",
                             "description": "Return a task id now and deliver the final report in a later turn "
                                            "(default false)"}},
             ["description", "prompt"]),
         run, kind="other", read_only=True, auto_allow=True, max_output=RESULT_LIMIT,
         timeout_s=MAX_TOOL_TIMEOUT,
-        changes_files_fn=lambda args: args.get("permission_mode") != "plan")
+        changes_files_fn=lambda args, mode: child_permission_mode(mode, args.get("permission_mode"))[0] != "plan")

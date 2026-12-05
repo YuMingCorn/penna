@@ -9,7 +9,7 @@ import pytest
 
 from penna.permission.engine import MODE_ORDER, MODES
 from penna.task.store import TaskStore
-from penna.task.subagent import agent_tool, child_permission_mode
+from penna.task.subagent import PARENT_MODE_WINS, agent_tool, child_permission_mode
 from penna.tools import default_tools
 from penna.tools.base import Tool
 from penna.tools.tasks import task_tools
@@ -195,6 +195,13 @@ def test_a_child_agent_is_never_given_a_mode_ranked_more_permissive_than_its_par
             assert mode == parent
 
 
+@pytest.mark.parametrize("parent", sorted(PARENT_MODE_WINS))
+def test_a_parent_in_a_mode_that_wins_runs_every_child_in_its_own_mode(parent):
+    for requested in (None, "", "bypass", *MODES):
+        mode, _ = child_permission_mode(parent, requested)
+        assert mode == parent, (parent, requested, mode)
+
+
 class FixedClassifier:
     def __init__(self, verdict: str) -> None:
         self.verdict = verdict
@@ -225,10 +232,6 @@ def test_a_child_gains_no_unattended_allow_over_its_parent_when_the_classifier_a
     assert pairs_where_the_child_gains_unattended_allows(workdir, "allow") == []
 
 
-@pytest.mark.xfail(strict=True, reason="MODE_ORDER ranks auto as more permissive than acceptEdits, but acceptEdits "
-                                       "allows in-workspace edits without consulting the classifier, so a child "
-                                       "spawned with permission_mode=acceptEdits under an auto parent whose "
-                                       "classifier denies edits can still write (task/subagent.py:63-76)")
 def test_a_child_gains_no_unattended_allow_over_its_parent_when_the_classifier_denies_everything(workdir):
     assert pairs_where_the_child_gains_unattended_allows(workdir, "deny") == []
 

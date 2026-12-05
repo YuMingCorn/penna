@@ -84,7 +84,7 @@ class Tool:
     max_output: int = MAX_OUTPUT
     render_call_fn: Callable[[dict], str] | None = None
     render_result_fn: Callable[["str | ToolOutput"], str | None] | None = None
-    changes_files_fn: Callable[[dict], bool] | None = None
+    changes_files_fn: Callable[[dict, str], bool] | None = None
     timeout_s: float | None = None
 
     def __post_init__(self) -> None:
@@ -98,9 +98,9 @@ class Tool:
     def is_read_only(self, args: dict) -> bool:
         return self.read_only_fn(args) if self.read_only_fn else self.read_only
 
-    def changes_files(self, args: dict) -> bool:
+    def changes_files(self, args: dict, mode: str = "default") -> bool:
         if self.changes_files_fn is not None:
-            return bool(self.changes_files_fn(args))
+            return bool(self.changes_files_fn(args, mode))
         return self.kind in ("edit", "bash", "git_merge") and not self.is_read_only(args)
 
     def render_call(self, args: dict) -> str:

@@ -16,7 +16,8 @@ from hypothesis import strategies as st
 
 from penna.task.runner import BackgroundTaskRunner, TaskLimitError
 from penna.task.store import Task, TaskError, TaskStore
-from penna.task.subagent import agent_tool
+from penna.permission.modes import MODES
+from penna.task.subagent import agent_tool, child_permission_mode
 from penna.task.worktree import WorktreeManager
 from .runner_helpers import task_record
 
@@ -417,8 +418,18 @@ SUBAGENT_ARGS = st.dictionaries(
 
 
 @PROFILE
-@given(SUBAGENT_ARGS)
-def test_a_subagent_call_takes_a_checkpoint_unless_it_is_plan_mode(args):
+@given(SUBAGENT_ARGS, st.sampled_from(MODES))
+def test_a_subagent_call_takes_a_checkpoint_unless_the_child_really_runs_in_plan_mode(args, parent):
     tool = agent_tool()
     assert tool.is_read_only(args)
-    assert tool.changes_files(args) == (args.get("permission_mode") != "plan")
+    child, _ = child_permission_mode(parent, args.get("permission_mode"))
+    assert tool.changes_files(args, parent) == (child != "plan")
+
+
+@pytest.mark.parametrize("parent", ["acceptEdits", "auto", "bypassPermissions"])
+def test_a_plan_request_under_a_parent_whose_mode_wins_still_takes_a_checkpoint(parent):
+    assert agent_tool().changes_files({"permission_mode": "plan"}, parent)
+
+
+def test_a_plan_request_under_a_default_parent_takes_no_checkpoint():
+    assert not agent_tool().changes_files({"permission_mode": "plan"}, "default")

@@ -190,9 +190,9 @@ def _invalid_arguments(tool: Tool, problems: list[str], registry: ToolRegistry) 
     return text
 
 
-def _may_change_files(tool: Tool, args: dict[str, Any] | None) -> bool:
+def _may_change_files(tool: Tool, args: dict[str, Any] | None, mode: str) -> bool:
     try:
-        return tool.changes_files(args or {})
+        return tool.changes_files(args or {}, mode)
     except Exception:  # noqa: BLE001
         return True
 
@@ -502,7 +502,7 @@ class StreamingToolExecutor:
         if checkpoints is None or self.cp_taken is None or self.cp_taken[0]:
             return
         has_mutating = any(
-            c.allowed and not c.error and (t := self.registry.get(c.name)) is not None and _may_change_files(t, c.args)
+            c.allowed and not c.error and (t := self.registry.get(c.name)) is not None and _may_change_files(t, c.args, self.agent.config.mode)
             for c in calls
         )
         if has_mutating:

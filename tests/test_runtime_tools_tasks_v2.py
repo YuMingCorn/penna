@@ -445,9 +445,9 @@ async def test_agent_recursion_depth_0_1_2_blocked_at_max_depth(tmp_path):
 def test_child_permission_mode_only_tightens():
     assert child_permission_mode("default", None) == ("default", "")
     assert child_permission_mode("default", "plan") == ("plan", "")
-    assert child_permission_mode("acceptEdits", "default") == ("default", "")
-    mode, note = child_permission_mode("plan", "bypass")          # 別名也會被收斂
-    assert mode == "plan" and "more permissive" in note
+    assert child_permission_mode("dontAsk", "default") == ("default", "")
+    mode, note = child_permission_mode("default", "bypass")
+    assert mode == "default" and "more permissive" in note
     assert child_permission_mode("default", "acceptEdits")[0] == "default"
     mode, note = child_permission_mode("default", "godmode")
     assert mode is None and "unknown permission mode" in note
@@ -479,7 +479,7 @@ async def test_agent_permission_mode_cannot_escalate_and_rejects_unknown(tmp_pat
     ctx, s = make(tmp_path, model, mode="plan", subagents=True)
     events = await collect(query("x", ctx))
     results = [r for r in of(events, ev.ToolResult) if r.agent == "lead"]
-    assert "more permissive" in results[0].content and not (tmp_path / "x.txt").exists()
+    assert "'bypassPermissions' is ignored" in results[0].content and not (tmp_path / "x.txt").exists()
     assert results[1].is_error and "permission_mode" in results[1].content and "godmode" in results[1].content   # enum 先擋下，訊息列出可用的值
 
 
