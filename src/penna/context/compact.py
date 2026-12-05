@@ -20,6 +20,7 @@ import html
 import json
 import re
 from dataclasses import dataclass, replace
+from itertools import islice
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..runtime import events as ev
@@ -117,7 +118,43 @@ def estimate_text(text: str) -> int:
 
 
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
-    return sum(estimate_text(json.dumps(m, ensure_ascii=False)) + 4 for m in messages)
+    return sum(_estimate_message(m) for m in messages)
+
+
+def _estimate_message(message: dict[str, Any]) -> int:
+    return estimate_text(json.dumps(message, ensure_ascii=False)) + 4
+
+
+def _without_private_keys(message: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in message.items() if not k.startswith("_")}
+
+
+class MessageTokenMemo:
+    def __init__(self, *, model_view: bool = False) -> None:
+        self._model_view = model_view
+        self._entries: dict[int, tuple[dict[str, Any], int, Any, int]] = {}
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def total(self, messages: list[dict[str, Any]], start: int = 0) -> int:
+        entries = self._entries
+        total = 0
+        for m in islice(messages, start, None):
+            entry = entries.get(id(m))
+            if entry is None or entry[0] is not m or entry[1] != len(m) or entry[2] is not m.get("content"):
+                entry = entries[id(m)] = (m, len(m), m.get("content"), self._estimate(m))
+            total += entry[3]
+        if len(entries) > 2 * len(messages) + 64:
+            self._forget_all_but(messages)
+        return total
+
+    def _estimate(self, message: dict[str, Any]) -> int:
+        return _estimate_message(_without_private_keys(message) if self._model_view else message)
+
+    def _forget_all_but(self, messages: list[dict[str, Any]]) -> None:
+        live = {id(m) for m in messages}
+        self._entries = {key: entry for key, entry in self._entries.items() if key in live}
 
 
 # 清除舊工具輸出時不動、摘要時原文帶進標頭的工具：Skill 載入的指示全文（模型照著做，清了就不知道規則）、

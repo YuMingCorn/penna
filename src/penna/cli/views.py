@@ -11,13 +11,14 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
 from rich.console import Console, Group, RenderableType
 from rich.text import Text
 
-from ..context.compact import estimate_text, estimate_tokens
+from ..context.compact import MessageTokenMemo, estimate_text, estimate_tokens
 from ..context.config import mask_url_password
-from ..context.session import sessions_dir
+from ..context.session import Session, sessions_dir
 from ..model.dialect import WindowFact
 from ..runtime.agent import Agent
 from .render import can_print, context_level, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section, usage_bar
@@ -26,10 +27,21 @@ if TYPE_CHECKING:
     from .commands import App
 
 
+_MESSAGE_ESTIMATES: WeakKeyDictionary[Session, MessageTokenMemo] = WeakKeyDictionary()
+
+
+def _message_estimates(session: Session) -> MessageTokenMemo:
+    memo = _MESSAGE_ESTIMATES.get(session)
+    if memo is None:
+        memo = _MESSAGE_ESTIMATES[session] = MessageTokenMemo(model_view=True)
+    return memo
+
+
 def context_estimate(agent: Agent) -> int:
     """目前上下文大小：純估計，與「上次伺服器回報 + 之後新增」取大（同 loop._Tokens 的算法）。"""
-    msgs = agent.scope.session.model_messages()
-    est = estimate_tokens([{"role": "system", "content": agent.system_prompt()}] + msgs)
+    session = agent.scope.session
+    est = (estimate_tokens([{"role": "system", "content": agent.system_prompt()}])
+           + _message_estimates(session).total(session.messages))
     reported = agent.scope.usage.last_prompt_tokens
     if reported:
         est = max(est, reported)

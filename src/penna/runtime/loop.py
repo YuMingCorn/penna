@@ -31,9 +31,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, TypeVar, assert_never
 
-from ..context.compact import (clear_old_tool_outputs, collect_kept, estimate_text, estimate_tokens,
-                               is_context_overflow, kept_context, merge_kept, parse_kept, select_recent_tail,
-                               shorten_message, shrink_for_summary, summarize, summary_message)
+from ..context.compact import (MessageTokenMemo, clear_old_tool_outputs, collect_kept, estimate_text,
+                               estimate_tokens, is_context_overflow, kept_context, merge_kept, parse_kept,
+                               select_recent_tail, shorten_message, shrink_for_summary, summarize, summary_message)
 from ..context.session import Session
 from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error
 from ..model.dialect import WindowFact
@@ -166,18 +166,28 @@ class _Tokens:
     def __init__(self) -> None:
         self.reported = 0
         self.count_at_report = 0
+        self._messages = MessageTokenMemo()
+        self._system_text = ""
+        self._system_estimate = 0
 
     def report(self, prompt_tokens: int, message_count: int) -> None:
         self.reported, self.count_at_report = prompt_tokens, message_count
 
     def reset(self) -> None:
         self.reported = self.count_at_report = 0
+        self._messages.clear()
 
     def current(self, system: str, messages: list[dict[str, Any]]) -> int:
-        est = estimate_tokens([{"role": "system", "content": system}, *messages])
+        est = self._estimate_system(system) + self._messages.total(messages)
         if self.reported:
-            est = max(est, self.reported + estimate_tokens(messages[self.count_at_report:]))
+            est = max(est, self.reported + self._messages.total(messages, self.count_at_report))
         return est
+
+    def _estimate_system(self, system: str) -> int:
+        if not self._system_estimate or system != self._system_text:
+            self._system_text = system
+            self._system_estimate = estimate_tokens([{"role": "system", "content": system}])
+        return self._system_estimate
 
 
 def _output_path_for(agent: Agent) -> Callable[[str], str] | None:
