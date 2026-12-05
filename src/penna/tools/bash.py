@@ -163,7 +163,7 @@ async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
     command = args["command"]
     if args.get("run_in_background"):
         try:
-            job = await ctx.jobs.start(command, ctx.workdir, ctx.agent_name, ctx.child_env.build(),
+            job = await ctx.jobs.start(command, ctx.workdir, ctx.agent_name, ctx.child_env.environ_without_secrets(),
                                        limit=ctx.max_background_jobs,
                                        wal=ctx.session.log if ctx.session is not None else None)
         except JobLimitError as e:
@@ -171,7 +171,7 @@ async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
         return ToolOutput(f"Started background job {job.id}. You will be notified when it finishes; "
                           f"use BashOutput(job_id=\"{job.id}\") to check output earlier.")
     timeout = max(1, min(int(args.get("timeout") or 120), BASH_MAX_TIMEOUT))
-    proc, tree = await spawn(command, ctx.workdir, env=ctx.child_env.build())
+    proc, tree = await spawn(command, ctx.workdir, env=ctx.child_env.environ_without_secrets())
     res = await collect(proc, tree, timeout)
     text = decode(res.stdout).strip() or "(no output)"
     if res.timed_out:

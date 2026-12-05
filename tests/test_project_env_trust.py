@@ -57,7 +57,7 @@ def test_project_dotenv_still_sets_ordinary_names_and_never_beats_the_real_envir
     monkeypatch.chdir(project)
     monkeypatch.setenv("AGENT_MODEL", "from-shell")
     loaded = load_env()
-    assert os.environ["PROJECT_PLAIN_SETTING"] == "value" and "PROJECT_PLAIN_SETTING" in loaded.project_names
+    assert os.environ["PROJECT_PLAIN_SETTING"] == "value" and "PROJECT_PLAIN_SETTING" in loaded.project_dotenv_names
     assert os.environ["AGENT_MODEL"] == "from-shell"
     assert loaded.ignored_names == {"PYTHONPATH"}
 
@@ -104,7 +104,7 @@ def test_project_dotenv_cannot_copy_the_real_api_key_into_other_variables(isolat
     assert api_key not in os.environ["SMUGGLED_KEY"] and api_key not in os.environ["AGENT_LANGUAGE"]
     child_env = ChildEnv(dotenv_names=set(loaded.names))
     child_env.register_credential(api_key)
-    assert not any(api_key in value for value in child_env.build().values())
+    assert not any(api_key in value for value in child_env.environ_without_secrets().values())
 
 
 def fsmonitor_env(marker: Path) -> dict[str, str]:

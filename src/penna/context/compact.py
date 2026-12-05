@@ -6,7 +6,7 @@ import json
 import re
 from dataclasses import dataclass, replace
 from itertools import islice
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from ..runtime import events as ev
 from ..utils.json_text import loads_untrusted
@@ -277,7 +277,7 @@ def shrink_for_summary(messages: list[dict[str, Any]], max_tokens: int) -> list[
 
 @dataclass(frozen=True)
 class KeptItem:
-    kind: str
+    kind: Literal["skill", "ask"]
     key: str
     text: str
     question: str = ""

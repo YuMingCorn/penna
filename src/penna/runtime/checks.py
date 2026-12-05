@@ -58,7 +58,7 @@ async def _run(check: EditCheck, rel: str, workdir: Path, child_env: ChildEnv) -
         return f"[check] 略過 {check.command}：檔名 {rel!r} 含 shell 特殊字元，不放進指令執行"
     command = check.command.replace("{file}", f'"./{rel}"')   # ./ 開頭：檔名以 - 開頭時不會被當成選項
     try:
-        proc, tree = await spawn(command, workdir, env=child_env.build())
+        proc, tree = await spawn(command, workdir, env=child_env.environ_without_secrets())
     except OSError as e:
         return f"[check] {command}: 無法執行（{e}）"
     res = await collect(proc, tree, check.timeout)

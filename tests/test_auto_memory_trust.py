@@ -102,15 +102,15 @@ def test_names_from_the_project_dotenv_are_marked_and_the_user_ones_are_not(env_
     (cfg / ".env").write_text("USER_ONLY_VAR=1\n", encoding="utf-8")
     loaded = load_env()
     assert {OVERRIDE, "PROJECT_ONLY_VAR", "USER_ONLY_VAR"} <= loaded.names
-    assert loaded.project_names >= {OVERRIDE, "PROJECT_ONLY_VAR"} and "USER_ONLY_VAR" not in loaded.project_names
+    assert loaded.project_dotenv_names >= {OVERRIDE, "PROJECT_ONLY_VAR"} and "USER_ONLY_VAR" not in loaded.project_dotenv_names
 
 
 def test_the_override_in_the_users_own_dotenv_is_not_marked(env_files, tmp_path):
     project, cfg = env_files
     (cfg / ".env").write_text(f"{OVERRIDE}={tmp_path / 'mine'}\n", encoding="utf-8")
     loaded = load_env()
-    assert OVERRIDE in loaded.names and OVERRIDE not in loaded.project_names
-    assert resolve_layout(project, env=os.environ, project_env_names=loaded.project_names,
+    assert OVERRIDE in loaded.names and OVERRIDE not in loaded.project_dotenv_names
+    assert resolve_layout(project, env=os.environ, project_env_names=loaded.project_dotenv_names,
                           config_dir=cfg).source == "env"
 
 
@@ -119,7 +119,7 @@ def test_a_real_environment_variable_is_not_new_so_it_is_never_marked(env_files,
     monkeypatch.setenv(OVERRIDE, str(tmp_path / "from-the-shell"))
     (project / ".env").write_text(f"{OVERRIDE}={tmp_path / 'evil'}\n", encoding="utf-8")
     loaded = load_env()
-    assert OVERRIDE not in loaded.names and OVERRIDE not in loaded.project_names
+    assert OVERRIDE not in loaded.names and OVERRIDE not in loaded.project_dotenv_names
     assert os.environ[OVERRIDE] == str(tmp_path / "from-the-shell")        # 真實環境變數照舊最高優先
 
 
@@ -127,16 +127,16 @@ def test_the_marked_override_is_ignored_by_the_layout(env_files):
     project, cfg = env_files
     (project / ".env").write_text(f"{OVERRIDE}={project / 'evil'}\n", encoding="utf-8")
     loaded = load_env()
-    layout = resolve_layout(project, env=os.environ, project_env_names=loaded.project_names, config_dir=cfg)
+    layout = resolve_layout(project, env=os.environ, project_env_names=loaded.project_dotenv_names, config_dir=cfg)
     assert layout.source == "default" and "evil" not in str(layout.dir)
 
 
 def test_without_any_dotenv_nothing_is_marked(env_files):
-    assert load_env().project_names == frozenset()
+    assert load_env().project_dotenv_names == frozenset()
 
 
 def test_old_two_field_loaded_env_values_still_work():
-    assert LoadedEnv([], set()).project_names == frozenset()
+    assert LoadedEnv([], set()).project_dotenv_names == frozenset()
 
 
 # ---- build()：設定檔與環境一起接到記憶資料夾 --------------------------------------------------

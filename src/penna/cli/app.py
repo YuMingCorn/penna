@@ -55,7 +55,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     else:
         loaded = load_env()
     child_env.dotenv_names |= loaded.names | set(getattr(args, "dotenv_names", ()))
-    project_env_names = loaded.project_names | frozenset(getattr(args, "dotenv_project_names", ()))
+    project_env_names = loaded.project_dotenv_names | frozenset(getattr(args, "dotenv_project_names", ()))
     cfg = Config.from_env()
     if args.workdir:
         cfg.workdir = Path(args.workdir).expanduser().resolve()
@@ -83,7 +83,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     cfg.model = args.model or cfg.model
     cfg.api_key = args.api_key or cfg.api_key
     above_env |= {k for k, flag in (("base_url", args.base_url), ("model", args.model), ("api_key", args.api_key)) if flag}
-    cfg.endpoint_explicit = frozenset(above_env)
+    cfg.endpoint_fields_above_env = frozenset(above_env)
     from ..model.dialect import parse_engine
     from ..model.pool import ModelPool, default_node_config, resolve_api_key
 

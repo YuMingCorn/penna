@@ -486,7 +486,7 @@ class HookDispatcher:
         return HookRun(spec, outcome, code, int((time.monotonic() - t0) * 1000))
 
     async def _run_command(self, spec: HookSpec, payload: dict[str, Any]) -> tuple[HookOutcome, int | None]:
-        env = {**self.child_env.build(), "PENNA_PROJECT_DIR": str(self.workdir)}
+        env = {**self.child_env.environ_without_secrets(), "PENNA_PROJECT_DIR": str(self.workdir)}
         try:
             proc, tree = await spawn(spec.command or "", self.workdir, env=env, stdin_pipe=True, separate_stderr=True)
         except OSError as e:

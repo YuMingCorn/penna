@@ -123,7 +123,7 @@ class MCPClient(_MCPBaseClient):
             return
         # 必須沿用目前環境：Windows 上缺 SYSTEMROOT 等變數時子行程（例如 Python）無法啟動；
         # 但 .env 帶進來的金鑰不傳給伺服器（伺服器設定檔裡宣告的 env 照常疊上去）
-        env = {**self.child_env.build(), **(self.env or {})}
+        env = {**self.child_env.environ_without_secrets(), **(self.env or {})}
         self._proc, self._tree = await spawn_tree(
             self.command, *self.args,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,

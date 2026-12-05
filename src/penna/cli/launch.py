@@ -85,7 +85,7 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
             args.restricted = decision.restricted
             boot.mark("trust_checked")
             loaded = load_startup_env(args.restricted)
-            args.dotenv_names, args.dotenv_project_names = loaded.names, loaded.project_names
+            args.dotenv_names, args.dotenv_project_names = loaded.names, loaded.project_dotenv_names
             boot.mark("env_loaded")
             if wants_fullscreen(args):
                 workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()

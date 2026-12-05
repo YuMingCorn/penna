@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from penna.runtime import events as ev
-from penna.context.project import (ProjectContext, expand_imports, instruction_paths, parse_frontmatter,
+from penna.context.project import (ProjectContext, expand_imports, instruction_paths, parse_simple_frontmatter,
                                    render_instructions, InstructionFile)
 from penna.runtime.loop import query
 from penna.context.session import Session
@@ -68,9 +68,9 @@ def test_instruction_budget_drops_lowest_priority_first(tmp_path):
 
 
 def test_frontmatter_parsing():
-    meta = parse_frontmatter("---\nname: deploy\ndescription: >\n  部署到 staging\n  再到 prod\n---\nbody")
+    meta = parse_simple_frontmatter("---\nname: deploy\ndescription: >\n  部署到 staging\n  再到 prod\n---\nbody")
     assert meta == {"name": "deploy", "description": "部署到 staging 再到 prod"}
-    assert parse_frontmatter("no frontmatter") == {}
+    assert parse_simple_frontmatter("no frontmatter") == {}
 
 
 def _skill(d: Path, name: str, desc: str, body: str):

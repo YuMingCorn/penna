@@ -54,7 +54,7 @@ def dotenv_loaded(tmp_path, monkeypatch) -> SimpleNamespace:
 
 
 def test_child_env_drops_only_secrets_that_dotenv_added(dotenv_loaded):
-    env = dotenv_loaded.env.build()
+    env = dotenv_loaded.env.environ_without_secrets()
     assert SECRET not in env and FAKE_KEY not in env.values()
     assert env[PLAIN] == "visible-value"       # 非金鑰的 .env 變數保留
     assert env[PRESET] == "real-env-value"     # 載入前就存在的變數保留，即使名稱像金鑰且 .env 裡也有
@@ -75,17 +75,17 @@ def test_child_env_drops_the_key_the_harness_uses_even_from_the_real_environment
     child_env = ChildEnv()
     monkeypatch.setenv("PENNA_TEST_EXPORTED", "sk-exported-abcdef")
     monkeypatch.setenv("PENNA_TEST_SHORT", "local")
-    assert child_env.build()["PENNA_TEST_EXPORTED"] == "sk-exported-abcdef"   # 還沒有模型用它之前不動
+    assert child_env.environ_without_secrets()["PENNA_TEST_EXPORTED"] == "sk-exported-abcdef"   # 還沒有模型用它之前不動
     model = OpenAIModel(base_url="http://127.0.0.1:1/v1", api_key="sk-exported-abcdef", model="m")
     pool = ModelPool.single(model, child_env=child_env)                      # 模型池登記每個節點用的金鑰
-    env = child_env.build()
+    env = child_env.environ_without_secrets()
     assert "PENNA_TEST_EXPORTED" not in env and "PATH" in env
     ModelPool.single(OpenAIModel(base_url="http://127.0.0.1:1/v1", api_key="", model="m"), child_env=child_env)
-    assert child_env.build()["PENNA_TEST_SHORT"] == "local"                  # 預設 "local" 太短，不算金鑰
+    assert child_env.environ_without_secrets()["PENNA_TEST_SHORT"] == "local"                  # 預設 "local" 太短，不算金鑰
     monkeypatch.setenv("PENNA_TEST_SWITCHED", "sk-switched-abcdef")
     model.reconfigure(api_key="sk-switched-abcdef")                          # /config 熱切換的新金鑰也算
     pool.register_credentials()
-    assert "PENNA_TEST_SWITCHED" not in child_env.build()
+    assert "PENNA_TEST_SWITCHED" not in child_env.environ_without_secrets()
 
 
 def env_print_command() -> str:

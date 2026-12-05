@@ -14,7 +14,7 @@ from .config import CONFIG_SPECS, mask_url_password
 
 Scope = Literal["user", "project", "local"]
 SCOPES: tuple[str, ...] = ("user", "project", "local")
-PROJECT_SCOPES: tuple[str, ...] = ("project", "local")
+UNTRUSTED_SCOPES: tuple[str, ...] = ("project", "local")
 _MODEL_BLOCK_KEYS = {"model": ("name", "model"), "base_url": ("base_url", "baseUrl", "url", "ip", "host", "port"),
                      "api_key": ("api_key", "apiKey"), "context_tokens": ("context_tokens", "contextTokens")}
 
@@ -42,7 +42,7 @@ class ModelSettings:
 
 @dataclass(frozen=True)
 class RiskItem:
-    kind: str
+    kind: Literal["mcp", "hook", "endpoint", "permission"]
     detail: str
     source: str
 
@@ -118,7 +118,7 @@ def _merge_mcp_servers(s: Settings, raw: Any) -> None:
 
 
 def _read_memory_directory(s: Settings, raw: Any, path: Path, scope: str) -> None:
-    if scope in PROJECT_SCOPES:
+    if scope in UNTRUSTED_SCOPES:
         s.errors.append(f"{path}: autoMemoryDirectory 只在使用者的設定檔有效，專案設定檔裡的這一項已忽略")
     elif isinstance(raw, str) and raw.strip():
         s.auto_memory_directory = raw.strip()
@@ -243,7 +243,7 @@ def _mcp_items(servers: Any, source: str) -> list[RiskItem]:
             if isinstance(cfg, dict) and (start := _mcp_start(cfg))]
 
 
-def _strip_hooks(hooks: Any, source: str, items: list[RiskItem]) -> Any:
+def _keep_prompt_hooks_record_risky(hooks: Any, source: str, items: list[RiskItem]) -> Any:
     if not isinstance(hooks, dict):
         return hooks
     kept: dict[str, Any] = {}
@@ -315,7 +315,7 @@ def _strip_project_risks(data: dict[str, Any], path: Path) -> tuple[dict[str, An
     items: list[RiskItem] = []
     safe = dict(data)
     if "hooks" in safe:
-        safe["hooks"] = _strip_hooks(safe["hooks"], source, items)
+        safe["hooks"] = _keep_prompt_hooks_record_risky(safe["hooks"], source, items)
     if isinstance(checks := safe.pop("postEditChecks", None), list):
         items.extend(RiskItem("hook", clean_detail(f"編輯檔案後執行：{c['command']}"), source)
                      for c in checks if isinstance(c, dict) and str(c.get("command") or "").strip())
@@ -355,7 +355,7 @@ def load_settings(workdir: Path, home: Path | None = None, restrict_project: boo
             if not isinstance(data, dict):
                 raise SettingsFormatError("設定檔必須是 JSON 物件")
             skipped: list[RiskItem] = []
-            if restrict_project and scope in PROJECT_SCOPES:
+            if restrict_project and scope in UNTRUSTED_SCOPES:
                 data, skipped = _strip_project_risks(data, path)
             _read_layer(s, data, path, scope, Path(workdir))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, SettingsFormatError, RecursionError) as e:

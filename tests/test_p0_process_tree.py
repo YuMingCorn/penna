@@ -92,7 +92,7 @@ async def test_foreground_bash_timeout_kills_grandchild(tmp_path):
 async def test_job_manager_shutdown_returns_within_one_second(tmp_path):
     cmd, pid_file = _command(tmp_path)
     jobs = JobManager()
-    await jobs.start(cmd, tmp_path, "lead", ChildEnv().build())
+    await jobs.start(cmd, tmp_path, "lead", ChildEnv().environ_without_secrets())
     pid = await _pid(pid_file)
     try:
         t0 = time.monotonic()
@@ -107,7 +107,7 @@ async def test_job_manager_shutdown_returns_within_one_second(tmp_path):
 async def test_kill_shell_kills_grandchild_after_shell_exited(tmp_path):
     cmd, pid_file = _command(tmp_path)
     jobs = JobManager()
-    job = await jobs.start(cmd, tmp_path, "lead", ChildEnv().build())
+    job = await jobs.start(cmd, tmp_path, "lead", ChildEnv().environ_without_secrets())
     pid = await _pid(pid_file)
     try:
         # shell 已結束，孫行程仍握著管線。不能等 proc.wait()：Python 3.12 起它要等管線關閉

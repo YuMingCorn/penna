@@ -21,7 +21,7 @@ def _python_command(tmp_path: Path, source: str, name: str = "job") -> str:
 
 
 async def _start(jobs: JobManager, tmp_path: Path, command: str, agent: str = "lead", **kwargs):
-    return await jobs.start(command, tmp_path, agent, ChildEnv().build(), **kwargs)
+    return await jobs.start(command, tmp_path, agent, ChildEnv().environ_without_secrets(), **kwargs)
 
 
 async def _finished(job, timeout: float = 20) -> None:

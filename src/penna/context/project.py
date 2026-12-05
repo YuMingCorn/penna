@@ -5,7 +5,7 @@ import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from .memory import MemoryHeader, MemoryLayout
@@ -128,12 +128,15 @@ def render_instructions(files: list[InstructionFile], max_chars: int) -> str:
     return "\n".join(parts)
 
 
+SkillSource = Literal["personal", "project", "extra"]
+
+
 @dataclass
 class Skill:
     name: str
     description: str
     path: Path
-    source: str = "project"
+    source: SkillSource = "project"
     shadows: "Skill | None" = None
     platforms: tuple[str, ...] = ()
     requires_tools: tuple[str, ...] = ()
@@ -142,7 +145,7 @@ class Skill:
         return strip_frontmatter(self.path.read_text(encoding="utf-8-sig", errors="replace"))
 
 
-def parse_frontmatter(text: str) -> dict[str, str]:
+def parse_simple_frontmatter(text: str) -> dict[str, str]:
     if not text.startswith("---"):
         return {}
     end = text.find("\n---", 3)
@@ -205,15 +208,15 @@ def skill_unmet(skill: Skill, platform: str | None = None, tool_names: Iterable[
     return unmet
 
 
-SKILL_SOURCES = ("personal", "project")
-EXTRA_SKILL_SOURCE = "extra"
+SKILL_SOURCES: tuple[SkillSource, ...] = ("personal", "project")
+EXTRA_SKILL_SOURCE: SkillSource = "extra"
 
 
 def skill_dirs(workdir: Path, home: Path) -> list[Path]:
     return [home / ".agent" / "skills", workdir / ".agent" / "skills"]
 
 
-def skill_roots(workdir: Path, home: Path, extra: Iterable[Path] = ()) -> list[tuple[Path, str]]:
+def skill_roots(workdir: Path, home: Path, extra: Iterable[Path] = ()) -> list[tuple[Path, SkillSource]]:
     return [*((Path(d), EXTRA_SKILL_SOURCE) for d in extra), *zip(skill_dirs(workdir, home), SKILL_SOURCES)]
 
 
@@ -229,7 +232,7 @@ def discover_skills(workdir: Path, home: Path, extra: Iterable[Path] = ()) -> tu
     for d, source in skill_roots(workdir, home, extra):
         for md in skill_files(d):
             try:
-                meta = parse_frontmatter(md.read_text(encoding="utf-8-sig", errors="replace"))
+                meta = parse_simple_frontmatter(md.read_text(encoding="utf-8-sig", errors="replace"))
             except OSError as e:
                 errors.append(f"{md}: {e}")
                 continue

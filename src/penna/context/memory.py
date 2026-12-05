@@ -12,7 +12,7 @@ from typing import Any, Literal, cast, get_args
 
 from ..utils.json_text import loads_untrusted
 from .config import user_config_dir
-from .project import git_repo_root, parse_frontmatter, strip_frontmatter
+from .project import git_repo_root, parse_simple_frontmatter, strip_frontmatter
 
 MemoryType = Literal["user", "feedback", "project", "reference"]
 Ownership = Literal["private", "team"]
@@ -112,7 +112,7 @@ _DEVICE_NAMES = frozenset({"con", "prn", "aux", "nul", *(f"com{i}" for i in rang
                            *(f"lpt{i}" for i in range(1, 10))})
 
 
-def _clean_input(raw: str) -> None:
+def _reject_unsafe_path_syntax(raw: str) -> None:
     if not raw.strip():
         raise PathTraversalError("empty path")
     if _CONTROL.search(raw):
@@ -136,7 +136,7 @@ def _within(child: str, root: str) -> bool:
     return child == root or child.startswith(root.rstrip(os.sep) + os.sep)
 
 
-def _real_effective(path: str) -> str:
+def _realpath_with_missing_tail(path: str) -> str:
     cur, tail = path, []
     while not os.path.lexists(cur):
         parent, name = os.path.split(cur)
@@ -153,13 +153,13 @@ def _real_effective(path: str) -> str:
 
 def validate_memory_path(candidate: str | Path, layout: MemoryLayout) -> Path:
     raw = os.fspath(candidate)
-    _clean_input(raw)
+    _reject_unsafe_path_syntax(raw)
     target = raw if os.path.isabs(raw) else os.path.join(layout.dir, raw)
     absolute = os.path.abspath(target)
     root = os.path.abspath(layout.dir)
     if not _within(os.path.normcase(absolute), os.path.normcase(root)):
         raise PathTraversalError(f"{raw!r} is outside the memory directory")
-    if not _within(os.path.normcase(_real_effective(absolute)), os.path.normcase(_real_effective(root))):
+    if not _within(os.path.normcase(_realpath_with_missing_tail(absolute)), os.path.normcase(_realpath_with_missing_tail(root))):
         raise PathTraversalError(f"{raw!r} resolves outside the memory directory (symlink or junction)")
     return Path(absolute)
 
@@ -177,7 +177,7 @@ def memory_target(raw: str, base: Path | str, layout: MemoryLayout) -> Path | No
         return None
     if not _within(os.path.normcase(absolute), os.path.normcase(root)):
         return None
-    _clean_input(raw)
+    _reject_unsafe_path_syntax(raw)
     return validate_memory_path(absolute, layout)
 
 
@@ -202,7 +202,7 @@ def scan_headers(layout: MemoryLayout) -> list[MemoryHeader]:
             try:
                 path = validate_memory_path(here / fn, layout)
                 mtime = path.stat().st_mtime
-                meta = parse_frontmatter(_read_head(path))
+                meta = parse_simple_frontmatter(_read_head(path))
             except (PathTraversalError, OSError):
                 continue
             rel = path.relative_to(os.path.abspath(layout.dir)).as_posix()

@@ -292,8 +292,8 @@ def test_a_secret_from_the_user_env_loaded_before_build_still_lands_in_dotenv_na
     assert seen["token_at_open"] == "abcdefgh12345678"      # 畫面開的那一刻（第一幀之前）.env 已經生效
     child_env = seen["agent"].services.child_env
     assert {"MYSERVICE_API_TOKEN", "PLAIN_SETTING"} <= child_env.dotenv_names
-    assert "MYSERVICE_API_TOKEN" not in child_env.build()      # 金鑰不交給子程序
-    assert child_env.build().get("PLAIN_SETTING") == "1"
+    assert "MYSERVICE_API_TOKEN" not in child_env.environ_without_secrets()      # 金鑰不交給子程序
+    assert child_env.environ_without_secrets().get("PLAIN_SETTING") == "1"
 
 
 def test_restricted_mode_does_not_load_the_project_env_before_the_screen_opens(work, tmp_path, monkeypatch):

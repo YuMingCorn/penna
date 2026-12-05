@@ -34,7 +34,7 @@ async def test_background_jobs_are_stopped_even_when_the_browser_fails_to_close(
     services = RuntimeServices.for_workdir(tmp_path, FakeModel())
     services.browser = BrowserSession(backend=FailingBrowser())
     command, pid_file = grandchild_command(tmp_path, stay=True)
-    await services.jobs.start(command, tmp_path, "lead", ChildEnv().build())
+    await services.jobs.start(command, tmp_path, "lead", ChildEnv().environ_without_secrets())
     pid = await wait_for_pid(pid_file)
     try:
         with pytest.raises(RuntimeError, match="browser crashed"):
@@ -50,7 +50,7 @@ async def test_background_jobs_are_stopped_when_closing_is_cancelled(tmp_path):
     browser = HangingBrowser()
     services.browser = BrowserSession(backend=browser)
     command, pid_file = grandchild_command(tmp_path, stay=True)
-    await services.jobs.start(command, tmp_path, "lead", ChildEnv().build())
+    await services.jobs.start(command, tmp_path, "lead", ChildEnv().environ_without_secrets())
     pid = await wait_for_pid(pid_file)
     closing = asyncio.create_task(services.aclose())
     try:

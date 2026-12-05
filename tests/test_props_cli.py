@@ -494,7 +494,7 @@ def test_ctrl_c_at_any_stage_before_the_screen_opens_exits_with_130(stage):
         "ensure_workspace_trust": mock.patch.object(
             launch, "ensure_workspace_trust", lambda *a, **k: SimpleNamespace(restricted=False)),
         "load_startup_env": mock.patch.object(
-            launch, "load_startup_env", lambda restricted: SimpleNamespace(names=[], project_names=set())),
+            launch, "load_startup_env", lambda restricted: SimpleNamespace(names=[], project_dotenv_names=set())),
     }
     patches[stage] = (mock.patch("penna.cli.parse_args", interrupted) if stage == "parse_args"
                       else mock.patch.object(launch, stage, interrupted))

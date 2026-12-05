@@ -12,14 +12,14 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Callable, Iterable
 
-from .project import parse_frontmatter
+from .project import parse_simple_frontmatter
 
 _NAME_RX = re.compile(r"[\w][\w.-]*")
 _GITHUB_SHORTHAND_RX = re.compile(r"[\w.-]+/[\w.-]+")
 _IGNORED_NAMES = shutil.ignore_patterns(".git", "__pycache__")
 
 
-def _ignored(directory: str, names: list[str]) -> set[str]:
+def _skip_vcs_cache_and_symlinks(directory: str, names: list[str]) -> set[str]:
     return set(_IGNORED_NAMES(directory, names)) | {n for n in names if Path(directory, n).is_symlink()}
 
 
@@ -109,7 +109,7 @@ def _replace_tree(src: Path, target: Path) -> None:
     staging = target.with_name(f".{target.name}.installing")
     retired = target.with_name(f".{target.name}.old")
     _remove(staging)
-    shutil.copytree(src, staging, ignore=_ignored)
+    shutil.copytree(src, staging, ignore=_skip_vcs_cache_and_symlinks)
     if target.exists() or _is_link(target):
         _remove(retired)
         target.rename(retired)
@@ -128,7 +128,7 @@ def _install_from(root: Path, dest: Path, only: set[str], force: bool) -> Instal
     if not candidates:
         raise SkillInstallError(f"{root} 裡沒有任何 SKILL.md")
     for d in candidates:
-        meta = parse_frontmatter((d / "SKILL.md").read_text(encoding="utf-8-sig", errors="replace"))
+        meta = parse_simple_frontmatter((d / "SKILL.md").read_text(encoding="utf-8-sig", errors="replace"))
         name = (meta.get("name") or d.name).strip()
         if only and name not in only and d.name not in only:
             continue

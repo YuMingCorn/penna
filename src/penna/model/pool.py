@@ -187,7 +187,7 @@ def _node_from_entry(nname: str, entry: dict[str, Any], cfg: "Config", errors: l
 def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] | None = None) -> ModelNodeConfig:
     errors = errors if errors is not None else []
     entry = dict((getattr(settings, "nodes", None) or {}).get("default") or {})
-    above_env: frozenset[str] = getattr(cfg, "endpoint_explicit", frozenset())
+    above_env: frozenset[str] = getattr(cfg, "endpoint_fields_above_env", frozenset())
 
     def pick(key: str, from_entry: str, from_cfg: str) -> str:
         return from_cfg if key in above_env or not from_entry else from_entry

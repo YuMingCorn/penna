@@ -5,7 +5,7 @@ import os
 import re
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, NamedTuple
+from typing import TYPE_CHECKING, Any, Iterable, Literal, NamedTuple
 
 from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
 from ..utils.redact import redact_secrets
@@ -32,7 +32,7 @@ DEFAULT_CONTEXT_TOKENS = 256_000
 FALLBACK_MODEL = "qwen3.8-flash-next"
 DEFAULT_LANGUAGE = "繁體中文"
 PROFILE_NAMES = ("coding", "office")
-_LOCAL_KEYS = {"", "local", "none", "empty", "sk-no-key-required"}
+_PLACEHOLDER_API_KEYS = {"", "local", "none", "empty", "sk-no-key-required"}
 
 
 _FRONTIER_MODEL = re.compile(r"^(?!gpt-oss)(gpt-|chatgpt|o\d+(-|$)|claude|gemini|grok)", re.IGNORECASE)
@@ -42,7 +42,7 @@ def resolve_model_profile(requested: str, base_url: str, api_key: str, model: st
     req = (requested or "").strip().lower()
     if req in ("local", "frontier"):
         return req
-    if (api_key or "").strip().lower() in _LOCAL_KEYS:
+    if (api_key or "").strip().lower() in _PLACEHOLDER_API_KEYS:
         return "local"
     if not _FRONTIER_MODEL.match((model or "").strip().rsplit("/", 1)[-1]):
         return "local"
@@ -123,7 +123,7 @@ def is_project_env_denied(name: str) -> bool:
 class LoadedEnv(NamedTuple):
     files: list[str]
     names: set[str]
-    project_names: frozenset[str] = frozenset()
+    project_dotenv_names: frozenset[str] = frozenset()
     ignored_names: frozenset[str] = frozenset()
 
 
@@ -178,7 +178,7 @@ class ChildEnv:
         if len(value) >= _MIN_CREDENTIAL_CHARS:
             self.credentials.add(value)
 
-    def build(self) -> dict[str, str]:
+    def environ_without_secrets(self) -> dict[str, str]:
         return {k: v for k, v in os.environ.items()
                 if not (k in self.dotenv_names and _SECRET_NAME.search(k)) and v.strip() not in self.credentials}
 
@@ -207,6 +207,12 @@ def env_bool(name: str, default: bool) -> bool:
     if not raw:
         return default
     return raw in ("1", "true", "yes", "on")
+
+
+def _language_from_env() -> str:
+    if "AGENT_LANGUAGE" in os.environ:
+        return os.environ["AGENT_LANGUAGE"].strip()
+    return DEFAULT_LANGUAGE
 
 
 _ENV_NAMES = {
@@ -273,7 +279,7 @@ class Config:
     extra_body: dict[str, Any] | None = None
     engine: str = "auto"
     context_explicit: bool = False
-    endpoint_explicit: frozenset[str] = frozenset()
+    endpoint_fields_above_env: frozenset[str] = frozenset()
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -290,8 +296,7 @@ class Config:
             max_turns=env_int("AGENT_MAX_TURNS", 100),
             max_concurrent_model_calls=env_int("AGENT_MAX_CONCURRENT_MODEL_CALLS", 0) or None,
             auto_memory=not env_bool("PENNA_DISABLE_AUTO_MEMORY", False),
-            language=(os.environ.get("AGENT_LANGUAGE", DEFAULT_LANGUAGE).strip()
-                      if "AGENT_LANGUAGE" in os.environ else DEFAULT_LANGUAGE),
+            language=_language_from_env(),
             profile=env_str("AGENT_PROFILE", "coding").lower() if env_str("AGENT_PROFILE").lower() in PROFILE_NAMES
             else "coding",
         )
@@ -360,10 +365,13 @@ _TRUE = ("1", "true", "yes", "on", "y", "開")
 _FALSE = ("0", "false", "no", "off", "n", "關")
 
 
+ConfigSpecKind = Literal["str", "int", "float", "bool", "json"]
+
+
 @dataclass(frozen=True)
 class ConfigSpec:
     key: str
-    kind: str
+    kind: ConfigSpecKind
     description: str
     choices: tuple[str, ...] = ()
     min_value: float | None = None
@@ -435,7 +443,7 @@ class ConfigSpec:
         return str(value)
 
 
-def _spec(key: str, kind: str, description: str, **kw: Any) -> tuple[str, ConfigSpec]:
+def _spec(key: str, kind: ConfigSpecKind, description: str, **kw: Any) -> tuple[str, ConfigSpec]:
     return key, ConfigSpec(key, kind, description, **kw)
 
 

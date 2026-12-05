@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 
 from ..runtime.events import Event
 from ..runtime.trace import Trace
@@ -23,7 +23,16 @@ CUT_OFF_NOTE = ("The previous request did not finish: the process crashed or was
 DURABLE_KINDS = frozenset({"compact", "checkpoint", "turn_cancelled", "bg_task_started", "subagent_started"})
 LIFECYCLE_KINDS = frozenset({"bg_task_started", "bg_task_finished", "subagent_started", "subagent_finished"})
 PROCESS_ID = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
-TASK_KIND_LABEL = {"subagent": "background subagent", "bash": "background Bash job"}
+OrphanKind = Literal["background subagent", "background Bash job", "background task", "subagent"]
+TASK_KIND_LABEL: dict[str, OrphanKind] = {"subagent": "background subagent", "bash": "background Bash job"}
+
+
+def is_subagent_session(path: Path) -> bool:
+    return "." in path.stem
+
+
+def _subagent_may_write(rec: dict[str, Any]) -> bool:
+    return rec.get("mode") != "plan"
 
 
 def sessions_dir(workdir: Path) -> Path:
@@ -40,7 +49,7 @@ class UnfinishedTool:
 
 @dataclass(frozen=True)
 class Orphan:
-    kind: str
+    kind: OrphanKind
     id: str
     name: str
     file: Path
@@ -148,7 +157,7 @@ class Session:
         self._cancelled: set[str] = set()
         self._checkpoints: list[dict[str, Any]] = []
         self._live: dict[tuple[str, str], Orphan] = {}
-        self._open = False
+        self._request_unfinished = False
         self._unreported: list[Orphan] = []
 
     @classmethod
@@ -178,7 +187,7 @@ class Session:
         warnings: list[str] = []
         s = cls._replay(path, warnings)
         unfinished = s.repair()
-        cut_off = s._open and bool(s.messages)
+        cut_off = s._request_unfinished and bool(s.messages)
         if cut_off:
             last = s.messages[-1]
             if last.get("role") != "assistant" or last.get("tool_calls"):
@@ -193,7 +202,7 @@ class Session:
 
     @classmethod
     def latest(cls, workdir: Path) -> "Session":
-        files = sorted((p for p in sessions_dir(workdir).glob("*.jsonl") if "." not in p.stem),
+        files = sorted((p for p in sessions_dir(workdir).glob("*.jsonl") if not is_subagent_session(p)),
                        key=lambda p: p.stat().st_mtime)
         if not files:
             raise FileNotFoundError("這個工作目錄還沒有對話存檔")
@@ -203,16 +212,16 @@ class Session:
         kind = rec.get("kind")
         if kind == "message" and isinstance(rec.get("message"), dict):
             self.messages.append(rec["message"])
-            self._open = True
+            self._request_unfinished = True
             if rec["message"].get("role") == "tool":
                 self._forget_call(str(rec["message"].get("tool_call_id")))
         elif kind == "compact":
             self.messages = list(rec.get("messages") or [])
         elif kind == "event":
             if (rec.get("event") or {}).get("type") == "done":
-                self._open = False
+                self._request_unfinished = False
         elif kind == "request_lost":
-            self._open = False
+            self._request_unfinished = False
         elif kind == "tool_started":
             self._read_only[str(rec.get("tool_call_id"))] = bool(rec.get("read_only"))
         elif kind == "turn_cancelled":
@@ -237,7 +246,7 @@ class Session:
             self._live.pop((proc, str(rec.get("task_id") or "")), None)
         elif kind == "subagent_started":
             name = str(rec.get("name") or "")
-            if rec.get("mode") != "plan" and rec.get("tool_call_id"):
+            if _subagent_may_write(rec) and rec.get("tool_call_id"):
                 self._read_only[str(rec["tool_call_id"])] = False
             if not rec.get("background"):
                 self._live[(proc, "agent:" + name)] = Orphan(
