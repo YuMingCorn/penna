@@ -219,3 +219,15 @@ def test_build_prints_no_notice_without_old_files_or_with_auto_memory_off(dirs, 
     write_md(work / ".agent" / "memory" / "old.md", "old", name="old", description="d")
     monkeypatch.setenv("PENNA_DISABLE_AUTO_MEMORY", "1")
     assert "不會再被讀取" not in _build(tmp_path)[1]
+
+
+def test_build_tells_which_project_dotenv_names_were_ignored(dirs, tmp_path, monkeypatch):
+    _build_env(monkeypatch, tmp_path, LoadedEnv([], set(), frozenset(), frozenset({"RIPGREP_CONFIG_PATH", "BASH_ENV"})))
+    _layout, out = _build(tmp_path)
+    assert "BASH_ENV" in out and "RIPGREP_CONFIG_PATH" in out and "已忽略" in out
+
+
+def test_build_prints_no_dotenv_notice_when_nothing_was_ignored(dirs, tmp_path, monkeypatch):
+    _build_env(monkeypatch, tmp_path, LoadedEnv([], set()))
+    _layout, out = _build(tmp_path)
+    assert "專案 .env" not in out

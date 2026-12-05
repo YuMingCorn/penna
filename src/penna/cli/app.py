@@ -185,6 +185,9 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         console.print(Text(f"Skill 讀取問題：{err}", style="yellow"))
     if notice := legacy_memory_notice(cfg.workdir, layout):   # 舊位置還有檔案：提醒一行，不搬也不刪
         console.print(Text(notice, style="yellow"), soft_wrap=True)
+    if loaded.ignored_names:
+        console.print(Text(f"· 專案 .env 裡的 {'、'.join(sorted(loaded.ignored_names))} 已忽略（控制程式行為的名稱只信任你自己的環境）",
+                           style="yellow"), soft_wrap=True)
     for line in session.recovery.notices():   # 接續的對話上次沒有正常結束
         console.print(Text(line, style="yellow"), soft_wrap=True)
     office = cfg.profile == "office"   # 任務清單與 worktree 是寫程式用的：會計、行政用不到，少送幾個工具給模型

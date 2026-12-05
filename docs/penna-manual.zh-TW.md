@@ -87,6 +87,11 @@ AGENT_CONTEXT_TOKENS=65536
 命令列參數 > 真實環境變數 > 從目前目錄往上找到的第一個 `.env` > `~/.penna/.env`（`PENNA_HOME` 可改目錄）> 套件目錄的 `.env` > 程式預設值。
 同一個變數只取優先順序最高的來源（python-dotenv 不覆蓋既有值）。
 
+專案資料夾裡的 `.env` 可能來自別人的 repo，所以它不能設定會改變程式怎麼執行的變數。下列名稱與前綴會被忽略，啟動時 penna 會列出被忽略的名稱；要用請放進你自己的環境變數或 `~/.penna/.env`：
+
+- 名稱：`AGENT_TRUST`、`AGENT_WORKDIR`、`AGENT_MODE`、`PENNA_HOME`、`PENNA_SHELL`、`PENNA_BROWSER_PATH`、`BASH_ENV`、`ENV`、`PROMPT_COMMAND`、`PS4`、`SHELLOPTS`、`BASHOPTS`、`ZDOTDIR`、`NODE_OPTIONS`、`NODE_PATH`、`PERL5OPT`、`PERL5LIB`、`RUBYOPT`、`RUBYLIB`、`JAVA_TOOL_OPTIONS`、`_JAVA_OPTIONS`、`JDK_JAVA_OPTIONS`、`RIPGREP_CONFIG_PATH`
+- 前綴：`GIT_`、`LD_`、`DYLD_`、`XDG_`、`PYTHON`、`NPM_CONFIG_`（不分大小寫）
+
 ### 環境變數
 
 | 變數 | 預設 | 說明 |
