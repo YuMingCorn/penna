@@ -1,7 +1,7 @@
 # 用法：python docs/penna-architecture-demo.py <空的暫存資料夾>（在 repo 根目錄執行）
 # 一次請求同時用到六個子系統：查詢迴圈、工具、任務、狀態（存檔＋trace）、記憶、鉤子。
 # 真的 query()、執行器、TaskStore、ProjectContext（記憶掃描與挑選）、HookDispatcher、Session（寫檔）；只有模型是腳本化的。
-# 家目錄與記憶資料夾都指到暫存資料夾裡，不會讀到真正的 ~/.agent 或 ~/.penna。
+# 家目錄與記憶資料夾都指到暫存資料夾裡，不會讀到真正的 ~/.agent（設定、Skill）或 ~/.penna（記憶）。
 import asyncio, json, sys
 from collections import Counter
 from pathlib import Path
@@ -35,6 +35,10 @@ class ScriptedModel:
     name = "scripted"
     def __init__(self): self.turn = 0
     async def stream(self, messages, tools):
+        if not tools:   # 挑記憶的那次呼叫（classifier 角色，不帶工具）：回答索引編號，不算一輪
+            print("  [挑記憶] 模型收到記憶目錄，回答 [0]")
+            yield ev.TextDelta(text="[0]")
+            return
         system, last = messages[0]["content"], messages[-1]
         print(f"  [模型第 {self.turn + 1} 次] 系統提示含 <memory>：{find(system, '<memory>')}，"
               f"最後一則是 {last['role']}")
@@ -76,7 +80,7 @@ def setup(work: Path, home: Path, mem: Path):
 async def main():
     root = Path(sys.argv[1]); work, home = root / "work", root / "home"
     work.mkdir(parents=True)
-    layout = resolve_layout(work, config_dir=home / ".penna")   # 0.0.73 的位置：<設定資料夾>/projects/<專案>/memory
+    layout = resolve_layout(work, config_dir=home / ".penna")   # <使用者設定資料夾>/projects/<專案>/memory
     setup(work, home, layout.dir)
     session = Session.create(work, persist=True)
     agent = make_agent(work, ScriptedModel(), tools=[read_tool(work)], mode="default", session=session,
