@@ -67,3 +67,28 @@ async def test_cancelling_twice_during_cleanup_leaves_no_coroutine_unawaited():
         del collecting
         gc.collect()
     assert not [w for w in caught if "never awaited" in str(w.message)]
+
+
+@pytest.mark.xfail(strict=True, reason="MCPClient.__aenter__ never closes the server it started when initialize fails, "
+                                       "and __aexit__ does not run; src/penna/tools/mcp.py is outside the leaks lane")
+@pytest.mark.asyncio
+async def test_mcp_client_context_manager_stops_the_server_when_initialize_fails(tmp_path: Path):
+    from penna.tools.mcp import MCPClient, MCPError
+    from tests.test_mcp_process_tree import _force_kill, _wait_gone
+
+    pid_file = tmp_path / "server.pid"
+    script = tmp_path / "silent_server.py"
+    script.write_text(textwrap.dedent(f"""
+        import os, sys, time
+        open({str(pid_file)!r}, "w").write(str(os.getpid()))
+        sys.stdin.readline()
+        time.sleep(60)
+    """), encoding="utf-8")
+    with pytest.raises(MCPError, match="timed out"):
+        async with MCPClient("silent", sys.executable, [str(script)], timeout=1.0):
+            pass
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    try:
+        assert await _wait_gone(pid, 5)
+    finally:
+        _force_kill(pid)
