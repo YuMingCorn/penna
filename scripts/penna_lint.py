@@ -5,6 +5,7 @@
     python scripts/penna_lint.py --baseline append every current violation to the allowlist
     python scripts/penna_lint.py --prune    delete the allowlist entries that no longer occur
     python scripts/penna_lint.py --raw      ignore the allowlist (every violation, nothing stale)
+    python scripts/penna_lint.py --staged   only the staged files, as committed (the pre-commit hook)
 
 Ratchet: scripts/penna_lint_allowlist.txt lists today's violations as `path:RULE:fingerprint` (repo-relative POSIX
 path; the fingerprint is the qualified name of the enclosing function plus the whitespace-normalised source of the
@@ -24,6 +25,7 @@ import ast
 import hashlib
 import io
 import re
+import subprocess
 import sys
 import tokenize
 from collections import Counter
@@ -86,6 +88,9 @@ class Source:
         self.path = path
         self.text = text
         self.tree = ast.parse(text)
+        self._canonical: dict[ast.AST, str | None] = {}
+        self._function_of: dict[ast.AST, ast.AST | None] = {}
+        self._grouped: dict[tuple[str, ...], dict[ast.AST | None, list]] = {}
         self.parent: dict[ast.AST, ast.AST] = {}
         self.by_type: dict[type, list[ast.AST]] = {}
         pending: list[ast.AST] = [self.tree]
@@ -116,13 +121,13 @@ class Source:
         return self.of(ast.Call)
 
     def canonical(self, node: ast.AST) -> str | None:
-        parts: list[str] = []
-        while isinstance(node, ast.Attribute):
-            parts.append(node.attr)
-            node = node.value
-        if not isinstance(node, ast.Name):
-            return None
-        return ".".join([self.imports.get(node.id, node.id), *reversed(parts)])
+        if node not in self._canonical:
+            head, parts = node, []
+            while isinstance(head, ast.Attribute):
+                parts.append(head.attr)
+                head = head.value
+            self._canonical[node] = ".".join([self.imports.get(head.id, head.id), *reversed(parts)]) if isinstance(head, ast.Name) else None
+        return self._canonical[node]
 
     def is_module_name(self, node: ast.AST) -> bool:
         return isinstance(node, ast.Name) and node.id in self.imports
@@ -133,7 +138,25 @@ class Source:
             yield node
 
     def enclosing_function(self, node: ast.AST) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
-        return next((a for a in self.ancestors(node) if isinstance(a, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+        path = []
+        while node not in self._function_of and node in self.parent:
+            path.append(node)
+            node = self.parent[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self._function_of[node] = node
+        found = self._function_of.get(node)
+        for n in path:
+            self._function_of[n] = found
+        return found
+
+    def in_function(self, fn: ast.AST | None, *types: type) -> list:
+        key = tuple(t.__name__ for t in types)
+        if key not in self._grouped:
+            groups: dict[ast.AST | None, list] = {}
+            for n in self.of(*types):
+                groups.setdefault(self.enclosing_function(n), []).append(n)
+            self._grouped[key] = groups
+        return self._grouped[key].get(fn, [])
 
     def qualname(self, node: ast.AST) -> str:
         scope = self.ancestors(node) if node in self.parent else (
@@ -291,21 +314,38 @@ class Report:
     files: int
 
 
-def lint_paths(paths: Iterable[str], allowlist: Path | None = ALLOWLIST, root: Path = ROOT) -> Report:
-    paths = list(paths)
-    files = python_files(paths, root)
-    scanned = {relative(f, root) for f in files}
-    roots = [relative(Path(p) if Path(p).is_absolute() else Path.cwd() / p, root) for p in paths]
-    violations = [v for f in files for v in lint_source(f.read_text(encoding="utf-8"), relative(f, root))]
+def ratchet(violations: list[Violation], scanned: set[str], roots: list[str], allowlist: Path | None) -> Report:
     if allowlist is None:
-        return Report(violations, [], 0, len(files))
+        return Report(violations, [], 0, len(scanned))
     entries = read_allowlist(allowlist)
     listed = {e.text for e in entries if e.rule != META}
     new = [v for v in violations if v.entry not in listed]
     current = {v.entry for v in violations}
-    in_scope = lambda e: e.path in scanned or any(e.path == r or e.path.startswith(r.rstrip("/") + "/") for r in roots)  # noqa: E731
+
+    def in_scope(e: Entry) -> bool:
+        return e.path in scanned or any(e.path == r or e.path.startswith(r.rstrip("/") + "/") for r in roots)
+
     stale = [e for e in entries if in_scope(e) and (e.rule == META or e.text not in current)]
-    return Report(new, stale, len(violations) - len(new), len(files))
+    return Report(new, stale, len(violations) - len(new), len(scanned))
+
+
+def lint_paths(paths: Iterable[str], allowlist: Path | None = ALLOWLIST, root: Path = ROOT) -> Report:
+    paths = list(paths)
+    files = python_files(paths, root)
+    roots = [relative(Path(p) if Path(p).is_absolute() else Path.cwd() / p, root) for p in paths]
+    violations = [v for f in files for v in lint_source(f.read_text(encoding="utf-8"), relative(f, root))]
+    return ratchet(violations, {relative(f, root) for f in files}, roots, allowlist)
+
+
+def lint_staged(allowlist: Path | None = ALLOWLIST, root: Path = ROOT) -> Report:
+    """The staged blobs of the linted folders, so a partly staged file is judged as it will be committed."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=root, capture_output=True, check=True).stdout.decode("utf-8")
+
+    names = git("-c", "core.quotepath=off", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z").split("\0")
+    staged = [n for n in names if n.endswith(".py") and n not in SEALED_PATHS and any(n.startswith(d.rstrip("/") + "/") for d in DEFAULT_PATHS)]
+    violations = [v for n in staged for v in lint_source(git("show", f":{n}"), n)]
+    return ratchet(violations, set(staged), [], allowlist)
 
 
 def stale_message(e: Entry) -> str:
@@ -337,12 +377,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--baseline", action="store_true")
     ap.add_argument("--prune", action="store_true")
     ap.add_argument("--raw", action="store_true")
+    ap.add_argument("--staged", action="store_true", help="lint only the staged files (pre-commit hook)")
     ap.add_argument("--allowlist", type=Path, default=ALLOWLIST)
     a = ap.parse_args(argv)
     if a.list_rules:
         print(list_rules())
         return 0
-    report = lint_paths(a.paths, None if a.raw else a.allowlist)
+    allowlist = None if a.raw else a.allowlist
+    report = lint_staged(allowlist) if a.staged else lint_paths(a.paths, allowlist)
     if a.baseline and (n := baseline(a.allowlist, report.new)):
         print(f"penna-lint: added {n} entries to {relative(a.allowlist)}")
         return 0
@@ -596,7 +638,7 @@ def _int_on_wire_digits(src: Source) -> Iterator[Hit]:
 
 
 def _function_nodes(src: Source, fn: ast.AST, *types: type) -> list:
-    return [n for n in src.of(*types) if src.enclosing_function(n) is fn]
+    return src.in_function(fn, *types)
 
 
 @rule("PL008", "cancellation-swallowed",
@@ -923,11 +965,11 @@ def _inert_noqa(src: Source) -> Iterator[Hit]:
       bug="assigning to an attribute of an imported module replaces it for the whole process, every thread and every "
           "coroutine, so a concurrent caller sees the patch, and a failure between patch and restore leaves it in place",
       use="pass the value in (a parameter or an argument of the call), or wrap the library call so only your caller is affected",
-      evidence="comments-rest lane: permission/trust.py without_project_dotenv")
+      evidence="comments-rest lane: permission/trust.py without_project_dotenv (penna's own modules: tests/test_architecture_layers.py)")
 def _module_attribute_monkeypatch(src: Source) -> Iterator[Hit]:
     for node in src.of(ast.Assign, ast.AugAssign, ast.AnnAssign):
         for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
-            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id in src.imports                     and src.imports[target.value.id] != "sys":
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id in src.imports                     and src.imports[target.value.id] != "sys" and not src.imports[target.value.id].startswith("penna"):
                 yield target, f"{src.canonical(target)} is assigned on an imported module"
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
 import textwrap
 from pathlib import Path
@@ -773,3 +774,29 @@ def test_verify_reports_a_failing_lint_but_still_runs_the_tests(monkeypatch):
     monkeypatch.setattr(verify, "_changed_paths", lambda: [])
     assert verify.fast(False) is False
     assert ran == ["penna-lint", "affected tests (testmon)"]
+
+
+def _git(repo, *args):
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+
+def test_staged_mode_judges_the_staged_blob_and_ignores_unstaged_files(tmp_path):
+    pkg = tmp_path / "src" / "penna"
+    pkg.mkdir(parents=True)
+    _git(tmp_path, "init", "-q")
+    (pkg / "bad.py").write_text("def f(p):\n    return p.read_text()\n", encoding="utf-8")
+    (pkg / "other.py").write_text("def g(p):\n    return p.read_text()\n", encoding="utf-8")
+    _git(tmp_path, "add", "src/penna/bad.py")
+    report = lint.lint_staged(tmp_path / "allow.txt", tmp_path)
+    assert [v.path for v in report.new] == ["src/penna/bad.py"] and report.files == 1
+    (pkg / "bad.py").write_text("def f(p):\n    return p.read_text(encoding='utf-8')\n", encoding="utf-8")
+    assert [v.path for v in lint.lint_staged(tmp_path / "allow.txt", tmp_path).new] == ["src/penna/bad.py"]
+    _git(tmp_path, "add", "src/penna/bad.py")
+    assert lint.lint_staged(tmp_path / "allow.txt", tmp_path).new == []
+
+
+def test_staged_mode_with_nothing_staged_is_clean(tmp_path):
+    _git(tmp_path, "init", "-q")
+    report = lint.lint_staged(tmp_path / "allow.txt", tmp_path)
+    assert report.new == [] and report.stale == [] and report.files == 0
+

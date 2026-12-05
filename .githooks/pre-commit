@@ -1,11 +1,14 @@
 #!/bin/sh
-# Refuse a commit that changes src/penna/ without bumping the version.
+# Refuse a commit that changes src/penna/ without bumping the version, or that adds a penna-lint violation.
 # Enable once per clone: git config core.hooksPath .githooks
-script="$(git rev-parse --show-toplevel)/scripts/bump_version.py"
+root="$(git rev-parse --show-toplevel)"
 for py in python python3 py; do
     if command -v "$py" >/dev/null 2>&1; then
-        exec "$py" "$script" --check-staged
+        status=0
+        "$py" "$root/scripts/bump_version.py" --check-staged || status=1
+        "$py" "$root/scripts/penna_lint.py" --staged || status=1
+        exit "$status"
     fi
 done
-echo "pre-commit: no python, python3 or py on PATH; cannot check the version bump." >&2
+echo "pre-commit: no python, python3 or py on PATH; cannot check the version bump or run penna-lint." >&2
 exit 1
