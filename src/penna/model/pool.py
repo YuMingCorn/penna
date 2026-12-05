@@ -700,7 +700,7 @@ class ModelPool:
         self.late_notices.append(notice)
 
     def drain_notices(self) -> list[ev.Notice]:
-        """取走晚到的通知：池自己的，加上各節點模型的背景任務（再探測）留下的。loop 在每一輪開始時呼叫。"""
+        """取走晚到的通知：池自己的，加上各節點模型的背景任務（再探測）與拒收參數留下的。loop 在每一輪開始時呼叫。"""
         out, self.late_notices = self.late_notices, []
         for m in [*self.models.values(), *self.attached]:
             if isinstance(m, OpenAIModel):

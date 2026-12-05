@@ -95,6 +95,31 @@ def _error_message(resp: httpx.Response) -> str:
     return str(err.get("message") or err) if isinstance(err, dict) else str(err)
 
 
+# 模型拒收這些取樣參數時，拿掉它重送：沒有它只是改用伺服器的預設值。max_tokens 不在內：拿掉等於取消輸出長度上限，照舊報錯。
+_DROPPABLE = ("temperature", "top_p", "presence_penalty", "seed", "top_k", "min_p", "repetition_penalty")
+# 「這個模型不接受這個參數」的說法：Anthropic 新模型的 `temperature` is deprecated for this model、
+# `temperature` may only be set to 1 ...、`temperature` and `top_p` cannot both be specified ...；
+# OpenAI 推理模型的 Unsupported parameter／Unsupported value ... does not support；其他伺服器的 unknown／extra inputs 等
+_REJECTED = re.compile(r"deprecat|unsupported|not support|unknown|unrecogni[sz]ed|not allowed|not permitted|"
+                       r"extra inputs|no longer|may only be set to|only the default|cannot both|only one", re.I)
+_EITHER = re.compile(r"cannot both|only one", re.I)     # 兩個參數不能同時設：留下先提到的，拿掉後提到的
+_CLAUSE = re.compile(r";|\.\s")
+
+
+def _rejected_param(body: dict[str, Any], message: str) -> str | None:
+    """400 的錯誤訊息裡，有一個子句同時點名請求裡的某個可省略取樣參數、又說模型不接受它：回傳要拿掉的參數名，否則 None。
+    參數名與「不接受」要在同一個子句（以分號或句點分開），講別件事的訊息順帶提到參數名不算；
+    只說數值超出範圍（temperature must be <= 2）也不算，照舊報錯。"""
+    for clause in _CLAUSE.split(message):
+        if not _REJECTED.search(clause):
+            continue
+        named = sorted((m.start(), key) for key in _DROPPABLE if key in body
+                       for m in [re.search(rf"(?<![\w.]){key}(?!\w)", clause)] if m)
+        if named:
+            return named[-1][1] if len(named) > 1 and _EITHER.search(clause) else named[0][1]
+    return None
+
+
 async def _sse_chunks(resp: httpx.Response) -> AsyncIterator[dict[str, Any]]:
     """逐一取出 `data:` 行的 JSON；`[DONE]` 結束，串流中的 error 物件丟 ModelHTTPError。"""
     async for line in resp.aiter_lines():
@@ -230,8 +255,9 @@ class OpenAIModel:
         self._reprobe_pending = False                  # 模型還沒載入（/api/ps 是空的）：第一個回應之後再探測一次
         self._reprobed = False
         self._background: set[asyncio.Task[None]] = set()    # 背景的再探測任務：強引用，結束時才不會被回收；收尾時要取消
-        self.pending_notices: list[Notice] = []        # 背景任務留下、還沒送出的通知；由 loop 在下一輪開始時取走
+        self.pending_notices: list[Notice] = []        # 背景任務與拒收參數留下、還沒送出的通知；由 loop 在下一輪開始時取走
         self._stream_usage = True
+        self.rejected_params: set[str] = set()       # 這個模型回 400 說不接受的取樣參數：之後的請求都不帶（換模型或伺服器就重來）
         # 邊緣模型重複輸出防護；最近一次串流的結束原因與重複警示供呼叫端檢查
         self.repetition_config = repetition_config or RepetitionConfig()
         self.last_repetition_alert: RepetitionAlert | None = None
@@ -273,6 +299,7 @@ class OpenAIModel:
             self.last_probe = self._good_probe = None
             self._reprobe_pending = self._reprobed = False
             self.pending_notices.clear()          # 還沒送出的視窗通知說的是舊的模型
+            self.rejected_params.clear()          # 拒收的參數也是舊模型的事
         self._name = value
 
     @property
@@ -336,6 +363,7 @@ class OpenAIModel:
                 self.last_probe = self._good_probe = None
                 self._reprobe_pending = self._reprobed = False
                 self.pending_notices.clear()
+                self.rejected_params.clear()
         if api_key is not None:
             self.api_key = api_key or "local"
         if base_url is not None or api_key is not None:
@@ -479,7 +507,7 @@ class OpenAIModel:
             self.pending_notices.append(Notice(text=text + (f"。{after.warning}" if after.warning else "")))
 
     def drain_notices(self) -> list[Notice]:
-        """取走背景任務留下的通知（loop 在每一輪開始時呼叫）。"""
+        """取走背景任務與拒收參數留下的通知（loop 在每一輪開始時呼叫）。"""
         out, self.pending_notices = self.pending_notices, []
         return out
 
@@ -564,6 +592,16 @@ class OpenAIModel:
                 self._stream_usage = False  # 有些伺服器不認 stream_options
                 body.pop("stream_options")
                 continue
+            rejected = _rejected_param(body, message) if status == 400 else None
+            if rejected is not None:        # 例如 /settings 設了 temperature，這個模型卻不收：拿掉重送，之後也不再送
+                body.pop(rejected)
+                if rejected not in self.rejected_params:     # 同時進行的另一個請求可能已經學到了：只通知一次
+                    self.rejected_params.add(rejected)
+                    # 放進待送通知，不在串流裡送：壓縮、記憶挑選等輔助呼叫只收文字，在那裡第一次碰到的話通知會被丟掉。
+                    # loop 每一輪開始時從模型池取走（ModelPool.drain_notices），所以不論誰先碰到，使用者都看得到一次
+                    self.pending_notices.append(Notice(
+                        text=f"模型 {self.name} 不接受 {rejected} 參數，已略過；之後送給這個模型的請求都不帶它（設定值沒有改）。"))
+                continue
             if status == 429 and rate_limited < len(_RATE_LIMIT_BACKOFF):
                 wait = _RATE_LIMIT_BACKOFF[rate_limited]
                 rate_limited += 1
@@ -586,7 +624,8 @@ class OpenAIModel:
         await self.resolve_name()
         async with self.semaphore:
             effective = sampling.over(self.sampling) if sampling is not None else self.sampling
-            body = dict(model=self.name, messages=messages, stream=True, **effective.request_body())
+            params = {k: v for k, v in effective.request_body().items() if k not in self.rejected_params}
+            body = dict(model=self.name, messages=messages, stream=True, **params)
             if tools:
                 body["tools"] = tools
             if self._stream_usage:
