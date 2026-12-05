@@ -15,7 +15,7 @@
 ## 怎麼使用這份文件
 
 - 程式碼的位置一律寫成「路徑::符號」，例如 `src/penna/runtime/loop.py::TurnRunner.start`。打開檔案後搜尋符號名稱即可。這份文件不寫行號，因為行號一改程式就過時。
-- `python scripts/check_doc_refs.py` 會檢查 README 與 `docs/` 下所有 Markdown 裡的路徑與符號是否還存在。
+- `python scripts/check_doc_refs.py` 會檢查 README、`docs/` 下的 Markdown 與 HTML 頁裡的路徑與符號是否還存在；`tests/test_doc_refs.py` 讓每次 pytest 都跑這個檢查。
 - 會隨程式變動的數字（模組數、例外數）都標了「0.0.193 時」。重新計算的指令寫在旁邊。
 
 ### 先認識幾個名詞
@@ -252,7 +252,7 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 | 窮舉測試 | `tests/test_prove_*.py` | 在小的有限範圍裡列出所有組合，逐一檢查，例如每一種權限模式與規則的組合（`tests/test_prove_permission.py::test_deny_beats_ask_beats_allow_for_every_mode_and_rule_combination`）。 |
 | `scripts/bump_version.py` 與 `.githooks/pre-commit` | `git config core.hooksPath .githooks`（每個 clone 一次）；`python scripts/bump_version.py "說明"` | 改到 `src/penna/` 而沒有升版的 commit，pre-commit 會拒絕。`bump_version.py` 升版時同時在 `CHANGELOG.md` 加一筆說明。pre-commit 也對暫存的檔案跑 `penna_lint.py --staged`。 |
 | `scripts/coupling_report.py` | `python scripts/coupling_report.py` | 子套件之間的匯入矩陣、匯入循環、延後匯入。它只報告，不會失敗；規則由 `tests/test_architecture_layers.py` 執行。 |
-| `scripts/check_doc_refs.py` | `python scripts/check_doc_refs.py` | README 與 `docs/` 裡寫到的路徑、`路徑::符號` 與 `penna.模組.符號` 是否還存在；也擋下寫了行號的參照。 |
+| `scripts/check_doc_refs.py` | `python scripts/check_doc_refs.py` | README、`docs/*.md` 與 `docs/*.html`（`<code>` 標籤）裡寫到的路徑、`路徑::符號` 與 `penna.模組.符號` 是否還存在；也擋下寫了行號的參照。`tests/test_doc_refs.py` 在每次 pytest 時跑它。 |
 
 在 Windows 的 cp950 語系下自己呼叫 pytest 時，先設 `PYTHONUTF8=1`。`scripts/verify.py` 會自動設定。
 

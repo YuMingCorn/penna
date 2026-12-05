@@ -174,7 +174,7 @@ scripts/verify.py           Fast test loop while you change code; --full is the 
 scripts/penna_lint.py       AST lint: each rule is a bug class penna already shipped; known findings are in penna_lint_allowlist.txt
 scripts/bump_version.py     Raises the version and adds a CHANGELOG.md entry; .githooks/pre-commit checks it
 scripts/coupling_report.py  Import-coupling report: module counts, import cycles, fan-in and fan-out
-scripts/check_doc_refs.py   Checks that code references in README*.md and docs/*.md point at real code
+scripts/check_doc_refs.py   Checks that code references in README*.md, docs/*.md and docs/*.html point at real code
 scripts/eval_closeness.py   Multi-trial local-model parity benchmark (pass@1, pass^k, p50/p95)
 scripts/test_scorecard.py   Unified coverage, unit pass-rate, and live eval quality scorecard
 scripts/bench_startup.py    Startup time benchmark against a local stub server
@@ -300,7 +300,7 @@ Other checks:
 - `tests/test_architecture_layers.py` fails on an import that goes up a layer without an entry in its exception list, and on an import cycle between modules.
 - When a Hypothesis property test finds a failing input, pin it with `@example(...)`, not `@seed`.
 - `python scripts/coupling_report.py` recomputes the coupling numbers. It reports and never fails.
-- `python scripts/check_doc_refs.py` checks that the code references in the READMEs and `docs/` still exist.
+- `python scripts/check_doc_refs.py` checks that the code references in the READMEs and `docs/` still exist. tests/test_doc_refs.py runs it on every pytest run.
 
 The safety-net section of [docs/penna-architecture.zh-TW.md](docs/penna-architecture.zh-TW.md) explains each check.
 

@@ -211,7 +211,7 @@ python scripts/verify.py --full   # 落地前：平行跑全部測試，再跑 v
 
 每個改到 `src/penna/` 的 commit 都要升版號：執行 `python scripts/bump_version.py "說明"`，它會升版並在 [CHANGELOG.md](CHANGELOG.md) 加一段。每個 clone 執行一次 `git config core.hooksPath .githooks`，忘了升版的 commit 就會被擋下。這個 pre-commit 也對暫存的檔案跑 `scripts/penna_lint.py --staged`。
 
-其他檢查：`python scripts/penna_lint.py` 的結果必須是 `0 new, 0 stale`；`tests/test_architecture_layers.py` 擋下沒登記的往上匯入與模組之間的匯入循環；Hypothesis 性質測試找到的失敗輸入用 `@example(...)` 釘住，不用 `@seed`；`python scripts/coupling_report.py` 重算耦合數字；`python scripts/check_doc_refs.py` 檢查文件裡的程式碼參照。每一項的說明見[架構閱讀指南](docs/penna-architecture.zh-TW.md)的「安全網」一節。
+其他檢查：`python scripts/penna_lint.py` 的結果必須是 `0 new, 0 stale`；`tests/test_architecture_layers.py` 擋下沒登記的往上匯入與模組之間的匯入循環；Hypothesis 性質測試找到的失敗輸入用 `@example(...)` 釘住，不用 `@seed`；`python scripts/coupling_report.py` 重算耦合數字；`python scripts/check_doc_refs.py` 檢查文件裡的程式碼參照，`tests/test_doc_refs.py` 讓每次 pytest 都跑這個檢查。每一項的說明見[架構閱讀指南](docs/penna-architecture.zh-TW.md)的「安全網」一節。
 
 CI 的 `gates` 工作另外檢查 `mypy --strict`（`runtime`、`context`、`model`）、分層與並行上限、確定性 eval 與 cassette 回放、SIGKILL 崩潰復原、執行上限與熔斷、全角色備援。專案支援的最低版本是 Python 3.11，部分 `asyncio` 行為在 3.11 上不同：改到 asyncio 相關程式時，落地前也用 3.11 跑一次測試（`uv sync --python 3.11 --extra test`）。
 
