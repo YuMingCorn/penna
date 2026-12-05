@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Callable, ClassVar, Literal
 
@@ -16,6 +17,10 @@ class Event:
     type: ClassVar[str] = "event"
     is_delta: ClassVar[bool] = False
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        cls.type = re.sub(r"(?<!^)(?=[A-Z])", "_", cls.__name__).lower()
+
     def to_dict(self) -> dict[str, Any]:
         return {"type": self.type, **asdict(self)}
 
@@ -24,14 +29,12 @@ class Event:
 class ThinkingDelta(Event):
     """模型的思考內容（reasoning_content 或 <think> 區塊）。"""
     text: str
-    type: ClassVar[str] = "thinking_delta"
     is_delta: ClassVar[bool] = True
 
 
 @dataclass(kw_only=True)
 class TextDelta(Event):
     text: str
-    type: ClassVar[str] = "text_delta"
     is_delta: ClassVar[bool] = True
 
 
@@ -41,7 +44,6 @@ class ToolCallStart(Event):
     id: str
     name: str
     extra_content: dict[str, Any] | None = None
-    type: ClassVar[str] = "tool_call_start"
     is_delta: ClassVar[bool] = True
 
 
@@ -49,7 +51,6 @@ class ToolCallStart(Event):
 class ToolCallArgsDelta(Event):
     index: int
     text: str
-    type: ClassVar[str] = "tool_call_args_delta"
     is_delta: ClassVar[bool] = True
 
 
@@ -62,7 +63,6 @@ class Usage(Event):
     completion_tokens: int
     total_tokens: int
     cached_tokens: int = 0
-    type: ClassVar[str] = "usage"
 
 
 @dataclass(kw_only=True)
@@ -71,7 +71,6 @@ class ToolCall(Event):
     id: str
     name: str
     args: dict[str, Any]
-    type: ClassVar[str] = "tool_call"
 
 
 @dataclass(kw_only=True)
@@ -83,7 +82,6 @@ class PermissionRequest(Event):
     reason: str
     suggestion: list[str] = field(default_factory=list)
     persist: bool = False
-    type: ClassVar[str] = "permission_request"
 
 
 @dataclass(kw_only=True)
@@ -97,7 +95,6 @@ class PermissionDecision(Event):
     source: str = ""
     remember: bool = False
     rules: list[str] = field(default_factory=list)
-    type: ClassVar[str] = "permission_decision"
 
 
 @dataclass(kw_only=True)
@@ -134,7 +131,6 @@ class UserQuestion(Event):
     每題一個 QuestionAnswer。"""
     tool_call_id: str
     questions: list[Question]
-    type: ClassVar[str] = "user_question"
 
 
 @dataclass(kw_only=True)
@@ -146,7 +142,6 @@ class ToolResult(Event):
     exit_code: int | None = None
     duration_s: float = 0.0
     output_path: str = ""           # 完整原始輸出的 trace 檔案；沒有 trace 時為空
-    type: ClassVar[str] = "tool_result"
 
 
 @dataclass(kw_only=True)
@@ -154,14 +149,12 @@ class BackgroundJobDone(Event):
     job_id: str
     command: str
     exit_code: int | None
-    type: ClassVar[str] = "background_job_done"
 
 
 @dataclass(kw_only=True)
 class Notice(Event):
     """其他 harness 過程訊息（例如格式錯誤的工具呼叫、達到輪數上限）。"""
     text: str
-    type: ClassVar[str] = "notice"
 
 
 @dataclass(kw_only=True)
@@ -169,7 +162,6 @@ class SteeringInjected(Event):
     """使用者在模型還在跑時打的字，在這一輪開始時注入成一句使用者訊息（turn = 注入後要跑的那一輪）。"""
     text: str
     turn: int
-    type: ClassVar[str] = "steering_injected"
 
 
 @dataclass(kw_only=True)
@@ -178,7 +170,6 @@ class CompactionStarted(Event):
     kind: str
     reason: str
     tokens_before: int
-    type: ClassVar[str] = "compaction_started"
 
 
 @dataclass(kw_only=True)
@@ -187,7 +178,6 @@ class CompactionDone(Event):
     tokens_before: int
     tokens_after: int
     detail: str = ""
-    type: ClassVar[str] = "compaction_done"
 
 
 @dataclass(kw_only=True)
@@ -201,7 +191,6 @@ class HookRan(Event):
     error: str = ""
     additional_context: str = ""
     duration_ms: int = 0
-    type: ClassVar[str] = "hook_ran"
 
 
 @dataclass(kw_only=True)
@@ -212,7 +201,6 @@ class TaskChanged(Event):
     status: str
     owner: str = ""
     action: str = "updated"
-    type: ClassVar[str] = "task_changed"
 
 
 @dataclass(kw_only=True)
@@ -220,7 +208,6 @@ class SubagentSpawned(Event):
     """agent 欄位是父 agent；name 是子 agent 的名字。"""
     name: str
     description: str
-    type: ClassVar[str] = "subagent_spawned"
 
 
 @dataclass(kw_only=True)
@@ -229,7 +216,6 @@ class SubagentFinished(Event):
     stop_reason: str
     turns: int
     result_preview: str = ""
-    type: ClassVar[str] = "subagent_finished"
 
 
 @dataclass(kw_only=True)
@@ -237,7 +223,6 @@ class WorktreeCreated(Event):
     task_id: str
     path: str
     branch: str
-    type: ClassVar[str] = "worktree_created"
 
 
 @dataclass(kw_only=True)
@@ -246,13 +231,11 @@ class WorktreeRemoved(Event):
     path: str
     branch: str
     merged: bool = False
-    type: ClassVar[str] = "worktree_removed"
 
 
 @dataclass(kw_only=True)
 class TurnStart(Event):
     turn: int
-    type: ClassVar[str] = "turn_start"
 
 
 @dataclass(kw_only=True)
@@ -263,13 +246,11 @@ class TurnEnd(Event):
     completion_tokens: int = 0
     tool_calls: int = 0
     duration_s: float = 0.0
-    type: ClassVar[str] = "turn_end"
 
 
 @dataclass(kw_only=True)
 class Error(Event):
     message: str
-    type: ClassVar[str] = "error"
 
 
 @dataclass(kw_only=True)
@@ -279,7 +260,6 @@ class ToolProgress(Event):
     name: str
     message: str
     percent: float | None = None
-    type: ClassVar[str] = "tool_progress"
     is_delta: ClassVar[bool] = True
 
 
@@ -290,7 +270,6 @@ class RepetitionWarning(Event):
     pattern: str
     repeat_count: int
     reason: str
-    type: ClassVar[str] = "repetition_warning"
 
 
 @dataclass(kw_only=True)
@@ -302,7 +281,6 @@ class MemorySelected(Event):
     memories: list[dict[str, str]]
     candidates: int
     method: Literal["model", "keyword"]
-    type: ClassVar[str] = "memory_selected"
 
 
 @dataclass(kw_only=True)
@@ -313,7 +291,6 @@ class SkillLoaded(Event):
     source: str
     path: str
     via: Literal["tool", "slash"]
-    type: ClassVar[str] = "skill_loaded"
 
 
 @dataclass(kw_only=True)
@@ -327,7 +304,6 @@ class SettingChanged(Event):
     old: Any = None
     new: Any = None
     source: str = ""
-    type: ClassVar[str] = "setting_changed"
 
 
 @dataclass(kw_only=True)
@@ -337,7 +313,6 @@ class WorkspaceRewound(Event):
     label: str
     tree_sha: str
     turn: int
-    type: ClassVar[str] = "workspace_rewound"
 
 
 @dataclass(kw_only=True)
@@ -347,7 +322,6 @@ class StreamRestart(Event):
     attempt: int
     node: str
     reason: str
-    type: ClassVar[str] = "stream_restart"
 
 
 @dataclass(kw_only=True)
@@ -355,7 +329,6 @@ class StreamDone(Event):
     """模型串流的結束標記。finish_reason=repetition_abort 時 alert 是 RepetitionAlert（可能為 None）。"""
     finish_reason: str = "stop"
     alert: Any = None
-    type: ClassVar[str] = "stream_done"
     is_delta: ClassVar[bool] = True
 
 
@@ -446,7 +419,6 @@ class Done(Event):
     usage: dict[str, int] = field(default_factory=dict)
     duration_s: float = 0.0
     terminal: Terminal | None = None
-    type: ClassVar[str] = "done"
 
     def __post_init__(self) -> None:
         if self.terminal is None:
