@@ -96,7 +96,11 @@ class _MCPBaseClient:
         return await self.request("tools/call", {"name": name, "arguments": arguments or {}})
 
     async def __aenter__(self):
-        await self.initialize()
+        try:
+            await self.initialize()
+        except BaseException:
+            await self.close()
+            raise
         return self
 
     async def __aexit__(self, *exc) -> None:

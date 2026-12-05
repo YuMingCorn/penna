@@ -92,8 +92,6 @@ async def test_cancelling_twice_during_cleanup_leaves_no_coroutine_unawaited():
     assert not [w for w in caught if "never awaited" in str(w.message)]
 
 
-@pytest.mark.xfail(strict=True, reason="MCPClient.__aenter__ never closes the server it started when initialize fails, "
-                                       "and __aexit__ does not run; src/penna/tools/mcp.py is outside the leaks lane")
 @pytest.mark.asyncio
 async def test_mcp_client_context_manager_stops_the_server_when_initialize_fails(tmp_path: Path):
     from penna.tools.mcp import MCPClient, MCPError
@@ -115,3 +113,25 @@ async def test_mcp_client_context_manager_stops_the_server_when_initialize_fails
         assert await wait_until_gone(pid, 5)
     finally:
         force_kill(pid)
+
+
+@pytest.mark.asyncio
+async def test_mcp_http_client_context_manager_closes_its_client_when_initialize_fails(monkeypatch):
+    import httpx
+
+    from penna.tools.mcp import MCPError, MCPHttpClient
+
+    real_client = httpx.AsyncClient
+    created: list[httpx.AsyncClient] = []
+
+    class _Client(real_client):
+        def __init__(self, *args, **kwargs) -> None:
+            kwargs["transport"] = httpx.MockTransport(lambda request: httpx.Response(500))
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
+    with pytest.raises(MCPError, match="HTTP 500"):
+        async with MCPHttpClient("remote", "https://mcp.example.test/"):
+            pass
+    assert len(created) == 1 and created[0].is_closed
