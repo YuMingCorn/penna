@@ -183,10 +183,26 @@ def _console(file, width: int = 120):
                    highlight=False, width=width, height=40)
 
 
+def _to_bottom(t) -> None:
+    """跳回底部。只用公開行為：新版有 scroll_to_bottom()，舊版用一個很大的負數捲動。"""
+    f = getattr(t, "scroll_to_bottom", None)
+    f() if f is not None else t.scroll(-10**9)
+
+
+def _to_top(t) -> None:
+    f = getattr(t, "scroll_to_top", None)
+    f() if f is not None else t.scroll(10**9)
+
+
+def _at_bottom(t) -> bool:
+    f = getattr(t, "at_bottom", None)
+    return f() if f is not None else t.offset == 0
+
+
 def micro(lines: int = 10_000) -> dict:
     from rich.text import Text
 
-    from penna.cli.screen import MAX_LINES, Transcript, ansi_fragments
+    from penna.cli.screen import MAX_LINES, Transcript, ansi_fragments, wrap_fragments
 
     res: dict = {"lines": lines, "default_max_lines": MAX_LINES}
     items = corpus(lines)
@@ -231,19 +247,33 @@ def micro(lines: int = 10_000) -> dict:
         dt, _ = timed(t.write, s)
         w.append(dt)
     res["c_write_line_fill"] = summary(w)
-    res["rows_at_120"] = t.visible_rows()
-    assert len(t.logical_lines()) == lines, "語料沒有全部寫進對話紀錄"
+    logical = t.logical_lines()
+    assert len(logical) == lines, "語料沒有全部寫進對話紀錄"
+    total_rows = sum(len(wrap_fragments(list(line), 120)) for line in logical)   # 壓測自己算，不用 Transcript 的內部欄位
+    res["rows_at_120"] = total_rows
 
     rnd = random.Random(3)
     res["c_view_tail"] = summary([timed(t.view)[0] for _ in range(2000)])
+    # 隨機捲動位置：從底部往上捲 k 列（k 在整段歷史裡均勻分布），只計 view() 的時間
     scroll = []
     for _ in range(2000):
-        t.offset = rnd.randint(0, t.max_offset())
+        _to_bottom(t)
+        t.scroll(rnd.randint(0, max(0, total_rows - t.height)))
         scroll.append(timed(t.view)[0])
     res["c_view_scroll_random"] = summary(scroll)
-    t.offset = t.max_offset()
+    # 捲動本身的成本（按鍵處理在 before_render 之前，幀時間量不到它）：PgUp 一頁＋view、滾輪 3 列＋view
+    page, wheel = [], []
+    for _ in range(1000):
+        _to_bottom(t)
+        t.scroll(rnd.randint(0, max(0, total_rows - 2 * t.height)))
+        page.append(timed(lambda: (t.scroll(t.height - 1), t.view()))[0])
+        wheel.append(timed(lambda: (t.scroll(3), t.view()))[0])
+    res["c_scroll_page_view_warm"] = summary(page)
+    res["c_scroll_wheel_view_warm"] = summary(wheel)
+    res["c_jump_top_view"] = summary([timed(lambda: (_to_bottom(t), _to_top(t), t.view()))[0] for _ in range(20)])
     res["c_view_top"] = summary([timed(t.view)[0] for _ in range(50)])
-    t.offset = 0
+    res["c_jump_bottom_view"] = summary([timed(lambda: (_to_top(t), _to_bottom(t), t.view()))[0] for _ in range(20)])
+    _to_bottom(t)
 
     # Resize：create_content 先 resize() 再 view()；寬度改變那一幀全量重排
     rs = {}
@@ -254,7 +284,16 @@ def micro(lines: int = 10_000) -> dict:
         rs.setdefault(str(width), []).append(dt + dv)
     res["c_resize_frame_by_width"] = {k: summary(v) for k, v in rs.items()}
     res["c_resize_frame_all"] = summary([x for v in rs.values() for x in v])
+    # 改寬之後立刻往上翻頁（換行快取還是舊寬度的，冷）：每次換一個寬度，從底部連按 5 次 PgUp
+    cold = []
+    for width in [80, 60, 120, 100] * 3:
+        t.resize(width, 40)
+        _to_bottom(t)
+        for _ in range(5):
+            cold.append(timed(lambda: (t.scroll(t.height - 1), t.view()))[0])
+    res["c_scroll_page_view_cold_after_resize"] = summary(cold)
     t.resize(120, 40)
+    _to_bottom(t)
 
     # 串流 chunk 走完整條管線：console.print → Transcript.write（10k 行歷史在上面）
     con_t = _console(_TranscriptFile(t))
@@ -577,14 +616,14 @@ async def drive_app(screen, *, send_key=None, resize=None, status: str = "heavy"
     await asyncio.gather(streamer(), typer(), resizer())
     while rel() < TIMELINE["idle"][1]:
         await asyncio.sleep(0.05)
-    offset_after = screen.transcript.offset
+    at_bottom_after = _at_bottom(screen.transcript)
     screen.close()
     await run_task
     rep = probe.report()
     rep["sent"] = sent
     rep["transcript_lines"] = len(screen.transcript.logical_lines())
     rep["idle_after_render_10s"] = rep.get("idle", {}).get("frames", 0)
-    rep["offset_after"] = offset_after
+    rep["at_bottom_after"] = at_bottom_after
     rep["t0_perf"] = t0[0]
     rep["key_events"] = probe.keys
     rep["key_sends"] = key_sends
@@ -665,10 +704,14 @@ def render_inprocess(lines: int = 10_000, status: str = "heavy", gc_freeze: str 
     return asyncio.run(main())
 
 
-def tuple_shape(t) -> None:
-    """已結束的行與換行後的列改成 tuple；最後一行（還開著）維持 list。只裝字串的 tuple 會被 GC 移出追蹤範圍。"""
+def tuple_shape(t) -> bool:
+    """舊版 Transcript（5ef5588）專用的實驗：已結束的行與換行後的列改成 tuple；最後一行維持 list。
+    只裝字串的 tuple 會被 GC 移出追蹤範圍。新版沒有 _rows（換行快取改成以寬度為鍵），回傳 False 表示不適用。"""
+    if not hasattr(t, "_rows") or not isinstance(getattr(t, "lines", None), list):
+        return False
     t.lines = [tuple(line) for line in t.lines[:-1]] + [t.lines[-1]]
     t._rows = [tuple(tuple(r) for r in rows) for rows in t._rows]
+    return True
 
 
 def gc_timing(lines: int, reps: int = 2, cases: list[tuple[int, str]] | None = None) -> dict:
