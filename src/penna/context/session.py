@@ -35,6 +35,7 @@ from typing import Any
 from ..runtime.events import Event
 from ..runtime.trace import Trace
 from ..utils.json_text import dumps_utf8_safe
+from ..utils.private_files import PRIVATE_FILE_MODE
 
 INTERRUPTED = "Interrupted: the user stopped this tool call before it finished."
 CRASHED = "Process crashed or terminated unexpectedly before tool finished."
@@ -124,7 +125,8 @@ def _read_records(path: Path, warnings: list[str]) -> list[dict[str, Any]]:
 
 
 def _append_record(path: Path, rec: dict[str, Any]) -> None:
-    with path.open("a", encoding="utf-8") as f:
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags, PRIVATE_FILE_MODE), "a", encoding="utf-8") as f:
         f.write(dumps_utf8_safe(rec) + "\n")
         if rec.get("kind") in DURABLE_KINDS:
             f.flush()

@@ -13,6 +13,10 @@
 - 0.0.26、0.0.28、0.0.30 沒有發佈。這三個號碼在開發中途重新編號時跳過，主線上沒有對應的 commit。
 - 0.0.0 以前是改名前的 giga 時期，不在這份紀錄裡。
 
+## 0.0.161
+
+- the session transcript file is created owner-only
+
 ## 0.0.160
 
 - digit key 0 in the question form picks nothing

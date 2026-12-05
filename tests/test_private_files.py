@@ -99,11 +99,17 @@ def test_the_saved_api_key_file_is_owner_only(tmp_path, permissive_umask):
 
 
 @posix_only
-@pytest.mark.xfail(strict=True, reason="context/session.py writes the transcript with the default umask")
 def test_the_session_transcript_is_owner_only(tmp_path, permissive_umask):
     session = Session.create(tmp_path)
     session.append({"role": "user", "content": "paste of a private file"})
     assert group_and_other_bits(session.path) == 0
+
+
+def test_the_session_transcript_is_created_with_an_owner_only_mode(tmp_path, requested_file_modes):
+    session = Session.create(tmp_path)
+    session.append({"role": "user", "content": "paste of a private file"})
+    transcript_modes = [mode for name, mode in requested_file_modes if Path(name) == session.path]
+    assert transcript_modes == [PRIVATE_FILE_MODE]
 
 
 def test_settings_local_json_is_written_through_an_owner_only_temp_file(tmp_path, requested_file_modes):
