@@ -69,7 +69,7 @@ async def main() -> None:
                     picked = mem.keyword_select(headers, q["query"], 5)
                     method = "keyword"
                 else:
-                    sel = await mem.select_relevant_memories(headers, q["query"], model, 5)
+                    sel = await mem.select_relevant_memories(headers, q["query"], model, 5, recent_tools=q.get("recent_tools") or [])
                     picked, method = sel.headers, sel.method
             except Exception as e:  # noqa: BLE001
                 errors += 1
