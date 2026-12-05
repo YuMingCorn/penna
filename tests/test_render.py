@@ -53,9 +53,9 @@ def out(console: Console) -> str:
 
 @pytest.fixture(autouse=True)
 def _clean_glyph_cache(monkeypatch):
-    """can_print() 把結果快取在 render._CAN_PRINT，key 是 (編碼名, 字元)。
+    """can_print() 把結果快取在 render._PRINTABLE_BY_ENCODING_AND_CHAR，key 是 (編碼名, 字元)。
     每個測試換成一張乾淨的表，避免測試之間互相影響（也保住本測試建立的 Console 引用，見 _ALIVE）。"""
-    monkeypatch.setattr(render_mod, "_CAN_PRINT", {})
+    monkeypatch.setattr(render_mod, "_PRINTABLE_BY_ENCODING_AND_CHAR", {})
     _ALIVE.clear()
     yield
     _ALIVE.clear()

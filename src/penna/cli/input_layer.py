@@ -126,7 +126,7 @@ def _is_command(line: str) -> bool:
     return line.strip().startswith("/")
 
 
-class QuietLine(str):
+class DeferredEchoLine(str):
     ...
 
 
@@ -800,7 +800,7 @@ class InputRouter:
         return self.show_consumed(line)
 
     def show_consumed(self, line: str) -> str:
-        if isinstance(line, QuietLine) and self.screen is not None:
+        if isinstance(line, DeferredEchoLine) and self.screen is not None:
             self.screen.echo_prompt(line)
         return str(line)
 
@@ -815,12 +815,12 @@ class InputRouter:
             if line is None:
                 eof_marker = True
                 break
-            quiet = isinstance(line, QuietLine)
+            quiet = isinstance(line, DeferredEchoLine)
             line = line.strip()
             if not line:
                 continue
             if line.startswith("/"):
-                self._held.append(QuietLine(line) if quiet else line)
+                self._held.append(DeferredEchoLine(line) if quiet else line)
                 continue
             out.append(line)
         if eof_marker:

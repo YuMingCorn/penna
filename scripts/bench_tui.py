@@ -615,11 +615,11 @@ async def drive_app(screen, *, send_key=None, resize=None, status: str = "heavy"
     def rel() -> float:
         return loop_t() - t0[0]
 
-    # 模擬 amain：串流時段「有請求在跑」（records_history 是「沒有請求在跑」），其餘時間閒置。
+    # 模擬 amain：串流時段「有請求在跑」（is_idle 是「沒有請求在跑」），其餘時間閒置。
     # 狀態列函式不再帶「處理中 N…」：請求執行中，目前在做什麼由畫面自己的活動列畫（AppState.activity，約 5 Hz 轉圈與計時），
     # 所以這裡在請求開始時把活動寫進 store、結束時用 idle 清掉，狀態列函式本身整段都回同一行。
     state = {"busy": False}
-    screen.records_history = lambda: not state["busy"]
+    screen.is_idle = lambda: not state["busy"]
     status_calls: dict[str, int] = {}
     msgs = _fake_messages(200) if status == "heavy" else []
     usage = {"prompt_tokens": 12_400, "completion_tokens": 3_100, "turns": 7}

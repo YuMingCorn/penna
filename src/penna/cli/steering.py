@@ -22,7 +22,7 @@ PREVIEW_CHARS = 80
 HINT = "請求執行中 · Enter 排入下一輪 · Ctrl-C 中斷"
 CTRL_D_HINT = "請求還在執行，Ctrl-D 不會結束 penna（Ctrl-C 可中斷這次請求）"
 
-_YIELD = "\x00yield"
+_YIELD_KEEP_DRAFT = "\x00yield"
 _INTERRUPT = "\x00interrupt"
 
 
@@ -338,7 +338,7 @@ class SteerInput:
             doc = session.default_buffer.document
             self._draft_text, self._draft_cursor = doc.text, doc.cursor_position
             self._idle.set()
-        if result == _YIELD:
+        if result == _YIELD_KEEP_DRAFT:
             self._fold_typeahead(session)
             return "yield", None
         if result == _INTERRUPT:
@@ -348,13 +348,13 @@ class SteerInput:
 
     def _pre_run(self) -> None:
         if self._yield_flag and self._app is not None:
-            self._app.exit(result=_YIELD)
+            self._app.exit(result=_YIELD_KEEP_DRAFT)
 
     def _leave(self) -> None:
         self._yield_flag = True
         app = self._app
         if app is not None and app.future is not None and not app.future.done():
-            app.exit(result=_YIELD)
+            app.exit(result=_YIELD_KEEP_DRAFT)
 
     def _append(self, text: str) -> None:
         self._draft_text += text

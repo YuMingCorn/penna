@@ -19,7 +19,7 @@ async def search_in_the_same_chunk(typed: list[str]) -> str:
     with tempfile.TemporaryDirectory() as folder:
         history = PennaHistory(Path(folder) / "input_history.jsonl")
         async with Harness(Path(folder), history=history) as h:
-            h.screen.records_history = lambda: True
+            h.screen.is_idle = lambda: True
             h.keys("".join(line + "\r" for line in typed) + "\x12" + typed[-1] + "\r")
             await asyncio.sleep(0.4)
             return h.screen.input_area.text

@@ -5,7 +5,7 @@ import json
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 from weakref import WeakKeyDictionary
 
 from rich.console import Console, Group, RenderableType
@@ -161,6 +161,11 @@ def usage_view(app: App, c: Console) -> list[RenderableType]:
     return out
 
 
+class LongestSession(NamedTuple):
+    session: str
+    requests: int
+
+
 @dataclass
 class HistoryStats:
     sessions: int = 0
@@ -173,7 +178,7 @@ class HistoryStats:
     days: Counter = field(default_factory=Counter)
     tools: Counter = field(default_factory=Counter)
     stops: Counter = field(default_factory=Counter)
-    longest: tuple[str, int] = ("", 0)
+    longest: LongestSession = LongestSession("", 0)
 
 
 def _session_day(stem: str) -> str | None:
@@ -224,8 +229,8 @@ def collect_stats(workdir: Path) -> HistoryStats:
         st.requests += requests
         if day and requests:
             st.days[day] += requests
-        if requests > st.longest[1]:
-            st.longest = (path.stem, requests)
+        if requests > st.longest.requests:
+            st.longest = LongestSession(path.stem, requests)
     return st
 
 
@@ -284,8 +289,8 @@ def stats_view(app: App, c: Console, *, today: dt.date | None = None) -> list[Re
     ]
     if st.requests:
         rows.append(("平均每次請求", f"{fmt_k(total // st.requests)} tokens · {fmt_s(st.duration_s / st.requests) or '-'}"))
-    if st.longest[1]:
-        rows.append(("最多請求的對話", f"{st.longest[0]}（{st.longest[1]} 次）"))
+    if st.longest.requests:
+        rows.append(("最多請求的對話", f"{st.longest.session}（{st.longest.requests} 次）"))
     out: list[RenderableType] = [section(c, "總覽", kv_table(rows), subtitle="本工作目錄的 .agent/sessions/"),
                                  section(c, f"每日請求（最近 {HEAT_WEEKS} 週）", activity_heatmap(c, st.days, today))]
     if st.tools:

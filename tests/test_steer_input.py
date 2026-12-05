@@ -521,7 +521,7 @@ async def test_the_status_bar_is_drawn_in_the_toolbar_while_the_line_is_open_and
     renderer = Renderer(console, status_fn=lambda: Text("狀態列 3 輪"))
     with create_pipe_input() as pipe:
         router = tty_router(pipe, console=console)
-        renderer.status_sink = router.take_status
+        renderer.draw_status_elsewhere = router.take_status
         router.on_status_flush = renderer.print_status
         assert router.take_status(Text("x")) is False         # 沒有輸入框的時候不接手：照舊印在輸出流裡
         async with router.steering():

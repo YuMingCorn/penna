@@ -305,7 +305,7 @@ async def test_fullscreen_records_idle_submissions_but_not_lines_typed_while_a_r
     history = PennaHistory(path)
     async with Harness(tmp_path, history=history) as h:
         running = [False]
-        h.screen.records_history = lambda: not running[0]
+        h.screen.is_idle = lambda: not running[0]
         h.keys("first prompt\r")
         assert await asyncio.wait_for(h.router.next_prompt(), 5) == "first prompt"
         running[0] = True

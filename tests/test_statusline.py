@@ -35,7 +35,7 @@ def out(console: Console) -> str:
 
 @pytest.fixture(autouse=True)
 def _clean_glyph_cache(monkeypatch):
-    monkeypatch.setattr(render_mod, "_CAN_PRINT", {})
+    monkeypatch.setattr(render_mod, "_PRINTABLE_BY_ENCODING_AND_CHAR", {})
     yield
 
 

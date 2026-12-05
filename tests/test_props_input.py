@@ -24,7 +24,7 @@ from penna.cli import history as hist
 from penna.cli import keymap
 from penna.cli.ask_form import QuestionForm, parse_reply
 from penna.cli.history import HISTORY_FILE, PennaHistory
-from penna.cli.input_layer import InputRouter, QuietLine, make_completer
+from penna.cli.input_layer import InputRouter, DeferredEchoLine, make_completer
 from penna.runtime import events as ev
 
 PROFILE = dict(deadline=None, derandomize=True, database=None,
@@ -466,7 +466,7 @@ class InputQueueMachine(RuleBasedStateMachine):
             return
         self.typed[text.strip()] += 1
         self.queue.append((text, True))
-        self.router._deliver(QuietLine(text))
+        self.router._deliver(DeferredEchoLine(text))
 
     @precondition(lambda self: not self.ended and sum(self.typed.values()) >= 8)
     @rule()

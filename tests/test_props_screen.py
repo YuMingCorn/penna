@@ -142,7 +142,7 @@ async def search_after_submitting(typed: list[str]) -> str:
     with tempfile.TemporaryDirectory() as folder:
         history = PennaHistory(Path(folder) / "input_history.jsonl")
         async with Harness(Path(folder), history=history) as h:
-            h.screen.records_history = lambda: True
+            h.screen.is_idle = lambda: True
             h.keys("   \r")
             for count, line in enumerate(typed, 1):
                 h.keys(line + "\r")
@@ -161,7 +161,7 @@ UP = "\x1b[A"
 async def up_with_queued_lines(queued: list[str], draft: str) -> tuple[str, int, list[str]]:
     with tempfile.TemporaryDirectory() as folder:
         async with Harness(Path(folder)) as h:
-            h.screen.records_history = lambda: False
+            h.screen.is_idle = lambda: False
             for count, line in enumerate(queued, 1):
                 h.keys(line + "\r")
                 await until(lambda: h.router.prompts.qsize() == count)

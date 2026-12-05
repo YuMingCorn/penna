@@ -79,11 +79,11 @@ class Counted:
 
 
 class Busy:
-    """模擬 app.py：records_history 是「沒有請求在跑」。"""
+    """模擬 app.py：is_idle 是「沒有請求在跑」。"""
 
     def __init__(self, h: Harness, on: bool = False) -> None:
         self.on = on
-        h.screen.records_history = lambda: not self.on
+        h.screen.is_idle = lambda: not self.on
 
 
 # ---- 閒置 ----

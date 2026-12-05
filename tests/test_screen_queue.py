@@ -60,8 +60,8 @@ def input_row(h: Harness) -> int:
 
 
 def running(h: Harness, on: bool = True) -> None:
-    """請求在跑（on）或已經結束：和 app.py 一樣，records_history 回答「現在沒有請求在跑」。"""
-    h.screen.records_history = lambda: not on
+    """請求在跑（on）或已經結束：和 app.py 一樣，is_idle 回答「現在沒有請求在跑」。"""
+    h.screen.is_idle = lambda: not on
 
 
 async def submit(h: Harness, *lines: str) -> None:

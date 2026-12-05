@@ -533,7 +533,7 @@ class FullScreen:
         self.on_toggle_expand: Callable[[], Any] | None = None
         self.waiting: Callable[[], tuple[list[str], list[str]]] = lambda: ([], [])
         self.take_back: Callable[[], str | None] = lambda: None
-        self.records_history: Callable[[], bool] = lambda: True
+        self.is_idle: Callable[[], bool] = lambda: True
         self.mode_fn: Callable[[], str] | None = None
         self.guard_s = guard_s
         self.clock = clock
@@ -696,7 +696,7 @@ class FullScreen:
 
     @property
     def _request_running(self) -> bool:
-        return not self.records_history()
+        return not self.is_idle()
 
     def _request_frame(self) -> None:
         if self._frame_timer is not None or self._loop is None or self.closed or not self.app.is_running:
@@ -1078,7 +1078,7 @@ class FullScreen:
             return
         blank = not text.strip()
         record = getattr(buf.history, "record", None)
-        if record is not None and not blank and self.records_history():
+        if record is not None and not blank and self.is_idle():
             record(text)
         buf.reset(append_to_history=not blank)
         # reset 會清空可搜尋的歷史，prompt_toolkit 要等下次重繪才重新載入；
@@ -1089,8 +1089,8 @@ class FullScreen:
         self.notice = ""
         self.scroll_to_bottom()
         if self._request_running or any(self.waiting()):
-            from .input_layer import QuietLine
-            self._deliver(QuietLine(text))
+            from .input_layer import DeferredEchoLine
+            self._deliver(DeferredEchoLine(text))
             return
         self.echo_prompt(text)
         self._deliver(text)

@@ -434,7 +434,7 @@ def test_status_bar_goes_to_the_sink_or_the_output_exactly_once(bar, sink, strea
     renderer = render.Renderer(console, status_fn=lambda: Text(bar))
     seen: list[str] = []
     if sink is not None:
-        renderer.status_sink = lambda b: seen.append(b.plain) or sink
+        renderer.draw_status_elsewhere = lambda b: seen.append(b.plain) or sink
     if streamed:
         renderer.handle(ev.TextDelta(text=streamed))
     renderer.print_status(inline=False)

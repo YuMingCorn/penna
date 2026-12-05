@@ -43,7 +43,7 @@ def out(console: Console) -> str:
 @pytest.fixture(autouse=True)
 def _clean_glyph_cache(monkeypatch):
     """can_print() 的快取每個測試換一張乾淨表，避免測試之間互相影響。"""
-    monkeypatch.setattr(render_mod, "_CAN_PRINT", {})
+    monkeypatch.setattr(render_mod, "_PRINTABLE_BY_ENCODING_AND_CHAR", {})
     _ALIVE.clear()
     yield
     _ALIVE.clear()

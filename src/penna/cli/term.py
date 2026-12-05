@@ -112,7 +112,7 @@ def split_raw_lines(text: str) -> list[str]:
     for m in _TOKEN.finditer(text):
         params = m[1]
         if params is not None:
-            if not params.strip("0;"):
+            if _is_sgr_reset(params):
                 if active:
                     active.clear()
             else:
@@ -129,6 +129,10 @@ def split_raw_lines(text: str) -> list[str]:
             break
     out.append(_piece(prefix, text[start:end], active))
     return out
+
+
+def _is_sgr_reset(params: str) -> bool:
+    return not params.strip("0;")
 
 
 def _piece(prefix: str, body: str, active: dict[str, None]) -> str:

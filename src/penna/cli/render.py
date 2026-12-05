@@ -23,7 +23,7 @@ RESULT_PREVIEW_LINES = 4
 DIFF_PREVIEW_LINES = 16
 CARD_EXPANDED_LINES = 400
 THINKING_PUT_INTERVAL_S = 0.1
-BAD_ARGS = "格式錯誤的參數"
+UNPARSEABLE_ARGS_LABEL = "格式錯誤的參數"
 ARG_PREVIEW_CHARS = 80
 
 _GLYPH_FALLBACK = {
@@ -41,20 +41,20 @@ def _enc(target: str | Console | None) -> str:
     return getattr(target, "encoding", None) or "utf-8"
 
 
-_CAN_PRINT: dict[tuple[str, str], bool] = {}
+_PRINTABLE_BY_ENCODING_AND_CHAR: dict[tuple[str, str], bool] = {}
 
 
 def can_print(target: str | Console | None, ch: str) -> bool:
     enc = _enc(target)
     key = (enc, ch)
-    v = _CAN_PRINT.get(key)
+    v = _PRINTABLE_BY_ENCODING_AND_CHAR.get(key)
     if v is None:
         try:
             ch.encode(enc)
             v = True
         except (UnicodeEncodeError, LookupError):
             v = False
-        _CAN_PRINT[key] = v
+        _PRINTABLE_BY_ENCODING_AND_CHAR[key] = v
     return v
 
 
@@ -324,8 +324,8 @@ def tool_head(console: Console, name: str, agent: str, summary: str, dot_style: 
     t = Text()
     t.append(glyph(console, "⏺") + " ", style=dot_style or kind_dot)
     t.append(("" if agent == "lead" else f"[{agent}] ") + name, style=name_style)
-    if summary == BAD_ARGS:
-        t.append(f"({BAD_ARGS})", style="red")
+    if summary == UNPARSEABLE_ARGS_LABEL:
+        t.append(f"({UNPARSEABLE_ARGS_LABEL})", style="red")
     else:
         t.append("(", style="dim")
         t.append(summary, style="#cbd5e1")
@@ -493,10 +493,10 @@ class Renderer:
         self._window = window
         self.context_fn = context_fn
         self.status_fn = status_fn
-        self.status_sink: Callable[[Text], bool] | None = None
+        self.draw_status_elsewhere: Callable[[Text], bool] | None = None
         self.card_sink: Callable[[str, Text], None] | None = None
         self._card_seq = 0
-        self._call_cards: dict[str, str] = {}
+        self._card_id_by_call_id: dict[str, str] = {}
         self.on_event = on_event
         self.ui_store = ui_store if ui_store is not None else AppStateStore()
         self._kind: str | None = None
@@ -523,7 +523,7 @@ class Renderer:
         bar = self.status_fn()
         if bar is None:
             return
-        if self.status_sink is not None and self.status_sink(bar):
+        if self.draw_status_elsewhere is not None and self.draw_status_elsewhere(bar):
             return
         if self._mid_line:
             self.console.print()
@@ -618,7 +618,7 @@ class Renderer:
         self._show_card(card)
 
     def _card_for(self, tool_call_id: str) -> ToolCard | None:
-        card_id = self._call_cards.get(tool_call_id)
+        card_id = self._card_id_by_call_id.get(tool_call_id)
         card = next((c for c in reversed(self.ui_store.get().cards) if c.id == card_id), None) if card_id else None
         return card if isinstance(card, ToolCard) else None
 
@@ -634,7 +634,7 @@ class Renderer:
         return True
 
     def _cancel_running_cards(self) -> None:
-        self._call_cards.clear()
+        self._card_id_by_call_id.clear()
         if self.card_sink is None:
             return
         running = {c.id for c in self.ui_store.get().cards if isinstance(c, ToolCard) and c.state == "running"}
@@ -711,12 +711,12 @@ class Renderer:
             tool = RunningTool(e.id, e.name, e.agent)
             update(lambda s: _doing(replace(s, tools=(*(t for t in s.tools if t.id != e.id), tool)),
                                     f"執行 {self._prefix(e.agent)}{e.name}"))
-            summary = (BAD_ARGS if "_raw" in e.args
+            summary = (UNPARSEABLE_ARGS_LABEL if "_raw" in e.args
                        else (call_headers(e.args) if e.name == "AskUser" else "") or fmt_args(e.args))
             if self.card_sink is not None:
                 self._card_seq += 1
                 card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, summary)
-                self._call_cards[e.id] = card.id
+                self._card_id_by_call_id[e.id] = card.id
                 self._set_card(card)
             else:
                 self.console.print(tool_head(self.console, e.name, e.agent, summary), soft_wrap=True)
@@ -732,7 +732,7 @@ class Renderer:
                     self.end_stream()
                     self._card_seq += 1
                     card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, "")
-                self._call_cards.pop(e.tool_call_id, None)
+                self._card_id_by_call_id.pop(e.tool_call_id, None)
                 self._set_card(replace(card, state=state, content=content, is_diff=is_diff, progress=""))
             else:
                 self.end_stream()

@@ -398,7 +398,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                          history_size=cfg.history_size)
     if screen is not None:
         router.attach_screen(screen)
-        screen.records_history = lambda: interrupter.request is None
+        screen.is_idle = lambda: interrupter.request is None
         screen.mode_fn = lambda: agent.config.mode
     try:
         name, _, _ = await asyncio.gather(agent.scope.model.resolve_name(), agent.scope.model.probe_context_window(),
@@ -452,7 +452,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         prompt_lock = asyncio.Lock()
         router.prompt_lock = prompt_lock
         router.on_notice = renderer.note
-        renderer.status_sink = router.take_status
+        renderer.draw_status_elsewhere = router.take_status
         router.on_status_flush = renderer.print_status
         can_use_tool = make_permission_prompt(console, renderer, router, prompt_lock)
         agent.scope.ask_user = make_user_asker(renderer, router, prompt_lock)

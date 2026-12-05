@@ -88,7 +88,7 @@ class QuestionForm:
         self.picked: list[set[int]] = [set() for _ in range(n)]
         self.skipped = [False] * n
         self.fields = [Buffer(multiline=False, on_text_changed=lambda _buffer, i=i: self._text_changed(i)) for i in range(n)]
-        self.review_cursor = 0
+        self.cancel_selected = False
         self.done = False
         self.cancelled = False
 
@@ -234,11 +234,11 @@ class QuestionForm:
 
     def _review_key(self, key: str) -> None:
         if key in ("up", "down"):
-            self.review_cursor = 1 - self.review_cursor
+            self.cancel_selected = not self.cancel_selected
         elif key in ("left", "s-tab", "escape", "c-d"):
             self._go(len(self.questions) - 1)
         elif key == "enter":
-            self._finish(cancel=bool(self.review_cursor))
+            self._finish(cancel=self.cancel_selected)
         elif key in ("1", "2"):
             self._finish(cancel=key == "2")
 
@@ -316,7 +316,7 @@ class QuestionForm:
             out.append((DIM if a.skipped else "", f"  → {'（略過）' if a.skipped else _answer_line(a)}\n"))
         out.append(("", "\n確定要送出這些回答嗎？\n\n"))
         for j, label in enumerate(("送出回答", "取消（全部略過）")):
-            on = self.review_cursor == j
+            on = self.cancel_selected == bool(j)
             out.append((_highlight() if on else "", f"{'❯ ' if on else '  '}{j + 1}. {label}\n"))
         out.append(("", "\n"))
         out.append((DIM, "Enter 確認 · ↑/↓ 移動 · ←/Esc 回到上一題 · Ctrl-C 全部略過"))
