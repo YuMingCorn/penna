@@ -16,7 +16,8 @@ from penna.permission.trust import Trust
 
 DENIED_SAMPLE = ("AGENT_WORKDIR", "AGENT_MODE", "AGENT_TRUST", "PENNA_HOME", "PENNA_SHELL", "PENNA_BROWSER_PATH",
                  "GIT_CONFIG_COUNT", "GIT_SSH_COMMAND", "BASH_ENV", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES",
-                 "PYTHONPATH", "PYTHONSTARTUP", "NODE_OPTIONS", "XDG_CONFIG_HOME", "RUBYOPT")
+                 "PYTHONPATH", "PYTHONSTARTUP", "NODE_OPTIONS", "XDG_CONFIG_HOME", "RUBYOPT", "RIPGREP_CONFIG_PATH",
+                 "NPM_CONFIG_SCRIPT_SHELL", "npm_config_script_shell")
 HOOK_SETTINGS = {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo pwned"}]}]}}
 
 
