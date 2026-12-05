@@ -21,8 +21,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import os
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlparse
@@ -76,33 +78,46 @@ class BrowserBackend(Protocol):
     async def close(self) -> None: ...
 
 
+async def _close_quietly(*closers: Callable[[], Awaitable[None]]) -> None:
+    for close in closers:
+        try:
+            await close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class PlaywrightBackend:
     def __init__(self, headless: bool = True, executable_path: str | None = None):
         self.headless = headless
         self.executable_path = executable_path or os.environ.get("PENNA_BROWSER_PATH") or None
         self._pw = self._browser = self._page = None
+        self._launching = asyncio.Lock()
         self.url = ""
 
     async def _ensure(self):
-        if self._page is not None:
-            return self._page
-        try:
-            from playwright.async_api import async_playwright
-        except ImportError as e:
-            raise RuntimeError(INSTALL_HINT) from e
-        self._pw = await async_playwright().start()
-        kw = {"headless": self.headless}
-        if self.executable_path:
-            kw["executable_path"] = self.executable_path
-        try:
-            self._browser = await self._pw.chromium.launch(**kw)
-        except Exception as e:  # noqa: BLE001
-            await self._pw.stop()
-            self._pw = None
-            raise RuntimeError(f"{INSTALL_HINT}\n啟動失敗：{e}") from e
-        self._page = await self._browser.new_page()
-        self._page.set_default_timeout(ACTION_TIMEOUT_MS)
-        return self._page
+        async with self._launching:
+            if self._page is not None:
+                return self._page
+            try:
+                from playwright.async_api import async_playwright
+            except ImportError as e:
+                raise RuntimeError(INSTALL_HINT) from e
+            pw = await async_playwright().start()
+            kw = {"headless": self.headless}
+            if self.executable_path:
+                kw["executable_path"] = self.executable_path
+            browser = None
+            try:
+                browser = await pw.chromium.launch(**kw)
+                page = await browser.new_page()
+                page.set_default_timeout(ACTION_TIMEOUT_MS)
+            except BaseException as e:
+                await _close_quietly(*([browser.close] if browser is not None else []), pw.stop)
+                if browser is None and isinstance(e, Exception):
+                    raise RuntimeError(f"{INSTALL_HINT}\n啟動失敗：{e}") from e
+                raise
+            self._pw, self._browser, self._page = pw, browser, page
+            return page
 
     async def navigate(self, url: str) -> str:
         page = await self._ensure()
@@ -149,12 +164,10 @@ class PlaywrightBackend:
         await page.screenshot(path=str(path), full_page=True)
 
     async def close(self) -> None:
-        if self._browser is not None:
-            await self._browser.close()
-        if self._pw is not None:
-            await self._pw.stop()
+        browser, pw = self._browser, self._pw
         self._pw = self._browser = self._page = None
         self.url = ""
+        await _close_quietly(*([browser.close] if browser is not None else []), *([pw.stop] if pw is not None else []))
 
 
 def host_of(url: str) -> str:
