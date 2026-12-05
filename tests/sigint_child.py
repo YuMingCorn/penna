@@ -21,6 +21,7 @@ import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # 子行程是腳本：用絕對匯入取 tests.agent_factory
 
 from penna.cli import app as cli_app  # noqa: E402
 from penna.cli.input_layer import InputRouter  # noqa: E402
@@ -29,8 +30,8 @@ from penna.context.project import ProjectContext  # noqa: E402
 from penna.context.session import Session  # noqa: E402
 from penna.permission.engine import PermissionEngine  # noqa: E402
 from penna.runtime import events as ev  # noqa: E402
-from penna.runtime.loop import AgentContext  # noqa: E402
 from penna.tools.base import Tool, obj  # noqa: E402
+from tests.agent_factory import make_agent  # noqa: E402
 
 SAFETY = 8.0   # 修復若失效，卡住的地方最多等這麼久就放行，讓測試失敗而不是掛住
 
@@ -60,7 +61,7 @@ SCENARIOS: dict[str, dict] = {
 SCEN: dict = {}
 OBS: dict = {"order": [], "requests": [], "bg": {}}
 BG: dict = {"task": None, "count": 0, "cancelled": False}
-STATE: dict = {"loop": None, "ctx": None, "session": None}
+RUN: dict = {"loop": None, "ctx": None, "session": None}   # 子行程自己的觀察記錄，不是套件的狀態
 PTK_Q: "queue.Queue[str]" = queue.Queue()
 
 
@@ -160,22 +161,21 @@ def build(args, console):
     cfg.workdir = workdir
     cfg.browser = False
     cfg.context_tokens = 128_000
-    ctx = AgentContext(workdir=workdir, model=ScriptedModel(),
-                       permissions=PermissionEngine(workdir, mode="bypassPermissions"))
+    session = Session.create(workdir)
+    ctx = make_agent(workdir, ScriptedModel(), mode="bypassPermissions", session=session)
     ctx.use_project(ProjectContext.load(workdir))
-    ctx.tools.add(Tool("Slow", "slow tool", obj({}), slow_run, kind="other"))
-    original_aclose = ctx.aclose
+    ctx.scope.tools.add(Tool("Slow", "slow tool", obj({}), slow_run, kind="other"))
+    original_aclose = ctx.services.aclose
 
     async def aclose() -> None:
         OBS["bg"]["at_cleanup"] = bg_state()   # 收尾剛開始：背景任務還沒被關掉
         await original_aclose()
         mark("aclose")
 
-    ctx.aclose = aclose
-    session = Session.create(workdir)
-    STATE["ctx"], STATE["session"] = ctx, session
+    ctx.services.aclose = aclose
+    RUN["ctx"], RUN["session"] = ctx, session
     OBS["session_path"] = str(session.path)
-    return ctx, session, cfg
+    return ctx, cfg
 
 
 class ScriptedRouter(InputRouter):
@@ -227,7 +227,7 @@ def install_fake_prompt_toolkit() -> None:
 
         def prompt(self, text="", **kw):
             self.calls += 1
-            self.app.loop, self.app.future, self.app.is_running = STATE["loop"], Future(), True
+            self.app.loop, self.app.future, self.app.is_running = RUN["loop"], Future(), True
             try:
                 item = PTK_Q.get(timeout=60)
                 if isinstance(item, BaseException):
@@ -291,7 +291,7 @@ def history_report(messages: list[dict]) -> dict:
 
 def apply_patches() -> None:
     cli_app.build = build
-    cli_app.setup_windows_console = lambda: STATE.__setitem__("loop", asyncio.get_running_loop())
+    cli_app.setup_windows_console = lambda: RUN.__setitem__("loop", asyncio.get_running_loop())
     if not SCEN.get("ptk"):
         cli_app.InputRouter = ScriptedRouter
 
@@ -328,7 +328,7 @@ def main() -> None:
     OBS["sigint_restored_default"] = signal.getsignal(signal.SIGINT) is signal.default_int_handler
     OBS["bg"]["final"] = bg_state()
     OBS["markers"] = sorted(p.name for p in (Path(workdir) / "markers").glob("*")) if (Path(workdir) / "markers").exists() else []
-    OBS["history"] = history_report(STATE["session"].messages) if STATE["session"] is not None else None
+    OBS["history"] = history_report(RUN["session"].messages) if RUN["session"] is not None else None
     sys.stdout.flush()
     print("\n@@RESULT@@" + json.dumps(OBS), flush=True)
 

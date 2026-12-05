@@ -18,8 +18,8 @@ from penna.context.session import Session
 from penna.context.settings import Settings, local_settings_path
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting, default_node_config, resolve_api_key
-from penna.permission.engine import PermissionEngine
-from penna.runtime.loop import AgentContext
+from penna.context.config import LoadedEnv
+from .agent_factory import make_agent
 
 EDGE = "http://edge.test:8080/v1"
 MAIN = "http://main.test:8000/v1"
@@ -38,7 +38,7 @@ def isolated(tmp_path, monkeypatch):
         monkeypatch.setenv(key, str(tmp_path / "home"))
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
     monkeypatch.setenv("AGENT_BROWSER", "false")
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
 
 
 def recording_transport(seen: list[httpx.Request]) -> httpx.MockTransport:
@@ -134,13 +134,11 @@ def make_app(tmp_path) -> App:
     lead = OpenAIModel(base_url=MAIN, api_key="local", model="base",
                        transport=recording_transport([]))
     pool = ModelPool.single(lead)
-    ctx = AgentContext(workdir=tmp_path, model=lead, model_pool=pool, memory_select=False,
-                       permissions=PermissionEngine.from_strings(tmp_path, "default"))
+    ctx = make_agent(tmp_path, lead, mode="default", model_pool=pool, memory_select=False, session=Session.create(tmp_path, persist=False))
     cfg = Config.from_env()
     cfg.workdir = tmp_path
     console = Console(force_terminal=False, width=200, file=io.StringIO())
-    return App(console=console, ctx=ctx, session=Session.create(tmp_path, persist=False),
-               renderer=Renderer(console), cfg=cfg)
+    return App(console=console, agent=ctx, renderer=Renderer(console), cfg=cfg)
 
 
 def out(app: App) -> str:
@@ -166,10 +164,10 @@ async def test_model_add_takes_key_env_ctx_engine_and_timeout(tmp_path, monkeypa
     app = make_app(tmp_path)
     await dispatch("/model add side http://side.test:11434/v1 qwen3:8b low --key-env NODE_TEST_KEY "
                    "--ctx 32k --engine ollama --timeout 90", app)
-    node = app.ctx.model_pool.configs["side"]
+    node = app.agent.services.model_pool.configs["side"]
     assert (node.model, node.tier, node.api_key_env, node.context_tokens, node.engine, node.timeout_s) == (
         "qwen3:8b", "low", "NODE_TEST_KEY", 32768, "ollama", 90.0)
-    live = app.ctx.model_pool.for_node("side")
+    live = app.agent.services.model_pool.for_node("side")
     assert live.api_key == SECRET and live.engine == "ollama" and live.http.timeout.read == 90.0
     o = out(app)
     assert "已新增節點 side" in o and "NODE_TEST_KEY" in o and SECRET not in o
@@ -183,7 +181,7 @@ async def test_model_add_takes_key_env_ctx_engine_and_timeout(tmp_path, monkeypa
 async def test_model_add_flags_can_come_first_and_use_equals(tmp_path, fake_engine_nodes):
     app = make_app(tmp_path)
     await dispatch("/model add --ctx=8192 side http://side.test/v1 --timeout=30", app)
-    node = app.ctx.model_pool.configs["side"]
+    node = app.agent.services.model_pool.configs["side"]
     assert (node.context_tokens, node.timeout_s, node.model, node.tier) == (8192, 30.0, "", "fast")
 
 
@@ -210,7 +208,7 @@ async def test_model_add_warns_about_an_unset_key_env_without_printing_any_value
 async def test_model_add_rejects_bad_options_without_adding_a_node(tmp_path, line, expect):
     app = make_app(tmp_path)
     await dispatch(line, app)
-    assert expect in out(app) and set(app.ctx.model_pool.configs) == {"default"}
+    assert expect in out(app) and set(app.agent.services.model_pool.configs) == {"default"}
 
 
 @pytest.mark.asyncio
@@ -219,7 +217,7 @@ async def test_a_pasted_key_without_hyphens_is_rejected_and_never_echoed(tmp_pat
     app = make_app(tmp_path)
     await dispatch("/model add n http://x.test/v1 --key-env gsk_abc123XYZ", app)
     assert "不是金鑰本身" in out(app) and "gsk_abc123XYZ" not in out(app)
-    assert set(app.ctx.model_pool.configs) == {"default"}
+    assert set(app.agent.services.model_pool.configs) == {"default"}
 
 
 @pytest.mark.asyncio
@@ -227,7 +225,7 @@ async def test_a_lower_case_variable_name_is_accepted_only_when_the_variable_is_
     monkeypatch.setenv("my_node_key", "value-not-printed")
     app = make_app(tmp_path)
     await dispatch("/model add n http://x.test/v1 --key-env my_node_key", app)
-    assert app.ctx.model_pool.configs["n"].api_key_env == "my_node_key" and "value-not-printed" not in out(app)
+    assert app.agent.services.model_pool.configs["n"].api_key_env == "my_node_key" and "value-not-printed" not in out(app)
 
 
 @pytest.mark.asyncio
@@ -254,7 +252,8 @@ def built(work, *argv):
     from penna.cli import parse_args
 
     console = Console(file=io.StringIO(), force_terminal=False, width=200)
-    ctx, session, cfg = build(parse_args(["--workdir", str(work), *argv]), console)
+    ctx, cfg = build(parse_args(["--workdir", str(work), *argv]), console)
+    session = ctx.scope.session
     return ctx, cfg, console.file.getvalue()
 
 
@@ -264,8 +263,8 @@ def test_the_default_node_in_settings_configures_the_live_default_model_complete
         "base_url": EDGE, "model": "node-model", "api_key_env": "NODE_TEST_KEY", "timeout_s": 77,
         "engine": "vllm", "max_concurrency": 3, "context_tokens": 20000, "tier": "primary"}}}})
     ctx, cfg, _ = built(tmp_path)
-    default = ctx.model_pool.for_node("default")
-    assert ctx.model is default
+    default = ctx.services.model_pool.for_node("default")
+    assert ctx.scope.model is default
     assert (default.base_url, default.name, default.api_key, default.engine) == (EDGE, "node-model", SECRET, "vllm")
     assert default.http.timeout.read == 77.0 and default.concurrency_setting == 3
     assert default.window_setting == 20000
@@ -279,7 +278,7 @@ def test_the_default_node_beats_the_environment(tmp_path, monkeypatch):
     write_settings(tmp_path, {"models": {"nodes": {"default": {"base_url": EDGE, "model": "node-model",
                                                                "api_key": "node-key"}}}})
     ctx, cfg, _ = built(tmp_path)
-    default = ctx.model_pool.for_node("default")
+    default = ctx.services.model_pool.for_node("default")
     assert (default.base_url, default.name, default.api_key) == (EDGE, "node-model", "node-key")
 
 
@@ -288,7 +287,7 @@ def test_the_environment_still_fills_what_the_default_node_leaves_out(tmp_path, 
     monkeypatch.setenv("AGENT_MODEL", "env-model")
     write_settings(tmp_path, {"models": {"nodes": {"default": {"max_concurrency": 4}}}})
     ctx, _, _ = built(tmp_path)
-    default = ctx.model_pool.for_node("default")
+    default = ctx.services.model_pool.for_node("default")
     assert (default.base_url, default.name, default.concurrency_setting) == ("http://from-env.test/v1", "env-model", 4)
 
 
@@ -296,9 +295,9 @@ def test_command_line_flags_beat_the_default_node(tmp_path):
     write_settings(tmp_path, {"models": {"nodes": {"default": {"base_url": EDGE, "model": "node-model",
                                                                "api_key": "node-key"}}}})
     ctx, cfg, _ = built(tmp_path, "--base-url", "http://cli.test:9/v1", "--model", "cli-model", "--api-key", "cli-key")
-    default = ctx.model_pool.for_node("default")
+    default = ctx.services.model_pool.for_node("default")
     assert (default.base_url, default.name, default.api_key) == ("http://cli.test:9/v1", "cli-model", "cli-key")
-    assert ctx.model_pool.configs["default"].api_key_env == ""
+    assert ctx.services.model_pool.configs["default"].api_key_env == ""
 
 
 def test_the_models_block_and_config_block_beat_the_default_node(tmp_path):
@@ -306,7 +305,7 @@ def test_the_models_block_and_config_block_beat_the_default_node(tmp_path):
                               "config": {"base_url": "http://cfgblock.test/v1"},
                               "models": {"nodes": {"default": {"base_url": EDGE, "model": "node-model"}}}})
     ctx, _, _ = built(tmp_path)
-    default = ctx.model_pool.for_node("default")
+    default = ctx.services.model_pool.for_node("default")
     assert (default.base_url, default.name) == ("http://cfgblock.test/v1", "block-model")
 
 
@@ -316,7 +315,7 @@ def test_managed_settings_beat_the_default_node_and_everything_else(tmp_path, mo
     monkeypatch.setattr("penna.context.settings.managed_settings_path", lambda: managed)
     write_settings(tmp_path, {"models": {"nodes": {"default": {"base_url": EDGE}}}})
     ctx, cfg, _ = built(tmp_path, "--base-url", "http://cli.test/v1")
-    assert ctx.model_pool.for_node("default").base_url == "http://managed.test/v1" and cfg.base_url == "http://managed.test/v1"
+    assert ctx.services.model_pool.for_node("default").base_url == "http://managed.test/v1" and cfg.base_url == "http://managed.test/v1"
 
 
 def test_a_default_node_without_env_key_warns_by_name_when_building(tmp_path):
@@ -431,10 +430,10 @@ def test_cloned_nodes_get_their_own_window_fact():
 @pytest.mark.asyncio
 async def test_model_command_for_a_role_that_shares_the_lead_node_keeps_the_lead_model(tmp_path, fake_engine_nodes):
     app = make_app(tmp_path)
-    pool = app.ctx.model_pool
+    pool = app.agent.services.model_pool
     pool.routing.set("subagent", "default")
     await dispatch("/model default:x", app)               # lead 換模型，subagent 明確用同一個節點
-    assert pool.for_role("subagent").name == "base" and app.ctx.model.name == "x"
+    assert pool.for_role("subagent").name == "base" and app.agent.scope.model.name == "x"
     assert "複製出來的節點" in out(app)
 
 
@@ -442,6 +441,6 @@ async def test_model_command_for_a_role_that_shares_the_lead_node_keeps_the_lead
 async def test_a_subagent_spawned_after_the_switch_uses_its_own_model(tmp_path):
     pool = shared_pool()
     pool.switch_role("subagent", "x")
-    ctx = AgentContext(workdir=tmp_path, model=pool.for_role("lead"), model_pool=pool, memory_select=False)
+    ctx = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False)
     child = ctx.spawn_child("sub1", model=pool.for_role("subagent"))
-    assert (ctx.model.name, child.model.name) == ("old", "x")
+    assert (ctx.scope.model.name, child.scope.model.name) == ("old", "x")

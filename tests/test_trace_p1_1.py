@@ -27,9 +27,8 @@ from penna.model.classifier import PermissionClassifier
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from penna.model.sampling import Sampling
 from penna.permission.checkpoint import CheckpointManager
-from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, PermissionResult, query
+from penna.runtime.loop import PermissionResult, query
 from penna.tools.base import Tool, obj
 from penna.tools.browser import BrowserSession
 from penna.tools.web import web_tools
@@ -39,6 +38,7 @@ from .test_browser import FakeBackend
 from .test_cov_cli_commands import isolated_env  # noqa: F401  pytest fixture
 from .test_settings_panel import PanelLayer
 from .test_settings_panel import make_app as make_config_app
+from .agent_factory import make_agent
 
 
 # ---- 共用 ---------------------------------------------------------------------------
@@ -82,10 +82,10 @@ def _needs_decision_tool() -> Tool:
     return Tool("Danger", "needs a permission decision", obj({}), run)
 
 
-def _agent(tmp_path: Path, model, *, mode: str = "default", persist: bool = True) -> tuple[AgentContext, Session]:
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path, mode=mode))
-    ctx.tools.add(_needs_decision_tool())
-    return ctx, Session.create(tmp_path, persist=persist)
+def _agent(tmp_path: Path, model, *, mode: str = "default", persist: bool = True) -> tuple[Agent, Session]:
+    ctx = make_agent(tmp_path, model, mode=mode, session=Session.create(tmp_path, persist=persist))
+    ctx.scope.tools.add(_needs_decision_tool())
+    return ctx, ctx.scope.session
 
 
 # ---- 1. 輔助判斷呼叫進 trace ----------------------------------------------------------
@@ -94,9 +94,9 @@ def _agent(tmp_path: Path, model, *, mode: str = "default", persist: bool = True
 async def test_auto_mode_classifier_call_lands_in_the_trace(tmp_path):
     judge = JudgeModel(text("ALLOW 使用者要求的動作"))
     ctx, s = _agent(tmp_path, FakeModel(call("Danger", {}), text("done")), mode="auto")
-    ctx.permissions.classifier = PermissionClassifier(judge)
+    ctx.services.permissions.classifier = PermissionClassifier(judge)
 
-    await _run(query("do it", ctx=ctx, session=s))
+    await _run(query("do it", ctx))
 
     [row] = [r for r in _of(s, "model_call") if r["role"] == "classifier"]
     assert (row["agent"], row["model"], row["base_url"], row["error"]) == ("lead", "judge-model",
@@ -115,9 +115,9 @@ async def test_auto_mode_classifier_call_lands_in_the_trace(tmp_path):
 @pytest.mark.asyncio
 async def test_a_failing_classifier_call_is_traced_with_its_error(tmp_path):
     ctx, s = _agent(tmp_path, FakeModel(call("Danger", {}), text("done")), mode="auto")
-    ctx.permissions.classifier = PermissionClassifier(DownModel())
+    ctx.services.permissions.classifier = PermissionClassifier(DownModel())
 
-    await _run(query("do it", ctx=ctx, session=s))
+    await _run(query("do it", ctx))
 
     [row] = [r for r in _of(s, "model_call") if r["role"] == "classifier"]
     assert row["error"].startswith("RuntimeError: judge unreachable")
@@ -128,10 +128,10 @@ async def test_a_failing_classifier_call_is_traced_with_its_error(tmp_path):
 async def test_prompt_hook_call_lands_in_the_trace(tmp_path):
     judge = JudgeModel(text('{"ok": true}'))
     ctx, s = _agent(tmp_path, FakeModel(text("done")))
-    ctx.model_pool = ModelPool.single(judge)                      # prompt hook 預設用 classifier 角色的模型
-    ctx.hooks.add_hook("on_stop", {"type": "prompt", "prompt": "Is this request fine?"})
+    ctx.services.model_pool = ModelPool.single(judge)                      # prompt hook 預設用 classifier 角色的模型
+    ctx.services.hooks.add_hook("on_stop", {"type": "prompt", "prompt": "Is this request fine?"})
 
-    await _run(query("hello", ctx=ctx, session=s))
+    await _run(query("hello", ctx))
 
     [row] = [r for r in _of(s, "model_call") if r["role"] == "hook_prompt"]
     assert (row["agent"], row["model"], row["error"]) == ("lead", "judge-model", "")
@@ -144,10 +144,10 @@ async def test_prompt_hook_call_lands_in_the_trace(tmp_path):
 async def test_prompt_hook_under_an_unsaved_session_writes_nothing(tmp_path):
     judge = JudgeModel(text('{"ok": true}'))
     ctx, s = _agent(tmp_path, FakeModel(text("lead done")), persist=False)
-    ctx.model_pool = ModelPool.single(judge)
-    ctx.hooks.add_hook("on_stop", {"type": "prompt", "prompt": "Review the request."})
+    ctx.services.model_pool = ModelPool.single(judge)
+    ctx.services.hooks.add_hook("on_stop", {"type": "prompt", "prompt": "Review the request."})
 
-    events = await _run(query("hello", ctx=ctx, session=s))
+    events = await _run(query("hello", ctx))
 
     assert [e for e in events if isinstance(e, ev.Done)][-1].final_text == "lead done"
     assert len(judge.requests) == 1                                  # 判斷真的跑了
@@ -168,39 +168,39 @@ async def test_permission_decision_says_whether_and_which_rules_were_remembered(
     async def can_use_tool(req):
         return answer
 
-    events = await _run(query("go", ctx=ctx, session=s, can_use_tool=can_use_tool))
+    events = await _run(query("go", ctx, can_use_tool=can_use_tool))
 
     [decision] = [e for e in events if isinstance(e, ev.PermissionDecision)]
     assert (decision.remember, decision.rules) == (remember, rules)
     [row] = _of(s, "permission_decision")
     assert (row["remember"], row["rules"]) == (remember, rules)
-    assert [str(r) for r in ctx.permissions.session_allow] == rules             # 紀錄的就是真正寫進引擎的
+    assert [str(r) for r in ctx.services.permissions.session_allow] == rules             # 紀錄的就是真正寫進引擎的
 
 
 @pytest.mark.asyncio
 async def test_always_allow_that_the_engine_refuses_records_no_rules(tmp_path):
     ctx, s = _agent(tmp_path, FakeModel(call("Danger", {}), text("done")))
-    ctx.permissions.managed_rules_only = True                                    # 管理員只允許自己的規則：什麼都記不住
+    ctx.services.permissions.managed_rules_only = True                                    # 管理員只允許自己的規則：什麼都記不住
 
     async def can_use_tool(req):
         return PermissionResult(True, remember=True)
 
-    await _run(query("go", ctx=ctx, session=s, can_use_tool=can_use_tool))
+    await _run(query("go", ctx, can_use_tool=can_use_tool))
 
     [row] = _of(s, "permission_decision")
     assert (row["verdict"], row["remember"], row["rules"]) == ("allow", True, [])   # 想記、但沒有規則寫下去
-    assert ctx.permissions.session_allow == []
+    assert ctx.services.permissions.session_allow == []
 
 
 def _app(tmp_path: Path, layer=None):
     """有真正 Config 的 App；對話要落盤，指令的事件才有 trace 可寫。"""
     app = make_config_app(tmp_path, input_layer=layer)
-    app.session = Session.create(tmp_path)
+    app.agent.scope.session = Session.create(tmp_path)
     return app
 
 
 def _changes(app) -> list[dict]:
-    return _of(app.session, "setting_changed")
+    return _of(app.agent.scope.session, "setting_changed")
 
 
 @pytest.mark.asyncio
@@ -222,16 +222,16 @@ async def test_commands_that_change_nothing_record_nothing(tmp_path):
     app = _app(tmp_path)
     await dispatch("/allow not a rule!!", app)                      # 規則不合法
     await dispatch("/mode no-such-mode", app)                       # 模式不存在
-    app.ctx.permissions.disabled_modes = frozenset({"bypassPermissions"})
+    app.agent.services.permissions.disabled_modes = frozenset({"bypassPermissions"})
     await dispatch("/mode bypassPermissions", app)                  # 管理員停用的模式
-    app.ctx.permissions.managed_rules_only = True
+    app.agent.services.permissions.managed_rules_only = True
     await dispatch("/allow Bash(ls *)", app)                        # 管理員只允許自己的規則
     await dispatch("/config set max_turns 0", app)                  # 值不合法
     await dispatch("/config set no_such_key 1", app)                # 沒有這個設定鍵
     await dispatch("/rewind 99", app)                               # 沒有這個檢查點
 
-    assert _changes(app) == [] and _of(app.session, "workspace_rewound") == []
-    assert app.ctx.permissions.mode == "default" and app.ctx.permissions.session_allow == []
+    assert _changes(app) == [] and _of(app.agent.scope.session, "workspace_rewound") == []
+    assert app.agent.config.mode == "default" and app.agent.services.permissions.session_allow == []
 
 
 @pytest.mark.asyncio
@@ -240,20 +240,20 @@ async def test_mode_changes_from_every_entry_point_are_recorded(tmp_path):
     await dispatch("/mode acceptEdits", app)
     await dispatch("/plan check the parser", app)
     await dispatch("/build", app)
-    cycle_permission_mode(app.ctx, app.session)                     # Shift+Tab：acceptEdits → plan
+    cycle_permission_mode(app.agent)                     # Shift+Tab：acceptEdits → plan
 
     got = [(r["key"], r["scope"], r["old"], r["new"], r["source"]) for r in _changes(app)]
     assert got == [("permission_mode", "session", "default", "acceptEdits", "/mode"),
                    ("permission_mode", "session", "acceptEdits", "plan", "/plan"),
                    ("permission_mode", "session", "plan", "acceptEdits", "/build"),
                    ("permission_mode", "session", "acceptEdits", "plan", "shift_tab")]
-    assert app.ctx.permissions.mode == "plan"
+    assert app.agent.config.mode == "plan"
 
 
 @pytest.mark.asyncio
 async def test_config_set_and_reset_commands_record_old_new_and_scope(tmp_path):
     app = _app(tmp_path)
-    before = app.ctx.language
+    before = app.agent.config.language
     await dispatch("/config set language English", app)
     await dispatch("/config set max_turns 7 --scope project", app)
     await dispatch("/config reset language", app)
@@ -263,7 +263,7 @@ async def test_config_set_and_reset_commands_record_old_new_and_scope(tmp_path):
         "local", "language", before, "English", "/config set")
     assert (turns["scope"], turns["key"], turns["new"], turns["source"]) == ("project", "max_turns", 7, "/config set")
     assert (reset["scope"], reset["key"], reset["old"], reset["new"], reset["source"]) == (
-        "local", "language", "English", app.ctx.language, "/config reset")
+        "local", "language", "English", app.agent.config.language, "/config reset")
 
 
 @pytest.mark.asyncio
@@ -272,7 +272,7 @@ async def test_a_value_hidden_by_a_higher_scope_is_not_recorded_as_a_change(tmp_
     await dispatch("/config set max_turns 9", app)                  # local 優先
     await dispatch("/config set max_turns 5 --scope project", app)  # 寫進較低的範圍：目前值不變
     assert [(r["scope"], r["new"]) for r in _changes(app)] == [("local", 9)]
-    assert app.ctx.max_turns == 9
+    assert app.agent.config.max_turns == 9
 
 
 @pytest.mark.asyncio
@@ -303,8 +303,8 @@ async def test_secrets_never_reach_the_trace_or_the_session_file(tmp_path):
     assert (api_first["key"], api_second["key"], url["key"]) == ("api_key", "api_key", "base_url")
     assert api_first["new"] == "sk-...7890" and api_second["old"] == "sk-...7890"      # 遮過的樣子
     assert api_first["source"] == "/config set" and api_second["source"] == "/settings"
-    on_disk = (app.session.trace.root / "events.jsonl").read_text(encoding="utf-8") + \
-        app.session.path.read_text(encoding="utf-8")
+    on_disk = (app.agent.scope.session.trace.root / "events.jsonl").read_text(encoding="utf-8") + \
+        app.agent.scope.session.path.read_text(encoding="utf-8")
     for secret in ("SECRET", "hunter2"):
         assert secret not in on_disk
 
@@ -323,12 +323,12 @@ async def test_rewind_command_records_the_checkpoint_it_restored(tmp_path):
     cp = mgr.snapshot("before edit", 3)
     assert cp is not None
     (tmp_path / "a.txt").write_text("v2", encoding="utf-8")
-    app.ctx.checkpoints = mgr
+    app.agent.services.checkpoints = mgr
 
     await dispatch(f"/rewind {cp.id}", app)
 
     assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "v1"
-    [row] = _of(app.session, "workspace_rewound")
+    [row] = _of(app.agent.scope.session, "workspace_rewound")
     assert (row["checkpoint_id"], row["label"], row["tree_sha"], row["turn"], row["agent"]) == (
         cp.id, "before edit", cp.tree_sha, 3, "lead")
 
@@ -382,11 +382,10 @@ async def test_model_call_names_the_fallback_node_that_actually_answered(tmp_pat
     primary = _FailingNode("big", "http://primary.local/v1", Sampling(temperature=0.9))
     backup = _Node("small", "http://backup.local/v1", Sampling(temperature=0.25), text("from backup"))
     pool = _pool(primary, backup)
-    ctx = AgentContext(workdir=tmp_path, model=pool.for_role("lead"), permissions=PermissionEngine(tmp_path),
-                       model_pool=pool)
-    s = Session.create(tmp_path)
+    ctx = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, session=Session.create(tmp_path))
+    s = ctx.scope.session
 
-    events = await _run(query("hi", ctx=ctx, session=s))
+    events = await _run(query("hi", ctx))
 
     assert any(isinstance(e, ev.Notice) and "fast" in e.text for e in events)         # 切換本身也看得到
     [row] = [r for r in _of(s, "model_call") if r["role"] == "turn"]
@@ -400,11 +399,10 @@ async def test_model_call_names_the_primary_when_no_fallback_was_needed(tmp_path
     primary = _Node("big", "http://primary.local/v1", Sampling(temperature=0.9), text("fine"))
     backup = _Node("small", "http://backup.local/v1", Sampling(temperature=0.25))
     pool = _pool(primary, backup)
-    ctx = AgentContext(workdir=tmp_path, model=pool.for_role("lead"), permissions=PermissionEngine(tmp_path),
-                       model_pool=pool)
-    s = Session.create(tmp_path)
+    ctx = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, session=Session.create(tmp_path))
+    s = ctx.scope.session
 
-    await _run(query("hi", ctx=ctx, session=s))
+    await _run(query("hi", ctx))
 
     [row] = [r for r in _of(s, "model_call") if r["role"] == "turn"]
     assert (row["model"], row["base_url"], row["node"]) == ("big", "http://primary.local/v1", "main")
@@ -425,14 +423,14 @@ def _patch_build(monkeypatch, work: Path, model, *, break_trace: bool = True) ->
     """amain 用假模型與會落盤的對話；break_trace：把 events.jsonl 換成資料夾，之後每次寫 trace 都失敗（很快，不等鎖）。"""
     cfg = Config.from_env()
     cfg.workdir, cfg.browser, cfg.context_tokens = work, False, 128_000
-    ctx = AgentContext(workdir=work, model=model, permissions=PermissionEngine(work, mode="default"))
-    ctx.use_project(ProjectContext.load(work))
     session = Session.create(work)
+    ctx = make_agent(work, model, mode="default", session=session)
+    ctx.use_project(ProjectContext.load(work))
     if break_trace:
         events = session.trace.root / "events.jsonl"
         events.unlink()
         events.mkdir()
-    monkeypatch.setattr(cli_app, "build", lambda args, console: (ctx, session, cfg))
+    monkeypatch.setattr(cli_app, "build", lambda args, console: (ctx, cfg))
     monkeypatch.setattr(cli_app, "setup_windows_console", lambda: None)
     return session
 
@@ -532,11 +530,11 @@ def page_server(monkeypatch):
 @pytest.mark.asyncio
 async def test_webfetch_trace_file_holds_the_whole_page_not_the_truncated_text(tmp_path, page_server):
     model = FakeModel(call("WebFetch", {"url": page_server, "max_chars": 1000}), text("done"))
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path, mode="bypassPermissions"))
-    ctx.tools.add(*web_tools())
-    s = Session.create(tmp_path)
+    ctx = make_agent(tmp_path, model, mode="bypassPermissions", session=Session.create(tmp_path))
+    ctx.scope.tools.add(*web_tools())
+    s = ctx.scope.session
 
-    events = await _run(query("fetch it", ctx=ctx, session=s))
+    events = await _run(query("fetch it", ctx))
 
     result = next(e for e in events if isinstance(e, ev.ToolResult))
     saved = (tmp_path / result.output_path).read_text(encoding="utf-8")
@@ -552,14 +550,13 @@ async def test_browser_trace_file_holds_the_whole_page_text(tmp_path):
         async def read(self, selector):
             return "Fake", BODY, ["button  #go  \"Go\""]
 
-    ctx = AgentContext(workdir=tmp_path, model=FakeModel(
+    ctx = make_agent(tmp_path, FakeModel(
         call("Browser", {"action": "navigate", "url": "https://example.test/"}, "c1"),
-        call("Browser", {"action": "read"}, "c2"), text("done")),
-        permissions=PermissionEngine(tmp_path, mode="bypassPermissions"))
+        call("Browser", {"action": "read"}, "c2"), text("done")), mode="bypassPermissions", session=Session.create(tmp_path))
     ctx.use_browser(BrowserSession(BigPage()))
-    s = Session.create(tmp_path)
+    s = ctx.scope.session
 
-    events = await _run(query("read the page", ctx=ctx, session=s))
+    events = await _run(query("read the page", ctx))
 
     result = [e for e in events if isinstance(e, ev.ToolResult)][-1]
     saved = (tmp_path / result.output_path).read_text(encoding="utf-8")

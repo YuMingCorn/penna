@@ -15,16 +15,18 @@ from penna.context.settings import load_settings
 from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
 from penna.runtime.audit import MAX_FIELD_CHARS, AuditLog, audit_target, redact
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
+from penna.context.config import LoadedEnv
 
 from .fake import FakeModel, call, text
+from .agent_factory import make_agent, scoped_engine
 
 def records(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
 async def run(ctx, session, prompt="x"):
-    return [e async for e in query(prompt, ctx=ctx, session=session)]
+    return [e async for e in query(prompt, ctx)]
 
 
 @pytest.mark.asyncio
@@ -35,11 +37,11 @@ async def test_each_tool_call_is_logged_with_decision_and_no_content(tmp_path):
                       call("Write", {"file_path": "b.txt", "content": "薪資 456"}, "c3"),
                       call("Read", "{not json", "c4"),
                       text("done"))
-    perms = PermissionEngine.from_strings(tmp_path, "default", deny=["Write(secret/*)"])
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=perms)
+    perms = scoped_engine(tmp_path, "default", deny=["Write(secret/*)"])
+    ctx = make_agent(tmp_path, model, mode="default", permissions=perms, session=Session.create(tmp_path, persist=False))
     log = tmp_path / "audit" / "penna.jsonl"
-    ctx.audit = AuditLog(log)
-    session = Session.create(tmp_path, persist=False)
+    ctx.services.audit = AuditLog(log)
+    session = ctx.scope.session
     await run(ctx, session)
 
     rows = records(log)
@@ -59,10 +61,10 @@ async def test_each_tool_call_is_logged_with_decision_and_no_content(tmp_path):
 
 @pytest.mark.asyncio
 async def test_subagent_calls_are_logged_under_their_own_agent_name(tmp_path):
-    lead = AgentContext(workdir=tmp_path, model=FakeModel(), permissions=PermissionEngine(tmp_path))
-    lead.audit = AuditLog(tmp_path / "audit.jsonl")
+    lead = make_agent(tmp_path, FakeModel())
+    lead.services.audit = AuditLog(tmp_path / "audit.jsonl")
     child = lead.spawn_child("helper", model=FakeModel(call("Glob", {"pattern": "*.txt"}), text("ok")))
-    assert child.audit is lead.audit
+    assert child.services.audit is lead.services.audit
     await run(child, Session.create(tmp_path, persist=False))
     assert [(r["agent"], r["tool"]) for r in records(tmp_path / "audit.jsonl")] == [("helper", "Glob")]
 
@@ -72,8 +74,8 @@ async def test_write_failure_is_reported_once_and_does_not_stop_the_agent(tmp_pa
     blocker = tmp_path / "blocker"
     blocker.write_text("file, not a folder", encoding="utf-8")
     model = FakeModel(call("Glob", {"pattern": "*"}, "c1"), call("Glob", {"pattern": "*"}, "c2"), text("ok"))
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path))
-    ctx.audit = AuditLog(blocker / "audit.jsonl")
+    ctx = make_agent(tmp_path, model)
+    ctx.services.audit = AuditLog(blocker / "audit.jsonl")
     events = await run(ctx, Session.create(tmp_path, persist=False))
     notices = [e.text for e in events if isinstance(e, ev.Notice) and "稽核紀錄寫入失敗" in e.text]
     assert len(notices) == 1
@@ -98,9 +100,9 @@ def test_audit_log_comes_only_from_the_managed_file(tmp_path, monkeypatch):
     managed = tmp_path / "managed-settings.json"
     managed.write_text(json.dumps({"auditLog": {"path": str(tmp_path / "corp-{user}.jsonl")}}), encoding="utf-8")
     monkeypatch.setattr("penna.context.settings.managed_settings_path", lambda: managed)
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
-    ctx, _s, _cfg = build(parse_args(["--workdir", str(work)]), Console(file=io.StringIO()))
-    assert isinstance(ctx.audit, AuditLog) and ctx.audit.path.name.startswith("corp-")
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
+    ctx, _cfg = build(parse_args(["--workdir", str(work)]), Console(file=io.StringIO()))
+    assert isinstance(ctx.services.audit, AuditLog) and ctx.services.audit.path.name.startswith("corp-")
 
 
 @pytest.mark.parametrize("command, leaked", [
@@ -131,10 +133,9 @@ async def test_interrupted_call_is_still_logged(tmp_path):
         return "never"
 
     model = FakeModel(call("Slow", {"command": "long job"}), text("x"))
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine.from_strings(tmp_path, "default",
-                                                                                              allow=["Slow"]))
-    ctx.tools.add(Tool("Slow", "", obj({"command": {"type": "string"}}), slow, kind="bash"))
-    ctx.audit = AuditLog(tmp_path / "audit.jsonl")
+    ctx = make_agent(tmp_path, model, mode="default", permissions=PermissionEngine.from_strings(allow=["Slow"]))
+    ctx.scope.tools.add(Tool("Slow", "", obj({"command": {"type": "string"}}), slow, kind="bash"))
+    ctx.services.audit = AuditLog(tmp_path / "audit.jsonl")
     task = asyncio.create_task(run(ctx, Session.create(tmp_path, persist=False)))
     await asyncio.wait_for(started.wait(), 5)
     task.cancel()
@@ -151,7 +152,7 @@ def test_required_audit_log_that_cannot_be_written_stops_startup(tmp_path, monke
     managed.write_text(json.dumps({"auditLog": {"path": str(blocker / "a.jsonl"), "required": True}}),
                        encoding="utf-8")
     monkeypatch.setattr("penna.context.settings.managed_settings_path", lambda: managed)
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     with pytest.raises(SystemExit, match="稽核紀錄"):
         build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
 
@@ -161,20 +162,20 @@ def test_startup_record_and_optional_log_failure_only_warns(tmp_path, monkeypatc
     managed.write_text(json.dumps({"auditLog": str(tmp_path / "a.jsonl"), "config": {"profile": "office"}}),
                        encoding="utf-8")
     monkeypatch.setattr("penna.context.settings.managed_settings_path", lambda: managed)
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
     [row] = records(tmp_path / "a.jsonl")
     assert row["event"] == "start" and row["profile"] == "office"
 
 
 def test_invalid_agent_profile_warns(tmp_path, monkeypatch):
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     monkeypatch.setenv("AGENT_PROFILE", "Sales")
     console = Console(file=io.StringIO())
-    _ctx, _s, cfg = build(parse_args(["--workdir", str(tmp_path)]), console)
+    _ctx, cfg = build(parse_args(["--workdir", str(tmp_path)]), console)
     assert cfg.profile == "coding" and "AGENT_PROFILE=Sales" in console.file.getvalue()
     monkeypatch.setenv("AGENT_PROFILE", "Office")
-    _ctx, _s, cfg = build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
+    _ctx, cfg = build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
     assert cfg.profile == "office"
 
 
@@ -227,8 +228,8 @@ async def test_required_log_that_fails_mid_session_blocks_later_calls(tmp_path):
     blocker = tmp_path / "blocker"
     blocker.write_text("file, not a folder", encoding="utf-8")
     model = FakeModel(call("Glob", {"pattern": "*"}, "c1"), call("Glob", {"pattern": "*"}, "c2"), text("ok"))
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path))
-    ctx.audit = AuditLog(blocker / "audit.jsonl", required=True)
+    ctx = make_agent(tmp_path, model)
+    ctx.services.audit = AuditLog(blocker / "audit.jsonl", required=True)
     events = await run(ctx, Session.create(tmp_path, persist=False))
     results = {e.tool_call_id: e for e in events if isinstance(e, ev.ToolResult)}
     assert not results["c1"].is_error

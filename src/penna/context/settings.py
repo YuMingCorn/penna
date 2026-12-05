@@ -327,9 +327,9 @@ _CONFIG_ENDPOINT_KEYS = ("base_url", "api_key", "model")
 DETAIL_MAX_CHARS = 120
 
 
-def clean_detail(text: object) -> str:
+def clean_detail(text: str) -> str:
     """給人看的一行文字。專案檔案的內容不可信：控制字元與換行換成空白，過長就截短，網址裡的密碼遮掉。"""
-    one = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", mask_url_password(str(text))).split())
+    one = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", mask_url_password(text)).split())
     return one if len(one) <= DETAIL_MAX_CHARS else one[:DETAIL_MAX_CHARS - 1] + "…"
 
 

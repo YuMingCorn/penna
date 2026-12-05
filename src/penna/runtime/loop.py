@@ -7,7 +7,7 @@
 模型串流因重複迴圈中止（StreamDone finish_reason=repetition_abort）時，丟棄這一輪的工具呼叫、截斷重複的文字，
 送出 RepetitionWarning，然後以 error 結束。模型呼叫失敗而以 error 結束前跑 on_error hook（source="model"）。
 需要使用者確認時，先送出 PermissionRequest 事件，再 await `can_use_tool` 回呼；沒有回呼（非互動模式）就一律拒絕。
-模型用 AskUser 工具問使用者時，問題以 UserQuestion 事件送出並 await `ctx.ask_user` 回呼；沒有回呼（-p、背景子 agent）時
+模型用 AskUser 工具問使用者時，問題以 UserQuestion 事件送出並 await `agent.scope.ask_user` 回呼；沒有回呼（-p、背景子 agent）時
 AskUser 不送給模型，模型照樣呼叫它也立刻得到「沒有使用者可以回答」。
 中斷一律是取消這個產生器所在的 asyncio task：已完成的工具結果寫回對話，Done(stop_reason="interrupted") 只寫進存檔
 （產生器已被取消，送不出去），然後重新丟出 CancelledError。
@@ -18,258 +18,40 @@ on_stop hook 連續擋下達 max_stop_continuations 次仍不放行時，以 sto
 from __future__ import annotations
 
 import asyncio
-import itertools
 import json
 import time
-from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable
 
+from ..context.compact import (clear_old_tool_outputs, collect_kept, estimate_text, estimate_tokens,
+                               is_context_overflow, kept_context, merge_kept, parse_kept, select_recent_tail,
+                               shorten_message, shrink_for_summary, summarize, summary_message)
+from ..context.session import Session
+from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error
+from ..model.dialect import WindowFact
 from ..runtime import events as ev
+from ..runtime.agent import Agent
+from ..runtime.executor import (EventQueue, Forwarded, PermissionResult, StreamingToolExecutor, ToolCallState,
+                                _shown_path)
+from ..runtime.hooks import HookOrigin, ask_model
+from ..runtime.trace import engine_label, model_label, trace_stream, traced
 
 # 中斷時寫進對話：否則下一個問題前面留著一個沒回答的問題，模型會先把使用者已經停掉的回答重寫一遍
 INTERRUPTED_NOTE = "Interrupted: the user stopped this answer before it finished. Do not continue it unless the user asks."
 
 
-def _note_interruption(session) -> None:
+def _note_interruption(session: Session) -> None:
     """中斷時在對話裡記下使用者停止了；最後的回答已經完整寫進對話時不記（那個回答沒有被中斷）。"""
     last = session.messages[-1] if session.messages else {}
     if last.get("role") == "assistant" and not last.get("tool_calls"):
         return
     session.append({"role": "assistant", "content": INTERRUPTED_NOTE})
-from ..context.config import DEFAULT_LANGUAGE
-from ..context.project import ProjectContext
-from ..context.state import STATE
-from ..task.store import TaskStore
-from ..context.compact import (CompactionConfig, clear_old_tool_outputs, collect_kept, estimate_text, estimate_tokens,
-                               is_context_overflow, kept_context, merge_kept, parse_kept, select_recent_tail,
-                               shorten_message, shrink_for_summary, summarize, summary_message)
-from ..runtime.trace import model_label, trace_stream, traced
-from ..runtime.trace import engine_label
-from ..runtime.executor import (DEFAULT_QUEUE_MAXSIZE, EventQueue, Forwarded, PermissionResult,
-                                StreamingToolExecutor, ToolCallState, _shown_path)
-from ..runtime.hooks import HookDispatcher, HookOrigin, ask_model
-from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error
-from ..model.dialect import WindowFact
-from ..permission.engine import PermissionEngine
-from ..context.prompt import mode_blocks, system_blocks
-from ..context.session import Session
-from ..runtime.usage import UsageLedger
-from ..tools import ToolRegistry, apply_profile, default_tools
-from ..tools.bash import JobManager
 
-if TYPE_CHECKING:
-    from ..task.runner import BackgroundTaskRunner
 
-__all__ = ["AgentContext", "AskUserFn", "CanUseTool", "EventQueue", "PermissionResult", "StreamingToolExecutor", "compact_now",
+__all__ = ["CanUseTool", "EventQueue", "PermissionResult", "StreamingToolExecutor", "compact_now",
            "inject_turn_inputs", "install_hook_runners", "query"]
 
-DEFAULT_MAX_DEPTH = 3
 CanUseTool = Callable[[ev.PermissionRequest], Awaitable[PermissionResult]]
-AskUserFn = Callable[[ev.UserQuestion], Awaitable[list[ev.QuestionAnswer] | None]]   # 每題一個回答；None = 全都沒有回答
-_TASK_OWNER_IDS = itertools.count(1)
-
-
-@dataclass
-class AgentContext:
-    workdir: Path
-    model: ModelClient
-    tools: ToolRegistry = field(default_factory=default_tools)
-    permissions: PermissionEngine | None = None
-    jobs: JobManager = field(default_factory=JobManager)
-    agent_name: str = "lead"
-    max_turns: int = 100
-    system_prompt_extra: str = ""
-    compaction: CompactionConfig = field(default_factory=CompactionConfig)
-    hooks: HookDispatcher | None = None
-    project: ProjectContext | None = None
-    tasks: TaskStore | None = None
-    browser: object | None = None
-    max_stop_continuations: int = 3
-    steer: Callable[[], list[str]] | None = None
-    ask_user: AskUserFn | None = None    # AskUser 工具的答案來源；None（例如 -p 單次執行）= 沒有使用者可以回答，也不送這個工具給模型
-    worktrees: object | None = None
-    language: str = DEFAULT_LANGUAGE
-    profile: str = "coding"
-    guards: dict = field(default_factory=dict)   # context.config.profile_guards(cfg)：app 建立；trace 的 request 紀錄它
-    memory_select: bool = True           # false = 每次請求前不挑記憶（沒有那一次模型呼叫、沒有 <selected-memories>），索引照舊
-    audit: object | None = None
-    usage: UsageLedger = field(default_factory=UsageLedger)
-    checkpoints: object | None = None
-    model_pool: object | None = None
-    mcp: object | None = None
-    depth: int = 0                       # 0 = lead；子 agent 每往下一層 +1
-    max_depth: int = DEFAULT_MAX_DEPTH   # Agent 工具最多能遞迴到這一層（含）
-    event_queue_maxsize: int = DEFAULT_QUEUE_MAXSIZE
-    background_tasks: "BackgroundTaskRunner | None" = None
-    task_owner: str = ""                 # 背景任務的 owner 鍵；留空時自動產生（見 __post_init__）
-    _owns_background_tasks: bool = field(default=False, init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        self.workdir = Path(self.workdir).resolve()
-        if not self.task_owner:
-            # lead 用自己的名字；子 agent 加流水號，同名的子 agent 不會共用背景任務通知佇列
-            self.task_owner = self.agent_name if self.depth == 0 else f"{self.agent_name}#{next(_TASK_OWNER_IDS)}"
-        if self.permissions is None:
-            self.permissions = PermissionEngine(self.workdir)
-        if self.hooks is None:   # 子 agent 與 worktree 共用 lead 的 HookDispatcher，專案目錄維持 lead 的
-            self.hooks = HookDispatcher(self.workdir)
-        apply_profile(self.tools, self.profile)
-
-    def window_tokens(self) -> int:
-        """這個 agent 的模型現在的上下文視窗（tokens）。模型沒有視窗事實（測試用的假模型）時回 0。
-        視窗是模型節點的事實，不是全域設定：子 agent 各自讀自己節點的值。"""
-        fact = getattr(self.model, "window", None)
-        return fact.tokens if isinstance(fact, WindowFact) else 0
-
-    def effective_compaction(self) -> CompactionConfig:
-        """現在生效的壓縮門檻：同一套比例與封頂，套在這個 agent 的模型現在的視窗上。
-        每次用到才算，所以探測結果、換節點、使用者改視窗之後不用另外「重算」。固定值的設定（沒有 policy）原樣回傳。"""
-        return self.compaction.at_window(self.window_tokens())
-
-    def set_profile(self, profile: str) -> None:
-        """換助理類型（/config set profile）：系統提示與要送給模型的工具一起換。"""
-        self.profile = profile
-        apply_profile(self.tools, profile)
-
-    def use_tasks(self, store: TaskStore, reminder_every: int = 3) -> None:
-        """掛上任務清單：註冊 TaskCreate/TaskUpdate/TaskList/TaskGet 與內建的任務提醒 hook。"""
-        from ..tools.tasks import task_reminder_hook, task_tools
-        self.tasks = store
-        self.tools.add(*task_tools(store))
-        if reminder_every > 0:
-            self.hooks.add("after_tool", task_reminder_hook(store, reminder_every), name="task_reminder")
-
-    def use_browser(self, session=None) -> None:
-        """註冊 Browser 工具（Playwright 在第一次使用時才啟動）。"""
-        from ..tools.browser import BrowserSession, browser_tool
-        self.browser = session or BrowserSession()
-        self.tools.add(browser_tool(self.browser))
-
-    async def aclose(self) -> None:
-        """釋放資源：瀏覽器、MCP 伺服器、背景任務（lead 或自己建立執行器的 agent 才收）、背景工作。"""
-        if self.browser is not None:
-            await self.browser.close()
-        if self.mcp is not None:
-            await self.mcp.close_all()
-        if self.background_tasks is not None and (self.depth == 0 or self._owns_background_tasks):
-            await self.background_tasks.shutdown()
-        pool_close = getattr(self.model_pool, "aclose", None) if self.depth == 0 else None   # 模型池是 lead 的，子 agent 不收
-        if pool_close is not None:
-            await pool_close()   # 取消背景的再探測，關閉時不留任務
-        await self.jobs.shutdown()
-
-    def ensure_background_tasks(self) -> "BackgroundTaskRunner":
-        """取得背景任務執行器；還沒有就建立一個並記下由這個 agent 擁有（aclose 時由它關閉）。"""
-        if self.background_tasks is None:
-            from ..task.runner import BackgroundTaskRunner
-            self.background_tasks = BackgroundTaskRunner()
-            self._owns_background_tasks = True
-        return self.background_tasks
-
-    def use_worktrees(self, manager) -> None:
-        """isolation=worktree 的任務在認領時建立 git worktree；註冊 MergeTaskWorktree（lead 專用）。"""
-        from ..tools.worktree import merge_tool
-        self.worktrees = manager
-        if self.tasks is not None:
-            self.tools.add(merge_tool(manager, self.tasks))
-
-    def for_workdir(self, workdir: Path, note: str = "") -> "AgentContext":
-        """同一個 agent 換到另一個工作目錄（worktree）的複本：權限引擎也換工作區，其餘共用。"""
-        new_workdir = Path(workdir).resolve()
-        extra = "\n\n".join(x for x in (self.system_prompt_extra, note) if x) if note else self.system_prompt_extra
-        return replace(
-            self,
-            workdir=new_workdir,
-            permissions=replace(self.permissions, workdir=new_workdir),
-            system_prompt_extra=extra,
-        )
-
-    def spawn_child(
-        self,
-        agent_name: str,
-        *,
-        model: ModelClient | None = None,
-        tools: ToolRegistry | None = None,
-        exclude_tools: set[str] | None = None,
-        permissions: PermissionEngine | None = None,
-        max_turns: int | None = None,
-        system_prompt_extra: str = "",
-    ) -> "AgentContext":
-        """派生子 agent 的上下文，共用 hooks、任務、瀏覽器、帳本、模型池與背景工作。
-        depth 加一；max_depth 與 event_queue_maxsize 沿用。"""
-        if tools is None:
-            if exclude_tools:
-                tools = ToolRegistry().add(*(t for t in self.tools.tools.values() if t.name not in exclude_tools))
-            else:
-                tools = self.tools
-        return AgentContext(
-            workdir=self.workdir,
-            model=model if model is not None else self.model,
-            tools=tools,
-            permissions=permissions if permissions is not None else self.permissions,
-            jobs=self.jobs,
-            agent_name=agent_name,
-            max_turns=self.max_turns if max_turns is None else max_turns,
-            system_prompt_extra=system_prompt_extra,
-            compaction=replace(self.compaction),
-            hooks=self.hooks,
-            project=self.project,
-            tasks=self.tasks,
-            browser=self.browser,
-            ask_user=self.ask_user,
-            worktrees=self.worktrees,
-            language=self.language,
-            profile=self.profile,
-            guards=self.guards,
-            memory_select=self.memory_select,
-            audit=self.audit,
-            usage=self.usage,
-            model_pool=self.model_pool,
-            depth=self.depth + 1,
-            max_depth=self.max_depth,
-            event_queue_maxsize=self.event_queue_maxsize,
-            background_tasks=self.background_tasks,
-        )
-
-    def hides_tool(self, tool) -> bool:
-        """這個工具不送給模型：被沒有範圍的 deny 規則整個擋掉，或它要有人回答（AskUser）而這個 agent 沒有回答者。
-        只管送給模型的清單；模型照樣呼叫時由工具自己回覆（AskUser 回「沒有使用者可以回答」）。"""
-        if tool.needs_user and self.ask_user is None:
-            return True
-        return self.permissions is not None and self.permissions.hidden(tool)
-
-    def enable_subagents(self, max_turns: int = 50) -> None:
-        from ..task.subagent import agent_tool
-        self.tools.add(agent_tool(max_turns))
-
-    def use_project(self, project: ProjectContext) -> None:
-        """掛上專案上下文，並註冊 Skill 與 Memory 工具。"""
-        from ..tools.project import project_tools
-        self.project = project
-        self.tools.add(*project_tools(project))
-
-    def system_prompt_blocks(self) -> list[tuple[str, str]]:
-        """系統提示拆成 (區塊名稱, 文字)，給 /context 逐區塊估 token。
-        `system_prompt()` 就是把它們用空行串起來，兩者輸出逐字相同。
-
-        順序照「多久變一次」由慢到快排，本機伺服器的 KV cache 靠前綴比對：
-        固定的指令與環境 → 專案說明檔、Skill、記憶索引 → 額外上下文
-        → 延遲載入工具目錄（ToolSearch 啟用工具時會縮短）→ 權限模式（/mode 會改）。"""
-        blocks = system_blocks(self.workdir, self.permissions.mode, "", language=self.language,
-                               profile=self.profile, with_mode=False)
-        if self.project:
-            blocks += self.project.section_texts(tool_names=self.tools.names())
-        if self.system_prompt_extra.strip():
-            blocks.append(("額外上下文（system_prompt_extra）", self.system_prompt_extra.strip()))
-        deferred = self.tools.deferred_catalog(self.hides_tool)
-        if deferred:
-            names = ", ".join(tname for tname, _ in deferred)
-            blocks.append(("延遲載入工具目錄", f"<deferred-tools>Load via ToolSearch: {names}</deferred-tools>"))
-        return blocks + mode_blocks(self.permissions.mode)
-
-    def system_prompt(self) -> str:
-        return "\n\n".join(text for _, text in self.system_prompt_blocks())
 
 
 def _notice_text(notices) -> str:
@@ -291,10 +73,11 @@ def _background_task_text(records) -> str:
     return "\n".join(parts)
 
 
-def _task_state(ctx: "AgentContext") -> str:
+def _task_state(agent: Agent) -> str:
     """壓縮時保留的任務狀態：有未完成任務才附上。"""
+    tasks = agent.services.tasks
     try:
-        return ctx.tasks.render() if ctx.tasks is not None and ctx.tasks.open_count() else ""
+        return tasks.render() if tasks is not None and tasks.open_count() else ""
     except OSError:
         return ""
 
@@ -306,49 +89,53 @@ def _steer_text(lines) -> str:
     return "<user-steering>\n" + "\n".join(lines) + "\n</user-steering>"
 
 
-def _drain_steer(ctx: "AgentContext") -> list[str]:
+def _drain_steer(agent: Agent) -> list[str]:
     """取出累積的中途輸入。實作（CLI 的佇列）必須是非阻塞的，而且不能吞掉 EOF 記號。"""
-    if ctx.steer is None:
+    steer = agent.scope.steer
+    if steer is None:
         return []
     try:
-        return [x.strip() for x in ctx.steer() if x and x.strip()]
+        return [x.strip() for x in steer() if x and x.strip()]
     except Exception:  # noqa: BLE001  輸入層壞了不能讓整個請求掛掉
         return []
 
 
-def _hook_model(ctx: AgentContext) -> Any:
+def _hook_model(agent: Agent) -> ModelClient:
     """給 prompt hook 與記憶挑選用的小模型：有模型池時用 classifier 角色，否則用 agent 自己的模型。"""
-    pool = ctx.model_pool
-    return pool.failover(pool.for_role("classifier")) if pool is not None else ctx.model
+    pool = agent.services.model_pool
+    return pool.failover(pool.for_role("classifier")) if pool is not None else agent.scope.model
 
 
-def install_hook_runners(ctx: AgentContext) -> None:
+def install_hook_runners(agent: Agent) -> None:
     """裝上 prompt 類型 hook 的預設執行者（已有就不動）：用小模型串流一次，模型呼叫記進觸發 hook 的對話的 trace。"""
-    hooks = ctx.hooks
-    if hooks is not None and hooks.prompt_runner is None:
+    hooks = agent.services.hooks
+    if hooks.prompt_runner is None:
         async def prompt_runner(prompt: str) -> str:
-            return await ask_model(_hook_model(ctx), prompt,   # ask_model 自己把模型包進 judge trace
-                                   lambda u: ctx.usage.call("hook", u.prompt_tokens, u.completion_tokens, u.cached_tokens))
+            usage = agent.scope.usage.root().child("hook")
+            return await ask_model(_hook_model(agent), prompt,   # ask_model 自己把模型包進 judge trace
+                                   lambda u: usage.call(u.prompt_tokens, u.completion_tokens, u.cached_tokens))
         hooks.prompt_runner = prompt_runner
 
 
-async def _select_memories(ctx: AgentContext, session: Session, prompt: str) -> tuple[str, list[ev.Event]]:
+async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Event]]:
     """有記憶時才挑出和這次輸入相關的幾則，回傳 <selected-memories> 區塊與 MemorySelected 事件。
     有模型池時用 classifier 角色挑；沒有時只用關鍵字評分，不多打一次模型。
-    ctx.memory_select 是 false 時整段略過（連 always_load 的也不送）：模型看系統提示裡的記憶索引，要全文自己讀。"""
-    if not ctx.memory_select:
+    agent.config.memory_select 是 false 時整段略過（連 always_load 的也不送）：模型看系統提示裡的記憶索引，要全文自己讀。"""
+    if not agent.config.memory_select:
         return "", []
-    entries = list(getattr(ctx.project, "memories", None) or []) if ctx.project is not None else []
+    project = agent.services.project
+    entries = list(getattr(project, "memories", None) or []) if project is not None else []
     if not entries or not prompt.strip():
         return "", []
     from ..context.memory import render_selected_memories, select_relevant_memories
-    pool = ctx.model_pool
+    pool = agent.services.model_pool
     model = pool.failover(pool.for_role("classifier")) if pool is not None else None
-    selection = await select_relevant_memories(entries, prompt, traced(model, session, "memory_select", ctx.agent_name))
+    selection = await select_relevant_memories(entries, prompt,
+                                               traced(model, agent.scope.session, "memory_select", agent.scope.name))
     picked = selection.entries
     if not picked:
         return "", []
-    STATE.inc_telemetry("memories_selected", len(picked))
+    agent.scope.usage.count("memories_selected", len(picked))
     block = render_selected_memories(picked)
     memories = [{"scope": m.scope, "slug": m.slug, "name": m.name, "path": str(m.path)} for m in picked]
     return block, [ev.MemorySelected(memories=memories, candidates=len(entries), method=selection.method)]
@@ -374,25 +161,27 @@ class _Tokens:
         return est
 
 
-def _output_path_for(ctx: AgentContext, session: Session):
+def _output_path_for(agent: Agent) -> Callable[[str], str] | None:
     """清除佔位字用：tool_call_id → 完整輸出檔（給模型看的路徑；在工作目錄內用相對路徑）。沒有 trace 就不給。"""
-    trace = session.trace
+    trace = agent.scope.session.trace
     if trace is None:
         return None
+    name, workdir = agent.scope.name, agent.scope.workdir
 
     def path_for(call_id: str) -> str:
-        full = trace.output_path(ctx.agent_name, call_id)
-        return _shown_path(Path(full), ctx.workdir) if full else ""
+        full = trace.output_path(name, call_id)
+        return _shown_path(Path(full), workdir) if full else ""
     return path_for
 
 
-def _record_sources(ctx: AgentContext, session: Session) -> str:
+def _record_sources(agent: Agent) -> str:
     """摘要標頭裡的一句話：壓縮前的原始紀錄在哪裡（對話存檔、trace），模型缺細節時可以自己讀。不存檔就是空字串。"""
+    session, workdir = agent.scope.session, agent.scope.workdir
     parts = []
     if session.persist:
-        parts.append(f"the conversation file {_shown_path(Path(session.path), ctx.workdir)}")
+        parts.append(f"the conversation file {_shown_path(Path(session.path), workdir)}")
     if session.trace is not None:
-        parts.append(f"the trace directory {_shown_path(Path(session.trace.root), ctx.workdir)} "
+        parts.append(f"the trace directory {_shown_path(Path(session.trace.root), workdir)} "
                      "(full tool outputs and model requests)")
     if not parts:
         return ""
@@ -411,7 +200,7 @@ def _contains_text(messages: list[dict], text: str) -> bool:
     return False
 
 
-def truncation_notice(ctx: AgentContext, model: Any, messages: list[dict], schemas: list[dict],
+def truncation_notice(agent: Agent, model: Any, messages: list[dict], schemas: list[dict],
                       usage: ev.Usage) -> ev.Notice | None:
     """疑似被引擎截斷：本機估計送出的提示比引擎實際的視窗大，引擎回報處理的 prompt_tokens 卻沒超過視窗。
     只警告，不自動壓縮（本機估計對中文與程式碼有誤差）。只在視窗來自引擎回報的精確值時檢查；每個節點每個會話一次。"""
@@ -419,30 +208,32 @@ def truncation_notice(ctx: AgentContext, model: Any, messages: list[dict], schem
     if not isinstance(fact, WindowFact) or fact.source != "engine" or not fact.engine_tokens or usage.prompt_tokens <= 0:
         return None
     key = f"{getattr(model, 'base_url', '')}|{getattr(model, 'name', '')}"
-    if key in ctx.usage.truncation_warned or usage.prompt_tokens > fact.engine_tokens:
+    warned = agent.scope.usage.root().truncation_warned
+    if key in warned or usage.prompt_tokens > fact.engine_tokens:
         return None
     sent = estimate_tokens(messages) + estimate_text(json.dumps(schemas, ensure_ascii=False))
     if sent <= fact.engine_tokens:
         return None
-    ctx.usage.truncation_warned.add(key)
+    warned.add(key)
     return ev.Notice(text=f"疑似被引擎截斷：送出約 {sent} tokens，引擎只處理了 {usage.prompt_tokens}。"
                           f"引擎的視窗是 {fact.engine_tokens}；請用 /compact 壓縮對話，或調大伺服器的視窗（/model ctx）。")
 
 
-async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt: str,
+async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
                    force_reason: str | None = None, extra: str = "") -> AsyncIterator[ev.Event]:
     """依門檻（或 force_reason="overflow" 時強制）壓縮。產生 Compaction 事件。"""
-    cfg = ctx.effective_compaction()
-    system = ctx.system_prompt()
+    session, name = agent.scope.session, agent.scope.name
+    cfg = agent.effective_compaction()
+    system = agent.system_prompt()
     before = tokens.current(system, session.messages)
     reason = force_reason or "threshold"
     if not force_reason and before < cfg.clear_at:
         return
     if not force_reason and before < cfg.summarize_at:
         yield ev.CompactionStarted(kind="clear", reason=reason, tokens_before=before)
-        cleared = clear_old_tool_outputs(session.messages, cfg.keep_tool_results, _output_path_for(ctx, session))
+        cleared = clear_old_tool_outputs(session.messages, cfg.keep_tool_results, _output_path_for(agent))
         if cleared and session.trace is not None:
-            session.trace.record("compaction_cleared", agent=ctx.agent_name, tool_call_ids=cleared)
+            session.trace.record("compaction_cleared", agent=name, tool_call_ids=cleared)
         tokens.reset()
         after = tokens.current(system, session.messages)
         yield ev.CompactionDone(kind="clear", tokens_before=before, tokens_after=after,
@@ -452,16 +243,16 @@ async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt:
         before = after
 
     yield ev.CompactionStarted(kind="summary", reason=reason, tokens_before=before)
-    ctx.usage.compaction()
+    agent.scope.usage.compaction()
     originals = session.model_messages()   # Skill 全文與 AskUser 回答要從原始訊息取（下面的清除與截短會動到副本）
     msgs = [dict(m) for m in originals]
     # protect=()：Skill、AskUser 的舊結果在摘要的輸入裡也清成佔位字（原文另外帶進標頭，摘要不必再讀一遍）
-    clear_old_tool_outputs(msgs, 0 if reason == "overflow" else cfg.keep_tool_results, _output_path_for(ctx, session),
+    clear_old_tool_outputs(msgs, 0 if reason == "overflow" else cfg.keep_tool_results, _output_path_for(agent),
                            protect=())
     detail = ""
-    pool = ctx.model_pool
-    compact_model = traced(pool.failover(pool.for_role("compact")) if pool is not None else ctx.model,
-                           session, "compact", ctx.agent_name)
+    pool = agent.services.model_pool
+    compact_model = traced(pool.failover(pool.for_role("compact")) if pool is not None else agent.scope.model,
+                           session, "compact", name)
     overflow = reason == "overflow"
     if overflow:   # 原本的內容放不進上下文：過長的訊息先截成頭尾，尾段才放得進較小的預算
         msgs = [shorten_message(m) for m in msgs]
@@ -479,7 +270,7 @@ async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt:
     import httpx
     try:
         text = await summarize(compact_model, system, to_summarize, extra,
-                               on_usage=lambda p, c: ctx.usage.call(ctx.agent_name, p, c))
+                               on_usage=lambda p, c: agent.scope.usage.call(p, c))
     except asyncio.CancelledError:
         raise
     except (httpx.HTTPError, OSError, RuntimeError, ValueError) as e:
@@ -487,7 +278,7 @@ async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt:
         detail = f"摘要失敗，已捨棄較早的對話（保留最近 {len(tail)} 則訊息）：{type(e).__name__}"
     # 目前的請求原文一定要留著：尾段裡沒有它（例如尾段從背景通知或 stop hook 回饋開始）就寫進摘要標頭
     request = "" if _contains_text(tail, prompt) else prompt
-    sources = _record_sources(ctx, session)
+    sources = _record_sources(agent)
     # 每個 Skill 的最新全文與每一筆 AskUser 的問答原文：接上前一次標頭帶的。尾段裡原文還完整看得到的不重複帶
     # （尾段是清除、截短之後的副本：那邊已被換成佔位字或截短的，原文照帶）；目前的請求已逐字在標頭裡的 /<名稱> 內文也不重複。
     # 預算是摘要預算的四分之一（溢位時摘要預算減半），放不下就丟並留一行指向完整原文
@@ -496,8 +287,8 @@ async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt:
                if in_tail.get(item.slot) != item.text
                and not (request and item.kind == "skill" and not item.call_id and item.text in request)]
     kept_budget = (cfg.summarize_at // 2 if overflow else cfg.summarize_at) // 4
-    kept = kept_context(carried, kept_budget, _output_path_for(ctx, session), sources)
-    header = summary_message(text, request, _task_state(ctx), sources, kept)
+    kept = kept_context(carried, kept_budget, _output_path_for(agent), sources)
+    header = summary_message(text, request, _task_state(agent), sources, kept)
     if tail and tail[0].get("role") != "user":
         new = [header, *tail]   # 尾段從 assistant 的輪次開始：摘要自成一則 user 訊息，順序仍是 user、assistant
     elif tail:
@@ -513,49 +304,50 @@ async def _compact(ctx: AgentContext, session: Session, tokens: _Tokens, prompt:
     yield ev.CompactionDone(kind="summary", tokens_before=before, tokens_after=after, detail=detail)
 
 
-async def compact_now(ctx: AgentContext, session: Session, extra: str = "") -> AsyncIterator[ev.Event]:
+async def compact_now(agent: Agent, extra: str = "") -> AsyncIterator[ev.Event]:
     """手動壓縮（CLI 的 /compact）。extra：給摘要的額外指示。"""
-    async for e in _compact(ctx, session, _Tokens(), "",   # 沒有進行中的請求：摘要標頭不寫 <current-request>
+    session = agent.scope.session
+    async for e in _compact(agent, _Tokens(), "",   # 沒有進行中的請求：摘要標頭不寫 <current-request>
                             force_reason="manual", extra=extra):
-        e.agent = ctx.agent_name
+        e.agent = agent.scope.name
         session.record(e)
         yield e
 
 
-def _late_notices(ctx: AgentContext) -> list[ev.Notice]:
+def _late_notices(agent: Agent) -> list[ev.Notice]:
     """不在串流裡產生的通知：輔助呼叫的備援與斷路器、背景的再探測（視窗更新）。每一輪開始時取走並送出。
     沒有模型池的 agent（測試用的假模型）沒有這些通知。只有 lead（depth 0）取：池的佇列是整個池共用的，
     子 agent 或背景子 agent 的事件沒有人讀，讓它們取走就等於吞掉使用者該看到的通知。"""
-    drain = getattr(ctx.model_pool, "drain_notices", None)
-    return list(drain()) if drain is not None and ctx.depth == 0 else []
+    pool = agent.services.model_pool
+    return pool.drain_notices() if pool is not None and agent.scope.depth == 0 else []
 
 
 def inject_turn_inputs(
-    ctx: AgentContext,
-    session: Session,
+    agent: Agent,
     *,
     turn: int,
     prompt: str = "",
     memory_context: str = "",
 ) -> list[ev.Event]:
-    """取出背景工作通知與（非首輪的）中途指示，組成使用者訊息寫入 session。
+    """取出背景工作通知與（非首輪的）中途指示，組成使用者訊息寫入 agent.scope.session。
     memory_context（挑出的相關記憶）接在使用者輸入後面。"""
     events: list[ev.Event] = []
-    notices = ctx.jobs.drain(ctx.agent_name)
+    services, scope = agent.services, agent.scope
+    notices = services.jobs.drain(scope.name)
     for n in notices:
         events.append(ev.BackgroundJobDone(job_id=n.job_id, command=n.command, exit_code=n.exit_code))
-    finished = ctx.background_tasks.drain(ctx.task_owner) if ctx.background_tasks is not None else []
+    finished = services.background_tasks.drain(scope.task_owner)
     for r in finished:
         events.append(ev.Notice(text=f"背景任務 {r.id} {r.state}：{r.name}"))
     steers: list[str] = []
     if turn > 0:
-        steers = _drain_steer(ctx)
+        steers = _drain_steer(agent)
         for s in steers:
             events.append(ev.SteeringInjected(text=s, turn=turn))
     content = "\n\n".join(x for x in (_notice_text(notices), _background_task_text(finished),
                                       _steer_text(steers), prompt, memory_context) if x)
     if turn == 0 or content:
-        session.append({"role": "user", "content": content})
+        scope.session.append({"role": "user", "content": content})
     return events
 
 
@@ -579,9 +371,12 @@ def _repetition_warning(alert: Any) -> ev.RepetitionWarning:
                                 reason=str(getattr(alert, "reason", "") or REPETITION_ABORT))
 
 
-async def query(prompt: str, *, ctx: AgentContext, session: Session,
-                can_use_tool: CanUseTool | None = None) -> AsyncIterator[ev.Event]:
-    name = ctx.agent_name
+async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = None) -> AsyncIterator[ev.Event]:
+    """跑一次使用者請求。對話是 agent.scope.session；agent.config 在每個用到的地方才讀，所以執行中改設定（例如權限模式）
+    下一次判定就看得到。"""
+    session = agent.scope.session
+    scope, services = agent.scope, agent.services
+    name = scope.name
     usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "last_prompt_tokens": 0}
     final_text, turns, stop = "", 0, "end_turn"
     details: dict[str, Any] = {}      # 給 make_terminal 的欄位（reason、message、max_turns…）
@@ -591,9 +386,9 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
     stop_continuations = 0
     request_started = time.perf_counter()
     executor: StreamingToolExecutor | None = None
-    origin = HookOrigin(session, name, ctx.depth)
+    origin = HookOrigin(session, name, scope.depth)
     ordered: list[ToolCallState] = []     # 最近一輪的呼叫；取消時要把已有結果的寫進對話
-    install_hook_runners(ctx)
+    install_hook_runners(agent)
 
     def out(e: ev.Event) -> ev.Event:
         e.agent = name
@@ -605,46 +400,47 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
         if c.result.is_error:
             key = (c.name, c.raw_args)
             failures[key] = failures.get(key, 0) + 1
-            if failures[key] >= ctx.compaction.repeat_failure_limit:
+            if failures[key] >= agent.config.compaction.repeat_failure_limit:
                 content += (f"\n\n[penna] This exact call has failed {failures[key]} times. "
                             "Do not repeat it; try a different approach or ask the user.")
         return {"role": "tool", "tool_call_id": c.id, "content": content}
 
     session.repair()
     if session.trace is not None:
-        session.trace.record("request", agent=name, depth=ctx.depth, prompt=prompt, **model_label(ctx.model),
-                             permission_mode=ctx.permissions.mode, profile=ctx.profile, language=ctx.language,
-                             max_turns=ctx.max_turns, workdir=str(ctx.workdir), guards=ctx.guards,
-                             **engine_label(ctx.model))
-    memory_block, memory_events = await _select_memories(ctx, session, prompt)
+        cfg = agent.config
+        session.trace.record("request", agent=name, depth=scope.depth, prompt=prompt, **model_label(scope.model),
+                             permission_mode=cfg.mode, profile=cfg.profile, language=cfg.language,
+                             max_turns=cfg.max_turns, workdir=str(scope.workdir), guards=dict(cfg.guards),
+                             **engine_label(scope.model))
+    memory_block, memory_events = await _select_memories(agent, prompt)
     for e in memory_events:
         yield out(e)
-    for e in inject_turn_inputs(ctx, session, turn=0, prompt=prompt, memory_context=memory_block):
+    for e in inject_turn_inputs(agent, turn=0, prompt=prompt, memory_context=memory_block):
         yield out(e)
     cp_taken = [False]
     cp_label = prompt.strip().splitlines()[0][:60] if prompt.strip() else "turn"
 
     try:
         while True:
-            if turns >= ctx.max_turns:
-                stop, details = "max_turns", {"max_turns": ctx.max_turns}
-                yield out(ev.Notice(text=f"已達輪數上限 {ctx.max_turns}，停止。"))
+            if turns >= agent.config.max_turns:
+                stop, details = "max_turns", {"max_turns": agent.config.max_turns}
+                yield out(ev.Notice(text=f"已達輪數上限 {agent.config.max_turns}，停止。"))
                 break
-            budget = ctx.compaction.max_query_tokens
+            budget = agent.config.compaction.max_query_tokens
             used = usage_total["prompt_tokens"] + usage_total["completion_tokens"]
             if budget and used >= budget:
                 stop, details = "token_budget", {"used_tokens": used, "budget_tokens": budget}
                 yield out(ev.Notice(text=f"這次請求已用掉 {budget} tokens 的預算上限，停止。"))
                 break
             if turns:
-                for e in inject_turn_inputs(ctx, session, turn=turns):
+                for e in inject_turn_inputs(agent, turn=turns):
                     yield out(e)
-            for e in _late_notices(ctx):
+            for e in _late_notices(agent):
                 yield out(e)
-            async for e in _compact(ctx, session, tokens, prompt):
+            async for e in _compact(agent, tokens, prompt):
                 yield out(e)
-            messages = [{"role": "system", "content": ctx.system_prompt()}] + session.model_messages()
-            schemas = ctx.tools.schemas(include_deferred=False, hide=ctx.hides_tool)
+            messages = [{"role": "system", "content": agent.system_prompt()}] + session.model_messages()
+            schemas = scope.tools.schemas(include_deferred=False, hide=agent.hides_tool)
             yield out(ev.TurnStart(turn=turns))
             turns += 1
             turn_started = time.perf_counter()
@@ -660,20 +456,19 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
             sent_count = len(session.messages)
             got_output = False
             abort: ev.StreamDone | None = None
-            executor = StreamingToolExecutor(ctx.tools, ctx, ctx.hooks, ctx.permissions.check_async,
-                                             EventQueue(ctx.event_queue_maxsize), session=session,
+            executor = StreamingToolExecutor(scope.tools, agent, services.hooks,
+                                             emit=EventQueue(agent.config.event_queue_maxsize),
                                              can_use_tool=can_use_tool, turn=turns, cp_taken=cp_taken,
                                              cp_label=cp_label)
             try:
-                pool = ctx.model_pool
+                pool = services.model_pool
                 served: dict = {}   # 備援時由模型池填入實際回答的節點，model_call 才不會記成主節點
-                stream_model = getattr(pool, "stream_model", None)
-                if stream_model is not None:   # 每個角色（lead、子 agent、成員）的模型都走池的備援與斷路器；不在節點表裡的模型池直接呼叫
-                    event_stream = stream_model(ctx.model, messages, schemas, served)
+                if pool is not None:   # 每個角色（lead、子 agent、成員）的模型都走池的備援與斷路器；不在節點表裡的模型池直接呼叫
+                    event_stream = pool.stream_model(scope.model, messages, schemas, served)
                 else:
-                    event_stream = ctx.model.stream(messages, schemas)
+                    event_stream = scope.model.stream(messages, schemas)
                 if session.trace is not None:
-                    event_stream = trace_stream(session.trace, event_stream, agent=name, role="turn", model=ctx.model,
+                    event_stream = trace_stream(session.trace, event_stream, agent=name, role="turn", model=scope.model,
                                                 messages=messages, tools=schemas, full_request=False, served=served)
                 async for e in event_stream:
                     cut_notice: ev.Notice | None = None
@@ -698,10 +493,10 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                         usage_total["prompt_tokens"] += e.prompt_tokens
                         usage_total["completion_tokens"] += e.completion_tokens
                         usage_total["last_prompt_tokens"] = e.prompt_tokens
-                        ctx.usage.call(name, e.prompt_tokens, e.completion_tokens, e.cached_tokens)
+                        scope.usage.call(e.prompt_tokens, e.completion_tokens, e.cached_tokens)
                         if e.prompt_tokens:
                             tokens.report(e.prompt_tokens, sent_count)
-                        cut_notice = truncation_notice(ctx, served.get("model") or ctx.model, messages, schemas, e)
+                        cut_notice = truncation_notice(agent, served.get("model") or scope.model, messages, schemas, e)
                     got_output = True
                     yield out(e)
                     if cut_notice is not None:
@@ -713,13 +508,13 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                 if is_context_overflow(e) and not got_output and not overflow_retried:
                     overflow_retried = True
                     turns -= 1
-                    async for ce in _compact(ctx, session, tokens, prompt, force_reason="overflow"):
+                    async for ce in _compact(agent, tokens, prompt, force_reason="overflow"):
                         yield out(ce)
                     continue
                 stop = "error"
-                details = {"message": explain_model_error(e, str(getattr(ctx.model, "base_url", "") or ""))}
+                details = {"message": explain_model_error(e, str(getattr(scope.model, "base_url", "") or ""))}
                 yield out(ev.Error(message=details["message"]))
-                for he in await ctx.hooks.on_model_error(origin, details["message"]):
+                for he in await services.hooks.on_model_error(origin, details["message"]):
                     yield out(he)
                 break
 
@@ -728,7 +523,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                 await executor.cancel()
                 warning = _repetition_warning(abort.alert)
                 yield out(warning)
-                STATE.inc_telemetry("repetition_aborts")
+                scope.usage.count("repetition_aborts")
                 final_text = _cut_repetition("".join(text), warning.pattern if warning.channel == "text" else "")
                 note = (f"[penna] Output cut off: repeated {warning.channel} loop detected ({warning.reason}). "
                         "Any tool calls from this reply were discarded.")
@@ -739,15 +534,14 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                 session.append(msg)
                 tu = turn_usage()
                 turn_dur = time.perf_counter() - turn_started
-                ctx.usage.turn(name, tu, turns=turns, tool_calls=0, duration_s=turn_dur,
-                               stop_reason=REPETITION_ABORT)
+                scope.usage.turn(tu, turns=turns, tool_calls=0, duration_s=turn_dur, stop_reason=REPETITION_ABORT)
                 yield out(ev.TurnEnd(turn=turns - 1, stop_reason=REPETITION_ABORT,
                                      prompt_tokens=tu["prompt_tokens"], completion_tokens=tu["completion_tokens"],
                                      tool_calls=0, duration_s=turn_dur))
                 stop = "error"
                 details = {"message": f"{REPETITION_ABORT}: {warning.channel} loop "
                                       f"(x{warning.repeat_count}, {warning.reason})"}
-                for he in await ctx.hooks.on_model_error(origin, details["message"]):
+                for he in await services.hooks.on_model_error(origin, details["message"]):
                     yield out(he)
                 break
 
@@ -771,22 +565,21 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
             tu = turn_usage()
             turn_dur = time.perf_counter() - turn_started
             turn_stop = "tool_use" if ordered else "end_turn"
-            ctx.usage.turn(name, tu, turns=turns, tool_calls=len(ordered),
-                           duration_s=turn_dur, stop_reason=turn_stop)
+            scope.usage.turn(tu, turns=turns, tool_calls=len(ordered), duration_s=turn_dur, stop_reason=turn_stop)
             yield out(ev.TurnEnd(turn=turns - 1, stop_reason=turn_stop,
                                  prompt_tokens=tu["prompt_tokens"], completion_tokens=tu["completion_tokens"],
                                  tool_calls=len(ordered), duration_s=turn_dur))
 
             if not ordered:
-                verdict, hook_events = await ctx.hooks.on_stop(origin, stop_hook_active=stop_continuations > 0,
-                                                               final_text=final_text)
+                verdict, hook_events = await services.hooks.on_stop(origin, stop_hook_active=stop_continuations > 0,
+                                                                    final_text=final_text)
                 for e in hook_events:
                     yield out(e)
                 if verdict.kind == "stop":
                     stop, details = "hook_stop", {"reason": verdict.reason}
                     break
                 if verdict.kind == "continue":
-                    if stop_continuations < ctx.max_stop_continuations:
+                    if stop_continuations < agent.config.max_stop_continuations:
                         stop_continuations += 1
                         session.append({"role": "user", "content":
                                         f"<stop-hook-feedback>\n{verdict.reason or 'Continue working.'}\n</stop-hook-feedback>"})
@@ -797,7 +590,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                                              f"{verdict.reason or '（未提供理由）'}"))
                 break
 
-            ctx.usage.tools(name, len(ordered))
+            scope.usage.tools(len(ordered))
             async for e in executor.finish(ordered):
                 if isinstance(e, Forwarded):      # 子 agent 或工具送出的事件：保留原本的 agent
                     # 子 agent 的事件已由它自己寫進 trace（共用主對話的 trace）；工具以這個 agent 送出的才寫
@@ -806,7 +599,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
                 else:
                     yield out(e)
             if executor.started_early:
-                STATE.inc_telemetry("tools_started_early", executor.started_early)
+                scope.usage.count("tools_started_early", executor.started_early)
             hook_stop = executor.hook_stop
             for c in ordered:
                 session.append(tool_message(c))
@@ -826,7 +619,7 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
         session.repair()
         _note_interruption(session)
         duration = time.perf_counter() - request_started
-        ctx.usage.request(name, usage_total, turns, stop, duration_s=duration)
+        scope.usage.request(usage_total, turns, stop, duration_s=duration)
         try:     # 產生器已被取消，Done 送不出去：至少寫進存檔，讓紀錄有結尾
             done = ev.Done(final_text=final_text, stop_reason=stop, turns=turns, usage=usage_total,
                            duration_s=duration, terminal=ev.make_terminal(stop))
@@ -836,6 +629,6 @@ async def query(prompt: str, *, ctx: AgentContext, session: Session,
             pass
         raise
     duration = time.perf_counter() - request_started
-    ctx.usage.request(name, usage_total, turns, stop, duration_s=duration)
+    scope.usage.request(usage_total, turns, stop, duration_s=duration)
     yield out(ev.Done(final_text=final_text, stop_reason=stop, turns=turns, usage=usage_total,
                       duration_s=duration, terminal=ev.make_terminal(stop, **details)))

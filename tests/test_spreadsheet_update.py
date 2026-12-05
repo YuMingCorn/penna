@@ -12,13 +12,13 @@ from pathlib import Path
 
 import pytest
 
-from penna.permission.engine import PermissionEngine
 from penna.tools import ToolContext, default_tools
 from penna.tools.bash import JobManager
 from penna.tools.files import _read
 from penna.tools.spreadsheet import _write_spreadsheet, build_xlsx
 from penna.tools.spreadsheet_update import (UPDATE_APPLICATION, _locked_cells, _recalculate_on_open,
                                                     _update_spreadsheet, widen_columns)
+from .agent_factory import scoped_engine
 
 REPORT = Path(__file__).parent / "fixtures" / "documents" / "report.xlsx"
 SHEET = "xl/worksheets/sheet1.xml"
@@ -176,24 +176,24 @@ def test_calc_pr_is_added_in_schema_order_when_missing():
 def test_source_is_checked_like_a_read(tmp_path):
     tool = default_tools().get("UpdateSpreadsheet")
     args = {"source": "secret/pay.xlsx", "file_path": "out.xlsx", "cells": []}
-    eng = PermissionEngine.from_strings(tmp_path, "acceptEdits", deny=["Read(secret/**)"])
+    eng = scoped_engine(tmp_path, "acceptEdits", deny=["Read(secret/**)"])
     d = eng.check(tool, args)
     assert d.verdict == "deny" and "來源檔" in d.reason
-    eng = PermissionEngine.from_strings(tmp_path, "acceptEdits")
+    eng = scoped_engine(tmp_path, "acceptEdits")
     assert eng.check(tool, args).verdict == "allow"
     outside = dict(args, source=str(tmp_path.parent / "elsewhere.xlsx"))
     assert eng.check(tool, outside).verdict == "ask"
-    assert PermissionEngine.from_strings(tmp_path, "default").check(tool, args).verdict == "ask"
+    assert scoped_engine(tmp_path, "default").check(tool, args).verdict == "ask"
 
 
 def test_allowing_edits_does_not_allow_reading_outside_the_workspace(tmp_path):
     tool = default_tools().get("UpdateSpreadsheet")
     outside = {"source": str(tmp_path.parent / "elsewhere.xlsx"), "file_path": "out.xlsx", "cells": []}
-    eng = PermissionEngine.from_strings(tmp_path, "default", allow=["UpdateSpreadsheet"])
+    eng = scoped_engine(tmp_path, "default", allow=["UpdateSpreadsheet"])
     assert eng.check(tool, outside).verdict == "ask"
-    eng = PermissionEngine.from_strings(tmp_path, "default", allow=["UpdateSpreadsheet", "Read"])
+    eng = scoped_engine(tmp_path, "default", allow=["UpdateSpreadsheet", "Read"])
     assert eng.check(tool, outside).verdict == "allow"
-    assert PermissionEngine.from_strings(tmp_path, "default", allow=["UpdateSpreadsheet"]).check(
+    assert scoped_engine(tmp_path, "default", allow=["UpdateSpreadsheet"]).check(
         tool, dict(outside, source="in.xlsx")).verdict == "allow"
 
 

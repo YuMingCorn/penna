@@ -6,11 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from penna.permission.engine import PermissionEngine
 from penna.tools import ToolContext, default_tools
 from penna.tools.bash import JobManager
 from penna.tools.spreadsheet import build_xlsx
 from penna.tools.spreadsheet_calc import _aggregate_cells
+from .agent_factory import scoped_engine
 
 DOCS = Path(__file__).parent / "fixtures" / "documents"
 
@@ -92,9 +92,9 @@ def test_bad_requests_are_errors(ledger, args, message):
 
 def test_is_a_read_only_tool_allowed_inside_the_workspace(tmp_path):
     tool = default_tools().get("AggregateCells")
-    eng = PermissionEngine.from_strings(tmp_path, "plan")
+    eng = scoped_engine(tmp_path, "plan")
     assert eng.check(tool, {"file_path": "a.xlsx", "ranges": ["C:C"]}).verdict == "allow"
-    eng = PermissionEngine.from_strings(tmp_path, "default", deny=["Read(secret/**)"])
+    eng = scoped_engine(tmp_path, "default", deny=["Read(secret/**)"])
     assert eng.check(tool, {"file_path": "secret/pay.xlsx", "ranges": ["C:C"]}).verdict == "deny"
 
 

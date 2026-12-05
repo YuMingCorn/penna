@@ -19,14 +19,12 @@ from penna.context.compact import CompactionConfig
 from penna.context.config import DEFAULT_CONTEXT_TOKENS, Config
 from penna.context.project import ProjectContext
 from penna.context.session import Session
-from penna.context.state import STATE
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
-from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext
 
 from .test_window_fact import MODEL, URL, FakeOllama, run_query
+from .agent_factory import make_agent
 
 BIG_URL = "http://big.test:11434/v1"
 
@@ -51,15 +49,12 @@ def make_app(tmp_path: Path, lead: OpenAIModel, *others: tuple[str, OpenAIModel]
         nodes[name] = ModelNodeConfig(name, m.base_url, model=m.name)
         instances[name] = m
     pool = ModelPool(nodes, RoleRouting(lead="main"), instances=instances)
-    ctx = AgentContext(workdir=tmp_path, model=lead, model_pool=pool, memory_select=False,
-                       permissions=PermissionEngine.from_strings(tmp_path, "default"),
-                       compaction=CompactionConfig.for_window(DEFAULT_CONTEXT_TOKENS, 64_000, 100_000))
+    ctx = make_agent(tmp_path, lead, mode="default", model_pool=pool, memory_select=False, compaction=CompactionConfig.for_window(DEFAULT_CONTEXT_TOKENS, 64_000, 100_000), session=Session.create(tmp_path, persist=False))
     ctx.use_project(ProjectContext.load(tmp_path))
     cfg = Config.from_env()
     cfg.workdir = tmp_path
     console = Console(force_terminal=False, width=200, file=io.StringIO())
-    return App(console=console, ctx=ctx, session=Session.create(tmp_path, persist=False),
-               renderer=Renderer(console, window=lambda: effective_window(ctx, cfg)), cfg=cfg, input_layer=input_layer)
+    return App(console=console, agent=ctx, renderer=Renderer(console, window=lambda: effective_window(ctx, cfg)), cfg=cfg, input_layer=input_layer)
 
 
 def out(app: App) -> str:
@@ -87,7 +82,7 @@ async def started(tmp_path, lead_engine: FakeOllama, *others: tuple[str, FakeOll
     nodes = [(name, e.model_client(url)) for name, e, url in others]
     app = make_app(tmp_path, lead, *nodes, **kw)
     await lead.probe_context_window()
-    await app.ctx.model_pool.settle(lead=lead)
+    await app.agent.services.model_pool.settle(lead=lead)
     return app
 
 
@@ -96,15 +91,14 @@ async def started(tmp_path, lead_engine: FakeOllama, *others: tuple[str, FakeOll
 @pytest.mark.asyncio
 async def test_switching_to_a_node_whose_engine_reports_another_window_updates_thresholds_and_denominator(tmp_path):
     app = await started(tmp_path, FakeOllama(loaded=4096), ("big", FakeOllama(loaded=16384), BIG_URL))
-    ctx = app.ctx
+    ctx = app.agent
     assert (effective_window(ctx), ctx.effective_compaction().summarize_at, app.renderer.window) == (4096, 3276, 4096)
 
     await dispatch("/model big", app)
-    assert ctx.model is ctx.model_pool.models["big"]
+    assert ctx.scope.model is ctx.services.model_pool.models["big"]
     assert (effective_window(ctx), app.renderer.window) == (16384, 16384)
     assert (ctx.effective_compaction().clear_at, ctx.effective_compaction().summarize_at) == (8192, 13107)
     assert "已切換模型" in out(app) and "上下文視窗 16,384 tokens（引擎回報）" in out(app)
-    assert STATE.context_tokens == 16384
 
     clear(app)
     await dispatch("/context", app)
@@ -120,7 +114,7 @@ async def test_switching_the_model_name_on_a_node_reprobes_because_the_window_be
     app = await started(tmp_path, engine)
     engine.model, engine.loaded = "gemma3:4b", 8192        # 同一個伺服器上換一個模型，視窗不同
     await dispatch("/model gemma3:4b", app)
-    assert app.ctx.model.name == "gemma3:4b" and app.ctx.window_tokens() == 8192
+    assert app.agent.scope.model.name == "gemma3:4b" and app.agent.window_tokens() == 8192
     assert len(engine.to("/api/ps")) == 2
 
 
@@ -134,8 +128,8 @@ async def test_routing_a_role_to_a_node_probes_that_node_so_the_role_uses_its_ow
     assert helper.window.source == "default"               # 還沒有人探測過它
     await dispatch("/model route subagent big", app)
     assert helper.window.tokens == 16384 and "上下文視窗 16,384 tokens" in out(app)
-    child = app.ctx.spawn_child("sub1", model=app.ctx.model_pool.for_role("subagent"))
-    assert (child.window_tokens(), app.ctx.window_tokens()) == (16384, 4096)
+    child = app.agent.spawn_child("sub1", model=app.agent.services.model_pool.for_role("subagent"))
+    assert (child.window_tokens(), app.agent.window_tokens()) == (16384, 4096)
 
 
 @pytest.mark.asyncio
@@ -151,7 +145,7 @@ async def test_adding_a_node_probes_it_and_says_what_it_found(tmp_path, monkeypa
 
     monkeypatch.setattr(ModelPool, "_build_model", build_with_fake_engine)
     await dispatch("/model add side http://side.test:11434/v1 qwen3:8b fast", app)
-    side = app.ctx.model_pool.models["side"]
+    side = app.agent.services.model_pool.models["side"]
     assert side.window.tokens == 2048 and side.window.source == "engine"
     assert "上下文視窗 2,048 tokens（引擎回報）" in out(app)
 
@@ -163,7 +157,7 @@ async def test_a_failed_reprobe_after_switching_is_reported_not_silent(tmp_path)
     clear(app)
     await dispatch("/model dead", app)
     assert "無法探測 http://dead.test:11434/v1" in out(app) and "refused" in out(app)
-    assert app.ctx.window_tokens() == DEFAULT_CONTEXT_TOKENS
+    assert app.agent.window_tokens() == DEFAULT_CONTEXT_TOKENS
 
 
 # ---- /config set context_tokens：使用者的設定，不是視窗本身 ----------------------------------------------
@@ -173,14 +167,14 @@ async def test_config_set_context_tokens_is_a_setting_that_caps_but_never_raises
     app = await started(tmp_path, FakeOllama(loaded=4096))
     await dispatch("/config set context_tokens 2048", app)
     assert app.cfg.context_tokens == 2048 and app.cfg.context_explicit is True
-    assert app.ctx.window_tokens() == 2048 and app.ctx.model.window.source == "setting"
-    assert app.ctx.effective_compaction().summarize_at == 1638
+    assert app.agent.window_tokens() == 2048 and app.agent.scope.model.window.source == "setting"
+    assert app.agent.effective_compaction().summarize_at == 1638
     await dispatch("/config set context_tokens 50000", app)
-    assert app.ctx.window_tokens() == 4096 and app.ctx.model.window.engine_tokens == 4096
-    assert "超過伺服器實際提供的 4,096" in app.ctx.model.window.warning
+    assert app.agent.window_tokens() == 4096 and app.agent.scope.model.window.engine_tokens == 4096
+    assert "超過伺服器實際提供的 4,096" in app.agent.scope.model.window.warning
     await dispatch(f"/config set context_tokens {DEFAULT_CONTEXT_TOKENS}", app)   # 等於預設值＝沒有設定
-    assert app.cfg.context_explicit is False and app.ctx.model.window.setting_tokens is None
-    assert app.ctx.window_tokens() == 4096
+    assert app.cfg.context_explicit is False and app.agent.scope.model.window.setting_tokens is None
+    assert app.agent.window_tokens() == 4096
 
 
 # ---- /model ctx ---------------------------------------------------------------------------------------
@@ -195,7 +189,7 @@ async def test_model_ctx_on_ollama_declined_sends_no_post(tmp_path):
     app = await started(tmp_path, engine, input_layer=layer)
     await dispatch("/model ctx 8192", app)
     assert engine.to("/api/create") == []
-    assert app.ctx.model.name == MODEL and app.ctx.window_tokens() == 4096
+    assert app.agent.scope.model.name == MODEL and app.agent.window_tokens() == 4096
     o = out(app)
     assert "qwen3:8b-8k" in o and "num_ctx  8,192" in o and "qwen3:8b" in o      # 先說明會發生什麼
     assert "已取消，沒有建立任何東西" in o
@@ -209,10 +203,10 @@ async def test_model_ctx_on_ollama_accepted_posts_the_specified_body_switches_an
     await dispatch("/model ctx 8192", app)
     posts = engine.to("/api/create", "POST")
     assert [json.loads(b) for b in posts] == [CREATED]
-    assert app.ctx.model.name == "qwen3:8b-8k"                                    # 節點改用衍生模型
-    assert app.ctx.model_pool.configs["main"].model == "qwen3:8b-8k"
-    assert app.ctx.window_tokens() == 8192 and app.ctx.model.window.source == "engine"   # 重新探測
-    assert app.ctx.effective_compaction().summarize_at == 6553
+    assert app.agent.scope.model.name == "qwen3:8b-8k"                                    # 節點改用衍生模型
+    assert app.agent.services.model_pool.configs["main"].model == "qwen3:8b-8k"
+    assert app.agent.window_tokens() == 8192 and app.agent.scope.model.window.source == "engine"   # 重新探測
+    assert app.agent.effective_compaction().summarize_at == 6553
     assert "已建立 qwen3:8b-8k" in out(app)
 
 
@@ -243,7 +237,7 @@ async def test_model_ctx_reports_a_failed_create_and_keeps_the_old_model(tmp_pat
     app = await started(tmp_path, engine, input_layer=ScriptedInput("y"))
     result = await dispatch("/model ctx 8192", app)
     assert result.error and "建立衍生模型失敗" in out(app)
-    assert app.ctx.model.name == MODEL and app.ctx.window_tokens() == 4096
+    assert app.agent.scope.model.name == MODEL and app.agent.window_tokens() == 4096
 
 
 @pytest.mark.asyncio
@@ -254,7 +248,7 @@ async def test_model_ctx_rejects_bad_arguments_before_asking_anything(tmp_path, 
     app = await started(tmp_path, engine, input_layer=layer)
     await dispatch(f"/model ctx {arg}".strip(), app)
     assert "用法：/model ctx" in out(app) and layer.asked == [] and engine.to("/api/create") == []
-    assert app.ctx.model.name == MODEL            # 沒有被當成模型名稱
+    assert app.agent.scope.model.name == MODEL            # 沒有被當成模型名稱
 
 
 @pytest.mark.asyncio
@@ -277,7 +271,7 @@ async def test_model_ctx_on_other_engines_creates_nothing_prints_the_how_to_and_
     assert "--max-model-len 65536" in out(app) and "penna 不會代勞" in out(app)
     assert not [s for s in seen if s[0] == "POST"] and layer.asked == []      # 什麼都沒建立、沒有確認
     assert ("GET", "/v1/models") in seen                                       # 重新探測了
-    assert app.ctx.window_tokens() == 32768
+    assert app.agent.window_tokens() == 32768
     for name, flag in (("llamacpp", "-c 65536"), ("sglang", "--context-length 65536")):
         from penna.model.dialect import DIALECTS
 
@@ -288,10 +282,9 @@ async def test_model_ctx_on_other_engines_creates_nothing_prints_the_how_to_and_
 async def test_model_ctx_on_an_engine_with_a_fake_model_without_probing_is_a_polite_no(tmp_path):
     from .fake import FakeModel
 
-    ctx = AgentContext(workdir=tmp_path, model=FakeModel(), permissions=PermissionEngine.from_strings(tmp_path, "default"))
+    ctx = make_agent(tmp_path, FakeModel(), mode="default", session=Session.create(tmp_path, persist=False))
     console = Console(force_terminal=False, width=120, file=io.StringIO())
-    app = App(console=console, ctx=ctx, session=Session.create(tmp_path, persist=False), renderer=Renderer(console),
-              cfg=SimpleNamespace(context_tokens=0))
+    app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=SimpleNamespace(context_tokens=0))
     await dispatch("/model ctx 8192", app)
     assert "不支援" in out(app)
 
@@ -302,9 +295,9 @@ async def test_model_ctx_on_a_server_that_loads_lazily_does_not_mislead_and_the_
     這個節點在這之前已經用掉它的那一次再探測（啟動時是空的、第一個回應之後有了），換模型必須讓它重新生效。"""
     engine = FakeOllama(loaded=None, loaded_after_chat=4096, lazy_create=True)
     app = await started(tmp_path, engine, input_layer=ScriptedInput("y"))
-    ctx = app.ctx
+    ctx = app.agent
     await run_query(ctx, tmp_path, "hi")                       # 用掉那一次再探測（在背景做）
-    await ctx.model_pool.settle_background()
+    await ctx.services.model_pool.settle_background()
     assert ctx.window_tokens() == 4096 and len(engine.to("/api/ps")) == 2
 
     clear(app)
@@ -315,7 +308,7 @@ async def test_model_ctx_on_a_server_that_loads_lazily_does_not_mislead_and_the_
     assert "新模型還沒載入" in o and "預期 8,192 tokens" in o
 
     await run_query(ctx, tmp_path, "again")
-    await ctx.model_pool.settle_background()
+    await ctx.services.model_pool.settle_background()
     assert ctx.window_tokens() == 8192 and ctx.effective_compaction().summarize_at == 6553
     events = await run_query(ctx, tmp_path, "third")           # 通知在下一次請求的第一輪送出；換模型之前留下的 4,096 通知已經作廢
     updates = [e.text for e in events if isinstance(e, ev.Notice) and "上下文長度更新為" in e.text]
@@ -326,13 +319,13 @@ async def test_model_ctx_on_a_server_that_loads_lazily_does_not_mislead_and_the_
 async def test_switching_the_model_on_a_node_that_spent_its_reprobe_re_arms_it(tmp_path):
     engine = FakeOllama(loaded=None, loaded_after_chat=4096)
     app = await started(tmp_path, engine)
-    await run_query(app.ctx, tmp_path, "hi")
-    await app.ctx.model_pool.settle_background()
-    assert app.ctx.window_tokens() == 4096
+    await run_query(app.agent, tmp_path, "hi")
+    await app.agent.services.model_pool.settle_background()
+    assert app.agent.window_tokens() == 4096
     engine.model, engine.loaded, engine.loaded_after_chat = "gemma3:4b", None, 2048      # 新模型：還沒載入
     engine.installed.append("gemma3:4b")
     await dispatch("/model gemma3:4b", app)
-    assert app.ctx.model.name == "gemma3:4b" and app.ctx.window_tokens() == 131072      # 暫時只知道訓練上限
-    await run_query(app.ctx, tmp_path, "again")
-    await app.ctx.model_pool.settle_background()
-    assert app.ctx.window_tokens() == 2048
+    assert app.agent.scope.model.name == "gemma3:4b" and app.agent.window_tokens() == 131072      # 暫時只知道訓練上限
+    await run_query(app.agent, tmp_path, "again")
+    await app.agent.services.model_pool.settle_background()
+    assert app.agent.window_tokens() == 2048

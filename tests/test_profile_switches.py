@@ -17,6 +17,7 @@ from penna.runtime import events as ev
 from penna.tools import ToolContext, default_tools
 from penna.tools.bash import JobManager
 from penna.tools.files import file_tools
+from penna.context.config import LoadedEnv
 
 from .fake import chunk, sse_transport
 
@@ -187,15 +188,15 @@ def test_app_build_wires_both_switches_into_the_model_pool_and_the_edit_tool(tmp
     from penna.cli.app import build, parse_args
 
     _env(monkeypatch, env)
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
-    ctx, _session, cfg = build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
+    ctx, cfg = build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
     assert (cfg.inline_tool_calls, cfg.edit_reindent) == (expected, expected)
-    assert ctx.model.inline_tool_calls is expected
-    assert all(m.inline_tool_calls is expected for m in ctx.model_pool.models.values())
+    assert ctx.scope.model.inline_tool_calls is expected
+    assert all(m.inline_tool_calls is expected for m in ctx.services.model_pool.models.values())
     (tmp_path / "i.py").write_bytes(SRC.encode("utf-8"))
     import asyncio
-    out = asyncio.run(ctx.tools.get("Edit").run(dict(SHIFTED), ToolContext(tmp_path, "lead", JobManager())))
+    out = asyncio.run(ctx.scope.tools.get("Edit").run(dict(SHIFTED), ToolContext(tmp_path, "lead", JobManager())))
     assert str(out).startswith("Edited i.py") == expected

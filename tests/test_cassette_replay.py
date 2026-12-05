@@ -17,10 +17,10 @@ from typing import Any
 import pytest
 
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
 from penna.model.client import OpenAIModel
-from penna.permission.engine import PermissionEngine
 from penna.context.session import Session
+from .agent_factory import make_agent
 
 pytestmark = pytest.mark.asyncio
 
@@ -309,13 +309,9 @@ async def test_cassette2_gemini_thought_signature_echoed_in_turn2(tmp_path: Path
     async with CassetteServer([turn1_sse, turn2_sse]) as server:
         model = OpenAIModel(base_url=server.base_url, api_key="test-key", model="gemini-2.5-pro")
         try:
-            ctx = AgentContext(
-                workdir=tmp_path,
-                model=model,
-                permissions=PermissionEngine.from_strings(tmp_path, "default"),
-            )
-            session = Session.create(tmp_path, persist=False)
-            events = [e async for e in query("read note.txt", ctx=ctx, session=session)]
+            ctx = make_agent(tmp_path, model, mode="default", session=Session.create(tmp_path, persist=False))
+            session = ctx.scope.session
+            events = [e async for e in query("read note.txt", ctx)]
         finally:
             await model.http.aclose()
 
@@ -447,13 +443,9 @@ async def test_cassette4_strata_qwen_thinking_and_tool_call_not_resent(tmp_path:
     async with CassetteServer([turn1_sse, turn2_sse]) as server:
         model = OpenAIModel(base_url=server.base_url, api_key="local", model="qwen3.8-flash-next")
         try:
-            ctx = AgentContext(
-                workdir=tmp_path,
-                model=model,
-                permissions=PermissionEngine.from_strings(tmp_path, "default"),
-            )
-            session = Session.create(tmp_path, persist=False)
-            events = [e async for e in query("read hello.txt", ctx=ctx, session=session)]
+            ctx = make_agent(tmp_path, model, mode="default", session=Session.create(tmp_path, persist=False))
+            session = ctx.scope.session
+            events = [e async for e in query("read hello.txt", ctx)]
         finally:
             await model.http.aclose()
 

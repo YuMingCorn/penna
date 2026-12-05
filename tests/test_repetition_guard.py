@@ -12,7 +12,8 @@ from penna.context.session import Session
 from penna.model import RepetitionAlert, RepetitionConfig, RepetitionDetector
 from penna.model.client import REPETITION_ABORT, OpenAIModel, StreamDone
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
+from .agent_factory import make_agent
 
 PKG = Path(__file__).resolve().parents[1] / "src" / "penna"
 CHANNELS = ("thinking", "text", "tool_args")
@@ -451,8 +452,8 @@ async def test_disabled_config_passes_loop_through():
 async def test_query_loop_finishes_after_repetition_abort(tmp_path):
     resp = _FakeStream(lambda i: _chunk(content=PHRASE))
     m = _model([resp])
-    ctx = AgentContext(workdir=tmp_path, model=m)
-    events = [e async for e in query("hi", ctx=ctx, session=Session.create(tmp_path))]
+    ctx = make_agent(tmp_path, m, session=Session.create(tmp_path))
+    events = [e async for e in query("hi", ctx)]
     assert any(isinstance(e, StreamDone) for e in events)
     assert isinstance(events[-1], ev.Done)
     assert resp.pulls < 50 and resp.closed

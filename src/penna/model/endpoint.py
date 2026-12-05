@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from types import TracebackType
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 
@@ -66,7 +67,8 @@ class ResizableSemaphore:
     async def __aenter__(self) -> None:
         await self.acquire()
 
-    async def __aexit__(self, *exc: object) -> None:
+    async def __aexit__(self, exc_type: type[BaseException] | None, exc: BaseException | None,
+                        tb: TracebackType | None) -> None:
         self.release()
 
 

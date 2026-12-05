@@ -18,11 +18,12 @@ from penna.context.config import PROFILE_REGISTRY, Config
 from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.model.pool import ModelPool
-from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
+from penna.context.config import LoadedEnv
 
 from .fake import FakeModel, text
+from .agent_factory import make_agent
 
 FRONTIER_ENV = {"OPENAI_BASE_URL": "https://api.openai.com/v1", "OPENAI_API_KEY": "sk-real-key-123",
                 "AGENT_MODEL": "gpt-5"}
@@ -61,17 +62,16 @@ def _project(tmp_path: Path):
     return work, home
 
 
-def _agent(tmp_path: Path, *, pool: bool, **flag) -> tuple[AgentContext, Session, FakeModel, CountingModel]:
+def _agent(tmp_path: Path, *, pool: bool, **flag) -> tuple[Agent, Session, FakeModel, CountingModel]:
     work, home = _project(tmp_path)
     lead, side = FakeModel(text("ok")), CountingModel()
-    ctx = AgentContext(workdir=work, model=lead, permissions=PermissionEngine(work, mode="default"),
-                       model_pool=ModelPool.single(side) if pool else None, **flag)
+    ctx = make_agent(work, lead, mode="default", model_pool=ModelPool.single(side) if pool else None, **flag, session=Session.create(work))
     ctx.use_project(ProjectContext.load(work, home))
-    return ctx, Session.create(work), lead, side
+    return ctx, ctx.scope.session, lead, side
 
 
-async def _run(ctx: AgentContext, session: Session, prompt: str = PROMPT) -> list[ev.Event]:
-    return [e async for e in query(prompt, ctx=ctx, session=session)]
+async def _run(ctx: Agent, prompt: str = PROMPT) -> list[ev.Event]:
+    return [e async for e in query(prompt, ctx)]
 
 
 def _texts(messages: list[dict]) -> str:
@@ -87,7 +87,7 @@ def test_memory_select_is_one_registry_row():
 
 def test_the_loop_default_keeps_selecting_so_existing_callers_do_not_change(tmp_path):
     ctx, *_ = _agent(tmp_path, pool=True)
-    assert ctx.memory_select is True
+    assert ctx.config.memory_select is True
 
 
 # ---- 開著：照舊 -------------------------------------------------------------
@@ -96,7 +96,7 @@ def test_the_loop_default_keeps_selecting_so_existing_callers_do_not_change(tmp_
 @pytest.mark.parametrize("pool", [True, False])
 async def test_on_selects_memories_and_puts_their_text_in_the_request(tmp_path, pool):
     ctx, s, lead, side = _agent(tmp_path, pool=pool, memory_select=True)
-    events = await _run(ctx, s)
+    events = await _run(ctx)
     assert side.calls == (1 if pool else 0)                     # 有模型池才多打一次 classifier 的模型
     user = [m for m in lead.requests[0] if m["role"] == "user"][-1]["content"]
     assert "<selected-memories>" in user and "run make deploy-staging" in user
@@ -111,7 +111,7 @@ async def test_on_selects_memories_and_puts_their_text_in_the_request(tmp_path, 
 @pytest.mark.parametrize("pool", [True, False])
 async def test_off_makes_no_selection_call_and_no_selected_memories_block(tmp_path, pool):
     ctx, s, lead, side = _agent(tmp_path, pool=pool, memory_select=False)
-    events = await _run(ctx, s)
+    events = await _run(ctx)
     assert side.calls == 0 and len(lead.requests) == 1           # 只有主模型那一次呼叫
     sent = _texts(lead.requests[0])
     assert "<selected-memories>" not in sent and "run make deploy-staging" not in sent
@@ -123,7 +123,7 @@ async def test_off_makes_no_selection_call_and_no_selected_memories_block(tmp_pa
 @pytest.mark.asyncio
 async def test_off_keeps_the_memory_index_in_the_system_prompt(tmp_path):
     ctx, s, lead, _side = _agent(tmp_path, pool=True, memory_select=False)
-    await _run(ctx, s)
+    await _run(ctx)
     system = lead.requests[0][0]
     assert system["role"] == "system"
     assert "<memory-index" in system["content"] and "[deploy](deploy.md)" in system["content"]
@@ -135,8 +135,8 @@ async def test_off_request_prefix_is_the_same_for_every_prompt(tmp_path):
     """關掉之後，使用者訊息裡沒有隨輸入變動的記憶區塊；開著的時候那一塊每次不同。"""
     ctx, s, lead, _side = _agent(tmp_path, pool=False, memory_select=False)
     lead.turns += [text("ok2")]
-    await _run(ctx, s, "how do I deploy the api server?")
-    await _run(ctx, s, "what are the billing refund rules?")
+    await _run(ctx, "how do I deploy the api server?")
+    await _run(ctx, "what are the billing refund rules?")
     users = [m["content"] for m in s.messages if m["role"] == "user"]
     assert users == ["how do I deploy the api server?", "what are the billing refund rules?"]
 
@@ -149,7 +149,7 @@ def _env(monkeypatch, tmp_path, values: dict[str, str]) -> None:
         monkeypatch.delenv(key, raising=False)
     for key, val in values.items():
         monkeypatch.setenv(key, val)
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
@@ -171,15 +171,15 @@ def _request_row(session: Session) -> dict:
 async def test_build_wires_the_switch_and_the_trace_records_it(tmp_path, monkeypatch, env, expected):
     _env(monkeypatch, tmp_path, env)
     _memory(tmp_path, "deploy", "how to deploy the api server to staging", "deploy, staging", "run make deploy-staging")
-    ctx, _built_session, cfg = _build(tmp_path)
-    session = Session.create(tmp_path)
+    ctx, cfg = _build(tmp_path)
+    session = ctx.scope.session
     side = CountingModel()
-    ctx.model, ctx.model_pool = FakeModel(text("ok")), ModelPool.single(side)
-    assert cfg.memory_select is expected and ctx.memory_select is expected
-    await _run(ctx, session)
+    ctx.scope.model, ctx.services.model_pool = FakeModel(text("ok")), ModelPool.single(side)
+    assert cfg.memory_select is expected and ctx.config.memory_select is expected
+    await _run(ctx)
     assert _request_row(session)["guards"]["memory_select"] is expected
     assert side.calls == (1 if expected else 0)
-    assert ctx.spawn_child("helper").memory_select is expected      # 子 agent 與團隊成員沿用
+    assert ctx.spawn_child("helper").config.memory_select is expected      # 子 agent 與團隊成員沿用
 
 
 def test_config_guards_follow_the_registry_so_memory_select_is_listed(tmp_path, monkeypatch):

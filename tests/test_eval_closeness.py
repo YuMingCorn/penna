@@ -12,6 +12,7 @@ import pytest
 
 from penna.cli.render import JsonOutput
 from penna.runtime import events as ev
+from .agent_factory import make_agent
 
 
 def _load_eval_module():
@@ -169,7 +170,7 @@ def test_parse_stream_json_without_a_lead_done_has_no_final_answer():
 async def test_parse_stream_json_on_the_real_loop_output_with_a_subagent(tmp_path: Path):
     from penna.context.session import Session
     from penna.permission.engine import PermissionEngine
-    from penna.runtime.loop import AgentContext, query
+    from penna.runtime.loop import query
     from penna.task.store import TaskStore
 
     from .fake import FakeModel, call, text
@@ -180,14 +181,14 @@ async def test_parse_stream_json_on_the_real_loop_output_with_a_subagent(tmp_pat
     model = FakeModel(call("Agent", {"description": "d", "prompt": "do it"}) + used(100, 10),
                       text("sub report") + used(50, 5),
                       text("lead final") + used(200, 20))
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path, mode="default"))
+    ctx = make_agent(tmp_path, model, mode="default", session=Session.create(tmp_path))
     ctx.use_tasks(TaskStore.for_workdir(tmp_path))
     ctx.enable_subagents()
-    ctx.max_depth = 1
-    session = Session.create(tmp_path)
+    ctx.reconfigure(max_depth=1)
+    session = ctx.scope.session
     lines: list[str] = []
     out = JsonOutput(True, session.id, write=lines.append)
-    async for e in query("go", ctx=ctx, session=session):
+    async for e in query("go", ctx):
         out.handle(e)
 
     stream = "\n".join(lines)

@@ -15,12 +15,14 @@ import asyncio
 import hmac
 import json
 import secrets
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from ..permission.engine import READ_PROBE
 from ..runtime import events as ev
+from ..runtime.agent import Agent
 from ..runtime.executor import PermissionResult
 from ..runtime.loop import query
 from ..tools.ask_user import answers_from_payload
@@ -130,17 +132,16 @@ class PendingQuestion:
 
 @dataclass
 class WebApp:
-    ctx: object
-    session: object
+    agent: Agent
     token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
     port: int = 0
-    run: object = query
+    run: Callable[..., AsyncIterator[ev.Event]] = query
     running: asyncio.Task | None = None
     pending: dict[str, asyncio.Future] = field(default_factory=dict)     # 等使用者按允許或拒絕的工具確認（tool_call_id）
     questions: dict[str, PendingQuestion] = field(default_factory=dict)   # 等使用者回答的 AskUser 問題（tool_call_id）
 
     def __post_init__(self) -> None:
-        self.ctx.ask_user = self._ask_user   # 前景子 agent 在建立時複製它，問題也會送到這一頁
+        self.agent.scope.ask_user = self._ask_user   # 前景子 agent 在建立時複製它，問題也會送到這一頁
 
     @property
     def url(self) -> str:
@@ -201,31 +202,34 @@ class WebApp:
 
     @property
     def workdir(self) -> Path:
-        return Path(self.ctx.workdir)
+        return self.agent.scope.workdir
 
     def _audit_ready(self) -> None:
-        audit = getattr(self.ctx, "audit", None)
+        audit = self.agent.services.audit
         if audit is not None and audit.required and audit.failed:
             raise HttpError(403, "稽核紀錄寫不進去，為了安全先停止動作。請通知 IT，處理後重新開啟 penna")
 
     def _audit(self, tool: str, name: str, decision: str, by: str, reason: str = "", error: bool = False) -> None:
-        audit = getattr(self.ctx, "audit", None)
+        audit = self.agent.services.audit
         if audit is None:
             return
         self._audit_ready()
-        audit.tool_call(session=getattr(self.session, "id", ""), agent="user", workdir=str(self.workdir), model="",
+        audit.tool_call(session=self.agent.scope.session.id, agent="user", workdir=str(self.workdir), model="",
                         tool=tool, args={"file_path": name}, decision=decision, by=by, reason=reason, is_error=error)
         self._audit_ready()
 
     def _check(self, tool: str, probe: Tool, name: str) -> None:
-        d = self.ctx.permissions.check(probe, {"file_path": name})
+        d = self.agent.services.permissions.check(self.agent.check_scope(), probe, {"file_path": name})
         if d.verdict == "deny":   # ask 不擋：這是使用者自己在瀏覽器按的
             self._audit(tool, name, "deny", d.source, d.reason, error=True)
             raise HttpError(403, f"公司的權限規則不允許這個動作：{d.reason}")
 
     def _visible(self, name: str) -> bool:
         # ~$報表.xlsx 是 Excel、Word 開檔時的隱藏鎖定檔，不是使用者的檔案
-        return not name.startswith((".", "~$")) and self.ctx.permissions.check(READ_PROBE, {"file_path": name}).verdict != "deny"
+        if name.startswith((".", "~$")):
+            return False
+        return self.agent.services.permissions.check(self.agent.check_scope(), READ_PROBE,
+                                                      {"file_path": name}).verdict != "deny"
 
     async def _page(self, req, reader, writer) -> None:
         nonce = secrets.token_urlsafe(16)
@@ -306,7 +310,7 @@ class WebApp:
 
         async def run() -> None:
             try:
-                async for e in self.run(prompt, ctx=self.ctx, session=self.session, can_use_tool=self._can_use_tool):
+                async for e in self.run(prompt, self.agent, can_use_tool=self._can_use_tool):
                     emit(e.to_dict())
                     await writer.drain()
             except (asyncio.CancelledError, ConnectionError):
@@ -353,11 +357,11 @@ class WebApp:
         await send(writer, 200, {"stopped": stopped})
 
 
-async def serve(ctx, session, console, *, port: int = 0, open_browser: bool = True) -> int:
+async def serve(agent: Agent, console, *, port: int = 0, open_browser: bool = True) -> int:
     """啟動網頁介面，直到 Ctrl-C。"""
     from rich.text import Text
 
-    app = WebApp(ctx, session)
+    app = WebApp(agent)
     server = await app.start(port)
     console.print(Text("penna web 已啟動。用這個網址開啟（網址含密鑰，不要分享給別人）：", style="bold"))
     console.print(Text(app.url), soft_wrap=True)

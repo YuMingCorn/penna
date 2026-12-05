@@ -9,13 +9,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
 from penna.model.client import OpenAIModel
 from penna.context.session import Session
 from penna.model.thinking import ThinkSplitter
 from penna.tools import ToolContext, default_tools
 from penna.tools.bash import JobManager
 from penna.tools.web import html_to_text
+from .agent_factory import make_agent
 
 
 def test_think_splitter_handles_split_tags():
@@ -96,8 +97,8 @@ async def test_openai_model_end_to_end(tmp_path, fake_server):
     base_url, requests = fake_server
     (tmp_path / "a.txt").write_text("hi", encoding="utf-8")
     model = OpenAIModel(base_url=base_url, api_key="local")
-    ctx = AgentContext(workdir=tmp_path, model=model)
-    events = [e async for e in query("讀 a.txt", ctx=ctx, session=Session.create(tmp_path))]
+    ctx = make_agent(tmp_path, model, session=Session.create(tmp_path))
+    events = [e async for e in query("讀 a.txt", ctx)]
     assert model.name == "served-qwen"
     thinking = "".join(e.text for e in events if isinstance(e, ev.ThinkingDelta))
     assert thinking == "先看檔案內容是 hi"
@@ -169,8 +170,8 @@ async def test_404_gives_base_url_hint(tmp_path, monkeypatch):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         model = OpenAIModel(base_url=f"http://127.0.0.1:{srv.server_port}/nope", api_key="x", model="m")
-        ctx = AgentContext(workdir=tmp_path, model=model)
-        events = [e async for e in query("hi", ctx=ctx, session=Session.create(tmp_path))]
+        ctx = make_agent(tmp_path, model, session=Session.create(tmp_path))
+        events = [e async for e in query("hi", ctx)]
         err = [e for e in events if isinstance(e, ev.Error)][0].message
         assert "OPENAI_BASE_URL" in err and "/v1" in err
     finally:

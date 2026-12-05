@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -15,12 +16,12 @@ from penna.context.compact import (CLEARED, CompactionConfig, clear_old_tool_out
                                            estimate_text, is_cleared, kept_context, parse_kept)
 from penna.context.project import ProjectContext, skill_command_message
 from penna.context.session import Session
-from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
 from penna.tools.ask_user import answers_json
-from penna.runtime.loop import AgentContext, _compact, _Tokens, compact_now, query
+from penna.runtime.loop import _compact, _Tokens, compact_now, query
 
 from .fake import FakeModel, call, text
+from .agent_factory import make_agent
 
 ANSWER_GIVEN = ev.QuestionAnswer(header="測試框架", question="要用 pytest 還是 unittest？", selected=["pytest"],
                                 text="請用 pytest，不要 unittest；fixtures 放 conftest.py，測試檔放 tests/ 底下，檔名 test_*.py，"
@@ -43,7 +44,7 @@ def _body(title: str, lines: int = 80) -> str:
     return f"# {title}\n" + "\n".join(f"{i}. {title} step {i}: do the thing carefully and record the result" for i in range(lines))
 
 
-def _agent(tmp_path: Path, model: FakeModel, answers: list[list[ev.QuestionAnswer]] | None = None, **cfg) -> tuple[AgentContext, Session]:
+def _agent(tmp_path: Path, model: FakeModel, answers: list[list[ev.QuestionAnswer]] | None = None, **cfg) -> tuple[Agent, Session]:
     work, home = tmp_path / "work", tmp_path / "home"
     work.mkdir()
     home.mkdir()
@@ -52,29 +53,28 @@ def _agent(tmp_path: Path, model: FakeModel, answers: list[list[ev.QuestionAnswe
     _skill_md(work, "debug", _body("DEBUG"))
     (work / "big_a.txt").write_text("a" * 3000, encoding="utf-8")
     (work / "big_b.txt").write_text("b" * 3000, encoding="utf-8")
-    ctx = AgentContext(workdir=work, model=model, permissions=PermissionEngine(work, mode="default"),
-                       compaction=CompactionConfig(**cfg))
+    ctx = make_agent(work, model, mode="default", compaction=CompactionConfig(**cfg), session=Session.create(work))
     ctx.use_project(ProjectContext.load(work, home))
     queue = list(answers or [])
 
     async def ask(event: ev.UserQuestion) -> list[ev.QuestionAnswer] | None:
         return queue.pop(0) if queue else None
 
-    ctx.ask_user = ask
-    return ctx, Session.create(work)
+    ctx.scope.ask_user = ask
+    return ctx, ctx.scope.session
 
 
-async def _run(ctx: AgentContext, session: Session, prompt: str) -> list[ev.Event]:
-    return [e async for e in query(prompt, ctx=ctx, session=session)]
+async def _run(ctx: Agent, prompt: str) -> list[ev.Event]:
+    return [e async for e in query(prompt, ctx)]
 
 
-async def _compact_now(ctx: AgentContext, session: Session) -> list[ev.Event]:
-    return [e async for e in compact_now(ctx, session)]
+async def _compact_now(ctx: Agent) -> list[ev.Event]:
+    return [e async for e in compact_now(ctx)]
 
 
-def _skill_text(ctx: AgentContext, name: str) -> str:
+def _skill_text(ctx: Agent, name: str) -> str:
     from penna.context.project import skill_text
-    return skill_text(ctx.project.skills[name])
+    return skill_text(ctx.services.project.skills[name])
 
 
 def _session_script() -> list:
@@ -88,10 +88,10 @@ def _session_script() -> list:
             text("都讀完了")]
 
 
-async def _worked_session(tmp_path: Path, **cfg) -> tuple[AgentContext, Session, FakeModel]:
+async def _worked_session(tmp_path: Path, **cfg) -> tuple[Agent, Session, FakeModel]:
     model = FakeModel(*_session_script())
     ctx, s = _agent(tmp_path, model, [[ANSWER_GIVEN]], **cfg)
-    await _run(ctx, s, "請照 tdd 流程修 add() 的 bug")
+    await _run(ctx, "請照 tdd 流程修 add() 的 bug")
     return ctx, s, model
 
 
@@ -133,8 +133,8 @@ def test_clear_can_be_told_to_protect_nothing():
 async def test_the_clear_layer_keeps_the_loaded_skill_and_the_users_answer(tmp_path):
     ctx, s, model = await _worked_session(tmp_path)
     model.turns.append(text("好"))
-    ctx.compaction = CompactionConfig(clear_at=1, summarize_at=10**9, keep_tool_results=1)
-    events = await _run(ctx, s, "接著做下一步")
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=1, summarize_at=10**9, keep_tool_results=1))
+    events = await _run(ctx, "接著做下一步")
     assert [e.kind for e in events if isinstance(e, ev.CompactionStarted)] == ["clear"]
     sent = {m["tool_call_id"]: m["content"] for m in model.requests[-1] if m["role"] == "tool"}
     assert sent["s1"] == _skill_text(ctx, "tdd") and sent["a1"] == ANSWER           # 沒被清
@@ -153,7 +153,7 @@ def _header(s: Session) -> str:
 async def test_the_summary_header_carries_the_skill_text_and_the_users_answer_word_for_word(tmp_path):
     ctx, s, model = await _worked_session(tmp_path, keep_recent_turns=0)
     model.turns.append(text("摘要：修 add() 的 bug，已讀完兩個檔。"))
-    await _compact_now(ctx, s)
+    await _compact_now(ctx)
     header = _header(s)
     assert len(s.messages) == 1
     assert "<kept-context>" in header and header.index("<kept-context>") > header.index("</conversation-summary>")
@@ -170,8 +170,8 @@ async def test_a_skill_loaded_twice_is_carried_once_with_its_latest_text(tmp_pat
     model = FakeModel(call("Skill", {"name": "tdd"}, "s1"), call("Read", {"file_path": "big_a.txt"}, "r1"),
                       call("Skill", {"name": "tdd"}, "s2"), text("done"))
     ctx, s = _agent(tmp_path, model, keep_recent_turns=0)
-    skill_file = ctx.workdir / ".agent" / "skills" / "tdd" / "SKILL.md"
-    real_run = ctx.tools.get("Skill").run
+    skill_file = ctx.scope.workdir / ".agent" / "skills" / "tdd" / "SKILL.md"
+    real_run = ctx.scope.tools.get("Skill").run
     first = True
 
     async def run(args, tctx):                                   # 第二次載入時檔案已改版
@@ -182,10 +182,10 @@ async def test_a_skill_loaded_twice_is_carried_once_with_its_latest_text(tmp_pat
         first = False
         return await real_run(args, tctx)
 
-    ctx.tools.get("Skill").run = run
-    await _run(ctx, s, "用 tdd")
+    ctx.scope.tools.get("Skill").run = run
+    await _run(ctx, "用 tdd")
     model.turns.append(text("摘要"))
-    await _compact_now(ctx, s)
+    await _compact_now(ctx)
     header = _header(s)
     assert header.count("<kept-skill name=\"tdd\"") == 1
     assert "NEW step 3:" in header and "TDD step 3:" not in header
@@ -195,16 +195,16 @@ async def test_a_skill_loaded_twice_is_carried_once_with_its_latest_text(tmp_pat
 async def test_two_compactions_in_a_row_keep_what_the_first_one_carried(tmp_path):
     ctx, s, model = await _worked_session(tmp_path, keep_recent_turns=0)
     model.turns += [text("摘要一"), call("Skill", {"name": "debug"}, "s9"), text("又做了點事"), text("摘要二")]
-    await _compact_now(ctx, s)
+    await _compact_now(ctx)
     assert _skill_text(ctx, "tdd") in _header(s)
-    await _run(ctx, s, "再載入 debug 看看")                       # 摘要之後的新工作
-    await _compact_now(ctx, s)
+    await _run(ctx, "再載入 debug 看看")                       # 摘要之後的新工作
+    await _compact_now(ctx)
     header = _header(s)
     assert len(s.messages) == 1
     for name in ("tdd", "review", "debug"):                       # 第一次帶過來的，加上第二輪新載入的
         assert _skill_text(ctx, name) in header, name
     assert ANSWER in header and header.count("<kept-answer") == 1
-    resumed = Session.load(ctx.workdir, s.id)                     # 存檔裡的 compact 紀錄也帶著它們
+    resumed = Session.load(ctx.scope.workdir, s.id)                     # 存檔裡的 compact 紀錄也帶著它們
     assert _skill_text(ctx, "tdd") in resumed.messages[0]["content"]
     assert [it.key for it in parse_kept(resumed.messages)] == ["tdd", "a1", "review", "debug"]
 
@@ -213,9 +213,10 @@ async def test_two_compactions_in_a_row_keep_what_the_first_one_carried(tmp_path
 async def test_over_budget_drops_the_oldest_and_leaves_one_pointer_line_with_the_trace_path(tmp_path):
     ctx, s, model = await _worked_session(tmp_path, keep_recent_turns=0)
     # 預算 = summarize_at 的四分之一：只放得下最後一個 skill（review）加上回答，不放最舊的 tdd
-    ctx.compaction.summarize_at = 4 * (estimate_text(_skill_text(ctx, "review")) + estimate_text(ANSWER) + 250)
+    budget = 4 * (estimate_text(_skill_text(ctx, "review")) + estimate_text(ANSWER) + 250)
+    ctx.reconfigure(compaction=replace(ctx.config.compaction, summarize_at=budget))
     model.turns.append(text("摘要"))
-    await _compact_now(ctx, s)
+    await _compact_now(ctx)
     header = _header(s)
     assert _skill_text(ctx, "review") in header and ANSWER in header
     assert _skill_text(ctx, "tdd") not in header
@@ -227,9 +228,9 @@ async def test_over_budget_drops_the_oldest_and_leaves_one_pointer_line_with_the
 @pytest.mark.asyncio
 async def test_kept_text_is_at_most_a_quarter_of_the_summary_budget(tmp_path):
     ctx, s, model = await _worked_session(tmp_path, keep_recent_turns=0)
-    ctx.compaction.summarize_at = 4_000
+    ctx.reconfigure(compaction=replace(ctx.config.compaction, summarize_at=4_000))
     model.turns.append(text("摘要"))
-    await _compact_now(ctx, s)
+    await _compact_now(ctx)
     header = _header(s)
     kept = header[header.index("<kept-context>"):header.index("</kept-context>")]
     assert estimate_text(kept) <= 4_000 // 4 + 150                      # 預算加上說明文字的一點餘量
@@ -242,9 +243,9 @@ async def test_items_still_in_the_kept_tail_are_not_carried_twice(tmp_path):
     model = FakeModel(call("Skill", {"name": "tdd"}, "s1"), text("第一輪完成"),
                       call("Skill", {"name": "review"}, "s2"), text("第二輪完成"), text("摘要"))
     ctx, s = _agent(tmp_path, model, keep_recent_turns=1, summarize_at=100_000)
-    await _run(ctx, s, "第一個請求：用 tdd")
-    await _run(ctx, s, "第二個請求：用 review")
-    await _compact_now(ctx, s)
+    await _run(ctx, "第一個請求：用 tdd")
+    await _run(ctx, "第二個請求：用 review")
+    await _compact_now(ctx)
     assert [m["role"] for m in s.messages][:2] == ["user", "assistant"]
     review = _skill_text(ctx, "review")
     assert sum(str(m.get("content")).count(review) for m in s.messages) == 1          # 在尾段的工具結果裡，標頭不重複
@@ -256,18 +257,18 @@ async def test_a_newer_copy_in_the_tail_replaces_the_carried_older_one(tmp_path)
     model = FakeModel(call("Skill", {"name": "tdd"}, "s1"), text("第一輪完成"),
                       call("Skill", {"name": "tdd"}, "s2"), text("第二輪完成"), text("摘要"))
     ctx, s = _agent(tmp_path, model, keep_recent_turns=1, summarize_at=100_000)
-    await _run(ctx, s, "第一個請求")
-    await _run(ctx, s, "第二個請求")
-    await _compact_now(ctx, s)
+    await _run(ctx, "第一個請求")
+    await _run(ctx, "第二個請求")
+    await _compact_now(ctx)
     assert "<kept-skill" not in s.messages[0]["content"]       # 最新的一份就在尾段裡，不另外帶舊的
 
 
 @pytest.mark.asyncio
 async def test_a_skill_loaded_with_a_slash_command_is_carried_too(tmp_path):
     ctx, s = _agent(tmp_path, FakeModel(text("好"), text("摘要")), keep_recent_turns=0)
-    body = skill_command_message(ctx.project.skills["tdd"], "/tdd", "fix add()")
-    await _run(ctx, s, body)
-    await _compact_now(ctx, s)
+    body = skill_command_message(ctx.services.project.skills["tdd"], "/tdd", "fix add()")
+    await _run(ctx, body)
+    await _compact_now(ctx)
     header = _header(s)
     assert '<kept-skill name="tdd">' in header and _skill_text(ctx, "tdd") in header
 
@@ -276,8 +277,8 @@ async def test_a_skill_loaded_with_a_slash_command_is_carried_too(tmp_path):
 async def test_a_failed_skill_load_is_not_carried(tmp_path):
     model = FakeModel(call("Skill", {"name": "nope"}, "s1"), text("沒有這個 skill"), text("摘要"))
     ctx, s = _agent(tmp_path, model, keep_recent_turns=0)
-    await _run(ctx, s, "用 nope")
-    await _compact_now(ctx, s)
+    await _run(ctx, "用 nope")
+    await _compact_now(ctx)
     assert "<kept-context>" not in _header(s)
 
 
@@ -285,7 +286,7 @@ async def test_a_failed_skill_load_is_not_carried(tmp_path):
 async def test_the_overflow_path_carries_the_full_text_even_though_the_summary_input_is_shortened(tmp_path):
     ctx, s, model = await _worked_session(tmp_path, keep_recent_turns=0, summarize_at=100_000)
     model.turns.append(text("摘要"))
-    async for _ in _compact(ctx, s, _Tokens(), "接著做", force_reason="overflow"):
+    async for _ in _compact(ctx, _Tokens(), "接著做", force_reason="overflow"):
         pass
     header = _header(s)
     assert _skill_text(ctx, "tdd") in header and ANSWER in header           # 比 shorten 的上限（約 3000 字）長
@@ -300,8 +301,8 @@ async def test_a_failed_summary_still_carries_the_kept_text(tmp_path):
             yield  # pragma: no cover
 
     ctx, s, model = await _worked_session(tmp_path, keep_recent_turns=0)
-    ctx.model = Down()
-    await _compact_now(ctx, s)
+    ctx.scope.model = Down()
+    await _compact_now(ctx)
     assert _skill_text(ctx, "tdd") in _header(s) and ANSWER in _header(s)
 
 
@@ -309,9 +310,9 @@ async def test_a_failed_summary_still_carries_the_kept_text(tmp_path):
 async def test_the_session_shrinks_and_stays_under_the_summary_point(tmp_path):
     ctx, s, model = await _worked_session(tmp_path, keep_recent_turns=0, clear_at=20_000, summarize_at=30_000)
     model.turns.append(text("摘要"))
-    events = await _compact_now(ctx, s)
+    events = await _compact_now(ctx)
     done = [e for e in events if isinstance(e, ev.CompactionDone)][0]
-    assert done.tokens_after < done.tokens_before and done.tokens_after < ctx.compaction.summarize_at
+    assert done.tokens_after < done.tokens_before and done.tokens_after < ctx.config.compaction.summarize_at
 
 
 # ---- 純函式 -----------------------------------------------------------------
@@ -362,8 +363,8 @@ def _four_reads_after_a_skill() -> FakeModel:
 async def test_the_skill_text_survives_when_the_kept_tail_only_holds_a_cleared_copy(tmp_path):
     """尾段是清除之後的副本：比最近 3 筆舊的 Skill 結果在尾段裡已是佔位字。標頭不能因為「尾段有這筆」就不帶它。"""
     ctx, s = _agent(tmp_path, _four_reads_after_a_skill())              # 預設 keep_recent_turns=2、keep_tool_results=3
-    await _run(ctx, s, "用 tdd，再讀四次檔")
-    await _compact_now(ctx, s)
+    await _run(ctx, "用 tdd，再讀四次檔")
+    await _compact_now(ctx)
     skill = _skill_text(ctx, "tdd")
     assert [m["role"] for m in s.messages].count("tool") >= 1            # 確實有尾段（不是全部摘要掉）
     assert sum(skill in str(m.get("content")) for m in s.messages) == 1  # 全文在，而且只有一份
@@ -372,8 +373,8 @@ async def test_the_skill_text_survives_when_the_kept_tail_only_holds_a_cleared_c
 @pytest.mark.asyncio
 async def test_the_skill_text_survives_an_overflow_compaction_that_keeps_a_tail(tmp_path):
     ctx, s = _agent(tmp_path, _four_reads_after_a_skill(), summarize_at=100_000)
-    await _run(ctx, s, "用 tdd，再讀四次檔")
-    async for _ in _compact(ctx, s, _Tokens(), "接著做", force_reason="overflow"):
+    await _run(ctx, "用 tdd，再讀四次檔")
+    async for _ in _compact(ctx, _Tokens(), "接著做", force_reason="overflow"):
         pass
     skill = _skill_text(ctx, "tdd")
     assert [m["role"] for m in s.messages].count("tool") >= 1
@@ -383,9 +384,9 @@ async def test_the_skill_text_survives_an_overflow_compaction_that_keeps_a_tail(
 @pytest.mark.asyncio
 async def test_a_slash_skill_that_is_the_current_request_is_not_repeated_in_the_header(tmp_path):
     ctx, s = _agent(tmp_path, FakeModel(text("好"), text("摘要")), keep_recent_turns=0)
-    body = skill_command_message(ctx.project.skills["tdd"], "/tdd", "fix add()")
-    await _run(ctx, s, body)
-    async for _ in _compact(ctx, s, _Tokens(), body, force_reason="manual"):
+    body = skill_command_message(ctx.services.project.skills["tdd"], "/tdd", "fix add()")
+    await _run(ctx, body)
+    async for _ in _compact(ctx, _Tokens(), body, force_reason="manual"):
         pass
     header = _header(s)
     assert "<current-request>" in header and header.count(_skill_text(ctx, "tdd")) == 1

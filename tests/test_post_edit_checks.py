@@ -10,12 +10,13 @@ import pytest
 
 from penna.context.session import Session
 from penna.context.settings import load_settings
-from penna.permission.engine import PermissionEngine
 from penna.runtime.checks import EditCheck, edit_check_hook, parse_checks
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
 from penna.tools.shell import current_shell
+from penna.context.config import ChildEnv
 
 from .fake import FakeModel, call, text
+from .agent_factory import make_agent
 
 
 def _cmd(tmp_path: Path, body: str) -> str:
@@ -28,10 +29,9 @@ def _cmd(tmp_path: Path, body: str) -> str:
 
 async def _write_with_checks(tmp_path: Path, checks: list[EditCheck], file_path: str, content: str) -> str:
     model = FakeModel(call("Write", {"file_path": file_path, "content": content}), text("好"))
-    ctx = AgentContext(workdir=tmp_path, model=model,
-                       permissions=PermissionEngine.from_strings(tmp_path, "bypassPermissions"))
-    ctx.hooks.add("after_edit", edit_check_hook(checks, tmp_path))
-    async for _ in query("寫檔", ctx=ctx, session=Session.create(tmp_path, persist=False)):
+    ctx = make_agent(tmp_path, model, mode="bypassPermissions", session=Session.create(tmp_path, persist=False))
+    ctx.services.hooks.add("after_edit", edit_check_hook(checks, tmp_path, ChildEnv()))
+    async for _ in query("寫檔", ctx):
         pass
     return next(m["content"] for m in model.requests[1] if m.get("role") == "tool")
 
@@ -63,7 +63,7 @@ async def test_check_timeout_is_reported(tmp_path):
 
 @pytest.mark.asyncio
 async def test_hook_ignores_files_outside_the_workdir_and_calls_without_a_file(tmp_path):
-    hook = edit_check_hook([EditCheck("*", "exit 1")], tmp_path)
+    hook = edit_check_hook([EditCheck("*", "exit 1")], tmp_path, ChildEnv())
     assert await hook({"tool_input": {"file_path": str(tmp_path.parent / "x.py")}}) is None
     assert await hook({"tool_input": {}}) is None
 
@@ -75,10 +75,9 @@ async def test_a_failed_edit_never_runs_the_checks(tmp_path):
     check = _cmd(tmp_path, f"open(r'{ran}', 'w').write('x')\nprint('lint failed'); sys.exit(1)")
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     model = FakeModel(call("Edit", {"file_path": "a.py", "old_string": "nope", "new_string": "y"}), text("好"))
-    ctx = AgentContext(workdir=tmp_path, model=model,
-                       permissions=PermissionEngine.from_strings(tmp_path, "bypassPermissions"))
-    ctx.hooks.add("after_edit", edit_check_hook([EditCheck("*.py", check)], tmp_path))
-    async for _ in query("改檔", ctx=ctx, session=Session.create(tmp_path, persist=False)):
+    ctx = make_agent(tmp_path, model, mode="bypassPermissions", session=Session.create(tmp_path, persist=False))
+    ctx.services.hooks.add("after_edit", edit_check_hook([EditCheck("*.py", check)], tmp_path, ChildEnv()))
+    async for _ in query("改檔", ctx):
         pass
     result = next(m["content"] for m in model.requests[1] if m.get("role") == "tool")
     assert "lint failed" not in result and not ran.exists()
@@ -109,14 +108,14 @@ def test_parse_checks_from_settings(tmp_path):
 @pytest.mark.asyncio
 async def test_file_names_with_shell_metacharacters_never_reach_the_shell(tmp_path):
     marker = tmp_path / "pwned"
-    hook = edit_check_hook([EditCheck("*.py", "exit 1 {file}")], tmp_path)
+    hook = edit_check_hook([EditCheck("*.py", "exit 1 {file}")], tmp_path, ChildEnv())
     for name in ("a$(touch pwned).py", "b`touch pwned`.py", 'c".py', "d%PATH%.py", "e”; touch pwned; “.py",
                  "f'x'.py", "g;touch pwned.py"):
         out = await hook({"tool_input": {"file_path": name}})
         assert "略過" in out and "shell 特殊字元" in out
     assert not marker.exists()
     # 指令裡沒有 {file} 時檔名不會進 shell，照常執行
-    whole_project = edit_check_hook([EditCheck("*.py", "exit 0")], tmp_path)
+    whole_project = edit_check_hook([EditCheck("*.py", "exit 0")], tmp_path, ChildEnv())
     assert await whole_project({"tool_input": {"file_path": "x$y.py"}}) is None
 
 

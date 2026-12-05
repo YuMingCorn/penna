@@ -15,9 +15,13 @@ import os
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable
 
+from ..context.config import ChildEnv
 from ..runtime.events import ToolProgress
+
+if TYPE_CHECKING:
+    from ..runtime.agent import Agent
 
 MAX_OUTPUT = 30_000
 RENDER_ARG_CHARS = 80
@@ -44,13 +48,14 @@ class ToolContext:
     jobs: Any
     emit: Callable[[Any], None] | None = None
     can_use_tool: Any = None
-    agent: Any = None
+    agent: Agent | None = None
     session: Any = None
     turn: int = 0
     read_mtimes: dict[Path, float] = field(default_factory=dict)
     tool_call_id: str = ""
     tool_name: str = ""
     aemit: Callable[[Any], Awaitable[None]] | None = None
+    child_env: ChildEnv = field(default_factory=ChildEnv)   # 執行器放入整個會話共用的那一個；單獨呼叫工具時是空的規則
 
     def send(self, event: Any) -> None:
         if self.emit is not None:
@@ -281,20 +286,19 @@ def _match_deferred(registry: ToolRegistry, query: str) -> list[Tool]:
 def tool_search_tool(registry: ToolRegistry | None = None, max_results: int = 10) -> Tool:
     """ToolSearch：在延遲工具中搜尋並啟用其 schema，下一輪即可呼叫。
 
-    執行時優先使用 ctx.agent.tools（子 agent 有自己的 registry），否則用建立時綁定的 registry。
+    執行時優先使用 ctx.agent.scope.tools（子 agent 有自己的 registry），否則用建立時綁定的 registry。
     """
 
     async def run(args: dict, ctx: ToolContext) -> ToolOutput:
-        reg = getattr(ctx.agent, "tools", None) if ctx is not None else None
-        if not isinstance(reg, ToolRegistry):
-            reg = registry
+        agent = ctx.agent
+        reg = agent.scope.tools if agent is not None else registry
         if reg is None:
             return ToolOutput("Error: no tool registry available", is_error=True)
         query = str(args.get("query") or "").strip()
         if not query:
             return ToolOutput("Error: query is required", is_error=True)
         limit = int(args.get("max_results") or max_results)
-        hide = getattr(getattr(getattr(ctx, "agent", None), "permissions", None), "hidden", None)
+        hide = agent.services.permissions.hidden if agent is not None else None
         found = [t for t in _match_deferred(reg, query) if hide is None or not hide(t)][:max(1, limit)]
         if not found:
             remaining = ", ".join(n for n, _ in reg.deferred_catalog(hide)) or "(none)"

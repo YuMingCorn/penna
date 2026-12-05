@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from penna.model.client import OpenAIModel
+from penna.context.config import LoadedEnv
 
 URL = "http://engine.test:8000/v1"
 LLAMA_PROPS = {"default_generation_settings": {"n_ctx": 32768}, "total_slots": 4}
@@ -360,7 +361,7 @@ async def run_startup(tmp_path, monkeypatch, capsys, routes, **env) -> str:
     for key in ("USERPROFILE", "HOME"):
         monkeypatch.setenv(key, str(tmp_path / "home"))
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
-    monkeypatch.setattr(cli_app, "load_env", lambda: [])
+    monkeypatch.setattr(cli_app, "load_env", lambda: LoadedEnv([], set()))
     monkeypatch.setattr(cli_app, "setup_windows_console", lambda: None)
     real_build = cli_app.build
 
@@ -371,9 +372,9 @@ async def run_startup(tmp_path, monkeypatch, capsys, routes, **env) -> str:
         return httpx.Response(status, json=body)
 
     def build_with_fake_engine(args, console):
-        ctx, session, cfg = real_build(args, console)
-        ctx.model.transport = httpx.MockTransport(handler)
-        return ctx, session, cfg
+        ctx, cfg = real_build(args, console)
+        ctx.scope.model.transport = httpx.MockTransport(handler)
+        return ctx, cfg
 
     monkeypatch.setattr(cli_app, "build", build_with_fake_engine)
     await cli_app.amain(["--workdir", str(tmp_path), "--trust", "-p", "hi"])

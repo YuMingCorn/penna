@@ -1,5 +1,5 @@
 """trace 的 request.guards：這次請求實際生效的模型類型開關。
-由 app 用最後的 Config（所有覆寫都套完之後）從登記表（PROFILE_REGISTRY）一次算出，放在 AgentContext，子 agent 繼承；
+由 app 用最後的 Config（所有覆寫都套完之後）從登記表（PROFILE_REGISTRY）一次算出，放在 Agent，子 agent 繼承；
 欄位一律從登記表算，不手寫清單：新增一列自動出現在紀錄裡。"""
 
 from __future__ import annotations
@@ -14,11 +14,11 @@ from penna.cli.app import build, parse_args
 from penna.cli.commands import App, apply_config
 from penna.cli.render import Renderer
 from penna.context.config import PROFILE_REGISTRY, Config, ProfileRow
-from penna.context.session import Session
-from penna.permission.engine import PermissionEngine
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
+from penna.context.config import LoadedEnv
 
 from .fake import FakeModel, text
+from .agent_factory import make_agent
 
 FRONTIER_ENV = {"OPENAI_BASE_URL": "https://api.openai.com/v1", "OPENAI_API_KEY": "sk-real-key-123",
                 "AGENT_MODEL": "gpt-5"}
@@ -31,7 +31,7 @@ def _env(monkeypatch, tmp_path, values: dict[str, str]) -> None:
         monkeypatch.delenv(key, raising=False)
     for key, val in values.items():
         monkeypatch.setenv(key, val)
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])       # 不讀使用者真正的 ~/.penna/.env
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))       # 不讀使用者真正的 ~/.penna/.env
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
@@ -41,10 +41,10 @@ def _build(tmp_path):
     return build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
 
 
-async def _request_row(ctx: AgentContext, tmp_path) -> dict:
-    ctx.model = FakeModel(text("ok"))
-    session = Session.create(tmp_path)
-    async for _ in query("go", ctx=ctx, session=session):
+async def _request_row(ctx: Agent, tmp_path) -> dict:
+    ctx.scope.model = FakeModel(text("ok"))
+    session = ctx.scope.session
+    async for _ in query("go", ctx):
         pass
     rows = [json.loads(x) for x in (session.trace.root / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     return next(r for r in rows if r["type"] == "request")
@@ -67,12 +67,12 @@ def test_profile_guards_is_derived_from_the_registry_not_a_hand_written_list(mon
 async def test_trace_request_records_every_registry_field_with_its_effective_value(
         tmp_path, monkeypatch, env, profile):
     _env(monkeypatch, tmp_path, env)
-    ctx, _session, cfg = _build(tmp_path)
+    ctx, cfg = _build(tmp_path)
     row = await _request_row(ctx, tmp_path)
     assert row["guards"] == {"model_profile": profile,
                              **{field: (r.local if profile == "local" else r.frontier)
                                 for field, r in PROFILE_REGISTRY.items()}}
-    assert row["guards"] == ctx.guards
+    assert row["guards"] == ctx.config.guards
     assert all(row["guards"][field] == getattr(cfg, field) for field in PROFILE_REGISTRY)
 
 
@@ -82,7 +82,7 @@ async def test_guards_are_the_final_values_after_environment_and_settings_overri
     (tmp_path / ".agent").mkdir()
     (tmp_path / ".agent" / "settings.json").write_text(
         json.dumps({"config": {"repetition_guard": True}}), encoding="utf-8")
-    ctx, _session, _cfg = _build(tmp_path)
+    ctx, _cfg = _build(tmp_path)
     row = await _request_row(ctx, tmp_path)
     assert row["guards"]["model_profile"] == "frontier"
     assert row["guards"]["task_reminder_turns"] == 5 and row["guards"]["repetition_guard"] is True
@@ -91,19 +91,19 @@ async def test_guards_are_the_final_values_after_environment_and_settings_overri
 
 def test_subagents_inherit_the_guards(tmp_path, monkeypatch):
     _env(monkeypatch, tmp_path, FRONTIER_ENV)
-    ctx, _session, _cfg = _build(tmp_path)
-    assert ctx.guards and ctx.spawn_child("helper").guards == ctx.guards
-    assert ctx.spawn_child("helper2", exclude_tools={"Agent"}).guards == ctx.guards
-    assert AgentContext(workdir=tmp_path, model=FakeModel(),
-                        permissions=PermissionEngine(tmp_path)).guards == {}     # 不是 app 建的：沒有記錄
+    ctx, _cfg = _build(tmp_path)
+    assert ctx.config.guards and ctx.spawn_child("helper").config.guards == ctx.config.guards
+    assert ctx.spawn_child("helper2", exclude_tools={"Agent"}).config.guards == ctx.config.guards
+    assert make_agent(tmp_path, FakeModel()).config.guards == {}     # 不是 app 建的：沒有記錄
 
 
 def test_config_set_refreshes_the_guards(tmp_path, monkeypatch):
     _env(monkeypatch, tmp_path, LOCAL_ENV)
-    ctx, session, cfg = _build(tmp_path)
+    ctx, cfg = _build(tmp_path)
+    session = ctx.scope.session
     console = Console(file=io.StringIO())
-    app = App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=cfg)
-    assert ctx.guards["repetition_guard"] is True
+    app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=cfg)
+    assert ctx.config.guards["repetition_guard"] is True
     apply_config(app, "repetition_guard", False)
-    assert ctx.guards["repetition_guard"] is False and ctx.guards == {
+    assert ctx.config.guards["repetition_guard"] is False and ctx.config.guards == {
         "model_profile": "local", **{f: getattr(cfg, f) for f in PROFILE_REGISTRY}}

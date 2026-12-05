@@ -50,12 +50,11 @@ def test_a_fresh_user_env_does_not_make_any_profile_field_explicit(tmp_path, mon
     for key in [k for k in env if k.startswith(("AGENT_", "OPENAI_"))]:
         del env[key]
     monkeypatch.setattr(os, "environ", env)                        # load_dotenv 寫進這份複本，不污染其他測試
-    monkeypatch.setattr(config_module, "_DOTENV_NAMES", set())
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
     monkeypatch.chdir(tmp_path)
     path, created = config_module.init_user_env()
     assert created and path.is_file()
-    assert config_module.load_env()
+    assert config_module.load_env().files
     assert env_explicit_profile_fields() == set()
     monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-real-key-123")

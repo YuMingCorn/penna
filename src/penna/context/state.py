@@ -1,98 +1,15 @@
-"""兩層狀態：會話層基礎設施單例 STATE，與極簡的反應式 UI store。
+"""極簡的反應式 UI store：Zustand 風格的不可變 UI 狀態，set_state 換掉整個值。
 
-第一層 SessionState：整個行程共用、可直接改的會話資料（模型、端點、token、遙測計數）。
-第二層 ReactiveStore：Zustand 風格的不可變 UI 狀態，set_state 換掉整個值。
+會話本身的資料不放在這裡：設定在 agent.config、服務在 agent.services、每個 agent 自己的狀態與用量在 agent.scope。
 """
 
 from __future__ import annotations
 
-import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, fields, replace
-from pathlib import Path
+from dataclasses import dataclass, field, replace
 from typing import Any, Generic, TypeVar
 
 T = TypeVar("T")
-
-_COUNTER_FIELDS = ("turns", "tool_calls", "compactions", "hook_runs", "repetition_aborts")
-
-
-@dataclass
-class SessionState:
-    """會話層基礎設施：可變、整個行程只有一份（見 STATE）。"""
-    session_id: str = ""
-    workdir: Path | None = None
-    started_at: float = 0.0
-    model: str = ""
-    base_url: str = ""
-    permission_mode: str = "default"
-    language: str = ""
-    show_thinking: bool = True
-    temperature: float = 0.0
-    max_turns: int = 0
-    max_query_tokens: int = 0
-    context_tokens: int = 0
-    cost_usd: float = 0.0
-    input_tokens: int = 0
-    output_tokens: int = 0
-    cached_tokens: int = 0
-    turns: int = 0
-    tool_calls: int = 0
-    compactions: int = 0
-    hook_runs: int = 0
-    repetition_aborts: int = 0
-    telemetry: dict[str, int] = field(default_factory=dict)
-    extra: dict[str, Any] = field(default_factory=dict)
-
-    def configure_from_config(self, cfg: Any, session_id: str = "") -> SessionState:
-        """從 Config（或任何有同名屬性的物件）複製會話設定。"""
-        if session_id:
-            self.session_id = session_id
-        if not self.started_at:
-            self.started_at = time.time()
-        workdir = getattr(cfg, "workdir", None)
-        if workdir is not None:
-            self.workdir = Path(workdir)
-        self.permission_mode = str(getattr(cfg, "mode", self.permission_mode) or self.permission_mode)
-        for name in ("model", "base_url", "language", "show_thinking", "temperature",
-                     "max_turns", "max_query_tokens", "context_tokens"):
-            if hasattr(cfg, name):
-                setattr(self, name, getattr(cfg, name))
-        return self
-
-    def record_usage(self, input_tokens: int, output_tokens: int, cached_tokens: int = 0,
-                     cost_usd: float = 0.0) -> None:
-        self.input_tokens += max(0, int(input_tokens or 0))
-        self.output_tokens += max(0, int(output_tokens or 0))
-        self.cached_tokens += max(0, int(cached_tokens or 0))
-        self.cost_usd += max(0.0, float(cost_usd or 0.0))
-
-    def inc_telemetry(self, key: str, delta: int = 1) -> int:
-        """累加遙測計數；key 是內建計數欄位（turns、tool_calls…）時一併更新該欄位。"""
-        self.telemetry[key] = self.telemetry.get(key, 0) + delta
-        if key in _COUNTER_FIELDS:
-            setattr(self, key, getattr(self, key) + delta)
-        return self.telemetry[key]
-
-    def snapshot(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["workdir"] = str(self.workdir) if self.workdir is not None else ""
-        return data
-
-
-STATE = SessionState()
-
-
-def get_state() -> SessionState:
-    return STATE
-
-
-def reset_state() -> SessionState:
-    """把單例就地恢復成預設值（保留物件身分，已拿到參照的模組不會失效）。"""
-    fresh = SessionState()
-    for f in fields(SessionState):
-        setattr(STATE, f.name, getattr(fresh, f.name))
-    return STATE
 
 
 class ReactiveStore(Generic[T]):

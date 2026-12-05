@@ -42,7 +42,7 @@ import httpx
 
 from . import events as ev
 from .trace import judge_scope, traced_judge
-from ..context.config import child_env
+from ..context.config import ChildEnv
 from ..tools.shell import collect, decode, spawn
 
 HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error"]
@@ -315,6 +315,7 @@ class HookDispatcher:
     errors: list[str] = field(default_factory=list)
     prompt_runner: PromptRunner | None = None
     http_transport: httpx.AsyncBaseTransport | None = None
+    child_env: ChildEnv = field(default_factory=ChildEnv)   # command hook 的子程序環境變數（會話共用的那一個由建立方放進來）
 
     # ---- 註冊 -------------------------------------------------------------------
 
@@ -470,9 +471,9 @@ class HookDispatcher:
         return HookRun(spec, outcome, code, int((time.monotonic() - t0) * 1000))
 
     async def _run_command(self, spec: HookSpec, payload: dict[str, Any]) -> tuple[HookOutcome, int | None]:
-        env = {**child_env(), "PENNA_PROJECT_DIR": str(self.workdir), "AGENT_PROJECT_DIR": str(self.workdir)}
+        env = {**self.child_env.build(), "PENNA_PROJECT_DIR": str(self.workdir), "AGENT_PROJECT_DIR": str(self.workdir)}
         try:
-            proc, tree = await spawn(spec.command or "", self.workdir, stdin_pipe=True, separate_stderr=True, env=env)
+            proc, tree = await spawn(spec.command or "", self.workdir, env=env, stdin_pipe=True, separate_stderr=True)
         except OSError as e:
             return HookOutcome(error=f"無法執行：{e}"), None
         # 用 ASCII 跳脫：Windows 上的 hook 程式常以 cp950 讀 stdin，非 ASCII 字元會解碼失敗

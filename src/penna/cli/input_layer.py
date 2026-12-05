@@ -814,7 +814,7 @@ class InputRouter:
     def drain_steer(self) -> list[str]:
         """非阻塞取出已經打進來、還沒被讀走的輸入，當成這次請求的中途指示。
 
-        給 `AgentContext.steer` 用，所以必須非阻塞，而且不能吞掉 EOF 記號（None）——
+        給 `AgentScope.steer` 用，所以必須非阻塞，而且不能吞掉 EOF 記號（None）——
         原樣放回，主迴圈才會照常結束。
         斜線指令不注入模型（那是 CLI 要做的事），先收進 `_held`，等這次請求結束再執行。
         """

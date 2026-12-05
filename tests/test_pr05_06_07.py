@@ -11,19 +11,18 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from penna import AgentContext
 from penna.runtime import events as ev
 from penna.permission.checkpoint import CheckpointManager
 from penna.cli.commands import App, dispatch
 from penna.context.compact import select_recent_tail
 from penna.context.config import Config
 from penna.tools.mcp import MCPManager
-from penna.permission.engine import PermissionEngine
 from penna.context.prompt import build_system_prompt
 from penna.cli.render import Renderer
 from penna.context.session import Session
 from penna.context.settings import load_settings
 from penna.tools import default_tools
+from .agent_factory import make_agent
 
 
 _ECHO_MCP_SCRIPT = """
@@ -86,10 +85,10 @@ async def test_pr05_mcp_manager_settings_and_cmd_mcp(tmp_path: Path):
         # /mcp command renders status table
         cfg = Config.from_env()
         cfg.workdir = tmp_path
-        ctx = AgentContext(workdir=tmp_path, model=_DummyModel(), tools=reg, mcp=mgr)
-        sess = Session.create(tmp_path, persist=False)
+        ctx = make_agent(tmp_path, _DummyModel(), registry=reg, mcp=mgr, session=Session.create(tmp_path, persist=False))
+        sess = ctx.scope.session
         console = Console(record=True, width=120)
-        app = App(console=console, ctx=ctx, session=sess, renderer=Renderer(console), cfg=cfg)
+        app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=cfg)
         await dispatch("/mcp", app)
         out = console.export_text()
         assert "echo" in out and "connected" in out
@@ -138,13 +137,13 @@ async def test_pr07_plan_artifact_prebuild_checkpoint_and_diff(tmp_path: Path):
     cfg = Config.from_env()
     cfg.workdir = tmp_path
     cp_mgr = CheckpointManager(tmp_path)
-    ctx = AgentContext(workdir=tmp_path, model=_DummyModel(), permissions=PermissionEngine(tmp_path), checkpoints=cp_mgr)
-    sess = Session.create(tmp_path, persist=False)
+    ctx = make_agent(tmp_path, _DummyModel(), checkpoints=cp_mgr, session=Session.create(tmp_path, persist=False))
+    sess = ctx.scope.session
     console = Console(record=True, width=120)
-    app = App(console=console, ctx=ctx, session=sess, renderer=Renderer(console), cfg=cfg)
+    app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=cfg)
 
     res_plan = await dispatch("/plan add helper", app)
-    assert ctx.permissions.mode == "plan"
+    assert ctx.config.mode == "plan"
     assert res_plan.run_prompt
     plan_file = tmp_path / ".agent" / "plans" / f"{sess.id}.md"
     assert plan_file.is_file()
@@ -152,7 +151,7 @@ async def test_pr07_plan_artifact_prebuild_checkpoint_and_diff(tmp_path: Path):
     # Simulate assistant plan reply
     sess.append({"role": "assistant", "content": "1. Add helper()\n2. Run pytest"})
     res_build = await dispatch("/build", app)
-    assert ctx.permissions.mode == "default"
+    assert ctx.config.mode == "default"
     assert "<approved-plan" in res_build.run_prompt
     assert "Add helper()" in res_build.run_prompt
     assert any(cp.label == "pre-build" for cp in cp_mgr.list())

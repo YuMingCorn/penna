@@ -9,6 +9,8 @@ import httpx
 import pytest
 
 from penna.model.dialect import EngineProbe, resolve_window
+from penna.context.config import LoadedEnv
+from penna.runtime.agent import RuntimeServices
 
 from .test_window_fact import MODEL, URL, FakeOllama
 
@@ -41,15 +43,15 @@ async def test_startup_warns_for_every_node_whose_probe_failed_not_only_the_lead
         "side": {"base_url": SIDE, "model": MODEL}, "dead": {"base_url": DOWN, "model": MODEL}}}}), encoding="utf-8")
     monkeypatch.setenv("OPENAI_BASE_URL", URL)
     monkeypatch.setenv("AGENT_MODEL", MODEL)
-    monkeypatch.setattr(cli_app, "load_env", lambda: [])
+    monkeypatch.setattr(cli_app, "load_env", lambda: LoadedEnv([], set()))
     monkeypatch.setattr(cli_app, "setup_windows_console", lambda: None)
     real_build = cli_app.build
 
     def build_with_fake_engines(args, console):
-        ctx, session, cfg = real_build(args, console)
-        for node in ctx.model_pool.models.values():
+        ctx, cfg = real_build(args, console)
+        for node in ctx.services.model_pool.models.values():
             node.transport = engines[node.base_url].transport()
-        return ctx, session, cfg
+        return ctx, cfg
 
     monkeypatch.setattr(cli_app, "build", build_with_fake_engines)
     await cli_app.amain(["--workdir", str(tmp_path), "--trust", "-p", "hi"])
@@ -63,29 +65,28 @@ async def test_startup_warns_for_every_node_whose_probe_failed_not_only_the_lead
 async def test_a_one_shot_run_releases_the_context_like_the_interactive_mode(tmp_path, monkeypatch):
     """-p 結束時也要收掉 MCP 伺服器、背景工作與模型池的背景再探測（amain 外層的 finally），不能只有互動模式才收。"""
     import penna.cli.app as cli_app
-    from penna.runtime.loop import AgentContext
 
     engines = {URL: FakeOllama(loaded=4096)}
     monkeypatch.setenv("OPENAI_BASE_URL", URL)
     monkeypatch.setenv("AGENT_MODEL", MODEL)
-    monkeypatch.setattr(cli_app, "load_env", lambda: [])
+    monkeypatch.setattr(cli_app, "load_env", lambda: LoadedEnv([], set()))
     monkeypatch.setattr(cli_app, "setup_windows_console", lambda: None)
-    real_build, real_aclose, closed = cli_app.build, AgentContext.aclose, []
+    real_build, real_aclose, closed = cli_app.build, RuntimeServices.aclose, []
 
     def build_with_fake_engines(args, console):
-        ctx, session, cfg = real_build(args, console)
-        for node in ctx.model_pool.models.values():
+        ctx, cfg = real_build(args, console)
+        for node in ctx.services.model_pool.models.values():
             node.transport = engines[node.base_url].transport()
-        return ctx, session, cfg
+        return ctx, cfg
 
     async def recording_aclose(self):
-        closed.append(self.depth)
+        closed.append(self)
         await real_aclose(self)
 
     monkeypatch.setattr(cli_app, "build", build_with_fake_engines)
-    monkeypatch.setattr(AgentContext, "aclose", recording_aclose)
+    monkeypatch.setattr(RuntimeServices, "aclose", recording_aclose)
     await cli_app.amain(["--workdir", str(tmp_path), "--trust", "-p", "hi"])
-    assert closed.count(0) == 1                          # lead 的 context 收了，而且只收一次
+    assert len(closed) == 1                              # 整棵 agent 樹的服務收了，而且只收一次
 
 
 # ---- 10：resolve_window 的邊界 -----------------------------------------------------------------------

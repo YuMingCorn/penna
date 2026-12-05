@@ -10,12 +10,12 @@ from pathlib import Path
 import pytest
 
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, PermissionResult, query
-from penna.permission.engine import PermissionEngine
+from penna.runtime.loop import PermissionResult, query
 from penna.context.session import Session
 from penna.task.store import TaskError, TaskStore
 
 from .fake import FakeModel, call, text
+from .agent_factory import make_agent
 
 
 def test_create_and_dependencies(tmp_path):
@@ -97,10 +97,10 @@ def test_stale_lock_is_broken(tmp_path):
 
 
 def make(tmp_path: Path, model, mode="default"):
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path, mode=mode))
+    ctx = make_agent(tmp_path, model, mode=mode, session=Session.create(tmp_path))
     ctx.use_tasks(TaskStore.for_workdir(tmp_path))
     ctx.enable_subagents()
-    return ctx, Session.create(tmp_path)
+    return ctx, ctx.scope.session
 
 
 async def collect(gen):
@@ -120,7 +120,7 @@ async def test_task_tools_no_permission_and_events(tmp_path):
                       call("TaskUpdate", {"taskId": "1", "status": "completed", "result": "3 個測試"}, "c5"),
                       call("TaskList", {}, "c6"), text("ok"))
     ctx, s = make(tmp_path, model)
-    events = await collect(query("規劃", ctx=ctx, session=s))
+    events = await collect(query("規劃", ctx))
     assert not of(events, ev.PermissionRequest)
     changes = [(e.task_id, e.status, e.action) for e in of(events, ev.TaskChanged)]
     assert changes == [("1", "pending", "created"), ("2", "pending", "created"),
@@ -136,7 +136,7 @@ async def test_task_reminder_after_three_turns(tmp_path):
     turns = [call("TaskCreate", {"subject": "a"}, "c0")] + \
             [call("Glob", {"pattern": "*"}, f"c{i}") for i in range(1, 5)] + [text("ok")]
     ctx, s = make(tmp_path, FakeModel(*turns))
-    await collect(query("x", ctx=ctx, session=s))
+    await collect(query("x", ctx))
     tool_msgs = [m["content"] for m in s.messages if m["role"] == "tool"]
     flags = ["<task-reminder>" in m for m in tool_msgs]
     assert flags == [False, False, False, True, False]   # 第 0 輪建任務，第 3 輪提醒，之後重新計算
@@ -151,8 +151,8 @@ async def test_subagent_runs_with_own_context_and_returns_report(tmp_path):
         text("x 定義在 a.py 第 1 行"),                                                               # sub1 報告
         text("子 agent 說在 a.py"))                                                                 # lead
     ctx, s = make(tmp_path, model)
-    ctx.max_depth = 1      # 子 agent 已在最深一層，不能再派生
-    events = await collect(query("x 在哪", ctx=ctx, session=s))
+    ctx.reconfigure(max_depth=1)      # 子 agent 已在最深一層，不能再派生
+    events = await collect(query("x 在哪", ctx))
     spawned, finished = of(events, ev.SubagentSpawned)[0], of(events, ev.SubagentFinished)[0]
     assert spawned.name == "sub1" and spawned.agent == "lead" and finished.stop_reason == "end_turn"
     # 子 agent 的請求：獨立上下文，只有它自己的任務；max_depth=1 時工具沒有 Agent
@@ -180,7 +180,7 @@ async def test_subagent_permission_goes_through_parent_callback(tmp_path):
         asked.append((req.agent, req.tool))
         return PermissionResult(True)
 
-    events = await collect(query("x", ctx=ctx, session=s, can_use_tool=answer))
+    events = await collect(query("x", ctx, can_use_tool=answer))
     assert asked == [("sub1", "Write")] and (tmp_path / "out.txt").read_text(encoding="utf-8") == "hi"
     assert of(events, ev.PermissionRequest)[0].agent == "sub1"
 
@@ -201,9 +201,9 @@ async def test_parallel_subagents_and_on_stop_hook_for_every_agent(tmp_path):
                      text("報告"), text("報告"), text("總結"))
     ctx, s = make(tmp_path, model)
     stops = []
-    ctx.hooks.add("on_stop", lambda p: stops.append(p["agent_name"]))
+    ctx.services.hooks.add("on_stop", lambda p: stops.append(p["agent_name"]))
     t0 = _t.monotonic()
-    events = await collect(query("x", ctx=ctx, session=s))
+    events = await collect(query("x", ctx))
     assert _t.monotonic() - t0 < 1.1           # 兩個子 agent 並行（依序會超過 1.2 秒）
     assert sorted(e.name for e in of(events, ev.SubagentFinished)) == ["sub1", "sub2"]
     assert sorted(stops[:2]) == ["sub1", "sub2"] and stops[-1] == "lead"   # 子 agent 各跑一次 on_stop，lead 最後
@@ -214,7 +214,7 @@ async def test_subagent_in_plan_mode_cannot_write(tmp_path):
     model = FakeModel(call("Agent", {"description": "w", "prompt": "寫檔"}),
                       call("Write", {"file_path": "x.txt", "content": "x"}, "s1"), text("被擋"), text("ok"))
     ctx, s = make(tmp_path, model, mode="plan")
-    events = await collect(query("x", ctx=ctx, session=s))
+    events = await collect(query("x", ctx))
     assert not (tmp_path / "x.txt").exists()
     assert any(isinstance(e, ev.PermissionDecision) and e.agent == "sub1" and e.verdict == "deny" for e in events)
 

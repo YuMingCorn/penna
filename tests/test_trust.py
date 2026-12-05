@@ -11,13 +11,12 @@ from rich.console import Console
 from penna.cli.app import ensure_workspace_trust
 from penna.cli.commands import App, dispatch
 from penna.context.config import Config
-from penna.runtime.loop import AgentContext
-from penna.permission.engine import PermissionEngine
 from penna.cli.render import Renderer
 from penna.context.session import Session
 from penna.permission.trust import Trust, TrustStore, normalize_dir, scan_workspace_risks, trust_store_path
 
 from .fake import FakeModel
+from .agent_factory import make_agent
 
 
 def _console() -> tuple[Console, io.StringIO]:
@@ -174,12 +173,12 @@ def test_ensure_workspace_trust_interactive_choices(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_trust_slash_command_add_status_remove(tmp_path):
     console, buf = _console()
-    ctx = AgentContext(workdir=tmp_path, model=FakeModel(), permissions=PermissionEngine(tmp_path))
-    session = Session.create(tmp_path)
+    ctx = make_agent(tmp_path, FakeModel(), session=Session.create(tmp_path))
+    session = ctx.scope.session
     cfg = Config(base_url="http://127.0.0.1:8080/v1", api_key="local", model="fake",
                  temperature=0.0, mode="default", workdir=tmp_path, context_tokens=100_000,
                  max_turns=10, max_concurrent_model_calls=2, show_thinking=False)
-    app = App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=cfg)
+    app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=cfg)
 
     await dispatch("/trust", app)
     assert "未持久化" in buf.getvalue()

@@ -7,9 +7,9 @@ import pytest
 
 from penna.context.session import Session
 from penna.model.client import ModelEndpointError, ModelHTTPError, explain_model_error
-from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
+from .agent_factory import make_agent
 
 URL = "http://10.0.0.1:8080/v1"
 
@@ -44,8 +44,8 @@ class Unreachable:
 
 @pytest.mark.asyncio
 async def test_the_loop_reports_the_explanation(tmp_path):
-    ctx = AgentContext(workdir=tmp_path, model=Unreachable(), permissions=PermissionEngine.from_strings(tmp_path, "default"))
-    events = [e async for e in query("hi", ctx=ctx, session=Session.create(tmp_path, persist=False))]
+    ctx = make_agent(tmp_path, Unreachable(), mode="default", session=Session.create(tmp_path, persist=False))
+    events = [e async for e in query("hi", ctx)]
     errors = [e for e in events if isinstance(e, ev.Error)]
     assert errors and "連不到模型伺服器（http://10.0.0.1:8080/v1）" in errors[0].message
     assert "penna admin check" in errors[0].message

@@ -9,15 +9,15 @@ from pathlib import Path
 
 import pytest
 
-from penna import AgentContext, query
+from penna import query
 from penna.runtime import events as ev
 from penna.model.client import (
     OpenAIModel,
     extract_inline_tool_calls,
     repair_tool_json,
 )
-from penna.permission.engine import PermissionEngine
 from penna.context.session import Session
+from .agent_factory import make_agent
 
 
 def _start_server(routes: dict[tuple[str, str], tuple[int, dict]]):
@@ -148,13 +148,9 @@ async def test_loop_recovers_malformed_json_tool_args(tmp_path: Path):
             else:
                 yield ev.TextDelta(text="Read succeeded.")
 
-    ctx = AgentContext(
-        workdir=tmp_path,
-        model=_BadJsonModel(),
-        permissions=PermissionEngine(tmp_path, mode="bypassPermissions"),
-    )
-    sess = Session.create(tmp_path, persist=False)
-    events = [e async for e in query("read hello.txt", ctx=ctx, session=sess)]
+    ctx = make_agent(tmp_path, _BadJsonModel(), mode="bypassPermissions", session=Session.create(tmp_path, persist=False))
+    sess = ctx.scope.session
+    events = [e async for e in query("read hello.txt", ctx)]
     results = [e for e in events if isinstance(e, ev.ToolResult)]
     assert len(results) == 1
     assert not results[0].is_error

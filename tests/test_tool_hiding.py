@@ -5,12 +5,12 @@ from __future__ import annotations
 import pytest
 
 from penna.context.session import Session
-from penna.permission.engine import PermissionEngine
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
 from penna.tools import default_tools
 
 from .fake import FakeModel, text
 from .test_managed_settings import _build, managed  # noqa: F401
+from .agent_factory import make_agent, scoped_engine
 
 
 def names(schemas: list[dict]) -> set[str]:
@@ -25,17 +25,17 @@ def names(schemas: list[dict]) -> set[str]:
 ])
 def test_only_tools_a_bare_deny_rule_blocks_are_hidden(tmp_path, deny, gone, kept):
     tools = default_tools()
-    perms = PermissionEngine.from_strings(tmp_path, "default", deny=deny)
-    shown = names(tools.schemas(include_deferred=False, hide=perms.hidden))
+    perms = scoped_engine(tmp_path, "default", deny=deny)
+    shown = names(tools.schemas(include_deferred=False, hide=perms.engine.hidden))
     assert not (gone & shown) and kept <= shown
 
 
 @pytest.mark.asyncio
 async def test_the_model_never_sees_a_denied_tool(tmp_path):
     model = FakeModel(text("ok"))
-    perms = PermissionEngine.from_strings(tmp_path, "default", deny=["Bash"])
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=perms)
-    [e async for e in query("hi", ctx=ctx, session=Session.create(tmp_path, persist=False))]
+    perms = scoped_engine(tmp_path, "default", deny=["Bash"])
+    ctx = make_agent(tmp_path, model, mode="default", permissions=perms, session=Session.create(tmp_path, persist=False))
+    [e async for e in query("hi", ctx)]
     sent = names(model.tools[0])
     assert "Bash" not in sent and "BashOutput" not in sent and "Read" in sent
 
@@ -43,11 +43,11 @@ async def test_the_model_never_sees_a_denied_tool(tmp_path):
 def test_office_profile_has_no_task_or_worktree_tools(tmp_path, managed, monkeypatch):  # noqa: F811
     (tmp_path / "repo").mkdir()
     monkeypatch.setenv("AGENT_PROFILE", "office")
-    office, _, _ = _build(tmp_path, monkeypatch)
+    office, _ = _build(tmp_path, monkeypatch)
     monkeypatch.setenv("AGENT_PROFILE", "coding")
-    coding, _, _ = _build(tmp_path, monkeypatch)
-    assert "TaskCreate" not in office.tools.names() and "MergeTaskWorktree" not in office.tools.names()
-    assert "TaskCreate" in coding.tools.names()
+    coding, _ = _build(tmp_path, monkeypatch)
+    assert "TaskCreate" not in office.scope.tools.names() and "MergeTaskWorktree" not in office.scope.tools.names()
+    assert "TaskCreate" in coding.scope.tools.names()
 
 
 
@@ -56,12 +56,12 @@ async def test_hidden_deferred_tools_are_not_offered_or_activated(tmp_path):
     from penna.tools.base import ToolContext
     from penna.tools.bash import JobManager
 
-    perms = PermissionEngine.from_strings(tmp_path, "default", deny=["Read"])
-    ctx = AgentContext(workdir=tmp_path, model=FakeModel(text("ok")), permissions=perms)
+    perms = scoped_engine(tmp_path, "default", deny=["Read"])
+    ctx = make_agent(tmp_path, FakeModel(text("ok")), mode="default", permissions=perms)
     assert "SymbolOutline" not in ctx.system_prompt()
-    search = ctx.tools.get("ToolSearch")
+    search = ctx.scope.tools.get("ToolSearch")
     out = await search.run({"query": "select:SymbolOutline"}, ToolContext(tmp_path, "lead", JobManager(), agent=ctx))
     offered = out.content.partition("Deferred tools:")[2]
     assert out.content.startswith("No deferred tools match") and "SymbolOutline" not in offered
     assert "RepoMap" not in offered                   # 目錄裡只剩 coding 助理類型延遲載入的辦公室工具
-    assert "SymbolOutline" not in names(ctx.tools.schemas(include_deferred=False, hide=perms.hidden))
+    assert "SymbolOutline" not in names(ctx.scope.tools.schemas(include_deferred=False, hide=perms.engine.hidden))

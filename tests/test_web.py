@@ -14,24 +14,22 @@ from rich.console import Console
 
 from penna.cli import parse_args
 from penna.cli.web import WebApp, plain_file_name, serve
-from penna.context.session import Session
-from penna.permission.engine import PermissionEngine
 from penna.runtime.audit import AuditLog
-from penna.runtime.loop import AgentContext
 
 from .fake import FakeModel, call, text
 from .test_cov_cli_commands import isolated_env  # noqa: F811
+from .agent_factory import make_agent, scoped_engine
 
 
 def make_app(root: Path, *turns, deny=(), mode="default") -> WebApp:
-    perms = PermissionEngine.from_strings(root, mode, deny=list(deny))
-    ctx = AgentContext(workdir=root, model=FakeModel(*turns), permissions=perms)
-    ctx.audit = AuditLog(root.parent / f"{root.name}-audit.jsonl")
-    return WebApp(ctx, Session.create(root, persist=False))
+    perms = scoped_engine(root, mode, deny=list(deny))
+    ctx = make_agent(root, FakeModel(*turns), mode=mode, permissions=perms)
+    ctx.services.audit = AuditLog(root.parent / f"{root.name}-audit.jsonl")
+    return WebApp(ctx)
 
 
 def audit_rows(app: WebApp) -> list[dict]:
-    path = app.ctx.audit.path
+    path = app.agent.services.audit.path
     return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
 
@@ -108,7 +106,7 @@ def test_only_plain_file_names_are_accepted(name):
 @pytest.mark.asyncio
 async def test_files_downloads_and_uploads_follow_the_rules_and_are_audited(running):
     app, client = await running(deny=["Read(secret.txt)", "Write(blocked.txt)"])
-    root = Path(app.ctx.workdir)
+    root = Path(app.agent.scope.workdir)
     (root / "報表.txt").write_text("內容", encoding="utf-8")
     (root / "secret.txt").write_text("x", encoding="utf-8")
     (root / ".hidden").write_text("x", encoding="utf-8")
@@ -137,8 +135,8 @@ async def test_files_downloads_and_uploads_follow_the_rules_and_are_audited(runn
 @pytest.mark.asyncio
 async def test_required_audit_log_that_fails_blocks_file_actions(running):
     app, client = await running()
-    (Path(app.ctx.workdir) / "a.txt").write_text("x", encoding="utf-8")
-    app.ctx.audit.required, app.ctx.audit.failed = True, "disk full"
+    (Path(app.agent.scope.workdir) / "a.txt").write_text("x", encoding="utf-8")
+    app.agent.services.audit.required, app.agent.services.audit.failed = True, "disk full"
     r = await client.get("/download", params={"name": "a.txt"})
     assert r.status_code == 403 and "稽核紀錄" in r.json()["error"]
 
@@ -161,7 +159,7 @@ async def _ask_and_answer(client: httpx.AsyncClient, answer: dict | None) -> lis
 async def test_a_tool_call_that_needs_confirmation_waits_for_the_browser(running):
     app, client = await running(call("Write", {"file_path": "a.txt", "content": "hi"}), text("寫好了"))
     events = await _ask_and_answer(client, {"allow": True})
-    assert (Path(app.ctx.workdir) / "a.txt").read_text(encoding="utf-8") == "hi"
+    assert (Path(app.agent.scope.workdir) / "a.txt").read_text(encoding="utf-8") == "hi"
     types = [e["type"] for e in events]
     assert types.index("permission_request") < types.index("tool_result") and types[-1] == "done"
     assert events[-1]["final_text"] == "寫好了"
@@ -171,7 +169,7 @@ async def test_a_tool_call_that_needs_confirmation_waits_for_the_browser(running
 async def test_a_refusal_in_the_browser_stops_the_tool_call(running):
     app, client = await running(call("Write", {"file_path": "a.txt", "content": "hi"}), text("好"))
     events = await _ask_and_answer(client, {"allow": False, "reason": "不要"})
-    assert not (Path(app.ctx.workdir) / "a.txt").exists()
+    assert not (Path(app.agent.scope.workdir) / "a.txt").exists()
     result = next(e for e in events if e["type"] == "tool_result")
     assert result["is_error"] and "不要" in result["content"]
 
@@ -188,7 +186,7 @@ async def test_closing_the_tab_while_a_question_waits_stops_the_run(running):
             break
         await asyncio.sleep(0.02)
     assert app.running.done() and not app.pending
-    assert not (Path(app.ctx.workdir) / "a.txt").exists()
+    assert not (Path(app.agent.scope.workdir) / "a.txt").exists()
 
 
 @pytest.mark.asyncio
@@ -198,7 +196,7 @@ async def test_stop_cancels_the_running_question(running):
         async for e in lines(r):
             if e["type"] == "permission_request":
                 assert (await client.post("/stop")).json() == {"stopped": True}
-    assert app.running.done() and not (Path(app.ctx.workdir) / "a.txt").exists()
+    assert app.running.done() and not (Path(app.agent.scope.workdir) / "a.txt").exists()
 
 
 @pytest.mark.asyncio
@@ -207,7 +205,7 @@ async def test_the_conversation_continues_across_questions(running):
     for prompt in ("一", "二"):
         async with client.stream("POST", "/ask", content=json.dumps({"prompt": prompt}).encode()) as r:
             [e async for e in lines(r)]
-    second = app.ctx.model.requests[1]
+    second = app.agent.scope.model.requests[1]
     assert [m["content"] for m in second if m["role"] == "user"][-2:] == ["一", "二"]
 
 
@@ -222,7 +220,7 @@ async def test_serve_prints_the_address_and_runs_until_cancelled(tmp_path):
     app_root.mkdir()
     probe = make_app(app_root)
     out = io.StringIO()
-    task = asyncio.ensure_future(serve(probe.ctx, probe.session, Console(file=out, width=200), open_browser=False))
+    task = asyncio.ensure_future(serve(probe.agent, Console(file=out, width=200), open_browser=False))
     for _ in range(100):
         if "?t=" in out.getvalue():
             break
@@ -268,8 +266,8 @@ async def test_an_unanswered_confirmation_is_a_refusal(running, monkeypatch):
 @pytest.mark.asyncio
 async def test_without_an_audit_log_file_actions_still_work(running):
     app, client = await running()
-    app.ctx.audit = None
-    (Path(app.ctx.workdir) / "a.txt").write_text("x", encoding="utf-8")
+    app.agent.services.audit = None
+    (Path(app.agent.scope.workdir) / "a.txt").write_text("x", encoding="utf-8")
     assert (await client.get("/download", params={"name": "a.txt"})).status_code == 200
 
 
@@ -309,7 +307,7 @@ def test_web_and_print_cannot_be_combined():
 @pytest.mark.asyncio
 async def test_windows_file_errors_get_readable_answers(running, monkeypatch):
     app, client = await running()
-    (Path(app.ctx.workdir) / "book.xlsx").write_bytes(b"x")
+    (Path(app.agent.scope.workdir) / "book.xlsx").write_bytes(b"x")
 
     def locked(self):
         raise PermissionError(13, "Permission denied")
@@ -327,9 +325,9 @@ async def test_windows_file_errors_get_readable_answers(running, monkeypatch):
 @pytest.mark.asyncio
 async def test_upload_is_refused_before_writing_when_the_audit_log_is_broken(running):
     app, client = await running()
-    app.ctx.audit.required, app.ctx.audit.failed = True, "disk full"
+    app.agent.services.audit.required, app.agent.services.audit.failed = True, "disk full"
     r = await client.post("/upload", headers={"X-Filename": "new.csv"}, content=b"x")
-    assert r.status_code == 403 and not (Path(app.ctx.workdir) / "new.csv").exists()
+    assert r.status_code == 403 and not (Path(app.agent.scope.workdir) / "new.csv").exists()
 
 
 @pytest.mark.asyncio
@@ -345,7 +343,7 @@ async def test_the_page_reloads_without_the_token_in_the_address(running):
 async def test_unexpected_errors_are_reported_not_dropped(running, monkeypatch):
     from penna.runtime import events as ev
 
-    async def broken_run(prompt, **kw):
+    async def broken_run(prompt, agent, **kw):
         yield ev.TextDelta(text="partial")
         raise RuntimeError("hook exploded")
     app, client = await running()

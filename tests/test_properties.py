@@ -14,7 +14,7 @@ from hypothesis import strategies as st
 
 from penna.context.compact import CompactionConfig, clear_old_tool_outputs, estimate_tokens
 from penna.context.config import normalize_base_url
-from penna.permission.engine import MODES, PermissionEngine, Rule, is_read_only_bash
+from penna.permission.engine import MODES, CheckScope, PermissionEngine, Rule, is_read_only_bash
 from penna.context.session import Session
 from penna.task.store import TaskStore
 from penna.tools.base import Tool
@@ -67,14 +67,8 @@ def test_prop1_deny_always_overrides_allow_and_every_mode(
         deny_rule = Rule("Bash", None)
 
     allow_rules = [Rule("Bash", None), Rule("Bash", f"{head}:*"), Rule("Bash", denied_seg)]
-    engine = PermissionEngine(
-        workdir=Path(".").resolve(),
-        mode=mode,
-        allow=allow_rules,
-        session_allow=list(allow_rules),
-        deny=[deny_rule],
-    )
-    decision = engine.check(BASH_TOOL, {"command": cmd})
+    engine = PermissionEngine(allow=allow_rules, session_allow=list(allow_rules), deny=[deny_rule])
+    decision = engine.check(CheckScope(mode, Path(".").resolve()), BASH_TOOL, {"command": cmd})
     assert decision.verdict == "deny"
     assert decision.source == "rule"
 

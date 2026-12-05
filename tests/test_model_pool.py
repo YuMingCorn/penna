@@ -8,16 +8,15 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from penna import AgentContext
 from penna.runtime import events as ev
 from penna.cli.commands import App, dispatch
 from penna.context.config import Config
 from penna.model.dialect import EngineProbe
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
-from penna.permission.engine import PermissionEngine
 from penna.cli.render import Renderer
 from penna.context.session import Session
 from penna.context.settings import load_settings, save_local_node, save_local_routing
+from .agent_factory import make_agent, scoped_engine
 
 
 class _StubModel:
@@ -134,11 +133,11 @@ async def test_cmd_model_add_route_and_probe(tmp_path: Path):
     )
     cfg = Config.from_env()
     cfg.workdir = tmp_path
-    perms = PermissionEngine(tmp_path, local_settings=tmp_path / ".agent" / "settings.local.json")
-    ctx = AgentContext(workdir=tmp_path, model=m_main, permissions=perms, model_pool=pool)
-    sess = Session.create(tmp_path, persist=False)
+    perms = scoped_engine(tmp_path, local_settings=tmp_path / ".agent" / "settings.local.json")
+    ctx = make_agent(tmp_path, m_main, permissions=perms, model_pool=pool, session=Session.create(tmp_path, persist=False))
+    sess = ctx.scope.session
     console = Console(record=True, width=120)
-    app = App(ctx=ctx, session=sess, cfg=cfg, console=console, renderer=Renderer(console))
+    app = App(agent=ctx, cfg=cfg, console=console, renderer=Renderer(console))
 
     await dispatch("/model add edge http://127.0.0.1:11434 qwen2.5:7b low", app)
     assert "edge" in pool.configs

@@ -11,14 +11,14 @@ from rich.console import Console
 from penna.cli.app import build, parse_args
 from penna.cli.commands import App, dispatch
 from penna.context.config import Config
-from penna.runtime.loop import AgentContext
 from penna.model.client import OpenAIModel
-from penna.permission.engine import PermissionEngine
 from penna.cli.render import Renderer
 from penna.context.session import Session
 from penna.context.settings import load_settings, local_settings_path, save_local_model_settings
+from penna.context.config import LoadedEnv
 
 from .fake import FakeModel
+from .agent_factory import make_agent, scoped_engine
 
 
 def test_load_settings_parses_local_ip_port_and_api_key(tmp_path):
@@ -62,29 +62,29 @@ def test_build_uses_settings_and_attaches_self_model_classifier(tmp_path, monkey
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("AGENT_MODEL", raising=False)
     monkeypatch.delenv("AGENT_CLASSIFIER_MODEL", raising=False)
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
 
     path = local_settings_path(tmp_path)
     assert save_local_model_settings(path, base_url="10.0.0.8:8080", api_key="local-secret", model="qwen-self")
 
     console = Console(file=io.StringIO(), force_terminal=False)
-    ctx, _session, cfg = build(parse_args(["--workdir", str(tmp_path)]), console)
+    ctx, cfg = build(parse_args(["--workdir", str(tmp_path)]), console)
 
     assert cfg.base_url == "http://10.0.0.8:8080/v1"
     assert cfg.api_key == "local-secret"
     assert cfg.model == "qwen-self"
     # 即使啟動在 default 模式，分類器也已掛載且直接共用主模型本身
-    assert ctx.permissions.classifier is not None
-    assert ctx.permissions.classifier.model is ctx.model
+    assert ctx.services.permissions.classifier is not None
+    assert ctx.services.permissions.classifier.model is ctx.scope.model
 
 
 def test_build_cli_flags_override_local_settings(tmp_path, monkeypatch):
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     path = local_settings_path(tmp_path)
     assert save_local_model_settings(path, base_url="10.0.0.8:8080", api_key="from-file", model="from-file-model")
 
     console = Console(file=io.StringIO(), force_terminal=False)
-    _ctx, _session, cfg = build(
+    _ctx, cfg = build(
         parse_args(["--workdir", str(tmp_path), "--base-url", "127.0.0.1:9000", "--api-key", "from-cli"]),
         console,
     )
@@ -98,16 +98,16 @@ async def test_settings_command_updates_ip_api_key_and_persists(tmp_path):
     buf = io.StringIO()
     console = Console(file=buf, width=120, force_terminal=False)
     model = OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local", model="qwen-init")
-    perms = PermissionEngine(tmp_path)
-    perms.local_settings = local_settings_path(tmp_path)
+    perms = scoped_engine(tmp_path)
+    perms.engine.local_settings = local_settings_path(tmp_path)
     from penna.model.classifier import PermissionClassifier
-    perms.classifier = PermissionClassifier(model)
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=perms)
-    session = Session.create(tmp_path)
+    perms.engine.classifier = PermissionClassifier(model)
+    ctx = make_agent(tmp_path, model, permissions=perms, session=Session.create(tmp_path))
+    session = ctx.scope.session
     cfg = Config(base_url="http://127.0.0.1:8080/v1", api_key="local", model="qwen-init",
                  temperature=0.0, mode="default", workdir=tmp_path, context_tokens=256000,
                  max_turns=20, max_concurrent_model_calls=2, show_thinking=True)
-    app = App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=cfg)
+    app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=cfg)
 
     await dispatch("/settings ip 192.168.1.50:8080", app)
     await dispatch("/settings api-key sk-supersecret1234", app)
@@ -120,7 +120,7 @@ async def test_settings_command_updates_ip_api_key_and_persists(tmp_path):
     assert model.api_key == "sk-supersecret1234"
     assert model.name == "qwen-new"
     # 分類器與主模型是同一個實例，跟著熱切換
-    assert perms.classifier.model is model
+    assert perms.engine.classifier.model is model
     assert "sk-...1234" in out
     assert "sk-supersecret1234" not in out
     assert "self（共用主模型）" in out

@@ -14,10 +14,10 @@ import pytest
 
 from penna.context.memory import memory_dirs, scan_memories
 from penna.context.project import ProjectContext, git_repo_root
-from penna.permission.engine import PermissionEngine
 from penna.tools import ToolContext, default_tools
 from penna.tools.bash import JobManager
 from penna.tools.project import project_tools
+from .agent_factory import scoped_engine
 
 
 def _memory(root: Path, slug: str, body: str = "body") -> Path:
@@ -246,14 +246,14 @@ def test_permission_asks_for_direct_file_access_to_root_memory_from_a_subfolder(
     tools = default_tools()
     target = str(root / ".agent" / "memory" / "x.md")
     for mode in ("default", "acceptEdits"):
-        engine = PermissionEngine(sub, mode=mode)
+        engine = scoped_engine(sub, mode)
         write = engine.check(tools.get("Write"), {"file_path": target, "content": "x"})
         assert write.verdict == "ask" and write.reason == "修改工作區之外的檔案", mode
-    read = PermissionEngine(sub, mode="default").check(tools.get("Read"), {"file_path": target})
+    read = scoped_engine(sub, "default").check(tools.get("Read"), {"file_path": target})
     assert read.verdict == "ask" and read.reason == "讀取工作區之外的路徑"
     project = ProjectContext.load(sub, tmp_path / "home")
     memory = next(t for t in project_tools(project) if t.name == "Memory")
-    engine = PermissionEngine(sub, mode="default")
+    engine = scoped_engine(sub, "default")
     assert engine.check(memory, {"command": "read", "name": "x"}).verdict == "allow"
     assert engine.check(memory, {"command": "write", "name": "x", "description": "d", "content": "c"}).verdict == "ask"
 
@@ -271,8 +271,8 @@ def test_repo_root_penna_files_stay_protected_from_a_subfolder(tmp_path):
     sub = root / "service"
     sub.mkdir()
     write = default_tools().get("Write")
-    engine = PermissionEngine(sub, mode="auto")
-    engine.classifier = _AllowingClassifier()
+    engine = scoped_engine(sub, "auto")
+    engine.engine.classifier = _AllowingClassifier()
 
     def decide(rel: str):
         return asyncio.run(engine.check_async(write, {"file_path": str(root / rel), "content": "x"}))

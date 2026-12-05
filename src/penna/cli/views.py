@@ -10,47 +10,50 @@ import json
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rich.console import Console, Group, RenderableType
 from rich.text import Text
 
 from ..context.compact import estimate_text, estimate_tokens
-from ..context.session import Session, sessions_dir
+from ..context.session import sessions_dir
 from ..model.dialect import WindowFact
+from ..runtime.agent import Agent
 from .render import bar_style, can_print, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section, usage_bar
 
+if TYPE_CHECKING:
+    from .commands import App
 
-def context_estimate(ctx: Any, session: Session) -> int:
+
+def context_estimate(agent: Agent) -> int:
     """目前上下文大小：純估計，與「上次伺服器回報 + 之後新增」取大（同 loop._Tokens 的算法）。"""
-    msgs = session.model_messages()
-    est = estimate_tokens([{"role": "system", "content": ctx.system_prompt()}] + msgs)
-    reported = ctx.usage.last_prompt_tokens
+    msgs = agent.scope.session.model_messages()
+    est = estimate_tokens([{"role": "system", "content": agent.system_prompt()}] + msgs)
+    reported = agent.scope.usage.last_prompt_tokens
     if reported:
         est = max(est, reported)
     return est
 
 
-def effective_window(ctx: Any, cfg: Any = None) -> int:
+def effective_window(agent: Agent, cfg: Any = None) -> int:
     """上下文視窗的唯一讀取點：目前這個 agent 的模型節點的視窗（狀態列、/context、橫幅、壓縮門檻都從這裡來）。
     模型沒有視窗事實（測試用的假模型）時，退到使用者設的值 cfg.context_tokens。"""
-    window_tokens = getattr(ctx, "window_tokens", None)
-    return (window_tokens() if callable(window_tokens) else 0) or int(getattr(cfg, "context_tokens", 0) or 0)
+    return agent.window_tokens() or int(getattr(cfg, "context_tokens", 0) or 0)
 
 
-def window_fact(ctx: Any) -> WindowFact | None:
-    fact = getattr(ctx.model, "window", None)
+def window_fact(agent: Agent) -> WindowFact | None:
+    fact = getattr(agent.scope.model, "window", None)
     return fact if isinstance(fact, WindowFact) else None
 
 
-def window_warnings(ctx: Any) -> list[str]:
+def window_warnings(agent: Agent) -> list[str]:
     """啟動時要印的視窗警告：lead 的警告原文，其他節點在前面加上節點名稱。探測失敗、視窗只是訓練上限或與設定不一致都在這裡。"""
     out: list[str] = []
-    lead = window_fact(ctx)
+    lead = window_fact(agent)
     if lead is not None and lead.warning:
         out.append(lead.warning)
-    pool = getattr(ctx, "model_pool", None)
-    mine = getattr(ctx.model, "base", ctx.model)
+    pool = agent.services.model_pool
+    mine = getattr(agent.scope.model, "base", agent.scope.model)
     for name, m in (pool.models.items() if pool is not None else ()):
         fact = getattr(m, "window", None)
         if m is not mine and isinstance(fact, WindowFact) and fact.warning:
@@ -58,15 +61,15 @@ def window_warnings(ctx: Any) -> list[str]:
     return out
 
 
-def _window(app: Any) -> int:
-    return effective_window(app.ctx, app.cfg)
+def _window(app: App) -> int:
+    return effective_window(app.agent, app.cfg)
 
 
-def _window_source(app: Any, window: int) -> str:
+def _window_source(app: App, window: int) -> str:
     """區塊副標題：視窗的來源。有節點的視窗事實就說它從哪來；沒有（假模型）時視窗就是使用者設的 AGENT_CONTEXT_TOKENS。"""
     if not window:
         return ""
-    fact = window_fact(app.ctx)
+    fact = window_fact(app.agent)
     return f"{fmt_k(window)} = {fact.label}" if fact is not None else f"{fmt_k(window)} = AGENT_CONTEXT_TOKENS"
 
 
@@ -81,30 +84,30 @@ def _context_head(c: Console, cur: int, window: int, bar_width: int) -> Text:
 
 # ---- Status ----
 
-def status_view(app: Any, c: Console) -> list[RenderableType]:
+def status_view(app: App, c: Console) -> list[RenderableType]:
     from .. import __version__
 
-    ctx = app.ctx
+    agent = app.agent
     window = _window(app)
-    cur = context_estimate(ctx, app.session)
-    client = getattr(ctx.model, "client", None)
+    cur = context_estimate(agent)
+    client = getattr(agent.scope.model, "client", None)
     rows = [
         ("版本", f"penna {__version__}"),
-        ("模型", ctx.model.name or "(未設定)"),
+        ("模型", agent.scope.model.name or "(未設定)"),
         ("服務位址", str(client.base_url) if client else str(getattr(app.cfg, "base_url", ""))),
-        ("權限模式", ctx.permissions.mode),
-        ("工作目錄", str(ctx.workdir)),
-        ("對話", f"{app.session.id}（{len(app.session.messages)} 則訊息）"),
-        ("回覆語言", ctx.language or "（未設定，用模型預設）"),
-        ("工具", f"{len(ctx.tools.names())} 個"),
-        ("專案說明檔 / Skill", f"{len(ctx.project.instructions)} / {len(ctx.project.skills)}"
-         if ctx.project else "0 / 0"),
-        ("hook", f"{ctx.hooks.count()} 個"),
-        ("任務", f"{ctx.tasks.open_count()} 個未完成" if ctx.tasks else "無"),
+        ("權限模式", agent.config.mode),
+        ("工作目錄", str(agent.scope.workdir)),
+        ("對話", f"{agent.scope.session.id}（{len(agent.scope.session.messages)} 則訊息）"),
+        ("回覆語言", agent.config.language or "（未設定，用模型預設）"),
+        ("工具", f"{len(agent.scope.tools.names())} 個"),
+        ("專案說明檔 / Skill", f"{len(agent.services.project.instructions)} / {len(agent.services.project.skills)}"
+         if agent.services.project else "0 / 0"),
+        ("hook", f"{agent.services.hooks.count()} 個"),
+        ("任務", f"{agent.services.tasks.open_count()} 個未完成" if agent.services.tasks else "無"),
     ]
     parts: list[RenderableType] = [kv_table(rows)]
     parts.append(section(c, "上下文", _context_head(c, cur, window, 24), subtitle=_window_source(app, window)))
-    fact = window_fact(ctx)
+    fact = window_fact(agent)
     if fact is not None and fact.warning:
         parts.append(Text(fact.warning, style="yellow"))
     return [Group(*parts)]
@@ -112,20 +115,21 @@ def status_view(app: Any, c: Console) -> list[RenderableType]:
 
 # ---- Usage ----
 
-def usage_view(app: Any, c: Console) -> list[RenderableType]:
-    ctx = app.ctx
+def usage_view(app: App, c: Console) -> list[RenderableType]:
+    agent = app.agent
     window = _window(app)
-    cur = context_estimate(ctx, app.session)
-    comp = ctx.effective_compaction() if hasattr(ctx, "effective_compaction") else ctx.compaction
-    t = ctx.usage.totals()
+    cur = context_estimate(agent)
+    comp = agent.effective_compaction()
+    usage = agent.scope.usage
+    t = usage.totals()
 
     head = _context_head(c, cur, window, min(30, max(12, c.width - 46)))
     rows = [
         ("壓縮門檻", f"清除舊工具輸出 ≥ {fmt_k(comp.clear_at)}，摘要對話 ≥ {fmt_k(comp.summarize_at)}"),
-        ("已壓縮", f"{ctx.usage.compactions} 次"),
+        ("已壓縮", f"{usage.compactions} 次"),
     ]
-    if ctx.usage.last_prompt_tokens:
-        rows.append(("上次回報", f"伺服器 prompt_tokens = {fmt_n(ctx.usage.last_prompt_tokens)}（上下文估計以它為錨）"))
+    if usage.last_prompt_tokens:
+        rows.append(("上次回報", f"伺服器 prompt_tokens = {fmt_n(usage.last_prompt_tokens)}（上下文估計以它為錨）"))
     out: list[RenderableType] = [section(c, "上下文", Group(head, kv_table(rows)),
                                          subtitle=_window_source(app, window))]
 
@@ -136,16 +140,17 @@ def usage_view(app: Any, c: Console) -> list[RenderableType]:
     body.append(f"{fmt_k(t['total_tokens'])} tokens", style="bold")
     if t["turns"]:
         body.append(f"   平均每輪 {fmt_k(t['prompt_tokens'] // t['turns'])} in", style="dim")
-    last = ctx.usage.last_request
+    last = usage.last_request
     if last:
         dur = fmt_s(last.get("duration_s"))
         body.append(f"\n最近一次：{fmt_k(last['prompt_tokens'])} in / {fmt_k(last['completion_tokens'])} out · "
                     f"{last['turns']} 輪 · {last['stop_reason']}" + (f" · {dur}" if dur else ""))
-    out.append(section(c, f"本會話（{ctx.agent_name} 與其他 agent 合計）", body))
+    out.append(section(c, f"本會話（{agent.scope.name} 與其他 agent 合計）", body))
 
-    if len(ctx.usage.by_agent) > 1:
+    breakdown = usage.breakdown()
+    if len(breakdown) > 1:
         table_rows = []
-        for name, u in sorted(ctx.usage.by_agent.items()):
+        for name, u in breakdown:
             table_rows.append([name, fmt_k(u.prompt_tokens), fmt_k(u.completion_tokens),
                                fmt_k(u.prompt_tokens + u.completion_tokens), str(u.calls), str(u.turns),
                                str(u.tool_calls)])
@@ -267,8 +272,8 @@ def activity_heatmap(c: Console, days: Counter, today: dt.date, weeks: int = HEA
     return t
 
 
-def stats_view(app: Any, c: Console, *, today: dt.date | None = None) -> list[RenderableType]:
-    st = collect_stats(app.ctx.workdir)
+def stats_view(app: App, c: Console, *, today: dt.date | None = None) -> list[RenderableType]:
+    st = collect_stats(app.agent.scope.workdir)
     today = today or dt.date.today()
     if not st.sessions:
         return [section(c, "統計", Text("這個工作目錄還沒有對話存檔（.agent/sessions/）", style="dim"))]
@@ -329,15 +334,16 @@ def _block_part(name: str) -> str:
     return "系統提示"
 
 
-def context_parts(ctx: Any, session: Session) -> list[ContextPart]:
+def context_parts(agent: Agent) -> list[ContextPart]:
     """送給模型的上下文依來源分類估 token（與主迴圈送出的內容相同：延遲載入、尚未啟用的工具不算）。"""
     sizes: dict[str, int] = {k: 0 for k in _PART_COLORS}
-    for name, text in ctx.system_prompt_blocks():
+    for name, text in agent.system_prompt_blocks():
         sizes[_block_part(name)] += estimate_text(text)
-    for schema in ctx.tools.schemas(include_deferred=False, hide=ctx.hides_tool):
+    for schema in agent.scope.tools.schemas(include_deferred=False, hide=agent.hides_tool):
         fn = schema.get("function", schema)
         key = "MCP 工具" if str(fn.get("name", "")).startswith("mcp__") else "系統工具"
         sizes[key] += estimate_tokens([schema])
+    session = agent.scope.session
     sizes["對話訊息"] = estimate_tokens(session.model_messages()) if session.messages else 0
     return [ContextPart(k, n, _PART_COLORS[k]) for k, n in sizes.items() if n > 0]
 

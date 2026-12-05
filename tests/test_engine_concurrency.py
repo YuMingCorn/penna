@@ -16,6 +16,7 @@ from penna.context.config import Config
 from penna.context.settings import Settings
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
+from penna.context.config import LoadedEnv
 
 EDGE = "http://edge.test:8080/v1"
 MAIN = "http://main.test:8000/v1"
@@ -320,14 +321,13 @@ def test_config_set_base_url_moves_the_model_to_the_semaphore_of_its_new_server(
     from penna.context.session import Session
 
     ctx, cfg, _ = build_app(tmp_path, monkeypatch)
-    pool = ctx.model_pool
+    pool = ctx.services.model_pool
     pool.add_node(ModelNodeConfig("side", cfg.base_url, model="small"))
     pool.add_node(ModelNodeConfig("far", MAIN, model="far-model"))
     lead, side, far = pool.for_node("default"), pool.for_node("side"), pool.for_node("far")
     assert lead.semaphore is side.semaphore and lead.semaphore is not far.semaphore
     console = Console(file=io.StringIO())
-    app = App(console=console, ctx=ctx, session=Session.create(tmp_path, persist=False), renderer=Renderer(console),
-              cfg=cfg)
+    app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=cfg)
     apply_config(app, "base_url", MAIN)          # /config set base_url：lead 搬到另一個伺服器
     assert lead.semaphore is far.semaphore and lead.semaphore is not side.semaphore
 
@@ -396,33 +396,34 @@ def build_app(tmp_path, monkeypatch, **env: str):
         monkeypatch.delenv(key, raising=False)
     for key, val in env.items():
         monkeypatch.setenv(key, val)
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     for key in ("USERPROFILE", "HOME"):
         monkeypatch.setenv(key, str(tmp_path / "home"))
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
     out = io.StringIO()
-    ctx, session, cfg = build(parse_args(["--workdir", str(tmp_path)]), Console(file=out, width=200))
+    ctx, cfg = build(parse_args(["--workdir", str(tmp_path)]), Console(file=out, width=200))
+    session = ctx.scope.session
     return ctx, cfg, out.getvalue()
 
 
 def test_the_engine_environment_variable_picks_the_dialect(tmp_path, monkeypatch):
     for raw, want in (("vllm", "vllm"), ("llama.cpp", "llamacpp"), ("STRATA", "llamacpp"), ("", "auto")):
         ctx, cfg, printed = build_app(tmp_path, monkeypatch, AGENT_ENGINE=raw)
-        assert cfg.engine == want and ctx.model.engine == want and printed == ""
+        assert cfg.engine == want and ctx.scope.model.engine == want and printed == ""
     ctx, cfg, _ = build_app(tmp_path, monkeypatch, AGENT_ENGINE="sglang")
-    assert (ctx.model.dialect.name, ctx.model.engine_source) == ("sglang", "setting")
+    assert (ctx.scope.model.dialect.name, ctx.scope.model.engine_source) == ("sglang", "setting")
 
 
 def test_an_unknown_engine_environment_variable_is_reported_and_ignored(tmp_path, monkeypatch):
     ctx, cfg, printed = build_app(tmp_path, monkeypatch, AGENT_ENGINE="lmstudio")
     assert "AGENT_ENGINE" in printed and "lmstudio" in printed
-    assert cfg.engine == "auto" and ctx.model.engine == "auto"
+    assert cfg.engine == "auto" and ctx.scope.model.engine == "auto"
 
 
 def test_the_classifier_model_shares_the_semaphore_of_the_lead_endpoint(tmp_path, monkeypatch):
     ctx, cfg, _ = build_app(tmp_path, monkeypatch, AGENT_CLASSIFIER_MODEL="small-judge", AGENT_MODEL="big",
                             AGENT_MAX_CONCURRENT_MODEL_CALLS="3")
-    classifier = ctx.permissions.classifier.model
-    assert classifier is not ctx.model and classifier.name == "small-judge"
-    assert classifier.semaphore is ctx.model.semaphore and ctx.model.semaphore.limit == 3
-    assert classifier.engine == ctx.model.engine
+    classifier = ctx.services.permissions.classifier.model
+    assert classifier is not ctx.scope.model and classifier.name == "small-judge"
+    assert classifier.semaphore is ctx.scope.model.semaphore and ctx.scope.model.semaphore.limit == 3
+    assert classifier.engine == ctx.scope.model.engine

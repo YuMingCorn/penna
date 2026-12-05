@@ -20,24 +20,22 @@ from penna.context.config import Config
 from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.context.settings import settings_path_for_scope
-from penna.permission.engine import PermissionEngine
-from penna.runtime.loop import AgentContext
 from penna.task.store import TaskStore
 
 from .fake import FakeModel
+from .agent_factory import make_agent, scoped_engine
 
 
 def make_app(tmp_path: Path, input_layer=None) -> App:
-    perms = PermissionEngine.from_strings(tmp_path, "default")
-    ctx = AgentContext(workdir=tmp_path, model=FakeModel(), permissions=perms)
+    perms = scoped_engine(tmp_path, "default")
+    ctx = make_agent(tmp_path, FakeModel(), mode="default", permissions=perms, session=Session.create(tmp_path, persist=False))
     ctx.use_project(ProjectContext.load(tmp_path))
     ctx.use_tasks(TaskStore.for_workdir(tmp_path, "test"), 0)
     console = Console(force_terminal=False, width=160, file=io.StringIO())
     cfg = Config(base_url="http://127.0.0.1:8080/v1", api_key="local", model="", temperature=0.0, mode="default",
                  workdir=tmp_path, context_tokens=100_000, max_turns=20, max_concurrent_model_calls=2,
                  show_thinking=True)
-    return App(console=console, ctx=ctx, session=Session.create(tmp_path, persist=False),
-               renderer=Renderer(console), cfg=cfg, input_layer=input_layer)
+    return App(console=console, agent=ctx, renderer=Renderer(console), cfg=cfg, input_layer=input_layer)
 
 
 def text(frags) -> str:
@@ -262,9 +260,9 @@ async def test_invalid_value_shows_error_and_changes_nothing(tmp_path):
     keys = ["down"] * list(CONFIG_SPECS).index("max_turns") + ["enter", "c-u", "0", "enter", "escape"]
     layer = PanelLayer(keys)
     app = make_app(tmp_path, input_layer=layer)
-    before = app.ctx.max_turns
+    before = app.agent.config.max_turns
     await dispatch("/config", app)
-    assert app.ctx.max_turns == before
+    assert app.agent.config.max_turns == before
     assert any("不可小於" in s for s in layer.screens)
     assert not settings_path_for_scope("local", tmp_path).exists()
 
@@ -330,8 +328,8 @@ async def test_context_grid_has_100_cells_and_a_legend(tmp_path):
 
     app = make_app(tmp_path)
     app.cfg.context_tokens = 200_000          # 摘要門檻 100k 低於視窗，才有自動摘要保留區
-    app.ctx.compaction = compaction_for(app.cfg)
-    app.session.append({"role": "user", "content": "你好" * 500})
+    app.agent.reconfigure(compaction=compaction_for(app.cfg))
+    app.agent.scope.session.append({"role": "user", "content": "你好" * 500})
     await dispatch("/context", app)
     o = app.console.file.getvalue()
     lines = o.splitlines()
@@ -359,11 +357,11 @@ async def test_context_does_not_count_deferred_tools_that_are_not_sent(tmp_path)
     from penna.tools.base import Tool
 
     app = make_app(tmp_path)
-    before = {p.label: p.tokens for p in context_parts(app.ctx, app.session)}
-    app.ctx.tools.add(Tool(name="BigDeferred", description="x", parameters={
+    before = {p.label: p.tokens for p in context_parts(app.agent)}
+    app.agent.scope.tools.add(Tool(name="BigDeferred", description="x", parameters={
         "type": "object", "properties": {"a": {"type": "string", "description": "很長的說明 " * 2000}}},
         run=lambda args, ctx: "", defer=True))
-    after = {p.label: p.tokens for p in context_parts(app.ctx, app.session)}
+    after = {p.label: p.tokens for p in context_parts(app.agent)}
     assert after["系統工具"] - before["系統工具"] < 50     # 只多了目錄裡的一個名字，schema 本身沒送
 
 

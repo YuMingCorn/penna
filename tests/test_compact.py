@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -9,18 +10,17 @@ import pytest
 from penna.runtime import events as ev
 from penna.context.compact import (CLEARED, CompactionConfig, clear_old_tool_outputs, estimate_tokens, is_cleared,
                                    is_context_overflow)
-from penna.runtime.loop import AgentContext, PermissionResult, compact_now, query
-from penna.permission.engine import PermissionEngine
+from penna.runtime.loop import PermissionResult, compact_now, query
 from penna.context.session import Session
 
 from .fake import FakeModel, call, text
+from .agent_factory import make_agent
 
 
 
 def make(tmp_path: Path, model, **cfg):
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path),
-                       compaction=CompactionConfig(**cfg))
-    return ctx, Session.create(tmp_path)
+    ctx = make_agent(tmp_path, model, compaction=CompactionConfig(**cfg), session=Session.create(tmp_path))
+    return ctx, ctx.scope.session
 
 
 async def collect(gen):
@@ -66,8 +66,8 @@ async def test_clear_layer_replaces_old_tool_outputs(tmp_path):
                       text("讀完了"))
     ctx, s = make(tmp_path, model, clear_at=10**9, summarize_at=10**9, keep_tool_results=1)
     base = estimate_tokens([{"role": "system", "content": ctx.system_prompt()}])
-    ctx.compaction = CompactionConfig(clear_at=base + 1100, summarize_at=10**9, keep_tool_results=1)
-    events = await collect(query("讀兩次", ctx=ctx, session=s))
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=base + 1100, summarize_at=10**9, keep_tool_results=1))
+    events = await collect(query("讀兩次", ctx))
     assert of(events, ev.CompactionStarted)[0].kind == "clear"
     done = of(events, ev.CompactionDone)[0]
     assert done.tokens_after < done.tokens_before
@@ -83,7 +83,7 @@ async def test_summary_layer_and_resume_from_compact_record(tmp_path):
                       text("摘要：使用者要讀 big.txt，已讀完。"),   # 摘要用的那一次呼叫
                       text("繼續完成"))
     ctx, s = make(tmp_path, model, clear_at=500, summarize_at=600)
-    events = await collect(query("讀 big.txt", ctx=ctx, session=s))
+    events = await collect(query("讀 big.txt", ctx))
     kinds = [e.kind for e in of(events, ev.CompactionStarted)]
     assert "summary" in kinds
     summary_req = model.requests[1]
@@ -115,12 +115,12 @@ async def test_overflow_error_forces_compaction_and_retries_once(tmp_path):
 
     model = M(text("摘要"), text("好了"))
     ctx, s = make(tmp_path, model)
-    events = await collect(query("hi", ctx=ctx, session=s))
+    events = await collect(query("hi", ctx))
     assert of(events, ev.CompactionStarted)[0].reason == "overflow"
     assert events[-1].final_text == "好了" and events[-1].stop_reason == "end_turn"
     # 第二次超長就不再重試，變成錯誤
     model.turns = [text("摘要2")]
-    events = await collect(query("again", ctx=ctx, session=s))
+    events = await collect(query("again", ctx))
     assert events[-1].stop_reason == "error"
 
 
@@ -137,8 +137,8 @@ async def test_summary_failure_falls_back_to_current_request(tmp_path):
     ctx, s = make(tmp_path, M(text("ok")))
     s.append({"role": "user", "content": "舊" * 2000})
     s.append({"role": "assistant", "content": "舊回答"})
-    ctx.compaction.clear_at, ctx.compaction.summarize_at = 100, 100
-    events = await collect(query("新問題", ctx=ctx, session=s))
+    ctx.reconfigure(compaction=replace(ctx.config.compaction, clear_at=100, summarize_at=100))
+    events = await collect(query("新問題", ctx))
     assert "摘要失敗" in of(events, ev.CompactionDone)[0].detail
     assert "新問題" in s.messages[0]["content"] and events[-1].final_text == "ok"
 
@@ -148,7 +148,7 @@ async def test_manual_compact(tmp_path):
     ctx, s = make(tmp_path, FakeModel(text("手動摘要")))
     s.append({"role": "user", "content": "hello"})
     s.append({"role": "assistant", "content": "hi"})
-    events = await collect(compact_now(ctx, s))
+    events = await collect(compact_now(ctx))
     assert of(events, ev.CompactionStarted)[0].reason == "manual"
     assert len(s.messages) == 1 and "手動摘要" in s.messages[0]["content"]
 
@@ -158,13 +158,13 @@ async def test_summary_keeps_open_tasks(tmp_path):
     from penna.task.store import TaskStore
     ctx, s = make(tmp_path, FakeModel(text("摘要"), text("摘要2")))
     ctx.use_tasks(TaskStore.for_workdir(tmp_path, "default"), 0)
-    ctx.tasks.create("修 add")
+    ctx.services.tasks.create("修 add")
     s.append({"role": "user", "content": "hello"})
-    await collect(compact_now(ctx, s))
+    await collect(compact_now(ctx))
     assert "<current-tasks>" in s.messages[0]["content"] and "#1 修 add" in s.messages[0]["content"]
-    ctx.tasks.claim("1", "lead")
-    ctx.tasks.update("1", status="completed")
-    await collect(compact_now(ctx, s))
+    ctx.services.tasks.claim("1", "lead")
+    ctx.services.tasks.update("1", status="completed")
+    await collect(compact_now(ctx))
     assert "<current-tasks>" not in s.messages[0]["content"]       # 全部完成就不附
 
 
@@ -173,7 +173,7 @@ async def test_token_budget_stops_query(tmp_path):
     turns = [call("Glob", {"pattern": "*"}, f"c{i}") + [ev.Usage(prompt_tokens=600, completion_tokens=10,
                                                                 total_tokens=610)] for i in range(5)]
     ctx, s = make(tmp_path, FakeModel(*turns), max_query_tokens=1000)
-    events = await collect(query("x", ctx=ctx, session=s))
+    events = await collect(query("x", ctx))
     assert events[-1].stop_reason == "token_budget" and events[-1].turns == 2
 
 
@@ -182,8 +182,8 @@ async def test_repeated_failure_hint(tmp_path):
     bad = {"file_path": "missing.txt", "old_string": "a", "new_string": "b"}
     model = FakeModel(*[call("Edit", bad, f"c{i}") for i in range(3)], text("放棄"))
     ctx, s = make(tmp_path, model)
-    ctx.permissions.mode = "acceptEdits"
-    await collect(query("改檔", ctx=ctx, session=s))
+    ctx.reconfigure(mode="acceptEdits")
+    await collect(query("改檔", ctx))
     tool_msgs = [m["content"] for m in s.messages if m["role"] == "tool"]
     assert "[penna]" not in tool_msgs[1] and "failed 3 times" in tool_msgs[2]
 
@@ -192,13 +192,13 @@ async def test_repeated_failure_hint(tmp_path):
 async def test_permission_request_carries_always_suggestion(tmp_path):
     model = FakeModel(call("Bash", {"command": "git commit -m x"}), text("ok"))
     ctx, s = make(tmp_path, model)
-    ctx.permissions.local_settings = tmp_path / ".agent/settings.local.json"
+    ctx.services.permissions.local_settings = tmp_path / ".agent/settings.local.json"
     seen = []
 
     async def answer(req):
         seen.append(req)
         return PermissionResult(True, remember=True)
 
-    await collect(query("commit", ctx=ctx, session=s, can_use_tool=answer))
+    await collect(query("commit", ctx, can_use_tool=answer))
     assert seen[0].suggestion == ["Bash(git commit:*)"] and seen[0].persist
     assert "git commit:*" in (tmp_path / ".agent/settings.local.json").read_text(encoding="utf-8")

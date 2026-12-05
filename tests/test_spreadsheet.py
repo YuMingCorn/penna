@@ -7,11 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from penna.permission.engine import PermissionEngine
 from penna.tools import ToolContext, default_tools
 from penna.tools.bash import JobManager
 from penna.tools.files import _read
 from penna.tools.spreadsheet import _write_spreadsheet
+from .agent_factory import scoped_engine
 
 
 def _ctx(root: Path) -> ToolContext:
@@ -156,7 +156,7 @@ def test_only_xlsx_paths(tmp_path, name):
 
 def test_is_an_edit_tool_that_asks_in_default_mode(tmp_path):
     tool = default_tools().get("WriteSpreadsheet")
-    eng = PermissionEngine.from_strings(tmp_path, "default")
+    eng = scoped_engine(tmp_path, "default")
     assert eng.check(tool, {"file_path": "out.xlsx", "sheets": SHEETS}).verdict == "ask"
-    assert PermissionEngine.from_strings(tmp_path, "acceptEdits").check(
+    assert scoped_engine(tmp_path, "acceptEdits").check(
         tool, {"file_path": "out.xlsx", "sheets": SHEETS}).verdict == "allow"

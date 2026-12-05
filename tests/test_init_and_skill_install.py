@@ -40,7 +40,7 @@ def dirs(tmp_path):
 def _app(home: Path, work: Path):
     app, console = make_app(work)
     app.cfg = Config.from_env()
-    app.ctx.use_project(ProjectContext.load(work, home))
+    app.agent.use_project(ProjectContext.load(work, home))
     return app, console
 
 
@@ -78,7 +78,7 @@ def test_refresh_project_reloads_only_after_a_source_changes(dirs):
     assert refresh_project(app) is False
     (work / "AGENTS.md").write_text("# 規則\n用 uv", encoding="utf-8")
     assert refresh_project(app) is True
-    assert any("用 uv" in f.text for f in app.ctx.project.instructions)
+    assert any("用 uv" in f.text for f in app.agent.services.project.instructions)
     assert refresh_project(app) is False
 
 
@@ -170,11 +170,11 @@ async def test_skills_add_and_remove_commands_reload_the_project(dirs, tmp_path)
     res = await dispatch(f'/skills add "{src}" --scope user', app)
     assert not res.error and "已安裝 tdd" in out(console)
     assert (home / ".agent" / "skills" / "tdd" / "SKILL.md").is_file()
-    assert app.ctx.project.skills["tdd"].source == "personal"
+    assert app.agent.services.project.skills["tdd"].source == "personal"
     assert (await dispatch(f'/skills add "{src}" --scope user', app)).error   # 已存在、沒加 --force
     assert not (await dispatch(f'/skills add "{src}" --scope user --force', app)).error
     res = await dispatch("/skills remove tdd --scope user", app)
-    assert not res.error and "tdd" not in app.ctx.project.skills
+    assert not res.error and "tdd" not in app.agent.services.project.skills
     assert (await dispatch("/skills remove tdd --scope user", app)).error
     assert (await dispatch("/skills add", app)).error
     assert (await dispatch(f'/skills add "{src}" --scope=local', app)).error

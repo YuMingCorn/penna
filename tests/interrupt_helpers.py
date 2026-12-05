@@ -132,12 +132,12 @@ def gated_tool(name: str, gate: Gate | None = None, *, result: str = "ok", read_
     return Tool(name, name, obj({}), run, kind="other", read_only=read_only)
 
 
-def spawn_query(query_fn, prompt: str, *, ctx, session, on_event=None) -> tuple[asyncio.Task, list[ev.Event]]:
+def spawn_query(query_fn, prompt: str, *, agent, on_event=None) -> tuple[asyncio.Task, list[ev.Event]]:
     """Drain query() into a list inside a task. Cancelling the task is the CLI's hard cancel."""
     events: list[ev.Event] = []
 
     async def run() -> None:
-        async for e in query_fn(prompt, ctx=ctx, session=session):
+        async for e in query_fn(prompt, agent):
             events.append(e)
             if on_event is not None:
                 on_event(e)

@@ -17,11 +17,12 @@ import pytest
 from penna.runtime import events as ev
 from penna.permission.checkpoint import Checkpoint, CheckpointManager
 from penna.model.client import OpenAIModel
-from penna.permission.engine import PermissionEngine, parse_rule
+from penna.permission.engine import parse_rule
 from penna.tools.base import Tool, ToolContext
 from penna.tools.bash import JobManager
 from penna.tools.browser import BrowserSession, PlaywrightBackend, browser_tool
 from penna.tools.files import _glob, _grep, _py_grep
+from .agent_factory import scoped_engine
 
 
 # ---- checkpoint.py -> 100% L / 100% B ----
@@ -103,7 +104,7 @@ async def test_model_stream_rate_limit_bad_request_and_flush(monkeypatch):
 # ---- permissions.py -> >=96% L / >=93% B ----
 
 def test_permissions_additional_branches(tmp_path: Path):
-    eng = PermissionEngine(tmp_path, mode="default", local_settings=tmp_path / ".agent" / "settings.local.json")
+    eng = scoped_engine(tmp_path, "default", local_settings=tmp_path / ".agent" / "settings.local.json")
     # Empty/whitespace rule ignored, patternless rule matches all calls of that tool
     assert parse_rule("Read").tool == "Read"
     assert str(parse_rule("Bash(git *)")) == "Bash(git *)"
@@ -115,14 +116,14 @@ def test_permissions_additional_branches(tmp_path: Path):
 
     # WebFetch domain allow / suggest_rules / persists
     web_tool = Tool("WebFetch", "w", {}, lambda a, c: None, kind="web", read_only=True)
-    assert eng.persists(web_tool)
+    assert eng.engine.persists(web_tool)
     sug = eng.suggest_rules(web_tool, {"url": "https://docs.python.org/3/"})
     assert any("docs.python.org" in str(r) for r in sug)
-    eng.allow.extend(sug)
+    eng.engine.allow.extend(sug)
     assert eng.check(web_tool, {"url": "https://docs.python.org/3/library/"}).verdict == "allow"
 
     # Plan mode blocks mutating tools
-    plan_eng = PermissionEngine(tmp_path, mode="plan")
+    plan_eng = scoped_engine(tmp_path, "plan")
     edit_tool = Tool("Edit", "e", {}, lambda a, c: None, kind="edit", path_arg="file_path")
     assert plan_eng.check(edit_tool, {"file_path": "a.py"}).verdict == "deny"
 

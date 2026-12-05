@@ -9,13 +9,13 @@ import subprocess
 import pytest
 
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, PermissionResult, query
-from penna.permission.engine import PermissionEngine
+from penna.runtime.loop import PermissionResult, query
 from penna.context.session import Session
 from penna.task.store import TaskStore
 from penna.task.worktree import WorktreeError, WorktreeManager
 
 from .fake import FakeModel, call, text
+from .agent_factory import make_agent, scoped_engine
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="需要 git")
 
@@ -40,14 +40,14 @@ async def allow(req):
 
 
 def make(tmp_path, model, mode="default"):
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine.from_strings(tmp_path, mode))
+    ctx = make_agent(tmp_path, model, mode=mode, session=Session.create(tmp_path))
     ctx.use_tasks(TaskStore.for_workdir(tmp_path, "default"), 0)
     ctx.use_worktrees(WorktreeManager(tmp_path))
-    return ctx, Session.create(tmp_path)
+    return ctx, ctx.scope.session
 
 
 async def run(ctx, s, prompt="go", answer=allow):
-    return [e async for e in query(prompt, ctx=ctx, session=s, can_use_tool=answer)]
+    return [e async for e in query(prompt, ctx, can_use_tool=answer)]
 
 
 def results(events):
@@ -57,10 +57,10 @@ def results(events):
 @pytest.mark.asyncio
 async def test_non_git_fails_closed(tmp_path):
     ctx, s = make(tmp_path, FakeModel(call("TaskUpdate", {"taskId": "1", "status": "in_progress"}), text("x")))
-    ctx.tasks.create("隔離任務", isolation="worktree")
+    ctx.services.tasks.create("隔離任務", isolation="worktree")
     res = results(await run(ctx, s))
     assert res[0].is_error and "不是 git repo" in res[0].content
-    t = ctx.tasks.get("1")
+    t = ctx.services.tasks.get("1")
     assert t.status == "needs_attention" and "worktree" in t.result
     assert not (tmp_path / ".agent/worktrees").exists()
 
@@ -72,7 +72,7 @@ async def test_claim_creates_worktree_and_commit_required(tmp_path):
                       call("TaskUpdate", {"taskId": "1", "status": "completed"}, "c2"), text("ok"),
                       call("TaskUpdate", {"taskId": "1", "status": "completed"}, "c3"), text("ok"))
     ctx, s = make(tmp_path, model)
-    ctx.tasks.create("修 add", isolation="worktree")
+    ctx.services.tasks.create("修 add", isolation="worktree")
     ev1 = await run(ctx, s)
     wt = tmp_path / ".agent/worktrees/task-1"
     created = [e for e in ev1 if isinstance(e, ev.WorktreeCreated)]
@@ -83,10 +83,10 @@ async def test_claim_creates_worktree_and_commit_required(tmp_path):
     # 改了但沒 commit：不能完成
     (wt / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
     res = results(await run(ctx, s))
-    assert res[0].is_error and "未 commit" in res[0].content and ctx.tasks.get("1").status == "in_progress"
+    assert res[0].is_error and "未 commit" in res[0].content and ctx.services.tasks.get("1").status == "in_progress"
     git(wt, "commit", "-qam", "fix add")
     res = results(await run(ctx, s))
-    assert not res[0].is_error and ctx.tasks.get("1").status == "completed"
+    assert not res[0].is_error and ctx.services.tasks.get("1").status == "completed"
     assert "a - b" in (tmp_path / "calc.py").read_text(encoding="utf-8")        # 主目錄還沒變
 
 
@@ -96,12 +96,12 @@ async def test_merge_success_removes_worktree_keeps_branch(tmp_path):
     model = FakeModel(call("MergeTaskWorktree", {"taskId": "1"}, "c1"), text("x"),
                       call("MergeTaskWorktree", {"taskId": "1"}, "c2"), text("merged"))
     ctx, s = make(tmp_path, model)
-    t = ctx.tasks.create("修 add", isolation="worktree")
-    mgr = ctx.worktrees
-    tool = ctx.tools.get("MergeTaskWorktree")
-    assert ctx.permissions.check(tool, {"taskId": "1"}).verdict == "ask"
-    assert ctx.permissions.suggest_rules(tool, {"taskId": "1"}) == []
-    plan = PermissionEngine.from_strings(tmp_path, "plan")
+    t = ctx.services.tasks.create("修 add", isolation="worktree")
+    mgr = ctx.services.worktrees
+    tool = ctx.scope.tools.get("MergeTaskWorktree")
+    assert ctx.services.permissions.check(ctx.check_scope(), tool, {"taskId": "1"}).verdict == "ask"
+    assert ctx.services.permissions.suggest_rules(ctx.check_scope(), tool, {"taskId": "1"}) == []
+    plan = scoped_engine(tmp_path, "plan")
     assert plan.check(tool, {"taskId": "1"}).verdict == "deny"
     wt = mgr.ensure(t.id)
     (wt.path / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
@@ -114,8 +114,8 @@ async def test_merge_success_removes_worktree_keeps_branch(tmp_path):
 
     res = results(await run(ctx, s, answer=answer))
     assert res[0].is_error and "完成（completed）後才能合併" in res[0].content
-    ctx.tasks.claim("1", "lead")
-    ctx.tasks.update("1", status="completed")
+    ctx.services.tasks.claim("1", "lead")
+    ctx.services.tasks.update("1", status="completed")
     events = await run(ctx, s, answer=answer)
     res = results(events)
     assert not res[0].is_error, res[0].content
@@ -150,17 +150,17 @@ def test_merge_conflict_aborts_and_dirty_main_refused(tmp_path):
 async def test_conflict_via_tool_marks_needs_attention(tmp_path):
     repo(tmp_path)
     ctx, s = make(tmp_path, FakeModel(call("MergeTaskWorktree", {"taskId": "1"}), text("x")))
-    ctx.tasks.create("t", isolation="worktree")
-    wt = ctx.worktrees.ensure("1")
+    ctx.services.tasks.create("t", isolation="worktree")
+    wt = ctx.services.worktrees.ensure("1")
     (wt.path / "calc.py").write_text("A\n", encoding="utf-8")
     git(wt.path, "commit", "-qam", "a")
     (tmp_path / "calc.py").write_text("B\n", encoding="utf-8")
     git(tmp_path, "commit", "-qam", "b")
-    ctx.tasks.claim("1", "lead")
-    ctx.tasks.update("1", status="completed")
+    ctx.services.tasks.claim("1", "lead")
+    ctx.services.tasks.update("1", status="completed")
     res = results(await run(ctx, s))
     assert res[0].is_error and "衝突" in res[0].content and "calc.py" in res[0].content
-    assert ctx.tasks.get("1").status == "needs_attention"
+    assert ctx.services.tasks.get("1").status == "needs_attention"
     assert (tmp_path / "calc.py").read_text(encoding="utf-8") == "B\n" and wt.path.exists()
 
 

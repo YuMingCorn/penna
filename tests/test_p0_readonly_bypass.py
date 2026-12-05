@@ -5,8 +5,9 @@
 
 import pytest
 
-from penna.permission.engine import PermissionEngine, is_read_only_bash
+from penna.permission.engine import is_read_only_bash
 from penna.tools import default_tools
+from .agent_factory import scoped_engine
 
 T = default_tools()
 
@@ -76,7 +77,7 @@ STILL_READ_ONLY = [
 
 
 def _engine(tmp_path, mode):
-    return PermissionEngine.from_strings(tmp_path, mode)
+    return scoped_engine(tmp_path, mode)
 
 
 @pytest.mark.parametrize("cmd", BYPASSES)

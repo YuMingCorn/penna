@@ -18,15 +18,15 @@ from penna.cli.render import Renderer
 from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.model.pool import ModelPool
-from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
 from penna.runtime.trace import traces_dir
 
 from .fake import FakeModel, call, text
 from .test_commands import make_app
 from .test_cov_cli_commands import isolated_env
 from .test_skill_command import BODY, _single_shot, _skill
+from .agent_factory import make_agent
 
 DEPLOY = ("deploy", "how to deploy the api server to staging", "deploy, staging", "run make deploy-staging")
 BILLING = ("billing", "invoice and refund rules", "billing", "refunds need approval")
@@ -49,15 +49,14 @@ def _dirs(tmp_path: Path) -> tuple[Path, Path]:
     return work, home
 
 
-def _agent(work: Path, home: Path, model: FakeModel, *, pool: bool = False) -> tuple[AgentContext, Session]:
-    ctx = AgentContext(workdir=work, model=model, permissions=PermissionEngine(work, mode="default"),
-                       model_pool=ModelPool.single(model) if pool else None)
+def _agent(work: Path, home: Path, model: FakeModel, *, pool: bool = False) -> tuple[Agent, Session]:
+    ctx = make_agent(work, model, mode="default", model_pool=ModelPool.single(model) if pool else None, session=Session.create(work))
     ctx.use_project(ProjectContext.load(work, home))
-    return ctx, Session.create(work)
+    return ctx, ctx.scope.session
 
 
-async def _run(ctx: AgentContext, session: Session, prompt: str) -> list[ev.Event]:
-    return [e async for e in query(prompt, ctx=ctx, session=session)]
+async def _run(ctx: Agent, prompt: str) -> list[ev.Event]:
+    return [e async for e in query(prompt, ctx)]
 
 
 def _session_events(session: Session, type_: str) -> list[dict]:
@@ -87,7 +86,7 @@ async def test_selected_memories_are_recorded_in_session_file_and_trace(tmp_path
     _memory(work, *BILLING)
     ctx, s = _agent(work, home, FakeModel(text("ok")))
 
-    events = await _run(ctx, s, "how do I deploy the api server?")
+    events = await _run(ctx, "how do I deploy the api server?")
 
     [selected] = [e for e in events if isinstance(e, ev.MemorySelected)]
     assert [m["slug"] for m in selected.memories] == ["deploy"]
@@ -118,7 +117,7 @@ async def test_method_says_whether_the_model_or_keywords_picked(tmp_path, reply,
     _memory(work, *BILLING)
     ctx, s = _agent(work, home, FakeModel(text(reply), text("ok")), pool=True)
 
-    events = await _run(ctx, s, prompt)
+    events = await _run(ctx, prompt)
 
     [selected] = [e for e in events if isinstance(e, ev.MemorySelected)]
     assert [m["slug"] for m in selected.memories] == slugs and selected.method == method
@@ -139,9 +138,9 @@ async def test_model_failure_counts_as_keyword(tmp_path):
     _memory(work, *DEPLOY)
     model = FakeModel(text("ok"))
     ctx, s = _agent(work, home, model)
-    ctx.model_pool = ModelPool.single(Down())
+    ctx.services.model_pool = ModelPool.single(Down())
 
-    events = await _run(ctx, s, "how do I deploy the api server?")
+    events = await _run(ctx, "how do I deploy the api server?")
 
     [selected] = [e for e in events if isinstance(e, ev.MemorySelected)]
     assert [m["slug"] for m in selected.memories] == ["deploy"] and selected.method == "keyword"
@@ -153,7 +152,7 @@ async def test_only_always_load_memories_are_recorded_as_always_load(tmp_path):
     _memory(work, "house-rules", "rules for every task", "rules", "always answer in 繁體中文", always_load=True)
     ctx, s = _agent(work, home, FakeModel(text("ok")))
 
-    events = await _run(ctx, s, "zebra crossing")
+    events = await _run(ctx, "zebra crossing")
 
     [selected] = [e for e in events if isinstance(e, ev.MemorySelected)]
     assert [m["slug"] for m in selected.memories] == ["house-rules"]
@@ -168,7 +167,7 @@ async def test_no_memory_selected_event_when_nothing_was_picked(tmp_path, memori
         _memory(work, slug, description, tags, body)
     ctx, s = _agent(work, home, FakeModel(text("ok")))
 
-    events = await _run(ctx, s, "zebra crossing")
+    events = await _run(ctx, "zebra crossing")
 
     assert not [e for e in events if isinstance(e, ev.MemorySelected)]
     assert _session_events(s, "memory_selected") == []
@@ -184,7 +183,7 @@ async def test_skill_tool_records_the_skill_that_was_loaded(tmp_path, layer, sou
     md = _skill({"work": work, "home": home}[layer], "release", "發版流程", BODY)
     ctx, s = _agent(work, home, FakeModel(call("Skill", {"name": "release"}), text("done")))
 
-    events = await _run(ctx, s, "ship it")
+    events = await _run(ctx, "ship it")
 
     [loaded] = [e for e in events if isinstance(e, ev.SkillLoaded)]
     assert (loaded.name, loaded.source, loaded.via, loaded.agent) == ("release", source, "tool", "lead")
@@ -204,7 +203,7 @@ async def test_unknown_skill_records_nothing(tmp_path):
     _skill(work, "release", "發版流程", BODY)
     ctx, s = _agent(work, home, FakeModel(call("Skill", {"name": "nope"}), text("done")))
 
-    events = await _run(ctx, s, "ship it")
+    events = await _run(ctx, "ship it")
 
     [result] = [e for e in events if isinstance(e, ev.ToolResult)]
     assert result.is_error
@@ -218,17 +217,17 @@ async def test_slash_command_records_the_skill_before_the_request(tmp_path):
     work, home = _dirs(tmp_path)
     md = _skill(work, "release", "發版流程", BODY)
     app, _ = make_app(work, FakeModel(text("好")))
-    app.ctx.use_project(ProjectContext.load(work, home))
-    app.session = Session.create(work)
+    app.agent.use_project(ProjectContext.load(work, home))
+    app.agent.scope.session = Session.create(work)
 
     res = await dispatch("/release 1.2.0", app)
     assert res.run_prompt
-    await run_once(res.run_prompt, app.ctx, app.session, app.renderer, None)
+    await run_once(res.run_prompt, app.agent, app.renderer, None)
 
-    [row] = _session_events(app.session, "skill_loaded")
+    [row] = _session_events(app.agent.scope.session, "skill_loaded")
     assert (row["name"], row["source"], row["via"]) == ("release", "project", "slash")
     assert _same_file(row["path"], md)
-    trace = _trace_rows(work, app.session.id)
+    trace = _trace_rows(work, app.agent.scope.session.id)
     [traced] = [r for r in trace if r["type"] == "skill_loaded"]
     assert traced["via"] == "slash" and traced["name"] == "release"
     assert _types(trace).index("skill_loaded") < _types(trace).index("request")        # 事件在請求開始前寫入

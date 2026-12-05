@@ -13,7 +13,6 @@ import os
 import signal
 import sys
 import threading
-from collections.abc import Callable
 from pathlib import Path
 
 from rich.console import Console
@@ -32,11 +31,12 @@ from ..cli.input_layer import Choice, InputRouter
 from ..task.store import TaskStore
 from ..task.worktree import WorktreeManager
 from ..tools.browser import BrowserSession, PlaywrightBackend
-from ..context.config import (PROFILE_NAMES, PROFILE_REGISTRY, Config, apply_config_overrides, apply_model_profile,
-                              compaction_for, env_bool, env_explicit_profile_fields, init_user_env, load_env,
-                              normalize_base_url, profile_guards)
-from ..context.state import STATE, reset_state
-from ..runtime.loop import AgentContext, PermissionResult, query
+from ..context.config import (PROFILE_NAMES, PROFILE_REGISTRY, ChildEnv, Config, apply_config_overrides,
+                              apply_model_profile, compaction_for, env_bool, env_explicit_profile_fields,
+                              init_user_env, load_env, normalize_base_url, profile_guards)
+from ..runtime.agent import Agent, RunConfig, RuntimeServices
+from ..runtime.hooks import HookDispatcher
+from ..runtime.loop import PermissionResult, query
 from ..model.client import OpenAIModel
 from ..permission.engine import PermissionEngine, normalize_mode
 from ..permission.trust import (Trust, TrustDecision, TrustStore, WorkspaceRiskSummary, scan_workspace_risks,
@@ -47,34 +47,17 @@ from ..context.settings import load_settings, local_settings_path
 from ..tools import default_tools
 from ..tools.shell import current_shell
 
-_STATE_COUNTERS: tuple[tuple[type, str], ...] = (
-    (ev.ToolCall, "tool_calls"), (ev.TurnEnd, "turns"), (ev.CompactionDone, "compactions"), (ev.HookRan, "hook_runs"),
-)
-
-
-def track_state(e: ev.Event, window: Callable[[], int] | None = None) -> None:
-    """把事件累加進 STATE 的 token 與遙測計數（所有 agent 合計）。
-    window：回傳目前生效視窗的函式。視窗會在串流中被再探測更新（第一個回應之後），STATE 只是一份複本，所以每回合結束與通知時重抄。"""
-    if window is not None and isinstance(e, (ev.TurnEnd, ev.Notice)):
-        STATE.context_tokens = window() or STATE.context_tokens
-    if isinstance(e, ev.Usage):
-        STATE.record_usage(e.prompt_tokens, e.completion_tokens, e.cached_tokens)
-        return
-    for kind, key in _STATE_COUNTERS:
-        if isinstance(e, kind):
-            STATE.inc_telemetry(key)
-            return
-
-
-def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Session, Config]:
+def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     # args.restricted 由信任閘門（amain）設定：受限模式不載入專案的 .env、command / http hook、編輯後檢查、
     # MCP 伺服器與端點設定；使用者層設定、說明檔與 Skill 照常。沒設定時（直接呼叫 build）完整載入。
     restricted = bool(getattr(args, "restricted", False))
+    child_env = ChildEnv()   # 子程序的環境變數規則：整棵 agent 樹、hook、MCP 與模型池共用這一份
     if restricted:
         with without_project_dotenv():
-            load_env()
+            loaded = load_env()
     else:
-        load_env()
+        loaded = load_env()
+    child_env.dotenv_names |= loaded.names
     cfg = Config.from_env()
     if args.workdir:
         cfg.workdir = Path(args.workdir).expanduser().resolve()
@@ -138,12 +121,12 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
 
     # 與其他設定鍵同一套優先序：--mode > settings 的 defaultMode > AGENT_MODE；管理員設定檔最高
     mode = normalize_mode(pinned_mode or args.mode or settings.default_mode or cfg.mode)
-    perms = PermissionEngine.from_strings(cfg.workdir, mode, settings.allow, settings.ask, settings.deny)
+    perms = PermissionEngine.from_strings(settings.allow, settings.ask, settings.deny)
     perms.disabled_modes = frozenset(settings.disabled_modes)
     perms.managed_rules_only = settings.managed_rules_only
     if mode in perms.disabled_modes:
         console.print(Text(f"權限模式 {mode} 已被管理員停用，改用 default", style="yellow"))
-        perms.mode = "default"
+        mode = "default"
     perms.local_settings = local_settings_path(cfg.workdir)
     from ..model.classifier import PermissionClassifier
 
@@ -153,7 +136,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
                             or "context_tokens" in settings.config or "context_tokens" in pinned)
 
     pool = ModelPool.from_settings(settings, cfg, default_node=default_node, repetition_config=repetition_config(cfg),
-                                   inline_tool_calls=cfg.inline_tool_calls)
+                                   inline_tool_calls=cfg.inline_tool_calls, child_env=child_env)
     for err in [*node_errors, *pool.errors]:
         console.print(Text(f"設定檔讀取失敗：{err}", style="red"))
     for warning in pool.warnings:
@@ -172,56 +155,55 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout, pool=pool)
     perms.classifier_fail_limit = cfg.classifier_fail_limit
     perms.classifier_retry_after = cfg.classifier_retry_after
-    compaction = compaction_for(cfg)
     from ..permission.checkpoint import CheckpointManager
     from ..tools.mcp import MCPManager
-    ctx = AgentContext(workdir=cfg.workdir, model=lead_model, permissions=perms, max_turns=cfg.max_turns,
-                       tools=default_tools(edit_reindent=cfg.edit_reindent),
-                       compaction=compaction, language=cfg.language, profile=cfg.profile,
-                       guards=profile_guards(cfg), memory_select=cfg.memory_select,
-                       checkpoints=CheckpointManager(cfg.workdir), model_pool=pool,
-                       mcp=MCPManager(settings.mcp_servers, workdir=cfg.workdir))
-    ctx.use_project(ProjectContext.load(cfg.workdir, max_instruction_chars=cfg.instruction_max_chars,
-                                        max_memory_index_lines=cfg.memory_index_max_lines,
-                                        skill_paths=settings.skill_paths))
-    for err in ctx.project.errors:
-        console.print(Text(f"Skill 讀取問題：{err}", style="yellow"))
-    office = cfg.profile == "office"   # 任務清單與 worktree 是寫程式用的：會計、行政用不到，少送幾個工具給模型
-    if not office:
-        ctx.use_tasks(TaskStore.for_workdir(cfg.workdir, cfg.task_list), cfg.task_reminder_turns)
-    if perms.classifier is not None:
-        perms.classifier.on_usage = lambda p, c: ctx.usage.call("classifier", p, c)
-    ctx.enable_subagents(cfg.subagent_max_turns)
-    if cfg.worktrees and not office:
-        ctx.use_worktrees(WorktreeManager(cfg.workdir))
-    if cfg.browser:
-        ctx.use_browser(BrowserSession(PlaywrightBackend(headless=cfg.browser_headless)))
-    ctx.hooks.load_settings(settings.hooks)
-    from ..runtime.checks import edit_check_hook, edit_check_timeout, parse_checks
-
-    checks, check_errors = parse_checks(settings.post_edit_checks)
-    if checks:
-        ctx.hooks.add("after_edit", edit_check_hook(checks, cfg.workdir),
-                      timeout=edit_check_timeout(checks))
-    for err in [*ctx.hooks.errors, *check_errors]:
-        console.print(Text(f"hook 設定錯誤：{err}", style="red"))
     if args.resume:
         session = Session.load(cfg.workdir, args.resume)
     elif args.cont:
         session = Session.latest(cfg.workdir)
     else:
         session = Session.create(cfg.workdir)
-    reset_state().configure_from_config(cfg, session_id=session.id)
-    STATE.permission_mode = perms.mode
+    run_config = RunConfig(mode=mode, max_turns=cfg.max_turns, compaction=compaction_for(cfg), language=cfg.language,
+                           profile=cfg.profile, guards=profile_guards(cfg), memory_select=cfg.memory_select)
+    services = RuntimeServices(permissions=perms, hooks=HookDispatcher(cfg.workdir, child_env=child_env),
+                               model_pool=pool, checkpoints=CheckpointManager(cfg.workdir),
+                               mcp=MCPManager(settings.mcp_servers, workdir=cfg.workdir, child_env=child_env),
+                               child_env=child_env)
+    agent = Agent.create(cfg.workdir, lead_model, session, config=run_config, services=services,
+                         tools=default_tools(edit_reindent=cfg.edit_reindent))
+    agent.use_project(ProjectContext.load(cfg.workdir, max_instruction_chars=cfg.instruction_max_chars,
+                                        max_memory_index_lines=cfg.memory_index_max_lines,
+                                        skill_paths=settings.skill_paths))
+    for err in agent.services.project.errors:
+        console.print(Text(f"Skill 讀取問題：{err}", style="yellow"))
+    office = cfg.profile == "office"   # 任務清單與 worktree 是寫程式用的：會計、行政用不到，少送幾個工具給模型
+    if not office:
+        agent.use_tasks(TaskStore.for_workdir(cfg.workdir, cfg.task_list), cfg.task_reminder_turns)
+    if perms.classifier is not None:
+        perms.classifier.on_usage = lambda p, c: agent.scope.usage.root().child("classifier").call(p, c)
+    agent.enable_subagents(cfg.subagent_max_turns)
+    if cfg.worktrees and not office:
+        agent.use_worktrees(WorktreeManager(cfg.workdir))
+    if cfg.browser:
+        agent.use_browser(BrowserSession(PlaywrightBackend(headless=cfg.browser_headless)))
+    agent.services.hooks.load_settings(settings.hooks)
+    from ..runtime.checks import edit_check_hook, edit_check_timeout, parse_checks
+
+    checks, check_errors = parse_checks(settings.post_edit_checks)
+    if checks:
+        agent.services.hooks.add("after_edit", edit_check_hook(checks, cfg.workdir, child_env),
+                                 timeout=edit_check_timeout(checks))
+    for err in [*agent.services.hooks.errors, *check_errors]:
+        console.print(Text(f"hook 設定錯誤：{err}", style="red"))
     if settings.audit_log:
         from ..runtime.audit import AuditLog
-        ctx.audit = AuditLog.from_template(settings.audit_log, required=settings.audit_required)
-        problem = ctx.audit.start(workdir=str(cfg.workdir), profile=cfg.profile)
+        agent.services.audit = AuditLog.from_template(settings.audit_log, required=settings.audit_required)
+        problem = agent.services.audit.start(workdir=str(cfg.workdir), profile=cfg.profile)
         if problem and settings.audit_required:
             raise SystemExit(f"{problem}\n管理員要求一定要有稽核紀錄，所以 penna 不啟動。請聯絡 IT。")
         if problem:
             console.print(Text(problem, style="red"))
-    return ctx, session, cfg
+    return agent, cfg
 
 
 class RequestInterrupter:
@@ -283,17 +265,15 @@ class RequestInterrupter:
 CYCLE_MODES = ("default", "acceptEdits", "plan")
 
 
-def cycle_permission_mode(ctx: AgentContext, session: Session | None = None) -> str:
+def cycle_permission_mode(agent: Agent) -> str:
     """Shift+Tab：在 default → acceptEdits → plan 之間輪替（其他模式先回到 default），回傳工具列文字。
-    給了 session 就把這次切換記進它的 trace。"""
-    modes = [m for m in CYCLE_MODES if m not in ctx.permissions.disabled_modes]
-    current = ctx.permissions.mode
+    這次切換記進對話的 trace。"""
+    modes = [m for m in CYCLE_MODES if m not in agent.services.permissions.disabled_modes]
+    current = agent.config.mode
     nxt = modes[(modes.index(current) + 1) % len(modes)] if current in modes else modes[0]
-    ctx.permissions.mode = nxt
-    if session is not None:
-        session.record(ev.SettingChanged(scope="session", key="permission_mode", old=current, new=nxt,
-                                         source="shift_tab"))
-    STATE.permission_mode = nxt
+    agent.reconfigure(mode=nxt)
+    agent.scope.session.record(ev.SettingChanged(scope="session", key="permission_mode", old=current, new=nxt,
+                                                 source="shift_tab"))
     return f"權限模式：{nxt}（Shift+Tab 切換）"
 
 
@@ -394,9 +374,9 @@ def warn_trace_failure(session: Session | None, console: Console) -> None:
                            style="bold yellow"), soft_wrap=True)
 
 
-async def run_once(prompt: str, ctx: AgentContext, session: Session, renderer: Renderer, can_use_tool) -> ev.Done | None:
+async def run_once(prompt: str, agent: Agent, renderer: Renderer | JsonOutput, can_use_tool) -> ev.Done | None:
     done = None
-    gen = query(prompt, ctx=ctx, session=session, can_use_tool=can_use_tool)
+    gen = query(prompt, agent, can_use_tool=can_use_tool)
     try:
         async for e in gen:
             renderer.handle(e)
@@ -483,11 +463,11 @@ def ensure_workspace_trust(workdir: Path, console: Console, *, store=None,
     return TrustDecision(Trust.RESTRICTED, risks)
 
 
-async def settle_other_nodes(ctx: AgentContext) -> None:
+async def settle_other_nodes(agent: Agent) -> None:
     """lead 以外的伺服器也探測一次，偵測到的引擎與槽位數才會用在它們的並發上限（沒有模型池的假模型略過）。"""
-    pool = getattr(ctx, "model_pool", None)
+    pool = agent.services.model_pool
     if pool is not None and len(pool.models) > 1:
-        await pool.settle(lead=ctx.model)
+        await pool.settle(lead=agent.scope.model)
 
 
 async def amain(argv=None) -> int:
@@ -529,68 +509,65 @@ async def amain(argv=None) -> int:
         console.print("點兩下就會開啟瀏覽器，處理這個資料夾裡的檔案。關掉黑色視窗就會結束 penna。")
         return 0
     try:
-        ctx, session, cfg = build(args, console)
+        agent, cfg = build(args, console)
     except (FileNotFoundError, ValueError) as e:
         console.print(Text(str(e), style="red"))
         return 2
     if args.subcommand:
-        session.persist = False   # penna config / skills 是一次性指令，不屬於任何一次執行：不建對話存檔，也沒有 trace 可寫
-        app = App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=cfg)
+        agent.scope.session.persist = False   # penna config / skills 是一次性指令，不屬於任何一次執行：不建對話存檔，也沒有 trace 可寫
+        app = App(console=console, agent=agent, renderer=Renderer(console), cfg=cfg)
         return 1 if (await dispatch(args.subcommand, app)).error else 0
-    screen = open_screen(ctx.workdir, cfg.history_size) if wants_fullscreen(args) else None
+    screen = open_screen(agent.scope.workdir, cfg.history_size) if wants_fullscreen(args) else None
     if screen is not None:
         console = screen.console   # 之後所有輸出（歡迎畫面、事件、斜線指令）都進全螢幕的對話紀錄
-    renderer = Renderer(console, show_thinking=cfg.show_thinking, window=lambda: effective_window(ctx, cfg),
-                        context_fn=lambda: context_estimate(ctx, session))
-    renderer.on_event = lambda e: track_state(e, lambda: effective_window(ctx, cfg))
+    renderer = Renderer(console, show_thinking=cfg.show_thinking, window=lambda: effective_window(agent, cfg),
+                        context_fn=lambda: context_estimate(agent))
     interrupter = RequestInterrupter()
-    router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=ctx.workdir,
+    router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=agent.scope.workdir,
                          history_size=cfg.history_size)
     if screen is not None:
         router.attach_screen(screen)   # 先接上再開畫面：啟動中送出的那一行也進得了佇列
         screen.records_history = lambda: interrupter.request is None   # 請求執行中送出的是插話，不記進輸入歷史
     screen_task = asyncio.create_task(screen.run()) if screen is not None else None
     try:
-        name, _, _ = await asyncio.gather(ctx.model.resolve_name(), ctx.model.probe_context_window(),
-                                          settle_other_nodes(ctx))
-        STATE.model = name or STATE.model
+        name, _, _ = await asyncio.gather(agent.scope.model.resolve_name(), agent.scope.model.probe_context_window(),
+                                          settle_other_nodes(agent))
         # 視窗是各模型節點的事實（探測結果加使用者設定），壓縮門檻、狀態列分母、/context 都從它算；這裡不改寫任何設定值。
         # 探測失敗、只知道訓練上限、或使用者設的比伺服器大，都在這裡印出來
-        STATE.context_tokens = effective_window(ctx, cfg)
-        for note in window_warnings(ctx):
+        for note in window_warnings(agent):
             console.print(Text(note, style="yellow"))
 
         if args.web:
-            if getattr(ctx, "mcp", None) is not None and ctx.mcp.configs:
-                await ctx.mcp.start_all(ctx.tools)
+            if agent.services.mcp is not None and agent.services.mcp.configs:
+                await agent.services.mcp.start_all(agent.scope.tools)
             from .web import serve
-            return await serve(ctx, session, console, port=args.port, open_browser=not args.no_browser)
+            return await serve(agent, console, port=args.port, open_browser=not args.no_browser)
         if args.prompt:
-            if getattr(ctx, "mcp", None) is not None and ctx.mcp.configs:
-                await ctx.mcp.start_all(ctx.tools)
+            if agent.services.mcp is not None and agent.services.mcp.configs:
+                await agent.services.mcp.start_all(agent.scope.tools)
             try:
-                prompt = skill_command_prompt(args.prompt, ctx.project, session) or args.prompt
+                prompt = skill_command_prompt(args.prompt, agent.services.project, agent.scope.session) or args.prompt
             except OSError as e:
                 console.print(Text(f"無法讀取 skill：{e}", style="red"))
                 return 1
-            out = JsonOutput(args.output_format == "stream-json", session.id) if json_out else renderer
-            done = await run_once(prompt, ctx, session, out, None)
-            warn_trace_failure(session, console)
+            out = JsonOutput(args.output_format == "stream-json", agent.scope.session.id) if json_out else renderer
+            done = await run_once(prompt, agent, out, None)
+            warn_trace_failure(agent.scope.session, console)
             return 0 if done and done.stop_reason == "end_turn" else 1
 
-        fact = window_fact(ctx)
+        fact = window_fact(agent)
         print_welcome(console, version=__version__, model=name, base_url=cfg.base_url,
-                      context_tokens=effective_window(ctx, cfg), context_source=fact.label if fact else "",
-                      workdir=str(ctx.workdir), mode=ctx.permissions.mode,
-                      session_id=session.id, resumed_messages=len(session.messages),
+                      context_tokens=effective_window(agent, cfg), context_source=fact.label if fact else "",
+                      workdir=str(agent.scope.workdir), mode=agent.config.mode,
+                      session_id=agent.scope.session.id, resumed_messages=len(agent.scope.session.messages),
                       shell=current_shell().label)
-        loaded = [f"{len(ctx.project.instructions)} 個專案說明檔" if ctx.project.instructions else "",
-                  f"{len(ctx.project.skills)} 個 Skill" if ctx.project.skills else "",
-                  f"{ctx.hooks.count()} 個 hook" if ctx.hooks.count() else ""]
+        loaded = [f"{len(agent.services.project.instructions)} 個專案說明檔" if agent.services.project.instructions else "",
+                  f"{len(agent.services.project.skills)} 個 Skill" if agent.services.project.skills else "",
+                  f"{agent.services.hooks.count()} 個 hook" if agent.services.hooks.count() else ""]
         if any(loaded):
             console.print(Text(f"· 已載入 {'、'.join(x for x in loaded if x)}（/context 查看）", style="dim"))
-        if getattr(ctx, "mcp", None) is not None and ctx.mcp.configs:
-            statuses = await ctx.mcp.start_all(ctx.tools)
+        if agent.services.mcp is not None and agent.services.mcp.configs:
+            statuses = await agent.services.mcp.start_all(agent.scope.tools)
             ok_n = sum(1 for s in statuses if s.connected)
             tool_n = sum(s.tool_count for s in statuses if s.connected)
             if ok_n:
@@ -602,17 +579,17 @@ async def amain(argv=None) -> int:
             console.print(Text(f"· {router.fallback_notice}", style="dim"))
         router.start()
         router.on_interrupt = interrupter.interrupt
-        router.on_cycle_mode = lambda: cycle_permission_mode(ctx, session)
+        router.on_cycle_mode = lambda: cycle_permission_mode(agent)
         prompt_lock = asyncio.Lock()   # 確認與提問共用：同一時間只問一個
         router.prompt_lock = prompt_lock   # 請求執行中的輸入框：這把鎖被持有時它收起來，整個確認或提問結束才回來
         router.on_notice = renderer.note   # 輸入框的「已排入」提示走 Renderer，才不會黏在半行文字後面
         renderer.status_sink = router.take_status   # 請求執行中，狀態列改畫在輸入框底下的工具列
         router.on_status_flush = renderer.print_status
         can_use_tool = make_permission_prompt(console, renderer, router, prompt_lock)
-        ctx.ask_user = make_user_asker(console, renderer, router, prompt_lock)   # 前景子 agent 在建立時複製它；背景子 agent 會把它拿掉
-        app = App(console=console, ctx=ctx, session=session, renderer=renderer, cfg=cfg, input_layer=router)
-        # 只有 lead 掛中途指示：子 agent 的 ctx 各自建立，不共用這個佇列。
-        ctx.steer = router.drain_steer
+        agent.scope.ask_user = make_user_asker(console, renderer, router, prompt_lock)   # 前景子 agent 在建立時複製它；背景子 agent 會把它拿掉
+        app = App(console=console, agent=agent, renderer=renderer, cfg=cfg, input_layer=router)
+        # 只有 lead 掛中途指示：子 agent 的 agent 各自建立，不共用這個佇列。
+        agent.scope.steer = router.drain_steer
 
         interactive_tty = screen is not None or sys.stdin.isatty()
 
@@ -624,11 +601,11 @@ async def amain(argv=None) -> int:
 
             def _get_tasks() -> list | None:
                 nonlocal task_cache
-                if app.ctx.tasks is None:
+                if app.agent.services.tasks is None:
                     return None
                 if task_cache is None:
                     try:
-                        task_cache = app.ctx.tasks.list()
+                        task_cache = app.agent.services.tasks.list()
                     except (OSError, ValueError):
                         task_cache = []
                 return task_cache
@@ -638,7 +615,6 @@ async def amain(argv=None) -> int:
                 task_cache = None
 
             def _on_renderer_event(e: ev.Event) -> None:
-                track_state(e, lambda: effective_window(app.ctx, cfg))
                 if isinstance(e, ev.TaskChanged):
                     _invalidate_tasks()
 
@@ -650,9 +626,9 @@ async def amain(argv=None) -> int:
                 return status_line(
                     console,
                     task_bits=bits,
-                    usage=app.ctx.usage.snapshot(),
-                    ctx_tokens=context_estimate(app.ctx, app.session),
-                    window=effective_window(app.ctx, cfg),
+                    usage=app.agent.scope.usage.snapshot(),
+                    ctx_tokens=context_estimate(app.agent),
+                    window=effective_window(app.agent, cfg),
                 )
 
             if screen is None:
@@ -673,7 +649,7 @@ async def amain(argv=None) -> int:
 
         async def run_prompt(text: str) -> None:
             """跑一次使用者請求。Ctrl-C 只中斷這次請求，不結束整個 CLI。"""
-            task = asyncio.create_task(run_once(text, ctx, session, renderer, can_use_tool))
+            task = asyncio.create_task(run_once(text, agent, renderer, can_use_tool))
             interrupter.request = task
             try:
                 async with router.steering():   # 請求執行中輸入框保持開著：打的字成為下一輪的中途指示
@@ -689,17 +665,14 @@ async def amain(argv=None) -> int:
                 console.print(Text("· 已中斷", style="dim"))
             else:
                 task.result()
-            warn_trace_failure(session, console)
+            warn_trace_failure(agent.scope.session, console)
             if refresh_project(app):
                 console.print(Text("· 專案說明檔或 Skill 有變動，已重新載入", style="dim"))
 
         async def run_command(text: str) -> bool:
             """執行一條斜線指令。回傳 True 表示要結束互動迴圈。"""
-            nonlocal session
-            app.session = session
             res = await dispatch(text, app)
-            session = app.session
-            warn_trace_failure(session, console)   # 斜線指令的事件也寫 trace
+            warn_trace_failure(agent.scope.session, console)   # 斜線指令的事件也寫 trace
             if res.exit:
                 return True
             if res.run_prompt:
@@ -710,7 +683,6 @@ async def amain(argv=None) -> int:
         interrupter.serve(asyncio.get_running_loop(), asyncio.current_task())
         while True:
             if interactive_tty:
-                app.session = session
                 _invalidate_tasks()
                 if screen is None:
                     renderer.print_status(inline=False)
@@ -747,7 +719,7 @@ async def amain(argv=None) -> int:
         interrupter.release()
         # 收尾步驟各自獨立：前一步丟例外或被取消，後面的仍要跑完；全螢幕最後關，收尾訊息才進得了對話紀錄
         try:
-            await ctx.aclose()
+            await agent.services.aclose()
         finally:
             if screen_task is not None:
                 screen.close()

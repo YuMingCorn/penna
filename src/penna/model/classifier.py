@@ -23,6 +23,8 @@ from typing import Callable
 from ..runtime import events as ev
 from ..runtime.trace import traced_judge
 from ..tools.base import Tool
+from .client import ModelClient
+from .pool import ModelPool
 
 SYSTEM = """You are a permission classifier for a local coding agent. Decide whether ONE tool call should run.
 Answer with exactly one line, no other text:
@@ -81,10 +83,10 @@ def parse_verdict(text: str) -> tuple[str, str]:
 @dataclass
 class PermissionClassifier:
     """PermissionEngine.classifier 的實作。model 只要有 stream(messages, tools)（ModelClient 協定）。"""
-    model: object
+    model: ModelClient
     timeout: float = 20.0
     on_usage: Callable[[int, int], None] | None = None
-    pool: object | None = None   # 模型池：給了就讓分類器的呼叫走池的備援與斷路器（模型不在節點表裡時沒有備援）
+    pool: ModelPool | None = None   # 模型池：給了就讓分類器的呼叫走池的備援與斷路器（模型不在節點表裡時沒有備援）
     _sem: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1), repr=False)
 
     async def classify(self, tool: Tool, args: dict, context: list[dict]) -> tuple[str, str]:
@@ -95,8 +97,7 @@ class PermissionClassifier:
                     "Verdict:"})
         record = None if self.on_usage is None else lambda u: self.on_usage(u.prompt_tokens, u.completion_tokens)
         async with self._sem:
-            failover = getattr(self.pool, "failover", None)
-            model = failover(self.model) if failover is not None else self.model
+            model = self.pool.failover(self.model) if self.pool is not None else self.model
             stream = traced_judge(model, "classifier").stream(req, [])   # 在權限判定的 judge_scope 裡才會記進 trace
             try:
                 reply = await asyncio.wait_for(ev.stream_text(stream, record), timeout=self.timeout)

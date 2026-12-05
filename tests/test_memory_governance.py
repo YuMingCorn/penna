@@ -9,10 +9,11 @@ from types import SimpleNamespace
 import pytest
 
 from penna.context.project import ProjectContext, parse_frontmatter
-from penna.permission.engine import PermissionEngine, Rule
+from penna.permission.engine import Rule
 from penna.tools import project as memory_module
 from penna.tools.base import ToolContext
 from penna.tools.project import memory_tool
+from .agent_factory import scoped_engine
 
 USER_WRITE = {"command": "write", "scope": "user", "name": "pref", "description": "d", "content": "c"}
 USER_DELETE = {"command": "delete", "scope": "user", "name": "pref"}
@@ -29,7 +30,7 @@ def env(tmp_path, monkeypatch):
 
 
 def eng(env, mode="default", allow=(), ask=(), deny=()):
-    return PermissionEngine.from_strings(env.repo, mode, allow, ask, deny)
+    return scoped_engine(env.repo, mode, allow, ask, deny)
 
 
 class _AllowEverything:
@@ -57,7 +58,7 @@ def test_the_ask_reason_names_user_level_memory(env, args, verb):
 @pytest.mark.parametrize("mode", ["default", "acceptEdits", "auto"])
 def test_a_session_allow_rule_covers_project_scope_but_never_user_scope(env, mode):
     e = eng(env, mode)
-    e.session_allow.append(Rule("Memory"))
+    e.engine.session_allow.append(Rule("Memory"))
     assert e.check(env.tool, PROJECT_WRITE).verdict == "allow"      # 對照：同一條規則在 project 層照樣放行
     assert e.check(env.tool, PROJECT_DELETE).verdict == "allow"
     assert e.check(env.tool, {**PROJECT_WRITE, "scope": None}).verdict == "allow"   # 沒給 scope 就是 project
@@ -81,7 +82,7 @@ def test_deny_and_ask_rules_still_win_and_a_settings_allow_rule_works_like_for_p
 @pytest.mark.asyncio
 async def test_auto_mode_classifier_never_sees_user_scope_memory_writes(env):
     e = eng(env, "auto")
-    e.classifier = stub = _AllowEverything()
+    e.engine.classifier = stub = _AllowEverything()
     assert (await e.check_async(env.tool, USER_WRITE, [])).verdict == "ask"
     assert (await e.check_async(env.tool, USER_DELETE, [])).verdict == "ask"
     assert stub.calls == 0
@@ -107,9 +108,9 @@ def test_the_always_allow_button_is_offered_for_project_scope_only(env):
 
 def test_remember_stores_a_rule_for_project_scope_but_not_for_user_scope(env):
     e = eng(env)
-    assert e.remember(env.tool, USER_WRITE) == [] and e.session_allow == []
-    assert e.remember(env.tool, USER_DELETE) == [] and e.session_allow == []
-    assert e.remember(env.tool, PROJECT_WRITE) == [Rule("Memory")] and e.session_allow == [Rule("Memory")]
+    assert e.remember(env.tool, USER_WRITE) == [] and e.engine.session_allow == []
+    assert e.remember(env.tool, USER_DELETE) == [] and e.engine.session_allow == []
+    assert e.remember(env.tool, PROJECT_WRITE) == [Rule("Memory")] and e.engine.session_allow == [Rule("Memory")]
     assert e.check(env.tool, USER_WRITE).verdict == "ask"
 
 

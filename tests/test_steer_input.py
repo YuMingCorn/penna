@@ -28,15 +28,15 @@ from penna.cli.input_layer import Choice, InputRouter
 from penna.cli.render import Renderer
 from penna.cli.steering import HINT, InputGuard
 from penna.context.session import Session
-from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
 
 from .fake import FakeModel, call, text
 from .interrupt_helpers import Gate, gated_tool
 from .test_ask_form import RAW, brief, questions
 from .test_ask_user import YEAR
 from .test_screen import until
+from .agent_factory import make_agent, scoped_engine
 
 GUARD_S = 0.3
 CHOICES = [Choice("y", "允許"), Choice("n", "拒絕")]
@@ -133,16 +133,16 @@ async def test_the_next_model_request_carries_what_the_user_typed_during_a_slow_
     """端到端：工具跑一半，使用者在輸入框打字；模型的下一個請求帶著 <user-steering>。"""
     gate = Gate()
     model = FakeModel(call("Slow", {}, id_="t1"), text("done"))
-    perms = PermissionEngine.from_strings(tmp_path, "bypass", (), (), ())
+    perms = scoped_engine(tmp_path, "bypass", (), (), ())
     with create_pipe_input() as pipe:
         router = tty_router(pipe)
-        ctx = AgentContext(workdir=tmp_path, model=model, permissions=perms, steer=router.drain_steer)
-        ctx.tools.add(gated_tool("Slow", gate))
-        session = Session.create(tmp_path)
+        ctx = make_agent(tmp_path, model, mode="bypass", permissions=perms, steer=router.drain_steer, session=Session.create(tmp_path))
+        ctx.scope.tools.add(gated_tool("Slow", gate))
+        session = ctx.scope.session
         events: list[ev.Event] = []
 
         async def run() -> None:
-            async for e in query("幫我改這個檔", ctx=ctx, session=session):
+            async for e in query("幫我改這個檔", ctx):
                 events.append(e)
 
         async with router.steering():

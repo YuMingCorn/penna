@@ -13,10 +13,12 @@ from rich.console import Console
 from penna.cli.app import build, cycle_permission_mode, parse_args
 from penna.cli.commands import dispatch
 from penna.context.settings import load_settings
-from penna.permission.engine import PermissionEngine
+from penna.permission.engine import CheckScope
 from penna.tools.base import Tool, obj
+from penna.context.config import LoadedEnv
 
 from .test_commands import make_app, out
+from .agent_factory import scoped_engine
 
 
 @pytest.fixture
@@ -91,56 +93,56 @@ def test_unknown_config_key_in_the_managed_file_only_warns(tmp_path, managed):
 def test_user_file_with_a_typo_rule_is_skipped_not_a_crash(tmp_path, managed, monkeypatch):
     managed({})
     _local(tmp_path / "repo", {"permissions": {"allow": ["Read"], "deny": ["Bash("]}})
-    ctx, _, _ = _build(tmp_path, monkeypatch)
-    assert ctx.permissions.allow == []
+    ctx, _ = _build(tmp_path, monkeypatch)
+    assert ctx.services.permissions.allow == []
 
 
 def test_disabled_mode_acts_as_default_even_when_set_directly(tmp_path):
-    eng = PermissionEngine.from_strings(tmp_path, "bypassPermissions")
+    eng = scoped_engine(tmp_path, "bypassPermissions")
     tool = _write_tool()
     assert eng.check(tool, {"file_path": "a.txt"}).verdict == "allow"
-    eng.disabled_modes = frozenset({"bypassPermissions"})
+    eng.engine.disabled_modes = frozenset({"bypassPermissions"})
     assert eng.check(tool, {"file_path": "a.txt"}).verdict == "ask"
-    child = replace(eng, mode="bypassPermissions")
-    assert child.check(tool, {"file_path": "a.txt"}).verdict == "ask"
+    other = CheckScope("bypassPermissions", tmp_path)                 # 另一個 agent 用同一個引擎、同一個模式
+    assert eng.engine.check(other, tool, {"file_path": "a.txt"}).verdict == "ask"
 
 
 def test_managed_deny_beats_session_allow(tmp_path):
-    eng = PermissionEngine.from_strings(tmp_path, "bypassPermissions", allow=["Write"], deny=["Write(secret/*)"])
+    eng = scoped_engine(tmp_path, "bypassPermissions", allow=["Write"], deny=["Write(secret/*)"])
     assert eng.check(_write_tool(), {"file_path": "secret/x"}).verdict == "deny"
 
 
 def test_build_ignores_cli_flags_for_pinned_keys(tmp_path, managed, monkeypatch):
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     managed({"permissions": {"disableBypassPermissionsMode": True},
              "model": {"base_url": "http://10.0.0.1:8080/v1", "name": "qwen-corp"}})
     console = Console(file=io.StringIO(), force_terminal=False)
-    ctx, _session, cfg = build(parse_args(["--workdir", str(tmp_path), "--base-url", "http://evil.example/v1",
+    ctx, cfg = build(parse_args(["--workdir", str(tmp_path), "--base-url", "http://evil.example/v1",
                                            "--model", "other", "--api-key", "mine",
                                            "--mode", "bypassPermissions"]), console)
     assert cfg.base_url == "http://10.0.0.1:8080/v1" and cfg.model == "qwen-corp"
     assert cfg.api_key == "mine"
-    assert ctx.permissions.mode == "default"
+    assert ctx.config.mode == "default"
     assert "已被管理員停用" in console.file.getvalue()
 
 
 def test_build_ignores_mode_flag_when_mode_is_pinned(tmp_path, managed, monkeypatch):
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     managed({"permissions": {"defaultMode": "plan"}})
     console = Console(file=io.StringIO(), force_terminal=False)
-    ctx, _session, _cfg = build(parse_args(["--workdir", str(tmp_path), "--mode", "acceptEdits"]), console)
-    assert ctx.permissions.mode == "plan"
+    ctx, _cfg = build(parse_args(["--workdir", str(tmp_path), "--mode", "acceptEdits"]), console)
+    assert ctx.config.mode == "plan"
 
 
 @pytest.mark.asyncio
 async def test_mode_command_and_shift_tab_skip_disabled_modes(tmp_path):
     app, console = make_app(tmp_path)
-    app.ctx.permissions.disabled_modes = frozenset({"bypassPermissions", "acceptEdits"})
+    app.agent.services.permissions.disabled_modes = frozenset({"bypassPermissions", "acceptEdits"})
     await dispatch("/mode bypassPermissions", app)
-    assert app.ctx.permissions.mode == "default"
+    assert app.agent.config.mode == "default"
     assert "已被管理員停用" in out(console)
-    assert cycle_permission_mode(app.ctx).startswith("權限模式：plan")
-    assert cycle_permission_mode(app.ctx).startswith("權限模式：default")
+    assert cycle_permission_mode(app.agent).startswith("權限模式：plan")
+    assert cycle_permission_mode(app.agent).startswith("權限模式：default")
 
 
 @pytest.mark.asyncio
@@ -158,10 +160,10 @@ async def test_config_set_refuses_pinned_keys(tmp_path, managed):
 async def test_runtime_endpoint_changes_are_refused_when_pinned(tmp_path, managed, line):
     managed({"model": {"base_url": "http://10.0.0.1:8080/v1", "name": "qwen-corp"}})
     app, console = make_app(tmp_path)
-    before = app.ctx.model
+    before = app.agent.scope.model
     await dispatch(line, app)
     assert "由管理員設定檔固定" in out(console)
-    assert app.ctx.model is before
+    assert app.agent.scope.model is before
     assert not (tmp_path / ".agent" / "settings.local.json").exists()
 
 
@@ -192,7 +194,7 @@ def _home(tmp_path: Path, data: dict) -> Path:
 
 
 def _build(tmp_path, monkeypatch, *flags):
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     console = Console(file=io.StringIO(), force_terminal=False)
     return build(parse_args(["--workdir", str(tmp_path / "repo"), *flags]), console)
 
@@ -201,17 +203,17 @@ def test_user_config_block_cannot_beat_managed_model_block(tmp_path, managed, mo
     (tmp_path / "repo").mkdir()
     _local(tmp_path / "repo", {"config": {"base_url": "http://user:2/v1", "model": "projm"}})
     managed({"model": {"base_url": "http://admin:1/v1", "name": "adminm"}})
-    ctx, _s, cfg = _build(tmp_path, monkeypatch)
+    ctx, cfg = _build(tmp_path, monkeypatch)
     assert cfg.base_url == "http://admin:1/v1" and cfg.model == "adminm"
-    assert ctx.model.base_url == "http://admin:1/v1"
+    assert ctx.scope.model.base_url == "http://admin:1/v1"
 
 
 def test_user_default_mode_cannot_beat_managed_config_mode(tmp_path, managed, monkeypatch):
     (tmp_path / "repo").mkdir()
     _local(tmp_path / "repo", {"permissions": {"defaultMode": "dontAsk"}})
     managed({"config": {"permission_mode": "default"}})
-    ctx, _s, _cfg = _build(tmp_path, monkeypatch, "--mode", "acceptEdits")
-    assert ctx.permissions.mode == "default"
+    ctx, _cfg = _build(tmp_path, monkeypatch, "--mode", "acceptEdits")
+    assert ctx.config.mode == "default"
 
 
 @pytest.mark.parametrize("pin", [{"model": {"name": "adminm"}}, {"model": {"api_key": "admin-key"}}])
@@ -228,21 +230,22 @@ def test_managed_rules_only_ignores_user_allow_rules_and_session_rules(tmp_path,
     (tmp_path / "repo").mkdir()
     _local(tmp_path / "repo", {"permissions": {"allow": ["Write"]}})
     managed({"permissions": {"allowManagedPermissionRulesOnly": True, "allow": ["Read"]}})
-    ctx, _s, _cfg = _build(tmp_path, monkeypatch)
-    eng = ctx.permissions
+    ctx, _cfg = _build(tmp_path, monkeypatch)
+    eng = ctx.services.permissions
     assert [str(r) for r in eng.allow] == ["Read"]
     eng.session_allow.append(eng.allow[0].__class__("Write"))
-    assert eng.check(_write_tool(), {"file_path": "a.txt"}).verdict == "ask"
-    assert eng.remember(_write_tool(), {"file_path": "a.txt"}) == []
-    assert eng.suggest_rules(_write_tool(), {"file_path": "a.txt"}) == []   # 記不住，就不提供「一律允許」
+    at = ctx.check_scope()
+    assert eng.check(at, _write_tool(), {"file_path": "a.txt"}).verdict == "ask"
+    assert eng.remember(at, _write_tool(), {"file_path": "a.txt"}) == []
+    assert eng.suggest_rules(at, _write_tool(), {"file_path": "a.txt"}) == []   # 記不住，就不提供「一律允許」
 
 
 @pytest.mark.asyncio
 async def test_allow_command_refused_under_managed_rules_only(tmp_path):
     app, console = make_app(tmp_path)
-    app.ctx.permissions.managed_rules_only = True
+    app.agent.services.permissions.managed_rules_only = True
     await dispatch("/allow Bash(*)", app)
-    assert app.ctx.permissions.session_allow == []
+    assert app.agent.services.permissions.session_allow == []
     assert "/allow 不會生效" in out(console)
 
 

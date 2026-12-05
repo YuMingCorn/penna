@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -105,47 +105,53 @@ def init_user_env() -> tuple[Path, bool]:
     return path, True
 
 
-_DOTENV_NAMES: set[str] = set()   # load_env() 自己加進 os.environ 的變數名稱（載入前不存在的）
 # TOKENS（複數，例如 AGENT_CONTEXT_TOKENS）是數量設定，不是金鑰
 _SECRET_NAME = re.compile(r"KEY|TOKEN(?!S)|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
+_MIN_CREDENTIAL_CHARS = 8   # 太短的值（例如 "local"、"none"）不算金鑰，避免誤刪同值的一般變數
 
 
-def load_env() -> list[str]:
-    """載入 .env，回傳實際載入的檔案路徑。
+class LoadedEnv(NamedTuple):
+    files: list[str]    # 實際載入的 .env 檔案路徑
+    names: set[str]     # 這次呼叫新加進 os.environ 的變數名稱（載入前不存在的）
+
+
+def load_env() -> LoadedEnv:
+    """載入 .env，回傳實際載入的檔案路徑與這次新加進環境的變數名稱。
     優先順序：真實環境變數 > 目前目錄往上找到的 .env > ~/.penna/.env > 套件目錄的 .env。
-    載入前不存在、由 .env 新加進來的變數名稱會記下來，child_env() 靠它不讓子程序拿到 .env 裡的金鑰。"""
+    變數名稱由呼叫端交給 ChildEnv.dotenv_names，ChildEnv.build() 靠它不讓子程序拿到 .env 裡的金鑰。"""
     try:
         from dotenv import find_dotenv, load_dotenv
     except ImportError:
-        return []
+        return LoadedEnv([], set())
     before = set(os.environ)
-    loaded = []
+    loaded: list[str] = []
     for path in (find_dotenv(usecwd=True), str(user_env_path()), str(Path(__file__).resolve().parents[1] / ".env")):
         if path and Path(path).is_file() and path not in loaded:
             load_dotenv(path, override=False)
             loaded.append(path)
-    _DOTENV_NAMES.update(set(os.environ) - before)
-    return loaded
+    return LoadedEnv(loaded, set(os.environ) - before)
 
 
-_CREDENTIALS: set[str] = set()   # harness 實際拿來連線的金鑰值（模型端點的 api_key）
-_MIN_CREDENTIAL_CHARS = 8          # 太短的值（例如 "local"、"none"）不算金鑰，避免誤刪同值的一般變數
+@dataclass
+class ChildEnv:
+    """給子程序（Bash、hook、MCP 伺服器）的環境變數的規則：一個會話一個，放在 RuntimeServices。
+    dotenv_names 是 .env 帶進來的變數名稱（load_env 的回傳），credentials 是 harness 正在用的金鑰值（模型端點的 api_key）。"""
+    dotenv_names: set[str] = field(default_factory=set)
+    credentials: set[str] = field(default_factory=set)
 
+    def register_credential(self, value: str | None) -> None:
+        """記下 harness 正在用的金鑰值：不論它從 .env 還是真實環境來，build() 都不交給子程序。"""
+        value = (value or "").strip()
+        if len(value) >= _MIN_CREDENTIAL_CHARS:
+            self.credentials.add(value)
 
-def register_credential(value: str | None) -> None:
-    """記下 harness 正在用的金鑰值：不論它從 .env 還是真實環境來，child_env() 都不交給子程序。"""
-    value = (value or "").strip()
-    if len(value) >= _MIN_CREDENTIAL_CHARS:
-        _CREDENTIALS.add(value)
-
-
-def child_env() -> dict[str, str]:
-    """給子程序（Bash、hook、MCP 伺服器）的環境變數：os.environ 的副本，去掉兩種變數：
-    .env 帶進來、名稱像金鑰的（名稱含 KEY、TOKEN、SECRET、PASSWORD、PASSWD、CREDENTIAL），
-    以及值等於 harness 正在用的金鑰的（register_credential；例如評測腳本從真實環境傳入的 OPENAI_API_KEY）。
-    其餘真實環境變數、PATH 與非金鑰的 .env 變數都保留。"""
-    return {k: v for k, v in os.environ.items()
-            if not (k in _DOTENV_NAMES and _SECRET_NAME.search(k)) and v.strip() not in _CREDENTIALS}
+    def build(self) -> dict[str, str]:
+        """os.environ 的副本，去掉兩種變數：
+        .env 帶進來、名稱像金鑰的（名稱含 KEY、TOKEN、SECRET、PASSWORD、PASSWD、CREDENTIAL），
+        以及值等於 harness 正在用的金鑰的（register_credential；例如評測腳本從真實環境傳入的 OPENAI_API_KEY）。
+        其餘真實環境變數、PATH 與非金鑰的 .env 變數都保留。"""
+        return {k: v for k, v in os.environ.items()
+                if not (k in self.dotenv_names and _SECRET_NAME.search(k)) and v.strip() not in self.credentials}
 
 
 def env_str(name: str, default: str = "") -> str:
@@ -350,8 +356,7 @@ def compaction_for(cfg: Config, context_tokens: int | None = None):
     comp = CompactionConfig.for_window(window, cfg.compact_clear_tokens, cfg.compact_summary_tokens,
                                        cfg.max_query_tokens, clear_ratio=cfg.compact_clear_ratio,
                                        summary_ratio=cfg.compact_threshold)
-    comp.keep_recent_turns = max(0, int(cfg.compact_keep_recent))
-    return comp
+    return replace(comp, keep_recent_turns=max(0, int(cfg.compact_keep_recent)))
 
 
 _TRUE = ("1", "true", "yes", "on", "y", "開")
@@ -437,7 +442,7 @@ def _spec(key: str, kind: str, description: str, **kw: Any) -> tuple[str, Config
     return key, ConfigSpec(key, kind, description, **kw)
 
 
-CONFIG_SPECS: dict[str, ConfigSpec] = dict([
+CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("model", "str", "主模型名稱（留空＝向伺服器自動偵測）"),
     _spec("base_url", "str", "OpenAI 相容端點位址（只填主機:埠會自動補 /v1）", allow_empty=False),
     _spec("api_key", "str", "端點 API key", secret=True),
@@ -470,7 +475,7 @@ CONFIG_SPECS: dict[str, ConfigSpec] = dict([
     _spec("history_size", "int", "輸入歷史保留的筆數（下次啟動生效）", min_value=1, max_value=10_000),
     _spec("worktrees", "bool", "啟用任務 git worktree 隔離（下次啟動生效）"),
     _spec("classifier_model", "str", "auto 模式分類器模型（留空＝共用主模型；下次啟動生效）"),
-])
+]}
 
 CONFIG_FIELD = {"permission_mode": "mode"}
 SAMPLING_ENV_KEYS = ("top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens", "seed",

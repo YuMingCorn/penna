@@ -20,10 +20,11 @@ from penna.runtime.hooks import (DEFAULT_TIMEOUT, EXECUTORS, HOOK_EVENTS, HOOK_T
                                  HookOrigin, HookOutcome, HookResults, HookRun, HookSpec, StopVerdict, ToolGate,
                                  ask_model, decision_outcome, hook_prompt, outcome_from_json, parse_outcome,
                                  render_template)
-from penna.runtime.loop import AgentContext, PermissionResult, query
+from penna.runtime.loop import PermissionResult, query
 from penna.tools.shell import current_shell
 
 from .fake import FakeModel, call, text
+from .agent_factory import make_agent
 
 PY = sys.executable
 
@@ -38,9 +39,8 @@ OLD_EVENT_NAMES = (
 
 
 def make(tmp_path: Path, model, mode="default", allow=(), deny=()):
-    ctx = AgentContext(workdir=tmp_path, model=model,
-                       permissions=PermissionEngine.from_strings(tmp_path, mode, allow, (), deny))
-    return ctx, Session.create(tmp_path)
+    ctx = make_agent(tmp_path, model, mode=mode, permissions=PermissionEngine.from_strings(allow, (), deny), session=Session.create(tmp_path))
+    return ctx, ctx.scope.session
 
 
 async def collect(gen):
@@ -829,9 +829,9 @@ async def test_before_tool_exit2_blocks_the_tool_and_tells_the_model(tmp_path):
     (tmp_path / "build").mkdir()
     model = FakeModel(call("Bash", {"command": "rm -rf build"}), text("好，不刪"))
     ctx, s = make(tmp_path, model, mode="bypass")
-    ctx.hooks.add_hook("before_tool", {"type": "command", "command": script(
+    ctx.services.hooks.add_hook("before_tool", {"type": "command", "command": script(
         tmp_path, "guard.py", "sys.stderr.write('不准刪 build'); sys.exit(2)\n")}, matcher="Bash")
-    events = await collect(query("清掉 build", ctx=ctx, session=s))
+    events = await collect(query("清掉 build", ctx))
     hr = of(events, ev.HookRan)[0]
     assert hr.blocked and hr.event == "before_tool"
     res = of(events, ev.ToolResult)[0]
@@ -850,14 +850,14 @@ async def test_before_tool_permission_decisions(tmp_path):
             return HookOutcome(permission_decision="allow", reason="寫 txt 沒問題")
         return HookOutcome(permission_decision="ask", reason="讀檔也想確認")
 
-    ctx.hooks.add("before_tool", decide)
+    ctx.services.hooks.add("before_tool", decide)
     asked = []
 
     async def answer(req):
         asked.append(req.tool)
         return PermissionResult(True)
 
-    await collect(query("x", ctx=ctx, session=s, can_use_tool=answer))
+    await collect(query("x", ctx, can_use_tool=answer))
     assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "x"
     assert asked == ["Read"]     # Write 被 hook 放行，Read 被 hook 改成詢問
 
@@ -867,8 +867,8 @@ async def test_hook_allow_cannot_override_deny_rule(tmp_path):
     (tmp_path / "secret.txt").write_text("s", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "secret.txt"}), text("ok"))
     ctx, s = make(tmp_path, model, deny=["Read(secret.txt)"])
-    ctx.hooks.add("before_tool", lambda p: HookOutcome(permission_decision="allow"))
-    events = await collect(query("x", ctx=ctx, session=s))
+    ctx.services.hooks.add("before_tool", lambda p: HookOutcome(permission_decision="allow"))
+    events = await collect(query("x", ctx))
     assert of(events, ev.ToolResult)[0].is_error
 
 
@@ -877,9 +877,9 @@ async def test_after_tool_feedback_is_appended_to_the_result_and_sent_to_the_mod
     (tmp_path / "a.py").write_text("x=1\n", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "a.py"}), text("ok"))
     ctx, s = make(tmp_path, model)
-    ctx.hooks.add_hook("after_tool", {"type": "command", "command": script(
+    ctx.services.hooks.add_hook("after_tool", {"type": "command", "command": script(
         tmp_path, "lint.py", "print(json.dumps({'decision': 'block', 'reason': 'lint: 缺空白 ' + payload['tool_name']}))\n")})
-    events = await collect(query("讀", ctx=ctx, session=s))
+    events = await collect(query("讀", ctx))
     content = of(events, ev.ToolResult)[0].content
     assert "x=1" in content and "<after-tool-hook>" in content and "lint: 缺空白 Read" in content
     assert "lint: 缺空白" in model.requests[1][-1]["content"]
@@ -895,16 +895,16 @@ async def test_on_stop_hook_makes_the_model_continue_with_a_cap(tmp_path):
         seen_active.append(payload["stop_hook_active"])
         return HookOutcome(block=True, reason="先跑測試") if len(seen_active) == 1 else None
 
-    ctx.hooks.add("on_stop", stop)
-    events = await collect(query("x", ctx=ctx, session=s))
+    ctx.services.hooks.add("on_stop", stop)
+    events = await collect(query("x", ctx))
     assert events[-1].final_text == "真的做完了" and seen_active == [False, True]
     assert "先跑測試" in model.requests[1][-1]["content"]
 
     # 永遠阻擋的 on_stop hook：最多讓模型多跑 max_stop_continuations 輪
     ctx2, s2 = make(tmp_path, FakeModel(*[text(f"r{i}") for i in range(10)]))
-    ctx2.hooks.add("on_stop", lambda p: HookOutcome(block=True, reason="again"))
-    events = await collect(query("x", ctx=ctx2, session=s2))
-    assert events[-1].turns == 1 + ctx2.max_stop_continuations
+    ctx2.services.hooks.add("on_stop", lambda p: HookOutcome(block=True, reason="again"))
+    events = await collect(query("x", ctx2))
+    assert events[-1].turns == 1 + ctx2.config.max_stop_continuations
     # 擋到上限仍不放行：檢查沒過，不能記成完成
     assert events[-1].stop_reason == "stop_blocked"
     assert events[-1].terminal == ev.TerminalStopBlocked(reason="again")
@@ -914,8 +914,8 @@ async def test_on_stop_hook_makes_the_model_continue_with_a_cap(tmp_path):
 async def test_continue_false_after_a_tool_stops_the_request(tmp_path):
     model = FakeModel(call("Glob", {"pattern": "*"}), text("never"))
     ctx, s = make(tmp_path, model)
-    ctx.hooks.add("after_tool", lambda p: HookOutcome(stop=True, stop_reason="預算用完"))
-    events = await collect(query("x", ctx=ctx, session=s))
+    ctx.services.hooks.add("after_tool", lambda p: HookOutcome(stop=True, stop_reason="預算用完"))
+    events = await collect(query("x", ctx))
     assert events[-1].stop_reason == "hook_stop" and len(model.requests) == 1
     assert events[-1].terminal == ev.TerminalHookStop(reason="預算用完")
 
@@ -928,8 +928,8 @@ async def test_python_hook_exception_is_reported_not_raised(tmp_path):
     def broken(payload):
         raise RuntimeError("壞掉")
 
-    ctx.hooks.add("before_tool", broken)
-    events = await collect(query("x", ctx=ctx, session=s))
+    ctx.services.hooks.add("before_tool", broken)
+    events = await collect(query("x", ctx))
     assert "壞掉" in of(events, ev.HookRan)[0].error and events[-1].stop_reason == "end_turn"
 
 
@@ -949,9 +949,9 @@ async def test_loop_dispatches_before_tool_after_edit_and_model_error_hooks(tmp_
     # 1) before_tool deny：工具不執行（檔案沒有被寫出），也沒有工具那一側的 after_tool／on_error
     ctx, s = make(tmp_path, FakeModel(call("Write", {"file_path": "denied.txt", "content": "x"}), text("ok")),
                   mode="bypassPermissions")
-    ctx.hooks.add("before_tool", lambda p: HookOutcome(permission_decision="deny", reason="今天不准寫檔"))
-    after = record(ctx.hooks, "after_tool", "on_error")
-    events = await collect(query("寫檔", ctx=ctx, session=s))
+    ctx.services.hooks.add("before_tool", lambda p: HookOutcome(permission_decision="deny", reason="今天不准寫檔"))
+    after = record(ctx.services.hooks, "after_tool", "on_error")
+    events = await collect(query("寫檔", ctx))
     result = of(events, ev.ToolResult)[0]
     assert result.is_error and "今天不准寫檔" in result.content
     assert not (tmp_path / "denied.txt").exists()
@@ -962,8 +962,8 @@ async def test_loop_dispatches_before_tool_after_edit_and_model_error_hooks(tmp_
     model = FakeModel(call("Write", {"file_path": "a.py", "content": "x = 1\n"}, "w1"),
                       call("Read", {"file_path": "a.py"}, "r1"), text("ok"))
     ctx, s = make(tmp_path, model, mode="bypassPermissions")
-    ctx.hooks.add("after_edit", lambda p: f"format: 已整理 {p['tool_input']['file_path']}", name="formatter")
-    events = await collect(query("改檔", ctx=ctx, session=s))
+    ctx.services.hooks.add("after_edit", lambda p: f"format: 已整理 {p['tool_input']['file_path']}", name="formatter")
+    events = await collect(query("改檔", ctx))
     written, read = of(events, ev.ToolResult)
     assert "Wrote" in written.content and "<after-tool-hook>\nformat: 已整理 a.py\n</after-tool-hook>" in written.content
     assert "x = 1" in read.content and "<after-tool-hook>" not in read.content
@@ -972,8 +972,8 @@ async def test_loop_dispatches_before_tool_after_edit_and_model_error_hooks(tmp_
 
     # 3) 模型在 Done 之前丟例外：on_error（source="model"）通知一次；成功的工具沒有觸發工具那一側的 on_error
     ctx, s = make(tmp_path, _FailsOnTheSecondRequest(call("Glob", {"pattern": "*"}), text("never")))
-    errors = record(ctx.hooks, "on_error")
-    events = await collect(query("找檔", ctx=ctx, session=s))
+    errors = record(ctx.services.hooks, "on_error")
+    events = await collect(query("找檔", ctx))
     assert [p["source"] for p in errors["on_error"]] == ["model"]
     payload = errors["on_error"][0]
     assert "model down" in payload["error"] and payload["tool_name"] == "" and payload["agent_name"] == "lead"

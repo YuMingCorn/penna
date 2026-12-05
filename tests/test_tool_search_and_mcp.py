@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from penna.tools.mcp import MCPClient, MCPError, mcp_tools_from_client
 from penna.tools import ToolContext, ToolOutput, ToolRegistry
 from penna.tools.base import Tool, obj, tool_search_tool
+
+from .agent_factory import make_agent
+from .fake import FakeModel
 
 
 async def _noop(args, ctx):
@@ -33,7 +35,7 @@ def _names(schemas):
 
 
 def _ctx(tmp_path, reg=None):
-    agent = SimpleNamespace(tools=reg) if reg is not None else None
+    agent = make_agent(tmp_path, FakeModel(), registry=reg) if reg is not None else None
     return ToolContext(workdir=tmp_path, agent_name="main", jobs=None, agent=agent)
 
 

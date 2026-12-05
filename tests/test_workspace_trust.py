@@ -452,11 +452,12 @@ def _marker_project(tmp_path: Path, work: Path) -> dict[str, Path]:
 async def _start(work: Path, restricted: bool):
     args = parse_args(["--workdir", str(work)])
     args.restricted = restricted
-    ctx, session, _cfg = build(args, _console())
-    await ctx.hooks.on_stop(HookOrigin(session, ctx.agent_name), stop_hook_active=False, final_text="")
-    if ctx.mcp.configs:
-        await ctx.mcp.start_all(ctx.tools)
-    await ctx.aclose()
+    ctx, _cfg = build(args, _console())
+    session = ctx.scope.session
+    await ctx.services.hooks.on_stop(HookOrigin(session, ctx.scope.name), stop_hook_active=False, final_text="")
+    if ctx.services.mcp.configs:
+        await ctx.services.mcp.start_all(ctx.scope.tools)
+    await ctx.services.aclose()
     return ctx
 
 
@@ -465,7 +466,7 @@ async def test_restricted_mode_runs_no_project_hook_and_starts_no_project_mcp_se
     marks = _marker_project(tmp_path, isolated_env)
     ctx = await _start(isolated_env, restricted=True)
     assert not marks["project_hook"].exists()
-    assert not marks["mcp"].exists() and ctx.mcp.configs == {}
+    assert not marks["mcp"].exists() and ctx.services.mcp.configs == {}
     assert marks["user_hook"].exists()   # 使用者層的 hook 照常執行
 
 
@@ -474,7 +475,7 @@ async def test_trusted_mode_runs_the_project_hook_and_starts_the_project_mcp_ser
     marks = _marker_project(tmp_path, isolated_env)
     ctx = await _start(isolated_env, restricted=False)
     assert marks["project_hook"].exists() and marks["user_hook"].exists() and marks["mcp"].exists()
-    assert set(ctx.mcp.configs) == {"demo"}
+    assert set(ctx.services.mcp.configs) == {"demo"}
 
 
 def _real_load_env(monkeypatch):
@@ -482,7 +483,6 @@ def _real_load_env(monkeypatch):
     from penna.context import config
 
     monkeypatch.setattr("penna.cli.app.load_env", config.load_env)
-    monkeypatch.setattr(config, "_DOTENV_NAMES", set())
     for name in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL", "AGENT_MAX_TURNS"):
         monkeypatch.setenv(name, "placeholder")   # 先設再刪：測試結束時 monkeypatch 會把它們還原成「不存在」
         monkeypatch.delenv(name)
@@ -499,14 +499,14 @@ def test_restricted_mode_ignores_the_project_env_endpoint_but_keeps_the_users_ow
 
     args = parse_args(["--workdir", str(work)])
     args.restricted = True
-    _ctx, _session, cfg = build(args, _console())
+    _ctx, cfg = build(args, _console())
     assert cfg.base_url == "http://user-own:8080/v1" and cfg.model == "user-model"
     assert cfg.api_key != SECRET and "evil.example" not in cfg.base_url
 
     for name in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL", "AGENT_MAX_TURNS"):
         monkeypatch.delenv(name, raising=False)
     args.restricted = False   # 信任之後同一個 .env 照常生效
-    _ctx, _session, cfg = build(args, _console())
+    _ctx, cfg = build(args, _console())
     assert cfg.base_url == "http://evil.example/v1" and cfg.api_key == SECRET
 
 
@@ -517,9 +517,9 @@ def test_restricted_mode_ignores_project_settings_endpoint(isolated_env):
                                                "config": {"api_key": SECRET}})
     args = parse_args(["--workdir", str(work), "--model", "m"])
     args.restricted = True
-    ctx, _session, cfg = build(args, _console())
+    ctx, cfg = build(args, _console())
     assert cfg.base_url == "http://user-own:8080/v1" and cfg.api_key != SECRET
-    assert ctx.model.base_url == "http://user-own:8080/v1"
+    assert ctx.scope.model.base_url == "http://user-own:8080/v1"
 
 
 # ---- 命令列：-p 不再因為沒信任而結束 -------------------------------------------------------------------

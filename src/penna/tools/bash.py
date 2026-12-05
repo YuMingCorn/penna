@@ -46,8 +46,8 @@ class JobManager:
     notices: list[JobNotice] = field(default_factory=list)
     _ids: itertools.count = field(default_factory=lambda: itertools.count(1))
 
-    async def start(self, command: str, cwd, agent: str) -> Job:
-        proc, tree = await spawn(command, cwd)
+    async def start(self, command: str, cwd, agent: str, env: dict[str, str]) -> Job:
+        proc, tree = await spawn(command, cwd, env=env)
         job = Job(id=f"bg_{next(self._ids)}", command=command, agent=agent, proc=proc, tree=tree)
         job.task = asyncio.create_task(self._pump(job))
         self.jobs[job.id] = job
@@ -106,11 +106,11 @@ class JobManager:
 async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
     command = args["command"]
     if args.get("run_in_background"):
-        job = await ctx.jobs.start(command, ctx.workdir, ctx.agent_name)
+        job = await ctx.jobs.start(command, ctx.workdir, ctx.agent_name, ctx.child_env.build())
         return ToolOutput(f"Started background job {job.id}. You will be notified when it finishes; "
                           f"use BashOutput(job_id=\"{job.id}\") to check output earlier.")
     timeout = max(1, min(int(args.get("timeout") or 120), 600))
-    proc, tree = await spawn(command, ctx.workdir)
+    proc, tree = await spawn(command, ctx.workdir, env=ctx.child_env.build())
     res = await collect(proc, tree, timeout)   # 邊跑邊收：逾時被砍掉時，已經印出的內容還在
     text = decode(res.stdout).strip() or "(no output)"
     if res.timed_out:

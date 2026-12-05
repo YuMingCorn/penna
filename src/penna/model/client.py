@@ -22,7 +22,7 @@ from typing import AsyncIterator, Protocol
 
 import httpx
 
-from ..context.config import DEFAULT_CONTEXT_TOKENS, FALLBACK_MODEL, mask_url_password, register_credential
+from ..context.config import DEFAULT_CONTEXT_TOKENS, FALLBACK_MODEL, mask_url_password
 from ..runtime.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta,
                               ToolCallStart, Usage)
 from ..model.dialect import (AUTO, DIALECTS, EngineDialect, EngineProbe, WindowFact, context_from_listing,
@@ -206,8 +206,7 @@ class OpenAIModel:
         self.timeout_s = timeout_s   # 這個節點的讀取逾時（秒）；None＝用全域預設 _TIMEOUT（600 秒讀取、10 秒連線）
         # 本機模型把工具呼叫印成文字 <tool_call>…</tool_call> 時，抽出來當工具呼叫（前沿 API 不需要，model_profile 預設關閉）
         self.inline_tool_calls = inline_tool_calls
-        self.api_key = api_key or "local"
-        register_credential(self.api_key)       # 子程序（Bash、hook、MCP）的環境變數不會帶這個值
+        self.api_key = api_key or "local"   # 子程序的環境變數不帶這個值：由擁有它的 ModelPool 登記進 ChildEnv
         self.transport = transport
         self._http: httpx.AsyncClient | None = None
         self._name = model
@@ -337,7 +336,6 @@ class OpenAIModel:
                 self.pending_notices.clear()
         if api_key is not None:
             self.api_key = api_key or "local"
-            register_credential(self.api_key)
         if base_url is not None or api_key is not None:
             self._http = None
         if model is not None:

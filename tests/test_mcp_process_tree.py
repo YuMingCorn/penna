@@ -22,10 +22,11 @@ from socketserver import ThreadingMixIn
 
 import pytest
 
-from penna.permission.engine import PermissionEngine, parse_rule
+from penna.permission.engine import parse_rule
 from penna.task.store import _process_gone
 from penna.tools import shell
 from penna.tools.mcp import MCPClient, MCPHttpClient, mcp_tools_from_client
+from .agent_factory import scoped_engine
 
 # 假伺服器：先啟動一個永遠睡覺的孫行程（它自己寫下 pid，避免 venv 啟動器多一層行程造成誤判），
 # 再依 mode 處理 stdin EOF：hang = 不理會、繼續跑；orphan = 正常結束（孫行程變孤兒）。
@@ -255,7 +256,7 @@ async def test_only_a_boolean_true_read_only_hint_skips_the_permission_prompt(tm
     client, grandchild = await _start(tmp_path, "orphan", tools=HINTED_TOOLS, close_grace=30.0)
     try:
         tools = {t.name.removeprefix("mcp__fake__"): t for t in await mcp_tools_from_client(client)}
-        engine = PermissionEngine(tmp_path)   # 預設模式
+        engine = scoped_engine(tmp_path)   # 預設模式
         verdicts = {name: engine.check(tool, {}).verdict for name, tool in tools.items()}
         assert verdicts == {"reads": "allow", "writes": "ask", "plain": "ask", "string_true": "ask",
                             "number_one": "ask", "odd_annotations": "ask", "null_annotations": "ask",
@@ -263,7 +264,7 @@ async def test_only_a_boolean_true_read_only_hint_skips_the_permission_prompt(tm
         assert tools["reads"].is_read_only({}) and not tools["string_true"].is_read_only({})
 
         # 伺服器自己宣告的提示，擋不過使用者的 deny 規則
-        denying = PermissionEngine(tmp_path, deny=[parse_rule("mcp__fake__reads")])
+        denying = scoped_engine(tmp_path, deny=[parse_rule("mcp__fake__reads")])
         assert denying.check(tools["reads"], {}).verdict == "deny"
     finally:
         await client.close()

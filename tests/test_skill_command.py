@@ -41,7 +41,7 @@ def dirs(tmp_path):
 
 def _app_for(home: Path, work: Path, model: FakeModel | None = None):
     app, console = make_app(work, model)
-    app.ctx.use_project(ProjectContext.load(work, home))
+    app.agent.use_project(ProjectContext.load(work, home))
     return app, console
 
 
@@ -64,7 +64,7 @@ async def test_slash_name_runs_a_request_whose_user_message_holds_the_skill(dirs
     res = await dispatch("/release 1.2.0", app)
     assert "未知指令" not in out(console)
     assert res.run_prompt and not res.exit
-    done = await run_once(res.run_prompt, app.ctx, app.session, app.renderer, None)
+    done = await run_once(res.run_prompt, app.agent, app.renderer, None)
     assert done is not None and done.stop_reason == "end_turn"
     sent = model.requests[0][-1]
     assert sent["role"] == "user"
@@ -78,14 +78,14 @@ async def test_slash_loaded_body_survives_tool_output_clearing(dirs):
     _skill(work, "release", "發版流程", BODY)
     model = FakeModel(call("Big", {}, "c1"), call("Big", {}, "c2"), call("Big", {}, "c3"), text("完成"))
     app, _ = _app_for(home, work, model)
-    app.ctx.tools.add(gated_tool("Big", result="x" * 500, read_only=True))
-    app.ctx.compaction = CompactionConfig(clear_at=10, summarize_at=10**9, keep_tool_results=1)
+    app.agent.scope.tools.add(gated_tool("Big", result="x" * 500, read_only=True))
+    app.agent.reconfigure(compaction=CompactionConfig(clear_at=10, summarize_at=10**9, keep_tool_results=1))
     res = await dispatch("/release", app)
-    await run_once(res.run_prompt, app.ctx, app.session, app.renderer, None)
+    await run_once(res.run_prompt, app.agent, app.renderer, None)
     last = model.requests[-1]
     assert any(m.get("role") == "tool" and m.get("content") == CLEARED for m in last), "清除層沒有跑到"
     assert any(BODY in t for t in _user_texts(last))
-    assert_valid_history(app.session.messages)
+    assert_valid_history(app.agent.scope.session.messages)
 
 
 async def test_body_loaded_by_the_skill_tool_also_survives_tool_output_clearing(dirs):
@@ -95,13 +95,13 @@ async def test_body_loaded_by_the_skill_tool_also_survives_tool_output_clearing(
     model = FakeModel(call("Skill", {"name": "release"}, "s1"), call("Big", {}, "c1"), call("Big", {}, "c2"),
                       text("完成"))
     app, _ = _app_for(home, work, model)
-    app.ctx.tools.add(gated_tool("Big", result="x" * 500, read_only=True))
-    app.ctx.compaction = CompactionConfig(clear_at=10, summarize_at=10**9, keep_tool_results=1)
-    await run_once("做發版", app.ctx, app.session, app.renderer, None)
+    app.agent.scope.tools.add(gated_tool("Big", result="x" * 500, read_only=True))
+    app.agent.reconfigure(compaction=CompactionConfig(clear_at=10, summarize_at=10**9, keep_tool_results=1))
+    await run_once("做發版", app.agent, app.renderer, None)
     last = model.requests[-1]
     assert any(m.get("role") == "tool" and m.get("content") == CLEARED for m in last), "清除層沒有跑到"
     assert any(m.get("role") == "tool" and BODY in (m.get("content") or "") for m in last)
-    assert_valid_history(app.session.messages)
+    assert_valid_history(app.agent.scope.session.messages)
 
 
 async def test_builtin_command_wins_over_a_skill_with_the_same_name(dirs):

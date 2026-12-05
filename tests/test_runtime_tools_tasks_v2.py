@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import asyncio
 import dataclasses
 import io
@@ -18,39 +19,33 @@ from penna.context.compact import CompactionConfig
 from penna.context.memory import MemoryEntry
 from penna.context.project import ProjectContext
 from penna.context.session import Session
-from penna.context.state import STATE, reset_state
 from penna.model.client import REPETITION_ABORT, OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool
 from penna.model.repetition import RepetitionAlert, RepetitionConfig
-from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
 from penna.runtime.executor import EventQueue
 from penna.runtime.hooks import HookOutcome
-from penna.runtime.loop import (INTERRUPTED_NOTE, AgentContext, PermissionResult, _compact, _repetition_warning, _task_state,
+from penna.runtime.agent import Agent
+from penna.runtime.loop import (INTERRUPTED_NOTE, PermissionResult, _compact, _repetition_warning, _task_state,
                                         install_hook_runners, query)
 from penna.task.runner import BackgroundTaskRunner, check_transition
 from penna.task.subagent import agent_tool, child_excluded_tools, child_permission_mode
 from penna.tools.base import (RENDER_ARG_CHARS, RENDER_RESULT_CHARS, Tool, ToolContext, ToolOutput,
                                       ToolRegistry, obj)
+from penna.context.config import LoadedEnv
 
 from .fake import FakeModel, call, text
 from .test_state_and_config import make_app, run as run_command
-
-
-@pytest.fixture(autouse=True)
-def _fresh_state():
-    reset_state()
-    yield
-    reset_state()
+from .agent_factory import make_agent
 
 
 def make(tmp_path, model, *tools: Tool, mode: str = "default", subagents: bool = False):
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path, mode=mode))
+    ctx = make_agent(tmp_path, model, mode=mode, session=Session.create(tmp_path))
     if tools:
-        ctx.tools.add(*tools)
+        ctx.scope.tools.add(*tools)
     if subagents:
         ctx.enable_subagents()
-    return ctx, Session.create(tmp_path)
+    return ctx, ctx.scope.session
 
 
 async def collect(gen):
@@ -129,14 +124,14 @@ async def test_query_done_carries_matching_terminal(tmp_path, case):
         model = _BoomModel()
     ctx, s = make(tmp_path, model)
     if case == "max_turns":
-        ctx.max_turns = 1
+        ctx.reconfigure(max_turns=1)
         expected = ev.TerminalMaxTurns(max_turns=1)
     elif case == "token_budget":
-        ctx.compaction.max_query_tokens = 10
+        ctx.reconfigure(compaction=replace(ctx.config.compaction, max_query_tokens=10))
     elif case == "hook_stop":
-        ctx.hooks.add("after_tool", lambda p: HookOutcome(stop=True, stop_reason="enough"))
+        ctx.services.hooks.add("after_tool", lambda p: HookOutcome(stop=True, stop_reason="enough"))
         expected = ev.TerminalHookStop(reason="enough")
-    done = done_of(await collect(query("x", ctx=ctx, session=s)))
+    done = done_of(await collect(query("x", ctx)))
     assert done.stop_reason == case
     if case == "error":
         assert isinstance(done.terminal, ev.TerminalError) and "RuntimeError: boom" in done.terminal.message
@@ -185,7 +180,7 @@ async def test_tool_progress_flows_through_query_before_result(tmp_path):
 
     tool = Tool("Slow", "s", obj({}), slow, kind="other", read_only=True)
     ctx, s = make(tmp_path, FakeModel(call("Slow", {}, "c1"), text("ok")), tool)
-    events = await collect(query("x", ctx=ctx, session=s))
+    events = await collect(query("x", ctx))
     progress = of(events, ev.ToolProgress)
     assert [(p.tool_call_id, p.name, p.percent, p.agent) for p in progress] == [("c1", "Slow", 50.0, "lead")]
     assert events.index(progress[0]) < events.index(of(events, ev.ToolResult)[0])
@@ -237,10 +232,10 @@ async def test_read_only_tool_starts_while_model_is_still_streaming(tmp_path):
 
     tool = Tool("Probe", "p", obj({"q": {"type": "string"}}, ["q"]), probe, kind="other", read_only=True)
     ctx, s = make(tmp_path, _GatedModel(started), tool)
-    events = await collect(query("x", ctx=ctx, session=s))
+    events = await collect(query("x", ctx))
     assert done_of(events).stop_reason == "end_turn"
     assert [(r.tool_call_id, r.content) for r in of(events, ev.ToolResult)] == [("c1", "probe a"), ("c2", "probe b")]
-    assert seen == ["a", "b"] and STATE.telemetry.get("tools_started_early") == 1
+    assert seen == ["a", "b"] and ctx.scope.usage.telemetry.get("tools_started_early") == 1
 
 
 @pytest.mark.asyncio
@@ -267,7 +262,7 @@ async def test_read_only_fn_decides_parallelism_per_call(tmp_path):
     model = FakeModel(call("Sh", {"mode": "read"}, "r0", 0) + call("Sh", {"mode": "read"}, "r1", 1)
                       + call("Sh", {"mode": "write"}, "w2", 2), text("ok"))
     ctx, s = make(tmp_path, model, tool, mode="bypassPermissions")
-    events = await collect(query("x", ctx=ctx, session=s))
+    events = await collect(query("x", ctx))
     assert [r.content for r in of(events, ev.ToolResult)] == ["read ok", "read ok", "write ok"]
     assert ("write", 1) in log and max(n for m, n in log if m == "read") == 2   # 讀取並行、寫入單獨跑
 
@@ -291,9 +286,9 @@ async def test_mutating_calls_run_serially_and_block_later_reads(tmp_path):
     model = FakeModel(call("W", {"k": "a"}, "c1", 0) + call("W", {"k": "b"}, "c2", 1)
                       + call("R", {"k": "c"}, "c3", 2), text("ok"))
     ctx, s = make(tmp_path, model, w, r, mode="bypassPermissions")
-    await collect(query("x", ctx=ctx, session=s))
+    await collect(query("x", ctx))
     assert log == ["start a", "end a", "start b", "end b", "read c"]
-    assert STATE.telemetry.get("tools_started_early", 0) == 0     # 前面有會修改狀態的呼叫：讀取不提早跑
+    assert ctx.scope.usage.telemetry.get("tools_started_early", 0) == 0     # 前面有會修改狀態的呼叫：讀取不提早跑
 
 
 @pytest.mark.asyncio
@@ -307,12 +302,12 @@ async def test_before_tool_updated_input_applies_to_early_and_late_calls(tmp_pat
     tool = Tool("Peek", "p", obj({"path": {"type": "string"}}, ["path"]), peek, kind="other", read_only=True)
     model = FakeModel(call("Peek", {"path": "a.txt"}, "c1", 0) + call("Peek", {"path": "b.txt"}, "c2", 1), text("ok"))
     ctx, s = make(tmp_path, model, tool)
-    ctx.hooks.add("before_tool", lambda p: HookOutcome(
+    ctx.services.hooks.add("before_tool", lambda p: HookOutcome(
         updated_input={"path": p["tool_input"]["path"].replace(".txt", ".md")}), matcher="Peek")
-    events = await collect(query("x", ctx=ctx, session=s))
+    events = await collect(query("x", ctx))
     assert sorted(seen) == [("c1", "a.md"), ("c2", "b.md")]
     assert [e.args["path"] for e in of(events, ev.ToolCall)] == ["a.txt", "b.txt"]   # ToolCall 顯示模型原本的參數
-    assert STATE.telemetry.get("tools_started_early") == 1
+    assert ctx.scope.usage.telemetry.get("tools_started_early") == 1
 
 
 @pytest.mark.asyncio
@@ -435,20 +430,20 @@ async def test_agent_recursion_depth_0_1_2_blocked_at_max_depth(tmp_path):
         text("mid report"),                                                # sub1
         text("final"))                                                     # lead
     ctx, s = make(tmp_path, model, subagents=True)
-    ctx.max_depth = 2
+    ctx.reconfigure(max_depth=2)
     stops: list[tuple[str, int]] = []
-    ctx.hooks.add("on_stop", lambda p: stops.append((p["agent_name"], p["depth"])))
-    events = await collect(query("x", ctx=ctx, session=s))
+    ctx.services.hooks.add("on_stop", lambda p: stops.append((p["agent_name"], p["depth"])))
+    events = await collect(query("x", ctx))
     assert done_of(events).stop_reason == "end_turn"
     assert stops == [("sub1.sub2", 2), ("sub1", 1), ("lead", 0)]   # 子 agent 也跑 on_stop，payload 是它自己的名字與深度
     assert "Agent" in _tool_names(model.tools[0]) and "Agent" in _tool_names(model.tools[1])
     assert "Agent" not in _tool_names(model.tools[2])          # depth 2 = max_depth：不能再派生
-    assert ctx.background_tasks is not None                    # 共用的背景任務執行器已建立
-    assert child_excluded_tools(SimpleNamespace(depth=0, max_depth=3)) == {"MergeTaskWorktree"}
+    assert ctx.services.background_tasks is not None                    # 共用的背景任務執行器已建立
+    assert child_excluded_tools(make_agent(tmp_path, FakeModel(), depth=0, max_depth=3)) == {"MergeTaskWorktree"}
 
-    deep = AgentContext(workdir=tmp_path, model=FakeModel(), depth=2, max_depth=2)
+    deep = make_agent(tmp_path, FakeModel(), depth=2, max_depth=2)
     out = await agent_tool().run({"description": "x", "prompt": "y"},
-                                 ToolContext(workdir=tmp_path, agent_name="lead", jobs=deep.jobs, agent=deep))
+                                 ToolContext(workdir=tmp_path, agent_name="lead", jobs=deep.services.jobs, agent=deep))
     assert out.is_error and "depth limit" in out.content
 
 
@@ -474,10 +469,10 @@ async def test_agent_permission_mode_override_makes_child_read_only(tmp_path):
         asked.append(req.tool)
         return PermissionResult(True)
 
-    events = await collect(query("x", ctx=ctx, session=s, can_use_tool=answer))
+    events = await collect(query("x", ctx, can_use_tool=answer))
     assert not (tmp_path / "x.txt").exists() and asked == []
     assert any(isinstance(e, ev.PermissionDecision) and e.agent == "sub1" and e.verdict == "deny" for e in events)
-    assert ctx.permissions.mode == "default"                   # 父 agent 的模式沒被改到
+    assert ctx.config.mode == "default"                   # 父 agent 的模式沒被改到
 
 
 @pytest.mark.asyncio
@@ -487,7 +482,7 @@ async def test_agent_permission_mode_cannot_escalate_and_rejects_unknown(tmp_pat
                       call("Agent", {"description": "w", "prompt": "p", "permission_mode": "godmode"}, "c2"),
                       text("ok"))
     ctx, s = make(tmp_path, model, mode="plan", subagents=True)
-    events = await collect(query("x", ctx=ctx, session=s))
+    events = await collect(query("x", ctx))
     results = [r for r in of(events, ev.ToolResult) if r.agent == "lead"]
     assert "more permissive" in results[0].content and not (tmp_path / "x.txt").exists()
     assert results[1].is_error and "unknown permission mode" in results[1].content
@@ -515,19 +510,19 @@ async def test_agent_background_returns_task_id_and_reports_later(tmp_path):
                      text("先做別的"), text("看到結果了"))
     model = _RoutedModel(lead, FakeModel(text("bg report")), gate)
     ctx, s = make(tmp_path, model, subagents=True)
-    events = await collect(query("x", ctx=ctx, session=s))
+    events = await collect(query("x", ctx))
     result = of(events, ev.ToolResult)[0]
     assert not result.is_error and "task_id=task_1" in result.content and "state=running" in result.content
     assert done_of(events).stop_reason == "end_turn"           # 父 agent 沒等背景子 agent
 
-    runner = ctx.background_tasks
+    runner = ctx.services.background_tasks
     rec = runner.get("task_1")
     assert rec.state == "running" and (rec.depth, rec.owner) == (1, "lead")
     gate.set()
     rec = await runner.wait("task_1", timeout=5)
     assert rec.state == "completed" and "bg report" in rec.result
 
-    events = await collect(query("繼續", ctx=ctx, session=s))
+    events = await collect(query("繼續", ctx))
     injected = lead.requests[-1][-1]["content"]
     assert '<background-task-done id="task_1" state="completed">' in injected and "bg report" in injected
     assert any(isinstance(e, ev.Notice) and "task_1" in e.text for e in events)
@@ -547,10 +542,10 @@ async def test_background_subagent_cannot_ask_user_for_permission(tmp_path):
         asked.append(req.tool)
         return PermissionResult(True)
 
-    await collect(query("x", ctx=ctx, session=s, can_use_tool=answer))
-    rec = await ctx.background_tasks.wait("task_1", timeout=5)
+    await collect(query("x", ctx, can_use_tool=answer))
+    rec = await ctx.services.background_tasks.wait("task_1", timeout=5)
     assert rec.state == "completed" and asked == [] and not (tmp_path / "bg.txt").exists()
-    await ctx.background_tasks.shutdown()
+    await ctx.services.background_tasks.shutdown()
 
 
 class _ByPromptModel:
@@ -602,17 +597,17 @@ async def test_grandchild_background_report_reaches_lead_after_child_ends(tmp_pa
     leaf = FakeModel(text("leaf report"))
     model = _ByPromptModel({"lead": lead, "任務A": mid, "任務B": leaf}, {"任務B": gate})
     ctx, s = make(tmp_path, model, subagents=True)
-    ctx.max_depth = 2
-    events = await collect(query("x", ctx=ctx, session=s))
+    ctx.reconfigure(max_depth=2)
+    events = await collect(query("x", ctx))
     report = [r for r in of(events, ev.ToolResult) if r.agent == "lead"][0].content
     assert "task_1" in report and "handed over to you" in report
-    runner = ctx.background_tasks
+    runner = ctx.services.background_tasks
     assert runner.get("task_1").owner == "lead" and runner.get("task_1").state == "running"
 
     gate.set()
     rec = await runner.wait("task_1", timeout=5)
     assert rec.state == "completed" and "leaf report" in rec.result
-    await collect(query("繼續", ctx=ctx, session=s))
+    await collect(query("繼續", ctx))
     injected = lead.requests[-1][-1]["content"]
     assert '<background-task-done id="task_1" state="completed">' in injected and "leaf report" in injected
     await runner.shutdown()
@@ -627,16 +622,16 @@ async def test_background_chain_hands_reports_up_past_ended_parents(tmp_path):
     c = FakeModel(text("c report"))
     model = _ByPromptModel({"lead": lead, "任務A": a, "任務B": b, "任務C": c}, {"任務B": g_b, "任務C": g_c})
     ctx, s = make(tmp_path, model, subagents=True)
-    ctx.max_depth = 3
-    await collect(query("x", ctx=ctx, session=s))             # sub1 結束：task_1 轉給 lead
-    runner = ctx.background_tasks
+    ctx.reconfigure(max_depth=3)
+    await collect(query("x", ctx))             # sub1 結束：task_1 轉給 lead
+    runner = ctx.services.background_tasks
     g_b.set()
     assert (await runner.wait("task_1", timeout=5)).state == "completed"
     second = runner.get("task_2")                              # sub1.sub2 派出、它結束時轉給 task_1 目前的 owner
     assert second is not None and second.depth == 3 and second.owner == "lead"
     g_c.set()
     assert (await runner.wait("task_2", timeout=5)).state == "completed"
-    await collect(query("繼續", ctx=ctx, session=s))
+    await collect(query("繼續", ctx))
     injected = lead.requests[-1][-1]["content"]
     assert '<background-task-done id="task_1"' in injected and '<background-task-done id="task_2"' in injected
     assert "c report" in injected
@@ -647,20 +642,19 @@ async def test_background_chain_hands_reports_up_past_ended_parents(tmp_path):
 async def test_two_same_named_agents_keep_separate_task_queues(tmp_path):
     model = FakeModel(call("Agent", {"description": "x", "prompt": "y"}), text("sub report"), text("ok"))
     ctx, s = make(tmp_path, model, subagents=True)
-    runner = ctx.background_tasks = BackgroundTaskRunner()
+    runner = ctx.services.background_tasks = BackgroundTaskRunner()
     mate = ctx.spawn_child("sub1")                 # 另一個子 agent 也叫 sub1，和 lead 第一個子 agent 同名
-    assert ctx.task_owner == "lead" and mate.task_owner.startswith("sub1#")
-    assert ctx.for_workdir(tmp_path).task_owner == "lead"      # 換工作目錄的複本沿用同一個 owner 鍵
+    assert ctx.scope.task_owner == "lead" and mate.scope.task_owner.startswith("sub1#")
 
     async def work():
         return "mate result"
 
-    rec = await runner.submit("mate job", work, owner=mate.task_owner, start=False)
-    events = await collect(query("x", ctx=ctx, session=s))
-    assert of(events, ev.SubagentSpawned)[0].name == "sub1" and rec.owner == mate.task_owner
+    rec = await runner.submit("mate job", work, owner=mate.scope.task_owner, start=False)
+    events = await collect(query("x", ctx))
+    assert of(events, ev.SubagentSpawned)[0].name == "sub1" and rec.owner == mate.scope.task_owner
     runner.start(rec.id)
     await runner.wait(rec.id, timeout=2)
-    assert runner.drain("lead") == [] and runner.drain(mate.task_owner) == [rec]
+    assert runner.drain("lead") == [] and runner.drain(mate.scope.task_owner) == [rec]
 
 
 # ---- 記憶挑選 ---------------------------------------------------------------------
@@ -671,12 +665,12 @@ async def test_memory_selection_runs_only_when_memories_exist(tmp_path):
                       description="how to deploy the api server", tags=("deploy",), always_load=False,
                       body="run make deploy", is_symlink=False)
     ctx, s = make(tmp_path, FakeModel(text("ok"), text("ok")))
-    await collect(query("how do I deploy the api server?", ctx=ctx, session=s))
-    assert "memories_selected" not in STATE.telemetry                        # 沒有記憶：不挑選
+    await collect(query("how do I deploy the api server?", ctx))
+    assert "memories_selected" not in ctx.scope.usage.telemetry                        # 沒有記憶：不挑選
 
-    ctx.project = ProjectContext(workdir=tmp_path, home=tmp_path, memories=[mem])
-    await collect(query("how do I deploy the api server?", ctx=ctx, session=s))
-    assert STATE.telemetry["memories_selected"] == 1
+    ctx.services.project = ProjectContext(workdir=tmp_path, home=tmp_path, memories=[mem])
+    await collect(query("how do I deploy the api server?", ctx))
+    assert ctx.scope.usage.telemetry["memories_selected"] == 1
     assert "<selected-memories>" in [m for m in s.messages if m["role"] == "user"][-1]["content"]
 
 
@@ -699,8 +693,8 @@ async def test_repetition_abort_discards_calls_without_corrupting_history(tmp_pa
                       text("重新來過"))
     ctx, s = make(tmp_path, model, tool)
     errors: list[dict] = []
-    ctx.hooks.add("on_error", errors.append, name="error-probe")
-    events = await collect(query("x", ctx=ctx, session=s))
+    ctx.services.hooks.add("on_error", errors.append, name="error-probe")
+    events = await collect(query("x", ctx))
 
     warning = of(events, ev.RepetitionWarning)
     assert [(w.channel, w.repeat_count, w.reason) for w in warning] == [("text", 10, "repeat")]
@@ -712,7 +706,7 @@ async def test_repetition_abort_discards_calls_without_corrupting_history(tmp_pa
     assert REPETITION_ABORT in errors[0]["error"]
     assert [h.event for h in of(events, ev.HookRan)] == ["on_error"]
     assert not of(events, ev.ToolCall) and not of(events, ev.ToolResult)
-    assert STATE.repetition_aborts == 1 and STATE.telemetry["repetition_aborts"] == 1
+    assert ctx.scope.usage.telemetry["repetition_aborts"] == 1
     await asyncio.sleep(0.4)
     assert finished == []                                      # 已提早啟動的工具被取消
     roles = [m["role"] for m in s.messages]
@@ -720,7 +714,7 @@ async def test_repetition_abort_discards_calls_without_corrupting_history(tmp_pa
     content = s.messages[-1]["content"]
     assert content.startswith("intro. loop!") and content.count("loop!") == 1 and "[penna] Output cut off" in content
 
-    events = await collect(query("再試一次", ctx=ctx, session=s))
+    events = await collect(query("再試一次", ctx))
     assert done_of(events).stop_reason == "end_turn"
     assert [m["role"] for m in model.requests[-1]] == ["system", "user", "assistant", "user"]
 
@@ -731,7 +725,7 @@ async def test_repetition_abort_in_thinking_keeps_text_and_trims_thinking(tmp_pa
     model = FakeModel([ev.ThinkingDelta(text="plan " + "spin " * 8), ev.TextDelta(text="answer so far"),
                        ev.StreamDone(finish_reason=REPETITION_ABORT, alert=alert)])
     ctx, s = make(tmp_path, model)
-    done = done_of(await collect(query("x", ctx=ctx, session=s)))
+    done = done_of(await collect(query("x", ctx)))
     assert done.stop_reason == "error" and "thinking loop" in done.terminal.message
     last = s.messages[-1]
     assert last["content"].startswith("answer so far\n\n[penna] Output cut off")    # 文字通道沒有重複片段：原樣保留
@@ -760,7 +754,7 @@ async def test_out_of_order_tool_calls_run_by_index_and_stray_events_are_ignored
                        ev.StreamDone(finish_reason="tool_calls")],
                       text("ok"))
     ctx, s = make(tmp_path, model, tool)
-    events = await collect(query("x", ctx=ctx, session=s))
+    events = await collect(query("x", ctx))
     assert done_of(events).stop_reason == "end_turn" and done_of(events).usage["completion_tokens"] == 4
     assert [(r.tool_call_id, r.content) for r in of(events, ev.ToolResult)] == [("c1", "probe a"), ("c2", "probe b")]
     assert [c["id"] for c in s.messages[1]["tool_calls"]] == ["c1", "c2"]
@@ -769,8 +763,8 @@ async def test_out_of_order_tool_calls_run_by_index_and_stray_events_are_ignored
 @pytest.mark.asyncio
 async def test_on_stop_hook_can_end_the_request(tmp_path):
     ctx, s = make(tmp_path, FakeModel(text("hi")))
-    ctx.hooks.add("on_stop", lambda p: HookOutcome(stop=True, stop_reason="on_stop says stop"))
-    events = await collect(query("x", ctx=ctx, session=s))
+    ctx.services.hooks.add("on_stop", lambda p: HookOutcome(stop=True, stop_reason="on_stop says stop"))
+    events = await collect(query("x", ctx))
     assert done_of(events).terminal == ev.TerminalHookStop(reason="on_stop says stop")
     assert [e.event for e in of(events, ev.HookRan)] == ["on_stop"]
 
@@ -816,7 +810,7 @@ async def test_cancelling_the_task_mid_stream_records_done_and_discards_partial_
     seen = []
 
     async def consume():                             # 和 CLI 一樣：迴圈本體不 await，取消落在產生器裡
-        async for e in query("x", ctx=ctx, session=s):
+        async for e in query("x", ctx):
             seen.append(e)
 
     task = asyncio.ensure_future(consume())
@@ -828,8 +822,8 @@ async def test_cancelling_the_task_mid_stream_records_done_and_discards_partial_
     done = _saved_done(s)
     assert (done["stop_reason"], done["terminal"]["kind"], done["agent"]) == ("interrupted", "interrupted", "lead")
     assert s.messages[1:] == [{"role": "assistant", "content": INTERRUPTED_NOTE}]
-    assert ctx.usage.last_request["stop_reason"] == "interrupted"
-    again = done_of(await collect(query("y", ctx=ctx, session=s)))
+    assert ctx.scope.usage.last_request["stop_reason"] == "interrupted"
+    again = done_of(await collect(query("y", ctx)))
     assert (again.stop_reason, again.final_text) == ("end_turn", "again")
 
 
@@ -837,12 +831,12 @@ async def test_cancelling_the_task_mid_stream_records_done_and_discards_partial_
 async def test_closing_query_before_model_call_records_interrupted_request(tmp_path):
     model = FakeModel(text("never"))
     ctx, s = make(tmp_path, model)
-    gen = query("x", ctx=ctx, session=s)
+    gen = query("x", ctx)
     async for e in gen:
         if isinstance(e, ev.TurnStart):
             break
     await gen.aclose()
-    assert model.requests == [] and ctx.usage.last_request["stop_reason"] == "interrupted"
+    assert model.requests == [] and ctx.scope.usage.last_request["stop_reason"] == "interrupted"
     assert _saved_done(s)["stop_reason"] == "interrupted"
 
 
@@ -850,8 +844,8 @@ async def test_closing_query_before_model_call_records_interrupted_request(tmp_p
 async def test_model_cancellation_propagates_and_records_interrupted(tmp_path):
     ctx, s = make(tmp_path, _CancelledModel())
     with pytest.raises(asyncio.CancelledError):
-        await collect(query("x", ctx=ctx, session=s))
-    assert ctx.usage.last_request["stop_reason"] == "interrupted"
+        await collect(query("x", ctx))
+    assert ctx.scope.usage.last_request["stop_reason"] == "interrupted"
     assert _saved_done(s)["stop_reason"] == "interrupted"
 
 
@@ -866,7 +860,7 @@ def config_work(tmp_path, monkeypatch) -> Path:
     for var in list(os.environ):
         if var.startswith(("AGENT_", "OPENAI_")):
             monkeypatch.delenv(var)
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     work = tmp_path / "repo"
     work.mkdir()
     return work
@@ -902,7 +896,7 @@ def test_model_pool_gives_every_node_its_own_repetition_config():
 async def test_config_set_repetition_reaches_every_pool_node(config_work):
     pool = ModelPool({"gpu": ModelNodeConfig("gpu", "127.0.0.1:1"), "cpu": ModelNodeConfig("cpu", "127.0.0.1:2")})
     app = make_app(config_work, model=pool.for_role("lead"))
-    app.ctx.model_pool = pool
+    app.agent.services.model_pool = pool
     await run_command(app, "/config set repetition_max_repeats 9")
     assert pool.repetition_config.max_repeats == 9
     assert [m.repetition_config.max_repeats for m in pool.models.values()] == [9, 9]
@@ -912,33 +906,26 @@ def test_build_passes_repetition_config_to_pool_and_separate_classifier(config_w
     monkeypatch.setenv("AGENT_REPETITION_MAX_REPEATS", "9")
     monkeypatch.setenv("AGENT_CLASSIFIER_MODEL", "clf-model")
     console = Console(file=io.StringIO(), force_terminal=False, width=200)
-    ctx, _, _ = build(parse_args(["--workdir", str(config_work)]), console)
-    clf = ctx.permissions.classifier.model
-    assert ctx.model_pool.repetition_config.max_repeats == 9
+    ctx, _ = build(parse_args(["--workdir", str(config_work)]), console)
+    clf = ctx.services.permissions.classifier.model
+    assert ctx.services.model_pool.repetition_config.max_repeats == 9
     assert clf.name == "clf-model" and clf.repetition_config.max_repeats == 9
 
 
 # ---- 背景任務執行器的擁有權 ---------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_child_closes_only_the_background_runner_it_created(tmp_path):
+async def test_the_background_runner_is_shared_by_the_tree_and_closed_by_its_creator(tmp_path):
     async def forever():
         await asyncio.Event().wait()
 
-    lead = AgentContext(workdir=tmp_path, model=FakeModel())
+    lead = make_agent(tmp_path, FakeModel())
     child = lead.spawn_child("mate")
-    runner = child.ensure_background_tasks()
-    assert child.ensure_background_tasks() is runner and lead.background_tasks is None
-    owned = await runner.submit("owned", forever)
-    await child.aclose()
-    assert owned.state == "killed"
-
-    shared = lead.ensure_background_tasks()
-    borrower = lead.spawn_child("sub")
+    shared = lead.services.background_tasks
+    assert child.services is lead.services and child.services.background_tasks is shared   # 整棵樹共用一個執行器
     kept = await shared.submit("kept", forever)
-    await borrower.aclose()
-    assert borrower.background_tasks is shared and kept.state == "running"   # 借來的不關
-    await lead.aclose()
+    assert kept.state == "running"                                                           # 子 agent 沒有自己的收尾
+    await lead.services.aclose()                                                             # 只有建立服務的人收
     assert kept.state == "killed"
 
 
@@ -950,11 +937,11 @@ async def test_default_prompt_hook_runner_uses_classifier_node_and_counts_usage(
                        ev.Usage(prompt_tokens=7, completion_tokens=2, total_tokens=9)])
     lead = FakeModel()
     ctx, _ = make(tmp_path, lead)
-    ctx.model_pool = ModelPool.single(judge)
+    ctx.services.model_pool = ModelPool.single(judge)
     install_hook_runners(ctx)
-    assert await ctx.hooks.prompt_runner("is it safe?") == '{"ok": true}'
+    assert await ctx.services.hooks.prompt_runner("is it safe?") == '{"ok": true}'
     assert judge.requests[0][-1]["content"] == "is it safe?" and lead.requests == []
-    assert ctx.usage.by_agent["hook"].calls == 1
+    assert ctx.scope.usage.child("hook").own.calls == 1
 
 
 @pytest.mark.asyncio
@@ -963,10 +950,10 @@ async def test_unrelated_prompts_skip_memories_and_related_ones_inject_them(tmp_
                       description="how to deploy the api server", tags=("deploy",), always_load=False,
                       body="run make deploy", is_symlink=False)
     ctx, s = make(tmp_path, FakeModel(text("ok"), text("ok")))
-    ctx.project = ProjectContext(workdir=tmp_path, home=tmp_path, memories=[mem])
-    await collect(query("zebra crossing", ctx=ctx, session=s))
+    ctx.services.project = ProjectContext(workdir=tmp_path, home=tmp_path, memories=[mem])
+    await collect(query("zebra crossing", ctx))
     assert "<selected-memories>" not in s.messages[0]["content"]
-    await collect(query("how do I deploy the api server?", ctx=ctx, session=s))
+    await collect(query("how do I deploy the api server?", ctx))
     user = [m for m in s.messages if m["role"] == "user"][-1]["content"]
     assert "<selected-memories>" in user and "run make deploy" in user
 
@@ -987,10 +974,10 @@ class _ScriptedTokens:
 @pytest.mark.asyncio
 async def test_compact_summarizes_when_clearing_is_not_enough(tmp_path):
     ctx, s = make(tmp_path, FakeModel(text("summary of work")))
-    ctx.compaction = CompactionConfig(clear_at=10, summarize_at=100, keep_recent_turns=0)
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=10, summarize_at=100, keep_recent_turns=0))
     s.append({"role": "user", "content": "q"})
     s.append({"role": "assistant", "content": "a"})
-    events = [e async for e in _compact(ctx, s, _ScriptedTokens(50, 150, 20), "q")]
+    events = [e async for e in _compact(ctx, _ScriptedTokens(50, 150, 20), "q")]
     assert [type(e).__name__ for e in events] == ["CompactionStarted", "CompactionDone", "CompactionStarted",
                                                   "CompactionDone"]
     assert [e.kind for e in of(events, ev.CompactionDone)] == ["clear", "summary"]
@@ -1003,21 +990,22 @@ async def test_compact_lets_cancellation_through_without_touching_history(tmp_pa
     ctx, s = make(tmp_path, _CancelledModel())
     s.append({"role": "user", "content": "q"})
     with pytest.raises(asyncio.CancelledError):
-        async for _ in _compact(ctx, s, _ScriptedTokens(500), "q", force_reason="overflow"):
+        async for _ in _compact(ctx, _ScriptedTokens(500), "q", force_reason="overflow"):
             pass
     assert [m["content"] for m in s.messages] == ["q"]
 
 
 def test_context_helpers_handle_missing_pieces(tmp_path):
-    ctx = AgentContext(workdir=tmp_path, model=FakeModel(), tools=ToolRegistry())
+    ctx = make_agent(tmp_path, FakeModel(), registry=ToolRegistry())
     ctx.use_worktrees(object())                          # 沒有任務清單：不註冊 MergeTaskWorktree
-    assert ctx.worktrees is not None and "MergeTaskWorktree" not in ctx.tools.names()
+    assert ctx.services.worktrees is not None and "MergeTaskWorktree" not in ctx.scope.tools.names()
     own = ToolRegistry()
-    assert ctx.spawn_child("x", tools=own).tools is own
+    assert ctx.spawn_child("x", tools=own).scope.tools is own
     assert not any("延遲載入" in name for name, _ in ctx.system_prompt_blocks())
 
     class _BrokenStore:
         def open_count(self):
             raise OSError("disk gone")
 
-    assert _task_state(SimpleNamespace(tasks=_BrokenStore())) == ""
+    ctx.services.tasks = _BrokenStore()
+    assert _task_state(ctx) == ""

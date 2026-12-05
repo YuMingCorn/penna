@@ -13,17 +13,17 @@ from rich.console import Console
 
 from penna.runtime import events as ev
 from penna.cli.app import InputRouter
-from penna.runtime.loop import AgentContext, query
-from penna.permission.engine import PermissionEngine
+from penna.runtime.loop import query
 from penna.context.session import Session
 
 from .fake import FakeModel, call, text
+from .agent_factory import make_agent, scoped_engine
 
 
 def make(tmp_path: Path, model: FakeModel, steer=None):
-    perms = PermissionEngine.from_strings(tmp_path, "bypass", (), (), ())
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=perms, steer=steer)
-    return ctx, Session.create(tmp_path)
+    perms = scoped_engine(tmp_path, "bypass", (), (), ())
+    ctx = make_agent(tmp_path, model, mode="bypass", permissions=perms, steer=steer, session=Session.create(tmp_path))
+    return ctx, ctx.scope.session
 
 
 def once(lines: list[str]):
@@ -51,7 +51,7 @@ async def test_steering_injected_after_tool_results(tmp_path):
     (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "a.txt"}, id_="t1"), text("done"))
     ctx, s = make(tmp_path, model, steer=once(["改用 tab 縮排"]))
-    events = await collect(query("幫我改這個檔", ctx=ctx, session=s))
+    events = await collect(query("幫我改這個檔", ctx))
 
     # 送出去的第二個請求：tool result 之後、下一輪之前，多了一則帶 <user-steering> 的 user 訊息
     second = model.requests[1]
@@ -71,7 +71,7 @@ async def test_multiple_lines_merge_into_one_user_message(tmp_path):
     (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "a.txt"}, id_="t1"), text("done"))
     ctx, s = make(tmp_path, model, steer=once(["先跑測試", "不要動 README", "  "]))
-    await collect(query("go", ctx=ctx, session=s))
+    await collect(query("go", ctx))
     injected = model.requests[1][-1]["content"]
     assert injected.count("<user-steering>") == 1
     assert "先跑測試\n不要動 README" in injected
@@ -84,7 +84,7 @@ async def test_injection_sits_before_the_next_model_call(tmp_path):
     (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "a.txt"}, id_="t1"), text("done"))
     ctx, s = make(tmp_path, model, steer=once(["改用 tab"]))
-    await collect(query("go", ctx=ctx, session=s))
+    await collect(query("go", ctx))
     assert [m["role"] for m in s.messages] == ["user", "assistant", "tool", "user", "assistant"]
     assert s.messages[3]["content"].startswith("<user-steering>")
 
@@ -94,7 +94,7 @@ async def test_no_steer_means_no_injection(tmp_path):
     (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "a.txt"}, id_="t1"), text("done"))
     ctx, s = make(tmp_path, model)          # 沒掛 steer（-p、非互動都是這樣）
-    events = await collect(query("go", ctx=ctx, session=s))
+    events = await collect(query("go", ctx))
     assert not any("<user-steering>" in c for r in model.requests for c in users(r))
     assert not [e for e in events if isinstance(e, ev.SteeringInjected)]
 
@@ -108,7 +108,7 @@ async def test_steer_failure_does_not_break_request(tmp_path):
 
     model = FakeModel(call("Read", {"file_path": "a.txt"}, id_="t1"), text("done"))
     ctx, s = make(tmp_path, model, steer=boom)
-    events = await collect(query("go", ctx=ctx, session=s))
+    events = await collect(query("go", ctx))
     assert events[-1].stop_reason == "end_turn"
     assert not [e for e in events if isinstance(e, ev.SteeringInjected)]
 

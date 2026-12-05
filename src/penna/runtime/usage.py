@@ -1,13 +1,17 @@
-"""token 用量帳本（給 /usage 與 /status）。
+"""token 用量（給 /usage、/status 與狀態列）：每個 agent 一個 UsageTracker，連成和 agent 樹一樣的樹。
 
 伺服器只在串流結束時回報一次 usage，所以累計要自己存。
-同一本帳本由 lead 與子 agent 共用（AgentContext.usage 指向同一個物件），
-這樣 /usage 看到的才是「整個會話」的用量，而不只是 lead 自己的。
+寫入時一路加到根（roll-up on write）：每個 tracker 的 `total` 是它自己加上底下所有 tracker 的合計，
+所以根的 total 就是整個會話的用量，讀的時候不用走訪整棵樹。
+自己的數字在 `own`；/usage 的逐 agent 明細來自 `breakdown()`。
+不是 agent 的模型呼叫（權限分類器、prompt hook）記在根底下的具名 tracker（"classifier"、"hook"）。
+遙測計數（例如提早開始的工具數、挑進上下文的記憶數）也照同樣方式往上加。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass
@@ -20,39 +24,76 @@ class AgentUsage:
     turns: int = 0
     tool_calls: int = 0
 
+    def as_dict(self) -> dict[str, int]:
+        return {"calls": self.calls, "prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
+                "cached_tokens": self.cached_tokens, "requests": self.requests, "turns": self.turns,
+                "tool_calls": self.tool_calls, "total_tokens": self.prompt_tokens + self.completion_tokens}
 
-@dataclass
-class UsageLedger:
-    by_agent: dict[str, AgentUsage] = field(default_factory=dict)
-    last_request: dict = field(default_factory=dict)
-    last_turn: dict = field(default_factory=dict)
-    last_prompt_tokens: int = 0
+
+@dataclass(eq=False)
+class UsageTracker:
+    """一個 agent（或一種輔助模型呼叫）的用量。parent 是建立它的那個 agent 的 tracker；根的 parent 是 None。"""
+    name: str = "lead"
+    parent: UsageTracker | None = field(default=None, repr=False)
+    own: AgentUsage = field(default_factory=AgentUsage)
+    total: AgentUsage = field(default_factory=AgentUsage)
+    children: dict[str, UsageTracker] = field(default_factory=dict, repr=False)
+    telemetry: dict[str, int] = field(default_factory=dict)   # 自己加上底下所有 tracker 的合計
+    last_request: dict[str, Any] = field(default_factory=dict)
+    last_turn: dict[str, Any] = field(default_factory=dict)
+    last_prompt_tokens: int = 0   # 這個 agent 自己上一次呼叫的 prompt_tokens（上下文估計的錨點）
     compactions: int = 0
-    truncation_warned: set[str] = field(default_factory=set)   # 已提醒過「疑似被引擎截斷」的節點（每個節點每個會話一次）
+    truncation_warned: set[str] = field(default_factory=set)   # 根才用：已提醒過「疑似被引擎截斷」的節點
 
-    def agent(self, name: str) -> AgentUsage:
-        u = self.by_agent.get(name)
-        if u is None:
-            u = self.by_agent[name] = AgentUsage()
-        return u
+    def child(self, name: str) -> UsageTracker:
+        """底下名叫 name 的 tracker；沒有就建立。同名的 agent 共用一個（/usage 依名字列明細）。"""
+        found = self.children.get(name)
+        if found is None:
+            found = self.children[name] = UsageTracker(name=name, parent=self)
+        return found
 
-    def call(self, agent: str, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> None:
-        u = self.agent(agent)
-        u.calls += 1
-        u.prompt_tokens += prompt_tokens or 0
-        u.completion_tokens += completion_tokens or 0
-        u.cached_tokens += cached_tokens or 0
+    def root(self) -> UsageTracker:
+        node = self
+        while node.parent is not None:
+            node = node.parent
+        return node
+
+    def _chain(self) -> list[UsageTracker]:
+        chain: list[UsageTracker] = []
+        node: UsageTracker | None = self
+        while node is not None:
+            chain.append(node)
+            node = node.parent
+        return chain
+
+    def call(self, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> None:
+        """記一次模型呼叫。"""
+        self.own.calls += 1
+        self.own.prompt_tokens += prompt_tokens or 0
+        self.own.completion_tokens += completion_tokens or 0
+        self.own.cached_tokens += cached_tokens or 0
         if prompt_tokens:
             self.last_prompt_tokens = prompt_tokens
+        for node in self._chain():
+            node.total.calls += 1
+            node.total.prompt_tokens += prompt_tokens or 0
+            node.total.completion_tokens += completion_tokens or 0
+            node.total.cached_tokens += cached_tokens or 0
 
-    def tools(self, agent: str, n: int) -> None:
-        self.agent(agent).tool_calls += n
+    def tools(self, n: int) -> None:
+        self.own.tool_calls += n
+        for node in self._chain():
+            node.total.tool_calls += n
 
-    def turn(self, agent: str, usage: dict, *, turns: int, tool_calls: int, duration_s: float,
-             stop_reason: str) -> None:
+    def count(self, key: str, n: int = 1) -> None:
+        """遙測計數，往上加到根。"""
+        for node in self._chain():
+            node.telemetry[key] = node.telemetry.get(key, 0) + n
+
+    def turn(self, usage: dict[str, int], *, turns: int, tool_calls: int, duration_s: float, stop_reason: str) -> None:
         """一輪結束時記錄該輪的 token 與耗時（usage 是該輪的增量，不是累計）。"""
         self.last_turn = {
-            "agent": agent,
+            "agent": self.name,
             "turn": turns - 1,
             "prompt_tokens": usage.get("prompt_tokens", 0),
             "completion_tokens": usage.get("completion_tokens", 0),
@@ -61,13 +102,14 @@ class UsageLedger:
             "stop_reason": stop_reason,
         }
 
-    def request(self, agent: str, usage: dict, turns: int, stop_reason: str, *,
-                duration_s: float = 0.0) -> None:
-        u = self.agent(agent)
-        u.requests += 1
-        u.turns += turns
+    def request(self, usage: dict[str, int], turns: int, stop_reason: str, *, duration_s: float = 0.0) -> None:
+        self.own.requests += 1
+        self.own.turns += turns
+        for node in self._chain():
+            node.total.requests += 1
+            node.total.turns += turns
         self.last_request = {
-            "agent": agent,
+            "agent": self.name,
             "prompt_tokens": usage.get("prompt_tokens", 0),
             "completion_tokens": usage.get("completion_tokens", 0),
             "last_prompt_tokens": usage.get("last_prompt_tokens", 0),
@@ -78,36 +120,36 @@ class UsageLedger:
 
     def compaction(self) -> None:
         self.compactions += 1
+        self.count("compactions")
 
     def reset(self) -> None:
-        """換了一段新對話（/new、/clear）時清掉累計。"""
-        self.by_agent.clear()
+        """換了一段新對話（/new、/clear）時清掉這個 tracker 與底下所有 tracker 的累計。"""
+        self.own = AgentUsage()
+        self.total = AgentUsage()
+        self.children.clear()
+        self.telemetry.clear()
         self.last_request = {}
         self.last_turn = {}
         self.last_prompt_tokens = 0
         self.compactions = 0
 
-    def totals(self) -> dict:
-        out = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "requests": 0, "turns": 0,
-               "tool_calls": 0}
-        for u in self.by_agent.values():
-            out["calls"] += u.calls
-            out["prompt_tokens"] += u.prompt_tokens
-            out["completion_tokens"] += u.completion_tokens
-            out["cached_tokens"] += u.cached_tokens
-            out["requests"] += u.requests
-            out["turns"] += u.turns
-            out["tool_calls"] += u.tool_calls
-        out["total_tokens"] = out["prompt_tokens"] + out["completion_tokens"]
-        return out
+    def totals(self) -> dict[str, int]:
+        """自己加上底下所有 tracker 的合計。"""
+        return self.total.as_dict()
 
-    def snapshot(self) -> dict:
-        """回傳純資料的即時用量快照（給狀態列與 UI 使用，不依賴 Rich）。
+    def breakdown(self) -> list[tuple[str, AgentUsage]]:
+        """自己與底下每個 tracker 的 (名字, 自己的用量)，依名字排序。子 agent 的名字本來就帶著上層的名字（sub1.sub2）。"""
+        rows: list[tuple[str, AgentUsage]] = []
+        stack = [self]
+        while stack:
+            node = stack.pop()
+            rows.append((node.name, node.own))
+            stack.extend(node.children.values())
+        return sorted(rows, key=lambda r: r[0])
 
-        同一本帳本由 lead 與子 agent 共用（AgentContext.usage 指向同一個物件），
-        因此快照反映的是整個會話跨 agent 的合計。
-        """
-        out = self.totals()
+    def snapshot(self) -> dict[str, Any]:
+        """純資料的即時用量快照（給狀態列與 UI 使用，不依賴 Rich）：整棵樹的合計加上自己上一輪。"""
+        out: dict[str, Any] = dict(self.totals())
         out["last_turn"] = dict(self.last_turn)
         out["last_prompt_tokens"] = self.last_prompt_tokens
         return out

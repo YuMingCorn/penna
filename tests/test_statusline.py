@@ -13,14 +13,13 @@ from penna.runtime import events as ev
 from penna.cli import render as render_mod
 from penna.cli.commands import App, dispatch
 from penna.context.project import ProjectContext
-from penna.runtime.loop import AgentContext
-from penna.permission.engine import PermissionEngine
 from penna.cli.render import Renderer, status_line, task_status_bits
 from penna.context.session import Session
 from penna.task.store import Task, TaskStore
-from penna.runtime.usage import UsageLedger
+from penna.runtime.usage import UsageTracker
 
 from .fake import FakeModel
+from .agent_factory import make_agent, scoped_engine
 
 
 def make_console(encoding: str | None = None, *, width: int = 100, force_terminal: bool = False) -> Console:
@@ -38,20 +37,20 @@ def _clean_glyph_cache(monkeypatch):
     yield
 
 
-# ---- A. UsageLedger.snapshot() ------------------------------------------
+# ---- A. UsageTracker.snapshot() ------------------------------------------
 
 def test_snapshot_aggregates_across_agents_and_copies_last_turn():
-    ledger = UsageLedger()
-    ledger.call("lead", 10_000, 1_500)
-    ledger.tools("lead", 2)
-    ledger.turn("lead", {"prompt_tokens": 10_000, "completion_tokens": 1_500},
+    ledger = UsageTracker()
+    ledger.call(10_000, 1_500)
+    ledger.tools(2)
+    ledger.turn({"prompt_tokens": 10_000, "completion_tokens": 1_500},
                 turns=1, tool_calls=2, duration_s=1.2, stop_reason="tool_use")
-    ledger.request("lead", {"prompt_tokens": 10_000, "completion_tokens": 1_500, "last_prompt_tokens": 10_000},
+    ledger.request({"prompt_tokens": 10_000, "completion_tokens": 1_500, "last_prompt_tokens": 10_000},
                    turns=2, stop_reason="end_turn", duration_s=2.5)
 
-    ledger.call("sub1", 2_300, 3_000)
-    ledger.tools("sub1", 1)
-    ledger.request("sub1", {"prompt_tokens": 2_300, "completion_tokens": 3_000}, turns=1, stop_reason="end_turn")
+    ledger.child("sub1").call(2_300, 3_000)
+    ledger.child("sub1").tools(1)
+    ledger.child("sub1").request({"prompt_tokens": 2_300, "completion_tokens": 3_000}, turns=1, stop_reason="end_turn")
 
     snap = ledger.snapshot()
     assert snap["prompt_tokens"] == 12_300
@@ -61,7 +60,7 @@ def test_snapshot_aggregates_across_agents_and_copies_last_turn():
     assert snap["turns"] == 3
     assert snap["tool_calls"] == 3
     assert snap["requests"] == 2
-    assert snap["last_prompt_tokens"] == 2_300
+    assert snap["last_prompt_tokens"] == 10_000      # 每個 agent 自己上一次呼叫的 prompt，不被子 agent 的呼叫蓋掉
     assert snap["last_turn"]["agent"] == "lead"
 
     # last_turn 必須是複本，改快照不影響帳本內部狀態
@@ -70,11 +69,11 @@ def test_snapshot_aggregates_across_agents_and_copies_last_turn():
 
 
 def test_snapshot_resets_to_zero():
-    ledger = UsageLedger()
-    ledger.call("lead", 5_000, 800)
-    ledger.turn("lead", {"prompt_tokens": 5_000, "completion_tokens": 800},
+    ledger = UsageTracker()
+    ledger.call(5_000, 800)
+    ledger.turn({"prompt_tokens": 5_000, "completion_tokens": 800},
                 turns=1, tool_calls=1, duration_s=0.5, stop_reason="end_turn")
-    ledger.request("lead", {"prompt_tokens": 5_000, "completion_tokens": 800}, turns=1, stop_reason="end_turn")
+    ledger.request({"prompt_tokens": 5_000, "completion_tokens": 800}, turns=1, stop_reason="end_turn")
 
     ledger.reset()
     snap = ledger.snapshot()
@@ -270,34 +269,34 @@ class _Cfg:
 
 
 def _make_app(tmp_path: Path) -> App:
-    perms = PermissionEngine.from_strings(tmp_path, "default")
-    ctx = AgentContext(workdir=tmp_path, model=FakeModel(), permissions=perms)
+    perms = scoped_engine(tmp_path, "default")
+    ctx = make_agent(tmp_path, FakeModel(), mode="default", permissions=perms, session=Session.create(tmp_path, persist=False))
     ctx.use_project(ProjectContext.load(tmp_path))
     ctx.use_tasks(TaskStore.for_workdir(tmp_path, "test"), 0)
-    session = Session.create(tmp_path, persist=False)
+    session = ctx.scope.session
     console = make_console(width=100)
-    return App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=_Cfg())
+    return App(console=console, agent=ctx, renderer=Renderer(console), cfg=_Cfg())
 
 
 @pytest.mark.asyncio
 async def test_new_and_clear_reset_usage_snapshot(tmp_path: Path):
     app = _make_app(tmp_path)
-    app.ctx.usage.call("lead", 8_000, 1_200)
-    app.ctx.usage.request("lead", {"prompt_tokens": 8_000, "completion_tokens": 1_200}, turns=2, stop_reason="end_turn")
-    assert app.ctx.usage.snapshot()["total_tokens"] == 9_200
+    app.agent.scope.usage.call(8_000, 1_200)
+    app.agent.scope.usage.request({"prompt_tokens": 8_000, "completion_tokens": 1_200}, turns=2, stop_reason="end_turn")
+    assert app.agent.scope.usage.snapshot()["total_tokens"] == 9_200
 
     await dispatch("/new", app)
-    snap_after_new = app.ctx.usage.snapshot()
+    snap_after_new = app.agent.scope.usage.snapshot()
     assert snap_after_new["total_tokens"] == 0
     assert snap_after_new["turns"] == 0
     assert snap_after_new["last_prompt_tokens"] == 0
 
-    app.ctx.usage.call("lead", 4_000, 500)
-    app.ctx.usage.request("lead", {"prompt_tokens": 4_000, "completion_tokens": 500}, turns=1, stop_reason="end_turn")
-    assert app.ctx.usage.snapshot()["total_tokens"] == 4_500
+    app.agent.scope.usage.call(4_000, 500)
+    app.agent.scope.usage.request({"prompt_tokens": 4_000, "completion_tokens": 500}, turns=1, stop_reason="end_turn")
+    assert app.agent.scope.usage.snapshot()["total_tokens"] == 4_500
 
     await dispatch("/clear", app)
-    snap_after_clear = app.ctx.usage.snapshot()
+    snap_after_clear = app.agent.scope.usage.snapshot()
     assert snap_after_clear["total_tokens"] == 0
     assert snap_after_clear["turns"] == 0
     assert snap_after_clear["last_prompt_tokens"] == 0

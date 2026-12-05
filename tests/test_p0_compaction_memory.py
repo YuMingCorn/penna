@@ -15,10 +15,10 @@ import pytest
 from penna.context import compact
 from penna.context.compact import CompactionConfig, estimate_tokens, select_recent_tail
 from penna.context.session import Session
-from penna.permission.engine import PermissionEngine
-from penna.runtime.loop import AgentContext, _compact, _Tokens, compact_now
+from penna.runtime.loop import _compact, _Tokens, compact_now
 
 from .fake import FakeModel, text
+from .agent_factory import make_agent
 
 ROUNDS = 30
 
@@ -53,10 +53,9 @@ def call_ids(messages: list[dict]) -> set[str]:
     return {m["tool_call_id"] for m in messages if m.get("role") == "tool"}
 
 
-def make(tmp_path: Path, model, **cfg) -> tuple[AgentContext, Session]:
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path),
-                       compaction=CompactionConfig(**cfg))
-    session = Session.create(tmp_path)
+def make(tmp_path: Path, model, **cfg) -> tuple[Agent, Session]:
+    ctx = make_agent(tmp_path, model, compaction=CompactionConfig(**cfg), session=Session.create(tmp_path))
+    session = ctx.scope.session
     for m in history():
         session.append(m)
     return ctx, session
@@ -123,7 +122,7 @@ def test_shrink_for_summary_leaves_small_input_alone():
 @pytest.mark.asyncio
 async def test_threshold_compaction_keeps_recent_rounds(tmp_path):
     ctx, s = make(tmp_path, FakeModel(text("摘要")))
-    await drain(compact_now(ctx, s))
+    await drain(compact_now(ctx))
     assert {"c28", "c29"} <= call_ids(s.messages), "壓縮後最近幾輪不見了"
     assert "摘要" in s.messages[0]["content"]
     assert s.messages[0]["role"] == "user"
@@ -133,7 +132,7 @@ async def test_threshold_compaction_keeps_recent_rounds(tmp_path):
 @pytest.mark.asyncio
 async def test_overflow_with_failed_summary_keeps_recent_rounds(tmp_path):
     ctx, s = make(tmp_path, FailingSummary())
-    events = await drain(_compact(ctx, s, _Tokens(), "請重構整個模組", force_reason="overflow"))
+    events = await drain(_compact(ctx, _Tokens(), "請重構整個模組", force_reason="overflow"))
     assert "c29" in call_ids(s.messages), "溢位又摘要失敗時，最近幾輪不見了"
     assert "請重構整個模組" in s.messages[0]["content"]
     assert_pairs_intact(s.messages)
@@ -143,13 +142,12 @@ async def test_overflow_with_failed_summary_keeps_recent_rounds(tmp_path):
 @pytest.mark.asyncio
 async def test_overflow_summary_input_is_shrunk(tmp_path):
     model = FakeModel(text("摘要"))
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path),
-                       compaction=CompactionConfig(clear_at=20_000, summarize_at=40_000))
-    s = Session.create(tmp_path)
+    ctx = make_agent(tmp_path, model, compaction=CompactionConfig(clear_at=20_000, summarize_at=40_000), session=Session.create(tmp_path))
+    s = ctx.scope.session
     for m in history(rounds=40, size=20_000, said=20_000):   # 工具結果溢位時會被清掉，assistant 文字不會
         s.append(m)
-    await drain(_compact(ctx, s, _Tokens(), "請重構整個模組", force_reason="overflow"))
-    assert estimate_tokens(model.requests[0]) < ctx.compaction.summarize_at, "溢位時沒有先截短就送去摘要"
+    await drain(_compact(ctx, _Tokens(), "請重構整個模組", force_reason="overflow"))
+    assert estimate_tokens(model.requests[0]) < ctx.config.compaction.summarize_at, "溢位時沒有先截短就送去摘要"
     assert "c39" in call_ids(s.messages)
     assert_pairs_intact(s.messages)
 
@@ -157,7 +155,7 @@ async def test_overflow_summary_input_is_shrunk(tmp_path):
 @pytest.mark.asyncio
 async def test_summary_header_names_session_file_and_trace(tmp_path):
     ctx, s = make(tmp_path, FakeModel(text("摘要")))
-    await drain(compact_now(ctx, s))
+    await drain(compact_now(ctx))
     header = s.messages[0]["content"]
     assert s.path.name in header, "摘要標頭沒有寫出對話存檔的路徑"
     assert s.trace is not None and s.trace.root.name in header, "摘要標頭沒有寫出 trace 的路徑"

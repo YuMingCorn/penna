@@ -25,6 +25,7 @@ from penna.model.client import (
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting, _is_failover_error
 from penna.tools.base import Tool, ToolContext, ToolRegistry
 from penna.tools.files import _edit, _glob, _grep, _py_grep, _read, _rel, _write
+from .agent_factory import scoped_engine
 
 
 # ---- model_pool.py ----
@@ -481,11 +482,10 @@ async def test_model_stream_inline_tool_call_and_error_handling():
 
 def test_permissions_extra_branches(tmp_path: Path):
     from penna.permission.engine import PermissionEngine
-    eng = PermissionEngine(tmp_path, mode="default")
+    eng = scoped_engine(tmp_path, "default")
     # Deny rule + hard deny + read_only + ask rule
-    eng.deny.append(eng.parse_rule("Bash(rm *)") if hasattr(eng, "parse_rule") else None) if False else None
     from penna.permission.engine import parse_rule
-    eng.ask.append(parse_rule("Read(*.secret)"))
+    eng.engine.ask.append(parse_rule("Read(*.secret)"))
     read_tool = Tool("Read", "r", {}, lambda a, c: None, kind="read", read_only=True, path_arg="file_path")
     d = eng.check(read_tool, {"file_path": "a.secret"})
     assert d.verdict == "ask"

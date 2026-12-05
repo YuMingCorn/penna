@@ -17,8 +17,6 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..context.config import child_env
-
 IS_WINDOWS = sys.platform == "win32"
 
 GIT_BASH_CANDIDATES = [
@@ -99,16 +97,16 @@ def group_kwargs() -> dict:
     return {"start_new_session": True}
 
 
-async def spawn(command: str, cwd, *, stdin_pipe: bool = False, separate_stderr: bool = False,
-                env: dict | None = None) -> tuple[asyncio.subprocess.Process, "ProcessTree"]:
+async def spawn(command: str, cwd, *, env: dict[str, str], stdin_pipe: bool = False,
+                separate_stderr: bool = False) -> tuple[asyncio.subprocess.Process, "ProcessTree"]:
     """用目前的 shell 啟動指令，回傳 (行程, 整棵行程樹)。預設 stderr 併入 stdout、stdin 關閉（Bash 工具用）；
-    hooks 需要寫 stdin、分開讀 stderr。沒給 env 時用 child_env()：.env 帶進來的金鑰不傳給子程序。
+    hooks 需要寫 stdin、分開讀 stderr。env 是子程序的環境變數：呼叫端用 ChildEnv.build() 取得（.env 帶進來的金鑰不傳給子程序）。
     呼叫端用完一定要 tree.kill()（collect() 會做）：Windows 的 job 不關就一直佔著 handle。"""
     shell = current_shell()
     common = dict(cwd=str(cwd), stdout=asyncio.subprocess.PIPE,
                   stderr=asyncio.subprocess.PIPE if separate_stderr else asyncio.subprocess.STDOUT,
                   stdin=asyncio.subprocess.PIPE if stdin_pipe else asyncio.subprocess.DEVNULL,
-                  env=child_env() if env is None else env)
+                  env=env)
     return await spawn_tree(*shell.argv(command), **common)
 
 

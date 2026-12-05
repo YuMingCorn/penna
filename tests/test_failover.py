@@ -15,9 +15,10 @@ from penna.model.client import OpenAIModel
 from penna.model.pool import (BREAKER_COOLDOWN_S, BREAKER_FAILURES, FailoverModel, ModelNodeConfig, ModelPool,
                               RoleRouting)
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
 
 from .fake import FakeModel, text
+from .agent_factory import make_agent
 
 
 class Http400(RuntimeError):
@@ -82,8 +83,8 @@ def notices(events) -> list[str]:
     return [e.text for e in events if isinstance(e, ev.Notice)]
 
 
-async def query_events(ctx: AgentContext, tmp_path, prompt: str = "hi") -> list[ev.Event]:
-    return [e async for e in query(prompt, ctx=ctx, session=Session.create(tmp_path, persist=False))]
+async def query_events(ctx: Agent, tmp_path, prompt: str = "hi") -> list[ev.Event]:
+    return [e async for e in query(prompt, ctx)]
 
 
 # ---- 6：每個角色的模型都有備援 ------------------------------------------------------------------------
@@ -92,7 +93,7 @@ async def query_events(ctx: AgentContext, tmp_path, prompt: str = "hi") -> list[
 async def test_a_subagent_fails_over_to_the_next_node_through_the_agent_loop(tmp_path):
     a, b = Node("a", down()), Node("b", "ok")
     pool = pool_of(a, b, routing=RoleRouting(lead="b", subagent="a"), fallback=["b"])
-    lead = AgentContext(workdir=tmp_path, model=pool.for_role("lead"), model_pool=pool, memory_select=False)
+    lead = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False)
     child = lead.spawn_child("child", model=pool.for_role("subagent"))
     events = await query_events(child, tmp_path)
     assert any("自動切換至備援節點 b" in n for n in notices(events))
@@ -135,7 +136,7 @@ async def test_the_classifier_role_fails_over_too():
 async def test_the_late_queue_is_sent_at_the_start_of_the_next_turn(tmp_path):
     pool = ModelPool.single(FakeModel(text("ok")))
     pool.post_notice(ev.Notice(text="late one"))
-    ctx = AgentContext(workdir=tmp_path, model=pool.for_role("lead"), model_pool=pool, memory_select=False)
+    ctx = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False)
     events = await query_events(ctx, tmp_path)
     assert notices(events) == ["late one"] and pool.late_notices == []
     first_notice = next(i for i, e in enumerate(events) if isinstance(e, ev.Notice))
@@ -147,7 +148,7 @@ async def test_the_late_queue_is_sent_at_the_start_of_the_next_turn(tmp_path):
 async def test_a_subagent_turn_leaves_the_late_queue_for_the_lead(tmp_path):
     pool = ModelPool.single(FakeModel(text("ok")))
     pool.post_notice(ev.Notice(text="for the user"))
-    lead = AgentContext(workdir=tmp_path, model=pool.for_role("lead"), model_pool=pool, memory_select=False)
+    lead = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False)
     child = lead.spawn_child("child", model=pool.for_role("subagent"))
     assert notices(await query_events(child, tmp_path)) == [] and len(pool.late_notices) == 1
     assert notices(await query_events(lead, tmp_path)) == ["for the user"]
@@ -343,7 +344,7 @@ async def test_the_agent_loop_reads_each_stream_to_its_end_so_success_resets_the
     clock = Clock()
     a = Node("a", down(), "ok", down(), down(), "ok")
     pool = pool_of(a, clock=clock)
-    ctx = AgentContext(workdir=tmp_path, model=pool.for_role("lead"), model_pool=pool, memory_select=False)
+    ctx = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False)
     for _ in range(3):                                   # 失敗、成功、失敗：中間的成功把連續失敗歸零
         await query_events(ctx, tmp_path)
     assert pool.breaker("a").state() == "closed"
@@ -357,7 +358,7 @@ async def test_the_agent_loop_reads_each_stream_to_its_end_so_success_resets_the
 @pytest.mark.asyncio
 async def test_a_single_node_pool_is_tracked_and_reports_the_circuit_through_the_agent_loop(tmp_path):
     pool = pool_of(Node("a", down()), clock=Clock())
-    ctx = AgentContext(workdir=tmp_path, model=pool.for_role("lead"), model_pool=pool, memory_select=False)
+    ctx = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False)
     first, second = await query_events(ctx, tmp_path), await query_events(ctx, tmp_path)
     assert not any("暫停" in n for n in notices(first))
     assert any("暫停使用 60 秒" in n for n in notices(second))               # 單一節點也追蹤，並通知使用者
@@ -377,13 +378,11 @@ async def test_the_model_listing_shows_each_nodes_circuit_state(tmp_path):
     clock = Clock()
     pool.clock = clock
     pool.breaker("side").failure(), pool.breaker("side").failure()
-    ctx = AgentContext(workdir=tmp_path, model=pool.for_role("lead"), model_pool=pool, memory_select=False,
-                       permissions=PermissionEngine.from_strings(tmp_path, "default"))
+    ctx = make_agent(tmp_path, pool.for_role("lead"), mode="default", model_pool=pool, memory_select=False, session=Session.create(tmp_path, persist=False))
     console = Console(force_terminal=False, width=240, file=io.StringIO())
     cfg = Config.from_env()
     cfg.workdir = tmp_path
-    app = App(console=console, ctx=ctx, session=Session.create(tmp_path, persist=False), renderer=Renderer(console),
-              cfg=cfg)
+    app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=cfg)
     await dispatch("/model", app)
     listing = console.file.getvalue()
     assert "狀態" in listing and "正常" in listing and "暫停（60 秒後試探）" in listing

@@ -18,16 +18,15 @@
 from __future__ import annotations
 
 import itertools
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from ..runtime import events as ev
-from ..context.session import Session
 from ..permission.engine import MODE_ORDER, MODES, normalize_mode
 from ..tools.base import Tool, ToolContext, ToolOutput, obj
 
 if TYPE_CHECKING:
-    from ..runtime.loop import AgentContext
+    from ..model.client import ModelClient
+    from ..runtime.agent import Agent
 
 EXCLUDED_TOOLS = {"Agent", "MergeTaskWorktree"}
 RESULT_LIMIT = 100_000
@@ -76,19 +75,18 @@ def _truthy(value: Any) -> bool:
     return bool(value)
 
 
-def child_excluded_tools(parent: "AgentContext") -> set[str]:
+def child_excluded_tools(parent: Agent) -> set[str]:
     """子 agent 不拿的工具：合併 worktree 一律排除；子 agent 還能再往下派生時保留 Agent。"""
-    if parent.depth + 1 < parent.max_depth:
+    if parent.scope.depth + 1 < parent.config.max_depth:
         return EXCLUDED_TOOLS - {"Agent"}
     return set(EXCLUDED_TOOLS)
 
 
-async def _drive(child: "AgentContext", sess: Session, prompt: str, can_use_tool: Any,
-                 forward: Forward | None) -> ev.Done | None:
+async def _drive(child: Agent, prompt: str, can_use_tool: Any, forward: Forward | None) -> ev.Done | None:
     from ..runtime.loop import query
 
     done: ev.Done | None = None
-    async for e in query(prompt, ctx=child, session=sess, can_use_tool=can_use_tool):
+    async for e in query(prompt, child, can_use_tool=can_use_tool):
         if forward is not None:
             await forward(e)
         if isinstance(e, ev.Done):
@@ -124,64 +122,58 @@ def agent_tool(max_turns: int = 50) -> Tool:
     counter = itertools.count(1)
 
     async def run(args: dict, tctx: ToolContext) -> ToolOutput:
-        parent: AgentContext | None = tctx.agent
+        parent = tctx.agent
         if parent is None:
             return ToolOutput("Error: Agent tool needs an agent context", True)
         desc = str(args.get("description") or "subtask").strip()[:60]
         prompt = str(args.get("prompt") or "").strip()
         if not prompt:
             return ToolOutput("Error: prompt is required", True)
-        if parent.depth >= parent.max_depth:
-            return ToolOutput(f"Error: subagent depth limit reached (this agent is at depth {parent.depth}, "
-                              f"max_depth {parent.max_depth}); do this task yourself", True)
-        mode, note = child_permission_mode(parent.permissions.mode, args.get("permission_mode"))
+        scope = parent.scope
+        if scope.depth >= parent.config.max_depth:
+            return ToolOutput(f"Error: subagent depth limit reached (this agent is at depth {scope.depth}, "
+                              f"max_depth {parent.config.max_depth}); do this task yourself", True)
+        mode, note = child_permission_mode(parent.config.mode, args.get("permission_mode"))
         if mode is None:
             return ToolOutput(f"Error: {note}", True)
         background = _truthy(args.get("background"))
-        name = f"{parent.agent_name}.sub{next(counter)}" if parent.agent_name != "lead" else f"sub{next(counter)}"
+        name = f"{scope.name}.sub{next(counter)}" if scope.name != "lead" else f"sub{next(counter)}"
 
         node_hint = str(args.get("node") or args.get("tier") or "").strip()
-        pool = parent.model_pool
+        pool = parent.services.model_pool
+        child_model: ModelClient
         if pool is not None:
             child_model = pool.for_tier(node_hint) if node_hint else pool.for_role("subagent")
         else:
-            child_model = parent.model
-        parent.ensure_background_tasks()
-        can_ask = not background and parent.ask_user is not None   # 子 agent 會複製父 agent 的回答者；背景的在下面拿掉
-        perms = parent.permissions if mode == parent.permissions.mode else replace(parent.permissions, mode=mode)
+            child_model = scope.model
+        # 前景子 agent 沿用父 agent 的回答者；背景子 agent 的事件沒有人看，和權限詢問一樣不能向使用者提問，AskUser 也不送給它
+        can_ask = not background and scope.ask_user is not None
         child = parent.spawn_child(
             name,
             model=child_model,
             exclude_tools=child_excluded_tools(parent),
-            permissions=perms,
-            max_turns=min(parent.max_turns, max_turns),
+            mode=mode,
+            max_turns=max_turns,
             system_prompt_extra=subagent_prompt(can_ask),
+            can_ask=can_ask,
         )
-        parent_session: Session | None = tctx.session
-        if parent_session is not None:
-            sess = Session(parent_session.path.with_name(f"{parent_session.id}.{name}.jsonl"),
-                           persist=parent_session.persist)
-        else:
-            sess = Session.create(parent.workdir, persist=False)
 
-        runner = parent.background_tasks
+        runner = parent.services.background_tasks
         if background:
-            child.ask_user = None   # 背景子 agent 的事件沒有人看，和權限詢問一樣不能向使用者提問；AskUser 也不送給它
-
             async def job() -> str:
                 try:
-                    done = await _drive(child, sess, prompt, None, None)
+                    done = await _drive(child, prompt, None, None)
                 finally:
                     # 交給這個背景任務目前的 owner：發起的父 agent 若已結束，任務早已轉給更上層
-                    handed = runner.reassign(child.task_owner, rec.owner)
+                    handed = runner.reassign(child.scope.task_owner, rec.owner)
                 text, stop, _, _ = _report(name, done, _with_handover(note, handed))
                 if stop != "end_turn":
                     raise RuntimeError(text)
                 return text
 
             rec = await runner.submit(
-                f"Agent {name}: {desc}", job, description=prompt[:500], depth=child.depth,
-                permission_mode=mode, owner=parent.task_owner)
+                f"Agent {name}: {desc}", job, description=prompt[:500], depth=child.scope.depth,
+                permission_mode=mode, owner=scope.task_owner)
             tctx.send(ev.SubagentSpawned(name=name, description=f"{desc} (background {rec.id})"))
             lines = [f"[subagent {name} started in background: task_id={rec.id}, state={rec.state}]"]
             if note:
@@ -195,9 +187,9 @@ def agent_tool(max_turns: int = 50) -> Tool:
 
         tctx.send(ev.SubagentSpawned(name=name, description=desc))
         try:
-            done = await _drive(child, sess, prompt, tctx.can_use_tool, tctx.forward)
+            done = await _drive(child, prompt, tctx.can_use_tool, tctx.forward)
         finally:
-            handed = runner.reassign(child.task_owner, parent.task_owner)
+            handed = runner.reassign(child.scope.task_owner, scope.task_owner)
         text, stop, turns, final = _report(name, done, _with_handover(note, handed))
         tctx.send(ev.SubagentFinished(name=name, stop_reason=stop, turns=turns, result_preview=final[:200]))
         return ToolOutput(text, stop != "end_turn")

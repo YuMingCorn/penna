@@ -11,19 +11,19 @@ from penna.runtime import events as ev
 from penna.model.classifier import PermissionClassifier, context_window, parse_verdict
 from penna.cli.commands import App, dispatch
 from penna.context.project import ProjectContext
-from penna.runtime.loop import AgentContext, query
-from penna.permission.engine import (MODE_LABELS, MODES, Decision, PermissionEngine,
-                                       mode_table, normalize_mode)
+from penna.runtime.loop import query
+from penna.permission.engine import MODE_LABELS, MODES, Decision, mode_table, normalize_mode
 from penna.cli.render import Renderer
 from penna.context.session import Session
 from penna.task.store import TaskStore
 
 from .fake import FakeModel, call, text
+from .agent_factory import make_agent, scoped_engine
 
 
 
 def eng(tmp_path, mode="default", allow=(), ask=(), deny=()):
-    return PermissionEngine.from_strings(tmp_path, mode, allow, ask, deny)
+    return scoped_engine(tmp_path, mode, allow, ask, deny)
 
 
 def _tool(name):
@@ -61,9 +61,9 @@ async def test_dont_ask_emits_permission_decision(tmp_path):
     """dontAsk 放行時要留下 PermissionDecision，讓記錄與狀態列看得出「被模式放行」。"""
     model = FakeModel(call("Bash", {"command": "make"}, id_="t1"), text("完成"))
     perms = eng(tmp_path, "dontAsk")
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=perms)
-    s = Session.create(tmp_path)
-    events = [e async for e in query("build it", ctx=ctx, session=s)]
+    ctx = make_agent(tmp_path, model, permissions=perms, session=Session.create(tmp_path))
+    s = ctx.scope.session
+    events = [e async for e in query("build it", ctx)]
     decisions = [e for e in events if isinstance(e, ev.PermissionDecision)]
     assert [(d.tool, d.verdict, d.source) for d in decisions] == [("Bash", "allow", "mode")]
     assert isinstance(events[-1], ev.Done) and events[-1].stop_reason == "end_turn"
@@ -86,7 +86,7 @@ class StubClassifier:
 async def test_auto_uses_classifier_for_asks_only(tmp_path):
     e = eng(tmp_path, "auto")
     stub = StubClassifier("allow")
-    e.classifier = stub
+    e.engine.classifier = stub
     d = await e.check_async(_tool("Bash"), {"command": "pip install httpx"}, [{"role": "user", "content": "裝 httpx"}])
     assert (d.verdict, d.source) == ("allow", "classifier")
     assert stub.seen[0][0] == "Bash" and stub.seen[0][2] == [{"role": "user", "content": "裝 httpx"}]
@@ -96,7 +96,7 @@ async def test_auto_uses_classifier_for_asks_only(tmp_path):
     assert len(stub.seen) == 1
     # deny 規則優先，也不會問分類器
     e3 = eng(tmp_path, "auto", deny=["Bash(rm:*)"])
-    e3.classifier = stub
+    e3.engine.classifier = stub
     assert (await e3.check_async(_tool("Bash"), {"command": "rm -rf build"})).verdict == "deny"
     assert len(stub.seen) == 1
 
@@ -104,10 +104,10 @@ async def test_auto_uses_classifier_for_asks_only(tmp_path):
 @pytest.mark.asyncio
 async def test_auto_classifier_deny_and_ask(tmp_path):
     e = eng(tmp_path, "auto")
-    e.classifier = StubClassifier("deny", "與請求無關")
+    e.engine.classifier = StubClassifier("deny", "與請求無關")
     d = await e.check_async(_tool("Write"), {"file_path": "a.py", "content": "x"})
     assert (d.verdict, d.reason) == ("deny", "與請求無關")
-    e.classifier = StubClassifier("ask", "不確定")
+    e.engine.classifier = StubClassifier("ask", "不確定")
     assert (await e.check_async(_tool("Write"), {"file_path": "a.py", "content": "x"})).verdict == "ask"
 
 
@@ -122,36 +122,36 @@ async def test_auto_pauses_after_repeated_failures_then_retries(tmp_path):
     """連續失敗 classifier_fail_limit 次 → 暫停（改回詢問）；暫停期满再試一次。"""
     clock = {"t": 1000.0}
     e = eng(tmp_path, "auto")
-    e.classifier_retry_after = 60.0
-    e._clock = lambda: clock["t"]
-    e.classifier = StubClassifier(error=RuntimeError("model down"))
+    e.engine.classifier_retry_after = 60.0
+    e.engine._clock = lambda: clock["t"]
+    e.engine.classifier = StubClassifier(error=RuntimeError("model down"))
     d = await e.check_async(_tool("Bash"), {"command": "make"})
     assert d.verdict == "ask" and "分類器失敗" in d.reason
-    assert len(e.classifier.seen) == 1
+    assert len(e.engine.classifier.seen) == 1
     # 第二次失敗後進入暫停
     d2 = await e.check_async(_tool("Bash"), {"command": "make"})
     assert "暫停" in d2.reason
-    assert len(e.classifier.seen) == 2
+    assert len(e.engine.classifier.seen) == 2
     # 暫停期間不再打模型
     clock["t"] += 30
     d3 = await e.check_async(_tool("Bash"), {"command": "make"})
     assert d3.verdict == "ask" and "暫停中" in d3.reason
-    assert len(e.classifier.seen) == 2
+    assert len(e.engine.classifier.seen) == 2
     # 暫停期满後再試；成功就重置
     clock["t"] += 40
-    e.classifier = StubClassifier("allow")
+    e.engine.classifier = StubClassifier("allow")
     d4 = await e.check_async(_tool("Bash"), {"command": "make"})
-    assert d4.verdict == "allow" and e._classifier_failures == 0 and e._classifier_paused_until == 0.0
+    assert d4.verdict == "allow" and e.engine._classifier_failures == 0 and e.engine._classifier_paused_until == 0.0
 
 
 @pytest.mark.asyncio
 async def test_auto_fail_limit_zero_never_pauses(tmp_path):
     e = eng(tmp_path, "auto")
-    e.classifier_fail_limit = 0
-    e.classifier = StubClassifier(error=RuntimeError("down"))
+    e.engine.classifier_fail_limit = 0
+    e.engine.classifier = StubClassifier(error=RuntimeError("down"))
     for _ in range(4):
         assert (await e.check_async(_tool("Bash"), {"command": "make"})).verdict == "ask"
-    assert len(e.classifier.seen) == 4
+    assert len(e.engine.classifier.seen) == 4
 
 
 @pytest.mark.asyncio
@@ -162,7 +162,7 @@ async def test_auto_classifier_cancel_propagates(tmp_path):
         async def classify(self, tool, args, context):
             await asyncio.sleep(5)
 
-    e.classifier = Hanging()
+    e.engine.classifier = Hanging()
     task = asyncio.create_task(e.check_async(_tool("Bash"), {"command": "make"}))
     await asyncio.sleep(0.05)
     task.cancel()
@@ -210,7 +210,7 @@ async def test_classifier_end_to_end(tmp_path):
     model = ScriptedClassifierModel("ALLOW 使用者要求跑測試")
     c = PermissionClassifier(model, timeout=5, on_usage=lambda p, n: used.append((p, n)))
     e = eng(tmp_path, "auto")
-    e.classifier = c
+    e.engine.classifier = c
     d = await e.check_async(_tool("Bash"), {"command": "pytest -q"}, [{"role": "user", "content": "跑測試"}])
     assert d.verdict == "allow" and "使用者要求跑測試" in d.reason
     assert used == [(5, 2)]
@@ -228,7 +228,7 @@ async def test_classifier_timeout_falls_back_to_ask(tmp_path):
             yield ev.TextDelta(text="ALLOW")
 
     e = eng(tmp_path, "auto")
-    e.classifier = PermissionClassifier(Slow(), timeout=0.05)
+    e.engine.classifier = PermissionClassifier(Slow(), timeout=0.05)
     d = await e.check_async(_tool("Bash"), {"command": "make"})
     assert d.verdict == "ask" and "分類器失敗" in d.reason
 
@@ -236,7 +236,7 @@ async def test_classifier_timeout_falls_back_to_ask(tmp_path):
 @pytest.mark.asyncio
 async def test_classifier_unparsable_output_asks(tmp_path):
     e = eng(tmp_path, "auto")
-    e.classifier = PermissionClassifier(ScriptedClassifierModel("我不確定"), timeout=5)
+    e.engine.classifier = PermissionClassifier(ScriptedClassifierModel("我不確定"), timeout=5)
     d = await e.check_async(_tool("Bash"), {"command": "make"})
     assert d.verdict == "ask" and "分類器失敗" in d.reason
 
@@ -249,12 +249,11 @@ def make_app(tmp_path, mode="default"):
     from rich.console import Console
 
     perms = eng(tmp_path, mode)
-    ctx = AgentContext(workdir=tmp_path, model=FakeModel(), permissions=perms)
+    ctx = make_agent(tmp_path, FakeModel(), permissions=perms, session=Session.create(tmp_path, persist=False))
     ctx.use_project(ProjectContext.load(tmp_path))
     ctx.use_tasks(TaskStore.for_workdir(tmp_path, "test"), 0)
     console = Console(force_terminal=False, width=120, file=io.StringIO())
-    app = App(console=console, ctx=ctx, session=Session.create(tmp_path, persist=False),
-              renderer=Renderer(console), cfg=None)
+    app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=None)
     return app, console
 
 
@@ -267,11 +266,11 @@ async def test_mode_command_lists_six_modes(tmp_path):
     for m in MODES:
         assert m in text_out
     await dispatch("/mode dontAsk", app)
-    assert app.ctx.permissions.mode == "dontAsk"
+    assert app.agent.config.mode == "dontAsk"
     await dispatch("/mode bypass", app)          # 舊名稱仍可用
-    assert app.ctx.permissions.mode == "bypassPermissions"
+    assert app.agent.config.mode == "bypassPermissions"
     await dispatch("/mode nope", app)
-    assert app.ctx.permissions.mode == "bypassPermissions"
+    assert app.agent.config.mode == "bypassPermissions"
 
 
 @pytest.mark.asyncio
@@ -279,15 +278,15 @@ async def test_build_restores_the_mode_before_plan(tmp_path):
     """/build 要還原 /plan 之前的模式，不會一律掉回 default。"""
     app, console = make_app(tmp_path, mode="auto")
     await dispatch("/plan 做點事", app)
-    assert app.ctx.permissions.mode == "plan"
-    assert app.ctx.permissions.pre_plan_mode == "auto"
+    assert app.agent.config.mode == "plan"
+    assert app.agent.config.pre_plan_mode == "auto"
     await dispatch("/build 開始", app)
-    assert app.ctx.permissions.mode == "auto"
-    assert app.ctx.permissions.pre_plan_mode is None
+    assert app.agent.config.mode == "auto"
+    assert app.agent.config.pre_plan_mode is None
     # 沒走 /plan 直接 /build：模式不動
     app2, _ = make_app(tmp_path, mode="acceptEdits")
     await dispatch("/build 開始", app2)
-    assert app2.ctx.permissions.mode == "acceptEdits"
+    assert app2.agent.config.mode == "acceptEdits"
 
 
 @pytest.mark.asyncio
@@ -308,10 +307,10 @@ async def test_auto_mode_agent_loop_end_to_end(tmp_path):
     (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
     model = FakeModel(call("Bash", {"command": "pip install x"}, id_="t1"), text("done"))
     perms = eng(tmp_path, "auto")
-    perms.classifier = StubClassifier("allow", "使用者要裝套件")
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=perms)
-    s = Session.create(tmp_path)
-    events = [e async for e in query("裝 httpx", ctx=ctx, session=s)]
+    perms.engine.classifier = StubClassifier("allow", "使用者要裝套件")
+    ctx = make_agent(tmp_path, model, permissions=perms, session=Session.create(tmp_path))
+    s = ctx.scope.session
+    events = [e async for e in query("裝 httpx", ctx)]
     decisions = [e for e in events if isinstance(e, ev.PermissionDecision)]
     assert [(d.verdict, d.source) for d in decisions] == [("allow", "classifier")]
     assert isinstance(events[-1], ev.Done)

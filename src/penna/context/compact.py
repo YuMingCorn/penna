@@ -67,7 +67,7 @@ class WindowPolicy:
     summary_cap: int
 
 
-@dataclass
+@dataclass(frozen=True)
 class CompactionConfig:
     clear_at: int = 64_000
     summarize_at: int = 100_000

@@ -9,11 +9,11 @@ import pytest
 from penna.runtime import events as ev
 from penna.context.project import (ProjectContext, expand_imports, instruction_paths, parse_frontmatter,
                                    render_instructions, InstructionFile)
-from penna.runtime.loop import AgentContext, PermissionResult, query
-from penna.permission.engine import PermissionEngine
+from penna.runtime.loop import PermissionResult, query
 from penna.context.session import Session
 
 from .fake import FakeModel, call, text
+from .agent_factory import make_agent
 
 
 @pytest.fixture
@@ -89,9 +89,9 @@ async def test_skill_listed_in_prompt_and_loaded_by_tool(tree):
     assert list(project.skills) == ["release"] and "description" in project.errors[0]
 
     model = FakeModel(call("Skill", {"name": "release"}), call("Skill", {"name": "nope"}, "c2"), text("ok"))
-    ctx = AgentContext(workdir=repo, model=model, permissions=PermissionEngine(repo))
+    ctx = make_agent(repo, model, session=Session.create(repo))
     ctx.use_project(project)
-    events = [e async for e in query("發版", ctx=ctx, session=Session.create(repo))]
+    events = [e async for e in query("發版", ctx)]
     sys_prompt = model.requests[0][0]["content"]
     assert "- release: 發版流程（專案版）" in sys_prompt and "舊版內容" not in sys_prompt
     results = [e for e in events if isinstance(e, ev.ToolResult)]
@@ -111,7 +111,7 @@ async def test_memory_write_read_and_index_in_next_turn(tree):
         call("Memory", {"command": "read", "name": "test-runner"}, "c3"),
         call("Memory", {"command": "write", "name": "Bad Name", "description": "x", "content": "y"}, "c4"),
         text("記住了"))
-    ctx = AgentContext(workdir=repo, model=model, permissions=PermissionEngine(repo))
+    ctx = make_agent(repo, model, session=Session.create(repo))
     ctx.use_project(project)
     asked = []
 
@@ -119,7 +119,7 @@ async def test_memory_write_read_and_index_in_next_turn(tree):
         asked.append(req.args["command"])
         return PermissionResult(True)
 
-    events = [e async for e in query("記住用 pytest", ctx=ctx, session=Session.create(repo), can_use_tool=answer)]
+    events = [e async for e in query("記住用 pytest", ctx, can_use_tool=answer)]
     assert asked == ["write", "write"]     # list / read 不用問
     idx = (repo / ".agent/memory/MEMORY.md").read_text(encoding="utf-8")
     assert "- [test-runner](test-runner.md) — 這個專案用 pytest -q" in idx
@@ -134,9 +134,9 @@ async def test_memory_write_read_and_index_in_next_turn(tree):
 async def test_memory_update_and_delete_keep_index_clean(tree):
     home, repo, _ = tree
     project = ProjectContext.load(repo, home)
-    ctx = AgentContext(workdir=repo, model=FakeModel(), permissions=PermissionEngine(repo, mode="bypass"))
+    ctx = make_agent(repo, FakeModel(), mode="bypass")
     ctx.use_project(project)
-    mem = ctx.tools.get("Memory")
+    mem = ctx.scope.tools.get("Memory")
     from penna.tools.base import ToolContext
     tctx = ToolContext(repo, "lead", None)
     await mem.run({"command": "write", "name": "a", "description": "v1", "content": "x"}, tctx)

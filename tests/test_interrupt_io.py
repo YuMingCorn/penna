@@ -29,20 +29,21 @@ from penna.cli.input_layer import InputRouter
 from penna.cli.render import Renderer
 from penna.context.session import INTERRUPTED, Session
 from penna.permission.engine import PermissionEngine
-from penna.runtime.loop import AgentContext, PermissionResult, query
+from penna.runtime.loop import PermissionResult, query
 from penna.task.worktree import WorktreeManager
 from penna.task.store import TaskStore
 from penna.tools.shell import current_shell
 
 from .fake import FakeModel, call, text
 from .interrupt_helpers import Gate, assert_clean_teardown, assert_valid_history, cancel_at
+from .agent_factory import make_agent
 
 pytestmark = pytest.mark.asyncio
 
 
 def run_query(prompt: str, ctx, session, can_use_tool=None) -> asyncio.Task:
     async def drain():
-        return [e async for e in query(prompt, ctx=ctx, session=session, can_use_tool=can_use_tool)]
+        return [e async for e in query(prompt, ctx, can_use_tool=can_use_tool)]
     return asyncio.create_task(drain())
 
 
@@ -58,8 +59,8 @@ async def test_cancel_while_waiting_for_permission_answer_keeps_next_line_as_pro
     baseline = set(asyncio.all_tasks())
     target = tmp_path / "must_not_exist.txt"
     model = FakeModel(call("Write", {"file_path": str(target), "content": "x"}, "c1"), text("never reached"))
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine.from_strings(tmp_path, "default"))
-    session = Session.create(tmp_path)
+    ctx = make_agent(tmp_path, model, mode="default", session=Session.create(tmp_path))
+    session = ctx.scope.session
 
     console = Console(file=io.StringIO(), force_terminal=False, width=120)
     router = InputRouter(console, force_fallback=True)
@@ -160,9 +161,8 @@ async def test_cancel_running_bash_kills_whole_process_tree(tmp_path):
     pid_files = [tmp_path / "parent.pid", tmp_path / "child.pid"]
     command = shell_command(sys.executable, str(tmp_path / "parent.py"), str(tmp_path))
     model = FakeModel(call("Bash", {"command": command}, "c1"), text("never reached"))
-    ctx = AgentContext(workdir=tmp_path, model=model,
-                       permissions=PermissionEngine.from_strings(tmp_path, "default", allow=["Bash"]))
-    session = Session.create(tmp_path)
+    ctx = make_agent(tmp_path, model, mode="default", permissions=PermissionEngine.from_strings(allow=["Bash"]), session=Session.create(tmp_path))
+    session = ctx.scope.session
     pids: list[int] = []
     try:
         gate = Gate()
@@ -249,11 +249,10 @@ async def test_cancel_during_worktree_merge_thread_reports_what_git_did(tmp_path
     mgr._git = seam
 
     model = FakeModel(call("MergeTaskWorktree", {"taskId": task_rec.id}, "c1"), text("never reached"))
-    ctx = AgentContext(workdir=tmp_path, model=model,
-                       permissions=PermissionEngine.from_strings(tmp_path, "default"))
+    ctx = make_agent(tmp_path, model, mode="default", session=Session.create(tmp_path))
     ctx.use_tasks(store, 0)
     ctx.use_worktrees(mgr)
-    session = Session.create(tmp_path)
+    session = ctx.scope.session
 
     async def allow(req):
         return PermissionResult(True)

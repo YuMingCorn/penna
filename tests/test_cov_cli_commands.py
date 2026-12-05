@@ -26,19 +26,19 @@ from penna.cli.commands import App, Result, dispatch, help_text
 from penna.context.config import Config
 from penna.context.project import ProjectContext
 from penna.cli.input_layer import FALLBACK_NOTICE, Choice, InputRouter, _match_choice
-from penna.runtime.loop import AgentContext
 from penna.tools.mcp import MCPManager
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
-from penna.permission.engine import PermissionEngine
 from penna.permission.trust import Trust
 from penna.cli.render import Renderer
 from penna.context.session import Session, sessions_dir
 from penna.context.settings import local_settings_path
 from penna.task.store import TaskStore
 from penna.task.worktree import WorktreeManager
+from penna.context.config import LoadedEnv
 
 from .fake import FakeModel, text
+from .agent_factory import make_agent, scoped_engine
 
 _BOX_CHARS = set("│─═┌┐└┘├┤╭╮╰╯")
 
@@ -62,14 +62,13 @@ def make_cfg(workdir: Path, **over) -> Config:
 def make_app(tmp_path: Path, model=None, *, persist: bool = False, input_layer=None,
              cfg: Config | None = None) -> App:
     model = model if model is not None else FakeModel()
-    perms = PermissionEngine.from_strings(tmp_path, "default")
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=perms)
+    perms = scoped_engine(tmp_path, "default")
+    ctx = make_agent(tmp_path, model, mode="default", permissions=perms, session=Session.create(tmp_path, persist=persist))
     ctx.use_project(ProjectContext.load(tmp_path))
     ctx.use_tasks(TaskStore.for_workdir(tmp_path, "test"), 0)
-    session = Session.create(tmp_path, persist=persist)
+    session = ctx.scope.session
     console = Console(force_terminal=False, width=160, file=io.StringIO())
-    return App(console=console, ctx=ctx, session=session, renderer=Renderer(console),
-               cfg=cfg or make_cfg(tmp_path), input_layer=input_layer)
+    return App(console=console, agent=ctx, renderer=Renderer(console), cfg=cfg or make_cfg(tmp_path), input_layer=input_layer)
 
 
 def out(app: App) -> str:
@@ -166,14 +165,14 @@ async def test_status_shows_model_mode_and_context(tmp_path):
 @pytest.mark.asyncio
 async def test_usage_and_tokens_alias_include_per_agent_ledger(tmp_path):
     app = make_app(tmp_path)
-    u = app.ctx.usage
-    u.call("lead", 1200, 300)
-    u.turn("lead", {"prompt_tokens": 1200, "completion_tokens": 300}, turns=1, tool_calls=2, duration_s=1.0,
+    u = app.agent.scope.usage
+    u.call(1200, 300)
+    u.turn({"prompt_tokens": 1200, "completion_tokens": 300}, turns=1, tool_calls=2, duration_s=1.0,
            stop_reason="end_turn")
-    u.request("lead", {"prompt_tokens": 1200, "completion_tokens": 300, "last_prompt_tokens": 1200}, 1,
+    u.request({"prompt_tokens": 1200, "completion_tokens": 300, "last_prompt_tokens": 1200}, 1,
               "end_turn", duration_s=2.5)
-    u.call("classifier", 50, 5)
-    u.call("worker-1", 400, 100)
+    u.child("classifier").call(50, 5)
+    u.child("worker-1").call(400, 100)
     await dispatch("/tokens", app)
     o = out(app)
     assert "依 agent" in o
@@ -194,9 +193,9 @@ async def test_usage_single_agent_has_no_breakdown(tmp_path):
 async def test_context_lists_blocks_roles_thinking_and_sources(tmp_path):
     (tmp_path / "AGENTS.md").write_text("# 專案說明\n用繁體中文。\n", encoding="utf-8")
     app = make_app(tmp_path)
-    app.session.append({"role": "user", "content": "你好"})
-    app.session.append({"role": "assistant", "content": "嗨", "_thinking": "想一下"})
-    app.ctx.usage.compaction()
+    app.agent.scope.session.append({"role": "user", "content": "你好"})
+    app.agent.scope.session.append({"role": "assistant", "content": "嗨", "_thinking": "想一下"})
+    app.agent.scope.usage.compaction()
     await dispatch("/context", app)
     o = out(app)
     assert "依類別估計的 token 用量" in o
@@ -211,15 +210,15 @@ async def test_session_and_sessions_listing(tmp_path):
     await dispatch("/sessions", app)
     assert "還沒有對話存檔" in out(app)
 
-    app.session.append({"role": "user", "content": "存一下"})
+    app.agent.scope.session.append({"role": "user", "content": "存一下"})
     reset_out(app)
     await dispatch("/ls-sessions", app)
     o = out(app)
-    assert app.session.id in o and "← 目前" in o and "/resume <id>" in o
+    assert app.agent.scope.session.id in o and "← 目前" in o and "/resume <id>" in o
 
     reset_out(app)
     await dispatch("/session", app)
-    assert str(app.session.path) in out(app)
+    assert str(app.agent.scope.session.path) in out(app)
 
 
 @pytest.mark.asyncio
@@ -236,36 +235,36 @@ async def test_sessions_lists_only_recent_twenty(tmp_path):
 @pytest.mark.asyncio
 async def test_new_and_clear_reset_conversation(tmp_path):
     app = make_app(tmp_path, persist=True)
-    old_id = app.session.id
-    app.session.append({"role": "user", "content": "舊的"})
-    app.ctx.usage.call("lead", 10, 1)
+    old_id = app.agent.scope.session.id
+    app.agent.scope.session.append({"role": "user", "content": "舊的"})
+    app.agent.scope.usage.call(10, 1)
     await dispatch("/new", app)
-    assert app.session.id != old_id
-    assert app.session.messages == []
-    assert app.ctx.usage.totals()["prompt_tokens"] == 0
+    assert app.agent.scope.session.id != old_id
+    assert app.agent.scope.session.messages == []
+    assert app.agent.scope.usage.totals()["prompt_tokens"] == 0
     assert "目前對話" in out(app)
 
-    app.session.append({"role": "user", "content": "再來"})
+    app.agent.scope.session.append({"role": "user", "content": "再來"})
     await dispatch("/clear", app)
-    assert app.session.messages == []
+    assert app.agent.scope.session.messages == []
     assert "已清空" in out(app)
 
 
 @pytest.mark.asyncio
 async def test_resume_valid_invalid_and_missing_arg(tmp_path):
     app = make_app(tmp_path, persist=True)
-    app.session.append({"role": "user", "content": "第一段"})
-    first = app.session.id
+    app.agent.scope.session.append({"role": "user", "content": "第一段"})
+    first = app.agent.scope.session.id
     await dispatch("/new", app)
-    assert app.session.id != first
+    assert app.agent.scope.session.id != first
 
     await dispatch(f"/resume {first}", app)
-    assert app.session.id == first
-    assert len(app.session.messages) == 1
+    assert app.agent.scope.session.id == first
+    assert len(app.agent.scope.session.messages) == 1
 
     reset_out(app)
     await dispatch("/resume does-not-exist", app)
-    assert app.session.id == first
+    assert app.agent.scope.session.id == first
     assert out(app).strip()  # 印出找不到的錯誤
 
     reset_out(app)
@@ -281,18 +280,18 @@ async def test_resume_interactive_picker(tmp_path):
     await dispatch("/resume", app)
     assert "還沒有對話存檔" in out(app)
 
-    app.session.append({"role": "user", "content": "要接續的"})
-    target = app.session.id
+    app.agent.scope.session.append({"role": "user", "content": "要接續的"})
+    target = app.agent.scope.session.id
     await dispatch("/new", app)
-    assert app.session.id != target
+    assert app.agent.scope.session.id != target
     await drive(router, dispatch("/resume", app), "1")
-    assert app.session.id == target
+    assert app.agent.scope.session.id == target
 
     # EOF：維持目前對話
     router2 = PromptableRouter(None, force_fallback=True)
     app.input_layer = router2
     await drive(router2, dispatch("/resume", app), None)
-    assert app.session.id == target
+    assert app.agent.scope.session.id == target
 
 
 @pytest.mark.asyncio
@@ -301,29 +300,29 @@ async def test_compact_empty_with_extra_and_interactive(tmp_path):
     await dispatch("/compact", app)
     assert "還沒有對話可以壓縮" in out(app)
 
-    app.session.append({"role": "user", "content": "做點事"})
-    app.session.append({"role": "assistant", "content": "做完了"})
+    app.agent.scope.session.append({"role": "user", "content": "做點事"})
+    app.agent.scope.session.append({"role": "assistant", "content": "做完了"})
     await dispatch("/compact 保留路徑", app)
-    assert app.ctx.usage.compactions == 1
-    assert "保留路徑" in json.dumps(app.ctx.model.requests[-1], ensure_ascii=False)
+    assert app.agent.scope.usage.compactions == 1
+    assert "保留路徑" in json.dumps(app.agent.scope.model.requests[-1], ensure_ascii=False)
 
     router = PromptableRouter(None, force_fallback=True)
     app.input_layer = router
-    app.session.append({"role": "user", "content": "還有"})
+    app.agent.scope.session.append({"role": "user", "content": "還有"})
     await drive(router, dispatch("/compact", app), "3")
-    assert app.ctx.usage.compactions == 2
-    assert "保留測試結果與錯誤訊息" in json.dumps(app.ctx.model.requests[-1], ensure_ascii=False)
+    assert app.agent.scope.usage.compactions == 2
+    assert "保留測試結果與錯誤訊息" in json.dumps(app.agent.scope.model.requests[-1], ensure_ascii=False)
 
-    app.session.append({"role": "user", "content": "再一次"})
+    app.agent.scope.session.append({"role": "user", "content": "再一次"})
     await drive(router, dispatch("/compact", app), "4", "只留結論")
-    assert app.ctx.usage.compactions == 3
-    assert "只留結論" in json.dumps(app.ctx.model.requests[-1], ensure_ascii=False)
+    assert app.agent.scope.usage.compactions == 3
+    assert "只留結論" in json.dumps(app.agent.scope.model.requests[-1], ensure_ascii=False)
 
     # 選單 EOF → 不壓縮
     r2 = PromptableRouter(None, force_fallback=True)
     app.input_layer = r2
     await drive(r2, dispatch("/compact", app), None)
-    assert app.ctx.usage.compactions == 3
+    assert app.agent.scope.usage.compactions == 3
 
 
 @pytest.mark.asyncio
@@ -346,7 +345,7 @@ async def test_rewind_list_latest_and_by_id_restore_files(tmp_path):
     await dispatch("/rewind", app)
     assert "目前沒有任何檢查點快照" in out(app) and "不是 git repo" not in out(app)
 
-    mgr = app.ctx.checkpoints
+    mgr = app.agent.services.checkpoints
     cp1 = mgr.snapshot("first", 1)
     (repo / "a.txt").write_text("two\n", encoding="utf-8")
     cp2 = mgr.snapshot("", 2)
@@ -380,23 +379,23 @@ async def test_mode_list_valid_invalid_and_picker(tmp_path):
     assert "目前權限模式：default" in out(app)
 
     await dispatch("/mode acceptEdits", app)
-    assert app.ctx.permissions.mode == "acceptEdits"
+    assert app.agent.config.mode == "acceptEdits"
 
     reset_out(app)
     await dispatch("/mode bogus", app)
-    assert app.ctx.permissions.mode == "acceptEdits"
+    assert app.agent.config.mode == "acceptEdits"
     assert "bypassPermissions" in out(app)  # 錯誤後列出模式表
 
     router = PromptableRouter(None, force_fallback=True)
     app.input_layer = router
     await drive(router, dispatch("/mode", app), "plan")
-    assert app.ctx.permissions.mode == "plan"
+    assert app.agent.config.mode == "plan"
     await drive(router, dispatch("/mode", app), "")   # 預設 = 目前模式
-    assert app.ctx.permissions.mode == "plan"
+    assert app.agent.config.mode == "plan"
     r2 = PromptableRouter(None, force_fallback=True)
     app.input_layer = r2
     await drive(r2, dispatch("/mode", app), None)
-    assert app.ctx.permissions.mode == "plan"
+    assert app.agent.config.mode == "plan"
 
 
 @pytest.mark.asyncio
@@ -404,15 +403,15 @@ async def test_permissions_allow_deny_rules(tmp_path):
     app = make_app(tmp_path)
     await dispatch("/allow Bash(git *)", app)
     await dispatch("/deny Bash(rm *)", app)
-    assert [str(r) for r in app.ctx.permissions.session_allow] == ["Bash(git *)"]
-    assert "Bash(rm *)" in [str(r) for r in app.ctx.permissions.deny]
+    assert [str(r) for r in app.agent.services.permissions.session_allow] == ["Bash(git *)"]
+    assert "Bash(rm *)" in [str(r) for r in app.agent.services.permissions.deny]
 
     reset_out(app)
     await dispatch("/allow", app)
     await dispatch("/deny Bash(", app)
-    assert len(app.ctx.permissions.session_allow) == 1
+    assert len(app.agent.services.permissions.session_allow) == 1
 
-    app.ctx.permissions.local_settings = local_settings_path(tmp_path)
+    app.agent.services.permissions.local_settings = local_settings_path(tmp_path)
     reset_out(app)
     await dispatch("/perm", app)
     o = out(app)
@@ -427,7 +426,7 @@ async def test_tools_lists_registered_tools(tmp_path):
     app = make_app(tmp_path)
     await dispatch("/tools", app)
     o = out(app)
-    assert f"工具（{len(app.ctx.tools.names())} 個）" in o
+    assert f"工具（{len(app.agent.scope.tools.names())} 個）" in o
     assert "Read" in o and "唯讀" in o
 
 
@@ -465,7 +464,7 @@ async def test_model_without_pool_show_probe_and_switch(tmp_path):
     await dispatch("/model probe", app)
     assert "不支援引擎探測" in out(app)
     await dispatch("/model qwen-new", app)
-    assert app.ctx.model.name == "qwen-new"
+    assert app.agent.scope.model.name == "qwen-new"
     assert "已切換模型：qwen-new" in out(app)
 
 
@@ -478,7 +477,7 @@ async def test_model_add_route_switch_and_errors(tmp_path):
     reset_out(app)
     await dispatch("/model add fast1 127.0.0.1:9001 qwen-fast fast", app)
     assert "已新增節點 fast1" in out(app)
-    pool = app.ctx.model_pool
+    pool = app.agent.services.model_pool
     assert pool is not None and "fast1" in pool.models
     saved = json.loads(local_settings_path(tmp_path).read_text(encoding="utf-8"))
     assert "fast1" in json.dumps(saved)
@@ -500,8 +499,8 @@ async def test_model_add_route_switch_and_errors(tmp_path):
     pool.apply_window_settings()          # 節點自己的設定改了：重新放給模型
     reset_out(app)
     await dispatch("/model route lead fast1", app)
-    assert app.ctx.model is pool.models["fast1"]
-    assert app.ctx.window_tokens() == 32_000        # 視窗是節點的事實；不再改寫使用者的設定值 cfg.context_tokens
+    assert app.agent.scope.model is pool.models["fast1"]
+    assert app.agent.window_tokens() == 32_000        # 視窗是節點的事實；不再改寫使用者的設定值 cfg.context_tokens
     assert app.cfg.context_tokens == 100_000
     assert "已將角色 lead 分流至節點 fast1" in out(app) and "無法探測" in out(app)   # 探測不到（沒有伺服器）也要說
 
@@ -511,7 +510,7 @@ async def test_model_add_route_switch_and_errors(tmp_path):
     # 直接切換：<node>:<model>。subagent 明確分流到同一個節點，所以 lead 改用複製出來的自己的節點，subagent 的模型不變
     reset_out(app)
     await dispatch("/model fast1:qwen-other", app)
-    assert app.ctx.model.name == "qwen-other" and app.ctx.model is pool.models["fast1-lead"]
+    assert app.agent.scope.model.name == "qwen-other" and app.agent.scope.model is pool.models["fast1-lead"]
     assert "已切換模型：qwen-other（節點 fast1-lead）" in out(app) and "其他角色仍使用原節點的模型" in out(app)
     assert pool.for_role("subagent").name == "qwen-fast"
 
@@ -521,10 +520,10 @@ async def test_model_add_and_route_classifier_follow(tmp_path):
     from penna.model.classifier import PermissionClassifier
 
     app = make_app(tmp_path)
-    app.ctx.permissions.classifier = PermissionClassifier(app.ctx.model)
+    app.agent.services.permissions.classifier = PermissionClassifier(app.agent.scope.model)
     await dispatch("/model add cls 127.0.0.1:9002 judge low", app)
     await dispatch("/model route classifier cls", app)
-    assert app.ctx.permissions.classifier.model is app.ctx.model_pool.models["cls"]
+    assert app.agent.services.permissions.classifier.model is app.agent.services.model_pool.models["cls"]
 
 
 async def _start_stub(routes):
@@ -580,7 +579,7 @@ async def test_model_probe_with_pool_and_direct_engine(tmp_path, monkeypatch):
         await dispatch("/model probe", app)
         assert "引擎：vllm" in out(app) and "視窗：4096" in out(app)
 
-        app.ctx.model_pool = ModelPool.single(model)
+        app.agent.services.model_pool = ModelPool.single(model)
         await dispatch("/model add dead http://127.0.0.1:9/v1", app)
         reset_out(app)
         await dispatch("/model probe", app)
@@ -595,7 +594,7 @@ async def test_model_probe_with_pool_and_direct_engine(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_settings_show_ip_api_key_model_and_invalid(tmp_path):
     app = make_app(tmp_path)
-    app.ctx.permissions.local_settings = local_settings_path(tmp_path)
+    app.agent.services.permissions.local_settings = local_settings_path(tmp_path)
     await dispatch("/settings", app)
     o = out(app)
     assert "模型與端點設定" in o and "未掛載" in o and "http://127.0.0.1:8080/v1" in o
@@ -613,7 +612,7 @@ async def test_settings_show_ip_api_key_model_and_invalid(tmp_path):
     assert "****" in out(app)
 
     await dispatch("/settings model qwen-x", app)   # FakeModel 無 reconfigure → 直接改 name
-    assert app.cfg.model == "qwen-x" and app.ctx.model.name == "qwen-x"
+    assert app.cfg.model == "qwen-x" and app.agent.scope.model.name == "qwen-x"
     saved = json.loads(local_settings_path(tmp_path).read_text(encoding="utf-8"))
     assert saved["model"]["base_url"] == "http://10.1.2.3:8000/v1"
     assert saved["model"]["name"] == "qwen-x"
@@ -632,7 +631,7 @@ async def test_settings_reconfigures_real_model_and_shows_self_classifier(tmp_pa
 
     model = OpenAIModel(base_url="http://127.0.0.1:8080/v1", api_key="local", model="a")
     app = make_app(tmp_path, model)
-    app.ctx.permissions.classifier = PermissionClassifier(model)
+    app.agent.services.permissions.classifier = PermissionClassifier(model)
     await dispatch("/settings", app)
     assert "self（共用主模型）" in out(app)
     await dispatch("/settings url 127.0.0.1:9999", app)
@@ -645,22 +644,22 @@ async def test_settings_reconfigures_real_model_and_shows_self_classifier(tmp_pa
 @pytest.mark.asyncio
 async def test_language_show_set_and_picker(tmp_path):
     app = make_app(tmp_path)
-    app.ctx.language = ""
+    app.agent.reconfigure(language="")
     await dispatch("/language", app)
     assert "未設定" in out(app)
     await dispatch("/language English", app)
-    assert app.ctx.language == "English"
+    assert app.agent.config.language == "English"
 
     router = PromptableRouter(None, force_fallback=True)
     app.input_layer = router
     await drive(router, dispatch("/language", app), "3")
-    assert app.ctx.language == "日本語"
+    assert app.agent.config.language == "日本語"
     await drive(router, dispatch("/language", app), "5", "Deutsch")
-    assert app.ctx.language == "Deutsch"
+    assert app.agent.config.language == "Deutsch"
     await drive(router, dispatch("/language", app), "Français")   # 自由文字
-    assert app.ctx.language == "Français"
+    assert app.agent.config.language == "Français"
     await drive(router, dispatch("/language", app), "4")
-    assert app.ctx.language == ""
+    assert app.agent.config.language == ""
 
 
 @pytest.mark.asyncio
@@ -678,7 +677,7 @@ async def test_hooks_empty_and_loaded(tmp_path):
     app = make_app(tmp_path)
     await dispatch("/hooks", app)
     assert "沒有設定任何 hook" in out(app)
-    app.ctx.hooks.add_hook("before_tool", {"type": "command", "command": "echo hi"}, "Bash")
+    app.agent.services.hooks.add_hook("before_tool", {"type": "command", "command": "echo hi"}, "Bash")
     reset_out(app)
     await dispatch("/hooks", app)
     assert "before_tool" in out(app) and "[Bash]" in out(app) and "echo hi" in out(app)
@@ -687,11 +686,11 @@ async def test_hooks_empty_and_loaded(tmp_path):
 @pytest.mark.asyncio
 async def test_mcp_empty_status_and_reconnect(tmp_path):
     app = make_app(tmp_path)
-    app.ctx.mcp = None
+    app.agent.services.mcp = None
     await dispatch("/mcp", app)
     assert "尚未設定任何 MCP 伺服器" in out(app)
 
-    app.ctx.mcp = MCPManager({"off": {"disabled": True}, "broken": {}})
+    app.agent.services.mcp = MCPManager({"off": {"disabled": True}, "broken": {}})
     reset_out(app)
     await dispatch("/mcp status", app)
     o = out(app)
@@ -712,7 +711,7 @@ async def test_worktrees_disabled_and_empty(tmp_path):
     app = make_app(tmp_path)
     await dispatch("/worktrees", app)
     assert "worktree 功能已關閉" in out(app)
-    app.ctx.use_worktrees(WorktreeManager(tmp_path))
+    app.agent.use_worktrees(WorktreeManager(tmp_path))
     reset_out(app)
     await dispatch("/worktrees", app)
     assert "沒有任務 worktree（工作目錄不是 git repo）" in out(app)
@@ -722,7 +721,7 @@ async def test_worktrees_disabled_and_empty(tmp_path):
 async def test_worktrees_empty_in_git_repo(tmp_path):
     repo = git_repo(tmp_path)
     app = make_app(repo)
-    app.ctx.use_worktrees(WorktreeManager(repo))
+    app.agent.use_worktrees(WorktreeManager(repo))
     await dispatch("/worktrees", app)
     o = out(app)
     assert "沒有任務 worktree" in o and "不是 git repo" not in o
@@ -732,13 +731,13 @@ async def test_worktrees_empty_in_git_repo(tmp_path):
 async def test_tasks_renders_store(tmp_path):
     app = make_app(tmp_path)
     await dispatch("/tasks", app)
-    assert out(app).strip() == app.ctx.tasks.render().strip()
+    assert out(app).strip() == app.agent.services.tasks.render().strip()
 
 
 @pytest.mark.asyncio
 async def test_tasks_without_a_store_explains_instead_of_crashing(tmp_path):
     app = make_app(tmp_path)
-    app.ctx.tasks = None   # office 類型不載入任務清單
+    app.agent.services.tasks = None   # office 類型不載入任務清單
     await dispatch("/tasks", app)
     assert "沒有任務清單" in out(app)
     await dispatch("/status", app)
@@ -784,18 +783,18 @@ async def test_diff_truncates_long_output(tmp_path):
 @pytest.mark.asyncio
 async def test_plan_then_build_round_trip(tmp_path):
     app = make_app(tmp_path)
-    app.ctx.permissions.mode = "acceptEdits"
+    app.agent.reconfigure(mode="acceptEdits")
     res = await dispatch("/plan 重構 cli", app)
-    assert app.ctx.permissions.mode == "plan"
+    assert app.agent.config.mode == "plan"
     assert "重構 cli" in res.run_prompt and "/build" in res.run_prompt
-    plan_file = tmp_path / ".agent" / "plans" / f"{app.session.id}.md"
+    plan_file = tmp_path / ".agent" / "plans" / f"{app.agent.scope.session.id}.md"
     assert plan_file.is_file()
 
-    app.session.append({"role": "assistant", "content": "1. 改 cli.py\n2. 跑測試"})
-    app.session.append({"role": "user", "content": "再補細節"})
-    app.session.append({"role": "assistant", "content": INTERRUPTED_NOTE})   # 寫計畫時按了停止
+    app.agent.scope.session.append({"role": "assistant", "content": "1. 改 cli.py\n2. 跑測試"})
+    app.agent.scope.session.append({"role": "user", "content": "再補細節"})
+    app.agent.scope.session.append({"role": "assistant", "content": INTERRUPTED_NOTE})   # 寫計畫時按了停止
     res = await dispatch("/build", app)
-    assert app.ctx.permissions.mode == "acceptEdits"
+    assert app.agent.config.mode == "acceptEdits"
     assert "<approved-plan" in res.run_prompt and "改 cli.py" in res.run_prompt
     assert "改 cli.py" in plan_file.read_text(encoding="utf-8")
 
@@ -809,7 +808,7 @@ async def test_plan_default_prompt_and_build_back_to_default_with_checkpoint(tmp
     repo = git_repo(tmp_path)
     app = make_app(repo)
     from penna.permission.checkpoint import CheckpointManager
-    app.ctx.checkpoints = CheckpointManager(repo)
+    app.agent.services.checkpoints = CheckpointManager(repo)
     res = await dispatch("/plan", app)
     assert "根據目前對話的脈絡" in res.run_prompt
     res = await dispatch("/build", app)
@@ -831,14 +830,14 @@ async def test_menu_without_layer_lists_groups_and_with_layer_runs_choice(tmp_pa
     reset_out(app)
     # 「/allow <規則>」需要參數 → 再問一次
     await drive(router, dispatch("/menu", app), "/allow", "Bash(ls *)")
-    assert "Bash(ls *)" in [str(r) for r in app.ctx.permissions.session_allow]
+    assert "Bash(ls *)" in [str(r) for r in app.agent.services.permissions.session_allow]
     # 選 /exit → 回傳 exit
     res = await drive(router, dispatch("/menu", app), "/exit")
     assert res.exit is True
     # 參數留空 → 不執行
-    n = len(app.ctx.permissions.deny)
+    n = len(app.agent.services.permissions.deny)
     await drive(router, dispatch("/menu", app), "/deny", "")
-    assert len(app.ctx.permissions.deny) == n
+    assert len(app.agent.services.permissions.deny) == n
     r2 = PromptableRouter(None, force_fallback=True)
     app.input_layer = r2
     assert (await drive(r2, dispatch("/menu", app), None)) == Result()
@@ -1038,7 +1037,7 @@ def isolated_env(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     for k in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL", "AGENT_MODE", "AGENT_CLASSIFIER_MODEL",
               "AGENT_TRUST", "AGENT_WORKDIR", "AGENT_CONTEXT_TOKENS", "AGENT_TUI"):
         monkeypatch.delenv(k, raising=False)
@@ -1061,23 +1060,24 @@ def test_build_cli_overrides_beat_settings_and_nodes(isolated_env):
         "permissions": {"defaultMode": "acceptEdits", "allow": ["Bash(git *)"]},
     }), encoding="utf-8")
     console = _console()
-    ctx, session, cfg = build(parse_args(["--workdir", str(work), "--model", "cli-model", "--no-thinking"]),
+    ctx, cfg = build(parse_args(["--workdir", str(work), "--model", "cli-model", "--no-thinking"]),
                               console)
+    session = ctx.scope.session
     assert cfg.base_url == "http://10.0.0.1:8000/v1"
     assert cfg.api_key == "file-key"
     assert cfg.model == "cli-model"
     assert cfg.context_tokens == 50_000
     assert cfg.show_thinking is False
-    assert ctx.permissions.mode == "acceptEdits"
-    assert ctx.permissions.classifier is not None
-    assert ctx.model.name == "cli-model"
-    assert ctx.model_pool is not None and "default" in ctx.model_pool.models
+    assert ctx.config.mode == "acceptEdits"
+    assert ctx.services.permissions.classifier is not None
+    assert ctx.scope.model.name == "cli-model"
+    assert ctx.services.model_pool is not None and "default" in ctx.services.model_pool.models
     assert session.messages == []
 
-    ctx2, _s, cfg2 = build(parse_args(["--workdir", str(work), "--mode", "plan", "--base-url", "1.2.3.4:5",
+    ctx2, cfg2 = build(parse_args(["--workdir", str(work), "--mode", "plan", "--base-url", "1.2.3.4:5",
                                        "--api-key", "cli-key"]), console)
     assert cfg2.base_url == "http://1.2.3.4:5/v1" and cfg2.api_key == "cli-key"
-    assert ctx2.permissions.mode == "plan"
+    assert ctx2.config.mode == "plan"
 
 
 def test_build_model_nodes_routing_and_separate_classifier(isolated_env, monkeypatch):
@@ -1090,22 +1090,24 @@ def test_build_model_nodes_routing_and_separate_classifier(isolated_env, monkeyp
                              "nourl": {"model": "x"}},
                    "routing": {"lead": "big"}},
     }), encoding="utf-8")
-    ctx, _s, cfg = build(parse_args(["--workdir", str(work)]), _console())
-    pool = ctx.model_pool
+    ctx, cfg = build(parse_args(["--workdir", str(work)]), _console())
+    pool = ctx.services.model_pool
     assert set(pool.models) == {"big", "default"}      # 沒有位址的節點略過；一律補上 default
     assert pool.configs["big"].base_url == "http://10.0.0.2:8000/v1"
-    assert ctx.model is pool.models["big"] and ctx.model.name == "big-m"
-    assert ctx.permissions.classifier.model.name == "judge-model"
-    assert ctx.permissions.classifier.model is not ctx.model
+    assert ctx.scope.model is pool.models["big"] and ctx.scope.model.name == "big-m"
+    assert ctx.services.permissions.classifier.model.name == "judge-model"
+    assert ctx.services.permissions.classifier.model is not ctx.scope.model
 
 
 def test_build_resume_and_continue(isolated_env):
     work = isolated_env
     s = Session.create(work)
     s.append({"role": "user", "content": "舊對話"})
-    ctx, session, _cfg = build(parse_args(["--workdir", str(work), "--resume", s.id]), _console())
+    ctx, _cfg = build(parse_args(["--workdir", str(work), "--resume", s.id]), _console())
+    session = ctx.scope.session
     assert session.id == s.id and len(session.messages) == 1
-    _ctx, latest, _cfg = build(parse_args(["--workdir", str(work), "--continue"]), _console())
+    _ctx, _cfg = build(parse_args(["--workdir", str(work), "--continue"]), _console())
+    latest = _ctx.scope.session
     assert latest.id == s.id
     with pytest.raises(FileNotFoundError):
         build(parse_args(["--workdir", str(work), "--resume", "missing-id"]), _console())
@@ -1142,7 +1144,7 @@ def test_trust_gate_non_interactive_restricted_vs_flag(isolated_env, monkeypatch
 @pytest.mark.asyncio
 async def test_run_once_returns_done_and_end_turn(tmp_path):
     app = make_app(tmp_path, FakeModel(text("完成了")))
-    done = await run_once("做事", app.ctx, app.session, app.renderer, None)
+    done = await run_once("做事", app.agent, app.renderer, None)
     assert isinstance(done, ev.Done) and done.stop_reason == "end_turn"
     assert "完成了" in done.final_text
 
@@ -1268,25 +1270,26 @@ async def test_build_wires_role_sampling_skill_paths_and_post_edit_checks(isolat
         "skillPaths": ["vendor/skills"],
         "postEditChecks": [{"glob": "*.py", "command": command}],
     }), encoding="utf-8")
-    ctx, session, _cfg = build(parse_args(["--workdir", str(work)]), _console())
+    ctx, _cfg = build(parse_args(["--workdir", str(work)]), _console())
+    session = ctx.scope.session
 
-    pool = ctx.model_pool
-    assert ctx.model is pool.for_role("lead") and ctx.model.sampling.top_p == 0.95
-    assert pool.switch_role("lead", "default")[1] is ctx.model   # /model 換回同一個角色視圖，failover 仍認得
-    assert "vend" in ctx.project.skills
+    pool = ctx.services.model_pool
+    assert ctx.scope.model is pool.for_role("lead") and ctx.scope.model.sampling.top_p == 0.95
+    assert pool.switch_role("lead", "default")[1] is ctx.scope.model   # /model 換回同一個角色視圖，failover 仍認得
+    assert "vend" in ctx.services.project.skills
 
     # 對話中安裝的 Skill：重新載入後模型用 Skill 工具讀得到，工具也不重複
     src = work / "incoming" / "late"
     src.mkdir(parents=True)
     (src / "SKILL.md").write_text("---\nname: late\ndescription: added later\n---\nLATE BODY\n", encoding="utf-8")
     install_skills(str(work / "incoming"), work / ".agent" / "skills")
-    assert refresh_project(SimpleNamespace(ctx=ctx)) is True
-    assert ctx.tools.names().count("Skill") == 1
+    assert refresh_project(SimpleNamespace(agent=ctx)) is True
+    assert ctx.scope.tools.names().count("Skill") == 1
 
     fake = FakeModel(call("Skill", {"name": "vend"}), call("Skill", {"name": "late"}),
                      call("Write", {"file_path": "a.py", "content": "x = 1\n"}), text("好"))
-    ctx.model = fake
-    async for _ in query("做事", ctx=ctx, session=session):
+    ctx.scope.model = fake
+    async for _ in query("做事", ctx):
         pass
     results = [m["content"] for m in fake.requests[-1] if m.get("role") == "tool"]
     assert "VEND BODY" in results[0] and "LATE BODY" in results[1]

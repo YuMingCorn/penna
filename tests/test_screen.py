@@ -20,6 +20,7 @@ from penna.cli import app as cli_app
 from penna.cli.input_layer import Choice, InputRouter
 from penna.cli.screen import FullScreen, Transcript, wrap_fragments
 from penna.runtime import events as ev
+from .agent_factory import make_agent
 
 
 def plain(rows) -> list[str]:
@@ -316,7 +317,6 @@ async def test_cli_runs_a_prompt_in_fullscreen(tmp_path, monkeypatch):
     from penna.context.project import ProjectContext
     from penna.context.session import Session
     from penna.permission.engine import PermissionEngine
-    from penna.runtime.loop import AgentContext
 
     class _FakeModel:
         name = "local-qwen"
@@ -334,10 +334,10 @@ async def test_cli_runs_a_prompt_in_fullscreen(tmp_path, monkeypatch):
 
     cfg = Config.from_env()
     cfg.workdir, cfg.browser, cfg.context_tokens = tmp_path, False, 64_000
-    ctx = AgentContext(workdir=tmp_path, model=_FakeModel(), permissions=PermissionEngine(tmp_path, mode="dontAsk"))
+    ctx = make_agent(tmp_path, _FakeModel(), mode="dontAsk", session=Session.create(tmp_path, persist=False))
     ctx.use_project(ProjectContext.load(tmp_path))
-    sess = Session.create(tmp_path, persist=False)
-    monkeypatch.setattr(cli_app, "build", lambda args, console: (ctx, sess, cfg))
+    sess = ctx.scope.session
+    monkeypatch.setattr(cli_app, "build", lambda args, console: (ctx, cfg))
     monkeypatch.setattr(cli_app, "setup_windows_console", lambda: None)
     monkeypatch.setattr(cli_app, "wants_fullscreen", lambda args: True)
 

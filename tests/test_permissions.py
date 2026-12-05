@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from penna.permission.engine import PermissionEngine, parse_rule
+from penna.permission.engine import parse_rule
 from penna.context.settings import load_settings
 from penna.tools import default_tools
 
@@ -10,7 +10,7 @@ T = default_tools()
 
 
 def eng(tmp_path, mode="default", **kw):
-    return PermissionEngine.from_strings(tmp_path, mode, kw.get("allow", ()), kw.get("ask", ()), kw.get("deny", ()))
+    return scoped_engine(tmp_path, mode, kw.get("allow", ()), kw.get("ask", ()), kw.get("deny", ()))
 
 
 def v(e, tool, **args):
@@ -42,10 +42,10 @@ def test_modes(tmp_path):
     assert v(eng(tmp_path, "plan"), "Bash", command="make") == "deny"
     assert v(eng(tmp_path, "bypass"), "Bash", command="make") == "allow"
     assert v(eng(tmp_path, "bypass"), "Bash", command="sudo make") == "deny"
-    assert eng(tmp_path, "bypassPermissions").mode == "bypassPermissions"
-    assert eng(tmp_path, "bypass").mode == "bypassPermissions"   # 舊名稱仍是別名
-    assert eng(tmp_path, "dontAsk").mode == "dontAsk"
-    assert eng(tmp_path, "auto").mode == "auto"
+    assert eng(tmp_path, "bypassPermissions").at.mode == "bypassPermissions"
+    assert eng(tmp_path, "bypass").at.mode == "bypassPermissions"   # 舊名稱仍是別名
+    assert eng(tmp_path, "dontAsk").at.mode == "dontAsk"
+    assert eng(tmp_path, "auto").at.mode == "auto"
     with pytest.raises(ValueError):
         eng(tmp_path, "yolo")
 
@@ -105,6 +105,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 
 from penna.permission.engine import bash_outside_paths, is_read_only_bash, path_spec_matches
 from penna.context.settings import add_local_allow
+from .agent_factory import scoped_engine
 
 
 def test_abs_path_rule_is_drive_agnostic_on_windows(tmp_path):
@@ -162,7 +163,7 @@ def test_always_suggests_prefix_rules(tmp_path):
 def test_always_persists_to_local_settings(tmp_path):
     from penna.context.settings import load_settings, local_settings_path
     e = eng(tmp_path)
-    e.local_settings = local_settings_path(tmp_path)
+    e.engine.local_settings = local_settings_path(tmp_path)
     assert v(e, "Bash", command="git commit -m a") == "ask"
     e.remember(T.get("Bash"), {"command": "git commit -m a"})
     assert v(e, "Bash", command="git commit -m other") == "allow"
@@ -279,7 +280,7 @@ class _AllowAll:
 async def test_auto_mode_never_hands_protected_files_to_the_classifier(tmp_path):
     """分類器是模型，會被提示注入說服：.git/hooks、AGENTS.md 這類檔案一定問使用者。"""
     e = eng(tmp_path, mode="auto")
-    e.classifier = _AllowAll()
+    e.engine.classifier = _AllowAll()
     ordinary = await e.check_async(T.get("Write"), {"file_path": "report.txt", "content": "x"})
     assert ordinary.verdict == "allow"
     for name in (".git/hooks/pre-commit", "AGENTS.md", ".agent/settings.json"):

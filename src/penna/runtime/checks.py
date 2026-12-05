@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..context.config import ChildEnv
 from ..tools.shell import LINGER_SECONDS, collect, decode, spawn
 
 DEFAULT_TIMEOUT = 60
@@ -60,13 +61,13 @@ def parse_checks(entries: list[tuple[str, Any]]) -> tuple[list[EditCheck], list[
 SAFE_PATH_RX = re.compile(r"[\w./ @+,=#()\[\]-]+")
 
 
-async def _run(check: EditCheck, rel: str, workdir: Path) -> str:
+async def _run(check: EditCheck, rel: str, workdir: Path, child_env: ChildEnv) -> str:
     """跑一個檢查；通過回傳空字串，失敗或逾時回傳給模型看的說明。"""
     if "{file}" in check.command and not SAFE_PATH_RX.fullmatch(rel):
         return f"[check] 略過 {check.command}：檔名 {rel!r} 含 shell 特殊字元，不放進指令執行"
     command = check.command.replace("{file}", f'"./{rel}"')   # ./ 開頭：檔名以 - 開頭時不會被當成選項
     try:
-        proc, tree = await spawn(command, workdir)
+        proc, tree = await spawn(command, workdir, env=child_env.build())
     except OSError as e:
         return f"[check] {command}: 無法執行（{e}）"
     res = await collect(proc, tree, check.timeout)   # 結束時一律收掉整棵行程樹
@@ -86,8 +87,9 @@ def edit_check_timeout(checks: list[EditCheck]) -> int:
     return math.ceil(max((c.timeout for c in checks), default=0) + 3 * LINGER_SECONDS) + 5
 
 
-def edit_check_hook(checks: list[EditCheck], workdir: Path):
-    """after_edit hook：對剛寫入的檔案跑符合的檢查（同一個檔案的檢查並行），回傳失敗的輸出。"""
+def edit_check_hook(checks: list[EditCheck], workdir: Path, child_env: ChildEnv):
+    """after_edit hook：對剛寫入的檔案跑符合的檢查（同一個檔案的檢查並行），回傳失敗的輸出。
+    child_env 是檢查指令的子程序環境變數規則（.env 帶進來的金鑰不傳給它）。"""
     root = Path(workdir).resolve()
 
     async def post_edit_checks(payload: dict) -> str | None:
@@ -99,7 +101,7 @@ def edit_check_hook(checks: list[EditCheck], workdir: Path):
             rel = path.resolve().relative_to(root).as_posix()
         except ValueError:
             return None   # 工作目錄外的檔案不歸專案的檢查管
-        results = await asyncio.gather(*(_run(c, rel, root) for c in checks if c.applies_to(rel)))
+        results = await asyncio.gather(*(_run(c, rel, root, child_env) for c in checks if c.applies_to(rel)))
         failed = [r for r in results if r]
         return "\n\n".join(failed) or None
 

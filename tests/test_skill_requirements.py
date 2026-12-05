@@ -42,7 +42,7 @@ def dirs(tmp_path):
 
 def _app_for(home: Path, work: Path):
     app, console = make_app(work)
-    app.ctx.use_project(ProjectContext.load(work, home))
+    app.agent.use_project(ProjectContext.load(work, home))
     return app, console
 
 
@@ -61,8 +61,8 @@ async def test_skill_for_another_platform_is_left_out_of_the_index(dirs):
     _skill(work, "here", "本平台可用", f"platforms: {here}\n")
     _skill(work, "elsewhere", "只給其他平台", f"platforms: {OTHER[here]}\n")
     app, _ = _app_for(home, work)
-    assert _listed(app.ctx.system_prompt()) == {"plain", "here"}
-    labels = dict(app.ctx.project.section_texts())
+    assert _listed(app.agent.system_prompt()) == {"plain", "here"}
+    labels = dict(app.agent.services.project.section_texts())
     assert "Skill 清單（2 個）" in labels
 
 
@@ -98,10 +98,10 @@ async def test_skill_needing_a_tool_appears_once_the_tool_is_registered(dirs):
     _skill(work, "browse", "要用瀏覽器", "requires-tools: [Browser]\n")
     _skill(work, "shell", "要用 Bash", "requires-tools: bash\n")   # 工具名稱不分大小寫
     app, _ = _app_for(home, work)
-    assert "Bash" in app.ctx.tools.names()
-    assert _listed(app.ctx.system_prompt()) == {"shell"}
-    app.ctx.tools.add(gated_tool("Browser"))   # 例如 MCP 伺服器之後才啟動
-    assert _listed(app.ctx.system_prompt()) == {"browse", "shell"}
+    assert "Bash" in app.agent.scope.tools.names()
+    assert _listed(app.agent.system_prompt()) == {"shell"}
+    app.agent.scope.tools.add(gated_tool("Browser"))   # 例如 MCP 伺服器之後才啟動
+    assert _listed(app.agent.system_prompt()) == {"browse", "shell"}
 
 
 async def test_unindented_block_list_of_required_tools(dirs):
@@ -110,14 +110,14 @@ async def test_unindented_block_list_of_required_tools(dirs):
     project = ProjectContext.load(work, home)
     assert project.skills["x"].requires_tools == ("Bash", "NoSuchTool")
     app, _ = _app_for(home, work)
-    assert _listed(app.ctx.system_prompt()) == set()
+    assert _listed(app.agent.system_prompt()) == set()
 
 
 async def test_underscore_spelling_of_requires_tools_is_accepted(dirs):
     home, work = dirs
     _skill(work, "x", "底線寫法", "requires_tools: NoSuchTool\n")
     app, _ = _app_for(home, work)
-    assert _listed(app.ctx.system_prompt()) == set()
+    assert _listed(app.agent.system_prompt()) == set()
 
 
 async def test_project_still_overrides_personal_even_when_the_project_skill_is_not_listed(dirs):
@@ -126,8 +126,8 @@ async def test_project_still_overrides_personal_even_when_the_project_skill_is_n
     _skill(home, "deploy", "個人版，任何平台")
     _skill(work, "deploy", "專案版，只給其他平台", f"platforms: {OTHER[here]}\n")
     app, _ = _app_for(home, work)
-    assert app.ctx.project.skills["deploy"].source == "project"
-    assert _listed(app.ctx.system_prompt()) == set()
+    assert app.agent.services.project.skills["deploy"].source == "project"
+    assert _listed(app.agent.system_prompt()) == set()
 
 
 async def test_user_can_still_load_an_unlisted_skill_by_name(dirs):

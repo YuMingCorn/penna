@@ -126,7 +126,7 @@ def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None
                   with_mode: bool = True) -> list[tuple[str, str]]:
     """系統提示拆成 (區塊名稱, 文字)，給 /context 逐區塊估 token。
     `build_system_prompt` 就是把它們用空行串起來，所以兩者的輸出逐字相同。
-    with_mode=False：不含權限模式區塊。AgentContext 還要在後面接專案上下文與工具目錄，模式區塊由它放到最後。"""
+    with_mode=False：不含權限模式區塊。Agent 還要在後面接專案上下文與工具目錄，模式區塊由它放到最後。"""
     shell = shell or current_shell()
     language = DEFAULT_LANGUAGE if language is None else language
     # office 使用者的電腦不一定有 python 在 PATH：給 penna 自己的直譯器（有標準函式庫的 decimal、csv）

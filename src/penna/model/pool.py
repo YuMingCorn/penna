@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from typing import AsyncIterator
 
 from ..runtime import events as ev
-from ..context.config import normalize_base_url
+from ..context.config import ChildEnv, normalize_base_url
 from ..model.client import OpenAIModel
 from ..model.dialect import AUTO, EngineProbe, parse_engine
 from ..model.endpoint import wire
@@ -324,7 +324,9 @@ class ModelPool:
         global_concurrency: int | None = None,
         window_setting: int | None = None,
         clock: Callable[[], float] = time.monotonic,
+        child_env: ChildEnv | None = None,
     ) -> None:
+        self.child_env = child_env if child_env is not None else ChildEnv()   # 節點的金鑰登記在這裡：子程序的環境變數不帶它們
         self.clock = clock   # 斷路器的時鐘（單調）；測試換成假的，不用睡覺
         self._breakers: dict[str, CircuitBreaker] = {}
         self.late_notices: list[ev.Notice] = []   # 不在串流裡產生的通知（輔助呼叫的備援與斷路器）；loop 每一輪開始時取走
@@ -349,6 +351,13 @@ class ModelPool:
             self.routing.lead = next(iter(self.configs))
         self.wire()
         self.apply_window_settings()
+        self.register_credentials()
+
+    def register_credentials(self) -> None:
+        """把每個節點模型（含 attach 的）目前的 api_key 登記進 ChildEnv；建立、換金鑰（/config set api_key）之後呼叫。
+        測試用的假模型沒有 api_key，略過。"""
+        for m in [*self.models.values(), *self.attached]:
+            self.child_env.register_credential(getattr(m, "api_key", None))
 
     def apply_window_settings(self) -> None:
         """把使用者設的視窗放給每個節點的模型：節點自己的 context_tokens 勝過全域的設定，兩者都沒有就是 None（交給探測與預設值）。
@@ -377,6 +386,7 @@ class ModelPool:
         """讓節點表以外的模型（例如專用的分類器模型）也依 base_url 加入共用。"""
         self.attached.append(model)
         self.wire()
+        self.register_credentials()
         return model
 
     def _node_sampling(self, cfg: ModelNodeConfig) -> Sampling:
@@ -416,8 +426,8 @@ class ModelPool:
                 m.repetition_config = replace(cfg)
 
     @classmethod
-    def single(cls, model: OpenAIModel, *, name: str = "default",
-               context_tokens: int = 0, repetition_config: RepetitionConfig | None = None) -> "ModelPool":
+    def single(cls, model: OpenAIModel, *, name: str = "default", context_tokens: int = 0,
+               repetition_config: RepetitionConfig | None = None, child_env: ChildEnv | None = None) -> "ModelPool":
         cfg = ModelNodeConfig(
             name=name,
             base_url=getattr(model, "base_url", "http://127.0.0.1:8080/v1"),
@@ -429,12 +439,13 @@ class ModelPool:
             context_tokens=context_tokens,
         )
         return cls({name: cfg}, RoleRouting(lead=name), instances={name: model},
-                   repetition_config=repetition_config, global_concurrency=getattr(model, "global_concurrency", None))
+                   repetition_config=repetition_config, global_concurrency=getattr(model, "global_concurrency", None),
+                   child_env=child_env)
 
     @classmethod
     def from_settings(cls, settings, cfg, *, default_node: ModelNodeConfig | None = None,
                       repetition_config: RepetitionConfig | None = None,
-                      inline_tool_calls: bool = True) -> "ModelPool":
+                      inline_tool_calls: bool = True, child_env: ChildEnv | None = None) -> "ModelPool":
         """從設定檔與 cfg 建池。預設節點只由 default_node_config 決定（app 已經先算過就用 default_node 傳進來，
         避免算兩次），其他節點由設定檔的 models.nodes 逐筆解析；每個節點的模型都只由池的 _build_model 建立。"""
         pool_nodes: dict[str, ModelNodeConfig] = {}
@@ -479,6 +490,7 @@ class ModelPool:
             inline_tool_calls=inline_tool_calls,
             global_concurrency=cfg.max_concurrent_model_calls,
             window_setting=window_setting,
+            child_env=child_env,
         )
         pool.errors = errors
         return pool
@@ -542,6 +554,7 @@ class ModelPool:
         self.models[norm.name] = m
         self.wire()
         self.apply_window_settings()
+        self.register_credentials()
         return m
 
     def set_node_model(self, node_name: str, model_name: str) -> OpenAIModel:

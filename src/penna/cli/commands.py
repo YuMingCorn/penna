@@ -25,13 +25,14 @@ from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, DEFAULT_CONTEXT_TOKENS
                               Config, compaction_for, config_value, mask_url_password, profile_guards)
 from ..context.project import skill_command_message, skill_unmet
 from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
-from ..context.state import STATE, ReactiveStore, UIState
+from ..context.state import ReactiveStore, UIState
 from ..cli.input_layer import Choice
 from ..cli.panel import ConfigRow, SettingsPanel, rich_lines
 from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
 from ..runtime import events as ev
-from ..runtime.loop import INTERRUPTED_NOTE, AgentContext, compact_now
+from ..runtime.agent import Agent
+from ..runtime.loop import INTERRUPTED_NOTE, compact_now
 from ..permission.engine import MODES, MODE_LABELS, mode_table, normalize_mode, parse_rule
 from ..cli.render import ACCENT, Renderer, data_table, fmt_n, kv_table, section
 from ..cli.views import (context_grid, context_parts, effective_window, stats_view, status_view, usage_view,
@@ -43,27 +44,15 @@ from ..context.session import Session, sessions_dir
 class App:
     """指令能看到的一切（CLI 建好後交進來）。"""
     console: Console
-    ctx: AgentContext
-    session: Session
+    agent: Agent
     renderer: Renderer
-    cfg: object = None
+    cfg: Any = None
     input_layer: Any = None
 
     @property
     def ui_store(self) -> ReactiveStore[UIState] | None:
         """UI 狀態 store：與 Renderer 共用同一個，Renderer 更新、其他介面訂閱。"""
         return getattr(self.renderer, "ui_store", None)
-
-
-def sync_state(app: App) -> None:
-    """讓 STATE 反映目前的設定與即時物件（/mode、/language、/thinking、/model 只改 ctx 或 renderer）。"""
-    STATE.configure_from_config(app.cfg, session_id=getattr(app.session, "id", ""))
-    STATE.context_tokens = effective_window(app.ctx, app.cfg)   # configure_from_config 複製的是使用者設的值；生效的是節點的視窗
-    STATE.model = getattr(app.ctx.model, "name", "") or STATE.model
-    STATE.permission_mode = app.ctx.permissions.mode
-    STATE.language = app.ctx.language
-    STATE.max_turns = app.ctx.max_turns
-    STATE.show_thinking = getattr(app.renderer, "show_thinking", STATE.show_thinking)
 
 
 def repetition_config(cfg: Any, base: RepetitionConfig | None = None) -> RepetitionConfig:
@@ -91,9 +80,9 @@ class Result:
 def refresh_project(app: App) -> bool:
     """專案說明檔或 Skill 在磁碟上變了（/init、使用者手動編輯、penna skills add）就重新載入；有重新載入回傳 True。
     下一輪的系統提示就會用新內容。"""
-    if not app.ctx.project.is_stale():
+    if not app.agent.services.project.is_stale():
         return False
-    app.ctx.use_project(app.ctx.project.reloaded())
+    app.agent.use_project(app.agent.services.project.reloaded())
     return True
 
 
@@ -109,15 +98,16 @@ def _masked(key: str, value: Any) -> Any:
 
 def record_setting(app: App, scope: str, key: str, old: Any, new: Any, source: str) -> None:
     """把一次設定、權限模式或規則的改動寫進對話存檔與 trace。斜線指令與設定頁都在 agent 迴圈之外，
-    只有 app.session.record 這條路進得了 trace（和 skill_command_prompt 記 SkillLoaded 一樣）。
+    只有 app.agent.scope.session.record 這條路進得了 trace（和 skill_command_prompt 記 SkillLoaded 一樣）。
     scope：user / project / local 是寫進哪一層設定檔，session 是只有本次對話有效。"""
-    app.session.record(ev.SettingChanged(scope=scope, key=key, old=_masked(key, old), new=_masked(key, new),
+    app.agent.scope.session.record(ev.SettingChanged(scope=scope, key=key, old=_masked(key, old), new=_masked(key, new),
                                          source=source))
 
 
-def _set_mode(app: App, mode: str, source: str) -> None:
-    old = app.ctx.permissions.mode
-    app.ctx.permissions.mode = mode
+def _set_mode(app: App, mode: str, source: str, **also: Any) -> None:
+    """換權限模式（config 整個換掉）；also 是要同時換的其他設定，例如 pre_plan_mode。"""
+    old = app.agent.config.mode
+    app.agent.reconfigure(mode=mode, **also)
     record_setting(app, "session", "permission_mode", old, mode, source)
 
 
@@ -255,14 +245,14 @@ def _list_sessions(workdir: Path) -> list[Path]:
 @command("/sessions", "", "列出這個工作目錄的對話存檔", "session", aliases=("/ls-sessions",))
 def cmd_sessions(app: App, args: str) -> Result:
     c = app.console
-    d = sessions_dir(app.ctx.workdir)
-    files = _list_sessions(app.ctx.workdir)
+    d = sessions_dir(app.agent.scope.workdir)
+    files = _list_sessions(app.agent.scope.workdir)
     if not files:
         c.print("這個工作目錄還沒有對話存檔")
         return Result()
     c.print(f"對話存檔（{d}）：")
     for p in files[:20]:
-        mark = "← 目前" if p.stem == app.session.id else ""
+        mark = "← 目前" if p.stem == app.agent.scope.session.id else ""
         when = time.strftime("%m-%d %H:%M", time.localtime(p.stat().st_mtime))
         size = p.stat().st_size
         c.print(f"  {p.stem:<28} {when}  {size / 1024:.0f} KB  {mark}", soft_wrap=True)
@@ -273,21 +263,22 @@ def cmd_sessions(app: App, args: str) -> Result:
 
 
 async def _switch_session(app: App, new: Session, source: str) -> Result:
-    app.session = new
+    app.agent.scope.session = new
+    app.agent.scope.usage.reset()
     app.console.print(f"目前對話：{new.id}（{len(new.messages)} 則訊息）  {new.path}", soft_wrap=True)
     return Result()
 
 
 @command("/new", "", "展開新對話（保留舊存檔）", "session")
 async def cmd_new(app: App, args: str) -> Result:
-    app.ctx.usage.reset()
-    return await _switch_session(app, Session.create(app.ctx.workdir, persist=app.session.persist), "startup")
+    return await _switch_session(app, Session.create(app.agent.scope.workdir, persist=app.agent.scope.session.persist),
+                                 "startup")
 
 
 @command("/clear", "", "清空目前對話的上下文", "session")
 async def cmd_clear(app: App, args: str) -> Result:
-    app.session.replace([])
-    app.ctx.usage.reset()
+    app.agent.scope.session.replace([])
+    app.agent.scope.usage.reset()
     app.console.print("已清空目前對話的上下文（存檔仍保留在舊的 compact 紀錄之前）")
     return Result()
 
@@ -299,14 +290,14 @@ async def cmd_resume(app: App, args: str) -> Result:
         if not _can_prompt(app):
             app.console.print(Text("用法：/resume <id>（/sessions 看清單）", style="red"))
             return Result()
-        files = _list_sessions(app.ctx.workdir)[:20]
+        files = _list_sessions(app.agent.scope.workdir)[:20]
         if not files:
             app.console.print("這個工作目錄還沒有對話存檔")
             return Result()
         choices = []
         for i, p in enumerate(files, 1):
             when = time.strftime("%m-%d %H:%M", time.localtime(p.stat().st_mtime))
-            mark = "（目前）" if p.stem == app.session.id else ""
+            mark = "（目前）" if p.stem == app.agent.scope.session.id else ""
             choices.append(Choice(str(i), p.stem, f"{when}  {p.stat().st_size / 1024:.0f} KB{mark}", value=p.stem))
         try:
             target = (await app.input_layer.ask_choice("選擇要接續的對話存檔：", choices)).strip()
@@ -315,7 +306,7 @@ async def cmd_resume(app: App, args: str) -> Result:
         if not target:
             return Result()
     try:
-        s = Session.load(app.ctx.workdir, target)
+        s = Session.load(app.agent.scope.workdir, target)
     except FileNotFoundError as e:
         app.console.print(Text(str(e), style="red"))
         return Result()
@@ -324,7 +315,7 @@ async def cmd_resume(app: App, args: str) -> Result:
 
 @command("/compact", "[指示]", "立刻摘要壓縮目前對話", "session")
 async def cmd_compact(app: App, args: str) -> Result:
-    if not app.session.messages:
+    if not app.agent.scope.session.messages:
         app.console.print("還沒有對話可以壓縮")
         return Result()
     extra = args.strip()
@@ -347,26 +338,24 @@ async def cmd_compact(app: App, args: str) -> Result:
                 return Result()
         else:
             extra = picked
-    async for e in compact_now(app.ctx, app.session, extra=extra):
+    async for e in compact_now(app.agent, extra=extra):
         app.renderer.handle(e)
     return Result()
 
 
 def _plan_path(app: App) -> Path:
-    return app.ctx.workdir / ".agent" / "plans" / f"{app.session.id}.md"
+    return app.agent.scope.workdir / ".agent" / "plans" / f"{app.agent.scope.session.id}.md"
 
 
 @command("/plan", "[需求]", "切到 plan 模式並請模型提出計畫（唯讀，存檔至 .agent/plans/）", "plan")
 def cmd_plan(app: App, args: str) -> Result:
     """切到 plan 模式（唯讀）並請模型規劃，結果可持久化到 .agent/plans/<session>.md。"""
-    prev = app.ctx.permissions.mode
-    app.ctx.permissions.pre_plan_mode = prev
-    _set_mode(app, "plan", "/plan")
+    _set_mode(app, "plan", "/plan", pre_plan_mode=app.agent.config.mode)
     plan_file = _plan_path(app)
     plan_file.parent.mkdir(parents=True, exist_ok=True)
     ask = args.strip() or "根據目前對話的脈絡，提出接下來的執行計畫。"
     if not plan_file.exists():
-        plan_file.write_text(f"# Plan ({app.session.id})\n\nRequest: {ask}\n", encoding="utf-8")
+        plan_file.write_text(f"# Plan ({app.agent.scope.session.id})\n\nRequest: {ask}\n", encoding="utf-8")
     app.console.print(f"已切到 plan 模式（只讀；計畫檔：{plan_file}）")
     return Result(run_prompt=(
         f"(I switched to plan mode. Investigate read-only, then present a concrete plan for: {ask}\n"
@@ -385,8 +374,8 @@ INIT_GUIDE = (
 
 @command("/init", "[補充說明]", "掃描專案並寫出根目錄的 AGENTS.md（已存在時先列出修改並等你確認）", "plan")
 def cmd_init(app: App, args: str) -> Result:
-    target = app.ctx.workdir / "AGENTS.md"
-    guide = INIT_GUIDE.format(limit=app.cfg.instruction_max_chars, language=app.ctx.language or "English")
+    target = app.agent.scope.workdir / "AGENTS.md"
+    guide = INIT_GUIDE.format(limit=app.cfg.instruction_max_chars, language=app.agent.config.language or "English")
     extra = f"\nExtra instructions from the user: {args.strip()}" if args.strip() else ""
     if target.exists():
         app.console.print(f"{target} 已存在：模型會先列出要修改的內容，你確認後才寫入。")
@@ -404,24 +393,23 @@ async def cmd_build(app: App, args: str) -> Result:
     """離開 plan 模式，自動拍一張 pre-build 檢查點並照計畫實作。"""
     import asyncio
 
-    p = app.ctx.permissions
-    was_plan = p.mode == "plan"
+    cfg = app.agent.config
+    was_plan = cfg.mode == "plan"
     if was_plan:
-        back = p.pre_plan_mode or "default"
-        p.pre_plan_mode = None
-        _set_mode(app, back, "/build")
+        back = cfg.pre_plan_mode or "default"
+        _set_mode(app, back, "/build", pre_plan_mode=None)
         app.console.print(f"已切回 {back} 模式"
                           + ("（寫入類工具會再詢問）" if back == "default" else ""))
-    mgr = getattr(app.ctx, "checkpoints", None)
+    mgr = app.agent.services.checkpoints
     if mgr is not None:
-        cp = await asyncio.to_thread(mgr.snapshot, "pre-build", len(app.session.messages))
+        cp = await asyncio.to_thread(mgr.snapshot, "pre-build", len(app.agent.scope.session.messages))
         if cp is not None:
             app.console.print(Text(f"· 已建立 pre-build 檢查點 #{cp.id}（可用 /rewind {cp.id} 還原）", style="dim"))
     plan_file = _plan_path(app)
     has_assistant_plan = False
     if was_plan:
         # 只有在離開 plan 模式時，才把最後一則計畫回覆寫進計畫檔並附給 /build
-        for m in reversed(app.session.messages):
+        for m in reversed(app.agent.scope.session.messages):
             if m.get("role") == "assistant" and str(m.get("content") or "").strip() \
                     and m.get("content") != INTERRUPTED_NOTE:   # 寫計畫時按了停止：說明不是計畫
                 plan_file.parent.mkdir(parents=True, exist_ok=True)
@@ -447,7 +435,7 @@ def cmd_diff(app: App, args: str) -> Result:
     stat_only = args.strip().lower() in ("stat", "--stat", "-s")
     cmd = ["git", "diff", "--stat"] if stat_only else ["git", "diff"]
     try:
-        r = subprocess.run(cmd, cwd=str(app.ctx.workdir), capture_output=True, text=True,
+        r = subprocess.run(cmd, cwd=str(app.agent.scope.workdir), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=30)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
         c.print(Text(f"無法執行 git diff：{e}", style="red"))
@@ -473,7 +461,7 @@ def cmd_diff(app: App, args: str) -> Result:
 async def cmd_mcp(app: App, args: str) -> Result:
     """檢視或重新連線設定好的 MCP 伺服器。"""
     c = app.console
-    mgr = getattr(app.ctx, "mcp", None)
+    mgr = app.agent.services.mcp
     if mgr is None or not getattr(mgr, "configs", None):
         c.print("尚未設定任何 MCP 伺服器（可在 .agent/mcp.json 或 .agent/settings.json 新增 mcpServers）")
         return Result()
@@ -481,7 +469,7 @@ async def cmd_mcp(app: App, args: str) -> Result:
     parts = raw.split()
     if parts and parts[0].lower() in ("reconnect", "reload", "restart"):
         target = parts[1] if len(parts) > 1 else None
-        statuses = await mgr.reconnect(app.ctx.tools, name=target)
+        statuses = await mgr.reconnect(app.agent.scope.tools, name=target)
         for st in statuses:
             if st.connected:
                 c.print(Text(f"MCP {st.name} 已重新連線（{st.tool_count} 個延遲工具）", style="green"))
@@ -511,13 +499,13 @@ async def cmd_mode(app: App, args: str) -> Result:
             choices = [Choice(m, m, MODE_LABELS[m], value=m) for m in MODES]
             try:
                 want = (await app.input_layer.ask_choice("選擇權限模式：", choices,
-                                                         default=app.ctx.permissions.mode)).strip()
+                                                         default=app.agent.config.mode)).strip()
             except EOFError:
                 return Result()
             if not want:
                 return Result()
         else:
-            c.print(f"目前權限模式：{app.ctx.permissions.mode}")
+            c.print(f"目前權限模式：{app.agent.config.mode}")
             c.print(mode_table())
             return Result()
     try:
@@ -526,19 +514,20 @@ async def cmd_mode(app: App, args: str) -> Result:
         c.print(Text(str(e), style="red"))
         c.print(mode_table())
         return Result()
-    if mode in app.ctx.permissions.disabled_modes:
+    if mode in app.agent.services.permissions.disabled_modes:
         c.print(Text(f"{mode} 模式已被管理員停用", style="red"))
         return Result(error=True)
     _set_mode(app, mode, "/mode")
-    c.print(f"權限模式：{app.ctx.permissions.mode}")
+    c.print(f"權限模式：{app.agent.config.mode}")
     return Result()
 
 
 @command("/permissions", "", "列出權限模式與 allow / ask / deny 規則", "perm", aliases=("/perm", "/rules"))
 def cmd_permissions(app: App, args: str) -> Result:
-    p, c = app.ctx.permissions, app.console
-    c.print(f"權限模式：{p.mode}")
-    c.print(Text(f"  {MODE_LABELS[p.mode]}", style="dim"))
+    p, c = app.agent.services.permissions, app.console
+    mode = app.agent.config.mode
+    c.print(f"權限模式：{mode}")
+    c.print(Text(f"  {MODE_LABELS[mode]}", style="dim"))
     for label, rules in (("allow", p.allow), ("本次對話 allow", p.session_allow),
                          ("ask", p.ask), ("deny", p.deny)):
         c.print(f"  {label}：", end="")
@@ -564,21 +553,21 @@ def _add_permission_rule(app: App, raw: str, target: list, label: str, key: str,
 
 @command("/allow", "<規則>", "本次對話一律允許，例：/allow Bash(git *)", "perm")
 def cmd_allow(app: App, args: str) -> Result:
-    if app.ctx.permissions.managed_rules_only:
+    if app.agent.services.permissions.managed_rules_only:
         app.console.print(Text("管理員設定檔只允許它自己的 allow 規則，/allow 不會生效", style="red"))
         return Result(error=True)
-    return _add_permission_rule(app, args, app.ctx.permissions.session_allow, "一律允許", "permissions.allow", "/allow")
+    return _add_permission_rule(app, args, app.agent.services.permissions.session_allow, "一律允許", "permissions.allow", "/allow")
 
 
 @command("/deny", "<規則>", "本次對話一律拒絕，例：/deny Bash(rm *)", "perm")
 def cmd_deny(app: App, args: str) -> Result:
-    return _add_permission_rule(app, args, app.ctx.permissions.deny, "一律拒絕", "permissions.deny", "/deny")
+    return _add_permission_rule(app, args, app.agent.services.permissions.deny, "一律拒絕", "permissions.deny", "/deny")
 
 
 @command("/tools", "", "列出已註冊的工具", "perm")
 def cmd_tools(app: App, args: str) -> Result:
     c = app.console
-    tools = sorted(app.ctx.tools.tools.values(), key=lambda t: t.name)
+    tools = sorted(app.agent.scope.tools.tools.values(), key=lambda t: t.name)
     rows = [[t.name, "唯讀" if t.read_only else t.kind, t.description.splitlines()[0]] for t in tools]
     c.print(section(c, f"工具（{len(tools)} 個）",
                     data_table(["名稱", "種類", "說明"],
@@ -603,7 +592,6 @@ async def _reprobe_node(app: App, model: Any, *, expect: int = 0) -> None:
         return
     info = await refresh()
     fact = model.window
-    STATE.context_tokens = effective_window(app.ctx, app.cfg)
     if expect and info.healthy and info.window_pending:
         app.console.print(Text(f"· 新模型還沒載入；第一個回應之後 penna 會再讀一次實際的視窗（預期 {expect:,} tokens）", style="dim"),
                           soft_wrap=True)
@@ -700,7 +688,7 @@ async def _model_ctx(app: App, pool: Any, args: list[str]) -> Result:
     if n is None:
         c.print(Text(_CTX_USAGE, style="yellow"))
         return Result()
-    model = app.ctx.model
+    model = app.agent.scope.model
     dialect = getattr(model, "dialect", None)
     if dialect is None or not hasattr(model, "refresh_probe"):
         c.print(Text("目前模型不支援探測或設定上下文視窗", style="yellow"))
@@ -754,9 +742,9 @@ async def cmd_model(app: App, args: str) -> Result:
     from ..context.settings import local_settings_path, save_local_node, save_local_routing
 
     raw = args.strip()
-    pool = getattr(app.ctx, "model_pool", None)
+    pool = app.agent.services.model_pool
     c = app.console
-    path = app.ctx.permissions.local_settings or local_settings_path(app.ctx.workdir)
+    path = app.agent.services.permissions.local_settings or local_settings_path(app.agent.scope.workdir)
 
     if not raw:
         if pool is not None and len(pool.configs) >= 1:
@@ -779,7 +767,7 @@ async def cmd_model(app: App, args: str) -> Result:
                          "[--key-env 變數] [--ctx N] [--engine 名稱] [--timeout 秒] | "
                          "/model route <角色> <節點> | /model ctx <tokens>", style="dim"))
             return Result()
-        c.print(f"目前模型：{app.ctx.model.name or '(未設定)'}")
+        c.print(f"目前模型：{app.agent.scope.model.name or '(未設定)'}")
         return Result()
 
     parts = raw.split()
@@ -798,7 +786,7 @@ async def cmd_model(app: App, args: str) -> Result:
             c.print(section(c, "節點健康與引擎探測",
                             data_table(["節點", "引擎", "層級", "視窗", "可用模型", "狀態"], rows, align="left")))
             return Result()
-        probe = getattr(app.ctx.model, "probe_engine", None)
+        probe = getattr(app.agent.scope.model, "probe_engine", None)
         if probe is None:
             c.print("目前模型不支援引擎探測")
             return Result()
@@ -825,17 +813,17 @@ async def cmd_model(app: App, args: str) -> Result:
         ntier = positional[3] if len(positional) >= 4 else "fast"
         if pool is None:
             from ..model.pool import ModelPool
-            pool = ModelPool.single(app.ctx.model)
-            app.ctx.model_pool = pool
+            pool = ModelPool.single(app.agent.scope.model, child_env=app.agent.services.child_env)
+            app.agent.services.model_pool = pool
         ncfg = ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier, **opts)
         warned = len(pool.warnings)
         pool.add_node(ncfg)
         for warning in pool.warnings[warned:]:   # 例如 --key-env 指的環境變數沒設：只說變數名稱，不印任何金鑰
             c.print(Text(warning, style="yellow"), soft_wrap=True)
         if pool.role_node_name("lead") == nname:
-            app.ctx.model = pool.for_role("lead")
-        if pool.role_node_name("classifier") == nname and app.ctx.permissions.classifier is not None:
-            app.ctx.permissions.classifier.model = pool.for_role("classifier")
+            app.agent.scope.model = pool.for_role("lead")
+        if pool.role_node_name("classifier") == nname and app.agent.services.permissions.classifier is not None:
+            app.agent.services.permissions.classifier.model = pool.for_role("classifier")
         saved = save_local_node(path, nname, pool.configs[nname].to_dict())
         note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
         key_note = f"，API key 讀自環境變數 {ncfg.api_key_env}" if ncfg.api_key_env else ""
@@ -853,9 +841,9 @@ async def cmd_model(app: App, args: str) -> Result:
             return Result()
         node_name, new_model = pool.switch_role(role, target)
         if role == "lead":
-            app.ctx.model = new_model   # 壓縮門檻與狀態列分母從這個模型的視窗現算，不用另外更新
-        elif role == "classifier" and app.ctx.permissions.classifier is not None:
-            app.ctx.permissions.classifier.model = new_model
+            app.agent.scope.model = new_model   # 壓縮門檻與狀態列分母從這個模型的視窗現算，不用另外更新
+        elif role == "classifier" and app.agent.services.permissions.classifier is not None:
+            app.agent.services.permissions.classifier.model = new_model
         saved = save_local_routing(path, role, node_name)
         note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
         c.print(Text(f"已將角色 {role} 分流至節點 {node_name}（{new_model.name or new_model.base_url}）{note}",
@@ -866,10 +854,10 @@ async def cmd_model(app: App, args: str) -> Result:
     if pool is not None:
         known = set(pool.configs)
         node_name, new_model = pool.switch_role("lead", raw)
-        app.ctx.model = new_model
+        app.agent.scope.model = new_model
         resolve = getattr(new_model, "resolve_name", None)
         name = await resolve() if resolve else new_model.name
-        classifier = getattr(app.ctx.permissions, "classifier", None)
+        classifier = getattr(app.agent.services.permissions, "classifier", None)
         if classifier is not None and getattr(app.cfg, "classifier_model", "") == "" and not pool.routing.classifier:
             classifier.model = pool.for_role("classifier")
         c.print(f"已切換模型：{name}（節點 {node_name}）")
@@ -878,15 +866,15 @@ async def cmd_model(app: App, args: str) -> Result:
         await _reprobe_node(app, new_model)   # 另一個模型的視窗可能不同：重新探測，壓縮門檻與狀態列分母跟著變
         return Result()
 
-    app.ctx.model.name = raw
-    resolve = getattr(app.ctx.model, "resolve_name", None)   # 測試用的假模型可能沒實作
-    name = await resolve() if resolve else app.ctx.model.name
+    app.agent.scope.model.name = raw
+    resolve = getattr(app.agent.scope.model, "resolve_name", None)   # 測試用的假模型可能沒實作
+    name = await resolve() if resolve else app.agent.scope.model.name
     # auto 模式的分類器用的是另一個模型實例；除非另有指定 AGENT_CLASSIFIER_MODEL，跟著換
-    classifier = getattr(app.ctx.permissions, "classifier", None)
+    classifier = getattr(app.agent.services.permissions, "classifier", None)
     if classifier is not None and getattr(app.cfg, "classifier_model", "") == "":
         classifier.model.name = raw
     c.print(f"已切換模型：{name}")
-    await _reprobe_node(app, app.ctx.model)
+    await _reprobe_node(app, app.agent.scope.model)
     return Result()
 
 
@@ -909,18 +897,18 @@ async def cmd_language(app: App, args: str) -> Result:
             if picked == "__custom__":
                 try:
                     picked = (await app.input_layer.ask_text("輸入語言（留空＝關閉）：",
-                                                             default=app.ctx.language)).strip()
+                                                             default=app.agent.config.language)).strip()
                 except EOFError:
                     return Result()
-            app.ctx.language = picked
+            app.agent.reconfigure(language=picked)
             app.console.print(
-                f"回覆語言：{app.ctx.language or '（未設定，用模型預設）'}（下一輪起生效；/language '' 關閉）"
+                f"回覆語言：{app.agent.config.language or '（未設定，用模型預設）'}（下一輪起生效；/language '' 關閉）"
             )
             return Result()
-        app.console.print(f"回覆語言：{app.ctx.language or '（未設定，用模型預設）'}")
+        app.console.print(f"回覆語言：{app.agent.config.language or '（未設定，用模型預設）'}")
         return Result()
-    app.ctx.language = args.strip()
-    app.console.print(f"回覆語言：{app.ctx.language}（下一輪起生效；/language '' 關閉）")
+    app.agent.reconfigure(language=args.strip())
+    app.console.print(f"回覆語言：{app.agent.config.language}（下一輪起生效；/language '' 關閉）")
     return Result()
 
 
@@ -947,11 +935,11 @@ def _short(path, workdir) -> str:
 @command("/context", "", "上下文格子圖：各來源佔多少 token，以及專案說明檔、Skill、記憶", "info")
 def cmd_context(app: App, args: str) -> Result:
     """現在送給模型的上下文：格子圖每格約佔視窗 1%，顏色對應來源；下面列出各來源的明細。"""
-    ctx, session, c = app.ctx, app.session, app.console
-    window = effective_window(ctx, app.cfg)
-    grid = context_grid(c, context_parts(ctx, session), window, ctx.effective_compaction().summarize_at if window else 0)
+    agent, session, c = app.agent, app.agent.scope.session, app.console
+    window = effective_window(agent, app.cfg)
+    grid = context_grid(c, context_parts(agent), window, agent.effective_compaction().summarize_at if window else 0)
     parts = [grid, Text("")]
-    fact = window_fact(ctx)
+    fact = window_fact(agent)
     if fact is not None:   # 視窗從哪來：引擎回報、使用者設定或預設值；不確定的話連警告一起列出
         parts.append(Text(f"視窗 {fact.tokens:,} tokens（{fact.label}）", style="dim"))
         if fact.warning:
@@ -973,15 +961,15 @@ def cmd_context(app: App, args: str) -> Result:
     notes = []
     if think_chars:
         notes.append(f"思考內容 {fmt_n(think_chars)} 字只存進對話存檔，不會送回模型")
-    if ctx.usage.compactions:
-        notes.append(f"已壓縮 {ctx.usage.compactions} 次（/compact 手動壓縮）")
+    if agent.scope.usage.compactions:
+        notes.append(f"已壓縮 {agent.scope.usage.compactions} 次（/compact 手動壓縮）")
     if notes:
         parts.append(section(c, "不在上下文裡", kv_table([("·", n) for n in notes])))
 
-    p = ctx.project
+    p = agent.services.project
     detail: list[list] = []
     for path, text in p.instruction_sizes():
-        detail.append([_short(path, ctx.workdir), fmt_n(estimate_text(text))])
+        detail.append([_short(path, agent.scope.workdir), fmt_n(estimate_text(text))])
     if detail:
         parts.append(section(c, f"專案說明檔（{len(p.instructions)} 個，依優先度由低到高）",
                              data_table(["檔案", "tokens"], detail)))
@@ -992,10 +980,10 @@ def cmd_context(app: App, args: str) -> Result:
     mem_rows = []
     for scope, d in p.memory_dirs.items():
         n = len([x for x in d.glob("*.md") if x.name != "MEMORY.md"]) if d.is_dir() else 0
-        mem_rows.append([scope, f"{n} 個主題", _short(d, ctx.workdir)])
+        mem_rows.append([scope, f"{n} 個主題", _short(d, agent.scope.workdir)])
     if mem_rows:
         parts.append(section(c, "記憶", data_table(["scope", "主題數", "資料夾"], mem_rows, align="left")))
-    parts.append(section(c, "Hook", kv_table([("已載入", f"{ctx.hooks.count()} 個（/hooks 查看）")])))
+    parts.append(section(c, "Hook", kv_table([("已載入", f"{agent.services.hooks.count()} 個（/hooks 查看）")])))
 
     for r in parts:
         c.print(r)
@@ -1021,7 +1009,7 @@ def _skill_status(sk, tool_names: list[str]) -> Text:
 
 
 def _skill_detail(app: App, sk, use) -> Result:
-    c, p = app.console, app.ctx.project
+    c, p = app.console, app.agent.services.project
     rows = [("來源", _SOURCE_LABELS.get(sk.source, sk.source)), ("路徑", _skill_path(sk.path, p)),
             ("說明", sk.description),
             ("平台", ", ".join(sk.platforms) or "不限"), ("需要的工具", ", ".join(sk.requires_tools) or "無"),
@@ -1033,7 +1021,7 @@ def _skill_detail(app: App, sk, use) -> Result:
     preview = Text("\n".join(body[:SKILL_PREVIEW_LINES]), style="dim")
     if len(body) > SKILL_PREVIEW_LINES:
         preview.append(f"\n… 還有 {len(body) - SKILL_PREVIEW_LINES} 行", style="dim italic")
-    status = _skill_status(sk, app.ctx.tools.names())
+    status = _skill_status(sk, app.agent.scope.tools.names())
     c.print(section(c, f"Skill：{sk.name}", Group(kv_table(rows), Text(""), status, Text(""), preview),
                     subtitle=f"/{sk.name} [文字] 直接載入"))
     return Result()
@@ -1064,7 +1052,7 @@ def _skills_target(app: App, rest: str) -> tuple[list[str], Path, bool]:
             words.append(t)
     if scope not in ("user", "project"):
         raise ValueError(f"Skill 只有 user 與 project 兩個範圍，收到 {scope!r}")
-    user_dir, project_dir = skill_dirs(app.ctx.workdir, app.ctx.project.home)
+    user_dir, project_dir = skill_dirs(app.agent.scope.workdir, app.agent.services.project.home)
     return words, user_dir if scope == "user" else project_dir, force
 
 
@@ -1099,7 +1087,7 @@ def _skills_remove(app: App, rest: str) -> Result:
         words, dest, _ = _skills_target(app, rest)
         if len(words) != 1:
             raise ValueError(SKILLS_USAGE)
-        sk = app.ctx.project.find_skill(words[0])
+        sk = app.agent.services.project.find_skill(words[0])
         folder = sk.path.parent.name if sk is not None and sk.path.parent.parent == dest else words[0]
         removed = remove_skill(folder, dest)
     except (ValueError, SkillInstallError, OSError) as e:
@@ -1116,7 +1104,7 @@ def _skills_remove(app: App, rest: str) -> Result:
 @command("/skills", "[名稱|add|remove]", "列出 Skill 的來源、可用狀態與使用次數；給名稱則顯示內容；add/remove 安裝或移除",
          "info")
 def cmd_skills(app: App, args: str) -> Result:
-    c, p = app.console, app.ctx.project
+    c, p = app.console, app.agent.services.project
     verb, _, rest = args.strip().partition(" ")
     if verb in ("add", "remove") and p is not None:
         return (_skills_add if verb == "add" else _skills_remove)(app, rest)
@@ -1132,7 +1120,7 @@ def cmd_skills(app: App, args: str) -> Result:
             c.print(Text(f"找不到 Skill {name}；可用：{', '.join(sorted(p.skills))}", style="red"), soft_wrap=True)
             return Result(error=True)
         return _skill_detail(app, sk, totals.get(sk.source, {}).get(sk.name))
-    tool_names = app.ctx.tools.names()
+    tool_names = app.agent.scope.tools.names()
     rows, replaced = [], []
     for sk in sorted(p.skills.values(), key=lambda s: s.name):
         use = totals.get(sk.source, {}).get(sk.name)
@@ -1162,9 +1150,9 @@ def cmd_skills(app: App, args: str) -> Result:
 @command("/hooks", "", "列出已載入的 hooks", "config")
 def cmd_hooks(app: App, args: str) -> Result:
     c = app.console
-    if not app.ctx.hooks.specs:
+    if not app.agent.services.hooks.specs:
         c.print("沒有設定任何 hook")
-    for spec in app.ctx.hooks.specs:
+    for spec in app.agent.services.hooks.specs:
         m = f"[{spec.matcher}] " if spec.matcher else ""
         c.print(f"  {spec.event:<17} {m}{spec.name}  ({spec.source})", soft_wrap=True)
     return Result()
@@ -1173,12 +1161,12 @@ def cmd_hooks(app: App, args: str) -> Result:
 @command("/worktrees", "", "列出任務的 worktree", "config")
 def cmd_worktrees(app: App, args: str) -> Result:
     c = app.console
-    wts = app.ctx.worktrees.list() if app.ctx.worktrees else []
-    if app.ctx.worktrees is None:
+    wts = app.agent.services.worktrees.list() if app.agent.services.worktrees else []
+    if app.agent.services.worktrees is None:
         c.print("worktree 功能已關閉（AGENT_WORKTREES=false）")
         return Result()
     if not wts:
-        c.print("沒有任務 worktree" + ("" if app.ctx.worktrees.is_git() else "（工作目錄不是 git repo）"))
+        c.print("沒有任務 worktree" + ("" if app.agent.services.worktrees.is_git() else "（工作目錄不是 git repo）"))
         return Result()
     rows = [[f"#{w.task_id}", w.branch, str(w.path)] for w in wts]
     c.print(section(c, f"任務 worktree（{len(wts)} 個）",
@@ -1188,16 +1176,16 @@ def cmd_worktrees(app: App, args: str) -> Result:
 
 @command("/tasks", "", "列出任務清單", "plan")
 def cmd_tasks(app: App, args: str) -> Result:
-    if app.ctx.tasks is None:   # office 類型不載入任務清單
+    if app.agent.services.tasks is None:   # office 類型不載入任務清單
         app.console.print("這個類型沒有任務清單（任務清單是寫程式用的，profile 設成 coding 才有）。")
         return Result()
-    app.console.print(app.ctx.tasks.render(), soft_wrap=True)
+    app.console.print(app.agent.services.tasks.render(), soft_wrap=True)
     return Result()
 
 
 @command("/session", "", "顯示對話存檔位置", "info")
 def cmd_session(app: App, args: str) -> Result:
-    app.console.print(str(app.session.path), soft_wrap=True)
+    app.console.print(str(app.agent.scope.session.path), soft_wrap=True)
     return Result()
 
 
@@ -1261,11 +1249,11 @@ def _mask_api_key(key: str) -> str:
 
 
 _LIVE_VALUES: dict[str, Callable[[App], Any]] = {
-    "model": lambda app: app.ctx.model.name or config_value(app.cfg, "model"),
-    "permission_mode": lambda app: app.ctx.permissions.mode,
-    "language": lambda app: app.ctx.language,
+    "model": lambda app: app.agent.scope.model.name or config_value(app.cfg, "model"),
+    "permission_mode": lambda app: app.agent.config.mode,
+    "language": lambda app: app.agent.config.language,
     "show_thinking": lambda app: app.renderer.show_thinking,
-    "max_turns": lambda app: app.ctx.max_turns,
+    "max_turns": lambda app: app.agent.config.max_turns,
 }
 _NEXT_START_KEYS = ("browser", "worktrees", "classifier_model", "history_size")
 _LEGACY_KEYS = {"ip": "base_url", "host": "base_url", "url": "base_url", "base_url": "base_url",
@@ -1278,21 +1266,23 @@ CONFIG_USAGE = ("用法：/config list | /config get <鍵> | /config set <鍵> <
 
 
 def live_config_value(app: App, key: str) -> Any:
-    """設定鍵目前生效的值：有即時物件（ctx、renderer）的鍵讀即時物件，其他讀 app.cfg。"""
+    """設定鍵目前生效的值：有即時物件（agent、renderer）的鍵讀即時物件，其他讀 app.cfg。"""
     getter = _LIVE_VALUES.get(key)
     return getter(app) if getter is not None else config_value(app.cfg, key)
 
 
 def apply_config(app: App, key: str, value: Any) -> str:
     """把已轉型的值套進 app.cfg 與對應的即時物件；只在下次啟動生效時回傳提示文字。"""
-    cfg, ctx, model = app.cfg, app.ctx, app.ctx.model
+    cfg, agent, model = app.cfg, app.agent, app.agent.scope.model
     setattr(cfg, CONFIG_FIELD.get(key, key), value)
     if key in PROFILE_REGISTRY:   # trace 的 request.guards 記的是生效值，改了就重算
-        ctx.guards = profile_guards(cfg)
+        agent.reconfigure(guards=profile_guards(cfg))
     if key in ("model", "base_url", "api_key"):
         if hasattr(model, "reconfigure"):
             model.reconfigure(**{key: value})
-            wire = getattr(ctx.model_pool, "wire", None)   # 換了位址：重新依位址分組，共用並發上限
+            if key == "api_key":
+                agent.services.child_env.register_credential(str(value))   # 換了金鑰：子行程的環境變數也要遮掉它
+            wire = getattr(agent.services.model_pool, "wire", None)   # 換了位址：重新依位址分組，共用並發上限
             if key == "base_url" and wire is not None:
                 wire()
         elif key == "model":
@@ -1301,38 +1291,38 @@ def apply_config(app: App, key: str, value: Any) -> str:
         model.temperature = value
     elif key in SAMPLING_ENV_KEYS:
         base = Sampling.from_config(cfg)
-        set_pool = getattr(ctx.model_pool, "set_base_sampling", None)
+        set_pool = getattr(agent.services.model_pool, "set_base_sampling", None)
         if set_pool is not None:
             set_pool(base)
         elif hasattr(model, "sampling"):
             model.sampling = replace(base, temperature=model.sampling.temperature)
     elif key == "max_turns":
-        ctx.max_turns = value
+        agent.reconfigure(max_turns=value)
     elif key in ("context_tokens", "max_query_tokens", "compact_keep_recent", "compact_threshold",
                  "compact_clear_ratio"):
         if key == "context_tokens":
             # 這是使用者的設定，不是視窗本身：等於預設值的不算設定（和 Config.from_env 同一條規則）。
             # 節點的視窗由「設定＋探測結果」現算，壓縮門檻、狀態列分母跟著變，這裡不用另外通知它們
             cfg.context_explicit = value != DEFAULT_CONTEXT_TOKENS
-            set_pool = getattr(ctx.model_pool, "set_window_setting", None)
+            set_pool = getattr(agent.services.model_pool, "set_window_setting", None)
             if set_pool is not None:
                 set_pool(value if cfg.context_explicit else None)
             elif hasattr(model, "window_setting"):
                 model.window_setting = value if cfg.context_explicit else None
-        ctx.compaction = compaction_for(cfg)
+        agent.reconfigure(compaction=compaction_for(cfg))
     elif key == "show_thinking":
         app.renderer.show_thinking = value
     elif key == "language":
-        ctx.language = value
+        agent.reconfigure(language=value)
     elif key == "profile":
-        ctx.set_profile(value)
+        agent.set_profile(value)
     elif key == "permission_mode":
-        ctx.permissions.mode = value
+        agent.reconfigure(mode=value)
     elif key.startswith("repetition_"):
         # 模型池的每個節點（subagent、classifier…）都要跟著換，不只 lead 的模型
-        set_pool = getattr(ctx.model_pool, "set_repetition_config", None)
+        set_pool = getattr(agent.services.model_pool, "set_repetition_config", None)
         if set_pool is not None:
-            set_pool(repetition_config(cfg, getattr(ctx.model_pool, "repetition_config", None)))
+            set_pool(repetition_config(cfg, getattr(agent.services.model_pool, "repetition_config", None)))
         if hasattr(model, "repetition_config"):
             model.repetition_config = repetition_config(cfg, model.repetition_config)
     elif key in _NEXT_START_KEYS:
@@ -1375,7 +1365,7 @@ def _config_key(app: App, words: list[str], usage: str) -> str | None:
 
 async def _config_list(app: App, rest: str = "") -> Result:
     c = app.console
-    scopes = load_settings(app.ctx.workdir).config_scopes
+    scopes = load_settings(app.agent.scope.workdir).config_scopes
     rows = [[key, spec.format(live_config_value(app, key)), scopes.get(key, "—"), Text(spec.description, style="dim")]
             for key, spec in CONFIG_SPECS.items()]
     c.print(section(c, f"可調整的設定（{len(rows)} 個）",
@@ -1390,7 +1380,7 @@ async def _config_get(app: App, rest: str) -> Result:
     if key is None:
         return Result(error=True)
     spec = CONFIG_SPECS[key]
-    scope = load_settings(app.ctx.workdir).config_scopes.get(key, "—")
+    scope = load_settings(app.agent.scope.workdir).config_scopes.get(key, "—")
     app.console.print(f"{key} = {spec.format(live_config_value(app, key))}（範圍：{scope}）", soft_wrap=True)
     app.console.print(Text(f"  {spec.description}", style="dim"), soft_wrap=True)
     return Result()
@@ -1398,7 +1388,7 @@ async def _config_get(app: App, rest: str) -> Result:
 
 def _pinned_message(app: App, *keys: str) -> str:
     """這些設定鍵有任何一個被管理員設定檔固定時回傳原因，否則回傳空字串。"""
-    s = load_settings(app.ctx.workdir)
+    s = load_settings(app.agent.scope.workdir)
     pinned = [k for k in keys if k in s.managed_keys]
     return f"{'、'.join(pinned)} 由管理員設定檔固定（{s.managed_path}），不能修改" if pinned else ""
 
@@ -1432,7 +1422,7 @@ def change_config(app: App, key: str, raw: Any, scope: str = "local", source: st
         value = spec.coerce(raw)
     except ValueError as e:
         return ConfigChange(str(e), "red", error=True)
-    workdir = app.ctx.workdir
+    workdir = app.agent.scope.workdir
     path = settings_path_for_scope(scope, workdir)
     if not save_setting(key, value, scope, workdir):
         note = _apply_and_record(app, key, value, "session", source)
@@ -1482,7 +1472,7 @@ async def _config_reset(app: App, rest: str) -> Result:
         return Result(error=True)
     if key is None:
         return Result(error=True)
-    workdir, spec = app.ctx.workdir, CONFIG_SPECS[key]
+    workdir, spec = app.agent.scope.workdir, CONFIG_SPECS[key]
     winner = load_settings(workdir).config_scopes.get(key)
     removed = reset_setting(key, scope, workdir)
     head = f"已從 {scope} 移除 {key}" if removed else f"{scope} 範圍沒有設定 {key}"
@@ -1505,13 +1495,13 @@ async def _config_reset(app: App, rest: str) -> Result:
 
 def config_rows(app: App) -> list[ConfigRow]:
     """Settings 頁 Config 分頁的每一列：目前生效值、寫在哪個範圍、能不能改。"""
-    s = load_settings(app.ctx.workdir)
+    s = load_settings(app.agent.scope.workdir)
     rows = []
     for key, spec in CONFIG_SPECS.items():
         live = live_config_value(app, key)
         choices = spec.choices
         if key == "permission_mode":
-            choices = tuple(m for m in MODES if m not in app.ctx.permissions.disabled_modes)
+            choices = tuple(m for m in MODES if m not in app.agent.services.permissions.disabled_modes)
         kind = "bool" if spec.kind == "bool" else ("choice" if choices else "text")
         if spec.secret or live is None:
             raw = ""
@@ -1572,18 +1562,18 @@ async def cmd_settings(app: App, args: str) -> Result:
     from ..context.settings import local_settings_path, save_local_model_settings
 
     raw = args.strip()
-    path = app.ctx.permissions.local_settings or local_settings_path(app.ctx.workdir)
+    path = app.agent.services.permissions.local_settings or local_settings_path(app.agent.scope.workdir)
     if not raw and await open_settings(app, "Config"):
         return Result()
     if not raw:
-        clf = app.ctx.permissions.classifier
-        clf_desc = ("self（共用主模型）" if clf is not None and clf.model is app.ctx.model
+        clf = app.agent.services.permissions.classifier
+        clf_desc = ("self（共用主模型）" if clf is not None and clf.model is app.agent.scope.model
                     else (getattr(clf.model, "name", "custom") if clf is not None else "未掛載"))
         rows = [
             ("端點位址", app.cfg.base_url),
             ("API Key", _mask_api_key(app.cfg.api_key)),
-            ("模型", app.ctx.model.name or app.cfg.model or "(自動偵測)"),
-            ("上下文視窗", f"{effective_window(app.ctx, app.cfg):,} tokens"),
+            ("模型", app.agent.scope.model.name or app.cfg.model or "(自動偵測)"),
+            ("上下文視窗", f"{effective_window(app.agent, app.cfg):,} tokens"),
             ("分類器", clf_desc),
             ("本機設定檔", str(path)),
         ]
@@ -1626,13 +1616,13 @@ def cmd_trust(app: App, args: str) -> Result:
     sub = args.strip().lower()
     store = TrustStore.load()
     if sub in ("add", "yes", "on"):
-        ok = store.trust(app.ctx.workdir)
+        ok = store.trust(app.agent.scope.workdir)
         msg = (f"已信任並寫入 {store.path}。專案的 hook、MCP 伺服器與端點設定要重新啟動 penna 才會載入。"
                if ok else "寫入失敗")
         app.console.print(Text(msg, style="green" if ok else "red"))
         return Result()
     if sub in ("remove", "rm", "revoke", "off"):
-        ok = store.untrust(app.ctx.workdir)
+        ok = store.untrust(app.agent.scope.workdir)
         msg = f"已移除信任記錄（{store.path}）" if ok else "更新失敗"
         app.console.print(Text(msg, style="yellow" if ok else "red"))
         return Result()
@@ -1640,9 +1630,9 @@ def cmd_trust(app: App, args: str) -> Result:
         app.console.print(Text("用法：/trust [add|remove]", style="yellow"))
         return Result()
 
-    trusted = store.is_trusted(app.ctx.workdir)
+    trusted = store.is_trusted(app.agent.scope.workdir)
     rows = [
-        ("目前工作區", normalize_dir(app.ctx.workdir)),
+        ("目前工作區", normalize_dir(app.agent.scope.workdir)),
         ("信任狀態", "已信任（持久化）" if trusted else "未持久化（沒有信任記錄；專案有 hook、MCP 或端點設定時受限）"),
         ("狀態檔位置", str(store.path)),
     ]
@@ -1657,10 +1647,10 @@ def cmd_rewind(app: App, args: str) -> Result:
     from ..permission.checkpoint import CheckpointManager
 
     c = app.console
-    mgr = getattr(app.ctx, "checkpoints", None)
+    mgr = app.agent.services.checkpoints
     if mgr is None:
-        mgr = CheckpointManager(app.ctx.workdir)
-        setattr(app.ctx, "checkpoints", mgr)
+        mgr = CheckpointManager(app.agent.scope.workdir)
+        app.agent.services.checkpoints = mgr
 
     raw = args.strip()
     if not raw:
@@ -1688,7 +1678,7 @@ def cmd_rewind(app: App, args: str) -> Result:
     if cp is None:
         c.print(Text(f"找不到檢查點快照：{raw}（用 /rewind 查看清單）", style="red"))
         return Result()
-    app.session.record(ev.WorkspaceRewound(checkpoint_id=cp.id, label=cp.label, tree_sha=cp.tree_sha, turn=cp.turn))
+    app.agent.scope.session.record(ev.WorkspaceRewound(checkpoint_id=cp.id, label=cp.label, tree_sha=cp.tree_sha, turn=cp.turn))
     label = f"「{cp.label}」" if cp.label else ""
     c.print(Text(f"已回溯工作區至檢查點 #{cp.id} {label}（tree {cp.tree_sha[:8]}，git HEAD 未更動）", style="green"))
     return Result()
@@ -1723,7 +1713,7 @@ async def dispatch(line: str, app: App) -> Result:
     fn = HANDLERS.get(cmd)
     if fn is None:
         try:
-            prompt = skill_command_prompt(line, getattr(app.ctx, "project", None), app.session)
+            prompt = skill_command_prompt(line, app.agent.services.project, app.agent.scope.session)
         except OSError as e:
             app.console.print(Text(f"無法讀取 skill：{e}", style="red"))
             return Result()
@@ -1734,5 +1724,4 @@ async def dispatch(line: str, app: App) -> Result:
     out = fn(app, rest)
     if hasattr(out, "__await__"):
         out = await out
-    sync_state(app)
     return out

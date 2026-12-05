@@ -18,6 +18,7 @@ from penna.tools.bash import JobManager
 from penna.tools.documents import decode_text
 from penna.tools.files import _read
 from penna.tools.spreadsheet import MAX_CELLS, _write_spreadsheet
+from penna.context.config import LoadedEnv
 
 from .conftest import REAL_MANAGED_SETTINGS_PATH
 from .test_documents import _xlsx
@@ -225,7 +226,7 @@ def test_invalid_pinned_value_and_optional_audit_failure_are_shown(tmp_path, mon
     managed.write_text(json.dumps({"model": {"context_tokens": 500}, "auditLog": str(blocker / "a.jsonl")}),
                        encoding="utf-8")
     monkeypatch.setattr("penna.context.settings.managed_settings_path", lambda: managed)
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     console = Console(file=io.StringIO(), width=200)
     build(parse_args(["--workdir", str(tmp_path)]), console)
     shown = console.file.getvalue()

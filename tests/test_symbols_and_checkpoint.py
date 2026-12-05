@@ -10,14 +10,13 @@ from rich.console import Console
 from penna.permission.checkpoint import Checkpoint, CheckpointManager
 from penna.cli.commands import App, dispatch
 from penna.context.project import ProjectContext
-from penna.runtime.loop import AgentContext
-from penna.permission.engine import PermissionEngine
 from penna.cli.render import Renderer
 from penna.context.session import Session
 from penna.tools.base import ToolContext
 from penna.tools.symbols import RepoMap, SymbolOutline, extract_symbols, symbol_tools
 
 from .fake import FakeModel
+from .agent_factory import make_agent, scoped_engine
 
 pytestmark = pytest.mark.asyncio
 
@@ -49,12 +48,12 @@ def _init_git_repo(repo: Path) -> str:
 
 def _make_app(workdir: Path) -> tuple[App, Console]:
     model = FakeModel()
-    perms = PermissionEngine.from_strings(workdir, "default")
-    ctx = AgentContext(workdir=workdir, model=model, permissions=perms)
+    perms = scoped_engine(workdir, "default")
+    ctx = make_agent(workdir, model, mode="default", permissions=perms, session=Session.create(workdir, persist=False))
     ctx.use_project(ProjectContext.load(workdir))
-    session = Session.create(workdir, persist=False)
+    session = ctx.scope.session
     console = Console(force_terminal=False, width=120, file=io.StringIO())
-    app = App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=None)
+    app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=None)
     return app, console
 
 
@@ -269,8 +268,8 @@ async def test_rewind_command_via_dispatch(tmp_path: Path):
     assert not res.exit
     assert "沒有任何檢查點" in console.file.getvalue()
 
-    # Take a snapshot via the manager attached to app.ctx
-    mgr: CheckpointManager = app.ctx.checkpoints
+    # Take a snapshot via the manager attached to app.agent
+    mgr: CheckpointManager = app.agent.services.checkpoints
     cp = mgr.snapshot(label="before refactor", turn=2)
     assert cp is not None
 

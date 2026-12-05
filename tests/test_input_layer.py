@@ -17,13 +17,12 @@ from penna.cli.app import make_permission_prompt
 from penna.cli.commands import App, dispatch
 from penna.context.project import ProjectContext
 from penna.cli.input_layer import FALLBACK_NOTICE, Choice, InputRouter
-from penna.runtime.loop import AgentContext
-from penna.permission.engine import PermissionEngine
 from penna.cli.render import Renderer
 from penna.context.session import Session
 from penna.task.store import TaskStore
 
 from .fake import FakeModel
+from .agent_factory import make_agent, scoped_engine
 
 
 class FakeTTYStdin:
@@ -71,20 +70,13 @@ def make_console() -> tuple[Console, io.StringIO]:
 
 def make_app(tmp_path: Path, *, input_layer=None, model: FakeModel | None = None) -> tuple[App, io.StringIO]:
     model = model or FakeModel()
-    perms = PermissionEngine.from_strings(tmp_path, "default")
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=perms)
+    perms = scoped_engine(tmp_path, "default")
+    ctx = make_agent(tmp_path, model, mode="default", permissions=perms, session=Session.create(tmp_path, persist=False))
     ctx.use_project(ProjectContext.load(tmp_path))
     ctx.use_tasks(TaskStore.for_workdir(tmp_path, "test"), 0)
-    session = Session.create(tmp_path, persist=False)
+    session = ctx.scope.session
     console, buf = make_console()
-    app = App(
-        console=console,
-        ctx=ctx,
-        session=session,
-        renderer=Renderer(console),
-        cfg=None,
-        input_layer=input_layer,
-    )
+    app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=None, input_layer=input_layer)
     return app, buf
 
 
@@ -270,7 +262,7 @@ async def test_mode_interactive_picker_and_fallback(tmp_path):
     fake = FakeInputLayer(choices=["acceptEdits"])
     app, buf = make_app(tmp_path, input_layer=fake)
     await dispatch("/mode", app)
-    assert app.ctx.permissions.mode == "acceptEdits"
+    assert app.agent.config.mode == "acceptEdits"
     assert len(fake.choice_calls) == 1
     assert len(fake.choice_calls[0][1]) == 6
     assert "權限模式：acceptEdits" in buf.getvalue()
@@ -278,7 +270,7 @@ async def test_mode_interactive_picker_and_fallback(tmp_path):
     # input_layer=None 時維持原本顯示表格行為
     app_plain, buf_plain = make_app(tmp_path, input_layer=None)
     await dispatch("/mode", app_plain)
-    assert app_plain.ctx.permissions.mode == "default"
+    assert app_plain.agent.config.mode == "default"
     assert "目前權限模式：default" in buf_plain.getvalue()
 
 
@@ -293,8 +285,8 @@ async def test_resume_interactive_picker_and_fallback(tmp_path):
     fake = FakeInputLayer(choices=["sess-one"])
     app, _ = make_app(tmp_path, input_layer=fake)
     await dispatch("/resume", app)
-    assert app.session.id == "sess-one"
-    assert len(app.session.messages) == 1
+    assert app.agent.scope.session.id == "sess-one"
+    assert len(app.agent.scope.session.messages) == 1
 
     # input_layer=None 時維持原本用法提示
     app_plain, buf_plain = make_app(tmp_path, input_layer=None)
@@ -307,13 +299,13 @@ async def test_language_and_compact_interactive_pickers(tmp_path):
     fake_lang = FakeInputLayer(choices=["__custom__"], texts=["繁體中文"])
     app_lang, _ = make_app(tmp_path, input_layer=fake_lang)
     await dispatch("/language", app_lang)
-    assert app_lang.ctx.language == "繁體中文"
+    assert app_lang.agent.config.language == "繁體中文"
 
     summary = FakeModel([ev.TextDelta(text="壓縮摘要"), ev.Usage(prompt_tokens=30, completion_tokens=10, total_tokens=40)])
     fake_compact = FakeInputLayer(choices=["保留所有檔案路徑與修改細節"])
     app_c, _ = make_app(tmp_path, input_layer=fake_compact, model=summary)
-    app_c.session.append({"role": "user", "content": "a" * 300})
-    app_c.session.append({"role": "assistant", "content": "b" * 300})
+    app_c.agent.scope.session.append({"role": "user", "content": "a" * 300})
+    app_c.agent.scope.session.append({"role": "assistant", "content": "b" * 300})
     await dispatch("/compact", app_c)
-    assert app_c.ctx.usage.compactions == 1
+    assert app_c.agent.scope.usage.compactions == 1
     assert "保留所有檔案路徑與修改細節" in summary.requests[-1][-1]["content"]

@@ -30,7 +30,7 @@ from ..permission.engine import Decision
 from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output
 
 if TYPE_CHECKING:
-    from .loop import AgentContext
+    from .agent import Agent
 
 # 串流中不提早啟動的工具：子 agent 可能寫檔，串流若被中止（重複迴圈）會留下做到一半的工作
 NO_EARLY_LAUNCH = frozenset({"Agent"})
@@ -177,34 +177,39 @@ class _Prepared:
 
 
 class StreamingToolExecutor:
-    def __init__(self, registry: ToolRegistry, agent: "AgentContext", hooks: HookDispatcher,
+    def __init__(self, registry: ToolRegistry, agent: Agent, hooks: HookDispatcher,
                  check_permission: CheckPermission | None = None, emit: EventQueue | None = None, *,
-                 session: Any, can_use_tool: Callable[[ev.PermissionRequest], Awaitable[PermissionResult]] | None = None,
+                 can_use_tool: Callable[[ev.PermissionRequest], Awaitable[PermissionResult]] | None = None,
                  turn: int = 0, cp_taken: list[bool] | None = None, cp_label: str = ""):
         self.registry = registry
         self.agent = agent
         self.hooks = hooks
-        self.check_permission: CheckPermission = check_permission or agent.permissions.check_async
-        self.queue = emit if emit is not None else EventQueue(getattr(agent, "event_queue_maxsize",
-                                                                      DEFAULT_QUEUE_MAXSIZE))
-        self.session = session
+        # 預設的權限判定每次呼叫才讀 agent 現在的模式與工作目錄（agent.check_scope()），不在建立時綁死：
+        # 同一批工具呼叫裡，前面的工具把模式改了，下一個呼叫就照新的模式判定
+        self.check_permission: CheckPermission = check_permission or self._check_permission
+        self.queue = emit if emit is not None else EventQueue(agent.config.event_queue_maxsize)
+        self.session = agent.scope.session
         self.can_use_tool = can_use_tool
         self.turn = turn
         self.cp_taken = cp_taken
         self.cp_label = cp_label
-        self.agent_name = agent.agent_name
-        self.origin = HookOrigin(session, agent.agent_name, agent.depth)
+        self.agent_name = agent.scope.name
+        self.origin = HookOrigin(self.session, agent.scope.name, agent.scope.depth)
         self.hook_stop: list[str] = []
         self.started_early = 0           # 在串流中就開始執行的工具數
-        self.tctx = ToolContext(workdir=agent.workdir, agent_name=agent.agent_name, jobs=agent.jobs,
+        self.tctx = ToolContext(workdir=agent.scope.workdir, agent_name=agent.scope.name, jobs=agent.services.jobs,
                                 emit=self.queue.put, aemit=self.queue.aput, can_use_tool=can_use_tool,
-                                agent=agent, session=session, turn=turn)
+                                agent=agent, session=self.session, turn=turn, child_env=agent.services.child_env)
         self._launched: dict[int, _Prepared] = {}
         self._attempted: set[int] = set()
         self._prefix_ok = True
         self._tail: _Prepared | None = None
         self._closed = False
         self._running: set[asyncio.Future[Any]] = set()
+
+    async def _check_permission(self, tool: Tool, args: dict, messages: list) -> Decision:
+        agent = self.agent
+        return await agent.services.permissions.check_async(agent.check_scope(), tool, args, messages)
 
     # ---- 串流中 -------------------------------------------------------------------
 
@@ -254,7 +259,7 @@ class StreamingToolExecutor:
             else:
                 d = Decision(gate.verdict, f"before_tool hook：{gate.reason}" if gate.reason else "before_tool hook",
                              "hook")
-        audit = getattr(self.agent, "audit", None)
+        audit = self.agent.services.audit
         if audit is not None and audit.required and audit.failed:   # 管理員要求每個呼叫都要有紀錄
             d = Decision("deny", f"稽核紀錄寫不進去（{audit.failed}），管理員要求必須有紀錄；請通知 IT 後重新啟動",
                          "audit")
@@ -394,22 +399,23 @@ class StreamingToolExecutor:
                                     duration_s=c.result.duration_s, output_path=c.result.output_path)
 
     def _audit(self, c: ToolCallState, interrupted: bool = False) -> str:
-        audit = getattr(self.agent, "audit", None)
+        audit = self.agent.services.audit
         if audit is None or c.audited:
             return ""
         c.audited = True
         verdict, by, reason = c.decision
-        return audit.tool_call(session=getattr(self.session, "id", ""), agent=self.agent_name,
-                               workdir=str(self.agent.workdir), model=getattr(self.agent.model, "name", "") or "",
+        return audit.tool_call(session=self.session.id, agent=self.agent_name,
+                               workdir=str(self.agent.scope.workdir), model=self.agent.scope.model.name or "",
                                tool=c.name, args=c.args, decision=verdict or "invalid", by=by, reason=reason,
                                is_error=c.result is None or c.result.is_error, interrupted=interrupted)
 
     async def _resolve(self, c: ToolCallState, tool: Tool, d: Decision) -> AsyncIterator[ev.Event]:
         """把權限判定變成 allow／deny：需要詢問時送出 PermissionRequest 並 await can_use_tool。"""
-        perms = self.agent.permissions
+        perms = self.agent.services.permissions
+        at = self.agent.check_scope()
         if d.verdict == "ask":
             req = ev.PermissionRequest(tool_call_id=c.id, tool=c.name, args=c.args, reason=d.reason,
-                                       suggestion=[str(r) for r in perms.suggest_rules(tool, c.args)],
+                                       suggestion=[str(r) for r in perms.suggest_rules(at, tool, c.args)],
                                        persist=perms.persists(tool))
             yield req
             if self.can_use_tool is None:
@@ -420,7 +426,7 @@ class StreamingToolExecutor:
                 source = "user"
             rules: list[str] = []
             if ans.allow and ans.remember and req.suggestion:   # 只記有提供「一律允許」的呼叫（網頁可以送任何回答）
-                rules = [str(r) for r in perms.remember(tool, c.args) or []]
+                rules = [str(r) for r in perms.remember(at, tool, c.args) or []]
             c.allowed = ans.allow
             reason = ans.message or ("" if ans.allow else "使用者拒絕")
             c.decision = ("allow" if ans.allow else "deny", source, reason)
@@ -442,7 +448,7 @@ class StreamingToolExecutor:
                                             reason=d.reason, source=d.source)
 
     async def _checkpoint(self, calls: list[ToolCallState]) -> None:
-        checkpoints = getattr(self.agent, "checkpoints", None)
+        checkpoints = self.agent.services.checkpoints if self.agent.scope.depth == 0 else None   # 只有 lead 拍檢查點
         if checkpoints is None or self.cp_taken is None or self.cp_taken[0]:
             return
         has_mutating = any(

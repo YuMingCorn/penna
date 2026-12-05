@@ -130,7 +130,7 @@ class QuestionAnswer:
 
 @dataclass(kw_only=True)
 class UserQuestion(Event):
-    """模型用 AskUser 工具問使用者的問題（一次 1 到 4 題）。消費端（終端機或網頁）接著會被 ctx.ask_user 回呼取得答案：
+    """模型用 AskUser 工具問使用者的問題（一次 1 到 4 題）。消費端（終端機或網頁）接著會被 agent.scope.ask_user 回呼取得答案：
     每題一個 QuestionAnswer。"""
     tool_call_id: str
     questions: list[Question]

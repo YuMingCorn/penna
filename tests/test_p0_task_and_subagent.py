@@ -8,20 +8,12 @@ from pathlib import Path
 import pytest
 
 from penna.context.session import Session
-from penna.context.state import reset_state
 from penna.permission.checkpoint import CheckpointManager
-from penna.permission.engine import PermissionEngine
-from penna.runtime.loop import AgentContext, PermissionResult, query
+from penna.runtime.loop import PermissionResult, query
 from penna.task.store import TaskError, TaskStore
 
 from .fake import FakeModel, call, text
-
-
-@pytest.fixture(autouse=True)
-def _fresh_state():
-    reset_state()
-    yield
-    reset_state()
+from .agent_factory import make_agent
 
 
 # ---- 任務認領 ---------------------------------------------------------------------------
@@ -83,14 +75,14 @@ async def _run(tmp_path: Path, agent_args: dict):
     model = FakeModel(call("Agent", agent_args),
                       call("Write", {"file_path": "made_by_sub.txt", "content": "sub"}, "s1"),
                       text("寫好了"), text("ok"))
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path))
+    ctx = make_agent(tmp_path, model, session=Session.create(tmp_path))
     ctx.enable_subagents()
-    ctx.checkpoints = CheckpointManager(tmp_path)
+    ctx.services.checkpoints = CheckpointManager(tmp_path)
 
     async def allow(req):
         return PermissionResult(True)
 
-    events = [e async for e in query("請子 agent 寫檔", ctx=ctx, session=Session.create(tmp_path), can_use_tool=allow)]
+    events = [e async for e in query("請子 agent 寫檔", ctx, can_use_tool=allow)]
     return ctx, events
 
 
@@ -99,9 +91,9 @@ async def test_subagent_write_can_be_rewound(tmp_path):
     repo = _repo(tmp_path)
     ctx, _ = await _run(repo, {"description": "w", "prompt": "寫一個檔案"})
     assert (repo / "made_by_sub.txt").exists()
-    cps = ctx.checkpoints.list()
+    cps = ctx.services.checkpoints.list()
     assert cps, "子 agent 的寫入之前沒有拍檢查點，/rewind 救不回來"
-    ctx.checkpoints.rewind(cps[0].id)
+    ctx.services.checkpoints.rewind(cps[0].id)
     assert not (repo / "made_by_sub.txt").exists()
     assert (repo / "keep.txt").read_text(encoding="utf-8") == "v1\n"
 
@@ -111,4 +103,4 @@ async def test_read_only_subagent_takes_no_checkpoint(tmp_path):
     repo = _repo(tmp_path)
     ctx, _ = await _run(repo, {"description": "r", "prompt": "只讀", "permission_mode": "plan"})
     assert not (repo / "made_by_sub.txt").exists()
-    assert ctx.checkpoints.list() == []
+    assert ctx.services.checkpoints.list() == []

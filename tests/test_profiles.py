@@ -11,6 +11,7 @@ from rich.console import Console
 from penna.cli.app import build, parse_args
 from penna.cli.commands import dispatch
 from penna.context.prompt import BASE, OFFICE, build_system_prompt
+from penna.context.config import LoadedEnv
 
 from .test_commands import make_app, out
 
@@ -28,9 +29,9 @@ def test_office_profile_replaces_coding_prompt(tmp_path):
 
 def test_subagents_inherit_profile(tmp_path):
     app, _ = make_app(tmp_path)
-    app.ctx.profile = "office"
-    child = app.ctx.spawn_child("helper")
-    assert child.profile == "office" and child.system_prompt().startswith(OFFICE)
+    app.agent.reconfigure(profile="office")
+    child = app.agent.spawn_child("helper")
+    assert child.config.profile == "office" and child.system_prompt().startswith(OFFICE)
 
 
 @pytest.mark.asyncio
@@ -39,7 +40,7 @@ async def test_config_set_profile_switches_live_prompt(tmp_path, monkeypatch):
     app, console = make_app(tmp_path)
     app.cfg.profile = "coding"
     await dispatch("/config set profile office", app)
-    assert app.ctx.profile == "office" and app.ctx.system_prompt().startswith(OFFICE)
+    assert app.agent.config.profile == "office" and app.agent.system_prompt().startswith(OFFICE)
     await dispatch("/config set profile sales", app)
     assert "coding, office" in out(console)
 
@@ -48,9 +49,9 @@ def test_managed_file_pins_profile_for_a_department(tmp_path, monkeypatch):
     managed = tmp_path / "managed-settings.json"
     managed.write_text(json.dumps({"config": {"profile": "office"}}), encoding="utf-8")
     monkeypatch.setattr("penna.context.settings.managed_settings_path", lambda: managed)
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     monkeypatch.setenv("AGENT_PROFILE", "coding")
-    ctx, _s, cfg = build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
+    ctx, cfg = build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
     assert cfg.profile == "office" and ctx.system_prompt().startswith(OFFICE)
 
 

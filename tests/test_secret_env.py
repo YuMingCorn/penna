@@ -1,14 +1,18 @@
 """模型不該讀到 harness 的 API key：.env 帶進來的金鑰不傳給子程序、讀 .env 要問使用者、資料夾搜尋略過 .env。"""
 
+import io
 import os
 import re
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from rich.console import Console
 
 from penna.context import config
+from penna.context.config import ChildEnv
 from penna.permission.engine import PermissionEngine, Rule
 from penna.runtime import hooks
 from penna.tools import default_tools, mcp
@@ -16,6 +20,7 @@ from penna.tools.base import ToolContext, is_secret_env_name
 from penna.tools.bash import JobManager
 from penna.tools.files import _glob, _grep
 from penna.tools.shell import current_shell
+from .agent_factory import ScopedEngine, scoped_engine
 
 T = default_tools()
 SECRET, PLAIN, PRESET = "PENNA_TEST_API_KEY", "PENNA_TEST_PLAIN", "PENNA_TEST_PRESET_TOKEN"
@@ -24,9 +29,8 @@ FAKE_KEY = "sk-fake-123456"
 
 # ---- 1. 子程序拿不到 .env 帶進來的金鑰 ------------------------------------------------------------
 
-@pytest.fixture
-def dotenv_loaded(tmp_path, monkeypatch) -> Path:
-    """在暫存工作資料夾放一個 .env，用 load_env() 真的載入；測試結束後環境變數與記錄都還原。"""
+def _dotenv_workspace(tmp_path, monkeypatch) -> Path:
+    """暫存工作資料夾放一個 .env（還沒載入），並切到那裡。測試結束後環境變數都還原。"""
     work = tmp_path / "work"
     work.mkdir()
     (work / ".env").write_text(f"{SECRET}={FAKE_KEY}\n{PLAIN}=visible-value\n{PRESET}=from-dotenv\n", encoding="utf-8")
@@ -36,14 +40,21 @@ def dotenv_loaded(tmp_path, monkeypatch) -> Path:
     monkeypatch.setenv(PRESET, "real-env-value")   # 使用者啟動前就在真實環境裡設定的變數
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "gh"))
     monkeypatch.setattr(config, "__file__", str(tmp_path / "pkg" / "context" / "config.py"))   # 不載入套件目錄的 .env
-    monkeypatch.setattr(config, "_DOTENV_NAMES", set())
     monkeypatch.chdir(work)
-    assert len(config.load_env()) == 1
     return work
 
 
+@pytest.fixture
+def dotenv_loaded(tmp_path, monkeypatch) -> SimpleNamespace:
+    """用 load_env() 真的載入工作資料夾的 .env；回傳工作資料夾與記住 .env 變數名稱的 ChildEnv。"""
+    work = _dotenv_workspace(tmp_path, monkeypatch)
+    loaded = config.load_env()
+    assert len(loaded.files) == 1
+    return SimpleNamespace(work=work, env=ChildEnv(dotenv_names=set(loaded.names)))
+
+
 def test_child_env_drops_only_secrets_that_dotenv_added(dotenv_loaded):
-    env = config.child_env()
+    env = dotenv_loaded.env.build()
     assert SECRET not in env and FAKE_KEY not in env.values()
     assert env[PLAIN] == "visible-value"       # 非金鑰的 .env 變數保留
     assert env[PRESET] == "real-env-value"     # 載入前就存在的變數保留，即使名稱像金鑰且 .env 裡也有
@@ -57,26 +68,24 @@ def test_token_count_settings_are_not_secret_names():
     assert not config._SECRET_NAME.search("AGENT_MAX_QUERY_TOKENS")
 
 
-def test_load_env_accumulates_names_across_calls(dotenv_loaded):
-    config.load_env()   # 第二次載入：變數已經在 os.environ 裡，不能因此忘記它們是 .env 帶進來的
-    assert SECRET not in config.child_env()
-
-
 def test_child_env_drops_the_key_the_harness_uses_even_from_the_real_environment(monkeypatch):
     """評測腳本從真實環境傳金鑰（不經 .env）：只要值等於模型端點正在用的金鑰，子程序就拿不到。"""
     from penna.model.client import OpenAIModel
-    monkeypatch.setattr(config, "_CREDENTIALS", set())
+    from penna.model.pool import ModelPool
+    child_env = ChildEnv()
     monkeypatch.setenv("PENNA_TEST_EXPORTED", "sk-exported-abcdef")
     monkeypatch.setenv("PENNA_TEST_SHORT", "local")
-    assert config.child_env()["PENNA_TEST_EXPORTED"] == "sk-exported-abcdef"   # 還沒有模型用它之前不動
+    assert child_env.build()["PENNA_TEST_EXPORTED"] == "sk-exported-abcdef"   # 還沒有模型用它之前不動
     model = OpenAIModel(base_url="http://127.0.0.1:1/v1", api_key="sk-exported-abcdef", model="m")
-    env = config.child_env()
+    pool = ModelPool.single(model, child_env=child_env)                      # 模型池登記每個節點用的金鑰
+    env = child_env.build()
     assert "PENNA_TEST_EXPORTED" not in env and "PATH" in env
-    OpenAIModel(base_url="http://127.0.0.1:1/v1", api_key="", model="m")      # 預設 "local" 太短，不算金鑰
-    assert config.child_env()["PENNA_TEST_SHORT"] == "local"
+    ModelPool.single(OpenAIModel(base_url="http://127.0.0.1:1/v1", api_key="", model="m"), child_env=child_env)
+    assert child_env.build()["PENNA_TEST_SHORT"] == "local"                  # 預設 "local" 太短，不算金鑰
     monkeypatch.setenv("PENNA_TEST_SWITCHED", "sk-switched-abcdef")
     model.reconfigure(api_key="sk-switched-abcdef")                          # /config 熱切換的新金鑰也算
-    assert "PENNA_TEST_SWITCHED" not in config.child_env()
+    pool.register_credentials()
+    assert "PENNA_TEST_SWITCHED" not in child_env.build()
 
 
 def env_print_command() -> str:
@@ -90,7 +99,7 @@ def env_print_command() -> str:
 
 @pytest.mark.asyncio
 async def test_bash_tool_children_do_not_see_dotenv_secrets(dotenv_loaded):
-    ctx = ToolContext(dotenv_loaded, "lead", JobManager())
+    ctx = ToolContext(dotenv_loaded.work, "lead", JobManager(), child_env=dotenv_loaded.env)
     out = (await T.get("Bash").run({"command": env_print_command()}, ctx)).content
     assert FAKE_KEY not in out and SECRET not in out.upper()
     assert f"{PLAIN}=visible-value" in out
@@ -107,12 +116,12 @@ async def test_hook_command_env_drops_dotenv_secrets(dotenv_loaded, monkeypatch)
         raise OSError("stop here")
 
     monkeypatch.setattr(hooks, "spawn", fake_spawn)
-    mgr = hooks.HookDispatcher(workdir=dotenv_loaded)
+    mgr = hooks.HookDispatcher(workdir=dotenv_loaded.work, child_env=dotenv_loaded.env)
     spec = mgr.add_hook("before_tool", {"type": "command", "command": "true"})
     outcome, _ = await mgr._run_command(spec, {})
     assert "stop here" in outcome.error
     assert SECRET not in seen and seen[PLAIN] == "visible-value"
-    assert seen["PENNA_PROJECT_DIR"] == str(dotenv_loaded)
+    assert seen["PENNA_PROJECT_DIR"] == str(dotenv_loaded.work)
 
 
 @pytest.mark.asyncio
@@ -124,16 +133,43 @@ async def test_mcp_stdio_env_drops_dotenv_secrets_but_keeps_declared_env(dotenv_
         return object(), object()
 
     monkeypatch.setattr(mcp, "spawn_tree", fake_exec)   # MCPClient.start 經由 spawn_tree 啟動伺服器
-    await mcp.MCPClient("srv", "server-cmd", env={"SERVER_API_KEY": "declared", PLAIN: "override"}).start()
+    await mcp.MCPClient("srv", "server-cmd", env={"SERVER_API_KEY": "declared", PLAIN: "override"},
+                        child_env=dotenv_loaded.env).start()
     assert SECRET not in seen
     assert seen["SERVER_API_KEY"] == "declared"   # 伺服器自己宣告的 env 照常疊上去，名稱像金鑰也一樣
     assert seen[PLAIN] == "override" and "PATH" in seen
 
 
+@pytest.mark.asyncio
+async def test_build_gives_the_whole_session_one_child_env(tmp_path, monkeypatch):
+    """build() 建立的會話只有一個 ChildEnv：工具、hook、MCP 與模型池拿到同一個物件。
+    少接一個，那個元件就拿到空的規則，金鑰會悄悄傳給子程序。所以用真的 Bash 檢查兩種金鑰都不在子程序的環境變數裡：
+    .env 帶進來的、模型端點正在用的 api_key（使用者自己匯出在真實環境）。"""
+    from penna.cli.app import build, parse_args
+    from penna.runtime.executor import StreamingToolExecutor
+
+    work = _dotenv_workspace(tmp_path, monkeypatch)
+    node_key = "sk-node-key-987654"
+    monkeypatch.setenv("PENNA_TEST_EXPORTED_NODE_KEY", node_key)
+    agent, _cfg = build(parse_args(["--workdir", str(work), "--api-key", node_key]),
+                        Console(file=io.StringIO(), force_terminal=False))
+    try:
+        shared = agent.services.child_env
+        executor = StreamingToolExecutor(agent.scope.tools, agent, agent.services.hooks)
+        assert all(part is shared for part in (agent.services.hooks.child_env, agent.services.mcp.child_env,
+                                               agent.services.model_pool.child_env, executor.tctx.child_env))
+        out = (await T.get("Bash").run({"command": env_print_command()}, executor.tctx)).content
+        assert FAKE_KEY not in out and SECRET not in out.upper()
+        assert node_key not in out and "PENNA_TEST_EXPORTED_NODE_KEY" not in out.upper()
+        assert f"{PLAIN}=visible-value" in out
+    finally:
+        await agent.services.aclose()
+
+
 # ---- 2. 讀 .env 要問 -------------------------------------------------------------------------------
 
-def eng(tmp_path, mode="default", **kw) -> PermissionEngine:
-    return PermissionEngine.from_strings(tmp_path, mode, kw.get("allow", ()), kw.get("ask", ()), kw.get("deny", ()))
+def eng(tmp_path, mode="default", **kw) -> ScopedEngine:
+    return scoped_engine(tmp_path, mode, kw.get("allow", ()), kw.get("ask", ()), kw.get("deny", ()))
 
 
 def verdict(e, tool, **args) -> str:
@@ -221,7 +257,7 @@ class _AllowEverything:
 @pytest.mark.asyncio
 async def test_auto_mode_classifier_never_sees_secret_env_reads(tmp_path):
     e = eng(tmp_path, "auto")
-    e.classifier = stub = _AllowEverything()
+    e.engine.classifier = stub = _AllowEverything()
     for tool, args in (("Read", {"file_path": ".env"}), ("Bash", {"command": "cat .env | base64"}),
                        ("Grep", {"pattern": "KEY", "path": ".env.local"})):
         assert (await e.check_async(T.get(tool), args, [])).verdict == "ask"
@@ -234,16 +270,16 @@ async def test_auto_mode_classifier_never_sees_secret_env_reads(tmp_path):
 def test_always_allow_never_covers_secret_env_reads(tmp_path):
     e = eng(tmp_path)
     assert e.remember(T.get("Read"), {"file_path": "src/app.py"})   # 先前對一般檔案按過「一律允許」：Rule("Read")
-    assert Rule("Read") in e.session_allow
+    assert Rule("Read") in e.engine.session_allow
     assert verdict(e, "Read", file_path=".env") == "ask"
-    e.session_allow.append(Rule("Bash", "cat .env"))
+    e.engine.session_allow.append(Rule("Bash", "cat .env"))
     assert verdict(e, "Bash", command="cat .env") == "ask"
-    before = list(e.session_allow)
+    before = list(e.engine.session_allow)
     assert e.suggest_rules(T.get("Read"), {"file_path": ".env"}) == []
     assert e.suggest_rules(T.get("Bash"), {"command": "cat .env"}) == []
     assert e.remember(T.get("Read"), {"file_path": ".env"}) == []
     assert e.remember(T.get("Bash"), {"command": "cat .env"}) == []
-    assert e.session_allow == before
+    assert e.engine.session_allow == before
 
 
 def test_explicit_rules_still_work_like_for_protected_edits(tmp_path):

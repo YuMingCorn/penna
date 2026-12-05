@@ -12,13 +12,14 @@ from pathlib import Path
 import pytest
 
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, PermissionResult, query
+from penna.runtime.loop import PermissionResult, query
 from penna.permission.engine import PermissionEngine
 from penna.context.session import Session
 from penna.tools.base import ToolContext
 from penna.tools.browser import BrowserSession, PlaywrightBackend, browser_tool
 
 from .fake import FakeModel, call, text
+from .agent_factory import make_agent
 
 
 class FakeBackend:
@@ -51,15 +52,14 @@ class FakeBackend:
 
 
 def make(tmp_path, model, mode="default", allow=()):
-    ctx = AgentContext(workdir=tmp_path, model=model,
-                       permissions=PermissionEngine.from_strings(tmp_path, mode, allow))
+    ctx = make_agent(tmp_path, model, mode=mode, permissions=PermissionEngine.from_strings(allow), session=Session.create(tmp_path))
     backend = FakeBackend()
     ctx.use_browser(BrowserSession(backend))
-    return ctx, Session.create(tmp_path), backend
+    return ctx, ctx.scope.session, backend
 
 
 def verdict(ctx, **args):
-    return ctx.permissions.check(ctx.tools.get("Browser"), args).verdict
+    return ctx.services.permissions.check(ctx.check_scope(), ctx.scope.tools.get("Browser"), args).verdict
 
 
 def test_permissions_by_action_and_domain(tmp_path):
@@ -79,11 +79,11 @@ def test_permissions_by_action_and_domain(tmp_path):
 
 def test_always_allow_suggests_domain_rule(tmp_path):
     ctx, _, backend = make(tmp_path, FakeModel())
-    tool = ctx.tools.get("Browser")
-    assert [str(r) for r in ctx.permissions.suggest_rules(tool, {"action": "navigate", "url": "https://a.dev/x"})] \
+    tool = ctx.scope.tools.get("Browser")
+    assert [str(r) for r in ctx.services.permissions.suggest_rules(ctx.check_scope(), tool, {"action": "navigate", "url": "https://a.dev/x"})] \
         == ["Browser(domain:a.dev)"]
-    ctx.permissions.local_settings = tmp_path / ".agent/settings.local.json"
-    assert ctx.permissions.persists(tool)
+    ctx.services.permissions.local_settings = tmp_path / ".agent/settings.local.json"
+    assert ctx.services.permissions.persists(tool)
 
 
 @pytest.mark.asyncio
@@ -102,7 +102,7 @@ async def test_browser_flow_through_loop(tmp_path):
         asked.append(req.args["action"])
         return PermissionResult(True)
 
-    events = [e async for e in query("看網頁", ctx=ctx, session=s, can_use_tool=answer)]
+    events = [e async for e in query("看網頁", ctx, can_use_tool=answer)]
     res = [e for e in events if isinstance(e, ev.ToolResult)]
     assert res[0].is_error and "navigate first" in res[0].content
     assert "Hello 頁面" in res[2].content and "#go" in res[2].content
@@ -110,7 +110,7 @@ async def test_browser_flow_through_loop(tmp_path):
     assert res[4].is_error and "click failed" in res[4].content and "Timeout" in res[4].content
     assert (tmp_path / ".agent/screenshots/1.png").is_file()
     assert asked == ["navigate", "type", "click"]          # read / screenshot 不用問
-    await ctx.aclose()
+    await ctx.services.aclose()
     assert backend.closed
 
 

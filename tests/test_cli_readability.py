@@ -33,7 +33,7 @@ def skill_app(tmp_path):
     _skill(work, "ok")
     _skill(work, "needs-tool", "requires-tools: NoSuchTool\n")
     app, console = make_app(work)
-    app.ctx.use_project(ProjectContext.load(work, home))
+    app.agent.use_project(ProjectContext.load(work, home))
     return app, console
 
 

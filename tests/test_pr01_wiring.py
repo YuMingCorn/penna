@@ -8,12 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from penna import AgentContext, query
+from penna import query
 from penna.runtime import events as ev
 from penna.context.session import Session
 from penna.permission.checkpoint import CheckpointManager
-from penna.permission.engine import PermissionEngine
 from penna.tools import default_tools
+from .agent_factory import make_agent
 
 
 class _RecordingModel:
@@ -57,16 +57,12 @@ async def test_loop_deferred_tool_activation_end_to_end(tmp_path: Path):
         ],
         [ev.TextDelta(text="Found hello.")],
     ])
-    ctx = AgentContext(
-        workdir=tmp_path,
-        model=model,
-        permissions=PermissionEngine(tmp_path, mode="bypassPermissions"),
-    )
+    ctx = make_agent(tmp_path, model, mode="bypassPermissions", session=Session.create(tmp_path, persist=False))
     assert "<deferred-tools>" in ctx.system_prompt()
     assert "SymbolOutline" in ctx.system_prompt()
 
-    sess = Session.create(tmp_path, persist=False)
-    events = [e async for e in query("Inspect sample.py", ctx=ctx, session=sess)]
+    sess = ctx.scope.session
+    events = [e async for e in query("Inspect sample.py", ctx)]
     done = [e for e in events if isinstance(e, ev.Done)][-1]
     assert done.stop_reason == "end_turn"
     assert "SymbolOutline" not in model.seen_tool_names[0]
@@ -93,14 +89,9 @@ async def test_loop_auto_checkpoint_before_mutating_tool_and_rewind(tmp_path: Pa
         [ev.TextDelta(text="Updated app.py.")],
     ])
     cp_mgr = CheckpointManager(tmp_path)
-    ctx = AgentContext(
-        workdir=tmp_path,
-        model=model,
-        permissions=PermissionEngine(tmp_path, mode="bypassPermissions"),
-        checkpoints=cp_mgr,
-    )
-    sess = Session.create(tmp_path, persist=False)
-    events = [e async for e in query("Change VALUE to 99", ctx=ctx, session=sess)]
+    ctx = make_agent(tmp_path, model, mode="bypassPermissions", checkpoints=cp_mgr, session=Session.create(tmp_path, persist=False))
+    sess = ctx.scope.session
+    events = [e async for e in query("Change VALUE to 99", ctx)]
     assert any(isinstance(e, ev.Done) and e.stop_reason == "end_turn" for e in events)
     assert f.read_text(encoding="utf-8") == "VALUE = 99\n"
 

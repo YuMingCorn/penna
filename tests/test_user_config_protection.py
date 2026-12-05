@@ -13,8 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from penna.permission.engine import PermissionEngine, parse_rule
+from penna.permission.engine import parse_rule
 from penna.tools import default_tools
+from .agent_factory import scoped_engine
 
 T = default_tools()
 
@@ -53,14 +54,14 @@ def _never_auto(tool_name: str, args: dict, workdir: Path, modes=("default", "ac
     """P5 的三個條件分開驗：判定不是 allow；按了「一律允許」之後仍然問；auto 模式不交給分類器。"""
     tool = T.get(tool_name)
     for mode in modes:
-        e = PermissionEngine.from_strings(workdir, mode)
+        e = scoped_engine(workdir, mode)
         assert e.check(tool, args).verdict != "allow", (mode, args)
         assert e.suggest_rules(tool, args) == [], (mode, args)
         e.remember(tool, args)
         assert e.check(tool, args).verdict != "allow", (mode, args, e.session_allow)
         spy = _SpyClassifier()
-        e = PermissionEngine.from_strings(workdir, mode)
-        e.classifier = spy
+        e = scoped_engine(workdir, mode)
+        e.engine.classifier = spy
         assert asyncio.run(e.check_async(tool, args, [])).verdict != "allow", (mode, args)
         assert spy.calls == 0, (mode, args)
 
@@ -84,8 +85,8 @@ def test_default_user_config_dir_is_never_auto_allowed(fake_home, tmp_path, path
     work = _work(tmp_path)
     args = {"file_path": path.format(home=fake_home), "content": "x", "old_string": "a", "new_string": "b"}
     _never_auto(tool, args, work)
-    e = PermissionEngine.from_strings(work, "default", allow=["Edit(~/notes/**)"])
-    e.session_allow.append(parse_rule("Edit"))   # 本次對話記住的沒範圍 Edit 規則也不涵蓋
+    e = scoped_engine(work, "default", allow=["Edit(~/notes/**)"])
+    e.engine.session_allow.append(parse_rule("Edit"))   # 本次對話記住的沒範圍 Edit 規則也不涵蓋
     assert e.check(T.get(tool), args).verdict == "ask"
 
 
@@ -111,12 +112,12 @@ def test_relocated_user_config_dir_inside_the_workdir_is_still_protected(fake_ho
 def test_ordinary_files_next_to_the_user_config_dir_are_not_protected(custom_penna_home, tmp_path):
     """只保護那一個資料夾：同層的別的資料夾、名稱只是前綴相同的資料夾照常（acceptEdits 放行工作區內的編輯）。"""
     work = _work(tmp_path)
-    e = PermissionEngine.from_strings(work, "acceptEdits")
+    e = scoped_engine(work, "acceptEdits")
     for name in ("notes.md", "src/a.py", f"{custom_penna_home.name}-notes/a.md"):
         path = work / name
         assert e.check(T.get("Write"), {"file_path": str(path), "content": "x"}).verdict == "allow", name
     sibling = Path(str(custom_penna_home) + "-copy") / "trust.json"
-    assert PermissionEngine.from_strings(sibling.parent, "acceptEdits").check(
+    assert scoped_engine(sibling.parent, "acceptEdits").check(
         T.get("Write"), {"file_path": str(sibling), "content": "x"}).verdict == "allow"
 
 
@@ -173,12 +174,12 @@ def test_bash_reaching_the_relocated_dir_through_a_relative_path_or_cd_is_never_
 
 @pytest.mark.parametrize("cmd", ["ls", "cat notes.md", "cd sub && cat a.txt"])
 def test_ordinary_read_only_commands_are_still_allowed(custom_penna_home, tmp_path, cmd):
-    e = PermissionEngine.from_strings(_work(tmp_path), "default")
+    e = scoped_engine(_work(tmp_path), "default")
     assert e.check(T.get("Bash"), {"command": cmd}).verdict == "allow"
 
 
 @pytest.mark.parametrize("cmd", ["cp a.txt b.txt", "echo x >> out.log", "python tools/run.py --out=result.txt"])
 def test_ordinary_commands_still_get_always_rules(custom_penna_home, tmp_path, cmd):
     """不提到那個資料夾的指令照舊：「一律允許」的規則照常提供。"""
-    e = PermissionEngine.from_strings(_work(tmp_path), "default")
+    e = scoped_engine(_work(tmp_path), "default")
     assert e.suggest_rules(T.get("Bash"), {"command": cmd}) != []

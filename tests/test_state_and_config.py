@@ -1,4 +1,4 @@
-"""兩層狀態（STATE 單例、ReactiveStore／UIState）與可調整設定（CONFIG_SPECS、多範圍設定檔、/config）測試。"""
+"""UI 狀態（ReactiveStore／UIState）與可調整設定（CONFIG_SPECS、多範圍設定檔、/config）測試。"""
 
 from __future__ import annotations
 
@@ -11,8 +11,7 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from penna import context as context_pkg
-from penna.cli.app import build, parse_args, track_state
+from penna.cli.app import build, parse_args
 from penna.cli.commands import App, dispatch, repetition_config
 from penna.cli.render import Renderer
 from penna.cli.views import effective_window
@@ -22,32 +21,29 @@ from penna.context.config import (CONFIG_FIELD, CONFIG_SPECS, Config, apply_conf
 from penna.context.session import Session
 from penna.context.settings import (load_settings, reset_setting, save_local_model_settings,
                                             save_setting, settings_path_for_scope)
-from penna.context.state import (STATE, SessionState, UIState, create_ui_store, get_state,
-                                         reset_state, update_ui)
+from penna.context.state import UIState, create_ui_store, update_ui
 from penna.model.client import OpenAIModel
 from penna.model.repetition import RepetitionConfig
-from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext
+from penna.context.config import LoadedEnv
 
 from .fake import FakeModel
+from .agent_factory import make_agent
 
 SECRET = "sk-supersecret1234"
 
 
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
-    """每個測試用獨立的家目錄、乾淨的 AGENT_*／OPENAI_* 環境變數與重設過的 STATE。"""
+    """每個測試用獨立的家目錄與乾淨的 AGENT_*／OPENAI_* 環境變數。"""
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     for var in list(os.environ):
         if var.startswith(("AGENT_", "OPENAI_")):
             monkeypatch.delenv(var)
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
-    reset_state()
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     yield home
-    reset_state()
 
 
 @pytest.fixture
@@ -62,13 +58,10 @@ def make_app(workdir: Path, model=None, **cfg_over) -> App:
     cfg.workdir = workdir
     for key, value in cfg_over.items():
         setattr(cfg, key, value)
-    ctx = AgentContext(workdir=workdir, model=model if model is not None else FakeModel(),
-                       permissions=PermissionEngine.from_strings(workdir, "default"),
-                       max_turns=cfg.max_turns, compaction=compaction_for(cfg), language=cfg.language)
+    ctx = make_agent(workdir, model if model is not None else FakeModel(), mode="default", max_turns=cfg.max_turns, compaction=compaction_for(cfg), language=cfg.language, session=Session.create(workdir, persist=False))
     console = Console(force_terminal=False, width=220, file=io.StringIO())
     # 和 app.py 一樣傳函式：視窗會隨設定與模型節點而變，不能是建立時的快照
-    return App(console=console, ctx=ctx, session=Session.create(workdir, persist=False),
-               renderer=Renderer(console, window=lambda: effective_window(ctx, cfg)), cfg=cfg)
+    return App(console=console, agent=ctx, renderer=Renderer(console, window=lambda: effective_window(ctx, cfg)), cfg=cfg)
 
 
 async def run(app: App, line: str) -> str:
@@ -85,69 +78,7 @@ def read_json(path: Path) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 第一層：SessionState 單例
-# ---------------------------------------------------------------------------
-
-def test_state_singleton_identity_and_reset_keeps_object():
-    ref = get_state()
-    assert ref is STATE
-    assert context_pkg.STATE is STATE and context_pkg.get_state() is STATE
-    STATE.model = "qwen"
-    STATE.inc_telemetry("custom")
-    assert reset_state() is ref
-    assert ref.model == "" and ref.telemetry == {}
-    assert dataclasses.asdict(ref) == dataclasses.asdict(SessionState())
-
-
-def test_configure_from_config_copies_session_fields(work):
-    cfg = Config.from_env()
-    cfg.workdir = work
-    cfg.model, cfg.base_url, cfg.mode = "qwen-a", "http://10.0.0.1:8080/v1", "plan"
-    cfg.temperature, cfg.max_turns, cfg.context_tokens, cfg.language = 0.3, 17, 65536, "English"
-    cfg.show_thinking = False
-    STATE.configure_from_config(cfg, session_id="s-1")
-    assert (STATE.session_id, STATE.workdir, STATE.model, STATE.base_url) == ("s-1", work, "qwen-a", cfg.base_url)
-    assert (STATE.permission_mode, STATE.temperature, STATE.max_turns) == ("plan", 0.3, 17)
-    assert (STATE.context_tokens, STATE.language, STATE.show_thinking) == (65536, "English", False)
-    started = STATE.started_at
-    assert started > 0
-    STATE.configure_from_config(cfg)   # 不給 session_id：保留原本的 id 與開始時間
-    assert STATE.session_id == "s-1" and STATE.started_at == started
-    STATE.configure_from_config(None)  # 沒有屬性的物件不會讓它失敗
-    assert STATE.model == "qwen-a"
-
-
-def test_record_usage_telemetry_and_snapshot(work):
-    STATE.record_usage(100, 40, cached_tokens=10, cost_usd=0.5)
-    STATE.record_usage(-5, None, cost_usd=-1)   # 負數與 None 視為 0
-    assert (STATE.input_tokens, STATE.output_tokens, STATE.cached_tokens, STATE.cost_usd) == (100, 40, 10, 0.5)
-    assert STATE.inc_telemetry("tool_calls") == 1
-    assert STATE.inc_telemetry("tool_calls", 2) == 3
-    assert STATE.tool_calls == 3
-    assert STATE.inc_telemetry("custom_metric") == 1
-    assert STATE.telemetry == {"tool_calls": 3, "custom_metric": 1}
-    STATE.workdir = work
-    snap = STATE.snapshot()
-    assert snap["workdir"] == str(work) and snap["tool_calls"] == 3
-    json.dumps(snap)   # 快照必須能直接序列化
-    snap["telemetry"]["tool_calls"] = 99
-    assert STATE.telemetry["tool_calls"] == 3
-
-
-def test_track_state_counts_runtime_events():
-    track_state(ev.Usage(prompt_tokens=12, completion_tokens=3, total_tokens=15))
-    track_state(ev.ToolCall(id="c1", name="Read", args={}))
-    track_state(ev.ToolCall(id="c2", name="Bash", args={}, agent="sub-1"))
-    track_state(ev.TurnEnd(turn=1, stop_reason="tool_use"))
-    track_state(ev.CompactionDone(kind="clear", tokens_before=10, tokens_after=5))
-    track_state(ev.HookRan(event="before_tool", name="h"))
-    track_state(ev.Notice(text="ignored"))
-    assert (STATE.input_tokens, STATE.output_tokens) == (12, 3)
-    assert (STATE.tool_calls, STATE.turns, STATE.compactions, STATE.hook_runs) == (2, 1, 1, 1)
-
-
-# ---------------------------------------------------------------------------
-# 第二層：ReactiveStore 與 UIState
+# ReactiveStore 與 UIState
 # ---------------------------------------------------------------------------
 
 def test_ui_state_is_immutable_and_update_ui_replaces_value():
@@ -417,27 +348,27 @@ def test_build_applies_saved_config_and_initializes_state(work):
     project.write_text(json.dumps(data), encoding="utf-8")
 
     console = Console(file=io.StringIO(), force_terminal=False, width=200)
-    ctx, session, cfg = build(parse_args(["--workdir", str(work), "--model", "cli-model"]), console)
-    assert cfg.temperature == 0.7 and ctx.max_turns == 33 and cfg.model == "cli-model"
-    assert ctx.permissions.mode == "plan"
-    assert ctx.compaction.keep_recent_turns == 6
-    assert isinstance(ctx.model, OpenAIModel)
-    assert (ctx.model.repetition_config.enabled, ctx.model.repetition_config.max_repeats) == (False, 9)
+    ctx, cfg = build(parse_args(["--workdir", str(work), "--model", "cli-model"]), console)
+    session = ctx.scope.session
+    assert cfg.temperature == 0.7 and ctx.config.max_turns == 33 and cfg.model == "cli-model"
+    assert ctx.config.mode == "plan"
+    assert ctx.config.compaction.keep_recent_turns == 6
+    assert isinstance(ctx.scope.model, OpenAIModel)
+    assert (ctx.scope.model.repetition_config.enabled, ctx.scope.model.repetition_config.max_repeats) == (False, 9)
     assert "未知設定鍵 bogus" in console.file.getvalue()
-    assert (STATE.session_id, STATE.temperature, STATE.max_turns) == (session.id, 0.7, 33)
-    assert (STATE.permission_mode, STATE.model, STATE.workdir) == ("plan", "cli-model", work)
+    assert ctx.scope.session.id == session.id and ctx.scope.workdir == work
 
 
 def test_build_permission_mode_settings_beat_env_and_cli_flag_beats_both(work, monkeypatch):
     console = Console(file=io.StringIO(), force_terminal=False, width=200)
     monkeypatch.setenv("AGENT_MODE", "plan")
-    ctx, _, _ = build(parse_args(["--workdir", str(work)]), console)
-    assert ctx.permissions.mode == "plan"   # 沒有設定檔時沿用環境變數
+    ctx, _ = build(parse_args(["--workdir", str(work)]), console)
+    assert ctx.config.mode == "plan"   # 沒有設定檔時沿用環境變數
     save_setting("permission_mode", "acceptEdits", "local", work)
-    ctx, _, _ = build(parse_args(["--workdir", str(work)]), console)
-    assert ctx.permissions.mode == "acceptEdits" and STATE.permission_mode == "acceptEdits"
-    ctx, _, _ = build(parse_args(["--workdir", str(work), "--mode", "dontAsk"]), console)
-    assert ctx.permissions.mode == "dontAsk" and STATE.permission_mode == "dontAsk"
+    ctx, _ = build(parse_args(["--workdir", str(work)]), console)
+    assert ctx.config.mode == "acceptEdits"
+    ctx, _ = build(parse_args(["--workdir", str(work), "--mode", "dontAsk"]), console)
+    assert ctx.config.mode == "dontAsk"
 
 
 def test_save_and_reset_setting_accept_positional_workdir(work):
@@ -475,8 +406,8 @@ async def test_config_list_and_bare_command_show_every_key_masked(work):
 @pytest.mark.asyncio
 async def test_config_get_reads_live_values(work):
     app = make_app(work)
-    app.ctx.permissions.mode = "acceptEdits"
-    app.ctx.language = "English"
+    app.agent.reconfigure(mode="acceptEdits")
+    app.agent.reconfigure(language="English")
     app.renderer.show_thinking = False
     assert "permission_mode = acceptEdits" in await run(app, "/config get permission_mode")
     assert "language = English" in await run(app, "/config get language")
@@ -497,36 +428,36 @@ async def test_config_set_applies_live_persists_by_scope_and_syncs_state(work, i
     assert app.cfg.temperature == 0.4 and read_json(local)["config"]["temperature"] == 0.4
     assert "已寫入 local" in out
     await run(app, "/config set max_turns 12 --scope project")
-    assert app.ctx.max_turns == 12 and read_json(project)["config"]["max_turns"] == 12
+    assert app.agent.config.max_turns == 12 and read_json(project)["config"]["max_turns"] == 12
     await run(app, "/config set show_thinking off --scope=user")
     assert app.renderer.show_thinking is False and read_json(user)["config"]["show_thinking"] is False
     await run(app, '/config set language ""')
-    assert app.ctx.language == "" and read_json(local)["config"]["language"] == ""
+    assert app.agent.config.language == "" and read_json(local)["config"]["language"] == ""
     await run(app, "/config set permission_mode plan")
-    assert app.ctx.permissions.mode == "plan" and read_json(local)["permissions"]["defaultMode"] == "plan"
+    assert app.agent.config.mode == "plan" and read_json(local)["permissions"]["defaultMode"] == "plan"
     await run(app, "/config set compact_keep_recent 7")
-    assert app.ctx.compaction.keep_recent_turns == 7
+    assert app.agent.config.compaction.keep_recent_turns == 7
     await run(app, "/config set context_tokens 65536")
     assert app.renderer.window == 65536 and app.cfg.context_tokens == 65536
     assert read_json(local)["model"]["context_tokens"] == 65536
     assert "下次啟動生效" in await run(app, "/config set browser true")
     assert app.cfg.browser is True
 
-    assert (STATE.max_turns, STATE.permission_mode, STATE.show_thinking) == (12, "plan", False)
-    assert (STATE.temperature, STATE.language, STATE.context_tokens) == (0.4, "", 65536)
+    assert (app.agent.config.max_turns, app.agent.config.mode, app.renderer.show_thinking) == (12, "plan", False)
+    assert (app.cfg.temperature, app.agent.config.language, app.cfg.context_tokens) == (0.4, "", 65536)
 
 
 @pytest.mark.asyncio
 async def test_config_set_rejects_bad_input_without_side_effects(work):
     app = make_app(work)
-    turns = app.ctx.max_turns
+    turns = app.agent.config.max_turns
     assert "max_turns 不可小於 1" in await run(app, "/config set max_turns 0")
     assert "未知設定鍵 nope" in await run(app, "/config set nope 1")
     assert "請提供 temperature 的值" in await run(app, "/config set temperature")
     assert "未知範圍 'global'" in await run(app, "/config set temperature 0.5 --scope global")
     assert "未知範圍 ''" in await run(app, "/config set temperature 0.5 --scope")
     assert "用法：/config set" in await run(app, "/config set")
-    assert app.ctx.max_turns == turns and app.cfg.temperature == 0.0
+    assert app.agent.config.max_turns == turns and app.cfg.temperature == 0.0
     assert not (work / ".agent").exists()
 
 
@@ -557,11 +488,11 @@ async def test_config_reset_falls_back_to_lower_scope_then_default(work):
     assert "已從 local 移除 temperature" in out and app.cfg.temperature == 0.2
     assert "local 範圍沒有設定 temperature" in await run(app, "/config reset temperature")
     await run(app, "/config reset temperature --scope project")
-    assert app.cfg.temperature == default_temp and STATE.temperature == default_temp
+    assert app.cfg.temperature == default_temp
 
     await run(app, "/config set permission_mode plan")
     await run(app, "/config reset permission_mode")
-    assert app.ctx.permissions.mode == "default"
+    assert app.agent.config.mode == "default"
     assert "未知範圍" in await run(app, "/config reset temperature --scope nope")
     assert "用法：/config reset" in await run(app, "/config reset")
 
@@ -575,7 +506,7 @@ async def test_config_reset_rejects_invalid_fallback_without_changes(work):
     await run(app, "/config set permission_mode plan")
     out = await run(app, "/config reset permission_mode")
     assert "已從 local 移除 permission_mode" in out and "不合法" in out
-    assert app.ctx.permissions.mode == "plan"
+    assert app.agent.config.mode == "plan"
 
 
 @pytest.mark.asyncio
@@ -593,7 +524,7 @@ async def test_config_secret_is_never_echoed_but_saved_in_full(work):
 async def test_config_model_key_round_trips_through_project_scope(work):
     app = make_app(work)
     await run(app, "/config set model qwen-y --scope project")
-    assert app.ctx.model.name == "qwen-y" and app.cfg.model == "qwen-y"
+    assert app.agent.scope.model.name == "qwen-y" and app.cfg.model == "qwen-y"
     assert read_json(settings_path_for_scope("project", work))["model"]["name"] == "qwen-y"
     assert load_settings(work).config_scopes["model"] == "project"
     assert "（範圍：project）" in await run(app, "/config get model")
@@ -607,11 +538,11 @@ async def test_config_set_at_shadowed_scope_persists_but_keeps_live_value(work):
     await run(app, "/config set temperature 0.9")
     out = await run(app, "/config set temperature 0.2 --scope project")
     assert "已寫入 project" in out and "local 範圍的設定優先" in out and "目前值維持 0.9" in out
-    assert app.cfg.temperature == 0.9 and STATE.temperature == 0.9
+    assert app.cfg.temperature == 0.9
     assert read_json(settings_path_for_scope("project", work))["config"]["temperature"] == 0.2
     await run(app, "/config set permission_mode plan")
     assert "local 範圍的設定優先" in await run(app, "/config set permission_mode acceptEdits --scope user")
-    assert app.ctx.permissions.mode == "plan"
+    assert app.agent.config.mode == "plan"
     # 移除不生效的那一層不改目前值；移除生效中的那一層後，被遮蔽的值才生效
     out = await run(app, "/config reset temperature --scope project")
     assert "已從 project 移除 temperature" in out and "目前值維持 0.9" in out and app.cfg.temperature == 0.9
@@ -623,25 +554,25 @@ async def test_config_set_at_shadowed_scope_persists_but_keeps_live_value(work):
 @pytest.mark.asyncio
 async def test_config_reset_with_nothing_saved_keeps_flag_and_mode_values(work):
     app = make_app(work)
-    app.ctx.permissions.mode = "plan"   # 等同 --mode plan 或 /mode plan，沒有寫進設定檔
+    app.agent.reconfigure(mode="plan")   # 等同 --mode plan 或 /mode plan，沒有寫進設定檔
     out = await run(app, "/config reset permission_mode")
     assert "local 範圍沒有設定 permission_mode" in out and "目前值維持 plan" in out
-    assert app.ctx.permissions.mode == "plan" and STATE.permission_mode == "plan"
-    app.ctx.model.name = "cli-model"
+    assert app.agent.config.mode == "plan"
+    app.agent.scope.model.name = "cli-model"
     await run(app, "/config reset model --scope user")
-    assert app.ctx.model.name == "cli-model"
+    assert app.agent.scope.model.name == "cli-model"
 
 
 @pytest.mark.asyncio
 async def test_config_set_strips_one_pair_of_quotes(work):
     app = make_app(work)
     await run(app, '/config set language "Traditional Chinese"')
-    assert app.ctx.language == "Traditional Chinese"
+    assert app.agent.config.language == "Traditional Chinese"
     assert read_json(settings_path_for_scope("local", work))["config"]["language"] == "Traditional Chinese"
     await run(app, "/config set classifier_model 'qwen small'")
     assert app.cfg.classifier_model == "qwen small"
     await run(app, "/config set language ''")
-    assert app.ctx.language == ""
+    assert app.agent.config.language == ""
     assert "base_url 不可為空" in await run(app, '/config set base_url ""')
     assert app.cfg.base_url == Config.from_env().base_url
 
@@ -660,7 +591,7 @@ async def test_legacy_settings_subcommands_still_work(work):
     assert "API Key 已更新為 sk-...ijkl" in await run(app, "/config api-key sk-abcdefghijkl")
     assert "API Key 已更新為 ****" in await run(app, "/settings key short")
     assert "模型已切換為 qwen-x" in await run(app, "/settings model qwen-x")
-    assert app.ctx.model.name == "qwen-x"
+    assert app.agent.scope.model.name == "qwen-x"
     assert read_json(local)["model"] == {"base_url": "http://10.1.2.3:9000/v1", "api_key": "short",
                                          "name": "qwen-x"}
     assert "請提供 ip 的值" in await run(app, "/settings ip")
@@ -671,7 +602,7 @@ async def test_legacy_settings_subcommands_still_work(work):
 async def test_legacy_settings_uses_permission_local_settings_path(work, tmp_path):
     custom = tmp_path / "custom" / "settings.local.json"
     app = make_app(work)
-    app.ctx.permissions.local_settings = custom
+    app.agent.services.permissions.local_settings = custom
     save_local_model_settings(custom, model="old")
     assert "（已寫入 settings.local.json）" in await run(app, "/settings model new")
     assert read_json(custom)["model"]["name"] == "new"
@@ -688,7 +619,7 @@ async def test_config_set_sampling_reaches_every_pool_node_and_reset_unsets(work
                       "edge": ModelNodeConfig("edge", "http://10.0.0.2:8080", "s", sampling=Sampling(top_p=0.3))},
                      instances={"default": lead})
     app = make_app(work, model=lead)
-    app.ctx.model_pool = pool
+    app.agent.services.model_pool = pool
     out = await run(app, "/config set top_p 0.9")
     assert "top_p = 0.9" in out and read_json(settings_path_for_scope("local", work))["config"]["top_p"] == 0.9
     assert lead.sampling == Sampling(temperature=0.5, top_p=0.9)

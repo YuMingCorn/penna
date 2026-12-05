@@ -6,7 +6,7 @@
 - 回答 {answers: [{header, question, selected: [label], text: str|null, skipped: bool}]}，每題一筆、順序與問題相同；
   略過的題目 skipped=true、selected 是空的、text 是 null。
 
-問題以 UserQuestion 事件送出（進對話存檔、trace、stream-json 與網頁），答案由 AgentContext.ask_user 回呼取得：
+問題以 UserQuestion 事件送出（進對話存檔、trace、stream-json 與網頁），答案由 AgentScope.ask_user 回呼取得：
 終端機與網頁各自提供。沒有回呼（-p 單次執行、背景子 agent）時這個工具不送給模型；
 模型照樣呼叫它時立刻回傳「沒有使用者可以回答」，不會卡住。
 問使用者不需要權限（deny 規則仍有效）；不是唯讀工具，所以執行器不會在串流中提早平行啟動它。
@@ -197,7 +197,7 @@ async def _run(args: dict, ctx: ToolContext) -> ToolOutput:
         return ToolOutput(f"Error: {questions}", True)
     event = ev.UserQuestion(tool_call_id=ctx.tool_call_id, questions=questions)
     ctx.send(event)
-    ask = getattr(ctx.agent, "ask_user", None)
+    ask = ctx.agent.scope.ask_user if ctx.agent is not None else None
     if ask is None:
         return ToolOutput(NO_USER)
     return ToolOutput(answers_json(final_answers(questions, await ask(event))))

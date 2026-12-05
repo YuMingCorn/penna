@@ -14,12 +14,11 @@ from pathlib import Path
 import pytest
 
 from penna.context.project import ProjectContext
-from penna.context.session import Session
 from penna.model.client import OpenAIModel
-from penna.permission.engine import PermissionEngine
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
 
 from .fake import chunk, sse_transport
+from .agent_factory import make_agent
 
 MODES = ("default", "plan", "auto")
 AGENTS_TEXT = "repo AGENTS：用 pytest"
@@ -39,8 +38,8 @@ def _project_tree(tmp_path: Path) -> tuple[Path, Path]:
     return home, repo
 
 
-def _context(repo: Path, home: Path, mode: str, model: OpenAIModel) -> AgentContext:
-    ctx = AgentContext(workdir=repo, model=model, permissions=PermissionEngine.from_strings(repo, mode))
+def _context(repo: Path, home: Path, mode: str, model: OpenAIModel) -> Agent:
+    ctx = make_agent(repo, model, mode=mode)
     ctx.use_project(ProjectContext.load(repo, home))
     return ctx
 
@@ -51,7 +50,7 @@ async def _sent_body(repo: Path, home: Path, mode: str) -> dict:
     model = OpenAIModel(base_url="http://127.0.0.1:1/v1", api_key="local", model="m",
                         transport=sse_transport([chunk("ok", finish="stop")], requests=bodies))
     ctx = _context(repo, home, mode, model)
-    async for _ in query("hello", ctx=ctx, session=Session.create(repo, persist=False)):
+    async for _ in query("hello", ctx):
         pass
     await model.http.aclose()
     return bodies[0]
@@ -82,7 +81,7 @@ def test_system_blocks_end_with_deferred_catalog_then_mode_blocks(tmp_path):
     expected = {"default": ["權限模式"], "plan": ["權限模式", "plan 模式提示"], "auto": ["權限模式", "auto 模式提示"]}
     for mode, mode_names in expected.items():
         ctx = _context(repo, home, mode, model)
-        ctx.system_prompt_extra = "worktree 備註"
+        ctx.scope.system_prompt_extra = "worktree 備註"
         names = [n for n, _ in ctx.system_prompt_blocks()]
         tail = names[-(len(mode_names) + 2):]
         assert tail == ["額外上下文（system_prompt_extra）", "延遲載入工具目錄", *mode_names], names
@@ -92,9 +91,9 @@ def test_system_blocks_end_with_deferred_catalog_then_mode_blocks(tmp_path):
 def test_activating_a_deferred_tool_only_changes_the_prompt_after_the_context_blocks(tmp_path):
     home, repo = _project_tree(tmp_path)
     ctx = _context(repo, home, "default", OpenAIModel(base_url="http://127.0.0.1:1/v1", api_key="local", model="m"))
-    ctx.system_prompt_extra = "worktree 備註"
+    ctx.scope.system_prompt_extra = "worktree 備註"
     before = ctx.system_prompt()
-    assert ctx.tools.activate(["SymbolOutline"]) == ["SymbolOutline"]
+    assert ctx.scope.tools.activate(["SymbolOutline"]) == ["SymbolOutline"]
     after = ctx.system_prompt()
     assert before != after                             # 目錄縮短了
     common = os.path.commonprefix([before, after])

@@ -132,13 +132,13 @@ def test_every_terminal_variant_has_a_case():
 async def test_terminal_contract(tmp_path, stop_reason):
     build, terminal_cls, tail_ok = CASES[stop_reason]
     agent, started = build(tmp_path)
-    session = Session.create(tmp_path)
+    session = agent.scope.session = Session.create(tmp_path)   # 要寫檔的對話：下面讀它的存檔
 
     if started is None:
-        events = [e async for e in run_query("x", agent, session)]
+        events = [e async for e in run_query("x", agent)]
         done = events[-1]
     else:   # 中斷：工具開始後取消請求；Done 只寫進存檔與 trace（產生器已被取消，送不出去）
-        task = asyncio.ensure_future(_drain(run_query("x", agent, session)))
+        task = asyncio.ensure_future(_drain(run_query("x", agent)))
         await asyncio.wait_for(started.wait(), 5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

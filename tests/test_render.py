@@ -19,8 +19,6 @@ from penna.cli import render as render_mod
 from penna.context.config import DEFAULT_LANGUAGE
 from penna.context.project import (InstructionFile, ProjectContext, instruction_blocks,
                                    render_instructions)
-from penna.runtime.loop import AgentContext
-from penna.permission.engine import PermissionEngine
 from penna.context.prompt import build_system_prompt, shell_guidance, system_blocks
 from penna.cli.render import (ARG_PREVIEW_CHARS, Renderer, bar_style, can_print, data_table,
                                   fmt_args, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, safe, section,
@@ -28,6 +26,7 @@ from penna.cli.render import (ARG_PREVIEW_CHARS, Renderer, bar_style, can_print,
 from penna.tools.shell import Shell
 
 from .fake import FakeModel
+from .agent_factory import make_agent
 
 # ---- 測試用 Console ------------------------------------------------------
 
@@ -344,16 +343,14 @@ def test_build_system_prompt_equals_blocks_join(tmp_path, mode, extra, language,
 
 
 def test_agent_context_system_prompt_equals_blocks_join(tmp_path):
-    ctx = AgentContext(workdir=tmp_path, model=FakeModel(),
-                       permissions=PermissionEngine.from_strings(tmp_path, "default"))
+    ctx = make_agent(tmp_path, FakeModel(), mode="default")
     assert ctx.system_prompt() == "\n\n".join(t for _, t in ctx.system_prompt_blocks())
 
 
 def test_agent_context_extra_adds_one_block(tmp_path):
-    ctx = AgentContext(workdir=tmp_path, model=FakeModel(),
-                       permissions=PermissionEngine.from_strings(tmp_path, "acceptEdits"))
+    ctx = make_agent(tmp_path, FakeModel(), mode="acceptEdits")
     base = ctx.system_prompt_blocks()
-    ctx.system_prompt_extra = "  worktree 備註  "
+    ctx.scope.system_prompt_extra = "  worktree 備註  "
     blocks = ctx.system_prompt_blocks()
     # 這個區塊接在專案上下文之後、延遲載入工具目錄與權限模式（最常變的）之前
     cut = [n for n, _ in base].index("延遲載入工具目錄")
@@ -362,14 +359,13 @@ def test_agent_context_extra_adds_one_block(tmp_path):
     assert ctx.system_prompt() == "\n\n".join(t for _, t in blocks)
     assert ctx.system_prompt().endswith("Permission mode: acceptEdits")
     # 只有空白等於沒給：不產生多餘區塊
-    ctx.system_prompt_extra = "   "
+    ctx.scope.system_prompt_extra = "   "
     assert ctx.system_prompt_blocks() == base
 
 
 def test_agent_context_includes_project_sections(tmp_path):
     home, repo = _project_tree(tmp_path)
-    ctx = AgentContext(workdir=repo, model=FakeModel(),
-                       permissions=PermissionEngine.from_strings(repo, "default"))
+    ctx = make_agent(repo, FakeModel(), mode="default")
     ctx.use_project(ProjectContext.load(repo, home))
     blocks = ctx.system_prompt_blocks()
     assert ctx.system_prompt() == "\n\n".join(t for _, t in blocks)

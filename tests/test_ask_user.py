@@ -17,15 +17,15 @@ from penna.cli.input_layer import InputRouter
 from penna.cli.render import Renderer
 from penna.cli.web_page import PAGE
 from penna.context.session import Session
-from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
 from penna.tools.ask_user import MAX_HEADER_CHARS, MAX_OPTIONS, MAX_QUESTIONS, NO_USER
 
 from .fake import FakeModel, call, text
 from .test_cov_cli_commands import drive, isolated_env  # noqa: F811
 from .test_input_layer import make_console
 from .test_web import lines, running  # noqa: F811
+from .agent_factory import make_agent
 
 TIMEOUT_S = 10   # 沒有回答者時工具必須馬上回來；掛住就是 bug，不能讓測試跟著掛
 
@@ -47,16 +47,16 @@ def answer(header: str, question: str, selected=(), text_: str | None = None, sk
 
 
 def make(tmp_path, model, *, ask_user=None, mode: str = "default", subagents: bool = False):
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path, mode=mode))
-    ctx.ask_user = ask_user
+    ctx = make_agent(tmp_path, model, mode=mode, session=Session.create(tmp_path))
+    ctx.scope.ask_user = ask_user
     if subagents:
         ctx.enable_subagents()
-    return ctx, Session.create(tmp_path)
+    return ctx, ctx.scope.session
 
 
 async def run(ctx, session, prompt: str = "請問使用者") -> list[ev.Event]:
     async def collect():
-        return [e async for e in query(prompt, ctx=ctx, session=session)]
+        return [e async for e in query(prompt, ctx)]
     return await asyncio.wait_for(collect(), TIMEOUT_S)
 
 
@@ -151,13 +151,13 @@ def test_the_context_view_counts_only_the_tools_that_are_sent(tmp_path):
     from penna.cli.views import context_parts
 
     ctx, session = make(tmp_path, FakeModel())
-    without = {p.label: p.tokens for p in context_parts(ctx, session)}["系統工具"]
+    without = {p.label: p.tokens for p in context_parts(ctx)}["系統工具"]
 
     async def reply(q):
         return None
 
-    ctx.ask_user = reply
-    with_asker = {p.label: p.tokens for p in context_parts(ctx, session)}["系統工具"]
+    ctx.scope.ask_user = reply
+    with_asker = {p.label: p.tokens for p in context_parts(ctx)}["系統工具"]
 
     assert with_asker > without
 
@@ -298,7 +298,7 @@ async def test_the_question_is_shown_before_the_answer_arrives(tmp_path):
         return [answer("年度", "報表要用哪一年的資料？", ["2024 年"])]
 
     ctx, session = make(tmp_path, FakeModel(ask_call(), text("完成")), ask_user=reply)
-    stream = query("x", ctx=ctx, session=session)
+    stream = query("x", ctx)
     seen: list[ev.Event] = []
 
     async def drive_stream():
@@ -471,8 +471,7 @@ def test_spawn_child_carries_the_callback_to_subagents(tmp_path):
 
     ctx, _ = make(tmp_path, FakeModel(), ask_user=reply)
 
-    assert ctx.spawn_child("helper").ask_user is reply
-    assert ctx.for_workdir(tmp_path / "wt").ask_user is reply
+    assert ctx.spawn_child("helper").scope.ask_user is reply
 
 
 @pytest.mark.asyncio
@@ -511,12 +510,12 @@ async def test_a_background_subagent_has_no_ask_tool_and_a_call_gets_the_fallbac
     ctx, session = make(tmp_path, RoutedModel(lead, sub), ask_user=reply, subagents=True)
 
     await run(ctx, session)
-    rec = await ctx.background_tasks.wait("task_1", timeout=TIMEOUT_S)
+    rec = await ctx.services.background_tasks.wait("task_1", timeout=TIMEOUT_S)
 
     assert rec.state == "completed" and asked == []
     assert "AskUser" not in sent_tools(sub, 0)
     assert tool_content(sub, 1, "sq") == NO_USER
-    await ctx.background_tasks.shutdown()
+    await ctx.services.background_tasks.shutdown()
 
 
 def system_prompt(model: FakeModel, request: int = 0) -> str:
@@ -554,8 +553,8 @@ async def test_a_subagent_that_cannot_ask_is_told_to_report_the_blocker_and_the_
 
     await run(ctx, session)
     if background:
-        await ctx.background_tasks.wait("task_1", timeout=TIMEOUT_S)
-        await ctx.background_tasks.shutdown()
+        await ctx.services.background_tasks.wait("task_1", timeout=TIMEOUT_S)
+        await ctx.services.background_tasks.shutdown()
 
     prompt = system_prompt(sub)
     assert "AskUser" not in sent_tools(sub, 0)
@@ -757,7 +756,7 @@ async def test_web_the_page_gets_the_questions_and_the_answers_reach_the_model(r
         ("年度", False, ["2023 年", "2024 年"]), ("格式", True, ["Excel", "PDF", "CSV"]), ("備註", False, [])]
     assert asked["questions"][0]["options"][0] == {"label": "2023 年", "description": "去年的完整資料"}
     assert [r.status_code for r in replies] == [200]
-    assert [(a["header"], a["selected"], a["text"], a["skipped"]) for a in tool_answers(app.ctx.model)] == [
+    assert [(a["header"], a["selected"], a["text"], a["skipped"]) for a in tool_answers(app.agent.scope.model)] == [
         ("年度", ["2024 年"], None, False), ("格式", ["Excel", "CSV"], "加摘要", False), ("備註", [], None, True)]
     assert events[-1]["type"] == "done" and events[-1]["final_text"] == "好，用 2024"
     assert not app.questions and not app.pending
@@ -769,7 +768,7 @@ async def test_web_typed_text_is_trimmed_and_a_blank_one_is_no_text(running):
 
     await ask_page(client, {"answers": [pick(text_="  前年的  "), {"selected": [], "text": "   ", "skipped": True}]})
 
-    assert [(a["selected"], a["text"], a["skipped"]) for a in tool_answers(app.ctx.model)] == [
+    assert [(a["selected"], a["text"], a["skipped"]) for a in tool_answers(app.agent.scope.model)] == [
         ([], "前年的", False), ([], None, True)]
 
 
@@ -782,7 +781,7 @@ async def test_web_an_unknown_or_already_answered_question_id_is_the_usual_404(r
     again = await client.post("/answer", content=json.dumps({"id": "q1", "answers": [pick(text_="兩次")]}).encode())
 
     assert [r.status_code for r in replies] == [200] and again.status_code == 404
-    assert tool_answers(app.ctx.model)[0]["text"] == "一次"
+    assert tool_answers(app.agent.scope.model)[0]["text"] == "一次"
 
 
 WRONG_SHAPES = [
@@ -821,7 +820,7 @@ async def test_web_a_reply_in_the_wrong_shape_does_not_answer_the_question(runni
             seen.append(final.status_code)
 
     assert seen[0][0] == 400 and complaint in seen[0][1] and seen[0][2] is True
-    assert seen[1] == 200 and tool_answers(app.ctx.model)[0]["selected"] == ["2024 年"]
+    assert seen[1] == 200 and tool_answers(app.agent.scope.model)[0]["selected"] == ["2024 年"]
 
 
 @pytest.mark.asyncio
@@ -836,7 +835,7 @@ async def test_web_questions_and_permission_prompts_are_answered_in_their_own_fo
     kinds = [e["type"] for e in events]
     assert kinds.index("user_question") < kinds.index("permission_request")
     assert (app.workdir / "a.txt").read_text(encoding="utf-8") == "hi"
-    assert tool_answers(app.ctx.model, 1, "q1")[0]["selected"] == ["a.txt"]
+    assert tool_answers(app.agent.scope.model, 1, "q1")[0]["selected"] == ["a.txt"]
 
 
 @pytest.mark.asyncio
@@ -860,7 +859,7 @@ async def test_web_nobody_answering_in_time_skips_every_question(running, monkey
 
     events, _ = await ask_page(client)    # 不回答
 
-    assert [a["skipped"] for a in tool_answers(app.ctx.model)] == [True, True]
+    assert [a["skipped"] for a in tool_answers(app.agent.scope.model)] == [True, True]
     assert events[-1]["final_text"] == "我自己決定" and not app.questions
 
 
@@ -874,7 +873,7 @@ async def test_web_stop_while_a_question_waits_ends_the_run(running):
                 assert (await client.post("/stop")).json() == {"stopped": True}
 
     assert app.running.done() and not app.questions
-    assert len(app.ctx.model.requests) == 1       # 沒有人回答，模型不會繼續
+    assert len(app.agent.scope.model.requests) == 1       # 沒有人回答，模型不會繼續
 
 
 @pytest.mark.asyncio
@@ -883,8 +882,8 @@ async def test_web_a_subagents_question_reaches_the_page(running):
     color = {"header": "顏色", "question": "用什麼顏色？", "options": [{"label": "藍"}, {"label": "紅"}]}
     lead = FakeModel(call("Agent", {"description": "選色", "prompt": "選一個顏色"}, "a1"), text("子 agent 說完了"))
     sub = FakeModel(ask_call(color, id_="sq"), text("好"))
-    app.ctx.model = RoutedModel(lead, sub)
-    app.ctx.enable_subagents()
+    app.agent.scope.model = RoutedModel(lead, sub)
+    app.agent.enable_subagents()
 
     events, replies = await ask_page(client, {"answers": [pick("藍")]})
 
@@ -928,9 +927,9 @@ def patch_build(monkeypatch, work, model):
 
     cfg = Config.from_env()
     cfg.workdir, cfg.browser, cfg.context_tokens = work, False, 128_000
-    ctx = AgentContext(workdir=work, model=model, permissions=PermissionEngine(work, mode="default"))
+    ctx = make_agent(work, model, mode="default", session=Session.create(work, persist=False))
     ctx.use_project(ProjectContext.load(work))
-    monkeypatch.setattr(cli_app, "build", lambda args, console: (ctx, Session.create(work, persist=False), cfg))
+    monkeypatch.setattr(cli_app, "build", lambda args, console: (ctx, cfg))
     monkeypatch.setattr(cli_app, "setup_windows_console", lambda: None)
     return cli_app, ctx
 
@@ -944,7 +943,7 @@ async def test_single_shot_print_mode_never_waits_for_an_answer(isolated_env, mo
                                                "--output-format", "stream-json"]), TIMEOUT_S * 3)
 
     out = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
-    assert rc == 0 and ctx.ask_user is None
+    assert rc == 0 and ctx.scope.ask_user is None
     assert "AskUser" not in sent_tools(model, 0)                    # -p 不把它送給模型
     assert [o["label"] for o in next(e for e in out if e["type"] == "user_question")["questions"][0]["options"]] == [
         "2023 年", "2024 年"]
@@ -977,7 +976,7 @@ async def test_interactive_terminal_asks_the_person_at_the_keyboard(isolated_env
 
     rc = await asyncio.wait_for(cli_app.amain(["--workdir", str(isolated_env), "--trust"]), TIMEOUT_S * 3)
 
-    assert rc == 0 and ctx.ask_user is not None
+    assert rc == 0 and ctx.scope.ask_user is not None
     assert asked == [("penna", ["年度"])]
     assert tool_answers(model)[0]["selected"] == ["2024 年"]
     assert "AskUser" in sent_tools(model, 0)

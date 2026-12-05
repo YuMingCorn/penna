@@ -9,13 +9,13 @@ from pathlib import Path
 import pytest
 
 from penna.context.session import Session
-from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
 from penna.runtime.trace import Trace, traces_dir
 from penna.tools.base import MAX_OUTPUT, Tool, ToolOutput, limit_output, obj
 
 from .fake import FakeModel, call, text
+from .agent_factory import make_agent, scoped_engine
 
 BIG = "".join(f"line {i:05d}\n" for i in range(10_000))          # 110k 字，開頭與結尾都可辨認
 TAIL_MARK = "FAILED tests/test_x.py::test_y - AssertionError"
@@ -27,10 +27,10 @@ def _big_tool() -> Tool:
     return Tool("Big", "prints a lot", obj({}), run, read_only=True, auto_allow=True)
 
 
-def _ctx(tmp_path, model, *tools: Tool) -> tuple[AgentContext, Session]:
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path))
-    ctx.tools.add(*tools)
-    return ctx, Session.create(tmp_path)
+def _ctx(tmp_path, model, *tools: Tool) -> tuple[Agent, Session]:
+    ctx = make_agent(tmp_path, model, session=Session.create(tmp_path))
+    ctx.scope.tools.add(*tools)
+    return ctx, ctx.scope.session
 
 
 def _rows(session: Session) -> list[dict]:
@@ -54,7 +54,7 @@ def test_limit_output_keeps_head_and_tail_and_names_the_file():
 async def test_full_tool_output_is_saved_and_model_sees_head_tail_and_path(tmp_path):
     model = FakeModel(call("Big", {}), text("done"))
     ctx, s = _ctx(tmp_path, model, _big_tool())
-    events = await _run(query("run it", ctx=ctx, session=s))
+    events = await _run(query("run it", ctx))
 
     result = next(e for e in events if isinstance(e, ev.ToolResult))
     assert result.exit_code == 1 and result.is_error and result.duration_s >= 0
@@ -69,7 +69,7 @@ async def test_full_tool_output_is_saved_and_model_sees_head_tail_and_path(tmp_p
 async def test_trace_records_manifest_request_model_calls_prompts_and_events(tmp_path):
     model = FakeModel(call("Big", {}), text("done"))
     ctx, s = _ctx(tmp_path, model, _big_tool())
-    await _run(query("run it", ctx=ctx, session=s))
+    await _run(query("run it", ctx))
 
     root = traces_dir(tmp_path / ".agent") / s.id
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
@@ -115,8 +115,8 @@ async def test_every_turn_request_can_be_rebuilt_from_the_trace_even_after_clear
     model = Snapshotting(call("Big", {}, "c1"), call("Big", {}, "c2"), call("Big", {}, "c3"), text("done"))
     model.sent = []
     ctx, s = _ctx(tmp_path, model, _big_tool())
-    ctx.compaction = CompactionConfig(clear_at=1_000, summarize_at=10**9, keep_tool_results=1)
-    events = await _run(query("run it", ctx=ctx, session=s))
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=1_000, summarize_at=10**9, keep_tool_results=1))
+    events = await _run(query("run it", ctx))
     assert any(isinstance(e, ev.CompactionDone) for e in events)
 
     root = s.trace.root
@@ -140,8 +140,8 @@ async def test_cleared_tool_result_points_at_its_full_output_and_read_may_open_i
 
     model = FakeModel(call("Big", {}, "c1"), call("Big", {}, "c2"), call("Big", {}, "c3"), text("done"))
     ctx, s = _ctx(tmp_path, model, _big_tool())
-    ctx.compaction = CompactionConfig(clear_at=1_000, summarize_at=10**9, keep_tool_results=1)
-    await _run(query("run it", ctx=ctx, session=s))
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=1_000, summarize_at=10**9, keep_tool_results=1))
+    await _run(query("run it", ctx))
 
     cleared = [m["content"] for m in model.requests[-1] if m.get("role") == "tool" and is_cleared(m["content"])]
     assert len(cleared) == 2
@@ -150,7 +150,7 @@ async def test_cleared_tool_result_points_at_its_full_output_and_read_may_open_i
         path = re.search(r"完整輸出存在 (\S+)，", content).group(1)
         assert not Path(path).is_absolute() and path.startswith(".agent/traces/")
         assert (tmp_path / path).read_text(encoding="utf-8") == BIG + TAIL_MARK       # 指向它自己的完整輸出
-        assert PermissionEngine(tmp_path).check(read, {"file_path": path}).verdict == "allow"
+        assert scoped_engine(tmp_path).check(read, {"file_path": path}).verdict == "allow"
 
 
 def _seed_conversation(s: Session) -> None:
@@ -171,10 +171,10 @@ async def test_summary_keeps_recent_tail_and_the_verbatim_request(tmp_path, repl
     from penna.runtime.loop import _compact, _Tokens
 
     ctx, s = _ctx(tmp_path, FakeModel(text(reply)))
-    ctx.compaction = CompactionConfig(clear_at=10, summarize_at=20, keep_recent_turns=2)
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=10, summarize_at=20, keep_recent_turns=2))
     _seed_conversation(s)
     request = s.messages[0]["content"]
-    await _run(_compact(ctx, s, _Tokens(), request))
+    await _run(_compact(ctx, _Tokens(), request))
 
     first = s.messages[0]["content"]
     assert marker in first
@@ -190,11 +190,11 @@ async def test_summary_does_not_repeat_a_request_that_is_still_in_the_tail(tmp_p
     from penna.runtime.loop import _compact, _Tokens
 
     ctx, s = _ctx(tmp_path, FakeModel(text("S")))
-    ctx.compaction = CompactionConfig(clear_at=10, summarize_at=20, keep_recent_turns=2)
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=10, summarize_at=20, keep_recent_turns=2))
     _seed_conversation(s)
     s.append({"role": "user", "content": "NEW REQUEST: add tests"})
     s.append({"role": "assistant", "content": "ok"})
-    await _run(_compact(ctx, s, _Tokens(), "NEW REQUEST: add tests"))
+    await _run(_compact(ctx, _Tokens(), "NEW REQUEST: add tests"))
     assert sum(str(m["content"]).count("NEW REQUEST: add tests") for m in s.messages) == 1
 
 
@@ -253,9 +253,9 @@ async def test_manual_compact_writes_no_current_request_block(tmp_path):
     from penna.runtime.loop import _contains_text, compact_now
 
     ctx, s = _ctx(tmp_path, FakeModel(text("S")))
-    ctx.compaction = CompactionConfig(keep_recent_turns=2)
+    ctx.reconfigure(compaction=CompactionConfig(keep_recent_turns=2))
     _seed_conversation(s)
-    await _run(compact_now(ctx, s))
+    await _run(compact_now(ctx))
     assert "<current-request>" not in s.messages[0]["content"]
     assert not _contains_text([{"role": "user", "content": "see the prefix"}], "fix")      # 不是段落就不算
     assert _contains_text([{"role": "user", "content": "<notice>\n\nfix"}], "fix")
@@ -264,10 +264,10 @@ async def test_manual_compact_writes_no_current_request_block(tmp_path):
 @pytest.mark.asyncio
 async def test_session_without_persistence_has_no_trace(tmp_path):
     model = FakeModel(call("Big", {}), text("done"))
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path))
-    ctx.tools.add(_big_tool())
-    s = Session(tmp_path / "x.jsonl", persist=False)
-    events = await _run(query("run it", ctx=ctx, session=s))
+    ctx = make_agent(tmp_path, model, session=Session(tmp_path / "x.jsonl", persist=False))
+    ctx.scope.tools.add(_big_tool())
+    s = ctx.scope.session
+    events = await _run(query("run it", ctx))
     result = next(e for e in events if isinstance(e, ev.ToolResult))
     assert s.trace is None and result.output_path == ""
     assert "the full output was not saved" in result.content and result.content.endswith(TAIL_MARK)
@@ -281,7 +281,7 @@ async def test_subagent_events_are_written_once_into_the_parent_trace(tmp_path):
                       text("lead done"))
     ctx, s = _ctx(tmp_path, model, _big_tool())
     ctx.enable_subagents()
-    await _run(query("go", ctx=ctx, session=s))
+    await _run(query("go", ctx))
 
     rows = _rows(s)
     child_results = [r for r in rows if r["type"] == "tool_result" and r["name"] == "Big"]
@@ -304,7 +304,7 @@ async def test_cancelled_request_ends_with_done_in_the_trace(tmp_path):
     seen = []
 
     async def consume():
-        async for e in query("x", ctx=ctx, session=s):
+        async for e in query("x", ctx):
             seen.append(e)
 
     task = asyncio.ensure_future(consume())

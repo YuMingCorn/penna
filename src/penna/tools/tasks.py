@@ -30,7 +30,7 @@ def task_tools(store: TaskStore) -> list[Tool]:
 
     async def update(args: dict, tctx: ToolContext) -> ToolOutput:
         tid = str(args.get("taskId", "")).lstrip("#")
-        mgr = getattr(tctx.agent, "worktrees", None)
+        mgr = tctx.agent.services.worktrees if tctx.agent is not None else None
         if args.get("status") == "completed" and mgr is not None:
             try:
                 cur = store.get(tid)

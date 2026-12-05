@@ -15,6 +15,7 @@ from penna.cli.commands import App, apply_config
 from penna.cli.render import Renderer
 from penna.context.compact import CompactionConfig
 from penna.context.config import CONFIG_SPECS, PROFILE_REGISTRY, Config, ProfileRow, compaction_for
+from penna.context.config import LoadedEnv
 
 FRONTIER_ENV = {"OPENAI_BASE_URL": "https://api.openai.com/v1", "OPENAI_API_KEY": "sk-real-key-123",
                 "AGENT_MODEL": "gpt-5"}
@@ -134,13 +135,14 @@ def test_a_zero_cap_in_a_registry_row_means_no_cap(monkeypatch):
 
 def test_config_set_clear_ratio_rebuilds_the_live_compaction(tmp_path, monkeypatch):
     _env(monkeypatch, {**FRONTIER_ENV, "AGENT_CONTEXT_TOKENS": "256000"})
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
-    ctx, session, cfg = build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
-    assert (ctx.compaction.clear_at, ctx.compaction.summarize_at) == (128_000, 204_800)
+    ctx, cfg = build(parse_args(["--workdir", str(tmp_path)]), Console(file=io.StringIO()))
+    session = ctx.scope.session
+    assert (ctx.config.compaction.clear_at, ctx.config.compaction.summarize_at) == (128_000, 204_800)
     console = Console(file=io.StringIO())
-    app = App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=cfg)
+    app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=cfg)
     apply_config(app, "compact_clear_ratio", 0.25)
-    assert (ctx.compaction.clear_at, ctx.compaction.summarize_at) == (64_000, 204_800)
+    assert (ctx.config.compaction.clear_at, ctx.config.compaction.summarize_at) == (64_000, 204_800)

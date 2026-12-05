@@ -9,7 +9,7 @@ OFFICE_TOOL_NAMES = ("WriteSpreadsheet", "UpdateSpreadsheet", "AggregateCells", 
 
 def apply_profile(reg: ToolRegistry, profile: str) -> None:
     """依助理類型決定辦公室工具要不要延遲載入：office 每輪都送，其他（coding）延遲載入。
-    這是唯一做這個判斷的地方：AgentContext 建立時、/config set profile 切換時、子 agent 繼承時都走這裡。"""
+    這是唯一做這個判斷的地方：Agent.create 時、/config set profile 切換時、子 agent 繼承時都走這裡。"""
     reg.set_deferred(OFFICE_TOOL_NAMES, profile != "office")
 
 
@@ -32,7 +32,7 @@ def default_tools(*, edit_reindent: bool = True) -> ToolRegistry:
     reg.add(*bash_tools(), *file_tools(edit_reindent), *spreadsheet_tools(), *spreadsheet_update_tools(), *spreadsheet_calc_tools(),
             *document_write_tools(), *web_tools(), *ask_user_tools(), *deferred_symbols,
             tool_search_tool(reg))
-    apply_profile(reg, "coding")   # 預設是 coding；AgentContext 會依自己的助理類型再套一次
+    apply_profile(reg, "coding")   # 預設是 coding；Agent.create 會依自己的助理類型再套一次
     return reg
 
 

@@ -53,7 +53,7 @@ async def _load(project: ProjectContext, name: str):
 
 async def _app_for(home: Path, work: Path):
     app, console = make_app(work)
-    app.ctx.use_project(ProjectContext.load(work, home))
+    app.agent.use_project(ProjectContext.load(work, home))
     return app, console
 
 
@@ -122,7 +122,7 @@ async def test_name_in_personal_and_twice_in_project_lists_both_replaced_skills(
     _skill(work, "w1", "專案版一", "b", name="dup")
     last = _skill(work, "w2", "專案版二", "c", name="dup")
     app, console = await _app_for(home, work)
-    assert app.ctx.project.skills["dup"].path == last
+    assert app.agent.services.project.skills["dup"].path == last
     await dispatch("/skills", app)
     text = squash(out(console))
     assert "Skill（1個生效）" in text

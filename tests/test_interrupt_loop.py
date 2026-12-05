@@ -9,33 +9,25 @@ import pytest
 
 from penna.context.compact import CompactionConfig
 from penna.context.session import INTERRUPTED, Session
-from penna.context.state import reset_state
 from penna.model.client import OpenAIModel
-from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
-from penna.runtime.loop import INTERRUPTED_NOTE, AgentContext, query
+from penna.runtime.loop import INTERRUPTED_NOTE, query
 
 from .fake import call, text
 from .interrupt_helpers import (Gate, GatedModel, assert_clean_teardown, assert_valid_history, cancel_at,
                                 gated_tool, spawn_query)
+from .agent_factory import make_agent
 
 pytestmark = pytest.mark.asyncio
 
 
-@pytest.fixture(autouse=True)
-def _fresh_state():
-    reset_state()
-    yield
-    reset_state()
-
-
 def make(tmp_path, model, *tools, subagents: bool = False):
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path, mode="bypassPermissions"))
+    ctx = make_agent(tmp_path, model, mode="bypassPermissions", session=Session.create(tmp_path))
     if tools:
-        ctx.tools.add(*tools)
+        ctx.scope.tools.add(*tools)
     if subagents:
         ctx.enable_subagents()
-    return ctx, Session.create(tmp_path)
+    return ctx, ctx.scope.session
 
 
 def tool_messages(session: Session) -> dict[str, str]:
@@ -116,8 +108,7 @@ async def test_cancel_while_real_client_is_streaming(tmp_path, monkeypatch):
     model = OpenAIModel(base_url=f"http://127.0.0.1:{port}/v1", api_key="k", model="m", max_concurrency=1)
     ctx, session = make(tmp_path, model)
     got_text = asyncio.Event()
-    task, _ = spawn_query(query, "hello", ctx=ctx, session=session,
-                          on_event=lambda e: got_text.set() if isinstance(e, ev.TextDelta) else None)
+    task, _ = spawn_query(query, "hello", agent=ctx, on_event=lambda e: got_text.set() if isinstance(e, ev.TextDelta) else None)
     try:
         await asyncio.wait_for(got_text.wait(), 5)       # the client has consumed the partial answer
         await cancel_at(server_gate, task)
@@ -140,7 +131,7 @@ async def test_cancel_while_one_tool_executes(tmp_path):
     gate, log = Gate(), []
     model = GatedModel(call("Slow", {}, "c1"), text("never"))
     ctx, session = make(tmp_path, model, gated_tool("Slow", gate, result="never", log=log))
-    task, _ = spawn_query(query, "go", ctx=ctx, session=session)
+    task, _ = spawn_query(query, "go", agent=ctx)
     await cancel_at(gate, task)
 
     assert task.cancelled() and log == ["start Slow"]
@@ -160,7 +151,7 @@ async def test_cancel_during_parallel_read_only_batch(tmp_path):
     for i in range(3):
         turn += call(f"R{i}", {}, f"c{i}", index=i)
     ctx, session = make(tmp_path, GatedModel(turn, text("never")), *tools)
-    task, _ = spawn_query(query, "go", ctx=ctx, session=session)
+    task, _ = spawn_query(query, "go", agent=ctx)
     await asyncio.wait_for(asyncio.gather(*(g.reached.wait() for g in gates)), 5)   # all three are running
     await cancel_at(gates[-1], task)
 
@@ -177,7 +168,7 @@ async def test_cancel_in_parallel_batch_keeps_the_result_of_the_call_that_finish
     ctx, session = make(tmp_path, GatedModel(turn, text("never")),
                         gated_tool("R0", result="R0-REAL-RESULT", read_only=True, log=log),
                         gated_tool("R1", gate, result="never", read_only=True, log=log))
-    task, _ = spawn_query(query, "go", ctx=ctx, session=session)
+    task, _ = spawn_query(query, "go", agent=ctx)
     await asyncio.wait_for(gate.reached.wait(), 5)          # R1 is running and will not finish
     for _ in range(200):                                    # loop turns, not time: let R0's call finish
         if "end R0" in log:
@@ -202,7 +193,7 @@ async def test_cancel_while_foreground_subagent_runs(tmp_path):
     model = GatedModel(call("Agent", {"description": "child", "prompt": "work"}, "a1"),
                        [child_gate, *text("child done")])
     ctx, session = make(tmp_path, model, subagents=True)
-    task, _ = spawn_query(query, "go", ctx=ctx, session=session)
+    task, _ = spawn_query(query, "go", agent=ctx)
     await cancel_at(child_gate, task)
 
     assert task.cancelled()
@@ -223,12 +214,12 @@ async def test_cancel_while_summary_model_call_runs(tmp_path):
     gate = Gate()
     model = GatedModel([gate, *text("a summary")], text("never"))
     ctx, session = make(tmp_path, model)
-    ctx.compaction = CompactionConfig(clear_at=50, summarize_at=100)
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=50, summarize_at=100))
     for i in range(4):
         session.append({"role": "user", "content": f"question {i} " + "x" * 300})
         session.append({"role": "assistant", "content": f"answer {i} " + "y" * 300})
     history = [dict(m) for m in session.messages]
-    task, events = spawn_query(query, "go on", ctx=ctx, session=session)
+    task, events = spawn_query(query, "go on", agent=ctx)
     await cancel_at(gate, task)
 
     assert task.cancelled()
@@ -248,7 +239,7 @@ async def test_cancel_keeps_finished_result_and_interrupts_running_and_queued(tm
                         gated_tool("A", result="A-REAL-RESULT", log=log),
                         gated_tool("B", b_gate, result="never", log=log),
                         gated_tool("C", result="never", log=log))
-    task, _ = spawn_query(query, "go", ctx=ctx, session=session)
+    task, _ = spawn_query(query, "go", agent=ctx)
     await cancel_at(b_gate, task)
 
     assert task.cancelled()
@@ -266,7 +257,7 @@ async def test_cancel_in_later_model_stream_does_not_repeat_earlier_tool_results
     model = GatedModel(call("A", {}, "ca"), call("B", {}, "cb"), [stream_gate, *text("never")])
     ctx, session = make(tmp_path, model,
                         gated_tool("A", result="A-REAL-RESULT"), gated_tool("B", result="B-REAL-RESULT"))
-    task, _ = spawn_query(query, "go", ctx=ctx, session=session)
+    task, _ = spawn_query(query, "go", agent=ctx)
     await cancel_at(stream_gate, task)
 
     assert task.cancelled()
@@ -283,7 +274,7 @@ async def test_a_stop_after_the_answer_is_complete_adds_no_note(tmp_path):
     from .fake import FakeModel
 
     session = Session.create(tmp_path)
-    gen = query("q1", ctx=AgentContext(workdir=tmp_path, model=FakeModel(text("42"))), session=session)
+    gen = query("q1", make_agent(tmp_path, FakeModel(text("42")), session=session))
     async for e in gen:
         if isinstance(e, ev.TurnEnd):
             await gen.aclose()

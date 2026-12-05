@@ -11,10 +11,10 @@ import pytest
 from penna.context.session import Session
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
-from penna.permission.engine import PermissionEngine
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
 
 from .fake import chunk, sse_transport
+from .agent_factory import make_agent
 
 
 def rows_of(session: Session, kind: str) -> list[dict]:
@@ -28,16 +28,16 @@ def engine_model(url: str, name: str, *, engine: str = "auto", max_concurrency: 
                        transport=transport or sse_transport([chunk("ok", finish="stop")]))
 
 
-async def run(ctx: AgentContext, session: Session) -> None:
-    async for _ in query("hi", ctx=ctx, session=session):
+async def run(ctx: Agent, session: Session) -> None:
+    async for _ in query("hi", ctx):
         pass
 
 
 @pytest.mark.asyncio
 async def test_request_records_the_engine_next_to_the_guards(tmp_path):
     model = engine_model("http://vllm.test:8000/v1", "m", engine="vllm", max_concurrency=3)
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path), guards={"g": 1})
-    session = Session.create(tmp_path)
+    ctx = make_agent(tmp_path, model, guards={"g": 1}, session=Session.create(tmp_path))
+    session = ctx.scope.session
     await run(ctx, session)
 
     [request] = [r for r in rows_of(session, "request") if r["agent"] == "lead"]
@@ -58,8 +58,8 @@ async def test_a_detected_engine_is_recorded_as_detected_with_the_probed_limit(t
 
     model = engine_model("http://box.test:8080/v1", "m", transport=httpx.MockTransport(handler))
     await model.probe_context_window()
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path))
-    session = Session.create(tmp_path)
+    ctx = make_agent(tmp_path, model, session=Session.create(tmp_path))
+    session = ctx.scope.session
     await run(ctx, session)
 
     [request] = [r for r in rows_of(session, "request") if r["agent"] == "lead"]
@@ -71,8 +71,8 @@ async def test_a_detected_engine_is_recorded_as_detected_with_the_probed_limit(t
 @pytest.mark.asyncio
 async def test_an_undetected_engine_is_recorded_as_the_default_generic_dialect(tmp_path):
     model = engine_model("http://plain.test/v1", "m")
-    ctx = AgentContext(workdir=tmp_path, model=model, permissions=PermissionEngine(tmp_path))
-    session = Session.create(tmp_path)
+    ctx = make_agent(tmp_path, model, session=Session.create(tmp_path))
+    session = ctx.scope.session
     await run(ctx, session)
     [request] = [r for r in rows_of(session, "request") if r["agent"] == "lead"]
     assert request["engine"] == {"name": "generic", "source": "default", "max_concurrency": 2}
@@ -82,8 +82,8 @@ async def test_an_undetected_engine_is_recorded_as_the_default_generic_dialect(t
 async def test_a_model_without_engine_information_leaves_the_field_out(tmp_path):
     from .fake import FakeModel, text
 
-    ctx = AgentContext(workdir=tmp_path, model=FakeModel(text("ok")), permissions=PermissionEngine(tmp_path))
-    session = Session.create(tmp_path)
+    ctx = make_agent(tmp_path, FakeModel(text("ok")), session=Session.create(tmp_path))
+    session = ctx.scope.session
     await run(ctx, session)
     [request] = [r for r in rows_of(session, "request") if r["agent"] == "lead"]
     [call] = [r for r in rows_of(session, "model_call") if r["role"] == "turn"]
@@ -100,9 +100,8 @@ async def test_model_call_names_the_engine_of_the_fallback_node_that_answered(tm
     pool = ModelPool({"main": ModelNodeConfig("main", primary.base_url, model="big"),
                       "fast": ModelNodeConfig("fast", backup.base_url, model="small")},
                      RoleRouting(lead="main"), fallback_order=["fast"], instances={"main": primary, "fast": backup})
-    ctx = AgentContext(workdir=tmp_path, model=pool.for_role("lead"), permissions=PermissionEngine(tmp_path),
-                       model_pool=pool)
-    session = Session.create(tmp_path)
+    ctx = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, session=Session.create(tmp_path))
+    session = ctx.scope.session
     await run(ctx, session)
 
     [call] = [r for r in rows_of(session, "model_call") if r["role"] == "turn"]

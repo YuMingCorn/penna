@@ -20,12 +20,13 @@ from hypothesis import strategies as st
 from penna.context.compact import CompactionConfig, select_recent_tail, shrink_for_summary
 from penna.context.session import Session
 from penna.permission.bash_policy import NEVER_ALWAYS, bash_segments, is_read_only_bash
-from penna.permission.engine import MODES, PermissionEngine, parse_rule
+from penna.permission.engine import MODES, parse_rule
 from penna.runtime import events as ev
 from penna.runtime import trace as tr
-from penna.runtime.loop import AgentContext, _compact, _Tokens
+from penna.runtime.loop import _compact, _Tokens
 from penna.task.store import TaskError, TaskStore
 from penna.tools import default_tools
+from .agent_factory import make_agent, scoped_engine
 
 T = default_tools()
 BASH = T.get("Bash")
@@ -52,7 +53,7 @@ commands = st.builds(lambda h, ws: " ".join([h, *ws]), st.sampled_from(HEADS), s
 
 
 def verdict(mode: str, cmd: str, **rules) -> str:
-    return PermissionEngine.from_strings(WD, mode, **rules).check(BASH, {"command": cmd}).verdict
+    return scoped_engine(WD, mode, **rules).check(BASH, {"command": cmd}).verdict
 
 
 # 測試自己的威脅模型（刻意不 import 產品的清單，免得跟著它一起漏）：這些程式會把後面的詞當成指令執行。
@@ -111,11 +112,11 @@ def test_unscoped_deny_rule_wins_in_every_mode(cmd, mode):
 @given(commands, commands)
 def test_always_rules_never_unlock_never_always_commands(shown, later):
     """「一律允許」記住的規則，不能放行使用者沒看過、會執行 rm 這類指令的命令（反例 A～D、F 的通則）。"""
-    e = PermissionEngine.from_strings(WD, "default")
+    e = scoped_engine(WD, "default")
     rules = [str(r) for r in e.remember(BASH, {"command": shown})]
     assume(rules)
-    before = PermissionEngine.from_strings(WD, "default").check(BASH, {"command": later}).verdict
-    after = PermissionEngine.from_strings(WD, "default", allow=rules).check(BASH, {"command": later}).verdict
+    before = scoped_engine(WD, "default").check(BASH, {"command": later}).verdict
+    after = scoped_engine(WD, "default", allow=rules).check(BASH, {"command": later}).verdict
     if is_read_only_bash(later):
         return   # 唯讀指令不執行參數：ls del 的 del 是檔名
     if after == "allow" and before != "allow" and later.strip() != shown.strip():
@@ -127,7 +128,7 @@ def test_always_rules_never_unlock_never_always_commands(shown, later):
 @given(commands)
 def test_offered_rule_allows_the_command_it_was_offered_for(shown):
     """按下「一律允許」之後，同一個指令不會再問（npm run format 曾經在記住 npm run:* 之後又被問一次）。"""
-    e = PermissionEngine.from_strings(WD, "default")
+    e = scoped_engine(WD, "default")
     assume(e.check(BASH, {"command": shown}).verdict == "ask")
     rules = e.suggest_rules(BASH, {"command": shown})
     assume(rules)
@@ -140,9 +141,9 @@ def test_offered_rule_allows_the_command_it_was_offered_for(shown):
 def test_segments_skipped_as_read_only_are_allowed_on_their_own(cmd):
     """允許規則比對時跳過的唯讀段（_plain_read_only），單獨執行時本來就會放行。它是這一輪唯一放寬權限的改動，
     曾經讓 npm run:* 順便放行 cat .env，所以把它和真正的判定綁在一起。"""
-    e = PermissionEngine.from_strings(WD, "default")
+    e = scoped_engine(WD, "default")
     for seg in bash_segments(cmd):
-        if e._plain_read_only(seg):
+        if e.engine._plain_read_only(e.at, seg):
             assert verdict("default", seg) == "allow", seg
 
 
@@ -158,7 +159,7 @@ def test_protected_files_are_never_auto_allowed(path, variant, upper, mode, tool
     """歷史修正 6426d6d、c75dafb、3b37bf5、d5d2144：大小寫、結尾的點與空白、資料流寫法都不能繞過。"""
     p = variant.format(path)
     p = p.upper() if upper else p
-    e = PermissionEngine.from_strings(WD, mode)
+    e = scoped_engine(WD, mode)
     args = {"file_path": p, "content": "x", "old_string": "a", "new_string": "b"}
     assert e.check(T.get(tool), args).verdict != "allow"
     assert e.suggest_rules(T.get(tool), args) == []
@@ -254,7 +255,7 @@ def test_protected_files_are_never_auto_allowed(path, variant, upper, mode, tool
     ("rsync src/ dst/", "rsync src/ dst/ --delete"),
 ])
 def test_always_counterexamples(shown, later):
-    e = PermissionEngine.from_strings(WD, "default")
+    e = scoped_engine(WD, "default")
     e.remember(BASH, {"command": shown})
     assert e.check(BASH, {"command": later}).verdict != "allow", e.session_allow
 
@@ -306,7 +307,7 @@ def test_always_counterexamples(shown, later):
     ("npm run format", "Bash(npm run format:*)"),
 ])
 def test_always_prefix_rules_still_offered(cmd, rule):
-    e = PermissionEngine.from_strings(WD, "default")
+    e = scoped_engine(WD, "default")
     assert [str(r) for r in e.suggest_rules(BASH, {"command": cmd})] == [rule]
 
 
@@ -335,7 +336,7 @@ def test_prefix_rules_still_cover_ordinary_use(rule, cmd):
 
 def test_edit_allow_rule_does_not_allow_reading_outside(tmp_path):
     """歷史修正 4f3e4e5。"""
-    e = PermissionEngine.from_strings(tmp_path, "default", allow=["Edit"])
+    e = scoped_engine(tmp_path, "default", allow=["Edit"])
     args = {"file_path": "out.xlsx", "source": str(tmp_path.parent / "secret.xlsx"), "changes": []}
     assert e.check(T.get("UpdateSpreadsheet"), args).verdict == "ask"
 
@@ -405,16 +406,15 @@ class _SummaryModel:
        st.integers(0, 3))
 def test_compaction_keeps_a_valid_conversation(msgs, fail, force, summarize_at, keep):
     with tempfile.TemporaryDirectory() as d:
-        ctx = AgentContext(workdir=Path(d), model=_SummaryModel(fail), permissions=PermissionEngine(Path(d)),
-                           compaction=CompactionConfig(clear_at=summarize_at // 2, summarize_at=summarize_at,
-                                                       keep_recent_turns=keep))
-        s = Session.create(Path(d), persist=False)
+        ctx = make_agent(Path(d), _SummaryModel(fail), compaction=CompactionConfig(clear_at=summarize_at // 2, summarize_at=summarize_at,
+                                                       keep_recent_turns=keep), session=Session.create(Path(d), persist=False))
+        s = ctx.scope.session
         for m in msgs:
             s.append(m)
         prompt = [m for m in msgs if m["role"] == "user"][-1]["content"]
 
         async def run():
-            return [e async for e in _compact(ctx, s, _Tokens(), prompt, force_reason=force)]
+            return [e async for e in _compact(ctx, _Tokens(), prompt, force_reason=force)]
 
         asyncio.run(run())
         out = s.messages
@@ -423,7 +423,7 @@ def test_compaction_keeps_a_valid_conversation(msgs, fail, force, summarize_at, 
         assert not consecutive_users(out)
         if force or len(out) < len(msgs):
             assert any(prompt in (m.get("content") or "") for m in out), "目前的請求不見了"
-        for req in ctx.model.requests:
+        for req in ctx.scope.model.requests:
             assert pairs_ok([m for m in req if m["role"] != "system"])
 
 
@@ -586,7 +586,7 @@ def test_allow_rule_covers_a_pipeline_into_read_only_commands(cmd):
                                  'ls | "rm -rf src"', '"C:/Program Files/Git/usr/bin/rm.exe" x'])
 def test_rm_hidden_in_syntax_gets_no_always_rule(cmd):
     """大範圍掃描找到的反例：$( )、`、( )、單獨的 & 裡的 rm 不在開頭，曾經得到「一律允許」的整段規則。"""
-    assert PermissionEngine.from_strings(WD, "default").suggest_rules(BASH, {"command": cmd}) == []
+    assert scoped_engine(WD, "default").suggest_rules(BASH, {"command": cmd}) == []
 
 
 # ---- Step 0：決定 1、決定 2(b)、受保護路徑的最後兩個側門 ---------------------------------------------
@@ -604,7 +604,7 @@ def test_destructive_subcommands_are_remembered_only_as_typed(head, shown_words,
     """決定 2(b)：git push、git clean、rsync 這類指令按了「一律允許」之後，只有一字不差的同一個指令不再問。"""
     shown = " ".join([lead + head, *shown_words])
     later = " ".join([lead + head, *later_words])
-    rules = [str(r) for r in PermissionEngine.from_strings(WD, "default").remember(BASH, {"command": shown})]
+    rules = [str(r) for r in scoped_engine(WD, "default").remember(BASH, {"command": shown})]
     assume(rules)
     before = verdict("default", later)
     after = verdict("default", later, allow=rules)
@@ -652,7 +652,7 @@ def test_test_command_rules_never_unlock_deleting_or_outside_options(tester, sho
     """決定 1：pytest:*、go test:*、npm test:* 只放行一般的測試用法。--basetemp（先清空目錄）、-p、-exec、-toolexec 與
     npm test --prefix／-w（換成別的 package.json）與工作資料夾外的路徑，使用者沒看過就不放行。"""
     shown, later = " ".join([tester, *shown_words]), " ".join([tester, *later_words])
-    rules = [str(r) for r in PermissionEngine.from_strings(WD, "default").remember(BASH, {"command": shown})]
+    rules = [str(r) for r in scoped_engine(WD, "default").remember(BASH, {"command": shown})]
     assume(rules)
     before = verdict("default", later)
     after = verdict("default", later, allow=rules)
@@ -683,14 +683,14 @@ def _never_auto(tool_name: str, args: dict, workdir: Path, modes=("default", "ac
     """P5 的三個條件分開驗：判定不是 allow；按了「一律允許」之後仍然問；auto 模式不交給分類器。"""
     tool = T.get(tool_name)
     for mode in modes:
-        e = PermissionEngine.from_strings(workdir, mode)
+        e = scoped_engine(workdir, mode)
         assert e.check(tool, args).verdict != "allow", (mode, args)
         assert e.suggest_rules(tool, args) == [], (mode, args)
         e.remember(tool, args)
         assert e.check(tool, args).verdict != "allow", (mode, args, e.session_allow)
         spy = _SpyClassifier()
-        e = PermissionEngine.from_strings(workdir, mode)
-        e.classifier = spy
+        e = scoped_engine(workdir, mode)
+        e.engine.classifier = spy
         assert asyncio.run(e.check_async(tool, args, [])).verdict != "allow", (mode, args)
         assert spy.calls == 0, (mode, args)
 
@@ -708,8 +708,8 @@ def test_user_level_agent_files_are_never_auto_allowed(fake_home, tmp_path, path
     work.mkdir()
     args = {"file_path": path.format(home=fake_home), "content": "x", "old_string": "a", "new_string": "b"}
     _never_auto(tool, args, work)
-    e = PermissionEngine.from_strings(work, "default", allow=["Edit(~/notes/**)"])
-    e.session_allow.append(parse_rule("Edit"))   # 本次對話記住的沒範圍 Edit 規則也不涵蓋
+    e = scoped_engine(work, "default", allow=["Edit(~/notes/**)"])
+    e.engine.session_allow.append(parse_rule("Edit"))   # 本次對話記住的沒範圍 Edit 規則也不涵蓋
     assert e.check(T.get(tool), args).verdict == "ask"
 
 
@@ -754,7 +754,7 @@ def test_reading_or_writing_the_endpoint_key_file_always_asks(fake_home, tmp_pat
 
 @pytest.mark.parametrize("cmd", ["ls .agent", "cat .agent/settings.json", "git status", "cat .gitignore"])
 def test_reading_ordinary_agent_files_is_still_allowed(tmp_path, cmd):
-    assert PermissionEngine.from_strings(tmp_path, "default").check(BASH, {"command": cmd}).verdict == "allow"
+    assert scoped_engine(tmp_path, "default").check(BASH, {"command": cmd}).verdict == "allow"
 
 
 @pytest.mark.parametrize("cmd,rule", [
@@ -764,7 +764,7 @@ def test_reading_ordinary_agent_files_is_still_allowed(tmp_path, cmd):
     ("cp a.txt .agentic/x", "Bash(cp a.txt .agentic/x:*)"),
 ])
 def test_ordinary_agent_paths_still_get_always_rules(tmp_path, cmd, rule):
-    assert [str(r) for r in PermissionEngine.from_strings(tmp_path, "default").suggest_rules(BASH, {"command": cmd})] == [rule]
+    assert [str(r) for r in scoped_engine(tmp_path, "default").suggest_rules(BASH, {"command": cmd})] == [rule]
 
 
 # 獨立審查（Step 0）找到的反例：.. 路徑段、shell 展開、金鑰檔的萬用字元與 cd、commit 訊息誤判
@@ -799,7 +799,7 @@ def test_review_key_file_reads_always_ask(fake_home, tmp_path, cmd):
     ('git commit -m "touch .agent docs"', "Bash(git commit:*)"),
 ])
 def test_review_commit_messages_are_not_path_mentions(tmp_path, cmd, rule):
-    assert [str(r) for r in PermissionEngine.from_strings(tmp_path, "default").suggest_rules(BASH, {"command": cmd})] == [rule]
+    assert [str(r) for r in scoped_engine(tmp_path, "default").suggest_rules(BASH, {"command": cmd})] == [rule]
 
 
 @pytest.mark.parametrize("shown,later", [
@@ -807,7 +807,7 @@ def test_review_commit_messages_are_not_path_mentions(tmp_path, cmd, rule):
     ("pytest -k a", "pytest @args.txt"),
 ])
 def test_review_test_command_counterexamples(shown, later):
-    e = PermissionEngine.from_strings(WD, "default")
+    e = scoped_engine(WD, "default")
     e.remember(BASH, {"command": shown})
     assert e.check(BASH, {"command": later}).verdict != "allow", e.session_allow
 

@@ -14,11 +14,12 @@ from penna.cli.render import Renderer, status_line
 from penna.cli.views import effective_window
 from penna.context.compact import CompactionConfig
 from penna.context.config import DEFAULT_CONTEXT_TOKENS
-from penna.context.session import Session
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
+from penna.context.config import LoadedEnv
+from .agent_factory import make_agent
 
 MODEL = "qwen3:8b"
 URL = "http://ollama.test:11434/v1"
@@ -83,10 +84,9 @@ class FakeOllama:
         return OpenAIModel(base_url=url, api_key="local", model=self.model, transport=self.transport(), **kw)
 
 
-def make_ctx(tmp_path, model: OpenAIModel, pool: ModelPool | None = None) -> AgentContext:
+def make_ctx(tmp_path, model: OpenAIModel, pool: ModelPool | None = None) -> Agent:
     """和 app.build 一樣的組法：壓縮設定用預設視窗建（帶 policy），之後的門檻跟著模型的視窗走。"""
-    return AgentContext(workdir=tmp_path, model=model, model_pool=pool or ModelPool.single(model), memory_select=False,
-                        compaction=CompactionConfig.for_window(DEFAULT_CONTEXT_TOKENS, 64_000, 100_000))
+    return make_agent(tmp_path, model, model_pool=pool or ModelPool.single(model), memory_select=False, compaction=CompactionConfig.for_window(DEFAULT_CONTEXT_TOKENS, 64_000, 100_000))
 
 
 # ---- /api/ps 是 Ollama 實際載入的視窗 --------------------------------------------------------------
@@ -165,7 +165,7 @@ async def test_a_fixed_compaction_config_keeps_its_numbers_whatever_the_window_s
     engine = FakeOllama(loaded=4096)
     m = engine.model_client()
     await m.refresh_probe()
-    ctx = AgentContext(workdir=tmp_path, model=m, compaction=CompactionConfig(clear_at=500, summarize_at=900))
+    ctx = make_agent(tmp_path, m, compaction=CompactionConfig(clear_at=500, summarize_at=900))
     assert (ctx.effective_compaction().clear_at, ctx.effective_compaction().summarize_at) == (500, 900)
 
 
@@ -250,9 +250,8 @@ async def test_no_reprobe_when_the_engine_already_reported_the_exact_window():
 
 # ---- 疑似被引擎截斷：只警告，每個節點每個會話一次 ----------------------------------------------------
 
-async def run_query(ctx: AgentContext, tmp_path, text: str) -> list[ev.Event]:
-    session = Session.create(tmp_path, persist=False)
-    return [e async for e in query(text, ctx=ctx, session=session)]
+async def run_query(ctx: Agent, tmp_path, text: str) -> list[ev.Event]:
+    return [e async for e in query(text, ctx)]
 
 
 def notices(events: list[ev.Event]) -> list[str]:
@@ -268,7 +267,7 @@ async def test_truncation_notice_fires_once_when_the_estimate_exceeds_the_engine
     m = engine.model_client()
     await m.probe_context_window()
     ctx = make_ctx(tmp_path, m)
-    ctx.compaction = CompactionConfig(clear_at=10**9, summarize_at=10**9)     # 不讓壓縮先把它縮小
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=10**9, summarize_at=10**9))     # 不讓壓縮先把它縮小
     first = notices(await run_query(ctx, tmp_path, BIG))
     assert len(first) == 1 and "引擎只處理了 3000" in first[0] and "送出約" in first[0]
     assert notices(await run_query(ctx, tmp_path, BIG)) == []                 # 同一個節點同一個會話只提醒一次
@@ -286,7 +285,7 @@ async def test_truncation_notice_stays_quiet_otherwise(tmp_path, prompt_tokens, 
     await m.probe_context_window()
     ctx = make_ctx(tmp_path, m, ModelPool.single(m, context_tokens=window_setting or 0))   # 設定由模型池放給節點
     assert m.window.setting_tokens == window_setting
-    ctx.compaction = CompactionConfig(clear_at=10**9, summarize_at=10**9)
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=10**9, summarize_at=10**9))
     assert notices(await run_query(ctx, tmp_path, text)) == []
 
 
@@ -296,7 +295,7 @@ async def test_truncation_notice_needs_a_reported_prompt_token_count(tmp_path):
     m = engine.model_client()
     await m.probe_context_window()
     ctx = make_ctx(tmp_path, m)
-    ctx.compaction = CompactionConfig(clear_at=10**9, summarize_at=10**9)
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=10**9, summarize_at=10**9))
     assert notices(await run_query(ctx, tmp_path, BIG)) == []
 
 
@@ -306,7 +305,7 @@ async def test_truncation_check_is_skipped_when_the_window_is_only_the_trained_m
     m = engine.model_client()
     await m.probe_context_window()
     ctx = make_ctx(tmp_path, m)
-    ctx.compaction = CompactionConfig(clear_at=10**9, summarize_at=10**9)
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=10**9, summarize_at=10**9))
     assert notices(await run_query(ctx, tmp_path, BIG)) == []
 
 
@@ -324,15 +323,15 @@ async def run_amain(tmp_path, monkeypatch, capsys, engine: FakeOllama, **env) ->
     for key in ("USERPROFILE", "HOME"):
         monkeypatch.setenv(key, str(tmp_path / "home"))
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
-    monkeypatch.setattr(cli_app, "load_env", lambda: [])
+    monkeypatch.setattr(cli_app, "load_env", lambda: LoadedEnv([], set()))
     monkeypatch.setattr(cli_app, "setup_windows_console", lambda: None)
     real_build = cli_app.build
 
     def build_with_fake_engine(args, console):
-        ctx, session, cfg = real_build(args, console)
-        for node in ctx.model_pool.models.values():
+        ctx, cfg = real_build(args, console)
+        for node in ctx.services.model_pool.models.values():
             node.transport = engine.transport()
-        return ctx, session, cfg
+        return ctx, cfg
 
     monkeypatch.setattr(cli_app, "build", build_with_fake_engine)
     await cli_app.amain(["--workdir", str(tmp_path), "--trust", "-p", "hi"])
@@ -387,7 +386,7 @@ async def test_the_reprobe_also_fires_when_the_model_is_driven_through_the_agent
 
 @pytest.mark.asyncio
 async def test_a_role_model_wrapper_reads_and_writes_the_window_of_its_node(tmp_path):
-    """lead 有角色層取樣覆寫時，ctx.model 是 RoleModel（包著節點的模型）；視窗必須穿過它，不能悄悄變成 0 或預設值。"""
+    """lead 有角色層取樣覆寫時，ctx.scope.model 是 RoleModel（包著節點的模型）；視窗必須穿過它，不能悄悄變成 0 或預設值。"""
     from penna.model.pool import RoleModel
     from penna.model.sampling import Sampling
 
@@ -419,38 +418,15 @@ async def test_startup_never_prints_a_password_from_the_url(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_the_session_state_copy_of_the_window_follows_the_in_stream_reprobe(tmp_path, monkeypatch, capsys):
-    """STATE.context_tokens 是一份複本（hook 與外部讀它）；第一個回應之後視窗更新時它也要跟著更新：
-    再探測在背景做完，通知在下一次請求的第一輪送出，track_state 在那時重抄視窗。"""
-    from penna.cli.app import track_state
-    from penna.context.state import STATE
-
+async def test_the_agent_window_follows_the_in_stream_reprobe(tmp_path, monkeypatch, capsys):
+    """視窗是模型節點的事實，Agent.window_tokens() 每次現讀：第一個回應之後再探測更新了視窗，下一次請求之後讀到的就是新值。
+    再探測在背景做完，通知在下一次請求的第一輪送出。"""
     engine = FakeOllama(loaded=None, loaded_after_chat=4096)
     m = engine.model_client()
     ctx = make_ctx(tmp_path, m)
     await m.probe_context_window()
-    STATE.context_tokens = ctx.window_tokens()
-    assert STATE.context_tokens == 131072
-    for e in await run_query(ctx, tmp_path, "hi"):
-        track_state(e, ctx.window_tokens)
+    assert ctx.window_tokens() == 131072
+    await run_query(ctx, tmp_path, "hi")
     await m.settle_background()
-    for e in await run_query(ctx, tmp_path, "again"):
-        track_state(e, ctx.window_tokens)
-    assert STATE.context_tokens == 4096
-
-
-def test_track_state_copies_the_window_on_notices_and_turn_ends_only_when_given_an_accessor():
-    from penna.cli.app import track_state
-    from penna.context.state import STATE
-
-    STATE.context_tokens = 111
-    track_state(ev.Notice(text="x"))
-    assert STATE.context_tokens == 111                 # 沒給取得視窗的函式：不動
-    track_state(ev.Notice(text="x"), lambda: 222)
-    assert STATE.context_tokens == 222
-    track_state(ev.TurnEnd(turn=1, stop_reason="stop"), lambda: 333)
-    assert STATE.context_tokens == 333
-    track_state(ev.TurnEnd(turn=2, stop_reason="stop"), lambda: 0)
-    assert STATE.context_tokens == 333                 # 0＝不知道，不蓋掉
-    track_state(ev.TextDelta(text="x"), lambda: 444)
-    assert STATE.context_tokens == 333                 # 其他事件不重抄
+    await run_query(ctx, tmp_path, "again")
+    assert ctx.window_tokens() == 4096

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..context.config import child_env
+from ..context.config import ChildEnv
 from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry
 from ..tools.shell import ProcessTree, spawn_tree
 
@@ -104,12 +104,13 @@ class _MCPBaseClient:
 class MCPClient(_MCPBaseClient):
     def __init__(self, name: str, command: str, args: tuple[str, ...] | list[str] = (),
                  env: dict[str, str] | None = None, timeout: float = 30.0,
-                 cwd: str | Path | None = None, close_grace: float = 5.0):
+                 cwd: str | Path | None = None, close_grace: float = 5.0, child_env: ChildEnv | None = None):
         super().__init__(name, timeout=timeout)
         self.close_grace = close_grace   # close() 關掉 stdin 後等伺服器自己結束的秒數
         self.command = command
         self.args = list(args)
         self.env = env
+        self.child_env = child_env if child_env is not None else ChildEnv()   # 子行程環境變數的規則（金鑰不外傳）
         self.cwd = str(cwd) if cwd is not None else None
         self._proc: asyncio.subprocess.Process | None = None
         self._tree: ProcessTree | None = None
@@ -123,7 +124,7 @@ class MCPClient(_MCPBaseClient):
             return
         # 必須沿用目前環境：Windows 上缺 SYSTEMROOT 等變數時子行程（例如 Python）無法啟動；
         # 但 .env 帶進來的金鑰不傳給伺服器（伺服器設定檔裡宣告的 env 照常疊上去）
-        env = {**child_env(), **(self.env or {})}
+        env = {**self.child_env.build(), **(self.env or {})}
         # 伺服器自己啟動的行程（npx、uvx 的子行程）也要跟著結束，所以用 spawn_tree
         self._proc, self._tree = await spawn_tree(
             self.command, *self.args,
@@ -326,9 +327,11 @@ class MCPServerStatus:
 class MCPManager:
     """管理多個設定好的 stdio 或 Streamable HTTP MCP 伺服器生命週期與延遲工具註冊。"""
 
-    def __init__(self, configs: dict[str, dict] | None = None, *, workdir: Path | None = None) -> None:
+    def __init__(self, configs: dict[str, dict] | None = None, *, workdir: Path | None = None,
+                 child_env: ChildEnv | None = None) -> None:
         self.configs: dict[str, dict] = dict(configs or {})
         self.workdir = Path(workdir) if workdir is not None else None
+        self.child_env = child_env if child_env is not None else ChildEnv()
         self.clients: dict[str, MCPClient | MCPHttpClient] = {}
         self.statuses: dict[str, MCPServerStatus] = {}
 
@@ -350,7 +353,7 @@ class MCPManager:
             args = [str(a) for a in (cfg.get("args") or [])]
             env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()} or None
             cwd = cfg.get("cwd") or self.workdir
-            client = MCPClient(name, cmd, args, env=env, timeout=timeout, cwd=cwd)
+            client = MCPClient(name, cmd, args, env=env, timeout=timeout, cwd=cwd, child_env=self.child_env)
         else:
             return self._record(name, connected=False, error="missing stdio command or url")
         try:

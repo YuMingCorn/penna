@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 
 import pytest
 
+from penna.context.session import Session
 from penna.permission.engine import Decision
 from penna.runtime import events as ev
 from penna.runtime.executor import (
@@ -17,6 +17,9 @@ from penna.runtime.executor import (
 )
 from penna.runtime.hooks import HookDispatcher, HookOutcome
 from penna.tools.base import Tool, ToolOutput, ToolRegistry, obj
+
+from .agent_factory import make_agent
+from .fake import FakeModel
 
 
 def _hooks(tmp_path, **script) -> HookDispatcher:
@@ -32,13 +35,13 @@ class FakePerms:
         self.remembered = []
         self.suggestions = []
 
-    def suggest_rules(self, tool, args):
+    def suggest_rules(self, at, tool, args):
         return self.suggestions
 
     def persists(self, tool):
         return False
 
-    def remember(self, tool, args):
+    def remember(self, at, tool, args):
         self.remembered.append(args)
 
 
@@ -62,17 +65,16 @@ def _tool(name="Read", run=None, read_only=True, required=("x",), kind="read", r
 
 
 def _make(tmp_path, *tools, hooks=None, check=allow, can_use_tool=None, checkpoints=None, cp_taken=None):
-    agent = SimpleNamespace(
-        permissions=FakePerms(), agent_name="main", depth=0, workdir=tmp_path, jobs=None, checkpoints=checkpoints
-    )
-    session = SimpleNamespace(id="s1", path=tmp_path / "s.jsonl", messages=[])
+    agent = make_agent(tmp_path, FakeModel(), session=Session(tmp_path / "s1.jsonl", persist=False),
+                       checkpoints=checkpoints)
+    agent.services.permissions = FakePerms()
+    agent.scope.name = "main"
     registry = ToolRegistry().add(*tools)
     return StreamingToolExecutor(
         registry,
         agent,
         hooks or HookDispatcher(tmp_path),
         check,
-        session=session,
         can_use_tool=can_use_tool,
         cp_taken=cp_taken,
         cp_label="L",
@@ -317,9 +319,9 @@ async def test_user_answer_allow_and_remember_updates_permissions(tmp_path):
         return PermissionResult(True, "", remember=True)
 
     ex = _make(tmp_path, _tool(), check=ask, can_use_tool=user)
-    ex.agent.permissions.suggestions = ["Read"]
+    ex.agent.services.permissions.suggestions = ["Read"]
     events = await _drain(ex, [_call(0)])
-    assert ex.agent.permissions.remembered == [{"x": "1"}]
+    assert ex.agent.services.permissions.remembered == [{"x": "1"}]
     assert _results_of(events)[0].content == "ran Read 1"
     assert any(isinstance(e, ev.PermissionRequest) for e in events)
 
@@ -336,7 +338,7 @@ async def test_always_is_not_remembered_when_it_was_not_offered(tmp_path):
 
     ex = _make(tmp_path, _tool(), check=ask, can_use_tool=user)
     events = await _drain(ex, [_call(0)])
-    assert ex.agent.permissions.remembered == []
+    assert ex.agent.services.permissions.remembered == []
     assert _results_of(events)[0].content == "ran Read 1"
 
 

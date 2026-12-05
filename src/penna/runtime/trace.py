@@ -22,7 +22,7 @@
 取樣欄位在 model_call.sampling（與請求 JSON 一致；已用本機假伺服器收到的請求逐位元組比對過）。
 request.guards 是這次請求實際生效的模型類型開關：model_profile（local 或 frontier）加上登記表（context/config.py 的
 PROFILE_REGISTRY）每個欄位的值，例如 repetition_guard、task_reminder_turns、inline_tool_calls、edit_reindent；
-app 用最後的 Config 算一次放在 AgentContext，子 agent 繼承，/config set 改了登記表欄位就重算。拿來分組比較不同設定的執行。
+app 用最後的 Config 算一次放在 Agent 的 config.guards，子 agent 繼承，/config set 改了登記表欄位就重算。拿來分組比較不同設定的執行。
 model_call.usage 是伺服器回報的 prompt_tokens、completion_tokens，以及 cached_tokens（prompt 裡從伺服器 KV cache 讀到的部分，
 OpenAI／vLLM 的 prompt_tokens_details.cached_tokens 或 llama.cpp 的 timings.cache_n；沒回報就是 0）。
 壓縮清掉的工具結果、提醒、注入的記憶都在訊息裡，所以不必從對話存檔推回去。

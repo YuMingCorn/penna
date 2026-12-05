@@ -79,7 +79,7 @@ def test_user_env_is_loaded(tmp_path, monkeypatch):
     (tmp_path / "gh" / ".env").write_text("AGENT_MODEL=from-user-env\n", encoding="utf-8")
     loaded = config.load_env()
     try:
-        assert str(tmp_path / "gh" / ".env") in loaded
+        assert str(tmp_path / "gh" / ".env") in loaded.files
         assert config.Config.from_env().model == "from-user-env"
         assert config.Config.from_env().workdir == tmp_path.resolve()
     finally:

@@ -10,13 +10,13 @@ import pytest
 
 from penna.context.compact import CompactionConfig
 from penna.context.config import DEFAULT_CONTEXT_TOKENS
-from penna.context.session import Session
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelPool
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, query
+from penna.runtime.loop import query
 
 from .test_window_fact import MODEL, URL, FakeOllama
+from .agent_factory import make_agent
 
 
 @pytest.fixture(autouse=True)
@@ -42,14 +42,13 @@ class GatedOllama:
         return OpenAIModel(base_url=URL, api_key="local", model=MODEL, transport=self.transport())
 
 
-def lead_ctx(tmp_path, model: OpenAIModel) -> AgentContext:
+def lead_ctx(tmp_path, model: OpenAIModel) -> Agent:
     pool = ModelPool.single(model)
-    return AgentContext(workdir=tmp_path, model=pool.for_role("lead"), model_pool=pool, memory_select=False,
-                        compaction=CompactionConfig.for_window(DEFAULT_CONTEXT_TOKENS, 64_000, 100_000))
+    return make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False, compaction=CompactionConfig.for_window(DEFAULT_CONTEXT_TOKENS, 64_000, 100_000))
 
 
-async def query_events(ctx: AgentContext, tmp_path, prompt: str = "hi") -> list[ev.Event]:
-    return [e async for e in query(prompt, ctx=ctx, session=Session.create(tmp_path, persist=False))]
+async def query_events(ctx: Agent, tmp_path, prompt: str = "hi") -> list[ev.Event]:
+    return [e async for e in query(prompt, ctx)]
 
 
 def update_notices(events) -> list[str]:
@@ -94,21 +93,22 @@ async def test_closing_the_context_cancels_a_pending_reprobe_and_leaves_no_task(
     slow.gated = True
     await query_events(ctx, tmp_path)
     task = next(iter(m._background))
-    await ctx.aclose()
+    await ctx.services.aclose()
     assert task.cancelled() and m._background == set()
     assert not [t for t in asyncio.all_tasks() if t.get_name().startswith("reprobe-")]
     assert m.drain_notices() == []                                               # 被取消：沒有留下通知
 
 
 @pytest.mark.asyncio
-async def test_a_subagent_closing_does_not_cancel_the_leads_reprobe(tmp_path):
+async def test_a_subagent_holds_no_teardown_of_the_leads_reprobe(tmp_path):
     slow = GatedOllama(FakeOllama(loaded=None, loaded_after_chat=4096))
     m = slow.model()
     lead = lead_ctx(tmp_path, m)
     await m.probe_context_window()
     slow.gated = True
     await query_events(lead, tmp_path)
-    await lead.spawn_child("child").aclose()
+    child = lead.spawn_child("child")
+    assert child.services is lead.services and not hasattr(child, "aclose")   # 只有建立服務的人收，子 agent 沒有自己的收尾
     assert len(m._background) == 1 and not next(iter(m._background)).done()
     slow.gate.set()
     await m.settle_background()
