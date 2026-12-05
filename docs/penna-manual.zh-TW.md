@@ -228,7 +228,7 @@ office 類型不載入寫程式用的任務清單與 worktree 工具，而且每
 | `acceptEdits` | 工作區內的檔案編輯自動批准，受保護的檔案除外（任何 `.git` 或 `.penna` 資料夾裡的檔案、`.agent/`（`worktrees/` 與 `plans/` 除外）、`AGENTS.md`、`agent.md`、`.env`、`.env.*`）；其他所有變更操作需提示。 |
 | `plan` | 唯讀。所有變更操作被阻擋。 |
 | `bypassPermissions` | 一切允許、不詢問；規則層照常生效。僅內部/測試用。 |
-| `dontAsk` | 全部允許，但仍記錄。不提示使用者。 |
+| `dontAsk` | 全部允許，不提示使用者。放行時仍發出 `PermissionDecision` 事件。 |
 | `auto` | 對話分類器（LLM）決定允許/拒絕。 |
 
 - `bypass` 是 `bypassPermissions` 的別名，`--mode bypass` 與 `/mode bypass` 都可以用。

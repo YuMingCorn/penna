@@ -118,7 +118,7 @@
 | `acceptEdits` | 工作區內的檔案編輯自動批准；受保護的檔案仍要詢問：任何 `.git` 或 `.penna` 資料夾裡的檔案、`.agent/`（`worktrees/` 與 `plans/` 除外）、`AGENTS.md`、`agent.md`、`.env`、`.env.*`；其他變更操作也仍要詢問 |
 | `plan` | 唯讀，所有變更操作都擋下 |
 | `auto` | 本來要詢問的呼叫交給模型分類器判斷；分類器失敗或回答「詢問」時，退回問使用者（`model/classifier.py`） |
-| `dontAsk` | 全部允許、不詢問，但每次判定都留紀錄 |
+| `dontAsk` | 全部允許、不詢問；放行時仍發出 `PermissionDecision` 事件，看得出是哪個模式放行的 |
 | `bypassPermissions` | 全部允許、不詢問；只給內部與測試用 |
 
 每個工具呼叫的判定順序（`permission/engine.py`）：
@@ -198,7 +198,7 @@ Hook 的類型（`runtime/hooks.py`）：
 - **傳輸**：stdio 子行程（一則訊息一行 JSON）與 Streamable HTTP（JSON 或 SSE 回應），純 Python 實作，不依賴 MCP SDK（`tools/mcp.py`）。
 - **流程**：`initialize` → `notifications/initialized` → `tools/list` → `tools/call` → `close()`。
 - **設定位置**：`settings.json` 的 `mcpServers`，或專案的 `.agent/mcp.json`。專案層的 MCP 伺服器要資料夾被信任後才會啟動。
-- **工具名稱**：每個 MCP 工具包成 `mcp__<伺服器>__<工具>`，一律延遲載入，模型要先用 `ToolSearch` 啟用。
+- **工具名稱**：每個 MCP 工具包成 `mcp__<伺服器>__<工具>`，一律延遲載入，啟用方式見第 3 節。
 - **時間上限**：伺服器設定的逾時再加 10 秒。
 - **指令**：`/mcp` 檢視或重新連線。
 
@@ -297,6 +297,7 @@ print("每輪送出", len(reg.schemas(include_deferred=False, hide=agent.hides_t
 
 ## 相關文件
 
+- [架構導讀](penna-architecture.zh-TW.md)：程式碼該從哪裡讀起，分成由上往下與由下往上兩條路線；圖解版是 [penna-architecture.html](penna-architecture.html)。
 - [使用手冊](penna-manual.zh-TW.md)：每個設定、環境變數與指令的完整說明。
 - [CHANGELOG.md](../CHANGELOG.md)：每個版本改了什麼，以及改到哪個子系統。
 - [penna 整體架構](penna-architecture-six-subsystems.html)：查詢迴圈、工具、任務、狀態、記憶、鉤子六個子系統怎麼接在一起，附一次真實執行。示範腳本是 [penna-architecture-demo.py](penna-architecture-demo.py)。

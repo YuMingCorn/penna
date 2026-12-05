@@ -148,9 +148,10 @@
 <li><b>prompt</b>：問一次 classifier 小模型，不會多輪、不能呼叫工具。</li>
 <li><b>python</b>：程式內部用 <code>add()</code> 註冊的函式，例如任務提醒。不能從設定檔載入。</li>
 </ul>
-<p>設定寫在 <code>~/.agent/settings.json</code>、<code>&lt;工作目錄&gt;/.agent/settings.json</code>、<code>&lt;工作目錄&gt;/.agent/settings.local.json</code>。三個檔案的鉤子全部載入並累加，不互相覆蓋；每個事件最多 16 個設定檔鉤子（<code>MAX_HOOKS_PER_EVENT</code>）。資料夾沒有被信任時，專案的 command 與 http 鉤子不載入：</p>
+<p>設定寫在 <code>~/.agent/settings.json</code>、<code>&lt;工作目錄&gt;/.agent/settings.json</code>、<code>&lt;工作目錄&gt;/.agent/settings.local.json</code>。三個檔案的鉤子全部載入並累加，不互相覆蓋；每個事件最多 16 個設定檔鉤子（<code>MAX_HOOKS_PER_EVENT</code>）：</p>
 <pre>{"hooks": {"before_tool": [{"matcher": "Bash|Edit",
                              "hooks": [{"type": "command", "command": "python check.py", "timeout": 60}]}]}}</pre>
+<p>資料夾沒有被信任時，專案的兩個設定檔（<code>settings.json</code> 與 <code>settings.local.json</code>）裡的 command 與 http 鉤子不載入，只留 prompt 鉤子。</p>
 <p><code>matcher</code> 是正規表示式，完整比對工具名稱，空字串或 <code>*</code> 代表全部。同一事件符合的鉤子並行執行，結果依註冊順序合併；多個鉤子給出不同的權限決定時，deny 勝過 ask 勝過 allow。</p>
 <p>優先順序有三條規則：</p>
 <ul>
@@ -236,6 +237,7 @@
 
 <h2>10. 接下來可以讀什麼</h2>
 <ul>
+<li>程式碼該從哪裡讀起，由上往下與由下往上兩條路線：<a href="penna-architecture.zh-TW.md">架構導讀</a>，以及它的逐步圖解版 <a href="penna-architecture.html">penna-architecture.html</a>。</li>
 <li>每個子系統對應哪些程式碼，以及 penna 沒有哪些子系統：<a href="penna-subsystems.zh-TW.md">penna 子系統對照</a>。</li>
 <li>工具怎麼分批並行、提早開跑：<code>src/penna/runtime/executor.py</code>。</li>
 <li>壓縮怎麼選要保留的訊息：<code>src/penna/context/compact.py</code>。</li>
