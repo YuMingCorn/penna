@@ -96,8 +96,6 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     cfg.model = args.model or cfg.model
     cfg.api_key = args.api_key or cfg.api_key
     above_env |= {k for k, flag in (("base_url", args.base_url), ("model", args.model), ("api_key", args.api_key)) if flag}
-    if args.no_thinking:
-        cfg.show_thinking = False
     pinned = dict(settings.managed_values)
     pinned_mode = pinned.pop("permission_mode", None)
     for err in apply_config_overrides(cfg, pinned):
@@ -451,7 +449,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     """agent 建好之後的所有事：探測模型、-p 與 web、歡迎畫面、互動迴圈。`screen` 是呼叫端（launch.run_fullscreen）
     已經開好並正在跑的全螢幕，`console` 是它的對話紀錄；畫面由呼叫端最後關，這裡的收尾訊息才進得了對話紀錄。"""
     json_out = bool(args.prompt) and args.output_format != "text"
-    renderer = Renderer(console, show_thinking=cfg.show_thinking, window=lambda: effective_window(agent, cfg),
+    renderer = Renderer(console, window=lambda: effective_window(agent, cfg),
                         context_fn=lambda: context_estimate(agent),
                         ui_store=screen.ui.store if screen is not None else None)
     if screen is not None:   # 全螢幕：每次工具呼叫是對話紀錄裡一張就地更新的卡片，Ctrl+O 展開或收合最新一張被截短的

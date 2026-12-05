@@ -280,16 +280,16 @@ async def test_settings_tab_edit_is_recorded(tmp_path):
     from penna.context.config import CONFIG_SPECS
 
     rows = list(CONFIG_SPECS)
-    layer = PanelLayer(["home"] + ["down"] * rows.index("show_thinking") + ["enter", "escape"])
+    layer = PanelLayer(["home"] + ["down"] * rows.index("repetition_guard") + ["enter", "escape"])
     app = _app(tmp_path, layer)
-    assert app.renderer.show_thinking is True
+    assert app.cfg.repetition_guard is True
 
     await dispatch("/settings", app)
 
     [row] = _changes(app)
     assert (row["scope"], row["key"], row["old"], row["new"], row["source"]) == (
-        "local", "show_thinking", True, False, "settings_panel")
-    assert app.renderer.show_thinking is False
+        "local", "repetition_guard", True, False, "settings_panel")
+    assert app.cfg.repetition_guard is False
 
 
 @pytest.mark.asyncio

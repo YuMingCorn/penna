@@ -177,7 +177,7 @@ async def test_trust_slash_command_add_status_remove(tmp_path):
     session = ctx.scope.session
     cfg = Config(base_url="http://127.0.0.1:8080/v1", api_key="local", model="fake",
                  temperature=0.0, mode="default", workdir=tmp_path, context_tokens=100_000,
-                 max_turns=10, max_concurrent_model_calls=2, show_thinking=False)
+                 max_turns=10, max_concurrent_model_calls=2)
     app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=cfg)
 
     await dispatch("/trust", app)

@@ -22,9 +22,9 @@ def done(i: str, content: str, name: str = "Read", **kw) -> ev.ToolResult:
     return ev.ToolResult(tool_call_id=i, name=name, content=content, **kw)
 
 
-def wire(h: Harness) -> Renderer:
+def wire(h: Harness, **kw) -> Renderer:
     """和 amain 一樣的接法：Renderer 寫進全螢幕的 console 與狀態，卡片走 put_card，Ctrl+O 走 toggle_latest_card。"""
-    r = Renderer(h.screen.console, ui_store=h.screen.ui.store)
+    r = Renderer(h.screen.console, ui_store=h.screen.ui.store, **kw)
     r.card_sink = h.screen.put_card
     h.screen.on_toggle_expand = r.toggle_latest_card
     return r
@@ -217,3 +217,36 @@ def test_put_card_before_the_screen_runs_still_lands_in_the_transcript(tmp_path)
     screen.put_card("k", Text("⏺ Read(a.py)\n  ⎿ 執行中…"))
     screen.put_card("k", Text("⏺ Read(a.py)\n  ⎿ 好"))
     assert plain(screen.transcript.logical_lines()) == ["⏺ Read(a.py)", "  ⎿ 好"]
+
+
+@pytest.mark.asyncio
+async def test_a_thinking_run_is_one_line_in_the_transcript_that_ctrl_o_expands(tmp_path):
+    async with Harness(tmp_path) as h:
+        r = wire(h, clock=lambda: 0.0)                  # 時鐘不動：第二段思考一定被節流
+        r.handle(ev.ThinkingDelta(text="先看" + chr(10) + "再改"))
+        r.handle(ev.ThinkingDelta(text="好"))
+        assert plain(h.screen.transcript.logical_lines()) == ["✻ 思考中… 5 字"]
+        r.handle(ev.TextDelta(text="答案"))
+        assert plain(h.screen.transcript.logical_lines())[0] == "✻ 思考 6 字（Ctrl+O 展開）"
+        assert plain(h.screen.transcript.logical_lines())[1:] == ["答案"]       # 思考一行，之後的文字接在下面
+        h.keys("\x0f")
+        await until(lambda: "  再改" in transcript_text(h.screen))
+        assert plain(h.screen.transcript.logical_lines()) == ["✻ 思考 6 字（Ctrl+O 收合）", "  先看", "  再改好", "答案"]
+        h.keys("\x0f")
+        await until(lambda: "  再改好" not in transcript_text(h.screen))
+        assert plain(h.screen.transcript.logical_lines())[0] == "✻ 思考 6 字（Ctrl+O 展開）"
+
+
+@pytest.mark.asyncio
+async def test_expanding_a_thinking_above_a_scrolled_view_does_not_move_the_top_line(tmp_path):
+    async with Harness(tmp_path) as h:
+        r = wire(h)
+        r.handle(ev.ThinkingDelta(text=chr(10).join(f"想 {i}" for i in range(30))))
+        r.handle(ev.TextDelta(text=chr(10).join(f"後 {i}" for i in range(120))))
+        await until(lambda: h.screen._last_frame > 0)
+        h.screen.transcript.scroll_to_top()
+        h.screen.transcript.scroll(-60)
+        before = plain(h.screen.transcript.view())[0]
+        h.keys("\x0f")
+        await until(lambda: "  想 29" in transcript_text(h.screen))
+        assert plain(h.screen.transcript.view())[0] == before

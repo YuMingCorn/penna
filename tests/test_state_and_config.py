@@ -280,7 +280,7 @@ async def test_an_interrupted_request_leaves_nothing_running_in_the_store(work):
 
 EXPECTED_KEYS = {
     "model", "base_url", "api_key", "temperature", "max_turns", "max_query_tokens", "context_tokens",
-    "compact_keep_recent", "compact_threshold", "compact_clear_ratio", "show_thinking", "language", "permission_mode",
+    "compact_keep_recent", "compact_threshold", "compact_clear_ratio", "language", "permission_mode",
     "repetition_guard", "repetition_max_repeats", "repetition_max_chars", "browser",
     "history_size", "worktrees", "classifier_model", "profile",
     "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens", "seed", "extra_body",
@@ -288,7 +288,7 @@ EXPECTED_KEYS = {
 
 
 def test_config_specs_registry_maps_to_config_fields():
-    assert set(CONFIG_SPECS) == EXPECTED_KEYS and len(CONFIG_SPECS) == 29
+    assert set(CONFIG_SPECS) == EXPECTED_KEYS and len(CONFIG_SPECS) == 28
     cfg = Config.from_env()
     for key, spec in CONFIG_SPECS.items():
         assert spec.key == key and spec.description
@@ -297,7 +297,7 @@ def test_config_specs_registry_maps_to_config_fields():
 
 
 @pytest.mark.parametrize("key, raw, expected", [
-    ("show_thinking", "on", True), ("show_thinking", "關", False), ("show_thinking", False, False),
+    ("repetition_guard", "on", True), ("repetition_guard", "關", False), ("repetition_guard", False, False),
     ("repetition_guard", "0", False), ("max_turns", "1_000", 1000), ("max_turns", 7, 7),
     ("temperature", "0.25", 0.25), ("compact_threshold", 1, 1.0),
     ("permission_mode", "plan", "plan"), ("permission_mode", "bypass", "bypassPermissions"),
@@ -308,7 +308,7 @@ def test_config_spec_coerce_accepts(key, raw, expected):
 
 
 @pytest.mark.parametrize("key, raw", [
-    ("show_thinking", "maybe"), ("max_turns", "abc"), ("max_turns", 0), ("max_turns", True),
+    ("repetition_guard", "maybe"), ("max_turns", "abc"), ("max_turns", 0), ("max_turns", True),
     ("temperature", "3"), ("temperature", "-0.1"), ("compact_threshold", "0.05"), ("context_tokens", "512"),
     ("repetition_max_repeats", "1"), ("permission_mode", "nope"),
     ("base_url", ""), ("base_url", "   "), ("base_url", None), ("permission_mode", ""),
@@ -536,10 +536,10 @@ async def test_config_get_reads_live_values(work):
     app = make_app(work)
     app.agent.reconfigure(mode="acceptEdits")
     app.agent.reconfigure(language="English")
-    app.renderer.show_thinking = False
+    app.cfg.repetition_guard = False
     assert "permission_mode = acceptEdits" in await run(app, "/config get permission_mode")
     assert "language = English" in await run(app, "/config get language")
-    assert "show_thinking = false" in await run(app, "/config get show_thinking")
+    assert "repetition_guard = false" in await run(app, "/config get repetition_guard")
     assert "model = fake" in await run(app, "/config get model")
     assert "未知設定鍵 nope" in await run(app, "/config get nope")
     assert "用法：/config get" in await run(app, "/config get")
@@ -557,8 +557,8 @@ async def test_config_set_applies_live_persists_by_scope_and_syncs_state(work, i
     assert "已寫入 local" in out
     await run(app, "/config set max_turns 12 --scope project")
     assert app.agent.config.max_turns == 12 and read_json(project)["config"]["max_turns"] == 12
-    await run(app, "/config set show_thinking off --scope=user")
-    assert app.renderer.show_thinking is False and read_json(user)["config"]["show_thinking"] is False
+    await run(app, "/config set repetition_guard off --scope=user")
+    assert app.cfg.repetition_guard is False and read_json(user)["config"]["repetition_guard"] is False
     await run(app, '/config set language ""')
     assert app.agent.config.language == "" and read_json(local)["config"]["language"] == ""
     await run(app, "/config set permission_mode plan")
@@ -571,7 +571,7 @@ async def test_config_set_applies_live_persists_by_scope_and_syncs_state(work, i
     assert "下次啟動生效" in await run(app, "/config set browser true")
     assert app.cfg.browser is True
 
-    assert (app.agent.config.max_turns, app.agent.config.mode, app.renderer.show_thinking) == (12, "plan", False)
+    assert (app.agent.config.max_turns, app.agent.config.mode, app.cfg.repetition_guard) == (12, "plan", False)
     assert (app.cfg.temperature, app.agent.config.language, app.cfg.context_tokens) == (0.4, "", 65536)
 
 

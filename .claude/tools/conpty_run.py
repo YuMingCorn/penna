@@ -86,11 +86,11 @@ def main() -> int:
         time.sleep(1.5)
         m = t.mark()
         t.send("/config\r", 1.5)
-        check("/config 開啟 Settings 頁並停在 Config 分頁", t.wait("Config 設定", m) and t.wait("show_thinking", m))
-        down = list(CONFIG_SPECS).index("show_thinking")
+        check("/config 開啟 Settings 頁並停在 Config 分頁", t.wait("Config 設定", m) and t.wait("repetition_guard", m))
+        down = list(CONFIG_SPECS).index("repetition_guard")
         t.send("\x1b[B" * down, 0.8)
         m = t.mark()
-        t.send("\r", 1.0)                                # 切換 show_thinking
+        t.send("\r", 1.0)                                # 切換 repetition_guard
         check("Enter 切換開關並顯示結果", t.wait("已寫入 local", m, 8))
         keys = list(CONFIG_SPECS)
         t.send("\x1b[A" * (down - keys.index("temperature")), 0.8)   # ↑ 到 temperature
@@ -123,8 +123,8 @@ def main() -> int:
         saved = work / ".agent" / "settings.local.json"
         data = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {}
         conf = data.get("config", {})
-        check("設定檔寫入 show_thinking=false、temperature=0.7、profile=office",
-              conf.get("show_thinking") is False and conf.get("temperature") == 0.7 and conf.get("profile") == "office")
+        check("設定檔寫入 repetition_guard=false、temperature=0.7、profile=office",
+              conf.get("repetition_guard") is False and conf.get("temperature") == 0.7 and conf.get("profile") == "office")
         m = t.mark()
         t.send("/context\r", 2.0)
         check("/context 畫出格子圖", t.wait("剩餘空間", m, 10) and "⛁" in t.since(m) and "⛶" in t.since(m))

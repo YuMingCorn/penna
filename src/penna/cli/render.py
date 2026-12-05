@@ -1,6 +1,7 @@
 """用 Rich 把事件流畫到終端機，風格接近 Claude Code（⏺ 工具呼叫、⎿ 結果）。
 
-- 思考：淡色斜體串流；關閉顯示時只在結束後印一行「思考 N 字」（/thinking 切換）
+- 思考：全螢幕是一個區塊，串流中一行「思考中… N 字」（節流更新），結束後收合成「思考 N 字」，Ctrl+O 展開全文；
+  沒有卡片出口（--no-tui、-p）時只在結束後印一行「思考 N 字」
 - 過程事件：以「·」開頭的單行淡色文字
 - 同時把正在做的事／執行中的工具／等待確認的權限寫進 `ui_store`（AppState），供全螢幕介面訂閱
 
@@ -26,12 +27,13 @@ from rich.text import Text
 from ..runtime import events as ev
 from ..tools.ask_user import call_headers, result_summary
 from .theme import ACCENT      # 定義在 theme.py；其他模組照舊從這裡匯入 ACCENT
-from .tui_state import (Activity, AppState, AppStateStore, Approval, RunningTool, ToolCard, cancel_running, idle, put_card,
-                        toggle_expanded)
+from .tui_state import (Activity, AppState, AppStateStore, Approval, Card, RunningTool, ThinkingCard, ToolCard,
+                        cancel_running, idle, put_card, toggle_expanded)
 
 RESULT_PREVIEW_LINES = 4
 DIFF_PREVIEW_LINES = 16
 CARD_EXPANDED_LINES = 400   # 展開後最多畫幾行，再多的標明沒畫幾行
+THINKING_PUT_INTERVAL_S = 0.1   # 串流中的思考最多每這麼久更新一次畫面上的「N 字」；結束時一定更新
 BAD_ARGS = "格式錯誤的參數"   # 卡片標題的括號裡放這個字，表示模型給的參數解析不出來（標紅）
 ARG_PREVIEW_CHARS = 80
 
@@ -404,7 +406,8 @@ def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines
         t.append(f"({card.args_summary})")
     body: list[tuple[str, str]] = []
     if card.state == "running":
-        body.append((f"  {glyph(console, '⎿')} 執行中…" + (f" {card.progress}" if card.progress else ""), "dim"))
+        body.append((f"  {glyph(console, '⎿')} 執行中{glyph(console, '…')}" + (f" {card.progress}" if card.progress else ""),
+                     "dim"))
     elif card.state == "canceled":
         body.append((f"  {glyph(console, '⎿')} 已中斷", "dim"))
     else:
@@ -424,6 +427,30 @@ def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines
         t.append("\n")
         t.append(text, style=style)
     return t
+
+
+def thinking_text(console: Console, card: ThinkingCard, expanded: bool) -> Text:
+    """一段思考：串流中是一行「✻ 思考中… N 字」；結束後收合成「✻ 思考 N 字（Ctrl+O 展開）」，展開時全文（淡色斜體，
+    和非卡片時代一樣）接在標題下，最多 CARD_EXPANDED_LINES 行。"""
+    mark = glyph(console, "✻")
+    if not card.done:
+        return Text(f"{mark} 思考中{glyph(console, '…')} {card.chars} 字", style="dim italic")
+    if not expanded:
+        return Text(f"{mark} 思考 {card.chars} 字（Ctrl+O 展開）", style="dim italic")
+    lines = card.text.strip().splitlines()
+    t = Text(f"{mark} 思考 {card.chars} 字（Ctrl+O 收合）", style="dim italic")
+    for ln in lines[:CARD_EXPANDED_LINES]:
+        t.append("\n  " + ln, style="dim italic")
+    if len(lines) > CARD_EXPANDED_LINES:
+        t.append(f"\n  {glyph(console, '…')} 另 {len(lines) - CARD_EXPANDED_LINES} 行未顯示", style="dim italic")
+    return t
+
+
+def is_collapsible(card: Card, preview_lines: int = RESULT_PREVIEW_LINES, diff_lines: int = DIFF_PREVIEW_LINES) -> bool:
+    """Ctrl+O 對這張卡片有沒有東西可以展開或收合：輸出被截短的工具卡片，或已經結束、有內容的思考。"""
+    if isinstance(card, ThinkingCard):
+        return card.done and card.chars > 0
+    return is_cut(card, preview_lines, diff_lines)
 
 
 class JsonOutput:
@@ -468,17 +495,17 @@ def _doing(state: AppState, label: str) -> AppState:
 
 
 class Renderer:
-    def __init__(self, console: Console | None = None, show_thinking: bool = True, *,
+    def __init__(self, console: Console | None = None, *,
                  window: int | Callable[[], int] = 0, context_fn=None,
                  status_fn: Callable[[], Text | None] | None = None,
                  on_event: Callable[[ev.Event], None] | None = None,
                  ui_store: AppStateStore | None = None,
                  result_preview_lines: int = RESULT_PREVIEW_LINES,
-                 diff_preview_lines: int = DIFF_PREVIEW_LINES):
+                 diff_preview_lines: int = DIFF_PREVIEW_LINES,
+                 clock: Callable[[], float] = time.monotonic):
         """window / context_fn 只用來在結束摘要裡顯示上下文佔比（給 /usage 同一套算法）。
         window 可以是數字，或回傳數字的函式：視窗是模型節點的事實，會隨探測結果與換模型而變，傳函式才不會拿到過期的快照。"""
         self.console = console or Console(highlight=False)
-        self.show_thinking = show_thinking
         self.result_preview_lines = result_preview_lines
         self.diff_preview_lines = diff_preview_lines
         self._window = window
@@ -495,6 +522,10 @@ class Renderer:
         self._mid_line = False
         self._on_status_line = False
         self._thinking_chars = 0
+        self._thinking_parts: list[str] = []     # 卡片模式才收全文；串流中放在這裡，結束時才一次寫進狀態
+        self._thinking_id: str | None = None
+        self._thinking_put_at = 0.0
+        self._clock = clock   # 思考區塊的更新節流用
 
     @property
     def window(self) -> int:
@@ -579,25 +610,30 @@ class Renderer:
     def _g(self, ch: str) -> str:
         return glyph(self.console, ch)
 
-    def _show_card(self, card: ToolCard) -> None:
+    def _show_card(self, card: Card) -> None:
         expanded = card.id in self.ui_store.get().expanded
-        self.card_sink(card.id, card_text(self.console, card, expanded, preview_lines=self.result_preview_lines,
-                                          diff_lines=self.diff_preview_lines))
+        if isinstance(card, ThinkingCard):
+            text = thinking_text(self.console, card, expanded)
+        else:
+            text = card_text(self.console, card, expanded, preview_lines=self.result_preview_lines,
+                             diff_lines=self.diff_preview_lines)
+        self.card_sink(card.id, text)
 
-    def _set_card(self, card: ToolCard) -> None:
+    def _set_card(self, card: Card) -> None:
         self.ui_store.update(put_card(card))
         self._show_card(card)
 
     def _card_for(self, tool_call_id: str) -> ToolCard | None:
         card_id = self._call_cards.get(tool_call_id)
-        return next((c for c in reversed(self.ui_store.get().cards) if c.id == card_id), None) if card_id else None
+        card = next((c for c in reversed(self.ui_store.get().cards) if c.id == card_id), None) if card_id else None
+        return card if isinstance(card, ToolCard) else None
 
     def toggle_latest_card(self) -> bool:
-        """Ctrl+O：展開或收合最新一張輸出被截短的卡片，回傳有沒有這樣的卡片。"""
+        """Ctrl+O：展開或收合最新一個可以展開的項目（輸出被截短的工具卡片，或結束了的思考），回傳有沒有這樣的項目。"""
         if self.card_sink is None:
             return False
         card = next((c for c in reversed(self.ui_store.get().cards)
-                     if is_cut(c, self.result_preview_lines, self.diff_preview_lines)), None)
+                     if is_collapsible(c, self.result_preview_lines, self.diff_preview_lines)), None)
         if card is None:
             return False
         self.ui_store.update(toggle_expanded(card.id))
@@ -609,7 +645,7 @@ class Renderer:
         self._call_cards.clear()
         if self.card_sink is None:
             return
-        running = {c.id for c in self.ui_store.get().cards if c.state == "running"}
+        running = {c.id for c in self.ui_store.get().cards if isinstance(c, ToolCard) and c.state == "running"}
         if running:
             self.ui_store.update(cancel_running)
             for card in self.ui_store.get().cards:
@@ -617,11 +653,17 @@ class Renderer:
                     self._show_card(card)
 
     def end_stream(self) -> None:
-        hidden = self._thinking_chars if self._kind == "thinking" and not self.show_thinking else 0
+        """收掉串流到一半的東西。思考在這裡結束（每條離開路徑都經過這裡）：卡片模式把串流中的一行換成收合的區塊，
+        否則印一行「思考 N 字」。"""
+        chars = self._thinking_chars if self._kind == "thinking" else 0
+        card_id, parts = self._thinking_id, self._thinking_parts
         self._kind = None
         self._thinking_chars = 0
-        if hidden:
-            self._line(f"✻ 思考 {hidden} 字（/thinking 顯示）", "dim italic")
+        self._thinking_id, self._thinking_parts = None, []
+        if chars and card_id is not None and self.card_sink is not None:
+            self._set_card(ThinkingCard(card_id, chars, "".join(parts), done=True))
+        elif chars:
+            self._line(f"✻ 思考 {chars} 字", "dim italic")
         if self._mid_line:
             self.console.print()
             self._mid_line = False
@@ -661,11 +703,17 @@ class Renderer:
                 self.end_stream()
                 self._kind = "thinking"
                 update(lambda s: _doing(s, "思考中"))
-                if self.show_thinking:
-                    self._w(self._g("✻") + " ", "dim")
+                if self.card_sink is not None:
+                    self._card_seq += 1
+                    self._thinking_id = f"think{self._card_seq}"
+                    self._thinking_put_at = float("-inf")
             self._thinking_chars += len(e.text)
-            if self.show_thinking:
-                self._w(e.text, "dim italic")
+            if self._thinking_id is not None:
+                self._thinking_parts.append(e.text)
+                now = self._clock()
+                if self._thinking_chars and now - self._thinking_put_at >= THINKING_PUT_INTERVAL_S:
+                    self._thinking_put_at = now
+                    self._set_card(ThinkingCard(self._thinking_id, self._thinking_chars))
         elif isinstance(e, ev.TextDelta):
             if self._kind != "text":
                 self.end_stream()

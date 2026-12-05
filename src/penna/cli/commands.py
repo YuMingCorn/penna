@@ -1187,13 +1187,6 @@ def cmd_session(app: App, args: str) -> Result:
     return Result()
 
 
-@command("/thinking", "", "切換是否顯示模型思考", "config")
-def cmd_thinking(app: App, args: str) -> Result:
-    app.renderer.show_thinking = not app.renderer.show_thinking
-    app.console.print(f"顯示思考：{'開' if app.renderer.show_thinking else '關'}")
-    return Result()
-
-
 @command("/menu", "", "開啟互動指令選單", "general")
 async def cmd_menu(app: App, args: str) -> Result:
     """分組列出指令；有輸入層時讓使用者挑選並執行，否則印出分組說明。"""
@@ -1250,7 +1243,6 @@ _LIVE_VALUES: dict[str, Callable[[App], Any]] = {
     "model": lambda app: app.agent.scope.model.name or config_value(app.cfg, "model"),
     "permission_mode": lambda app: app.agent.config.mode,
     "language": lambda app: app.agent.config.language,
-    "show_thinking": lambda app: app.renderer.show_thinking,
     "max_turns": lambda app: app.agent.config.max_turns,
 }
 _NEXT_START_KEYS = ("browser", "worktrees", "classifier_model", "history_size")
@@ -1310,8 +1302,6 @@ def apply_config(app: App, key: str, value: Any) -> str:
             elif hasattr(model, "window_setting"):
                 model.window_setting = value if cfg.context_explicit else None
         agent.reconfigure(compaction=compaction_for(cfg))
-    elif key == "show_thinking":
-        app.renderer.show_thinking = value
     elif key == "language":
         agent.reconfigure(language=value)
     elif key == "profile":

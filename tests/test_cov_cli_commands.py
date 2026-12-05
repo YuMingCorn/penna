@@ -54,7 +54,7 @@ def squash(s: str) -> str:
 def make_cfg(workdir: Path, **over) -> Config:
     base = dict(base_url="http://127.0.0.1:8080/v1", api_key="local", model="", temperature=0.0,
                 mode="default", workdir=workdir, context_tokens=100_000, max_turns=20,
-                max_concurrent_model_calls=2, show_thinking=True)
+                max_concurrent_model_calls=2)
     base.update(over)
     return Config(**base)
 
@@ -664,13 +664,12 @@ async def test_language_show_set_and_picker(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_thinking_toggles(tmp_path):
+async def test_thinking_command_is_gone(tmp_path):
+    """思考改成全螢幕裡可展開的區塊，不再有開關：/thinking 和別的不認得的指令一樣。"""
     app = make_app(tmp_path)
-    before = app.renderer.show_thinking
-    await dispatch("/thinking", app)
-    assert app.renderer.show_thinking is (not before)
-    await dispatch("/thinking", app)
-    assert app.renderer.show_thinking is before
+    res = await dispatch("/thinking", app)
+    assert not res.exit and "未知指令" in app.console.file.getvalue()
+    assert "/thinking" not in help_text()
 
 
 @pytest.mark.asyncio
@@ -1019,14 +1018,16 @@ async def test_start_reader_thread_reads_stdin_until_eof(monkeypatch):
 
 def test_parse_args_flags():
     a = parse_args(["-p", "hi", "--workdir", "w", "--mode", "acceptEdits", "--base-url", "h:1",
-                    "--model", "m", "--api-key", "k", "--continue", "--no-thinking", "--tui", "--trust"])
+                    "--model", "m", "--api-key", "k", "--continue", "--tui", "--trust"])
     assert a.prompt == "hi" and a.workdir == "w" and a.mode == "acceptEdits"
     assert a.base_url == "h:1" and a.model == "m" and a.api_key == "k"
-    assert a.cont and a.no_thinking and a.tui and a.trust and not a.init
+    assert a.cont and a.tui and a.trust and not a.init
     b = parse_args(["--resume", "abc", "--init"])
     assert b.resume == "abc" and b.init and b.prompt is None and not b.cont
     with pytest.raises(SystemExit):
         parse_args(["--mode", "nonsense"])
+    with pytest.raises(SystemExit):
+        parse_args(["--no-thinking"])               # 已移除：思考一律收合顯示，Ctrl+O 展開
     with pytest.raises(SystemExit) as e:
         parse_args(["--version"])
     assert e.value.code == 0
@@ -1061,14 +1062,13 @@ def test_build_cli_overrides_beat_settings_and_nodes(isolated_env):
         "permissions": {"defaultMode": "acceptEdits", "allow": ["Bash(git *)"]},
     }), encoding="utf-8")
     console = _console()
-    ctx, cfg = build(parse_args(["--workdir", str(work), "--model", "cli-model", "--no-thinking"]),
+    ctx, cfg = build(parse_args(["--workdir", str(work), "--model", "cli-model"]),
                               console)
     session = ctx.scope.session
     assert cfg.base_url == "http://10.0.0.1:8000/v1"
     assert cfg.api_key == "file-key"
     assert cfg.model == "cli-model"
     assert cfg.context_tokens == 50_000
-    assert cfg.show_thinking is False
     assert ctx.config.mode == "acceptEdits"
     assert ctx.services.permissions.classifier is not None
     assert ctx.scope.model.name == "cli-model"

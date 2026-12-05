@@ -60,17 +60,29 @@ class ToolCard:
 
 
 @dataclass(frozen=True)
+class ThinkingCard:
+    """對話紀錄裡的一段思考。串流中只有字數（text 空、done=False）；結束時才帶全文，不在每個 delta 都複製整段字串。"""
+    id: str
+    chars: int = 0
+    text: str = ""
+    done: bool = False
+
+
+Card = ToolCard | ThinkingCard
+
+
+@dataclass(frozen=True)
 class AppState:
     activity: Activity | None = None
     request_started: float | None = None   # 這次請求開始的時刻（time.monotonic()），請求結束清掉；活動列的已經過秒數從它算
     tools: tuple[RunningTool, ...] = ()
     approval: Approval | None = None
     unseen_output: bool = False   # 畫面捲在上面時有新輸出寫進來，還沒看到；由畫面寫入（捲回底部清掉），不屬於請求，idle 不動它
-    cards: tuple[ToolCard, ...] = ()  # 依出現順序，最新的在最後，最多 MAX_CARDS 張；卡片是對話的一部分，idle 不動它們
+    cards: tuple[Card, ...] = ()  # 工具卡片與思考，依出現順序，最新的在最後，最多 MAX_CARDS 張；卡片是對話的一部分，idle 不動它們
     expanded: frozenset[str] = frozenset()   # 展開中的卡片 id
 
 
-def put_card(card: ToolCard) -> Callable[[AppState], AppState]:
+def put_card(card: Card) -> Callable[[AppState], AppState]:
     """新增或更新一張卡片（依 id）。新卡片接在最後；超過 MAX_CARDS 就丟掉最舊的，連同它的展開記號。"""
     def update(state: AppState) -> AppState:
         cards = state.cards
@@ -90,10 +102,12 @@ def toggle_expanded(card_id: str) -> Callable[[AppState], AppState]:
 
 def cancel_running(state: AppState) -> AppState:
     """請求結束了還在執行中的工具卡片：結果不會再來（被中斷或出錯），標成已中斷。"""
-    if not any(c.state == "running" for c in state.cards):
+    def running(c: Card) -> bool:
+        return isinstance(c, ToolCard) and c.state == "running"
+
+    if not any(running(c) for c in state.cards):
         return state
-    return replace(state, cards=tuple(replace(c, state="canceled") if c.state == "running" else c
-                                      for c in state.cards))
+    return replace(state, cards=tuple(replace(c, state="canceled") if running(c) else c for c in state.cards))
 
 
 def unseen(value: bool) -> Callable[[AppState], AppState]:

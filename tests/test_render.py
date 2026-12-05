@@ -265,17 +265,18 @@ def test_glyph_fallback_changes_icons_but_not_model_text():
 
 @pytest.mark.parametrize("after", [ev.TextDelta(text="答案"),
                                    ev.ToolCall(id="c1", name="Read", args={"file_path": "a.py"})])
-def test_hidden_thinking_prints_one_count_line_then_continues(after):
-    """/thinking 關閉時：思考內容不印，只在思考結束時印一行字數，之後的輸出照常。"""
+def test_thinking_without_a_card_sink_prints_one_count_line_after_it_ends_then_continues(after):
+    """--no-tui 與 -p：思考內容不印也不即時串流，只在思考結束時印一行字數，之後的輸出照常。"""
     c = make_console()
-    r = Renderer(c, show_thinking=False)
+    r = Renderer(c)
     r.handle(ev.ThinkingDelta(text="想一"))
+    assert out(c) == ""                            # 串流中什麼都不印
     r.handle(ev.ThinkingDelta(text="下"))
     r.handle(after)
     r.end_stream()
     t = out(c)
-    assert "想一" not in t
-    assert t.count("✻ 思考 3 字（/thinking 顯示）") == 1
+    assert "想一" not in t and "/thinking" not in t and "Ctrl+O" not in t
+    assert t.count("✻ 思考 3 字") == 1
     assert ("答案" if isinstance(after, ev.TextDelta) else "⏺ Read(") in t
 
 

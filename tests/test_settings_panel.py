@@ -33,8 +33,7 @@ def make_app(tmp_path: Path, input_layer=None) -> App:
     ctx.use_tasks(TaskStore.for_workdir(tmp_path, "test"), 0)
     console = Console(force_terminal=False, width=160, file=io.StringIO())
     cfg = Config(base_url="http://127.0.0.1:8080/v1", api_key="local", model="", temperature=0.0, mode="default",
-                 workdir=tmp_path, context_tokens=100_000, max_turns=20, max_concurrent_model_calls=2,
-                 show_thinking=True)
+                 workdir=tmp_path, context_tokens=100_000, max_turns=20, max_concurrent_model_calls=2)
     return App(console=console, agent=ctx, renderer=Renderer(console), cfg=cfg, input_layer=input_layer)
 
 
@@ -85,7 +84,7 @@ def row(key: str, kind: str, current, choices=()) -> ConfigRow:
 
 def make_panel(tab="Config", rows=None):
     calls = []
-    rows = rows or [row("show_thinking", "bool", True), row("profile", "choice", "coding", ("coding", "office")),
+    rows = rows or [row("repetition_guard", "bool", True), row("profile", "choice", "coding", ("coding", "office")),
                     row("model", "text", "a")]
 
     def on_set(key, value):
@@ -112,14 +111,14 @@ def test_tab_bar_lists_all_four_tabs_and_arrows_wrap_around():
 
 def test_enter_toggles_bool_picks_choice_and_edits_text():
     panel, calls = make_panel()
-    press(panel, "enter")                       # show_thinking：True → False
+    press(panel, "enter")                       # repetition_guard：True → False
     press(panel, "down", " ", "right", "enter")  # profile：開選擇器 → office → 確定
     press(panel, "down", "enter")               # model：進入編輯，預填目前值
     assert panel.editing and panel.field.text == "a"
     press(panel, "backspace", "qwen", "-", "3", "right", "q")   # 編輯中 q 是字元不是關閉（游標已在最後，→ 不動）
     assert "qwen-3q" in text(panel.render(100, 20)) and not panel.closed
     press(panel, "enter")
-    assert calls == [("show_thinking", False), ("profile", "office"), ("model", "qwen-3q")]
+    assert calls == [("repetition_guard", False), ("profile", "office"), ("model", "qwen-3q")]
     assert "model 已更新" in text(panel.render(100, 20))
 
 
@@ -240,17 +239,17 @@ async def test_config_tab_change_applies_live_and_writes_local_settings(tmp_path
     from penna.context.config import CONFIG_SPECS
 
     rows = list(CONFIG_SPECS)
-    layer = PanelLayer(["home"] + ["down"] * rows.index("show_thinking") + ["enter", "home"]
+    layer = PanelLayer(["home"] + ["down"] * rows.index("repetition_guard") + ["enter", "home"]
                        + ["down"] * rows.index("temperature") + ["enter", "backspace", "backspace", "backspace",
                                                                   "0.7", "enter", "escape"])
     app.input_layer = layer
     await dispatch("/config", app)
-    assert app.renderer.show_thinking is False
+    assert app.cfg.repetition_guard is False
     assert app.cfg.temperature == 0.7
     saved = json.loads(settings_path_for_scope("local", tmp_path).read_text(encoding="utf-8"))
-    assert saved["config"]["show_thinking"] is False and saved["config"]["temperature"] == 0.7
+    assert saved["config"]["repetition_guard"] is False and saved["config"]["temperature"] == 0.7
     assert "已修改設定（local）" in app.console.file.getvalue()
-    assert any("show_thinking" in s and "false" in s for s in layer.screens)
+    assert any("repetition_guard" in s and "false" in s for s in layer.screens)
 
 
 @pytest.mark.asyncio
@@ -479,14 +478,14 @@ async def test_inline_tty_page_runs_and_applies_changes_on_the_loop_thread(tmp_p
             if panel.tab == "Config":
                 break
             await asyncio.sleep(0.01)
-        inp.send_text("\r")                                # show_thinking 切換
+        inp.send_text("\r")                                # repetition_guard 切換
         for _ in range(300):
             if calls:
                 break
             await asyncio.sleep(0.01)
         inp.send_text("\x1b")
         assert await asyncio.wait_for(opened, 5) is True
-    assert panel.tab == "Config" and calls == [("show_thinking", False)]
+    assert panel.tab == "Config" and calls == [("repetition_guard", False)]
     assert threads == [threading.get_ident()]
 
 

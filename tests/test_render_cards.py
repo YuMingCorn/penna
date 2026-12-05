@@ -6,10 +6,12 @@ tests/fixtures/renderer_tool_events.ansi 是在改動之前用舊的 Renderer �
 
 from __future__ import annotations
 
+import inspect
 import io
 import json
 from pathlib import Path
 
+import pytest
 from rich.console import Console
 
 from penna.cli.render import Renderer
@@ -93,7 +95,7 @@ class Cards:
     def sink(self, key: str, text) -> None:
         self.puts.append((key, text.plain))
         self.blocks[key] = text.plain
-        self.styles[key] = str(text.spans[0].style)       # ⏺ 的顏色
+        self.styles[key] = str(text.spans[0].style if text.spans else text.style)   # 工具卡片 ⏺ 的顏色；思考是整段的樣式
 
     def feed(self, *events: ev.Event) -> None:
         for e in events:
@@ -260,3 +262,139 @@ def test_cards_and_their_expansion_survive_the_end_of_the_request():
     assert c.renderer.toggle_latest_card() is True and "行 6" in c.blocks["tool1"]
     c.feed(call("b"), result("b", "短"), ev.Done(final_text="", stop_reason="end_turn", turns=1))
     assert c.store.get().expanded == frozenset({"tool1"})            # 展開的記號不會因為請求結束或新卡片而消失
+
+
+# ---- 思考：全螢幕裡是一個可展開的區塊 ----
+
+def think(text: str, agent: str = "lead") -> ev.ThinkingDelta:
+    return ev.ThinkingDelta(text=text, agent=agent)
+
+
+class Clocked(Cards):
+    def __init__(self, **kw) -> None:
+        self.now = 100.0
+        super().__init__(clock=lambda: self.now, **kw)
+
+
+def test_thinking_streams_as_one_updating_line_and_ends_collapsed():
+    c = Clocked()
+    c.feed(think("想一"))
+    assert c.blocks == {"think1": "✻ 思考中… 2 字"}                     # 第一段馬上有畫面
+    c.now += 0.02
+    c.feed(think("下"), think("再想"))
+    assert c.puts == [("think1", "✻ 思考中… 2 字")]                     # 節流：0.1 秒內不重畫
+    c.now += 0.2
+    c.feed(think("好了"))
+    assert c.blocks["think1"] == "✻ 思考中… 7 字"
+    c.feed(ev.TextDelta(text="答案"))
+    assert c.blocks == {"think1": "✻ 思考 7 字（Ctrl+O 展開）"}
+    assert [k for k, _ in c.puts] == ["think1"] * 3                       # 同一個區塊，結束時一定更新
+    assert "想一" not in "".join(c.blocks.values()) and c.console.file.getvalue().count("答案") == 1
+
+
+def test_thinking_ends_before_a_tool_card_starts_and_keeps_its_place():
+    c = Clocked()
+    c.feed(think("先想"), call("a"), result("a", "好"))
+    assert list(c.blocks) == ["think1", "tool2"]
+    assert c.blocks["think1"] == "✻ 思考 2 字（Ctrl+O 展開）"
+
+
+def test_ctrl_o_expands_the_thinking_in_italic_and_a_second_press_collapses_it():
+    c = Clocked()
+    c.feed(think("第一行" + chr(10) + "第二行"), ev.TextDelta(text="好"))
+    assert c.renderer.toggle_latest_card() is True
+    assert c.blocks["think1"] == "✻ 思考 7 字（Ctrl+O 收合）" + chr(10) + "  第一行" + chr(10) + "  第二行"
+    assert c.store.get().expanded == frozenset({"think1"})
+    assert c.renderer.toggle_latest_card() is True
+    assert c.blocks["think1"] == "✻ 思考 7 字（Ctrl+O 展開）"
+
+
+def test_an_expanded_thinking_is_capped_at_400_lines():
+    c = Clocked()
+    c.feed(think(chr(10).join(f"想法 {i}" for i in range(1, 451))), ev.TextDelta(text="好"))
+    c.renderer.toggle_latest_card()
+    body = c.blocks["think1"].split(chr(10))
+    assert len(body) == 1 + 400 + 1 and body[1] == "  想法 1" and body[-1] == "  … 另 50 行未顯示"
+
+
+def test_ctrl_o_picks_the_latest_expandable_item_whether_a_card_or_a_thinking():
+    c = Clocked()
+    c.feed(call("a"), result("a", numbered(6)), think("後來想的"), ev.TextDelta(text="好"))
+    assert c.renderer.toggle_latest_card() is True
+    assert c.store.get().expanded == frozenset({"think2"})               # 思考比較新
+    c.renderer.toggle_latest_card()
+    c.feed(call("b"), result("b", numbered(6)))
+    c.renderer.toggle_latest_card()
+    assert c.store.get().expanded == frozenset({"tool3"})                 # 又有更新的卡片了
+    c.feed(call("c"), result("c", "短"))
+    c.renderer.toggle_latest_card()
+    assert c.store.get().expanded == frozenset()                          # 最新的可展開項目（tool3）收合；短的那張不算
+
+
+def test_a_thinking_that_is_still_streaming_cannot_be_expanded():
+    c = Clocked()
+    c.feed(think("還在想"))
+    assert c.renderer.toggle_latest_card() is False
+    assert c.blocks["think1"] == "✻ 思考中… 3 字"
+
+
+def test_an_interrupted_request_leaves_the_thinking_collapsed_not_stuck_on_streaming():
+    c = Clocked()
+    c.feed(think("想到一半"))
+    c.renderer.end_stream()                       # run_once 的 finally
+    c.renderer.end_request()
+    assert c.blocks["think1"] == "✻ 思考 4 字（Ctrl+O 展開）"
+    assert c.renderer.toggle_latest_card() is True and "  想到一半" in c.blocks["think1"]
+
+
+def test_a_sub_agent_thinking_is_not_shown_and_an_empty_thinking_makes_no_block():
+    c = Clocked()
+    c.feed(think("子 agent 的想法", agent="sub"), think(""), ev.TextDelta(text="好"))
+    assert c.blocks == {}
+
+
+def test_each_thinking_run_is_its_own_block():
+    c = Clocked()
+    c.feed(think("一"), call("a"), result("a", "好"), think("二二"), ev.TextDelta(text="好"))
+    assert list(c.blocks) == ["think1", "tool2", "think3"]
+    assert c.blocks["think3"] == "✻ 思考 2 字（Ctrl+O 展開）"
+
+
+# ---- 已移除的設定不會讓舊設定檔出錯 ----
+
+def test_the_retired_show_thinking_key_is_ignored_silently_by_the_overrides():
+    from penna.context.config import Config, apply_config_overrides
+
+    cfg = Config.from_env()
+    assert apply_config_overrides(cfg, {"show_thinking": False, "max_turns": 7}) == []
+    assert cfg.max_turns == 7 and not hasattr(cfg, "show_thinking")
+    assert apply_config_overrides(cfg, {"no_such_key": 1}) == ["未知設定鍵 no_such_key"]   # 真正未知的鍵照舊回報
+
+
+def test_a_settings_file_that_still_has_show_thinking_loads_without_errors(tmp_path):
+    from penna.context.settings import load_settings
+
+    (tmp_path / ".agent").mkdir()
+    (tmp_path / ".agent" / "settings.json").write_text(
+        json.dumps({"config": {"show_thinking": False, "max_turns": 9, "nope": 1}}), encoding="utf-8")
+    settings = load_settings(tmp_path)
+    assert settings.config == {"max_turns": 9}
+    assert [e for e in settings.errors if "show_thinking" in e] == []
+    assert any("nope" in e for e in settings.errors)
+
+
+def test_an_old_env_variable_does_not_break_the_config(monkeypatch):
+    from penna.context.config import Config
+
+    monkeypatch.setenv("AGENT_SHOW_THINKING", "false")
+    assert Config.from_env().max_turns > 0
+
+
+def test_the_thinking_switches_are_gone():
+    from penna.cli import parse_args
+    from penna.context.config import CONFIG_SPECS
+
+    assert "show_thinking" not in CONFIG_SPECS
+    with pytest.raises(SystemExit):
+        parse_args(["--no-thinking"])
+    assert "show_thinking" not in inspect.signature(Renderer).parameters

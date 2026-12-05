@@ -83,7 +83,7 @@ def test_welcome_shows_head_and_every_setting():
 
 def test_welcome_lists_the_tips_line():
     t = render_welcome(make_console())
-    for tip in ("/help", "/mode", "/thinking", "Ctrl-C", "Ctrl-D"):
+    for tip in ("/help", "/mode", "Ctrl-C", "Ctrl-D"):
         assert tip in t
 
 

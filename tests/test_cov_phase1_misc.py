@@ -64,7 +64,7 @@ def test_settings_edge_cases(tmp_path: Path):
 
 def test_render_all_process_and_collab_events():
     c = Console(record=True, width=100)
-    r = Renderer(c, show_thinking=True)
+    r = Renderer(c)
     events = [
         ev.TurnStart(turn=1),
         ev.ThinkingDelta(text="plan..."),

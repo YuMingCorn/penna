@@ -71,7 +71,7 @@ async def test_help_lists_every_handler():
     text = help_text()
     for cmd in ("/plan", "/build", "/usage", "/status", "/sessions", "/new", "/resume", "/clear",
                 "/permissions", "/allow", "/deny", "/tools", "/model", "/language", "/context",
-                "/tasks", "/hooks", "/worktrees", "/thinking", "/mode", "/session"):
+                "/tasks", "/hooks", "/worktrees", "/mode", "/session"):
         assert cmd in text
 
 

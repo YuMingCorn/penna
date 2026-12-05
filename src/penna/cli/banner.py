@@ -38,7 +38,7 @@ def welcome(*, encoding: str | None = "utf-8", version: str, model: str, base_ur
     grid.add_column(no_wrap=True)
     grid.add_column(overflow="fold")
     grid.add_row(quill(encoding, ascii_style=f"bold {ACCENT}"), info)
-    tips = Text(safe(encoding, "/help 看指令 · /mode 切換權限 · /thinking 顯示思考 · Ctrl-C 中斷 · Ctrl-D 離開"),
+    tips = Text(safe(encoding, "/help 看指令 · /mode 切換權限 · Ctrl-C 中斷 · Ctrl-D 離開"),
                 style="dim")
     return Panel(Group(grid, Text(""), tips), border_style=ACCENT, padding=(1, 2), expand=False)
 

@@ -206,7 +206,6 @@ class Config:
     context_tokens: int
     max_turns: int
     max_concurrent_model_calls: int | None   # None＝沒明確設定：由引擎回報的槽位數或方言預設值決定（model/endpoint.py）
-    show_thinking: bool
     compact_clear_tokens: int = 64_000     # 登記表的列（local 預設）；0 = 不封頂
     compact_summary_tokens: int = 100_000  # 同上
     max_query_tokens: int = 0
@@ -265,7 +264,6 @@ class Config:
             context_tokens=env_int("AGENT_CONTEXT_TOKENS", DEFAULT_CONTEXT_TOKENS),
             max_turns=env_int("AGENT_MAX_TURNS", 100),
             max_concurrent_model_calls=env_int("AGENT_MAX_CONCURRENT_MODEL_CALLS", 0) or None,
-            show_thinking=env_bool("AGENT_SHOW_THINKING", True),
             max_query_tokens=env_int("AGENT_MAX_QUERY_TOKENS", 0),
             instruction_max_chars=env_int("AGENT_INSTRUCTION_MAX_CHARS", 12_000),
             auto_memory=not env_bool("PENNA_DISABLE_AUTO_MEMORY", False),
@@ -484,7 +482,6 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("compact_keep_recent", "int", "摘要壓縮時原樣保留的最近輪數", min_value=0, max_value=50),
     _spec("compact_threshold", "float", "上下文達視窗多少比例時摘要壓縮", min_value=0.1, max_value=1.0),
     _spec("compact_clear_ratio", "float", "上下文達視窗多少比例時清除較舊的工具輸出", min_value=0.05, max_value=1.0),
-    _spec("show_thinking", "bool", "是否即時顯示模型思考內容"),
     _spec("language", "str", "回覆語言（留空＝關閉語言指示）"),
     _spec("profile", "str", "助理類型：coding（寫程式）或 office（會計、行政等文書工作）", choices=PROFILE_NAMES),
     _spec("permission_mode", "str", "權限模式（default、acceptEdits、plan、bypassPermissions、dontAsk、auto）"),
@@ -498,6 +495,8 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
 ]}
 
 CONFIG_FIELD = {"permission_mode": "mode"}
+# 已經移除的設定鍵：舊設定檔裡還有它不是錯誤，靜靜略過（show_thinking 在 0.0.70 移除，思考改成可展開的區塊）
+RETIRED_CONFIG_KEYS = frozenset({"show_thinking"})
 SAMPLING_ENV_KEYS = ("top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens", "seed",
                      "extra_body")
 
@@ -519,12 +518,13 @@ def config_value(cfg: Any, key: str) -> Any:
 
 
 def apply_config_overrides(cfg: Config, overrides: dict[str, Any]) -> list[str]:
-    """把 settings.json 的 config 區塊套進 Config；不合法的值略過並回傳錯誤訊息。"""
+    """把 settings.json 的 config 區塊套進 Config；不合法的值略過並回傳錯誤訊息，已移除的設定鍵靜靜略過。"""
     errors: list[str] = []
     for key, raw in overrides.items():
         spec = CONFIG_SPECS.get(key)
         if spec is None:
-            errors.append(f"未知設定鍵 {key}")
+            if key not in RETIRED_CONFIG_KEYS:
+                errors.append(f"未知設定鍵 {key}")
             continue
         try:
             setattr(cfg, CONFIG_FIELD.get(key, key), spec.coerce(raw))

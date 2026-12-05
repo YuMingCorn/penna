@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from .config import CONFIG_SPECS, mask_url_password
+from .config import CONFIG_SPECS, RETIRED_CONFIG_KEYS, mask_url_password
 
 Scope = Literal["user", "project", "local"]
 SCOPES: tuple[str, ...] = ("user", "project", "local")
@@ -125,7 +125,7 @@ class Settings:
 
 
 def _read_config_block(s: Settings, block: Any, path: Path, scope: str) -> None:
-    """"config" 區塊：逐鍵用 CONFIG_SPECS 轉型；未知鍵與不合法的值記進 errors 後略過。"""
+    """"config" 區塊：逐鍵用 CONFIG_SPECS 轉型；未知鍵與不合法的值記進 errors 後略過，已移除的鍵（RETIRED_CONFIG_KEYS）靜靜略過。"""
     if block is None:
         return
     if not isinstance(block, dict):
@@ -134,7 +134,8 @@ def _read_config_block(s: Settings, block: Any, path: Path, scope: str) -> None:
     for key, raw in block.items():
         spec = CONFIG_SPECS.get(key)
         if spec is None:
-            s.errors.append(f"{path}: 未知設定鍵 {key}")
+            if key not in RETIRED_CONFIG_KEYS:
+                s.errors.append(f"{path}: 未知設定鍵 {key}")
             continue
         try:
             s.config[key] = spec.coerce(raw)
