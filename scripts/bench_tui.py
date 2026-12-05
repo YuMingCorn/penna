@@ -452,6 +452,16 @@ class FrameProbe:
             return size
 
         out.get_size = get_size
+        self.writes = 0                     # 對話紀錄收到幾次寫入（用來把幀分成「輸出觸發」與「按鍵觸發」）
+        self._writes_seen = 0
+        self._prev_size: tuple[int, int] | None = None
+        orig_write = screen.write
+
+        def write(text: str) -> None:
+            probe.writes += 1
+            orig_write(text)
+
+        screen.write = write                # TranscriptSink 每次寫入都呼叫 self.screen.write，會走到這個實例屬性
         self.resize_calls: list[float] = []
         self.get_size_calls: list[float] = []
         self.gc_pauses: list[float] = []
@@ -477,8 +487,11 @@ class FrameProbe:
         self.app.key_processor.after_key_press += self._key
 
     def _before(self, _app) -> None:
+        # 這一幀之前有沒有鍵被處理、有沒有新的寫入：_after 用它們判斷這一幀是誰觸發的
         self._cur = {"t": time.perf_counter(), "flush": 0.0, "bytes": 0, "view": 0.0, "resize": 0.0,
-                     "get_size": 0.0, "gc": 0.0}
+                     "get_size": 0.0, "gc": 0.0, "key": bool(self._pending_keys),
+                     "wrote": self.writes != self._writes_seen}
+        self._writes_seen = self.writes
 
     def _after(self, _app) -> None:
         cur, self._cur = self._cur, None
@@ -489,8 +502,12 @@ class FrameProbe:
             self.first_render = time.time()
             self.t0[0] = now
         rel = now - self.t0[0]
-        cur.update(dur=now - cur["t"], rel=rel, phase=phase_of(rel),
-                   size=(self.screen.transcript.width, self.screen.transcript.height))
+        size = (self.screen.transcript.width, self.screen.transcript.height)
+        # 歸因的優先順序：有鍵 > 改了大小 > 有新寫入 > 其他（狀態計時器、歷史載入等）。鍵和輸出同一幀時算鍵，所以輸出幀數是下限
+        cause = ("key" if cur.pop("key") else "resize" if self._prev_size not in (None, size)
+                 else "output" if cur["wrote"] else "other")
+        self._prev_size = size
+        cur.update(dur=now - cur["t"], rel=rel, phase=phase_of(rel), size=size, cause=cause)
         self.frames.append(cur)
         for k in self._pending_keys:
             self.keys.append({"processed": k, "rendered": time.time(), "phase": phase_of(rel)})
@@ -514,9 +531,18 @@ class FrameProbe:
             if prev_size is not None and f["size"] != prev_size:
                 resize_frames.append(f)
             prev_size = f["size"]
+        for name in TIMELINE:                           # 沒有任何幀的時段也要出現（閒置 0 幀就是要看到 0）
+            by_phase.setdefault(name, [])
         for name, fs in by_phase.items():
             span = TIMELINE.get(name, (0, 1))
-            out[name] = {"frames": len(fs), "fps": round(len(fs) / max(1e-9, span[1] - span[0]), 1),
+            secs = max(1e-9, span[1] - span[0])
+            causes = {c: sum(f["cause"] == c for f in fs) for c in ("key", "resize", "output", "other")}
+            if not fs:
+                out[name] = {"frames": 0, "fps": 0.0, "causes": causes}
+                continue
+            out[name] = {"frames": len(fs), "fps": round(len(fs) / secs, 1),
+                         "causes": causes,           # 每一幀是誰觸發的（key＞resize＞output＞other）
+                         "output_fps": round(causes["output"] / secs, 1), "key_fps": round(causes["key"] / secs, 1),
                          "d_render_flush": summary([f["dur"] for f in fs]),
                          "flush_only": summary([f["flush"] for f in fs]),
                          "view_in_frame": summary([f["view"] for f in fs]),
@@ -550,17 +576,33 @@ async def drive_app(screen, *, send_key=None, resize=None, status: str = "heavy"
 
     t0 = [0.0]
     probe = FrameProbe(screen, t0)
-    msgs = _fake_messages(200) if status == "heavy" else []
-    usage = {"prompt_tokens": 12_400, "completion_tokens": 3_100, "turns": 7}
-    screen.status_fn = lambda: status_line(screen._status_console, task_bits=None, usage=usage,
-                                           ctx_tokens=estimate_tokens(msgs) if msgs else 23_000, window=128_000)
-    run_task = asyncio.create_task(screen.run())
-    while probe.first_render is None:
-        await asyncio.sleep(0.005)
     loop_t = time.perf_counter
 
     def rel() -> float:
         return loop_t() - t0[0]
+
+    # 模擬 amain：串流時段「有請求在跑」（records_history 是「沒有請求在跑」），其餘時間閒置。
+    # 請求執行中狀態列前面多一段「處理中 N…」，N 大約每 0.5 秒變一次；閒置時狀態列固定不變。
+    state = {"busy": False}
+    screen.records_history = lambda: not state["busy"]
+    status_calls: dict[str, int] = {}
+    msgs = _fake_messages(200) if status == "heavy" else []
+    usage = {"prompt_tokens": 12_400, "completion_tokens": 3_100, "turns": 7}
+
+    def status_text() -> Text | None:
+        phase = phase_of(rel())
+        status_calls[phase] = status_calls.get(phase, 0) + 1
+        line = status_line(screen._status_console, task_bits=None, usage=usage,
+                           ctx_tokens=estimate_tokens(msgs) if msgs else 23_000, window=128_000)
+        if not state["busy"]:
+            return line
+        busy = Text(f"處理中 {int(rel() / 0.5)}… ", style="yellow")
+        return busy.append_text(line) if line is not None else busy
+
+    screen.status_fn = status_text
+    run_task = asyncio.create_task(screen.run())
+    while probe.first_render is None:
+        await asyncio.sleep(0.005)
 
     chunks = stream_chunks(3000)
     sent = {"chunks": 0, "keys": 0}
@@ -572,6 +614,7 @@ async def drive_app(screen, *, send_key=None, resize=None, status: str = "heavy"
         end = TIMELINE["stream_resize"][1]
         while rel() < start:
             await asyncio.sleep(0.002)
+        state["busy"] = True
         i = 0
         while rel() < end and i < len(chunks):
             due = int((rel() - start) * rate)
@@ -579,6 +622,7 @@ async def drive_app(screen, *, send_key=None, resize=None, status: str = "heavy"
                 screen.console.print(Text(chunks[i]), end="", soft_wrap=True)
                 i += 1
             await asyncio.sleep(0.002)
+        state["busy"] = False
         sent["chunks"] = i
 
     async def typer() -> None:
@@ -619,8 +663,12 @@ async def drive_app(screen, *, send_key=None, resize=None, status: str = "heavy"
             resize(cols)
 
     await asyncio.gather(streamer(), typer(), resizer())
-    while rel() < TIMELINE["idle"][1]:
+    while rel() < TIMELINE["idle"][0]:
         await asyncio.sleep(0.05)
+    cpu0 = time.process_time()
+    while rel() < TIMELINE["idle"][1]:
+        await asyncio.sleep(0.1)
+    idle_cpu = time.process_time() - cpu0           # 閒置 10 秒整個行程用掉的 CPU 秒數（含這支壓測自己每 0.1 秒醒來一次）
     at_bottom_after = _at_bottom(screen.transcript)
     screen.close()
     await run_task
@@ -628,6 +676,8 @@ async def drive_app(screen, *, send_key=None, resize=None, status: str = "heavy"
     rep["sent"] = sent
     rep["transcript_lines"] = len(screen.transcript.logical_lines())
     rep["idle_after_render_10s"] = rep.get("idle", {}).get("frames", 0)
+    rep["idle_cpu_s_10s"] = round(idle_cpu, 4)
+    rep["status_fn_calls"] = status_calls
     rep["at_bottom_after"] = at_bottom_after
     rep["t0_perf"] = t0[0]
     rep["key_events"] = probe.keys
@@ -659,10 +709,11 @@ def preload(screen, lines: int) -> None:
         screen.console.print(it, soft_wrap=True)
 
 
-def render_inprocess(lines: int = 10_000, status: str = "heavy", gc_freeze: str = "none") -> dict:
+def render_inprocess(lines: int = 10_000, status: str = "heavy", gc_freeze: str = "none", typing: bool = True) -> dict:
     """gc_freeze：none＝不凍結；before_fill＝建好 FullScreen、還沒灌歷史就凍結（等於「啟動後凍結一次」）；
     after_fill＝灌完歷史才凍結（歷史物件也一起移出 GC 掃描範圍）；collect＝灌完歷史後只做一次 gc.collect()；
-    tuple＝灌完歷史後把已結束的行與列轉成 tuple（模擬 6.1 的資料形狀），再做一次 gc.collect()。"""
+    tuple＝灌完歷史後把已結束的行與列轉成 tuple（模擬 6.1 的資料形狀），再做一次 gc.collect()。
+    typing：False 就不送任何鍵（也沒有 PageUp／PageDown），只剩串流與改寬，用來量「只有輸出觸發」的 fps。"""
     from prompt_toolkit.data_structures import Size
     from prompt_toolkit.history import InMemoryHistory
     from prompt_toolkit.input import create_pipe_input
@@ -699,10 +750,11 @@ def render_inprocess(lines: int = 10_000, status: str = "heavy", gc_freeze: str 
                 size[0] = Size(rows=40, columns=cols)
                 screen.app._on_resize()
 
-            rep = await drive_app(screen, send_key=inp.send_text, resize=do_resize, status=status)
+            rep = await drive_app(screen, send_key=inp.send_text if typing else None, resize=do_resize, status=status)
             rep["key_latency"] = key_latency(rep)
             rep["bytes_total"] = null.bytes
             rep["gc_freeze"] = gc_freeze
+            rep["typing"] = typing
             rep["lines"] = lines
             return rep
 
@@ -1460,6 +1512,7 @@ def main(argv: list[str] | None = None) -> None:
         elif name == "render":
             res["render_status_heavy"] = render_inprocess(a.lines, "heavy")
             res["render_status_stub"] = render_inprocess(a.lines, "stub")
+            res["render_status_stub_stream_only"] = render_inprocess(a.lines, "stub", typing=False)   # 只串流、不打字：量只有輸出觸發的 fps
             res["render_status_stub_gc_freeze"] = render_inprocess(a.lines, "stub", gc_freeze="after_fill")
         elif name == "conpty":
             res[name] = render_conpty(a.lines)

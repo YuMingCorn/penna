@@ -4,6 +4,8 @@
   prompt_toolkit 的樣式片段；換行與捲動自己算（全形字寬度用 get_cwidth），不靠游標位置。
 - 捲動位置記成「錨點」（邏輯行號＋行內第幾列）：None 表示跟著最新輸出；往上捲之後有新輸出，畫面停在原處；
   畫面又看到最後一列時自動貼回底部。檢視、捲動與改寬的成本只和畫面高度有關，和歷史長度無關。
+- 重繪節奏：閒置時一幀都不畫；輸出（write）觸發的重繪合併成最多約每 FRAME_S 一幀；按鍵、捲動、詢問立刻重繪；
+  請求執行中由狀態計時器每 TICK_S 看一次狀態列，變了才重繪（細節在 FullScreen 的「重繪節奏」一節）。
 - 輸入框一直可以打字：請求跑到一半送出的文字進 InputRouter 的佇列，成為中途指示。
 - 詢問（ask_text / ask_choice）是輸入框的另一個狀態。開啟時先收起草稿；之後要先停手 guard_s 秒，
   Enter 與選項鍵才算數（每吞掉一個鍵就重新計時），避免正在打的字誤按到「允許」。
@@ -54,6 +56,10 @@ MAX_LINES = 5000
 CHOICE_GUARD_S = 0.5
 STATUS_TTL_S = 0.4
 STATUS_IDLE_S = 5.0
+FRAME_S = 1 / 30        # 輸出觸發的重繪：兩幀之間至少隔這麼久（按鍵、捲動、詢問不受限）
+TICK_S = 0.2            # 狀態計時器：請求執行中，每隔這麼久看一次狀態列有沒有變
+IDLE_POLL_S = 0.5       # 狀態計時器：閒置時每隔這麼久只看一眼「有沒有請求開始」（不算狀態列、不重繪）
+BUSY_LINGER_S = 1.0     # 最後一次寫入之後仍當作忙碌的時間：輸出停了之後的 token 用量等狀態還會再變一下
 WHEEL_ROWS = 3
 HINT = "Enter 送出 · Esc Enter 換行 · PgUp/PgDn 捲動 · Shift+Tab 模式 · Ctrl-C 中斷 · Ctrl-D 離開"
 
@@ -410,7 +416,7 @@ class FullScreen:
                                highlight=False, width=size.columns, height=size.rows)
         self._status_console = Console(file=io.StringIO(), force_terminal=True, color_system="truecolor",
                                        legacy_windows=False, highlight=False, width=size.columns)
-        self.status_fn: Callable[[], Text | None] | None = None
+        self._status_fn: Callable[[], Text | None] | None = None
         self.on_submit: Callable[[str | None], None] | None = None
         self.on_interrupt: Callable[[], bool] | None = None
         self.on_cycle_mode: Callable[[], str] | None = None
@@ -427,6 +433,12 @@ class FullScreen:
         self._ask_lock = asyncio.Lock()
         self._writes = 0
         self._status_cache: tuple[float, int, Fragments] = (-1e9, -1, [])
+        self._status_drawn: Fragments | None = None      # 最近一幀畫出來的狀態列；計時器拿它判斷要不要重繪
+        self._last_write = -1e9
+        self._last_frame = -1e9                          # 最近一幀畫完的時間（after_render）
+        self._frame_timer: asyncio.TimerHandle | None = None
+        self._rendered_writes = 0                        # 最近一幀開始畫的時候已經有幾次寫入
+        self._ticker: asyncio.Task | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread_id: int | None = None
 
@@ -454,9 +466,22 @@ class FullScreen:
         ])
         root = FloatContainer(body, floats=[Float(xcursor=True, ycursor=True,
                                                   content=CompletionsMenu(max_height=8, scroll_offset=1))])
+        # 沒有 refresh_interval：閒置時一幀都不畫。畫面只在按鍵、輸出（write）、詢問與 Settings 頁、以及狀態計時器發現狀態列變了才重繪
         self.app = Application(layout=Layout(root, focused_element=self.input_area), key_bindings=self._bindings(),
-                               full_screen=True, mouse_support=mouse, input=input, output=output,
-                               refresh_interval=0.5)
+                               full_screen=True, mouse_support=mouse, input=input, output=output)
+        self.app.before_render += self._on_render_start
+        self.app.after_render += self._on_frame
+
+    @property
+    def status_fn(self) -> Callable[[], Text | None] | None:
+        return self._status_fn
+
+    @status_fn.setter
+    def status_fn(self, fn: Callable[[], Text | None] | None) -> None:
+        """amain 在畫面開著之後才接上它，之後不一定還有輸出：接上的那一刻就重畫，狀態列才不會空白到下一次按鍵。"""
+        self._status_fn = fn
+        self._status_cache = (-1e9, -1, [])
+        self.app.invalidate()
 
     # ---- 輸出 ----
 
@@ -470,7 +495,81 @@ class FullScreen:
             return
         self.transcript.write(text)
         self._writes += 1
+        self._last_write = time.monotonic()
+        self._request_frame()
+
+    # ---- 重繪節奏 ----
+    # 輸出（write）觸發的重繪合併成約每 FRAME_S 一幀；按鍵、捲動、詢問直接走 prompt_toolkit 的 invalidate，不經過這裡。
+    # 閒置時一幀都不畫。請求執行中狀態列會自己變（「處理中…」、token 用量、任務清單），而這些不一定伴隨輸出，
+    # 所以由狀態計時器每 TICK_S 看一次，變了才重繪。
+
+    @property
+    def _request_running(self) -> bool:
+        # app.py 把 records_history 接成「沒有請求在跑」（interrupter.request is None），這裡刻意沿用它，不另開一條線
+        return not self.records_history()
+
+    def _request_frame(self) -> None:
+        """要求畫一幀：距上一幀畫完已滿 FRAME_S 就馬上排；否則排一個計時器，補到滿 FRAME_S 才排。同一時間只有一個計時器，
+        最後一塊輸出一定會被畫出來。"""
+        if self._frame_timer is not None or self._loop is None or self.closed or not self.app.is_running:
+            return
+        wait = self._last_frame + FRAME_S - time.monotonic()
+        if wait <= 0:
+            self.app.invalidate()
+            return
+        try:
+            self._frame_timer = self._loop.call_later(wait, self._fire_frame)
+        except RuntimeError:     # 事件迴圈已經關了
+            pass
+
+    def _fire_frame(self) -> None:
+        self._frame_timer = None
         self.app.invalidate()
+
+    def _on_render_start(self, _app: Application) -> None:
+        self._rendered_writes = self._writes
+
+    def _on_frame(self, _app: Application) -> None:
+        """一幀畫完（after_render）。這一幀畫了開始畫之前所有已寫入的輸出，等著的計時器就沒有事可做了。
+        除非畫的途中又有寫入（stdout 在 run() 期間指向對話紀錄，status_fn 裡的 print 或警告就會）：那一塊這一幀沒畫到，計時器要留著。"""
+        self._last_frame = time.monotonic()
+        if self._ticker is None and not self.closed:     # 第一幀畫完才開狀態計時器；prompt_toolkit 結束時會取消它
+            self._ticker = self.app.create_background_task(self._tick())
+        if self._writes != self._rendered_writes:
+            return
+        timer, self._frame_timer = self._frame_timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def _busy(self) -> bool:
+        """狀態列這時候會自己變嗎：請求執行中，或最後一次寫入後 BUSY_LINGER_S 內。"""
+        return self._status_fn is not None and (
+            self._request_running or time.monotonic() - self._last_write < BUSY_LINGER_S)
+
+    async def _tick(self) -> None:
+        """狀態計時器，從第一幀跑到 run() 結束。忙碌時每 TICK_S 看一次狀態列，變了才重繪；閒置時每 IDLE_POLL_S 只看一眼
+        有沒有變忙，不算狀態列、不重繪。請求開始不一定伴隨輸出（斜線指令安靜做完事才交給模型），所以不能靠 write() 叫醒它。
+        忙閒交替的那一次不看 TTL 重算：剛變忙時快取裡還是閒置的狀態列；剛變閒時，最後一幀若落在上一次重算
+        STATUS_TTL_S 之內，狀態列會停在舊值，而閒置時再也沒有東西會重畫它。"""
+        busy = False
+        while True:
+            await asyncio.sleep(TICK_S if busy else IDLE_POLL_S)
+            try:
+                was, busy = busy, self._busy()
+                if busy or was:
+                    self._refresh_status(force=busy != was)
+            except Exception:        # status_fn 或 records_history 拋了沒預料到的例外：這一次放棄，計時器照跑
+                pass
+
+    def _refresh_status(self, force: bool = False) -> None:
+        """重算狀態列（最多每 STATUS_TTL_S 一次，force 時不看 TTL），和畫出來的不同才要求重繪。"""
+        if self._status_fn is None:
+            return
+        at, _, frags = self._status_cache
+        if force or time.monotonic() - at >= STATUS_TTL_S:
+            frags = self._compute_status()
+        if frags != self._status_drawn:
+            self._request_frame()
 
     def resize(self, width: int, height: int) -> None:
         if width != self.transcript.width:
@@ -529,21 +628,26 @@ class FullScreen:
         out.append(("fg:#888888", hint))
         return out
 
-    def _status_fragments(self) -> Fragments:
-        if self.status_fn is None:
-            return []
-        # 狀態列要估上下文大小（會走過整段對話）：有新輸出時最多每 STATUS_TTL_S 算一次，閒置時每 STATUS_IDLE_S 一次
+    def _compute_status(self) -> Fragments:
         now = time.monotonic()
-        at, seen, frags = self._status_cache
-        age = now - at
-        if age < STATUS_TTL_S or (seen == self._writes and age < STATUS_IDLE_S):
-            return frags
         try:
-            text = self.status_fn()
+            text = self._status_fn() if self._status_fn is not None else None
         except (RuntimeError, ValueError, TypeError, OSError):
             text = None
         frags = self._rich_fragments(text) if text is not None else []
         self._status_cache = (now, self._writes, frags)
+        return frags
+
+    def _status_fragments(self) -> Fragments:
+        if self._status_fn is None:
+            self._status_drawn = []
+            return []
+        # 狀態列要估上下文大小（會走過整段對話）：有新輸出時最多每 STATUS_TTL_S 算一次，閒置時每 STATUS_IDLE_S 一次
+        at, seen, frags = self._status_cache
+        age = time.monotonic() - at
+        if age >= STATUS_TTL_S and (seen != self._writes or age >= STATUS_IDLE_S):
+            frags = self._compute_status()
+        self._status_drawn = frags
         return frags
 
     # ---- 按鍵 ----
@@ -782,6 +886,12 @@ class FullScreen:
         finally:
             sys.stdout, sys.stderr = saved
             self.closed = True
+            timer, self._frame_timer = self._frame_timer, None
+            if timer is not None:
+                timer.cancel()
+            ticker, self._ticker = self._ticker, None
+            if ticker is not None:
+                ticker.cancel()
             self._fail_question()
             self._close_panel()
             if self.on_submit is not None:
