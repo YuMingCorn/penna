@@ -605,6 +605,7 @@ async def drive_app(screen, *, send_key=None, resize=None, status: str = "heavy"
     from rich.text import Text
 
     from penna.cli.render import status_line
+    from penna.cli.tui_state import Activity, idle
     from penna.context.compact import estimate_tokens
 
     t0 = [0.0]

@@ -130,7 +130,6 @@ AGENT_CONTEXT_TOKENS=65536
 | `AGENT_WORKDIR` | 目前目錄 | 工作目錄 |
 | `AGENT_MAX_TURNS` | `100` | 單次請求的模型呼叫輪數上限 |
 | `AGENT_MAX_CONCURRENT_MODEL_CALLS` | 依引擎 | 同一個伺服器同時處理的模型請求上限（lead 與子 agent 共用）。沒設時：llama.cpp 用伺服器回報的槽位數，否則 vLLM、SGLang 為 8，其他為 2。設定檔的節點 `max_concurrency` 優先 |
-| `AGENT_SHOW_THINKING` | `true` | 是否顯示思考內容（CLI 內 `/thinking` 切換） |
 | `AGENT_LANGUAGE` | `繁體中文` | 回覆使用的語言（系統提示的 `<language>` 區塊，只管回覆語言，不管模型內部推理）。留空 = 不加這個區塊，完全保持原有英文提示 |
 | `PENNA_SHELL` | 自動偵測 | Bash 工具使用的 shell，例如 `pwsh` 或 Git Bash 的完整路徑 |
 | `PENNA_HOME` | `~/.penna` | 使用者層設定目錄 |
@@ -460,8 +459,7 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 | `--mode` | 覆寫權限模式 |
 | `--base-url` `--model` `--api-key` | 覆寫對應的環境變數 |
 | `--continue` / `--resume ID` | 接續對話 |
-| `--no-thinking` | 不顯示思考 |
-| `--tui` / `--no-tui` | 全螢幕介面，在終端機裡預設開啟；`--no-tui` 或 `AGENT_TUI=0` 改用行內介面，`--tui` 可蓋過 `AGENT_TUI=0`（`-p`、`penna web` 與管線輸入時不啟用）。PgUp／PgDn 或滑鼠滾輪捲動對話紀錄；請求執行中仍可輸入，送出的文字成為中途指示；權限詢問出現後 0.5 秒內的按鍵不算數。往上捲時分隔線顯示「↑ 第 i / N 行」。離開時對話紀錄會印回主畫面。滑鼠啟用時，多數終端機要按住 Shift 才能選取文字。終端機支援同步輸出（DEC 2026）時自動使用，`PENNA_SYNC_OUTPUT=1`／`0` 強制開／關；Windows 上的 VS Code 終端機裡國旗算 2 格，`PENNA_FLAG_WIDTH=2`／`4` 可指定 |
+| `--tui` / `--no-tui` | 全螢幕介面，在終端機裡預設開啟；`--no-tui` 或 `AGENT_TUI=0` 改用行內介面，`--tui` 可蓋過 `AGENT_TUI=0`（`-p`、`penna web` 與管線輸入時不啟用）。PgUp／PgDn 或滑鼠滾輪捲動對話紀錄；請求執行中仍可輸入，送出的文字成為中途指示；權限詢問出現後 0.5 秒內的按鍵不算數。往上捲時分隔線顯示「↑ 第 i / N 行」，有新輸出時加上「↓ 有新輸出」；Ctrl+Home／Ctrl+End 跳到最上面／回到底部。請求執行中，分隔線上方的活動列顯示目前在做什麼與已經過的時間；排隊中的輸入顯示在輸入框上方，輸入框空著時按 ↑ 取回最新一則。每個工具呼叫是一張原地更新的卡片；思考內容收合成一行「✻ 思考 N 字」，Ctrl+O 展開或收合最近一個被截斷的卡片或思考區塊。權限詢問的預設選項是「拒絕」。離開時對話紀錄會印回主畫面。滑鼠啟用時，多數終端機要按住 Shift 才能選取文字。終端機支援同步輸出（DEC 2026）時自動使用，`PENNA_SYNC_OUTPUT=1`／`0` 強制開／關；Windows 上的 VS Code 終端機裡國旗算 2 格，`PENNA_FLAG_WIDTH=2`／`4` 可指定 |
 
 互動模式的指令（`/help` 隨時可看；實作在 `cli/commands.py`，用 `@command` 裝飾器註冊，不必另外同步清單）：
 
@@ -492,7 +490,6 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 | `/deny <規則>` | 本次對話一律拒絕，例：`/deny Edit(src/**)` |
 | `/tools` | 列出已註冊的工具與它的 kind／唯讀標記 |
 | `/model [名稱]` | 顯示或切換模型；`/model add` 新增節點（`--key-env`、`--ctx`、`--engine`、`--timeout`），`/model route <角色> <節點>` 分流 |
-| `/thinking` | 切換思考顯示 |
 | `/language [語言]` | 顯示或切換回覆語言（`/language` 空值關閉，下一輪起生效） |
 | `/hooks` | 列出已載入的 hooks 與來源 |
 | `/worktrees` | 列出任務的 worktree |
