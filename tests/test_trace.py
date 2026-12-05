@@ -11,7 +11,7 @@ import pytest
 from penna.context.session import Session
 from penna.runtime import events as ev
 from penna.runtime.loop import query
-from penna.runtime.trace import Trace, traces_dir
+from penna.runtime.trace import Trace, _platform_label, traces_dir
 from penna.tools.base import MAX_OUTPUT, Tool, ToolOutput, limit_output, obj
 
 from .fake import FakeModel, call, text
@@ -75,6 +75,7 @@ async def test_trace_records_manifest_request_model_calls_prompts_and_events(tmp
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["schema"] == 1 and manifest["run_id"] == s.id and manifest["session_file"] == str(s.path)
     assert len(manifest["harness_source_sha"]) == 12
+    assert manifest["platform"] == _platform_label()
     assert (root.parent / ".gitignore").read_text(encoding="utf-8").splitlines()[-1] == "*"
 
     rows = _rows(s)

@@ -79,7 +79,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import platform
 import re
 import sys
 import time
@@ -162,6 +161,14 @@ def _harness_version() -> str:
         return ""
 
 
+def _platform_label() -> str:
+    if sys.platform == "win32":
+        version = sys.getwindowsversion()
+        return f"Windows-{version.major}.{version.minor}.{version.build}"
+    system = os.uname()
+    return f"{system.sysname}-{system.release}-{system.machine}"
+
+
 class Trace:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
@@ -170,6 +177,7 @@ class Trace:
         self._seq = 0
         self._size = 0                     # 上次讀到或寫到的 events.jsonl 大小；變了表示別的行程寫過
         self._known: set[str] = set()      # 已寫過的 prompts/ 與 tools/ 檔名
+        self._last_messages: dict[str, tuple[list[dict[str, Any]], list[str]]] = {}
         # (agent, tool_call_id) → outputs/ 檔案的絕對路徑；同一個 key 出現兩次（模型重用 id）時記 ""，寧可不給也不給錯
         self._output_paths: dict[tuple[str, str], str] = {}
 
@@ -210,7 +218,7 @@ class Trace:
                     "workdir": str(Path(session.path).parent.parent.parent),
                     "session_file": str(session.path), "harness_version": _harness_version(),
                     "harness_source_sha": _source_sha(),
-                    "python": sys.version.split()[0], "platform": platform.platform(),
+                    "python": sys.version.split()[0], "platform": _platform_label(),
                 }, default=str) + "\n", encoding="utf-8")
         except OSError as e:
             self.failed = self.failed or f"{type(e).__name__}: {e}"
@@ -322,15 +330,21 @@ class Trace:
         self._put_once(f"tools/{sha}.json", text)
         return sha
 
-    def messages(self, messages: list[dict[str, Any]]) -> list[str]:
+    def messages(self, messages: list[dict[str, Any]], owner: str = "") -> list[str]:
         """每則訊息依內容雜湊存一次（messages/<sha12>.json），回傳依序的雜湊清單。
         同一則訊息在後續每一輪都會再送，只存一次，所以總量隨對話長度線性成長。"""
-        shas = []
-        for m in messages:
+        previous, previous_shas = self._last_messages.get(owner, ([], []))
+        shared = 0
+        limit = min(len(previous), len(messages))
+        while shared < limit and previous[shared] == messages[shared]:
+            shared += 1
+        shas = previous_shas[:shared]
+        for m in messages[shared:]:
             text = dumps_utf8_safe(m, default=str)
             sha = _sha(text)
             self._put_once(f"messages/{sha}.json", text)
             shas.append(sha)
+        self._last_messages[owner] = ([dict(m) for m in messages], list(shas))
         return shas
 
     def request_file(self, role: str, payload: dict[str, Any]) -> str:
@@ -380,7 +394,7 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
     if not full_request:
         system = messages[0].get("content") if messages and messages[0].get("role") == "system" else ""
         sent = {"prompt_sha": trace.prompt(str(system or "")), "tools_sha": trace.schemas(tools),
-                "message_shas": trace.messages(messages[1:] if system else messages)}
+                "message_shas": trace.messages(messages[1:] if system else messages, owner=agent)}
     started = time.perf_counter()
     text: list[str] = []
     usage: dict[str, int] = {}

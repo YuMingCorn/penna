@@ -6,6 +6,7 @@ import ast
 import bisect
 import difflib
 import fnmatch
+import functools
 import json
 import os
 import re
@@ -605,7 +606,7 @@ def _grep(args: dict, ctx: ToolContext) -> str:
     limit = None if raw_limit is not None and int(raw_limit) == 0 else max(1, min(int(raw_limit or MAX_MATCHES), 2000))
     skip = max(0, int(args.get("offset") or 0))
     denied = denied_reads(ctx)
-    if shutil.which("rg") and denied is None:
+    if _ripgrep_available(shutil.which) and denied is None:
         # --sort path：rg 預設並行、檔案順序每次不同；分頁（offset）要每次都是同一個順序
         cmd = ["rg", "--no-heading", "--with-filename", "--line-number", "--color=never", "--path-separator", "/",
                "--sort", "path"]
@@ -647,6 +648,15 @@ def _grep(args: dict, ctx: ToolContext) -> str:
 
 
 GREP_MODES = ("content", "files_with_matches", "count")
+
+
+@functools.lru_cache(maxsize=8)
+def _ripgrep_found(which, path_env: str | None) -> bool:
+    return bool(which("rg"))
+
+
+def _ripgrep_available(which) -> bool:
+    return _ripgrep_found(which, os.environ.get("PATH"))
 
 
 def _grep_targets(workdir: Path, base: Path, file_glob: str | None,

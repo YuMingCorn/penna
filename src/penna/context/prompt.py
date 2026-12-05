@@ -76,6 +76,16 @@ _PS_COMMON = """
 - Do not use bash heredocs (<<EOF); write files with the Write tool instead."""
 
 
+def platform_name() -> str:
+    if sys.platform == "win32":
+        return "windows"
+    if sys.platform == "darwin":
+        return "darwin"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    return platform.system().lower()
+
+
 def shell_guidance(shell: Shell) -> str:
     """依 Bash 工具實際使用的 shell 告訴模型該用什麼語法（Windows 上最常見的錯誤來源）。"""
     if shell.kind == "powershell" and shell.is_pwsh7:
@@ -90,7 +100,7 @@ def shell_guidance(shell: Shell) -> str:
                 "- Use cmd syntax: dir, type, del, rmdir /s /q, mkdir, copy, move, set NAME=value, %NAME%.\n"
                 "- Chain with & (always) or && (on success). ; is NOT a separator in cmd.\n"
                 "- Do not use bash heredocs; write files with the Write tool.")
-    if shell.kind == "bash" and platform.system() == "Windows":
+    if shell.kind == "bash" and sys.platform == "win32":
         return ("The Bash tool runs Git Bash on Windows.\n"
                 "- Use forward slashes; drive C: is /c/ (e.g. /c/Users/me). Windows programs may need winpty for interactive use; avoid interactive commands.\n"
                 "- Linux-only commands (apt, systemctl, sudo) do not exist here.")
@@ -138,7 +148,7 @@ def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None
     python = calculation_python() if profile == "office" else None
     office_python = f"Python for calculation scripts: \"{python}\"\n" if python else ""
     env = (f"<env>\nWorking directory: {workdir}\nIs git repo: {(Path(workdir) / '.git').exists()}\n"
-           f"Platform: {platform.system().lower()}\nShell for the Bash tool: {shell.label}\n"
+           f"Platform: {platform_name()}\nShell for the Bash tool: {shell.label}\n"
            f"Today: {time.strftime('%Y-%m-%d')}\n{office_python}</env>")
     guide = shell_guidance(shell)
 

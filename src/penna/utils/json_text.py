@@ -9,7 +9,11 @@ _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 def dumps_utf8_safe(obj: Any, default: Callable[[Any], Any] | None = None) -> str:
     text = json.dumps(obj, ensure_ascii=False, default=default)
-    return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
+    return text
 
 
 _BRACKETS_NEEDED_FOR_DEEP_NESTING = 900
