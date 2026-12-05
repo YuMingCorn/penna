@@ -219,7 +219,7 @@ IT 可以放一個使用者改不到的設定檔。它最後讀取，優先序�
 | `coding`（預設） | 工程人員 | 原本的寫程式提示 |
 | `office` | 會計、行政 | 用白話回答；以 `'工作表'!B12` 標出儲存格；金額用腳本計算；不改原始檔；結果另存新檔；刪除前先問；個資留在本機 |
 
-office 類型不載入寫程式用的任務清單與 worktree 工具。以預設設定量測，送給模型的工具從 23 個減為 18 個（工具說明少 15%）；IT 再禁止 Bash 時是 15 個。
+office 類型不載入寫程式用的任務清單與 worktree 工具，而且每輪都送出辦公室工具（`WriteSpreadsheet`、`UpdateSpreadsheet`、`AggregateCells`、`WriteDocument`）；coding 類型把這四個工具延遲載入，模型要用時透過 `ToolSearch` 取得。以預設設定量測，coding 送給模型 19 個工具，office 送 18 個，IT 再禁止 Bash 時是 15 個。
 
 設定方式：`/config set profile office`、環境變數 `AGENT_PROFILE`，或由管理員設定檔依部門固定。子 agent 沿用同一個類型。
 
@@ -419,7 +419,7 @@ pip install playwright && python -m playwright install chromium     # 或 pip in
 
 ### 任務 worktree
 
-`TaskCreate(isolation="worktree")` 的任務在認領時會建立 git worktree（`.agent/worktrees/task-<id>`，分支 `agent/task-<id>`），認領任務（標成進行中）的 agent 會拿到 worktree 的路徑並在那裡工作，不會改到主目錄的檔案。標成完成前必須在 worktree 裡 commit。lead 用 `MergeTaskWorktree` 合併回主目錄，每次都要你確認；有衝突時自動 `git merge --abort`、主目錄不變，任務改成 needs_attention 交給你處理。工作目錄不是 git repo 時直接失敗，不會退回主目錄工作。
+`TaskCreate(isolation="worktree")` 的任務在認領時會建立 git worktree（`.agent/worktrees/task-<id>`，分支 `agent/task-<id>`），認領任務（標成進行中）的 agent 會在工具結果裡收到 worktree 的路徑，並被要求所有改檔與指令都在那裡進行（penna 不會自動切換它的工作目錄）。標成完成前必須在 worktree 裡 commit。lead 用 `MergeTaskWorktree` 合併回主目錄，每次都要你確認；有衝突時自動 `git merge --abort`、主目錄不變，任務改成 needs_attention 交給你處理。工作目錄不是 git repo 時直接失敗，不會退回主目錄工作。
 
 ### 對話存檔與崩潰復原
 
