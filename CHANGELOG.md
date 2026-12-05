@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.33
+
+- 工具時間上限改用 asyncio.timeout：Python 3.11 取消時不再丟掉已完成的 git 合併結果
+
 ## 0.0.32
 
 - 網頁版移除作廢的半段回覆；壓縮、記憶挑選、prompt hook 的備援接線改由走真實迴圈的測試涵蓋

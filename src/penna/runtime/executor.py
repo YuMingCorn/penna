@@ -589,7 +589,11 @@ class StreamingToolExecutor:
                              read_only=_read_only(tool, args))   # 崩潰後載入時才分得出「跑到一半」與「唯讀」
             started = time.perf_counter()
             try:
-                res = await asyncio.wait_for(_call_tool(tool, args, tctx), limit)
+                # 不用 asyncio.wait_for：3.11 的 wait_for 把工具包成另一個 task，外層被取消時等它做完卻丟掉結果，
+                # 吞掉取消、做完才回傳的工具（git merge）的實際結果就進不了對話。asyncio.timeout 在 3.11 到 3.14
+                # 都把取消直接丟進工具的協程，工具回傳的結果照樣拿得到。
+                async with asyncio.timeout(limit):
+                    res = await _call_tool(tool, args, tctx)
             except TimeoutError:   # 工具自己的 TimeoutError 已在 _call_tool 裡變成錯誤結果，這裡只會是時間上限
                 res = ToolOutput(f"Error: {tool.name} did not finish within its time limit of {limit:g}s and was "
                                  "cancelled. Break the work into smaller steps, or run long commands in the background.",
