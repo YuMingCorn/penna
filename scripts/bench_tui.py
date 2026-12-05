@@ -8,7 +8,7 @@
     python scripts/bench_tui.py importtime  首幀前的 -X importtime 排行與同步 I/O／子行程清單（在 ConPTY 子行程裡量）
     python scripts/bench_tui.py probe       在你自己的終端機裡跑：問它支不支援 DEC 2026 同步輸出
     python scripts/bench_tui.py conpty-exit ConPTY：正常 close、取消 task、app.exit(exception=) 三種結束方式，驗證主機位元組的結尾還原好了
-    python scripts/bench_tui.py all --out docs/bench/tui-baseline.json
+    python scripts/bench_tui.py all --out internal/bench/tui-baseline.json
 
 切點只掛在改版後仍存在的介面：Console.print、Transcript.write／view／resize、
 Application.before_render／after_render、Output.flush。不改 src/ 的任何程式碼。

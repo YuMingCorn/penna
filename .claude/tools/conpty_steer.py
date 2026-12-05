@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / ".agent" / "skills" / "verify-penna" / "scripts"))
 from vg_stub import ScriptedStub  # noqa: E402
 
-PY = Path(os.environ.get("PENNA_PY", r"D:\Projects\agent_harness\.venv\Scripts\python.exe"))
+PY = Path(os.environ.get("PENNA_PY", str(ROOT / ".venv" / "Scripts" / "python.exe")))
 ROWS, COLS = 30, 110
 
 

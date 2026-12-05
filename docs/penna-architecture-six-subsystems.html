@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>penna 整體架構：查詢迴圈、工具、任務、狀態、記憶、鉤子</title>
+<style>
+  body { font-family: "Microsoft JhengHei", "Noto Sans TC", sans-serif; max-width: 980px; margin: 2em auto; padding: 0 1em; line-height: 1.7; color: #1f2328; }
+  h1 { font-size: 1.6em; } h2 { margin-top: 2.2em; border-bottom: 1px solid #d0d7de; padding-bottom: .2em; }
+  code { background: #f6f8fa; padding: 0 .3em; border-radius: 4px; font-size: .92em; }
+  pre { background: #f6f8fa; padding: .8em 1em; border-radius: 6px; overflow-x: auto; font-size: .85em; line-height: 1.5; }
+  .d { margin: 1.2em 0; padding: .6em; border: 1px solid #d0d7de; border-radius: 6px; background: #fff; }
+  table { border-collapse: collapse; margin: 1em 0; font-size: .92em; }
+  th, td { border: 1px solid #d0d7de; padding: .35em .6em; vertical-align: top; }
+  th { background: #f6f8fa; }
+  .note { color: #57606a; font-size: .92em; }
+</style>
+</head>
+<body>
+<h1>penna 整體架構：查詢迴圈、工具、任務、狀態、記憶、鉤子</h1>
+<p>penna 的架構是一個查詢迴圈在中間，其他五個子系統接在迴圈的固定位置上。模型能看到的東西只從三個地方進去：<b>系統提示</b>、<b>user 訊息</b>、<b>工具結果</b>。每個子系統要影響模型，就是往這三個地方之一寫東西。所有發生過的事都寫進一個只往後加的對話存檔，重新載入時重播它就能還原。</p>
+<p class="note">第 1 節的圖一張一張加上子系統，順序是 1 到 6（黃色是新加的部分）。第 8 節是一次真實執行同時用到六個子系統的輸出。內容對應 penna 0.0.73。</p>
+
+<h2>1. 六個子系統怎麼接在一起</h2>
+<p><b>查詢迴圈。</b><code>query()</code> 一輪一輪地呼叫模型，直到模型只回文字或碰到上限。每一輪送出的是「系統提示 + 整段對話」。</p>
+<div class="d" id="a1"></div>
+<p><b>加上工具系統。</b>模型回 <code>tool_calls</code> 時，執行器做權限判定、執行工具，結果寫成 tool 訊息接回對話。工具結果是模型看到外部世界的唯一方式。</p>
+<div class="d" id="a2"></div>
+<p><b>加上任務。</b>任務有兩種，彼此沒有共用程式碼。待辦清單是一組工具（TaskCreate 等），清單存在磁碟上。背景任務是用 <code>Agent</code> 工具派出的子 agent，它跑同一個查詢迴圈。背景子 agent 的結果在父 agent 的下一輪以 user 訊息送回。</p>
+<div class="d" id="a3"></div>
+<p><b>加上狀態。</b>每一則訊息、每一個非增量事件都經過 <code>Session._commit</code>，同時寫進對話存檔和記憶體裡的對話。trace 另外存完整的請求和工具輸出。任務清單和檢查點各有自己的檔案。</p>
+<div class="d" id="a4"></div>
+<p><b>加上記憶。</b>記憶從兩條路進去：記憶索引 <code>MEMORY.md</code> 每一輪都放在系統提示裡；請求開始時另外挑出最多 5 則記憶的全文，接在第一則 user 訊息後面。</p>
+<div class="d" id="a5"></div>
+<p><b>加上鉤子。</b>鉤子掛在六個時間點：工具執行前（before_tool）、工具執行後（after_tool、after_edit、on_error）、工具呼叫被拒絕時（on_permission_denied）、模型準備結束時（on_stop）。它可以擋下工具、改寫參數、在工具結果後面附上文字，或要求模型繼續做。待辦清單的提醒就是一個內建的 after_tool 鉤子。</p>
+<div class="d" id="a6"></div>
+
+<h2>2. 查詢迴圈（Query loop）</h2>
+<p>查詢迴圈就是一般說的 agent loop。<code>runtime/loop.py</code> 的 <code>query(prompt, agent, *, can_use_tool)</code> 回傳一條事件流。每一輪是 <code>prepare_turn → stream_model_turn → execute_tool_batch → evaluate_termination</code>。只有 <code>evaluate_termination</code> 決定要不要再跑一輪，它把這一輪的結果（<code>TurnOutcome</code>：<code>ToolsRan</code>、<code>Answered</code>、<code>ModelFailed</code>、<code>RepetitionCut</code>）轉成 <code>NextTurn</code> 或 <code>Stop(terminal)</code>。</p>
+<p>迴圈拿到的唯一參數是 <code>Agent</code>，它分成三個部分：</p>
+<table>
+<tr><th>部分</th><th>型別</th><th>內容</th><th>為什麼分開</th></tr>
+<tr><td><code>config</code></td><td><code>RunConfig</code>（frozen）</td><td>權限模式、<code>max_turns</code>、token 預算、逾時、並行上限</td><td>用到時才讀，執行中改設定立刻生效</td></tr>
+<tr><td><code>services</code></td><td><code>RuntimeServices</code></td><td>權限引擎、鉤子、模型池、背景工作、任務清單、專案上下文（記憶）、檢查點、稽核</td><td>整棵 agent 樹共用同一份</td></tr>
+<tr><td><code>scope</code></td><td><code>AgentScope</code></td><td>模型、工具登錄表、對話、用量、名稱、深度</td><td>每個 agent 一份，子 agent 依規則重算</td></tr>
+</table>
+<p>這個分法讓子 agent 可以直接重用整個迴圈：派生時 <code>services</code> 照抄，<code>scope</code> 換成子 agent 自己的，<code>config</code> 的權限模式不能比上層寬鬆，<code>max_turns</code> 取兩者較小值。</p>
+
+<h2>3. 工具系統（Tools）</h2>
+<p>每個工具是一個 <code>Tool</code>（<code>tools/base.py</code>）：送給模型的 <code>name</code>、<code>description</code>、<code>parameters</code>，加上 penna 自己用的 <code>kind</code>、<code>read_only</code>、<code>timeout_s</code>、<code>max_output</code>、<code>defer</code>。工具放在 <code>ToolRegistry</code> 裡，每個 agent 一份。延遲工具（<code>defer=True</code>）要先用 ToolSearch 啟用才會送 schema 給模型，可以省系統提示的長度。</p>
+<p>執行器（<code>StreamingToolExecutor</code>）對每個呼叫依序做：解析參數、斷路器、before_tool 鉤子加權限判定、執行、after_tool 鉤子。唯讀的呼叫可以並行，也可以在模型還在串流時提早開跑。任何錯誤都變成以 <code>Error</code> 開頭的工具結果交還給模型。程式碼在 <code>src/penna/runtime/executor.py</code>。</p>
+<p>其他子系統的入口大多也是工具：任務是 <code>TaskCreate</code>、<code>TaskUpdate</code>、<code>TaskList</code>、<code>TaskGet</code>、<code>Agent</code>；記憶沒有專屬工具，模型用 <code>Read</code>、<code>Write</code>、<code>Edit</code> 讀寫記憶資料夾；Skill 是 <code>Skill</code>。所以模型「使用」這些子系統的方式和讀檔一樣，都要經過權限和鉤子。</p>
+
+<h2>4. 任務（Tasks）</h2>
+<p>penna 裡「任務」指兩件不相干的事。</p>
+<h3>4.1 待辦清單</h3>
+<p>待辦清單是模型自己管理的工作清單，存在磁碟上，每個任務一個 JSON 檔：<code>.agent/tasks/&lt;清單名稱&gt;/&lt;id&gt;.json</code>（清單名稱預設 default）。<code>Task</code>（<code>task/store.py</code>）的欄位：</p>
+<table>
+<tr><th>欄位</th><th>意義</th></tr>
+<tr><td><code>id</code>、<code>subject</code>、<code>description</code></td><td>編號、標題、說明</td></tr>
+<tr><td><code>status</code></td><td><code>pending</code>、<code>in_progress</code>、<code>completed</code>、<code>needs_attention</code></td></tr>
+<tr><td><code>owner</code>、<code>ownerPid</code>、<code>ownerHost</code></td><td>認領它的 agent，以及那個行程的 pid 和主機名稱</td></tr>
+<tr><td><code>blockedBy</code></td><td>要先完成的任務編號</td></tr>
+<tr><td><code>isolation</code></td><td><code>none</code> 或 <code>worktree</code>（在獨立的 git worktree 裡做）</td></tr>
+<tr><td><code>activeForm</code>、<code>result</code></td><td>進行中的顯示文字、完成後的簡短結果</td></tr>
+</table>
+<p>每次讀寫都拿 <code>.lock</code> 檔的作業系統排他鎖，寫入先寫暫存檔再 <code>os.replace</code>。<code>TaskStore.update</code> 會檢查：不能依賴自己或形成循環；要改成 in_progress，前置任務都要完成；別人認領的任務拿不走，除非確定那個行程已經不在了。程式註解說明了理由：多個行程同時認領同一個任務時只有一個會成功，持有者被殺掉時作業系統自動放掉鎖，「拿不準一律當作還活著」。</p>
+<p>清單接上迴圈的方式有三個：</p>
+<ul>
+<li>工具：<code>TaskCreate</code>、<code>TaskUpdate</code> 自動放行（只寫 <code>.agent/tasks/</code>），回傳值附上整份清單。</li>
+<li>提醒：<code>use_tasks</code> 註冊一個內建的 after_tool 鉤子 <code>task_reminder</code>。同一個 agent 連續 <code>task_reminder_turns</code>（預設 3）輪沒用 Task 工具、清單又還有沒完成的任務時，在工具結果後面附上 <code>&lt;task-reminder&gt;</code>。</li>
+<li>壓縮：對話被壓縮成摘要時，沒完成的任務放進 <code>&lt;current-tasks&gt;</code> 區塊，避免摘要漏掉進度。</li>
+</ul>
+<p>因為清單在磁碟上，不在對話裡，子 agent 共用同一份（<code>services.tasks</code>），重新載入對話也不必重播。</p>
+
+<h3>4.2 背景任務與子 agent</h3>
+<p>子 agent 是用 <code>Agent</code> 工具派出的另一個 agent，跑同一個 <code>query()</code>。參數：</p>
+<table>
+<tr><th>參數</th><th>意義</th></tr>
+<tr><td><code>description</code></td><td>短的摘要，當成子 agent 的名稱來源</td></tr>
+<tr><td><code>prompt</code></td><td>完整的任務說明。子 agent 看不到父 agent 的對話，只看得到這段</td></tr>
+<tr><td><code>node</code></td><td>要用模型池裡的哪個節點</td></tr>
+<tr><td><code>permission_mode</code></td><td>權限模式，不能比父 agent 寬鬆</td></tr>
+<tr><td><code>background</code></td><td>false：前景，父 agent 等它跑完，結果就是這個工具呼叫的結果。true：背景，立刻回傳 task id</td></tr>
+</table>
+<p>背景子 agent 由 <code>BackgroundTaskRunner</code> 管，每個用一筆 <code>TaskRecord</code> 追蹤：<code>id</code>、<code>name</code>、<code>state</code>、<code>result</code>、<code>error</code>、<code>owner</code>（誰會收到結果）。狀態只能 <code>pending → running → completed / failed / killed</code>。它跑完時，結果排進 owner 的通知佇列。owner 下一輪開始時，<code>inject_turn_inputs</code> 把它寫成 <code>&lt;background-task-done&gt;</code> 區塊放進 user 訊息。發起的子 agent 先結束的話，背景任務轉給更上層，結果才不會沒人收。</p>
+<p>上限都是回錯誤給模型，不排隊：每個 agent 同時最多 4 個前景子 agent，一次請求最多 16 個，整個會話同時最多 8 個背景子 agent，最多 3 層深。背景子 agent 沒有人看它的事件，所以它不能詢問權限，也拿不到 AskUser。</p>
+
+<h2>5. 狀態（State）</h2>
+<p>penna 的狀態分成「記憶體裡的」和「磁碟上的」。記憶體裡的就是第 2 節的 <code>Agent</code>（config、services、scope）。磁碟上有四種，全部在工作目錄的 <code>.agent/</code> 底下：</p>
+<table>
+<tr><th>位置</th><th>是什麼</th><th>誰讀它</th></tr>
+<tr><td><code>sessions/&lt;id&gt;.jsonl</code></td><td>對話存檔。只往後加的事件日誌，一行一筆 JSON。子 agent 的存檔是 <code>&lt;id&gt;.&lt;名稱&gt;.jsonl</code></td><td><code>/resume</code> 重播它還原對話</td></tr>
+<tr><td><code>traces/&lt;id&gt;/</code></td><td>沒有壓縮過的執行紀錄：每個事件、每次工具的完整輸出、每一輪送出的系統提示、工具 schema 和訊息（依雜湊去重）</td><td>人或 agent 用 <code>rg</code>、<code>jq</code> 追查「為什麼這樣跑」</td></tr>
+<tr><td><code>tasks/&lt;清單&gt;/</code></td><td>待辦清單，每個任務一個檔</td><td>Task 工具、提醒鉤子</td></tr>
+<tr><td>git tree 物件</td><td>檢查點：第一個會改檔案的呼叫前拍的工作目錄快照，紀錄寫在對話存檔裡</td><td><code>/rewind</code></td></tr>
+</table>
+<p>對話存檔的每一行有一個 <code>kind</code>：</p>
+<table>
+<tr><th>kind</th><th>內容</th></tr>
+<tr><td><code>message</code></td><td>一則對話訊息（OpenAI chat 格式）</td></tr>
+<tr><td><code>compact</code></td><td>壓縮後的整段訊息，載入時從這裡重新開始</td></tr>
+<tr><td><code>event</code></td><td>非增量事件（<code>ToolResult</code>、<code>Done</code> 等）</td></tr>
+<tr><td><code>tool_started</code></td><td>工具真的開始執行，記下它是不是唯讀</td></tr>
+<tr><td><code>turn_cancelled</code></td><td>使用者停止了請求</td></tr>
+<tr><td><code>checkpoint</code></td><td>檢查點的 tree sha、標籤、輪數</td></tr>
+<tr><td><code>bg_task_started</code> / <code>bg_task_finished</code>、<code>subagent_started</code> / <code>subagent_finished</code></td><td>背景工作和子 agent 的開始與結束</td></tr>
+<tr><td><code>usage_delta</code></td><td>一次模型呼叫的 token 用量</td></tr>
+</table>
+<p>狀態只有一條修改路徑：<code>Session._apply(rec)</code>。執行中每寫一筆紀錄就套用同一筆；載入時把整個檔案重播一次，也是一筆一筆套用。所以執行中的狀態和載入後的狀態一定一樣。每筆寫完就關檔，行程被硬殺也不會遺失；壓縮、檢查點這類重要紀錄另外 fsync。最後一行只寫了一半時，載入會截掉它並警告。</p>
+<p>載入時還會對帳（<code>Session.load</code> 與 <code>repair</code>）。沒有結果的工具呼叫補一則結果：<code>turn_cancelled</code> 之後的算使用者停止，其餘算崩潰，可能改過檔案的再提醒「磁碟狀態未知」。有開始紀錄、沒有結束紀錄的背景工作算孤兒，下一次請求以 <code>&lt;session-recovered&gt;</code> 告訴模型它們的結果不會回來了。</p>
+<p class="note">另有一個 <code>cli/tui_state.py</code>，裡面是全螢幕介面用的不可變狀態（<code>AppState</code> 和 <code>AppStateStore</code>）。它只管畫面，不存會話資料。</p>
+
+<h2>6. 記憶（Memory）</h2>
+<p>記憶是跨對話保留的筆記，每個主題一個 Markdown 檔，frontmatter 有 <code>name</code>、<code>description</code>、<code>type</code>（<code>user</code>、<code>feedback</code>、<code>project</code>、<code>reference</code>）。每個專案一個記憶資料夾（<code>context/memory.py</code> 的 <code>resolve_layout</code>），位置的優先序由高到低：</p>
+<table>
+<tr><th>來源</th><th>位置</th></tr>
+<tr><td>環境變數</td><td><code>PENNA_MEMORY_PATH_OVERRIDE</code>（專案 <code>.env</code> 帶進來的不算）</td></tr>
+<tr><td>受信任的設定</td><td>使用者層或管理員設定的 <code>autoMemoryDirectory</code></td></tr>
+<tr><td>預設</td><td><code>~/.penna/projects/&lt;專案鍵&gt;/memory/</code>。專案鍵來自 git repo 根目錄的路徑，所以同一個 repo 的 git worktree 共用一份</td></tr>
+</table>
+<p>資料夾裡有索引檔 <code>MEMORY.md</code>（一個主題一行）和各主題檔。開啟 <code>AGENT_TEAM_MEMORY</code> 時另有 <code>team/</code> 子資料夾放團隊記憶。掃描只讀每個檔案的前 30 行，每則記憶變成一個 <code>MemoryHeader</code>：<code>rel</code>、<code>path</code>、<code>name</code>、<code>description</code>、<code>type</code>、<code>ownership</code>、<code>mtime</code>。</p>
+<p>記憶從兩條路進入模型的上下文：</p>
+<ol>
+<li><b>索引，每一輪都在系統提示裡。</b>每次組系統提示都重讀 <code>MEMORY.md</code>，放進 <code>&lt;memory&gt;</code> 區塊，最多 200 行與 25 KB，先到的上限截斷。區塊也告訴模型記憶資料夾的路徑。模型想看全文就用 <code>Read</code> 讀。</li>
+<li><b>挑出的全文，只在請求開始時。</b><code>runtime/loop.py</code> 的 <code>_select_memories</code> 最多挑 5 則：有模型池時問 classifier 角色的模型（給它每則記憶的名稱、說明和使用者這次的輸入，要它回編號清單）。模型失敗或沒有模型池時，改用關鍵字評分（名稱權重 2，說明和檔名權重 1，中文用兩字一組比對）。挑到的全文包成 <code>&lt;selected-memories&gt;</code>，接在第一則 user 訊息的使用者輸入後面，並註明「與目前的使用者指示衝突時以使用者為準」。</li>
+</ol>
+<p>第二條路由 <code>memory_select</code> 控制：本機模型預設開，前沿模型預設關。挑記憶要多呼叫一次模型，而且挑到的內文每次都不同，前綴快取用不上；前沿模型看系統提示裡的索引就會自己去讀。</p>
+<p>寫入用一般的 <code>Write</code> 與 <code>Edit</code>，沒有專屬的記憶工具。權限引擎對記憶資料夾開一條免詢問的通道：<code>Read</code>、<code>Glob</code>、<code>Grep</code>、<code>Write</code>、<code>Edit</code> 的目標通過三層路徑驗證（清理輸入、前綴比對、解析連結後再比對）就不詢問；字面上在資料夾裡卻驗證失敗的路徑直接拒絕。</p>
+<p>系統提示的區塊順序是：核心指示、<code>&lt;env&gt;</code>、shell 說明、<code>&lt;language&gt;</code>、專案指示檔（AGENTS.md）、Skill 清單、記憶索引、額外指示、延遲工具目錄、權限模式。順序是由變化慢的排到變化快的，因為本機伺服器的 KV cache 依前綴比對，切換權限模式時只需要重算最後一段。</p>
+
+<h2>7. 鉤子（Hooks）</h2>
+<p>鉤子是使用者或管理員掛在 agent 生命週期上的外部程式，格式和 Claude Code 的相同。<code>runtime/hooks.py</code> 的 <code>HookDispatcher</code> 負責全部。六個事件：</p>
+<table>
+<tr><th>事件</th><th>什麼時候</th><th>收到</th><th>可以做什麼</th></tr>
+<tr><td><code>before_tool</code></td><td>權限判定前</td><td><code>tool_name</code>、<code>tool_input</code></td><td>擋下（變成 deny）、給 allow／deny／ask、用 <code>updatedInput</code> 改寫參數、附上 <code>additionalContext</code>、<code>continue:false</code> 在這一批跑完後結束請求</td></tr>
+<tr><td><code>after_tool</code></td><td>每個執行過的呼叫之後，成功失敗都跑</td><td>上面的欄位加 <code>tool_response{content, is_error}</code>、<code>turn</code></td><td>回饋附在工具結果後面（<code>&lt;after-tool-hook&gt;</code>）、要求結束請求</td></tr>
+<tr><td><code>after_edit</code></td><td><code>kind=="edit"</code> 的工具成功之後</td><td>同 after_tool</td><td>同 after_tool，常用來跑格式化或 lint</td></tr>
+<tr><td><code>on_error</code></td><td>工具結果是錯誤，或請求因模型失敗而結束</td><td>加 <code>source</code>（tool 或 model）、<code>error</code></td><td>工具錯誤時回饋附在結果後面；模型失敗時只通知</td></tr>
+<tr><td><code>on_permission_denied</code></td><td>工具呼叫被拒絕時</td><td><code>tool_name</code>、<code>tool_input</code>、<code>reason</code></td><td>只通知</td></tr>
+<tr><td><code>on_stop</code></td><td>模型只回文字、準備結束時</td><td><code>final_text</code>、<code>stop_hook_active</code></td><td>擋下 = 把理由以 <code>&lt;stop-hook-feedback&gt;</code> 寫成 user 訊息，模型繼續做，最多 3 次；<code>continue:false</code> 直接結束</td></tr>
+</table>
+<p>每個 payload 還帶 <code>session_id</code>、<code>transcript_path</code>、<code>cwd</code>、<code>hook_event_name</code>、<code>agent_name</code>、<code>depth</code>。執行方式有四種：</p>
+<ul>
+<li><b>command</b>：shell 指令，payload 以 JSON 從 stdin 送入（非 ASCII 字元先跳脫，因為 Windows 上的程式常用 cp950 讀 stdin）。exit 0 時 stdout 若是 JSON 物件就照欄位處理；exit 2 是擋下，stderr 是理由；其他 exit code 是不擋下的錯誤。</li>
+<li><b>http</b>：把 payload POST 出去，2xx 的本文照 stdout 的規則解析。</li>
+<li><b>prompt</b>：問一次 classifier 小模型，不會多輪、不能呼叫工具。</li>
+<li><b>python</b>：程式內部用 <code>add()</code> 註冊的函式，例如任務提醒。不能從設定檔載入。</li>
+</ul>
+<p>設定寫在 <code>~/.agent/settings.json</code>、<code>&lt;工作目錄&gt;/.agent/settings.json</code>、<code>settings.local.json</code>（後者優先），另有管理員的 managed-settings：</p>
+<pre>{"hooks": {"before_tool": [{"matcher": "Bash|Edit",
+                             "hooks": [{"type": "command", "command": "python check.py", "timeout": 60}]}]}}</pre>
+<p><code>matcher</code> 是正規表示式，完整比對工具名稱，空字串或 <code>*</code> 代表全部。同一事件符合的鉤子並行執行，結果依註冊順序合併；多個鉤子給出不同的權限決定時，deny 勝過 ask 勝過 allow。</p>
+<p>優先順序有三條規則：</p>
+<ul>
+<li><b>deny 規則永遠勝過鉤子。</b>權限規則判定 deny 時，鉤子說 allow 也沒用。</li>
+<li><b>鉤子要求停止勝過輪數與 token 上限。</b></li>
+<li><b>鉤子出錯就放行（fail-open）。</b>逾時（預設 60 秒）、崩潰、非 0 非 2 的 exit code、回覆格式不對，都只記成錯誤，不擋任何東西。只有 exit 2、<code>decision:"block"</code>、權限決定、prompt 鉤子回 <code>ok:false</code> 會擋下。</li>
+</ul>
+<p>不信任的專案只保留 prompt 鉤子，command 和 http 鉤子會被拿掉並列成風險項目，因為打開別人的 repo 不應該自動執行它設定的指令。</p>
+
+<h2>8. 實際跑一次：一次請求經過六個子系統</h2>
+<p><code>docs/penna-architecture-demo.py</code> 用真的 <code>query()</code>、執行器、<code>TaskStore</code>、<code>ProjectContext</code>（記憶掃描與挑選）、<code>HookDispatcher</code> 和寫檔的 <code>Session</code>，只有模型是腳本化的。家目錄與記憶資料夾都指到暫存資料夾裡，不會讀到真正的 <code>~/.agent</code> 或 <code>~/.penna</code>。在 repo 根目錄執行 <code>python docs/penna-architecture-demo.py &lt;空的暫存資料夾&gt;</code> 可以重跑。準備的內容：兩則記憶（csv-encoding、git-style），三個 Python 鉤子（before_tool 印出工具名稱、Read 之後附上「讀到的檔案有 BOM」、on_stop 第一次擋下），任務提醒設成 2 輪。模型依序：建任務、讀檔、再讀檔、把任務標成完成、回答、再回答。原始輸出（節錄）：</p>
+<pre>  事件 MemorySelected method=keyword 候選 2 則，挑到 ['csv-encoding.md']
+-- 第 1 輪 --
+  [模型第 1 次] 系統提示含 &lt;memory&gt;：True，最後一則是 user
+      看到 &lt;selected-memories&gt;：'&lt;selected-memories&gt;\n以下是與這次輸入相關的記憶全文；與目前的使用者指示衝突時以使用者為準。...'
+  事件 ToolCall TaskCreate {"subject": "整理 data.csv"}
+      before_tool hook 看到 TaskCreate
+  事件 HookRan {"event": "before_tool", "name": "log", "blocked": false, "reason": ""}
+  事件 TaskChanged {..., 'task_id': '1', 'subject': '整理 data.csv', 'status': 'pending', 'action': 'created'}
+  事件 HookRan {"event": "after_tool", "name": "task_reminder", "blocked": false, "reason": ""}
+  事件 ToolResult TaskCreate: 'Created task #1: 整理 data.csv'
+-- 第 2 輪 --
+  事件 ToolCall Read {"path": "data.csv"}
+  事件 HookRan {"event": "after_tool", "name": "bom-note", ...}
+  事件 ToolResult Read: 'id,name'
+-- 第 3 輪 --
+      看到 &lt;after-tool-hook&gt;：'&lt;after-tool-hook&gt;\n讀到的檔案有 BOM\n&lt;/after-tool-hook&gt;'
+  事件 ToolCall Read {"path": "data.csv"}
+-- 第 4 輪 --
+      看到 &lt;task-reminder&gt;：'&lt;task-reminder&gt;\n你已經好幾輪沒有更新任務清單。目前的任務：\n○ #1 整理 data.csv\n開始做某項時把它改成 in_progress...'
+  事件 ToolCall TaskUpdate {"taskId": "1", "status": "completed", "result": "已確認編碼"}
+  事件 TaskChanged {..., 'status': 'completed', 'action': 'updated'}
+-- 第 5 輪 --
+  事件 HookRan {"event": "on_stop", "name": "check-answer", "blocked": true, "reason": "回答前先說明任務狀態"}
+-- 第 6 輪 --
+  [模型第 6 次] 系統提示含 &lt;memory&gt;：True，最後一則是 user
+      看到 &lt;stop-hook-feedback&gt;：'&lt;stop-hook-feedback&gt;\n回答前先說明任務狀態\n&lt;/stop-hook-feedback&gt;'
+  事件 HookRan {"event": "on_stop", "name": "check-answer", "blocked": false, "reason": ""}
+  事件 Done stop_reason=end_turn turns=6 terminal=TerminalCompleted
+
+=== 狀態：磁碟上留下了什麼 ===
+  .agent/sessions/20261205-224000-41b263.jsonl
+  .agent/tasks/default/.lock
+  .agent/tasks/default/.next_id
+  .agent/tasks/default/1.json
+  .agent/traces/.gitignore
+  .agent/traces/20261205-224000-41b263/events.jsonl
+  .agent/traces/20261205-224000-41b263/events.lock
+  .agent/traces/20261205-224000-41b263/manifest.json
+  .agent/traces/20261205-224000-41b263/messages/（11 個訊息檔）
+  .agent/traces/20261205-224000-41b263/outputs/000009-TaskCreate.txt
+  .agent/traces/20261205-224000-41b263/outputs/000018-Read.txt ...
+  .agent/traces/20261205-224000-41b263/prompts/2558d3dd3951.txt
+  .agent/traces/20261205-224000-41b263/tools/9a0bbc39ae99.json
+
+對話存檔每種紀錄的筆數： {'event': 36, 'message': 12, 'tool_started': 4}
+任務檔 .agent/tasks/default/1.json：{"id": "1", "subject": "整理 data.csv", "status": "completed", "result": "已確認編碼", ...}</pre>
+<ol>
+<li><b>記憶的兩條路都看得到。</b>每一輪的系統提示都有記憶索引。挑出的全文只出現在第 1 輪的 user 訊息裡。這裡沒有模型池，所以用關鍵字挑（<code>method=keyword</code>）。「data.csv 的編碼」和 csv-encoding 的名稱、說明對得上，和 git-style 對不上。</li>
+<li><b>鉤子的回饋晚一輪才被模型看到。</b>第 2 輪 Read 之後 bom-note 鉤子跑了，它的文字附在 Read 的結果後面，模型在第 3 輪讀到。</li>
+<li><b>任務提醒是走鉤子進去的。</b>第 1 輪用過 TaskCreate，第 2、3 輪都沒用 Task 工具，第 3 輪的工具結果後面就附上 <code>&lt;task-reminder&gt;</code>，模型第 4 輪就去更新任務了。</li>
+<li><b>on_stop 擋下一次就多跑一輪。</b>第 5 輪模型想結束，鉤子擋下，理由寫成 user 訊息；第 6 輪模型再回答，鉤子放行，以 <code>TerminalCompleted</code> 結束。</li>
+<li><b>狀態分在三個地方。</b>對話存檔 12 則訊息、36 個事件、4 筆 <code>tool_started</code>。trace 存了系統提示、工具 schema、每則訊息（依雜湊去重）和 4 次工具的完整輸出。任務在自己的 JSON 檔裡，不在對話中。</li>
+</ol>
+
+<h2>9. 每個子系統往哪裡寫東西</h2>
+<p>回到開頭那句話：模型看得到的只有系統提示、user 訊息、工具結果。這三張圖把各子系統放進來的東西依序加上去。</p>
+<div class="d" id="c1"></div>
+<div class="d" id="c2"></div>
+<div class="d" id="c3"></div>
+<table>
+<tr><th>子系統</th><th>系統提示（每一輪）</th><th>user 訊息（請求開始或每輪開始）</th><th>工具結果</th><th>磁碟</th></tr>
+<tr><td>查詢迴圈</td><td>核心指示、權限模式</td><td>使用者輸入、中途指示、重複迴圈提醒、中斷說明</td><td></td><td>對話存檔</td></tr>
+<tr><td>工具</td><td>延遲工具目錄</td><td></td><td>工具輸出、錯誤</td><td>trace 的完整輸出</td></tr>
+<tr><td>任務</td><td></td><td><code>&lt;background-task-done&gt;</code></td><td>清單內容、<code>&lt;task-reminder&gt;</code></td><td><code>.agent/tasks/</code></td></tr>
+<tr><td>狀態</td><td></td><td><code>&lt;session-recovered&gt;</code>（接續崩潰的對話時）</td><td>補上的 INTERRUPTED / CRASHED</td><td>存檔、trace、檢查點</td></tr>
+<tr><td>記憶</td><td><code>&lt;memory&gt;</code>（含索引）</td><td><code>&lt;selected-memories&gt;</code></td><td><code>Read</code> 讀到的全文</td><td><code>~/.penna/projects/&lt;專案鍵&gt;/memory/</code></td></tr>
+<tr><td>鉤子</td><td></td><td><code>&lt;stop-hook-feedback&gt;</code></td><td><code>&lt;before-tool-hook&gt;</code>、<code>&lt;after-tool-hook&gt;</code></td><td>設定檔</td></tr>
+</table>
+
+<h2>10. 接下來可以讀什麼</h2>
+<ul>
+<li>每個子系統對應哪些程式碼，以及 penna 沒有哪些子系統：<a href="penna-subsystems.zh-TW.md">penna 子系統對照</a>。</li>
+<li>工具怎麼分批並行、提早開跑：<code>src/penna/runtime/executor.py</code>。</li>
+<li>壓縮怎麼選要保留的訊息：<code>src/penna/context/compact.py</code>。</li>
+<li>權限引擎怎麼從規則、模式和分類器得到 allow／ask／deny：<code>src/penna/permission/engine.py</code>。</li>
+</ul>
+
+<script type="module">
+import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";
+mermaid.initialize({ startOnLoad: false, theme: "neutral", flowchart: { htmlLabels: true } });
+const Y = "fill:#fff8c5,stroke:#9a6700";
+const D = {
+a1: `flowchart LR
+  U["使用者輸入"] --> L["查詢迴圈<br/>query()"]
+  L -->|"系統提示 + 對話"| M["模型"]
+  M -->|"回覆"| L
+  L -->|"事件流"| UI["畫面"]`,
+a2: `flowchart LR
+  U["使用者輸入"] --> L["查詢迴圈"]
+  L -->|"系統提示 + 對話"| M["模型"]
+  M -->|"回覆"| L
+  L -->|"事件流"| UI["畫面"]
+  L -->|"tool_calls"| X["工具系統<br/>執行器 + ToolRegistry"]
+  X -->|"tool 訊息"| L
+  style X ${Y}`,
+a3: `flowchart LR
+  U["使用者輸入"] --> L["查詢迴圈"]
+  L <-->|"系統提示 + 對話 / 回覆"| M["模型"]
+  L -->|"事件流"| UI["畫面"]
+  L -->|"tool_calls"| X["工具系統"]
+  X -->|"tool 訊息"| L
+  X -->|"TaskCreate / TaskUpdate"| TL["待辦清單<br/>TaskStore"]
+  X -->|"Agent 工具"| SA["子 agent<br/>同一個 query()"]
+  SA -->|"背景結果：下一輪的 user 訊息"| L
+  style TL ${Y}
+  style SA ${Y}`,
+a4: `flowchart LR
+  U["使用者輸入"] --> L["查詢迴圈"]
+  L <-->|"系統提示 + 對話 / 回覆"| M["模型"]
+  L -->|"事件流"| UI["畫面"]
+  L -->|"tool_calls"| X["工具系統"]
+  X -->|"tool 訊息"| L
+  X --> TL["待辦清單"]
+  X --> SA["子 agent"]
+  SA --> L
+  subgraph ST["狀態 .agent/"]
+    S1["sessions/*.jsonl<br/>對話存檔"]
+    S2["traces/<br/>完整紀錄"]
+    S3["tasks/<br/>任務檔"]
+  end
+  L -->|"Session._commit"| S1
+  L --> S2
+  TL --> S3
+  style ST ${Y}`,
+a5: `flowchart LR
+  U["使用者輸入"] --> L["查詢迴圈"]
+  L <-->|"系統提示 + 對話 / 回覆"| M["模型"]
+  L -->|"tool_calls"| X["工具系統"]
+  X -->|"tool 訊息"| L
+  X --> TL["待辦清單"]
+  X --> SA["子 agent"]
+  SA --> L
+  L --> ST["狀態<br/>存檔 / trace / 任務檔"]
+  MEM["記憶<br/>主題 .md + MEMORY.md"] -->|"索引：每輪的系統提示"| L
+  MEM -->|"挑出最多 5 則全文：第一則 user 訊息"| L
+  X -->|"Read / Write / Edit 讀寫"| MEM
+  style MEM ${Y}`,
+a6: `flowchart LR
+  U["使用者輸入"] --> L["查詢迴圈"]
+  L <-->|"系統提示 + 對話 / 回覆"| M["模型"]
+  L -->|"tool_calls"| X["工具系統"]
+  X -->|"tool 訊息"| L
+  X --> TL["待辦清單"]
+  X --> SA["子 agent"]
+  SA --> L
+  L --> ST["狀態"]
+  MEM["記憶"] --> L
+  X --> MEM
+  H["鉤子<br/>HookDispatcher"] -->|"before_tool：擋下 / 改參數"| X
+  X -->|"after_tool / after_edit / on_error"| H
+  H -->|"回饋附在工具結果後面<br/>含 task_reminder"| X
+  L -->|"on_stop"| H
+  H -->|"擋下：stop-hook-feedback"| L
+  style H ${Y}`,
+c1: `flowchart LR
+  SP["系統提示<br/>每一輪重組"] --> M["模型"]
+  UM["user 訊息"] --> M
+  TR["工具結果"] --> M`,
+c2: `flowchart LR
+  L["查詢迴圈：核心指示、權限模式"] --> SP["系統提示"]
+  TO["工具：延遲工具目錄"] --> SP
+  ME["記憶：MEMORY.md 索引"] --> SP
+  SP --> M["模型"]
+  UM["user 訊息"] --> M
+  TR["工具結果"] --> M
+  style L ${Y}
+  style TO ${Y}
+  style ME ${Y}`,
+c3: `flowchart LR
+  L["查詢迴圈"] --> SP["系統提示"]
+  TO["工具"] --> SP
+  ME["記憶"] --> SP
+  SP --> M["模型"]
+  U1["使用者輸入、中途指示"] --> UM["user 訊息"]
+  U2["記憶：selected-memories"] --> UM
+  U3["任務：background-task-done"] --> UM
+  U4["鉤子：stop-hook-feedback"] --> UM
+  U5["狀態：session-recovered"] --> UM
+  UM --> M
+  T1["工具輸出 / Error"] --> TR["工具結果"]
+  T2["鉤子：before / after-tool-hook"] --> TR
+  T3["任務：task-reminder"] --> TR
+  TR --> M
+  style U1 ${Y}
+  style U2 ${Y}
+  style U3 ${Y}
+  style U4 ${Y}
+  style U5 ${Y}
+  style T1 ${Y}
+  style T2 ${Y}
+  style T3 ${Y}`,
+};
+for (const [id, src] of Object.entries(D)) {
+  const { svg } = await mermaid.render("svg-" + id, src);
+  document.getElementById(id).innerHTML = svg;
+}
+</script>
+</body>
+</html>

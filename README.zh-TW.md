@@ -1,34 +1,134 @@
-# penna（繁體中文說明）
+<p align="center"><img src="assets/penna-icon.svg" width="128" alt="penna 羽毛筆圖示"></p>
+<h1 align="center">penna</h1>
+<p align="center">跑在 OpenAI 相容模型之上的本地 agent。它會寫程式、讀寫 Office 檔案，可以在全螢幕終端機或瀏覽器裡使用。每個人在自己的電腦上執行，連自己的模型伺服器。</p>
+<p align="center"><a href="README.md">English README</a> · <a href="docs/penna-manual.zh-TW.md">使用手冊</a> · <a href="docs/penna-subsystems.zh-TW.md">子系統對照</a> · <a href="CHANGELOG.md">更新紀錄</a></p>
 
-[English README](README.md) | [使用手冊](docs/penna-manual.zh-TW.md) | [子系統對照](docs/penna-subsystems.zh-TW.md) | [更新紀錄](CHANGELOG.md) | [文件導覽](#7-文件導覽)
+## 1. 概念
 
-penna 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系統。它同時支援本機推論引擎（例如 Strata、llama.cpp、Ollama）與雲端 OpenAI 相容端點，提供型別化事件流迴圈、內建工具、延遲工具載入（ToolSearch）、JSON-RPC 2.0 MCP 客戶端、AST 符號地圖、六種權限模式、共用主模型分類器、使用者層的工作區信任閘門（受限模式）、git-tree 檢查點回溯、三層上下文壓縮、生命週期 hooks、長期記憶、任務依賴圖、有硬上限的子 agent、git worktree 隔離、崩潰後可復原的會話事件日誌、所有角色共用的模型備援、即時狀態列與互動選單。
+penna 是一個 agent，可以連任何 OpenAI 相容的 chat completions 端點：本機或區網上的模型（vLLM、SGLang、Ollama、llama.cpp、LM Studio），或雲端 API。penna 把你的需求交給模型，執行模型呼叫的工具，在改動任何東西之前先問你，並即時顯示它在做什麼。
 
-- 套件名稱：`penna`（Python 匯入名稱相同）
-- 啟動指令：`penna` 或 `python -m penna`
-- 品牌外觀：`penna` 與羽毛筆圖示，主色天藍（`#38bdf8`）；設計原稿在 `docs/penna-ui/`
-- 版本：只定義在 `src/penna/__init__.py`，`penna --version` 會印出
-- 執行環境：Python 3.11 以上，核心執行期依賴僅 `httpx`、`rich`、`python-dotenv`、`prompt_toolkit`
+penna 一開始是給一位開發者用的 coding agent，現在服務三種使用者：
 
-## 1. 七大概念子套件架構
+- 想在本機或自架模型上用 coding agent 的開發者。penna 會改檔、執行指令、搜尋程式碼，大一點的工作可以用子 agent 與 git worktree。
+- 會計與行政人員。penna 讀 Excel、Word、PowerPoint、PDF，寫 Excel 與 Word，也能用 `penna web` 在瀏覽器裡使用。
+- 負責部署的 IT。管理員設定檔可以固定模型與規則，稽核紀錄記下每一個工具呼叫。
 
-七個子套件：`runtime/`、`model/`、`context/`、`permission/`、`task/`、`tools/`、`cli/`。各自的職責見 [README.md](README.md) 第 1 節。層級邊界由 [test_architecture_layers.py](tests/test_architecture_layers.py) 自動強制檢查。
+每個人在自己的電腦上安裝 penna，連自己的模型伺服器。不要把 penna 架成多人共用的服務：那樣 agent 會用服務帳號執行，能讀到每個人的檔案。
 
-## 2. 給其他人使用：Windows 安裝與設定 IP / API Key
+## 2. 設計
 
-### 步驟 1：安裝
+penna 的核心是 `src/penna/runtime/loop.py` 的 `query()`。它是一個 async generator，把一次請求跑成一個迴圈：呼叫模型、執行模型要的工具、決定要不要再跑一輪。每一步都輸出一個型別化的事件。全螢幕終端機、行內終端機、`penna web` 與單次執行的 `-p` 模式都讀同一條事件流。一個 `Agent` 分成三部分：不可變的設定（`RunConfig`）、整棵 agent 樹共用的服務（`RuntimeServices`）、每個 agent 自己的狀態（`AgentScope`）。
 
-在 Windows PowerShell 執行隨附的一鍵安裝腳本：
+penna 有 25 個內建工具，涵蓋檔案、shell 指令、網頁、Playwright 瀏覽器、程式碼符號、Office 文件、任務與子 agent。部分工具要等模型透過 `ToolSearch` 要求才載入，讓本機模型的提示保持精簡。MCP 客戶端（stdio 與 Streamable HTTP）可以加入 MCP 伺服器提供的工具。Skill 是按需載入的 `SKILL.md` 資料夾。
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
+每個工具呼叫都經過權限引擎：deny、ask、allow 規則，硬拒絕清單，以及六種權限模式，其中一種改由模型分類器代替你判斷。資料夾信任檢查會擋住專案自己的 hooks 與 MCP 伺服器，直到你信任這個資料夾。一次請求第一次改檔之前，penna 先拍一個 git-tree 檢查點，`/rewind` 可以回到它。
+
+上下文子系統在對話變長時分三層壓縮，每個專案保留一個記憶資料夾，並把每段對話寫成只往後附加的事件日誌。penna 崩潰後重新載入日誌，告訴你和模型哪些工具呼叫沒有做完。模型池讓每一個模型呼叫都有備援節點，串流中途斷線時會重送。
+
+程式碼分成 `src/penna/` 底下的七個子套件：`runtime/`、`model/`、`context/`、`permission/`、`task/`、`tools/`、`cli/`，各自的職責見 [README.md](README.md) 第 5 節。層級邊界由 [test_architecture_layers.py](tests/test_architecture_layers.py) 自動檢查。
+
+想深入了解，請讀這兩份文件：
+
+- [子系統對照](docs/penna-subsystems.zh-TW.md)：常見的 agent 子系統（Engine、Tools、Skills、Plugins、Permissions、Hooks、Commands、MCP、Memory、Coordinator）各自在 penna 的哪些程式碼裡，以及 penna 沒有哪些。
+- [penna 整體架構](docs/penna-architecture-six-subsystems.html)：用逐步疊加的圖一次加上一個子系統，並追蹤一次真實請求經過全部子系統。請下載後用瀏覽器開啟。那次執行來自 [docs/penna-architecture-demo.py](docs/penna-architecture-demo.py)，只有模型是腳本化的。
+
+## 3. 快速開始
+
+1. 安裝 penna。Windows 在 PowerShell 執行：
+
+   ```powershell
+   irm https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.ps1 | iex
+   ```
+
+   Linux 或 macOS 執行：
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.sh | sh
+   ```
+
+2. 建立設定檔 `~/.penna/.env`（Windows 是 `%USERPROFILE%\.penna\.env`）：
+
+   ```bash
+   penna setup
+   ```
+
+3. 打開 `~/.penna/.env`，填好模型伺服器：
+
+   ```ini
+   OPENAI_BASE_URL=http://127.0.0.1:11434/v1   # 伺服器 OpenAI 相容介面的 /v1 位址
+   OPENAI_API_KEY=ollama                       # 伺服器的金鑰；本機伺服器沒有金鑰時隨便填
+   AGENT_MODEL=qwen3-coder:30b                 # 留空就用伺服器列出的第一個模型
+   AGENT_CONTEXT_TOKENS=65536                  # 必須等於伺服器實際的上下文視窗
+   ```
+
+4. 到要工作的資料夾啟動 penna：
+
+   ```bash
+   cd your-project
+   penna
+   ```
+
+   想在瀏覽器裡用，改執行 `penna web`，它會開一個 `127.0.0.1` 的網頁。
+
+模型伺服器必須支援串流的 `/chat/completions` 與 function calling。啟動時 penna 會向伺服器查詢上下文視窗，和 `AGENT_CONTEXT_TOKENS` 不同時會警告。vLLM、SGLang、Ollama、llama.cpp、LM Studio 各自要開的伺服器選項見[使用手冊](docs/penna-manual.zh-TW.md)的「連到推論引擎」一節。
+
+## 4. 安裝
+
+除了預先建置的執行檔，penna 需要 Python 3.11 以上。安裝腳本會幫你準備 Python。
+
+### 一行安裝腳本
+
+| 系統 | 指令 |
+|---|---|
+| Windows（PowerShell） | `irm https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.ps1 \| iex` |
+| Linux 與 macOS | `curl -fsSL https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.sh \| sh` |
+
+腳本做三件事：
+
+1. `PATH` 上沒有 `uv` 時，用官方安裝程式安裝 [uv](https://docs.astral.sh/uv/)。
+2. 對最新 GitHub Release 的 wheel 執行 `uv tool install --python 3.12`。沒有 Python 3.12 時 uv 會自動下載。
+3. 印出接下來的步驟：`penna setup`、編輯 `~/.penna/.env`、執行 `penna`。
+
+要從別的來源安裝，執行腳本前先設定 `PENNA_SOURCE`。值可以是 git 網址、wheel 檔案或網址，或本機資料夾：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.sh | PENNA_SOURCE=git+https://github.com/OWNER/penna.git sh
 ```
 
-重開終端機後，即可在任何目錄直接輸入 `penna` 啟動。
+```powershell
+$env:PENNA_SOURCE = "D:\src\penna"; irm https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.ps1 | iex
+```
 
-### 步驟 2：設定模型 IP、API Key 與模型名稱
+要更新 penna，再執行一次腳本。之後如果找不到 `penna` 指令，執行 `uv tool update-shell` 再開一個新的終端機。
 
-啟動後直接輸入 `/settings` 指令即可熱切換並持久化到專案內的 `.agent/settings.local.json`（不會外流到 git）：
+### 預先建置的執行檔
+
+每個 [GitHub Release](https://github.com/OWNER/penna/releases/latest) 都附有不需要 Python 的單檔執行檔：
+
+| 系統 | 下載 | 內容 |
+|---|---|---|
+| Windows x64 | [penna-windows-x64.zip](https://github.com/OWNER/penna/releases/latest/download/penna-windows-x64.zip) | `penna.exe` |
+| Linux x64 | [penna-linux-x64.tar.gz](https://github.com/OWNER/penna/releases/latest/download/penna-linux-x64.tar.gz) | `penna` |
+
+解壓縮後把檔案放進 `PATH` 上的資料夾。執行檔不含 Playwright 的 `Browser` 工具。有兩個功能需要安裝 Python：`penna web --shortcut`，以及 `office` 助理類型的 Python 計算腳本。需要它們時請改用安裝腳本。
+
+### 從原始碼安裝
+
+clone 這個 repo 之後，用 uv 或 pip 安裝：
+
+```bash
+uv tool install .                 # 安裝 penna 指令
+uv sync --extra test              # 或：在 .venv 建立開發環境
+pip install -e ".[test]"          # 或：用 pip 裝進你自己的虛擬環境
+```
+
+Windows 上也可以執行 repo 根目錄的 `install.bat`：它用 uv 建置 wheel，再從 wheel 安裝 `penna` 指令。
+
+## 5. 參考
+
+### 在 penna 裡設定模型 IP、API Key 與模型名稱
+
+啟動後輸入 `/settings` 指令即可切換，並寫入專案內的 `.agent/settings.local.json`（不會進 git）：
 
 ```text
 /settings ip 192.168.1.50:8080
@@ -37,9 +137,9 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
 /settings
 ```
 
-純輸入 IP 與埠（例如 `192.168.1.50:8080`）會自動正規化成 `http://192.168.1.50:8080/v1`，畫面顯示時金鑰會自動遮罩。若需要一次設定跨專案預設值，請執行 `penna setup`（舊名 `--init`）後編輯 `%USERPROFILE%\.penna\.env`。
+只輸入 IP 與埠（例如 `192.168.1.50:8080`）會自動補成 `http://192.168.1.50:8080/v1`，畫面上的金鑰會遮罩。跨專案的預設值放在 `penna setup` 建立的 `~/.penna/.env`。
 
-### 步驟 3：首次開啟專案的資料夾信任確認
+### 首次開啟專案的資料夾信任確認
 
 只有帶著下列內容的資料夾才會詢問：專案的 command hook 或編輯後檢查指令、專案的 MCP 伺服器、專案（`.agent/settings.json` 或 `.env`）改掉的模型端點與金鑰。沒有這些的資料夾直接開啟，不問任何問題。
 
@@ -51,11 +151,21 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
 
 非互動模式（`-p`、`penna web` 或 stdin 不是終端機）不詢問：直接以受限模式繼續，並在 stderr 印一次怎麼信任的說明，結束碼不受影響。要載入那些項目，請加上 `--trust` 或設定 `AGENT_TRUST=1`。信任清單不放在專案資料夾裡，所以 repo 夾帶的 `.agent/trust.json` 不會生效（也不會從舊位置搬移：以前信任過的資料夾，有上述內容時會再問一次）。
 
-## 3. 斜線指令
+### 全螢幕介面與斜線指令
 
-在 penna 裡輸入 `/help` 會列出全部斜線指令（`test_commands.py::test_help_lists_every_handler` 檢查清單完整）。
+在終端機裡 penna 預設開全螢幕介面，`--no-tui` 或 `AGENT_TUI=0` 改用行內介面。PgUp／PgDn 或滑鼠滾輪捲動對話紀錄，Ctrl+Home／Ctrl+End 跳到最上面或回到底部。每個工具呼叫是一張原地更新的卡片，模型的思考收合成一行「✻ 思考 N 字」，Ctrl+O 展開或收合最近一個被截斷的卡片或思考區塊。請求執行中送出的文字先排在輸入框上方的預覽裡，輸入框空著時按 ↑ 取回最新一則。權限詢問把「拒絕」列在第一個，直接按 Enter 就是拒絕。`/theme` 在執行中切換配色主題（`nebula`、`sunset`、`forest`、`sakura`），環境變數 `PENNA_THEME` 指定啟動時的主題。
 
-## 4. 從 0.0.21 或更早的版本升級
+在 penna 裡輸入 `/help` 會列出全部斜線指令（`test_commands.py::test_help_lists_every_handler` 檢查清單完整）。每個指令的說明見[使用手冊](docs/penna-manual.zh-TW.md)。
+
+### 執行上限、崩潰復原與模型備援
+
+- **執行上限**：每個工具呼叫都有時間上限（預設 120 秒，個別工具最多 3600 秒）。同時執行的工具、子 agent 與背景工作都有硬上限，同一個呼叫連續失敗 3 次後直接拒絕。
+- **崩潰復原**：對話存成只往後附加的事件日誌。penna 崩潰或被強制結束後，用 `--continue` 或 `--resume` 接續時，會說明哪些工具沒做完、哪些背景工作的結果不會回來，`/rewind` 也能回到崩潰前的檢查點。
+- **模型備援**：所有模型呼叫（主 agent、子 agent、壓縮、分類器、記憶挑選、prompt hook）都有備援節點。回覆輸出到一半才斷線時，作廢已輸出的部分並重送，最多 2 次。
+
+詳細的預設值與行為見[使用手冊](docs/penna-manual.zh-TW.md)的「執行上限」「對話存檔與崩潰復原」「多個模型節點與 API key」三節。
+
+### 從 0.0.21 或更早的版本升級
 
 0.0.22 到 0.0.33 重建了執行期。升級時請檢查下列項目：
 
@@ -66,15 +176,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
 - **Python 介面**：`AgentContext` 改名 `Agent`，用 `Agent.create(...)` 建立；`query()` 直接收 agent（`query(prompt, agent, can_use_tool=...)`），不再收 `ctx=` 與 `session=`。範例見 [README.md](README.md) 的 Python library 一節。
 - **行為**：只有一個模型節點時，串流中途斷線也會重送，最多 2 次。一次請求裡第一次出現重複迴圈時，penna 截掉重複的回覆，附上警告請模型重答；連續第二次才結束請求。
 
-## 5. 執行上限、崩潰復原與模型備援
-
-- **執行上限**：每個工具呼叫都有時間上限（預設 120 秒，個別工具最多 3600 秒）。同時執行的工具、子 agent 與背景工作都有硬上限，同一個呼叫連續失敗 3 次後直接拒絕。
-- **崩潰復原**：對話存成只往後附加的事件日誌。penna 崩潰或被強制結束後，用 `--continue` 或 `--resume` 接續時，會說明哪些工具沒做完、哪些背景工作的結果不會回來，`/rewind` 也能回到崩潰前的檢查點。
-- **模型備援**：所有模型呼叫（主 agent、子 agent、壓縮、分類器、記憶挑選、prompt hook）都有備援節點。回覆輸出到一半才斷線時，作廢已輸出的部分並重送，最多 2 次。
-
-詳細的預設值與行為見[使用手冊](docs/penna-manual.zh-TW.md)的「執行上限」「對話存檔與崩潰復原」「多個模型節點與 API key」三節。各項改動前後的量測見 [docs/penna-architecture-surgery-report-2026-12-05.md](docs/penna-architecture-surgery-report-2026-12-05.md)。
-
-## 6. 測試與驗證金字塔
+### 測試與發佈
 
 測試都在離線狀態執行，不需要真實模型：
 
@@ -87,16 +189,14 @@ python scripts/verify.py --full   # 落地前：平行跑全部測試，再跑 v
 
 CI 的 `gates` 工作另外檢查 `mypy --strict`（`runtime`、`context`、`model`）、分層與並行上限、確定性 eval 與 cassette 回放、SIGKILL 崩潰復原、執行上限與熔斷、全角色備援。專案支援的最低版本是 Python 3.11，部分 `asyncio` 行為在 3.11 上不同：改到 asyncio 相關程式時，落地前也用 3.11 跑一次測試（`uv sync --python 3.11 --extra test`）。
 
-## 7. 文件導覽
+推送 `v0.0.73` 這類標籤就會發佈：[release.yml](.github/workflows/release.yml) 建置 wheel 與 sdist，用 [packaging/penna.spec](packaging/penna.spec) 以 PyInstaller 建置 Windows 與 Linux 的執行檔，確認執行檔能印出版本並建立 `.env`，再把四個檔案放上 GitHub Release。
+
+### 文件導覽
 
 | 想做什麼 | 讀這裡 |
 |---|---|
-| 第一次認識 penna 的架構 | [一次請求走過每個子系統](docs/penna-request-walkthrough.html)（逐步疊加的圖，附一次真實執行；示範腳本 [docs/penna-request-walkthrough-demo.py](docs/penna-request-walkthrough-demo.py)） |
+| 第一次認識 penna 的架構 | [penna 整體架構](docs/penna-architecture-six-subsystems.html)（逐步疊加的圖，附一次真實執行；示範腳本 [docs/penna-architecture-demo.py](docs/penna-architecture-demo.py)） |
 | 查某個子系統對應哪些程式碼 | [子系統對照](docs/penna-subsystems.zh-TW.md)：Engine、Tools、Skills、Plugins、Permissions、Hooks、Commands、MCP、Memory、Coordinator 各自在 penna 的哪裡 |
 | 安裝、設定、每個環境變數與指令 | [使用手冊](docs/penna-manual.zh-TW.md) |
 | 每個版本改了什麼 | [CHANGELOG.md](CHANGELOG.md)：每版附 commit、子系統與行為改變 |
-| 0.0.22 到 0.0.33 引擎重建的前後量測 | [架構手術報告](docs/penna-architecture-surgery-report-2026-12-05.md) |
-| 單一機制的深入講解 | [工具執行器分批](docs/penna-executor-batches.html)、[TUI 引擎](docs/penna-tui-engine.html)、[async yield](docs/penna-async-yield.html)。這三頁寫在 0.0.22 以前，引用的行號可能已經移動。工具執行器分批那一頁另外還用舊的 hook 名稱（`PreToolUse`）與 0.0.23 移除的 `AgentContext`，它的示範腳本現在跑不起來；觀念仍然正確 |
 | `penna web` 的稽核與部署後驗證 | [verify-penna/README.md](verify-penna/README.md) |
-
-`docs/` 裡其他日期結尾的檔案是當時的稽核與階段報告，記錄的是那一天的程式碼，不保證和目前一致。

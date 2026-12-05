@@ -1,17 +1,31 @@
-# penna
+<p align="center"><img src="assets/penna-icon.svg" width="128" alt="penna quill icon"></p>
+<h1 align="center">penna</h1>
+<p align="center">A local agent for OpenAI-compatible models. It writes code, reads and writes Office files, and runs in a full-screen terminal or in a browser. Each person runs it on their own computer against their own model server.</p>
+<p align="center"><a href="README.zh-TW.md">繁體中文 README</a> · <a href="docs/penna-manual.zh-TW.md">Manual (Traditional Chinese)</a> · <a href="docs/penna-subsystems.zh-TW.md">Subsystems</a> · <a href="CHANGELOG.md">Changelog</a></p>
 
-[繁體中文 README](README.zh-TW.md) | [Manual (Traditional Chinese)](docs/penna-manual.zh-TW.md)
+## 1. Concept
 
-penna is a local agent that runs on OpenAI-compatible models, such as Qwen on Strata or a cloud API. It started as a coding agent for one developer. It also serves accounting and admin staff: it reads Excel, Word, PowerPoint, and PDF files and writes Excel and Word files, runs in a browser with `penna web`, and gives IT a managed settings file and an audit log.
+penna is an agent that runs on any OpenAI-compatible chat completions endpoint. The endpoint can be a model on your own machine or network (vLLM, SGLang, Ollama, llama.cpp, LM Studio) or a cloud API. penna sends your request to the model, runs the tools that the model calls, asks you before it changes anything, and shows the work as it happens.
 
-The coding side has a typed async-generator agent loop, deferred tool loading (`ToolSearch`), an MCP client (stdio and Streamable HTTP), AST `SymbolOutline` and `RepoMap`, six permission modes with an LLM classifier, a folder trust gate, git-tree checkpoints (`/rewind`), three-layer context compaction, hooks, persistent memory, task dependency graphs, subagents with hard limits, git worktree isolation, a crash-safe session event log, model failover for every role, a live status line, and a full-screen TUI.
+penna started as a coding agent for one developer. It now serves three groups of users:
 
-- Package name: `penna` (also the Python import name)
-- CLI commands: `penna` or `python -m penna`
-- Branding: `penna` with a feather quill icon and a sky-blue accent (`#38bdf8`); design source in `docs/penna-ui/`
-- Version: defined once in `src/penna/__init__.py`; `penna --version` prints it
-- Runtime requirements: Python 3.11 or newer, plus `httpx`, `rich`, `python-dotenv`, `prompt_toolkit`, and `pypdf`
-- Architecture: seven subpackages over a hand-written async generator. `tests/test_architecture_layers.py` enforces the import boundaries.
+- Developers who want a coding agent on a local or self-hosted model. penna edits files, runs commands, searches code, and uses subagents and git worktrees for larger tasks.
+- Accounting and admin staff. penna reads Excel, Word, PowerPoint, and PDF files, writes Excel and Word files, and runs in a browser with `penna web`.
+- IT staff who deploy it. A managed settings file pins the model and the rules, and an audit log records every tool call.
+
+Each person installs penna on their own computer and connects it to their own model server. Do not run penna as a shared service for many users: the agent would then act with the service account's access to every user's files.
+
+## 2. Design
+
+The center of penna is `query()` in `src/penna/runtime/loop.py`. It is an async generator that runs one request as a loop: call the model, run the tools it asks for, and decide whether to run another turn. Each step yields a typed event. The full-screen terminal, the inline terminal, `penna web`, and single-shot `-p` mode all read the same event stream. An `Agent` has three parts: frozen settings (`RunConfig`), services that the whole agent tree shares (`RuntimeServices`), and the state of one agent (`AgentScope`).
+
+penna has 25 built-in tools for files, shell commands, the web, a Playwright browser, code symbols, Office documents, tasks, and subagents. Some tools load only when the model asks for them through `ToolSearch`, so the prompt stays small for local models. An MCP client (stdio and Streamable HTTP) adds tools from MCP servers. Skills are `SKILL.md` folders that load on demand.
+
+Every tool call goes through the permission engine: deny, ask, and allow rules, a hard deny list, and six permission modes, one of which asks a model classifier instead of you. A folder trust check stops a project from running its own hooks or MCP servers until you trust the folder. Before the first file change in a request, penna takes a git-tree checkpoint that `/rewind` can restore.
+
+The context subsystem compacts the conversation in three layers as it grows, keeps one memory folder per project, and writes each session as an append-only event log. After a crash, penna reloads the log and tells you and the model which tool calls did not finish. The model pool gives every model call a backup node and retries a broken stream.
+
+The code is seven subpackages under `src/penna/`. `tests/test_architecture_layers.py` enforces the import boundaries between them.
 
 ```text
 User -> cli/app.py, cli/screen.py, cli/web.py -> runtime/loop.query() -> model stream -> typed Event stream
@@ -20,32 +34,145 @@ User -> cli/app.py, cli/screen.py, cli/web.py -> runtime/loop.query() -> model s
                                                            compaction, hooks, audit log  +-> cli/screen.py (default), cli/web.py (penna web)
 ```
 
-## 1. Repository layout
+To learn more, read these two documents (both in Traditional Chinese):
 
-`penna` has 7 subpackages. `tests/test_architecture_layers.py` enforces the import boundaries between them.
+- [docs/penna-subsystems.zh-TW.md](docs/penna-subsystems.zh-TW.md) maps the common agent subsystems (engine, tools, skills, permissions, hooks, commands, MCP, memory, coordinator) to penna's code, and says which ones penna does not have.
+- [docs/penna-architecture-six-subsystems.html](docs/penna-architecture-six-subsystems.html) builds the architecture one subsystem at a time in diagrams and traces one real request through all of them. Download it and open it in a browser. The run comes from [docs/penna-architecture-demo.py](docs/penna-architecture-demo.py), where only the model is scripted.
+
+## 3. Quick start
+
+1. Install penna. On Windows, run this in PowerShell:
+
+   ```powershell
+   irm https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.ps1 | iex
+   ```
+
+   On Linux or macOS, run:
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.sh | sh
+   ```
+
+2. Create your configuration file at `~/.penna/.env` (Windows: `%USERPROFILE%\.penna\.env`):
+
+   ```bash
+   penna setup
+   ```
+
+3. Open `~/.penna/.env` and point penna at your model server:
+
+   ```ini
+   OPENAI_BASE_URL=http://127.0.0.1:11434/v1   # the server's OpenAI-compatible /v1 address
+   OPENAI_API_KEY=ollama                       # the server's API key; any value for a local server without one
+   AGENT_MODEL=qwen3-coder:30b                 # leave empty to use the first model the server lists
+   AGENT_CONTEXT_TOKENS=65536                  # must equal the server's real context window
+   ```
+
+4. Go to the folder you want to work in and start penna:
+
+   ```bash
+   cd your-project
+   penna
+   ```
+
+   To work in a browser instead, run `penna web`. It opens a page on `127.0.0.1`.
+
+Your model server must support streaming `/chat/completions` with function calling. At startup, penna asks the server for its context window and warns when `AGENT_CONTEXT_TOKENS` differs. The manual's section on inference engines lists the server options that vLLM, SGLang, Ollama, llama.cpp, and LM Studio need.
+
+## 4. Install
+
+penna needs Python 3.11 or newer, except for the prebuilt executables. The install scripts set up Python for you.
+
+### One-line install script
+
+| System | Command |
+|---|---|
+| Windows (PowerShell) | `irm https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.ps1 \| iex` |
+| Linux and macOS | `curl -fsSL https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.sh \| sh` |
+
+Each script does three things:
+
+1. It installs [uv](https://docs.astral.sh/uv/) with the official uv installer when `uv` is not on your `PATH`.
+2. It runs `uv tool install --python 3.12` on the wheel from the latest GitHub release. uv downloads Python 3.12 when you do not have it.
+3. It prints the next steps: `penna setup`, then edit `~/.penna/.env`, then `penna`.
+
+To install from another source, set `PENNA_SOURCE` before you run the script. The value can be a git URL, a wheel file or URL, or a local folder:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.sh | PENNA_SOURCE=git+https://github.com/OWNER/penna.git sh
+```
+
+```powershell
+$env:PENNA_SOURCE = "D:\src\penna"; irm https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.ps1 | iex
+```
+
+To update penna, run the script again. If the `penna` command is not found afterwards, run `uv tool update-shell` and open a new terminal.
+
+### Prebuilt executable
+
+Each [GitHub release](https://github.com/OWNER/penna/releases/latest) has single-file executables that need no Python:
+
+| System | Download | Contents |
+|---|---|---|
+| Windows x64 | [penna-windows-x64.zip](https://github.com/OWNER/penna/releases/latest/download/penna-windows-x64.zip) | `penna.exe` |
+| Linux x64 | [penna-linux-x64.tar.gz](https://github.com/OWNER/penna/releases/latest/download/penna-linux-x64.tar.gz) | `penna` |
+
+Unpack the archive and put the file in a folder on your `PATH`. The executable leaves out the Playwright `Browser` tool. Two features expect a Python installation: `penna web --shortcut` and the Python calculation scripts of the `office` profile. Use the install script when you need them.
+
+### From source
+
+Clone the repository, then install with uv or pip:
+
+```bash
+uv tool install .                 # installs the penna command
+uv sync --extra test              # or: a development environment in .venv
+pip install -e ".[test]"          # or: pip in your own virtual environment
+```
+
+On Windows, `install.bat` in the repository root builds a wheel with uv and installs the `penna` command from it.
+
+Optional extras:
+
+```bash
+pip install "penna[browser]" && playwright install chromium   # Browser tool
+pip install "penna[test]"                                     # Test dependencies
+```
+
+## 5. Reference
+
+### Repository layout
 
 ```text
 src/penna/                  Installable Python package
 ├── __init__.py __main__.py Public library API (query, Agent, Event) and CLI entry
 ├── runtime/                Agent loop (TurnRunner), the Agent object, typed events, run limits and token budget, hooks, usage ledger, audit log, post-edit checks
-├── model/                  httpx SSE client (Strata, llama.cpp, Ollama, vLLM), ModelPool, sampling, thinking, classifier
+├── model/                  httpx SSE client (vLLM, SGLang, Ollama, llama.cpp), ModelPool, sampling, thinking, classifier
 ├── context/                Config, layered and managed settings, prompt profiles, AGENTS.md, skills, memory, compaction, sessions
 ├── permission/             Six-mode rule engine, protected files, Bash policy, workspace trust gate, git-tree checkpoints
 ├── task/                   File-locked task graph, subagents, background tasks, git worktree isolation
 ├── tools/                  Files, Bash, web, browser, AST symbols, Office documents, spreadsheets, Word output, tasks, MCP
-└── cli/                    CLI, slash commands, InputRouter, Rich renderer, full-screen TUI, penna web, admin check
+└── cli/                    CLI, slash commands, InputRouter, Rich renderer, full-screen TUI, color themes, penna web, admin check
 
 tests/                      Offline test suite: unit, property, cassette, and AST layer tests
-
-docs/                       User manual (Traditional Chinese) and dated audit reports
+docs/                       Manual, subsystem map, and architecture walkthrough (Traditional Chinese)
+assets/penna-icon.svg       The quill icon
+packaging/                  PyInstaller spec and entry script for the release executables
+scripts/install.ps1         One-line installer for Windows
+scripts/install.sh          One-line installer for Linux and macOS
+scripts/verify.py           Fast test loop while you change code; --full is the gate before you land
 scripts/eval_closeness.py   Multi-trial local-model parity benchmark (pass@1, pass^k, p50/p95)
 scripts/test_scorecard.py   Unified coverage, unit pass-rate, and live eval quality scorecard
 scripts/bench_startup.py    Startup time benchmark against a local stub server
-scripts/verify.py           Fast test loop while you change code; --full is the gate before you land
-.github/workflows/ci.yml    Ubuntu and Windows CI matrix (Python 3.11, 3.12, 3.13) with branch coverage
+verify-penna/               Code audit and post-deploy verification tool for penna web
+.github/workflows/          CI (ci.yml) and the release build (release.yml)
 ```
 
-## 2. Capabilities
+- Package and import name: `penna`. Commands: `penna` or `python -m penna`.
+- Version: defined once in `src/penna/__init__.py`. `penna --version` prints it.
+- Runtime dependencies: `httpx`, `rich`, `python-dotenv`, `prompt_toolkit`, and `pypdf`.
+- Branding: the quill icon in `assets/penna-icon.svg`. The color themes are in `src/penna/cli/theme.py`. The default theme, `nebula`, uses a sky-blue accent (`#38bdf8`).
+
+### Capabilities
 
 | Capability | Current behavior | Key modules |
 |---|---|---|
@@ -53,10 +180,10 @@ scripts/verify.py           Fast test loop while you change code; --full is the 
 | Session log and crash recovery | Writes each session as an append-only event log (`.jsonl`): messages, compactions, checkpoints, cancelled turns, the start and end of subagents, background tasks and background Bash jobs, and usage. Loading a session after a crash cuts a torn last line, closes each tool call that never finished (it says whether you stopped it or the process ended, and for a tool that can change files, that the state on disk is unknown), rebuilds the `/rewind` list, and tells the model which background work was lost. | `context/session.py`, `permission/checkpoint.py` |
 | Limits | Every tool call has a time limit: 120 s by default, and a tool can set its own of at most 3600 s. Default hard limits: 8 tool calls at once per agent, 4 subagents at once, 16 subagents per request, a depth of 3, 8 background subagents and 8 background Bash jobs. After the same call (same tool and arguments) fails 3 times in a row, penna refuses to run it again until a call that can change files succeeds. Each request has a token budget (`AGENT_MAX_QUERY_TOKENS`; 0 means automatic, never unlimited) that its subagents draw from. | `runtime/agent.py`, `runtime/executor.py`, `runtime/limits.py` |
 | Thinking output | Separates `reasoning_content` or `<think>` blocks from final text. In the full screen a thinking run is one collapsed block (`✻ 思考 N 字`, a character count that updates while it streams) that Ctrl+O expands; with `--no-tui` or `-p` only that one-line count is printed. There is no switch to turn thinking display on or off. Thinking stays in the transcript and is not resent to the model. | `model/thinking.py`, `model/client.py` |
-| Model client | Streams `/chat/completions` over `httpx` and parses the SSE stream itself. The `openai` SDK is no longer a dependency. Startup probes the backend endpoints concurrently, and `--help` and `--version` answer without loading the agent. | `model/client.py`, `cli/__init__.py` |
+| Model client | Streams `/chat/completions` over `httpx` and parses the SSE stream itself, without the `openai` SDK. Startup probes the backend endpoints concurrently, and `--help` and `--version` answer without loading the agent. | `model/client.py`, `cli/__init__.py` |
 | Model failover | Every model call goes through the model pool: the lead, subagents, compaction, the permission classifier, memory selection, and prompt hooks. A connection error, timeout, 502, 503, or 504 switches to a backup node. When a stream breaks after the answer has started, penna discards the partial answer and sends the request again after a backoff (0.5 s, then 1 s, at most 2 times), on a backup node when there is one. When the model repeats itself in a loop, penna cuts the output and asks once more with a warning. A second loop in a row stops the request. | `model/pool.py`, `runtime/loop.py` |
 | Model errors | When a model call fails, penna says in plain Chinese what happened and what to do, then gives the technical detail for IT. Passwords in URLs are masked. | `model/client.py` |
-| Tools | With default settings, the `coding` profile registers tools for files, Bash with background jobs, web fetch, Playwright browser, AST symbols, skills, memory, tasks, subagents, worktree merges, and the Office tools below. `SymbolOutline` and `RepoMap` load on demand through `ToolSearch`. A deny rule without a scope, such as `"Bash"`, hides that tool from the model. | `tools/` |
+| Tools | With default settings, the `coding` profile registers 25 tools for files, Bash with background jobs, web fetch, Playwright browser, AST symbols, skills, tasks, subagents, worktree merges, and the Office tools below. Memory has no tool of its own: the model reads and writes the memory folder with `Read`, `Write`, and `Edit`. `SymbolOutline` and `RepoMap` load on demand through `ToolSearch`. A deny rule without a scope, such as `"Bash"`, hides that tool from the model. | `tools/` |
 | Office documents | `Read` reads `.xlsx`, `.docx`, `.pptx`, and `.pdf` files, and text in Big5 or UTF-16. `WriteSpreadsheet` creates Excel files and `WriteDocument` creates Word files. `UpdateSpreadsheet` writes changes into a copy of a workbook and leaves the source file unchanged. `AggregateCells` computes exact totals, filtered sums, and group subtotals without Bash. | `tools/documents.py`, `tools/spreadsheet.py`, `tools/spreadsheet_update.py`, `tools/spreadsheet_calc.py`, `tools/document_write.py` |
 | Assistant profiles | `profile=office` replaces the coding prompt with one for accounting and admin staff and drops the task and worktree tools. It also sends the four Office tools on every turn, which `coding` loads on demand through `ToolSearch`. `coding` is the default. | `context/prompt.py`, `cli/app.py` |
 | Permission governance | Combines allow, ask, and deny rules, a hard deny list, a read-only command whitelist, and six modes (`default`, `acceptEdits`, `plan`, `bypassPermissions`, `dontAsk`, `auto`). Edits to `.git`, `.env`, `AGENTS.md`, and `.agent/` (except `worktrees/` and `plans/`) ask in `default`, `acceptEdits`, and `auto` mode, and **Always allow** does not cover them. **Always allow** on an ordinary edit adds `Edit(./**)`, which covers only the workspace. | `permission/engine.py`, `model/classifier.py`, `context/settings.py` |
@@ -65,65 +192,16 @@ scripts/verify.py           Fast test loop while you change code; --full is the 
 | Context compaction | Runs three layers: clears old tool outputs at 64k tokens, summarizes conversation at 100k tokens, and retries once after forced compaction on overflow. | `context/compact.py`, `runtime/loop.py` |
 | Token ledger and status line | Each agent keeps its own usage record, and a subagent's usage adds up into its lead's. Renders a live single-line status bar in TTY mode and omits ANSI control codes in pipes. | `runtime/usage.py`, `cli/render.py`, `cli/app.py` |
 | Interactive CLI input | Uses a single stdin owner (`InputRouter`) with arrow-key choice menus, `/` command completion, `/menu`, and exact non-TTY fallback when stdin is piped. While a request runs, an input line stays open at the bottom: lines sent with Enter become steering input for the next turn, and a permission prompt or AskUser form that appears takes the terminal over (the typed draft is kept, and keys pressed in the first 0.5 s do not answer it). | `cli/input_layer.py`, `cli/steering.py`, `cli/commands.py` |
-| Full-screen TUI | The default in a terminal (`--no-tui` or `AGENT_TUI=0` turns it off; `-p` and piped input never use it). A full-screen layout: a scrollable transcript (PgUp/PgDn, mouse wheel, Ctrl+Home/Ctrl+End to jump to the top or back to the bottom; a "new output" badge shows on the divider when output arrives while you are scrolled up), an activity line above the divider while a request runs (what penna is doing and for how long), a one-row status line (task, context level against the real compaction thresholds, tokens, last request time, and the permission-mode hint; a narrow terminal drops the hint, then the token details, then the last request time), and an input box fixed at the bottom. Each tool call is one card in the transcript that updates in place (running, done, error, interrupted), and Ctrl+O expands or collapses the latest card whose output was cut without moving the line at the top of the view. The model's thinking collapses to one line ("✻ 思考 N 字") that Ctrl+O also expands. Lines sent while a request runs become steering input; they wait in a preview above the input box and enter the transcript only when penna uses them (injected into the model, run as the next prompt, or run as a command), and Up on an empty input takes the newest one back without a trace. The permission prompt lists deny first, and Enter denies. Keys pressed in the first 0.5 s after a permission prompt opens are ignored. The transcript is printed back to the terminal on exit. Synchronized output (DEC 2026) is used when the terminal reports it (`PENNA_SYNC_OUTPUT=1`/`0` forces it on/off). In VS Code on Windows a flag counts as 2 cells (`PENNA_FLAG_WIDTH=2`/`4` sets it). | `cli/screen.py`, `cli/term.py` |
-| Project context | Loads layered `.agent/AGENTS.md`, `AGENTS.md`, and `agent.md` files with `@import`, on-demand `SKILL.md` files, and `MEMORY.md` indices. | `context/project.py`, `tools/project.py` |
+| Full-screen TUI | The default in a terminal (`--no-tui` or `AGENT_TUI=0` turns it off; `-p` and piped input never use it). A full-screen layout: a scrollable transcript (PgUp/PgDn, mouse wheel, Ctrl+Home/Ctrl+End to jump to the top or back to the bottom; a "new output" badge shows on the divider when output arrives while you are scrolled up), an activity line above the divider while a request runs (what penna is doing and for how long), a one-row status line (task, context level against the real compaction thresholds, tokens, last request time, and the permission-mode hint; a narrow terminal drops the hint, then the token details, then the last request time), and an input box fixed at the bottom. Each tool call is one card in the transcript that updates in place (running, done, error, interrupted), and Ctrl+O expands or collapses the latest card whose output was cut without moving the line at the top of the view. The model's thinking collapses to one line ("✻ 思考 N 字") that Ctrl+O also expands. Lines sent while a request runs become steering input; they wait in a preview above the input box and enter the transcript only when penna uses them (injected into the model, run as the next prompt, or run as a command), and Up on an empty input takes the newest one back without a trace. The permission prompt lists deny first, and Enter denies. Keys pressed in the first 0.5 s after a permission prompt opens are ignored. The transcript is printed back to the terminal on exit. `/theme` switches the color theme (`nebula`, `sunset`, `forest`, `sakura`) for the running session, and `PENNA_THEME` sets the theme at startup. Synchronized output (DEC 2026) is used when the terminal reports it (`PENNA_SYNC_OUTPUT=1`/`0` forces it on/off). In VS Code on Windows a flag counts as 2 cells (`PENNA_FLAG_WIDTH=2`/`4` sets it). | `cli/screen.py`, `cli/term.py`, `cli/theme.py` |
+| Project context | Loads layered `.agent/AGENTS.md`, `AGENTS.md`, and `agent.md` files with `@import`, on-demand `SKILL.md` files, and the `MEMORY.md` index of the project's memory folder. | `context/project.py`, `context/memory.py`, `tools/project.py` |
 | Hooks | Supports six lifecycle events (`before_tool`, `after_tool`, `after_edit`, `on_stop`, `on_error`, `on_permission_denied`) through `settings.json` hooks of type `command`, `http`, or `prompt` (one model call), or Python callbacks. Every hook has a time limit. Exit code 2 or `{"decision": "block"}` blocks the action. | `runtime/hooks.py` |
 | Tasks and worktrees | Stores file-locked dependency graphs in `.agent/tasks/`, runs one-shot subagents in the foreground or the background, and isolates `isolation=worktree` tasks in dedicated git branches. | `task/store.py`, `task/subagent.py`, `task/runner.py`, `task/worktree.py` |
 
-[docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) describes the managed settings file, the audit log, the profiles, the Office tools, and `penna web` in detail (in Traditional Chinese).
+[docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) describes every environment variable, the managed settings file, the audit log, the profiles, the Office tools, and `penna web` in detail (in Traditional Chinese).
 
-## 3. Quickstart
-
-Run these commands to install dependencies, create your configuration file, and start penna in a target repository.
-
-1. Sync the workspace with `uv` (or install in editable mode with `pip`):
-
-```bash
-uv sync --extra test
-```
-
-2. Create the user configuration file at `~/.penna/.env` (Windows: `%USERPROFILE%\.penna\.env`):
-
-```bash
-uv run penna --init
-```
-
-3. Open `~/.penna/.env`, set `OPENAI_BASE_URL` (for example `http://127.0.0.1:8080/v1`), and start the agent:
-
-```bash
-uv run penna --workdir D:\code\your-repo
-```
-
-4. In a terminal, penna opens the full-screen layout (scrollable transcript, input box fixed at the bottom). To print into the terminal's own scrollback instead, pass `--no-tui` or set `AGENT_TUI=0`:
-
-```bash
-uv run penna --no-tui --workdir D:\code\your-repo
-```
-
-5. To work in a browser instead of a terminal, run `penna web`. It opens a page on `127.0.0.1`:
-
-```bash
-uv run penna web --workdir D:\code\your-folder
-```
-
-Your model endpoint must support streaming OpenAI-compatible `/chat/completions` and function calling. Set `AGENT_CONTEXT_TOKENS` in `.env` to match your server `--context` limit. At startup, penna queries `/props` and warns if the values differ.
-
-### Upgrading from 0.0.21 or earlier
-
-Version 0.0.22 to 0.0.33 rebuilt the runtime. Check these items when you upgrade:
-
-- **Hooks.** `settings.json` hooks accept only six events: `before_tool`, `after_tool`, `after_edit`, `on_stop`, `on_error`, and `on_permission_denied` (runs when a tool call is denied; its payload has `tool_name`, `tool_input` and `reason`; it only notifies). An `after_tool` hook can return `updatedOutput` to replace the output of an MCP tool; for a built-in tool it is ignored with one warning. Old names such as `PreToolUse`, `PostToolUse`, and `Stop` are not loaded, and penna shows an error at startup. Map them as follows: `PreToolUse` to `before_tool`; `PostToolUse` to `after_tool`, which runs after every executed call (failed ones included), or to `after_edit` when the hook only needs to run after a file edit; `PostToolUseFailure` to `on_error`; `Stop` and `SubagentStop` to `on_stop`, which runs when the lead or a subagent stops (the payload has `agent_name` and `depth`, so a hook can tell them apart). The other old events have no replacement. A hook script that reads `hook_event_name` from stdin now receives the new name, so update the script as well as the settings.
-- **Hook types.** The `agent` hook type is removed. Use `command`, `http`, or `prompt`.
-- **Team.** The team feature is removed: the `SpawnTeammate`, `SendMessage`, and `TeamStatus` tools, the `/team` command, `AGENT_TEAM`, `AGENT_TEAM_MAX_MEMBERS`, and the `teammate` model role. penna ignores `teammate` in `models.routing` and reports it as an error in `models.sampling`.
-- **Token budget.** `AGENT_MAX_QUERY_TOKENS=0` now means automatic (the context window × 100, or 5 million when the window is unknown). It no longer means unlimited.
-- **Python API.** `AgentContext` is now `Agent`, built with `Agent.create(...)`. `query()` takes the agent (`query(prompt, agent, can_use_tool=...)`) instead of `ctx=` and `session=`.
-- **Behaviour.** With one model node, a broken stream is now sent again up to 2 times. The first repetition loop in a request is cut and the model answers again with a warning; only a second loop in a row stops the request.
-
-## 4. CLI flags and slash commands
+### CLI flags and slash commands
 
 Flags: `--init`, `-p` / `--print`, `--output-format text|json|stream-json`, `--workdir`, `--mode`, `--base-url`, `--model`, `--api-key`, `--continue`, `--resume ID`, `--tui` / `--no-tui`, `--trust`, `--web`, `--port`, `--no-browser`, `--shortcut`, `--version`.
-
-Subcommands:
 
 | Subcommand | Effect |
 |---|---|
@@ -182,18 +260,18 @@ asyncio.run(main())
 
 An `Agent` has three parts. `agent.config` (`RunConfig`) is the frozen settings: permission mode, turn limit, token budget, and run limits; change it with `agent.reconfigure(...)`. `agent.services` (`RuntimeServices`) holds what the whole agent tree shares: permissions, hooks, the model pool, background work, checkpoints, and the audit log. `agent.scope` (`AgentScope`) holds what each agent owns: its working directory, model, tools, session, and usage. The manual lists the `use_project`, `use_tasks`, `enable_subagents`, `use_browser`, and `use_worktrees` helpers.
 
-## 5. Documentation map
+### Upgrading from 0.0.21 or earlier
 
-| Document | Purpose |
-|---|---|
-| [docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) | Package manual covering installation, environment variables, permission rules, managed settings, the audit log, Office files, `penna web`, hooks, model failover, run limits, the session log and crash recovery, and the Python API. |
-| [docs/penna-architecture-surgery-report-2026-12-05.md](docs/penna-architecture-surgery-report-2026-12-05.md) | Before-and-after measurements of the runtime rebuild in 0.0.22 to 0.0.33, with the command output (Traditional Chinese). |
-| [verify-penna/README.md](verify-penna/README.md) | The code audit and post-deploy verification tool for `penna web`, and its known findings. |
-| [CHANGELOG.md](CHANGELOG.md) | One entry per version, with the commit, the subsystems touched and the behaviour changes (Traditional Chinese). |
-| [docs/penna-subsystems.zh-TW.md](docs/penna-subsystems.zh-TW.md) | Where the common agent subsystems (Engine, Tools, Skills, Plugins, Permissions, Hooks, Commands, MCP, Memory, Coordinator) live in penna, and which of them penna does not have (Traditional Chinese). |
-| [docs/penna-request-walkthrough.html](docs/penna-request-walkthrough.html) | One real request traced through every subsystem, with diagrams that add one part at a time. The run comes from [docs/penna-request-walkthrough-demo.py](docs/penna-request-walkthrough-demo.py), where only the model is scripted (Traditional Chinese). |
+Versions 0.0.22 to 0.0.33 rebuilt the runtime. Check these items when you upgrade:
 
-## 6. Development and testing
+- **Hooks.** `settings.json` hooks accept only six events: `before_tool`, `after_tool`, `after_edit`, `on_stop`, `on_error`, and `on_permission_denied` (runs when a tool call is denied; its payload has `tool_name`, `tool_input` and `reason`; it only notifies). An `after_tool` hook can return `updatedOutput` to replace the output of an MCP tool; for a built-in tool it is ignored with one warning. Old names such as `PreToolUse`, `PostToolUse`, and `Stop` are not loaded, and penna shows an error at startup. Map them as follows: `PreToolUse` to `before_tool`; `PostToolUse` to `after_tool`, which runs after every executed call (failed ones included), or to `after_edit` when the hook only needs to run after a file edit; `PostToolUseFailure` to `on_error`; `Stop` and `SubagentStop` to `on_stop`, which runs when the lead or a subagent stops (the payload has `agent_name` and `depth`, so a hook can tell them apart). The other old events have no replacement. A hook script that reads `hook_event_name` from stdin now receives the new name, so update the script as well as the settings.
+- **Hook types.** The `agent` hook type is removed. Use `command`, `http`, or `prompt`.
+- **Team.** The team feature is removed: the `SpawnTeammate`, `SendMessage`, and `TeamStatus` tools, the `/team` command, `AGENT_TEAM`, `AGENT_TEAM_MAX_MEMBERS`, and the `teammate` model role. penna ignores `teammate` in `models.routing` and reports it as an error in `models.sampling`.
+- **Token budget.** `AGENT_MAX_QUERY_TOKENS=0` now means automatic (the context window × 100, or 5 million when the window is unknown). It no longer means unlimited.
+- **Python API.** `AgentContext` is now `Agent`, built with `Agent.create(...)`. `query()` takes the agent (`query(prompt, agent, can_use_tool=...)`) instead of `ctx=` and `session=`.
+- **Behaviour.** With one model node, a broken stream is now sent again up to 2 times. The first repetition loop in a request is cut and the model answers again with a warning; only a second loop in a row stops the request.
+
+### Development and testing
 
 Every commit that changes `src/penna/` bumps the version: run `python scripts/bump_version.py "what changed"`, which raises the version and adds an entry to [CHANGELOG.md](CHANGELOG.md). Run `git config core.hooksPath .githooks` once per clone, and a commit that forgets the bump is refused.
 
@@ -206,38 +284,19 @@ python scripts/verify.py --full   # before you land: every test in parallel, the
 
 `scripts/verify.py` sets `PYTHONUTF8=1`. When you call pytest yourself on a Windows cp950 locale, set it first.
 
-CI has two jobs in [.github/workflows/ci.yml](.github/workflows/ci.yml). The `gates` job (Ubuntu, Python 3.13) runs `mypy --strict` on `runtime`, `context`, and `model`, the layering and concurrency-bound tests, the deterministic eval and cassette replay, the SIGKILL crash-recovery test, the run-limit and breaker tests, and the failover tests. The `test-and-package` job runs the full suite with branch coverage, the scorecard, the wheel build, and a clean-venv smoke test (see section 7).
+CI has two jobs in [.github/workflows/ci.yml](.github/workflows/ci.yml). The `gates` job (Ubuntu, Python 3.13) runs `mypy --strict` on `runtime`, `context`, and `model`, the layering and concurrency-bound tests, the deterministic eval and cassette replay, the SIGKILL crash-recovery test, the run-limit and breaker tests, and the failover tests. The `test-and-package` job runs the full suite with branch coverage on Ubuntu and Windows across Python 3.11, 3.12, and 3.13, then the scorecard, the wheel build, and a clean-venv smoke test.
 
 Python 3.11 is the oldest supported version, and some `asyncio` behaviour differs there. Before you land a change to asyncio code, also run the suite on 3.11 (`uv sync --python 3.11 --extra test`).
 
-## 7. Packaging and distribution
+### Packaging and releases
 
-One wheel provides both the CLI (`penna`) and the Python library (`from penna import query, Agent, Event`). All runtime dependencies are pure Python, so the build produces a single cross-platform `py3-none-any` wheel.
-
-### Build from the repository root
+One wheel provides both the CLI (`penna`) and the Python library (`from penna import query, Agent, Event`). All runtime dependencies are pure Python, so the build produces a single cross-platform `py3-none-any` wheel. The wheel includes `penna/.env.example` and excludes `.env`.
 
 ```bash
-uv build --out-dir dist
+uv build --out-dir dist           # dist/penna-<version>-py3-none-any.whl and dist/penna-<version>.tar.gz
 ```
 
-This command builds `dist/penna-<version>-py3-none-any.whl` and `dist/penna-<version>.tar.gz`. The wheel includes `penna/.env.example` and every `penna` subpackage, and excludes `.env`.
-
-### Install from the wheel
-
-```bash
-uv tool install dist/penna-<version>-py3-none-any.whl
-```
-
-Optional extras:
-
-```bash
-pip install "penna[browser]" && playwright install chromium   # Browser tool
-pip install "penna[test]"                                     # Test dependencies
-```
-
-`prompt_toolkit` is now a core dependency. The `interactive` extra still exists so that old install commands keep working.
-
-### Verify in a clean virtual environment
+To check a wheel in a clean virtual environment:
 
 ```bash
 uv venv smoke --python 3.12
@@ -246,4 +305,14 @@ smoke/Scripts/penna.exe --version
 PENNA_HOME="$PWD/smoke_home" smoke/Scripts/penna.exe --init
 ```
 
-GitHub Actions runs this test, build, and clean-venv smoke sequence automatically on Ubuntu and Windows across Python 3.11, 3.12, and 3.13 in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+Push a tag such as `v0.0.73` to publish a release. [.github/workflows/release.yml](.github/workflows/release.yml) builds the wheel and the sdist, builds the Windows and Linux executables with PyInstaller from [packaging/penna.spec](packaging/penna.spec), checks that each executable prints its version and creates a `.env`, and attaches all four files to the GitHub release.
+
+### Documentation map
+
+| Document | Purpose |
+|---|---|
+| [docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) | Package manual covering installation, inference engines, environment variables, permission rules, managed settings, the audit log, Office files, `penna web`, hooks, model failover, run limits, the session log and crash recovery, and the Python API. |
+| [docs/penna-subsystems.zh-TW.md](docs/penna-subsystems.zh-TW.md) | Where the common agent subsystems (Engine, Tools, Skills, Plugins, Permissions, Hooks, Commands, MCP, Memory, Coordinator) live in penna, and which of them penna does not have. |
+| [docs/penna-architecture-six-subsystems.html](docs/penna-architecture-six-subsystems.html) | The query loop, tools, tasks, state, memory, and hooks, built up one subsystem at a time in diagrams, with one real run from [docs/penna-architecture-demo.py](docs/penna-architecture-demo.py). |
+| [verify-penna/README.md](verify-penna/README.md) | The code audit and post-deploy verification tool for `penna web`, and its findings. |
+| [CHANGELOG.md](CHANGELOG.md) | One entry per version, with the commit, the subsystems touched and the behaviour changes (Traditional Chinese). |

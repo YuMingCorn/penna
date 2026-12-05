@@ -1,4 +1,4 @@
-# penna（penna）
+# penna 使用手冊
 
 仿 Claude Code 的本地 coding agent，跑在任何 OpenAI 相容的 chat completions 端點之上：本機推論引擎（vLLM、SGLang、Ollama、llama.cpp、LM Studio 上的 Qwen 等模型）或雲端 API。見[連到推論引擎](#連到推論引擎)。
 
@@ -16,7 +16,7 @@
 
 ## 安裝
 
-> 狀態：`python -m penna` 已在 Windows 實機使用；`uv tool install` 已在乾淨的暫存環境實測（安裝約 12 秒，`penna --version`、`penna --help`、`penna setup` 正常）；`pipx install` 尚未實測。
+> 最簡單的方式是 README 的一行安裝指令，或 GitHub Releases 上的執行檔。下面是從原始碼安裝的方式。`pipx install` 尚未實測。
 
 ### 方式 A：直接從原始碼執行
 
@@ -75,7 +75,7 @@ AGENT_MODEL=qwen3-coder:30b
 AGENT_CONTEXT_TOKENS=65536
 ```
 
-- **視窗大小**：第一次請求（系統提示、全部工具說明加上任務本身）平均約 8k token（用 Haiku 跑 7 題評測的實測值；不同模型的分詞會有差異）。建議視窗至少 32k，64k 以上較順手；8k 的視窗連第一次請求都很難放下。
+- **視窗大小**：第一次請求（系統提示、全部工具說明加上任務本身）平均約 8k token（實測值；不同模型的分詞會有差異）。建議視窗至少 32k，64k 以上較順手；8k 的視窗連第一次請求都很難放下。
 - **引擎（`AGENT_ENGINE`）**：預設 `auto`，啟動時從伺服器的回應判斷是 vllm、sglang、ollama、llamacpp 或 generic；判斷錯了才需要指定。引擎只影響兩件事：同時送出幾個請求（vLLM、SGLang 預設 8，其他預設 2；llama.cpp 會改用伺服器回報的槽位數）與上下文視窗怎麼查。指向同一個伺服器的模型節點共用這個上限。
 - **模型類型（`AGENT_MODEL_PROFILE`）**：`local`（開源或小模型）或 `frontier`（雲端前沿模型），預設 `auto` 依端點、金鑰與模型名稱判斷。它決定一組補救開關的預設值（重複迴圈偵測、任務提醒、文字裡的 `<tool_call>`、Edit 縮排比對、每次請求前挑記憶、壓縮門檻上限），見下方環境變數表中標著「local／frontier 預設」的列。判斷錯了就明確設 `local` 或 `frontier`。
 - 換端點不必重新安裝：改 `~/.penna/.env`，或在 penna 裡用 `/model` 與 `/config`。
@@ -133,6 +133,7 @@ AGENT_CONTEXT_TOKENS=65536
 | `AGENT_LANGUAGE` | `繁體中文` | 回覆使用的語言（系統提示的 `<language>` 區塊，只管回覆語言，不管模型內部推理）。留空 = 不加這個區塊，完全保持原有英文提示 |
 | `PENNA_SHELL` | 自動偵測 | Bash 工具使用的 shell，例如 `pwsh` 或 Git Bash 的完整路徑 |
 | `PENNA_HOME` | `~/.penna` | 使用者層設定目錄 |
+| `PENNA_THEME` | `nebula` | 全螢幕介面啟動時的配色主題：`nebula`、`sunset`、`forest`、`sakura`。不認得的名稱用 `nebula`。執行中用 `/theme` 切換 |
 
 範本：[.env.example](../src/penna/.env.example)。`.env` 含金鑰，已列入 [.gitignore](../.gitignore)，打包時也會排除。
 
@@ -275,7 +276,7 @@ office 類型不載入寫程式用的任務清單與 worktree 工具，而且每
 
 ### Hooks
 
-同樣寫在上述 settings.json。事件只有下面五個；其他名稱（包括舊版的 `PreToolUse`、`PostToolUse`、`Stop`）不會載入，啟動時會顯示錯誤。
+同樣寫在上述 settings.json。事件只有下面六個；其他名稱（包括舊版的 `PreToolUse`、`PostToolUse`、`Stop`）不會載入，啟動時會顯示錯誤。
 
 | 事件 | 時機 | 能做什麼 |
 |---|---|---|
@@ -284,6 +285,7 @@ office 類型不載入寫程式用的任務清單與 worktree 工具，而且每
 | `after_edit` | 改檔工具成功之後 | 例如格式化、lint；回饋附在工具結果後面 |
 | `on_stop` | 模型不再呼叫工具、準備結束時（主 agent 與子 agent 都跑） | 擋下＝把理由交給模型繼續做，最多 3 次 |
 | `on_error` | 工具結果是錯誤，或請求因模型呼叫失敗、重複迴圈而結束 | 工具錯誤時回饋附在結果後面；請求結束時只通知 |
+| `on_permission_denied` | 工具呼叫被拒絕時 | 只通知；payload 有 `tool_name`、`tool_input`、`reason` |
 
 ```json
 {
@@ -491,6 +493,7 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 | `/tools` | 列出已註冊的工具與它的 kind／唯讀標記 |
 | `/model [名稱]` | 顯示或切換模型；`/model add` 新增節點（`--key-env`、`--ctx`、`--engine`、`--timeout`），`/model route <角色> <節點>` 分流 |
 | `/language [語言]` | 顯示或切換回覆語言（`/language` 空值關閉，下一輪起生效） |
+| `/theme [名稱]` | 不給名稱時列出配色主題與目前的主題；給名稱就切換（`nebula`、`sunset`、`forest`、`sakura`）。只影響這次執行，要每次啟動都用同一個主題請設 `PENNA_THEME` |
 | `/hooks` | 列出已載入的 hooks 與來源 |
 | `/worktrees` | 列出任務的 worktree |
 | `/diff [stat]` | 檢視工作區尚未 commit 的 git diff |
@@ -584,7 +587,7 @@ CI（`.github/workflows/ci.yml`）另有 `gates` 工作：`mypy --strict`（`run
 
 - 測試用的腳本化假模型在 `tests/fake.py`：`FakeModel(call("Read", {...}), text("..."))`，每次 `stream()` 吐出下一組事件，並記下收到的請求。
 - 新功能的完成標準：假模型測試全過、記分卡全部通過。
-- 打包：在上一層目錄重建 `penna.zip`，排除 `.env`、`.agent/`、`__pycache__/`。
+- 打包：`uv build --out-dir dist` 產生 wheel 與 sdist；推送 `v*` 標籤時，`.github/workflows/release.yml` 另外用 PyInstaller 產生 Windows 與 Linux 的單檔執行檔，一起放上 GitHub Release。
 
 ## 疑難排解
 

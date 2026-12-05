@@ -32,3 +32,6 @@ temp/.agent/
 # 測試覆蓋率與本機暫存（smoke venv、wheel、記分卡輸出）
 .coverage
 temp/
+
+# internal reports, design notes and bench data (not published)
+internal/

@@ -4,23 +4,23 @@
 
 先講結論：十個子系統裡，八個有直接對應，Coordinator 只有部分對應，Plugins 沒有對應。penna 另外有四個子系統不在這張表裡：模型、介面、設定、稽核與執行紀錄。
 
-文中的數字都是 0.0.33 實測的結果，量測方法見最後一節。數字會隨版本改變，要以重新量測的結果為準。
+文中的數字都是 0.0.73 實測的結果，量測方法見最後一節。數字會隨版本改變，要以重新量測的結果為準。
 
-想看一次請求怎麼依序經過這些子系統，請看教學頁 [penna-request-walkthrough.html](penna-request-walkthrough.html)。
+想看一次請求怎麼依序經過這些子系統，請看教學頁 [penna 整體架構](penna-architecture-six-subsystems.html)。它一張一張加上子系統的圖，並附一次真實執行的輸出。
 
 ## 1. 對照總表
 
 | 子系統 | 常見描述 | penna 的對應 | 對應程度 | 主要程式碼 |
 |---|---|---|---|---|
 | Engine | Agent 主迴圈：query → stream → tool-call → loop | `query()` 串起 `TurnRunner` 的七個階段 | 完整 | `runtime/loop.py`、`runtime/executor.py`、`runtime/agent.py` |
-| Tools | 43 個工具：檔案 I/O、Shell、搜尋、Web、MCP | 26 個內建工具，加上 MCP 伺服器提供的工具 | 完整，數量不同 | `tools/`、`task/subagent.py`（Agent 工具） |
+| Tools | 43 個工具：檔案 I/O、Shell、搜尋、Web、MCP | 25 個內建工具，加上 MCP 伺服器提供的工具 | 完整，數量不同 | `tools/`、`task/subagent.py`（Agent 工具） |
 | Skills | 按需載入的領域知識（.md 檔案） | `SKILL.md` 資料夾；系統提示只放名稱與描述，全文由 Skill 工具載入 | 完整 | `context/project.py`、`context/skill_install.py`、`tools/project.py` |
 | Plugins | 擴充機制：命令、掛鉤、Agent 定義 | 沒有 plugin 機制 | 沒有 | 替代方案見第 5 節 |
 | Permissions | 三級權限模式、路徑規則、命令黑名單 | 六種權限模式、allow／ask／deny 規則、硬拒絕清單、資料夾信任、檢查點 | 完整，模式比描述多 | `permission/` |
-| Hooks | PreToolUse／PostToolUse 生命週期掛鉤 | 五個事件：`before_tool`、`after_tool`、`after_edit`、`on_stop`、`on_error` | 完整，事件名稱不同 | `runtime/hooks.py` |
+| Hooks | PreToolUse／PostToolUse 生命週期掛鉤 | 六個事件：`before_tool`、`after_tool`、`after_edit`、`on_stop`、`on_error`、`on_permission_denied` | 完整，事件名稱不同 | `runtime/hooks.py` |
 | Commands | 54 個斜線命令 | 33 個斜線指令與 8 個別名；Skill 也能用 `/名稱` 呼叫 | 完整，數量不同 | `cli/commands.py` |
 | MCP | Model Context Protocol 用戶端 | stdio 與 Streamable HTTP 兩種傳輸的用戶端 | 完整 | `tools/mcp.py` |
-| Memory | 跨會話持久記憶（memory.md 或壓縮後資訊） | 三層長期記憶、專案說明檔、三層上下文壓縮、對話事件日誌 | 完整，而且分成四塊 | `context/memory.py`、`context/compact.py`、`context/session.py` |
+| Memory | 跨會話持久記憶（memory.md 或壓縮後資訊） | 每個專案一個長期記憶資料夾、專案說明檔、三層上下文壓縮、對話事件日誌 | 完整，而且分成四塊 | `context/memory.py`、`context/compact.py`、`context/session.py` |
 | Coordinator | 多 Agent 協調、子 Agent 派發 | 一次性子 agent（可背景執行）、任務清單與依賴、git worktree | 部分：沒有長期存在的成員 | `task/`、`tools/tasks.py`、`tools/worktree.py` |
 
 本文的路徑都相對於 `src/penna/`。
@@ -57,7 +57,7 @@
 
 ## 3. Tools：工具
 
-**對應程度：完整，數量不同。** penna 有 26 個內建工具，不是 43 個。
+**對應程度：完整，數量不同。** penna 有 25 個內建工具，不是 43 個。
 
 | 類別 | 工具 | 程式碼 |
 |---|---|---|
@@ -67,7 +67,7 @@
 | 程式碼地圖 | `SymbolOutline`、`RepoMap` | `tools/symbols.py` |
 | Office | `WriteSpreadsheet`、`UpdateSpreadsheet`、`AggregateCells`、`WriteDocument` | `tools/spreadsheet*.py`、`tools/document_write.py` |
 | 與使用者互動 | `AskUser` | `tools/ask_user.py` |
-| 專案知識 | `Skill`、`Memory` | `tools/project.py` |
+| 專案知識 | `Skill`（記憶沒有專屬工具，模型用 `Read`、`Write`、`Edit` 讀寫記憶資料夾，見第 10 節） | `tools/project.py` |
 | 任務與子 agent | `TaskCreate`、`TaskGet`、`TaskList`、`TaskUpdate`、`MergeTaskWorktree`、`Agent` | `tools/tasks.py`、`tools/worktree.py`、`task/subagent.py` |
 | 延遲載入 | `ToolSearch` | `tools/base.py` |
 | MCP | `mcp__<伺服器>__<工具>`，數量由伺服器決定 | `tools/mcp.py` |
@@ -78,10 +78,10 @@
 
 | 助理類型 | 註冊 | 延遲載入 | 主 agent 每輪送出（互動模式） | 主 agent 每輪送出（`-p`） |
 |---|---|---|---|---|
-| `coding`（預設） | 26 | 6：Office 四個、`SymbolOutline`、`RepoMap` | 20 | 19 |
-| `office` | 21：沒有任務工具與 `MergeTaskWorktree` | 2：`SymbolOutline`、`RepoMap` | 19 | 18 |
+| `coding`（預設） | 25 | 6：Office 四個、`SymbolOutline`、`RepoMap` | 19 | 18 |
+| `office` | 20：沒有任務工具與 `MergeTaskWorktree` | 2：`SymbolOutline`、`RepoMap` | 18 | 17 |
 
-`-p` 少一個，是因為沒有人能回答 `AskUser`，所以不送它（`runtime/agent.py` 的 `hides_tool`）。子 agent 再少一些：它一律拿不到 `MergeTaskWorktree`，到了深度上限也拿不到 `Agent`（`task/subagent.py` 的 `EXCLUDED_TOOLS`）；背景子 agent 也沒有 `AskUser`。例如 `coding` 的背景子 agent 每輪收到 18 個。助理類型的判斷只在 `tools/__init__.py` 的 `apply_profile()` 一處。在 penna 裡輸入 `/tools` 可以看到目前註冊的工具。
+`-p` 少一個，是因為沒有人能回答 `AskUser`，所以不送它（`runtime/agent.py` 的 `hides_tool`）。子 agent 再少一些：它一律拿不到 `MergeTaskWorktree`，到了深度上限也拿不到 `Agent`（`task/subagent.py` 的 `EXCLUDED_TOOLS`）；背景子 agent 也沒有 `AskUser`。例如 `coding` 的背景子 agent 每輪收到 17 個。助理類型的判斷只在 `tools/__init__.py` 的 `apply_profile()` 一處。在 penna 裡輸入 `/tools` 可以看到目前註冊的工具。
 
 ## 4. Skills：按需載入的知識
 
@@ -128,14 +128,15 @@
 3. 工具自己宣告的自動放行
 4. `plan` 模式擋下非唯讀的呼叫
 5. ask 規則
-6. allow 規則，包括這次對話裡記住的
-7. 權限模式（`bypassPermissions`、`dontAsk`）
-8. 各類工具的預設
-9. `auto` 模式的分類器
+6. 自動記憶資料夾：`Read`、`Glob`、`Grep`、`Write`、`Edit` 的目標通過路徑驗證就不詢問
+7. allow 規則，包括這次對話裡記住的
+8. 權限模式（`bypassPermissions`、`dontAsk`）
+9. 各類工具的預設
+10. `auto` 模式的分類器
 
 規則層永遠優先於模式，所以 `bypassPermissions` 也擋不掉 deny 規則與硬拒絕清單。
 
-有三類呼叫和修改受保護的檔案一樣，「一律允許」和 `auto` 分類器都不會放行，一定要問使用者：讀取 `.env` 或 `.env.*`（`.env.example` 這類範本除外）、寫入或刪除使用者層的記憶（所有專案共用）、合併 worktree。前兩類在 `bypassPermissions` 與 `dontAsk` 下照樣放行；合併 worktree 在任何模式下都要使用者親自確認。
+有兩類呼叫和修改受保護的檔案一樣，「一律允許」和 `auto` 分類器都不會放行，一定要問使用者：讀取 `.env` 或 `.env.*`（`.env.example` 這類範本除外），以及合併 worktree。讀取 `.env` 在 `bypassPermissions` 與 `dontAsk` 下照樣放行；合併 worktree 在任何模式下都要使用者親自確認。
 
 規則寫在 `settings.json` 的 `permissions.allow`、`permissions.ask`、`permissions.deny`，格式例如 `Bash(npm run test:*)`、`Read(src/**)`、`Edit(*.md)`、`WebFetch(domain:example.com)`。Bash 複合指令（`&&`、`;`、`|`、`||`）會拆段檢查：任一段命中 deny 就拒絕，每一段都被允許才放行（`permission/bash_policy.py`）。
 
@@ -149,7 +150,7 @@
 
 ## 7. Hooks：生命週期掛鉤
 
-**對應程度：完整，事件名稱不同。** `settings.json` 的結構和 Claude Code 相同，但事件名稱只接受下面五個。舊的 `PreToolUse`、`PostToolUse` 等名稱在啟動時列為設定錯誤，不會載入。
+**對應程度：完整，事件名稱不同。** `settings.json` 的結構和 Claude Code 相同，但事件名稱只接受下面六個。舊的 `PreToolUse`、`PostToolUse` 等名稱在啟動時列為設定錯誤，不會載入。
 
 | 事件 | 什麼時候跑 | 能做什麼 | 大致對應 Claude Code 的 |
 |---|---|---|---|
@@ -158,6 +159,7 @@
 | `after_edit` | 改檔工具成功之後 | 例如格式化、lint；回饋附在結果後面 | `PostToolUse` 加上 Edit 的 matcher |
 | `on_stop` | 模型不再呼叫工具、準備結束時；主 agent 與子 agent 都跑 | 擋下並把理由交給模型繼續做 | `Stop`、`SubagentStop` |
 | `on_error` | 工具結果是錯誤，或請求因模型失敗而結束 | 附加回饋，或只通知 | `PostToolUseFailure` |
+| `on_permission_denied` | 工具呼叫被拒絕時 | 只通知；payload 有 `tool_name`、`tool_input`、`reason` | 沒有直接對應 |
 
 Hook 的類型（`runtime/hooks.py`）：
 
@@ -179,7 +181,7 @@ Hook 的類型（`runtime/hooks.py`）：
 | 資訊 | `/usage`、`/status`、`/stats`、`/context`、`/skills`、`/session` |
 | 對話 | `/sessions`、`/new`、`/clear`、`/resume`、`/compact`、`/rewind` |
 | 權限 | `/mode`、`/permissions`、`/allow`、`/deny`、`/tools`、`/trust` |
-| 設定 | `/mcp`、`/model`、`/language`、`/hooks`、`/worktrees`、`/thinking`、`/settings` |
+| 設定 | `/mcp`、`/model`、`/language`、`/hooks`、`/worktrees`、`/theme`、`/settings` |
 
 別名有 `/quit`、`/q`、`/tokens`、`/cost`、`/ls-sessions`、`/perm`、`/rules`、`/config`。
 
@@ -260,12 +262,12 @@ penna 只實作 MCP 的工具部分，沒有實作 resources 與 prompts。
 
 | 資料夾 | 放什麼 |
 |---|---|
-| `~/.penna/`（可用 `PENNA_HOME` 改位置） | `.env`、`trust.json`、`input_history.jsonl` |
-| `~/.agent/` | `settings.json`、`AGENTS.md`、`skills/`、`memory/` |
+| `~/.penna/`（可用 `PENNA_HOME` 改位置） | `.env`、`trust.json`、`input_history.jsonl`、`projects/<專案>/memory/` |
+| `~/.agent/` | `settings.json`、`AGENTS.md`、`skills/`、`skill-usage.jsonl` |
 
 ## 13. 怎麼重新量測這些數字
 
-數字會隨版本改變。下面的方法在 0.0.33 上執行，條件是：空的暫存工作目錄（不是 git repo）、沒有設定 MCP 伺服器、`PENNA_HOME` 指向空的暫存資料夾。
+數字會隨版本改變。下面的方法在 0.0.73 上執行，條件是：空的暫存工作目錄（不是 git repo）、沒有設定 MCP 伺服器、`PENNA_HOME` 指向空的暫存資料夾。
 
 **斜線指令數**：
 
@@ -298,5 +300,4 @@ print("每輪送出", len(reg.schemas(include_deferred=False, hide=agent.hides_t
 
 - [使用手冊](penna-manual.zh-TW.md)：每個設定、環境變數與指令的完整說明。
 - [CHANGELOG.md](../CHANGELOG.md)：每個版本改了什麼，以及改到哪個子系統。
-- [架構手術報告](penna-architecture-surgery-report-2026-12-05.md)：0.0.22 到 0.0.33 重建引擎的前後量測。
-- [工具執行器分批講解](penna-executor-batches.html)、[TUI 引擎講解](penna-tui-engine.html)、[async yield 講解](penna-async-yield.html)：單一機制的逐步講解。
+- [penna 整體架構](penna-architecture-six-subsystems.html)：查詢迴圈、工具、任務、狀態、記憶、鉤子六個子系統怎麼接在一起，附一次真實執行。示範腳本是 [penna-architecture-demo.py](penna-architecture-demo.py)。
