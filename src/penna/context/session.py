@@ -206,6 +206,8 @@ class Session:
         if kind == "message" and isinstance(rec.get("message"), dict):
             self.messages.append(rec["message"])
             self._open = True
+            if rec["message"].get("role") == "tool":
+                self._forget_call(str(rec["message"].get("tool_call_id")))
         elif kind == "compact":
             self.messages = list(rec.get("messages") or [])
         elif kind == "event":
@@ -221,6 +223,10 @@ class Session:
             self._checkpoints.append({k: v for k, v in rec.items() if k != "kind"})
         elif kind in LIFECYCLE_KINDS:
             self._apply_lifecycle(kind, rec)
+
+    def _forget_call(self, tool_call_id: str) -> None:
+        self._read_only.pop(tool_call_id, None)
+        self._cancelled.discard(tool_call_id)
 
     def _apply_lifecycle(self, kind: str, rec: dict[str, Any]) -> None:
         proc = str(rec.get("proc") or "")
