@@ -103,41 +103,56 @@ def _text_cell(ref: str, text: str, style: str) -> tuple[str, str]:
     return f'<c r="{ref}" t="inlineStr"{style}><is><t xml:space="preserve">{escape(text)}</t></is></c>', text
 
 
-def _cell(ref: str, value, bold: bool) -> tuple[str, str]:
-    """回傳 (儲存格 XML, 用來估欄寬的文字)。"""
-    style = f' s="{STYLE_BOLD}"' if bold else ""
+def _classify(ref: str, value, noun: str) -> tuple[str, object]:
+    """兩個寫入工具共用的儲存格分類。回傳 (種類, 內容)：blank、bool、long、number、text、formula、date。"""
     if value is None or value == "":
-        return "", ""
+        return "blank", None
     if isinstance(value, bool):
-        return f'<c r="{ref}" t="b"{style}><v>{int(value)}</v></c>', "FALSE"
+        return "bool", value
     if isinstance(value, int) and abs(value) >= 10 ** _EXACT_DIGITS:
         try:   # 帳號、身分證號這類長整數：Excel 會把第 16 位以後變成 0，所以存成文字
-            return _text_cell(ref, str(value), style)
+            return "long", str(value)
         except ValueError as e:
             raise SpreadsheetError(f"{ref}: number too long") from e
     if isinstance(value, (int, float)):
         if value != value or value in (float("inf"), float("-inf")):
             raise SpreadsheetError(f"{ref}: {value} is not a finite number")
-        shown = repr(value) if isinstance(value, float) else str(value)
-        return f'<c r="{ref}"{style}><v>{shown}</v></c>', shown
+        return "number", value
     if not isinstance(value, str):
-        raise SpreadsheetError(f"{ref}: cells must be strings, numbers, booleans or null")
+        raise SpreadsheetError(f"{ref}: {noun} must be strings, numbers, booleans or null")
     text = _XML_ILLEGAL.sub("", value)
     if text.startswith("'"):   # 和 Excel 一樣：開頭的 ' 表示照字面當文字（例如 '=不是公式）
-        return _text_cell(ref, text[1:], style)
+        return "text", text[1:]
     if text.startswith("=") and len(text) > 1:
         _check_formula(ref, text[1:])
-        return f'<c r="{ref}"{style}><f>{escape(text[1:])}</f></c>', "0000000000"
-    m = _DATE.match(text)
-    if m:
+        return "formula", text[1:]
+    if m := _DATE.match(text):
         y, mo, d, hh, mm, ss = m.groups()
         try:
             when = datetime(int(y), int(mo), int(d), int(hh or 0), int(mm or 0), int(ss or 0))
         except ValueError as e:
             raise SpreadsheetError(f"{ref}: {text!r} is not a valid date ({e})") from e
-        date_style = STYLE_DATE if hh is None else STYLE_DATETIME
-        return f'<c r="{ref}" s="{date_style}"><v>{_date_serial(ref, text, when):.15g}</v></c>', text
-    return _text_cell(ref, text, style)
+        return "date", (text, hh is None, _date_serial(ref, text, when))
+    return "text", text
+
+
+def _cell(ref: str, value, bold: bool) -> tuple[str, str]:
+    """回傳 (儲存格 XML, 用來估欄寬的文字)。"""
+    style = f' s="{STYLE_BOLD}"' if bold else ""
+    kind, x = _classify(ref, value, "cells")
+    if kind == "blank":
+        return "", ""
+    if kind == "bool":
+        return f'<c r="{ref}" t="b"{style}><v>{int(x)}</v></c>', "FALSE"
+    if kind == "number":
+        shown = repr(x) if isinstance(x, float) else str(x)
+        return f'<c r="{ref}"{style}><v>{shown}</v></c>', shown
+    if kind == "formula":
+        return f'<c r="{ref}"{style}><f>{escape(x)}</f></c>', "0000000000"
+    if kind == "date":
+        text, date_only, serial = x
+        return f'<c r="{ref}" s="{STYLE_DATE if date_only else STYLE_DATETIME}"><v>{serial:.15g}</v></c>', text
+    return _text_cell(ref, x, style)
 
 
 def _sheet_xml(rows: list, header: bool) -> str:

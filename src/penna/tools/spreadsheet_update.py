@@ -12,14 +12,12 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 from bisect import bisect_left, insort
-from datetime import datetime
 from pathlib import Path
 from xml.sax.saxutils import escape
 
 from .base import Tool, ToolContext, _async, obj, resolve_path
 from .documents import MAX_PACKAGE_BYTES, MAX_XML_BYTES, DocumentError, _col_index, _col_name, _date_styles, _local, _rel_id, _rels, _xml
-from .spreadsheet import (APPLICATION, _DATE, _EXACT_DIGITS, _MAX_COLS, _MAX_ROWS, _XML_ILLEGAL, SpreadsheetError,
-                          _check_formula, _date_serial, made_by_penna, write_zip)
+from .spreadsheet import APPLICATION, _DATE, _MAX_COLS, _MAX_ROWS, SpreadsheetError, _classify, made_by_penna, write_zip
 
 UPDATE_APPLICATION = "penna UpdateSpreadsheet"
 _ROW = re.compile(r"<row\b([^>]*?)(?:/>|>(.*?)</row>)", re.S)
@@ -86,38 +84,23 @@ class _Styles:
 def _cell_xml(ref: str, value, style: str | None, styles: _Styles) -> str | None:
     """新的儲存格 XML；None 表示這格不必寫（清空且沒有樣式）。"""
     s_attr = f' s="{style}"' if style else ""
-    if value is None or value == "":
+    kind, x = _classify(ref, value, "values")
+    if kind == "blank":
         return f'<c r="{ref}"{s_attr}/>' if style else None
-    if isinstance(value, bool):
-        return f'<c r="{ref}"{s_attr} t="b"><v>{int(value)}</v></c>'
-    if isinstance(value, int) and abs(value) >= 10 ** _EXACT_DIGITS:
-        try:
-            value = str(value)   # 帳號這類長整數存成文字，免得 Excel 把第 16 位以後變成 0
-        except ValueError as e:
-            raise SpreadsheetError(f"{ref}: number too long") from e
-        return f'<c r="{ref}"{s_attr} t="inlineStr"><is><t>{value}</t></is></c>'
-    if isinstance(value, (int, float)):
-        if value != value or value in (float("inf"), float("-inf")):
-            raise SpreadsheetError(f"{ref}: {value} is not a finite number")
-        return f'<c r="{ref}"{s_attr}><v>{value!r}</v></c>'
-    if not isinstance(value, str):
-        raise SpreadsheetError(f"{ref}: values must be strings, numbers, booleans or null")
-    text = _XML_ILLEGAL.sub("", value)
-    if text.startswith("'"):
-        text = text[1:]
-    elif text.startswith("=") and len(text) > 1:
-        _check_formula(ref, text[1:])
-        return f'<c r="{ref}"{s_attr}><f>{escape(text[1:])}</f></c>'
-    elif m := _DATE.match(text):
-        y, mo, d, hh, mm, ss = m.groups()
-        try:
-            when = datetime(int(y), int(mo), int(d), int(hh or 0), int(mm or 0), int(ss or 0))
-        except ValueError as e:
-            raise SpreadsheetError(f"{ref}: {text!r} is not a valid date ({e})") from e
+    if kind == "bool":
+        return f'<c r="{ref}"{s_attr} t="b"><v>{int(x)}</v></c>'
+    if kind == "long":
+        return f'<c r="{ref}"{s_attr} t="inlineStr"><is><t>{x}</t></is></c>'
+    if kind == "number":
+        return f'<c r="{ref}"{s_attr}><v>{x!r}</v></c>'
+    if kind == "formula":
+        return f'<c r="{ref}"{s_attr}><f>{escape(x)}</f></c>'
+    if kind == "date":
+        _, date_only, serial = x
         if not styles.is_date(style):
-            style = styles.date_style(_BUILTIN_DATE if hh is None else _BUILTIN_DATETIME, style)
-        return f'<c r="{ref}" s="{style}"><v>{_date_serial(ref, text, when):.15g}</v></c>'
-    return f'<c r="{ref}"{s_attr} t="inlineStr"><is><t xml:space="preserve">{escape(text)}</t></is></c>'
+            style = styles.date_style(_BUILTIN_DATE if date_only else _BUILTIN_DATETIME, style)
+        return f'<c r="{ref}" s="{style}"><v>{serial:.15g}</v></c>'
+    return f'<c r="{ref}"{s_attr} t="inlineStr"><is><t xml:space="preserve">{escape(x)}</t></is></c>'
 
 
 def _is_plain_number(value) -> bool:

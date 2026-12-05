@@ -86,7 +86,7 @@ _PRIVATE_NAMES_BY_MODULE_PAIR = {
     ("tools.spreadsheet_update", "tools.documents"): {
         "_col_index", "_col_name", "_date_styles", "_local", "_rel_id", "_rels", "_xml"},
     ("tools.spreadsheet_update", "tools.spreadsheet"): {
-        "_DATE", "_EXACT_DIGITS", "_MAX_COLS", "_MAX_ROWS", "_XML_ILLEGAL", "_check_formula", "_date_serial"},
+        "_DATE", "_MAX_COLS", "_MAX_ROWS", "_classify"},
     ("tools.symbols", "tools.base"): {"_async", "_rel"},
 }
 PRIVATE_REACH_EXCEPTIONS = frozenset(
