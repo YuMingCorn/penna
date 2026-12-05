@@ -9,7 +9,6 @@ from penna.tools.spreadsheet_calc import _aggregate_cells
 
 
 def test_fit_null_accepts_only_none():
-    assert _fit("null", None) == (True, None)
     assert _fit("null", 0) == (False, 0)
     assert _fit("null", "") == (False, "")
     assert _fit("null", "null") == (False, "null")

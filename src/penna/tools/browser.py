@@ -28,9 +28,9 @@ import warnings
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Protocol
-from urllib.parse import urlparse
 
 from .base import Tool, ToolContext, ToolOutput, obj, resolve_path, truncate
+from .web import url_host
 
 READ_ONLY_ACTIONS = {"read", "screenshot", "close"}
 TEXT_LIMIT = 20_000
@@ -176,10 +176,6 @@ class PlaywrightBackend:
             await _close_quietly(*([browser.close] if browser is not None else []), *([pw.stop] if pw is not None else []))
 
 
-def host_of(url: str) -> str:
-    return (urlparse(url).hostname or "").lower()
-
-
 class BrowserSession:
     """一個 agent（與它的子 agent）共用的瀏覽器分頁。"""
 
@@ -193,8 +189,8 @@ class BrowserSession:
 
     def target_host(self, args: dict) -> str:
         if args.get("action") == "navigate":
-            return host_of(str(args.get("url", "")))
-        return host_of(self.url)
+            return url_host(args)
+        return url_host({"url": self.url})
 
     async def close(self) -> None:
         await self.backend.close()

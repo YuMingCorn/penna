@@ -280,7 +280,7 @@ class StreamingToolExecutor:
         self.hook_stop: list[str] = []
         self.tctx = ToolContext(workdir=agent.scope.workdir, agent_name=agent.scope.name, jobs=agent.services.jobs,
                                 emit=self.queue.put, aemit=self.queue.aput, can_use_tool=can_use_tool,
-                                agent=agent, session=self.session, turn=turn, child_env=agent.services.child_env,
+                                agent=agent, session=self.session, child_env=agent.services.child_env,
                                 max_background_jobs=agent.config.max_background_jobs)
         self.breaker = breaker if breaker is not None else CallBreaker(agent.config.repeat_failure_limit)
         self.max_parallel = agent.config.max_parallel_tools

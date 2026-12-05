@@ -33,11 +33,8 @@ class _FailingMtimes(dict):
 
 
 @pytest.mark.asyncio
-async def test_read_works_without_mtime_tracking_or_when_tracking_fails(tmp_path):
+async def test_read_works_when_mtime_tracking_fails(tmp_path):
     (tmp_path / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
-    no_tracking = _ctx(tmp_path)
-    no_tracking.read_mtimes = None
-    assert "one" in await _run("Read", {"file_path": "a.txt"}, no_tracking)
     failing = _ctx(tmp_path, read_mtimes=_FailingMtimes())
     assert "two" in await _run("Read", {"file_path": "a.txt"}, failing)
 

@@ -42,7 +42,7 @@ def _whole_lines(rows, budget: int) -> list[str]:
     return out
 
 
-def _page(rows, total: int, start: int, limit: int, note: str = "") -> str:
+def _page(rows, total: int, start: int, note: str = "") -> str:
     """Read 的分頁輸出：rows 是從第 start 行（0 起算）開始的行（惰性產生，只取放得下的）。
     只放整行；後面還有行就在最後用 "N more lines; continue with offset=M" 收尾，不給執行器的 limit_output 從中間切。"""
     shown = _whole_lines(rows, READ_MAX_OUTPUT - READ_RESERVE)
@@ -68,7 +68,7 @@ def _list_dir(p: Path, offset: int, limit: int) -> str:
     start = max(offset, 1) - 1
     if start >= len(rows):
         return f"(offset {offset} is past the end: the directory has {len(rows)} entries)"
-    return _page(iter(rows[start:start + max(limit, 1)]), len(rows), start, limit)
+    return _page(iter(rows[start:start + max(limit, 1)]), len(rows), start)
 
 
 def _too_large(p: Path, label: str) -> str:
@@ -99,9 +99,7 @@ def _read(args: dict, ctx: ToolContext) -> str:
                 note = f"\n(decoded as {encoding}; Edit only works on UTF-8 files)"
         else:
             note = f"\n(text extracted from {p.suffix.lower()}; Write/Edit cannot change this file)"
-    except OSError as e:
-        return f"Error: {e}"
-    except DocumentError as e:
+    except (OSError, DocumentError) as e:
         return f"Error: {e}"
     _remember_mtime(ctx, p)
     if not lines:
@@ -111,7 +109,7 @@ def _read(args: dict, ctx: ToolContext) -> str:
         return f"(offset {offset} is past the end: the file has {len(lines)} lines)" + note
     end = min(len(lines), start + max(limit, 1))
     rows = (f"{i:>6}\t{lines[i - 1]}" for i in range(start + 1, end + 1))
-    return _page(rows, len(lines), start, limit, note)   # 整行放進去；超過 READ_MAX_OUTPUT 就在整行處收尾並註明接著的 offset
+    return _page(rows, len(lines), start, note)   # 整行放進去；超過 READ_MAX_OUTPUT 就在整行處收尾並註明接著的 offset
 
 
 DOCUMENT_WRITER_HINTS = (
@@ -178,11 +176,8 @@ def _write(args: dict, ctx: ToolContext) -> str:
 
 
 def _remember_mtime(ctx: ToolContext, p: Path) -> None:
-    mt = getattr(ctx, "read_mtimes", None)
-    if mt is None:
-        return
     try:
-        mt[p.resolve()] = p.stat().st_mtime
+        ctx.read_mtimes[p.resolve()] = p.stat().st_mtime
     except OSError:
         pass
 
@@ -389,7 +384,7 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
         text = p.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as e:
         return f"Error: {e}"
-    seen = getattr(ctx, "read_mtimes", None) or {}
+    seen = ctx.read_mtimes
     key = p.resolve()
     if key in seen:
         try:

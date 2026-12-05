@@ -52,7 +52,6 @@ class ToolContext:
     can_use_tool: Any = None
     agent: Agent | None = None
     session: Any = None
-    turn: int = 0
     read_mtimes: dict[Path, float] = field(default_factory=dict)
     tool_call_id: str = ""
     tool_name: str = ""

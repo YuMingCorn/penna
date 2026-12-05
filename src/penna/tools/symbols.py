@@ -300,9 +300,7 @@ def extract_symbols(path: Path) -> list[Symbol]:
         return _extract_js_ts_symbols(text)
     if ext == ".go":
         return _extract_go_symbols(text)
-    if ext == ".rs":
-        return _extract_rust_symbols(text)
-    return []
+    return _extract_rust_symbols(text)   # SUPPORTED_EXTS 只剩 .rs
 
 
 def format_symbols(symbols: list[Symbol]) -> str:

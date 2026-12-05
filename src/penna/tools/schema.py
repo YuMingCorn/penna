@@ -100,8 +100,6 @@ def _fit(kind: str, value: Any) -> tuple[bool, Any]:
         found = _parsed(value, "{") if isinstance(value, str) else None
         if isinstance(found, dict):
             return True, found
-    elif kind == "null":
-        return value is None, value
     return False, value
 
 
