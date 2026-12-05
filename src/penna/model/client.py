@@ -179,7 +179,7 @@ def repair_tool_json(raw: str) -> dict[str, Any]:
 
 
 UNNAMED_INLINE_CALL = "tool_call"
-_INLINE_NAME_RX = re.compile(r'"name"\s*:\s*"([^"\\]{1,64})"')
+_INLINE_NAME_RX = re.compile(r'"name"\s*:\s*"([A-Za-z0-9_-]{1,64})"')
 
 
 def _inline_arguments_text(arguments: Any) -> str:
@@ -194,7 +194,7 @@ def _inline_arguments_text(arguments: Any) -> str:
 
 
 def extract_inline_tool_calls(text: str) -> list[tuple[str, str]]:
-    """當本機模型把工具呼叫印在文字中的 <tool_call>...</tool_call> 區塊時，抽出 (name, 參數的 JSON 文字)。壞掉的區塊參數維持原文。"""
+    """當本機模型把工具呼叫印在文字中的 <tool_call>...</tool_call> 區塊時，抽出 (name, 參數的 JSON 文字)。"""
     if "<tool_call>" not in (text or "").lower():
         return []
     out: list[tuple[str, str]] = []

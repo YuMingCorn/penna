@@ -92,3 +92,20 @@ async def test_inline_calls_with_none_or_empty_arguments_still_run_as_calls_with
         await model.http.aclose()
     deltas = [e.text for e in events if isinstance(e, ev.ToolCallArgsDelta)]
     assert [json.loads(text) for text in deltas] == [{}, {}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovered,block", [
+    ("Read", '<tool_call>{"name": "Read", "arguments": {oops</tool_call>'),
+    ("mcp__files__read-file", '<tool_call>{"name": "mcp__files__read-file", "arguments": {oops</tool_call>'),
+    ("tool_call", '<tool_call>{"name": "a b", "arguments": {oops</tool_call>'),
+    ("tool_call", '<tool_call>{"name": "a\nb", "arguments": {oops</tool_call>'),
+    ("tool_call", '<tool_call>{"name": "x' + "y" * 80 + '", "arguments": {oops</tool_call>'),
+])
+async def test_the_name_of_a_broken_inline_call_is_a_plain_tool_name_or_the_placeholder(recovered, block):
+    model = _model([chunk(block, finish="stop")], requests=[])
+    try:
+        events = [e async for e in model.stream([{"role": "user", "content": "hi"}], [])]
+    finally:
+        await model.http.aclose()
+    assert [e.name for e in events if isinstance(e, ev.ToolCallStart)] == [recovered]
