@@ -240,8 +240,6 @@ def test_secret_cut_by_the_field_limit_does_not_leak(pad, secret_length, name, q
     assert secret[:12] not in out
 
 
-@pytest.mark.xfail(strict=True, reason="7f586ee: audit.py:127-129 only catches OSError, so a lone surrogate in a tool "
-                                       "argument raises UnicodeEncodeError out of AuditLog.tool_call")
 @settings(TIMING)
 @given(st.sampled_from(SURROGATES), st.text(alphabet="abc 123", max_size=10), st.sampled_from(["command", "path", "reason"]))
 def test_logging_never_raises_for_a_lone_surrogate_in_the_arguments(audit_folder, surrogate, around, where):

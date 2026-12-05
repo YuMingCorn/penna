@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import getpass
-import json
 import os
 import socket
 import sys
@@ -17,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..utils.json_text import dumps_utf8_safe
 from ..utils.redact import redact
 
 # 工具參數裡可以當成「目標」記錄的欄位；content、old_string、new_string 這類內容欄位一律不記
@@ -43,7 +43,7 @@ def audit_target(args: dict[str, Any] | None) -> dict[str, str]:
         value = (args or {}).get(key)
         if value is None or value == "":
             continue
-        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        text = value if isinstance(value, str) else dumps_utf8_safe(value)
         text = redact(text[:REDACTION_WINDOW_CHARS])
         out[key] = text if len(text) <= MAX_FIELD_CHARS else text[:MAX_FIELD_CHARS] + "…"
     return out
@@ -85,7 +85,7 @@ class AuditLog:
                              "workdir": workdir, "event": "start", "profile": profile})
 
     def _append(self, record: dict[str, Any]) -> str:
-        line = json.dumps(record, ensure_ascii=False) + "\n"
+        line = dumps_utf8_safe(record) + "\n"
         try:
             with self._lock:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
