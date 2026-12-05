@@ -5,7 +5,7 @@ from functools import partial
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from ..context.config import ChildEnv, scrub_error_text
 from ..runtime.limits import IO_FANOUT, bounded_gather
@@ -20,6 +20,26 @@ _STREAM_LIMIT = 16 * 1024 * 1024  # tools/list 可能很長，預設 64KB 的行
 
 class MCPError(RuntimeError):
     pass
+
+
+def _sse_event_payloads(text: str) -> Iterator[str]:
+    for block in text.replace("\r\n", "\n").replace("\r", "\n").split("\n\n"):
+        data_lines = [ln[5:].lstrip() for ln in block.split("\n") if ln.startswith("data:")]
+        if not data_lines:
+            continue
+        payload = "\n".join(data_lines).strip()
+        if payload:
+            yield payload
+
+
+_AFTER_KILL_DRAIN_S = 5.0
+
+
+async def _drain_after_kill(proc: asyncio.subprocess.Process) -> None:
+    try:
+        await asyncio.wait_for(proc.communicate(), _AFTER_KILL_DRAIN_S)
+    except asyncio.TimeoutError:
+        pass
 
 
 async def _wait_exit(proc: asyncio.subprocess.Process, timeout: float) -> bool:
@@ -178,10 +198,7 @@ class MCPClient(_MCPBaseClient):
             await _wait_exit(proc, self.exit_grace_s)
         finally:
             tree.kill()
-        try:
-            await asyncio.wait_for(proc.communicate(), 5.0)
-        except asyncio.TimeoutError:
-            pass
+        await _drain_after_kill(proc)
 
 
 def _result_to_output(result: dict) -> ToolOutput:
@@ -251,14 +268,7 @@ class MCPHttpClient(_MCPBaseClient):
 
     def _parse_body(self, content_type: str, text: str, rid: int) -> dict:
         if "text/event-stream" in content_type.lower():
-            blocks = text.replace("\r\n", "\n").replace("\r", "\n").split("\n\n")
-            for block in blocks:
-                data_lines = [ln[5:].lstrip() for ln in block.split("\n") if ln.startswith("data:")]
-                if not data_lines:
-                    continue
-                raw = "\n".join(data_lines).strip()
-                if not raw:
-                    continue
+            for raw in _sse_event_payloads(text):
                 try:
                     msg = loads_untrusted(raw)
                 except ValueError:

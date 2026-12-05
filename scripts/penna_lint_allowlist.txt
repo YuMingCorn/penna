@@ -9,7 +9,7 @@ src/penna/cli/history.py:PL002:PennaHistory._trim|tempfile.mkstemp(prefix=f".{se
 # PL003 wait-for-drops-result: baseline, not reviewed one by one. None wraps a tool call (the executor already uses asyncio.timeout); retire each by moving to asyncio.timeout.
 src/penna/model/classifier.py:PL003:PermissionClassifier.classify|asyncio.wait_for(ev.stream_text(stream, record), timeout=self.timeout)
 src/penna/runtime/hooks.py:PL003:_run_prompt|asyncio.wait_for(manager.prompt_runner(prompt), spec.timeout)
-src/penna/tools/mcp.py:PL003:MCPClient.close|asyncio.wait_for(proc.communicate(), 5.0)
+src/penna/tools/mcp.py:PL003:_drain_after_kill|asyncio.wait_for(proc.communicate(), _AFTER_KILL_DRAIN_S)
 src/penna/tools/mcp.py:PL003:MCPClient.request|asyncio.wait_for(self._read_response(rid), self.timeout)
 src/penna/tools/mcp.py:PL003:MCPHttpClient.request|asyncio.wait_for( self._client.post(self.url, json=self._envelope(method, params, rid), hea~2a79558e
 src/penna/tools/shell.py:PL003:collect|asyncio.wait_for(_exited(proc), timeout)

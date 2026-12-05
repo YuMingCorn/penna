@@ -26,13 +26,17 @@ READ_FOOTER_RESERVE = 400
 SYNTAX_CHECK_MAX_CHARS = 100_000
 
 
+def _cut_oversized_first_line(row: str, budget: int) -> str:
+    return f"{row[:max(budget - 80, 0)]} ... [line cut: it has {len(row)} chars; the rest is not shown]"
+
+
 def _whole_lines(rows, budget: int) -> list[str]:
     out: list[str] = []
     used = 0
     for row in rows:
         if used + len(row) + 1 > budget:
             if not out:
-                out.append(f"{row[:max(budget - 80, 0)]} ... [line cut: it has {len(row)} chars; the rest is not shown]")
+                out.append(_cut_oversized_first_line(row, budget))
             break
         out.append(row)
         used += len(row) + 1
