@@ -15,21 +15,6 @@ src/penna/tools/mcp.py:PL003:MCPClient.request|asyncio.wait_for(self._read_respo
 src/penna/tools/mcp.py:PL003:MCPHttpClient.request|asyncio.wait_for( self._client.post(self.url, json=self._envelope(method, params, rid), hea~2a79558e
 src/penna/tools/shell.py:PL003:collect|asyncio.wait_for(_exited(proc), timeout)
 
-# PL005 expanduser-on-a-file-name: a folder the user types (CLI, env, settings), where a leading ~ is meant. A name such as ~$x can not occur here; retire by routing through an expand_home that lives below context/.
-src/penna/cli/app.py:PL005:amain|Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser()
-src/penna/cli/app.py:PL005:build|Path(args.workdir).expanduser()
-src/penna/cli/launch.py:PL005:main|Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser()
-src/penna/cli/launch.py:PL005:main|Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser() #2
-src/penna/cli/trust_gate.py:PL005:ensure_workspace_trust|Path(workdir).expanduser()
-src/penna/context/config.py:PL005:Config.from_env|Path(env_str("AGENT_WORKDIR", os.getcwd())).expanduser()
-src/penna/context/config.py:PL005:user_config_dir|Path(os.environ.get(USER_CONFIG_DIR_ENV) or Path.home() / USER_CONFIG_DIR_NAME).expanduser()
-src/penna/context/project.py:PL005:ProjectContext.load|Path(p).expanduser()
-src/penna/context/settings.py:PL005:_read_layer|Path(str(raw).strip()).expanduser()
-src/penna/context/skill_install.py:PL005:install_skills|Path(source).expanduser()
-src/penna/permission/trust.py:PL005:normalize_dir|Path(path).expanduser()
-src/penna/permission/trust.py:PL005:scan_workspace_risks|Path(workdir).expanduser()
-src/penna/runtime/audit.py:PL005:AuditLog.from_template|Path(template.replace("{user}", log.user).replace("{host}", log.host)).expanduser()
-
 # PL006 json-flag-by-truthiness: F1/F2 in the web /answer handler are real (the string "false" allows and is remembered); the security lane fixes them, then delete these two entries.
 # model/client.py _sse_chunks tests chunk.get("error") for presence, not as a yes/no flag; an `is not None` test retires it.
 src/penna/cli/web.py:PL006:WebApp._answer|data.get("allow")

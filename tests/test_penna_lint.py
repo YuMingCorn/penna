@@ -27,9 +27,14 @@ lint = _load()
 @pytest.fixture(autouse=True)
 def _minimum_python_is_3_11(monkeypatch):
     monkeypatch.setattr(lint, "MINIMUM_PYTHON", (3, 11))
+    monkeypatch.setattr(lint, "ENFORCED_LINT_CODES", {"F821", "F401", "F811", "F841", "F823"})
 
 
-def found(snippet: str, rule: str, path: str = "src/penna/mod.py") -> list:
+PATH_OF = {"PL005": "src/penna/tools/mod.py"}
+
+
+def found(snippet: str, rule: str, path: str | None = None) -> list:
+    path = path or PATH_OF.get(rule, "src/penna/mod.py")
     return [v for v in lint.lint_source(textwrap.dedent(snippet), path) if v.rule == rule]
 
 
@@ -800,3 +805,17 @@ def test_staged_mode_with_nothing_staged_is_clean(tmp_path):
     report = lint.lint_staged(tmp_path / "allow.txt", tmp_path)
     assert report.new == [] and report.stale == [] and report.files == 0
 
+
+
+def test_expanduser_is_only_flagged_where_untrusted_names_enter():
+    code = "from pathlib import Path\n\n\ndef folder(arg):\n    return Path(arg).expanduser()\n"
+    assert found(code, "PL005", "src/penna/tools/files.py") != []
+    assert found(code, "PL005", "src/penna/cli/web.py") != []
+    assert found(code, "PL005", "src/penna/cli/app.py") == []
+    assert found(code, "PL005", "src/penna/context/config.py") == []
+
+
+def test_a_noqa_after_wide_characters_is_fingerprinted_by_its_own_text():
+    code = "def f():\n    x = '中文中文'  # noqa: BLE001\n    return x\n"
+    [v] = found(code, "PL019")
+    assert v.fingerprint == "f|# noqa: BLE001"

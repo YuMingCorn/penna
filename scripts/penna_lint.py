@@ -480,6 +480,7 @@ _ADDED_IN = {
     "os.process_cpu_count": (3, 13), "copy.replace": (3, 13), "warnings.deprecated": (3, 13), "typing.TypeIs": (3, 13),
     "typing.ReadOnly": (3, 13), "pathlib.UnsupportedOperation": (3, 13),
 }
+_TYPE_ALIAS = (ast.TypeAlias,) if hasattr(ast, "TypeAlias") else ()
 _METHOD_ADDED_IN = {"is_junction": (3, 12), "full_match": (3, 13)}
 _KEYWORD_ADDED_IN = {("shutil.rmtree", "onexc"): (3, 12), ("glob", "case_sensitive"): (3, 12), ("rglob", "case_sensitive"): (3, 12)}
 
@@ -498,7 +499,7 @@ def _needs(version: tuple[int, int]) -> str:
       use="the API that exists in the minimum version (or raise requires-python in pyproject.toml)",
       evidence="1acf127 1299de8 92515ca")
 def _api_newer_than_requires_python(src: Source) -> Iterator[Hit]:
-    for node in src.of(ast.Attribute, ast.ImportFrom, ast.TypeAlias, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Call):
+    for node in src.of(ast.Attribute, ast.ImportFrom, *_TYPE_ALIAS, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Call):
         if isinstance(node, ast.Attribute):
             version = _ADDED_IN.get(src.canonical(node) or "")
             if version is None and isinstance(src.parent.get(node), ast.Call):
@@ -519,7 +520,7 @@ def _api_newer_than_requires_python(src: Source) -> Iterator[Hit]:
             for k in node.keywords:
                 if (version := _KEYWORD_ADDED_IN.get((leaf, k.arg))) and version > MINIMUM_PYTHON and not _version_guarded(src, node):
                     yield node, f"{leaf}({k.arg}=) needs {_needs(version)}"
-        elif (3, 12) > MINIMUM_PYTHON and (isinstance(node, ast.TypeAlias) or getattr(node, "type_params", None)):
+        elif (3, 12) > MINIMUM_PYTHON and (isinstance(node, _TYPE_ALIAS) or getattr(node, "type_params", None)):
             yield node, f"type parameters and the type statement need {_needs((3, 12))}"
 
 
@@ -537,8 +538,10 @@ def _tilde_guard(src: Source, node: ast.AST) -> bool:
       bug="Path.expanduser() reads the Office lock file '~$total.xlsx' and a name like '~draft.docx' as another user's home "
           "folder: it raises RuntimeError, or quietly turns the name into someone else's home",
       use="expand_home() in tools/base.py, which expands only '~', '~/' and '~' plus a backslash",
-      evidence="48f4056 a9ed854")
+      evidence="48f4056 a9ed854; scope: where model- or user-typed names enter (tools/, cli/web.py), not CLI, env and settings folders")
 def _expanduser_on_a_file_name(src: Source) -> Iterator[Hit]:
+    if not (src.path.startswith("src/penna/tools/") or src.path == "src/penna/cli/web.py"):
+        return
     for call in src.calls:
         is_expanduser = (isinstance(call.func, ast.Attribute) and call.func.attr == "expanduser") or src.canonical(call.func) == "os.path.expanduser"
         if is_expanduser and not _tilde_guard(src, call):
@@ -956,8 +959,8 @@ def _inert_noqa(src: Source) -> Iterator[Hit]:
         if tok.type == tokenize.COMMENT and (m := _NOQA.search(tok.string)):
             codes = {c.strip() for c in (m[1] or "").split(",") if c.strip()}
             if not codes or codes - ENFORCED_LINT_CODES:
-                node = ast.Pass(lineno=tok.start[0], end_lineno=tok.end[0], col_offset=tok.start[1] + m.start(),
-                                end_col_offset=tok.start[1] + m.end())
+                start = len(tok.line[: tok.start[1] + m.start()].encode("utf-8"))
+                node = ast.Pass(lineno=tok.start[0], end_lineno=tok.end[0], col_offset=start, end_col_offset=start + len(m[0].encode("utf-8")))
                 yield node, f"`{m[0].strip()}` names no check CI runs"
 
 
