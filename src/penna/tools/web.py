@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from .base import Tool, ToolContext, ToolOutput, obj, truncate
 
 SKIP = {"script", "style", "noscript", "svg", "head"}
+WEB_FETCH_MAX_BYTES = 5_000_000
 BLOCK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "pre"}
 
 
@@ -45,6 +46,25 @@ def url_host(args: dict) -> str:
     return (urlparse(str(args.get("url", ""))).hostname or "").lower()
 
 
+async def _read_capped(response) -> tuple[bytes, bool]:
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in response.aiter_bytes():
+        room = WEB_FETCH_MAX_BYTES - size
+        chunks.append(chunk[:room])
+        size += len(chunks[-1])
+        if len(chunk) > room:
+            return b"".join(chunks), True
+    return b"".join(chunks), False
+
+
+def _decode(response, data: bytes) -> str:
+    try:
+        return data.decode(response.encoding or "utf-8", errors="replace")
+    except LookupError:
+        return data.decode("utf-8", errors="replace")
+
+
 async def _web_fetch(args: dict, ctx: ToolContext) -> ToolOutput:
     import httpx
 
@@ -54,12 +74,16 @@ async def _web_fetch(args: dict, ctx: ToolContext) -> ToolOutput:
     try:
         async with httpx.AsyncClient(follow_redirects=True, timeout=30,
                                      headers={"User-Agent": "agent-harness/0.1"}) as client:
-            r = await client.get(url)
+            async with client.stream("GET", url) as r:
+                data, cut_off = await _read_capped(r)
     except httpx.HTTPError as e:
         return ToolOutput(f"Error: {e}", True)
+    text = _decode(r, data)
     ctype = r.headers.get("content-type", "")
-    body = html_to_text(r.text) if "html" in ctype else r.text
+    body = html_to_text(text) if "html" in ctype else text
     full = f"[{r.status_code} {url}]\n" + body
+    if cut_off:
+        full += f"\n[stopped reading after {WEB_FETCH_MAX_BYTES} bytes]"
     return ToolOutput(truncate(full, int(args.get("max_chars") or 30_000)), r.status_code >= 400, raw=full)
 
 
