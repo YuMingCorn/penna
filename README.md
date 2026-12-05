@@ -145,7 +145,6 @@ A managed settings file can disable any mode except `default` and `plan`. penna 
 | [docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) | Package manual covering installation, environment variables, permission rules, managed settings, the audit log, Office files, `penna web`, hooks, and Python API. |
 | [verify-penna/README.md](verify-penna/README.md) | The code audit and post-deploy verification tool for `penna web`, and its known findings. |
 | [CHANGELOG.md](CHANGELOG.md) | One entry per version. |
-| [GLOSSARY.md](GLOSSARY.md) | Glossary of project terms. |
 
 ## 6. Development and testing
 

@@ -319,3 +319,17 @@ async def test_fullscreen_records_idle_submissions_but_not_lines_typed_while_a_r
         h.keys("/settings api-key sk-abcdefghijklmnopqrstuvwxyz\r")
         await asyncio.wait_for(h.router.next_prompt(), 5)
     assert entries(path) == ["first prompt", "abc\ndef"]
+
+
+def test_open_screen_gives_the_fullscreen_input_the_stored_history_with_the_configured_size(tmp_path, monkeypatch):
+    """The --tui tests replace open_screen, so this pins its own wiring: without it --tui records nothing."""
+    from penna.cli import app as cli_app
+    from penna.cli import screen as screen_module
+
+    monkeypatch.setenv("PENNA_HOME", str(tmp_path / "home"))
+    made: dict = {}
+    monkeypatch.setattr(screen_module, "FullScreen", lambda **kwargs: made.update(kwargs) or "screen")
+    assert cli_app.open_screen(tmp_path, 7) == "screen"
+    history = made["history"]
+    assert isinstance(history, PennaHistory) and history.size == 7
+    assert history.path == tmp_path / "home" / HISTORY_FILE
