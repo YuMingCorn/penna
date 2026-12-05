@@ -1,0 +1,8 @@
+# penna-lint ratchet: today's violations, one `path:RULE:fingerprint` per line (see scripts/penna_lint.py).
+# Delete an entry when its code is fixed; the lint fails on a stale one. Add one only with a note saying why.
+
+# PL001 locale-encoding: grep's git/rg child output is decoded with the locale codec; errors="replace" hides the mojibake.
+src/penna/tools/files.py:PL001:_grep|subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, errors="replace")
+
+# PL002 tempfile-in-target-folder: the input-history trim writes beside the history file; sibling_temp() is the replacement.
+src/penna/cli/history.py:PL002:PennaHistory._trim|tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent)

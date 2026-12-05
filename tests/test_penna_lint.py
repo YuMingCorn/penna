@@ -1,0 +1,276 @@
+"""scripts/penna_lint.py: each rule flags the code of the bug it came from and passes the fix, and the engine keeps the ratchet."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("penna_lint_mod", ROOT / "scripts" / "penna_lint.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["penna_lint_mod"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+lint = _load()
+
+
+def found(snippet: str, rule: str, path: str = "src/penna/mod.py") -> list:
+    return [v for v in lint.lint_source(textwrap.dedent(snippet), path) if v.rule == rule]
+
+
+BAD = [
+    ("PL001", """
+        def read(path):
+            with open(path) as f:
+                return f.read()
+        """),
+    ("PL001", """
+        def read(path):
+            return path.read_text()
+        """),
+    ("PL001", """
+        def save(path, text):
+            path.write_text(text)
+        """),
+    ("PL001", """
+        def save(path, text):
+            with path.open("w") as f:
+                f.write(text)
+        """),
+    ("PL001", """
+        import os
+        def save(fd, text):
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+        """),
+    ("PL001", """
+        import subprocess
+        def grep(cmd, workdir):
+            return subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, errors="replace")
+        """),
+    ("PL002", """
+        import os, tempfile
+        def write_zip(path):
+            fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".giga-", suffix=".xlsx")
+            os.close(fd)
+            return tmp
+        """),
+    ("PL002", """
+        import tempfile
+        def writable_dir(folder):
+            with tempfile.TemporaryFile(dir=folder):
+                return True
+        """),
+]
+
+GOOD = [
+    ("PL001", """
+        import os, subprocess
+        def io(path, text, fd, cmd):
+            with open(path, encoding="utf-8") as f:
+                f.read()
+            with open(path, "rb") as f:
+                f.read()
+            path.read_text(encoding="utf-8")
+            path.write_text(text, "utf-8")
+            with path.open("a", encoding="utf-8") as f:
+                f.write(text)
+            with path.open("rb") as f:
+                f.read()
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            subprocess.run(cmd, capture_output=True)
+            subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        """),
+    ("PL001", """
+        import webbrowser, zipfile
+        def other(url, zf, info, opts):
+            webbrowser.open(url)
+            zf.open(info)
+            open(**opts)
+        """),
+    ("PL002", """
+        import os, tempfile
+        def scratch():
+            with tempfile.TemporaryDirectory(prefix="penna-") as d:
+                return d
+        def sibling_temp(folder, token):
+            return os.open(folder / token, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        """),
+]
+
+
+@pytest.mark.parametrize("rule,snippet", BAD, ids=[f"{r}-bad-{i}" for i, (r, _) in enumerate(BAD)])
+def test_a_rule_flags_the_code_of_its_bug(rule, snippet):
+    assert len(found(snippet, rule)) >= 1
+
+
+@pytest.mark.parametrize("rule,snippet", GOOD, ids=[f"{r}-good-{i}" for i, (r, _) in enumerate(GOOD)])
+def test_a_rule_passes_the_fixed_code(rule, snippet):
+    assert found(snippet, rule) == []
+
+
+def test_every_rule_has_a_positive_and_a_negative_case():
+    for rule_id in lint.RULES:
+        assert any(r == rule_id for r, _ in BAD), f"{rule_id} has no BAD case"
+        assert any(r == rule_id for r, _ in GOOD), f"{rule_id} has no GOOD case"
+
+
+def test_every_rule_names_its_bug_its_replacement_and_its_evidence():
+    for r in lint.RULES.values():
+        assert r.id.startswith("PL") and r.name and r.bug and r.use and r.evidence
+
+
+def test_a_message_names_the_file_line_bug_class_and_replacement():
+    [v] = found("import os\n\nwith open('x') as f:\n    pass\n", "PL001", "src/penna/a/b.py")
+    text = str(v)
+    assert text.startswith("src/penna/a/b.py:3: PL001 locale-encoding: ")
+    assert "Bug class:" in text and 'Use encoding="utf-8"' in text
+
+
+def test_the_fingerprint_survives_a_line_shift_and_separates_repeats():
+    code = "def f(a, b):\n    a.read_text()\n    b.read_text()\n    a.read_text()\n"
+    first = found(code, "PL001")
+    shifted = found("\n\n# moved\n" + code, "PL001")
+    assert [v.fingerprint for v in first] == [v.fingerprint for v in shifted]
+    assert len({v.fingerprint for v in first}) == 3
+    assert first[2].fingerprint.endswith(" #2")
+    assert all(v.fingerprint.startswith("f|") for v in first)
+
+
+def test_a_suppression_needs_a_known_rule_and_a_reason():
+    ok = "def f(p):\n    return p.read_text()  # penna-lint: disable=PL001 bytes are ASCII by contract\n"
+    assert lint.lint_source(ok, "src/penna/m.py") == []
+    above = "def f(p):\n    # penna-lint: disable=PL001 bytes are ASCII by contract\n    return p.read_text()\n"
+    assert lint.lint_source(above, "src/penna/m.py") == []
+    no_reason = "def f(p):\n    return p.read_text()  # penna-lint: disable=PL001\n"
+    assert {v.rule for v in lint.lint_source(no_reason, "src/penna/m.py")} == {"PL001", "PL000"}
+    unknown = "def f(p):\n    return p.read_text()  # penna-lint: disable=PL999 because\n"
+    assert {v.rule for v in lint.lint_source(unknown, "src/penna/m.py")} == {"PL001", "PL000"}
+
+
+def test_a_suppression_that_flags_nothing_is_a_violation():
+    code = "def f(p):\n    return p.read_text(encoding='utf-8')  # penna-lint: disable=PL001 stale\n"
+    [v] = lint.lint_source(code, "src/penna/m.py")
+    assert v.rule == "PL000" and "remove it" in v.message
+
+
+def test_a_file_that_does_not_parse_is_reported_not_skipped():
+    [v] = lint.lint_source("def (:\n", "src/penna/m.py")
+    assert v.rule == "PL000" and "syntax-error" in v.message
+
+
+@pytest.fixture
+def tree(tmp_path):
+    src = tmp_path / "pkg"
+    src.mkdir()
+    (src / "a.py").write_text("def f(p):\n    return p.read_text()\n", encoding="utf-8")
+    (src / "b.py").write_text("def g(p):\n    return p.read_text(encoding='utf-8')\n", encoding="utf-8")
+    return tmp_path, src
+
+
+def test_a_new_violation_fails_and_the_baseline_makes_it_pass(tree):
+    tmp_path, src = tree
+    allowlist = tmp_path / "allow.txt"
+    report = lint.lint_paths([str(src)], allowlist, tmp_path)
+    assert [v.rule for v in report.new] == ["PL001"] and report.stale == []
+    assert lint.baseline(allowlist, report.new) == 1
+    again = lint.lint_paths([str(src)], allowlist, tmp_path)
+    assert again.new == [] and again.stale == [] and again.allowed == 1
+
+
+def test_an_entry_that_no_longer_occurs_fails_and_prune_removes_only_it(tree):
+    tmp_path, src = tree
+    allowlist = tmp_path / "allow.txt"
+    lint.baseline(allowlist, lint.lint_paths([str(src)], allowlist, tmp_path).new)
+    (src / "a.py").write_text("def f(p):\n    return p.read_text(encoding='utf-8')\n", encoding="utf-8")
+    report = lint.lint_paths([str(src)], allowlist, tmp_path)
+    assert report.new == [] and len(report.stale) == 1
+    assert "remove it from the allowlist" in lint.stale_message(report.stale[0])
+    allowlist.write_text("# note\n" + allowlist.read_text(encoding="utf-8"), encoding="utf-8")
+    report = lint.lint_paths([str(src)], allowlist, tmp_path)
+    lint.prune(allowlist, report.stale)
+    assert allowlist.read_text(encoding="utf-8") == "# note\n"
+    assert lint.lint_paths([str(src)], allowlist, tmp_path).stale == []
+
+
+def test_linting_a_subset_does_not_call_the_rest_of_the_allowlist_stale(tree):
+    tmp_path, src = tree
+    allowlist = tmp_path / "allow.txt"
+    lint.baseline(allowlist, lint.lint_paths([str(src)], allowlist, tmp_path).new)
+    assert lint.lint_paths([str(src / "b.py")], allowlist, tmp_path).stale == []
+    assert lint.lint_paths([str(src / "a.py")], allowlist, tmp_path).stale == []
+
+
+def test_an_entry_for_a_deleted_file_is_stale_when_its_folder_is_linted(tree):
+    tmp_path, src = tree
+    allowlist = tmp_path / "allow.txt"
+    lint.baseline(allowlist, lint.lint_paths([str(src)], allowlist, tmp_path).new)
+    (src / "a.py").unlink()
+    assert len(lint.lint_paths([str(src)], allowlist, tmp_path).stale) == 1
+
+
+def test_the_sealed_file_is_never_linted(tmp_path, monkeypatch):
+    sealed = ROOT / "src" / "penna" / "permission" / "bash_policy.py"
+    assert lint.relative(sealed) in lint.SEALED_PATHS
+    assert all(lint.relative(f) != lint.relative(sealed) for f in lint.python_files([str(sealed.parent)]))
+
+
+def test_the_command_line_exits_1_on_a_new_violation_and_prints_file_line_rule(tree, capsys):
+    tmp_path, src = tree
+    code = lint.main([str(src), "--allowlist", str(tmp_path / "allow.txt")])
+    out = capsys.readouterr().out
+    assert code == 1 and "a.py:2: PL001" in out and out.rstrip().endswith("FAILED")
+    assert lint.main([str(src / "b.py"), "--allowlist", str(tmp_path / "allow.txt")]) == 0
+
+
+def test_list_rules_prints_every_rule(capsys):
+    assert lint.main(["--list-rules"]) == 0
+    out = capsys.readouterr().out
+    assert all(rule_id in out for rule_id in lint.RULES)
+
+
+def test_src_penna_has_no_new_violation_and_no_stale_allowlist_entry():
+    report = lint.lint_paths([str(ROOT / "src" / "penna")])
+    assert [str(v) for v in report.new] == []
+    assert [lint.stale_message(e) for e in report.stale] == []
+
+
+def _verify_labels(monkeypatch, mode):
+    spec = importlib.util.spec_from_file_location("verify_mod", ROOT / "scripts" / "verify.py")
+    verify = importlib.util.module_from_spec(spec)
+    sys.modules["verify_mod"] = verify
+    spec.loader.exec_module(verify)
+    ran = []
+    monkeypatch.setattr(verify, "_run", lambda label, cmd: ran.append((label, cmd)) or True)
+    monkeypatch.setattr(verify, "_changed_paths", lambda: [])
+    monkeypatch.setattr(verify, "_bash", lambda: "bash")
+    assert getattr(verify, mode)(*([False] if mode == "fast" else [])) is True
+    return ran
+
+
+@pytest.mark.parametrize("mode", ["fast", "full"])
+def test_verify_runs_the_lint_in_the_fast_loop_and_in_the_full_gate(monkeypatch, mode):
+    ran = _verify_labels(monkeypatch, mode)
+    assert [cmd for label, cmd in ran if label == "penna-lint"] == [[sys.executable, "scripts/penna_lint.py"]]
+
+
+def test_verify_reports_a_failing_lint_but_still_runs_the_tests(monkeypatch):
+    spec = importlib.util.spec_from_file_location("verify_mod2", ROOT / "scripts" / "verify.py")
+    verify = importlib.util.module_from_spec(spec)
+    sys.modules["verify_mod2"] = verify
+    spec.loader.exec_module(verify)
+    ran = []
+    monkeypatch.setattr(verify, "_run", lambda label, cmd: ran.append(label) or label != "penna-lint")
+    monkeypatch.setattr(verify, "_changed_paths", lambda: [])
+    assert verify.fast(False) is False
+    assert ran == ["penna-lint", "affected tests (testmon)"]

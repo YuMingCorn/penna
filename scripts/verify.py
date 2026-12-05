@@ -1,9 +1,9 @@
 """Run penna's tests: the fast loop while you change code, the full gate before you land.
 
-    python scripts/verify.py              fast: only the tests your change affects (pytest-testmon),
+    python scripts/verify.py              fast: penna-lint, then only the tests your change affects (pytest-testmon),
                                           plus tests/terminal when uncommitted changes touch src/penna/cli/
     python scripts/verify.py --terminal   fast, and always run tests/terminal
-    python scripts/verify.py --full       full gate: every test in parallel, then verify-penna selftest
+    python scripts/verify.py --full       full gate: penna-lint, every test in parallel, then verify-penna selftest
                                           and post-deploy. Land only after this passes.
 
 Exit code 0 when every step passed, 1 otherwise.
@@ -11,6 +11,8 @@ Exit code 0 when every step passed, 1 otherwise.
 Why tests/terminal is separate: those tests start penna in a subprocess, so testmon never sees the
 src/penna/cli/ code they run and does not select them for a cli change.
 Why --dist worksteal: the default scheduling stacks the slow tests on one worker (measured 50 s vs 31 s).
+Why penna-lint runs here and not only as a test: testmon reruns a test only when the code that test imports changes,
+and the lint test reads src/penna as data, so a change under src/penna would never reselect it.
 Why -rfE: a parallel run prints only a summary line; -rfE names the failing tests.
 """
 
@@ -63,11 +65,16 @@ def _run(label: str, cmd: list[str]) -> bool:
     return ok
 
 
+def _lint() -> bool:
+    return _run("penna-lint", [sys.executable, "scripts/penna_lint.py"])
+
+
 def fast(always_terminal: bool) -> bool:
+    ok = _lint()
     cmd = [*_pytest(), "--testmon"]
     if not (ROOT / ".testmondata").exists():
         cmd += _parallel()  # first run in a fresh checkout selects every test
-    ok = _run("affected tests (testmon)", cmd)
+    ok = _run("affected tests (testmon)", cmd) and ok
     cli = [p for p in _changed_paths() if p.startswith("src/penna/cli/")]
     if always_terminal or cli:
         why = "--terminal" if always_terminal else f"{len(cli)} changed file(s) under src/penna/cli/"
@@ -79,7 +86,8 @@ def fast(always_terminal: bool) -> bool:
 
 
 def full() -> bool:
-    ok = _run("full test suite", [*_pytest(), *_parallel(), "-rfE", "--durations=15"])
+    ok = _lint()
+    ok = _run("full test suite", [*_pytest(), *_parallel(), "-rfE", "--durations=15"]) and ok
     bash = _bash()
     if bash is None:
         print("=== verify-penna: FAILED (no bash found to run verify-penna/run_all.sh)")
