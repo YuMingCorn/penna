@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import secrets
+import stat
+import time
 from pathlib import Path
 
 PRIVATE_TEMP_MODE = 0o600
@@ -17,3 +19,40 @@ def sibling_temp(folder: Path, suffix: str = ".tmp") -> Path:
         except FileExistsError:
             continue
     raise FileExistsError(f"could not create a temporary file in {folder}")
+
+
+REPLACE_RETRIES = (0.05, 0.1, 0.2)
+
+
+def write_atomic(path: Path, data: bytes) -> None:
+    """既有檔案先寫同目錄暫存檔再 os.replace，寫到一半失敗時原檔不變。新檔、多重硬連結的檔案，以及 Windows 上
+    改名一直被拒（檔案被別的程式開著）時，退回原地覆寫。符號連結寫到它指向的檔案。"""
+    target = Path(os.path.realpath(path))
+    try:
+        st = target.stat()
+    except OSError:
+        target.write_bytes(data)
+        return
+    if st.st_nlink > 1:
+        target.write_bytes(data)
+        return
+    tmp = sibling_temp(target.parent)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, stat.S_IMODE(st.st_mode))
+        for delay in (*REPLACE_RETRIES, None):
+            try:
+                os.replace(tmp, target)
+                return
+            except PermissionError:
+                if delay is None:
+                    break
+                time.sleep(delay)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    tmp.unlink(missing_ok=True)
+    target.write_bytes(data)

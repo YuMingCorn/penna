@@ -17,6 +17,7 @@ from typing import Callable
 from .base import MAX_OUTPUT, Tool, ToolContext, _async, _rel, is_secret_env_name, obj, resolve_path
 from .documents import (BINARY_DOCUMENTS, MAX_TEXT_FILE_BYTES, DocumentError, decode_text, document_lines,
                         document_suffix, looks_binary)
+from ..utils.temp_files import write_atomic
 
 MAX_MATCHES = 200
 
@@ -162,7 +163,7 @@ def _write(args: dict, ctx: ToolContext) -> str:
         return refusal
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
+        write_atomic(p, content.replace("\n", os.linesep).encode("utf-8"))
     except OSError as e:
         return f"Error: {e}"
     _remember_mtime(ctx, p)
@@ -427,7 +428,7 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
             n_rep = len(use3)
             note = "matched after adjusting indentation; new_string was re-indented to match"
     try:
-        p.write_bytes(result.encode("utf-8"))
+        write_atomic(p, result.encode("utf-8"))
     except OSError as e:
         return f"Error: {e}"
     _remember_mtime(ctx, p)

@@ -86,10 +86,10 @@ async def test_edit_reports_write_failure_without_changing_file(tmp_path, monkey
     target = tmp_path / "a.txt"
     target.write_text("hello\n", encoding="utf-8")
 
-    def refuse(self, data):
+    def refuse(path, data):
         raise PermissionError("read-only file system")
 
-    monkeypatch.setattr(Path, "write_bytes", refuse)
+    monkeypatch.setattr(files_mod, "write_atomic", refuse)
     out = await _run("Edit", {"file_path": "a.txt", "old_string": "hello", "new_string": "bye"}, _ctx(tmp_path))
     monkeypatch.undo()
     assert out.startswith("Error:") and "read-only file system" in out
