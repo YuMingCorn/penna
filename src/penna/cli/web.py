@@ -81,6 +81,15 @@ _REASONS = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 4
             409: "Conflict", 413: "Payload Too Large", 500: "Internal Server Error"}
 
 
+def content_length_of(headers: dict[str, str]) -> int:
+    if "transfer-encoding" in headers:
+        raise HttpError(400, "Transfer-Encoding is not supported, send a Content-Length")
+    raw = headers.get("content-length", "0")
+    if not (raw.isascii() and raw.isdigit()):
+        raise HttpError(400, "bad Content-Length")
+    return int(raw)
+
+
 async def read_request(reader: asyncio.StreamReader) -> Request | None:
     try:
         head = await reader.readuntil(b"\r\n\r\n")
@@ -98,11 +107,8 @@ async def read_request(reader: asyncio.StreamReader) -> Request | None:
         if ":" in line:
             k, v = line.split(":", 1)
             headers[k.strip().lower()] = v.strip()
-    try:
-        length = int(headers.get("content-length", "0") or 0)
-    except ValueError as e:
-        raise HttpError(400, "bad Content-Length") from e
-    if length < 0 or length > MAX_BODY_BYTES:
+    length = content_length_of(headers)
+    if length > MAX_BODY_BYTES:
         raise HttpError(413, f"檔案或內容超過 {MAX_BODY_BYTES // (1024 * 1024)} MB，請改用較小的檔案")
     body = await reader.readexactly(length) if length else b""
     url = urlsplit(target)

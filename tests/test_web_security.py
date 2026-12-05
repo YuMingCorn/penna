@@ -13,7 +13,7 @@ from penna.cli.web import HttpError, plain_file_name
 from penna.runtime import events as ev
 
 from .fake import call, text
-from .test_web import lines, running  # noqa: F401
+from .test_web import lines, raw, running  # noqa: F401
 
 
 async def stream_ask(client: httpx.AsyncClient, on_event, prompt: str = "寫檔") -> list[dict]:
@@ -186,3 +186,33 @@ def test_superscript_device_names_are_not_file_names(name):
 @pytest.mark.parametrize("name", ["COM", "COM10.txt", "LPT.txt", "COM¹a.txt", "xCOM¹.txt", "報表.txt"])
 def test_names_that_only_look_like_devices_are_file_names(name):
     assert plain_file_name(name) == name
+
+
+def upload_request(app: WebApp, *extra_headers: str, body: bytes = b"0123456789") -> bytes:
+    head = ["POST /upload HTTP/1.1", f"Host: 127.0.0.1:{app.port}", f"X-Penna-Token: {app.token}", "X-Filename: n.txt",
+            *extra_headers]
+    return "\r\n".join(head).encode("latin-1") + b"\r\n\r\n" + body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("length", ["1_0", "+10", "-0", "-10", "1 0", "0x0a", "10.0", ""])
+async def test_content_length_must_be_ascii_digits(running, length):
+    app, _client = await running()
+    response = await raw(app, upload_request(app, f"Content-Length: {length}"))
+    assert b" 400 " in response
+    assert not (app.workdir / "n.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_plain_content_length_still_uploads(running):
+    app, _client = await running()
+    assert b" 200 " in await raw(app, upload_request(app, "Content-Length: 10"))
+    assert (app.workdir / "n.txt").read_bytes() == b"0123456789"
+
+
+@pytest.mark.asyncio
+async def test_a_chunked_upload_is_refused_instead_of_stored_empty(running):
+    app, _client = await running()
+    response = await raw(app, upload_request(app, "Transfer-Encoding: chunked", body=b"a\r\n0123456789\r\n0\r\n\r\n"))
+    assert b" 400 " in response
+    assert not (app.workdir / "n.txt").exists()
