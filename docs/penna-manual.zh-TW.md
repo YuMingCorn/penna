@@ -6,9 +6,6 @@
 - 不使用 LangGraph；模型層直接用 httpx 讀 chat completions 的 SSE 串流（不用 openai SDK），可直接取得 Qwen 的 `reasoning_content`。
 - 工具名稱與權限規則語法沿用 Claude Code；penna 的設定、Skill 與說明檔都放在 `.agent/`。
 
-| 文件 | 內容 |
-|---|---|
-
 ---
 
 ## 需求

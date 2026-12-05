@@ -18,7 +18,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _tracked(suffix: str) -> list[Path]:
-    r = subprocess.run(["git", "ls-files", "-z", f"*{suffix}"], cwd=ROOT, capture_output=True)
+    try:
+        r = subprocess.run(["git", "ls-files", "-z", f"*{suffix}"], cwd=ROOT, capture_output=True)
+    except OSError:
+        pytest.skip("git is not installed")
     if r.returncode != 0:
         pytest.skip("not a git checkout")
     return [ROOT / p for p in r.stdout.decode("utf-8").split("\0") if p and (ROOT / p).is_file()]
