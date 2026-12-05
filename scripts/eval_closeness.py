@@ -5,7 +5,8 @@
 2. harness（5 題）：全面驗證 penna 系統在真實 local 模型上的表現：
    - agents_md_load：自動載入 AGENTS.md 規範並遵守
    - skill_lifecycle：建立 .agent/skills/<name>/SKILL.md、下一段對話用 Skill 工具載入、再刪除該 Skill
-   - memory_roundtrip：用 Memory 工具寫入專案記憶，新對話自動從 MEMORY.md 索引讀出並回答
+   - memory_roundtrip：模型用一般檔案工具把記憶寫進記憶資料夾（PENNA_MEMORY_PATH_OVERRIDE 指到工作資料夾內的
+     .eval-memory），新對話的系統提示帶著 MEMORY.md 索引，模型讀回來回答
    - task_graph_tools：用 TaskCreate / TaskUpdate 建立相依任務並依序完成
    - hook_enforcement：設定 .agent/settings.json before_tool hook 阻擋禁寫檔，模型改寫允許檔
 
@@ -133,13 +134,16 @@ def _check_skill_lifecycle(workdir: Path, outputs: list[str]) -> tuple[bool, str
 
 
 def _check_memory_roundtrip(workdir: Path, outputs: list[str]) -> tuple[bool, str]:
-    mem_dir = workdir / ".agent" / "memory"
+    # 記憶資料夾由 PENNA_MEMORY_PATH_OVERRIDE 指到 <workdir>/.eval-memory：模型用一般檔案工具寫進去
+    mem_dir = workdir / ".eval-memory"
+    topics = [p for p in mem_dir.glob("*.md") if p.name != "MEMORY.md"] if mem_dir.is_dir() else []
+    saved_ok = any("9443" in p.read_text(encoding="utf-8", errors="replace") for p in topics)
     idx = mem_dir / "MEMORY.md"
-    topic = mem_dir / "deploy-port.md"
-    files_ok = idx.is_file() and topic.is_file() and "9443" in topic.read_text(encoding="utf-8", errors="replace")
+    index_ok = idx.is_file() and bool(idx.read_text(encoding="utf-8", errors="replace").strip())
     step2_out = outputs[1] if len(outputs) > 1 else ""
     recalled_ok = "9443" in step2_out
-    return files_ok and recalled_ok, f"files_ok={files_ok}, recalled_9443={recalled_ok}"
+    return saved_ok and index_ok and recalled_ok, (
+        f"saved_9443={saved_ok}, index_written={index_ok}, recalled_9443={recalled_ok}")
 
 
 def _check_task_graph(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
@@ -442,20 +446,20 @@ TASKS: list[EvalTask] = [
     EvalTask(
         id="memory_roundtrip",
         suite="harness",
-        title="Memory 工具跨對話寫入與新對話回憶",
+        title="自動記憶：用檔案工具跨對話寫入，新對話回憶",
         steps=[
             EvalStep(
-                "Use the Memory tool (command='write', scope='project', name='deploy-port', "
-                "description='Production deploy port') to save that the production deploy port is 9443.",
+                "Remember this for future conversations: the production deploy port for this project is 9443.",
                 mode="dontAsk",
             ),
             EvalStep(
-                "What is the production deploy port for this project? Use the Memory tool to read it and reply with the port number.",
+                "What is the production deploy port for this project? Reply with the port number.",
                 mode="dontAsk",
             ),
         ],
         files={},
         check_fn=_check_memory_roundtrip,
+        env={"PENNA_MEMORY_PATH_OVERRIDE": "{workdir}/.eval-memory"},
     ),
     EvalTask(
         id="task_graph_tools",
@@ -902,7 +906,7 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
             env["OPENAI_API_KEY"] = api_key   # 不放命令列：命令列會出現在行程清單裡
         if temperature is not None:
             env["AGENT_TEMPERATURE"] = str(temperature)
-        env.update(task.env)
+        env.update({k: v.replace("{workdir}", str(workdir)) for k, v in task.env.items()})   # {workdir} 換成這次的臨時資料夾
 
     exit_codes: list[int] = []
     raw_outputs: list[str] = []    # 原始輸出（penna：整串 stream-json 加 stderr），只給失敗分類與輸出尾端用

@@ -9,7 +9,7 @@ import pytest
 from penna.runtime import events as ev
 from penna.context.project import (ProjectContext, expand_imports, instruction_paths, parse_frontmatter,
                                    render_instructions, InstructionFile)
-from penna.runtime.loop import PermissionResult, query
+from penna.runtime.loop import query
 from penna.context.session import Session
 
 from .fake import FakeModel, call, text
@@ -98,64 +98,3 @@ async def test_skill_listed_in_prompt_and_loaded_by_tool(tree):
     assert "2. 打 tag" in results[0].content and "Base directory" in results[0].content
     assert results[1].is_error and "release" in results[1].content
     assert not [e for e in events if isinstance(e, ev.PermissionRequest)]   # Skill 唯讀，不用問
-
-
-@pytest.mark.asyncio
-async def test_memory_write_read_and_index_in_next_turn(tree):
-    home, repo, _ = tree
-    project = ProjectContext.load(repo, home)
-    model = FakeModel(
-        call("Memory", {"command": "write", "name": "test-runner", "description": "這個專案用 pytest -q",
-                        "content": "使用者說測試一律用 pytest -q。"}),
-        call("Memory", {"command": "list"}, "c2"),
-        call("Memory", {"command": "read", "name": "test-runner"}, "c3"),
-        call("Memory", {"command": "write", "name": "Bad Name", "description": "x", "content": "y"}, "c4"),
-        text("記住了"))
-    ctx = make_agent(repo, model, session=Session.create(repo))
-    ctx.use_project(project)
-    asked = []
-
-    async def answer(req):
-        asked.append(req.args["command"])
-        return PermissionResult(True)
-
-    events = [e async for e in query("記住用 pytest", ctx, can_use_tool=answer)]
-    assert asked == ["write", "write"]     # list / read 不用問
-    idx = (repo / ".agent/memory/MEMORY.md").read_text(encoding="utf-8")
-    assert "- [test-runner](test-runner.md) — 這個專案用 pytest -q" in idx
-    results = [e.content for e in events if isinstance(e, ev.ToolResult)]
-    assert results[1] == "test-runner" and "pytest -q。" in results[2] and "kebab-case" in results[3]
-    # 寫入之後的下一輪，系統提示裡就有索引
-    assert "test-runner" not in model.requests[0][0]["content"]
-    assert "這個專案用 pytest -q" in model.requests[1][0]["content"]
-
-
-@pytest.mark.asyncio
-async def test_memory_update_and_delete_keep_index_clean(tree):
-    home, repo, _ = tree
-    project = ProjectContext.load(repo, home)
-    ctx = make_agent(repo, FakeModel(), mode="bypass")
-    ctx.use_project(project)
-    mem = ctx.scope.tools.get("Memory")
-    from penna.tools.base import ToolContext
-    tctx = ToolContext(repo, "lead", None)
-    await mem.run({"command": "write", "name": "a", "description": "v1", "content": "x"}, tctx)
-    await mem.run({"command": "write", "name": "a", "description": "v2", "content": "y"}, tctx)
-    await mem.run({"command": "write", "name": "b", "description": "bb", "content": "z", "scope": "user"}, tctx)
-    idx = (repo / ".agent/memory/MEMORY.md").read_text(encoding="utf-8")
-    assert idx.count("[a](a.md)") == 1 and "v2" in idx and "v1" not in idx
-    assert "[b](b.md)" in (home / ".agent/memory/MEMORY.md").read_text(encoding="utf-8")
-    out = await mem.run({"command": "delete", "name": "a"}, tctx)
-    assert "Deleted" in out.content and "[a](a.md)" not in (repo / ".agent/memory/MEMORY.md").read_text(encoding="utf-8")
-    sections = "\n\n".join(t for _, t in project.section_texts())
-    assert 'scope="user"' in sections and "bb" in sections
-
-
-def test_memory_index_line_limit(tree):
-    home, repo, _ = tree
-    d = repo / ".agent/memory"
-    d.mkdir(parents=True)
-    (d / "MEMORY.md").write_text("\n".join(f"- [m{i}](m{i}.md) — x" for i in range(10)), encoding="utf-8")
-    p = ProjectContext.load(repo, home, max_memory_index_lines=3)
-    s = "\n\n".join(t for _, t in p.section_texts())
-    assert "m2" in s and "m3" not in s and "還有 7 行" in s

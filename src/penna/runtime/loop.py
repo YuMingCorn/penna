@@ -135,25 +135,29 @@ def install_hook_runners(agent: Agent) -> None:
 async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Event]]:
     """有記憶時才挑出和這次輸入相關的幾則，回傳 <selected-memories> 區塊與 MemorySelected 事件。
     有模型池時用 classifier 角色挑；沒有時只用關鍵字評分，不多打一次模型。
-    agent.config.memory_select 是 false 時整段略過（連 always_load 的也不送）：模型看系統提示裡的記憶索引，要全文自己讀。"""
-    if not agent.config.memory_select:
-        return "", []
+    自動記憶關閉或 agent.config.memory_select 是 false 時整段略過：模型看系統提示裡的記憶索引，要全文自己讀。
+    每次請求開始時重新掃描標題：模型上一輪可能剛用 Write 存了新的記憶。"""
     project = agent.services.project
-    entries = list(getattr(project, "memories", None) or []) if project is not None else []
-    if not entries or not prompt.strip():
+    layout = getattr(project, "memory_layout", None)
+    if not agent.config.memory_select or project is None or (layout is not None and not layout.enabled):
+        return "", []
+    headers = await asyncio.to_thread(project.rescan_memories)
+    if not headers or not prompt.strip():
         return "", []
     from ..context.memory import render_selected_memories, select_relevant_memories
     pool = agent.services.model_pool
     model = pool.failover(pool.for_role("classifier"), role="classifier") if pool is not None else None
-    selection = await select_relevant_memories(entries, prompt,
+    selection = await select_relevant_memories(list(headers), prompt,
                                                traced(model, agent.scope.session, "memory_select", agent.scope.name))
-    picked, method = selection.entries, selection.method
+    picked, method = selection.headers, selection.method
     if not picked or method == "none":
         return "", []
+    block = render_selected_memories(picked, layout)
+    if not block:
+        return "", []
     agent.scope.usage.count("memories_selected", len(picked))
-    block = render_selected_memories(picked)
-    memories = [{"scope": m.scope, "slug": m.slug, "name": m.name, "path": str(m.path)} for m in picked]
-    return block, [ev.MemorySelected(memories=memories, candidates=len(entries), method=method)]
+    memories = [{"scope": m.ownership, "slug": m.rel, "name": m.name, "path": str(m.path)} for m in picked]
+    return block, [ev.MemorySelected(memories=memories, candidates=len(headers), method=method)]
 
 
 class _Tokens:

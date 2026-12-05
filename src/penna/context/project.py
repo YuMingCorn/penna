@@ -1,6 +1,6 @@
-"""專案上下文：專案說明檔（.agent/AGENTS.md / AGENTS.md / agent.md）、Skill、記憶索引。
+"""專案上下文：專案說明檔（.agent/AGENTS.md / AGENTS.md / agent.md）、Skill、記憶。
 
-都在系統提示裡出現，順序：專案說明檔 → 可用 Skill 清單 → 記憶索引。
+都在系統提示裡出現，順序：專案說明檔 → 可用 Skill 清單 → 記憶。
 
 專案說明檔
   讀取順序（後讀的優先）：~/.agent/AGENTS.md，
@@ -15,18 +15,14 @@ Skill
   系統提示只放名稱與描述，全文由 Skill 工具載入。
 
 記憶
-  三層：使用者層 ~/.agent/memory/、專案層 <repo 根>/.agent/memory/、團隊層（AGENT_TEAM_MEMORY_DIR 或
-  <repo 根>/.agent/team-memory/，通常是指向共用目錄的 symlink）。一個主題一個 .md，加上索引 MEMORY.md。
-  repo 根 = 從工作目錄往上找到第一個有 .git 的祖先（git_repo_root）：從子資料夾啟動也看到同一份記憶；
-  git worktree（.git 是檔案）指回主 repo 的根，所以共用主 repo 的記憶；不在 repo 裡就是工作目錄。
-  索引合計最多 AGENT_MEMORY_INDEX_MAX_LINES（預設 200）行放進系統提示；每次組系統提示都重讀，
-  所以 Memory 工具寫入後下一輪就看得到。啟動時另外掃描各主題的 frontmatter（見 context/memory.py），
+  每個專案一個資料夾，在使用者設定資料夾底下（見 context/memory.py）：索引 MEMORY.md 加上一個主題一個 .md。
+  系統提示放一段固定說明（資料夾路徑、四種類型、怎麼存）加索引內容（200 行與 25 KB 上限）；每次組系統提示都重讀索引，
+  所以模型用 Write / Edit 改過之後下一輪就看得到。啟動時另外掃描各主題檔的前 30 行（標題），
   供依使用者輸入挑選相關記憶。
 """
 
 from __future__ import annotations
 
-import os
 import re
 import sys
 from collections.abc import Iterable
@@ -35,7 +31,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .memory import MemoryEntry
+    from .memory import MemoryHeader, MemoryLayout
     from .skill_usage import SkillUse
 
 INSTRUCTION_NAMES = (".agent/AGENTS.md", "AGENTS.md", "agent.md")
@@ -323,9 +319,6 @@ def render_skills(skills: dict[str, Skill], *, platform: str | None = None,
     return "\n".join(lines)
 
 
-TEAM_MEMORY_ENV = "AGENT_TEAM_MEMORY_DIR"
-
-
 def _main_repo_root(dotgit: Path) -> Path:
     """.git 是檔案（git worktree 或 submodule）：照 gitdir 與 commondir 找到主 repo 的根。
     worktree 的 gitdir 是 <主>/.git/worktrees/<名>，裡面的 commondir 指回 <主>/.git，根就是它的上一層。
@@ -362,9 +355,10 @@ def git_repo_root(workdir: Path | str) -> Path:
     return start
 
 
-def memory_root(workdir: Path | str, home: Path | str | None = None) -> Path:
-    """專案層與團隊層記憶所在的根：git repo 根。不在 repo 裡就是工作目錄；根剛好是家目錄（dotfiles repo）時
-    專案層會和使用者層撞成同一個資料夾，也退回工作目錄。根就是工作目錄時原樣回傳傳入的路徑。"""
+def guard_root(workdir: Path | str, home: Path | str | None = None) -> Path:
+    """權限引擎在工作資料夾之外另外保護 .agent/、.git 與專案說明檔的根：git repo 根（從子資料夾啟動時，
+    repo 根的 .agent/ 與 AGENTS.md 也會被 penna 讀進來）。不在 repo 裡就是工作目錄；根剛好是家目錄（dotfiles repo）時
+    整個家目錄都變成受保護範圍，所以也退回工作目錄。根就是工作目錄時原樣回傳傳入的路徑。"""
     here = Path(workdir).resolve()
     root = git_repo_root(here)
     home_dir = Path(home) if home is not None else Path.home()
@@ -375,89 +369,38 @@ def memory_root(workdir: Path | str, home: Path | str | None = None) -> Path:
     return Path(workdir) if root == here or at_home else root
 
 
-def team_memory_dir(workdir: Path, team_dir: Path | str | None = None, root: Path | None = None) -> Path:
-    """團隊層記憶目錄：明確指定 > 環境變數 AGENT_TEAM_MEMORY_DIR > <repo 根>/.agent/team-memory（root 是 memory_root）。
-    回傳設定的路徑本身（可能是 symlink）；掃描時才安全地解析。"""
-    raw = team_dir or os.environ.get(TEAM_MEMORY_ENV, "").strip()
-    if raw:
-        return Path(raw).expanduser()
-    return Path(root if root is not None else memory_root(workdir)) / ".agent" / "team-memory"
-
-
-def memory_dirs(workdir: Path, home: Path | None = None, team_dir: Path | str | None = None,
-                root: Path | None = None) -> dict[str, Path]:
-    """三層記憶目錄（順序即優先度由低到高）：user → project → team。project 與 team 在 repo 根
-    （root 沒給就現場找：memory_root）；ProjectContext 載入時只找一次，之後每次組系統提示都不再走訪檔案系統。"""
-    home = Path(home) if home is not None else Path.home()
-    root = Path(root) if root is not None else memory_root(workdir, home)
-    return {"user": home / ".agent" / "memory", "project": root / ".agent" / "memory",
-            "team": team_memory_dir(workdir, team_dir, root)}
-
-
-def render_memory_index(dirs: dict[str, Path], max_lines: int) -> str:
-    sections, used = [], 0
-    for scope, d in dirs.items():
-        idx = d / "MEMORY.md"
-        try:
-            if not idx.is_file():
-                continue
-            lines = [ln for ln in idx.read_text(encoding="utf-8-sig", errors="replace").splitlines() if ln.strip()]
-        except OSError:
-            continue
-        room = max_lines - used
-        if room <= 0:
-            break
-        shown = lines[:room]
-        used += len(shown)
-        more = f"\n（還有 {len(lines) - len(shown)} 行未顯示，用 Memory 工具 list 查看）" if len(lines) > len(shown) else ""
-        sections.append(f'<memory-index scope="{scope}" dir="{d}">\n' + "\n".join(shown) + more + "\n</memory-index>")
-    if not sections:
-        return ""
-    return ("<memory>\n以下是記憶索引（每個主題一個檔案）。需要內文時用 Memory 工具 read；"
-            "學到值得跨對話保存的事實（使用者偏好、專案決策、環境資訊）時用 Memory 工具 write。\n"
-            + "\n".join(sections) + "\n</memory>")
-
-
 @dataclass
 class ProjectContext:
     workdir: Path
     home: Path = field(default_factory=Path.home)
     max_instruction_chars: int = 12_000
-    max_memory_index_lines: int = 200
     instructions: list[InstructionFile] = field(default_factory=list)
     skills: dict[str, Skill] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
-    team_dir: Path | None = None
-    memories: list["MemoryEntry"] = field(default_factory=list)
+    memories: list["MemoryHeader"] = field(default_factory=list)   # 記憶資料夾裡各主題檔的標題（rescan_memories 更新）
     skill_paths: tuple[Path, ...] = ()
     stamp: tuple[tuple[str, int], ...] = ()
-    memory_root: Path | None = None   # 專案層與團隊層記憶的根（git repo 根）；載入時決定，不填就現場找
-
-    def __post_init__(self) -> None:
-        if self.memory_root is None:
-            self.memory_root = memory_root(self.workdir, self.home)
+    memory_layout: "MemoryLayout | None" = None   # None = 沒有記憶（手動建立的 ProjectContext）；load 一定會填
 
     @classmethod
     def load(cls, workdir: Path, home: Path | None = None, max_instruction_chars: int = 12_000,
-             max_memory_index_lines: int = 200, team_dir: Path | str | None = None,
-             skill_paths: Iterable[Path | str] = ()) -> "ProjectContext":
-        from .memory import scan_memory_dirs
+             skill_paths: Iterable[Path | str] = (), memory_layout: "MemoryLayout | None" = None) -> "ProjectContext":
+        """memory_layout 沒給時用預設的解析（環境變數與預設資料夾；PENNA_DISABLE_AUTO_MEMORY 設了就關）。"""
+        from .memory import is_auto_memory_enabled, resolve_layout, scan_headers
 
         workdir, home = Path(workdir).resolve(), Path(home or Path.home())
         extra = tuple(Path(p).expanduser() for p in skill_paths)
         skills, errors = discover_skills(workdir, home, extra)
-        team = Path(team_dir) if team_dir else None
-        root = memory_root(workdir, home)
-        memories = scan_memory_dirs(memory_dirs(workdir, home, team, root), errors)
-        ctx = cls(workdir, home, max_instruction_chars, max_memory_index_lines,
-                  load_instructions(workdir, home), skills, errors, team, memories, extra, memory_root=root)
+        layout = memory_layout or resolve_layout(workdir, enabled=is_auto_memory_enabled())
+        ctx = cls(workdir, home, max_instruction_chars, load_instructions(workdir, home), skills, errors,
+                  scan_headers(layout), extra, memory_layout=layout)
         ctx.stamp = ctx.source_stamp()
         return ctx
 
     def reloaded(self) -> "ProjectContext":
-        """用同樣的設定重新讀一次（說明檔、Skill、記憶）。"""
-        return ProjectContext.load(self.workdir, self.home, self.max_instruction_chars, self.max_memory_index_lines,
-                                   self.team_dir, self.skill_paths)
+        """用同樣的設定重新讀一次（說明檔、Skill、記憶標題）。"""
+        return ProjectContext.load(self.workdir, self.home, self.max_instruction_chars, self.skill_paths,
+                                   self.memory_layout)
 
     def source_stamp(self) -> tuple[tuple[str, int], ...]:
         """說明檔與 SKILL.md 的 (路徑, 修改時間)。只做 stat，不讀內容。"""
@@ -473,10 +416,6 @@ class ProjectContext:
 
     def is_stale(self) -> bool:
         return self.source_stamp() != self.stamp
-
-    @property
-    def memory_dirs(self) -> dict[str, Path]:
-        return memory_dirs(self.workdir, self.home, self.team_dir, self.memory_root)
 
     def find_skill(self, name: str) -> Skill | None:
         """依名稱找 Skill：先找完全相同的名稱，再找忽略大小寫後唯一符合的那一個。"""
@@ -501,13 +440,13 @@ class ProjectContext:
 
         return read_totals(self.skill_usage_file(source))
 
-    def rescan_memories(self) -> list["MemoryEntry"]:
-        """重新掃描三層記憶（Memory 工具寫入或刪除後呼叫）；同樣的警告不重複記錄。"""
-        from .memory import scan_memory_dirs
+    def rescan_memories(self) -> list["MemoryHeader"]:
+        """重新掃描記憶資料夾的標題（每次最上層請求開始時呼叫：模型可能剛用 Write 存了新的）。
+        沒有記憶設定（手動建立、沒有 layout）時維持原樣。"""
+        from .memory import scan_headers
 
-        found: list[str] = []
-        self.memories = scan_memory_dirs(self.memory_dirs, found)
-        self.errors.extend(e for e in found if e not in self.errors)
+        if self.memory_layout is not None:
+            self.memories = scan_headers(self.memory_layout)
         return self.memories
 
     def section_texts(self, tool_names: Iterable[str] | None = None) -> list[tuple[str, str]]:
@@ -522,9 +461,11 @@ class ProjectContext:
         skills = render_skills(self.skills, tool_names=names)
         if skills:
             out.append((f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
-        memory = render_memory_index(self.memory_dirs, self.max_memory_index_lines)
-        if memory:
-            out.append(("記憶索引", memory))
+        layout = self.memory_layout
+        if layout is not None and layout.enabled:
+            from .memory import load_index, memory_prompt_section
+
+            out.append(("記憶", memory_prompt_section(layout, load_index(layout))))
         return out
 
     def instruction_sizes(self) -> list[tuple[str, str]]:

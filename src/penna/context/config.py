@@ -198,7 +198,6 @@ class Config:
     compact_summary_tokens: int = 100_000  # 同上
     max_query_tokens: int = 0
     instruction_max_chars: int = 12_000
-    memory_index_max_lines: int = 200
     task_list: str = "default"
     task_reminder_turns: int = 3
     subagent_max_turns: int = 50
@@ -217,6 +216,9 @@ class Config:
     compact_threshold: float = 0.8
     compact_clear_ratio: float = 0.5
     memory_select: bool = True   # 登記表的列（local 預設）：每次請求前挑出相關記憶；關掉就只留系統提示裡的記憶索引
+    auto_memory: bool = True         # 自動記憶總開關；PENNA_DISABLE_AUTO_MEMORY=1 一律關（見 context/memory.is_auto_memory_enabled）
+    team_memory: bool = False        # 也讀寫記憶資料夾底下的 team/（AGENT_TEAM_MEMORY）
+    memory_daily_log: bool = False   # 長期運作模式：只往 logs/ 附加（AGENT_MEMORY_DAILY_LOG）
     repetition_guard: bool = True
     inline_tool_calls: bool = True   # 把文字裡的 <tool_call>…</tool_call> 當工具呼叫（本機模型的補救）
     edit_reindent: bool = True       # Edit 找不到時，容許整段縮排位移再比對（本機模型的補救）
@@ -253,7 +255,9 @@ class Config:
             show_thinking=env_bool("AGENT_SHOW_THINKING", True),
             max_query_tokens=env_int("AGENT_MAX_QUERY_TOKENS", 0),
             instruction_max_chars=env_int("AGENT_INSTRUCTION_MAX_CHARS", 12_000),
-            memory_index_max_lines=env_int("AGENT_MEMORY_INDEX_MAX_LINES", 200),
+            auto_memory=not env_bool("PENNA_DISABLE_AUTO_MEMORY", False),
+            team_memory=env_bool("AGENT_TEAM_MEMORY", False),
+            memory_daily_log=env_bool("AGENT_MEMORY_DAILY_LOG", False),
             task_list=env_str("AGENT_TASK_LIST", "default"),
             subagent_max_turns=env_int("AGENT_SUBAGENT_MAX_TURNS", 50),
             browser=env_bool("AGENT_BROWSER", True),
@@ -309,7 +313,7 @@ PROFILE_REGISTRY: dict[str, ProfileRow] = {
     "compact_clear_tokens": ProfileRow(64_000, 0, "AGENT_COMPACT_CLEAR_TOKENS"),
     "compact_summary_tokens": ProfileRow(100_000, 0, "AGENT_COMPACT_SUMMARY_TOKENS"),
     # 每次請求前挑記憶（有模型池時是多打一次 classifier 角色的模型，要等它回來才送出主請求），挑到的內文放進使用者訊息，
-    # 每次都不同、前綴快取用不上。前沿模型不需要：系統提示裡已有記憶索引，要看全文自己用 Memory 工具讀
+    # 每次都不同、前綴快取用不上。前沿模型不需要：系統提示裡已有記憶索引，要看全文自己用 Read 讀
     "memory_select": ProfileRow(True, False, "AGENT_MEMORY_SELECT"),
 }
 

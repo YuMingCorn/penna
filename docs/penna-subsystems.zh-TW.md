@@ -209,20 +209,14 @@ penna 只實作 MCP 的工具部分，沒有實作 resources 與 prompts。
 
 | 機制 | 存什麼 | 什麼時候進入上下文 | 程式碼 |
 |---|---|---|---|
-| 長期記憶 | 一個主題一個 `.md`，加上索引 `MEMORY.md` | 索引每次組系統提示都重讀；每個請求開始時，請模型從目錄挑出相關的主題全文 | `context/memory.py`、`tools/project.py`（`Memory` 工具） |
+| 長期記憶 | 一個主題一個 `.md`，加上索引 `MEMORY.md` | 索引每次組系統提示都重讀；每個請求開始時，請模型從目錄挑出相關的主題全文 | `context/memory.py`（模型用一般檔案工具讀寫） |
 | 專案說明檔 | 先讀 `~/.agent/AGENTS.md`，再從檔案系統根目錄一路讀到工作目錄，每一層讀 `.agent/AGENTS.md`、`AGENTS.md`、`agent.md`；衝突時越深的目錄優先 | 每次組系統提示 | `context/project.py` |
 | 上下文壓縮 | 摘要與保留的最近幾輪 | 上下文超過門檻時 | `context/compact.py` |
 | 對話事件日誌 | 每則訊息、檢查點、工具開始與結束、用量 | `--continue`、`--resume`、`/resume` 接續時重播 | `context/session.py` |
 
-**長期記憶的三層**：
+**長期記憶放在哪裡**：每個專案一個資料夾，`~/.penna/projects/<專案路徑的代號>/memory/`（可用 `PENNA_MEMORY_PATH_OVERRIDE` 或受信任的 settings `autoMemoryDirectory` 改位置）。開 `AGENT_TEAM_MEMORY` 後多一個 `team/` 子資料夾，是團隊共用的記憶。
 
-| 層 | 位置 |
-|---|---|
-| 使用者層 | `~/.agent/memory/` |
-| 專案層 | `<repo 根>/.agent/memory/` |
-| 團隊層 | `AGENT_TEAM_MEMORY_DIR`，或 `<repo 根>/.agent/team-memory/`（通常是指向共用資料夾的連結） |
-
-「repo 根」是從工作目錄往上找到的第一個有 `.git` 的資料夾，所以從子資料夾啟動也看到同一份記憶。挑選時，frontmatter 標了 `always_load` 的主題一律帶上；其他的請模型挑，模型失敗就退回關鍵字比對。
+「專案」是從工作目錄往上找到的第一個有 `.git` 的資料夾，所以從子資料夾啟動、或在 git worktree 裡啟動，都看到同一份記憶。每個主題檔的 frontmatter 有 `name`、`description`、`type`（`user`、`feedback`、`project`、`reference`），掃描只讀前 30 行。挑選時請模型從目錄挑出相關的主題，模型失敗就退回關鍵字比對。舊的 `.agent/memory/` 與 `~/.agent/memory/` 不會被讀取，啟動時若仍有檔案會提示一行，要自己搬。
 
 **三層壓縮**：
 

@@ -23,7 +23,6 @@ Bash 複合指令（&& ; | ||）會拆段：deny/ask 任一段命中即生效，
 規則層永遠優先於模式；合併 worktree（NO_ALWAYS_KINDS）在任何模式下都要使用者親自確認。
 讀取 .env 或 .env.*（Read／Grep 指向它，或 Bash 指令提到它；.env.example、.env.sample、.env.template 除外）
 和修改受保護的檔案一樣：「一律允許」與 auto 分類器都不涵蓋，bypassPermissions 與 dontAsk 照舊放行。
-寫入或刪除使用者層級記憶（Memory 的 scope=user，所有專案共用）同樣如此；這類呼叫由工具的 guard_reason 指定。
 """
 
 from __future__ import annotations
@@ -38,7 +37,7 @@ from pathlib import Path, PurePath
 from typing import Callable, Literal, Protocol
 
 from ..context.config import USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, user_config_dir
-from ..context.project import memory_root
+from ..context.project import guard_root
 from ..tools.base import Tool, is_secret_env_name
 from ..tools.web import url_host
 from .bash_policy import (
@@ -474,8 +473,8 @@ class PermissionEngine:
         """改了會改變 penna 自己的行為或之後會執行的檔案：.agent/（設定、記住的 Bash 規則、信任、MCP、skills、
         記憶、對話紀錄與任務都會被 penna 讀回來）、任何 .git（hooks、gitlink）、.env、專案說明檔。
         .agent/ 底下只有 worktrees/（worktree 任務在裡面改檔）與 plans/ 是一般檔案；新的子資料夾預設受保護。
-        工作資料夾外看兩處：git repo 根（從子資料夾啟動時，專案記憶與 .agent/ 設定在那裡，見 context/project.py
-        memory_root）、家目錄的 ~/.agent/（使用者層級的設定、記憶、skills、AGENTS.md），以及使用者設定資料夾
+        工作資料夾外看兩處：git repo 根（從子資料夾啟動時，repo 根的 .agent/ 與 AGENTS.md 也會被讀進來，見 context/project.py
+        guard_root）、家目錄的 ~/.agent/（使用者層級的設定、skills、AGENTS.md），以及使用者設定資料夾
         （~/.penna 或 PENNA_HOME：金鑰與信任清單）；其他地方本來就會詢問。"""
         path = tool.target_path(args, at.workdir)
         if path is None:
@@ -483,7 +482,7 @@ class PermissionEngine:
         # 使用者設定資料夾（~/.penna 或 PENNA_HOME）：放金鑰的 .env 與信任清單。要先比，PENNA_HOME 可能就在工作資料夾裡面
         if _is_prefix(_word_parts(str(user_config_dir().resolve())), _word_parts(str(path))):
             return True
-        for base in dict.fromkeys((at.workdir.resolve(), memory_root(at.workdir).resolve())):
+        for base in dict.fromkeys((at.workdir.resolve(), guard_root(at.workdir).resolve())):
             try:
                 return _protected_parts([_norm_part(p) for p in path.relative_to(base).parts])
             except ValueError:
@@ -507,11 +506,10 @@ class PermissionEngine:
 
     def _guarded(self, at: CheckScope, tool: Tool, args: dict) -> bool:
         """「一律允許」與 auto 分類器都不涵蓋、每次都問的呼叫：修改受保護的檔案（Bash 指令提到受保護的路徑也算）、
-        讀取 .env 這類金鑰檔，或工具自己指定每次都問的呼叫（Tool.guard_reason，例如寫入使用者層級記憶）。"""
+        或讀取 .env 這類金鑰檔。"""
         return ((tool.kind == "edit" and self._protected(at, tool, args)) or self._secret_env(at, tool, args)
                 or (tool.kind == "bash" and (_bash_touches_protected(str(args.get("command", "")))
-                                             or _bash_touches_config_dir(str(args.get("command", "")), at.workdir)))
-                or tool.guard_reason(args) is not None)
+                                             or _bash_touches_config_dir(str(args.get("command", "")), at.workdir))))
 
     def _rule_check(self, at: CheckScope, tool: Tool, args: dict) -> Decision | None:
         """規則層與模式層：回傳最終判定，或 None 表示要看各類工具預設。
@@ -537,7 +535,7 @@ class PermissionEngine:
             return Decision("ask", f"來源檔命中 ask 規則 {r}", "rule")
         allowed = self.allow + self._session_rules()
         if self._guarded(at, tool, args):
-            allowed = self.allow   # penna 設定、git、.env、專案說明檔、讀 .env、使用者層級記憶：「一律允許」按鈕不涵蓋，每次都問
+            allowed = self.allow   # penna 設定、git、.env、專案說明檔、讀 .env：「一律允許」按鈕不涵蓋，每次都問
         if r := self._all_allowed(at, allowed, tool, args):
             # 「允許 Edit」只放行寫入；要讀工作區外的來源檔，還是要有 Read 的 allow 規則，否則照一般讀取先問
             if (source is not None and not self._inside(at, READ_PROBE, source)
@@ -563,7 +561,7 @@ class PermissionEngine:
         context 是目前的對話（role/content），只給分類器看，規則層不看。"""
         d = self.check(at, tool, args)
         if d.verdict == "ask" and self.effective_mode(at.mode) == "auto" and d.source != "rule" \
-                and not self._guarded(at, tool, args):   # 受保護的檔案、.env 金鑰檔、使用者層級記憶不交給分類器
+                and not self._guarded(at, tool, args):   # 受保護的檔案與 .env 金鑰檔不交給分類器
             return await self._classify(tool, args, context or [])
         return d
 
@@ -605,8 +603,6 @@ class PermissionEngine:
     def _default(self, at: CheckScope, tool: Tool, args: dict) -> Decision:
         if self._secret_env(at, tool, args):   # 任何模式（dontAsk 另當別論，見 _dont_ask）都問；Bash 不論是否唯讀
             return Decision("ask", SECRET_ENV_REASON, "default")
-        if (reason := tool.guard_reason(args)) is not None:   # 工具自己指定每次都問，理由由工具給
-            return Decision("ask", reason, "default")
         if tool.kind == "read":
             return Decision("allow", "", "default") if self._inside(at, tool, args) else \
                 Decision("ask", "讀取工作區之外的路徑", "default")
@@ -646,7 +642,7 @@ class PermissionEngine:
         if self.managed_rules_only:
             return []   # 管理者只允許設定檔裡的規則：記不住，就不提供按鈕
         if self._guarded(at, tool, args):
-            return []   # 受保護的檔案、讀 .env、使用者層級記憶：按鈕規則不涵蓋，提供了也沒用
+            return []   # 受保護的檔案、讀 .env：按鈕規則不涵蓋，提供了也沒用
         if tool.kind == "bash":
             rules: list[Rule] = []
             for seg in bash_segments(str(args.get("command", ""))):
@@ -719,7 +715,7 @@ class PermissionEngine:
         if not rules and tool.kind in NO_ALWAYS_KINDS:
             return []
         if not rules and (tool.kind == "edit" or self._guarded(at, tool, args)):
-            return []   # 工作資料夾外或受保護的檔案、.env 金鑰檔、使用者層級記憶：不記，每次都問
+            return []   # 工作資料夾外或受保護的檔案、.env 金鑰檔：不記，每次都問
         if not rules:
             rules = [Rule(tool.name, exact_rule_spec(str(args.get("command", ""))), "session") if tool.kind == "bash"
                      else Rule(tool.name, source="session")]

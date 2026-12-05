@@ -15,6 +15,7 @@ from rich.console import Console
 from penna.cli.app import run_once
 from penna.cli.commands import dispatch
 from penna.cli.render import Renderer
+from penna.context.memory import resolve_layout
 from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.model.pool import ModelPool
@@ -27,19 +28,15 @@ from .test_commands import make_app
 from .test_cov_cli_commands import isolated_env
 from .test_skill_command import BODY, _single_shot, _skill
 from .agent_factory import make_agent
+from .memory_helpers import write_md
 
-DEPLOY = ("deploy", "how to deploy the api server to staging", "deploy, staging", "run make deploy-staging")
-BILLING = ("billing", "invoice and refund rules", "billing", "refunds need approval")
+DEPLOY = ("deploy", "how to deploy the api server to staging", "run make deploy-staging")
+BILLING = ("billing", "invoice and refund rules", "refunds need approval")
 
 
-def _memory(work: Path, slug: str, description: str, tags: str, body: str, always_load: bool = False) -> Path:
-    d = work / ".agent" / "memory"
-    d.mkdir(parents=True, exist_ok=True)
-    meta = f"always_load: true\n" if always_load else ""
-    path = d / f"{slug}.md"
-    path.write_text(f"---\nname: {slug}\ndescription: {description}\ntags: [{tags}]\n{meta}---\n\n{body}\n",
-                    encoding="utf-8")
-    return path
+def _memory(work: Path, slug: str, description: str, body: str) -> Path:
+    return write_md(resolve_layout(work).dir / f"project_{slug}.md", body, name=slug, description=description,
+                    type="project")
 
 
 def _dirs(tmp_path: Path) -> tuple[Path, Path]:
@@ -89,12 +86,12 @@ async def test_selected_memories_are_recorded_in_session_file_and_trace(tmp_path
     events = await _run(ctx, "how do I deploy the api server?")
 
     [selected] = [e for e in events if isinstance(e, ev.MemorySelected)]
-    assert [m["slug"] for m in selected.memories] == ["deploy"]
+    assert [m["slug"] for m in selected.memories] == ["project_deploy.md"]
     assert (selected.candidates, selected.method) == (2, "keyword")           # 沒有模型池：只用關鍵字評分
     for row in (*_session_events(s, "memory_selected"), *[r for r in _trace_rows(work, s.id)
                                                           if r["type"] == "memory_selected"]):
         [mem] = row["memories"]
-        assert {k: mem[k] for k in ("scope", "slug", "name")} == {"scope": "project", "slug": "deploy",
+        assert {k: mem[k] for k in ("scope", "slug", "name")} == {"scope": "private", "slug": "project_deploy.md",
                                                                  "name": "deploy"}
         assert _same_file(mem["path"], deploy_md)
         assert (row["candidates"], row["method"], row["agent"]) == (2, "keyword", "lead")
@@ -107,9 +104,9 @@ async def test_selected_memories_are_recorded_in_session_file_and_trace(tmp_path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reply, prompt, method, slugs", [
-    ('["billing"]', "zebra crossing", "model", ["billing"]),                     # 模型挑的，關鍵字完全對不上
-    ('["deploy"]', "zebra crossing", "model", ["deploy"]),
-    ("no idea, sorry", "how do I deploy the api server?", "keyword", ["deploy"]),   # 模型回覆無效：退回關鍵字也算 keyword
+    ('["billing"]', "zebra crossing", "model", ["project_billing.md"]),         # 模型挑的，關鍵字完全對不上
+    ('["project_deploy.md"]', "zebra crossing", "model", ["project_deploy.md"]),
+    ("no idea, sorry", "how do I deploy the api server?", "keyword", ["project_deploy.md"]),   # 模型回覆無效：退回關鍵字也算 keyword
 ])
 async def test_method_says_whether_the_model_or_keywords_picked(tmp_path, reply, prompt, method, slugs):
     work, home = _dirs(tmp_path)
@@ -143,28 +140,15 @@ async def test_model_failure_counts_as_keyword(tmp_path):
     events = await _run(ctx, "how do I deploy the api server?")
 
     [selected] = [e for e in events if isinstance(e, ev.MemorySelected)]
-    assert [m["slug"] for m in selected.memories] == ["deploy"] and selected.method == "keyword"
-
-
-@pytest.mark.asyncio
-async def test_only_always_load_memories_are_recorded_as_always_load(tmp_path):
-    work, home = _dirs(tmp_path)
-    _memory(work, "house-rules", "rules for every task", "rules", "always answer in 繁體中文", always_load=True)
-    ctx, s = _agent(work, home, FakeModel(text("ok")))
-
-    events = await _run(ctx, "zebra crossing")
-
-    [selected] = [e for e in events if isinstance(e, ev.MemorySelected)]
-    assert [m["slug"] for m in selected.memories] == ["house-rules"]
-    assert (selected.candidates, selected.method) == (1, "always_load")
+    assert [m["slug"] for m in selected.memories] == ["project_deploy.md"] and selected.method == "keyword"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("memories", [[DEPLOY, BILLING], []], ids=["no match", "no memories"])
 async def test_no_memory_selected_event_when_nothing_was_picked(tmp_path, memories):
     work, home = _dirs(tmp_path)
-    for slug, description, tags, body in memories:
-        _memory(work, slug, description, tags, body)
+    for slug, description, body in memories:
+        _memory(work, slug, description, body)
     ctx, s = _agent(work, home, FakeModel(text("ok")))
 
     events = await _run(ctx, "zebra crossing")
@@ -251,7 +235,7 @@ async def test_single_shot_slash_prompt_records_the_skill(isolated_env):
 def test_renderer_ignores_the_run_record_events():
     buf = io.StringIO()
     renderer = Renderer(Console(file=buf, force_terminal=False, width=100))
-    renderer.handle(ev.MemorySelected(memories=[{"scope": "project", "slug": "a", "name": "a", "path": "a.md"}],
+    renderer.handle(ev.MemorySelected(memories=[{"scope": "private", "slug": "a.md", "name": "a", "path": "a.md"}],
                                       candidates=3, method="model"))
     renderer.handle(ev.SkillLoaded(name="release", source="project", path="SKILL.md", via="tool"))
     assert buf.getvalue() == ""

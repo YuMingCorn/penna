@@ -16,7 +16,7 @@ from rich.console import Console
 from penna.cli.app import build, parse_args
 from penna.cli.render import Renderer
 from penna.context.compact import CompactionConfig
-from penna.context.memory import MemoryEntry
+from penna.context.memory import MemoryHeader
 from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.model.client import REPETITION_ABORT, OpenAIModel
@@ -659,11 +659,17 @@ async def test_two_same_named_agents_keep_separate_task_queues(tmp_path):
 
 # ---- 記憶挑選 ---------------------------------------------------------------------
 
+def _deploy_header(tmp_path):
+    path = tmp_path / "project_deploy.md"
+    path.write_text("---\nname: deploy steps\ndescription: how to deploy the api server\ntype: project\n---\n\n"
+                    "run make deploy\n", encoding="utf-8")
+    return MemoryHeader(rel="project_deploy.md", path=path, name="deploy steps", description="how to deploy the api server",
+                        type="project", ownership="private", mtime=path.stat().st_mtime)
+
+
 @pytest.mark.asyncio
 async def test_memory_selection_runs_only_when_memories_exist(tmp_path):
-    mem = MemoryEntry(scope="project", slug="deploy", path=tmp_path / "deploy.md", name="deploy steps",
-                      description="how to deploy the api server", tags=("deploy",), always_load=False,
-                      body="run make deploy", is_symlink=False)
+    mem = _deploy_header(tmp_path)
     ctx, s = make(tmp_path, FakeModel(text("ok"), text("ok")))
     await collect(query("how do I deploy the api server?", ctx))
     assert "memories_selected" not in ctx.scope.usage.telemetry                        # 沒有記憶：不挑選
@@ -948,9 +954,7 @@ async def test_default_prompt_hook_runner_uses_classifier_node_and_counts_usage(
 
 @pytest.mark.asyncio
 async def test_unrelated_prompts_skip_memories_and_related_ones_inject_them(tmp_path):
-    mem = MemoryEntry(scope="project", slug="deploy", path=tmp_path / "deploy.md", name="deploy steps",
-                      description="how to deploy the api server", tags=("deploy",), always_load=False,
-                      body="run make deploy", is_symlink=False)
+    mem = _deploy_header(tmp_path)
     ctx, s = make(tmp_path, FakeModel(text("ok"), text("ok")))
     ctx.services.project = ProjectContext(workdir=tmp_path, home=tmp_path, memories=[mem])
     await collect(query("zebra crossing", ctx))

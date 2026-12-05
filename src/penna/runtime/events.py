@@ -295,12 +295,13 @@ class RepetitionWarning(Event):
 
 @dataclass(kw_only=True)
 class MemorySelected(Event):
-    """這次請求挑進上下文的記憶（至少一則才送）。memories 的每一項是 {scope, slug, name, path}；
-    candidates 是當時掃到的記憶總數；method 是最後一步怎麼挑的：model（模型挑，含模型明確回空清單）、
-    keyword（沒有模型，或模型出錯、回覆無效時改用關鍵字評分）、always_load（名額全被 always_load 佔滿，沒有評分這一步）。"""
+    """這次請求挑進上下文的記憶（至少一則才送）。memories 的每一項是 {scope, slug, name, path}：
+    scope 是 private 或 team，slug 是相對記憶資料夾的路徑（例如 feedback_testing.md）；
+    candidates 是當時掃到的記憶總數；method 是怎麼挑的：model（模型挑，含模型明確回空清單）、
+    keyword（沒有模型，或模型出錯、回覆無效時改用關鍵字評分）。"""
     memories: list[dict[str, str]]
     candidates: int
-    method: Literal["model", "keyword", "always_load"]
+    method: Literal["model", "keyword"]
     type: ClassVar[str] = "memory_selected"
 
 

@@ -106,7 +106,6 @@ class Tool:
     max_output: int = MAX_OUTPUT   # 模型看到的輸出上限（字元）；超過時保留頭尾，完整輸出在 trace
     render_call_fn: Callable[[dict], str] | None = None
     render_result_fn: Callable[["str | ToolOutput"], str | None] | None = None   # 回傳 None = 這個結果不歸它管，照一般方式顯示
-    guard_reason_fn: Callable[[dict], str | None] | None = None   # 回傳詢問理由 = 每次都問，「一律允許」與 auto 分類器都不涵蓋
     # 權限上不算修改、但這次呼叫可能間接改到檔案（例如 Agent 啟動會寫檔的子 agent）：回傳 True 時執行前先拍檢查點
     changes_files_fn: Callable[[dict], bool] | None = None
     # 執行時間上限（秒）；None = 用 agent 設定的 tool_timeout_s。到了就取消這次呼叫並回報逾時。不能是無限
@@ -129,9 +128,6 @@ class Tool:
         if self.changes_files_fn is not None:
             return bool(self.changes_files_fn(args))
         return self.kind in ("edit", "bash", "git_merge") and not self.is_read_only(args)
-
-    def guard_reason(self, args: dict) -> str | None:
-        return self.guard_reason_fn(args) if self.guard_reason_fn else None
 
     def render_call(self, args: dict) -> str:
         """一行的呼叫摘要，例如 `Read(src/app.py)`；工具可用 render_call_fn 自訂。"""

@@ -1,6 +1,6 @@
-"""專案記憶（project 與 team 兩層）以 git repo 根目錄為準，不是工作目錄：
-從 repo 的子資料夾啟動，看到的是 repo 根目錄的記憶；git worktree（.git 是檔案）共用主 repo 的記憶；
-完全沒有 .git 時退回工作目錄。walk up 找第一個有 .git 的祖先，純檔案系統判斷、不跑 git。"""
+"""專案以 git repo 根目錄為準，不是工作目錄：從 repo 的子資料夾啟動，看到的是 repo 根目錄的記憶資料夾；
+git worktree（.git 是檔案）共用主 repo 的記憶；完全沒有 .git 時退回工作目錄。walk up 找第一個有 .git 的祖先，
+純檔案系統判斷、不跑 git。"""
 
 from __future__ import annotations
 
@@ -12,22 +12,11 @@ from pathlib import Path
 
 import pytest
 
-from penna.context.memory import memory_dirs, scan_memories
-from penna.context.project import ProjectContext, git_repo_root
-from penna.tools import ToolContext, default_tools
-from penna.tools.bash import JobManager
-from penna.tools.project import project_tools
+from penna.context.memory import resolve_layout, scan_headers
+from penna.context.project import ProjectContext, git_repo_root, guard_root
+from penna.tools import default_tools
 from .agent_factory import scoped_engine
-
-
-def _memory(root: Path, slug: str, body: str = "body") -> Path:
-    d = root / ".agent" / "memory"
-    d.mkdir(parents=True, exist_ok=True)
-    path = d / f"{slug}.md"
-    path.write_text(f"---\nname: {slug}\ndescription: about {slug}\n---\n\n{body}\n", encoding="utf-8")
-    with (d / "MEMORY.md").open("a", encoding="utf-8") as f:
-        f.write(f"- [{slug}]({slug}.md) — about {slug}\n")
-    return path
+from .memory_helpers import write_md
 
 
 def _repo(tmp_path: Path, name: str = "repo") -> Path:
@@ -138,126 +127,68 @@ def test_a_real_git_worktree_shares_the_main_repo_root(tmp_path):
     assert git_repo_root(wt) == main.resolve()
 
 
-# ---- 記憶目錄 ---------------------------------------------------------------
+# ---- 記憶資料夾跟著 repo 根 --------------------------------------------------
 
-def test_memory_dirs_use_the_repo_root_for_project_and_team(tmp_path, monkeypatch):
-    monkeypatch.delenv("AGENT_TEAM_MEMORY_DIR", raising=False)
-    root, home = _repo(tmp_path), tmp_path / "home"
+def _dir(workdir: Path, tmp_path: Path) -> Path:
+    return resolve_layout(workdir, config_dir=tmp_path / "cfg").dir
+
+
+def test_the_memory_dir_is_one_per_repo_whatever_subfolder_penna_starts_in(tmp_path):
+    root = _repo(tmp_path)
     sub = root / "service" / "api"
     sub.mkdir(parents=True)
-    dirs = memory_dirs(sub, home)
-    assert dirs["user"] == home / ".agent" / "memory"
-    assert dirs["project"] == root.resolve() / ".agent" / "memory"
-    assert dirs["team"] == root.resolve() / ".agent" / "team-memory"
-    monkeypatch.setenv("AGENT_TEAM_MEMORY_DIR", str(tmp_path / "shared"))
-    assert memory_dirs(sub, home)["team"] == tmp_path / "shared"      # 明確指定的團隊目錄照舊最優先
-    assert memory_dirs(sub, home, team_dir=tmp_path / "explicit")["team"] == tmp_path / "explicit"
+    assert _dir(sub, tmp_path) == _dir(root, tmp_path)
+    assert _dir(root, tmp_path).parent.parent == tmp_path / "cfg" / "projects"
+    assert _dir(root, tmp_path).name == "memory" and not (root / ".agent").exists()      # 記憶不放在 repo 裡
 
 
-def test_without_git_memory_dirs_stay_under_the_workdir(tmp_path, monkeypatch):
-    monkeypatch.delenv("AGENT_TEAM_MEMORY_DIR", raising=False)
-    work = tmp_path / "plain"
-    work.mkdir()
-    dirs = memory_dirs(work, tmp_path / "home")
-    assert dirs["project"] == work / ".agent" / "memory" and dirs["team"] == work / ".agent" / "team-memory"
-
-
-def test_a_repo_at_the_home_folder_does_not_turn_project_memory_into_user_memory(tmp_path, monkeypatch):
-    """家目錄本身是 git repo（dotfiles）時，專案層會和使用者層同一個資料夾：這時退回工作目錄。"""
-    monkeypatch.delenv("AGENT_TEAM_MEMORY_DIR", raising=False)
-    home = _repo(tmp_path, "home")
-    work = home / "projects" / "app"
-    work.mkdir(parents=True)
-    dirs = memory_dirs(work, home)
-    assert dirs["user"] == home / ".agent" / "memory"
-    assert dirs["project"] == work.resolve() / ".agent" / "memory" and dirs["project"] != dirs["user"]
-
-
-def test_a_session_started_in_a_subfolder_finds_memories_saved_at_the_repo_root(tmp_path):
-    root, home = _repo(tmp_path), tmp_path / "home"
-    _memory(root, "deploy", "run make deploy")
-    sub = root / "service" / "api"
-    sub.mkdir(parents=True)
-    ctx = ProjectContext.load(sub, home)
-    assert [(e.scope, e.slug) for e in ctx.memories] == [("project", "deploy")]
-    assert [e.slug for e in scan_memories(sub, home)] == ["deploy"]
-    index = "\n\n".join(t for _, t in ctx.section_texts())
-    assert "[deploy](deploy.md)" in index and f'dir="{root.resolve() / ".agent" / "memory"}"' in index
-
-
-def test_the_memory_tool_in_a_subfolder_writes_to_the_repo_root_and_the_root_session_sees_it(tmp_path):
-    root, home = _repo(tmp_path), tmp_path / "home"
-    sub = root / "service" / "api"
-    sub.mkdir(parents=True)
-    project = ProjectContext.load(sub, home)
-    memory = next(t for t in project_tools(project) if t.name == "Memory")
-    out = asyncio.run(memory.run({"command": "write", "name": "from-sub", "description": "saved in a subfolder",
-                                  "content": "hello"}, ToolContext(sub, "lead", JobManager())))
-    assert out.content.startswith("Saved project memory from-sub") and not out.is_error
-    saved = root / ".agent" / "memory" / "from-sub.md"
-    assert saved.is_file() and not (sub / ".agent").exists()
-    assert [e.slug for e in ProjectContext.load(root, home).memories] == ["from-sub"]       # 在根目錄啟動也看得到
-    read = asyncio.run(memory.run({"command": "read", "name": "from-sub"}, ToolContext(sub, "lead", JobManager())))
-    assert "hello" in read.content
+def test_different_repos_get_different_memory_dirs(tmp_path):
+    assert _dir(_repo(tmp_path, "a"), tmp_path) != _dir(_repo(tmp_path, "b"), tmp_path)
 
 
 def test_a_git_file_worktree_shares_the_main_repo_memory(tmp_path):
     main, home = _repo(tmp_path, "main"), tmp_path / "home"
-    _memory(main, "shared-fact", "the project uses uv")
+    write_md(resolve_layout(main, config_dir=tmp_path / "cfg").dir / "feedback_shared.md", name="shared",
+             description="the project uses uv", type="feedback")
     wt = _linked_worktree(main, main / ".agent" / "worktrees" / "task-3", relative=True)
-    in_wt = ProjectContext.load(wt, home)
-    assert [e.slug for e in in_wt.memories] == ["shared-fact"]
-    assert in_wt.memory_dirs["project"] == main.resolve() / ".agent" / "memory"
+    assert _dir(wt, tmp_path) == _dir(main, tmp_path)
     sub = wt / "pkg"
     sub.mkdir()
-    assert [e.slug for e in ProjectContext.load(sub, home).memories] == ["shared-fact"]
+    assert _dir(sub, tmp_path) == _dir(main, tmp_path)
+    assert [h.rel for h in scan_headers(resolve_layout(sub, config_dir=tmp_path / "cfg"))] == ["feedback_shared.md"]
     assert not (wt / ".agent" / "memory").exists()                           # worktree 自己沒有另一份
 
 
-def test_without_git_the_workdir_memory_is_used_as_before(tmp_path):
-    work, home = tmp_path / "plain", tmp_path / "home"
-    _memory(work, "local-fact")
-    assert [e.slug for e in ProjectContext.load(work, home).memories] == ["local-fact"]
+def test_without_git_the_workdir_names_the_memory_dir(tmp_path):
+    work = tmp_path / "plain"
+    work.mkdir()
+    assert _dir(work, tmp_path) == _dir(work / ".", tmp_path)
+    assert _dir(work, tmp_path) != _dir(tmp_path, tmp_path)
 
 
-def test_the_root_is_resolved_once_per_load_not_per_prompt(tmp_path, monkeypatch):
-    import penna.context.project as project_module
-
+def test_project_context_loads_the_layout_of_the_repo_root_from_a_subfolder(tmp_path, monkeypatch):
+    monkeypatch.setenv("PENNA_HOME", str(tmp_path / "cfg"))
     root, home = _repo(tmp_path), tmp_path / "home"
-    _memory(root, "deploy")
-    ctx = ProjectContext.load(root, home)
-    calls: list[Path] = []
-    real = project_module.git_repo_root
-    monkeypatch.setattr(project_module, "git_repo_root", lambda p: calls.append(p) or real(p))
-    for _ in range(5):
-        ctx.section_texts()
-        _ = ctx.memory_dirs
-    assert calls == []
+    sub = root / "service"
+    sub.mkdir()
+    write_md(resolve_layout(root).dir / "project_deploy.md", name="deploy", description="run make deploy", type="project")
+    ctx = ProjectContext.load(sub, home)
+    assert [h.rel for h in ctx.memories] == ["project_deploy.md"] and ctx.memory_layout.dir == resolve_layout(root).dir
 
 
-# ---- 權限：根目錄的記憶在工作資料夾之外 -------------------------------------------
-
-def test_permission_asks_for_direct_file_access_to_root_memory_from_a_subfolder(tmp_path):
-    """Edit／Write／Read 直接碰 repo 根目錄的記憶檔，從子資料夾看是工作區之外：每種模式都問（acceptEdits 也是）。
-    Memory 工具不看路徑（kind other）：讀取直接放行，寫入沒有規則就問。"""
+def test_guard_root_is_the_repo_root_except_at_the_workdir_or_the_home_folder(tmp_path):
     root = _repo(tmp_path)
     sub = root / "service"
     sub.mkdir()
-    tools = default_tools()
-    target = str(root / ".agent" / "memory" / "x.md")
-    for mode in ("default", "acceptEdits"):
-        engine = scoped_engine(sub, mode)
-        write = engine.check(tools.get("Write"), {"file_path": target, "content": "x"})
-        assert write.verdict == "ask" and write.reason == "修改工作區之外的檔案", mode
-    read = scoped_engine(sub, "default").check(tools.get("Read"), {"file_path": target})
-    assert read.verdict == "ask" and read.reason == "讀取工作區之外的路徑"
-    project = ProjectContext.load(sub, tmp_path / "home")
-    memory = next(t for t in project_tools(project) if t.name == "Memory")
-    engine = scoped_engine(sub, "default")
-    assert engine.check(memory, {"command": "read", "name": "x"}).verdict == "allow"
-    assert engine.check(memory, {"command": "write", "name": "x", "description": "d", "content": "c"}).verdict == "ask"
+    assert guard_root(sub, tmp_path / "home") == root.resolve()
+    assert guard_root(root, tmp_path / "home") == root
+    home = _repo(tmp_path, "home")      # 家目錄本身是 git repo（dotfiles）：不能整個家目錄都當受保護範圍
+    work = home / "projects" / "app"
+    work.mkdir(parents=True)
+    assert guard_root(work, home) == work
 
 
+# ---- 權限：repo 根目錄的 .agent/ 在工作資料夾之外 ---------------------------------
 
 class _AllowingClassifier:
     async def classify(self, tool, args, context):

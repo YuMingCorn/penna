@@ -2,7 +2,7 @@
 
 開著：每次請求前挑出相關記憶（有模型池就多打一次 classifier 角色的模型，沒有就關鍵字評分），內文放進 <selected-memories>。
 關掉：不挑、不打這一次模型、沒有 <selected-memories>、也沒有 MemorySelected 事件；
-記憶索引（MEMORY.md，ProjectContext 放在系統提示裡）照舊，模型要看全文就自己用 Memory 工具讀。"""
+記憶索引（MEMORY.md，ProjectContext 放在系統提示裡）照舊，模型要看全文就自己用 Read 讀。"""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from rich.console import Console
 
 from penna.cli.app import build, parse_args
 from penna.context.config import PROFILE_REGISTRY, Config
+from penna.context.memory import resolve_layout
 from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.model.pool import ModelPool
@@ -24,6 +25,7 @@ from penna.context.config import LoadedEnv
 
 from .fake import FakeModel, text
 from .agent_factory import make_agent
+from .memory_helpers import write_md
 
 FRONTIER_ENV = {"OPENAI_BASE_URL": "https://api.openai.com/v1", "OPENAI_API_KEY": "sk-real-key-123",
                 "AGENT_MODEL": "gpt-5"}
@@ -43,22 +45,18 @@ class CountingModel:
         yield ev.TextDelta(text="[0]")
 
 
-def _memory(work: Path, slug: str, description: str, tags: str, body: str, always_load: bool = False) -> None:
-    d = work / ".agent" / "memory"
-    d.mkdir(parents=True, exist_ok=True)
-    meta = "always_load: true\n" if always_load else ""
-    (d / f"{slug}.md").write_text(
-        f"---\nname: {slug}\ndescription: {description}\ntags: [{tags}]\n{meta}---\n\n{body}\n", encoding="utf-8")
+def _memory(work: Path, slug: str, description: str, body: str) -> None:
+    d = resolve_layout(work).dir
+    write_md(d / f"project_{slug}.md", body, name=slug, description=description, type="project")
     with (d / "MEMORY.md").open("a", encoding="utf-8") as f:
-        f.write(f"- [{slug}]({slug}.md) — {description}\n")
+        f.write(f"- [{slug}](project_{slug}.md) — {description}\n")
 
 
 def _project(tmp_path: Path):
     work, home = tmp_path / "work", tmp_path / "home"
     work.mkdir()
     home.mkdir()
-    _memory(work, "deploy", "how to deploy the api server to staging", "deploy, staging", "run make deploy-staging")
-    _memory(work, "house-rules", "rules for every task", "rules", "always answer in 繁體中文", always_load=True)
+    _memory(work, "deploy", "how to deploy the api server to staging", "run make deploy-staging")
     return work, home
 
 
@@ -102,7 +100,7 @@ async def test_on_selects_memories_and_puts_their_text_in_the_request(tmp_path, 
     assert "<selected-memories>" in user and "run make deploy-staging" in user
     [selected] = [e for e in events if isinstance(e, ev.MemorySelected)]
     assert selected.method == ("model" if pool else "keyword")
-    assert "deploy" in [m["slug"] for m in selected.memories]
+    assert "project_deploy.md" in [m["slug"] for m in selected.memories]
 
 
 # ---- 關掉：沒有挑選、沒有那一次模型呼叫、索引還在 -----------------------------
@@ -115,7 +113,6 @@ async def test_off_makes_no_selection_call_and_no_selected_memories_block(tmp_pa
     assert side.calls == 0 and len(lead.requests) == 1           # 只有主模型那一次呼叫
     sent = _texts(lead.requests[0])
     assert "<selected-memories>" not in sent and "run make deploy-staging" not in sent
-    assert "always answer in 繁體中文" not in sent                 # always_load 的全文也不送：整段挑選都關掉
     assert not [e for e in events if isinstance(e, ev.MemorySelected)]
     assert "<selected-memories>" not in _texts(s.messages)       # 也沒有寫進對話存檔
 
@@ -126,8 +123,8 @@ async def test_off_keeps_the_memory_index_in_the_system_prompt(tmp_path):
     await _run(ctx)
     system = lead.requests[0][0]
     assert system["role"] == "system"
-    assert "<memory-index" in system["content"] and "[deploy](deploy.md)" in system["content"]
-    assert "Memory 工具 read" in system["content"]               # 索引教模型自己讀全文
+    assert "<memory>" in system["content"] and "[deploy](project_deploy.md)" in system["content"]
+    assert "Read, Write, Edit" in system["content"]               # 說明告訴模型用檔案工具讀全文
 
 
 @pytest.mark.asyncio
@@ -170,7 +167,7 @@ def _request_row(session: Session) -> dict:
                                            ({**LOCAL_ENV, "AGENT_MEMORY_SELECT": "0"}, False)])
 async def test_build_wires_the_switch_and_the_trace_records_it(tmp_path, monkeypatch, env, expected):
     _env(monkeypatch, tmp_path, env)
-    _memory(tmp_path, "deploy", "how to deploy the api server to staging", "deploy, staging", "run make deploy-staging")
+    _memory(tmp_path, "deploy", "how to deploy the api server to staging", "run make deploy-staging")
     ctx, cfg = _build(tmp_path)
     session = ctx.scope.session
     side = CountingModel()

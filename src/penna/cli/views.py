@@ -323,7 +323,7 @@ _PART_COLORS = {
 
 
 def _block_part(name: str) -> str:
-    if name.startswith(("專案說明檔", "記憶索引")):
+    if name.startswith(("專案說明檔", "記憶")):
         return "專案說明檔與記憶"
     if name.startswith("Skill 清單"):
         return "Skill 清單"

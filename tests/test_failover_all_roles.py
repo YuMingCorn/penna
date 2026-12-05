@@ -342,13 +342,14 @@ def replies(reply: str) -> Decide:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", FAILURES)
 async def test_memory_selection_in_the_agent_loop_picks_on_the_fallback_node(tmp_path, failure):
+    from penna.context.memory import resolve_layout
     from penna.context.project import ProjectContext
 
-    memory = tmp_path / ".agent" / "memory"
+    memory = resolve_layout(tmp_path).dir
     memory.mkdir(parents=True)
-    (memory / "deploy.md").write_text("---\nname: deploy\ndescription: how to deploy the api server\n"
-                                      "tags: [deploy]\n---\n\nrun make deploy-staging\n", encoding="utf-8")
-    (memory / "MEMORY.md").write_text("- [deploy](deploy.md) — how to deploy the api server\n", encoding="utf-8")
+    (memory / "project_deploy.md").write_text("---\nname: deploy\ndescription: how to deploy the api server\n"
+                                              "type: project\n---\n\nrun make deploy-staging\n", encoding="utf-8")
+    (memory / "MEMORY.md").write_text("- [deploy](project_deploy.md) — how to deploy the api server\n", encoding="utf-8")
     a, b, lead = FlakyNode("a", replies("[0]"), failure), FlakyNode("b", replies("[0]")), FlakyNode("c", decide)
     pool = pool_of(a, b, lead, routing=RoleRouting(lead="c", classifier="a"), fallback=["b"])
     agent = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=True)

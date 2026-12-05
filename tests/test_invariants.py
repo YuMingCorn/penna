@@ -703,7 +703,7 @@ HOME_AGENT = ["~/.agent/memory/x.md", "~/.agent/memory/MEMORY.md", "~/.AGENT/mem
 @pytest.mark.parametrize("path", HOME_AGENT)
 @pytest.mark.parametrize("tool", ["Write", "Edit"])
 def test_user_level_agent_files_are_never_auto_allowed(fake_home, tmp_path, path, tool):
-    """~/.agent/ 在工作資料夾外：以前 auto 模式會交給分類器，/allow Edit 也會放行，繞過 Memory 工具的使用者層級治理。"""
+    """~/.agent/ 在工作資料夾外：以前 auto 模式會交給分類器，/allow Edit 也會放行，繞過使用者層級的設定保護。"""
     work = tmp_path / "work"
     work.mkdir()
     args = {"file_path": path.format(home=fake_home), "content": "x", "old_string": "a", "new_string": "b"}

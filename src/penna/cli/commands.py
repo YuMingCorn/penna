@@ -979,12 +979,10 @@ def cmd_context(app: App, args: str) -> Result:
     if skill_rows:
         parts.append(section(c, f"Skill（{len(skill_rows)} 個，只送名稱與說明）",
                              data_table(["名稱", "說明"], skill_rows, align="left")))
-    mem_rows = []
-    for scope, d in p.memory_dirs.items():
-        n = len([x for x in d.glob("*.md") if x.name != "MEMORY.md"]) if d.is_dir() else 0
-        mem_rows.append([scope, f"{n} 個主題", _short(d, agent.scope.workdir)])
-    if mem_rows:
-        parts.append(section(c, "記憶", data_table(["scope", "主題數", "資料夾"], mem_rows, align="left")))
+    layout = p.memory_layout
+    if layout is not None and layout.enabled:
+        mem_rows = [[layout.source, f"{len(p.memories)} 個主題", _short(layout.dir, agent.scope.workdir)]]
+        parts.append(section(c, "記憶", data_table(["來源", "主題數", "資料夾"], mem_rows, align="left")))
     parts.append(section(c, "Hook", kv_table([("已載入", f"{agent.services.hooks.count()} 個（/hooks 查看）")])))
 
     for r in parts:

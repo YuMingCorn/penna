@@ -348,10 +348,10 @@ class Agent:
             self.scope.tools.add(merge_tool(manager, self.services.tasks))
 
     def use_project(self, project: ProjectContext) -> None:
-        """掛上專案上下文，並註冊 Skill 與 Memory 工具。"""
-        from ..tools.project import project_tools
+        """掛上專案上下文並註冊 Skill 工具。記憶沒有專屬工具：記憶資料夾用既有的檔案工具讀寫。"""
+        from ..tools.project import skill_tool
         self.services.project = project
-        self.scope.tools.add(*project_tools(project))
+        self.scope.tools.add(skill_tool(project))
 
     def enable_subagents(self, max_turns: int = 50) -> None:
         from ..task.subagent import agent_tool

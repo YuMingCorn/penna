@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from penna.context.memory import resolve_layout
 from penna.context.project import ProjectContext
 from penna.model.client import OpenAIModel
 from penna.runtime.loop import query
@@ -29,12 +30,13 @@ MEMORY_LINE = "[t](t.md)"
 def _project_tree(tmp_path: Path) -> tuple[Path, Path]:
     home = tmp_path / "home"
     repo = home / "repo"
-    (repo / ".agent" / "memory").mkdir(parents=True)
+    memory = resolve_layout(repo).dir
+    memory.mkdir(parents=True)
     (repo / ".agent" / "skills" / "deploy").mkdir(parents=True)
     (repo / "AGENTS.md").write_text(AGENTS_TEXT, encoding="utf-8")
     (repo / ".agent" / "skills" / "deploy" / "SKILL.md").write_text(
         "---\nname: deploy\ndescription: 發版流程\n---\n1. 跑測試", encoding="utf-8")
-    (repo / ".agent" / "memory" / "MEMORY.md").write_text("- [t](t.md) — 測試用 pytest -q", encoding="utf-8")
+    (memory / "MEMORY.md").write_text("- [t](t.md) — 測試用 pytest -q", encoding="utf-8")
     return home, repo
 
 

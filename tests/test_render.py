@@ -17,6 +17,7 @@ from rich.text import Text
 from penna.runtime import events as ev
 from penna.cli import render as render_mod
 from penna.context.config import DEFAULT_LANGUAGE
+from penna.context.memory import resolve_layout
 from penna.context.project import (InstructionFile, ProjectContext, instruction_blocks,
                                    render_instructions)
 from penna.context.prompt import build_system_prompt, shell_guidance, system_blocks
@@ -371,20 +372,21 @@ def test_agent_context_includes_project_sections(tmp_path):
     assert ctx.system_prompt() == "\n\n".join(t for _, t in blocks)
     assert any(n.startswith("專案說明檔") for n, _ in blocks)
     assert any(n.startswith("Skill 清單") for n, _ in blocks)
-    assert any(n == "記憶索引" for n, _ in blocks)
+    assert any(n == "記憶" for n, _ in blocks)
 
 
 def _project_tree(tmp_path: Path) -> tuple[Path, Path]:
     """home/ 與 home/repo（工作目錄）：說明檔、Skill、記憶索引各一。"""
     home = tmp_path / "home"
     repo = home / "repo"
-    (repo / ".agent" / "memory").mkdir(parents=True)
+    memory = resolve_layout(repo).dir
+    memory.mkdir(parents=True)
     (repo / ".agent" / "skills" / "deploy").mkdir(parents=True)
     (repo / ".agent" / "AGENTS.md").write_text("repo .agent AGENTS：用 unittest", encoding="utf-8")
     (repo / "AGENTS.md").write_text("repo AGENTS：用 pytest", encoding="utf-8")
     (repo / ".agent" / "skills" / "deploy" / "SKILL.md").write_text(
         "---\nname: deploy\ndescription: 發版流程\n---\n1. 跑測試", encoding="utf-8")
-    (repo / ".agent" / "memory" / "MEMORY.md").write_text("- [t](t.md) — 測試用 pytest -q", encoding="utf-8")
+    (memory / "MEMORY.md").write_text("- [t](t.md) — 測試用 pytest -q", encoding="utf-8")
     return home, repo
 
 
@@ -395,7 +397,7 @@ def test_project_context_prompt_sections_equals_join(tmp_path, budget):
     texts = project.section_texts()
     names = [n for n, _ in texts]
     assert names[0].startswith("專案說明檔") and names[1].startswith("Skill 清單")
-    assert names[-1] == "記憶索引"
+    assert names[-1] == "記憶"
     joined = "\n\n".join(t for _, t in project.section_texts())
     assert "<project-instructions>" in joined and "- deploy: 發版流程" in joined
     assert "[t](t.md)" in joined

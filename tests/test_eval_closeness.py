@@ -76,6 +76,29 @@ def test_api_key_reaches_penna_through_env_not_argv(tmp_path: Path, monkeypatch)
     assert env["OPENAI_API_KEY"] == "sk-SECRET" and env["AGENT_TEMPERATURE"] == "1.0"
 
 
+def test_task_env_expands_workdir_and_the_memory_scenario_checks_the_override_folder(tmp_path: Path, monkeypatch):
+    import subprocess
+
+    mod = _load_eval_module()
+    seen = []
+    monkeypatch.setattr(mod.subprocess, "run", lambda cmd, **kw: (
+        seen.append(kw.get("env") or {}), subprocess.CompletedProcess(cmd, 0, "", ""))[1])
+    task = next(t for t in mod.TASKS if t.id == "memory_roundtrip")
+    wd = mod._prepare_dir(task, tmp_path, "penna")
+    mod.run_one("penna", task, wd, timeout=5, claude_bin=Path("claude"), base_url=None, api_key=None, model=None)
+    assert seen[0]["PENNA_MEMORY_PATH_OVERRIDE"] == str(wd) + "/.eval-memory"
+    assert "{workdir}" not in seen[0]["PENNA_MEMORY_PATH_OVERRIDE"]
+    # 檢查函式看的是同一個資料夾：主題檔含 9443、索引有內容、第二步的答案有 9443，三者都要有
+    assert task.check_fn(wd, ["", "9443"])[0] is False
+    memory = wd / ".eval-memory"
+    memory.mkdir()
+    (memory / "project_deploy-port.md").write_text("---\nname: deploy-port\n---\nport 9443\n", encoding="utf-8")
+    assert task.check_fn(wd, ["", "9443"])[0] is False                       # 沒有索引
+    (memory / "MEMORY.md").write_text("- [deploy-port](project_deploy-port.md) — port\n", encoding="utf-8")
+    assert task.check_fn(wd, ["", "9443"])[0] is True
+    assert task.check_fn(wd, ["", "no idea"])[0] is False
+
+
 def test_count_secret_scans_report_and_trace_folder(tmp_path: Path):
     mod = _load_eval_module()
     (tmp_path / "report.json").write_text("sk-SECRET", encoding="utf-8")

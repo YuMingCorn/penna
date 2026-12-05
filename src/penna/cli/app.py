@@ -172,9 +172,12 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
                                child_env=child_env)
     agent = Agent.create(cfg.workdir, lead_model, session, config=run_config, services=services,
                          tools=default_tools(edit_reindent=cfg.edit_reindent))
+    from ..context.memory import is_auto_memory_enabled, resolve_layout
+
+    layout = resolve_layout(cfg.workdir, enabled=is_auto_memory_enabled(cfg), team=cfg.team_memory,
+                            daily_log=cfg.memory_daily_log)
     agent.use_project(ProjectContext.load(cfg.workdir, max_instruction_chars=cfg.instruction_max_chars,
-                                        max_memory_index_lines=cfg.memory_index_max_lines,
-                                        skill_paths=settings.skill_paths))
+                                          skill_paths=settings.skill_paths, memory_layout=layout))
     for err in agent.services.project.errors:
         console.print(Text(f"Skill 讀取問題：{err}", style="yellow"))
     for line in session.recovery.notices():   # 接續的對話上次沒有正常結束

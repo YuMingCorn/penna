@@ -105,14 +105,17 @@ AGENT_CONTEXT_TOKENS=65536
 | `AGENT_COMPACT_SUMMARY_TOKENS` | `100000`／`0` | 第 2 層門檻的上限，`0` 不封頂（local／frontier 預設） |
 | `AGENT_MAX_QUERY_TOKENS` | `0` | 單次請求（含子 agent）的 token 預算。`0` 是自動：模型視窗 × 100，視窗未知時 500 萬；沒有「不限」。子 agent 用掉的 token 也從這份預算扣，用完時請求結束（停止原因 `token_budget`） |
 | `AGENT_INSTRUCTION_MAX_CHARS` | `12000` | 專案說明檔合計放進系統提示的字元上限 |
-| `AGENT_MEMORY_INDEX_MAX_LINES` | `200` | 記憶索引放進系統提示的行數上限 |
+| `PENNA_DISABLE_AUTO_MEMORY` | `1` | 設為 `1`／`true` 就關掉自動記憶：系統提示沒有記憶段落、不挑選記憶、記憶資料夾不再免提示（預設開） |
+| `PENNA_MEMORY_PATH_OVERRIDE` | 絕對路徑 | 改放記憶資料夾的位置。只有你自己的環境變數或 `~/.penna/.env` 有效，專案裡的 `.env` 會被忽略 |
+| `AGENT_TEAM_MEMORY` | `false` | `true` 時多一個團隊記憶區（記憶資料夾下的 `team/`） |
+| `AGENT_MEMORY_DAILY_LOG` | `false` | `true` 時模型把當天的紀錄附加到 `logs/年/月/日期.md` |
 | `AGENT_TASK_LIST` | `default` | 任務清單名稱（`.agent/tasks/<名稱>/`） |
 | `AGENT_MODEL_PROFILE` | `auto` | 模型類型 `local`（開源／小模型）或 `frontier`（雲端前沿模型）；`auto` 依端點、金鑰與模型名稱判斷。下面標著「local／frontier 預設」的開關沒明確設定時，依模型類型取預設值 |
 | `AGENT_REPETITION_GUARD` | `true`／`false` | 偵測模型的重複迴圈輸出：第一次截掉重複的回覆，附上警告請模型重答；連續第二次才結束請求（local／frontier 預設） |
 | `AGENT_TASK_REMINDER_TURNS` | `3`／`0` | 連續幾輪沒碰任務工具就提醒，`0` 關閉（local／frontier 預設） |
 | `AGENT_INLINE_TOOL_CALLS` | `true`／`false` | 把文字裡的 `<tool_call>…</tool_call>` 當工具呼叫（本機模型的補救；local／frontier 預設） |
 | `AGENT_EDIT_REINDENT` | `true`／`false` | Edit 找不到 old_string 時，容許整段縮排位移再比對（本機模型的補救；local／frontier 預設） |
-| `AGENT_MEMORY_SELECT` | `true`／`false` | 每次請求前挑出相關記憶放進訊息（有模型池時多一次 classifier 模型呼叫）；`false` 只留系統提示裡的記憶索引，模型自己用 `Memory` 工具讀全文（local／frontier 預設） |
+| `AGENT_MEMORY_SELECT` | `true`／`false` | 每次請求前挑出相關記憶放進訊息（有模型池時多一次 classifier 模型呼叫）；`false` 只留系統提示裡的記憶索引，模型自己用 `Read` 讀全文（local／frontier 預設） |
 | `AGENT_SUBAGENT_MAX_TURNS` | `50` | 子 agent 的輪數上限 |
 | `AGENT_BROWSER` | `true` | 是否提供 Browser 工具 |
 | `AGENT_BROWSER_HEADLESS` | `true` | `false` 時顯示瀏覽器視窗 |
@@ -371,7 +374,7 @@ office 類型不載入寫程式用的任務清單與 worktree 工具，而且每
 |---|---|---|
 | 專案說明檔 | `~/.agent/AGENTS.md`，以及根目錄到工作目錄每一層的 `.agent/AGENTS.md`、`AGENTS.md`、`agent.md` | 全文（上限 `AGENT_INSTRUCTION_MAX_CHARS`）；同層以 `agent.md` 優先，較深的目錄優先；支援 `@路徑` 匯入。`/init` 可以請模型掃描專案後寫出 `AGENTS.md` |
 | Skill | settings 的 `skillPaths`、`~/.agent/skills/`、`<workdir>/.agent/skills/` 下的 `<名稱>/SKILL.md`（優先度由低到高） | 只有名稱與描述；模型用 `Skill` 工具載入全文。使用者輸入 `/<名稱> [文字]`（互動模式或 `-p`）會直接把全文放進這次的使用者訊息，清除舊工具輸出時不會被清掉；內建指令同名時內建優先。frontmatter 可加 `platforms`（`windows`、`macos`、`linux`、`posix`）與 `requires-tools`（penna 工具名稱），條件不符的 Skill 不列入清單，但仍可用 `/<名稱>` 載入 |
-| 記憶 | `~/.agent/memory/`（user）、`<repo 根>/.agent/memory/`（project；repo 根 = 從工作目錄往上第一個有 `.git` 的祖先，git worktree 指回主 repo，沒有 `.git` 就是工作目錄），索引 `MEMORY.md` | 索引（上限 `AGENT_MEMORY_INDEX_MAX_LINES` 行）；內文用 `Memory` 工具讀寫 |
+| 記憶 | 每個專案一個資料夾：`~/.penna/projects/<專案路徑的代號>/memory/`（專案 = 從工作目錄往上第一個有 `.git` 的祖先，git worktree 指回主 repo，沒有 `.git` 就是工作目錄，所以同一個 repo 的 worktree 共用同一份），索引 `MEMORY.md` | 索引（上限 200 行與 25 KB）；內文模型用 `Read`、`Write`、`Edit` 讀寫，沒有專屬的記憶工具。記憶資料夾內的檔案不需要確認 |
 
 說明檔或 `SKILL.md` 在對話中改變（`/init`、手動編輯、安裝 Skill）時，互動模式會在這次請求結束後重新載入，下一輪就生效。
 
