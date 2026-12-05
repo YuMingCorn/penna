@@ -194,10 +194,8 @@ def test_a_message_containing_a_unicode_line_separator_survives_load(separator, 
     assert Session.load(tmp_path, session.id).messages == expected
 
 
-@pytest.mark.xfail(strict=True, reason="_append_record writes with strict UTF-8, so a message holding a lone "
-                                       "surrogate raises UnicodeEncodeError out of Session.append "
-                                       "(context/session.py:125-128)")
 def test_appending_a_message_with_a_lone_surrogate_does_not_raise(tmp_path):
     session = Session.create(tmp_path, persist=True)
-    session.append({"role": "user", "content": "a\ud800b"})
-    assert len(Session.load(tmp_path, session.id).messages) >= 1
+    message = {"role": "user", "content": "a\ud800b"}
+    session.append(message)
+    assert Session.load(tmp_path, session.id).messages[0] == message

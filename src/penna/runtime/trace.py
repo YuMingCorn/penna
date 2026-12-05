@@ -90,6 +90,7 @@ from typing import Any, AsyncIterator, Iterator
 
 from ..context.config import scrub_error_text
 from ..utils.file_lock import file_lock
+from ..utils.json_text import dumps_utf8_safe
 from ..utils.private_files import PRIVATE_DIR_MODE
 
 SCHEMA = 1
@@ -109,16 +110,6 @@ def traces_dir(agent_dir: Path) -> Path:
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:12]
-
-
-_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
-
-
-def _dumps(obj: Any) -> str:
-    """JSON 文字，可以照常用 UTF-8 寫入：落單的代理字元（例如工具輸出裡壞掉的位元組）寫成 \\udXXX 跳脫，
-    json.loads 讀回來完全相同。Python 字串裡的代理字元一定是落單的（成對的早已合成一個字元）。"""
-    text = json.dumps(obj, ensure_ascii=False, default=str)
-    return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
 
 
 def _read_from(events: Path, offset: int = 0, base: int = 0) -> tuple[int, list[dict[str, Any]], int]:
@@ -214,13 +205,13 @@ class Trace:
                         self._remember(r["agent"], str(r.get("tool_call_id") or ""), str(self.root / r["file"]))
             manifest = self.root / "manifest.json"
             if not manifest.is_file():
-                manifest.write_text(_dumps({
+                manifest.write_text(dumps_utf8_safe({
                     "schema": SCHEMA, "run_id": self.root.name, "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                     "workdir": str(Path(session.path).parent.parent.parent),
                     "session_file": str(session.path), "harness_version": _harness_version(),
                     "harness_source_sha": _source_sha(),
                     "python": sys.version.split()[0], "platform": platform.platform(),
-                }) + "\n", encoding="utf-8")
+                }, default=str) + "\n", encoding="utf-8")
         except OSError as e:
             self.failed = self.failed or f"{type(e).__name__}: {e}"
         try:                          # 獨立處理：寫不成功也不影響上面的接續序號與 manifest
@@ -258,7 +249,7 @@ class Trace:
         seq = self._seq
         if file_template:
             fields["file"] = file_template.format(seq=seq)
-        line = _dumps({"seq": seq, "ts": round(time.time(), 3), "type": type_, **fields})
+        line = dumps_utf8_safe({"seq": seq, "ts": round(time.time(), 3), "type": type_, **fields}, default=str)
         try:
             with events.open("ab") as f:
                 f.write((line + "\n").encode("utf-8", errors="replace"))
@@ -326,7 +317,7 @@ class Trace:
         return sha
 
     def schemas(self, schemas: list[dict[str, Any]]) -> str:
-        text = _dumps(schemas)
+        text = dumps_utf8_safe(schemas, default=str)
         sha = _sha(text)
         self._put_once(f"tools/{sha}.json", text)
         return sha
@@ -336,7 +327,7 @@ class Trace:
         同一則訊息在後續每一輪都會再送，只存一次，所以總量隨對話長度線性成長。"""
         shas = []
         for m in messages:
-            text = _dumps(m)
+            text = dumps_utf8_safe(m, default=str)
             sha = _sha(text)
             self._put_once(f"messages/{sha}.json", text)
             shas.append(sha)
@@ -347,7 +338,7 @@ class Trace:
         name = _SAFE.sub("_", role)[:40]
         seq = self.record("request_file", "requests/{seq:06d}-" + name + ".json", role=role)
         rel = f"requests/{seq:06d}-{name}.json"
-        return rel if self._put(rel, _dumps(payload)) else ""
+        return rel if self._put(rel, dumps_utf8_safe(payload, default=str)) else ""
 
 
 def engine_label(model: Any) -> dict[str, Any]:

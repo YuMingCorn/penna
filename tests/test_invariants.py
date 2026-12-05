@@ -26,6 +26,7 @@ from penna.runtime import trace as tr
 from penna.runtime.loop import _compact, _Tokens
 from penna.task.store import TaskError, TaskStore
 from penna.tools import default_tools
+from penna.utils.json_text import dumps_utf8_safe
 from .agent_factory import make_agent, scoped_engine
 
 T = default_tools()
@@ -504,7 +505,7 @@ json_values = st.recursive(
 @FAST
 @given(json_values)
 def test_trace_json_round_trips(obj):
-    text = tr._dumps(obj)
+    text = dumps_utf8_safe(obj, default=str)
     text.encode("utf-8")
     assert json.loads(text) == obj
 

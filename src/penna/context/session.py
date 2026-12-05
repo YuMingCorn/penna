@@ -34,6 +34,7 @@ from typing import Any
 
 from ..runtime.events import Event
 from ..runtime.trace import Trace
+from ..utils.json_text import dumps_utf8_safe
 
 INTERRUPTED = "Interrupted: the user stopped this tool call before it finished."
 CRASHED = "Process crashed or terminated unexpectedly before tool finished."
@@ -124,7 +125,7 @@ def _read_records(path: Path, warnings: list[str]) -> list[dict[str, Any]]:
 
 def _append_record(path: Path, rec: dict[str, Any]) -> None:
     with path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        f.write(dumps_utf8_safe(rec) + "\n")
         if rec.get("kind") in DURABLE_KINDS:
             f.flush()
             os.fsync(f.fileno())
