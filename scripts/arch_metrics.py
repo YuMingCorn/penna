@@ -4,6 +4,9 @@
 
 量的東西（全部從原始碼的 AST 算，不靠人工清點）：
   query_lines / query_breaks   runtime/loop.py 的 query() 行數與它自己函式本體裡的 break 數（不含巢狀函式）
+  terminal_sites               runtime/loop.py 裡建立 Terminal 變體（或呼叫 make_terminal）的函式與次數
+  done_sites                   runtime/loop.py 裡建立 Done 事件的函式與次數
+  turn_stage_lines             runtime/loop.py 的 TurnRunner 每個方法的行數
   agent_objects                AgentContext 或拆開後的 RunConfig / RuntimeServices / AgentScope 各有幾個欄位
   object_optional              runtime/、context/、model/ 裡型別註記含 `object` 的欄位或參數數
   hook_events                  hooks.py 的事件名稱數（EVENTS 常數）
@@ -85,6 +88,30 @@ def query_metrics() -> dict:
             "query_hook_calls": sum(isinstance(n, ast.Call) and "hook" in _dotted(n.func).lower()
                                     for n in _own_nodes(fn)),
             "query_hook_dispatch": sum(_is_dispatch(n) for n in _own_nodes(fn))}
+
+
+def turn_metrics() -> dict:
+    """runtime/loop.py 裡決定請求結束狀態的位置：建立 Terminal 變體（或呼叫 make_terminal）的函式與次數，
+    以及 TurnRunner 每個方法的行數。query() 的行數小，不能只是因為把程式碼搬進一個大方法。"""
+    tree = _parse("runtime/loop.py")
+    if tree is None:
+        return {"terminal_sites": None, "done_sites": None, "turn_stage_lines": None}
+    sites: dict[str, int] = {}
+    done_sites: dict[str, int] = {}
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names = [_dotted(c.func).split(".")[-1] for c in _own_nodes(fn) if isinstance(c, ast.Call)]
+            n = sum(name.startswith("Terminal") or name == "make_terminal" for name in names)
+            if n:
+                sites[fn.name] = sites.get(fn.name, 0) + n
+            if (d := names.count("Done")):
+                done_sites[fn.name] = done_sites.get(fn.name, 0) + d
+    stages: dict[str, int] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "TurnRunner":
+            stages = {m.name: m.end_lineno - m.lineno + 1 for m in node.body
+                      if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    return {"terminal_sites": sites, "done_sites": done_sites, "turn_stage_lines": stages}
 
 
 def hook_dispatch() -> dict:
@@ -238,6 +265,7 @@ def main() -> int:
     args = ap.parse_args()
     data: dict = {}
     data.update(query_metrics())
+    data.update(turn_metrics())
     data["agent_objects"] = agent_objects()
     data.update(object_optional())
     data.update(hook_metrics())

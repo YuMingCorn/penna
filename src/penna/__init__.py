@@ -4,7 +4,7 @@
 公開名稱用到才匯入：`penna --version` 這類指令不必載入整個 agent 迴圈。
 """
 
-__version__ = "0.0.23"
+__version__ = "0.0.24"
 
 __all__ = ["__version__", "Agent", "Event", "PermissionResult", "query"]
 

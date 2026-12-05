@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.24
+
+- Phase 3：query() 改寫成 TurnRunner 狀態機
+
 ## 0.0.23
 
 - Phase 2：AgentContext 拆成 RunConfig / RuntimeServices / AgentScope，移除 STATE 全域單例
