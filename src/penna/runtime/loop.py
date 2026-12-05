@@ -1,27 +1,3 @@
-"""Agent 迴圈：`query()` 把一次使用者請求跑成一條非同步事件流。
-
-`query()` 只負責串起 TurnRunner 的階段：
-  start（挑選相關記憶 → 寫入使用者訊息）
-  → evaluate_termination → prepare_turn（強制或依門檻壓縮、注入背景工作通知與中途指示）
-  → begin_turn / stream_model_turn（串流呼叫模型；StreamingToolExecutor 在串流中先啟動唯讀、自動放行的工具）
-  → execute_tool_batch（before_tool hook → 權限判定 → 執行工具 → after_tool（＋after_edit／on_error）hook）
-  → evaluate_termination … → finalize（寫入並送出 Done）。
-每一輪的結果（TurnOutcome）交給 evaluate_termination，它是唯一決定要不要結束的地方，回傳 NextTurn 或帶著 Terminal 的 Stop。
-hook 要求停止勝過輪數與 token 上限；上限只在本來要再跑一輪時才檢查。
-模型不再呼叫工具時跑 on_stop hook；hook 要求繼續就把回饋寫進對話再跑一輪（已到上限時不寫，直接結束），否則結束。
-上下文溢位時強制壓縮後重試一次，重試的那一輪不算進輪數。
-第一則 user 訊息寫進對話之後，階段裡發生預期外的例外時，存檔照樣以 Done(error) 結尾，例外繼續往外丟。
-模型串流因重複迴圈中止（StreamDone finish_reason=repetition_abort）時，丟棄這一輪的工具呼叫、截斷重複的文字，
-送出 RepetitionWarning，然後以 error 結束。模型呼叫失敗而以 error 結束前跑 on_error hook（source="model"）。
-需要使用者確認時，先送出 PermissionRequest 事件，再 await `can_use_tool` 回呼；沒有回呼（非互動模式）就一律拒絕。
-模型用 AskUser 工具問使用者時，問題以 UserQuestion 事件送出並 await `agent.scope.ask_user` 回呼；沒有回呼（-p、背景子 agent）時
-AskUser 不送給模型，模型照樣呼叫它也立刻得到「沒有使用者可以回答」。
-中斷一律是取消這個產生器所在的 asyncio task：已完成的工具結果寫回對話，Done(stop_reason="interrupted") 只寫進存檔
-（產生器已被取消，送不出去），然後重新丟出 CancelledError。
-on_stop hook 連續擋下達 max_stop_continuations 次仍不放行時，以 stop_blocked 結束，不當成完成。
-每個 Done 都帶對應的 Terminal 變體。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -48,7 +24,6 @@ if TYPE_CHECKING:
     from ..task.runner import TaskRecord
     from ..tools.bash import JobNotice
 
-# 中斷時寫進對話：否則下一個問題前面留著一個沒回答的問題，模型會先把使用者已經停掉的回答重寫一遍
 REPETITION_RESCUE_NOTE = (
     "<repetition-warning>\nYour previous reply got stuck repeating the same text and was cut off; any tool calls in it "
     "were discarded. Do not repeat that text. Continue the task from where the useful part ended: say something new, "
@@ -57,7 +32,6 @@ INTERRUPTED_NOTE = "Interrupted: the user stopped this answer before it finished
 
 
 def _note_interruption(session: Session) -> None:
-    """中斷時在對話裡記下使用者停止了；最後的回答已經完整寫進對話時不記（那個回答沒有被中斷）。"""
     last = session.messages[-1] if session.messages else {}
     if last.get("role") == "assistant" and not last.get("tool_calls"):
         return
@@ -79,7 +53,6 @@ def _notice_text(notices: list[JobNotice]) -> str:
 
 
 def _background_task_text(records: list[TaskRecord]) -> str:
-    """已結束的背景任務（例如背景子 agent）：completed 附結果，failed／killed 附錯誤。"""
     parts = []
     for r in records:
         body = str(r.result) if r.state == "completed" and r.result is not None else r.error
@@ -89,7 +62,6 @@ def _background_task_text(records: list[TaskRecord]) -> str:
 
 
 def _task_state(agent: Agent) -> str:
-    """壓縮時保留的任務狀態：有未完成任務才附上。"""
     tasks = agent.services.tasks
     try:
         return tasks.render() if tasks is not None and tasks.open_count() else ""
@@ -98,36 +70,32 @@ def _task_state(agent: Agent) -> str:
 
 
 def _steer_text(lines: list[str]) -> str:
-    """使用者中途打的字：包成一個區塊，讓模型知道這是跑到一半的方向修正，不是新的提問。"""
     if not lines:
         return ""
     return "<user-steering>\n" + "\n".join(lines) + "\n</user-steering>"
 
 
 def _drain_steer(agent: Agent) -> list[str]:
-    """取出累積的中途輸入。實作（CLI 的佇列）必須是非阻塞的，而且不能吞掉 EOF 記號。"""
     steer = agent.scope.steer
     if steer is None:
         return []
     try:
         return [x.strip() for x in steer() if x and x.strip()]
-    except Exception:  # noqa: BLE001  輸入層壞了不能讓整個請求掛掉
+    except Exception:  # noqa: BLE001
         return []
 
 
 def _hook_model(agent: Agent) -> ModelClient:
-    """給 prompt hook 與記憶挑選用的小模型：模型池的 classifier 角色。"""
     pool = agent.services.model_pool
     return pool.failover(pool.for_role("classifier"), role="classifier")
 
 
 def install_hook_runners(agent: Agent) -> None:
-    """裝上 prompt 類型 hook 的預設執行者（已有就不動）：用小模型串流一次，模型呼叫記進觸發 hook 的對話的 trace。"""
     hooks = agent.services.hooks
     if hooks.prompt_runner is None:
         async def prompt_runner(prompt: str) -> str:
             usage = agent.scope.usage.root().child("hook")
-            return await ask_model(_hook_model(agent), prompt,   # ask_model 自己把模型包進 judge trace
+            return await ask_model(_hook_model(agent), prompt,
                                    lambda u: usage.call(u.prompt_tokens, u.completion_tokens, u.cached_tokens))
         hooks.prompt_runner = prompt_runner
 
@@ -161,8 +129,6 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
 
 
 class _Tokens:
-    """估計目前上下文大小：上次模型回報的 prompt_tokens + 之後新增訊息的估計，與純估計取大。"""
-
     def __init__(self) -> None:
         self.reported = 0
         self.count_at_report = 0
@@ -191,7 +157,6 @@ class _Tokens:
 
 
 def _output_path_for(agent: Agent) -> Callable[[str], str] | None:
-    """清除佔位字用：tool_call_id → 完整輸出檔（給模型看的路徑；在工作目錄內用相對路徑）。沒有 trace 就不給。"""
     trace = agent.scope.session.trace
     if trace is None:
         return None
@@ -204,7 +169,6 @@ def _output_path_for(agent: Agent) -> Callable[[str], str] | None:
 
 
 def _record_sources(agent: Agent) -> str:
-    """摘要標頭裡的一句話：壓縮前的原始紀錄在哪裡（對話存檔、trace），模型缺細節時可以自己讀。不存檔就是空字串。"""
     session, workdir = agent.scope.session, agent.scope.workdir
     parts = []
     if session.persist:
@@ -218,8 +182,6 @@ def _record_sources(agent: Agent) -> str:
 
 
 def _contains_text(messages: list[dict[str, Any]], text: str) -> bool:
-    """尾段裡有沒有一則 user 訊息帶著這段請求原文。使用者輸入在訊息裡是獨立段落（前後是 \\n\\n 或頭尾），
-    只比對段落邊界，避免 "ok" 這種短請求誤中別的字裡的子字串。"""
     if not text:
         return True
     for m in messages:
@@ -231,8 +193,6 @@ def _contains_text(messages: list[dict[str, Any]], text: str) -> bool:
 
 def truncation_notice(agent: Agent, model: Any, messages: list[dict[str, Any]], schemas: list[dict[str, Any]],
                       usage: ev.Usage) -> ev.Notice | None:
-    """疑似被引擎截斷：本機估計送出的提示比引擎實際的視窗大，引擎回報處理的 prompt_tokens 卻沒超過視窗。
-    只警告，不自動壓縮（本機估計對中文與程式碼有誤差）。只在視窗來自引擎回報的精確值時檢查；每個節點每個會話一次。"""
     fact = getattr(model, "window", None)
     if not isinstance(fact, WindowFact) or fact.source != "engine" or not fact.engine_tokens or usage.prompt_tokens <= 0:
         return None
@@ -335,9 +295,8 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
 
 
 async def compact_now(agent: Agent, extra: str = "") -> AsyncIterator[ev.Event]:
-    """手動壓縮（CLI 的 /compact）。extra：給摘要的額外指示。"""
     session = agent.scope.session
-    async for e in _compact(agent, _Tokens(), "",   # 沒有進行中的請求：摘要標頭不寫 <current-request>
+    async for e in _compact(agent, _Tokens(), "",
                             force_reason="manual", extra=extra):
         e.agent = agent.scope.name
         session.record(e)
@@ -345,9 +304,6 @@ async def compact_now(agent: Agent, extra: str = "") -> AsyncIterator[ev.Event]:
 
 
 def _late_notices(agent: Agent) -> list[ev.Notice]:
-    """不在串流裡產生的通知：輔助呼叫的備援與斷路器、背景的再探測（視窗更新）。每一輪開始時取走並送出。
-    只有 lead（depth 0）取：池的佇列是整個池共用的，
-    子 agent 或背景子 agent 的事件沒有人讀，讓它們取走就等於吞掉使用者該看到的通知。"""
     pool = agent.services.model_pool
     return pool.drain_notices() if agent.scope.depth == 0 else []
 
@@ -359,8 +315,6 @@ def inject_turn_inputs(
     prompt: str = "",
     memory_context: str = "",
 ) -> list[ev.Event]:
-    """取出背景工作通知與（非首輪的）中途指示，組成使用者訊息寫入 agent.scope.session。
-    memory_context（挑出的相關記憶）接在使用者輸入後面。首輪的最前面放接續對話時發現的孤兒工作說明（如果有）。"""
     events: list[ev.Event] = []
     services, scope = agent.services, agent.scope
     notices = services.jobs.drain(scope.name)
@@ -383,7 +337,6 @@ def inject_turn_inputs(
 
 
 def _cut_repetition(text: str, pattern: str) -> str:
-    """只保留重複片段第一次出現（含）之前的內容；找不到片段時原樣回傳。"""
     pattern = pattern.strip()
     if not pattern:
         return text
@@ -392,7 +345,6 @@ def _cut_repetition(text: str, pattern: str) -> str:
 
 
 def _repetition_warning(alert: Any) -> ev.RepetitionWarning:
-    """把 RepetitionAlert（可能是 None）轉成事件；缺的欄位給中性預設值。"""
     try:
         count = int(getattr(alert, "repeat_count", 0) or 0)
     except (TypeError, ValueError):
@@ -403,31 +355,23 @@ def _repetition_warning(alert: Any) -> ev.RepetitionWarning:
 
 
 
-# ---- 一次請求的狀態機 ---------------------------------------------------------------------------
-# 每一輪的結果（TurnOutcome）交給 TurnRunner.evaluate_termination：它是唯一決定請求要不要結束的地方，
-# 回傳 TurnDecision：NextTurn（再跑一輪，可能先強制壓縮或先寫一則回饋）或 Stop（帶著這次請求的 Terminal）。
-
-
 @dataclass(frozen=True)
 class FirstTurn:
-    """請求剛開始，還沒有跑過任何一輪。"""
+    ...
 
 
 @dataclass(frozen=True)
 class ToolsRan:
-    """模型呼叫了工具，結果都已寫進對話。hook_stop 是 hook 要求停止的理由：None 是沒有要求，空字串是沒給理由的停止。"""
     hook_stop: str | None
 
 
 @dataclass(frozen=True)
 class Answered:
-    """模型回答完了，沒有呼叫工具。"""
     text: str
 
 
 @dataclass(frozen=True)
 class ModelFailed:
-    """模型呼叫失敗。overflow：錯誤是上下文溢位；got_output：失敗前已經收到輸出（那就不能重試）。"""
     message: str
     overflow: bool
     got_output: bool
@@ -435,7 +379,6 @@ class ModelFailed:
 
 @dataclass(frozen=True)
 class RepetitionCut:
-    """串流因重複迴圈被中止；這一輪的工具呼叫都丟棄了。"""
     message: str
 
 
@@ -444,7 +387,6 @@ TurnOutcome = FirstTurn | ToolsRan | Answered | ModelFailed | RepetitionCut
 
 @dataclass(frozen=True)
 class NextTurn:
-    """再跑一輪。events 先送出；compact="overflow" 時先強制壓縮；user_note 是先寫進對話的 user 訊息（on_stop hook 的回饋）。"""
     events: tuple[ev.Event, ...] = ()
     compact: str | None = None
     user_note: str | None = None
@@ -452,7 +394,6 @@ class NextTurn:
 
 @dataclass(frozen=True)
 class Stop:
-    """結束這次請求：送出 events，然後以 terminal 結束。"""
     terminal: ev.Terminal
     events: tuple[ev.Event, ...] = ()
 
@@ -462,12 +403,11 @@ TurnDecision = NextTurn | Stop
 
 @dataclass(eq=False)
 class ModelTurn:
-    """一輪的資料：模型串流的輸出與工具呼叫。這一輪的結果（outcome）由這些資料推出。"""
-    index: int                          # 0 起算；TurnStart / TurnEnd 用它
+    index: int
     executor: StreamingToolExecutor
     started: float
-    usage_base: tuple[int, int]         # 這一輪開始時已累計的 (prompt, completion) tokens
-    sent_count: int = 0                 # 送出時對話的訊息數：伺服器回報的 prompt_tokens 對應到這裡
+    usage_base: tuple[int, int]
+    sent_count: int = 0
     text: list[str] = field(default_factory=list)
     thinking: list[str] = field(default_factory=list)
     calls: dict[int, ToolCallState] = field(default_factory=dict)
@@ -495,12 +435,8 @@ E = TypeVar("E", bound=ev.Event)
 
 
 class TurnRunner:
-    """一次請求（query）的狀態與階段，每個階段是一個可以單獨測試的方法：
-    start → evaluate_termination →（prepare_turn → begin_turn → stream_model_turn → execute_tool_batch
-    → evaluate_termination）… → finalize。取消時 interrupt()、預期外的例外時 crash() 收尾，兩者也經過 finalize。"""
-
     def __init__(self, agent: Agent, prompt: str, can_use_tool: CanUseTool | None = None) -> None:
-        if agent.scope.depth == 0:   # 新的最上層請求：新的 token 帳本與子 agent 計數；派生的 agent 沿用上層的
+        if agent.scope.depth == 0:
             agent.start_request()
         self.agent = agent
         self.prompt = prompt
@@ -510,26 +446,24 @@ class TurnRunner:
         self.origin = HookOrigin(self.session, self.name, agent.scope.depth)
         self.usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "last_prompt_tokens": 0}
         self.tokens = _Tokens()
-        self.turns = 0                      # 已開始的輪數（溢位重試的那一輪不算）
+        self.turns = 0
         self.final_text = ""
         self.overflow_retried = False
-        self.repetition_rescued = False   # 上一輪是重複迴圈的自救：這一輪又重複就停止
+        self.repetition_rescued = False
         self.stop_continuations = 0
-        self.breaker = CallBreaker(agent.config.repeat_failure_limit)   # 每一輪的執行器共用：連續失敗跨輪計算
+        self.breaker = CallBreaker(agent.config.repeat_failure_limit)
         self.started = time.perf_counter()
-        self.cp_taken = [False]             # 這次請求是否已拍過檢查點（每一輪的執行器共用）
+        self.cp_taken = [False]
         self.cp_label = prompt.strip().splitlines()[0][:60] if prompt.strip() else "turn"
         self.executor: StreamingToolExecutor | None = None
-        self.pending: list[ToolCallState] = []   # 呼叫已寫進對話、結果還沒寫進去：取消時把有結果的寫進去
+        self.pending: list[ToolCallState] = []
 
     def out(self, e: E) -> E:
-        """這個 agent 送出的事件：標上名字，寫進對話存檔與 trace。"""
         e.agent = self.name
         self.session.record(e)
         return e
 
     async def start(self) -> AsyncIterator[ev.Event]:
-        """請求開始：裝上 prompt hook 的執行者、修補對話、記下 request、挑記憶、寫入第一則 user 訊息。"""
         agent, scope, cfg = self.agent, self.agent.scope, self.agent.config
         install_hook_runners(agent)
         self.session.repair()
@@ -545,10 +479,6 @@ class TurnRunner:
             yield self.out(e)
 
     async def evaluate_termination(self, outcome: TurnOutcome) -> TurnDecision:
-        """唯一決定請求要不要結束的地方：看上一輪的結果與上限，回傳 NextTurn 或 Stop（事件還沒送出）。
-        hook 要求停止（工具的 after_tool、回答後的 on_stop）勝過上限；上限（輪數、token 預算）只在本來要再跑一輪時才檢查。
-        決策用的計數也在這裡更新：stop hook 已要求繼續幾次、溢位是否已重試、溢位重試退回的那一輪、
-        重複迴圈是否剛自救過（自救一次；連續兩輪都重複才停止）。"""
         cfg = self.agent.config
         if not isinstance(outcome, RepetitionCut):
             self.repetition_rescued = False
@@ -565,7 +495,7 @@ class TurnRunner:
                     return Stop(ev.TerminalCompleted(), tuple(hook_events))
                 if verdict.kind == "stop":
                     return Stop(ev.TerminalHookStop(reason=verdict.reason), tuple(hook_events))
-                if self.stop_continuations >= cfg.max_stop_continuations:   # 擋到上限仍不放行：檢查沒過，不能記成完成
+                if self.stop_continuations >= cfg.max_stop_continuations:
                     notice = ev.Notice(text=f"on_stop hook 連續 {self.stop_continuations} 次未放行，停止："
                                             f"{verdict.reason or '（未提供理由）'}")
                     return Stop(ev.TerminalStopBlocked(reason=verdict.reason), (*hook_events, notice))
@@ -573,7 +503,7 @@ class TurnRunner:
                 feedback = f"<stop-hook-feedback>\n{verdict.reason or 'Continue working.'}\n</stop-hook-feedback>"
                 return self._within_limits(NextTurn(tuple(hook_events), user_note=feedback))
             case ModelFailed(message=message, overflow=overflow, got_output=got_output):
-                if overflow and not got_output and not self.overflow_retried:   # 強制壓縮後重試一次；這一輪不算
+                if overflow and not got_output and not self.overflow_retried:
                     self.overflow_retried = True
                     self.turns -= 1
                     return self._within_limits(NextTurn(compact="overflow"))
@@ -581,23 +511,21 @@ class TurnRunner:
             case RepetitionCut(message=message):
                 if self.repetition_rescued:
                     return await self._failed(message, ())
-                self.repetition_rescued = True   # 重複的部分已經丟掉（_discard_repetition）：提醒模型後再跑一輪
+                self.repetition_rescued = True
                 notice = ev.Notice(text=f"偵測到重複迴圈（{message}）：已丟掉重複的輸出，提醒模型後自動重試一次")
                 return self._within_limits(NextTurn((notice,), user_note=REPETITION_RESCUE_NOTE))
         assert_never(outcome)
 
     async def _failed(self, message: str, events: tuple[ev.Event, ...]) -> Stop:
-        """模型這一輪失敗（錯誤或重複迴圈）：跑 on_error hook，以 error 結束。"""
         hook_events = await self.agent.services.hooks.on_model_error(self.origin, message)
         return Stop(ev.TerminalError(message=message), (*events, *hook_events))
 
     def _within_limits(self, nxt: NextTurn) -> TurnDecision:
-        """本來要再跑一輪：輪數或這次最上層請求的 token 預算（整棵 agent 樹共用）用完時改成 Stop。"""
         cfg = self.agent.config
         if self.turns >= cfg.max_turns:
             notice = ev.Notice(text=f"已達輪數上限 {cfg.max_turns}，停止。")
             return Stop(ev.TerminalMaxTurns(max_turns=cfg.max_turns), (*nxt.events, notice))
-        ledger = self.agent.scope.run.ledger   # 整棵 agent 樹共用：子 agent 用掉的也算
+        ledger = self.agent.scope.run.ledger
         if ledger.exhausted:
             notice = ev.Notice(text=f"這次請求（含子 agent）已用掉 {ledger.used} tokens，達到預算上限 {ledger.budget}，停止。")
             return Stop(ev.TerminalTokenBudget(used_tokens=ledger.used, budget_tokens=ledger.budget),
@@ -605,8 +533,6 @@ class TurnRunner:
         return nxt
 
     async def prepare_turn(self, decision: NextTurn) -> AsyncIterator[ev.Event]:
-        """下一輪開始前：溢位時強制壓縮、寫入 on_stop hook 的回饋、取出背景工作通知與中途指示（第一輪以外）、
-        送出不在串流裡產生的通知、依門檻壓縮。"""
         agent = self.agent
         if decision.compact is not None:
             async for e in _compact(agent, self.tokens, self.prompt, force_reason=decision.compact):
@@ -624,7 +550,6 @@ class TurnRunner:
             yield self.out(e)
 
     def begin_turn(self) -> ModelTurn:
-        """開始新的一輪：建立這一輪的執行器。先記在 self.executor：串流中取消時要停掉它已經啟動的工具。"""
         index = self.turns
         self.turns += 1
         self.executor = self._new_executor()
@@ -639,14 +564,12 @@ class TurnRunner:
                                      breaker=self.breaker)
 
     async def stream_model_turn(self, turn: ModelTurn) -> AsyncIterator[ev.Event]:
-        """串流模型的回覆：文字、思考、工具呼叫（參數完整的先在背景啟動）、用量。
-        失敗時記在 turn.failed；重複迴圈中止時丟棄工具呼叫、記在 turn.cut；否則把 assistant 訊息寫進對話並送出 TurnEnd。"""
         agent, session = self.agent, self.session
         messages = [{"role": "system", "content": agent.system_prompt()}, *session.model_messages()]
         schemas = agent.scope.tools.schemas(include_deferred=False, hide=agent.hides_tool)
         yield self.out(ev.TurnStart(turn=turn.index))
         turn.sent_count = len(session.messages)
-        served: dict[str, Any] = {}   # 備援時由模型池填入實際回答的節點，model_call 才不會記成主節點
+        served: dict[str, Any] = {}
         try:
             async for event in self._model_stream(messages, schemas, served):
                 notice = self._take(turn, event, messages, schemas, served)
@@ -655,7 +578,7 @@ class TurnRunner:
                     yield self.out(notice)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001  模型或傳輸層的任何錯誤都交給 evaluate_termination 決定
+        except Exception as exc:  # noqa: BLE001
             await turn.executor.cancel()
             base_url = str(getattr(agent.scope.model, "base_url", "") or "")
             turn.failed = ModelFailed(explain_model_error(exc, base_url), is_context_overflow(exc), turn.got_output)
@@ -680,8 +603,6 @@ class TurnRunner:
 
     def _model_stream(self, messages: list[dict[str, Any]], schemas: list[dict[str, Any]],
                       served: dict[str, Any]) -> AsyncIterator[ev.Event]:
-        """這一輪的模型串流：有模型池就走 stream_with_fallback（備援、斷路器、中途斷線重送；不在節點表裡的模型
-        池直接呼叫）；有 trace 就記下來。"""
         model, pool, trace = self.agent.scope.model, self.agent.services.model_pool, self.session.trace
         role = "lead" if self.agent.scope.depth == 0 else "subagent"
         stream = pool.stream_with_fallback(model, messages, schemas, role=role, served=served)
@@ -692,8 +613,6 @@ class TurnRunner:
 
     def _take(self, turn: ModelTurn, e: ev.Event, messages: list[dict[str, Any]], schemas: list[dict[str, Any]],
               served: dict[str, Any]) -> ev.Notice | None:
-        """把一個串流事件記進這一輪。新的呼叫開始串流時，前面參數已完整的呼叫先在背景啟動；用量累計並更新上下文估計。
-        回傳要接著送出的「疑似被引擎截斷」通知（沒有就是 None）。"""
         notice: ev.Notice | None = None
         if isinstance(e, ev.TextDelta):
             turn.text.append(e.text)
@@ -711,7 +630,7 @@ class TurnRunner:
         elif isinstance(e, ev.StreamDone):
             if e.finish_reason == REPETITION_ABORT:
                 turn.abort = e
-        elif isinstance(e, ev.StreamRestart):   # 模型池要重送：這次回覆作廢（只可能有提前啟動的唯讀工具在跑）
+        elif isinstance(e, ev.StreamRestart):
             turn.executor.cancel_nowait()
             turn.executor = self.executor = self._new_executor()
             turn.text.clear()
@@ -733,7 +652,6 @@ class TurnRunner:
         return notice
 
     async def _discard_repetition(self, turn: ModelTurn, abort: ev.StreamDone) -> AsyncIterator[ev.Event]:
-        """重複迴圈：丟棄這一輪所有（可能被截斷的）工具呼叫，文字只留到重複片段第一次出現為止。"""
         await turn.executor.cancel()
         warning = _repetition_warning(abort.alert)
         yield self.out(warning)
@@ -751,7 +669,6 @@ class TurnRunner:
                                  f"(x{warning.repeat_count}, {warning.reason})")
 
     def _turn_end(self, turn: ModelTurn, stop_reason: str, tool_calls: int) -> ev.TurnEnd:
-        """這一輪結束：記下這一輪的 token 增量與耗時，產生 TurnEnd。"""
         prompt = self.usage_total["prompt_tokens"] - turn.usage_base[0]
         completion = self.usage_total["completion_tokens"] - turn.usage_base[1]
         duration = time.perf_counter() - turn.started
@@ -759,15 +676,12 @@ class TurnRunner:
                                    completion_tokens=completion, tool_calls=tool_calls, duration_s=duration))
 
     async def execute_tool_batch(self, turn: ModelTurn) -> AsyncIterator[ev.Event]:
-        """跑這一輪的工具呼叫（權限、hook、分批與並行由執行器負責），結果依呼叫順序寫進對話。
-        這一輪失敗、被截斷或沒有呼叫工具時什麼都不做。"""
         if not isinstance(turn.outcome, ToolsRan):
             return
         calls, usage = self.pending, self.agent.scope.usage
         usage.tools(len(calls))
         async for e in turn.executor.finish(calls):
-            if isinstance(e, Forwarded):      # 子 agent 或工具送出的事件：保留原本的 agent
-                # 子 agent 的事件已由它自己寫進 trace（共用主對話的 trace）；工具以這個 agent 送出的才寫
+            if isinstance(e, Forwarded):
                 self.session.record(e.event, trace=e.event.agent == self.name)
                 yield e.event
             else:
@@ -775,39 +689,31 @@ class TurnRunner:
         turn.hook_stop = turn.executor.hook_stop[0] if turn.executor.hook_stop else None
         for c in calls:
             self.session.append(self._tool_message(c))
-        self.pending = []      # 這一輪的結果都寫進對話了：之後的取消不能再看到它們
+        self.pending = []
 
     def _tool_message(self, c: ToolCallState) -> dict[str, Any]:
-        """工具結果的 tool 訊息。"""
         result = c.result
-        if result is None:   # 執行器的 finish() 保證每個呼叫都有結果；取消時只寫有結果的
+        if result is None:
             raise RuntimeError(f"tool call {c.id} has no result")
         return {"role": "tool", "tool_call_id": c.id, "content": result.content}
 
     def finalize(self, terminal: ev.Terminal) -> ev.Done:
-        """單一出口：記下這次請求的用量，產生 Done 並寫進對話存檔與 trace。"""
         duration = time.perf_counter() - self.started
         self.agent.scope.usage.request(self.usage_total, self.turns, terminal.stop_reason, duration_s=duration)
         return self.out(ev.Done(final_text=self.final_text, stop_reason=terminal.stop_reason, turns=self.turns,
                                 usage=self.usage_total, duration_s=duration, terminal=terminal))
 
     def interrupt(self) -> None:
-        """取消（Esc、Ctrl+C、關閉產生器）：先寫 turn_cancelled（之後補上的結果都算使用者停止），停掉還在跑的工具，
-        已有結果的寫進對話，其餘由 repair 補上，記下使用者停止了；Done 只寫進存檔（產生器已被取消，送不出去）。
-        不能 await 或 yield。"""
         self.session.log("turn_cancelled", turn=self.turns)
         self._close_pending()
         _note_interruption(self.session)
         self._record_end(ev.TerminalInterrupted())
 
     def crash(self, exc: Exception) -> None:
-        """某個階段發生預期外的例外（程式錯誤）：和取消一樣收尾，但沒有結果的呼叫標成崩潰而不是使用者停止；
-        存檔照樣以 Done(error) 結尾，例外由呼叫端繼續往外丟。"""
         self._close_pending()
         self._record_end(ev.TerminalError(message=f"internal error: {type(exc).__name__}: {exc}"))
 
     def _close_pending(self) -> None:
-        """停掉還在跑的工具，已有結果的依呼叫順序寫進對話，其餘由 session.repair 補上。"""
         if self.executor is not None:
             self.executor.adopt_finished_early_results(self.pending)
             self.executor.cancel_nowait()
@@ -819,7 +725,7 @@ class TurnRunner:
     def _record_end(self, terminal: ev.Terminal) -> None:
         try:
             self.finalize(terminal)
-        except Exception:  # noqa: BLE001  寫不進存檔也不能蓋掉原本的取消或例外
+        except Exception:  # noqa: BLE001
             pass
 
 
@@ -827,7 +733,6 @@ async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = 
     """跑一次使用者請求，產生事件流。對話是 agent.scope.session；agent.config 在每個用到的地方才讀，
     所以執行中改設定（例如權限模式）下一次判定就看得到。每一輪的結果由 evaluate_termination 決定要不要結束。"""
     run = TurnRunner(agent, prompt, can_use_tool)
-    # 第一則 user 訊息寫進對話之前，這次請求還沒開始：這段被取消時不寫中斷說明與 Done（否則對話會以 assistant 訊息開頭）
     async for e in run.start():
         yield e
     try:

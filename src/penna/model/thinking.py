@@ -1,8 +1,3 @@
-"""把串流文字裡的 <think>...</think> 拆成思考與一般文字。
-
-標籤可能被切在兩個 chunk 之間，所以結尾若可能是標籤前綴就先扣住。
-"""
-
 from __future__ import annotations
 
 OPEN, CLOSE = "<think>", "</think>"
@@ -49,7 +44,6 @@ class ThinkSplitter:
 
 
 def _partial_suffix(s: str, tag: str) -> int:
-    """s 的結尾和 tag 的開頭重疊多少字元。"""
     for n in range(min(len(s), len(tag) - 1), 0, -1):
         if s.endswith(tag[:n]):
             return n

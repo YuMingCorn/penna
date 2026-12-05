@@ -1,9 +1,3 @@
-"""取樣參數：一個不可變的值，依「全域 < 節點 < 角色」疊加後放進 chat completions 請求。
-
-未設定一律是 None，不會送出；0 是合法值（seed 0、penalty 0）。OpenAI 標準欄位、llama.cpp / vLLM
-自訂的 top_k、min_p、repetition_penalty 與使用者 extra_body 的各鍵，全部攤平放進請求 JSON。
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
@@ -29,14 +23,12 @@ class Sampling:
     extra_body: Mapping[str, Any] | None = None
 
     def over(self, base: "Sampling") -> "Sampling":
-        """這組設定疊在 base 上：有設定的欄位勝出，extra_body 逐鍵合併。"""
         merged = {f.name: getattr(base, f.name) if getattr(self, f.name) is None else getattr(self, f.name)
                   for f in fields(self)}
-        merged["extra_body"] = {**(base.extra_body or {}), **(self.extra_body or {})} or None   # {} 等於沒設
+        merged["extra_body"] = {**(base.extra_body or {}), **(self.extra_body or {})} or None
         return Sampling(**merged)
 
     def request_body(self) -> dict[str, Any]:
-        """放進請求 JSON 的欄位：標準欄位、伺服器自訂欄位，最後是 extra_body（同名時它勝出）。"""
         body = {k: getattr(self, k) for k in STANDARD_FIELDS + SERVER_FIELDS if getattr(self, k) is not None}
         return {**body, **(self.extra_body or {})}
 
@@ -50,5 +42,4 @@ class Sampling:
 
     @classmethod
     def from_config(cls, cfg: Any) -> "Sampling":
-        """全域取樣設定（不含 temperature：它由各節點自己的 temperature 決定）。"""
         return cls(**{k: getattr(cfg, k, None) for k in SAMPLING_KEYS if k != "temperature"})

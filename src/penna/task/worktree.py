@@ -1,15 +1,3 @@
-"""任務綁定的 git worktree（隔離工作區）。
-
-只有 `isolation=worktree` 的任務會用到：
-- 認領時在 `<repo>/.agent/worktrees/task-<id>` 從目前的 HEAD 建立分支 `agent/task-<id>`。
-  工作目錄不是 git repo（或還沒有任何 commit）時直接失敗，任務改成 needs_attention，不會退回主目錄工作。
-- 標成 completed 前，worktree 裡不能有未 commit 的變更。
-- 合併由 lead 用 MergeTaskWorktree 提出，每次都要使用者同意（不提供一律允許）：
-  `git merge --no-ff agent/task-<id>`；有衝突就 `git merge --abort`，主目錄維持原狀，任務改成 needs_attention。
-- 合併成功後刪除 worktree（`git worktree remove`，不加 --force），保留分支。有未 commit 變更的 worktree 永遠不刪。
-- 第一次建立 worktree 時把 `.agent/` 加進 `.git/info/exclude`（只影響本機），避免主目錄 `git add .` 把 worktree 當成內嵌 repo 加進去。
-"""
-
 from __future__ import annotations
 
 import os
@@ -19,7 +7,7 @@ from pathlib import Path
 
 
 class WorktreeError(RuntimeError):
-    """worktree 操作失敗。訊息直接回給模型。"""
+    ...
 
 
 @dataclass
@@ -83,7 +71,6 @@ class WorktreeManager:
         return os.path.normcase(str(Path(p).resolve()))
 
     def _registered(self) -> dict[str, tuple[Path, str]]:
-        """git worktree list 裡的 {路徑鍵: (路徑, 分支)}。"""
         out = self._git("worktree", "list", "--porcelain").stdout
         res, cur = {}, None
         for line in out.splitlines():
@@ -120,7 +107,6 @@ class WorktreeManager:
             exclude.write_text(text + ("" if text.endswith("\n") or not text else "\n") + ".agent/\n", encoding="utf-8")
 
     def ensure(self, task_id: str) -> Worktree:
-        """取得任務的 worktree，沒有就建立。"""
         self.toplevel()
         existing = self.get(task_id)
         if existing is not None:

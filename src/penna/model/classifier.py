@@ -1,17 +1,3 @@
-"""auto 模式的對話分類器：用同一個模型判斷「這次工具呼叫該不該放行」。
-
-定位：只在 `default` 會詢問的呼叫上觸發（規則已命中的不會走到這裡），所以它的任務不是取代
-規則，而是取代「逐一問使用者」。判定為 ASK 時照樣詢問，分類器出錯也退回詢問——
-分類器永遠不是安全邊界，deny 規則與硬拒絕清單在它之前就已擋掉危險指令。
-
-- 面向 local 模型時直接共用主模型實例（同一端點、同一模型、同一個並發 semaphore），避免多開連線搶佔本機 GPU 槽位。
-- 上下文取最近幾則對話（role/content，工具輸出截短），讓分類器知道使用者原本要做什麼。
-- 只吃 TextDelta 組出的文字，找最後一個 ALLOW / DENY / ASK 關鍵字；解析不出來就丟錯，
-  由 PermissionEngine 計數並退回詢問。
-- 每次呼叫的完整請求與回應寫進這次執行的 trace（role=classifier，含逾時與出錯的那幾次），
-  這樣才看得出「為什麼放行」。要寫進哪個 trace 由呼叫端的 judge_scope 決定（runtime/trace.py）。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -52,7 +38,6 @@ def _args_text(args: dict[str, Any]) -> str:
 
 
 def context_window(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """最近幾則對話，去掉工具輸出這類又長又沒決策資訊的內容。"""
     out: list[dict[str, Any]] = []
     for m in reversed(messages or []):
         role = m.get("role")
@@ -82,11 +67,10 @@ def parse_verdict(text: str) -> tuple[str, str]:
 
 @dataclass
 class PermissionClassifier:
-    """PermissionEngine.classifier 的實作。model 只要有 stream(messages, tools)（ModelClient 協定）。"""
     model: ModelClient
     timeout: float = 20.0
     on_usage: Callable[[int, int], None] | None = None
-    pool: ModelPool | None = None   # 模型池：給了就讓分類器的呼叫走池的備援與斷路器（模型不在節點表裡時沒有備援）
+    pool: ModelPool | None = None
     _sem: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1), repr=False)
 
     async def classify(self, tool: Tool, args: dict[str, Any], context: list[dict[str, Any]]) -> tuple[str, str]:
@@ -99,7 +83,7 @@ class PermissionClassifier:
         record = None if on_usage is None else lambda u: on_usage(u.prompt_tokens, u.completion_tokens)
         async with self._sem:
             model = self.pool.failover(self.model, role="classifier") if self.pool is not None else self.model
-            stream = traced_judge(model, "classifier").stream(req, [])   # 在權限判定的 judge_scope 裡才會記進 trace
+            stream = traced_judge(model, "classifier").stream(req, [])
             try:
                 reply = await asyncio.wait_for(ev.stream_text(stream, record), timeout=self.timeout)
             except asyncio.CancelledError:

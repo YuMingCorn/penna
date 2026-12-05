@@ -1,12 +1,3 @@
-"""編輯後檢查（roadmap E）：改檔工具成功後（after_edit hook）跑專案設定的檢查指令，失敗時把輸出附在工具結果後面給模型看。
-
-settings.json：
-  "postEditChecks": [{"glob": "*.py", "command": "ruff check {file}", "timeout": 60}]
-
-{file} 換成相對工作目錄、加了引號的檔案路徑；沒有 {file} 時指令原樣執行（例如整個專案的 typecheck）。
-glob 比對相對路徑或檔名。通過的檢查不輸出任何東西，不佔上下文。
-"""
-
 from __future__ import annotations
 
 from functools import partial
@@ -63,7 +54,6 @@ SAFE_PATH_RX = re.compile(r"[\w./ @+,=#()\[\]-]+")
 
 
 async def _run(check: EditCheck, rel: str, workdir: Path, child_env: ChildEnv) -> str:
-    """跑一個檢查；通過回傳空字串，失敗或逾時回傳給模型看的說明。"""
     if "{file}" in check.command and not SAFE_PATH_RX.fullmatch(rel):
         return f"[check] 略過 {check.command}：檔名 {rel!r} 含 shell 特殊字元，不放進指令執行"
     command = check.command.replace("{file}", f'"./{rel}"')   # ./ 開頭：檔名以 - 開頭時不會被當成選項
@@ -71,7 +61,7 @@ async def _run(check: EditCheck, rel: str, workdir: Path, child_env: ChildEnv) -
         proc, tree = await spawn(command, workdir, env=child_env.build())
     except OSError as e:
         return f"[check] {command}: 無法執行（{e}）"
-    res = await collect(proc, tree, check.timeout)   # 結束時一律收掉整棵行程樹
+    res = await collect(proc, tree, check.timeout)
     if res.timed_out:
         return f"[check] {command}: 超過 {check.timeout:g} 秒，已中止"
     if res.returncode == 0:
@@ -83,15 +73,11 @@ async def _run(check: EditCheck, rel: str, workdir: Path, child_env: ChildEnv) -
 
 
 def edit_check_timeout(checks: list[EditCheck]) -> int:
-    """編輯後檢查這個 Python hook 的逾時秒數。檢查並行執行，各自有逾時，所以取最長的一個再加上收尾時間；
-    不能用 hook 預設的 60 秒，否則設定 300 秒的檢查會被提早中止。"""
     return math.ceil(max((c.timeout for c in checks), default=0) + 3 * LINGER_SECONDS) + 5
 
 
 def edit_check_hook(checks: list[EditCheck], workdir: Path,
                     child_env: ChildEnv) -> Callable[[dict[str, Any]], Awaitable[str | None]]:
-    """after_edit hook：對剛寫入的檔案跑符合的檢查（同一個檔案的檢查並行），回傳失敗的輸出。
-    child_env 是檢查指令的子程序環境變數規則（.env 帶進來的金鑰不傳給它）。"""
     root = Path(workdir).resolve()
 
     async def post_edit_checks(payload: dict[str, Any]) -> str | None:
@@ -102,7 +88,7 @@ def edit_check_hook(checks: list[EditCheck], workdir: Path,
         try:
             rel = path.resolve().relative_to(root).as_posix()
         except ValueError:
-            return None   # 工作目錄外的檔案不歸專案的檢查管
+            return None
         results = await bounded_gather(IO_FANOUT, [partial(_run, c, rel, root, child_env)
                                                    for c in checks if c.applies_to(rel)])
         failed = [r for r in results if r]

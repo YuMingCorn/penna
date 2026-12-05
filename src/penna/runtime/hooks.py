@@ -58,7 +58,7 @@ HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_er
 HOOK_EVENTS: tuple[HookEvent, ...] = ("before_tool", "after_tool", "after_edit", "on_stop", "on_error",
                                       "on_permission_denied")
 _EVENT_BY_NAME: dict[str, HookEvent] = {e: e for e in HOOK_EVENTS}
-TOOL_EVENTS = frozenset({"before_tool", "after_tool", "after_edit", "on_error", "on_permission_denied"})   # matcher 比對 tool_name
+TOOL_EVENTS = frozenset({"before_tool", "after_tool", "after_edit", "on_error", "on_permission_denied"})
 REQUIRED_FIELD = {"command": "command", "prompt": "prompt", "http": "url"}
 HOOK_TYPES = tuple(REQUIRED_FIELD)
 DEFAULT_TIMEOUT = 60
@@ -76,7 +76,6 @@ PROMPT_HOOK_SYSTEM = (
 
 @dataclass
 class HookOutcome:
-    """一個 hook 的結果（Python hook 直接回傳；其他類型由 exit code、回應或回覆 JSON 轉成）。"""
     block: bool = False
     reason: str = ""
     additional_context: str = ""
@@ -85,7 +84,7 @@ class HookOutcome:
     stop_reason: str = ""
     error: str = ""
     updated_input: dict[str, Any] | None = None
-    updated_output: str | None = None   # after_tool：取代工具輸出（只對 MCP 工具生效，見執行器 _post）
+    updated_output: str | None = None
 
 
 HookResult = HookOutcome | str | None
@@ -124,7 +123,6 @@ class HookRun:
 
 @dataclass
 class HookResults:
-    """同一事件所有 hooks 的合併結果。updated_input 依註冊順序合併（同一個鍵以後面的為準）。"""
     runs: list[HookRun] = field(default_factory=list)
 
     @property
@@ -137,7 +135,6 @@ class HookResults:
 
     @property
     def updated_output(self) -> str | None:
-        """要取代工具輸出的文字；多個 hook 都給時註冊順序在後的為準，沒有 hook 給時是 None。"""
         found = [r.outcome.updated_output for r in self.runs if r.outcome.updated_output is not None]
         return found[-1] if found else None
 
@@ -155,12 +152,10 @@ class HookResults:
 
     @property
     def stop_reason(self) -> str | None:
-        """有 hook 要求結束請求（continue: false）時是它的理由（可能是空字串）；沒有時是 None。"""
         return next((r.outcome.stop_reason for r in self.runs if r.outcome.stop), None)
 
     @property
     def permission_decision(self) -> tuple[str, str] | None:
-        """多個 hook 給出不同決定時：deny > ask > allow。"""
         found = [(r.outcome.permission_decision, r.outcome.reason) for r in self.runs if r.outcome.permission_decision]
         for want in ("deny", "ask", "allow"):
             for d, why in found:
@@ -169,19 +164,15 @@ class HookResults:
         return None
 
     def feedback(self) -> str:
-        """附在工具結果後面的文字：擋下的理由與額外上下文，依註冊順序。"""
         return "\n".join(x for r in self.runs
                          for x in (r.outcome.reason if r.outcome.block else "", r.outcome.additional_context) if x)
 
-
-# ---- 每個生命週期點交給迴圈的結果 ---------------------------------------------------
 
 Verdict = Literal["allow", "deny", "ask"]
 
 
 @dataclass(frozen=True)
 class ToolGate:
-    """before_tool 的結果。verdict：hook 改寫的權限判定（None＝沒改寫）；blocked 時 verdict 一定是 deny。"""
     verdict: Verdict | None = None
     reason: str = ""
     blocked: bool = False
@@ -192,22 +183,19 @@ class ToolGate:
 
 @dataclass(frozen=True)
 class CallFeedback:
-    """after_tool／after_edit／on_error（工具）的合併結果：要附在工具結果後面的回饋，以及要不要結束請求。"""
     feedback: str = ""
     stop_reason: str | None = None
-    updated_output: str | None = None   # after_tool hook 要用來取代工具輸出的文字（只有 after_tool 這一階段算）
+    updated_output: str | None = None
 
 
 @dataclass(frozen=True)
 class StopVerdict:
-    """on_stop 的結果。finish：照常結束；continue：把 reason 交給模型再做一輪；stop：hook 要求結束（hook_stop）。"""
     kind: Literal["finish", "continue", "stop"] = "finish"
     reason: str = ""
 
 
 @dataclass(frozen=True)
 class HookOrigin:
-    """觸發 hook 的對話與 agent：payload 的 session_id／transcript_path／agent_name，以及 prompt hook 的 trace 去處。"""
     session: Any
     agent_name: str
     depth: int = 0
@@ -222,7 +210,6 @@ def _loads_object(text: str) -> dict[str, Any] | None:
 
 
 def outcome_from_json(event: str, data: dict[str, Any]) -> HookOutcome:
-    """hook 回傳的 JSON 物件 → HookOutcome（command 的 stdout、http 回應本文、prompt 的回覆共用）。"""
     out = HookOutcome()
     if data.get("continue") is False:
         out.stop, out.stop_reason = True, str(data.get("stopReason") or "")
@@ -240,7 +227,7 @@ def outcome_from_json(event: str, data: dict[str, Any]) -> HookOutcome:
     updates = [u for u in (data.get("updatedInput"), specific.get("updatedInput")) if isinstance(u, dict)]
     if updates:
         out.updated_input = {k: v for u in updates for k, v in u.items()}
-    if event == "after_tool":   # 取代輸出只有 after_tool 看得懂；其他事件回了也當沒有
+    if event == "after_tool":
         replaced = [u for u in (data.get("updatedOutput"), specific.get("updatedOutput")) if u is not None]
         if replaced:
             last = replaced[-1]
@@ -249,7 +236,6 @@ def outcome_from_json(event: str, data: dict[str, Any]) -> HookOutcome:
 
 
 def parse_outcome(event: str, exit_code: int | None, stdout: str, stderr: str) -> HookOutcome:
-    """把 shell hook 的 exit code 與輸出轉成 HookOutcome（Claude Code 相容）。"""
     if exit_code == 2:
         return HookOutcome(block=True, reason=stderr.strip() or f"{event} hook 以 exit code 2 阻擋")
     if exit_code != 0:
@@ -260,7 +246,6 @@ def parse_outcome(event: str, exit_code: int | None, stdout: str, stderr: str) -
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
-    """從 LLM 回覆取出 JSON 物件（容許 ``` 圍欄或前後說明文字）。"""
     s = text.strip()
     fence = FENCE_RX.search(s)
     if fence:
@@ -274,7 +259,6 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
 
 
 def decision_outcome(event: str, reply: str) -> HookOutcome:
-    """prompt hook 的回覆 → HookOutcome。回覆不是 JSON 物件時是不擋下的錯誤。"""
     data = _extract_json_object(reply)
     if data is None:
         return HookOutcome(error=f"hook 回覆不是 JSON 物件：{reply.strip()[:200]}")
@@ -326,22 +310,18 @@ def _ran_events(results: HookResults, event: str, agent_name: str) -> list[ev.Ho
 
 
 def settings_event(name: str) -> HookEvent | None:
-    """設定檔裡的事件名稱 → 生命週期點；不認得是 None。"""
     return _EVENT_BY_NAME.get(name)
 
 
 @dataclass
 class HookDispatcher:
-    """所有 hook 的唯一入口：載入設定、註冊內部 hook，並在六個生命週期點執行、合併成迴圈要的結果。"""
     workdir: Path
     specs: list[HookSpec] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     prompt_runner: PromptRunner | None = None
     http_transport: httpx.AsyncBaseTransport | None = None
-    child_env: ChildEnv = field(default_factory=ChildEnv)   # command hook 的子程序環境變數（會話共用的那一個由建立方放進來）
-    _output_warned: bool = field(default=False, repr=False)   # 執行器每一輪重建，所以「只警告一次」記在這裡
-
-    # ---- 註冊 -------------------------------------------------------------------
+    child_env: ChildEnv = field(default_factory=ChildEnv)
+    _output_warned: bool = field(default=False, repr=False)
 
     def _register(self, spec: HookSpec) -> HookSpec:
         configured = sum(1 for s in self.specs if s.event == spec.event and s.kind != "python")
@@ -384,7 +364,6 @@ class HookDispatcher:
                                        kind=kind, config=dict(config)))
 
     def load_settings(self, blocks: list[tuple[str, Any]]) -> None:
-        """blocks：[(來源路徑, settings.json 的 "hooks" 物件), ...]，依讀取順序全部加入；問題記進 errors。"""
         for source, hooks in blocks:
             if not isinstance(hooks, dict):
                 self.errors.append(f"{source}: hooks 必須是物件")
@@ -408,8 +387,6 @@ class HookDispatcher:
     def count(self, event: str | None = None) -> int:
         return sum(1 for s in self.specs if event is None or s.event == event)
 
-    # ---- 六個生命週期點 -----------------------------------------------------------
-
     async def before_tool(self, origin: HookOrigin, tool_name: str,
                           tool_input: dict[str, Any]) -> tuple[ToolGate, list[ev.HookRan]]:
         results, events = await self._run(origin, "before_tool", {"tool_name": tool_name, "tool_input": tool_input})
@@ -426,7 +403,6 @@ class HookDispatcher:
 
     async def after_call(self, origin: HookOrigin, *, tool_name: str, tool_input: dict[str, Any], content: str,
                          is_error: bool, edited: bool, turn: int) -> tuple[CallFeedback, list[ev.HookRan]]:
-        """一個已執行的工具呼叫之後：after_tool，成功改檔時再跑 after_edit，結果是錯誤時再跑 on_error。"""
         response = {"content": content, "is_error": is_error}
         base = {"tool_name": tool_name, "tool_input": tool_input, "turn": turn, "tool_response": response}
         stages: list[tuple[HookEvent, dict[str, Any]]] = [("after_tool", base)]
@@ -451,14 +427,11 @@ class HookDispatcher:
 
     async def on_permission_denied(self, origin: HookOrigin, *, tool_name: str, tool_input: dict[str, Any],
                                    reason: str) -> list[ev.HookRan]:
-        """一個工具呼叫被拒絕：on_permission_denied，只通知（hook 的結果不影響判定）。"""
         _, events = await self._run(origin, "on_permission_denied",
                                     {"tool_name": tool_name, "tool_input": tool_input, "reason": reason})
         return events
 
     def warn_ignored_output(self, tool_name: str) -> str:
-        """after_tool hook 對內建工具回了 updatedOutput：只有 MCP 工具的輸出能被取代，這次被忽略。
-        整個會話只警告一次：第一次回傳警告文字（也記進 errors），之後回傳空字串。"""
         if self._output_warned:
             return ""
         self._output_warned = True
@@ -478,11 +451,8 @@ class HookDispatcher:
         return StopVerdict(), events
 
     async def on_model_error(self, origin: HookOrigin, error: str) -> list[ev.HookRan]:
-        """請求因模型呼叫失敗而結束：on_error（source="model"），只通知。"""
         _, events = await self._run(origin, "on_error", {"source": "model", "tool_name": "", "error": error})
         return events
-
-    # ---- 執行 -------------------------------------------------------------------
 
     async def _run(self, origin: HookOrigin, event: HookEvent,
                    payload: dict[str, Any]) -> tuple[HookResults, list[ev.HookRan]]:
@@ -493,7 +463,7 @@ class HookDispatcher:
                 "transcript_path": str(getattr(origin.session, "path", "")),
                 "cwd": str(self.workdir), "hook_event_name": event, "agent_name": origin.agent_name,
                 "depth": origin.depth, **payload}
-        with judge_scope(origin.session, origin.agent_name):   # prompt hook 的模型呼叫記進這個對話的 trace
+        with judge_scope(origin.session, origin.agent_name):
             runs = await bounded_gather(IO_FANOUT, [partial(self._run_one, s, full) for s in specs])
         results = HookResults(list(runs))
         return results, _ran_events(results, event, origin.agent_name)
@@ -523,14 +493,11 @@ class HookDispatcher:
             return HookOutcome(error=f"無法執行：{e}"), None
         # 用 ASCII 跳脫：Windows 上的 hook 程式常以 cp950 讀 stdin，非 ASCII 字元會解碼失敗
         data = json.dumps(payload, ensure_ascii=True).encode("ascii")
-        res = await collect(proc, tree, spec.timeout, data)   # 結束時一律收掉整棵行程樹
+        res = await collect(proc, tree, spec.timeout, data)
         if res.timed_out:
             return HookOutcome(error=f"逾時（{spec.timeout} 秒）"), None
         return parse_outcome(spec.event, res.returncode, decode(res.stdout), decode(res.stderr)), res.returncode
 
-
-# ---- 執行類型登錄表 -----------------------------------------------------------
-# 每個執行器回傳 (HookOutcome, exit_code)；非 command 類型成功是 0、錯誤是 None。
 
 Executor = Callable[[HookDispatcher, HookSpec, dict[str, Any]], Awaitable[tuple[HookOutcome, int | None]]]
 
@@ -560,14 +527,14 @@ async def _call_in_daemon_thread(func: Callable[[dict[str, Any]], Any], payload:
         error: BaseException | None = None
         try:
             value = context.run(func, payload)
-        except Exception as e:  # noqa: BLE001  錯誤照常交給呼叫端
+        except Exception as e:  # noqa: BLE001
             error = e
-        except BaseException as e:  # noqa: BLE001  SystemExit 這類不能放進 Future
+        except BaseException as e:  # noqa: BLE001
             error = RuntimeError(f"{type(e).__name__}: {e}")
         try:
             loop.call_soon_threadsafe(settle, value, error)
         except RuntimeError:
-            pass   # 事件迴圈已經關閉：沒有人在等這個結果
+            pass
 
     threading.Thread(target=target, name=f"hook-{getattr(func, '__name__', 'python')}", daemon=True).start()
     return await asyncio.wait_for(fut, timeout)
@@ -588,7 +555,6 @@ async def _run_python(manager: HookDispatcher, spec: HookSpec,
 
 
 async def ask_model(model: Any, prompt: str, on_usage: Callable[[ev.Usage], None] | None = None) -> str:
-    """用小模型串流一次 prompt hook 的判斷；on_usage 給呼叫端記帳。"""
     messages = [{"role": "system", "content": PROMPT_HOOK_SYSTEM}, {"role": "user", "content": prompt}]
     return await ev.stream_text(traced_judge(model, "hook_prompt").stream(messages, []), on_usage)
 

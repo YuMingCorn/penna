@@ -1,28 +1,3 @@
-"""串流工具執行器：模型還在串流時，就先啟動唯讀、自動放行的工具呼叫。
-
-每一輪建立一個執行器：
-  maybe_launch(i, ...)  第 i 個呼叫的參數已完整（下一個呼叫開始串流時）就呼叫。參數能嚴格解析、對照 schema 沒有錯誤
-                        也不需要轉型（tools.schema.validate_args）、`tool.is_read_only(args)` 為真、
-                        而且前面的呼叫都已提早處理時，在背景跑
-                        before_tool hook（套用 updatedInput、記下 additionalContext）與權限判定；
-                        判定是 allow（不用詢問）且套用後仍唯讀，就立刻開始執行。這個方法不會阻塞串流。
-  finish(calls)         依原本順序送出事件（ToolCall → hook／權限 → 工具轉送的事件 → ToolResult）。
-                        等待已提早啟動的工具；其餘唯讀呼叫並行（bounded_gather），會修改狀態或出錯的
-                        呼叫逐一執行；之後跑 after_tool（＋after_edit／on_error）。
-finish 解析參數時（repair_tool_json 修 JSON 文字）再用 validate_args 對照 schema：能無損轉型的就轉（"5" → 5），
-有明確不符的回錯誤給模型，說明每個欄位期望的型別與收到的值。延遲載入、還沒啟用的工具參數有錯時，錯誤多提示先用
-ToolSearch 載入 schema；參數正確而且獲准執行時，和 ToolSearch 一樣啟用它（下一輪起送 schema）。
-每個呼叫的 before_tool hook 與權限判定只跑一次，結果在 finish 重用。只有「前綴」的呼叫會提早執行：
-一旦有一個呼叫不能提早，它後面的呼叫都留到 finish，避免唯讀呼叫跑在前面會修改檔案的呼叫之前。
-上限（都來自 agent.config）：
-  - 同時在跑的工具最多 max_parallel_tools 個（每個執行器一組名額，_run_tool 裡拿）；串流中提早處理的呼叫也最多這麼多個。
-    名額放在每一次執行都會經過的 _run_tool：提早開始、但 finish 沒有認領的那一次（之後參數又變了）還在跑時，
-    finish 執行的那一次也照樣排隊，加起來不會超過上限。
-  - 每個呼叫拿到名額後才開始計時，超過 tool.timeout_s（沒宣告就是 tool_timeout_s）就取消並回報逾時。
-  - CallBreaker：同一個呼叫（工具名稱＋正規化的參數）連續失敗 repeat_failure_limit 次後，之後一模一樣的呼叫
-    不執行，直接回結構化的錯誤；成功一次就歸零。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -47,7 +22,6 @@ from ..utils.json_text import loads_untrusted
 if TYPE_CHECKING:
     from .agent import Agent
 
-# 串流中不提早啟動的工具：子 agent 可能寫檔，串流若被中止（重複迴圈）會留下做到一半的工作
 NO_EARLY_LAUNCH = frozenset({"Agent"})
 DEFAULT_QUEUE_MAXSIZE = 256
 
@@ -57,19 +31,12 @@ CallKey = tuple[str, str]
 
 @dataclass
 class CallBreaker:
-    """同一個呼叫連續失敗 limit 次後，之後一模一樣的呼叫直接拒絕（不跑權限判定、不執行）。
-    只有真的執行過的呼叫才算成功或失敗；被它拒絕、被權限拒絕或參數錯誤的呼叫都不算。
-    成功的呼叫清掉自己的計數；成功而且可能改了狀態（不是唯讀）的呼叫清掉全部計數：工作區變了，
-    同樣的參數可能有不同的結果（例如改完程式再跑一次同一個測試指令）。
-    使用者在詢問時拒絕的呼叫另記在 denied：同一次請求、同一個權限模式下一模一樣的重複呼叫不再詢問，直接拒絕。
-    一次請求、一個 agent 一份：TurnRunner 建立，傳給每一輪的執行器。"""
     limit: int
     streaks: dict[CallKey, int] = field(default_factory=dict)
     denied: dict[CallKey, str] = field(default_factory=dict)
 
     @staticmethod
     def key(name: str, args: dict[str, Any] | None, raw_args: str) -> CallKey:
-        """(工具名稱, 正規化的參數 JSON)；參數解析不出來時用原始字串。"""
         if args is None:
             return name, raw_args
         return name, json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
@@ -114,13 +81,11 @@ class PermissionResult:
 
 @dataclass
 class Forwarded:
-    """工具執行期間送出的事件（子 agent、進度回報）：保留原本的 agent 欄位。"""
     event: ev.Event
 
 
 @dataclass
 class ToolCallState:
-    """一個工具呼叫在這一輪的狀態。args 是實際執行用的參數（已套用 before_tool 的 updatedInput）。"""
     id: str
     name: str
     raw_args: str
@@ -131,8 +96,8 @@ class ToolCallState:
     result: ToolOutput | None = None
     index: int = -1
     hook_context: str = ""
-    decision: tuple[str, str, str] = ("", "", "")   # (allow|deny, 誰判的, 理由)
-    circuit_key: CallKey | None = None               # 有值 = 這個呼叫會被執行，結果要記進 CallBreaker
+    decision: tuple[str, str, str] = ("", "", "")
+    circuit_key: CallKey | None = None
 
 
 class EventQueue:
@@ -199,8 +164,6 @@ def _canonical(args: dict[str, Any]) -> str:
 
 
 def _strict_args(tool: Tool, raw_args: str) -> dict[str, Any] | None:
-    """嚴格解析（不修補）：要是 JSON 物件、對照 schema 沒有錯誤而且不需要轉型，否則回傳 None（留給 finish 處理）。
-    轉型要靠 JSON 文字比對才看得出來：True == 1、5 == 5.0 在 Python 裡相等。"""
     try:
         args = loads_untrusted(raw_args or "{}")
     except ValueError:
@@ -214,8 +177,6 @@ def _strict_args(tool: Tool, raw_args: str) -> dict[str, Any] | None:
 
 
 def _invalid_arguments(tool: Tool, problems: list[str], registry: ToolRegistry) -> str:
-    """參數對照 schema 有錯：每個欄位一行（期望的型別與模型給的值）。延遲載入、還沒啟用的工具，模型沒看過
-    完整的 schema，多提示一句先用 ToolSearch 載入。"""
     lines = "\n".join(f"- {p}" for p in problems)
     text = f"Error: invalid arguments for {tool.name}:\n{lines}\nCall the tool again with valid arguments."
     if tool.defer and not registry.is_active(tool.name):
@@ -224,7 +185,6 @@ def _invalid_arguments(tool: Tool, problems: list[str], registry: ToolRegistry) 
 
 
 def _changes_files(tool: Tool, args: dict[str, Any] | None) -> bool:
-    """執行前要不要拍檢查點；判斷失敗（怪參數）時當成會改檔案。"""
     try:
         return tool.changes_files(args or {})
     except Exception:  # noqa: BLE001
@@ -236,13 +196,12 @@ def _read_only(tool: Tool | None, args: dict[str, Any] | None) -> bool:
         return False
     try:
         return bool(tool.is_read_only(args))
-    except Exception:  # noqa: BLE001  read_only_fn 遇到怪參數時當成會修改狀態
+    except Exception:  # noqa: BLE001
         return False
 
 
 @dataclass
 class _Prepared:
-    """maybe_launch 先做好的部分；finish 依 (index, id, name, raw_args) 認領。"""
     index: int
     id: str
     name: str
@@ -265,8 +224,6 @@ class StreamingToolExecutor:
         self.registry = registry
         self.agent = agent
         self.hooks = hooks
-        # 預設的權限判定每次呼叫才讀 agent 現在的模式與工作目錄（agent.check_scope()），不在建立時綁死：
-        # 同一批工具呼叫裡，前面的工具把模式改了，下一個呼叫就照新的模式判定
         self.check_permission: CheckPermission = check_permission or self._check_permission
         self.queue = emit if emit is not None else EventQueue(agent.config.event_queue_maxsize)
         self.session = agent.scope.session
@@ -283,7 +240,7 @@ class StreamingToolExecutor:
                                 max_background_jobs=agent.config.max_background_jobs)
         self.breaker = breaker if breaker is not None else CallBreaker(agent.config.repeat_failure_limit)
         self.max_parallel = agent.config.max_parallel_tools
-        self._slots = asyncio.Semaphore(self.max_parallel)   # 同時在跑的工具呼叫
+        self._slots = asyncio.Semaphore(self.max_parallel)
         self._launched: dict[int, _Prepared] = {}
         self._attempted: set[int] = set()
         self._prefix_ok = True
@@ -294,8 +251,6 @@ class StreamingToolExecutor:
     async def _check_permission(self, tool: Tool, args: dict[str, Any], messages: list[dict[str, Any]]) -> Decision:
         agent = self.agent
         return await agent.services.permissions.check_async(agent.check_scope(), tool, args, messages)
-
-    # ---- 串流中 -------------------------------------------------------------------
 
     def maybe_launch(self, call_index: int, call_id: str, name: str, raw_args: str) -> bool:
         """參數已完整的呼叫：符合條件就在背景開始處理並回傳 True。不會 await，串流不會被卡住。"""
@@ -330,15 +285,14 @@ class StreamingToolExecutor:
         return True
 
     async def _prepare(self, p: _Prepared) -> None:
-        """before_tool hook → 套用 updatedInput → 權限判定（deny 規則永遠優先於 hook）。"""
         tool = self.registry.get(p.name)
-        if tool is None:   # 呼叫端只對已註冊的工具準備
+        if tool is None:
             raise RuntimeError(f"cannot prepare unknown tool {p.name!r}")
         gate, events = await self.hooks.before_tool(self.origin, p.name, p.args)
         p.gate, p.hook_events = gate, events
         run_args = {**p.args, **(gate.updated_input or {})}
         p.run_args = run_args
-        with judge_scope(self.session, self.agent_name):   # auto 分類器的模型呼叫記進這個對話的 trace
+        with judge_scope(self.session, self.agent_name):
             d = await self.check_permission(tool, run_args, self.session.messages)
         if d.verdict != "deny" and gate.verdict is not None:
             if gate.blocked:
@@ -350,8 +304,6 @@ class StreamingToolExecutor:
 
     def _call_ctx(self, call_id: str, name: str) -> ToolContext:
         return replace(self.tctx, tool_call_id=call_id, tool_name=name)
-
-    # ---- 取消 ---------------------------------------------------------------------
 
     def _pending(self) -> list[asyncio.Future[Any]]:
         early = [t for p in self._launched.values() for t in (p.prep, p.task) if t is not None]
@@ -366,21 +318,17 @@ class StreamingToolExecutor:
                 c.result = task.result()
 
     def cancel_nowait(self) -> None:
-        """同步取消所有提早啟動的工作（給 CancelledError／GeneratorExit 處理用，不 await）。"""
         self._closed = True
         for t in self._pending():
             t.cancel()
 
     async def cancel(self) -> None:
-        """取消並等待所有提早啟動的工作結束，之後丟棄它們（串流中止時用）。"""
         self._closed = True
         pending = self._pending()
         for t in pending:
             t.cancel()
         await settle(pending)
         self._launched.clear()
-
-    # ---- 串流結束後 ----------------------------------------------------------------
 
     def _claim(self, c: ToolCallState) -> _Prepared | None:
         p = self._launched.get(c.index)
@@ -389,7 +337,6 @@ class StreamingToolExecutor:
         return None
 
     async def finish(self, calls: list[ToolCallState]) -> AsyncIterator[Any]:
-        """執行這一輪的所有呼叫並依序產生事件；工具轉送的事件包成 Forwarded。"""
         try:
             async for e in self._finish(calls):
                 yield e
@@ -496,14 +443,12 @@ class StreamingToolExecutor:
                                     duration_s=result.duration_s, output_path=result.output_path)
 
     async def _run_call(self, c: ToolCallState, p: _Prepared | None) -> None:
-        """執行一個呼叫（或等它在串流中已經開始的那一次）。結果一出來就寫在呼叫上，取消時已完成的結果才不會丟掉。"""
         if p is not None and p.task is not None and c.allowed and not c.error:
             c.result = await p.task
         else:
             c.result = await self._execute(c)
 
     async def _resolve(self, c: ToolCallState, tool: Tool, d: Decision, key: CallKey) -> AsyncIterator[ev.Event]:
-        """把權限判定變成 allow／deny：需要詢問時送出 PermissionRequest 並 await can_use_tool。"""
         perms = self.agent.services.permissions
         at = self.agent.check_scope()
         args = c.args if c.args is not None else {}
@@ -522,7 +467,7 @@ class StreamingToolExecutor:
                 ans = await self.can_use_tool(req)
                 source = "user"
             rules: list[str] = []
-            if ans.allow and ans.remember and req.suggestion:   # 只記有提供「一律允許」的呼叫（網頁可以送任何回答）
+            if ans.allow and ans.remember and req.suggestion:
                 rules = [str(r) for r in perms.remember(at, tool, args) or []]
             c.allowed = ans.allow
             reason = ans.message or ("" if ans.allow else "使用者拒絕")
@@ -547,7 +492,7 @@ class StreamingToolExecutor:
                                             reason=d.reason, source=d.source)
 
     async def _checkpoint(self, calls: list[ToolCallState]) -> None:
-        checkpoints = self.agent.services.checkpoints if self.agent.scope.depth == 0 else None   # 只有 lead 拍檢查點
+        checkpoints = self.agent.services.checkpoints if self.agent.scope.depth == 0 else None
         if checkpoints is None or self.cp_taken is None or self.cp_taken[0]:
             return
         has_mutating = any(
@@ -561,7 +506,6 @@ class StreamingToolExecutor:
                 self.session.log("checkpoint", **cp.record())
 
     async def _drain_while(self, aw: Awaitable[Any]) -> AsyncIterator[Any]:
-        """等待 aw 的同時轉送佇列裡的事件；最後產生 aw 的結果。被取消時一併取消 aw。"""
         runner = asyncio.ensure_future(aw)
         self._running.add(runner)
         runner.add_done_callback(self._running.discard)
@@ -588,7 +532,6 @@ class StreamingToolExecutor:
         yield result
 
     async def _post(self, c: ToolCallState) -> AsyncIterator[Any]:
-        """已執行的呼叫：after_tool（＋成功改檔時 after_edit、錯誤時 on_error）；回饋附在結果後面。"""
         if not c.allowed or c.error or c.result is None:
             return
         tool = self.registry.get(c.name)
@@ -601,9 +544,9 @@ class StreamingToolExecutor:
             yield Forwarded(self.queue.get_nowait())
         content = c.result.content
         if fb.updated_output is not None:
-            if tool is not None and tool.is_mcp:   # 只有 MCP 工具的輸出能被 hook 取代（原文仍在 trace 裡）
+            if tool is not None and tool.is_mcp:
                 content = limit_output(fb.updated_output, tool.max_output)
-            elif warning := self.hooks.warn_ignored_output(c.name):   # 內建工具：忽略，整個會話只警告一次
+            elif warning := self.hooks.warn_ignored_output(c.name):
                 yield ev.Notice(text=warning)
         if c.hook_context:
             content += f"\n\n<before-tool-hook>\n{c.hook_context}\n</before-tool-hook>"
@@ -622,12 +565,10 @@ class StreamingToolExecutor:
         return await self._run_tool(tool, c.args, self._call_ctx(c.id, c.name))
 
     async def _run_tool(self, tool: Tool, args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
-        """在一個並行名額內執行工具，拿到名額後才開始計時；超過時間上限就取消並回報逾時。
-        完整輸出先寫進 trace，模型看到的內容再依 tool.max_output 保留頭尾。"""
         limit = tool.timeout_s if tool.timeout_s is not None else self.agent.config.tool_timeout_s
         async with self._slots:
             self.session.log("tool_started", tool_call_id=tctx.tool_call_id, name=tool.name,
-                             read_only=_read_only(tool, args))   # 崩潰後載入時才分得出「跑到一半」與「唯讀」
+                             read_only=_read_only(tool, args))
             started = time.perf_counter()
             try:
                 # 不用 asyncio.wait_for：3.11 的 wait_for 把工具包成另一個 task，外層被取消時等它做完卻丟掉結果，
@@ -635,13 +576,13 @@ class StreamingToolExecutor:
                 # 都把取消直接丟進工具的協程，工具回傳的結果照樣拿得到。
                 async with asyncio.timeout(limit):
                     res = await _call_tool(tool, args, tctx)
-            except TimeoutError:   # 工具自己的 TimeoutError 已在 _call_tool 裡變成錯誤結果，這裡只會是時間上限
+            except TimeoutError:
                 res = ToolOutput(f"Error: {tool.name} did not finish within its time limit of {limit:g}s and was "
                                  "cancelled. Break the work into smaller steps, or run long commands in the background.",
                                  True)
         shown = ""
         trace = getattr(tctx.session, "trace", None)
-        if trace is not None:   # 工具自己先截短過的（WebFetch、Browser）把截短前的原文放在 raw：trace 存的才是完整原始輸出
+        if trace is not None:
             raw = res.content if res.raw is None else res.raw
             full = trace.tool_output(tctx.tool_call_id, tool.name, raw, agent=tctx.agent_name)
             shown = _shown_path(full, tctx.workdir)
@@ -654,13 +595,12 @@ async def _call_tool(tool: Tool, args: dict[str, Any], tctx: ToolContext) -> Too
         res = await tool.run(args, tctx)
     except asyncio.CancelledError:
         raise
-    except Exception as e:  # noqa: BLE001  工具內部錯誤回饋給模型，不讓整個請求掛掉
+    except Exception as e:  # noqa: BLE001
         return ToolOutput(f"Error: {type(e).__name__}: {e}", True)
     return ToolOutput(res, res.startswith("Error")) if isinstance(res, str) else res
 
 
 def _shown_path(path: Path, workdir: Path) -> str:
-    """給模型看的路徑：在工作目錄內就用相對路徑（Read 不用詢問），否則用絕對路徑。"""
     try:
         return Path(path).resolve().relative_to(Path(workdir).resolve()).as_posix()
     except ValueError:

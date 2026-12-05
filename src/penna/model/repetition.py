@@ -1,19 +1,3 @@
-"""邊緣／本機模型的重複輸出防護。
-
-小模型常在串流中陷入迴圈：同一句話一直重複、同一行一直印、或思考內容無止盡變長。
-`RepetitionDetector` 依頻道（thinking / text / tool_args）各自保留一段尾端緩衝，
-每收到一段增量就檢查三種狀況：
-
-a) 片語迴圈：尾端出現長度 >= min_pattern_chars 的片段連續重複 max_repeats 次
-   （片段含換行時視為多行區塊，改用 max(max_repeats, max_line_repeats) 次，才不會比規則 b 更早觸發）。
-b) 行迴圈：連續 max_line_repeats 行完全相同（去頭尾空白後長度 >= 8 且含英數字）。
-c) 失控長度：thinking 或 text 頻道累積超過 max_channel_chars 字元。tool_args 不套用：
-   一次寫入大檔（Write 的 content）本來就長，長度不代表失控；工具參數裡的真正迴圈仍由規則 a、b 抓。
-
-只含空白或少數符號的片段（縮排、表格分隔線、`=====`）不算迴圈；最小重複單位短於 8 字元的
-（`None, None, …`、`0x00, 0x00, …` 這類字面值清單）也不算片語迴圈，只由規則 c 兜底。
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -22,13 +6,9 @@ from typing import Literal
 Channel = Literal["thinking", "text", "tool_args"]
 CHANNELS: tuple[Channel, ...] = ("thinking", "text", "tool_args")
 
-# 片段至少要有這麼多種非空白字元才算「有內容」的迴圈（排除 `----`、`0, 0, 0`、縮排）
 _MIN_DISTINCT_CHARS = 5
-# 行迴圈：去頭尾空白後至少這麼長才算非瑣碎行
 _MIN_LINE_CHARS = 8
-# 片語迴圈：最小重複單位至少這麼長才算片語，否則視為短 token 的字面值清單
 _MIN_UNIT_CHARS = 8
-# 失控長度警示時附帶的尾端片段長度（只供診斷）
 _RUNAWAY_SAMPLE_CHARS = 80
 
 
@@ -65,7 +45,6 @@ def _is_meaningful(pattern: str) -> bool:
 
 
 def _primitive_unit(s: str) -> str:
-    """回傳 s 的最小重複單位（s 為 u*k 時回傳 u）。"""
     return s[:(s + s).find(s, 1)]
 
 
@@ -84,7 +63,6 @@ class RepetitionDetector:
         self._states: dict[str, _ChannelState] = {ch: _ChannelState() for ch in CHANNELS}
 
     def feed(self, channel: Channel, delta: str) -> RepetitionAlert | None:
-        """餵入一段增量；偵測到迴圈時回傳 `RepetitionAlert`，否則回傳 None。"""
         if not self.config.enabled or not delta:
             return None
         state = self._states.get(channel)
@@ -126,7 +104,7 @@ class RepetitionDetector:
         for raw in complete:
             line = raw.strip()
             if not line:
-                continue  # 空白行不打斷也不累計
+                continue
             if len(line) < _MIN_LINE_CHARS or not any(c.isalnum() for c in line):
                 state.last_line, state.line_repeats = None, 0
                 continue
@@ -151,7 +129,6 @@ class RepetitionDetector:
             unit = _primitive_unit(last)
             if len(unit) < _MIN_UNIT_CHARS or not _is_meaningful(unit):
                 continue
-            # last + last 涵蓋所有旋轉，避免 tool_args 的 `\n` 剛好被切在片段頭尾
             multi_line = "\n" in last or (channel == "tool_args" and "\\n" in last + last)
             need = self._block_repeats if multi_line else self._max_repeats
             if n < p * need or buf[-p * need:] != last * need:

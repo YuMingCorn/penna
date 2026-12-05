@@ -1,25 +1,3 @@
-"""子 agent：一次性、獨立上下文的 agent，由 Agent 工具派生，完成後只回傳一段結果。
-
-- 共用父 agent 的模型（含全域同時呼叫上限）、權限引擎、背景工作、hooks、專案上下文與任務清單。
-- 遞迴派生：子 agent 的 depth = 父 depth + 1。只有 depth + 1 < max_depth 時子 agent 還留著 Agent 工具；
-  父 agent 已在 max_depth 時直接拒絕派生。
-- 上限（都來自父 agent 的設定，超過時回傳錯誤給模型，不會排隊等）：一次最上層請求最多派生 max_total_subagents 個
-  （含背景，整棵樹共用 agent.scope.run）；背景子 agent 同時最多 max_background_tasks 個（整個會話）。
-  一個 agent 同時在跑的前景子 agent 最多 max_concurrent_subagents 個，多的等前面的結束（每個 agent 自己一組名額，
-  所以子 agent 再派生時不會等它上層佔著的名額）。
-- 子 agent 結束（含被取消）時，它派出、還在跑的背景 Bash 一律結束（整棵行程樹），回報裡註明。
-- permission_mode（可選）替這次派生指定權限模式；比父 agent 寬鬆的模式會被收斂成父 agent 的模式。
-- background=true 時交給背景任務執行器（pending → running → completed | failed | killed），立即回傳任務 id；
-  結果在父 agent 下一輪開頭注入。背景子 agent 不能向使用者詢問權限（需要確認的呼叫一律拒絕），也沒有 AskUser；
-  提示要它卡在使用者才能決定的事時停下來，把卡住的地方和選項寫進最後的回報。
-  子 agent 結束時，它自己派出、還沒交付的背景任務轉給父 agent（回報裡會註明任務 id）。
-- 權限詢問走父 agent 的同一個 can_use_tool 回呼；PermissionRequest 事件帶子 agent 的名字。
-  前景子 agent 的 AskUser 也走父 agent 的同一個 ask_user 回呼（同一把提示鎖），UserQuestion 事件帶子 agent 的名字。
-- 前景子 agent 的事件即時轉送到父 agent 的事件流（agent 欄位是子 agent 的名字），佇列滿時等消費端（背壓）。
-- 對話存在 .agent/sessions/<父對話 id>.<子 agent 名字>.jsonl。
-- 子 agent 不再呼叫工具時跑 on_stop hooks（payload 的 agent_name 與 depth 是子 agent 的）。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -44,8 +22,6 @@ SUBAGENT_PROMPT = """You are a subagent launched by another agent to handle one 
 - Work autonomously with the tools you have. {ask_note}
 - When finished, reply with a concise final report: what you did, what you found, file paths and key results. That report is the only thing the parent agent will see."""
 
-# 前景子 agent 有 AskUser（問題走父 agent 的同一個回答者與同一把提示鎖，畫面上標出子 agent 的名字）；
-# 背景子 agent、或整個 agent 沒有回答者（-p）時沒有，提示要它改成在最後的回報裡寫出卡住的決定
 ASK_NOTE = ("You can ask the user with AskUser, but only for a decision only the user can make (a missing requirement "
             "or a choice between real alternatives); your name is shown with the question. Never use it to confirm "
             "your plan or to ask permission. Decide everything else yourself.")
@@ -83,7 +59,6 @@ def _truthy(value: Any) -> bool:
 
 
 def child_excluded_tools(parent: Agent) -> set[str]:
-    """子 agent 不拿的工具：合併 worktree 一律排除；子 agent 還能再往下派生時保留 Agent。"""
     if parent.scope.depth + 1 < parent.config.max_depth:
         return EXCLUDED_TOOLS - {"Agent"}
     return set(EXCLUDED_TOOLS)
@@ -102,7 +77,6 @@ async def _drive(child: Agent, prompt: str, can_use_tool: Any, forward: Forward 
 
 
 def _with_note(note: str, names: list[str], message: str) -> str:
-    """把 message（內含 {}，填入 names）接在 note 後面；names 為空就原樣回傳 note。"""
     if not names:
         return note
     extra = message.format(", ".join(names))
@@ -110,7 +84,6 @@ def _with_note(note: str, names: list[str], message: str) -> str:
 
 
 def _with_handover(note: str, handed: list[str]) -> str:
-    """子 agent 結束時還有自己派出的背景任務：在說明裡告訴父 agent 這些任務已轉給它。"""
     return _with_note(note, handed, "background task(s) {} launched by this subagent were handed over to you; "
                                     "their reports arrive at the start of a later turn")
 
@@ -166,7 +139,6 @@ def agent_tool(max_turns: int = 50) -> Tool:
         node_hint = str(args.get("node") or args.get("tier") or "").strip()
         pool = parent.services.model_pool
         child_model: ModelClient = pool.for_tier(node_hint) if node_hint else pool.for_role("subagent")
-        # 前景子 agent 沿用父 agent 的回答者；背景子 agent 的事件沒有人看，和權限詢問一樣不能向使用者提問，AskUser 也不送給它
         can_ask = not background and scope.ask_user is not None
         child = parent.spawn_child(
             name,
@@ -179,7 +151,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
         )
 
         jobs = parent.services.jobs
-        wal = scope.session   # 開始與結束紀錄都寫在派出它的 agent 的存檔
+        wal = scope.session
         if background:
             async def job() -> str:
                 state = "failed"
@@ -191,7 +163,6 @@ def agent_tool(max_turns: int = 50) -> Tool:
                     raise
                 finally:
                     wal.log("subagent_finished", name=name, stop_reason=state)
-                    # 交給這個背景任務目前的 owner：發起的父 agent 若已結束，任務早已轉給更上層
                     handed = runner.reassign(child.scope.task_owner, rec.owner)
                     stopped = jobs.kill_owned_by(child.scope.name)
                 text, stop, _, _ = _report(name, done, _with_stopped_jobs(_with_handover(note, handed), stopped))
@@ -203,7 +174,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
                 rec = await runner.submit(
                     f"Agent {name}: {desc}", job, description=prompt[:500], depth=child.scope.depth,
                     permission_mode=mode, owner=scope.task_owner, limit=cfg.max_background_tasks, wal=wal.log)
-            except TaskLimitError as e:   # 上面已檢查過；這裡是保險
+            except TaskLimitError as e:
                 return ToolOutput(f"Error: {e}", True)
             wal.log("subagent_started", name=name, tool_call_id=tctx.tool_call_id, mode=mode, background=True,
                     session=child.scope.session.id)
@@ -218,7 +189,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
                          "when it finishes. Background subagents cannot ask the user for permission or questions.")
             return ToolOutput("\n".join(lines))
 
-        async with scope.subagent_slots:   # 這個 agent 同時在跑的前景子 agent；多的在這裡等
+        async with scope.subagent_slots:
             tctx.send(ev.SubagentSpawned(name=name, description=desc))
             wal.log("subagent_started", name=name, tool_call_id=tctx.tool_call_id, mode=mode, background=False,
                     session=child.scope.session.id)
@@ -250,6 +221,5 @@ def agent_tool(max_turns: int = 50) -> Tool:
                                            "(default false)"}},
             ["description", "prompt"]),
         run, kind="other", read_only=True, auto_allow=True, max_output=RESULT_LIMIT,
-        timeout_s=MAX_TOOL_TIMEOUT,   # 前景子 agent 可能跑很久；背景子 agent 立刻回傳，不受影響
-        # 子 agent 不共用檢查點：它可能寫檔時（不是 plan 模式），父 agent 在啟動它之前先拍，/rewind 才救得回來
+        timeout_s=MAX_TOOL_TIMEOUT,
         changes_files_fn=lambda args: args.get("permission_mode") != "plan")

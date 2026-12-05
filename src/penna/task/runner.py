@@ -1,13 +1,3 @@
-"""背景任務狀態機：pending → running → completed | failed | killed。
-
-- 只允許 TRANSITIONS 列出的轉換，其他一律丟 ValueError（`check_transition`）。
-- submit 建立任務（pending）；預設立即 start。
-- kill 對 pending／running 的任務生效並取消它的 asyncio 工作；被 kill 的任務不會再變成 failed 或 completed。
-- 結束的任務依 owner（發起 agent 的 owner 鍵：lead 是 "lead"，其他 agent 是「名字#流水號」）排進通知佇列，
-  `drain(owner)` 取出，給 agent 迴圈在下一輪開頭注入。
-- 發起的子 agent 先結束時用 `reassign` 把它名下還沒結束或還沒通知的任務交給父 agent，結果才不會沒人接收。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -64,12 +54,10 @@ DELIVERED_TASKS_KEPT = 32
 
 
 class TaskLimitError(RuntimeError):
-    """同時在跑（pending 或 running）的背景任務已達上限。"""
+    ...
 
 
 class BackgroundTaskRunner:
-    """在同一個事件迴圈裡跑背景協程，並維護每個任務的狀態機。同時在跑的任務數有上限（submit 的 limit）。"""
-
     def __init__(self) -> None:
         self._ids = itertools.count(1)
         self._records: dict[str, TaskRecord] = {}
@@ -77,20 +65,16 @@ class BackgroundTaskRunner:
         self._tasks: dict[str, asyncio.Task] = {}
         self._finished: dict[str, asyncio.Event] = {}
         self._notices: dict[str, list[str]] = {}
-        self._wal: dict[str, Callable[..., None]] = {}   # task_id → 發起 agent 的對話存檔 log（見 submit）
+        self._wal: dict[str, Callable[..., None]] = {}
         self._delivered: deque[str] = deque()
 
-    # ---- 查詢 ---------------------------------------------------------------
-
     def live_count(self) -> int:
-        """還沒結束（pending 或 running）的任務數。"""
         return sum(1 for r in self._records.values() if not r.done)
 
     def has_room(self, limit: int) -> bool:
         return self.live_count() < limit
 
     def drain(self, owner: str) -> list[TaskRecord]:
-        """取出 owner 發起、已結束且還沒通知過的任務。"""
         ids = self._notices.pop(owner, [])
         delivered = [self._records[i] for i in ids]
         self._delivered.extend(ids)
@@ -104,7 +88,6 @@ class BackgroundTaskRunner:
             self._finished.pop(task_id, None)
 
     def reassign(self, old_owner: str, new_owner: str) -> list[str]:
-        """把 old_owner 名下還沒結束的任務與還沒通知的結果轉給 new_owner，回傳轉移的任務 id（依建立順序）。"""
         if old_owner == new_owner:
             return []
         undelivered = set(self._notices.pop(old_owner, []))
@@ -115,8 +98,6 @@ class BackgroundTaskRunner:
         if undelivered:
             self._notices.setdefault(new_owner, []).extend(i for i in moved if i in undelivered)
         return moved
-
-    # ---- 生命週期 -------------------------------------------------------------
 
     async def submit(self, name: str, coro_factory: CoroFactory, *, description: str = "", depth: int = 0,
                      permission_mode: str = "", owner: str = "lead", start: bool = True,
@@ -140,7 +121,6 @@ class BackgroundTaskRunner:
         return rec
 
     def start(self, task_id: str) -> TaskRecord:
-        """pending → running，並在目前的事件迴圈排入任務協程。"""
         rec = self._require(task_id)
         self._transition(rec, "running")
         factory = self._factories.pop(rec.id)
@@ -150,7 +130,6 @@ class BackgroundTaskRunner:
         return rec
 
     def kill(self, task_id: str) -> bool:
-        """停掉 pending 或 running 的任務並回傳 True；任務不存在或已結束回傳 False。"""
         rec = self._records.get(task_id)
         if rec is None or rec.done:
             return False
@@ -165,13 +144,10 @@ class BackgroundTaskRunner:
         return True
 
     async def shutdown(self) -> None:
-        """kill 所有還沒結束的任務，並等它們的協程收尾。"""
         for rec in list(self._records.values()):
             if not rec.done:
                 self.kill(rec.id)
         await settle(self._tasks.values())
-
-    # ---- 內部 ---------------------------------------------------------------
 
     def _require(self, task_id: str) -> TaskRecord:
         rec = self._records.get(task_id)
@@ -226,4 +202,3 @@ class BackgroundTaskRunner:
                     self._transition(rec, "completed")
         finally:
             self._settle(rec)
-

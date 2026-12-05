@@ -95,10 +95,8 @@ src/penna/model/pool.py:PL019:ModelPool._stream_chain|# noqa: BLE001
 src/penna/permission/engine.py:PL019:PermissionEngine._classify|# noqa: BLE001 CancelledError
 src/penna/runtime/executor.py:PL019:_call_tool|# noqa: BLE001
 src/penna/runtime/executor.py:PL019:_changes_files|# noqa: BLE001
-src/penna/runtime/executor.py:PL019:_read_only|# noqa: BLE001 read
 src/penna/runtime/hooks.py:PL019:HookDispatcher._run_one|# noqa: BLE001
 src/penna/runtime/hooks.py:PL019:_call_in_daemon_thread.target|# noqa: BLE001
-src/penna/runtime/hooks.py:PL019:_call_in_daemon_thread.target|# noqa: BLE001 SystemExit
 src/penna/runtime/loop.py:PL019:TurnRunner._record_end|# noqa: BLE001
 src/penna/runtime/loop.py:PL019:TurnRunner.stream_model_turn|# noqa: BLE001
 src/penna/runtime/loop.py:PL019:_drain_steer|# noqa: BLE001
@@ -117,3 +115,5 @@ src/penna/cli/input_layer.py:PL020:InputRouter.ask|await self.screen.ask_text(pr
 src/penna/cli/keymap.py:PL022:install_vt_parser_guard|vp._IS_PREFIX_OF_LONGER_MATCH_CACHE
 src/penna/permission/trust.py:PL022:without_project_dotenv|dotenv.find_dotenv
 src/penna/permission/trust.py:PL022:without_project_dotenv|dotenv.find_dotenv #2
+src/penna/runtime/executor.py:PL019:_read_only|# noqa: BLE001
+src/penna/runtime/hooks.py:PL019:_call_in_daemon_thread.target|# noqa: BLE001 #2

@@ -1,9 +1,3 @@
-"""Agent 迴圈對外輸出的事件。
-
-每個事件都帶 `agent`（發出者名字），讓多個 agent 的事件可以匯流到同一個畫面。
-`to_dict()` 給對話存檔用；串流增量（*Delta）不寫入存檔。
-"""
-
 from __future__ import annotations
 
 import re
@@ -27,7 +21,6 @@ class Event:
 
 @dataclass(kw_only=True)
 class ThinkingDelta(Event):
-    """模型的思考內容（reasoning_content 或 <think> 區塊）。"""
     text: str
     is_delta: ClassVar[bool] = True
 
@@ -67,7 +60,6 @@ class Usage(Event):
 
 @dataclass(kw_only=True)
 class ToolCall(Event):
-    """一個參數已完整解析的工具呼叫。"""
     id: str
     name: str
     args: dict[str, Any]
@@ -86,8 +78,6 @@ class PermissionRequest(Event):
 
 @dataclass(kw_only=True)
 class PermissionDecision(Event):
-    """一次權限判定的結果。remember：使用者選了「一律允許」；rules：這次真正寫進引擎（與設定檔）的規則，
-    引擎拒絕記住（受保護的檔案）時是空清單，所以 remember=True 而 rules=[] 就是「想記但沒記」。"""
     tool_call_id: str
     tool: str
     verdict: str
@@ -137,11 +127,11 @@ class UserQuestion(Event):
 class ToolResult(Event):
     tool_call_id: str
     name: str
-    content: str                    # 模型看到的內容（可能已保留頭尾截短）
+    content: str
     is_error: bool = False
     exit_code: int | None = None
     duration_s: float = 0.0
-    output_path: str = ""           # 完整原始輸出的 trace 檔案；沒有 trace 時為空
+    output_path: str = ""
 
 
 @dataclass(kw_only=True)
@@ -153,20 +143,17 @@ class BackgroundJobDone(Event):
 
 @dataclass(kw_only=True)
 class Notice(Event):
-    """其他 harness 過程訊息（例如格式錯誤的工具呼叫、達到輪數上限）。"""
     text: str
 
 
 @dataclass(kw_only=True)
 class SteeringInjected(Event):
-    """使用者在模型還在跑時打的字，在這一輪開始時注入成一句使用者訊息（turn = 注入後要跑的那一輪）。"""
     text: str
     turn: int
 
 
 @dataclass(kw_only=True)
 class CompactionStarted(Event):
-    """開始壓縮上下文。kind: clear（清舊工具輸出）| summary（摘要）；reason: threshold | overflow"""
     kind: str
     reason: str
     tokens_before: int
@@ -182,7 +169,6 @@ class CompactionDone(Event):
 
 @dataclass(kw_only=True)
 class HookRan(Event):
-    """一個 hook 執行完畢。name 是指令或 Python 函式名稱。"""
     event: str
     name: str
     exit_code: int | None = 0
@@ -195,7 +181,6 @@ class HookRan(Event):
 
 @dataclass(kw_only=True)
 class TaskChanged(Event):
-    """任務新增或改變。action: created | updated"""
     task_id: str
     subject: str
     status: str
@@ -205,7 +190,6 @@ class TaskChanged(Event):
 
 @dataclass(kw_only=True)
 class SubagentSpawned(Event):
-    """agent 欄位是父 agent；name 是子 agent 的名字。"""
     name: str
     description: str
 
@@ -265,7 +249,6 @@ class ToolProgress(Event):
 
 @dataclass(kw_only=True)
 class RepetitionWarning(Event):
-    """模型串流因重複迴圈或輸出過長被中止；欄位對應 model.repetition.RepetitionAlert。"""
     channel: str
     pattern: str
     repeat_count: int
@@ -308,7 +291,6 @@ class SettingChanged(Event):
 
 @dataclass(kw_only=True)
 class WorkspaceRewound(Event):
-    """/rewind 把工作區檔案還原到某個檢查點（不動 git 歷史）。tree_sha 是快照的 git tree，turn 是拍快照時的輪次。"""
     checkpoint_id: int
     label: str
     tree_sha: str
@@ -326,13 +308,10 @@ class StreamRestart(Event):
 
 @dataclass(kw_only=True)
 class StreamDone(Event):
-    """模型串流的結束標記。finish_reason=repetition_abort 時 alert 是 RepetitionAlert（可能為 None）。"""
     finish_reason: str = "stop"
     alert: Any = None
     is_delta: ClassVar[bool] = True
 
-
-# ---- 請求結束狀態（Terminal 判別聯集） --------------------------------------------
 
 @dataclass(frozen=True, kw_only=True)
 class TerminalCompleted:
@@ -370,7 +349,6 @@ class TerminalMaxTurns:
 
 @dataclass(frozen=True, kw_only=True)
 class TerminalStopBlocked:
-    """on_stop hook（完成檢查）擋到 max_stop_continuations 次仍不放行：模型說完成了，但檢查沒過。"""
     kind: Literal["stop_blocked"] = "stop_blocked"
     stop_reason: Literal["stop_blocked"] = "stop_blocked"
     reason: str = ""
@@ -410,9 +388,6 @@ def make_terminal(stop_reason: str, **kwargs: Any) -> Terminal:
 
 @dataclass(kw_only=True)
 class Done(Event):
-    """一次請求結束。stop_reason: end_turn | max_turns | token_budget | hook_stop | stop_blocked | error
-    | interrupted
-    terminal：對應的 Terminal 變體；沒給時依 stop_reason 自動建立（舊呼叫端不用改）。"""
     final_text: str
     stop_reason: str
     turns: int
@@ -426,8 +401,6 @@ class Done(Event):
 
 
 async def stream_text(stream: Any, on_usage: Callable[[Usage], None] | None = None) -> str:
-    """把模型串流收成純文字；每個 Usage 事件交給 on_usage（含 cached_tokens），給呼叫端記帳。
-    StreamRestart（中途斷線後重送）時丟掉已經收到的文字。"""
     parts: list[str] = []
     async for e in stream:
         if isinstance(e, TextDelta):

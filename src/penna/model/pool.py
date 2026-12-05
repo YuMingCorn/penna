@@ -1,13 +1,3 @@
-"""多節點模型池（ModelPool）與角色分流（RoleRouting）。
-
-支援在同一份設定中掛載多個本機或區域網路推論節點（vLLM / SGLang / Ollama / llama.cpp 或其他 OpenAI 相容引擎），
-每個節點各自持有獨立的 OpenAIModel，讓 classifier、compact 與 subagent 可以下放到低算力節點，
-不搶佔主 GPU 槽位。並發上限是伺服器的，不是節點的：指向同一個 base_url 的節點共用一個 semaphore（endpoint.py），
-所以 classifier 與 compact 用的端點和 lead 相同時，也和 lead 搶同一份槽位。
-
-每個節點用 engine 選引擎方言（auto 或 dialect.py 的名稱）。設定檔的值只在 from_settings 這個解析邊界被接受（parse_engine），之後一律是正式的方言名稱。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -35,11 +25,9 @@ VALID_ROLES = ("lead", "subagent", "classifier", "compact")
 
 
 class RoleModel:
-    """角色層取樣覆寫：共用節點模型的連線、semaphore、名稱與狀態，只在呼叫時疊上這個角色的取樣參數。"""
-
-    base: OpenAIModel         # 兩個欄位用 object.__setattr__ 設定（__setattr__ 會把其他屬性轉給 base）；這裡只宣告型別
+    base: OpenAIModel
     overrides: Sampling
-    name: str                 # 讀寫都轉給 base；宣告型別是為了讓 RoleModel 符合 ModelClient
+    name: str
 
     def __init__(self, base: OpenAIModel, overrides: Sampling) -> None:
         object.__setattr__(self, "base", base)
@@ -65,17 +53,16 @@ class ModelNodeConfig:
     base_url: str
     model: str = ""
     api_key: str = "local"
-    api_key_env: str = ""   # 金鑰所在的環境變數名稱；有設就每次建立用戶端時從它讀，設定檔裡不留金鑰（優先於字面的 api_key）
-    timeout_s: float | None = None   # 這個節點的讀取逾時（秒）；None＝全域預設（600 秒讀取、10 秒連線）
+    api_key_env: str = ""
+    timeout_s: float | None = None
     engine: str = AUTO
     tier: str = "primary"
     context_tokens: int = 0
-    max_concurrency: int | None = None   # 使用者明確設的上限；None＝沒設（由探測值或方言預設值決定）
+    max_concurrency: int | None = None
     temperature: float = 0.0
     sampling: Sampling = Sampling()
 
     def to_dict(self) -> dict[str, Any]:
-        """存進設定檔的樣子：沒設的值不寫，否則存下來的預設值會變成永遠明確的設定。"""
         d: dict[str, Any] = {
             "base_url": self.base_url,
             "tier": self.tier,
@@ -86,7 +73,7 @@ class ModelNodeConfig:
             d["max_concurrency"] = self.max_concurrency
         if self.model:
             d["model"] = self.model
-        if self.api_key_env:   # 有環境變數參照時只存參照，字面的金鑰一個字都不寫進設定檔
+        if self.api_key_env:
             d["api_key_env"] = self.api_key_env
         elif self.api_key and self.api_key != "local":
             d["api_key"] = self.api_key
@@ -143,7 +130,6 @@ def _parse_sampling(where: str, raw: dict[str, Any], errors: list[str]) -> Sampl
 
 
 def _parse_engine_setting(where: str, ncfg: dict[str, Any], errors: list[str]) -> str:
-    """節點的 engine；舊的 backend 鍵與舊值在這裡被接受（engine 勝過 backend）。不認得的值記進 errors，當 auto。"""
     try:
         return parse_engine(ncfg.get("engine") or ncfg.get("backend"))
     except ValueError as e:
@@ -152,7 +138,6 @@ def _parse_engine_setting(where: str, ncfg: dict[str, Any], errors: list[str]) -
 
 
 def _parse_limit(where: str, raw: Any, errors: list[str]) -> int | None:
-    """節點明確設的並發上限；沒設或不合法都是 None（不合法的記進 errors）。"""
     if raw in (None, ""):
         return None
     try:
@@ -163,7 +148,6 @@ def _parse_limit(where: str, raw: Any, errors: list[str]) -> int | None:
 
 
 def _parse_timeout(where: str, raw: Any, errors: list[str]) -> float | None:
-    """節點的讀取逾時（秒）；沒設是 None（用全域預設）。要正數，不合法的記進 errors 並當沒設。"""
     if raw in (None, ""):
         return None
     try:
@@ -182,8 +166,6 @@ def _entry_url(entry: dict[str, Any]) -> str:
 
 def _node_from_entry(nname: str, entry: dict[str, Any], cfg: "Config", errors: list[str], *, base_url: str,
                      model: str, api_key: str, api_key_env: str, engine: str) -> ModelNodeConfig:
-    """settings 的一筆節點定義轉成 ModelNodeConfig。位址、模型、金鑰與引擎由呼叫端決定（預設節點要和 cfg 合併），
-    其餘欄位（層級、視窗、並發上限、逾時、溫度、取樣）一律從這筆定義讀，所以每個節點只有這一條解析路徑。"""
     where = f"models.nodes.{nname}"
     node_temp = entry.get("temperature")
     return ModelNodeConfig(
@@ -196,7 +178,6 @@ def _node_from_entry(nname: str, entry: dict[str, Any], cfg: "Config", errors: l
         engine=engine,
         tier=str(entry.get("tier") or "primary").strip(),
         context_tokens=int(entry.get("context_tokens") or 0),
-        # 只有節點自己的設定；AGENT_MAX_CONCURRENT_MODEL_CALLS 由池持有（global_concurrency），優先序見 endpoint.py
         max_concurrency=_parse_limit(where, entry.get("max_concurrency"), errors),
         temperature=float(cfg.temperature if node_temp is None else node_temp),
         sampling=_parse_sampling(where, entry, errors),
@@ -204,11 +185,6 @@ def _node_from_entry(nname: str, entry: dict[str, Any], cfg: "Config", errors: l
 
 
 def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] | None = None) -> ModelNodeConfig:
-    """預設節點（default）設定的唯一來源：app 與 ModelPool.from_settings 都只從這裡拿它，不在別處另外建。
-
-    位址、模型與金鑰的優先序：命令列旗標、設定檔的 models 與 config 區塊（這些都已經併在 cfg 裡，
-    cfg.endpoint_explicit 記著哪些欄位來自它們）高於設定檔的 models.nodes.default，它又高於環境變數。
-    引擎：節點自己的設定高於環境變數 AGENT_ENGINE。其他欄位（層級、視窗、並發上限、逾時、取樣）只有節點定義有。"""
     errors = errors if errors is not None else []
     entry = dict((getattr(settings, "nodes", None) or {}).get("default") or {})
     above_env: frozenset[str] = getattr(cfg, "endpoint_explicit", frozenset())
@@ -219,7 +195,7 @@ def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] |
     entry_url = _entry_url(entry)
     base_url = pick("base_url", normalize_base_url(entry_url) if entry_url else "", cfg.base_url)
     model = pick("model", str(entry.get("model") or entry.get("name") or "").strip(), cfg.model)
-    if "api_key" in above_env:   # 命令列或設定檔給了字面的金鑰：它蓋過節點的任何金鑰寫法
+    if "api_key" in above_env:
         api_key, api_key_env = cfg.api_key, ""
     else:
         api_key = str(entry.get("api_key") or entry.get("apiKey") or "").strip() or cfg.api_key
@@ -242,22 +218,18 @@ def _is_failover_error(exc: BaseException) -> bool:
     return any(k in msg for k in ("connection error", "connection refused", "timed out", "service unavailable"))
 
 
-BREAKER_FAILURES = 2          # 連續幾次可切換的錯誤（502、503、504、連線、逾時）之後斷路
-BREAKER_COOLDOWN_S = 60.0     # 斷路之後暫停使用的秒數；之後放行一次試探請求
-STREAM_RETRIES = 2            # 可切換的錯誤之後最多再送幾次（串流中途斷線，或已經沒有沒試過的備援節點時）
-RETRY_BACKOFF_S = 0.5         # 第 n 次重送之前等 RETRY_BACKOFF_S × 2^(n-1) 秒
+BREAKER_FAILURES = 2
+BREAKER_COOLDOWN_S = 60.0
+STREAM_RETRIES = 2
+RETRY_BACKOFF_S = 0.5
 
 
 class CircuitBreaker:
-    """一個節點的斷路器。closed（正常）→ 連續 BREAKER_FAILURES 次可切換的錯誤 → open（暫停 BREAKER_COOLDOWN_S 秒）
-    → half-open（冷卻過了，放行一次試探請求）：成功就回到 closed，失敗就重新 open。
-    時鐘由外面注入（單調時鐘），測試不用睡覺。只記狀態，不做 I/O。"""
-
     def __init__(self, clock: Callable[[], float]) -> None:
         self.clock = clock
         self.failures = 0
         self.opened_at: float | None = None
-        self.trial = False   # 半開時有一個試探請求正在跑
+        self.trial = False
 
     def state(self) -> str:
         if self.opened_at is None:
@@ -265,13 +237,11 @@ class CircuitBreaker:
         return "open" if self.clock() - self.opened_at < BREAKER_COOLDOWN_S else "half-open"
 
     def retry_in(self) -> float:
-        """open 時還要等幾秒才會試探；其他狀態是 0。"""
         if self.opened_at is None:
             return 0.0
         return max(0.0, BREAKER_COOLDOWN_S - (self.clock() - self.opened_at))
 
     def usable(self) -> bool:
-        """備援排序要不要放這個節點：正常的放；暫停中的略過；半開時只放一個試探，已經有人在試就略過。"""
         state = self.state()
         return state == "closed" or (state == "half-open" and not self.trial)
 
@@ -305,10 +275,7 @@ class CircuitBreaker:
 
 
 class FailoverModel:
-    """給輔助角色（壓縮、分類器、記憶挑選、prompt hook）用的模型：stream 走 ModelPool.stream_with_fallback，其餘屬性照原模型。
-    這些呼叫的消費者只讀文字與用量，所以備援與斷路器的通知改放進池的晚到通知，由 loop 在下一輪開始時送出。"""
-
-    name: str   # 讀取轉給原模型（見 __getattr__）；這裡只宣告型別，讓 FailoverModel 符合 ModelClient
+    name: str
 
     def __init__(self, pool: "ModelPool", model: ModelClient, role: str) -> None:
         self._pool, self._model, self._role = pool, model, role
@@ -322,8 +289,6 @@ class FailoverModel:
 
 
 class ModelPool:
-    """管理多個推論節點與角色對應，支援執行期熱切換與故障切換。"""
-
     def __init__(
         self,
         nodes: dict[str, ModelNodeConfig] | None = None,
@@ -340,26 +305,26 @@ class ModelPool:
         clock: Callable[[], float] = time.monotonic,
         child_env: ChildEnv | None = None,
     ) -> None:
-        self.child_env = child_env if child_env is not None else ChildEnv()   # 節點的金鑰登記在這裡：子程序的環境變數不帶它們
-        self.clock = clock   # 斷路器的時鐘（單調）；測試換成假的，不用睡覺
-        self.sleep: Callable[[float], Awaitable[None]] = asyncio.sleep   # 重送前的退避；測試換成假的
-        self.stream_retries = STREAM_RETRIES   # 可切換的錯誤之後最多重送幾次（見 _stream_chain）
+        self.child_env = child_env if child_env is not None else ChildEnv()
+        self.clock = clock
+        self.sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+        self.stream_retries = STREAM_RETRIES
         self._breakers: dict[str, CircuitBreaker] = {}
-        self.late_notices: list[ev.Notice] = []   # 不在串流裡產生的通知（輔助呼叫的備援與斷路器）；loop 每一輪開始時取走
-        self.global_concurrency = global_concurrency   # AGENT_MAX_CONCURRENT_MODEL_CALLS（沒明確設是 None）：全部節點共同的明確上限
-        self.window_setting = window_setting   # 使用者明確設的上下文視窗（環境變數、設定檔）；沒設是 None。節點自己的設定勝過它
+        self.late_notices: list[ev.Notice] = []
+        self.global_concurrency = global_concurrency
+        self.window_setting = window_setting
         self.repetition_config = repetition_config
-        self.inline_tool_calls = inline_tool_calls   # 池自己建立的節點模型用同一個開關
+        self.inline_tool_calls = inline_tool_calls
         self.base_sampling = base_sampling or Sampling()
         self.role_sampling: dict[str, Sampling] = dict(role_sampling or {})
         self._role_views: dict[tuple[str, str], RoleModel] = {}
         self.errors: list[str] = []
-        self.warnings: list[str] = []   # 建立節點時發現的問題（例如 api_key_env 指的環境變數沒設）；呼叫端印給使用者看
+        self.warnings: list[str] = []
         self.configs: dict[str, ModelNodeConfig] = dict(nodes or {})
         self.routing: RoleRouting = routing or RoleRouting()
         self.fallback_order: list[str] = list(fallback_order or [])
         self.models: dict[str, OpenAIModel] = {}
-        self.attached: list[OpenAIModel] = []   # 不在節點表裡、但要和同一個伺服器共用並發上限的模型（例如分類器專用的模型）
+        self.attached: list[OpenAIModel] = []
         provided = instances or {}
         for name, cfg in self.configs.items():
             self.models[name] = provided.get(name) or self._build_model(cfg)
@@ -370,15 +335,10 @@ class ModelPool:
         self.register_credentials()
 
     def register_credentials(self) -> None:
-        """把每個節點模型（含 attach 的）目前的 api_key 登記進 ChildEnv；建立、換金鑰（/config set api_key）之後呼叫。
-        測試用的假模型沒有 api_key，略過。"""
         for m in [*self.models.values(), *self.attached]:
             self.child_env.register_credential(getattr(m, "api_key", None))
 
     def apply_window_settings(self) -> None:
-        """把使用者設的視窗放給每個節點的模型：節點自己的 context_tokens 勝過全域的設定，兩者都沒有就是 None（交給探測與預設值）。
-        視窗本身（WindowFact）由各模型依這個設定加上它的探測結果算出來；設定改了（/config set）或節點的設定改了之後呼叫。
-        測試用的假模型沒有視窗，略過。"""
         for name, m in self.models.items():
             if isinstance(m, OpenAIModel):
                 node = self.configs.get(name)
@@ -386,20 +346,16 @@ class ModelPool:
                     or self.window_setting or None
 
     def set_window_setting(self, tokens: int | None) -> None:
-        """使用者改了全域的視窗設定（/config set context_tokens）；None＝清掉設定，回到引擎回報的值。"""
         self.window_setting = tokens if tokens and tokens > 0 else None
         self.apply_window_settings()
 
     def wire(self) -> None:
-        """base_url 相同的模型共用一個 semaphore 與偵測結果（冪等）；新增節點、換位址之後再呼叫一次。
-        全域的明確上限也在這裡放給每個模型（節點設定仍然勝過它）。測試用的假模型沒有 endpoint，略過。"""
         real = [m for m in [*self.models.values(), *self.attached] if isinstance(m, OpenAIModel)]
         for m in real:
             m.global_concurrency = self.global_concurrency
         wire(real)
 
     def attach(self, model: OpenAIModel) -> OpenAIModel:
-        """讓節點表以外的模型（例如專用的分類器模型）也依 base_url 加入共用。"""
         self.attached.append(model)
         self.wire()
         self.register_credentials()
@@ -410,7 +366,7 @@ class ModelPool:
 
     def _build_model(self, cfg: ModelNodeConfig) -> OpenAIModel:
         rc = self.repetition_config
-        api_key, warning = resolve_api_key(cfg)   # 每次建立節點的用戶端都重新讀環境變數
+        api_key, warning = resolve_api_key(cfg)
         if warning and warning not in self.warnings:
             self.warnings.append(warning)
         return OpenAIModel(
@@ -427,7 +383,6 @@ class ModelPool:
         )
 
     def set_base_sampling(self, base: Sampling) -> None:
-        """/config 改了全域取樣參數：每個節點重新疊上自己的設定；temperature 保留各模型目前的值。"""
         self.base_sampling = base
         for name, m in self.models.items():
             node = self.configs.get(name)
@@ -435,7 +390,6 @@ class ModelPool:
             m.sampling = replace(node_sampling.over(base), temperature=m.temperature)
 
     def set_repetition_config(self, cfg: RepetitionConfig) -> None:
-        """更新預設的重複迴圈偵測設定，並套用到所有已建立的節點模型（每個模型各拿一份複本）。"""
         self.repetition_config = cfg
         for m in self.models.values():
             if hasattr(m, "repetition_config"):
@@ -462,8 +416,6 @@ class ModelPool:
     def from_settings(cls, settings: "Settings", cfg: "Config", *, default_node: ModelNodeConfig | None = None,
                       repetition_config: RepetitionConfig | None = None,
                       inline_tool_calls: bool = True, child_env: ChildEnv | None = None) -> "ModelPool":
-        """從設定檔與 cfg 建池。預設節點只由 default_node_config 決定（app 已經先算過就用 default_node 傳進來，
-        避免算兩次），其他節點由設定檔的 models.nodes 逐筆解析；每個節點的模型都只由池的 _build_model 建立。"""
         pool_nodes: dict[str, ModelNodeConfig] = {}
         errors: list[str] = []
         role_sampling: dict[str, Sampling] = {}
@@ -477,7 +429,7 @@ class ModelPool:
                 errors.append(f"models.sampling.{role}：{e}")
         for nname, ncfg in settings.nodes.items():
             raw_url = _entry_url(ncfg)
-            if not raw_url or nname == "default":   # 沒有位址的節點略過；default 另由 default_node_config 決定
+            if not raw_url or nname == "default":
                 continue
             where = f"models.nodes.{nname}"
             pool_nodes[nname] = _node_from_entry(
@@ -493,7 +445,6 @@ class ModelPool:
             classifier=settings.routing.get("classifier") or "",
             compact=settings.routing.get("compact") or "",
         )
-        # cfg.context_tokens 永遠有值（沒設就是預設值），只有使用者明確設的才是「設定」：預設值不當成設定寫進節點
         window_setting = cfg.context_tokens if getattr(cfg, "context_explicit", False) and cfg.context_tokens > 0 else None
         pool_nodes["default"] = default_node if default_node is not None else default_node_config(settings, cfg, errors)
         pool = cls(
@@ -571,18 +522,12 @@ class ModelPool:
         return m
 
     def _roles_sharing(self, role: str, node_name: str) -> list[str]:
-        """改 role 在 node_name 上的模型名稱時，會一起被改到的其他角色。
-        lead 換模型時，沒有自己分流的角色（路由是空字串＝繼承 lead）本來就跟著 lead 走，不算共用；
-        其他角色（包括明確分流到同一個節點的）都算。"""
         follow = {r for r in VALID_ROLES if not self.routing.get(r)} if role == "lead" else set()
         return [r for r in VALID_ROLES if r != role and r not in follow and self.role_node_name(r) == node_name]
 
     def _clone_node(self, node_name: str, role: str, model_name: str) -> str:
-        """複製節點 node_name 成 role 自己的節點（只有模型名稱不同）：位址相同所以共用同一個伺服器的並發上限，
-        但它有自己的 OpenAIModel，探測結果與視窗各算各的。回傳新節點的名稱。"""
         src, src_cfg = self.models[node_name], self.configs[node_name]
         if (name := self._idle_clone(node_name, role)) is not None:
-            # 同一個角色之前複製過、現在沒有角色在用：重用它，來回切換才不會一直多出 -lead2、-lead3…
             self.configs[name] = replace(src_cfg, name=name, model=model_name)
             clone = self.models[name]
             clone.name = model_name
@@ -591,8 +536,7 @@ class ModelPool:
             while name in self.configs:
                 name, n = f"{node_name}-{role}{n}", n + 1
             clone = self.add_node(replace(src_cfg, name=name, model=model_name))
-        if isinstance(src, OpenAIModel):   # 測試用的假模型沒有這些狀態
-            # 執行期改過的狀態（/config set 換位址或金鑰、取樣、重複偵測、引擎）也要一樣，只有模型名稱不同
+        if isinstance(src, OpenAIModel):
             if clone.base_url != src.base_url or (not src_cfg.api_key_env and clone.api_key != src.api_key):
                 clone.reconfigure(base_url=src.base_url, api_key=src.api_key)
             clone.engine, clone.sampling = src.engine, src.sampling
@@ -602,7 +546,6 @@ class ModelPool:
         return name
 
     def _idle_clone(self, node_name: str, role: str) -> str | None:
-        """role 之前從 node_name 複製出來、現在沒有任何角色在用的節點（<節點>-<角色> 或 <節點>-<角色>N）。"""
         prefix = f"{node_name}-{role}"
         in_use = {self.role_node_name(r) for r in VALID_ROLES}
         for name in self.configs:
@@ -611,8 +554,6 @@ class ModelPool:
         return None
 
     def _set_role_model(self, role: str, node_name: str, model_name: str) -> str:
-        """role 改用 model_name，回傳 role 最後使用的節點。沒有別的角色共用這個節點就直接改節點的模型；
-        有的話複製成 role 自己的節點再改，其他角色的模型不變。"""
         if self._roles_sharing(role, node_name):
             node_name = self._clone_node(node_name, role, model_name)
             self.routing.set(role, node_name)
@@ -647,33 +588,28 @@ class ModelPool:
         return node_name, self.for_role(role)
 
     async def probe_all(self, timeout: float = 3.0) -> dict[str, EngineProbe]:
-        """並行探測所有節點的引擎、可用模型與上下文視窗，並套用結果（偵測到的方言與槽位數）。"""
         return await self._probe(list(self.models), timeout)
 
     async def settle(self, lead: ModelClient | None = None, timeout: float = 3.0) -> dict[str, EngineProbe]:
-        """啟動時探測 lead 以外的每個節點（並行）；lead 由呼叫端自己探測，略過。
-        視窗是節點的事實（模型名稱不同、視窗就可能不同），所以同一個伺服器上的每個節點都要自己問，不能共用一個答案。"""
-        mine = getattr(lead, "base", lead)   # lead 有角色層取樣覆寫時是 RoleModel，真正的節點模型在 .base
+        mine = getattr(lead, "base", lead)
         names = [name for name, m in self.models.items() if isinstance(m, OpenAIModel) and m is not mine]
         return await self._probe(names, timeout) if names else {}
 
     async def _probe(self, names: list[str], timeout: float) -> dict[str, EngineProbe]:
         infos = await bounded_gather(IO_FANOUT, [partial(self.models[n].probe_engine, timeout=timeout) for n in names])
         for n, info in zip(names, infos):
-            apply = getattr(self.models[n], "apply_probe", None)   # 測試用的假模型沒有
+            apply = getattr(self.models[n], "apply_probe", None)
             if apply is not None:
                 apply(info)
         return dict(zip(names, infos))
 
     def breaker(self, node_name: str) -> CircuitBreaker:
-        """節點的斷路器（第一次用到才建立；時鐘永遠讀池現在的 clock）。"""
         br = self._breakers.get(node_name)
         if br is None:
             br = self._breakers[node_name] = CircuitBreaker(lambda: self.clock())
         return br
 
     def circuit_label(self, node_name: str) -> str:
-        """/model 列表的斷路器欄：正常、暫停（還要幾秒才試探）、試探中。"""
         br = self.breaker(node_name)
         state = br.state()
         if state == "open":
@@ -684,7 +620,6 @@ class ModelPool:
         self.late_notices.append(notice)
 
     def drain_notices(self) -> list[ev.Notice]:
-        """取走晚到的通知：池自己的，加上各節點模型的背景任務（再探測）與拒收參數留下的。loop 在每一輪開始時呼叫。"""
         out, self.late_notices = self.late_notices, []
         for m in [*self.models.values(), *self.attached]:
             if isinstance(m, OpenAIModel):
@@ -692,31 +627,24 @@ class ModelPool:
         return out
 
     async def settle_background(self) -> None:
-        """等各節點的背景再探測做完。"""
         await bounded_gather(IO_FANOUT, [m.settle_background for m in self._node_models()])
 
     async def aclose(self) -> None:
-        """收尾：取消各節點還在跑的背景任務，不留任務。"""
         await bounded_gather(IO_FANOUT, [m.aclose for m in self._node_models()])
 
     def _node_models(self) -> list[OpenAIModel]:
         return [m for m in [*self.models.values(), *self.attached] if isinstance(m, OpenAIModel)]
 
     def node_of(self, model: ModelClient) -> str | None:
-        """這個模型物件（或包著節點模型的角色視圖）是哪個節點；不在節點表裡（分類器專用的模型、假模型）回 None。"""
         base = getattr(model, "base", model)
         return next((name for name, m in self.models.items() if m is base), None)
 
     def failover(self, model: ModelClient, *, role: str) -> ModelClient:
-        """輔助角色要用的模型：在節點表裡就包成走 stream_with_fallback 的 FailoverModel；不在就原樣回傳（沒有備援）。"""
         return FailoverModel(self, model, role) if self.node_of(model) is not None else model
 
     def stream_with_fallback(self, model: ModelClient, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
                              *, role: str, served: dict[str, Any] | None = None,
                              notify: Callable[[ev.Notice], None] | None = None) -> AsyncIterator[ev.Event]:
-        """每個角色（lead、subagent、compact、classifier……）呼叫模型的唯一入口：model 是這個角色現在用的節點模型
-        或角色視圖，帶備援節點、斷路器與退避重送（見 _stream_chain）；角色視圖的取樣覆寫跟著請求走，換節點也一樣。
-        不在節點表裡的模型（分類器專用的模型、測試的假模型）直接呼叫它自己。role 寫進池產生的通知。"""
         node = self.node_of(model)
         if node is None:
             return model.stream(messages, tools)
@@ -726,17 +654,6 @@ class ModelPool:
         self, primary: str, overrides: Sampling | None, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
         served: dict[str, Any] | None, notify: Callable[[ev.Notice], None] | None, role: str,
     ) -> AsyncIterator[ev.Event]:
-        """從 primary 節點開始串流。遇到可切換的錯誤（502、503、504、連線、逾時）時：
-        - 還沒輸出、而且有沒試過的節點（primary 之後依 fallback_order，略過重複）：立刻換下一個；
-        - 已經輸出（串流中途斷線），或節點都試過了：退避後重送，最多 self.stream_retries 次，優先用沒試過的節點，
-          都試過就輪到下一個。已經輸出時先送 StreamRestart，消費端丟掉這次回覆已收到的部分再接新的；
-        - 重送次數用完就把最後的錯誤往外丟。其他錯誤直接往外丟，不重送。
-        每個節點有斷路器：連續兩次可切換的錯誤就暫停 60 秒，期間排序時略過它；全部都暫停時照原順序全試，不會沒試就失敗。
-        成功＝串流乾淨結束；中途斷線也算失敗；試探名額在任何結束方式（含被取消）都會還回去。
-        served：呼叫端給的空 dict，每試一個節點就填入 {"node": 節點名稱, "model": 實際送請求的模型}，
-        串流結束時留在裡面的就是回答的那個節點（trace 的 model_call 用它）。放在每次呼叫自己的 dict 而不是池的屬性上，
-        因為沒有自己路由的子 agent 與 lead 拿到同一個模型物件，兩邊可能同時走到這裡。
-        notify：給了就把池自己產生的通知（切換、斷路、恢復、重送）交給它而不是放進串流（輔助呼叫的消費者讀不到串流裡的通知）。"""
         full = [primary] + [n for n in self.fallback_order if n in self.models and n != primary]
         chain = [n for n in full if self.breaker(n).usable()] or full
 
@@ -755,8 +672,8 @@ class ModelPool:
             model = self.models[node_name]
             br = self.breaker(node_name)
             br.begin()
-            decided = False   # 這個節點這次已經記過成功或失敗；沒記過就要把試探名額還回去
-            if served is not None:   # 取樣欄位要和實際送出的一致：角色有覆寫時疊上去
+            decided = False
+            if served is not None:
                 served.update(node=node_name, model=model if overrides is None else RoleModel(model, overrides))
             emitted = False
             stream = model.stream(messages, tools) if overrides is None else \
@@ -765,7 +682,7 @@ class ModelPool:
                 async for event in stream:
                     emitted = True
                     yield event
-                decided = True   # 串流乾淨結束＝這一次成功（連續失敗歸零）；中途斷線也算失敗，所以不以第一個事件為準
+                decided = True
                 if br.success():
                     for n in say(f"節點 {node_name} 已恢復，繼續使用"):
                         yield n
