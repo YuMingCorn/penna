@@ -154,7 +154,7 @@ def cut_into(body: bytes, cuts: tuple[int, ...]) -> list[bytes]:
     return [body[a:b] for a, b in zip(points, points[1:])]
 
 
-@pytest.mark.parametrize("newline", [b"\n\n", b"\r\n\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("newline", [b"\n\n", b"\r\n\r\n", b"\r\r"], ids=["lf", "crlf", "cr"])
 def test_sse_stream_result_does_not_depend_on_where_the_bytes_are_cut(newline):
     body = mixed_body(newline)
 
@@ -188,10 +188,20 @@ def test_reassembled_text_and_tool_arguments_do_not_depend_on_how_the_model_spli
     asyncio.run(main())
 
 
-@pytest.mark.xfail(strict=True, reason="_sse_chunks iterates resp.aiter_lines(), which splits on U+2028, U+2029 and "
-                                       "U+0085 as well as newlines; a server that writes them raw sends a data line "
-                                       "that no longer parses (model/client.py:125)")
 @pytest.mark.parametrize("separator", RAW_LINE_SEPARATORS, ids=lambda c: f"U+{ord(c):04X}")
 def test_a_raw_unicode_line_separator_inside_a_data_line_reaches_the_text(separator):
     body = sse([{"content": f"a{separator}b"}])
     assert folded(asyncio.run(read_events([body])))[0] == f"a{separator}b"
+
+
+@pytest.mark.parametrize("separator", RAW_LINE_SEPARATORS, ids=lambda c: f"U+{ord(c):04X}")
+def test_a_derived_model_error_with_a_raw_unicode_line_separator_is_reported(separator):
+    error = json.dumps({"error": f"no{separator}room"}, ensure_ascii=False)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=(error + "\n").encode())
+
+    model = OpenAIModel(base_url="http://stream.invalid/v1", api_key="k", model="m",
+                        transport=httpx.MockTransport(handler))
+    model.engine = "ollama"
+    assert asyncio.run(model.create_context_model("base", "derived", 8192)) == f"no{separator}room"

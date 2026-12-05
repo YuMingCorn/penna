@@ -121,9 +121,26 @@ def _rejected_param(body: dict[str, Any], message: str) -> str | None:
     return None
 
 
+_LINE_END = re.compile(r"\r\n|\r|\n")
+
+
+async def _protocol_lines(resp: httpx.Response) -> AsyncIterator[str]:
+    buffer = ""
+    async for text in resp.aiter_text():
+        buffer += text
+        if buffer.endswith("\r"):
+            continue
+        *lines, buffer = _LINE_END.split(buffer)
+        for line in lines:
+            yield line
+    if buffer:
+        for line in _LINE_END.split(buffer):
+            yield line
+
+
 async def _sse_chunks(resp: httpx.Response, secrets: tuple[str, ...] = ()) -> AsyncIterator[dict[str, Any]]:
     """逐一取出 `data:` 行的 JSON；`[DONE]` 結束，串流中的 error 物件丟 ModelHTTPError。"""
-    async for line in resp.aiter_lines():
+    async for line in _protocol_lines(resp):
         if not line.startswith("data:"):
             continue
         data = line[5:].strip()
@@ -565,7 +582,7 @@ class OpenAIModel:
                     if r.status_code != 200:
                         await r.aread()
                         return f"HTTP {r.status_code}：{self._without_key(_error_message(r))}"
-                    async for line in r.aiter_lines():
+                    async for line in _protocol_lines(r):
                         try:
                             obj = json.loads(line) if line.strip() else None
                         except ValueError:
