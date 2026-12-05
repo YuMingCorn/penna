@@ -1,9 +1,4 @@
-"""penna web：每個人在自己的電腦上用瀏覽器操作 penna。
-
-伺服器只聽 127.0.0.1，和終端機版共用同一個 agent 與權限引擎。
-需要確認的工具呼叫會送到瀏覽器，等使用者按下允許或拒絕。
-
-其他網站也能叫瀏覽器送請求到 127.0.0.1，所以每個請求都要：
+"""其他網站也能叫瀏覽器送請求到 127.0.0.1，所以每個請求都要：
 - 帶這次啟動產生的隨機 token（標頭 X-Penna-Token，或下載連結的 ?t=）；
 - Host 是 127.0.0.1 或 localhost 加上這個連接埠（防 DNS rebinding）；
 - 有 Origin 時也必須是這個位址。
@@ -31,13 +26,13 @@ from ..utils.json_text import dumps_utf8_safe
 from .web_page import PAGE
 
 MAX_HEADER_BYTES = 64 * 1024
-MAX_BODY_BYTES = 50 * 1024 * 1024     # 上傳檔案上限
+MAX_BODY_BYTES = 50 * 1024 * 1024
 BODY_CHUNK_BYTES = 256 * 1024
 MAX_DISCARDED_BODY_BYTES = 1024 * 1024
 READ_TIMEOUT_S = 30
 BODY_TIMEOUT_S = 120
 MAX_CONNECTIONS = 64
-PERMISSION_TIMEOUT_S = 600             # 確認對話框沒人回應時，當成拒絕
+PERMISSION_TIMEOUT_S = 600
 DUPLICATE_ID_REASON = "同一個編號同時有兩個確認在等，無法分辨使用者回答的是哪一個，所以都拒絕"
 UPLOAD_PROBE = Tool("Write", "", {}, run=None, kind="edit", path_arg="file_path")
 _BAD_NAME_CHARS = set('/\\:*?"<>|') | {chr(c) for c in range(32)}
@@ -172,8 +167,7 @@ async def send(writer: asyncio.StreamWriter, status: int, data, content_type: st
 
 
 def plain_file_name(raw: str) -> str:
-    """只接受工作目錄裡的單純檔名：不能有路徑、不能以 . 開頭（.env 這類設定檔）、不能有 Windows 不允許的字元，
-    也不能是 CON、NUL、COM1 這類裝置名稱（寫進去的資料會送到裝置，不會變成檔案）。"""
+    """不能是 CON、NUL、COM1 這類裝置名稱（寫進去的資料會送到裝置，不會變成檔案）。"""
     name = raw.strip()
     if (not name or name.startswith((".", "~$")) or any(ch in _BAD_NAME_CHARS for ch in name) or name.endswith((".", " "))
             or name.split(".")[0].strip().upper() in _DEVICE_NAMES or len(name) > 200):
@@ -184,7 +178,6 @@ def plain_file_name(raw: str) -> str:
 
 @dataclass
 class PendingQuestion:
-    """頁面正在回答的 AskUser 問題：留著題目，才能檢查頁面送回來的回答是不是這幾題的選項。"""
     asked: ev.UserQuestion
     future: asyncio.Future
 
@@ -196,12 +189,12 @@ class WebApp:
     port: int = 0
     run: Callable[..., AsyncIterator[ev.Event]] = query
     running: asyncio.Task | None = None
-    pending: dict[str, asyncio.Future] = field(default_factory=dict)     # 等使用者按允許或拒絕的工具確認（tool_call_id）
-    questions: dict[str, PendingQuestion] = field(default_factory=dict)   # 等使用者回答的 AskUser 問題（tool_call_id）
+    pending: dict[str, asyncio.Future] = field(default_factory=dict)
+    questions: dict[str, PendingQuestion] = field(default_factory=dict)
     connections: int = 0
 
     def __post_init__(self) -> None:
-        self.agent.scope.ask_user = self._ask_user   # 前景子 agent 在建立時複製它，問題也會送到這一頁
+        self.agent.scope.ask_user = self._ask_user
 
     @property
     def url(self) -> str:
@@ -211,8 +204,6 @@ class WebApp:
         server = await asyncio.start_server(self._client, "127.0.0.1", port, limit=MAX_HEADER_BYTES)
         self.port = server.sockets[0].getsockname()[1]
         return server
-
-    # ── 連線與防護 ────────────────────────────────────────────────
 
     async def _client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if self.connections >= MAX_CONNECTIONS:
@@ -234,7 +225,7 @@ class WebApp:
                 await discard_unread_body(reader, req)
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
-        except Exception as e:   # 不讓連線默默斷掉：瀏覽器至少看得到錯誤
+        except Exception as e:
             await self._try_send(writer, 500, {"error": f"{type(e).__name__}: {e}"})
         finally:
             self.connections -= 1
@@ -255,7 +246,7 @@ class WebApp:
         if origin is not None and origin not in {f"http://{h}" for h in allowed}:
             raise HttpError(403, "wrong Origin")
         if req.method == "GET" and req.path == "/":
-            return   # 頁面本身沒有機密，重新整理（F5）時網址裡已經沒有 token；頁面用分頁裡記住的 token 呼叫其他路徑
+            return
         given = req.headers.get("x-penna-token") or req.query.get("t", "")
         if not hmac.compare_digest(given.encode(), self.token.encode()):
             raise HttpError(403, "網址不對或已過期：請用 penna 啟動時顯示的網址（或桌面捷徑）重新開啟")
@@ -269,15 +260,13 @@ class WebApp:
             raise HttpError(404 if req.path not in {p for _, p in routes} else 405, f"no route {req.method} {req.path}")
         return handler
 
-    # ── 檔案：使用者自己的動作，一樣受 deny 規則限制 ──────────
-
     @property
     def workdir(self) -> Path:
         return self.agent.scope.workdir
 
     def _check(self, probe: Tool, name: str) -> None:
         d = self.agent.services.permissions.check(self.agent.check_scope(), probe, {"file_path": name})
-        if d.verdict == "deny":   # ask 不擋：這是使用者自己在瀏覽器按的
+        if d.verdict == "deny":
             raise HttpError(403, f"權限規則不允許這個動作：{d.reason}")
 
     def _visible(self, name: str) -> bool:
@@ -318,7 +307,7 @@ class WebApp:
         path = self.workdir / name
         try:
             data = path.read_bytes()
-        except OSError as e:   # Excel 開著活頁簿時會鎖住檔案
+        except OSError as e:
             raise HttpError(409, f"讀不到 {name}。如果它正開在 Excel 或其他程式裡，請先關掉再試一次"
                                  f"（{e.strerror or e}）") from e
         await send(writer, 200, data, "application/octet-stream",
@@ -344,8 +333,6 @@ class WebApp:
         self._check(UPLOAD_PROBE, name)
         self._store_upload(name, req.body)
         await send(writer, 200, {"name": name, "size": len(req.body)})
-
-    # ── 問答與確認 ────────────────────────────────────────────────
 
     def _id_is_waiting(self, key: str) -> bool:
         question = self.questions.get(key)
@@ -375,8 +362,6 @@ class WebApp:
                 del self.pending[key]
 
     async def _ask_user(self, q: ev.UserQuestion) -> list[ev.QuestionAnswer] | None:
-        """AskUser 的問題已經以 user_question 事件送到頁面；等頁面用 /answer 一次送回所有題目的回答。
-        整組題目共用一個逾時（和確認對話框一樣），逾時算每一題都沒有回答。"""
         key = q.tool_call_id
         if self._id_is_waiting(key):
             self._refuse_waiting(key)
@@ -410,12 +395,12 @@ class WebApp:
                     await writer.drain()
             except (asyncio.CancelledError, ConnectionError):
                 raise
-            except Exception as e:   # 迴圈本身沒處理到的錯誤（例如 hook 出錯）也要讓頁面知道
+            except Exception as e:
                 emit({"type": "error", "message": f"{type(e).__name__}: {e}"})
                 await writer.drain()
 
         task = self.running = asyncio.ensure_future(run())
-        gone = asyncio.ensure_future(reader.read(1))   # 分頁關掉時連線會關閉：停止這次執行
+        gone = asyncio.ensure_future(reader.read(1))
         try:
             await asyncio.wait({task, gone}, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -434,7 +419,7 @@ class WebApp:
         future = question.future if question is not None else self.pending.get(key)
         if future is None or future.done():
             raise HttpError(404, "這個確認已經失效（問題已結束或已停止）")
-        if question is not None:   # 提問用 {id, answers} 回答；{id, allow} 這種確認的格式不能拿來回答它
+        if question is not None:
             answers = answers_from_payload(question.asked.questions, data.get("answers"))
             if isinstance(answers, str):
                 raise HttpError(400, f"這是 penna 的提問，請送出每一題的回答：{{id, answers}}（{answers}）")
@@ -451,7 +436,6 @@ class WebApp:
 
 
 async def serve(agent: Agent, console, *, port: int = 0, open_browser: bool = True) -> int:
-    """啟動網頁介面，直到 Ctrl-C。"""
     from rich.text import Text
 
     app = WebApp(agent)

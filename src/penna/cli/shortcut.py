@@ -1,10 +1,3 @@
-"""penna web --shortcut：在桌面放一個捷徑，點兩下就用某個資料夾開啟 penna web，不必開終端機。
-
-捷徑執行 cmd /c "python -m penna web --workdir 資料夾 || pause"（PyInstaller 打包的版本是
-penna.exe web --workdir 資料夾）：penna 啟動失敗時視窗停住，使用者看得到錯誤訊息，而不是視窗一閃就不見。
-.lnk 由 Windows 內建的 WScript.Shell 建立。
-"""
-
 from __future__ import annotations
 
 import os
@@ -33,7 +26,7 @@ class ShortcutError(Exception):
 
 
 def shortcut_command(workdir: Path, python: str | None = None) -> tuple[str, str]:
-    """捷徑的 (目標, 參數)。cmd 在引號裡仍會展開 %VAR%，所以路徑含 % 的資料夾不能用。
+    """cmd 在引號裡仍會展開 %VAR%，所以路徑含 % 的資料夾不能用。
     PyInstaller 打包時 sys.executable 是 penna.exe 本身，不是 Python，所以不加 -m penna。"""
     python = python or sys.executable
     launch = f'"{python}"' if getattr(sys, "frozen", False) else f'"{python}" -m penna'
@@ -47,8 +40,6 @@ def shortcut_command(workdir: Path, python: str | None = None) -> tuple[str, str
 
 
 def shortcut_name(workdir: Path, with_parent: bool = False) -> str:
-    """with_parent：桌面上已有同名、但開別的資料夾的捷徑時，加上上一層資料夾名稱區分；
-    還是撞名時，PowerShell 再加上 (3)、(4)…，絕不改掉別的資料夾的捷徑。"""
     label = workdir.name or workdir.drive.rstrip(":") or "penna"
     if with_parent and workdir.name:
         label += f" - {workdir.parent.name or workdir.parent.drive.rstrip(':')}"
@@ -57,7 +48,6 @@ def shortcut_name(workdir: Path, with_parent: bool = False) -> str:
 
 
 def create_shortcut(workdir: Path, folder: Path | None = None, run=subprocess.run) -> Path:
-    """建立（或更新）捷徑，回傳 .lnk 的路徑。folder 不給時放在目前使用者的桌面（含 OneDrive 重新導向的桌面）。"""
     if os.name != "nt":
         raise ShortcutError("目前只支援 Windows 的桌面捷徑。")
     workdir = Path(workdir).resolve()

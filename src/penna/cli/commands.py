@@ -1,11 +1,3 @@
-"""互動模式的前置斜線指令（/help 列出的那些）。
-
-抽成獨立模組是為了能在測試裡直接呼叫，不必起整個 CLI。
-每個指令回傳 Result：
-  exit=True      → CLI 結束迴圈
-  run_prompt=... → CLI 把這句當成一次使用者請求跑（走正常事件流，可 Ctrl-C 中斷）
-"""
-
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
@@ -42,7 +34,6 @@ from ..context.session import Session, sessions_dir
 
 @dataclass
 class App:
-    """指令能看到的一切（CLI 建好後交進來）。"""
     console: Console
     agent: Agent
     renderer: Renderer
@@ -51,14 +42,12 @@ class App:
 
 
 def repetition_config(cfg: Any, base: RepetitionConfig | None = None) -> RepetitionConfig:
-    """依 Config 的 repetition_* 欄位產生模型的重複迴圈偵測設定（保留 base 的其他門檻）。"""
     return replace(base or RepetitionConfig(), enabled=bool(cfg.repetition_guard),
                    max_repeats=int(cfg.repetition_max_repeats),
                    max_channel_chars=int(cfg.repetition_max_chars))
 
 
 def _can_prompt(app: App) -> bool:
-    """有互動輸入層（真實 TTY 或測試注入的假層）時回傳 True；非 TTY 維持原行為。"""
     layer = app.input_layer
     if layer is None:
         return False
@@ -66,7 +55,6 @@ def _can_prompt(app: App) -> bool:
 
 
 async def _ask(ask, *args, **kwargs) -> str:
-    """ask_choice／ask_text 的回答去掉頭尾空白；取消（EOF）當作空字串，呼叫端用「空字串就離開」處理。"""
     try:
         return (await ask(*args, **kwargs)).strip()
     except EOFError:
@@ -81,8 +69,6 @@ class Result:
 
 
 def refresh_project(app: App) -> bool:
-    """專案說明檔或 Skill 在磁碟上變了（/init、使用者手動編輯、penna skills add）就重新載入；有重新載入回傳 True。
-    下一輪的系統提示就會用新內容。"""
     if not app.agent.services.project.is_stale():
         return False
     app.agent.use_project(app.agent.services.project.reloaded())
@@ -90,7 +76,6 @@ def refresh_project(app: App) -> bool:
 
 
 def _masked(key: str, value: Any) -> Any:
-    """進 trace 與對話存檔的值：秘密欄位只留遮過的樣子，網址裡的密碼遮掉。"""
     spec = CONFIG_SPECS.get(key)
     if spec is not None and spec.secret:
         return spec.format(value)
@@ -100,15 +85,11 @@ def _masked(key: str, value: Any) -> Any:
 
 
 def record_setting(app: App, scope: str, key: str, old: Any, new: Any, source: str) -> None:
-    """把一次設定、權限模式或規則的改動寫進對話存檔與 trace。斜線指令與設定頁都在 agent 迴圈之外，
-    只有 app.agent.scope.session.record 這條路進得了 trace（和 skill_command_prompt 記 SkillLoaded 一樣）。
-    scope：user / project / local 是寫進哪一層設定檔，session 是只有本次對話有效。"""
     app.agent.scope.session.record(ev.SettingChanged(scope=scope, key=key, old=_masked(key, old), new=_masked(key, new),
                                          source=source))
 
 
 def _set_mode(app: App, mode: str, source: str, **also: Any) -> None:
-    """換權限模式（config 整個換掉）；also 是要同時換的其他設定，例如 pre_plan_mode。"""
     old = app.agent.config.mode
     app.agent.reconfigure(mode=mode, **also)
     record_setting(app, "session", "permission_mode", old, mode, source)
@@ -149,7 +130,6 @@ def command(
     aliases: tuple[str, ...] = (),
     interactive_empty: bool = False,
 ):
-    """單一事實來源的斜線指令註冊器：同步填入 COMMANDS、ALIASES 與 HANDLERS。"""
     def _wrap(fn: Callable[[App, str], Any]):
         COMMANDS.append(Cmd(name, args, desc, group, aliases=aliases, interactive_empty=interactive_empty))
         HANDLERS[name] = fn
@@ -165,7 +145,6 @@ SKILL_NOTE = "/<skill 名稱> [文字]  直接載入該 skill 再執行（/skill
 
 
 def print_help(console: Console) -> None:
-    """用 Rich 表格排版，避免中文全形字元讓字串對齊跑掉。"""
     from rich.table import Table
 
     console.print(HELP_TITLE)
@@ -331,7 +310,6 @@ def _plan_path(app: App) -> Path:
 
 @command("/plan", "[需求]", "切到 plan 模式並請模型提出計畫（唯讀，存檔至 .agent/plans/）", "plan")
 def cmd_plan(app: App, args: str) -> Result:
-    """切到 plan 模式（唯讀）並請模型規劃，結果可持久化到 .agent/plans/<session>.md。"""
     _set_mode(app, "plan", "/plan", pre_plan_mode=app.agent.config.mode)
     plan_file = _plan_path(app)
     plan_file.parent.mkdir(parents=True, exist_ok=True)
@@ -372,7 +350,6 @@ def cmd_init(app: App, args: str) -> Result:
 
 @command("/build", "[指示]", "離開 plan 模式，自動建立檢查點並照計畫實作", "plan")
 async def cmd_build(app: App, args: str) -> Result:
-    """離開 plan 模式，自動拍一張 pre-build 檢查點並照計畫實作。"""
     import asyncio
 
     cfg = app.agent.config
@@ -391,10 +368,9 @@ async def cmd_build(app: App, args: str) -> Result:
     plan_file = _plan_path(app)
     has_assistant_plan = False
     if was_plan:
-        # 只有在離開 plan 模式時，才把最後一則計畫回覆寫進計畫檔並附給 /build
         for m in reversed(app.agent.scope.session.messages):
             if m.get("role") == "assistant" and str(m.get("content") or "").strip() \
-                    and m.get("content") != INTERRUPTED_NOTE:   # 寫計畫時按了停止：說明不是計畫
+                    and m.get("content") != INTERRUPTED_NOTE:
                 plan_file.parent.mkdir(parents=True, exist_ok=True)
                 plan_file.write_text(str(m["content"]).strip() + "\n", encoding="utf-8")
                 has_assistant_plan = True
@@ -410,7 +386,6 @@ async def cmd_build(app: App, args: str) -> Result:
 
 @command("/diff", "[stat]", "檢視目前工作區尚未 commit 的 git diff", "plan")
 def cmd_diff(app: App, args: str) -> Result | None:
-    """顯示工作區目前尚未 commit 的 git diff（支援 /diff stat）。"""
     import subprocess
     from rich.syntax import Syntax
 
@@ -441,7 +416,6 @@ def cmd_diff(app: App, args: str) -> Result | None:
 
 @command("/mcp", "[status|reconnect]", "檢視或重新連線設定好的 MCP 伺服器", "config")
 async def cmd_mcp(app: App, args: str) -> Result | None:
-    """檢視或重新連線設定好的 MCP 伺服器。"""
     c = app.console
     mgr = app.agent.services.mcp
     if mgr is None or not getattr(mgr, "configs", None):
@@ -545,23 +519,20 @@ def cmd_tools(app: App, args: str) -> Result | None:
 
 
 def _engine_cell(model: Any, setting: str) -> str:
-    """/model 表格的引擎欄：設定值；auto 的節點加上目前生效的方言（還沒探測出來是 generic）。"""
     dialect = getattr(model, "dialect", None)
     return setting if setting != "auto" or dialect is None else f"auto→{dialect.name}"
 
 
 async def _reprobe_node(app: App, model: Any) -> None:
-    """換了節點、模型或新增節點之後，重新探測那個節點，並印出它現在的視窗（與警告）。
-    視窗是節點的事實：探測結果一套用，壓縮門檻、狀態列分母、/context 與子 agent 讀到的就是新的值，不用另外通知它們。"""
     refresh = getattr(model, "refresh_probe", None)
-    if refresh is None:   # 測試用的假模型沒有探測
+    if refresh is None:
         return
     info = await refresh()
     fact = model.window
     app.console.print(Text(f"· 上下文視窗 {fact.tokens:,} tokens（{fact.label}）", style="dim"))
     if fact.warning:
         app.console.print(Text(fact.warning, style="yellow"), soft_wrap=True)
-    elif not info.healthy:   # 這次探測失敗，但視窗沿用了之前的探測結果：仍然要說探測失敗了
+    elif not info.healthy:
         app.console.print(Text(f"無法探測 {mask_url_password(model.base_url)}（{info.error or '沒有回應'}）", style="yellow"),
                           soft_wrap=True)
 
@@ -573,7 +544,6 @@ _ENV_NAME_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 
 
 def _parse_tokens(raw: str) -> int | None:
-    """32768 或 32k（k = 1024）；不是數字、小於 1024 都回 None（和 context_tokens 的下限一致）。"""
     m = re.fullmatch(r"(\d+)\s*([kK]?)", raw.strip())
     if m is None:
         return None
@@ -582,8 +552,6 @@ def _parse_tokens(raw: str) -> int | None:
 
 
 def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
-    """/model add 的參數：(位置參數, ModelNodeConfig 的選項, 錯誤說明)。選項可以放在任何位置，--旗標=值 也可以。
-    --key-env 只收環境變數的名稱（不是金鑰本身），--ctx 接受 32768 或 32k，--timeout 是秒。"""
     from ..model.dialect import parse_engine
 
     flags = {"--key-env": "api_key_env", "--ctx": "context_tokens", "--engine": "engine", "--timeout": "timeout_s"}
@@ -605,7 +573,6 @@ def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
             value, i = tokens[i], i + 1
         key = flags[flag]
         if key == "api_key_env":
-            # 慣例上環境變數全大寫；含小寫的只在這個變數確實已設定時才收，免得把貼錯的金鑰（例如 gsk_abc123）當成名稱存下來、印出來
             if not _ENV_NAME_RX.fullmatch(value) or (value != value.upper() and value not in os.environ):
                 return [], {}, "--key-env 要填環境變數的名稱（例如 OPENAI_API_KEY），不是金鑰本身。"
             opts[key] = value
@@ -632,7 +599,6 @@ def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
 
 @command("/model", "[名稱]", "顯示或切換模型", "config")
 async def cmd_model(app: App, args: str) -> Result | None:
-    """檢視或切換模型與多節點分流：/model [node|model|node:model | probe | add ... | route <role> <node>]。"""
     from ..model.pool import ModelNodeConfig, VALID_ROLES
     from ..context.settings import local_settings_path, save_local_node, save_local_routing
 
@@ -690,7 +656,7 @@ async def cmd_model(app: App, args: str) -> Result | None:
         ncfg = ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier, **opts)
         warned = len(pool.warnings)
         pool.add_node(ncfg)
-        for warning in pool.warnings[warned:]:   # 例如 --key-env 指的環境變數沒設：只說變數名稱，不印任何金鑰
+        for warning in pool.warnings[warned:]:
             c.print(Text(warning, style="yellow"), soft_wrap=True)
         if pool.role_node_name("lead") == nname:
             app.agent.scope.model = pool.for_role("lead")
@@ -700,7 +666,7 @@ async def cmd_model(app: App, args: str) -> Result | None:
         note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
         key_note = f"，API key 讀自環境變數 {ncfg.api_key_env}" if ncfg.api_key_env else ""
         c.print(Text(f"已新增節點 {nname} → {mask_url_password(pool.configs[nname].base_url)} [{ntier}]{key_note} {note}", style="green"))
-        await _reprobe_node(app, pool.models[nname])   # 新節點的引擎與視窗都還不知道
+        await _reprobe_node(app, pool.models[nname])
         return Result()
 
     if sub == "route":
@@ -713,14 +679,14 @@ async def cmd_model(app: App, args: str) -> Result | None:
             return Result()
         node_name, new_model = pool.switch_role(role, target)
         if role == "lead":
-            app.agent.scope.model = new_model   # 壓縮門檻與狀態列分母從這個模型的視窗現算，不用另外更新
+            app.agent.scope.model = new_model
         elif role == "classifier" and app.agent.services.permissions.classifier is not None:
             app.agent.services.permissions.classifier.model = new_model
         saved = save_local_routing(path, role, node_name)
         note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
         c.print(Text(f"已將角色 {role} 分流至節點 {node_name}（{new_model.name or mask_url_password(new_model.base_url)}）{note}",
                      style="green"))
-        await _reprobe_node(app, new_model)   # 子 agent、壓縮等角色換到的節點，視窗也要是它自己的
+        await _reprobe_node(app, new_model)
         return Result()
 
     known = set(pool.configs)
@@ -732,9 +698,9 @@ async def cmd_model(app: App, args: str) -> Result | None:
     if classifier is not None and getattr(app.cfg, "classifier_model", "") == "" and not pool.routing.classifier:
         classifier.model = pool.for_role("classifier")
     c.print(f"已切換模型：{name}（節點 {node_name}）")
-    if node_name not in known:   # 別的角色明確用同一個節點：複製成 lead 自己的，它們的模型不變
+    if node_name not in known:
         c.print(Text(f"其他角色仍使用原節點的模型，沒有被改到（lead 改用複製出來的節點 {node_name}）。", style="dim"))
-    await _reprobe_node(app, new_model)   # 另一個模型的視窗可能不同：重新探測，壓縮門檻與狀態列分母跟著變
+    await _reprobe_node(app, new_model)
     return Result()
 
 
@@ -772,8 +738,6 @@ async def cmd_language(app: App, args: str) -> Result | None:
 
 
 def _short(path, workdir) -> str:
-    """長路徑縮短：工作目錄下的檔顯示相對路徑；家目錄下的顯示 ~\\...；其他只留最後兩層。
-    （表格是 no_wrap，路徑太長會把整個框撐爆）"""
     s = str(path)
     try:
         return str(Path(s).relative_to(workdir))
@@ -788,13 +752,12 @@ def _short(path, workdir) -> str:
 
 @command("/context", "", "上下文格子圖：各來源佔多少 token，以及專案說明檔、Skill、記憶", "info")
 def cmd_context(app: App, args: str) -> Result | None:
-    """現在送給模型的上下文：格子圖每格約佔視窗 1%，顏色對應來源；下面列出各來源的明細。"""
     agent, session, c = app.agent, app.agent.scope.session, app.console
     window = effective_window(agent, app.cfg)
     grid = context_grid(c, context_parts(agent), window, agent.effective_compaction().summarize_at if window else 0)
     parts = [grid, Text("")]
     fact = window_fact(agent)
-    if fact is not None:   # 視窗從哪來：引擎回報、使用者設定或預設值；不確定的話連警告一起列出
+    if fact is not None:
         parts.append(Text(f"視窗 {fact.tokens:,} tokens（{fact.label}）", style="dim"))
         if fact.warning:
             parts.append(Text(fact.warning, style="yellow"))
@@ -844,7 +807,6 @@ _SOURCE_LABELS = {"extra": "skillPaths", "personal": "個人端", "project": "�
 
 
 def _skill_path(path, project) -> str:
-    """Skill 路徑：專案下顯示相對路徑，家目錄下顯示 ~ 開頭，其他原樣。"""
     for root, prefix in ((project.workdir, ""), (project.home, "~")):
         try:
             return str(Path(prefix) / Path(path).relative_to(root))
@@ -885,7 +847,6 @@ SKILLS_USAGE = ("用法：/skills add <git 網址|owner/repo|本機資料夾> [�
 
 
 def _skills_target(app: App, rest: str) -> tuple[list[str], Path, bool]:
-    """拆出 --scope（user|project，預設 project）與 --force；回傳 (其餘字詞, 目標 Skill 資料夾, force)。"""
     import shlex
 
     from ..context.project import skill_dirs
@@ -1022,7 +983,7 @@ def cmd_worktrees(app: App, args: str) -> Result | None:
 
 @command("/tasks", "", "列出任務清單", "plan")
 def cmd_tasks(app: App, args: str) -> Result | None:
-    if app.agent.services.tasks is None:   # office 類型不載入任務清單
+    if app.agent.services.tasks is None:
         app.console.print("這個類型沒有任務清單（任務清單是寫程式用的，profile 設成 coding 才有）。")
         return Result()
     app.console.print(app.agent.services.tasks.render(), soft_wrap=True)
@@ -1064,7 +1025,6 @@ def cmd_theme(app: App, args: str) -> Result | None:
 
 @command("/menu", "", "開啟互動指令選單", "general")
 async def cmd_menu(app: App, args: str) -> Result:
-    """分組列出指令；有輸入層時讓使用者挑選並執行，否則印出分組說明。"""
     grouped: list[tuple[str, list[Cmd]]] = []
     seen: dict[str, list[Cmd]] = {}
     for c in COMMANDS:
@@ -1125,23 +1085,21 @@ CONFIG_USAGE = ("用法：/config list | /config get <鍵> | /config set <鍵> <
 
 
 def live_config_value(app: App, key: str) -> Any:
-    """設定鍵目前生效的值：有即時物件（agent、renderer）的鍵讀即時物件，其他讀 app.cfg。"""
     getter = _LIVE_VALUES.get(key)
     return getter(app) if getter is not None else config_value(app.cfg, key)
 
 
 def apply_config(app: App, key: str, value: Any) -> str:
-    """把已轉型的值套進 app.cfg 與對應的即時物件；只在下次啟動生效時回傳提示文字。"""
     cfg, agent, model = app.cfg, app.agent, app.agent.scope.model
     setattr(cfg, CONFIG_FIELD.get(key, key), value)
-    if key in PROFILE_REGISTRY:   # trace 的 request.guards 記的是生效值，改了就重算
+    if key in PROFILE_REGISTRY:
         agent.reconfigure(guards=profile_guards(cfg))
     if key in ("model", "base_url", "api_key"):
         if hasattr(model, "reconfigure"):
             model.reconfigure(**{key: value})
             if key == "api_key":
-                agent.services.child_env.register_credential(str(value))   # 換了金鑰：子行程的環境變數也要遮掉它
-            if key == "base_url":   # 換了位址：重新依位址分組，共用並發上限
+                agent.services.child_env.register_credential(str(value))
+            if key == "base_url":
                 agent.services.model_pool.wire()
         elif key == "model":
             model.name = value
@@ -1152,13 +1110,11 @@ def apply_config(app: App, key: str, value: Any) -> str:
         agent.services.model_pool.set_base_sampling(base)
     elif key == "max_turns":
         agent.reconfigure(max_turns=value)
-    elif key == "max_query_tokens":   # 下一次請求開始時生效（每次請求開始時才算出這次的預算）
+    elif key == "max_query_tokens":
         agent.reconfigure(token_budget=value or "auto")
     elif key in ("context_tokens", "compact_keep_recent", "compact_threshold",
                  "compact_clear_ratio"):
         if key == "context_tokens":
-            # 這是使用者的設定，不是視窗本身：等於預設值的不算設定（和 Config.from_env 同一條規則）。
-            # 節點的視窗由「設定＋探測結果」現算，壓縮門檻、狀態列分母跟著變，這裡不用另外通知它們
             cfg.context_explicit = value != DEFAULT_CONTEXT_TOKENS
             agent.services.model_pool.set_window_setting(value if cfg.context_explicit else None)
         agent.reconfigure(compaction=compaction_for(cfg))
@@ -1169,7 +1125,6 @@ def apply_config(app: App, key: str, value: Any) -> str:
     elif key == "permission_mode":
         agent.reconfigure(mode=value)
     elif key.startswith("repetition_"):
-        # 模型池的每個節點（subagent、classifier…）都要跟著換，不只 lead 的模型
         pool = agent.services.model_pool
         pool.set_repetition_config(repetition_config(cfg, pool.repetition_config))
         if hasattr(model, "repetition_config"):
@@ -1180,7 +1135,6 @@ def apply_config(app: App, key: str, value: Any) -> str:
 
 
 def _apply_and_record(app: App, key: str, value: Any, scope: str, source: str) -> str:
-    """apply_config，並把改前改後的生效值記進 trace；回傳 apply_config 的提示文字。"""
     old = live_config_value(app, key)
     note = apply_config(app, key, value)
     record_setting(app, scope, key, old, value, source)
@@ -1188,7 +1142,6 @@ def _apply_and_record(app: App, key: str, value: Any, scope: str, source: str) -
 
 
 def _parse_scope(rest: str) -> tuple[list[str], str]:
-    """拆出 --scope X / --scope=X，回傳 (其餘字詞, 範圍)；範圍不合法時丟 ValueError。"""
     words, scope, it = [], "local", iter(rest.split())
     for w in it:
         if w == "--scope":
@@ -1237,7 +1190,6 @@ async def _config_get(app: App, rest: str) -> Result:
 
 @dataclass
 class ConfigChange:
-    """change_config 的結果。changed：目前生效值已改變。"""
     message: str
     style: str
     error: bool = False
@@ -1246,8 +1198,6 @@ class ConfigChange:
 
 
 def change_config(app: App, key: str, raw: Any, scope: str = "local", source: str = "/config set") -> ConfigChange:
-    """把一個設定鍵寫進 scope 的設定檔並套用到目前的對話。/config set 與 Settings 頁共用；
-    生效值有變時記一筆 SettingChanged（source 是誰改的）。寫不進設定檔時 scope 記 session：只有本次對話有效。"""
     spec = CONFIG_SPECS[key]
     try:
         value = spec.coerce(raw)
@@ -1261,7 +1211,6 @@ def change_config(app: App, key: str, raw: Any, scope: str = "local", source: st
                             changed=True, value=value)
     winner = load_settings(workdir).config_scopes.get(key, scope)
     if winner != scope:
-        # 寫進較低優先的範圍：下次啟動仍由 winner 決定，本次也維持一致、不改目前值
         return ConfigChange(f"已寫入 {scope}：{path}；但 {winner} 範圍的設定優先，目前值維持 "
                             f"{spec.format(live_config_value(app, key))}", "yellow")
     note = _apply_and_record(app, key, value, scope, source)
@@ -1282,7 +1231,6 @@ async def _config_set(app: App, rest: str) -> Result:
     if len(words) < 2:
         c.print(Text(f"請提供 {key} 的值（空字串請寫 \"\"）", style="yellow"))
         return Result(error=True)
-    # 值取 rest 裡鍵之後的原文（去掉 --scope），保留內部的連續空白
     raw = re.sub(r"(?:^|\s)--scope(?:=|\s+)\S*", " ", rest).strip().split(None, 1)[1]
     if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
         raw = raw[1:-1]
@@ -1306,11 +1254,9 @@ async def _config_reset(app: App, rest: str) -> Result:
     removed = reset_setting(key, scope, workdir)
     head = f"已從 {scope} 移除 {key}" if removed else f"{scope} 範圍沒有設定 {key}"
     if not removed or winner != scope:
-        # 移除的不是生效中的那一層（或什麼都沒移除）：目前值（含命令列旗標、/mode）維持不變
         c.print(Text(f"{head}；目前值維持 {spec.format(live_config_value(app, key))}", style="yellow"),
                 soft_wrap=True)
         return Result()
-    # 移除後由剩下的範圍決定生效值；都沒有就回到環境變數與預設值
     saved = load_settings(workdir).saved_value(key)
     try:
         value = spec.coerce(saved if saved is not None else config_value(Config.from_env(), key))
@@ -1323,7 +1269,6 @@ async def _config_reset(app: App, rest: str) -> Result:
 
 
 def config_rows(app: App) -> list[ConfigRow]:
-    """Settings 頁 Config 分頁的每一列：目前生效值、寫在哪個範圍、能不能改。"""
     s = load_settings(app.agent.scope.workdir)
     rows = []
     for key, spec in CONFIG_SPECS.items():
@@ -1341,8 +1286,6 @@ def config_rows(app: App) -> list[ConfigRow]:
 
 
 async def open_settings(app: App, tab: str) -> bool:
-    """有互動輸入層時開啟 Settings 頁（Status／Config／Usage／Stats 分頁）並等它關閉；開不了回傳 False，
-    呼叫端改印靜態內容（非 TTY、網頁、-p 模式）。設定頁裡的修改寫進 local 範圍。"""
     opener = getattr(app.input_layer, "open_panel", None)
     if opener is None or not _can_prompt(app):
         return False
@@ -1369,7 +1312,6 @@ async def open_settings(app: App, tab: str) -> bool:
 
 
 def _measure_console(app: App, width: int) -> Console:
-    """分頁內容用的量尺：寬度跟著設定頁，編碼跟著真正的終端機（印不出的方塊字元照樣降級）。"""
     import io
 
     enc = getattr(app.console, "encoding", None) or "utf-8"
@@ -1385,7 +1327,6 @@ _CONFIG_SUBCOMMANDS: dict[str, Callable[[App, str], Awaitable[Result]]] = {
 @command("/settings", "[list|get|set|reset] …",
          "開啟 Settings 頁，用方向鍵選設定、Enter 修改；也可用 list/get/set/reset 子指令（別名 /config）", "config", aliases=("/config",))
 async def cmd_settings(app: App, args: str) -> Result | None:
-    """/config list|get|set|reset 調整 CONFIG_SPECS 裡的設定；舊用法 ip|api-key|model 寫入本機設定檔。"""
     from ..context.settings import local_settings_path, save_local_model_settings
 
     raw = args.strip()
@@ -1434,7 +1375,6 @@ async def cmd_settings(app: App, args: str) -> Result | None:
 
 @command("/trust", "[add|remove]", "檢視或管理本專案資料夾的信任狀態（使用者層的 trust.json）", "perm")
 def cmd_trust(app: App, args: str) -> Result | None:
-    """檢視、加入或移除目前工作區在使用者層 trust.json 中的信任記錄。"""
     from ..permission.trust import TrustStore, normalize_dir
 
     sub = args.strip().lower()
@@ -1466,7 +1406,6 @@ def cmd_trust(app: App, args: str) -> Result | None:
 
 @command("/rewind", "[id]", "回溯工作區檔案到先前的檢查點快照（不動 git 歷史）", "session")
 def cmd_rewind(app: App, args: str) -> Result | None:
-    """列出檢查點快照，或回溯工作區檔案到指定的檢查點（不動 git 歷史）。"""
     from ..permission.checkpoint import CheckpointManager
 
     c = app.console
@@ -1510,9 +1449,7 @@ COMMANDS.sort(key=lambda c: _GROUP_ORDER.get(c.group, 99))
 
 
 def skill_command_prompt(line: str, project: Any, session: Session) -> str | None:
-    """`/<skill 名稱> 其他文字` → 這次請求的使用者訊息（含 skill 全文），並記一次載入（也寫進對話存檔與 trace）。
-    不是 skill（或與內建指令、別名同名，內建優先）時回傳 None。讀不到 skill 檔時丟 OSError。"""
-    parts = line.strip().split(None, 1)   # 名稱後面接空格、Tab 或換行都算
+    parts = line.strip().split(None, 1)
     head, rest = (parts + ["", ""])[:2]
     if project is None or len(head) < 2 or not head.startswith("/"):
         return None
@@ -1528,7 +1465,6 @@ def skill_command_prompt(line: str, project: Any, session: Session) -> str | Non
 
 
 async def dispatch(line: str, app: App) -> Result:
-    """跑一行指令。回傳 Result（exit / run_prompt 由 CLI 處理）。"""
     cmd, _, rest = line.partition(" ")
     cmd = ALIASES.get(cmd.lower(), cmd.lower())
     fn = HANDLERS.get(cmd)
@@ -1545,4 +1481,4 @@ async def dispatch(line: str, app: App) -> Result:
     out = fn(app, rest)
     if hasattr(out, "__await__"):
         out = await out
-    return Result() if out is None else out   # 預設結果：處理函式直接結束就回 None
+    return Result() if out is None else out

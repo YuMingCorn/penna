@@ -1,5 +1,3 @@
-"""啟動畫面：仿 Claude Code 的歡迎框，左邊是 penna 的羽毛筆，右邊模型與版本資訊。"""
-
 from __future__ import annotations
 
 from rich.console import Console, Group
@@ -12,7 +10,7 @@ from ..context.config import mask_url_password
 from .quill import quill
 from .theme import current_theme
 
-_MODE_STYLES = {   # 沒列在這裡的模式（含 default）用目前主題的主色
+_MODE_STYLES = {
     "plan": "bold #c084fc",
     "acceptEdits": "bold #34d399",
     "accept_edits": "bold #34d399",

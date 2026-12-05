@@ -1,5 +1,3 @@
-"""penna web 的單一頁面。模型輸出與檔名一律用 textContent 放進頁面，不經過 innerHTML。"""
-
 PAGE = """<!doctype html>
 <html lang="zh-Hant"><head><meta charset="utf-8"><title>penna</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">

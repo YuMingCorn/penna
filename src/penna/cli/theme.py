@@ -1,13 +1,3 @@
-"""TUI 配色主題表（純視覺層，不影響任何執行邏輯）。
-
-預設為 nebula（冰青 → 天藍 → 靛紫 → 玫粉），與羽毛筆圖示同色系。
-可透過環境變數 PENNA_THEME 或斜線指令 /theme 在執行期間切換。
-
-這個模組只用標準函式庫：全螢幕在第一幀之前就要讀主色（cli/screen.py），而 cli/render.py 一匯入就載入 Rich。
-不要在這裡匯入 penna 的其他模組或 Rich（tests/test_screen_startup.py 會檢查）。
-各處要主色就在畫的時候呼叫 current_theme().accent，不要在模組頂層存起來，否則 /theme 切換後會停在舊顏色。
-"""
-
 from __future__ import annotations
 
 import os
@@ -186,7 +176,6 @@ def current_theme() -> Theme:
 
 
 def set_theme(name: str) -> Theme:
-    """換成名為 name 的主題（不分大小寫）；沒有這個主題就丟 KeyError，目前的主題不變。"""
     global _active
     key = name.strip().lower()
     if key not in THEMES:

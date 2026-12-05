@@ -1,23 +1,15 @@
-"""penna.cli subpackage：penna 指令的進入點。
-
-`penna --version` 不建 argparse，`--help` 只需要參數解析，都在這裡直接回答；其他情況交給 cli.launch：
-全螢幕先畫出第一幀，才匯入完整的 cli.app（rich、agent 迴圈、httpx…），其他路徑直接匯入它。
-所以這個檔案的頂層只匯入 sys、os、time 與權限模式名稱表：
-argparse、pathlib、dataclasses 各要 10 毫秒以上，用到才在函式裡匯入。
-"""
-
 from __future__ import annotations
 
 import os
 import sys
 import time
 
-_IMPORTED_AT = time.perf_counter()   # 啟動檢查點的第一點（cli/bootstrap.py）：越早記越準，放在其他 penna 匯入之前
+_IMPORTED_AT = time.perf_counter()
 
 from .. import __version__
 from ..permission.modes import MODE_ALIASES, MODES
 
-TYPE_CHECKING = False   # 不為了這個旗標匯入 typing（約 6 毫秒）：型別檢查器認得這個名稱
+TYPE_CHECKING = False   # 型別檢查器認得這個名稱
 if TYPE_CHECKING:
     import argparse
 
@@ -62,7 +54,6 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--shortcut", action="store_true",
                    help="和 penna web 一起用：在桌面建立捷徑，點兩下就用這個資料夾（或 --workdir）開啟 penna web")
     if raw and raw[0].lower() in SUBCOMMANDS:
-        # 子指令後面只認 --trust 與 --workdir；其餘（含 --model、-1 這類像旗標的值）原樣交給斜線指令
         ns, rest, it = p.parse_args([]), [], iter(raw[1:])
         for a in it:
             if a == "--trust":
@@ -73,7 +64,6 @@ def parse_args(argv=None) -> argparse.Namespace:
                 ns.workdir = a.split("=", 1)[1]
             else:
                 rest.append(a)
-        # 空值或含空白的值包一層引號：/config set 只去掉最外層一對引號，內容原樣保留
         ns.subcommand = " ".join([SUBCOMMANDS[raw[0].lower()],
                                   *(f'"{a}"' if a == "" or any(ch.isspace() for ch in a) else a for a in rest)])
         return ns
@@ -82,25 +72,25 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 def main(argv=None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
-    if args == ["--version"]:   # 階段 0 的快路徑：不建 argparse，輸出與 argparse 的 version 動作一樣
+    if args == ["--version"]:
         print(f"penna {__version__}")
         raise SystemExit(0)
     if {"-h", "--help", "--version"} & set(args):
-        if sys.platform == "win32":   # 和 cli.app 的 setup_windows_console 一樣輸出 UTF-8；不然接到管線時是 cp950
+        if sys.platform == "win32":   # 輸出 UTF-8；不然接到管線時是 cp950
             for stream in (sys.stdout, sys.stderr):
                 try:
                     stream.reconfigure(encoding="utf-8", errors="replace")
                 except (OSError, AttributeError):
                     pass
-        parse_args(args)   # argparse 印出說明或版本後結束；子指令後面的旗標照常交給 app
+        parse_args(args)
     from .bootstrap import BootstrapState
 
     boot = BootstrapState.start(_IMPORTED_AT)
-    from .launch import main as run   # launch 很輕：全螢幕在第一幀之後才匯入 cli.app，其他路徑由它匯入並交棒
+    from .launch import main as run
 
     try:
         run(args, boot=boot)
-    finally:   # launch.main 一律以 sys.exit 離開，所以印在 finally；全螢幕這時已經關了，表不會混進對話紀錄
+    finally:
         if os.environ.get("PENNA_PROFILE_STARTUP") == "1":
             boot.mark("exit")
             print(boot.report(), file=sys.__stderr__)

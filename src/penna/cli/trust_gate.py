@@ -1,10 +1,3 @@
-"""開啟專案前的資料夾信任閘門。
-
-從 cli/app.py 搬出來：全螢幕模式要在匯入 cli.app（Rich、agent 迴圈、httpx…）之前就跑這道閘門，
-所以這個檔案的頂層只匯入標準函式庫與權限層的信任清單；Rich 與 render.py 只在真的要印東西或要詢問時才匯入。
-沒有風險的資料夾（或已信任、或旗標直接信任）一個字都不印，就不必付匯入 Rich 的時間。
-"""
-
 from __future__ import annotations
 
 import os
@@ -20,7 +13,6 @@ if TYPE_CHECKING:
 
 
 def _risk_lines(console: Console, risks: WorkspaceRiskSummary) -> Text:
-    """風險清單，一項一行。內容來自專案檔案、不可信：當成純文字加上去（不解析 Rich 標記），印不出的字元換掉。"""
     from rich.text import Text
 
     from .render import safe
@@ -32,7 +24,6 @@ def _risk_lines(console: Console, risks: WorkspaceRiskSummary) -> Text:
 
 
 def _restricted_notice(console: Console, root: Path, risks: WorkspaceRiskSummary, how_to_trust: str) -> None:
-    """受限模式的通知，一次印完：略過了什麼，以及怎麼信任。"""
     from rich.text import Text
 
     from .render import safe
@@ -45,7 +36,6 @@ def _restricted_notice(console: Console, root: Path, risks: WorkspaceRiskSummary
 
 
 def _ask_trust(console: Console, root: Path, risks: WorkspaceRiskSummary, input_fn) -> str:
-    """列出風險並詢問；回傳小寫的答案。Ctrl-C 與 EOF 當作沒回答（空字串＝預設的受限）。"""
     from rich.panel import Panel
     from rich.text import Text
 
@@ -71,11 +61,6 @@ def _ask_trust(console: Console, root: Path, risks: WorkspaceRiskSummary, input_
 def ensure_workspace_trust(workdir: Path, console: Console, *, store=None,
                            explicit_trust: bool = False, interactive: bool | None = None,
                            input_fn=None) -> TrustDecision:
-    """開啟專案前的資料夾信任閘門：在載入專案 .env、settings.json 與說明檔之前執行。
-
-    沒有啟動風險（command / http hook、編輯後檢查、MCP 伺服器、端點覆寫）的資料夾直接開，不問。有風險而且還沒信任：
-    互動模式詢問（預設不信任）；非互動（-p、web、stdin 不是終端機）不問，直接受限並通知一次怎麼信任。
-    受限是繼續執行不是離開：結果的 restricted 為 True 時，build() 略過專案的那些項目。"""
     root = Path(workdir).expanduser().resolve()
     env_trust = os.environ.get("AGENT_TRUST", "").strip().lower() in ("1", "true", "yes", "on")
     if explicit_trust or env_trust:

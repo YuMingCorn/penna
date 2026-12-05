@@ -1,11 +1,3 @@
-"""penna 的羽毛筆圖示（靜態）。
-
-18x18 半格方塊圖案（每兩列像素疊成一列終端機字元：上半格前景色、下半格背景色，
-總高 9 列，剛好對齊啟動畫面右側的資訊區塊）。羽片沿筆身軸線做 24-bit 連續漸層
-（冰青 → 天藍 → 靛紫 → 玫粉），搭配發光羽軸、白金套環與金色筆尖；
-終端機印不出半格方塊（例如舊版 cmd 的 cp950）時自動退回 ASCII 版。
-"""
-
 from __future__ import annotations
 
 from rich.style import Style
@@ -13,14 +5,13 @@ from rich.text import Text
 
 from .theme import Stops, current_theme
 
-# 固定色（套環與筆尖）；羽片 H/F/E/Q 走目前主題的連續漸層（cli/theme.py 的各組 stops）
 PALETTE: dict[str, str] = {
-    "S": "#f8fafc",   # 白金套環亮面
-    "M": "#cbd5e1",   # 白金套環
-    "D": "#64748b",   # 白金套環陰影
-    "W": "#fef9c3",   # 金色筆尖反光
-    "G": "#facc15",   # 金色筆尖
-    "A": "#d97706",   # 金色筆尖陰影
+    "S": "#f8fafc",
+    "M": "#cbd5e1",
+    "D": "#64748b",
+    "W": "#fef9c3",
+    "G": "#facc15",
+    "A": "#d97706",
 }
 
 QUILL = (
@@ -112,7 +103,6 @@ def _half_blocks() -> Text:
 
 
 def quill(encoding: str | None, ascii_style: str = "") -> Text:
-    """羽毛筆圖示；encoding 印不出半格方塊時回傳 ASCII 版（套用 ascii_style）。"""
     try:
         _BLOCKS.encode(encoding or "utf-8")
     except (UnicodeEncodeError, LookupError):

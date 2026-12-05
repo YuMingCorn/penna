@@ -1,8 +1,3 @@
-"""Status、Usage、Stats 與 /context 的畫面內容：把即時狀態整理成 Rich 版面。
-
-斜線指令直接印出這些版面；Settings 頁（cli/panel.py）把同一份版面畫進分頁，所以兩邊看到的內容一致。
-"""
-
 from __future__ import annotations
 
 import datetime as dt
@@ -38,7 +33,6 @@ def _message_estimates(session: Session) -> MessageTokenMemo:
 
 
 def context_estimate(agent: Agent) -> int:
-    """目前上下文大小：純估計，與「上次伺服器回報 + 之後新增」取大（同 loop._Tokens 的算法）。"""
     session = agent.scope.session
     est = (estimate_tokens([{"role": "system", "content": agent.system_prompt()}])
            + _message_estimates(session).total(session.messages))
@@ -49,8 +43,6 @@ def context_estimate(agent: Agent) -> int:
 
 
 def effective_window(agent: Agent, cfg: Any = None) -> int:
-    """上下文視窗的唯一讀取點：目前這個 agent 的模型節點的視窗（狀態列、/context、橫幅、壓縮門檻都從這裡來）。
-    模型沒有視窗事實（測試用的假模型）時，退到使用者設的值 cfg.context_tokens。"""
     return agent.window_tokens() or int(getattr(cfg, "context_tokens", 0) or 0)
 
 
@@ -60,7 +52,6 @@ def window_fact(agent: Agent) -> WindowFact | None:
 
 
 def window_warnings(agent: Agent) -> list[str]:
-    """啟動時要印的視窗警告：lead 的警告原文，其他節點在前面加上節點名稱。探測失敗、視窗只是訓練上限或與設定不一致都在這裡。"""
     out: list[str] = []
     lead = window_fact(agent)
     if lead is not None and lead.warning:
@@ -79,7 +70,6 @@ def _window(app: App) -> int:
 
 
 def _window_source(app: App, window: int) -> str:
-    """區塊副標題：視窗的來源。有節點的視窗事實就說它從哪來；沒有（假模型）時視窗就是使用者設的 AGENT_CONTEXT_TOKENS。"""
     if not window:
         return ""
     fact = window_fact(app.agent)
@@ -87,7 +77,6 @@ def _window_source(app: App, window: int) -> str:
 
 
 def _context_head(c: Console, cur: int, window: int, bar_width: int, comp) -> Text:
-    """上下文那一列。顏色和狀態列同一套（真正的壓縮門檻 comp.clear_at／summarize_at 的水位）。"""
     level = context_level(cur, window, comp.clear_at, comp.summarize_at)
     head = Text()
     head.append(f"{fmt_k(cur)} / {fmt_k(window)} tokens", style="bold")
@@ -96,8 +85,6 @@ def _context_head(c: Console, cur: int, window: int, bar_width: int, comp) -> Te
     head.append_text(usage_bar(c, cur, window, width=bar_width, style=level))
     return head
 
-
-# ---- Status ----
 
 def status_view(app: App, c: Console) -> list[RenderableType]:
     from .. import __version__
@@ -127,8 +114,6 @@ def status_view(app: App, c: Console) -> list[RenderableType]:
         parts.append(Text(fact.warning, style="yellow"))
     return [Group(*parts)]
 
-
-# ---- Usage ----
 
 def usage_view(app: App, c: Console) -> list[RenderableType]:
     agent = app.agent
@@ -176,8 +161,6 @@ def usage_view(app: App, c: Console) -> list[RenderableType]:
     return out
 
 
-# ---- Stats：這個工作目錄所有對話存檔的累計 ----
-
 @dataclass
 class HistoryStats:
     sessions: int = 0
@@ -187,14 +170,13 @@ class HistoryStats:
     completion_tokens: int = 0
     duration_s: float = 0.0
     tool_calls: int = 0
-    days: Counter = field(default_factory=Counter)        # "YYYY-MM-DD" → 請求數（依對話開始那天）
+    days: Counter = field(default_factory=Counter)
     tools: Counter = field(default_factory=Counter)
     stops: Counter = field(default_factory=Counter)
-    longest: tuple[str, int] = ("", 0)                    # (對話 id, 請求數)
+    longest: tuple[str, int] = ("", 0)
 
 
 def _session_day(stem: str) -> str | None:
-    """對話 id 是 YYYYMMDD-HHMMSS-xxxxxx；不是這個格式的（手動改名）不計入每日活動。"""
     try:
         return dt.datetime.strptime(stem[:8], "%Y%m%d").date().isoformat()
     except ValueError:
@@ -202,8 +184,6 @@ def _session_day(stem: str) -> str | None:
 
 
 def collect_stats(workdir: Path) -> HistoryStats:
-    """讀 .agent/sessions/ 底下的主對話存檔（略過子 agent 的 <id>.<agent>.jsonl）。
-    請求數只算 lead 的 Done；token 加總所有 agent 的 Done（前景子 agent 的事件也記在主存檔）。"""
     st = HistoryStats()
     d = sessions_dir(workdir)
     if not d.is_dir():
@@ -260,7 +240,6 @@ def _heat_level(n: int, peak: int) -> int:
 
 
 def activity_heatmap(c: Console, days: Counter, today: dt.date, weeks: int = HEAT_WEEKS) -> Text:
-    """GitHub 式的每日活動格：一欄一週（週一在上），顏色越亮請求越多。"""
     cell = "■" if can_print(c, "■") else "#"
     start = today - dt.timedelta(days=today.weekday() + 7 * (weeks - 1))
     peak = max(days.values(), default=0)
@@ -272,7 +251,7 @@ def activity_heatmap(c: Console, days: Counter, today: dt.date, weeks: int = HEA
         last_month = day.month
     t.append("    " + "".join(month_row).rstrip() + "  （月）\n", style="dim")
     for wd, label in enumerate(("一", "", "三", "", "五", "", "日")):
-        t.append(label + "  " if label else "    ", style="dim")   # 中文標籤佔兩格：前綴一律四格寬才對齊
+        t.append(label + "  " if label else "    ", style="dim")
         for w in range(weeks):
             day = start + dt.timedelta(days=7 * w + wd)
             if day > today:
@@ -320,8 +299,6 @@ def stats_view(app: App, c: Console, *, today: dt.date | None = None) -> list[Re
     return out
 
 
-# ---- /context：上下文格子圖 ----
-
 @dataclass(frozen=True)
 class ContextPart:
     label: str
@@ -350,7 +327,6 @@ def _block_part(name: str) -> str:
 
 
 def context_parts(agent: Agent) -> list[ContextPart]:
-    """送給模型的上下文依來源分類估 token（與主迴圈送出的內容相同：延遲載入、尚未啟用的工具不算）。"""
     sizes: dict[str, int] = {k: 0 for k in _PART_COLORS}
     for name, text in agent.system_prompt_blocks():
         sizes[_block_part(name)] += estimate_text(text)
@@ -364,7 +340,6 @@ def context_parts(agent: Agent) -> list[ContextPart]:
 
 
 def _allocate(sizes: list[int], cells: int) -> list[int]:
-    """依比例把 cells 格分給各區塊（最大餘數法）；有 token 的區塊至少一格。"""
     total = sum(sizes)
     if total <= 0 or cells <= 0:
         return [0] * len(sizes)
@@ -382,13 +357,11 @@ def _allocate(sizes: list[int], cells: int) -> list[int]:
 
 
 def fmt_tokens(n: int) -> str:
-    """Claude Code 的寫法：2900 → 2.9k，20000 → 20k，不到 1000 原樣。"""
     n = int(n or 0)
     return f"{n / 1000:.1f}".rstrip("0").rstrip(".") + "k" if n >= 1000 else str(n)
 
 
 def fmt_share(n: int, base: int) -> str:
-    """佔比：不到 1% 留一位小數（0.7%），其餘取整數（5%）。"""
     if base <= 0:
         return "-"
     pct = n * 100 / base
@@ -401,18 +374,15 @@ CONTEXT_TITLE = "依類別估計的 token 用量"
 
 
 def context_grid(c: Console, parts: list[ContextPart], window: int, summarize_at: int) -> RenderableType:
-    """照 Claude Code 的 /context：10×10 格，每格約佔視窗 1%；⛁ 依類別上色，⛶ 是剩餘空間，⛝ 是自動摘要保留區。
-    右邊逐列對齊圖例「⛁ 類別: 2.9k (0.7%)」。"""
     def glyph(g: str) -> str:
         return g if can_print(c, g) else _GLYPH_ASCII[g]
 
     used = sum(p.tokens for p in parts)
     buffer = max(0, window - summarize_at) if 0 < summarize_at < window else 0
     free = max(0, window - used - buffer) if window > 0 else 0
-    # 各類別與保留區依比例取格（類別至少一格），剩下的全給剩餘空間；四捨五入的誤差都由剩餘空間吸收
     n_used = [max(1, round(p.tokens * GRID_CELLS / window)) if p.tokens else 0 for p in parts] if window > 0 else []
     n_buffer = round(buffer * GRID_CELLS / window) if window > 0 else 0
-    if window <= 0 or sum(n_used) + n_buffer > GRID_CELLS:   # 沒有視窗大小或已超過視窗：只按類別比例畫滿
+    if window <= 0 or sum(n_used) + n_buffer > GRID_CELLS:
         n_used, n_buffer = _allocate([p.tokens for p in parts], GRID_CELLS), 0
     cells: list[tuple[str, str]] = []
     for p, n in zip(parts, n_used):

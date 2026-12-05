@@ -1,10 +1,3 @@
-"""終端機介面：penna（或 python -m penna）
-
-互動模式下的指令見 /help（實作在 commands.py）。
--p "提示" 為單次執行（需要確認的工具一律拒絕，可搭配 --mode acceptEdits / dontAsk / bypassPermissions；
-模型用 AskUser 問人時立刻得到「沒有使用者可以回答」，不會等待）。
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -54,18 +47,15 @@ def _print_errors(console: Console, errors, label: str = "設定檔讀取失敗"
 
 
 def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
-    # args.restricted 由信任閘門（amain）設定：受限模式不載入專案的 .env、command / http hook、編輯後檢查、
-    # MCP 伺服器與端點設定；使用者層設定、說明檔與 Skill 照常。沒設定時（直接呼叫 build）完整載入。
     restricted = bool(getattr(args, "restricted", False))
-    child_env = ChildEnv()   # 子程序的環境變數規則：整棵 agent 樹、hook、MCP 與模型池共用這一份
+    child_env = ChildEnv()
     if restricted:
         with without_project_dotenv():
             loaded = load_env()
     else:
         loaded = load_env()
-    # 全螢幕啟動在第一幀之前就載入過 .env（launch.py）：這裡的 load_env 只會回報「這次新加」的名稱，所以前一次的名稱由 args 帶來
     child_env.dotenv_names |= loaded.names | set(getattr(args, "dotenv_names", ()))
-    project_env_names = loaded.project_names | frozenset(getattr(args, "dotenv_project_names", ()))   # 同上：專案 .env 帶進來的
+    project_env_names = loaded.project_names | frozenset(getattr(args, "dotenv_project_names", ()))
     cfg = Config.from_env()
     if args.workdir:
         cfg.workdir = Path(args.workdir).expanduser().resolve()
@@ -75,9 +65,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
             console.print(Text(f"AGENT_PROFILE={env_profile} 不是 {'、'.join(PROFILE_NAMES)} 之一，改用 coding",
                                style="yellow"))
     _print_errors(console, settings.errors)
-    # settings.json / settings.local.json 裡的 local 模型設定（IP/URL、api_key、model）優先於預設值，
-    # 但命令列旗標（--base-url / --api-key / --model）永遠最高優先。
-    above_env: set[str] = set()   # base_url、model、api_key 之中，比環境變數更高層的來源給了值的欄位（預設節點只蓋過環境變數）
+    above_env: set[str] = set()
     if settings.model.base_url:
         cfg.base_url = settings.model.base_url
         above_env.add("base_url")
@@ -89,7 +77,6 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         above_env.add("model")
     if settings.model.context_tokens > 0:
         cfg.context_tokens = settings.model.context_tokens
-    # settings 的 config 區塊（/config set 寫入）蓋過環境變數與 model 區塊，命令列旗標仍最高優先
     _print_errors(console, apply_config_overrides(cfg, settings.config))
     above_env |= {k for k in ("base_url", "model", "api_key") if k in settings.config}
     cfg.base_url = normalize_base_url(args.base_url) if args.base_url else cfg.base_url
@@ -100,29 +87,23 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     from ..model.dialect import parse_engine
     from ..model.pool import ModelPool, default_node_config, resolve_api_key
 
-    try:   # 環境變數的值在這裡檢查；不認得的值提醒一次，當 auto
+    try:
         cfg.engine = parse_engine(cfg.engine)
     except ValueError as e:
         console.print(Text(f"AGENT_ENGINE：{e}；改用 auto", style="red"))
         cfg.engine = "auto"
-    # 預設節點只有這一個來源（models.nodes.default 與環境變數、命令列的合併）：把定案的端點寫回 cfg，
-    # 下面判斷模型類型、狀態列與分類器都讀同一份值
     node_errors: list[str] = []
     default_node = default_node_config(settings, cfg, node_errors)
     cfg.base_url, cfg.model, cfg.engine = default_node.base_url, default_node.model, default_node.engine
     cfg.api_key = resolve_api_key(default_node)[0]
-    # 端點與金鑰到這裡才定案：重新判斷模型類型；環境變數、設定檔明確給的護欄欄位不動
     explicit = env_explicit_profile_fields() | (set(PROFILE_REGISTRY) & set(settings.config))
     apply_model_profile(cfg, os.environ.get("AGENT_MODEL_PROFILE", ""), explicit)
 
-    # 與其他設定鍵同一套優先序：--mode > settings 的 defaultMode > AGENT_MODE
     mode = normalize_mode(args.mode or settings.default_mode or cfg.mode)
     perms = PermissionEngine.from_strings(settings.allow, settings.ask, settings.deny, settings.rule_sources)
     perms.local_settings = local_settings_path(cfg.workdir)
     from ..model.classifier import PermissionClassifier
 
-    # 視窗是不是使用者明確設的：環境變數（from_env 已記）、設定檔的 model 區塊或 config 區塊。
-    # 只有明確設的才是「設定」：cfg.context_tokens 之後不會再被改寫，真正生效的視窗是各模型節點的 window
     cfg.context_explicit = (cfg.context_explicit or settings.model.context_tokens > 0
                             or "context_tokens" in settings.config)
 
@@ -139,7 +120,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
                                        temperature=0.0, max_concurrency=default_model.concurrency_setting,
                                        engine=default_model.engine, repetition_config=repetition_config(cfg),
                                        inline_tool_calls=cfg.inline_tool_calls)
-        pool.attach(classifier_model)   # 同一個端點的模型共用並發上限（和 lead 搶同一份槽位）
+        pool.attach(classifier_model)
     else:
         classifier_model = pool.for_role("classifier")
     perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout, pool=pool)
@@ -164,7 +145,6 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
                          tools=default_tools(edit_reindent=cfg.edit_reindent))
     from ..context.memory import is_auto_memory_enabled, resolve_layout
 
-    # 記憶資料夾的位置只聽使用者自己的來源：環境變數（專案 .env 帶進來的不算）與使用者的 settings
     layout = resolve_layout(cfg.workdir, enabled=is_auto_memory_enabled(cfg), team=cfg.team_memory,
                             daily_log=cfg.memory_daily_log, trusted_dir=settings.auto_memory_directory,
                             project_env_names=project_env_names)
@@ -175,9 +155,9 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     if loaded.ignored_names:
         console.print(Text(f"· 專案 .env 裡的 {'、'.join(sorted(loaded.ignored_names))} 已忽略（控制程式行為的名稱只信任你自己的環境）",
                            style="yellow"), soft_wrap=True)
-    for line in session.recovery.notices():   # 接續的對話上次沒有正常結束
+    for line in session.recovery.notices():
         console.print(Text(line, style="yellow"), soft_wrap=True)
-    office = cfg.profile == "office"   # 任務清單與 worktree 是寫程式用的：會計、行政用不到，少送幾個工具給模型
+    office = cfg.profile == "office"
     if not office:
         agent.use_tasks(TaskStore.for_workdir(cfg.workdir, cfg.task_list), cfg.task_reminder_turns)
     if perms.classifier is not None:
@@ -199,11 +179,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
 
 
 class RequestInterrupter:
-    """Ctrl-C 的單一入口：只認得正在跑的那次請求。
-
-    REPL 自己接管 SIGINT（serve），不借用 asyncio.run 為單次執行設計的處理方式（第二次 SIGINT 會取消所有 task）。
-    SIGINT 與 prompt_toolkit 提示上的按鍵都呼叫 interrupt()。
-    """
+    """REPL 自己接管 SIGINT（serve），不借用 asyncio.run 為單次執行設計的處理方式（第二次 SIGINT 會取消所有 task）。"""
 
     def __init__(self) -> None:
         self.request: asyncio.Task | None = None
@@ -211,16 +187,14 @@ class RequestInterrupter:
         self._restore = None
 
     def interrupt(self) -> bool:
-        """取消正在跑的請求並回傳 True；沒有請求在跑就回傳 False。必須在事件迴圈執行緒呼叫。"""
         task = self.request
         if task is None or task.done():
             return False
-        if task.cancelling() == 0:   # 同一個請求連按 Ctrl-C 只取消一次
+        if task.cancelling() == 0:
             task.cancel()
         return True
 
     def serve(self, loop: asyncio.AbstractEventLoop, main_task: asyncio.Task) -> None:
-        """安裝 SIGINT 處理器。只在主執行緒；沒有請求在跑時的 SIGINT 結束 CLI（和閒置時按 Ctrl-C 一樣）。"""
         if threading.current_thread() is not threading.main_thread():
             return
         previous = signal.getsignal(signal.SIGINT)
@@ -248,7 +222,6 @@ class RequestInterrupter:
         self._restore = restore
 
     def release(self) -> None:
-        """還回原本的 SIGINT 處理器（安裝時那一個）。可重複呼叫。"""
         restore, self._restore = self._restore, None
         if restore is not None:
             restore()
@@ -258,8 +231,6 @@ CYCLE_MODES = ("default", "acceptEdits", "plan")
 
 
 def cycle_permission_mode(agent: Agent) -> str:
-    """Shift+Tab：在 default → acceptEdits → plan 之間輪替（其他模式先回到 default），回傳工具列文字。
-    這次切換記進對話的 trace。"""
     current = agent.config.mode
     nxt = CYCLE_MODES[(CYCLE_MODES.index(current) + 1) % len(CYCLE_MODES)] if current in CYCLE_MODES else CYCLE_MODES[0]
     agent.reconfigure(mode=nxt)
@@ -270,7 +241,6 @@ def cycle_permission_mode(agent: Agent) -> str:
 
 def make_permission_prompt(console: Console, renderer: Renderer, router: InputRouter,
                            lock: asyncio.Lock | None = None):
-    # 多個 agent 同時詢問時依序問；和 make_user_asker 共用同一把鎖，確認與提問不會交錯
     lock = asyncio.Lock() if lock is None else lock
 
     async def can_use_tool(req: ev.PermissionRequest) -> PermissionResult:
@@ -279,13 +249,11 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
             who = "" if req.agent == "lead" else f"[{req.agent}] "
             console.print(Text(f"  {who}{req.tool}({fmt_args(req.args)})", style="yellow"), soft_wrap=True)
             can_always = bool(req.suggestion)
-            # Edit(./**) 對一般人看不懂：用和網頁按鈕一樣的說法
             suggestion = ", ".join("修改這個資料夾裡的檔案，penna 設定、.git、.env、AGENTS.md 除外" if s == "Edit(./**)" else s
                                    for s in req.suggestion) if can_always else ""
             if can_always:
                 where = "會嘗試寫進 .agent/settings.local.json，之後都不再問" if req.persist else "本次對話有效"
                 console.print(Text(f"  [a] 會一律允許：{suggestion}（{where}）", style="dim"), soft_wrap=True)
-            # 最安全的選項排第一也是預設：沒看清楚就按 Enter 只會拒絕
             choices = [Choice("n", "拒絕", "可輸入 n <理由>"), Choice("y", "允許")]
             if can_always:
                 choices.append(Choice("a", f"一律允許 ({suggestion})"))
@@ -308,11 +276,6 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
 
 
 def make_user_asker(renderer: Renderer, router: InputRouter, lock: asyncio.Lock):
-    """AskUser 工具在終端機的回答者：把一組題目交給輸入層問（選項、多選、自己打字），回傳每題一個回答。
-    和權限確認共用同一把鎖，所以子 agent 的問題不會插進正在等回答的確認提示中間，畫面上標明是誰在問。
-    使用者略過（留空、Esc、Ctrl-D）的題目標成略過。問完不另外印回答：選單收起後，對話紀錄裡留的是緊接著的
-    AskUser 結果那一行（每題「標題：回答」），終端機、網頁與重播都一樣。"""
-
     async def ask_user(q: ev.UserQuestion) -> list[ev.QuestionAnswer]:
         async with lock:
             renderer.end_stream()
@@ -322,8 +285,6 @@ def make_user_asker(renderer: Renderer, router: InputRouter, lock: asyncio.Lock)
 
 
 def warn_trace_failure(session: Session | None, console: Console) -> None:
-    """trace 寫不進去時（磁碟滿、權限不足）告訴使用者，每個失敗只講一次：執行照常，但事後追查會缺紀錄。
-    用 console 印：-p 的 json 格式下 console 是 stderr，stdout 維持每行都能解析。"""
     trace = getattr(session, "trace", None)
     failed = trace.take_failure() if trace is not None else ""
     if failed:
@@ -348,14 +309,12 @@ async def run_once(prompt: str, agent: Agent, renderer: Renderer | JsonOutput, c
 
 
 async def settle_other_nodes(agent: Agent) -> None:
-    """lead 以外的伺服器也探測一次，偵測到的引擎與槽位數才會用在它們的並發上限（沒有模型池的假模型略過）。"""
     pool = agent.services.model_pool
     if len(pool.models) > 1:
         await pool.settle(lead=agent.scope.model)
 
 
 def try_build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config] | None:
-    """build() 的使用者錯誤（找不到要接續的對話、設定值不合法）印成紅字並回傳 None；SystemExit 與其他例外照舊往外丟。"""
     try:
         return build(args, console)
     except (FileNotFoundError, ValueError) as e:
@@ -365,9 +324,7 @@ def try_build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config
 
 async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
                 decision: TrustDecision | None = None) -> int:
-    """`args` 與 `decision` 由 launch.main 交棒時才有：它已經解析過參數，全螢幕前段也已經跑過信任閘門
-    （.env 把全螢幕關掉時，這一步改走行內介面），所以這裡不重跑。全螢幕本身走 launch.run_fullscreen，不經過這裡。"""
-    boot = boot if boot is not None else BootstrapState.start()   # 測試直接呼叫 amain 時沒有人傳進來
+    boot = boot if boot is not None else BootstrapState.start()
     args = args if args is not None else parse_args(argv)
     setup_windows_console()
     if args.web and args.prompt:
@@ -382,7 +339,6 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
         console.print("用文字編輯器打開它，填好 OPENAI_BASE_URL（和需要的話 OPENAI_API_KEY）後執行 penna。")
         return 0
     target_workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
-    # -p、web 與 stdin 不是終端機時沒有人可以問：通知印在 stderr（-p 的 text 模式 stdout 是給回答的）
     non_interactive = bool(args.prompt or args.web) or not sys.stdin.isatty()
     boot.workdir = target_workdir
     if decision is None:
@@ -390,7 +346,7 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
                                           else console, explicit_trust=bool(args.trust),
                                           interactive=not non_interactive)
         boot.mark("trust_checked")
-    args.restricted = decision.restricted   # 受限不是離開：build() 略過專案的 hook、MCP 伺服器與端點設定
+    args.restricted = decision.restricted
     if args.shortcut:
         if not args.web:
             raise SystemExit("--shortcut 要和 penna web 一起用：penna web --shortcut")
@@ -401,7 +357,7 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
             console.print(Text(str(e), style="red"))
             return 1
         console.print(f"已在桌面建立捷徑：{path}")
-        if decision.granted:   # 只有明確信任過才記住：建立捷徑本身不是信任，不然 web 不詢問，就等於默默永久信任
+        if decision.granted:
             if TrustStore.load().trust(target_workdir):
                 console.print("已記住信任這個資料夾，從捷徑開啟時不會再詢問。")
             else:
@@ -417,7 +373,7 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
     agent, cfg = built
     boot.mark("agent_built")
     if args.subcommand:
-        agent.scope.session.persist = False   # penna config / skills 是一次性指令，不屬於任何一次執行：不建對話存檔，也沒有 trace 可寫
+        agent.scope.session.persist = False
         app = App(console=console, agent=agent, renderer=Renderer(console), cfg=cfg)
         return 1 if (await dispatch(args.subcommand, app)).error else 0
     return await run_session(args, boot, console, agent, cfg)
@@ -425,8 +381,6 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
 
 async def run_session(args: argparse.Namespace, boot: BootstrapState, console: Console, agent: Agent, cfg: Config, *,
                       screen=None) -> int:
-    """agent 建好之後的所有事：探測模型、-p 與 web、歡迎畫面、互動迴圈。`screen` 是呼叫端（launch.run_fullscreen）
-    已經開好並正在跑的全螢幕，`console` 是它的對話紀錄；畫面由呼叫端最後關，這裡的收尾訊息才進得了對話紀錄。"""
     json_out = bool(args.prompt) and args.output_format != "text"
     def compaction_thresholds() -> tuple[int, int]:
         comp = agent.effective_compaction()
@@ -436,21 +390,19 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                         context_fn=lambda: context_estimate(agent),
                         thresholds_fn=compaction_thresholds,
                         ui_store=screen.ui.store if screen is not None else None)
-    if screen is not None:   # 全螢幕：每次工具呼叫是對話紀錄裡一張就地更新的卡片，Ctrl+O 展開或收合最新一張被截短的
+    if screen is not None:
         renderer.card_sink = screen.put_card
         screen.on_toggle_expand = renderer.toggle_latest_card
     interrupter = RequestInterrupter()
     router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=agent.scope.workdir,
                          history_size=cfg.history_size)
     if screen is not None:
-        router.attach_screen(screen)   # 接上時一併取走啟動期間打的行（見 FullScreen.take_pending）
-        screen.records_history = lambda: interrupter.request is None   # 請求執行中送出的是插話，不記進輸入歷史
-        screen.mode_fn = lambda: agent.config.mode                     # 輸入提示符號依權限模式變色
+        router.attach_screen(screen)
+        screen.records_history = lambda: interrupter.request is None
+        screen.mode_fn = lambda: agent.config.mode
     try:
         name, _, _ = await asyncio.gather(agent.scope.model.resolve_name(), agent.scope.model.probe_context_window(),
                                           settle_other_nodes(agent))
-        # 視窗是各模型節點的事實（探測結果加使用者設定），壓縮門檻、狀態列分母、/context 都從它算；這裡不改寫任何設定值。
-        # 探測失敗、只知道訓練上限、或使用者設的比伺服器大，都在這裡印出來
         for note in window_warnings(agent):
             console.print(Text(note, style="yellow"))
 
@@ -497,15 +449,14 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         router.start()
         router.on_interrupt = interrupter.interrupt
         router.on_cycle_mode = lambda: cycle_permission_mode(agent)
-        prompt_lock = asyncio.Lock()   # 確認與提問共用：同一時間只問一個
-        router.prompt_lock = prompt_lock   # 請求執行中的輸入框：這把鎖被持有時它收起來，整個確認或提問結束才回來
-        router.on_notice = renderer.note   # 輸入框的「已排入」提示走 Renderer，才不會黏在半行文字後面
-        renderer.status_sink = router.take_status   # 請求執行中，狀態列改畫在輸入框底下的工具列
+        prompt_lock = asyncio.Lock()
+        router.prompt_lock = prompt_lock
+        router.on_notice = renderer.note
+        renderer.status_sink = router.take_status
         router.on_status_flush = renderer.print_status
         can_use_tool = make_permission_prompt(console, renderer, router, prompt_lock)
-        agent.scope.ask_user = make_user_asker(renderer, router, prompt_lock)   # 前景子 agent 在建立時複製它；背景子 agent 會把它拿掉
+        agent.scope.ask_user = make_user_asker(renderer, router, prompt_lock)
         app = App(console=console, agent=agent, renderer=renderer, cfg=cfg, input_layer=router)
-        # 只有 lead 掛中途指示：子 agent 的 agent 各自建立，不共用這個佇列。
         agent.scope.steer = router.drain_steer
 
         interactive_tty = screen is not None or sys.stdin.isatty()
@@ -552,17 +503,15 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             if screen is None:
                 renderer.status_fn = _build_status
             else:
-                screen.status_fn = _build_status   # 目前在做什麼由畫面自己的活動列畫（AppState.activity），不再塞進狀態列
+                screen.status_fn = _build_status
 
         async def run_prompt(text: str) -> None:
-            """跑一次使用者請求。Ctrl-C 只中斷這次請求，不結束整個 CLI。"""
             task = asyncio.create_task(run_once(text, agent, renderer, can_use_tool))
             interrupter.request = task
             try:
-                async with router.steering():   # 請求執行中輸入框保持開著：打的字成為下一輪的中途指示
+                async with router.steering():
                     await asyncio.wait({task})
             except asyncio.CancelledError:
-                # 被取消的是主 task 自己（閒置時的 Ctrl-C 要結束 CLI），不是請求被中斷：收掉請求，再把取消往外丟
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 raise
@@ -577,17 +526,15 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 console.print(Text("· 專案說明檔或 Skill 有變動，已重新載入", style="dim"))
 
         async def run_command(text: str) -> bool:
-            """執行一條斜線指令。回傳 True 表示要結束互動迴圈。"""
             res = await dispatch(text, app)
-            warn_trace_failure(agent.scope.session, console)   # 斜線指令的事件也寫 trace
+            warn_trace_failure(agent.scope.session, console)
             if res.exit:
                 return True
             if res.run_prompt:
                 await run_prompt(res.run_prompt)
             return False
 
-        boot.mark("ready")   # 輸入層接好，主迴圈接著等輸入
-        # 互動迴圈期間由 REPL 自己接管 SIGINT（清理階段在 finally 還給 asyncio）
+        boot.mark("ready")
         interrupter.serve(asyncio.get_running_loop(), asyncio.current_task())
         while True:
             if interactive_tty:
@@ -608,13 +555,12 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     break
                 continue
             await run_prompt(line)
-            # 跑到一半打進來的斜線指令：注入模型沒有意義，等這次請求結束（或被中斷）後依序執行
             quitting = False
             for held in router.take_held():
                 if screen is None:
                     console.print(Text(f"· 執行你剛才排的指令 {held}", style="dim"))
                 else:
-                    router.show_consumed(held)   # 全螢幕：排著時沒進對話紀錄，跑的時候才回顯，和親手打的指令一樣
+                    router.show_consumed(held)
                 if await run_command(held):
                     quitting = True
                     break
@@ -623,7 +569,6 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     except asyncio.CancelledError:
         if not interrupter.quit_requested:
             raise
-        # 閒置時的 Ctrl-C：結束 CLI（清理照跑），結束碼 130，不留 traceback
         asyncio.current_task().uncancel()
         return 130
     finally:
