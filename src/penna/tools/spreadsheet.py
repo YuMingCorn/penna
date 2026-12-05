@@ -181,6 +181,8 @@ def _check_sheets(sheets) -> list[tuple[str, list]]:
         if not isinstance(sheet, dict):
             raise SpreadsheetError(f"sheet {i} must be an object with name and rows")
         name = str(sheet.get("name") or f"Sheet{i}").strip()
+        if not name:
+            raise SpreadsheetError(f"sheet name {sheet.get('name')!r}: a sheet name cannot be blank")
         if (len(name) > 31 or _BAD_SHEET_CHARS.search(name) or name[:1] == "'" or name[-1:] == "'"
                 or any(unicodedata.category(ch) == "Cc" for ch in name)):
             raise SpreadsheetError(f"sheet name {name!r}: at most 31 characters, none of [ ] : * ? / \\, "

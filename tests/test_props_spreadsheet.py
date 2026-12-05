@@ -741,8 +741,6 @@ def test_sheet_names_are_accepted_exactly_when_excel_accepts_them(name):
     assert error is None or "sheet name" in str(error)
 
 
-@pytest.mark.xfail(strict=True, reason="a whitespace-only sheet name is stripped to an empty name and written as <sheet name=\"\">, "
-                                       "which Excel cannot open: spreadsheet.py:183-187")
 @PROP_IO
 @given(st.text(" \t" + chr(0xA0) + chr(0x3000), min_size=1, max_size=4))
 def test_a_blank_sheet_name_is_refused(name):
