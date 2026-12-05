@@ -23,12 +23,9 @@ import time
 from collections.abc import Iterable
 from pathlib import Path
 
-from ..context.config import user_config_dir
+from prompt_toolkit.history import History
 
-try:
-    from prompt_toolkit.history import History as _HistoryBase
-except ImportError:   # 沒裝 prompt_toolkit（或測試換成了假的）：記錄與載入的邏輯照常，只是沒有 Buffer 可接
-    _HistoryBase = object
+from ..context.config import user_config_dir
 
 HISTORY_FILE = "input_history.jsonl"
 DEFAULT_HISTORY_SIZE = 100
@@ -54,7 +51,7 @@ def is_secret(text: str) -> bool:
     return any(pattern.search(text) for pattern in SECRET_PATTERNS)
 
 
-class PennaHistory(_HistoryBase):
+class PennaHistory(History):
     """主提示的輸入歷史。path 是 None 時只存在記憶體裡。"""
 
     def __init__(self, path: Path | None, size: int = DEFAULT_HISTORY_SIZE) -> None:
@@ -62,8 +59,6 @@ class PennaHistory(_HistoryBase):
         self.path = path
         self.size = max(1, int(size))
         self._lock = threading.Lock()
-        self._loaded = False             # 自己管這兩個欄位：基底類別是 object 時（沒有 prompt_toolkit）也能用
-        self._loaded_strings: list[str] = []   # 新的在前面（prompt_toolkit 的慣例）
         self._lines = 0                  # 檔案目前的行數（含壞掉的行）
 
     # ---- prompt_toolkit 的 History 介面 ----
