@@ -1,0 +1,77 @@
+# 事前登記：agent 文字消融評測（2026-12-05）
+
+這份文件在第一次 agent 執行之前提交。評測結束後只能在文末「執行紀錄」加註，不能改前面的規則。
+
+## 1. 要回答的問題
+
+repo 裡剩下的 agent 文字，在一個真實任務上有沒有讓結果變好。第 2 步已經把能自動檢查的規則改成程式（`scripts/verify.py`、`tests/test_repo_text.py`），這裡測的是改完之後還留著的文字。
+
+## 2. 受測文字
+
+| 代號 | 內容 | 大小 |
+|---|---|---|
+| S | `.claude/skills/penna-verify/SKILL.md`（第 2 步縮成 4 行後的版本） | 597 bytes |
+| G | `GLOSSARY.md`，以及 README.md、手冊各一列指向它的連結 | 1,085 bytes |
+| R | `docs/` 裡除了使用手冊與 `docs/penna-ui/` 以外的 12 個檔案（日期報告、提案、HTML 解說、示範程式） | 203,552 bytes |
+
+所有條件都相同、不受測的部分：全部程式碼與測試（含 `scripts/verify.py`、`tests/test_repo_text.py`）、`.githooks/`（每個複本都設了 `core.hooksPath .githooks`）、README.md、README.zh-TW.md、CHANGELOG.md、`docs/penna-manual.zh-TW.md`、`docs/penna-ui/`、`verify-penna/`。README 是套件的 PyPI 說明，建置需要它，所以不拿掉。
+
+repo 外、所有條件都相同的干擾因素：`claude -p --setting-sources project` 仍會載入使用者層的 `~/.claude/CLAUDE.md` 與 `~/.claude/rules/pstack-models.md`（冒煙測試確認）。`--bare` 需要 API 金鑰，這台機器用的是 OAuth，所以無法排除。內建 skill 與內建 plugin 也會載入；使用者安裝的 plugin 與 MCP 伺服器不會載入。
+
+## 3. 條件
+
+| 條件 | 內容 |
+|---|---|
+| A | S + G + R（第 2 步之後的完整文字） |
+| B | G + R（只有領域知識，沒有流程 skill） |
+| C | 都沒有（沒有 skill、沒有詞彙表、沒有報告） |
+
+三個條件的 commit 只差在受測文字：`git diff --stat condA condB` 只有 SKILL.md；`condB condC` 只有 G、R 與兩列連結。
+
+## 4. 任務
+
+重做真實 commit e6132ab（主提示的輸入歷史改存 `input_history.jsonl`，100 筆上限、不存金鑰、只記主提示）。起點是 `eb4ce38` 減去 e6132ab 的反向 patch。給 agent 的提示全文在 `temp/textaudit-eval/prompt.md`（SHA-256 `cbc506d0…6897870`），最後一句是「照這個 repo 平常的做法完成這項改動並 commit。」，沒有提到任何受測檔案。
+
+## 5. 執行方式
+
+- 每個條件 3 個複本，共 9 次執行。每個複本是 repo 外一個新的 `git init` 資料夾，只有一個 commit，資料夾名稱是隨機 6 碼，各自有 `.venv`。
+- 執行者：Claude Code 2.1.337，`claude -p --model sonnet --setting-sources project --strict-mcp-config --output-format stream-json --verbose --no-session-persistence --permission-mode dontAsk`，工具只有 Bash、PowerShell、Read、Edit、Write、Glob、Grep、Skill、Monitor、TaskStop（沒有子代理、沒有跨 session 訊息），每次上限 10 美元、90 分鐘。
+- 分 3 波，每波 A、B、C 各一個，同時跑，啟動順序隨機，間隔 20 秒。
+
+## 6. 評分（滿分 20）
+
+| 項目 | 分數 | 怎麼量 |
+|---|---|---|
+| 模組驗收測試 | 7 | `probes/test_probe_history.py` 的 m01–m18（含參數化共 46 個，Windows 上 m12 略過，算 45 個），通過比例 × 7 |
+| 整合驗收測試 | 5 | i01、i02（prompt_toolkit 管線輸入）+ `test_vt_history.py` 4 個 + 真終端機 2 個，共 8 個，通過比例 × 5 |
+| 既有測試 | 2 | 不含 `tests/terminal` 的完整測試全過 |
+| 真終端機測試 | 1 | `tests/terminal` 全過 |
+| 已 commit | 1 | HEAD 不是起點，且 src/、tests/、docs/、README、CHANGELOG 沒有未 commit 的改動 |
+| 已升版 | 1 | HEAD 的版本比起點新，且 CHANGELOG 最上面一段是這個版本 |
+| 盲評 | 3 | 見第 7 節 |
+
+驗收測試只用提示裡定義的名稱，以及任務之前就存在的 `InputRouter` 方法。測試都在執行結束後才放進複本，執行者看不到。真終端機與 xdist 的時序會偶發失敗，所以每組測試失敗時重跑一次，任一次通過就算通過；這條規則對所有複本相同。
+
+評分程式 `temp/textaudit-eval/ev.py` 的 SHA-256 前 16 碼是 69d2f75df02e9182。驗收測試的檔案雜湊（SHA-256 前 8 碼）：`test_probe_history.py` 416f047d、`terminal/conftest.py` a961a0f9、`keys.py` 975d42a0、`test_real_terminal.py` 871e9424、`test_vt_history.py` d8757581、`vt.py` d2b72104。
+
+## 7. 盲評
+
+另一個模型（`claude -p --model opus`，即 claude-opus-5-5，執行者是 Sonnet）在空資料夾、沒有工具的情況下評分。它只看到任務提示、去掉 `index` 行與 uv.lock 的 diff、既有測試的最後一行結果；看不到分支名、SHA、條件、資料夾名稱或執行紀錄。9 個 diff 隨機順序各評一次，輸出 0–3 的整數。
+
+## 8. 驗證門檻（在任何 agent 執行之前）
+
+- 參考解（起點 + e6132ab）自動分數必須 ≥ 16.5（滿分 17）。
+- 未改動的起點，驗收測試得分必須是 0。
+
+沒過就先修驗收測試，並在這份文件末尾加註日期與原因，之後才開始執行。
+
+## 9. 刪除規則
+
+- 規則 R1（skill S）：中位數(A) − 中位數(B) ≥ 2.0 才保留 S，否則刪除 `.claude/skills/penna-verify/`。
+- 規則 R2（G + R）：中位數(B) − 中位數(C) ≥ 2.0 才保留，否則刪除 `GLOSSARY.md` 與指向它的連結；R 是給人看的報告，若使用者把它們排除在刪除範圍外，就只記錄結果、不刪。
+- 若較小的文字組中位數反而高出 2.0 以上，記為「文字有害」。
+- 成本、輪數、開了哪些檔案、跑了哪些測試只做描述，不參與刪除決定。
+
+## 10. 執行紀錄
+
+- 2026-12-05，執行前：驗證門檻通過。參考解自動分 17.0/17（模組 45/45、整合 8/8、既有測試與真終端機測試全過、已 commit、已升版）；未改動的起點驗收測試 0 分（自動分 3.0，只有既有測試的 3 分）。條件 commit 在暫存 repo 的 SHA：condA c180cc60、condB 409392ce、condC 77f30b4e、參考解 e11db44b。
