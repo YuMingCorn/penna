@@ -162,7 +162,7 @@ async def test_summary_keeps_open_tasks(tmp_path):
     s.append({"role": "user", "content": "hello"})
     await collect(compact_now(ctx))
     assert "<current-tasks>" in s.messages[0]["content"] and "#1 修 add" in s.messages[0]["content"]
-    ctx.services.tasks.claim("1", "lead")
+    ctx.services.tasks.update("1", agent="lead", status="in_progress")
     ctx.services.tasks.update("1", status="completed")
     await collect(compact_now(ctx))
     assert "<current-tasks>" not in s.messages[0]["content"]       # 全部完成就不附

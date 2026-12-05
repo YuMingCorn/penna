@@ -30,7 +30,7 @@ def test_second_claim_with_owner_fails(tmp_path):
 def test_owner_change_cannot_take_a_task_in_progress(tmp_path):
     st = TaskStore.for_workdir(tmp_path)
     t = st.create("x")
-    st.claim(t.id, "alice")
+    st.update(t.id, agent="alice", status="in_progress")
     with pytest.raises(TaskError, match="alice"):
         st.update(t.id, agent="bob", owner="bob")
     assert st.get(t.id).owner == "alice"
@@ -40,7 +40,7 @@ def test_non_holder_cannot_reclaim_even_naming_the_holder(tmp_path):
     """非持有者帶 owner=<目前持有者> 認領：不能把持有者的行程紀錄換成自己的（持有者存活判斷會被帶偏）。"""
     st = TaskStore.for_workdir(tmp_path)
     t = st.create("x")
-    st.claim(t.id, "alice")
+    st.update(t.id, agent="alice", status="in_progress")
     with pytest.raises(TaskError, match="alice"):
         st.update(t.id, agent="bob", status="in_progress", owner="alice")
 
@@ -48,7 +48,7 @@ def test_non_holder_cannot_reclaim_even_naming_the_holder(tmp_path):
 def test_holder_can_still_hand_over_and_others_can_release(tmp_path):
     st = TaskStore.for_workdir(tmp_path)
     t = st.create("x")
-    st.claim(t.id, "alice")
+    st.update(t.id, agent="alice", status="in_progress")
     st.update(t.id, agent="alice", owner="bob")            # 持有者自己交給別人：可以
     assert st.get(t.id).owner == "bob"
     st.update(t.id, agent="lead", status="pending", owner="carol")   # 放回待辦並改派：不是認領，可以

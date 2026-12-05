@@ -177,7 +177,7 @@ class TaskStoreModel:
         done = {i for i, t in self.tasks.items() if t["status"] == "completed"}
         expected = [i for i, t in self.tasks.items()
                     if t["status"] == "pending" and not t["owner"] and set(t["blocked"]) <= done]
-        assert [t.id for t in self.store.available()] == expected
+        assert [t.id for t in self.store.list() if t.status == "pending" and not t.owner and set(t.blockedBy) <= done] == expected
         assert self.store.open_count() == len(self.tasks) - len(done)
         rendered = self.store.render()
         assert (rendered == "(no tasks)") if not self.tasks else (len(rendered.splitlines()) == len(self.tasks))

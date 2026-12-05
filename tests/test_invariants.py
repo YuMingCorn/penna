@@ -468,7 +468,7 @@ def test_task_store_invariants(ops):
                 if op == "create":
                     store.create("t")
                 elif op == "claim":
-                    store.claim(str(tid), agent)
+                    store.update(str(tid), agent=agent, status="in_progress")
                 else:
                     store.update(str(tid), agent=agent, status=status, owner=owner,
                                  add_blocked_by=[str(b) for b in blockers])
@@ -562,7 +562,7 @@ def test_in_progress_task_cannot_lose_its_owner(tmp_path):
     """審查找到的反例：持有者帶 owner="" 更新，任務變成「進行中但沒人負責」。"""
     store = TaskStore.for_workdir(tmp_path)
     store.create("t")
-    store.claim("1", "lead")
+    store.update("1", agent="lead", status="in_progress")
     with pytest.raises(TaskError, match="持有者"):
         store.update("1", agent="lead", owner="")
     t = store._read("1")

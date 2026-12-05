@@ -47,12 +47,12 @@ def test_diamond_dependency_graph_is_accepted(st):
     c = st.create("c", blocked_by=[f"#{a.id}"])
     d = st.create("d", blocked_by=[b.id, c.id])
     assert d.blockedBy == [b.id, c.id]
-    assert [t.id for t in st.available()] == [a.id]
+    assert [t.id for t in st.list() if t.status == "pending" and not t.owner and not t.blockedBy] == [a.id]
 
 
 def test_update_without_status_keeps_claimer_pid(st):
     t = st.create("a")
-    st.claim(t.id, "w1")
+    st.update(t.id, agent="w1", status="in_progress")
     before = st.get(t.id)
     after, _ = st.update(t.id, subject="renamed", description="d", active_form="doing", result="r")
     assert (after.ownerPid, after.ownerHost) == (before.ownerPid, before.ownerHost)
@@ -64,7 +64,7 @@ def test_add_blocker_to_in_progress_task_allowed_when_blocker_completed(st):
     a = st.create("a")
     b = st.create("b")
     st.update(a.id, status="completed")
-    st.claim(b.id, "w")
+    st.update(b.id, agent="w", status="in_progress")
     updated, _ = st.update(b.id, add_blocked_by=[a.id])
     assert updated.blockedBy == [a.id] and updated.status == "in_progress"
 
@@ -151,11 +151,11 @@ def test_process_gone_treats_failed_queries_as_alive(monkeypatch):
 
 def test_claim_by_other_agent_taken_over_when_previous_claimer_process_is_gone(st, monkeypatch):
     t = st.create("a")
-    st.claim(t.id, "w1")
+    st.update(t.id, agent="w1", status="in_progress")
     stored = st.get(t.id)
     stored.ownerPid = 2**31 - 16
     st._write(stored)
-    taken = st.claim(t.id, "w2")
+    taken, _ = st.update(t.id, agent="w2", status="in_progress")
     assert taken.owner == "w2" and taken.ownerPid == os.getpid()
     with pytest.raises(TaskError, match="w2"):
-        st.claim(t.id, "w3")
+        st.update(t.id, agent="w3", status="in_progress")

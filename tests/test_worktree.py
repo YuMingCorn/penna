@@ -114,7 +114,7 @@ async def test_merge_success_removes_worktree_keeps_branch(tmp_path):
 
     res = results(await run(ctx, s, answer=answer))
     assert res[0].is_error and "完成（completed）後才能合併" in res[0].content
-    ctx.services.tasks.claim("1", "lead")
+    ctx.services.tasks.update("1", agent="lead", status="in_progress")
     ctx.services.tasks.update("1", status="completed")
     events = await run(ctx, s, answer=answer)
     res = results(events)
@@ -156,7 +156,7 @@ async def test_conflict_via_tool_marks_needs_attention(tmp_path):
     git(wt.path, "commit", "-qam", "a")
     (tmp_path / "calc.py").write_text("B\n", encoding="utf-8")
     git(tmp_path, "commit", "-qam", "b")
-    ctx.services.tasks.claim("1", "lead")
+    ctx.services.tasks.update("1", agent="lead", status="in_progress")
     ctx.services.tasks.update("1", status="completed")
     res = results(await run(ctx, s))
     assert res[0].is_error and "衝突" in res[0].content and "calc.py" in res[0].content

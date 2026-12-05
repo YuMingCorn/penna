@@ -226,7 +226,7 @@ async def test_cancel_during_worktree_merge_thread_reports_what_git_did(tmp_path
     wt = mgr.ensure(task_rec.id)
     (wt.path / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
     git(wt.path, "commit", "-qam", "fix add")
-    store.claim(task_rec.id, "lead")
+    store.update(task_rec.id, agent="lead", status="in_progress")
     store.update(task_rec.id, status="completed")
     head_before = git(tmp_path, "rev-parse", "HEAD").strip()
 

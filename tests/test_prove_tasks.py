@@ -133,12 +133,12 @@ def state_violations(store: InMemoryTaskStore) -> list[str]:
 
 def claimability_violations(store: InMemoryTaskStore) -> list[str]:
     found = []
-    offered = {t.id for t in store.available()}
+    offered = {t.id for t in store.list() if t.status == "pending" and not t.owner and set(t.blockedBy) <= {u.id for u in store.list() if u.status == "completed"}}
     snapshot = store.snapshot()
     for t in store._all():
         store.restore(snapshot)
         try:
-            store.claim(t.id, FRESH_CLAIMER)
+            store.update(t.id, agent=FRESH_CLAIMER, status="in_progress")
             claimed = True
         except TaskError:
             claimed = False

@@ -23,12 +23,12 @@ def test_create_and_dependencies(tmp_path):
     a = st.create("寫測試")
     b = st.create("實作", blocked_by=[a.id])
     assert (a.id, b.id) == ("1", "2")
-    assert [t.id for t in st.available()] == ["1"]
+    assert [t.id for t in st.list() if t.status == "pending" and not t.owner and not t.blockedBy] == ["1"]
     with pytest.raises(TaskError, match="擋住"):
-        st.claim(b.id, "lead")
-    st.claim(a.id, "lead")
+        st.update(b.id, agent="lead", status="in_progress")
+    st.update(a.id, agent="lead", status="in_progress")
     st.update(a.id, status="completed")
-    assert st.claim(b.id, "lead").owner == "lead"
+    assert st.update(b.id, agent="lead", status="in_progress")[0].owner == "lead"
     assert "(blocked by" not in st.render()
     with pytest.raises(TaskError, match="不存在"):
         st.create("x", blocked_by=["99"])
@@ -49,16 +49,16 @@ def test_cycle_rejected(tmp_path):
 def test_owner_conflict(tmp_path):
     st = TaskStore.for_workdir(tmp_path)
     t = st.create("x")
-    st.claim(t.id, "alice")
+    st.update(t.id, agent="alice", status="in_progress")
     st.update(t.id, agent="alice", status="pending")
     with pytest.raises(TaskError, match="alice"):
-        st.claim(t.id, "bob")
+        st.update(t.id, agent="bob", status="in_progress")
 
 
 def _claim_worker(root: str, task_id: str, name: str, q, release) -> None:
     st = TaskStore(Path(root))
     try:
-        st.claim(task_id, name)
+        st.update(task_id, agent=name, status="in_progress")
         q.put(name)
     except TaskError:
         q.put(None)
@@ -223,9 +223,9 @@ def test_cannot_reopen_completed_prerequisite_while_dependent_in_progress(tmp_pa
     st = TaskStore.for_workdir(tmp_path)
     t1 = st.create("前置任務")
     t2 = st.create("後續任務", blocked_by=[t1.id])
-    st.claim(t1.id, "lead")
+    st.update(t1.id, agent="lead", status="in_progress")
     st.update(t1.id, status="completed")
-    st.claim(t2.id, "lead")
+    st.update(t2.id, agent="lead", status="in_progress")
     with pytest.raises(TaskError, match="正在進行中"):
         st.update(t1.id, status="pending")
     assert st.get(t1.id).status == "completed"
@@ -235,7 +235,7 @@ def test_cannot_add_incomplete_blocker_to_in_progress_task(tmp_path):
     st = TaskStore.for_workdir(tmp_path)
     t1 = st.create("進行中任務")
     t2 = st.create("未完成任務")
-    st.claim(t1.id, "lead")
+    st.update(t1.id, agent="lead", status="in_progress")
     with pytest.raises(TaskError, match="未完成的前置"):
         st.update(t1.id, add_blocked_by=[t2.id])
     assert st.get(t1.id).blockedBy == []

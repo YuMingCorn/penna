@@ -255,7 +255,7 @@ def _finished_process_pid() -> int:
 def test_claim_records_claimer_pid_and_host_and_hides_them(tmp_path):
     store = TaskStore.for_workdir(tmp_path)
     t = store.create("mine")
-    claimed = store.claim(t.id, "alice")
+    claimed, _ = store.update(t.id, agent="alice", status="in_progress")
     assert (claimed.ownerPid, claimed.ownerHost) == (os.getpid(), socket.gethostname())
     stored = store.get(t.id)
     assert (stored.ownerPid, stored.ownerHost) == (os.getpid(), socket.gethostname())
@@ -274,33 +274,33 @@ def test_process_liveness_check_does_not_touch_live_processes():
 def test_claim_by_dead_process_on_this_host_is_taken_over_and_restamped(tmp_path):
     store = TaskStore.for_workdir(tmp_path)
     t = store.create("orphaned")
-    store.claim(t.id, "ghost")
+    store.update(t.id, agent="ghost", status="in_progress")
     _rewrite_task(store, t.id, ownerPid=_finished_process_pid(), ownerHost=socket.gethostname())
-    taken = store.claim(t.id, "heir")
+    taken, _ = store.update(t.id, agent="heir", status="in_progress")
     assert (taken.owner, taken.status) == ("heir", "in_progress")
     assert (taken.ownerPid, taken.ownerHost) == (os.getpid(), socket.gethostname())
     with pytest.raises(TaskError, match="heir"):
-        store.claim(t.id, "third")
+        store.update(t.id, agent="third", status="in_progress")
 
 
 def test_claim_without_recorded_pid_is_still_refused(tmp_path):
     store = TaskStore.for_workdir(tmp_path)
     t = store.create("old data")
-    store.claim(t.id, "ghost")
+    store.update(t.id, agent="ghost", status="in_progress")
     _rewrite_task(store, t.id, drop=("ownerPid", "ownerHost"))
     assert store.get(t.id).ownerPid == 0
     with pytest.raises(TaskError, match="ghost"):
-        store.claim(t.id, "heir")
+        store.update(t.id, agent="heir", status="in_progress")
     assert store.get(t.id).owner == "ghost"
 
 
 def test_claim_recorded_on_another_host_is_still_refused(tmp_path):
     store = TaskStore.for_workdir(tmp_path)
     t = store.create("elsewhere")
-    store.claim(t.id, "ghost")
+    store.update(t.id, agent="ghost", status="in_progress")
     _rewrite_task(store, t.id, ownerPid=_finished_process_pid(), ownerHost="some-other-host")
     with pytest.raises(TaskError, match="ghost"):
-        store.claim(t.id, "heir")
+        store.update(t.id, agent="heir", status="in_progress")
     assert store.get(t.id).owner == "ghost"
 
 
@@ -316,7 +316,7 @@ def test_claim_by_live_other_process_is_still_refused(tmp_path):
         held = store.get(t.id)
         assert (held.ownerPid, held.ownerHost) == (int(ready.read_text(encoding="utf-8")), socket.gethostname())
         with pytest.raises(TaskError, match="live-agent"):
-            store.claim(t.id, "heir")
+            store.update(t.id, agent="heir", status="in_progress")
         assert store.get(t.id).owner == "live-agent"
         assert holder.poll() is None
     finally:
@@ -326,10 +326,10 @@ def test_claim_by_live_other_process_is_still_refused(tmp_path):
 def test_the_refusal_names_the_release_path_and_that_path_works(tmp_path):
     store = TaskStore.for_workdir(tmp_path)
     t = store.create("stuck")
-    store.claim(t.id, "ghost")
+    store.update(t.id, agent="ghost", status="in_progress")
     _rewrite_task(store, t.id, ownerPid=_finished_process_pid(), ownerHost="some-other-host")
     with pytest.raises(TaskError) as refused:
-        store.claim(t.id, "heir")
+        store.update(t.id, agent="heir", status="in_progress")
     assert "pending" in str(refused.value) and "owner" in str(refused.value)
     store.update(t.id, agent="heir", status="pending")
     store.update(t.id, agent="heir", status="in_progress", owner="heir")

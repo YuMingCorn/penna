@@ -47,7 +47,7 @@ def test_creating_a_task_leaves_no_temporary_id_file(store):
 
 
 def claim_by(store: TaskStore, task_id: str, agent: str, host: str) -> None:
-    store.claim(task_id, agent)
+    store.update(task_id, agent=agent, status="in_progress")
     task = store.root / f"{task_id}.json"
     task.write_text(task.read_text(encoding="utf-8").replace(socket.gethostname(), host), encoding="utf-8")
 
@@ -56,7 +56,7 @@ def test_a_task_claimed_on_another_host_is_released_by_moving_it_back_to_pending
     task = store.create("elsewhere")
     claim_by(store, task.id, "ghost", "some-other-host")
     with pytest.raises(TaskError, match="ghost"):
-        store.claim(task.id, "heir")
+        store.update(task.id, agent="heir", status="in_progress")
 
     store.update(task.id, agent="heir", status="pending")
     taken, _ = store.update(task.id, agent="heir", status="in_progress", owner="heir")

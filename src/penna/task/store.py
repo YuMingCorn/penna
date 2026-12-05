@@ -264,11 +264,6 @@ class TaskStore:
         """記錄的認領程序在本機確定已結束才回 True；沒有記錄 pid 或在別台主機都視為還活著。"""
         return bool(t.ownerPid) and t.ownerHost == socket.gethostname() and _process_gone(t.ownerPid)
 
-    def claim(self, task_id: str, agent: str) -> Task:
-        """原子認領：只有一個 agent 會成功。"""
-        task, _ = self.update(task_id, agent=agent, status="in_progress")
-        return task
-
     def get(self, task_id: str) -> Task:
         with self._locked():
             return self._read(task_id)
@@ -276,12 +271,6 @@ class TaskStore:
     def list(self) -> list[Task]:
         with self._locked():
             return self._all()
-
-    def available(self) -> list[Task]:
-        """可以認領的任務：pending、沒有 owner、所有前置都完成。"""
-        tasks = self.list()
-        done = {t.id for t in tasks if t.status == "completed"}
-        return [t for t in tasks if t.status == "pending" and not t.owner and set(t.blockedBy) <= done]
 
     def render(self) -> str:
         tasks = self.list()

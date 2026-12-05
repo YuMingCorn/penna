@@ -89,7 +89,7 @@ def main() -> None:
 
     ids = args.tasks.split(",")
     if args.mode == "claim-and-sleep":
-        store.claim(ids[0], args.agent)
+        store.update(ids[0], agent=args.agent, status="in_progress")
         touch(args.ready)
         time.sleep(600)
         return
@@ -100,7 +100,7 @@ def main() -> None:
     results = {}
     for tid in ids:
         try:
-            store.claim(tid, args.agent)
+            store.update(tid, agent=args.agent, status="in_progress")
             results[tid] = "ok"
         except TaskError as e:
             results[tid] = f"error: {e}"
