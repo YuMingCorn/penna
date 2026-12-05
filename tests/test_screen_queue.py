@@ -1,22 +1,30 @@
 """全螢幕輸入框上方的排隊預覽，以及 ↑ 取回最後一行（cli/screen.py 的 waiting_rows、_pull_back；佇列在 InputRouter.prompts）。
 
-請求執行中送出的行不會馬上被讀走，測試裡沒有人呼叫 next_prompt，等於一直有請求在跑。
+請求執行中送出的行不會馬上被讀走：測試裡沒有人呼叫 next_prompt 就是請求還在跑，submit() 並且讓畫面知道
+（和 app.py 接的「沒有請求在跑」一樣，這是畫面決定要不要馬上回顯的依據）。
+排著的行只在預覽裡，不在對話紀錄裡；被取用時才寫進去一次，取回完全沒有痕跡。
 畫面內容從 prompt_toolkit 真的畫出來的那一幀讀（renderer.last_rendered_screen），不看內部狀態。
 """
 
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.utils import get_cwidth
 
+from penna.cli import app as cli_app
+from penna.cli.commands import HELP_TITLE
 from penna.cli.input_layer import Choice, InputRouter
 from penna.cli.screen import waiting_rows
+from penna.runtime import events as ev
 
+from .fake import FakeModel, call, text
 from .test_screen import Harness, transcript_text, until
+from .test_screen_launch import Launch, fake_agent, work  # noqa: F401   work 是 fixture：pytest 從這個模組的名稱表找
 
 UP = "\x1b[A"
 CTRL_D = "\x04"
@@ -51,7 +59,14 @@ def input_row(h: Harness) -> int:
     return max(i for i, row in enumerate(rendered_rows(h)) if row.startswith(">"))
 
 
+def running(h: Harness, on: bool = True) -> None:
+    """請求在跑（on）或已經結束：和 app.py 一樣，records_history 回答「現在沒有請求在跑」。"""
+    h.screen.records_history = lambda: not on
+
+
 async def submit(h: Harness, *lines: str) -> None:
+    """請求執行中依序打下這幾行，等它們都進了佇列。"""
+    running(h)
     for line in lines:
         h.keys(line + "\r")
     await until(lambda: h.router.prompts.qsize() == len(lines))
@@ -88,6 +103,7 @@ async def test_more_than_two_waiting_lines_collapse_into_a_count(tmp_path):
 @pytest.mark.asyncio
 async def test_newlines_in_a_waiting_line_show_as_return_marks(tmp_path):
     async with Harness(tmp_path) as h:
+        running(h)
         h.keys("第一行\x1b\r第二行\r")                                        # Esc Enter 換行
         await until(lambda: h.router.prompts.qsize() == 1)
         await until(lambda: len(preview(h)) == 1)
@@ -117,8 +133,9 @@ async def test_up_on_an_empty_input_takes_back_only_the_newest_line(tmp_path):
         assert h.screen.input_area.buffer.cursor_position == 1               # 游標在最後
         assert h.router.prompts.qsize() == 2
         assert h.router.drain_steer() == ["甲", "乙"]                         # 取回的那一行不會再被送出
-        assert "已取回排隊中的一則輸入" in transcript_text(h.screen)           # 對話紀錄裡先前那行 > 丙 沒有送出，要交代
         await until(lambda: preview(h) == [])
+        await asyncio.sleep(0.05)
+        assert transcript_text(h.screen).strip() == ""                       # 排著的行沒進過對話紀錄，取回也沒有任何說明或痕跡
 
 
 @pytest.mark.asyncio
@@ -216,3 +233,165 @@ async def test_up_takes_back_the_last_waiting_line_not_a_slash_command_still_in_
         h.keys(UP)
         await until(lambda: h.screen.input_area.text == "改成 B")             # 預覽裡最後一則「待送」，不是最後打的 /mode plan
         assert h.router.drain_steer() == [] and h.router.take_held() == ["/usage", "/mode plan"]
+
+
+# ---- 排著的行什麼時候進對話紀錄 ----
+
+def echoes(h: Harness, line: str) -> int:
+    return transcript_text(h.screen).count(f"> {line}")
+
+
+@pytest.mark.asyncio
+async def test_a_line_typed_while_a_request_runs_is_in_the_preview_and_not_in_the_transcript(tmp_path):
+    async with Harness(tmp_path) as h:
+        await submit(h, "先跑測試")
+        await until(lambda: preview(h) == ["↳ 待送：先跑測試"])
+        assert "先跑測試" not in transcript_text(h.screen)                  # 還沒送出，不能看起來像送出了
+        h.router.drain_steer()                                              # 注入由 Renderer 的「已注入你的中途指示」記錄（見下面的啟動流程測試）
+        await until(lambda: preview(h) == [])
+        assert "先跑測試" not in transcript_text(h.screen)
+
+
+@pytest.mark.asyncio
+async def test_a_line_typed_while_idle_is_echoed_at_once_and_only_once(tmp_path):
+    async with Harness(tmp_path) as h:
+        running(h, False)
+        h.keys("直接打的\r")
+        await until(lambda: echoes(h, "直接打的") == 1)                      # 馬上回顯，不等被讀走
+        assert await asyncio.wait_for(h.router.next_prompt(), 5) == "直接打的"
+        assert echoes(h, "直接打的") == 1                                    # 被讀走時不再回顯第二次
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_line_taken_as_the_next_prompt_is_echoed_when_it_is_taken(tmp_path):
+    async with Harness(tmp_path) as h:
+        await submit(h, "之後再說")
+        assert echoes(h, "之後再說") == 0
+        running(h, False)                                                   # 請求結束，主迴圈回到提示
+        assert await asyncio.wait_for(h.router.next_prompt(), 5) == "之後再說"
+        assert echoes(h, "之後再說") == 1
+        await until(lambda: preview(h) == [])                               # 被讀走之後預覽也空了
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_slash_command_is_echoed_when_it_is_taken_as_the_next_prompt(tmp_path):
+    async with Harness(tmp_path) as h:
+        await submit(h, "/usage")
+        assert echoes(h, "/usage") == 0
+        running(h, False)
+        assert await asyncio.wait_for(h.router.next_prompt(), 5) == "/usage"
+        assert echoes(h, "/usage") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_held_slash_command_is_echoed_when_it_runs_not_when_it_is_held(tmp_path):
+    async with Harness(tmp_path) as h:
+        await submit(h, "/usage", "改成 B")
+        assert h.router.drain_steer() == ["改成 B"]                          # 指令收進 _held
+        assert echoes(h, "/usage") == 0
+        (held,) = h.router.take_held()
+        h.router.show_consumed(held)                                         # app.py 要跑它的那一刻
+        assert echoes(h, "/usage") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_line_taken_back_and_sent_again_after_the_request_ended_is_echoed_once(tmp_path):
+    async with Harness(tmp_path) as h:
+        await submit(h, "改一下")
+        h.keys(UP)
+        await until(lambda: h.screen.input_area.text == "改一下")
+        assert echoes(h, "改一下") == 0
+        running(h, False)
+        h.keys("\r")                                                        # 請求已經結束：這一行是新的提示
+        await until(lambda: echoes(h, "改一下") == 1)
+        assert await asyncio.wait_for(h.router.next_prompt(), 5) == "改一下"
+        assert echoes(h, "改一下") == 1                                      # 取回再送出，被讀走時不會多一次
+
+
+@pytest.mark.asyncio
+async def test_a_line_typed_behind_a_waiting_one_waits_for_its_turn_to_be_echoed(tmp_path):
+    async with Harness(tmp_path) as h:
+        await submit(h, "甲")
+        running(h, False)                                                   # 請求結束，甲還沒被讀走（例如在跑排著的指令）
+        h.keys("乙\r")
+        await until(lambda: h.router.prompts.qsize() == 2)
+        assert echoes(h, "乙") == 0                                          # 前面還有甲：乙還沒輪到，不能先出現在甲的上面
+        assert await asyncio.wait_for(h.router.next_prompt(), 5) == "甲"
+        assert await asyncio.wait_for(h.router.next_prompt(), 5) == "乙"
+        shown = transcript_text(h.screen)
+        assert shown.count("> 甲") == 1 and shown.count("> 乙") == 1 and shown.index("> 甲") < shown.index("> 乙")
+
+
+# ---- 真的啟動流程：請求執行中打字，Renderer 與主迴圈接手 ----
+
+class TypingModel(FakeModel):
+    """第一次請求一開始，使用者在輸入框打 keys：等它們進了預覽，記下那一刻的對話紀錄（seen），再照腳本回答。"""
+
+    base_url = "http://127.0.0.1:8080/v1"
+
+    def __init__(self, run: Launch, keys: str, waiting: int, seen: list[str], *turns) -> None:
+        super().__init__(*turns)
+        self.run, self.keys, self.waiting, self.seen = run, keys, waiting, seen
+
+    async def resolve_name(self):
+        return "fake"
+
+    async def probe_context_window(self):
+        return 64_000
+
+    async def stream(self, messages, tools):
+        if not self.requests:
+            self.run.inp.send_text(self.keys)
+            end = time.monotonic() + 5
+            while sum(map(len, self.run.screen.waiting())) != self.waiting:
+                assert time.monotonic() < end, "輸入沒有排進預覽"
+                await asyncio.sleep(0.01)
+            self.seen.append(transcript_text(self.run.screen))
+        async for e in super().stream(messages, tools):
+            yield e
+
+
+def typed_during_the_first_request(work, monkeypatch, keys, waiting, *turns):
+    """開機時打一個 go，第一次請求執行中打 keys（含 Ctrl-D），整個流程跑完。回傳 (Launch, 模型, 請求中途的對話紀錄)。"""
+    (work / "a.txt").write_text("內容\n", encoding="utf-8")
+    run = Launch(monkeypatch, work, argv=["--tui"])
+    seen: list[str] = []
+    model = TypingModel(run, keys, waiting, seen, *turns)
+    agent, cfg = fake_agent(work, model)
+    monkeypatch.setattr(cli_app, "build", lambda args, console: (agent, cfg))
+    run.go("go\r")
+    assert run.code == 0
+    return run, model, seen[0]
+
+
+def test_a_line_typed_mid_request_enters_the_transcript_once_as_the_injected_instruction(work, monkeypatch):
+    read = call("Read", {"file_path": str(work / "a.txt")})
+    run, model, midway = typed_during_the_first_request(work, monkeypatch, "改用 tab 縮排\r\x04", 1,
+                                                        read, text("好了"))
+    assert "改用 tab 縮排" not in midway                                       # 請求跑著的時候只在預覽裡
+    shown = run.text
+    assert shown.count("改用 tab 縮排") == 1 and "> 改用 tab 縮排" not in shown
+    assert "· 已注入你的中途指示：改用 tab 縮排" in shown
+    assert "改用 tab 縮排" in model.requests[1][-1]["content"]                # 模型真的收到了
+    assert shown.count("> go") == 1                                          # 一開始打的行照舊馬上回顯一次
+
+
+def test_a_line_typed_mid_request_that_is_not_injected_is_echoed_when_it_becomes_the_next_prompt(work, monkeypatch):
+    run, model, midway = typed_during_the_first_request(work, monkeypatch, "之後再說\r\x04", 1,
+                                                        text("第一個回覆"), text("第二個回覆"))
+    assert "之後再說" not in midway
+    shown = run.text
+    assert shown.count("> 之後再說") == 1
+    assert shown.index("第一個回覆") < shown.index("> 之後再說") < shown.index("第二個回覆")   # 輪到它的時候才出現
+    assert "之後再說" in model.requests[1][-1]["content"] and "<user-steering>" not in model.requests[1][-1]["content"]
+
+
+@pytest.mark.parametrize("second_turn", [True, False], ids=["held-until-the-request-ends", "still-queued-at-the-end"])
+def test_a_slash_command_typed_mid_request_is_echoed_once_when_it_runs(work, monkeypatch, second_turn):
+    turns = (call("Read", {"file_path": str(work / "a.txt")}), text("好了")) if second_turn else (text("好了"),)
+    run, model, midway = typed_during_the_first_request(work, monkeypatch, "/help\r\x04", 1, *turns)
+    assert "> /help" not in midway
+    shown = run.text
+    assert shown.count("> /help") == 1 and "執行你剛才排的指令" not in shown
+    assert shown.index("好了") < shown.index("> /help") < shown.index(HELP_TITLE)       # 請求結束之後才跑，跑的時候才回顯
+    assert "<user-steering>" not in str(model.requests)                                  # 指令不會注入給模型

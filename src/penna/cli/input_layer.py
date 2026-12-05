@@ -144,6 +144,13 @@ def _is_command(line: str) -> bool:
     return line.strip().startswith("/")
 
 
+class QuietLine(str):
+    """全螢幕裡排在後面送出的行（請求執行中，或前面還有行在排）：還沒寫進對話紀錄，只在輸入框上方的預覽裡。
+    「回顯過沒有」跟著佇列裡的這一則走，不另存一份：真的被取用時才寫進對話紀錄，而且只寫一次——
+    drain_steer 注入模型（Renderer 印「已注入你的中途指示」）、next_prompt 當成下一個提示取走（回顯成 `> 行`）、
+    收進 _held 的斜線指令執行時（show_consumed）。↑ 取回就完全沒有痕跡。"""
+
+
 class WaitingLines(asyncio.Queue):
     """排隊等著送出的輸入，None 是輸入結束的記號。InputRouter.prompts 就是它：全螢幕的預覽、↑ 取回、
     drain_steer 讀的是同一份，所以畫面上看到的就是會送出去的，沒有第二份可以對不上。每次增減都呼叫 on_change。"""
@@ -842,7 +849,7 @@ class InputRouter:
             line = self.prompts.get_nowait()
             if line is None:
                 raise EOFError
-            return line
+            return self.show_consumed(line)
         if self.screen is None and self.is_interactive_tty and self._started:
             if self.eof:
                 raise EOFError
@@ -854,7 +861,14 @@ class InputRouter:
         line = await self.prompts.get()
         if line is None:
             raise EOFError
-        return line
+        return self.show_consumed(line)
+
+    def show_consumed(self, line: str) -> str:
+        """一行排著的輸入要被執行了：排隊時沒寫進對話紀錄的（QuietLine）現在回顯，樣子和直接打的一樣。
+        排隊時已經回顯過的行（啟動期間打的、沒有請求在跑時打的）原樣放行，不會回顯第二次。回傳一般的 str。"""
+        if isinstance(line, QuietLine) and self.screen is not None:
+            self.screen.echo_prompt(line)
+        return str(line)
 
     def drain_steer(self) -> list[str]:
         """非阻塞取出已經打進來、還沒被讀走的輸入，當成這次請求的中途指示。
@@ -873,11 +887,12 @@ class InputRouter:
             if line is None:
                 eof_marker = True
                 break
+            quiet = isinstance(line, QuietLine)
             line = line.strip()
             if not line:
                 continue
             if line.startswith("/"):
-                self._held.append(line)
+                self._held.append(QuietLine(line) if quiet else line)   # strip 會丟掉標記：等執行時才回顯的指令要保留
                 continue
             out.append(line)
         if eof_marker:
@@ -907,7 +922,8 @@ class InputRouter:
 
     def take_back(self) -> str | None:
         """↑ 取回：預覽裡最後一則「待送」的行離開佇列，由呼叫端放回輸入框。斜線指令（已收進 _held 的，和還在佇列裡的）不取。"""
-        return self.prompts.pop_last(lambda line: bool(line.strip()) and not _is_command(line))
+        line = self.prompts.pop_last(lambda line: bool(line.strip()) and not _is_command(line))
+        return None if line is None else str(line)   # 回到輸入框的是一般文字：再送出時由 _submit 重新決定要不要回顯
 
     def _waiting_changed(self) -> None:
         if self.screen is not None:

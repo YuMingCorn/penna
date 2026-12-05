@@ -635,7 +635,10 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             # 跑到一半打進來的斜線指令：注入模型沒有意義，等這次請求結束（或被中斷）後依序執行
             quitting = False
             for held in router.take_held():
-                console.print(Text(f"· 執行你剛才排的指令 {held}", style="dim"))
+                if screen is None:
+                    console.print(Text(f"· 執行你剛才排的指令 {held}", style="dim"))
+                else:
+                    router.show_consumed(held)   # 全螢幕：排著時沒進對話紀錄，跑的時候才回顯，和親手打的指令一樣
                 if await run_command(held):
                     quitting = True
                     break

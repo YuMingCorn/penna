@@ -10,6 +10,7 @@
   請求執行中由狀態計時器每 TICK_S 看一次狀態列，變了才重繪（細節在 FullScreen 的「重繪節奏」一節）。
 - 輸入框一直可以打字：請求跑到一半送出的文字進 InputRouter 的佇列，成為中途指示。排著的行畫在輸入框正上方，
   輸入框是空的時候按 ↑ 取回最後一則待送的行（預覽與取回都讀 InputRouter 的同一份佇列，見 waiting、take_back）。
+  排著的行還不在對話紀錄裡：真的被取用（注入模型、當成下一個提示、執行）時才寫進去；取回不留痕跡。
 - 詢問（ask_text / ask_choice）是輸入框的另一個狀態。開啟時先收起草稿；之後要先停手 guard_s 秒，
   Enter 與選項鍵才算數（每吞掉一個鍵就重新計時），避免正在打的字誤按到「允許」。
 """
@@ -1090,8 +1091,6 @@ class FullScreen:
                 buf.auto_up(count=event.arg)
                 return
             buf.document = Document(line)
-            from rich.text import Text
-            self.console.print(Text("· 已取回排隊中的一則輸入（沒有送出）", style="dim"), soft_wrap=True)
 
         @kb.add("up", filter=picking)
         def _up(event):
@@ -1187,12 +1186,21 @@ class FullScreen:
             return
         self.notice = ""
         self.scroll_to_bottom()
+        if self._request_running or any(self.waiting()):
+            # 請求在跑，或前面還有行在排：這一行還沒輪到，只在輸入框上方的預覽裡，被取用時才寫進對話紀錄（見 QuietLine）
+            from .input_layer import QuietLine
+            self._deliver(QuietLine(text))
+            return
+        self.echo_prompt(text)
+        self._deliver(text)
+
+    def echo_prompt(self, text: str) -> None:
+        """把一行輸入寫進對話紀錄，樣子是 `> 行`。直接打的行送出時馬上寫；排著的行輪到時由 InputRouter.show_consumed 寫。"""
         from rich.text import Text
         echo = Text("\n")
         echo.append("> ", style=f"bold {ACCENT}")
         echo.append(text)
         self.console.print(echo, soft_wrap=True)
-        self._deliver(text)
 
     def _deliver(self, line: str | None) -> None:
         """把送出的一行（或 None＝輸入結束）交給 on_submit；還沒接上就依序留著，接上時由 take_pending 交出去。"""
