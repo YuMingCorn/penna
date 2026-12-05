@@ -33,7 +33,10 @@ _NUM_RX = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
 def _show(value: Any) -> str:
-    text = json.dumps(value, ensure_ascii=False, default=str)
+    try:
+        text = json.dumps(value, ensure_ascii=False, default=str)
+    except (ValueError, RecursionError):   # 巢狀過深：只說型別
+        return f"<{type(value).__name__}>"
     return text if len(text) <= SHOWN_CHARS else text[:SHOWN_CHARS - 1] + "…"
 
 
@@ -48,7 +51,7 @@ def _parsed(text: str, opener: str) -> Any:
         return None
     try:
         return json.loads(s)
-    except ValueError:
+    except (ValueError, RecursionError):   # 巢狀過深的文字也算解析失敗
         return None
 
 
@@ -119,9 +122,13 @@ def _check(schema: Any, value: Any, path: str, items_too: bool) -> tuple[Any, li
     if kind is not None and not (isinstance(kind, str) and kind in KNOWN_TYPES):
         return value, []   # type 是清單或不認得的名稱
     if kind is not None:
-        ok, value = _fit(kind, value)
+        try:
+            ok, fitted = _fit(kind, value)
+        except (ValueError, OverflowError, RecursionError):   # 超過 4300 位的數字字串、大到不能轉的整數、巢狀過深的 JSON
+            ok, fitted = False, value
         if not ok:
             return value, [f"{path}: expected {kind}, received {_show(value)}"]
+        value = fitted
     errors: list[str] = []
     items = schema.get("items")
     if kind == "array" and items_too and _understood(items):

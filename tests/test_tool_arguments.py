@@ -410,3 +410,36 @@ async def test_a_model_that_guesses_wrong_arguments_is_sent_to_tool_search(tmp_p
     assert result.is_error and "missing required argument(s): repo" in result.content
     assert "call ToolSearch with select:mcp__gh__issues first." in result.content
     assert seen == []
+
+
+# ---- 模型卡在重複輸出時會給的怪值：驗證只回報不符，絕不丟例外 -----------------------------------------------
+
+@pytest.mark.parametrize("field, value, kind", [
+    ("count", "9" * 5000, "integer"),        # int() 拒絕超過 4300 位的數字字串
+    ("ratio", "9" * 5000, "number"),
+    ("count", "1e99999", "integer"),
+    ("tags", "[" * 100_000, None),            # 巢狀過深的 JSON 文字：當成單一值包進清單
+    ("opts", "{\"a\":" * 100_000, "object"),
+])
+def test_absurd_values_are_reported_or_kept_never_raised(field, value, kind):
+    fixed, errors = check({"name": "a", field: value})
+    if kind is None:
+        assert errors == [] and fixed[field] == [value]
+    else:
+        assert len(errors) == 1 and errors[0].startswith(f"{field}: expected {kind}, received ")
+        assert len(errors[0]) < 120
+
+
+def test_a_number_too_large_to_become_text_is_reported_not_raised():
+    fixed, errors = check({"name": 10 ** 400})
+    assert len(errors) == 1 and errors[0].startswith("name: expected string, received ")
+    assert check({"name": "a", "count": 10 ** 400})[1] == []   # 已經是整數：不用轉
+
+
+@pytest.mark.asyncio
+async def test_a_call_with_an_absurd_number_comes_back_as_an_error_result(tmp_path):
+    tool, seen = counter()
+    raw = json.dumps({"n": "9" * 5000})
+    events = await drain(executor(tmp_path, tool), [pending(0, "Count", raw)])
+    result = results(events)[0]
+    assert result.is_error and result.content.startswith("Error: invalid arguments for Count:") and seen == []
