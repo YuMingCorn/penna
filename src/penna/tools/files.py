@@ -14,16 +14,66 @@ import subprocess
 from functools import partial
 from pathlib import Path
 
-from .base import Tool, ToolContext, _async, _rel, is_secret_env_name, obj, resolve_path
+from .base import MAX_OUTPUT, Tool, ToolContext, _async, _rel, is_secret_env_name, obj, resolve_path
 from .documents import (BINARY_DOCUMENTS, DocumentError, decode_text, document_lines, document_suffix,
                         looks_binary)
 
 MAX_MATCHES = 200
 
 
+READ_MAX_OUTPUT = MAX_OUTPUT   # Read 回給模型的上限（字元）：Tool.max_output 與下面的分頁共用同一個數字
+READ_RESERVE = 400             # 預留給結尾的來源說明與「繼續」提示，Read 的內容加起來不會超過 READ_MAX_OUTPUT
+
+
+def _whole_lines(rows, budget: int) -> list[str]:
+    """依序放進整行，總長度（含換行）不超過 budget；放不下的那一行與之後的都不放。
+    第一行本身就超過 budget（壓縮過的單行 JS）時只放它的開頭並註明被截短：offset 才會往前走，不會卡在原地。"""
+    out: list[str] = []
+    used = 0
+    for row in rows:
+        if used + len(row) + 1 > budget:
+            if not out:
+                out.append(f"{row[:max(budget - 80, 0)]} ... [line cut: it has {len(row)} chars; the rest is not shown]")
+            break
+        out.append(row)
+        used += len(row) + 1
+    return out
+
+
+def _page(rows, total: int, start: int, limit: int, note: str = "") -> str:
+    """Read 的分頁輸出：rows 是從第 start 行（0 起算）開始的行（惰性產生，只取放得下的）。
+    只放整行；後面還有行就在最後用 "N more lines; continue with offset=M" 收尾，不給執行器的 limit_output 從中間切。"""
+    shown = _whole_lines(rows, READ_MAX_OUTPUT - READ_RESERVE)
+    body = "\n".join(shown) + note
+    rest = total - (start + len(shown))
+    if rest > 0:
+        body += f"\n... ({rest} more lines; continue with offset={start + len(shown) + 1})"
+    return body
+
+
+def _list_dir(p: Path, offset: int, limit: int) -> str:
+    """Read 指到資料夾：列出這一層的項目（資料夾排前面，名稱結尾加 /）；offset／limit 與分頁提示和檔案相同。
+    和 Glob、Grep 一樣不列 .env 金鑰檔。"""
+    try:
+        with os.scandir(p) as it:
+            found = [(e.name, e.is_dir()) for e in it if not is_secret_env_name(e.name)]
+    except OSError as e:
+        return f"Error: {e}"
+    if not found:
+        return "(empty directory)"
+    found.sort(key=lambda item: (not item[1], item[0].lower()))
+    rows = [name + "/" if is_dir else name for name, is_dir in found]
+    start = max(offset, 1) - 1
+    if start >= len(rows):
+        return f"(offset {offset} is past the end: the directory has {len(rows)} entries)"
+    return _page(iter(rows[start:start + max(limit, 1)]), len(rows), start, limit)
+
+
 def _read(args: dict, ctx: ToolContext) -> str:
     p = resolve_path(ctx.workdir, args["file_path"])
     offset, limit = int(args.get("offset") or 1), int(args.get("limit") or 2000)
+    if p.is_dir():
+        return _list_dir(p, offset, limit)
     note = ""
     try:
         lines = document_lines(p)
@@ -45,12 +95,11 @@ def _read(args: dict, ctx: ToolContext) -> str:
     if not lines:
         return "(empty file)" + note
     start = max(offset, 1) - 1
-    chunk = lines[start:start + limit]
-    body = "\n".join(f"{i:>6}\t{line}" for i, line in enumerate(chunk, start + 1))
-    rest = len(lines) - (start + len(chunk))
-    if rest > 0:
-        body += f"\n... ({rest} more lines; use offset={start + len(chunk) + 1})"
-    return body + note   # 過長時由執行器保留頭尾（結尾的 offset 提示會留著）
+    if start >= len(lines):
+        return f"(offset {offset} is past the end: the file has {len(lines)} lines)" + note
+    end = min(len(lines), start + max(limit, 1))
+    rows = (f"{i:>6}\t{lines[i - 1]}" for i in range(start + 1, end + 1))
+    return _page(rows, len(lines), start, limit, note)   # 整行放進去；超過 READ_MAX_OUTPUT 就在整行處收尾並註明接著的 offset
 
 
 def _refuse_document(p: Path) -> str:
@@ -592,12 +641,14 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
     return [
         Tool("Read", ("Read a text file, or the text of an Excel (.xlsx), Word (.docx), PowerPoint (.pptx) or PDF file. "
                       "Output lines are prefixed with line numbers (cat -n style). Excel rows keep their sheet row "
-                      "numbers and column letters; dates show as YYYY-MM-DD and formulas as [=...]."),
+                      "numbers and column letters; dates show as YYYY-MM-DD and formulas as [=...]. "
+                      "Returns whole lines only; when more remain, the last line says which offset to continue with. "
+                      "A directory path lists its entries one level deep (directories end with /)."),
              obj({"file_path": {"type": "string", "description": "Path, relative to the workspace or absolute."},
                   "offset": {"type": "integer", "description": "1-based line to start from."},
                   "limit": {"type": "integer", "description": "Max lines to return (default 2000)."}},
                  ["file_path"]),
-             _async(_read), kind="read", read_only=True, path_arg="file_path"),
+             _async(_read), kind="read", read_only=True, path_arg="file_path", max_output=READ_MAX_OUTPUT),
         Tool("Write", "Create or overwrite a file with the given full content.",
              obj({"file_path": {"type": "string"}, "content": {"type": "string"}}, ["file_path", "content"]),
              _async(_write), kind="edit", path_arg="file_path"),

@@ -48,7 +48,7 @@ def test_xlsx_pages_with_offset_and_limit(ws):
     out = read(ws, "ledger.xlsx", offset=3, limit=2)
     assert "\t1\tdate" in out and "\t2\t2024-01-03" in out
     assert "\t3\t2024-02-29" not in out
-    assert "more lines; use offset=5" in out
+    assert "more lines; continue with offset=5" in out
 
 
 def test_docx_headings_lists_and_tables(ws):
