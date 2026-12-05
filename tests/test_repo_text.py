@@ -25,13 +25,14 @@ def _tracked(suffix: str) -> list[Path]:
 
 
 _FENCE = re.compile(r"^(```|~~~).*?^\1", re.M | re.S)
+_INLINE_CODE = re.compile(r"`[^`\n]*`")
 _LINK = re.compile(r"\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
 
 
 def test_relative_markdown_links_resolve():
     broken = []
     for md in _tracked(".md"):
-        text = _FENCE.sub("", md.read_text(encoding="utf-8-sig"))
+        text = _INLINE_CODE.sub("", _FENCE.sub("", md.read_text(encoding="utf-8-sig")))
         for target in _LINK.findall(text):
             if "://" in target or target.startswith(("mailto:", "#")):
                 continue
