@@ -94,6 +94,19 @@ def test_ripgrep_runs_in_a_fixed_order_and_the_page_is_cut_after_it(repo, monkey
     assert cmd[cmd.index("--sort") + 1] == "path"   # 每一頁都用同一個檔案順序
 
 
+def test_ripgrep_output_is_decoded_as_utf8_whatever_the_locale(repo, monkeypatch):
+    seen: dict = {}
+
+    def fake_run(cmd, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    monkeypatch.setattr(shutil, "which", lambda cmd: "rg")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    _grep({"pattern": "hit"}, repo)
+    assert seen["encoding"] == "utf-8" and seen["errors"] == "replace"
+
+
 def test_directories_of_other_version_control_systems_are_not_searched(tmp_path):
     for vcs in (".bzr", ".jj", ".sl", ".git"):
         (tmp_path / vcs).mkdir()

@@ -612,7 +612,7 @@ def _grep(args: dict, ctx: ToolContext) -> str:
         if base.is_dir():   # 排除 glob 要放在使用者的 glob 後面（後面的優先）；否則 glob="*" 會讓 rg 連 .env 都搜
             cmd += ["--glob", "!.env", "--glob", "!.env.*"]
         cmd += ["--", pattern, str(base)]
-        r = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, errors="replace")
+        r = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode == 1:
             return "(no matches)"
         if r.returncode != 0:
