@@ -23,7 +23,7 @@ from prompt_toolkit.utils import get_cwidth
 from rich.console import Console, RenderableType
 
 from .keymap import add_edit_bindings, add_ignore_alt_chords, paste_as_one_line
-from .render import ACCENT
+from .theme import current_theme
 
 Fragments = list[tuple[str, str]]
 TABS = ("Status", "Config", "Usage", "Stats")
@@ -255,10 +255,10 @@ class SettingsPanel:
         return out
 
     def _tab_bar(self) -> Fragments:
-        frags: Fragments = [(f"bold fg:{ACCENT}", " Settings "), ("", " ")]
+        frags: Fragments = [(f"bold fg:{current_theme().accent}", " Settings "), ("", " ")]
         for t in TABS:
             label = f" {t} {TAB_LABELS[t]} "
-            frags.append((f"reverse bold fg:{ACCENT}", label) if t == self.tab else (MUTED, label))
+            frags.append((f"reverse bold fg:{current_theme().accent}", label) if t == self.tab else (MUTED, label))
             frags.append(("", " "))
         return frags
 
@@ -286,7 +286,7 @@ class SettingsPanel:
         for i, r in enumerate(rows[top:top + height], start=top):
             on = i == self.cursor
             pointer = "❯ " if on else "  "
-            key_style = f"bold fg:{ACCENT}" if on else ""
+            key_style = f"bold fg:{current_theme().accent}" if on else ""
             line: Fragments = [(key_style, pointer + fit(r.key, key_w))]
             if on and self.editing:
                 before, at, after = cursor_view(self.field.text, self.field.cursor_position, value_w)
@@ -314,7 +314,7 @@ class SettingsPanel:
             label = f" {choice} "
             if used + get_cwidth(label) > width:
                 break
-            out.append((f"reverse bold fg:{ACCENT}" if i == self.picking else MUTED, label))
+            out.append((f"reverse bold fg:{current_theme().accent}" if i == self.picking else MUTED, label))
             used += get_cwidth(label)
         out.append(("", " " * max(0, width - used)))
         return out

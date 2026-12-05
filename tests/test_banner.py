@@ -4,7 +4,7 @@
 1. 兩欄資訊的**對齊**——全形中文 label 不會把值推到錯位（這是 #6 把排版交給
    `render.kv_table` 的主要理由；舊寫法用字串 padding 會跑）。
 2. **字元降級**——印不出半格方塊的終端機（舊 cmd 的 cp950、ascii）羽毛筆換 ASCII 版。
-3. **樣式層共用**——主色與兩欄表格都取自 `render.py`，banner 不另做一套。
+3. **樣式層共用**——主色取自 `theme.py`，兩欄表格取自 `render.py`，banner 不另做一套。
 
 輸出寫到記憶體再比字串：`force_terminal=False` 時 Rich 不插 ANSI，比對穩定。
 注意 StringIO 的 `encoding` 只影響 `Console.encoding`（也就是 `can_print`/`quill` 的判斷），
@@ -22,6 +22,7 @@ from rich.panel import Panel
 
 from penna.cli import banner
 from penna.cli import render as render_mod
+from penna.cli.theme import current_theme
 
 _ALIVE: list[Console] = []
 
@@ -167,17 +168,17 @@ def test_print_welcome_survives_a_cp950_stream():
     assert "✻" not in written and "*" in written
 
 
-# ---- D. 樣式層共用：主色與兩欄表格都來自 render.py ----------------------
+# ---- D. 樣式層共用：主色來自 cli/theme.py，兩欄表格來自 render.py ----------------------
 
-def test_accent_is_the_shared_style_layer_constant():
-    assert banner.ACCENT == render_mod.ACCENT == "#38bdf8"
+def test_the_default_theme_accent_is_the_shared_style_layer_color():
+    assert current_theme().accent == "#38bdf8"
 
 
-def test_welcome_panel_border_uses_the_accent():
+def test_welcome_panel_border_uses_the_theme_accent():
     p = banner.welcome(encoding="utf-8", version="1", model="m", base_url="http://x",
                        context_tokens=1000, workdir="w", mode="default", session_id="s")
     assert isinstance(p, Panel)
-    assert p.border_style == render_mod.ACCENT
+    assert p.border_style == current_theme().accent
 
 
 def test_welcome_layouts_its_rows_with_the_shared_kv_table(monkeypatch):

@@ -7,12 +7,48 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from ..cli.render import ACCENT, kv_table, safe
+from ..cli.render import kv_table, safe
 from .quill import quill
+from .theme import current_theme
+
+_MODE_STYLES = {   # 沒列在這裡的模式（含 default）用目前主題的主色
+    "plan": "bold #c084fc",
+    "acceptEdits": "bold #34d399",
+    "accept_edits": "bold #34d399",
+    "bypassPermissions": "bold #fbbf24",
+    "bypass": "bold #fbbf24",
+    "dontAsk": "bold #fb923c",
+}
+_TIPS = (
+    ("/help", " 看指令"),
+    ("/mode", " 切換權限"),
+    ("Ctrl-C", " 中斷"),
+    ("Ctrl-D", " 離開"),
+)
 
 
 def _fmt_tokens(n: int) -> str:
     return f"{n // 1024}k" if n >= 1024 and n % 1024 == 0 else f"{n:,}"
+
+
+def _brand_text(name: str = "penna") -> Text:
+    colors = current_theme().brand_colors
+    out = Text()
+    for i, ch in enumerate(name):
+        out.append(ch, style=f"bold {colors[i % len(colors)]}")
+    return out
+
+
+def _tips_line(encoding: str | None) -> Text:
+    t = current_theme()
+    sep = safe(encoding, " · ")
+    tips = Text()
+    for i, (key, desc) in enumerate(_TIPS):
+        if i:
+            tips.append(sep, style="dim")
+        tips.append(key, style=t.highlight_fg)
+        tips.append(desc, style="dim")
+    return tips
 
 
 def welcome(*, encoding: str | None = "utf-8", version: str, model: str, base_url: str, context_tokens: int,
@@ -20,27 +56,38 @@ def welcome(*, encoding: str | None = "utf-8", version: str, model: str, base_ur
             context_source: str = "") -> Panel:
     # 框裡的符號（✻ 與 ·）也要降級：cp950 / ascii 終端機印不出 ✻，
     # 不處理的話 console.print 會直接 UnicodeEncodeError，整個啟動畫面崩掉。
+    t = current_theme()
+    border = t.accent
     head = Text()
-    head.append(safe(encoding, "✻ Welcome to "), style="bold")
-    head.append("penna", style=f"bold {ACCENT}")
-    head.append(f"  v{version}", style="dim")
-    rows = [
-        ("模型", model),
-        ("Shell", shell),
-        ("服務", base_url),
-        ("上下文", f"{_fmt_tokens(context_tokens)} tokens" + (f"（{context_source}）" if context_source else "")),
-        ("工作目錄", workdir),
-        ("權限模式", mode),
-        ("對話", session_id + (f"（接續，{resumed_messages} 則訊息）" if resumed_messages else "")),
+    head.append(safe(encoding, "✻ "), style=f"bold {t.highlight_fg}")
+    head.append("Welcome to ", style="bold")
+    head.append_text(_brand_text("penna"))
+    head.append(f"  v{version}", style="#94a3b8")
+
+    ctx_val = Text()
+    ctx_val.append(f"{_fmt_tokens(context_tokens)} tokens", style=t.highlight_fg)
+    if context_source:
+        ctx_val.append(f"（{context_source}）", style="dim")
+
+    sess_val = Text(session_id, style="#cbd5e1")
+    if resumed_messages:
+        sess_val.append(f"（接續，{resumed_messages} 則訊息）", style="#f472b6")
+
+    rows: list[tuple[str, str | Text]] = [
+        ("模型", Text(model, style="bold")),
+        ("Shell", Text(shell, style=t.highlight_fg) if shell else ""),
+        ("服務", Text(base_url, style="#94a3b8")),
+        ("上下文", ctx_val),
+        ("工作目錄", Text(workdir, style=t.secondary)),
+        ("權限模式", Text(mode, style=_MODE_STYLES.get(mode, f"bold {border}"))),
+        ("對話", sess_val),
     ]
     info = Group(head, Text(""), kv_table(rows))
     grid = Table.grid(padding=(0, 3))
     grid.add_column(no_wrap=True)
     grid.add_column(overflow="fold")
-    grid.add_row(quill(encoding, ascii_style=f"bold {ACCENT}"), info)
-    tips = Text(safe(encoding, "/help 看指令 · /mode 切換權限 · Ctrl-C 中斷 · Ctrl-D 離開"),
-                style="dim")
-    return Panel(Group(grid, Text(""), tips), border_style=ACCENT, padding=(1, 2), expand=False)
+    grid.add_row(quill(encoding, ascii_style=f"bold {border}"), info)
+    return Panel(Group(grid, Text(""), _tips_line(encoding)), border_style=border, padding=(1, 2), expand=False)
 
 
 def print_welcome(console: Console, **kw) -> None:

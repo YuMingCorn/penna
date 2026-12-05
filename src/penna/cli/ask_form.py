@@ -22,14 +22,23 @@ from rich.text import Text
 
 from ..runtime import events as ev
 from .keymap import paste_as_one_line
-from .render import ACCENT
+from .theme import current_theme
 
 Fragments = list[tuple[str, str]]
 
 DIM = "fg:#888888"
-HIGHLIGHT = f"bold fg:{ACCENT}"
-TAB_ON = "reverse bold"
 _SEPARATORS = re.compile(r"[,，、;；]")
+
+
+def _highlight() -> str:
+    """游標所在的那一列：目前主題的亮色字加底色。"""
+    t = current_theme()
+    return f"bold fg:{t.highlight_fg} bg:{t.highlight_bg}"
+
+
+def _tab_on() -> str:
+    """目前所在的題目標籤：深色字，主題主色當底。"""
+    return f"bold fg:#0f172a bg:{current_theme().accent}"
 
 
 def skipped_answer(q: ev.Question) -> ev.QuestionAnswer:
@@ -69,9 +78,12 @@ def print_question(console: Console | None, who: str, index: int, total: int, q:
         return
     where = f"（{index}/{total}・{q.header}）" if total > 1 else ""
     multi = "（可多選）" if q.multi_select else ""
-    console.print(Text(f"  {who} 想問你{where}：{q.question}{multi}", style="cyan"), soft_wrap=True)
+    console.print(Text(f"  {who} 想問你{where}：{q.question}{multi}", style="bold #7dd3fc"), soft_wrap=True)
     for number, option in enumerate(q.options, 1):
-        console.print(Text(f"    {number}. {option.label}"), soft_wrap=True)
+        row = Text("    ")
+        row.append(f"{number}. ", style="bold #a5b4fc")
+        row.append(option.label)
+        console.print(row, soft_wrap=True)
         if option.description:
             console.print(Text(f"       {option.description}", style="dim"), soft_wrap=True)
     if not q.options:
@@ -281,8 +293,8 @@ class QuestionForm:
         out: Fragments = [(DIM, "←")]
         for i, q in enumerate(self.questions):
             mark = "⊘" if self.skipped[i] else "✔" if self._has(i) else "☐"
-            out.append((TAB_ON if self.tab == i else "", f" {mark} {q.header} "))
-        out.append((TAB_ON if self.tab == n else "", " ✔ 送出 "))   # Claude Code 的送出分頁一直帶打勾
+            out.append((_tab_on() if self.tab == i else "", f" {mark} {q.header} "))
+        out.append((_tab_on() if self.tab == n else "", " ✔ 送出 "))   # Claude Code 的送出分頁一直帶打勾
         out.append((DIM, "→\n\n"))
         return out
 
@@ -297,13 +309,13 @@ class QuestionForm:
         for j, option in enumerate(q.options):
             on = self.cursor[i] == j
             mark = box.format("✔" if j in self.picked[i] else " ")
-            out.append((HIGHLIGHT if on else "", f"{'❯ ' if on else '  '}{j + 1}. {mark}{option.label}\n"))
+            out.append((_highlight() if on else "", f"{'❯ ' if on else '  '}{j + 1}. {mark}{option.label}\n"))
             if option.description:
                 out.append((DIM, f"{' ' * (5 + len(mark))}{option.description}\n"))
         on = self.cursor[i] == text_row
         typed = self.fields[i].text
         number = f"{text_row + 1}. " if q.options else ""        # 只有打字這一列的題目不編號
-        out.append((HIGHLIGHT if on else "",
+        out.append((_highlight() if on else "",
                     f"{'❯ ' if on else '  '}{number}{box.format('✔' if typed.strip() else ' ')}"))
         if on:
             pos = self.fields[i].cursor_position
@@ -317,7 +329,7 @@ class QuestionForm:
         if q.multi_select:
             on = self.cursor[i] == text_row + 1
             out.append((DIM, "  " + "─" * 12 + "\n"))
-            out.append((HIGHLIGHT if on else "", f"{'❯ ' if on else '  '}下一步 →\n"))
+            out.append((_highlight() if on else "", f"{'❯ ' if on else '  '}下一步 →\n"))
         out.append(("", "\n"))
         out.append((DIM, self._hint(i)))
         return out
@@ -342,7 +354,7 @@ class QuestionForm:
         out.append(("", "\n確定要送出這些回答嗎？\n\n"))
         for j, label in enumerate(("送出回答", "取消（全部略過）")):
             on = self.review_cursor == j
-            out.append((HIGHLIGHT if on else "", f"{'❯ ' if on else '  '}{j + 1}. {label}\n"))
+            out.append((_highlight() if on else "", f"{'❯ ' if on else '  '}{j + 1}. {label}\n"))
         out.append(("", "\n"))
         out.append((DIM, "Enter 確認 · ↑/↓ 移動 · ←/Esc 回到上一題 · Ctrl-C 全部略過"))
         return out

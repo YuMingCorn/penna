@@ -26,7 +26,7 @@ from rich.text import Text
 
 from ..runtime import events as ev
 from ..tools.ask_user import call_headers, result_summary
-from .theme import ACCENT      # 定義在 theme.py；其他模組照舊從這裡匯入 ACCENT
+from .theme import current_theme
 from .tui_state import (Activity, AppState, AppStateStore, Approval, Card, RunningTool, ThinkingCard, ToolCard,
                         cancel_running, idle, put_card, toggle_expanded)
 
@@ -144,17 +144,17 @@ def usage_bar(console: Console, cur: int, window: int, width: int | None = None,
     full, empty = ("█", "·") if can_print(console, "█") else ("#", ".")
     t = Text()
     t.append(full * filled, style=style or bar_style(cur / window))
-    t.append(empty * (avail - filled), style="grey37")
+    t.append(empty * (avail - filled), style="#334155")
     return t
 
 
-def kv_table(rows: list[tuple[str, str]], *, label_style: str = "dim") -> Table:
+def kv_table(rows: list[tuple[str, str | Text]], *, label_style: str = "dim") -> Table:
     """兩欄無框表格：用 Rich 排版，中文全形字元不會讓對齊跑掉。"""
     t = Table(box=None, show_header=False, pad_edge=False, padding=(0, 2, 0, 0), expand=False)
     t.add_column(no_wrap=True, style=label_style, min_width=max((cell_len(k) for k, _ in rows), default=0))
     t.add_column(overflow="fold")
     for k, v in rows:
-        t.add_row(Text(k, style=label_style), Text(str(v)))
+        t.add_row(Text(k, style=label_style), v if isinstance(v, Text) else Text(str(v)))
     return t
 
 
@@ -163,7 +163,7 @@ def data_table(columns: list[str], rows: list[list], *, align: str = "right",
     """有表頭的资料表（/usage 依 agent、/context 上下文分解）。第一欄靠左，其餘靠右。
     儲存格給字串或 Text（要加粗的合計列給 Text）。
     `wrap_columns` 指定哪些欄（0-based）可以換行，預設全部不換行、超寬就被切掉。"""
-    t = Table(box=box.SIMPLE_HEAVY, header_style=f"bold {ACCENT}", pad_edge=False,
+    t = Table(box=box.SIMPLE_HEAVY, header_style=f"bold {current_theme().accent}", pad_edge=False,
               padding=(0, 1, 0, 0), expand=False)
     for i, c in enumerate(columns):
         t.add_column(c, no_wrap=i not in wrap_columns, justify="left" if i == 0 else align)
@@ -175,7 +175,7 @@ def data_table(columns: list[str], rows: list[list], *, align: str = "right",
 def section(console: Console, title: str, renderable, *, subtitle: str = "") -> Panel:
     """指令輸出的區塊框（/usage、/context 用同一個外觀）。"""
     return Panel(renderable, title=safe(console, title), subtitle=safe(console, subtitle),
-                 border_style=ACCENT, padding=(0, 1), expand=False)
+                 border_style=current_theme().accent, padding=(0, 1), expand=False)
 
 
 def task_status_bits(console: Console, tasks: list) -> list[Text]:
@@ -188,18 +188,22 @@ def task_status_bits(console: Console, tasks: list) -> list[Text]:
         first = in_progress[0]
         subj = first.subject if len(first.subject) <= 30 else first.subject[:29] + safe(console, "…")
         bit = Text()
-        bit.append(safe(console, "✱"), style=ACCENT)
-        bit.append(f" #{first.id} {subj}")
+        bit.append(safe(console, "✱"), style="bold #c084fc")
+        bit.append(f" #{first.id}", style="#7dd3fc")
+        bit.append(f" {subj}")
         if getattr(first, "owner", ""):
-            bit.append(f" ({first.owner})", style="dim")
+            bit.append(f" ({first.owner})", style="#a5b4fc")
         bits = [bit]
         if len(in_progress) > 1:
-            bits.append(Text(f"+{len(in_progress) - 1} 進行中", style="dim"))
+            bits.append(Text(f"+{len(in_progress) - 1} 進行中", style="#94a3b8"))
         return bits
     pending = [t for t in tasks if getattr(t, "status", None) == "pending"]
     if pending:
-        return [Text(f"{safe(console, '○')} {len(pending)} 待辦", style="dim")]
-    return [Text("idle", style="dim")]
+        bit = Text()
+        bit.append(safe(console, "○") + " ", style="#facc15")
+        bit.append(f"{len(pending)} 待辦", style="#cbd5e1")
+        return [bit]
+    return [Text("idle", style="#64748b")]
 
 
 def _crop_cells(line: Text, cells: int) -> None:
@@ -246,11 +250,12 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
             task.append_text(bit)
         segs["task"] = task
     tokens = Text(no_wrap=True)
-    tokens.append(safe(console, f"↑{fmt_k(usage.get('prompt_tokens', 0) or 0)} "
-                                f"↓{fmt_k(usage.get('completion_tokens', 0) or 0)}"))
+    tokens.append(safe(console, f"↑{fmt_k(usage.get('prompt_tokens', 0) or 0)}"), style="#7dd3fc")
+    tokens.append(" ")
+    tokens.append(safe(console, f"↓{fmt_k(usage.get('completion_tokens', 0) or 0)}"), style="#c084fc")
     if (usage.get("turns", 0) or 0) > 0:
         tokens.append(sep, style="dim")
-        tokens.append(f"{usage['turns']} 輪")
+        tokens.append(f"{usage['turns']} 輪", style="#a5b4fc")
     segs["tokens"] = tokens
     if dur := fmt_s(usage.get("last_request_s")):
         segs["last"] = Text(f"上次 {dur}", style="dim", no_wrap=True)
@@ -267,12 +272,12 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         if bar_w > 0:
             t.append(" ")
             t.append_text(usage_bar(console, ctx_tokens, window, width=bar_w, style=level))
-        t.append(f" {fmt_k(ctx_tokens)}/{fmt_k(window)}", style="dim")
+        t.append(f" {fmt_k(ctx_tokens)}/{fmt_k(window)}", style="#94a3b8")
         return t
 
     def compose(names: list[str], bar_w: int = bar_width, task_cells: int | None = None) -> Text:
         line = Text(no_wrap=True)
-        line.append(safe(console, "⏺") + " ", style=ACCENT)
+        line.append(safe(console, "⏺") + " ", style="#67e8f9")
         for i, name in enumerate(names):
             if i:
                 line.append(sep, style="dim")
@@ -336,6 +341,38 @@ def diff_line_style(line: str) -> str:
     return "cyan dim" if line.startswith("@@") else "dim"
 
 
+def tool_style(name: str) -> tuple[str, str]:
+    """依工具性質回傳 (圓點樣式, 工具名樣式)，長對話中一眼區分讀／寫／執行／網路／協作。"""
+    low = name.lower()
+    if any(k in low for k in ("edit", "write", "patch", "update", "create", "delete", "remove", "mkdir")):
+        return "#a855f7", "bold #d8b4fe"
+    if any(k in low for k in ("bash", "shell", "exec", "command", "run_", "terminal", "job")):
+        return "#f59e0b", "bold #fde047"
+    if any(k in low for k in ("task", "agent", "team", "worktree", "askuser", "ask_user")):
+        return "#ec4899", "bold #f9a8d4"
+    if low.startswith("mcp") or any(k in low for k in ("web", "browser", "fetch", "http", "url")):
+        return "#14b8a6", "bold #5eead4"
+    if any(k in low for k in ("read", "glob", "grep", "search", "find", "list", "ls", "symbol", "view", "stat", "diff", "git")):
+        return "#38bdf8", "bold #7dd3fc"
+    return "#34d399", "bold #67e8f9"
+
+
+def tool_head(console: Console, name: str, agent: str, summary: str, dot_style: str | None = None) -> Text:
+    """工具呼叫的標題行 `⏺ 名稱(參數)`：名稱依工具性質上色（tool_style）。⏺ 預設同一個性質色；
+    卡片自己傳 dot_style，依執行狀態給（執行中黃、成功綠、出錯紅）。"""
+    kind_dot, name_style = tool_style(name)
+    t = Text()
+    t.append(glyph(console, "⏺") + " ", style=dot_style or kind_dot)
+    t.append(("" if agent == "lead" else f"[{agent}] ") + name, style=name_style)
+    if summary == BAD_ARGS:
+        t.append(f"({BAD_ARGS})", style="red")
+    else:
+        t.append("(", style="dim")
+        t.append(summary, style="#cbd5e1")
+        t.append(")", style="dim")
+    return t
+
+
 def fmt_args(args: dict) -> str:
     if not args:
         return ""
@@ -391,19 +428,14 @@ def is_cut(card: ToolCard, preview_lines: int = RESULT_PREVIEW_LINES, diff_lines
 
 
 CARD_STATE_STYLE = {"running": "yellow", "success": "green", "error": "red", "canceled": "dim"}
+THINKING_STYLE = "#94a3b8 italic"   # 思考卡片的文字（✻ 用主題的 thinking_star）
 
 
 def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines: int = RESULT_PREVIEW_LINES,
               diff_lines: int = DIFF_PREVIEW_LINES) -> Text:
     """一張工具卡片的完整文字：標題（⏺ 的顏色看狀態），再來是結果（和非卡片模式同一個格式）、執行中或已中斷。
     輸出被截短時「另 N 行」那一行帶（Ctrl+O 展開）；展開時畫到 CARD_EXPANDED_LINES 行，並帶（Ctrl+O 收合）。"""
-    t = Text()
-    t.append(glyph(console, "⏺") + " ", style=CARD_STATE_STYLE[card.state])
-    t.append(("" if card.agent == "lead" else f"[{card.agent}] ") + card.name, style="bold cyan")
-    if card.args_summary == BAD_ARGS:
-        t.append(f"({BAD_ARGS})", style="red")
-    else:
-        t.append(f"({card.args_summary})")
+    t = tool_head(console, card.name, card.agent, card.args_summary, CARD_STATE_STYLE[card.state])
     body: list[tuple[str, str]] = []
     if card.state == "running":
         body.append((f"  {glyph(console, '⎿')} 執行中{glyph(console, '…')}" + (f" {card.progress}" if card.progress else ""),
@@ -432,17 +464,22 @@ def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines
 def thinking_text(console: Console, card: ThinkingCard, expanded: bool) -> Text:
     """一段思考：串流中是一行「✻ 思考中… N 字」；結束後收合成「✻ 思考 N 字（Ctrl+O 展開）」，展開時全文（淡色斜體，
     和非卡片時代一樣）接在標題下，最多 CARD_EXPANDED_LINES 行。"""
-    mark = glyph(console, "✻")
+    def head(label: str) -> Text:
+        t = Text()
+        t.append(glyph(console, "✻"), style=current_theme().thinking_star)
+        t.append(f" {label}", style=THINKING_STYLE)
+        return t
+
     if not card.done:
-        return Text(f"{mark} 思考中{glyph(console, '…')} {card.chars} 字", style="dim italic")
+        return head(f"思考中{glyph(console, '…')} {card.chars} 字")
     if not expanded:
-        return Text(f"{mark} 思考 {card.chars} 字（Ctrl+O 展開）", style="dim italic")
+        return head(f"思考 {card.chars} 字（Ctrl+O 展開）")
     lines = card.text.strip().splitlines()
-    t = Text(f"{mark} 思考 {card.chars} 字（Ctrl+O 收合）", style="dim italic")
+    t = head(f"思考 {card.chars} 字（Ctrl+O 收合）")
     for ln in lines[:CARD_EXPANDED_LINES]:
-        t.append("\n  " + ln, style="dim italic")
+        t.append("\n  " + ln, style=THINKING_STYLE)
     if len(lines) > CARD_EXPANDED_LINES:
-        t.append(f"\n  {glyph(console, '…')} 另 {len(lines) - CARD_EXPANDED_LINES} 行未顯示", style="dim italic")
+        t.append(f"\n  {glyph(console, '…')} 另 {len(lines) - CARD_EXPANDED_LINES} 行未顯示", style=THINKING_STYLE)
     return t
 
 
@@ -567,19 +604,34 @@ class Renderer:
         """一次請求結束的摘要：輪數、token、耗時、上下文佔比。
         （用分隔線 + 一行，不用 Panel：每次請求都印一個框在長對話裡太吵）"""
         u = e.usage or {}
+        t = current_theme()
         line = Text()
-        line.append(self._g("─") * 6, style=ACCENT)
+        dash = self._g("─")
+        for col in t.brand_colors:
+            line.append(dash, style=col)
+        line.append(dash, style=t.brand_colors[-1])
         line.append(" ")
         label = STOP_LABELS.get(e.stop_reason, e.stop_reason)
-        line.append(label, style="bold")
-        line.append(f" · {e.turns} 輪")
+        label_style = {
+            "end_turn": "bold #34d399",
+            "interrupted": "bold #fbbf24",
+            "error": "bold #f43f5e",
+        }.get(e.stop_reason, "bold #fde047")
+        line.append(label, style=label_style)
+        line.append(" · ", style="dim")
+        line.append(f"{e.turns} 輪", style="#a5b4fc")
         if u.get("prompt_tokens") or u.get("completion_tokens"):
-            line.append(f" · {fmt_k(u.get('prompt_tokens', 0))} in / {fmt_k(u.get('completion_tokens', 0))} out")
+            line.append(" · ", style="dim")
+            line.append(fmt_k(u.get("prompt_tokens", 0)), style="#7dd3fc")
+            line.append(" in / ", style="dim")
+            line.append(fmt_k(u.get("completion_tokens", 0)), style="#c084fc")
+            line.append(" out", style="dim")
         dur = fmt_s(e.duration_s)
         if dur:
-            line.append(f" · {dur}")
+            line.append(" · ", style="dim")
+            line.append(dur, style="#94a3b8")
         if e.stop_reason not in ("end_turn", "interrupted"):
-            line.append(f" · {e.stop_reason}", style="yellow")
+            line.append(f" · {e.stop_reason}", style="#fbbf24")
         cur = 0
         if self.context_fn:
             try:
@@ -588,7 +640,9 @@ class Renderer:
                 cur = 0
         window = self.window
         if cur and window:
-            line.append(f" · 上下文 {fmt_k(cur)}/{fmt_k(window)} ")
+            line.append(" · ", style="dim")
+            line.append("上下文 ", style="dim")
+            line.append(f"{fmt_k(cur)}/{fmt_k(window)} ", style="#94a3b8")
             clear_at, summarize_at = (self.thresholds_fn() if self.thresholds_fn else None) or (0, 0)
             line.append_text(usage_bar(self.console, cur, window, width=16,
                                        style=context_level(cur, window, clear_at, summarize_at)))
@@ -739,14 +793,7 @@ class Renderer:
                 self._call_cards[e.id] = card.id
                 self._set_card(card)
             else:
-                line = Text()
-                line.append(self._g("⏺") + " ", style="green")
-                line.append(self._prefix(e.agent) + e.name, style="bold cyan")
-                if summary == BAD_ARGS and "_raw" in e.args:
-                    line.append("(格式錯誤的參數)", style="red")
-                else:
-                    line.append(f"({summary})")
-                self.console.print(line, soft_wrap=True)
+                self.console.print(tool_head(self.console, e.name, e.agent, summary), soft_wrap=True)
             if self.console.is_terminal:
                 self.print_status(inline=True)
         elif isinstance(e, ev.ToolResult):
@@ -804,14 +851,15 @@ class Renderer:
             self._line(f"⚠ {self._prefix(e.agent)}模型輸出陷入重複（{e.channel}{detail}，"
                        f"{e.reason}），已中止這次串流" + (f"：{pattern}" if pattern else ""), "yellow")
         elif isinstance(e, ev.BackgroundJobDone):
-            self._line(f"· 背景工作 {e.job_id} 結束（exit {e.exit_code}）：{e.command}", "dim")
+            self._line(f"· 背景工作 {e.job_id} 結束（exit {e.exit_code}）：{e.command}",
+                       "#34d399" if e.exit_code == 0 else "#fbbf24")
         elif isinstance(e, ev.CompactionStarted):
             what = "清除舊的工具輸出" if e.kind == "clear" else "摘要對話"
             why = "伺服器回報上下文超長，" if e.reason == "overflow" else ""
-            self._line(f"· {why}上下文約 {fmt_k(e.tokens_before)} tokens，{what}中…", "dim")
+            self._line(f"· {why}上下文約 {fmt_k(e.tokens_before)} tokens，{what}中…", "#a78bfa")
         elif isinstance(e, ev.CompactionDone):
             self._line(f"· 上下文已壓縮：{fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)} tokens"
-                       + (f"（{e.detail}）" if e.detail else ""), "dim")
+                       + (f"（{e.detail}）" if e.detail else ""), "#a78bfa")
         elif isinstance(e, ev.HookRan):
             who = f"{e.event} hook {e.name if len(e.name) <= 40 else e.name[:39] + '…'}"
             if e.blocked:
@@ -825,8 +873,12 @@ class Renderer:
             icon = self._g(icon)
             verb = "新增任務" if e.action == "created" else "任務"
             owner = f"（{e.owner}）" if e.owner and e.status == "in_progress" else ""
-            self._line(f"· {self._prefix(e.agent)}{verb} {icon} #{e.task_id} {e.subject}{owner}",
-                       "green" if e.status == "completed" else "dim")
+            task_style = {
+                "completed": "#34d399",
+                "in_progress": "#c084fc",
+                "needs_attention": "#fbbf24",
+            }.get(e.status, "#94a3b8")
+            self._line(f"· {self._prefix(e.agent)}{verb} {icon} #{e.task_id} {e.subject}{owner}", task_style)
             if self.console.is_terminal:
                 self.print_status(inline=True)
         elif isinstance(e, ev.SubagentSpawned):
@@ -859,7 +911,12 @@ class Renderer:
             if dur:
                 bits.append(dur)
             if bits:
-                self._line(f"{self._g('·')} 第 {e.turn + 1} 輪 · " + " · ".join(bits), "grey42")
+                self.end_stream()
+                tline = Text()
+                tline.append(safe(self.console, f"{self._g('·')} "), style="#64748b")
+                tline.append(f"第 {e.turn + 1} 輪", style="#818cf8")
+                tline.append(safe(self.console, " · " + " · ".join(bits)), style="#64748b")
+                self.console.print(tline, soft_wrap=True)
             if self.console.is_terminal:
                 self.print_status(inline=True)
         elif isinstance(e, ev.Error):

@@ -33,7 +33,8 @@ from ..runtime import events as ev
 from ..runtime.agent import Agent
 from ..runtime.loop import INTERRUPTED_NOTE, compact_now
 from ..permission.engine import MODES, MODE_LABELS, mode_table, normalize_mode, parse_rule
-from ..cli.render import ACCENT, Renderer, data_table, fmt_n, kv_table, section
+from ..cli.render import Renderer, data_table, fmt_n, kv_table, safe, section
+from ..cli.theme import current_theme, list_themes, set_theme
 from ..cli.views import (context_grid, context_parts, effective_window, stats_view, status_view, usage_view,
                          window_fact)
 from ..context.session import Session, sessions_dir
@@ -169,7 +170,7 @@ def print_help(console: Console) -> None:
     table.add_column(no_wrap=True)
     table.add_column(overflow="fold")
     for group in sorted({c.group for c in COMMANDS}, key=lambda g: _GROUP_ORDER.get(g, len(_GROUP_ORDER))):
-        table.add_row(Text(GROUP_LABELS.get(group, group), style=f"bold {ACCENT}"), "")
+        table.add_row(Text(GROUP_LABELS.get(group, group), style=f"bold {current_theme().accent}"), "")
         for c in (c for c in COMMANDS if c.group == group):
             usage = Text("  " + c.name, style="bold")
             if c.args:
@@ -1184,6 +1185,36 @@ def cmd_tasks(app: App, args: str) -> Result:
 @command("/session", "", "顯示對話存檔位置", "info")
 def cmd_session(app: App, args: str) -> Result:
     app.console.print(str(app.agent.scope.session.path), soft_wrap=True)
+    return Result()
+
+
+@command("/theme", "[名稱]", "檢視或切換 TUI 配色主題（nebula / sunset / forest / sakura）", "config")
+def cmd_theme(app: App, args: str) -> Result:
+    from .quill import quill
+
+    name = args.strip().lower()
+    if not name:
+        cur = current_theme()
+        app.console.print(Text(f"目前主題：{cur.name}（{cur.label}）", style=f"bold {cur.accent}"))
+        for th in list_themes():
+            mark = safe(app.console, "● ") if th.name == cur.name else safe(app.console, "○ ")
+            row = Text()
+            row.append("  " + mark, style=th.accent if th.name == cur.name else "dim")
+            row.append(f"{th.name:<8}", style=f"bold {th.accent}" if th.name == cur.name else th.accent)
+            for col in th.brand_colors:
+                row.append(safe(app.console, "█"), style=col)
+            row.append(f"  {th.label}", style="dim")
+            app.console.print(row)
+        app.console.print(Text("用 /theme <名稱> 切換，或設環境變數 PENNA_THEME。", style="dim"))
+        return Result()
+    try:
+        th = set_theme(name)
+    except KeyError:
+        names = " / ".join(t.name for t in list_themes())
+        app.console.print(Text(f"未知主題：{name}。可用主題：{names}", style="yellow"))
+        return Result(error=True)
+    app.console.print(quill(app.console.encoding, ascii_style=f"bold {th.accent}"))
+    app.console.print(Text(f"已切換 TUI 主題為 {th.name}（{th.label}）", style=f"bold {th.accent}"))
     return Result()
 
 

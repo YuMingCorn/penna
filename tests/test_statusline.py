@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 from pathlib import Path
 
 import pytest
@@ -238,7 +239,7 @@ def test_renderer_tty_emits_inline_updates_including_subagent_usage():
     assert len(calls) == 5
     raw = out(c)
     assert "\x1b[2K\r" in raw
-    assert "↑5.0k ↓100" in raw
+    assert "↑5.0k ↓100" in re.sub(r"\x1b\[[0-9;]*m", "", raw)     # 兩個數字各有顏色，字本身是連在一起的
 
 
 def test_renderer_non_tty_only_emits_on_done_without_ansi_clear():

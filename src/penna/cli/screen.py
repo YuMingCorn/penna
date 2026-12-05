@@ -52,7 +52,7 @@ from .keymap import (ESC_TIMEOUT_S, add_prompt_bindings, focus_window, hidden_fi
                      set_unhandled_key_hook, strip_continuation)
 from .term import (DECRQM_SYNC, ESU, SyncOutput, flag_cells, is_vt_output, parse_sync_reply, replay_text,
                    set_flag_cells, split_raw_lines, supports_sync, sync_override)
-from .theme import ACCENT
+from .theme import current_theme
 from .tui_state import AppStateStore, unseen
 
 # 第一幀之前只匯入 prompt_toolkit 和這幾個很小的模組：Rich、補全器、Settings 頁的按鍵都等到用到才載入
@@ -82,7 +82,22 @@ WHEEL_ROWS = 3
 WAITING_SHOWN = 2       # 輸入框上方的排隊預覽最多逐則列幾則，其餘合成一列「+N 則待送」
 MUTED = "fg:#9ca3af"
 SPINNER = "·✢✳✶✻✽"     # 活動列的轉圈字元（Claude Code 的那一組），每個計時器 tick 換下一個
-HINT = "Enter 送出 · Esc Enter 換行 · PgUp/PgDn 捲動 · Shift+Tab 模式 · Ctrl-C 中斷 · Ctrl-D 離開"
+HINT_PARTS = (          # 分隔線上的操作提示：(按鍵, 說明)，按鍵用主題的亮色
+    ("Enter", " 送出"),
+    ("Esc Enter", " 換行"),
+    ("PgUp/PgDn", " 捲動"),
+    ("Shift+Tab", " 模式"),
+    ("Ctrl-C", " 中斷"),
+    ("Ctrl-D", " 離開"),
+)
+_MODE_PROMPT_COLORS = {   # 沒列在這裡的模式（含 default）用目前主題的主色
+    "plan": "#c084fc",
+    "acceptEdits": "#34d399",
+    "accept_edits": "#34d399",
+    "bypassPermissions": "#fbbf24",
+    "bypass": "#fbbf24",
+    "dontAsk": "#fb923c",
+}
 
 
 def wrap_fragments(frags: Fragments, width: int) -> list[Fragments]:
@@ -614,6 +629,7 @@ class FullScreen:
         self.take_back: Callable[[], str | None] = lambda: None
         # 現在送出的這一行算不算「主提示送出」。請求執行中打的是中途插話，不進輸入歷史（amain 接上「沒有請求在跑」）
         self.records_history: Callable[[], bool] = lambda: True
+        self.mode_fn: Callable[[], str] | None = None
         self.guard_s = guard_s
         self.clock = clock
         self.question: _Question | None = None
@@ -656,7 +672,7 @@ class FullScreen:
             DynamicContainer(lambda: self._panel_field[1] if self._panel_field is not None else _NO_FIELD),
             ConditionalContainer(Window(FormattedTextControl(self._activity_fragments), height=1),
                                  filter=Condition(self._activity_visible)),
-            Window(FormattedTextControl(self._rule_fragments), height=1, char="─", style="fg:#4b5563",
+            Window(FormattedTextControl(self._rule_fragments), height=1, char="─", style="fg:#334155",
                    align=WindowAlign.RIGHT),
             ConditionalContainer(Window(FormattedTextControl(self._choice_fragments), dont_extend_height=True,
                                         wrap_lines=True),
@@ -870,7 +886,7 @@ class FullScreen:
                 label = cut_cells(label, room)
             else:
                 label, tail = cut_cells(label, width - get_cwidth(head)), ""
-        return [(f"bold fg:{ACCENT}", head), ("", label), ("fg:#6b7280", tail)]
+        return [(f"bold fg:{current_theme().accent}", head), ("", label), ("fg:#6b7280", tail)]
 
     async def _tick(self) -> None:
         """狀態計時器，從第一幀跑到 run() 結束。忙碌時每 TICK_S 看一次狀態列，變了才重繪；閒置時每 IDLE_POLL_S 只看一眼
@@ -943,21 +959,38 @@ class FullScreen:
     def _prompt_fragments(self) -> Fragments:
         q = self.question
         if q is None:
-            return [(f"bold fg:{ACCENT}", "> ")]
+            mode = ""
+            if self.mode_fn is not None:
+                try:
+                    mode = self.mode_fn() or ""
+                except (RuntimeError, AttributeError):
+                    mode = ""
+            color = _MODE_PROMPT_COLORS.get(mode, current_theme().accent)
+            if mode and mode != "default":
+                return [(f"bold fg:{color}", f"[{mode}] > ")]
+            return [(f"bold fg:{color}", "> ")]
         if q.choices:
-            return [("fg:#888888", "選擇 › ")] if not q.free_mode else [("bold", "輸入：")]
-        frags = [("bold", q.prompt.strip() + " ")]
+            return [("fg:#a5b4fc", "選擇 › ")] if not q.free_mode else [("bold fg:#67e8f9", "輸入：")]
+        frags = [("bold fg:#7dd3fc", q.prompt.strip() + " ")]
         if q.default:
-            frags.append(("fg:#888888", f"[{q.default}] "))
+            frags.append(("fg:#94a3b8", f"[{q.default}] "))
         return frags
 
     def _rule_fragments(self) -> Fragments:
         if not self.transcript.at_bottom():
             i, n = self.transcript.position()
-            return [("fg:#e5c07b", f" {self._scrolled_rule(i, n)} ")]
+            return [("bold bg:#78350f fg:#fef08a", f" {self._scrolled_rule(i, n)} ")]
+        t = current_theme()
         if self.notice:
-            return [("fg:#9ca3af", f" {self.notice} ")]
-        return [("fg:#6b7280", f" {HINT} ")]
+            return [(f"bold bg:{t.highlight_bg} fg:{t.highlight_fg}", f" {self.notice} ")]
+        frags: Fragments = [("", " ")]
+        for idx, (key, desc) in enumerate(HINT_PARTS):
+            if idx:
+                frags.append(("fg:#475569", " · "))
+            frags.append((f"fg:{t.highlight_fg}", key))
+            frags.append(("fg:#64748b", desc))
+        frags.append(("", " "))
+        return frags
 
     def _scrolled_rule(self, i: int, n: int) -> str:
         """捲在上面時分隔線的字，永遠只佔一列：放不下就先丟操作提示，再丟「有新輸出」，最後才截短「↑ 第 i / N 行」。"""
@@ -982,16 +1015,30 @@ class FullScreen:
         q = self.question
         if q is None:
             return []
-        out: Fragments = [("bold", q.prompt.strip() + "\n")]
+        t = current_theme()
+        out: Fragments = [(f"bold fg:{t.highlight_fg}", q.prompt.strip() + "\n")]
         for i, ch in enumerate(q.choices):
             on = i == q.index and not q.free_mode
             desc = f" — {ch.description}" if ch.description else ""
-            out.append(("reverse" if on else "", f"{'❯ ' if on else '  '}[{ch.key}] {ch.label}{desc}\n"))
+            if on:
+                out.append((f"bold bg:{t.highlight_bg} fg:{t.highlight_fg}", "❯ "))
+                out.append((f"bold bg:{t.highlight_bg} fg:#fde047", f"[{ch.key}]"))
+                out.append((f"bold bg:{t.highlight_bg} fg:#f8fafc", f" {ch.label}"))
+                if desc:
+                    out.append((f"bg:{t.highlight_bg} fg:{t.secondary}", desc))
+                out.append(("", "\n"))
+            else:
+                out.append(("", "  "))
+                out.append((f"fg:{t.secondary}", f"[{ch.key}]"))
+                out.append(("", f" {ch.label}"))
+                if desc:
+                    out.append(("fg:#64748b", desc))
+                out.append(("", "\n"))
         if q.free_mode:
             hint = "輸入內容後按 Enter · Esc 回到選單"
         else:
             hint = "↑/↓ 移動 · Enter 確認 · 直接按選項鍵" + (" · : 自由輸入" if q.allow_free_text else "") + " · Esc 取消"
-        out.append(("fg:#888888", hint))
+        out.append(("fg:#64748b", hint))
         return out
 
     def _compute_status(self) -> Fragments:
@@ -1197,9 +1244,16 @@ class FullScreen:
     def echo_prompt(self, text: str) -> None:
         """把一行輸入寫進對話紀錄，樣子是 `> 行`。直接打的行送出時馬上寫；排著的行輪到時由 InputRouter.show_consumed 寫。"""
         from rich.text import Text
+        t = current_theme()
+        bar = "▎"
+        try:   # 印不出這個字元的終端機（cp950 等）改用 |；不匯入 render.py，它會連 runtime 一起載入
+            bar.encode(self.console.encoding)
+        except (UnicodeEncodeError, LookupError):
+            bar = "|"
         echo = Text("\n")
-        echo.append("> ", style=f"bold {ACCENT}")
-        echo.append(text)
+        echo.append(bar, style=t.echo_bar)
+        echo.append("> ", style=f"bold {t.highlight_fg}")
+        echo.append(text, style="bold")
         self.console.print(echo, soft_wrap=True)
 
     def _deliver(self, line: str | None) -> None:

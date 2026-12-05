@@ -3,7 +3,7 @@
 PAGE = """<!doctype html>
 <html lang="zh-Hant"><head><meta charset="utf-8"><title>penna</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="data:,">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='85%25' y1='10%25' x2='20%25' y2='80%25'%3E%3Cstop offset='0%25' stop-color='%2367e8f9'/%3E%3Cstop offset='30%25' stop-color='%2338bdf8'/%3E%3Cstop offset='60%25' stop-color='%236366f1'/%3E%3Cstop offset='85%25' stop-color='%23a855f7'/%3E%3Cstop offset='100%25' stop-color='%23ec4899'/%3E%3C/linearGradient%3E%3ClinearGradient id='n' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%23fef08a'/%3E%3Cstop offset='55%25' stop-color='%23facc15'/%3E%3Cstop offset='100%25' stop-color='%23d97706'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cg transform='translate(64 0) scale(-1 1)'%3E%3Cpath d='M56 8C42 10 28 20 20 36l-3 7 6 3 6-4c11-7 19-16 23-24l-7 2 5-6c3-3 5-5 6-6z' fill='url(%23g)'/%3E%3Cpath d='M51 13L21 43' stroke='%23f0f9ff' stroke-width='2.4' stroke-linecap='round' opacity='.9'/%3E%3Cpath d='M17 43l5 3-3 4-5-3z' fill='%23cbd5e1'/%3E%3Cpath d='M14 47l5 3-11 8z' fill='url(%23n)'/%3E%3C/g%3E%3C/svg%3E">
 <style>
 :root{--fg:#1f2328;--muted:#656d76;--line:#d0d7de;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--warn:#9a6700;--bad:#cf222e}
 *{box-sizing:border-box}

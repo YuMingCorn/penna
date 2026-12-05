@@ -50,7 +50,7 @@ def _ask_trust(console: Console, root: Path, risks: WorkspaceRiskSummary, input_
     from rich.text import Text
 
     from .render import safe
-    from .theme import ACCENT
+    from .theme import current_theme
 
     body = Text(f"你是否信任這個專案資料夾？\n\n  {safe(console, str(root))}\n\n"
                 "它帶有下列設定，信任後 penna 才會執行或採用：\n")
@@ -58,7 +58,7 @@ def _ask_trust(console: Console, root: Path, risks: WorkspaceRiskSummary, input_
     body.append("\n  [1 / y] 信任並記住（寫入使用者層的 trust.json）\n"
                 "  [2 / s] 僅本次對話信任\n"
                 "  [3 / n] 不信任（預設）：以受限模式繼續，略過上面這些；聊天、讀寫檔案、說明檔與 Skill 照常")
-    console.print(Panel(body, title="工作區信任確認 · penna", border_style=ACCENT, expand=False,
+    console.print(Panel(body, title="工作區信任確認 · penna", border_style=current_theme().accent, expand=False,
                         padding=(1, 2)))
     try:
         console.print("請選擇 [1/y, 2/s, 3/n]（預設 3）：", end="")

@@ -466,6 +466,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     if screen is not None:
         router.attach_screen(screen)   # 接上時一併取走啟動期間打的行（見 FullScreen.take_pending）
         screen.records_history = lambda: interrupter.request is None   # 請求執行中送出的是插話，不記進輸入歷史
+        screen.mode_fn = lambda: agent.config.mode                     # 輸入提示符號依權限模式變色
     try:
         name, _, _ = await asyncio.gather(agent.scope.model.resolve_name(), agent.scope.model.probe_context_window(),
                                           settle_other_nodes(agent))
