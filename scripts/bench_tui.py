@@ -900,10 +900,10 @@ class _Pty:
             except Exception:  # noqa: BLE001  程序被結束時 read 可能丟別的例外
                 return
             self.bytes += len(data)
-            if self.answer_cpr and "[6n" in data:   # 像真的終端機一樣回答游標位置查詢；不回答的話 conhost 會等它逾時
-                self.cpr_replies += data.count("[6n")
-                for _ in range(data.count("[6n")):
-                    self.proc.write("[1;1R")
+            if self.answer_cpr and "\x1b[6n" in data:   # 像真的終端機一樣回答游標位置查詢；不回答的話 conhost 會等它逾時
+                self.cpr_replies += data.count("\x1b[6n")
+                for _ in range(data.count("\x1b[6n")):
+                    self.proc.write("\x1b[1;1R")
             if self.keep:
                 self.text.append(data)
 
@@ -1294,12 +1294,11 @@ def importtime_report() -> dict:
 
 
 def _child_probe(out_path: str) -> None:
-    Path(out_path).write_text(json.dumps(probe_sync_output()), encoding="utf-8")
+    Path(out_path).write_text(json.dumps(probe_sync_output()), encoding="utf-8")   # 寬度探測要真的終端機：壓測替身一律回 1;1
 
 
-def probe_sync_output(timeout: float = 0.5) -> dict:
-    """送 DECRQM（ESC [ ? 2026 $ p），讀終端機的回覆 ESC [ ? 2026 ; N $ y。N=1/2 支援，0/4 或沒回覆不支援。"""
-    query = "\x1b[?2026$p\x1b[c"      # 後面接 DA1：任何終端機都會回 DA1，收到 DA1 還沒收到 DECRQM 就是不支援
+def _term_query(query: str, done: str, timeout: float = 0.5) -> str:
+    """把終端機切到 raw 模式，送出 query，讀回覆直到符合正規式 done 或逾時。回傳讀到的原始字串。"""
     got = ""
     if sys.platform == "win32":
         import ctypes
@@ -1319,7 +1318,7 @@ def probe_sync_output(timeout: float = 0.5) -> dict:
             while time.time() < end:
                 while msvcrt.kbhit():
                     got += msvcrt.getwch()
-                if re.search(r"\x1b\[\?[\d;]*c", got):
+                if re.search(done, got):
                     break
                 time.sleep(0.01)
         finally:
@@ -1340,15 +1339,52 @@ def probe_sync_output(timeout: float = 0.5) -> dict:
                 r, _, _ = select.select([fd], [], [], 0.02)
                 if r:
                     got += os.read(fd, 1024).decode(errors="replace")
-                    if re.search(r"\x1b\[\?[\d;]*c", got):
+                    if re.search(done, got):
                         break
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return got
+
+
+def probe_sync_output(timeout: float = 0.5) -> dict:
+    """送 DECRQM（ESC [ ? 2026 $ p），讀終端機的回覆 ESC [ ? 2026 ; N $ y。N=1/2 支援，0/4 或沒回覆不支援。"""
+    da1 = r"\x1b\[\?[\d;]*c"
+    # 後面接 DA1：任何終端機都會回 DA1，收到 DA1 還沒收到 DECRQM 就是不支援
+    got = _term_query("\x1b[?2026$p\x1b[c", da1, timeout)
     m = re.search(r"\x1b\[\?2026;(\d)\$y", got)
     state = int(m[1]) if m else None
     return {"raw_reply": got.encode("unicode_escape").decode(), "decrqm_2026": state,
-            "supported": state in (1, 2), "got_da1": bool(re.search(r"\x1b\[\?[\d;]*c", got)),
+            "supported": state in (1, 2), "got_da1": bool(re.search(da1, got)),
             "term_program": os.environ.get("TERM_PROGRAM", ""), "wt_session": bool(os.environ.get("WT_SESSION"))}
+
+
+# Emoji 與寬字元：終端機實際畫幾格，對照 prompt_toolkit（逐 code point 加總）、wcwidth 與 Rich 的算法
+WIDTH_SAMPLES = {
+    "ascii": "A", "cjk": "中", "emoji": "\U0001F44D", "skin_tone": "\U0001F44D\U0001F3FD",
+    "zwj": "\U0001F469‍\U0001F4BB", "flag": "\U0001F1F9\U0001F1FC", "vs16": "⚠️",
+    "no_vs16": "⚠", "heart_vs16": "❤️", "keycap": "1️⃣",
+    "combining": "é", "halfwidth_kana": "ｱ",
+}
+
+
+def probe_widths(timeout: float = 0.5) -> dict:
+    """每個樣本從第 1 欄印出，接著送 CPR（ESC [ 6 n），終端機回報游標欄位，欄位減 1 就是它畫的格數。
+    只在真的終端機有意義（probe 子命令）；ConPTY 壓測替身對 CPR 一律回 1;1。"""
+    from prompt_toolkit.utils import get_cwidth
+    from rich.cells import cell_len
+    from wcwidth import wcswidth
+
+    out: dict = {}
+    for name, text in WIDTH_SAMPLES.items():
+        got = _term_query("\r\x1b[2K" + text + "\x1b[6n", r"\x1b\[\d+;\d+R", timeout)
+        m = re.search(r"\x1b\[\d+;(\d+)R", got)
+        out[name] = {"codepoints": " ".join(f"U+{ord(c):04X}" for c in text),
+                     "terminal": int(m[1]) - 1 if m else None,
+                     "prompt_toolkit": sum(get_cwidth(c) for c in text),
+                     "wcwidth": wcswidth(text), "rich": cell_len(text)}
+    sys.stdout.write("\r\x1b[2K")
+    sys.stdout.flush()
+    return out
 
 
 def probe_conpty() -> dict:
@@ -1407,7 +1443,7 @@ def main(argv: list[str] | None = None) -> None:
         _child_probe(a.args[0])
         return
     if a.what == "probe":
-        print(json.dumps(probe_sync_output(), ensure_ascii=False, indent=2))
+        print(json.dumps({**probe_sync_output(), "widths": probe_widths()}, ensure_ascii=False, indent=2))
         return
     res: dict = {"env": environment()}
     todo = ["micro", "render", "conpty", "probe_conpty", "startup", "importtime"] if a.what == "all" else [a.what]
