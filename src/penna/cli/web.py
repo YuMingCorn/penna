@@ -437,7 +437,7 @@ class WebApp:
         finally:
             gone.cancel()
             if not task.done():
-                task.cancel()   # 也會取消正在等的確認對話框
+                task.cancel()
             try:
                 await task
             except (asyncio.CancelledError, ConnectionError):

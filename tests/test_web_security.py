@@ -1,5 +1,3 @@
-"""penna web 的安全行為：回答的型別、重複的確認編號、檔案名稱與大小、上傳的稽核與清理、連線與逾時。"""
-
 from __future__ import annotations
 
 import asyncio
