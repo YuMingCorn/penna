@@ -116,7 +116,7 @@
 - 對話存檔：`src/penna/context/session.py::Session`。程式當掉後，`Session.load` 會切掉寫到一半的最後一行，並把沒完成的工具呼叫補上結果（`src/penna/context/session.py::Recovery`）。
 - 記憶：`src/penna/context/memory.py::resolve_layout` 決定記憶資料夾的位置。`memory_select` 開啟時（local 模型預設開啟），`src/penna/context/memory.py::select_relevant_memories` 在每次請求開始時挑出相關的記憶。
 - 壓縮：`src/penna/context/compact.py::CompactionConfig` 有兩個門檻。第 1 層 `clear_old_tool_outputs` 清除較舊的工具輸出；第 2 層 `summarize` 請模型摘要較早的對話。門檻的算法見「要改 X，先讀 Y」的壓縮那一列。
-- 系統提示：`src/penna/context/prompt.py::system_blocks`。
+- 系統提示：`src/penna/context/prompt.py::static_system_blocks`。
 - 專案說明與 Skill：`src/penna/context/project.py::ProjectContext`。
 
 ## 路線二：由下而上（從工具函式到 TUI）
@@ -168,7 +168,7 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 - `src/penna/task/store.py::TaskStore`：待辦清單，存在 `.agent/tasks/<清單名稱>/`，每個任務一個 JSON 檔，多個 agent 共用。`src/penna/task/runner.py::BackgroundTaskRunner`：背景工作的狀態機（pending → running → completed、failed 或 killed）。
 - `src/penna/context/settings.py`：`Settings`、`load_settings`。
 - `src/penna/model/sampling.py`：取樣參數（`temperature`、`top_p` 等）。值依「全域 < 節點 < 角色」疊加。
-- `src/penna/runtime/trace.py`：`Trace`、`src/penna/runtime/trace.py::TracedModel`。
+- `src/penna/runtime/trace.py`：`Trace`、`src/penna/runtime/trace.py::TracedAuxModel`。
 - `src/penna/context/memory.py`、`src/penna/context/prompt.py`：記憶資料夾與系統提示。
 
 往上之前，你應該能回答：兩個 `.env` 檔設了同一個變數時，哪一個贏？三層 `settings.json` 設了同一個鍵時，哪一層贏？（答案在 `src/penna/context/config.py::load_env` 與 `src/penna/context/settings.py` 開頭的說明。）
@@ -232,9 +232,9 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 | 改模型錯誤的說明文字 | `src/penna/model/client.py::explain_model_error` | `tests/test_model_error_text.py::test_each_failure_gets_advice_and_keeps_the_details`、`tests/test_error_text_secrets.py` |
 | 新增一種事件 | `src/penna/runtime/events.py::Event`；畫面在 `src/penna/cli/render.py::Renderer` 處理它 | `tests/test_prune_characterization_events.py::test_event_type_names_are_pinned`、`tests/test_run_record_events.py` |
 | 改對話存檔的格式或當機後的復原 | `src/penna/context/session.py::Session`、`src/penna/context/session.py::Recovery` | `tests/test_session_wal.py`、`tests/test_sigkill_recovery.py`、`tests/test_prove_persistence.py` |
-| 改執行上限（時間、並發、深度） | `src/penna/runtime/agent.py::RunConfig`、`src/penna/runtime/agent.py::DEFAULT_TOOL_TIMEOUT`、`src/penna/runtime/limits.py::RunLimits` | `tests/test_concurrency_limits.py`、`tests/test_concurrency_bounds.py`、`tests/test_limits.py` |
+| 改執行上限（時間、並發、深度） | `src/penna/runtime/agent.py::RunConfig`、`src/penna/runtime/agent.py::DEFAULT_TOOL_TIMEOUT_S`、`src/penna/runtime/limits.py::RunLimits` | `tests/test_concurrency_limits.py`、`tests/test_concurrency_bounds.py`、`tests/test_limits.py` |
 | 改記憶的位置或挑選方式 | `src/penna/context/memory.py::resolve_layout`、`src/penna/context/memory.py::select_relevant_memories` | `tests/test_auto_memory.py`、`tests/test_memory_select_switch.py`、`tests/test_props_memory.py` |
-| 改系統提示 | `src/penna/context/prompt.py::system_blocks`、`src/penna/context/prompt.py::mode_blocks` | `tests/test_request_prefix.py::test_system_blocks_end_with_deferred_catalog_then_mode_blocks`、`tests/test_profiles.py` |
+| 改系統提示 | `src/penna/context/prompt.py::static_system_blocks`、`src/penna/context/prompt.py::mode_blocks` | `tests/test_request_prefix.py::test_system_blocks_end_with_deferred_catalog_then_mode_blocks`、`tests/test_profiles.py` |
 | 改子 agent | `src/penna/task/subagent.py::agent_tool`、`src/penna/runtime/agent.py::Agent.spawn_child`、`src/penna/runtime/agent.py::ChildSpec` | `tests/test_p0_task_and_subagent.py`、`tests/test_props_runtime_task.py`、`tests/test_concurrency_limits.py` |
 | 改 MCP 伺服器的連線 | `src/penna/tools/mcp.py::MCPManager`、`src/penna/tools/mcp.py::MCPClient` | `tests/test_tool_search_and_mcp.py::test_mcp_client_end_to_end`、`tests/test_mcp_process_tree.py` |
 | 改 `penna web` | `src/penna/cli/web.py::WebApp`、`src/penna/cli/web_page.py` | `tests/test_web.py`、`tests/test_web_security.py`、`tests/test_props_cli_web.py` |

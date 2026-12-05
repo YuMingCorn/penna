@@ -267,7 +267,7 @@
         <li>對話存檔：<code>src/penna/context/session.py::Session</code>。<code>Session.load</code> 會切掉寫到一半的最後一行，並為沒有結果的工具呼叫補上結果（<code>src/penna/context/session.py::Recovery</code>）。</li>
         <li>記憶：<code>src/penna/context/memory.py::resolve_layout</code> 決定記憶資料夾的位置；<code>memory_select</code> 開啟時，<code>src/penna/context/memory.py::select_relevant_memories</code> 在請求開始時挑出相關的記憶。</li>
         <li>壓縮：<code>src/penna/context/compact.py::CompactionConfig</code> 有兩個門檻。第 1 層 <code>src/penna/context/compact.py::clear_old_tool_outputs</code> 清除較舊的工具輸出；第 2 層 <code>src/penna/context/compact.py::summarize</code> 請模型摘要較早的對話。</li>
-        <li>系統提示：<code>src/penna/context/prompt.py::system_blocks</code>。專案說明與 Skill：<code>src/penna/context/project.py::ProjectContext</code>。</li>
+        <li>系統提示：<code>src/penna/context/prompt.py::static_system_blocks</code>。專案說明與 Skill：<code>src/penna/context/project.py::ProjectContext</code>。</li>
       </ul>
     </section>
 

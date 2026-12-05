@@ -1,7 +1,7 @@
-"""Check that the code references in README*.md and docs/*.md still point at real code.
+"""Check that the code references in README*.md, docs/*.md and docs/*.html still point at real code.
 
-    python scripts/check_doc_refs.py            check README*.md and docs/*.md; exit 1 on a broken reference
-    python scripts/check_doc_refs.py FILE...    check only these Markdown files
+    python scripts/check_doc_refs.py            check README*.md, docs/*.md and docs/*.html; exit 1 on a broken reference
+    python scripts/check_doc_refs.py FILE...    check only these files (.md or .html)
 
 What it checks, inside backticks and fenced code blocks:
     a repo path such as `src/penna/runtime/loop.py` or `tests/test_props_*.py` must exist (a * must match a file);
@@ -15,6 +15,7 @@ It also checks that every relative Markdown link target exists.
 from __future__ import annotations
 
 import argparse
+import html
 import ast
 import re
 import sys
@@ -35,6 +36,7 @@ TEST_FILE = re.compile(r"(?<![\w./~-])(test_\w+\.py(?:::[\w.]+)?)")
 LINE_NUMBER = re.compile(r"\.\w+:\d+\b")
 LINE_REF = re.compile(r"(?<![\w./~-])(?!(?:src|scripts|tests|docs|\.githooks|verify-penna)/)([\w-]+(?:/[\w-]+)*\.py:\d+)\b")
 LINK = re.compile(r"\]\(([^)\s]+)\)")
+CODE_TAG = re.compile(r"<code>(.*?)</code>", re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -45,7 +47,8 @@ class Problem:
     why: str
 
     def __str__(self) -> str:
-        return f"{self.doc.relative_to(ROOT).as_posix()}:{self.line}: `{self.text}` {self.why}"
+        shown = self.doc.relative_to(ROOT) if self.doc.is_relative_to(ROOT) else self.doc
+        return f"{shown.as_posix()}:{self.line}: `{self.text}` {self.why}"
 
 
 def _members(body: list[ast.stmt]) -> dict[str, ast.AST]:
@@ -153,9 +156,13 @@ def check_doc(doc: Path) -> tuple[int, list[Problem]]:
     def line_of(pos: int) -> int:
         return text.count("\n", 0, pos) + 1
 
-    chunks = [(m.start(), m.group(0)) for m in FENCE.finditer(text)]
-    prose = FENCE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
-    chunks += [(m.start(1), m.group(1)) for m in SPAN.finditer(prose)]
+    if doc.suffix == ".html":
+        chunks = [(m.start(1), html.unescape(m.group(1))) for m in CODE_TAG.finditer(text)]
+        prose = ""
+    else:
+        chunks = [(m.start(), m.group(0)) for m in FENCE.finditer(text)]
+        prose = FENCE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+        chunks += [(m.start(1), m.group(1)) for m in SPAN.finditer(prose)]
     for start, chunk in chunks:
         for regex, check in ((PATH, check_path), (SHORT, check_short), (TEST_FILE, check_test_file),
                              (DOTTED, check_dotted), (LINE_REF, check_line_ref)):
@@ -178,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("docs", nargs="*", type=Path)
     args = ap.parse_args(argv)
-    docs = [d.resolve() for d in args.docs] or sorted([*ROOT.glob("README*.md"), *ROOT.glob("docs/*.md")])
+    docs = [d.resolve() for d in args.docs] or sorted([*ROOT.glob("README*.md"), *ROOT.glob("docs/*.md"), *ROOT.glob("docs/*.html")])
     total, problems = 0, []
     for doc in docs:
         count, found = check_doc(doc)
