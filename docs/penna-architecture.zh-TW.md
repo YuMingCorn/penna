@@ -132,7 +132,7 @@
 這個結構由 `tests/test_architecture_layers.py` 守住：
 
 - `tests/test_architecture_layers.py::SUBPACKAGE_LAYERS_TOP_FIRST` 定義子套件由上到下的順序。
-- `tests/test_architecture_layers.py::UPWARD_IMPORT_EXCEPTIONS` 列出所有允許的「往上匯入」，（0.0.193 時共 29 筆，其中 15 筆指向 `runtime.events` 或 `runtime.limits`）。新增往上匯入而沒有登記，測試會失敗。
+- `tests/test_architecture_layers.py::UPWARD_IMPORT_EXCEPTIONS` 列出所有允許的「往上匯入」（0.0.193 時共 29 筆，其中 15 筆指向 `runtime.events` 或 `runtime.limits`）。新增往上匯入而沒有登記，測試會失敗。
 - `tests/test_architecture_layers.py::test_top_level_imports_never_form_a_module_cycle` 確保模組之間不會出現匯入時的循環。
 
 在函式裡面延後執行的匯入（deferred import）會形成 4 個執行期的模組循環，例如 `runtime.agent`、`runtime.loop`、`task.subagent` 三者。這 4 個循環登記在 `tests/test_architecture_layers.py::RUNTIME_MODULE_CYCLES`；出現第 5 個，`tests/test_architecture_layers.py::test_module_cycles_including_deferred_imports_are_exactly_the_known_clusters` 就會失敗。
@@ -164,7 +164,8 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 
 - `src/penna/context/config.py`：`Config`、`CONFIG_SPECS`、`src/penna/context/config.py::PROFILE_REGISTRY`（local 與 frontier 模型的預設值表）、`src/penna/context/config.py::user_config_dir`（`~/.penna`，`PENNA_HOME` 可改位置）。
 - `src/penna/context/compact.py`：`CompactionConfig`、`src/penna/context/compact.py::estimate_tokens`。
-- `src/penna/tools/base.py`：`Tool`、`ToolContext`、`ToolOutput`、`ToolRegistry`。一個工具就是名稱、說明、JSON Schema 與一個 async 函式。
+- `src/penna/tools/base.py`：`Tool`、`ToolContext`、`ToolOutput`、`ToolRegistry`。一個工具有送給模型的名稱、說明與參數的 JSON Schema，一個執行函式 `run`，以及 penna 自己用的欄位，例如 `kind`、`read_only`、`timeout_s`、`defer`。
+- `src/penna/task/store.py::TaskStore`：待辦清單，存在 `.agent/tasks/<清單名稱>/`，每個任務一個 JSON 檔，多個 agent 共用。`src/penna/task/runner.py::BackgroundTaskRunner`：背景工作的狀態機（pending → running → completed、failed 或 killed）。
 - `src/penna/context/settings.py`：`Settings`、`load_settings`。
 - `src/penna/model/sampling.py`：取樣參數（`temperature`、`top_p` 等）。值依「全域 < 節點 < 角色」疊加。
 - `src/penna/runtime/trace.py`：`Trace`、`src/penna/runtime/trace.py::TracedModel`。
@@ -194,9 +195,9 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 
 往上之前，你應該能回答：一個唯讀的工具呼叫為什麼能在模型還沒說完時就開始執行？取消請求時，已經開始的工具會怎樣？
 
-### 第 4 到 9 層：介面（cli）
+### 最上層：介面（cli）
 
-`cli` 在最上面。它依賴所有其他子套件，其他子套件都不匯入它（`tests/test_architecture_layers.py::test_domain_layers_never_import_cli`）。
+`cli` 子套件在最上面。它的模組分布在第 0 層到第 9 層：小零件在下面，`cli.app` 在最頂端。它依賴所有其他子套件，其他子套件都不匯入它（`tests/test_architecture_layers.py::test_domain_layers_never_import_cli`）。
 
 - 小零件：`src/penna/cli/theme.py`（配色）、`src/penna/cli/keymap.py`（按鍵）、`src/penna/cli/term.py`（終端機能力）、`src/penna/cli/tui_state.py::AppStateStore`（畫面狀態）。
 - 畫面：`src/penna/cli/screen.py::FullScreen`、`src/penna/cli/render.py::Renderer`、`src/penna/cli/render.py::status_line`、`src/penna/cli/views.py`。
@@ -247,8 +248,9 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 | `scripts/verify.py` | `python scripts/verify.py`（改程式時）；`python scripts/verify.py --full`（合併前） | 快速模式先跑 penna-lint，再用 pytest-testmon 只跑受影響的測試；改到 `src/penna/cli/` 時也跑 `tests/terminal/`。`--full` 平行跑全部測試，再跑 `verify-penna/run_all.sh` 的 `--selftest` 與 `--post-deploy`。`--full` 需要 bash（Windows 上用 Git Bash）。`verify-penna` 的這兩項檢查不需要真的模型伺服器：`--post-deploy` 自己啟動一個用假模型的 `penna web`。 |
 | `scripts/penna_lint.py` | `python scripts/penna_lint.py` | 用 AST 找已知的錯誤類型，例如沒寫 `encoding=` 的文字讀寫。舊的違規列在 `scripts/penna_lint_allowlist.txt`。結果必須是 `0 new, 0 stale`：新增違規或允許清單裡有已修好的項目都會失敗。`--list-rules` 列出每條規則與它要抓的錯誤。 |
 | `tests/test_architecture_layers.py` | `python -m pytest tests/test_architecture_layers.py` | 匯入方向與耦合：沒登記的往上匯入、模組之間的匯入循環、子套件 `cli` 被下層匯入、模組讀取別的模組的私有名稱或改寫別的模組的全域變數。 |
-| Hypothesis 性質測試 | `tests/test_props_*.py`、`tests/test_prove_*.py` | 用大量產生的輸入檢查不變式，例如「同一個路徑不論怎麼寫，deny 規則都給出同一個判定」（`tests/test_prove_permission.py::test_deny_rule_gives_one_verdict_for_every_spelling_of_the_same_path`）。設定固定隨機來源（`derandomize=True`），每次跑的例子相同。找到的反例用 `@example` 釘在測試上；不要用 `@seed`。 |
-| `scripts/bump_version.py` 與 `.githooks/pre-commit` | `git config core.hooksPath .githooks`（每個 clone 一次）；`python scripts/bump_version.py "說明"` | 改到 `src/penna/` 的 commit 必須升版並在 `CHANGELOG.md` 加一筆，否則 pre-commit 拒絕。pre-commit 也對暫存的檔案跑 `penna_lint.py --staged`。 |
+| Hypothesis 性質測試 | `tests/test_props_*.py` | 用大量產生的輸入檢查不變式，例如「受保護的檔案不論路徑怎麼寫，每一種權限模式都一樣對待它」（`tests/test_props_permission.py::test_every_mode_treats_a_protected_file_the_same_whatever_its_spelling`）。設定固定隨機來源（`derandomize=True`），每次跑的例子相同。找到的反例用 `@example` 釘在測試上；不要用 `@seed`。 |
+| 窮舉測試 | `tests/test_prove_*.py` | 在小的有限範圍裡列出所有組合，逐一檢查，例如每一種權限模式與規則的組合（`tests/test_prove_permission.py::test_deny_beats_ask_beats_allow_for_every_mode_and_rule_combination`）。 |
+| `scripts/bump_version.py` 與 `.githooks/pre-commit` | `git config core.hooksPath .githooks`（每個 clone 一次）；`python scripts/bump_version.py "說明"` | 改到 `src/penna/` 而沒有升版的 commit，pre-commit 會拒絕。`bump_version.py` 升版時同時在 `CHANGELOG.md` 加一筆說明。pre-commit 也對暫存的檔案跑 `penna_lint.py --staged`。 |
 | `scripts/coupling_report.py` | `python scripts/coupling_report.py` | 子套件之間的匯入矩陣、匯入循環、延後匯入。它只報告，不會失敗；規則由 `tests/test_architecture_layers.py` 執行。 |
 | `scripts/check_doc_refs.py` | `python scripts/check_doc_refs.py` | README 與 `docs/` 裡寫到的路徑、`路徑::符號` 與 `penna.模組.符號` 是否還存在；也擋下寫了行號的參照。 |
 
@@ -262,4 +264,4 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 PYTHONUTF8=1 PYTHONPATH=src python docs/penna-architecture-demo.py <一個空的暫存資料夾>
 ```
 
-輸出會逐輪印出模型看到什麼、哪些 hook 執行了、產生了哪些事件，最後列出磁碟上留下的檔案。[penna-architecture.html](penna-architecture.html) 的最後一條路線逐步解說這次執行。
+輸出會逐輪印出模型看到什麼、哪些 hook 執行了、產生了哪些事件，最後列出磁碟上留下的檔案。[penna-architecture-six-subsystems.html](penna-architecture-six-subsystems.html) 第 8 節逐步解說這次執行，其他各節說明任務、對話存檔、記憶與 hook 的細節。

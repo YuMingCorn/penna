@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>penna 架構導讀：兩條閱讀路線</title>
+<style>
+  :root {
+    --bg: #fbfbf9; --fg: #1f2328; --muted: #5d6670; --line: #d0d4d9; --box: #ffffff;
+    --accent: #1f6feb; --accent-bg: #e8f0fe; --seen: #f2f4f6; --code-bg: #f0f1f3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16181c; --fg: #e6e8eb; --muted: #9aa3ad; --line: #3a3f46; --box: #1f2227;
+      --accent: #6ea8fe; --accent-bg: #1c2b44; --seen: #23262c; --code-bg: #2a2e35;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.65 system-ui, "Noto Sans TC", "Microsoft JhengHei", sans-serif; }
+  header, main { max-width: 1180px; margin: 0 auto; padding: 0 20px; }
+  header { padding-top: 24px; }
+  h1 { font-size: 1.5rem; margin: 0 0 6px; }
+  h2 { font-size: 1.2rem; margin: 0 0 10px; }
+  p { margin: 0 0 10px; }
+  .lead { color: var(--muted); margin-bottom: 16px; }
+  code { font: 0.86em/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+  a { color: var(--accent); }
+  .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .tabs button, .nav button { font: inherit; border: 1px solid var(--line); background: var(--box); color: var(--fg); border-radius: 6px; padding: 6px 14px; cursor: pointer; }
+  .tabs button[aria-selected="true"] { border-color: var(--accent); background: var(--accent-bg); font-weight: 600; }
+  .nav { display: flex; align-items: center; gap: 10px; margin: 0 0 14px; flex-wrap: wrap; }
+  .nav button:disabled { opacity: 0.4; cursor: default; }
+  .nav .count { color: var(--muted); min-width: 6em; }
+  .nav .hint { color: var(--muted); font-size: 0.9em; }
+  .layout { display: grid; grid-template-columns: minmax(300px, 5fr) 6fr; gap: 24px; align-items: start; padding-bottom: 40px; }
+  @media (max-width: 860px) { .layout { grid-template-columns: 1fr; } }
+  .diagram { display: flex; flex-direction: column; align-items: stretch; gap: 0; }
+  .box { border: 1px solid var(--line); background: var(--box); border-radius: 8px; padding: 8px 12px; transition: opacity 0.25s, border-color 0.25s, background 0.25s; }
+  .box .name { font-weight: 600; }
+  .box .sub { color: var(--muted); font-size: 0.86em; }
+  .box.current { border: 2px solid var(--accent); background: var(--accent-bg); }
+  .off { opacity: 0; visibility: hidden; }
+  .arrow { text-align: center; color: var(--muted); font-size: 0.82em; padding: 3px 0; transition: opacity 0.25s; }
+  .arrow::before { content: "↓ "; color: var(--fg); font-size: 1.1em; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .row .arrow::before { content: "⇅ "; }
+  .band { border: 1px solid var(--line); background: var(--box); border-radius: 8px; padding: 8px 10px; margin-top: 8px; transition: opacity 0.25s; }
+  .band.current { border: 2px solid var(--accent); background: var(--accent-bg); }
+  .band .name { font-weight: 600; margin-bottom: 4px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+  .chips code { font-size: 0.78em; }
+  .bands { display: flex; flex-direction: column-reverse; }
+  .ring { text-align: center; font-size: 0.9em; }
+  .step h2 .num { color: var(--muted); font-weight: 400; margin-right: 6px; }
+  .step dl { margin: 0; }
+  .step dt { font-weight: 600; margin-top: 10px; }
+  .step dd { margin: 2px 0 0 0; }
+  .step ol, .step ul { margin: 4px 0 8px; padding-left: 1.4em; }
+  .step li { margin: 2px 0; }
+  .ask { border-left: 3px solid var(--accent); padding: 6px 10px; background: var(--seen); margin-top: 12px; }
+  footer { max-width: 1180px; margin: 0 auto; padding: 0 20px 32px; color: var(--muted); font-size: 0.9em; }
+</style>
+</head>
+<body>
+<header>
+  <h1>penna 架構導讀：兩條閱讀路線</h1>
+  <p class="lead">按「下一步」或方向鍵 → ←，圖會一次加一個部分。文字版與「要改 X，先讀 Y」對照表在 <a href="penna-architecture.zh-TW.md">penna-architecture.zh-TW.md</a>。程式碼一律寫成「路徑::符號」：打開檔案後搜尋符號名稱即可。</p>
+  <div class="tabs" role="tablist" aria-label="閱讀路線">
+    <button type="button" role="tab" id="tab-top" data-path="top" aria-selected="true">由上而下：從 penna 指令到葉模組</button>
+    <button type="button" role="tab" id="tab-bottom" data-path="bottom" aria-selected="false">由下而上：從工具函式到 TUI</button>
+  </div>
+  <div class="nav">
+    <button type="button" id="prev" aria-label="上一步">← 上一步</button>
+    <button type="button" id="next" aria-label="下一步">下一步 →</button>
+    <span class="count" id="count" aria-live="polite"></span>
+    <span class="hint">鍵盤：← → 換步驟，Home／End 到第一步或最後一步</span>
+  </div>
+</header>
+
+<main class="layout">
+  <div>
+    <!-- 路線一的圖：一次請求從上往下經過的模組 -->
+    <div class="diagram" id="diagram-top" aria-label="由上而下的模組圖">
+      <div class="box" data-node="t1"><div class="name"><code>penna</code> → <code>cli/__init__.py</code></div><div class="sub">入口：main、parse_args</div></div>
+      <div class="arrow" data-node="t2">命令列參數、BootstrapState</div>
+      <div class="box" data-node="t2"><div class="name"><code>cli/launch.py</code></div><div class="sub">選擇全螢幕或一般模式、工作區信任檢查</div></div>
+      <div class="arrow" data-node="t3">參數、信任結果、已開好的畫面</div>
+      <div class="box" data-node="t3"><div class="name"><code>cli/app.py::build</code></div><div class="sub">把設定變成一個 Agent</div></div>
+      <div class="arrow" data-node="t4">Agent、Config</div>
+      <div class="box" data-node="t4"><div class="name"><code>cli/app.py::run_session</code></div><div class="sub">輸入、斜線指令、畫面、權限詢問</div></div>
+      <div class="arrow" data-node="t5">使用者訊息、Agent、can_use_tool</div>
+      <div class="box" data-node="t5"><div class="name"><code>runtime/loop.py::TurnRunner</code></div><div class="sub">請求迴圈：一輪一輪呼叫模型、執行工具</div></div>
+      <div class="row">
+        <div class="arrow" data-node="t6">訊息與工具定義／事件流</div>
+        <div class="arrow" data-node="t7">工具呼叫／ToolResult</div>
+      </div>
+      <div class="row">
+        <div class="box" data-node="t6"><div class="name"><code>model/pool.py</code>、<code>model/client.py</code></div><div class="sub">選節點、換備用節點、串流 SSE</div></div>
+        <div class="box" data-node="t7"><div class="name"><code>runtime/executor.py</code></div><div class="sub">hook → 權限 → 工具 → hook</div></div>
+      </div>
+      <div class="arrow" data-node="t8">每一層都讀這些資料</div>
+      <div class="box" data-node="t8"><div class="name"><code>context/</code></div><div class="sub">設定、對話存檔、記憶、壓縮、系統提示、專案說明</div></div>
+    </div>
+
+    <!-- 路線二的圖：依匯入層次往上疊 -->
+    <div class="diagram" id="diagram-bottom" aria-label="由下而上的層次圖">
+      <div class="box ring" data-node="b0">
+        <div class="name">子套件之間：一個匯入循環</div>
+        <div class="sub"><code>context</code> ⇄ <code>model</code> ⇄ <code>permission</code> ⇄ <code>runtime</code> ⇄ <code>task</code> ⇄ <code>tools</code></div>
+        <div class="sub">模組之間：匯入時 0 個循環，所以下面依模組分層</div>
+      </div>
+      <div class="bands">
+        <div class="band" data-node="b1">
+          <div class="name">第 0 層：沒有內部依賴</div>
+          <div class="chips"><code>utils/*</code><code>runtime/events.py</code><code>runtime/limits.py</code><code>runtime/usage.py</code><code>model/dialect.py</code><code>model/endpoint.py</code><code>model/thinking.py</code><code>model/repetition.py</code><code>permission/modes.py</code><code>permission/bash_policy.py</code><code>permission/checkpoint.py</code><code>tools/schema.py</code><code>tools/shell.py</code><code>tools/documents.py</code><code>context/project.py</code><code>task/worktree.py</code></div>
+        </div>
+        <div class="band" data-node="b2">
+          <div class="name">第 1 到 2 層：設定、壓縮、工具的基礎</div>
+          <div class="chips"><code>context/config.py</code><code>context/compact.py</code><code>task/store.py</code><code>task/runner.py</code><code>tools/base.py</code><code>context/settings.py</code><code>model/sampling.py</code><code>runtime/trace.py</code><code>context/memory.py</code><code>context/prompt.py</code></div>
+        </div>
+        <div class="band" data-node="b3">
+          <div class="name">第 3 到 4 層：模型用戶端、權限引擎、工具</div>
+          <div class="chips"><code>model/client.py</code><code>context/session.py</code><code>runtime/hooks.py</code><code>permission/trust.py</code><code>tools/bash.py</code><code>tools/files.py</code><code>tools/web.py</code><code>tools/mcp.py</code><code>model/pool.py</code><code>permission/engine.py</code></div>
+        </div>
+        <div class="band" data-node="b4">
+          <div class="name">第 5 到 7 層：執行器、agent、迴圈</div>
+          <div class="chips"><code>runtime/executor.py</code><code>model/classifier.py</code><code>task/subagent.py</code><code>runtime/agent.py</code><code>runtime/loop.py</code></div>
+        </div>
+        <div class="band" data-node="b5">
+          <div class="name">最上層：介面（cli，模組分布在第 0 到 9 層）</div>
+          <div class="chips"><code>cli/theme.py</code><code>cli/keymap.py</code><code>cli/term.py</code><code>cli/tui_state.py</code><code>cli/screen.py</code><code>cli/render.py</code><code>cli/input_layer.py</code><code>cli/views.py</code><code>cli/commands.py</code><code>cli/web.py</code><code>cli/app.py</code></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="steps">
+    <!-- 路線一：由上而下 -->
+    <section class="step" data-path="top" data-node="t1">
+      <h2><span class="num">1</span>入口</h2>
+      <dl>
+        <dt>打開</dt>
+        <dd><code>pyproject.toml</code> 的 <code>[project.scripts]</code>：它把 <code>penna</code> 指向 <code>penna.cli:main</code>。<code>python -m penna</code> 走 <code>src/penna/__main__.py</code>，結果相同。</dd>
+        <dd><code>src/penna/cli/__init__.py::main</code> 與 <code>src/penna/cli/__init__.py::parse_args</code>。</dd>
+        <dt>負責</dt>
+        <dd><code>--version</code>、<code>-h</code>、<code>--help</code> 在這裡就回答，不載入 agent。<code>penna setup</code> 改寫成 <code>--init</code>，<code>penna web</code> 改寫成 <code>--web</code>，<code>penna config</code> 與 <code>penna skills</code> 改寫成對應的斜線指令（<code>src/penna/cli/__init__.py::SUBCOMMANDS</code>）。</dd>
+        <dd><code>src/penna/cli/bootstrap.py::BootstrapState</code> 記下啟動的每個時間點。設 <code>PENNA_PROFILE_STARTUP=1</code> 時，結束前印出這張表。</dd>
+        <dt>交給下一步</dt>
+        <dd>命令列參數與 <code>BootstrapState</code>。</dd>
+      </dl>
+    </section>
+
+    <section class="step" data-path="top" data-node="t2">
+      <h2><span class="num">2</span>啟動與信任檢查</h2>
+      <dl>
+        <dt>打開</dt>
+        <dd><code>src/penna/cli/launch.py::main</code> 與 <code>src/penna/cli/launch.py::run_fullscreen</code>。</dd>
+        <dt>負責</dt>
+        <dd>決定走全螢幕還是一般模式（<code>src/penna/cli/launch.py::wants_fullscreen</code>）。全螢幕時，先用 <code>src/penna/cli/trust_gate.py::ensure_workspace_trust</code> 問你是否信任這個資料夾，再開全螢幕畫面。畫出第一個畫面之後，才在背景執行緒匯入 <code>cli.app</code> 並組裝 agent，所以第一個畫面不必等整個 agent 載入。</dd>
+        <dd>一般模式（<code>--no-tui</code>、<code>-p</code>、<code>penna web</code>、子指令，或輸入輸出不是終端機）直接交給 <code>src/penna/cli/app.py::main</code>。</dd>
+        <dd>信任檢查只看專案設定裡會自動執行的項目：command 與 http hook、<code>postEditChecks</code>、MCP 伺服器、改寫模型端點的設定，以及專案 <code>.env</code> 裡的端點變數（<code>src/penna/permission/trust.py::scan_workspace_risks</code>）。信任清單存在 <code>~/.penna/trust.json</code>（<code>src/penna/permission/trust.py::TrustStore</code>）。</dd>
+        <dt>交給下一步</dt>
+        <dd>參數、信任結果，以及已經開好的畫面（全螢幕時）。</dd>
+      </dl>
+    </section>
+
+    <section class="step" data-path="top" data-node="t3">
+      <h2><span class="num">3</span>組裝 agent</h2>
+      <dl>
+        <dt>打開</dt>
+        <dd><code>src/penna/cli/app.py::build</code>。</dd>
+        <dt>負責</dt>
+        <dd>把設定檔與環境變數變成一個可以執行的 <code>Agent</code>，依序：
+          <ol>
+            <li><code>src/penna/context/settings.py::load_settings</code> 合併三層 <code>settings.json</code>；<code>src/penna/context/config.py::Config</code> 讀環境變數與 <code>.env</code>。</li>
+            <li><code>src/penna/permission/engine.py::PermissionEngine.from_strings</code> 用 allow、ask、deny 規則建立權限引擎。</li>
+            <li><code>src/penna/model/pool.py::ModelPool.from_settings</code> 建立模型池。</li>
+            <li><code>src/penna/context/session.py::Session</code> 建立新的對話存檔，或載入舊的（<code>--continue</code>、<code>--resume</code>）。</li>
+            <li><code>src/penna/runtime/agent.py::RuntimeServices</code> 放整棵 agent 樹共用的東西：權限、hook、模型池、背景工作、檢查點。</li>
+            <li><code>src/penna/runtime/agent.py::Agent</code> 掛上 <code>src/penna/tools/__init__.py::default_tools</code>，再用 <code>Agent.use_project</code>、<code>Agent.use_tasks</code>、<code>Agent.enable_subagents</code>、<code>Agent.use_worktrees</code>、<code>Agent.use_browser</code> 加上其他能力。</li>
+            <li><code>src/penna/runtime/hooks.py::HookDispatcher.load_settings</code> 載入 <code>settings.json</code> 裡的 hook。</li>
+          </ol>
+        </dd>
+        <dt>交給下一步</dt>
+        <dd>一個 <code>Agent</code> 與它的 <code>Config</code>。</dd>
+      </dl>
+    </section>
+
+    <section class="step" data-path="top" data-node="t4">
+      <h2><span class="num">4</span>互動迴圈與畫面</h2>
+      <dl>
+        <dt>打開</dt>
+        <dd><code>src/penna/cli/app.py::run_session</code> 與 <code>src/penna/cli/app.py::run_once</code>。</dd>
+        <dt>負責</dt>
+        <dd><code>run_session</code> 探測模型、處理 <code>-p</code> 與 <code>penna web</code>，然後進入互動迴圈。<code>src/penna/cli/input_layer.py::InputRouter</code> 讀你輸入的一行。斜線開頭的一行交給 <code>src/penna/cli/commands.py::dispatch</code>；其他內容交給 <code>run_once</code>，它呼叫 <code>query</code>，把每個事件交給 <code>src/penna/cli/render.py::Renderer</code>。</dd>
+        <dd>請求執行中你打的字是「中途指示」，由 <code>src/penna/cli/steering.py::SteerInput</code> 收集，在下一輪開始時送進模型。</dd>
+        <dd>權限詢問由 <code>src/penna/cli/app.py::make_permission_prompt</code> 建立，它就是傳給 <code>query</code> 的 <code>can_use_tool</code>。</dd>
+        <dt>交給下一步</dt>
+        <dd>一則使用者訊息、<code>Agent</code>，以及 <code>can_use_tool</code>。</dd>
+      </dl>
+    </section>
+
+    <section class="step" data-path="top" data-node="t5">
+      <h2><span class="num">5</span>請求迴圈</h2>
+      <dl>
+        <dt>打開</dt>
+        <dd><code>src/penna/runtime/loop.py::query</code> 與 <code>src/penna/runtime/loop.py::TurnRunner</code>。</dd>
+        <dt>負責</dt>
+        <dd>一次請求的所有階段。每個階段是一個可以單獨測試的方法：
+          <ul>
+            <li><code>TurnRunner.start</code>：修補上次中斷留下的對話、挑記憶、寫入第一則使用者訊息。</li>
+            <li><code>TurnRunner.evaluate_termination</code>：唯一決定要不要結束的地方。它看上一輪的結果（<code>FirstTurn</code>、<code>ToolsRan</code>、<code>Answered</code>、<code>ModelFailed</code>、<code>RepetitionCut</code>）與上限，回傳 <code>NextTurn</code> 或 <code>Stop</code>。</li>
+            <li><code>TurnRunner.prepare_turn</code>：上下文溢位時強制壓縮、寫入 <code>on_stop</code> hook 的回饋、取出背景工作的通知與中途指示。</li>
+            <li><code>TurnRunner.stream_model_turn</code>：串流模型的回覆。參數已完整而且唯讀的工具呼叫，在串流還沒結束時就先開始執行。</li>
+            <li><code>TurnRunner.execute_tool_batch</code>：執行這一輪的工具呼叫，結果依呼叫順序寫回對話。</li>
+            <li><code>TurnRunner.finalize</code>：唯一的出口，產生 <code>Done</code>。取消走 <code>TurnRunner.interrupt</code>，程式錯誤走 <code>TurnRunner.crash</code>。</li>
+          </ul>
+        </dd>
+        <dt>交給下一步</dt>
+        <dd>訊息清單與工具定義交給模型；模型要的工具呼叫交給執行器。</dd>
+      </dl>
+    </section>
+
+    <section class="step" data-path="top" data-node="t6">
+      <h2><span class="num">6</span>模型用戶端與模型池</h2>
+      <dl>
+        <dt>打開</dt>
+        <dd><code>src/penna/model/pool.py::ModelPool</code>、<code>src/penna/model/pool.py::FailoverModel</code>、<code>src/penna/model/client.py::OpenAIModel.stream</code>。</dd>
+        <dt>負責</dt>
+        <dd><code>ModelPool.for_role</code> 依角色（<code>lead</code>、<code>subagent</code>、<code>classifier</code>、<code>compact</code>）選節點，<code>ModelPool.failover</code> 把它包成 <code>FailoverModel</code>。連線錯誤、逾時、502、503、504 時換到備用節點；<code>src/penna/model/pool.py::CircuitBreaker</code> 暫時跳過一直失敗的節點。</dd>
+        <dd><code>OpenAIModel.stream</code> 用 httpx 送出 <code>/chat/completions</code>，自己解析 SSE，把回覆轉成事件：<code>TextDelta</code>、<code>ThinkingDelta</code>、<code>ToolCallStart</code>、<code>ToolCallArgsDelta</code>、<code>Usage</code>。<code>src/penna/model/thinking.py::ThinkSplitter</code> 分開思考內容；<code>src/penna/model/repetition.py::RepetitionDetector</code> 切斷重複的輸出。</dd>
+        <dd>推論引擎的差異集中在 <code>src/penna/model/dialect.py::DIALECTS</code>：vllm、sglang、llamacpp、ollama 與 generic。</dd>
+        <dt>交給下一步</dt>
+        <dd>事件流回到 <code>TurnRunner.stream_model_turn</code>。</dd>
+      </dl>
+    </section>
+
+    <section class="step" data-path="top" data-node="t7">
+      <h2><span class="num">7</span>工具執行與權限檢查</h2>
+      <dl>
+        <dt>打開</dt>
+        <dd><code>src/penna/runtime/executor.py::StreamingToolExecutor</code>。</dd>
+        <dt>負責</dt>
+        <dd>每個工具呼叫依序經過：
+          <ol>
+            <li><code>before_tool</code> hook：可以擋下，也可以改寫參數。</li>
+            <li>權限判定 <code>src/penna/permission/engine.py::PermissionEngine.check_async</code>：先看 deny 規則與硬拒絕清單，再看 ask 規則，再看 allow 規則；都沒命中才輪到權限模式的預設。<code>auto</code> 模式下，不是由 ask 規則產生、也不涉及受保護檔案的「詢問」，交給 <code>src/penna/model/classifier.py::PermissionClassifier</code> 決定。</li>
+            <li>判定為「詢問」時呼叫 <code>can_use_tool</code>，也就是問你。</li>
+            <li>執行工具（<code>src/penna/tools/base.py::Tool</code>），有時間限制。</li>
+            <li><code>after_tool</code> hook；檔案修改成功後還有 <code>after_edit</code>。</li>
+            <li>產生 <code>ToolResult</code> 事件。</li>
+          </ol>
+        </dd>
+        <dd>同一個呼叫（同工具、同參數）連續失敗 3 次後，<code>src/penna/runtime/executor.py::CallBreaker</code> 直接拒絕它。這個呼叫成功，或任何一個不是唯讀的呼叫成功，計數就清掉。</dd>
+        <dd>子 agent 也是一個工具：<code>src/penna/task/subagent.py::agent_tool</code>。</dd>
+        <dt>交給下一步</dt>
+        <dd><code>ToolResult</code> 寫回對話，迴圈進入下一輪。</dd>
+      </dl>
+    </section>
+
+    <section class="step" data-path="top" data-node="t8">
+      <h2><span class="num">8</span>上下文</h2>
+      <p>這一層是其他層都會讀的資料。</p>
+      <ul>
+        <li>設定：<code>src/penna/context/config.py::Config</code>、<code>src/penna/context/config.py::CONFIG_SPECS</code>（<code>/config</code> 能改的鍵）、<code>src/penna/context/settings.py::Settings</code>（三層 <code>settings.json</code> 合併後的結果）。</li>
+        <li>對話存檔：<code>src/penna/context/session.py::Session</code>。<code>Session.load</code> 會切掉寫到一半的最後一行，並為沒有結果的工具呼叫補上結果（<code>src/penna/context/session.py::Recovery</code>）。</li>
+        <li>記憶：<code>src/penna/context/memory.py::resolve_layout</code> 決定記憶資料夾的位置；<code>memory_select</code> 開啟時，<code>src/penna/context/memory.py::select_relevant_memories</code> 在請求開始時挑出相關的記憶。</li>
+        <li>壓縮：<code>src/penna/context/compact.py::CompactionConfig</code> 有兩個門檻。第 1 層 <code>src/penna/context/compact.py::clear_old_tool_outputs</code> 清除較舊的工具輸出；第 2 層 <code>src/penna/context/compact.py::summarize</code> 請模型摘要較早的對話。</li>
+        <li>系統提示：<code>src/penna/context/prompt.py::system_blocks</code>。專案說明與 Skill：<code>src/penna/context/project.py::ProjectContext</code>。</li>
+      </ul>
+    </section>
+
+    <section class="step" data-path="top" data-node="end">
+      <h2><span class="num">→</span>接下來讀什麼</h2>
+      <ul>
+        <li>要改某個功能：查 <a href="penna-architecture.zh-TW.md">penna-architecture.zh-TW.md</a> 的「要改 X，先讀 Y」，每一列都有要先讀的符號與守住它的測試。</li>
+        <li>任務、對話存檔、記憶與 hook 的細節，以及一次真實執行的逐輪紀錄：<a href="penna-architecture-six-subsystems.html">penna-architecture-six-subsystems.html</a>。</li>
+        <li>想從資料型別開始往上讀：切到上面的「由下而上」。</li>
+      </ul>
+    </section>
+
+    <!-- 路線二：由下而上 -->
+    <section class="step" data-path="bottom" data-node="b0">
+      <h2><span class="num">0</span>先說清楚：子套件有循環，模組沒有</h2>
+      <p>只看子套件，<code>context</code>、<code>model</code>、<code>permission</code>、<code>runtime</code>、<code>task</code>、<code>tools</code> 在匯入時互相依賴，形成一個循環。原因是小型的共用模組放在較高層的子套件裡：例如 <code>src/penna/runtime/events.py</code> 屬於 <code>runtime</code>，但 <code>model</code> 也用它。</p>
+      <p>看單一模組，匯入時沒有任何循環（0.0.193 時：90 個模組，0 個匯入時的模組循環）。所以這條路線依模組分層，不依子套件分層。每一層只依賴它下面的層。</p>
+      <p>守住這個結構的是 <code>tests/test_architecture_layers.py</code>：</p>
+      <ul>
+        <li><code>tests/test_architecture_layers.py::UPWARD_IMPORT_EXCEPTIONS</code> 列出允許的「往上匯入」（0.0.193 時 29 筆）。新增而沒有登記，測試會失敗。</li>
+        <li><code>tests/test_architecture_layers.py::test_top_level_imports_never_form_a_module_cycle</code> 確保模組之間不會出現匯入時的循環。</li>
+        <li>延後匯入（在函式裡匯入）形成的 4 個執行期循環登記在 <code>tests/test_architecture_layers.py::RUNTIME_MODULE_CYCLES</code>。</li>
+      </ul>
+      <p>重新計算這些數字：<code>python scripts/coupling_report.py</code>。</p>
+    </section>
+
+    <section class="step" data-path="bottom" data-node="b1">
+      <h2><span class="num">1</span>第 0 層：沒有內部依賴的模組</h2>
+      <ul>
+        <li><code>src/penna/utils/</code>：跨程序的檔案鎖 <code>src/penna/utils/file_lock.py::file_lock</code>、解析不可信的 JSON <code>src/penna/utils/json_text.py::loads_untrusted</code>、遮蔽金鑰 <code>src/penna/utils/redact.py::redact</code>。只用標準函式庫，任何一層都可以用。</li>
+        <li><code>src/penna/runtime/events.py</code>：<code>Event</code>、<code>TextDelta</code>、<code>ToolCall</code>、<code>ToolResult</code>、<code>Done</code> 與各種結束原因。這是整個系統的共同語言：模型產生事件，迴圈轉送事件，畫面顯示事件。</li>
+        <li><code>src/penna/runtime/limits.py::RunLimits</code>、<code>src/penna/runtime/limits.py::BudgetLedger</code>：一次請求共用的 token 預算與子 agent 總數上限。<code>src/penna/runtime/usage.py::UsageTracker</code>：每個 agent 的 token 用量。</li>
+        <li><code>src/penna/model/dialect.py::EngineDialect</code>、<code>src/penna/model/endpoint.py::Endpoint</code>、<code>src/penna/model/thinking.py::ThinkSplitter</code>、<code>src/penna/model/repetition.py::RepetitionDetector</code>：引擎差異、同一個伺服器共用的並發上限、思考內容切分、重複偵測。</li>
+        <li><code>src/penna/permission/modes.py::MODES</code>（六種權限模式）、<code>src/penna/permission/bash_policy.py::is_read_only_bash</code>、<code>src/penna/permission/checkpoint.py::CheckpointManager</code>（<code>/rewind</code> 用的檢查點）。</li>
+        <li><code>src/penna/tools/schema.py::validate_args</code>、<code>src/penna/tools/shell.py</code>（子程序）、<code>src/penna/tools/documents.py</code>（Office 文件與 PDF 轉文字）、<code>src/penna/context/project.py::ProjectContext</code>、<code>src/penna/task/worktree.py::WorktreeManager</code>。</li>
+      </ul>
+      <p class="ask">往上之前，你應該能回答：一個 <code>Done</code> 事件帶了哪些結束原因？為什麼 <code>bash -c 'rm x'</code> 這種會執行別的指令的寫法不能算唯讀？</p>
+    </section>
+
+    <section class="step" data-path="bottom" data-node="b2">
+      <h2><span class="num">2</span>第 1 到 2 層：設定、壓縮與工具的基礎</h2>
+      <ul>
+        <li><code>src/penna/context/config.py</code>：<code>Config</code>、<code>CONFIG_SPECS</code>、<code>src/penna/context/config.py::PROFILE_REGISTRY</code>（local 與 frontier 模型的預設值表）、<code>src/penna/context/config.py::user_config_dir</code>（<code>~/.penna</code>，可用 <code>PENNA_HOME</code> 改位置）。</li>
+        <li><code>src/penna/context/compact.py::CompactionConfig</code>、<code>src/penna/context/compact.py::estimate_tokens</code>。</li>
+        <li><code>src/penna/tools/base.py</code>：<code>Tool</code>、<code>ToolContext</code>、<code>ToolOutput</code>、<code>ToolRegistry</code>。一個工具有送給模型的名稱、說明與參數 JSON Schema，一個執行函式 <code>run</code>，以及 penna 自己用的欄位，例如 <code>kind</code>、<code>read_only</code>、<code>timeout_s</code>。</li>
+        <li><code>src/penna/task/store.py::TaskStore</code>（待辦清單，每個任務一個 JSON 檔）、<code>src/penna/task/runner.py::BackgroundTaskRunner</code>（背景工作的狀態機）。</li>
+        <li><code>src/penna/context/settings.py::load_settings</code>、<code>src/penna/model/sampling.py</code>（取樣參數，依「全域 &lt; 節點 &lt; 角色」疊加）、<code>src/penna/runtime/trace.py::Trace</code>、<code>src/penna/context/memory.py</code>、<code>src/penna/context/prompt.py</code>。</li>
+      </ul>
+      <p class="ask">往上之前，你應該能回答：兩個 <code>.env</code> 檔設了同一個變數時，哪一個贏？三層 <code>settings.json</code> 設了同一個鍵時，哪一層贏？（看 <code>src/penna/context/config.py::load_env</code> 與 <code>src/penna/context/settings.py</code> 開頭的說明。）</p>
+    </section>
+
+    <section class="step" data-path="bottom" data-node="b3">
+      <h2><span class="num">3</span>第 3 到 4 層：模型用戶端、權限引擎、工具</h2>
+      <ul>
+        <li><code>src/penna/model/client.py::OpenAIModel</code>、<code>src/penna/model/client.py::ModelClient</code>（模型要符合的介面）、<code>src/penna/model/client.py::explain_model_error</code>。</li>
+        <li><code>src/penna/context/session.py::Session</code>、<code>src/penna/runtime/hooks.py::HookDispatcher</code>、<code>src/penna/runtime/hooks.py::HOOK_EVENTS</code>（六個 hook 事件）。</li>
+        <li><code>src/penna/permission/trust.py::TrustStore</code>、<code>src/penna/permission/trust.py::scan_workspace_risks</code>。</li>
+        <li><code>src/penna/tools/</code> 下的各個工具，例如 <code>src/penna/tools/bash.py</code>、<code>src/penna/tools/files.py</code>、<code>src/penna/tools/web.py</code>、<code>src/penna/tools/mcp.py</code>。</li>
+        <li><code>src/penna/model/pool.py</code>：<code>ModelPool</code>、<code>FailoverModel</code>、<code>CircuitBreaker</code>。</li>
+        <li><code>src/penna/permission/engine.py</code>：<code>PermissionEngine</code>、<code>src/penna/permission/engine.py::parse_rule</code>、<code>src/penna/permission/engine.py::Decision</code>。</li>
+      </ul>
+      <p class="ask">往上之前，你應該能回答：一條 <code>Bash(git status:*)</code> 規則怎麼被解析？一個節點失敗時，<code>FailoverModel</code> 怎麼選下一個？</p>
+    </section>
+
+    <section class="step" data-path="bottom" data-node="b4">
+      <h2><span class="num">4</span>第 5 到 7 層：執行器、agent、迴圈</h2>
+      <ul>
+        <li><code>src/penna/runtime/executor.py::StreamingToolExecutor</code>、<code>src/penna/runtime/executor.py::CallBreaker</code>、<code>src/penna/runtime/executor.py::PermissionResult</code>。</li>
+        <li><code>src/penna/model/classifier.py::PermissionClassifier</code>：<code>auto</code> 模式的判定。</li>
+        <li><code>src/penna/task/subagent.py::agent_tool</code>：派出子 agent 的工具。</li>
+        <li><code>src/penna/runtime/agent.py</code>：<code>Agent</code>、<code>src/penna/runtime/agent.py::RunConfig</code>（不可變的設定，要改就用 <code>Agent.reconfigure</code> 換掉整個值）、<code>RuntimeServices</code>（整棵 agent 樹共用）、<code>src/penna/runtime/agent.py::AgentScope</code>（每個 agent 自己的工作目錄、模型、工具、對話存檔與用量）。</li>
+        <li><code>src/penna/runtime/loop.py</code>：<code>query</code>、<code>TurnRunner</code>。</li>
+      </ul>
+      <p class="ask">往上之前，你應該能回答：唯讀的工具呼叫為什麼能在模型還沒說完時就開始執行？取消請求時，已經開始的工具會怎樣？</p>
+    </section>
+
+    <section class="step" data-path="bottom" data-node="b5">
+      <h2><span class="num">5</span>最上層：介面（cli）</h2>
+      <p><code>cli</code> 依賴所有其他子套件，其他子套件都不匯入它（<code>tests/test_architecture_layers.py::test_domain_layers_never_import_cli</code>）。它的模組分布在第 0 層到第 9 層。</p>
+      <ul>
+        <li>小零件：<code>src/penna/cli/theme.py::THEMES</code>（配色）、<code>src/penna/cli/keymap.py::add_prompt_bindings</code>（按鍵）、<code>src/penna/cli/term.py</code>（終端機能力）、<code>src/penna/cli/tui_state.py::AppStateStore</code>（畫面狀態）。</li>
+        <li>畫面：<code>src/penna/cli/screen.py::FullScreen</code>、<code>src/penna/cli/render.py::Renderer</code>、<code>src/penna/cli/render.py::status_line</code>、<code>src/penna/cli/views.py</code>。</li>
+        <li>輸入：<code>src/penna/cli/input_layer.py::InputRouter</code>、<code>src/penna/cli/steering.py::SteerInput</code>。</li>
+        <li>指令：<code>src/penna/cli/commands.py::COMMANDS</code>、<code>src/penna/cli/panel.py::SettingsPanel</code>（<code>/settings</code> 打開的 Settings 頁）。</li>
+        <li>瀏覽器介面：<code>src/penna/cli/web.py::WebApp</code>。</li>
+        <li>最頂端：<code>src/penna/cli/app.py</code>。它匯入 35 個模組（0.0.193 時，含延後匯入），是全專案最多的。</li>
+      </ul>
+    </section>
+
+    <section class="step" data-path="bottom" data-node="end">
+      <h2><span class="num">→</span>接下來讀什麼</h2>
+      <ul>
+        <li>從 <code>penna</code> 指令往下跟一次請求：切到上面的「由上而下」。</li>
+        <li>要改某個功能：查 <a href="penna-architecture.zh-TW.md">penna-architecture.zh-TW.md</a> 的「要改 X，先讀 Y」。</li>
+        <li>改完怎麼驗證：同一份文件的「安全網」一節，例如 <code>python scripts/verify.py</code> 與 <code>python scripts/penna_lint.py</code>。</li>
+      </ul>
+    </section>
+  </div>
+</main>
+
+<footer>這個頁面不載入任何外部資源，離線也能看。數字標了版本（0.0.193），程式改了以後用 <code>python scripts/coupling_report.py</code> 重新計算。</footer>
+
+<script>
+(() => {
+  const paths = {};
+  for (const s of document.querySelectorAll("section.step")) {
+    (paths[s.dataset.path] ||= []).push(s);
+  }
+  const state = { path: "top", index: 0 };
+  const prev = document.getElementById("prev");
+  const next = document.getElementById("next");
+  const count = document.getElementById("count");
+
+  function readHash() {
+    const m = /^#(top|bottom)-(\d+)$/.exec(location.hash);
+    if (!m) return;
+    state.path = m[1];
+    state.index = Math.min(Math.max(Number(m[2]) - 1, 0), paths[m[1]].length - 1);
+  }
+
+  function render() {
+    const steps = paths[state.path];
+    for (const [name, list] of Object.entries(paths)) {
+      document.getElementById("diagram-" + name).hidden = name !== state.path;
+      list.forEach((s, i) => { s.hidden = !(name === state.path && i === state.index); });
+      const tab = document.getElementById("tab-" + name);
+      tab.setAttribute("aria-selected", String(name === state.path));
+    }
+    const shown = new Set(steps.slice(0, state.index + 1).map((s) => s.dataset.node));
+    const current = steps[state.index].dataset.node;
+    for (const el of document.querySelectorAll("#diagram-" + state.path + " [data-node]")) {
+      el.classList.toggle("off", !shown.has(el.dataset.node));
+      el.classList.toggle("current", el.dataset.node === current && !el.classList.contains("arrow"));
+    }
+    prev.disabled = state.index === 0;
+    next.disabled = state.index === steps.length - 1;
+    count.textContent = "第 " + (state.index + 1) + " 步，共 " + steps.length + " 步";
+    history.replaceState(null, "", "#" + state.path + "-" + (state.index + 1));
+  }
+
+  function go(delta) {
+    const last = paths[state.path].length - 1;
+    state.index = Math.min(Math.max(state.index + delta, 0), last);
+    render();
+  }
+
+  prev.addEventListener("click", () => go(-1));
+  next.addEventListener("click", () => go(1));
+  for (const tab of document.querySelectorAll(".tabs button")) {
+    tab.addEventListener("click", () => {
+      if (state.path !== tab.dataset.path) {
+        state.path = tab.dataset.path;
+        state.index = 0;
+        render();
+      }
+    });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key === "ArrowRight") { go(1); e.preventDefault(); }
+    else if (e.key === "ArrowLeft") { go(-1); e.preventDefault(); }
+    else if (e.key === "Home") { go(-Infinity); e.preventDefault(); }
+    else if (e.key === "End") { go(Infinity); e.preventDefault(); }
+  });
+  window.addEventListener("hashchange", () => { readHash(); render(); });
+  readHash();
+  render();
+})();
+</script>
+</body>
+</html>
