@@ -85,8 +85,9 @@ class GroundingGate(unittest.TestCase):
         self.assertEqual(why, "quote is only a short fragment of a line")
 
     def test_rejects_ambiguous_short_quote(self):
-        lo, hi = 151, 330                           # web.py slice 151-330 holds this line three times
-        self.assertGreater(sum("await writer.drain()" == ln.strip() for ln in LINES[lo - 1:hi]), 1)
+        drains = [i for i, ln in enumerate(LINES, 1) if ln.strip() == "await writer.drain()"]
+        self.assertGreater(len(drains), 1)
+        lo, hi = drains[0], drains[-1]
         out, why = self.g("await writer.drain()", line=hi, start=lo, end=hi)
         self.assertIsNone(out)
         self.assertIn("cannot tell which one", why)

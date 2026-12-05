@@ -358,13 +358,13 @@ class WebApp:
             raise HttpError(400, "請先輸入問題")
         if self.running is not None and not self.running.done():
             raise HttpError(409, "penna 還在處理上一個問題，請等它完成或按「停止」")
-        writer.write(_head(200, "application/x-ndjson; charset=utf-8"))
-        await writer.drain()
 
         def emit(data: dict) -> None:
             writer.write((json.dumps(data, ensure_ascii=False, default=str) + "\n").encode("utf-8"))
 
         async def run() -> None:
+            writer.write(_head(200, "application/x-ndjson; charset=utf-8"))
+            await writer.drain()
             try:
                 async for e in self.run(prompt, self.agent, can_use_tool=self._can_use_tool):
                     emit(e.to_dict())
@@ -375,16 +375,16 @@ class WebApp:
                 emit({"type": "error", "message": f"{type(e).__name__}: {e}"})
                 await writer.drain()
 
-        self.running = asyncio.ensure_future(run())
+        task = self.running = asyncio.ensure_future(run())
         gone = asyncio.ensure_future(reader.read(1))   # 分頁關掉時連線會關閉：停止這次執行
         try:
-            await asyncio.wait({self.running, gone}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({task, gone}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             gone.cancel()
-            if not self.running.done():
-                self.running.cancel()   # 也會取消正在等的確認對話框
+            if not task.done():
+                task.cancel()   # 也會取消正在等的確認對話框
             try:
-                await self.running
+                await task
             except (asyncio.CancelledError, ConnectionError):
                 pass
 

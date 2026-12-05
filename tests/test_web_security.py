@@ -10,7 +10,7 @@ from collections.abc import Awaitable
 import httpx
 import pytest
 
-from penna.cli.web import HttpError, plain_file_name
+from penna.cli.web import HttpError, Request, plain_file_name
 from penna.runtime import events as ev
 
 from .fake import call, text
@@ -281,3 +281,73 @@ async def test_an_upload_still_works_when_an_optional_audit_log_cannot_be_writte
     app.agent.services.audit.path = blocker / "audit.jsonl"
     stored = await client.post("/upload", headers={"X-Filename": "report.csv"}, content=b"a,b\n")
     assert stored.status_code == 200 and (app.workdir / "report.csv").read_bytes() == b"a,b\n"
+
+
+class MemoryWriter:
+    def __init__(self, drain_yields: bool = False):
+        self.chunks: list[bytes] = []
+        self.drain_yields = drain_yields
+
+    def write(self, data: bytes) -> None:
+        self.chunks.append(data)
+
+    async def drain(self) -> None:
+        if self.drain_yields:
+            await asyncio.sleep(0)
+
+    def sent(self) -> bytes:
+        return b"".join(self.chunks)
+
+
+def ask_request(prompt: str) -> Request:
+    return Request("POST", "/ask", {}, {}, json.dumps({"prompt": prompt}).encode())
+
+
+@pytest.mark.asyncio
+async def test_a_second_ask_is_refused_even_when_the_first_yields_while_sending_its_headers(running):
+    app, _client = await running()
+    started, release = [], asyncio.Event()
+
+    async def blocked_run(prompt, agent, **kwargs):
+        started.append(prompt)
+        await release.wait()
+        yield ev.TextDelta(text=prompt)
+
+    app.run = blocked_run
+    first = asyncio.ensure_future(app._ask(ask_request("a"), asyncio.StreamReader(), MemoryWriter(drain_yields=True)))
+    second = asyncio.ensure_future(app._ask(ask_request("b"), asyncio.StreamReader(), MemoryWriter(drain_yields=True)))
+    await asyncio.sleep(0.05)
+    release.set()
+    await asyncio.gather(first, second, return_exceptions=True)
+    assert started == ["a"]
+    assert isinstance(second.exception(), HttpError) and second.exception().status == 409
+
+
+@pytest.mark.asyncio
+async def test_the_end_of_one_ask_does_not_cancel_an_ask_that_started_just_before_it_returned(running):
+    app, _client = await running()
+    loop = asyncio.get_running_loop()
+    second_writer, second_cancelled = MemoryWriter(), []
+    second: list[asyncio.Future] = []
+
+    async def second_run(prompt, agent, **kwargs):
+        try:
+            await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            second_cancelled.append(prompt)
+            raise
+        yield ev.TextDelta(text=prompt)
+
+    def start_second() -> None:
+        app.run = second_run
+        second.append(asyncio.ensure_future(app._ask(ask_request("b"), asyncio.StreamReader(), second_writer)))
+
+    async def first_run(prompt, agent, **kwargs):
+        loop.call_soon(start_second)
+        yield ev.TextDelta(text=prompt)
+
+    app.run = first_run
+    await app._ask(ask_request("a"), asyncio.StreamReader(), MemoryWriter())
+    await second[0]
+    assert second_cancelled == []
+    assert b'"text": "b"' in second_writer.sent()
