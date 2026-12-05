@@ -20,6 +20,8 @@ from .documents import _col_name
 
 MAX_CELLS = 1_000_000
 APPLICATION = "penna WriteSpreadsheet"
+APP_OVERRIDE = ('<Override PartName="/docProps/app.xml" '
+                'ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>')
 _DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$")
 _BAD_SHEET_CHARS = re.compile(r"[\[\]:*?/\\]")
 _XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")   # 含落單的 surrogate（JSON 的 "\ud800"）
@@ -227,10 +229,7 @@ def build_xlsx(path: Path, sheets: list, header: bool = True) -> None:
         + f'<Relationship Id="rId{n + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
           'relationships/styles" Target="styles.xml"/></Relationships>')
     parts["xl/styles.xml"] = _STYLES
-    parts["docProps/app.xml"] = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
-        '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
-        f"<Application>{APPLICATION}</Application></Properties>")
+    parts["docProps/app.xml"] = app_xml(APPLICATION)
     parts["_rels/.rels"] = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
@@ -245,8 +244,7 @@ def build_xlsx(path: Path, sheets: list, header: bool = True) -> None:
         '<Default Extension="xml" ContentType="application/xml"/>'
         '<Override PartName="/xl/workbook.xml" '
         'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
-        '<Override PartName="/docProps/app.xml" '
-        'ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>'
+        + APP_OVERRIDE +
         '<Override PartName="/xl/styles.xml" '
         'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
         + "".join(f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
@@ -255,6 +253,13 @@ def build_xlsx(path: Path, sheets: list, header: bool = True) -> None:
         + "</Types>")
     content_types = parts.pop("[Content_Types].xml")
     write_zip(path, [("[Content_Types].xml", content_types), *parts.items()])
+
+
+def app_xml(application: str) -> str:
+    """docProps/app.xml：只放 Application，讓之後認得這個檔案是 penna 寫的。"""
+    return ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
+            f"<Application>{application}</Application></Properties>")
 
 
 def write_zip(path: Path, entries: list[tuple[str | zipfile.ZipInfo, str | bytes]]) -> None:

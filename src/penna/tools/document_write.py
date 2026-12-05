@@ -13,7 +13,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from .base import Tool, ToolContext, _async, obj, resolve_path
-from .spreadsheet import _XML_ILLEGAL, made_by_penna, write_zip
+from .spreadsheet import _XML_ILLEGAL, APP_OVERRIDE, app_xml, made_by_penna, write_zip
 
 DOC_APPLICATION = "penna WriteDocument"
 MAX_BLOCKS = 5000
@@ -187,10 +187,7 @@ def build_docx(path: Path, blocks: list, title: str = "") -> int:
         "word/_rels/document.xml.rels": _DOC_RELS,
         "word/styles.xml": _STYLES,
         "word/numbering.xml": _NUMBERING.replace("</w:numbering>", nums + "</w:numbering>"),
-        "docProps/app.xml": (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
-            '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
-            f"<Application>{DOC_APPLICATION}</Application></Properties>"),
+        "docProps/app.xml": app_xml(DOC_APPLICATION),
     }
     write_zip(path, list(parts.items()))
     return len(blocks)
@@ -252,8 +249,7 @@ _CONTENT_TYPES = (
     'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
     '<Override PartName="/word/numbering.xml" '
     'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>'
-    '<Override PartName="/docProps/app.xml" '
-    'ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>')
+    + APP_OVERRIDE + '</Types>')
 
 _ROOT_RELS = (
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'

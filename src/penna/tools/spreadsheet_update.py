@@ -17,7 +17,8 @@ from xml.sax.saxutils import escape
 
 from .base import Tool, ToolContext, _async, obj, resolve_path
 from .documents import MAX_PACKAGE_BYTES, MAX_XML_BYTES, DocumentError, _col_index, _col_name, _date_styles, _local, _rel_id, _rels, _xml
-from .spreadsheet import APPLICATION, _DATE, _MAX_COLS, _MAX_ROWS, SpreadsheetError, _classify, made_by_penna, write_zip
+from .spreadsheet import (APP_OVERRIDE, APPLICATION, _DATE, _MAX_COLS, _MAX_ROWS, SpreadsheetError, _classify, app_xml,
+                          made_by_penna, write_zip)
 
 UPDATE_APPLICATION = "penna UpdateSpreadsheet"
 _ROW = re.compile(r"<row\b([^>]*?)(?:/>|>(.*?)</row>)", re.S)
@@ -320,17 +321,13 @@ def _set_application(parts: dict[str, bytes], names: list[str], added: list[tupl
             app = re.sub(r"(<Properties\b[^>]*>)", r"\1" + tag, app, count=1)
         parts["docProps/app.xml"] = app.encode("utf-8")
         return
-    added.append(("docProps/app.xml", (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Properties xmlns="http://schemas.openxmlformats.org/'
-        f'officeDocument/2006/extended-properties">{tag}</Properties>').encode("utf-8")))
+    added.append(("docProps/app.xml", app_xml(UPDATE_APPLICATION).encode("utf-8")))
     rels = parts["_rels/.rels"].decode("utf-8")
     parts["_rels/.rels"] = rels.replace("</Relationships>", (
         '<Relationship Id="rIdPennaApp" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
         'extended-properties" Target="docProps/app.xml"/></Relationships>')).encode("utf-8")
     types = parts["[Content_Types].xml"].decode("utf-8")
-    parts["[Content_Types].xml"] = types.replace("</Types>", (
-        '<Override PartName="/docProps/app.xml" '
-        'ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>')).encode("utf-8")
+    parts["[Content_Types].xml"] = types.replace("</Types>", APP_OVERRIDE + "</Types>").encode("utf-8")
 
 
 def _recalculate_on_open(parts: dict[str, bytes], names: list[str], removed: set[str]) -> None:
