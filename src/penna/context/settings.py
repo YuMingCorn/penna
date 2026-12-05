@@ -567,7 +567,7 @@ def _mutate_json_file(path: Path, mutate: Callable[[dict[str, Any]], bool]) -> b
     if path.is_file():
         try:
             data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError, RecursionError):
             return False
         if not isinstance(data, dict):
             return False

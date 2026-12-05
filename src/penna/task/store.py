@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from ..utils.file_lock import file_lock
+from ..utils.temp_files import sibling_temp
 
 if sys.platform == "win32":
     import ctypes
@@ -121,7 +122,7 @@ class TaskStore:
 
     def _write(self, task: Task) -> None:
         task.updatedAt = time.time()
-        tmp = self._path(task.id).with_suffix(".json.tmp")
+        tmp = sibling_temp(self.root)
         tmp.write_text(json.dumps(asdict(task), ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self._path(task.id))
 
@@ -157,7 +158,7 @@ class TaskStore:
         except (OSError, ValueError):
             recorded = 0
         n = max(recorded, highest + 1)
-        tmp = p.with_name(".next_id.tmp")
+        tmp = sibling_temp(self.root)
         tmp.write_text(str(n + 1), encoding="utf-8")
         os.replace(tmp, p)
         return str(n)
