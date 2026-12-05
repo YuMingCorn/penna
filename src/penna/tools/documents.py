@@ -176,8 +176,8 @@ def _date_styles(zf: zipfile.ZipFile, part: str | None) -> set[int]:
     return dates
 
 
-def _cell_value(c: ET.Element, strings: list[str], dates: set[int], date1904: bool) -> str:
-    kind = c.get("t", "n")
+def _cell_parts(c: ET.Element) -> tuple[str, str | None, str | None, str]:
+    """(t 屬性, <v> 文字, <f> 文字（沒有 <f> 為 None）, 內嵌字串)。"""
     v = f = None
     inline = ""
     for child in c:
@@ -185,14 +185,23 @@ def _cell_value(c: ET.Element, strings: list[str], dates: set[int], date1904: bo
         if name == "v":
             v = child.text or ""
         elif name == "f":
-            f = child.text
+            f = child.text or ""
         elif name == "is":
             inline = _text_of(child, frozenset({"rPh"}))
+    return c.get("t", "n"), v, f, inline
+
+
+def _shared_text(strings: list[str], index: str) -> str:
+    try:
+        return strings[int(index)]
+    except (ValueError, IndexError):
+        return index
+
+
+def _cell_value(c: ET.Element, strings: list[str], dates: set[int], date1904: bool) -> str:
+    kind, v, f, inline = _cell_parts(c)
     if kind == "s" and v is not None:
-        try:
-            value = strings[int(v)]
-        except (ValueError, IndexError):
-            value = v
+        value = _shared_text(strings, v)
     elif kind == "inlineStr":
         value = inline
     elif kind == "b":

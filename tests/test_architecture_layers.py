@@ -80,8 +80,8 @@ _PRIVATE_NAMES_BY_MODULE_PAIR = {
     ("tools.spreadsheet", "tools.documents"): {"_col_name"},
     ("tools.spreadsheet_calc", "tools.base"): {"_async"},
     ("tools.spreadsheet_calc", "tools.documents"): {
-        "_col_index", "_col_name", "_date_styles", "_local", "_number", "_rel_id", "_rels", "_serial_to_text",
-        "_shared_strings", "_text_of", "_xml"},
+        "_cell_parts", "_col_index", "_col_name", "_date_styles", "_local", "_number", "_rel_id", "_rels",
+        "_serial_to_text", "_shared_strings", "_shared_text", "_xml"},
     ("tools.spreadsheet_update", "tools.base"): {"_async"},
     ("tools.spreadsheet_update", "tools.documents"): {
         "_col_index", "_col_name", "_date_styles", "_local", "_rel_id", "_rels", "_xml"},

@@ -18,8 +18,8 @@ from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from pathlib import Path
 
 from .base import Tool, ToolContext, _async, obj, resolve_path
-from .documents import (MAX_TEXT_FILE_BYTES, MAX_XML_BYTES, DocumentError, _col_index, _col_name, _date_styles, _local, _number,
-                        _rel_id, _rels, _serial_to_text, _shared_strings, _text_of, _xml, decode_text)
+from .documents import (MAX_TEXT_FILE_BYTES, MAX_XML_BYTES, DocumentError, _cell_parts, _col_index, _col_name, _date_styles, _local,
+                        _number, _rel_id, _rels, _serial_to_text, _shared_strings, _shared_text, _xml, decode_text)
 
 MAX_GROUPS = 1000
 _RANGE = re.compile(r"^([A-Z]{1,3})([0-9]*)(?::([A-Z]{1,3})([0-9]*))?$")
@@ -107,22 +107,9 @@ def _xlsx_cells(path: Path, sheet: str) -> tuple[str, Iterator[tuple[int, int, C
 
 
 def _xlsx_cell(c: ET.Element, strings: list[str], dates: set[int], date1904: bool) -> Cell:
-    kind = c.get("t", "n")
-    v = f = None
-    inline = ""
-    for child in c:
-        tag = _local(child.tag)
-        if tag == "v":
-            v = child.text or ""
-        elif tag == "f":
-            f = True
-        elif tag == "is":
-            inline = _text_of(child, frozenset({"rPh"}))
+    kind, v, f, inline = _cell_parts(c)
     if kind == "s" and v is not None:
-        try:
-            return Cell("text", strings[int(v)])
-        except (ValueError, IndexError):
-            return Cell("text", v)
+        return Cell("text", _shared_text(strings, v))
     if kind in ("inlineStr", "str"):
         return Cell("text", inline or v or "")
     if kind == "b":
@@ -130,7 +117,7 @@ def _xlsx_cell(c: ET.Element, strings: list[str], dates: set[int], date1904: boo
     if kind == "e":
         return Cell("error", v or "")
     if not v:   # 公式沒有存下結果（例如 penna 寫出、還沒用 Excel 開過）：要讓使用者知道少算了
-        return Cell("uncalculated", "[formula]") if f else Cell("blank", "")
+        return Cell("uncalculated", "[formula]") if f is not None else Cell("blank", "")
     try:
         number = _excel_decimal(v)
     except (ValueError, InvalidOperation):
@@ -139,7 +126,7 @@ def _xlsx_cell(c: ET.Element, strings: list[str], dates: set[int], date1904: boo
         return Cell("text", v)
     if int(c.get("s", "0") or 0) in dates:
         return Cell("date", _serial_to_text(float(v), date1904) or _number(v))
-    return Cell("number", _number(v), number, cached_formula=bool(f))
+    return Cell("number", _number(v), number, cached_formula=f is not None)
 
 
 def _csv_cells(path: Path) -> Iterator[tuple[int, int, Cell]]:
