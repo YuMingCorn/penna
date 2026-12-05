@@ -268,7 +268,7 @@ def _bash_touches_config_dir(cmd: str, workdir: Path) -> bool:
     if any(_USER_CONFIG_ENV_REF.search(w) or any(_is_prefix(p, _word_parts(w)) for p in prefixes)
            for w in _bash_path_words(cmd)):
         return True
-    # 路徑中間有空白（C:\Users\Jo Chen\penna）時，依空白斷詞會把它切開；再用整行指令比對一次絕對路徑的寫法
+    # 路徑中間有空白（C:\Users\My Name\penna）時，依空白斷詞會把它切開；再用整行指令比對一次絕對路徑的寫法
     cfg = _squash(str(user_config_dir().resolve()))
     return bool(cfg) and re.search(re.escape(cfg) + r"(?![\w.-])", _squash(cmd)) is not None
 

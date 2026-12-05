@@ -1,7 +1,8 @@
 """penna web --shortcut：在桌面放一個捷徑，點兩下就用某個資料夾開啟 penna web，不必開終端機。
 
-捷徑執行 cmd /c "python -m penna web --workdir 資料夾 || pause"：penna 啟動失敗時視窗停住，
-使用者看得到錯誤訊息，而不是視窗一閃就不見。.lnk 由 Windows 內建的 WScript.Shell 建立。
+捷徑執行 cmd /c "python -m penna web --workdir 資料夾 || pause"（PyInstaller 打包的版本是
+penna.exe web --workdir 資料夾）：penna 啟動失敗時視窗停住，使用者看得到錯誤訊息，而不是視窗一閃就不見。
+.lnk 由 Windows 內建的 WScript.Shell 建立。
 """
 
 from __future__ import annotations
@@ -32,15 +33,17 @@ class ShortcutError(Exception):
 
 
 def shortcut_command(workdir: Path, python: str | None = None) -> tuple[str, str]:
-    """捷徑的 (目標, 參數)。cmd 在引號裡仍會展開 %VAR%，所以路徑含 % 的資料夾不能用。"""
+    """捷徑的 (目標, 參數)。cmd 在引號裡仍會展開 %VAR%，所以路徑含 % 的資料夾不能用。
+    PyInstaller 打包時 sys.executable 是 penna.exe 本身，不是 Python，所以不加 -m penna。"""
     python = python or sys.executable
+    launch = f'"{python}"' if getattr(sys, "frozen", False) else f'"{python}" -m penna'
     if "%" in str(workdir) or "%" in python:
         raise ShortcutError(f"資料夾路徑含有 %，捷徑無法正確開啟：{workdir}")
     cmd = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe")
     folder = str(workdir)
     if folder.endswith("\\"):   # D:\ 結尾的反斜線會讓 \" 變成引號字元；D:\. 是同一個資料夾
         folder += "."
-    return cmd, f'/c ""{python}" -m penna web --workdir "{folder}" || pause"'
+    return cmd, f'/c "{launch} web --workdir "{folder}" || pause"'
 
 
 def shortcut_name(workdir: Path, with_parent: bool = False) -> str:

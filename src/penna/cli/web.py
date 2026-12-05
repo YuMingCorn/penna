@@ -222,7 +222,7 @@ class WebApp:
         d = self.agent.services.permissions.check(self.agent.check_scope(), probe, {"file_path": name})
         if d.verdict == "deny":   # ask 不擋：這是使用者自己在瀏覽器按的
             self._audit(tool, name, "deny", d.source, d.reason, error=True)
-            raise HttpError(403, f"公司的權限規則不允許這個動作：{d.reason}")
+            raise HttpError(403, f"權限規則不允許這個動作：{d.reason}")
 
     def _visible(self, name: str) -> bool:
         # ~$報表.xlsx 是 Excel、Word 開檔時的隱藏鎖定檔，不是使用者的檔案

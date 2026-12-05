@@ -24,6 +24,14 @@ def test_command_quotes_paths_and_pauses_on_failure(tmp_path):
         shortcut_command(Path(r"D:\100%"))
 
 
+def test_frozen_exe_runs_itself_without_dash_m(monkeypatch):
+    """PyInstaller 打包的 penna.exe 就是 penna：捷徑直接執行它，不能加 -m penna。"""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", r"C:\Program Files\penna\penna.exe")
+    _, args = shortcut_command(Path(r"D:\月結"))
+    assert args == r'/c ""C:\Program Files\penna\penna.exe" web --workdir "D:\月結" || pause"'
+
+
 @pytest.mark.parametrize("folder, name", [
     (Path(r"D:\月結"), "penna（月結）.lnk"), (Path("D:/"), "penna（D）.lnk"),
 ])

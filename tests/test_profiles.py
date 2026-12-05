@@ -63,3 +63,22 @@ def test_office_env_names_a_python_that_exists(tmp_path):
     m = re.search(r'Python for calculation scripts: "(.+)"', text)
     assert m and Path(m.group(1)) == Path(sys.executable) and Path(m.group(1)).is_file()
     assert "Python for calculation scripts" not in build_system_prompt(tmp_path, "default")
+
+
+@pytest.mark.parametrize("on_path, named", [
+    (r"C:\Python312\python.exe", r"C:\Python312\python.exe"),
+    (r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\python.exe", None),   # 市集空殼只會開市集
+    (None, None),
+])
+def test_frozen_exe_names_a_system_python_or_none(tmp_path, monkeypatch, on_path, named):
+    """PyInstaller 打包的 penna.exe 不是 Python：不能把 sys.executable 當成計算用的直譯器。"""
+    import sys
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", r"C:\Program Files\penna\penna.exe")
+    monkeypatch.setattr("penna.context.prompt.shutil.which", lambda name: on_path if name == "python" else None)
+    text = build_system_prompt(tmp_path, "default", profile="office")
+    assert "penna.exe" not in text
+    if named:
+        assert f'Python for calculation scripts: "{named}"' in text
+    else:
+        assert "Python for calculation scripts" not in text

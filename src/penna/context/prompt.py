@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import platform
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -121,6 +122,16 @@ def mode_blocks(mode: str) -> list[tuple[str, str]]:
     return blocks
 
 
+def calculation_python() -> str | None:
+    """office 模式告訴模型用哪個 Python 跑計算腳本。office 使用者的電腦不一定有 python 在 PATH，
+    所以平常給 penna 自己的直譯器（有標準函式庫的 decimal、csv）。PyInstaller 打包的 penna.exe 不是直譯器：
+    改用 PATH 上的 python，但略過 Windows 市集的空殼（WindowsApps 裡的 python.exe 只會開市集）；找不到就不給。"""
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    found = shutil.which("python")
+    return found if found and "windowsapps" not in found.lower() else None
+
+
 def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None,
                   language: str | None = None, profile: str = "coding",
                   with_mode: bool = True) -> list[tuple[str, str]]:
@@ -129,8 +140,8 @@ def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None
     with_mode=False：不含權限模式區塊。Agent 還要在後面接專案上下文與工具目錄，模式區塊由它放到最後。"""
     shell = shell or current_shell()
     language = DEFAULT_LANGUAGE if language is None else language
-    # office 使用者的電腦不一定有 python 在 PATH：給 penna 自己的直譯器（有標準函式庫的 decimal、csv）
-    office_python = f"Python for calculation scripts: \"{sys.executable}\"\n" if profile == "office" else ""
+    python = calculation_python() if profile == "office" else None
+    office_python = f"Python for calculation scripts: \"{python}\"\n" if python else ""
     env = (f"<env>\nWorking directory: {workdir}\nIs git repo: {(Path(workdir) / '.git').exists()}\n"
            f"Platform: {platform.system().lower()}\nShell for the Bash tool: {shell.label}\n"
            f"Today: {time.strftime('%Y-%m-%d')}\n{office_python}</env>")
