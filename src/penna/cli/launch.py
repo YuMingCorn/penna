@@ -92,31 +92,32 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
     """penna 指令的入口（cli.main 呼叫）：以 sys.exit 離開。"""
     from . import parse_args
 
-    args = parse_args(argv)
-    decision = None
-    if not (args.subcommand or args.init or args.shortcut) and wants_fullscreen(args):
-        from pathlib import Path
+    # 畫面開之前的 Ctrl-C（信任閘門掃描、載入 .env）也要和以前一樣以 130 離開，不能丟出 traceback
+    try:
+        args = parse_args(argv)
+        decision = None
+        if not (args.subcommand or args.init or args.shortcut) and wants_fullscreen(args):
+            from pathlib import Path
 
-        setup_windows_console()
-        boot.mark("args_parsed")
-        target_workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
-        boot.workdir = target_workdir
-        boot.stdin_tty, boot.stdout_tty = True, True   # wants_fullscreen 已經確認過
-        # 全螢幕前段的信任閘門：還是用 input() 問（畫面還沒開）；沒有風險時一個字都不印，所以 Console 也不建
-        decision = ensure_workspace_trust(target_workdir, _LazyConsole(highlight=False), explicit_trust=bool(args.trust),
-                                          interactive=True)
-        args.restricted = decision.restricted
-        boot.mark("trust_checked")
-        loaded = load_startup_env(args.restricted)
-        args.dotenv_names, args.dotenv_project_names = loaded.names, loaded.project_names
-        boot.mark("env_loaded")
-        if wants_fullscreen(args):   # .env 可以設 AGENT_TUI=0：那時改走行內介面，信任閘門已經問過，不再問第二次
-            # 輸入框補全檔名的根目錄：.env 可以設 AGENT_WORKDIR，所以載入之後再算一次（信任閘門照舊用載入之前的值）
-            workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
-            try:
+            setup_windows_console()
+            boot.mark("args_parsed")
+            target_workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
+            boot.workdir = target_workdir
+            boot.stdin_tty, boot.stdout_tty = True, True   # wants_fullscreen 已經確認過
+            # 全螢幕前段的信任閘門：還是用 input() 問（畫面還沒開）；沒有風險時一個字都不印，所以 Console 也不建
+            decision = ensure_workspace_trust(target_workdir, _LazyConsole(highlight=False),
+                                              explicit_trust=bool(args.trust), interactive=True)
+            args.restricted = decision.restricted
+            boot.mark("trust_checked")
+            loaded = load_startup_env(args.restricted)
+            args.dotenv_names, args.dotenv_project_names = loaded.names, loaded.project_names
+            boot.mark("env_loaded")
+            if wants_fullscreen(args):   # .env 可以設 AGENT_TUI=0：那時改走行內介面，信任閘門已經問過，不再問第二次
+                # 輸入框補全檔名的根目錄：.env 可以設 AGENT_WORKDIR，所以載入之後再算一次（信任閘門照舊用載入之前的值）
+                workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
                 sys.exit(asyncio.run(run_fullscreen(args, boot, workdir)))
-            except KeyboardInterrupt:
-                sys.exit(130)
+    except KeyboardInterrupt:
+        sys.exit(130)
     from .app import main as run_app
 
     boot.mark("app_imported")

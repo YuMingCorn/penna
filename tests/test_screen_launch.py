@@ -311,6 +311,18 @@ def test_restricted_mode_does_not_load_the_project_env_before_the_screen_opens(w
     assert seen == {"restricted": True, "user": "yes", "project": None}
 
 
+@pytest.mark.parametrize("where", ["ensure_workspace_trust", "load_startup_env"])
+def test_ctrl_c_before_the_screen_opens_leaves_with_130_and_no_traceback(work, monkeypatch, where):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(launch, where, interrupted)
+    monkeypatch.setattr(launch, "open_screen", lambda workdir: pytest.fail("畫面還沒開就中斷了，不該開"))
+    with pytest.raises(SystemExit) as stopped:
+        launch.main(["--workdir", str(work), "--trust"], boot=BootstrapState.start())
+    assert stopped.value.code == 130
+
+
 def test_agent_tui_zero_in_the_user_env_still_turns_the_full_screen_off(work, tmp_path, monkeypatch):
     _user_env(monkeypatch, tmp_path, "AGENT_TUI=0\n")
     handed: dict = {}
