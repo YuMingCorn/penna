@@ -63,7 +63,7 @@ class Request:
     def json(self) -> dict:
         try:
             data = json.loads(self.body.decode("utf-8") or "{}")
-        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as e:
             raise HttpError(400, f"request body must be UTF-8 JSON ({e})") from e
         if not isinstance(data, dict):
             raise HttpError(400, "request body must be a JSON object")

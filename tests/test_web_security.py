@@ -491,3 +491,10 @@ async def test_a_link_that_points_outside_the_folder_is_neither_listed_nor_downl
     answer = await client.get("/download", params={"name": "link.txt"})
     assert answer.status_code == 403 and b"outside" not in answer.content
     assert (await client.get("/download", params={"name": "inside.txt"})).content == b"inside"
+
+
+def test_a_deeply_nested_request_body_is_a_400_not_a_crash():
+    body = b"[" * 200_000 + b"]" * 200_000
+    with pytest.raises(HttpError) as refused:
+        Request("POST", "/ask", {}, {}, body).json()
+    assert refused.value.status == 400
