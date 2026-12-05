@@ -480,6 +480,13 @@ class PermissionEngine:
         return (self._match_call(at, rule, tool, args, segment)
                 and (tool.kind != "bash" or rule.spec is None or prefix_rule_covers(rule.spec, segment)))
 
+    def read_deny_filter(self, at: CheckScope) -> Callable[[Path], bool] | None:
+        rules = [r for r in self.deny if self._rule_applies(r, READ_PROBE)]
+        if not rules:
+            return None
+        return lambda path: any(r.spec is None or path_spec_matches(r.spec, canonical_target(path), at.workdir)
+                                for r in rules)
+
     def hidden(self, tool: Tool) -> bool:
         """沒有範圍的 deny 規則（例如 "Bash"）整個擋掉的工具：不送給模型，免得小模型一直呼叫、一直被拒絕。"""
         return any(r.spec is None and self._rule_applies(r, tool) for r in self.deny)

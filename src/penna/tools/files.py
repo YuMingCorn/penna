@@ -13,6 +13,7 @@ import shutil
 import subprocess
 from functools import partial
 from pathlib import Path
+from typing import Callable
 
 from .base import MAX_OUTPUT, Tool, ToolContext, _async, _rel, is_secret_env_name, obj, resolve_path
 from .documents import (BINARY_DOCUMENTS, DocumentError, decode_text, document_lines, document_suffix,
@@ -456,7 +457,17 @@ def ignored_dirs(workdir: Path) -> frozenset[str]:
     return PRUNE_DIRS | {n for n in names if n and n[0] not in "#!" and not any(c in n for c in "*?[]/\\")}
 
 
-def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_depth: int | None = None):
+def _real_path(entry: os.DirEntry) -> Path:
+    return Path(os.path.realpath(entry.path)) if entry.is_symlink() else Path(entry.path)
+
+
+def _denied_reads(ctx: ToolContext) -> Callable[[Path], bool] | None:
+    agent = ctx.agent
+    return None if agent is None else agent.services.permissions.read_deny_filter(agent.check_scope())
+
+
+def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_depth: int | None = None,
+               denied: Callable[[Path], bool] | None = None):
     """以 os.scandir 走訪 root 底下的檔案（DirEntry），不進入 skip 裡的資料夾；root 本身一律走訪。"""
     stack = [(str(root), 0)]
     while stack:
@@ -476,7 +487,7 @@ def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_dep
                             continue
                         if e.name not in skip and (max_depth is None or depth < max_depth):
                             stack.append((e.path, depth + 1))
-                    elif e.is_file() and not is_secret_env_name(e.name):   # 走訪不列 .env 金鑰檔；要看就直接指定檔案
+                    elif e.is_file() and not is_secret_env_name(e.name) and not (denied and denied(_real_path(e))):   # 走訪不列 .env 金鑰檔；要看就直接指定檔案
                         yield e
                 except OSError:
                     continue
@@ -539,7 +550,7 @@ def _glob(args: dict, ctx: ToolContext) -> str:
     prefix = len(str(root).rstrip("\\/")) + 1
     skip = ignored_dirs(ctx.workdir)
     matches: list[tuple[float, str]] = []
-    for e in walk_files(root, skip, max_depth=depth):
+    for e in walk_files(root, skip, max_depth=depth, denied=_denied_reads(ctx)):
         if rx.fullmatch(e.path[prefix:].replace(os.sep, "/")):
             try:
                 matches.append((e.stat().st_mtime, e.path))
@@ -571,7 +582,8 @@ def _grep(args: dict, ctx: ToolContext) -> str:
     # head_limit=0 是不限行數（輸出仍受 Tool.max_output 限制）；沒給才用預設的 MAX_MATCHES
     limit = None if raw_limit is not None and int(raw_limit) == 0 else max(1, min(int(raw_limit or MAX_MATCHES), 2000))
     skip = max(0, int(args.get("offset") or 0))
-    if shutil.which("rg"):
+    denied = _denied_reads(ctx)
+    if shutil.which("rg") and denied is None:
         # --sort path：rg 預設並行、檔案順序每次不同；分頁（offset）要每次都是同一個順序
         cmd = ["rg", "--no-heading", "--with-filename", "--line-number", "--color=never", "--path-separator", "/",
                "--sort", "path"]
@@ -596,7 +608,8 @@ def _grep(args: dict, ctx: ToolContext) -> str:
         prefix = workdir.as_posix().rstrip("/") + "/"
         lines = [ln[len(prefix):] if ln.startswith(prefix) else ln for ln in r.stdout.splitlines()]
     else:
-        lines = _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, count=count, context=context)
+        lines = _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, count=count, context=context,
+                         denied=denied)
         if isinstance(lines, str):
             return lines
     if not lines:
@@ -614,15 +627,16 @@ def _grep(args: dict, ctx: ToolContext) -> str:
 GREP_MODES = ("content", "files_with_matches", "count")
 
 
-def _grep_targets(workdir: Path, base: Path, file_glob: str | None) -> list[Path]:
+def _grep_targets(workdir: Path, base: Path, file_glob: str | None,
+                  denied: Callable[[Path], bool] | None = None) -> list[Path]:
     if base.is_file():
         return [base]
-    paths = [e.path for e in walk_files(base, ignored_dirs(workdir), hidden=False)
+    paths = [e.path for e in walk_files(base, ignored_dirs(workdir), hidden=False, denied=denied)
              if not file_glob or fnmatch.fnmatch(e.name, file_glob)]
     return [Path(p) for p in sorted(paths)]
 
 
-def _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, *, count=False, context=0):
+def _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, *, count=False, context=0, denied=None):
     flags = re.IGNORECASE if ignore_case else 0
     try:
         rx = re.compile(pattern, flags)
@@ -630,7 +644,7 @@ def _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, *, coun
     except re.error as e:
         return f"Error: bad regex: {e}"
     out: list[str] = []
-    for f in _grep_targets(workdir, base, file_glob):
+    for f in _grep_targets(workdir, base, file_glob, denied):
         try:
             data = f.read_bytes()
             if b"\0" in data[:8192]:
