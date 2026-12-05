@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag such as v0.0.73 to build the wheel, the sdist and single-file executables,
+# Push a tag such as v0.0.74 to build the wheel, the sdist and single-file executables,
 # and attach them to a GitHub release for that tag.
 on:
   push:

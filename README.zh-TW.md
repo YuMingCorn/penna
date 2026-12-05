@@ -200,7 +200,7 @@ python scripts/verify.py --full   # 落地前：平行跑全部測試，再跑 v
 
 CI 的 `gates` 工作另外檢查 `mypy --strict`（`runtime`、`context`、`model`）、分層與並行上限、確定性 eval 與 cassette 回放、SIGKILL 崩潰復原、執行上限與熔斷、全角色備援。專案支援的最低版本是 Python 3.11，部分 `asyncio` 行為在 3.11 上不同：改到 asyncio 相關程式時，落地前也用 3.11 跑一次測試（`uv sync --python 3.11 --extra test`）。
 
-推送 `v0.0.73` 這類標籤就會發佈：[release.yml](.github/workflows/release.yml) 建置 wheel 與 sdist，用 [packaging/penna.spec](packaging/penna.spec) 以 PyInstaller 建置 Windows 與 Linux 的執行檔，確認執行檔能印出版本並建立 `.env`，再把四個檔案放上 GitHub Release。
+推送 `v0.0.74` 這類標籤就會發佈：[release.yml](.github/workflows/release.yml) 建置 wheel 與 sdist，用 [packaging/penna.spec](packaging/penna.spec) 以 PyInstaller 建置 Windows 與 Linux 的執行檔，確認執行檔能印出版本並建立 `.env`，再把四個檔案放上 GitHub Release。
 
 ### 文件導覽
 

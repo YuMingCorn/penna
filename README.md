@@ -309,7 +309,7 @@ smoke/Scripts/penna.exe --version
 PENNA_HOME="$PWD/smoke_home" smoke/Scripts/penna.exe --init
 ```
 
-Push a tag such as `v0.0.73` to publish a release. [.github/workflows/release.yml](.github/workflows/release.yml) builds the wheel and the sdist, builds the Windows and Linux executables with PyInstaller from [packaging/penna.spec](packaging/penna.spec), checks that each executable prints its version and creates a `.env`, and attaches all four files to the GitHub release.
+Push a tag such as `v0.0.74` to publish a release. [.github/workflows/release.yml](.github/workflows/release.yml) builds the wheel and the sdist, builds the Windows and Linux executables with PyInstaller from [packaging/penna.spec](packaging/penna.spec), checks that each executable prints its version and creates a `.env`, and attaches all four files to the GitHub release.
 
 ### Documentation map
 
