@@ -387,8 +387,6 @@ def test_writing_a_document_from_arbitrary_json_arguments_returns_text_and_never
     assert isinstance(out, str) and out
 
 
-@pytest.mark.xfail(strict=True, reason="an integer of more than 4300 digits raises ValueError out of WriteDocument "
-                                       "(f-string comma format in _cell_text, str(blocks) in build_docx): document_write.py:86,137")
 @PROP_IO
 @given(st.sampled_from([4301, 5000, 20000]), st.sampled_from(["cell", "paragraph"]))
 def test_an_integer_too_long_to_print_is_reported_by_write_document_not_raised(digits, where):

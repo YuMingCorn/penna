@@ -19,6 +19,7 @@ DOC_APPLICATION = "penna WriteDocument"
 MAX_BLOCKS = 5000
 MAX_TABLE_COLUMNS = 63
 MAX_CHARS = 2_000_000
+MAX_INTEGER_BITS = 14_000
 _W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _BOLD = re.compile(r"\*\*(.+?)\*\*", re.S)
@@ -128,12 +129,25 @@ def _items(block: dict, where: str) -> list[str]:
     return [str(x) for x in items]
 
 
+def _reject_oversized_integers(blocks: list) -> None:
+    pending: list = [blocks]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, int) and not isinstance(node, bool) and node.bit_length() > MAX_INTEGER_BITS:
+            raise DocumentWriteError("a number in the blocks has too many digits; give it as text")
+        if isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, dict):
+            pending.extend(node.values())
+
+
 def build_docx(path: Path, blocks: list, title: str = "") -> int:
     """寫出 .docx，回傳區塊數。"""
     if not isinstance(blocks, list) or not blocks:
         raise DocumentWriteError("blocks must be a non-empty list")
     if len(blocks) > MAX_BLOCKS:
         raise DocumentWriteError(f"at most {MAX_BLOCKS} blocks per document")
+    _reject_oversized_integers(blocks)
     if len(str(blocks)) > MAX_CHARS:
         raise DocumentWriteError(f"the document is larger than {MAX_CHARS:,} characters")
     body, numbered = [_para(title, "Title")] if title else [], 0
