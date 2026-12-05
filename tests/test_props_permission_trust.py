@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 from rich.console import Console
@@ -189,6 +189,9 @@ mcp_configs = st.sampled_from([{"command": "node", "args": ["a"]}, {"command": "
 endpoint_values = st.sampled_from(["", "http://e.example/v1", "10.0.0.9", "k1"])
 
 
+PERMISSION_MODES = st.sampled_from(["default", "plan", "acceptEdits", "bypass", "bypassPermissions", "dontAsk", "auto"])
+
+
 @st.composite
 def project_docs(draw):
     doc: dict = {}
@@ -211,7 +214,8 @@ def project_docs(draw):
     if model is not None:
         doc["model"] = model
     config = draw(st.fixed_dictionaries({}, optional={"language": st.just("English"), "base_url": endpoint_values,
-                                                      "api_key": endpoint_values, "model": st.sampled_from(["", "m2"])}))
+                                                      "api_key": endpoint_values, "model": st.sampled_from(["", "m2"]),
+                                                      "permission_mode": PERMISSION_MODES}))
     if config:
         doc["config"] = config
     if draw(st.booleans()):
@@ -219,8 +223,11 @@ def project_docs(draw):
                                                        st.sampled_from([{"base_url": "http://n.example/v1"}, {"model": "x"},
                                                                         {"url": ""}]), max_size=2)),
                          "routing": {"lead": "n1"}, "fallback_order": ["n1"]}
-    if draw(st.booleans()):
-        doc["permissions"] = {"allow": draw(st.lists(st.sampled_from(["Read", "Bash(ls:*)", "Write"]), max_size=2, unique=True))}
+    permissions = draw(st.fixed_dictionaries({}, optional={
+        "allow": st.lists(st.sampled_from(["Read", "Bash(ls:*)", "Write"]), max_size=2, unique=True),
+        "defaultMode": PERMISSION_MODES}))
+    if permissions:
+        doc["permissions"] = permissions
     return doc
 
 
@@ -270,6 +277,8 @@ def loaded_hook_types(settings_obj) -> list:
 
 @PROPS
 @given(project_docs(), project_docs())
+@example({"permissions": {"defaultMode": "bypass"}}, {})
+@example({}, {"config": {"permission_mode": "bypass"}})
 def test_restricted_loading_drops_exactly_the_launch_risks_and_reports_each_kind(project, local):
     base = ROOT / f"restricted{next(_RUNS)}"
     home, work = base / "home", base / "work"
