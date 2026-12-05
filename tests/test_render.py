@@ -351,6 +351,7 @@ def test_agent_context_extra_adds_one_block(tmp_path):
     ctx = make_agent(tmp_path, FakeModel(), mode="acceptEdits")
     base = ctx.system_prompt_blocks()
     ctx.scope.system_prompt_extra = "  worktree 備註  "
+    ctx.refresh_system_prompt()   # 系統提示每段對話只組一次；正式程式的 system_prompt_extra 在建立 agent 時就給了
     blocks = ctx.system_prompt_blocks()
     # 這個區塊接在專案上下文之後、延遲載入工具目錄與權限模式（最常變的）之前
     cut = [n for n, _ in base].index("延遲載入工具目錄")
@@ -360,6 +361,7 @@ def test_agent_context_extra_adds_one_block(tmp_path):
     assert ctx.system_prompt().endswith("Permission mode: acceptEdits")
     # 只有空白等於沒給：不產生多餘區塊
     ctx.scope.system_prompt_extra = "   "
+    ctx.refresh_system_prompt()
     assert ctx.system_prompt_blocks() == base
 
 

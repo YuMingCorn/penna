@@ -244,6 +244,7 @@ async def cmd_new(app: App, args: str) -> Result:
 @command("/clear", "", "清空目前對話的上下文", "session")
 async def cmd_clear(app: App, args: str) -> Result | None:
     app.agent.scope.session.replace([])
+    app.agent.refresh_system_prompt()   # 訊息清空：前綴快取本來就要重來，下一次請求換新的系統提示（新的記憶索引）
     app.agent.scope.usage.reset()
     app.console.print("已清空目前對話的上下文（存檔仍保留在舊的 compact 紀錄之前）")
 

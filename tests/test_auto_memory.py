@@ -453,7 +453,7 @@ def test_a_linked_index_that_leaves_the_folder_is_not_read(mem, tmp_path):
 
 def test_the_prompt_section_tells_the_model_where_how_and_what_to_save(mem):
     section = memory_prompt_section(mem, "- [a](a.md) — hook")
-    assert str(mem.dir) in section and "Read, Write, Edit" in section and "no separate memory tool" in section
+    assert str(mem.dir) in section and "Read, Write, Edit" in section and "do not write them with Bash" in section
     for kind in ("user", "feedback", "project", "reference"):
         assert f"- {kind}:" in section
     for needle in ("**Why:**", "**How to apply:**", "absolute dates", "YYYY-MM-DD", "<type>_<topic>.md", "150 characters",
@@ -520,7 +520,7 @@ def test_the_disable_switch_removes_the_section_and_the_headers(tmp_path, monkey
 
 
 @pytest.mark.asyncio
-async def test_a_model_saves_a_memory_with_the_ordinary_file_tools_and_sees_it_next_turn(tmp_path):
+async def test_a_model_saves_a_memory_with_the_ordinary_file_tools_and_a_new_conversation_lists_it(tmp_path):
     work, home = tmp_path / "work", tmp_path / "home"
     work.mkdir()
     project = ProjectContext.load(work, home)
@@ -545,7 +545,10 @@ async def test_a_model_saves_a_memory_with_the_ordinary_file_tools_and_sees_it_n
     assert topic.is_file() and (d / "MEMORY.md").is_file()
     assert [e.is_error for e in events if isinstance(e, ev.ToolResult)] == [False, False]
     assert "use pytest -q" not in model.requests[0][0]["content"]
-    assert "[testing](feedback_testing.md) — use pytest -q" in model.requests[2][0]["content"]   # 下一輪的系統提示有索引了
+    # 系統提示每段對話只組一次（本機引擎的前綴快取）：同一段對話裡剛存的索引不會改動它，新對話才列出來
+    assert model.requests[2][0]["content"] == model.requests[0][0]["content"]
+    ctx.adopt_session(Session.create(work))
+    assert "[testing](feedback_testing.md) — use pytest -q" in ctx.system_prompt()
     assert str(d) in model.requests[0][0]["content"]
 
 

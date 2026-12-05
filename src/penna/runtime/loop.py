@@ -224,7 +224,9 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
         if cleared and session.trace is not None:
             session.trace.record("compaction_cleared", agent=name, tool_call_ids=cleared)
         tokens.reset()
-        after = tokens.current(system, session.messages)
+        if cleared:   # 舊的工具輸出被改寫，前綴快取從第一筆被清掉的開始就要重算：這時才換新的系統提示（沒清掉東西就不動）
+            agent.refresh_system_prompt()
+        after = tokens.current(agent.system_prompt(), session.messages)   # 接著要做摘要時，摘要請求仍用上面取的舊 system
         yield ev.CompactionDone(kind="clear", tokens_before=before, tokens_after=after,
                                 detail=f"清除 {len(cleared)} 筆工具輸出")
         if after < cfg.summarize_at:
@@ -289,8 +291,9 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
     else:
         new = [header]
     session.replace(new)
+    agent.refresh_system_prompt()   # 整段訊息換成摘要：前綴快取全空，這時才換新的系統提示（摘要請求用的是壓縮前的 system）
     tokens.reset()
-    after = tokens.current(system, session.messages)
+    after = tokens.current(agent.system_prompt(), session.messages)
     yield ev.CompactionDone(kind="summary", tokens_before=before, tokens_after=after, detail=detail)
 
 

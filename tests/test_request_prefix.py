@@ -90,12 +90,14 @@ def test_system_blocks_end_with_deferred_catalog_then_mode_blocks(tmp_path):
         assert ctx.system_prompt() == "\n\n".join(t for _, t in ctx.system_prompt_blocks())
 
 
-def test_activating_a_deferred_tool_only_changes_the_prompt_after_the_context_blocks(tmp_path):
+def test_rebuilding_after_a_deferred_tool_is_activated_only_changes_the_prompt_after_the_context_blocks(tmp_path):
     home, repo = _project_tree(tmp_path)
     ctx = _context(repo, home, "default", OpenAIModel(base_url="http://127.0.0.1:1/v1", api_key="local", model="m"))
     ctx.scope.system_prompt_extra = "worktree 備註"
     before = ctx.system_prompt()
     assert ctx.scope.tools.activate(["SymbolOutline"]) == ["SymbolOutline"]
+    assert ctx.system_prompt() == before               # 系統提示每段對話只組一次：啟用工具不動它
+    ctx.refresh_system_prompt()                        # 壓縮、新對話等重組的時機
     after = ctx.system_prompt()
     assert before != after                             # 目錄縮短了
     common = os.path.commonprefix([before, after])

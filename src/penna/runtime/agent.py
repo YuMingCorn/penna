@@ -200,6 +200,9 @@ class ChildSpec:
     can_ask: bool = True
 
 
+# 系統提示會顯示的 RunConfig 欄位：權限模式、回覆語言、助理類型。換了值就要重組系統提示（Agent.reconfigure）
+PROMPT_CONFIG_FIELDS = frozenset({"mode", "language", "profile"})
+
 Derivation = Callable[["Agent", ChildSpec], Any]
 
 CONFIG_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
@@ -263,6 +266,8 @@ class Agent:
     config: RunConfig
     services: RuntimeServices
     scope: AgentScope
+    # 凍結的系統提示（區塊, 凍結當下的工具名稱）；None = 下次要用時重組。見 system_prompt_blocks / refresh_system_prompt
+    _frozen_prompt: tuple[list[Block], list[str]] | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def create(cls, workdir: Path, model: ModelClient, session: Session, *, config: RunConfig | None = None,
@@ -283,12 +288,16 @@ class Agent:
 
     def adopt_session(self, session: Session) -> None:
         self.scope.session = session
+        self.refresh_system_prompt()   # 新的對話：訊息從頭開始，前綴快取本來就是空的，這時才換新的系統提示
         self.scope.usage.reset()
         if self.services.checkpoints is not None:
             self.services.checkpoints.adopt(session.checkpoint_records())
 
     def reconfigure(self, **changes: Any) -> None:
+        shown = any(k in PROMPT_CONFIG_FIELDS and getattr(self.config, k) != v for k, v in changes.items())
         self.config = replace(self.config, **changes)
+        if shown:
+            self.refresh_system_prompt()
 
     def set_profile(self, profile: str) -> None:
         self.reconfigure(profile=profile)
@@ -336,6 +345,7 @@ class Agent:
     def use_project(self, project: ProjectContext) -> None:
         from ..tools.project import skill_tool
         self.services.project = project
+        self.refresh_system_prompt()
         self.services.permissions.memory_layout = project.memory_layout
         self.scope.tools.add(skill_tool(project))
 
@@ -366,11 +376,31 @@ class Agent:
         return self.services.permissions.hidden_from_model(tool)
 
     def system_prompt_blocks(self) -> list[Block]:
-        """系統提示拆成 (區塊名稱, 文字)，給 /context 逐區塊估 token；`system_prompt()` 就是把它們用空行串起來。
+        """這段對話現在送給模型的系統提示，拆成 (區塊名稱, 文字)，給 /context 逐區塊估 token。
+
+        本機伺服器只有一個 slot，KV cache 靠前綴比對，系統提示在對話中途差一個位元組，整段對話都要重新 prefill
+        （實測：寫一則記憶讓索引多一行，就重算了 8803 tokens）。所以系統提示每段對話只組一次，之後每次請求
+        （含壓縮的摘要請求）都用同一份，記憶索引、延遲載入工具目錄也就停在組出來的那一刻。
+        只有對話的訊息本來就要整段重算、或使用者明確改了提示會顯示的東西時才重組（refresh_system_prompt 的呼叫點）：
+        新對話與接續對話（adopt_session）、/clear、壓縮之後（loop._compact）、換權限模式／語言／助理類型（reconfigure）、
+        專案上下文重讀（use_project）。工具登錄表多了或少了工具（MCP 連線、/mcp reconnect）也重組：
+        工具名稱和凍結當下不同就算變了；ToolSearch 啟用延遲工具不算（登錄表的名單沒變），目錄照舊不縮短。"""
+        names = self.scope.tools.names()
+        frozen = self._frozen_prompt
+        if frozen is None or frozen[1] != names:
+            frozen = self._frozen_prompt = (self._build_system_prompt_blocks(), names)
+        return list(frozen[0])
+
+    def refresh_system_prompt(self) -> None:
+        """丟掉凍結的系統提示：下一次需要時才重組（這裡不組，連續多個重組的原因只會組一次）。"""
+        self._frozen_prompt = None
+
+    def _build_system_prompt_blocks(self) -> list[Block]:
+        """現組一份系統提示的區塊。
 
         順序照「多久變一次」由慢到快排，本機伺服器的 KV cache 靠前綴比對：
         固定的指令與環境 → 專案說明檔、Skill、記憶索引 → 額外上下文
-        → 延遲載入工具目錄（ToolSearch 啟用工具時會縮短）→ 權限模式（/mode 會改）。"""
+        → 延遲載入工具目錄 → 權限模式（/mode 會改，所以放最尾端）。"""
         cfg, scope = self.config, self.scope
         blocks = static_system_blocks(scope.workdir, language=cfg.language, profile=cfg.profile)
         if self.services.project:

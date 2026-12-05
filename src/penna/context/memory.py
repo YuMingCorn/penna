@@ -304,7 +304,7 @@ def memory_prompt_section(layout: MemoryLayout, index_text: str) -> str:
         "# Auto memory",
         f"You have a persistent, file-based memory in `{layout.dir}`. It lasts across conversations. "
         "The directory may not exist yet; Write creates it. Read, Write, Edit, Grep and Glob work on it "
-        "without asking the user. There is no separate memory tool. "
+        "without asking the user. Use Read, Write and Edit for memory files; do not write them with Bash. "
         "Keep it so that a later conversation knows who the user is, how they want you to work, what to repeat "
         "or avoid, and the context behind their work.",
         _TYPES_TEXT,
