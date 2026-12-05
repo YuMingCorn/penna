@@ -15,7 +15,8 @@ from penna.context.config import DEFAULT_LANGUAGE
 from penna.context.memory import (INDEX_MAX_BYTES, INDEX_MAX_LINES, INDEX_NAME, INDEX_TRUNCATED, MAX_KEY_CHARS,
                                   OVERRIDE_ENV, MemoryLayout, PathTraversalError, load_index, memory_prompt_section,
                                   resolve_layout, sanitize_path_key, validate_memory_path)
-from penna.context.prompt import BASE, PROFILES, calculation_python, language_block, shell_guidance, system_blocks
+from penna.context.prompt import (BASE, PROFILES, calculation_python, language_block, shell_guidance, static_system_blocks,
+                                  system_blocks)
 from penna.tools.shell import Shell
 
 from .prompt_helpers import build_system_prompt
@@ -309,7 +310,8 @@ BLOCK_ORDER = ["BASE", "<env>", "<shell-notes>", "<language>", "專案上下文"
 def test_the_system_prompt_is_the_blocks_joined_with_blank_lines_in_slow_to_fast_changing_order(
         mode, extra, shell, language, profile, with_mode):
     with tempfile.TemporaryDirectory() as tmp:
-        blocks = system_blocks(Path(tmp), mode, extra, shell=shell, language=language, profile=profile, with_mode=with_mode)
+        blocks = (system_blocks(Path(tmp), mode, extra, shell=shell, language=language, profile=profile) if with_mode
+                  else static_system_blocks(Path(tmp), extra, shell=shell, language=language, profile=profile))
     names = [name for name, _ in blocks]
     assert blocks[0][1] == PROFILES.get(profile, BASE)
     assert names[1].startswith("<env>")
@@ -335,7 +337,7 @@ def test_switching_the_permission_mode_only_changes_the_end_of_the_system_prompt
                                                                                   profile):
     with tempfile.TemporaryDirectory() as tmp:
         kwargs = dict(extra=extra, shell=shell, language=language, profile=profile)
-        static = "\n\n".join(text for _, text in system_blocks(Path(tmp), first, with_mode=False, **kwargs))
+        static = "\n\n".join(text for _, text in static_system_blocks(Path(tmp), **kwargs))
         one = build_system_prompt(Path(tmp), first, **kwargs)
         two = build_system_prompt(Path(tmp), second, **kwargs)
     assert one.startswith(static + "\n\nPermission mode: ") and two.startswith(static + "\n\nPermission mode: ")

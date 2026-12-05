@@ -5,7 +5,7 @@ import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 if TYPE_CHECKING:
     from .memory import MemoryHeader, MemoryLayout
@@ -126,6 +126,11 @@ def render_instructions(files: list[InstructionFile], max_chars: int) -> str:
         parts.append(f"（另有 {dropped} 個優先度較低的說明檔因長度上限 {max_chars} 字元未載入）")
     parts.append("</project-instructions>")
     return "\n".join(parts)
+
+
+class Block(NamedTuple):
+    name: str
+    text: str
 
 
 SkillSource = Literal["personal", "project", "extra"]
@@ -400,21 +405,21 @@ class ProjectContext:
             self.memories = scan_headers(self.memory_layout)
         return self.memories
 
-    def section_texts(self, tool_names: Iterable[str] | None = None) -> list[tuple[str, str]]:
-        out: list[tuple[str, str]] = []
+    def section_texts(self, tool_names: Iterable[str] | None = None) -> list[Block]:
+        out: list[Block] = []
         n = len(self.instructions)
         block = render_instructions(self.instructions, self.max_instruction_chars)
         if block:
-            out.append((f"專案說明檔（{n} 個）", block))
+            out.append(Block(f"專案說明檔（{n} 個）", block))
         names = None if tool_names is None else list(tool_names)
         skills = render_skills(self.skills, tool_names=names)
         if skills:
-            out.append((f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
+            out.append(Block(f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
         layout = self.memory_layout
         if layout is not None and layout.enabled:
             from .memory import load_index, memory_prompt_section
 
-            out.append(("記憶", memory_prompt_section(layout, load_index(layout))))
+            out.append(Block("記憶", memory_prompt_section(layout, load_index(layout))))
         return out
 
     def instruction_sizes(self) -> list[tuple[str, str]]:

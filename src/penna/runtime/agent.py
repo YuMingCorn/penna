@@ -16,8 +16,8 @@ from .limits import BudgetLedger, RunLimits
 from .usage import UsageTracker
 from ..context.compact import CompactionConfig
 from ..context.config import DEFAULT_LANGUAGE, ChildEnv
-from ..context.project import ProjectContext
-from ..context.prompt import mode_blocks, system_blocks
+from ..context.project import Block, ProjectContext
+from ..context.prompt import mode_blocks, static_system_blocks
 from ..context.session import Session
 from ..model.client import ModelClient
 from ..model.dialect import WindowFact
@@ -361,23 +361,22 @@ class Agent:
             return True
         return self.services.permissions.hidden(tool)
 
-    def system_prompt_blocks(self) -> list[tuple[str, str]]:
+    def system_prompt_blocks(self) -> list[Block]:
         """系統提示拆成 (區塊名稱, 文字)，給 /context 逐區塊估 token；`system_prompt()` 就是把它們用空行串起來。
 
         順序照「多久變一次」由慢到快排，本機伺服器的 KV cache 靠前綴比對：
         固定的指令與環境 → 專案說明檔、Skill、記憶索引 → 額外上下文
         → 延遲載入工具目錄（ToolSearch 啟用工具時會縮短）→ 權限模式（/mode 會改）。"""
         cfg, scope = self.config, self.scope
-        blocks = system_blocks(scope.workdir, cfg.mode, "", language=cfg.language, profile=cfg.profile,
-                               with_mode=False)
+        blocks = static_system_blocks(scope.workdir, language=cfg.language, profile=cfg.profile)
         if self.services.project:
             blocks += self.services.project.section_texts(tool_names=scope.tools.names())
         if scope.system_prompt_extra.strip():
-            blocks.append(("額外上下文（system_prompt_extra）", scope.system_prompt_extra.strip()))
+            blocks.append(Block("額外上下文（system_prompt_extra）", scope.system_prompt_extra.strip()))
         deferred = scope.tools.deferred_catalog(self.hides_tool)
         if deferred:
             names = ", ".join(tname for tname, _ in deferred)
-            blocks.append(("延遲載入工具目錄", f"<deferred-tools>Load via ToolSearch: {names}</deferred-tools>"))
+            blocks.append(Block("延遲載入工具目錄", f"<deferred-tools>Load via ToolSearch: {names}</deferred-tools>"))
         return blocks + mode_blocks(cfg.mode)
 
     def system_prompt(self) -> str:

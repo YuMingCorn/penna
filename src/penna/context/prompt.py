@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from ..context.config import DEFAULT_LANGUAGE
+from ..context.project import Block
 from ..tools.shell import Shell, current_shell
 
 BASE = """You are a coding agent running in the user's terminal, similar to Claude Code.
@@ -100,13 +101,13 @@ def shell_guidance(shell: Shell) -> str:
     return ""
 
 
-def mode_blocks(mode: str) -> list[tuple[str, str]]:
-    blocks = [("權限模式", f"Permission mode: {mode}")]
+def mode_blocks(mode: str) -> list[Block]:
+    blocks = [Block("權限模式", f"Permission mode: {mode}")]
     if mode == "plan":
-        blocks.append(("plan 模式提示", "You are in PLAN MODE: only read-only tools work. Investigate, then present a plan "
+        blocks.append(Block("plan 模式提示", "You are in PLAN MODE: only read-only tools work. Investigate, then present a plan "
                                         "and wait for the user to switch modes before changing anything."))
     if mode == "auto":
-        blocks.append(("auto 模式提示", "Permission mode is AUTO: calls that would normally prompt are judged by a permission "
+        blocks.append(Block("auto 模式提示", "Permission mode is AUTO: calls that would normally prompt are judged by a permission "
                                         "classifier, which may allow, deny, or still ask. Write your plan in your reply as usual, so "
                                         "the classifier can tell what the user asked for; never assume a call is pre-approved."))
     return blocks
@@ -123,8 +124,12 @@ def calculation_python() -> str | None:
 
 
 def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None,
-                  language: str | None = None, profile: str = "coding",
-                  with_mode: bool = True) -> list[tuple[str, str]]:
+                  language: str | None = None, profile: str = "coding") -> list[Block]:
+    return [*static_system_blocks(workdir, extra, shell, language, profile), *mode_blocks(mode)]
+
+
+def static_system_blocks(workdir: Path, extra: str = "", shell: Shell | None = None,
+                         language: str | None = None, profile: str = "coding") -> list[Block]:
     shell = shell or current_shell()
     language = DEFAULT_LANGUAGE if language is None else language
     python = calculation_python() if profile == "office" else None
@@ -136,15 +141,13 @@ def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None
 
     # KV-cache 友善排序：靜態前綴（BASE / <env> / shell-notes / language / extra）放前面，
     # 動態區塊（Permission mode / plan / auto 提示）放尾端，避免 /mode 切換讓整個本機 KV cache 失效。
-    blocks: list[tuple[str, str]] = [("BASE 核心指令", PROFILES.get(profile, BASE)),
-                                     ("<env> 環境", env)]
+    blocks = [Block("BASE 核心指令", PROFILES.get(profile, BASE)),
+              Block("<env> 環境", env)]
     if guide:
-        blocks.append(("<shell-notes> shell 語法", "<shell-notes>\n" + guide + "\n</shell-notes>"))
+        blocks.append(Block("<shell-notes> shell 語法", "<shell-notes>\n" + guide + "\n</shell-notes>"))
     lang = language_block(language)
     if lang:
-        blocks.append((f"<language> 回覆語言：{language}", lang))
+        blocks.append(Block(f"<language> 回覆語言：{language}", lang))
     if extra.strip():
-        blocks.append(("專案上下文（說明檔 / Skill / 記憶）", extra.strip()))
-    if with_mode:
-        blocks += mode_blocks(mode)
+        blocks.append(Block("專案上下文（說明檔 / Skill / 記憶）", extra.strip()))
     return blocks
