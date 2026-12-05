@@ -78,6 +78,24 @@ def test_an_undecodable_line_in_the_middle_is_skipped_with_its_line_number(tmp_p
 
 # ---- 使用者停止還是崩潰 -----------------------------------------------------------------------
 
+def test_unicode_line_separators_inside_a_message_do_not_split_its_record(tmp_path):
+    separators = "a\u2028b\u2029c\u0085d\x1ce"
+    s = new_session(tmp_path)
+    s.append({"role": "user", "content": separators})
+    s.append({"role": "assistant", "content": "ok"})
+    loaded = Session.load(tmp_path, "s1")
+    assert [m["content"] for m in loaded.messages] == [separators, "ok"]
+    assert loaded.recovery.warnings == ()
+
+
+def test_invalid_utf8_inside_a_record_is_replaced_not_dropped(tmp_path):
+    path = sessions_dir(tmp_path) / "s1.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'{"kind": "message", "message": {"role": "user", "content": "x\xffy"}}\n')
+    loaded = Session.load(tmp_path, "s1")
+    assert [m["content"] for m in loaded.messages][0] == "x\ufffdy"
+
+
 def test_only_calls_open_at_a_turn_cancelled_record_count_as_stopped_by_the_user(tmp_path):
     s = new_session(tmp_path)
     s.append({"role": "user", "content": "go"})
@@ -208,6 +226,33 @@ def test_orphans_are_reported_until_the_model_is_told_and_this_processs_own_task
     assert "<session-recovered>" in note and "task_1" in note and "sleep 99" in note
     assert first.take_recovery_note() == ""
     assert Session.load(tmp_path, "s1").recovery.orphans == ()
+
+
+def test_unfinished_work_in_a_child_file_is_found_among_its_messages_and_events(tmp_path):
+    write_lines(sessions_dir(tmp_path) / "s1.jsonl",
+                {"kind": "message", "message": {"role": "user", "content": "go"}},
+                {"kind": "event", "event": {"type": "done"}})
+    write_lines(sessions_dir(tmp_path) / "s1.sub1.jsonl",
+                {"kind": "message", "message": {"role": "user", "content": "task"}},
+                {"kind": "event", "event": {"type": "tool_result", "content": "x" * 50}},
+                {"kind": "bg_task_started", "proc": OTHER, "task_id": "bg_7", "task_kind": "bash", "name": "tail -f log"},
+                {"kind": "message", "message": {"role": "assistant", "content": "waiting"}},
+                {"kind": "bg_task_started", "proc": OTHER, "task_id": "bg_8", "task_kind": "bash", "name": "sleep 5"},
+                {"kind": "bg_task_finished", "proc": OTHER, "task_id": "bg_8", "state": "exited 0"})
+    assert [o.id for o in Session.load(tmp_path, "s1").recovery.orphans] == ["bg_7"]
+
+
+def test_only_a_done_event_closes_the_request_and_other_events_are_not_needed_to_load(tmp_path):
+    path = sessions_dir(tmp_path) / "s1.jsonl"
+    write_lines(path,
+                {"kind": "message", "message": {"role": "user", "content": "q"}},
+                {"kind": "event", "event": {"type": "tool_result", "content": 'says "type": "done" in text'}},
+                {"kind": "message", "message": {"role": "assistant", "content": "a"}})
+    assert Session.load(tmp_path, "s1").recovery.cut_off
+    write_lines(sessions_dir(tmp_path) / "s2.jsonl",
+                {"kind": "message", "message": {"role": "user", "content": "q"}},
+                {"kind": "event", "event": {"type": "done"}})
+    assert not Session.load(tmp_path, "s2").recovery.cut_off
 
 
 @pytest.mark.asyncio

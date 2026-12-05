@@ -12,7 +12,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from penna.context.session import CRASHED, CUT_OFF_NOTE, Session, _read_records
+from penna.context.session import CRASHED, CUT_OFF_NOTE, Session
 from penna.runtime import events as ev
 
 CONTENT_ALPHABET = ("", "plain", "é中😀", "a\nb\r\nc", "\"quoted\" \\ back", "\x00\x0b\x0c\x1c\x1d\x1e\x7f​")
@@ -182,7 +182,7 @@ def test_every_persisted_event_survives_the_session_file_unchanged(cls, tmp_path
     event = build(cls)
     session = Session.create(tmp_path, persist=True)
     session.record(event, trace=False)
-    records = _read_records(session.path, [])
+    records = [json.loads(line) for line in session.path.read_text(encoding="utf-8").splitlines()]
     assert records == [{"kind": "event", "event": event.to_dict()}]
     assert json.loads(json.dumps(event.to_dict(), ensure_ascii=False)) == event.to_dict()
     assert event.to_dict()["type"] == cls.type

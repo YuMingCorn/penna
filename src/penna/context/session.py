@@ -23,6 +23,7 @@ proc 是寫下紀錄的行程（PROCESS_ID）：背景工作的 id 每個行程�
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import time
@@ -30,7 +31,7 @@ import uuid
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from ..runtime.events import Event
 from ..runtime.trace import Trace
@@ -100,9 +101,20 @@ class Recovery:
         return out
 
 
-def _read_records(path: Path, warnings: list[str]) -> list[dict[str, Any]]:
+_RECORD_KIND_PREFIX = '{"kind": "'
+_EVENT_RECORD_PREFIX = (_RECORD_KIND_PREFIX + 'event"').encode()
+_DONE_EVENT_MARK = b'"type": "done"'
+_LIFECYCLE_RECORD_PREFIXES = tuple((_RECORD_KIND_PREFIX + kind + '"').encode() for kind in sorted(LIFECYCLE_KINDS))
+
+
+def _read_records(path: Path, warnings: list[str],
+                  only_prefixes: tuple[bytes, ...] | None = None) -> Iterator[dict[str, Any]]:
     """讀一個存檔的所有紀錄。最後一行沒有換行（寫到一半被硬殺）時截掉它，之後加的紀錄才不會黏在殘缺的行後面；
     中間解析不出來的行略過。兩種情況都記一則警告。"""
+    return _parse_records(_read_complete_lines(path, warnings), path.name, warnings, only_prefixes)
+
+
+def _read_complete_lines(path: Path, warnings: list[str]) -> bytes:
     data = path.read_bytes()
     if data and not data.endswith(b"\n"):
         keep = data.rfind(b"\n") + 1
@@ -110,18 +122,27 @@ def _read_records(path: Path, warnings: list[str]) -> list[dict[str, Any]]:
             f.truncate(keep)
         warnings.append(f"{path.name}：最後一筆紀錄只寫了一半（{len(data) - keep} bytes），已截掉。")
         data = data[:keep]
-    records: list[dict[str, Any]] = []
-    for n, line in enumerate(data.decode("utf-8", errors="replace").split("\n"), 1):
-        if not line.strip():
+    return data
+
+
+def _parse_records(data: bytes, name: str, warnings: list[str],
+                   only_prefixes: tuple[bytes, ...] | None) -> Iterator[dict[str, Any]]:
+    for n, line in enumerate(io.BytesIO(data), 1):
+        if not line.strip() or _is_unneeded(line, only_prefixes):
             continue
         try:
-            rec = json.loads(line)
+            rec = json.loads(line.decode("utf-8", errors="replace"))
         except json.JSONDecodeError:
-            warnings.append(f"{path.name} 第 {n} 行不是完整的紀錄，已略過。")
+            warnings.append(f"{name} 第 {n} 行不是完整的紀錄，已略過。")
             continue
         if isinstance(rec, dict):
-            records.append(rec)
-    return records
+            yield rec
+
+
+def _is_unneeded(line: bytes, only_prefixes: tuple[bytes, ...] | None) -> bool:
+    if only_prefixes is not None:
+        return not line.startswith(only_prefixes)
+    return line.startswith(_EVENT_RECORD_PREFIX) and _DONE_EVENT_MARK not in line
 
 
 def _append_record(path: Path, rec: dict[str, Any]) -> None:
@@ -174,6 +195,13 @@ class Session:
         return s
 
     @classmethod
+    def _live_work_in(cls, path: Path, warnings: list[str]) -> list[Orphan]:
+        s = cls(path)
+        for rec in _read_records(path, warnings, only_prefixes=_LIFECYCLE_RECORD_PREFIXES):
+            s._apply(rec)
+        return s._orphans()
+
+    @classmethod
     def load(cls, workdir: Path, session_id: str) -> "Session":
         """重播存檔並對帳：沒有結果的工具呼叫補上結果（只有 turn_cancelled 之後的才算使用者停止），
         沒結束的請求補一則說明，找出還在跑就斷掉的背景工作（含子 agent 的存檔）。結果放在 recovery。"""
@@ -191,7 +219,7 @@ class Session:
             s.log("request_lost")
         orphans = s._orphans()
         for child in sorted(path.parent.glob(f"{path.stem}.*.jsonl")):   # 子 agent 的存檔
-            orphans += cls._replay(child, warnings)._orphans()
+            orphans += cls._live_work_in(child, warnings)
         s._unreported = orphans
         s.recovery = Recovery(tuple(warnings), tuple(unfinished), tuple(orphans), cut_off)
         return s
