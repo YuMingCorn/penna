@@ -3,6 +3,12 @@
 只有標準函式庫（不匯入 prompt_toolkit、rich 或其他 penna 模組），所以任何啟動階段都能匯入它。
 `PENNA_PROFILE_STARTUP=1` 時，程式結束後把 `report()` 印到真正的 stderr（見 cli/__init__.py）。
 Python 直譯器啟動之前的時間在這裡量不到，由 scripts/bench_tui.py 從外面量。
+
+檢查點依序（全螢幕路徑；其他路徑沒有 env_loaded、screen_opened、first_frame，而 app_imported 在 args_parsed 之前）：
+cli_imported → args_parsed → trust_checked → env_loaded → screen_opened → first_frame → app_imported →
+agent_built → ready → exit。first_frame 之前只做信任閘門讀的檔案（trust.json、工作區風險掃描）與 .env 載入這兩件
+讀檔的事：沒有背景讀檔的執行緒，build() 外面也不包 gather()；匯入 cli.app 與 build() 都在第一幀之後。
+ready 是輸入層接好、主迴圈要開始等輸入的那一刻。
 """
 
 from __future__ import annotations
