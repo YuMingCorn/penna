@@ -136,7 +136,9 @@ class Source:
         return next((a for a in self.ancestors(node) if isinstance(a, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
 
     def qualname(self, node: ast.AST) -> str:
-        names = [a.name for a in self.ancestors(node) if isinstance(a, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+        scope = self.ancestors(node) if node in self.parent else (
+            d for d in self.of(ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)[::-1] if d.lineno <= node.lineno <= d.end_lineno)
+        names = [a.name for a in scope if isinstance(a, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
         return ".".join(reversed(names)) or "<module>"
 
     def segment(self, node: ast.AST) -> str:
@@ -505,6 +507,7 @@ _JSON_SOURCES = {"json.loads", "json.load"}
 
 
 def _decoded_json(src: Source, node: ast.AST) -> bool:
+    node = node.value if isinstance(node, ast.Await) else node
     return isinstance(node, ast.Call) and (
         src.canonical(node.func) in _JSON_SOURCES or (isinstance(node.func, ast.Attribute) and node.func.attr == "json" and not node.args))
 
@@ -768,6 +771,152 @@ def _fixed_temp_name_replace(src: Source) -> Iterator[Hit]:
             if any(isinstance(n, ast.Name) and n.id == name for n in (moved, os_moved)):
                 yield assign.value, f"{name} is a fixed temporary name that is later renamed over the target"
                 break
+
+
+def _self_attributes(node: ast.AST) -> set[str]:
+    return {n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "self"}
+
+
+def _sets_self_attribute(stmt: ast.AST, attrs: set[str]) -> bool:
+    for n in ast.walk(stmt):
+        targets = n.targets if isinstance(n, ast.Assign) else [n.target] if isinstance(n, (ast.AugAssign, ast.AnnAssign)) else []
+        if any(isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self" and t.attr in attrs for t in targets):
+            return True
+    return False
+
+
+@rule("PL020", "check-await-claim",
+      bug="an async handler that checks a shared flag (`if self.running: refuse`), awaits, and only then sets the flag lets a "
+          "second request pass the same check while the first is suspended, so both start",
+      use="set the flag in the same synchronous stretch as the check, before the first await (and clear it in a finally)",
+      evidence="H1 (verify-penna finding), sec-web lane")
+def _check_await_claim(src: Source) -> Iterator[Hit]:
+    for guard in src.of(ast.If):
+        fn = src.enclosing_function(guard)
+        if not isinstance(fn, ast.AsyncFunctionDef) or not guard.body or not isinstance(guard.body[-1], (ast.Raise, ast.Return)):
+            continue
+        attrs = _self_attributes(guard.test)
+        block = next((b for f in ("body", "orelse", "finalbody") if guard in (b := getattr(src.parent[guard], f, None) or [])), [])
+        awaited = None
+        for later in block[block.index(guard) + 1:] if attrs else []:
+            if _sets_self_attribute(later, attrs):
+                if awaited is not None:
+                    yield awaited, f"self.{sorted(attrs)[0]} is checked, awaited past, then set"
+                break
+            awaited = awaited or next((n for n in ast.walk(later) if isinstance(n, ast.Await) and src.enclosing_function(n) is fn), None)
+
+
+@rule("PL021", "dict-keyed-by-tool-call-id",
+      bug="a local model reuses ids such as 'call_0', so a dict keyed by tool_call_id alone lets a second pending call "
+          "overwrite the first, and the first call's cleanup then deletes the second one's entry",
+      use="a key that is unique per request (tool_call_id plus a counter or the request object), or refuse a duplicate id",
+      evidence="H2 (verify-penna finding), sec-web lane, prove C14")
+def _dict_keyed_by_tool_call_id(src: Source) -> Iterator[Hit]:
+    for sub in src.of(ast.Subscript):
+        key = sub.slice
+        if isinstance(sub.ctx, ast.Store) and ((isinstance(key, ast.Attribute) and key.attr == "tool_call_id")
+                                               or (isinstance(key, ast.Name) and key.id == "tool_call_id")):
+            yield sub, "a mapping is keyed by tool_call_id alone"
+
+
+@rule("PL016", "unicode-line-split-on-protocol-data",
+      bug="str.splitlines() and httpx aiter_lines()/iter_lines() also split on U+0085, U+2028 and U+2029, which JSON written "
+          "with ensure_ascii=False keeps inside a string, so one JSONL or SSE record is cut in two and both halves are dropped "
+          "as 'not a complete record'",
+      use='split("\\n") on the whole text, or read the stream as bytes and split on b"\\n"',
+      evidence="prove lane C1 (session.py) and C4 (client.py)")
+def _unicode_line_split_on_protocol_data(src: Source) -> Iterator[Hit]:
+    parsing = {fn for fn in src.of(ast.FunctionDef, ast.AsyncFunctionDef)
+               if any(src.canonical(c.func) in _JSON_SOURCES for c in _function_nodes(src, fn, ast.Call))}
+    for call in src.calls:
+        if not isinstance(call.func, ast.Attribute):
+            continue
+        if call.func.attr in ("aiter_lines", "iter_lines"):
+            yield call, f"{call.func.attr}() splits a stream on Unicode line separators"
+        elif call.func.attr == "splitlines" and src.enclosing_function(call) in parsing:
+            yield call, "splitlines() feeds a JSON parser"
+
+
+def _json_text_with_raw_unicode(src: Source, node: ast.AST) -> bool:
+    return any(isinstance(n, ast.Call) and src.canonical(n.func) == "json.dumps"
+               and any(k.arg == "ensure_ascii" and isinstance(k.value, ast.Constant) and k.value.value is False for k in n.keywords)
+               for n in ast.walk(node))
+
+
+def _strict_file(src: Source, write: ast.Call) -> bool:
+    target = write.func.value
+    for a in src.ancestors(write):
+        if isinstance(a, ast.With):
+            for item in a.items:
+                if isinstance(target, ast.Name) and isinstance(item.optional_vars, ast.Name) and item.optional_vars.id == target.id \
+                        and isinstance(item.context_expr, ast.Call) and keyword(item.context_expr, "errors") is None:
+                    return True
+    return False
+
+
+@rule("PL017", "strict-utf-8-write-of-raw-json",
+      bug="json.dumps(ensure_ascii=False) keeps a lone surrogate (a model can emit \\ud800) as is, and a strict utf-8 encode "
+          "raises UnicodeEncodeError, so one bad character crashes the save, the stream or the reply",
+      use='errors="replace" on the encode / open / write_text, or json.dumps with ensure_ascii=True',
+      evidence="prove lane C3 (session.py)")
+def _strict_utf8_write_of_raw_json(src: Source) -> Iterator[Hit]:
+    for call in src.calls:
+        if has_star_arguments(call) or not isinstance(call.func, ast.Attribute) or keyword(call, "errors") is not None:
+            continue
+        attr = call.func.attr
+        if attr == "encode" and _json_text_with_raw_unicode(src, call.func.value):
+            yield call, "encode() is strict on JSON that may hold a lone surrogate"
+        elif attr == "write_text" and call.args and _json_text_with_raw_unicode(src, call.args[0]):
+            yield call, "write_text() is strict on JSON that may hold a lone surrogate"
+        elif attr == "write" and call.args and _json_text_with_raw_unicode(src, call.args[0]) and _strict_file(src, call):
+            yield call, "a strict utf-8 file receives JSON that may hold a lone surrogate"
+
+
+def _silent(handler: ast.ExceptHandler) -> bool:
+    return all(isinstance(s, (ast.Pass, ast.Continue, ast.Break)) or (isinstance(s, ast.Return) and (s.value is None or isinstance(s.value, ast.Constant)))
+               or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)) for s in handler.body)
+
+
+@rule("PL018", "blind-except-swallow",
+      bug="`except Exception: pass` (or bare `except:`) without binding the exception hides every failure in its try body, so "
+          "a real bug looks like 'nothing happened' and nobody can find it",
+      use="catch the specific exceptions the call documents, or bind it (`except Exception as exc`) and report or re-raise it",
+      evidence="comments-cli lane; 6ae6305 0e0a215")
+def _blind_except_swallow(src: Source) -> Iterator[Hit]:
+    for handler in src.of(ast.ExceptHandler):
+        if handler.name is None and (handler.type is None or src.canonical(handler.type) in ("Exception", "BaseException")) and _silent(handler):
+            yield handler.type or handler, "the handler drops the exception without a trace"
+
+
+_NOQA = re.compile(r"#\s*noqa\b(?::\s*([A-Za-z0-9, ]+))?")
+
+
+def _enforced_lint_codes() -> set[str]:
+    codes: set[str] = set()
+    for workflow in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
+        for m in re.finditer(r"--select\s+([A-Z0-9,]+)", workflow.read_text(encoding="utf-8")):
+            codes |= set(m[1].split(","))
+    return codes
+
+
+ENFORCED_LINT_CODES = _enforced_lint_codes()
+
+
+@rule("PL019", "inert-noqa",
+      bug="a `# noqa` for a linter the repo does not run suppresses nothing and reads as if a check existed; the habit "
+          "spread BLE001 markers through src/penna while CI runs ruff for only a handful of F-codes",
+      use="no marker (the comment adds nothing), or enable the check in CI and keep the marker",
+      evidence="comments-core and comments-cli lanes")
+def _inert_noqa(src: Source) -> Iterator[Hit]:
+    if "noqa" not in src.text:
+        return
+    for tok in tokenize.generate_tokens(io.StringIO(src.text).readline):
+        if tok.type == tokenize.COMMENT and (m := _NOQA.search(tok.string)):
+            codes = {c.strip() for c in (m[1] or "").split(",") if c.strip()}
+            if not codes or codes - ENFORCED_LINT_CODES:
+                node = ast.Pass(lineno=tok.start[0], end_lineno=tok.end[0], col_offset=tok.start[1] + m.start(),
+                                end_col_offset=tok.start[1] + m.end())
+                yield node, f"`{m[0].strip()}` names no check CI runs"
 
 
 if __name__ == "__main__":

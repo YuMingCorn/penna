@@ -253,6 +253,77 @@ BAD = [
                 return ["rg", pattern]
             return ["grep", pattern]
         """),
+    ("PL016", """
+        import json
+        def load(data):
+            records = []
+            for line in data.decode("utf-8", errors="replace").splitlines():
+                records.append(json.loads(line))
+            return records
+        """),
+    ("PL016", """
+        async def stream(resp):
+            async for line in resp.aiter_lines():
+                yield line
+        """),
+    ("PL017", """
+        def send(writer, data):
+            import json
+            writer.write((json.dumps(data, ensure_ascii=False) + "\\n").encode("utf-8"))
+        """),
+    ("PL017", """
+        import json
+        def save(path, data):
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        """),
+    ("PL017", """
+        import json
+        def append(path, rec):
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\\n")
+        """),
+    ("PL018", """
+        def tick(self):
+            try:
+                self.refresh()
+            except Exception:
+                pass
+        """),
+    ("PL018", """
+        def emit(self, text):
+            try:
+                self.out.write(text)
+            except:
+                return
+        """),
+    ("PL019", """
+        def run(handler):
+            try:
+                handler()
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError("failed") from exc
+        """),
+    ("PL019", """
+        import os  # noqa
+        """),
+    ("PL020", """
+        async def _ask(self, req, reader, writer):
+            if self.running is not None and not self.running.done():
+                raise HttpError(409, "busy")
+            writer.write(b"HTTP/1.1 200 OK")
+            await writer.drain()
+            self.running = asyncio.ensure_future(run())
+        """),
+    ("PL021", """
+        async def _can_use_tool(self, req):
+            future = asyncio.get_running_loop().create_future()
+            self.pending[req.tool_call_id] = future
+            return await future
+        """),
+    ("PL021", """
+        def remember(pending, tool_call_id, call):
+            pending[tool_call_id] = call
+        """),
 ]
 
 GOOD = [
@@ -451,6 +522,67 @@ GOOD = [
             return shutil.which("rg")
         def detect(which=shutil.which):
             return which("bash")
+        """),
+    ("PL016", """
+        import json
+        def load(data):
+            return [json.loads(line) for line in data.split("\\n") if line]
+        def report(text):
+            return text.splitlines()
+        """),
+    ("PL017", """
+        import json
+        def send(writer, data, history, path):
+            writer.write(json.dumps(data, ensure_ascii=False).encode("utf-8", errors="replace"))
+            writer.write(json.dumps(data).encode("utf-8"))
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8", errors="replace")
+            with path.open("a", encoding="utf-8", errors="replace") as f:
+                f.write(json.dumps(history, ensure_ascii=False) + "\\n")
+            return "caf\\u00e9".encode("utf-8")
+        """),
+    ("PL018", """
+        import logging
+        def tick(self):
+            try:
+                self.refresh()
+            except Exception as exc:
+                logging.warning("refresh failed: %s", exc)
+            try:
+                self.close()
+            except OSError:
+                pass
+            try:
+                self.flush()
+            except Exception:
+                raise
+            try:
+                self.stop()
+            except Exception:
+                self.failed = True
+        """),
+    ("PL019", """
+        import os  # noqa: F401
+        def run(handler):
+            return handler()  # not a noqa marker
+        """),
+    ("PL020", """
+        async def _ask(self, req, reader, writer):
+            if self.running is not None and not self.running.done():
+                raise HttpError(409, "busy")
+            self.running = asyncio.ensure_future(run())
+            writer.write(b"HTTP/1.1 200 OK")
+            await writer.drain()
+        async def other(self, writer):
+            await writer.drain()
+            if self.closed:
+                raise HttpError(409, "closed")
+            self.other = 1
+        """),
+    ("PL021", """
+        async def _can_use_tool(self, req, counter):
+            self.pending[(req.tool_call_id, counter)] = 1
+            known = self.pending[req.tool_call_id]
+            return known
         """),
 ]
 

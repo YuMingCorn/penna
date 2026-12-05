@@ -93,3 +93,78 @@ src/penna/cli/commands.py:PL014:cmd_model|pool.configs[nname].base_url
 # PL015 path-search-per-call: speed lane. tools/files.py _grep pays shutil.which("rg") on every call; context/prompt.py pays shutil.which("python") on every system-prompt build. Cache the result.
 src/penna/context/prompt.py:PL015:calculation_python|shutil.which("python")
 src/penna/tools/files.py:PL015:_grep|shutil.which("rg")
+
+# PL016 unicode-line-split-on-protocol-data: context/session.py (C1) and model/client.py (C4, two SSE streams) are the confirmed ones (prove lane); skill_usage, trace, views and mcp parse JSONL or SSE the same way. Retire each by splitting on a newline only.
+src/penna/cli/views.py:PL016:collect_stats|path.read_text(encoding="utf-8", errors="replace").splitlines()
+src/penna/context/session.py:PL016:_read_records|data.decode("utf-8", errors="replace").splitlines()
+src/penna/context/skill_usage.py:PL016:read_totals|text.splitlines()
+src/penna/model/client.py:PL016:OpenAIModel.create_context_model|r.aiter_lines()
+src/penna/model/client.py:PL016:_sse_chunks|resp.aiter_lines()
+src/penna/runtime/trace.py:PL016:_read_from|data.splitlines()
+src/penna/tools/mcp.py:PL016:MCPHttpClient._parse_body|block.splitlines()
+
+# PL017 strict-utf-8-write-of-raw-json: session.py (C3) and the web and MCP stream writers carry model text; settings.py, trust.py and task/store.py write local state and rarely meet a lone surrogate. Retire with errors="replace".
+src/penna/cli/web.py:PL017:WebApp._ask.emit|(json.dumps(data, ensure_ascii=False, default=str) + "\n").encode("utf-8")
+src/penna/cli/web.py:PL017:send|json.dumps(data, ensure_ascii=False).encode("utf-8")
+src/penna/context/session.py:PL017:_append_record|f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+src/penna/context/settings.py:PL017:_write_local_json|tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+src/penna/permission/trust.py:PL017:TrustStore._write|tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+src/penna/task/store.py:PL017:TaskStore._write|tmp.write_text(json.dumps(asdict(task), ensure_ascii=False, indent=2), encoding="utf-8")
+src/penna/tools/mcp.py:PL017:MCPClient._send|(json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
+
+# PL018 blind-except-swallow: baseline, not reviewed one by one. The cli ones (input_layer, keymap, screen, steering) were named by the comments-cli lane.
+src/penna/cli/input_layer.py:PL018:InputRouter.ask_choice|Exception
+src/penna/cli/input_layer.py:PL018:InputRouter.ask_questions|Exception
+src/penna/cli/keymap.py:PL018:_report_unhandled|Exception
+src/penna/cli/screen.py:PL018:FullScreen._tick|Exception
+src/penna/cli/steering.py:PL018:SteerInput._fold_typeahead|Exception
+src/penna/context/memory.py:PL018:select_relevant_memories|Exception
+src/penna/model/classifier.py:PL018:PermissionClassifier.classify|Exception
+src/penna/model/client.py:PL018:OpenAIModel._reprobe_in_background|Exception
+src/penna/runtime/executor.py:PL018:_changes_files|Exception
+src/penna/runtime/executor.py:PL018:_read_only|Exception
+src/penna/runtime/loop.py:PL018:TurnRunner._record_end|Exception
+src/penna/runtime/trace.py:PL018:_harness_version|Exception
+src/penna/tools/mcp.py:PL018:MCPManager.close_all|Exception
+
+# PL019 inert-noqa: BLE001 markers with no linter behind them; the comments lanes delete them, then run --prune.
+src/penna/cli/input_layer.py:PL019:InputRouter._call_on_loop._run|# noqa: BLE001
+src/penna/cli/input_layer.py:PL019:InputRouter._cycle_mode_from_prompt_thread._run|# noqa: BLE001
+src/penna/cli/input_layer.py:PL019:InputRouter.ask_choice|# noqa: BLE001
+src/penna/cli/input_layer.py:PL019:InputRouter.ask_questions|# noqa: BLE001
+src/penna/cli/keymap.py:PL019:_report_unhandled|# noqa: BLE001
+src/penna/cli/panel.py:PL019:SettingsPanel.view_lines|# noqa: BLE001
+src/penna/cli/steering.py:PL019:AboveInputWriter._emit|# noqa: BLE001
+src/penna/cli/steering.py:PL019:SteerInput._fold_typeahead|# noqa: BLE001
+src/penna/cli/steering.py:PL019:SteerInput._read_one|# noqa: BLE001
+src/penna/cli/steering.py:PL019:SteerInput._run|# noqa: BLE001
+src/penna/cli/steering.py:PL019:SteerInput.scope|# noqa: BLE001
+src/penna/context/memory.py:PL019:select_relevant_memories|# noqa: BLE001
+src/penna/model/classifier.py:PL019:PermissionClassifier.classify|# noqa: BLE001
+src/penna/model/client.py:PL019:OpenAIModel._reprobe_in_background|# noqa: BLE001
+src/penna/model/pool.py:PL019:ModelPool._stream_chain|# noqa: BLE001
+src/penna/permission/engine.py:PL019:PermissionEngine._classify|# noqa: BLE001 CancelledError
+src/penna/runtime/executor.py:PL019:_call_tool|# noqa: BLE001
+src/penna/runtime/executor.py:PL019:_changes_files|# noqa: BLE001
+src/penna/runtime/executor.py:PL019:_read_only|# noqa: BLE001 read
+src/penna/runtime/hooks.py:PL019:HookDispatcher._run_one|# noqa: BLE001
+src/penna/runtime/hooks.py:PL019:_call_in_daemon_thread.target|# noqa: BLE001
+src/penna/runtime/hooks.py:PL019:_call_in_daemon_thread.target|# noqa: BLE001 SystemExit
+src/penna/runtime/loop.py:PL019:TurnRunner._record_end|# noqa: BLE001
+src/penna/runtime/loop.py:PL019:TurnRunner.stream_model_turn|# noqa: BLE001
+src/penna/runtime/loop.py:PL019:_drain_steer|# noqa: BLE001
+src/penna/runtime/trace.py:PL019:_harness_version|# noqa: BLE001
+src/penna/tools/browser.py:PL019:PlaywrightBackend._ensure|# noqa: BLE001
+src/penna/tools/browser.py:PL019:browser_tool.run|# noqa: BLE001
+src/penna/tools/mcp.py:PL019:MCPManager.close_all|# noqa: BLE001
+src/penna/tools/mcp.py:PL019:MCPManager.start_one|# noqa: BLE001
+
+# PL020 check-await-claim: cli/web.py _ask is H1 (the sec-web lane makes the check and the claim atomic). browser.py and input_layer.py: baseline, not reviewed one by one.
+src/penna/cli/input_layer.py:PL020:InputRouter.ask_text|await self.screen.ask_text(prompt, default=default)
+src/penna/cli/input_layer.py:PL020:InputRouter.ask|await self.screen.ask_text(prompt)
+src/penna/cli/web.py:PL020:WebApp._ask|await writer.drain()
+src/penna/tools/browser.py:PL020:PlaywrightBackend._ensure|await async_playwright().start()
+
+# PL021 dict-keyed-by-tool-call-id: cli/web.py pending and questions are H2 (a local model that reuses call_0 overwrites the first card); the sec-web lane fixes it.
+src/penna/cli/web.py:PL021:WebApp._ask_user|self.questions[q.tool_call_id]
+src/penna/cli/web.py:PL021:WebApp._can_use_tool|self.pending[req.tool_call_id]
