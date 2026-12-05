@@ -10,9 +10,10 @@ from pathlib import Path
 import pytest
 
 from penna.tools.base import ToolContext
-from penna.tools.bash import JobManager, _bash
+from penna.tools.bash import JobManager, bash_tools
 
 MIB = 1024 * 1024
+BASH = bash_tools()[0]
 
 
 @pytest.mark.xfail(strict=True, reason="shell.collect keeps all of a foreground command's stdout in memory; "
@@ -23,12 +24,12 @@ async def test_foreground_bash_does_not_return_an_unbounded_amount_of_stdout(tmp
     script.write_text(textwrap.dedent(f"""
         import sys
         block = b"x" * 65536 + b"\\n"
-        for _ in range({24 * MIB} // len(block) + 1):
+        for _ in range({12 * MIB} // len(block) + 1):
             sys.stdout.buffer.write(block)
     """), encoding="utf-8")
     command = f'"{Path(sys.executable).as_posix()}" "{script.as_posix()}"'
-    out = await _bash({"command": command, "timeout": 60}, ToolContext(workdir=tmp_path, agent_name="lead", jobs=JobManager()))
-    assert len(out.content) <= 8 * MIB
+    out = await BASH.run({"command": command, "timeout": 60}, ToolContext(workdir=tmp_path, agent_name="lead", jobs=JobManager()))
+    assert len(out.content) <= 4 * MIB
 
 
 class _SilentTree:
@@ -74,7 +75,7 @@ async def test_cancelling_twice_during_cleanup_leaves_no_coroutine_unawaited():
 @pytest.mark.asyncio
 async def test_mcp_client_context_manager_stops_the_server_when_initialize_fails(tmp_path: Path):
     from penna.tools.mcp import MCPClient, MCPError
-    from tests.test_mcp_process_tree import _force_kill, _wait_gone
+    from tests.process_helpers import force_kill, wait_until_gone
 
     pid_file = tmp_path / "server.pid"
     script = tmp_path / "silent_server.py"
@@ -89,6 +90,6 @@ async def test_mcp_client_context_manager_stops_the_server_when_initialize_fails
             pass
     pid = int(pid_file.read_text(encoding="utf-8"))
     try:
-        assert await _wait_gone(pid, 5)
+        assert await wait_until_gone(pid, 5)
     finally:
-        _force_kill(pid)
+        force_kill(pid)
