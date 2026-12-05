@@ -8,7 +8,7 @@ import pytest
 
 from penna.context.compact import collect_kept
 from penna.context.memory import _extract_json
-from penna.model.client import OpenAIModel, extract_inline_tool_calls, repair_tool_json
+from penna.model.client import OpenAIModel, _error_message, extract_inline_tool_calls, repair_tool_json
 from penna.runtime import events as ev
 from penna.runtime.hooks import _loads_object
 from penna.runtime.loop import query
@@ -94,3 +94,18 @@ def test_an_mcp_http_reply_with_deeply_nested_json_is_an_mcp_error(content_type,
 
     with pytest.raises(MCPError):
         asyncio.run(main())
+
+
+def test_an_error_reply_with_deeply_nested_json_is_shown_as_text():
+    response = httpx.Response(500, content=DEEP_ARRAY.encode())
+    assert _error_message(response).startswith("[[[")
+
+
+def test_a_model_server_reply_with_deeply_nested_json_does_not_stop_the_probe():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=DEEP_ARRAY.encode())
+
+    model = OpenAIModel(base_url="http://stream.invalid/v1", api_key="k", model="m",
+                        transport=httpx.MockTransport(handler))
+    probe = asyncio.run(model.probe_engine())
+    assert probe.models == () and probe.context_tokens is None

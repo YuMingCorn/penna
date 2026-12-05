@@ -12,7 +12,7 @@ def dumps_utf8_safe(obj: Any, default: Callable[[Any], Any] | None = None) -> st
     return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
 
 
-def loads_untrusted(text: str) -> Any:
+def loads_untrusted(text: str | bytes) -> Any:
     try:
         return json.loads(text)
     except RecursionError as e:

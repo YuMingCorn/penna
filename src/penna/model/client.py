@@ -90,7 +90,7 @@ _TRANSIENT_RETRIES = 2
 
 def _error_message(resp: httpx.Response) -> str:
     try:
-        body = resp.json()
+        body = loads_untrusted(resp.content)
     except ValueError:
         return resp.text[:500] or resp.reason_phrase
     err = body.get("error", body) if isinstance(body, dict) else body
@@ -441,7 +441,7 @@ class OpenAIModel:
             if r.status_code != 200:
                 return False, {}, f"HTTP {r.status_code}"
             try:
-                body = r.json()
+                body = loads_untrusted(r.content)
             except ValueError as e:
                 return True, {}, str(e)
             return True, body if isinstance(body, dict) else {}, ""
@@ -488,7 +488,7 @@ class OpenAIModel:
                     try:
                         r = await c.get(root + "/api/ps", timeout=max(0.2, remaining))
                         if r.status_code == 200:
-                            body = r.json()
+                            body = loads_untrusted(r.content)
                             ctx_tokens = context_from_ps(body, target)
                             exact = ctx_tokens is not None
                             # 答了、清單看得懂、卻沒有這個模型：模型還沒載入。是「未知」，不是 0
@@ -499,7 +499,7 @@ class OpenAIModel:
                     try:
                         r = await c.post(root + "/api/show", json={"name": target}, timeout=max(0.2, remaining))
                         if r.status_code == 200:
-                            ctx_tokens, exact = context_from_show(r.json())
+                            ctx_tokens, exact = context_from_show(loads_untrusted(r.content))
                     except (httpx.HTTPError, ValueError, AttributeError) as e:
                         last_err = last_err or str(e)
             slots = native.get(dialect.native_path, {}).get(dialect.slots_key) if dialect.slots_key else None
@@ -604,7 +604,7 @@ class OpenAIModel:
         if not self.name:
             try:
                 r = await self.http.get(self._url("models"))
-                data = r.json().get("data") if r.status_code == 200 else None
+                data = loads_untrusted(r.content).get("data") if r.status_code == 200 else None
                 self.name = str(data[0]["id"]) if data else self.fallback_model
             except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, AttributeError):
                 self.name = self.fallback_model
