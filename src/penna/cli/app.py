@@ -355,6 +355,7 @@ def warn_trace_failure(session: Session | None, console: Console) -> None:
 
 async def run_once(prompt: str, agent: Agent, renderer: Renderer | JsonOutput, can_use_tool) -> ev.Done | None:
     done = None
+    renderer.begin_request()
     gen = query(prompt, agent, can_use_tool=can_use_tool)
     try:
         async for e in gen:
@@ -554,27 +555,22 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             def _build_status() -> Text | None:
                 tasks = _get_tasks()
                 bits = task_status_bits(console, tasks) if tasks is not None else None
+                comp = app.agent.effective_compaction()
                 return status_line(
                     console,
                     task_bits=bits,
                     usage=app.agent.scope.usage.snapshot(),
                     ctx_tokens=context_estimate(app.agent),
                     window=effective_window(app.agent, cfg),
+                    clear_at=comp.clear_at,
+                    summarize_at=comp.summarize_at,
+                    mode=app.agent.config.mode,
                 )
 
             if screen is None:
                 renderer.status_fn = _build_status
             else:
-                def _screen_status() -> Text | None:
-                    """全螢幕底部的狀態列：請求執行中時前面加上目前在做什麼（回覆中、執行某工具）。"""
-                    line = _build_status()
-                    if interrupter.request is None:
-                        return line
-                    activity = renderer.ui_store.get().activity
-                    busy = Text(f"{activity.label if activity else '處理中'}… ", style="yellow")
-                    return busy.append_text(line) if line is not None else busy
-
-                screen.status_fn = _screen_status
+                screen.status_fn = _build_status   # 目前在做什麼由畫面自己的活動列畫（AppState.activity），不再塞進狀態列
 
         async def run_prompt(text: str) -> None:
             """跑一次使用者請求。Ctrl-C 只中斷這次請求，不結束整個 CLI。"""

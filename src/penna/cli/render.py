@@ -38,6 +38,7 @@ _GLYPH_FALLBACK = {
     "·": ".", "…": "...", "≥": ">=", "≤": "<=", "→": "->", "█": "#", "─": "-",
     "═": "=", "╭": "+", "╮": "+", "╰": "+", "╯": "+", "│": "|", "—": "-",
     "●": "#", "◎": "-", "■": "#", "❯": ">", "✔": "+", "☐": "o", "⊘": "-", "←": "<-",
+    "↑": "^", "↓": "v", "⏵": ">",
 }
 
 
@@ -108,15 +109,23 @@ def bar_style(ratio: float) -> str:
     return "green"
 
 
-def usage_bar(console: Console, cur: int, window: int, width: int | None = None) -> Text:
-    """上下文使用條，寬度依終端機自動縮，印不出方塊時用 # 與 .。"""
+def water_style(tokens: int, clear_at: int, summarize_at: int) -> str:
+    """上下文的水位顏色，看的是真正的壓縮門檻：低於 clear_at 綠（還沒動）、clear_at 起黃（舊工具輸出會被清掉）、
+    summarize_at 起紅（對話會被摘要）。兩個門檻相等時紅優先。"""
+    if tokens >= summarize_at:
+        return "red"
+    return "yellow" if tokens >= clear_at else "green"
+
+
+def usage_bar(console: Console, cur: int, window: int, width: int | None = None, *, style: str | None = None) -> Text:
+    """上下文使用條，寬度依終端機自動縮，印不出方塊時用 # 與 .。style 預設照佔比（bar_style），水位條自己給。"""
     if window <= 0:
         return Text("", style="dim")
     avail = width if width is not None else max(12, min(32, (console.width or 80) - 44))
     filled = min(avail, max(0, round(cur * avail / window)))
     full, empty = ("█", "·") if can_print(console, "█") else ("#", ".")
     t = Text()
-    t.append(full * filled, style=bar_style(cur / window))
+    t.append(full * filled, style=style or bar_style(cur / window))
     t.append(empty * (avail - filled), style="grey37")
     return t
 
@@ -175,41 +184,104 @@ def task_status_bits(console: Console, tasks: list) -> list[Text]:
     return [Text("idle", style="dim")]
 
 
+def _clip(console: Console, line: Text, width: int) -> None:
+    """就地把 line 截到 width 格；印得出 … 就用它結尾，否則用 ...。"""
+    if line.cell_len <= width:
+        return
+    if can_print(console, "…"):
+        line.truncate(width, overflow="ellipsis")
+    elif width >= 3:
+        line.truncate(width - 3, overflow="crop")
+        line.append("...", style="dim")
+    else:
+        line.truncate(width, overflow="crop")
+
+
+MIN_BAR_CELLS = 4    # 狀態列太窄時先把上下文進度條縮到這麼寬，再縮短任務
+MIN_TASK_CELLS = 8   # 任務縮短後最少留這麼寬；再窄就連進度條都拿掉，最後才丟任務
+
+
 def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
-                ctx_tokens: int, window: int, bar_width: int = 12) -> Text:
-    """單行即時狀態列：目前任務 · 會話 token · 輪數 · 上下文視窗進度條。"""
-    line = Text(no_wrap=True)
-    line.append(safe(console, "⏺") + " ", style=ACCENT)
+                ctx_tokens: int, window: int, bar_width: int = 12,
+                clear_at: int = 0, summarize_at: int = 0, mode: str | None = None) -> Text:
+    """單行即時狀態列，永遠一列、不換行。由左到右：目前任務 · 上下文水位 · token 與輪數 · 上次請求耗時 · 模式提示。
+    窄了依序丟掉模式提示、token 與輪數、上次請求耗時；任務與上下文水位最後才動（先縮進度條，再縮短任務），
+    還是放不下才整行截斷。clear_at／summarize_at 是真正的壓縮門檻，水位顏色照它們上色（沒給就照佔比）；
+    mode 為 None 表示不顯示模式提示。上次請求耗時來自 usage 的 last_request_s（Done 結束時記下的事實）。"""
     sep = f" {safe(console, '·')} "
+    segs: dict[str, Text] = {}
     if task_bits:
+        task = Text(no_wrap=True)
         for i, bit in enumerate(task_bits):
             if i:
-                line.append(" ")
-            line.append_text(bit)
-        line.append(sep, style="dim")
-    prompt_tok = usage.get("prompt_tokens", 0) or 0
-    comp_tok = usage.get("completion_tokens", 0) or 0
-    line.append(f"{fmt_k(prompt_tok)} in / {fmt_k(comp_tok)} out")
-    turns = usage.get("turns", 0) or 0
-    if turns > 0:
-        line.append(sep, style="dim")
-        line.append(f"{turns} 輪")
+                task.append(" ")
+            task.append_text(bit)
+        segs["task"] = task
+    tokens = Text(no_wrap=True)
+    tokens.append(safe(console, f"↑{fmt_k(usage.get('prompt_tokens', 0) or 0)} "
+                                f"↓{fmt_k(usage.get('completion_tokens', 0) or 0)}"))
+    if (usage.get("turns", 0) or 0) > 0:
+        tokens.append(sep, style="dim")
+        tokens.append(f"{usage['turns']} 輪")
+    segs["tokens"] = tokens
+    if dur := fmt_s(usage.get("last_request_s")):
+        segs["last"] = Text(f"上次 {dur}", style="dim", no_wrap=True)
+    if mode is not None:
+        hint = f"{safe(console, '⏵⏵')} {mode}（Shift+Tab 切換）" if mode != "default" else "Shift+Tab 切換模式"
+        segs["hint"] = Text(hint, style="dim" if mode == "default" else "yellow", no_wrap=True)
+
+    level = ""
     if window > 0:
-        line.append(sep, style="dim")
-        line.append("ctx ", style="dim")
-        line.append(fmt_pct(ctx_tokens, window), style=bar_style(ctx_tokens / window))
-        line.append(" ")
-        line.append_text(usage_bar(console, ctx_tokens, window, width=bar_width))
-        line.append(f" {fmt_k(ctx_tokens)}/{fmt_k(window)}", style="dim")
+        level = (water_style(ctx_tokens, clear_at, summarize_at) if clear_at > 0 and summarize_at > 0
+                 else bar_style(ctx_tokens / window))
+
+    def ctx_seg(bar_w: int) -> Text:
+        t = Text(no_wrap=True)
+        t.append("ctx ", style="dim")
+        t.append(fmt_pct(ctx_tokens, window), style=level)
+        if bar_w > 0:
+            t.append(" ")
+            t.append_text(usage_bar(console, ctx_tokens, window, width=bar_w, style=level))
+        t.append(f" {fmt_k(ctx_tokens)}/{fmt_k(window)}", style="dim")
+        return t
+
+    def compose(names: list[str], bar_w: int = bar_width, task_cells: int | None = None) -> Text:
+        line = Text(no_wrap=True)
+        line.append(safe(console, "⏺") + " ", style=ACCENT)
+        for i, name in enumerate(names):
+            if i:
+                line.append(sep, style="dim")
+            seg = ctx_seg(bar_w) if name == "ctx" else segs[name]
+            if name == "task" and task_cells is not None:
+                seg = seg.copy()
+                _clip(console, seg, task_cells)
+            line.append_text(seg)
+        return line
+
+    names = [n for n in ("task", "ctx", "tokens", "last", "hint") if n in segs or (n == "ctx" and window > 0)]
     width = console.width or 80
-    if line.cell_len > width:
-        if can_print(console, "…"):
-            line.truncate(width, overflow="ellipsis")
-        elif width >= 3:
-            line.truncate(width - 3, overflow="crop")
-            line.append("...", style="dim")
+    for drop in ("hint", "tokens", "last"):   # 最不重要的先丟
+        if compose(names).cell_len <= width:
+            break
+        if drop in names:
+            names.remove(drop)
+    line = compose(names)
+    if line.cell_len > width and "ctx" in names:
+        # 還放不下：先把進度條縮到 MIN_BAR_CELLS，再縮短任務（不低於 MIN_TASK_CELLS）並把進度條縮到沒有；都不行就丟掉任務
+        task_len = segs["task"].cell_len if "task" in names else 0
+        tries = [(w, False) for w in range(bar_width, MIN_BAR_CELLS - 1, -1)]
+        tries += [(w, True) for w in range(min(bar_width, MIN_BAR_CELLS), -1, -1)]
+        for bar_w, shorten in tries:
+            line = compose(names, bar_w)
+            over = line.cell_len - width
+            if over > 0 and shorten and task_len - over >= MIN_TASK_CELLS:
+                line = compose(names, bar_w, task_len - over)
+                over = 0
+            if over <= 0:
+                break
         else:
-            line.truncate(width, overflow="crop")
+            line = compose([n for n in names if n != "task"], 0)
+    _clip(console, line, width)
     return line
 
 
@@ -269,6 +341,9 @@ class JsonOutput:
                         "usage": e.usage, "duration_s": e.duration_s, "session_id": self.session_id})
 
     def end_stream(self) -> None:
+        pass
+
+    def begin_request(self) -> None:
         pass
 
     def end_request(self) -> None:
@@ -409,6 +484,10 @@ class Renderer:
             if self.console.is_terminal:
                 self.console.file.write("\x1b[2K\r")
             self._on_status_line = False
+
+    def begin_request(self) -> None:
+        """請求開始：第一輪的 TurnStart 之前還有 hook、壓縮這些不吐字的步驟，活動列先寫「處理中」，不要空白。"""
+        self.ui_store.update(lambda s: _doing(s, "處理中"))
 
     def end_request(self) -> None:
         """請求結束（不論怎麼結束）：清掉正在做的事、執行中的工具與等待確認。被中斷的請求不會送出 Done，只靠 Done 清不到。"""
@@ -553,6 +632,8 @@ class Renderer:
             self._line(f"· 已注入你的中途指示：{preview}", "cyan")
         elif isinstance(e, ev.Notice):
             self._line(f"· {e.text}", "dim")
+        elif isinstance(e, ev.TurnStart):   # 等模型回應的空檔也要有活動列：第一個字出來之前不能是空白
+            update(lambda s: _doing(s, "處理中"))
         elif isinstance(e, ev.TurnEnd):
             bits = []
             if e.prompt_tokens or e.completion_tokens:

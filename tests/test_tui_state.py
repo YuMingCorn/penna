@@ -27,6 +27,11 @@ def doing(label: str, started: float = 1.0):
     return lambda s: replace(s, activity=Activity(label, started))
 
 
+def asking(reason: str):
+    """換一個等待確認的理由：會讓畫面重繪，但活動列開著時的 5 Hz 轉圈不會混進來（那是 test_screen_redraw 的事）。"""
+    return lambda s: replace(s, approval=Approval("c1", "lead", "Bash", reason))
+
+
 def test_a_new_store_starts_empty():
     assert AppStateStore().get() == AppState(activity=None, tools=(), approval=None)
     first = AppState(activity=Activity("回覆中", 1.0))
@@ -139,14 +144,14 @@ async def test_a_state_change_draws_a_frame_and_a_burst_of_changes_is_coalesced(
         frames = Frames(h.screen)
         await frames.settle()
         before = len(frames)
-        h.screen.ui.store.update(doing("回覆中"))
+        h.screen.ui.store.update(asking("第一個"))
         await until(lambda: len(frames) > before)
         await frames.settle()
         assert len(frames) == before + 1
 
         before = len(frames)
         for i in range(10):
-            h.screen.ui.store.update(doing(f"執行 工具{i}"))
+            h.screen.ui.store.update(asking(f"理由 {i}"))
         await until(lambda: len(frames) > before)
         await frames.settle()
         assert 1 <= len(frames) - before <= 2                     # 10 次不同的更新，不是 10 幀
@@ -156,13 +161,13 @@ async def test_a_state_change_draws_a_frame_and_a_burst_of_changes_is_coalesced(
 async def test_equal_updates_on_the_idle_screen_draw_no_frames(tmp_path):
     async with Harness(tmp_path) as h:
         store = h.screen.ui.store
-        store.update(doing("回覆中"))
+        store.update(asking("等你"))
         frames = Frames(h.screen)
         await frames.settle(quiet=0.3)
         before = len(frames)
         for _ in range(5):
             store.update(lambda s: s)
-            store.update(doing("回覆中"))                          # 相等的新值
+            store.update(asking("等你"))                           # 相等的新值
         await asyncio.sleep(0.4)
         assert len(frames) == before
 

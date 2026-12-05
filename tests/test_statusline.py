@@ -88,6 +88,7 @@ def test_snapshot_resets_to_zero():
         "tool_calls": 0,
         "last_turn": {},
         "last_prompt_tokens": 0,
+        "last_request_s": 0.0,
     }
 
 
@@ -112,7 +113,7 @@ def test_status_line_with_in_progress_task():
     assert line.no_wrap is True
     assert plain.startswith("⏺ ")
     assert "✱ #2 實作即時狀態列 (lead)" in plain
-    assert "12.3k in / 4.5k out" in plain
+    assert "↑12.3k ↓4.5k" in plain
     assert "3 輪" in plain
     assert "ctx 44%" in plain
     assert "█" in plain and "115.0k/256.0k" in plain
@@ -172,7 +173,8 @@ def test_status_line_without_tasks_disabled():
         ctx_tokens=20_000,
         window=100_000,
     )
-    assert line.plain.startswith("⏺ 2.0k in / 500 out")
+    assert line.plain.startswith("⏺ ctx 20% ")        # 沒有任務片段：上下文水位排在最前面
+    assert "↑2.0k ↓500" in line.plain
     assert "idle" not in line.plain
 
 
@@ -194,7 +196,7 @@ def test_status_line_cp950_and_ascii_fallback():
     written = sink.buffer.getvalue().decode("cp950")
     assert "⏺" not in written and "✱" not in written
     assert "* * #1 測試任務 (lead)" in written
-    assert "12.3k in / 4.5k out" in written
+    assert "↑12.3k ↓4.5k" in written
 
     # pure ASCII：方塊字元降級為 # 與 .
     c_ascii = make_console("ascii", width=100)
@@ -208,6 +210,7 @@ def test_status_line_cp950_and_ascii_fallback():
         bar_width=8,
     )
     assert "####...." in line_ascii.plain
+    assert "^1.0k v200" in line_ascii.plain          # ↑ ↓ 在純 ASCII 終端機換成 ^ v
     assert "█" not in line_ascii.plain and "·" not in line_ascii.plain
 
 
@@ -234,7 +237,7 @@ def test_renderer_tty_emits_inline_updates_including_subagent_usage():
     assert len(calls) == 5
     raw = out(c)
     assert "\x1b[2K\r" in raw
-    assert "5.0k in / 100 out" in raw
+    assert "↑5.0k ↓100" in raw
 
 
 def test_renderer_non_tty_only_emits_on_done_without_ansi_clear():
@@ -258,7 +261,7 @@ def test_renderer_non_tty_only_emits_on_done_without_ansi_clear():
     assert len(calls) == 1
     raw = out(c)
     assert "\x1b[2K" not in raw
-    assert "3.0k in / 400 out" in raw
+    assert "↑3.0k ↓400" in raw          # 狀態列的格式（結束摘要印的是「in / out」，不能拿來當證據）
 
 
 # ---- D. /new 與 /clear 重置快照 -----------------------------------------
@@ -300,3 +303,105 @@ async def test_new_and_clear_reset_usage_snapshot(tmp_path: Path):
     assert snap_after_clear["total_tokens"] == 0
     assert snap_after_clear["turns"] == 0
     assert snap_after_clear["last_prompt_tokens"] == 0
+
+
+# ---- E. 狀態列永遠一列：窄了依序丟片段；水位顏色看真正的壓縮門檻 ----------------
+
+def telemetry(width: int, *, mode: str | None = "default", last_s: float = 12.4, tasks: bool = True,
+              subject: str = "實作即時狀態列", ctx: int = 115_000, window: int = 256_000, **kw):
+    c = make_console(width=width)
+    bits = task_status_bits(c, [Task(id="2", subject=subject, status="in_progress", owner="lead")]) if tasks else None
+    usage = {"prompt_tokens": 12_300, "completion_tokens": 4_500, "turns": 3, "last_request_s": last_s}
+    return status_line(c, task_bits=bits, usage=usage, ctx_tokens=ctx, window=window,
+                       clear_at=64_000, summarize_at=100_000, mode=mode, **kw)
+
+
+def segments(line) -> tuple[bool, bool, bool]:
+    """(模式提示, token 與輪數, 上次耗時) 各自還在不在。"""
+    return ("Shift+Tab 切換模式" in line.plain, "↑12.3k ↓4.5k · 3 輪" in line.plain, "上次 12s" in line.plain)
+
+
+def test_status_row_drops_the_hint_then_the_token_details_then_the_duration():
+    shown = {120: (True, True, True), 100: (False, True, True), 80: (False, False, True), 70: (False, False, False)}
+    for width, expected in shown.items():
+        line = telemetry(width)
+        assert segments(line) == expected, (width, line.plain)
+        assert line.no_wrap and "\n" not in line.plain and cell_len(line.plain) <= width
+        assert "✱ #2 實作即時狀態列 (lead)" in line.plain      # 任務與上下文水位一路都在
+        assert "ctx 44%" in line.plain and "115.0k/256.0k" in line.plain and "█" in line.plain
+
+
+def test_status_row_keeps_the_context_level_at_every_narrow_width():
+    long_subject = "這是一個非常非常非常非常非常非常長的任務標題"
+    for width in (60, 50, 40, 30, 24):
+        for subject in ("短", long_subject):
+            line = telemetry(width, subject=subject)
+            assert cell_len(line.plain) <= width and "\n" not in line.plain, (width, line.plain)
+            assert "ctx 44% " in line.plain and "115.0k/256.0k" in line.plain, (width, line.plain)
+            assert segments(line) == (False, False, False)
+    assert "█" in telemetry(60).plain and "(lead)" in telemetry(60).plain       # 60：只縮進度條，任務原樣
+    assert "…" in telemetry(40, subject=long_subject).plain                     # 40：進度條縮到底之後才縮短任務
+    assert telemetry(24).plain == "⏺ ctx 44% 115.0k/256.0k"                    # 24：連任務都讓出來，水位還在
+
+
+def test_status_row_shows_the_mode_only_when_asked_and_names_a_non_default_mode():
+    assert "Shift+Tab" not in telemetry(200, mode=None).plain                   # 呼叫端不提供模式就沒有提示
+    assert telemetry(200).plain.endswith(" · Shift+Tab 切換模式")
+    assert telemetry(200, mode="acceptEdits").plain.endswith(" · ⏵⏵ acceptEdits（Shift+Tab 切換）")
+    assert "Shift+Tab 切換模式" not in telemetry(200, mode="plan").plain
+
+
+def test_status_row_has_no_duration_before_the_first_request_ends():
+    line = telemetry(200, last_s=0.0)
+    assert "上次" not in line.plain and segments(line) == (True, True, False)
+
+
+def test_status_row_without_a_known_window_has_no_context_segment_and_still_fits():
+    for width in (120, 40, 12):
+        line = telemetry(width, window=0, ctx=0)
+        assert "ctx" not in line.plain and cell_len(line.plain) <= width and "\n" not in line.plain
+
+
+@pytest.mark.parametrize("tokens, level", [
+    (0, "green"), (50_000, "green"), (63_999, "green"),
+    (64_000, "yellow"), (70_000, "yellow"), (99_999, "yellow"),
+    (100_000, "red"), (200_000, "red"),
+])
+def test_context_level_follows_the_real_compaction_thresholds(tokens, level):
+    """256k 視窗、64k 清除、100k 摘要：70k 只有 27%，照佔比還是綠，照水位已經是黃。"""
+    line = telemetry(200, mode=None, ctx=tokens)
+    levels = {sp.style for sp in line.spans} & {"green", "yellow", "red"}
+    assert levels == {level}                                    # 百分比與進度條同一個顏色
+
+
+def test_water_style_prefers_red_when_both_thresholds_are_equal():
+    assert render_mod.water_style(500, 500, 500) == "red"
+    assert render_mod.water_style(499, 500, 500) == "green"
+
+
+def test_context_level_falls_back_to_the_ratio_without_thresholds():
+    c = make_console(width=200)
+    for tokens, level in ((70_000, "green"), (140_000, "yellow"), (210_000, "red")):    # 27%、55%、82%
+        line = status_line(c, task_bits=None, usage={}, ctx_tokens=tokens, window=256_000)
+        assert {sp.style for sp in line.spans} & {"green", "yellow", "red"} == {level}
+
+
+def test_status_row_mode_hint_degrades_on_a_cp950_console():
+    sink = io.TextIOWrapper(io.BytesIO(), encoding="cp950", newline="")
+    c = Console(file=sink, width=120, force_terminal=False)
+    line = status_line(c, task_bits=None, usage={"prompt_tokens": 1_000, "completion_tokens": 200}, ctx_tokens=1_000,
+                       window=100_000, mode="plan")
+    c.print(line)
+    c.file.flush()
+    written = sink.buffer.getvalue().decode("cp950")
+    assert ">> plan（Shift+Tab 切換）" in written and "⏵" not in written
+    assert "↑1.0k ↓200" in written
+
+
+def test_snapshot_carries_the_last_request_duration_for_the_status_row():
+    ledger = UsageTracker()
+    assert ledger.snapshot()["last_request_s"] == 0.0
+    ledger.request({"prompt_tokens": 100, "completion_tokens": 20}, turns=1, stop_reason="end_turn", duration_s=12.4)
+    assert ledger.snapshot()["last_request_s"] == 12.4
+    ledger.reset()
+    assert ledger.snapshot()["last_request_s"] == 0.0

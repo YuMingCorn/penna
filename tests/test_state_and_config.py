@@ -114,6 +114,33 @@ def test_renderer_records_what_the_lead_is_doing():
     assert store.get().activity.label == "思考中"
 
 
+def test_a_request_starts_as_processing_and_keeps_the_clock_until_the_label_changes():
+    """hook、壓縮這些不吐字的步驟都在第一輪 TurnStart 之前：請求一開始活動列就有「處理中」，計時從請求開始算起。"""
+    r, store, notified = make_renderer()
+    r.begin_request()
+    first = store.get().activity
+    assert first.label == "處理中" and notified.count == 1
+    r.handle(ev.TurnStart(turn=0))
+    assert store.get().activity is first and notified.count == 1     # 標籤沒變：沿用開始的時間，不重複通知
+    r.end_request()
+    assert store.get() == AppState()
+
+
+def test_a_turn_start_shows_waiting_for_the_model_until_the_first_word_arrives():
+    """請求送出後到第一個字出來之間（本機模型常要好幾秒）：活動列要有字，不能是空白。"""
+    r, store, _ = make_renderer()
+    r.handle(ev.TurnStart(turn=0, agent="sub-1"))      # 子 agent 的輪次不算 lead 在做的事
+    assert store.get() == AppState()
+    r.handle(ev.TurnStart(turn=0))
+    assert store.get().activity.label == "處理中"
+    r.handle(ev.TextDelta(text="hi"))
+    assert store.get().activity.label == "回覆中"
+    r.handle(ev.ToolCall(id="c1", name="Read", args={}))
+    r.handle(ev.ToolResult(tool_call_id="c1", name="Read", content="x"))
+    r.handle(ev.TurnStart(turn=1))                     # 工具結果送回模型之後又在等模型
+    assert store.get().activity.label == "處理中"
+
+
 def test_the_activity_clock_keeps_running_while_the_label_stays_the_same():
     r, store, notified = make_renderer()
     r.handle(ev.TextDelta(text="a"))

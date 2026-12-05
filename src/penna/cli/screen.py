@@ -78,6 +78,7 @@ BUSY_LINGER_S = 1.0     # 最後一次寫入之後仍當作忙碌的時間：輸
 WHEEL_ROWS = 3
 WAITING_SHOWN = 2       # 輸入框上方的排隊預覽最多逐則列幾則，其餘合成一列「+N 則待送」
 MUTED = "fg:#9ca3af"
+SPINNER = "·✢✳✶✻✽"     # 活動列的轉圈字元（Claude Code 的那一組），每個計時器 tick 換下一個
 HINT = "Enter 送出 · Esc Enter 換行 · PgUp/PgDn 捲動 · Shift+Tab 模式 · Ctrl-C 中斷 · Ctrl-D 離開"
 
 
@@ -124,6 +125,26 @@ def waiting_rows(lines: list[str], commands: list[str], width: int) -> list[Frag
     if len(items) > WAITING_SHOWN:
         rows.append([(MUTED, f"↳ +{len(items) - WAITING_SHOWN} 則待送")])
     return rows
+
+
+def fmt_elapsed(sec: float) -> str:
+    """活動列的已經過秒數：3.2s、12s。和 render.fmt_s 同一個寫法，但 0 秒也要顯示（螢幕不匯入 render）。"""
+    sec = max(0.0, sec)
+    return f"{sec:.1f}s" if sec < 10 else f"{sec:.0f}s"
+
+
+def cut_cells(text: str, room: int) -> str:
+    """依顯示寬度截到 room 格；被截掉時以 … 結尾。全形字算 2 格，不會被切成兩半。"""
+    if get_cwidth(text) <= room:
+        return text
+    out, used = "", 0
+    for ch in text:
+        cw = get_cwidth(ch)
+        if used + cw > room - 1:
+            break
+        out += ch
+        used += cw
+    return out + "…" if room >= 1 else ""
 
 
 _ESCAPES = re.compile(r"[\x01\x1b\x9b]")     # ANSI 解析器會特別處理的字元；一行裡沒有它們，整行就是一個沒有樣式的片段
@@ -541,6 +562,7 @@ class FullScreen:
         self._frame_timer: asyncio.TimerHandle | None = None
         self._rendered_writes = 0                        # 最近一幀開始畫的時候已經有幾次寫入
         self._ticker: asyncio.Task | None = None
+        self._spin = 0                                   # 活動列的轉圈字元是第幾個；只由狀態計時器推進，輸出觸發的重繪不會讓它多轉
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread_id: int | None = None
 
@@ -562,6 +584,8 @@ class FullScreen:
         body = HSplit([
             self._output_window,
             DynamicContainer(lambda: self._panel_field[1] if self._panel_field is not None else _NO_FIELD),
+            ConditionalContainer(Window(FormattedTextControl(self._activity_fragments), height=1),
+                                 filter=Condition(self._activity_visible)),
             Window(FormattedTextControl(self._rule_fragments), height=1, char="─", style="fg:#4b5563",
                    align=WindowAlign.RIGHT),
             ConditionalContainer(Window(FormattedTextControl(self._choice_fragments), dont_extend_height=True,
@@ -684,7 +708,7 @@ class FullScreen:
 
     # ---- 重繪節奏 ----
     # 輸出（write）觸發的重繪合併成約每 FRAME_S 一幀；按鍵、捲動、詢問直接走 prompt_toolkit 的 invalidate，不經過這裡。
-    # 閒置時一幀都不畫。請求執行中狀態列會自己變（「處理中…」、token 用量、任務清單），而這些不一定伴隨輸出，
+    # 閒置時一幀都不畫。請求執行中狀態列會自己變（token 用量、任務清單），而這些不一定伴隨輸出，
     # 所以由狀態計時器每 TICK_S 看一次，變了才重繪。
 
     @property
@@ -734,18 +758,46 @@ class FullScreen:
         return self._status_fn is not None and (
             self._request_running or time.monotonic() - self._last_write < BUSY_LINGER_S)
 
+    def _activity_visible(self) -> bool:
+        return self.ui.store.get().activity is not None
+
+    def _activity_fragments(self) -> Fragments:
+        """活動列：`✻ 思考中… (12s · Ctrl-C 中斷)`，永遠一列。已經過的秒數畫的時候才從 started 算，不存。
+        窄了先丟「Ctrl-C 中斷」，再縮短標籤，最後連秒數都放不下才只剩標籤。"""
+        activity = self.ui.store.get().activity
+        if activity is None:
+            return []
+        width = max(1, self.transcript.width)
+        head = f"{SPINNER[self._spin % len(SPINNER)]} "
+        label = f"{activity.label}…"
+        elapsed = fmt_elapsed(self.clock() - activity.started)
+        tail = ""
+        for tail in (f" ({elapsed} · Ctrl-C 中斷)", f" ({elapsed})"):
+            if get_cwidth(head) + get_cwidth(label) + get_cwidth(tail) <= width:
+                break
+        else:
+            room = width - get_cwidth(head) - get_cwidth(tail)
+            if room >= 4:
+                label = cut_cells(label, room)
+            else:
+                label, tail = cut_cells(label, width - get_cwidth(head)), ""
+        return [(f"bold fg:{ACCENT}", head), ("", label), ("fg:#6b7280", tail)]
+
     async def _tick(self) -> None:
         """狀態計時器，從第一幀跑到 run() 結束。忙碌時每 TICK_S 看一次狀態列，變了才重繪；閒置時每 IDLE_POLL_S 只看一眼
-        有沒有變忙，不算狀態列、不重繪。請求開始不一定伴隨輸出（斜線指令安靜做完事才交給模型），所以不能靠 write() 叫醒它。
+        有沒有變忙，不算狀態列、不重繪。活動列開著時（AppState.activity）每 TICK_S 轉一格並要求一幀（5 Hz），它清掉就停。請求開始不一定伴隨輸出（斜線指令安靜做完事才交給模型），所以不能靠 write() 叫醒它。
         忙閒交替的那一次不看 TTL 重算：剛變忙時快取裡還是閒置的狀態列；剛變閒時，最後一幀若落在上一次重算
         STATUS_TTL_S 之內，狀態列會停在舊值，而閒置時再也沒有東西會重畫它。"""
         busy = False
         while True:
-            await asyncio.sleep(TICK_S if busy else IDLE_POLL_S)
+            await asyncio.sleep(TICK_S if busy or self._activity_visible() else IDLE_POLL_S)
             try:
                 was, busy = busy, self._busy()
                 if busy or was:
                     self._refresh_status(force=busy != was)
+                if self._activity_visible():
+                    self._spin += 1
+                    self._request_frame()
             except Exception:        # status_fn 或 records_history 拋了沒預料到的例外：這一次放棄，計時器照跑
                 pass
 

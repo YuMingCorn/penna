@@ -152,4 +152,5 @@ class UsageTracker:
         out: dict[str, Any] = dict(self.totals())
         out["last_turn"] = dict(self.last_turn)
         out["last_prompt_tokens"] = self.last_prompt_tokens
+        out["last_request_s"] = float(self.last_request.get("duration_s") or 0.0)   # 上一次請求花的秒數（finalize 記的，和 Done 同一個值）
         return out

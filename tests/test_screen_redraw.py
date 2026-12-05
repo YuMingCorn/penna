@@ -9,7 +9,9 @@ BUSY_LINGER_S、STATUS_TTL_S）在呼叫時才讀模組變數，所以測試可�
 from __future__ import annotations
 
 import asyncio
+import re
 import time
+from dataclasses import replace
 
 import pytest
 from prompt_toolkit.input import create_pipe_input
@@ -17,7 +19,8 @@ from prompt_toolkit.output import DummyOutput
 from rich.text import Text
 
 import penna.cli.screen as screen_mod
-from penna.cli.screen import FullScreen
+from penna.cli.screen import SPINNER, FullScreen, fmt_elapsed
+from penna.cli.tui_state import Activity
 
 from .test_screen import Harness, transcript_text, until
 
@@ -376,3 +379,140 @@ async def test_write_before_run_and_after_close_leaves_nothing_pending(tmp_path,
     assert pending(screen) == (None, None)
     text = transcript_text(screen)
     assert "before run" in text and "line 1" in text and "after close" in text
+
+
+# ---- 活動列：請求執行中才有的一列，在分隔線正上方 ----
+
+class FakeClock:
+    """FullScreen(clock=...) 的假時鐘：活動列的已經過秒數用它算，不去動 time.monotonic（asyncio 自己也用它）。"""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def set_activity(h: Harness, label: str, started: float) -> None:
+    h.screen.ui.store.update(lambda s: replace(s, activity=Activity(label, started)))
+
+
+def clear_activity(h: Harness) -> None:
+    h.screen.ui.store.update(lambda s: replace(s, activity=None))
+
+
+def activity_row(h: Harness) -> str | None:
+    """活動列的文字；分隔線的操作提示也寫著「Ctrl-C 中斷」，所以認「(秒數 · Ctrl-C 中斷)」。"""
+    return next((r for r in rows(h) if re.search(r"\(\d+(\.\d)?s · Ctrl-C 中斷\)$", r)), None)
+
+
+def test_elapsed_seconds_read_like_the_done_summary_but_zero_is_shown():
+    assert [fmt_elapsed(x) for x in (0, 0.04, 3.2, 9.94, 12.4, 75.0, -1.0)] == [
+        "0.0s", "0.0s", "3.2s", "9.9s", "12s", "75s", "0.0s"]
+
+
+@pytest.mark.asyncio
+async def test_activity_row_shows_the_label_and_elapsed_time_only_while_a_request_runs(tmp_path, monkeypatch):
+    tune(monkeypatch, TICK_S=0.05, IDLE_POLL_S=0.05)
+    clock = FakeClock()
+    async with Harness(tmp_path, clock=clock) as h:
+        Busy(h)
+        frames = Frames(h.screen)
+        await frames.settle()
+        window = h.screen._output_window
+        idle_height = window.render_info.window_height
+        assert activity_row(h) is None
+
+        set_activity(h, "思考中", started=clock() - 12.4)
+        await until(lambda: activity_row(h) is not None, timeout=1.0)
+        row = activity_row(h)
+        assert row[0] in SPINNER and row[1] == " "
+        assert row.endswith("思考中… (12s · Ctrl-C 中斷)")
+        assert window.render_info.window_height == idle_height - 1      # 多出來的一列是從對話紀錄讓出來的
+        below = rows(h)[rows(h).index(row) + 1]
+        assert "Enter 送出" in below                                   # 就在分隔線（操作提示那一列）正上方
+
+        clock.now += 3.0                                              # 時間只往前走：已經過的秒數畫的時候才算
+        await until(lambda: "(15s · Ctrl-C 中斷)" in (activity_row(h) or ""), timeout=1.0)
+
+        clear_activity(h)
+        await until(lambda: activity_row(h) is None, timeout=1.0)
+        await frames.settle()
+        assert window.render_info.window_height == idle_height          # 閒置的時候不佔列，版面不會跳
+
+
+@pytest.mark.asyncio
+async def test_activity_row_turns_once_per_tick_and_a_burst_of_output_does_not_spin_it(tmp_path, monkeypatch):
+    tune(monkeypatch, TICK_S=0.05, IDLE_POLL_S=0.05)
+    async with Harness(tmp_path) as h:
+        Busy(h)
+        glyphs: list[str] = []
+        h.screen.app.after_render += lambda _app: (
+            glyphs.append((activity_row(h) or " ")[0]) if h.screen.app.renderer.last_rendered_screen else None)
+        set_activity(h, "回覆中", started=h.screen.clock())
+        await asyncio.sleep(0.5)
+        assert len(set(glyphs) & set(SPINNER)) >= 4                     # 約 10 個 tick：轉過好幾個字元
+        spin = h.screen._spin
+        for i in range(30):                                             # 輸出把畫面重繪得很勤，但轉圈只跟計時器
+            h.screen.write(f"line {i}\n")
+        assert h.screen._spin == spin
+
+
+def test_activity_row_stays_one_row_and_within_the_width_at_every_width(tmp_path):
+    from prompt_toolkit.output import DummyOutput as _Dummy
+    from prompt_toolkit.utils import get_cwidth
+
+    clock = FakeClock()
+    with create_pipe_input() as inp:
+        screen = FullScreen(workdir=tmp_path, input=inp, output=_Dummy(), clock=clock)
+        long_label = "執行 " + "很長的工具名稱" * 6 + "：" + "進度說明" * 8
+        screen.ui.store.update(lambda s: replace(s, activity=Activity(long_label, clock() - 125.0)))
+        for width in (120, 60, 40, 30, 20, 12, 8, 4, 2):
+            screen.transcript.resize(width, 24)
+            text = "".join(t for _, t in screen._activity_fragments())
+            assert "\n" not in text and get_cwidth(text) <= width, (width, text)
+        screen.transcript.resize(30, 24)
+        text = "".join(t for _, t in screen._activity_fragments())
+        assert text.startswith("· 執行 很長") and "…" in text and text.endswith("(125s)")   # 窄了先丟「Ctrl-C 中斷」，標籤縮短，秒數還在
+        screen.ui.store.update(lambda s: replace(s, activity=Activity("執行 Read", clock() - 125.0)))
+        screen.transcript.resize(80, 24)
+        short = "".join(t for _, t in screen._activity_fragments())
+        assert short.endswith("執行 Read… (125s · Ctrl-C 中斷)")
+
+
+@pytest.mark.asyncio
+async def test_an_idle_screen_with_a_status_function_still_draws_no_frames(tmp_path, monkeypatch):
+    tune(monkeypatch, TICK_S=0.05, IDLE_POLL_S=0.05, BUSY_LINGER_S=0.2)
+    async with Harness(tmp_path) as h:
+        Busy(h)
+        status = Counted(lambda: "idle status")
+        h.screen.status_fn = status
+        frames = Frames(h.screen)
+        await frames.settle(quiet=0.4)
+        before, calls = len(frames), status.calls
+        await asyncio.sleep(1.0)                        # 計時器每 0.05 秒醒一次（約 20 次），一次也沒有重繪、沒有重算
+        assert len(frames) == before and status.calls == calls
+        assert activity_row(h) is None
+
+
+@pytest.mark.asyncio
+async def test_the_ticker_draws_a_frame_per_tick_while_an_activity_is_set_and_stops_when_it_clears(tmp_path, monkeypatch):
+    tune(monkeypatch, TICK_S=0.05, IDLE_POLL_S=0.05, BUSY_LINGER_S=0.2)
+    async with Harness(tmp_path) as h:
+        Busy(h)
+        h.screen.status_fn = Counted(lambda: "idle status")
+        frames = Frames(h.screen)
+        await frames.settle(quiet=0.4)
+        before = len(frames)
+
+        set_activity(h, "思考中", started=h.screen.clock())
+        await asyncio.sleep(0.6)
+        drawn = len(frames) - before
+        assert 6 <= drawn <= 14, drawn                  # 每個 tick（0.05 秒）一幀，約 12 個；不是輸出那種每 1/30 秒一幀
+
+        clear_activity(h)
+        await frames.settle()
+        before = len(frames)
+        await asyncio.sleep(0.6)                        # 活動列收起來之後什麼都不畫
+        assert len(frames) == before
+        assert activity_row(h) is None

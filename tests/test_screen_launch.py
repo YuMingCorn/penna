@@ -165,11 +165,15 @@ def test_the_screen_context_holds_boot_and_the_renderer_writes_the_screens_store
     run = Launch(monkeypatch, work, argv=["--tui"])
     seen: list = []         # 回覆串流到一半時，全螢幕的 store 裡看得到的 activity
     status_rows: list = []  # 同一刻狀態列的文字
+    before_first_word: list = []   # 模型開始回應、第一個字還沒出來時的 activity
+    activity_rows: list = []       # 回覆串流到一半時活動列畫的字（真的時鐘，不是測試自己設的）
 
     class _Spy(_Model):
         async def stream(self, messages, tools):
+            before_first_word.append(run.screen.ui.store.get().activity)
             yield ev.TextDelta(text="hi from fullscreen")
             seen.append(run.screen.ui.store.get().activity)
+            activity_rows.append("".join(t for _, t in run.screen._activity_fragments()))
             status_rows.append(run.screen.status_fn().plain)
             yield ev.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
 
@@ -180,7 +184,12 @@ def test_the_screen_context_holds_boot_and_the_renderer_writes_the_screens_store
     assert "> hello" in run.text and "hi from fullscreen" in run.text
     assert run.screen.ui.boot is run.boot and run.screen.ui.transcript is run.screen.transcript
     assert [a.label for a in seen] == ["回覆中"]            # Renderer 寫的是畫面的 store
-    assert [row.startswith("回覆中… ") for row in status_rows] == [True]   # 請求執行中，狀態列前面寫著在做什麼
+    assert [a.label for a in before_first_word] == ["處理中"]   # 第一個字出來之前活動列也有字，不是空白
+    assert len(activity_rows) == 1
+    match = re.fullmatch(r"[·✢✳✶✻✽] 回覆中… \((\d+(?:\.\d)?)s · Ctrl-C 中斷\)", activity_rows[0])
+    assert match and float(match.group(1)) < 10            # 已經過的秒數用真的時鐘，和 Renderer 寫的 started 同一個時間基準
+    assert len(status_rows) == 1 and not status_rows[0].startswith("回覆中")   # 在做什麼由活動列畫，狀態列只剩遙測
+    assert "ctx" in status_rows[0] and "↑" in status_rows[0] and "dontAsk" in status_rows[0]
     assert run.screen.ui.store.get().activity is None      # 請求結束之後沒有殘留
 
 
