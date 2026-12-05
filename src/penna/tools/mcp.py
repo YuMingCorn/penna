@@ -262,9 +262,9 @@ class MCPHttpClient(_MCPBaseClient):
     def _parse_body(self, content_type: str, text: str, rid: int) -> dict:
         if "text/event-stream" in content_type.lower():
             # 依 SSE 規範合併同一事件的多行 data:，以空行切分事件
-            blocks = text.replace("\r\n", "\n").split("\n\n")
+            blocks = text.replace("\r\n", "\n").replace("\r", "\n").split("\n\n")
             for block in blocks:
-                data_lines = [ln[5:].lstrip() for ln in block.splitlines() if ln.startswith("data:")]
+                data_lines = [ln[5:].lstrip() for ln in block.split("\n") if ln.startswith("data:")]
                 if not data_lines:
                     continue
                 raw = "\n".join(data_lines).strip()

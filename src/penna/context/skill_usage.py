@@ -46,7 +46,7 @@ def read_totals(path: Path) -> dict[str, SkillUse]:
         text = path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return totals
-    for line in text.splitlines():
+    for line in text.split("\n"):
         try:
             rec = json.loads(line)
             name, ts = rec["name"], float(rec["ts"])
