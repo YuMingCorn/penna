@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from rich.text import Text
 
+from penna.cli.input_layer import Choice
 from penna.cli.render import Renderer
 from penna.runtime import events as ev
 
@@ -143,6 +146,38 @@ async def test_ctrl_o_works_while_typing_and_inserts_nothing(tmp_path):
         h.keys("\x0f字")
         await until(lambda: h.screen.input_area.text == "草稿字")
         assert "行 10" not in transcript_text(h.screen)
+
+
+@pytest.mark.asyncio
+async def test_ctrl_o_expands_a_cut_card_while_a_picking_question_is_open_and_the_question_stays_answerable(tmp_path):
+    async with Harness(tmp_path) as h:
+        r = wire(h)
+        r.handle(calls("a")[0])
+        r.handle(done("a", "\n".join(f"行 {i}" for i in range(1, 11))))
+        ask = asyncio.create_task(h.router.ask_choice("允許？", [Choice("y", "允許"), Choice("n", "拒絕")], default="y"))
+        await until(lambda: h.screen.question is not None)
+        h.keys("\x0f")
+        await until(lambda: "行 10" in transcript_text(h.screen))
+        assert h.screen.question is not None and not ask.done()   # 展開不會關掉也不會回答問題
+        h.keys("n")
+        assert await asyncio.wait_for(ask, 5) == "n"
+
+
+@pytest.mark.asyncio
+async def test_ctrl_o_expands_a_cut_card_during_ctrl_r_search(tmp_path):
+    async with Harness(tmp_path) as h:
+        r = wire(h)
+        h.keys("first cmd\r")
+        assert await asyncio.wait_for(h.router.next_prompt(), 5) == "first cmd"
+        r.handle(calls("a")[0])
+        r.handle(done("a", "\n".join(f"行 {i}" for i in range(1, 11))))
+        h.keys("\x12")
+        await until(lambda: h.screen.app.layout.is_searching)
+        h.keys("\x0f")
+        await until(lambda: "行 10" in transcript_text(h.screen))
+        assert h.screen.app.layout.is_searching               # 搜尋還在，Ctrl+O 沒有被當成搜尋字元
+        h.keys("first\r")
+        await until(lambda: h.screen.input_area.text == "first cmd" and not h.screen.app.layout.is_searching)
 
 
 @pytest.mark.asyncio

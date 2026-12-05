@@ -497,6 +497,7 @@ def _doing(state: AppState, label: str) -> AppState:
 class Renderer:
     def __init__(self, console: Console | None = None, *,
                  window: int | Callable[[], int] = 0, context_fn=None,
+                 thresholds_fn: Callable[[], tuple[int, int] | None] | None = None,
                  status_fn: Callable[[], Text | None] | None = None,
                  on_event: Callable[[ev.Event], None] | None = None,
                  ui_store: AppStateStore | None = None,
@@ -504,8 +505,10 @@ class Renderer:
                  diff_preview_lines: int = DIFF_PREVIEW_LINES,
                  clock: Callable[[], float] = time.monotonic):
         """window / context_fn 只用來在結束摘要裡顯示上下文佔比（給 /usage 同一套算法）。
-        window 可以是數字，或回傳數字的函式：視窗是模型節點的事實，會隨探測結果與換模型而變，傳函式才不會拿到過期的快照。"""
+        window 可以是數字，或回傳數字的函式：視窗是模型節點的事實，會隨探測結果與換模型而變，傳函式才不會拿到過期的快照。
+        thresholds_fn 回傳 (clear_at, summarize_at)：摘要裡的條跟狀態列同走水位顏色；沒給或回 None 就退回照佔比。"""
         self.console = console or Console(highlight=False)
+        self.thresholds_fn = thresholds_fn
         self.result_preview_lines = result_preview_lines
         self.diff_preview_lines = diff_preview_lines
         self._window = window
@@ -586,7 +589,9 @@ class Renderer:
         window = self.window
         if cur and window:
             line.append(f" · 上下文 {fmt_k(cur)}/{fmt_k(window)} ")
-            line.append_text(usage_bar(self.console, cur, window, width=16))
+            clear_at, summarize_at = (self.thresholds_fn() if self.thresholds_fn else None) or (0, 0)
+            line.append_text(usage_bar(self.console, cur, window, width=16,
+                                       style=context_level(cur, window, clear_at, summarize_at)))
         self.console.print(line, soft_wrap=True)
 
     def _w(self, text: str, style: str = "") -> None:

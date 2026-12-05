@@ -449,8 +449,13 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     """agent 建好之後的所有事：探測模型、-p 與 web、歡迎畫面、互動迴圈。`screen` 是呼叫端（launch.run_fullscreen）
     已經開好並正在跑的全螢幕，`console` 是它的對話紀錄；畫面由呼叫端最後關，這裡的收尾訊息才進得了對話紀錄。"""
     json_out = bool(args.prompt) and args.output_format != "text"
+    def compaction_thresholds() -> tuple[int, int]:
+        comp = agent.effective_compaction()
+        return comp.clear_at, comp.summarize_at
+
     renderer = Renderer(console, window=lambda: effective_window(agent, cfg),
                         context_fn=lambda: context_estimate(agent),
+                        thresholds_fn=compaction_thresholds,
                         ui_store=screen.ui.store if screen is not None else None)
     if screen is not None:   # 全螢幕：每次工具呼叫是對話紀錄裡一張就地更新的卡片，Ctrl+O 展開或收合最新一張被截短的
         renderer.card_sink = screen.put_card

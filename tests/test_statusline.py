@@ -329,6 +329,29 @@ def test_usage_and_status_color_the_context_bar_with_the_same_water_levels_as_th
         assert {sp.style for sp in row.spans} & set(colors) == {level}      # 狀態列是同一個顏色
 
 
+def test_the_request_summary_bar_has_the_same_color_as_the_status_row_at_every_water_level():
+    """256k 視窗、64k 清除、100k 摘要：70k 只有 27%，照佔比是綠，照水位是黃；結束摘要的條要跟狀態列同一個顏色。"""
+    colors = {"green": "\x1b[32m", "yellow": "\x1b[33m", "red": "\x1b[31m"}
+    for tokens_now, level in ((50_000, "green"), (64_000, "yellow"), (70_000, "yellow"), (99_999, "yellow"),
+                              (100_000, "red"), (120_000, "red")):
+        c = Console(file=io.StringIO(), width=120, force_terminal=True, color_system="standard")
+        Renderer(c, window=256_000, context_fn=lambda: tokens_now, thresholds_fn=lambda: (64_000, 100_000)).handle(
+            ev.Done(final_text="", stop_reason="end_turn", turns=1))
+        text = out(c)
+        assert [code for code in colors.values() if f"{code}█" in text] == [colors[level]], (tokens_now, level)
+        row = status_line(c, task_bits=None, usage={}, ctx_tokens=tokens_now, window=256_000, clear_at=64_000, summarize_at=100_000)
+        assert {sp.style for sp in row.spans} & set(colors) == {level}      # 狀態列是同一個顏色
+
+
+def test_the_request_summary_bar_falls_back_to_the_ratio_color_without_thresholds():
+    """-p、JSON 輸出和單獨建的 Renderer 不知道壓縮門檻：照佔比上色（70k/256k = 27%，綠）。"""
+    for kw in ({}, {"thresholds_fn": lambda: None}):
+        c = Console(file=io.StringIO(), width=120, force_terminal=True, color_system="standard")
+        Renderer(c, window=256_000, context_fn=lambda: 70_000, **kw).handle(
+            ev.Done(final_text="", stop_reason="end_turn", turns=1))
+        assert "\x1b[32m█" in out(c)
+
+
 # ---- E. 狀態列永遠一列：窄了依序丟片段；水位顏色看真正的壓縮門檻 ----------------
 
 def telemetry(width: int, *, mode: str | None = "default", last_s: float = 12.4, tasks: bool = True,

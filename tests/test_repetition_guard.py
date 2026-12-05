@@ -172,9 +172,8 @@ def test_runaway_limit_zero_disables_length_check():
 
 PY_CODE = '''
 class Renderer:
-    def __init__(self, console, *, show_thinking: bool = False) -> None:
+    def __init__(self, console) -> None:
         self.console = console
-        self.show_thinking = show_thinking
         self._kind = None
 
     def render(self, rows: list[dict]) -> str:
