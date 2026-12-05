@@ -23,8 +23,7 @@ import time
 from dataclasses import dataclass, field
 from itertools import chain, groupby
 from operator import itemgetter
-from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.completion import DynamicCompleter
@@ -42,17 +41,23 @@ from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.shortcuts import print_formatted_text
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
-from rich.console import Console
-from rich.text import Text
 
 from . import keymap as _keymap
-from .input_layer import Choice, make_completer
 from .keymap import (ESC_TIMEOUT_S, add_prompt_bindings, focus_window, hidden_field, install_vt_parser_guard,
                      set_unhandled_key_hook, strip_continuation)
-from .panel import add_panel_bindings, split_lines
-from .render import ACCENT
 from .term import (DECRQM_SYNC, ESU, SyncOutput, flag_cells, is_vt_output, parse_sync_reply, replay_text,
                    set_flag_cells, split_raw_lines, supports_sync, sync_override)
+from .theme import ACCENT
+
+# 第一幀之前只匯入 prompt_toolkit 和這幾個很小的模組：Rich、補全器、Settings 頁的按鍵都等到用到才載入
+# （終端機第一幀不必等它們；見 console、_completer、_ensure_panel_bindings）。pathlib 也一樣：匯入要好幾毫秒
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from rich.console import Console
+    from rich.text import Text
+
+    from .input_layer import Choice
 
 Fragments = list[tuple[str, str]]
 
@@ -394,6 +399,7 @@ class _OutputControl(UIControl):
     def create_content(self, width: int, height: int) -> UIContent:
         panel = self.screen.panel
         if panel is not None:   # Settings 頁開著時佔用整個對話紀錄區
+            from .panel import split_lines      # 有 Settings 頁就代表 panel 已經匯入過了
             rows = split_lines(panel.render(width - 1, height))
             return UIContent(get_line=lambda i: rows[i] if i < len(rows) else [], line_count=max(1, len(rows)))
         self.screen.resize(width, height)
@@ -450,10 +456,8 @@ class FullScreen:
         size = output.get_size()
         self.transcript = Transcript(width=size.columns, height=size.rows)
         self.sink = TranscriptSink(self)
-        self.console = Console(file=self.sink, force_terminal=True, color_system="truecolor", legacy_windows=False,
-                               highlight=False, width=size.columns, height=size.rows)
-        self._status_console = Console(file=io.StringIO(), force_terminal=True, color_system="truecolor",
-                                       legacy_windows=False, highlight=False, width=size.columns)
+        self._console: Console | None = None             # Rich 第一次用到才匯入並建立（console、_status_console 屬性）
+        self._status_con: Console | None = None
         self._status_fn: Callable[[], Text | None] | None = None
         self.on_submit: Callable[[str | None], None] | None = None
         self.on_interrupt: Callable[[], bool] | None = None
@@ -465,6 +469,7 @@ class FullScreen:
         self.question: _Question | None = None
         self.panel: Any = None                       # 開著的 Settings 頁（cli/panel.py）；開著時取代對話紀錄區
         self._panel_done: asyncio.Future | None = None
+        self._panel_bound = False                    # Settings 頁的按鍵加了沒有（第一次 open_panel 才加）
         self.notice = ""
         self.closed = False
         self._exit_requested = False
@@ -480,11 +485,13 @@ class FullScreen:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread_id: int | None = None
 
-        completer = make_completer(list(commands or []), Path(workdir) if workdir else Path.cwd())
+        self._commands = list(commands or [])            # 補全器第一次要補全時才建（匯入 input_layer）；set_commands 可以事後換掉
+        self._workdir = os.fspath(workdir) if workdir else os.getcwd()     # 補全器建的時候才轉成 Path
+        self._completer_obj: Any = None
         search = SearchToolbar(text_if_not_searching="")
         self.input_area = TextArea(
             multiline=True, wrap_lines=True, prompt=self._prompt_fragments, history=history, search_field=search,
-            completer=DynamicCompleter(lambda: completer if self.question is None else None),
+            completer=DynamicCompleter(self._completer),
             complete_while_typing=Condition(lambda: self.question is None),
             height=Dimension(min=1, max=10), dont_extend_height=True,
         )   # 選單中不設唯讀：唯讀緩衝區上 emacs 的 n／N／／／? 綁定會蓋過選項熱鍵（[n] 拒絕會失效）
@@ -512,6 +519,52 @@ class FullScreen:
         if self.sync is not None:
             self.app.before_render += self.sync.begin
         self.app.after_render += self._on_frame
+
+    @property
+    def console(self) -> Console:
+        """寫進對話紀錄的 Rich Console。第一次讀的時候才匯入 Rich 並建立，所以第一幀不必等 Rich。"""
+        if self._console is None:
+            from rich.console import Console
+            self._console = Console(file=self.sink, force_terminal=True, color_system="truecolor",
+                                    legacy_windows=False, highlight=False, width=self.transcript.width,
+                                    height=self.output.get_size().rows)
+        return self._console
+
+    @property
+    def _status_console(self) -> Console:
+        """算狀態列用的 Rich Console（輸出進字串）：第一次算狀態列時才建立。"""
+        if self._status_con is None:
+            from rich.console import Console
+            self._status_con = Console(file=io.StringIO(), force_terminal=True, color_system="truecolor",
+                                       legacy_windows=False, highlight=False, width=self.transcript.width)
+        return self._status_con
+
+    def set_commands(self, commands: list[tuple[str, str]]) -> None:
+        """事後換掉斜線指令清單（補全用）。下一次補全時用新的清單重建補全器。"""
+        self._commands = list(commands)
+        self._completer_obj = None
+
+    def _completer(self) -> Any:
+        """DynamicCompleter 每次補全前問一次：詢問開著時不補全；補全器在第一次要補全時才建。"""
+        if self.question is not None:
+            return None
+        if self._completer_obj is None:
+            from pathlib import Path
+
+            from .input_layer import make_completer
+            self._completer_obj = make_completer(self._commands, Path(self._workdir))
+        return self._completer_obj
+
+    def set_history(self, history: Any) -> None:
+        """事後接上輸入歷史（建構時還沒有設定檔，歷史晚一點才知道）。已經打在輸入框的草稿和游標原樣留著；
+        Buffer 在 reset 時取消舊的載入，下一幀（或這裡馬上）重新載入新歷史，↑ 與 Ctrl-R 就看得到檔案裡的紀錄。
+        reset 同時會清掉復原堆疊與開著的補全選單。要在事件迴圈的執行緒呼叫。"""
+        buf = self.input_area.buffer
+        buf.history = history
+        buf.reset(document=buf.document)
+        if self.app.is_running:
+            buf.load_history_if_not_yet_loaded()
+            self.app.invalidate()
 
     @property
     def status_fn(self) -> Callable[[], Text | None] | None:
@@ -618,8 +671,9 @@ class FullScreen:
 
     def resize(self, width: int, height: int) -> None:
         if width != self.transcript.width:
-            self.console.width = width
-            self._status_console.width = width
+            for console in (self._console, self._status_con):      # 還沒建的不在這裡建（第一幀的 resize 不該載入 Rich）
+                if console is not None:
+                    console.width = width
             self._status_cache = (-1e9, -1, [])
         self.transcript.resize(width, height)
 
@@ -785,10 +839,20 @@ class FullScreen:
             if ch.isdigit() and 1 <= int(ch) <= len(q.choices):
                 self._pick(int(ch) - 1)
 
-        # 最後加：同一個鍵後加的優先，Settings 頁開著時方向鍵、Enter、Esc、Ctrl-C 都歸它
-        add_panel_bindings(kb, lambda: self.panel, lambda event: self._close_panel(), filter=paneling,
-                           on_edit_change=lambda event, editing: self._focus_panel(editing))
+        self._kb = kb
         return kb
+
+    def _ensure_panel_bindings(self) -> None:
+        """第一次開 Settings 頁才載入 cli/panel.py，把它的按鍵加進同一份 KeyBindings。這時加的還是最後一批：
+        同一個鍵後加的優先，所以 Settings 頁開著時方向鍵、Enter、Esc、Ctrl-C 都歸它，和以前建構時就加進去一樣。
+        KeyBindings.add 會讓 prompt_toolkit 的合併快取失效，應用程式已經在跑也看得到新綁定。"""
+        if self._panel_bound:
+            return
+        from .panel import add_panel_bindings
+        add_panel_bindings(self._kb, lambda: self.panel, lambda event: self._close_panel(),
+                           filter=Condition(lambda: self.panel is not None),
+                           on_edit_change=lambda event, editing: self._focus_panel(editing))
+        self._panel_bound = True
 
     def _focus_panel(self, editing: bool) -> None:
         """Settings 頁開著時，焦點不在輸入框（打的字不會落進後面的草稿）；編輯欄位時交給欄位的隱藏視窗。"""
@@ -829,6 +893,7 @@ class FullScreen:
             return
         self.notice = ""
         self.transcript.scroll_to_bottom()
+        from rich.text import Text
         echo = Text("\n")
         echo.append("> ", style=f"bold {ACCENT}")
         echo.append(text)
@@ -841,6 +906,7 @@ class FullScreen:
         self._answer(ch.resolved_value(), f"[{ch.key}] {ch.label}")
 
     def _answer(self, value: str, shown: str) -> None:
+        from rich.text import Text
         q, self.question = self.question, None
         self.console.print(Text(f"  {q.prompt.strip()} {shown}", style="dim"), soft_wrap=True)
         if q.future is not None and not q.future.done():
@@ -892,6 +958,7 @@ class FullScreen:
         async with self._ask_lock:
             if self.closed:
                 return False
+            self._ensure_panel_bindings()
             self._panel_done = asyncio.get_running_loop().create_future()
             self.panel = panel
             self._panel_field = hidden_field(panel.field)

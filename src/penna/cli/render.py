@@ -24,11 +24,11 @@ from rich.text import Text
 from ..context.state import ReactiveStore, UIState, create_ui_store, update_ui
 from ..runtime import events as ev
 from ..tools.ask_user import call_headers, result_summary
+from .theme import ACCENT      # 定義在 theme.py；其他模組照舊從這裡匯入 ACCENT
 
 RESULT_PREVIEW_LINES = 4
 DIFF_PREVIEW_LINES = 16
 ARG_PREVIEW_CHARS = 80
-ACCENT = "#38bdf8"
 
 # 印不出方塊／符號字元的終端機（例如舊版 cmd 的 cp950）改用 ASCII 對應字。
 _GLYPH_FALLBACK = {
