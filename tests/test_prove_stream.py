@@ -93,9 +93,6 @@ def test_think_splitter_agrees_with_the_reference_for_sampled_three_cut_chunking
     assert disagreements(clean, three_cut_chunkings) == []
 
 
-@pytest.mark.xfail(strict=True, reason="ThinkSplitter.feed finds <think> before it drops an orphan </think>, so "
-                                       "'</think><think>' yields the stray tag as text in one chunk and nothing when "
-                                       "split between the tags (model/thinking.py:23-32)")
 def test_think_splitter_output_does_not_depend_on_chunk_boundaries_around_an_orphan_close_tag():
     orphan_then_open = [t for t in texts(MAX_ATOMS_TWO_CUTS) if reference_split(t)[1]]
     assert disagreements(orphan_then_open, two_cut_chunkings) == []

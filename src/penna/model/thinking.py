@@ -19,16 +19,16 @@ class ThinkSplitter:
         while True:
             tag = CLOSE if self.in_think else OPEN
             i = self._buf.find(tag)
+            orphan = -1 if self.in_think else self._buf.find(CLOSE)
+            # 不在思考中卻遇到孤立的 </think>（部分 Qwen 模板只輸出結尾標籤）：丟掉
+            if orphan >= 0 and (i < 0 or orphan < i):
+                self._emit(out, self._buf[:orphan])
+                self._buf = self._buf[orphan + len(CLOSE):]
+                continue
             if i >= 0:
                 self._emit(out, self._buf[:i])
                 self._buf = self._buf[i + len(tag):]
                 self.in_think = not self.in_think
-                continue
-            # 不在思考中卻遇到孤立的 </think>（部分 Qwen 模板只輸出結尾標籤）：丟掉
-            if not self.in_think and CLOSE in self._buf:
-                j = self._buf.find(CLOSE)
-                self._emit(out, self._buf[:j])
-                self._buf = self._buf[j + len(CLOSE):]
                 continue
             keep = _partial_suffix(self._buf, tag)
             if not self.in_think:
