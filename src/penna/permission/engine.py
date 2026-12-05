@@ -410,6 +410,7 @@ def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path) -> bo
 
 _FINE_SPLIT = re.compile(r"\|\||&&|\|&|\$\(|<\(|>\(|[;|&\n\r`(){}]")
 _LAUNCHERS = {"command", "time", "nohup", "exec", "builtin", "nice", "env", "setsid", "stdbuf"}
+_SHELL_KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "!", "in"}
 _POSIX_SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish"}
 _OPAQUE_HEADS = {"xargs", "eval", "iex", "invoke-expression", "cmd", "powershell", "pwsh", "wsl"}
 _VIEW_DEPTH = 4
@@ -419,11 +420,15 @@ def _bare(word: str) -> str:
     return word.replace('"', "").replace("'", "")
 
 
-def _fragment_words(fragment: str) -> list[str]:
-    try:
-        return split_words(fragment)
-    except ValueError:
-        return fragment.split()
+def _fragment_tokenizations(fragment: str) -> list[list[str]]:
+    """Windows 路徑要保留反斜線（非 POSIX 切法），含空白的引號值要整個一詞（POSIX 切法）：兩種都試。"""
+    found = []
+    for splitter in (split_words, lambda f: shlex.split(f, posix=True)):
+        try:
+            found.append(splitter(fragment))
+        except ValueError:
+            continue
+    return found or [fragment.split()]
 
 
 def _opaque_head(head: str, words: list[str]) -> bool:
@@ -433,17 +438,29 @@ def _opaque_head(head: str, words: list[str]) -> bool:
 
 
 def _fragment_views(fragment: str, depth: int) -> tuple[list[str], bool]:
-    """一段指令實際會執行的指令字串（去掉 NAME=值、env／command／time／nohup 這類前導、路徑與 .exe、引號），
-    以及這段是不是看不出內容（bash -c、xargs、eval）。包裝程式後面每個詞都當成可能的指令再各產生一個字串。"""
-    words = _fragment_words(fragment)
+    """一段指令實際會執行的指令字串（去掉 NAME=值、shell 關鍵字、env／command／time／nohup 這類前導、路徑與 .exe、引號），
+    以及這段是不是看不出內容（bash -c、xargs、eval）。包裝程式（或帶選項的前導）後面每個詞都當成可能的指令再各產生一個字串。"""
+    views: list[str] = []
+    opaque = False
+    for words in _fragment_tokenizations(fragment):
+        found, hidden = _words_views(words, depth)
+        views += found
+        opaque = opaque or hidden
+    return views, opaque
+
+
+def _words_views(words: list[str], depth: int) -> tuple[list[str], bool]:
     i = 0
+    wide = False
     while i < len(words):
-        if _ASSIGNMENT.match(words[i]):
+        name = _command_name(_bare(words[i]))
+        if _ASSIGNMENT.match(words[i]) or name in _SHELL_KEYWORDS:
             i += 1
-        elif _command_name(_bare(words[i])) in _LAUNCHERS:
+        elif name in _LAUNCHERS:
             i += 1
             while i < len(words) and words[i].startswith("-"):
                 i += 1
+                wide = True
         else:
             break
     rest = [_bare(w) for w in words[i:]]
@@ -452,7 +469,7 @@ def _fragment_views(fragment: str, depth: int) -> tuple[list[str], bool]:
     head = _command_name(rest[0])
     views = [" ".join([head, *rest[1:]])]
     opaque = _opaque_head(head, rest)
-    if opaque or runs_other_commands(rest):
+    if wide or opaque or runs_other_commands(rest):
         for j in range(1, len(rest)):
             views.append(" ".join([_command_name(rest[j]), *rest[j + 1:]]))
             if depth < _VIEW_DEPTH and re.search(r"[\s;&|()`$]", rest[j]):

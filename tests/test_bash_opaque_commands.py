@@ -47,3 +47,18 @@ def test_deny_rule_sees_the_command_inside_wrappers(command):
 @pytest.mark.parametrize("command", ["ls", "cat a.txt", "git status", "echo hi | cat", "echo \"a b\""])
 def test_plain_read_only_commands_still_pass_without_asking(command):
     assert verdict(command) == "allow"
+
+
+@pytest.mark.parametrize("command", [
+    "nice -n 5 rm x",
+    "env -u X rm x",
+    'FOO="a b" rm x',
+    "if true; then rm x; fi",
+    "for i in 1; do rm x; done",
+    "while :; do rm x; done",
+    "! rm x",
+    "time -p rm x",
+])
+def test_deny_rule_sees_rm_behind_option_values_quoted_assignments_and_shell_keywords(command):
+    assert verdict(command, "bypassPermissions", deny=["Bash(rm *)"]) == "deny"
+    assert verdict(command, "bypassPermissions", deny=["Bash(rm:*)"]) == "deny"
