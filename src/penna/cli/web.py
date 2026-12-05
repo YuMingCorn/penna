@@ -279,18 +279,31 @@ class WebApp:
         await send(writer, 200, data, "application/octet-stream",
                    {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
 
-    async def _upload(self, req, reader, writer) -> None:
-        name = plain_file_name(unquote(req.headers.get("x-filename", "")))
-        self._check("WebUpload", UPLOAD_PROBE, name)
-        self._audit_ready()   # 稽核紀錄寫不進去時，先拒絕再寫檔，不留下沒有紀錄的檔案
+    def _store_upload(self, name: str, body: bytes) -> None:
+        path = self.workdir / name
         try:
-            with open(self.workdir / name, "xb") as f:   # x：檔案已存在就失敗，不會蓋掉同名檔
-                f.write(req.body)
+            file = open(path, "xb")
         except FileExistsError as e:
             raise HttpError(409, f"資料夾裡已經有 {name}，為了不蓋掉它，請先把要上傳的檔案改名再上傳") from e
         except OSError as e:
             raise HttpError(409, f"無法存放 {name}（{e.strerror or e}）") from e
-        self._audit("WebUpload", name, "allow", "user")
+        try:
+            with file:
+                self._audit("WebUpload", name, "allow", "user")
+                file.write(body)
+        except HttpError:
+            path.unlink(missing_ok=True)
+            raise
+        except OSError as e:
+            path.unlink(missing_ok=True)
+            self._audit("WebUpload", name, "allow", "user", f"寫入失敗：{e.strerror or e}", error=True)
+            raise HttpError(409, f"無法存放 {name}（{e.strerror or e}）") from e
+
+    async def _upload(self, req, reader, writer) -> None:
+        name = plain_file_name(unquote(req.headers.get("x-filename", "")))
+        self._check("WebUpload", UPLOAD_PROBE, name)
+        self._audit_ready()
+        self._store_upload(name, req.body)
         await send(writer, 200, {"name": name, "size": len(req.body)})
 
     # ── 問答與確認 ────────────────────────────────────────────────

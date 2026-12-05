@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import json
 from collections.abc import Awaitable
 
@@ -13,7 +14,7 @@ from penna.cli.web import HttpError, plain_file_name
 from penna.runtime import events as ev
 
 from .fake import call, text
-from .test_web import lines, raw, running  # noqa: F401
+from .test_web import audit_rows, lines, raw, running  # noqa: F401
 
 
 async def stream_ask(client: httpx.AsyncClient, on_event, prompt: str = "寫檔") -> list[dict]:
@@ -216,3 +217,67 @@ async def test_a_chunked_upload_is_refused_instead_of_stored_empty(running):
     response = await raw(app, upload_request(app, "Transfer-Encoding: chunked", body=b"a\r\n0123456789\r\n0\r\n\r\n"))
     assert b" 400 " in response
     assert not (app.workdir / "n.txt").exists()
+
+
+class FullDiskFile:
+    def __init__(self, file):
+        self.file = file
+
+    def __enter__(self):
+        self.file.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self.file.__exit__(*exc)
+
+    def write(self, data):
+        raise OSError(28, "No space left on device")
+
+
+def open_that_cannot_write(path, mode):
+    return FullDiskFile(builtins.open(path, mode))
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_leaves_no_partial_file_and_the_name_stays_usable(running, monkeypatch):
+    app, client = await running()
+    monkeypatch.setattr("penna.cli.web.open", open_that_cannot_write, raising=False)
+    failed = await client.post("/upload", headers={"X-Filename": "report.csv"}, content=b"a,b\n")
+    assert failed.status_code == 409 and "No space left" in failed.json()["error"]
+    assert not (app.workdir / "report.csv").exists()
+    assert [row["error"] for row in audit_rows(app)] == [False, True]
+    monkeypatch.undo()
+    retried = await client.post("/upload", headers={"X-Filename": "report.csv"}, content=b"a,b\n")
+    assert retried.status_code == 200 and (app.workdir / "report.csv").read_bytes() == b"a,b\n"
+
+
+@pytest.mark.asyncio
+async def test_an_upload_that_hits_an_existing_name_never_touches_that_file(running, monkeypatch):
+    app, client = await running()
+    (app.workdir / "report.csv").write_bytes(b"original")
+    monkeypatch.setattr("penna.cli.web.open", open_that_cannot_write, raising=False)
+    refused = await client.post("/upload", headers={"X-Filename": "report.csv"}, content=b"new")
+    assert refused.status_code == 409
+    assert (app.workdir / "report.csv").read_bytes() == b"original"
+
+
+@pytest.mark.asyncio
+async def test_an_upload_whose_audit_record_cannot_be_written_leaves_no_file_when_the_audit_is_required(running, tmp_path):
+    app, client = await running()
+    blocker = tmp_path / "not-a-folder"
+    blocker.write_text("x", encoding="utf-8")
+    audit = app.agent.services.audit
+    audit.path, audit.required = blocker / "audit.jsonl", True
+    refused = await client.post("/upload", headers={"X-Filename": "report.csv"}, content=b"a,b\n")
+    assert refused.status_code == 403 and "稽核紀錄" in refused.json()["error"]
+    assert not (app.workdir / "report.csv").exists()
+
+
+@pytest.mark.asyncio
+async def test_an_upload_still_works_when_an_optional_audit_log_cannot_be_written(running, tmp_path):
+    app, client = await running()
+    blocker = tmp_path / "not-a-folder"
+    blocker.write_text("x", encoding="utf-8")
+    app.agent.services.audit.path = blocker / "audit.jsonl"
+    stored = await client.post("/upload", headers={"X-Filename": "report.csv"}, content=b"a,b\n")
+    assert stored.status_code == 200 and (app.workdir / "report.csv").read_bytes() == b"a,b\n"
