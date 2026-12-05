@@ -12,8 +12,20 @@ def dumps_utf8_safe(obj: Any, default: Callable[[Any], Any] | None = None) -> st
     return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
 
 
+_BRACKETS_NEEDED_FOR_DEEP_NESTING = 900
+
+
+def _bracket_count(text: str | bytes) -> int:
+    if isinstance(text, bytes):
+        return text.count(b"[") + text.count(b"{")
+    return text.count("[") + text.count("{")
+
+
 def loads_untrusted(text: str | bytes) -> Any:
     try:
-        return json.loads(text)
+        value = json.loads(text)
+        if _bracket_count(text) > _BRACKETS_NEEDED_FOR_DEEP_NESTING:
+            json.dumps(value)
+        return value
     except RecursionError as e:
         raise ValueError("JSON is nested too deeply") from e
