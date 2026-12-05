@@ -19,6 +19,9 @@ from pathlib import Path
 
 IS_WINDOWS = sys.platform == "win32"
 
+if IS_WINDOWS:
+    os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")   # Windows 啟動不帶路徑的程式名稱時先找目前目錄；有這個變數就不找，本行程與子行程都一樣
+
 GIT_BASH_CANDIDATES = [
     r"C:\Program Files\Git\bin\bash.exe",
     r"C:\Program Files (x86)\Git\bin\bash.exe",
@@ -301,12 +304,19 @@ class ProcessTree:
                 pass
 
 
+def anchored_program(program: str) -> str:
+    has_directory = "/" in program or "\\" in program
+    if IS_WINDOWS and has_directory and not os.path.isabs(program):
+        return os.path.abspath(program)
+    return program
+
+
 async def spawn_tree(*argv: str, **kwargs) -> tuple[asyncio.subprocess.Process, ProcessTree]:
     """啟動 argv（參數同 asyncio.create_subprocess_exec），並回傳 (行程, 整棵樹的終止把手)。"""
     group = group_kwargs()
     if IS_WINDOWS:
         group["creationflags"] |= _CREATE_SUSPENDED   # ProcessTree 放行
-    proc = await asyncio.create_subprocess_exec(*argv, **group, **kwargs)
+    proc = await asyncio.create_subprocess_exec(anchored_program(argv[0]), *argv[1:], **group, **kwargs)
     try:
         return proc, ProcessTree(proc)
     except BaseException:
