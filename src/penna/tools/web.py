@@ -46,6 +46,9 @@ def url_host(args: dict) -> str:
     return (urlparse(str(args.get("url", ""))).hostname or "").lower()
 
 
+MAX_REDIRECTS = 5
+
+
 async def _read_capped(response) -> tuple[bytes, bool]:
     chunks: list[bytes] = []
     size = 0
@@ -72,16 +75,29 @@ async def _web_fetch(args: dict, ctx: ToolContext) -> ToolOutput:
     if urlparse(url).scheme not in ("http", "https"):
         return ToolOutput("Error: only http(s) URLs are supported", True)
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=30,
+        async with httpx.AsyncClient(follow_redirects=False, timeout=30,
                                      headers={"User-Agent": "agent-harness/0.1"}) as client:
-            async with client.stream("GET", url) as r:
-                data, cut_off = await _read_capped(r)
+            current = url
+            for _ in range(MAX_REDIRECTS + 1):
+                async with client.stream("GET", current) as r:
+                    location = r.headers.get("location")
+                    if not r.is_redirect or not location:
+                        data, cut_off = await _read_capped(r)
+                        break
+                target = str(r.url.join(location))
+                leaves_host = url_host({"url": target}) != url_host({"url": current})
+                if leaves_host or urlparse(target).scheme not in ("http", "https"):
+                    return ToolOutput(f"[{r.status_code} {current}] redirected to {target}. "
+                                      "Not followed: call WebFetch with that URL so it gets its own permission check.")
+                current = target
+            else:
+                return ToolOutput(f"Error: more than {MAX_REDIRECTS} redirects", True)
     except httpx.HTTPError as e:
         return ToolOutput(f"Error: {e}", True)
     text = _decode(r, data)
     ctype = r.headers.get("content-type", "")
     body = html_to_text(text) if "html" in ctype else text
-    full = f"[{r.status_code} {url}]\n" + body
+    full = f"[{r.status_code} {current}]\n" + body
     if cut_off:
         full += f"\n[stopped reading after {WEB_FETCH_MAX_BYTES} bytes]"
     return ToolOutput(truncate(full, int(args.get("max_chars") or 30_000)), r.status_code >= 400, raw=full)

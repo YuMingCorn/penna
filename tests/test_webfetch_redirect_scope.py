@@ -52,8 +52,6 @@ def servers(monkeypatch):
         server.server_close()
 
 
-@pytest.mark.xfail(strict=True, reason="WebFetch follows redirects, so an allowed domain can lead it to a host that no "
-                                       "permission rule has seen; the fix belongs in tools/web.py")
 def test_a_redirect_cannot_lead_webfetch_outside_the_allowed_domain(tmp_path, servers):
     redirecting, _ = servers
     url = f"http://127.0.0.1:{redirecting.server_port}/"
@@ -63,3 +61,31 @@ def test_a_redirect_cannot_lead_webfetch_outside_the_allowed_domain(tmp_path, se
     result = asyncio.run(WEB_FETCH.run({"url": url}, ToolContext(tmp_path, "lead", JobManager())))
 
     assert "BODY-FROM-A-HOST-NO-RULE-ALLOWS" not in result.content
+    assert f"http://localhost:{servers[1].server_port}/" in result.content
+
+
+def test_a_redirect_within_the_same_host_is_still_followed(tmp_path, monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "*")
+
+    class Hop(QuietHandler):
+        def do_GET(self):
+            if self.path == "/start":
+                self.send_response(302)
+                self.send_header("Location", "/final")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = b"FINAL-BODY"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = serve(Hop)
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/start"
+        result = asyncio.run(WEB_FETCH.run({"url": url}, ToolContext(tmp_path, "lead", JobManager())))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert "FINAL-BODY" in result.content
