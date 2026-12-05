@@ -67,8 +67,8 @@ def endpoint_key(base_url: str) -> str:
 class Endpoint:
     def __init__(self) -> None:
         self.semaphore = ResizableSemaphore(1)
-        self.detected: str | None = None
-        self.slots: int | None = None
+        self.detected_dialect: str | None = None
+        self.reported_slots: int | None = None
         self.members: list[Any] = []
 
     def refresh(self) -> None:
@@ -98,7 +98,8 @@ def wire(models: Iterable[Any]) -> None:
     for m in models:
         groups.setdefault(endpoint_key(m.base_url), []).append(m)
     for members in groups.values():
-        target = next((m.endpoint for m in members if m.endpoint.detected or m.endpoint.slots), members[0].endpoint)
+        target = next((m.endpoint for m in members if m.endpoint.detected_dialect or m.endpoint.reported_slots),
+                      members[0].endpoint)
         for m in members:
             target.adopt(m)
         target.refresh()

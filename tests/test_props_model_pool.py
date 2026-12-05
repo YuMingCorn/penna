@@ -282,7 +282,7 @@ class BreakerMachine(RuleBasedStateMachine):
 
     @invariant()
     def only_one_trial_request_is_let_through_after_the_cooldown(self) -> None:
-        if self.breaker.state() == "half-open" and self.breaker.trial:
+        if self.breaker.state() == "half-open" and self.breaker.trial_in_flight:
             assert not self.breaker.usable()
 
 

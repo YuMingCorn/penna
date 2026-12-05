@@ -153,7 +153,7 @@ def test_precedence_node_setting_then_environment_then_probed_then_dialect_defau
     edge = pool.for_node("edge")
     if slots is not None:
         edge.apply_probe(probe(dialect=engine, source="setting", slots=slots))
-    expected = want if want is not None else DIALECTS[engine].max_concurrency
+    expected = want if want is not None else DIALECTS[engine].default_concurrency
     assert edge.max_concurrency == expected == edge.semaphore.limit
 
 
@@ -290,7 +290,7 @@ async def test_settle_probes_every_node_but_the_lead_because_a_window_belongs_to
 
     for name in ("e1", "e2", "default", "side"):
         pool.for_node(name).transport = counting(name)
-    infos = await pool.settle(lead=pool.for_role("lead"))
+    infos = await pool.probe_non_lead(lead=pool.for_role("lead"))
     assert sorted(infos) == ["e1", "e2", "side"]
     assert not [a for a in asked if a.startswith("default")]      # lead 由呼叫端自己探測
     assert {a.split("/")[0] for a in asked} == {"e1", "e2", "side"}

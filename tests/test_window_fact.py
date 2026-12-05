@@ -130,7 +130,7 @@ async def test_ps_4096_drives_the_thresholds_the_status_denominator_and_a_subage
     ctx = make_ctx(tmp_path, lead, pool)
     assert ctx.effective_compaction().summarize_at == 100_000                  # 探測前：預設視窗，64k／100k 封頂
     await lead.probe_context_window()
-    await pool.settle(lead=lead)
+    await pool.probe_non_lead(lead=lead)
 
     comp = ctx.effective_compaction()
     assert (comp.clear_at, comp.summarize_at) == (2048, 3276)                   # 4096 × 0.5、× 0.8，不再被 64k／100k 蓋住

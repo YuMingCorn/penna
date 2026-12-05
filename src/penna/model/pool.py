@@ -229,7 +229,7 @@ class CircuitBreaker:
         self.clock = clock
         self.failures = 0
         self.opened_at: float | None = None
-        self.trial = False
+        self.trial_in_flight = False
 
     def state(self) -> str:
         if self.opened_at is None:
@@ -243,27 +243,27 @@ class CircuitBreaker:
 
     def usable(self) -> bool:
         state = self.state()
-        return state == "closed" or (state == "half-open" and not self.trial)
+        return state == "closed" or (state == "half-open" and not self.trial_in_flight)
 
     def begin(self) -> None:
         """要對這個節點送請求前呼叫：半開時佔下唯一的試探名額。"""
         if self.state() == "half-open":
-            self.trial = True
+            self.trial_in_flight = True
 
     def release(self) -> None:
         """請求結束但沒有成功也沒有可切換的失敗（被取消、不屬於連線問題的錯誤）：讓出試探名額，狀態不變。"""
-        self.trial = False
+        self.trial_in_flight = False
 
     def success(self) -> bool:
         """這個節點回應了：連續失敗歸零。回傳是不是剛從暫停（open 或 half-open）恢復。"""
         recovered = self.opened_at is not None
-        self.failures, self.opened_at, self.trial = 0, None, False
+        self.failures, self.opened_at, self.trial_in_flight = 0, None, False
         return recovered
 
     def failure(self) -> bool:
         """可切換的錯誤。回傳這次是不是讓斷路器新開啟（半開的試探失敗只是重新計冷卻，回傳 False）。"""
         was_open = self.opened_at is not None
-        self.trial = False
+        self.trial_in_flight = False
         self.failures += 1
         if was_open:
             self.opened_at = self.clock()
@@ -590,7 +590,7 @@ class ModelPool:
     async def probe_all(self, timeout: float = 3.0) -> dict[str, EngineProbe]:
         return await self._probe(list(self.models), timeout)
 
-    async def settle(self, lead: ModelClient | None = None, timeout: float = 3.0) -> dict[str, EngineProbe]:
+    async def probe_non_lead(self, lead: ModelClient | None = None, timeout: float = 3.0) -> dict[str, EngineProbe]:
         mine = getattr(lead, "base", lead)
         names = [name for name, m in self.models.items() if isinstance(m, OpenAIModel) and m is not mine]
         return await self._probe(names, timeout) if names else {}
@@ -672,7 +672,7 @@ class ModelPool:
             model = self.models[node_name]
             br = self.breaker(node_name)
             br.begin()
-            decided = False
+            outcome_recorded = False
             if served is not None:
                 served.update(node=node_name, model=model if overrides is None else RoleModel(model, overrides))
             emitted = False
@@ -682,7 +682,7 @@ class ModelPool:
                 async for event in stream:
                     emitted = True
                     yield event
-                decided = True
+                outcome_recorded = True
                 if br.success():
                     for n in say(f"節點 {node_name} 已恢復，繼續使用"):
                         yield n
@@ -690,7 +690,7 @@ class ModelPool:
             except Exception as exc:  # noqa: BLE001
                 if not _is_failover_error(exc):
                     raise
-                decided = True
+                outcome_recorded = True
                 if br.failure():
                     for n in say(f"節點 {node_name} 連續 {BREAKER_FAILURES} 次連線失敗，暫停使用 {BREAKER_COOLDOWN_S:.0f} 秒"
                                  "（之後會試探一次）"):
@@ -715,5 +715,5 @@ class ModelPool:
                 await self.sleep(delay)
                 node_name = nxt
             finally:
-                if not decided:
+                if not outcome_recorded:
                     br.release()

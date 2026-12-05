@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..runtime import events as ev
-from ..runtime.trace import traced_judge
+from ..runtime.trace import traced_when_in_judge_scope
 from ..tools.base import Tool
 from .client import ModelClient
 from .pool import ModelPool
@@ -83,7 +83,7 @@ class PermissionClassifier:
         record = None if on_usage is None else lambda u: on_usage(u.prompt_tokens, u.completion_tokens)
         async with self._sem:
             model = self.pool.failover(self.model, role="classifier") if self.pool is not None else self.model
-            stream = traced_judge(model, "classifier").stream(req, [])
+            stream = traced_when_in_judge_scope(model, "classifier").stream(req, [])
             try:
                 reply = await asyncio.wait_for(ev.stream_text(stream, record), timeout=self.timeout)
             except asyncio.CancelledError:

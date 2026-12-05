@@ -49,7 +49,7 @@ import httpx
 
 from . import events as ev
 from .limits import IO_FANOUT, bounded_gather
-from .trace import judge_scope, traced_judge
+from .trace import judge_scope, traced_when_in_judge_scope
 from ..context.config import ChildEnv, scrub_error_text
 from ..tools.shell import collect, decode, spawn
 from ..utils.json_text import loads_untrusted
@@ -556,7 +556,7 @@ async def _run_python(manager: HookDispatcher, spec: HookSpec,
 
 async def ask_model(model: Any, prompt: str, on_usage: Callable[[ev.Usage], None] | None = None) -> str:
     messages = [{"role": "system", "content": PROMPT_HOOK_SYSTEM}, {"role": "user", "content": prompt}]
-    return await ev.stream_text(traced_judge(model, "hook_prompt").stream(messages, []), on_usage)
+    return await ev.stream_text(traced_when_in_judge_scope(model, "hook_prompt").stream(messages, []), on_usage)
 
 
 async def _run_prompt(manager: HookDispatcher, spec: HookSpec,

@@ -311,7 +311,7 @@ async def run_once(prompt: str, agent: Agent, renderer: Renderer | JsonOutput, c
 async def settle_other_nodes(agent: Agent) -> None:
     pool = agent.services.model_pool
     if len(pool.models) > 1:
-        await pool.settle(lead=agent.scope.model)
+        await pool.probe_non_lead(lead=agent.scope.model)
 
 
 def try_build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config] | None:

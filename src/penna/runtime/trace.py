@@ -430,6 +430,6 @@ def judge_scope(session: Any, agent: str) -> Iterator[None]:
         _JUDGE.reset(token)
 
 
-def traced_judge(model: Any, role: str) -> Any:
+def traced_when_in_judge_scope(model: Any, role: str) -> Any:
     scope = _JUDGE.get()
     return traced(model, scope[0], role, scope[1]) if scope is not None else model

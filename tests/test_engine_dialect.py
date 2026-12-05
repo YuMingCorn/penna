@@ -73,14 +73,14 @@ def test_every_field_is_set_differently_by_at_least_one_dialect():
 def test_generic_keeps_the_old_default_concurrency_of_two():
     from penna.model.dialect import DIALECTS
 
-    assert DIALECTS["generic"].max_concurrency == 2
+    assert DIALECTS["generic"].default_concurrency == 2
 
 
 def test_the_dialect_table_is_frozen():
     from penna.model.dialect import DIALECTS
 
     with pytest.raises(dataclasses.FrozenInstanceError):
-        DIALECTS["vllm"].max_concurrency = 99   # type: ignore[misc]
+        DIALECTS["vllm"].default_concurrency = 99   # type: ignore[misc]
 
 
 # ---- 設定值的解析 ------------------------------------------------
@@ -439,4 +439,4 @@ def test_config_marks_the_window_explicit_only_when_it_is_not_the_default(monkey
 def test_each_engine_says_how_to_set_the_window_on_the_server(name, flag):
     from penna.model.dialect import DIALECTS
 
-    assert flag in DIALECTS[name].context_fix.format(n=65536)
+    assert flag in DIALECTS[name].context_fix_template.format(n=65536)

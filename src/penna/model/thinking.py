@@ -25,9 +25,9 @@ class ThinkSplitter:
                 self._buf = self._buf[i + len(tag):]
                 self.in_think = not self.in_think
                 continue
-            keep = _partial_suffix(self._buf, tag)
+            keep = _trailing_tag_prefix_len(self._buf, tag)
             if not self.in_think:
-                keep = max(keep, _partial_suffix(self._buf, CLOSE))
+                keep = max(keep, _trailing_tag_prefix_len(self._buf, CLOSE))
             self._emit(out, self._buf[: len(self._buf) - keep])
             self._buf = self._buf[len(self._buf) - keep:]
             return out
@@ -43,7 +43,7 @@ class ThinkSplitter:
             out.append(("thinking" if self.in_think else "text", text))
 
 
-def _partial_suffix(s: str, tag: str) -> int:
+def _trailing_tag_prefix_len(s: str, tag: str) -> int:
     for n in range(min(len(s), len(tag) - 1), 0, -1):
         if s.endswith(tag[:n]):
             return n

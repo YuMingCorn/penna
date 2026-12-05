@@ -7,16 +7,16 @@ import re
 import time
 import uuid
 from dataclasses import replace
-from typing import Any, AsyncIterator, Protocol
+from typing import Any, AsyncIterator, NamedTuple, Protocol
 
 import httpx
 
 from ..context.config import DEFAULT_CONTEXT_TOKENS, FALLBACK_MODEL, mask_url_password, scrub_error_text
 from ..runtime.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta,
                               ToolCallStart, Usage)
-from ..model.dialect import (AUTO, DIALECTS, EngineDialect, EngineProbe, WindowFact, context_from_listing,
-                             context_from_props, context_from_ps, context_from_show, detect, native_paths,
-                             ps_lists_models, resolve_window)
+from ..model.dialect import (AUTO, DIALECTS, EngineDialect, EngineProbe, ProbeSource, WindowFact,
+                             context_from_listing, context_from_props, context_from_ps, context_from_show, detect,
+                             native_paths, ps_lists_models, resolve_window)
 from ..model.endpoint import Endpoint, ResizableSemaphore
 from ..model.repetition import Channel, RepetitionAlert, RepetitionConfig, RepetitionDetector
 from ..model.sampling import Sampling
@@ -84,13 +84,14 @@ def _error_message(resp: httpx.Response) -> str:
     return str(err.get("message") or err) if isinstance(err, dict) else str(err)
 
 
-_DROPPABLE = ("temperature", "top_p", "presence_penalty", "seed", "top_k", "min_p", "repetition_penalty")
+_SAFE_TO_DROP_SAMPLING_PARAMS = ("temperature", "top_p", "presence_penalty", "seed", "top_k", "min_p",
+                                 "repetition_penalty")
 # 「這個模型不接受這個參數」的說法：Anthropic 新模型的 `temperature` is deprecated for this model、
 # `temperature` may only be set to 1 ...、`temperature` and `top_p` cannot both be specified ...；
 # OpenAI 推理模型的 Unsupported parameter／Unsupported value ... does not support；其他伺服器的 unknown／extra inputs 等
 _REJECTED = re.compile(r"deprecat|unsupported|not support|unknown|unrecogni[sz]ed|not allowed|not permitted|"
                        r"extra inputs|no longer|may only be set to|only the default|cannot both|only one", re.I)
-_EITHER = re.compile(r"cannot both|only one", re.I)
+_MUTUALLY_EXCLUSIVE_RX = re.compile(r"cannot both|only one", re.I)
 _CLAUSE = re.compile(r";|\.\s")
 
 
@@ -98,10 +99,10 @@ def _rejected_param(body: dict[str, Any], message: str) -> str | None:
     for clause in _CLAUSE.split(message):
         if not _REJECTED.search(clause):
             continue
-        named = sorted((m.start(), key) for key in _DROPPABLE if key in body
+        named = sorted((m.start(), key) for key in _SAFE_TO_DROP_SAMPLING_PARAMS if key in body
                        for m in [re.search(rf"(?<![\w.]){key}(?!\w)", clause)] if m)
         if named:
-            return named[-1][1] if len(named) > 1 and _EITHER.search(clause) else named[0][1]
+            return named[-1][1] if len(named) > 1 and _MUTUALLY_EXCLUSIVE_RX.search(clause) else named[0][1]
     return None
 
 
@@ -220,7 +221,13 @@ class ModelClient(Protocol):
         ...
 
 
-def _engine_name(engine: str) -> str:
+class ProbeFetch(NamedTuple):
+    reached: bool
+    body: dict[str, Any]
+    error: str
+
+
+def _validated_engine(engine: str) -> str:
     if engine != AUTO and engine not in DIALECTS:
         raise ValueError(f"engine 必須是 {AUTO}、{'、'.join(DIALECTS)} 之一，收到 {engine!r}")
     return engine
@@ -246,7 +253,7 @@ class OpenAIModel:
         self._name = model
         self.sampling = replace(sampling or Sampling(), temperature=temperature)
         self.fallback_model = fallback_model
-        self.engine = _engine_name(engine)
+        self.engine = _validated_engine(engine)
         self.concurrency_setting = max(1, max_concurrency) if max_concurrency else None
         self.global_concurrency: int | None = None
         self.endpoint = Endpoint()
@@ -255,7 +262,7 @@ class OpenAIModel:
         self.last_probe: EngineProbe | None = None
         self.window_setting: int | None = None
         self.window_default = DEFAULT_CONTEXT_TOKENS
-        self._good_probe: EngineProbe | None = None
+        self._last_healthy_probe: EngineProbe | None = None
         self._reprobe_pending = False
         self._reprobed = False
         self._background: set[asyncio.Task[None]] = set()    # 背景的再探測任務：強引用，結束時才不會被回收；收尾時要取消
@@ -274,16 +281,16 @@ class OpenAIModel:
 
     @property
     def dialect(self) -> EngineDialect:
-        return DIALECTS[self.engine if self.engine != AUTO else (self.endpoint.detected or "generic")]
+        return DIALECTS[self.engine if self.engine != AUTO else (self.endpoint.detected_dialect or "generic")]
 
     @property
     def engine_source(self) -> str:
         if self.engine != AUTO:
             return "setting"
-        return "detected" if self.endpoint.detected else "default"
+        return "detected" if self.endpoint.detected_dialect else "default"
 
     def derived_concurrency(self) -> int:
-        return max(1, self.endpoint.slots or self.dialect.max_concurrency)
+        return max(1, self.endpoint.reported_slots or self.dialect.default_concurrency)
 
     @property
     def name(self) -> str:
@@ -292,29 +299,32 @@ class OpenAIModel:
     @name.setter
     def name(self, value: str) -> None:
         if self._name and value != self._name:
-            self.last_probe = self._good_probe = None
-            self._reprobe_pending = self._reprobed = False
-            self.pending_notices.clear()
-            self.rejected_params.clear()
+            self._forget_probed_facts()
         self._name = value
+
+    def _forget_probed_facts(self) -> None:
+        self.last_probe = self._last_healthy_probe = None
+        self._reprobe_pending = self._reprobed = False
+        self.pending_notices.clear()
+        self.rejected_params.clear()
 
     @property
     def window(self) -> WindowFact:
         probe = self.last_probe
-        if probe is not None and not probe.healthy and self._good_probe is not None:
-            probe = self._good_probe
+        if probe is not None and not probe.healthy and self._last_healthy_probe is not None:
+            probe = self._last_healthy_probe
         return resolve_window(self.window_setting, probe, self.window_default, url=mask_url_password(self.base_url))
 
     def apply_probe(self, info: EngineProbe) -> None:
         self.last_probe = info
         if not info.healthy:
             return
-        self._good_probe = info
+        self._last_healthy_probe = info
         self._reprobe_pending = info.window_pending and not self._reprobed
         if info.source == "detected":
-            self.endpoint.detected = info.dialect
+            self.endpoint.detected_dialect = info.dialect
         if info.slots:
-            self.endpoint.slots = info.slots
+            self.endpoint.reported_slots = info.slots
         self.endpoint.refresh()
 
     @property
@@ -353,10 +363,7 @@ class OpenAIModel:
             self.base_url = base_url
             if moved:
                 Endpoint().adopt(self)
-                self.last_probe = self._good_probe = None
-                self._reprobe_pending = self._reprobed = False
-                self.pending_notices.clear()
-                self.rejected_params.clear()
+                self._forget_probed_facts()
         if api_key is not None:
             self.api_key = api_key or "local"
         if base_url is not None or api_key is not None:
@@ -364,7 +371,7 @@ class OpenAIModel:
         if model is not None:
             self.name = model
         if engine is not None:
-            self.engine = _engine_name(engine)
+            self.engine = _validated_engine(engine)
             self.endpoint.refresh()
 
     def _retire_http(self) -> None:
@@ -389,18 +396,18 @@ class OpenAIModel:
         root = self._root_url()
         fixed = self.engine != AUTO
 
-        async def fetch(c: httpx.AsyncClient, path: str) -> tuple[bool, dict[str, Any], str]:
+        async def fetch(c: httpx.AsyncClient, path: str) -> ProbeFetch:
             try:
                 r = await c.get(root + path)
             except httpx.HTTPError as e:
-                return False, {}, str(e) or type(e).__name__
+                return ProbeFetch(False, {}, str(e) or type(e).__name__)
             if r.status_code != 200:
-                return False, {}, f"HTTP {r.status_code}"
+                return ProbeFetch(False, {}, f"HTTP {r.status_code}")
             try:
                 body = loads_untrusted(r.content)
             except ValueError as e:
-                return True, {}, str(e)
-            return True, body if isinstance(body, dict) else {}, ""
+                return ProbeFetch(True, {}, str(e))
+            return ProbeFetch(True, body if isinstance(body, dict) else {}, "")
 
         paths = native_paths([self.engine] if fixed else None)
         async with httpx.AsyncClient(headers={"Authorization": f"Bearer {self.api_key}"},
@@ -420,6 +427,7 @@ class OpenAIModel:
                     mname = str(item.get("name") or "").strip() if isinstance(item, dict) else ""
                     if mname and mname not in models:
                         models.append(mname)
+            source: ProbeSource
             if fixed:
                 name, source = self.engine, "setting"
             else:

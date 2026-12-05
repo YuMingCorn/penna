@@ -79,7 +79,7 @@ async def started(tmp_path, lead_engine: FakeOllama, *others: tuple[str, FakeOll
     nodes = [(name, e.model_client(url)) for name, e, url in others]
     app = make_app(tmp_path, lead, *nodes, **kw)
     await lead.probe_context_window()
-    await app.agent.services.model_pool.settle(lead=lead)
+    await app.agent.services.model_pool.probe_non_lead(lead=lead)
     return app
 
 

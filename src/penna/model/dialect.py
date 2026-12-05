@@ -3,43 +3,49 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 _OLLAMA_CAVEAT = (
     "Ollama 的 OpenAI 相容介面不能設定上下文視窗。penna 現在用的 {window} tokens 不是伺服器回報的實際視窗"
     "（可能只是模型的訓練上限，或 penna 的預設值），伺服器實際的視窗可能只有 4k（顯存不足 24 GiB 時的預設值）。")
 
-_OLLAMA_FIX = ("請在 Ollama 伺服器設定環境變數 OLLAMA_CONTEXT_LENGTH={n}（或在 Modelfile 寫 PARAMETER num_ctx {n}），"
-               "然後重新啟動 Ollama。")
+_OLLAMA_CONTEXT_FIX_TEMPLATE = (
+    "請在 Ollama 伺服器設定環境變數 OLLAMA_CONTEXT_LENGTH={n}（或在 Modelfile 寫 PARAMETER num_ctx {n}），"
+    "然後重新啟動 Ollama。")
+
+
+ContextSource = Literal["models", "props", "ps", "show"]
+ProbeSource = Literal["setting", "detected", "default"]
+WindowSource = Literal["engine", "engine-train-limit", "setting", "default"]
 
 
 @dataclass(frozen=True)
 class EngineDialect:
     name: str
-    max_concurrency: int
-    context_sources: tuple[str, ...]
+    default_concurrency: int
+    context_sources: tuple[ContextSource, ...]
     owned_by: tuple[str, ...] = ()
     listing_keys: tuple[str, ...] = ()
     native_path: str = ""
     native_keys: tuple[str, ...] = ()
     slots_key: str = ""
     context_caveat: str = ""
-    context_fix: str = ""
+    context_fix_template: str = ""
 
 
 DIALECTS: dict[str, EngineDialect] = {d.name: d for d in (
     # vLLM、SGLang：連續批次處理，多個請求同時跑是設計目的，所以預設比較大
     EngineDialect("vllm", 8, ("models",), owned_by=("vllm",), listing_keys=("max_model_len",),
-                  context_fix="啟動 vLLM 時加上 --max-model-len {n}，然後重新啟動它。"),
+                  context_fix_template="啟動 vLLM 時加上 --max-model-len {n}，然後重新啟動它。"),
     EngineDialect("sglang", 8, ("models",), owned_by=("sglang",),
                   native_path="/get_model_info", native_keys=("model_path",),
-                  context_fix="啟動 SGLang 時加上 --context-length {n}，然後重新啟動它。"),
+                  context_fix_template="啟動 SGLang 時加上 --context-length {n}，然後重新啟動它。"),
     EngineDialect("llamacpp", 2, ("props", "models"), owned_by=("llamacpp", "llama.cpp"), native_path="/props",
                   native_keys=("default_generation_settings", "n_ctx", "total_slots"), slots_key="total_slots",
-                  context_fix="啟動 llama.cpp（llama-server）時加上 -c {n}，然後重新啟動它。"),
+                  context_fix_template="啟動 llama.cpp（llama-server）時加上 -c {n}，然後重新啟動它。"),
     # Ollama：/api/ps 回報實際載入的視窗（模型還沒載入時是空的）；/api/show 只有訓練上限（除非 Modelfile 設了 num_ctx）
     EngineDialect("ollama", 2, ("models", "ps", "show"), native_path="/api/tags", native_keys=("models",),
-                  context_caveat=_OLLAMA_CAVEAT, context_fix=_OLLAMA_FIX),
+                  context_caveat=_OLLAMA_CAVEAT, context_fix_template=_OLLAMA_CONTEXT_FIX_TEMPLATE),
     EngineDialect("generic", 2, ("models",)),
 )}
 
@@ -87,7 +93,7 @@ class EngineProbe:
     window_pending：伺服器答了，但這個模型還沒載入所以還沒有實際視窗（Ollama 的 /api/ps 是空的）：
     這是「未知」不是「0」，第一個回應之後值得再探測一次。"""
     dialect: str = "generic"
-    source: str = "default"
+    source: ProbeSource = "default"
     context_tokens: int | None = None
     context_exact: bool = False
     slots: int | None = None
@@ -108,7 +114,7 @@ class WindowFact:
     source：engine（引擎回報的實際視窗）、engine-train-limit（只知道模型的訓練上限）、setting（使用者設的）、
     default（什麼都不知道，用預設值）。warning：值不確定或和設定不一致時給使用者看的文字，沒事是空字串。"""
     tokens: int
-    source: str
+    source: WindowSource
     engine_tokens: int | None
     setting_tokens: int | None
     warning: str = ""
@@ -127,7 +133,7 @@ def _positive(value: Any) -> int | None:
 
 
 def _fix_hint(dialect: EngineDialect | None, n: int) -> str:
-    return f" {dialect.context_fix.format(n=n)}" if dialect is not None and dialect.context_fix else ""
+    return f" {dialect.context_fix_template.format(n=n)}" if dialect is not None and dialect.context_fix_template else ""
 
 
 def resolve_window(setting: int | None, probe: EngineProbe | None, default: int, *, url: str = "") -> WindowFact:
@@ -149,7 +155,7 @@ def resolve_window(setting: int | None, probe: EngineProbe | None, default: int,
         return WindowFact(tokens, "setting" if setting is not None and setting < reported else "engine",
                           reported, setting, warning)
     base = setting or default
-    own = "setting" if setting is not None else "default"
+    own: WindowSource = "setting" if setting is not None else "default"
     if reported is not None:
         tokens = min(base, reported)
         source = "engine-train-limit" if tokens == reported else own

@@ -314,13 +314,13 @@ async def test_only_one_trial_runs_at_a_time_and_a_cancelled_trial_gives_its_slo
     trial = asyncio.create_task(run(pool))
     await asyncio.sleep(0)
     await asyncio.sleep(0)
-    assert pool.breaker("a").trial is True
+    assert pool.breaker("a").trial_in_flight is True
     other = await run(pool)                                                  # 另一個請求：試探名額被佔了，直接用備援
     assert texts(other) == ["from b"] and a.calls == 3
     trial.cancel()
     with pytest.raises(asyncio.CancelledError):
         await trial
-    assert pool.breaker("a").trial is False and pool.breaker("a").state() == "half-open"
+    assert pool.breaker("a").trial_in_flight is False and pool.breaker("a").state() == "half-open"
     a.gate = None
     events = await run(pool)                                                 # 名額還回來了：下一個請求可以試探
     assert texts(events) == ["from a"] and pool.breaker("a").state() == "closed"
@@ -334,7 +334,7 @@ async def test_an_error_after_output_counts_and_releases_the_trial():
     clock.now += BREAKER_COOLDOWN_S
     with pytest.raises(httpx.ConnectError):
         await run(pool)
-    assert pool.breaker("a").trial is False and pool.breaker("a").state() == "open"   # 試探中途斷線：重新斷路
+    assert pool.breaker("a").trial_in_flight is False and pool.breaker("a").state() == "open"   # 試探中途斷線：重新斷路
 
 
 @pytest.mark.asyncio

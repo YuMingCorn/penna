@@ -10,6 +10,7 @@ _MIN_DISTINCT_CHARS = 5
 _MIN_LINE_CHARS = 8
 _MIN_UNIT_CHARS = 8
 _RUNAWAY_SAMPLE_CHARS = 80
+_CHANNELS_EXEMPT_FROM_RUNAWAY_CAP: tuple[Channel, ...] = ("tool_args",)
 
 
 @dataclass
@@ -77,7 +78,7 @@ class RepetitionDetector:
 
     def _check_runaway(self, channel: Channel, state: _ChannelState) -> RepetitionAlert | None:
         limit = self.config.max_channel_chars
-        if channel != "tool_args" and limit > 0 and state.total_chars > limit:
+        if channel not in _CHANNELS_EXEMPT_FROM_RUNAWAY_CAP and limit > 0 and state.total_chars > limit:
             return RepetitionAlert(channel=channel, pattern=state.tail[-_RUNAWAY_SAMPLE_CHARS:],
                                    repeat_count=0,
                                    reason=f"runaway: {state.total_chars} chars > {limit}")
