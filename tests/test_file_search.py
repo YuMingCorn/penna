@@ -74,7 +74,7 @@ def test_grep_count_and_context_modes(repo):
 
 def test_grep_head_limit_and_bad_mode(repo):
     out = _grep({"pattern": ".", "head_limit": 2}, repo)
-    assert len(out.splitlines()) == 3 and out.splitlines()[-1].endswith("more matches)")
+    assert len(out.splitlines()) == 3 and out.splitlines()[-1].endswith("more matches; continue with offset=2)")
     assert _grep({"pattern": "x", "output_mode": "nope"}, repo).startswith("Error:")
 
 

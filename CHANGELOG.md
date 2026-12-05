@@ -13,6 +13,10 @@
 - 0.0.26、0.0.28、0.0.30 沒有發佈。這三個號碼在開發中途重新編號時跳過，主線上沒有對應的 commit。
 - 0.0.0 以前是改名前的 giga 時期，不在這份紀錄裡。
 
+## 0.0.43
+
+- Grep：head_limit=0 不限行數（輸出仍受上限限制）；新增 offset 參數分頁，「more matches」提示註明接著的 offset，rg 加 --sort path 讓每頁順序一致；PRUNE_DIRS 加入 .bzr、.jj、.sl
+
 ## 0.0.42
 
 - Read 自己限制輸出：只回整行，超過上限就在整行處收尾並註明 "N more lines; continue with offset=M"（單行超長時截短該行並標明，offset 仍前進）；Read 指到資料夾時列出這一層（資料夾結尾 /，不列 .env 金鑰檔，可用 offset／limit 分頁）；offset 超過檔尾時說明檔案有幾行

@@ -415,7 +415,7 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
     return out
 
 
-PRUNE_DIRS = frozenset({".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
+PRUNE_DIRS = frozenset({".git", ".hg", ".svn", ".bzr", ".jj", ".sl", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
                         ".pytest_cache", ".ruff_cache", ".tox", ".hypothesis", ".idea", ".eggs"})
 RECORD_DIRS = frozenset({"sessions", "traces"})   # 只在 .agent 底下才略過
 _MAGIC = re.compile(r"[*?\[]")
@@ -542,9 +542,14 @@ def _grep(args: dict, ctx: ToolContext) -> str:
         return f"Error: output_mode must be one of {', '.join(GREP_MODES)}"
     files_only, count = mode == "files_with_matches", mode == "count"
     context = max(0, min(int(args.get("context") or 0), 20)) if mode == "content" else 0
-    limit = max(1, min(int(args.get("head_limit") or MAX_MATCHES), 2000))
+    raw_limit = args.get("head_limit")
+    # head_limit=0 是不限行數（輸出仍受 Tool.max_output 限制）；沒給才用預設的 MAX_MATCHES
+    limit = None if raw_limit is not None and int(raw_limit) == 0 else max(1, min(int(raw_limit or MAX_MATCHES), 2000))
+    skip = max(0, int(args.get("offset") or 0))
     if shutil.which("rg"):
-        cmd = ["rg", "--no-heading", "--with-filename", "--line-number", "--color=never", "--path-separator", "/"]
+        # --sort path：rg 預設並行、檔案順序每次不同；分頁（offset）要每次都是同一個順序
+        cmd = ["rg", "--no-heading", "--with-filename", "--line-number", "--color=never", "--path-separator", "/",
+               "--sort", "path"]
         if ignore_case:
             cmd.append("-i")
         if files_only:
@@ -571,9 +576,14 @@ def _grep(args: dict, ctx: ToolContext) -> str:
             return lines
     if not lines:
         return "(no matches)"
-    if len(lines) > limit:
-        lines = lines[:limit] + [f"... ({len(lines) - limit} more matches)"]
-    return "\n".join(lines)   # 過長時由執行器保留頭尾
+    total = len(lines)
+    if skip >= total:
+        return f"(no more matches: offset={skip} is past the last of {total} output lines)"
+    page = lines[skip:] if limit is None else lines[skip:skip + limit]
+    rest = total - skip - len(page)
+    if rest > 0:
+        page = [*page, f"... ({rest} more matches; continue with offset={skip + len(page)})"]
+    return "\n".join(page)   # 過長時由執行器保留頭尾
 
 
 GREP_MODES = ("content", "files_with_matches", "count")
@@ -674,7 +684,10 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
                                   "description": "content (default): matching lines; files_with_matches: paths; "
                                                  "count: matches per file."},
                   "context": {"type": "integer", "description": "Lines of context around each match (content mode)."},
-                  "head_limit": {"type": "integer", "description": f"Max output lines (default {MAX_MATCHES})."},
+                  "head_limit": {"type": "integer", "description": f"Max output lines (default {MAX_MATCHES}; 0 = no line "
+                                                                   "limit, the output size limit still applies)."},
+                  "offset": {"type": "integer", "description": "Skip this many output lines first, to page through "
+                                                               "results together with head_limit."},
                   "files_only": {"type": "boolean", "description": "Same as output_mode=files_with_matches."}},
                  ["pattern"]),
              _async(_grep), kind="read", read_only=True, path_arg="path"),
