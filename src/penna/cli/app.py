@@ -121,7 +121,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
 
     # 與其他設定鍵同一套優先序：--mode > settings 的 defaultMode > AGENT_MODE；管理員設定檔最高
     mode = normalize_mode(pinned_mode or args.mode or settings.default_mode or cfg.mode)
-    perms = PermissionEngine.from_strings(settings.allow, settings.ask, settings.deny)
+    perms = PermissionEngine.from_strings(settings.allow, settings.ask, settings.deny, settings.rule_sources)
     perms.disabled_modes = frozenset(settings.disabled_modes)
     perms.managed_rules_only = settings.managed_rules_only
     if mode in perms.disabled_modes:

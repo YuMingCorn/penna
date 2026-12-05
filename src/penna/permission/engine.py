@@ -33,7 +33,7 @@ import itertools
 import re
 import shlex
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePath
 from typing import Callable, Literal, Protocol
 
@@ -91,21 +91,29 @@ def normalize_mode(mode: str) -> str:
 # 只用來比對 Read 規則的替身（不會被執行）
 READ_PROBE = Tool("Read", "", {}, run=None, kind="read", read_only=True, path_arg="file_path")
 
+RULE_SOURCES = ("managed", "user", "project", "local", "cli", "session")   # 規則來自哪一層（"" = 沒記錄）
+
+
 @dataclass(frozen=True)
 class Rule:
     tool: str
     spec: str | None = None
+    source: str = field(default="", compare=False)   # 只給人看（/permissions、拒絕訊息）；不參與相等與去重
 
     def __str__(self) -> str:
         return self.tool if self.spec is None else f"{self.tool}({self.spec})"
 
+    def labeled(self) -> str:
+        """規則加上來源，給要顯示的訊息用：Bash(rm *)（來自 managed）；沒記來源就只有規則。"""
+        return f"{self}（來自 {self.source}）" if self.source else str(self)
 
-def parse_rule(text: str) -> Rule:
+
+def parse_rule(text: str, source: str = "") -> Rule:
     m = RULE_RX.match(text)
     if not m:
         raise ValueError(f"bad permission rule: {text!r}")
     spec = m.group(2)
-    return Rule(m.group(1), spec.strip() if spec is not None and spec.strip() not in ("", "*") else None)
+    return Rule(m.group(1), spec.strip() if spec is not None and spec.strip() not in ("", "*") else None, source)
 
 
 @dataclass
@@ -367,8 +375,12 @@ class PermissionEngine:
     _clock: "Callable[[], float]" = field(default=time.monotonic, repr=False)
 
     @classmethod
-    def from_strings(cls, allow=(), ask=(), deny=()) -> "PermissionEngine":
-        return cls([parse_rule(r) for r in allow], [parse_rule(r) for r in ask], [parse_rule(r) for r in deny])
+    def from_strings(cls, allow=(), ask=(), deny=(), sources: "dict[str, list[str]] | None" = None) -> "PermissionEngine":
+        """sources：{"allow": [...], "ask": [...], "deny": [...]}，和各清單逐筆對應的來源層（Settings.rule_sources）。"""
+        def build(kind: str, items) -> list[Rule]:
+            layers = (sources or {}).get(kind, [])
+            return [parse_rule(r, layers[i] if i < len(layers) else "") for i, r in enumerate(items)]
+        return cls(build("allow", allow), build("ask", ask), build("deny", deny))
 
     def effective_mode(self, mode: str) -> str:
         """實際用來判定的模式：管理員停用的模式一律當 default，不管 mode 被誰改成什麼。"""
@@ -505,10 +517,10 @@ class PermissionEngine:
         """規則層與模式層：回傳最終判定，或 None 表示要看各類工具預設。
         deny 規則、硬拒絕清單、工具自帶放行、plan 模式永遠優先於後續的模式。"""
         if r := self._any(at, self.deny, tool, args):
-            return Decision("deny", f"命中 deny 規則 {r}", "rule")
+            return Decision("deny", f"命中 deny 規則 {r.labeled()}", "rule")
         source = self._read_source(tool, args)
         if source is not None and (r := self._any(at, self.deny, READ_PROBE, source)):
-            return Decision("deny", f"來源檔命中 deny 規則 {r}", "rule")
+            return Decision("deny", f"來源檔命中 deny 規則 {r.labeled()}", "rule")
         if tool.kind == "bash":
             cmd = str(args.get("command", ""))
             for pat in DENY_PATTERNS:
@@ -703,14 +715,14 @@ class PermissionEngine:
         """使用者選「一律允許」：加入本次對話的規則，Bash / WebFetch 也寫進 local_settings。"""
         if self.managed_rules_only:
             return []
-        rules = self.suggest_rules(at, tool, args)
+        rules = [replace(r, source="session") for r in self.suggest_rules(at, tool, args)]
         if not rules and tool.kind in NO_ALWAYS_KINDS:
             return []
         if not rules and (tool.kind == "edit" or self._guarded(at, tool, args)):
             return []   # 工作資料夾外或受保護的檔案、.env 金鑰檔、使用者層級記憶：不記，每次都問
         if not rules:
-            rules = [Rule(tool.name, exact_rule_spec(str(args.get("command", "")))) if tool.kind == "bash"
-                     else Rule(tool.name)]
+            rules = [Rule(tool.name, exact_rule_spec(str(args.get("command", ""))), "session") if tool.kind == "bash"
+                     else Rule(tool.name, source="session")]
             self.session_allow.extend(rules)
             return rules
         self.session_allow.extend(r for r in rules if r not in self.session_allow)

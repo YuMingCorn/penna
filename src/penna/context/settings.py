@@ -82,6 +82,8 @@ class Settings:
     allow: list[str] = field(default_factory=list)
     ask: list[str] = field(default_factory=list)
     deny: list[str] = field(default_factory=list)
+    # allow / ask / deny 每一筆規則來自哪個設定檔範圍（managed、user、project、local），和上面三個清單逐筆對應
+    rule_sources: dict[str, list[str]] = field(default_factory=lambda: {"allow": [], "ask": [], "deny": []})
     default_mode: str | None = None
     model: ModelSettings = field(default_factory=ModelSettings)
     nodes: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -197,6 +199,7 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
                 raise SettingsFormatError(f"permissions.{key} 裡的 {rule!r} 不是有效的規則（{e}）") from e
     for key, rules in lists.items():
         getattr(s, key).extend(str(r) for r in rules)
+        s.rule_sources[key].extend([scope] * len(rules))
     if perms.get("defaultMode"):
         s.default_mode = str(perms["defaultMode"])
         s.config_scopes["permission_mode"] = scope
@@ -295,6 +298,8 @@ def _apply_managed(s: Settings, data: dict[str, Any], path: Path, workdir: Path)
     if data.get("allowManagedPermissionRulesOnly") or perms.get("allowManagedPermissionRulesOnly"):
         s.managed_rules_only = True
         s.allow, s.ask = list(m.allow), list(m.ask)
+        s.rule_sources["allow"] = list(m.rule_sources["allow"])
+        s.rule_sources["ask"] = list(m.rule_sources["ask"])
     if data.get("allowManagedHooksOnly") or perms.get("allowManagedHooksOnly"):
         s.hooks = list(m.hooks)
         s.post_edit_checks = list(m.post_edit_checks)   # 編輯後檢查一樣會執行指令

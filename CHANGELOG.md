@@ -13,6 +13,10 @@
 - 0.0.26、0.0.28、0.0.30 沒有發佈。這三個號碼在開發中途重新編號時跳過，主線上沒有對應的 commit。
 - 0.0.0 以前是改名前的 giga 時期，不在這份紀錄裡。
 
+## 0.0.46
+
+- 權限規則記錄來源：Rule 新增 source 欄位（managed、user、project、local、cli、session；不參與相等與去重）；設定檔載入時依範圍記下，/allow、/deny 與「一律允許」記為 session；/permissions 顯示每條規則的來源，deny 規則擋下呼叫時訊息指出來自哪一層
+
 ## 0.0.45
 
 - Hooks：新增 on_permission_denied 事件（工具呼叫被拒絕時通知，payload 有 tool_name、tool_input、reason；只通知，不影響判定）；after_tool hook 可回 updatedOutput 取代 MCP 工具的輸出，內建工具忽略並整個會話只警告一次；更新 HOOK_EVENTS、設定檔解析與文件

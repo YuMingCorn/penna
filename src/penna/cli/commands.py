@@ -533,7 +533,7 @@ def cmd_permissions(app: App, args: str) -> Result:
     for label, rules in (("allow", p.allow), ("本次對話 allow", p.session_allow),
                          ("ask", p.ask), ("deny", p.deny)):
         c.print(f"  {label}：", end="")
-        c.print((Text("、".join(str(r) for r in rules)) if rules else Text("無", style="dim")), soft_wrap=True)
+        c.print((Text("、".join(r.labeled() for r in rules)) if rules else Text("無", style="dim")), soft_wrap=True)
     if p.local_settings:
         c.print(Text(f"「一律允許」寫入：{p.local_settings}", style="dim"))
     c.print(Text("新增規則：/allow Bash(git *) 或 /deny Edit(src/**)", style="dim"))
@@ -542,7 +542,7 @@ def cmd_permissions(app: App, args: str) -> Result:
 
 def _add_permission_rule(app: App, raw: str, target: list, label: str, key: str, source: str) -> Result:
     try:
-        rule = parse_rule(raw.strip())
+        rule = parse_rule(raw.strip(), "session")
     except ValueError as e:
         app.console.print(Text(str(e), style="red"))
         return Result()
