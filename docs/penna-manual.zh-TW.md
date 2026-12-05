@@ -47,7 +47,7 @@ py -m pip install --user pipx
 py -m pipx ensurepath           # 執行後重開終端機
 cd <dir>\penna
 pipx install .                  # 更新版本：pipx install . --force
-penna setup                      # 建立 %USERPROFILE%\.penna\.env（舊名 penna --init 仍可用）
+penna setup                      # 建立 %USERPROFILE%\.penna\.env（同 penna --init）
 notepad $HOME\.penna\.env
 ```
 
@@ -106,29 +106,32 @@ AGENT_CONTEXT_TOKENS=65536
 | `AGENT_CONTEXT_TOKENS` | `256000` | **上下文視窗的唯一事實來源**，必須等於伺服器實際的視窗（vLLM `--max-model-len`、llama.cpp `-c`、Ollama `OLLAMA_CONTEXT_LENGTH`）。啟動時向伺服器查得到就比對 |
 | `AGENT_COMPACT_CLEAR_RATIO` | `0.5` | 壓縮第 1 層門檻（清舊工具輸出）= 視窗 × 這個比例；`Skill` 載入的全文與 `AskUser` 的回答不清 |
 | `AGENT_COMPACT_THRESHOLD` | `0.8` | 壓縮第 2 層門檻（摘要）= 視窗 × 這個比例；每個 Skill 的最新全文與每筆 `AskUser` 問答原文帶進摘要標頭（上限為這個門檻的四分之一，放不下就丟最舊的並指向完整原文） |
+| `AGENT_COMPACT_KEEP_RECENT` | `2` | 第 2 層摘要時原樣保留的最近輪數（0 到 50） |
 | `AGENT_COMPACT_CLEAR_TOKENS` | `64000`／`0` | 第 1 層門檻的上限，`0` 不封頂（local／frontier 預設） |
 | `AGENT_COMPACT_SUMMARY_TOKENS` | `100000`／`0` | 第 2 層門檻的上限，`0` 不封頂（local／frontier 預設） |
 | `AGENT_MAX_QUERY_TOKENS` | `0` | 單次請求（含子 agent）的 token 預算。`0` 是自動：模型視窗 × 100，視窗未知時 500 萬；沒有「不限」。子 agent 用掉的 token 也從這份預算扣，用完時請求結束（停止原因 `token_budget`） |
 | `AGENT_INSTRUCTION_MAX_CHARS` | `12000` | 專案說明檔合計放進系統提示的字元上限 |
-| `PENNA_DISABLE_AUTO_MEMORY` | `1` | 設為 `1`／`true` 就關掉自動記憶：系統提示沒有記憶段落、不挑選記憶、記憶資料夾不再免提示（預設開） |
+| `PENNA_DISABLE_AUTO_MEMORY` | 空 | 設為 `1`／`true` 就關掉自動記憶：系統提示沒有記憶段落、不挑選記憶、記憶資料夾不再免提示（預設開） |
 | `PENNA_MEMORY_PATH_OVERRIDE` | 絕對路徑 | 改放記憶資料夾的位置。只有你自己的環境變數或 `~/.penna/.env` 有效，專案裡的 `.env` 會被忽略 |
 | `AGENT_TEAM_MEMORY` | `false` | `true` 時多一個團隊記憶區（記憶資料夾下的 `team/`） |
 | `AGENT_MEMORY_DAILY_LOG` | `false` | `true` 時模型把當天的紀錄附加到 `logs/年/月/日期.md` |
 | `AGENT_TASK_LIST` | `default` | 任務清單名稱（`.agent/tasks/<名稱>/`） |
 | `AGENT_MODEL_PROFILE` | `auto` | 模型類型 `local`（開源／小模型）或 `frontier`（雲端前沿模型）；`auto` 依端點、金鑰與模型名稱判斷。下面標著「local／frontier 預設」的開關沒明確設定時，依模型類型取預設值 |
 | `AGENT_REPETITION_GUARD` | `true`／`false` | 偵測模型的重複迴圈輸出：第一次截掉重複的回覆，附上警告請模型重答；連續第二次才結束請求（local／frontier 預設） |
+| `AGENT_REPETITION_MAX_REPEATS` | `4` | 重複偵測開啟時，同一片段連續重複幾次就算重複迴圈（2 到 100） |
+| `AGENT_REPETITION_MAX_CHARS` | `32000` | 重複偵測開啟時，一次回覆的文字或思考超過這個字元數就中止（至少 1000） |
 | `AGENT_TASK_REMINDER_TURNS` | `3`／`0` | 連續幾輪沒碰任務工具就提醒，`0` 關閉（local／frontier 預設） |
 | `AGENT_INLINE_TOOL_CALLS` | `true`／`false` | 把文字裡的 `<tool_call>…</tool_call>` 當工具呼叫（本機模型的補救；local／frontier 預設） |
 | `AGENT_EDIT_REINDENT` | `true`／`false` | Edit 找不到 old_string 時，容許整段縮排位移再比對（本機模型的補救；local／frontier 預設） |
-| `AGENT_MEMORY_SELECT` | `true`／`false` | 每次請求前挑出相關記憶放進訊息（有模型池時多一次 classifier 模型呼叫）；`false` 只留系統提示裡的記憶索引，模型自己用 `Read` 讀全文（local／frontier 預設） |
+| `AGENT_MEMORY_SELECT` | `true`／`false` | 每次請求前挑出相關記憶放進訊息（多一次 classifier 角色的模型呼叫，不算一輪）；`false` 只留系統提示裡的記憶索引，模型自己用 `Read` 讀全文（local／frontier 預設） |
 | `AGENT_SUBAGENT_MAX_TURNS` | `50` | 子 agent 的輪數上限 |
 | `AGENT_BROWSER` | `true` | 是否提供 Browser 工具 |
 | `AGENT_BROWSER_HEADLESS` | `true` | `false` 時顯示瀏覽器視窗 |
 | `PENNA_BROWSER_PATH` | 空 | 指定既有的 Chromium／Chrome 執行檔 |
 | `AGENT_HISTORY_SIZE` | `100` | 輸入歷史（↑ 叫出）保留的筆數 |
 | `AGENT_WORKTREES` | `true` | `isolation=worktree` 的任務是否建立 git worktree、是否提供 `MergeTaskWorktree` |
-| `AGENT_MODE` | `default` | 權限模式：`default` `acceptEdits` `plan` `bypassPermissions` `dontAsk` `auto`（`bypass` 是舊別名） |
-| `AGENT_CLASSIFIER_MODEL` | 空 | `auto` 模式的對話分類器用哪個模型；留空 = 用 `AGENT_MODEL` 同一個 |
+| `AGENT_MODE` | `default` | 權限模式：`default` `acceptEdits` `plan` `bypassPermissions` `dontAsk` `auto`（`bypass` 是 `bypassPermissions` 的別名） |
+| `AGENT_CLASSIFIER_MODEL` | 空 | `auto` 模式的權限分類器用哪個模型（在主端點 `OPENAI_BASE_URL` 上改用這個模型名稱，下次啟動生效）；留空＝用模型池 `classifier` 角色的節點，沒有分流時就是 lead 的模型。挑記憶不受影響，一律用 `classifier` 角色 |
 | `AGENT_CLASSIFIER_TIMEOUT` | `60` | 分類器單次判定的秒數上限，逾時就改回詢問 |
 | `AGENT_CLASSIFIER_FAIL_LIMIT` | `2` | 分類器連續失敗幾次就暫停（改回逐一詢問）；`0` = 不因失敗暫停 |
 | `AGENT_CLASSIFIER_RETRY_AFTER` | `60` | 暫停多久之後再給分類器一次機會（秒） |
@@ -139,6 +142,8 @@ AGENT_CONTEXT_TOKENS=65536
 | `PENNA_SHELL` | 自動偵測 | Bash 工具使用的 shell，例如 `pwsh` 或 Git Bash 的完整路徑 |
 | `PENNA_HOME` | `~/.penna` | 使用者層設定目錄 |
 | `PENNA_THEME` | `nebula` | 全螢幕介面啟動時的配色主題：`nebula`、`sunset`、`forest`、`sakura`。不認得的名稱用 `nebula`。執行中用 `/theme` 切換 |
+
+其中 28 個設定也可以寫進 settings.json 的 `config` 區塊：用 `/config set <鍵> <值> [--scope user|project|local]` 或 `penna config set`（預設寫進 local）。鍵名是環境變數去掉 `AGENT_` 後改成小寫，例如 `AGENT_COMPACT_KEEP_RECENT` 對應 `compact_keep_recent`；例外是 `base_url`、`api_key` 對應 `OPENAI_BASE_URL`、`OPENAI_API_KEY`，`permission_mode` 對應 `AGENT_MODE`。`penna config list` 列出全部的鍵、目前的值與來源範圍。
 
 範本：[.env.example](../src/penna/.env.example)。`.env` 含金鑰，已列入 [.gitignore](../.gitignore)，打包時也會排除。
 
@@ -220,20 +225,36 @@ office 類型不載入寫程式用的任務清單與 worktree 工具，而且每
 | 模式 | 行為 |
 |---|---|
 | `default` | 標準互動模式。使用者逐一批准每個操作。 |
-| `acceptEdits` | 檔案編輯自動批准（.git、.agent（worktrees 與 plans 除外）、.env、AGENTS.md 除外）；其他所有變更操作需提示。 |
+| `acceptEdits` | 工作區內的檔案編輯自動批准，受保護的檔案除外（任何 `.git` 或 `.penna` 資料夾裡的檔案、`.agent/`（`worktrees/` 與 `plans/` 除外）、`AGENTS.md`、`agent.md`、`.env`、`.env.*`）；其他所有變更操作需提示。 |
 | `plan` | 唯讀。所有變更操作被阻擋。 |
-| `bypassPermissions` | 一切允許。不檢查。僅內部/測試用。 |
+| `bypassPermissions` | 一切允許、不詢問；規則層照常生效。僅內部/測試用。 |
 | `dontAsk` | 全部允許，但仍記錄。不提示使用者。 |
 | `auto` | 對話分類器（LLM）決定允許/拒絕。 |
 
-- `bypass` 是 `bypassPermissions` 的舊別名，`--mode bypass` 與 `/mode bypass` 仍可用。
+- `bypass` 是 `bypassPermissions` 的別名，`--mode bypass` 與 `/mode bypass` 都可以用。
 - `dontAsk` 與 `auto` 放行時仍會發出 `PermissionDecision` 事件（`source` 各為 `mode`／`classifier`），記錄與 `/usage` 才看得出「是誰放行的」。
-- `auto` 只接管「本來要詢問」的呼叫：判定 `ASK`、逾時或出錯就退回詢問，連續失敗 `AGENT_CLASSIFIER_FAIL_LIMIT` 次後整個停用。分類器不是安全邊界，危險指令在它之前就被 deny 規則與硬拒絕清單擋掉。
+- `auto` 只接管「本來要詢問」的呼叫：判定 `ASK`、逾時或出錯就退回詢問，連續失敗 `AGENT_CLASSIFIER_FAIL_LIMIT` 次後暫停，`AGENT_CLASSIFIER_RETRY_AFTER` 秒後再試一次。分類器不是安全邊界，危險指令在它之前就被 deny 規則與硬拒絕清單擋掉。
 - `/plan` 會記住之前的模式，`/build` 還原它（不會一律掉回 `default`）。
+
+### 資料夾信任
+
+別人的 repo 可能帶有會自動執行指令或改變連線的設定。penna 在載入專案的 `.env`、settings.json 與說明檔之前，先找出專案資料夾裡的這些項目：
+
+- hook：專案 settings 裡的 `command` 與 `http` hooks，以及 `postEditChecks`。
+- MCP 伺服器：專案 settings 裡的 `mcpServers` 與 `.agent/mcp.json`。
+- 端點：專案 settings 裡的位址、金鑰、模型名稱與 `models.nodes`，以及專案 `.env` 裡的 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`AGENT_MODEL`、`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`SSL_CERT_FILE`、`SSL_CERT_DIR`。
+- 權限：專案的 allow 規則，以及把 `defaultMode` 設成 `bypassPermissions`、`dontAsk` 或 `auto`。
+
+沒有這些項目的資料夾直接開啟，不詢問。有的話：
+
+- 互動模式列出項目並詢問：`1`（或 `y`）信任並記住，`2`（或 `s`）只信任這次，其他回答（預設）不信任。
+- 不信任時，或在非互動模式（`-p`、`penna web`、輸入不是終端機）下，penna 以受限模式繼續執行：上面列出的項目不載入，並顯示一次說明。聊天、讀寫檔案、說明檔與 Skill 照常可用。
+- `--trust` 或 `AGENT_TRUST=1` 只信任這次。記住的資料夾存在 `~/.penna/trust.json`；用 `/trust` 檢視，用 `/trust add`、`/trust remove` 管理。
+- 使用者層的 `~/.agent/settings.json` 不受信任檢查影響。
 
 ### Hooks
 
-同樣寫在上述 settings.json。事件只有下面六個；其他名稱（包括舊版的 `PreToolUse`、`PostToolUse`、`Stop`）不會載入，啟動時會顯示錯誤。
+同樣寫在上述 settings.json。三個設定檔的 hooks 都會載入並累加，後面的檔案不會蓋掉前面的。事件只有下面六個；其他名稱（例如 `PreToolUse`、`PostToolUse`、`Stop`）不會載入，啟動時會顯示錯誤。
 
 | 事件 | 時機 | 能做什麼 |
 |---|---|---|
@@ -256,11 +277,11 @@ office 類型不載入寫程式用的任務清單與 worktree 工具，而且每
 
 `matcher` 是正規表示式（完整比對），空字串或 `*` 代表全部；`on_stop` 以外的事件比對工具名稱。hook 類型有三種：
 
-- `command`：shell 指令。stdin 收到事件的 JSON；exit 2 表示擋下（stderr 為理由）；exit 0 時 stdout 可回傳 `{"decision": "block", "reason": ...}`、`{"continue": false}` 或 `hookSpecificOutput`；其他結束碼或逾時算錯誤，但不擋下。
+- `command`：shell 指令，在工作目錄執行，環境變數 `PENNA_PROJECT_DIR` 是工作目錄的路徑。stdin 收到事件的 JSON；exit 2 表示擋下（stderr 為理由）；exit 0 時 stdout 可回傳 `{"decision": "block", "reason": ...}`、`{"continue": false}` 或 `hookSpecificOutput`；其他結束碼或逾時算錯誤，但不擋下。
 - `http`：用 POST 送出事件的 JSON；2xx 回應的本文照 `command` 的 stdout 規則處理，其他狀態碼算錯誤，但不擋下。
 - `prompt`：請模型判斷一次（只呼叫一次模型，不呼叫工具、不派生 agent），和其他模型呼叫一樣有備援節點。
 
-舊版的 `agent` 類型已移除。每個 hook 都有逾時：預設 60 秒，`command`／`http` 最多 600 秒，`prompt` 最多 60 秒。一個事件最多 16 個設定檔 hook；符合 matcher 的 hooks 並行執行。
+其他類型會在啟動時顯示錯誤。每個 hook 都有逾時：預設 60 秒，`command`／`http` 最多 600 秒，`prompt` 最多 60 秒。一個事件最多 16 個設定檔 hook；符合 matcher 的 hooks 並行執行。
 程式介面可用 `agent.services.hooks.add("before_tool", func, matcher="Bash")` 註冊 Python hook。
 
 ### 編輯後檢查
@@ -304,7 +325,7 @@ office 類型不載入寫程式用的任務清單與 worktree 工具，而且每
 
 每個節點有斷路器：連續 2 次這類錯誤之後暫停使用 60 秒，期間備援排序會略過它；暫停結束後放行一次試探請求，成功就恢復，失敗就再暫停。如果所有候選節點都在暫停中（例如只有一個節點），penna 仍然會照原順序試，不會沒試就失敗。節點暫停與恢復時會顯示一則通知，`/model` 列表的「狀態」欄也看得到。輔助角色（壓縮、分類器）的通知會在下一輪開始時才顯示。獨立指定的 `AGENT_CLASSIFIER_MODEL` 不在節點表裡，沒有備援。
 
-節點寫進 `settings.local.json` 時只存 `api_key_env`，不存金鑰。在 `/model` 為某個角色換模型（`/model <節點>:<模型>`、`/model <模型>`）時只動那個角色：如果別的角色也在用同一個節點，penna 會複製出這個角色自己的節點（名稱像 `default-subagent`），原節點與其他角色的模型不變。
+節點寫進 `settings.local.json` 時只存 `api_key_env`，不存金鑰。`/model <模型>` 與 `/model <節點>:<模型>` 只換 lead 的模型；別的角色用 `/model route <角色> <節點>` 換。沒有自己分流的角色跟著 lead 走。如果別的角色明確分流到同一個節點，penna 會複製出 lead 自己的節點（名稱像 `default-lead`），原節點與其他角色的模型不變。
 
 ### 取樣參數
 
@@ -365,7 +386,7 @@ penna skills remove tdd [--scope user]
 | 子 agent 的巢狀深度 | 3 層 |
 | 同時在跑的背景子 agent | 8 個 |
 | 同時在跑的背景 Bash | 8 個 |
-| 同一個呼叫（同工具、同參數）連續失敗 | 3 次之後，一模一樣的呼叫直接拒絕、不執行；有一個不是唯讀的呼叫（可能改了工作區）成功後重新計算。每次請求、每個 agent 各自計算 |
+| 同一個呼叫（同工具、同參數）連續失敗 | 3 次之後，一模一樣的呼叫直接拒絕、不執行。同一個呼叫成功就清掉它自己的次數；有一個不是唯讀的呼叫（可能改了工作區）成功就全部重新計算。每次請求、每個 agent 各自計算 |
 | 一次請求（含子 agent）的 token | `AGENT_MAX_QUERY_TOKENS`；`0`（預設）＝模型視窗 × 100，視窗未知時 500 萬 |
 
 token 預算以外的上限目前只能從程式介面的 `RunConfig` 調整。結束 penna 時，還在跑的背景 Bash 會連同它們的子行程一起終止。
@@ -412,12 +433,16 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 
 | 旗標 | 說明 |
 |---|---|
-| `setup`（舊名 `--init`） | 建立 `~/.penna/.env` 後結束 |
+| `setup`（同 `--init`） | 建立 `~/.penna/.env` 後結束 |
 | `-p, --print` | 單次執行；結束碼 0 表示正常結束 |
 | `--output-format` | `-p` 的輸出：`text`（預設）、`json`、`stream-json`；非 text 時其他訊息改印到 stderr |
+| `--workdir` | 工作目錄（預設：目前目錄） |
 | `--mode` | 覆寫權限模式 |
 | `--base-url` `--model` `--api-key` | 覆寫對應的環境變數 |
 | `--continue` / `--resume ID` | 接續對話 |
+| `--trust` | 這次直接信任工作目錄（見「資料夾信任」）；給 `-p` 與 CI 用 |
+| `--web` | 同 `penna web`；可加 `--port`、`--no-browser`、`--shortcut`（見「瀏覽器介面」） |
+| `--version` | 顯示版本後結束 |
 | `--tui` / `--no-tui` | 全螢幕介面，在終端機裡預設開啟；`--no-tui` 或 `AGENT_TUI=0` 改用行內介面，`--tui` 可蓋過 `AGENT_TUI=0`（`-p`、`penna web` 與管線輸入時不啟用）。PgUp／PgDn 或滑鼠滾輪捲動對話紀錄；請求執行中仍可輸入，送出的文字成為中途指示；權限詢問出現後 0.5 秒內的按鍵不算數。往上捲時分隔線顯示「↑ 第 i / N 行」，有新輸出時加上「↓ 有新輸出」；Ctrl+Home／Ctrl+End 跳到最上面／回到底部。請求執行中，分隔線上方的活動列顯示目前在做什麼與已經過的時間；排隊中的輸入顯示在輸入框上方，輸入框空著時按 ↑ 取回最新一則。每個工具呼叫是一張原地更新的卡片；思考內容收合成一行「✻ 思考 N 字」，Ctrl+O 展開或收合最近一個被截斷的卡片或思考區塊。權限詢問的預設選項是「拒絕」。離開時對話紀錄會印回主畫面。滑鼠啟用時，多數終端機要按住 Shift 才能選取文字。終端機支援同步輸出（DEC 2026）時自動使用，`PENNA_SYNC_OUTPUT=1`／`0` 強制開／關；Windows 上的 VS Code 終端機裡國旗算 2 格，`PENNA_FLAG_WIDTH=2`／`4` 可指定 |
 
 互動模式的指令（`/help` 隨時可看；實作在 `cli/commands.py`，用 `@command` 裝飾器註冊，不必另外同步清單）：
@@ -425,19 +450,19 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 | 指令 | 說明 |
 |---|---|
 | `/help` | 顯示說明 |
-| `/exit` | 離開（也可 Ctrl-D） |
-| `/plan [需求]` | 切到 `plan` 模式（唯讀）並請模型提出計畫；不傳需求就用目前對話脈絡 |
-| `/build [指示]` | 離開 `plan` 模式，請模型照剛才的計畫實作 |
+| `/exit` | 離開（別名 `/quit`、`/q`；也可 Ctrl-D） |
+| `/plan [需求]` | 切到 `plan` 模式（唯讀）並請模型提出計畫，計畫存進 `.agent/plans/`；不傳需求就用目前對話脈絡 |
+| `/build [指示]` | 離開 `plan` 模式，先建立檢查點，再請模型照剛才的計畫實作 |
 | `/init [補充說明]` | 請模型掃描專案並寫出根目錄的 `AGENTS.md`；檔案已存在時先列出要改的地方，等你確認後才寫入 |
 | `/tasks` | 列出任務清單 |
 | `/usage` | token 用量與上下文使用率（別名 `/tokens`、`/cost`）；有子 agent 時依 agent 拆分 |
 | `/status` | 模型、服務位址、權限模式、上下文、語言、任務等狀態 |
 | `/stats` | 這個工作目錄所有對話的累計統計與每日活動 |
-| `/context` | 列出已載入的專案說明檔、Skill、記憶 |
+| `/context` | 以格子圖顯示各來源佔多少 token，並列出已載入的專案說明檔、Skill、記憶 |
 | `/skills [名稱\|add\|remove]` | 列出 Skill 的來源、可用狀態（`platforms`／`requires-tools` 不符時標出原因）與使用次數；給名稱則顯示路徑、條件與內容預覽；`add`／`remove` 安裝或移除 |
-| `/config [list\|get\|set\|reset] …` | 檢視或調整設定並寫入 user／project／local 設定檔（別名 `/settings`） |
+| `/settings [list\|get\|set\|reset] …` | 檢視或調整設定並寫入 user／project／local 設定檔（別名 `/config`） |
 | `/session` | 顯示目前對話存檔路徑 |
-| `/sessions` | 列出這個工作目錄的對話存檔 |
+| `/sessions` | 列出這個工作目錄的對話存檔（別名 `/ls-sessions`） |
 | `/new` | 展開新對話（舊存檔保留），並重置 token 帳本 |
 | `/resume <id>` | 接續指定的對話存檔 |
 | `/clear` | 清空目前對話的上下文 |
@@ -448,7 +473,7 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 | `/allow <規則>` | 本次對話一律允許，例：`/allow Bash(git *)` |
 | `/deny <規則>` | 本次對話一律拒絕，例：`/deny Edit(src/**)` |
 | `/tools` | 列出已註冊的工具與它的 kind／唯讀標記 |
-| `/model [名稱]` | 顯示或切換模型；`/model add` 新增節點（`--key-env`、`--ctx`、`--engine`、`--timeout`），`/model route <角色> <節點>` 分流 |
+| `/model [名稱]` | 顯示或切換 lead 的模型；`/model probe` 探測每個節點的健康、引擎與視窗；`/model add` 新增節點（`--key-env`、`--ctx`、`--engine`、`--timeout`），`/model route <角色> <節點>` 分流 |
 | `/language [語言]` | 顯示或切換回覆語言（`/language` 空值關閉，下一輪起生效） |
 | `/theme [名稱]` | 不給名稱時列出配色主題與目前的主題；給名稱就切換（`nebula`、`sunset`、`forest`、`sakura`）。只影響這次執行，要每次啟動都用同一個主題請設 `PENNA_THEME` |
 | `/hooks` | 列出已載入的 hooks 與來源 |
@@ -473,10 +498,10 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 
 **Glob／Grep 的搜尋範圍**：不進入 `.git`、`.venv`、`node_modules`、快取資料夾，以及 `.gitignore` 裡不含萬用字元的單層資料夾名稱（`path` 或樣式開頭直接指進去時例外）。Grep 另外略過隱藏檔與二進位檔，並支援 `output_mode`（`content`、`files_with_matches`、`count`）、`context`（前後文行數）與 `head_limit`。
 
-`/plan` 與 `/build` 是一組：`/plan` 把權限切到 `plan`（寫入類工具被擋）並送出一個要求計畫的提示，看完計畫後用 `/build` 切回 `default` 並開始實作。
+`/plan` 與 `/build` 是一組：`/plan` 把權限切到 `plan`（寫入類工具被擋）並送出一個要求計畫的提示，看完計畫後用 `/build` 切回進入 `plan` 前的模式（沒有記錄時是 `default`）並開始實作。
 `/usage` 的上下文算法與壓縮門檻相同（伺服器回報的 `prompt_tokens` 與純估計取大），所以數字和實際觸發壓縮的判斷一致。
 
-權限詢問的回答：選項依序是「拒絕、允許、一律允許」，直接按 Enter 是拒絕；`y` 允許一次；子 agent 發出的詢問前面標有 `[名字]`；`a` 一律允許（會顯示將新增的規則與存放位置，刪除類指令不提供；修改檔案只記住這個資料夾裡的檔案，`.git`、`.agent/`（worktrees 與 plans 除外）、`.env`、`AGENTS.md` 每次都問，工作資料夾外的檔案不提供）；`n` 拒絕，`n <理由>` 會把理由交給模型。
+權限詢問的回答：選項依序是「拒絕、允許、一律允許」，直接按 Enter 是拒絕；`y` 允許一次；子 agent 發出的詢問前面標有 `[名字]`；`a` 一律允許（會顯示將新增的規則與存放位置，刪除類指令不提供；修改檔案只記住這個資料夾裡的檔案，受保護的檔案（見「六種權限模式」的 `acceptEdits` 一列）每次都問，工作資料夾外的檔案不提供）；`n` 拒絕，`n <理由>` 會把理由交給模型。
 
 ## 程式介面
 
@@ -514,7 +539,7 @@ asyncio.run(main())
 
 ## 架構
 
-`penna/` 分成七個子套件，依賴方向由 `tests/test_architecture_layers.py` 強制檢查：
+`src/penna/` 分成八個子套件：七個各管一個概念，加上放共用小工具的 `utils/`。要從哪裡開始讀程式碼，見 [架構導讀](penna-architecture.zh-TW.md)；它有由上而下與由下而上兩條路線。
 
 | 子套件 | 責任 |
 |---|---|
@@ -525,8 +550,9 @@ asyncio.run(main())
 | `task/` | 任務儲存與依賴圖、子 agent 與背景子 agent、git worktree |
 | `tools/` | 檔案、Bash、Shell、網頁、瀏覽器、AST 符號、任務、worktree 與 MCP 工具 |
 | `cli/` | `penna` 進入點、斜線指令、輸入層、Rich 渲染器與狀態列 |
+| `utils/` | 檔案鎖、JSON 文字、私有檔案、遮蔽金鑰、暫存檔；不匯入其他子套件 |
 
-規則：前六個子套件不匯入 `cli/`；`model/`、`context/`、`permission/` 也不匯入 `task/`。
+`tests/test_architecture_layers.py` 強制檢查依賴方向。由上到下的順序是 `cli`、`runtime`、`tools`、`task`、`permission`、`model`、`context`、`utils`。下層匯入上層只能用 `UPWARD_IMPORT_EXCEPTIONS` 列出的組合。另外，`cli/` 以外的子套件不匯入 `cli/`；`model/`、`context/`、`permission/` 也不匯入 `task/`。
 
 ## 開發
 
@@ -544,6 +570,8 @@ CI（`.github/workflows/ci.yml`）另有 `gates` 工作：`mypy --strict`（`run
 
 - 測試用的腳本化假模型在 `tests/fake.py`：`FakeModel(call("Read", {...}), text("..."))`，每次 `stream()` 吐出下一組事件，並記下收到的請求。
 - 新功能的完成標準：假模型測試全過、記分卡全部通過。
+- `PENNA_PROFILE_STARTUP=1`：結束時把啟動各階段花的時間印到 stderr（`cli/bootstrap.py`）。
+- 改程式時跑 `python scripts/verify.py`；合併前跑 `python scripts/verify.py --full`（penna-lint、全部測試並行、自我檢查）。其他檢查（`scripts/penna_lint.py`、性質測試、版本號 hook、`scripts/coupling_report.py`）見架構導讀的「安全網」一節。
 - 打包：`uv build --out-dir dist` 產生 wheel 與 sdist；推送 `v*` 標籤時，`.github/workflows/release.yml` 另外用 PyInstaller 產生 Windows 與 Linux 的單檔執行檔，一起放上 GitHub Release。
 
 ## 疑難排解
