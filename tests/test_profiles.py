@@ -10,9 +10,10 @@ from rich.console import Console
 
 from penna.cli.app import build, parse_args
 from penna.cli.commands import dispatch
-from penna.context.prompt import BASE, OFFICE, build_system_prompt
+from penna.context.prompt import BASE, OFFICE
 from penna.context.config import LoadedEnv
 
+from .prompt_helpers import build_system_prompt
 from .test_commands import make_app, out
 
 

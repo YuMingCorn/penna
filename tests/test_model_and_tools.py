@@ -180,7 +180,8 @@ async def test_404_gives_base_url_hint(tmp_path, monkeypatch):
 
 def test_shell_guidance_for_windows_shells():
     from pathlib import Path
-    from penna.context.prompt import build_system_prompt, shell_guidance
+    from penna.context.prompt import shell_guidance
+    from .prompt_helpers import build_system_prompt
     from penna.tools.shell import Shell
     ps5 = shell_guidance(Shell("powershell", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"))
     assert "5.1" in ps5 and "&& and || are NOT supported" in ps5 and "Get-Content" in ps5
@@ -193,7 +194,8 @@ def test_shell_guidance_for_windows_shells():
 
 def test_language_block_keeps_base_prompt_intact():
     from pathlib import Path
-    from penna.context.prompt import BASE, build_system_prompt, language_block
+    from penna.context.prompt import BASE, language_block
+    from .prompt_helpers import build_system_prompt
     from penna.tools.shell import Shell
 
     sh = Shell("cmd", "cmd.exe")

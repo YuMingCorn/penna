@@ -17,12 +17,12 @@ from penna.cli.commands import App, dispatch
 from penna.context.compact import select_recent_tail
 from penna.context.config import Config
 from penna.tools.mcp import MCPManager
-from penna.context.prompt import build_system_prompt
 from penna.cli.render import Renderer
 from penna.context.session import Session
 from penna.context.settings import load_settings
 from penna.tools import default_tools
 from .agent_factory import make_agent
+from .prompt_helpers import build_system_prompt
 
 
 _ECHO_MCP_SCRIPT = """

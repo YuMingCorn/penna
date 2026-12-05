@@ -20,7 +20,7 @@ from penna.context.config import DEFAULT_LANGUAGE
 from penna.context.memory import resolve_layout
 from penna.context.project import (InstructionFile, ProjectContext, instruction_blocks,
                                    render_instructions)
-from penna.context.prompt import build_system_prompt, shell_guidance, system_blocks
+from penna.context.prompt import shell_guidance, system_blocks
 from penna.cli.render import (ARG_PREVIEW_CHARS, Renderer, bar_style, can_print, data_table,
                                   fmt_args, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, safe, section,
                                   usage_bar)
@@ -323,16 +323,14 @@ def test_done_summary_survives_failing_context_fn():
     assert "上下文" not in text
 
 
-# ---- D. 拆區塊與串起來逐字相同 -----------------------------------------
+# ---- D. 系統提示拆成區塊 -----------------------------------------
 
 @pytest.mark.parametrize("mode", ["default", "plan"])
 @pytest.mark.parametrize("extra", ["", "  專案說明\n第二行  "])
 @pytest.mark.parametrize("language", [None, "", "English"])
 @pytest.mark.parametrize("shell", [Shell("bash", "/bin/bash"), Shell("powershell", "powershell.exe")])
-def test_build_system_prompt_equals_blocks_join(tmp_path, mode, extra, language, shell):
+def test_system_blocks_are_named_and_never_empty(tmp_path, mode, extra, language, shell):
     blocks = system_blocks(tmp_path, mode, extra, shell=shell, language=language)
-    joined = build_system_prompt(tmp_path, mode, extra, shell=shell, language=language)
-    assert joined == "\n\n".join(text for _, text in blocks)
     assert all(text for _, text in blocks)                       # 不會留空區塊
     names = [name for name, _ in blocks]
     assert names[0] == "BASE 核心指令" and any(n.startswith("<env>") for n in names)

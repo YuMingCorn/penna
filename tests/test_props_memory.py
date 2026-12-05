@@ -15,9 +15,10 @@ from penna.context.config import DEFAULT_LANGUAGE
 from penna.context.memory import (INDEX_MAX_BYTES, INDEX_MAX_LINES, INDEX_NAME, INDEX_TRUNCATED, MAX_KEY_CHARS,
                                   OVERRIDE_ENV, MemoryLayout, PathTraversalError, load_index, memory_prompt_section,
                                   resolve_layout, sanitize_path_key, validate_memory_path)
-from penna.context.prompt import (BASE, PROFILES, build_system_prompt, calculation_python, language_block,
-                                  shell_guidance, system_blocks)
+from penna.context.prompt import BASE, PROFILES, calculation_python, language_block, shell_guidance, system_blocks
 from penna.tools.shell import Shell
+
+from .prompt_helpers import build_system_prompt
 
 PROPS = settings(max_examples=40, deadline=None, derandomize=True, database=None,
                  suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])
@@ -309,8 +310,6 @@ def test_the_system_prompt_is_the_blocks_joined_with_blank_lines_in_slow_to_fast
         mode, extra, shell, language, profile, with_mode):
     with tempfile.TemporaryDirectory() as tmp:
         blocks = system_blocks(Path(tmp), mode, extra, shell=shell, language=language, profile=profile, with_mode=with_mode)
-        assert build_system_prompt(Path(tmp), mode, extra, shell=shell, language=language, profile=profile) == "\n\n".join(
-            text for _, text in system_blocks(Path(tmp), mode, extra, shell=shell, language=language, profile=profile))
     names = [name for name, _ in blocks]
     assert blocks[0][1] == PROFILES.get(profile, BASE)
     assert names[1].startswith("<env>")

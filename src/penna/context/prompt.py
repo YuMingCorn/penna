@@ -107,12 +107,6 @@ def shell_guidance(shell: Shell) -> str:
     return ""
 
 
-def build_system_prompt(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None,
-                        language: str | None = None, profile: str = "coding") -> str:
-    return "\n\n".join(text for _, text in
-                       system_blocks(workdir, mode, extra, shell=shell, language=language, profile=profile))
-
-
 def mode_blocks(mode: str) -> list[tuple[str, str]]:
     """權限模式的區塊（模式名稱，plan／auto 另加提示）。/mode 會改它們，所以一律放在系統訊息的最尾端：
     本機伺服器的 KV cache 靠前綴比對，這段以前的位元組不變，切換模式只需要重算尾巴。"""
@@ -141,7 +135,7 @@ def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None
                   language: str | None = None, profile: str = "coding",
                   with_mode: bool = True) -> list[tuple[str, str]]:
     """系統提示拆成 (區塊名稱, 文字)，給 /context 逐區塊估 token。
-    `build_system_prompt` 就是把它們用空行串起來，所以兩者的輸出逐字相同。
+    Agent 把它們用空行串成系統訊息。
     with_mode=False：不含權限模式區塊。Agent 還要在後面接專案上下文與工具目錄，模式區塊由它放到最後。"""
     shell = shell or current_shell()
     language = DEFAULT_LANGUAGE if language is None else language
