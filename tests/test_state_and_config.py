@@ -716,7 +716,7 @@ async def test_legacy_settings_subcommands_still_work(work):
     assert "端點位址已切換為 http://10.1.2.3:9000/v1 （已寫入 settings.local.json）" \
         in await run(app, "/settings ip 10.1.2.3:9000")
     assert app.cfg.base_url == "http://10.1.2.3:9000/v1"
-    assert "API Key 已更新為 sk-...ijkl" in await run(app, "/config api-key sk-abcdefghijkl")
+    assert "API Key 已更新為 sk-...mnop" in await run(app, "/config api-key sk-abcdefghijklmnop")
     assert "API Key 已更新為 ****" in await run(app, "/settings key short")
     assert "模型已切換為 qwen-x" in await run(app, "/settings model qwen-x")
     assert app.agent.scope.model.name == "qwen-x"

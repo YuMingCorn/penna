@@ -602,11 +602,11 @@ async def test_settings_show_ip_api_key_model_and_invalid(tmp_path):
 
     await dispatch("/settings ip 10.1.2.3:8000", app)
     assert app.cfg.base_url == "http://10.1.2.3:8000/v1"
-    await dispatch("/config api-key sk-abcdefghijkl", app)
-    assert app.cfg.api_key == "sk-abcdefghijkl"
+    await dispatch("/config api-key sk-abcdefghijklmnop", app)
+    assert app.cfg.api_key == "sk-abcdefghijklmnop"
     reset_out(app)
     await dispatch("/settings", app)
-    assert "sk-...ijkl" in out(app)
+    assert "sk-...mnop" in out(app)
     await dispatch("/settings key short", app)
     reset_out(app)
     await dispatch("/settings", app)

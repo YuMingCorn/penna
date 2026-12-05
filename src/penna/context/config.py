@@ -119,6 +119,7 @@ def init_user_env() -> tuple[Path, bool]:
 # TOKENS（複數，例如 AGENT_CONTEXT_TOKENS）是數量設定，不是金鑰
 _SECRET_NAME = re.compile(r"KEY|TOKEN(?!S)|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
 _MIN_CREDENTIAL_CHARS = 8   # 太短的值（例如 "local"、"none"）不算金鑰，避免誤刪同值的一般變數
+_MIN_PARTIALLY_SHOWN_KEY_CHARS = 16
 
 
 PROJECT_ENV_DENIED_NAMES = frozenset({
@@ -487,13 +488,15 @@ class ConfigSpec:
             key = str(value or "")
             if not key or key == "local":
                 return key or "(未設定)"
-            return "****" if len(key) <= 8 else f"{key[:3]}...{key[-4:]}"
+            return "****" if len(key) < _MIN_PARTIALLY_SHOWN_KEY_CHARS else f"{key[:3]}...{key[-4:]}"
         if self.kind == "bool":
             return "true" if value else "false"
         if value == "" or value is None:
             return "(未設定)"
         if self.kind == "json":
             return json.dumps(value, ensure_ascii=False)
+        if self.key == "base_url":
+            return mask_url_password(str(value))
         return str(value)
 
 

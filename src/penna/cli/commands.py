@@ -758,7 +758,7 @@ async def cmd_model(app: App, args: str) -> Result:
                     _engine_cell(m, ncfg.engine),
                     ncfg.tier,
                     m.name or "(自動)",
-                    m.base_url,
+                    mask_url_password(m.base_url),
                     ", ".join(roles) or "—",
                     pool.circuit_label(nname),
                 ])
@@ -828,7 +828,7 @@ async def cmd_model(app: App, args: str) -> Result:
         saved = save_local_node(path, nname, pool.configs[nname].to_dict())
         note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
         key_note = f"，API key 讀自環境變數 {ncfg.api_key_env}" if ncfg.api_key_env else ""
-        c.print(Text(f"已新增節點 {nname} → {pool.configs[nname].base_url} [{ntier}]{key_note} {note}", style="green"))
+        c.print(Text(f"已新增節點 {nname} → {mask_url_password(pool.configs[nname].base_url)} [{ntier}]{key_note} {note}", style="green"))
         await _reprobe_node(app, pool.models[nname])   # 新節點的引擎與視窗都還不知道
         return Result()
 
@@ -847,7 +847,7 @@ async def cmd_model(app: App, args: str) -> Result:
             app.agent.services.permissions.classifier.model = new_model
         saved = save_local_routing(path, role, node_name)
         note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
-        c.print(Text(f"已將角色 {role} 分流至節點 {node_name}（{new_model.name or new_model.base_url}）{note}",
+        c.print(Text(f"已將角色 {role} 分流至節點 {node_name}（{new_model.name or mask_url_password(new_model.base_url)}）{note}",
                      style="green"))
         await _reprobe_node(app, new_model)   # 子 agent、壓縮等角色換到的節點，視窗也要是它自己的
         return Result()
@@ -1591,7 +1591,7 @@ async def cmd_settings(app: App, args: str) -> Result:
         clf_desc = ("self（共用主模型）" if clf is not None and clf.model is app.agent.scope.model
                     else (getattr(clf.model, "name", "custom") if clf is not None else "未掛載"))
         rows = [
-            ("端點位址", app.cfg.base_url),
+            ("端點位址", mask_url_password(app.cfg.base_url)),
             ("API Key", _mask_api_key(app.cfg.api_key)),
             ("模型", app.agent.scope.model.name or app.cfg.model or "(自動偵測)"),
             ("上下文視窗", f"{effective_window(app.agent, app.cfg):,} tokens"),
