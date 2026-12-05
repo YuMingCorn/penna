@@ -50,3 +50,18 @@ def test_git_revision_syntax_is_not_mistaken_for_a_short_name(tmp_path, command)
     _, decision = decide(tmp_path, command)
 
     assert decision.verdict == "allow"
+
+
+@pytest.mark.parametrize("command", ["git revert HEAD~1", "git cherry-pick main~2"])
+def test_a_remembered_rule_is_still_offered_for_commands_that_only_use_revision_syntax(tmp_path, command):
+    engine = PermissionEngine()
+
+    rules = engine.suggest_rules(CheckScope("default", tmp_path), BASH, {"command": command})
+
+    assert rules != []
+
+
+def test_a_branch_named_like_a_protected_folder_is_treated_as_that_folder(tmp_path):
+    _, decision = decide(tmp_path, "git diff env~1")
+
+    assert decision.verdict == "ask"
