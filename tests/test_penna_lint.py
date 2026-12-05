@@ -23,6 +23,11 @@ def _load():
 lint = _load()
 
 
+@pytest.fixture(autouse=True)
+def _minimum_python_is_3_11(monkeypatch):
+    monkeypatch.setattr(lint, "MINIMUM_PYTHON", (3, 11))
+
+
 def found(snippet: str, rule: str, path: str = "src/penna/mod.py") -> list:
     return [v for v in lint.lint_source(textwrap.dedent(snippet), path) if v.rule == rule]
 
@@ -70,6 +75,75 @@ BAD = [
             with tempfile.TemporaryFile(dir=folder):
                 return True
         """),
+    ("PL003", """
+        import asyncio
+        async def run_tool(tool, args, tctx, limit):
+            try:
+                res = await asyncio.wait_for(_call_tool(tool, args, tctx), limit)
+            except TimeoutError:
+                res = None
+            return res
+        """),
+    ("PL003", """
+        from asyncio import wait_for
+        async def ask(client, url, timeout):
+            return await wait_for(client.post(url), timeout=timeout)
+        """),
+    ("PL004", """
+        import os
+        def is_link(path):
+            return path.is_symlink() or bool(getattr(os.path, "isjunction", lambda _p: False)(path))
+        """),
+    ("PL004", """
+        import itertools
+        def chunks(items):
+            return list(itertools.batched(items, 2))
+        """),
+    ("PL004", """
+        def first[T](items: list[T]) -> T:
+            return items[0]
+        """),
+    ("PL004", """
+        import shutil
+        def clean(path, handler):
+            shutil.rmtree(path, onexc=handler)
+        """),
+    ("PL005", """
+        from pathlib import Path
+        def resolve_path(workdir, path):
+            p = Path(path).expanduser()
+            return p if p.is_absolute() else workdir / p
+        """),
+    ("PL005", """
+        import os
+        def expand(text):
+            return os.path.expanduser(text)
+        """),
+    ("PL006", """
+        async def _answer(self, req):
+            data = req.json()
+            if data.get("allow"):
+                return PermissionResult(True, remember=bool(data.get("always")))
+            return PermissionResult(False)
+        """),
+    ("PL006", """
+        import json
+        def read(raw):
+            data = json.loads(raw)
+            perms = data.get("permissions")
+            if not perms["required"]:
+                return None
+            return perms
+        """),
+    ("PL007", """
+        async def read_request(headers, reader):
+            length = int(headers.get("content-length", "0") or 0)
+            return await reader.readexactly(length)
+        """),
+    ("PL007", """
+        def page_size(req):
+            return int(req.query["size"])
+        """),
 ]
 
 GOOD = [
@@ -105,6 +179,61 @@ GOOD = [
                 return d
         def sibling_temp(folder, token):
             return os.open(folder / token, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        """),
+    ("PL003", """
+        import asyncio
+        async def run_tool(tool, args, tctx, limit):
+            try:
+                async with asyncio.timeout(limit):
+                    return await _call_tool(tool, args, tctx)
+            except TimeoutError:
+                return None
+        async def waits(event, future, io, timeout):
+            await asyncio.wait_for(event.wait(), timeout)
+            await asyncio.wait_for(future, timeout)
+            await asyncio.wait_for(asyncio.shield(io), timeout)
+        """),
+    ("PL004", """
+        import os, shutil, sys
+        def clean(path, handler):
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=handler)
+            else:
+                shutil.rmtree(path, onerror=handler)
+            return os.path.exists(path)
+        """),
+    ("PL005", """
+        import os
+        from pathlib import Path
+        def expand_home(path):
+            if path == "~" or path.startswith("~/"):
+                return Path(path).expanduser()
+            return Path(path)
+        def expand(raw):
+            return Path(raw).expanduser() if raw == "~" or raw.startswith("~/") else Path(raw)
+        """),
+    ("PL006", """
+        import json
+        def read(raw):
+            data = json.loads(raw)
+            if data.get("allow") is True:
+                return True
+            if isinstance(data.get("always"), bool) and data["always"]:
+                return True
+            if data.get("error") is not None:
+                return False
+            name = data.get("name") or "x"
+            local = {"allow": raw}
+            return bool(local.get("allow")) or name
+        """),
+    ("PL007", """
+        async def read_request(headers, reader):
+            raw = headers.get("content-length", "0")
+            if not (raw.isascii() and raw.isdigit()):
+                raise ValueError("bad Content-Length")
+            return await reader.readexactly(int(raw))
+        def count(items):
+            return int(len(items))
         """),
 ]
 

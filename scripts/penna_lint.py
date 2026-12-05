@@ -409,5 +409,188 @@ def _tempfile_in_target_folder(src: Source) -> Iterator[Hit]:
             yield call, f"{name}(dir=...) creates its file in the target folder"
 
 
+@rule("PL003", "wait-for-drops-result",
+      bug="on Python 3.11 asyncio.wait_for runs the coroutine in its own task; when the caller is cancelled it waits "
+          "for that task and then raises CancelledError, so a result the coroutine already produced is lost",
+      use="`async with asyncio.timeout(limit):` around the await (the same on 3.11 through 3.14)",
+      evidence="1299de8")
+def _wait_for_drops_result(src: Source) -> Iterator[Hit]:
+    for call in src.calls:
+        if src.canonical(call.func) not in ("asyncio.wait_for", "asyncio.tasks.wait_for") or not call.args:
+            continue
+        awaited = call.args[0]
+        if isinstance(awaited, ast.Call) and src.canonical(awaited.func) != "asyncio.shield" and not (
+                isinstance(awaited.func, ast.Attribute) and awaited.func.attr == "wait"):
+            yield call, "asyncio.wait_for() wraps a coroutine call"
+
+
+def _requires_python() -> tuple[int, int]:
+    m = re.search(r'requires-python\s*=\s*">=\s*(\d+)\.(\d+)', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    return (int(m[1]), int(m[2])) if m else (3, 11)
+
+
+MINIMUM_PYTHON = _requires_python()
+_ADDED_IN = {
+    "os.path.isjunction": (3, 12), "os.path.splitroot": (3, 12), "itertools.batched": (3, 12), "math.sumprod": (3, 12),
+    "typing.override": (3, 12), "typing.TypeAliasType": (3, 12), "asyncio.eager_task_factory": (3, 12), "sys.monitoring": (3, 12),
+    "os.process_cpu_count": (3, 13), "copy.replace": (3, 13), "warnings.deprecated": (3, 13), "typing.TypeIs": (3, 13),
+    "typing.ReadOnly": (3, 13), "pathlib.UnsupportedOperation": (3, 13),
+}
+_METHOD_ADDED_IN = {"is_junction": (3, 12), "full_match": (3, 13)}
+_KEYWORD_ADDED_IN = {("shutil.rmtree", "onexc"): (3, 12), ("glob", "case_sensitive"): (3, 12), ("rglob", "case_sensitive"): (3, 12)}
+
+
+def _version_guarded(src: Source, node: ast.AST) -> bool:
+    return any(isinstance(a, (ast.If, ast.IfExp)) and "version_info" in src.segment(a.test) for a in src.ancestors(node))
+
+
+def _needs(version: tuple[int, int]) -> str:
+    return f"Python {version[0]}.{version[1]}, but requires-python is >={MINIMUM_PYTHON[0]}.{MINIMUM_PYTHON[1]}"
+
+
+@rule("PL004", "api-newer-than-requires-python",
+      bug="the tests and the developer's interpreter run Python 3.14, so a standard-library API or syntax that exists only "
+          "in 3.12+ passes every local run and then fails on the 3.11 that pyproject.toml still allows",
+      use="the API that exists in the minimum version (or raise requires-python in pyproject.toml)",
+      evidence="1acf127 1299de8 92515ca")
+def _api_newer_than_requires_python(src: Source) -> Iterator[Hit]:
+    for node in src.of(ast.Attribute, ast.ImportFrom, ast.TypeAlias, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Call):
+        if isinstance(node, ast.Attribute):
+            version = _ADDED_IN.get(src.canonical(node) or "")
+            if version is None and isinstance(src.parent.get(node), ast.Call):
+                version = _METHOD_ADDED_IN.get(node.attr)
+            if version and version > MINIMUM_PYTHON and not _version_guarded(src, node):
+                yield node, f"{src.canonical(node) or node.attr} needs {_needs(version)}"
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            for a in node.names:
+                if (version := _ADDED_IN.get(f"{node.module}.{a.name}")) and version > MINIMUM_PYTHON:
+                    yield node, f"{node.module}.{a.name} needs {_needs(version)}"
+        elif isinstance(node, ast.Call):
+            if src.canonical(node.func) == "getattr" and len(node.args) >= 2 and (probed := string_value(node.args[1])):
+                probed = f"{src.canonical(node.args[0])}.{probed}"
+                if (version := _ADDED_IN.get(probed)) and version > MINIMUM_PYTHON and not _version_guarded(src, node):
+                    yield node, f"{probed} (probed with getattr and a silent fallback) needs {_needs(version)}"
+            leaf = src.canonical(node.func) or ""
+            leaf = leaf if leaf == "shutil.rmtree" else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            for k in node.keywords:
+                if (version := _KEYWORD_ADDED_IN.get((leaf, k.arg))) and version > MINIMUM_PYTHON and not _version_guarded(src, node):
+                    yield node, f"{leaf}({k.arg}=) needs {_needs(version)}"
+        elif (3, 12) > MINIMUM_PYTHON and (isinstance(node, ast.TypeAlias) or getattr(node, "type_params", None)):
+            yield node, f"type parameters and the type statement need {_needs((3, 12))}"
+
+
+def _tilde_guard(src: Source, node: ast.AST) -> bool:
+    for a in src.ancestors(node):
+        if isinstance(a, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        if isinstance(a, (ast.If, ast.IfExp)) and any(
+                isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value.startswith("~") for c in ast.walk(a.test)):
+            return True
+    return False
+
+
+@rule("PL005", "expanduser-on-a-file-name",
+      bug="Path.expanduser() reads the Office lock file '~$total.xlsx' and a name like '~draft.docx' as another user's home "
+          "folder: it raises RuntimeError, or quietly turns the name into someone else's home",
+      use="expand_home() in tools/base.py, which expands only '~', '~/' and '~' plus a backslash",
+      evidence="48f4056 a9ed854")
+def _expanduser_on_a_file_name(src: Source) -> Iterator[Hit]:
+    for call in src.calls:
+        is_expanduser = (isinstance(call.func, ast.Attribute) and call.func.attr == "expanduser") or src.canonical(call.func) == "os.path.expanduser"
+        if is_expanduser and not _tilde_guard(src, call):
+            yield call, "expanduser() runs on a name that may start with ~"
+
+
+_JSON_SOURCES = {"json.loads", "json.load"}
+
+
+def _decoded_json(src: Source, node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and (
+        src.canonical(node.func) in _JSON_SOURCES or (isinstance(node.func, ast.Attribute) and node.func.attr == "json" and not node.args))
+
+
+def _json_member(node: ast.AST, tainted: set[str]) -> bool:
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+        node = node.func.value
+    elif isinstance(node, ast.Subscript):
+        node = node.value
+    else:
+        return False
+    return isinstance(node, ast.Name) and node.id in tainted
+
+
+def _member_key(node: ast.AST) -> tuple[str, str] | None:
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get" and node.args:
+        base, key = node.func.value, node.args[0]
+    elif isinstance(node, ast.Subscript):
+        base, key = node.value, node.slice
+    else:
+        return None
+    return (base.id, str(key.value)) if isinstance(base, ast.Name) and isinstance(key, ast.Constant) else None
+
+
+def _checked_as_bool(src: Source, tested: ast.AST) -> bool:
+    siblings = src.parent[tested].values if isinstance(src.parent.get(tested), ast.BoolOp) else []
+    return any(isinstance(v, ast.Call) and src.canonical(v.func) == "isinstance" and len(v.args) == 2
+               and src.canonical(v.args[1]) == "bool" and _member_key(v.args[0]) == _member_key(tested) is not None
+               for v in siblings)
+
+
+def _truth_tested(node: ast.AST) -> Iterator[ast.AST]:
+    """The expressions whose truth value a statement or operator consumes."""
+    if isinstance(node, (ast.If, ast.While, ast.IfExp, ast.Assert)):
+        roots = [node.test]
+    elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        roots = [node.operand]
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "bool" and len(node.args) == 1:
+        roots = [node.args[0]]
+    else:
+        return
+    while roots:
+        n = roots.pop()
+        if isinstance(n, ast.BoolOp):
+            roots.extend(n.values)
+        else:
+            yield n
+
+
+@rule("PL006", "json-flag-by-truthiness",
+      bug="a flag read from decoded JSON and tested by truthiness (if, not, bool()) treats the string \"false\" as true, so "
+          "a hand-made request can allow what it should refuse or remember what it should not",
+      use="an explicit test (`value is True`, `value is False`, `value is not None`) or an isinstance check, not truthiness",
+      evidence="F1 F2 c75dafb fc95978 2d711ed")
+def _json_flag_by_truthiness(src: Source) -> Iterator[Hit]:
+    scopes: dict[ast.AST | None, list[ast.AST]] = {}
+    for node in src.of(ast.Assign, ast.If, ast.While, ast.IfExp, ast.Assert, ast.UnaryOp, ast.Call):
+        scopes.setdefault(src.enclosing_function(node), []).append(node)
+    for nodes in scopes.values():
+        tainted: set[str] = set()
+        assigns = [n for n in nodes if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)]
+        for _ in range(2):
+            for n in assigns:
+                if _decoded_json(src, n.value) or _json_member(n.value, tainted):
+                    tainted.add(n.targets[0].id)
+        for node in nodes:
+            for tested in _truth_tested(node):
+                if _json_member(tested, tainted) and not _checked_as_bool(src, tested):
+                    yield tested, "decoded JSON member is used as a yes/no flag"
+
+
+def _is_wire_value(node: ast.AST) -> bool:
+    return any((isinstance(n, ast.Name) and n.id in ("headers", "query")) or (isinstance(n, ast.Attribute) and n.attr in ("headers", "query"))
+               or (isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.lower() == "content-length") for n in ast.walk(node))
+
+
+@rule("PL007", "int-on-wire-digits",
+      bug="int() accepts '1_0', '+5', ' 5 ' and non-ASCII digits such as Arabic-Indic numerals, so a header or query value "
+          "that is not plain digits is read as a number instead of refused",
+      use="`value.isascii() and value.isdigit()` first, then int(value)",
+      evidence="F5 df60ca4")
+def _int_on_wire_digits(src: Source) -> Iterator[Hit]:
+    for call in src.calls:
+        if src.canonical(call.func) == "int" and call.args and _is_wire_value(call.args[0]):
+            yield call, "int() parses a header or query value"
+
+
 if __name__ == "__main__":
     sys.exit(main())

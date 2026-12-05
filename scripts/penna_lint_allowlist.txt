@@ -1,8 +1,40 @@
 # penna-lint ratchet: today's violations, one `path:RULE:fingerprint` per line (see scripts/penna_lint.py).
 # Delete an entry when its code is fixed; the lint fails on a stale one. Add one only with a note saying why.
 
-# PL001 locale-encoding: grep's git/rg child output is decoded with the locale codec; errors="replace" hides the mojibake.
+# PL001 locale-encoding: grep's child output is decoded with the locale codec; errors="replace" hides the mojibake.
 src/penna/tools/files.py:PL001:_grep|subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, errors="replace")
 
-# PL002 tempfile-in-target-folder: the input-history trim writes beside the history file; sibling_temp() is the replacement.
+# PL002 tempfile-in-target-folder: the input-history trim writes beside the history file (a user-owned folder); sibling_temp() is the replacement.
 src/penna/cli/history.py:PL002:PennaHistory._trim|tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent)
+
+# PL003 wait-for-drops-result: baseline, not reviewed one by one. None wraps a tool call (the executor already uses asyncio.timeout); retire each by moving to asyncio.timeout.
+src/penna/model/classifier.py:PL003:PermissionClassifier.classify|asyncio.wait_for(ev.stream_text(stream, record), timeout=self.timeout)
+src/penna/runtime/hooks.py:PL003:_run_prompt|asyncio.wait_for(manager.prompt_runner(prompt), spec.timeout)
+src/penna/tools/mcp.py:PL003:MCPClient.close|asyncio.wait_for(proc.communicate(), 5.0)
+src/penna/tools/mcp.py:PL003:MCPClient.request|asyncio.wait_for(self._read_response(rid), self.timeout)
+src/penna/tools/mcp.py:PL003:MCPHttpClient.request|asyncio.wait_for( self._client.post(self.url, json=self._envelope(method, params, rid), hea~2a79558e
+src/penna/tools/shell.py:PL003:collect|asyncio.wait_for(_exited(proc), timeout)
+
+# PL005 expanduser-on-a-file-name: a folder the user types (CLI, env, settings), where a leading ~ is meant. A name such as ~$x can not occur here; retire by routing through an expand_home that lives below context/.
+src/penna/cli/app.py:PL005:amain|Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser()
+src/penna/cli/app.py:PL005:build|Path(args.workdir).expanduser()
+src/penna/cli/launch.py:PL005:main|Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser()
+src/penna/cli/launch.py:PL005:main|Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser() #2
+src/penna/cli/trust_gate.py:PL005:ensure_workspace_trust|Path(workdir).expanduser()
+src/penna/context/config.py:PL005:Config.from_env|Path(env_str("AGENT_WORKDIR", os.getcwd())).expanduser()
+src/penna/context/config.py:PL005:user_config_dir|Path(os.environ.get(USER_CONFIG_DIR_ENV) or Path.home() / USER_CONFIG_DIR_NAME).expanduser()
+src/penna/context/project.py:PL005:ProjectContext.load|Path(p).expanduser()
+src/penna/context/settings.py:PL005:_read_layer|Path(str(raw).strip()).expanduser()
+src/penna/context/skill_install.py:PL005:install_skills|Path(source).expanduser()
+src/penna/permission/trust.py:PL005:normalize_dir|Path(path).expanduser()
+src/penna/permission/trust.py:PL005:scan_workspace_risks|Path(workdir).expanduser()
+src/penna/runtime/audit.py:PL005:AuditLog.from_template|Path(template.replace("{user}", log.user).replace("{host}", log.host)).expanduser()
+
+# PL006 json-flag-by-truthiness: F1/F2 in the web /answer handler are real (the string "false" allows and is remembered); the security lane fixes them, then delete these two entries.
+# model/client.py _sse_chunks tests chunk.get("error") for presence, not as a yes/no flag; an `is not None` test retires it.
+src/penna/cli/web.py:PL006:WebApp._answer|data.get("allow")
+src/penna/cli/web.py:PL006:WebApp._answer|data.get("always")
+src/penna/model/client.py:PL006:_sse_chunks|chunk.get("error")
+
+# PL007 int-on-wire-digits: F5, Content-Length parsed with int() accepts 1_0, +5 and non-ASCII digits; the security lane fixes it, then delete this entry.
+src/penna/cli/web.py:PL007:read_request|int(headers.get("content-length", "0") or 0)
