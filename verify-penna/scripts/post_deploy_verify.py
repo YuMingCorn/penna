@@ -2,7 +2,7 @@
 """Post-deploy verification of `penna web` (src/penna/cli/web.py) with real HTTP requests.
 
 penna's only network service is `penna web`: one server per user, on 127.0.0.1, protected by a random token (header
-X-Penna-Token or ?t=), a Host check and an Origin check. Routes (web.py:184-186):
+X-Penna-Token or ?t=), a Host check and an Origin check. Routes:
   GET /            page (no token needed)          GET /files       visible files of the workdir
   GET /download    ?name=<plain file name>         POST /upload     body = bytes, header X-Filename
   POST /ask        {"prompt": ...} -> NDJSON event stream; 409 while a run is going
@@ -253,7 +253,7 @@ class Results:
         print(f"\n## {name}: SKIPPED ({why})")
 
     def check(self, label: str, ok: bool, detail="", known: str | None = None) -> bool:
-        """known: the id (F1-F5) of the known, still open finding this check proves; see t_known_findings. A failing known check is reported as KNOWN and does not
+        """known: the id of a known, still open finding this check proves. A failing known check is reported as KNOWN and does not
         change the exit code unless --strict; once the product is fixed it simply passes."""
         self.cur["checks"].append({"check": label, "ok": bool(ok), "detail": str(detail)[:600], "known": known})
         tag = "PASS" if ok else (f"KNOWN {known}" if known else "FAIL")
@@ -438,7 +438,7 @@ def t_auth(R: Results, T: Target, E: Env) -> None:
         R.check("no refused /ask reached the model", len(E.stub.requests) == n_model,
                 f"{len(E.stub.requests) - n_model} model request(s)")
     r = T.send("GET", "/", headers={})
-    R.check("GET / without token -> 200 (page holds no secret, by design: web.py:177)", r.status == 200, r)
+    R.check("GET / without token -> 200 (the page holds no secret, by design)", r.status == 200, r)
     r = T.send("GET", "/files", headers={"X-Penna-Token": T.token})
     R.check("token in header -> 200", r.status == 200, r)
     r = T.send("GET", f"/files?t={T.token}", headers={})
@@ -480,7 +480,7 @@ def _tool_turn(call_id: str, name: str, args: dict) -> dict:
 
 def t_race_ask_and_answer(R: Results, T: Target, E: Env, n: int) -> None:
     R.test("race_ask", f"{n} POST /ask released together while idle: exactly one run starts (200), the rest get "
-                       "409 (web.py:290 checks `running`, then awaits, then sets it at :309)")
+                       "409")
     raced = f"{E.prefix}raced.txt"
     E.stub.push(_tool_turn("call_race_1", "Write", {"file_path": raced, "content": "raced-content\n"}),
                 {"text": "Finished."})
@@ -615,7 +615,7 @@ def t_edges(R: Results, T: Target, E: Env) -> None:
     if E.root:
         R.check("nothing escaped next to the workdir", not (E.root / "escape.txt").exists())
     r = T.upload(f"  {E.prefix}trimmed.txt  ", b"t")
-    R.check("surrounding spaces are trimmed, not refused (web.py:115 strip) -> 200 under the trimmed name",
+    R.check("surrounding spaces are trimmed, not refused -> 200 under the trimmed name",
             r.status == 200 and (r.json() or {}).get("name") == f"{E.prefix}trimmed.txt", r)
     E.created.add(f"{E.prefix}trimmed.txt")
     uni = f"{E.prefix}報表 2026.txt"
@@ -623,7 +623,7 @@ def t_edges(R: Results, T: Target, E: Env) -> None:
     R.check("positive control: a Unicode name with a space -> 200", r.status == 200, r)
     E.created.add(uni)
     r = T.send("POST", "/upload", headers=T.auth({"X-Filename": f"{E.prefix}neg.txt"}), body=None, content_length=-1)
-    R.check("Content-Length -1 -> 413", r.status == 413, r)
+    R.check("Content-Length -1 -> 400", r.status == 400, r)
     r = T.send("POST", "/upload", headers=T.auth({"X-Filename": f"{E.prefix}big.txt"}), body=None,
                content_length=50 * 1024 * 1024 + 1)
     R.check("Content-Length 50 MiB + 1 -> 413, refused before the body is read", r.status == 413, r)
@@ -667,62 +667,56 @@ def _card_for_write(T: Target, E: Env, call_id: str, name: str) -> tuple[AskStre
     return s, s.wait_for("permission_request", 60)
 
 
-def t_known_findings(R: Results, T: Target, E: Env) -> None:
-    R.test("known_findings", "secure behaviour for the known findings F1-F5 (still open); a failing check "
-                             "here is KNOWN, not FAIL, unless --strict")
-    # F5: Content-Length goes through int(), which also accepts "1_0", "+5" and non-ASCII digits (web.py:84)
-    name = f"{E.prefix}cl-underscore.txt"
-    r = T.send("POST", "/upload", headers=T.auth({"X-Filename": name}), body=b"0123456789",
-               content_length="1_0")
-    R.check("F5 Content-Length '1_0' -> 400 (not parsed as 10)", r.status == 400, r, known="F5")
+def t_security_regressions(R: Results, T: Target, E: Env) -> None:
+    R.test("security_regressions", "inputs that once slipped through are refused or ignored: malformed Content-Length, "
+                                   "chunked bodies, a body behind a bad token, a bad request target, device names, "
+                                   "deny-ruled names, and non-boolean answers")
+    for value in ("1_0", "+5", "-1"):
+        name = f"{E.prefix}cl-{value.strip('+-')}.txt"
+        r = T.send("POST", "/upload", headers=T.auth({"X-Filename": name}), body=b"0123456789", content_length=value)
+        R.check(f"Content-Length {value!r} -> 400", r.status == 400, r)
+        if (E.workdir / name).exists():
+            E.created.add(name)
+    name = f"{E.prefix}chunked.txt"
+    r = T.send("POST", "/upload", headers=T.auth({"X-Filename": name, "Transfer-Encoding": "chunked"}),
+               body=b"a\r\n0123456789\r\n0\r\n\r\n")
+    R.check("chunked upload -> 400, nothing stored", r.status == 400 and not (E.workdir / name).exists(), r)
     if (E.workdir / name).exists():
         E.created.add(name)
-    # F4: Windows also reserves COM¹-COM³ and LPT¹-LPT³ (superscript digits); _DEVICE_NAMES lists only ASCII digits
+    r = T.send("POST", "/upload", headers={"X-Penna-Token": "A" * len(T.token), "X-Filename": f"{E.prefix}nobody.txt"},
+               body=None, content_length=10 * 1024 * 1024, timeout=10)
+    R.check("wrong token with a 10 MiB body that never arrives -> 403 without waiting for it", r.status == 403, r)
+    r = T.send("GET", "//[", headers=T.auth())
+    R.check("malformed request target -> 400, not 500", r.status == 400, r)
     if os.name == "nt":
         r = T.upload("COM¹.txt", b"x")
-        R.check("F4 upload 'COM¹.txt' -> 400 with the device-name message (is 409 'cannot store')", r.status == 400,
-                r, known="F4")
+        R.check("upload 'COM¹.txt' -> 400 with the device-name message", r.status == 400, r)
     if not E.self_hosted:
         return
-    # F3: /download checks is_file() before the deny rule (web.py:237 then :239): 404 vs 403 tells which exist
     r_missing = T.get(f"/download?name={quote(E.prefix + 'private-missing.txt')}")
-    R.check("F3 deny-ruled name that does not exist -> 403 like one that exists (no existence oracle)",
-            r_missing.status == 403, r_missing, known="F3")
-    # F1: /answer grants on any truthy "allow" (web.py:334), so the JSON string "false" allows the tool
-    f1 = f"{E.prefix}allow-string-false.txt"
-    s, card = _card_for_write(T, E, "call_known_f1", f1)
-    if R.check("card shown for the F1 probe", card is not None, s.events[-3:]):
+    R.check("deny-ruled name that does not exist -> 403 like one that exists", r_missing.status == 403, r_missing)
+    refused = f"{E.prefix}allow-string-false.txt"
+    s, card = _card_for_write(T, E, "call_string_allow", refused)
+    if R.check("card shown for the string-allow probe", card is not None, s.events[-3:]):
         T.post_json("/answer", {"id": card["tool_call_id"], "allow": "false"})
         s.wait_for("done", 60)
-        R.check('F1 {"allow": "false"} does not run the tool', not (E.workdir / f1).exists(), known="F1")
-    if (E.workdir / f1).exists():
-        E.created.add(f1)
-    # Control for F2: with a real boolean false, a second write of the same file must ask again
-    fc = f"{E.prefix}always-bool-false.txt"
-    s, card = _card_for_write(T, E, "call_known_c1", fc)
-    if R.check("card shown for the F2 control", card is not None, s.events[-3:]):
-        T.post_json("/answer", {"id": card["tool_call_id"], "allow": True, "always": False})
-        s.wait_for("done", 60)
-        E.created.add(fc)
-        s2, card2 = _card_for_write(T, E, "call_known_c2", fc)
-        if card2 is not None:
-            T.post_json("/answer", {"id": card2["tool_call_id"], "allow": False})
-        s2.wait_for("done", 60)
-        R.check('F2 control: after {"always": false} the same write asks again', card2 is not None)
-    # F2: "always" goes through bool() (web.py:335), so {"always": "false"} remembers the grant for the session
-    f2 = f"{E.prefix}always-string-false.txt"
-    s, card = _card_for_write(T, E, "call_known_f2a", f2)
-    if R.check("card shown for the F2 probe", card is not None, s.events[-3:]):
-        T.post_json("/answer", {"id": card["tool_call_id"], "allow": True, "always": "false"})
-        s.wait_for("done", 60)
-        E.created.add(f2)
-        s2, card2 = _card_for_write(T, E, "call_known_f2b", f2)
-        asked = card2 is not None
-        if asked:
-            T.post_json("/answer", {"id": card2["tool_call_id"], "allow": False})
-        s2.wait_for("done", 60)
-        R.check('F2 after {"always": "false"} the same write still asks (nothing remembered)', asked,
-                "no permission_request: the grant was remembered", known="F2")
+        R.check('{"allow": "false"} does not run the tool', not (E.workdir / refused).exists())
+    if (E.workdir / refused).exists():
+        E.created.add(refused)
+    for label, always in (("false", False), ("the string 'false'", "false")):
+        target = f"{E.prefix}always-{'bool' if always is False else 'string'}-false.txt"
+        s, card = _card_for_write(T, E, f"call_always_{label[:3].strip()}_1", target)
+        if R.check(f"card shown for always={label}", card is not None, s.events[-3:]):
+            T.post_json("/answer", {"id": card["tool_call_id"], "allow": True, "always": always})
+            s.wait_for("done", 60)
+            E.created.add(target)
+            s2, card2 = _card_for_write(T, E, f"call_always_{label[:3].strip()}_2", target)
+            asked_again = card2 is not None
+            if asked_again:
+                T.post_json("/answer", {"id": card2["tool_call_id"], "allow": False})
+            s2.wait_for("done", 60)
+            R.check(f"after always={label} the same write asks again (nothing remembered)", asked_again,
+                    "no permission_request: the grant was remembered")
     with E.stub.lock:
         E.stub.turns.clear()
 
@@ -777,7 +771,7 @@ def main(argv=None) -> int:
     ap.add_argument("--url", help="attach to a running penna web: http://127.0.0.1:<port>/?t=<token>")
     ap.add_argument("--workdir", help="attach mode: the folder that penna web serves (for file checks and teardown)")
     ap.add_argument("--python", default=str(default_python()), help="self-hosted: interpreter that has penna's deps")
-    ap.add_argument("--penna-root", default=str(REPO), help="self-hosted: folder that contains the penna package")
+    ap.add_argument("--penna-root", default=str(REPO / "src"), help="self-hosted: folder that contains the penna package")
     ap.add_argument("--concurrency", type=int, default=16, help="requests per burst")
     ap.add_argument("--start-timeout", type=float, default=90)
     ap.add_argument("--out", default=str(HERE.parent / "out" / "post_deploy_results.json"))
@@ -809,7 +803,7 @@ def main(argv=None) -> int:
             for name in ("race_ask", "race_answer", "stop_cancels_card", "ask_user_answer_shape"):
                 R.skip(name, "model-driven state machine test", why)
         t_edges(R, T, E)
-        t_known_findings(R, T, E)
+        t_security_regressions(R, T, E)
         t_invariants(R, T, E)
     finally:
         teardown = E.teardown()
@@ -820,8 +814,9 @@ def main(argv=None) -> int:
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(out, indent=1, ensure_ascii=False), encoding="utf-8")
     passed = summary["checks"] - summary["failed"] - summary["known_open"]
-    print(f"\n{passed}/{summary['checks']} checks passed, {summary['known_open']} known finding(s) still open "
-          f"(listed below as KNOWN), {summary['skipped']} test(s) skipped; teardown {teardown}; results: {args.out}")
+    open_note = f", {summary['known_open']} known finding(s) still open (listed below as KNOWN)" if summary["known_open"] else ""
+    print(f"\n{passed}/{summary['checks']} checks passed{open_note}, {summary['skipped']} test(s) skipped; "
+          f"teardown {teardown}; results: {args.out}")
     for f in summary["known_open_checks"]:
         print(f"KNOWN:  {f}")
     for f in summary["failed_checks"]:

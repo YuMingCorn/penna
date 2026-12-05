@@ -81,14 +81,14 @@ stateDiagram-v2
 
 | 輸入 | 應有結果 | 實際 | 證據 |
 |---|---|---|---|
-| Running 時再送 `/ask` | 409 | 409 | `web.py:290-291`；部署後測試 `race_ask`，16 個請求同時送出，結果正好 1 個 200、15 個 409 |
-| 同一張卡回答兩次 | 第二次 404 | 404 | `:327-328`（`future.done()`）；`race_answer` 有 16 個同時的回答 |
-| 用確認卡格式回答提問 | 400 | 400 | `:329-332`；`ask_user_answer_shape` |
-| 停止後才回答 | 404 | 404 | `:273` 的 finally 會 pop；`stop_cancels_card` |
-| `{"allow": "false"}`（字串） | 拒絕 | 由 `known_findings` 檢查 | `:334` |
-| `{"always": "false"}` | 不記住 | 由 `known_findings` 檢查 | `:335` |
+| Running 時再送 `/ask` | 409 | 409 | 部署後測試 `race_ask`，16 個請求同時送出，結果正好 1 個 200、15 個 409 |
+| 同一張卡回答兩次 | 第二次 404 | 404 | `race_answer` 有 16 個同時的回答 |
+| 用確認卡格式回答提問 | 400 | 400 | `ask_user_answer_shape` |
+| 停止後才回答 | 404 | 404 | `stop_cancels_card` |
+| `{"allow": "false"}`（字串） | 拒絕 | 拒絕：只有 JSON `true` 才允許 | `security_regressions` |
+| `{"always": "false"}` | 不記住 | 不記住：只有 JSON `true` 才記住 | `security_regressions` |
 
-會不會卡住：這三個欄位都只存在記憶體裡。程序結束後全部消失，不會留下需要回收的中間狀態。卡片和提問各有 600 秒逾時（`:31`），所以 `pending` 和 `questions` 不會永遠留著。
+會不會卡住：這三個欄位都只存在記憶體裡。程序結束後全部消失，不會留下需要回收的中間狀態。卡片和提問各有 600 秒逾時，所以 `pending` 和 `questions` 不會永遠留著。
 
 **B. 背景工作**（`task/runner.py:20-40`）。這裡有明確的轉換表，`check_transition` 遇到非法轉換會丟出 ValueError。
 
@@ -151,7 +151,7 @@ stateDiagram-v2
 | MCP | 預設 30 秒逾時；不會取消伺服器端的呼叫 | 逾時後重新呼叫，可能讓伺服器端執行兩次（**盲區**） |
 | Hooks（`runtime/hooks.py:372-390`） | 不重試；逾時或例外會變成 `HookOutcome(error=...)` | 不會擋下動作 |
 | 稽核紀錄（`runtime/audit.py:120-132`） | 不重試；只回報第一次失敗，之後安靜略過 | 開啟 required 時，**之後**的呼叫會被拒絕，但已經執行的那一次不會撤回 |
-| penna web 上傳（`cli/web.py:249-261`） | 不重試 | 先寫檔，再寫稽核紀錄；寫檔失敗時，只寫了一半的檔案會留下 |
+| penna web 上傳 | 不重試 | 先佔住檔名，再寫稽核紀錄，最後寫內容；任何一步失敗都會刪掉剛建立的檔案 |
 
 ### 1.4 不變量（部署後驗證會檢查的項目）
 
@@ -211,7 +211,7 @@ prefilter.py ──> out/slices.json ──> run_small_llm_audit.py ──> out/
 | `stop_cancels_card` | 非法轉換：停止之後才回答 → 404；工具沒有執行；閒置時 `/stop` 回 `stopped:false`；下一個 `/ask` 可以正常完成 |
 | `ask_user_answer_shape` | 提問只接受 `{id, answer}` 格式 |
 | `boundary_inputs` | 17 種不合法檔名、Content-Length 為 -1 或超過上限、沒有 body、壞掉的 JSON、無效的 UTF-8、路徑穿越下載、deny 規則；另有兩項正向對照（Unicode 檔名、會被裁掉的前後空白） |
-| `known_findings` | 已知、尚未修好的發現所對應的安全行為，編號 F1–F5；每一項檢查什麼寫在 `scripts/post_deploy_verify.py` 的 `t_known_findings`。失敗時標成 `KNOWN Fn`，預設不影響 exit code，`--strict` 時才算失敗 |
+| `security_regressions` | 曾經漏掉的輸入現在都要被擋下：不合法的 Content-Length、分塊上傳、壞 token 加上沒送完的大 body、壞掉的請求目標、裝置名稱、deny 規則，以及字串形式的 `allow` 與 `always`。每一項檢查什麼寫在 `scripts/post_deploy_verify.py` 的 `t_security_regressions`。檢查可以標成已知未修（`known`）：失敗時顯示 `KNOWN`，預設不影響 exit code，`--strict` 時才算失敗 |
 | `post_burst_invariants` | I7 |
 
 輸出：終端機摘要，加上 `out/post_deploy_results.json`（每項檢查的 ok、detail 與 known 欄位，以及 teardown 結果；有失敗時附上 penna web 輸出的最後一段）。所有檢查都通過時 exit 0，否則 exit 1。
@@ -221,7 +221,7 @@ prefilter.py ──> out/slices.json ──> run_small_llm_audit.py ──> out/
 - **跨程序的競態**（`settings.local.json`、`trust.json`、任務清單）：部署後驗證只測一個 penna web 程序，沒有同時啟動兩個 penna 去寫同一個 `settings.local.json` 或 `trust.json`。
 - **管理員設定檔**：`auditLog` 只能放在系統路徑 `C:\ProgramData\penna\managed-settings.json`。這個工具不會寫入系統路徑，所以稽核寫入失敗的情況只有靜態確認。
 - **真實模型的行為**：自架模式使用假模型，所以測的是 penna web 的協定與狀態機，不測模型會不會亂呼叫工具。
-- **附掛模式**看不到伺服器內部，所以跳過 4 個需要假模型的測試，也跳過需要假模型的已知發現檢查（F1–F3）。
+- **附掛模式**看不到伺服器內部，所以跳過 4 個需要假模型的測試，也跳過 `security_regressions` 裡需要假模型的檢查（deny 規則、字串形式的 `allow` 與 `always`）。
 - **MCP 伺服器在逾時後是否還在執行**、**hook 指令是否冪等**：這兩項取決於使用者自己設定的外部程式。
 - **Grounding Gate 的限制**：它只擋得住捏造的引文，擋不住推論錯誤；也可能讓一段真實、但與結論無關的引文通過。
 - **作業系統差異**：上標數字的裝置名稱（`COM¹` 這類）只在 Windows 上是保留名稱；CRLF 換行（`tools/files.py:99` 用文字模式寫檔）也只在 Windows 上出現，測試比對前已經先正規化。
