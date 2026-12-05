@@ -8,6 +8,7 @@ from rich.table import Table
 from rich.text import Text
 
 from ..cli.render import kv_table, safe
+from ..context.config import mask_url_password
 from .quill import quill
 from .theme import current_theme
 
@@ -76,7 +77,7 @@ def welcome(*, encoding: str | None = "utf-8", version: str, model: str, base_ur
     rows: list[tuple[str, str | Text]] = [
         ("模型", Text(model, style="bold")),
         ("Shell", Text(shell, style=t.highlight_fg) if shell else ""),
-        ("服務", Text(base_url, style="#94a3b8")),
+        ("服務", Text(mask_url_password(base_url), style="#94a3b8")),
         ("上下文", ctx_val),
         ("工作目錄", Text(workdir, style=t.secondary)),
         ("權限模式", Text(mode, style=_MODE_STYLES.get(mode, f"bold {border}"))),

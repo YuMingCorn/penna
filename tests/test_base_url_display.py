@@ -95,7 +95,6 @@ async def test_model_add_and_route_mask_the_address(tmp_path, monkeypatch):
     assert_masked(printed(app))
 
 
-@pytest.mark.xfail(strict=True, reason="cli/banner.py prints the endpoint address unmasked")
 def test_the_welcome_banner_masks_the_address():
     console = Console(file=io.StringIO(), width=200, force_terminal=False)
     console.print(welcome(version="1", model="m", base_url=SECRET_URL, context_tokens=1000, workdir="w",
@@ -103,7 +102,6 @@ def test_the_welcome_banner_masks_the_address():
     assert_masked(console.file.getvalue())
 
 
-@pytest.mark.xfail(strict=True, reason="cli/views.py status_view prints the endpoint address unmasked")
 def test_the_status_view_masks_the_address(tmp_path):
     app, console = make_plain_app(tmp_path)
     app.cfg.base_url = SECRET_URL

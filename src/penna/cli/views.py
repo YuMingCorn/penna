@@ -16,6 +16,7 @@ from rich.console import Console, Group, RenderableType
 from rich.text import Text
 
 from ..context.compact import estimate_text, estimate_tokens
+from ..context.config import mask_url_password
 from ..context.session import sessions_dir
 from ..model.dialect import WindowFact
 from ..runtime.agent import Agent
@@ -96,7 +97,7 @@ def status_view(app: App, c: Console) -> list[RenderableType]:
     rows = [
         ("版本", f"penna {__version__}"),
         ("模型", agent.scope.model.name or "(未設定)"),
-        ("服務位址", str(client.base_url) if client else str(getattr(app.cfg, "base_url", ""))),
+        ("服務位址", mask_url_password(str(client.base_url) if client else str(getattr(app.cfg, "base_url", "")))),
         ("權限模式", agent.config.mode),
         ("工作目錄", str(agent.scope.workdir)),
         ("對話", f"{agent.scope.session.id}（{len(agent.scope.session.messages)} 則訊息）"),
