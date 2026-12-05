@@ -6,7 +6,8 @@
   畫面又看到最後一列時自動貼回底部。檢視、捲動與改寬的成本只和畫面高度有關，和歷史長度無關。
 - 重繪節奏：閒置時一幀都不畫；輸出（write）觸發的重繪合併成最多約每 FRAME_S 一幀；按鍵、捲動、詢問立刻重繪；
   請求執行中由狀態計時器每 TICK_S 看一次狀態列，變了才重繪（細節在 FullScreen 的「重繪節奏」一節）。
-- 輸入框一直可以打字：請求跑到一半送出的文字進 InputRouter 的佇列，成為中途指示。
+- 輸入框一直可以打字：請求跑到一半送出的文字進 InputRouter 的佇列，成為中途指示。排著的行畫在輸入框正上方，
+  輸入框是空的時候按 ↑ 取回最後送出的那一行（預覽與取回都讀 InputRouter 的同一份佇列，見 waiting、take_back）。
 - 詢問（ask_text / ask_choice）是輸入框的另一個狀態。開啟時先收起草稿；之後要先停手 guard_s 秒，
   Enter 與選項鍵才算數（每吞掉一個鍵就重新計時），避免正在打的字誤按到「允許」。
 """
@@ -73,6 +74,8 @@ TICK_S = 0.2            # 狀態計時器：請求執行中，每隔這麼久看
 IDLE_POLL_S = 0.5       # 狀態計時器：閒置時每隔這麼久只看一眼「有沒有請求開始」（不算狀態列、不重繪）
 BUSY_LINGER_S = 1.0     # 最後一次寫入之後仍當作忙碌的時間：輸出停了之後的 token 用量等狀態還會再變一下
 WHEEL_ROWS = 3
+WAITING_SHOWN = 2       # 輸入框上方的排隊預覽最多逐則列幾則，其餘合成一列「+N 則待送」
+MUTED = "fg:#9ca3af"
 HINT = "Enter 送出 · Esc Enter 換行 · PgUp/PgDn 捲動 · Shift+Tab 模式 · Ctrl-C 中斷 · Ctrl-D 離開"
 
 
@@ -97,6 +100,27 @@ def wrap_fragments(frags: Fragments, width: int) -> list[Fragments]:
         if start < len(text):
             row.append((style, text[start:]))
     rows.append(row)
+    return rows
+
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _fit_row(text: str, width: int) -> Fragments:
+    """一列文字截成不超過 width 格：換行顯示成 ⏎；太長就在後面放 …，全形字不會被切成兩半。"""
+    frags: Fragments = [(MUTED, _CONTROL_CHARS.sub(" ", text.replace("\r\n", "⏎").replace("\n", "⏎")))]
+    if len(wrap_fragments(frags, width)) == 1:
+        return frags
+    return wrap_fragments(frags, width - 1)[0] + [(MUTED, "…")]
+
+
+def waiting_rows(lines: list[str], commands: list[str], width: int) -> list[Fragments]:
+    """輸入框上方的排隊預覽：先列要注入模型的行，再列請求結束後要執行的斜線指令，各依處理順序；
+    前 WAITING_SHOWN 則各佔一列，其餘合成一列。全空時沒有列。"""
+    items = [("待送", text) for text in lines] + [("待執行", text) for text in commands]
+    rows = [_fit_row(f"↳ {label}：{text}", width) for label, text in items[:WAITING_SHOWN]]
+    if len(items) > WAITING_SHOWN:
+        rows.append([(MUTED, f"↳ +{len(items) - WAITING_SHOWN} 則待送")])
     return rows
 
 
@@ -417,6 +441,20 @@ class _OutputControl(UIControl):
         return NotImplemented
 
 
+class _WaitingControl(UIControl):
+    """輸入框上方的排隊預覽：要知道有多寬才截得準，所以和 _OutputControl 一樣自己決定每一列。"""
+
+    def __init__(self, screen: FullScreen) -> None:
+        self.screen = screen
+
+    def preferred_height(self, width, max_available_height, wrap_lines, get_line_prefix) -> int:
+        return len(waiting_rows(*self.screen.waiting(), width))
+
+    def create_content(self, width: int, height: int) -> UIContent:
+        rows = waiting_rows(*self.screen.waiting(), width)
+        return UIContent(get_line=lambda i: rows[i], line_count=len(rows))
+
+
 @dataclass
 class _Question:
     """輸入框正在回答的問題。choices 為空表示自由文字。"""
@@ -466,6 +504,10 @@ class FullScreen:
         self._pending: list[str | None] = []
         self.on_interrupt: Callable[[], bool] | None = None
         self.on_cycle_mode: Callable[[], str] | None = None
+        # InputRouter.attach_screen 接上：waiting 回傳 (排著要注入模型的行, 排著要執行的斜線指令)；take_back 把最後送出的一行
+        # 交還（沒有就 None）。還沒接上就是空的
+        self.waiting: Callable[[], tuple[list[str], list[str]]] = lambda: ([], [])
+        self.take_back: Callable[[], str | None] = lambda: None
         # 現在送出的這一行算不算「主提示送出」。請求執行中打的是中途插話，不進輸入歷史（amain 接上「沒有請求在跑」）
         self.records_history: Callable[[], bool] = lambda: True
         self.guard_s = guard_s
@@ -512,6 +554,7 @@ class FullScreen:
             ConditionalContainer(Window(FormattedTextControl(self._choice_fragments), dont_extend_height=True,
                                         wrap_lines=True),
                                  filter=Condition(lambda: self.question is not None and bool(self.question.choices))),
+            Window(_WaitingControl(self), dont_extend_height=True),     # 沒有人排隊時高度是 0
             self.input_area,
             search,
             Window(FormattedTextControl(self._status_fragments), height=1),
@@ -830,6 +873,18 @@ class FullScreen:
                 buf.delete(1)
             else:
                 self._deliver(None)
+
+        @kb.add("up", filter=~asking & ~paneling & ~is_searching)
+        def _pull_back(event):
+            """輸入框是空的、又有行在排隊：最後送出的那一行回到輸入框，游標在最後。其餘情況照原本的 ↑（歷史、游標上移）。"""
+            buf = self.input_area.buffer
+            line = None if buf.text else self.take_back()
+            if line is None:
+                buf.auto_up(count=event.arg)
+                return
+            buf.document = Document(line)
+            from rich.text import Text
+            self.console.print(Text("· 已取回排隊中的一則輸入（沒有送出）", style="dim"), soft_wrap=True)
 
         @kb.add("up", filter=picking)
         def _up(event):

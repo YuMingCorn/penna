@@ -139,6 +139,42 @@ def _match_choice(raw: str, choices: list[Choice], *, default: str | None, allow
     return None
 
 
+class WaitingLines(asyncio.Queue):
+    """排隊等著送出的輸入，None 是輸入結束的記號。InputRouter.prompts 就是它：全螢幕的預覽、↑ 取回、
+    drain_steer 讀的是同一份，所以畫面上看到的就是會送出去的，沒有第二份可以對不上。每次增減都呼叫 on_change。"""
+
+    def __init__(self, on_change: Callable[[], None] | None = None) -> None:
+        super().__init__()
+        self._on_change = on_change
+
+    def _changed(self) -> None:
+        if self._on_change is not None:
+            self._on_change()
+
+    def _put(self, item: str | None) -> None:
+        super()._put(item)
+        self._changed()
+
+    def _get(self) -> str | None:
+        item = super()._get()
+        self._changed()
+        return item
+
+    def snapshot(self) -> list[str]:
+        """目前排著的行，依送出順序，不含輸入結束的記號。"""
+        return [line for line in self._queue if line is not None]
+
+    def pop_last(self) -> str | None:
+        """取走最後送出的一行；輸入結束的記號留在原處（主迴圈照常結束）。沒有行就回傳 None。"""
+        for i in range(len(self._queue) - 1, -1, -1):
+            line = self._queue[i]
+            if line is not None:
+                del self._queue[i]
+                self._changed()
+                return line
+        return None
+
+
 class InputRouter:
     """唯一讀 stdin 的地方。
 
@@ -166,7 +202,7 @@ class InputRouter:
         self.workdir = Path(workdir) if workdir is not None else Path.cwd()
         self.on_cycle_mode: Callable[[], str] | None = None   # Shift+Tab：切換權限模式，回傳要顯示的文字（在事件迴圈執行緒呼叫）
         self._toolbar_text = ""
-        self.prompts: asyncio.Queue[str | None] = asyncio.Queue()
+        self.prompts = WaitingLines(self._waiting_changed)
         self._waiters: list[asyncio.Future[str]] = []
         self._held: list[str] = []   # 中途打的斜線指令：先收著，等這次請求結束再執行
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -216,6 +252,8 @@ class InputRouter:
         screen.on_submit = self._deliver
         screen.on_interrupt = lambda: bool(self.on_interrupt is not None and self.on_interrupt())
         screen.on_cycle_mode = lambda: str(self.on_cycle_mode() or "") if self.on_cycle_mode is not None else ""
+        screen.waiting = self.waiting
+        screen.take_back = self.take_back
         for line in screen.take_pending():   # 啟動期間（接上之前）打的行與 Ctrl-D：照順序進佇列，就像接上之後才打的
             self._deliver(line)
 
@@ -844,6 +882,28 @@ class InputRouter:
     def take_held(self) -> list[str]:
         """取出跑到一半時打進來的斜線指令（這次請求結束後依序執行）。"""
         out, self._held = self._held, []
+        self._waiting_changed()
         return out
 
     pop_held = take_held
+
+    def waiting(self) -> tuple[list[str], list[str]]:
+        """還在排隊的輸入，全螢幕的預覽畫的就是它：(下一輪注入模型的行, 請求結束後執行的斜線指令)，各依處理順序。
+        已收進 _held 的指令比佇列裡的都早打，所以排在前面。"""
+        lines: list[str] = []
+        commands = list(self._held)
+        for line in self.prompts.snapshot():
+            line = line.strip()
+            if line.startswith("/"):
+                commands.append(line)
+            elif line:
+                lines.append(line)
+        return lines, commands
+
+    def take_back(self) -> str | None:
+        """↑ 取回：最後送出、還沒被讀走的一行離開佇列，由呼叫端放回輸入框。已收進 _held 的指令不取。"""
+        return self.prompts.pop_last()
+
+    def _waiting_changed(self) -> None:
+        if self.screen is not None:
+            self.screen.app.invalidate()

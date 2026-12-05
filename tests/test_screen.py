@@ -97,7 +97,7 @@ class Harness:
         self._pipe = create_pipe_input()
         self.inp = self._pipe.__enter__()
         self.screen = FullScreen(commands=[("/help", "說明")], workdir=tmp_path, input=self.inp,
-                                 output=DummyOutput(), guard_s=kw.pop("guard_s", 0), **kw)
+                                 output=kw.pop("output", None) or DummyOutput(), guard_s=kw.pop("guard_s", 0), **kw)
         self.router = InputRouter(None, workdir=tmp_path)
         self.router.attach_screen(self.screen)
         self.task: asyncio.Task | None = None
