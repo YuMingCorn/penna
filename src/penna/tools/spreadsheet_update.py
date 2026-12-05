@@ -17,7 +17,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from .base import Tool, ToolContext, _async, obj, resolve_path
-from .documents import MAX_XML_BYTES, DocumentError, _col_index, _col_name, _date_styles, _local, _rel_id, _rels, _xml
+from .documents import MAX_PACKAGE_BYTES, MAX_XML_BYTES, DocumentError, _col_index, _col_name, _date_styles, _local, _rel_id, _rels, _xml
 from .spreadsheet import (APPLICATION, _DATE, _EXACT_DIGITS, _MAX_COLS, _MAX_ROWS, _XML_ILLEGAL, SpreadsheetError,
                           _check_formula, _date_serial, made_by_penna, write_zip)
 
@@ -412,6 +412,8 @@ def update_workbook(source: Path, target: Path, cells: list, append: list) -> li
             raise SpreadsheetError("not an Excel workbook (xl/workbook.xml missing)")
         if any(i.file_size > MAX_XML_BYTES for i in infos if i.filename.endswith(".xml")):
             raise SpreadsheetError("a part of this workbook is too large to patch")
+        if sum(i.file_size for i in infos) > MAX_PACKAGE_BYTES:
+            raise SpreadsheetError("this workbook is too large to patch")
         book = _xml(zf, "xl/workbook.xml")
         rels = _rels(zf, "xl/workbook.xml")
         sheet_parts = {el.get("name", ""): rels.get(_rel_id(el), "") for el in book.iter() if _local(el.tag) == "sheet"}

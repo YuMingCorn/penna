@@ -16,6 +16,8 @@ from typing import Callable, Iterator
 from xml.etree import ElementTree as ET
 
 MAX_XML_BYTES = 32 * 1024 * 1024
+MAX_PACKAGE_BYTES = 256 * 1024 * 1024
+EXCEL_MAX_COLUMNS = 16_384
 MAX_LINES = 200_000
 
 LEGACY_FORMATS = {
@@ -136,6 +138,11 @@ def _col_index(ref: str) -> int:
     return n
 
 
+def _cell_column(ref: str, filled: int) -> int:
+    col = _col_index(ref)
+    return col if 0 < col <= EXCEL_MAX_COLUMNS else filled + 1
+
+
 def _col_name(index: int) -> str:
     name = ""
     while index:
@@ -221,7 +228,7 @@ def _sheet_rows(zf: zipfile.ZipFile, part: str, strings: list[str], dates: set[i
             for c in el:
                 if _local(c.tag) != "c":
                     continue
-                col = _col_index(c.get("r", "")) or len(cells) + 1
+                col = _cell_column(c.get("r", ""), len(cells))
                 value = _cell_value(c, strings, dates, date1904)
                 if value:
                     cells.extend([""] * (col - 1 - len(cells)))
