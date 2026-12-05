@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
-from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import MISSING, Field, dataclass, field, fields, replace
 from enum import Enum
 from pathlib import Path
@@ -125,6 +125,17 @@ class RunConfig:
             raise ValueError(f"token_budget must be >= 1 or 'auto', got {self.token_budget}")
 
 
+async def run_all_then_raise_first_failure(closers: Iterable[Callable[[], Awaitable[None]]]) -> None:
+    failures: list[BaseException] = []
+    for close in closers:
+        try:
+            await close()
+        except BaseException as exc:  # noqa: BLE001
+            failures.append(exc)
+    if failures:
+        raise failures[0]
+
+
 @dataclass(eq=False)
 class RuntimeServices:
     """整棵 agent 樹共用的基礎設施。派生的 agent 拿到同一個物件，所以每個欄位都是 INHERIT。"""
@@ -154,14 +165,13 @@ class RuntimeServices:
 
     async def aclose(self) -> None:
         """釋放資源：瀏覽器、MCP 伺服器、背景任務、模型池的背景再探測、背景工作。"""
-        if self.browser is not None:
-            await self.browser.close()
-        if self.mcp is not None:
-            await self.mcp.close_all()
-        await self.background_tasks.shutdown()
-        if self.model_pool is not None:
-            await self.model_pool.aclose()
-        await self.jobs.shutdown()
+        await run_all_then_raise_first_failure([
+            *([self.browser.close] if self.browser is not None else []),
+            *([self.mcp.close_all] if self.mcp is not None else []),
+            self.background_tasks.shutdown,
+            *([self.model_pool.aclose] if self.model_pool is not None else []),
+            self.jobs.shutdown,
+        ])
 
 
 @dataclass(eq=False)
