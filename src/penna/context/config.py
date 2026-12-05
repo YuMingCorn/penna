@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, NamedTuple
 
@@ -238,6 +238,20 @@ def env_bool(name: str, default: bool) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+# 單純「環境變數 -> 同名欄位」的設定（型別和預設值看 Config 欄位）；留成字面字串，grep 和 envscan 才找得到每個名稱
+_ENV_NAMES = {
+    "max_query_tokens": "AGENT_MAX_QUERY_TOKENS", "instruction_max_chars": "AGENT_INSTRUCTION_MAX_CHARS",
+    "team_memory": "AGENT_TEAM_MEMORY", "memory_daily_log": "AGENT_MEMORY_DAILY_LOG", "task_list": "AGENT_TASK_LIST",
+    "subagent_max_turns": "AGENT_SUBAGENT_MAX_TURNS", "browser": "AGENT_BROWSER", "browser_headless": "AGENT_BROWSER_HEADLESS",
+    "history_size": "AGENT_HISTORY_SIZE", "worktrees": "AGENT_WORKTREES", "classifier_model": "AGENT_CLASSIFIER_MODEL",
+    "classifier_timeout": "AGENT_CLASSIFIER_TIMEOUT", "classifier_fail_limit": "AGENT_CLASSIFIER_FAIL_LIMIT",
+    "classifier_retry_after": "AGENT_CLASSIFIER_RETRY_AFTER", "compact_keep_recent": "AGENT_COMPACT_KEEP_RECENT",
+    "compact_threshold": "AGENT_COMPACT_THRESHOLD", "compact_clear_ratio": "AGENT_COMPACT_CLEAR_RATIO",
+    "repetition_max_repeats": "AGENT_REPETITION_MAX_REPEATS", "repetition_max_chars": "AGENT_REPETITION_MAX_CHARS",
+}
+_ENV_READERS = {bool: env_bool, int: env_int, float: env_float, str: env_str}
+
+
 @dataclass
 class Config:
     base_url: str
@@ -307,32 +321,15 @@ class Config:
             context_tokens=env_int("AGENT_CONTEXT_TOKENS", DEFAULT_CONTEXT_TOKENS),
             max_turns=env_int("AGENT_MAX_TURNS", 100),
             max_concurrent_model_calls=env_int("AGENT_MAX_CONCURRENT_MODEL_CALLS", 0) or None,
-            max_query_tokens=env_int("AGENT_MAX_QUERY_TOKENS", 0),
-            instruction_max_chars=env_int("AGENT_INSTRUCTION_MAX_CHARS", 12_000),
             auto_memory=not env_bool("PENNA_DISABLE_AUTO_MEMORY", False),
-            team_memory=env_bool("AGENT_TEAM_MEMORY", False),
-            memory_daily_log=env_bool("AGENT_MEMORY_DAILY_LOG", False),
-            task_list=env_str("AGENT_TASK_LIST", "default"),
-            subagent_max_turns=env_int("AGENT_SUBAGENT_MAX_TURNS", 50),
-            browser=env_bool("AGENT_BROWSER", True),
-            browser_headless=env_bool("AGENT_BROWSER_HEADLESS", True),
-            history_size=env_int("AGENT_HISTORY_SIZE", 100),
-            worktrees=env_bool("AGENT_WORKTREES", True),
-            classifier_model=env_str("AGENT_CLASSIFIER_MODEL"),
-            classifier_timeout=env_float("AGENT_CLASSIFIER_TIMEOUT", 60.0),
-            classifier_fail_limit=env_int("AGENT_CLASSIFIER_FAIL_LIMIT", 2),
-            classifier_retry_after=env_float("AGENT_CLASSIFIER_RETRY_AFTER", 60.0),
-            compact_keep_recent=env_int("AGENT_COMPACT_KEEP_RECENT", 2),
-            compact_threshold=env_float("AGENT_COMPACT_THRESHOLD", 0.8),
-            compact_clear_ratio=env_float("AGENT_COMPACT_CLEAR_RATIO", 0.5),
-            repetition_max_repeats=env_int("AGENT_REPETITION_MAX_REPEATS", 4),
-            repetition_max_chars=env_int("AGENT_REPETITION_MAX_CHARS", 32_000),
             # 明確設成空值（AGENT_LANGUAGE=）= 關閉語言區塊；完全沒設過才用預設值
             language=(os.environ.get("AGENT_LANGUAGE", DEFAULT_LANGUAGE).strip()
                       if "AGENT_LANGUAGE" in os.environ else DEFAULT_LANGUAGE),
             profile=env_str("AGENT_PROFILE", "coding").lower() if env_str("AGENT_PROFILE").lower() in PROFILE_NAMES
             else "coding",
         )
+        defaults = {f.name: f.default for f in fields(cls)}   # 其餘欄位：型別與預設值取自 dataclass 欄位的預設值
+        values.update({name: _ENV_READERS[type(defaults[name])](env, defaults[name]) for name, env in _ENV_NAMES.items()})
         values.update(_sampling_from_env())
         # .env.example 把 AGENT_CONTEXT_TOKENS 設成預設值：等於預設值的不算使用者明確設的視窗，否則 penna --init 之後永遠不警告
         values.update(engine=env_str("AGENT_ENGINE", "auto"),
