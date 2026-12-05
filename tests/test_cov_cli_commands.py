@@ -1182,6 +1182,16 @@ async def test_single_shot_exit_0_on_end_turn(isolated_env):
 
 
 @pytest.mark.asyncio
+async def test_single_shot_runs_in_a_process_without_stdin(isolated_env, monkeypatch):
+    """沒有 stdin 串流的行程（sys.stdin 是 None）：-p 照常執行，不因為啟動時查 isatty 而當掉。"""
+    monkeypatch.setattr(sys, "stdin", None)
+    code, hits = await _amain_with_stub(
+        isolated_env, {("POST", "/v1/chat/completions"): (200, _sse("好的"))}, "--trust")
+    assert code == 0
+    assert ("POST", "/v1/chat/completions") in hits
+
+
+@pytest.mark.asyncio
 async def test_single_shot_untrusted_folder_runs_restricted_instead_of_exiting(isolated_env, capsys):
     """沒信任的資料夾不再 exit 1：專案那個會擋住結束（on_stop）的 hook 被略過，penna 照常回答（和下一個測試對照）。"""
     work = isolated_env

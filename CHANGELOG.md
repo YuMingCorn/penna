@@ -13,6 +13,10 @@
 - 0.0.26、0.0.28、0.0.30 沒有發佈。這三個號碼在開發中途重新編號時跳過，主線上沒有對應的 commit。
 - 0.0.0 以前是改名前的 giga 時期，不在這份紀錄裡。
 
+## 0.0.54
+
+- 啟動階段 0 快路徑：penna --version 不建 argparse、不匯入權限引擎；新增 cli/bootstrap 啟動檢查點（PENNA_PROFILE_STARTUP=1 印出每段耗時）
+
 ## 0.0.53
 
 - 新增 scripts/bench_session.py：固定 6 回合腳本量測本機模型每次呼叫實際多算的提示 token（含快取重置歸因）與 tests/fixtures/bench_repo；不改 penna 的行為

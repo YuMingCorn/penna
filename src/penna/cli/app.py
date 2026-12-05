@@ -20,6 +20,7 @@ from rich.text import Text
 
 from .. import __version__
 from . import parse_args
+from .bootstrap import BootstrapState
 from ..runtime import events as ev
 from ..cli.banner import print_welcome
 from ..cli.commands import (COMMANDS, App, dispatch, refresh_project, repetition_config,
@@ -480,13 +481,15 @@ async def settle_other_nodes(agent: Agent) -> None:
         await pool.settle(lead=agent.scope.model)
 
 
-async def amain(argv=None) -> int:
+async def amain(argv=None, *, boot: BootstrapState | None = None) -> int:
+    boot = boot if boot is not None else BootstrapState.start()   # 測試直接呼叫 amain 時沒有人傳進來
     args = parse_args(argv)
     setup_windows_console()
     if args.web and args.prompt:
         raise SystemExit("penna web 不能和 -p 一起用")
     json_out = bool(args.prompt) and args.output_format != "text"
     console = Console(highlight=False, stderr=json_out)
+    boot.mark("args_parsed")
     if args.init:
         path, created = init_user_env()
         console.print(f"{'已建立' if created else '已存在，未覆寫'}：{path}")
@@ -495,9 +498,12 @@ async def amain(argv=None) -> int:
     target_workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
     # -p、web 與 stdin 不是終端機時沒有人可以問：通知印在 stderr（-p 的 text 模式 stdout 是給回答的）
     non_interactive = bool(args.prompt or args.web) or not sys.stdin.isatty()
+    boot.workdir = target_workdir
+    boot.stdin_tty, boot.stdout_tty = (bool(s and s.isatty()) for s in (sys.stdin, sys.stdout))   # 串流可能是 None（沒有 stdin 的行程）
     decision = ensure_workspace_trust(target_workdir, Console(highlight=False, stderr=True) if non_interactive
                                       else console, explicit_trust=bool(args.trust), interactive=not non_interactive)
     args.restricted = decision.restricted   # 受限不是離開：build() 略過專案的 hook、MCP 伺服器與端點設定
+    boot.mark("trust_checked")
     if args.shortcut:
         if not args.web:
             raise SystemExit("--shortcut 要和 penna web 一起用：penna web --shortcut")
@@ -523,6 +529,7 @@ async def amain(argv=None) -> int:
     except (FileNotFoundError, ValueError) as e:
         console.print(Text(str(e), style="red"))
         return 2
+    boot.mark("agent_built")
     if args.subcommand:
         agent.scope.session.persist = False   # penna config / skills 是一次性指令，不屬於任何一次執行：不建對話存檔，也沒有 trace 可寫
         app = App(console=console, agent=agent, renderer=Renderer(console), cfg=cfg)
@@ -539,6 +546,9 @@ async def amain(argv=None) -> int:
         router.attach_screen(screen)   # 先接上再開畫面：啟動中送出的那一行也進得了佇列
         screen.records_history = lambda: interrupter.request is None   # 請求執行中送出的是插話，不記進輸入歷史
     screen_task = asyncio.create_task(screen.run()) if screen is not None else None
+    if screen is not None:
+        boot.mark("screen_opened")
+        boot.mark_first_frame(screen.app.after_render)
     try:
         name, _, _ = await asyncio.gather(agent.scope.model.resolve_name(), agent.scope.model.probe_context_window(),
                                           settle_other_nodes(agent))
@@ -737,8 +747,8 @@ async def amain(argv=None) -> int:
     return 0
 
 
-def main(argv=None) -> None:
+def main(argv=None, *, boot: BootstrapState | None = None) -> None:
     try:
-        sys.exit(asyncio.run(amain(argv)))
+        sys.exit(asyncio.run(amain(argv, boot=boot)))
     except KeyboardInterrupt:
         sys.exit(130)

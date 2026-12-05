@@ -17,6 +17,7 @@ from prompt_toolkit.output import DummyOutput
 from rich.text import Text
 
 from penna.cli import app as cli_app
+from penna.cli.bootstrap import BootstrapState
 from penna.cli.input_layer import Choice, InputRouter
 from penna.cli.screen import FullScreen, Transcript, wrap_fragments
 from penna.runtime import events as ev
@@ -354,13 +355,17 @@ async def test_cli_runs_a_prompt_in_fullscreen(tmp_path, monkeypatch):
             return made[0]
 
         monkeypatch.setattr(cli_app, "open_screen", _open)
+        boot = BootstrapState.start()
         inp.send_text("hello\r\x04")
-        rc = await asyncio.wait_for(cli_app.amain(["--workdir", str(tmp_path), "--trust", "--tui"]), 30)
+        rc = await asyncio.wait_for(cli_app.amain(["--workdir", str(tmp_path), "--trust", "--tui"], boot=boot), 30)
 
     assert rc == 0
     text = transcript_text(made[0])
     assert "> hello" in text and "hi from fullscreen" in text
     assert made[0].status_fn is not None and made[0].closed
+    assert [n for n, _ in boot.marks] == ["cli_imported", "args_parsed", "trust_checked", "agent_built",
+                                           "screen_opened", "first_frame"]
+    assert boot.workdir == tmp_path.resolve()
 
 
 def test_wants_fullscreen_is_default_on_a_terminal(monkeypatch):

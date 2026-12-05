@@ -62,11 +62,10 @@ from .bash_policy import (
     runs_other_commands,
     split_words,
 )
+from .modes import MODE_ALIASES, MODES
 
 Verdict = Literal["allow", "ask", "deny"]
 NO_ALWAYS_KINDS = {"git_merge"}
-MODES = ("default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto")
-MODE_ALIASES = {"bypass": "bypassPermissions"}
 MODE_LABELS: dict[str, str] = {
     "default": "標準互動模式。使用者逐一批准每個操作。",
     "acceptEdits": "檔案編輯自動批准（.git、.agent（worktrees 與 plans 除外）、.env、AGENTS.md 除外）；其他所有變更操作需提示。",

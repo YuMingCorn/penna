@@ -1,15 +1,24 @@
 """penna.cli subpackage：penna 指令的進入點。
 
-`--help` 與 `--version` 只需要參數解析，在這裡直接回答；其他情況才匯入完整的 cli.app（rich、agent 迴圈、httpx…）。
+`penna --version` 不建 argparse，`--help` 只需要參數解析，都在這裡直接回答；其他情況才匯入完整的 cli.app
+（rich、agent 迴圈、httpx…）。所以這個檔案的頂層只匯入 sys、os、time 與權限模式名稱表：
+argparse、pathlib、dataclasses 各要 10 毫秒以上，用到才在函式裡匯入。
 """
 
 from __future__ import annotations
 
-import argparse
+import os
 import sys
+import time
+
+_IMPORTED_AT = time.perf_counter()   # 啟動檢查點的第一點（cli/bootstrap.py）：越早記越準，放在其他 penna 匯入之前
 
 from .. import __version__
-from ..permission.engine import MODE_ALIASES, MODES
+from ..permission.modes import MODE_ALIASES, MODES
+
+TYPE_CHECKING = False   # 不為了這個旗標匯入 typing（約 6 毫秒）：型別檢查器認得這個名稱
+if TYPE_CHECKING:
+    import argparse
 
 __all__ = ["main", "parse_args"]
 
@@ -18,6 +27,8 @@ OUTPUT_FORMATS = ("text", "json", "stream-json")
 
 
 def parse_args(argv=None) -> argparse.Namespace:
+    import argparse
+
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw and raw[0].lower() == "setup":
         raw = ["--init", *raw[1:]]
@@ -71,6 +82,9 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 def main(argv=None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
+    if args == ["--version"]:   # 階段 0 的快路徑：不建 argparse，輸出與 argparse 的 version 動作一樣
+        print(f"penna {__version__}")
+        raise SystemExit(0)
     if {"-h", "--help", "--version"} & set(args):
         if sys.platform == "win32":   # 和 cli.app 的 setup_windows_console 一樣輸出 UTF-8；不然接到管線時是 cp950
             for stream in (sys.stdout, sys.stderr):
@@ -82,6 +96,15 @@ def main(argv=None) -> None:
     if args and args[0].lower() == "admin":   # 不連線模型、不需要信任資料夾
         from .admin import main as admin_main
         raise SystemExit(admin_main(args[1:]))
+    from .bootstrap import BootstrapState
+
+    boot = BootstrapState.start(_IMPORTED_AT)
     from .app import main as run
 
-    run(args)
+    boot.mark("app_imported")
+    try:
+        run(args, boot=boot)
+    finally:   # app.main 一律以 sys.exit 離開，所以印在 finally；全螢幕這時已經關了，表不會混進對話紀錄
+        if os.environ.get("PENNA_PROFILE_STARTUP") == "1":
+            boot.mark("exit")
+            print(boot.report(), file=sys.__stderr__)
