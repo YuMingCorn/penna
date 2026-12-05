@@ -4,9 +4,9 @@
 
 先講結論：十個子系統裡，八個有直接對應，Coordinator 只有部分對應，Plugins 沒有對應。penna 另外有四個子系統不在這張表裡：模型、介面、設定、執行紀錄。
 
-文中的數字都是 0.0.73 實測的結果，量測方法見最後一節。數字會隨版本改變，要以重新量測的結果為準。
+文中的數字都是 0.0.193 實測的結果，量測方法見最後一節。數字會隨版本改變，要以重新量測的結果為準。
 
-想看一次請求怎麼依序經過這些子系統，請看教學頁 [penna 整體架構](penna-architecture-six-subsystems.html)。它一張一張加上子系統的圖，並附一次真實執行的輸出。
+想看一次請求怎麼依序經過這些子系統，請看教學頁 [penna 整體架構](penna-architecture-six-subsystems.html)。它一張一張加上子系統的圖，並附一次真實執行的輸出。想知道程式碼該從哪裡讀起，請看 [架構導讀](penna-architecture.zh-TW.md)。
 
 ## 1. 對照總表
 
@@ -50,9 +50,9 @@
 
 和常見描述的差異：
 
-- 每件事都有硬上限，而且不能設成無限（`runtime/limits.py`）。預設是：同時 8 個工具；每個工具 120 秒；每個 agent 同時 4 個前景子 agent；每個請求最多 16 個子 agent，深度 3 層；每個請求最多 100 輪；token 預算是模型視窗 × 100，整棵 agent 樹共用。
+- 每件事都有硬上限，而且不能設成無限（`runtime/limits.py`）。預設是：同時 8 個工具；每個工具 120 秒；每個 agent 同時 4 個前景子 agent；每個請求最多 16 個子 agent，深度 3 層；每個請求最多 100 輪；token 預算是模型視窗 × 100（視窗未知時是 5,000,000），整棵 agent 樹共用。
 - `on_stop` hook 連續擋下 3 次仍不放行時，請求以 `stop_blocked` 結束，不算完成。
-- 同一個工具、同一組參數連續失敗 3 次，第 4 次直接拒絕（熔斷）。
+- 同一個工具、同一組參數連續失敗 3 次，第 4 次直接拒絕（熔斷，`runtime/executor.py` 的 `CallBreaker`）。有改變狀態的呼叫成功時，所有計數歸零；其他呼叫成功時，只有那一組的計數歸零。
 - 模型重複輸出同一段文字時，第一次截斷並請模型重答，連續第二次才結束請求。
 
 ## 3. Tools：工具
@@ -72,7 +72,7 @@
 | 延遲載入 | `ToolSearch` | `tools/base.py` |
 | MCP | `mcp__<伺服器>__<工具>`，數量由伺服器決定 | `tools/mcp.py` |
 
-「延遲載入」的意思是：工具已經註冊，但它的 schema 不在每一輪都送給模型。模型需要時先呼叫 `ToolSearch`，找到的工具從下一輪起才送出。這樣可以讓本機小模型的上下文保持精簡。
+「延遲載入」的意思是：工具已經註冊，但它的 schema 不在每一輪的工具清單裡。系統提示只用 `<deferred-tools>` 區塊列出這些工具的名稱。模型需要時先呼叫 `ToolSearch`，找到的工具從下一輪起才放進工具清單。模型直接呼叫延遲載入的工具時，如果參數正確而且獲准執行，這個工具也從下一輪起放進工具清單（`runtime/executor.py`）。這樣可以讓本機小模型的上下文保持精簡。
 
 每輪實際送給模型的工具數，由助理類型（profile）決定：
 
@@ -88,7 +88,7 @@
 **對應程度：完整。**
 
 - **格式**：一個資料夾一個 Skill，裡面有 `SKILL.md`，frontmatter 要有 `name` 與 `description`。
-- **搜尋位置**：`~/.agent/skills/`（使用者層）與 `<工作目錄>/.agent/skills/`（專案層）。同名時專案層優先。注意這裡是 `~/.agent`，不是 `~/.penna`。
+- **搜尋位置**：settings 的 `skillPaths`、`~/.agent/skills/`（使用者層）與 `<工作目錄>/.agent/skills/`（專案層），優先度由低到高，同名時專案層優先。注意這裡是 `~/.agent`，不是 `~/.penna`。
 - **按需載入**：系統提示只放每個 Skill 的名稱與描述。模型要用時呼叫 `Skill` 工具，全文才進入上下文（`context/project.py`、`tools/project.py`）。
 - **使用者呼叫**：在提示列輸入 `/<Skill 名稱> 參數`，等於請模型照這個 Skill 做（`cli/commands.py`）。
 - **安裝**：`penna skills add <來源>` 從本機資料夾、GitHub 簡寫（`owner/repo`）或 git 網址安裝；`penna skills remove <名稱>` 移除（`context/skill_install.py`）。互動模式裡也能用 `/skills add`、`/skills remove`。
@@ -99,7 +99,7 @@
 
 **對應程度：沒有。** penna 沒有 plugin 的概念，沒有 plugin 清單、沒有 plugin 安裝指令，也不讀 Claude Code 的 plugin 格式。
 
-常見描述裡 plugin 能提供的三樣東西，在 penna 裡分別用下面的方式達成：
+常見描述裡 plugin 能提供的東西，在 penna 裡分別用下面的方式達成：
 
 | plugin 提供的東西 | penna 的替代方式 |
 |---|---|
@@ -115,7 +115,7 @@
 | 模式 | 行為 |
 |---|---|
 | `default` | 標準互動模式，使用者逐一批准 |
-| `acceptEdits` | 工作區內的檔案編輯自動批准；`.git`、`.agent`（`worktrees` 與 `plans` 除外）、`.env`、`AGENTS.md` 仍要詢問；其他變更操作也仍要詢問 |
+| `acceptEdits` | 工作區內的檔案編輯自動批准；受保護的檔案仍要詢問：任何 `.git` 或 `.penna` 資料夾裡的檔案、`.agent/`（`worktrees/` 與 `plans/` 除外）、`AGENTS.md`、`agent.md`、`.env`、`.env.*`；其他變更操作也仍要詢問 |
 | `plan` | 唯讀，所有變更操作都擋下 |
 | `auto` | 本來要詢問的呼叫交給模型分類器判斷；分類器失敗或回答「詢問」時，退回問使用者（`model/classifier.py`） |
 | `dontAsk` | 全部允許、不詢問，但每次判定都留紀錄 |
@@ -140,16 +140,16 @@
 
 規則寫在 `settings.json` 的 `permissions.allow`、`permissions.ask`、`permissions.deny`，格式例如 `Bash(npm run test:*)`、`Read(src/**)`、`Edit(*.md)`、`WebFetch(domain:example.com)`。Bash 複合指令（`&&`、`;`、`|`、`||`）會拆段檢查：任一段命中 deny 就拒絕，每一段都被允許才放行（`permission/bash_policy.py`）。
 
-另外三個和權限相關的機制：
+另外兩個和權限相關的機制：
 
-- **資料夾信任**（`permission/trust.py`）：專案帶有會執行程式的設定（command 或 http hook、編輯後檢查、MCP 伺服器）或改掉模型端點時，第一次開啟會先詢問。不信任就用受限模式繼續，略過這些項目。
-- **檢查點**（`permission/checkpoint.py`、`runtime/executor.py`）：一個請求裡第一次有會改檔的工具要執行時，主 agent 先用獨立的 git index 拍下工作區快照；每個請求最多拍一次。子 agent 不拍；主 agent 在派生可能寫檔的子 agent 之前先拍。`/rewind` 可以回到快照，不動 git 歷史。
+- **資料夾信任**（`permission/trust.py`、`cli/trust_gate.py`）：專案帶有會執行程式的設定（command 或 http hook、編輯後檢查、MCP 伺服器）、改掉模型端點（settings 或專案 `.env` 的位址、金鑰、模型、代理伺服器與憑證變數），或放寬權限（allow 規則，或把 `defaultMode` 設成 `bypassPermissions`、`dontAsk`、`auto`）時，互動模式第一次開啟會先詢問。不信任，或在非互動模式下，就用受限模式繼續，略過這些項目。信任的資料夾記在 `~/.penna/trust.json`，用 `/trust` 檢視或修改；`--trust` 或 `AGENT_TRUST=1` 只信任這一次執行。
+- **檢查點**（`permission/checkpoint.py`、`runtime/executor.py`）：一個請求裡第一次有會改檔的工具要執行時，主 agent 先用獨立的 git index 把工作區寫成 git 物件庫裡的 tree 快照；每個請求最多拍一次，工作目錄不在 git repo 裡就不拍。子 agent 不拍；主 agent 在派生可能寫檔的子 agent 之前先拍。`/rewind` 可以回到快照，不動 git 歷史。
 
 相關指令：`/mode`、`/permissions`、`/allow`、`/deny`、`/trust`、`/rewind`。
 
 ## 7. Hooks：生命週期掛鉤
 
-**對應程度：完整，事件名稱不同。** `settings.json` 的結構和 Claude Code 相同，但事件名稱只接受下面六個。舊的 `PreToolUse`、`PostToolUse` 等名稱在啟動時列為設定錯誤，不會載入。
+**對應程度：完整，事件名稱不同。** `settings.json` 的結構和 Claude Code 相同，但事件名稱只接受下面六個。Claude Code 的 `PreToolUse`、`PostToolUse` 等名稱在啟動時列為設定錯誤，不會載入。
 
 | 事件 | 什麼時候跑 | 能做什麼 | 大致對應 Claude Code 的 |
 |---|---|---|---|
@@ -157,17 +157,17 @@
 | `after_tool` | 每個執行過的工具呼叫之後，失敗的也算 | 在工具結果後面附加回饋 | `PostToolUse` |
 | `after_edit` | 改檔工具成功之後 | 例如格式化、lint；回饋附在結果後面 | `PostToolUse` 加上 Edit 的 matcher |
 | `on_stop` | 模型不再呼叫工具、準備結束時；主 agent 與子 agent 都跑 | 擋下並把理由交給模型繼續做 | `Stop`、`SubagentStop` |
-| `on_error` | 工具結果是錯誤，或請求因模型失敗而結束 | 附加回饋，或只通知 | `PostToolUseFailure` |
+| `on_error` | 工具結果是錯誤，或請求因模型呼叫失敗、重複迴圈而結束 | 附加回饋，或只通知 | `PostToolUseFailure` |
 | `on_permission_denied` | 工具呼叫被拒絕時 | 只通知；payload 有 `tool_name`、`tool_input`、`reason` | 沒有直接對應 |
 
 Hook 的類型（`runtime/hooks.py`）：
 
-- `command`：執行 shell 指令，stdin 收到 JSON。exit 2 表示擋下。最多 600 秒。
+- `command`：在工作目錄執行 shell 指令，stdin 收到 JSON，環境變數 `PENNA_PROJECT_DIR` 是工作目錄。exit 2 表示擋下。最多 600 秒。
 - `http`：POST JSON 到網址。最多 600 秒。
 - `prompt`：請模型做一次判斷，不會多輪、不會呼叫工具。最多 60 秒。
 - `python`：程式內部註冊的函式，不能從設定檔載入。編輯後檢查（`runtime/checks.py`）就是用這種方式接上 `after_edit`。
 
-每個事件最多 16 個設定檔 hook。`/hooks` 列出目前載入的 hooks。
+三個 settings.json（使用者、專案、本機）的 hooks 全部載入並累加，不互相覆蓋。每個事件最多 16 個設定檔 hook。`/hooks` 列出目前載入的 hooks。
 
 ## 8. Commands：斜線指令
 
@@ -210,14 +210,14 @@ penna 只實作 MCP 的工具部分，沒有實作 resources 與 prompts。
 
 | 機制 | 存什麼 | 什麼時候進入上下文 | 程式碼 |
 |---|---|---|---|
-| 長期記憶 | 一個主題一個 `.md`，加上索引 `MEMORY.md` | 索引每次組系統提示都重讀；每個請求開始時，請模型從目錄挑出相關的主題全文 | `context/memory.py`（模型用一般檔案工具讀寫） |
+| 長期記憶 | 一個主題一個 `.md`，加上索引 `MEMORY.md` | 索引每次組系統提示都重讀；每個請求開始時，請模型從目錄挑出相關的主題全文（`AGENT_MEMORY_SELECT`，本機模型預設開，前沿模型預設關） | `context/memory.py`（模型用一般檔案工具讀寫） |
 | 專案說明檔 | 先讀 `~/.agent/AGENTS.md`，再從檔案系統根目錄一路讀到工作目錄，每一層讀 `.agent/AGENTS.md`、`AGENTS.md`、`agent.md`；衝突時越深的目錄優先 | 每次組系統提示 | `context/project.py` |
 | 上下文壓縮 | 摘要與保留的最近幾輪 | 上下文超過門檻時 | `context/compact.py` |
 | 對話事件日誌 | 每則訊息、檢查點、工具開始與結束、用量 | `--continue`、`--resume`、`/resume` 接續時重播 | `context/session.py` |
 
-**長期記憶放在哪裡**：每個專案一個資料夾，`~/.penna/projects/<專案路徑的代號>/memory/`（可用 `PENNA_MEMORY_PATH_OVERRIDE` 或受信任的 settings `autoMemoryDirectory` 改位置）。開 `AGENT_TEAM_MEMORY` 後多一個 `team/` 子資料夾，是團隊共用的記憶。
+**長期記憶放在哪裡**：每個專案一個資料夾，`~/.penna/projects/<專案路徑的代號>/memory/`（可用 `PENNA_MEMORY_PATH_OVERRIDE` 或使用者層 settings 的 `autoMemoryDirectory` 改位置；專案層 settings 的這一項會被忽略）。開 `AGENT_TEAM_MEMORY` 後多一個 `team/` 子資料夾，是團隊共用的記憶。
 
-「專案」是從工作目錄往上找到的第一個有 `.git` 的資料夾，所以從子資料夾啟動、或在 git worktree 裡啟動，都看到同一份記憶。每個主題檔的 frontmatter 有 `name`、`description`、`type`（`user`、`feedback`、`project`、`reference`），掃描只讀前 30 行。挑選時請模型從目錄挑出相關的主題，模型失敗就退回關鍵字比對。舊的 `.agent/memory/` 與 `~/.agent/memory/` 不會被讀取，啟動時若仍有檔案會提示一行，要自己搬。
+「專案」是從工作目錄往上找到的第一個有 `.git` 的資料夾，所以從子資料夾啟動、或在 git worktree 裡啟動，都看到同一份記憶。每個主題檔的 frontmatter 有 `name`、`description`、`type`（`user`、`feedback`、`project`、`reference`），掃描只讀前 30 行。挑選時用模型池的 `classifier` 角色，請模型從目錄挑出相關的主題；模型呼叫失敗或回覆解析不出來時，退回關鍵字比對。開 `AGENT_MEMORY_DAILY_LOG` 後，模型改成把當天的紀錄附加到 `logs/YYYY/MM/YYYY-MM-DD.md`，不直接改主題檔。
 
 **三層壓縮**：
 
@@ -244,7 +244,7 @@ penna 只實作 MCP 的工具部分，沒有實作 resources 與 prompts。
 
 和常見描述的差異：
 
-- **沒有長期存在的成員**。0.0.22 以前有 team 功能（成員之間用信箱互傳訊息），已經移除。現在每個子 agent 都是一次性的。
+- **沒有長期存在的成員**。每個子 agent 都是一次性的，成員之間沒有互傳訊息的管道。
 - **有硬上限**：每個請求最多 16 個子 agent、深度最多 3 層、背景任務最多 8 個，超過時回錯誤給模型，不會排隊。前景子 agent 每個 agent 同時最多 4 個，多的會等前面的結束；名額是每個 agent 各自一組，所以子 agent 再派生時不會等上層的名額。
 - **worktree 不切換工作目錄**。penna 只把 worktree 路徑放進工具結果，請 agent 在那裡工作。
 
@@ -266,7 +266,7 @@ penna 只實作 MCP 的工具部分，沒有實作 resources 與 prompts。
 
 ## 13. 怎麼重新量測這些數字
 
-數字會隨版本改變。下面的方法在 0.0.73 上執行，條件是：空的暫存工作目錄（不是 git repo）、沒有設定 MCP 伺服器、`PENNA_HOME` 指向空的暫存資料夾。
+數字會隨版本改變。下面的方法在 0.0.193 上執行，條件是：空的暫存工作目錄（不是 git repo）、沒有設定 MCP 伺服器、`PENNA_HOME` 指向空的暫存資料夾。
 
 **斜線指令數**：
 
