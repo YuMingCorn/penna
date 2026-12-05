@@ -1,2 +1,4 @@
 # Hooks run under sh: keep LF endings on every checkout
 .githooks/* text eol=lf
+# bench_session 的固定小專案：在每台機器、每個 worktree 都是 LF，模型讀到的位元組才一樣
+tests/fixtures/bench_repo/** text eol=lf
