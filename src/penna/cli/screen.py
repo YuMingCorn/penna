@@ -1,8 +1,9 @@
 """全螢幕介面（penna 在終端機的預設；--no-tui 關閉）：上方對話紀錄可捲動，狀態列與輸入框固定在底部。
 
-- 對話紀錄（Transcript）存「邏輯行」與它換行後的「列」。Rich Console 寫進來的 ANSI 文字先解析成
+- 對話紀錄（Transcript）存「邏輯行」，換行是用到才算、依寬度快取。Rich Console 寫進來的 ANSI 文字先解析成
   prompt_toolkit 的樣式片段；換行與捲動自己算（全形字寬度用 get_cwidth），不靠游標位置。
-- 捲動位置記成「離底部幾列」：0 表示跟著最新輸出；往上捲之後有新輸出，畫面停在原處。
+- 捲動位置記成「錨點」（邏輯行號＋行內第幾列）：None 表示跟著最新輸出；往上捲之後有新輸出，畫面停在原處；
+  畫面又看到最後一列時自動貼回底部。檢視、捲動與改寬的成本只和畫面高度有關，和歷史長度無關。
 - 輸入框一直可以打字：請求跑到一半送出的文字進 InputRouter 的佇列，成為中途指示。
 - 詢問（ask_text / ask_choice）是輸入框的另一個狀態。開啟時先收起草稿；之後要先停手 guard_s 秒，
   Enter 與選項鍵才算數（每吞掉一個鍵就重新計時），避免正在打的字誤按到「允許」。
@@ -16,6 +17,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from typing import Any, Callable
 
@@ -90,91 +92,242 @@ def ansi_fragments(text: str) -> Fragments:
     return out
 
 
+def _join(row: Fragments, pending: Fragments) -> Fragments:
+    """把剛寫進來的片段接在最後一列後面（相鄰同樣式的合併）。"""
+    out = list(row)
+    for style, text in pending:
+        if out and out[-1][0] == style:
+            out[-1] = (style, out[-1][1] + text)
+        else:
+            out.append((style, text))
+    return out
+
+
 class Transcript:
-    """對話紀錄：邏輯行（最後一行可能還在串流中）＋ 依目前寬度換行後的列 ＋ 捲動位置。"""
+    """對話紀錄：邏輯行 ＋ 用到才算的換行快取 ＋ 錨點捲動。
+
+    資料形狀（已結束的行與快取只用 tuple 與字串，不為每一行建物件）：
+    - lines：已結束的邏輯行，每行是 (樣式, 文字) 片段的 tuple。
+    - wraps：和 lines 平行的換行快取，(寬度, 列的 tuple) 或 None；寬度和目前不同就重算。
+    - open：還沒結束的最後一行，片段的 list（唯一的 list）。open_rows 是它已換好的列，串流時只重排最後一列。
+    - base：已裁掉的行數；行號 = base + 索引，所以裁掉舊行後錨點仍然有效。
+    - anchor：None＝跟著最新輸出；否則 (行號, 行內第幾列) 是畫面最上面那一列。
+
+    寫入、Resize 都不重排歷史；view()、scroll()、position() 只換行它們走過的行。
+    畫面看到最後一列時錨點會自動變回 None（貼回底部），不會停在「看得到底卻還在往上捲」的狀態。
+    """
 
     def __init__(self, max_lines: int = MAX_LINES, width: int = 80, height: int = 24) -> None:
         self.max_lines = max_lines
         self.width = max(1, width)
         self.height = max(1, height)
-        self.offset = 0                      # 離底部幾列；0 = 跟著最新輸出
-        self.lines: list[Fragments] = [[]]
-        self._rows: list[list[Fragments]] = [[[]]]
-        self._row_total = 1
+        self.lines: list[tuple[tuple[str, str], ...]] = []
+        self.wraps: list[tuple[int, tuple[tuple[tuple[str, str], ...], ...]] | None] = []
+        self.open: Fragments = []
+        self.open_rows: list[Fragments] = [[]]
+        self.open_width = self.width         # open_rows 是用這個寬度換的
+        self.base = 0
+        self.anchor: tuple[int, int] | None = None
 
-    def visible_rows(self) -> int:
-        """可顯示的總列數。結尾的空行是「下一行還沒開始」，不算。"""
-        return self._row_total - (0 if self.lines[-1] else 1)
-
-    def max_offset(self) -> int:
-        return max(0, self.visible_rows() - self.height)
+    # ---- 寫入 ----
 
     def write(self, text: str) -> None:
         text = text.replace("\r\n", "\n").replace("\r", "")
         if not text:
             return
-        first = len(self.lines) - 1
-        before = self.visible_rows()
+        carried = bool(self.open)            # 寫入前就開著的那一行：它的列已經換好，結束時只補新字
+        pending: Fragments = []              # 這次寫入接在最後一行後面的新片段
         for style, chunk in ansi_fragments(text):
             for i, part in enumerate(chunk.split("\n")):
                 if i:
-                    self.lines.append([])
+                    self._close(pending if carried else None)
+                    carried, pending = False, []
                 if not part:
                     continue
-                line = self.lines[-1]
+                line = self.open
                 if line and line[-1][0] == style:
                     line[-1] = (style, line[-1][1] + part)
                 else:
                     line.append((style, part))
-        self._rewrap(first)
-        added = self.visible_rows() - before
-        extra = len(self.lines) - 1 - self.max_lines   # 最後一行還開著，不算在上限內
+                pending.append((style, part))
+        self._extend_open(pending)
+        extra = len(self.lines) - self.max_lines          # 最後一行還開著，不算在上限內
         if extra > 0:
-            self._row_total -= sum(len(r) for r in self._rows[:extra])
             del self.lines[:extra]
-            del self._rows[:extra]
-        if self.offset:
-            self.offset = min(self.offset + max(0, added), self.max_offset())
+            del self.wraps[:extra]
+            self.base += extra
+            if self.anchor is not None and self.anchor[0] < self.base:
+                self.anchor = (self.base, 0)              # 錨點的行被裁掉：夾到第一個留下的行
+                self._settle()
 
-    def _rewrap(self, start: int) -> None:
-        for j in range(start, len(self.lines)):
-            rows = wrap_fragments(self.lines[j], self.width)
-            if j < len(self._rows):
-                self._row_total += len(rows) - len(self._rows[j])
-                self._rows[j] = rows
-            else:
-                self._rows.append(rows)
-                self._row_total += len(rows)
+    def _extend_open(self, pending: Fragments) -> None:
+        """讓 open_rows 追上 open：寬度沒變就只從最後一列的開頭重排；改過寬就整行重排。"""
+        if self.open_width != self.width:
+            self.open_rows = wrap_fragments(self.open, self.width) if self.open else [[]]
+            self.open_width = self.width
+        elif pending:
+            self.open_rows[-1:] = wrap_fragments(_join(self.open_rows[-1], pending), self.width)
 
-    def resize(self, width: int, height: int) -> None:
-        width, self.height = max(1, width), max(1, height)
-        if width != self.width:
-            self.width = width
-            self._rows, self._row_total = [], 0
-            self._rewrap(0)
-        self.offset = min(self.offset, self.max_offset())
+    def _close(self, pending: Fragments | None) -> None:
+        """結束最後一行。pending 不是 None 表示它的列是跟著串流換好的，補上新字後直接存進快取；否則以後用到才換。"""
+        rows = None
+        if pending is not None:
+            self._extend_open(pending)       # 改過寬的話這裡整行重排；rows 的寬度鍵一定是剛換好的寬度
+            rows = (self.width, tuple(tuple(r) for r in self.open_rows))
+        self.lines.append(tuple(self.open))
+        self.wraps.append(rows)
+        self.open, self.open_rows, self.open_width = [], [[]], self.width
 
-    def scroll(self, rows: int) -> None:
-        """正數往上捲（看較舊的輸出），負數往下。"""
-        self.offset = max(0, min(self.offset + rows, self.max_offset()))
+    # ---- 列 ----
+
+    def _count(self) -> int:
+        """有內容的邏輯行數：結尾的空行是「下一行還沒開始」，不算。"""
+        return len(self.lines) + (1 if self.open else 0)
+
+    def _rows_of(self, k: int):
+        """第 k 行（k == len(lines) 是還開著的那行）在目前寬度下的列；沒換過或寬度不同才換。"""
+        if k < len(self.lines):
+            w = self.wraps[k]
+            if w is None or w[0] != self.width:
+                w = self.wraps[k] = (self.width,
+                                     tuple(tuple(r) for r in wrap_fragments(self.lines[k], self.width)))
+            return w[1]
+        if self.open_width != self.width:
+            self._extend_open([])
+        return self.open_rows
+
+    def _tail(self) -> tuple[list, int, int]:
+        """跟隨底部時畫面的列，以及最上面那一列的位置（第 k 行的第 skip 列）。從最後一行往回湊滿 height 列。"""
+        need, width, wraps = self.height, self.width, self.wraps
+        closed = len(wraps)
+        chunks = []
+        got = 0
+        k = closed + (1 if self.open else 0) - 1
+        while k >= 0:
+            w = wraps[k] if k < closed else None              # 快取命中時不呼叫 _rows_of（每個畫面都走這條路）
+            rows = w[1] if w is not None and w[0] == width else self._rows_of(k)
+            chunks.append(rows)
+            got += len(rows)
+            if got >= need:
+                break
+            k -= 1
+        skip = max(0, got - need)
+        return list(chain.from_iterable(reversed(chunks)))[skip:], max(k, 0), skip
+
+    def _gather(self, k: int, r: int, limit: int) -> list:
+        """從第 k 行的第 r 列往下取最多 limit 列。"""
+        out: list = []
+        n = self._count()
+        while k < n:
+            rows = self._rows_of(k)
+            out.extend(rows[r:] if r else rows)
+            if len(out) >= limit:
+                break
+            k, r = k + 1, 0
+        return out[:limit]
+
+    def _back(self, k: int, r: int, n: int) -> tuple[int, int]:
+        """從 (k, r) 往上走 n 列，最多走到第一行第 0 列。"""
+        while n > r:
+            n -= r + 1
+            k -= 1
+            if k < 0:
+                return 0, 0
+            r = len(self._rows_of(k)) - 1
+        return k, r - n
+
+    def _forward(self, k: int, r: int, n: int) -> tuple[int, int]:
+        """從 (k, r) 往下走 n 列，最多走到最後一列。"""
+        last = self._count() - 1
+        while True:
+            left = len(self._rows_of(k)) - 1 - r
+            if n <= left:
+                return k, r + n
+            if k == last:
+                return k, r + left
+            n, k, r = n - left - 1, k + 1, 0
+
+    def _settle(self) -> tuple[int, int] | None:
+        """整理錨點：行內第幾列超出就夾住；畫面看到最後一列就貼回底部。回傳錨點位置，跟隨底部時回傳 None。
+
+        錨點之後至少有 height + 1 行時，畫面一定看不到最後一列，直接判斷，不必換行。
+        """
+        a = self.anchor
+        if a is None:
+            return None
+        k, r = a[0] - self.base, a[1]
+        n = self._count()
+        if k >= n:
+            self.anchor = None
+            return None
+        if r:
+            r = min(r, len(self._rows_of(k)) - 1)
+        if n - k <= self.height and len(self._gather(k, r, self.height + 1)) <= self.height:
+            self.anchor = None
+            return None
+        self.anchor = (a[0], r)
+        return k, r
+
+    # ---- 畫面與捲動 ----
 
     def view(self) -> list[Fragments]:
         """目前視窗要畫的列（最多 height 列）。"""
-        need = self.height + self.offset
-        last = len(self.lines) - (1 if self.lines[-1] else 2)
-        chunks: list[list[Fragments]] = []
-        got = 0
-        for j in range(last, -1, -1):
-            chunks.append(self._rows[j])
-            got += len(self._rows[j])
-            if got >= need:
-                break
-        rows = [r for chunk in reversed(chunks) for r in chunk]
-        end = len(rows) - self.offset
-        return rows[max(0, end - self.height):end]
+        if self.anchor is not None:
+            pos = self._settle()
+            if pos is not None:
+                return [list(row) for row in self._gather(pos[0], pos[1], self.height)]
+        return [list(row) for row in self._tail()[0]]
+
+    def at_bottom(self) -> bool:
+        self._settle()
+        return self.anchor is None
+
+    def position(self) -> tuple[int, int]:
+        """(畫面最上面那一行是第幾行（從 1 起算）, 留下的邏輯行總數)。給分隔線的「第 i / N 行」用。"""
+        total = self._count()
+        if not total:
+            return 0, 0
+        pos = self._settle()
+        return (pos[0] if pos is not None else self._tail()[1]) + 1, total
+
+    def scroll(self, rows: int) -> None:
+        """正數往上捲（看較舊的輸出），負數往下。沿路只換行走過的行。"""
+        if not rows or not self._count():
+            return
+        pos = self._settle()
+        if pos is None:
+            if rows < 0:
+                return
+            _, k, skip = self._tail()
+            new = self._back(k, skip, rows)
+            if new == (k, skip):          # 整段歷史不到一個畫面，或本來就在最頂端：維持跟隨
+                return
+        elif rows > 0:
+            new = self._back(*pos, rows)
+        else:
+            new = self._forward(*pos, -rows)
+        self.anchor = (self.base + new[0], new[1])
+        self._settle()
+
+    def scroll_to_top(self) -> None:
+        if self._count():
+            self.anchor = (self.base, 0)
+            self._settle()
+
+    def scroll_to_bottom(self) -> None:
+        self.anchor = None
+
+    def resize(self, width: int, height: int) -> None:
+        """記下新尺寸，不重排歷史：下一次 view() 遇到寬度不同的快取才重算。
+        錨點只整理一次（夾住行內列、看到最後一列就貼回底部），最多換行畫面要的那幾行。"""
+        self.width, self.height = max(1, width), max(1, height)
+        self._settle()
 
     def logical_lines(self) -> list[Fragments]:
-        return self.lines if self.lines[-1] else self.lines[:-1]
+        out = [list(line) for line in self.lines]
+        if self.open:
+            out.append(list(self.open))
+        return out
 
 
 class TranscriptSink:
@@ -356,8 +509,9 @@ class FullScreen:
         return frags
 
     def _rule_fragments(self) -> Fragments:
-        if self.transcript.offset:
-            return [("fg:#e5c07b", f" ↑ 往上捲了 {self.transcript.offset} 列 · PgDn 回到底部 ")]
+        if not self.transcript.at_bottom():
+            i, n = self.transcript.position()
+            return [("fg:#e5c07b", f" ↑ 第 {i:,} / {n:,} 行 · PgDn 往下 ")]
         if self.notice:
             return [("fg:#9ca3af", f" {self.notice} ")]
         return [("fg:#6b7280", f" {HINT} ")]
@@ -528,7 +682,7 @@ class FullScreen:
         if blank:
             return
         self.notice = ""
-        self.transcript.offset = 0
+        self.transcript.scroll_to_bottom()
         echo = Text("\n")
         echo.append("> ", style=f"bold {ACCENT}")
         echo.append(text)

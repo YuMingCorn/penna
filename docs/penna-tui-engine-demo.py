@@ -54,27 +54,29 @@ with create_pipe_input() as pipe:
     print(f"  screen.console.file 的型別：{type(screen.console.file).__name__}")
     screen.console.print(line)
     print("  對話紀錄的第一個邏輯行（樣式, 文字）：")
-    for frag in screen.transcript.lines[0]:
+    for frag in screen.transcript.logical_lines()[0]:
         print("   ", frag)
 
     # 3. 換行由 Transcript 自己算，全形字佔 2 欄
     step("3. 把寬度縮成 20 欄，同一份邏輯行重新換行")
     screen.console.print("全螢幕介面的對話紀錄自己算換行，中文字一個佔兩欄。")
     screen.resize(20, 6)
-    print(f"  邏輯行 {len(screen.transcript.logical_lines())} 行，換行後 {screen.transcript.visible_rows()} 列：")
-    show_rows(screen.transcript.view())
+    rows = screen.transcript.view()
+    print(f"  邏輯行 {len(screen.transcript.logical_lines())} 行，換行後 {len(rows)} 列：")
+    show_rows(rows)
 
-    # 4. 捲動位置記成「離底部幾列」
+    # 4. 捲動位置記成「錨點」：畫面最上面那一列是第幾個邏輯行的第幾列
     step("4. 寫 30 行，往上捲 5 列，再寫 3 行")
     for i in range(1, 31):
         screen.console.print(f"輸出第 {i} 行")
     screen.scroll(5)
-    print(f"  捲動後 offset = {screen.transcript.offset}，畫面顯示：")
+    print(f"  捲動後 at_bottom = {screen.transcript.at_bottom()}，錨點 = {screen.transcript.anchor}，"
+          f"第 {screen.transcript.position()[0]} / {screen.transcript.position()[1]} 行，畫面顯示：")
     show_rows(screen.transcript.view())
     for i in range(31, 34):
         screen.console.print(f"輸出第 {i} 行")
-    print(f"  新輸出 3 行後 offset = {screen.transcript.offset}（加了 3），畫面仍停在原處：")
+    print(f"  新輸出 3 行後錨點 = {screen.transcript.anchor}（沒變），畫面仍停在原處：")
     show_rows(screen.transcript.view())
-    screen.scroll(-999)
-    print(f"  捲回底部 offset = {screen.transcript.offset}，畫面跟著最新輸出：")
+    screen.transcript.scroll_to_bottom()
+    print(f"  捲回底部 at_bottom = {screen.transcript.at_bottom()}，錨點 = {screen.transcript.anchor}，畫面跟著最新輸出：")
     show_rows(screen.transcript.view())

@@ -129,14 +129,14 @@ penna 把 Rich 產生的 ANSI 文字解析回 prompt_toolkit 的樣式片段，�
     列  4 │個佔兩欄。
 
 === 4. 寫 30 行，往上捲 5 列，再寫 3 行 ===
-  捲動後 offset = 5，畫面顯示：
+  捲動後 at_bottom = False，錨點 = (21, 0)，第 22 / 32 行，畫面顯示：
     列  0 │輸出第 20 行  …  列  5 │輸出第 25 行
-  新輸出 3 行後 offset = 8（加了 3），畫面仍停在原處：
+  新輸出 3 行後錨點 = (21, 0)（沒變），畫面仍停在原處：
     列  0 │輸出第 20 行  …  列  5 │輸出第 25 行
-  捲回底部 offset = 0，畫面跟著最新輸出：
+  捲回底部 at_bottom = True，錨點 = None，畫面跟著最新輸出：
     列  0 │輸出第 28 行  …  列  5 │輸出第 33 行</pre>
 <p>第 2 段：Rich 的 truecolor 序列 <code>38;2;56;189;248</code> 變回樣式字串 <code>#38bdf8</code>。第 3 段：中文那一行在 80 欄時是一行，縮到 20 欄後切成 3 列，每列 10 個全形字，沒有字被切成兩半。
-第 4 段：捲動位置存成「離底部幾列」。往上捲時有新輸出，<code>offset</code> 跟著加，畫面停在原處。<code>offset</code> 是 0 時畫面跟著最新輸出。</p>
+第 4 段：捲動位置存成「錨點」，也就是畫面最上面那一列屬於第幾個邏輯行（行號從 0 起算）、是那一行的第幾列。往上捲時有新輸出，錨點不變，畫面停在原處。錨點是 <code>None</code> 時畫面跟著最新輸出；往下捲到看得見最後一列，錨點會自動變回 <code>None</code>。換行是用到才算，並依寬度快取，所以檢視、捲動與改寬的成本只和畫面高度有關，和歷史長度無關（Phase 1-A）。</p>
 
 <h2>為什麼是這個設計</h2>
 <p><span class="tag rec">紀錄</span>表示有 commit 或決策紀錄可查，<span class="tag inf">推論</span>表示是我從程式碼推出來的，紀錄裡沒寫。</p>
@@ -209,7 +209,7 @@ flowchart LR
   end
   RD["Renderer / 斜線指令"]:::new
   RC["Rich Console<br/>file=TranscriptSink"]:::new
-  TR["Transcript<br/>ANSI 解析成片段<br/>邏輯行切成列<br/>offset 離底部幾列"]:::new
+  TR["Transcript<br/>ANSI 解析成片段<br/>邏輯行切成列<br/>錨點：第幾行第幾列"]:::new
   T -- 按鍵 --> IN --> APP --> OUT -- 畫面 --> T
   APP -- 每次重畫 --> LAYOUT
   RD -- console.print --> RC -- "ANSI 文字" --> TR

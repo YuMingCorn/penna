@@ -58,7 +58,7 @@ def test_transcript_follows_bottom_and_holds_view_when_scrolled():
     t.write("6\n")
     assert plain(t.view()) == ["1", "2", "3"]
     t.scroll(-100)
-    assert t.offset == 0 and plain(t.view()) == ["4", "5", "6"]
+    assert t.at_bottom() and plain(t.view()) == ["4", "5", "6"]
     t.scroll(100)
     assert plain(t.view()) == ["1", "2", "3"]
 
@@ -70,7 +70,7 @@ def test_transcript_streams_into_open_line_and_rewraps():
     t.write("cdef")
     assert plain(t.view()) == ["abcd", "ef"]
     t.write("\n")
-    assert plain(t.view()) == ["abcd", "ef"] and t.visible_rows() == 2
+    assert plain(t.view()) == ["abcd", "ef"] and t.position() == (1, 1)   # 還是同一個邏輯行，結尾的空行不算
 
 
 def test_transcript_parses_ansi_and_drops_carriage_returns():
@@ -287,19 +287,24 @@ async def test_scrolling_with_page_keys_and_wheel(tmp_path):
         for i in range(200):
             h.screen.console.print(f"line {i}")
         h.screen.app.invalidate()
-        await until(lambda: h.screen.transcript.visible_rows() >= 200)
+        await until(lambda: len(h.screen.transcript.logical_lines()) >= 200)
+        assert plain(h.screen.transcript.view())[-1] == "line 199"
         h.keys("\x1b[5~")
-        await until(lambda: h.screen.transcript.offset > 0)
-        assert "往上捲了" in "".join(t for _, t in h.screen._rule_fragments())
+        await until(lambda: not h.screen.transcript.at_bottom())
+        rule = "".join(t for _, t in h.screen._rule_fragments())
+        assert "第" in rule and "/ 200 行" in rule and "PgDn 往下" in rule
         h.keys("\x1b[6~")
-        await until(lambda: h.screen.transcript.offset == 0)
+        await until(lambda: h.screen.transcript.at_bottom())
+        assert "第" not in "".join(t for _, t in h.screen._rule_fragments())
         control = h.screen.app.layout.container.content.children[0].content
+        newest = plain(h.screen.transcript.view())[0]
         event = MouseEvent(Point(0, 0), MouseEventType.SCROLL_UP, MouseButton.NONE, frozenset())
         assert control.mouse_handler(event) is None
-        assert h.screen.transcript.offset == 3
+        first = int(newest.split()[1])
+        assert plain(h.screen.transcript.view())[0] == f"line {first - 3}"     # 滾輪一格捲 3 列
         event = MouseEvent(Point(0, 0), MouseEventType.SCROLL_DOWN, MouseButton.NONE, frozenset())
         control.mouse_handler(event)
-        assert h.screen.transcript.offset == 0
+        assert h.screen.transcript.at_bottom() and plain(h.screen.transcript.view())[0] == newest
 
 
 @pytest.mark.asyncio
