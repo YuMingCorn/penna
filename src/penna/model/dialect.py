@@ -22,6 +22,7 @@ penna 只有一個模型用戶端（client.py 的 OpenAIModel）說 OpenAI 相�
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
@@ -147,7 +148,11 @@ class WindowFact:
 
 
 def _positive(value: Any) -> int | None:
-    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return int(value) if value > 0 else None
 
 
 def _fix_hint(dialect: EngineDialect | None, n: int) -> str:

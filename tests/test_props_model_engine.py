@@ -144,8 +144,6 @@ def test_window_readers_never_raise_and_never_report_zero_or_a_negative_window(b
     assert ps_lists_models(body) == isinstance(body.get("models"), list)
 
 
-@pytest.mark.xfail(strict=True, reason="src/penna/model/dialect.py:150 _positive raises OverflowError on an infinite "
-                                       "window (1e999 in the server's JSON) instead of ignoring it")
 @PROPS
 @given(reader=st.sampled_from(["listing", "props", "ps", "show"]), huge=st.sampled_from([float("inf"), 1e999]))
 def test_an_infinite_window_in_a_server_reply_is_ignored_instead_of_crashing_the_probe(reader, huge):
