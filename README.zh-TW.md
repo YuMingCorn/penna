@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/penna-icon.svg" width="128" alt="penna 羽毛筆圖示"></p>
 <h1 align="center">penna</h1>
 <p align="center">跑在 OpenAI 相容模型之上的本地 agent。它會寫程式、讀寫 Office 檔案，可以在全螢幕終端機或瀏覽器裡使用。每個人在自己的電腦上執行，連自己的模型伺服器。</p>
-<p align="center"><a href="README.md">English README</a> · <a href="docs/penna-manual.zh-TW.md">使用手冊</a> · <a href="docs/penna-subsystems.zh-TW.md">子系統對照</a> · <a href="CHANGELOG.md">更新紀錄</a></p>
+<p align="center"><a href="README.md">English README</a> · <a href="docs/penna-manual.zh-TW.md">使用手冊</a> · <a href="docs/penna-subsystems.zh-TW.md">子系統對照</a> · <a href="docs/penna-architecture.zh-TW.md">架構閱讀指南</a> · <a href="CHANGELOG.md">更新紀錄</a></p>
 
 ## 1. 概念
 
@@ -20,13 +20,20 @@ penna 的核心是 `src/penna/runtime/loop.py` 的 `query()`。它是一個 asyn
 
 penna 有 25 個內建工具，涵蓋檔案、shell 指令、網頁、Playwright 瀏覽器、程式碼符號、Office 文件、任務與子 agent。部分工具要等模型透過 `ToolSearch` 要求才載入，讓本機模型的提示保持精簡。MCP 客戶端（stdio 與 Streamable HTTP）可以加入 MCP 伺服器提供的工具。Skill 是按需載入的 `SKILL.md` 資料夾。
 
-每個工具呼叫都經過權限引擎：deny、ask、allow 規則，硬拒絕清單，以及六種權限模式，其中一種改由模型分類器代替你判斷。資料夾信任檢查會擋住專案自己的 hooks 與 MCP 伺服器，直到你信任這個資料夾。一次請求第一次改檔之前，penna 先拍一個 git-tree 檢查點，`/rewind` 可以回到它。
+每個工具呼叫都經過權限引擎：deny、ask、allow 規則，硬拒絕清單，以及六種權限模式，其中一種改由模型分類器代替你判斷。資料夾信任檢查會擋住專案自己會執行程式或改變連線目標的設定（hooks、編輯後檢查指令、MCP 伺服器、模型端點覆寫、不詢問的權限設定），直到你信任這個資料夾。一次請求第一次改檔之前，penna 先拍一個 git-tree 檢查點，`/rewind` 可以回到它。
 
-上下文子系統在對話變長時分三層壓縮，每個專案保留一個記憶資料夾，並把每段對話寫成只往後附加的事件日誌。penna 崩潰後重新載入日誌，告訴你和模型哪些工具呼叫沒有做完。模型池讓每一個模型呼叫都有備援節點，串流中途斷線時會重送。
+上下文子系統在對話變長時分三層壓縮，每個專案保留一個記憶資料夾，並把每段對話寫成只往後附加的事件日誌。penna 崩潰後重新載入日誌，告訴你和模型哪些工具呼叫沒有做完。每一個模型呼叫都經過模型池。設定了多個節點時，遇到連線錯誤、逾時或 502、503、504 回應，模型池會換到下一個節點；串流中途斷線時會重送。
 
-程式碼分成 `src/penna/` 底下的七個子套件：`runtime/`、`model/`、`context/`、`permission/`、`task/`、`tools/`、`cli/`，各自的職責見 [README.md](README.md) 第 5 節。層級邊界由 [test_architecture_layers.py](tests/test_architecture_layers.py) 自動檢查。
+程式碼分成 `src/penna/` 底下的八個子套件：七個對應上面的概念（`runtime/`、`model/`、`context/`、`permission/`、`task/`、`tools/`、`cli/`），另外 `utils/` 放只用標準函式庫的小工具。各自的職責見 [README.md](README.md) 第 5 節。層級邊界由 [test_architecture_layers.py](tests/test_architecture_layers.py) 自動檢查。
 
-想深入了解，請讀這兩份文件：
+### 怎麼讀這份程式碼
+
+有兩條閱讀路線，兩條都寫在[架構閱讀指南](docs/penna-architecture.zh-TW.md)裡，每一步都標出要打開的檔案與符號。[docs/penna-architecture.html](docs/penna-architecture.html) 用一步加一個部分的圖呈現同樣的兩條路線；請下載後用瀏覽器開啟。
+
+- **由上而下**：想跟著一次請求走時用這條。從 `penna` 指令往下讀：`cli/__init__.py::main`，接著 `cli/launch.py`（啟動與資料夾信任檢查）、`cli/app.py::build`（組裝 `Agent`）、`cli/app.py::run_session`（互動迴圈）、`runtime/loop.py::TurnRunner`（請求迴圈）、`model/pool.py` 與 `runtime/executor.py`、`permission/engine.py`（模型呼叫，以及帶權限檢查的工具呼叫），最後是 `context/`（設定、對話存檔、記憶、壓縮）。
+- **由下而上**：想先認識資料型別時用這條。模組在匯入時沒有循環，所以可以照匯入順序讀：先讀 `utils/` 與 `runtime/events.py`，再讀 `context/config.py` 與 `tools/base.py`，接著 `model/client.py` 與 `permission/engine.py`，然後 `runtime/executor.py`、`runtime/agent.py`、`runtime/loop.py`，最後是 `cli/`。
+
+同一份指南還有一張「要改 X，先讀 Y」的表，以及一節說明哪些檢查會抓到錯誤（見下面的「測試與發佈」）。另外兩份文件：
 
 - [子系統對照](docs/penna-subsystems.zh-TW.md)：常見的 agent 子系統（Engine、Tools、Skills、Plugins、Permissions、Hooks、Commands、MCP、Memory、Coordinator）各自在 penna 的哪些程式碼裡，以及 penna 沒有哪些。
 - [penna 整體架構](docs/penna-architecture-six-subsystems.html)：用逐步疊加的圖一次加上一個子系統，並追蹤一次真實請求經過全部子系統。請下載後用瀏覽器開啟。那次執行來自 [docs/penna-architecture-demo.py](docs/penna-architecture-demo.py)，只有模型是腳本化的。
@@ -151,7 +158,14 @@ Windows 上也可以執行 repo 根目錄的 `install.bat`：它用 uv 建置 wh
 
 ### 首次開啟專案的資料夾信任確認
 
-只有帶著下列內容的資料夾才會詢問：專案的 command hook 或編輯後檢查指令、專案的 MCP 伺服器、專案（`.agent/settings.json` 或 `.env`）改掉的模型端點與金鑰。沒有這些的資料夾直接開啟，不問任何問題。
+penna 會檢查專案的設定檔（`.agent/settings.json`、`.agent/settings.local.json`、`.agent/mcp.json`）與專案的 `.env`。只有帶著下列內容的資料夾才會詢問：
+
+- 專案的 `command` 或 `http` hook，或編輯後檢查指令（`postEditChecks`）。
+- 專案的 MCP 伺服器。
+- 改掉的模型端點、金鑰、模型名稱或 proxy 設定。
+- 讓 penna 不再詢問就動手的設定：專案的 `allow` 規則，或預設權限模式設成 `bypassPermissions`、`dontAsk`、`auto`。
+
+沒有這些的資料夾直接開啟，不問任何問題。
 
 有這些內容而且還沒信任時，penna 會在載入它們之前先顯示確認框，逐項列出偵測到的內容。請選擇：
 
@@ -159,7 +173,7 @@ Windows 上也可以執行 repo 根目錄的 `install.bat`：它用 uv 建置 wh
 2. 輸入 `2` 或 `s`：僅本次對話信任，不寫入磁碟。
 3. 輸入 `3` 或 `n`：不信任（預設）。penna 以受限模式繼續：略過上面那些專案項目，聊天、讀寫檔案、說明檔與 Skill 照常。
 
-非互動模式（`-p`、`penna web` 或 stdin 不是終端機）不詢問：直接以受限模式繼續，並在 stderr 印一次怎麼信任的說明，結束碼不受影響。要載入那些項目，請加上 `--trust` 或設定 `AGENT_TRUST=1`。信任清單不放在專案資料夾裡，所以 repo 夾帶的 `.agent/trust.json` 不會生效（也不會從舊位置搬移：以前信任過的資料夾，有上述內容時會再問一次）。
+非互動模式（`-p`、`penna web` 或 stdin 不是終端機）不詢問：直接以受限模式繼續，並在 stderr 印一次怎麼信任的說明，結束碼不受影響。要載入那些項目，請加上 `--trust` 或設定 `AGENT_TRUST=1`。信任清單不放在專案資料夾裡，所以 repo 夾帶的 `.agent/trust.json` 不會生效。
 
 ### 全螢幕介面與斜線指令
 
@@ -169,9 +183,9 @@ Windows 上也可以執行 repo 根目錄的 `install.bat`：它用 uv 建置 wh
 
 ### 執行上限、崩潰復原與模型備援
 
-- **執行上限**：每個工具呼叫都有時間上限（預設 120 秒，個別工具最多 3600 秒）。同時執行的工具、子 agent 與背景工作都有硬上限，同一個呼叫連續失敗 3 次後直接拒絕。
+- **執行上限**：每個工具呼叫都有時間上限（預設 120 秒，個別工具最多 3600 秒）。同時執行的工具、子 agent 與背景工作都有硬上限。同一個呼叫（同一個工具、同樣的參數）連續失敗 3 次後直接拒絕；這個呼叫成功時它的計數歸零，可能改動檔案的呼叫成功時全部計數歸零。
 - **崩潰復原**：對話存成只往後附加的事件日誌。penna 崩潰或被強制結束後，用 `--continue` 或 `--resume` 接續時，會說明哪些工具沒做完、哪些背景工作的結果不會回來，`/rewind` 也能回到崩潰前的檢查點。
-- **模型備援**：所有模型呼叫（主 agent、子 agent、壓縮、分類器、記憶挑選、prompt hook）都有備援節點。回覆輸出到一半才斷線時，作廢已輸出的部分並重送，最多 2 次。
+- **模型備援**：所有模型呼叫（主 agent、子 agent、壓縮、分類器、記憶挑選、prompt hook）都經過模型池。設定了多個節點時，連線錯誤、逾時或 502、503、504 會換到 `fallback_order` 的下一個節點。回覆輸出到一半才斷線時，作廢已輸出的部分並重送，最多 2 次。
 
 詳細的預設值與行為見[使用手冊](docs/penna-manual.zh-TW.md)的「執行上限」「對話存檔與崩潰復原」「多個模型節點與 API key」三節。
 
@@ -195,7 +209,9 @@ python scripts/verify.py          # 改程式時：只跑受影響的測試
 python scripts/verify.py --full   # 落地前：平行跑全部測試，再跑 verify-penna
 ```
 
-每個改到 `src/penna/` 的 commit 都要升版號：執行 `python scripts/bump_version.py "說明"`，它會升版並在 [CHANGELOG.md](CHANGELOG.md) 加一段。每個 clone 執行一次 `git config core.hooksPath .githooks`，忘了升版的 commit 就會被擋下。
+每個改到 `src/penna/` 的 commit 都要升版號：執行 `python scripts/bump_version.py "說明"`，它會升版並在 [CHANGELOG.md](CHANGELOG.md) 加一段。每個 clone 執行一次 `git config core.hooksPath .githooks`，忘了升版的 commit 就會被擋下。這個 pre-commit 也對暫存的檔案跑 `scripts/penna_lint.py --staged`。
+
+其他檢查：`python scripts/penna_lint.py` 的結果必須是 `0 new, 0 stale`；`tests/test_architecture_layers.py` 擋下沒登記的往上匯入與模組之間的匯入循環；Hypothesis 性質測試找到的失敗輸入用 `@example(...)` 釘住，不用 `@seed`；`python scripts/coupling_report.py` 重算耦合數字；`python scripts/check_doc_refs.py` 檢查文件裡的程式碼參照。每一項的說明見[架構閱讀指南](docs/penna-architecture.zh-TW.md)的「安全網」一節。
 
 CI 的 `gates` 工作另外檢查 `mypy --strict`（`runtime`、`context`、`model`）、分層與並行上限、確定性 eval 與 cassette 回放、SIGKILL 崩潰復原、執行上限與熔斷、全角色備援。專案支援的最低版本是 Python 3.11，部分 `asyncio` 行為在 3.11 上不同：改到 asyncio 相關程式時，落地前也用 3.11 跑一次測試（`uv sync --python 3.11 --extra test`）。
 
@@ -205,6 +221,7 @@ CI 的 `gates` 工作另外檢查 `mypy --strict`（`runtime`、`context`、`mod
 
 | 想做什麼 | 讀這裡 |
 |---|---|
+| 決定先讀哪個檔案、照什麼順序讀 | [架構閱讀指南](docs/penna-architecture.zh-TW.md)：由上而下與由下而上兩條路線、「要改 X，先讀 Y」表、安全網；[docs/penna-architecture.html](docs/penna-architecture.html) 用逐步的圖呈現同樣的兩條路線（離線可用） |
 | 第一次認識 penna 的架構 | [penna 整體架構](docs/penna-architecture-six-subsystems.html)（逐步疊加的圖，附一次真實執行；示範腳本 [docs/penna-architecture-demo.py](docs/penna-architecture-demo.py)） |
 | 查某個子系統對應哪些程式碼 | [子系統對照](docs/penna-subsystems.zh-TW.md)：Engine、Tools、Skills、Plugins、Permissions、Hooks、Commands、MCP、Memory、Coordinator 各自在 penna 的哪裡 |
 | 安裝、設定、每個環境變數與指令 | [使用手冊](docs/penna-manual.zh-TW.md) |
