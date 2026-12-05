@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path, PurePath, PurePosixPath
-from typing import Callable, Literal, Protocol
+from typing import Callable, Literal, NamedTuple, Protocol
 
 from ..context.config import USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, user_config_dir
 from ..context.memory import MemoryLayout, PathTraversalError, memory_target
@@ -77,7 +77,7 @@ class Rule:
     def __str__(self) -> str:
         return self.tool if self.spec is None else f"{self.tool}({self.spec})"
 
-    def labeled(self) -> str:
+    def with_source_label(self) -> str:
         return f"{self}（來自 {self.source}）" if self.source else str(self)
 
 
@@ -161,8 +161,8 @@ def _strip_anchor(path: PurePath) -> tuple[str, str]:
 
 
 PROTECTED_NAMES = ("agents.md", "agent.md")
-ORDINARY_AGENT_DIRS = ("worktrees", "plans")
-BASH_ORDINARY_AGENT_DIRS = (*ORDINARY_AGENT_DIRS, "skills")
+UNPROTECTED_AGENT_SUBDIRS = ("worktrees", "plans")
+BASH_UNPROTECTED_AGENT_SUBDIRS = (*UNPROTECTED_AGENT_SUBDIRS, "skills")
 PROTECTED_REASON = "修改 penna 設定、git 或 .env 這類檔案"
 SECRET_ENV_REASON = "讀取 .env 或 .agent/settings.local.json 這類放金鑰的檔案"
 _GLOB_CHARS = re.compile(r"[*?\[]")
@@ -182,7 +182,7 @@ def _long_form(name: str) -> str:
     if stem == "env":
         return ".env" if ext is None else f".env.{ext}"
     if stem == "settin" and ext == "jso":
-        return KEY_FILE
+        return API_KEY_SETTINGS_FILE
     return name
 
 
@@ -191,24 +191,28 @@ def _norm_part(part: str) -> str:
     return _long_form(part.split(":")[0].rstrip(" .").lower())
 
 
-def _protected_parts(parts: list[str], ordinary: tuple[str, ...] = ORDINARY_AGENT_DIRS) -> bool:
+def _protected_parts(parts: list[str], unprotected_subdirs: tuple[str, ...] = UNPROTECTED_AGENT_SUBDIRS) -> bool:
     if not parts:
         return False
     if ".git" in parts or USER_CONFIG_DIR_NAME in parts:   # sub/.git/hooks，以及名為 .git 的檔案（gitlink，會把 git 導到別的資料夾）
         return True
     for i, p in enumerate(parts):
-        if p == ".agent" and (i >= len(parts) - 2 or parts[i + 1] not in ordinary):
+        if p == ".agent" and (i >= len(parts) - 2 or parts[i + 1] not in unprotected_subdirs):
             return True
     name = parts[-1]
     return name in PROTECTED_NAMES or name == ".env" or name.startswith(".env.")
 
 
-KEY_FILE = "settings.local.json"
+API_KEY_SETTINGS_FILE = "settings.local.json"
+
+
+def _matches_key_file_name(name: str) -> bool:
+    return name == API_KEY_SETTINGS_FILE or bool(
+        _GLOB_CHARS.search(name) and fnmatch.fnmatchcase(API_KEY_SETTINGS_FILE, name))
 
 
 def _is_key_file(parts: list[str]) -> bool:
-    return any(a == ".agent" and (b == KEY_FILE or (_GLOB_CHARS.search(b) and fnmatch.fnmatchcase(KEY_FILE, b)))
-               for a, b in itertools.pairwise(parts))
+    return any(a == ".agent" and _matches_key_file_name(b) for a, b in itertools.pairwise(parts))
 
 
 def _path_pieces(word: str) -> list[str]:
@@ -284,18 +288,29 @@ def _config_dir_prefixes(workdir: Path) -> list[list[str]]:
     return [p for p in prefixes if p]
 
 
+def _cmd_contains_config_dir_literal(cmd: str) -> bool:
+    cfg = _squash(str(user_config_dir().resolve()))
+    return bool(cfg) and re.search(re.escape(cfg) + r"(?![\w.-])", _squash(cmd)) is not None
+
+
 def _bash_touches_config_dir(cmd: str, workdir: Path) -> bool:
     prefixes = _config_dir_prefixes(workdir)
     if any(_USER_CONFIG_ENV_REF.search(w) or any(_is_prefix(p, _word_parts(w)) for p in prefixes)
            for w in _bash_path_words(cmd)):
         return True
-    cfg = _squash(str(user_config_dir().resolve()))
-    return bool(cfg) and re.search(re.escape(cfg) + r"(?![\w.-])", _squash(cmd)) is not None
+    return _cmd_contains_config_dir_literal(cmd)
+
+
+def _may_expand_to_protected_dir(word: str) -> bool:
+    return bool(_UNKNOWN_EXPANSION.search(word) and _DOT_AG.search(word))
+
+
+def _search_args_have_parent_segment(args: dict) -> bool:
+    return any(isinstance(args.get(k), str) and ".." in re.split(r"[\\/]", args[k]) for k in ("pattern", "glob"))
 
 
 def _bash_touches_protected(cmd: str) -> bool:
-    return any(_protected_parts(_word_parts(w), BASH_ORDINARY_AGENT_DIRS)
-               or (_UNKNOWN_EXPANSION.search(w) and _DOT_AG.search(w))
+    return any(_protected_parts(_word_parts(w), BASH_UNPROTECTED_AGENT_SUBDIRS) or _may_expand_to_protected_dir(w)
                for w in _bash_path_words(cmd))
 
 
@@ -303,8 +318,7 @@ def _bash_names_key_file(cmd: str) -> bool:
     parts = [_word_parts(w) for w in _bash_path_words(cmd)]
     if any(_is_key_file(p) for p in parts):
         return True
-    names_key = any(p and (p[-1] == KEY_FILE or (_GLOB_CHARS.search(p[-1]) and fnmatch.fnmatchcase(KEY_FILE, p[-1])))
-                    for p in parts)
+    names_key = any(p and _matches_key_file_name(p[-1]) for p in parts)
     return names_key and any(".agent" in p for p in parts)
 
 
@@ -405,17 +419,22 @@ def _opaque_head(head: str, words: list[str]) -> bool:
     return head in _POSIX_SHELLS and any(w.startswith("-") and not w.startswith("--") and "c" in w for w in words[1:])
 
 
-def _fragment_views(fragment: str, depth: int, finds: bool) -> tuple[list[str], bool]:
+class CommandViews(NamedTuple):
+    strings: list[str]
+    opaque: bool
+
+
+def _executed_command_views(fragment: str, depth: int, finds: bool) -> CommandViews:
     views: list[str] = []
     opaque = False
     for words in _fragment_tokenizations(fragment):
         found, hidden = _words_views(words, depth, finds)
         views += found
         opaque = opaque or hidden
-    return views, opaque
+    return CommandViews(views, opaque)
 
 
-def _find_views(words: list[str], depth: int) -> tuple[list[str], bool]:
+def _find_views(words: list[str], depth: int) -> CommandViews:
     views: list[str] = []
     opaque = False
     arguments = words[1:] if _command_name(words[0]) == "find" else words
@@ -426,10 +445,10 @@ def _find_views(words: list[str], depth: int) -> tuple[list[str], bool]:
             inner, hidden = _words_views([*words[k + 1:], _FIND_PLACEHOLDER], depth + 1, True)
             views += inner
             opaque = opaque or hidden
-    return views, opaque
+    return CommandViews(views, opaque)
 
 
-def _words_views(words: list[str], depth: int, finds: bool) -> tuple[list[str], bool]:
+def _words_views(words: list[str], depth: int, finds: bool) -> CommandViews:
     i = 0
     wide = False
     while i < len(words):
@@ -459,13 +478,13 @@ def _words_views(words: list[str], depth: int, finds: bool) -> tuple[list[str], 
             views.append(" ".join([name, *rest[j + 1:]]))
             opaque = opaque or _opaque_head(name, rest[j:])
             if depth < _VIEW_DEPTH and re.search(r"[\s;&|()`$]", rest[j]):
-                inner, inner_opaque = bash_views(rest[j], depth + 1, finds)
+                inner, inner_opaque = deny_ask_match_views(rest[j], depth + 1, finds)
                 views += inner
                 opaque = opaque or inner_opaque
-    return views, opaque
+    return CommandViews(views, opaque)
 
 
-def bash_views(command: str, depth: int = 0, finds: bool = False) -> tuple[list[str], bool]:
+def deny_ask_match_views(command: str, depth: int = 0, finds: bool = False) -> CommandViews:
     views: list[str] = list(bash_segments(command)) if depth == 0 else []
     opaque = False
     if depth == 0:
@@ -479,10 +498,10 @@ def bash_views(command: str, depth: int = 0, finds: bool = False) -> tuple[list[
         if not fragment:
             continue
         views.append(fragment)
-        found, hidden = _fragment_views(fragment, depth, finds)
+        found, hidden = _executed_command_views(fragment, depth, finds)
         views += found
         opaque = opaque or hidden
-    return list(dict.fromkeys(views)), opaque
+    return CommandViews(list(dict.fromkeys(views)), opaque)
 
 
 @dataclass(frozen=True)
@@ -558,12 +577,12 @@ class PermissionEngine:
 
         return denied
 
-    def hidden(self, tool: Tool) -> bool:
+    def hidden_from_model(self, tool: Tool) -> bool:
         return any(r.spec is None and self._rule_applies(r, tool) for r in self.deny)
 
     def _any(self, at: CheckScope, rules: list[Rule], tool: Tool, args: dict) -> Rule | None:
         if tool.kind == "bash":
-            for seg in bash_views(str(args.get("command", "")))[0] or [""]:
+            for seg in deny_ask_match_views(str(args.get("command", ""))).strings or [""]:
                 for r in rules:
                     if self._match_call(at, r, tool, args, seg):
                         return r
@@ -652,8 +671,7 @@ class PermissionEngine:
             return Decision("deny", f"記憶資料夾的路徑不合格：{e}", "memory")
         if target is None:
             return None
-        if tool.kind == "read" and any(isinstance(args.get(k), str) and ".." in re.split(r"[\\/]", args[k])
-                                       for k in ("pattern", "glob")):
+        if tool.kind == "read" and _search_args_have_parent_segment(args):
             return None
         try:
             parts = [_norm_part(p) for p in target.relative_to(Path(os.path.abspath(layout.dir))).parts]
@@ -679,10 +697,10 @@ class PermissionEngine:
 
     def _rule_check(self, at: CheckScope, tool: Tool, args: dict) -> Decision | None:
         if r := self._any(at, self.deny, tool, args):
-            return Decision("deny", f"命中 deny 規則 {r.labeled()}", "rule")
+            return Decision("deny", f"命中 deny 規則 {r.with_source_label()}", "rule")
         source = self._read_source(tool, args)
         if source is not None and (r := self._any(at, self.deny, READ_PROBE, source)):
-            return Decision("deny", f"來源檔命中 deny 規則 {r.labeled()}", "rule")
+            return Decision("deny", f"來源檔命中 deny 規則 {r.with_source_label()}", "rule")
         if tool.kind == "bash":
             cmd = str(args.get("command", ""))
             for pat in DENY_PATTERNS:
@@ -697,7 +715,7 @@ class PermissionEngine:
             return Decision("ask", f"命中 ask 規則 {r}", "rule")
         if source is not None and (r := self._any(at, self.ask, READ_PROBE, source)):
             return Decision("ask", f"來源檔命中 ask 規則 {r}", "rule")
-        if tool.kind == "bash" and bash_views(str(args.get("command", "")))[1]:
+        if tool.kind == "bash" and deny_ask_match_views(str(args.get("command", ""))).opaque:
             return Decision("ask", "指令包在 bash -c、xargs、eval 裡或無法解析，看不出實際執行的內容", "rule")
         if (memory := self._memory_decision(at, tool, args)) is not None:
             return memory
@@ -801,7 +819,7 @@ class PermissionEngine:
         if self._guarded(at, tool, args):
             return []
         if tool.kind == "bash":
-            if bash_views(str(args.get("command", "")))[1]:
+            if deny_ask_match_views(str(args.get("command", ""))).opaque:
                 return []
             rules: list[Rule] = []
             for seg in bash_segments(str(args.get("command", ""))):

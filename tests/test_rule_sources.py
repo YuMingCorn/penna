@@ -49,8 +49,8 @@ def test_the_source_is_not_part_of_what_makes_two_rules_the_same():
     assert len({Rule("Bash", "ls"), Rule("Bash", "ls", "local"), Rule("Bash", "ls", "session")}) == 1
     assert Rule("Bash", "ls", "user") != Rule("Bash", "pwd", "user")
     assert str(Rule("Bash", "ls", "local")) == "Bash(ls)"
-    assert Rule("Bash").source == "" and Rule("Bash", "ls", "project").labeled() == "Bash(ls)（來自 project）"
-    assert Rule("Bash", "ls").labeled() == "Bash(ls)"
+    assert Rule("Bash").source == "" and Rule("Bash", "ls", "project").with_source_label() == "Bash(ls)（來自 project）"
+    assert Rule("Bash", "ls").with_source_label() == "Bash(ls)"
 
 
 def test_every_rule_from_the_settings_files_knows_its_layer(layers):

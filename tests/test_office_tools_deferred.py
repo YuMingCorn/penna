@@ -23,12 +23,12 @@ def _ctx(tmp_path, profile: str = "coding") -> Agent:
 
 def _sent(ctx: Agent) -> set[str]:
     """主迴圈每輪送給模型的工具名稱（不含尚未載入的延遲工具）。"""
-    schemas = ctx.scope.tools.schemas(include_deferred=False, hide=ctx.services.permissions.hidden)
+    schemas = ctx.scope.tools.schemas(include_deferred=False, hide=ctx.services.permissions.hidden_from_model)
     return {s["function"]["name"] for s in schemas}
 
 
 def _catalog(ctx: Agent) -> set[str]:
-    return {name for name, _ in ctx.scope.tools.deferred_catalog(ctx.services.permissions.hidden)}
+    return {name for name, _ in ctx.scope.tools.deferred_catalog(ctx.services.permissions.hidden_from_model)}
 
 
 def test_office_tool_names_match_the_office_tool_modules():

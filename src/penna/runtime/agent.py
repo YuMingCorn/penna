@@ -359,7 +359,7 @@ class Agent:
     def hides_tool(self, tool: Tool) -> bool:
         if tool.needs_user and self.scope.ask_user is None:
             return True
-        return self.services.permissions.hidden(tool)
+        return self.services.permissions.hidden_from_model(tool)
 
     def system_prompt_blocks(self) -> list[Block]:
         """系統提示拆成 (區塊名稱, 文字)，給 /context 逐區塊估 token；`system_prompt()` 就是把它們用空行串起來。

@@ -271,7 +271,7 @@ def tool_search_tool(registry: ToolRegistry | None = None, max_results: int = 10
         if not query:
             return ToolOutput("Error: query is required", is_error=True)
         limit = int(args.get("max_results") or max_results)
-        hide = agent.services.permissions.hidden if agent is not None else None
+        hide = agent.services.permissions.hidden_from_model if agent is not None else None
         found = [t for t in _match_deferred(reg, query) if hide is None or not hide(t)][:max(1, limit)]
         if not found:
             remaining = ", ".join(n for n, _ in reg.deferred_catalog(hide)) or "(none)"

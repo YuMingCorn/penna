@@ -475,12 +475,12 @@ def test_a_tool_is_hidden_from_the_model_exactly_when_an_unscoped_deny_rule_cove
         return any(r == tool.name or (r == "Read" and tool.kind == "read") or (r == "Edit" and tool.kind == "edit")
                    for r in unscoped)
 
-    hidden = {t.name for t in tools if engine.hidden(t)}
+    hidden = {t.name for t in tools if engine.hidden_from_model(t)}
     assert hidden == {t.name for t in tools if covered(t)}
-    sent = {schema["function"]["name"] for schema in TOOLS.schemas(hide=engine.hidden)}
+    sent = {schema["function"]["name"] for schema in TOOLS.schemas(hide=engine.hidden_from_model)}
     assert not sent & hidden
     assert not sent & {t.name for t in tools if t.needs in hidden}
-    assert not {name for name, _ in TOOLS.deferred_catalog(engine.hidden)} & hidden
+    assert not {name for name, _ in TOOLS.deferred_catalog(engine.hidden_from_model)} & hidden
 
 
 REMEMBERED_AS_TYPED = ["git push", "git clean", "git reset", "rsync", "terraform apply"]

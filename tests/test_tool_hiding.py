@@ -35,7 +35,7 @@ def names(schemas: list[dict]) -> set[str]:
 def test_only_tools_a_bare_deny_rule_blocks_are_hidden(tmp_path, deny, gone, kept):
     tools = default_tools()
     perms = scoped_engine(tmp_path, "default", deny=deny)
-    shown = names(tools.schemas(include_deferred=False, hide=perms.engine.hidden))
+    shown = names(tools.schemas(include_deferred=False, hide=perms.engine.hidden_from_model))
     assert not (gone & shown) and kept <= shown
 
 
@@ -73,4 +73,4 @@ async def test_hidden_deferred_tools_are_not_offered_or_activated(tmp_path):
     offered = out.content.partition("Deferred tools:")[2]
     assert out.content.startswith("No deferred tools match") and "SymbolOutline" not in offered
     assert "RepoMap" not in offered                   # 目錄裡只剩 coding 助理類型延遲載入的辦公室工具
-    assert "SymbolOutline" not in names(ctx.scope.tools.schemas(include_deferred=False, hide=perms.engine.hidden))
+    assert "SymbolOutline" not in names(ctx.scope.tools.schemas(include_deferred=False, hide=perms.engine.hidden_from_model))

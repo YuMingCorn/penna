@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 RECORD_EXCLUDES = (":(exclude,glob)**/.agent/sessions/**", ":(exclude,glob)**/.agent/traces/**")
-SUMMARY_FILES = 50
+MAX_SUMMARY_PATHS = 50
 TREE_ID = re.compile(r"[0-9a-f]{1,64}")
 
 
@@ -106,7 +106,7 @@ class CheckpointManager:
 
         files = self._changed_files(toplevel, tree_sha)
         cp = Checkpoint(id=self._next_id, tree_sha=tree_sha, label=label, turn=turn,
-                        files=tuple(files[:SUMMARY_FILES]), file_count=len(files))
+                        files=tuple(files[:MAX_SUMMARY_PATHS]), file_count=len(files))
         self._next_id += 1
         self._checkpoints.append(cp)
         return cp

@@ -478,7 +478,7 @@ def cmd_permissions(app: App, args: str) -> Result | None:
     for label, rules in (("allow", p.allow), ("本次對話 allow", p.session_allow),
                          ("ask", p.ask), ("deny", p.deny)):
         c.print(f"  {label}：", end="")
-        c.print((Text("、".join(r.labeled() for r in rules)) if rules else Text("無", style="dim")), soft_wrap=True)
+        c.print((Text("、".join(r.with_source_label() for r in rules)) if rules else Text("無", style="dim")), soft_wrap=True)
     if p.local_settings:
         c.print(Text(f"「一律允許」寫入：{p.local_settings}", style="dim"))
     c.print(Text("新增規則：/allow Bash(git *) 或 /deny Edit(src/**)", style="dim"))
