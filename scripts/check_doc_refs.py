@@ -36,7 +36,8 @@ TEST_FILE = re.compile(r"(?<![\w./~-])(test_\w+\.py(?:::[\w.]+)?)")
 LINE_NUMBER = re.compile(r"\.\w+:\d+\b")
 LINE_REF = re.compile(r"(?<![\w./~-])(?!(?:src|scripts|tests|docs|\.githooks|verify-penna)/)([\w-]+(?:/[\w-]+)*\.py:\d+)\b")
 LINK = re.compile(r"\]\(([^)\s]+)\)")
-CODE_TAG = re.compile(r"<code>(.*?)</code>", re.DOTALL)
+CODE_TAG = re.compile(r"<code\b[^>]*>(.*?)</code>", re.DOTALL | re.IGNORECASE)
+HTML_LINK = re.compile(r"""\b(?:href|src)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -158,11 +159,12 @@ def check_doc(doc: Path) -> tuple[int, list[Problem]]:
 
     if doc.suffix == ".html":
         chunks = [(m.start(1), html.unescape(m.group(1))) for m in CODE_TAG.finditer(text)]
-        prose = ""
+        links = [(m.start(1), html.unescape(m.group(1))) for m in HTML_LINK.finditer(text)]
     else:
         chunks = [(m.start(), m.group(0)) for m in FENCE.finditer(text)]
         prose = FENCE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
         chunks += [(m.start(1), m.group(1)) for m in SPAN.finditer(prose)]
+        links = [(m.start(1), m.group(1)) for m in (*LINK.finditer(prose), *HTML_LINK.finditer(prose))]
     for start, chunk in chunks:
         for regex, check in ((PATH, check_path), (SHORT, check_short), (TEST_FILE, check_test_file),
                              (DOTTED, check_dotted), (LINE_REF, check_line_ref)):
@@ -171,13 +173,12 @@ def check_doc(doc: Path) -> tuple[int, list[Problem]]:
                 why = check(m.group(1))
                 if why:
                     problems.append(Problem(doc, line_of(start + m.start(1)), m.group(1), why))
-    for m in LINK.finditer(prose):
-        target = m.group(1)
-        if re.match(r"[a-z]+:|#", target):
+    for start, target in links:
+        if re.match(r"[a-z]+:|#|//", target, re.IGNORECASE):
             continue
         count += 1
-        if not (doc.parent / unquote(target.split("#")[0])).exists():
-            problems.append(Problem(doc, line_of(m.start(1)), target, "is a link to a missing file"))
+        if not (doc.parent / unquote(target.split("#")[0].split("?")[0])).exists():
+            problems.append(Problem(doc, line_of(start), target, "is a link to a missing file"))
     return count, problems
 
 

@@ -112,8 +112,8 @@
       </div>
       <div class="bands">
         <div class="band" data-node="b1">
-          <div class="name">第 0 層：沒有內部依賴</div>
-          <div class="chips"><code>utils/*</code><code>runtime/events.py</code><code>runtime/limits.py</code><code>runtime/usage.py</code><code>model/dialect.py</code><code>model/endpoint.py</code><code>model/thinking.py</code><code>model/repetition.py</code><code>permission/modes.py</code><code>permission/bash_policy.py</code><code>permission/checkpoint.py</code><code>tools/schema.py</code><code>tools/shell.py</code><code>tools/documents.py</code><code>context/project.py</code><code>task/worktree.py</code></div>
+          <div class="name">第 0 層：最底層</div>
+          <div class="chips"><code>utils/*</code><code>model/repetition.py</code><code>runtime/events.py</code><code>runtime/limits.py</code><code>runtime/usage.py</code><code>model/dialect.py</code><code>model/endpoint.py</code><code>model/thinking.py</code><code>permission/modes.py</code><code>permission/bash_policy.py</code><code>permission/checkpoint.py</code><code>tools/schema.py</code><code>tools/shell.py</code><code>tools/documents.py</code><code>context/project.py</code><code>task/worktree.py</code></div>
         </div>
         <div class="band" data-node="b2">
           <div class="name">第 1 到 2 層：設定、壓縮、工具的基礎</div>
@@ -284,10 +284,10 @@
     <section class="step" data-path="bottom" data-node="b0">
       <h2><span class="num">0</span>先說清楚：子套件有循環，模組沒有</h2>
       <p>只看子套件，<code>context</code>、<code>model</code>、<code>permission</code>、<code>runtime</code>、<code>task</code>、<code>tools</code> 在匯入時互相依賴，形成一個循環。原因是小型的共用模組放在較高層的子套件裡：例如 <code>src/penna/runtime/events.py</code> 屬於 <code>runtime</code>，但 <code>model</code> 也用它。</p>
-      <p>看單一模組，匯入時沒有任何循環（0.0.193 時：90 個模組，0 個匯入時的模組循環）。所以這條路線依模組分層，不依子套件分層。每一層只依賴它下面的層。</p>
+      <p>看單一模組，匯入時沒有任何循環（0.0.207 時：90 個模組，0 個匯入時的模組循環）。所以這條路線依模組分層，不依子套件分層。每一層只依賴它下面的層。</p>
       <p>守住這個結構的是 <code>tests/test_architecture_layers.py</code>：</p>
       <ul>
-        <li><code>tests/test_architecture_layers.py::UPWARD_IMPORT_EXCEPTIONS</code> 列出允許的「往上匯入」（0.0.193 時 29 筆）。新增而沒有登記，測試會失敗。</li>
+        <li><code>tests/test_architecture_layers.py::UPWARD_IMPORT_EXCEPTIONS</code> 列出允許的「往上匯入」（0.0.207 時 29 筆）。新增而沒有登記，測試會失敗。</li>
         <li><code>tests/test_architecture_layers.py::test_top_level_imports_never_form_a_module_cycle</code> 確保模組之間不會出現匯入時的循環。</li>
         <li>延後匯入（在函式裡匯入）形成的 4 個執行期循環登記在 <code>tests/test_architecture_layers.py::RUNTIME_MODULE_CYCLES</code>。</li>
       </ul>
@@ -295,7 +295,8 @@
     </section>
 
     <section class="step" data-path="bottom" data-node="b1">
-      <h2><span class="num">1</span>第 0 層：沒有內部依賴的模組</h2>
+      <h2><span class="num">1</span>第 0 層：最底層的模組</h2>
+      <p>這些模組在匯入時幾乎不匯入 penna 的其他模組：唯一的例外是 <code>src/penna/runtime/events.py</code> 匯入 <code>src/penna/model/repetition.py</code>。</p>
       <ul>
         <li><code>src/penna/utils/</code>：跨程序的檔案鎖 <code>src/penna/utils/file_lock.py::file_lock</code>、解析不可信的 JSON <code>src/penna/utils/json_text.py::loads_untrusted</code>、遮蔽金鑰 <code>src/penna/utils/redact.py::redact</code>。只用標準函式庫，任何一層都可以用。</li>
         <li><code>src/penna/runtime/events.py</code>：<code>Event</code>、<code>TextDelta</code>、<code>ToolCall</code>、<code>ToolResult</code>、<code>Done</code> 與各種結束原因。這是整個系統的共同語言：模型產生事件，迴圈轉送事件，畫面顯示事件。</li>
@@ -353,7 +354,7 @@
         <li>輸入：<code>src/penna/cli/input_layer.py::InputRouter</code>、<code>src/penna/cli/steering.py::SteerInput</code>。</li>
         <li>指令：<code>src/penna/cli/commands.py::COMMANDS</code>、<code>src/penna/cli/panel.py::SettingsPanel</code>（<code>/settings</code> 打開的 Settings 頁）。</li>
         <li>瀏覽器介面：<code>src/penna/cli/web.py::WebApp</code>。</li>
-        <li>最頂端：<code>src/penna/cli/app.py</code>。它匯入 35 個模組（0.0.193 時，含延後匯入），是全專案最多的。</li>
+        <li>最頂端：<code>src/penna/cli/app.py</code>。它匯入 35 個模組（0.0.207 時，含延後匯入），是全專案最多的。</li>
       </ul>
     </section>
 
@@ -368,7 +369,7 @@
   </div>
 </main>
 
-<footer>這個頁面不載入任何外部資源，離線也能看。數字標了版本（0.0.193），程式改了以後用 <code>python scripts/coupling_report.py</code> 重新計算。</footer>
+<footer>這個頁面不載入任何外部資源，離線也能看。數字標了版本（0.0.207），程式改了以後用 <code>python scripts/coupling_report.py</code> 重新計算。</footer>
 
 <script>
 (() => {

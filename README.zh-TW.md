@@ -31,7 +31,7 @@ penna 有 25 個內建工具，涵蓋檔案、shell 指令、網頁、Playwright
 有兩條閱讀路線，兩條都寫在[架構閱讀指南](docs/penna-architecture.zh-TW.md)裡，每一步都標出要打開的檔案與符號。[docs/penna-architecture.html](docs/penna-architecture.html) 用一步加一個部分的圖呈現同樣的兩條路線；請下載後用瀏覽器開啟。
 
 - **由上而下**：想跟著一次請求走時用這條。從 `penna` 指令往下讀：`cli/__init__.py::main`，接著 `cli/launch.py`（啟動與資料夾信任檢查）、`cli/app.py::build`（組裝 `Agent`）、`cli/app.py::run_session`（互動迴圈）、`runtime/loop.py::TurnRunner`（請求迴圈）、`model/pool.py` 與 `runtime/executor.py`、`permission/engine.py`（模型呼叫，以及帶權限檢查的工具呼叫），最後是 `context/`（設定、對話存檔、記憶、壓縮）。
-- **由下而上**：想先認識資料型別時用這條。模組在匯入時沒有循環，所以可以照匯入順序讀：先讀 `utils/` 與 `runtime/events.py`，再讀 `context/config.py` 與 `tools/base.py`，接著 `model/client.py` 與 `permission/engine.py`，然後 `runtime/executor.py`、`runtime/agent.py`、`runtime/loop.py`，最後是 `cli/`。
+- **由下而上**：想先認識資料型別時用這條。模組在匯入時沒有循環，所以可以照匯入順序讀：先讀 `utils/`、`model/repetition.py` 與 `runtime/events.py`，再讀 `context/config.py` 與 `tools/base.py`，接著 `model/client.py` 與 `permission/engine.py`，然後 `runtime/executor.py`、`runtime/agent.py`、`runtime/loop.py`，最後是 `cli/`。
 
 同一份指南還有一張「要改 X，先讀 Y」的表，以及一節說明哪些檢查會抓到錯誤（見下面的「測試與發佈」）。另外兩份文件：
 

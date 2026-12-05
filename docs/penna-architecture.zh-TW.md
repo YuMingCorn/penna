@@ -16,7 +16,7 @@
 
 - 程式碼的位置一律寫成「路徑::符號」，例如 `src/penna/runtime/loop.py::TurnRunner.start`。打開檔案後搜尋符號名稱即可。這份文件不寫行號，因為行號一改程式就過時。
 - `python scripts/check_doc_refs.py` 會檢查 README、`docs/` 下的 Markdown 與 HTML 頁裡的路徑與符號是否還存在；`tests/test_doc_refs.py` 讓每次 pytest 都跑這個檢查。
-- 會隨程式變動的數字（模組數、例外數）都標了「0.0.193 時」。重新計算的指令寫在旁邊。
+- 會隨程式變動的數字（模組數、例外數）都標了「0.0.207 時」。重新計算的指令寫在旁邊。
 
 ### 先認識幾個名詞
 
@@ -127,12 +127,12 @@
 
 如果只看子套件，`context`、`model`、`permission`、`runtime`、`task`、`tools` 這六個子套件在匯入時互相依賴，形成一個循環。原因是小型的共用模組放在較高層的子套件裡。例如 `src/penna/runtime/events.py` 和 `src/penna/runtime/limits.py` 屬於 `runtime`，但 `model` 也用它們。
 
-如果看單一模組，匯入時沒有任何循環（0.0.193 時：90 個模組，0 個匯入時的模組循環）。所以下面的層次是依模組排的，不是依子套件排的。
+如果看單一模組，匯入時沒有任何循環（0.0.207 時：90 個模組，0 個匯入時的模組循環）。所以下面的層次是依模組排的，不是依子套件排的。
 
 這個結構由 `tests/test_architecture_layers.py` 守住：
 
 - `tests/test_architecture_layers.py::SUBPACKAGE_LAYERS_TOP_FIRST` 定義子套件由上到下的順序。
-- `tests/test_architecture_layers.py::UPWARD_IMPORT_EXCEPTIONS` 列出所有允許的「往上匯入」（0.0.193 時共 29 筆，其中 15 筆指向 `runtime.events` 或 `runtime.limits`）。新增往上匯入而沒有登記，測試會失敗。
+- `tests/test_architecture_layers.py::UPWARD_IMPORT_EXCEPTIONS` 列出所有允許的「往上匯入」（0.0.207 時共 29 筆，其中 15 筆指向 `runtime.events` 或 `runtime.limits`）。新增往上匯入而沒有登記，測試會失敗。
 - `tests/test_architecture_layers.py::test_top_level_imports_never_form_a_module_cycle` 確保模組之間不會出現匯入時的循環。
 
 在函式裡面延後執行的匯入（deferred import）會形成 4 個執行期的模組循環，例如 `runtime.agent`、`runtime.loop`、`task.subagent` 三者。這 4 個循環登記在 `tests/test_architecture_layers.py::RUNTIME_MODULE_CYCLES`；出現第 5 個，`tests/test_architecture_layers.py::test_module_cycles_including_deferred_imports_are_exactly_the_known_clusters` 就會失敗。
@@ -143,9 +143,9 @@
 PYTHONUTF8=1 python scripts/coupling_report.py
 ```
 
-### 第 0 層：沒有內部依賴的模組
+### 第 0 層：最底層的模組
 
-先讀這些。它們不匯入 penna 的任何其他模組。
+先讀這些。它們在匯入時幾乎不匯入 penna 的其他模組：唯一的例外是 `src/penna/runtime/events.py` 匯入 `src/penna/model/repetition.py`。
 
 | 模組 | 重要型別或函式 | 為什麼先讀 |
 |---|---|---|
@@ -204,7 +204,7 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 - 輸入：`src/penna/cli/input_layer.py::InputRouter`、`src/penna/cli/steering.py::SteerInput`。
 - 指令：`src/penna/cli/commands.py`（斜線指令）、`src/penna/cli/panel.py::SettingsPanel`（`/settings` 打開的 Settings 頁；`/usage`、`/status`、`/stats` 打開它的其他分頁）。
 - 瀏覽器介面：`src/penna/cli/web.py::WebApp`、`src/penna/cli/web_page.py`。
-- 最上層：`src/penna/cli/app.py`（`build`、`run_session`）。它匯入 35 個模組（0.0.193 時，含延後匯入），是全專案最多的。
+- 最上層：`src/penna/cli/app.py`（`build`、`run_session`）。它匯入 35 個模組（0.0.207 時，含延後匯入），是全專案最多的。
 
 ## 要改 X，先讀 Y
 
@@ -252,7 +252,7 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 | 窮舉測試 | `tests/test_prove_*.py` | 在小的有限範圍裡列出所有組合，逐一檢查，例如每一種權限模式與規則的組合（`tests/test_prove_permission.py::test_deny_beats_ask_beats_allow_for_every_mode_and_rule_combination`）。 |
 | `scripts/bump_version.py` 與 `.githooks/pre-commit` | `git config core.hooksPath .githooks`（每個 clone 一次）；`python scripts/bump_version.py "說明"` | 改到 `src/penna/` 而沒有升版的 commit，pre-commit 會拒絕。`bump_version.py` 升版時同時在 `CHANGELOG.md` 加一筆說明。pre-commit 也對暫存的檔案跑 `penna_lint.py --staged`。 |
 | `scripts/coupling_report.py` | `python scripts/coupling_report.py` | 子套件之間的匯入矩陣、匯入循環、延後匯入。它只報告，不會失敗；規則由 `tests/test_architecture_layers.py` 執行。 |
-| `scripts/check_doc_refs.py` | `python scripts/check_doc_refs.py` | README、`docs/*.md` 與 `docs/*.html`（`<code>` 標籤）裡寫到的路徑、`路徑::符號` 與 `penna.模組.符號` 是否還存在；也擋下寫了行號的參照。`tests/test_doc_refs.py` 在每次 pytest 時跑它。 |
+| `scripts/check_doc_refs.py` | `python scripts/check_doc_refs.py` | README、`docs/*.md` 與 `docs/*.html`（`<code>` 標籤）裡寫到的路徑、`路徑::符號`、`penna.模組.符號` 與連結是否還存在；也擋下寫了行號的參照。`tests/test_doc_refs.py` 在每次 pytest 時跑它，也實際執行一次 `docs/penna-architecture-demo.py`。 |
 
 在 Windows 的 cp950 語系下自己呼叫 pytest 時，先設 `PYTHONUTF8=1`。`scripts/verify.py` 會自動設定。
 
