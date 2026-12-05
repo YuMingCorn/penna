@@ -28,7 +28,7 @@ CASE_DIRECTORY_VARIANTS = ("secrets/x.txt", "SECRETS/x.txt", "Secrets/X.TXT")
 @pytest.fixture(scope="module")
 def workdir(tmp_path_factory) -> Path:
     root = tmp_path_factory.mktemp("prove-permission").resolve()
-    (root / "a.txt").write_text("x")
+    (root / "a.txt").write_text("x", encoding="utf-8")
     return root
 
 
@@ -255,7 +255,7 @@ def test_merging_a_worktree_never_proceeds_without_the_user_even_with_an_allowin
 
 def probe_is_case_insensitive(root: Path) -> bool:
     marker = root / "CaseProbe.TMP"
-    marker.write_text("x")
+    marker.write_text("x", encoding="utf-8")
     try:
         return (root / "caseprobe.tmp").exists()
     finally:
