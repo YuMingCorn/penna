@@ -101,20 +101,22 @@ async def _drive(child: Agent, prompt: str, can_use_tool: Any, forward: Forward 
     return done
 
 
+def _with_note(note: str, names: list[str], message: str) -> str:
+    """把 message（內含 {}，填入 names）接在 note 後面；names 為空就原樣回傳 note。"""
+    if not names:
+        return note
+    extra = message.format(", ".join(names))
+    return f"{note}; {extra}" if note else extra
+
+
 def _with_handover(note: str, handed: list[str]) -> str:
     """子 agent 結束時還有自己派出的背景任務：在說明裡告訴父 agent 這些任務已轉給它。"""
-    if not handed:
-        return note
-    extra = (f"background task(s) {', '.join(handed)} launched by this subagent were handed over to you; "
-             "their reports arrive at the start of a later turn")
-    return f"{note}; {extra}" if note else extra
+    return _with_note(note, handed, "background task(s) {} launched by this subagent were handed over to you; "
+                                    "their reports arrive at the start of a later turn")
 
 
 def _with_stopped_jobs(note: str, stopped: list[str]) -> str:
-    if not stopped:
-        return note
-    extra = f"background job(s) {', '.join(stopped)} started by this subagent were stopped when it finished"
-    return f"{note}; {extra}" if note else extra
+    return _with_note(note, stopped, "background job(s) {} started by this subagent were stopped when it finished")
 
 
 def _report(name: str, done: ev.Done | None, note: str) -> tuple[str, str, int, str]:

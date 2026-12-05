@@ -216,18 +216,19 @@ def env_str(name: str, default: str = "") -> str:
     return os.environ.get(name, "").strip() or default
 
 
-def env_int(name: str, default: int) -> int:
+def _env_number(convert, name: str, default):
     try:
-        return int(os.environ.get(name, "").strip() or default)
+        return convert(os.environ.get(name, "").strip() or default)
     except ValueError:
         return default
+
+
+def env_int(name: str, default: int) -> int:
+    return _env_number(int, name, default)
 
 
 def env_float(name: str, default: float) -> float:
-    try:
-        return float(os.environ.get(name, "").strip() or default)
-    except ValueError:
-        return default
+    return _env_number(float, name, default)
 
 
 def env_bool(name: str, default: bool) -> bool:

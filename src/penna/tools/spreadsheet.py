@@ -16,6 +16,7 @@ from xml.sax.saxutils import escape
 
 from ..utils.temp_files import sibling_temp
 from .base import Tool, ToolContext, _async, obj, resolve_path
+from .documents import _col_name
 
 MAX_CELLS = 1_000_000
 APPLICATION = "penna WriteSpreadsheet"
@@ -48,14 +49,6 @@ _STYLES = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 
 class SpreadsheetError(ValueError):
     pass
-
-
-def _col(index: int) -> str:
-    name = ""
-    while index:
-        index, rem = divmod(index - 1, 26)
-        name = chr(65 + rem) + name
-    return name
 
 
 def _width(text: str) -> int:
@@ -158,7 +151,7 @@ def _sheet_xml(rows: list, header: bool) -> str:
             raise SpreadsheetError(f"row {r}: a sheet holds at most {_MAX_COLS:,} columns")
         cells = []
         for c, value in enumerate(row, 1):
-            xml, shown = _cell(f"{_col(c)}{r}", value, header and r == 1)
+            xml, shown = _cell(f"{_col_name(c)}{r}", value, header and r == 1)
             if xml:
                 cells.append(xml)
                 widths[c] = max(widths.get(c, 0), _width(shown))

@@ -77,6 +77,7 @@ _PRIVATE_NAMES_BY_MODULE_PAIR = {
     ("tools.document_write", "tools.spreadsheet"): {"_XML_ILLEGAL"},
     ("tools.files", "tools.base"): {"_async", "_rel"},
     ("tools.spreadsheet", "tools.base"): {"_async"},
+    ("tools.spreadsheet", "tools.documents"): {"_col_name"},
     ("tools.spreadsheet_calc", "tools.base"): {"_async"},
     ("tools.spreadsheet_calc", "tools.documents"): {
         "_col_index", "_col_name", "_date_styles", "_local", "_number", "_rel_id", "_rels", "_serial_to_text",

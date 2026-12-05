@@ -23,7 +23,7 @@ from penna.tools import ToolContext
 from penna.tools.bash import JobManager
 from penna.tools.documents import _col_index, _col_name
 from penna.tools.files import _read
-from penna.tools.spreadsheet import (SpreadsheetError, _col, _date_serial, _write_spreadsheet, build_xlsx, sibling_temp,
+from penna.tools.spreadsheet import (SpreadsheetError, _date_serial, _write_spreadsheet, build_xlsx, sibling_temp,
                                      write_zip)
 from penna.tools.spreadsheet_calc import _aggregate_cells, _parse_range, _xlsx_cells
 from penna.tools.spreadsheet_update import (UPDATE_APPLICATION, _Sheet, _locked_cells, _recalculate_on_open, _set_application,
@@ -555,7 +555,7 @@ COLUMN_LABELS = ["".join(p) for n in (1, 2, 3) for p in itertools.product("ABCDE
 @PROP
 @given(st.integers(1, 16384))
 def test_column_numbers_and_letters_are_inverse_and_follow_the_excel_label_order(number):
-    assert _col_name(number) == COLUMN_LABELS[number - 1] == _col(number) and _col_index(_col_name(number)) == number
+    assert _col_name(number) == COLUMN_LABELS[number - 1] and _col_index(_col_name(number)) == number
 
 
 def attribute_map(tag: str) -> dict[str, str]:
