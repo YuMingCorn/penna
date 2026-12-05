@@ -1,0 +1,455 @@
+{
+ "env": {
+  "commit": "",
+  "src_dirty": false,
+  "python": "3.14.3",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "prompt_toolkit": "3.0.53",
+  "rich": "15.0.0",
+  "wcwidth": "0.9.5",
+  "cpus": 20,
+  "when": "2026-12-05 15:04:44"
+ },
+ "conpty": {
+  "frames_total": 174,
+  "warm": {
+   "frames": 1,
+   "fps": 1.0,
+   "causes": {
+    "key": 0,
+    "resize": 0,
+    "output": 0,
+    "other": 1
+   },
+   "output_fps": 0.0,
+   "key_fps": 0.0,
+   "d_render_flush": {
+    "n": 1,
+    "p50": 18.4775,
+    "p95": 18.4775,
+    "max": 18.4775,
+    "mean": 18.4775
+   },
+   "flush_only": {
+    "n": 1,
+    "p50": 0.6731,
+    "p95": 0.6731,
+    "max": 0.6731,
+    "mean": 0.6731
+   },
+   "view_in_frame": {
+    "n": 1,
+    "p50": 0.377,
+    "p95": 0.377,
+    "max": 0.377,
+    "mean": 0.377
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 8417,
+    "max": 8417
+   }
+  },
+  "stream": {
+   "frames": 126,
+   "fps": 21.0,
+   "causes": {
+    "key": 119,
+    "resize": 0,
+    "output": 7,
+    "other": 0
+   },
+   "output_fps": 1.2,
+   "key_fps": 19.8,
+   "d_render_flush": {
+    "n": 126,
+    "p50": 3.761,
+    "p95": 13.0105,
+    "max": 18.7959,
+    "mean": 5.119
+   },
+   "flush_only": {
+    "n": 126,
+    "p50": 0.2896,
+    "p95": 0.6352,
+    "max": 7.3993,
+    "mean": 0.4054
+   },
+   "view_in_frame": {
+    "n": 126,
+    "p50": 0.022,
+    "p95": 0.0467,
+    "max": 0.1966,
+    "mean": 0.0295
+   },
+   "gc_in_frame_max_ms": 13.88,
+   "bytes_per_frame": {
+    "p50": 110.0,
+    "max": 7986
+   }
+  },
+  "stream_resize": {
+   "frames": 44,
+   "fps": 22.0,
+   "causes": {
+    "key": 39,
+    "resize": 0,
+    "output": 5,
+    "other": 0
+   },
+   "output_fps": 2.5,
+   "key_fps": 19.5,
+   "d_render_flush": {
+    "n": 44,
+    "p50": 4.1404,
+    "p95": 13.232,
+    "max": 16.1782,
+    "mean": 5.6769
+   },
+   "flush_only": {
+    "n": 44,
+    "p50": 0.2852,
+    "p95": 0.5133,
+    "max": 1.2879,
+    "mean": 0.3164
+   },
+   "view_in_frame": {
+    "n": 44,
+    "p50": 0.0233,
+    "p95": 0.1953,
+    "max": 0.2902,
+    "mean": 0.0483
+   },
+   "gc_in_frame_max_ms": 9.15,
+   "bytes_per_frame": {
+    "p50": 71.0,
+    "max": 3948
+   }
+  },
+  "cooldown": {
+   "frames": 2,
+   "fps": 2.0,
+   "causes": {
+    "key": 0,
+    "resize": 0,
+    "output": 1,
+    "other": 1
+   },
+   "output_fps": 1.0,
+   "key_fps": 0.0,
+   "d_render_flush": {
+    "n": 2,
+    "p50": 2.8385,
+    "p95": 2.8441,
+    "max": 2.8441,
+    "mean": 2.8413
+   },
+   "flush_only": {
+    "n": 2,
+    "p50": 0.1881,
+    "p95": 0.2151,
+    "max": 0.2151,
+    "mean": 0.2016
+   },
+   "view_in_frame": {
+    "n": 2,
+    "p50": 0.0199,
+    "p95": 0.0219,
+    "max": 0.0219,
+    "mean": 0.0209
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 111.5,
+    "max": 201
+   }
+  },
+  "after": {
+   "frames": 1,
+   "fps": 1.0,
+   "causes": {
+    "key": 0,
+    "resize": 0,
+    "output": 0,
+    "other": 1
+   },
+   "output_fps": 0.0,
+   "key_fps": 0.0,
+   "d_render_flush": {
+    "n": 1,
+    "p50": 6.0948,
+    "p95": 6.0948,
+    "max": 6.0948,
+    "mean": 6.0948
+   },
+   "flush_only": {
+    "n": 1,
+    "p50": 0.4814,
+    "p95": 0.4814,
+    "max": 0.4814,
+    "mean": 0.4814
+   },
+   "view_in_frame": {
+    "n": 1,
+    "p50": 0.0,
+    "p95": 0.0,
+    "max": 0.0,
+    "mean": 0.0
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 852,
+    "max": 852
+   }
+  },
+  "idle": {
+   "frames": 0,
+   "fps": 0.0,
+   "causes": {
+    "key": 0,
+    "resize": 0,
+    "output": 0,
+    "other": 0
+   }
+  },
+  "resize_frames": {
+   "n": 5,
+   "d_render_flush": {
+    "n": 5,
+    "p50": 10.3091,
+    "p95": 13.232,
+    "max": 13.232,
+    "mean": 9.3952
+   },
+   "transcript_resize_in_frame": {
+    "n": 5,
+    "p50": 0.0042,
+    "p95": 0.0057,
+    "max": 0.0057,
+    "mean": 0.0039
+   },
+   "get_size_in_frame": {
+    "n": 5,
+    "p50": 0.3676,
+    "p95": 0.6315,
+    "max": 0.6315,
+    "mean": 0.3605
+   }
+  },
+  "transcript_resize_calls": {
+   "n": 173,
+   "p50": 0.0027,
+   "p95": 0.0055,
+   "max": 0.1634,
+   "mean": 0.0038
+  },
+  "get_size_calls": {
+   "n": 218,
+   "p50": 0.0725,
+   "p95": 0.2332,
+   "max": 3.1624,
+   "mean": 0.1215
+  },
+  "gc_pauses": {
+   "n": 67,
+   "p50": 0.0013,
+   "p95": 9.1509,
+   "max": 13.8762,
+   "mean": 0.8781,
+   "over_8ms": 4
+  },
+  "gc_pauses_by_phase": {
+   "before_first_frame": {
+    "n": 2,
+    "p50": 0.0016,
+    "p95": 0.0032,
+    "max": 0.0032,
+    "mean": 0.0024,
+    "over_8ms": 0
+   },
+   "stream": {
+    "n": 19,
+    "p50": 0.0011,
+    "p95": 13.5171,
+    "max": 13.8762,
+    "mean": 1.443,
+    "over_8ms": 2
+   },
+   "stream_resize": {
+    "n": 6,
+    "p50": 0.0017,
+    "p95": 9.1509,
+    "max": 9.1509,
+    "mean": 2.7793,
+    "over_8ms": 1
+   },
+   "after": {
+    "n": 40,
+    "p50": 0.0013,
+    "p95": 1.6769,
+    "max": 9.7891,
+    "mean": 0.3684,
+    "over_8ms": 1
+   }
+  },
+  "slowest_frames": [
+   {
+    "flush": 0.35,
+    "bytes": 5431,
+    "view": 0.02,
+    "resize": 0.0,
+    "get_size": 0.07,
+    "gc": 13.52,
+    "wrote": true,
+    "dur": 18.8,
+    "rel": 1.6884901000012178,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ],
+    "cause": "key"
+   },
+   {
+    "flush": 0.67,
+    "bytes": 8417,
+    "view": 0.38,
+    "resize": 0.0,
+    "get_size": 0.03,
+    "gc": 0.0,
+    "wrote": false,
+    "dur": 18.48,
+    "rel": 0.0,
+    "phase": "warm",
+    "size": [
+     119,
+     37
+    ],
+    "cause": "other"
+   },
+   {
+    "flush": 0.19,
+    "bytes": 171,
+    "view": 0.03,
+    "resize": 0.0,
+    "get_size": 0.13,
+    "gc": 0.0,
+    "wrote": true,
+    "dur": 16.97,
+    "rel": 3.460028199999215,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ],
+    "cause": "key"
+   },
+   {
+    "flush": 0.16,
+    "bytes": 67,
+    "view": 0.03,
+    "resize": 0.0,
+    "get_size": 0.06,
+    "gc": 13.88,
+    "wrote": true,
+    "dur": 16.91,
+    "rel": 5.0843669999994745,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ],
+    "cause": "key"
+   },
+   {
+    "flush": 0.31,
+    "bytes": 4360,
+    "view": 0.03,
+    "resize": 0.0,
+    "get_size": 0.08,
+    "gc": 0.0,
+    "wrote": true,
+    "dur": 16.55,
+    "rel": 2.143497600001865,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ],
+    "cause": "key"
+   }
+  ],
+  "exit_replay_ms": 1733.4,
+  "sync": {
+   "enabled": null,
+   "input_text": "",
+   "at_s": 0.818
+  },
+  "sent": {
+   "chunks": 1438,
+   "keys": 0
+  },
+  "transcript_lines": 10011,
+  "idle_after_render_10s": 0,
+  "idle_cpu_s_10s": 0.0,
+  "status_fn_calls": {
+   "after": 2,
+   "warm": 2,
+   "stream": 14,
+   "stream_resize": 9,
+   "cooldown": 2,
+   "idle": 1
+  },
+  "at_bottom_after": false,
+  "t0_perf": 24208.7378091,
+  "stalls": [
+   {
+    "samples": [
+     "  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 798, in print_formatted_text\n    attrs = attrs_for_style_string[style_str]\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 286, in __missing__\n    attrs = self.get_attrs_for_style_str(style_str)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 405, in get_attrs_for_style_str\n    return self._merged_style.get_attrs_for_style_str(style_str, default)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 393, in _merged_style\n    return self._style.get(self.invalidation_hash(), get)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 408, in invalidation_hash\n    return tuple(s.invalidation_hash() for s in self.styles)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 408, in <genexpr>\n    return tuple(s.invalidation_hash() for s in self.styles)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 408, in invalidation_hash\n    return tuple(s.invalidation_hash() for s in self.styles)\n",
+     "  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 164, in print_formatted_text\n    render()\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 798, in print_formatted_text\n    attrs = attrs_for_style_string[style_str]\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 286, in __missing__\n    attrs = self.get_attrs_for_style_str(style_str)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 405, in get_attrs_for_style_str\n    return self._merged_style.get_attrs_for_style_str(style_str, default)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 321, in get_attrs_for_style_str\n    return _merge_attrs(list_of_attrs)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 344, in _merge_attrs\n    return Attrs(\n  File \"<string>\", line 1, in <lambda>\n",
+     "  File \"C:\\Users\\Corn\\AppData\\Local\\Temp\\penna-proto\\oldsrc\\src\\penna\\cli\\screen.py\", line 899, in run\n    self.replay()\n  File \"C:\\Users\\Corn\\AppData\\Local\\Temp\\penna-proto\\oldsrc\\src\\penna\\cli\\screen.py\", line 913, in replay\n    print_formatted_text(FormattedText(frags), end=\"\", output=self.output)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 164, in print_formatted_text\n    render()\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 798, in print_formatted_text\n    attrs = attrs_for_style_string[style_str]\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 286, in __missing__\n    attrs = self.get_attrs_for_style_str(style_str)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 405, in get_attrs_for_style_str\n    return self._merged_style.get_attrs_for_style_str(style_str, default)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 285, in get_attrs_for_style_str\n    if not names:\n",
+     "  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 798, in print_formatted_text\n    attrs = attrs_for_style_string[style_str]\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 286, in __missing__\n    attrs = self.get_attrs_for_style_str(style_str)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 405, in get_attrs_for_style_str\n    return self._merged_style.get_attrs_for_style_str(style_str, default)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 393, in _merged_style\n    return self._style.get(self.invalidation_hash(), get)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 408, in invalidation_hash\n    return tuple(s.invalidation_hash() for s in self.styles)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 408, in <genexpr>\n    return tuple(s.invalidation_hash() for s in self.styles)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 324, in invalidation_hash\n    return id(self.class_names_and_attrs)\n",
+     "  File \"C:\\Users\\Corn\\AppData\\Local\\Temp\\penna-proto\\oldsrc\\src\\penna\\cli\\screen.py\", line 913, in replay\n    print_formatted_text(FormattedText(frags), end=\"\", output=self.output)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 164, in print_formatted_text\n    render()\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 798, in print_formatted_text\n    attrs = attrs_for_style_string[style_str]\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 286, in __missing__\n    attrs = self.get_attrs_for_style_str(style_str)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 405, in get_attrs_for_style_str\n    return self._merged_style.get_attrs_for_style_str(style_str, default)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 321, in get_attrs_for_style_str\n    return _merge_attrs(list_of_attrs)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 348, in _merge_attrs\n    underline=_or(False, *[a.underline for a in list_of_attrs]),\n",
+     "  File \"C:\\Users\\Corn\\AppData\\Local\\Temp\\penna-proto\\oldsrc\\src\\penna\\cli\\screen.py\", line 913, in replay\n    print_formatted_text(FormattedText(frags), end=\"\", output=self.output)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 164, in print_formatted_text\n    render()\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 821, in print_formatted_text\n    output.flush()\n  File \"C:\\Users\\Corn\\AppData\\Local\\Temp\\penna-proto\\oldsrc\\scripts\\bench_tui.py\", line 446, in flush\n    orig_flush()\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\windows10.py\", line 59, in flush\n    self.vt100_output.flush()\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\vt100.py\", line 707, in flush\n    flush_stdout(self.stdout, data)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\flush_stdout.py\", line 34, in flush_stdout\n    stdout.buffer.write(data.encode(stdout.encoding or \"utf-8\", \"replace\"))\n"
+    ],
+    "age_s": 1.73,
+    "start_rel_s": 20.71,
+    "phase": "exit_replay"
+   }
+  ],
+  "output_class": "Windows10_Output",
+  "input_class": "Win32Input",
+  "key_latency": {
+   "n": 158,
+   "sent": 158,
+   "send_to_frame": {
+    "n": 158,
+    "p50": 14.6239,
+    "p95": 23.3316,
+    "max": 30.1332,
+    "mean": 15.0305
+   }
+  },
+  "pty_bytes_read_by_parent": 2953370,
+  "parent_answered_cpr": true,
+  "cpr_queries_seen": 4,
+  "sync_mode": "auto",
+  "parent_answered_decrqm": true,
+  "decrqm_replies_sent": 0,
+  "sync_check": {
+   "expected_enabled": true,
+   "enabled": null,
+   "input_text_after_reply": "",
+   "ok": false
+  }
+ },
+ "probe_conpty": {
+  "raw_reply": "\\x1b[?2026;2$y",
+  "decrqm_2026": 2,
+  "supported": true,
+  "got_da1": false,
+  "term_program": "",
+  "wt_session": false,
+  "query_passed_through_to_host": true
+ }
+}

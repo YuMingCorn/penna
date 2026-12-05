@@ -1,0 +1,352 @@
+{
+ "env": {
+  "commit": "1290bb1",
+  "src_dirty": true,
+  "python": "3.14.3",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "prompt_toolkit": "3.0.53",
+  "rich": "15.0.0",
+  "wcwidth": "0.9.5",
+  "cpus": 20,
+  "when": "2026-12-05 14:57:13"
+ },
+ "conpty-exit": {
+  "sync1_close": {
+   "child_finished": true,
+   "bytes": 73953,
+   "ok": true,
+   "checks": {
+    "alternate_screen": {
+     "last_on": 88,
+     "last_off": 21123,
+     "ok": true
+    },
+    "mouse_1000": {
+     "last_on": 112,
+     "last_off": 21131,
+     "ok": true
+    },
+    "mouse_1003": {
+     "last_on": 120,
+     "last_off": 21155,
+     "ok": true
+    },
+    "mouse_1006": {
+     "last_on": 136,
+     "last_off": 21147,
+     "ok": true
+    },
+    "bracketed_paste": {
+     "last_on": 99,
+     "last_off": 21163,
+     "ok": true
+    },
+    "cursor_shown": {
+     "last_hide": 20780,
+     "last_show": 21104,
+     "ok": true
+    },
+    "sync": {
+     "bsu": 3,
+     "esu": 4,
+     "ok": true
+    },
+    "autowrap_on": {
+     "last_off": 21214,
+     "last_on": 73930,
+     "ok": true
+    },
+    "replay_after_leaving_alt_screen": {
+     "mark_at": 73907,
+     "left_alt_at": 21123,
+     "ok": true
+    },
+    "child_finished_after_replay": {
+     "ok": true
+    }
+   },
+   "tail": "51;48;2;30;30;30mrange(last, \u001b[0m\u001b[38;2;57;246;75;48;2;30;30;30m-1, \u001b[0m\u001b[38;2;178;94;93;48;2;30;30;30m-1): \u001b[0m\r\nlast line before exit\r\n\u001b[?7hCHILD-DONE close\r\n"
+  },
+  "sync1_cancel": {
+   "child_finished": true,
+   "bytes": 73954,
+   "ok": true,
+   "checks": {
+    "alternate_screen": {
+     "last_on": 88,
+     "last_off": 21123,
+     "ok": true
+    },
+    "mouse_1000": {
+     "last_on": 112,
+     "last_off": 21131,
+     "ok": true
+    },
+    "mouse_1003": {
+     "last_on": 120,
+     "last_off": 21155,
+     "ok": true
+    },
+    "mouse_1006": {
+     "last_on": 136,
+     "last_off": 21147,
+     "ok": true
+    },
+    "bracketed_paste": {
+     "last_on": 99,
+     "last_off": 21163,
+     "ok": true
+    },
+    "cursor_shown": {
+     "last_hide": 20780,
+     "last_show": 21104,
+     "ok": true
+    },
+    "sync": {
+     "bsu": 3,
+     "esu": 4,
+     "ok": true
+    },
+    "autowrap_on": {
+     "last_off": 21214,
+     "last_on": 73930,
+     "ok": true
+    },
+    "replay_after_leaving_alt_screen": {
+     "mark_at": 73907,
+     "left_alt_at": 21123,
+     "ok": true
+    },
+    "child_finished_after_replay": {
+     "ok": true
+    }
+   },
+   "tail": "1;48;2;30;30;30mrange(last, \u001b[0m\u001b[38;2;57;246;75;48;2;30;30;30m-1, \u001b[0m\u001b[38;2;178;94;93;48;2;30;30;30m-1): \u001b[0m\r\nlast line before exit\r\n\u001b[?7hCHILD-DONE cancel\r\n"
+  },
+  "sync1_exception": {
+   "child_finished": true,
+   "bytes": 73957,
+   "ok": true,
+   "checks": {
+    "alternate_screen": {
+     "last_on": 88,
+     "last_off": 21123,
+     "ok": true
+    },
+    "mouse_1000": {
+     "last_on": 112,
+     "last_off": 21131,
+     "ok": true
+    },
+    "mouse_1003": {
+     "last_on": 120,
+     "last_off": 21155,
+     "ok": true
+    },
+    "mouse_1006": {
+     "last_on": 136,
+     "last_off": 21147,
+     "ok": true
+    },
+    "bracketed_paste": {
+     "last_on": 99,
+     "last_off": 21163,
+     "ok": true
+    },
+    "cursor_shown": {
+     "last_hide": 20780,
+     "last_show": 21104,
+     "ok": true
+    },
+    "sync": {
+     "bsu": 3,
+     "esu": 4,
+     "ok": true
+    },
+    "autowrap_on": {
+     "last_off": 21214,
+     "last_on": 73930,
+     "ok": true
+    },
+    "replay_after_leaving_alt_screen": {
+     "mark_at": 73907,
+     "left_alt_at": 21123,
+     "ok": true
+    },
+    "child_finished_after_replay": {
+     "ok": true
+    }
+   },
+   "tail": "8;2;30;30;30mrange(last, \u001b[0m\u001b[38;2;57;246;75;48;2;30;30;30m-1, \u001b[0m\u001b[38;2;178;94;93;48;2;30;30;30m-1): \u001b[0m\r\nlast line before exit\r\n\u001b[?7hCHILD-DONE exception\r\n"
+  },
+  "sync0_close": {
+   "child_finished": true,
+   "bytes": 73897,
+   "ok": true,
+   "checks": {
+    "alternate_screen": {
+     "last_on": 80,
+     "last_off": 21075,
+     "ok": true
+    },
+    "mouse_1000": {
+     "last_on": 104,
+     "last_off": 21083,
+     "ok": true
+    },
+    "mouse_1003": {
+     "last_on": 112,
+     "last_off": 21107,
+     "ok": true
+    },
+    "mouse_1006": {
+     "last_on": 128,
+     "last_off": 21099,
+     "ok": true
+    },
+    "bracketed_paste": {
+     "last_on": 91,
+     "last_off": 21115,
+     "ok": true
+    },
+    "cursor_shown": {
+     "last_hide": 20740,
+     "last_show": 21064,
+     "ok": true
+    },
+    "sync": {
+     "bsu": 0,
+     "esu": 0,
+     "ok": true
+    },
+    "autowrap_on": {
+     "last_off": 21158,
+     "last_on": 73874,
+     "ok": true
+    },
+    "replay_after_leaving_alt_screen": {
+     "mark_at": 73851,
+     "left_alt_at": 21075,
+     "ok": true
+    },
+    "child_finished_after_replay": {
+     "ok": true
+    }
+   },
+   "tail": "51;48;2;30;30;30mrange(last, \u001b[0m\u001b[38;2;57;246;75;48;2;30;30;30m-1, \u001b[0m\u001b[38;2;178;94;93;48;2;30;30;30m-1): \u001b[0m\r\nlast line before exit\r\n\u001b[?7hCHILD-DONE close\r\n"
+  },
+  "sync0_cancel": {
+   "child_finished": true,
+   "bytes": 73898,
+   "ok": true,
+   "checks": {
+    "alternate_screen": {
+     "last_on": 80,
+     "last_off": 21075,
+     "ok": true
+    },
+    "mouse_1000": {
+     "last_on": 104,
+     "last_off": 21083,
+     "ok": true
+    },
+    "mouse_1003": {
+     "last_on": 112,
+     "last_off": 21107,
+     "ok": true
+    },
+    "mouse_1006": {
+     "last_on": 128,
+     "last_off": 21099,
+     "ok": true
+    },
+    "bracketed_paste": {
+     "last_on": 91,
+     "last_off": 21115,
+     "ok": true
+    },
+    "cursor_shown": {
+     "last_hide": 20740,
+     "last_show": 21064,
+     "ok": true
+    },
+    "sync": {
+     "bsu": 0,
+     "esu": 0,
+     "ok": true
+    },
+    "autowrap_on": {
+     "last_off": 21158,
+     "last_on": 73874,
+     "ok": true
+    },
+    "replay_after_leaving_alt_screen": {
+     "mark_at": 73851,
+     "left_alt_at": 21075,
+     "ok": true
+    },
+    "child_finished_after_replay": {
+     "ok": true
+    }
+   },
+   "tail": "1;48;2;30;30;30mrange(last, \u001b[0m\u001b[38;2;57;246;75;48;2;30;30;30m-1, \u001b[0m\u001b[38;2;178;94;93;48;2;30;30;30m-1): \u001b[0m\r\nlast line before exit\r\n\u001b[?7hCHILD-DONE cancel\r\n"
+  },
+  "sync0_exception": {
+   "child_finished": true,
+   "bytes": 73901,
+   "ok": true,
+   "checks": {
+    "alternate_screen": {
+     "last_on": 80,
+     "last_off": 21075,
+     "ok": true
+    },
+    "mouse_1000": {
+     "last_on": 104,
+     "last_off": 21083,
+     "ok": true
+    },
+    "mouse_1003": {
+     "last_on": 112,
+     "last_off": 21107,
+     "ok": true
+    },
+    "mouse_1006": {
+     "last_on": 128,
+     "last_off": 21099,
+     "ok": true
+    },
+    "bracketed_paste": {
+     "last_on": 91,
+     "last_off": 21115,
+     "ok": true
+    },
+    "cursor_shown": {
+     "last_hide": 20740,
+     "last_show": 21064,
+     "ok": true
+    },
+    "sync": {
+     "bsu": 0,
+     "esu": 0,
+     "ok": true
+    },
+    "autowrap_on": {
+     "last_off": 21158,
+     "last_on": 73874,
+     "ok": true
+    },
+    "replay_after_leaving_alt_screen": {
+     "mark_at": 73851,
+     "left_alt_at": 21075,
+     "ok": true
+    },
+    "child_finished_after_replay": {
+     "ok": true
+    }
+   },
+   "tail": "8;2;30;30;30mrange(last, \u001b[0m\u001b[38;2;57;246;75;48;2;30;30;30m-1, \u001b[0m\u001b[38;2;178;94;93;48;2;30;30;30m-1): \u001b[0m\r\nlast line before exit\r\n\u001b[?7hCHILD-DONE exception\r\n"
+  },
+  "all_ok": true
+ }
+}

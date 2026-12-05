@@ -1,0 +1,233 @@
+{
+ "env": {
+  "commit": "1290bb1",
+  "src_dirty": true,
+  "python": "3.14.3",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "prompt_toolkit": "3.0.53",
+  "rich": "15.0.0",
+  "wcwidth": "0.9.5",
+  "cpus": 20,
+  "when": "2026-12-05 14:11:24"
+ },
+ "micro": {
+  "lines": 10000,
+  "default_max_lines": 5000,
+  "a_rich_print_line": {
+   "n": 10000,
+   "p50": 0.0656,
+   "p95": 0.1623,
+   "max": 1.0512,
+   "mean": 0.0863
+  },
+  "b_ansi_parse_line": {
+   "n": 10000,
+   "p50": 0.032,
+   "p95": 0.1305,
+   "max": 0.4795,
+   "mean": 0.0484
+  },
+  "fragments_per_line": {
+   "mean": 7.95,
+   "max": 111,
+   "chars_per_fragment": 9.94
+  },
+  "ansi_bytes_total": 3166036,
+  "a_rich_print_chunk": {
+   "n": 5000,
+   "p50": 0.0179,
+   "p95": 0.0264,
+   "max": 0.2371,
+   "mean": 0.0191
+  },
+  "b_ansi_parse_chunk": {
+   "n": 5000,
+   "p50": 0.0037,
+   "p95": 0.005,
+   "max": 0.1599,
+   "mean": 0.0038
+  },
+  "c_write_line_fill": {
+   "n": 10000,
+   "p50": 0.038,
+   "p95": 0.1645,
+   "max": 1.7098,
+   "mean": 0.0561
+  },
+  "rows_at_120": 14484,
+  "c_replay_text_10k": {
+   "n": 7,
+   "p50": 49.3934,
+   "p95": 76.4512,
+   "max": 76.4512,
+   "mean": 52.8991
+  },
+  "c_replay_text_bytes": 2860228,
+  "raw_store_memory": {
+   "lines": 10000,
+   "raws_getsizeof_mb": 4.88,
+   "raw_chars_mb": 2.71,
+   "lines_sharing_text_with_fragments": 2603,
+   "transcript_traced_mb": 17.52
+  },
+  "c_view_tail": {
+   "n": 2000,
+   "p50": 0.0051,
+   "p95": 0.0055,
+   "max": 0.2374,
+   "mean": 0.0052
+  },
+  "c_view_scroll_random": {
+   "n": 2000,
+   "p50": 0.0099,
+   "p95": 0.0158,
+   "max": 0.1717,
+   "mean": 0.0108
+  },
+  "c_scroll_page_view_warm": {
+   "n": 1000,
+   "p50": 0.0134,
+   "p95": 0.0186,
+   "max": 0.0461,
+   "mean": 0.0136
+  },
+  "c_scroll_wheel_view_warm": {
+   "n": 1000,
+   "p50": 0.0076,
+   "p95": 0.0091,
+   "max": 0.0442,
+   "mean": 0.0076
+  },
+  "c_jump_top_view": {
+   "n": 20,
+   "p50": 0.0071,
+   "p95": 0.01,
+   "max": 0.0181,
+   "mean": 0.0079
+  },
+  "c_view_top": {
+   "n": 50,
+   "p50": 0.0067,
+   "p95": 0.0071,
+   "max": 0.0072,
+   "mean": 0.0067
+  },
+  "c_jump_bottom_view": {
+   "n": 20,
+   "p50": 0.0058,
+   "p95": 0.0074,
+   "max": 0.0103,
+   "mean": 0.0061
+  },
+  "c_resize_frame_by_width": {
+   "80": {
+    "n": 3,
+    "p50": 0.1503,
+    "p95": 0.1819,
+    "max": 0.1819,
+    "mean": 0.1591
+   },
+   "60": {
+    "n": 3,
+    "p50": 0.1309,
+    "p95": 0.1353,
+    "max": 0.1353,
+    "mean": 0.1302
+   },
+   "120": {
+    "n": 3,
+    "p50": 0.1735,
+    "p95": 0.1749,
+    "max": 0.1749,
+    "mean": 0.1645
+   },
+   "100": {
+    "n": 3,
+    "p50": 0.1809,
+    "p95": 0.1854,
+    "max": 0.1854,
+    "mean": 0.1818
+   }
+  },
+  "c_resize_frame_all": {
+   "n": 12,
+   "p50": 0.1735,
+   "p95": 0.1819,
+   "max": 0.1854,
+   "mean": 0.1589
+  },
+  "c_scroll_page_view_cold_after_resize": {
+   "n": 60,
+   "p50": 0.1783,
+   "p95": 0.3408,
+   "max": 0.3487,
+   "mean": 0.1893
+  },
+  "e2e_chunk_print_to_transcript": {
+   "n": 3000,
+   "p50": 0.0253,
+   "p95": 0.0915,
+   "max": 0.5608,
+   "mean": 0.0337
+  },
+  "c_write_line_at_cap": {
+   "n": 2000,
+   "p50": 0.0404,
+   "p95": 0.1676,
+   "max": 8.3228,
+   "mean": 0.084
+  },
+  "c_write_block_4000_lines_once": {
+   "n": 5,
+   "p50": 2.8577,
+   "p95": 3.0415,
+   "max": 3.0415,
+   "mean": 2.8984
+  },
+  "e2e_longline_chunk_by_length": {
+   "0-1k": {
+    "n": 250,
+    "p50": 0.025,
+    "p95": 0.0289,
+    "max": 0.0755,
+    "mean": 0.0254
+   },
+   "1k-5k": {
+    "n": 1000,
+    "p50": 0.0248,
+    "p95": 0.0281,
+    "max": 0.0922,
+    "mean": 0.025
+   },
+   "5k-10k": {
+    "n": 1250,
+    "p50": 0.0252,
+    "p95": 0.0286,
+    "max": 0.0923,
+    "mean": 0.0255
+   },
+   "10k-20k": {
+    "n": 2500,
+    "p50": 0.0256,
+    "p95": 0.029,
+    "max": 0.115,
+    "mean": 0.0259
+   }
+  },
+  "status_bar_render": {
+   "n": 500,
+   "p50": 0.1074,
+   "p95": 0.1104,
+   "max": 2.0917,
+   "mean": 0.1118
+  },
+  "status_context_estimate_200msgs": {
+   "n": 20,
+   "p50": 2.1365,
+   "p95": 2.2499,
+   "max": 2.3591,
+   "mean": 2.1575
+  },
+  "status_context_estimate_bytes": 322159
+ }
+}

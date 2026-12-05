@@ -1,0 +1,37 @@
+失敗：conpty：同步輸出的開關或輸入框不符預期（sync_check）
+round 1 head 15:01:45 -> 15:02:11
+寫入 docs\bench\phase1-runs\after-1c-conpty-v3-sync0-r1.json
+round 1 s0 15:02:11 -> 15:02:36
+寫入 docs\bench\phase1-runs\after-1c-conpty-v3-sync1-r1.json
+round 1 s1 15:02:36 -> 15:03:01
+寫入 docs\bench\phase1-runs\after-1c-conpty-v3-sync1-r2.json
+round 2 s1 15:03:01 -> 15:03:25
+寫入 docs\bench\phase1-runs\after-1c-conpty-v3-sync0-r2.json
+round 2 s0 15:03:25 -> 15:03:51
+失敗：conpty：同步輸出的開關或輸入框不符預期（sync_check）
+round 2 head 15:03:51 -> 15:04:18
+寫入 docs\bench\phase1-runs\after-1c-conpty-v3-sync0-r3.json
+round 3 s0 15:04:18 -> 15:04:43
+失敗：conpty：同步輸出的開關或輸入框不符預期（sync_check）
+round 3 head 15:04:43 -> 15:05:11
+寫入 docs\bench\phase1-runs\after-1c-conpty-v3-sync1-r3.json
+round 3 s1 15:05:11 -> 15:05:36
+寫入 docs\bench\phase1-runs\after-1c-conpty-v3-sync1-r4.json
+round 4 s1 15:05:36 -> 15:06:02
+失敗：conpty：同步輸出的開關或輸入框不符預期（sync_check）
+round 4 head 15:06:02 -> 15:06:29
+寫入 docs\bench\phase1-runs\after-1c-conpty-v3-sync0-r4.json
+round 4 s0 15:06:29 -> 15:06:55
+失敗：conpty：同步輸出的開關或輸入框不符預期（sync_check）
+round 5 head 15:06:55 -> 15:07:21
+寫入 docs\bench\phase1-runs\after-1c-conpty-v3-sync1-r5.json
+round 5 s1 15:07:21 -> 15:07:46
+寫入 docs\bench\phase1-runs\after-1c-conpty-v3-sync0-r5.json
+round 5 s0 15:07:46 -> 15:08:12
+寫入 docs\bench\phase1-runs\after-1c-conpty-v3-sync0-r6.json
+round 6 s0 15:08:12 -> 15:08:37
+寫入 docs\bench\phase1-runs\after-1c-conpty-v3-sync1-r6.json
+round 6 s1 15:08:37 -> 15:09:02
+失敗：conpty：同步輸出的開關或輸入框不符預期（sync_check）
+round 6 head 15:09:02 -> 15:09:27
+ALL DONE 15:09:28

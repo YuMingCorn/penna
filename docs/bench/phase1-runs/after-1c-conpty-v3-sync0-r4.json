@@ -1,0 +1,433 @@
+{
+ "env": {
+  "commit": "1290bb1",
+  "src_dirty": true,
+  "python": "3.14.3",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "prompt_toolkit": "3.0.53",
+  "rich": "15.0.0",
+  "wcwidth": "0.9.5",
+  "cpus": 20,
+  "when": "2026-12-05 15:06:30"
+ },
+ "conpty": {
+  "frames_total": 174,
+  "warm": {
+   "frames": 1,
+   "fps": 1.0,
+   "causes": {
+    "key": 0,
+    "resize": 0,
+    "output": 0,
+    "other": 1
+   },
+   "output_fps": 0.0,
+   "key_fps": 0.0,
+   "d_render_flush": {
+    "n": 1,
+    "p50": 25.6338,
+    "p95": 25.6338,
+    "max": 25.6338,
+    "mean": 25.6338
+   },
+   "flush_only": {
+    "n": 1,
+    "p50": 0.5444,
+    "p95": 0.5444,
+    "max": 0.5444,
+    "mean": 0.5444
+   },
+   "view_in_frame": {
+    "n": 1,
+    "p50": 1.8767,
+    "p95": 1.8767,
+    "max": 1.8767,
+    "mean": 1.8767
+   },
+   "gc_in_frame_max_ms": 0.01,
+   "bytes_per_frame": {
+    "p50": 8417,
+    "max": 8417
+   }
+  },
+  "stream": {
+   "frames": 124,
+   "fps": 20.7,
+   "causes": {
+    "key": 119,
+    "resize": 0,
+    "output": 5,
+    "other": 0
+   },
+   "output_fps": 0.8,
+   "key_fps": 19.8,
+   "d_render_flush": {
+    "n": 124,
+    "p50": 4.178,
+    "p95": 11.0399,
+    "max": 30.124,
+    "mean": 4.9949
+   },
+   "flush_only": {
+    "n": 124,
+    "p50": 0.2738,
+    "p95": 0.6719,
+    "max": 6.9545,
+    "mean": 0.3666
+   },
+   "view_in_frame": {
+    "n": 124,
+    "p50": 0.0213,
+    "p95": 0.0433,
+    "max": 0.1783,
+    "mean": 0.028
+   },
+   "gc_in_frame_max_ms": 23.18,
+   "bytes_per_frame": {
+    "p50": 133.5,
+    "max": 8517
+   }
+  },
+  "stream_resize": {
+   "frames": 47,
+   "fps": 23.5,
+   "causes": {
+    "key": 39,
+    "resize": 0,
+    "output": 6,
+    "other": 2
+   },
+   "output_fps": 3.0,
+   "key_fps": 19.5,
+   "d_render_flush": {
+    "n": 47,
+    "p50": 2.6706,
+    "p95": 10.6661,
+    "max": 14.2173,
+    "mean": 4.1715
+   },
+   "flush_only": {
+    "n": 47,
+    "p50": 0.2038,
+    "p95": 0.5681,
+    "max": 0.7583,
+    "mean": 0.2505
+   },
+   "view_in_frame": {
+    "n": 47,
+    "p50": 0.0185,
+    "p95": 0.1614,
+    "max": 0.1808,
+    "mean": 0.0349
+   },
+   "gc_in_frame_max_ms": 5.47,
+   "bytes_per_frame": {
+    "p50": 66,
+    "max": 3933
+   }
+  },
+  "cooldown": {
+   "frames": 1,
+   "fps": 1.0,
+   "causes": {
+    "key": 0,
+    "resize": 0,
+    "output": 1,
+    "other": 0
+   },
+   "output_fps": 1.0,
+   "key_fps": 0.0,
+   "d_render_flush": {
+    "n": 1,
+    "p50": 2.5701,
+    "p95": 2.5701,
+    "max": 2.5701,
+    "mean": 2.5701
+   },
+   "flush_only": {
+    "n": 1,
+    "p50": 0.2232,
+    "p95": 0.2232,
+    "max": 0.2232,
+    "mean": 0.2232
+   },
+   "view_in_frame": {
+    "n": 1,
+    "p50": 0.0181,
+    "p95": 0.0181,
+    "max": 0.0181,
+    "mean": 0.0181
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 236,
+    "max": 236
+   }
+  },
+  "after": {
+   "frames": 1,
+   "fps": 1.0,
+   "causes": {
+    "key": 0,
+    "resize": 0,
+    "output": 0,
+    "other": 1
+   },
+   "output_fps": 0.0,
+   "key_fps": 0.0,
+   "d_render_flush": {
+    "n": 1,
+    "p50": 5.7179,
+    "p95": 5.7179,
+    "max": 5.7179,
+    "mean": 5.7179
+   },
+   "flush_only": {
+    "n": 1,
+    "p50": 0.4421,
+    "p95": 0.4421,
+    "max": 0.4421,
+    "mean": 0.4421
+   },
+   "view_in_frame": {
+    "n": 1,
+    "p50": 0.0,
+    "p95": 0.0,
+    "max": 0.0,
+    "mean": 0.0
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 852,
+    "max": 852
+   }
+  },
+  "idle": {
+   "frames": 0,
+   "fps": 0.0,
+   "causes": {
+    "key": 0,
+    "resize": 0,
+    "output": 0,
+    "other": 0
+   }
+  },
+  "resize_frames": {
+   "n": 5,
+   "d_render_flush": {
+    "n": 5,
+    "p50": 8.2586,
+    "p95": 11.9422,
+    "max": 11.9422,
+    "mean": 8.1914
+   },
+   "transcript_resize_in_frame": {
+    "n": 5,
+    "p50": 0.0026,
+    "p95": 0.0031,
+    "max": 0.0031,
+    "mean": 0.0027
+   },
+   "get_size_in_frame": {
+    "n": 5,
+    "p50": 0.2876,
+    "p95": 0.5416,
+    "max": 0.5416,
+    "mean": 0.314
+   }
+  },
+  "transcript_resize_calls": {
+   "n": 173,
+   "p50": 0.0025,
+   "p95": 0.0043,
+   "max": 0.0075,
+   "mean": 0.0025
+  },
+  "get_size_calls": {
+   "n": 218,
+   "p50": 0.064,
+   "p95": 0.2355,
+   "max": 2.6333,
+   "mean": 0.0996
+  },
+  "gc_pauses": {
+   "n": 28,
+   "p50": 0.0014,
+   "p95": 8.8772,
+   "max": 23.1797,
+   "mean": 1.5603,
+   "over_8ms": 2
+  },
+  "gc_pauses_by_phase": {
+   "before_first_frame": {
+    "n": 2,
+    "p50": 0.0018,
+    "p95": 0.0033,
+    "max": 0.0033,
+    "mean": 0.0025,
+    "over_8ms": 0
+   },
+   "stream": {
+    "n": 19,
+    "p50": 0.0014,
+    "p95": 8.8772,
+    "max": 23.1797,
+    "mean": 2.0107,
+    "over_8ms": 2
+   },
+   "stream_resize": {
+    "n": 7,
+    "p50": 0.0013,
+    "p95": 5.4717,
+    "max": 5.4717,
+    "mean": 0.7829,
+    "over_8ms": 0
+   }
+  },
+  "slowest_frames": [
+   {
+    "flush": 0.39,
+    "bytes": 70,
+    "view": 0.18,
+    "resize": 0.0,
+    "get_size": 0.2,
+    "gc": 23.18,
+    "wrote": true,
+    "dur": 30.12,
+    "rel": 4.637111700001697,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ],
+    "cause": "key"
+   },
+   {
+    "flush": 0.54,
+    "bytes": 8417,
+    "view": 1.88,
+    "resize": 0.0,
+    "get_size": 0.21,
+    "gc": 0.01,
+    "wrote": false,
+    "dur": 25.63,
+    "rel": 0.0,
+    "phase": "warm",
+    "size": [
+     119,
+     37
+    ],
+    "cause": "other"
+   },
+   {
+    "flush": 0.58,
+    "bytes": 4384,
+    "view": 0.03,
+    "resize": 0.0,
+    "get_size": 0.12,
+    "gc": 0.0,
+    "wrote": true,
+    "dur": 25.59,
+    "rel": 3.720386500001041,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ],
+    "cause": "key"
+   },
+   {
+    "flush": 0.58,
+    "bytes": 7190,
+    "view": 0.02,
+    "resize": 0.0,
+    "get_size": 0.05,
+    "gc": 6.13,
+    "wrote": true,
+    "dur": 14.24,
+    "rel": 1.329323199999635,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ],
+    "cause": "key"
+   },
+   {
+    "flush": 0.57,
+    "bytes": 3933,
+    "view": 0.02,
+    "resize": 0.0,
+    "get_size": 0.02,
+    "gc": 0.0,
+    "wrote": true,
+    "dur": 14.22,
+    "rel": 8.107783800001926,
+    "phase": "stream_resize",
+    "size": [
+     119,
+     36
+    ],
+    "cause": "key"
+   }
+  ],
+  "exit_replay_ms": 138.3,
+  "sync": {
+   "enabled": false,
+   "input_text": "",
+   "at_s": 0.815
+  },
+  "sent": {
+   "chunks": 1437,
+   "keys": 0
+  },
+  "transcript_lines": 10011,
+  "idle_after_render_10s": 0,
+  "idle_cpu_s_10s": 0.0,
+  "status_fn_calls": {
+   "after": 2,
+   "warm": 2,
+   "stream": 15,
+   "stream_resize": 7,
+   "cooldown": 3,
+   "idle": 1
+  },
+  "at_bottom_after": false,
+  "t0_perf": 24314.5782128,
+  "stalls": [],
+  "output_class": "Windows10_Output",
+  "input_class": "Win32Input",
+  "key_latency": {
+   "n": 158,
+   "sent": 158,
+   "send_to_frame": {
+    "n": 158,
+    "p50": 13.9639,
+    "p95": 21.5299,
+    "max": 40.8597,
+    "mean": 14.4477
+   }
+  },
+  "pty_bytes_read_by_parent": 3054693,
+  "parent_answered_cpr": true,
+  "cpr_queries_seen": 4,
+  "sync_mode": "0",
+  "parent_answered_decrqm": true,
+  "decrqm_replies_sent": 0,
+  "sync_check": {
+   "expected_enabled": false,
+   "enabled": false,
+   "input_text_after_reply": "",
+   "ok": true
+  }
+ },
+ "probe_conpty": {
+  "raw_reply": "\\x1b[?2026;2$y",
+  "decrqm_2026": 2,
+  "supported": true,
+  "got_da1": false,
+  "term_program": "",
+  "wt_session": false,
+  "query_passed_through_to_host": true
+ }
+}

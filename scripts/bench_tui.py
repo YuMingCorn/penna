@@ -7,6 +7,7 @@
     python scripts/bench_tui.py startup     ConPTY：行程啟動到第一幀 after_render（penna.exe、python -m penna、下限程式）
     python scripts/bench_tui.py importtime  首幀前的 -X importtime 排行與同步 I/O／子行程清單（在 ConPTY 子行程裡量）
     python scripts/bench_tui.py probe       在你自己的終端機裡跑：問它支不支援 DEC 2026 同步輸出
+    python scripts/bench_tui.py conpty-exit ConPTY：正常 close、取消 task、app.exit(exception=) 三種結束方式，驗證主機位元組的結尾還原好了
     python scripts/bench_tui.py all --out docs/bench/tui-baseline.json
 
 切點只掛在改版後仍存在的介面：Console.print、Transcript.write／view／resize、
@@ -199,6 +200,30 @@ def _at_bottom(t) -> bool:
     return f() if f is not None else t.offset == 0
 
 
+def raw_store_memory(t, ansi_lines: list[str]) -> dict:
+    """原始 ANSI 儲存（Transcript.raws）多佔多少記憶體。
+    raws_getsizeof：raws 這個 list 加上「不和片段共用」的字串（沒有跳脫字元的行，片段的文字和原始字串是同一個物件，不重複算）。
+    transcript_traced：tracemalloc 量同一批語料灌進一個新 Transcript 之後多出的位元組（含片段、行、raws），給比例用。"""
+    import tracemalloc
+
+    frag_ids = {id(text) for line in t.lines for _, text in line}
+    own = [r for r in t.raws if id(r) not in frag_ids]
+    raws_bytes = sys.getsizeof(t.raws) + sum(sys.getsizeof(r) for r in own)
+    from penna.cli.screen import Transcript
+
+    tracemalloc.start()
+    before = tracemalloc.get_traced_memory()[0]
+    fresh = Transcript(max_lines=len(ansi_lines) + 10, width=120, height=40)
+    for s in ansi_lines:
+        fresh.write(s)
+    traced = tracemalloc.get_traced_memory()[0] - before
+    tracemalloc.stop()
+    return {"lines": len(t.raws), "raws_getsizeof_mb": round(raws_bytes / 2**20, 2),
+            "raw_chars_mb": round(sum(map(len, t.raws)) / 2**20, 2),
+            "lines_sharing_text_with_fragments": len(t.raws) - len(own),
+            "transcript_traced_mb": round(traced / 2**20, 2)}
+
+
 def micro(lines: int = 10_000) -> dict:
     from rich.text import Text
 
@@ -251,6 +276,12 @@ def micro(lines: int = 10_000) -> dict:
     assert len(logical) == lines, "語料沒有全部寫進對話紀錄"
     total_rows = sum(len(wrap_fragments(list(line), 120)) for line in logical)   # 壓測自己算，不用 Transcript 的內部欄位
     res["rows_at_120"] = total_rows
+
+    # 離開全螢幕的重印：每行寫入時保留的原始 ANSI 過濾後接成一整段（之後只剩一次 write_raw）。舊版沒有 replay_text，就略過
+    if hasattr(t, "replay_text"):
+        res["c_replay_text_10k"] = summary([timed(t.replay_text)[0] for _ in range(7)])
+        res["c_replay_text_bytes"] = len(t.replay_text())
+        res["raw_store_memory"] = raw_store_memory(t, ansi_lines)
 
     rnd = random.Random(3)
     res["c_view_tail"] = summary([timed(t.view)[0] for _ in range(2000)])
@@ -662,7 +693,17 @@ async def drive_app(screen, *, send_key=None, resize=None, status: str = "heavy"
                 await asyncio.sleep(0.005)
             resize(cols)
 
-    await asyncio.gather(streamer(), typer(), resizer())
+    sync_state: dict = {}
+
+    async def sync_probe() -> None:
+        """第一幀之後 0.8 秒、還沒開始打字：DEC 2026 的偵測回覆早就該到了。記下同步輸出開了沒、輸入框裡有沒有被回覆弄髒。"""
+        while rel() < 0.8:
+            await asyncio.sleep(0.02)
+        sync = getattr(screen, "sync", None)               # 舊版（1-C 之前）沒有 screen.sync
+        sync_state.update(enabled=None if sync is None else sync.enabled, input_text=screen.input_area.buffer.text,
+                          at_s=round(rel(), 3))
+
+    await asyncio.gather(streamer(), typer(), resizer(), sync_probe())
     while rel() < TIMELINE["idle"][0]:
         await asyncio.sleep(0.05)
     cpu0 = time.process_time()
@@ -670,9 +711,13 @@ async def drive_app(screen, *, send_key=None, resize=None, status: str = "heavy"
         await asyncio.sleep(0.1)
     idle_cpu = time.process_time() - cpu0           # 閒置 10 秒整個行程用掉的 CPU 秒數（含這支壓測自己每 0.1 秒醒來一次）
     at_bottom_after = _at_bottom(screen.transcript)
+    t_close = time.perf_counter()
     screen.close()
     await run_task
+    exit_replay_ms = (time.perf_counter() - t_close) * 1000      # close() 到 run() 結束：最後一幀、還原終端機、重印對話紀錄
     rep = probe.report()
+    rep["exit_replay_ms"] = round(exit_replay_ms, 1)
+    rep["sync"] = sync_state
     rep["sent"] = sent
     rep["transcript_lines"] = len(screen.transcript.logical_lines())
     rep["idle_after_render_10s"] = rep.get("idle", {}).get("frames", 0)
@@ -931,6 +976,10 @@ def _watchdog_start(threshold: float = 0.2) -> list[dict]:
     return stalls
 
 
+DECRQM_QUERY = "\x1b[?2026$p"          # penna 第一幀之後問「支援 DEC 2026 同步輸出嗎」
+DECRQM_REPLY = "\x1b[?2026;2$y"        # VS Code 內建終端機的回覆（2 = 支援、目前關著）
+
+
 class _Pty:
     """pywinpty 的薄包裝：一條執行緒一直讀（只數位元組，不解析），父行程才不會讓子行程的 flush 塞住。"""
 
@@ -944,6 +993,9 @@ class _Pty:
         self.keep = keep
         self.answer_cpr = os.environ.get("BENCH_NO_CPR") != "1"
         self.cpr_replies = 0
+        self.answer_decrqm = os.environ.get("BENCH_NO_DECRQM") != "1"    # 像 VS Code 的終端機一樣：回覆「支援 DEC 2026，目前關著」
+        self.decrqm_replies = 0
+        self._tail = ""                                                  # 上一次讀到的結尾：查詢字串可能被切成兩次讀取
         self.text: list[str] = []
         self.th = threading.Thread(target=self._pump, daemon=True)
         self.th.start()
@@ -961,6 +1013,12 @@ class _Pty:
                 self.cpr_replies += data.count("\x1b[6n")
                 for _ in range(data.count("\x1b[6n")):
                     self.proc.write("\x1b[1;1R")
+            if self.answer_decrqm:
+                seen = self._tail + data
+                self._tail = seen[-(len(DECRQM_QUERY) - 1):]
+                for _ in range(seen.count(DECRQM_QUERY)):
+                    self.decrqm_replies += 1
+                    self.proc.write(DECRQM_REPLY)
             if self.keep:
                 self.text.append(data)
 
@@ -990,14 +1048,15 @@ def child_env(home: Path, extra: dict | None = None) -> dict:
     return env
 
 
-def render_conpty(lines: int = 10_000) -> dict:
+def render_conpty(lines: int = 10_000, sync: str = "auto") -> dict:
+    """sync：'auto'＝不設 PENNA_SYNC_OUTPUT（子行程第一幀後問 DECRQM，父行程的 _Pty 回答「支援」）；'0'／'1'＝強制關／開。"""
     if sys.platform != "win32":
         return {"skipped": "只在 Windows 量 ConPTY"}
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         out = tmp / "render.json"
         pty = _Pty([PY, str(Path(__file__).resolve()), "_child-render", str(out), str(lines)],
-                   child_env(tmp), tmp)
+                   child_env(tmp, {"PENNA_SYNC_OUTPUT": sync} if sync in ("0", "1") else None), tmp)
         ready = Path(str(out) + ".ready")
         deadline = time.time() + 60
         while not ready.exists():
@@ -1048,6 +1107,15 @@ def render_conpty(lines: int = 10_000) -> dict:
         rep["pty_bytes_read_by_parent"] = pty.bytes
         rep["parent_answered_cpr"] = pty.answer_cpr
         rep["cpr_queries_seen"] = pty.cpr_replies
+        rep["sync_mode"] = sync
+        rep["parent_answered_decrqm"] = pty.answer_decrqm
+        rep["decrqm_replies_sent"] = pty.decrqm_replies
+        # 同步輸出有沒有照預期開／關，而且 DECRQM 的回覆沒有跑進輸入框（回覆在第一幀之後幾毫秒到，打字在 1 秒之後才開始）
+        want = {"0": False, "1": True}.get(sync, pty.answer_decrqm)
+        got = rep.get("sync", {})
+        rep["sync_check"] = {"expected_enabled": want, "enabled": got.get("enabled"),
+                             "input_text_after_reply": got.get("input_text"),
+                             "ok": got.get("enabled") is want and got.get("input_text") == ""}
         pty.kill()
         return rep
 
@@ -1455,6 +1523,99 @@ def probe_widths(timeout: float = 0.5) -> dict:
     return out
 
 
+def _child_exit(mode: str) -> None:
+    """在 ConPTY 裡跑：真的 create_output()／create_input()，用 mode 指定的方式結束 run()。結束後印一行標記，
+    父行程據此確認「還原序列」之後還有重印的對話紀錄與標記（輸出到這裡才算完整）。"""
+    from prompt_toolkit.history import InMemoryHistory
+
+    from penna.cli.screen import FullScreen
+
+    async def main() -> None:
+        with tempfile.TemporaryDirectory() as wd:
+            screen = FullScreen(commands=[("help", "說明")], workdir=Path(wd), history=InMemoryHistory())
+            preload(screen, 200)
+            task = asyncio.create_task(screen.run())
+            while screen.app.renderer.last_rendered_screen is None:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.5)                       # 第一幀之後：DECRQM 的回覆、再畫幾幀
+            screen.console.print(EXIT_MARK_TEXT)
+            await asyncio.sleep(0.2)
+            if mode == "close":
+                screen.close()
+            elif mode == "cancel":
+                task.cancel()
+            elif mode == "exception":
+                screen.app.exit(exception=RuntimeError("boom"))
+            else:
+                raise SystemExit(f"unknown mode {mode}")
+            try:
+                await task
+            except (asyncio.CancelledError, RuntimeError):
+                pass
+            print(f"CHILD-DONE {mode}", flush=True)
+
+    asyncio.run(main())
+
+
+EXIT_MARK_TEXT = "last line before exit"
+EXIT_PATHS = ("close", "cancel", "exception")
+# (名稱, 開, 關)：結尾時最後一次「關」要在最後一次「開」之後
+EXIT_MODES = [("alternate_screen", "\x1b[?1049h", "\x1b[?1049l"), ("mouse_1000", "\x1b[?1000h", "\x1b[?1000l"),
+              ("mouse_1003", "\x1b[?1003h", "\x1b[?1003l"), ("mouse_1006", "\x1b[?1006h", "\x1b[?1006l"),
+              ("bracketed_paste", "\x1b[?2004h", "\x1b[?2004l")]
+
+
+def restored_tail(text: str, sync: str) -> dict:
+    """父行程從 ConPTY 讀到的真實主機位元組，檢查結尾是不是還原好了（和 tests/test_screen_term.py 同一組條件）。
+    每一項記 (最後一次開, 最後一次關)；ok = 有開過、而且最後一次關在最後一次開之後。"""
+    def last(seq: str) -> int:
+        return text.rfind(seq)
+
+    checks: dict = {}
+    for name, on, off in EXIT_MODES:
+        checks[name] = {"last_on": last(on), "last_off": last(off), "ok": 0 <= last(on) < last(off)}
+    checks["cursor_shown"] = {"last_hide": last("\x1b[?25l"), "last_show": last("\x1b[?25h"),
+                              "ok": last("\x1b[?25l") < last("\x1b[?25h")}
+    marks = re.findall(r"\x1b\[\?2026([hl])", text)           # 每個 BSU（h）後面緊接的一定是 ESU（l），而且最後不能停在 BSU
+    paired = all(not (a == "h" and b == "h") for a, b in zip(marks, marks[1:])) and (not marks or marks[-1] == "l")
+    checks["sync"] = {"bsu": marks.count("h"), "esu": marks.count("l"),
+                      "ok": (marks.count("h") > 0 and paired) if sync == "1" else not marks}
+    wrap_off, wrap_on = last("\x1b[?7l"), last("\x1b[?7h")
+    checks["autowrap_on"] = {"last_off": wrap_off, "last_on": wrap_on, "ok": 0 <= wrap_off < wrap_on}
+    off = last("\x1b[?1049l")
+    checks["replay_after_leaving_alt_screen"] = {"mark_at": last(EXIT_MARK_TEXT), "left_alt_at": off,
+                                                 "ok": last(EXIT_MARK_TEXT) > off >= 0}
+    checks["child_finished_after_replay"] = {"ok": last("CHILD-DONE") > last(EXIT_MARK_TEXT) >= 0}
+    return checks
+
+
+def conpty_exit_checks() -> dict:
+    """三種結束方式（正常 close、取消 task、app.exit(exception=)）× 同步輸出開／關，在 ConPTY 裡跑 penna 的全螢幕，
+    驗證真實主機位元組的結尾。tests/terminal 用 --no-tui 啟動 penna，涵蓋不到這裡。"""
+    if sys.platform != "win32":
+        return {"skipped": "只在 Windows 量 ConPTY"}
+    res: dict = {}
+    for sync in ("1", "0"):
+        for mode in EXIT_PATHS:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                pty = _Pty([PY, str(Path(__file__).resolve()), "_child-exit", mode],
+                           child_env(tmp, {"PENNA_SYNC_OUTPUT": sync}), tmp, keep=True)
+                deadline = time.time() + 40
+                while pty.alive() and time.time() < deadline:
+                    time.sleep(0.05)
+                pty.th.join(5)                              # 讀取執行緒讀到 EOF（子行程結束、ConPTY 關閉）
+                finished = not pty.alive()
+                text = "".join(pty.text)
+                pty.kill()
+            checks = restored_tail(text, sync)
+            res[f"sync{sync}_{mode}"] = {"child_finished": finished, "bytes": len(text),
+                                         "ok": finished and all(c["ok"] for c in checks.values()),
+                                         "checks": checks, "tail": text[-160:]}
+    res["all_ok"] = all(v["ok"] for k, v in res.items() if k != "all_ok")
+    return res
+
+
 def probe_conpty() -> dict:
     if sys.platform != "win32":
         return {"skipped": "只在 Windows 量 ConPTY"}
@@ -1498,14 +1659,20 @@ def environment() -> dict:
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("what", choices=["micro", "render", "conpty", "startup", "fastpath", "gc", "gc-stream", "gc-shape",
-                                    "ptk-init", "importtime", "probe", "all", "_child-render", "_child-probe"])
+                                    "ptk-init", "importtime", "probe", "all", "conpty-exit", "_child-render", "_child-probe",
+                                    "_child-exit"])
     p.add_argument("args", nargs="*")
     p.add_argument("--lines", type=int, default=10_000)
     p.add_argument("--runs", type=int, default=5)
     p.add_argument("--out", type=Path)
+    p.add_argument("--sync", choices=["auto", "0", "1"], default="auto",
+                   help="conpty：子行程的 PENNA_SYNC_OUTPUT（auto＝不設，靠 DECRQM 偵測）")
     a = p.parse_args(argv)
     if a.what == "_child-render":
         _child_render(a.args[0], int(a.args[1]))
+        return
+    if a.what == "_child-exit":
+        _child_exit(a.args[0])
         return
     if a.what == "_child-probe":
         _child_probe(a.args[0])
@@ -1526,10 +1693,12 @@ def main(argv: list[str] | None = None) -> None:
             res["render_status_stub_stream_only"] = render_inprocess(a.lines, "stub", typing=False)   # 只串流、不打字：量只有輸出觸發的 fps
             res["render_status_stub_gc_freeze"] = render_inprocess(a.lines, "stub", gc_freeze="after_fill")
         elif name == "conpty":
-            res[name] = render_conpty(a.lines)
+            res[name] = render_conpty(a.lines, a.sync)
             res["probe_conpty"] = probe_conpty()
         elif name == "probe_conpty":
             continue
+        elif name == "conpty-exit":
+            res[name] = conpty_exit_checks()
         elif name == "startup":
             res[name] = startup(a.runs)
         elif name == "fastpath":                       # 快速路徑各段匯入成本與框架下限，交錯量
@@ -1553,6 +1722,14 @@ def main(argv: list[str] | None = None) -> None:
         print(f"寫入 {a.out}", file=sys.stderr)
     else:
         print(text)
+    failed = []
+    if not res.get("conpty-exit", {}).get("all_ok", True):
+        failed.append("conpty-exit：有結束路徑沒還原好")
+    if not res.get("conpty", {}).get("sync_check", {}).get("ok", True):
+        failed.append("conpty：同步輸出的開關或輸入框不符預期（sync_check）")
+    if failed:
+        print("失敗：" + "；".join(failed), file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

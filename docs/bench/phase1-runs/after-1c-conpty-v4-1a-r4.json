@@ -1,0 +1,489 @@
+{
+ "env": {
+  "commit": "",
+  "src_dirty": false,
+  "python": "3.14.3",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "prompt_toolkit": "3.0.53",
+  "rich": "15.0.0",
+  "wcwidth": "0.9.5",
+  "cpus": 20,
+  "when": "2026-12-05 15:14:37"
+ },
+ "conpty": {
+  "frames_total": 736,
+  "warm": {
+   "frames": 2,
+   "fps": 2.0,
+   "causes": {
+    "key": 0,
+    "resize": 0,
+    "output": 0,
+    "other": 2
+   },
+   "output_fps": 0.0,
+   "key_fps": 0.0,
+   "d_render_flush": {
+    "n": 2,
+    "p50": 2.4209,
+    "p95": 17.6366,
+    "max": 17.6366,
+    "mean": 10.0288
+   },
+   "flush_only": {
+    "n": 2,
+    "p50": 0.1225,
+    "p95": 0.4718,
+    "max": 0.4718,
+    "mean": 0.2971
+   },
+   "view_in_frame": {
+    "n": 2,
+    "p50": 0.0185,
+    "p95": 0.3468,
+    "max": 0.3468,
+    "mean": 0.1826
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 4219.5,
+    "max": 8417
+   }
+  },
+  "stream": {
+   "frames": 545,
+   "fps": 90.8,
+   "causes": {
+    "key": 119,
+    "resize": 0,
+    "output": 426,
+    "other": 0
+   },
+   "output_fps": 71.0,
+   "key_fps": 19.8,
+   "d_render_flush": {
+    "n": 545,
+    "p50": 2.8061,
+    "p95": 8.7292,
+    "max": 25.1962,
+    "mean": 3.7744
+   },
+   "flush_only": {
+    "n": 545,
+    "p50": 0.1929,
+    "p95": 0.5092,
+    "max": 2.7479,
+    "mean": 0.2456
+   },
+   "view_in_frame": {
+    "n": 545,
+    "p50": 0.0232,
+    "p95": 0.0462,
+    "max": 0.2006,
+    "mean": 0.0285
+   },
+   "gc_in_frame_max_ms": 18.98,
+   "bytes_per_frame": {
+    "p50": 56,
+    "max": 8517
+   }
+  },
+  "stream_resize": {
+   "frames": 165,
+   "fps": 82.5,
+   "causes": {
+    "key": 37,
+    "resize": 0,
+    "output": 126,
+    "other": 2
+   },
+   "output_fps": 63.0,
+   "key_fps": 18.5,
+   "d_render_flush": {
+    "n": 165,
+    "p50": 2.6908,
+    "p95": 7.7037,
+    "max": 104.506,
+    "mean": 3.9246
+   },
+   "flush_only": {
+    "n": 165,
+    "p50": 0.1858,
+    "p95": 0.411,
+    "max": 0.7924,
+    "mean": 0.2208
+   },
+   "view_in_frame": {
+    "n": 165,
+    "p50": 0.0197,
+    "p95": 0.1776,
+    "max": 0.2086,
+    "mean": 0.0337
+   },
+   "gc_in_frame_max_ms": 100.84,
+   "bytes_per_frame": {
+    "p50": 22,
+    "max": 3932
+   }
+  },
+  "cooldown": {
+   "frames": 3,
+   "fps": 3.0,
+   "causes": {
+    "key": 1,
+    "resize": 0,
+    "output": 0,
+    "other": 2
+   },
+   "output_fps": 0.0,
+   "key_fps": 1.0,
+   "d_render_flush": {
+    "n": 3,
+    "p50": 3.4629,
+    "p95": 8.5782,
+    "max": 8.5782,
+    "mean": 4.8828
+   },
+   "flush_only": {
+    "n": 3,
+    "p50": 0.1814,
+    "p95": 0.2543,
+    "max": 0.2543,
+    "mean": 0.1967
+   },
+   "view_in_frame": {
+    "n": 3,
+    "p50": 0.0331,
+    "p95": 0.0508,
+    "max": 0.0508,
+    "mean": 0.0354
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 29,
+    "max": 198
+   }
+  },
+  "idle": {
+   "frames": 20,
+   "fps": 2.0,
+   "causes": {
+    "key": 0,
+    "resize": 0,
+    "output": 0,
+    "other": 20
+   },
+   "output_fps": 0.0,
+   "key_fps": 0.0,
+   "d_render_flush": {
+    "n": 20,
+    "p50": 2.8462,
+    "p95": 11.9058,
+    "max": 29.7279,
+    "mean": 4.9728
+   },
+   "flush_only": {
+    "n": 20,
+    "p50": 0.2482,
+    "p95": 0.4214,
+    "max": 1.2156,
+    "mean": 0.2812
+   },
+   "view_in_frame": {
+    "n": 20,
+    "p50": 0.021,
+    "p95": 0.1114,
+    "max": 0.1848,
+    "mean": 0.0365
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 22.0,
+    "max": 22
+   }
+  },
+  "after": {
+   "frames": 1,
+   "fps": 1.0,
+   "causes": {
+    "key": 0,
+    "resize": 0,
+    "output": 0,
+    "other": 1
+   },
+   "output_fps": 0.0,
+   "key_fps": 0.0,
+   "d_render_flush": {
+    "n": 1,
+    "p50": 6.6273,
+    "p95": 6.6273,
+    "max": 6.6273,
+    "mean": 6.6273
+   },
+   "flush_only": {
+    "n": 1,
+    "p50": 0.6567,
+    "p95": 0.6567,
+    "max": 0.6567,
+    "mean": 0.6567
+   },
+   "view_in_frame": {
+    "n": 1,
+    "p50": 0.0,
+    "p95": 0.0,
+    "max": 0.0,
+    "mean": 0.0
+   },
+   "gc_in_frame_max_ms": 0.0,
+   "bytes_per_frame": {
+    "p50": 855,
+    "max": 855
+   }
+  },
+  "resize_frames": {
+   "n": 5,
+   "d_render_flush": {
+    "n": 5,
+    "p50": 8.4085,
+    "p95": 12.5406,
+    "max": 12.5406,
+    "mean": 9.0542
+   },
+   "transcript_resize_in_frame": {
+    "n": 5,
+    "p50": 0.0028,
+    "p95": 0.0047,
+    "max": 0.0047,
+    "mean": 0.0031
+   },
+   "get_size_in_frame": {
+    "n": 5,
+    "p50": 0.2638,
+    "p95": 5.6225,
+    "max": 5.6225,
+    "mean": 1.2587
+   }
+  },
+  "transcript_resize_calls": {
+   "n": 735,
+   "p50": 0.0023,
+   "p95": 0.0044,
+   "max": 0.1625,
+   "mean": 0.0029
+  },
+  "get_size_calls": {
+   "n": 780,
+   "p50": 0.0542,
+   "p95": 0.2145,
+   "max": 11.6448,
+   "mean": 0.0984
+  },
+  "gc_pauses": {
+   "n": 147,
+   "p50": 0.0012,
+   "p95": 6.6507,
+   "max": 100.8371,
+   "mean": 1.5594,
+   "over_8ms": 7
+  },
+  "gc_pauses_by_phase": {
+   "before_first_frame": {
+    "n": 2,
+    "p50": 0.0017,
+    "p95": 0.0022,
+    "max": 0.0022,
+    "mean": 0.0019,
+    "over_8ms": 0
+   },
+   "stream": {
+    "n": 79,
+    "p50": 0.0012,
+    "p95": 8.5923,
+    "max": 18.9849,
+    "mean": 1.3923,
+    "over_8ms": 5
+   },
+   "stream_resize": {
+    "n": 24,
+    "p50": 0.0012,
+    "p95": 0.1398,
+    "max": 100.8371,
+    "mean": 4.2086,
+    "over_8ms": 1
+   },
+   "idle": {
+    "n": 3,
+    "p50": 0.0012,
+    "p95": 0.0012,
+    "max": 0.0012,
+    "mean": 0.0011,
+    "over_8ms": 0
+   },
+   "after": {
+    "n": 39,
+    "p50": 0.0012,
+    "p95": 0.0016,
+    "max": 15.9579,
+    "mean": 0.4671,
+    "over_8ms": 1
+   }
+  },
+  "slowest_frames": [
+   {
+    "flush": 0.26,
+    "bytes": 22,
+    "view": 0.03,
+    "resize": 0.0,
+    "get_size": 0.07,
+    "gc": 100.84,
+    "wrote": true,
+    "dur": 104.51,
+    "rel": 8.632899500000349,
+    "phase": "stream_resize",
+    "size": [
+     119,
+     36
+    ],
+    "cause": "output"
+   },
+   {
+    "flush": 1.22,
+    "bytes": 22,
+    "view": 0.11,
+    "resize": 0.0,
+    "get_size": 11.64,
+    "gc": 0.0,
+    "wrote": false,
+    "dur": 29.73,
+    "rel": 16.333414400000038,
+    "phase": "idle",
+    "size": [
+     99,
+     36
+    ],
+    "cause": "other"
+   },
+   {
+    "flush": 0.22,
+    "bytes": 52,
+    "view": 0.03,
+    "resize": 0.07,
+    "get_size": 0.04,
+    "gc": 16.78,
+    "wrote": true,
+    "dur": 25.2,
+    "rel": 2.978319999998348,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ],
+    "cause": "output"
+   },
+   {
+    "flush": 0.37,
+    "bytes": 4770,
+    "view": 0.02,
+    "resize": 0.0,
+    "get_size": 0.15,
+    "gc": 0.0,
+    "wrote": true,
+    "dur": 24.52,
+    "rel": 3.5099807000005967,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ],
+    "cause": "key"
+   },
+   {
+    "flush": 0.54,
+    "bytes": 4270,
+    "view": 0.02,
+    "resize": 0.0,
+    "get_size": 0.04,
+    "gc": 18.98,
+    "wrote": true,
+    "dur": 23.71,
+    "rel": 2.062082799999189,
+    "phase": "stream",
+    "size": [
+     119,
+     37
+    ],
+    "cause": "output"
+   }
+  ],
+  "exit_replay_ms": 1665.0,
+  "sync": {
+   "enabled": null,
+   "input_text": "",
+   "at_s": 0.82
+  },
+  "sent": {
+   "chunks": 1439,
+   "keys": 0
+  },
+  "transcript_lines": 10011,
+  "idle_after_render_10s": 20,
+  "idle_cpu_s_10s": 0.3125,
+  "status_fn_calls": {
+   "after": 1,
+   "stream": 15,
+   "stream_resize": 7,
+   "cooldown": 1,
+   "idle": 2
+  },
+  "at_bottom_after": false,
+  "t0_perf": 24800.55156,
+  "stalls": [
+   {
+    "samples": [
+     "  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio\\base_events.py\", line 2046, in _run_once\n    handle._run()\n  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio\\events.py\", line 94, in _run\n    self._context.run(self._callback, *self._args)\n  File \"C:\\Users\\Corn\\AppData\\Local\\Temp\\penna-proto\\old1a\\src\\penna\\cli\\screen.py\", line 789, in run\n    self.replay()\n  File \"C:\\Users\\Corn\\AppData\\Local\\Temp\\penna-proto\\old1a\\src\\penna\\cli\\screen.py\", line 803, in replay\n    print_formatted_text(FormattedText(frags), end=\"\", output=self.output)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 164, in print_formatted_text\n    render()\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 803, in print_formatted_text\n    output.set_attributes(attrs, color_depth)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\windows10.py\", line 68, in __getattr__\n    def __getattr__(self, name: str) -> Any:\n",
+     "  File \"C:\\Users\\Corn\\AppData\\Local\\Temp\\penna-proto\\old1a\\src\\penna\\cli\\screen.py\", line 789, in run\n    self.replay()\n  File \"C:\\Users\\Corn\\AppData\\Local\\Temp\\penna-proto\\old1a\\src\\penna\\cli\\screen.py\", line 803, in replay\n    print_formatted_text(FormattedText(frags), end=\"\", output=self.output)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 164, in print_formatted_text\n    render()\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 798, in print_formatted_text\n    attrs = attrs_for_style_string[style_str]\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 286, in __missing__\n    attrs = self.get_attrs_for_style_str(style_str)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 405, in get_attrs_for_style_str\n    return self._merged_style.get_attrs_for_style_str(style_str, default)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 285, in get_attrs_for_style_str\n    if not names:\n",
+     "  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 164, in print_formatted_text\n    render()\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 798, in print_formatted_text\n    attrs = attrs_for_style_string[style_str]\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 286, in __missing__\n    attrs = self.get_attrs_for_style_str(style_str)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 405, in get_attrs_for_style_str\n    return self._merged_style.get_attrs_for_style_str(style_str, default)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 321, in get_attrs_for_style_str\n    return _merge_attrs(list_of_attrs)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 345, in _merge_attrs\n    color=_or(\"\", *[a.color for a in list_of_attrs]),\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 337, in _or\n    def _or(*values: _T) -> _T:\n",
+     "  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 164, in print_formatted_text\n    render()\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 798, in print_formatted_text\n    attrs = attrs_for_style_string[style_str]\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 286, in __missing__\n    attrs = self.get_attrs_for_style_str(style_str)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 405, in get_attrs_for_style_str\n    return self._merged_style.get_attrs_for_style_str(style_str, default)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 318, in get_attrs_for_style_str\n    inline_attrs = _parse_style_str(part)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles\\style.py\", line 178, in _parse_style_str\n    attrs = attrs._replace(color=parse_color(part))\n  File \"C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\collections\\__init__.py\", line 463, in _replace\n    def _replace(self, /, **kwds):\n",
+     "  File \"C:\\Users\\Corn\\AppData\\Local\\Temp\\penna-proto\\old1a\\src\\penna\\cli\\screen.py\", line 803, in replay\n    print_formatted_text(FormattedText(frags), end=\"\", output=self.output)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 164, in print_formatted_text\n    render()\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\shortcuts\\utils.py\", line 139, in render\n    renderer_print_formatted_text(\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\renderer.py\", line 821, in print_formatted_text\n    output.flush()\n  File \"C:\\Users\\Corn\\AppData\\Local\\Temp\\penna-proto\\old1a\\scripts\\bench_tui.py\", line 446, in flush\n    orig_flush()\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\windows10.py\", line 59, in flush\n    self.vt100_output.flush()\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\vt100.py\", line 707, in flush\n    flush_stdout(self.stdout, data)\n  File \"D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\output\\flush_stdout.py\", line 34, in flush_stdout\n    stdout.buffer.write(data.encode(stdout.encoding or \"utf-8\", \"replace\"))\n"
+    ],
+    "age_s": 1.658,
+    "start_rel_s": 20.9,
+    "phase": "exit_replay"
+   }
+  ],
+  "output_class": "Windows10_Output",
+  "input_class": "Win32Input",
+  "key_latency": {
+   "n": 159,
+   "sent": 159,
+   "send_to_frame": {
+    "n": 159,
+    "p50": 11.3506,
+    "p95": 21.5921,
+    "max": 114.548,
+    "mean": 12.0315
+   }
+  },
+  "pty_bytes_read_by_parent": 3037158,
+  "parent_answered_cpr": true,
+  "cpr_queries_seen": 4,
+  "sync_mode": "auto",
+  "parent_answered_decrqm": true,
+  "decrqm_replies_sent": 0,
+  "sync_check": {
+   "expected_enabled": true,
+   "enabled": null,
+   "input_text_after_reply": "",
+   "ok": false
+  }
+ },
+ "probe_conpty": {
+  "raw_reply": "\\x1b[?2026;2$y",
+  "decrqm_2026": 2,
+  "supported": true,
+  "got_da1": false,
+  "term_program": "",
+  "wt_session": false,
+  "query_passed_through_to_host": true
+ }
+}

@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
+import re
 import sys
 import threading
 import time
@@ -36,17 +38,21 @@ from prompt_toolkit.layout.controls import FormattedTextControl, UIContent, UICo
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.layout.menus import CompletionsMenu
 from prompt_toolkit.mouse_events import MouseEventType
+from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.shortcuts import print_formatted_text
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
 from rich.console import Console
 from rich.text import Text
 
+from . import keymap as _keymap
 from .input_layer import Choice, make_completer
 from .keymap import (ESC_TIMEOUT_S, add_prompt_bindings, focus_window, hidden_field, install_vt_parser_guard,
-                     strip_continuation)
+                     set_unhandled_key_hook, strip_continuation)
 from .panel import add_panel_bindings, split_lines
 from .render import ACCENT
+from .term import (DECRQM_SYNC, ESU, SyncOutput, is_vt_output, parse_sync_reply, replay_text, split_raw_lines,
+                   supports_sync, sync_override)
 
 Fragments = list[tuple[str, str]]
 
@@ -88,6 +94,9 @@ def wrap_fragments(frags: Fragments, width: int) -> list[Fragments]:
     return rows
 
 
+_ESCAPES = re.compile(r"[\x01\x1b\x9b]")     # ANSI 解析器會特別處理的字元；一行裡沒有它們，整行就是一個沒有樣式的片段
+
+
 def ansi_fragments(text: str) -> Fragments:
     """ANSI 文字 → 合併相鄰同樣式的片段（ANSI() 會把每個字拆成一個片段）。
     每段同樣式的字一次 join：逐字相加會讓一大段同樣式文字的成本變成平方（320 KB 約 2 秒）。"""
@@ -125,8 +134,10 @@ class Transcript:
         self.width = max(1, width)
         self.height = max(1, height)
         self.lines: list[tuple[tuple[str, str], ...]] = []
+        self.raws: list[str] = []            # 和 lines 平行：每個已結束的行寫入時的原始 ANSI（離開全螢幕時原樣重印，見 term.py）
         self.wraps: list[tuple[int, tuple[tuple[tuple[str, str], ...], ...]] | None] = []
         self.open: Fragments = []
+        self.open_raw: list[str] = []        # 最後一行的原始 ANSI，一段一段收著（用 += 的話長行會變回平方成本）
         self.open_rows: list[Fragments] = [[]]
         self.open_width = self.width         # open_rows 是用這個寬度換的
         self.base = 0
@@ -140,11 +151,19 @@ class Transcript:
             return
         carried = bool(self.open)            # 寫入前就開著的那一行：它的列已經換好，結束時只補新字
         pending: Fragments = []              # 這次寫入接在最後一行後面的新片段
-        for style, chunk in ansi_fragments(text):
-            for i, part in enumerate(chunk.split("\n")):
-                if i:
-                    self._close(pending if carried else None)
-                    carried, pending = False, []
+        # 先把原始 ANSI 切成邏輯行（每行自成一體，樣式跨行的部分已補在行首），再逐行解析成片段：
+        # 行的原始文字和片段出自同一段字串，兩邊的行永遠對得上
+        # 整段都解析完才改動任何狀態：ANSI 解析器丟例外（參數是上千位的數字）時對話紀錄原封不動，和舊版一樣
+        parsed = [(raw, ansi_fragments(raw) if _ESCAPES.search(raw) else ((("", raw),))) if raw else (raw, ())
+                  for raw in split_raw_lines(text)]
+        for i, (raw, frags) in enumerate(parsed):
+            if i:
+                self._close(pending if carried else None)
+                carried, pending = False, []
+            if not raw:
+                continue
+            self.open_raw.append(raw)
+            for style, part in frags:
                 if not part:
                     continue
                 line = self.open
@@ -157,6 +176,7 @@ class Transcript:
         extra = len(self.lines) - self.max_lines          # 最後一行還開著，不算在上限內
         if extra > 0:
             del self.lines[:extra]
+            del self.raws[:extra]
             del self.wraps[:extra]
             self.base += extra
             if self.anchor is not None and self.anchor[0] < self.base:
@@ -178,8 +198,9 @@ class Transcript:
             self._extend_open(pending)       # 改過寬的話這裡整行重排；rows 的寬度鍵一定是剛換好的寬度
             rows = (self.width, tuple(tuple(r) for r in self.open_rows))
         self.lines.append(tuple(self.open))
+        self.raws.append("".join(self.open_raw))
         self.wraps.append(rows)
-        self.open, self.open_rows, self.open_width = [], [[]], self.width
+        self.open, self.open_raw, self.open_rows, self.open_width = [], [], [[]], self.width
 
     # ---- 列 ----
 
@@ -332,6 +353,11 @@ class Transcript:
             out.append(list(self.open))
         return out
 
+    def replay_text(self) -> str:
+        """離開全螢幕時要印回主畫面的文字：每個邏輯行寫入時的原始 ANSI（和 logical_lines 同樣的行），不重算樣式。"""
+        raws = self.raws + ["".join(self.open_raw)] if self.open else self.raws
+        return replay_text(raws)
+
 
 class TranscriptSink:
     """給 Rich Console 與 sys.stdout／sys.stderr 用的檔案物件：寫進來的文字進對話紀錄。"""
@@ -409,6 +435,15 @@ class FullScreen:
             from prompt_toolkit.output import create_output
             output = create_output(stdout=sys.stdout)
         self.output = output
+        # 同步輸出（DEC 2026）：VT 輸出才包一層 SyncOutput 給 Application 用；self.output 仍是原本的輸出（replay 與 ESU 直接寫它）。
+        # PENNA_SYNC_OUTPUT=1／0 強制開／關（不送查詢）；沒設就在第一幀之後問終端機，回覆見 _on_unhandled_key
+        self._vt = is_vt_output(output)
+        self.sync = SyncOutput(output) if self._vt else None
+        self._sync_override = sync_override()
+        if self.sync is not None and self._sync_override:
+            self.sync.enabled = True
+        self._sync_query_pending = self.sync is not None and self._sync_override is None
+        self._prev_key_hook: Callable[[str], None] | None = None
         size = output.get_size()
         self.transcript = Transcript(width=size.columns, height=size.rows)
         self.sink = TranscriptSink(self)
@@ -468,8 +503,11 @@ class FullScreen:
                                                   content=CompletionsMenu(max_height=8, scroll_offset=1))])
         # 沒有 refresh_interval：閒置時一幀都不畫。畫面只在按鍵、輸出（write）、詢問與 Settings 頁、以及狀態計時器發現狀態列變了才重繪
         self.app = Application(layout=Layout(root, focused_element=self.input_area), key_bindings=self._bindings(),
-                               full_screen=True, mouse_support=mouse, input=input, output=output)
+                               full_screen=True, mouse_support=mouse, input=input,
+                               output=self.sync if self.sync is not None else output)
         self.app.before_render += self._on_render_start
+        if self.sync is not None:
+            self.app.before_render += self.sync.begin
         self.app.after_render += self._on_frame
 
     @property
@@ -533,6 +571,10 @@ class FullScreen:
         """一幀畫完（after_render）。這一幀畫了開始畫之前所有已寫入的輸出，等著的計時器就沒有事可做了。
         除非畫的途中又有寫入（stdout 在 run() 期間指向對話紀錄，status_fn 裡的 print 或警告就會）：那一塊這一幀沒畫到，計時器要留著。"""
         self._last_frame = time.monotonic()
+        if self._sync_query_pending and not self.closed and not self._exiting():   # 第一幀畫完才問終端機支不支援同步輸出，只問一次
+            self._sync_query_pending = False
+            self.output.write_raw(DECRQM_SYNC)
+            self.output.flush()
         if self._ticker is None and not self.closed:     # 第一幀畫完才開狀態計時器；prompt_toolkit 結束時會取消它
             self._ticker = self.app.create_background_task(self._tick())
         if self._writes != self._rendered_writes:
@@ -876,6 +918,10 @@ class FullScreen:
         self._thread_id = threading.get_ident()
         saved = sys.stdout, sys.stderr
         sys.stdout = sys.stderr = self.sink
+        # 終端機對 DECRQM 的回覆是 keymap 丟掉的「完整未知序列」，由這個 hook 收。原本的 hook（沒有就是 None）記起來：
+        # 其他序列照舊交給它，結束時還原。讀 keymap 的模組變數，不改 keymap.py
+        self._prev_key_hook = _keymap._unhandled_hook
+        set_unhandled_key_hook(self._on_unhandled_key)
 
         def pre_run() -> None:
             if self._exit_requested:
@@ -885,26 +931,83 @@ class FullScreen:
             await self.app.run_async(pre_run=pre_run, handle_sigint=False, set_exception_handler=False)
         finally:
             sys.stdout, sys.stderr = saved
+            set_unhandled_key_hook(self._prev_key_hook)
             self.closed = True
-            timer, self._frame_timer = self._frame_timer, None
-            if timer is not None:
-                timer.cancel()
-            ticker, self._ticker = self._ticker, None
-            if ticker is not None:
-                ticker.cancel()
-            self._fail_question()
-            self._close_panel()
-            if self.on_submit is not None:
-                self.on_submit(None)
-            self.replay()
+            try:
+                self._restore_terminal()
+            finally:                                         # 還原丟出沒料到的例外也不能跳過下面的清理與重印
+                timer, self._frame_timer = self._frame_timer, None
+                if timer is not None:
+                    timer.cancel()
+                ticker, self._ticker = self._ticker, None
+                if ticker is not None:
+                    ticker.cancel()
+                self._fail_question()
+                self._close_panel()
+                if self.on_submit is not None:
+                    self.on_submit(None)
+                self.replay()
 
     def close(self) -> None:
         self._exit_requested = True
         if self.app.is_running and not self.app.future.done():
             self.app.exit()
 
+    def _exiting(self) -> bool:
+        """要結束了：close() 已經呼叫，或 app.exit() 已經讓 run_async 的 future 完成。之後才送出的查詢，回覆會晚於 run() 結束，
+        落到 shell 的輸入裡。"""
+        future = self.app.future
+        return self._exit_requested or (future is not None and future.done())
+
+    def _on_unhandled_key(self, sequence: str) -> None:
+        """keymap 丟掉的完整未知序列。終端機對 DEC 2026 查詢的回覆（ESC[?2026;N$y）在這裡處理，N 是 1 或 2 就開同步輸出；
+        回覆不會進輸入框（keymap 已經把它當成要忽略的按鍵）。其他序列交給原本的 hook。"""
+        status = parse_sync_reply(sequence)
+        if status is None:
+            if self._prev_key_hook is not None:
+                self._prev_key_hook(sequence)
+        elif self.sync is not None and self._sync_override is None:
+            self.sync.enabled = supports_sync(status)
+
+    def _restore_terminal(self) -> None:
+        """終端機還原：prompt_toolkit 自己會在結束時離開另一個螢幕、關滑鼠追蹤、顯示游標，正常結束、取消（Ctrl+C）、
+        app.exit(exception=) 都一樣（tests/test_screen_term.py 逐條驗證）。唯一的洞是第一幀就畫失敗：那條路不會呼叫
+        renderer.reset()，已經排進緩衝區、還沒寫出的「進入另一個螢幕、開滑鼠」會被稍後 replay 的 flush 一起寫出，
+        終端機就停在另一個螢幕、滑鼠追蹤開著。reset() 可以重複呼叫（沒進另一個螢幕就不補離開、游標已顯示就不再寫），所以一律呼叫。
+        另一個洞是最後一幀畫失敗：重新啟用自動換行是那一幀做的（第一幀關掉了它），所以這裡補一次（正常結束時重複一次，無害）。
+        最後，同步輸出開著的話再補一個 ESU：保證終端機不會停在「等 ESU」的狀態。"""
+        try:
+            self.app.renderer.reset()
+            self.output.enable_autowrap()
+            if self.sync is not None and self.sync.enabled:
+                self.sync.enabled = False                    # replay 不包在同步輸出裡：一大段文字等到 ESU 才畫，終端機會逾時
+                self.output.write_raw(ESU)
+            self.output.flush()
+        except (OSError, ValueError):                        # 終端機已經不在了（管線斷掉、檔案已關）：沒有東西可還原
+            pass
+
+    def _truecolor_terminal(self) -> bool:
+        """終端機認得 24 位元色嗎：prompt_toolkit 的色彩深度是 24 位元（Windows 10 以後的主控台預設如此），
+        或沒有用 PROMPT_TOOLKIT_COLOR_DEPTH 指定深度、顏色沒關掉、而 COLORTERM 說是 truecolor／24bit
+        （Linux 與 macOS 的終端機用它聲明；prompt_toolkit 不讀它，所以那裡的深度預設是 256 色）。"""
+        depth = self.app.color_depth
+        if depth == ColorDepth.DEPTH_24_BIT:
+            return True
+        return (depth != ColorDepth.DEPTH_1_BIT and "PROMPT_TOOLKIT_COLOR_DEPTH" not in os.environ
+                and os.environ.get("COLORTERM", "").strip().lower() in ("truecolor", "24bit"))
+
     def replay(self) -> None:
-        """離開全螢幕後把對話紀錄印回主畫面，終端機的捲動紀錄裡還看得到這次對話。"""
+        """離開全螢幕後把對話紀錄印回主畫面，終端機的捲動紀錄裡還看得到這次對話。
+
+        終端機認得 24 位元色的 VT 輸出：把寫入時保留的原始 ANSI 一次寫出（term.replay_text），10,000 行約 50 毫秒（舊作法 1.3–1.6 秒）。
+        其他輸出（舊式 Windows 主控台、色彩深度較低或關掉顏色的終端機）照舊用 print_formatted_text 重算樣式：
+        Rich 一律產生 24 位元色，原樣寫給只認 256 色的終端機會顯示錯，而 prompt_toolkit 會依輸出的色彩深度轉換。"""
+        if self._vt and self._truecolor_terminal():
+            text = self.transcript.replay_text()
+            if text:
+                self.output.write_raw(text)
+                self.output.flush()
+            return
         frags: Fragments = []
         for line in self.transcript.logical_lines():
             frags.extend(line)
