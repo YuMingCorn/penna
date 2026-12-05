@@ -141,7 +141,7 @@ def new_agent(work: Path, model, *, mode: str, turns: int, project: bool = True,
     config = RunConfig(mode=mode, max_turns=turns + 5, token_budget=10**9,
                        compaction=CompactionConfig(clear_at=10**9, summarize_at=10**9))
     agent = Agent.create(work, model, Session.create(work, persist=persist), config=config,
-                         services=RuntimeServices.for_workdir(work), tools=default_tools())
+                         services=RuntimeServices.for_workdir(work, model), tools=default_tools())
     if project:
         agent.use_project(ProjectContext.load(work, home=Path(os.environ["HOME"])))
     OPEN_SESSIONS.append(agent.scope.session)

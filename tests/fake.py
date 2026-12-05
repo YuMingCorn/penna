@@ -21,6 +21,7 @@ def call(name: str, args: dict | str, id_: str = "c1", index: int = 0) -> list[e
 
 class FakeModel:
     name = "fake"
+    base_url = "http://127.0.0.1:8080/v1"   # 模型池的節點表（/model）要顯示位址
 
     def __init__(self, *turns: list[ev.Event]):
         self.turns = list(turns)

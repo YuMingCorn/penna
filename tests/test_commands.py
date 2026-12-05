@@ -215,7 +215,7 @@ async def test_clear_empties_messages(tmp_path):
 async def test_model_and_language_switch(tmp_path):
     app, console = make_app(tmp_path)
     await run(app, "/model")
-    assert "目前模型" in out(console)
+    assert "模型節點與角色分流" in out(console)
     await run(app, "/model gpt-z")
     assert app.agent.scope.model.name == "gpt-z"
     await run(app, "/language English")

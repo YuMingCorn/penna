@@ -28,7 +28,7 @@ from .test_commands import make_app
 from .test_cov_cli_commands import isolated_env
 from .test_skill_command import BODY, _single_shot, _skill
 from .agent_factory import make_agent
-from .memory_helpers import write_md
+from .memory_helpers import keyword_pool, write_md
 
 DEPLOY = ("deploy", "how to deploy the api server to staging", "run make deploy-staging")
 BILLING = ("billing", "invoice and refund rules", "refunds need approval")
@@ -47,7 +47,7 @@ def _dirs(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def _agent(work: Path, home: Path, model: FakeModel, *, pool: bool = False) -> tuple[Agent, Session]:
-    ctx = make_agent(work, model, mode="default", model_pool=ModelPool.single(model) if pool else None, session=Session.create(work))
+    ctx = make_agent(work, model, mode="default", model_pool=ModelPool.single(model) if pool else keyword_pool(), session=Session.create(work))
     ctx.use_project(ProjectContext.load(work, home))
     return ctx, ctx.scope.session
 
@@ -96,10 +96,12 @@ async def test_selected_memories_are_recorded_in_session_file_and_trace(tmp_path
         assert _same_file(mem["path"], deploy_md)
         assert (row["candidates"], row["method"], row["agent"]) == (2, "keyword", "lead")
     assert len(_session_events(s, "memory_selected")) == 1
-    types = _types(_trace_rows(work, s.id))
+    rows = _trace_rows(work, s.id)
+    types = _types(rows)
     assert types.count("memory_selected") == 1
-    # 挑選發生在請求開始之後、第一次呼叫模型之前：事後能對上「模型看到了哪些記憶」
-    assert types.index("request") < types.index("memory_selected") < types.index("model_call")
+    # 挑選發生在請求開始之後、主模型第一次呼叫之前：事後能對上「模型看到了哪些記憶」
+    first_turn = next(i for i, r in enumerate(rows) if r["type"] == "model_call" and r.get("role") == "turn")
+    assert types.index("request") < types.index("memory_selected") < first_turn
 
 
 @pytest.mark.asyncio

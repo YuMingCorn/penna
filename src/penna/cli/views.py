@@ -67,7 +67,7 @@ def window_warnings(agent: Agent) -> list[str]:
         out.append(lead.warning)
     pool = agent.services.model_pool
     mine = getattr(agent.scope.model, "base", agent.scope.model)
-    for name, m in (pool.models.items() if pool is not None else ()):
+    for name, m in pool.models.items():
         fact = getattr(m, "window", None)
         if m is not mine and isinstance(fact, WindowFact) and fact.warning:
             out.append(f"[{name}] {fact.warning}")

@@ -162,7 +162,7 @@ class RuntimeServices:
     """整棵 agent 樹共用的基礎設施。派生的 agent 拿到同一個物件，所以每個欄位都是 INHERIT。"""
     permissions: PermissionEngine = _policy(Inherit.INHERIT)
     hooks: HookDispatcher = _policy(Inherit.INHERIT)
-    model_pool: ModelPool | None = _policy(Inherit.INHERIT, default=None)
+    model_pool: ModelPool = _policy(Inherit.INHERIT)
     jobs: JobManager = _policy(Inherit.INHERIT, default_factory=JobManager)
     background_tasks: BackgroundTaskRunner = _policy(Inherit.INHERIT, default_factory=BackgroundTaskRunner)
     project: ProjectContext | None = _policy(Inherit.INHERIT, default=None)
@@ -176,10 +176,12 @@ class RuntimeServices:
     owner_ids: Iterator[int] = _policy(Inherit.INHERIT, default_factory=lambda: itertools.count(1), repr=False)
 
     @classmethod
-    def for_workdir(cls, workdir: Path) -> RuntimeServices:
-        """最小的一組服務：沒有規則的權限引擎、這個工作目錄的 hooks（hooks 與服務共用同一個 ChildEnv）。"""
+    def for_workdir(cls, workdir: Path, model: ModelClient, model_pool: ModelPool | None = None) -> RuntimeServices:
+        """最小的一組服務：沒有規則的權限引擎、這個工作目錄的 hooks（hooks 與服務共用同一個 ChildEnv）、
+        模型池（沒給就用只有 model 一個節點的池）。"""
         child_env = ChildEnv()
-        return cls(permissions=PermissionEngine(), hooks=HookDispatcher(workdir, child_env=child_env), child_env=child_env)
+        return cls(permissions=PermissionEngine(), hooks=HookDispatcher(workdir, child_env=child_env),
+                   model_pool=model_pool or ModelPool.single(model, child_env=child_env), child_env=child_env)
 
     def next_owner_id(self) -> int:
         return next(self.owner_ids)
@@ -190,7 +192,7 @@ class RuntimeServices:
             *([self.browser.close] if self.browser is not None else []),
             *([self.mcp.close_all] if self.mcp is not None else []),
             self.background_tasks.shutdown,
-            *([self.model_pool.aclose] if self.model_pool is not None else []),
+            self.model_pool.aclose,
             self.jobs.shutdown,
         ])
 
@@ -307,7 +309,7 @@ class Agent:
                            run=new_run_limits(cfg, 0), subagent_slots=asyncio.Semaphore(cfg.max_concurrent_subagents),
                            name=name, task_owner=name, system_prompt_extra=system_prompt_extra, ask_user=ask_user,
                            steer=steer)
-        agent = cls(cfg, services if services is not None else RuntimeServices.for_workdir(root), scope)
+        agent = cls(cfg, services if services is not None else RuntimeServices.for_workdir(root, model), scope)
         agent.adopt_session(session)
         return agent
 

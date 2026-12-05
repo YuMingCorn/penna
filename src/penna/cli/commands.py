@@ -695,10 +695,7 @@ async def _model_ctx(app: App, pool: Any, args: list[str]) -> Result:
     if err:
         c.print(Text(f"建立衍生模型失敗：{err}", style="red"), soft_wrap=True)
         return Result(error=True)
-    if pool is not None:
-        pool.set_node_model(pool.lead_node_name(), new_name)
-    else:
-        model.name = new_name
+    pool.set_node_model(pool.lead_node_name(), new_name)
     record_setting(app, "session", "model", base, new_name, "/model ctx")
     c.print(Text(f"已建立 {new_name}（num_ctx={n:,}）並切換；只有這次對話使用它，要長期使用請 /config set model {new_name}",
                  style="green"), soft_wrap=True)
@@ -718,51 +715,38 @@ async def cmd_model(app: App, args: str) -> Result | None:
     path = app.agent.services.permissions.local_settings or local_settings_path(app.agent.scope.workdir)
 
     if not raw:
-        if pool is not None and len(pool.configs) >= 1:
-            rows = []
-            for nname, ncfg in pool.configs.items():
-                m = pool.models[nname]
-                roles = [r for r in VALID_ROLES if pool.role_node_name(r) == nname]
-                rows.append([
-                    nname,
-                    _engine_cell(m, ncfg.engine),
-                    ncfg.tier,
-                    m.name or "(自動)",
-                    mask_url_password(m.base_url),
-                    ", ".join(roles) or "—",
-                    pool.circuit_label(nname),
-                ])
-            c.print(section(c, "模型節點與角色分流",
-                            data_table(["節點", "引擎", "層級", "模型", "位址", "角色", "狀態"], rows, align="left")))
-            c.print(Text("用法：/model <節點或模型> | /model probe | /model add <名稱> <位址> [模型] [層級] "
-                         "[--key-env 變數] [--ctx N] [--engine 名稱] [--timeout 秒] | "
-                         "/model route <角色> <節點> | /model ctx <tokens>", style="dim"))
-            return Result()
-        c.print(f"目前模型：{app.agent.scope.model.name or '(未設定)'}")
+        rows = []
+        for nname, ncfg in pool.configs.items():
+            m = pool.models[nname]
+            roles = [r for r in VALID_ROLES if pool.role_node_name(r) == nname]
+            rows.append([
+                nname,
+                _engine_cell(m, ncfg.engine),
+                ncfg.tier,
+                m.name or "(自動)",
+                mask_url_password(m.base_url),
+                ", ".join(roles) or "—",
+                pool.circuit_label(nname),
+            ])
+        c.print(section(c, "模型節點與角色分流",
+                        data_table(["節點", "引擎", "層級", "模型", "位址", "角色", "狀態"], rows, align="left")))
+        c.print(Text("用法：/model <節點或模型> | /model probe | /model add <名稱> <位址> [模型] [層級] "
+                     "[--key-env 變數] [--ctx N] [--engine 名稱] [--timeout 秒] | "
+                     "/model route <角色> <節點> | /model ctx <tokens>", style="dim"))
         return Result()
 
     parts = raw.split()
     sub = parts[0].lower()
 
     if sub == "probe":
-        if pool is not None:
-            infos = await pool.probe_all()
-            rows = []
-            for nname, info in infos.items():
-                ncfg = pool.configs[nname]
-                status = f"OK ({info.latency_ms:.0f}ms)" if info.healthy else f"ERR: {info.error[:40]}"
-                ctx_s = f"{info.context_tokens:,}" if info.context_tokens else "—"
-                models_s = ", ".join(info.models[:3]) + ("…" if len(info.models) > 3 else "")
-                rows.append([nname, info.dialect, ncfg.tier, ctx_s, models_s or "(無)", status])
-            c.print(section(c, "節點健康與引擎探測",
-                            data_table(["節點", "引擎", "層級", "視窗", "可用模型", "狀態"], rows, align="left")))
-            return Result()
-        probe = getattr(app.agent.scope.model, "probe_engine", None)
-        if probe is None:
-            c.print("目前模型不支援引擎探測")
-            return Result()
-        info = await probe()
-        c.print(f"引擎：{info.dialect} | 視窗：{info.context_tokens or '未知'} | 模型：{', '.join(info.models) or '(無)'}")
+        rows = []
+        for nname, info in (await pool.probe_all()).items():
+            status = f"OK ({info.latency_ms:.0f}ms)" if info.healthy else f"ERR: {info.error[:40]}"
+            ctx_s = f"{info.context_tokens:,}" if info.context_tokens else "—"
+            models_s = ", ".join(info.models[:3]) + ("…" if len(info.models) > 3 else "")
+            rows.append([nname, info.dialect, pool.configs[nname].tier, ctx_s, models_s or "(無)", status])
+        c.print(section(c, "節點健康與引擎探測",
+                        data_table(["節點", "引擎", "層級", "視窗", "可用模型", "狀態"], rows, align="left")))
         return Result()
 
     if sub == "ctx":   # 要在「把未知的字當成模型名」之前處理；會改模型名稱的那一支自己檢查管理員固定的設定
@@ -782,10 +766,6 @@ async def cmd_model(app: App, args: str) -> Result | None:
         nname, nurl = positional[0], positional[1]
         nmodel = positional[2] if len(positional) >= 3 else ""
         ntier = positional[3] if len(positional) >= 4 else "fast"
-        if pool is None:
-            from ..model.pool import ModelPool
-            pool = ModelPool.single(app.agent.scope.model, child_env=app.agent.services.child_env)
-            app.agent.services.model_pool = pool
         ncfg = ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier, **opts)
         warned = len(pool.warnings)
         pool.add_node(ncfg)
@@ -807,7 +787,7 @@ async def cmd_model(app: App, args: str) -> Result | None:
             c.print(Text(f"用法：/model route <{'|'.join(VALID_ROLES)}> <節點名稱>", style="yellow"))
             return Result()
         role, target = parts[1], parts[2]
-        if pool is None or target not in pool.models:
+        if target not in pool.models:
             c.print(Text(f"找不到節點 {target!r}；先用 /model add 新增", style="red"))
             return Result()
         node_name, new_model = pool.switch_role(role, target)
@@ -822,30 +802,19 @@ async def cmd_model(app: App, args: str) -> Result | None:
         await _reprobe_node(app, new_model)   # 子 agent、壓縮等角色換到的節點，視窗也要是它自己的
         return Result()
 
-    if pool is not None:
-        known = set(pool.configs)
-        node_name, new_model = pool.switch_role("lead", raw)
-        app.agent.scope.model = new_model
-        resolve = getattr(new_model, "resolve_name", None)
-        name = await resolve() if resolve else new_model.name
-        classifier = getattr(app.agent.services.permissions, "classifier", None)
-        if classifier is not None and getattr(app.cfg, "classifier_model", "") == "" and not pool.routing.classifier:
-            classifier.model = pool.for_role("classifier")
-        c.print(f"已切換模型：{name}（節點 {node_name}）")
-        if node_name not in known:   # 別的角色明確用同一個節點：複製成 lead 自己的，它們的模型不變
-            c.print(Text(f"其他角色仍使用原節點的模型，沒有被改到（lead 改用複製出來的節點 {node_name}）。", style="dim"))
-        await _reprobe_node(app, new_model)   # 另一個模型的視窗可能不同：重新探測，壓縮門檻與狀態列分母跟著變
-        return Result()
-
-    app.agent.scope.model.name = raw
-    resolve = getattr(app.agent.scope.model, "resolve_name", None)   # 測試用的假模型可能沒實作
-    name = await resolve() if resolve else app.agent.scope.model.name
-    # auto 模式的分類器用的是另一個模型實例；除非另有指定 AGENT_CLASSIFIER_MODEL，跟著換
+    known = set(pool.configs)
+    node_name, new_model = pool.switch_role("lead", raw)
+    app.agent.scope.model = new_model
+    resolve = getattr(new_model, "resolve_name", None)
+    name = await resolve() if resolve else new_model.name
     classifier = getattr(app.agent.services.permissions, "classifier", None)
-    if classifier is not None and getattr(app.cfg, "classifier_model", "") == "":
-        classifier.model.name = raw
-    c.print(f"已切換模型：{name}")
-    await _reprobe_node(app, app.agent.scope.model)
+    if classifier is not None and getattr(app.cfg, "classifier_model", "") == "" and not pool.routing.classifier:
+        classifier.model = pool.for_role("classifier")
+    c.print(f"已切換模型：{name}（節點 {node_name}）")
+    if node_name not in known:   # 別的角色明確用同一個節點：複製成 lead 自己的，它們的模型不變
+        c.print(Text(f"其他角色仍使用原節點的模型，沒有被改到（lead 改用複製出來的節點 {node_name}）。", style="dim"))
+    await _reprobe_node(app, new_model)   # 另一個模型的視窗可能不同：重新探測，壓縮門檻與狀態列分母跟著變
+    return Result()
 
 
 @command("/language", "[語言]", "顯示或切換回覆語言（留空 = 關閉）", "config")
@@ -1251,20 +1220,15 @@ def apply_config(app: App, key: str, value: Any) -> str:
             model.reconfigure(**{key: value})
             if key == "api_key":
                 agent.services.child_env.register_credential(str(value))   # 換了金鑰：子行程的環境變數也要遮掉它
-            wire = getattr(agent.services.model_pool, "wire", None)   # 換了位址：重新依位址分組，共用並發上限
-            if key == "base_url" and wire is not None:
-                wire()
+            if key == "base_url":   # 換了位址：重新依位址分組，共用並發上限
+                agent.services.model_pool.wire()
         elif key == "model":
             model.name = value
     elif key == "temperature" and hasattr(model, "temperature"):
         model.temperature = value
     elif key in SAMPLING_ENV_KEYS:
         base = Sampling.from_config(cfg)
-        set_pool = getattr(agent.services.model_pool, "set_base_sampling", None)
-        if set_pool is not None:
-            set_pool(base)
-        elif hasattr(model, "sampling"):
-            model.sampling = replace(base, temperature=model.sampling.temperature)
+        agent.services.model_pool.set_base_sampling(base)
     elif key == "max_turns":
         agent.reconfigure(max_turns=value)
     elif key == "max_query_tokens":   # 下一次請求開始時生效（每次請求開始時才算出這次的預算）
@@ -1275,11 +1239,7 @@ def apply_config(app: App, key: str, value: Any) -> str:
             # 這是使用者的設定，不是視窗本身：等於預設值的不算設定（和 Config.from_env 同一條規則）。
             # 節點的視窗由「設定＋探測結果」現算，壓縮門檻、狀態列分母跟著變，這裡不用另外通知它們
             cfg.context_explicit = value != DEFAULT_CONTEXT_TOKENS
-            set_pool = getattr(agent.services.model_pool, "set_window_setting", None)
-            if set_pool is not None:
-                set_pool(value if cfg.context_explicit else None)
-            elif hasattr(model, "window_setting"):
-                model.window_setting = value if cfg.context_explicit else None
+            agent.services.model_pool.set_window_setting(value if cfg.context_explicit else None)
         agent.reconfigure(compaction=compaction_for(cfg))
     elif key == "language":
         agent.reconfigure(language=value)
@@ -1289,9 +1249,8 @@ def apply_config(app: App, key: str, value: Any) -> str:
         agent.reconfigure(mode=value)
     elif key.startswith("repetition_"):
         # 模型池的每個節點（subagent、classifier…）都要跟著換，不只 lead 的模型
-        set_pool = getattr(agent.services.model_pool, "set_repetition_config", None)
-        if set_pool is not None:
-            set_pool(repetition_config(cfg, getattr(agent.services.model_pool, "repetition_config", None)))
+        pool = agent.services.model_pool
+        pool.set_repetition_config(repetition_config(cfg, pool.repetition_config))
         if hasattr(model, "repetition_config"):
             model.repetition_config = repetition_config(cfg, model.repetition_config)
     elif key in _NEXT_START_KEYS:

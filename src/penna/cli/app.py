@@ -373,7 +373,7 @@ async def run_once(prompt: str, agent: Agent, renderer: Renderer | JsonOutput, c
 async def settle_other_nodes(agent: Agent) -> None:
     """lead 以外的伺服器也探測一次，偵測到的引擎與槽位數才會用在它們的並發上限（沒有模型池的假模型略過）。"""
     pool = agent.services.model_pool
-    if pool is not None and len(pool.models) > 1:
+    if len(pool.models) > 1:
         await pool.settle(lead=agent.scope.model)
 
 

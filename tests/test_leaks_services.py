@@ -7,6 +7,7 @@ import pytest
 from penna.context.config import ChildEnv
 from penna.runtime.agent import RuntimeServices
 from penna.tools.browser import BrowserSession
+from tests.fake import FakeModel
 from tests.process_helpers import force_kill, grandchild_command, wait_for_pid, wait_until_gone
 
 
@@ -30,7 +31,7 @@ class HangingBrowser:
 
 @pytest.mark.asyncio
 async def test_background_jobs_are_stopped_even_when_the_browser_fails_to_close(tmp_path):
-    services = RuntimeServices.for_workdir(tmp_path)
+    services = RuntimeServices.for_workdir(tmp_path, FakeModel())
     services.browser = BrowserSession(backend=FailingBrowser())
     command, pid_file = grandchild_command(tmp_path, stay=True)
     await services.jobs.start(command, tmp_path, "lead", ChildEnv().build())
@@ -45,7 +46,7 @@ async def test_background_jobs_are_stopped_even_when_the_browser_fails_to_close(
 
 @pytest.mark.asyncio
 async def test_background_jobs_are_stopped_when_closing_is_cancelled(tmp_path):
-    services = RuntimeServices.for_workdir(tmp_path)
+    services = RuntimeServices.for_workdir(tmp_path, FakeModel())
     browser = HangingBrowser()
     services.browser = BrowserSession(backend=browser)
     command, pid_file = grandchild_command(tmp_path, stay=True)

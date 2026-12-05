@@ -6,6 +6,20 @@ import os
 from pathlib import Path
 
 from penna.context.memory import MemoryLayout
+from penna.model.pool import ModelPool
+from penna.runtime import events as ev
+
+
+class _NoPick:
+    name = "no-pick"
+
+    async def stream(self, messages, tools):
+        yield ev.TextDelta(text="no idea")   # 不是合法的挑選：記憶挑選退回關鍵字評分
+
+
+def keyword_pool() -> ModelPool:
+    """記憶挑選只能用關鍵字評分的模型池：classifier 角色的模型永遠回無效的答案，主模型的腳本不會被挑選吃掉。"""
+    return ModelPool.single(_NoPick())
 
 
 def layout_at(directory: Path, *, enabled: bool = True, team: bool = False, daily_log: bool = False) -> MemoryLayout:

@@ -25,7 +25,7 @@ from penna.context.config import LoadedEnv
 
 from .fake import FakeModel, text
 from .agent_factory import make_agent
-from .memory_helpers import write_md
+from .memory_helpers import keyword_pool, write_md
 
 FRONTIER_ENV = {"OPENAI_BASE_URL": "https://api.openai.com/v1", "OPENAI_API_KEY": "sk-real-key-123",
                 "AGENT_MODEL": "gpt-5"}
@@ -63,7 +63,7 @@ def _project(tmp_path: Path):
 def _agent(tmp_path: Path, *, pool: bool, **flag) -> tuple[Agent, Session, FakeModel, CountingModel]:
     work, home = _project(tmp_path)
     lead, side = FakeModel(text("ok")), CountingModel()
-    ctx = make_agent(work, lead, mode="default", model_pool=ModelPool.single(side) if pool else None, **flag, session=Session.create(work))
+    ctx = make_agent(work, lead, mode="default", model_pool=ModelPool.single(side) if pool else keyword_pool(), **flag, session=Session.create(work))
     ctx.use_project(ProjectContext.load(work, home))
     return ctx, ctx.scope.session, lead, side
 

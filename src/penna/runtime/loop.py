@@ -116,9 +116,9 @@ def _drain_steer(agent: Agent) -> list[str]:
 
 
 def _hook_model(agent: Agent) -> ModelClient:
-    """給 prompt hook 與記憶挑選用的小模型：有模型池時用 classifier 角色，否則用 agent 自己的模型。"""
+    """給 prompt hook 與記憶挑選用的小模型：模型池的 classifier 角色。"""
     pool = agent.services.model_pool
-    return pool.failover(pool.for_role("classifier"), role="classifier") if pool is not None else agent.scope.model
+    return pool.failover(pool.for_role("classifier"), role="classifier")
 
 
 def install_hook_runners(agent: Agent) -> None:
@@ -346,10 +346,10 @@ async def compact_now(agent: Agent, extra: str = "") -> AsyncIterator[ev.Event]:
 
 def _late_notices(agent: Agent) -> list[ev.Notice]:
     """不在串流裡產生的通知：輔助呼叫的備援與斷路器、背景的再探測（視窗更新）。每一輪開始時取走並送出。
-    沒有模型池的 agent（測試用的假模型）沒有這些通知。只有 lead（depth 0）取：池的佇列是整個池共用的，
+    只有 lead（depth 0）取：池的佇列是整個池共用的，
     子 agent 或背景子 agent 的事件沒有人讀，讓它們取走就等於吞掉使用者該看到的通知。"""
     pool = agent.services.model_pool
-    return pool.drain_notices() if pool is not None and agent.scope.depth == 0 else []
+    return pool.drain_notices() if agent.scope.depth == 0 else []
 
 
 def inject_turn_inputs(
@@ -684,8 +684,7 @@ class TurnRunner:
         池直接呼叫）；有 trace 就記下來。"""
         model, pool, trace = self.agent.scope.model, self.agent.services.model_pool, self.session.trace
         role = "lead" if self.agent.scope.depth == 0 else "subagent"
-        stream = pool.stream_with_fallback(model, messages, schemas, role=role, served=served) if pool is not None \
-            else model.stream(messages, schemas)
+        stream = pool.stream_with_fallback(model, messages, schemas, role=role, served=served)
         if trace is not None:
             stream = trace_stream(trace, stream, agent=self.name, role="turn", model=model, messages=messages,
                                   tools=schemas, full_request=False, served=served)

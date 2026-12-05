@@ -165,11 +165,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
 
         node_hint = str(args.get("node") or args.get("tier") or "").strip()
         pool = parent.services.model_pool
-        child_model: ModelClient
-        if pool is not None:
-            child_model = pool.for_tier(node_hint) if node_hint else pool.for_role("subagent")
-        else:
-            child_model = scope.model
+        child_model: ModelClient = pool.for_tier(node_hint) if node_hint else pool.for_role("subagent")
         # 前景子 agent 沿用父 agent 的回答者；背景子 agent 的事件沒有人看，和權限詢問一樣不能向使用者提問，AskUser 也不送給它
         can_ask = not background and scope.ask_user is not None
         child = parent.spawn_child(

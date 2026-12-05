@@ -17,6 +17,7 @@ from penna.cli.input_layer import InputRouter
 from penna.cli.render import Renderer
 from penna.cli.web_page import PAGE
 from penna.context.session import Session
+from penna.model.pool import ModelPool
 from penna.runtime import events as ev
 from penna.runtime.loop import query
 from penna.tools.ask_user import MAX_HEADER_CHARS, MAX_OPTIONS, MAX_QUESTIONS, NO_USER
@@ -899,6 +900,7 @@ async def test_web_a_subagents_question_reaches_the_page(running):
     lead = FakeModel(call("Agent", {"description": "選色", "prompt": "選一個顏色"}, "a1"), text("子 agent 說完了"))
     sub = FakeModel(ask_call(color, id_="sq"), text("好"))
     app.agent.scope.model = RoutedModel(lead, sub)
+    app.agent.services.model_pool = ModelPool.single(app.agent.scope.model)
     app.agent.enable_subagents()
 
     events, replies = await ask_page(client, {"answers": [pick("藍")]})

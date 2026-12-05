@@ -21,7 +21,7 @@ from penna.runtime.loop import PermissionResult, query
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
-from .memory_helpers import layout_at, make_dir_link, write_md
+from .memory_helpers import keyword_pool, layout_at, make_dir_link, write_md
 
 
 @pytest.fixture(autouse=True)
@@ -555,7 +555,7 @@ async def test_a_memory_saved_by_the_model_is_found_by_recall_in_the_next_reques
     work.mkdir()
     project = ProjectContext.load(work, home)
     model = FakeModel(text("ok"), text("ok"))
-    ctx = make_agent(work, model, session=Session.create(work))
+    ctx = make_agent(work, model, model_pool=keyword_pool(), session=Session.create(work))
     ctx.use_project(project)
     [_ for _ in [e async for e in query("zebra", ctx)]]
     assert not [m for m in model.requests[0] if "<selected-memories>" in str(m.get("content"))]

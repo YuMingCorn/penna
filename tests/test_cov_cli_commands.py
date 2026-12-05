@@ -454,13 +454,8 @@ async def test_trust_status_add_remove_and_usage(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_model_without_pool_show_probe_and_switch(tmp_path):
+async def test_model_switch_to_an_unknown_name_clones_the_lead_node(tmp_path):
     app = make_app(tmp_path)
-    await dispatch("/model", app)
-    assert "目前模型：fake" in out(app)
-    reset_out(app)
-    await dispatch("/model probe", app)
-    assert "不支援引擎探測" in out(app)
     await dispatch("/model qwen-new", app)
     assert app.agent.scope.model.name == "qwen-new"
     assert "已切換模型：qwen-new" in out(app)
@@ -572,12 +567,7 @@ async def test_model_probe_with_pool_and_direct_engine(tmp_path, monkeypatch):
     server, url, _hits = await _start_stub(routes)
     try:
         model = OpenAIModel(base_url=url, api_key="local", model="m1")
-        # 無 pool：直接探測主模型
         app = make_app(tmp_path, model)
-        await dispatch("/model probe", app)
-        assert "引擎：vllm" in out(app) and "視窗：4096" in out(app)
-
-        app.agent.services.model_pool = ModelPool.single(model)
         await dispatch("/model add dead http://127.0.0.1:9/v1", app)
         reset_out(app)
         await dispatch("/model probe", app)
