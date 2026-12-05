@@ -40,7 +40,7 @@ import sys
 import time
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PurePosixPath
 from typing import Callable, Literal, Protocol
 
 from ..context.config import USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, user_config_dir
@@ -382,6 +382,19 @@ def path_spec_matches(spec: str, path: PurePath, workdir: Path) -> bool:
     return _spec_matches_under(spec, path, workdir.resolve())
 
 
+def _relative_posix(path: PurePath, base: PurePath) -> str | None:
+    try:
+        return path.relative_to(base).as_posix()
+    except ValueError:
+        pass
+    prefix = len(base.parts)
+    if not CASE_INSENSITIVE_PATHS or len(path.parts) < prefix:
+        return None
+    if any(a.casefold() != b.casefold() for a, b in zip(path.parts, base.parts)):
+        return None
+    return PurePosixPath(*path.parts[prefix:]).as_posix()
+
+
 def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path) -> bool:
     if spec.startswith("//"):
         # 絕對路徑。Windows 上 //etc/** 對任何磁碟機的 \etc 都成立；
@@ -400,9 +413,8 @@ def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path) -> bo
             base, pat = resolved_workdir, spec.lstrip("/").removeprefix("./")
             if "/" not in pat:
                 pat = "**/" + pat
-        try:
-            rel = path.relative_to(base if base is resolved_workdir else base.resolve()).as_posix()
-        except ValueError:
+        rel = _relative_posix(path, base if base is resolved_workdir else base.resolve())
+        if rel is None:
             return False
     rx = _glob_to_regex(pat)
     return bool(rx.match(rel) or rx.match(rel + "/"))
