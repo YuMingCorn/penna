@@ -17,7 +17,7 @@ Bash 複合指令（&& ; | ||）會拆段：deny/ask 任一段命中即生效，
   default            標準互動模式，使用者逐一批准
   acceptEdits        工作區內的檔案編輯自動批准（.git、.agent（worktrees 與 plans 除外）、.env、AGENTS.md 仍提示），其他變更操作仍提示
   plan               唯讀，所有變更操作被擋下
-  bypassPermissions  一切允許、不詢問（deny 規則與硬拒絕清單仍生效）；僅內部／測試用
+  bypassPermissions  一切允許、不詢問（deny 規則、硬拒絕清單仍生效，合併 worktree 仍要確認）；僅內部／測試用
   dontAsk            全部允許、不提示使用者，但每次仍發出 PermissionDecision 記錄
   auto               本來要詢問的呼叫交給對話分類器（LLM）決定；失敗或回 ASK 就退回詢問
 規則層永遠優先於模式；合併 worktree（NO_ALWAYS_KINDS）在任何模式下都要使用者親自確認。
@@ -794,7 +794,7 @@ class PermissionEngine:
                     and not self._all_allowed(at, self.allow + self._session_rules(), READ_PROBE, source)):
                 return Decision("ask", "讀取工作區之外的路徑", "default")
             return Decision("allow", f"命中 allow 規則 {r}", "rule")
-        if self.effective_mode(at.mode) == "bypassPermissions":
+        if self.effective_mode(at.mode) == "bypassPermissions" and tool.kind not in NO_ALWAYS_KINDS:
             return Decision("allow", "bypassPermissions 模式", "mode")
         return None
 
@@ -813,6 +813,7 @@ class PermissionEngine:
         context 是目前的對話（role/content），只給分類器看，規則層不看。"""
         d = self.check(at, tool, args)
         if d.verdict == "ask" and self.effective_mode(at.mode) == "auto" and d.source != "rule" \
+                and tool.kind not in NO_ALWAYS_KINDS \
                 and not self._guarded(at, tool, args):   # 受保護的檔案與 .env 金鑰檔不交給分類器
             return await self._classify(tool, args, context or [])
         return d

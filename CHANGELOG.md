@@ -13,6 +13,10 @@
 - 0.0.26、0.0.28、0.0.30 沒有發佈。這三個號碼在開發中途重新編號時跳過，主線上沒有對應的 commit。
 - 0.0.0 以前是改名前的 giga 時期，不在這份紀錄裡。
 
+## 0.0.126
+
+- 合併 worktree（MergeTaskWorktree）在 bypassPermissions 模式和 auto 分類器允許時也一定先問使用者
+
 ## 0.0.125
 
 - deny 與 ask 規則現在看得到 find -exec／-delete 和 unbuffer、script 等包裝指令後面的指令；包裝指令後面的 bash -c 也會詢問；每次都會詢問的指令不再提供「一律允許」

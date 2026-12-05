@@ -68,7 +68,6 @@ EXPECTED_VERDICTS = {
     "ask_user": "allow allow allow allow allow allow",
 }
 TABLE_MODES = ("default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto")
-KNOWN_MERGE_CONFIRMATION_GAPS = {("merge_worktree", "bypassPermissions")}
 
 
 def test_the_mode_table_names_every_permission_mode():
@@ -78,11 +77,7 @@ def test_the_mode_table_names_every_permission_mode():
 def table_cases():
     for call, row in EXPECTED_VERDICTS.items():
         for mode, expected in zip(TABLE_MODES, row.split()):
-            marks = [pytest.mark.xfail(strict=True, reason=(
-                "bypassPermissions allows MergeTaskWorktree without asking although NO_ALWAYS_KINDS promises a "
-                "personal confirmation in every mode (permission/engine.py:597-598 returns allow before any "
-                "git_merge check)"))] if (call, mode) in KNOWN_MERGE_CONFIRMATION_GAPS else []
-            yield pytest.param(call, mode, expected, marks=marks, id=f"{call}-{mode}")
+            yield pytest.param(call, mode, expected, id=f"{call}-{mode}")
 
 
 @pytest.mark.parametrize("call, mode, expected", list(table_cases()))
@@ -253,12 +248,7 @@ def merge_verdict(workdir: Path, mode: str, classifier_verdict: str | None) -> s
     return asyncio.run(engine.check_async(MERGE_TOOL, {"taskId": "1"})).verdict
 
 
-@pytest.mark.parametrize("mode", [
-    pytest.param(m, marks=pytest.mark.xfail(strict=True, reason=(
-        "the auto-mode classifier is asked about MergeTaskWorktree and can allow it, although NO_ALWAYS_KINDS "
-        "promises a personal confirmation in every mode (permission/engine.py:611-618 does not exclude "
-        "NO_ALWAYS_KINDS)"))) if m == "auto" else m
-    for m in MODES if m not in ("plan", "bypassPermissions")])
+@pytest.mark.parametrize("mode", MODES)
 def test_merging_a_worktree_never_proceeds_without_the_user_even_with_an_allowing_classifier(mode, workdir):
     assert merge_verdict(workdir, mode, "allow") in ("ask", "deny")
 
