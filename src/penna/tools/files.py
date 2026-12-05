@@ -20,6 +20,7 @@ from .documents import (BINARY_DOCUMENTS, DocumentError, decode_text, document_l
                         looks_binary)
 
 MAX_MATCHES = 200
+MAX_TEXT_FILE_BYTES = 128 * 1024 * 1024
 
 
 READ_MAX_OUTPUT = MAX_OUTPUT   # Read 回給模型的上限（字元）：Tool.max_output 與下面的分頁共用同一個數字
@@ -70,6 +71,14 @@ def _list_dir(p: Path, offset: int, limit: int) -> str:
     return _page(iter(rows[start:start + max(limit, 1)]), len(rows), start, limit)
 
 
+def _too_large(p: Path, label: str) -> str:
+    size = os.path.getsize(p)
+    if size <= MAX_TEXT_FILE_BYTES:
+        return ""
+    return (f"Error: {label} is {size:,} bytes; this tool handles text files up to {MAX_TEXT_FILE_BYTES:,} bytes. "
+            "Search it with Grep or look at part of it with Bash (head, tail).")
+
+
 def _read(args: dict, ctx: ToolContext) -> str:
     p = resolve_path(ctx.workdir, args["file_path"])
     offset, limit = int(args.get("offset") or 1), int(args.get("limit") or 2000)
@@ -79,6 +88,8 @@ def _read(args: dict, ctx: ToolContext) -> str:
     try:
         lines = document_lines(p)
         if lines is None:
+            if refusal := _too_large(p, args["file_path"]):
+                return refusal
             data = p.read_bytes()
             if looks_binary(data):
                 return f"Error: {args['file_path']} is a binary file ({len(data)} bytes); Read shows text only."
@@ -362,6 +373,8 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
     if refusal := _refuse_document(p):
         return refusal
     try:
+        if refusal := _too_large(p, path_s):
+            return refusal
         # 以位元組讀寫，保留原檔的行尾格式（不讓 Python 做換行轉換）
         text = p.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as e:
@@ -646,6 +659,8 @@ def _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, *, coun
     out: list[str] = []
     for f in _grep_targets(workdir, base, file_glob, denied):
         try:
+            if f.stat().st_size > MAX_TEXT_FILE_BYTES:
+                continue
             data = f.read_bytes()
             if b"\0" in data[:8192]:
                 continue
