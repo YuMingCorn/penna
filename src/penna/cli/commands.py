@@ -15,7 +15,7 @@ import re
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from rich.console import Console, Group
 from rich.text import Text
@@ -39,9 +39,6 @@ from ..cli.views import (context_grid, context_parts, effective_window, stats_vi
                          window_fact)
 from ..context.session import Session, sessions_dir
 
-if TYPE_CHECKING:
-    from .screen import UiContext
-
 
 @dataclass
 class App:
@@ -51,7 +48,6 @@ class App:
     renderer: Renderer
     cfg: Any = None
     input_layer: Any = None
-    ui: UiContext | None = None   # 全螢幕才有；它的 store 與 Renderer 共用同一個
 
 
 def repetition_config(cfg: Any, base: RepetitionConfig | None = None) -> RepetitionConfig:
@@ -250,7 +246,7 @@ def cmd_sessions(app: App, args: str) -> Result:
     return Result()
 
 
-async def _switch_session(app: App, new: Session, source: str) -> Result:
+async def _switch_session(app: App, new: Session) -> Result:
     app.agent.adopt_session(new)
     app.console.print(f"目前對話：{new.id}（{len(new.messages)} 則訊息）  {new.path}", soft_wrap=True)
     for line in new.recovery.notices():
@@ -260,8 +256,7 @@ async def _switch_session(app: App, new: Session, source: str) -> Result:
 
 @command("/new", "", "展開新對話（保留舊存檔）", "session")
 async def cmd_new(app: App, args: str) -> Result:
-    return await _switch_session(app, Session.create(app.agent.scope.workdir, persist=app.agent.scope.session.persist),
-                                 "startup")
+    return await _switch_session(app, Session.create(app.agent.scope.workdir, persist=app.agent.scope.session.persist))
 
 
 @command("/clear", "", "清空目前對話的上下文", "session")
@@ -299,7 +294,7 @@ async def cmd_resume(app: App, args: str) -> Result:
     except FileNotFoundError as e:
         app.console.print(Text(str(e), style="red"))
         return Result()
-    return await _switch_session(app, s, "resume")
+    return await _switch_session(app, s)
 
 
 @command("/compact", "[指示]", "立刻摘要壓縮目前對話", "session")
@@ -1697,8 +1692,8 @@ def cmd_rewind(app: App, args: str) -> Result:
 COMMANDS.sort(key=lambda c: _GROUP_ORDER.get(c.group, 99))
 
 
-def skill_command_prompt(line: str, project: Any, session: Session | None = None) -> str | None:
-    """`/<skill 名稱> 其他文字` → 這次請求的使用者訊息（含 skill 全文），並記一次載入（給了 session 時也寫進對話存檔與 trace）。
+def skill_command_prompt(line: str, project: Any, session: Session) -> str | None:
+    """`/<skill 名稱> 其他文字` → 這次請求的使用者訊息（含 skill 全文），並記一次載入（也寫進對話存檔與 trace）。
     不是 skill（或與內建指令、別名同名，內建優先）時回傳 None。讀不到 skill 檔時丟 OSError。"""
     parts = line.strip().split(None, 1)   # 名稱後面接空格、Tab 或換行都算
     head, rest = (parts + ["", ""])[:2]
@@ -1711,8 +1706,7 @@ def skill_command_prompt(line: str, project: Any, session: Session | None = None
         return None
     message = skill_command_message(skill, head, rest.strip())
     project.record_skill_use(skill, via="slash")
-    if session is not None:
-        session.record(ev.SkillLoaded(name=skill.name, source=skill.source, path=str(skill.path), via="slash"))
+    session.record(ev.SkillLoaded(name=skill.name, source=skill.source, path=str(skill.path), via="slash"))
     return message
 
 

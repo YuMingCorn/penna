@@ -330,7 +330,7 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
     return can_use_tool
 
 
-def make_user_asker(console: Console, renderer: Renderer, router: InputRouter, lock: asyncio.Lock):
+def make_user_asker(renderer: Renderer, router: InputRouter, lock: asyncio.Lock):
     """AskUser 工具在終端機的回答者：把一組題目交給輸入層問（選項、多選、自己打字），回傳每題一個回答。
     和權限確認共用同一把鎖，所以子 agent 的問題不會插進正在等回答的確認提示中間，畫面上標明是誰在問。
     使用者略過（留空、Esc、Ctrl-D）的題目標成略過。問完不另外印回答：選單收起後，對話紀錄裡留的是緊接著的
@@ -408,7 +408,6 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
     # -p、web 與 stdin 不是終端機時沒有人可以問：通知印在 stderr（-p 的 text 模式 stdout 是給回答的）
     non_interactive = bool(args.prompt or args.web) or not sys.stdin.isatty()
     boot.workdir = target_workdir
-    boot.stdin_tty, boot.stdout_tty = (bool(s and s.isatty()) for s in (sys.stdin, sys.stdout))   # 串流可能是 None（沒有 stdin 的行程）
     if decision is None:
         decision = ensure_workspace_trust(target_workdir, Console(highlight=False, stderr=True) if non_interactive
                                           else console, explicit_trust=bool(args.trust),
@@ -527,16 +526,12 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         renderer.status_sink = router.take_status   # 請求執行中，狀態列改畫在輸入框底下的工具列
         router.on_status_flush = renderer.print_status
         can_use_tool = make_permission_prompt(console, renderer, router, prompt_lock)
-        agent.scope.ask_user = make_user_asker(console, renderer, router, prompt_lock)   # 前景子 agent 在建立時複製它；背景子 agent 會把它拿掉
-        app = App(console=console, agent=agent, renderer=renderer, cfg=cfg, input_layer=router,
-                  ui=screen.ui if screen is not None else None)
+        agent.scope.ask_user = make_user_asker(renderer, router, prompt_lock)   # 前景子 agent 在建立時複製它；背景子 agent 會把它拿掉
+        app = App(console=console, agent=agent, renderer=renderer, cfg=cfg, input_layer=router)
         # 只有 lead 掛中途指示：子 agent 的 agent 各自建立，不共用這個佇列。
         agent.scope.steer = router.drain_steer
 
         interactive_tty = screen is not None or sys.stdin.isatty()
-
-        def _invalidate_tasks() -> None:
-            pass
 
         if interactive_tty:
             task_cache: list | None = None

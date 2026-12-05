@@ -104,7 +104,6 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
             boot.mark("args_parsed")
             target_workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
             boot.workdir = target_workdir
-            boot.stdin_tty, boot.stdout_tty = True, True   # wants_fullscreen 已經確認過
             # 全螢幕前段的信任閘門：還是用 input() 問（畫面還沒開）；沒有風險時一個字都不印，所以 Console 也不建
             decision = ensure_workspace_trust(target_workdir, _LazyConsole(highlight=False),
                                               explicit_trust=bool(args.trust), interactive=True)

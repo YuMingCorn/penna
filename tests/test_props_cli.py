@@ -601,7 +601,7 @@ def test_the_terminal_asker_hands_back_the_answers_and_prints_none_of_them(answe
     async def run() -> list:
         console = Console(file=io.StringIO(), width=100)
         renderer = SimpleNamespace(end_stream=lambda: None)
-        ask = app.make_user_asker(console, renderer, Router(), asyncio.Lock())
+        ask = app.make_user_asker(renderer, Router(), asyncio.Lock())
         question = ev.UserQuestion(tool_call_id="t", questions=[ev.Question(header="h", question="q")], agent=agent)
         got = await ask(question)
         assert console.file.getvalue() == ""

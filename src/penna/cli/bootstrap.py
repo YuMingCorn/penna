@@ -23,8 +23,6 @@ class BootstrapState:
     """啟動流程要用的事實。只在啟動期間由主執行緒寫入；由 cli.main() 建立一份，明確往下傳，不放全域。"""
 
     workdir: Path | None = None
-    stdin_tty: bool = False
-    stdout_tty: bool = False
     marks: list[tuple[str, float]] = field(default_factory=list)   # (檢查點名稱, time.perf_counter())
 
     @classmethod

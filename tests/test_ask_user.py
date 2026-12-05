@@ -571,7 +571,7 @@ def terminal(lock: asyncio.Lock | None = None):
     router = InputRouter(console, force_fallback=True)
     router._loop = asyncio.get_running_loop()
     lock = asyncio.Lock() if lock is None else lock
-    return router, out, console, make_user_asker(console, Renderer(console), router, lock)
+    return router, out, console, make_user_asker(Renderer(console), router, lock)
 
 
 def uq(*questions: dict, agent: str = "lead", id_: str = "q1") -> ev.UserQuestion:
