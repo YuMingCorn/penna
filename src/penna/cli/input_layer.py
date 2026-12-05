@@ -216,6 +216,8 @@ class InputRouter:
         screen.on_submit = self._deliver
         screen.on_interrupt = lambda: bool(self.on_interrupt is not None and self.on_interrupt())
         screen.on_cycle_mode = lambda: str(self.on_cycle_mode() or "") if self.on_cycle_mode is not None else ""
+        for line in screen.take_pending():   # 啟動期間（接上之前）打的行與 Ctrl-D：照順序進佇列，就像接上之後才打的
+            self._deliver(line)
 
     def _stdin_is_tty(self) -> bool:
         stream = sys.stdin if self._stdin is None else self._stdin

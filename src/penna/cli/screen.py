@@ -460,6 +460,8 @@ class FullScreen:
         self._status_con: Console | None = None
         self._status_fn: Callable[[], Text | None] | None = None
         self.on_submit: Callable[[str | None], None] | None = None
+        # on_submit 接上之前送出的行，依序留著（None 是 Ctrl-D 或畫面結束＝輸入結束）；接上時由 take_pending 一次取走
+        self._pending: list[str | None] = []
         self.on_interrupt: Callable[[], bool] | None = None
         self.on_cycle_mode: Callable[[], str] | None = None
         # 現在送出的這一行算不算「主提示送出」。請求執行中打的是中途插話，不進輸入歷史（amain 接上「沒有請求在跑」）
@@ -558,13 +560,25 @@ class FullScreen:
     def set_history(self, history: Any) -> None:
         """事後接上輸入歷史（建構時還沒有設定檔，歷史晚一點才知道）。已經打在輸入框的草稿和游標原樣留著；
         Buffer 在 reset 時取消舊的載入，下一幀（或這裡馬上）重新載入新歷史，↑ 與 Ctrl-R 就看得到檔案裡的紀錄。
-        reset 同時會清掉復原堆疊與開著的補全選單。要在事件迴圈的執行緒呼叫。"""
+        reset 同時會清掉復原堆疊與開著的補全選單。要在事件迴圈的執行緒呼叫。
+        接上之前送出、還在等 on_submit 的行都是主提示送出的（那時沒有請求在跑），這裡補記進新歷史：
+        所以要在 take_pending（InputRouter.attach_screen）之前呼叫。"""
         buf = self.input_area.buffer
         buf.history = history
+        record = getattr(history, "record", None)
+        if record is not None:
+            for line in self._pending:
+                if line is not None:
+                    record(line)
         buf.reset(document=buf.document)
         if self.app.is_running:
             buf.load_history_if_not_yet_loaded()
             self.app.invalidate()
+
+    def take_pending(self) -> list[str | None]:
+        """取走 on_submit 接上之前送出的行（依序；None 表示輸入已經結束），清空等待佇列。"""
+        pending, self._pending = self._pending, []
+        return pending
 
     @property
     def status_fn(self) -> Callable[[], Text | None] | None:
@@ -796,8 +810,8 @@ class FullScreen:
                 self._fail_question()
             elif buf.text:
                 buf.delete(1)
-            elif self.on_submit is not None:
-                self.on_submit(None)
+            else:
+                self._deliver(None)
 
         @kb.add("up", filter=picking)
         def _up(event):
@@ -898,8 +912,14 @@ class FullScreen:
         echo.append("> ", style=f"bold {ACCENT}")
         echo.append(text)
         self.console.print(echo, soft_wrap=True)
+        self._deliver(text)
+
+    def _deliver(self, line: str | None) -> None:
+        """把送出的一行（或 None＝輸入結束）交給 on_submit；還沒接上就依序留著，接上時由 take_pending 交出去。"""
         if self.on_submit is not None:
-            self.on_submit(text)
+            self.on_submit(line)
+        else:
+            self._pending.append(line)
 
     def _pick(self, index: int) -> None:
         ch = self.question.choices[index]
@@ -1014,8 +1034,7 @@ class FullScreen:
                     ticker.cancel()
                 self._fail_question()
                 self._close_panel()
-                if self.on_submit is not None:
-                    self.on_submit(None)
+                self._deliver(None)
                 self.replay()
 
     def close(self) -> None:

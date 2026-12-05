@@ -19,9 +19,10 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 from penna.cli.history import PennaHistory
+from penna.cli.input_layer import InputRouter
 from penna.cli.screen import FullScreen
 
-from .test_screen import until
+from .test_screen import transcript_text, until
 from .test_settings_panel import make_panel
 
 UP, DOWN, CTRL_R, CTRL_C = "\x1b[A", "\x1b[B", "\x12", "\x03"
@@ -213,3 +214,85 @@ async def test_the_settings_page_gets_ctrl_c_before_the_base_bindings_even_when_
         inp.send_text(CTRL_C)                                   # 一般的 Ctrl-C 會清掉草稿；Settings 頁開著時歸頁面，關掉頁面
         assert await asyncio.wait_for(opened, 5) is True
         assert screen.panel is None and screen.input_area.text == "草稿"
+
+
+# ---- 啟動期間打的字：輸入層還沒接上，行要留著，接上之後照順序交出去 ----
+
+def attach_router(screen: FullScreen, tmp_path: Path) -> InputRouter:
+    router = InputRouter(None, workdir=tmp_path)
+    router.attach_screen(screen)
+    router.start()
+    return router
+
+
+@pytest.mark.asyncio
+async def test_lines_sent_before_the_input_layer_attached_are_echoed_and_handled_in_order_afterwards(tmp_path):
+    async with running(tmp_path) as (screen, inp):
+        inp.send_text("first question\r")
+        inp.send_text("/help\r")
+        await until(lambda: "> /help" in transcript_text(screen))
+        assert "> first question" in transcript_text(screen)         # 當下就看得到自己送出的字
+        router = attach_router(screen, tmp_path)
+        assert await asyncio.wait_for(router.next_prompt(), 5) == "first question"
+        assert await asyncio.wait_for(router.next_prompt(), 5) == "/help"
+        inp.send_text("typed afterwards\r")
+        assert await asyncio.wait_for(router.next_prompt(), 5) == "typed afterwards"
+
+
+@pytest.mark.asyncio
+async def test_ctrl_d_before_the_input_layer_attached_ends_the_input_after_the_lines_typed_before_it(tmp_path):
+    async with running(tmp_path) as (screen, inp):
+        inp.send_text("last words\r\x04")
+        await until(lambda: "> last words" in transcript_text(screen))
+        await asyncio.sleep(0.1)
+        router = attach_router(screen, tmp_path)
+        assert await asyncio.wait_for(router.next_prompt(), 5) == "last words"
+        with pytest.raises(EOFError):
+            await asyncio.wait_for(router.next_prompt(), 5)
+
+
+@pytest.mark.asyncio
+async def test_ctrl_c_before_the_input_layer_attached_clears_the_draft_and_then_shows_the_exit_hint(tmp_path):
+    async with running(tmp_path) as (screen, inp):
+        inp.send_text("half a sentence")
+        await until(lambda: screen.input_area.text == "half a sentence")
+        inp.send_text(CTRL_C)
+        await until(lambda: screen.input_area.text == "")
+        assert screen.notice == ""
+        inp.send_text(CTRL_C)
+        await until(lambda: screen.notice == "按 Ctrl-D 離開")
+        assert screen.take_pending() == []                         # Ctrl-C 不送出任何東西，也不結束輸入
+
+
+@pytest.mark.asyncio
+async def test_a_screen_that_closed_before_the_input_layer_attached_reports_the_end_of_input(tmp_path):
+    with create_pipe_input() as inp:
+        screen = FullScreen(workdir=tmp_path, input=inp, output=DummyOutput(), guard_s=0)
+        task = asyncio.create_task(screen.run())
+        await until(lambda: screen.app.is_running)
+        inp.send_text("typed\r")
+        await until(lambda: "> typed" in transcript_text(screen))
+        screen.close()
+        await task
+        router = attach_router(screen, tmp_path)
+        assert await asyncio.wait_for(router.next_prompt(), 5) == "typed"
+        with pytest.raises(EOFError):
+            await asyncio.wait_for(router.next_prompt(), 5)
+
+
+@pytest.mark.asyncio
+async def test_lines_sent_before_the_history_arrived_are_written_to_it_and_recalled_with_up(tmp_path):
+    history = stored(tmp_path, "from the file")
+    async with running(tmp_path) as (screen, inp):
+        inp.send_text("typed early\r")
+        await until(lambda: "> typed early" in transcript_text(screen))
+        screen.set_history(history)
+        assert [json.loads(line)["text"] for line in history.path.read_text(encoding="utf-8").splitlines()] == [
+            "from the file", "typed early"]
+        router = attach_router(screen, tmp_path)
+        assert await asyncio.wait_for(router.next_prompt(), 5) == "typed early"
+        await asyncio.sleep(0.1)
+        inp.send_text(UP)
+        await until(lambda: screen.input_area.text == "typed early")
+        inp.send_text(UP)
+        await until(lambda: screen.input_area.text == "from the file")
