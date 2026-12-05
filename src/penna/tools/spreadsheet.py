@@ -1,9 +1,3 @@
-"""WriteSpreadsheet：用標準函式庫寫出真正的 .xlsx，給會計、行政直接用 Excel 開。
-
-儲存格規則：JSON 數字→數值；true/false→布林；"=..."→公式（Excel 開檔時計算）；
-"YYYY-MM-DD"（可帶 " HH:MM[:SS]"）→日期；其他→文字（"00123"、"1,200" 保持文字，不猜）。
-"""
-
 from __future__ import annotations
 
 import os
@@ -24,15 +18,13 @@ APP_OVERRIDE = ('<Override PartName="/docProps/app.xml" '
                 'ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>')
 _DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$")
 _BAD_SHEET_CHARS = re.compile(r"[\[\]:*?/\\]")
-_XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")   # 含落單的 surrogate（JSON 的 "\ud800"）
+_XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
 _EPOCH = datetime(1899, 12, 30)
 _EPOCH_BEFORE_MARCH_1900 = datetime(1899, 12, 31)   # Excel 把 1900 當閏年：3/1 之前的序號少 1
 _MAX_ROWS, _MAX_COLS = 1_048_576, 16_384
-_EXACT_DIGITS = 15                                   # Excel 只保留 15 位有效數字
-# 會執行指令或連網的函數：資料裡出現時多半是外來文字，不是要算的公式
+_EXACT_DIGITS = 15
 _BLOCKED_FUNCTIONS = re.compile(r"\b(WEBSERVICE|FILTERXML|CALL|REGISTER(?:\.ID)?|EXEC)\s*\(", re.I)
 
-# 樣式索引：0 一般、1 粗體標題、2 日期、3 日期時間
 STYLE_BOLD, STYLE_DATE, STYLE_DATETIME = 1, 2, 3
 _STYLES = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -58,7 +50,6 @@ def _width(text: str) -> int:
 
 
 def _check_formula(ref: str, body: str) -> None:
-    """Excel 遇到一個壞公式就整本打不開，所以先擋明顯的錯：括號、引號不成對，或用 ; 分隔參數。"""
     depth = braces = brackets = 0
     quote = ""
     code = []
@@ -66,15 +57,15 @@ def _check_formula(ref: str, body: str) -> None:
         if quote:
             if ch == quote:
                 quote = ""
-                code.append("x")   # 字串本身算一個值：=A1&"x" 不是「結尾是運算子」
+                code.append("x")
             continue
-        if ch in "\"'":           # 字串常值與 '工作表 名稱'!A1 裡的字元不檢查
+        if ch in "\"'":
             quote = ch
             continue
         code.append(ch)
         depth += (ch == "(") - (ch == ")")
         braces += (ch == "{") - (ch == "}")
-        brackets += (ch == "[") - (ch == "]")   # 表格的結構化參照 Table1[Amt]
+        brackets += (ch == "[") - (ch == "]")
         if depth < 0 or braces < 0 or brackets < 0:
             break
         if ch == ";" and not braces:  # {1;2;3} 陣列常值裡的 ; 是合法的列分隔
@@ -106,7 +97,6 @@ def _text_cell(ref: str, text: str, style: str) -> tuple[str, str]:
 
 
 def _classify(ref: str, value, noun: str) -> tuple[str, object]:
-    """兩個寫入工具共用的儲存格分類。回傳 (種類, 內容)：blank、bool、long、number、text、formula、date。"""
     if value is None or value == "":
         return "blank", None
     if isinstance(value, bool):
@@ -123,7 +113,7 @@ def _classify(ref: str, value, noun: str) -> tuple[str, object]:
     if not isinstance(value, str):
         raise SpreadsheetError(f"{ref}: {noun} must be strings, numbers, booleans or null")
     text = _XML_ILLEGAL.sub("", value)
-    if text.startswith("'"):   # 和 Excel 一樣：開頭的 ' 表示照字面當文字（例如 '=不是公式）
+    if text.startswith("'"):
         return "text", text[1:]
     if text.startswith("=") and len(text) > 1:
         _check_formula(ref, text[1:])
@@ -139,7 +129,6 @@ def _classify(ref: str, value, noun: str) -> tuple[str, object]:
 
 
 def _cell(ref: str, value, bold: bool) -> tuple[str, str]:
-    """回傳 (儲存格 XML, 用來估欄寬的文字)。"""
     style = f' s="{STYLE_BOLD}"' if bold else ""
     kind, x = _classify(ref, value, "cells")
     if kind == "blank":
@@ -256,19 +245,17 @@ def build_xlsx(path: Path, sheets: list, header: bool = True) -> None:
 
 
 def app_xml(application: str) -> str:
-    """docProps/app.xml：只放 Application，讓之後認得這個檔案是 penna 寫的。"""
     return ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
             '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
             f"<Application>{application}</Application></Properties>")
 
 
 def write_zip(path: Path, entries: list[tuple[str | zipfile.ZipInfo, str | bytes]]) -> None:
-    """先寫到同資料夾的暫存檔再換名：寫到一半失敗時，原本的檔案（若有）不受影響。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o666 & ~_umask()
     if path.is_dir():
         raise IsADirectoryError(21, "this name is a folder; write to a file name instead", path.name)
-    if path.exists() and not os.access(path, os.W_OK):   # 唯讀屬性的檔案：先說清楚，不留暫存檔
+    if path.exists() and not os.access(path, os.W_OK):
         raise PermissionError(13, "the file is read-only; clear its read-only attribute or write a new file",
                               str(path))
     try:
@@ -279,10 +266,10 @@ def write_zip(path: Path, entries: list[tuple[str | zipfile.ZipInfo, str | bytes
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
             for name, data in entries:
                 zf.writestr(name, data)
-        os.chmod(tmp, mode)   # 暫存檔是 0600；寫完才改成一般新檔的權限，同事才讀得到共用資料夾裡的檔案
+        os.chmod(tmp, mode)
         try:
             os.replace(tmp, path)
-        except PermissionError:   # Excel、Word 開著檔案時會鎖住它：原始的 WinError 5 只有兩個長路徑，模型猜不到原因
+        except PermissionError:
             raise PermissionError(13, "the file is open in another program (Excel and Word lock the files they have "
                                       "open); ask the user to close it and try again, or write a new file",
                                   path.name) from None
@@ -292,7 +279,7 @@ def write_zip(path: Path, entries: list[tuple[str | zipfile.ZipInfo, str | bytes
                 os.chmod(tmp, 0o600)
                 os.unlink(tmp)
             except OSError:
-                pass   # 清不掉暫存檔不能蓋掉真正的錯誤
+                pass
 
 
 def _umask() -> int:

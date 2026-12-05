@@ -92,7 +92,6 @@ src/penna/context/memory.py:PL019:select_relevant_memories|# noqa: BLE001
 src/penna/model/classifier.py:PL019:PermissionClassifier.classify|# noqa: BLE001
 src/penna/model/client.py:PL019:OpenAIModel._reprobe_in_background|# noqa: BLE001
 src/penna/model/pool.py:PL019:ModelPool._stream_chain|# noqa: BLE001
-src/penna/permission/engine.py:PL019:PermissionEngine._classify|# noqa: BLE001 CancelledError
 src/penna/runtime/executor.py:PL019:_call_tool|# noqa: BLE001
 src/penna/runtime/executor.py:PL019:_changes_files|# noqa: BLE001
 src/penna/runtime/hooks.py:PL019:HookDispatcher._run_one|# noqa: BLE001
@@ -117,3 +116,4 @@ src/penna/permission/trust.py:PL022:without_project_dotenv|dotenv.find_dotenv
 src/penna/permission/trust.py:PL022:without_project_dotenv|dotenv.find_dotenv #2
 src/penna/runtime/executor.py:PL019:_read_only|# noqa: BLE001
 src/penna/runtime/hooks.py:PL019:_call_in_daemon_thread.target|# noqa: BLE001 #2
+src/penna/permission/engine.py:PL019:PermissionEngine._classify|# noqa: BLE001

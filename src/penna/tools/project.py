@@ -1,5 +1,3 @@
-"""Skill 工具（需要 ProjectContext）。記憶沒有專屬工具：模型用既有的 Read / Write / Edit 操作記憶資料夾（見 context/memory.py）。"""
-
 from __future__ import annotations
 
 from ..context.project import skill_text

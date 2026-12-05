@@ -1,8 +1,3 @@
-"""任務工具：TaskCreate / TaskUpdate / TaskList / TaskGet（取代 TodoWrite）。
-
-這些工具只寫 .agent/tasks/，屬於 agent 自己的工作紀錄，不經權限詢問（deny 規則仍有效）。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -115,8 +110,6 @@ def task_tools(store: TaskStore) -> list[Tool]:
 
 
 def task_reminder_hook(store: TaskStore, every: int = 3):
-    """內建 Python hook（after_tool）：同一個 agent 連續 `every` 輪沒有碰任務工具、且還有未完成任務時，
-    在工具結果後面附上目前的任務清單提醒。"""
     last_task_turn: dict[str, int] = {}
     last_reminded: dict[str, int] = {}
 

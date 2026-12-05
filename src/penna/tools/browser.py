@@ -1,24 +1,3 @@
-"""Browser 工具：由 agent 操控的無頭瀏覽器（Playwright / Chromium）。
-
-和 WebFetch 的分界：WebFetch 只抓一個網址的 HTML 轉文字；Browser 會執行 JavaScript、保留同一個分頁的狀態，
-可以點擊、輸入、讀取渲染後的頁面、截圖。
-
-動作（參數 action）：
-  navigate  url                       開啟網址
-  read      selector?                 讀目前頁面（或某元素）的文字，附上可互動元素清單與建議 selector
-  click     selector                  點擊
-  type      selector, text, submit?   在輸入框填字，submit=true 時按 Enter
-  screenshot path?                    存 PNG（預設 .agent/screenshots/<n>.png），回傳路徑
-  close                               關閉瀏覽器
-
-權限（kind="browser"）：read、screenshot、close 視為唯讀直接放行；navigate、click、type 預設詢問。
-規則 `Browser(domain:example.com)` 放行目標網域（navigate 看網址，其他動作看目前頁面）上的所有動作；
-回答「一律允許」時新增的就是這條規則。
-
-安裝（選用）：pip install playwright && python -m playwright install chromium
-已有 Chromium 時可設 PENNA_BROWSER_PATH 指向執行檔，略過下載。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -68,7 +47,6 @@ _ELEMENTS_JS = """
 
 
 class BrowserBackend(Protocol):
-    """真正操控瀏覽器的那一層；測試用假的實作替換。"""
     url: str
 
     async def navigate(self, url: str) -> str: ...
@@ -177,8 +155,6 @@ class PlaywrightBackend:
 
 
 class BrowserSession:
-    """一個 agent（與它的子 agent）共用的瀏覽器分頁。"""
-
     def __init__(self, backend: BrowserBackend | None = None):
         self.backend = backend or PlaywrightBackend()
         self._shots = itertools.count(1)
@@ -214,7 +190,7 @@ def browser_tool(session: BrowserSession) -> Tool:
                 head = [f"URL: {b.url}", f"Title: {title}", ""]
                 tail = ["", "Interactive elements (kind  selector  text):", *elements] if elements else []
                 shown = "\n".join([*head, truncate(text.strip(), TEXT_LIMIT), *tail])
-                return ToolOutput(shown, raw="\n".join([*head, text.strip(), *tail]))   # raw：頁面文字截短之前的樣子，給 trace
+                return ToolOutput(shown, raw="\n".join([*head, text.strip(), *tail]))
             if action in ("click", "type"):
                 sel = str(args.get("selector") or "")
                 if not sel:

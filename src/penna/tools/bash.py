@@ -1,9 +1,3 @@
-"""Bash 工具與背景工作。
-
-`run_in_background=true` 時立刻回傳工作 id；工作結束後 JobManager 產生通知，
-Agent 迴圈在下一輪開始時把通知注入上下文，模型不必自己輪詢。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -15,7 +9,6 @@ from dataclasses import dataclass, field
 from .base import DEFAULT_BACKGROUND_JOBS, Tool, ToolContext, ToolOutput, obj
 from .shell import LINGER_SECONDS, ProcessTree, collect, current_shell, decode, spawn
 
-# 背景工作收尾時，等輸出讀取工作結束的上限；到了就取消，shutdown 才能在 1 秒內返回
 SHUTDOWN_WAIT_SECONDS = 0.4
 FINISHED_JOBS_KEPT = 32
 JOB_OUTPUT_LIMIT = 1_000_000
@@ -34,7 +27,7 @@ class Job:
     done: bool = False
     notify: bool = True
     task: asyncio.Task | None = None
-    wal: Callable[..., None] | None = None   # 對話存檔的 log：寫背景工作的開始與結束紀錄
+    wal: Callable[..., None] | None = None
 
     def append_output(self, text: str) -> None:
         self.output += text
@@ -55,22 +48,20 @@ class JobNotice:
     tail: str
 
 
-BASH_MAX_TIMEOUT = 600   # 指令自己的 timeout 參數上限（秒）
-# 執行器的時間上限：指令最長的 timeout，加上結束整棵行程樹後等管線關閉與行程結束的時間，再留一點餘裕
+BASH_MAX_TIMEOUT = 600
 BASH_TOOL_TIMEOUT = BASH_MAX_TIMEOUT + 2 * LINGER_SECONDS + 30
 
 
 class JobLimitError(RuntimeError):
-    """同時在跑的背景 Bash 已達上限。"""
+    ...
 
 
 @dataclass
 class JobManager:
-    """整個會話的背景 Bash。同時在跑的數量有上限（start 的 limit）；派出它的子 agent 結束時由 kill_owned_by 收掉。"""
     jobs: dict[str, Job] = field(default_factory=dict)
     notices: list[JobNotice] = field(default_factory=list)
     _ids: itertools.count = field(default_factory=lambda: itertools.count(1))
-    _starting: int = 0   # 已通過上限檢查、還在啟動行程的數量：同時啟動的呼叫也不會超過上限
+    _starting: int = 0
 
     def live_count(self) -> int:
         return sum(1 for j in self.jobs.values() if not j.done) + self._starting
@@ -97,7 +88,6 @@ class JobManager:
         return job
 
     def kill_owned_by(self, agent: str) -> list[str]:
-        """結束 agent 派出、還在跑的背景工作（整棵行程樹），回傳它們的 id。"""
         ids = [j.id for j in self.jobs.values() if j.agent == agent and not j.done]
         for job_id in ids:
             self.jobs[job_id].notify = False
@@ -119,7 +109,7 @@ class JobManager:
             job.append_output(dec.decode(b"", final=True))
             await job.proc.wait()
         finally:
-            job.tree.kill()   # 輸出已關閉：結束還在跑的後代，並釋放 Windows 的 job
+            job.tree.kill()
             if job.wal is not None:
                 code = job.proc.returncode
                 job.wal("bg_task_finished", task_id=job.id, state="killed" if code is None else f"exited {code}")
@@ -145,7 +135,7 @@ class JobManager:
         body = new.strip() or "(no new output)"
         if dropped:
             body = f"[{dropped} characters of earlier output were dropped]\n{body}"
-        return f"[{job_id} {status}]\n{body}"   # 過長時由執行器保留頭尾
+        return f"[{job_id} {status}]\n{body}"
 
     def kill(self, job_id: str) -> str:
         job = self.jobs.get(job_id)
@@ -153,7 +143,7 @@ class JobManager:
             return f"Error: no background job {job_id}"
         if job.done:
             return f"{job_id} already exited with code {job.proc.returncode}"
-        job.tree.kill()   # shell 已結束也一樣：孫行程還握著輸出時，整棵樹一起結束
+        job.tree.kill()
         return f"Killed {job_id}"
 
     async def shutdown(self) -> None:
@@ -182,7 +172,7 @@ async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
                           f"use BashOutput(job_id=\"{job.id}\") to check output earlier.")
     timeout = max(1, min(int(args.get("timeout") or 120), BASH_MAX_TIMEOUT))
     proc, tree = await spawn(command, ctx.workdir, env=ctx.child_env.build())
-    res = await collect(proc, tree, timeout)   # 邊跑邊收：逾時被砍掉時，已經印出的內容還在
+    res = await collect(proc, tree, timeout)
     text = decode(res.stdout).strip() or "(no output)"
     if res.timed_out:
         return ToolOutput(f"Error: command timed out after {timeout}s and was killed. "
@@ -190,7 +180,7 @@ async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
     if res.lingered:
         text += ("\n(Processes still running when the command ended were stopped. "
                  "Use run_in_background=true for servers and other long-running commands.)")
-    if proc.returncode:   # 過長時由執行器保留頭尾，完整輸出在 trace
+    if proc.returncode:
         return ToolOutput(f"[exit code {proc.returncode}]\n{text}", True, exit_code=proc.returncode)
     return ToolOutput(text, exit_code=0)
 

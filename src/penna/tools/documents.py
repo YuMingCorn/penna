@@ -1,9 +1,3 @@
-"""把 Office 文件與 PDF 轉成文字行，讓 Read 工具能讀給模型看。
-
-xlsx、docx、pptx 是 zip 包 XML，用標準函式庫解析；PDF 交給 pypdf。
-每個讀取函式回傳文字行，Read 再用原本的 offset / limit 分頁。
-"""
-
 from __future__ import annotations
 
 import posixpath
@@ -75,7 +69,6 @@ _ALWAYS_SKIP = frozenset({"Fallback"})   # mc:AlternateContent 的備用內容�
 
 
 def _text_of(el: ET.Element, skip: frozenset[str] = frozenset()) -> str:
-    """收集文字；skip 裡的元素連同整個子樹略過（例如 rPh 注音標注）。"""
     parts: list[str] = []
     skip = skip | _ALWAYS_SKIP
 
@@ -177,7 +170,6 @@ def _date_styles(zf: zipfile.ZipFile, part: str | None) -> set[int]:
 
 
 def _cell_parts(c: ET.Element) -> tuple[str, str | None, str | None, str]:
-    """(t 屬性, <v> 文字, <f> 文字（沒有 <f> 為 None）, 內嵌字串)。"""
     v = f = None
     inline = ""
     for child in c:
@@ -290,7 +282,7 @@ def read_xlsx(path: Path) -> list[str]:
             rows, stop_note = _take_rows(_sheet_rows(zf, part, strings, dates, date1904), budget, cells_left)
             cells_left -= sum(len(cells) for _, cells in rows)
             hidden = f", {state}" if state != "visible" else ""
-            if not rows and stop_note:   # 預算用完了，不是空的工作表
+            if not rows and stop_note:
                 lines.append(stop_note)
                 break
             if not rows:
@@ -429,7 +421,6 @@ BINARY_DOCUMENTS = frozenset(READERS) | frozenset(LEGACY_FORMATS)
 
 
 def document_lines(path: Path) -> list[str] | None:
-    """副檔名是支援的文件格式時回傳文字行；不是文件格式回傳 None。讀不了就丟 DocumentError。"""
     suffix = path.suffix.lower()
     if suffix in LEGACY_FORMATS:
         raise DocumentError(f"the old binary {suffix} format is not supported; save it as "

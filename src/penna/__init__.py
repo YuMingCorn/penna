@@ -1,10 +1,4 @@
-"""penna：仿 Claude Code 的本地 coding agent。
-
-核心是 `query()`：一個 async generator，把一次使用者請求跑成一條事件流。
-公開名稱用到才匯入：`penna --version` 這類指令不必載入整個 agent 迴圈。
-"""
-
-__version__ = "0.0.195"
+__version__ = "0.0.196"
 
 __all__ = ["__version__", "Agent", "Event", "PermissionResult", "query"]
 

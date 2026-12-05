@@ -1,10 +1,3 @@
-"""AggregateCells：不用寫腳本就能精確加總。
-
-會計、行政人員的電腦常常不給 Bash，但金額一定要算對：這個工具直接讀 .xlsx 或 .csv 的儲存格，
-用 Decimal 算個數、合計、最小、最大、平均，也能依另一欄分組或篩選（SUMIF／樞紐的常見用法）。
-Excel 只保留 15 位有效數字，所以 72.819999999999993 這種儲存值先取 15 位再加總，結果和 Excel 顯示一致。
-"""
-
 from __future__ import annotations
 
 import csv
@@ -23,8 +16,6 @@ from .documents import (MAX_TEXT_FILE_BYTES, MAX_XML_BYTES, DocumentError, _cell
 
 MAX_GROUPS = 1000
 _RANGE = re.compile(r"^([A-Z]{1,3})([0-9]*)(?::([A-Z]{1,3})([0-9]*))?$")
-# CSV 裡的金額是文字：允許千分位、正負號與會計格式的括號負數，例如 (1,200.50)
-# 只認 ASCII 數字（\d 也會比對到阿拉伯文、印度文數字）；(1,200.00) 是負數，括號裡不能再有正負號
 _CSV_DIGITS = r"(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]*)?|\.[0-9]+)"
 _CSV_NUMBER = re.compile(rf"^(?:\({_CSV_DIGITS}\)|[-+]?{_CSV_DIGITS})$")
 _PLAIN_NUMBER = re.compile(r"^[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
@@ -32,8 +23,8 @@ _PLAIN_NUMBER = re.compile(r"^[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
 
 @dataclass
 class Cell:
-    kind: str          # number / text / date / bool / error / blank
-    text: str          # 給分組與篩選用的文字
+    kind: str
+    text: str
     value: Decimal | None = None
     cached_formula: bool = False
 
@@ -47,7 +38,7 @@ class Stats:
     skipped: dict[str, int] = field(default_factory=dict)
     skipped_refs: list[str] = field(default_factory=list)
     cached: int = 0
-    places: int = 0   # 輸入裡最多的小數位數：合計照這個位數顯示，21808 才會顯示成 21,808.00
+    places: int = 0
 
     def add(self, ref: str, cell: Cell) -> None:
         if cell.kind != "number" or cell.value is None:
@@ -76,7 +67,7 @@ def _xlsx_cells(path: Path, sheet: str) -> tuple[str, Iterator[tuple[int, int, C
     book = _xml(zf, "xl/workbook.xml")
     rels = _rels(zf, "xl/workbook.xml")
     sheets = {el.get("name", ""): rels.get(_rel_id(el), "") for el in book.iter() if _local(el.tag) == "sheet"}
-    if not sheet.strip() and len(sheets) == 1:   # 只有一張工作表時不必指定
+    if not sheet.strip() and len(sheets) == 1:
         sheet = next(iter(sheets))
     name = next((n for n in sheets if n.lower() == sheet.strip().lower()), None)
     if name is None:
@@ -116,13 +107,13 @@ def _xlsx_cell(c: ET.Element, strings: list[str], dates: set[int], date1904: boo
         return Cell("bool", "TRUE" if v == "1" else "FALSE")
     if kind == "e":
         return Cell("error", v or "")
-    if not v:   # 公式沒有存下結果（例如 penna 寫出、還沒用 Excel 開過）：要讓使用者知道少算了
+    if not v:
         return Cell("uncalculated", "[formula]") if f is not None else Cell("blank", "")
     try:
         number = _excel_decimal(v)
     except (ValueError, InvalidOperation):
         return Cell("text", v)
-    if not number.is_finite():   # Excel 不會存 NaN 或 inf；別的程式寫的就當成文字回報
+    if not number.is_finite():
         return Cell("text", v)
     if int(c.get("s", "0") or 0) in dates:
         return Cell("date", _serial_to_text(float(v), date1904) or _number(v))
@@ -146,7 +137,6 @@ def _csv_cells(path: Path) -> Iterator[tuple[int, int, Cell]]:
 
 
 def _parse_range(text: str) -> tuple[int, int, int, int]:
-    """回傳 (首列, 首欄, 末列, 末欄)；"C:C" 這種整欄的列範圍是 1 到無限。"""
     m = _RANGE.match(str(text).replace("$", "").strip().upper())
     if not m:
         raise DocumentError(f"range {text!r} must look like C2:C300, C:C or B2:D20")
@@ -160,7 +150,6 @@ def _parse_range(text: str) -> tuple[int, int, int, int]:
 
 
 def _fmt(value: Decimal, places: int = 0) -> str:
-    """千分位；位數不足時補零（只補不捨：加總是精確的，不會因為顯示而四捨五入）。"""
     exponent = value.as_tuple().exponent
     if isinstance(exponent, int) and -exponent < places:
         value = value.quantize(Decimal(1).scaleb(-places))
@@ -216,7 +205,6 @@ def aggregate(path: Path, sheet: str, ranges: list[str], match_column: str = "",
         if lo <= row <= hi and col in wanted:
             rows.setdefault(row, {})[col] = cell
     target = str(match_value).strip().casefold() if match_value is not None else None
-    # 像 SUMIF：條件是數字時，1 也比對得到 1.0。只認 ASCII 數字，1,5、1_000 這類寫法照文字比對
     target_number = Decimal(target) if target is not None and _PLAIN_NUMBER.match(target) else None
 
     def matches(cell: Cell) -> bool:

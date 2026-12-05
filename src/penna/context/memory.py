@@ -1,27 +1,3 @@
-"""自動記憶：每個專案一個記憶資料夾，模型用既有的 Read / Write / Edit 讀寫，沒有專屬的記憶工具。
-
-資料夾（resolve_layout，優先序由高到低）：
-  1. 環境變數 PENNA_MEMORY_PATH_OVERRIDE（完整路徑）；專案 .env 帶進來的不算（repo 不能自己指定記憶資料夾）
-  2. 受信任設定的 autoMemoryDirectory：只讀使用者層（~/.agent/settings.json），不讀專案與本機設定
-  3. 預設 <user_config_dir()>/projects/<專案鍵>/memory；專案鍵 = git repo 根的路徑經 sanitize_path_key
-     （git worktree 指回主 repo 的根，所以同一個 repo 的 worktree 共用一份）
-載入時只解析路徑，不建立資料夾；第一次寫入時 Write 工具自己建父資料夾。
-
-資料夾裡：
-  MEMORY.md             索引，一個主題一行；整份放進系統提示（200 行與 25 KB 兩個上限都套）
-  <type>_<topic>.md     一個主題一個檔案，frontmatter 有 name、description、type（user / feedback / project / reference）
-  team/                 團隊記憶（旗標開啟時才讀；必須是真資料夾，不跟 symlink）
-  logs/YYYY/MM/…        每日日誌（長期模式；不當主題掃描）
-
-路徑驗證（validate_memory_path）三層，任何一層失敗都丟 PathTraversalError：
-  1. 輸入清理：控制字元、百分比編碼的點與分隔符、`..` 段、裝置名稱（CON、NUL…）、資料流與磁碟代號以外的冒號
-  2. 正規化後的前綴比對（結尾帶分隔符，memory-evil/ 不算在 memory/ 裡）
-  3. 對「最深的已存在祖先」做 realpath，再接回不存在的尾段，仍須在資料夾的真實路徑底下（擋 symlink / junction 逃逸）
-
-回憶：scan_headers 只讀每個檔案的前 30 行；選擇器（select_relevant_memories）請模型從標題清單挑，
-模型失敗或回傳無效 JSON 時退回關鍵字重疊評分（結果可重現）。
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -49,10 +25,10 @@ LOGS_DIR_NAME = "logs"
 OVERRIDE_ENV = "PENNA_MEMORY_PATH_OVERRIDE"
 DISABLE_ENV = "PENNA_DISABLE_AUTO_MEMORY"
 TRUE_WORDS = ("true", "yes", "1", "on")
-HEADER_LINES = 30               # 掃描只讀每個檔案的前幾行（frontmatter 在檔頭）
-MAX_HEADERS = 200               # 最多列出幾個主題（新的優先）
-MAX_SCAN_DEPTH = 3              # 主題檔放在資料夾第一層；容許少數子資料夾，但不無限往下走
-INDEX_MAX_LINES = 200           # 索引放進系統提示的上限：行數與位元組兩個都套，先到者截斷
+HEADER_LINES = 30
+MAX_HEADERS = 200
+MAX_SCAN_DEPTH = 3
+INDEX_MAX_LINES = 200
 INDEX_MAX_BYTES = 25 * 1024
 MAX_KEY_CHARS = 100             # 專案鍵的長度上限，超過時截斷並加短雜湊（Windows 路徑上限 260）
 INDEX_TRUNCATED = (f"[Index truncated: it has more than {INDEX_MAX_LINES} lines or {INDEX_MAX_BYTES // 1024} KB. "
@@ -60,36 +36,30 @@ INDEX_TRUNCATED = (f"[Index truncated: it has more than {INDEX_MAX_LINES} lines 
 
 
 class PathTraversalError(ValueError):
-    """路徑不在記憶資料夾裡，或試圖跳出去（.. 、前綴相似的兄弟資料夾、symlink / junction）。"""
+    ...
 
 
 @dataclass(frozen=True)
 class MemoryHeader:
-    """掃描結果，不含內文。"""
-    rel: str                       # 相對記憶資料夾的 POSIX 路徑，例如 "feedback_testing.md"、"team/project_release.md"
-    path: Path                     # 已通過 validate_memory_path 的絕對路徑
+    rel: str
+    path: Path
     name: str
     description: str
-    type: MemoryType | None        # 缺或不是四種之一：None（照樣列出）
+    type: MemoryType | None
     ownership: Ownership
     mtime: float
 
 
 @dataclass(frozen=True)
 class MemoryLayout:
-    """一次解析、整個工作階段共用。"""
-    enabled: bool                  # False 時其他欄位不用：沒有提示段落、不回憶、權限引擎不開免詢問通道
-    dir: Path                      # 私有記憶資料夾（已解析成絕對路徑；不保證已存在）
-    team_dir: Path | None          # dir / "team"；團隊旗標關閉時 None
-    daily_log: bool                # 長期模式：只往 logs/ 附加
+    enabled: bool
+    dir: Path
+    team_dir: Path | None
+    daily_log: bool
     source: LayoutSource
 
 
-# ---- 開關與資料夾 ------------------------------------------------------------
-
 def is_auto_memory_enabled(config: Any = None, env: Mapping[str, str] | None = None) -> bool:
-    """自動記憶開不開的唯一判斷點。PENNA_DISABLE_AUTO_MEMORY 設成真值一律關（蓋過設定）；
-    否則看 config.auto_memory（沒有 config 或沒有這個欄位時視為開）。"""
     environ = os.environ if env is None else env
     if environ.get(DISABLE_ENV, "").strip().lower() in TRUE_WORDS:
         return False
@@ -97,9 +67,6 @@ def is_auto_memory_enabled(config: Any = None, env: Mapping[str, str] | None = N
 
 
 def sanitize_path_key(path: str) -> str:
-    """路徑變成資料夾名稱：路徑分隔符、冒號、點與其他不在 [A-Za-z0-9_-] 的字元都換成 `-`。
-    太長，或有分隔符、冒號、點以外的字元被換掉（空白、中文：D:\\專案\\a 與 D:\\報告\\a 會撞成同一個）時，
-    截斷並加上原文的短雜湊，不同路徑才不會共用同一份記憶。空字串與 NUL 丟 ValueError。"""
     if not path.strip() or "\0" in path:
         raise ValueError("path key must be a non-empty string without NUL")
     key = re.sub(r"[^A-Za-z0-9_-]", "-", path)
@@ -111,7 +78,6 @@ def sanitize_path_key(path: str) -> str:
 
 
 def _absolute_dir(raw: str) -> Path | None:
-    """設定給的資料夾路徑：~ 展開後必須是絕對路徑，否則忽略（回 None）。"""
     raw = raw.strip()
     if not raw or "\0" in raw:
         return None
@@ -125,10 +91,6 @@ def _absolute_dir(raw: str) -> Path | None:
 def resolve_layout(workdir: Path | str, *, enabled: bool = True, team: bool = False, daily_log: bool = False,
                    env: Mapping[str, str] | None = None, project_env_names: Collection[str] = (),
                    trusted_dir: str = "", config_dir: Path | None = None) -> MemoryLayout:
-    """解析記憶資料夾（純函式：只看參數與檔案系統，不建立任何東西）。
-    env 沒給就用 os.environ；project_env_names 是專案 .env 帶進環境的變數名稱（load_env 回報），
-    其中的 PENNA_MEMORY_PATH_OVERRIDE 不算。trusted_dir 是使用者層設定的 autoMemoryDirectory
-    （呼叫端只能傳這兩層的值）。config_dir 沒給就用 user_config_dir()。"""
     environ = os.environ if env is None else env
     chosen: Path | None = None
     source: LayoutSource = "default"
@@ -144,8 +106,6 @@ def resolve_layout(workdir: Path | str, *, enabled: bool = True, team: bool = Fa
                         daily_log=enabled and daily_log, source=source)
 
 
-# ---- 路徑驗證 ----------------------------------------------------------------
-
 _ENCODED = re.compile(r"%(?:2e|2f|5c|00)", re.IGNORECASE)
 _CONTROL = re.compile(r"[\x00-\x1f]")
 _DEVICE_NAMES = frozenset({"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
@@ -153,7 +113,6 @@ _DEVICE_NAMES = frozenset({"con", "prn", "aux", "nul", *(f"com{i}" for i in rang
 
 
 def _clean_input(raw: str) -> None:
-    """第一層：輸入清理。"""
     if not raw.strip():
         raise PathTraversalError("empty path")
     if _CONTROL.search(raw):
@@ -162,7 +121,7 @@ def _clean_input(raw: str) -> None:
         raise PathTraversalError("percent-encoded dot or separator in path")
     if raw.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./")):
         raise PathTraversalError("device namespace path")
-    rest = raw[2:] if re.match(r"^[A-Za-z]:", raw) else raw   # 只有開頭的磁碟代號可以有冒號
+    rest = raw[2:] if re.match(r"^[A-Za-z]:", raw) else raw
     if ":" in rest:
         raise PathTraversalError("colon in path (alternate data stream)")
     for part in re.split(r"[\\/]+", rest):
@@ -174,13 +133,10 @@ def _clean_input(raw: str) -> None:
 
 
 def _within(child: str, root: str) -> bool:
-    """child 是 root 本身，或在它底下（比對時 root 結尾帶分隔符）。兩者都已 normcase。"""
     return child == root or child.startswith(root.rstrip(os.sep) + os.sep)
 
 
 def _real_effective(path: str) -> str:
-    """路徑實際會落在哪裡：對最深的「存在」祖先做 realpath（壞掉的 symlink 也算存在，會被解到它指的地方），
-    再接回不存在的尾段。"""
     cur, tail = path, []
     while not os.path.lexists(cur):
         parent, name = os.path.split(cur)
@@ -196,8 +152,6 @@ def _real_effective(path: str) -> str:
 
 
 def validate_memory_path(candidate: str | Path, layout: MemoryLayout) -> Path:
-    """candidate 必須在記憶資料夾裡（含資料夾本身；相對路徑從資料夾算起）。回傳正規化後的絕對路徑；
-    不合格丟 PathTraversalError。三層都過才算過。"""
     raw = os.fspath(candidate)
     _clean_input(raw)
     target = raw if os.path.isabs(raw) else os.path.join(layout.dir, raw)
@@ -211,10 +165,6 @@ def validate_memory_path(candidate: str | Path, layout: MemoryLayout) -> Path:
 
 
 def memory_target(raw: str, base: Path | str, layout: MemoryLayout) -> Path | None:
-    """權限引擎用：工具的路徑參數（相對路徑從 base，也就是工作資料夾算起，和工具自己的解析一致）指向記憶資料夾嗎？
-    回傳 None：不在資料夾的字面範圍裡，照一般規則判定。回傳路徑：在裡面，而且三層驗證都過。
-    丟 PathTraversalError：字面上在資料夾裡，卻驗證失敗（引擎要拒絕，不能退回一般規則）。
-    `..` 要用原字串檢查：先被 abspath 抹平的話，symlink 加 .. 實際會落在別處。"""
     if not layout.enabled or not isinstance(raw, str):
         return None
     text = raw
@@ -231,16 +181,12 @@ def memory_target(raw: str, base: Path | str, layout: MemoryLayout) -> Path | No
     return validate_memory_path(absolute, layout)
 
 
-# ---- 掃描與索引 --------------------------------------------------------------
-
 def _read_head(path: Path) -> str:
     with open(path, encoding="utf-8-sig", errors="replace") as f:
         return "".join(islice(f, HEADER_LINES))
 
 
 def scan_headers(layout: MemoryLayout) -> list[MemoryHeader]:
-    """資料夾裡每個主題檔的標題（只讀前 30 行）。不含 MEMORY.md 與 logs/；team/ 只在團隊開啟時掃；
-    不進入以點開頭的資料夾（.git）；每個檔案都要通過路徑驗證。新的在前，最多 MAX_HEADERS 個。"""
     if not layout.enabled or not layout.dir.is_dir():
         return []
     found: list[MemoryHeader] = []
@@ -271,7 +217,6 @@ def scan_headers(layout: MemoryLayout) -> list[MemoryHeader]:
 
 
 def _index_lines(path: Path, layout: MemoryLayout) -> tuple[list[str], bool]:
-    """一份索引檔的非空行，以及是否讀到上限就停了（檔案比上限大）。不存在、讀不到、驗證不過：空。"""
     try:
         validate_memory_path(path, layout)
         with open(path, "rb") as f:
@@ -285,8 +230,6 @@ def _index_lines(path: Path, layout: MemoryLayout) -> tuple[list[str], bool]:
 
 
 def load_index(layout: MemoryLayout) -> str:
-    """私有 MEMORY.md，接著團隊的（若開啟）。合計最多 200 行與 25 KB，先到的那個上限截斷，
-    截斷時最後附一行警告。沒有任何索引檔時回空字串。"""
     if not layout.enabled:
         return ""
     lines: list[str] = []
@@ -308,8 +251,6 @@ def load_index(layout: MemoryLayout) -> str:
         shown.append(INDEX_TRUNCATED)
     return "\n".join(shown)
 
-
-# ---- 系統提示段落 ------------------------------------------------------------
 
 _TYPES_TEXT = """\
 ## Types of memory
@@ -356,9 +297,6 @@ In this mode you only append notes to a log file under `{dir}` named `logs/YYYY/
 
 
 def memory_prompt_section(layout: MemoryLayout, index_text: str) -> str:
-    """系統提示裡的記憶段落：固定說明加索引內容。固定部分只隨資料夾路徑與兩個旗標變；
-    日誌段落只寫檔名的格式、不寫今天的日期，系統提示才不會每天變、引擎的前綴快取才有用。
-    layout.enabled 是 False 時回空字串。"""
     if not layout.enabled:
         return ""
     parts = [
@@ -382,10 +320,7 @@ def memory_prompt_section(layout: MemoryLayout, index_text: str) -> str:
     return "\n\n".join(parts)
 
 
-# ---- 挑選 -------------------------------------------------------------------
-
 def _tokens(text: str) -> set[str]:
-    """英數字詞（長度 >= 2）加上中日韓文字的二字組。"""
     low = text.lower()
     toks = {w for w in re.findall(r"[a-z0-9_]+", low) if len(w) >= 2}
     for run in re.findall(r"[\u3040-\u30ff\u3400-\u9fff]+", low):
@@ -396,7 +331,6 @@ def _tokens(text: str) -> set[str]:
 
 
 def keyword_select(headers: list[MemoryHeader], user_prompt: str, limit: int) -> list[MemoryHeader]:
-    """關鍵字重疊評分：name 權重 2，description 與檔名權重 1；同分維持原順序（新的在前）。"""
     if limit <= 0:
         return []
     want = _tokens(user_prompt)
@@ -434,7 +368,6 @@ async def _ask_model(model: Any, catalog: list[dict[str, Any]], user_prompt: str
 
 
 def _extract_json(text: str) -> Any:
-    """從模型回覆取出 JSON（容許 ``` 圍欄或前後說明文字）；找不到時丟 ValueError。"""
     s = text.strip()
     fence = re.search(r"```(?:json)?\s*(.*?)```", s, re.S)
     if fence:
@@ -487,8 +420,6 @@ def _parse_selection(reply: str, candidates: list[MemoryHeader], limit: int) -> 
 
 @dataclass(frozen=True)
 class MemorySelection:
-    """挑選結果。method：model（模型挑，含明確回空清單）、keyword（沒有模型，或模型出錯、回覆無效而退回關鍵字評分）、
-    none（沒有任何可挑的）。"""
     headers: list[MemoryHeader]
     method: Literal["model", "keyword", "none"]
 
@@ -501,7 +432,7 @@ async def select_relevant_memories(headers: list[MemoryHeader], user_prompt: str
         try:
             reply = await _ask_model(model, [_catalog(h, i) for i, h in enumerate(headers)], user_prompt, max_selected)
             return MemorySelection(_parse_selection(reply, headers, max_selected), "model")
-        except Exception:  # noqa: BLE001  模型錯誤、無效 JSON 都退回關鍵字評分
+        except Exception:  # noqa: BLE001
             pass
     return MemorySelection(keyword_select(headers, user_prompt, max_selected), "keyword")
 
@@ -511,7 +442,6 @@ def _attr(value: str) -> str:
 
 
 def render_selected_memories(headers: list[MemoryHeader], layout: MemoryLayout | None = None) -> str:
-    """挑中的記憶全文（現在才讀檔）。給了 layout 就再驗證一次路徑；讀不到或驗證不過的略過。"""
     parts = ["<selected-memories>",
              "以下是與這次輸入相關的記憶全文；與目前的使用者指示衝突時以使用者為準。"]
     shown = 0

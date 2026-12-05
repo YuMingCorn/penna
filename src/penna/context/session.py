@@ -1,26 +1,3 @@
-"""對話存檔：.agent/sessions/<id>.jsonl，一個只往後加的事件日誌。載入時依序重播每一筆，重建對話與復原報告。
-
-每行一筆 JSON，"kind" 說明是哪一種：
-  message           {message}                                  對話的一則訊息（OpenAI chat 格式）
-  compact           {messages}                                 壓縮後的整段訊息；之後從這裡重新開始
-  event             {event}                                    非增量事件，給人檢查（也寫進 trace）；done 表示請求結束
-  checkpoint        {id, tree_sha, label, turn, files, file_count}   工作目錄快照：重啟後 /rewind 也找得到
-  tool_started      {tool_call_id, name, read_only}            工具真的開始執行
-  turn_cancelled    {turn}                                     使用者停止了請求：當時還沒有結果的呼叫是使用者停的
-  request_lost      {}                                         載入時發現上次請求沒有結束（行程崩潰或被終止）
-  bg_task_started   {proc, task_id, task_kind, name}           背景工作開始（task_kind：subagent 或 bash）
-  bg_task_finished  {proc, task_id, state}                     背景工作結束；state 是 lost 表示行程結束時它還在跑
-  subagent_started  {proc, name, tool_call_id, mode, background, session}   子 agent 開始；它的對話在 session 檔
-  subagent_finished {proc, name, stop_reason}
-  usage_delta       {agent, prompt_tokens, completion_tokens, cached_tokens}   一次模型呼叫的用量
-proc 是寫下紀錄的行程（PROCESS_ID）：背景工作的 id 每個行程從 1 重新編號，開始與結束靠 (proc, id) 配對。
-
-每筆紀錄寫完就關檔，資料已交給作業系統，行程被硬殺也不會遺失；DURABLE_KINDS 另外 fsync，作業系統當機也留得住。
-寫到一半就被殺的最後一行在載入時截掉並警告。
-狀態只由 _apply 改：載入時重播存檔、執行中每寫一筆也套用同一筆，所以兩者一定一致。
-以 "_" 開頭的訊息鍵（例如 _thinking）只存檔，不送給模型。
-"""
-
 from __future__ import annotations
 
 import io
@@ -55,21 +32,19 @@ def sessions_dir(workdir: Path) -> Path:
 
 @dataclass(frozen=True)
 class UnfinishedTool:
-    """載入或收尾時補上結果的工具呼叫。"""
     tool_call_id: str
     name: str
-    stopped_by_user: bool          # 有 turn_cancelled 紀錄：使用者停的；否則是崩潰
-    may_have_changed_files: bool   # 不是確定唯讀（或派出了可以寫檔的子 agent）
+    stopped_by_user: bool
+    may_have_changed_files: bool
 
 
 @dataclass(frozen=True)
 class Orphan:
-    """開始了、但存檔裡沒有結束紀錄的工作：行程結束時它還在跑，結果不會回來了。"""
-    kind: str      # background subagent | background Bash job | subagent
+    kind: str
     id: str
     name: str
-    file: Path     # 開始紀錄所在的存檔：結束紀錄也寫在那裡
-    close: dict[str, Any]   # 告知模型之後補寫的結束紀錄
+    file: Path
+    close: dict[str, Any]
 
     def line(self) -> str:
         changes = "; it may have changed files" if self.kind != "background Bash job" else ""
@@ -78,18 +53,16 @@ class Orphan:
 
 @dataclass(frozen=True)
 class Recovery:
-    """載入存檔時發現的事。"""
     warnings: tuple[str, ...] = ()
     unfinished: tuple[UnfinishedTool, ...] = ()
     orphans: tuple[Orphan, ...] = ()
-    cut_off: bool = False          # 上次請求沒有結束（沒有 done 事件）
+    cut_off: bool = False
 
     @property
     def crashed(self) -> bool:
         return self.cut_off or bool(self.orphans) or any(not t.stopped_by_user for t in self.unfinished)
 
     def notices(self) -> list[str]:
-        """給使用者看的幾行說明（接續對話時印出）。"""
         out = list(self.warnings)
         if self.crashed:
             out.append("上次執行沒有正常結束（行程崩潰或被終止）。")
@@ -108,8 +81,6 @@ _LIFECYCLE_RECORD_PREFIXES = tuple((_RECORD_KIND_PREFIX + kind + '"').encode() f
 
 def _read_records(path: Path, warnings: list[str],
                   only_prefixes: tuple[bytes, ...] | None = None) -> Iterator[dict[str, Any]]:
-    """讀一個存檔的所有紀錄。最後一行沒有換行（寫到一半被硬殺）時截掉它，之後加的紀錄才不會黏在殘缺的行後面；
-    中間解析不出來的行略過。兩種情況都記一則警告。"""
     return _parse_records(_read_complete_lines(path, warnings), path.name, warnings, only_prefixes)
 
 
@@ -154,7 +125,6 @@ def _append_record(path: Path, rec: dict[str, Any]) -> None:
 
 
 def _unanswered(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
-    """(tool_call_id, 工具名稱)：assistant 發出、還沒有 tool 結果訊息的呼叫，依出現順序。"""
     open_calls: list[tuple[str, str]] = []
     for m in messages:
         if m.get("role") == "assistant":
@@ -174,12 +144,12 @@ class Session:
         self.messages: list[dict[str, Any]] = messages or []
         self.persist = persist
         self.recovery = Recovery()
-        self._read_only: dict[str, bool] = {}        # tool_call_id → 開始時確定唯讀
-        self._cancelled: set[str] = set()            # turn_cancelled 當下還沒有結果的 tool_call_id
+        self._read_only: dict[str, bool] = {}
+        self._cancelled: set[str] = set()
         self._checkpoints: list[dict[str, Any]] = []
-        self._live: dict[tuple[str, str], Orphan] = {}   # (proc, id) → 還沒結束的背景工作與前景子 agent
-        self._open = False                           # 最後一筆 done 之後還有訊息：請求還沒結束
-        self._unreported: list[Orphan] = []          # 載入時發現、還沒告訴模型的孤兒
+        self._live: dict[tuple[str, str], Orphan] = {}
+        self._open = False
+        self._unreported: list[Orphan] = []
 
     @classmethod
     def create(cls, workdir: Path, persist: bool = True) -> "Session":
@@ -202,8 +172,6 @@ class Session:
 
     @classmethod
     def load(cls, workdir: Path, session_id: str) -> "Session":
-        """重播存檔並對帳：沒有結果的工具呼叫補上結果（只有 turn_cancelled 之後的才算使用者停止），
-        沒結束的請求補一則說明，找出還在跑就斷掉的背景工作（含子 agent 的存檔）。結果放在 recovery。"""
         path = sessions_dir(workdir) / f"{session_id.removesuffix('.jsonl')}.jsonl"
         if not path.is_file():
             raise FileNotFoundError(f"找不到對話存檔 {path}")
@@ -217,7 +185,7 @@ class Session:
                 s.append({"role": "assistant", "content": CUT_OFF_NOTE})
             s.log("request_lost")
         orphans = s._orphans()
-        for child in sorted(path.parent.glob(f"{path.stem}.*.jsonl")):   # 子 agent 的存檔
+        for child in sorted(path.parent.glob(f"{path.stem}.*.jsonl")):
             orphans += cls._live_work_in(child, warnings)
         s._unreported = orphans
         s.recovery = Recovery(tuple(warnings), tuple(unfinished), tuple(orphans), cut_off)
@@ -225,13 +193,11 @@ class Session:
 
     @classmethod
     def latest(cls, workdir: Path) -> "Session":
-        files = sorted((p for p in sessions_dir(workdir).glob("*.jsonl") if "." not in p.stem),  # 略過子 agent 的存檔
+        files = sorted((p for p in sessions_dir(workdir).glob("*.jsonl") if "." not in p.stem),
                        key=lambda p: p.stat().st_mtime)
         if not files:
             raise FileNotFoundError("這個工作目錄還沒有對話存檔")
         return cls.load(workdir, files[-1].stem)
-
-    # ---- 狀態 ---------------------------------------------------------------------
 
     def _apply(self, rec: dict[str, Any]) -> None:
         kind = rec.get("kind")
@@ -271,9 +237,9 @@ class Session:
             self._live.pop((proc, str(rec.get("task_id") or "")), None)
         elif kind == "subagent_started":
             name = str(rec.get("name") or "")
-            if rec.get("mode") != "plan" and rec.get("tool_call_id"):   # 派出可以寫檔的子 agent：這個呼叫不是唯讀
+            if rec.get("mode") != "plan" and rec.get("tool_call_id"):
                 self._read_only[str(rec["tool_call_id"])] = False
-            if not rec.get("background"):   # 背景子 agent 由它的 bg_task 紀錄追蹤
+            if not rec.get("background"):
                 self._live[(proc, "agent:" + name)] = Orphan(
                     "subagent", name, name, self.path,
                     {"kind": "subagent_finished", "proc": proc, "name": name, "stop_reason": "lost"})
@@ -281,13 +247,10 @@ class Session:
             self._live.pop((proc, "agent:" + str(rec.get("name") or "")), None)
 
     def _orphans(self) -> list[Orphan]:
-        """這個存檔裡還沒結束、而且不是這個行程開始的工作（這個行程的還在跑）。"""
         return [o for (proc, _), o in self._live.items() if proc != PROCESS_ID]
 
     def checkpoint_records(self) -> list[dict[str, Any]]:
         return list(self._checkpoints)
-
-    # ---- 寫入 ---------------------------------------------------------------------
 
     def _commit(self, rec: dict[str, Any]) -> None:
         if self.persist:
@@ -296,7 +259,6 @@ class Session:
         self._apply(rec)
 
     def log(self, kind: str, **fields: Any) -> None:
-        """寫一筆不是訊息的紀錄（見模組說明）。背景工作與子 agent 的紀錄自動標上這個行程。"""
         rec: dict[str, Any] = {"kind": kind, **fields}
         if kind in LIFECYCLE_KINDS:
             rec["proc"] = PROCESS_ID
@@ -306,16 +268,13 @@ class Session:
         self._commit({"kind": "message", "message": message})
 
     def replace(self, messages: list[dict[str, Any]]) -> None:
-        """壓縮後換掉整段訊息。存檔寫一筆 compact 紀錄，載入時從這裡重新開始。"""
         self._commit({"kind": "compact", "messages": list(messages)})
 
     @cached_property
     def trace(self) -> Trace | None:
-        """這個對話的 trace；persist=False 時是 None。子 agent 的對話共用主對話的 trace。"""
         return Trace.for_session(self)
 
     def record(self, event: Event, *, trace: bool = True) -> None:
-        """寫下非增量事件。trace=False：事件已經由送出它的 agent 寫進 trace（轉送上來的子 agent 事件）。"""
         if not event.is_delta:
             self._commit({"kind": "event", "event": event.to_dict()})
             if trace and self.trace is not None:
@@ -325,20 +284,16 @@ class Session:
         return [{k: v for k, v in m.items() if not k.startswith("_")} for m in self.messages]
 
     def repair(self) -> list[UnfinishedTool]:
-        """補上缺少結果的工具呼叫，讓訊息序列對模型保持合法。只有 turn_cancelled 紀錄當下還沒有結果的呼叫算使用者停止
-        （INTERRUPTED）；其餘都是崩潰（CRASHED），不確定唯讀的再提醒磁碟狀態未知。"""
         out: list[UnfinishedTool] = []
         for tc_id, name in _unanswered(self.messages):
             stopped = tc_id in self._cancelled
-            writes = not self._read_only.get(tc_id, False)   # 沒有開始紀錄（還沒開始或舊存檔）時也當成可能改過
+            writes = not self._read_only.get(tc_id, False)
             content = INTERRUPTED if stopped else f"{CRASHED} {SIDE_EFFECTS_UNKNOWN}" if writes else CRASHED
             self.append({"role": "tool", "tool_call_id": tc_id, "content": content})
             out.append(UnfinishedTool(tc_id, name, stopped, writes))
         return out
 
     def take_recovery_note(self) -> str:
-        """載入時發現的孤兒工作，寫成給模型的說明（下一次請求的第一則 user 訊息開頭）；取了才補寫它們的結束紀錄，
-        所以接續後沒送出請求就離開，下次載入還會再通報。沒有孤兒時是空字串。"""
         orphans, self._unreported = self._unreported, []
         if not orphans:
             return ""

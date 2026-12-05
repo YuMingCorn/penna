@@ -1,13 +1,3 @@
-"""Turn-level git-tree checkpointing for safe workspace rewind.
-
-Snapshots the working tree using an isolated temporary `GIT_INDEX_FILE`
-(`git add -A` + `git write-tree`) so the user's real git index, staged changes,
-branches, and commit history (`HEAD`) are never modified.
-
-The harness's own records (`.agent/sessions/`, `.agent/traces/`) are excluded from both the
-snapshot and the restore: a rewind must never delete the transcript or trace of the run it rewinds.
-"""
-
 from __future__ import annotations
 
 import os
@@ -20,9 +10,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-# 不進快照、也不會被 rewind 刪掉的執行紀錄（任何深度的 .agent，工作目錄可能是 repo 的子資料夾）
 RECORD_EXCLUDES = (":(exclude,glob)**/.agent/sessions/**", ":(exclude,glob)**/.agent/traces/**")
-SUMMARY_FILES = 50   # 檔案摘要最多列幾個路徑
+SUMMARY_FILES = 50
 TREE_ID = re.compile(r"[0-9a-f]{1,64}")
 
 
@@ -32,17 +21,14 @@ class Checkpoint:
     tree_sha: str
     label: str
     turn: int = 0
-    files: tuple[str, ...] = ()   # 快照和 HEAD 不同的檔案（最多 SUMMARY_FILES 個）；沒有 commit 時是快照裡的檔案
-    file_count: int = 0           # 不同的檔案總數
+    files: tuple[str, ...] = ()
+    file_count: int = 0
 
     def record(self) -> dict[str, Any]:
-        """寫進對話存檔的欄位（checkpoint 紀錄）。"""
         return {**asdict(self), "files": list(self.files)}
 
 
 class CheckpointManager:
-    """Manages non-invasive git tree snapshots for a workspace."""
-
     def __init__(self, workdir: Path, git: str = "git"):
         self.workdir = Path(workdir).resolve()
         self.git_cmd = git
@@ -90,10 +76,6 @@ class CheckpointManager:
         return self._toplevel() is not None
 
     def snapshot(self, label: str = "", turn: int = 0) -> Checkpoint | None:
-        """Snapshot the current working tree into a git tree object.
-
-        Returns None safely if workdir is not a git repository.
-        """
         toplevel = self._toplevel()
         if toplevel is None:
             return None
@@ -130,7 +112,6 @@ class CheckpointManager:
         return cp
 
     def _changed_files(self, toplevel: Path, tree_sha: str) -> list[str]:
-        """快照和 HEAD 不同的檔案；還沒有 commit 時是快照裡的所有檔案；git 失敗時是空的。"""
         res = self._git("diff-tree", "-r", "--name-only", "--no-commit-id", "HEAD", tree_sha, cwd=toplevel)
         if res is None or res.returncode != 0:
             res = self._git("ls-tree", "-r", "--name-only", tree_sha, cwd=toplevel)
@@ -139,8 +120,6 @@ class CheckpointManager:
         return [line for line in res.stdout.splitlines() if line]
 
     def adopt(self, records: Iterable[Mapping[str, Any]]) -> None:
-        """換成某段對話存檔裡的檢查點（啟動時接續、/new、/resume），重啟後 /rewind 也找得到；之後拍的 id 接在後面。
-        缺 id 或 tree_sha 的紀錄略過。"""
         adopted: list[Checkpoint] = []
         for r in records:
             try:
@@ -156,10 +135,6 @@ class CheckpointManager:
         self._next_id = max((c.id for c in adopted), default=0) + 1
 
     def rewind(self, checkpoint_id: int | None = None) -> Checkpoint | None:
-        """Restore the working tree to the specified (or latest) checkpoint.
-
-        Leaves git HEAD and the user's real git index untouched.
-        """
         if not self._checkpoints:
             return None
 

@@ -1,5 +1,3 @@
-"""MergeTaskWorktree 工具，以及任務工具在認領／完成 worktree 任務時共用的輔助函式。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -17,7 +15,6 @@ def worktree_note(wt) -> str:
 
 
 async def prepare_worktree(mgr: WorktreeManager, store: TaskStore, task, tctx: ToolContext):
-    """認領 worktree 任務後呼叫：建立 worktree；失敗時把任務改成 needs_attention。回傳 (worktree, 錯誤訊息)。"""
     try:
         wt = await asyncio.to_thread(mgr.ensure, task.id)
     except WorktreeError as e:
@@ -66,8 +63,6 @@ def merge_tool(mgr: WorktreeManager, store: TaskStore) -> Tool:
             return ToolOutput(f"Error: 任務 #{tid} 不是 worktree 任務", True)
         if task.status != "completed":
             return ToolOutput(f"Error: 任務 #{tid} 目前是 {task.status}，完成（completed）後才能合併", True)
-        # git merge 在 thread 裡開始後無法中途收回：從合併到任務更新、移除 worktree 整段當成一個單位，
-        # 取消（含工具時間上限）只會讓這裡等它做完（吞掉取消），好讓實際結果進到對話；取消由執行器照樣往上傳。
         unit = asyncio.ensure_future(merge_and_cleanup(tid, tctx))
         while not unit.done():
             try:

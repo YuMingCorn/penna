@@ -1,9 +1,3 @@
-"""設定：從 .env 與環境變數讀取。
-
-讀取順序：命令列參數 > 真實環境變數 > 目前目錄往上找到的 .env > ~/.penna/.env > 套件目錄的 .env > 程式預設值。
-python-dotenv 不覆蓋已存在的環境變數，所以先載入的優先。
-"""
-
 from __future__ import annotations
 
 import json
@@ -20,14 +14,13 @@ if TYPE_CHECKING:
     from .compact import CompactionConfig
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
-_URL_PASSWORD = re.compile(r"(://[^/:@\s]*:)[^/\s]*@")   # https://user:pa@ss@host：比對到最後一個 @，密碼裡的 @ 也遮
+_URL_PASSWORD = re.compile(r"(://[^/:@\s]*:)[^/\s]*@")
 
 
 _QUERY_SECRET = re.compile(r"([?&](?:api[_-]?key|key|token|access_token|password)=)[^&#\s]+", re.IGNORECASE)
 
 
 def mask_url_password(text: str) -> str:
-    """把網址裡的密碼與查詢字串裡的金鑰換成 ***（https://user:***@host、?api_key=***），給畫面與錯誤訊息用。"""
     return _QUERY_SECRET.sub(r"\1***", _URL_PASSWORD.sub(r"\1***@", text))
 
 
@@ -39,19 +32,13 @@ DEFAULT_CONTEXT_TOKENS = 256_000
 FALLBACK_MODEL = "qwen3.8-flash-next"
 DEFAULT_LANGUAGE = "繁體中文"
 PROFILE_NAMES = ("coding", "office")
-_LOCAL_KEYS = {"", "local", "none", "empty", "sk-no-key-required"}   # 本機伺服器常見的佔位金鑰
+_LOCAL_KEYS = {"", "local", "none", "empty", "sk-no-key-required"}
 
 
-# 前沿模型家族（取 "openai/gpt-4o" 這類名稱的最後一段比對）；gpt-oss 是開源權重，不算
 _FRONTIER_MODEL = re.compile(r"^(?!gpt-oss)(gpt-|chatgpt|o\d+(-|$)|claude|gemini|grok)", re.IGNORECASE)
 
 
 def resolve_model_profile(requested: str, base_url: str, api_key: str, model: str = "") -> str:
-    """模型類型：local（開源／小模型，開啟重複偵測與任務提醒）或 frontier（雲端前沿模型，預設關閉）。
-    requested 是 local 或 frontier 就照用。auto（或不認得的值）時，三個條件都成立才是 frontier：
-    金鑰不是佔位字、端點是公開網路上的主機、模型名稱屬於已知的前沿家族（gpt-、o 系列、claude、gemini、grok）。
-    其餘一律 local，包括雲端上的開源模型（例如 Qwen）與還不知道名稱的模型：判斷不準時偏向 local，維持原本的行為。
-    可以用 AGENT_MODEL_PROFILE 指定。"""
     req = (requested or "").strip().lower()
     if req in ("local", "frontier"):
         return req
@@ -89,12 +76,11 @@ def normalize_base_url(url: str) -> str:
     return out if out not in ("http:", "https:") else DEFAULT_BASE_URL
 
 
-USER_CONFIG_DIR_NAME = ".penna"   # 使用者設定資料夾的預設名稱；權限規則也用這個名稱保護它
-USER_CONFIG_DIR_ENV = "PENNA_HOME"  # 指定使用者設定資料夾位置的環境變數
+USER_CONFIG_DIR_NAME = ".penna"
+USER_CONFIG_DIR_ENV = "PENNA_HOME"
 
 
 def user_config_dir() -> Path:
-    """使用者層設定目錄：~/.penna（Windows 是 %USERPROFILE%\\.penna）。可用 PENNA_HOME 改位置。"""
     return Path(os.environ.get(USER_CONFIG_DIR_ENV) or Path.home() / USER_CONFIG_DIR_NAME).expanduser()
 
 
@@ -107,7 +93,6 @@ def env_template() -> str:
 
 
 def init_user_env() -> tuple[Path, bool]:
-    """建立 ~/.penna/.env（已存在就不動）。回傳 (路徑, 是否新建)。"""
     path = user_env_path()
     if path.exists():
         return path, False
@@ -116,9 +101,8 @@ def init_user_env() -> tuple[Path, bool]:
     return path, True
 
 
-# TOKENS（複數，例如 AGENT_CONTEXT_TOKENS）是數量設定，不是金鑰
 _SECRET_NAME = re.compile(r"KEY|TOKEN(?!S)|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
-_MIN_CREDENTIAL_CHARS = 8   # 太短的值（例如 "local"、"none"）不算金鑰，避免誤刪同值的一般變數
+_MIN_CREDENTIAL_CHARS = 8
 _MIN_PARTIALLY_SHOWN_KEY_CHARS = 16
 
 
@@ -137,9 +121,9 @@ def is_project_env_denied(name: str) -> bool:
 
 
 class LoadedEnv(NamedTuple):
-    files: list[str]    # 實際載入的 .env 檔案路徑
-    names: set[str]     # 這次呼叫新加進 os.environ 的變數名稱（載入前不存在的）
-    project_names: frozenset[str] = frozenset()   # 其中由專案資料夾的 .env（不是 ~/.penna 或套件目錄的）帶進來的
+    files: list[str]
+    names: set[str]
+    project_names: frozenset[str] = frozenset()
     ignored_names: frozenset[str] = frozenset()
 
 
@@ -162,12 +146,6 @@ def _load_project_env(path: str) -> frozenset[str]:
 
 
 def load_env() -> LoadedEnv:
-    """載入 .env，回傳實際載入的檔案路徑與這次新加進環境的變數名稱。
-    優先順序：真實環境變數 > 目前目錄往上找到的 .env > ~/.penna/.env > 套件目錄的 .env。
-    變數名稱由呼叫端交給 ChildEnv.dotenv_names，ChildEnv.build() 靠它不讓子程序拿到 .env 裡的金鑰。
-    project_names 是專案 .env 單獨帶進來的名稱：專案資料夾來路不明，有些設定（記憶資料夾的位置）不能聽它的。
-    名稱若專案 .env 與 ~/.penna/.env 都有，先載入的專案 .env 勝出，所以算專案的（寧可忽略，不採信）。
-    專案 .env 的 is_project_env_denied 名稱不載入，記在 ignored_names。"""
     try:
         from dotenv import find_dotenv, load_dotenv
     except ImportError:
@@ -192,22 +170,15 @@ def load_env() -> LoadedEnv:
 
 @dataclass
 class ChildEnv:
-    """給子程序（Bash、hook、MCP 伺服器）的環境變數的規則：一個會話一個，放在 RuntimeServices。
-    dotenv_names 是 .env 帶進來的變數名稱（load_env 的回傳），credentials 是 harness 正在用的金鑰值（模型端點的 api_key）。"""
     dotenv_names: set[str] = field(default_factory=set)
     credentials: set[str] = field(default_factory=set)
 
     def register_credential(self, value: str | None) -> None:
-        """記下 harness 正在用的金鑰值：不論它從 .env 還是真實環境來，build() 都不交給子程序。"""
         value = (value or "").strip()
         if len(value) >= _MIN_CREDENTIAL_CHARS:
             self.credentials.add(value)
 
     def build(self) -> dict[str, str]:
-        """os.environ 的副本，去掉兩種變數：
-        .env 帶進來、名稱像金鑰的（名稱含 KEY、TOKEN、SECRET、PASSWORD、PASSWD、CREDENTIAL），
-        以及值等於 harness 正在用的金鑰的（register_credential；例如評測腳本從真實環境傳入的 OPENAI_API_KEY）。
-        其餘真實環境變數、PATH 與非金鑰的 .env 變數都保留。"""
         return {k: v for k, v in os.environ.items()
                 if not (k in self.dotenv_names and _SECRET_NAME.search(k)) and v.strip() not in self.credentials}
 
@@ -238,7 +209,6 @@ def env_bool(name: str, default: bool) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
-# 單純「環境變數 -> 同名欄位」的設定（型別和預設值看 Config 欄位）；留成字面字串，grep 和 envscan 才找得到每個名稱
 _ENV_NAMES = {
     "max_query_tokens": "AGENT_MAX_QUERY_TOKENS", "instruction_max_chars": "AGENT_INSTRUCTION_MAX_CHARS",
     "team_memory": "AGENT_TEAM_MEMORY", "memory_daily_log": "AGENT_MEMORY_DAILY_LOG", "task_list": "AGENT_TASK_LIST",
@@ -262,9 +232,9 @@ class Config:
     workdir: Path
     context_tokens: int
     max_turns: int
-    max_concurrent_model_calls: int | None   # None＝沒明確設定：由引擎回報的槽位數或方言預設值決定（model/endpoint.py）
-    compact_clear_tokens: int = 64_000     # 登記表的列（local 預設）；0 = 不封頂
-    compact_summary_tokens: int = 100_000  # 同上
+    max_concurrent_model_calls: int | None
+    compact_clear_tokens: int = 64_000
+    compact_summary_tokens: int = 100_000
     max_query_tokens: int = 0
     instruction_max_chars: int = 12_000
     task_list: str = "default"
@@ -272,11 +242,11 @@ class Config:
     subagent_max_turns: int = 50
     browser: bool = True
     browser_headless: bool = True
-    history_size: int = 100         # 輸入歷史保留的筆數（cli/history.py）
+    history_size: int = 100
     worktrees: bool = True
     language: str = DEFAULT_LANGUAGE
     profile: str = "coding"
-    model_profile: str = "local"   # resolve_model_profile 的結果：local 或 frontier
+    model_profile: str = "local"
     classifier_model: str = ""
     classifier_timeout: float = 60.0
     classifier_fail_limit: int = 2
@@ -284,13 +254,13 @@ class Config:
     compact_keep_recent: int = 2
     compact_threshold: float = 0.8
     compact_clear_ratio: float = 0.5
-    memory_select: bool = True   # 登記表的列（local 預設）：每次請求前挑出相關記憶；關掉就只留系統提示裡的記憶索引
-    auto_memory: bool = True         # 自動記憶總開關；PENNA_DISABLE_AUTO_MEMORY=1 一律關（見 context/memory.is_auto_memory_enabled）
-    team_memory: bool = False        # 也讀寫記憶資料夾底下的 team/（AGENT_TEAM_MEMORY）
-    memory_daily_log: bool = False   # 長期運作模式：只往 logs/ 附加（AGENT_MEMORY_DAILY_LOG）
+    memory_select: bool = True
+    auto_memory: bool = True
+    team_memory: bool = False
+    memory_daily_log: bool = False
     repetition_guard: bool = True
-    inline_tool_calls: bool = True   # 把文字裡的 <tool_call>…</tool_call> 當工具呼叫（本機模型的補救）
-    edit_reindent: bool = True       # Edit 找不到時，容許整段縮排位移再比對（本機模型的補救）
+    inline_tool_calls: bool = True
+    edit_reindent: bool = True
     repetition_max_repeats: int = 4
     repetition_max_chars: int = 32_000
     top_p: float | None = None
@@ -301,10 +271,8 @@ class Config:
     max_tokens: int | None = None
     seed: int | None = None
     extra_body: dict[str, Any] | None = None
-    engine: str = "auto"            # AGENT_ENGINE：引擎方言（auto 或 model/dialect.py 的名稱）；app 會用 parse_engine 檢查
-    context_explicit: bool = False  # context_tokens 是使用者明確設的（環境變數的值不是預設值、設定檔）：Ollama 的視窗警告用
-    # base_url、model、api_key 之中，比環境變數更高層（models 區塊、config 區塊、命令列旗標）給了值的欄位。
-    # 預設節點（models.nodes.default）只蓋過環境變數的值，不蓋過這些欄位；app.build 設定，model/pool.default_node_config 讀
+    engine: str = "auto"
+    context_explicit: bool = False
     endpoint_explicit: frozenset[str] = frozenset()
 
     @classmethod
@@ -322,56 +290,40 @@ class Config:
             max_turns=env_int("AGENT_MAX_TURNS", 100),
             max_concurrent_model_calls=env_int("AGENT_MAX_CONCURRENT_MODEL_CALLS", 0) or None,
             auto_memory=not env_bool("PENNA_DISABLE_AUTO_MEMORY", False),
-            # 明確設成空值（AGENT_LANGUAGE=）= 關閉語言區塊；完全沒設過才用預設值
             language=(os.environ.get("AGENT_LANGUAGE", DEFAULT_LANGUAGE).strip()
                       if "AGENT_LANGUAGE" in os.environ else DEFAULT_LANGUAGE),
             profile=env_str("AGENT_PROFILE", "coding").lower() if env_str("AGENT_PROFILE").lower() in PROFILE_NAMES
             else "coding",
         )
-        defaults = {f.name: f.default for f in fields(cls)}   # 其餘欄位：型別與預設值取自 dataclass 欄位的預設值
+        defaults = {f.name: f.default for f in fields(cls)}
         values.update({name: _ENV_READERS[type(defaults[name])](env, defaults[name]) for name, env in _ENV_NAMES.items()})
         values.update(_sampling_from_env())
-        # .env.example 把 AGENT_CONTEXT_TOKENS 設成預設值：等於預設值的不算使用者明確設的視窗，否則 penna --init 之後永遠不警告
         values.update(engine=env_str("AGENT_ENGINE", "auto"),
                       context_explicit=env_int("AGENT_CONTEXT_TOKENS", DEFAULT_CONTEXT_TOKENS) != DEFAULT_CONTEXT_TOKENS)
-        values.update(_profile_from_env())   # 登記表的欄位由登記表讀，蓋過上面同名的手寫讀法：加一列不會撞出重複參數
+        values.update(_profile_from_env())
         cfg = cls(**values)
         apply_model_profile(cfg, env_str("AGENT_MODEL_PROFILE", "auto"), env_explicit_profile_fields())
         return cfg
 
 
 class ProfileRow(NamedTuple):
-    local: Any      # local 模型的預設值
-    frontier: Any   # frontier（雲端前沿）模型的預設值
-    env: str        # 明確設定它的環境變數；設了就不套 model_profile 的預設
+    local: Any
+    frontier: Any
+    env: str
 
 
-# 模型類型的行為開關，全部登記在這一張表：欄位名稱（Config 的欄位）-> (local 預設, frontier 預設, 環境變數)。
-# 新增一個開關只改這裡（和 Config 欄位）：環境變數的讀取、profile 預設值的套用、明確設定的判斷、
-# .env.example 的檢查、trace 的 guards 記錄都從這張表算出來。
-# JSON 參數修復不在這裡：它對合法 JSON 不做任何事，一律開著。
 PROFILE_REGISTRY: dict[str, ProfileRow] = {
-    # 前沿模型寫大檔案時，重複的行會被誤判成迴圈
     "repetition_guard": ProfileRow(True, False, "AGENT_REPETITION_GUARD"),
-    # 前沿模型不需要每幾輪提醒一次任務清單
     "task_reminder_turns": ProfileRow(3, 0, "AGENT_TASK_REMINDER_TURNS"),
-    # 前沿 API 會回結構化的工具呼叫；文字裡的 <tool_call> 是本機模型的補救
     "inline_tool_calls": ProfileRow(True, False, "AGENT_INLINE_TOOL_CALLS"),
-    # 前沿模型的 old_string 會精確比對；縮排位移容錯是本機模型的補救
     "edit_reindent": ProfileRow(True, False, "AGENT_EDIT_REINDENT"),
-    # 壓縮門檻的封頂（token 數，0 = 不封頂）：本機量化模型在長上下文會變慢、變笨，所以 local 另外封頂在 64k／100k；
-    # 前沿模型的長上下文可靠，完全照視窗比例（clear_ratio、compact_threshold）
     "compact_clear_tokens": ProfileRow(64_000, 0, "AGENT_COMPACT_CLEAR_TOKENS"),
     "compact_summary_tokens": ProfileRow(100_000, 0, "AGENT_COMPACT_SUMMARY_TOKENS"),
-    # 每次請求前挑記憶（有模型池時是多打一次 classifier 角色的模型，要等它回來才送出主請求），挑到的內文放進使用者訊息，
-    # 每次都不同、前綴快取用不上。前沿模型不需要：系統提示裡已有記憶索引，要看全文自己用 Read 讀
     "memory_select": ProfileRow(True, False, "AGENT_MEMORY_SELECT"),
 }
 
 
 def _profile_from_env() -> dict[str, Any]:
-    """登錄表每個欄位讀自己的環境變數（型別跟 local 預設一樣：bool 或 int，bool 要先於 int 判斷）；
-    沒設就是 local 預設，apply_model_profile 之後再依模型類型換掉沒有明確設定的。"""
     out: dict[str, Any] = {}
     for field, row in PROFILE_REGISTRY.items():
         default = row.local
@@ -380,8 +332,6 @@ def _profile_from_env() -> dict[str, Any]:
 
 
 def profile_guards(cfg: "Config") -> dict[str, Any]:
-    """這次實際生效的模型類型與登記表每個欄位的值（trace 的 request.guards，拿來分組比較）。
-    欄位從 PROFILE_REGISTRY 算，不手寫清單；要在所有覆寫（環境變數、設定檔、命令列）套完之後呼叫。"""
     return {"model_profile": cfg.model_profile, **{field: getattr(cfg, field) for field in PROFILE_REGISTRY}}
 
 
@@ -390,8 +340,6 @@ def env_explicit_profile_fields() -> set[str]:
 
 
 def apply_model_profile(cfg: "Config", requested: str, explicit: set[str]) -> None:
-    """依目前的端點與金鑰決定 model_profile，並把沒有明確設定（explicit 以外）的護欄欄位設成該類型的預設值。
-    端點可能在 from_env 之後被設定檔或命令列改掉，所以 app 套完所有覆寫後會再呼叫一次。"""
     cfg.model_profile = resolve_model_profile(requested, cfg.base_url, cfg.api_key, cfg.model)
     for field, row in PROFILE_REGISTRY.items():
         if field not in explicit:
@@ -399,8 +347,6 @@ def apply_model_profile(cfg: "Config", requested: str, explicit: set[str]) -> No
 
 
 def compaction_for(cfg: Config, context_tokens: int | None = None) -> "CompactionConfig":
-    """依 Config 產生 CompactionConfig：門檻 = 視窗 × 比例（compact_clear_ratio、compact_threshold），
-    再用 compact_clear_tokens／compact_summary_tokens 封頂（0 = 不封頂）；加上保留最近輪數。"""
     from .compact import CompactionConfig
 
     window = cfg.context_tokens if context_tokens is None else context_tokens
@@ -416,7 +362,6 @@ _FALSE = ("0", "false", "no", "off", "n", "關")
 
 @dataclass(frozen=True)
 class ConfigSpec:
-    """一個使用者可調整的設定鍵：型別轉換、驗證與說明。"""
     key: str
     kind: str
     description: str
@@ -428,7 +373,6 @@ class ConfigSpec:
     optional: bool = False
 
     def coerce(self, raw: Any) -> Any:
-        """把字串或原生值轉成正確型別；不合法時丟 ValueError。optional 的鍵以 None 或空字串表示未設定。"""
         if self.optional and (raw is None or (isinstance(raw, str) and not raw.strip())):
             return None
         if self.kind == "json":
@@ -535,7 +479,6 @@ SAMPLING_ENV_KEYS = ("top_p", "top_k", "min_p", "presence_penalty", "repetition_
 
 
 def _sampling_from_env() -> dict[str, Any]:
-    """AGENT_TOP_P、AGENT_EXTRA_BODY…；沒設或不合法的略過（和其他 env_* 一樣退回預設值）。"""
     out: dict[str, Any] = {}
     for key in SAMPLING_ENV_KEYS:
         try:
@@ -546,12 +489,10 @@ def _sampling_from_env() -> dict[str, Any]:
 
 
 def config_value(cfg: Any, key: str) -> Any:
-    """從 Config 讀取設定鍵目前的值（permission_mode 對應 Config.mode）。"""
     return getattr(cfg, CONFIG_FIELD.get(key, key), None)
 
 
 def apply_config_overrides(cfg: Config, overrides: dict[str, Any]) -> list[str]:
-    """把 settings.json 的 config 區塊套進 Config；不合法的值略過並回傳錯誤訊息。"""
     errors: list[str] = []
     for key, raw in overrides.items():
         spec = CONFIG_SPECS.get(key)

@@ -1,1 +1,0 @@
-"""penna.permission subpackage."""

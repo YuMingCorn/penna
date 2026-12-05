@@ -1,5 +1,3 @@
-"""跨程序的獨占檔案鎖。只用標準函式庫，不匯入 penna 的其他模組，任何一層都可以用。"""
-
 from __future__ import annotations
 
 import os

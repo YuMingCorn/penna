@@ -1,5 +1,3 @@
-"""Read, Write, Edit, Glob, and Grep file tools."""
-
 from __future__ import annotations
 
 import ast
@@ -23,13 +21,11 @@ from .documents import (BINARY_DOCUMENTS, MAX_TEXT_FILE_BYTES, DocumentError, de
 MAX_MATCHES = 200
 
 
-READ_MAX_OUTPUT = MAX_OUTPUT   # Read 回給模型的上限（字元）：Tool.max_output 與下面的分頁共用同一個數字
-READ_RESERVE = 400             # 預留給結尾的來源說明與「繼續」提示，Read 的內容加起來不會超過 READ_MAX_OUTPUT
+READ_MAX_OUTPUT = MAX_OUTPUT
+READ_RESERVE = 400
 
 
 def _whole_lines(rows, budget: int) -> list[str]:
-    """依序放進整行，總長度（含換行）不超過 budget；放不下的那一行與之後的都不放。
-    第一行本身就超過 budget（壓縮過的單行 JS）時只放它的開頭並註明被截短：offset 才會往前走，不會卡在原地。"""
     out: list[str] = []
     used = 0
     for row in rows:
@@ -43,8 +39,6 @@ def _whole_lines(rows, budget: int) -> list[str]:
 
 
 def _page(rows, total: int, start: int, note: str = "") -> str:
-    """Read 的分頁輸出：rows 是從第 start 行（0 起算）開始的行（惰性產生，只取放得下的）。
-    只放整行；後面還有行就在最後用 "N more lines; continue with offset=M" 收尾，不給執行器的 limit_output 從中間切。"""
     shown = _whole_lines(rows, READ_MAX_OUTPUT - READ_RESERVE)
     body = "\n".join(shown) + note
     rest = total - (start + len(shown))
@@ -54,8 +48,6 @@ def _page(rows, total: int, start: int, note: str = "") -> str:
 
 
 def _list_dir(p: Path, offset: int, limit: int) -> str:
-    """Read 指到資料夾：列出這一層的項目（資料夾排前面，名稱結尾加 /）；offset／limit 與分頁提示和檔案相同。
-    和 Glob、Grep 一樣不列 .env 金鑰檔。"""
     try:
         with os.scandir(p) as it:
             found = [(e.name, e.is_dir()) for e in it if not is_secret_env_name(e.name)]
@@ -109,7 +101,7 @@ def _read(args: dict, ctx: ToolContext) -> str:
         return f"(offset {offset} is past the end: the file has {len(lines)} lines)" + note
     end = min(len(lines), start + max(limit, 1))
     rows = (f"{i:>6}\t{lines[i - 1]}" for i in range(start + 1, end + 1))
-    return _page(rows, len(lines), start, note)   # 整行放進去；超過 READ_MAX_OUTPUT 就在整行處收尾並註明接著的 offset
+    return _page(rows, len(lines), start, note)
 
 
 DOCUMENT_WRITER_HINTS = (
@@ -129,7 +121,6 @@ def _refuse_document(p: Path) -> str:
 
 
 def _syntax_diagnostic(p: Path, text: str) -> str:
-    """編輯或寫入後立即做輕量語法檢查（<2ms、無外部相依），超大檔案（>100KB）略過以維持編輯延遲。"""
     import warnings
 
     if len(text) > 100_000:
@@ -200,8 +191,6 @@ def _indent(s: str) -> str:
 
 
 class _FileLines:
-    """把檔案切成行，記下每行在原文中的位置，供正規化比對映射回原文。"""
-
     def __init__(self, text: str):
         self.starts: list[int] = []
         self.contents: list[str] = []
@@ -215,7 +204,6 @@ class _FileLines:
             self.contents.append(content)
             pos += len(seg) + (1 if has_nl else 0)
             self.ends.append(pos)
-        # 檔尾換行後的空「行」只在正規化文字中保留，區塊比對時略過
         self.real = len(segs) - 1 if len(segs) > 1 and segs[-1] == "" else len(segs)
 
 
@@ -224,13 +212,11 @@ def _norm_old(old: str) -> str:
 
 
 def _find_normalized(fl: _FileLines, old: str) -> list[tuple[int, int]]:
-    """Pass 2：忽略 CRLF/LF 與每行尾端空白後比對，回傳原文中的 (start, end) 區間。"""
     norm_lines = [c.rstrip(" \t") for c in fl.contents]
     norm = "\n".join(norm_lines)
     target = _norm_old(old)
     if not target:
         return []
-    # old 最後一行若被去掉尾端空白，比對結尾必須落在行尾，避免 "x = 1 " 誤中 "x = 1 + 2"
     last_raw = old.replace("\r\n", "\n").split("\n")[-1]
     need_eol = last_raw != last_raw.rstrip(" \t")
     nstarts, acc = [], 0
@@ -280,7 +266,6 @@ def _reindent(new: str, delta: tuple[str, str]) -> str:
 
 
 def _find_indent_shifted(fl: _FileLines, old: str) -> list[tuple[int, int, tuple[str, str]]]:
-    """Pass 3：整行比對，允許所有非空行有一致的前導空白位移。回傳 (start, end, delta)。"""
     old_lines = old.replace("\r\n", "\n").split("\n")
     trailing_nl = len(old_lines) > 1 and old_lines[-1] == ""
     if trailing_nl:
@@ -323,11 +308,10 @@ def _find_indent_shifted(fl: _FileLines, old: str) -> list[tuple[int, int, tuple
     return out
 
 
-QUOTE_FOLD = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})   # 左右單引號、左右雙引號 → 直引號
+QUOTE_FOLD = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})
 
 
 def _find_all(text: str, target: str) -> list[tuple[int, int]]:
-    """target 在 text 裡不重疊的所有位置 (start, end)。"""
     spans, pos = [], 0
     while target and (a := text.find(target, pos)) >= 0:
         spans.append((a, a + len(target)))
@@ -353,7 +337,6 @@ def _diff_snippet(before: str, after: str, label: str, max_lines: int = DIFF_MAX
     s = 0
     while s < m - p and a[-1 - s] == b[-1 - s]:
         s += 1
-    # 只對變動區段（加上下文）跑 difflib，再把 hunk 行號平移回全檔座標，大檔也快
     lo = max(0, p - 3)
     lines = list(difflib.unified_diff(a[lo:min(len(a), len(a) - s + 3)], b[lo:min(len(b), len(b) - s + 3)],
                                       f"a/{label}", f"b/{label}", lineterm=""))
@@ -370,7 +353,6 @@ def _diff_snippet(before: str, after: str, label: str, max_lines: int = DIFF_MAX
 
 
 def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
-    """reindent=False（model_profile 為前沿模型時）：不做縮排位移容錯，找不到就是一般的 not found 錯誤。"""
     p = resolve_path(ctx.workdir, args["file_path"])
     path_s = args["file_path"]
     old, new = args.get("old_string", ""), args.get("new_string", "")
@@ -380,7 +362,6 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
     try:
         if refusal := _too_large(p, path_s):
             return refusal
-        # 以位元組讀寫，保留原檔的行尾格式（不讓 Python 做換行轉換）
         text = p.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as e:
         return f"Error: {e}"
@@ -401,7 +382,6 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
     note = ""
 
     count = text.count(old)
-    # 彎引號當直引號找：一個字元換一個字元，位置和原文對得上；取代時用原文接起來，沒被取代的地方彎引號原樣保留
     ftext, fold_old = text.translate(QUOTE_FOLD), old.translate(QUOTE_FOLD)
     spans1 = [] if count or (ftext == text and fold_old == old) else _find_all(ftext, fold_old)
     if count:
@@ -415,7 +395,6 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
             return (f"Error: old_string appears {len(spans1)} times in {path_s} "
                     "(treating curly quotes as straight quotes); add more context or set replace_all=true")
         use1 = spans1 if replace_all else spans1[:1]
-        # 原文那一段沒有彎引號：是模型把直引號寫成了彎引號，new_string 也照檔案的風格換成直引號
         result = _apply(text, [(s, e, new_e.translate(QUOTE_FOLD) if text[s:e] == ftext[s:e] else new_e)
                                for s, e in use1])
         n_rep = len(use1)
@@ -461,12 +440,11 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
 
 PRUNE_DIRS = frozenset({".git", ".hg", ".svn", ".bzr", ".jj", ".sl", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
                         ".pytest_cache", ".ruff_cache", ".tox", ".hypothesis", ".idea", ".eggs"})
-RECORD_DIRS = frozenset({"sessions", "traces"})   # 只在 .agent 底下才略過
+RECORD_DIRS = frozenset({"sessions", "traces"})
 _MAGIC = re.compile(r"[*?\[]")
 
 
 def ignored_dirs(workdir: Path) -> frozenset[str]:
-    """不往下走的資料夾名稱：固定的雜訊資料夾，加上工作區 .gitignore 裡不含萬用字元的單層名稱。"""
     try:
         lines = (workdir / ".gitignore").read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError):
@@ -486,7 +464,6 @@ def denied_reads(ctx: ToolContext) -> Callable[[Path], bool] | None:
 
 def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_depth: int | None = None,
                denied: Callable[[Path], bool] | None = None):
-    """以 os.scandir 走訪 root 底下的檔案（DirEntry），不進入 skip 裡的資料夾；root 本身一律走訪。"""
     stack = [(str(root), 0)]
     while stack:
         d, depth = stack.pop()
@@ -500,12 +477,11 @@ def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_dep
                     continue
                 try:
                     if e.is_dir(follow_symlinks=False):
-                        # .agent/sessions、.agent/traces 是執行紀錄（可能很大）：走訪略過，要看就把 path 指進去
                         if e.name in RECORD_DIRS and os.path.basename(d) == ".agent":
                             continue
                         if e.name not in skip and (max_depth is None or depth < max_depth):
                             stack.append((e.path, depth + 1))
-                    elif e.is_file() and not is_secret_env_name(e.name) and not (denied and denied(_real_path(e))):   # 走訪不列 .env 金鑰檔；要看就直接指定檔案
+                    elif e.is_file() and not is_secret_env_name(e.name) and not (denied and denied(_real_path(e))):
                         yield e
                 except OSError:
                     continue
@@ -535,7 +511,6 @@ def _segment_regex(seg: str) -> str:
 
 
 def glob_regex(parts: list[str]) -> re.Pattern:
-    """把以 / 分段的 glob（含 **）轉成比對相對 POSIX 路徑的正規式；Windows 不分大小寫。"""
     rx = ""
     for i, p in enumerate(parts):
         last = i == len(parts) - 1
@@ -597,7 +572,6 @@ def _grep(args: dict, ctx: ToolContext) -> str:
     files_only, count = mode == "files_with_matches", mode == "count"
     context = max(0, min(int(args.get("context") or 0), 20)) if mode == "content" else 0
     raw_limit = args.get("head_limit")
-    # head_limit=0 是不限行數（輸出仍受 Tool.max_output 限制）；沒給才用預設的 MAX_MATCHES
     limit = None if raw_limit is not None and int(raw_limit) == 0 else max(1, min(int(raw_limit or MAX_MATCHES), 2000))
     skip = max(0, int(args.get("offset") or 0))
     denied = denied_reads(ctx)
@@ -639,7 +613,7 @@ def _grep(args: dict, ctx: ToolContext) -> str:
     rest = total - skip - len(page)
     if rest > 0:
         page = [*page, f"... ({rest} more matches; continue with offset={skip + len(page)})"]
-    return "\n".join(page)   # 過長時由執行器保留頭尾
+    return "\n".join(page)
 
 
 GREP_MODES = ("content", "files_with_matches", "count")
@@ -698,7 +672,6 @@ def _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, *, coun
 
 
 def _with_context(rel: str, lines: list[str], hits: list[int], context: int) -> list[str]:
-    """rg 相同的格式：命中行 path:n:text，前後文 path-n-text，不相連的區段之間放 --。"""
     if not context:
         return [f"{rel}:{n + 1}:{lines[n]}" for n in hits]
     hit_set, out, last = set(hits), [], -1
@@ -713,7 +686,6 @@ def _with_context(rel: str, lines: list[str], hits: list[int], context: int) -> 
 
 
 def file_tools(edit_reindent: bool = True) -> list[Tool]:
-    """edit_reindent：Edit 要不要容許整段縮排位移（本機模型的補救）。關閉時行為和描述都當作沒有這個功能。"""
     reindent_note = (" and a uniformly shifted indentation of whole lines (new_string is re-indented to match)"
                      if edit_reindent else "")
     return [

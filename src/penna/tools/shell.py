@@ -1,10 +1,3 @@
-"""跨平台的 shell 選擇、子程序啟動與終止。
-
-Linux / macOS：/bin/sh（create_subprocess_shell）。
-Windows 依序找：環境變數 PENNA_SHELL → Git Bash（bash.exe）→ PowerShell 7（pwsh）→ Windows PowerShell → cmd。
-Git Bash 優先，因為模型最熟悉 bash 語法（Claude Code 在 Windows 上也是這樣做）。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -20,7 +13,7 @@ from pathlib import Path
 IS_WINDOWS = sys.platform == "win32"
 
 if IS_WINDOWS:
-    os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")   # Windows 啟動不帶路徑的程式名稱時先找目前目錄；有這個變數就不找，本行程與子行程都一樣
+    os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
 
 GIT_BASH_CANDIDATES = [
     r"C:\Program Files\Git\bin\bash.exe",
@@ -47,7 +40,6 @@ class Shell:
         if self.kind in ("sh", "bash"):
             return [self.exe, "-c", command]
         if self.kind == "powershell":
-            # 讓輸出固定是 UTF-8，避免 cp950 亂碼
             prefix = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; "
             return [self.exe, "-NoProfile", "-NonInteractive", "-Command", prefix + command]
         return [self.exe, "/d", "/s", "/c", command]
@@ -94,7 +86,6 @@ def current_shell() -> Shell:
 
 
 def group_kwargs() -> dict:
-    """create_subprocess_exec 的參數：讓子行程自成一個行程群組（POSIX 新 session，Windows 新行程群組）。"""
     if IS_WINDOWS:
         return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
     return {"start_new_session": True}
@@ -102,9 +93,6 @@ def group_kwargs() -> dict:
 
 async def spawn(command: str, cwd, *, env: dict[str, str], stdin_pipe: bool = False,
                 separate_stderr: bool = False) -> tuple[asyncio.subprocess.Process, "ProcessTree"]:
-    """用目前的 shell 啟動指令，回傳 (行程, 整棵行程樹)。預設 stderr 併入 stdout、stdin 關閉（Bash 工具用）；
-    hooks 需要寫 stdin、分開讀 stderr。env 是子程序的環境變數：呼叫端用 ChildEnv.build() 取得（.env 帶進來的金鑰不傳給子程序）。
-    呼叫端用完一定要 tree.kill()（collect() 會做）：Windows 的 job 不關就一直佔著 handle。"""
     shell = current_shell()
     common = dict(cwd=str(cwd), stdout=asyncio.subprocess.PIPE,
                   stderr=asyncio.subprocess.PIPE if separate_stderr else asyncio.subprocess.STDOUT,
@@ -113,7 +101,6 @@ async def spawn(command: str, cwd, *, env: dict[str, str], stdin_pipe: bool = Fa
     return await spawn_tree(*shell.argv(command), **common)
 
 
-# shell 結束後，等輸出管線關閉的秒數。還沒關，表示留在背景的後代握著管線，就結束整棵樹。
 LINGER_SECONDS = 1.0
 
 
@@ -172,7 +159,7 @@ class Collected:
     stderr: bytes
     returncode: int | None
     timed_out: bool = False
-    lingered: bool = False   # shell 結束時還有後代在跑（例如 cmd &），已被一起結束
+    lingered: bool = False
 
 
 async def _exited(proc: asyncio.subprocess.Process, interval: float = 0.05) -> None:
@@ -184,8 +171,6 @@ async def _exited(proc: asyncio.subprocess.Process, interval: float = 0.05) -> N
 
 async def collect(proc: asyncio.subprocess.Process, tree: "ProcessTree", timeout: float,
                   data: bytes | None = None) -> Collected:
-    """把 data 寫進 stdin，邊跑邊收 stdout／stderr，直到 shell 結束或逾時。不論結果，最後都結束整棵行程樹，
-    所以不會留下孤兒行程，也不會因為孫行程握著管線而一直等。逾時時回傳逾時前收到的輸出。"""
     out, err = _HeadAndTail(CAPTURE_LIMIT), _HeadAndTail(CAPTURE_LIMIT)
 
     async def read(stream, buf: _HeadAndTail) -> None:
@@ -201,7 +186,7 @@ async def collect(proc: asyncio.subprocess.Process, tree: "ProcessTree", timeout
                 proc.stdin.write(data)
                 await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
-            pass   # 程式沒讀 stdin 就結束了
+            pass
         finally:
             proc.stdin.close()
 
@@ -266,7 +251,7 @@ if sys.platform == "win32":
     _kernel32.CloseHandle.restype = wintypes.BOOL
     _ntdll = ctypes.WinDLL("ntdll")
     _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
-    _ntdll.NtResumeProcess.restype = ctypes.c_long   # NTSTATUS：0 = 成功
+    _ntdll.NtResumeProcess.restype = ctypes.c_long
     _CREATE_SUSPENDED = 0x00000004
     _PROCESS_TERMINATE = 0x0001
     _PROCESS_SET_QUOTA = 0x0100
@@ -292,7 +277,6 @@ if sys.platform == "win32":
                     ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
     def _new_job(process: int) -> int | None:
-        """建立 KILL_ON_JOB_CLOSE 的 Job Object 並把行程 handle 放進去；任何一步失敗就回 None（呼叫端退回 taskkill）。"""
         job = _kernel32.CreateJobObjectW(None, None)
         if not job:
             return None
@@ -310,8 +294,6 @@ if sys.platform == "win32":
         _kernel32.CloseHandle(job)
 
     def _launch(pid: int) -> int | None:
-        """行程是用 CREATE_SUSPENDED 啟動的：先放進 job，再放行，它啟動的每個後代就一定都在 job 裡。
-        回傳 job；job 建立失敗回 None，行程照樣放行。連放行都做不到就丟 OSError（spawn_tree 會殺掉它）。"""
         process = _kernel32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE | _PROCESS_SUSPEND_RESUME, False, pid)
         if not process:
             raise OSError(f"cannot open process {pid} (error {ctypes.get_last_error()})")
@@ -340,17 +322,16 @@ class ProcessTree:
         self._in_job = self._job is not None
 
     def kill(self) -> None:
-        """可以重複呼叫。有 job 時只結束 job：不跑同步的 taskkill，免得卡住事件迴圈。"""
         if self._in_job:
             job, self._job = self._job, None
             if job is not None:
                 _end_job(job)
             return
-        kill_tree(self.proc)   # proc 還活著：Windows 用 taskkill /T，POSIX 用 killpg
+        kill_tree(self.proc)
         if not IS_WINDOWS:
             try:
-                os.killpg(self.proc.pid, signal.SIGKILL)   # proc 已結束但後代還在
-            except OSError:   # ProcessLookupError：群組已經空了；PermissionError：不是我們的
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except OSError:
                 pass
 
 
@@ -362,10 +343,9 @@ def anchored_program(program: str) -> str:
 
 
 async def spawn_tree(*argv: str, **kwargs) -> tuple[asyncio.subprocess.Process, ProcessTree]:
-    """啟動 argv（參數同 asyncio.create_subprocess_exec），並回傳 (行程, 整棵樹的終止把手)。"""
     group = group_kwargs()
     if IS_WINDOWS:
-        group["creationflags"] |= _CREATE_SUSPENDED   # ProcessTree 放行
+        group["creationflags"] |= _CREATE_SUSPENDED
     proc = await asyncio.create_subprocess_exec(anchored_program(argv[0]), *argv[1:], **group, **kwargs)
     try:
         return proc, ProcessTree(proc)
@@ -375,7 +355,6 @@ async def spawn_tree(*argv: str, **kwargs) -> tuple[asyncio.subprocess.Process, 
 
 
 def decode(data: bytes) -> str:
-    """先試 UTF-8；失敗就用系統編碼（例如 Windows 繁中的 cp950）。"""
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:

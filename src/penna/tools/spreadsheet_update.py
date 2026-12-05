@@ -51,8 +51,6 @@ def _range(ref: str) -> tuple[int, int, int, int]:
 
 
 class _Styles:
-    """這本活頁簿自己的樣式表：判斷日期樣式，需要時加一個日期格式。"""
-
     def __init__(self, xml: str | None, date_styles: set[int]):
         self.xml, self.dates, self.added = xml, set(date_styles), {}
 
@@ -60,7 +58,6 @@ class _Styles:
         return style is not None and int(style) in self.dates
 
     def date_style(self, fmt_id: int, base: str | None = None) -> str:
-        """日期格式的樣式；base 是原本的樣式時複製它（保留粗體、底色、框線），只換數字格式。"""
         key = (fmt_id, base)
         if key in self.added:
             return self.added[key]
@@ -83,7 +80,6 @@ class _Styles:
 
 
 def _cell_xml(ref: str, value, style: str | None, styles: _Styles) -> str | None:
-    """新的儲存格 XML；None 表示這格不必寫（清空且沒有樣式）。"""
     s_attr = f' s="{style}"' if style else ""
     kind, x = _classify(ref, value, "values")
     if kind == "blank":
@@ -113,8 +109,6 @@ def _is_plain_number(value) -> bool:
 
 
 class _Sheet:
-    """工作表 XML 的 <sheetData>：每列保留原文，只有改過的列重新組字串。"""
-
     def __init__(self, xml: str, name: str):
         if re.search(r"<\w+:sheetData\b", xml):
             raise SpreadsheetError(f'sheet "{name}" uses an XML layout this tool cannot patch; '
@@ -134,7 +128,7 @@ class _Sheet:
             self.rows[int(r.group(1))] = {"raw": rm.group(0), "attrs": rm.group(1),
                                           "cells": self._cells(rm.group(2) or ""), "dirty": False}
         self._expect_nothing(body[pos:])
-        self._styled: dict[int, list[int]] = {}   # 欄 → 有樣式的列（排序）；附加很多列時不必每格重掃整張表
+        self._styled: dict[int, list[int]] = {}
         self._last: int | None = None
 
     def _expect_nothing(self, between: str) -> None:
@@ -195,7 +189,7 @@ class _Sheet:
             if self._last is not None:
                 self._last = max(self._last, row)
         else:
-            self._last = None   # 清掉了一格：下次重算最後一列
+            self._last = None
 
     def render(self, touched: list[tuple[int, int]]) -> str:
         out = []
@@ -213,19 +207,18 @@ class _Sheet:
         return _grow_dimension(xml, touched)
 
 
-MIN_NUMBER_WIDTH = 14     # 放得下 999,999,999.99；太窄時 Excel 會把合計顯示成 ####
-MIN_DATETIME_WIDTH = 17   # 放得下 2024/12/31 23:59
+MIN_NUMBER_WIDTH = 14
+MIN_DATETIME_WIDTH = 17
 
 
 def widen_columns(xml: str, columns: dict[int, int]) -> str:
-    """讓寫了新數字、公式或日期的欄至少有需要的寬度（欄 → 最小寬度）：只改涵蓋這些欄的 <col>，必要時把範圍拆開。"""
     if not columns:
         return xml
     columns = dict(columns)
     m = re.search(r"<cols\s*/>|<cols>(.*?)</cols>", xml, re.S)
     if not m and "<sheetData" not in xml:
-        return xml   # 看不懂的版面就不加寬，寧可顯示 #### 也不寫出壞檔
-    specs = []   # (min, max, attrs)
+        return xml
+    specs = []
     if m:
         for cm in re.finditer(r"<col\b([^>]*?)(?:/>|>\s*</col>)", m.group(1) or ""):
             lo, hi = re.search(r'\bmin="(\d+)"', cm.group(1)), re.search(r'\bmax="(\d+)"', cm.group(1))
@@ -243,7 +236,7 @@ def widen_columns(xml: str, columns: dict[int, int]) -> str:
         changed = True
         plain = re.sub(r'\s+(?:min|max|width|customWidth|bestFit)="[^"]*"', "", attrs)
         start = lo
-        for c in narrow:   # 拆成「原樣／加寬／原樣」幾段
+        for c in narrow:
             if c > start:
                 out.append((start, c - 1, attrs))
             out.append((c, c, plain + f' width="{need[c]}" customWidth="1"'))
@@ -251,7 +244,7 @@ def widen_columns(xml: str, columns: dict[int, int]) -> str:
         if start <= hi:
             out.append((start, hi, attrs))
     default = re.search(r'<sheetFormatPr\b[^>]*\bdefaultColWidth="([\d.]+)"', xml)
-    for c, width_needed in columns.items():   # 沒有 <col> 的欄用預設寬度（通常約 8.4），太窄
+    for c, width_needed in columns.items():
         if default and float(default.group(1)) >= width_needed:
             continue
         changed = True
@@ -310,7 +303,6 @@ def _locked_cells(zf: zipfile.ZipFile, part: str, xml: str) -> dict[tuple[int, i
 
 
 def _set_application(parts: dict[str, bytes], names: list[str], added: list[tuple[str, bytes]]) -> None:
-    """把複本標成 penna 產生的，之後才能用 UpdateSpreadsheet 繼續改同一個輸出檔。"""
     tag = f"<Application>{UPDATE_APPLICATION}</Application>"
     if "docProps/app.xml" in names:
         app = parts["docProps/app.xml"].decode("utf-8")
@@ -355,7 +347,6 @@ def _recalculate_on_open(parts: dict[str, bytes], names: list[str], removed: set
 
 
 def _group(cells, append) -> dict[str, dict]:
-    """把參數整理成「工作表 → 要設定的格、要附加的列」，順便檢查形狀。"""
     plan: dict[str, dict] = {}
     if not isinstance(cells, list) or not isinstance(append, list):
         raise SpreadsheetError("cells and append must be lists")
@@ -383,7 +374,6 @@ def _group(cells, append) -> dict[str, dict]:
 
 
 def update_workbook(source: Path, target: Path, cells: list, append: list) -> list[str]:
-    """回傳每個工作表改了什麼。"""
     plan = _group(cells, append)
     with zipfile.ZipFile(source) as zf:
         infos = zf.infolist()
@@ -413,7 +403,7 @@ def update_workbook(source: Path, target: Path, cells: list, append: list) -> li
             sheet = _Sheet(zf.read(part).decode("utf-8"), name)
             locked = _locked_cells(zf, part, sheet.xml)
             touched: list[tuple[int, int]] = []
-            number_columns: dict[int, int] = {}   # 欄 → 寫進去的值需要的最小寬度
+            number_columns: dict[int, int] = {}
 
             def write(row: int, col: int, value) -> None:
                 ref = f"{_col_name(col)}{row}"
@@ -424,14 +414,14 @@ def update_workbook(source: Path, target: Path, cells: list, append: list) -> li
                     raise SpreadsheetError(f"{name}!{ref} is part of a shared or array formula; "
                                            "write the result to another cell")
                 if old:
-                    style = sheet.style_at(row, col)   # 既有的格子保留自己的格式，和在 Excel 裡打字一樣
+                    style = sheet.style_at(row, col)
                 else:
                     style = sheet.style_above(row, col)
                     if styles.is_date(style) and _is_plain_number(value):
-                        style = None   # 日期欄下面的合計數字不要變成 1900 年的日期
+                        style = None
                     if _is_plain_number(value):
                         number_columns[col] = max(number_columns.get(col, 0), MIN_NUMBER_WIDTH)
-                if isinstance(value, str) and (date := _DATE.match(value)):   # 日期蓋過舊格子也要放得下
+                if isinstance(value, str) and (date := _DATE.match(value)):
                     need = MIN_DATETIME_WIDTH if date.group(4) else MIN_NUMBER_WIDTH
                     number_columns[col] = max(number_columns.get(col, 0), need)
                 sheet.put(row, col, _cell_xml(ref, value, style, styles))

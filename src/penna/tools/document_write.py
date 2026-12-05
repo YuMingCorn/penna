@@ -1,9 +1,3 @@
-"""WriteDocument：從標題、段落、清單與表格產生真正的 Word（.docx）檔。
-
-只寫 Word 開得起來的最小結構：document、styles、numbering 與 app.xml。和 WriteSpreadsheet 一樣，
-只覆寫自己產生、之後沒被 Word 另存過的檔案，所以不會蓋掉使用者的文件。
-"""
-
 from __future__ import annotations
 
 import math
@@ -24,7 +18,7 @@ _W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _BOLD = re.compile(r"\*\*(.+?)\*\*", re.S)
 _PAGE = '<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" ' \
-        'w:header="851" w:footer="992" w:gutter="0"/>'   # A4，四邊 2.54 公分
+        'w:header="851" w:footer="992" w:gutter="0"/>'
 _TEXT_WIDTH = 11906 - 2 * 1440
 
 
@@ -33,7 +27,6 @@ class DocumentWriteError(ValueError):
 
 
 def _runs(text: str, bold: bool = False) -> str:
-    """一段文字的 run：**粗體** 變成粗體，換行變成 <w:br/>。"""
     out, pos = [], 0
     clean = _XML_ILLEGAL.sub("", text)
     pieces = []
@@ -57,7 +50,6 @@ def _para(text: str, style: str | None = None, extra: str = "", bold: bool = Fal
 
 
 def _plain(value: float) -> bool:
-    """用一般小數顯示（不是科學記號）的數字：太大或太小時用科學記號（和 Excel 一樣），不展開成幾百位。"""
     return value == 0 or 1e-6 <= abs(value) < 1e15
 
 
@@ -65,7 +57,6 @@ MAX_PAD_DECIMALS = 6
 
 
 def _decimals(value) -> int:
-    """這個儲存格顯示的小數位數；不是一般小數時為 0。"""
     if isinstance(value, bool) or not isinstance(value, float) or not math.isfinite(value) or not _plain(value) \
             or value == 0:
         return 0
@@ -73,15 +64,13 @@ def _decimals(value) -> int:
 
 
 def _cell_text(value, decimals: int = 0) -> tuple[str, bool]:
-    """表格儲存格的文字，以及要不要靠右（數字靠右，和 Excel 一樣）。
-    decimals：這一欄最多的小數位數。只補零對齊（23,855.24 旁邊的 118,011.9 顯示成 118,011.90），從不四捨五入。"""
     if value is None:
         return "", False
     if isinstance(value, bool):
         return ("是" if value else "否"), False
     if isinstance(value, float) and not math.isfinite(value):
         raise DocumentWriteError(f"a table cell holds {value!r}; give a number or text")
-    if isinstance(value, float) and not _plain(value):   # 精確的科學記號：1e15 → 1e+15，1.5e300 → 1.5e+300
+    if isinstance(value, float) and not _plain(value):
         return f"{Decimal(repr(value)).normalize():e}", True
     if isinstance(value, (int, float)):
         text = f"{value:,}" if isinstance(value, int) else ("0" if value == 0 else f"{Decimal(repr(value)):,f}")
@@ -106,7 +95,6 @@ def _table(rows: list, header: bool, where: str) -> str:
            f'<w:tblLook w:val="04A0" w:firstRow="1" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" '
            f'w:noHBand="0" w:noVBand="1"/></w:tblPr><w:tblGrid>{grid}</w:tblGrid>']
     body = rows[1:] if header else rows
-    # 補零對齊只看 6 位以內的小數：0.30000000000000004 這種浮點誤差照原樣顯示，不讓整欄補到 17 位
     places = [max((d for r in body if c < len(r) and (d := _decimals(r[c])) <= MAX_PAD_DECIMALS), default=0)
               for c in range(cols)]
     for i, row in enumerate(rows):
@@ -142,7 +130,6 @@ def _reject_oversized_integers(blocks: list) -> None:
 
 
 def build_docx(path: Path, blocks: list, title: str = "") -> int:
-    """寫出 .docx，回傳區塊數。"""
     if not isinstance(blocks, list) or not blocks:
         raise DocumentWriteError("blocks must be a non-empty list")
     if len(blocks) > MAX_BLOCKS:
@@ -158,7 +145,7 @@ def build_docx(path: Path, blocks: list, title: str = "") -> int:
         kind = block.get("type")
         if kind == "heading":
             level = block.get("level", 1)
-            if type(level) is not int or level not in (1, 2, 3):   # 2.0 與 True 會變成不存在的樣式
+            if type(level) is not int or level not in (1, 2, 3):
                 raise DocumentWriteError(f"{where}: heading level must be 1, 2 or 3")
             body.append(_para(str(block.get("text", "")), f"Heading{level}"))
         elif kind == "paragraph":
@@ -166,7 +153,7 @@ def build_docx(path: Path, blocks: list, title: str = "") -> int:
         elif kind in ("bullets", "numbered"):
             if kind == "numbered":
                 numbered += 1
-            num_id = 1 if kind == "bullets" else numbered + 1   # 每個編號清單從 1 開始
+            num_id = 1 if kind == "bullets" else numbered + 1
             props = f'<w:numPr><w:ilvl w:val="0"/><w:numId w:val="{num_id}"/></w:numPr>'
             body += [_para(item, "ListParagraph", props) for item in _items(block, where)]
         elif kind == "table":

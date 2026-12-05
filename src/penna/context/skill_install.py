@@ -1,10 +1,3 @@
-"""安裝與移除別人寫的 Skill（roadmap A）。
-
-來源可以是本機資料夾、GitHub 簡寫（owner/repo）或任何 git 網址。來源裡每個含 SKILL.md 的資料夾
-都是一個 Skill；可以只裝指定名稱的幾個。裝到 <專案>/.agent/skills 或 ~/.agent/skills，名稱取 frontmatter
-的 name（沒有就用資料夾名）。不複製 .git；已存在的同名 Skill 要加 force 才覆蓋。
-"""
-
 from __future__ import annotations
 
 import os
@@ -27,18 +20,17 @@ _IGNORED_NAMES = shutil.ignore_patterns(".git", "__pycache__")
 
 
 def _ignored(directory: str, names: list[str]) -> set[str]:
-    """不複製 .git、__pycache__ 與符號連結：連結可能指向 Skill 外面的檔案（例如 ~/.ssh），複製後模型就讀得到。"""
     return set(_IGNORED_NAMES(directory, names)) | {n for n in names if Path(directory, n).is_symlink()}
 
 
 class SkillInstallError(RuntimeError):
-    """來源讀不到、git clone 失敗，或名稱不合法。"""
+    ...
 
 
 @dataclass
 class InstallReport:
     installed: list[str] = field(default_factory=list)
-    skipped: list[tuple[str, str]] = field(default_factory=list)   # (名稱, 原因)
+    skipped: list[tuple[str, str]] = field(default_factory=list)
 
 
 def valid_skill_name(name: str) -> bool:
@@ -46,7 +38,6 @@ def valid_skill_name(name: str) -> bool:
 
 
 def find_skill_dirs(root: Path) -> list[Path]:
-    """root 本身有 SKILL.md 就只有它；否則找底下所有含 SKILL.md 的資料夾（略過 .git 與巢狀在別的 Skill 裡的）。"""
     if (root / "SKILL.md").is_file():
         return [root]
     found: list[Path] = []
@@ -88,7 +79,6 @@ def _is_link(path: Path) -> bool:
 
 def _clear_readonly(func: Callable[..., Any], path: str,
                     exc: BaseException | tuple[type[BaseException], BaseException, TracebackType | None]) -> None:
-    """rmtree 的錯誤處理：只對「刪不掉」的唯讀檔取消唯讀後重試；其他錯誤照常丟出。"""
     if func not in (os.unlink, os.remove, os.rmdir):
         raise exc[1] if isinstance(exc, tuple) else exc
     os.chmod(path, stat.S_IWRITE)
@@ -96,13 +86,11 @@ def _clear_readonly(func: Callable[..., Any], path: str,
 
 
 def _remove(path: Path) -> None:
-    """刪掉 path：連結（symlink、Windows junction）只拿掉連結本身，不碰它指向的內容；
-    資料夾裡的唯讀檔先取消唯讀再刪；一般檔案直接刪。不存在就什麼都不做。"""
     if _is_link(path):
         try:
             path.unlink()
         except OSError:
-            os.rmdir(path)   # Windows 的資料夾連結與 junction
+            os.rmdir(path)
     elif path.is_dir():
         try:
             if sys.version_info >= (3, 12):
@@ -112,14 +100,12 @@ def _remove(path: Path) -> None:
         except OSError:
             if not path.exists():
                 raise
-            os.rmdir(path)   # Python 3.11 不認得 junction，rmtree 會拒絕；junction 用 rmdir 拿掉
+            os.rmdir(path)
     elif path.exists():
         path.unlink()
 
 
 def _replace_tree(src: Path, target: Path) -> None:
-    """先完整複製到旁邊的暫存資料夾再換上：複製中途失敗時，舊版仍完整留著。
-    換上之後清不掉舊版不算安裝失敗，下次安裝會再清一次。"""
     staging = target.with_name(f".{target.name}.installing")
     retired = target.with_name(f".{target.name}.old")
     _remove(staging)
@@ -170,7 +156,6 @@ def _install_from(root: Path, dest: Path, only: set[str], force: bool) -> Instal
 
 
 def install_skills(source: str, dest: Path, *, only: Iterable[str] = (), force: bool = False) -> InstallReport:
-    """從 source 安裝 Skill 到 dest；回傳裝了哪些、略過哪些與原因。"""
     wanted = {n.strip() for n in only if n.strip()}
     local = Path(source).expanduser()
     if local.is_dir():
@@ -182,11 +167,10 @@ def install_skills(source: str, dest: Path, *, only: Iterable[str] = (), force: 
 
 
 def remove_skill(name: str, dest: Path) -> bool:
-    """刪掉 dest/<name>；名稱不合法丟 SkillInstallError，不存在回傳 False。"""
     if not valid_skill_name(name):
         raise SkillInstallError(f"不合法的 Skill 名稱 {name!r}")
     target = dest / name
     if not (target / "SKILL.md").is_file():
         return False
-    _remove(target)   # target 是連結時只拿掉連結，不刪它指向的資料夾
+    _remove(target)
     return True

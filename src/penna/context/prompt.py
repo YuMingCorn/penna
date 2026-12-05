@@ -1,5 +1,3 @@
-"""系統提示。專案說明檔（.agent/AGENTS.md / AGENTS.md / agent.md）、Skill 描述、記憶索引都經由 extra 拼進來。"""
-
 from __future__ import annotations
 
 import platform
@@ -49,9 +47,6 @@ Guidelines:
 PROFILES = {"coding": BASE, "office": OFFICE}
 
 
-# 語言區塊獨立於 BASE：BASE 保持英文原文（英文指令對模型服從度較高），
-# 需要指定回覆語言時只追加這個區塊，不動到原有提示。它只管回覆給使用者的語言，不管模型內部怎麼推理：
-# 要求用某種語言推理會拉長推理、也會讓小模型的工具呼叫變差。
 LANGUAGE_TEMPLATE = """<language>
 - Reply to the user in {language}. Do not switch to English just because the tools, code and
   system messages are in English.
@@ -63,7 +58,6 @@ LANGUAGE_TEMPLATE = """<language>
 
 
 def language_block(language: str) -> str:
-    """language 留空 = 不加語言區塊（完全保持原有提示）。"""
     language = (language or "").strip()
     return LANGUAGE_TEMPLATE.format(language=language) if language else ""
 
@@ -87,7 +81,6 @@ def platform_name() -> str:
 
 
 def shell_guidance(shell: Shell) -> str:
-    """依 Bash 工具實際使用的 shell 告訴模型該用什麼語法（Windows 上最常見的錯誤來源）。"""
     if shell.kind == "powershell" and shell.is_pwsh7:
         return ("The Bash tool actually runs PowerShell 7 (pwsh), not bash." + _PS_COMMON +
                 "\n- Chain commands with ; or && / || (supported in PowerShell 7).")
@@ -108,8 +101,6 @@ def shell_guidance(shell: Shell) -> str:
 
 
 def mode_blocks(mode: str) -> list[tuple[str, str]]:
-    """權限模式的區塊（模式名稱，plan／auto 另加提示）。/mode 會改它們，所以一律放在系統訊息的最尾端：
-    本機伺服器的 KV cache 靠前綴比對，這段以前的位元組不變，切換模式只需要重算尾巴。"""
     blocks = [("權限模式", f"Permission mode: {mode}")]
     if mode == "plan":
         blocks.append(("plan 模式提示", "You are in PLAN MODE: only read-only tools work. Investigate, then present a plan "
@@ -134,9 +125,6 @@ def calculation_python() -> str | None:
 def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None,
                   language: str | None = None, profile: str = "coding",
                   with_mode: bool = True) -> list[tuple[str, str]]:
-    """系統提示拆成 (區塊名稱, 文字)，給 /context 逐區塊估 token。
-    Agent 把它們用空行串成系統訊息。
-    with_mode=False：不含權限模式區塊。Agent 還要在後面接專案上下文與工具目錄，模式區塊由它放到最後。"""
     shell = shell or current_shell()
     language = DEFAULT_LANGUAGE if language is None else language
     python = calculation_python() if profile == "office" else None

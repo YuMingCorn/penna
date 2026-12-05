@@ -1,5 +1,3 @@
-"""WebFetch：抓網址、把 HTML 轉成純文字。"""
-
 from __future__ import annotations
 
 import re

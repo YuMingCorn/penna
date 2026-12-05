@@ -1,11 +1,3 @@
-"""最小的 MCP stdio / Streamable HTTP client（JSON-RPC 2.0，純 Python、asyncio）。
-
-傳輸：stdio 子行程（每則訊息一行 JSON）或 Streamable HTTP POST（JSON / SSE 回應）。
-流程：initialize → notifications/initialized → tools/list → tools/call … → close()。
-mcp_tools_from_client() 把伺服器的每個工具包成延遲載入（defer=True）的 Tool，
-名稱為 mcp__<server>__<tool>，需經 ToolSearch 啟用後才送給模型。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -113,11 +105,11 @@ class MCPClient(_MCPBaseClient):
                  env: dict[str, str] | None = None, timeout: float = 30.0,
                  cwd: str | Path | None = None, close_grace: float = 5.0, child_env: ChildEnv | None = None):
         super().__init__(name, timeout=timeout)
-        self.close_grace = close_grace   # close() 關掉 stdin 後等伺服器自己結束的秒數
+        self.close_grace = close_grace
         self.command = command
         self.args = list(args)
         self.env = env
-        self.child_env = child_env if child_env is not None else ChildEnv()   # 子行程環境變數的規則（金鑰不外傳）
+        self.child_env = child_env if child_env is not None else ChildEnv()
         self.cwd = str(cwd) if cwd is not None else None
         self._proc: asyncio.subprocess.Process | None = None
         self._tree: ProcessTree | None = None
@@ -132,7 +124,6 @@ class MCPClient(_MCPBaseClient):
         # 必須沿用目前環境：Windows 上缺 SYSTEMROOT 等變數時子行程（例如 Python）無法啟動；
         # 但 .env 帶進來的金鑰不傳給伺服器（伺服器設定檔裡宣告的 env 照常疊上去）
         env = {**self.child_env.build(), **(self.env or {})}
-        # 伺服器自己啟動的行程（npx、uvx 的子行程）也要跟著結束，所以用 spawn_tree
         self._proc, self._tree = await spawn_tree(
             self.command, *self.args,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -186,9 +177,9 @@ class MCPClient(_MCPBaseClient):
         try:
             await _wait_exit(proc, self.close_grace)
         finally:
-            tree.kill()   # 伺服器自己結束了也要殺：它留下的孫行程還在
+            tree.kill()
         try:
-            await asyncio.wait_for(proc.communicate(), 5.0)   # 後代都死了：讀到 stdout EOF、關掉管線；不然結束時會留下未關閉的 transport
+            await asyncio.wait_for(proc.communicate(), 5.0)
         except asyncio.TimeoutError:
             pass
 
@@ -202,11 +193,10 @@ def _result_to_output(result: dict) -> ToolOutput:
             parts.append(f"[{item.get('type', 'unknown')} content]")
     if not parts and "structuredContent" in result:
         parts.append(json.dumps(result["structuredContent"], ensure_ascii=False))
-    return ToolOutput("\n".join(parts), is_error=bool(result.get("isError")))   # 過長時由執行器保留頭尾
+    return ToolOutput("\n".join(parts), is_error=bool(result.get("isError")))
 
 
 async def mcp_tools_from_client(client: _MCPBaseClient) -> list[Tool]:
-    """列出 client 的工具並包成延遲載入的 Tool。client 需已 initialize。"""
     out = []
     for spec in await client.list_tools():
         tool_name = spec["name"]
@@ -217,21 +207,18 @@ async def mcp_tools_from_client(client: _MCPBaseClient) -> list[Tool]:
             except MCPError as e:
                 return ToolOutput(f"Error: {e}", is_error=True)
 
-        annotations = spec.get("annotations")   # 伺服器自己宣告的提示：只認布林 true，字串 "true" 之類不算
+        annotations = spec.get("annotations")
         read_only = isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
         out.append(Tool(
             name=f"{MCP_TOOL_PREFIX}{client.name}__{tool_name}",
             description=spec.get("description") or f"MCP tool {tool_name} from {client.name}",
             parameters=spec.get("inputSchema") or {"type": "object", "properties": {}},
             run=run, kind="other", read_only=read_only, defer=True,
-            # 伺服器自己的請求逾時（設定的 timeout）再加一點餘裕，讓 MCPError 先回來；不超過工具的時間上限
             timeout_s=min(MAX_TOOL_TIMEOUT, client.timeout + 10)))
     return out
 
 
 class MCPHttpClient(_MCPBaseClient):
-    """MCP Streamable HTTP client（JSON-RPC 2.0 over HTTP POST，支援 JSON 與 SSE 回應）。"""
-
     def __init__(self, name: str, url: str, headers: dict[str, str] | None = None, timeout: float = 30.0):
         super().__init__(name, timeout=timeout)
         self.url = url.strip()
@@ -261,7 +248,6 @@ class MCPHttpClient(_MCPBaseClient):
 
     def _parse_body(self, content_type: str, text: str, rid: int) -> dict:
         if "text/event-stream" in content_type.lower():
-            # 依 SSE 規範合併同一事件的多行 data:，以空行切分事件
             blocks = text.replace("\r\n", "\n").replace("\r", "\n").split("\n\n")
             for block in blocks:
                 data_lines = [ln[5:].lstrip() for ln in block.split("\n") if ln.startswith("data:")]
@@ -334,8 +320,6 @@ class MCPServerStatus:
 
 
 class MCPManager:
-    """管理多個設定好的 stdio 或 Streamable HTTP MCP 伺服器生命週期與延遲工具註冊。"""
-
     def __init__(self, configs: dict[str, dict] | None = None, *, workdir: Path | None = None,
                  child_env: ChildEnv | None = None) -> None:
         self.configs: dict[str, dict] = dict(configs or {})

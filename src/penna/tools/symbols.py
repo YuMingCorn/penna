@@ -1,9 +1,3 @@
-"""AST Symbol Outline and token-budgeted RepoMap tools.
-
-Pure-Python AST extraction for `.py` files with clean regex fallbacks for
-`.js`, `.jsx`, `.ts`, `.tsx`, `.go`, and `.rs`.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -282,7 +276,6 @@ def _extract_rust_symbols(text: str) -> list[Symbol]:
 
 
 def extract_symbols(path: Path) -> list[Symbol]:
-    """Extract classes, methods, and functions from a source file."""
     p = Path(path)
     ext = p.suffix.lower()
     if ext not in SUPPORTED_EXTS or not p.is_file():
@@ -300,7 +293,7 @@ def extract_symbols(path: Path) -> list[Symbol]:
         return _extract_js_ts_symbols(text)
     if ext == ".go":
         return _extract_go_symbols(text)
-    return _extract_rust_symbols(text)   # SUPPORTED_EXTS 只剩 .rs
+    return _extract_rust_symbols(text)
 
 
 def format_symbols(symbols: list[Symbol]) -> str:
@@ -321,7 +314,7 @@ def _symbol_outline(args: dict, ctx: ToolContext) -> str:
     if not syms:
         return f"{_rel(ctx.workdir, p)}: (no symbols found)"
     header = f"{_rel(ctx.workdir, p)} ({len(syms)} symbols):"
-    return f"{header}\n{format_symbols(syms)}"   # 過長時由執行器保留頭尾（tool.max_output）
+    return f"{header}\n{format_symbols(syms)}"
 
 
 def _walk_source_files(base: Path, denied: Callable[[Path], bool] | None = None) -> list[Path]:

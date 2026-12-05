@@ -42,7 +42,6 @@ if sys.platform == "win32":
             _kernel32.CloseHandle(handle)
 else:
     def _process_gone(pid: int) -> bool:
-        """確定該程序已不存在才回 True；拿不準（沒權限、查詢失敗）一律當作還活著。Windows 上不能用 os.kill(pid, 0)，它會終止程序。"""
         if pid <= 0:
             return False
         try:
