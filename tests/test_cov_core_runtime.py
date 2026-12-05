@@ -197,7 +197,7 @@ def test_model_helpers_edge_cases():
     with pytest.raises(ValueError):
         repair_tool_json("not json at all")
 
-    # extract_inline_tool_calls skips bad JSON, missing name, non-dict args
+    # extract_inline_tool_calls keeps bad JSON, a missing name and non-object args as calls the executor rejects
     text = (
         "<tool_call>not json</tool_call>"
         "<tool_call>{\"arguments\": {}}</tool_call>"
@@ -205,7 +205,8 @@ def test_model_helpers_edge_cases():
         "<tool_call>{\"name\": \"Glob\", \"arguments\": 123}</tool_call>"
     )
     calls = extract_inline_tool_calls(text)
-    assert calls == [("Read", {}), ("Glob", {})]
+    assert calls == [("tool_call", "not json"), ("tool_call", '{"arguments": {}}'),
+                     ("Read", "bad json"), ("Glob", "123")]
 
     # context_from_show：num_ctx 是實際設定，model_info 只是訓練上限
     from penna.model.dialect import context_from_show

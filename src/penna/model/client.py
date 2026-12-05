@@ -178,31 +178,39 @@ def repair_tool_json(raw: str) -> dict[str, Any]:
     raise last_err or ValueError("arguments must be a JSON object")
 
 
-def extract_inline_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
-    """當本機模型把工具呼叫印在文字中的 <tool_call>...</tool_call> 區塊時，抽出 (name, args)。"""
+UNNAMED_INLINE_CALL = "tool_call"
+_INLINE_NAME_RX = re.compile(r'"name"\s*:\s*"([^"\\]{1,64})"')
+
+
+def _inline_arguments_text(arguments: Any) -> str:
+    if arguments is None:
+        return "{}"
+    if isinstance(arguments, str):
+        try:
+            return json.dumps(repair_tool_json(arguments), ensure_ascii=False)
+        except (json.JSONDecodeError, ValueError):
+            return arguments
+    return json.dumps(arguments, ensure_ascii=False)
+
+
+def extract_inline_tool_calls(text: str) -> list[tuple[str, str]]:
+    """當本機模型把工具呼叫印在文字中的 <tool_call>...</tool_call> 區塊時，抽出 (name, 參數的 JSON 文字)。壞掉的區塊參數維持原文。"""
     if "<tool_call>" not in (text or "").lower():
         return []
-    out: list[tuple[str, dict[str, Any]]] = []
+    out: list[tuple[str, str]] = []
     for match in _INLINE_TOOL_CALL_RX.finditer(text):
         body = match.group(1).strip()
         try:
             obj = repair_tool_json(body)
         except (json.JSONDecodeError, ValueError):
+            named = _INLINE_NAME_RX.search(body)
+            out.append((named[1] if named else UNNAMED_INLINE_CALL, body))
             continue
         name = str(obj.get("name") or "").strip()
         if not name:
+            out.append((UNNAMED_INLINE_CALL, body))
             continue
-        raw_args = obj.get("arguments") if "arguments" in obj else obj.get("parameters", {})
-        if isinstance(raw_args, str):
-            try:
-                args = repair_tool_json(raw_args)
-            except (json.JSONDecodeError, ValueError):
-                args = {}
-        elif isinstance(raw_args, dict):
-            args = raw_args
-        else:
-            args = {}
-        out.append((name, args))
+        out.append((name, _inline_arguments_text(obj["arguments"] if "arguments" in obj else obj.get("parameters"))))
     return out
 
 
@@ -733,7 +741,7 @@ class OpenAIModel:
             for idx, (cname, cargs) in enumerate(inline_calls):
                 cid = f"call_{uuid.uuid4().hex[:12]}"
                 yield ToolCallStart(index=idx, id=cid, name=cname)
-                yield ToolCallArgsDelta(index=idx, text=json.dumps(cargs, ensure_ascii=False))
+                yield ToolCallArgsDelta(index=idx, text=cargs)
 
 
 def _usage_event(u: dict[str, Any], cache_n: int | None) -> Usage:

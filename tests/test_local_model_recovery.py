@@ -73,8 +73,8 @@ def test_extract_inline_tool_calls():
     )
     calls = extract_inline_tool_calls(text)
     assert calls == [
-        ("Read", {"file_path": "a.py"}),
-        ("Glob", {"pattern": "*.py"}),
+        ("Read", '{"file_path": "a.py"}'),
+        ("Glob", '{"pattern": "*.py"}'),
     ]
     assert extract_inline_tool_calls("plain text with no tags") == []
 
