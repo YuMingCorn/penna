@@ -241,7 +241,6 @@ def agent_tool(max_turns: int = 50) -> Tool:
         "across many files, or do a self-contained change), and get back only its final report. Use it to keep "
         "your own context small. The subagent cannot see this conversation, so the prompt must contain every "
         "detail it needs. Several Agent calls in one turn run in parallel, a limited number at a time. "
-        "Subagents may launch their own subagents up to a fixed nesting depth. "
         "Set permission_mode to run the subagent under a stricter mode (e.g. 'plan' for read-only research).",
         obj({"description": {"type": "string", "description": "3-6 word summary shown to the user"},
              "prompt": {"type": "string", "description": "Complete, self-contained task for the subagent"},

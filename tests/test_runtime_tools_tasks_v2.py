@@ -445,7 +445,7 @@ async def test_agent_recursion_depth_0_1_2_blocked_at_max_depth(tmp_path):
     deep = make_agent(tmp_path, FakeModel(), depth=2, max_depth=2)
     out = await agent_tool().run({"description": "x", "prompt": "y"},
                                  ToolContext(workdir=tmp_path, agent_name="lead", jobs=deep.services.jobs, agent=deep))
-    assert out.is_error and "depth limit" in out.content
+    assert out.is_error and "depth limit" in out.content and "do this task yourself" in out.content
 
 
 def test_child_permission_mode_only_tightens():

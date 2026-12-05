@@ -357,7 +357,7 @@ type: user | feedback | project | reference
 ---
 2. Add one line to `MEMORY.md` in the same directory: `- [Title](file.md) — one-line hook`, under 150 characters. MEMORY.md is only an index: it has no frontmatter and never holds a memory itself.
 Before you write, look for an existing memory on the same topic (Glob, Grep, Read) and update it instead of creating a duplicate. Delete a memory, and its MEMORY.md line, when it turns out to be wrong or outdated.
-MEMORY.md is loaded into every conversation. Lines after the 200th, or past 25 KB, are cut."""
+MEMORY.md is loaded into every conversation."""
 
 _USE_TEXT = """\
 ## When to use memory
