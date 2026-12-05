@@ -133,14 +133,16 @@ def _append_record(path: Path, rec: dict[str, Any]) -> None:
 
 def _unanswered(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
     """(tool_call_id, 工具名稱)：assistant 發出、還沒有 tool 結果訊息的呼叫，依出現順序。"""
-    open_calls: dict[str, str] = {}
+    open_calls: list[tuple[str, str]] = []
     for m in messages:
         if m.get("role") == "assistant":
-            for tc in m.get("tool_calls") or []:
-                open_calls[tc["id"]] = str((tc.get("function") or {}).get("name") or "")
+            open_calls += [(tc["id"], str((tc.get("function") or {}).get("name") or "")) for tc in m.get("tool_calls") or []]
         elif m.get("role") == "tool":
-            open_calls.pop(m.get("tool_call_id"), None)
-    return list(open_calls.items())
+            newest_first = reversed(range(len(open_calls)))
+            answered = next((i for i in newest_first if open_calls[i][0] == m.get("tool_call_id")), None)
+            if answered is not None:
+                del open_calls[answered]
+    return open_calls
 
 
 class Session:

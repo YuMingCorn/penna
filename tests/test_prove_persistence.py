@@ -188,6 +188,15 @@ def test_every_persisted_event_survives_the_session_file_unchanged(cls, tmp_path
     assert event.to_dict()["type"] == cls.type
 
 
+def test_every_call_of_one_message_that_shares_an_id_gets_its_own_result_on_load(tmp_path):
+    session = Session.create(tmp_path, persist=True)
+    call = {"id": "call_0", "type": "function", "function": {"name": "Read", "arguments": "{}"}}
+    session.append({"role": "user", "content": "go"})
+    session.append({"role": "assistant", "content": "", "tool_calls": [call, call]})
+    roles = [m["role"] for m in Session.load(tmp_path, session.id).messages]
+    assert roles[:4] == ["user", "assistant", "tool", "tool"]
+
+
 @pytest.mark.parametrize("separator", LINE_SEPARATORS_OUTSIDE_JSON_ESCAPING, ids=lambda c: f"U+{ord(c):04X}")
 def test_a_message_containing_a_unicode_line_separator_survives_load(separator, tmp_path):
     session, expected = play(tmp_path, (("user", f"before{separator}after"), ("assistant", "ok")))
