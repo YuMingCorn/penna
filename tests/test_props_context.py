@@ -401,8 +401,6 @@ def test_only_calls_open_at_a_cancel_record_are_stopped_by_the_user_and_the_rest
             (i, i in stopped) for i in open_ids]
 
 
-@pytest.mark.xfail(strict=True, reason="session.py:112 splits a record at U+2028, U+2029 and U+0085 because "
-                                       "json.dumps(ensure_ascii=False) writes them raw; the message is dropped on load")
 @FIND_PROFILE
 @given(st.text(alphabet=st.sampled_from(["a", "b", " ", "\n", "\u2028", "\u2029", "\x85", "é"]), min_size=1,
                max_size=8))
@@ -428,8 +426,6 @@ def reused_id_history(draw: st.DrawFn) -> list[dict[str, Any]]:
     return messages
 
 
-@pytest.mark.xfail(strict=True, reason="session.py:135 counts a call as answered when any earlier tool message has "
-                                       "the same id, so a reused id (local models) gets no repair result")
 @FIND_PROFILE
 @given(reused_id_history())
 def test_repair_answers_every_tool_call_in_place_even_when_ids_are_reused(messages):

@@ -187,8 +187,6 @@ def test_one_byte_pieces_give_exactly_the_events_of_one_piece(plan, framing):
     assert run_pieces([data[i:i + 1] for i in range(len(data))]) == run_pieces([data])
 
 
-@pytest.mark.xfail(strict=True, reason="src/penna/model/client.py:125 aiter_lines splits a data line at a raw U+0085, "
-                                       "U+2028 or U+2029 inside a JSON string, so json.loads fails")
 @PROPS
 @given(prefix=PIECE, separator=st.sampled_from(["\x85", " ", " "]), suffix=PIECE)
 @example(prefix="a", separator=" ", suffix="b")

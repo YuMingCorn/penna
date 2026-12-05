@@ -8,7 +8,7 @@ import pytest
 
 from penna.context.compact import collect_kept
 from penna.context.memory import _extract_json
-from penna.model.client import OpenAIModel, _error_message, extract_inline_tool_calls, repair_tool_json
+from penna.model.client import UNNAMED_INLINE_CALL, OpenAIModel, _error_message, extract_inline_tool_calls, repair_tool_json
 from penna.runtime import events as ev
 from penna.runtime.hooks import _loads_object
 from penna.runtime.loop import query
@@ -40,8 +40,9 @@ def test_repair_tool_json_reports_a_deeply_nested_string_as_a_value_error(raw):
         repair_tool_json(raw)
 
 
-def test_an_inline_tool_call_with_deeply_nested_arguments_is_skipped():
-    assert extract_inline_tool_calls(f"<tool_call>{DEEP_ARGUMENTS}</tool_call>") == []
+def test_an_inline_tool_call_with_deeply_nested_arguments_comes_back_unparsed_for_an_error_reply():
+    assert extract_inline_tool_calls(f"<tool_call>{DEEP_ARGUMENTS}</tool_call>") == [
+        (UNNAMED_INLINE_CALL, DEEP_ARGUMENTS.strip())]
 
 
 @pytest.mark.parametrize("data", ["{not json", DEEP_ARRAY], ids=["malformed", "deeply_nested"])

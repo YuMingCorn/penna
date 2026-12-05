@@ -57,9 +57,6 @@ def test_one_character_pieces_split_think_tags_like_one_piece(pairs, tail, stray
     assert split_stream(raw, list(range(len(raw)))) == (text, thinking)
 
 
-@pytest.mark.xfail(strict=True, reason="src/penna/model/thinking.py:21 looks for an opening tag before a stray closing "
-                                       "tag, so a stray </think> followed by a <think> block in one piece is kept as text "
-                                       "but is dropped when it arrives in a piece of its own")
 @PROPS
 @given(visible=SEGMENT_CHARS, hidden=SEGMENT_CHARS, cuts=st.lists(st.integers(0, 10**6), max_size=6))
 @example(visible="ab", hidden="x", cuts=[])

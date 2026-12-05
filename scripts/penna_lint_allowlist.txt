@@ -16,7 +16,6 @@ src/penna/tools/shell.py:PL003:collect|asyncio.wait_for(_exited(proc), timeout)
 
 # PL006 json-flag-by-truthiness: F1/F2 in the web /answer handler are real (the string "false" allows and is remembered); the security lane fixes them, then delete these two entries.
 # model/client.py _sse_chunks tests chunk.get("error") for presence, not as a yes/no flag; an `is not None` test retires it.
-src/penna/model/client.py:PL006:_sse_chunks|chunk.get("error")
 
 # PL007 int-on-wire-digits: F5, Content-Length parsed with int() accepts 1_0, +5 and non-ASCII digits; the security lane fixes it, then delete this entry.
 
@@ -36,24 +35,12 @@ src/penna/cli/web.py:PL009:WebApp._download|path.is_file()
 # PL012 json-decode-only-catches-value-error: baseline, not reviewed one by one. cli/web.py (request body) and runtime/executor.py _strict_args (model-sent arguments) take untrusted text and are the likely real bugs, because deeply nested JSON raises RecursionError; the rest read local files. Retire by catching (ValueError, RecursionError).
 src/penna/cli/history.py:PL012:PennaHistory._scan|json.loads(line)
 src/penna/cli/views.py:PL012:collect_stats|json.loads(line)
-src/penna/context/compact.py:PL012:_tool_args|json.loads(raw)
 src/penna/context/config.py:PL012:ConfigSpec.coerce|json.loads(raw)
-src/penna/context/memory.py:PL012:_extract_json|json.loads(s)
-src/penna/context/memory.py:PL012:_extract_json|json.loads(s[a:b + 1])
 src/penna/context/session.py:PL012:_read_records|json.loads(line)
 src/penna/context/skill_usage.py:PL012:read_totals|json.loads(line)
-src/penna/model/client.py:PL012:OpenAIModel.create_context_model|json.loads(line)
-src/penna/model/client.py:PL012:repair_tool_json|json.loads(cand)
-src/penna/model/client.py:PL012:repair_tool_json|json.loads(parsed)
 src/penna/permission/trust.py:PL012:TrustStore._read|json.loads(self.path.read_text(encoding="utf-8-sig"))
-src/penna/runtime/executor.py:PL012:_strict_args|json.loads(raw_args or "{}")
-src/penna/runtime/hooks.py:PL012:_loads_object|json.loads(text)
 src/penna/runtime/trace.py:PL012:_read_from|json.loads(line)
 src/penna/tools/ask_user.py:PL012:result_summary|json.loads(output.content if isinstance(output, ToolOutput) else str(output))
-src/penna/tools/files.py:PL012:_syntax_diagnostic|json.loads(clean)
-src/penna/tools/mcp.py:PL012:MCPClient._read_response|json.loads(line)
-src/penna/tools/mcp.py:PL012:MCPHttpClient._parse_body|json.loads(raw)
-src/penna/tools/mcp.py:PL012:MCPHttpClient._parse_body|json.loads(text)
 
 # PL013 elapsed-time-from-monotonic: baseline, not reviewed one by one. The cli/screen.py lines are UI throttles where a 15.6 ms tick does not matter; retire the others with time.perf_counter().
 src/penna/cli/screen.py:PL013:FullScreen._busy|time.monotonic() - self._last_write
@@ -69,18 +56,12 @@ src/penna/context/prompt.py:PL015:calculation_python|shutil.which("python")
 src/penna/tools/files.py:PL015:_grep|shutil.which("rg")
 
 # PL016 unicode-line-split-on-protocol-data: context/session.py (C1) and model/client.py (C4, two SSE streams) are the confirmed ones (prove lane); skill_usage, trace, views and mcp parse JSONL or SSE the same way. Retire each by splitting on a newline only.
-src/penna/cli/views.py:PL016:collect_stats|path.read_text(encoding="utf-8", errors="replace").splitlines()
-src/penna/context/session.py:PL016:_read_records|data.decode("utf-8", errors="replace").splitlines()
 src/penna/context/skill_usage.py:PL016:read_totals|text.splitlines()
-src/penna/model/client.py:PL016:OpenAIModel.create_context_model|r.aiter_lines()
-src/penna/model/client.py:PL016:_sse_chunks|resp.aiter_lines()
 src/penna/runtime/trace.py:PL016:_read_from|data.splitlines()
-src/penna/tools/mcp.py:PL016:MCPHttpClient._parse_body|block.splitlines()
 
 # PL017 strict-utf-8-write-of-raw-json: session.py (C3) and the web and MCP stream writers carry model text; settings.py, trust.py and task/store.py write local state and rarely meet a lone surrogate. Retire with errors="replace".
 src/penna/cli/web.py:PL017:WebApp._ask.emit|(json.dumps(data, ensure_ascii=False, default=str) + "\n").encode("utf-8")
 src/penna/cli/web.py:PL017:send|json.dumps(data, ensure_ascii=False).encode("utf-8")
-src/penna/context/session.py:PL017:_append_record|f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 src/penna/permission/trust.py:PL017:TrustStore._write|tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 src/penna/task/store.py:PL017:TaskStore._write|tmp.write_text(json.dumps(asdict(task), ensure_ascii=False, indent=2), encoding="utf-8")
 src/penna/tools/mcp.py:PL017:MCPClient._send|(json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
