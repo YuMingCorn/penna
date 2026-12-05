@@ -187,7 +187,7 @@ class TaskStore:
             raise TaskError("subject 不能是空的")
         if isolation not in ISOLATIONS:
             raise TaskError(f"isolation 必須是 {' / '.join(ISOLATIONS)}")
-        blocked = [str(b).lstrip("#") for b in blocked_by or []]
+        blocked = list(dict.fromkeys(str(b).lstrip("#") for b in blocked_by or []))
         with self._locked():
             tasks = {t.id: t for t in self._all()}
             task = Task(id="?", subject=subject.strip(), description=description, blockedBy=blocked,
@@ -211,7 +211,7 @@ class TaskStore:
             old, old_owner = t.status, t.owner
             if add_blocked_by or remove_blocked_by:
                 new_blocked = [b for b in t.blockedBy if b not in {str(x).lstrip("#") for x in remove_blocked_by or []}]
-                new_blocked += [str(b).lstrip("#") for b in add_blocked_by or [] if str(b).lstrip("#") not in new_blocked]
+                new_blocked = list(dict.fromkeys(new_blocked + [str(b).lstrip("#") for b in add_blocked_by or []]))
                 self._check_graph(task_id, new_blocked, tasks)
                 effective_status = status if status is not None else old
                 if effective_status == "in_progress":

@@ -196,8 +196,6 @@ def test_task_store_invariants_hold_in_every_state_reachable_within_the_depth_bo
     assert explore() == {}
 
 
-@pytest.mark.xfail(strict=True, reason="TaskStore.create and TaskStore.update keep repeated ids in blockedBy "
-                                       "(task/store.py:182, 205-206): the dependency list is a set")
 @pytest.mark.parametrize("how", ["create", "update"])
 def test_blocked_by_never_holds_the_same_task_twice(how, tmp_path):
     store = TaskStore.for_workdir(tmp_path)
@@ -207,4 +205,4 @@ def test_blocked_by_never_holds_the_same_task_twice(how, tmp_path):
     else:
         store.create("dependent")
         task, _ = store.update("2", add_blocked_by=["1", "1"])
-    assert len(set(task.blockedBy)) == len(task.blockedBy)
+    assert task.blockedBy == ["1"]
