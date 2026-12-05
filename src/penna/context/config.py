@@ -113,14 +113,43 @@ _SECRET_NAME = re.compile(r"KEY|TOKEN(?!S)|SECRET|PASSWORD|PASSWD|CREDENTIAL", r
 _MIN_CREDENTIAL_CHARS = 8   # 太短的值（例如 "local"、"none"）不算金鑰，避免誤刪同值的一般變數
 
 
+PROJECT_ENV_DENIED_NAMES = frozenset({
+    "AGENT_TRUST", "AGENT_WORKDIR", "AGENT_MODE", "PENNA_HOME", "PENNA_SHELL", "PENNA_BROWSER_PATH",
+    "BASH_ENV", "ENV", "PROMPT_COMMAND", "PS4", "SHELLOPTS", "BASHOPTS", "ZDOTDIR",
+    "NODE_OPTIONS", "NODE_PATH", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB",
+    "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS",
+})
+PROJECT_ENV_DENIED_PREFIXES = ("GIT_", "LD_", "DYLD_", "XDG_", "PYTHON")
+
+
+def is_project_env_denied(name: str) -> bool:
+    upper = name.upper()
+    return upper in PROJECT_ENV_DENIED_NAMES or upper.startswith(PROJECT_ENV_DENIED_PREFIXES)
+
+
 class LoadedEnv(NamedTuple):
     files: list[str]    # 實際載入的 .env 檔案路徑
     names: set[str]     # 這次呼叫新加進 os.environ 的變數名稱（載入前不存在的）
     project_names: frozenset[str] = frozenset()   # 其中由專案資料夾的 .env（不是 ~/.penna 或套件目錄的）帶進來的
+    ignored_names: frozenset[str] = frozenset()
 
 
 def _same_file(a: str, b: str) -> bool:
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _load_project_env(path: str) -> frozenset[str]:
+    from dotenv import dotenv_values
+
+    ignored: set[str] = set()
+    for name, value in dotenv_values(path, interpolate=False).items():
+        if value is None or name in os.environ:
+            continue
+        if is_project_env_denied(name):
+            ignored.add(name)
+        else:
+            os.environ[name] = value
+    return frozenset(ignored)
 
 
 def load_env() -> LoadedEnv:
@@ -128,7 +157,8 @@ def load_env() -> LoadedEnv:
     優先順序：真實環境變數 > 目前目錄往上找到的 .env > ~/.penna/.env > 套件目錄的 .env。
     變數名稱由呼叫端交給 ChildEnv.dotenv_names，ChildEnv.build() 靠它不讓子程序拿到 .env 裡的金鑰。
     project_names 是專案 .env 單獨帶進來的名稱：專案資料夾來路不明，有些設定（記憶資料夾的位置）不能聽它的。
-    名稱若專案 .env 與 ~/.penna/.env 都有，先載入的專案 .env 勝出，所以算專案的（寧可忽略，不採信）。"""
+    名稱若專案 .env 與 ~/.penna/.env 都有，先載入的專案 .env 勝出，所以算專案的（寧可忽略，不採信）。
+    專案 .env 的 is_project_env_denied 名稱不載入，記在 ignored_names。"""
     try:
         from dotenv import find_dotenv, load_dotenv
     except ImportError:
@@ -136,16 +166,19 @@ def load_env() -> LoadedEnv:
     before = set(os.environ)
     loaded: list[str] = []
     project: set[str] = set()
+    ignored: frozenset[str] = frozenset()
     package_env = str(Path(__file__).resolve().parents[1] / ".env")
     first = find_dotenv(usecwd=True)
     for path in (first, str(user_env_path()), package_env):
         if path and Path(path).is_file() and path not in loaded:
             seen = set(os.environ)
-            load_dotenv(path, override=False)
             if path == first and not _same_file(path, str(user_env_path())) and not _same_file(path, package_env):
+                ignored = _load_project_env(path)
                 project |= set(os.environ) - seen
+            else:
+                load_dotenv(path, override=False)
             loaded.append(path)
-    return LoadedEnv(loaded, set(os.environ) - before, frozenset(project))
+    return LoadedEnv(loaded, set(os.environ) - before, frozenset(project), ignored)
 
 
 @dataclass
