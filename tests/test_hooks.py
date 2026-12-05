@@ -1,4 +1,4 @@
-"""HookDispatcher：五個生命週期點（before_tool / after_tool / after_edit / on_stop / on_error）、設定檔載入、
+"""HookDispatcher：六個生命週期點（before_tool / after_tool / after_edit / on_stop / on_error / on_permission_denied）、設定檔載入、
 合併規則、四種執行類型（command / http / prompt / python）、上限，以及接到 agent 迴圈的行為。"""
 
 from __future__ import annotations
@@ -88,8 +88,8 @@ def assert_common_payload(p: dict, event: str, o: HookOrigin, workdir: Path) -> 
 
 # ---- 事件、類型與執行器登錄表 -------------------------------------------------------
 
-def test_five_events_three_configurable_types_and_four_executors():
-    assert HOOK_EVENTS == ("before_tool", "after_tool", "after_edit", "on_stop", "on_error")
+def test_six_events_three_configurable_types_and_four_executors():
+    assert HOOK_EVENTS == ("before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied")
     assert HOOK_TYPES == ("command", "prompt", "http")          # agent 已移除；python 只給程式內部用
     assert set(EXECUTORS) == {"python", "command", "prompt", "http"}
 
@@ -103,7 +103,7 @@ async def test_before_tool_payload_and_only_that_event_fires(tmp_path):
     o = HookOrigin(Session.create(tmp_path), "sub1", depth=2)
     gate, ran = await d.before_tool(o, "Bash", {"command": "ls"})
     assert {e: len(v) for e, v in seen.items()} == {"before_tool": 1, "after_tool": 0, "after_edit": 0,
-                                                    "on_stop": 0, "on_error": 0}
+                                                    "on_stop": 0, "on_error": 0, "on_permission_denied": 0}
     [p] = seen["before_tool"]
     assert_common_payload(p, "before_tool", o, tmp_path)
     assert p["tool_name"] == "Bash" and p["tool_input"] == {"command": "ls"}
@@ -120,7 +120,7 @@ async def test_after_call_payloads_for_after_tool_after_edit_and_on_error(tmp_pa
     await d.after_call(o, tool_name="Write", tool_input=args, content="Wrote a.py", is_error=False, edited=True, turn=3)
     await d.after_call(o, tool_name="Write", tool_input=args, content="disk full", is_error=True, edited=True, turn=4)
     assert {e: len(v) for e, v in seen.items()} == {"before_tool": 0, "after_tool": 2, "after_edit": 1,
-                                                    "on_stop": 0, "on_error": 1}
+                                                    "on_stop": 0, "on_error": 1, "on_permission_denied": 0}
     ok, failed = seen["after_tool"]
     assert_common_payload(ok, "after_tool", o, tmp_path)
     assert ok["tool_name"] == "Write" and ok["tool_input"] == args and ok["turn"] == 3
@@ -179,7 +179,7 @@ def test_load_settings_accepts_five_events_and_three_types():
         "on_stop": [{"hooks": [{"type": "prompt", "prompt": "Done?"}]}],
         "on_error": [{"hooks": [{"type": "http", "url": "https://hooks.example/err"}]}],
     })])
-    assert d.errors == [] and d.count() == 8 and [d.count(e) for e in HOOK_EVENTS] == [4, 1, 1, 1, 1]
+    assert d.errors == [] and d.count() == 8 and [d.count(e) for e in HOOK_EVENTS] == [4, 1, 1, 1, 1, 0]
     before = [s for s in d.specs if s.event == "before_tool"]
     assert [s.kind for s in before] == ["command", "prompt", "http", "command"]
     assert all(s.matcher == "Bash" and s.source == "s.json" for s in before)

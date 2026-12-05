@@ -434,6 +434,10 @@ class StreamingToolExecutor:
             c.hook_context = gate.context if gate is not None else ""
             async for event in self._resolve(c, tool, d):
                 yield event
+            if c.decision[0] == "deny":   # 只在這裡通知一次；參數錯誤與斷路器拒絕不經過這裡，也不算權限拒絕
+                for e in await self.hooks.on_permission_denied(self.origin, tool_name=c.name, tool_input=c.args or {},
+                                                               reason=c.decision[2]):
+                    yield e
             if c.allowed and not c.error:
                 c.circuit_key = key
                 self.registry.activate([c.name])   # 延遲載入的工具參數正確、獲准執行：和 ToolSearch 一樣，下一輪起送 schema
@@ -588,6 +592,11 @@ class StreamingToolExecutor:
         while not self.queue.empty():
             yield Forwarded(self.queue.get_nowait())
         content = c.result.content
+        if fb.updated_output is not None:
+            if tool is not None and tool.is_mcp:   # 只有 MCP 工具的輸出能被 hook 取代（原文仍在 trace 裡）
+                content = limit_output(fb.updated_output, tool.max_output)
+            elif warning := self.hooks.warn_ignored_output(c.name):   # 內建工具：忽略，整個會話只警告一次
+                yield ev.Notice(text=warning)
         if c.hook_context:
             content += f"\n\n<before-tool-hook>\n{c.hook_context}\n</before-tool-hook>"
         if fb.feedback:

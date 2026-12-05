@@ -13,6 +13,10 @@
 - 0.0.26、0.0.28、0.0.30 沒有發佈。這三個號碼在開發中途重新編號時跳過，主線上沒有對應的 commit。
 - 0.0.0 以前是改名前的 giga 時期，不在這份紀錄裡。
 
+## 0.0.45
+
+- Hooks：新增 on_permission_denied 事件（工具呼叫被拒絕時通知，payload 有 tool_name、tool_input、reason；只通知，不影響判定）；after_tool hook 可回 updatedOutput 取代 MCP 工具的輸出，內建工具忽略並整個會話只警告一次；更新 HOOK_EVENTS、設定檔解析與文件
+
 ## 0.0.44
 
 - Edit：old_string 找不到時，把彎引號（‘ ’ “ ”）當直引號再找一次（兩邊都折成直引號，一個字元換一個字元）；比到就用檔案原文接起來，沒被取代的彎引號原樣保留，new_string 照原樣放進去；唯一性規則不變，也和 CRLF、尾端空白、縮排容錯並用

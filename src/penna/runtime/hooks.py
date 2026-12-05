@@ -1,16 +1,22 @@
-"""Hooks：Agent 迴圈的五個生命週期點，全部經過一個 HookDispatcher。
+"""Hooks：Agent 迴圈的六個生命週期點，全部經過一個 HookDispatcher。
 
 生命週期點（HOOK_EVENTS）：
   before_tool  權限判定前。可以擋下（deny）、改寫判定（allow／deny／ask）、改寫工具輸入（updatedInput）、
                附上額外上下文；`continue: false` 讓這一批工具跑完後結束請求。
   after_tool   每個已執行的工具呼叫之後（成功或失敗都跑）。回饋附在工具結果後面。
+               回 `updatedOutput`（字串）可取代工具輸出，但只對 MCP 工具（名稱 mcp__ 開頭）生效；內建工具的輸出不會被改，
+               整個會話只記一則警告（Notice 與 errors）。多個 hook 都回時，註冊順序在後的為準。
   after_edit   改檔工具（kind == "edit"）成功之後，例如格式化、lint。回饋附在工具結果後面。
   on_stop      模型不再呼叫工具、準備結束時（主 agent 與子 agent 都跑，payload 有 agent_name 與 depth）。
                擋下（decision: block）＝把理由交給模型繼續做，最多 max_stop_continuations 次。
   on_error     工具結果是錯誤（source="tool"，回饋附在結果後面），或請求因模型呼叫失敗或重複迴圈中止
                而以 error 結束（source="model"，只通知）。
+  on_permission_denied
+               一個工具呼叫被拒絕時（deny 規則、硬拒絕清單、模式、before_tool hook、使用者或非互動模式的拒絕）。
+               payload 有 tool_name、tool_input、reason；只通知，結果不影響判定。參數錯誤、不存在的工具與重複失敗的
+               斷路器拒絕不算權限拒絕，不觸發。matcher 比對工具名稱。
 
-settings.json 的格式（結構與 Claude Code 相同，事件名稱只接受上面五個；其他名稱記進 errors，不載入）：
+settings.json 的格式（結構與 Claude Code 相同，事件名稱只接受上面六個；其他名稱記進 errors，不載入）：
   "hooks": {"before_tool": [{"matcher": "Bash|Edit", "hooks": [{"type": "command", "command": "...", "timeout": 60}]}]}
 
 執行類型（EXECUTORS 登錄表）：
@@ -47,10 +53,11 @@ from .trace import judge_scope, traced_judge
 from ..context.config import ChildEnv
 from ..tools.shell import collect, decode, spawn
 
-HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error"]
-HOOK_EVENTS: tuple[HookEvent, ...] = ("before_tool", "after_tool", "after_edit", "on_stop", "on_error")
+HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied"]
+HOOK_EVENTS: tuple[HookEvent, ...] = ("before_tool", "after_tool", "after_edit", "on_stop", "on_error",
+                                      "on_permission_denied")
 _EVENT_BY_NAME: dict[str, HookEvent] = {e: e for e in HOOK_EVENTS}
-TOOL_EVENTS = frozenset({"before_tool", "after_tool", "after_edit", "on_error"})   # matcher 比對 tool_name
+TOOL_EVENTS = frozenset({"before_tool", "after_tool", "after_edit", "on_error", "on_permission_denied"})   # matcher 比對 tool_name
 REQUIRED_FIELD = {"command": "command", "prompt": "prompt", "http": "url"}
 HOOK_TYPES = tuple(REQUIRED_FIELD)
 DEFAULT_TIMEOUT = 60
@@ -77,6 +84,7 @@ class HookOutcome:
     stop_reason: str = ""
     error: str = ""
     updated_input: dict[str, Any] | None = None
+    updated_output: str | None = None   # after_tool：取代工具輸出（只對 MCP 工具生效，見執行器 _post）
 
 
 HookResult = HookOutcome | str | None
@@ -125,6 +133,12 @@ class HookResults:
             if r.outcome.updated_input is not None:
                 merged = {**(merged or {}), **r.outcome.updated_input}
         return merged
+
+    @property
+    def updated_output(self) -> str | None:
+        """要取代工具輸出的文字；多個 hook 都給時註冊順序在後的為準，沒有 hook 給時是 None。"""
+        found = [r.outcome.updated_output for r in self.runs if r.outcome.updated_output is not None]
+        return found[-1] if found else None
 
     @property
     def blocked(self) -> bool:
@@ -180,6 +194,7 @@ class CallFeedback:
     """after_tool／after_edit／on_error（工具）的合併結果：要附在工具結果後面的回饋，以及要不要結束請求。"""
     feedback: str = ""
     stop_reason: str | None = None
+    updated_output: str | None = None   # after_tool hook 要用來取代工具輸出的文字（只有 after_tool 這一階段算）
 
 
 @dataclass(frozen=True)
@@ -224,6 +239,11 @@ def outcome_from_json(event: str, data: dict[str, Any]) -> HookOutcome:
     updates = [u for u in (data.get("updatedInput"), specific.get("updatedInput")) if isinstance(u, dict)]
     if updates:
         out.updated_input = {k: v for u in updates for k, v in u.items()}
+    if event == "after_tool":   # 取代輸出只有 after_tool 看得懂；其他事件回了也當沒有
+        replaced = [u for u in (data.get("updatedOutput"), specific.get("updatedOutput")) if u is not None]
+        if replaced:
+            last = replaced[-1]
+            out.updated_output = last if isinstance(last, str) else json.dumps(last, ensure_ascii=False)
     return out
 
 
@@ -311,13 +331,14 @@ def settings_event(name: str) -> HookEvent | None:
 
 @dataclass
 class HookDispatcher:
-    """所有 hook 的唯一入口：載入設定、註冊內部 hook，並在五個生命週期點執行、合併成迴圈要的結果。"""
+    """所有 hook 的唯一入口：載入設定、註冊內部 hook，並在六個生命週期點執行、合併成迴圈要的結果。"""
     workdir: Path
     specs: list[HookSpec] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     prompt_runner: PromptRunner | None = None
     http_transport: httpx.AsyncBaseTransport | None = None
     child_env: ChildEnv = field(default_factory=ChildEnv)   # command hook 的子程序環境變數（會話共用的那一個由建立方放進來）
+    _output_warned: bool = field(default=False, repr=False)   # 執行器每一輪重建，所以「只警告一次」記在這裡
 
     # ---- 註冊 -------------------------------------------------------------------
 
@@ -386,7 +407,7 @@ class HookDispatcher:
     def count(self, event: str | None = None) -> int:
         return sum(1 for s in self.specs if event is None or s.event == event)
 
-    # ---- 五個生命週期點 -----------------------------------------------------------
+    # ---- 六個生命週期點 -----------------------------------------------------------
 
     async def before_tool(self, origin: HookOrigin, tool_name: str,
                           tool_input: dict[str, Any]) -> tuple[ToolGate, list[ev.HookRan]]:
@@ -414,6 +435,7 @@ class HookDispatcher:
             stages.append(("on_error", {**base, "source": "tool", "error": content}))
         feedback: list[str] = []
         stop: str | None = None
+        replaced: str | None = None
         events: list[ev.HookRan] = []
         for event, payload in stages:
             results, ran = await self._run(origin, event, payload)
@@ -422,7 +444,27 @@ class HookDispatcher:
                 feedback.append(text)
             if stop is None:
                 stop = results.stop_reason
-        return CallFeedback(feedback="\n".join(feedback), stop_reason=stop), events
+            if event == "after_tool":
+                replaced = results.updated_output
+        return CallFeedback(feedback="\n".join(feedback), stop_reason=stop, updated_output=replaced), events
+
+    async def on_permission_denied(self, origin: HookOrigin, *, tool_name: str, tool_input: dict[str, Any],
+                                   reason: str) -> list[ev.HookRan]:
+        """一個工具呼叫被拒絕：on_permission_denied，只通知（hook 的結果不影響判定）。"""
+        _, events = await self._run(origin, "on_permission_denied",
+                                    {"tool_name": tool_name, "tool_input": tool_input, "reason": reason})
+        return events
+
+    def warn_ignored_output(self, tool_name: str) -> str:
+        """after_tool hook 對內建工具回了 updatedOutput：只有 MCP 工具的輸出能被取代，這次被忽略。
+        整個會話只警告一次：第一次回傳警告文字（也記進 errors），之後回傳空字串。"""
+        if self._output_warned:
+            return ""
+        self._output_warned = True
+        warning = (f"after_tool hook 對內建工具 {tool_name} 回了 updatedOutput，已忽略："
+                   "只有 MCP 工具的輸出能被取代。這則警告整個會話只顯示一次。")
+        self.errors.append(warning)
+        return warning
 
     async def on_stop(self, origin: HookOrigin, *, stop_hook_active: bool,
                       final_text: str) -> tuple[StopVerdict, list[ev.HookRan]]:

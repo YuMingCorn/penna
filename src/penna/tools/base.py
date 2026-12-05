@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from ..runtime.agent import Agent
 
 MAX_OUTPUT = 30_000
+MCP_TOOL_PREFIX = "mcp__"       # MCP 工具的名稱前綴（tools/mcp.py 命名、Tool.is_mcp 判斷用同一個）
 MAX_TOOL_TIMEOUT = 3600.0       # 工具可以宣告的最長執行時間（秒）；沒有不限時的工具
 DEFAULT_BACKGROUND_JOBS = 8     # 整個會話同時在跑的背景 Bash 上限（RunConfig.max_background_jobs 的預設）
 RENDER_ARG_CHARS = 80
@@ -114,6 +115,11 @@ class Tool:
     def __post_init__(self) -> None:
         if self.timeout_s is not None and not 0 < self.timeout_s <= MAX_TOOL_TIMEOUT:
             raise ValueError(f"tool {self.name!r}: timeout_s must be in (0, {MAX_TOOL_TIMEOUT:g}], got {self.timeout_s}")
+
+    @property
+    def is_mcp(self) -> bool:
+        """MCP 伺服器提供的工具（名稱 mcp__<伺服器>__<工具>）。"""
+        return self.name.startswith(MCP_TOOL_PREFIX)
 
     def is_read_only(self, args: dict) -> bool:
         return self.read_only_fn(args) if self.read_only_fn else self.read_only

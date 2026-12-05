@@ -17,7 +17,7 @@ from typing import Any
 
 from ..context.config import ChildEnv
 from ..runtime.limits import IO_FANOUT, bounded_gather
-from ..tools.base import MAX_TOOL_TIMEOUT, Tool, ToolContext, ToolOutput, ToolRegistry
+from ..tools.base import MAX_TOOL_TIMEOUT, MCP_TOOL_PREFIX, Tool, ToolContext, ToolOutput, ToolRegistry
 from ..tools.shell import ProcessTree, spawn_tree
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -215,7 +215,7 @@ async def mcp_tools_from_client(client: _MCPBaseClient) -> list[Tool]:
         annotations = spec.get("annotations")   # 伺服器自己宣告的提示：只認布林 true，字串 "true" 之類不算
         read_only = isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
         out.append(Tool(
-            name=f"mcp__{client.name}__{tool_name}",
+            name=f"{MCP_TOOL_PREFIX}{client.name}__{tool_name}",
             description=spec.get("description") or f"MCP tool {tool_name} from {client.name}",
             parameters=spec.get("inputSchema") or {"type": "object", "properties": {}},
             run=run, kind="other", read_only=read_only, defer=True,
@@ -388,7 +388,7 @@ class MCPManager:
             old = self.clients.pop(n, None)
             if old is not None:
                 await old.close()
-            prefix = f"mcp__{n}__"
+            prefix = f"{MCP_TOOL_PREFIX}{n}__"
             for stale in [k for k in registry.tools if k.startswith(prefix)]:
                 registry.tools.pop(stale, None)
             out.append(await self.start_one(n, self.configs[n], registry))
