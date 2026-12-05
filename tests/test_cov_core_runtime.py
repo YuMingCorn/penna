@@ -48,7 +48,6 @@ def test_model_pool_config_serialization_and_edge_cases():
 
     pool = ModelPool({"n1": cfg}, RoleRouting(lead="missing"))
     assert pool.lead_node_name() == "n1"
-    assert pool.node_names() == ["n1"]
     assert pool.for_tier("nonexistent") is pool.for_node("n1")
     assert pool.for_tier("n1") is pool.for_node("n1")
     with pytest.raises(KeyError):
@@ -231,7 +230,7 @@ async def test_model_probe_unreachable_fast_fail(monkeypatch):
     info = await m.probe_engine(timeout=1.5)
     assert not info.healthy
     assert info.context_tokens is None
-    assert await m.list_models() == []
+    assert not info.models
 
 
 # ---- mcp.py ----

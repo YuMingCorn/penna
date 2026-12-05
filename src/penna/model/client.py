@@ -594,11 +594,6 @@ class OpenAIModel:
             return self._without_key(str(e) or type(e).__name__)
         return ""
 
-    async def list_models(self) -> list[str]:
-        """查詢端點目前可用模型名稱清單。"""
-        info = await self.probe_engine()
-        return list(info.models)
-
     async def resolve_name(self) -> str:
         """模型名留空時向 /models 查詢第一個；查不到用預設名。"""
         if not self.name:

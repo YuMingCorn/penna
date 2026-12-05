@@ -512,9 +512,6 @@ class ModelPool:
         pool.errors = errors
         return pool
 
-    def node_names(self) -> list[str]:
-        return list(self.configs)
-
     def lead_node_name(self) -> str:
         if self.routing.lead in self.models:
             return self.routing.lead
@@ -668,10 +665,6 @@ class ModelPool:
         mine = getattr(lead, "base", lead)   # lead 有角色層取樣覆寫時是 RoleModel，真正的節點模型在 .base
         names = [name for name, m in self.models.items() if isinstance(m, OpenAIModel) and m is not mine]
         return await self._probe(names, timeout) if names else {}
-
-    async def refresh_node(self, node_name: str, timeout: float = 3.0) -> EngineProbe:
-        """重新探測一個節點並套用結果（換了節點的模型、新增節點之後）；它的視窗與依視窗算的門檻立刻是新的。"""
-        return (await self._probe([node_name], timeout))[node_name]
 
     async def _probe(self, names: list[str], timeout: float) -> dict[str, EngineProbe]:
         infos = await bounded_gather(IO_FANOUT, [partial(self.models[n].probe_engine, timeout=timeout) for n in names])
