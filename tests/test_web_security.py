@@ -417,6 +417,24 @@ async def test_a_stalled_request_body_times_out_and_stores_nothing(running, monk
 
 
 @pytest.mark.asyncio
+async def test_a_trickled_request_body_times_out_as_a_whole(running, monkeypatch):
+    monkeypatch.setattr("penna.cli.web.BODY_TIMEOUT_S", 0.6)
+    app, _client = await running()
+    reader, writer = await asyncio.open_connection("127.0.0.1", app.port)
+    head = head_lines(app, "POST /upload HTTP/1.1", "X-Filename: n.txt", "Content-Length: 100")
+    writer.write((head + "\r\n\r\n").encode())
+    for _ in range(3):
+        writer.write(b"x")
+        await writer.drain()
+        await asyncio.sleep(0.15)
+    try:
+        assert b" 408 " in await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+    finally:
+        writer.close()
+    assert not (app.workdir / "n.txt").exists()
+
+
+@pytest.mark.asyncio
 async def test_connections_beyond_the_limit_are_turned_away_until_others_close(running, monkeypatch):
     monkeypatch.setattr("penna.cli.web.MAX_CONNECTIONS", 2)
     app, _client = await running()

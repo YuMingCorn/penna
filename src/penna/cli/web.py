@@ -34,6 +34,7 @@ MAX_BODY_BYTES = 50 * 1024 * 1024     # 上傳檔案上限
 BODY_CHUNK_BYTES = 256 * 1024
 MAX_DISCARDED_BODY_BYTES = 1024 * 1024
 READ_TIMEOUT_S = 30
+BODY_TIMEOUT_S = 120
 MAX_CONNECTIONS = 64
 PERMISSION_TIMEOUT_S = 600             # 確認對話框沒人回應時，當成拒絕
 DUPLICATE_ID_REASON = "同一個編號同時有兩個確認在等，無法分辨使用者回答的是哪一個，所以都拒絕"
@@ -130,12 +131,16 @@ async def read_head(reader: asyncio.StreamReader) -> Request | None:
 
 async def read_body(reader: asyncio.StreamReader, req: Request) -> None:
     chunks = []
-    while req.unread:
-        chunk = await read_within_timeout(reader.read(min(req.unread, BODY_CHUNK_BYTES)))
-        if not chunk:
-            raise asyncio.IncompleteReadError(b"".join(chunks), req.unread)
-        chunks.append(chunk)
-        req.unread -= len(chunk)
+    try:
+        async with asyncio.timeout(BODY_TIMEOUT_S):
+            while req.unread:
+                chunk = await read_within_timeout(reader.read(min(req.unread, BODY_CHUNK_BYTES)))
+                if not chunk:
+                    raise asyncio.IncompleteReadError(b"".join(chunks), req.unread)
+                chunks.append(chunk)
+                req.unread -= len(chunk)
+    except TimeoutError as e:
+        raise HttpError(408, "request timed out") from e
     req.body = b"".join(chunks)
 
 
