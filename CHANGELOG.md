@@ -5,127 +5,328 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 怎麼讀這份紀錄
+
+- 每版第一行是升版時寫的摘要，原樣保留。下面的「細節」是 2026-12-05 依 git 紀錄補寫的：commit、日期、改到哪個子系統、使用者看得到什麼、行為改了什麼、內部改了什麼。
+- 「子系統」用的名稱和 [docs/penna-subsystems.zh-TW.md](docs/penna-subsystems.zh-TW.md) 一致：引擎、模型、工具、Skill、權限、Hooks、指令、MCP、記憶、子 agent 協調、介面、設定、建置。
+- 「同期的其他 commit」是同一個版本號期間不改 `src/penna/` 的 commit（測試、CI、文件、腳本），所以沒有升版。
+- 0.0.26、0.0.28、0.0.30 沒有發佈。這三個號碼在開發中途重新編號時跳過，主線上沒有對應的 commit。
+- 0.0.0 以前是改名前的 giga 時期，不在這份紀錄裡。
+
 ## 0.0.33
 
 - 工具時間上限改用 asyncio.timeout：Python 3.11 取消時不再丟掉已完成的 git 合併結果
+
+細節（`1299de8`，2026-12-05）：
+- 子系統：引擎（`runtime/executor.py`）。
+- 問題：0.0.27 用 `asyncio.wait_for` 包住每個工具呼叫。在 Python 3.11，請求被取消時 `wait_for` 會丟掉工具已經完成的結果。`MergeTaskWorktree` 故意等 git 做完，所以 git 已經合併了，對話裡卻只記下「使用者中斷」。3.12 以後沒有這個問題。
+- 修正：改用 `async with asyncio.timeout(limit)`，3.11 到 3.14 行為一致。時間上限本身不變。
+- 驗證：`test_cancel_during_worktree_merge_thread_reports_what_git_did` 修正前在 3.11 上 5 次失敗 5 次，修正後 5 次全過。全部測試在 3.11 與 3.14 都是 3415 passed。
+
+同期的其他 commit：
+- `d4fe86e` 文件：架構手術報告（前後量測）與 110 個移除測試的清單。
+- `961328e`、`2a97bcd` 文件：使用手冊對齊架構手術；重新量測各助理類型的工具數（coding 19、office 18）。
+- `31082a1`、`94c48c9` 文件：README 加上「從 0.0.21 或更早的版本升級」、Python 程式介面範例、CI gates，並補完 hook 名稱的對應方式。
 
 ## 0.0.32
 
 - 網頁版移除作廢的半段回覆；壓縮、記憶挑選、prompt hook 的備援接線改由走真實迴圈的測試涵蓋
 
+細節（`078010d`，2026-12-05）：
+- 子系統：介面（`cli/web_page.py`）、模型。
+- 使用者看得到的改變：`penna web` 在串流中途重送時，會先移除畫面上不完整的那段回覆，重送的回覆從新的一則訊息開始。終端機在 0.0.31 已經會標明作廢。
+- 測試：故意拿掉壓縮、記憶挑選、prompt hook 這三處的備援接線時，原本的測試仍然全過。新增的測試透過真實的 agent 迴圈驅動這三個角色，讓主節點中途斷線或回 503，確認改由備援節點完成。
+- 其他：`events.Done` 的說明移除不存在的停止原因 `blocked`。
+
 ## 0.0.31
 
 - Phase 6：所有角色走同一個備援入口，串流中途斷線重送，重複迴圈自救一次；重送時終端機標明作廢的回覆，trace 只記留下的回覆
+
+細節（`41b0953`，2026-12-05）：
+- 子系統：模型（`model/pool.py`）、引擎（`runtime/loop.py`）、介面。
+- 單一入口：主 agent、子 agent、壓縮摘要、權限分類器、記憶挑選、prompt hook 都經過 `ModelPool.stream_with_fallback`。舊的 `stream_model` 已刪除。
+- 重送規則：回覆還沒開始就遇到 502、503、504、連線錯誤或逾時，立刻換下一個節點。回覆輸出到一半才斷線，或節點都試過了，就退避後重送（0.5 秒，再 1 秒，最多 2 次）。
+- 作廢的回覆：重送前 TurnRunner 丟掉這一輪已收到的文字、思考與工具呼叫，取消從作廢回覆提早啟動的唯讀工具。會改東西的工具不會在串流中啟動，所以重送不會重做副作用。終端機另起一行印「· 上面這段回覆不完整，已作廢」，並顯示「<角色>：節點 X ……，0.5 秒後由節點 Y 重送」。
+- 重複迴圈：第一次偵測到重複輸出不再結束請求，而是附上 `<repetition-warning>` 再跑一輪。連續第二次才以錯誤結束。
+- 行為改變：只有一個節點時，可切換的錯誤也會重送 2 次。
+- 已知限制：分類器自己的 20 秒逾時包含重送與退避的時間。
+
+同期的其他 commit：
+- `98848e4` CI：新增 `gates` 工作，逐項檢查 mypy --strict、分層、確定性 eval、SIGKILL 崩潰復原、執行上限、全角色備援。
+- `88e996e` 文件與 eval：README 改寫 hooks、用量與公開 API 的說明；eval 任務的 hook 名稱從 `PreToolUse` 改成 `before_tool`。
 
 ## 0.0.29
 
 - Phase 5：對話存檔改為事件日誌，崩潰復原與重啟後 /rewind
 
+細節（`7f97f92`，2026-12-05）：
+- 子系統：記憶（`context/session.py`）、引擎、子 agent 協調。
+- 存檔格式：`.agent/sessions/<id>.jsonl` 改成只往後附加的事件日誌。記憶體裡的狀態永遠等於重播檔案的結果。
+- 新的紀錄種類：`checkpoint`、`tool_started`、`turn_cancelled`、背景工作與子 agent 的開始與結束、`usage_delta`、`request_lost`。每筆寫完就關檔，重要的幾種另外 fsync，強制結束也不會遺失。
+- 載入時復原：截掉寫到一半的最後一行；替沒有結果的工具呼叫補上「程序在工具完成前就結束」；可能改過檔案的工具另外提醒先看 `git status`；沒有結束事件的請求補一段說明；列出其他程序留下、不會回來的背景工作。
+- 使用者看得到的改變：`--continue`、`--resume` 接續崩潰的對話時，終端機會印出復原說明。重啟後 `/rewind` 仍能回到崩潰前的檢查點。`/new` 會清空 `/rewind` 清單，`/resume` 會帶回來。
+- 已知限制：兩個程序同時開同一個正在進行的對話時，可能把對方正在跑的工作當成遺失。
+- 驗證：`tests/test_sigkill_recovery.py` 用真的子程序與 `Popen.kill()` 測試。
+
 ## 0.0.27
 
 - Phase 4：硬上限、通用工具逾時、同參數熔斷（改狀態的成功呼叫會清掉計數）、共用 token 帳本
+
+細節（`aaa52b0`，2026-12-05）：
+- 子系統：引擎（`runtime/limits.py`、`runtime/executor.py`）、子 agent 協調、工具。
+- 預設上限（都在 `RunConfig`，不能設成無限）：同時執行的工具 8 個；同時執行的子 agent 4 個；每個請求最多 16 個子 agent，深度最多 3 層；背景任務與背景 Bash 各 8 個。
+- 工具時間上限：預設 120 秒，個別工具可設 (0, 3600] 秒。Bash 662 秒，Agent 與 AskUser 3600 秒，MCP 工具是伺服器逾時再加 10 秒。
+- 熔斷：同一個工具、同一組參數連續失敗 3 次，第 4 次直接拒絕，回 `[circuit_open]`。會改狀態的呼叫成功時清掉所有計數，所以「改檔再重跑同一個測試」不會被擋。
+- token 預算：`max_query_tokens` 為 0 時代表自動，等於模型視窗 × 100（視窗未知時 500 萬），整棵 agent 樹共用一本帳。已經沒有「不限」的設定。
+- 程式裡 13 處數量不固定的 `asyncio.gather` 全部改經 `bounded_gather`，最多同時 8 個。
+- 行為改變：舊的軟性提示「這個呼叫已經失敗過」移除，改成上面的硬性拒絕。
 
 ## 0.0.25
 
 - mypy --strict：context、model 與 runtime 大部分檔案歸零
 
+細節（`1d30b43`，2026-12-05）：
+- 子系統：引擎、模型、設定（只改型別）。
+- `mypy --strict` 在 runtime、context、model 的錯誤從 199 降到 26，剩下的都在 0.0.27 會重寫的 `executor.py`。
+- mypy 指出的三處不清楚的寫法一併改正：`pool.py` 的回傳型別、`settings.py` 的巢狀設定讀取、`project.py` 一個依賴 `list.append()` 回傳 None 的 callback。
+
+同期的其他 commit：
+- `1b8894d` 測試：確認失敗或被截斷的一輪不會執行任何等待中的工具呼叫。0.0.31 的中途重送依賴這一點。
+
 ## 0.0.24
 
 - Phase 3：query() 改寫成 TurnRunner 狀態機
+
+細節（`5da1de4`，2026-12-05）：
+- 子系統：引擎（`runtime/loop.py`）。
+- `query()` 從 261 行降到 29 行，只負責把 TurnRunner 的階段串起來：start、prepare_turn、begin_turn、stream_model_turn、execute_tool_batch、evaluate_termination、finalize。
+- 每一輪以一個型別化的結果結束（FirstTurn、ToolsRan、Answered、ModelFailed、RepetitionCut）。只有 `evaluate_termination` 決定要再跑一輪還是停止，只有 `finalize` 產生 `Done` 事件。
+- 行為改變：已經到輪數或 token 上限時，`on_stop` hook 要求繼續不再寫入回饋；階段內發生預期外的例外時，先記下 `Done(error, "internal error: ...")` 再往外丟；在 TurnStart 當下中斷，那一輪會算進 `Done.turns`。
+- 測試：`tests/test_turn_runner.py`（33 個）直接呼叫各個階段。
 
 ## 0.0.23
 
 - Phase 2：AgentContext 拆成 RunConfig / RuntimeServices / AgentScope，移除 STATE 全域單例
 
+細節（`8defbd6`，2026-12-05）：
+- 子系統：引擎（`runtime/agent.py`）、權限、子 agent 協調。
+- 原本 37 個欄位的 `AgentContext` 拆成三部分：`RunConfig`（不可變的設定，11 個欄位）、`RuntimeServices`（整棵 agent 樹共用的服務，14 個）、`AgentScope`（每個 agent 自己的狀態，11 個）。
+- 每個欄位標明子 agent 怎麼繼承（INHERIT、RESET、DERIVE）。`spawn_child()` 依標記建立子 agent，沒有標記的欄位會直接報錯。
+- 權限引擎不再存模式與工作目錄，每次判定都收一個 `CheckScope`。所以同一批工具裡切換模式，下一個呼叫就生效。
+- 移除全域的 `STATE`。每個 agent 有自己的 `UsageTracker`，寫入時往上加到根，根就是整個會話的用量。子 agent 的呼叫不再影響主 agent 的上下文大小。
+- 全域可變狀態從 4 個降到 0 個，由 `tests/test_no_global_state.py` 檢查。
+- 遷移時發現並修正：`/rewind` 把 CheckpointManager 建在錯的物件上；`compaction_for()` 對不可變的設定賦值。
+- Python 介面：`AgentContext` 改名為 `Agent`，用 `Agent.create(...)` 建立。
+
 ## 0.0.22
 
 - 架構手術 Phase 1：移除 team 功能；hooks 收斂為 5 個生命週期點（before_tool、after_tool、after_edit、on_stop、on_error），單一 HookDispatcher，刪除 agent hook 類型與 TerminalBlocked
+
+細節（`32d5f4c`，2026-12-05）：
+- 子系統：Hooks（`runtime/hooks.py`）、子 agent 協調、指令。
+- 移除 team 功能：`task/team.py`、`SpawnTeammate`、`SendMessage`、`TeamStatus` 工具、信箱機制、`/team` 指令、`teammate` 模型角色、`AGENT_TEAM` 設定。
+- Hooks：一個 `HookDispatcher` 管五個事件。類型剩 `command`、`http`（上限 600 秒）、`prompt`（上限 60 秒）與內部用的 python。每個事件最多 16 個 hook。
+- 行為改變：`settings.json` 只接受五個新名稱，舊的 Claude Code 名稱（`PreToolUse` 等）在啟動時列為設定錯誤，不會載入。對應方式見 README 的升級一節。
+- 移除的 hook 點：session_start、session_end、權限詢問、通知、工具進度、背景任務、worktree、`/config` 的 hook。停止原因 `blocked` 也移除。
+- 程式裡分派 hook 的位置從 26 處降到 5 處。
+
+同期的其他 commit（0.0.21 期間，主線上排在 0.0.22 之前）：
+- `5ef5588` 測試：所有 `read_text`、`write_text` 都帶 `encoding="utf-8"`。
+- `34f9178` 腳本：`scripts/verify.py` 取代驗證用的 skill；`tests/test_repo_text.py` 檢查文件連結、編碼等規則；README 移除已經過時的數字。
+- `d8d688e`、`934e3e5`、`7b9bde4`、`57cac7e`、`1b588d3`、`a3ea246`：agent 文字的消融評估（預先登記、執行、報告）。結論是刪掉驗證 skill 與 GLOSSARY.md，`docs/` 的報告保留。
+- `e49da4b` 測試：架構手術 Phase 0，確認每種停止原因都有測試，並新增 `scripts/arch_metrics.py` 量測架構指標。
 
 ## 0.0.21
 
 - 輸入紀錄改存 ~/.penna/input_history.jsonl：最多 100 筆（history_size 可調）、不存金鑰類輸入、只記主提示列；權限回答與 ask_text 不再寫入。
 
+細節（`e6132ab`，2026-12-04）：
+- 子系統：介面（`cli/history.py`）。
+- 原本的 `~/.penna/history` 沒有上限、不去重、不過濾金鑰，還會記下權限回答。
+- 新格式一行一個 JSON（`{"ts", "text"}`），多行輸入算一筆。超過 `history_size + 20` 行時縮回最新的 `history_size` 筆。連續相同的輸入只存一次。
+- 不存的輸入：`/settings` 與 `/config` 設定金鑰的指令、名稱含 key、token、secret 的設定，以及 `sk-`、`gsk_`、`xai-`、`ghp_`、`Bearer` 開頭的字串。
+- 舊的 `~/.penna/history` 不讀、不搬、不刪。
+
 ## 0.0.20
 
 - 直接執行 penna 在終端機裡預設開全螢幕介面；新增 --no-tui（或 AGENT_TUI=0）改回行內介面，--tui 可蓋過 AGENT_TUI=0。-p、penna web 與非終端機輸入照舊不用全螢幕。
+
+細節（`ed2d552`，2026-12-04）：
+- 子系統：介面（`cli/app.py`、`cli/screen.py`）。
+- 真實終端機測試驅動的是行內介面，所以改成明確加上 `--no-tui`。
+
+同期的其他 commit：
+- `a947a89` 文件：工具執行器分批與 TUI 引擎的逐步講解 HTML，附可執行的示範腳本。
 
 ## 0.0.19
 
 - 新增 events.stream_text，prompt hook、記憶挑選、壓縮摘要與權限分類器共用它把模型串流收成文字。
 
+細節（`e4f5e40`，2026-12-04）：
+- 子系統：引擎（`runtime/events.py`）、記憶、權限。
+- 從沒合併的 slim 分支移植過來。`stream_text` 把完整的用量事件交給呼叫端，所以 prompt hook 仍會記錄 cached_tokens。
+
+同期的其他 commit：
+- `90a1919` 建置：測試加上 pytest-xdist 與 pytest-testmon。全部測試從單核約 196 秒降到 26 至 56 秒。
+- `fb3af3b` 文件：新增快速與完整兩種驗證流程的 skill（後來在 0.0.22 期間改成 `scripts/verify.py`）。
+
 ## 0.0.18
 
 - settings 合併邏輯、MCP JSON-RPC 外框與 prompt hook 的模型呼叫各只寫一次；內聯只有一個呼叫端的小函式。
+
+細節（`58bcaf1`，2026-12-04）：
+- 子系統：設定（`context/settings.py`）、MCP（`tools/mcp.py`）、Hooks、引擎。
+- 從 slim 分支移植。行為不變，只合併重複的程式碼。
 
 ## 0.0.17
 
 - 刪掉沒有人用的程式碼：coerce_setting、ReactiveStore.subscribe、EventQueue.spilled、StreamingToolExecutor.launched、BackgroundTaskRunner.list_tasks、ProjectContext.relevant_memories／prompt_sections、多餘的 __all__。
 
+細節（`a3137c6`，2026-12-04）：
+- 子系統：設定、引擎、子 agent 協調、權限、記憶。
+- 從 slim 分支移植。每個名稱刪除前都確認 `src/` 裡沒有人用；只測這些名稱的測試一起刪除。
+
 ## 0.0.16
 
 - 主模型在共用節點與其他模型之間來回切換時，重用同一個沒人用的複製節點，不再一直多出 default-lead2、default-lead3…；補上 -p 結束時會收掉 context（MCP、背景工作、模型池）的回歸測試
+
+細節（`c722ee5`，2026-12-04）：
+- 子系統：模型（`model/pool.py`）。
 
 ## 0.0.15
 
 - 韌性：每個角色（子 agent、分類器、壓縮、成員）的模型都有備援；每個節點有斷路器（連續 2 次可切換錯誤就暫停 60 秒，之後試探一次），/model 列表顯示狀態並在暫停與恢復時通知；第一個回應之後的視窗再探測改在背景做，不拖慢回合；補上 resolve_window 邊界與每個節點啟動警告的測試；`/model add --key-env` 只收環境變數名稱（含小寫的名稱要該變數已設定才收，貼錯的金鑰不會被存下或印出）；備援與背景再探測的延後通知只由 lead 取走
 
+細節（`358d827`，2026-12-04）：
+- 子系統：模型（`model/pool.py`）、指令。
+- 備援順序：先用模型自己的節點，再照 `fallback_order`，不重複。這時只在回覆開始前切換；0.0.31 才加上中途重送。
+- 斷路器：連續 2 次可切換錯誤就暫停該節點 60 秒；所有節點都暫停時照順序全部再試。冷卻後放一次試探，成功就恢復。
+- 背景再探測：第一個回應之後的 Ollama 視窗再探測改在背景做，最多省下 3 秒的等待。
+- 備註：摘要裡的「成員」是 team 功能的角色，0.0.22 已移除。
+
 ## 0.0.14
 
 - 節點設定：API key 可用環境變數參照（api_key_env）、每個節點自己的逾時（timeout_s）；/model add 新增 --key-env、--ctx、--engine、--timeout；預設節點只由 default_node_config 建立；switch_role 換模型時不再改到共用的節點（別的角色用同一個節點就複製成自己的）
+
+細節（`f08523a`，2026-12-04）：
+- 子系統：模型（`model/pool.py`）、指令（`/model add`）。
+- `api_key_env` 只存環境變數名稱，不存金鑰本身。變數不存在時只印變數名稱，不印值。
+- 預設節點的優先順序：管理員設定 > 命令列旗標 > models 與 config 區塊 > `models.nodes.default` > 環境變數。
 
 ## 0.0.13
 
 - Alt 加沒有綁定的鍵（Esc 加那個鍵）在設定頁、選單與 AskUser 表單整組丟掉：不再取消編輯、略過題目、或讓 Alt+q 關掉整頁
 
+細節（`7c09ff3`，2026-12-04）：
+- 子系統：介面（`cli/keymap.py`）。
+- 終端機把 Alt+鍵送成 Esc 加那個鍵。原本 prompt_toolkit 把兩者拆開處理，所以 Esc 先取消編輯，那個字再被當成輸入。現在整組丟掉；有綁定的組合（Alt+B、Alt+F、Esc+Enter）照常運作。
+
 ## 0.0.12
 
 - 修正兩個邊界：Windows 舊式主控台讀取器的 Backspace 與 Ctrl+Backspace 位元組相反，不再讓 Backspace 刪掉整個詞；AskUser 題目的略過與單選狀態改由欄位文字變化維護，Ctrl+Y 取回的字也一致
+
+細節（`56588e7`，2026-12-04）：
+- 子系統：介面（`cli/keymap.py`、`cli/ask_form.py`）。
 
 ## 0.0.11
 
 - AskUser 表單的自己輸入欄位改用 prompt_toolkit 的 Buffer：游標、詞跳轉、Delete、復原、貼上與中文寬度都正常；有字時 ←/→ 移動游標，Tab 切換題目
 
+細節（`bb83aa5`，2026-12-04）：
+- 子系統：介面（`cli/ask_form.py`）。
+- 欄位空白時 ←/→ 仍然切換題目。Alt+鍵不再略過題目。
+
 ## 0.0.10
 
 - 選擇選單的自由輸入改用 prompt_toolkit 的 Buffer：游標、詞跳轉、復原、貼上與中文寬度都正常，未知序列不再插進文字
+
+細節（`b2dac6e`，2026-12-04）：
+- 子系統：介面（`cli/input_layer.py`）。
+- 貼上的換行變成空白。Esc 離開自由輸入並清空欄位，Enter 確認。
 
 ## 0.0.9
 
 - Settings 頁的文字欄位改用 prompt_toolkit 的 Buffer：游標、詞跳轉、Home/End、Ctrl+U/K/W/Z、CJK 寬度都正常；Esc 還原原值且不用 eager，Alt+鍵不再取消編輯
 
+細節（`648da0c`，2026-12-04）：
+- 子系統：介面（`cli/panel.py`）。
+- 行內介面與全螢幕介面用同一套接線。單獨按 Esc 會等 0.55 秒，確認後面沒有其他鍵。
+
 ## 0.0.8
 
 - 新增 cli/keymap.py：丟掉未知的 CSI 序列（可掛 hook 記錄）、統一詞邊界、共用的換行／復原／刪詞綁定，主提示、插話框與 --tui 輸入框改用同一份
+
+細節（`585e77b`，2026-12-04）：
+- 子系統：介面（`cli/keymap.py`）。
+- Ctrl+W、Ctrl+Backspace、Ctrl+Delete 和 Ctrl+←/→ 用同一個詞邊界；Ctrl+Z 是復原。原本三份重複的按鍵綁定合成一份。
 
 ## 0.0.7
 
 - 第一個回應之後視窗更新時，STATE 的視窗複本跟著更新；/model ctx 建好還沒載入的衍生模型時不再誤導使用者去設訓練上限
 
+細節（`79afb46`，2026-12-04）：
+- 子系統：模型、指令。
+- `STATE` 在 0.0.23 已移除，這裡的修正只對 0.0.7 到 0.0.22 有意義。
+
 ## 0.0.6
 
 - 換節點、換模型、新增節點與 /config set 都會重新探測並更新視窗；新增 /model ctx <N>（Ollama 確認後建立衍生模型，其他引擎只印設定方式）
+
+細節（`783b486`，2026-12-04）：
+- 子系統：指令（`/model`）、模型。
+- `/model ctx <N>` 在 Ollama 上建立名為 `<模型>-<N/1024>k` 的衍生模型（預設回答「否」）。其他引擎只印出該引擎自己的參數：llama.cpp `-c N`、vLLM `--max-model-len N`、SGLang `--context-length N`。
+- 重新探測失敗會印出來，不再靜默。
 
 ## 0.0.5
 
 - 視窗成為節點的事實：Ollama 探測 /api/ps、探測失敗在啟動時明確警告、壓縮門檻與狀態列分母改讀節點的視窗、疑似截斷警告
 
+細節（`fc30fb3`，2026-12-04）：
+- 子系統：模型（`model/dialect.py`、`model/pool.py`）、記憶（壓縮門檻）、介面（狀態列）。
+- 原本上下文視窗是一個全域數字。現在每個節點有自己的視窗紀錄，記下數值與來源（使用者設定或引擎探測）。
+- 本機估計超過引擎視窗、引擎實際處理的卻比較少時，每個節點每個對話警告一次，不會自動壓縮。
+
 ## 0.0.4
 
 - 偵測到改名前的管理員設定檔（C:\ProgramData\giga\managed-settings.json 等）還在時拒絕啟動，penna admin check 也會指出；否則 IT 的規則會在改名後悄悄失效。
+
+細節（`f9d7223`，2026-12-04）：
+- 子系統：設定（`context/settings.py`）、權限。
+
+同期的其他 commit：
+- `8dd34f9` 文件：刪除 giga 時期的驗證 skill 與舊報告，加入 2026-12-04 的 penna 報告與 UI 設計原稿。
+- `3af6ae1` 測試：介面重做 Phase 0 的真實終端機測試（Windows ConPTY 或 POSIX pty，用 pyte 讀畫面）。
 
 ## 0.0.3
 
 - 啟動畫面左邊的大 G 換成 penna 的靜態羽毛筆（obsidian 配色）；印不出半格方塊的終端機（例如 cp950）改用 ASCII 版。主色改成羽毛筆配色的天藍 #38bdf8。
 
+細節（`51f0b33`，2026-12-04）：
+- 子系統：介面（`cli/banner.py`、`cli/quill.py`）。
+
+同期的其他 commit：
+- `81d2456` 建置：升版檢查改用 `git diff -z` 讀檔名，中文或含空白的路徑也檢查得到；安裝腳本先移除舊的全域 giga 工具。
+
 ## 0.0.2
 
 - 設定資料夾名稱 .penna 與環境變數 PENNA_HOME 只定義在 context/config.py，權限規則直接引用，兩邊不會再對不上。
+
+細節（`dfc6557`，2026-12-04）：
+- 子系統：設定、權限。
+- 兩邊對不上時，權限規則就保護不到放 API key 的資料夾。
 
 ## 0.0.1
 
 - 改成標準的 Python 專案結構：套件在 `src/penna/`，測試在 `tests/`，根目錄只有一個 `pyproject.toml`。
 - 移除 `requirements.txt`，相依套件以 `pyproject.toml` 與 `uv.lock` 為準。
 - 套件說明書搬到 `docs/penna-manual.zh-TW.md`。
+
+細節（`30b3658`，2026-12-04）：
+- 子系統：建置。
+- README 不再寫死版本號，升版只需要改 `src/penna/__init__.py`。
+
+同期的其他 commit：
+- `b79ca3a` 建置：新增 `scripts/bump_version.py`、pre-commit hook 與 `tests/test_version_rule.py`，強制每個改到套件的 commit 都升版。
 
 ## 0.0.0
 

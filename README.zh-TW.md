@@ -1,6 +1,6 @@
 # penna（繁體中文說明）
 
-[English README](README.md) | [使用手冊](docs/penna-manual.zh-TW.md)
+[English README](README.md) | [使用手冊](docs/penna-manual.zh-TW.md) | [子系統對照](docs/penna-subsystems.zh-TW.md) | [更新紀錄](CHANGELOG.md) | [文件導覽](#7-文件導覽)
 
 penna 是一套跑在 OpenAI 相容模型之上的本地 coding agent 系統。它同時支援本機推論引擎（例如 Strata、llama.cpp、Ollama）與雲端 OpenAI 相容端點，提供型別化事件流迴圈、內建工具、延遲工具載入（ToolSearch）、JSON-RPC 2.0 MCP 客戶端、AST 符號地圖、六種權限模式、共用主模型分類器、使用者層的工作區信任閘門（受限模式）、git-tree 檢查點回溯、三層上下文壓縮、生命週期 hooks、長期記憶、任務依賴圖、有硬上限的子 agent、git worktree 隔離、崩潰後可復原的會話事件日誌、所有角色共用的模型備援、即時狀態列與互動選單。
 
@@ -86,3 +86,17 @@ python scripts/verify.py --full   # 落地前：平行跑全部測試，再跑 v
 每個改到 `src/penna/` 的 commit 都要升版號：執行 `python scripts/bump_version.py "說明"`，它會升版並在 [CHANGELOG.md](CHANGELOG.md) 加一段。每個 clone 執行一次 `git config core.hooksPath .githooks`，忘了升版的 commit 就會被擋下。
 
 CI 的 `gates` 工作另外檢查 `mypy --strict`（`runtime`、`context`、`model`）、分層與並行上限、確定性 eval 與 cassette 回放、SIGKILL 崩潰復原、執行上限與熔斷、全角色備援。專案支援的最低版本是 Python 3.11，部分 `asyncio` 行為在 3.11 上不同：改到 asyncio 相關程式時，落地前也用 3.11 跑一次測試（`uv sync --python 3.11 --extra test`）。
+
+## 7. 文件導覽
+
+| 想做什麼 | 讀這裡 |
+|---|---|
+| 第一次認識 penna 的架構 | [一次請求走過每個子系統](docs/penna-request-walkthrough.html)（逐步疊加的圖，附一次真實執行；示範腳本 [docs/penna-request-walkthrough-demo.py](docs/penna-request-walkthrough-demo.py)） |
+| 查某個子系統對應哪些程式碼 | [子系統對照](docs/penna-subsystems.zh-TW.md)：Engine、Tools、Skills、Plugins、Permissions、Hooks、Commands、MCP、Memory、Coordinator 各自在 penna 的哪裡 |
+| 安裝、設定、每個環境變數與指令 | [使用手冊](docs/penna-manual.zh-TW.md) |
+| 每個版本改了什麼 | [CHANGELOG.md](CHANGELOG.md)：每版附 commit、子系統與行為改變 |
+| 0.0.22 到 0.0.33 引擎重建的前後量測 | [架構手術報告](docs/penna-architecture-surgery-report-2026-12-05.md) |
+| 單一機制的深入講解 | [工具執行器分批](docs/penna-executor-batches.html)、[TUI 引擎](docs/penna-tui-engine.html)、[async yield](docs/penna-async-yield.html)。這三頁寫在 0.0.22 以前，引用的行號可能已經移動。工具執行器分批那一頁另外還用舊的 hook 名稱（`PreToolUse`）與 0.0.23 移除的 `AgentContext`，它的示範腳本現在跑不起來；觀念仍然正確 |
+| `penna web` 的稽核與部署後驗證 | [verify-penna/README.md](verify-penna/README.md) |
+
+`docs/` 裡其他日期結尾的檔案是當時的稽核與階段報告，記錄的是那一天的程式碼，不保證和目前一致。

@@ -189,7 +189,9 @@ An `Agent` has three parts. `agent.config` (`RunConfig`) is the frozen settings:
 | [docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) | Package manual covering installation, environment variables, permission rules, managed settings, the audit log, Office files, `penna web`, hooks, model failover, run limits, the session log and crash recovery, and the Python API. |
 | [docs/penna-architecture-surgery-report-2026-12-05.md](docs/penna-architecture-surgery-report-2026-12-05.md) | Before-and-after measurements of the runtime rebuild in 0.0.22 to 0.0.33, with the command output (Traditional Chinese). |
 | [verify-penna/README.md](verify-penna/README.md) | The code audit and post-deploy verification tool for `penna web`, and its known findings. |
-| [CHANGELOG.md](CHANGELOG.md) | One entry per version. |
+| [CHANGELOG.md](CHANGELOG.md) | One entry per version, with the commit, the subsystems touched and the behaviour changes (Traditional Chinese). |
+| [docs/penna-subsystems.zh-TW.md](docs/penna-subsystems.zh-TW.md) | Where the common agent subsystems (Engine, Tools, Skills, Plugins, Permissions, Hooks, Commands, MCP, Memory, Coordinator) live in penna, and which of them penna does not have (Traditional Chinese). |
+| [docs/penna-request-walkthrough.html](docs/penna-request-walkthrough.html) | One real request traced through every subsystem, with diagrams that add one part at a time. The run comes from [docs/penna-request-walkthrough-demo.py](docs/penna-request-walkthrough-demo.py), where only the model is scripted (Traditional Chinese). |
 
 ## 6. Development and testing
 
