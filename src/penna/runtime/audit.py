@@ -23,6 +23,7 @@ from ..utils.redact import redact
 TARGET_FIELDS = ("file_path", "path", "command", "url", "pattern", "glob", "query", "action", "name",
                  "subagent_type", "task_id", "branch")
 MAX_FIELD_CHARS = 500
+REDACTION_WINDOW_CHARS = 8_000
 
 
 def _user() -> str:
@@ -43,7 +44,7 @@ def audit_target(args: dict[str, Any] | None) -> dict[str, str]:
         if value is None or value == "":
             continue
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        text = redact(text[:MAX_FIELD_CHARS * 2])   # 只留 500 字，先截短再遮，很長的輸入也不會拖慢
+        text = redact(text[:REDACTION_WINDOW_CHARS])
         out[key] = text if len(text) <= MAX_FIELD_CHARS else text[:MAX_FIELD_CHARS] + "…"
     return out
 

@@ -228,8 +228,6 @@ def test_any_unicode_text_is_written_without_error(audit_folder, text, field):
     assert isinstance(row["target"], dict)
 
 
-@pytest.mark.xfail(strict=True, reason="7f586ee/7505425: audit.py:82 cuts the field to 1000 chars before redact(), so a "
-                                       "quoted value or URL password whose closing quote or @ lies past the cut leaks")
 @settings(TIMING)
 @given(st.integers(0, 300), st.integers(1100, 1500), st.sampled_from(["TOKEN", "API_KEY", "DB_PASS"]),
        st.sampled_from(['"', "'"]), st.sampled_from(["assignment", "url"]))
