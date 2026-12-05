@@ -50,7 +50,9 @@ from ..tools.base import Tool, is_secret_env_name
 from ..tools.web import url_host
 from .bash_policy import (
     DENY_PATTERNS,
+    _ASSIGNMENT,
     _bash_spec_matches,
+    _command_name,
     _looks_like_path,
     bash_outside_paths,
     bash_segments,
@@ -406,6 +408,81 @@ def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path) -> bo
     return bool(rx.match(rel) or rx.match(rel + "/"))
 
 
+_FINE_SPLIT = re.compile(r"\|\||&&|\|&|\$\(|<\(|>\(|[;|&\n\r`(){}]")
+_LAUNCHERS = {"command", "time", "nohup", "exec", "builtin", "nice", "env", "setsid", "stdbuf"}
+_POSIX_SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish"}
+_OPAQUE_HEADS = {"xargs", "eval", "iex", "invoke-expression", "cmd", "powershell", "pwsh", "wsl"}
+_VIEW_DEPTH = 4
+
+
+def _bare(word: str) -> str:
+    return word.replace('"', "").replace("'", "")
+
+
+def _fragment_words(fragment: str) -> list[str]:
+    try:
+        return split_words(fragment)
+    except ValueError:
+        return fragment.split()
+
+
+def _opaque_head(head: str, words: list[str]) -> bool:
+    if head in _OPAQUE_HEADS:
+        return True
+    return head in _POSIX_SHELLS and any(w.startswith("-") and not w.startswith("--") and "c" in w for w in words[1:])
+
+
+def _fragment_views(fragment: str, depth: int) -> tuple[list[str], bool]:
+    """一段指令實際會執行的指令字串（去掉 NAME=值、env／command／time／nohup 這類前導、路徑與 .exe、引號），
+    以及這段是不是看不出內容（bash -c、xargs、eval）。包裝程式後面每個詞都當成可能的指令再各產生一個字串。"""
+    words = _fragment_words(fragment)
+    i = 0
+    while i < len(words):
+        if _ASSIGNMENT.match(words[i]):
+            i += 1
+        elif _command_name(_bare(words[i])) in _LAUNCHERS:
+            i += 1
+            while i < len(words) and words[i].startswith("-"):
+                i += 1
+        else:
+            break
+    rest = [_bare(w) for w in words[i:]]
+    if not rest:
+        return [], False
+    head = _command_name(rest[0])
+    views = [" ".join([head, *rest[1:]])]
+    opaque = _opaque_head(head, rest)
+    if opaque or runs_other_commands(rest):
+        for j in range(1, len(rest)):
+            views.append(" ".join([_command_name(rest[j]), *rest[j + 1:]]))
+            if depth < _VIEW_DEPTH and re.search(r"[\s;&|()`$]", rest[j]):
+                inner, inner_opaque = bash_views(rest[j], depth + 1)
+                views += inner
+                opaque = opaque or inner_opaque
+    return views, opaque
+
+
+def bash_views(command: str, depth: int = 0) -> tuple[list[str], bool]:
+    """deny／ask 規則要比對的所有字串：每個片段的原文與還原後的指令（/bin/rm、FOO=1 rm、env rm、bash -c 'rm' 都還原成 rm ...）。
+    $( )、反引號、( )、{ }、&、|& 裡的指令也各自成為片段。第二個值為 True 表示指令看不出內容（bash -c、xargs、eval）或無法解析。"""
+    views: list[str] = list(bash_segments(command)) if depth == 0 else []
+    opaque = False
+    if depth == 0:
+        try:
+            shlex.split(command, posix=True)
+        except ValueError:
+            opaque = True
+    for fragment in _FINE_SPLIT.split(command):
+        fragment = fragment.strip()
+        if not fragment:
+            continue
+        views.append(fragment)
+        found, hidden = _fragment_views(fragment, depth)
+        views += found
+        opaque = opaque or hidden
+    return list(dict.fromkeys(views)), opaque
+
+
 @dataclass(frozen=True)
 class CheckScope:
     """一次權限判定所在的位置：發出呼叫的 agent 目前的權限模式與工作目錄。
@@ -504,7 +581,7 @@ class PermissionEngine:
 
     def _any(self, at: CheckScope, rules: list[Rule], tool: Tool, args: dict) -> Rule | None:
         if tool.kind == "bash":
-            for seg in bash_segments(str(args.get("command", ""))) or [""]:
+            for seg in bash_views(str(args.get("command", "")))[0] or [""]:
                 for r in rules:
                     if self._match_call(at, r, tool, args, seg):
                         return r
@@ -661,6 +738,8 @@ class PermissionEngine:
             return Decision("ask", f"命中 ask 規則 {r}", "rule")
         if source is not None and (r := self._any(at, self.ask, READ_PROBE, source)):
             return Decision("ask", f"來源檔命中 ask 規則 {r}", "rule")
+        if tool.kind == "bash" and bash_views(str(args.get("command", "")))[1]:
+            return Decision("ask", "指令包在 bash -c、xargs、eval 裡或無法解析，看不出實際執行的內容", "rule")
         if (memory := self._memory_decision(at, tool, args)) is not None:   # 要在受保護路徑的判定之前：預設位置在 ~/.penna 底下
             return memory
         allowed = self.allow + self._session_rules()

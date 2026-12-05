@@ -100,19 +100,11 @@ def rm_commands_from_templates():
         yield template.format(a="ls", b="rm a.txt")
 
 
-COMPOUND_EVASIONS_OF_DENY_RULE = frozenset({
-    "ls & rm a.txt", "ls&rm a.txt", "ls |& rm a.txt", "ls $(rm a.txt)", "ls `rm a.txt`", 'ls "$(rm a.txt)"',
-    "(rm a.txt)", "ls; (rm a.txt)", "ls <(rm a.txt)", "ls >(rm a.txt)", "{ rm a.txt; }",
-})
 DENY_RULE_COMPOUND_CASES = sorted({c for c in rm_commands_from_templates() if executes_command(c, "rm")})
 
 
 def deny_rule_case(command: str):
-    marks = [pytest.mark.xfail(strict=True, reason=(
-        "deny Bash(rm:*) is matched against text segments split only on ; && || | and newline, so rm joined by "
-        "&, |&, $( ), backticks, ( ) or { } is not seen (permission/engine.py:432-439, permission/bash_policy.py:183-187)"))] \
-        if command in COMPOUND_EVASIONS_OF_DENY_RULE else []
-    return pytest.param(command, marks=marks, id=repr(command))
+    return pytest.param(command, id=repr(command))
 
 
 @pytest.mark.parametrize("command", [deny_rule_case(c) for c in DENY_RULE_COMPOUND_CASES])
@@ -137,12 +129,7 @@ RM_SPELLINGS = {
 }
 
 
-@pytest.mark.parametrize("spelling", [
-    pytest.param(name, marks=pytest.mark.xfail(strict=True, reason=(
-        "deny Bash(rm:*) is a literal prefix on the segment text, so a path, quote, assignment or wrapper in front of "
-        "rm is not seen (permission/bash_policy.py:453-457)")))
-    for name in RM_SPELLINGS
-])
+@pytest.mark.parametrize("spelling", list(RM_SPELLINGS))
 def test_deny_rule_blocks_every_spelling_of_the_denied_command(spelling):
     assert verdict(RM_SPELLINGS[spelling], "bypassPermissions", deny=["Bash(rm:*)"]) == "deny"
 
