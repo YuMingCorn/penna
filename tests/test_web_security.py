@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import builtins
 import json
+import sys
 from collections.abc import Awaitable
+from pathlib import Path
 
 import httpx
 import pytest
@@ -434,3 +436,42 @@ async def test_connections_beyond_the_limit_are_turned_away_until_others_close(r
 async def test_a_malformed_request_target_is_a_400_not_a_server_error(running, target):
     app, _client = await running()
     assert b" 400 " in await exchange(app, head_lines(app, f"GET {target} HTTP/1.1"))
+
+
+def short_alias(path: Path) -> str | None:
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    buffer = ctypes.create_unicode_buffer(260)
+    ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, 260)
+    alias = Path(buffer.value).name
+    return alias if alias and alias.lower() != path.name.lower() else None
+
+
+@pytest.mark.asyncio
+async def test_a_short_alias_cannot_reach_a_hidden_dot_file(running):
+    app, client = await running()
+    hidden = app.workdir / ".hidden-notes.txt"
+    hidden.write_text("private", encoding="utf-8")
+    alias = short_alias(hidden)
+    if alias is None:
+        pytest.skip("this volume has no 8.3 alias for the file")
+    answer = await client.get("/download", params={"name": alias})
+    assert answer.status_code == 400 and b"private" not in answer.content
+    assert [f["name"] for f in (await client.get("/files")).json()] == []
+
+
+@pytest.mark.asyncio
+async def test_a_link_that_points_outside_the_folder_is_neither_listed_nor_downloadable(running, tmp_path):
+    app, client = await running()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    (app.workdir / "inside.txt").write_text("inside", encoding="utf-8")
+    try:
+        (app.workdir / "link.txt").symlink_to(outside)
+    except OSError:
+        pytest.skip("this account cannot create symbolic links")
+    assert [f["name"] for f in (await client.get("/files")).json()] == ["inside.txt"]
+    answer = await client.get("/download", params={"name": "link.txt"})
+    assert answer.status_code == 403 and b"outside" not in answer.content
+    assert (await client.get("/download", params={"name": "inside.txt"})).content == b"inside"

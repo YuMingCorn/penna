@@ -303,8 +303,13 @@ class WebApp:
         await send(writer, 200, PAGE.replace("__NONCE__", nonce).replace("__MAX_MB__", str(MAX_BODY_BYTES // (1024 * 1024))).encode("utf-8"), "text/html; charset=utf-8",
                    {"Content-Security-Policy": csp, "X-Frame-Options": "DENY"})
 
+    def _canonical_name(self, path: Path) -> str | None:
+        resolved = path.resolve()
+        return resolved.name if resolved.parent == self.workdir.resolve() else None
+
     async def _files(self, req, reader, writer) -> None:
-        files = sorted((p for p in self.workdir.iterdir() if p.is_file() and self._visible(p.name)),
+        files = sorted((p for p in self.workdir.iterdir()
+                        if p.is_file() and self._canonical_name(p) == p.name and self._visible(p.name)),
                        key=lambda p: p.name.lower())
         await send(writer, 200, [{"name": p.name, "size": p.stat().st_size} for p in files])
 
@@ -314,6 +319,12 @@ class WebApp:
         path = self.workdir / name
         if not path.is_file():
             raise HttpError(404, f"資料夾裡沒有 {name}")
+        canonical = self._canonical_name(path)
+        if canonical is None:
+            raise HttpError(403, f"{name} 指向資料夾以外的位置，不提供下載")
+        name = plain_file_name(canonical)
+        self._check("WebDownload", READ_PROBE, name)
+        path = self.workdir / name
         try:
             data = path.read_bytes()
         except OSError as e:   # Excel 開著活頁簿時會鎖住檔案
