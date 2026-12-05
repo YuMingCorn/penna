@@ -12,6 +12,7 @@ from __future__ import annotations
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 
 from penna.cli import screen as screen_mod
 from penna.cli.screen import Transcript, ansi_fragments, wrap_fragments
@@ -293,6 +294,31 @@ def test_incremental_rows_equal_one_shot_wrap_of_every_line(ops, width, cap):
             t.resize(arg, t.height)
         want = [norm(r) for line in t.logical_lines() for r in wrap_fragments(line, t.width)]
         assert [norm(r) for r in t.view()] == want
+
+
+def _merge_char_by_char(text: str) -> list[tuple[str, str]]:
+    """ansi_fragments 原本的寫法（逐字併進前一個同樣式片段），當成行為的參考。"""
+    out: list[tuple[str, str]] = []
+    for style, chunk, *_ in to_formatted_text(ANSI(text)):
+        if out and out[-1][0] == style:
+            out[-1] = (style, out[-1][1] + chunk)
+        else:
+            out.append((style, chunk))
+    return out
+
+
+@FAST
+@given(text=chunks)
+def test_ansi_fragments_merges_same_style_runs_like_char_by_char_merging(text):
+    assert ansi_fragments(text) == _merge_char_by_char(text)
+
+
+def test_one_write_of_a_large_block_keeps_every_line():
+    t = Transcript(max_lines=5000, width=80, height=3)
+    t.write("".join(f"line {i:05d} " + "x" * 60 + "\n" for i in range(4000)))
+    lines = t.logical_lines()
+    assert len(lines) == 4000
+    assert plain(t.view())[-1] == "line 03999 " + "x" * 60
 
 
 # ---- 性質測試 2：和每次都換整段歷史的模型比 ----

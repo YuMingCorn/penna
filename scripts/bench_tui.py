@@ -306,6 +306,11 @@ def micro(lines: int = 10_000) -> dict:
         full.write(s)
     res["c_write_line_at_cap"] = summary([timed(full.write, s)[0] for s in ansi_lines[MAX_LINES:MAX_LINES + 2000]])
 
+    # 一次寫入一大段（Rich 印整份檔案或長 diff 時就是一次 write）：同樣式的長段落不能是平方成本
+    block = "".join(f"line {i:05d} " + "x" * 68 + "\n" for i in range(4000))
+    res["c_write_block_4000_lines_once"] = summary(
+        [timed(Transcript(max_lines=5000, width=120, height=40).write, block)[0] for _ in range(5)])
+
     # 單一未換行長段落持續串流：每個 chunk 都重排整條邏輯行
     long_t = Transcript(width=120, height=40)
     con_l = _console(_TranscriptFile(long_t))

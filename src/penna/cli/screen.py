@@ -17,7 +17,8 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from itertools import chain
+from itertools import chain, groupby
+from operator import itemgetter
 from pathlib import Path
 from typing import Any, Callable
 
@@ -82,14 +83,10 @@ def wrap_fragments(frags: Fragments, width: int) -> list[Fragments]:
 
 
 def ansi_fragments(text: str) -> Fragments:
-    """ANSI 文字 → 合併相鄰同樣式的片段（ANSI() 會把每個字拆成一個片段）。"""
-    out: Fragments = []
-    for style, chunk, *_ in to_formatted_text(ANSI(text)):
-        if out and out[-1][0] == style:
-            out[-1] = (style, out[-1][1] + chunk)
-        else:
-            out.append((style, chunk))
-    return out
+    """ANSI 文字 → 合併相鄰同樣式的片段（ANSI() 會把每個字拆成一個片段）。
+    每段同樣式的字一次 join：逐字相加會讓一大段同樣式文字的成本變成平方（320 KB 約 2 秒）。"""
+    return [(style, "".join(f[1] for f in run))
+            for style, run in groupby(to_formatted_text(ANSI(text)), key=itemgetter(0))]
 
 
 def _join(row: Fragments, pending: Fragments) -> Fragments:
