@@ -49,9 +49,6 @@ class _HungProcess:
         return 0
 
 
-@pytest.mark.xfail(strict=True, reason="shell.collect creates proc.wait() before it awaits the pipe reader, so a second "
-                                       "cancel during cleanup leaves it never awaited; src/penna/tools/shell.py is outside "
-                                       "the leaks lane")
 @pytest.mark.asyncio
 async def test_cancelling_twice_during_cleanup_leaves_no_coroutine_unawaited():
     from penna.tools.shell import collect

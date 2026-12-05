@@ -171,9 +171,9 @@ async def collect(proc: asyncio.subprocess.Process, tree: "ProcessTree", timeout
     finally:
         tree.kill()
         # 樹結束後管線就會關閉；逃出行程群組的後代（setsid）可能還握著，所以等待有上限，到了就放棄讀取
-        for waiting in (io, proc.wait()):
+        for waiting in (lambda: io, proc.wait):
             try:
-                await asyncio.wait_for(waiting, LINGER_SECONDS)
+                await asyncio.wait_for(waiting(), LINGER_SECONDS)
             except (asyncio.TimeoutError, OSError, ValueError):
                 pass
     return Collected(bytes(out), bytes(err), proc.returncode, timed_out, lingered)
