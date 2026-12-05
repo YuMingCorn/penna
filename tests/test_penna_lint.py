@@ -314,6 +314,16 @@ BAD = [
             await writer.drain()
             self.running = asyncio.ensure_future(run())
         """),
+    ("PL022", """
+        import dotenv
+        def without_project_dotenv(load):
+            real = dotenv.find_dotenv
+            dotenv.find_dotenv = lambda *args, **kwargs: ""
+            try:
+                return load()
+            finally:
+                dotenv.find_dotenv = real
+        """),
     ("PL021", """
         async def _can_use_tool(self, req):
             future = asyncio.get_running_loop().create_future()
@@ -577,6 +587,17 @@ GOOD = [
             if self.closed:
                 raise HttpError(409, "closed")
             self.other = 1
+        """),
+    ("PL022", """
+        import sys
+        class Box:
+            def __init__(self, sink):
+                self.sink = sink
+        def redirect(box, sink):
+            sys.stdout = sink
+            box.sink = sink
+            local = Box(sink)
+            local.sink = None
         """),
     ("PL021", """
         async def _can_use_tool(self, req, counter):

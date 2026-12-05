@@ -919,5 +919,17 @@ def _inert_noqa(src: Source) -> Iterator[Hit]:
                 yield node, f"`{m[0].strip()}` names no check CI runs"
 
 
+@rule("PL022", "module-attribute-monkeypatch",
+      bug="assigning to an attribute of an imported module replaces it for the whole process, every thread and every "
+          "coroutine, so a concurrent caller sees the patch, and a failure between patch and restore leaves it in place",
+      use="pass the value in (a parameter or an argument of the call), or wrap the library call so only your caller is affected",
+      evidence="comments-rest lane: permission/trust.py without_project_dotenv")
+def _module_attribute_monkeypatch(src: Source) -> Iterator[Hit]:
+    for node in src.of(ast.Assign, ast.AugAssign, ast.AnnAssign):
+        for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id in src.imports                     and src.imports[target.value.id] != "sys":
+                yield target, f"{src.canonical(target)} is assigned on an imported module"
+
+
 if __name__ == "__main__":
     sys.exit(main())

@@ -168,3 +168,8 @@ src/penna/tools/browser.py:PL020:PlaywrightBackend._ensure|await async_playwrigh
 # PL021 dict-keyed-by-tool-call-id: cli/web.py pending and questions are H2 (a local model that reuses call_0 overwrites the first card); the sec-web lane fixes it.
 src/penna/cli/web.py:PL021:WebApp._ask_user|self.questions[q.tool_call_id]
 src/penna/cli/web.py:PL021:WebApp._can_use_tool|self.pending[req.tool_call_id]
+
+# PL022 module-attribute-monkeypatch: permission/trust.py swaps dotenv.find_dotenv for the whole process while it loads (comments-rest lane); cli/keymap.py replaces a prompt_toolkit private cache to fix prefix matching. Retire by passing the value in or by wrapping the call.
+src/penna/cli/keymap.py:PL022:install_vt_parser_guard|vp._IS_PREFIX_OF_LONGER_MATCH_CACHE
+src/penna/permission/trust.py:PL022:without_project_dotenv|dotenv.find_dotenv
+src/penna/permission/trust.py:PL022:without_project_dotenv|dotenv.find_dotenv #2
