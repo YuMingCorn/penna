@@ -322,9 +322,9 @@ BAD_INPUTS = [
     ({}, "missing required argument(s): questions"),       # 執行器先擋下少了必填欄位的呼叫
     ({"questions": None}, "questions is required"),
     ({"questions": []}, "at least 1 question"),
-    ({"questions": "年度"}, "questions must be a list"),
+    ({"questions": "年度"}, "questions[0]: expected object"),   # 單一值先包成清單，元素不是物件：schema 檢查先擋下
     ({"questions": [YEAR] * 5}, f"at most {MAX_QUESTIONS} questions"),
-    ({"questions": ["報表要用哪一年？"]}, "questions[0] must be an object"),
+    ({"questions": ["報表要用哪一年？"]}, "questions[0]: expected object"),
     ({"question": "舊格式？", "options": ["a", "b"]}, "missing required argument(s): questions"),   # 舊的單題格式不再接受
     ({"questions": [q_with(header="")]}, "questions[0].header is required"),
     ({"questions": [q_with(header="這個標題真的太長了超過十二個字")]}, f"longer than {MAX_HEADER_CHARS}"),

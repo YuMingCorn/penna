@@ -1,13 +1,17 @@
 """串流工具執行器：模型還在串流時，就先啟動唯讀、自動放行的工具呼叫。
 
 每一輪建立一個執行器：
-  maybe_launch(i, ...)  第 i 個呼叫的參數已完整（下一個呼叫開始串流時）就呼叫。參數能嚴格解析、
-                        `tool.is_read_only(args)` 為真、而且前面的呼叫都已提早處理時，在背景跑
+  maybe_launch(i, ...)  第 i 個呼叫的參數已完整（下一個呼叫開始串流時）就呼叫。參數能嚴格解析、對照 schema 沒有錯誤
+                        也不需要轉型（tools.schema.validate_args）、`tool.is_read_only(args)` 為真、
+                        而且前面的呼叫都已提早處理時，在背景跑
                         before_tool hook（套用 updatedInput、記下 additionalContext）與權限判定；
                         判定是 allow（不用詢問）且套用後仍唯讀，就立刻開始執行。這個方法不會阻塞串流。
   finish(calls)         依原本順序送出事件（ToolCall → hook／權限 → 工具轉送的事件 → ToolResult）。
                         等待已提早啟動的工具；其餘唯讀呼叫並行（bounded_gather），會修改狀態或出錯的
                         呼叫逐一執行；之後跑 after_tool（＋after_edit／on_error）。
+finish 解析參數時（repair_tool_json 修 JSON 文字）再用 validate_args 對照 schema：能無損轉型的就轉（"5" → 5），
+有明確不符的回錯誤給模型，說明每個欄位期望的型別與收到的值。延遲載入、還沒啟用的工具參數有錯時，錯誤多提示先用
+ToolSearch 載入 schema；參數正確而且獲准執行時，和 ToolSearch 一樣啟用它（下一輪起送 schema）。
 每個呼叫的 before_tool hook 與權限判定只跑一次，結果在 finish 重用。只有「前綴」的呼叫會提早執行：
 一旦有一個呼叫不能提早，它後面的呼叫都留到 finish，避免唯讀呼叫跑在前面會修改檔案的呼叫之前。
 上限（都來自 agent.config）：
@@ -37,6 +41,7 @@ from .trace import judge_scope
 from ..model.client import repair_tool_json
 from ..permission.engine import Decision
 from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output
+from ..tools.schema import validate_args
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -175,17 +180,33 @@ class EventQueue:
             self._space.set()
 
 
+def _canonical(args: dict[str, Any]) -> str:
+    return json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
+
+
 def _strict_args(tool: Tool, raw_args: str) -> dict[str, Any] | None:
-    """嚴格解析（不修補）：要是 JSON 物件且必要參數齊全，否則回傳 None（留給 finish 用修補解析）。"""
+    """嚴格解析（不修補）：要是 JSON 物件、對照 schema 沒有錯誤而且不需要轉型，否則回傳 None（留給 finish 處理）。
+    轉型要靠 JSON 文字比對才看得出來：True == 1、5 == 5.0 在 Python 裡相等。"""
     try:
         args = json.loads(raw_args or "{}")
     except (json.JSONDecodeError, ValueError):
         return None
     if not isinstance(args, dict):
         return None
-    if any(k not in args for k in tool.parameters.get("required", [])):
+    fitted, problems = validate_args(tool.parameters, args)
+    if problems or _canonical(fitted) != _canonical(args):
         return None
     return args
+
+
+def _invalid_arguments(tool: Tool, problems: list[str], registry: ToolRegistry) -> str:
+    """參數對照 schema 有錯：每個欄位一行（期望的型別與模型給的值）。延遲載入、還沒啟用的工具，模型沒看過
+    完整的 schema，多提示一句先用 ToolSearch 載入。"""
+    lines = "\n".join(f"- {p}" for p in problems)
+    text = f"Error: invalid arguments for {tool.name}:\n{lines}\nCall the tool again with valid arguments."
+    if tool.defer and not registry.is_active(tool.name):
+        text += f" Its full schema is not loaded: call ToolSearch with select:{tool.name} first."
+    return text
 
 
 def _changes_files(tool: Tool, args: dict[str, Any] | None) -> bool:
@@ -373,13 +394,15 @@ class StreamingToolExecutor:
             else:
                 try:
                     args = repair_tool_json(c.raw_args or "{}")
-                    missing = [k for k in tool.parameters.get("required", []) if k not in args]
-                    if missing:
-                        raise ValueError(f"missing required argument(s): {', '.join(missing)}")
-                    c.args = args
                 except (json.JSONDecodeError, ValueError) as exc:
                     c.error = (f"Error: invalid arguments for {c.name}: {exc}. "
                                "Call the tool again with a valid JSON object.")
+                else:
+                    args, problems = validate_args(tool.parameters, args)
+                    if problems:
+                        c.error = _invalid_arguments(tool, problems, self.registry)
+                    else:
+                        c.args = args
             yield ev.ToolCall(id=c.id, name=c.name, args=c.args or {"_raw": c.raw_args})
 
         for pos, c in enumerate(calls):
@@ -413,6 +436,7 @@ class StreamingToolExecutor:
                 yield event
             if c.allowed and not c.error:
                 c.circuit_key = key
+                self.registry.activate([c.name])   # 延遲載入的工具參數正確、獲准執行：和 ToolSearch 一樣，下一輪起送 schema
 
         await self._checkpoint(calls)
 

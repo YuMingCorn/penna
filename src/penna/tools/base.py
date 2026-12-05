@@ -255,6 +255,11 @@ class ToolRegistry:
                 done.append(n)
         return done
 
+    def is_active(self, name: str) -> bool:
+        """這個工具的 schema 現在會送給模型：不是延遲載入的工具，或已被 ToolSearch（或一次成功的呼叫）啟用。"""
+        t = self.tools.get(name)
+        return t is not None and (not t.defer or name in self._activated)
+
     def set_deferred(self, names: Iterable[str], deferred: bool) -> None:
         """把指定工具設成（或取消）延遲載入；登錄表裡沒有的名稱略過。工具換成新物件，原本的位置不變。"""
         for n in names:

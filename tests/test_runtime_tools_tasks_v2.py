@@ -485,7 +485,7 @@ async def test_agent_permission_mode_cannot_escalate_and_rejects_unknown(tmp_pat
     events = await collect(query("x", ctx))
     results = [r for r in of(events, ev.ToolResult) if r.agent == "lead"]
     assert "more permissive" in results[0].content and not (tmp_path / "x.txt").exists()
-    assert results[1].is_error and "unknown permission mode" in results[1].content
+    assert results[1].is_error and "permission_mode" in results[1].content and "godmode" in results[1].content   # enum 先擋下，訊息列出可用的值
 
 
 class _RoutedModel:
