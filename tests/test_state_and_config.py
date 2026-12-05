@@ -765,3 +765,12 @@ async def test_config_set_sampling_without_pool_updates_the_model(work, isolated
     app = make_app(work, model=lead)
     await run(app, "/config set seed 0")
     assert lead.sampling.seed == 0 and lead.sampling.temperature == 0.2
+
+
+def test_renderer_says_so_when_an_always_allow_was_not_remembered():
+    r, _, _ = make_renderer()
+    r.handle(ev.PermissionDecision(tool_call_id="p1", tool="Bash", verdict="allow", source="user", remember=True, rules=[]))
+    assert "沒有記住 Bash" in r.console.file.getvalue()
+    r.handle(ev.PermissionDecision(tool_call_id="p2", tool="Bash", verdict="allow", source="user", remember=True,
+                                   rules=["Bash(ls)"]))
+    assert r.console.file.getvalue().count("沒有記住") == 1

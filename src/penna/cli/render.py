@@ -827,6 +827,8 @@ class Renderer:
                    if s.approval is not None and s.approval.tool_call_id == e.tool_call_id else s)
             if e.verdict == "deny" and e.source != "user":
                 self._line(f"· 已拒絕 {e.tool}：{e.reason}", "red dim")
+            elif e.verdict == "allow" and e.remember and not e.rules:
+                self._line(f"· 沒有記住 {e.tool} 的「一律允許」，下次還會再問", "yellow dim")
         elif isinstance(e, ev.ToolProgress):
             # 進度更新頻繁，不逐筆印行：只寫進 ui_store（那個工具的 progress 與正在做的事）並刷新狀態列
             pct = f" {e.percent:.0f}%" if e.percent is not None else ""

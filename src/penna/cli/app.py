@@ -303,7 +303,7 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
             suggestion = ", ".join("修改這個資料夾裡的檔案，penna 設定、.git、.env、AGENTS.md 除外" if s == "Edit(./**)" else s
                                    for s in req.suggestion) if can_always else ""
             if can_always:
-                where = "寫進 .agent/settings.local.json，之後都不再問" if req.persist else "本次對話有效"
+                where = "會嘗試寫進 .agent/settings.local.json，之後都不再問" if req.persist else "本次對話有效"
                 console.print(Text(f"  [a] 會一律允許：{suggestion}（{where}）", style="dim"), soft_wrap=True)
             # 最安全的選項排第一也是預設：沒看清楚就按 Enter 只會拒絕
             choices = [Choice("n", "拒絕", "可輸入 n <理由>"), Choice("y", "允許")]
