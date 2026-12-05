@@ -238,6 +238,7 @@ class OpenAIModel:
         self.api_key = api_key or "local"   # 子程序的環境變數不帶這個值：由擁有它的 ModelPool 登記進 ChildEnv
         self.transport = transport
         self._http: httpx.AsyncClient | None = None
+        self._retired_http: list[httpx.AsyncClient] = []
         self._name = model
         self.sampling = replace(sampling or Sampling(), temperature=temperature)
         self.fallback_model = fallback_model
@@ -372,12 +373,24 @@ class OpenAIModel:
         if api_key is not None:
             self.api_key = api_key or "local"
         if base_url is not None or api_key is not None:
-            self._http = None
+            self._retire_http()
         if model is not None:
             self.name = model
         if engine is not None:
             self.engine = _engine_name(engine)
             self.endpoint.refresh()
+
+    def _retire_http(self) -> None:
+        if self._http is not None:
+            self._retired_http.append(self._http)
+            self._http = None
+
+    async def aclose(self) -> None:
+        await self.aclose_background()
+        self._retire_http()
+        clients, self._retired_http = self._retired_http, []
+        for client in clients:
+            await client.aclose()
 
     def _root_url(self) -> str:
         root = self.base_url.rstrip("/")

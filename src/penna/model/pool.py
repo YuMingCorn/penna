@@ -713,7 +713,7 @@ class ModelPool:
 
     async def aclose(self) -> None:
         """收尾：取消各節點還在跑的背景任務，不留任務。"""
-        await bounded_gather(IO_FANOUT, [m.aclose_background for m in self._node_models()])
+        await bounded_gather(IO_FANOUT, [m.aclose for m in self._node_models()])
 
     def _node_models(self) -> list[OpenAIModel]:
         return [m for m in [*self.models.values(), *self.attached] if isinstance(m, OpenAIModel)]

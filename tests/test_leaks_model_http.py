@@ -6,8 +6,6 @@ from penna.model.client import OpenAIModel
 from penna.model.pool import ModelPool
 from tests.fake import chunk, sse_transport
 
-OUTSIDE_LANE = "OpenAIModel never closes its httpx client; the fix is in src/penna/model/client.py"
-
 
 def _model() -> OpenAIModel:
     reply = [chunk("hi", finish="stop")]
@@ -19,7 +17,6 @@ async def _stream_once(model: OpenAIModel) -> None:
         pass
 
 
-@pytest.mark.xfail(strict=True, reason=OUTSIDE_LANE)
 @pytest.mark.asyncio
 async def test_closing_the_pool_closes_the_http_client_of_every_node():
     model = _model()
@@ -29,7 +26,6 @@ async def test_closing_the_pool_closes_the_http_client_of_every_node():
     assert client.is_closed
 
 
-@pytest.mark.xfail(strict=True, reason=OUTSIDE_LANE)
 @pytest.mark.asyncio
 async def test_closing_the_pool_also_closes_the_client_replaced_by_reconfigure():
     model = _model()
