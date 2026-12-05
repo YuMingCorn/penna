@@ -306,6 +306,18 @@ def _find_indent_shifted(fl: _FileLines, old: str) -> list[tuple[int, int, tuple
     return out
 
 
+QUOTE_FOLD = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})   # 左右單引號、左右雙引號 → 直引號
+
+
+def _find_all(text: str, target: str) -> list[tuple[int, int]]:
+    """target 在 text 裡不重疊的所有位置 (start, end)。"""
+    spans, pos = [], 0
+    while target and (a := text.find(target, pos)) >= 0:
+        spans.append((a, a + len(target)))
+        pos = a + len(target)
+    return spans
+
+
 def _apply(text: str, spans: list[tuple[int, int, str]]) -> str:
     parts, pos = [], 0
     for s, e, rep in spans:
@@ -370,15 +382,26 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
     note = ""
 
     count = text.count(old)
+    # 彎引號當直引號找：一個字元換一個字元，位置和原文對得上；取代時用原文接起來，沒被取代的地方彎引號原樣保留
+    ftext, fold_old = text.translate(QUOTE_FOLD), old.translate(QUOTE_FOLD)
+    spans1 = [] if count or (ftext == text and fold_old == old) else _find_all(ftext, fold_old)
     if count:
         if count > 1 and not replace_all:
             return (f"Error: old_string appears {count} times in {path_s}; "
                     "add more context or set replace_all=true")
         result = text.replace(old, new_e) if replace_all else text.replace(old, new_e, 1)
         n_rep = count if replace_all else 1
+    elif spans1:
+        if len(spans1) > 1 and not replace_all:
+            return (f"Error: old_string appears {len(spans1)} times in {path_s} "
+                    "(treating curly quotes as straight quotes); add more context or set replace_all=true")
+        use1 = spans1 if replace_all else spans1[:1]
+        result = _apply(text, [(s, e, new_e) for s, e in use1])
+        n_rep = len(use1)
+        note = "matched after treating curly quotes as straight quotes; new_string was inserted as given"
     else:
-        fl = _FileLines(text)
-        spans2 = _find_normalized(fl, old)
+        fl = _FileLines(ftext)
+        spans2 = _find_normalized(fl, fold_old)
         if spans2:
             if len(spans2) > 1 and not replace_all:
                 return (f"Error: old_string appears {len(spans2)} times in {path_s} "
@@ -388,7 +411,7 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
             n_rep = len(use)
             note = "matched after normalizing line endings / trailing whitespace"
         else:
-            spans3 = _find_indent_shifted(fl, old) if reindent else []
+            spans3 = _find_indent_shifted(fl, fold_old) if reindent else []
             if not spans3:
                 return f"Error: old_string not found in {path_s}"
             if len(spans3) > 1 and not replace_all:
@@ -663,7 +686,8 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
              obj({"file_path": {"type": "string"}, "content": {"type": "string"}}, ["file_path", "content"]),
              _async(_write), kind="edit", path_arg="file_path"),
         Tool("Edit", ("Replace exact text in a file. old_string must appear exactly once unless replace_all is true. "
-                      f"Tolerates CRLF/LF and trailing-whitespace differences{reindent_note}. Read the file first."),
+                      f"Tolerates CRLF/LF, trailing-whitespace and curly-versus-straight quote differences{reindent_note}. "
+                      "Read the file first."),
              obj({"file_path": {"type": "string"}, "old_string": {"type": "string"},
                   "new_string": {"type": "string"}, "replace_all": {"type": "boolean"}},
                  ["file_path", "old_string", "new_string"]),
