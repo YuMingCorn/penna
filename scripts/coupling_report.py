@@ -7,9 +7,10 @@ Imports come in three kinds that are never mixed:
   deferred       sits inside a function body
   type_checking  sits under `if TYPE_CHECKING:`
 
-A deferred import is cycle-dodging when promoting it to top level would close an import-time cycle,
-that is, its target already reaches its module through top-level imports. Rules built on these
-definitions are enforced by tests/test_architecture_layers.py.
+A deferred import is cycle-dodging when promoting it to top level would close an import-time cycle between
+two modules, that is, its target already reaches its module through top-level imports. Between subpackages
+that already cycle at import time, deferred imports are listed apart: promoting one adds no new cycle.
+Rules built on these definitions are enforced by tests/test_architecture_layers.py.
 """
 
 from __future__ import annotations
@@ -101,6 +102,7 @@ class Module:
 
 @dataclass
 class Graph:
+    package: str
     modules: dict[str, Module]
     imports: list[Import]
     unresolved: list[Import]
@@ -306,7 +308,7 @@ def build_graph(package_dir: Path = PKG, display_root: Path = ROOT) -> Graph:
         dynamic.extend(collector.dynamic)
         bindings[module.name] = collector.bindings
     variables = {name: _module_variables(module.tree) for name, module in modules.items()}
-    return Graph(modules, imports, unresolved, dynamic, bindings, variables)
+    return Graph(package_dir.name, modules, imports, unresolved, dynamic, bindings, variables)
 
 
 def adjacency(imports: Iterable[Import], key: Callable[[str], str] = lambda name: name) -> dict[str, set[str]]:
@@ -407,21 +409,22 @@ def upward_import_violations(graph: Graph, layers: Sequence[str]) -> list[Violat
 
 
 def cycle_dodging_deferrals(graph: Graph) -> list[Violation]:
-    """Deferred imports whose promotion to top level would close an import-time cycle, by module or by subpackage."""
     by_module = adjacency(graph.imports_of_kind(IMPORT_TIME))
-    by_subpackage = adjacency(graph.imports_of_kind(IMPORT_TIME), subpackage_of)
     found: list[Violation] = []
     for imp in graph.imports_of_kind(frozenset({ImportKind.DEFERRED})):
-        for scope, adj, source, target in (("module", by_module, imp.source, imp.target),
-                                           ("subpackage", by_subpackage, subpackage_of(imp.source),
-                                            subpackage_of(imp.target))):
-            chain = shortest_path(adj, target, source)
-            if chain:
-                found.append(Violation("cycle-dodging-deferral", (imp.source, imp.target), imp.path, imp.line,
-                                       f"deferred import of {imp.target} avoids a {scope} cycle: "
-                                       f"{' -> '.join([source, *chain])} would close at import time"))
-                break
+        chain = shortest_path(by_module, imp.target, imp.source)
+        if chain:
+            found.append(Violation("cycle-dodging-deferral", (imp.source, imp.target), imp.path, imp.line,
+                                   f"deferred import of {imp.target} avoids a module cycle: "
+                                   f"{' -> '.join([imp.source, *chain])} would close at import time"))
     return found
+
+
+def deferrals_inside_subpackage_cycle(graph: Graph) -> list[Import]:
+    components = subpackage_cycles(graph, IMPORT_TIME)
+    return [imp for imp in graph.imports_of_kind(frozenset({ImportKind.DEFERRED}))
+            if any({subpackage_of(imp.source), subpackage_of(imp.target)} <= comp for comp in components)
+            and subpackage_of(imp.source) != subpackage_of(imp.target)]
 
 
 @dataclass(frozen=True)
@@ -432,6 +435,13 @@ class PrivateReach(_Located):
     via: str
     path: str
     line: int
+
+
+@dataclass
+class _Scope:
+    local: set[str]
+    declared_global: set[str]
+    imported: set[str]
 
 
 class _UsageScanner:
@@ -451,7 +461,7 @@ class _UsageScanner:
                 for name in filter(is_private, imp.names):
                     self.private.append(PrivateReach(imp.source, imp.target, name, "import", imp.path, imp.line))
 
-    def _walk(self, body: Iterable[ast.AST], scopes: list[tuple[set[str], set[str]]]) -> None:
+    def _walk(self, body: Iterable[ast.AST], scopes: list[_Scope]) -> None:
         for node in body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 outer = [*node.decorator_list, *node.args.defaults, *(d for d in node.args.kw_defaults if d)]
@@ -461,7 +471,7 @@ class _UsageScanner:
             self._inspect(node, scopes)
             self._walk(ast.iter_child_nodes(node), scopes)
 
-    def _inspect(self, node: ast.AST, scopes: list[tuple[set[str], set[str]]]) -> None:
+    def _inspect(self, node: ast.AST, scopes: list[_Scope]) -> None:
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and is_private(node.attr):
             target = self._module_of(node.value)
             if target and target != self.module.name:
@@ -482,7 +492,7 @@ class _UsageScanner:
             dotted = f"{binding.module}.{rest}" if rest else binding.module
         return dotted if dotted in self.graph.modules else None
 
-    def _global_of(self, expr: ast.AST, scopes: list[tuple[set[str], set[str]]]) -> tuple[str, str] | None:
+    def _global_of(self, expr: ast.AST, scopes: list[_Scope]) -> tuple[str, str] | None:
         if isinstance(expr, ast.Name):
             return self._global_named(expr.id, scopes)
         if isinstance(expr, ast.Attribute):
@@ -490,10 +500,11 @@ class _UsageScanner:
             return (owner, expr.attr) if owner else None
         return None
 
-    def _global_named(self, name: str, scopes: list[tuple[set[str], set[str]]]) -> tuple[str, str] | None:
-        if any(name in local for local, _ in scopes):
+    def _global_named(self, name: str, scopes: list[_Scope]) -> tuple[str, str] | None:
+        if any(name in scope.local for scope in scopes):
             return None
-        if name in self.graph.module_variables[self.module.name]:
+        imported_here = any(name in scope.imported for scope in scopes)
+        if not imported_here and name in self.graph.module_variables[self.module.name]:
             return self.module.name, name
         binding = self.bindings.get(name)
         if binding and binding.attr and binding.attr in self.graph.module_variables.get(binding.module, {}):
@@ -501,9 +512,9 @@ class _UsageScanner:
         return None
 
     def _record_write_through_target(self, target: ast.AST, line: int,
-                                     scopes: list[tuple[set[str], set[str]]]) -> None:
+                                     scopes: list[_Scope]) -> None:
         if isinstance(target, ast.Name):
-            if any(target.id in declared for _, declared in scopes):
+            if any(target.id in scope.declared_global for scope in scopes):
                 self._write(self.module.name, target.id, line, "rebind")
         elif isinstance(target, ast.Attribute):
             owner = self._module_of(target.value)
@@ -514,7 +525,7 @@ class _UsageScanner:
         elif isinstance(target, ast.Subscript) and (ref := self._global_of(target.value, scopes)):
             self._write(*ref, line, "item-store")
 
-    def _record_call(self, node: ast.Call, scopes: list[tuple[set[str], set[str]]]) -> None:
+    def _record_call(self, node: ast.Call, scopes: list[_Scope]) -> None:
         func = node.func
         if isinstance(func, ast.Attribute) and func.attr in MUTATING_METHODS:
             if ref := self._global_of(func.value, scopes):
@@ -529,10 +540,11 @@ class _UsageScanner:
         self.writes.append(GlobalWrite(self.module.name, owner, name, self.module.path, line, how))
 
 
-def _function_scope(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[set[str], set[str]]:
+def _function_scope(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> _Scope:
     args = fn.args
     local = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg) if a}
     declared: set[str] = set()
+    imported: set[str] = set()
     stack = list(fn.body)
     while stack:
         node = stack.pop()
@@ -541,10 +553,10 @@ def _function_scope(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[set[str
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             local.add(node.id)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            local.update((a.asname or a.name).split(".")[0] for a in node.names)
+            imported.update((a.asname or a.name).split(".")[0] for a in node.names)
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             stack.extend(ast.iter_child_nodes(node))
-    return local - declared, declared
+    return _Scope(local - declared - imported, declared, imported)
 
 
 def _flatten_targets(target: ast.AST) -> Iterator[ast.AST]:
@@ -685,6 +697,9 @@ def build_report(graph: Graph) -> dict[str, object]:
             for view, kinds in (("import_time", IMPORT_TIME), ("runtime", RUNTIME), ("with_type_checking", EVERYTHING))
         },
         "cycle_dodging_deferrals": _violation_rows(cycle_dodging_deferrals(graph)),
+        "deferrals_inside_subpackage_cycle": [
+            {"location": i.location, "source": i.source, "target": i.target}
+            for i in deferrals_inside_subpackage_cycle(graph)],
         "module_metrics": [vars(m) | {"instability": round(m.instability, 3)} for m in module_metrics(graph)],
         "subpackage_metrics": [vars(m) | {"instability": round(m.instability, 3)} for m in subpackage_metrics(graph)],
         "private_reaches": [vars(r) | {"location": r.location} for r in private if r.source != r.target],
@@ -738,8 +753,13 @@ def render_report(report: dict[str, object], top: int) -> str:
         out.extend(f"      {len(comp)} modules: {', '.join(_short(m) for m in comp)}" for comp in cycles["module"])
 
     dodges = report["cycle_dodging_deferrals"]
-    out.append(f"\nDeferred imports that dodge a cycle: {len(dodges)}")
+    out.append(f"\nDeferred imports that dodge a module cycle: {len(dodges)}")
     out.extend(f"  {d['location']}  {d['detail']}" for d in dodges)
+
+    inside = report["deferrals_inside_subpackage_cycle"]
+    out.append(f"\nDeferred imports between subpackages that already cycle at import time "
+               f"(promoting one adds no subpackage cycle): {len(inside)}")
+    out.extend(f"  {d['location']}  {_short(d['source'])} -> {_short(d['target'])}" for d in inside)
 
     out.append(f"\nPer-subpackage coupling (fan-in/out count other subpackages; instability = out / (in + out))")
     out.append(_table(["subpackage", "fan-in", "fan-out", "instability", "top/def/tc imports out"],
