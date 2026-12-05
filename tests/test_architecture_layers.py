@@ -30,6 +30,7 @@ UPWARD_IMPORT_EXCEPTIONS = frozenset({
     ("context.session", "runtime.events"),
     ("context.session", "runtime.trace"),
     ("context.settings", "permission.engine"),
+    ("context.settings", "permission.modes"),
     ("model.classifier", "runtime.events"),
     ("model.classifier", "runtime.trace"),
     ("model.classifier", "tools.base"),
@@ -71,7 +72,7 @@ CYCLE_DODGING_DEFERRALS = frozenset({
 _PRIVATE_NAMES_BY_MODULE_PAIR = {
     ("cli.admin", "context.settings"): {"_read_json"},
     ("cli.screen", "cli.keymap"): {"_unhandled_hook"},
-    ("permission.engine", "permission.bash_policy"): {"_bash_spec_matches", "_looks_like_path"},
+    ("permission.engine", "permission.bash_policy"): {"_ASSIGNMENT", "_bash_spec_matches", "_command_name", "_looks_like_path"},
     ("runtime.loop", "runtime.executor"): {"_shown_path"},
     ("tools.document_write", "tools.base"): {"_async"},
     ("tools.document_write", "tools.spreadsheet"): {"_XML_ILLEGAL"},
