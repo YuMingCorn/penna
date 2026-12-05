@@ -436,6 +436,16 @@ def _strip_unprompted_mode(data: dict[str, Any], source: str, items: list[RiskIt
     return out
 
 
+def _strip_project_allow(data: dict[str, Any], source: str, items: list[RiskItem]) -> dict[str, Any]:
+    perms = data.get("permissions")
+    if not isinstance(perms, dict) or not perms.get("allow"):
+        return data
+    allow = perms["allow"]
+    for rule in allow if isinstance(allow, list) else [allow]:
+        items.append(RiskItem("permission", clean_detail(f"permissions.allow={rule}"), source))
+    return {**data, "permissions": {k: v for k, v in perms.items() if k != "allow"}}
+
+
 def _strip_project_risks(data: dict[str, Any], path: Path) -> tuple[dict[str, Any], list[RiskItem]]:
     """專案層設定檔去掉啟動風險之後的內容，加上被去掉的項目。不改動傳入的 data。"""
     source = str(path)
@@ -469,7 +479,7 @@ def _strip_project_risks(data: dict[str, Any], path: Path) -> tuple[dict[str, An
         models.pop("routing", None)
         models.pop("fallback_order", None)
         safe["models"] = models
-    return _strip_unprompted_mode(safe, source, items), items
+    return _strip_unprompted_mode(_strip_project_allow(safe, source, items), source, items), items
 
 
 def _fail_closed(s: Settings, error: str) -> None:

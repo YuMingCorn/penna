@@ -113,7 +113,7 @@ def test_only_launch_risks_count_instructions_skills_and_plain_env_do_not(tmp_pa
     (tmp_path / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
     (tmp_path / ".agent" / "skills" / "demo").mkdir(parents=True)
     (tmp_path / ".agent" / "skills" / "demo" / "SKILL.md").write_text("---\nname: demo\ndescription: x\n---\n", encoding="utf-8")
-    (tmp_path / ".agent" / "settings.json").write_text(json.dumps({"permissions": {"allow": ["Bash(ls)"]}}), encoding="utf-8")
+    (tmp_path / ".agent" / "settings.json").write_text(json.dumps({"permissions": {"deny": ["Bash(rm:*)"]}}), encoding="utf-8")
     cwd = tmp_path / "cwd"
     cwd.mkdir()
     (cwd / ".env").write_text("AGENT_MODE=default\n", encoding="utf-8")
