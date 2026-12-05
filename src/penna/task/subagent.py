@@ -241,17 +241,16 @@ def agent_tool(max_turns: int = 50) -> Tool:
         "across many files, or do a self-contained change), and get back only its final report. Use it to keep "
         "your own context small. The subagent cannot see this conversation, so the prompt must contain every "
         "detail it needs. Several Agent calls in one turn run in parallel, a limited number at a time. "
-        "Subagents may launch their own "
-        "subagents up to a fixed nesting depth. Set background=true to get a task id right away and receive "
-        "the report in a later turn; set permission_mode to run the subagent under a stricter mode "
-        "(e.g. 'plan' for read-only research).",
+        "Subagents may launch their own subagents up to a fixed nesting depth. "
+        "Set permission_mode to run the subagent under a stricter mode (e.g. 'plan' for read-only research).",
         obj({"description": {"type": "string", "description": "3-6 word summary shown to the user"},
              "prompt": {"type": "string", "description": "Complete, self-contained task for the subagent"},
              "node": {"type": "string", "description": "Optional model node name or tier ('primary', 'fast', 'low') to offload this subagent"},
              "permission_mode": {"type": "string", "enum": list(MODES),
                                  "description": "Optional permission mode for this subagent; cannot be more permissive than yours"},
              "background": {"type": "boolean",
-                            "description": "Run in the background and return a task id immediately (default false)"}},
+                            "description": "Return a task id now and deliver the final report in a later turn "
+                                           "(default false)"}},
             ["description", "prompt"]),
         run, kind="other", read_only=True, auto_allow=True, max_output=RESULT_LIMIT,
         timeout_s=MAX_TOOL_TIMEOUT,   # 前景子 agent 可能跑很久；背景子 agent 立刻回傳，不受影響

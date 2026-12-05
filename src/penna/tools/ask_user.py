@@ -29,10 +29,8 @@ DESCRIPTION = (
     "Ask the user 1-4 questions in one call. Use it only for a decision that only the user can make (a preference, "
     "a missing fact, a choice between real alternatives) when the files and tools cannot settle it. It is NOT for "
     "confirming your plan, asking \"shall I proceed?\", or asking permission for a tool call: permission prompts "
-    "already exist, so just act. Each question needs a short header (at most 12 characters, shown as a tab label) "
-    "and the question text. Give 2-4 options when there are clear alternatives, each with a short label and a "
-    "one-line description, and put your recommended option first. Set multi_select=true when several options can "
-    "apply. The user can always type their own answer, so do not add an \"Other\" option. The result is JSON "
+    "already exist, so just act. Give 2-4 options when there are clear alternatives, and put your recommended "
+    "option first. The user can always type their own answer, so do not add an \"Other\" option. The result is JSON "
     "{\"answers\": [{header, question, selected, text, skipped}]}: selected holds the chosen labels, text holds "
     "what the user typed, and skipped=true means the user did not answer that question: decide yourself and say "
     "which assumption you made in your final reply.")

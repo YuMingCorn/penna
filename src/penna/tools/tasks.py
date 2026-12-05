@@ -97,8 +97,7 @@ def task_tools(store: TaskStore) -> list[Tool]:
                  ["subject"]),
              create, kind="other", auto_allow=True),
         Tool("TaskUpdate",
-             "Update a task: status (pending / in_progress / completed / needs_attention), owner, subject, "
-             "description, result, or dependencies. Setting in_progress claims the task and fails if blockers "
+             "Update a task. Setting in_progress claims the task and fails if blockers "
              "are not completed or another agent owns it.",
              obj({"taskId": {"type": "string"},
                   "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "needs_attention"]},

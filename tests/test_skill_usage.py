@@ -236,7 +236,6 @@ async def test_regression_guard_tool_text_and_prompt_index_are_pinned(dirs):
     assert res.content == (f"Base directory for this skill: {md.parent}\n"
                            "(Paths in the skill are relative to that directory.)\n\n步驟一\n步驟二")
     pinned_index = ("<available-skills>\n"
-                    "需要時用 Skill 工具載入全文（參數 name）；先載入再照著做，不要憑描述猜內容。\n"
                     "- demo: 示範用說明\n"
                     "</available-skills>")
     assert render_skills(project.skills) == pinned_index

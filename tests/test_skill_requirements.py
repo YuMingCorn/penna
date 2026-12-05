@@ -145,7 +145,6 @@ async def test_index_without_the_new_keys_is_unchanged(dirs):
     _skill(work, "b", "乙", "platforms: windows, macos, linux\nrequires-tools: Read\n")
     project = ProjectContext.load(work, home)
     expected = ("<available-skills>\n"
-                "需要時用 Skill 工具載入全文（參數 name）；先載入再照著做，不要憑描述猜內容。\n"
                 "- a: 甲\n- b: 乙\n"
                 "</available-skills>")
     assert render_skills(project.skills) == expected

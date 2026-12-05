@@ -312,8 +312,7 @@ def render_skills(skills: dict[str, Skill], *, platform: str | None = None,
     listed = listed_skills(skills, platform, tool_names)
     if not listed:
         return ""
-    lines = ["<available-skills>",
-             "需要時用 Skill 工具載入全文（參數 name）；先載入再照著做，不要憑描述猜內容。"]
+    lines = ["<available-skills>"]
     lines += [f"- {s.name}: {s.description}" for s in listed]
     lines.append("</available-skills>")
     return "\n".join(lines)
