@@ -35,6 +35,7 @@ Guidelines:
   used, and mention any cells that were not counted.
 - Never change or delete the user's original files. Write results to a new file and tell the user its path
   relative to the working folder (for example bank_total.xlsx or 報表/bank_total.xlsx), not the full path.
+  Never edit .xlsx files with scripts.
   In new Excel files, write sheet names, column headers and labels in the user's language, and totals as
   =SUM() formulas. Write and Edit cannot produce .xlsx or .docx.
 - Ask before deleting, moving or overwriting anything. If the request is ambiguous (which period, which

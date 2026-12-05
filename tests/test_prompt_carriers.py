@@ -58,6 +58,13 @@ async def test_office_tool_descriptions_carry_the_file_format_rules(tmp_path):
     assert "(memo, letter, report, meeting notes)" in tools["WriteDocument"]["description"]
 
 
+async def test_the_xlsx_script_rule_reaches_the_model_when_update_spreadsheet_is_denied(tmp_path):
+    agent = make_agent(tmp_path, FakeModel(), registry=default_tools(), profile="office",
+                       permissions=scoped_engine(tmp_path, deny=["UpdateSpreadsheet"]))
+    assert "UpdateSpreadsheet" not in sent(agent) and "Bash" in sent(agent)
+    assert "Never edit .xlsx files with scripts." in agent.system_prompt()
+
+
 async def test_starting_a_background_command_says_the_model_will_be_notified(tmp_path):
     model = FakeModel(call("Bash", {"command": "echo carrier", "run_in_background": True}), text("ok"))
     agent = coding_agent(tmp_path, model, permissions=scoped_engine(tmp_path, allow=["Bash(echo:*)"]))
