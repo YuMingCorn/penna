@@ -413,6 +413,11 @@ _LAUNCHERS = {"command", "time", "nohup", "exec", "builtin", "nice", "env", "set
 _SHELL_KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "!", "in"}
 _POSIX_SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish"}
 _OPAQUE_HEADS = {"xargs", "eval", "iex", "invoke-expression", "cmd", "powershell", "pwsh", "wsl"}
+_COMMAND_RUNNERS = {"unbuffer", "script", "chrt", "taskset", "strace", "ltrace", "nsenter", "unshare"}
+_FIND_WORD = re.compile(r"(?<![\w-])find(?:\.exe)?(?![\w-])", re.IGNORECASE)
+_FIND_EXEC_OPTIONS = {"-exec", "-execdir", "-ok", "-okdir"}
+_FIND_DELETE_AS = "rm -rf"
+_FIND_PLACEHOLDER = "{}"
 _VIEW_DEPTH = 4
 
 
@@ -437,19 +442,33 @@ def _opaque_head(head: str, words: list[str]) -> bool:
     return head in _POSIX_SHELLS and any(w.startswith("-") and not w.startswith("--") and "c" in w for w in words[1:])
 
 
-def _fragment_views(fragment: str, depth: int) -> tuple[list[str], bool]:
+def _fragment_views(fragment: str, depth: int, finds: bool) -> tuple[list[str], bool]:
     """一段指令實際會執行的指令字串（去掉 NAME=值、shell 關鍵字、env／command／time／nohup 這類前導、路徑與 .exe、引號），
     以及這段是不是看不出內容（bash -c、xargs、eval）。包裝程式（或帶選項的前導）後面每個詞都當成可能的指令再各產生一個字串。"""
     views: list[str] = []
     opaque = False
     for words in _fragment_tokenizations(fragment):
-        found, hidden = _words_views(words, depth)
+        found, hidden = _words_views(words, depth, finds)
         views += found
         opaque = opaque or hidden
     return views, opaque
 
 
-def _words_views(words: list[str], depth: int) -> tuple[list[str], bool]:
+def _find_views(words: list[str], depth: int) -> tuple[list[str], bool]:
+    views: list[str] = []
+    opaque = False
+    arguments = words[1:] if _command_name(words[0]) == "find" else words
+    for k, word in enumerate(words):
+        if word == "-delete":
+            views.append(" ".join([_FIND_DELETE_AS, *arguments]))
+        elif word in _FIND_EXEC_OPTIONS and depth < _VIEW_DEPTH:
+            inner, hidden = _words_views([*words[k + 1:], _FIND_PLACEHOLDER], depth + 1, True)
+            views += inner
+            opaque = opaque or hidden
+    return views, opaque
+
+
+def _words_views(words: list[str], depth: int, finds: bool) -> tuple[list[str], bool]:
     i = 0
     wide = False
     while i < len(words):
@@ -469,17 +488,23 @@ def _words_views(words: list[str], depth: int) -> tuple[list[str], bool]:
     head = _command_name(rest[0])
     views = [" ".join([head, *rest[1:]])]
     opaque = _opaque_head(head, rest)
-    if wide or opaque or runs_other_commands(rest):
+    if finds:
+        found, hidden = _find_views(rest, depth)
+        views += found
+        opaque = opaque or hidden
+    if wide or opaque or head in _COMMAND_RUNNERS or runs_other_commands(rest):
         for j in range(1, len(rest)):
-            views.append(" ".join([_command_name(rest[j]), *rest[j + 1:]]))
+            name = _command_name(rest[j])
+            views.append(" ".join([name, *rest[j + 1:]]))
+            opaque = opaque or _opaque_head(name, rest[j:])
             if depth < _VIEW_DEPTH and re.search(r"[\s;&|()`$]", rest[j]):
-                inner, inner_opaque = bash_views(rest[j], depth + 1)
+                inner, inner_opaque = bash_views(rest[j], depth + 1, finds)
                 views += inner
                 opaque = opaque or inner_opaque
     return views, opaque
 
 
-def bash_views(command: str, depth: int = 0) -> tuple[list[str], bool]:
+def bash_views(command: str, depth: int = 0, finds: bool = False) -> tuple[list[str], bool]:
     """deny／ask 規則要比對的所有字串：每個片段的原文與還原後的指令（/bin/rm、FOO=1 rm、env rm、bash -c 'rm' 都還原成 rm ...）。
     $( )、反引號、( )、{ }、&、|& 裡的指令也各自成為片段。第二個值為 True 表示指令看不出內容（bash -c、xargs、eval）或無法解析。"""
     views: list[str] = list(bash_segments(command)) if depth == 0 else []
@@ -489,12 +514,13 @@ def bash_views(command: str, depth: int = 0) -> tuple[list[str], bool]:
             shlex.split(command, posix=True)
         except ValueError:
             opaque = True
+    finds = finds or bool(_FIND_WORD.search(command))
     for fragment in _FINE_SPLIT.split(command):
         fragment = fragment.strip()
         if not fragment:
             continue
         views.append(fragment)
-        found, hidden = _fragment_views(fragment, depth)
+        found, hidden = _fragment_views(fragment, depth, finds)
         views += found
         opaque = opaque or hidden
     return list(dict.fromkeys(views)), opaque
@@ -870,6 +896,8 @@ class PermissionEngine:
         if self._guarded(at, tool, args):
             return []   # 受保護的檔案、讀 .env：按鈕規則不涵蓋，提供了也沒用
         if tool.kind == "bash":
+            if bash_views(str(args.get("command", "")))[1]:
+                return []
             rules: list[Rule] = []
             for seg in bash_segments(str(args.get("command", ""))):
                 try:
