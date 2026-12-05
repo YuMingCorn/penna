@@ -131,7 +131,7 @@ class Decision:
 
 
 CASE_INSENSITIVE_PATHS = sys.platform in ("win32", "darwin")
-_EXTENDED_PREFIX = re.compile(r"^\\\\[?.]\\(?:(UNC)\\)?", re.IGNORECASE)
+_EXTENDED_PREFIX = re.compile(r"^\\\\[?.]\\(?:(UNC)\\|(?=[A-Za-z]:))", re.IGNORECASE)
 _ADMIN_SHARE = re.compile(r"^\\\\([^\\]+)\\([A-Za-z])\$(?=\\|$)")
 
 

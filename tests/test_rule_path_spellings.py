@@ -122,3 +122,13 @@ def test_a_deny_rule_does_not_reach_a_different_name(tmp_path):
     decision = check(tmp_path, "bypassPermissions", "Read", deny=["Read(key.pem)"], file_path="other.pem")
 
     assert decision.verdict == "allow"
+
+
+@windows_only
+@pytest.mark.parametrize("device_path", [r"\\.\PhysicalDrive0", r"\\.\pipe\anything", r"\\?\Volume{1234}\x", r"\\.\COM1"])
+def test_a_device_path_is_never_taken_for_a_file_in_the_workspace(tmp_path, monkeypatch, device_path):
+    monkeypatch.chdir(tmp_path)
+
+    decision = check(tmp_path, "default", "Read", file_path=device_path)
+
+    assert decision.verdict == "ask"
