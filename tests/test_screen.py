@@ -333,7 +333,7 @@ async def test_cli_runs_a_prompt_in_fullscreen(tmp_path, monkeypatch):
             yield ev.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
 
     cfg = Config.from_env()
-    cfg.workdir, cfg.team, cfg.browser, cfg.context_tokens = tmp_path, False, False, 64_000
+    cfg.workdir, cfg.browser, cfg.context_tokens = tmp_path, False, 64_000
     ctx = AgentContext(workdir=tmp_path, model=_FakeModel(), permissions=PermissionEngine(tmp_path, mode="dontAsk"))
     ctx.use_project(ProjectContext.load(tmp_path))
     sess = Session.create(tmp_path, persist=False)

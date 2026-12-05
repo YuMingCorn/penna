@@ -1,11 +1,10 @@
 """背景任務狀態機：pending → running → completed | failed | killed。
 
 - 只允許 TRANSITIONS 列出的轉換，其他一律丟 ValueError（`check_transition`）。
-- submit 建立任務並跑 TaskCreated hooks（hook 阻擋時任務直接變 killed）；預設立即 start。
+- submit 建立任務（pending）；預設立即 start。
 - kill 對 pending／running 的任務生效並取消它的 asyncio 工作；被 kill 的任務不會再變成 failed 或 completed。
-- 跑完時依結果跑 TaskCompleted 或 TaskFailed hooks；被 kill 的任務不跑 hook。
 - 結束的任務依 owner（發起 agent 的 owner 鍵：lead 是 "lead"，其他 agent 是「名字#流水號」）排進通知佇列，
-  `drain(owner)` 取出，給 agent 迴圈在下一輪開頭注入。hook payload 的 agent_name 是 owner 鍵裡的名字。
+  `drain(owner)` 取出，給 agent 迴圈在下一輪開頭注入。
 - 發起的子 agent 先結束時用 `reassign` 把它名下還沒結束或還沒通知的任務交給父 agent，結果才不會沒人接收。
 """
 
@@ -17,8 +16,6 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
 
-from ..runtime.hooks import HookManager, HookResults
-from ..runtime.trace import judge_scope
 
 TaskState = Literal["pending", "running", "completed", "failed", "killed"]
 TERMINAL_STATES = frozenset({"completed", "failed", "killed"})
@@ -29,7 +26,6 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     "failed": frozenset(),
     "killed": frozenset(),
 }
-HOOK_RESULT_CHARS = 4_000
 
 CoroFactory = Callable[[], Awaitable[Any]]
 
@@ -54,7 +50,6 @@ class TaskRecord:
     depth: int = 0
     permission_mode: str = ""
     owner: str = "lead"
-    judge: tuple[Any, str] | None = field(default=None, repr=False, compare=False)   # (發起的對話, agent 名稱)：hook 的判斷記進它的 trace
 
     @property
     def done(self) -> bool:
@@ -68,9 +63,7 @@ class TaskRecord:
 class BackgroundTaskRunner:
     """在同一個事件迴圈裡跑背景協程，並維護每個任務的狀態機。"""
 
-    def __init__(self, hooks: HookManager | None = None) -> None:
-        self.hooks = hooks
-        self.hook_errors: list[str] = []
+    def __init__(self) -> None:
         self._ids = itertools.count(1)
         self._records: dict[str, TaskRecord] = {}
         self._factories: dict[str, CoroFactory] = {}
@@ -104,23 +97,14 @@ class BackgroundTaskRunner:
     # ---- 生命週期 -------------------------------------------------------------
 
     async def submit(self, name: str, coro_factory: CoroFactory, *, description: str = "", depth: int = 0,
-                     permission_mode: str = "", owner: str = "lead", start: bool = True,
-                     judge: tuple[Any, str] | None = None) -> TaskRecord:
-        """建立任務（pending）並跑 TaskCreated hooks；hook 阻擋時變 killed，否則 start=True 時立即開始。
-        judge：發起任務的 (對話, agent 名稱)。任務的 hook 在發起它的那一輪之外才跑（TaskCompleted 等），
-        要靠它才知道 prompt / agent 類型的 hook 該記進哪個 trace。"""
+                     permission_mode: str = "", owner: str = "lead", start: bool = True) -> TaskRecord:
+        """建立任務（pending）；start=True 時立即開始。"""
         rec = TaskRecord(id=f"task_{next(self._ids)}", name=name, description=description, depth=depth,
-                         permission_mode=permission_mode, owner=owner, judge=judge)
+                         permission_mode=permission_mode, owner=owner)
         self._records[rec.id] = rec
         self._factories[rec.id] = coro_factory
         self._finished[rec.id] = asyncio.Event()
-        results = await self._fire("TaskCreated", rec)
-        if rec.state == "pending" and results.blocked:
-            rec.error = f"TaskCreated hook 阻擋：{results.reason}"
-            self._transition(rec, "killed")
-            self._factories.pop(rec.id, None)
-            self._settle(rec)
-        elif start and rec.state == "pending":
+        if start:
             self.start(rec.id)
         return rec
 
@@ -207,7 +191,6 @@ class BackgroundTaskRunner:
 
     async def _run(self, rec: TaskRecord, factory: CoroFactory) -> None:
         try:
-            hook = ""
             try:
                 result = await factory()
             except asyncio.CancelledError:
@@ -219,32 +202,10 @@ class BackgroundTaskRunner:
                 if rec.state == "running":
                     rec.error = f"{type(e).__name__}: {e}"
                     self._transition(rec, "failed")
-                    hook = "TaskFailed"
             else:
                 if rec.state == "running":
                     rec.result = result
                     self._transition(rec, "completed")
-                    hook = "TaskCompleted"
-            if hook:
-                await self._fire(hook, rec)
         finally:
             self._settle(rec)
 
-    async def _fire(self, event: str, rec: TaskRecord) -> HookResults:
-        if self.hooks is None:
-            return HookResults()
-        payload = {
-            "task_id": rec.id, "task_subject": rec.name, "task_description": rec.description,
-            "task_state": rec.state, "task_kind": "background", "agent_name": rec.owner.partition("#")[0],
-            "depth": rec.depth, "permission_mode": rec.permission_mode,
-            "task_result": "" if rec.result is None else str(rec.result)[:HOOK_RESULT_CHARS],
-            "task_error": rec.error,
-        }
-        try:
-            if rec.judge is None:
-                return await self.hooks.run(event, payload)
-            with judge_scope(*rec.judge):
-                return await self.hooks.run(event, payload)
-        except Exception as e:
-            self.hook_errors.append(f"{event} hook for {rec.id} failed: {type(e).__name__}: {e}")
-            return HookResults()

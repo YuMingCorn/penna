@@ -38,7 +38,6 @@ def isolated(tmp_path, monkeypatch):
         monkeypatch.setenv(key, str(tmp_path / "home"))
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
     monkeypatch.setenv("AGENT_BROWSER", "false")
-    monkeypatch.setenv("AGENT_TEAM", "false")
     monkeypatch.setattr("penna.cli.app.load_env", lambda: [])
 
 
@@ -356,7 +355,7 @@ def test_switching_the_subagent_model_leaves_the_lead_on_the_old_model():
     assert subagent.name == "x" and node != "default"
     assert pool.for_role("lead").name == "old" and pool.for_node("default").name == "old"
     assert pool.configs["default"].model == "old" and pool.configs[node].model == "x"
-    for role in ("classifier", "compact", "teammate"):    # 其他角色也沒被改到
+    for role in ("classifier", "compact"):    # 其他角色也沒被改到
         assert pool.for_role(role).name == "old"
     assert pool.for_role("subagent") is subagent
 
@@ -388,7 +387,7 @@ def test_roles_that_follow_the_lead_still_follow_it_when_the_lead_changes_models
     pool = shared_pool()                                  # 沒有人明確分流：subagent、compact… 是「繼承 lead」
     node, lead = pool.switch_role("lead", "x")
     assert node == "default" and set(pool.configs) == {"default"}      # 沒有人共用：直接改節點，不多出節點
-    assert all(pool.for_role(r).name == "x" for r in ("lead", "subagent", "compact", "classifier", "teammate"))
+    assert all(pool.for_role(r).name == "x" for r in ("lead", "subagent", "compact", "classifier"))
 
 
 def test_an_unshared_node_is_renamed_in_place_without_adding_nodes():

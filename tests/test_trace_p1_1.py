@@ -2,7 +2,7 @@
 
 trace = .agent/traces/<run-id>/events.jsonl 與底下的檔案。這裡只看公開行為：跑 query() / dispatch() / amain()，
 再從 events.jsonl 與檔案讀回紀錄；模型一律是假的，不連網。
-涵蓋四塊：輔助判斷呼叫（auto 分類器、prompt / agent hook）、權限與設定的改動、既有 trace 的四個錯誤、
+涵蓋四塊：輔助判斷呼叫（auto 分類器、prompt hook）、權限與設定的改動、既有 trace 的四個錯誤、
 WebFetch 與 Browser 的完整原始輸出。
 """
 
@@ -29,7 +29,7 @@ from penna.model.sampling import Sampling
 from penna.permission.checkpoint import CheckpointManager
 from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, PermissionResult, install_hook_runners, query
+from penna.runtime.loop import AgentContext, PermissionResult, query
 from penna.tools.base import Tool, obj
 from penna.tools.browser import BrowserSession
 from penna.tools.web import web_tools
@@ -129,7 +129,7 @@ async def test_prompt_hook_call_lands_in_the_trace(tmp_path):
     judge = JudgeModel(text('{"ok": true}'))
     ctx, s = _agent(tmp_path, FakeModel(text("done")))
     ctx.model_pool = ModelPool.single(judge)                      # prompt hook 預設用 classifier 角色的模型
-    ctx.hooks.add_hook("UserPromptSubmit", {"type": "prompt", "prompt": "Is this request fine?"})
+    ctx.hooks.add_hook("on_stop", {"type": "prompt", "prompt": "Is this request fine?"})
 
     await _run(query("hello", ctx=ctx, session=s))
 
@@ -141,72 +141,16 @@ async def test_prompt_hook_call_lands_in_the_trace(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_config_change_hook_is_traced_and_never_sees_the_raw_secret(tmp_path):
-    """/config set 之後的 ConfigChange prompt hook 也是一次判斷：要進 trace，而且請求裡不能有原始 api_key。"""
-    app = _app(tmp_path)
+async def test_prompt_hook_under_an_unsaved_session_writes_nothing(tmp_path):
     judge = JudgeModel(text('{"ok": true}'))
-    app.ctx.model_pool = ModelPool.single(judge)
-    app.ctx.hooks.add_hook("ConfigChange", {"type": "prompt", "prompt": "Is this setting change fine?"})
-    install_hook_runners(app.ctx)
-
-    await dispatch("/config set api_key sk-live-SECRET-1234567890", app)
-
-    [row] = [r for r in _of(app.session, "model_call") if r["role"] == "hook_prompt"]
-    assert (row["agent"], row["model"]) == ("lead", "judge-model")
-    assert "Is this setting change fine?" in _request(app.session, row)["messages"][-1]["content"]
-    for f in app.session.trace.root.rglob("*"):
-        if f.is_file():
-            assert "SECRET-1234567890" not in f.read_text(encoding="utf-8", errors="replace"), f
-
-
-@pytest.mark.asyncio
-async def test_background_task_hook_lands_in_the_trace_of_the_run_that_started_it(tmp_path):
-    """背景子 agent 的 TaskCreated hook 在發起它的那一輪之外跑，但判斷仍要記進同一個 trace。"""
-    judge = JudgeModel(text('{"ok": true}'), text("bg report"))
-    lead = FakeModel(call("Agent", {"description": "bg", "prompt": "look", "background": True}), text("ok"))
-    ctx = AgentContext(workdir=tmp_path, model=lead, permissions=PermissionEngine(tmp_path),
-                       model_pool=ModelPool.single(judge))
-    ctx.enable_subagents()
-    ctx.hooks.add_hook("TaskCreated", {"type": "prompt", "prompt": "Is this task fine?"})
-    s = Session.create(tmp_path)
-
-    await _run(query("go", ctx=ctx, session=s))
-    await ctx.background_tasks.wait("task_1", timeout=5)
-
-    [row] = [r for r in _of(s, "model_call") if r["role"] == "hook_prompt"]
-    assert (row["agent"], row["model"]) == ("lead", "judge-model")
-    assert "Is this task fine?" in _request(s, row)["messages"][-1]["content"]
-    await ctx.background_tasks.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_agent_hook_shares_the_parent_trace_and_is_saved_next_to_it(tmp_path):
-    model = FakeModel(text('{"ok": true}'), text("lead done"))      # 先被評審 agent 用掉一輪，再輪到 lead
-    ctx, s = _agent(tmp_path, model)
-    ctx.hooks.add_hook("UserPromptSubmit", {"type": "agent", "prompt": "Review the request."})
+    ctx, s = _agent(tmp_path, FakeModel(text("lead done")), persist=False)
+    ctx.model_pool = ModelPool.single(judge)
+    ctx.hooks.add_hook("on_stop", {"type": "prompt", "prompt": "Review the request."})
 
     events = await _run(query("hello", ctx=ctx, session=s))
 
     assert [e for e in events if isinstance(e, ev.Done)][-1].final_text == "lead done"
-    rows = _rows(s)
-    judge_rows = [r for r in rows if r.get("agent") == "lead.hook"]
-    assert {"request", "model_call", "done"} <= {r["type"] for r in judge_rows}   # 評審的請求、模型呼叫、結束都在
-    assert [p.name for p in (tmp_path / ".agent" / "traces").iterdir() if p.is_dir()] == [s.id]   # 沒有另開 trace
-    saved = sorted(p.name for p in (tmp_path / ".agent" / "sessions").glob("*.jsonl"))
-    assert [n for n in saved if n.startswith(f"{s.id}.lead.hook")] != []           # 評審的對話存檔在父對話旁邊
-    assert not list(tmp_path.glob("hook-*.jsonl"))
-    assert Session.latest(tmp_path).id == s.id                                    # 不會被當成要接續的對話
-
-
-@pytest.mark.asyncio
-async def test_agent_hook_under_an_unsaved_session_writes_nothing(tmp_path):
-    model = FakeModel(text('{"ok": true}'), text("lead done"))
-    ctx, s = _agent(tmp_path, model, persist=False)
-    ctx.hooks.add_hook("UserPromptSubmit", {"type": "agent", "prompt": "Review the request."})
-
-    events = await _run(query("hello", ctx=ctx, session=s))
-
-    assert [e for e in events if isinstance(e, ev.Done)][-1].final_text == "lead done"
+    assert len(judge.requests) == 1                                  # 判斷真的跑了
     assert s.trace is None and not (tmp_path / ".agent").exists()
 
 
@@ -480,7 +424,7 @@ class CliModel(FakeModel):
 def _patch_build(monkeypatch, work: Path, model, *, break_trace: bool = True) -> Session:
     """amain 用假模型與會落盤的對話；break_trace：把 events.jsonl 換成資料夾，之後每次寫 trace 都失敗（很快，不等鎖）。"""
     cfg = Config.from_env()
-    cfg.workdir, cfg.team, cfg.browser, cfg.context_tokens = work, False, False, 128_000
+    cfg.workdir, cfg.browser, cfg.context_tokens = work, False, 128_000
     ctx = AgentContext(workdir=work, model=model, permissions=PermissionEngine(work, mode="default"))
     ctx.use_project(ProjectContext.load(work))
     session = Session.create(work)

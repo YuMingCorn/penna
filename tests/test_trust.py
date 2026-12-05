@@ -30,7 +30,7 @@ def _risky_project(root, name="repo"):
     project = root / name
     (project / ".agent").mkdir(parents=True)
     (project / ".agent" / "settings.json").write_text(json.dumps(
-        {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}), encoding="utf-8")
+        {"hooks": {"on_stop": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}), encoding="utf-8")
     return project
 
 

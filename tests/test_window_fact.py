@@ -319,7 +319,7 @@ async def run_amain(tmp_path, monkeypatch, capsys, engine: FakeOllama, **env) ->
     for key in ("AGENT_ENGINE", "AGENT_CONTEXT_TOKENS", "OPENAI_API_KEY", "AGENT_MODEL", "AGENT_MODEL_PROFILE",
                 "AGENT_MAX_CONCURRENT_MODEL_CALLS"):
         monkeypatch.delenv(key, raising=False)
-    for key, val in {"OPENAI_BASE_URL": URL, "AGENT_MODEL": MODEL, "AGENT_BROWSER": "0", "AGENT_TEAM": "0", **env}.items():
+    for key, val in {"OPENAI_BASE_URL": URL, "AGENT_MODEL": MODEL, "AGENT_BROWSER": "0", **env}.items():
         monkeypatch.setenv(key, val)
     for key in ("USERPROFILE", "HOME"):
         monkeypatch.setenv(key, str(tmp_path / "home"))

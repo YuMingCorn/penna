@@ -5,6 +5,10 @@
 每個改到 `src/penna/` 的 commit 都要升一號：執行 `python scripts/bump_version.py "說明"`，它會升版並在這裡加一段。
 里程碑用 `--minor` 升中間那一位。啟用 commit 前的檢查：`git config core.hooksPath .githooks`。
 
+## 0.0.22
+
+- 架構手術 Phase 1：移除 team 功能；hooks 收斂為 5 個生命週期點（before_tool、after_tool、after_edit、on_stop、on_error），單一 HookDispatcher，刪除 agent hook 類型與 TerminalBlocked
+
 ## 0.0.21
 
 - 輸入紀錄改存 ~/.penna/input_history.jsonl：最多 100 筆（history_size 可調）、不存金鑰類輸入、只記主提示列；權限回答與 ask_text 不再寫入。

@@ -7,7 +7,6 @@ import io
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from rich.console import Console
@@ -58,7 +57,7 @@ def work(tmp_path) -> Path:
     return path
 
 
-def make_app(workdir: Path, model=None, *, team=None, **cfg_over) -> App:
+def make_app(workdir: Path, model=None, **cfg_over) -> App:
     cfg = Config.from_env()
     cfg.workdir = workdir
     for key, value in cfg_over.items():
@@ -69,7 +68,7 @@ def make_app(workdir: Path, model=None, *, team=None, **cfg_over) -> App:
     console = Console(force_terminal=False, width=220, file=io.StringIO())
     # 和 app.py 一樣傳函式：視窗會隨設定與模型節點而變，不能是建立時的快照
     return App(console=console, ctx=ctx, session=Session.create(workdir, persist=False),
-               renderer=Renderer(console, window=lambda: effective_window(ctx, cfg)), cfg=cfg, team=team)
+               renderer=Renderer(console, window=lambda: effective_window(ctx, cfg)), cfg=cfg)
 
 
 async def run(app: App, line: str) -> str:
@@ -141,7 +140,7 @@ def test_track_state_counts_runtime_events():
     track_state(ev.ToolCall(id="c2", name="Bash", args={}, agent="sub-1"))
     track_state(ev.TurnEnd(turn=1, stop_reason="tool_use"))
     track_state(ev.CompactionDone(kind="clear", tokens_before=10, tokens_after=5))
-    track_state(ev.HookRan(event="PreToolUse", name="h"))
+    track_state(ev.HookRan(event="before_tool", name="h"))
     track_state(ev.Notice(text="ignored"))
     assert (STATE.input_tokens, STATE.output_tokens) == (12, 3)
     assert (STATE.tool_calls, STATE.turns, STATE.compactions, STATE.hook_runs) == (2, 1, 1, 1)
@@ -223,14 +222,14 @@ def test_app_ui_store_is_shared_with_renderer(work):
 EXPECTED_KEYS = {
     "model", "base_url", "api_key", "temperature", "max_turns", "max_query_tokens", "context_tokens",
     "compact_keep_recent", "compact_threshold", "compact_clear_ratio", "show_thinking", "language", "permission_mode",
-    "repetition_guard", "repetition_max_repeats", "repetition_max_chars", "browser", "team_max_members",
+    "repetition_guard", "repetition_max_repeats", "repetition_max_chars", "browser",
     "history_size", "worktrees", "classifier_model", "profile",
     "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens", "seed", "extra_body",
 }
 
 
 def test_config_specs_registry_maps_to_config_fields():
-    assert set(CONFIG_SPECS) == EXPECTED_KEYS and len(CONFIG_SPECS) == 30
+    assert set(CONFIG_SPECS) == EXPECTED_KEYS and len(CONFIG_SPECS) == 29
     cfg = Config.from_env()
     for key, spec in CONFIG_SPECS.items():
         assert spec.key == key and spec.description
@@ -252,7 +251,7 @@ def test_config_spec_coerce_accepts(key, raw, expected):
 @pytest.mark.parametrize("key, raw", [
     ("show_thinking", "maybe"), ("max_turns", "abc"), ("max_turns", 0), ("max_turns", True),
     ("temperature", "3"), ("temperature", "-0.1"), ("compact_threshold", "0.05"), ("context_tokens", "512"),
-    ("repetition_max_repeats", "1"), ("team_max_members", "17"), ("permission_mode", "nope"),
+    ("repetition_max_repeats", "1"), ("permission_mode", "nope"),
     ("base_url", ""), ("base_url", "   "), ("base_url", None), ("permission_mode", ""),
 ])
 def test_config_spec_coerce_rejects(key, raw):
@@ -475,14 +474,13 @@ async def test_config_list_and_bare_command_show_every_key_masked(work):
 
 @pytest.mark.asyncio
 async def test_config_get_reads_live_values(work):
-    app = make_app(work, team=SimpleNamespace(max_members=5))
+    app = make_app(work)
     app.ctx.permissions.mode = "acceptEdits"
     app.ctx.language = "English"
     app.renderer.show_thinking = False
     assert "permission_mode = acceptEdits" in await run(app, "/config get permission_mode")
     assert "language = English" in await run(app, "/config get language")
     assert "show_thinking = false" in await run(app, "/config get show_thinking")
-    assert "team_max_members = 5" in await run(app, "/config get team_max_members")
     assert "model = fake" in await run(app, "/config get model")
     assert "未知設定鍵 nope" in await run(app, "/config get nope")
     assert "用法：/config get" in await run(app, "/config get")
@@ -490,8 +488,7 @@ async def test_config_get_reads_live_values(work):
 
 @pytest.mark.asyncio
 async def test_config_set_applies_live_persists_by_scope_and_syncs_state(work, isolated):
-    team = SimpleNamespace(max_members=4)
-    app = make_app(work, team=team)
+    app = make_app(work)
     local = settings_path_for_scope("local", work)
     project = settings_path_for_scope("project", work)
     user = settings_path_for_scope("user", work)
@@ -512,8 +509,6 @@ async def test_config_set_applies_live_persists_by_scope_and_syncs_state(work, i
     await run(app, "/config set context_tokens 65536")
     assert app.renderer.window == 65536 and app.cfg.context_tokens == 65536
     assert read_json(local)["model"]["context_tokens"] == 65536
-    await run(app, "/config set team_max_members 8")
-    assert team.max_members == 8
     assert "下次啟動生效" in await run(app, "/config set browser true")
     assert app.cfg.browser is True
 

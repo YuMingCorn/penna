@@ -1,7 +1,6 @@
 """任務工具：TaskCreate / TaskUpdate / TaskList / TaskGet（取代 TodoWrite）。
 
 這些工具只寫 .agent/tasks/，屬於 agent 自己的工作紀錄，不經權限詢問（deny 規則仍有效）。
-任務改成 completed 時會跑 TaskCompleted hooks；hook 阻擋時任務退回 in_progress，理由回給模型。
 """
 
 from __future__ import annotations
@@ -64,18 +63,6 @@ def task_tools(store: TaskStore) -> list[Tool]:
                 return ToolOutput(f"Error: 任務 #{t.id} 需要隔離工作區，但建立 worktree 失敗：{err}\n"
                                   "任務已改成 needs_attention；請告訴 lead／使用者。", True)
             note = "\n\n" + worktree_note(wt)
-        if t.status == "completed" and old != "completed" and tctx.agent is not None:
-            from ..runtime.loop import run_hooks
-            results, hook_events = await run_hooks(tctx.agent, tctx.session, "TaskCompleted",
-                                                   task_id=t.id, task_subject=t.subject, task_result=t.result,
-                                                   agent_name=tctx.agent_name)
-            for e in hook_events:
-                tctx.emit and tctx.emit(e)
-            if results.blocked:
-                t, _ = store.update(tid, agent=tctx.agent_name, status="in_progress")
-                note = f"\n\nTaskCompleted hook 阻擋，任務退回 in_progress：{results.reason}"
-            elif results.additional_context:
-                note = f"\n\n{results.additional_context}"
         _changed(tctx, t, "updated")
         return ToolOutput(f"Updated task #{t.id} ({old} → {t.status}){note}\n\n{store.render()}")
 
@@ -105,7 +92,7 @@ def task_tools(store: TaskStore) -> list[Tool]:
                   "description": {"type": "string"},
                   "blockedBy": {**ids, "description": "Task ids that must be completed first"},
                   "isolation": {"type": "string", "enum": ["none", "worktree"],
-                                "description": "worktree = run in an isolated git worktree (team mode)"},
+                                "description": "worktree = run in an isolated git worktree"},
                   "activeForm": {"type": "string", "description": "Present continuous, e.g. 'Adding login test'"}},
                  ["subject"]),
              create, kind="other", auto_allow=True),
@@ -129,7 +116,7 @@ def task_tools(store: TaskStore) -> list[Tool]:
 
 
 def task_reminder_hook(store: TaskStore, every: int = 3):
-    """內建 Python hook（PostToolUse）：同一個 agent 連續 `every` 輪沒有碰任務工具、且還有未完成任務時，
+    """內建 Python hook（after_tool）：同一個 agent 連續 `every` 輪沒有碰任務工具、且還有未完成任務時，
     在工具結果後面附上目前的任務清單提醒。"""
     last_task_turn: dict[str, int] = {}
     last_reminded: dict[str, int] = {}

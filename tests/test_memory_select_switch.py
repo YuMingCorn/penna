@@ -1,7 +1,7 @@
 """記憶挑選開關 memory_select（PROFILE_REGISTRY 的一列：local True、frontier False、AGENT_MEMORY_SELECT）。
 
 開著：每次請求前挑出相關記憶（有模型池就多打一次 classifier 角色的模型，沒有就關鍵字評分），內文放進 <selected-memories>。
-關掉：不挑、不打這一次模型、沒有 <selected-memories>、也不觸發 MemoryLoaded hook；
+關掉：不挑、不打這一次模型、沒有 <selected-memories>、也沒有 MemorySelected 事件；
 記憶索引（MEMORY.md，ProjectContext 放在系統提示裡）照舊，模型要看全文就自己用 Memory 工具讀。"""
 
 from __future__ import annotations
@@ -95,16 +95,14 @@ def test_the_loop_default_keeps_selecting_so_existing_callers_do_not_change(tmp_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pool", [True, False])
 async def test_on_selects_memories_and_puts_their_text_in_the_request(tmp_path, pool):
-    fired: list[list[str]] = []
     ctx, s, lead, side = _agent(tmp_path, pool=pool, memory_select=True)
-    ctx.hooks.add("MemoryLoaded", lambda p: fired.append([m["slug"] for m in p["memories"]]))
     events = await _run(ctx, s)
     assert side.calls == (1 if pool else 0)                     # 有模型池才多打一次 classifier 的模型
     user = [m for m in lead.requests[0] if m["role"] == "user"][-1]["content"]
     assert "<selected-memories>" in user and "run make deploy-staging" in user
     [selected] = [e for e in events if isinstance(e, ev.MemorySelected)]
     assert selected.method == ("model" if pool else "keyword")
-    assert fired == [[m["slug"] for m in selected.memories]] and "deploy" in fired[0]
+    assert "deploy" in [m["slug"] for m in selected.memories]
 
 
 # ---- 關掉：沒有挑選、沒有那一次模型呼叫、索引還在 -----------------------------
@@ -112,15 +110,13 @@ async def test_on_selects_memories_and_puts_their_text_in_the_request(tmp_path, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pool", [True, False])
 async def test_off_makes_no_selection_call_and_no_selected_memories_block(tmp_path, pool):
-    fired: list[object] = []
     ctx, s, lead, side = _agent(tmp_path, pool=pool, memory_select=False)
-    ctx.hooks.add("MemoryLoaded", lambda p: fired.append(p))
     events = await _run(ctx, s)
     assert side.calls == 0 and len(lead.requests) == 1           # 只有主模型那一次呼叫
     sent = _texts(lead.requests[0])
     assert "<selected-memories>" not in sent and "run make deploy-staging" not in sent
     assert "always answer in 繁體中文" not in sent                 # always_load 的全文也不送：整段挑選都關掉
-    assert not [e for e in events if isinstance(e, ev.MemorySelected)] and fired == []
+    assert not [e for e in events if isinstance(e, ev.MemorySelected)]
     assert "<selected-memories>" not in _texts(s.messages)       # 也沒有寫進對話存檔
 
 

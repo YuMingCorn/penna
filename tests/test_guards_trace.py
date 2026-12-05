@@ -89,11 +89,11 @@ async def test_guards_are_the_final_values_after_environment_and_settings_overri
     assert row["guards"]["inline_tool_calls"] is False and row["guards"]["edit_reindent"] is False
 
 
-def test_subagents_and_teammates_inherit_the_guards(tmp_path, monkeypatch):
+def test_subagents_inherit_the_guards(tmp_path, monkeypatch):
     _env(monkeypatch, tmp_path, FRONTIER_ENV)
     ctx, _session, _cfg = _build(tmp_path)
     assert ctx.guards and ctx.spawn_child("helper").guards == ctx.guards
-    assert ctx.spawn_child("mate", exclude_tools={"Agent"}).guards == ctx.guards
+    assert ctx.spawn_child("helper2", exclude_tools={"Agent"}).guards == ctx.guards
     assert AgentContext(workdir=tmp_path, model=FakeModel(),
                         permissions=PermissionEngine(tmp_path)).guards == {}     # 不是 app 建的：沒有記錄
 

@@ -40,10 +40,6 @@ class Run:
             return []
         return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
 
-    def session_end_logged(self) -> bool:
-        return any(r.get("kind") == "event" and r["event"].get("type") == "hook_ran"
-                   and r["event"].get("event") == "SessionEnd" for r in self.session_lines())
-
     def session_history(self) -> dict:
         """Tool calls and tool results as stored in the session file (what a resumed session would load)."""
         calls, answered = [], []
@@ -88,11 +84,10 @@ def run_child(tmp_path_factory):
     return run
 
 
-def assert_cleanup_complete(r: Run, *, team: bool) -> None:
-    """team.shutdown (when a team exists), SessionEnd and ctx.aclose all ran to the end, in this order."""
-    expected = (["team_shutdown"] if team else []) + ["session_end", "aclose"]
+def assert_cleanup_complete(r: Run) -> None:
+    """ctx.aclose ran to the end."""
+    expected = ["aclose"]
     assert r.obs["order"] == expected, f"cleanup steps finished: {r.obs['order']}, expected {expected}"
-    assert r.session_end_logged(), "SessionEnd hook run is missing from the session file"
 
 
 def assert_no_traceback(r: Run) -> None:
@@ -122,14 +117,14 @@ def test_interrupts_do_not_cancel_background_tasks(run_child):
     assert len(reqs) == 4, reqs
     for i, req in enumerate(reqs):
         assert req["bg"]["alive"] and not req["bg"]["cancelled"], f"background task dead at request {i + 1}: {reqs}"
-    at_end = r.obs["bg"].get("at_session_end")
+    at_end = r.obs["bg"].get("at_cleanup")
     assert at_end and at_end["alive"] and not at_end["cancelled"], f"background task dead at exit: {r.obs['bg']}"
     assert at_end["count"] > reqs[0]["bg"]["count"], "background task stopped making progress"
 
 
 def test_exit_after_three_interrupts_runs_full_cleanup(run_child):
     r = run_child("three_interrupts")
-    assert_cleanup_complete(r, team=True)
+    assert_cleanup_complete(r)
     assert r.obs["sigint_restored_default"], "SIGINT handler was not restored to the default"
 
 
@@ -144,7 +139,7 @@ def test_second_interrupt_in_a_tool_call_leaves_a_valid_history(run_child):
     for where in (r.obs["history"], r.session_history()):
         assert where["calls"], "the tool call never reached the history"
         assert where["unanswered"] == [] and where["orphans"] == [], where
-    assert_cleanup_complete(r, team=True)
+    assert_cleanup_complete(r)
 
 
 def test_regression_guard_first_interrupt_in_a_tool_call_leaves_a_valid_history(run_child):
@@ -154,7 +149,7 @@ def test_regression_guard_first_interrupt_in_a_tool_call_leaves_a_valid_history(
     for where in (r.obs["history"], r.session_history()):
         assert where["calls"] and where["unanswered"] == [] and where["orphans"] == [], where
     assert r.code == 0
-    assert_cleanup_complete(r, team=True)
+    assert_cleanup_complete(r)
 
 
 def test_two_sigints_on_the_same_request_interrupt_only_that_request(run_child):
@@ -163,7 +158,7 @@ def test_two_sigints_on_the_same_request_interrupt_only_that_request(run_child):
     assert "QUICK-OK" in r.stdout, "the REPL did not survive two SIGINTs on one request"
     assert r.code == 0, f"exit code {r.code}\n{r.stderr[-1500:]}"
     assert_no_traceback(r)
-    assert_cleanup_complete(r, team=True)
+    assert_cleanup_complete(r)
     req = r.obs["requests"]
     assert all(x["bg"]["alive"] and not x["bg"]["cancelled"] for x in req), req
 
@@ -176,7 +171,7 @@ def test_regression_guard_idle_sigint_exits_130_after_full_cleanup_without_a_tra
     assert r.code == 130, f"exit code {r.code}\n{r.stderr[-1500:]}"
     assert r.stderr.strip() == "", r.stderr[-1500:]
     assert r.interrupts == 0
-    assert_cleanup_complete(r, team=True)
+    assert_cleanup_complete(r)
 
 
 def test_two_sigints_at_idle_still_finish_cleanup(run_child):
@@ -184,7 +179,7 @@ def test_two_sigints_at_idle_still_finish_cleanup(run_child):
     r = run_child("idle_double_sigint")
     assert r.code == 130, f"exit code {r.code}; stderr: {r.stderr[-1500:]}"
     assert r.stderr.strip() == "", r.stderr[-1500:]
-    assert_cleanup_complete(r, team=True)
+    assert_cleanup_complete(r)
 
 
 # ---- B: -p mode and startup ------------------------------------------------------------------------------------
@@ -192,77 +187,40 @@ def test_two_sigints_at_idle_still_finish_cleanup(run_child):
 def test_p_mode_interrupted_runs_cleanup(run_child):
     r = run_child("p_interrupted")
     assert r.code == 130, f"exit code {r.code}\n{r.stderr[-1500:]}"
-    assert_cleanup_complete(r, team=False)
+    assert_cleanup_complete(r)
 
 
 def test_regression_guard_p_mode_model_error_runs_cleanup(run_child):
     r = run_child("p_model_raises")
     assert r.code == 1
-    assert_cleanup_complete(r, team=False)
+    assert_cleanup_complete(r)
 
 
 def test_p_mode_unexpected_exception_runs_cleanup(run_child):
     r = run_child("p_escape")
     assert r.code == 1
     assert "renderer exploded" in r.stderr
-    assert_cleanup_complete(r, team=False)
-
-
-def test_p_mode_session_start_failure_runs_cleanup(run_child):
-    r = run_child("p_startup_raises")
-    assert r.code == 1
-    assert "session start exploded" in r.stderr
-    assert_cleanup_complete(r, team=False)
+    assert_cleanup_complete(r)
 
 
 def test_startup_failure_runs_cleanup(run_child):
     r = run_child("startup_raises")
     assert r.code == 1
     assert "startup exploded" in r.stderr
-    assert_cleanup_complete(r, team=False)
+    assert_cleanup_complete(r)
 
 
 def test_startup_interrupted_runs_cleanup(run_child):
     r = run_child("startup_interrupted")
     assert r.code == 130, f"exit code {r.code}\n{r.stderr[-1500:]}"
-    assert_cleanup_complete(r, team=False)
+    assert_cleanup_complete(r)
 
 
 # ---- C: the prompt_toolkit key-event path ----------------------------------------------------------------------
-
-def test_team_mail_closes_the_idle_prompt_before_the_lead_turn(run_child):
-    # Team mail wakes the lead while the idle prompt waits on its executor thread. The prompt is closed first,
-    # so no prompt is left reading the keyboard beside the steering line while the lead handles the mail.
-    # (Ctrl-C during a request now comes from the steering line: tests/test_steer_input.py.)
-    r = run_child("ptk_mail_wake")
-    assert "收到團隊成員的信" in r.stdout, "scenario did not reach the lead wake-up request"
-    assert r.obs["idle_prompt_open_during_mail_turn"] is False, "the idle prompt was still open during the mail turn"
-    assert "MAIL-OK" in r.stdout and "QUICK-OK" in r.stdout, "the REPL did not continue after the mail turn"
-    assert r.interrupts == 0
-    assert r.code == 0, f"exit code {r.code}\n{r.stderr[-1500:]}"
-    assert_cleanup_complete(r, team=True)
-
 
 def test_regression_guard_prompt_toolkit_idle_ctrl_c_does_nothing(run_child):
     r = run_child("ptk_idle_key_event")
     assert r.interrupts == 0
     assert "QUICK-OK" in r.stdout
     assert r.code == 0, f"exit code {r.code}\n{r.stderr[-1500:]}"
-    assert_cleanup_complete(r, team=False)
-
-
-# ---- a cleanup step that fails itself must not skip the later steps -----------------------------------------------
-
-def test_team_shutdown_failure_does_not_skip_session_end_and_aclose(run_child):
-    r = run_child("team_shutdown_raises")
-    assert r.obs["order"] == ["session_end", "aclose"], f"cleanup steps finished: {r.obs['order']}"
-    assert r.session_end_logged(), "SessionEnd hook run is missing from the session file"
-    assert "team shutdown exploded" in r.stderr, "the failure itself must still be reported"
-    assert r.code == 1
-
-
-def test_session_end_failure_does_not_skip_aclose(run_child):
-    r = run_child("session_end_raises")
-    assert r.obs["order"] == ["team_shutdown", "aclose"], f"cleanup steps finished: {r.obs['order']}"
-    assert "session end exploded" in r.stderr, "the failure itself must still be reported"
-    assert r.code == 1
+    assert_cleanup_complete(r)

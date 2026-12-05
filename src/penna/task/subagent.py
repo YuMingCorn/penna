@@ -2,18 +2,17 @@
 
 - 共用父 agent 的模型（含全域同時呼叫上限）、權限引擎、背景工作、hooks、專案上下文與任務清單。
 - 遞迴派生：子 agent 的 depth = 父 depth + 1。只有 depth + 1 < max_depth 時子 agent 還留著 Agent 工具；
-  父 agent 已在 max_depth 時直接拒絕派生。團隊工具一律不給。
+  父 agent 已在 max_depth 時直接拒絕派生。
 - permission_mode（可選）替這次派生指定權限模式；比父 agent 寬鬆的模式會被收斂成父 agent 的模式。
 - background=true 時交給背景任務執行器（pending → running → completed | failed | killed），立即回傳任務 id；
   結果在父 agent 下一輪開頭注入。背景子 agent 不能向使用者詢問權限（需要確認的呼叫一律拒絕），也沒有 AskUser；
   提示要它卡在使用者才能決定的事時停下來，把卡住的地方和選項寫進最後的回報。
   子 agent 結束時，它自己派出、還沒交付的背景任務轉給父 agent（回報裡會註明任務 id）。
-- 派生前跑 SubagentStart hooks：阻擋時不派生；additional_context 附在子 agent 的任務後面。
 - 權限詢問走父 agent 的同一個 can_use_tool 回呼；PermissionRequest 事件帶子 agent 的名字。
   前景子 agent 的 AskUser 也走父 agent 的同一個 ask_user 回呼（同一把提示鎖），UserQuestion 事件帶子 agent 的名字。
 - 前景子 agent 的事件即時轉送到父 agent 的事件流（agent 欄位是子 agent 的名字），佇列滿時等消費端（背壓）。
 - 對話存在 .agent/sessions/<父對話 id>.<子 agent 名字>.jsonl。
-- 子 agent 不再呼叫工具時跑 SubagentStop hooks（取代 Stop），語意與 Stop 相同。
+- 子 agent 不再呼叫工具時跑 on_stop hooks（payload 的 agent_name 與 depth 是子 agent 的）。
 """
 
 from __future__ import annotations
@@ -30,7 +29,7 @@ from ..tools.base import Tool, ToolContext, ToolOutput, obj
 if TYPE_CHECKING:
     from ..runtime.loop import AgentContext
 
-EXCLUDED_TOOLS = {"Agent", "SpawnTeammate", "SendMessage", "MergeTaskWorktree"}
+EXCLUDED_TOOLS = {"Agent", "MergeTaskWorktree"}
 RESULT_LIMIT = 100_000
 TRUE_STRINGS = {"1", "true", "yes", "on"}
 
@@ -78,7 +77,7 @@ def _truthy(value: Any) -> bool:
 
 
 def child_excluded_tools(parent: "AgentContext") -> set[str]:
-    """子 agent 不拿的工具：團隊工具一律排除；子 agent 還能再往下派生時保留 Agent。"""
+    """子 agent 不拿的工具：合併 worktree 一律排除；子 agent 還能再往下派生時保留 Agent。"""
     if parent.depth + 1 < parent.max_depth:
         return EXCLUDED_TOOLS - {"Agent"}
     return set(EXCLUDED_TOOLS)
@@ -125,8 +124,6 @@ def agent_tool(max_turns: int = 50) -> Tool:
     counter = itertools.count(1)
 
     async def run(args: dict, tctx: ToolContext) -> ToolOutput:
-        from ..runtime.loop import run_hooks
-
         parent: AgentContext | None = tctx.agent
         if parent is None:
             return ToolOutput("Error: Agent tool needs an agent context", True)
@@ -159,7 +156,6 @@ def agent_tool(max_turns: int = 50) -> Tool:
             permissions=perms,
             max_turns=min(parent.max_turns, max_turns),
             system_prompt_extra=subagent_prompt(can_ask),
-            stop_event="SubagentStop",
         )
         parent_session: Session | None = tctx.session
         if parent_session is not None:
@@ -167,16 +163,6 @@ def agent_tool(max_turns: int = 50) -> Tool:
                            persist=parent_session.persist)
         else:
             sess = Session.create(parent.workdir, persist=False)
-
-        results, hook_events = await run_hooks(
-            parent, parent_session or sess, "SubagentStart", agent_name=parent.agent_name, subagent_name=name,
-            description=desc, prompt=prompt, depth=child.depth, permission_mode=mode, background=background)
-        for e in hook_events:
-            await tctx.forward(e)
-        if results.blocked:
-            return ToolOutput(f"Error: SubagentStart hook 阻擋：{results.reason}", True)
-        if results.additional_context:
-            prompt += f"\n\n<subagent-start-hook>\n{results.additional_context}\n</subagent-start-hook>"
 
         runner = parent.background_tasks
         if background:
@@ -195,7 +181,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
 
             rec = await runner.submit(
                 f"Agent {name}: {desc}", job, description=prompt[:500], depth=child.depth,
-                permission_mode=mode, owner=parent.task_owner, judge=(parent_session or sess, parent.agent_name))
+                permission_mode=mode, owner=parent.task_owner)
             tctx.send(ev.SubagentSpawned(name=name, description=f"{desc} (background {rec.id})"))
             lines = [f"[subagent {name} started in background: task_id={rec.id}, state={rec.state}]"]
             if note:

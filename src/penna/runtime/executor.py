@@ -3,12 +3,12 @@
 每一輪建立一個執行器：
   maybe_launch(i, ...)  第 i 個呼叫的參數已完整（下一個呼叫開始串流時）就呼叫。參數能嚴格解析、
                         `tool.is_read_only(args)` 為真、而且前面的呼叫都已提早處理時，在背景跑
-                        PreToolUse hook（套用 updatedInput、記下 additionalContext）與權限判定；
+                        before_tool hook（套用 updatedInput、記下 additionalContext）與權限判定；
                         判定是 allow（不用詢問）且套用後仍唯讀，就立刻開始執行。這個方法不會阻塞串流。
   finish(calls)         依原本順序送出事件（ToolCall → hook／權限 → 工具轉送的事件 → ToolResult）。
                         等待已提早啟動的工具；其餘唯讀呼叫用 asyncio.gather 並行，會修改狀態或出錯的
-                        呼叫逐一執行；之後跑 PostToolUse／PostToolUseFailure。
-每個呼叫的 PreToolUse hook 與權限判定只跑一次，結果在 finish 重用。只有「前綴」的呼叫會提早執行：
+                        呼叫逐一執行；之後跑 after_tool（＋after_edit／on_error）。
+每個呼叫的 before_tool hook 與權限判定只跑一次，結果在 finish 重用。只有「前綴」的呼叫會提早執行：
 一旦有一個呼叫不能提早，它後面的呼叫都留到 finish，避免唯讀呼叫跑在前面會修改檔案的呼叫之前。
 """
 
@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 
 from . import events as ev
-from .hooks import HookManager, HookResults
+from .hooks import HookDispatcher, HookOrigin, ToolGate
 from .trace import judge_scope
 from ..model.client import repair_tool_json
 from ..permission.engine import Decision
@@ -54,7 +54,7 @@ class Forwarded:
 
 @dataclass
 class ToolCallState:
-    """一個工具呼叫在這一輪的狀態。args 是實際執行用的參數（已套用 PreToolUse 的 updatedInput）。"""
+    """一個工具呼叫在這一輪的狀態。args 是實際執行用的參數（已套用 before_tool 的 updatedInput）。"""
     id: str
     name: str
     raw_args: str
@@ -130,20 +130,6 @@ class EventQueue:
             self._space.set()
 
 
-def hook_payload(session: Any, **kw: Any) -> dict:
-    return {"session_id": session.id, "transcript_path": str(session.path), **kw}
-
-
-def hook_ran_events(results: HookResults, event: str, agent_name: str) -> list[ev.HookRan]:
-    out = [ev.HookRan(event=event, name=r.spec.name, exit_code=r.exit_code, blocked=r.outcome.block,
-                      reason=r.outcome.reason, error=r.outcome.error,
-                      additional_context=r.outcome.additional_context, duration_ms=r.duration_ms)
-           for r in results.runs]
-    for e in out:
-        e.agent = agent_name
-    return out
-
-
 def _strict_args(tool: Tool, raw_args: str) -> dict | None:
     """嚴格解析（不修補）：要是 JSON 物件且必要參數齊全，否則回傳 None（留給 finish 用修補解析）。"""
     try:
@@ -183,7 +169,7 @@ class _Prepared:
     raw_args: str
     args: dict
     run_args: dict | None = None
-    hook_results: HookResults | None = None
+    gate: ToolGate | None = None
     hook_events: list[ev.HookRan] = field(default_factory=list)
     decision: Decision | None = None
     prep: asyncio.Future[bool] | None = None
@@ -191,7 +177,7 @@ class _Prepared:
 
 
 class StreamingToolExecutor:
-    def __init__(self, registry: ToolRegistry, agent: "AgentContext", hooks: HookManager,
+    def __init__(self, registry: ToolRegistry, agent: "AgentContext", hooks: HookDispatcher,
                  check_permission: CheckPermission | None = None, emit: EventQueue | None = None, *,
                  session: Any, can_use_tool: Callable[[ev.PermissionRequest], Awaitable[PermissionResult]] | None = None,
                  turn: int = 0, cp_taken: list[bool] | None = None, cp_label: str = ""):
@@ -207,6 +193,7 @@ class StreamingToolExecutor:
         self.cp_taken = cp_taken
         self.cp_label = cp_label
         self.agent_name = agent.agent_name
+        self.origin = HookOrigin(session, agent.agent_name, agent.depth)
         self.hook_stop: list[str] = []
         self.started_early = 0           # 在串流中就開始執行的工具數
         self.tctx = ToolContext(workdir=agent.workdir, agent_name=agent.agent_name, jobs=agent.jobs,
@@ -243,7 +230,7 @@ class StreamingToolExecutor:
         await self._prepare(p)
         tool = self.registry.get(p.name)
         ok = (p.decision is not None and p.decision.verdict == "allow"
-              and p.hook_results is not None and not p.hook_results.blocked and _read_only(tool, p.run_args))
+              and p.gate is not None and not p.gate.blocked and _read_only(tool, p.run_args))
         if ok and prev is not None and prev.prep is not None:
             ok = bool(await prev.prep)
         if not ok or self._closed or tool is None or p.run_args is None:
@@ -253,33 +240,25 @@ class StreamingToolExecutor:
         return True
 
     async def _prepare(self, p: _Prepared) -> None:
-        """PreToolUse hook → 套用 updatedInput → 權限判定（deny 規則永遠優先於 hook）。"""
+        """before_tool hook → 套用 updatedInput → 權限判定（deny 規則永遠優先於 hook）。"""
         tool = self.registry.get(p.name)
-        results, events = await self._hooks("PreToolUse", tool_name=p.name, tool_input=p.args)
-        p.hook_results, p.hook_events = results, events
-        run_args = dict(p.args)
-        if results.updated_input:
-            run_args.update(results.updated_input)
+        gate, events = await self.hooks.before_tool(self.origin, p.name, p.args)
+        p.gate, p.hook_events = gate, events
+        run_args = {**p.args, **(gate.updated_input or {})}
         p.run_args = run_args
         with judge_scope(self.session, self.agent_name):   # auto 分類器的模型呼叫記進這個對話的 trace
             d = await self.check_permission(tool, run_args, self.session.messages)
-        hook_decision = results.permission_decision
-        if d.verdict != "deny":
-            if results.blocked:
-                d = Decision("deny", f"PreToolUse hook 阻擋：{results.reason}", "hook")
-            elif hook_decision:
-                verdict, why = hook_decision
-                d = Decision(verdict, f"PreToolUse hook：{why}" if why else "PreToolUse hook", "hook")
+        if d.verdict != "deny" and gate.verdict is not None:
+            if gate.blocked:
+                d = Decision("deny", f"before_tool hook 阻擋：{gate.reason}", "hook")
+            else:
+                d = Decision(gate.verdict, f"before_tool hook：{gate.reason}" if gate.reason else "before_tool hook",
+                             "hook")
         audit = getattr(self.agent, "audit", None)
         if audit is not None and audit.required and audit.failed:   # 管理員要求每個呼叫都要有紀錄
             d = Decision("deny", f"稽核紀錄寫不進去（{audit.failed}），管理員要求必須有紀錄；請通知 IT 後重新啟動",
                          "audit")
         p.decision = d
-
-    async def _hooks(self, event: str, **payload: Any) -> tuple[HookResults, list[ev.HookRan]]:
-        with judge_scope(self.session, self.agent_name):   # prompt / agent hook 的模型呼叫記進這個對話的 trace
-            results = await self.hooks.run(event, hook_payload(self.session, **payload))
-        return results, hook_ran_events(results, event, self.agent_name)
 
     def _call_ctx(self, call_id: str, name: str) -> ToolContext:
         return replace(self.tctx, tool_call_id=call_id, tool_name=name)
@@ -352,7 +331,7 @@ class StreamingToolExecutor:
             p = claimed.get(pos)
             if p is not None and p.prep is not None:
                 outcome = (await asyncio.gather(p.prep, return_exceptions=True))[0]
-                if isinstance(outcome, BaseException) or p.decision is None or p.hook_results is None:
+                if isinstance(outcome, BaseException) or p.decision is None or p.gate is None:
                     claimed.pop(pos, None)
                     p = None
             if p is None:
@@ -360,11 +339,11 @@ class StreamingToolExecutor:
                 await self._prepare(p)
             for e in p.hook_events:
                 yield e
-            results, d = p.hook_results, p.decision
-            if results is not None and results.stop:
-                self.hook_stop.append(results.stop.stop_reason)
+            gate, d = p.gate, p.decision
+            if gate is not None and gate.stop_reason is not None:
+                self.hook_stop.append(gate.stop_reason)
             c.args = p.run_args
-            c.hook_context = results.additional_context if results is not None else ""
+            c.hook_context = gate.context if gate is not None else ""
             async for e in self._resolve(c, tool, d):
                 yield e
 
@@ -392,8 +371,7 @@ class StreamingToolExecutor:
             try:
                 async for item in self._drain_while(asyncio.gather(*futs)):
                     if isinstance(item, Forwarded):
-                        async for e in self._forward(item):
-                            yield e
+                        yield item
                     else:
                         outputs = item
             except (asyncio.CancelledError, GeneratorExit):
@@ -434,25 +412,10 @@ class StreamingToolExecutor:
                                        suggestion=[str(r) for r in perms.suggest_rules(tool, c.args)],
                                        persist=perms.persists(tool))
             yield req
-            hook, hook_events = await self._hooks("PermissionRequest", tool_name=c.name, tool_input=c.args,
-                                                  reason=d.reason, suggestion=req.suggestion,
-                                                  agent_name=self.agent_name)
-            for e in hook_events:
-                yield e
-            decided = hook.permission_decision
-            if hook.blocked or (decided is not None and decided[0] in ("allow", "deny")):
-                verdict, why = ("deny", hook.reason) if hook.blocked else decided
-                ans = PermissionResult(verdict == "allow",
-                                       f"PermissionRequest hook：{why}" if why else "PermissionRequest hook")
-                source = "hook"
-            elif self.can_use_tool is None:
+            if self.can_use_tool is None:
                 ans = PermissionResult(False, "非互動模式，無法向使用者確認")
                 source = "non_interactive"
             else:
-                _, hook_events = await self._hooks("Notification",
-                                                   message=f"penna needs your permission to use {c.name}")
-                for e in hook_events:
-                    yield e
                 ans = await self.can_use_tool(req)
                 source = "user"
             rules: list[str] = []
@@ -518,47 +481,26 @@ class StreamingToolExecutor:
                 await asyncio.gather(*leftovers, return_exceptions=True)
         yield result
 
-    async def _forward(self, item: Forwarded) -> AsyncIterator[Any]:
-        """送出轉送事件；是這個 agent 自己工具的 ToolProgress 時再跑 ToolProgress hook（子 agent 轉送上來的不重跑）。"""
-        yield item
-        e = item.event
-        if isinstance(e, ev.ToolProgress) and e.agent == self.agent_name:
-            _, hook_events = await self._hooks("ToolProgress", tool_name=e.name, tool_call_id=e.tool_call_id,
-                                               message=e.message, percent=e.percent, agent_name=self.agent_name)
-            for h in hook_events:
-                yield h
-
     async def _post(self, c: ToolCallState) -> AsyncIterator[Any]:
-        """PostToolUse（照舊：每個已執行的呼叫）＋ 結果是錯誤時的 PostToolUseFailure；回饋附在結果後面。"""
-        if not c.allowed or c.error:
+        """已執行的呼叫：after_tool（＋成功改檔時 after_edit、錯誤時 on_error）；回饋附在結果後面。"""
+        if not c.allowed or c.error or c.result is None:
             return
-        response = {"content": c.result.content, "is_error": c.result.is_error}
-        post, hook_events = await self._hooks("PostToolUse", tool_name=c.name, tool_input=c.args,
-                                              agent_name=self.agent_name, turn=self.turn,
-                                              tool_response=response)
+        tool = self.registry.get(c.name)
+        fb, hook_events = await self.hooks.after_call(
+            self.origin, tool_name=c.name, tool_input=c.args or {}, content=c.result.content,
+            is_error=c.result.is_error, edited=tool is not None and tool.kind == "edit", turn=self.turn)
         for e in hook_events:
             yield e
-        runs = [post]
-        if c.result.is_error:
-            failed, hook_events = await self._hooks("PostToolUseFailure", tool_name=c.name, tool_input=c.args,
-                                                    agent_name=self.agent_name, turn=self.turn,
-                                                    tool_response=response, error=c.result.content)
-            for e in hook_events:
-                yield e
-            runs.append(failed)
         while not self.queue.empty():
-            async for e in self._forward(Forwarded(self.queue.get_nowait())):
-                yield e
+            yield Forwarded(self.queue.get_nowait())
         content = c.result.content
         if c.hook_context:
-            content += f"\n\n<pre-tool-use-hook>\n{c.hook_context}\n</pre-tool-use-hook>"
-        feedback = "\n".join(x for r in runs for x in (r.reason if r.blocked else "", r.additional_context) if x)
-        if feedback:
-            content += f"\n\n<post-tool-use-hook>\n{feedback}\n</post-tool-use-hook>"
+            content += f"\n\n<before-tool-hook>\n{c.hook_context}\n</before-tool-hook>"
+        if fb.feedback:
+            content += f"\n\n<after-tool-hook>\n{fb.feedback}\n</after-tool-hook>"
         c.result = replace(c.result, content=content)
-        for r in runs:
-            if r.stop:
-                self.hook_stop.append(r.stop.stop_reason)
+        if fb.stop_reason is not None:
+            self.hook_stop.append(fb.stop_reason)
 
     async def _execute(self, c: ToolCallState) -> ToolOutput:
         if c.error:

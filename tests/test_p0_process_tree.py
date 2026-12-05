@@ -136,8 +136,8 @@ async def test_edit_check_kills_grandchild(tmp_path):
 @pytest.mark.asyncio
 async def test_command_hook_kills_grandchild(tmp_path):
     cmd, pid_file = _command(tmp_path)
-    mgr = hooks.HookManager(workdir=tmp_path)
-    spec = mgr.add_command("PreToolUse", cmd, timeout=1)
+    mgr = hooks.HookDispatcher(workdir=tmp_path)
+    spec = mgr.add_hook("before_tool", {"type": "command", "command": cmd, "timeout": 1})
     await asyncio.wait_for(mgr._run_command(spec, {}), 10)
     pid = int(pid_file.read_text(encoding="utf-8"))
     try:
@@ -148,28 +148,29 @@ async def test_command_hook_kills_grandchild(tmp_path):
 
 @pytest.mark.asyncio
 async def test_async_python_hook_times_out(tmp_path):
-    mgr = hooks.HookManager(workdir=tmp_path)
+    mgr = hooks.HookDispatcher(workdir=tmp_path)
 
     async def stuck(payload):
         await asyncio.Event().wait()
 
-    mgr.add("PreToolUse", stuck, timeout=1)
+    mgr.add("before_tool", stuck, timeout=1)
     t0 = time.monotonic()
-    res = await asyncio.wait_for(mgr.run("PreToolUse", {"tool_name": "Bash"}), 5)
+    gate, ran = await asyncio.wait_for(mgr.before_tool(hooks.HookOrigin(None, "lead"), "Bash", {}), 5)
     assert time.monotonic() - t0 < 3
-    assert "逾時" in res.runs[0].outcome.error
+    assert "逾時" in ran[0].error and not gate.blocked
 
 
 STUCK_SYNC_HOOK = textwrap.dedent('''
     import asyncio, threading, time
+    from pathlib import Path
     from penna.runtime import hooks
 
     async def main():
-        mgr = hooks.HookManager()
-        mgr.add("PreToolUse", lambda payload: threading.Event().wait(), timeout=1)
+        mgr = hooks.HookDispatcher(Path("."))
+        mgr.add("before_tool", lambda payload: threading.Event().wait(), timeout=1)
         t0 = time.monotonic()
-        res = await mgr.run("PreToolUse", {"tool_name": "Bash"})
-        print("ERROR=" + res.runs[0].outcome.error, flush=True)
+        gate, ran = await mgr.before_tool(hooks.HookOrigin(None, "lead"), "Bash", {})
+        print("ERROR=" + ran[0].error, flush=True)
         print("ELAPSED=%.2f" % (time.monotonic() - t0), flush=True)
 
     asyncio.run(main())
@@ -192,10 +193,10 @@ def test_blocking_sync_python_hook_is_abandoned_and_process_can_exit(tmp_path):
     assert elapsed < 3, done.stdout
 
 
-def test_hook_add_accepts_timeout():
-    mgr = hooks.HookManager()
-    assert mgr.add("PreToolUse", lambda p: None, timeout=7).timeout == 7
-    assert mgr.add("PreToolUse", lambda p: None).timeout == hooks.DEFAULT_TIMEOUT
+def test_hook_add_accepts_timeout(tmp_path):
+    mgr = hooks.HookDispatcher(tmp_path)
+    assert mgr.add("before_tool", lambda p: None, timeout=7).timeout == 7
+    assert mgr.add("before_tool", lambda p: None).timeout == hooks.DEFAULT_TIMEOUT
 
 
 def test_edit_check_hook_timeout_covers_the_longest_check():

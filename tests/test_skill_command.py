@@ -192,7 +192,7 @@ async def test_single_shot_in_restricted_mode_still_loads_the_project_skill(isol
     work = isolated_env
     monkeypatch.delenv("AGENT_TRUST", raising=False)
     _skill(work, "release", "發版流程", BODY)
-    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"SessionStart": [
+    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"on_stop": [
         {"hooks": [{"type": "command", "command": "echo hi"}]}]}}), encoding="utf-8")
     routes = {("GET", "/v1/models"): (200, {"data": [{"id": "m"}]}),
               ("POST", "/v1/chat/completions"): (200, _sse("好"))}

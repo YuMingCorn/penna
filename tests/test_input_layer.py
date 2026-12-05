@@ -83,7 +83,6 @@ def make_app(tmp_path: Path, *, input_layer=None, model: FakeModel | None = None
         session=session,
         renderer=Renderer(console),
         cfg=None,
-        team=None,
         input_layer=input_layer,
     )
     return app, buf

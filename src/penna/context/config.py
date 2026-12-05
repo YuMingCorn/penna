@@ -195,8 +195,6 @@ class Config:
     subagent_max_turns: int = 50
     browser: bool = True
     browser_headless: bool = True
-    team: bool = True
-    team_max_members: int = 3
     history_size: int = 100         # 輸入歷史保留的筆數（cli/history.py）
     worktrees: bool = True
     language: str = DEFAULT_LANGUAGE
@@ -251,8 +249,6 @@ class Config:
             subagent_max_turns=env_int("AGENT_SUBAGENT_MAX_TURNS", 50),
             browser=env_bool("AGENT_BROWSER", True),
             browser_headless=env_bool("AGENT_BROWSER_HEADLESS", True),
-            team=env_bool("AGENT_TEAM", True),
-            team_max_members=env_int("AGENT_TEAM_MAX_MEMBERS", 3),
             history_size=env_int("AGENT_HISTORY_SIZE", 100),
             worktrees=env_bool("AGENT_WORKTREES", True),
             classifier_model=env_str("AGENT_CLASSIFIER_MODEL"),
@@ -471,7 +467,6 @@ CONFIG_SPECS: dict[str, ConfigSpec] = dict([
     _spec("repetition_max_repeats", "int", "同一片段連續重複幾次視為迴圈", min_value=2, max_value=100),
     _spec("repetition_max_chars", "int", "單一頻道輸出字元上限（超過即中止）", min_value=1000),
     _spec("browser", "bool", "啟用瀏覽器工具（下次啟動生效）"),
-    _spec("team_max_members", "int", "團隊成員同時上線上限", min_value=1, max_value=16),
     _spec("history_size", "int", "輸入歷史保留的筆數（下次啟動生效）", min_value=1, max_value=10_000),
     _spec("worktrees", "bool", "啟用任務 git worktree 隔離（下次啟動生效）"),
     _spec("classifier_model", "str", "auto 模式分類器模型（留空＝共用主模型；下次啟動生效）"),

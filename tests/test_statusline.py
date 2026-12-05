@@ -214,7 +214,7 @@ def test_status_line_cp950_and_ascii_fallback():
 
 # ---- C. Renderer 事件流（TTY vs 非 TTY）---------------------------------
 
-def test_renderer_tty_emits_inline_updates_including_teammate_usage():
+def test_renderer_tty_emits_inline_updates_including_subagent_usage():
     c = make_console(width=100, force_terminal=True)
     calls: list[int] = []
 
@@ -224,8 +224,8 @@ def test_renderer_tty_emits_inline_updates_including_teammate_usage():
                            ctx_tokens=10_000, window=100_000)
 
     r = Renderer(c, status_fn=make_status)
-    # 團隊成員的 Usage 事件也必須更新狀態列（不能被非 lead 過濾掉）
-    r.handle(ev.Usage(agent="teammate-1", prompt_tokens=1000, completion_tokens=100, total_tokens=1100))
+    # 子代理的 Usage 事件也必須更新狀態列（不能被非 lead 過濾掉）
+    r.handle(ev.Usage(agent="sub1", prompt_tokens=1000, completion_tokens=100, total_tokens=1100))
     r.handle(ev.ToolCall(id="tc1", name="Read", args={"path": "a.py"}))
     r.handle(ev.TaskChanged(task_id="1", subject="修 bug", status="in_progress", owner="lead"))
     r.handle(ev.TurnEnd(turn=0, stop_reason="tool_use", prompt_tokens=1000, completion_tokens=100, tool_calls=1))
@@ -248,7 +248,7 @@ def test_renderer_non_tty_only_emits_on_done_without_ansi_clear():
                            ctx_tokens=10_000, window=100_000)
 
     r = Renderer(c, status_fn=make_status)
-    r.handle(ev.Usage(agent="teammate-1", prompt_tokens=1000, completion_tokens=100, total_tokens=1100))
+    r.handle(ev.Usage(agent="sub1", prompt_tokens=1000, completion_tokens=100, total_tokens=1100))
     r.handle(ev.ToolCall(id="tc1", name="Read", args={"path": "a.py"}))
     r.handle(ev.TaskChanged(task_id="1", subject="修 bug", status="in_progress", owner="lead"))
     r.handle(ev.TurnEnd(turn=0, stop_reason="tool_use", prompt_tokens=1000, completion_tokens=100, tool_calls=1))
@@ -276,7 +276,7 @@ def _make_app(tmp_path: Path) -> App:
     ctx.use_tasks(TaskStore.for_workdir(tmp_path, "test"), 0)
     session = Session.create(tmp_path, persist=False)
     console = make_console(width=100)
-    return App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=_Cfg(), team=None)
+    return App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=_Cfg())
 
 
 @pytest.mark.asyncio

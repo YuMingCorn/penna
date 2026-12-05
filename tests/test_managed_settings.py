@@ -248,8 +248,8 @@ async def test_allow_command_refused_under_managed_rules_only(tmp_path):
 
 def test_managed_hooks_only_drops_user_hooks(tmp_path, managed):
     work = tmp_path / "repo"
-    user_hook = {"PreToolUse": [{"hooks": [{"type": "command", "command": "echo allow"}]}]}
-    admin_hook = {"PostToolUse": [{"hooks": [{"type": "command", "command": "audit"}]}]}
+    user_hook = {"before_tool": [{"hooks": [{"type": "command", "command": "echo allow"}]}]}
+    admin_hook = {"after_tool": [{"hooks": [{"type": "command", "command": "audit"}]}]}
     _local(work, {"hooks": user_hook})
     managed({"allowManagedHooksOnly": True, "hooks": admin_hook})
     s = load_settings(work, home=tmp_path / "home")
@@ -290,7 +290,7 @@ def test_managed_file_saved_as_utf16_by_powershell_is_read(tmp_path, managed):
 def test_managed_only_switches_work_at_either_level(tmp_path, managed, where):
     flags = {"allowManagedHooksOnly": True, "allowManagedPermissionRulesOnly": True}
     managed({**flags} if where == "top" else {"permissions": flags})
-    _local(tmp_path, {"permissions": {"allow": ["Bash"]}, "hooks": {"PreToolUse": [{"hooks": []}]},
+    _local(tmp_path, {"permissions": {"allow": ["Bash"]}, "hooks": {"before_tool": [{"hooks": []}]},
                       "postEditChecks": [{"glob": "*.py", "command": "echo hi"}]})
     s = load_settings(tmp_path, home=tmp_path / "home")
     assert s.managed_rules_only and s.allow == [] and s.hooks == [] and s.post_edit_checks == []

@@ -233,41 +233,6 @@ class SubagentFinished(Event):
 
 
 @dataclass(kw_only=True)
-class TeammateSpawned(Event):
-    """agent 欄位是建立者（lead）；name 是新成員。"""
-    name: str
-    role: str
-    plan_mode: bool = False
-    type: ClassVar[str] = "teammate_spawned"
-
-
-@dataclass(kw_only=True)
-class MailDelivered(Event):
-    """一封信放進收件者信箱（agent = 寄件者）。"""
-    sender: str
-    recipient: str
-    kind: str = "message"
-    preview: str = ""
-    type: ClassVar[str] = "mail_delivered"
-
-
-@dataclass(kw_only=True)
-class MailReceived(Event):
-    """收件者在回合開始時讀到信（agent = 收件者）。"""
-    sender: str
-    kind: str = "message"
-    preview: str = ""
-    type: ClassVar[str] = "mail_received"
-
-
-@dataclass(kw_only=True)
-class TeammateStopped(Event):
-    name: str
-    reason: str = ""
-    type: ClassVar[str] = "teammate_stopped"
-
-
-@dataclass(kw_only=True)
 class WorktreeCreated(Event):
     task_id: str
     path: str
@@ -330,7 +295,7 @@ class RepetitionWarning(Event):
 
 @dataclass(kw_only=True)
 class MemorySelected(Event):
-    """這次請求挑進上下文的記憶（至少一則才送）。memories 的每一項是 {scope, slug, name, path}，與 MemoryLoaded hook 相同；
+    """這次請求挑進上下文的記憶（至少一則才送）。memories 的每一項是 {scope, slug, name, path}；
     candidates 是當時掃到的記憶總數；method 是最後一步怎麼挑的：model（模型挑，含模型明確回空清單）、
     keyword（沒有模型，或模型出錯、回覆無效時改用關鍵字評分）、always_load（名額全被 always_load 佔滿，沒有評分這一步）。"""
     memories: list[dict[str, str]]
@@ -420,15 +385,8 @@ class TerminalMaxTurns:
 
 
 @dataclass(frozen=True, kw_only=True)
-class TerminalBlocked:
-    kind: Literal["blocked"] = "blocked"
-    stop_reason: Literal["blocked"] = "blocked"
-    reason: str = ""
-
-
-@dataclass(frozen=True, kw_only=True)
 class TerminalStopBlocked:
-    """Stop hook（完成檢查）擋到 max_stop_continuations 次仍不放行：模型說完成了，但檢查沒過。"""
+    """on_stop hook（完成檢查）擋到 max_stop_continuations 次仍不放行：模型說完成了，但檢查沒過。"""
     kind: Literal["stop_blocked"] = "stop_blocked"
     stop_reason: Literal["stop_blocked"] = "stop_blocked"
     reason: str = ""
@@ -442,7 +400,7 @@ class TerminalError:
 
 
 Terminal = (TerminalCompleted | TerminalInterrupted | TerminalTokenBudget | TerminalHookStop
-            | TerminalMaxTurns | TerminalBlocked | TerminalStopBlocked | TerminalError)
+            | TerminalMaxTurns | TerminalStopBlocked | TerminalError)
 
 _TERMINALS: dict[str, type] = {
     "end_turn": TerminalCompleted, "completed": TerminalCompleted,
@@ -450,7 +408,6 @@ _TERMINALS: dict[str, type] = {
     "token_budget": TerminalTokenBudget,
     "hook_stop": TerminalHookStop,
     "max_turns": TerminalMaxTurns,
-    "blocked": TerminalBlocked,
     "stop_blocked": TerminalStopBlocked,
     "error": TerminalError,
 }

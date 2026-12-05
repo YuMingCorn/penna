@@ -271,8 +271,8 @@ class JsonOutput:
 
 
 STOP_LABELS = {"end_turn": "完成", "interrupted": "已中斷", "max_turns": "達輪數上限",
-               "token_budget": "達 token 預算", "blocked": "被 hook 擋下",
-               "hook_stop": "hook 要求停止", "stop_blocked": "Stop hook 不放行", "error": "出錯"}
+               "token_budget": "達 token 預算",
+               "hook_stop": "hook 要求停止", "stop_blocked": "on_stop hook 不放行", "error": "出錯"}
 
 
 class Renderer:
@@ -405,7 +405,7 @@ class Renderer:
     def handle(self, e: ev.Event) -> None:
         if self.on_event is not None:
             self.on_event(e)
-        # 任何 agent（含子 agent 與團隊成員）的 Usage 都先更新狀態列，不因非 lead 被濾掉
+        # 任何 agent（含子 agent）的 Usage 都先更新狀態列，不因非 lead 被濾掉
         if isinstance(e, ev.Usage):
             if self.console.is_terminal:
                 self.print_status(inline=True)
@@ -528,17 +528,6 @@ class Renderer:
         elif isinstance(e, ev.SubagentFinished):
             preview = e.result_preview.replace("\n", " ")[:80]
             self._line(f"· 子 agent {e.name} 結束（{e.stop_reason}，{e.turns} 輪）：{preview}", "magenta dim")
-        elif isinstance(e, ev.TeammateSpawned):
-            plan = "（先提計畫，等 lead 核准）" if e.plan_mode else ""
-            self._line(f"· 建立團隊成員 {e.name}：{e.role}{plan}", "blue")
-        elif isinstance(e, ev.MailDelivered):
-            label = "" if e.kind == "message" else f"[{e.kind}] "
-            preview = e.preview.replace("\n", " ")[:80]
-            self._line(f"✉ {e.sender} → {e.recipient} {label}{preview}", "blue")
-        elif isinstance(e, ev.MailReceived):
-            pass
-        elif isinstance(e, ev.TeammateStopped):
-            self._line(f"· 團隊成員 {e.name} 已停止" + (f"：{e.reason}" if e.reason else ""), "blue dim")
         elif isinstance(e, ev.WorktreeCreated):
             self._line(f"· {self._prefix(e.agent)}建立 worktree：任務 #{e.task_id} → {e.path}（{e.branch}）", "cyan")
         elif isinstance(e, ev.WorktreeRemoved):

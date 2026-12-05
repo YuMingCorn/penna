@@ -83,10 +83,9 @@ def test_system_blocks_end_with_deferred_catalog_then_mode_blocks(tmp_path):
     for mode, mode_names in expected.items():
         ctx = _context(repo, home, mode, model)
         ctx.system_prompt_extra = "worktree 備註"
-        ctx.hook_context = "hook 加的上下文"
         names = [n for n, _ in ctx.system_prompt_blocks()]
-        tail = names[-(len(mode_names) + 3):]
-        assert tail == ["額外上下文（system_prompt_extra）", "SessionStart hook 上下文", "延遲載入工具目錄", *mode_names], names
+        tail = names[-(len(mode_names) + 2):]
+        assert tail == ["額外上下文（system_prompt_extra）", "延遲載入工具目錄", *mode_names], names
         assert ctx.system_prompt() == "\n\n".join(t for _, t in ctx.system_prompt_blocks())
 
 
@@ -94,11 +93,10 @@ def test_activating_a_deferred_tool_only_changes_the_prompt_after_the_context_bl
     home, repo = _project_tree(tmp_path)
     ctx = _context(repo, home, "default", OpenAIModel(base_url="http://127.0.0.1:1/v1", api_key="local", model="m"))
     ctx.system_prompt_extra = "worktree 備註"
-    ctx.hook_context = "hook 加的上下文"
     before = ctx.system_prompt()
     assert ctx.tools.activate(["SymbolOutline"]) == ["SymbolOutline"]
     after = ctx.system_prompt()
     assert before != after                             # 目錄縮短了
     common = os.path.commonprefix([before, after])
-    for needle in (AGENTS_TEXT, SKILL_LINE, MEMORY_LINE, "worktree 備註", "hook 加的上下文"):
+    for needle in (AGENTS_TEXT, SKILL_LINE, MEMORY_LINE, "worktree 備註"):
         assert needle in common

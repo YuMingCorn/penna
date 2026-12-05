@@ -44,7 +44,7 @@ def make_app(tmp_path: Path, model: FakeModel | None = None, *, encoding: str | 
     else:
         buf = type("EncodedStringIO", (io.StringIO,), {"encoding": encoding})()
     console = Console(force_terminal=False, width=120, file=buf)
-    app = App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=Cfg(), team=None)
+    app = App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=Cfg())
     return app, console
 
 
@@ -73,7 +73,7 @@ async def test_help_lists_every_handler():
     text = help_text()
     for cmd in ("/plan", "/build", "/usage", "/status", "/sessions", "/new", "/resume", "/clear",
                 "/permissions", "/allow", "/deny", "/tools", "/model", "/language", "/context",
-                "/tasks", "/hooks", "/team", "/worktrees", "/thinking", "/mode", "/session"):
+                "/tasks", "/hooks", "/worktrees", "/thinking", "/mode", "/session"):
         assert cmd in text
 
 
@@ -255,36 +255,6 @@ async def test_tools_shows_read_only_label_for_read_tools(tmp_path):
     app, console = make_app(tmp_path)
     await run(app, "/tools")
     assert "唯讀" in out(console)
-
-
-async def test_team_table_lists_members(tmp_path):
-    app, console = make_app(tmp_path)
-    app.team = SimpleNamespace(members={
-        "tester": SimpleNamespace(name="tester", state="working", role="跑測試", awaiting_plan=False),
-        "docs": SimpleNamespace(name="docs", state="idle", role="寫文件", awaiting_plan=True),
-    })
-    await run(app, "/team")
-    t = out(console)
-    for header in ("名稱", "狀態", "角色"):
-        assert header in t
-    assert "團隊成員（2 個）" in t
-    assert "tester" in t and "working" in t and "跑測試" in t
-    assert "docs" in t and "idle" in t and "寫文件" in t
-    assert "[等 lead 核准計畫]" in t                    # awaiting_plan 的標記
-
-
-async def test_team_disabled_and_empty_messages(tmp_path):
-    """team=None → 團隊功能已關閉；有 Team 但沒成員 → 還沒有團隊成員。"""
-    app, console = make_app(tmp_path)
-    assert app.team is None
-    await run(app, "/team")
-    assert "團隊功能已關閉" in out(console)
-
-    app2, console2 = make_app(tmp_path)
-    app2.team = SimpleNamespace(members={})
-    await run(app2, "/team")
-    t = out(console2)
-    assert "還沒有團隊成員" in t and "團隊功能已關閉" not in t
 
 
 async def test_worktrees_table_lists_task_branch_and_path(tmp_path):

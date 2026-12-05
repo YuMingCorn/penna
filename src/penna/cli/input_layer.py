@@ -139,10 +139,6 @@ def _match_choice(raw: str, choices: list[Choice], *, default: str | None, allow
     return None
 
 
-class _PromptClosed(Exception):
-    """主提示被收起（團隊成員的信先到，見 InputRouter.close_idle_prompt）。"""
-
-
 class InputRouter:
     """唯一讀 stdin 的地方。
 
@@ -191,7 +187,6 @@ class InputRouter:
         self.on_status_flush: Callable[[], None] | None = None   # 輸入框收起後補印最後一版狀態列（Renderer.print_status）
         self._active_guard: InputGuard | None = None   # 正在跑的選單／表單的防誤觸（只有從輸入框手上借走時才有）
         self._steer = SteerInput(self)
-        self._idle_closed = False   # close_idle_prompt 在主提示開起來之前就要求收起
 
     def steering(self):
         """請求執行期間讓輸入框保持開著：打的字進 prompts 佇列，成為下一輪的中途指示（見 cli/steering.py）。
@@ -786,13 +781,8 @@ class InputRouter:
     def _read_repl_line(self) -> str:
         """在 executor 執行緒讀主提示。Ctrl-C 是按鍵事件：交給 on_interrupt，這一行回傳空字串。
         在這裡（而不是等 await 的那一端）處理，因為提示還開著時，等它的 task 可能已被取消，例外會被丟掉。"""
-        if self._idle_closed:          # 還沒開起來就被收起：不開了
-            self._idle_closed = False
-            return ""
         try:
             return self._prompt_line_sync("\n> ", use_completer=True, default=self._steer.take_carry())
-        except _PromptClosed:
-            return ""
         except KeyboardInterrupt:
             loop, hook = self._loop, self.on_interrupt
             if loop is not None and hook is not None:
@@ -820,47 +810,6 @@ class InputRouter:
         if line is None:
             raise EOFError
         return line
-
-    async def close_idle_prompt(self, getter: asyncio.Future) -> str | None:
-        """團隊成員的信先到、lead 要開始處理時呼叫：getter 是還在等的 next_prompt()。
-        TTY 模式的主提示在 executor 執行緒上讀鍵盤，只取消等它的 task 不會關掉它；接著請求執行中的輸入框
-        也開起來，兩個讀者就搶同一個鍵盤。所以在提示自己的事件迴圈上請它結束，等執行緒做完；
-        打到一半的字交給輸入框當草稿。使用者剛好已經送出一行時回傳那一行（不能丟），否則回傳 None。"""
-        if not (self.screen is None and self.is_interactive_tty and self._started):
-            getter.cancel()        # 其他模式讀的是 prompts 佇列，取消就好
-            return None
-        session = self._tty_session
-        app = getattr(session, "app", None)
-
-        def _close() -> None:
-            if app.future is not None and not app.future.done():
-                self._steer.keep_draft(str(session.default_buffer.text))
-                app.exit(exception=_PromptClosed())
-
-        # 提示可能還在排隊（旗標讓它不開），也可能剛開始、還沒標成執行中：每隔一下再請一次，直到它真的結束
-        def _request_close() -> None:
-            if app is not None and app.is_running and app.loop is not None:
-                app.loop.call_soon_threadsafe(_close)
-            else:
-                self._idle_closed = True
-
-        try:
-            while not getter.done():
-                _request_close()
-                await asyncio.wait({getter}, timeout=0.2)
-        except asyncio.CancelledError:
-            # 呼叫者被取消（例如 penna 正在結束）：取消照常往外傳，但提示仍要收起，不能留一個沒人等的提示繼續讀鍵盤。
-            # 還沒開起來的提示由旗標擋下（它讀到旗標時會清掉），所以這條路不清旗標
-            _request_close()
-            getter.cancel()
-            raise
-        self._idle_closed = False
-        if getter.cancelled():
-            return None
-        try:
-            return getter.result() or None
-        except EOFError:          # next_prompt 已記下 eof，下一次讀會再丟一次
-            return None
 
     def drain_steer(self) -> list[str]:
         """非阻塞取出已經打進來、還沒被讀走的輸入，當成這次請求的中途指示。

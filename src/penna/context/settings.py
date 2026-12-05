@@ -315,7 +315,7 @@ def _read_json(path: Path):
 # ---- 專案層設定的啟動風險 ------------------------------------------------------------------------------
 # 來路不明的 repo 可以在 .agent/ 底下放設定檔。信任之前，下面這些項目不載入：
 #   hook：type 是 command（執行 shell 指令）或 http（把事件內容 POST 到專案指定的網址）的 hook，以及 postEditChecks
-#         （模型改完檔案後執行專案指定的指令）。prompt / agent hook 只呼叫使用者自己的模型，不執行程式，保留。
+#         （模型改完檔案後執行專案指定的指令）。prompt hook 只呼叫使用者自己的模型一次，不執行程式，保留。
 #   mcp ：mcpServers、mcp_servers 與 .agent/mcp.json（每個都會啟動程式，或連到專案指定的網址）。
 #   endpoint：模型端點與金鑰：頂層與 model 區塊的各種別名、config 區塊的 base_url / api_key / model、
 #         models.nodes 與 routing（專案可以藉此把請求連同程式碼送去別的伺服器）。
@@ -351,9 +351,9 @@ def _mcp_items(servers: Any, source: str) -> list[RiskItem]:
 
 
 def _strip_hooks(hooks: Any, source: str, items: list[RiskItem]) -> Any:
-    """白名單：只留 prompt 與 agent hook（只呼叫使用者自己的模型）。其他一律不載入：command、http 會列在 items
-    （有指令或網址才算），type 寫成別的字（大小寫、HookManager 將來新增的類型）的條目不論它能不能執行都丟掉。
-    格式不對的整體結構（hooks 不是物件、事件的值不是清單、群組沒有 hooks 清單）原樣交給 HookManager 回報錯誤，
+    """白名單：只留 prompt hook（只呼叫使用者自己的模型一次）。其他一律不載入：command、http 會列在 items
+    （有指令或網址才算），type 寫成別的字（大小寫、將來新增的類型）的條目不論它能不能執行都丟掉。
+    格式不對的整體結構（hooks 不是物件、事件的值不是清單、群組沒有 hooks 清單）原樣交給 HookDispatcher 回報錯誤，
     它不會從這些結構載入任何 hook。"""
     if not isinstance(hooks, dict):
         return hooks
@@ -371,7 +371,7 @@ def _strip_hooks(hooks: Any, source: str, items: list[RiskItem]) -> Any:
             safe = []
             for h in entries:
                 kind = str(h.get("type") or "command") if isinstance(h, dict) else ""
-                if kind in ("prompt", "agent"):
+                if kind == "prompt":
                     safe.append(h)
                 elif kind == "command" and str(h.get("command") or "").strip():
                     items.append(RiskItem("hook", clean_detail(f"{event}：{h['command']}"), source))

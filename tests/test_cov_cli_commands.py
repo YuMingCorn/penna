@@ -36,7 +36,6 @@ from penna.cli.render import Renderer
 from penna.context.session import Session, sessions_dir
 from penna.context.settings import local_settings_path
 from penna.task.store import TaskStore
-from penna.task.team import Team
 from penna.task.worktree import WorktreeManager
 
 from .fake import FakeModel, text
@@ -60,7 +59,7 @@ def make_cfg(workdir: Path, **over) -> Config:
     return Config(**base)
 
 
-def make_app(tmp_path: Path, model=None, *, persist: bool = False, input_layer=None, team=None,
+def make_app(tmp_path: Path, model=None, *, persist: bool = False, input_layer=None,
              cfg: Config | None = None) -> App:
     model = model if model is not None else FakeModel()
     perms = PermissionEngine.from_strings(tmp_path, "default")
@@ -70,7 +69,7 @@ def make_app(tmp_path: Path, model=None, *, persist: bool = False, input_layer=N
     session = Session.create(tmp_path, persist=persist)
     console = Console(force_terminal=False, width=160, file=io.StringIO())
     return App(console=console, ctx=ctx, session=session, renderer=Renderer(console),
-               cfg=cfg or make_cfg(tmp_path), team=team, input_layer=input_layer)
+               cfg=cfg or make_cfg(tmp_path), input_layer=input_layer)
 
 
 def out(app: App) -> str:
@@ -153,16 +152,15 @@ async def test_unknown_command_reports_and_continues(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_status_shows_model_mode_team_and_context(tmp_path):
+async def test_status_shows_model_mode_and_context(tmp_path):
     app = make_app(tmp_path)
     await dispatch("/status", app)
     o = out(app)
-    assert "fake" in o and "default" in o and "（關閉）" in o and "AGENT_CONTEXT_TOKENS" in o
-    # 有團隊時顯示人數；沒有 cfg 視窗時不印 subtitle
-    team = Team(app.ctx, app.session, persist=False)
-    app2 = make_app(tmp_path, team=team, cfg=SimpleNamespace(context_tokens=0, base_url="http://y/v1"))
+    assert "fake" in o and "default" in o and "AGENT_CONTEXT_TOKENS" in o
+    # 沒有 cfg 視窗時不印 subtitle
+    app2 = make_app(tmp_path, cfg=SimpleNamespace(context_tokens=0, base_url="http://y/v1"))
     await dispatch("/status", app2)
-    assert "0 個" in out(app2)
+    assert "AGENT_CONTEXT_TOKENS" not in out(app2)
 
 
 @pytest.mark.asyncio
@@ -251,14 +249,6 @@ async def test_new_and_clear_reset_conversation(tmp_path):
     await dispatch("/clear", app)
     assert app.session.messages == []
     assert "已清空" in out(app)
-
-
-@pytest.mark.asyncio
-async def test_new_warns_when_team_members_exist(tmp_path):
-    team = SimpleNamespace(members={"a": object()})
-    app = make_app(tmp_path, team=team)
-    await dispatch("/new", app)
-    assert "團隊成員仍指向舊對話" in out(app)
 
 
 @pytest.mark.asyncio
@@ -688,10 +678,10 @@ async def test_hooks_empty_and_loaded(tmp_path):
     app = make_app(tmp_path)
     await dispatch("/hooks", app)
     assert "沒有設定任何 hook" in out(app)
-    app.ctx.hooks.add_command("PreToolUse", "echo hi", "Bash")
+    app.ctx.hooks.add_hook("before_tool", {"type": "command", "command": "echo hi"}, "Bash")
     reset_out(app)
     await dispatch("/hooks", app)
-    assert "PreToolUse" in out(app) and "[Bash]" in out(app) and "echo hi" in out(app)
+    assert "before_tool" in out(app) and "[Bash]" in out(app) and "echo hi" in out(app)
 
 
 @pytest.mark.asyncio
@@ -715,27 +705,6 @@ async def test_mcp_empty_status_and_reconnect(tmp_path):
     reset_out(app)
     await dispatch("/mcp reload ghost", app)
     assert "unknown MCP server 'ghost'" in out(app)
-
-
-@pytest.mark.asyncio
-async def test_team_disabled_empty_and_members(tmp_path):
-    app = make_app(tmp_path)
-    await dispatch("/team", app)
-    assert "團隊功能已關閉" in out(app)
-
-    app.team = Team(app.ctx, app.session, persist=False)
-    reset_out(app)
-    await dispatch("/team", app)
-    assert "還沒有團隊成員" in out(app)
-
-    app.team = SimpleNamespace(members={
-        "alice": SimpleNamespace(name="alice", state="working", role="tester", awaiting_plan=True),
-        "bob": SimpleNamespace(name="bob", state="idle", role="coder", awaiting_plan=False),
-    })
-    reset_out(app)
-    await dispatch("/team", app)
-    o = out(app)
-    assert "團隊成員（2 個）" in o and "alice" in o and "等 lead 核准計畫" in o
 
 
 @pytest.mark.asyncio
@@ -1074,7 +1043,6 @@ def isolated_env(tmp_path, monkeypatch):
               "AGENT_TRUST", "AGENT_WORKDIR", "AGENT_CONTEXT_TOKENS", "AGENT_TUI"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("AGENT_BROWSER", "false")
-    monkeypatch.setenv("AGENT_TEAM", "false")
     work = tmp_path / "work"
     work.mkdir()
     return work
@@ -1161,7 +1129,7 @@ def test_trust_gate_non_interactive_restricted_vs_flag(isolated_env, monkeypatch
     work = isolated_env
     assert ensure_workspace_trust(work, _console(), interactive=False).trust is Trust.OPEN   # 沒有風險：不用旗標
     (work / ".agent").mkdir()
-    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"SessionStart": [
+    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"on_stop": [
         {"hooks": [{"type": "command", "command": "echo hi"}]}]}}), encoding="utf-8")
     console = _console()
     assert ensure_workspace_trust(work, console, interactive=False).trust is Trust.RESTRICTED
@@ -1211,12 +1179,12 @@ async def test_single_shot_exit_0_on_end_turn(isolated_env):
 
 @pytest.mark.asyncio
 async def test_single_shot_untrusted_folder_runs_restricted_instead_of_exiting(isolated_env, capsys):
-    """沒信任的資料夾不再 exit 1：專案那個會擋下提問的 hook 被略過，penna 照常回答（和下一個測試對照）。"""
+    """沒信任的資料夾不再 exit 1：專案那個會擋住結束（on_stop）的 hook 被略過，penna 照常回答（和下一個測試對照）。"""
     work = isolated_env
     script = work.parent / "block.py"
     script.write_text("import sys\nsys.stderr.write('不准')\nsys.exit(2)\n", encoding="utf-8")
     (work / ".agent").mkdir()
-    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"UserPromptSubmit": [
+    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"on_stop": [
         {"hooks": [{"type": "command", "command": f'"{sys.executable}" "{script}"'}]}]}}), encoding="utf-8")
     code, hits = await _amain_with_stub(work, {("POST", "/v1/chat/completions"): (200, _sse("好的"))})
     assert code == 0
@@ -1231,18 +1199,29 @@ async def test_single_shot_exit_1_on_model_error(isolated_env):
     assert ("POST", "/v1/chat/completions") in hits
 
 
+def _sse_tool_call(name: str, arguments: str):
+    base = {"id": "x", "object": "chat.completion.chunk", "created": 1, "model": "m"}
+    call = {"index": 0, "id": "call_1", "type": "function", "function": {"name": name, "arguments": arguments}}
+    return [
+        {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [call]},
+                              "finish_reason": None}]},
+        {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+    ]
+
+
 @pytest.mark.asyncio
-async def test_single_shot_exit_1_when_prompt_blocked_by_hook(isolated_env):
+async def test_single_shot_exit_1_when_a_hook_stops_the_request(isolated_env):
+    """-p 只有以 end_turn 結束才是 0：after_tool hook 回 continue:false，請求以 hook_stop 結束，結束碼 1。"""
     work = isolated_env
-    script = work.parent / "block.py"
-    script.write_text("import sys\nsys.stderr.write('不准')\nsys.exit(2)\n", encoding="utf-8")
+    script = work.parent / "stop.py"
+    script.write_text("import json\nprint(json.dumps({'continue': False, 'stopReason': 'enough'}))\n", encoding="utf-8")
     (work / ".agent").mkdir()
-    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"UserPromptSubmit": [
+    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"after_tool": [
         {"hooks": [{"type": "command", "command": f'"{sys.executable}" "{script}"'}]}]}}), encoding="utf-8")
     code, hits = await _amain_with_stub(
-        work, {("POST", "/v1/chat/completions"): (200, _sse("不該跑到"))}, "--trust")
+        work, {("POST", "/v1/chat/completions"): (200, _sse_tool_call("Glob", '{"pattern": "*"}'))}, "--trust")
     assert code == 1
-    assert ("POST", "/v1/chat/completions") not in hits
+    assert hits.count(("POST", "/v1/chat/completions")) == 1   # 工具跑完、hook 要求停止：沒有第二次模型呼叫
 
 
 @pytest.mark.asyncio

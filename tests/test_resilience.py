@@ -25,7 +25,6 @@ def isolated(tmp_path, monkeypatch):
         monkeypatch.setenv(key, str(tmp_path / "home"))
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
     monkeypatch.setenv("AGENT_BROWSER", "0")
-    monkeypatch.setenv("AGENT_TEAM", "0")
 
 
 # ---- 8：每個節點的啟動警告 ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-"""編輯後檢查（roadmap E）：Write / Edit 成功後跑專案設定的檢查指令，失敗時把輸出附在工具結果後面給模型看。
+"""編輯後檢查（roadmap E）：改檔工具成功後（after_edit hook）跑專案設定的檢查指令，失敗時把輸出附在工具結果後面給模型看。
 
 settings.json：
   "postEditChecks": [{"glob": "*.py", "command": "ruff check {file}", "timeout": 60}]
@@ -19,7 +19,6 @@ from typing import Any
 
 from ..tools.shell import LINGER_SECONDS, collect, decode, spawn
 
-EDIT_TOOLS_MATCHER = "Write|Edit"
 DEFAULT_TIMEOUT = 60
 MAX_OUTPUT_CHARS = 3000
 
@@ -88,12 +87,10 @@ def edit_check_timeout(checks: list[EditCheck]) -> int:
 
 
 def edit_check_hook(checks: list[EditCheck], workdir: Path):
-    """PostToolUse hook：對剛寫入的檔案跑符合的檢查（同一個檔案的檢查並行），回傳失敗的輸出。"""
+    """after_edit hook：對剛寫入的檔案跑符合的檢查（同一個檔案的檢查並行），回傳失敗的輸出。"""
     root = Path(workdir).resolve()
 
     async def post_edit_checks(payload: dict) -> str | None:
-        if (payload.get("tool_response") or {}).get("is_error"):
-            return None
         raw = str((payload.get("tool_input") or {}).get("file_path") or "")
         if not raw:
             return None

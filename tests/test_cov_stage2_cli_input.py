@@ -19,7 +19,6 @@ from penna.cli.input_layer import Choice, InputRouter
 from penna.cli.render import Renderer
 from penna.model.client import OpenAIModel
 from penna.runtime import events as ev
-from penna.task.team import Team
 
 
 # ---- 1) model/client.py -> 9/9 core modules PASS (>=95% L / >=90% B) ----
@@ -174,18 +173,13 @@ async def test_input_layer_tty_prompt_toolkit_paths(monkeypatch):
     assert r2.fallback_notice is not None
 
 
-# ---- 3) cli/app.py: wait_prompt_or_mail, make_permission_prompt, ensure_workspace_trust, amain ----
+# ---- 3) cli/app.py: make_permission_prompt, ensure_workspace_trust, amain ----
 
 @pytest.mark.asyncio
-async def test_cli_wait_prompt_or_mail_and_permission_prompt(tmp_path: Path):
+async def test_cli_permission_prompt(tmp_path: Path):
     console = Console(record=True, width=100)
     renderer = Renderer(console)
     router = InputRouter(console, force_fallback=True)
-
-    # wait_prompt_or_mail returns ("line", text) when user types
-    router._deliver("hello agent")
-    kind, val = await cli_app.wait_prompt_or_mail(router, None)
-    assert kind == "line" and val == "hello agent"
 
     # make_permission_prompt covers y, a, n, n reason, invalid retry, and EOF
     can_use = cli_app.make_permission_prompt(console, renderer, router)
@@ -225,7 +219,7 @@ def test_cli_ensure_workspace_trust_interactive_paths(tmp_path: Path):
 
     (tmp_path / ".agent").mkdir()
     (tmp_path / ".agent" / "settings.json").write_text(
-        '{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}', encoding="utf-8")
+        '{"hooks": {"on_stop": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}', encoding="utf-8")
     store = TrustStore(tmp_path / "trust.json")
     console = Console(record=True, width=100)
 
@@ -269,7 +263,6 @@ async def test_cli_amain_interactive_repl_and_tui_banner(tmp_path: Path, monkeyp
 
     cfg = Config.from_env()
     cfg.workdir = tmp_path
-    cfg.team = False
     cfg.browser = False
     cfg.context_tokens = 128_000
     ctx = AgentContext(workdir=tmp_path, model=_FakeModel(), permissions=PermissionEngine(tmp_path, mode="dontAsk"))

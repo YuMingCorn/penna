@@ -26,7 +26,7 @@ def _marker_hook(marker: Path) -> dict:
     """一個 command hook：執行時把標記檔建起來。"""
     script = marker.with_suffix(".py")
     script.write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n", encoding="utf-8")
-    return {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": f'"{sys.executable}" "{script}"'}]}]}}
+    return {"hooks": {"on_stop": [{"hooks": [{"type": "command", "command": f'"{sys.executable}" "{script}"'}]}]}}
 
 
 async def _run_penna(tmp_path: Path, *extra: str) -> tuple[int, str, str, list[tuple[str, str]]]:
@@ -42,7 +42,7 @@ async def _run_penna(tmp_path: Path, *extra: str) -> tuple[int, str, str, list[t
     env = {k: v for k, v in os.environ.items()
            if k not in ("AGENT_TRUST", "OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL", "AGENT_WORKDIR")}
     env.update(HOME=str(home), USERPROFILE=str(home), PENNA_HOME=str(tmp_path / "penna-home"),
-               AGENT_BROWSER="false", AGENT_TEAM="false", PYTHONUTF8="1",
+               AGENT_BROWSER="false", PYTHONUTF8="1",
                PYTHONPATH=str(Path(penna.__file__).resolve().parents[1]))   # 跑的是這份程式碼，不是別處安裝的
     try:
         proc = await asyncio.create_subprocess_exec(

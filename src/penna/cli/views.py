@@ -101,7 +101,6 @@ def status_view(app: Any, c: Console) -> list[RenderableType]:
          if ctx.project else "0 / 0"),
         ("hook", f"{ctx.hooks.count()} 個"),
         ("任務", f"{ctx.tasks.open_count()} 個未完成" if ctx.tasks else "無"),
-        ("團隊成員", f"{len(app.team.members)} 個" if app.team else "（關閉）"),
     ]
     parts: list[RenderableType] = [kv_table(rows)]
     parts.append(section(c, "上下文", _context_head(c, cur, window, 24), subtitle=_window_source(app, window)))
@@ -325,7 +324,7 @@ def _block_part(name: str) -> str:
         return "Skill 清單"
     if name.startswith("延遲載入工具目錄"):
         return "系統工具"
-    if name.startswith(("額外上下文", "SessionStart hook")):
+    if name.startswith("額外上下文"):
         return "其他系統上下文"
     return "系統提示"
 

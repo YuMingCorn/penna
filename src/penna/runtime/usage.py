@@ -1,7 +1,7 @@
 """token 用量帳本（給 /usage 與 /status）。
 
 伺服器只在串流結束時回報一次 usage，所以累計要自己存。
-同一本帳本由 lead、子 agent、團隊成員共用（AgentContext.usage 指向同一個物件），
+同一本帳本由 lead 與子 agent 共用（AgentContext.usage 指向同一個物件），
 這樣 /usage 看到的才是「整個會話」的用量，而不只是 lead 自己的。
 """
 
@@ -104,7 +104,7 @@ class UsageLedger:
     def snapshot(self) -> dict:
         """回傳純資料的即時用量快照（給狀態列與 UI 使用，不依賴 Rich）。
 
-        同一本帳本由 lead、子 agent、團隊成員共用（AgentContext.usage 指向同一個物件），
+        同一本帳本由 lead 與子 agent 共用（AgentContext.usage 指向同一個物件），
         因此快照反映的是整個會話跨 agent 的合計。
         """
         out = self.totals()

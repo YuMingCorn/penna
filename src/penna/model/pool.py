@@ -1,7 +1,7 @@
 """多節點模型池（ModelPool）與角色分流（RoleRouting）。
 
 支援在同一份設定中掛載多個本機或區域網路推論節點（vLLM / SGLang / Ollama / llama.cpp 或其他 OpenAI 相容引擎），
-每個節點各自持有獨立的 OpenAIModel，讓 classifier、compact、subagent 與 teammate 可以下放到低算力節點，
+每個節點各自持有獨立的 OpenAIModel，讓 classifier、compact 與 subagent 可以下放到低算力節點，
 不搶佔主 GPU 槽位。並發上限是伺服器的，不是節點的：指向同一個 base_url 的節點共用一個 semaphore（endpoint.py），
 所以 classifier 與 compact 用的端點和 lead 相同時，也和 lead 搶同一份槽位。
 
@@ -26,7 +26,7 @@ from ..model.endpoint import wire
 from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
 
-VALID_ROLES = ("lead", "subagent", "classifier", "compact", "teammate")
+VALID_ROLES = ("lead", "subagent", "classifier", "compact")
 
 
 class RoleModel:
@@ -98,7 +98,6 @@ class RoleRouting:
     subagent: str = ""
     classifier: str = ""
     compact: str = ""
-    teammate: str = ""
 
     def get(self, role: str) -> str:
         return getattr(self, role, "") if role in VALID_ROLES else ""
@@ -466,7 +465,6 @@ class ModelPool:
             subagent=settings.routing.get("subagent") or "",
             classifier=settings.routing.get("classifier") or "",
             compact=settings.routing.get("compact") or "",
-            teammate=settings.routing.get("teammate") or "",
         )
         # cfg.context_tokens 永遠有值（沒設就是預設值），只有使用者明確設的才是「設定」：預設值不當成設定寫進節點
         window_setting = cfg.context_tokens if getattr(cfg, "context_explicit", False) and cfg.context_tokens > 0 else None

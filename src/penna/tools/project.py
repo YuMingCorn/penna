@@ -157,7 +157,7 @@ def memory_tool(project) -> Tool:
             try:
                 d.mkdir(parents=True, exist_ok=True)
                 existed = path.exists()
-                session_id = str(getattr(ctx.session, "id", "") or "")   # 團隊成員與子 agent 的 session 可能是 None
+                session_id = str(getattr(ctx.session, "id", "") or "")   # 子 agent 的 session 可能是 None
                 path.write_text(_frontmatter(path, name, desc, args, session_id) + f"\n{content}\n", encoding="utf-8")
                 _update_index(d, name, desc)
             except OSError as e:

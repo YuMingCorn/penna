@@ -16,17 +16,6 @@ def worktree_note(wt) -> str:
             "Commit your work in that worktree before marking the task completed; lead merges it afterwards.")
 
 
-async def _worktree_hook(tctx: ToolContext, event: str, task_id: str, wt) -> None:
-    """跑 WorktreeCreate／WorktreeRemove hook（只通知）；沒有 agent 或 session 的呼叫端略過。"""
-    if tctx.agent is None or tctx.session is None:
-        return
-    from ..runtime.loop import run_hooks
-    _, hook_events = await run_hooks(tctx.agent, tctx.session, event, task_id=task_id, path=str(wt.path),
-                                     branch=wt.branch, agent_name=tctx.agent_name)
-    for e in hook_events:
-        tctx.send(e)
-
-
 async def prepare_worktree(mgr: WorktreeManager, store: TaskStore, task, tctx: ToolContext):
     """認領 worktree 任務後呼叫：建立 worktree；失敗時把任務改成 needs_attention。回傳 (worktree, 錯誤訊息)。"""
     try:
@@ -40,7 +29,6 @@ async def prepare_worktree(mgr: WorktreeManager, store: TaskStore, task, tctx: T
         return None, str(e)
     if wt.created:
         tctx.send(ev.WorktreeCreated(task_id=task.id, path=str(wt.path), branch=wt.branch))
-        await _worktree_hook(tctx, "WorktreeCreate", task.id, wt)
     return wt, ""
 
 
@@ -63,7 +51,6 @@ def merge_tool(mgr: WorktreeManager, store: TaskStore) -> Tool:
             try:
                 if await asyncio.to_thread(mgr.remove, tid):
                     tctx.send(ev.WorktreeRemoved(task_id=tid, path=str(wt.path), branch=wt.branch, merged=True))
-                    await _worktree_hook(tctx, "WorktreeRemove", tid, wt)
                     removed = f"\n已刪除 worktree {wt.path}（分支 {wt.branch} 保留）。"
             except WorktreeError as e:
                 removed = f"\n沒有刪除 worktree：{e}"

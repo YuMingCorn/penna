@@ -15,28 +15,16 @@ from penna.runtime.executor import (
     StreamingToolExecutor,
     ToolCallState,
 )
-from penna.runtime.hooks import HookOutcome, HookResults, HookRun, HookSpec
+from penna.runtime.hooks import HookDispatcher, HookOutcome
 from penna.tools.base import Tool, ToolOutput, ToolRegistry, obj
 
 
-def _results(event: str, **outcome) -> HookResults:
-    run = HookRun(spec=HookSpec(event=event, name="h"), outcome=HookOutcome(**outcome), exit_code=0, duration_ms=1)
-    return HookResults(runs=[run])
-
-
-class FakeHooks:
-    """Returns scripted HookResults per event name (a callable value is invoked with the payload)."""
-
-    def __init__(self, script=None):
-        self.script = script or {}
-        self.calls: list[tuple[str, dict]] = []
-
-    async def run(self, event, payload):
-        self.calls.append((event, payload))
-        value = self.script.get(event)
-        if callable(value):
-            value = value(payload)
-        return value if value is not None else HookResults()
+def _hooks(tmp_path, **script) -> HookDispatcher:
+    """A real HookDispatcher with one Python hook per lifecycle event (a callable value is invoked with the payload)."""
+    dispatcher = HookDispatcher(tmp_path)
+    for event, value in script.items():
+        dispatcher.add(event, value if callable(value) else (lambda payload, v=value: v), name=f"{event}-hook")
+    return dispatcher
 
 
 class FakePerms:
@@ -75,14 +63,14 @@ def _tool(name="Read", run=None, read_only=True, required=("x",), kind="read", r
 
 def _make(tmp_path, *tools, hooks=None, check=allow, can_use_tool=None, checkpoints=None, cp_taken=None):
     agent = SimpleNamespace(
-        permissions=FakePerms(), agent_name="main", workdir=tmp_path, jobs=None, checkpoints=checkpoints
+        permissions=FakePerms(), agent_name="main", depth=0, workdir=tmp_path, jobs=None, checkpoints=checkpoints
     )
     session = SimpleNamespace(id="s1", path=tmp_path / "s.jsonl", messages=[])
     registry = ToolRegistry().add(*tools)
     return StreamingToolExecutor(
         registry,
         agent,
-        hooks or FakeHooks(),
+        hooks or HookDispatcher(tmp_path),
         check,
         session=session,
         can_use_tool=can_use_tool,
@@ -183,7 +171,7 @@ async def test_hook_blocked_early_call_is_not_executed(tmp_path):
         ran.append(1)
         return "x"
 
-    hooks = FakeHooks({"PreToolUse": _results("PreToolUse", block=True, reason="nope")})
+    hooks = _hooks(tmp_path, before_tool=HookOutcome(block=True, reason="nope"))
     ex = _make(tmp_path, _tool(run=run), hooks=hooks)
     assert ex.maybe_launch(0, "c0", "Read", '{"x": "1"}')
     events = await _drain(ex, [_call(0)])
@@ -250,48 +238,54 @@ async def test_finish_reports_missing_required_and_malformed_arguments_and_unkno
 
 @pytest.mark.asyncio
 async def test_hook_additional_context_stop_and_post_feedback_are_attached(tmp_path):
-    hooks = FakeHooks(
-        {
-            "PreToolUse": _results("PreToolUse", additional_context="be careful", stop=True, stop_reason="halt now"),
-            "PostToolUse": _results("PostToolUse", additional_context="looks fine", stop=True, stop_reason="enough"),
-        }
+    hooks = _hooks(
+        tmp_path,
+        before_tool=HookOutcome(additional_context="be careful", stop=True, stop_reason="halt now"),
+        after_tool=HookOutcome(additional_context="looks fine", stop=True, stop_reason="enough"),
     )
     ex = _make(tmp_path, _tool(), hooks=hooks)
     events = await _drain(ex, [_call(0)])
     content = _results_of(events)[0].content
     assert content.startswith("ran Read 1")
-    assert "<pre-tool-use-hook>\nbe careful\n</pre-tool-use-hook>" in content
-    assert "<post-tool-use-hook>\nlooks fine\n</post-tool-use-hook>" in content
+    assert "<before-tool-hook>\nbe careful\n</before-tool-hook>" in content
+    assert "<after-tool-hook>\nlooks fine\n</after-tool-hook>" in content
     assert ex.hook_stop == ["halt now", "enough"]
-    assert any(isinstance(e, ev.HookRan) for e in events)
+    assert [e.event for e in events if isinstance(e, ev.HookRan)] == ["before_tool", "after_tool"]
 
 
 @pytest.mark.asyncio
-async def test_failing_tool_triggers_failure_hook_and_reports_exception_text(tmp_path):
+async def test_failing_tool_triggers_on_error_hook_and_reports_exception_text(tmp_path):
     async def boom(args, ctx):
         raise RuntimeError("kaput")
 
-    hooks = FakeHooks({"PostToolUseFailure": _results("PostToolUseFailure", additional_context="see log")})
+    seen = []
+
+    def on_error(payload):
+        seen.append(payload)
+        return HookOutcome(additional_context="see log")
+
+    hooks = _hooks(tmp_path, on_error=on_error)
     ex = _make(tmp_path, _tool(run=boom), hooks=hooks)
     events = await _drain(ex, [_call(0)])
     result = _results_of(events)[0]
     assert result.is_error is True
     assert "Error: RuntimeError: kaput" in result.content
-    assert "see log" in result.content
+    assert "<after-tool-hook>\nsee log\n</after-tool-hook>" in result.content
     ran_events = [e for e in events if isinstance(e, ev.HookRan)]
-    assert [r.event for r in ran_events] == ["PostToolUseFailure"]
-    assert [c[0] for c in hooks.calls].count("PostToolUseFailure") == 1
+    assert [r.event for r in ran_events] == ["on_error"]
+    assert len(seen) == 1 and seen[0]["source"] == "tool" and seen[0]["tool_name"] == "Read"
+    assert seen[0]["tool_response"]["is_error"] is True and "kaput" in seen[0]["error"]
 
 
 @pytest.mark.asyncio
-async def test_events_queued_during_post_hooks_are_forwarded_before_the_result(tmp_path):
+async def test_events_queued_during_after_tool_hooks_are_forwarded_before_the_result(tmp_path):
     progress = ev.ToolProgress(tool_call_id="c0", name="Read", message="halfway", percent=50.0)
     holder = {}
 
-    def post(payload):
+    async def post(payload):
         holder["ex"].queue.put(progress)
 
-    hooks = FakeHooks({"PostToolUse": post})
+    hooks = _hooks(tmp_path, after_tool=post)
     ex = _make(tmp_path, _tool(), hooks=hooks)
     holder["ex"] = ex
     events = await _drain(ex, [_call(0)])
@@ -302,17 +296,16 @@ async def test_events_queued_during_post_hooks_are_forwarded_before_the_result(t
 
 
 @pytest.mark.asyncio
-async def test_tool_progress_emitted_by_tool_runs_progress_hook(tmp_path):
+async def test_tool_progress_emitted_by_tool_is_forwarded_before_the_result(tmp_path):
     async def report(args, ctx):
         ctx.report_progress("working", 10)
         return "done"
 
-    hooks = FakeHooks()
-    ex = _make(tmp_path, _tool(run=report), hooks=hooks)
+    ex = _make(tmp_path, _tool(run=report))
     events = await _drain(ex, [_call(0)])
-    assert any(isinstance(e, Forwarded) and isinstance(e.event, ev.ToolProgress) for e in events)
-    progress_calls = [p for name, p in hooks.calls if name == "ToolProgress"]
-    assert progress_calls and progress_calls[0]["message"] == "working"
+    forwarded = [e for e in events if isinstance(e, Forwarded) and isinstance(e.event, ev.ToolProgress)]
+    assert forwarded and forwarded[0].event.message == "working"
+    assert events.index(forwarded[0]) < events.index(_results_of(events)[0])
 
 
 @pytest.mark.asyncio

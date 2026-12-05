@@ -89,12 +89,11 @@ async def query_events(ctx: AgentContext, tmp_path, prompt: str = "hi") -> list[
 # ---- 6：每個角色的模型都有備援 ------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["subagent", "teammate"])
-async def test_a_subagent_or_teammate_fails_over_to_the_next_node_through_the_agent_loop(tmp_path, role):
+async def test_a_subagent_fails_over_to_the_next_node_through_the_agent_loop(tmp_path):
     a, b = Node("a", down()), Node("b", "ok")
-    pool = pool_of(a, b, routing=RoleRouting(lead="b", **{role: "a"}), fallback=["b"])
+    pool = pool_of(a, b, routing=RoleRouting(lead="b", subagent="a"), fallback=["b"])
     lead = AgentContext(workdir=tmp_path, model=pool.for_role("lead"), model_pool=pool, memory_select=False)
-    child = lead.spawn_child("child", model=pool.for_role(role))
+    child = lead.spawn_child("child", model=pool.for_role("subagent"))
     events = await query_events(child, tmp_path)
     assert any("自動切換至備援節點 b" in n for n in notices(events))
     assert "from b" in "".join(texts(events)) and a.calls == 1 and b.calls == 1

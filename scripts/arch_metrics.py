@@ -8,7 +8,10 @@
   object_optional              runtime/、context/、model/ 裡型別註記含 `object` 的欄位或參數數
   hook_events                  hooks.py 的事件名稱數（EVENTS 常數）
   hook_hooks / hook_kinds      hook 執行類型數（EXECUTORS 登錄表）
-  hook_calls                   runtime/ 的迴圈與執行器模組裡，函式名稱含 hook 的呼叫數
+  hook_calls                   runtime/ 的迴圈與執行器模組裡，函式名稱含 hook 的呼叫數（寬鬆：連 install_hook_runners 也算）
+  hook_dispatch                實際觸發 hook 的位置數：呼叫 run_hooks、self._hooks、*.hooks.run（舊 API）或
+                               *.hooks.before_tool/after_call/on_stop/on_model_error（新 API）；包裝函式自己裡面的那一次不算。
+                               query_hook_dispatch 只算 query() 自己的函式本體。
   gather_fanout                src/penna 裡對動態集合（*args 或產生器）呼叫 asyncio.gather 的位置數，不含 runtime/limits.py
   spawn_count                  asyncio.ensure_future / create_task 的位置數
   semaphores                   asyncio.Semaphore / ResizableSemaphore 的建立位置數
@@ -57,15 +60,48 @@ def _own_nodes(fn: ast.AST):
         stack.extend(ast.iter_child_nodes(node))
 
 
+DISPATCH_WRAPPERS = ("run_hooks", "_hooks")
+DISPATCH_METHODS = ("before_tool", "after_call", "on_stop", "on_model_error")
+
+
+def _is_dispatch(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    name = _dotted(node.func)
+    last = name.split(".")[-1]
+    if last in DISPATCH_WRAPPERS:
+        return True
+    owner = name.rsplit(".", 1)[0] if "." in name else ""
+    return owner.split(".")[-1] == "hooks" and last in ("run", *DISPATCH_METHODS)
+
+
 def query_metrics() -> dict:
     tree = _parse("runtime/loop.py")
     fn = _function(tree, "query") if tree else None
     if fn is None:
-        return {"query_lines": None, "query_breaks": None, "query_hook_calls": None}
+        return {"query_lines": None, "query_breaks": None, "query_hook_calls": None, "query_hook_dispatch": None}
     return {"query_lines": fn.end_lineno - fn.lineno + 1,
             "query_breaks": sum(isinstance(n, ast.Break) for n in _own_nodes(fn)),
             "query_hook_calls": sum(isinstance(n, ast.Call) and "hook" in _dotted(n.func).lower()
-                                    for n in _own_nodes(fn))}
+                                    for n in _own_nodes(fn)),
+            "query_hook_dispatch": sum(_is_dispatch(n) for n in _own_nodes(fn))}
+
+
+def hook_dispatch() -> dict:
+    """每個模組實際觸發 hook 的位置數（不含 runtime/hooks.py 本身與包裝函式自己裡面的那一次）。"""
+    sites: dict[str, int] = {}
+    for py in sorted(PKG.rglob("*.py")):
+        rel = py.relative_to(PKG).as_posix()
+        if rel == "runtime/hooks.py":
+            continue
+        tree = ast.parse(py.read_text(encoding="utf-8"))
+        wrappers = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and n.name in DISPATCH_WRAPPERS]
+        inside = {id(c) for w in wrappers for c in ast.walk(w)}
+        n = sum(_is_dispatch(c) and id(c) not in inside for c in ast.walk(tree))
+        if n:
+            sites[rel] = n
+    return {"hook_dispatch_total": sum(sites.values()), "hook_dispatch": sites}
 
 
 def _dataclass_fields(cls: ast.ClassDef) -> list[str]:
@@ -205,6 +241,7 @@ def main() -> int:
     data["agent_objects"] = agent_objects()
     data.update(object_optional())
     data.update(hook_metrics())
+    data.update(hook_dispatch())
     data.update(concurrency())
     data.update(module_singletons())
     if args.mypy:

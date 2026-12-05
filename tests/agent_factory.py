@@ -8,14 +8,9 @@ from typing import Any, AsyncIterator, Iterable
 from penna.context.session import Session
 from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
-from penna.runtime.hooks import outcome_from_json
+from penna.runtime.hooks import HookEvent, outcome_from_json
 from penna.runtime.loop import AgentContext, query
 from penna.tools.base import Tool
-
-# 測試裡的生命週期名稱 → 目前 hooks.py 的事件名稱
-_EVENT_NAMES = {"after_tool": "PostToolUse", "before_tool": "PreToolUse", "on_stop": "Stop",
-                "user_prompt_submit": "UserPromptSubmit"}
-
 
 def make_agent(workdir: Path, model: Any, *, tools: Iterable[Tool] = (), mode: str = "default",
                max_turns: int | None = None, token_budget: int | None = None) -> AgentContext:
@@ -28,10 +23,9 @@ def make_agent(workdir: Path, model: Any, *, tools: Iterable[Tool] = (), mode: s
     return ctx
 
 
-def add_hook(agent: AgentContext, event: str, reply: dict) -> None:
+def add_hook(agent: AgentContext, event: HookEvent, reply: dict) -> None:
     """掛一個固定回覆（Claude Code hook JSON）的 Python hook。"""
-    name = _EVENT_NAMES[event]
-    agent.hooks.add(name, lambda payload: outcome_from_json(name, reply))
+    agent.hooks.add(event, lambda payload: outcome_from_json(event, reply))
 
 
 def run_query(prompt: str, agent: AgentContext, session: Session) -> AsyncIterator[ev.Event]:

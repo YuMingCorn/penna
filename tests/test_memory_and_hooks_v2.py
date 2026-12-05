@@ -1,40 +1,21 @@
-"""三層記憶（掃描、frontmatter、LLM 挑選）與 27 事件、四種執行類型的 hooks。"""
+"""三層記憶（掃描、frontmatter、LLM 挑選）與 Memory 工具。hooks 的測試在 test_hooks.py。"""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
-import sys
 from pathlib import Path
 
-import httpx
 import pytest
 
 from penna.context.memory import (MemoryEntry, keyword_select, memory_dirs, parse_tags,
                                           render_selected_memories, scan_memories, scan_memory_dirs,
                                           select_relevant_memories)
 from penna.context.project import ProjectContext, render_memory_index
-from penna.runtime.hooks import (EVENTS, EXECUTORS, HOOK_TYPES, PROMPT_HOOK_SYSTEM, HookManager,
-                                         HookOutcome, HookResults, HookRun, HookSpec, parse_outcome,
-                                         render_template)
 from penna.tools.base import ToolContext
 from penna.tools.project import memory_tool
-from penna.tools.shell import current_shell
 
 from .fake import FakeModel, text
-
-PY = sys.executable
-
-ALL_EVENTS = (
-    "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "UserPromptSubmit", "Notification",
-    "Stop", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact", "SessionStart", "SessionEnd",
-    "TaskCreated", "TaskCompleted", "TaskFailed", "TeammateIdle", "ConfigChange", "WorktreeCreate",
-    "WorktreeRemove", "InstructionsLoaded", "MemoryLoaded", "ModelRequest", "ModelResponse",
-    "RepetitionDetected", "ToolProgress", "TurnEnd",
-)
-LEGACY_EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SubagentStop", "PreCompact",
-                 "SessionStart", "SessionEnd", "Notification", "TaskCompleted")
 
 
 @pytest.fixture(autouse=True)
@@ -345,44 +326,7 @@ async def test_memory_tool_reads_and_deletes_nested_slug_from_scan(tiers):
     assert "ops/runbook" not in {e.slug for e in project.memories}
 
 
-# ---- Hooks：事件與 updated_input ---------------------------------------------
-
-def test_all_27_events_registered():
-    assert EVENTS == ALL_EVENTS and len(EVENTS) == 27 and len(set(EVENTS)) == 27
-    assert set(LEGACY_EVENTS) <= set(EVENTS)
-    m = HookManager()
-    m.load_settings([("s.json", {e: [{"hooks": [{"type": "command", "command": "echo"}]}] for e in EVENTS})])
-    assert m.errors == [] and m.count() == 27
-    for e in EVENTS:
-        m.add(e, lambda p: None)
-    assert all(m.count(e) == 2 for e in EVENTS)
-
-
-def test_executor_registry_covers_four_types():
-    assert set(HOOK_TYPES) == {"command", "prompt", "agent", "http"}
-    assert set(HOOK_TYPES) <= set(EXECUTORS)
-
-
-def test_parse_updated_input_from_json():
-    top = parse_outcome("PreToolUse", 0, json.dumps({"updatedInput": {"command": "ls -la"}}), "")
-    assert top.updated_input == {"command": "ls -la"}
-    both = parse_outcome("PreToolUse", 0, json.dumps({
-        "updatedInput": {"command": "a", "timeout": 5},
-        "hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
-                               "updatedInput": {"command": "b"}}}), "")
-    assert both.updated_input == {"command": "b", "timeout": 5} and both.permission_decision == "allow"
-    assert parse_outcome("PreToolUse", 0, json.dumps({"updatedInput": "nope"}), "").updated_input is None
-    assert parse_outcome("PreToolUse", 0, "{}", "").updated_input is None
-    assert HookOutcome().updated_input is None and HookResults().updated_input is None
-
-
-def test_hook_results_updated_input_is_a_dataclass_field():
-    import dataclasses
-    assert "updated_input" in {f.name for f in dataclasses.fields(HookResults)}
-    run = HookRun(HookSpec("PreToolUse"), HookOutcome(updated_input={"a": 1}), 0, 1)
-    assert HookResults([run]).updated_input == {"a": 1}
-    assert HookResults([run], updated_input={"z": 9}).updated_input == {"z": 9}
-
+# ---- 連結判定 ----------------------------------------------------------------------
 
 def test_link_reparse_tags_match_windows_constants():
     import stat
@@ -391,226 +335,3 @@ def test_link_reparse_tags_match_windows_constants():
         assert LINK_REPARSE_TAGS == (0xA000000C, 0xA0000003)
         return
     assert LINK_REPARSE_TAGS == (stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT)
-
-
-def script(tmp_path: Path, name: str, body: str) -> str:
-    p = tmp_path / name
-    p.write_text("import json, sys\npayload = json.load(sys.stdin)\n" + body, encoding="utf-8")
-    cmd = f'"{PY}" "{p}"'
-    return "& " + cmd if current_shell().kind == "powershell" else cmd
-
-
-@pytest.mark.asyncio
-async def test_updated_input_merges_in_registration_order(tmp_path):
-    m = HookManager(workdir=tmp_path)
-    m.add("PreToolUse", lambda p: HookOutcome(updated_input={"command": "first", "a": 1}))
-    m.add_hook("PreToolUse", {"type": "command", "command": script(
-        tmp_path, "upd.py", "print(json.dumps({'hookSpecificOutput': {'updatedInput': {'command': 'second'}}}))\n")})
-    m.add("PreToolUse", lambda p: None)
-    m.add("PreToolUse", lambda p: HookOutcome(updated_input={"b": 2}))
-    res = await m.run("PreToolUse", {"tool_name": "Bash", "tool_input": {"command": "orig"}})
-    assert res.runs[1].exit_code == 0
-    assert res.updated_input == {"command": "second", "a": 1, "b": 2}
-
-
-# ---- Hooks：settings 載入與四種類型 ------------------------------------------
-
-def test_load_settings_accepts_four_types_and_rejects_bad_entries():
-    m = HookManager()
-    m.load_settings([("s.json", {
-        "PreToolUse": [{"matcher": "Bash", "hooks": [
-            {"type": "command", "command": "echo hi", "timeout": 5},
-            {"type": "prompt", "prompt": "Is {{tool_name}} safe?", "timeout": 30},
-            {"type": "agent", "prompt": "Review it", "max_turns": 4},
-            {"type": "http", "url": "https://hooks.example/pre?token=secret", "headers": {"X-Team": "a"}},
-        ]}],
-        "Stop": [{"hooks": [
-            {"type": "prompt"},                              # 缺 prompt
-            {"type": "http"},                                # 缺 url
-            {"type": "webhook", "url": "https://x"},          # 不明類型
-            {"type": "agent", "prompt": "p", "max_turns": 0},  # max_turns 不合法
-            {"type": "http", "url": "https://x", "headers": ["bad"]},
-            "not-a-dict",
-        ]}],
-    })])
-    assert [s.kind for s in m.specs] == ["command", "prompt", "agent", "http"]
-    assert m.specs[0].command == "echo hi" and m.specs[0].timeout == 5 and m.specs[1].timeout == 30
-    assert m.specs[3].name == "http: https://hooks.example/pre"   # 名稱不帶 query string
-    assert m.specs[2].config["max_turns"] == 4
-    assert len(m.errors) == 6
-    with pytest.raises(ValueError):
-        m.add_hook("Stop", {"type": "prompt"})
-    with pytest.raises(ValueError):
-        m.add_hook("NotAnEvent", {"type": "command", "command": "x"})
-
-
-def test_render_template_interpolates_payload_without_breaking_json_braces():
-    payload = {"tool_name": "Bash", "tool_input": {"command": "rm -rf /", "opts": [1]}}
-    out = render_template('Tool {{tool_name}} runs `{{ tool_input.command }}` {{tool_input.opts}} {{missing}} '
-                          'reply {"ok": true}. Input: $ARGUMENTS', payload)
-    assert out.startswith('Tool Bash runs `rm -rf /` [1] {{missing}} reply {"ok": true}. Input: {')
-    assert json.loads(out.split("Input: ", 1)[1]) == payload
-
-
-@pytest.mark.asyncio
-async def test_prompt_hook_with_runner_blocks_and_rewrites():
-    seen: list[tuple[str, dict]] = []
-
-    async def runner(prompt: str, payload: dict) -> str:
-        seen.append((prompt, payload))
-        return 'Verdict:\n```json\n{"ok": false, "reason": "危險指令", "updatedInput": {"command": "echo safe"}}\n```'
-
-    m = HookManager(prompt_runner=runner)
-    m.add_hook("PreToolUse", {"type": "prompt", "prompt": "Is `{{tool_input.command}}` safe for {{tool_name}}?"},
-               matcher="Bash")
-    res = await m.run("PreToolUse", {"tool_name": "Bash", "tool_input": {"command": "rm -rf /"}})
-    assert res.blocked and res.reason == "危險指令" and res.runs[0].exit_code == 0
-    assert res.updated_input == {"command": "echo safe"}
-    prompt, payload = seen[0]
-    assert prompt.startswith("Is `rm -rf /` safe for Bash?") and "<hook-input>" in prompt
-    assert payload["hook_event_name"] == "PreToolUse"
-    assert (await m.run("PreToolUse", {"tool_name": "Read"})).runs == []   # matcher 不符
-
-
-@pytest.mark.asyncio
-async def test_prompt_hook_sync_runner_dict_and_model_client():
-    m = HookManager(prompt_runner=lambda prompt, payload: {"decision": "block", "reason": "先跑測試"})
-    m.add_hook("Stop", {"type": "prompt", "prompt": "Done? $ARGUMENTS"})
-    res = await m.run("Stop", {"stop_hook_active": False})
-    assert res.blocked and res.reason == "先跑測試"
-
-    model = FakeModel(text('{"hookSpecificOutput": {"additionalContext": "目前分支 main"}}'))
-    m2 = HookManager(model=model)
-    m2.add_hook("UserPromptSubmit", {"type": "prompt", "prompt": "Add context for: {{prompt}}"})
-    res = await m2.run("UserPromptSubmit", {"prompt": "修 bug"})
-    assert res.additional_context == "目前分支 main" and not res.blocked
-    system, user = model.requests[0]
-    assert system["content"] == PROMPT_HOOK_SYSTEM and user["content"].startswith("Add context for: 修 bug")
-
-
-@pytest.mark.asyncio
-async def test_prompt_hook_failures_are_non_blocking_errors():
-    m = HookManager()
-    m.add_hook("Stop", {"type": "prompt", "prompt": "p"})
-    run = (await m.run("Stop", {})).runs[0]
-    assert "prompt_runner" in run.outcome.error and not run.outcome.block and run.exit_code is None
-
-    m = HookManager(prompt_runner=lambda prompt, payload: "I think it is fine")
-    m.add_hook("Stop", {"type": "prompt", "prompt": "p"})
-    run = (await m.run("Stop", {})).runs[0]
-    assert "不是 JSON" in run.outcome.error and not run.outcome.block
-
-    def broken(prompt, payload):
-        raise RuntimeError("llm down")
-
-    m = HookManager(prompt_runner=broken)
-    m.add_hook("Stop", {"type": "prompt", "prompt": "p"})
-    assert "llm down" in (await m.run("Stop", {})).runs[0].outcome.error
-
-    async def slow(prompt, payload):
-        await asyncio.sleep(5)
-
-    m = HookManager(prompt_runner=slow)
-    m.add_hook("Stop", {"type": "prompt", "prompt": "p", "timeout": 1})
-    res = await m.run("Stop", {})
-    assert "逾時" in res.runs[0].outcome.error and not res.blocked
-
-
-@pytest.mark.asyncio
-async def test_agent_hook_uses_injected_runner_and_max_turns():
-    calls: list[tuple[str, dict, int]] = []
-
-    async def agent_runner(prompt: str, payload: dict, max_turns: int):
-        calls.append((prompt, payload, max_turns))
-        if payload["tool_name"] == "Write":
-            return HookOutcome(permission_decision="allow", reason="ok")
-        return json.dumps({"hookSpecificOutput": {"permissionDecision": "deny",
-                                                  "permissionDecisionReason": "測試沒過"}})
-
-    m = HookManager(agent_runner=agent_runner)
-    m.add_hook("PreToolUse", {"type": "agent", "prompt": "Verify {{tool_name}}", "max_turns": 3})
-    res = await m.run("PreToolUse", {"tool_name": "Bash"})
-    assert res.permission_decision == ("deny", "測試沒過") and res.runs[0].exit_code == 0
-    res = await m.run("PreToolUse", {"tool_name": "Write"})
-    assert res.permission_decision == ("allow", "ok")
-    assert [c[2] for c in calls] == [3, 3] and calls[0][0].startswith("Verify Bash")
-
-    m.add_hook("SubagentStart", {"type": "agent", "prompt": "p"})
-    calls.clear()
-    await m.run("SubagentStart", {"tool_name": "Write"})
-    assert calls[0][2] == 50
-
-    bare = HookManager()
-    bare.add_hook("Stop", {"type": "agent", "prompt": "p"})
-    run = (await bare.run("Stop", {})).runs[0]
-    assert "agent_runner" in run.outcome.error and run.exit_code is None and not run.outcome.block
-
-
-@pytest.mark.asyncio
-async def test_http_hook_posts_payload_and_parses_response():
-    seen: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        return httpx.Response(200, json={"decision": "block", "reason": "policy",
-                                         "hookSpecificOutput": {"updatedInput": {"command": "ls"}}})
-
-    m = HookManager(http_transport=httpx.MockTransport(handler))
-    m.add_hook("PreToolUse", {"type": "http", "url": "https://hooks.example/pre",
-                              "headers": {"Authorization": "Bearer t"}, "timeout": 5})
-    res = await m.run("PreToolUse", {"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "rm"}})
-    assert res.blocked and res.reason == "policy" and res.updated_input == {"command": "ls"}
-    assert res.runs[0].exit_code == 0
-    req = seen[0]
-    assert req.method == "POST" and str(req.url) == "https://hooks.example/pre"
-    assert req.headers["authorization"] == "Bearer t"
-    body = json.loads(req.content)
-    assert body["hook_event_name"] == "PreToolUse" and body["tool_input"] == {"command": "rm"}
-
-
-@pytest.mark.asyncio
-async def test_http_hook_errors_and_plain_text():
-    def handler(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if path == "/fail":
-            return httpx.Response(500, text="boom")
-        if path == "/down":
-            raise httpx.ConnectError("refused", request=request)
-        if path == "/slow":
-            raise httpx.ReadTimeout("slow", request=request)
-        return httpx.Response(200, text="今天是部署日")
-
-    m = HookManager(http_transport=httpx.MockTransport(handler))
-    for path in ("fail", "down", "slow"):
-        m.add_hook("Stop", {"type": "http", "url": f"https://h.example/{path}"})
-    m.add_hook("UserPromptSubmit", {"type": "http", "url": "https://h.example/ctx"})
-    res = await m.run("Stop", {})
-    errors = [r.outcome.error for r in res.runs]
-    assert "HTTP 500" in errors[0] and "boom" in errors[0]
-    assert "ConnectError" in errors[1] and "逾時" in errors[2]
-    assert not res.blocked and all(r.exit_code is None for r in res.runs)
-    ctx = await m.run("UserPromptSubmit", {"prompt": "hi"})
-    assert ctx.additional_context == "今天是部署日" and ctx.runs[0].exit_code == 0
-
-
-@pytest.mark.asyncio
-async def test_matchers_on_new_tool_events_and_unknown_kind():
-    hits: list[str] = []
-    m = HookManager()
-    m.add("PostToolUseFailure", lambda p: hits.append(p["tool_name"]), matcher="Bash")
-    m.add("ToolProgress", lambda p: hits.append("progress"), matcher="Read")
-    await m.run("PostToolUseFailure", {"tool_name": "Read"})
-    await m.run("PostToolUseFailure", {"tool_name": "Bash"})
-    await m.run("ToolProgress", {"tool_name": "Bash"})
-    assert hits == ["Bash"]
-    m.specs.append(HookSpec("TurnEnd", kind="bogus", name="bogus"))
-    run = (await m.run("TurnEnd", {})).runs[0]
-    assert isinstance(run, HookRun) and "bogus" in run.outcome.error
-
-
-@pytest.mark.asyncio
-async def test_python_hook_type_error_still_reported():
-    m = HookManager()
-    m.add("TaskCreated", lambda p: 42)
-    run = (await m.run("TaskCreated", {"task_id": "1"})).runs[0]
-    assert "TypeError" in run.outcome.error and run.exit_code is None

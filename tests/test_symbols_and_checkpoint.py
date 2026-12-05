@@ -54,7 +54,7 @@ def _make_app(workdir: Path) -> tuple[App, Console]:
     ctx.use_project(ProjectContext.load(workdir))
     session = Session.create(workdir, persist=False)
     console = Console(force_terminal=False, width=120, file=io.StringIO())
-    app = App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=None, team=None)
+    app = App(console=console, ctx=ctx, session=session, renderer=Renderer(console), cfg=None)
     return app, console
 
 

@@ -31,8 +31,7 @@ from ..cli.panel import ConfigRow, SettingsPanel, rich_lines
 from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
 from ..runtime import events as ev
-from ..runtime.loop import INTERRUPTED_NOTE, AgentContext, compact_now, session_start
-from ..runtime.trace import judge_scope
+from ..runtime.loop import INTERRUPTED_NOTE, AgentContext, compact_now
 from ..permission.engine import MODES, MODE_LABELS, mode_table, normalize_mode, parse_rule
 from ..cli.render import ACCENT, Renderer, data_table, fmt_n, kv_table, section
 from ..cli.views import (context_grid, context_parts, effective_window, stats_view, status_view, usage_view,
@@ -48,7 +47,6 @@ class App:
     session: Session
     renderer: Renderer
     cfg: object = None
-    team: object = None
     input_layer: Any = None
 
     @property
@@ -227,7 +225,7 @@ async def cmd_usage(app: App, args: str) -> Result:
     return Result()
 
 
-@command("/status", "", "目前模型、模式、上下文、團隊等狀態（開啟 Settings 頁的 Status 分頁）", "info")
+@command("/status", "", "目前模型、模式、上下文等狀態（開啟 Settings 頁的 Status 分頁）", "info")
 async def cmd_status(app: App, args: str) -> Result:
     if not await open_settings(app, "Status"):
         _print_all(app, status_view(app, app.console))
@@ -275,12 +273,7 @@ def cmd_sessions(app: App, args: str) -> Result:
 
 
 async def _switch_session(app: App, new: Session, source: str) -> Result:
-    if app.team is not None and getattr(app.team, "members", None):
-        app.console.print(Text("注意：團隊成員仍指向舊對話", style="yellow"))
     app.session = new
-    app.ctx.hook_context = ""
-    for e in await session_start(app.ctx, new, source):
-        app.renderer.handle(e)
     app.console.print(f"目前對話：{new.id}（{len(new.messages)} 則訊息）  {new.path}", soft_wrap=True)
     return Result()
 
@@ -1177,23 +1170,6 @@ def cmd_hooks(app: App, args: str) -> Result:
     return Result()
 
 
-@command("/team", "", "列出團隊成員與狀態", "config")
-def cmd_team(app: App, args: str) -> Result:
-    c = app.console
-    if app.team is None:
-        c.print("團隊功能已關閉（AGENT_TEAM=false）")
-        return Result()
-    members = list(app.team.members.values())
-    if not members:
-        c.print("還沒有團隊成員")
-        return Result()
-    rows = [[m.name, m.state, m.role + ("  [等 lead 核准計畫]" if m.awaiting_plan else "")]
-            for m in members]
-    c.print(section(c, f"團隊成員（{len(members)} 個）",
-                    data_table(["名稱", "狀態", "角色"], rows, align="left")))
-    return Result()
-
-
 @command("/worktrees", "", "列出任務的 worktree", "config")
 def cmd_worktrees(app: App, args: str) -> Result:
     c = app.console
@@ -1290,8 +1266,6 @@ _LIVE_VALUES: dict[str, Callable[[App], Any]] = {
     "language": lambda app: app.ctx.language,
     "show_thinking": lambda app: app.renderer.show_thinking,
     "max_turns": lambda app: app.ctx.max_turns,
-    "team_max_members": lambda app: (app.team.max_members if app.team is not None
-                                     else config_value(app.cfg, "team_max_members")),
 }
 _NEXT_START_KEYS = ("browser", "worktrees", "classifier_model", "history_size")
 _LEGACY_KEYS = {"ip": "base_url", "host": "base_url", "url": "base_url", "base_url": "base_url",
@@ -1304,7 +1278,7 @@ CONFIG_USAGE = ("用法：/config list | /config get <鍵> | /config set <鍵> <
 
 
 def live_config_value(app: App, key: str) -> Any:
-    """設定鍵目前生效的值：有即時物件（ctx、renderer、team）的鍵讀即時物件，其他讀 app.cfg。"""
+    """設定鍵目前生效的值：有即時物件（ctx、renderer）的鍵讀即時物件，其他讀 app.cfg。"""
     getter = _LIVE_VALUES.get(key)
     return getter(app) if getter is not None else config_value(app.cfg, key)
 
@@ -1355,14 +1329,12 @@ def apply_config(app: App, key: str, value: Any) -> str:
     elif key == "permission_mode":
         ctx.permissions.mode = value
     elif key.startswith("repetition_"):
-        # 模型池的每個節點（subagent、classifier、teammate…）都要跟著換，不只 lead 的模型
+        # 模型池的每個節點（subagent、classifier…）都要跟著換，不只 lead 的模型
         set_pool = getattr(ctx.model_pool, "set_repetition_config", None)
         if set_pool is not None:
             set_pool(repetition_config(cfg, getattr(ctx.model_pool, "repetition_config", None)))
         if hasattr(model, "repetition_config"):
             model.repetition_config = repetition_config(cfg, model.repetition_config)
-    elif key == "team_max_members" and app.team is not None:
-        app.team.max_members = value
     elif key in _NEXT_START_KEYS:
         return "（下次啟動生效）"
     return ""
@@ -1374,15 +1346,6 @@ def _apply_and_record(app: App, key: str, value: Any, scope: str, source: str) -
     note = apply_config(app, key, value)
     record_setting(app, scope, key, old, value, source)
     return note
-
-
-async def _config_changed(app: App, key: str, value: Any, scope: str) -> None:
-    """設定的生效值改變後跑 ConfigChange hook（只通知，不能擋下已套用的變更）。"""
-    hooks = getattr(app.ctx, "hooks", None)
-    if hooks is not None:
-        # prompt / agent 類型的 ConfigChange hook 也要記進 trace，hook 的輸入會跟著進去，所以秘密只給遮過的樣子
-        with judge_scope(app.session, "lead"):
-            await hooks.run("ConfigChange", {"key": key, "value": _masked(key, value), "scope": scope})
 
 
 def _parse_scope(rest: str) -> tuple[list[str], str]:
@@ -1450,7 +1413,7 @@ def _refuse_pinned(app: App, *keys: str) -> bool:
 
 @dataclass
 class ConfigChange:
-    """change_config 的結果。changed：目前生效值已改變（呼叫端要跑 ConfigChange hook）。"""
+    """change_config 的結果。changed：目前生效值已改變。"""
     message: str
     style: str
     error: bool = False
@@ -1504,8 +1467,6 @@ async def _config_set(app: App, rest: str) -> Result:
         raw = raw[1:-1]
     ch = change_config(app, key, raw, scope)
     c.print(Text(ch.message, style=ch.style), soft_wrap=True)
-    if ch.changed:
-        await _config_changed(app, key, ch.value, scope)
     return Result(error=ch.error)
 
 
@@ -1539,7 +1500,6 @@ async def _config_reset(app: App, rest: str) -> Result:
         return Result()
     note = _apply_and_record(app, key, value, scope, "/config reset")
     c.print(Text(f"{head}；目前值 {spec.format(value)}{note}", style="green"), soft_wrap=True)
-    await _config_changed(app, key, value, scope)
     return Result()
 
 
@@ -1565,7 +1525,7 @@ def config_rows(app: App) -> list[ConfigRow]:
 
 async def open_settings(app: App, tab: str) -> bool:
     """有互動輸入層時開啟 Settings 頁（Status／Config／Usage／Stats 分頁）並等它關閉；開不了回傳 False，
-    呼叫端改印靜態內容（非 TTY、網頁、-p 模式）。設定頁裡的修改寫進 local 範圍，關閉後才跑 ConfigChange hook。"""
+    呼叫端改印靜態內容（非 TTY、網頁、-p 模式）。設定頁裡的修改寫進 local 範圍。"""
     opener = getattr(app.input_layer, "open_panel", None)
     if opener is None or not _can_prompt(app):
         return False
@@ -1584,8 +1544,6 @@ async def open_settings(app: App, tab: str) -> bool:
                           views={"Status": view(status_view), "Usage": view(usage_view), "Stats": view(stats_view)})
     if not await opener(panel):
         return False
-    for key, value in changes:
-        await _config_changed(app, key, value, "local")
     if changes:
         latest = {k: v for k, v in changes}
         shown = "、".join(f"{k} = {CONFIG_SPECS[k].format(v)}" for k, v in latest.items())
@@ -1657,7 +1615,6 @@ async def cmd_settings(app: App, args: str) -> Result:
     note = f"（已寫入 {path.name}）" if saved else "（設定檔格式異常，僅本次對話有效）"
     shown = CONFIG_SPECS[key].format(value)
     app.console.print(Text(f"{_LEGACY_MESSAGES[key].format(shown)} {note}", style="green"))
-    await _config_changed(app, key, value, "local")
     return Result()
 
 

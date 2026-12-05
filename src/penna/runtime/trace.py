@@ -1,6 +1,6 @@
 """無壓縮的執行紀錄（trace）：給人與 agent 用 rg / jq 追查「這次執行為什麼這樣」。
 
-一個主對話一個目錄（子 agent 與團隊成員的對話存檔是 <主對話id>.<名稱>.jsonl，共用主對話的目錄）：
+一個主對話一個目錄（子 agent 的對話存檔是 <主對話id>.<名稱>.jsonl，共用主對話的目錄）：
 
   .agent/traces/<run-id>/
     manifest.json             schema、run id、對話存檔、工作目錄、harness 版本與原始碼雜湊、Python、平台
@@ -458,8 +458,7 @@ def judge_scope(session: Any, agent: str) -> Iterator[None]:
 
 
 def current_judge() -> tuple[Any, str] | None:
-    """目前的 (對話, agent)；不在 judge_scope 裡（直接呼叫 HookManager.run 或分類器的測試與擴充）時是 None。
-    背景任務的 hook 在 BackgroundTaskRunner._fire 裡用發起者的 (對話, agent) 開 judge_scope，所以也有。"""
+    """目前的 (對話, agent)；不在 judge_scope 裡（直接呼叫分類器的測試與擴充）時是 None。"""
     return _JUDGE.get()
 
 

@@ -82,19 +82,12 @@ async def test_summary_layer_and_resume_from_compact_record(tmp_path):
     model = FakeModel(call("Read", {"file_path": "big.txt"}),
                       text("摘要：使用者要讀 big.txt，已讀完。"),   # 摘要用的那一次呼叫
                       text("繼續完成"))
-    hook_calls = []
-
-    async def pre_compact(payload):
-        hook_calls.append(payload["trigger"])
-        return "保留檔名"
-
     ctx, s = make(tmp_path, model, clear_at=500, summarize_at=600)
-    ctx.hooks.add("PreCompact", pre_compact)
     events = await collect(query("讀 big.txt", ctx=ctx, session=s))
     kinds = [e.kind for e in of(events, ev.CompactionStarted)]
-    assert "summary" in kinds and hook_calls == ["auto"]
+    assert "summary" in kinds
     summary_req = model.requests[1]
-    assert model.tools[1] == [] and "保留檔名" in summary_req[-1]["content"]
+    assert model.tools[1] == [] and "big.txt" in summary_req[-1]["content"]
     final_req = model.requests[2]
     # 只有一則 user 訊息時，尾段改從工具呼叫的輪次切：最近一輪（Read 與它的結果）保留下來（P0-3）
     assert [m["role"] for m in final_req] == ["system", "user", "assistant", "tool"]

@@ -19,7 +19,7 @@ from penna.cli.web_page import PAGE
 from penna.context.session import Session
 from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
-from penna.runtime.loop import AgentContext, install_hook_runners, query
+from penna.runtime.loop import AgentContext, query
 from penna.tools.ask_user import MAX_HEADER_CHARS, MAX_OPTIONS, MAX_QUESTIONS, NO_USER
 
 from .fake import FakeModel, call, text
@@ -463,7 +463,7 @@ def test_the_terminal_shows_the_question_and_the_answer_as_short_lines():
     assert '"answers"' not in shown and '"selected"' not in shown
 
 
-# ---- 子 agent、團隊成員與沒有人看的地方 ---------------------------------------------
+# ---- 子 agent 與沒有人看的地方 ---------------------------------------------
 
 def test_spawn_child_carries_the_callback_to_subagents(tmp_path):
     async def reply(q):
@@ -562,46 +562,6 @@ async def test_a_subagent_that_cannot_ask_is_told_to_report_the_blocker_and_the_
     assert "cannot ask the user" in prompt
     assert "blocker" in prompt and "options" in prompt and "final" in prompt
     assert "subagent launched by another agent" in prompt
-
-
-@pytest.mark.asyncio
-async def test_a_teammate_has_no_ask_tool_and_is_told_to_send_blockers_and_options_to_lead(tmp_path):
-    """團隊成員自己跑、輸出不帶來源標示，沒有人會看到它的問題：不給 AskUser，卡住時改寄信給 lead。"""
-    from .test_team import RoutedModel as TeamModel, make as make_team, until as team_until
-
-    async def reply(q):
-        raise AssertionError("成員不該問到使用者")
-
-    mate = FakeModel(text("待命"))
-    ctx, _, team = make_team(tmp_path, TeamModel(FakeModel(), w=mate))
-    ctx.ask_user = reply
-    m = team.spawn("w", "worker", "待命")
-    await team_until(lambda: m.state == "idle")
-
-    assert m.ctx.ask_user is None
-    assert "AskUser" not in sent_tools(mate, 0) and "SendMessage" in sent_tools(mate, 0)
-    prompt = system_prompt(mate)
-    assert "cannot ask the user" in prompt and "blocker" in prompt and "options" in prompt
-    assert 'SendMessage(to="lead"' in prompt
-    await team.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_the_agent_hook_judge_cannot_ask_the_user(tmp_path):
-    asked: list = []
-
-    async def reply(q):
-        asked.append(q)
-        return None
-
-    model = FakeModel(ask_call(NOTE, id_="jq"), text("LGTM"))
-    ctx, _ = make(tmp_path, model, ask_user=reply)
-    install_hook_runners(ctx)
-
-    assert await asyncio.wait_for(ctx.hooks.agent_runner("review", {}, 3), TIMEOUT_S) == "LGTM"
-
-    assert asked == [] and tool_content(model, 1, "jq") == NO_USER
-    assert "AskUser" not in sent_tools(model, 0)
 
 
 # ---- 終端機的回答者（非 TTY 的文字路徑）----------------------------------------------
@@ -967,7 +927,7 @@ def patch_build(monkeypatch, work, model):
     from penna.context.project import ProjectContext
 
     cfg = Config.from_env()
-    cfg.workdir, cfg.team, cfg.browser, cfg.context_tokens = work, False, False, 128_000
+    cfg.workdir, cfg.browser, cfg.context_tokens = work, False, 128_000
     ctx = AgentContext(workdir=work, model=model, permissions=PermissionEngine(work, mode="default"))
     ctx.use_project(ProjectContext.load(work))
     monkeypatch.setattr(cli_app, "build", lambda args, console: (ctx, Session.create(work, persist=False), cfg))

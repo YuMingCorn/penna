@@ -1,35 +1,28 @@
-"""Hooks：在 Agent 迴圈的特定時點執行外部動作，可觀察或改變該時點的行為。
+"""Hooks：Agent 迴圈的五個生命週期點，全部經過一個 HookDispatcher。
 
-settings.json 的格式與 Claude Code 相容：
-  "hooks": {"PreToolUse": [{"matcher": "Bash|Edit", "hooks": [{"type": "command", "command": "...", "timeout": 60}]}]}
+生命週期點（HOOK_EVENTS）：
+  before_tool  權限判定前。可以擋下（deny）、改寫判定（allow／deny／ask）、改寫工具輸入（updatedInput）、
+               附上額外上下文；`continue: false` 讓這一批工具跑完後結束請求。
+  after_tool   每個已執行的工具呼叫之後（成功或失敗都跑）。回饋附在工具結果後面。
+  after_edit   改檔工具（kind == "edit"）成功之後，例如格式化、lint。回饋附在工具結果後面。
+  on_stop      模型不再呼叫工具、準備結束時（主 agent 與子 agent 都跑，payload 有 agent_name 與 depth）。
+               擋下（decision: block）＝把理由交給模型繼續做，最多 max_stop_continuations 次。
+  on_error     工具結果是錯誤（source="tool"，回饋附在結果後面），或請求因模型呼叫失敗或重複迴圈中止
+               而以 error 結束（source="model"，只通知）。
 
-四種 settings.json 執行類型（EXECUTORS 登錄表；新增類型時在 EXECUTORS 與 REQUIRED_FIELD 各加一筆）：
-  1. command：shell 指令。
-     - stdin 收到一個 JSON（session_id、transcript_path、cwd、hook_event_name，加上各事件的欄位）
-     - exit 0：成功。stdout 若是 JSON 物件就依欄位處理（見 outcome_from_json）；否則 UserPromptSubmit / SessionStart
-       的 stdout 會當成額外上下文
-     - exit 2：阻擋。stderr 是理由（PreToolUse 擋下工具並告訴模型；Stop 讓模型繼續；UserPromptSubmit 擋下這次輸入）
-     - 其他 exit code 或逾時：不阻擋的錯誤，只顯示給使用者
-  2. prompt：{"type": "prompt", "prompt": "..."}，單次 LLM 判斷。由 HookManager.prompt_runner(prompt, payload) 執行；
-     沒有 runner 時改用 HookManager.model 串流一次。
-  3. agent：{"type": "agent", "prompt": "...", "max_turns": 50}，多輪 agent 判斷，由
-     HookManager.agent_runner(prompt, payload, max_turns) 執行，所以本模組不依賴 task 或迴圈。
-  4. http：{"type": "http", "url": "...", "headers": {...}}，以 POST 送出 payload JSON；2xx 的回應本文照
-     command 的 stdout 規則解析，其他狀態碼是不阻擋的錯誤。
-另有 Python 函式：HookManager.add(event, func, matcher=...)；func(payload) 可回傳 None、字串（額外上下文）
-或 HookOutcome。
+settings.json 的格式（結構與 Claude Code 相同，事件名稱只接受上面五個；其他名稱記進 errors，不載入）：
+  "hooks": {"before_tool": [{"matcher": "Bash|Edit", "hooks": [{"type": "command", "command": "...", "timeout": 60}]}]}
 
-prompt / agent 的 prompt 範本：$ARGUMENTS 換成整個 payload 的 JSON，{{欄位}} 或 {{tool_input.command}}
-換成 payload 的值；範本沒有 $ARGUMENTS 時，payload JSON 會附在最後。回覆要是 JSON 物件（可包在 ``` 或說明文字裡），
-除了 command 的欄位外也接受簡式 {"ok": false, "reason": "..."}。沒有 runner、回覆不是 JSON、逾時或例外
-都是不阻擋的錯誤（HookOutcome.error）。
-
-任何類型都可以回傳 updatedInput（頂層或 hookSpecificOutput 裡）改寫工具輸入；多個 hook 依註冊順序合併。
-
-同一事件符合 matcher 的 hooks 會並行執行，結果依註冊順序合併。
-matcher 是正規表示式（完整比對），空字串或 "*" 代表全部；工具相關事件比對工具名稱，
-PreCompact / PostCompact 比對 trigger（manual / auto），SessionStart 比對 source（startup / resume / compact），
-SessionEnd 比對 reason；其他事件忽略 matcher。
+執行類型（EXECUTORS 登錄表）：
+  command  shell 指令。stdin 收到 payload JSON；exit 0 時 stdout 若是 JSON 物件依欄位處理；exit 2 是擋下（stderr 是理由）；
+           其他 exit code 或逾時是不擋下的錯誤。
+  http     POST payload JSON；2xx 的本文照 command 的 stdout 規則解析，其他狀態碼是不擋下的錯誤。
+  prompt   單次 LLM 判斷（不會多輪、不會呼叫工具、不會派生 agent），由 HookDispatcher.prompt_runner 執行。
+  python   程式內部註冊的函式（add），例如任務提醒、編輯後檢查；不能從設定檔載入。
+每個 hook 都有逾時：command／http 最多 TIMEOUT_CAP 秒，prompt 最多 PROMPT_TIMEOUT_CAP 秒。
+一個事件最多 MAX_HOOKS_PER_EVENT 個設定檔 hook（command／http／prompt）；程式內部註冊的 python hook 數量固定，不計入。
+同一事件符合 matcher 的 hooks 並行執行，結果依註冊順序合併。
+matcher 是正規表示式（完整比對），空字串或 "*" 代表全部；on_stop 以外的事件比對工具名稱。
 """
 
 from __future__ import annotations
@@ -43,30 +36,25 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Literal
 
 import httpx
 
 from . import events as ev
-from .trace import traced_judge
+from .trace import judge_scope, traced_judge
 from ..context.config import child_env
 from ..tools.shell import collect, decode, spawn
 
-EVENTS = (
-    "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "UserPromptSubmit", "Notification",
-    "Stop", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact", "SessionStart", "SessionEnd",
-    "TaskCreated", "TaskCompleted", "TaskFailed", "TeammateIdle", "ConfigChange", "WorktreeCreate",
-    "WorktreeRemove", "InstructionsLoaded", "MemoryLoaded", "ModelRequest", "ModelResponse",
-    "RepetitionDetected", "ToolProgress", "TurnEnd",
-)
-MATCH_FIELD = {"PreToolUse": "tool_name", "PostToolUse": "tool_name", "PostToolUseFailure": "tool_name",
-               "PermissionRequest": "tool_name", "ToolProgress": "tool_name", "PreCompact": "trigger",
-               "PostCompact": "trigger", "SessionStart": "source", "SessionEnd": "reason"}
-REQUIRED_FIELD = {"command": "command", "prompt": "prompt", "agent": "prompt", "http": "url"}
+HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error"]
+HOOK_EVENTS: tuple[HookEvent, ...] = ("before_tool", "after_tool", "after_edit", "on_stop", "on_error")
+_EVENT_BY_NAME: dict[str, HookEvent] = {e: e for e in HOOK_EVENTS}
+TOOL_EVENTS = frozenset({"before_tool", "after_tool", "after_edit", "on_error"})   # matcher 比對 tool_name
+REQUIRED_FIELD = {"command": "command", "prompt": "prompt", "http": "url"}
 HOOK_TYPES = tuple(REQUIRED_FIELD)
-TEXT_CONTEXT_EVENTS = ("UserPromptSubmit", "SessionStart")
 DEFAULT_TIMEOUT = 60
-DEFAULT_AGENT_TURNS = 50
+TIMEOUT_CAP = 600
+PROMPT_TIMEOUT_CAP = 60
+MAX_HOOKS_PER_EVENT = 16
 PLACEHOLDER_RX = re.compile(r"\$ARGUMENTS|\{\{\s*([A-Za-z_][\w.]*)\s*\}\}")
 FENCE_RX = re.compile(r"```(?:json)?\s*(.*?)```", re.S)
 PROMPT_HOOK_SYSTEM = (
@@ -89,15 +77,14 @@ class HookOutcome:
     updated_input: dict[str, Any] | None = None
 
 
-Func = Callable[[dict], "Awaitable[HookOutcome | str | None] | HookOutcome | str | None"]
-# runner 可以是同步或非同步函式；結果可以是回覆字串、已解析的 dict、HookOutcome 或 None
-PromptRunner = Callable[[str, dict], Any]
-AgentRunner = Callable[[str, dict, int], Any]
+HookResult = HookOutcome | str | None
+Func = Callable[[dict[str, Any]], "Awaitable[HookResult] | HookResult"]
+PromptRunner = Callable[[str], Awaitable[str]]
 
 
 @dataclass
 class HookSpec:
-    event: str
+    event: HookEvent
     matcher: str = ""
     command: str | None = None
     func: Func | None = None
@@ -107,13 +94,13 @@ class HookSpec:
     kind: str = "command"
     config: dict[str, Any] = field(default_factory=dict)
 
-    def matches(self, value: str | None) -> bool:
-        if self.event not in MATCH_FIELD or self.matcher in ("", "*"):
+    def matches(self, tool_name: str | None) -> bool:
+        if self.event not in TOOL_EVENTS or self.matcher in ("", "*"):
             return True
         try:
-            return value is not None and re.fullmatch(self.matcher, value) is not None
+            return tool_name is not None and re.fullmatch(self.matcher, tool_name) is not None
         except re.error:
-            return value == self.matcher
+            return tool_name == self.matcher
 
 
 @dataclass
@@ -126,21 +113,16 @@ class HookRun:
 
 @dataclass
 class HookResults:
-    """同一事件所有 hooks 的合併結果。
-
-    updated_input：依註冊順序合併各 hook 的 updatedInput（同一個鍵以後面的為準）；都沒有時是 None。
-    沒有明確傳入時在建立時由 runs 算出。
-    """
+    """同一事件所有 hooks 的合併結果。updated_input 依註冊順序合併（同一個鍵以後面的為準）。"""
     runs: list[HookRun] = field(default_factory=list)
-    updated_input: dict[str, Any] | None = None
 
-    def __post_init__(self) -> None:
-        if self.updated_input is None:
-            merged: dict[str, Any] | None = None
-            for r in self.runs:
-                if r.outcome.updated_input is not None:
-                    merged = {**(merged or {}), **r.outcome.updated_input}
-            self.updated_input = merged
+    @property
+    def updated_input(self) -> dict[str, Any] | None:
+        merged: dict[str, Any] | None = None
+        for r in self.runs:
+            if r.outcome.updated_input is not None:
+                merged = {**(merged or {}), **r.outcome.updated_input}
+        return merged
 
     @property
     def blocked(self) -> bool:
@@ -155,8 +137,9 @@ class HookResults:
         return "\n".join(r.outcome.additional_context for r in self.runs if r.outcome.additional_context)
 
     @property
-    def stop(self) -> HookOutcome | None:
-        return next((r.outcome for r in self.runs if r.outcome.stop), None)
+    def stop_reason(self) -> str | None:
+        """有 hook 要求結束請求（continue: false）時是它的理由（可能是空字串）；沒有時是 None。"""
+        return next((r.outcome.stop_reason for r in self.runs if r.outcome.stop), None)
 
     @property
     def permission_decision(self) -> tuple[str, str] | None:
@@ -168,6 +151,49 @@ class HookResults:
                     return d, why
         return None
 
+    def feedback(self) -> str:
+        """附在工具結果後面的文字：擋下的理由與額外上下文，依註冊順序。"""
+        return "\n".join(x for r in self.runs
+                         for x in (r.outcome.reason if r.outcome.block else "", r.outcome.additional_context) if x)
+
+
+# ---- 每個生命週期點交給迴圈的結果 ---------------------------------------------------
+
+Verdict = Literal["allow", "deny", "ask"]
+
+
+@dataclass(frozen=True)
+class ToolGate:
+    """before_tool 的結果。verdict：hook 改寫的權限判定（None＝沒改寫）；blocked 時 verdict 一定是 deny。"""
+    verdict: Verdict | None = None
+    reason: str = ""
+    blocked: bool = False
+    updated_input: dict[str, Any] | None = None
+    context: str = ""
+    stop_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class CallFeedback:
+    """after_tool／after_edit／on_error（工具）的合併結果：要附在工具結果後面的回饋，以及要不要結束請求。"""
+    feedback: str = ""
+    stop_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class StopVerdict:
+    """on_stop 的結果。finish：照常結束；continue：把 reason 交給模型再做一輪；stop：hook 要求結束（hook_stop）。"""
+    kind: Literal["finish", "continue", "stop"] = "finish"
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class HookOrigin:
+    """觸發 hook 的對話與 agent：payload 的 session_id／transcript_path／agent_name，以及 prompt hook 的 trace 去處。"""
+    session: Any
+    agent_name: str
+    depth: int = 0
+
 
 def _loads_object(text: str) -> dict[str, Any] | None:
     try:
@@ -178,13 +204,13 @@ def _loads_object(text: str) -> dict[str, Any] | None:
 
 
 def outcome_from_json(event: str, data: dict[str, Any]) -> HookOutcome:
-    """hook 回傳的 JSON 物件 → HookOutcome（command 的 stdout、http 回應本文、prompt / agent 的回覆共用）。"""
+    """hook 回傳的 JSON 物件 → HookOutcome（command 的 stdout、http 回應本文、prompt 的回覆共用）。"""
     out = HookOutcome()
     if data.get("continue") is False:
         out.stop, out.stop_reason = True, str(data.get("stopReason") or "")
     if data.get("decision") == "block":
         out.block, out.reason = True, str(data.get("reason") or "")
-    elif data.get("decision") == "approve" and event == "PreToolUse":
+    elif data.get("decision") == "approve" and event == "before_tool":
         out.permission_decision, out.reason = "allow", str(data.get("reason") or "")
     specific = data.get("hookSpecificOutput")
     specific = specific if isinstance(specific, dict) else {}
@@ -207,9 +233,7 @@ def parse_outcome(event: str, exit_code: int | None, stdout: str, stderr: str) -
         return HookOutcome(error=stderr.strip() or f"exit code {exit_code}")
     text = stdout.strip()
     data = _loads_object(text) if text.startswith("{") else None
-    if data is None:
-        return HookOutcome(additional_context=text if event in TEXT_CONTEXT_EVENTS else "")
-    return outcome_from_json(event, data)
+    return outcome_from_json(event, data) if data is not None else HookOutcome()
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
@@ -226,16 +250,11 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
     return found
 
 
-def decision_outcome(event: str, reply: Any) -> HookOutcome:
-    """prompt / agent hook 的回覆 → HookOutcome。回覆可以是 HookOutcome、dict、JSON 字串或 None。"""
-    if reply is None:
-        return HookOutcome()
-    if isinstance(reply, HookOutcome):
-        return reply
-    data = reply if isinstance(reply, dict) else _extract_json_object(reply) if isinstance(reply, str) else None
+def decision_outcome(event: str, reply: str) -> HookOutcome:
+    """prompt hook 的回覆 → HookOutcome。回覆不是 JSON 物件時是不擋下的錯誤。"""
+    data = _extract_json_object(reply)
     if data is None:
-        shown = reply.strip()[:200] if isinstance(reply, str) else type(reply).__name__
-        return HookOutcome(error=f"hook 回覆不是 JSON 物件：{shown}")
+        return HookOutcome(error=f"hook 回覆不是 JSON 物件：{reply.strip()[:200]}")
     out = outcome_from_json(event, data)
     if data.get("ok") is False and not out.block:
         out.block, out.reason = True, str(data.get("reason") or f"{event} hook 判定不通過")
@@ -245,7 +264,7 @@ def decision_outcome(event: str, reply: Any) -> HookOutcome:
 def render_template(template: str, payload: dict[str, Any]) -> str:
     """$ARGUMENTS → 整個 payload 的 JSON；{{欄位}} 或 {{a.b}} → payload 的值（非字串轉成 JSON）。
     找不到的佔位符原樣保留；不用 str.format，所以範本裡的 JSON 大括號不受影響。"""
-    def fill(m: re.Match) -> str:
+    def fill(m: re.Match[str]) -> str:
         if m.group(1) is None:
             return json.dumps(payload, ensure_ascii=False)
         cur: Any = payload
@@ -259,19 +278,11 @@ def render_template(template: str, payload: dict[str, Any]) -> str:
 
 
 def hook_prompt(template: str, payload: dict[str, Any]) -> str:
-    """prompt / agent hook 實際送出的文字：套用範本；範本沒有 $ARGUMENTS 時把 payload JSON 附在最後。"""
+    """prompt hook 實際送出的文字：套用範本；範本沒有 $ARGUMENTS 時把 payload JSON 附在最後。"""
     text = render_template(template, payload)
     if "$ARGUMENTS" in template:
         return text
     return f"{text}\n\n<hook-input>\n{json.dumps(payload, ensure_ascii=False)}\n</hook-input>"
-
-
-def _max_turns(config: dict[str, Any]) -> int:
-    raw = config.get("max_turns", config.get("maxTurns"))
-    turns = DEFAULT_AGENT_TURNS if raw is None else int(raw)
-    if turns <= 0:
-        raise ValueError("agent hook 的 max_turns 必須是正整數")
-    return turns
 
 
 def _coerce(result: Any) -> HookOutcome:
@@ -284,42 +295,50 @@ def _coerce(result: Any) -> HookOutcome:
     raise TypeError(f"Python hook 必須回傳 None、str 或 HookOutcome，收到 {type(result).__name__}")
 
 
+def _ran_events(results: HookResults, event: str, agent_name: str) -> list[ev.HookRan]:
+    return [ev.HookRan(event=event, name=r.spec.name, exit_code=r.exit_code, blocked=r.outcome.block,
+                       reason=r.outcome.reason, error=r.outcome.error, additional_context=r.outcome.additional_context,
+                       duration_ms=r.duration_ms, agent=agent_name)
+            for r in results.runs]
+
+
+def settings_event(name: str) -> HookEvent | None:
+    """設定檔裡的事件名稱 → 生命週期點；不認得是 None。"""
+    return _EVENT_BY_NAME.get(name)
+
+
 @dataclass
-class HookManager:
+class HookDispatcher:
+    """所有 hook 的唯一入口：載入設定、註冊內部 hook，並在五個生命週期點執行、合併成迴圈要的結果。"""
+    workdir: Path
     specs: list[HookSpec] = field(default_factory=list)
-    workdir: Path | None = None
     errors: list[str] = field(default_factory=list)
     prompt_runner: PromptRunner | None = None
-    agent_runner: AgentRunner | None = None
-    model: Any = None
     http_transport: httpx.AsyncBaseTransport | None = None
 
-    @property
-    def project_dir(self) -> Path:
-        return self.workdir or Path.cwd()
+    # ---- 註冊 -------------------------------------------------------------------
 
-    def add(self, event: str, func: Func, matcher: str = "", name: str = "",
+    def _register(self, spec: HookSpec) -> HookSpec:
+        configured = sum(1 for s in self.specs if s.event == spec.event and s.kind != "python")
+        if spec.kind != "python" and configured >= MAX_HOOKS_PER_EVENT:
+            raise ValueError(f"{spec.event} 最多 {MAX_HOOKS_PER_EVENT} 個設定檔 hook")
+        self.specs.append(spec)
+        return spec
+
+    def add(self, event: HookEvent, func: Func, matcher: str = "", name: str = "",
             timeout: int = DEFAULT_TIMEOUT) -> HookSpec:
-        if event not in EVENTS:
-            raise ValueError(f"unknown hook event {event!r}; choose from {', '.join(EVENTS)}")
-        spec = HookSpec(event, matcher, func=func, timeout=timeout, name=name or getattr(func, "__name__", "python"),
-                        source="python", kind="python")
-        self.specs.append(spec)
-        return spec
-
-    def add_command(self, event: str, command: str, matcher: str = "", timeout: int = DEFAULT_TIMEOUT,
-                    source: str = "") -> HookSpec:
-        if event not in EVENTS:
-            raise ValueError(f"unknown hook event {event!r}")
-        spec = HookSpec(event, matcher, command=command, timeout=timeout, name=command, source=source)
-        self.specs.append(spec)
-        return spec
+        """註冊程式內部的 Python hook。func(payload) 回傳 None、字串（額外上下文）或 HookOutcome。"""
+        if event not in HOOK_EVENTS:
+            raise ValueError(f"unknown hook event {event!r}; choose from {', '.join(HOOK_EVENTS)}")
+        return self._register(HookSpec(event, matcher, func=func, timeout=min(timeout, TIMEOUT_CAP),
+                                       name=name or getattr(func, "__name__", "python"), source="python", kind="python"))
 
     def add_hook(self, event: str, config: dict[str, Any], matcher: str = "", source: str = "") -> HookSpec:
-        """加入一個 settings.json 格式的 hook 條目（type 為 command / prompt / agent / http，預設 command）。
-        類型不明、必填欄位缺漏或格式不對時丟 ValueError。"""
-        if event not in EVENTS:
-            raise ValueError(f"unknown hook event {event!r}")
+        """加入一個 settings.json 格式的 hook 條目（type 為 command / prompt / http，預設 command）。
+        事件或類型不明、必填欄位缺漏或格式不對時丟 ValueError。"""
+        name = settings_event(event)
+        if name is None:
+            raise ValueError(f"unknown hook event {event!r}; choose from {', '.join(HOOK_EVENTS)}")
         kind = str(config.get("type") or "command")
         need = REQUIRED_FIELD.get(kind)
         if need is None:
@@ -327,27 +346,27 @@ class HookManager:
         if not config.get(need):
             raise ValueError(f"{kind} hook 需要 {need!r} 欄位")
         timeout = int(config.get("timeout") or DEFAULT_TIMEOUT)
-        if kind == "command":
-            return self.add_command(event, str(config["command"]), matcher, timeout, source)
-        if kind == "agent":
-            _max_turns(config)
+        if timeout <= 0:
+            raise ValueError("timeout 必須是正整數")
+        timeout = min(timeout, PROMPT_TIMEOUT_CAP if kind == "prompt" else TIMEOUT_CAP)
         if kind == "http" and not isinstance(config.get("headers") or {}, dict):
             raise ValueError("http hook 的 headers 必須是物件")
+        if kind == "command":
+            return self._register(HookSpec(name, matcher, command=str(config["command"]), timeout=timeout,
+                                           name=str(config["command"]), source=source))
         label = str(config[need]).split("?")[0] if kind == "http" else " ".join(str(config[need]).split())
-        spec = HookSpec(event, matcher, timeout=timeout, name=f"{kind}: {label[:60]}", source=source,
-                        kind=kind, config=dict(config))
-        self.specs.append(spec)
-        return spec
+        return self._register(HookSpec(name, matcher, timeout=timeout, name=f"{kind}: {label[:60]}", source=source,
+                                       kind=kind, config=dict(config)))
 
-    def load_settings(self, blocks: list[tuple[str, dict]]) -> None:
-        """blocks：[(來源路徑, settings.json 的 "hooks" 物件), ...]，依讀取順序全部加入。"""
+    def load_settings(self, blocks: list[tuple[str, Any]]) -> None:
+        """blocks：[(來源路徑, settings.json 的 "hooks" 物件), ...]，依讀取順序全部加入；問題記進 errors。"""
         for source, hooks in blocks:
             if not isinstance(hooks, dict):
                 self.errors.append(f"{source}: hooks 必須是物件")
                 continue
             for event, groups in hooks.items():
-                if event not in EVENTS:
-                    self.errors.append(f"{source}: 不支援的 hook 事件 {event!r}")
+                if settings_event(event) is None:
+                    self.errors.append(f"{source}: 不支援的 hook 事件 {event!r}（可用：{'、'.join(HOOK_EVENTS)}）")
                     continue
                 for group in groups if isinstance(groups, list) else []:
                     if not isinstance(group, dict):
@@ -364,16 +383,76 @@ class HookManager:
     def count(self, event: str | None = None) -> int:
         return sum(1 for s in self.specs if event is None or s.event == event)
 
-    async def run(self, event: str, payload: dict) -> HookResults:
-        value = payload.get(MATCH_FIELD.get(event, ""))
-        specs = [s for s in self.specs if s.event == event and s.matches(value)]
-        if not specs:
-            return HookResults()
-        full = {"cwd": str(self.project_dir), "hook_event_name": event, **payload}
-        runs = await asyncio.gather(*(self._run_one(s, full) for s in specs))
-        return HookResults(list(runs))
+    # ---- 五個生命週期點 -----------------------------------------------------------
 
-    async def _run_one(self, spec: HookSpec, payload: dict) -> HookRun:
+    async def before_tool(self, origin: HookOrigin, tool_name: str,
+                          tool_input: dict[str, Any]) -> tuple[ToolGate, list[ev.HookRan]]:
+        results, events = await self._run(origin, "before_tool", {"tool_name": tool_name, "tool_input": tool_input})
+        decided = results.permission_decision
+        verdict: Verdict | None = None
+        why = ""
+        if results.blocked:
+            verdict, why = "deny", results.reason
+        elif decided is not None:
+            verdict = "allow" if decided[0] == "allow" else "deny" if decided[0] == "deny" else "ask"
+            why = decided[1]
+        return ToolGate(verdict=verdict, reason=why, blocked=results.blocked, updated_input=results.updated_input,
+                        context=results.additional_context, stop_reason=results.stop_reason), events
+
+    async def after_call(self, origin: HookOrigin, *, tool_name: str, tool_input: dict[str, Any], content: str,
+                         is_error: bool, edited: bool, turn: int) -> tuple[CallFeedback, list[ev.HookRan]]:
+        """一個已執行的工具呼叫之後：after_tool，成功改檔時再跑 after_edit，結果是錯誤時再跑 on_error。"""
+        response = {"content": content, "is_error": is_error}
+        base = {"tool_name": tool_name, "tool_input": tool_input, "turn": turn, "tool_response": response}
+        stages: list[tuple[HookEvent, dict[str, Any]]] = [("after_tool", base)]
+        if edited and not is_error:
+            stages.append(("after_edit", base))
+        if is_error:
+            stages.append(("on_error", {**base, "source": "tool", "error": content}))
+        feedback: list[str] = []
+        stop: str | None = None
+        events: list[ev.HookRan] = []
+        for event, payload in stages:
+            results, ran = await self._run(origin, event, payload)
+            events += ran
+            if text := results.feedback():
+                feedback.append(text)
+            if stop is None:
+                stop = results.stop_reason
+        return CallFeedback(feedback="\n".join(feedback), stop_reason=stop), events
+
+    async def on_stop(self, origin: HookOrigin, *, stop_hook_active: bool,
+                      final_text: str) -> tuple[StopVerdict, list[ev.HookRan]]:
+        results, events = await self._run(origin, "on_stop", {"stop_hook_active": stop_hook_active,
+                                                               "final_text": final_text})
+        if results.stop_reason is not None:
+            return StopVerdict("stop", results.stop_reason), events
+        if results.blocked:
+            return StopVerdict("continue", results.reason), events
+        return StopVerdict(), events
+
+    async def on_model_error(self, origin: HookOrigin, error: str) -> list[ev.HookRan]:
+        """請求因模型呼叫失敗而結束：on_error（source="model"），只通知。"""
+        _, events = await self._run(origin, "on_error", {"source": "model", "tool_name": "", "error": error})
+        return events
+
+    # ---- 執行 -------------------------------------------------------------------
+
+    async def _run(self, origin: HookOrigin, event: HookEvent,
+                   payload: dict[str, Any]) -> tuple[HookResults, list[ev.HookRan]]:
+        specs = [s for s in self.specs if s.event == event and s.matches(payload.get("tool_name"))]
+        if not specs:
+            return HookResults(), []
+        full = {"session_id": getattr(origin.session, "id", ""),
+                "transcript_path": str(getattr(origin.session, "path", "")),
+                "cwd": str(self.workdir), "hook_event_name": event, "agent_name": origin.agent_name,
+                "depth": origin.depth, **payload}
+        with judge_scope(origin.session, origin.agent_name):   # prompt hook 的模型呼叫記進這個對話的 trace
+            runs = await asyncio.gather(*(self._run_one(s, full) for s in specs))
+        results = HookResults(list(runs))
+        return results, _ran_events(results, event, origin.agent_name)
+
+    async def _run_one(self, spec: HookSpec, payload: dict[str, Any]) -> HookRun:
         t0 = time.monotonic()
         kind = "python" if spec.func is not None else spec.kind
         executor = EXECUTORS.get(kind)
@@ -390,10 +469,10 @@ class HookManager:
             outcome, code = HookOutcome(error=f"{type(e).__name__}: {e}"), None
         return HookRun(spec, outcome, code, int((time.monotonic() - t0) * 1000))
 
-    async def _run_command(self, spec: HookSpec, payload: dict) -> tuple[HookOutcome, int | None]:
-        env = {**child_env(), "PENNA_PROJECT_DIR": str(self.project_dir), "AGENT_PROJECT_DIR": str(self.project_dir)}
+    async def _run_command(self, spec: HookSpec, payload: dict[str, Any]) -> tuple[HookOutcome, int | None]:
+        env = {**child_env(), "PENNA_PROJECT_DIR": str(self.workdir), "AGENT_PROJECT_DIR": str(self.workdir)}
         try:
-            proc, tree = await spawn(spec.command, self.project_dir, stdin_pipe=True, separate_stderr=True, env=env)
+            proc, tree = await spawn(spec.command or "", self.workdir, stdin_pipe=True, separate_stderr=True, env=env)
         except OSError as e:
             return HookOutcome(error=f"無法執行：{e}"), None
         # 用 ASCII 跳脫：Windows 上的 hook 程式常以 cp950 讀 stdin，非 ASCII 字元會解碼失敗
@@ -405,37 +484,40 @@ class HookManager:
 
 
 # ---- 執行類型登錄表 -----------------------------------------------------------
-# 每個執行器回傳 (HookOutcome, exit_code)；非 command 類型成功是 0、錯誤是 None（與 Python hook 相同）。
+# 每個執行器回傳 (HookOutcome, exit_code)；非 command 類型成功是 0、錯誤是 None。
 
-Executor = Callable[[HookManager, HookSpec, dict], Awaitable[tuple[HookOutcome, int | None]]]
+Executor = Callable[[HookDispatcher, HookSpec, dict[str, Any]], Awaitable[tuple[HookOutcome, int | None]]]
 
 
 def _with_code(outcome: HookOutcome) -> tuple[HookOutcome, int | None]:
     return outcome, (None if outcome.error else 0)
 
 
-async def _await_runner(result: Any, timeout: int) -> Any:
-    return await asyncio.wait_for(result, timeout) if inspect.isawaitable(result) else result
-
-
-async def _call_in_daemon_thread(func: Callable[[dict], Any], payload: dict, timeout: float) -> Any:
+async def _call_in_daemon_thread(func: Callable[[dict[str, Any]], Any], payload: dict[str, Any],
+                                 timeout: float) -> Any:
     """在 daemon 執行緒跑同步函式，最多等 timeout 秒。卡住的函式會被放棄：daemon 執行緒不會擋住行程結束
     （預設 executor 的執行緒會在 asyncio.run 結束時被 join）。"""
     loop = asyncio.get_running_loop()
-    fut: asyncio.Future = loop.create_future()
+    fut: asyncio.Future[Any] = loop.create_future()
     context = contextvars.copy_context()
 
     def settle(value: Any, error: BaseException | None) -> None:
-        if not fut.done():
-            fut.set_exception(error) if error is not None else fut.set_result(value)
+        if fut.done():
+            return
+        if error is not None:
+            fut.set_exception(error)
+        else:
+            fut.set_result(value)
 
     def target() -> None:
+        value: Any = None
+        error: BaseException | None = None
         try:
-            value, error = context.run(func, payload), None
+            value = context.run(func, payload)
         except Exception as e:  # noqa: BLE001  錯誤照常交給呼叫端
-            value, error = None, e
+            error = e
         except BaseException as e:  # noqa: BLE001  SystemExit 這類不能放進 Future
-            value, error = None, RuntimeError(f"{type(e).__name__}: {e}")
+            error = RuntimeError(f"{type(e).__name__}: {e}")
         try:
             loop.call_soon_threadsafe(settle, value, error)
         except RuntimeError:
@@ -445,16 +527,15 @@ async def _call_in_daemon_thread(func: Callable[[dict], Any], payload: dict, tim
     return await asyncio.wait_for(fut, timeout)
 
 
-async def _run_python(manager: HookManager, spec: HookSpec, payload: dict) -> tuple[HookOutcome, int | None]:
-    """Python hook 也有逾時（spec.timeout）：非同步函式用 wait_for；同步函式在 daemon 執行緒跑，
+async def _run_python(manager: HookDispatcher, spec: HookSpec,
+                      payload: dict[str, Any]) -> tuple[HookOutcome, int | None]:
+    """Python hook 也有逾時：非同步函式用 wait_for；同步函式在 daemon 執行緒跑，
     因為卡在事件迴圈執行緒上的同步函式，wait_for 救不了。逾時由 _run_one 轉成錯誤。"""
     if spec.func is None:
         return HookOutcome(error="Python hook 沒有函式"), None
     deadline = time.monotonic() + spec.timeout
-    if inspect.iscoroutinefunction(spec.func):
-        res = spec.func(payload)
-    else:
-        res = await _call_in_daemon_thread(spec.func, payload, spec.timeout)
+    res = spec.func(payload) if inspect.iscoroutinefunction(spec.func) else \
+        await _call_in_daemon_thread(spec.func, payload, spec.timeout)
     if inspect.isawaitable(res):
         res = await asyncio.wait_for(res, max(0.0, deadline - time.monotonic()))
     return _coerce(res), 0
@@ -466,26 +547,17 @@ async def ask_model(model: Any, prompt: str, on_usage: Callable[[ev.Usage], None
     return await ev.stream_text(traced_judge(model, "hook_prompt").stream(messages, []), on_usage)
 
 
-async def _run_prompt(manager: HookManager, spec: HookSpec, payload: dict) -> tuple[HookOutcome, int | None]:
+async def _run_prompt(manager: HookDispatcher, spec: HookSpec,
+                      payload: dict[str, Any]) -> tuple[HookOutcome, int | None]:
+    if manager.prompt_runner is None:
+        return HookOutcome(error="prompt hook 沒有可用的模型，已略過"), None
     prompt = hook_prompt(str(spec.config["prompt"]), payload)
-    if manager.prompt_runner is not None:
-        reply = await _await_runner(manager.prompt_runner(prompt, payload), spec.timeout)
-    elif manager.model is not None:
-        reply = await asyncio.wait_for(ask_model(manager.model, prompt), spec.timeout)
-    else:
-        return HookOutcome(error="prompt hook 沒有可用的 prompt_runner 或 model，已略過"), None
+    reply = await asyncio.wait_for(manager.prompt_runner(prompt), spec.timeout)
     return _with_code(decision_outcome(spec.event, reply))
 
 
-async def _run_agent(manager: HookManager, spec: HookSpec, payload: dict) -> tuple[HookOutcome, int | None]:
-    if manager.agent_runner is None:
-        return HookOutcome(error="agent hook 沒有設定 agent_runner，已略過"), None
-    prompt = hook_prompt(str(spec.config["prompt"]), payload)
-    reply = await _await_runner(manager.agent_runner(prompt, payload, _max_turns(spec.config)), spec.timeout)
-    return _with_code(decision_outcome(spec.event, reply))
-
-
-async def _run_http(manager: HookManager, spec: HookSpec, payload: dict) -> tuple[HookOutcome, int | None]:
+async def _run_http(manager: HookDispatcher, spec: HookSpec,
+                    payload: dict[str, Any]) -> tuple[HookOutcome, int | None]:
     headers = {str(k): str(v) for k, v in (spec.config.get("headers") or {}).items()}
     try:
         async with httpx.AsyncClient(timeout=spec.timeout, transport=manager.http_transport) as client:
@@ -501,8 +573,7 @@ async def _run_http(manager: HookManager, spec: HookSpec, payload: dict) -> tupl
 
 EXECUTORS: dict[str, Executor] = {
     "python": _run_python,
-    "command": HookManager._run_command,
+    "command": HookDispatcher._run_command,
     "prompt": _run_prompt,
-    "agent": _run_agent,
     "http": _run_http,
 }

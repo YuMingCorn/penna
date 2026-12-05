@@ -3,7 +3,7 @@
 三層：
   1. 估計上下文 ≥ clear_at：把較舊的工具輸出換成一行佔位字（最近 keep_tool_results 筆保留；
      Skill 載入的全文與 AskUser 的回答不清，見 KEPT_TOOLS）
-  2. 估計上下文 ≥ summarize_at：先跑 PreCompact hooks，再請模型摘要較早的對話，
+  2. 估計上下文 ≥ summarize_at：請模型摘要較早的對話，
      之後的對話帶「摘要（含原始紀錄的路徑）+ 最近幾輪 + 目前的請求」。最近幾輪以完整輪次切段，
      只有一則 user 訊息的長任務也會保留最近的工具呼叫；摘要失敗時最近幾輪仍在。
      每個 Skill 的最新全文與每一筆 AskUser 的問答原文放進摘要標頭的 <kept-context>（collect_kept、kept_context）

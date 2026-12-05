@@ -30,16 +30,15 @@ from ..context.project import ProjectContext
 from ..cli.history import DEFAULT_HISTORY_SIZE, make_history
 from ..cli.input_layer import Choice, InputRouter
 from ..task.store import TaskStore
-from ..task.team import Team
 from ..task.worktree import WorktreeManager
 from ..tools.browser import BrowserSession, PlaywrightBackend
 from ..context.config import (PROFILE_NAMES, PROFILE_REGISTRY, Config, apply_config_overrides, apply_model_profile,
                               compaction_for, env_bool, env_explicit_profile_fields, init_user_env, load_env,
                               normalize_base_url, profile_guards)
 from ..context.state import STATE, reset_state
-from ..runtime.loop import AgentContext, PermissionResult, query, session_end, session_start
+from ..runtime.loop import AgentContext, PermissionResult, query
 from ..model.client import OpenAIModel
-from ..permission.engine import MODES, MODE_ALIASES, PermissionEngine, normalize_mode
+from ..permission.engine import PermissionEngine, normalize_mode
 from ..permission.trust import (Trust, TrustDecision, TrustStore, WorkspaceRiskSummary, scan_workspace_risks,
                                 without_project_dotenv)
 from ..cli.render import STOP_LABELS, JsonOutput, Renderer, fmt_args, safe, status_line, task_status_bits
@@ -198,11 +197,11 @@ def build(args: argparse.Namespace, console: Console) -> tuple[AgentContext, Ses
     if cfg.browser:
         ctx.use_browser(BrowserSession(PlaywrightBackend(headless=cfg.browser_headless)))
     ctx.hooks.load_settings(settings.hooks)
-    from ..runtime.checks import EDIT_TOOLS_MATCHER, edit_check_hook, edit_check_timeout, parse_checks
+    from ..runtime.checks import edit_check_hook, edit_check_timeout, parse_checks
 
     checks, check_errors = parse_checks(settings.post_edit_checks)
     if checks:
-        ctx.hooks.add("PostToolUse", edit_check_hook(checks, cfg.workdir), matcher=EDIT_TOOLS_MATCHER,
+        ctx.hooks.add("after_edit", edit_check_hook(checks, cfg.workdir),
                       timeout=edit_check_timeout(checks))
     for err in [*ctx.hooks.errors, *check_errors]:
         console.print(Text(f"hook 設定錯誤：{err}", style="red"))
@@ -281,29 +280,6 @@ class RequestInterrupter:
             restore()
 
 
-async def wait_prompt_or_mail(router: InputRouter, team: Team | None) -> tuple[str, str | None]:
-    """等使用者輸入或 lead 的信箱（誰先來處理誰）。回傳 ("line", 文字) 或 ("mail", None)。"""
-    getter = asyncio.ensure_future(router.next_prompt())
-    waits = {getter}
-    mail = None
-    if team is not None:
-        mail = asyncio.ensure_future(team.mailbox("lead").wait())
-        waits.add(mail)
-    try:
-        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
-    except BaseException:
-        for t in waits:
-            t.cancel()
-        raise
-    if getter.done():
-        if mail is not None:
-            mail.cancel()
-        return "line", getter.result()   # EOFError 會在這裡拋出
-    # 信先到：主提示要真的關掉（不只取消 task），否則它和接著開的輸入框會搶鍵盤。剛好送出的那一行照常處理，信留到下一輪
-    line = await router.close_idle_prompt(getter)
-    return ("line", line) if line is not None else ("mail", None)
-
-
 CYCLE_MODES = ("default", "acceptEdits", "plan")
 
 
@@ -336,8 +312,6 @@ def open_screen(workdir: Path, history_size: int = DEFAULT_HISTORY_SIZE):
                       history=make_history(history_size))
 
 
-LEAD_WAKE_PROMPT = ("(Mail from teammates arrived above while you were idle. Handle it: reply with SendMessage "
-                    "if needed, and tell the user briefly what happened.)")
 
 
 def setup_windows_console() -> None:
@@ -569,7 +543,6 @@ async def amain(argv=None) -> int:
     renderer = Renderer(console, show_thinking=cfg.show_thinking, window=lambda: effective_window(ctx, cfg),
                         context_fn=lambda: context_estimate(ctx, session))
     renderer.on_event = lambda e: track_state(e, lambda: effective_window(ctx, cfg))
-    team = None
     interrupter = RequestInterrupter()
     router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=ctx.workdir,
                          history_size=cfg.history_size)
@@ -587,12 +560,9 @@ async def amain(argv=None) -> int:
         for note in window_warnings(ctx):
             console.print(Text(note, style="yellow"))
 
-        source = "resume" if (args.resume or args.cont) else "startup"
         if args.web:
             if getattr(ctx, "mcp", None) is not None and ctx.mcp.configs:
                 await ctx.mcp.start_all(ctx.tools)
-            for e in await session_start(ctx, session, source):
-                renderer.handle(e)
             from .web import serve
             return await serve(ctx, session, console, port=args.port, open_browser=not args.no_browser)
         if args.prompt:
@@ -604,8 +574,6 @@ async def amain(argv=None) -> int:
                 console.print(Text(f"無法讀取 skill：{e}", style="red"))
                 return 1
             out = JsonOutput(args.output_format == "stream-json", session.id) if json_out else renderer
-            for e in await session_start(ctx, session, source):
-                out.handle(e)
             done = await run_once(prompt, ctx, session, out, None)
             warn_trace_failure(session, console)
             return 0 if done and done.stop_reason == "end_turn" else 1
@@ -630,8 +598,6 @@ async def amain(argv=None) -> int:
             for s in statuses:
                 if not s.connected and s.error != "disabled":
                     console.print(Text(f"· MCP 伺服器 {s.name} 連線失敗：{s.error}", style="yellow"))
-        for e in await session_start(ctx, session, source):
-            renderer.handle(e)
         if router.fallback_notice:
             console.print(Text(f"· {router.fallback_notice}", style="dim"))
         router.start()
@@ -643,12 +609,9 @@ async def amain(argv=None) -> int:
         renderer.status_sink = router.take_status   # 請求執行中，狀態列改畫在輸入框底下的工具列
         router.on_status_flush = renderer.print_status
         can_use_tool = make_permission_prompt(console, renderer, router, prompt_lock)
-        ctx.ask_user = make_user_asker(console, renderer, router, prompt_lock)   # 前景子 agent 在建立時複製它；背景子 agent 與團隊成員會把它拿掉
-        if cfg.team:
-            team = Team(ctx, session, can_use_tool, max_members=cfg.team_max_members, on_event=renderer.handle)
-            ctx.use_team(team)
-        app = App(console=console, ctx=ctx, session=session, renderer=renderer, cfg=cfg, team=team, input_layer=router)
-        # 只有 lead 掛中途指示：成員與子 agent 的 ctx 各自建立，不共用這個佇列。
+        ctx.ask_user = make_user_asker(console, renderer, router, prompt_lock)   # 前景子 agent 在建立時複製它；背景子 agent 會把它拿掉
+        app = App(console=console, ctx=ctx, session=session, renderer=renderer, cfg=cfg, input_layer=router)
+        # 只有 lead 掛中途指示：子 agent 的 ctx 各自建立，不共用這個佇列。
         ctx.steer = router.drain_steer
 
         interactive_tty = screen is not None or sys.stdin.isatty()
@@ -754,13 +717,9 @@ async def amain(argv=None) -> int:
             if not router.is_interactive_tty:
                 console.print("\n[bold]>[/bold] ", end="")
             try:
-                kind, line = await wait_prompt_or_mail(router, team)
+                line = await router.next_prompt()
             except EOFError:
                 break
-            if kind == "mail":
-                console.print()
-                console.print(Text(f"· 收到團隊成員的信（{team.mailbox('lead').pending()} 封），lead 處理中", style="blue dim"))
-                line = LEAD_WAKE_PROMPT
             line = line.strip()
             if not line:
                 continue
@@ -788,19 +747,11 @@ async def amain(argv=None) -> int:
         interrupter.release()
         # 收尾步驟各自獨立：前一步丟例外或被取消，後面的仍要跑完；全螢幕最後關，收尾訊息才進得了對話紀錄
         try:
-            if team is not None:
-                await team.shutdown()
+            await ctx.aclose()
         finally:
-            try:
-                for e in await session_end(ctx, session, "exit"):
-                    renderer.handle(e)
-            finally:
-                try:
-                    await ctx.aclose()
-                finally:
-                    if screen_task is not None:
-                        screen.close()
-                        await screen_task
+            if screen_task is not None:
+                screen.close()
+                await screen_task
     return 0
 
 

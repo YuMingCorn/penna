@@ -254,7 +254,7 @@ def make_app(tmp_path, mode="default"):
     ctx.use_tasks(TaskStore.for_workdir(tmp_path, "test"), 0)
     console = Console(force_terminal=False, width=120, file=io.StringIO())
     app = App(console=console, ctx=ctx, session=Session.create(tmp_path, persist=False),
-              renderer=Renderer(console), cfg=None, team=None)
+              renderer=Renderer(console), cfg=None)
     return app, console
 
 

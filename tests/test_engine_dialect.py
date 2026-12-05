@@ -355,7 +355,7 @@ async def run_startup(tmp_path, monkeypatch, capsys, routes, **env) -> str:
                 "AGENT_MAX_CONCURRENT_MODEL_CALLS"):
         monkeypatch.delenv(key, raising=False)
     for key, val in {"OPENAI_BASE_URL": OLLAMA_URL, "AGENT_MODEL": "qwen3:8b", "AGENT_BROWSER": "0",
-                     "AGENT_TEAM": "0", **env}.items():
+                     **env}.items():
         monkeypatch.setenv(key, val)
     for key in ("USERPROFILE", "HOME"):
         monkeypatch.setenv(key, str(tmp_path / "home"))

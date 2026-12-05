@@ -58,7 +58,6 @@ def test_model_pool_role_routing_and_independent_semaphores():
     assert pool.for_role("subagent") is pool.for_node("edge")
     assert pool.for_role("classifier") is pool.for_node("edge")
     assert pool.for_role("compact") is pool.for_node("edge")
-    assert pool.for_role("teammate") is pool.for_node("main")
     assert pool.for_tier("low") is pool.for_node("edge")
     assert pool.for_node("main").semaphore is not pool.for_node("edge").semaphore
 

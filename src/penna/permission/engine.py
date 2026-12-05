@@ -20,7 +20,7 @@ Bash 複合指令（&& ; | ||）會拆段：deny/ask 任一段命中即生效，
   bypassPermissions  一切允許、不詢問（deny 規則與硬拒絕清單仍生效）；僅內部／測試用
   dontAsk            全部允許、不提示使用者，但每次仍發出 PermissionDecision 記錄
   auto               本來要詢問的呼叫交給對話分類器（LLM）決定；失敗或回 ASK 就退回詢問
-規則層永遠優先於模式；建立團隊成員與合併 worktree（NO_ALWAYS_KINDS）在任何模式下都要使用者親自確認。
+規則層永遠優先於模式；合併 worktree（NO_ALWAYS_KINDS）在任何模式下都要使用者親自確認。
 讀取 .env 或 .env.*（Read／Grep 指向它，或 Bash 指令提到它；.env.example、.env.sample、.env.template 除外）
 和修改受保護的檔案一樣：「一律允許」與 auto 分類器都不涵蓋，bypassPermissions 與 dontAsk 照舊放行。
 寫入或刪除使用者層級記憶（Memory 的 scope=user，所有專案共用）同樣如此；這類呼叫由工具的 guard_reason 指定。
@@ -60,7 +60,7 @@ from .bash_policy import (
 )
 
 Verdict = Literal["allow", "ask", "deny"]
-NO_ALWAYS_KINDS = {"team", "git_merge"}
+NO_ALWAYS_KINDS = {"git_merge"}
 MODES = ("default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto")
 MODE_ALIASES = {"bypass": "bypassPermissions"}
 MODE_LABELS: dict[str, str] = {
@@ -457,7 +457,7 @@ class PermissionEngine:
 
     def _protected(self, tool: Tool, args: dict) -> bool:
         """改了會改變 penna 自己的行為或之後會執行的檔案：.agent/（設定、記住的 Bash 規則、信任、MCP、skills、
-        記憶、對話紀錄、團隊信箱與任務都會被 penna 讀回來）、任何 .git（hooks、gitlink）、.env、專案說明檔。
+        記憶、對話紀錄與任務都會被 penna 讀回來）、任何 .git（hooks、gitlink）、.env、專案說明檔。
         .agent/ 底下只有 worktrees/（worktree 任務在裡面改檔）與 plans/ 是一般檔案；新的子資料夾預設受保護。
         工作資料夾外看兩處：git repo 根（從子資料夾啟動時，專案記憶與 .agent/ 設定在那裡，見 context/project.py
         memory_root）、家目錄的 ~/.agent/（使用者層級的設定、記憶、skills、AGENTS.md），以及使用者設定資料夾
@@ -553,7 +553,7 @@ class PermissionEngine:
         return d
 
     def _dont_ask(self, tool: Tool, args: dict) -> Decision:
-        """dontAsk：不詢問，但建立團隊成員／合併 worktree 仍要使用者親自確認。"""
+        """dontAsk：不詢問，但合併 worktree 仍要使用者親自確認。"""
         if tool.kind in NO_ALWAYS_KINDS:
             return self._default(tool, args)
         d = self._default(tool, args)
@@ -620,8 +620,6 @@ class PermissionEngine:
             if tool.is_read_only(args):
                 return Decision("allow", "", "default")
             return Decision("ask", f"瀏覽器 {args.get('action')} {self._host(tool, args) or ''}".rstrip(), "default")
-        if tool.kind == "team":
-            return Decision("ask", f"建立團隊成員 {args.get('name') or ''}".rstrip(), "default")
         if tool.kind == "git_merge":
             return Decision("ask", f"合併任務 #{str(args.get('taskId', '')).lstrip('#')} 的 worktree 到主目錄", "default")
         if tool.is_read_only(args):

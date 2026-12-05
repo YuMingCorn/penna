@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 
 from penna.runtime import events as ev
-from penna.runtime.hooks import HookOutcome
 from penna.runtime.loop import AgentContext, PermissionResult, query
 from penna.permission.engine import PermissionEngine
 from penna.context.session import Session
@@ -133,18 +132,6 @@ async def test_task_tools_no_permission_and_events(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_task_completed_hook_can_block(tmp_path):
-    model = FakeModel(call("TaskCreate", {"subject": "修 bug"}, "c1"),
-                      call("TaskUpdate", {"taskId": "1", "status": "completed"}, "c2"), text("ok"))
-    ctx, s = make(tmp_path, model)
-    ctx.hooks.add("TaskCompleted", lambda p: HookOutcome(block=True, reason=f"#{p['task_id']} 還沒有測試"))
-    events = await collect(query("x", ctx=ctx, session=s))
-    assert "#1 還沒有測試" in of(events, ev.ToolResult)[1].content
-    assert ctx.tasks.get("1").status == "in_progress"
-    assert [e.event for e in of(events, ev.HookRan) if e.event == "TaskCompleted"] == ["TaskCompleted"]
-
-
-@pytest.mark.asyncio
 async def test_task_reminder_after_three_turns(tmp_path):
     turns = [call("TaskCreate", {"subject": "a"}, "c0")] + \
             [call("Glob", {"pattern": "*"}, f"c{i}") for i in range(1, 5)] + [text("ok")]
@@ -199,7 +186,7 @@ async def test_subagent_permission_goes_through_parent_callback(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_parallel_subagents_and_subagent_stop_hook(tmp_path):
+async def test_parallel_subagents_and_on_stop_hook_for_every_agent(tmp_path):
     import time as _t
 
     class SlowFake(FakeModel):
@@ -214,13 +201,12 @@ async def test_parallel_subagents_and_subagent_stop_hook(tmp_path):
                      text("報告"), text("報告"), text("總結"))
     ctx, s = make(tmp_path, model)
     stops = []
-    ctx.hooks.add("SubagentStop", lambda p: stops.append(p["session_id"]))
-    ctx.hooks.add("Stop", lambda p: stops.append("lead"))
+    ctx.hooks.add("on_stop", lambda p: stops.append(p["agent_name"]))
     t0 = _t.monotonic()
     events = await collect(query("x", ctx=ctx, session=s))
     assert _t.monotonic() - t0 < 1.1           # 兩個子 agent 並行（依序會超過 1.2 秒）
     assert sorted(e.name for e in of(events, ev.SubagentFinished)) == ["sub1", "sub2"]
-    assert len(stops) == 3 and stops[-1] == "lead"
+    assert sorted(stops[:2]) == ["sub1", "sub2"] and stops[-1] == "lead"   # 子 agent 各跑一次 on_stop，lead 最後
 
 
 @pytest.mark.asyncio

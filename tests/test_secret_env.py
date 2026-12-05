@@ -107,8 +107,8 @@ async def test_hook_command_env_drops_dotenv_secrets(dotenv_loaded, monkeypatch)
         raise OSError("stop here")
 
     monkeypatch.setattr(hooks, "spawn", fake_spawn)
-    mgr = hooks.HookManager(workdir=dotenv_loaded)
-    spec = mgr.add_command("PreToolUse", "true")
+    mgr = hooks.HookDispatcher(workdir=dotenv_loaded)
+    spec = mgr.add_hook("before_tool", {"type": "command", "command": "true"})
     outcome, _ = await mgr._run_command(spec, {})
     assert "stop here" in outcome.error
     assert SECRET not in seen and seen[PLAIN] == "visible-value"

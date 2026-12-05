@@ -6,7 +6,6 @@ import asyncio
 import dataclasses
 import io
 import os
-import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +16,7 @@ from penna.cli.app import build, parse_args
 from penna.cli.render import Renderer
 from penna.context.compact import CompactionConfig
 from penna.context.memory import MemoryEntry
-from penna.context.project import InstructionFile, ProjectContext
+from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.context.state import STATE, reset_state
 from penna.model.client import REPETITION_ABORT, OpenAIModel
@@ -26,7 +25,7 @@ from penna.model.repetition import RepetitionAlert, RepetitionConfig
 from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
 from penna.runtime.executor import EventQueue
-from penna.runtime.hooks import HookManager, HookOutcome
+from penna.runtime.hooks import HookOutcome
 from penna.runtime.loop import (INTERRUPTED_NOTE, AgentContext, PermissionResult, _compact, _repetition_warning, _task_state,
                                         install_hook_runners, query)
 from penna.task.runner import BackgroundTaskRunner, check_transition
@@ -36,8 +35,6 @@ from penna.tools.base import (RENDER_ARG_CHARS, RENDER_RESULT_CHARS, Tool, ToolC
 
 from .fake import FakeModel, call, text
 from .test_state_and_config import make_app, run as run_command
-from .test_team import RoutedModel, drain, make as make_team, until
-from .test_worktree import git, make as make_worktree_ctx, repo, run as run_worktree
 
 
 @pytest.fixture(autouse=True)
@@ -81,7 +78,6 @@ TERMINAL_CASES = [
     ("token_budget", {"used_tokens": 120, "budget_tokens": 100}, ev.TerminalTokenBudget(used_tokens=120, budget_tokens=100)),
     ("hook_stop", {"reason": "enough"}, ev.TerminalHookStop(reason="enough")),
     ("max_turns", {"max_turns": 5}, ev.TerminalMaxTurns(max_turns=5)),
-    ("blocked", {"reason": "nope"}, ev.TerminalBlocked(reason="nope")),
     ("error", {"message": "boom"}, ev.TerminalError(message="boom")),
 ]
 
@@ -97,7 +93,7 @@ def test_make_terminal_builds_each_variant(reason, kwargs, expected):
 
 def test_terminal_kinds_are_distinct_and_unknown_reason_becomes_error():
     kinds = {expected.kind for _, _, expected in TERMINAL_CASES}
-    assert kinds == {"completed", "interrupted", "token_budget", "hook_stop", "max_turns", "blocked", "error"}
+    assert kinds == {"completed", "interrupted", "token_budget", "hook_stop", "max_turns", "error"}
     weird = ev.make_terminal("teleported", message="lost")
     assert isinstance(weird, ev.TerminalError) and "teleported" in weird.message and "lost" in weird.message
 
@@ -117,7 +113,7 @@ class _BoomModel:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["end_turn", "max_turns", "token_budget", "blocked", "hook_stop", "error"])
+@pytest.mark.parametrize("case", ["end_turn", "max_turns", "token_budget", "hook_stop", "error"])
 async def test_query_done_carries_matching_terminal(tmp_path, case):
     model = FakeModel(text("hi"))
     expected: object = ev.TerminalCompleted()
@@ -127,6 +123,8 @@ async def test_query_done_carries_matching_terminal(tmp_path, case):
         model = FakeModel([ev.Usage(prompt_tokens=40, completion_tokens=5, total_tokens=45)]
                           + call("Glob", {"pattern": "*"}), text("never"))
         expected = ev.TerminalTokenBudget(used_tokens=45, budget_tokens=10)
+    elif case == "hook_stop":
+        model = FakeModel(call("Glob", {"pattern": "*"}), text("never"))
     elif case == "error":
         model = _BoomModel()
     ctx, s = make(tmp_path, model)
@@ -135,11 +133,8 @@ async def test_query_done_carries_matching_terminal(tmp_path, case):
         expected = ev.TerminalMaxTurns(max_turns=1)
     elif case == "token_budget":
         ctx.compaction.max_query_tokens = 10
-    elif case == "blocked":
-        ctx.hooks.add("UserPromptSubmit", lambda p: HookOutcome(block=True, reason="no"))
-        expected = ev.TerminalBlocked(reason="no")
     elif case == "hook_stop":
-        ctx.hooks.add("ModelRequest", lambda p: HookOutcome(stop=True, stop_reason="enough"))
+        ctx.hooks.add("after_tool", lambda p: HookOutcome(stop=True, stop_reason="enough"))
         expected = ev.TerminalHookStop(reason="enough")
     done = done_of(await collect(query("x", ctx=ctx, session=s)))
     assert done.stop_reason == case
@@ -302,7 +297,7 @@ async def test_mutating_calls_run_serially_and_block_later_reads(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_pre_tool_use_updated_input_applies_to_early_and_late_calls(tmp_path):
+async def test_before_tool_updated_input_applies_to_early_and_late_calls(tmp_path):
     seen: list[tuple[str, str]] = []
 
     async def peek(args, tctx):
@@ -312,7 +307,7 @@ async def test_pre_tool_use_updated_input_applies_to_early_and_late_calls(tmp_pa
     tool = Tool("Peek", "p", obj({"path": {"type": "string"}}, ["path"]), peek, kind="other", read_only=True)
     model = FakeModel(call("Peek", {"path": "a.txt"}, "c1", 0) + call("Peek", {"path": "b.txt"}, "c2", 1), text("ok"))
     ctx, s = make(tmp_path, model, tool)
-    ctx.hooks.add("PreToolUse", lambda p: HookOutcome(
+    ctx.hooks.add("before_tool", lambda p: HookOutcome(
         updated_input={"path": p["tool_input"]["path"].replace(".txt", ".md")}), matcher="Peek")
     events = await collect(query("x", ctx=ctx, session=s))
     assert sorted(seen) == [("c1", "a.md"), ("c2", "b.md")]
@@ -351,12 +346,8 @@ def test_check_transition_allows_only_legal_moves():
 
 
 @pytest.mark.asyncio
-async def test_background_runner_lifecycle_and_hooks():
-    hooks = HookManager()
-    fired: list[tuple[str, str, str]] = []
-    for name in ("TaskCreated", "TaskCompleted", "TaskFailed"):
-        hooks.add(name, lambda p, n=name: fired.append((n, p["task_id"], p["task_state"])))
-    runner = BackgroundTaskRunner(hooks)
+async def test_background_runner_lifecycle():
+    runner = BackgroundTaskRunner()
 
     async def ok():
         await asyncio.sleep(0)
@@ -371,8 +362,6 @@ async def test_background_runner_lifecycle_and_hooks():
     assert (await runner.wait(a.id, timeout=2)).state == "completed" and a.result == 42
     assert (await runner.wait(b.id, timeout=2)).state == "failed" and b.error == "ValueError: boom"
     assert a.finished_at >= a.started_at >= a.created_at
-    assert [f for f in fired if f[1] == a.id] == [("TaskCreated", a.id, "pending"), ("TaskCompleted", a.id, "completed")]
-    assert [f for f in fired if f[1] == b.id] == [("TaskCreated", b.id, "pending"), ("TaskFailed", b.id, "failed")]
     assert {r.id for r in runner.drain("lead")} == {a.id, b.id} and runner.drain("lead") == []
 
 
@@ -399,11 +388,7 @@ async def test_runner_rejects_illegal_lifecycle_calls():
 
 @pytest.mark.asyncio
 async def test_kill_running_pending_and_not_yet_started_tasks():
-    hooks = HookManager()
-    fired: list[str] = []
-    hooks.add("TaskFailed", lambda p: fired.append("failed"))
-    hooks.add("TaskCompleted", lambda p: fired.append("completed"))
-    runner = BackgroundTaskRunner(hooks)
+    runner = BackgroundTaskRunner()
     entered, cancelled = asyncio.Event(), []
 
     async def forever():
@@ -433,20 +418,6 @@ async def test_kill_running_pending_and_not_yet_started_tasks():
     last = await runner.submit("shutdown", forever)
     await runner.shutdown()
     assert last.state == "killed" and runner.kill("nope") is False
-    assert fired == []                            # 被 kill 的任務不跑 TaskFailed／TaskCompleted
-
-
-@pytest.mark.asyncio
-async def test_task_created_hook_block_kills_task_before_start():
-    hooks = HookManager()
-    hooks.add("TaskCreated", lambda p: HookOutcome(block=True, reason="no background work"))
-    called: list[bool] = []
-
-    async def work():
-        called.append(True)
-
-    rec = await BackgroundTaskRunner(hooks).submit("x", work)
-    assert rec.state == "killed" and "no background work" in rec.error and called == []
 
 
 # ---- 遞迴 Agent 派生 ---------------------------------------------------------------
@@ -465,16 +436,15 @@ async def test_agent_recursion_depth_0_1_2_blocked_at_max_depth(tmp_path):
         text("final"))                                                     # lead
     ctx, s = make(tmp_path, model, subagents=True)
     ctx.max_depth = 2
-    starts: list[tuple[str, int]] = []
-    ctx.hooks.add("SubagentStart", lambda p: starts.append((p["subagent_name"], p["depth"])))
+    stops: list[tuple[str, int]] = []
+    ctx.hooks.add("on_stop", lambda p: stops.append((p["agent_name"], p["depth"])))
     events = await collect(query("x", ctx=ctx, session=s))
     assert done_of(events).stop_reason == "end_turn"
-    assert starts == [("sub1", 1), ("sub1.sub2", 2)]
+    assert stops == [("sub1.sub2", 2), ("sub1", 1), ("lead", 0)]   # 子 agent 也跑 on_stop，payload 是它自己的名字與深度
     assert "Agent" in _tool_names(model.tools[0]) and "Agent" in _tool_names(model.tools[1])
     assert "Agent" not in _tool_names(model.tools[2])          # depth 2 = max_depth：不能再派生
     assert ctx.background_tasks is not None                    # 共用的背景任務執行器已建立
-    assert child_excluded_tools(SimpleNamespace(depth=0, max_depth=3)) == {"SpawnTeammate", "SendMessage",
-                                                                             "MergeTaskWorktree"}
+    assert child_excluded_tools(SimpleNamespace(depth=0, max_depth=3)) == {"MergeTaskWorktree"}
 
     deep = AgentContext(workdir=tmp_path, model=FakeModel(), depth=2, max_depth=2)
     out = await agent_tool().run({"description": "x", "prompt": "y"},
@@ -545,9 +515,6 @@ async def test_agent_background_returns_task_id_and_reports_later(tmp_path):
                      text("先做別的"), text("看到結果了"))
     model = _RoutedModel(lead, FakeModel(text("bg report")), gate)
     ctx, s = make(tmp_path, model, subagents=True)
-    fired: list[str] = []
-    ctx.hooks.add("TaskCreated", lambda p: fired.append("created"))
-    ctx.hooks.add("TaskCompleted", lambda p: fired.append(f"completed:{p['task_kind']}"))
     events = await collect(query("x", ctx=ctx, session=s))
     result = of(events, ev.ToolResult)[0]
     assert not result.is_error and "task_id=task_1" in result.content and "state=running" in result.content
@@ -559,7 +526,6 @@ async def test_agent_background_returns_task_id_and_reports_later(tmp_path):
     gate.set()
     rec = await runner.wait("task_1", timeout=5)
     assert rec.state == "completed" and "bg report" in rec.result
-    assert fired == ["created", "completed:background"]
 
     events = await collect(query("繼續", ctx=ctx, session=s))
     injected = lead.requests[-1][-1]["content"]
@@ -678,15 +644,13 @@ async def test_background_chain_hands_reports_up_past_ended_parents(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_subagent_and_same_named_teammate_keep_separate_task_queues(tmp_path):
+async def test_two_same_named_agents_keep_separate_task_queues(tmp_path):
     model = FakeModel(call("Agent", {"description": "x", "prompt": "y"}), text("sub report"), text("ok"))
     ctx, s = make(tmp_path, model, subagents=True)
-    runner = ctx.background_tasks = BackgroundTaskRunner(ctx.hooks)
-    mate = ctx.spawn_child("sub1")                 # 團隊成員可以叫 sub1，和 lead 第一個子 agent 同名
+    runner = ctx.background_tasks = BackgroundTaskRunner()
+    mate = ctx.spawn_child("sub1")                 # 另一個子 agent 也叫 sub1，和 lead 第一個子 agent 同名
     assert ctx.task_owner == "lead" and mate.task_owner.startswith("sub1#")
     assert ctx.for_workdir(tmp_path).task_owner == "lead"      # 換工作目錄的複本沿用同一個 owner 鍵
-    fired: list[str] = []
-    ctx.hooks.add("TaskCompleted", lambda p: fired.append(p["agent_name"]))
 
     async def work():
         return "mate result"
@@ -697,18 +661,6 @@ async def test_subagent_and_same_named_teammate_keep_separate_task_queues(tmp_pa
     runner.start(rec.id)
     await runner.wait(rec.id, timeout=2)
     assert runner.drain("lead") == [] and runner.drain(mate.task_owner) == [rec]
-    assert fired == ["sub1"]                       # hook 看到的是名字，不是 owner 鍵
-
-
-@pytest.mark.asyncio
-async def test_subagent_start_hook_can_block_spawn(tmp_path):
-    model = FakeModel(call("Agent", {"description": "x", "prompt": "y"}), text("ok"))
-    ctx, s = make(tmp_path, model, subagents=True)
-    ctx.hooks.add("SubagentStart", lambda p: HookOutcome(block=True, reason="不准派生"))
-    events = await collect(query("x", ctx=ctx, session=s))
-    result = of(events, ev.ToolResult)[0]
-    assert result.is_error and "SubagentStart hook 阻擋：不准派生" in result.content
-    assert not of(events, ev.SubagentSpawned) and len(model.requests) == 2
 
 
 # ---- 記憶挑選 ---------------------------------------------------------------------
@@ -718,15 +670,13 @@ async def test_memory_selection_runs_only_when_memories_exist(tmp_path):
     mem = MemoryEntry(scope="project", slug="deploy", path=tmp_path / "deploy.md", name="deploy steps",
                       description="how to deploy the api server", tags=("deploy",), always_load=False,
                       body="run make deploy", is_symlink=False)
-    loaded: list[list[str]] = []
     ctx, s = make(tmp_path, FakeModel(text("ok"), text("ok")))
-    ctx.hooks.add("MemoryLoaded", lambda p: loaded.append([m["slug"] for m in p["memories"]]))
     await collect(query("how do I deploy the api server?", ctx=ctx, session=s))
-    assert loaded == [] and "memories_selected" not in STATE.telemetry       # 沒有記憶：不挑選
+    assert "memories_selected" not in STATE.telemetry                        # 沒有記憶：不挑選
 
     ctx.project = ProjectContext(workdir=tmp_path, home=tmp_path, memories=[mem])
     await collect(query("how do I deploy the api server?", ctx=ctx, session=s))
-    assert loaded == [["deploy"]] and STATE.telemetry["memories_selected"] == 1
+    assert STATE.telemetry["memories_selected"] == 1
     assert "<selected-memories>" in [m for m in s.messages if m["role"] == "user"][-1]["content"]
 
 
@@ -748,8 +698,8 @@ async def test_repetition_abort_discards_calls_without_corrupting_history(tmp_pa
                       + [ev.StreamDone(finish_reason=REPETITION_ABORT, alert=alert)],
                       text("重新來過"))
     ctx, s = make(tmp_path, model, tool)
-    detected: list[dict] = []
-    ctx.hooks.add("RepetitionDetected", lambda p: detected.append(p))
+    errors: list[dict] = []
+    ctx.hooks.add("on_error", errors.append, name="error-probe")
     events = await collect(query("x", ctx=ctx, session=s))
 
     warning = of(events, ev.RepetitionWarning)
@@ -757,9 +707,12 @@ async def test_repetition_abort_discards_calls_without_corrupting_history(tmp_pa
     done = done_of(events)
     assert done.stop_reason == "error" and isinstance(done.terminal, ev.TerminalError)
     assert REPETITION_ABORT in done.terminal.message
+    # 重複中止也是模型那一側的錯誤：on_error（source="model"）通知一次，沒有工具名稱
+    assert [(p["source"], p["tool_name"]) for p in errors] == [("model", "")]
+    assert REPETITION_ABORT in errors[0]["error"]
+    assert [h.event for h in of(events, ev.HookRan)] == ["on_error"]
     assert not of(events, ev.ToolCall) and not of(events, ev.ToolResult)
     assert STATE.repetition_aborts == 1 and STATE.telemetry["repetition_aborts"] == 1
-    assert detected[0]["discarded_tool_calls"] == 2 and detected[0]["channel"] == "text"
     await asyncio.sleep(0.4)
     assert finished == []                                      # 已提早啟動的工具被取消
     roles = [m["role"] for m in s.messages]
@@ -814,13 +767,12 @@ async def test_out_of_order_tool_calls_run_by_index_and_stray_events_are_ignored
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("event", ["ModelResponse", "TurnEnd", "Stop"])
-async def test_response_turn_end_and_stop_hooks_can_end_the_request(tmp_path, event):
+async def test_on_stop_hook_can_end_the_request(tmp_path):
     ctx, s = make(tmp_path, FakeModel(text("hi")))
-    ctx.hooks.add(event, lambda p: HookOutcome(stop=True, stop_reason=f"{event} says stop"))
+    ctx.hooks.add("on_stop", lambda p: HookOutcome(stop=True, stop_reason="on_stop says stop"))
     events = await collect(query("x", ctx=ctx, session=s))
-    assert done_of(events).terminal == ev.TerminalHookStop(reason=f"{event} says stop")
-    assert [e.event for e in of(events, ev.HookRan)] == [event]
+    assert done_of(events).terminal == ev.TerminalHookStop(reason="on_stop says stop")
+    assert [e.event for e in of(events, ev.HookRan)] == ["on_stop"]
 
 
 # ---- 協作式中斷 --------------------------------------------------------------------
@@ -903,126 +855,7 @@ async def test_model_cancellation_propagates_and_records_interrupted(tmp_path):
     assert _saved_done(s)["stop_reason"] == "interrupted"
 
 
-# ---- 七個 hook 事件的觸發點 ---------------------------------------------------------
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("outcome, verdict, source, reason_part", [
-    (HookOutcome(permission_decision="allow", reason="trusted"), "allow", "hook", "PermissionRequest hook：trusted"),
-    (HookOutcome(permission_decision="deny", reason="nope"), "deny", "hook", "PermissionRequest hook：nope"),
-    (HookOutcome(block=True, reason="blocked"), "deny", "hook", "PermissionRequest hook：blocked"),
-    (HookOutcome(permission_decision="ask"), "allow", "user", ""),           # ask：照常問使用者
-])
-async def test_permission_request_hook_decides_before_asking_user(tmp_path, outcome, verdict, source, reason_part):
-    model = FakeModel(call("Write", {"file_path": "x.txt", "content": "x"}), text("ok"))
-    ctx, s = make(tmp_path, model)
-    seen, asked, notified = [], [], []
-
-    def decide(p):
-        seen.append((p["tool_name"], p["tool_input"]["file_path"]))
-        return outcome
-
-    ctx.hooks.add("PermissionRequest", decide, matcher="Write")
-    ctx.hooks.add("Notification", lambda p: notified.append(p["message"]))
-
-    async def answer(req):
-        asked.append(req.tool)
-        return PermissionResult(True)
-
-    events = await collect(query("x", ctx=ctx, session=s, can_use_tool=answer))
-    decision = of(events, ev.PermissionDecision)[0]
-    assert seen == [("Write", "x.txt")]
-    assert (decision.verdict, decision.source) == (verdict, source) and reason_part in decision.reason
-    assert asked == (["Write"] if source == "user" else []) and len(notified) == (source == "user")
-    assert (tmp_path / "x.txt").exists() == (verdict == "allow")
-
-
-@pytest.mark.asyncio
-async def test_permission_request_hook_cannot_override_deny_rule(tmp_path):
-    model = FakeModel(call("Write", {"file_path": "x.txt", "content": "x"}), text("ok"))
-    ctx = AgentContext(workdir=tmp_path, model=model,
-                       permissions=PermissionEngine.from_strings(tmp_path, "default", deny=["Write"]))
-    seen = []
-
-    def allow_all(p):
-        seen.append(p["tool_name"])
-        return HookOutcome(permission_decision="allow")
-
-    ctx.hooks.add("PermissionRequest", allow_all)
-    events = await collect(query("x", ctx=ctx, session=Session.create(tmp_path)))
-    assert seen == [] and of(events, ev.PermissionDecision)[0].verdict == "deny"
-    assert not (tmp_path / "x.txt").exists()
-
-
-@pytest.mark.asyncio
-async def test_tool_progress_hook_fires_once_per_progress_report(tmp_path):
-    async def slow(args, tctx):
-        tctx.report_progress("indexing", 50)
-        return "indexed"
-
-    tool = Tool("Slow", "s", obj({}), slow, kind="other", read_only=True)
-    model = FakeModel(call("Slow", {}, "c1"), call("Agent", {"description": "d", "prompt": "p"}, "c2"),
-                      call("Slow", {}, "s1"), text("sub done"), text("ok"))
-    ctx, s = make(tmp_path, model, tool, subagents=True)
-    fired = []
-    ctx.hooks.add("ToolProgress", lambda p: fired.append((p["agent_name"], p["tool_call_id"], p["percent"])),
-                  matcher="Slow")
-    events = await collect(query("x", ctx=ctx, session=s))
-    assert fired == [("lead", "c1", 50.0), ("sub1", "s1", 50.0)]   # 子 agent 轉送上來的進度不會再跑一次
-    assert sorted(e.agent for e in of(events, ev.HookRan)) == ["lead", "sub1"]
-
-
-@pytest.mark.asyncio
-async def test_instructions_loaded_fires_once_per_context(tmp_path):
-    f = tmp_path / "AGENTS.md"
-    f.write_text("be brief", encoding="utf-8")
-    ctx, s = make(tmp_path, FakeModel(text("a"), text("b")))
-    ctx.project = ProjectContext(workdir=tmp_path, home=tmp_path, instructions=[InstructionFile(f, "be brief")])
-    loaded = []
-    ctx.hooks.add("InstructionsLoaded", lambda p: loaded.append(p["files"]))
-    first = await collect(query("x", ctx=ctx, session=s))
-    second = await collect(query("y", ctx=ctx, session=s))
-    assert loaded == [[str(f)]]
-    assert [e.event for e in of(first, ev.HookRan)] == ["InstructionsLoaded"] and not of(second, ev.HookRan)
-
-
-@pytest.mark.asyncio
-async def test_teammate_idle_hook_fires_when_teammate_finishes(tmp_path):
-    ctx, _, team = make_team(tmp_path, RoutedModel(FakeModel(), a=FakeModel(text("hi"))))
-    idle, got = [], []
-    ctx.hooks.add("TeammateIdle", lambda p: idle.append((p["teammate_name"], p["role"])))
-    team.spawn("a", "tester", "p")
-
-    def hook_event_seen() -> bool:
-        got.extend(drain(team))
-        return any(isinstance(e, ev.HookRan) for e in got)
-
-    await until(hook_event_seen)
-    assert idle == [("a", "tester")] and team.members["a"].state == "idle"
-    assert [(e.event, e.agent) for e in got if isinstance(e, ev.HookRan)] == [("TeammateIdle", "a")]
-    await team.shutdown()
-
-
-@pytest.mark.skipif(shutil.which("git") is None, reason="需要 git")
-@pytest.mark.asyncio
-async def test_worktree_create_and_remove_hooks_fire_on_claim_and_merge(tmp_path):
-    repo(tmp_path)
-    model = FakeModel(call("TaskUpdate", {"taskId": "1", "status": "in_progress"}, "c1"), text("ok"),
-                      call("MergeTaskWorktree", {"taskId": "1"}, "c2"), text("merged"))
-    ctx, s = make_worktree_ctx(tmp_path, model)
-    ctx.tasks.create("修 add", isolation="worktree")
-    fired = []
-    for name in ("WorktreeCreate", "WorktreeRemove"):
-        ctx.hooks.add(name, lambda p, n=name: fired.append((n, p["task_id"], p["branch"], Path(p["path"]).name)))
-    created = await run_worktree(ctx, s)
-    wt = tmp_path / ".agent/worktrees/task-1"
-    (wt / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
-    git(wt, "commit", "-qam", "fix add")
-    ctx.tasks.update("1", status="completed")
-    merged = await run_worktree(ctx, s)
-    assert fired == [("WorktreeCreate", "1", "agent/task-1", "task-1"), ("WorktreeRemove", "1", "agent/task-1", "task-1")]
-    assert [e.event for e in of(created, ev.HookRan)] == ["WorktreeCreate"]
-    assert [e.event for e in of(merged, ev.HookRan)] == ["WorktreeRemove"]
-
+# ---- 共用 fixture：獨立的家目錄與乾淨的環境變數 -------------------------------------------
 
 @pytest.fixture
 def config_work(tmp_path, monkeypatch) -> Path:
@@ -1037,21 +870,6 @@ def config_work(tmp_path, monkeypatch) -> Path:
     work = tmp_path / "repo"
     work.mkdir()
     return work
-
-
-@pytest.mark.asyncio
-async def test_config_change_hook_fires_only_when_command_changes_the_live_setting(config_work):
-    app = make_app(config_work)
-    changes = []
-    app.ctx.hooks.add("ConfigChange", lambda p: changes.append((p["key"], p["value"], p["scope"])))
-    await run_command(app, "/config set temperature 0.4")
-    await run_command(app, "/config set temperature 0.9 --scope user")     # local 優先：目前值不變
-    await run_command(app, "/config set temperature 9")                    # 不合法
-    await run_command(app, "/config reset temperature --scope project")    # 沒有可移除的
-    await run_command(app, "/config reset temperature")                    # 移除 local 後由 user 的 0.9 生效
-    await run_command(app, "/settings model other-model")                 # 舊用法
-    assert changes == [("temperature", 0.4, "local"), ("temperature", 0.9, "local"), ("model", "other-model", "local")]
-    assert app.cfg.temperature == 0.9
 
 
 # ---- 模型池的重複迴圈設定 -----------------------------------------------------------
@@ -1124,7 +942,7 @@ async def test_child_closes_only_the_background_runner_it_created(tmp_path):
     assert kept.state == "killed"
 
 
-# ---- hook 執行者、記憶與壓縮的其他分支 ----------------------------------------------
+# ---- prompt hook 執行者、記憶與壓縮的其他分支 ----------------------------------------
 
 @pytest.mark.asyncio
 async def test_default_prompt_hook_runner_uses_classifier_node_and_counts_usage(tmp_path):
@@ -1134,41 +952,23 @@ async def test_default_prompt_hook_runner_uses_classifier_node_and_counts_usage(
     ctx, _ = make(tmp_path, lead)
     ctx.model_pool = ModelPool.single(judge)
     install_hook_runners(ctx)
-    assert await ctx.hooks.prompt_runner("is it safe?", {}) == '{"ok": true}'
+    assert await ctx.hooks.prompt_runner("is it safe?") == '{"ok": true}'
     assert judge.requests[0][-1]["content"] == "is it safe?" and lead.requests == []
     assert ctx.usage.by_agent["hook"].calls == 1
 
 
 @pytest.mark.asyncio
-async def test_default_agent_hook_runner_spawns_judge_without_agent_tools(tmp_path):
-    model = FakeModel(text("LGTM"))
-    ctx, _ = make(tmp_path, model, subagents=True)
-    install_hook_runners(ctx)
-    assert await ctx.hooks.agent_runner("review the diff", {}, 2) == "LGTM"
-    assert "Agent" not in _tool_names(model.tools[0]) and ctx.permissions.mode == "default"
-    assert not list(tmp_path.glob("hook-*.jsonl"))                 # 評審的對話不寫檔
-
-
-@pytest.mark.asyncio
-async def test_memory_hook_context_is_appended_and_unrelated_prompts_skip_memories(tmp_path):
+async def test_unrelated_prompts_skip_memories_and_related_ones_inject_them(tmp_path):
     mem = MemoryEntry(scope="project", slug="deploy", path=tmp_path / "deploy.md", name="deploy steps",
                       description="how to deploy the api server", tags=("deploy",), always_load=False,
                       body="run make deploy", is_symlink=False)
     ctx, s = make(tmp_path, FakeModel(text("ok"), text("ok")))
     ctx.project = ProjectContext(workdir=tmp_path, home=tmp_path, memories=[mem])
-    loaded = []
-
-    def on_loaded(p):
-        loaded.append(p["prompt"])
-        return HookOutcome(additional_context="deploy needs VPN")
-
-    ctx.hooks.add("MemoryLoaded", on_loaded)
     await collect(query("zebra crossing", ctx=ctx, session=s))
-    assert loaded == [] and "<selected-memories>" not in s.messages[0]["content"]
+    assert "<selected-memories>" not in s.messages[0]["content"]
     await collect(query("how do I deploy the api server?", ctx=ctx, session=s))
     user = [m for m in s.messages if m["role"] == "user"][-1]["content"]
-    assert loaded == ["how do I deploy the api server?"]
-    assert "<memory-loaded-hook>\ndeploy needs VPN\n</memory-loaded-hook>" in user
+    assert "<selected-memories>" in user and "run make deploy" in user
 
 
 class _ScriptedTokens:
@@ -1185,20 +985,16 @@ class _ScriptedTokens:
 
 
 @pytest.mark.asyncio
-async def test_compact_summarizes_when_clearing_is_not_enough_and_runs_hooks(tmp_path):
+async def test_compact_summarizes_when_clearing_is_not_enough(tmp_path):
     ctx, s = make(tmp_path, FakeModel(text("summary of work")))
     ctx.compaction = CompactionConfig(clear_at=10, summarize_at=100, keep_recent_turns=0)
     s.append({"role": "user", "content": "q"})
     s.append({"role": "assistant", "content": "a"})
-    after = []
-    ctx.hooks.add("SessionStart", lambda p: HookOutcome(additional_context=f"resumed via {p['source']}"))
-    ctx.hooks.add("PostCompact", lambda p: after.append((p["tokens_before"], p["tokens_after"])))
     events = [e async for e in _compact(ctx, s, _ScriptedTokens(50, 150, 20), "q")]
     assert [type(e).__name__ for e in events] == ["CompactionStarted", "CompactionDone", "CompactionStarted",
-                                                  "HookRan", "CompactionDone", "HookRan"]
+                                                  "CompactionDone"]
     assert [e.kind for e in of(events, ev.CompactionDone)] == ["clear", "summary"]
-    assert [e.event for e in of(events, ev.HookRan)] == ["SessionStart", "PostCompact"]
-    assert after == [(150, 20)] and ctx.hook_context == "resumed via compact"
+    assert [(e.tokens_before, e.tokens_after) for e in of(events, ev.CompactionDone)][-1] == (150, 20)
     assert len(s.messages) == 1 and "summary of work" in s.messages[0]["content"]
 
 

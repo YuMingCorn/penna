@@ -1,4 +1,4 @@
-"""任務綁定的 git worktree：建立、未 commit 不能完成、合併（成功／衝突／主目錄髒）、成員在 worktree 裡工作、非 git 失敗。"""
+"""任務綁定的 git worktree：建立、未 commit 不能完成、合併（成功／衝突／主目錄髒）、非 git 失敗。"""
 
 from __future__ import annotations
 
@@ -13,11 +13,9 @@ from penna.runtime.loop import AgentContext, PermissionResult, query
 from penna.permission.engine import PermissionEngine
 from penna.context.session import Session
 from penna.task.store import TaskStore
-from penna.task.team import Team
 from penna.task.worktree import WorktreeError, WorktreeManager
 
 from .fake import FakeModel, call, text
-from .test_team import RoutedModel, until
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="需要 git")
 
@@ -164,50 +162,6 @@ async def test_conflict_via_tool_marks_needs_attention(tmp_path):
     assert res[0].is_error and "衝突" in res[0].content and "calc.py" in res[0].content
     assert ctx.tasks.get("1").status == "needs_attention"
     assert (tmp_path / "calc.py").read_text(encoding="utf-8") == "B\n" and wt.path.exists()
-
-
-@pytest.mark.asyncio
-async def test_teammate_works_inside_worktree(tmp_path):
-    repo(tmp_path)
-    mate = FakeModel(text("待命"),
-                     call("Write", {"file_path": "feature.txt", "content": "hello"}, "m1"),
-                     call("Bash", {"command": "git add -A && git commit -qm feature"}, "m2"),
-                     call("TaskUpdate", {"taskId": "1", "status": "completed"}, "m3"),
-                     text("做完了"))
-    lead = FakeModel()
-    ctx, s = make(tmp_path, RoutedModel(lead, w=mate), mode="bypass")
-    team = Team(ctx, s, allow, idle_poll=0.05)
-    ctx.use_team(team)
-    m = team.spawn("w", "worker", "待命")
-    assert "MergeTaskWorktree" not in m.ctx.tools.names()
-    await until(lambda: m.state == "idle")
-    hooks_dir = ctx.hooks.workdir
-    ctx.tasks.create("加 feature", isolation="worktree")
-    await until(lambda: ctx.tasks.get("1").status == "completed", timeout=15)
-    await until(lambda: m.state == "idle", timeout=15)
-    wt = tmp_path / ".agent/worktrees/task-1"
-    assert (wt / "feature.txt").read_text(encoding="utf-8") == "hello"
-    assert not (tmp_path / "feature.txt").exists()
-    assert "feature" in git(tmp_path, "log", "agent/task-1", "-1", "--format=%s")
-    assert m.ctx.workdir == tmp_path.resolve() and ctx.hooks.workdir == hooks_dir   # 做完換回主目錄
-    system = mate.requests[1][0]["content"]
-    assert str(wt) in system and "<worktree>" in system
-    await team.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_teammate_worktree_task_in_non_git_reports_to_lead(tmp_path):
-    ctx, s = make(tmp_path, RoutedModel(FakeModel(), w=FakeModel(text("待命"))))
-    team = Team(ctx, s, allow, idle_poll=0.05)
-    ctx.use_team(team)
-    m = team.spawn("w", "worker", "待命")
-    await until(lambda: m.state == "idle")
-    ctx.tasks.create("隔離任務", isolation="worktree")
-    await until(lambda: team.mailbox("lead").pending() == 1)
-    mail = team.mailbox("lead").drain()[0]
-    assert mail.sender == "w" and "needs_attention" in mail.content
-    assert ctx.tasks.get("1").status == "needs_attention"
-    await team.shutdown()
 
 
 def test_workdir_in_repo_subdirectory(tmp_path):

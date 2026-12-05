@@ -90,12 +90,6 @@ def _stop_blocked(tmp: Path):
     return agent, None
 
 
-def _blocked(tmp: Path):
-    agent = make_agent(tmp, FakeModel())
-    add_hook(agent, "user_prompt_submit", {"decision": "block", "reason": "no"})
-    return agent, None
-
-
 def _error(tmp: Path):
     return make_agent(tmp, _BoomModel()), None
 
@@ -119,7 +113,6 @@ CASES: dict[str, tuple[Callable[[Path], tuple[Any, asyncio.Event | None]], type,
                   lambda ms: ms[-1]["role"] == "tool" and ms[-1]["tool_call_id"] == "c1"),
     "stop_blocked": (_stop_blocked, ev.TerminalStopBlocked,
                      lambda ms: ms[-1]["role"] == "assistant" and ms[-1]["content"] == "r3"),
-    "blocked": (_blocked, ev.TerminalBlocked, lambda ms: ms == []),
     "error": (_error, ev.TerminalError,
               lambda ms: ms[-1]["role"] == "user" and "x" in ms[-1]["content"]),
     "interrupted": (_interrupted, ev.TerminalInterrupted,
