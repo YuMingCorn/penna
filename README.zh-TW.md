@@ -59,7 +59,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
 
 0.0.22 到 0.0.33 重建了執行期。升級時請檢查下列項目：
 
-- **Hooks**：`settings.json` 的 hooks 只接受五個事件：`before_tool`、`after_tool`、`after_edit`、`on_stop`、`on_error`。舊名稱（例如 `PreToolUse`、`PostToolUse`、`Stop`）不會載入，啟動時會顯示錯誤。請把 `PreToolUse` 改成 `before_tool`，`PostToolUse` 改成 `after_tool`（只需要在改檔後執行時用 `after_edit`），`Stop` 改成 `on_stop`。其他舊事件沒有替代。
+- **Hooks**：`settings.json` 的 hooks 只接受五個事件：`before_tool`、`after_tool`、`after_edit`、`on_stop`、`on_error`。舊名稱（例如 `PreToolUse`、`PostToolUse`、`Stop`）不會載入，啟動時會顯示錯誤。對應方式：`PreToolUse` 改成 `before_tool`；`PostToolUse` 改成 `after_tool`（每個執行過的呼叫之後都會跑，失敗的也算），只需要在改檔後執行時用 `after_edit`；`PostToolUseFailure` 改成 `on_error`；`Stop` 與 `SubagentStop` 都改成 `on_stop`，主 agent 與子 agent 結束時都會跑（payload 有 `agent_name` 與 `depth`，hook 可以據此區分）。其他舊事件沒有替代。hook 腳本從 stdin 讀到的 `hook_event_name` 也變成新名稱，所以除了設定檔，腳本也要一起改。
 - **Hook 類型**：`agent` 類型已移除，改用 `command`、`http` 或 `prompt`。
 - **team 功能**：已移除，包括 `SpawnTeammate`、`SendMessage`、`TeamStatus` 工具、`/team` 指令、`AGENT_TEAM`、`AGENT_TEAM_MAX_MEMBERS`，以及模型角色 `teammate`。`models.routing` 裡的 `teammate` 會被忽略，`models.sampling` 裡的會在啟動時列為錯誤。
 - **token 預算**：`AGENT_MAX_QUERY_TOKENS=0` 現在是「自動」（模型視窗 × 100，視窗未知時 500 萬），不再是不限。
