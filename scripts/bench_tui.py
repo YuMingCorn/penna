@@ -1144,26 +1144,56 @@ if os.environ.get("PENNA_BENCH_AUDIT") == "1":
             _events.append([round(time.time() - _T, 5), ev, str(a)[:200]])
     sys.addaudithook(_audit)
 
+_HEAVY = ("rich", "rich.console", "rich.markdown", "rich.syntax", "pygments", "markdown_it", "httpx",
+          "penna.runtime.events", "penna.runtime.loop", "penna.cli.commands", "penna.cli.app", "penna.model.client",
+          "penna.tools.mcp", "penna.permission.engine")
+
 def _dump():
     import json
-    data = {"marks": _marks, "events": _events, "modules": len(sys.modules),
-            "heavy_loaded": sorted(m for m in ("rich.markdown", "rich.syntax", "pygments", "markdown_it", "httpx",
-                                               "penna.runtime.loop", "penna.cli.commands", "penna.model.client",
-                                               "penna.tools.mcp", "penna.permission.engine", "rich.console")
-                                   if m in sys.modules)}
+    # modules／heavy_loaded 是首幀那一刻的快照；沒有首幀（例如 build() 失敗）就用寫檔時的值
+    data = {"marks": _marks, "events": _events,
+            "modules": _at_first.get("modules", len(sys.modules)),
+            "heavy_loaded": _at_first.get("heavy_loaded", sorted(m for m in _HEAVY if m in sys.modules)),
+            "stall_after_first_frame_ms": _at_first.get("stall_after_first_frame_ms")}
     with open(_OUT, "w", encoding="utf-8") as f:
         json.dump(data, f)
+
+_stall = {"max": 0.0, "last": None}   # 首幀之後事件迴圈的最長停頓：每 5 ms 排一次心跳，量它晚了多久
+_at_first = {}                         # 首幀那一刻的模組快照（ready 時才寫檔，那時已經載入更多模組）
+
+def _beat(loop, due):
+    now = time.perf_counter()
+    _stall["max"] = max(_stall["max"], now - due)
+    _stall["last"] = now
+    loop.call_at(loop.time() + 0.005, _beat, loop, now + 0.005)
+
+def _finish():
+    # 首幀與 ready（build() 完成）都到了才結束；ready 在一段同步工作的尾巴，這段本身的長度也要算進停頓
+    if "first_render" not in _marks or ("ready" not in _marks and os.environ.get("PENNA_BENCH_WAIT_READY") == "1"):
+        return
+    last = _stall["last"]
+    if last is not None:
+        _stall["max"] = max(_stall["max"], time.perf_counter() - last)
+    _at_first["stall_after_first_frame_ms"] = round(_stall["max"] * 1000, 1) if last is not None else 0.0
+    if _OUT:
+        _dump()
+    if os.environ.get("PENNA_BENCH_HOLD") != "1":
+        os._exit(0)
 
 def _first(app):
     if "first_render" in _marks:
         return
     _marks["first_render"] = time.time()
+    _at_first["modules"] = len(sys.modules)
+    _at_first["heavy_loaded"] = sorted(m for m in _HEAVY if m in sys.modules)
     if _errf:
         os.write(2, b"=== FIRST FRAME ===\n")
-    if _OUT:
-        _dump()
-    if os.environ.get("PENNA_BENCH_HOLD") != "1":
-        os._exit(0)
+    if "ready" not in _marks:
+        import asyncio
+        loop = asyncio.get_running_loop()
+        _stall["last"] = time.perf_counter()
+        loop.call_at(loop.time() + 0.005, _beat, loop, _stall["last"] + 0.005)
+    _finish()
 
 def _wrap(mod, name):
     fn = getattr(mod, name, None)
@@ -1175,6 +1205,9 @@ def _wrap(mod, name):
             return fn(*a, **k)
         finally:
             _marks[name + ":end"] = time.time()
+            if name == "build":
+                _marks["ready"] = time.time()
+                _finish()
     setattr(mod, name, w)
 
 def _patch_app(mod):
@@ -1273,7 +1306,17 @@ def _startup_once(variant: str, tmp: Path, hook: Path, *, audit: bool = False, s
     if hold:
         extra["PENNA_BENCH_HOLD"] = "1"
     penna_args = ["--trust", "--workdir", str(work)]
+    # 使用者平常走的兩條信任路徑（--trust 會跳過信任檢查）：trust.json 已記住這個資料夾；沒記住但掃描後沒有風險
+    home = {"penna.exe (trust.json)": tmp / "home-trusted", "penna.exe (scan)": tmp / "home-scan"}.get(variant,
+                                                                                                      tmp / "home")
+    home.mkdir(exist_ok=True)
+    if variant == "penna.exe (trust.json)":
+        from penna.permission.trust import TRUST_FILE_NAME, normalize_dir
+        (home / TRUST_FILE_NAME).write_text(json.dumps({"version": 1, "trusted": [normalize_dir(work)]}),
+                                            encoding="utf-8")
     argv = {"penna.exe": [str(PENNA_EXE), *penna_args],
+            "penna.exe (trust.json)": [str(PENNA_EXE), "--workdir", str(work)],
+            "penna.exe (scan)": [str(PENNA_EXE), "--workdir", str(work)],
             "python -m penna": [PY, "-m", "penna", *penna_args],
             "min_ptk": [PY, str(hook / "min_app.py")],
             "min_ptk_lean": [PY, str(hook / "min_app_lean.py")],
@@ -1281,7 +1324,9 @@ def _startup_once(variant: str, tmp: Path, hook: Path, *, audit: bool = False, s
             **{k: f(hook) for k, f in EXIT_VARIANTS.items()}}[variant]
     if variant == "python_pass":
         extra["PENNA_BENCH_SITE_ONLY"] = "1"
-    pty = _Pty(argv, child_env(tmp / "home", extra), work, keep=hold)
+    if variant.startswith(("penna.exe", "python -m penna")) and variant not in EXIT_VARIANTS:
+        extra["PENNA_BENCH_WAIT_READY"] = "1"          # penna 要等首幀與 build() 都完成；下限程式沒有 build()
+    pty = _Pty(argv, child_env(home, extra), work, keep=hold)
     if variant in EXIT_VARIANTS:                        # 快速路徑與單純匯入：量到行程結束
         deadline = time.time() + 30
         while pty.alive() and time.time() < deadline:
@@ -1309,7 +1354,9 @@ def _startup_once(variant: str, tmp: Path, hook: Path, *, audit: bool = False, s
         end = m.get("first_render", m.get("site"))
         rec["ttfi_ms"] = round((end - pty.t_spawn) * 1000, 1)
         rec["marks_ms"] = {k: round((v - pty.t_spawn) * 1000, 1) for k, v in sorted(m.items(), key=lambda kv: kv[1])}
-        for k in ("events", "modules", "heavy_loaded"):
+        if "ready" in m:
+            rec["ready_ms"] = round((max(m["ready"], end) - pty.t_spawn) * 1000, 1)   # 首幀與 build() 都完成，可以送出第一個請求
+        for k in ("events", "modules", "heavy_loaded", "stall_after_first_frame_ms"):
             if k in data:
                 rec[k] = data[k]
     if hold:
@@ -1328,8 +1375,8 @@ def _hookdir(tmp: Path) -> Path:
     return hook
 
 
-STARTUP_VARIANTS = ["python_pass", "min_ptk", "min_ptk_lean", "python -m penna", "penna.exe", "penna.exe --version",
-                    "python -m penna --version"]
+STARTUP_VARIANTS = ["python_pass", "min_ptk", "min_ptk_lean", "python -m penna", "penna.exe", "penna.exe (trust.json)",
+                    "penna.exe (scan)", "penna.exe --version", "python -m penna --version"]
 
 
 def startup(runs: int = 5, variants: list[str] | None = None, early_check: bool = True) -> dict:
@@ -1354,6 +1401,17 @@ def startup(runs: int = 5, variants: list[str] | None = None, early_check: bool 
             res[v] = {"ok": len(ok), "ttfi_ms": vals, "p50": statistics.median(vals) if vals else None,
                       "max_as_p95": vals[-1] if vals else None,
                       "marks_ms_median": _median_marks([r["marks_ms"] for r in ok])}
+            ready = sorted(r["ready_ms"] for r in ok if "ready_ms" in r)
+            stalls = sorted(r["stall_after_first_frame_ms"] for r in ok
+                            if r.get("stall_after_first_frame_ms") is not None)
+            if ready:
+                res[v]["ready_ms"] = ready
+                res[v]["ready_p50"] = statistics.median(ready)
+            if stalls:
+                res[v]["stall_after_first_frame_ms"] = stalls
+                res[v]["stall_max"] = stalls[-1]
+        if "min_ptk" in res and "penna.exe" in res and res["min_ptk"]["p50"] and res["penna.exe"]["p50"]:
+            res["penna_minus_min_ptk_p50_ms"] = round(res["penna.exe"]["p50"] - res["min_ptk"]["p50"], 1)
         if not early_check:
             return res
         # 首幀前就打的字有沒有掉：spawn 後 50 ms 就送 "abc"

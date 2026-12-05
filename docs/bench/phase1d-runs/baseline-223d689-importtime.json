@@ -1,0 +1,476 @@
+{
+ "env": {
+  "commit": "223d689",
+  "src_dirty": false,
+  "python": "3.14.3",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "prompt_toolkit": "3.0.53",
+  "rich": "15.0.0",
+  "wcwidth": "0.9.5",
+  "cpus": 20,
+  "when": "2026-12-05 16:33:21"
+ },
+ "importtime": {
+  "modules_before_first_frame": 549,
+  "import_self_total_ms_profiled": 1250.3,
+  "top15_cumulative": [
+   {
+    "module": "penna.cli.app",
+    "cum_ms": 989.9,
+    "self_ms": 2.3,
+    "depth": 0
+   },
+   {
+    "module": "penna.cli.commands",
+    "cum_ms": 704.8,
+    "self_ms": 5.5,
+    "depth": 1
+   },
+   {
+    "module": "penna.cli.input_layer",
+    "cum_ms": 424.2,
+    "self_ms": 3.3,
+    "depth": 2
+   },
+   {
+    "module": "penna.cli.history",
+    "cum_ms": 357.0,
+    "self_ms": 2.1,
+    "depth": 3
+   },
+   {
+    "module": "prompt_toolkit.history",
+    "cum_ms": 354.9,
+    "self_ms": 0.0,
+    "depth": 4
+   },
+   {
+    "module": "prompt_toolkit",
+    "cum_ms": 354.9,
+    "self_ms": 2.3,
+    "depth": 5
+   },
+   {
+    "module": "prompt_toolkit.application",
+    "cum_ms": 321.3,
+    "self_ms": 1.2,
+    "depth": 6
+   },
+   {
+    "module": "prompt_toolkit.application.application",
+    "cum_ms": 319.1,
+    "self_ms": 2.0,
+    "depth": 7
+   },
+   {
+    "module": "prompt_toolkit.buffer",
+    "cum_ms": 245.0,
+    "self_ms": 3.2,
+    "depth": 8
+   },
+   {
+    "module": "penna.runtime.agent",
+    "cum_ms": 236.6,
+    "self_ms": 6.4,
+    "depth": 2
+   },
+   {
+    "module": "prompt_toolkit.completion",
+    "cum_ms": 210.2,
+    "self_ms": 1.6,
+    "depth": 9
+   },
+   {
+    "module": "prompt_toolkit.completion.base",
+    "cum_ms": 202.1,
+    "self_ms": 2.0,
+    "depth": 10
+   },
+   {
+    "module": "prompt_toolkit.formatted_text",
+    "cum_ms": 200.1,
+    "self_ms": 1.2,
+    "depth": 11
+   },
+   {
+    "module": "penna.runtime.executor",
+    "cum_ms": 193.7,
+    "self_ms": 4.3,
+    "depth": 3
+   },
+   {
+    "module": "prompt_toolkit.formatted_text.ansi",
+    "cum_ms": 180.0,
+    "self_ms": 2.3,
+    "depth": 12
+   }
+  ],
+  "top15_self": [
+   {
+    "module": "penna.runtime.events",
+    "self_ms": 35.9
+   },
+   {
+    "module": "penna.context.config",
+    "self_ms": 14.3
+   },
+   {
+    "module": "penna.runtime.hooks",
+    "self_ms": 10.6
+   },
+   {
+    "module": "penna.runtime.loop",
+    "self_ms": 9.7
+   },
+   {
+    "module": "ctypes._endian",
+    "self_ms": 9.5
+   },
+   {
+    "module": "wcwidth.escape_sequences",
+    "self_ms": 8.9
+   },
+   {
+    "module": "wcwidth.sgr_state",
+    "self_ms": 8.8
+   },
+   {
+    "module": "xml.etree",
+    "self_ms": 8.1
+   },
+   {
+    "module": "_ssl",
+    "self_ms": 7.8
+   },
+   {
+    "module": "http.client",
+    "self_ms": 7.7
+   },
+   {
+    "module": "prompt_toolkit.styles.style",
+    "self_ms": 7.6
+   },
+   {
+    "module": "_colorize",
+    "self_ms": 7.6
+   },
+   {
+    "module": "zipfile",
+    "self_ms": 7.5
+   },
+   {
+    "module": "urllib.request",
+    "self_ms": 7.5
+   },
+   {
+    "module": "wcwidth.table_linebreak",
+    "self_ms": 7.3
+   }
+  ],
+  "self_by_package_ms": [
+   {
+    "package": "prompt_toolkit",
+    "self_ms": 239.2
+   },
+   {
+    "package": "wcwidth",
+    "self_ms": 105.4
+   },
+   {
+    "package": "rich",
+    "self_ms": 90.9
+   },
+   {
+    "package": "penna.runtime",
+    "self_ms": 82.2
+   },
+   {
+    "package": "asyncio",
+    "self_ms": 71.2
+   },
+   {
+    "package": "xml",
+    "self_ms": 48.9
+   },
+   {
+    "package": "penna.context",
+    "self_ms": 45.0
+   },
+   {
+    "package": "penna.tools",
+    "self_ms": 43.9
+   },
+   {
+    "package": "penna.cli",
+    "self_ms": 41.4
+   },
+   {
+    "package": "httpx",
+    "self_ms": 38.3
+   },
+   {
+    "package": "email",
+    "self_ms": 34.9
+   },
+   {
+    "package": "penna.model",
+    "self_ms": 25.2
+   },
+   {
+    "package": "ctypes",
+    "self_ms": 20.3
+   },
+   {
+    "package": "urllib",
+    "self_ms": 18.9
+   },
+   {
+    "package": "http",
+    "self_ms": 16.5
+   },
+   {
+    "package": "zipfile",
+    "self_ms": 14.9
+   },
+   {
+    "package": "penna.permission",
+    "self_ms": 14.5
+   },
+   {
+    "package": "json",
+    "self_ms": 12.5
+   },
+   {
+    "package": "dotenv",
+    "self_ms": 12.2
+   },
+   {
+    "package": "compression",
+    "self_ms": 10.9
+   }
+  ],
+  "first_frame_profiled_ms": 1409.4,
+  "heavy_loaded_at_first_frame": [
+   "httpx",
+   "penna.cli.commands",
+   "penna.model.client",
+   "penna.permission.engine",
+   "penna.runtime.loop",
+   "penna.tools.mcp",
+   "rich.console"
+  ],
+  "subprocesses_before_first_frame": [],
+  "dir_scans_before_first_frame": [
+   [
+    0.0008,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Local\\Temp\\tmpp4hwka60\\work"
+   ],
+   [
+    0.00261,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\importlib"
+   ],
+   [
+    0.00666,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\src"
+   ],
+   [
+    0.00965,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\src\\penna"
+   ],
+   [
+    0.01876,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\re"
+   ],
+   [
+    0.0274,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\src\\penna\\permission"
+   ],
+   [
+    0.0537,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\pathlib"
+   ],
+   [
+    0.06443,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\src\\penna\\context"
+   ],
+   [
+    0.07209,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\json"
+   ],
+   [
+    0.0861,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\src\\penna\\tools"
+   ],
+   [
+    0.08749,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\src\\penna\\runtime"
+   ],
+   [
+    0.11273,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\html"
+   ],
+   [
+    0.13232,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\urllib"
+   ],
+   [
+    0.14856,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\src\\penna\\cli"
+   ],
+   [
+    0.15161,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\asyncio"
+   ],
+   [
+    0.15579,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\concurrent"
+   ],
+   [
+    0.15773,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\concurrent\\futures"
+   ],
+   [
+    0.27301,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\compression"
+   ],
+   [
+    0.27467,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\compression\\_common"
+   ],
+   [
+    0.2838,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\compression\\zstd"
+   ],
+   [
+    0.29216,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\rich"
+   ],
+   [
+    0.3305,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\rich\\_unicode_data"
+   ],
+   [
+    0.41703,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\zipfile"
+   ],
+   [
+    0.4194,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\zipfile\\_path"
+   ],
+   [
+    0.42304,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\xml"
+   ],
+   [
+    0.4248,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\xml\\etree"
+   ],
+   [
+    0.43742,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit"
+   ],
+   [
+    0.43845,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\application"
+   ],
+   [
+    0.44579,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\eventloop"
+   ],
+   [
+    0.45504,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\clipboard"
+   ],
+   [
+    0.46055,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\filters"
+   ],
+   [
+    0.47053,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\completion"
+   ],
+   [
+    0.47523,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\formatted_text"
+   ],
+   [
+    0.47717,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\output"
+   ],
+   [
+    0.48042,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\key_binding"
+   ],
+   [
+    0.489,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\wcwidth"
+   ],
+   [
+    0.49278,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\wcwidth\\table_grapheme_overrides"
+   ],
+   [
+    0.55329,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\styles"
+   ],
+   [
+    0.57176,
+    "os.listdir",
+    "C:\\Users\\Corn\\AppData\\Roaming\\uv\\python\\cpython-3.14-windows-x86_64-none\\Lib\\xml\\dom"
+   ],
+   [
+    0.59666,
+    "os.listdir",
+    "D:\\Projects\\agent_harness-tui\\.venv\\Lib\\site-packages\\prompt_toolkit\\input"
+   ]
+  ],
+  "dir_scan_count": 58,
+  "file_opens_before_first_frame": [],
+  "file_open_count": 0,
+  "network_before_first_frame": [
+   [
+    0.88901,
+    "socket.connect",
+    "<socket.socket fd=508, family=2, type=1, proto=0>"
+   ]
+  ]
+ }
+}
