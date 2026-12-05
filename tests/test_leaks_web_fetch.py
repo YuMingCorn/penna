@@ -40,9 +40,33 @@ async def test_fetch_stops_reading_a_huge_response_at_the_byte_limit(tmp_path, m
     _serve(monkeypatch, lambda request: httpx.Response(200, headers={"content-type": "text/plain"}, content=endless()))
     out = await WEB_FETCH.run({"url": "https://example.test/big", "max_chars": 1_000_000}, _ctx(tmp_path))
     assert not out.is_error
-    assert produced <= 12 * CHUNK
+    assert produced <= 11 * CHUNK
     assert "stopped reading after" in out.content
     assert len(out.content.splitlines()[1]) == 10 * CHUNK
+
+
+@pytest.mark.asyncio
+async def test_the_model_sees_the_byte_limit_note_when_the_text_is_also_cut_to_max_chars(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "WEB_FETCH_MAX_BYTES", 10 * CHUNK)
+
+    async def endless():
+        for _ in range(1_000):
+            yield b"x" * CHUNK
+
+    _serve(monkeypatch, lambda request: httpx.Response(200, headers={"content-type": "text/plain"}, content=endless()))
+    out = await WEB_FETCH.run({"url": "https://example.test/big"}, _ctx(tmp_path))
+    assert "output truncated" in out.content
+    assert out.content.endswith(f"[stopped reading after {10 * CHUNK} bytes]")
+    assert out.raw.endswith(f"[stopped reading after {10 * CHUNK} bytes]")
+    assert len(out.raw) > 10 * CHUNK
+
+
+@pytest.mark.asyncio
+async def test_a_response_exactly_at_the_byte_limit_has_no_note(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "WEB_FETCH_MAX_BYTES", 10 * CHUNK)
+    _serve(monkeypatch, lambda request: httpx.Response(200, headers={"content-type": "text/plain"}, content=b"y" * (10 * CHUNK)))
+    out = await WEB_FETCH.run({"url": "https://example.test/exact", "max_chars": 1_000_000}, _ctx(tmp_path))
+    assert "stopped reading" not in out.content
 
 
 @pytest.mark.asyncio

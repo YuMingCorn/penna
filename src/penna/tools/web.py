@@ -98,9 +98,9 @@ async def _web_fetch(args: dict, ctx: ToolContext) -> ToolOutput:
     ctype = r.headers.get("content-type", "")
     body = html_to_text(text) if "html" in ctype else text
     full = f"[{r.status_code} {current}]\n" + body
-    if cut_off:
-        full += f"\n[stopped reading after {WEB_FETCH_MAX_BYTES} bytes]"
-    return ToolOutput(truncate(full, int(args.get("max_chars") or 30_000)), r.status_code >= 400, raw=full)
+    cut_off_note = f"\n[stopped reading after {WEB_FETCH_MAX_BYTES} bytes]" if cut_off else ""
+    shown = truncate(full, int(args.get("max_chars") or 30_000)) + cut_off_note
+    return ToolOutput(shown, r.status_code >= 400, raw=full + cut_off_note)
 
 
 def web_tools() -> list[Tool]:
