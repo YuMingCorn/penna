@@ -260,8 +260,6 @@ def test_bash_writes_see_through_dotdot_detours_inside_a_path(target_and_verdict
     assert (verdict, calls) == (("ask", 0) if protected else ("allow", 1)), command
 
 
-@pytest.mark.xfail(strict=True, reason="engine.py:196-213 _word_parts splits a Bash word on ':' before the stream suffix is "
-                                       "stripped, so 'AGENTS.md::$DATA' (the file's own data) is not seen as protected")
 @PROPS
 @given(st.sampled_from(["AGENTS.md", "agent.md", "sub/AGENTS.md"]), st.sampled_from(["::$DATA", ":s"]),
        st.sampled_from(BASH_WRITES))

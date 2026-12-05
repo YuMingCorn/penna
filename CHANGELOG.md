@@ -13,6 +13,10 @@
 - 0.0.26、0.0.28、0.0.30 沒有發佈。這三個號碼在開發中途重新編號時跳過，主線上沒有對應的 commit。
 - 0.0.0 以前是改名前的 giga 時期，不在這份紀錄裡。
 
+## 0.0.154
+
+- a Bash write to AGENTS.md through an NTFS stream name is now protected
+
 ## 0.0.153
 
 - /stats 讀對話存檔也只依 \n 分行：請求的文字裡有 U+2028 等字元時，那筆請求不再被漏算

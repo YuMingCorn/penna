@@ -252,12 +252,27 @@ def _is_key_file(parts: list[str]) -> bool:
                for a, b in itertools.pairwise(parts))
 
 
+def _path_pieces(word: str) -> list[str]:
+    pieces: list[str] = []
+    for segment in re.split(r"[\\/]", word):
+        head, *after_colon = segment.split(":")
+        pieces.append(head)
+        if not _is_stream_owner(head):
+            pieces.extend(after_colon)
+    return pieces
+
+
+def _is_stream_owner(name: str) -> bool:
+    normalized = _norm_part(name)
+    return normalized in PROTECTED_NAMES or normalized == ".env" or normalized.startswith(".env.")
+
+
 def _word_parts(word: str) -> list[str]:
     """一個路徑詞拆成各層：去掉引號（.ag"ent"）、以 / \\ : 分層（HEAD:.env、C:\\x）、合併 . 與 ..
     （.agent/worktrees/../x 就是 .agent/x）；以點開頭的萬用字元（.ag*、.gi?、.pen*）會展開成 .agent、.git、.penna，就當成它們。"""
     parts: list[str] = []
     dot_names = (".agent", ".git", USER_CONFIG_DIR_NAME)
-    for raw in re.split(r"[\\/:]", word.replace('"', "").replace("'", "")):
+    for raw in _path_pieces(word.replace('"', "").replace("'", "")):
         p = _norm_part(raw) if raw != ".." else ".."
         if not p:
             continue
