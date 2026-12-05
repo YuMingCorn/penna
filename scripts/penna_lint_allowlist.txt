@@ -7,7 +7,7 @@ src/penna/tools/files.py:PL001:_grep|subprocess.run(cmd, cwd=workdir, capture_ou
 # PL002 tempfile-in-target-folder: the input-history trim writes beside the history file (a user-owned folder); sibling_temp() is the replacement.
 src/penna/cli/history.py:PL002:PennaHistory._trim|tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent)
 
-# PL003 wait-for-drops-result: baseline, not reviewed one by one. None wraps a tool call (the executor already uses asyncio.timeout); retire each by moving to asyncio.timeout.
+# PL003 wait-for-drops-result: each wraps a coroutine whose result matters; none is a tool call (the executor already uses asyncio.timeout). Retire by moving to asyncio.timeout.
 src/penna/model/classifier.py:PL003:PermissionClassifier.classify|asyncio.wait_for(ev.stream_text(stream, record), timeout=self.timeout)
 src/penna/runtime/hooks.py:PL003:_run_prompt|asyncio.wait_for(manager.prompt_runner(prompt), spec.timeout)
 src/penna/tools/mcp.py:PL003:MCPClient.close|asyncio.wait_for(proc.communicate(), 5.0)
@@ -38,3 +38,19 @@ src/penna/model/client.py:PL006:_sse_chunks|chunk.get("error")
 
 # PL007 int-on-wire-digits: F5, Content-Length parsed with int() accepts 1_0, +5 and non-ASCII digits; the security lane fixes it, then delete this entry.
 src/penna/cli/web.py:PL007:read_request|int(headers.get("content-length", "0") or 0)
+
+# PL008 cancellation-swallowed: all four swallow on purpose (web: a closed browser tab ends the run; worktree merge: report what git did, see 1299de8; hooks: SystemExit must not be lost inside a Future). Kept as the visible list of deliberate swallows.
+src/penna/cli/web.py:PL008:WebApp._ask|(asyncio.CancelledError, ConnectionError)
+src/penna/cli/web.py:PL008:serve|asyncio.CancelledError
+src/penna/runtime/hooks.py:PL008:_call_in_daemon_thread.target|BaseException
+src/penna/tools/worktree.py:PL008:merge_tool.run|asyncio.CancelledError
+
+# PL009 existence-answered-before-permission: F3, /download answers 404 before the deny rule is checked; the security lane fixes it, then delete this entry.
+src/penna/cli/web.py:PL009:WebApp._download|path.is_file()
+
+# PL010 exclusive-create-leaves-partial-file: F6, a failed write in /upload leaves a half file that blocks every retry; the security or leak lane fixes it, then delete this entry.
+src/penna/cli/web.py:PL010:WebApp._upload|open(self.workdir / name, "xb")
+
+# PL011 fixed-temp-name-replace: S1. settings.py is the real one (395655e makes the name unique and takes a lock). task/store.py writes only under the store's cross-process file lock (_locked), so its fixed name is safe while locked; retire by a unique name.
+src/penna/context/settings.py:PL011:_write_local_json|path.with_suffix(".json.tmp")
+src/penna/task/store.py:PL011:TaskStore._write|self._path(task.id).with_suffix(".json.tmp")

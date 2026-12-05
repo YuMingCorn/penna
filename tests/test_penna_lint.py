@@ -144,6 +144,75 @@ BAD = [
         def page_size(req):
             return int(req.query["size"])
         """),
+    ("PL008", """
+        import asyncio
+        async def close_idle_prompt(getter):
+            try:
+                await asyncio.wait({getter}, timeout=0.2)
+                line = getter.result()
+            except (EOFError, asyncio.CancelledError):
+                return None
+            return line
+        """),
+    ("PL008", """
+        async def run(job):
+            try:
+                await job()
+            except BaseException:
+                return "failed"
+        """),
+    ("PL008", """
+        async def run(job):
+            try:
+                await job()
+            except:
+                pass
+        """),
+    ("PL009", """
+        async def _download(self, req):
+            name = plain_file_name(req.query.get("name", ""))
+            path = self.workdir / name
+            if not path.is_file():
+                raise HttpError(404, f"no {name}")
+            self._check("WebDownload", READ_PROBE, name)
+            return path.read_bytes()
+        """),
+    ("PL009", """
+        import os
+        def read(self, name):
+            if not os.path.exists(name):
+                return None
+            decision = self.permissions.check(self.scope, "Read", {"file_path": name})
+            return decision
+        """),
+    ("PL010", """
+        async def _upload(self, req, name):
+            try:
+                with open(self.workdir / name, "xb") as f:
+                    f.write(req.body)
+            except FileExistsError as e:
+                raise HttpError(409, "exists") from e
+        """),
+    ("PL010", """
+        def save(path, text):
+            with path.open("x", encoding="utf-8") as f:
+                f.write(text)
+        """),
+    ("PL011", """
+        import json
+        def _write_local_json(path, data):
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            tmp.replace(path)
+        """),
+    ("PL011", """
+        import os
+        def save(path, text):
+            tmp = str(path) + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(tmp, path)
+        """),
 ]
 
 GOOD = [
@@ -234,6 +303,66 @@ GOOD = [
             return await reader.readexactly(int(raw))
         def count(items):
             return int(len(items))
+        """),
+    ("PL008", """
+        import asyncio
+        async def close(getter):
+            try:
+                await asyncio.wait({getter}, timeout=0.2)
+            except asyncio.CancelledError:
+                getter.cancel()
+                raise
+            if getter.cancelled():
+                return None
+            try:
+                return getter.result()
+            except EOFError:
+                return None
+        async def other(job):
+            try:
+                await job()
+            except Exception:
+                return None
+        """),
+    ("PL009", """
+        async def _download(self, req):
+            name = plain_file_name(req.query.get("name", ""))
+            self._check("WebDownload", READ_PROBE, name)
+            path = self.workdir / name
+            if not path.is_file():
+                raise HttpError(404, f"no {name}")
+            return path.read_bytes()
+        def other(path):
+            if not path.exists():
+                return None
+            return path.read_bytes()
+        """),
+    ("PL010", """
+        import os
+        async def _upload(self, req, name):
+            target = self.workdir / name
+            try:
+                with open(target, "xb") as f:
+                    f.write(req.body)
+            except OSError as e:
+                target.unlink(missing_ok=True)
+                raise HttpError(409, "cannot store") from e
+        def read_only(path):
+            with open(path, "rb") as f:
+                return f.read()
+        def make(path):
+            with open(path, "x", encoding="utf-8"):
+                pass
+        """),
+    ("PL011", """
+        import os
+        def save(path, text):
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(text, encoding="utf-8")
+            tmp.replace(path)
+        def note(path):
+            tmp = path.with_suffix(".tmp")
+            return tmp.read_text(encoding="utf-8")
         """),
 ]
 

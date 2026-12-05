@@ -592,5 +592,112 @@ def _int_on_wire_digits(src: Source) -> Iterator[Hit]:
             yield call, "int() parses a header or query value"
 
 
+def _function_nodes(src: Source, fn: ast.AST, *types: type) -> list:
+    return [n for n in src.of(*types) if src.enclosing_function(n) is fn]
+
+
+@rule("PL008", "cancellation-swallowed",
+      bug="a handler that catches CancelledError (or BaseException, or everything) and does not re-raise turns a cancelled "
+          "task into a normal return, so a caller that cancels it to stop (shutdown, Ctrl-C) keeps running",
+      use="re-raise after the cleanup, or catch only the case you mean (for example `if getter.cancelled()`) and let the "
+          "caller's cancellation propagate",
+      evidence="d96c591 cf3b5af 1958d69")
+def _cancellation_swallowed(src: Source) -> Iterator[Hit]:
+    broad = {"asyncio.CancelledError", "asyncio.exceptions.CancelledError", "BaseException"}
+    for handler in src.of(ast.ExceptHandler):
+        caught = [] if handler.type is None else (handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type])
+        if (handler.type is None or any(src.canonical(t) in broad for t in caught)) and not any(
+                isinstance(n, ast.Raise) for stmt in handler.body for n in ast.walk(stmt)):
+            yield handler.type or handler, "the handler catches cancellation and does not re-raise"
+
+
+_EXISTENCE_PROBES = {"exists", "is_file", "is_dir", "is_symlink"}
+_OS_EXISTENCE_PROBES = {"os.path.exists", "os.path.isfile", "os.path.isdir"}
+
+
+def _is_existence_probe(src: Source, call: ast.Call) -> bool:
+    return (isinstance(call.func, ast.Attribute) and call.func.attr in _EXISTENCE_PROBES) or src.canonical(call.func) in _OS_EXISTENCE_PROBES
+
+
+def _is_permission_check(src: Source, call: ast.Call) -> bool:
+    if not isinstance(call.func, ast.Attribute):
+        return False
+    return call.func.attr in ("_check", "check_permission") or (call.func.attr == "check" and "permission" in (src.canonical(call.func) or ""))
+
+
+@rule("PL009", "existence-answered-before-permission",
+      bug="answering 'no such file' (or any reply that differs by existence) before the deny rule is checked lets a caller "
+          "learn from the status code whether a file it may not read exists",
+      use="check the permission rule first, then test existence",
+      evidence="F3")
+def _existence_answered_before_permission(src: Source) -> Iterator[Hit]:
+    for fn in src.of(ast.FunctionDef, ast.AsyncFunctionDef):
+        checks = [c.lineno for c in _function_nodes(src, fn, ast.Call) if _is_permission_check(src, c)]
+        if not checks:
+            continue
+        for branch in _function_nodes(src, fn, ast.If):
+            answers = any(isinstance(n, (ast.Raise, ast.Return)) for stmt in branch.body for n in ast.walk(stmt))
+            probes = [c for c in ast.walk(branch.test) if isinstance(c, ast.Call) and _is_existence_probe(src, c)]
+            if answers and probes and branch.lineno < max(checks):
+                yield probes[0], "the existence test answers before the permission check"
+
+
+_CLEANUP_CALLS = {"unlink", "remove", "rmtree"}
+
+
+def _removes_file(try_node: ast.Try) -> bool:
+    cleanup = [s for h in try_node.handlers for s in h.body] + try_node.finalbody
+    return any(isinstance(n, ast.Call) and (n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", "")) in _CLEANUP_CALLS
+               for stmt in cleanup for n in ast.walk(stmt))
+
+
+@rule("PL010", "exclusive-create-leaves-partial-file",
+      bug="open(path, 'x') creates the file before the write; if the write fails (disk full, closed socket) the half-written "
+          "file stays, and every retry then fails with 'already exists'",
+      use="write to a temporary sibling and os.replace it, or remove the file in an except/finally around the write",
+      evidence="F6")
+def _exclusive_create_leaves_partial_file(src: Source) -> Iterator[Hit]:
+    for call in src.calls:
+        is_open = src.canonical(call.func) in ("open", "io.open") or (isinstance(call.func, ast.Attribute) and call.func.attr == "open")
+        mode = argument(call, 1 if src.canonical(call.func) in ("open", "io.open") else 0, "mode")
+        item = src.parent.get(call)
+        if not (is_open and "x" in (string_value(mode) or "") and isinstance(item, ast.withitem)):
+            continue
+        writes = any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr.startswith("write")
+                     for stmt in src.parent[item].body for n in ast.walk(stmt))
+        if writes and not any(isinstance(a, ast.Try) and _removes_file(a) for a in src.ancestors(call)):
+            yield call, "a file opened with mode 'x' is written without cleanup on failure"
+
+
+_UNIQUE_TEMP_PARTS = ("getpid", "token_", "uuid", "random", "urandom", "mkstemp", "time")
+
+
+def _fixed_temp_name(src: Source, value: ast.AST) -> bool:
+    ends_in_tmp = any(isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.endswith("tmp") for n in ast.walk(value))
+    calls = [src.canonical(n.func) or "" for n in ast.walk(value) if isinstance(n, ast.Call)]
+    named = (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr in ("with_suffix", "with_name")) \
+        or isinstance(value, (ast.BinOp, ast.JoinedStr))
+    return ends_in_tmp and named and not any(part in c for c in calls for part in _UNIQUE_TEMP_PARTS)
+
+
+@rule("PL011", "fixed-temp-name-replace",
+      bug="a temporary file whose name is a function of the target is shared by every writer: two processes write the same "
+          "'.tmp' at once and one replace publishes a mix, or fails because the other already moved it",
+      use="a unique name (tempfile.mkstemp-style random part, or the pid) created exclusively, under a lock when the "
+          "read-modify-write must not lose an update",
+      evidence="S1 395655e")
+def _fixed_temp_name_replace(src: Source) -> Iterator[Hit]:
+    for assign in src.of(ast.Assign):
+        if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name) or not _fixed_temp_name(src, assign.value):
+            continue
+        name = assign.targets[0].id
+        for call in _function_nodes(src, src.enclosing_function(assign), ast.Call):
+            moved = call.func.value if isinstance(call.func, ast.Attribute) and call.func.attr in ("replace", "rename") else None
+            os_moved = call.args[0] if src.canonical(call.func) in ("os.replace", "os.rename") and call.args else None
+            if any(isinstance(n, ast.Name) and n.id == name for n in (moved, os_moved)):
+                yield assign.value, f"{name} is a fixed temporary name that is later renamed over the target"
+                break
+
+
 if __name__ == "__main__":
     sys.exit(main())
