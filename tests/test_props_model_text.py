@@ -110,4 +110,5 @@ def test_every_tool_call_printed_inline_in_the_reply_text_is_extracted_in_order(
         payload: Any = json.dumps(args) if encode_arguments else args
         pieces.append("<tool_call>\n" + json.dumps({"name": name, key: payload}) + "\n</tool_call>")
         pieces.append(prose[1 + i % 3])
-    assert extract_inline_tool_calls("".join(pieces)) == [(name, args) for name, args in calls]
+    found = extract_inline_tool_calls("".join(pieces))
+    assert [(name, json.loads(text)) for name, text in found] == [(name, args) for name, args in calls]

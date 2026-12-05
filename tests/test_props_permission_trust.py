@@ -99,8 +99,7 @@ class SharedTrustFile(RuleBasedStateMachine):
     @invariant()
     def no_temporary_file_is_left_behind(self):
         if self.path.parent.exists():
-            assert [p.name for p in self.path.parent.iterdir()] == ["trust.json"] or not self.path.exists() or \
-                {p.name for p in self.path.parent.iterdir()} == {"trust.json"}
+            assert {p.name for p in self.path.parent.iterdir()} <= {"trust.json", "trust.json.lock"}
 
 
 SharedTrustFile.TestCase.settings = settings(max_examples=25, stateful_step_count=10, deadline=None, derandomize=True,
@@ -249,6 +248,10 @@ def reference_risk_kinds(doc: dict) -> set[str]:
         kinds.add("endpoint")
     if any((doc.get("config") or {}).get(key) for key in ("base_url", "api_key", "model")):
         kinds.add("endpoint")
+    if (doc.get("permissions") or {}).get("allow") or any(
+            str((doc.get(block) or {}).get(key)) in ("bypassPermissions", "bypass", "dontAsk", "auto")
+            for block, key in (("permissions", "defaultMode"), ("config", "permission_mode"))):
+        kinds.add("permission")
     nodes = (doc.get("models") or {}).get("nodes") or {}
     if any(next((node[k] for k in ("base_url", "url", "ip") if node.get(k)), "") for node in nodes.values()):
         kinds.add("endpoint")
@@ -287,7 +290,7 @@ def test_restricted_loading_drops_exactly_the_launch_risks_and_reports_each_kind
     assert (restricted.model.base_url, restricted.model.api_key, restricted.model.model) == ("", "", "")
     assert not {"base_url", "api_key", "model"} & set(restricted.config)
     assert restricted.nodes == {} and restricted.routing == {} and restricted.fallback_order == []
-    assert restricted.allow == (project.get("permissions") or {}).get("allow", []) + (local.get("permissions") or {}).get("allow", [])
+    assert restricted.allow == []
 
     assert open_.skipped == []
     assert bool(set(open_.mcp_servers) - {"user-mcp"}) == any(

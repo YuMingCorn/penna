@@ -263,7 +263,7 @@ def test_a_numeric_setting_is_accepted_only_inside_its_declared_range(spec, raw)
 def test_a_secret_setting_never_prints_more_than_its_first_three_and_last_four_characters(key):
     assume(key != "local")
     shown = CONFIG_SPECS["api_key"].format(key)
-    assert shown == f"{key[:3]}...{key[-4:]}"
+    assert shown == ("****" if len(key) < 16 else f"{key[:3]}...{key[-4:]}")
     short = CONFIG_SPECS["api_key"].format(key[:8])
     assert short == "****"
 
