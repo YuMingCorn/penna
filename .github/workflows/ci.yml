@@ -5,6 +5,44 @@ on:
   pull_request:
 
 jobs:
+  gates:
+    # 架構閘門：型別、名稱檢查，以及崩潰復原、並發上限與備援的確定性回歸測試（不連網、不需要模型）。
+    # 這些測試也在下面的完整測試裡；這裡分成具名步驟，失敗時直接看得出是哪一道閘門。
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Python 3.13
+        run: uv python install 3.13
+
+      - name: Sync workspace dependencies
+        run: uv sync --python 3.13 --extra test
+
+      - name: mypy --strict (runtime, context, model)
+        run: uv run --python 3.13 mypy --strict src/penna/runtime src/penna/context src/penna/model
+
+      - name: Undefined and unused names (ruff)
+        run: uvx ruff check --select F821,F401,F811,F841,F823 --output-format concise src/penna
+
+      - name: Layering and bounded concurrency
+        run: uv run --python 3.13 pytest -q tests/test_architecture_layers.py tests/test_concurrency_bounds.py tests/test_agent_split.py
+
+      - name: Deterministic eval and cassette replay (recorded model streams, offline eval grading)
+        run: uv run --python 3.13 pytest -q tests/test_cassette_replay.py tests/test_eval_closeness.py
+
+      - name: Crash recovery (real SIGKILL) and the session event log
+        run: uv run --python 3.13 pytest -q tests/test_sigkill_recovery.py tests/test_session_wal.py
+
+      - name: Concurrency limits, time limits and the call breaker
+        run: uv run --python 3.13 pytest -q tests/test_concurrency_limits.py tests/test_limits.py
+
+      - name: Failover for every role and mid-stream retry
+        run: uv run --python 3.13 pytest -q tests/test_failover_all_roles.py tests/test_failover.py tests/test_turn_runner.py
+
   test-and-package:
     strategy:
       fail-fast: false
