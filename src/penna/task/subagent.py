@@ -3,6 +3,11 @@
 - 共用父 agent 的模型（含全域同時呼叫上限）、權限引擎、背景工作、hooks、專案上下文與任務清單。
 - 遞迴派生：子 agent 的 depth = 父 depth + 1。只有 depth + 1 < max_depth 時子 agent 還留著 Agent 工具；
   父 agent 已在 max_depth 時直接拒絕派生。
+- 上限（都來自父 agent 的設定，超過時回傳錯誤給模型，不會排隊等）：一次最上層請求最多派生 max_total_subagents 個
+  （含背景，整棵樹共用 agent.scope.run）；背景子 agent 同時最多 max_background_tasks 個（整個會話）。
+  一個 agent 同時在跑的前景子 agent 最多 max_concurrent_subagents 個，多的等前面的結束（每個 agent 自己一組名額，
+  所以子 agent 再派生時不會等它上層佔著的名額）。
+- 子 agent 結束（含被取消）時，它派出、還在跑的背景 Bash 一律結束（整棵行程樹），回報裡註明。
 - permission_mode（可選）替這次派生指定權限模式；比父 agent 寬鬆的模式會被收斂成父 agent 的模式。
 - background=true 時交給背景任務執行器（pending → running → completed | failed | killed），立即回傳任務 id；
   結果在父 agent 下一輪開頭注入。背景子 agent 不能向使用者詢問權限（需要確認的呼叫一律拒絕），也沒有 AskUser；
@@ -22,7 +27,8 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from ..runtime import events as ev
 from ..permission.engine import MODE_ORDER, MODES, normalize_mode
-from ..tools.base import Tool, ToolContext, ToolOutput, obj
+from ..task.runner import TaskLimitError
+from ..tools.base import MAX_TOOL_TIMEOUT, Tool, ToolContext, ToolOutput, obj
 
 if TYPE_CHECKING:
     from ..model.client import ModelClient
@@ -103,6 +109,13 @@ def _with_handover(note: str, handed: list[str]) -> str:
     return f"{note}; {extra}" if note else extra
 
 
+def _with_stopped_jobs(note: str, stopped: list[str]) -> str:
+    if not stopped:
+        return note
+    extra = f"background job(s) {', '.join(stopped)} started by this subagent were stopped when it finished"
+    return f"{note}; {extra}" if note else extra
+
+
 def _report(name: str, done: ev.Done | None, note: str) -> tuple[str, str, int, str]:
     """回傳 (完整回報文字, stop_reason, 輪數, 最終文字)。"""
     final = (done.final_text if done else "").strip()
@@ -137,6 +150,14 @@ def agent_tool(max_turns: int = 50) -> Tool:
         if mode is None:
             return ToolOutput(f"Error: {note}", True)
         background = _truthy(args.get("background"))
+        runner, cfg = parent.services.background_tasks, parent.config
+        if background and not runner.has_room(cfg.max_background_tasks):
+            return ToolOutput(f"Error: {runner.live_count()} background tasks are already running "
+                              f"(max_background_tasks {cfg.max_background_tasks}); wait for one to finish, "
+                              "or run this subagent in the foreground", True)
+        if not scope.run.claim_subagent():   # 檢查與記帳之間沒有 await：同一批並行的 Agent 呼叫也不會超過
+            return ToolOutput(f"Error: this request already started {scope.run.subagents_started} subagents "
+                              f"(max_total_subagents {cfg.max_total_subagents}); do the remaining work yourself", True)
         name = f"{scope.name}.sub{next(counter)}" if scope.name != "lead" else f"sub{next(counter)}"
 
         node_hint = str(args.get("node") or args.get("tier") or "").strip()
@@ -158,7 +179,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
             can_ask=can_ask,
         )
 
-        runner = parent.services.background_tasks
+        jobs = parent.services.jobs
         if background:
             async def job() -> str:
                 try:
@@ -166,14 +187,18 @@ def agent_tool(max_turns: int = 50) -> Tool:
                 finally:
                     # 交給這個背景任務目前的 owner：發起的父 agent 若已結束，任務早已轉給更上層
                     handed = runner.reassign(child.scope.task_owner, rec.owner)
-                text, stop, _, _ = _report(name, done, _with_handover(note, handed))
+                    stopped = jobs.kill_owned_by(child.scope.name)
+                text, stop, _, _ = _report(name, done, _with_stopped_jobs(_with_handover(note, handed), stopped))
                 if stop != "end_turn":
                     raise RuntimeError(text)
                 return text
 
-            rec = await runner.submit(
-                f"Agent {name}: {desc}", job, description=prompt[:500], depth=child.scope.depth,
-                permission_mode=mode, owner=scope.task_owner)
+            try:
+                rec = await runner.submit(
+                    f"Agent {name}: {desc}", job, description=prompt[:500], depth=child.scope.depth,
+                    permission_mode=mode, owner=scope.task_owner, limit=cfg.max_background_tasks)
+            except TaskLimitError as e:   # 上面已檢查過；這裡是保險
+                return ToolOutput(f"Error: {e}", True)
             tctx.send(ev.SubagentSpawned(name=name, description=f"{desc} (background {rec.id})"))
             lines = [f"[subagent {name} started in background: task_id={rec.id}, state={rec.state}]"]
             if note:
@@ -185,12 +210,14 @@ def agent_tool(max_turns: int = 50) -> Tool:
                          "when it finishes. Background subagents cannot ask the user for permission or questions.")
             return ToolOutput("\n".join(lines))
 
-        tctx.send(ev.SubagentSpawned(name=name, description=desc))
-        try:
-            done = await _drive(child, prompt, tctx.can_use_tool, tctx.forward)
-        finally:
-            handed = runner.reassign(child.scope.task_owner, scope.task_owner)
-        text, stop, turns, final = _report(name, done, _with_handover(note, handed))
+        async with scope.subagent_slots:   # 這個 agent 同時在跑的前景子 agent；多的在這裡等
+            tctx.send(ev.SubagentSpawned(name=name, description=desc))
+            try:
+                done = await _drive(child, prompt, tctx.can_use_tool, tctx.forward)
+            finally:
+                handed = runner.reassign(child.scope.task_owner, scope.task_owner)
+                stopped = jobs.kill_owned_by(child.scope.name)
+        text, stop, turns, final = _report(name, done, _with_stopped_jobs(_with_handover(note, handed), stopped))
         tctx.send(ev.SubagentFinished(name=name, stop_reason=stop, turns=turns, result_preview=final[:200]))
         return ToolOutput(text, stop != "end_turn")
 
@@ -199,7 +226,8 @@ def agent_tool(max_turns: int = 50) -> Tool:
         "Launch a subagent with a fresh, independent context to handle a focused task (e.g. research a question "
         "across many files, or do a self-contained change), and get back only its final report. Use it to keep "
         "your own context small. The subagent cannot see this conversation, so the prompt must contain every "
-        "detail it needs. Several Agent calls in one turn run in parallel. Subagents may launch their own "
+        "detail it needs. Several Agent calls in one turn run in parallel, a limited number at a time. "
+        "Subagents may launch their own "
         "subagents up to a fixed nesting depth. Set background=true to get a task id right away and receive "
         "the report in a later turn; set permission_mode to run the subagent under a stricter mode "
         "(e.g. 'plan' for read-only research).",
@@ -212,5 +240,6 @@ def agent_tool(max_turns: int = 50) -> Tool:
                             "description": "Run in the background and return a task id immediately (default false)"}},
             ["description", "prompt"]),
         run, kind="other", read_only=True, auto_allow=True, max_output=RESULT_LIMIT,
+        timeout_s=MAX_TOOL_TIMEOUT,   # 前景子 agent 可能跑很久；背景子 agent 立刻回傳，不受影響
         # 子 agent 不共用檢查點：它可能寫檔時（不是 plan 模式），父 agent 在啟動它之前先拍，/rewind 才救得回來
         changes_files_fn=lambda args: args.get("permission_mode") != "plan")

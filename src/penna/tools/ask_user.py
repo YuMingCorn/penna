@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 
 from ..runtime import events as ev
-from .base import Tool, ToolContext, ToolOutput, obj
+from .base import MAX_TOOL_TIMEOUT, Tool, ToolContext, ToolOutput, obj
 
 MAX_QUESTIONS = 4
 MAX_OPTIONS = 4
@@ -218,4 +218,5 @@ def ask_user_tools() -> list[Tool]:
         obj({"questions": {"type": "array", "items": question,
                            "description": f"1-{MAX_QUESTIONS} questions, asked together"}}, ["questions"]),
         _run, kind="other", read_only=False, auto_allow=True, needs_user=True,
+        timeout_s=MAX_TOOL_TIMEOUT,   # 等人回答：給最長的時間，但不是無限
         render_call_fn=lambda args: f"AskUser({call_headers(args)})", render_result_fn=result_summary)]

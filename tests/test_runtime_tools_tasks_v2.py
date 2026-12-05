@@ -127,7 +127,7 @@ async def test_query_done_carries_matching_terminal(tmp_path, case):
         ctx.reconfigure(max_turns=1)
         expected = ev.TerminalMaxTurns(max_turns=1)
     elif case == "token_budget":
-        ctx.reconfigure(compaction=replace(ctx.config.compaction, max_query_tokens=10))
+        ctx.reconfigure(token_budget=10)
     elif case == "hook_stop":
         ctx.services.hooks.add("after_tool", lambda p: HookOutcome(stop=True, stop_reason="enough"))
         expected = ev.TerminalHookStop(reason="enough")

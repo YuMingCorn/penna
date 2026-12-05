@@ -17,6 +17,9 @@
                                query_hook_dispatch 只算 query() 自己的函式本體。
   gather_fanout                src/penna 裡對動態集合（*args 或產生器）呼叫 asyncio.gather 的位置數，不含 runtime/limits.py
   spawn_count                  asyncio.ensure_future / create_task 的位置數
+  unbounded_sites              沒有上限的並行點：動態 gather（limits.py 以外），加上不在 SPAWN_BOUNDS 裡的
+                               ensure_future / create_task（以「檔案:所在函式」認）。SPAWN_BOUNDS 每一項寫明上限從哪裡來；
+                               tests/test_concurrency_bounds.py 要求它是空的，而且 SPAWN_BOUNDS 沒有過期的項目
   semaphores                   asyncio.Semaphore / ResizableSemaphore 的建立位置數
   module_singletons            runtime/、context/、model/、task/ 模組層級的可變單例（模組層級把類別實例或 count() 指派給名字）
   mypy_strict_errors           （--mypy）mypy --strict 對 runtime/、context/、model/ 的錯誤數
@@ -207,25 +210,65 @@ def hook_metrics() -> dict:
     return {"hook_events": events, "hook_kinds": kinds, "hook_calls": sites}
 
 
+# 每一個 ensure_future / create_task 的上限從哪裡來（鍵是「檔案:所在函式」）。新增一個沒列在這裡的就算沒有上限。
+SPAWN_BOUNDS: dict[str, str] = {
+    "cli/app.py:amain": "one full-screen task per process",
+    "cli/app.py:run_prompt": "one request at a time: the task is awaited before the next prompt",
+    "cli/steering.py:scope": "one input reader per running request",
+    "cli/steering.py:_kick": "one pump; a new one starts only after the previous one is done",
+    "cli/web.py:_ask": "one running request and one disconnect watcher per page request",
+    "model/client.py:_start_reprobe": "at most one per model: the flag is flipped before the task starts",
+    "runtime/executor.py:maybe_launch": "early starts are capped at max_parallel_tools per turn",
+    "runtime/executor.py:_prepare_early": "one per early start (capped above); the run waits for a tool slot",
+    "runtime/executor.py:_drain_while": "one runner and one queue reader per batch",
+    "runtime/limits.py:bounded_gather": "each task waits on the semaphore before it starts its work",
+    "task/runner.py:start": "submit() refuses past limit (max_background_tasks)",
+    "tools/bash.py:start": "start() refuses past limit (max_background_jobs)",
+    "tools/shell.py:collect": "one output reader per running command",
+    "tools/worktree.py:run": "one merge per tool call; tool calls wait for a tool slot",
+}
+
+
+def _calls_with_function(tree: ast.AST) -> list[tuple[ast.Call, str]]:
+    """每一個呼叫和包住它的最內層函式名稱（模組層級是 "<module>"）。"""
+    out: list[tuple[ast.Call, str]] = []
+
+    def visit(node: ast.AST, fn: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            inner = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else fn
+            if isinstance(child, ast.Call):
+                out.append((child, fn))
+            visit(child, inner)
+
+    visit(tree, "<module>")
+    return out
+
+
 def concurrency() -> dict:
-    fanout, spawns, sems = [], [], []
+    fanout, spawns, sems, unbounded = [], [], [], []
+    seen_keys: set[str] = set()
     for py in sorted(PKG.rglob("*.py")):
         rel = py.relative_to(PKG).as_posix()
         tree = ast.parse(py.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
+        for node, fn in _calls_with_function(tree):
             name = _dotted(node.func)
             if name.endswith("asyncio.gather") or name == "gather":
                 dynamic = any(isinstance(a, (ast.Starred, ast.GeneratorExp)) for a in node.args)
                 if dynamic and rel != "runtime/limits.py":
                     fanout.append(f"{rel}:{node.lineno}")
+                    unbounded.append(f"{rel}:{node.lineno} gather")
             elif name.split(".")[-1] in ("ensure_future", "create_task"):
                 spawns.append(f"{rel}:{node.lineno}")
+                key = f"{rel}:{fn}"
+                seen_keys.add(key)
+                if key not in SPAWN_BOUNDS:
+                    unbounded.append(f"{rel}:{node.lineno} spawn in {fn}")
             elif name.split(".")[-1] in ("Semaphore", "BoundedSemaphore", "ResizableSemaphore"):
                 sems.append(f"{rel}:{node.lineno}")
     return {"gather_fanout": len(fanout), "gather_fanout_site_list": fanout, "spawn_count": len(spawns),
-            "spawn_site_list": spawns, "semaphores": len(sems), "semaphore_site_list": sems}
+            "spawn_site_list": spawns, "semaphores": len(sems), "semaphore_site_list": sems,
+            "unbounded_sites": len(unbounded), "unbounded_site_list": unbounded,
+            "stale_spawn_bounds": sorted(set(SPAWN_BOUNDS) - seen_keys)}
 
 
 def module_singletons() -> dict:

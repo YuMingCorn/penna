@@ -11,8 +11,8 @@ import codecs
 import itertools
 from dataclasses import dataclass, field
 
-from .base import Tool, ToolContext, ToolOutput, obj
-from .shell import ProcessTree, collect, current_shell, decode, spawn
+from .base import DEFAULT_BACKGROUND_JOBS, Tool, ToolContext, ToolOutput, obj
+from .shell import LINGER_SECONDS, ProcessTree, collect, current_shell, decode, spawn
 
 # 背景工作收尾時，等輸出讀取工作結束的上限；到了就取消，shutdown 才能在 1 秒內返回
 SHUTDOWN_WAIT_SECONDS = 0.4
@@ -40,18 +40,47 @@ class JobNotice:
     tail: str
 
 
+BASH_MAX_TIMEOUT = 600   # 指令自己的 timeout 參數上限（秒）
+# 執行器的時間上限：指令最長的 timeout，加上結束整棵行程樹後等管線關閉與行程結束的時間，再留一點餘裕
+BASH_TOOL_TIMEOUT = BASH_MAX_TIMEOUT + 2 * LINGER_SECONDS + 30
+
+
+class JobLimitError(RuntimeError):
+    """同時在跑的背景 Bash 已達上限。"""
+
+
 @dataclass
 class JobManager:
+    """整個會話的背景 Bash。同時在跑的數量有上限（start 的 limit）；派出它的子 agent 結束時由 kill_owned_by 收掉。"""
     jobs: dict[str, Job] = field(default_factory=dict)
     notices: list[JobNotice] = field(default_factory=list)
     _ids: itertools.count = field(default_factory=lambda: itertools.count(1))
+    _starting: int = 0   # 已通過上限檢查、還在啟動行程的數量：同時啟動的呼叫也不會超過上限
 
-    async def start(self, command: str, cwd, agent: str, env: dict[str, str]) -> Job:
-        proc, tree = await spawn(command, cwd, env=env)
+    def live_count(self) -> int:
+        return sum(1 for j in self.jobs.values() if not j.done) + self._starting
+
+    async def start(self, command: str, cwd, agent: str, env: dict[str, str], *,
+                    limit: int = DEFAULT_BACKGROUND_JOBS) -> Job:
+        if self.live_count() >= limit:
+            raise JobLimitError(f"{self.live_count()} background jobs are already running (limit {limit}); "
+                                "wait for one to finish or stop one with KillShell first")
+        self._starting += 1
+        try:
+            proc, tree = await spawn(command, cwd, env=env)
+        finally:
+            self._starting -= 1
         job = Job(id=f"bg_{next(self._ids)}", command=command, agent=agent, proc=proc, tree=tree)
         job.task = asyncio.create_task(self._pump(job))
         self.jobs[job.id] = job
         return job
+
+    def kill_owned_by(self, agent: str) -> list[str]:
+        """結束 agent 派出、還在跑的背景工作（整棵行程樹），回傳它們的 id。"""
+        ids = [j.id for j in self.jobs.values() if j.agent == agent and not j.done]
+        for job_id in ids:
+            self.jobs[job_id].tree.kill()
+        return ids
 
     async def _pump(self, job: Job) -> None:
         assert job.proc.stdout
@@ -106,10 +135,14 @@ class JobManager:
 async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
     command = args["command"]
     if args.get("run_in_background"):
-        job = await ctx.jobs.start(command, ctx.workdir, ctx.agent_name, ctx.child_env.build())
+        try:
+            job = await ctx.jobs.start(command, ctx.workdir, ctx.agent_name, ctx.child_env.build(),
+                                       limit=ctx.max_background_jobs)
+        except JobLimitError as e:
+            return ToolOutput(f"Error: {e}", True)
         return ToolOutput(f"Started background job {job.id}. You will be notified when it finishes; "
                           f"use BashOutput(job_id=\"{job.id}\") to check output earlier.")
-    timeout = max(1, min(int(args.get("timeout") or 120), 600))
+    timeout = max(1, min(int(args.get("timeout") or 120), BASH_MAX_TIMEOUT))
     proc, tree = await spawn(command, ctx.workdir, env=ctx.child_env.build())
     res = await collect(proc, tree, timeout)   # 邊跑邊收：逾時被砍掉時，已經印出的內容還在
     text = decode(res.stdout).strip() or "(no output)"
@@ -141,7 +174,7 @@ def bash_tools() -> list[Tool]:
              obj({"command": {"type": "string"},
                   "timeout": {"type": "integer", "description": "Seconds before the command is killed (default 120, max 600)."},
                   "run_in_background": {"type": "boolean"}}, ["command"]),
-             _bash, kind="bash"),
+             _bash, kind="bash", timeout_s=BASH_TOOL_TIMEOUT),
         Tool("BashOutput", "Read new output from a background job started with Bash run_in_background.",
              obj({"job_id": {"type": "string"}}, ["job_id"]),
              _bash_output, read_only=True, auto_allow=True, needs="Bash"),

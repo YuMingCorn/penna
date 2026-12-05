@@ -172,20 +172,22 @@ async def test_summary_keeps_open_tasks(tmp_path):
 async def test_token_budget_stops_query(tmp_path):
     turns = [call("Glob", {"pattern": "*"}, f"c{i}") + [ev.Usage(prompt_tokens=600, completion_tokens=10,
                                                                 total_tokens=610)] for i in range(5)]
-    ctx, s = make(tmp_path, FakeModel(*turns), max_query_tokens=1000)
+    ctx, s = make(tmp_path, FakeModel(*turns))
+    ctx.reconfigure(token_budget=1000)
     events = await collect(query("x", ctx))
     assert events[-1].stop_reason == "token_budget" and events[-1].turns == 2
 
 
 @pytest.mark.asyncio
-async def test_repeated_failure_hint(tmp_path):
+async def test_the_same_failing_call_is_refused_after_three_failures(tmp_path):
     bad = {"file_path": "missing.txt", "old_string": "a", "new_string": "b"}
-    model = FakeModel(*[call("Edit", bad, f"c{i}") for i in range(3)], text("放棄"))
+    model = FakeModel(*[call("Edit", bad, f"c{i}") for i in range(4)], text("放棄"))
     ctx, s = make(tmp_path, model)
     ctx.reconfigure(mode="acceptEdits")
     await collect(query("改檔", ctx))
     tool_msgs = [m["content"] for m in s.messages if m["role"] == "tool"]
-    assert "[penna]" not in tool_msgs[1] and "failed 3 times" in tool_msgs[2]
+    assert all("[circuit_open]" not in m for m in tool_msgs[:3])     # 前三次真的執行了（都失敗）
+    assert tool_msgs[3].startswith("Error: [circuit_open] tool=Edit consecutive_failures=3")
 
 
 @pytest.mark.asyncio

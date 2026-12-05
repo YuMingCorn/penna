@@ -164,7 +164,8 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     else:
         session = Session.create(cfg.workdir)
     run_config = RunConfig(mode=mode, max_turns=cfg.max_turns, compaction=compaction_for(cfg), language=cfg.language,
-                           profile=cfg.profile, guards=profile_guards(cfg), memory_select=cfg.memory_select)
+                           profile=cfg.profile, guards=profile_guards(cfg), memory_select=cfg.memory_select,
+                           token_budget=cfg.max_query_tokens or "auto")
     services = RuntimeServices(permissions=perms, hooks=HookDispatcher(cfg.workdir, child_env=child_env),
                                model_pool=pool, checkpoints=CheckpointManager(cfg.workdir),
                                mcp=MCPManager(settings.mcp_servers, workdir=cfg.workdir, child_env=child_env),

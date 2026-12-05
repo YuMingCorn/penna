@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from ..runtime.agent import Agent
 
 MAX_OUTPUT = 30_000
+MAX_TOOL_TIMEOUT = 3600.0       # 工具可以宣告的最長執行時間（秒）；沒有不限時的工具
+DEFAULT_BACKGROUND_JOBS = 8     # 整個會話同時在跑的背景 Bash 上限（RunConfig.max_background_jobs 的預設）
 RENDER_ARG_CHARS = 80
 RENDER_RESULT_CHARS = 120
 PRIMARY_ARGS = ("file_path", "path", "command", "pattern", "url", "query", "name", "description", "prompt")
@@ -56,6 +58,7 @@ class ToolContext:
     tool_name: str = ""
     aemit: Callable[[Any], Awaitable[None]] | None = None
     child_env: ChildEnv = field(default_factory=ChildEnv)   # 執行器放入整個會話共用的那一個；單獨呼叫工具時是空的規則
+    max_background_jobs: int = DEFAULT_BACKGROUND_JOBS      # 執行器依呼叫它的 agent 的設定填入
 
     def send(self, event: Any) -> None:
         if self.emit is not None:
@@ -105,6 +108,12 @@ class Tool:
     guard_reason_fn: Callable[[dict], str | None] | None = None   # 回傳詢問理由 = 每次都問，「一律允許」與 auto 分類器都不涵蓋
     # 權限上不算修改、但這次呼叫可能間接改到檔案（例如 Agent 啟動會寫檔的子 agent）：回傳 True 時執行前先拍檢查點
     changes_files_fn: Callable[[dict], bool] | None = None
+    # 執行時間上限（秒）；None = 用 agent 設定的 tool_timeout_s。到了就取消這次呼叫並回報逾時。不能是無限
+    timeout_s: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.timeout_s is not None and not 0 < self.timeout_s <= MAX_TOOL_TIMEOUT:
+            raise ValueError(f"tool {self.name!r}: timeout_s must be in (0, {MAX_TOOL_TIMEOUT:g}], got {self.timeout_s}")
 
     def is_read_only(self, args: dict) -> bool:
         return self.read_only_fn(args) if self.read_only_fn else self.read_only

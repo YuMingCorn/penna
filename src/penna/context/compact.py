@@ -38,7 +38,7 @@ def cleared_placeholder(path: str = "") -> str:
     return f"{_CLEARED_HEAD}；完整輸出存在 {path}，需要時用 Read 讀取（可用 offset/limit 分段）]"
 
 
-def is_cleared(content: object) -> bool:
+def is_cleared(content: str | list[Any] | None) -> bool:
     return isinstance(content, str) and content.startswith(_CLEARED_HEAD)
 
 SUMMARY_PROMPT = """Your context window is almost full, so this conversation will be compacted.
@@ -76,13 +76,11 @@ class CompactionConfig:
     summarize_at: int = 100_000
     keep_tool_results: int = 3
     keep_recent_turns: int = 2
-    max_query_tokens: int = 0
-    repeat_failure_limit: int = 3
     policy: WindowPolicy | None = None   # for_window 建出來的才有：門檻跟著視窗走；直接寫死 clear_at／summarize_at 的就是固定值
 
     @classmethod
     def for_window(cls, context_tokens: int, clear_cap: int = 64_000, summary_cap: int = 100_000,
-                   max_query_tokens: int = 0, clear_ratio: float = DEFAULT_CLEAR_RATIO,
+                   clear_ratio: float = DEFAULT_CLEAR_RATIO,
                    summary_ratio: float = DEFAULT_SUMMARY_RATIO) -> "CompactionConfig":
         """門檻跟著視窗成比例：清除點 = 視窗 × clear_ratio，摘要點 = 視窗 × summary_ratio；各自再用 clear_cap／summary_cap
         封頂（封頂 <= 0 = 不封頂）。摘要點不低於清除點。視窗未知（<= 0）時沒有比例可算，直接用封頂，封頂也是 0 就用預設值。
@@ -99,7 +97,7 @@ class CompactionConfig:
         else:
             clear_at = clear_cap if clear_cap > 0 else defaults.clear_at
             summarize_at = summary_cap if summary_cap > 0 else defaults.summarize_at
-        return cls(clear_at=clear_at, summarize_at=max(summarize_at, clear_at), max_query_tokens=max_query_tokens,
+        return cls(clear_at=clear_at, summarize_at=max(summarize_at, clear_at),
                    policy=WindowPolicy(clear_ratio, summary_ratio, clear_cap, summary_cap))
 
     def at_window(self, context_tokens: int) -> "CompactionConfig":
@@ -316,7 +314,7 @@ def _unesc(text: str) -> str:
     return _UNESC.sub(lambda m: f"<{m.group(1)}/{m.group(2)}>", text)
 
 
-def _tool_args(raw: object) -> dict[str, Any]:
+def _tool_args(raw: str | dict[str, Any] | None) -> dict[str, Any]:
     try:
         data = json.loads(raw) if isinstance(raw, str) else raw
     except json.JSONDecodeError:
@@ -361,7 +359,7 @@ def collect_kept(messages: list[dict[str, Any]]) -> list[KeptItem]:
     return list(items.values())
 
 
-def _as_list(value: object) -> list[object]:
+def _as_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
 
 

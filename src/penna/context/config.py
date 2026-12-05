@@ -357,7 +357,7 @@ def compaction_for(cfg: Config, context_tokens: int | None = None) -> "Compactio
 
     window = cfg.context_tokens if context_tokens is None else context_tokens
     comp = CompactionConfig.for_window(window, cfg.compact_clear_tokens, cfg.compact_summary_tokens,
-                                       cfg.max_query_tokens, clear_ratio=cfg.compact_clear_ratio,
+                                       clear_ratio=cfg.compact_clear_ratio,
                                        summary_ratio=cfg.compact_threshold)
     return replace(comp, keep_recent_turns=max(0, int(cfg.compact_keep_recent)))
 
@@ -462,7 +462,7 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("seed", "int", "取樣亂數種子（留空＝不固定）", optional=True),
     _spec("extra_body", "json", "原樣附加到請求的伺服器參數（JSON 物件，例如 {\"mirostat\": 2}）", optional=True),
     _spec("max_turns", "int", "單次請求的最大輪數", min_value=1),
-    _spec("max_query_tokens", "int", "單次請求 token 預算（0＝不限）", min_value=0),
+    _spec("max_query_tokens", "int", "單次請求（含子 agent）的 token 預算（0＝自動：模型視窗 × 100；沒有不限）", min_value=0),
     _spec("context_tokens", "int", "模型上下文視窗大小（tokens）", min_value=1024),
     _spec("compact_keep_recent", "int", "摘要壓縮時原樣保留的最近輪數", min_value=0, max_value=50),
     _spec("compact_threshold", "float", "上下文達視窗多少比例時摘要壓縮", min_value=0.1, max_value=1.0),

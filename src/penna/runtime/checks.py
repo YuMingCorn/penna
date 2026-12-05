@@ -9,7 +9,7 @@ glob 比對相對路徑或檔名。通過的檢查不輸出任何東西，不佔
 
 from __future__ import annotations
 
-import asyncio
+from functools import partial
 import fnmatch
 import math
 import re
@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from ..context.config import ChildEnv
+from .limits import IO_FANOUT, bounded_gather
 from ..tools.shell import LINGER_SECONDS, collect, decode, spawn
 
 DEFAULT_TIMEOUT = 60
@@ -102,7 +103,8 @@ def edit_check_hook(checks: list[EditCheck], workdir: Path,
             rel = path.resolve().relative_to(root).as_posix()
         except ValueError:
             return None   # 工作目錄外的檔案不歸專案的檢查管
-        results = await asyncio.gather(*(_run(c, rel, root, child_env) for c in checks if c.applies_to(rel)))
+        results = await bounded_gather(IO_FANOUT, [partial(_run, c, rel, root, child_env)
+                                                   for c in checks if c.applies_to(rel)])
         failed = [r for r in results if r]
         return "\n\n".join(failed) or None
 

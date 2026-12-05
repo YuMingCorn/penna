@@ -1,10 +1,14 @@
 """Agent：一個 agent 由三個部分組成，各自有清楚的生命週期與共用範圍。
 
-RunConfig        不可變的設定（frozen，深層也不可變）：權限模式、輪數、壓縮門檻、語言、助理類型……
+RunConfig        不可變的設定（frozen，深層也不可變）：權限模式、輪數、壓縮門檻、語言、助理類型，
+                 以及所有資源上限（工具並行數、工具逾時、子 agent 與背景工作的數量、token 預算、重複失敗次數）。
+                 每個上限都有安全的預設值，不能設成無限。
                  改設定時換掉整個值（agent.reconfigure(...)），所有程式在用到時才讀 agent.config，不會留著舊值。
 RuntimeServices  整棵 agent 樹共用的基礎設施：模型池、權限規則、hooks、背景工作與背景任務、任務清單、
                  checkpoint、瀏覽器、MCP……派生的 agent 拿到同一個物件。由建立它的一方（CLI、測試）負責 aclose。
 AgentScope       每個 agent 自己的狀態：名字、深度、工作目錄、模型、工具、對話、用量……
+                 run（RunLimits）是這次最上層請求的 token 帳本與子 agent 總數：depth 0 的 agent 每次請求換一份新的，
+                 派生的 agent 拿到同一份，所以整棵樹記在同一本帳上。
 
 每個欄位都在 metadata 標明派生 agent（spawn_child）時怎麼處理（Inherit）：
   INHERIT  派生的 agent 用同一個值（同一個物件）
@@ -16,17 +20,19 @@ spawn_child 只照這些標記組出新的值；新增欄位沒有標記，或 D
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
 from dataclasses import MISSING, Field, dataclass, field, fields, replace
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from . import events as ev
 from .executor import DEFAULT_QUEUE_MAXSIZE
 from .hooks import HookDispatcher
+from .limits import BudgetLedger, RunLimits
 from .usage import UsageTracker
 from ..context.compact import CompactionConfig
 from ..context.config import DEFAULT_LANGUAGE, ChildEnv
@@ -42,7 +48,7 @@ from ..task.runner import BackgroundTaskRunner
 from ..task.store import TaskStore
 from ..task.worktree import WorktreeManager
 from ..tools import ToolRegistry, apply_profile, default_tools
-from ..tools.base import Tool
+from ..tools.base import DEFAULT_BACKGROUND_JOBS, MAX_TOOL_TIMEOUT, Tool
 from ..tools.bash import JobManager
 from ..tools.browser import BrowserSession
 from ..tools.mcp import MCPManager
@@ -52,6 +58,12 @@ if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
 DEFAULT_MAX_DEPTH = 3
+DEFAULT_TOOL_TIMEOUT = 120.0        # 秒；工具沒有自己宣告 timeout_s 時用這個
+BUDGET_WINDOWS = 100                # token_budget="auto"：一次請求最多用掉模型視窗的這麼多倍
+FALLBACK_TOKEN_BUDGET = 5_000_000   # token_budget="auto" 且視窗未知時的預算
+# 必須 >= 1 的上限欄位（0 或負數沒有意義，也不能拿來表示「不限」）
+POSITIVE_LIMITS = ("max_turns", "max_depth", "repeat_failure_limit", "max_parallel_tools", "max_concurrent_subagents",
+                   "max_total_subagents", "max_background_tasks", "max_background_jobs")
 AskUserFn = Callable[[ev.UserQuestion], Awaitable[list[ev.QuestionAnswer] | None]]   # 每題一個回答；None = 全都沒有回答
 SteerFn = Callable[[], list[str]]
 
@@ -91,10 +103,26 @@ class RunConfig:
     memory_select: bool = _policy(Inherit.INHERIT, default=True)     # false = 每次請求前不挑記憶，索引照舊
     max_depth: int = _policy(Inherit.INHERIT, default=DEFAULT_MAX_DEPTH)   # Agent 工具最多能遞迴到這一層（含）
     event_queue_maxsize: int = _policy(Inherit.INHERIT, default=DEFAULT_QUEUE_MAXSIZE)
+    # 一次最上層請求（含所有子 agent）的 token 預算；"auto" = 模型視窗 × BUDGET_WINDOWS（視窗未知時 FALLBACK_TOKEN_BUDGET）
+    token_budget: int | Literal["auto"] = _policy(Inherit.INHERIT, default="auto")
+    repeat_failure_limit: int = _policy(Inherit.INHERIT, default=3)     # 同一個呼叫連續失敗這麼多次後，下一次直接拒絕
+    tool_timeout_s: float = _policy(Inherit.INHERIT, default=DEFAULT_TOOL_TIMEOUT)
+    max_parallel_tools: int = _policy(Inherit.INHERIT, default=8)       # 一個 agent 同時在跑的工具呼叫
+    max_concurrent_subagents: int = _policy(Inherit.INHERIT, default=4)  # 一個 agent 同時在跑的前景子 agent
+    max_total_subagents: int = _policy(Inherit.INHERIT, default=16)     # 一次最上層請求最多派生的子 agent（含背景）
+    max_background_tasks: int = _policy(Inherit.INHERIT, default=8)     # 整個會話同時在跑的背景子 agent
+    max_background_jobs: int = _policy(Inherit.INHERIT, default=DEFAULT_BACKGROUND_JOBS)   # 同時在跑的背景 Bash
 
     def __post_init__(self) -> None:
         if not isinstance(self.guards, MappingProxyType):
             object.__setattr__(self, "guards", MappingProxyType(dict(self.guards)))
+        for name in POSITIVE_LIMITS:
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be >= 1, got {getattr(self, name)}")
+        if not 0 < self.tool_timeout_s <= MAX_TOOL_TIMEOUT:
+            raise ValueError(f"tool_timeout_s must be in (0, {MAX_TOOL_TIMEOUT:g}], got {self.tool_timeout_s}")
+        if self.token_budget != "auto" and self.token_budget < 1:
+            raise ValueError(f"token_budget must be >= 1 or 'auto', got {self.token_budget}")
 
 
 @dataclass(eq=False)
@@ -144,6 +172,8 @@ class AgentScope:
     tools: ToolRegistry = _policy(Inherit.DERIVE)
     session: Session = _policy(Inherit.DERIVE)
     usage: UsageTracker = _policy(Inherit.DERIVE)
+    run: RunLimits = _policy(Inherit.INHERIT)                       # 這次最上層請求的 token 帳本與子 agent 總數
+    subagent_slots: asyncio.Semaphore = _policy(Inherit.DERIVE)      # 這個 agent 同時在跑的前景子 agent（每個 agent 一份）
     name: str = _policy(Inherit.DERIVE, default="lead")
     depth: int = _policy(Inherit.DERIVE, default=0)                  # 0 = lead；每往下派生一層 +1
     task_owner: str = _policy(Inherit.DERIVE, default="lead")        # 背景任務的 owner 鍵（lead 是 "lead"，其他是「名字#流水號」）
@@ -177,6 +207,7 @@ SCOPE_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
     "tools": lambda parent, spec: spec.tools,
     "session": lambda parent, spec: spec.session,
     "usage": lambda parent, spec: parent.scope.usage.child(spec.name),
+    "subagent_slots": lambda parent, spec: asyncio.Semaphore(parent.config.max_concurrent_subagents),
     "name": lambda parent, spec: spec.name,
     "depth": lambda parent, spec: parent.scope.depth + 1,
     "task_owner": lambda parent, spec: f"{spec.name}#{parent.services.next_owner_id()}",
@@ -209,6 +240,16 @@ def derive(cls: type[D], current: D, derivations: Mapping[str, Derivation], pare
     return cls(**values)
 
 
+def resolve_token_budget(config: RunConfig, window_tokens: int) -> int:
+    if config.token_budget != "auto":
+        return config.token_budget
+    return window_tokens * BUDGET_WINDOWS if window_tokens > 0 else FALLBACK_TOKEN_BUDGET
+
+
+def new_run_limits(config: RunConfig, window_tokens: int) -> RunLimits:
+    return RunLimits(BudgetLedger(resolve_token_budget(config, window_tokens)), config.max_total_subagents)
+
+
 def child_session(parent: Session, name: str) -> Session:
     """派生 agent 的對話存檔：放在上層對話旁邊（<上層 id>.<名字>.jsonl），存不存檔跟著上層。"""
     return Session(parent.path.with_name(f"{parent.id}.{name}.jsonl"), persist=parent.persist)
@@ -232,6 +273,7 @@ class Agent:
         registry = tools if tools is not None else default_tools()
         apply_profile(registry, cfg.profile)
         scope = AgentScope(workdir=root, model=model, tools=registry, session=session, usage=UsageTracker(name),
+                           run=new_run_limits(cfg, 0), subagent_slots=asyncio.Semaphore(cfg.max_concurrent_subagents),
                            name=name, task_owner=name, system_prompt_extra=system_prompt_extra, ask_user=ask_user,
                            steer=steer)
         return cls(cfg, services if services is not None else RuntimeServices.for_workdir(root), scope)
@@ -255,6 +297,16 @@ class Agent:
         """這個 agent 的模型現在的上下文視窗（tokens）。模型沒有視窗事實（測試用的假模型）時回 0。"""
         fact = getattr(self.scope.model, "window", None)
         return fact.tokens if isinstance(fact, WindowFact) else 0
+
+    def start_request(self) -> None:
+        """depth 0 的 agent 開始一次新的請求：換一份新的 token 帳本與子 agent 計數（依現在的設定與模型視窗）。
+        派生的 agent 沿用上層的那一份，不呼叫這個。"""
+        self.scope.run = new_run_limits(self.config, self.window_tokens())
+
+    def record_model_call(self, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> None:
+        """記一次這個 agent 的模型呼叫：用量樹與這次請求的 token 帳本在同一個地方記，兩者不會不一致。"""
+        self.scope.usage.call(prompt_tokens, completion_tokens, cached_tokens)
+        self.scope.run.ledger.charge((prompt_tokens or 0) + (completion_tokens or 0))
 
     def effective_compaction(self) -> CompactionConfig:
         """現在生效的壓縮門檻：同一套比例與封頂，套在這個 agent 的模型現在的視窗上。"""

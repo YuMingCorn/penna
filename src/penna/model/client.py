@@ -13,6 +13,7 @@ Qwen/Strata 的 `reasoning_content` 這類非標準欄位直接讀得到。
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 import json
 import re
 import time
@@ -31,6 +32,7 @@ from ..model.dialect import (AUTO, DIALECTS, EngineDialect, EngineProbe, WindowF
 from ..model.endpoint import Endpoint, ResizableSemaphore
 from ..model.repetition import Channel, RepetitionAlert, RepetitionConfig, RepetitionDetector
 from ..model.sampling import Sampling
+from ..runtime.limits import IO_FANOUT, bounded_gather, settle
 from ..model.thinking import ThinkSplitter
 
 REPETITION_ABORT = "repetition_abort"
@@ -375,7 +377,7 @@ class OpenAIModel:
         paths = native_paths([self.engine] if fixed else None)
         async with httpx.AsyncClient(headers={"Authorization": f"Bearer {self.api_key}"},
                                      transport=self.transport, timeout=max(0.5, timeout)) as c:
-            results = await asyncio.gather(*(fetch(c, p) for p in ["/v1/models", *paths]))
+            results = await bounded_gather(IO_FANOUT, [partial(fetch, c, p) for p in ["/v1/models", *paths]])
             (_, listing, _), *rest = results
             native = {p: body for p, (ok, body, _) in zip(paths, rest) if ok}
             any_ok = any(ok for ok, _, _ in results)
@@ -483,16 +485,14 @@ class OpenAIModel:
 
     async def settle_background(self) -> None:
         """等背景的再探測做完（測試與需要確定視窗已更新的地方用）。"""
-        if self._background:
-            await asyncio.gather(*self._background, return_exceptions=True)
+        await settle(self._background)
 
     async def aclose_background(self) -> None:
         """收尾：取消還沒做完的背景任務並等它們結束，關閉時不留任務。"""
         tasks = list(self._background)
         for t in tasks:
             t.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await settle(tasks)
 
     async def create_context_model(self, base: str, name: str, num_ctx: int, *, timeout: float = 300.0) -> str:
         """在伺服器上建立帶 num_ctx 的衍生模型 name（以 base 為基礎）；成功回空字串，失敗回原因。

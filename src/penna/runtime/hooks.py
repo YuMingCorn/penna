@@ -28,6 +28,7 @@ matcher 是正規表示式（完整比對），空字串或 "*" 代表全部；o
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 import contextvars
 import inspect
 import json
@@ -41,6 +42,7 @@ from typing import Any, Awaitable, Callable, Literal
 import httpx
 
 from . import events as ev
+from .limits import IO_FANOUT, bounded_gather
 from .trace import judge_scope, traced_judge
 from ..context.config import ChildEnv
 from ..tools.shell import collect, decode, spawn
@@ -449,7 +451,7 @@ class HookDispatcher:
                 "cwd": str(self.workdir), "hook_event_name": event, "agent_name": origin.agent_name,
                 "depth": origin.depth, **payload}
         with judge_scope(origin.session, origin.agent_name):   # prompt hook 的模型呼叫記進這個對話的 trace
-            runs = await asyncio.gather(*(self._run_one(s, full) for s in specs))
+            runs = await bounded_gather(IO_FANOUT, [partial(self._run_one, s, full) for s in specs])
         results = HookResults(list(runs))
         return results, _ran_events(results, event, origin.agent_name)
 

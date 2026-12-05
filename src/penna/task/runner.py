@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
 
+from ..runtime.limits import settle
 
 TaskState = Literal["pending", "running", "completed", "failed", "killed"]
 TERMINAL_STATES = frozenset({"completed", "failed", "killed"})
@@ -60,8 +61,15 @@ class TaskRecord:
         return f"{self.id} [{self.state}] {self.name}"
 
 
+DEFAULT_BACKGROUND_TASKS = 8
+
+
+class TaskLimitError(RuntimeError):
+    """同時在跑（pending 或 running）的背景任務已達上限。"""
+
+
 class BackgroundTaskRunner:
-    """在同一個事件迴圈裡跑背景協程，並維護每個任務的狀態機。"""
+    """在同一個事件迴圈裡跑背景協程，並維護每個任務的狀態機。同時在跑的任務數有上限（submit 的 limit）。"""
 
     def __init__(self) -> None:
         self._ids = itertools.count(1)
@@ -75,6 +83,13 @@ class BackgroundTaskRunner:
 
     def get(self, task_id: str) -> TaskRecord | None:
         return self._records.get(task_id)
+
+    def live_count(self) -> int:
+        """還沒結束（pending 或 running）的任務數。"""
+        return sum(1 for r in self._records.values() if not r.done)
+
+    def has_room(self, limit: int) -> bool:
+        return self.live_count() < limit
 
     def drain(self, owner: str) -> list[TaskRecord]:
         """取出 owner 發起、已結束且還沒通知過的任務。"""
@@ -97,8 +112,12 @@ class BackgroundTaskRunner:
     # ---- 生命週期 -------------------------------------------------------------
 
     async def submit(self, name: str, coro_factory: CoroFactory, *, description: str = "", depth: int = 0,
-                     permission_mode: str = "", owner: str = "lead", start: bool = True) -> TaskRecord:
-        """建立任務（pending）；start=True 時立即開始。"""
+                     permission_mode: str = "", owner: str = "lead", start: bool = True,
+                     limit: int = DEFAULT_BACKGROUND_TASKS) -> TaskRecord:
+        """建立任務（pending）；start=True 時立即開始。還沒結束的任務已有 limit 個時丟 TaskLimitError。"""
+        if not self.has_room(limit):
+            raise TaskLimitError(f"{self.live_count()} background tasks are already running (limit {limit}); "
+                                 "wait for one to finish or stop one first")
         rec = TaskRecord(id=f"task_{next(self._ids)}", name=name, description=description, depth=depth,
                          permission_mode=permission_mode, owner=owner)
         self._records[rec.id] = rec
@@ -152,9 +171,7 @@ class BackgroundTaskRunner:
         for rec in list(self._records.values()):
             if not rec.done:
                 self.kill(rec.id)
-        pending = [t for t in self._tasks.values() if not t.done()]
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        await settle(self._tasks.values())
 
     # ---- 內部 ---------------------------------------------------------------
 

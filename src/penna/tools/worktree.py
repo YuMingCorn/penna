@@ -67,7 +67,7 @@ def merge_tool(mgr: WorktreeManager, store: TaskStore) -> Tool:
         if task.status != "completed":
             return ToolOutput(f"Error: 任務 #{tid} 目前是 {task.status}，完成（completed）後才能合併", True)
         # git merge 在 thread 裡開始後無法中途收回：從合併到任務更新、移除 worktree 整段當成一個單位，
-        # 取消只會讓這裡等它做完（吞掉取消），好讓實際結果進到對話；取消由 executor 的 gather 照樣往上傳。
+        # 取消（含工具時間上限）只會讓這裡等它做完（吞掉取消），好讓實際結果進到對話；取消由執行器照樣往上傳。
         unit = asyncio.ensure_future(merge_and_cleanup(tid, tctx))
         while not unit.done():
             try:

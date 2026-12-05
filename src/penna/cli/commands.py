@@ -1298,7 +1298,9 @@ def apply_config(app: App, key: str, value: Any) -> str:
             model.sampling = replace(base, temperature=model.sampling.temperature)
     elif key == "max_turns":
         agent.reconfigure(max_turns=value)
-    elif key in ("context_tokens", "max_query_tokens", "compact_keep_recent", "compact_threshold",
+    elif key == "max_query_tokens":   # 下一次請求開始時生效（每次請求開始時才算出這次的預算）
+        agent.reconfigure(token_budget=value or "auto")
+    elif key in ("context_tokens", "compact_keep_recent", "compact_threshold",
                  "compact_clear_ratio"):
         if key == "context_tokens":
             # 這是使用者的設定，不是視窗本身：等於預設值的不算設定（和 Config.from_env 同一條規則）。

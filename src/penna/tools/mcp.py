@@ -9,13 +9,15 @@ mcp_tools_from_client() 把伺服器的每個工具包成延遲載入（defer=Tr
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ..context.config import ChildEnv
-from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry
+from ..runtime.limits import IO_FANOUT, bounded_gather
+from ..tools.base import MAX_TOOL_TIMEOUT, Tool, ToolContext, ToolOutput, ToolRegistry
 from ..tools.shell import ProcessTree, spawn_tree
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -216,7 +218,9 @@ async def mcp_tools_from_client(client: _MCPBaseClient) -> list[Tool]:
             name=f"mcp__{client.name}__{tool_name}",
             description=spec.get("description") or f"MCP tool {tool_name} from {client.name}",
             parameters=spec.get("inputSchema") or {"type": "object", "properties": {}},
-            run=run, kind="other", read_only=read_only, defer=True))
+            run=run, kind="other", read_only=read_only, defer=True,
+            # 伺服器自己的請求逾時（設定的 timeout）再加一點餘裕，讓 MCPError 先回來；不超過工具的時間上限
+            timeout_s=min(MAX_TOOL_TIMEOUT, client.timeout + 10)))
     return out
 
 
@@ -369,9 +373,8 @@ class MCPManager:
     async def start_all(self, registry: ToolRegistry) -> list[MCPServerStatus]:
         if not self.configs:
             return []
-        return list(await asyncio.gather(
-            *(self.start_one(name, cfg, registry) for name, cfg in self.configs.items())
-        ))
+        return await bounded_gather(IO_FANOUT, [partial(self.start_one, name, cfg, registry)
+                                                for name, cfg in self.configs.items()])
 
     async def reconnect(self, registry: ToolRegistry, name: str | None = None) -> list[MCPServerStatus]:
         if name is not None:

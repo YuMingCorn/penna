@@ -65,7 +65,7 @@ def make_agent(workdir: Path, model: Any, *, tools: Iterable[Tool] = (), registr
             changes[key] = value
     config = RunConfig(**changes)
     if token_budget is not None:
-        config = replace(config, compaction=replace(config.compaction, max_query_tokens=token_budget))
+        config = replace(config, token_budget=token_budget)
     services = RuntimeServices.for_workdir(workdir)
     for name, value in (("permissions", permissions), ("hooks", hooks), ("model_pool", model_pool),
                         ("checkpoints", checkpoints), ("mcp", mcp)):

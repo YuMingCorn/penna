@@ -212,7 +212,7 @@ def test_compaction_for_defaults_match_and_respects_overrides():
     cfg = Config.from_env()
     cfg.context_tokens = 100_000
     assert compaction_for(cfg) == CompactionConfig.for_window(cfg.context_tokens, cfg.compact_clear_tokens,
-                                                              cfg.compact_summary_tokens, cfg.max_query_tokens)
+                                                              cfg.compact_summary_tokens)
     cfg.compact_keep_recent, cfg.compact_threshold = 6, 0.5
     comp = compaction_for(cfg)
     assert comp.keep_recent_turns == 6

@@ -39,8 +39,8 @@ from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error
 from ..model.dialect import WindowFact
 from ..runtime import events as ev
 from ..runtime.agent import Agent
-from ..runtime.executor import (EventQueue, Forwarded, PermissionResult, StreamingToolExecutor, ToolCallState,
-                                _shown_path)
+from ..runtime.executor import (CallBreaker, EventQueue, Forwarded, PermissionResult, StreamingToolExecutor,
+                                ToolCallState, _shown_path)
 from ..runtime.hooks import HookOrigin, ask_model
 from ..runtime.trace import engine_label, model_label, trace_stream, traced
 
@@ -281,7 +281,7 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
     import httpx
     try:
         text = await summarize(compact_model, system, to_summarize, extra,
-                               on_usage=lambda p, c: agent.scope.usage.call(p, c))
+                               on_usage=agent.record_model_call)
     except asyncio.CancelledError:
         raise
     except (httpx.HTTPError, OSError, RuntimeError, ValueError) as e:
@@ -480,6 +480,8 @@ class TurnRunner:
     → evaluate_termination）… → finalize。取消時 interrupt()、預期外的例外時 crash() 收尾，兩者也經過 finalize。"""
 
     def __init__(self, agent: Agent, prompt: str, can_use_tool: CanUseTool | None = None) -> None:
+        if agent.scope.depth == 0:   # 新的最上層請求：新的 token 帳本與子 agent 計數；派生的 agent 沿用上層的
+            agent.start_request()
         self.agent = agent
         self.prompt = prompt
         self.can_use_tool = can_use_tool
@@ -492,7 +494,7 @@ class TurnRunner:
         self.final_text = ""
         self.overflow_retried = False
         self.stop_continuations = 0
-        self.failures: dict[tuple[str, str], int] = {}
+        self.breaker = CallBreaker(agent.config.repeat_failure_limit)   # 每一輪的執行器共用：連續失敗跨輪計算
         self.started = time.perf_counter()
         self.cp_taken = [False]             # 這次請求是否已拍過檢查點（每一輪的執行器共用）
         self.cp_label = prompt.strip().splitlines()[0][:60] if prompt.strip() else "turn"
@@ -562,16 +564,16 @@ class TurnRunner:
         return Stop(ev.TerminalError(message=message), (*events, *hook_events))
 
     def _within_limits(self, nxt: NextTurn) -> TurnDecision:
-        """本來要再跑一輪：輪數或這次請求的 token 預算用完時改成 Stop。"""
+        """本來要再跑一輪：輪數或這次最上層請求的 token 預算（整棵 agent 樹共用）用完時改成 Stop。"""
         cfg = self.agent.config
         if self.turns >= cfg.max_turns:
             notice = ev.Notice(text=f"已達輪數上限 {cfg.max_turns}，停止。")
             return Stop(ev.TerminalMaxTurns(max_turns=cfg.max_turns), (*nxt.events, notice))
-        budget = cfg.compaction.max_query_tokens
-        used = self.usage_total["prompt_tokens"] + self.usage_total["completion_tokens"]
-        if budget and used >= budget:
-            notice = ev.Notice(text=f"這次請求已用掉 {budget} tokens 的預算上限，停止。")
-            return Stop(ev.TerminalTokenBudget(used_tokens=used, budget_tokens=budget), (*nxt.events, notice))
+        ledger = self.agent.scope.run.ledger   # 整棵 agent 樹共用：子 agent 用掉的也算
+        if ledger.exhausted:
+            notice = ev.Notice(text=f"這次請求（含子 agent）已用掉 {ledger.used} tokens，達到預算上限 {ledger.budget}，停止。")
+            return Stop(ev.TerminalTokenBudget(used_tokens=ledger.used, budget_tokens=ledger.budget),
+                        (*nxt.events, notice))
         return nxt
 
     async def prepare_turn(self, decision: NextTurn) -> AsyncIterator[ev.Event]:
@@ -599,7 +601,7 @@ class TurnRunner:
         self.executor = StreamingToolExecutor(agent.scope.tools, agent, agent.services.hooks,
                                               emit=EventQueue(agent.config.event_queue_maxsize),
                                               can_use_tool=self.can_use_tool, turn=self.turns,
-                                              cp_taken=self.cp_taken, cp_label=self.cp_label)
+                                              cp_taken=self.cp_taken, cp_label=self.cp_label, breaker=self.breaker)
         return ModelTurn(index, self.executor, time.perf_counter(),
                          (self.usage_total["prompt_tokens"], self.usage_total["completion_tokens"]))
 
@@ -680,7 +682,7 @@ class TurnRunner:
             total["prompt_tokens"] += e.prompt_tokens
             total["completion_tokens"] += e.completion_tokens
             total["last_prompt_tokens"] = e.prompt_tokens
-            self.agent.scope.usage.call(e.prompt_tokens, e.completion_tokens, e.cached_tokens)
+            self.agent.record_model_call(e.prompt_tokens, e.completion_tokens, e.cached_tokens)
             if e.prompt_tokens:
                 self.tokens.report(e.prompt_tokens, turn.sent_count)
             notice = truncation_notice(self.agent, served.get("model") or self.agent.scope.model, messages, schemas, e)
@@ -737,18 +739,11 @@ class TurnRunner:
         self.pending = []      # 這一輪的結果都寫進對話了：之後的取消不能再看到它們
 
     def _tool_message(self, c: ToolCallState) -> dict[str, Any]:
-        """工具結果的 tool 訊息。同一個呼叫（名稱與原始參數）失敗達 repeat_failure_limit 次時附上換做法的提示。"""
+        """工具結果的 tool 訊息。"""
         result = c.result
         if result is None:   # 執行器的 finish() 保證每個呼叫都有結果；取消時只寫有結果的
             raise RuntimeError(f"tool call {c.id} has no result")
-        content = result.content
-        if result.is_error:
-            key = (c.name, c.raw_args)
-            self.failures[key] = self.failures.get(key, 0) + 1
-            if self.failures[key] >= self.agent.config.compaction.repeat_failure_limit:
-                content += (f"\n\n[penna] This exact call has failed {self.failures[key]} times. "
-                            "Do not repeat it; try a different approach or ask the user.")
-        return {"role": "tool", "tool_call_id": c.id, "content": content}
+        return {"role": "tool", "tool_call_id": c.id, "content": result.content}
 
     def finalize(self, terminal: ev.Terminal) -> ev.Done:
         """單一出口：記下這次請求的用量，產生 Done 並寫進對話存檔與 trace。"""

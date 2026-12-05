@@ -11,7 +11,7 @@
 
 from __future__ import annotations
 
-import asyncio
+from functools import partial
 import os
 import time
 from collections.abc import Callable
@@ -25,6 +25,7 @@ from ..model.dialect import AUTO, EngineProbe, parse_engine
 from ..model.endpoint import wire
 from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
+from ..runtime.limits import IO_FANOUT, bounded_gather
 
 if TYPE_CHECKING:
     from ..context.config import Config
@@ -667,7 +668,7 @@ class ModelPool:
         return (await self._probe([node_name], timeout))[node_name]
 
     async def _probe(self, names: list[str], timeout: float) -> dict[str, EngineProbe]:
-        infos = await asyncio.gather(*(self.models[n].probe_engine(timeout=timeout) for n in names))
+        infos = await bounded_gather(IO_FANOUT, [partial(self.models[n].probe_engine, timeout=timeout) for n in names])
         for n, info in zip(names, infos):
             apply = getattr(self.models[n], "apply_probe", None)   # 測試用的假模型沒有
             if apply is not None:
@@ -702,15 +703,16 @@ class ModelPool:
 
     async def settle_background(self) -> None:
         """等各節點的背景再探測做完。"""
-        await asyncio.gather(*(m.settle_background() for m in [*self.models.values(), *self.attached]
-                               if isinstance(m, OpenAIModel)))
+        await bounded_gather(IO_FANOUT, [m.settle_background for m in self._node_models()])
 
     async def aclose(self) -> None:
         """收尾：取消各節點還在跑的背景任務，不留任務。"""
-        await asyncio.gather(*(m.aclose_background() for m in [*self.models.values(), *self.attached]
-                               if isinstance(m, OpenAIModel)))
+        await bounded_gather(IO_FANOUT, [m.aclose_background for m in self._node_models()])
 
-    def node_of(self, model: object) -> str | None:
+    def _node_models(self) -> list[OpenAIModel]:
+        return [m for m in [*self.models.values(), *self.attached] if isinstance(m, OpenAIModel)]
+
+    def node_of(self, model: ModelClient) -> str | None:
         """這個模型物件（或包著節點模型的角色視圖）是哪個節點；不在節點表裡（分類器專用的模型、假模型）回 None。"""
         base = getattr(model, "base", model)
         return next((name for name, m in self.models.items() if m is base), None)
