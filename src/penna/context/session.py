@@ -132,14 +132,14 @@ def _append_record(path: Path, rec: dict[str, Any]) -> None:
 
 def _unanswered(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
     """(tool_call_id, 工具名稱)：assistant 發出、還沒有 tool 結果訊息的呼叫，依出現順序。"""
-    answered = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
-    out: list[tuple[str, str]] = []
+    open_calls: dict[str, str] = {}
     for m in messages:
         if m.get("role") == "assistant":
             for tc in m.get("tool_calls") or []:
-                if tc["id"] not in answered:
-                    out.append((tc["id"], str((tc.get("function") or {}).get("name") or "")))
-    return out
+                open_calls[tc["id"]] = str((tc.get("function") or {}).get("name") or "")
+        elif m.get("role") == "tool":
+            open_calls.pop(m.get("tool_call_id"), None)
+    return list(open_calls.items())
 
 
 class Session:

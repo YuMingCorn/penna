@@ -119,13 +119,7 @@ def truncation_offsets(full: bytes) -> list[int]:
 TRUNCATED_HISTORY = (("tool_round", "result 中"), ("assistant", "é"), ("tool_round", "x"))
 
 
-@pytest.mark.parametrize("reuse_call_id", [
-    False,
-    pytest.param(True, marks=pytest.mark.xfail(strict=True, reason=(
-        "Session._unanswered builds one global set of answered ids, so a second call that reuses an id "
-        "(local models emit call_0 every turn) counts as answered and is never repaired "
-        "(context/session.py:133-141)"))),
-], ids=["distinct_call_ids", "reused_call_id"])
+@pytest.mark.parametrize("reuse_call_id", [False, True], ids=["distinct_call_ids", "reused_call_id"])
 def test_truncating_the_session_file_at_any_sampled_offset_loads_to_a_valid_prefix(reuse_call_id, tmp_path):
     session, expected = play(tmp_path, TRUNCATED_HISTORY, reuse_call_id)
     full = session.path.read_bytes()
