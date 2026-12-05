@@ -62,6 +62,19 @@ class Request:
         return data
 
 
+def string_field(data: dict, name: str) -> str:
+    value = data.get(name, "")
+    if not isinstance(value, str):
+        raise HttpError(400, f"{name} 必須是 JSON 的字串")
+    return value
+
+
+def confirmation_from(data: dict) -> PermissionResult:
+    if data.get("allow") is True:
+        return PermissionResult(True, remember=data.get("always") is True)
+    return PermissionResult(False, str(data.get("reason") or "使用者拒絕"))
+
+
 _REASONS = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
             409: "Conflict", 413: "Payload Too Large", 500: "Internal Server Error"}
 
@@ -297,7 +310,7 @@ class WebApp:
             self.questions.pop(q.tool_call_id, None)
 
     async def _ask(self, req, reader, writer) -> None:
-        prompt = str(req.json().get("prompt", "")).strip()
+        prompt = string_field(req.json(), "prompt").strip()
         if not prompt:
             raise HttpError(400, "請先輸入問題")
         if self.running is not None and not self.running.done():
@@ -334,7 +347,7 @@ class WebApp:
 
     async def _answer(self, req, reader, writer) -> None:
         data = req.json()
-        key = str(data.get("id", ""))
+        key = string_field(data, "id")
         question = self.questions.get(key)
         future = question.future if question is not None else self.pending.get(key)
         if future is None or future.done():
@@ -344,10 +357,8 @@ class WebApp:
             if isinstance(answers, str):
                 raise HttpError(400, f"這是 penna 的提問，請送出每一題的回答：{{id, answers}}（{answers}）")
             future.set_result(answers)
-        elif data.get("allow"):
-            future.set_result(PermissionResult(True, remember=bool(data.get("always"))))
         else:
-            future.set_result(PermissionResult(False, str(data.get("reason") or "使用者拒絕")))
+            future.set_result(confirmation_from(data))
         await send(writer, 200, {"ok": True})
 
     async def _stop(self, req, reader, writer) -> None:
