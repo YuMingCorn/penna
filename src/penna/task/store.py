@@ -151,8 +151,15 @@ class TaskStore:
 
     def _next_id(self) -> str:
         p = self.root / ".next_id"
-        n = int(p.read_text(encoding="utf-8")) if p.is_file() else max([int(t.id) for t in self._all() if t.id.isdigit()] or [0]) + 1
-        p.write_text(str(n + 1), encoding="utf-8")
+        highest = max([int(t.id) for t in self._all() if t.id.isdigit()] or [0])
+        try:
+            recorded = int(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            recorded = 0
+        n = max(recorded, highest + 1)
+        tmp = p.with_name(".next_id.tmp")
+        tmp.write_text(str(n + 1), encoding="utf-8")
+        os.replace(tmp, p)
         return str(n)
 
     def _check_graph(self, task_id: str, blocked_by: list[str], tasks: dict[str, Task]) -> None:
