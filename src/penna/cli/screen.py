@@ -50,7 +50,7 @@ from .keymap import (ESC_TIMEOUT_S, add_prompt_bindings, focus_window, hidden_fi
 from .term import (DECRQM_SYNC, ESU, SyncOutput, flag_cells, is_vt_output, parse_sync_reply, replay_text,
                    set_flag_cells, split_raw_lines, supports_sync, sync_override)
 from .theme import ACCENT
-from .tui_state import AppStateStore
+from .tui_state import AppStateStore, unseen
 
 # 第一幀之前只匯入 prompt_toolkit 和這幾個很小的模組：Rich、補全器、Settings 頁的按鍵都等到用到才載入
 # （終端機第一幀不必等它們；見 console、_completer、_ensure_panel_bindings）。pathlib 也一樣：匯入要好幾毫秒
@@ -676,6 +676,8 @@ class FullScreen:
                 pass
             return
         self.transcript.write(text)
+        if not self.transcript.at_bottom():
+            self.ui.store.update(unseen(True))
         self._writes += 1
         self._last_write = time.monotonic()
         self._request_frame()
@@ -764,10 +766,27 @@ class FullScreen:
                     console.width = width
             self._status_cache = (-1e9, -1, [])
         self.transcript.resize(width, height)
+        self._clear_unseen()
 
     def scroll(self, rows: int) -> None:
         self.transcript.scroll(rows)
+        self._clear_unseen()
         self.app.invalidate()
+
+    def scroll_to_top(self) -> None:
+        self.transcript.scroll_to_top()
+        self._clear_unseen()
+        self.app.invalidate()
+
+    def scroll_to_bottom(self) -> None:
+        self.transcript.scroll_to_bottom()
+        self._clear_unseen()
+        self.app.invalidate()
+
+    def _clear_unseen(self) -> None:
+        """畫面回到底部就沒有「沒看到的輸出」了。沒有標記時不碰 transcript，resize 每幀都會經過這裡。"""
+        if self.ui.store.get().unseen_output and self.transcript.at_bottom():
+            self.ui.store.update(unseen(False))
 
     def _rich_fragments(self, text: Text) -> Fragments:
         with self._status_console.capture() as cap:
@@ -794,10 +813,29 @@ class FullScreen:
     def _rule_fragments(self) -> Fragments:
         if not self.transcript.at_bottom():
             i, n = self.transcript.position()
-            return [("fg:#e5c07b", f" ↑ 第 {i:,} / {n:,} 行 · PgDn 往下 ")]
+            return [("fg:#e5c07b", f" {self._scrolled_rule(i, n)} ")]
         if self.notice:
             return [("fg:#9ca3af", f" {self.notice} ")]
         return [("fg:#6b7280", f" {HINT} ")]
+
+    def _scrolled_rule(self, i: int, n: int) -> str:
+        """捲在上面時分隔線的字，永遠只佔一列：放不下就先丟操作提示，再丟「有新輸出」，最後才截短「↑ 第 i / N 行」。"""
+        where = f"↑ 第 {i:,} / {n:,} 行"
+        if self.ui.store.get().unseen_output:
+            tiers = (f"{where} · ↓ 有新輸出 · Ctrl+End 回到底部", f"{where} · ↓ 有新輸出")
+        else:
+            tiers = (f"{where} · PgDn 往下 · Ctrl+End 回到底部", f"{where} · PgDn 往下")
+        room = max(1, self.transcript.width - 2)      # 左右各留一格空白
+        for text in (*tiers, where):
+            if get_cwidth(text) <= room:
+                return text
+        out, used = "", 0
+        for ch in where:
+            used += get_cwidth(ch)
+            if used > room:
+                break
+            out += ch
+        return out
 
     def _choice_fragments(self) -> Fragments:
         q = self.question
@@ -864,6 +902,14 @@ class FullScreen:
         @kb.add("pagedown")
         def _page_down(event):
             self.scroll(-(self.transcript.height - 1))
+
+        @kb.add("c-home")       # 單獨的 End／Home 還是輸入框的行首行尾，只有加 Ctrl 才捲對話紀錄
+        def _to_top(event):
+            self.scroll_to_top()
+
+        @kb.add("c-end")
+        def _to_bottom(event):
+            self.scroll_to_bottom()
 
         @kb.add("c-c", filter=~is_searching)
         def _ctrl_c(event):
@@ -993,7 +1039,7 @@ class FullScreen:
         if blank:
             return
         self.notice = ""
-        self.transcript.scroll_to_bottom()
+        self.scroll_to_bottom()
         from rich.text import Text
         echo = Text("\n")
         echo.append("> ", style=f"bold {ACCENT}")

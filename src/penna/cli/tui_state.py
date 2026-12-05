@@ -47,6 +47,12 @@ class AppState:
     activity: Activity | None = None
     tools: tuple[RunningTool, ...] = ()
     approval: Approval | None = None
+    unseen_output: bool = False   # 畫面捲在上面時有新輸出寫進來，還沒看到；由畫面寫入（捲回底部清掉），不屬於請求，idle 不動它
+
+
+def unseen(value: bool) -> Callable[[AppState], AppState]:
+    """把 unseen_output 設成 value 的更新函式；值沒變時 store 不通知。"""
+    return lambda state: replace(state, unseen_output=value)
 
 
 def idle(state: AppState) -> AppState:

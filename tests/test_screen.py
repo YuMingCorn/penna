@@ -349,6 +349,116 @@ async def test_scrolling_with_page_keys_and_wheel(tmp_path):
         assert h.screen.transcript.at_bottom() and plain(h.screen.transcript.view())[0] == newest
 
 
+CTRL_HOME, CTRL_END, PAGE_UP, PAGE_DOWN = "\x1b[1;5H", "\x1b[1;5F", "\x1b[5~", "\x1b[6~"
+
+
+def rule_text(screen: FullScreen) -> str:
+    return "".join(t for _, t in screen._rule_fragments())
+
+
+@pytest.mark.asyncio
+async def test_ctrl_home_and_ctrl_end_jump_to_the_first_line_and_back_to_following(tmp_path):
+    async with Harness(tmp_path) as h:
+        h.keys(CTRL_HOME + CTRL_END + "x")                  # 對話紀錄還是空的：兩個鍵什麼都不做，輸入框照常能打字
+        await until(lambda: h.screen.input_area.text == "x")
+        assert h.screen.transcript.at_bottom()
+        for i in range(200):
+            h.screen.console.print(f"line {i}")
+        await until(lambda: len(h.screen.transcript.logical_lines()) >= 200)
+        h.keys(CTRL_HOME)
+        await until(lambda: not h.screen.transcript.at_bottom())
+        assert plain(h.screen.transcript.view())[0] == "line 0"
+        assert "第 1 / 200 行" in rule_text(h.screen)
+        h.keys(CTRL_END)
+        await until(lambda: h.screen.transcript.at_bottom())
+        h.screen.console.print("newest")
+        assert plain(h.screen.transcript.view())[-1] == "newest"
+
+
+@pytest.mark.asyncio
+async def test_ctrl_home_works_while_a_question_is_open(tmp_path):
+    async with Harness(tmp_path) as h:
+        for i in range(200):
+            h.screen.console.print(f"line {i}")
+        ask = asyncio.create_task(h.router.ask_choice("允許？", [Choice("n", "拒絕"), Choice("y", "允許")], default="n"))
+        await until(lambda: h.screen.question is not None)
+        h.keys(CTRL_HOME)
+        await until(lambda: not h.screen.transcript.at_bottom())
+        assert plain(h.screen.transcript.view())[0] == "line 0" and not ask.done()
+        h.keys(CTRL_END)
+        await until(lambda: h.screen.transcript.at_bottom())
+        h.keys("n")
+        assert await asyncio.wait_for(ask, 5) == "n"
+
+
+@pytest.mark.asyncio
+async def test_plain_end_moves_the_input_cursor_and_does_not_scroll(tmp_path):
+    async with Harness(tmp_path) as h:
+        for i in range(200):
+            h.screen.console.print(f"line {i}")
+        h.keys(PAGE_UP)
+        await until(lambda: not h.screen.transcript.at_bottom())
+        held = plain(h.screen.transcript.view())
+        h.keys("hello\x1b[H")                              # 打字，Home 回到行首
+        await until(lambda: h.screen.input_area.buffer.cursor_position == 0 and h.screen.input_area.text == "hello")
+        h.keys("\x1b[F")                                   # 單獨的 End：游標到行尾
+        await until(lambda: h.screen.input_area.buffer.cursor_position == 5)
+        assert plain(h.screen.transcript.view()) == held and not h.screen.transcript.at_bottom()
+
+
+@pytest.mark.asyncio
+async def test_new_output_badge_appears_while_scrolled_up_and_clears_at_the_bottom(tmp_path):
+    async with Harness(tmp_path) as h:
+        for i in range(200):
+            h.screen.console.print(f"line {i}")
+        h.keys(PAGE_UP)
+        await until(lambda: not h.screen.transcript.at_bottom())
+        assert "有新輸出" not in rule_text(h.screen) and not h.screen.ui.store.get().unseen_output
+        changes = []
+        h.screen.ui.store.listen(lambda: changes.append(h.screen.ui.store.get().unseen_output))
+        h.screen.console.print("new 1")
+        h.screen.console.print("new 2")
+        assert h.screen.ui.store.get().unseen_output and changes == [True]   # 第二次寫入值沒變，store 不再通知
+        rule = rule_text(h.screen)
+        assert "↑ 第" in rule and "↓ 有新輸出" in rule and "Ctrl+End 回到底部" in rule
+        h.keys(PAGE_DOWN + PAGE_DOWN)
+        await until(lambda: h.screen.transcript.at_bottom())
+        assert not h.screen.ui.store.get().unseen_output and "有新輸出" not in rule_text(h.screen)
+        h.keys(CTRL_HOME)
+        await until(lambda: not h.screen.transcript.at_bottom())
+        h.screen.console.print("new 3")
+        assert "有新輸出" in rule_text(h.screen)
+        h.keys(CTRL_END)
+        await until(lambda: not h.screen.ui.store.get().unseen_output)
+        assert h.screen.transcript.at_bottom() and "有新輸出" not in rule_text(h.screen)
+
+
+def test_the_scrolled_divider_stays_one_row_at_40_columns(tmp_path):
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.utils import get_cwidth
+    from penna.cli.tui_state import unseen
+
+    class Narrow(DummyOutput):
+        def get_size(self) -> Size:
+            return Size(rows=24, columns=40)
+
+    with create_pipe_input() as inp:
+        screen = FullScreen(workdir=tmp_path, input=inp, output=Narrow(), guard_s=0)
+        for i in range(5000):
+            screen.console.print(f"line {i}")
+        screen.transcript.scroll_to_top()
+        for unseen_output in (False, True):
+            screen.ui.store.update(unseen(unseen_output))
+            row = rule_text(screen)
+            assert "\n" not in row and get_cwidth(row) <= 40
+            assert "↑ 第 1 / 5,000 行" in row                  # 最後才丟的一段還在
+            assert ("有新輸出" in row) is unseen_output           # 放得下的話，「有新輸出」比提示更晚被丟
+        for narrow in (30, 20, 10):
+            screen.transcript.resize(narrow, 24)
+            row = rule_text(screen)
+            assert "\n" not in row and get_cwidth(row) <= narrow
+
+
 @pytest.mark.asyncio
 async def test_status_line_and_question_after_close(tmp_path):
     async with Harness(tmp_path) as h:
