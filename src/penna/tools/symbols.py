@@ -11,8 +11,11 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from .base import Tool, ToolContext, _async, _rel, obj, resolve_path
+from .documents import MAX_TEXT_FILE_BYTES
+from .files import denied_reads
 
 SKIP_DIRS: frozenset[str] = frozenset({
     ".git",
@@ -285,6 +288,8 @@ def extract_symbols(path: Path) -> list[Symbol]:
     if ext not in SUPPORTED_EXTS or not p.is_file():
         return []
     try:
+        if os.path.getsize(p) > MAX_TEXT_FILE_BYTES:
+            return []
         text = p.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
@@ -321,13 +326,13 @@ def _symbol_outline(args: dict, ctx: ToolContext) -> str:
     return f"{header}\n{format_symbols(syms)}"   # 過長時由執行器保留頭尾（tool.max_output）
 
 
-def _walk_source_files(base: Path) -> list[Path]:
+def _walk_source_files(base: Path, denied: Callable[[Path], bool] | None = None) -> list[Path]:
     found: list[Path] = []
     for root, dirs, files in os.walk(base):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         for fname in sorted(files):
             fp = Path(root) / fname
-            if fp.suffix.lower() in SUPPORTED_EXTS:
+            if fp.suffix.lower() in SUPPORTED_EXTS and not (denied and denied(Path(os.path.realpath(fp)))):
                 found.append(fp)
     return found
 
@@ -339,7 +344,7 @@ def _repo_map(args: dict, ctx: ToolContext) -> str:
 
     if not base.exists():
         return f"Error: path not found: {args.get('path') or '.'}"
-    files = [base] if base.is_file() else _walk_source_files(base)
+    files = [base] if base.is_file() else _walk_source_files(base, denied_reads(ctx))
     if not files:
         return "(no supported source files found)"
 

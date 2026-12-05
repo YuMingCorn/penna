@@ -18,7 +18,7 @@ from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from pathlib import Path
 
 from .base import Tool, ToolContext, _async, obj, resolve_path
-from .documents import (MAX_XML_BYTES, DocumentError, _col_index, _col_name, _date_styles, _local, _number,
+from .documents import (MAX_TEXT_FILE_BYTES, MAX_XML_BYTES, DocumentError, _col_index, _col_name, _date_styles, _local, _number,
                         _rel_id, _rels, _serial_to_text, _shared_strings, _text_of, _xml, decode_text)
 
 MAX_GROUPS = 1000
@@ -143,6 +143,8 @@ def _xlsx_cell(c: ET.Element, strings: list[str], dates: set[int], date1904: boo
 
 
 def _csv_cells(path: Path) -> Iterator[tuple[int, int, Cell]]:
+    if path.stat().st_size > MAX_TEXT_FILE_BYTES:
+        raise DocumentError(f"{path.name} is larger than {MAX_TEXT_FILE_BYTES:,} bytes")
     text, _ = decode_text(path.read_bytes())
     for row_no, row in enumerate(csv.reader(io.StringIO(text)), 1):
         for col, raw in enumerate(row, 1):

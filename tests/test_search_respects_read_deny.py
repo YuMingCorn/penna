@@ -108,3 +108,13 @@ async def test_grep_skips_a_link_that_points_at_a_protected_file(tree, monkeypat
     out = await tool_result(tree, monkeypatch, False, "Grep", {"pattern": "API_KEY", "path": "."}, ["Read(secrets/**)"])
 
     assert "hunter2" not in out and "shortcut.txt" not in out
+
+
+@pytest.mark.asyncio
+async def test_repo_map_skips_source_files_a_read_deny_rule_protects(tree, monkeypatch):
+    (tree / "secrets" / "vault.py").write_text("def open_the_vault():\n    pass\n", encoding="utf-8")
+    (tree / "src" / "public.py").write_text("def open_the_shop():\n    pass\n", encoding="utf-8")
+
+    out = await tool_result(tree, monkeypatch, False, "RepoMap", {"path": "."}, ["Read(secrets/**)"])
+
+    assert "open_the_shop" in out and "open_the_vault" not in out

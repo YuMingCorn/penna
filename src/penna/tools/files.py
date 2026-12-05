@@ -16,11 +16,10 @@ from pathlib import Path
 from typing import Callable
 
 from .base import MAX_OUTPUT, Tool, ToolContext, _async, _rel, is_secret_env_name, obj, resolve_path
-from .documents import (BINARY_DOCUMENTS, DocumentError, decode_text, document_lines, document_suffix,
-                        looks_binary)
+from .documents import (BINARY_DOCUMENTS, MAX_TEXT_FILE_BYTES, DocumentError, decode_text, document_lines,
+                        document_suffix, looks_binary)
 
 MAX_MATCHES = 200
-MAX_TEXT_FILE_BYTES = 128 * 1024 * 1024
 
 
 READ_MAX_OUTPUT = MAX_OUTPUT   # Read 回給模型的上限（字元）：Tool.max_output 與下面的分頁共用同一個數字
@@ -474,7 +473,7 @@ def _real_path(entry: os.DirEntry) -> Path:
     return Path(os.path.realpath(entry.path)) if entry.is_symlink() else Path(entry.path)
 
 
-def _denied_reads(ctx: ToolContext) -> Callable[[Path], bool] | None:
+def denied_reads(ctx: ToolContext) -> Callable[[Path], bool] | None:
     agent = ctx.agent
     return None if agent is None else agent.services.permissions.read_deny_filter(agent.check_scope())
 
@@ -563,7 +562,7 @@ def _glob(args: dict, ctx: ToolContext) -> str:
     prefix = len(str(root).rstrip("\\/")) + 1
     skip = ignored_dirs(ctx.workdir)
     matches: list[tuple[float, str]] = []
-    for e in walk_files(root, skip, max_depth=depth, denied=_denied_reads(ctx)):
+    for e in walk_files(root, skip, max_depth=depth, denied=denied_reads(ctx)):
         if rx.fullmatch(e.path[prefix:].replace(os.sep, "/")):
             try:
                 matches.append((e.stat().st_mtime, e.path))
@@ -595,7 +594,7 @@ def _grep(args: dict, ctx: ToolContext) -> str:
     # head_limit=0 是不限行數（輸出仍受 Tool.max_output 限制）；沒給才用預設的 MAX_MATCHES
     limit = None if raw_limit is not None and int(raw_limit) == 0 else max(1, min(int(raw_limit or MAX_MATCHES), 2000))
     skip = max(0, int(args.get("offset") or 0))
-    denied = _denied_reads(ctx)
+    denied = denied_reads(ctx)
     if shutil.which("rg") and denied is None:
         # --sort path：rg 預設並行、檔案順序每次不同；分頁（offset）要每次都是同一個順序
         cmd = ["rg", "--no-heading", "--with-filename", "--line-number", "--color=never", "--path-separator", "/",

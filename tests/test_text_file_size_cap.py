@@ -62,3 +62,14 @@ def test_a_text_file_at_the_cap_is_still_read(tmp_path, monkeypatch):
     monkeypatch.setattr(files, "MAX_TEXT_FILE_BYTES", path.stat().st_size)
 
     assert "x" * 99 in run(tmp_path, "Read", file_path="edge.txt")
+
+
+def test_a_source_file_over_the_cap_has_no_symbols_extracted(tmp_path, monkeypatch):
+    from penna.tools import symbols
+
+    path = tmp_path / "big.py"
+    path.write_text("def f():\n    pass\n", encoding="utf-8")
+    assert symbols.extract_symbols(path) != []
+    monkeypatch.setattr(symbols, "MAX_TEXT_FILE_BYTES", 5)
+
+    assert symbols.extract_symbols(path) == []

@@ -11,13 +11,14 @@ import re
 import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
-from itertools import islice
 from typing import Callable, Iterator
 from xml.etree import ElementTree as ET
 
 MAX_XML_BYTES = 32 * 1024 * 1024
 MAX_PACKAGE_BYTES = 256 * 1024 * 1024
+MAX_TEXT_FILE_BYTES = 128 * 1024 * 1024
 EXCEL_MAX_COLUMNS = 16_384
+MAX_SHEET_CELLS = 1_000_000
 MAX_LINES = 200_000
 
 LEGACY_FORMATS = {
@@ -238,6 +239,20 @@ def _sheet_rows(zf: zipfile.ZipFile, part: str, strings: list[str], dates: set[i
                 yield row_no, cells
 
 
+def _take_rows(rows: Iterator[tuple[int, list[str]]], max_rows: int,
+               max_cells: int) -> tuple[list[tuple[int, list[str]]], str]:
+    taken: list[tuple[int, list[str]]] = []
+    cells = 0
+    for row in rows:
+        if len(taken) >= max_rows:
+            return taken, f"... (stopped after {MAX_LINES} lines)"
+        cells += len(row[1])
+        if cells > max_cells:
+            return taken, f"... (stopped after {MAX_SHEET_CELLS:,} cells)"
+        taken.append(row)
+    return taken, ""
+
+
 def read_xlsx(path: Path) -> list[str]:
     with zipfile.ZipFile(path) as zf:
         book_part = next((n for n in ("xl/workbook.xml",) if n in zf.namelist()), None)
@@ -250,6 +265,7 @@ def read_xlsx(path: Path) -> list[str]:
         strings = _shared_strings(zf, next((p for p in rels.values() if p.endswith("sharedStrings.xml")), None))
         dates = _date_styles(zf, next((p for p in rels.values() if p.endswith("styles.xml")), None))
         lines: list[str] = []
+        cells_left = MAX_SHEET_CELLS
         sheets = [el for el in book.iter() if _local(el.tag) == "sheet"]
         for sheet in sheets:
             if len(lines) >= MAX_LINES:
@@ -262,12 +278,11 @@ def read_xlsx(path: Path) -> list[str]:
                 lines.append(f'=== Sheet "{title}" (not a worksheet; skipped) ===')
                 continue
             budget = max(MAX_LINES - len(lines) - 2, 0)
-            rows = list(islice(_sheet_rows(zf, part, strings, dates, date1904), budget + 1))
-            cut = len(rows) > budget
-            rows = rows[:budget]
+            rows, stop_note = _take_rows(_sheet_rows(zf, part, strings, dates, date1904), budget, cells_left)
+            cells_left -= sum(len(cells) for _, cells in rows)
             hidden = f", {state}" if state != "visible" else ""
-            if not rows and cut:   # 預算用完了，不是空的工作表
-                lines.append(f"... (stopped after {MAX_LINES} lines)")
+            if not rows and stop_note:   # 預算用完了，不是空的工作表
+                lines.append(stop_note)
                 break
             if not rows:
                 lines.append(f'=== Sheet "{title}" (empty{hidden}) ===')
@@ -277,8 +292,8 @@ def read_xlsx(path: Path) -> list[str]:
                          f"{hidden}) ===")
             lines.append("row\t" + "\t".join(_col_name(i) for i in range(1, width + 1)))
             lines.extend(f"{row_no}\t" + "\t".join(cells) for row_no, cells in rows)
-            if cut:
-                lines.append(f"... (stopped after {MAX_LINES} lines)")
+            if stop_note:
+                lines.append(stop_note)
                 break
         return lines
 

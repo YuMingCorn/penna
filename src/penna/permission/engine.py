@@ -39,6 +39,7 @@ import socket
 import sys
 import time
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path, PurePath
 from typing import Callable, Literal, Protocol
 
@@ -164,6 +165,7 @@ def normalized_host(host: str) -> str:
     return host.lower().rstrip(".")
 
 
+@lru_cache(maxsize=1024)
 def _glob_to_regex(pattern: str) -> re.Pattern:
     out, i = "", 0
     while i < len(pattern):
@@ -375,6 +377,10 @@ def _bash_mentions_secret_env(cmd: str) -> bool:
 
 
 def path_spec_matches(spec: str, path: PurePath, workdir: Path) -> bool:
+    return _spec_matches_under(spec, path, workdir.resolve())
+
+
+def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path) -> bool:
     if spec.startswith("//"):
         # 絕對路徑。Windows 上 //etc/** 對任何磁碟機的 \etc 都成立；
         # 要指定磁碟機可寫 //c/Users/** 或 //C:/Users/**
@@ -389,11 +395,11 @@ def path_spec_matches(spec: str, path: PurePath, workdir: Path) -> bool:
         if spec.startswith("~/"):
             base, pat = Path.home(), spec[2:]
         else:
-            base, pat = workdir, spec.lstrip("/").removeprefix("./")
+            base, pat = resolved_workdir, spec.lstrip("/").removeprefix("./")
             if "/" not in pat:
                 pat = "**/" + pat
         try:
-            rel = path.relative_to(base.resolve()).as_posix()
+            rel = path.relative_to(base if base is resolved_workdir else base.resolve()).as_posix()
         except ValueError:
             return False
     rx = _glob_to_regex(pat)
@@ -484,8 +490,13 @@ class PermissionEngine:
         rules = [r for r in self.deny if self._rule_applies(r, READ_PROBE)]
         if not rules:
             return None
-        return lambda path: any(r.spec is None or path_spec_matches(r.spec, canonical_target(path), at.workdir)
-                                for r in rules)
+        resolved_workdir = at.workdir.resolve()
+
+        def denied(path: Path) -> bool:
+            target = canonical_target(path)
+            return any(r.spec is None or _spec_matches_under(r.spec, target, resolved_workdir) for r in rules)
+
+        return denied
 
     def hidden(self, tool: Tool) -> bool:
         """沒有範圍的 deny 規則（例如 "Bash"）整個擋掉的工具：不送給模型，免得小模型一直呼叫、一直被拒絕。"""
