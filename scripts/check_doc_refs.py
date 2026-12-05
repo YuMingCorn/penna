@@ -33,6 +33,7 @@ DOTTED = re.compile(r"(?<![\w./~-])((?:penna|%s)(?:\.\w+)+)" % "|".join(SUBPACKA
 SHORT = re.compile(r"(?<![\w./~-])((?:%s)/[\w/*]+\.py(?:::[\w.]+(?:\(\))?)?)" % "|".join(SUBPACKAGES))
 TEST_FILE = re.compile(r"(?<![\w./~-])(test_\w+\.py(?:::[\w.]+)?)")
 LINE_NUMBER = re.compile(r"\.\w+:\d+\b")
+LINE_REF = re.compile(r"(?<![\w./~-])(?!(?:src|scripts|tests|docs|\.githooks|verify-penna)/)([\w-]+(?:/[\w-]+)*\.py:\d+)\b")
 LINK = re.compile(r"\]\(([^)\s]+)\)")
 
 
@@ -110,6 +111,11 @@ def check_path(token: str) -> str | None:
     return symbol_error(path, symbol.removesuffix("()")) if symbol else None
 
 
+def check_line_ref(token: str) -> str | None:
+    """A path without a repo prefix followed by a line number, such as `loop.py:120` or `runtime/loop.py:120`."""
+    return "uses a line number; name a symbol"
+
+
 def check_short(token: str) -> str | None:
     """A path inside the package written without its prefix, such as `runtime/loop.py`."""
     return check_path("src/penna/" + token)
@@ -152,7 +158,7 @@ def check_doc(doc: Path) -> tuple[int, list[Problem]]:
     chunks += [(m.start(1), m.group(1)) for m in SPAN.finditer(prose)]
     for start, chunk in chunks:
         for regex, check in ((PATH, check_path), (SHORT, check_short), (TEST_FILE, check_test_file),
-                             (DOTTED, check_dotted)):
+                             (DOTTED, check_dotted), (LINE_REF, check_line_ref)):
             for m in regex.finditer(chunk):
                 count += 1
                 why = check(m.group(1))

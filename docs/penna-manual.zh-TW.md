@@ -232,7 +232,7 @@ office 類型不載入寫程式用的任務清單與 worktree 工具，而且每
 | `auto` | 對話分類器（LLM）決定允許/拒絕。 |
 
 - `bypass` 是 `bypassPermissions` 的別名，`--mode bypass` 與 `/mode bypass` 都可以用。
-- `dontAsk` 與 `auto` 放行時仍會發出 `PermissionDecision` 事件（`source` 各為 `mode`／`classifier`），記錄與 `/usage` 才看得出「是誰放行的」。
+- `dontAsk` 與 `auto` 放行時仍會發出 `PermissionDecision` 事件（`source` 各為 `mode`／`classifier`）。這個事件會寫進對話存檔（`.agent/sessions/` 下的 JSONL），從存檔看得出是哪個模式或分類器放行的。
 - `auto` 只接管「本來要詢問」的呼叫：判定 `ASK`、逾時或出錯就退回詢問，連續失敗 `AGENT_CLASSIFIER_FAIL_LIMIT` 次後暫停，`AGENT_CLASSIFIER_RETRY_AFTER` 秒後再試一次。分類器不是安全邊界，危險指令在它之前就被 deny 規則與硬拒絕清單擋掉。
 - `/plan` 會記住之前的模式，`/build` 還原它（不會一律掉回 `default`）。
 
