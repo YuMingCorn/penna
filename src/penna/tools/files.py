@@ -113,12 +113,20 @@ def _read(args: dict, ctx: ToolContext) -> str:
     return _page(rows, len(lines), start, limit, note)   # 整行放進去；超過 READ_MAX_OUTPUT 就在整行處收尾並註明接著的 offset
 
 
+DOCUMENT_WRITER_HINTS = (
+    (frozenset({".xlsx", ".xlsm", ".xltx", ".xltm", ".xls", ".xlsb", ".ods"}),
+     "For a spreadsheet use WriteSpreadsheet (.xlsx); otherwise write a .csv or .md file instead."),
+    (frozenset({".docx", ".docm", ".dotx", ".doc", ".odt"}),
+     "For a Word document use WriteDocument (.docx); otherwise write a .md file instead."),
+)
+
+
 def _refuse_document(p: Path) -> str:
     suffix = document_suffix(p)
     if suffix not in BINARY_DOCUMENTS:
         return ""
-    return (f"Error: {suffix} is a binary document format; writing text into it would corrupt the file. "
-            "For a spreadsheet use WriteSpreadsheet (.xlsx); otherwise write a .csv or .md file instead.")
+    hint = next((hint for suffixes, hint in DOCUMENT_WRITER_HINTS if suffix in suffixes), "Write a .md or .txt file instead.")
+    return f"Error: {suffix} is a binary document format; writing text into it would corrupt the file. {hint}"
 
 
 def _syntax_diagnostic(p: Path, text: str) -> str:
