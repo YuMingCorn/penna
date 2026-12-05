@@ -101,15 +101,17 @@ class SyncOutput:
 REGIONAL_INDICATORS = range(0x1F1E6, 0x1F200)     # 國旗由兩個區域指示符號組成（🇹🇼 = U+1F1F9 U+1F1FC）
 
 
-def flag_cells(env: Mapping[str, str] | None = None) -> int | None:
-    """國旗在終端機上佔幾格。PENNA_FLAG_WIDTH=2 或 4 直接指定；沒指定時，VS Code 的終端機是 2，其他終端機回傳 None，
-    也就是照 prompt_toolkit 的算法（每個區域指示符號 2 格，一面國旗 4 格）。
-    VS Code 是實測的（docs/bench/phase1-runs/probe-vscode-terminal.json）：其他 Emoji 的寬度它和 prompt_toolkit 都一致，只有國旗不同。"""
+def flag_cells(env: Mapping[str, str] | None = None, platform: str | None = None) -> int | None:
+    """國旗在終端機上佔幾格。PENNA_FLAG_WIDTH=2 或 4 直接指定；沒指定時，Windows 上的 VS Code 終端機是 2，
+    其他情況回傳 None，也就是照 prompt_toolkit 的算法（每個區域指示符號 2 格，一面國旗 4 格）。
+    只有 Windows 上的 VS Code（經過 ConPTY）實測過（docs/bench/phase1-runs/probe-vscode-terminal.json）：
+    其他 Emoji 的寬度它和 prompt_toolkit 都一致，只有國旗不同。其他系統上的 VS Code 沒量過，不自動改。"""
     env = os.environ if env is None else env
     value = env.get("PENNA_FLAG_WIDTH", "").strip()
     if value in ("2", "4"):
         return int(value)
-    return 2 if env.get("TERM_PROGRAM") == "vscode" else None
+    on_windows = (sys.platform if platform is None else platform) == "win32"
+    return 2 if on_windows and env.get("TERM_PROGRAM") == "vscode" else None
 
 
 def set_flag_cells(cells: int) -> None:

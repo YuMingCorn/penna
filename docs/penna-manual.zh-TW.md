@@ -458,7 +458,7 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 | `--base-url` `--model` `--api-key` | 覆寫對應的環境變數 |
 | `--continue` / `--resume ID` | 接續對話 |
 | `--no-thinking` | 不顯示思考 |
-| `--tui` / `--no-tui` | 全螢幕介面，在終端機裡預設開啟；`--no-tui` 或 `AGENT_TUI=0` 改用行內介面，`--tui` 可蓋過 `AGENT_TUI=0`（`-p`、`penna web` 與管線輸入時不啟用）。PgUp／PgDn 或滑鼠滾輪捲動對話紀錄；請求執行中仍可輸入，送出的文字成為中途指示；權限詢問出現後 0.5 秒內的按鍵不算數。往上捲時分隔線顯示「↑ 第 i / N 行」。離開時對話紀錄會印回主畫面。滑鼠啟用時，多數終端機要按住 Shift 才能選取文字。終端機支援同步輸出（DEC 2026）時自動使用，`PENNA_SYNC_OUTPUT=1`／`0` 強制開／關；VS Code 終端機裡國旗算 2 格，`PENNA_FLAG_WIDTH=2`／`4` 可指定 |
+| `--tui` / `--no-tui` | 全螢幕介面，在終端機裡預設開啟；`--no-tui` 或 `AGENT_TUI=0` 改用行內介面，`--tui` 可蓋過 `AGENT_TUI=0`（`-p`、`penna web` 與管線輸入時不啟用）。PgUp／PgDn 或滑鼠滾輪捲動對話紀錄；請求執行中仍可輸入，送出的文字成為中途指示；權限詢問出現後 0.5 秒內的按鍵不算數。往上捲時分隔線顯示「↑ 第 i / N 行」。離開時對話紀錄會印回主畫面。滑鼠啟用時，多數終端機要按住 Shift 才能選取文字。終端機支援同步輸出（DEC 2026）時自動使用，`PENNA_SYNC_OUTPUT=1`／`0` 強制開／關；Windows 上的 VS Code 終端機裡國旗算 2 格，`PENNA_FLAG_WIDTH=2`／`4` 可指定 |
 
 互動模式的指令（`/help` 隨時可看；實作在 `cli/commands.py`，用 `@command` 裝飾器註冊，不必另外同步清單）：
 

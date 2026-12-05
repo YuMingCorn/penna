@@ -11,6 +11,7 @@ callback，例外交給事件迴圈的例外處理，程式照常執行，所以
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
 
 import pytest
@@ -422,15 +423,18 @@ def prompt_toolkit_widths(monkeypatch):
 
 
 def test_flag_width_comes_from_the_override_then_the_terminal():
-    assert flag_cells({}) is None
-    assert flag_cells({"TERM_PROGRAM": "vscode"}) == 2
-    assert flag_cells({"TERM_PROGRAM": "vscode", "PENNA_FLAG_WIDTH": "4"}) == 4
-    assert flag_cells({"PENNA_FLAG_WIDTH": " 2 "}) == 2
-    assert flag_cells({"TERM_PROGRAM": "WezTerm", "PENNA_FLAG_WIDTH": "3"}) is None
+    assert flag_cells({}, "win32") is None
+    assert flag_cells({"TERM_PROGRAM": "vscode"}, "win32") == 2
+    assert flag_cells({"TERM_PROGRAM": "vscode"}, "linux") is None          # 只量過 Windows 上的 VS Code
+    assert flag_cells({"TERM_PROGRAM": "vscode"}, "darwin") is None
+    assert flag_cells({"TERM_PROGRAM": "vscode", "PENNA_FLAG_WIDTH": "4"}, "win32") == 4
+    assert flag_cells({"PENNA_FLAG_WIDTH": " 2 "}, "linux") == 2
+    assert flag_cells({"TERM_PROGRAM": "WezTerm", "PENNA_FLAG_WIDTH": "3"}, "win32") is None
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="只在 Windows 上依 VS Code 自動設定")
 def test_in_vscode_a_flag_is_wrapped_as_the_two_cells_the_terminal_draws(tmp_path, monkeypatch, prompt_toolkit_widths):
-    """VS Code 的終端機把一面國旗畫成 2 格（實測）；prompt_toolkit 原本算 4 格，換行會在國旗中間切開。"""
+    """Windows 上 VS Code 的終端機把一面國旗畫成 2 格（實測）；prompt_toolkit 原本算 4 格，換行會在國旗中間切開。"""
     monkeypatch.setenv("TERM_PROGRAM", "vscode")
     assert get_cwidth(FLAG) == 4
     screen = FullScreen(workdir=tmp_path, output=DummyOutput())
