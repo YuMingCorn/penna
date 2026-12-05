@@ -19,7 +19,8 @@ from penna.model.client import REPETITION_ABORT
 from penna.runtime import events as ev
 from penna.runtime.loop import (INTERRUPTED_NOTE, Answered, FirstTurn, ModelFailed, NextTurn, RepetitionCut, Stop,
                                 ToolsRan, TurnRunner)
-from penna.tools.base import ToolOutput
+from penna.runtime.executor import ToolCallState
+from penna.tools.base import Tool, ToolOutput
 
 from .agent_factory import add_hook, make_agent, run_query
 from .fake import FakeModel, call, text
@@ -274,6 +275,31 @@ async def test_execute_tool_batch_skips_a_turn_that_failed_after_streaming_calls
     turn, _ = await _stream(run)
     assert isinstance(turn.outcome, ModelFailed) and turn.outcome.got_output
     assert [e async for e in run.execute_tool_batch(turn)] == []
+    assert not any(m.get("role") == "tool" for m in run.session.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", [ModelFailed("connection reset", overflow=False, got_output=True),
+                                    RepetitionCut("loop")], ids=["failed", "cut"])
+async def test_execute_tool_batch_runs_nothing_for_a_turn_that_did_not_end_in_tool_calls(tmp_path, ending):
+    # 這一輪已有完整的工具呼叫等著執行，但串流沒有正常結束：一個都不能跑（串流中途重試靠這個關卡）
+    ran = []
+
+    async def probe(args, ctx):
+        ran.append(args)
+        return "ran"
+
+    run = _runner(tmp_path, tools=[Tool("Probe", "probe", {"type": "object", "properties": {}}, probe)])
+    turn = run.begin_turn()
+    pending = ToolCallState(id="p1", name="Probe", raw_args="{}", args={}, index=0)
+    turn.calls[0] = pending
+    run.pending = [pending]
+    if isinstance(ending, ModelFailed):
+        turn.failed = ending
+    else:
+        turn.cut = ending
+    assert [e async for e in run.execute_tool_batch(turn)] == []
+    assert ran == [] and run.pending == [pending]
     assert not any(m.get("role") == "tool" for m in run.session.messages)
 
 
