@@ -102,6 +102,20 @@ async def test_a_new_card_below_a_scrolled_up_view_counts_as_unseen_output_but_a
 
 
 @pytest.mark.asyncio
+async def test_a_new_card_while_following_the_bottom_is_not_unseen_output(tmp_path):
+    async with Harness(tmp_path) as h:
+        r = wire(h)
+        h.screen.write("".join(f"n{i}\n" for i in range(200)))
+        await until(lambda: h.screen._last_frame > 0)
+        assert h.screen.transcript.at_bottom()
+        r.handle(calls("a")[0])
+        r.handle(done("a", "好"))
+        r.handle(ev.ThinkingDelta(text="想"))
+        r.handle(ev.TextDelta(text="好"))
+        assert not h.screen.ui.store.get().unseen_output     # 看得到最新的輸出，不需要「有新輸出」的提示
+
+
+@pytest.mark.asyncio
 async def test_ctrl_o_expands_the_latest_cut_card_and_a_second_press_collapses_it(tmp_path):
     async with Harness(tmp_path) as h:
         r = wire(h)

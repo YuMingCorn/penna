@@ -398,3 +398,17 @@ def test_the_thinking_switches_are_gone():
     with pytest.raises(SystemExit):
         parse_args(["--no-thinking"])
     assert "show_thinking" not in inspect.signature(Renderer).parameters
+
+
+def test_a_second_result_for_an_id_that_already_finished_opens_its_own_card_instead_of_overwriting():
+    c = Cards()
+    c.feed(call("a", "Read", file_path="a.py"), result("a", "第一份", "Read"), result("a", "第二份", "Read"))
+    assert c.blocks["tool1"] == "⏺ Read(a.py)" + chr(10) + "  ⎿ 第一份"
+    assert list(c.blocks) == ["tool1", "tool2"] and "第二份" in c.blocks["tool2"]
+
+
+def test_a_tool_call_that_reuses_a_finished_id_gets_a_new_card():
+    c = Cards()
+    c.feed(call("a", "Read", file_path="a.py"), result("a", "第一份", "Read"),
+           call("a", "Read", file_path="b.py"), result("a", "第二份", "Read"))
+    assert c.blocks["tool1"].endswith("第一份") and c.blocks["tool2"].endswith("第二份")
