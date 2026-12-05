@@ -48,6 +48,11 @@ from ..context.settings import load_settings, local_settings_path
 from ..tools import default_tools
 from ..tools.shell import current_shell
 
+def _print_errors(console: Console, errors, label: str = "設定檔讀取失敗") -> None:
+    for err in errors:
+        console.print(Text(f"{label}：{err}", style="red"))
+
+
 def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     # args.restricted 由信任閘門（amain）設定：受限模式不載入專案的 .env、command / http hook、編輯後檢查、
     # MCP 伺服器與端點設定；使用者層設定、說明檔與 Skill 照常。沒設定時（直接呼叫 build）完整載入。
@@ -72,8 +77,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         if env_profile.lower() not in PROFILE_NAMES:
             console.print(Text(f"AGENT_PROFILE={env_profile} 不是 {'、'.join(PROFILE_NAMES)} 之一，改用 coding",
                                style="yellow"))
-    for err in settings.errors:
-        console.print(Text(f"設定檔讀取失敗：{err}", style="red"))
+    _print_errors(console, settings.errors)
     # settings.json / settings.local.json 裡的 local 模型設定（IP/URL、api_key、model）優先於預設值，
     # 但命令列旗標（--base-url / --api-key / --model）永遠最高優先。
     above_env: set[str] = set()   # base_url、model、api_key 之中，比環境變數更高層的來源給了值的欄位（預設節點只蓋過環境變數）
@@ -89,8 +93,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     if settings.model.context_tokens > 0:
         cfg.context_tokens = settings.model.context_tokens
     # settings 的 config 區塊（/config set 寫入）蓋過環境變數與 model 區塊，命令列旗標仍最高優先
-    for err in apply_config_overrides(cfg, settings.config):
-        console.print(Text(f"設定檔讀取失敗：{err}", style="red"))
+    _print_errors(console, apply_config_overrides(cfg, settings.config))
     above_env |= {k for k in ("base_url", "model", "api_key") if k in settings.config}
     cfg.base_url = normalize_base_url(args.base_url) if args.base_url else cfg.base_url
     cfg.model = args.model or cfg.model
@@ -98,8 +101,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     above_env |= {k for k, flag in (("base_url", args.base_url), ("model", args.model), ("api_key", args.api_key)) if flag}
     pinned = dict(settings.managed_values)
     pinned_mode = pinned.pop("permission_mode", None)
-    for err in apply_config_overrides(cfg, pinned):
-        console.print(Text(f"管理員設定檔讀取失敗：{err}", style="red"))
+    _print_errors(console, apply_config_overrides(cfg, pinned), "管理員設定檔讀取失敗")
     above_env |= {k for k in ("base_url", "model", "api_key") if k in pinned}
     cfg.endpoint_explicit = frozenset(above_env)
     from ..model.dialect import parse_engine
@@ -138,8 +140,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
 
     pool = ModelPool.from_settings(settings, cfg, default_node=default_node, repetition_config=repetition_config(cfg),
                                    inline_tool_calls=cfg.inline_tool_calls, child_env=child_env)
-    for err in [*node_errors, *pool.errors]:
-        console.print(Text(f"設定檔讀取失敗：{err}", style="red"))
+    _print_errors(console, [*node_errors, *pool.errors])
     for warning in pool.warnings:
         console.print(Text(warning, style="yellow"))
     lead_model = pool.for_role("lead")
@@ -207,8 +208,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     if checks:
         agent.services.hooks.add("after_edit", edit_check_hook(checks, cfg.workdir, child_env),
                                  timeout=edit_check_timeout(checks))
-    for err in [*agent.services.hooks.errors, *check_errors]:
-        console.print(Text(f"hook 設定錯誤：{err}", style="red"))
+    _print_errors(console, [*agent.services.hooks.errors, *check_errors], "hook 設定錯誤")
     if settings.audit_log:
         from ..runtime.audit import AuditLog
         agent.services.audit = AuditLog.from_template(settings.audit_log, required=settings.audit_required)

@@ -20,7 +20,7 @@ from typing import Any
 from rich.console import Console, Group
 from rich.text import Text
 
-from ..context.compact import estimate_text
+from ..context.compact import estimate_text, estimate_tokens
 from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, DEFAULT_CONTEXT_TOKENS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
                               Config, compaction_for, config_value, mask_url_password, profile_guards)
 from ..context.project import skill_command_message, skill_unmet
@@ -63,6 +63,14 @@ def _can_prompt(app: App) -> bool:
     if layer is None:
         return False
     return bool(getattr(layer, "is_interactive_tty", True))
+
+
+async def _ask(ask, *args, **kwargs) -> str:
+    """ask_choice／ask_text 的回答去掉頭尾空白；取消（EOF）當作空字串，呼叫端用「空字串就離開」處理。"""
+    try:
+        return (await ask(*args, **kwargs)).strip()
+    except EOFError:
+        return ""
 
 
 @dataclass
@@ -283,10 +291,7 @@ async def cmd_resume(app: App, args: str) -> Result:
             when = time.strftime("%m-%d %H:%M", time.localtime(p.stat().st_mtime))
             mark = "（目前）" if p.stem == app.agent.scope.session.id else ""
             choices.append(Choice(str(i), p.stem, f"{when}  {p.stat().st_size / 1024:.0f} KB{mark}", value=p.stem))
-        try:
-            target = (await app.input_layer.ask_choice("選擇要接續的對話存檔：", choices)).strip()
-        except EOFError:
-            return Result()
+        target = await _ask(app.input_layer.ask_choice, "選擇要接續的對話存檔：", choices)
         if not target:
             return Result()
     try:
@@ -482,11 +487,7 @@ async def cmd_mode(app: App, args: str) -> Result:
     if not want:
         if _can_prompt(app):
             choices = [Choice(m, m, MODE_LABELS[m], value=m) for m in MODES]
-            try:
-                want = (await app.input_layer.ask_choice("選擇權限模式：", choices,
-                                                         default=app.agent.config.mode)).strip()
-            except EOFError:
-                return Result()
+            want = await _ask(app.input_layer.ask_choice, "選擇權限模式：", choices, default=app.agent.config.mode)
             if not want:
                 return Result()
         else:
@@ -697,11 +698,8 @@ async def _model_ctx(app: App, pool: Any, args: list[str]) -> Result:
     if not _can_prompt(app):
         c.print(Text("需要在互動模式確認，沒有建立任何東西。", style="yellow"))
         return Result()
-    try:
-        answer = (await app.input_layer.ask_choice("建立衍生模型？", [Choice("y", "建立並切換"), Choice("n", "取消")],
-                                                   default="n")).strip().lower()
-    except EOFError:
-        answer = "n"
+    answer = (await _ask(app.input_layer.ask_choice, "建立衍生模型？",
+                         [Choice("y", "建立並切換"), Choice("n", "取消")], default="n")).lower()
     if answer not in ("y", "yes", "是"):
         c.print(Text("已取消，沒有建立任何東西。", style="dim"))
         return Result()
@@ -897,11 +895,6 @@ async def cmd_language(app: App, args: str) -> Result:
     return Result()
 
 
-def _msg_tokens(m: dict) -> int:
-    """單則訊息的 token 估計（與 compact.estimate_tokens 同一算法）。"""
-    return estimate_text(json.dumps(m, ensure_ascii=False)) + 4
-
-
 def _short(path, workdir) -> str:
     """長路徑縮短：工作目錄下的檔顯示相對路徑；家目錄下的顯示 ~\\...；其他只留最後兩層。
     （表格是 no_wrap，路徑太長會把整個框撐爆）"""
@@ -936,7 +929,7 @@ def cmd_context(app: App, args: str) -> Result:
     for m in session.model_messages():
         n_count = by_role.setdefault(m.get("role", "?"), [0, 0])
         n_count[0] += 1
-        n_count[1] += _msg_tokens(m)
+        n_count[1] += estimate_tokens([m])
     sub = [[f"{role} × {by_role[role][0]}", fmt_n(by_role[role][1])]
            for role in ("user", "assistant", "tool", "system") if by_role.get(role)]
     if sub:
@@ -968,8 +961,7 @@ def cmd_context(app: App, args: str) -> Result:
         parts.append(section(c, "記憶", data_table(["來源", "主題數", "資料夾"], mem_rows, align="left")))
     parts.append(section(c, "Hook", kv_table([("已載入", f"{agent.services.hooks.count()} 個（/hooks 查看）")])))
 
-    for r in parts:
-        c.print(r)
+    _print_all(app, parts)
     return Result()
 
 
@@ -1125,8 +1117,7 @@ def cmd_skills(app: App, args: str) -> Result:
         parts.append(section(c, "同名而未生效的 Skill",
                              data_table(["名稱", "來源", "路徑", "取代者"], replaced, align="left",
                                         wrap_columns=(2, 3))))
-    for r in parts:
-        c.print(r)
+    _print_all(app, parts)
     return Result()
 
 
@@ -1232,18 +1223,12 @@ async def cmd_menu(app: App, args: str) -> Result:
             cmd_label = f"[{label}] {c.name}" + (f" {c.args}" if c.args else "")
             choices.append(Choice(str(idx), cmd_label, c.desc, value=c.name))
             idx += 1
-    try:
-        picked = (await app.input_layer.ask_choice("選擇要執行的指令：", choices)).strip()
-    except EOFError:
-        return Result()
+    picked = await _ask(app.input_layer.ask_choice, "選擇要執行的指令：", choices)
     if not picked:
         return Result()
     cmd_obj = next((c for c in COMMANDS if c.name == picked), None)
     if cmd_obj and cmd_obj.args.startswith("<") and not cmd_obj.interactive_empty:
-        try:
-            arg = (await app.input_layer.ask_text(f"{cmd_obj.name} {cmd_obj.args}：")).strip()
-        except EOFError:
-            return Result()
+        arg = await _ask(app.input_layer.ask_text, f"{cmd_obj.name} {cmd_obj.args}：")
         if not arg:
             return Result()
         picked = f"{cmd_obj.name} {arg}"
