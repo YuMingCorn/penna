@@ -1,5 +1,6 @@
 """Edit 把彎引號（‘ ’ “ ”）當直引號比對：模型打的是直引號，檔案裡是彎引號（或相反）時照樣找得到。
-找到後用檔案原本的字元接起來：沒被取代的地方彎引號原樣保留，new_string 照原樣放進去；唯一性規則不變。
+找到後用檔案原本的字元接起來：沒被取代的地方彎引號原樣保留；被取代的那一段原本沒有彎引號時，new_string 的彎引號
+也換成直引號（照檔案的風格），否則 new_string 照原樣放進去；唯一性規則不變。
 測試檔的引號都寫成 \\u 跳脫，避免編輯器或終端機把它們換成直引號。"""
 
 from __future__ import annotations
@@ -54,6 +55,13 @@ def test_curly_quotes_typed_by_the_model_match_straight_quotes_in_the_file(tmp_p
     p = put(tmp_path, "a.md", "say 'x' and \"y\"\n")
     edit(tmp_path, f"say {LSQ}x{RSQ} and {LDQ}y{RDQ}", "done")
     assert get(p) == "done\n"
+
+
+def test_curly_quotes_in_new_string_follow_a_file_that_uses_straight_quotes(tmp_path):
+    p = put(tmp_path, "a.md", 'say "hi" now\n')
+    out = edit(tmp_path, f"say {LDQ}hi{RDQ}", f"say {LDQ}bye{RDQ}")
+    assert get(p) == 'say "bye" now\n'
+    assert "new_string follows the file's quote style" in out
 
 
 def test_an_exact_match_wins_over_a_quote_insensitive_one(tmp_path):

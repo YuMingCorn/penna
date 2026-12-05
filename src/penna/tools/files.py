@@ -396,9 +396,11 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
             return (f"Error: old_string appears {len(spans1)} times in {path_s} "
                     "(treating curly quotes as straight quotes); add more context or set replace_all=true")
         use1 = spans1 if replace_all else spans1[:1]
-        result = _apply(text, [(s, e, new_e) for s, e in use1])
+        # 原文那一段沒有彎引號：是模型把直引號寫成了彎引號，new_string 也照檔案的風格換成直引號
+        result = _apply(text, [(s, e, new_e.translate(QUOTE_FOLD) if text[s:e] == ftext[s:e] else new_e)
+                               for s, e in use1])
         n_rep = len(use1)
-        note = "matched after treating curly quotes as straight quotes; new_string was inserted as given"
+        note = "matched after treating curly quotes as straight quotes; new_string follows the file's quote style"
     else:
         fl = _FileLines(ftext)
         spans2 = _find_normalized(fl, fold_old)
