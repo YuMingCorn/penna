@@ -183,6 +183,10 @@ class AgentScope:
     ask_user: AskUserFn | None = _policy(Inherit.DERIVE, default=None)
     steer: SteerFn | None = _policy(Inherit.RESET, default=None)
 
+    @property
+    def is_lead(self) -> bool:
+        return self.depth == 0
+
 
 @dataclass(frozen=True)
 class ChildSpec:

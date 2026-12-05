@@ -305,7 +305,7 @@ async def compact_now(agent: Agent, extra: str = "") -> AsyncIterator[ev.Event]:
 
 def _late_notices(agent: Agent) -> list[ev.Notice]:
     pool = agent.services.model_pool
-    return pool.drain_notices() if agent.scope.depth == 0 else []
+    return pool.drain_notices() if agent.scope.is_lead else []
 
 
 def inject_turn_inputs(
@@ -436,7 +436,7 @@ E = TypeVar("E", bound=ev.Event)
 
 class TurnRunner:
     def __init__(self, agent: Agent, prompt: str, can_use_tool: CanUseTool | None = None) -> None:
-        if agent.scope.depth == 0:
+        if agent.scope.is_lead:
             agent.start_request()
         self.agent = agent
         self.prompt = prompt
@@ -604,7 +604,7 @@ class TurnRunner:
     def _model_stream(self, messages: list[dict[str, Any]], schemas: list[dict[str, Any]],
                       served: dict[str, Any]) -> AsyncIterator[ev.Event]:
         model, pool, trace = self.agent.scope.model, self.agent.services.model_pool, self.session.trace
-        role = "lead" if self.agent.scope.depth == 0 else "subagent"
+        role = "lead" if self.agent.scope.is_lead else "subagent"
         stream = pool.stream_with_fallback(model, messages, schemas, role=role, served=served)
         if trace is not None:
             stream = trace_stream(trace, stream, agent=self.name, role="turn", model=model, messages=messages,

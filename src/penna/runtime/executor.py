@@ -498,7 +498,7 @@ class StreamingToolExecutor:
                                             reason=d.reason, source=d.source)
 
     async def _checkpoint(self, calls: list[ToolCallState]) -> None:
-        checkpoints = self.agent.services.checkpoints if self.agent.scope.depth == 0 else None
+        checkpoints = self.agent.services.checkpoints if self.agent.scope.is_lead else None
         if checkpoints is None or self.cp_taken is None or self.cp_taken[0]:
             return
         has_mutating = any(
