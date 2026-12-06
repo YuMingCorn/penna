@@ -126,7 +126,7 @@
 <li><b>索引，每一輪都在系統提示裡。</b>每次組系統提示都重讀 <code>MEMORY.md</code>，放進 <code>&lt;memory&gt;</code> 區塊，最多 200 行與 25 KB，先到的上限截斷。區塊也告訴模型記憶資料夾的路徑。模型想看全文就用 <code>Read</code> 讀。</li>
 <li><b>挑出的全文，只在請求開始時。</b><code>runtime/loop.py</code> 的 <code>_select_memories</code> 最多挑 5 則：問模型池裡 classifier 角色的模型（給它每則記憶的名稱、說明和使用者這次的輸入，要它回編號清單）。模型呼叫失敗或回覆解析不出來時，改用關鍵字評分（名稱權重 2，說明和檔名權重 1，中文用兩字一組比對）。挑到的全文包成 <code>&lt;selected-memories&gt;</code>，接在第一則 user 訊息的使用者輸入後面，並註明「與目前的使用者指示衝突時以使用者為準」。</li>
 </ol>
-<p>第二條路由 <code>memory_select</code> 控制：本機模型預設開，前沿模型預設關。挑記憶要多呼叫一次模型，而且挑到的內文每次都不同，前綴快取用不上；前沿模型看系統提示裡的索引就會自己去讀。</p>
+<p>第二條路由 <code>memory_select</code> 控制，本機與前沿模型都預設關（<code>AGENT_MEMORY_SELECT=1</code> 打開）。挑記憶要多呼叫一次模型，挑選請求的開頭跟主對話不同，前綴快取用不上；模型看系統提示裡的索引就會自己去讀。</p>
 <p>寫入用一般的 <code>Write</code> 與 <code>Edit</code>，沒有專屬的記憶工具。權限引擎對記憶資料夾開一條免詢問的通道：<code>Read</code>、<code>Glob</code>、<code>Grep</code>、<code>Write</code>、<code>Edit</code> 的目標通過三層路徑驗證（清理輸入、前綴比對、解析連結後再比對）就不詢問；字面上在資料夾裡卻驗證失敗的路徑直接拒絕。</p>
 <p>系統提示的區塊順序是：核心指示、<code>&lt;env&gt;</code>、shell 說明、<code>&lt;language&gt;</code>、專案指示檔（AGENTS.md）、Skill 清單、記憶索引、額外指示、延遲工具目錄、權限模式。順序是由變化慢的排到變化快的，因為本機伺服器的 KV cache 依前綴比對，切換權限模式時只需要重算最後一段。</p>
 
