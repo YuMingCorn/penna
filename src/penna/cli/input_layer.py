@@ -436,7 +436,7 @@ class InputRouter:
             if not state["free_mode"]:
                 hint = "↑/↓ 移動 · Enter 確認 · 直接按選項鍵"
                 if allow_free_text:
-                    hint += " · 按 : 進入自由輸入"
+                    hint += " · Tab 自行輸入"
                 frags.append(("fg:#888888", hint))
             return frags
 
@@ -478,6 +478,13 @@ class InputRouter:
         def _cancel(event):
             state["cancelled"] = True
             event.app.exit()
+
+        @kb.add("c-i", filter=~free_mode & Condition(lambda: allow_free_text))
+        def _free_text(event):
+            if not held("	"):
+                state["free_mode"] = True
+                free.reset()
+                focus_window(event.app, free_window)
 
         @kb.add("escape")
         def _esc(event):

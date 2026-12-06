@@ -182,7 +182,7 @@ async def test_cli_permission_prompt(tmp_path: Path):
     renderer = Renderer(console)
     router = InputRouter(console, force_fallback=True)
 
-    # make_permission_prompt covers y, a, n, n reason, invalid retry, and EOF
+    # make_permission_prompt covers y, a, n, n reason, free text as the reason, and EOF
     can_use = cli_app.make_permission_prompt(console, renderer, router)
     req_with_sug = ev.PermissionRequest(
         tool_call_id="1", tool="Bash", args={"command": "pytest"},
@@ -201,8 +201,11 @@ async def test_cli_permission_prompt(tmp_path: Path):
         finally:
             await feeder
 
-    res_a = await _ask_with(["invalid", "a"])
+    res_a = await _ask_with(["a"])
     assert res_a.allow and res_a.remember
+
+    res_free = await _ask_with(["用 uv run pytest"])       # 不是選項的文字就是拒絕理由，不再重問
+    assert not res_free.allow and res_free.message == "用 uv run pytest"
 
     assert (await _ask_with(["y"])).allow
 

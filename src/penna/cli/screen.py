@@ -923,7 +923,7 @@ class FullScreen:
         if q.free_mode:
             hint = "輸入內容後按 Enter · Esc 回到選單"
         else:
-            hint = "↑/↓ 移動 · Enter 確認 · 直接按選項鍵" + (" · : 自由輸入" if q.allow_free_text else "") + " · Esc 取消"
+            hint = "↑/↓ 移動 · Enter 確認 · 直接按選項鍵" + (" · Tab 自行輸入" if q.allow_free_text else "") + " · Esc 取消"
         out.append(("fg:#64748b", hint))
         return out
 
@@ -1090,6 +1090,11 @@ class FullScreen:
         def _pick_enter(event):
             if self._settled():
                 self._pick(self.question.index)
+
+        @kb.add("c-i", filter=picking & Condition(lambda: self.question.allow_free_text))
+        def _free_text(event):
+            if self._settled():
+                self.question.free_mode = True
 
         @kb.add("escape", filter=asking)
         def _escape(event):

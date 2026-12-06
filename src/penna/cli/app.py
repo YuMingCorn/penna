@@ -266,24 +266,25 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
             if can_always:
                 where = "會嘗試寫進 .penna/settings.local.json，之後都不再問" if req.persist else "本次對話有效"
                 console.print(Text(f"  [a] 會一律允許：{suggestion}（{where}）", style="dim"), soft_wrap=True)
-            choices = [Choice("n", "拒絕", "可輸入 n <理由>"), Choice("y", "允許")]
+            choices = [Choice("n", "拒絕", "Tab 附上理由，回合繼續；Esc 拒絕並中斷"), Choice("y", "允許")]
             if can_always:
                 choices.append(Choice("a", f"一律允許 ({suggestion})"))
-            while True:
-                try:
-                    ans = (await router.ask_choice("  允許？", choices, default="n", allow_free_text=True)).strip()
-                except EOFError:
-                    return PermissionResult(False, "使用者取消")
-                low = ans.lower()
-                if low in ("y", "yes", "是"):
-                    return PermissionResult(True)
-                if low in ("a", "always") and can_always:
-                    return PermissionResult(True, remember=True)
-                if low in ("n", "no", "否", ""):
-                    return PermissionResult(False, "使用者拒絕")
-                if low.startswith("n ") or low.startswith("n:"):
-                    return PermissionResult(False, ans[2:].strip())
-                console.print("  請輸入 n、y 或 a" if can_always else "  請輸入 n 或 y")
+            try:
+                ans = (await router.ask_choice("  允許？", choices, default="n", allow_free_text=True)).strip()
+            except EOFError:
+                if not router.eof and router.on_interrupt is not None:
+                    router.on_interrupt()      # Esc / Ctrl-C：拒絕並停止這個回合；附理由的拒絕才讓回合繼續
+                return PermissionResult(False, "使用者取消")
+            low = ans.lower()
+            if low in ("y", "yes", "是"):
+                return PermissionResult(True)
+            if low in ("a", "always") and can_always:
+                return PermissionResult(True, remember=True)
+            if low in ("n", "no", "否", ""):
+                return PermissionResult(False, "使用者拒絕")
+            if low.startswith("n ") or low.startswith("n:"):
+                return PermissionResult(False, ans[2:].strip())
+            return PermissionResult(False, ans)         # 自由輸入的文字就是拒絕理由
     return can_use_tool
 
 

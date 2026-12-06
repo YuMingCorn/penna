@@ -44,6 +44,8 @@ class FakeInputLayer:
         self._texts = list(texts or [])
         self.choice_calls: list[tuple[str, list[Choice], str | None, bool]] = []
         self.text_calls: list[tuple[str, str]] = []
+        self.eof = False                       # 和 InputRouter 一樣：輸入還沒結束
+        self.on_interrupt = None
 
     async def ask_choice(
         self,
@@ -234,8 +236,33 @@ async def test_make_permission_prompt_choices_and_results():
     r4 = await ask_perm(req_with_sug)
     assert r4.allow is False and r4.message == "custom reason"
 
-    r5 = await ask_perm(req_no_sug)
-    assert r5.allow is False and r5.message == "使用者取消"
+    interrupts: list[int] = []
+    fake.on_interrupt = lambda: interrupts.append(1) or True
+    r5 = await ask_perm(req_no_sug)                 # Esc / Ctrl-C：拒絕，而且停止這個回合
+    assert r5.allow is False and r5.message == "使用者取消" and interrupts == [1]
+
+
+@pytest.mark.asyncio
+async def test_free_text_at_the_permission_prompt_is_the_deny_reason_and_the_turn_goes_on():
+    console, _ = make_console()
+    fake = FakeInputLayer(choices=["改用 git diff --stat"])
+    interrupts: list[int] = []
+    fake.on_interrupt = lambda: interrupts.append(1) or True
+    req = ev.PermissionRequest(tool="Bash", tool_call_id="c1", args={"command": "git diff"}, reason="x")
+    r = await make_permission_prompt(console, Renderer(console), fake)(req)
+    assert r.allow is False and r.message == "改用 git diff --stat" and interrupts == []
+
+
+@pytest.mark.asyncio
+async def test_cancelling_after_input_ended_does_not_interrupt():
+    console, _ = make_console()
+    fake = FakeInputLayer(choices=[EOFError()])
+    fake.eof = True                                  # 管線輸入結束：只拒絕，不去中斷
+    interrupts: list[int] = []
+    fake.on_interrupt = lambda: interrupts.append(1) or True
+    req = ev.PermissionRequest(tool="Bash", tool_call_id="c1", args={"command": "ls"}, reason="x")
+    r = await make_permission_prompt(console, Renderer(console), fake)(req)
+    assert r.allow is False and interrupts == []
 
 
 # ---- 互動指令（/menu、/mode、/resume、/language、/compact）-----------------

@@ -112,3 +112,11 @@ async def test_colon_is_only_free_text_when_the_menu_allows_it():
         router = tty_router(pipe)
         pipe.send_text(":" + "y")                  # 不允許自由輸入：: 沒作用，y 照樣是選項鍵
         assert await ask(router, free_text=False) == "y"
+
+
+@pytest.mark.asyncio
+async def test_tab_opens_free_text_like_colon():
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe)
+        pipe.send_text("\t" + "先備份" + ENTER)
+        assert await ask(router) == "先備份"
