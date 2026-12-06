@@ -267,3 +267,22 @@ async def test_a_compact_role_on_the_main_server_reuses_the_main_prefix(tmp_path
 
     assert main.tools[1] and main.requests[1][:len(main.requests[0])] == main.requests[0]
     assert edge.requests == []
+
+
+@pytest.mark.asyncio
+async def test_a_threshold_summary_at_the_local_window_reuses_the_main_prefix(tmp_path):
+    """本機伺服器的視窗 64,448、摘要門檻約 80%：伺服器回報的 prompt tokens 剛過門檻時，摘要請求仍要沿用主對話的前綴。
+    餘量只加在字元估計的部分；伺服器回報的數字是準的，再加 25% 就永遠超過視窗，門檻壓縮全部變成冷請求。"""
+    window = 64_448
+    model = WindowedModel(text("門檻摘要"), window=window)
+    cfg = CompactionConfig.for_window(window, 0, 0)
+    ctx, s = make(tmp_path, model, clear_at=cfg.clear_at, summarize_at=cfg.summarize_at)
+    for m in [{"role": "user", "content": "第一個問題 " + "x" * 4000}, {"role": "assistant", "content": "第一個答案"},
+              {"role": "user", "content": "第二個問題"}, {"role": "assistant", "content": "第二個答案"}]:
+        s.append(m)
+    tokens = _Tokens()
+    tokens.report(cfg.summarize_at + 50, len(s.messages))      # 上一次主請求伺服器回報的 prompt tokens，剛過摘要門檻
+
+    await collect(_compact(ctx, tokens, "接著做"))
+
+    assert model.tools[0]                                       # 帶著主對話的工具清單：沿用前綴，不是冷請求
