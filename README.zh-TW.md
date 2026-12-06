@@ -196,7 +196,7 @@ penna 會檢查專案的設定檔（`.penna/settings.json`、`.penna/settings.lo
 
 在終端機裡 penna 預設開全螢幕介面，`--no-tui` 或 `AGENT_TUI=0` 改用行內介面。PgUp／PgDn 或滑鼠滾輪捲動對話紀錄，Ctrl+Home／Ctrl+End 跳到最上面或回到底部。每個工具呼叫是一張原地更新的卡片，模型的思考收合成一行「✻ 思考 N 字」，Ctrl+O 一次展開或收合全部被截斷的卡片與思考區塊。Ctrl+L 重畫畫面，輸入框空白時按 `?` 看快捷鍵說明。超過 10 行或 1,000 字的貼上在輸入框裡收合成一行，送出時換回原文。支援 kitty 鍵盤協定的終端機可以用 Shift+Enter 換行（`PENNA_KITTY_KEYS=0` 不開），Alt+Enter 與 Ctrl+J 在所有終端機都能換行。請求執行中送出的文字先排在輸入框上方的預覽裡，輸入框空著時按 ↑ 取回最新一則。權限詢問把「拒絕」列在第一個，直接按 Enter 就是拒絕。`/theme` 在執行中切換配色主題（`nebula`、`sunset`、`forest`、`sakura`），環境變數 `PENNA_THEME` 指定啟動時的主題。
 
-在 penna 裡輸入 `/help` 會列出全部斜線指令（`test_commands.py::test_help_lists_every_handler` 檢查清單完整）。
+在 penna 裡輸入 `/help` 會列出全部斜線指令（`test_commands.py::test_help_lists_every_handler` 檢查清單完整）。`/effort`（或啟動旗標 `--effort`、`AGENT_EFFORT`、`config.effort`）可調整模型推論程度，依目前 provider 轉成對應欄位（OpenAI 相容端點送 `reasoning_effort`、Codex 送 `reasoning.effort`、支援的 Anthropic 模型送 `output_config.effort`、Gemini 依版本送 `thinkingLevel` 或 `thinkingBudget`）；不支援的 provider 或模型不送出該欄位，`/status` 也會顯示目前推論程度。`penna config list|get|set|reset` 透過快速路徑執行，不建構完整 agent 也不連線模型。
 
 ### 執行上限、崩潰復原與模型備援
 
