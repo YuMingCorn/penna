@@ -75,8 +75,8 @@ def test_missing_internals_warn_and_return_false(monkeypatch):
 
 # ---- 未知序列：丟掉並回報 ----
 
-@pytest.mark.parametrize("sequence", [UNKNOWN_CSI, "\x1b[?1;2c", "\x1b[13;2u", "\x1b[1;99X"],
-                         ids=["unknown", "device-attributes-reply", "kitty-shift-enter", "unknown-modifier"])
+@pytest.mark.parametrize("sequence", [UNKNOWN_CSI, "\x1b[?1;2c", "\x1b[1;99X"],
+                         ids=["unknown", "device-attributes-reply", "unknown-modifier"])
 def test_a_complete_unknown_csi_sequence_is_dropped_and_reported(sequence, seen):
     assert parse("a" + sequence + "b") == [("a", "a"), (Keys.Ignore, sequence), ("b", "b")]
     assert seen == [sequence]

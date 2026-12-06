@@ -24,6 +24,7 @@ from prompt_toolkit.utils import get_cwidth
 from rich.text import Text
 
 from penna.cli import keymap
+from penna.cli.keymap import KITTY_KEYS_OFF, KITTY_KEYS_ON
 from penna.cli.screen import FullScreen
 from penna.cli.term import BSU, DECRQM_SYNC, ESU, SyncOutput, flag_cells, parse_sync_reply, sync_override
 
@@ -40,6 +41,7 @@ def colors_and_sync_from_the_test_not_the_shell(monkeypatch):
     是 shell 的環境，不是這些測試要驗證的東西。要驗證環境變數的測試自己用 monkeypatch.setenv 設。"""
     for name in ("NO_COLOR", "PROMPT_TOOLKIT_COLOR_DEPTH", "COLORTERM", "PENNA_SYNC_OUTPUT"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("PENNA_KITTY_KEYS", "0")      # 這些測試數的是每一次寫入；kitty 協定的測試自己打開
 
 
 class Terminal:
@@ -132,6 +134,8 @@ def assert_restored(term: Terminal, *, sync: bool) -> None:
     assert 0 <= last("\x1b[?2004h") < last("\x1b[?2004l"), "括號貼上關掉"
     if "\x1b[?7l" in data:
         assert last("\x1b[?7l") < last("\x1b[?7h"), "自動換行還原（重印用的是原始 ANSI，不再靠 print_formatted_text 順便補回）"
+    if KITTY_KEYS_ON in data:
+        assert last(KITTY_KEYS_ON) < last(KITTY_KEYS_OFF), "kitty 鍵盤協定關掉（pop）"
     if sync:
         assert 0 <= last(BSU) < last(ESU), "最後一個 ESU 在最後一個 BSU 之後"
         for w in term.writes:
@@ -462,3 +466,26 @@ def test_the_wrapper_can_be_copied():
 
     out = copy.copy(SyncOutput(FakeOutput()))
     assert out.get_size() == Size(rows=1, columns=2)
+
+
+@pytest.mark.asyncio
+async def test_kitty_keys_turn_on_after_the_first_frame_and_off_before_the_replay(tmp_path, monkeypatch):
+    monkeypatch.setenv("PENNA_KITTY_KEYS", "1")
+    s = await Session(tmp_path).start()
+    await until(lambda: KITTY_KEYS_ON in s.term.data)
+    assert s.term.data.count(KITTY_KEYS_ON) == 1
+    s.inp.send_text("a\x1b[13;2ub")                    # Shift+Enter
+    await until(lambda: s.screen.input_area.buffer.text == "a\nb")
+    await s.finish("close")
+    assert s.term.data.count(KITTY_KEYS_OFF) == 1
+    assert s.term.data.rfind(KITTY_KEYS_OFF) < s.term.data.rfind("\x1b[?7h")   # 重印對話紀錄之前就還原按鍵編碼
+    assert_restored(s.term, sync=False)
+
+
+@pytest.mark.asyncio
+async def test_penna_kitty_keys_0_never_turns_the_protocol_on(tmp_path):
+    s = await Session(tmp_path).start()
+    s.inp.send_text("x")
+    await until(lambda: s.screen.input_area.buffer.text == "x")
+    await s.finish("close")
+    assert KITTY_KEYS_ON not in s.term.data and KITTY_KEYS_OFF not in s.term.data

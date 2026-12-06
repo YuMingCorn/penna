@@ -32,7 +32,7 @@ from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
 
 from . import keymap as _keymap
-from .keymap import (ESC_TIMEOUT_S, add_ignore_alt_chords, add_prompt_bindings, focus_window, hidden_field, install_vt_parser_guard,
+from .keymap import (ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON, add_ignore_alt_chords, add_prompt_bindings, focus_window, hidden_field, install_vt_parser_guard,
                      menu_open, set_unhandled_key_hook, strip_continuation)
 from .term import (DECRQM_SYNC, ESU, SyncOutput, flag_cells, is_vt_output, parse_sync_reply, replay_text,
                    set_flag_cells, split_raw_lines, supports_sync, sync_override)
@@ -78,7 +78,7 @@ HINTS: dict[Focus, tuple[tuple[str, str], ...]] = {
 INTERRUPT_HINT = "Esc 中斷"
 # ? 打開的快捷鍵說明（輸入框空白時）：兩欄排，再按 ? 或 Esc 關閉，打字也會關掉
 SHORTCUTS: tuple[tuple[str, str], ...] = (
-    ("Enter", "送出（執行中：排隊）"), ("Alt+Enter / Ctrl+J", "換行"),
+    ("Enter", "送出（執行中：排隊）"), ("Alt+Enter / Ctrl+J", "換行（支援的終端機也可用 Shift+Enter）"),
     ("Esc", "關補全 · 中斷 · 按兩次清空"), ("Ctrl+C", "清空輸入 · 中斷 · 按兩次離開"),
     ("↑ / ↓", "歷史 · 取回排隊的訊息"), ("Ctrl+R", "搜尋歷史"),
     ("Shift+Tab", "切換模式"), ("Ctrl+O", "展開/收合全部工具輸出"),
@@ -540,6 +540,9 @@ class FullScreen:
         if self.sync is not None and self._sync_override:
             self.sync.enabled = True
         self._sync_query_pending = self.sync is not None and self._sync_override is None
+        # Shift+Enter 換行要靠 kitty 鍵盤協定；PENNA_KITTY_KEYS=0 不開（終端機把它處理壞了時的退路）
+        self._kitty_pending = self._vt and os.environ.get("PENNA_KITTY_KEYS", "1") != "0"
+        self._kitty_on = False
         self._prev_key_hook: Callable[[str], None] | None = None
         cells = flag_cells()
         if cells is not None:
@@ -761,6 +764,11 @@ class FullScreen:
 
     def _on_frame(self, _app: Application) -> None:
         self._last_frame = time.monotonic()
+        if self._kitty_pending and not self.closed and not self._exiting():
+            self._kitty_pending = False
+            self._kitty_on = True
+            self.output.write_raw(KITTY_KEYS_ON)
+            self.output.flush()
         if self._sync_query_pending and not self.closed and not self._exiting():
             self._sync_query_pending = False
             self.output.write_raw(DECRQM_SYNC)
@@ -1492,6 +1500,11 @@ class FullScreen:
         """第一幀就畫失敗時 prompt_toolkit 不會呼叫 renderer.reset()，已經排進緩衝區、還沒寫出的「進入另一個螢幕、開滑鼠」
         會被稍後 replay 的 flush 一起寫出。重新啟用自動換行是最後一幀做的（第一幀關掉了它），最後一幀畫失敗時就不會發生。"""
         try:
+            if self._kitty_on:
+                self._kitty_on = False
+                # 這時 prompt_toolkit 已經離開另一個螢幕。照規格兩個螢幕的旗標堆疊各自獨立，旗標已經跟著另一個螢幕丟掉，
+                # 在主螢幕多 pop 一次也無害（堆疊空了就是全部關掉）；兩個螢幕共用堆疊的終端機則靠這一次還原，shell 才收得到一般的 Ctrl+C
+                self.output.write_raw(KITTY_KEYS_OFF)
             self.app.renderer.reset()
             self.output.enable_autowrap()
             if self.sync is not None and self.sync.enabled:

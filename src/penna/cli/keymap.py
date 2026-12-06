@@ -1,4 +1,5 @@
-"""Shift+Enter 在今天的終端機裡和 Enter 送出一樣的位元組，分不出來，所以沒有綁定。"""
+"""輸入框的按鍵綁定與 VT 輸入解析。Shift+Enter 只有在 kitty 鍵盤協定開著時才和 Enter 分得開（見 kitty_key）；
+Alt+Enter 與 Ctrl+J 在所有終端機都能換行。"""
 
 from __future__ import annotations
 
@@ -9,6 +10,58 @@ from typing import Any
 
 _CSI_COMPLETE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]\Z")
 _CSI_PARTIAL = re.compile(r"\x1b\[[0-?]*[ -/]*\Z")
+# kitty 鍵盤協定（https://sw.kovidgoyal.net/kitty/keyboard-protocol/）：只開「分辨跳脫碼」這一個旗標（1）。
+# 開了之後 Shift+Enter 送 ESC[13;2u，和 Enter 分得開；代價是 Esc、Ctrl／Alt 組合鍵也改送 CSI u，由 kitty_key 換回原本的按鍵。
+# 不支援的終端機會忽略這兩個序列。用 push／pop（不是直接設定），離開時還原成 penna 開啟之前的狀態。
+KITTY_KEYS_ON = "\x1b[>1u"
+KITTY_KEYS_OFF = "\x1b[<u"
+_CSI_U = re.compile(r"\x1b\[(\d+)(?::\d*)*(?:;(\d+)(?::\d+)*)?u\Z")
+_KITTY_SHIFT, _KITTY_ALT, _KITTY_CTRL = 1, 2, 4
+_KITTY_LOCKS = 64 | 128                 # Caps Lock、Num Lock：不影響按鍵本身
+# 這些鍵在舊式編碼裡也已經有自己的序列，CSI u 版本照原本的意思解讀：xterm modifyOtherKeys 的 Shift+Enter
+# 在 prompt_toolkit 的表裡是 Enter，這裡改成換行（和 kitty 的 ESC[13;2u 一致）
+_LEGACY_OVERRIDES = {"\x1b[27;2;13~": "c-j"}
+_CTRL_PUNCT = {32: "c-@", 91: "escape", 92: "c-\\", 93: "c-]", 94: "c-^", 54: "c-^", 95: "c-_", 47: "c-_"}
+
+
+def kitty_key(sequence: str) -> Any:
+    """kitty 鍵盤協定的 CSI u 序列換成 prompt_toolkit 的按鍵（或按鍵組）。不是 CSI u 時回傳 None，認不得的組合回傳 Keys.Ignore。
+
+    Shift+Enter 和 Ctrl+Enter 是換行（c-j），Alt+Enter 照舊是 Esc Enter；Ctrl／Alt+Backspace 是刪前一個詞（Esc c-h）；
+    Alt+鍵是 Esc 加那個鍵，和舊式編碼一樣，所以既有的 Alt 綁定與 add_ignore_alt_chords 不用改。"""
+    m = _CSI_U.match(sequence)
+    if m is None:
+        return None
+    from prompt_toolkit.keys import Keys
+
+    code = int(m.group(1))
+    mods = (int(m.group(2) or 1) - 1) & ~_KITTY_LOCKS
+    if mods & ~(_KITTY_SHIFT | _KITTY_ALT | _KITTY_CTRL):
+        return Keys.Ignore                              # Super、Hyper、Meta：penna 沒有這類綁定
+    shift, alt, ctrl = mods & _KITTY_SHIFT, mods & _KITTY_ALT, mods & _KITTY_CTRL
+    key: Any
+    if code == 13:
+        if alt:
+            return (Keys.Escape, Keys.ControlM)
+        return Keys.ControlJ if shift or ctrl else Keys.ControlM
+    if code == 127:
+        return (Keys.Escape, Keys.ControlH) if ctrl or alt else Keys.ControlH
+    if code == 27:
+        key = Keys.Escape
+    elif code == 9:
+        key = Keys.BackTab if shift else Keys.ControlI
+    elif ctrl and 97 <= code <= 122:
+        key = Keys("c-" + chr(code))
+    elif ctrl and 48 <= code <= 57 and code != 54:
+        key = Keys("c-" + chr(code))
+    elif ctrl and code in _CTRL_PUNCT:
+        key = Keys(_CTRL_PUNCT[code])
+    elif alt and not ctrl and 32 <= code < 127:
+        ch = chr(code)
+        return (Keys.Escape, ch.upper() if shift else ch)
+    else:
+        return Keys.Ignore
+    return (Keys.Escape, key) if alt else key
 
 # 單獨按 Esc 時，prompt_toolkit 要先等 ttimeoutlen（0.5 秒）確認後面沒有接序列，Esc 綁成「不 eager」之後
 # 還要再等 timeoutlen（預設 1 秒）看看是不是 Esc 加某個鍵。Alt+鍵是一次寫進來的，不受 timeoutlen 影響，
@@ -62,8 +115,14 @@ def install_vt_parser_guard() -> bool:
             return result
 
     def _get_match(self: Any, prefix: str) -> Any:
+        override = _LEGACY_OVERRIDES.get(prefix)
+        if override is not None:
+            return Keys(override)
         match = original(self, prefix)
         if match is None and _CSI_COMPLETE.match(prefix) and not vp._IS_PREFIX_OF_LONGER_MATCH_CACHE[prefix]:
+            key = kitty_key(prefix)
+            if key is not None:
+                return key
             _report_unhandled(prefix)
             return Keys.Ignore
         return match
