@@ -193,21 +193,76 @@ def is_context_overflow(exc: BaseException) -> bool:
     return any(k in msg for k in OVERFLOW_MARKERS) and ("token" in msg or "context" in msg or "length" in msg)
 
 
-async def summarize(model: "ModelClient", system_prompt: str, messages: list[dict[str, Any]], extra_instructions: str = "",
-                    on_usage: Callable[[int, int], None] | None = None) -> str:
-    prompt = SUMMARY_PROMPT + (f"\n\nAdditional instructions:\n{extra_instructions}" if extra_instructions else "")
-    # 避免 messages 以 user 結尾時再補一則 user 訊息，造成嚴格 chat template（Llama/Mistral/Qwen）報錯
+SUMMARY_OUTPUT_BUDGET = 4_000   # 沿用主對話前綴送摘要請求時，視窗裡要留給摘要本身的 token
+
+_NO_TOOL_NOTE = "This request lists the same tools as the conversation only so the server can reuse its cache; call no tool."
+
+
+def summary_instruction(extra_instructions: str = "", kept_note: str = "") -> str:
+    return (SUMMARY_PROMPT + (f"\n\n{kept_note}" if kept_note else "")
+            + (f"\n\nAdditional instructions:\n{extra_instructions}" if extra_instructions else ""))
+
+
+def _with_instruction(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
+    """把摘要指示接在對話後面。最後一則是 user 訊息時併進去，避免連續兩則 user 讓嚴格的 chat template（Llama/Mistral/Qwen）報錯。"""
     if messages and messages[-1].get("role") == "user":
         merged = dict(messages[-1])
-        merged["content"] = f"{merged.get('content') or ''}\n\n{prompt}"
-        req = [{"role": "system", "content": system_prompt}, *messages[:-1], merged]
-    else:
-        req = [{"role": "system", "content": system_prompt}, *messages, {"role": "user", "content": prompt}]
+        merged["content"] = f"{merged.get('content') or ''}\n\n{instruction}"
+        return [*messages[:-1], merged]
+    return [*messages, {"role": "user", "content": instruction}]
+
+
+def _message_head(message: dict[str, Any], limit: int = 80) -> str:
+    content = message.get("content")
+    if isinstance(content, list):
+        content = " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+    head = " ".join(str(content or "").split())
+    if not head and message.get("tool_calls"):
+        fn = message["tool_calls"][0].get("function") or {}
+        head = f"{fn.get('name', '')} {fn.get('arguments', '')}".strip()
+    return head[:limit]
+
+
+def kept_tail_note(first_kept: dict[str, Any] | None, count: int) -> str:
+    """沿用主對話前綴的摘要請求裡，告訴模型最新的幾則訊息會逐字留在摘要之後，不必摘要；引出第一則的開頭讓模型找得到起點。"""
+    kept = ""
+    if first_kept is not None and count > 0:
+        kept = (f"The newest {count} messages stay in the conversation word for word after your summary, starting at the "
+                f"{first_kept.get('role', 'user')} message that begins {json.dumps(_message_head(first_kept), ensure_ascii=False)}. "
+                "Summarize only what comes before that message. ")
+    return kept + _NO_TOOL_NOTE
+
+
+async def summarize(model: "ModelClient", system_prompt: str, messages: list[dict[str, Any]], extra_instructions: str = "",
+                    on_usage: Callable[[int, int], None] | None = None) -> str:
+    req = [{"role": "system", "content": system_prompt},
+           *_with_instruction(messages, summary_instruction(extra_instructions))]
     record = None if on_usage is None else lambda u: on_usage(u.prompt_tokens, u.completion_tokens)
     text = (await ev.stream_text(model.stream(req, []), record)).strip()
     if not text:
         raise RuntimeError("模型回傳空白摘要")
     return text
+
+
+async def summarize_on_main_prefix(model: "ModelClient", main_messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+                                   instruction: str, on_usage: Callable[[int, int, int], None] | None = None) -> str | None:
+    """摘要請求 = 主對話下一次會送的請求（含系統提示）加一段摘要指示，工具清單也一樣：伺服器的前綴快取整段都吃得到。
+    最後一則是還沒送過的 user 訊息時把指示併進去（不產生連續兩則 user）。模型還是回了工具呼叫或空白就回傳 None，由呼叫端退回冷請求。"""
+    req = _with_instruction(main_messages, instruction)
+    parts: list[str] = []
+    called = False
+    async for e in model.stream(req, tools):
+        if isinstance(e, ev.TextDelta):
+            parts.append(e.text)
+        elif isinstance(e, ev.StreamRestart):
+            parts.clear()
+            called = False
+        elif isinstance(e, ev.ToolCallStart):
+            called = True
+        elif isinstance(e, ev.Usage) and on_usage is not None:
+            on_usage(e.prompt_tokens, e.completion_tokens, e.cached_tokens)
+    text = "".join(parts).strip()
+    return None if called or not text else text
 
 
 def _turn_starts(messages: list[dict[str, Any]]) -> list[int]:

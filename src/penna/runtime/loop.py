@@ -7,9 +7,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, TypeVar, assert_never
 
-from ..context.compact import (MessageTokenMemo, clear_old_tool_outputs, collect_kept, estimate_text,
-                               estimate_tokens, fit_tool_results, is_context_overflow, kept_context, merge_kept,
-                               parse_kept, select_recent_tail, shorten_message, shrink_for_summary, summarize,
+from ..context.compact import (SUMMARY_OUTPUT_BUDGET, MessageTokenMemo, clear_old_tool_outputs, collect_kept,
+                               estimate_text, estimate_tokens, fit_tool_results, is_context_overflow, kept_context,
+                               kept_tail_note, merge_kept, parse_kept, select_recent_tail, shorten_message,
+                               shrink_for_summary, summarize, summarize_on_main_prefix, summary_instruction,
                                summary_message)
 from ..context.session import Session
 from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error
@@ -113,6 +114,12 @@ def _recent_tool_names(messages: list[dict[str, Any]], turns: int = 5) -> list[s
         if seen >= turns:
             break
     return [n for n in dict.fromkeys(names) if n]
+
+
+def main_request(agent: Agent) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """主對話下一次請求送出的 messages（系統提示加歷史）與工具清單。主請求與記憶挑選請求都從這裡取，兩邊的前綴才會逐字相同。"""
+    messages = [{"role": "system", "content": agent.system_prompt()}, *agent.scope.session.model_messages()]
+    return messages, agent.scope.tools.schemas(include_deferred=False, hide=agent.hides_tool)
 
 
 async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Event]]:
@@ -224,6 +231,31 @@ def suspected_engine_truncation_notice(agent: Agent, model: Any, messages: list[
                           f"引擎的視窗是 {fact.engine_tokens}；請用 /compact 壓縮對話，或調大伺服器的視窗。")
 
 
+async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: int, extra: str,
+                                  first_kept: dict[str, Any] | None, kept: int) -> str | None:
+    """門檻與手動壓縮的摘要請求：沿用主對話的請求（同樣的系統提示、訊息、工具清單），本機伺服器的前綴快取整段吃得到，
+    只有最新幾則訊息與摘要指示要重算。壓縮模型和主模型不是同一個伺服器、視窗不明、整段放不進視窗，或模型沒給出摘要
+    （回了工具呼叫、空白、請求出錯）時回傳 None，呼叫端退回冷請求（清除、截短、不帶工具）。"""
+    import httpx
+    pool = agent.services.model_pool
+    window = agent.window_tokens()
+    if window <= 0 or (pool is not None and not pool.shares_server(pool.for_role("compact"), agent.scope.model)):
+        return None
+    messages, schemas = main_request(agent)
+    messages[0] = {"role": "system", "content": system}   # 清除階段之後 agent 的系統提示已換新，伺服器快取的還是壓縮前那份
+    instruction = summary_instruction(extra, kept_tail_note(first_kept, kept))
+    # 偏保守：used 若已含伺服器回報的 prompt tokens，工具清單會算兩次
+    needed = used + estimate_text(json.dumps(schemas, ensure_ascii=False)) + estimate_text(instruction) + SUMMARY_OUTPUT_BUDGET
+    if needed > window:
+        return None
+    try:
+        return await summarize_on_main_prefix(model, messages, schemas, instruction, on_usage=agent.record_model_call)
+    except asyncio.CancelledError:
+        raise
+    except (httpx.HTTPError, OSError, RuntimeError, ValueError):
+        return None
+
+
 async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
                    force_reason: str | None = None, extra: str = "") -> AsyncIterator[ev.Event]:
     """依門檻（或 force_reason="overflow" 時強制）壓縮。產生 Compaction 事件。"""
@@ -279,8 +311,14 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
     to_summarize = shrink_for_summary(to_summarize, max(2_000, summary_budget))
     import httpx
     try:
-        text = await summarize(compact_model, system, to_summarize, extra,
-                               on_usage=agent.record_model_call)
+        text = None
+        if not overflow:   # 溢位時原本的內容放不進視窗，只能走截短的冷請求
+            cut = tail and len(tail) < len(msgs)
+            text = await _summary_on_main_prefix(agent, compact_model, system, before, extra,
+                                                 originals[-len(tail)] if cut else None, len(tail) if cut else 0)
+        if text is None:
+            text = await summarize(compact_model, system, to_summarize, extra,
+                                   on_usage=agent.record_model_call)
     except asyncio.CancelledError:
         raise
     except (httpx.HTTPError, OSError, RuntimeError, ValueError) as e:
@@ -592,8 +630,7 @@ class TurnRunner:
 
     async def stream_model_turn(self, turn: ModelTurn) -> AsyncIterator[ev.Event]:
         agent, session = self.agent, self.session
-        messages = [{"role": "system", "content": agent.system_prompt()}, *session.model_messages()]
-        schemas = agent.scope.tools.schemas(include_deferred=False, hide=agent.hides_tool)
+        messages, schemas = main_request(agent)
         yield self.out(ev.TurnStart(turn=turn.index))
         turn.messages_sent_count = len(session.messages)
         served: dict[str, Any] = {}

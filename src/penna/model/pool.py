@@ -639,6 +639,16 @@ class ModelPool:
         base = getattr(model, "base", model)
         return next((name for name, m in self.models.items() if m is base), None)
 
+    def shares_server(self, a: ModelClient, b: ModelClient) -> bool:
+        """兩個模型是不是打同一個伺服器的同一個模型：是的話，伺服器的前綴快取兩邊通用。"""
+        na, nb = self.node_of(a), self.node_of(b)
+        if na is None or nb is None:
+            return False
+        if na == nb:
+            return True
+        ca, cb = self.configs[na], self.configs[nb]
+        return (normalize_base_url(ca.base_url), ca.model) == (normalize_base_url(cb.base_url), cb.model)
+
     def failover(self, model: ModelClient, *, role: str) -> ModelClient:
         return FailoverModel(self, model, role) if self.node_of(model) is not None else model
 
