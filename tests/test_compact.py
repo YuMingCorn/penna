@@ -95,6 +95,8 @@ async def test_summary_layer_and_resume_from_compact_record(tmp_path):
     summary_req = model.requests[2]
     assert model.tools[2] == [] and summary_req[1]["content"] == "讀 big.txt"
     assert not any("small.txt" in str(m.get("tool_calls") or "") for m in summary_req)   # 第二輪在尾段，不送去摘要
+    assert any("big.txt" in str(m.get("tool_calls") or "") for m in summary_req)          # 第一輪的讀檔呼叫送去摘要
+    assert any(m["role"] == "tool" and "z" * 100 in str(m["content"]) for m in summary_req)   # 連同它的輸出
     final_req = model.requests[3]
     # 只有一則 user 訊息時，尾段改從工具呼叫的輪次切：最近一輪（Read 與它的結果）保留下來（P0-3）
     assert [m["role"] for m in final_req] == ["system", "user", "assistant", "tool"]
