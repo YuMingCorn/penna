@@ -27,7 +27,7 @@ from .test_screen import Harness, transcript_text, until
 from .test_screen_launch import Launch, fake_agent, work  # noqa: F401   work 是 fixture：pytest 從這個模組的名稱表找
 
 UP = "\x1b[A"
-CTRL_D = "\x04"
+CTRL_D = "\x04\x04"
 
 
 class SizedOutput(DummyOutput):
@@ -367,7 +367,7 @@ def typed_during_the_first_request(work, monkeypatch, keys, waiting, *turns):
 
 def test_a_line_typed_mid_request_enters_the_transcript_once_as_the_injected_instruction(work, monkeypatch):
     read = call("Read", {"file_path": str(work / "a.txt")})
-    run, model, midway = typed_during_the_first_request(work, monkeypatch, "改用 tab 縮排\r\x04", 1,
+    run, model, midway = typed_during_the_first_request(work, monkeypatch, "改用 tab 縮排\r\x04\x04", 1,
                                                         read, text("好了"))
     assert "改用 tab 縮排" not in midway                                       # 請求跑著的時候只在預覽裡
     shown = run.text
@@ -378,7 +378,7 @@ def test_a_line_typed_mid_request_enters_the_transcript_once_as_the_injected_ins
 
 
 def test_a_line_typed_mid_request_that_is_not_injected_is_echoed_when_it_becomes_the_next_prompt(work, monkeypatch):
-    run, model, midway = typed_during_the_first_request(work, monkeypatch, "之後再說\r\x04", 1,
+    run, model, midway = typed_during_the_first_request(work, monkeypatch, "之後再說\r\x04\x04", 1,
                                                         text("第一個回覆"), text("第二個回覆"))
     assert "之後再說" not in midway
     shown = run.text
@@ -390,7 +390,7 @@ def test_a_line_typed_mid_request_that_is_not_injected_is_echoed_when_it_becomes
 @pytest.mark.parametrize("second_turn", [True, False], ids=["held-until-the-request-ends", "still-queued-at-the-end"])
 def test_a_slash_command_typed_mid_request_is_echoed_once_when_it_runs(work, monkeypatch, second_turn):
     turns = (call("Read", {"file_path": str(work / "a.txt")}), text("好了")) if second_turn else (text("好了"),)
-    run, model, midway = typed_during_the_first_request(work, monkeypatch, "/help\r\x04", 1, *turns)
+    run, model, midway = typed_during_the_first_request(work, monkeypatch, "/help\r\x04\x04", 1, *turns)
     assert "> /help" not in midway
     shown = run.text
     assert shown.count("> /help") == 1 and "執行你剛才排的指令" not in shown

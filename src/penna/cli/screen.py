@@ -69,11 +69,13 @@ HINTS: dict[Focus, tuple[tuple[str, str], ...]] = {
     Focus.SEARCH: (("Ctrl-R", " 上一筆"), ("Enter", " 選用"), ("Ctrl-G", " 取消")),
     Focus.APPROVAL: (("Enter", " 確認"), ("Esc", " 取消"), _SCROLL),
     Focus.AUTOCOMPLETE: (),     # 補全選單浮在游標下方、蓋住這一列：選單本身就是提示，這一列留白免得混在一起
-    Focus.RUNNING: (("Enter", " 排隊"), ("↑", " 取回"), _SCROLL, ("Ctrl-C", " 中斷")),
+    Focus.RUNNING: (("Enter", " 排隊"), ("↑", " 取回"), _SCROLL, ("Esc", " 中斷")),
     Focus.COMPOSER: (("Enter", " 送出"), ("Alt+Enter", " 換行"), _SCROLL, ("Shift+Tab", " 模式"), ("Ctrl-D", " 離開")),
 }
-INTERRUPT_HINT = "Ctrl-C 中斷"
-_INTERRUPTIBLE = frozenset({Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER})   # 這些焦點下 Ctrl-C 會中斷請求
+INTERRUPT_HINT = "Esc 中斷"
+_INTERRUPTIBLE = frozenset({Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER})   # 這些焦點下 Esc 會中斷請求
+# 第二次按下才生效的時限（秒）：離開要按兩次免得誤觸；Ctrl-X Ctrl-S 拆成兩次按鍵，因為 timeoutlen 只有 50 ms
+SECOND_PRESS_S = {"c-c": 2.0, "c-d": 0.8, "escape": 0.8, "c-x": 1.5}
 _MODE_PROMPT_COLORS = {
     "plan": "#c084fc",
     "acceptEdits": "#34d399",
@@ -596,6 +598,8 @@ class FullScreen:
         self.app = Application(layout=Layout(root, focused_element=self.input_area), key_bindings=self._bindings(),
                                full_screen=True, mouse_support=mouse, input=input,
                                output=self.sync if self.sync is not None else output)
+        self.app.timeoutlen = self.app.ttimeoutlen = ESC_TIMEOUT_S
+        self._armed: tuple[str, float] | None = None
         self.app.before_render += self._on_render_start
         if self.sync is not None:
             self.app.before_render += self.sync.begin
@@ -988,17 +992,51 @@ class FullScreen:
         def _to_bottom(event):
             self.scroll_to_bottom()
 
+        def second(key: str) -> bool:
+            """這一次是不是 key 的第二次按下；不是的話記下這一次。"""
+            now = self.clock()
+            armed, self._armed = self._armed, (key, now)
+            if armed is not None and armed[0] == key and now - armed[1] <= SECOND_PRESS_S[key]:
+                self._armed = None
+                return True
+            return False
+
+        def interrupt() -> bool:
+            if self.on_interrupt is not None and self.on_interrupt():
+                self.notice = "已中斷這次請求"
+                return True
+            return False
+
+        @kb.add("escape", filter=composing)
+        def _escape_composer(event):
+            buf = self.input_area.buffer
+            if buf.complete_state is not None:
+                buf.cancel_completion()
+            elif self._request_running and interrupt():
+                pass
+            elif buf.text:
+                if second("escape"):
+                    buf.reset(append_to_history=True)       # 清掉的草稿還能用 ↑ 找回
+                    buf.load_history_if_not_yet_loaded()
+                else:
+                    self.notice = "再按一次 Esc 清空輸入"
+
         @kb.add("c-c", filter=~is_searching)
         def _ctrl_c(event):
             buf = self.input_area.buffer
             if self.question is not None:
                 self._fail_question()
-            elif self.on_interrupt is not None and self.on_interrupt():
-                self.notice = "已中斷這次請求"
             elif buf.text:
+                running = self._request_running
                 buf.reset()
+                if running:
+                    self.notice = "再按一次 Ctrl-C 中斷"
+            elif interrupt():
+                pass
+            elif second("c-c"):
+                self._deliver(None)
             else:
-                self.notice = "按 Ctrl-D 離開"
+                self.notice = "再按一次 Ctrl-C 離開"
 
         @kb.add("c-d")
         def _ctrl_d(event):
@@ -1007,8 +1045,24 @@ class FullScreen:
                 self._fail_question()
             elif buf.text:
                 buf.delete(1)
-            else:
+            elif second("c-d"):
                 self._deliver(None)
+            else:
+                self.notice = "再按一次 Ctrl-D 離開"
+
+        @kb.add("c-x", filter=composing)
+        def _ctrl_x(event):
+            second("c-x")
+
+        @kb.add("c-s", filter=composing)
+        def _send_queue_now(event):
+            if not second("c-x"):
+                self._armed = None
+                return
+            if not any(self.waiting()):
+                self.notice = "沒有排隊的訊息"
+            elif interrupt():
+                self.notice = "已中斷，接著送出排隊的訊息"
 
         @kb.add("up", filter=composing & Condition(lambda: not self.input_area.text))
         def _pull_back(event):
@@ -1197,7 +1251,6 @@ class FullScreen:
             self._panel_done = asyncio.get_running_loop().create_future()
             self.panel = panel
             self._panel_field = hidden_field(panel.field)
-            timeoutlen, self.app.timeoutlen = self.app.timeoutlen, ESC_TIMEOUT_S
             self._focus_panel(False)
             self.app.invalidate()
             try:
@@ -1207,7 +1260,6 @@ class FullScreen:
                 self._panel_done = None
                 focus_window(self.app, self.input_area.window)
                 self._panel_field = None
-                self.app.timeoutlen = timeoutlen
                 self.app.invalidate()
         return True
 

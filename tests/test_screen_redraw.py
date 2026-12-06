@@ -403,8 +403,8 @@ def clear_activity(h: Harness) -> None:
 
 
 def activity_row(h: Harness) -> str | None:
-    """活動列的文字；輸入框下面的操作提示也寫著「Ctrl-C 中斷」，所以認「(秒數 · Ctrl-C 中斷)」。"""
-    return next((r for r in rows(h) if re.search(r"\(\d+(\.\d)?s · Ctrl-C 中斷\)$", r)), None)
+    """活動列的文字；輸入框下面的操作提示也寫著「Esc 中斷」，所以認「(秒數 · Esc 中斷)」。"""
+    return next((r for r in rows(h) if re.search(r"\(\d+(\.\d)?s · Esc 中斷\)$", r)), None)
 
 
 def test_elapsed_seconds_read_like_the_done_summary_but_zero_is_shown():
@@ -428,13 +428,13 @@ async def test_activity_row_shows_the_label_and_elapsed_time_only_while_a_reques
         await until(lambda: activity_row(h) is not None, timeout=1.0)
         row = activity_row(h)
         assert row[0] in SPINNER and row[1] == " "
-        assert row.endswith("思考中… (12s · Ctrl-C 中斷)")
+        assert row.endswith("思考中… (12s · Esc 中斷)")
         assert window.render_info.window_height == idle_height - 1      # 多出來的一列是從對話紀錄讓出來的
         below = rows(h)[rows(h).index(row) + 1]
         assert set(below) == {"─"}                                     # 就在輸入框上方的分隔線正上方
 
         clock.now += 3.0                                              # 時間只往前走：已經過的秒數畫的時候才算
-        await until(lambda: "(15s · Ctrl-C 中斷)" in (activity_row(h) or ""), timeout=1.0)
+        await until(lambda: "(15s · Esc 中斷)" in (activity_row(h) or ""), timeout=1.0)
 
         clear_activity(h)
         await until(lambda: activity_row(h) is None, timeout=1.0)
@@ -474,11 +474,11 @@ def test_activity_row_stays_one_row_and_within_the_width_at_every_width(tmp_path
             assert "\n" not in text and get_cwidth(text) <= width, (width, text)
         screen.transcript.resize(30, 24)
         text = "".join(t for _, t in screen._activity_fragments())
-        assert text.startswith("· 執行 很長") and "…" in text and text.endswith("(125s)")   # 窄了先丟「Ctrl-C 中斷」，標籤縮短，秒數還在
+        assert text.startswith("· 執行 很長") and "…" in text and text.endswith("(125s)")   # 窄了先丟「Esc 中斷」，標籤縮短，秒數還在
         screen.ui.store.update(lambda s: replace(s, activity=Activity("執行 Read"), request_started=clock() - 125.0))
         screen.transcript.resize(80, 24)
         short = "".join(t for _, t in screen._activity_fragments())
-        assert short.endswith("執行 Read… (125s · Ctrl-C 中斷)")
+        assert short.endswith("執行 Read… (125s · Esc 中斷)")
 
 
 def test_the_activity_row_shows_the_time_since_the_request_began_across_label_changes(tmp_path):
@@ -495,13 +495,13 @@ def test_the_activity_row_shows_the_time_since_the_request_began_across_label_ch
             return "".join(t for _, t in screen._activity_fragments())
 
         clock.now += 7.0
-        assert shown().endswith("處理中… (7.0s · Ctrl-C 中斷)")
+        assert shown().endswith("處理中… (7.0s · Esc 中斷)")
         screen.ui.store.update(lambda s: replace(s, activity=Activity("回覆中")))   # 換階段，計時不歸零
         clock.now += 8.0
-        assert shown().endswith("回覆中… (15s · Ctrl-C 中斷)")
+        assert shown().endswith("回覆中… (15s · Esc 中斷)")
         screen.ui.store.update(lambda s: replace(s, activity=Activity("執行 Read")))
         clock.now += 30.0
-        assert shown().endswith("執行 Read… (45s · Ctrl-C 中斷)")
+        assert shown().endswith("執行 Read… (45s · Esc 中斷)")
 
 
 @pytest.mark.asyncio

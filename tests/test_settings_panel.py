@@ -13,6 +13,7 @@ from rich.console import Console
 
 from penna.cli.commands import App, dispatch
 from penna.cli.input_layer import InputRouter
+from penna.cli.keymap import ESC_TIMEOUT_S
 from penna.cli.panel import TABS, ConfigRow, SettingsPanel
 from penna.cli.render import Renderer
 from penna.cli.views import collect_stats, stats_view
@@ -442,7 +443,7 @@ async def test_fullscreen_page_edits_a_text_field_with_cursor_keys_and_never_tou
             assert await asyncio.wait_for(opened, 5) is True
             assert screen.panel is None and screen.input_area.text == "草稿"
             assert screen.app.layout.current_window is screen.input_area.window     # 焦點還給輸入框
-            assert screen.app.timeoutlen == 1.0                                      # 恢復成預設
+            assert screen.app.timeoutlen == ESC_TIMEOUT_S                            # 主畫面本來就是短的等待時間
         finally:
             screen.close()
             await task

@@ -269,7 +269,7 @@ async def test_lines_sent_before_the_input_layer_attached_are_echoed_and_handled
 @pytest.mark.asyncio
 async def test_ctrl_d_before_the_input_layer_attached_ends_the_input_after_the_lines_typed_before_it(tmp_path):
     async with running(tmp_path) as (screen, inp):
-        inp.send_text("last words\r\x04")
+        inp.send_text("last words\r\x04\x04")
         await until(lambda: "> last words" in transcript_text(screen))
         await asyncio.sleep(0.1)
         router = attach_router(screen, tmp_path)
@@ -287,7 +287,7 @@ async def test_ctrl_c_before_the_input_layer_attached_clears_the_draft_and_then_
         await until(lambda: screen.input_area.text == "")
         assert screen.notice == ""
         inp.send_text(CTRL_C)
-        await until(lambda: screen.notice == "按 Ctrl-D 離開")
+        await until(lambda: screen.notice == "再按一次 Ctrl-C 離開")
         assert screen.take_pending() == []                         # Ctrl-C 不送出任何東西，也不結束輸入
 
 

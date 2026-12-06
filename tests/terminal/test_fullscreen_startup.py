@@ -66,7 +66,7 @@ def test_a_slash_typed_right_after_spawn_gets_its_command_menu_once_startup_is_d
         term.wait_for("列出已載入的 hooks", 60)   # /hooks 的說明在選單裡：不必再打一個字，選單就出現
         assert "> /h" in "\n".join(term.screen_lines())
         term.send(CTRL_U)                        # 輸入框有字時 Ctrl-D 不離開：先清掉草稿
-        term.send(CTRL_D)
+        term.send(CTRL_D * 2)                    # 空白時 Ctrl-D 要按兩次才離開
         assert term.wait_exit(60) == 0
 
 
@@ -75,7 +75,7 @@ def test_lines_typed_right_after_spawn_are_handled_after_startup_and_the_checkpo
     with start(["-m", "penna", "--trust", "--workdir", str(work)], home, work, PENNA_PROFILE_STARTUP="1") as term:
         term.send("/help\r")                     # 第一幀之前就打：輸入還在等 cli.app 匯入與 build()
         term.wait_for("中斷目前這次請求", 60)      # /help 輸出的最後一行（標題捲出畫面了）：啟動完成之後照樣被處理
-        term.send(CTRL_D)
+        term.send(CTRL_D * 2)                    # 空白時 Ctrl-D 要按兩次才離開
         assert term.wait_exit(60) == 0
         table = ANSI.sub("", term.raw[term.raw.rfind(ALT_OFF):]).replace("\r\n", "\n")
         names = re.findall(r"^([a-z_]+)\s+[\d.]+\s+[\d.]+$", table, re.M)

@@ -293,7 +293,9 @@ async def test_ctrl_c_interrupts_then_clears_and_ctrl_d_quits(tmp_path):
         h.keys("\x03")
         await until(lambda: h.screen.input_area.text == "")
         h.keys("\x03")
-        await until(lambda: h.screen.notice == "按 Ctrl-D 離開")
+        await until(lambda: h.screen.notice == "再按一次 Ctrl-C 離開")
+        h.keys("\x04")
+        await until(lambda: h.screen.notice == "再按一次 Ctrl-D 離開")    # 按的是另一個鍵，從頭算
         h.keys("\x04")
         with pytest.raises(EOFError):
             await asyncio.wait_for(h.router.next_prompt(), 5)

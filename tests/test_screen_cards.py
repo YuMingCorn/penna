@@ -324,7 +324,7 @@ def test_the_fullscreen_launch_wires_cards_and_ctrl_o(work, monkeypatch):
                    text("讀完了"))
     agent, cfg = fake_agent(work, model)
     monkeypatch.setattr(cli_app, "build", lambda args, console: (agent, cfg))
-    run = Launch(monkeypatch, work, argv=["--tui"]).go("讀 a.txt" + chr(13) + chr(4))
+    run = Launch(monkeypatch, work, argv=["--tui"]).go("讀 a.txt" + chr(13) + chr(4) * 2)
 
     assert run.code == 0
     screen = run.screen

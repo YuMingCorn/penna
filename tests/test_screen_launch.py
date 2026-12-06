@@ -149,7 +149,7 @@ def test_the_screen_has_drawn_its_first_frame_before_build_runs_and_a_prompt_run
         return agent, cfg
 
     monkeypatch.setattr(cli_app, "build", build)
-    run.go("hello\r\x04")
+    run.go("hello\r\x04\x04")
     assert run.code == 0
     assert at_build["screen_running"] is True
     assert at_build["marks"] == ["cli_imported", "args_parsed", "trust_checked", "env_loaded", "screen_opened",
@@ -179,14 +179,14 @@ def test_the_screen_context_holds_boot_and_the_renderer_writes_the_screens_store
 
     agent, cfg = fake_agent(work, _Spy())
     monkeypatch.setattr(cli_app, "build", lambda args, console: (agent, cfg))
-    run.go("hello\r\x04")
+    run.go("hello\r\x04\x04")
     assert run.code == 0
     assert "> hello" in run.text and "hi from fullscreen" in run.text
     assert run.screen.ui.boot is run.boot and run.screen.ui.transcript is run.screen.transcript
     assert [a.label for a in seen] == ["回覆中"]            # Renderer 寫的是畫面的 store
     assert [a.label for a in before_first_word] == ["處理中"]   # 第一個字出來之前活動列也有字，不是空白
     assert len(activity_rows) == 1
-    match = re.fullmatch(r"[·✢✳✶✻✽] 回覆中… \((\d+(?:\.\d)?)s · Ctrl-C 中斷\)", activity_rows[0])
+    match = re.fullmatch(r"[·✢✳✶✻✽] 回覆中… \((\d+(?:\.\d)?)s · Esc 中斷\)", activity_rows[0])
     assert match and float(match.group(1)) < 10            # 已經過的秒數用真的時鐘，和 Renderer 寫的 started 同一個時間基準
     assert len(status_rows) == 1 and not status_rows[0].startswith("回覆中")   # 在做什麼由活動列畫，狀態列只剩遙測
     assert "ctx" in status_rows[0] and "↑" in status_rows[0] and "dontAsk" in status_rows[0]
@@ -200,7 +200,7 @@ def test_lines_typed_while_build_runs_are_handled_in_order_after_startup_and_rec
     run = Launch(monkeypatch, work, argv=["--tui"])
 
     def build(args, console):
-        run.inp.send_text("first\r/help\rsecond\r\x04")
+        run.inp.send_text("first\r/help\rsecond\r\x04\x04")
         wait_for_text(run.screen, "> second")     # 三行都已回顯在畫面上，輸入層卻還沒接上
         return agent, cfg
 
@@ -223,7 +223,7 @@ def test_ctrl_d_typed_while_build_runs_exits_cleanly_after_startup_and_restores_
     run = Launch(monkeypatch, work, argv=["--tui"], output=output)
 
     def build(args, console):
-        run.inp.send_text("\x04")
+        run.inp.send_text("\x04\x04")
         time.sleep(0.3)
         return agent, cfg
 
@@ -243,9 +243,9 @@ def test_ctrl_c_typed_while_build_runs_clears_the_draft_and_does_not_leave(work,
         time.sleep(0.3)
         run.inp.send_text("\x03")
         end = time.monotonic() + 5
-        while run.screen.notice != "按 Ctrl-D 離開" and time.monotonic() < end:
+        while run.screen.notice != "再按一次 Ctrl-C 離開" and time.monotonic() < end:
             time.sleep(0.01)
-        run.inp.send_text("\x04")
+        run.inp.send_text("\x04\x04")
         return agent, cfg
 
     monkeypatch.setattr(cli_app, "build", build)
