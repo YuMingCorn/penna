@@ -31,7 +31,7 @@ from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
 
 from . import keymap as _keymap
-from .keymap import (ESC_TIMEOUT_S, add_prompt_bindings, focus_window, hidden_field, install_vt_parser_guard,
+from .keymap import (ESC_TIMEOUT_S, add_ignore_alt_chords, add_prompt_bindings, focus_window, hidden_field, install_vt_parser_guard,
                      set_unhandled_key_hook, strip_continuation)
 from .term import (DECRQM_SYNC, ESU, SyncOutput, flag_cells, is_vt_output, parse_sync_reply, replay_text,
                    set_flag_cells, split_raw_lines, supports_sync, sync_override)
@@ -827,6 +827,7 @@ class FullScreen:
         return ansi_fragments(cap.get())
 
     def _drop_notice(self, _buf: Any) -> None:
+        self._armed = None
         self.notice = ""
 
     def focus(self) -> Focus:
@@ -968,6 +969,7 @@ class FullScreen:
                 self._status_cache = (-1e9, -1, [])
 
         add_prompt_bindings(kb, on_cycle_mode=_cycle, filter=editing)
+        add_ignore_alt_chords(kb, filter=composing)   # 沒綁定的 Alt+鍵不能拆成 Esc（中斷）加那個鍵
 
         @kb.add("pageup")
         def _page_up(event):
@@ -992,13 +994,16 @@ class FullScreen:
         def _to_bottom(event):
             self.scroll_to_bottom()
 
+        def armed(key: str) -> bool:
+            return (self._armed is not None and self._armed[0] == key
+                    and self.clock() - self._armed[1] <= SECOND_PRESS_S[key])
+
         def second(key: str) -> bool:
-            """這一次是不是 key 的第二次按下；不是的話記下這一次。"""
-            now = self.clock()
-            armed, self._armed = self._armed, (key, now)
-            if armed is not None and armed[0] == key and now - armed[1] <= SECOND_PRESS_S[key]:
+            """這一次是不是 key 的第二次按下；不是的話記下這一次。中間打了字就從頭算（_drop_notice）。"""
+            if armed(key):
                 self._armed = None
                 return True
+            self._armed = (key, self.clock())
             return False
 
         def interrupt() -> bool:
@@ -1054,11 +1059,9 @@ class FullScreen:
         def _ctrl_x(event):
             second("c-x")
 
-        @kb.add("c-s", filter=composing)
+        @kb.add("c-s", filter=composing & Condition(lambda: armed("c-x")))   # 單按 Ctrl-S 照舊是向前搜尋
         def _send_queue_now(event):
-            if not second("c-x"):
-                self._armed = None
-                return
+            self._armed = None
             if not any(self.waiting()):
                 self.notice = "沒有排隊的訊息"
             elif interrupt():

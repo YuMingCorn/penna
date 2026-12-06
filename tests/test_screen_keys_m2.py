@@ -132,3 +132,39 @@ async def test_ctrl_x_ctrl_s_interrupts_only_when_something_is_queued(tmp_path):
         h.keys("\x13")                                                     # 單按 Ctrl-S 不算
         await asyncio.sleep(0.2)
         assert calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_typing_between_ctrl_x_and_ctrl_s_cancels_it(tmp_path):
+    async with Harness(tmp_path) as h:
+        calls = []
+        h.screen.is_idle = lambda: False
+        h.router.on_interrupt = lambda: calls.append(1) or True
+        h.keys("下一步\r")
+        await until(lambda: any(h.screen.waiting()))
+        h.keys("\x18")
+        await asyncio.sleep(0.15)
+        h.keys("hi")
+        await until(lambda: h.screen.input_area.text == "hi")
+        h.keys("\x13")
+        await asyncio.sleep(0.2)
+        assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_an_unbound_alt_key_does_not_interrupt(tmp_path):
+    async with Harness(tmp_path) as h:
+        calls = []
+        h.screen.is_idle = lambda: False
+        h.router.on_interrupt = lambda: calls.append(1) or True
+        h.keys("\x1bx")                                                    # Alt+x：沒有綁定
+        h.keys("a\x1b\rb")                                                 # Alt+Enter 照舊換行
+        await until(lambda: h.screen.input_area.text == "a\nb")
+        assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_lone_ctrl_s_still_starts_a_forward_search(tmp_path):
+    async with Harness(tmp_path) as h:
+        h.keys(chr(0x13))
+        await until(lambda: h.screen.app.layout.is_searching)
