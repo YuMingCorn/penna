@@ -65,6 +65,12 @@ def _agent(tmp_path: Path, model: FakeModel, answers: list[list[ev.QuestionAnswe
     return ctx, ctx.scope.session
 
 
+def _earlier_work(s: Session) -> None:
+    """壓縮前先有一段長的舊對話：標頭會帶 Skill 全文，對話要比標頭長，摘要才會取代它。"""
+    s.append({"role": "user", "content": "先整理 repo 的現況"})
+    s.append({"role": "assistant", "content": "整理結果：" + "x" * 30_000})
+
+
 async def _run(ctx: Agent, prompt: str) -> list[ev.Event]:
     return [e async for e in query(prompt, ctx)]
 
@@ -244,6 +250,7 @@ async def test_items_still_in_the_kept_tail_are_not_carried_twice(tmp_path):
     model = FakeModel(call("Skill", {"name": "tdd"}, "s1"), text("第一輪完成"),
                       call("Skill", {"name": "review"}, "s2"), text("第二輪完成"), text("摘要"))
     ctx, s = _agent(tmp_path, model, keep_recent_turns=1, summarize_at=100_000)
+    _earlier_work(s)
     await _run(ctx, "第一個請求：用 tdd")
     await _run(ctx, "第二個請求：用 review")
     await _compact_now(ctx)
@@ -267,6 +274,7 @@ async def test_a_newer_copy_in_the_tail_replaces_the_carried_older_one(tmp_path)
 @pytest.mark.asyncio
 async def test_a_skill_loaded_with_a_slash_command_is_carried_too(tmp_path):
     ctx, s = _agent(tmp_path, FakeModel(text("好"), text("摘要")), keep_recent_turns=0)
+    _earlier_work(s)
     body = skill_command_message(ctx.services.project.skills["tdd"], "/tdd", "fix add()")
     await _run(ctx, body)
     await _compact_now(ctx)
@@ -278,6 +286,7 @@ async def test_a_skill_loaded_with_a_slash_command_is_carried_too(tmp_path):
 async def test_a_failed_skill_load_is_not_carried(tmp_path):
     model = FakeModel(call("Skill", {"name": "nope"}, "s1"), text("沒有這個 skill"), text("摘要"))
     ctx, s = _agent(tmp_path, model, keep_recent_turns=0)
+    _earlier_work(s)
     await _run(ctx, "用 nope")
     await _compact_now(ctx)
     assert "<kept-context>" not in _header(s)
@@ -385,6 +394,7 @@ async def test_the_skill_text_survives_an_overflow_compaction_that_keeps_a_tail(
 @pytest.mark.asyncio
 async def test_a_slash_skill_that_is_the_current_request_is_not_repeated_in_the_header(tmp_path):
     ctx, s = _agent(tmp_path, FakeModel(text("好"), text("摘要")), keep_recent_turns=0)
+    _earlier_work(s)
     body = skill_command_message(ctx.services.project.skills["tdd"], "/tdd", "fix add()")
     await _run(ctx, body)
     async for _ in _compact(ctx, _Tokens(), body, force_reason="manual"):

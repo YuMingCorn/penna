@@ -206,9 +206,19 @@ def test_compaction_never_grows_a_conversation_that_is_larger_than_the_tail_budg
     assert [g for g in growth_cases(COMPACTION_SIZES) if g[0] > TAIL_BUDGET_TOKENS + g[2]] == []
 
 
-@pytest.mark.xfail(strict=True, reason="compaction replaces the first message with the summary header and keeps the "
-                                       "whole rest as the tail when it fits the tail budget, so a short first request "
-                                       "followed by long tool output grows by the header size and is never rolled back "
-                                       "(runtime/loop.py:312-321, no result-smaller-than-input guard)")
 def test_compaction_never_grows_any_conversation():
     assert growth_cases(SIZES) == []
+
+
+def test_compaction_that_cannot_shrink_the_conversation_keeps_it_and_reports_no_change(tmp_path):
+    messages = [{"role": "user", "content": "x"}]
+
+    async def main() -> list[ev.Event]:
+        agent = new_agent(tmp_path, 2)
+        agent.scope.session.messages = [dict(m) for m in messages]
+        events = [e async for e in _compact(agent, _Tokens(), "x", force_reason="manual")]
+        assert agent.scope.session.messages == messages
+        return events
+
+    done = [e for e in asyncio.run(main()) if isinstance(e, ev.CompactionDone)]
+    assert len(done) == 1 and done[0].tokens_after == done[0].tokens_before

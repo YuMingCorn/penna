@@ -305,6 +305,10 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
         new = [first, *tail[1:]]
     else:
         new = [header]
+    if estimate_tokens(new) >= estimate_tokens(session.messages):
+        yield ev.CompactionDone(kind="summary", tokens_before=before, tokens_after=before,
+                                detail="摘要不會讓對話變短，保留原本的訊息")
+        return
     session.replace(new)
     agent.refresh_system_prompt()   # 整段訊息換成摘要：前綴快取全空，這時才換新的系統提示（摘要請求用的是壓縮前的 system）
     tokens.reset()

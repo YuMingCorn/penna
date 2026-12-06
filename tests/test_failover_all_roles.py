@@ -300,11 +300,14 @@ def lead_reads_then_answers(node: str, messages: list[dict[str, Any]]) -> list[e
 
 
 def compacting_agent(tmp_path, a, b):
-    (tmp_path / "big.txt").write_text("z" * 4000, encoding="utf-8")
+    """舊對話約 5,000 token、大檔約 3,000 token：讀檔後才超過摘要門檻，最近一輪放得進尾段，舊對話由摘要取代。"""
+    (tmp_path / "big.txt").write_text("z" * 12_000, encoding="utf-8")
     lead = FlakyNode("c", lead_reads_then_answers)
     pool = pool_of(a, b, lead, routing=RoleRouting(lead="c", compact="a"), fallback=["b"])
     agent = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False,
-                       compaction=CompactionConfig(clear_at=500, summarize_at=600), session=Session.create(tmp_path))
+                       compaction=CompactionConfig(clear_at=6_000, summarize_at=8_000), session=Session.create(tmp_path))
+    agent.scope.session.append({"role": "user", "content": "earlier request"})
+    agent.scope.session.append({"role": "assistant", "content": "earlier answer " + "y" * 20_000})
     return agent, pool
 
 

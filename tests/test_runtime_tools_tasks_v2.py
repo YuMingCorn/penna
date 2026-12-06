@@ -977,7 +977,7 @@ async def test_compact_summarizes_when_clearing_is_not_enough(tmp_path):
     ctx, s = make(tmp_path, FakeModel(text("summary of work")))
     ctx.reconfigure(compaction=CompactionConfig(clear_at=10, summarize_at=100, keep_recent_turns=0))
     s.append({"role": "user", "content": "q"})
-    s.append({"role": "assistant", "content": "a"})
+    s.append({"role": "assistant", "content": "a" * 4000})   # 摘要要比原對話短，壓縮才會取代對話
     events = [e async for e in _compact(ctx, _ScriptedTokens(50, 150, 20), "q")]
     assert [type(e).__name__ for e in events] == ["CompactionStarted", "CompactionDone", "CompactionStarted",
                                                   "CompactionDone"]

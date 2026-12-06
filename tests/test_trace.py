@@ -157,7 +157,7 @@ async def test_cleared_tool_result_points_at_its_full_output_and_read_may_open_i
 def _seed_conversation(s: Session) -> None:
     """一個請求的長對話：之後的 user 訊息都是背景通知與 stop hook 回饋，不是新的請求。"""
     for m in ({"role": "user", "content": "ORIGINAL REQUEST: refactor the parser " + "x" * 300},
-              {"role": "assistant", "content": "a1 " + "y" * 300},
+              {"role": "assistant", "content": "a1 " + "y" * 3000},   # 比標頭長：摘要才會取代它
               {"role": "user", "content": "<background-job-done>bg_1 exited 0</background-job-done>"},
               {"role": "assistant", "content": "a2"},
               {"role": "user", "content": "<stop-hook-feedback>\nkeep going\n</stop-hook-feedback>"},
