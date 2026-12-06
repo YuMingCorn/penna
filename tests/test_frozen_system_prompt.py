@@ -31,7 +31,7 @@ NEW_LINE = "- [new](new.md) — 剛存下來的記憶"
 @pytest.fixture(autouse=True)
 def _no_index_sync(monkeypatch):
     """這裡驗的是系統提示何時重建；索引行指向的主題檔不存在，關掉 sync_index，索引照測試寫的內容顯示。"""
-    monkeypatch.setattr("penna.context.memory.sync_index", lambda layout: None)
+    monkeypatch.setattr("penna.context.project.sync_index", lambda layout: None)   # 換掉 project 匯入的那一份
 
 
 def _tree(tmp_path: Path) -> tuple[Path, Path, Path]:
