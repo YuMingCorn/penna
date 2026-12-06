@@ -105,6 +105,8 @@ async def spawn(command: str, cwd, *, env: dict[str, str], stdin_pipe: bool = Fa
 
 
 PIPE_CLOSE_GRACE_S = 1.0
+# 取消（使用者中斷）時先請整棵樹自己結束，最多等這麼久才硬殺：讓有處理 SIGTERM / CTRL_BREAK 的程式收尾
+TERMINATE_GRACE_S = 2.0
 
 
 CAPTURE_LIMIT = 1_000_000
@@ -200,6 +202,9 @@ async def collect(proc: asyncio.subprocess.Process, tree: "ProcessTree", timeout
             await asyncio.wait_for(_exited(proc), timeout)
         except asyncio.TimeoutError:
             timed_out = True
+        except asyncio.CancelledError:
+            await tree.terminate()
+            raise
         else:
             try:
                 await asyncio.wait_for(asyncio.shield(io), PIPE_CLOSE_GRACE_S)
@@ -248,6 +253,9 @@ if sys.platform == "win32":
     _kernel32.OpenProcess.restype = wintypes.HANDLE
     _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    _kernel32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID,
+                                                    wintypes.DWORD, wintypes.LPVOID]
+    _kernel32.QueryInformationJobObject.restype = wintypes.BOOL
     _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
     _kernel32.TerminateJobObject.restype = wintypes.BOOL
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -262,6 +270,20 @@ if sys.platform == "win32":
     _PROCESS_SUSPEND_RESUME = 0x0800
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
+
+    class _Accounting(ctypes.Structure):
+        _fields_ = [("TotalUserTime", ctypes.c_int64), ("TotalKernelTime", ctypes.c_int64),
+                    ("ThisPeriodTotalUserTime", ctypes.c_int64), ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+                    ("TotalPageFaultCount", wintypes.DWORD), ("TotalProcesses", wintypes.DWORD),
+                    ("ActiveProcesses", wintypes.DWORD), ("TotalTerminatedProcesses", wintypes.DWORD)]
+
+    def _job_active(job: int) -> int:
+        info = _Accounting()
+        if not _kernel32.QueryInformationJobObject(job, _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                                                   ctypes.byref(info), ctypes.sizeof(info), None):
+            return 1     # 查不到就當作還活著：等到時限再硬殺
+        return info.ActiveProcesses
 
     class _BasicLimits(ctypes.Structure):
         _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
@@ -324,6 +346,39 @@ class ProcessTree:
         self.proc = proc
         self._job = _launch(proc.pid) if IS_WINDOWS else None
         self._in_job = self._job is not None
+
+    def _alive(self) -> bool:
+        if self._job is not None:
+            return _job_active(self._job) > 0
+        if IS_WINDOWS:
+            return self.proc.returncode is None
+        try:
+            os.killpg(self.proc.pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            pass
+        return True
+
+    async def terminate(self, grace: float = TERMINATE_GRACE_S) -> None:
+        """取消時用：先請整棵樹自己結束（POSIX 對群組送 SIGTERM，Windows 送 CTRL_BREAK 給行程群組），
+        整棵樹結束就返回，最多等 grace 秒，最後一定 kill()。等待中再被取消也一樣會 kill()。
+        proc 已經結束就不送訊號：群組 id 可能已被重用，Windows 的 CTRL_BREAK 也送不到孫行程了。"""
+        try:
+            if self.proc.returncode is not None:
+                return
+            try:
+                if IS_WINDOWS:
+                    os.kill(self.proc.pid, signal.CTRL_BREAK_EVENT)
+                else:
+                    os.killpg(self.proc.pid, signal.SIGTERM)
+            except OSError:
+                return
+            deadline = asyncio.get_running_loop().time() + grace
+            while self._alive() and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.02)
+        finally:
+            self.kill()
 
     def kill(self) -> None:
         if self._in_job:
