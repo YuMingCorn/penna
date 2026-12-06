@@ -18,10 +18,14 @@ CLEARED = "[舊的工具輸出已清除以節省上下文；需要的話請重�
 _CLEARED_HEAD = "[舊的工具輸出已清除以節省上下文"
 
 
+def _full_output_pointer(path: str) -> str:
+    return f"完整輸出存在 {path}，需要時用 Read 讀取（可用 offset/limit 分段）"
+
+
 def cleared_placeholder(path: str = "") -> str:
     if not path:
         return CLEARED
-    return f"{_CLEARED_HEAD}；完整輸出存在 {path}，需要時用 Read 讀取（可用 offset/limit 分段）]"
+    return f"{_CLEARED_HEAD}；{_full_output_pointer(path)}]"
 
 
 def is_cleared(content: str | list[Any] | None) -> bool:
@@ -153,11 +157,19 @@ def _result_names(messages: list[dict[str, Any]]) -> dict[int, str]:
     return out
 
 
+def _unread_results(messages: list[dict[str, Any]]) -> list[int]:
+    """模型要求過、還沒讀到的那一批：最後一則 assistant 之後的所有工具結果。沒有 assistant 就沒有要求過的結果。"""
+    last = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=len(messages))
+    return [i for i in range(last + 1, len(messages)) if messages[i].get("role") == "tool"]
+
+
 def clear_old_tool_outputs(messages: list[dict[str, Any]], keep: int,
                            path_for: Callable[[str], str] | None = None,
                            protect: tuple[str, ...] = KEPT_TOOLS) -> list[str]:
     tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-    old = tool_idx[:-keep] if keep > 0 else tool_idx
+    # 保留「最後 keep 筆」與「還沒讀的一批」兩者較大的那段；keep=0（溢位）是內容本來就放不進去，全清
+    kept = max(keep, len(_unread_results(messages))) if keep > 0 else 0
+    old = tool_idx[:-kept] if kept > 0 else tool_idx
     names = _result_names(messages) if protect else {}
     cleared: list[str] = []
     for i in old:
@@ -234,6 +246,38 @@ def _shorten_text(text: str, head: int = SHRINK_HEAD_CHARS, tail: int = SHRINK_T
         return text
     cut = len(text) - head - tail
     return f"{text[:head]}\n…[省略 {cut} 字]…\n{text[-tail:]}"
+
+
+def _preview(text: str, head: int, path: str) -> str:
+    short = _shorten_text(text, head, head // 2)
+    if short == text or not path:
+        return short
+    return f"{short}\n[輸出過長，只留頭尾；{_full_output_pointer(path)}]"
+
+
+def fit_tool_results(messages: list[dict[str, Any]], max_tokens: int,
+                     path_for: Callable[[str], str] | None = None) -> list[str]:
+    """最新一輪（最後一則 assistant、它發出的工具結果，與其後的訊息）放進 max_tokens：太大時把還沒讀的那批結果
+    由大到小換成頭尾預覽加完整輸出的路徑，直到放得進；一輪預覽還不夠就逐級縮短，最後才換成只剩路徑的佔位字。
+    只動最新這一輪，更早的訊息不變。回傳被縮短的 call id。"""
+    unread = [i for i in _unread_results(messages) if isinstance(messages[i].get("content"), str)]
+    if not unread:
+        return []
+    start = max(i for i, m in enumerate(messages) if m.get("role") == "assistant")
+    original = {i: messages[i]["content"] for i in unread}
+    paths = {i: path_for(str(messages[i].get("tool_call_id") or "")) if path_for is not None else "" for i in unread}
+    shortened: list[str] = []
+    for head in (SHRINK_HEAD_CHARS, SHRINK_HEAD_CHARS // 4, SHRINK_HEAD_CHARS // 20, 0):
+        for i in sorted(unread, key=lambda n: len(original[n]), reverse=True):
+            if estimate_tokens(messages[start:]) <= max_tokens:
+                return shortened
+            text = cleared_placeholder(paths[i]) if head == 0 else _preview(original[i], head, paths[i])
+            if len(text) < len(messages[i]["content"]):
+                messages[i] = {**messages[i], "content": text}
+                call_id = str(messages[i].get("tool_call_id") or "")
+                if call_id not in shortened:
+                    shortened.append(call_id)
+    return shortened
 
 
 def shorten_message(message: dict[str, Any], head: int = SHRINK_HEAD_CHARS) -> dict[str, Any]:

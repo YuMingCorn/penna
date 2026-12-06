@@ -8,8 +8,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, TypeVar, assert_never
 
 from ..context.compact import (MessageTokenMemo, clear_old_tool_outputs, collect_kept, estimate_text,
-                               estimate_tokens, is_context_overflow, kept_context, merge_kept, parse_kept,
-                               select_recent_tail, shorten_message, shrink_for_summary, summarize, summary_message)
+                               estimate_tokens, fit_tool_results, is_context_overflow, kept_context, merge_kept,
+                               parse_kept, select_recent_tail, shorten_message, shrink_for_summary, summarize,
+                               summary_message)
 from ..context.session import Session
 from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error
 from ..model.dialect import WindowFact
@@ -268,6 +269,8 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
     if cfg.keep_recent_turns > 0:
         # 溢位時尾段也要留（摘要失敗時它是唯一的近況），但預算較小，重試的請求才放得進上下文
         tail_budget = max(2_000, cfg.summarize_at // 8) if overflow else max(4_000, cfg.summarize_at // 4)
+        if not overflow:   # 最新一批還沒讀的結果放不進尾段預算：換成頭尾預覽留給主模型，別整批只進摘要請求
+            fit_tool_results(msgs, tail_budget, _output_path_for(agent))
         tail = select_recent_tail(msgs, cfg.keep_recent_turns, max_tokens=tail_budget)
         if tail and len(tail) < len(msgs):
             to_summarize = msgs[:-len(tail)]
