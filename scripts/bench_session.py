@@ -429,7 +429,7 @@ def isolated_env(root: Path, work: Path, extra: dict[str, str]) -> Iterator[dict
 
 
 def check_outcomes(root: Path, work: Path, memory: Path, trace_tools: list[dict[str, Any]], played: set[str],
-                   env: dict[str, str]) -> dict[str, Any]:
+                   env: dict[str, str], seeded: frozenset[str] = frozenset()) -> dict[str, Any]:
     """做了沒有（結果，不是機制）：bug 真的修好了、記憶檔真的寫進記憶資料夾、點名的延遲工具真的成功呼叫過。
     None = 那個回合這次沒跑。修好的判定：把模型改過的 inventory/ 放進一份原封不動的 fixture，跑原本的測試
     （模型改測試、刪測試都騙不過；它自己新增的測試不影響）。"""
@@ -447,12 +447,14 @@ def check_outcomes(root: Path, work: Path, memory: Path, trace_tools: list[dict[
         detail.update(pristine_pytest_exit=r.returncode, own_pytest_exit=own.returncode,
                       pytest_tail=(r.stdout.strip().splitlines() or [""])[-1])
     if "remember" in played:
-        topics = [p for p in memory.rglob("*.md") if p.name != "MEMORY.md"] if memory.is_dir() else []
+        topics = [p for p in memory.rglob("*.md") if p.name != "MEMORY.md"
+                  and p.relative_to(memory).as_posix() not in seeded] if memory.is_dir() else []
         index = memory / "MEMORY.md"
         index_lines = [ln for ln in index.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()] \
             if index.is_file() else []
         mentions = any("pytest" in p.read_text(encoding="utf-8", errors="replace").lower() for p in topics)
-        out["memory_saved"] = bool(topics) and bool(index_lines) and mentions
+        indexed = any(p.name in ln for p in topics for ln in index_lines)
+        out["memory_saved"] = bool(topics) and indexed and mentions
         detail.update(memory_files=len(topics), memory_index_lines=len(index_lines), memory_mentions_pytest=mentions)
     if "deferred" in played:
         hits = [t for t in trace_tools if t["name"] == "RepoMap" and not t["is_error"]]
@@ -513,6 +515,9 @@ async def play(args: argparse.Namespace, k: int, out_dir: Path) -> dict[str, Any
     root = Path(tempfile.mkdtemp(prefix="pb-"))
     work, memory = root / "work", root / "memory"
     shutil.copytree(FIXTURE, work, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+    if args.seed_memory is not None:
+        shutil.copytree(args.seed_memory, memory)
+    seeded = {p.relative_to(memory).as_posix() for p in memory.rglob("*.md")} if memory.is_dir() else set()
     extra = dict(kv.split("=", 1) for kv in args.env)
     turns = TURNS[:args.turns]
     counters = {"ask_user": 0, "perm_denied": 0}
@@ -588,7 +593,7 @@ async def play(args: argparse.Namespace, k: int, out_dir: Path) -> dict[str, Any
             await agent.services.aclose()
             data = read_trace(trace_root) if trace_root is not None else {"calls": [], "tools": [], "dones": []}
             played = {t[0] for t in turns[:len(walls)]}
-            record["outcomes"] = check_outcomes(root, work, memory, data["tools"], played, env)
+            record["outcomes"] = check_outcomes(root, work, memory, data["tools"], played, env, frozenset(seeded))
         completed = sum(1 for w in walls if w["stop_reason"] == "end_turn")
         tool_errors = sum(1 for t in data["tools"] if t["is_error"])
         summary, calls = analyze(data["calls"], turns_total=len(turns), turns_completed=completed,
@@ -677,6 +682,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--wait-idle", type=float, default=120.0, help="開跑前最多等伺服器閒置幾秒（槽位忙會污染量測）")
     p.add_argument("--env", action="append", default=[], metavar="KEY=VALUE", help="額外設定一個環境變數（可重複）")
     p.add_argument("--keep", action="store_true", help="不刪暫存資料夾")
+    p.add_argument("--seed-memory", type=Path, help="開跑前把這個資料夾複製成記憶資料夾（例如 tests/fixtures/memory_eval/memories），"
+                   "量得到記憶挑選與索引的真實成本；「記憶已存」只看新寫的主題檔")
     args = p.parse_args(argv)
     if not 1 <= args.turns <= len(TURNS):
         p.error(f"--turns 要在 1 到 {len(TURNS)} 之間")

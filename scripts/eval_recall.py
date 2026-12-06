@@ -57,6 +57,7 @@ async def main() -> None:
     totals = [0, 0, 0]
     per_cat: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
     exact = 0
+    cat_exact: dict[str, list[int]] = defaultdict(lambda: [0, 0])   # (完全命中數, 題數)
     fallbacks = 0
     errors = 0
     lat: list[float] = []
@@ -86,6 +87,8 @@ async def main() -> None:
                 totals[i] += s[i]
                 per_cat[q["category"]][i] += s[i]
             exact += pred == gold
+            cat_exact[q["category"]][0] += pred == gold
+            cat_exact[q["category"]][1] += 1
             rows.append({"rep": rep, "id": q["id"], "category": q["category"], "pred": sorted(pred),
                          "gold": sorted(gold), "method": method, "seconds": round(dt, 2)})
     n = len(rows)
@@ -95,7 +98,8 @@ async def main() -> None:
     print(f"micro_F1={f1(*totals):.3f} exact_match={exact / max(n, 1):.3f} tp/fp/fn={totals} "
           f"latency_median={statistics.median(lat) if lat else 0:.2f}s")
     for cat in sorted(per_cat):
-        print(f"  {cat:20s} F1={f1(*per_cat[cat]):.3f} tp/fp/fn={per_cat[cat]}")
+        hit, total = cat_exact[cat]
+        print(f"  {cat:20s} F1={f1(*per_cat[cat]):.3f} exact={hit}/{total} tp/fp/fn={per_cat[cat]}")
     if a.out:
         Path(a.out).write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
 
