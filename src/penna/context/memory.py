@@ -34,7 +34,7 @@ MAX_SCAN_DEPTH = 3
 INDEX_MAX_LINES = 200
 INDEX_MAX_BYTES = 25 * 1024
 INDEX_LINE_MAX = 150            # penna 自動補上的一行索引最多幾個字
-# 一次召回的 <selected-memories> 區塊總字數上限（含標籤和截短說明；開頭兩行和只列路徑的行不算）。
+# 一次召回的 <selected-memories> 區塊總字數上限（含開頭說明、標籤和截短說明；只列路徑的行不算，每行約 70 字）。
 # 12,000 約是系統提示裡索引上限（25 KB）的一半、單一工具結果上限（30,000）的五分之二：
 # 這段文字進的是使用者訊息，每輪都要重送；本機單槽伺服器每秒約處理 110 個 token，
 # 中文約一字一 token，最壞要多等一百秒上下，英文約三分之一。最多選 5 則，平均每則還有 2,400 字。
@@ -546,6 +546,7 @@ def render_selected_memories(headers: list[MemoryHeader], layout: MemoryLayout |
     left = RECALL_MAX_CHARS - len("\n".join(head)) - len("\n" + tail)
     shown: list[str] = []
     path_only: list[MemoryHeader] = []
+    spent = False     # 有一則被截短或只列路徑，額度就算用完：後面的一律只列路徑，不再塞小檔
     for h in headers:
         try:
             if layout is not None:
@@ -556,9 +557,13 @@ def render_selected_memories(headers: list[MemoryHeader], layout: MemoryLayout |
         path = str(h.path)
         open_tag = f'<memory scope="{h.ownership}" name="{_attr(h.name)}" path="{_attr(path)}">'
         room = left - len(open_tag) - len("\n\n</memory>\n")     # 內文還能用幾字：標籤、兩個換行和串接的換行先扣掉
+        if spent:
+            path_only.append(h)
+            continue
         if len(body) > room:
             # 截短後要多兩段字：省略說明和帶完整路徑的那一行，約 50 字加路徑；先扣掉，整段才不會超過上限
             keep = room - len(path) - 100
+            spent = True
             if keep < RECALL_MIN_CUT_CHARS:
                 path_only.append(h)
                 continue
