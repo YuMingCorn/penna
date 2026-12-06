@@ -122,7 +122,7 @@ AGENT_CONTEXT_TOKENS=65536
 | `AGENT_TASK_REMINDER_TURNS` | `3`／`0` | 連續幾輪沒碰任務工具就提醒，`0` 關閉（local／frontier 預設） |
 | `AGENT_INLINE_TOOL_CALLS` | `true`／`false` | 把文字裡的 `<tool_call>…</tool_call>` 當工具呼叫（本機模型的補救；local／frontier 預設） |
 | `AGENT_EDIT_REINDENT` | `true`／`false` | Edit 找不到 old_string 時，容許整段縮排位移再比對（本機模型的補救；local／frontier 預設） |
-| `AGENT_MEMORY_SELECT` | `true`／`false` | 每次請求前挑出相關記憶放進訊息（多一次 classifier 角色的模型呼叫，不算一輪）；`false` 只留系統提示裡的記憶索引，模型自己用 `Read` 讀全文（local／frontier 預設） |
+| `AGENT_MEMORY_SELECT` | `true`／`false` | 每次請求前挑出相關記憶放進訊息（多一次 classifier 角色的模型呼叫，不算一輪）；`false` 只留系統提示裡的記憶索引，模型自己用 `Read` 讀全文（local 與 frontier 都預設 `false`：本機伺服器的前綴快取幫不上挑選請求，每輪會多等一次冷的提示處理） |
 | `AGENT_SUBAGENT_MAX_TURNS` | `50` | 子 agent 的輪數上限 |
 | `AGENT_BROWSER` | `true` | 是否提供 Browser 工具 |
 | `AGENT_BROWSER_HEADLESS` | `true` | `false` 時顯示瀏覽器視窗 |

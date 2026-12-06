@@ -324,7 +324,7 @@ PROFILE_REGISTRY: dict[str, ProfileRow] = {
     "edit_reindent": ProfileRow(True, False, "AGENT_EDIT_REINDENT"),
     "compact_clear_tokens": ProfileRow(64_000, 0, "AGENT_COMPACT_CLEAR_TOKENS"),
     "compact_summary_tokens": ProfileRow(100_000, 0, "AGENT_COMPACT_SUMMARY_TOKENS"),
-    "memory_select": ProfileRow(True, False, "AGENT_MEMORY_SELECT"),
+    "memory_select": ProfileRow(False, False, "AGENT_MEMORY_SELECT"),   # 本機也關：挑選請求跟主對話開頭不同，快取幫不上忙，每輪多一次冷的提示處理
 }
 
 

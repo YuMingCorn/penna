@@ -114,7 +114,7 @@
 
 - 設定：`src/penna/context/config.py::Config` 與 `src/penna/context/config.py::CONFIG_SPECS`（`/config` 能改的鍵）；`src/penna/context/settings.py::Settings` 是三層 `settings.json` 合併後的結果。
 - 對話存檔：`src/penna/context/session.py::Session`。程式當掉後，`Session.load` 會切掉寫到一半的最後一行，並把沒完成的工具呼叫補上結果（`src/penna/context/session.py::Recovery`）。
-- 記憶：`src/penna/context/memory.py::resolve_layout` 決定記憶資料夾的位置。`memory_select` 開啟時（local 模型預設開啟），`src/penna/context/memory.py::select_relevant_memories` 在每次請求開始時挑出相關的記憶。
+- 記憶：`src/penna/context/memory.py::resolve_layout` 決定記憶資料夾的位置。`memory_select` 開啟時（預設關閉，用 `AGENT_MEMORY_SELECT=1` 開啟），`src/penna/context/memory.py::select_relevant_memories` 在每次請求開始時挑出相關的記憶。
 - 壓縮：`src/penna/context/compact.py::CompactionConfig` 有兩個門檻。第 1 層 `clear_old_tool_outputs` 清除較舊的工具輸出；第 2 層 `summarize` 請模型摘要較早的對話。門檻的算法見「要改 X，先讀 Y」的壓縮那一列。
 - 系統提示：`src/penna/context/prompt.py::static_system_blocks`。
 - 專案說明與 Skill：`src/penna/context/project.py::ProjectContext`。

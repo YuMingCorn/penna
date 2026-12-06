@@ -210,7 +210,7 @@ penna 只實作 MCP 的工具部分，沒有實作 resources 與 prompts。
 
 | 機制 | 存什麼 | 什麼時候進入上下文 | 程式碼 |
 |---|---|---|---|
-| 長期記憶 | 一個主題一個 `.md`，加上索引 `MEMORY.md` | 索引每次組系統提示都重讀；每個請求開始時，請模型從目錄挑出相關的主題全文（`AGENT_MEMORY_SELECT`，本機模型預設開，前沿模型預設關） | `context/memory.py`（模型用一般檔案工具讀寫） |
+| 長期記憶 | 一個主題一個 `.md`，加上索引 `MEMORY.md` | 索引每次組系統提示都重讀；每個請求開始時，請模型從目錄挑出相關的主題全文（`AGENT_MEMORY_SELECT`，預設關閉；關閉時模型看索引，自己用 Read 讀全文） | `context/memory.py`（模型用一般檔案工具讀寫） |
 | 專案說明檔 | 先讀 `~/.agent/AGENTS.md`，再從檔案系統根目錄一路讀到工作目錄，每一層讀 `.agent/AGENTS.md`、`AGENTS.md`、`agent.md`；衝突時越深的目錄優先 | 每次組系統提示 | `context/project.py` |
 | 上下文壓縮 | 摘要與保留的最近幾輪 | 上下文超過門檻時 | `context/compact.py` |
 | 對話事件日誌 | 每則訊息、檢查點、工具開始與結束、用量 | `--continue`、`--resume`、`/resume` 接續時重播 | `context/session.py` |
