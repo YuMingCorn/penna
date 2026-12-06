@@ -348,6 +348,8 @@ def _response_message(text: str, reasoning: str, calls: dict[int, dict[str, Any]
     msg: dict[str, Any] = {"role": "assistant", "content": text or None}
     if reasoning:
         msg["reasoning_content"] = reasoning
+    for c in calls.values():                     # 與 loop.py 寫進對話的 assistant 訊息一致
+        c["function"]["arguments"] = c["function"]["arguments"] or "{}"
     if calls:
         msg["tool_calls"] = [calls[k] for k in sorted(calls)]
     return msg
@@ -410,7 +412,8 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
                 finish = e.finish_reason
             elif isinstance(e, ev.ToolCallStart):
                 tool_calls += 1
-                calls[e.index] = {"id": e.id, "type": "function", "function": {"name": e.name, "arguments": ""}}
+                calls[e.index] = {"id": e.id, "type": "function", "function": {"name": e.name, "arguments": ""},
+                                  **({"extra_content": e.extra_content} if e.extra_content else {})}
             yield e
     except BaseException as e:
         error = scrub_error_text(f"{type(e).__name__}: {e}")

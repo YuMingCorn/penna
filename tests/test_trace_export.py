@@ -97,3 +97,16 @@ async def test_a_restarted_stream_keeps_only_the_last_attempt_and_errors_are_ski
     assert kept[0]["messages"][-1] == {"role": "assistant", "content": "good"} and kept[0]["meta"]["restarts"] == 1
     with_errors = list(samples(trace.root, include_errors=True))
     assert len(with_errors) == 2 and "ConnectionError" in with_errors[1]["meta"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_the_saved_response_equals_the_assistant_message_the_next_request_replays(tmp_path):
+    signed = ev.ToolCallStart(index=0, id="c9", name="Echo", extra_content={"google": {"thought_signature": "sig"}})
+    model = FakeModel([signed], text("ok"))                            # 沒有參數片段的工具呼叫
+    session = Session.create(tmp_path, traces_root=traces_root(tmp_path, "project"))
+    agent = make_agent(tmp_path, model, session=session)
+    agent.scope.tools.add(_echo_tool())
+    [e async for e in query("go", agent)]
+    first = next(samples(session.trace.root))
+    replayed = next(m for m in model.requests[1] if m["role"] == "assistant")
+    assert first["messages"][-1] == replayed

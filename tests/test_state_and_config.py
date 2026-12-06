@@ -781,9 +781,12 @@ def test_renderer_says_so_when_an_always_allow_was_not_remembered():
 def test_old_agent_folders_are_listed_but_never_touched(tmp_path, monkeypatch):
     from penna.context.config import legacy_dirs
 
-    monkeypatch.setenv("PENNA_HOME", str(tmp_path / "home" / ".penna"))
+    monkeypatch.delenv("PENNA_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     work = tmp_path / "work"
     (work / ".agent").mkdir(parents=True)
     (tmp_path / "home" / ".agent").mkdir(parents=True)
     assert legacy_dirs(work) == [tmp_path / "home" / ".agent", work / ".agent"]
     assert legacy_dirs(tmp_path / "elsewhere") == [tmp_path / "home" / ".agent"]
+    monkeypatch.setenv("PENNA_HOME", str(tmp_path / "chosen"))          # 自己指定了位置：不再看 ~/.agent
+    assert legacy_dirs(work) == [work / ".agent"]

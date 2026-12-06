@@ -122,6 +122,26 @@ $env:PENNA_SOURCE = "D:\src\penna"; irm https://raw.githubusercontent.com/OWNER/
 
 解壓縮後把檔案放進 `PATH` 上的資料夾。執行檔不含 Playwright 的 `Browser` 工具。有兩個功能需要安裝 Python：`penna web --shortcut`，以及 `office` 助理類型的 Python 計算腳本。需要它們時請改用安裝腳本。
 
+### Windows 安裝程式
+
+`packaging/build_exe.py` 在 `dist/release/` 產生四個 EXE 與 `latest.json`：
+
+| 檔案 | 用途 |
+|---|---|
+| `penna-setup.exe` | 安裝。內含其他三個 EXE，可以單獨發給別人 |
+| `penna.exe` | penna 本體 |
+| `update.exe` | 更新 |
+| `uninstall.exe` | 移除 |
+
+1. 執行 `penna-setup.exe`。它把 EXE 裝進 `%LOCALAPPDATA%\Programs\penna`，加進使用者 `PATH`，並登記到 Windows 的**應用程式**清單。
+2. 開一個新的終端機，執行 `penna --version`。
+
+更新：執行 `update.exe`。它讀更新來源的 `latest.json`，版本較新才下載，核對每個檔案的 SHA-256 後才換檔。任何一個檔案不符就一個都不換。更新來源預設是安裝時 `penna-setup.exe` 所在的資料夾。要換來源，把資料夾或 http(s) 網址當參數傳給 `update.exe`，或設定 `PENNA_UPDATE_SOURCE`。`update.exe --check` 只檢查不下載。
+
+移除：從**設定 > 應用程式**移除 penna，或執行 `uninstall.exe`。`~/.penna`（設定、對話存檔、trace、記憶）預設保留。要一併刪除，回答提示時選 `y`，或加 `--purge`。
+
+發佈新版：執行 `uv run --no-project --with pyinstaller --with-editable . python packaging/build_exe.py`，再把整個 `dist/release/` 複製到更新來源。
+
 ### 從原始碼安裝
 
 clone 這個 repo 之後，用 uv 或 pip 安裝：
@@ -188,6 +208,10 @@ penna 會檢查專案的設定檔（`.penna/settings.json`、`.penna/settings.lo
 - **模型備援**：所有模型呼叫（主 agent、子 agent、壓縮、分類器、記憶挑選、prompt hook）都經過模型池。設定了多個節點時，連線錯誤、逾時或 502、503、504 會換到 `fallback_order` 的下一個節點。回覆輸出到一半才斷線時，作廢已輸出的部分並重送，最多 2 次。
 
 詳細的預設值與行為見[使用手冊](docs/penna-manual.zh-TW.md)的「執行上限」「對話存檔與崩潰復原」「多個模型節點與 API key」三節。
+
+### 用 trace 當訓練資料
+
+每次執行的 trace 記下每次模型呼叫實際送出的請求與完整回應（文字、推理、工具呼叫）。`penna trace export <traces 目錄> -o train.jsonl` 把主 agent 的每一輪轉成一行 `{messages, tools, meta}`，格式是 OpenAI 對話格式。細節見[使用手冊](docs/penna-manual.zh-TW.md)的「把 trace 匯出成訓練資料」。
 
 ### 從 0.0.21 或更早的版本升級
 

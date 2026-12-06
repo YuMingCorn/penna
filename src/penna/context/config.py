@@ -89,8 +89,11 @@ def user_config_dir() -> Path:
 
 
 def legacy_dirs(workdir: Path) -> list[Path]:
-    """改名前的資料夾（使用者資料夾旁邊的 .agent、專案的 .agent）還在的話列出來；penna 不再讀它們，也不搬不刪。"""
-    found = [user_config_dir().parent / ".agent", Path(workdir) / ".agent"]
+    """改名前的資料夾（~/.agent、專案的 .agent）還在的話列出來；penna 不再讀它們，也不搬不刪。
+    設了 PENNA_HOME 就是你自己指定了位置，不再看 ~/.agent。"""
+    found = [Path(workdir) / ".agent"]
+    if not os.environ.get(USER_CONFIG_DIR_ENV):
+        found.insert(0, Path.home() / ".agent")
     return [d for d in dict.fromkeys(found) if d.is_dir()]
 
 

@@ -53,6 +53,18 @@ notepad $HOME\.penna\.env
 
 找不到 `penna` 時，代表 Python 的 Scripts 目錄不在 `PATH`（uv 可用 `uv tool update-shell` 修正）；可改用 `py -m penna`。
 
+### 方式 C：Windows 安裝程式
+
+不需要 Python。執行 `penna-setup.exe`，開新的終端機輸入 `penna --version` 確認。更新執行 `update.exe`，移除執行 `uninstall.exe` 或從**設定 > 應用程式**移除。選項：
+
+| 程式 | 選項 |
+|---|---|
+| `penna-setup.exe` | `--dir <資料夾>` 換安裝位置；`--source <資料夾或網址>` 換更新來源；`--no-register` 不改 `PATH`、不登記到 Windows |
+| `update.exe` | `[來源]` 這次用的更新來源；`--check` 只檢查；`--force` 版本相同也重裝 |
+| `uninstall.exe` | `--purge` 一併刪除 `~/.penna`；`--yes` 不詢問 |
+
+怎麼打包與發佈新版，見 README 的「Windows 安裝程式」。
+
 ## 連到推論引擎
 
 penna 只說一種協定：OpenAI 相容的 chat completions（串流加 function calling）。每個人連自己的伺服器，設定都在 `~/.penna/.env`（`penna setup` 建立）。
@@ -303,6 +315,8 @@ office 類型不載入寫程式用的任務清單與 worktree 工具，而且每
 
 ### 多個模型節點與 API key
 
+環境變數（`OPENAI_BASE_URL`、`AGENT_MODEL`）設定的是主模型。要加其他模型，寫進設定檔的 `models` 區塊：放 `~/.penna/settings.json` 所有專案都能用，放專案的 `.penna/settings.local.json` 只有這個專案用（`/model add` 寫在這裡）。資料夾還沒被信任時，專案兩個設定檔裡的節點、`routing` 與 `fallback_order` 都不採用，見「資料夾信任」。
+
 `models.nodes.<名稱>` 可以掛多個推論節點，`models.routing` 決定哪個角色（`lead`、`subagent`、`classifier`、`compact`）用哪個節點。節點名稱叫 `default` 的那一筆就是主模型的節點，它只蓋過環境變數；`--base-url`、`--model`、`--api-key`、`models` 與 `config` 區塊的值都比它高。節點可以寫的欄位：
 
 | 欄位 | 說明 |
@@ -415,6 +429,23 @@ penna 崩潰或被強制結束後，用 `--continue` 或 `--resume` 接續時：
 - 畫面顯示「上次執行沒有正常結束（行程崩潰或被終止）。」沒有執行完的工具會補上結果，寫明是行程結束而不是使用者中斷；會改檔的工具另外提醒「繼續前先檢查檔案與 git status」。
 - 當時還在跑的背景子 agent 與背景 Bash 會列出來；下一次請求時也會告訴模型它們的結果不會回來了，需要的話重新執行。
 - `/rewind` 的檢查點清單從存檔重建，可以回到崩潰前拍下的檔案快照。
+
+### 把 trace 匯出成訓練資料
+
+每次執行的 trace 存在 `AGENT_TRACE_DIR` 指定的位置（預設 `~/.penna/projects/<專案路徑的代號>/traces/<run-id>/`）。trace 記下每次模型呼叫實際送出的請求與模型的完整回應，包含文字、推理與工具呼叫。
+
+```bash
+penna trace export ~/.penna/projects/<代號>/traces -o train.jsonl   # 匯出底下所有 run
+penna trace export <run 目錄> -o one.jsonl --agents all            # 只匯出一個 run，連子 agent 一起
+```
+
+每行是一筆樣本 `{"messages", "tools", "meta"}`，格式是 OpenAI 對話格式，TRL、Axolotl、LLaMA-Factory 可以直接讀：
+
+- `messages`：那次請求的系統提示與訊息，最後一則是要學的 assistant 回應。推理放在 `reasoning_content`。
+- `tools`：那次請求帶的工具定義。
+- `meta`：`run_id`、`seq`、`agent`、`model`、`node`、`finish`、`usage`、`restarts`、`error`、`sampling`、`harness_version`。
+
+預設只匯出主 agent（`--agents lead`），並跳過出錯的呼叫（`--include-errors` 可以加回來）。串流被重送過的呼叫只留最後一次的回應，`meta.restarts` 記下重送次數。0.0.234 以前的 trace 沒有存回應，不會匯出。
 
 ## 使用
 

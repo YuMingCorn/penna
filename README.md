@@ -129,6 +129,26 @@ Each [GitHub release](https://github.com/OWNER/penna/releases/latest) has single
 
 Unpack the archive and put the file in a folder on your `PATH`. The executable leaves out the Playwright `Browser` tool. Two features expect a Python installation: `penna web --shortcut` and the Python calculation scripts of the `office` profile. Use the install script when you need them.
 
+### Windows installer
+
+`packaging/build_exe.py` writes four executables and `latest.json` to `dist/release/`:
+
+| File | Purpose |
+|---|---|
+| `penna-setup.exe` | Installs penna. It contains the other three executables, so you can hand it out alone |
+| `penna.exe` | penna itself |
+| `update.exe` | Updates penna |
+| `uninstall.exe` | Removes penna |
+
+1. Run `penna-setup.exe`. It installs the executables to `%LOCALAPPDATA%\Programs\penna`, adds that folder to your user `PATH`, and registers penna in the Windows **Apps** list.
+2. Open a new terminal and run `penna --version`.
+
+To update, run `update.exe`. It reads `latest.json` from the update source and downloads only a newer version. It checks the SHA-256 of every file before it replaces any. If one file fails the check, no file changes. The default update source is the folder that held `penna-setup.exe` at install time. To use another source, pass a folder or an http(s) URL to `update.exe`, or set `PENNA_UPDATE_SOURCE`. `update.exe --check` reports a newer version without downloading it.
+
+To uninstall, remove penna in **Settings > Apps**, or run `uninstall.exe`. It keeps `~/.penna` (settings, sessions, traces, memory) unless you answer `y` at the prompt or pass `--purge`.
+
+To publish a new version, run `uv run --no-project --with pyinstaller --with-editable . python packaging/build_exe.py`, then copy all of `dist/release/` to the update source.
+
 ### From source
 
 Clone the repository, then install with uv or pip:
@@ -204,6 +224,7 @@ verify-penna/               Code audit and post-deploy verification tool for pen
 | Assistant profiles | `profile=office` replaces the coding prompt with one for accounting and admin staff and drops the task and worktree tools. It also sends the four Office tools on every turn, which `coding` loads on demand through `ToolSearch`. `coding` is the default. | `context/prompt.py`, `cli/app.py` |
 | Permission governance | Combines allow, ask, and deny rules, a hard deny list, a read-only command whitelist, and six modes (`default`, `acceptEdits`, `plan`, `bypassPermissions`, `dontAsk`, `auto`). Edits to protected files ask in `default`, `acceptEdits`, and `auto` mode, and **Always allow** does not cover them. The protected files are anything inside a `.git` folder, the project `.penna/` folder except `worktrees/` and `plans/`, the whole user-level `~/.penna/` folder (it holds your keys and trust list), `.env` files, `AGENTS.md`, and `agent.md`. **Always allow** on an ordinary edit adds `Edit(./**)`, which covers only the workspace. | `permission/engine.py`, `model/classifier.py`, `context/settings.py` |
 | Browser UI | `penna web` serves a page on `127.0.0.1` with a random token per launch. It runs the same agent and permission rules as the terminal. Uploads and downloads also obey the permission rules. `penna web --shortcut` puts a desktop shortcut for a folder on Windows. | `cli/web.py`, `cli/web_page.py`, `cli/shortcut.py` |
+| Training data from traces | Each run's trace stores the exact request and the full response (text, reasoning, tool calls) of every model call. `penna trace export <traces dir> -o train.jsonl` writes one `{messages, tools, meta}` line per lead turn in OpenAI chat format. See the manual's 「把 trace 匯出成訓練資料」 section. |
 | Context compaction | Runs three layers. Layer 1 clears old tool outputs when the conversation reaches half of the context window (`compact_clear_ratio`, 0.5). Layer 2 summarizes the conversation at 80% of the window (`compact_threshold`, 0.8). For the `local` model profile these points are capped at 64k and 100k tokens (`AGENT_COMPACT_CLEAR_TOKENS`, `AGENT_COMPACT_SUMMARY_TOKENS`); `frontier` has no cap. Layer 3 runs when the server reports that the context is too long: penna shortens the long messages, forces layer 2, and retries once. | `context/compact.py`, `runtime/loop.py` |
 | Token ledger and status line | Each agent keeps its own usage record, and a subagent's usage adds up into its lead's. Renders a live single-line status bar in TTY mode and omits ANSI control codes in pipes. | `runtime/usage.py`, `cli/render.py`, `cli/app.py` |
 | Interactive CLI input | Uses a single stdin owner (`InputRouter`) with arrow-key choice menus, `/` command completion, `/menu`, and exact non-TTY fallback when stdin is piped. While a request runs, an input line stays open at the bottom: lines sent with Enter become steering input for the next turn, and a permission prompt or AskUser form that appears takes the terminal over (the typed draft is kept, and keys pressed in the first 0.5 s do not answer it). | `cli/input_layer.py`, `cli/steering.py`, `cli/commands.py` |
