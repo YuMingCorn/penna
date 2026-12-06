@@ -41,6 +41,21 @@ def test_broken_references_and_links_are_reported(tmp_path, capsys):
                              "src/penna/gone2.py", "missing.html#top"])
 
 
+def test_pre_blocks_and_mermaid_diagrams_in_html_are_checked_with_their_own_line_numbers(tmp_path, capsys):
+    page = tmp_path / "page.html"
+    page.write_text('<pre>see <span>src/penna/nope.py</span> and loop.py:12</pre>\n'
+                    "<pre><code>src/penna/runtime/loop.py::InPre</code></pre>\n"
+                    "<script>const D = {a: `flowchart LR\n"
+                    '  A["runtime/missing.py"] --> B`};</script>\n'
+                    '<div class="diagram mermaid">\nX["tests/test_nope.py"]\n</div>\n',
+                    encoding="utf-8")
+    assert _checker().main([str(page)]) == 1
+    problems = capsys.readouterr().out.splitlines()[:-1]
+    found = sorted((int(line.split("page.html:")[1].split(":")[0]), line.split("`")[1]) for line in problems)
+    assert found == [(1, "loop.py:12"), (1, "src/penna/nope.py"), (2, "src/penna/runtime/loop.py::InPre"),
+                     (4, "runtime/missing.py"), (6, "tests/test_nope.py")]
+
+
 def test_the_demo_the_docs_quote_still_runs(tmp_path):
     env = {**os.environ, "PYTHONUTF8": "1", "PYTHONPATH": str(ROOT / "src")}
     run = subprocess.run([sys.executable, str(ROOT / "docs" / "penna-architecture-demo.py"), str(tmp_path)],

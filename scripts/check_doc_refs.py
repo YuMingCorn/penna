@@ -3,7 +3,8 @@
     python scripts/check_doc_refs.py            check README*.md, docs/*.md and docs/*.html; exit 1 on a broken reference
     python scripts/check_doc_refs.py FILE...    check only these files (.md or .html)
 
-What it checks, inside backticks and fenced code blocks:
+What it checks, inside backticks and fenced code blocks (in HTML: <code>, <pre>, class="mermaid" blocks and the
+mermaid sources in a script, such as a template string that starts with `flowchart`):
     a repo path such as `src/penna/runtime/loop.py` or `tests/test_props_*.py` must exist (a * must match a file);
     a short package path such as `runtime/loop.py` is looked up under src/penna, and `test_x.py` under tests;
     `path.py::Name` or `path.py::Class.method` must name a def, class or assignment in that file;
@@ -37,6 +38,11 @@ LINE_NUMBER = re.compile(r"\.\w+:\d+\b")
 LINE_REF = re.compile(r"(?<![\w./~-])(?!(?:src|scripts|tests|docs|\.githooks|verify-penna)/)([\w-]+(?:/[\w-]+)*\.py:\d+)\b")
 LINK = re.compile(r"\]\(([^)\s]+)\)")
 CODE_TAG = re.compile(r"<code\b[^>]*>(.*?)</code>", re.DOTALL | re.IGNORECASE)
+PRE_TAG = re.compile(r"<pre\b[^>]*>(.*?)</pre>", re.DOTALL | re.IGNORECASE)
+MERMAID_TAG = re.compile(r"<(div|pre)\b[^>]*\bclass\s*=\s*[\"'][^\"']*\bmermaid\b[^>]*>(.*?)</\1>",
+                         re.DOTALL | re.IGNORECASE)
+MERMAID_JS = re.compile(r"`((?:flowchart|graph|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram)\b[^`]*)`")
+TAG = re.compile(r"<[^>]+>")
 HTML_LINK = re.compile(r"""\b(?:href|src)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 
 
@@ -158,7 +164,13 @@ def check_doc(doc: Path) -> tuple[int, list[Problem]]:
         return text.count("\n", 0, pos) + 1
 
     if doc.suffix == ".html":
-        chunks = [(m.start(1), html.unescape(m.group(1))) for m in CODE_TAG.finditer(text)]
+        blocks = [(m.start(1), m.end(1), m.group(1)) for m in PRE_TAG.finditer(text)]
+        blocks += [(m.start(2), m.end(2), m.group(2)) for m in MERMAID_TAG.finditer(text)
+                   if not any(a <= m.start(2) < b for a, b, _ in blocks)]
+        blocks += [(m.start(1), m.end(1), m.group(1)) for m in MERMAID_JS.finditer(text)]
+        chunks = [(a, html.unescape(TAG.sub("", body))) for a, _, body in blocks]
+        chunks += [(m.start(1), html.unescape(m.group(1))) for m in CODE_TAG.finditer(text)
+                   if not any(a <= m.start(1) < b for a, b, _ in blocks)]
         links = [(m.start(1), html.unescape(m.group(1))) for m in HTML_LINK.finditer(text)]
     else:
         chunks = [(m.start(), m.group(0)) for m in FENCE.finditer(text)]
@@ -171,8 +183,8 @@ def check_doc(doc: Path) -> tuple[int, list[Problem]]:
             for m in regex.finditer(chunk):
                 count += 1
                 why = check(m.group(1))
-                if why:
-                    problems.append(Problem(doc, line_of(start + m.start(1)), m.group(1), why))
+                if why:   # 區塊去掉標籤後位置會位移：行號用區塊起點加上區塊內的換行數
+                    problems.append(Problem(doc, line_of(start) + chunk.count("\n", 0, m.start(1)), m.group(1), why))
     for start, target in links:
         if re.match(r"[a-z]+:|#|//", target, re.IGNORECASE):
             continue
