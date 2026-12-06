@@ -18,6 +18,8 @@ from penna.runtime.loop import _compact, _Tokens, compact_now, query
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
+from .test_frozen_system_prompt import (NEW_LINE, OLD_LINE, _agent, _no_index_sync, _save_memory,  # noqa: F401
+                                        _systems, _tree)   # _no_index_sync 是 autouse 的 fixture：要在這個模組的命名空間裡才生效
 
 WINDOW = 200_000
 
@@ -192,3 +194,20 @@ async def test_the_overflow_summary_request_stays_cold(tmp_path):
     await collect(_compact(ctx, _Tokens(), "接著做", force_reason="overflow"))
 
     assert model.tools[1] == []                                          # 溢位時原本的內容放不進視窗，維持截短的做法
+
+
+@pytest.mark.asyncio
+async def test_the_cache_safe_summary_request_keeps_the_pre_compaction_system_prompt(tmp_path):
+    """壓縮前先寫了一則新記憶：摘要請求的系統提示仍是主對話用的那份（伺服器快取的就是它），壓縮之後的第一個請求才換新的。"""
+    home, repo, index = _tree(tmp_path)
+    model = WindowedModel(text("嗨"), text("手動摘要"), text("摘要之後的回答"))
+    agent = _agent(repo, home, model)
+    await collect(query("hello " + "x" * 8000, agent))
+    _save_memory(index)
+
+    await collect(compact_now(agent))
+    await collect(query("接著做", agent))
+
+    first, summary_request, after = _systems(model)
+    assert model.tools[1] and NEW_LINE not in first and summary_request == first
+    assert NEW_LINE in after and OLD_LINE in after
