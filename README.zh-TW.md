@@ -5,7 +5,7 @@
 
 ## 1. 概念
 
-penna 是一個 agent，可以連任何 OpenAI 相容的 chat completions 端點：本機或區網上的模型（vLLM、SGLang、Ollama、llama.cpp、LM Studio），或雲端 API。penna 把你的需求交給模型，執行模型呼叫的工具，在改動任何東西之前先問你，並即時顯示它在做什麼。
+penna 是一個 agent，可以連任何 OpenAI 相容的 chat completions 端點：本機或區網上的模型（vLLM、SGLang、Ollama、llama.cpp、LM Studio），或雲端 API。也能直接打 Anthropic、Gemini 與 OpenAI（Codex）的原生 API：在 penna 裡輸入 `/config set provider anthropic` 後重新啟動，或在 `models.nodes` 給某個節點寫 `"provider": "anthropic"`，細節見手冊的「雲端 provider」一節。penna 把你的需求交給模型，執行模型呼叫的工具，在改動任何東西之前先問你，並即時顯示它在做什麼。
 
 penna 一開始是給一位開發者用的 coding agent，現在服務兩種使用者：
 

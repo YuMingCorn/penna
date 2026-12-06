@@ -5,7 +5,7 @@
 
 ## 1. Concept
 
-penna is an agent that runs on any OpenAI-compatible chat completions endpoint. The endpoint can be a model on your own machine or network (vLLM, SGLang, Ollama, llama.cpp, LM Studio) or a cloud API. penna sends your request to the model, runs the tools that the model calls, asks you before it changes anything, and shows the work as it happens.
+penna is an agent that runs on any OpenAI-compatible chat completions endpoint. The endpoint can be a model on your own machine or network (vLLM, SGLang, Ollama, llama.cpp, LM Studio) or a cloud API. It also talks to the native Anthropic, Gemini and OpenAI (Codex) APIs: run `/config set provider anthropic` and restart, or give one model node `"provider": "anthropic"` in `models.nodes`; the manual's 「雲端 provider」 section has the details. penna sends your request to the model, runs the tools that the model calls, asks you before it changes anything, and shows the work as it happens.
 
 penna started as a coding agent for one developer. It now serves two groups of users:
 

@@ -101,6 +101,38 @@ async def test_clear_layer_replaces_old_tool_outputs(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_clear_layer_stays_quiet_when_there_is_nothing_left_to_clear(tmp_path):
+    """門檻在清除層、但沒有工具輸出可清：不清任何東西就不報「壓縮」，免得長工作每輪多兩行雜訊。"""
+    model = FakeModel(text("a"), text("b"))
+    ctx, s = make(tmp_path, model, clear_at=10**9, summarize_at=10**9, keep_tool_results=1)
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=1, summarize_at=10**9, keep_tool_results=1))
+    events = await collect(query("hi", ctx)) + await collect(query("again", ctx))
+    assert not of(events, ev.CompactionStarted) and not of(events, ev.CompactionDone)
+    assert events[-1].stop_reason == "end_turn"
+
+
+@pytest.mark.asyncio
+async def test_clear_layer_stays_quiet_when_old_outputs_are_already_cleared_or_short(tmp_path):
+    model = FakeModel(text("done"))
+    ctx, s = make(tmp_path, model, clear_at=10**9, summarize_at=10**9)
+    tool_calls = [{"id": c, "type": "function", "function": {"name": "Read", "arguments": "{}"}}
+                  for c in ("c1", "c2", "c3")]
+    s.append({"role": "user", "content": "read three files"})
+    s.append({"role": "assistant", "content": None, "tool_calls": tool_calls})
+    old = [{"role": "tool", "tool_call_id": "c1", "content": "x" * 2000}]
+    assert clear_old_tool_outputs(old, keep=0) == ["c1"]             # c1 已經換成佔位文字
+    s.append(old[0])
+    s.append({"role": "tool", "tool_call_id": "c2", "content": "short"})   # 200 字以內，本來就不清
+    s.append({"role": "tool", "tool_call_id": "c3", "content": "z" * 2000})  # 最後一筆，保留
+    s.append({"role": "assistant", "content": "read them"})
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=1, summarize_at=10**9, keep_tool_results=1))
+    events = await collect(query("again", ctx))
+    assert not of(events, ev.CompactionStarted) and not of(events, ev.CompactionDone)
+    assert events[-1].stop_reason == "end_turn"
+    assert "z" * 2000 in [m["content"] for m in model.requests[-1] if m["role"] == "tool"]
+
+
+@pytest.mark.asyncio
 async def test_summary_layer_and_resume_from_compact_record(tmp_path):
     # 兩輪工具呼叫：第一輪比尾段預算（4000 token）長，摘要取代它，尾段留下第二輪。
     # 只有一輪時尾段會整輪保留，摘要不會讓對話變短，會被保留原訊息的防護擋下

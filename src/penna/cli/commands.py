@@ -543,8 +543,11 @@ async def _reprobe_node(app: App, model: Any) -> None:
 
 
 _MODEL_ADD_USAGE = ("用法：/model add <節點名稱> <位址> [模型名稱] [primary|fast|low] "
-                    "[--key-env 環境變數名稱] [--ctx 視窗tokens] [--engine 引擎] [--timeout 秒]\n"
-                    "API key 請放在環境變數，用 --key-env 指給節點（金鑰不會寫進設定檔）。")
+                    "[--key-env 環境變數名稱] [--ctx 視窗tokens] [--engine 引擎] [--timeout 秒] "
+                    "[--provider openai|anthropic|gemini|codex]\n"
+                    "雲端 provider 的位址可以寫 -，表示用官方位址，例如 /model add claude - claude-haiku-5-5 --provider anthropic。\n"
+                    "API key 請放在環境變數，用 --key-env 指給節點（金鑰不會寫進設定檔）；"
+                    "雲端 provider 沒給 --key-env 時讀它慣用的變數，例如 ANTHROPIC_API_KEY。")
 _ENV_NAME_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 
 
@@ -559,7 +562,8 @@ def _parse_tokens(raw: str) -> int | None:
 def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
     from ..model.dialect import parse_engine
 
-    flags = {"--key-env": "api_key_env", "--ctx": "context_tokens", "--engine": "engine", "--timeout": "timeout_s"}
+    flags = {"--key-env": "api_key_env", "--ctx": "context_tokens", "--engine": "engine", "--timeout": "timeout_s",
+             "--provider": "provider"}
     positional: list[str] = []
     opts: dict = {}
     i = 0
@@ -591,6 +595,11 @@ def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
                 opts[key] = parse_engine(value)
             except ValueError as e:
                 return [], {}, str(e)
+        elif key == "provider":
+            try:
+                opts[key] = CONFIG_SPECS["provider"].coerce(value)
+            except ValueError as e:
+                return [], {}, str(e)
         else:
             try:
                 seconds = float(value)
@@ -604,6 +613,7 @@ def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
 
 @command("/model", "[名稱]", "顯示或切換模型", "config")
 async def cmd_model(app: App, args: str) -> Result | None:
+    from ..context.config import LOCAL_PROVIDER
     from ..model.pool import ModelNodeConfig, VALID_ROLES
     from ..context.settings import local_settings_path, save_local_node, save_local_routing
 
@@ -614,20 +624,23 @@ async def cmd_model(app: App, args: str) -> Result | None:
 
     if not raw:
         rows = []
+        any_cloud = any(n.provider != LOCAL_PROVIDER for n in pool.configs.values())      # 有雲端節點才多一欄供應商
         for nname, ncfg in pool.configs.items():
             m = pool.models[nname]
             roles = [r for r in VALID_ROLES if pool.role_node_name(r) == nname]
+            cloud = ncfg.provider != LOCAL_PROVIDER
             rows.append([
                 nname,
-                _engine_cell(m, ncfg.engine),
+                *([ncfg.provider] if any_cloud else []),
+                "—" if cloud else _engine_cell(m, ncfg.engine),
                 ncfg.tier,
                 m.name or "(自動)",
                 mask_url_password(m.base_url),
                 ", ".join(roles) or "—",
                 pool.circuit_label(nname),
             ])
-        c.print(section(c, "模型節點與角色分流",
-                        data_table(["節點", "引擎", "層級", "模型", "位址", "角色", "狀態"], rows, align="left")))
+        headers = ["節點", *(["供應商"] if any_cloud else []), "引擎", "層級", "模型", "位址", "角色", "狀態"]
+        c.print(section(c, "模型節點與角色分流", data_table(headers, rows, align="left")))
         c.print(Text("用法：/model <節點或模型> | /model probe | /model add <名稱> <位址> [模型] [層級] "
                      "[--key-env 變數] [--ctx N] [--engine 名稱] [--timeout 秒] | "
                      "/model route <角色> <節點>", style="dim"))
@@ -656,6 +669,11 @@ async def cmd_model(app: App, args: str) -> Result | None:
             c.print(Text(_MODEL_ADD_USAGE, style="yellow"))
             return Result()
         nname, nurl = positional[0], positional[1]
+        if nurl == "-":
+            if opts.get("provider", LOCAL_PROVIDER) == LOCAL_PROVIDER:
+                c.print(Text("位址寫 - 只適用雲端 provider（--provider anthropic、gemini 或 codex）。", style="yellow"))
+                return Result()
+            nurl = ""
         nmodel = positional[2] if len(positional) >= 3 else ""
         ntier = positional[3] if len(positional) >= 4 else "fast"
         ncfg = ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier, **opts)
@@ -694,6 +712,19 @@ async def cmd_model(app: App, args: str) -> Result | None:
         await _reprobe_node(app, new_model)
         return Result()
 
+    if raw not in pool.models:
+        prefix, sep, rest = raw.partition(":")
+        target_node = prefix if sep and prefix in pool.models and rest.strip() else pool.role_node_name("lead")
+        wanted = rest.strip() if target_node == prefix and sep else raw
+        target = pool.models.get(target_node)
+        if hasattr(target, "check_model"):           # 雲端：和 Claude Code 一樣先認別名、先確認模型存在再換
+            wanted = target.full_name(wanted)
+            refused = await target.check_model(wanted)
+            if refused:
+                c.print(Text(f"沒有切換：找不到模型 {wanted}（{refused}）；仍使用 {app.agent.scope.model.name}",
+                             style="red"), soft_wrap=True)
+                return Result(error=True)
+            raw = f"{target_node}:{wanted}" if target_node == prefix and sep else wanted
     known = set(pool.configs)
     node_name, new_model = pool.switch_role("lead", raw)
     app.agent.scope.model = new_model
@@ -1085,7 +1116,7 @@ _LIVE_VALUES: dict[str, Callable[[App], Any]] = {
     "language": lambda app: app.agent.config.language,
     "max_turns": lambda app: app.agent.config.max_turns,
 }
-_NEXT_START_KEYS = ("browser", "worktrees", "classifier_model", "history_size")
+_NEXT_START_KEYS = ("browser", "worktrees", "classifier_model", "history_size", "provider")
 _LEGACY_KEYS = {"ip": "base_url", "host": "base_url", "url": "base_url", "base_url": "base_url",
                 "base-url": "base_url", "endpoint": "base_url",
                 "api-key": "api_key", "api_key": "api_key", "apikey": "api_key", "key": "api_key",
@@ -1102,6 +1133,11 @@ def live_config_value(app: App, key: str) -> Any:
 
 def apply_config(app: App, key: str, value: Any) -> str:
     cfg, agent, model = app.cfg, app.agent, app.agent.scope.model
+    if key == "base_url" and getattr(model, "provider", ""):
+        return (f"（這次對話的模型走雲端 provider {model.provider}，不會在對話中換位址，仍連 {mask_url_password(model.base_url)}："
+                "雲端金鑰只送到官方位址，或啟動時 --base-url 指定的位址）")
+    if key == "provider":
+        return "（下次啟動生效）"
     setattr(cfg, CONFIG_FIELD.get(key, key), value)
     if key in PROFILE_REGISTRY:
         agent.reconfigure(guards=profile_guards(cfg))
@@ -1376,11 +1412,14 @@ async def cmd_settings(app: App, args: str) -> Result | None:
         return Result(error=True)
     value = CONFIG_SPECS[key].coerce(val)
     old = live_config_value(app, key)
-    apply_config(app, key, value)
+    live = apply_config(app, key, value)
     saved = save_local_model_settings(path, **{key: value})
     record_setting(app, "local" if saved else "session", key, old, value, "/settings")
     note = f"（已寫入 {path.name}）" if saved else "（設定檔格式異常，僅本次對話有效）"
     shown = CONFIG_SPECS[key].format(value)
+    if live:
+        app.console.print(Text(f"{key} = {shown} {note}{live}", style="yellow"), soft_wrap=True)
+        return None
     app.console.print(Text(f"{_LEGACY_MESSAGES[key].format(shown)} {note}", style="green"))
 
 

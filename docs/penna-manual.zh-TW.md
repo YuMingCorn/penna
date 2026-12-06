@@ -112,6 +112,7 @@ AGENT_CONTEXT_TOKENS=65536
 |---|---|---|
 | `OPENAI_BASE_URL` | `http://127.0.0.1:8080/v1` | 端點。只填 `host:port` 時自動補 `http://` 與 `/v1` |
 | `OPENAI_API_KEY` | `local` | 伺服器以 `--api-key` 啟動時填同一個值；Ollama 隨便填；雲端 API 填金鑰 |
+| `AGENT_PROVIDER` | `openai` | 主模型的 provider：`openai`（OpenAI 相容端點，地端伺服器用這個）、`anthropic`、`gemini`、`codex`。設成雲端 provider 時，位址、金鑰與模型預設用該 provider 的，見「雲端 provider」 |
 | `AGENT_ENGINE` | `auto` | 推論引擎：`auto`（啟動時偵測）、`vllm`、`sglang`、`ollama`、`llamacpp`、`generic`。見「連到推論引擎」 |
 | `AGENT_MODEL` | 空 | 空字串時向 `/models` 查詢第一個模型 |
 | `AGENT_TEMPERATURE` | `0` | |
@@ -256,7 +257,7 @@ office 類型不載入寫程式用的任務清單與 worktree 工具，而且每
 
 - hook：專案 settings 裡的 `command` 與 `http` hooks，以及 `postEditChecks`。
 - MCP 伺服器：專案 settings 裡的 `mcpServers` 與 `.penna/mcp.json`。
-- 端點：專案 settings 裡的位址、金鑰、模型名稱與 `models.nodes`，以及專案 `.env` 裡的 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`AGENT_MODEL`、`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`SSL_CERT_FILE`、`SSL_CERT_DIR`。
+- 端點：專案 settings 裡的位址、金鑰、模型名稱與 `models.nodes`，以及專案 `.env` 裡的 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`AGENT_MODEL`、`AGENT_PROVIDER`、`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`SSL_CERT_FILE`、`SSL_CERT_DIR`。
 - 權限：專案的 allow 規則，以及把 `defaultMode` 設成 `bypassPermissions`、`dontAsk` 或 `auto`。
 
 沒有這些項目的資料夾直接開啟，不詢問。有的話：
@@ -326,10 +327,11 @@ office 類型不載入寫程式用的任務清單與 worktree 工具，而且每
 | `base_url`、`model`、`tier` | 位址（只填主機:埠會自動補 `/v1`）、模型名稱、層級（`primary`、`fast`、`low`） |
 | `api_key_env` | API key 所在的環境變數名稱。**建議用這個**：設定檔裡不會留下金鑰，penna 每次建立這個節點的連線時才從環境變數讀。變數沒設時啟動會警告（只寫變數名稱，不寫值） |
 | `api_key` | 直接寫金鑰。還能用，但金鑰會明文留在設定檔；有 `api_key_env` 時以環境變數為準，`to_dict` 也不會寫出字面金鑰 |
+| `provider` | 這個節點打哪一家：`openai`（預設，OpenAI 相容端點）、`anthropic`、`gemini`、`codex`。雲端節點可以不寫 `base_url`、`model`、`api_key_env`，見「雲端 provider」；寫錯名稱時啟動會列出錯誤，這個節點改用 `openai` |
 | `timeout_s` | 這個節點的讀取逾時（秒）。沒設用全域預設（讀取 600 秒、連線 10 秒）；只影響這個節點 |
 | `context_tokens`、`engine`、`max_concurrency` | 這個節點的視窗設定、引擎方言、同時請求上限 |
 
-不必手改 JSON：`/model add <節點名稱> <位址> [模型名稱] [primary|fast|low] [--key-env 變數名稱] [--ctx N] [--engine 名稱] [--timeout 秒]`。`--ctx` 接受 `32768` 或 `32k`。例：
+不必手改 JSON：`/model add <節點名稱> <位址> [模型名稱] [primary|fast|low] [--key-env 變數名稱] [--ctx N] [--engine 名稱] [--timeout 秒] [--provider openai|anthropic|gemini|codex]`。`--ctx` 接受 `32768` 或 `32k`。雲端節點的位址可以寫 `-`，表示用該 provider 的官方位址，例如 `/model add claude - claude-haiku-5-5 --provider anthropic`；這時沒給 `--key-env` 就讀該 provider 慣用的金鑰變數（見「雲端 provider」）。例：
 
 ```
 /model add side http://10.0.0.5:11434 qwen3:8b low --key-env SIDE_API_KEY --ctx 32k --engine ollama --timeout 120
@@ -344,6 +346,61 @@ office 類型不載入寫程式用的任務清單與 worktree 工具，而且每
 每個節點有斷路器：連續 2 次這類錯誤之後暫停使用 60 秒，期間備援排序會略過它；暫停結束後放行一次試探請求，成功就恢復，失敗就再暫停。如果所有候選節點都在暫停中（例如只有一個節點），penna 仍然會照原順序試，不會沒試就失敗。節點暫停與恢復時會顯示一則通知，`/model` 列表的「狀態」欄也看得到。輔助角色（壓縮、分類器）的通知會在下一輪開始時才顯示。獨立指定的 `AGENT_CLASSIFIER_MODEL` 不在節點表裡，沒有備援。
 
 節點寫進 `settings.local.json` 時只存 `api_key_env`，不存金鑰。`/model <模型>` 與 `/model <節點>:<模型>` 只換 lead 的模型；別的角色用 `/model route <角色> <節點>` 換。沒有自己分流的角色跟著 lead 走。如果別的角色明確分流到同一個節點，penna 會複製出 lead 自己的節點（名稱像 `default-lead`），原節點與其他角色的模型不變。
+
+### 雲端 provider（Anthropic、Gemini、Codex）
+
+penna 除了 OpenAI 相容端點（地端 llama.cpp、vLLM、Ollama 等），也能直接打三家雲端的原生 API。每個模型節點各自選 provider，各自用自己的 API key；同一個設定檔可以同時放地端與雲端的節點，再用 `models.routing` 決定哪個角色用哪一個。
+
+| provider | 預設位址 | 金鑰環境變數（依序找第一個有值的） |
+|---|---|---|
+| `openai` | 依 `OPENAI_BASE_URL` | `OPENAI_API_KEY`（地端服務通常不驗證，填什麼都行） |
+| `anthropic` | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY`、`GOOGLE_API_KEY` |
+| `codex` | `https://api.openai.com/v1` | `CODEX_API_KEY`、`OPENAI_API_KEY` |
+
+**在 penna 裡設定。** 在 penna 裡輸入 `/config set provider anthropic`（或 `gemini`、`codex`；改回地端用 `openai`），重新啟動 penna 後生效。它和模型名稱、金鑰一起存在 `.penna/settings.local.json` 的 `model` 區塊，效果和環境變數 `AGENT_PROVIDER` 一樣，而且優先於它。設定好的例子：
+
+```json
+{"model": {"provider": "anthropic", "name": "claude-haiku-5-5", "api_key": "<你的金鑰>"}}
+```
+
+這時 `model` 區塊裡的 `name` 與 `api_key` 直接給雲端用，啟動時不會警告。`base_url` 不必寫；寫了也只在它就是該 provider 的官方主機時安靜略過，寫的是別的位址（例如本機或區網伺服器）時一樣不採用並警告。`/config reset provider` 會移除這個設定。
+
+**用環境變數快速試。** 不改設定檔，一行指令就能換成雲端：
+
+```
+# PowerShell
+$env:AGENT_PROVIDER = "anthropic"
+$env:ANTHROPIC_API_KEY = "<你的金鑰>"
+penna
+
+# Git Bash
+AGENT_PROVIDER=anthropic ANTHROPIC_API_KEY=<你的金鑰> penna
+```
+
+`AGENT_PROVIDER` 設成雲端 provider 時，主模型（`default` 節點）用該 provider 的預設位址；`AGENT_MODEL` 沒設就用該 provider 的預設模型。金鑰只認 `--api-key`、settings 裡的 `api_key`、以及該 provider 自己的環境變數；**不會**拿 `OPENAI_API_KEY` 去打別家。`OPENAI_BASE_URL`、settings 的 `model`／`config` 區塊存的 `base_url`（例如 `/config set base_url` 寫的），以及沒寫 `provider` 的 `default` 節點的 `base_url`，都是給本機服務的，雲端 provider **一律不採用**，免得雲端金鑰被送到本機或區網的伺服器；啟動時會用一行警告說明它被略過（只寫名稱，不寫值）。要換成自己的代理伺服器，用 `--base-url` 旗標，或在 `models.nodes` 寫一個有 `provider` 與 `base_url` 的節點。settings 裡留著給本機服務用的 `model` 或 `api_key` 仍會被拿去打雲端，啟動時同樣會警告；把它們註解掉或移掉，或改用下面「寫進 settings.json」的做法。雲端 provider 一律當成前沿模型（`frontier`）：本機模型的補救開關（重複偵測、文字裡的工具呼叫等）預設關閉，需要時仍可用各自的環境變數打開。模型類型只看 `default` 節點；用 `models.routing` 把角色分流到別的節點時，開關仍照 `default` 節點的類型。
+
+**寫進 settings.json。** 檔案放在 `~/.penna/settings.json`（所有專案）、`<專案>/.penna/settings.json` 或 `<專案>/.penna/settings.local.json`（只有這個專案；`/model add` 寫在這裡）。節點寫在 `models.nodes` 底下，下面的例子有三個節點：本機 llama.cpp、Anthropic、Gemini。金鑰只寫環境變數的名稱（`api_key_env`），不寫金鑰本身；雲端節點的 `base_url` 可以省略，省略 `api_key_env` 時用上表的慣用變數：
+
+```json
+{
+  "models": {
+    "nodes": {
+      "default": {"base_url": "http://127.0.0.1:8080/v1", "tier": "primary"},
+      "claude": {"provider": "anthropic", "tier": "fast"},
+      "gemini": {"provider": "gemini", "api_key_env": "GEMINI_API_KEY", "tier": "fast"}
+    },
+    "routing": {"lead": "claude", "subagent": "default", "compact": "gemini"},
+    "fallback_order": ["claude", "gemini", "default"]
+  }
+}
+```
+
+例子裡的雲端節點都沒寫 `model`，用該 provider 的預設模型；要指定就加 `"model": "<該家的模型名稱>"`。雲端節點的 `base_url` 照寫的值使用，不會自動補 `/v1`（Gemini 的路徑是 `/v1beta`）；省略時用上表的預設位址，這時不看 `OPENAI_BASE_URL`。節點設了 `provider` 卻找不到金鑰時，啟動會警告並列出可以設的環境變數名稱（不印任何金鑰的值）。金鑰會登記為機密：不會出現在錯誤訊息裡，也不會傳給 Bash 工具啟動的子行程。
+
+**對話中換雲端模型。** `/model <名稱>` 換的是 lead 所在節點的模型，對話歷史不動，下一個請求就用新模型。lead 在 Anthropic 節點時，可以用和 Claude Code 一樣的簡稱（不分大小寫）：`opus`、`sonnet`、`haiku`、`fable`、`best`（等於 `opus`），例如 `/model sonnet`。雲端節點換模型前，penna 會先問該 provider 這個模型存不存在（不花錢）：provider 回答沒有（HTTP 404）就不切換，顯示「沒有切換：找不到模型 …；仍使用 …」，原模型照用。連不上或金鑰有問題時不擋，照常切換，錯誤留到第一個請求再報。這次的切換只在這次對話有效，不寫進設定；要改預設模型，改 settings 裡 `model` 區塊的 `name`，或節點的 `model` 欄位。雲端節點在對話中不能用 `/config set base_url` 改位址（免得金鑰被送到別的主機），provider 的變更在下次啟動才生效。
+
+雲端節點照常參與備援（`fallback_order`）與斷路器。`/model` 列表在有雲端節點時多一欄「供應商」；`/model probe` 對雲端節點不發請求（不花錢），視窗用已知值。專案的 settings 在資料夾還沒被信任前，裡面的節點（含雲端節點）不採用，見「資料夾信任」。
 
 ### 取樣參數
 
@@ -508,7 +565,7 @@ penna setup                             # 建立 ~/.penna/.env 後結束
 | `/allow <規則>` | 本次對話一律允許，例：`/allow Bash(git *)` |
 | `/deny <規則>` | 本次對話一律拒絕，例：`/deny Edit(src/**)` |
 | `/tools` | 列出已註冊的工具與它的 kind／唯讀標記 |
-| `/model [名稱]` | 顯示或切換 lead 的模型；`/model probe` 探測每個節點的健康、引擎與視窗；`/model add` 新增節點（`--key-env`、`--ctx`、`--engine`、`--timeout`），`/model route <角色> <節點>` 分流 |
+| `/model [名稱]` | 顯示或切換 lead 的模型（只在這次對話有效；Anthropic 節點可用 `opus`、`sonnet`、`haiku` 等簡稱，雲端節點會先確認模型存在）；`/model probe` 探測每個節點的健康、引擎與視窗；`/model add` 新增節點（`--key-env`、`--ctx`、`--engine`、`--timeout`、`--provider`），`/model route <角色> <節點>` 分流 |
 | `/language [語言]` | 顯示或切換回覆語言（`/language` 空值關閉，下一輪起生效） |
 | `/theme [名稱]` | 不給名稱時列出配色主題與目前的主題；給名稱就切換（`nebula`、`sunset`、`forest`、`sakura`）。只影響這次執行，要每次啟動都用同一個主題請設 `PENNA_THEME` |
 | `/hooks` | 列出已載入的 hooks 與來源 |

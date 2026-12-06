@@ -91,6 +91,7 @@
 - 打開：`src/penna/model/pool.py::ModelPool`、`src/penna/model/pool.py::FailoverModel`、`src/penna/model/client.py::OpenAIModel.stream`。
 - 負責：`ModelPool.for_role` 依角色選節點，`ModelPool.failover` 把它包成 `FailoverModel`。連線錯誤、逾時、502、503、504 時，`FailoverModel` 換到備用節點；`src/penna/model/pool.py::CircuitBreaker` 暫時跳過一直失敗的節點。
 - 負責：`OpenAIModel.stream` 用 `httpx` 送出 `/chat/completions`，自己解析 SSE，把回覆轉成事件：`TextDelta`、`ThinkingDelta`、`ToolCallStart`、`ToolCallArgsDelta`、`Usage`。思考內容由 `src/penna/model/thinking.py::ThinkSplitter` 分開；模型陷入重複時由 `src/penna/model/repetition.py::RepetitionDetector` 切斷。
+- 負責：雲端原生 API 在 `src/penna/model/providers/`：`src/penna/model/providers/base.py::ProviderModel` 繼承 `OpenAIModel`，每家（`AnthropicModel`、`GeminiModel`、`CodexModel`）只改請求格式與回應解析，對外一樣送出上面那些事件，所以模型池、備援與 agent loop 不必分辨地端或雲端。節點的 `provider` 欄位由 `src/penna/model/providers/__init__.py::make_model` 決定用哪個類別；`ProviderModel.check_model` 讓 `/model` 切換前先確認模型存在，`ProviderModel.full_name` 把 `sonnet` 這類簡稱換成完整名稱。
 - 負責：各推論引擎的差異集中在 `src/penna/model/dialect.py::DIALECTS`，一個引擎一列 `EngineDialect`：vllm、sglang、llamacpp、ollama 與 generic。
 - 交給下一步：事件流回到 `TurnRunner.stream_model_turn`。
 

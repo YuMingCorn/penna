@@ -37,6 +37,10 @@ UPWARD_IMPORT_EXCEPTIONS = frozenset({
     ("model.client", "runtime.events"),
     ("model.client", "runtime.limits"),
     ("model.pool", "runtime.events"),
+    ("model.providers.anthropic", "runtime.events"),
+    ("model.providers.base", "runtime.events"),
+    ("model.providers.codex", "runtime.events"),
+    ("model.providers.gemini", "runtime.events"),
     ("model.pool", "runtime.limits"),
     ("permission.engine", "tools.base"),
     ("permission.engine", "tools.web"),
@@ -51,6 +55,9 @@ UPWARD_IMPORT_EXCEPTIONS = frozenset({
 
 _PRIVATE_NAMES_BY_MODULE_PAIR = {
     ("cli.screen", "cli.keymap"): {"_unhandled_hook"},
+    ("model.providers.base", "model.client"): {"_guard_event"},
+    ("model.providers.codex", "model.client"): {"_sse_chunks"},
+    ("model.providers.gemini", "model.client"): {"_sse_chunks"},
     ("permission.engine", "permission.bash_policy"): {"_ASSIGNMENT", "_bash_spec_matches", "_command_name", "_looks_like_path"},
     ("runtime.loop", "runtime.executor"): {"_workdir_relative_path"},
     ("tools.document_write", "tools.base"): {"_async"},

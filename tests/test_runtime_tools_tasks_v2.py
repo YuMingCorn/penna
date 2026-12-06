@@ -979,8 +979,12 @@ class _ScriptedTokens:
 @pytest.mark.asyncio
 async def test_compact_summarizes_when_clearing_is_not_enough(tmp_path):
     ctx, s = make(tmp_path, FakeModel(text("summary of work")))
-    ctx.reconfigure(compaction=CompactionConfig(clear_at=10, summarize_at=100, keep_recent_turns=0))
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=10, summarize_at=100, keep_recent_turns=0,
+                                                keep_tool_results=0))
     s.append({"role": "user", "content": "q"})
+    s.append({"role": "assistant", "content": None,           # 一筆已讀過的舊工具輸出，清除層才有東西可清
+              "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "Read", "arguments": "{}"}}]})
+    s.append({"role": "tool", "tool_call_id": "c1", "content": "x" * 2000})
     s.append({"role": "assistant", "content": "a" * 4000})   # 摘要要比原對話短，壓縮才會取代對話
     events = [e async for e in _compact(ctx, _ScriptedTokens(50, 150, 20), "q")]
     assert [type(e).__name__ for e in events] == ["CompactionStarted", "CompactionDone", "CompactionStarted",

@@ -532,8 +532,8 @@ class OpenAIModel:
                 self.name = self.fallback_model
         return self.name
 
-    async def _open_stream(self, body: dict[str, Any]) -> httpx.Response:
-        url = self._url("chat/completions")
+    async def _open_stream(self, body: dict[str, Any], path: str = "chat/completions") -> httpx.Response:
+        url = self._url(path)
         rate_limited = transient = 0
         while True:
             try:
@@ -549,9 +549,13 @@ class OpenAIModel:
             await resp.aread()
             await resp.aclose()
             status, message = resp.status_code, _error_message(resp)
+            if status == 404 and getattr(self, "provider", ""):   # 雲端的位址是官方固定的，404 幾乎都是模型名稱錯
+                raise ModelEndpointError(
+                    status, self._without_key(f"{message}。{self.provider} 找不到模型 {self.name!r}：請用 /model "
+                                              "換成存在的模型名稱"), resp.headers)
             if status == 404:
                 raise ModelEndpointError(
-                    status, self._without_key(f"{message}。找不到 {url}：請確認 OPENAI_BASE_URL 是否正確（通常以 /v1 結尾），"
+                    status, self._without_key(f"{message}。找不到 {url}：請確認端點位址是否正確（OPENAI_BASE_URL 或節點的 base_url；OpenAI 相容服務通常以 /v1 結尾），"
                                               f"以及模型名稱 {self.name!r} 是否存在"), resp.headers)
             if status == 400 and "stream_options" in body and "stream_options" in message:
                 self._stream_usage = False  # 有些伺服器不認 stream_options

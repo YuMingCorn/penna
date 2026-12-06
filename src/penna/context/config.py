@@ -40,11 +40,22 @@ _PLACEHOLDER_API_KEYS = {"", "local", "none", "empty", "sk-no-key-required"}
 _FRONTIER_MODEL = re.compile(r"^(?!gpt-oss)(gpt-|chatgpt|o\d+(-|$)|claude|gemini|grok)", re.IGNORECASE)
 
 
-def resolve_model_profile(requested: str, base_url: str, api_key: str, model: str = "") -> str:
+def is_placeholder_api_key(api_key: str | None) -> bool:
+    """空字串、local、none、EMPTY 之類的佔位金鑰：本機伺服器不驗證，不是真的雲端金鑰。"""
+    return (api_key or "").strip().lower() in _PLACEHOLDER_API_KEYS
+
+
+LOCAL_PROVIDER = "openai"
+PROVIDER_NAMES = (LOCAL_PROVIDER, "anthropic", "gemini", "codex")   # 要和 model.providers.PROVIDERS 一致（有測試對照）
+
+
+def resolve_model_profile(requested: str, base_url: str, api_key: str, model: str = "", *, provider: str = "") -> str:
     req = (requested or "").strip().lower()
     if req in ("local", "frontier"):
         return req
-    if (api_key or "").strip().lower() in _PLACEHOLDER_API_KEYS:
+    if (provider or "").strip().lower() not in ("", LOCAL_PROVIDER):
+        return "frontier"                      # anthropic、gemini、codex 的原生雲端 API 一律是前沿模型
+    if is_placeholder_api_key(api_key):
         return "local"
     if not _FRONTIER_MODEL.match((model or "").strip().rsplit("/", 1)[-1]):
         return "local"
@@ -328,6 +339,10 @@ class Config:
     engine: str = "auto"
     context_explicit: bool = False
     endpoint_fields_above_env: frozenset[str] = frozenset()
+    provider: str = LOCAL_PROVIDER      # AGENT_PROVIDER 的原值（小寫）；是不是合法的 provider 由 model.pool 檢查
+    base_url_explicit: bool = False     # OPENAI_BASE_URL 有設；雲端 provider 不採用它，只用來在啟動時說明它被略過
+    base_url_from_flag: bool = False    # 位址來自 --base-url 旗標：雲端 provider 只認這個（settings 存的位址多半是本機服務）
+    provider_from_settings: bool = False   # provider 來自 settings（/config set provider）而不是 AGENT_PROVIDER
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -337,6 +352,8 @@ class Config:
             base_url=base_url,
             api_key=api_key,
             model=env_str("AGENT_MODEL"),
+            provider=env_str("AGENT_PROVIDER", LOCAL_PROVIDER).lower(),
+            base_url_explicit=bool(env_str("OPENAI_BASE_URL")),
             temperature=env_float("AGENT_TEMPERATURE", 0.0),
             mode=env_str("AGENT_MODE", "default"),
             workdir=Path(env_str("AGENT_WORKDIR", os.getcwd())).expanduser().resolve(),
@@ -393,7 +410,8 @@ def env_explicit_profile_fields() -> set[str]:
 
 
 def apply_model_profile(cfg: "Config", requested: str, explicit: set[str]) -> None:
-    cfg.model_profile = resolve_model_profile(requested, cfg.base_url, cfg.api_key, cfg.model)
+    cfg.model_profile = resolve_model_profile(requested, cfg.base_url, cfg.api_key, cfg.model,
+                                              provider=getattr(cfg, "provider", ""))
     for field, row in PROFILE_REGISTRY.items():
         if field not in explicit:
             setattr(cfg, field, row.local if cfg.model_profile == "local" else row.frontier)
@@ -469,6 +487,8 @@ class ConfigSpec:
             return normalize_base_url(val)
         if self.key == "permission_mode":
             return normalize_mode(val)
+        if self.key == "provider":
+            val = val.lower()
         if self.choices and val not in self.choices:
             raise ValueError(f"{self.key} 必須是 {', '.join(self.choices)} 之一，收到 {val!r}")
         return val
@@ -498,6 +518,8 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("model", "str", "主模型名稱（留空＝向伺服器自動偵測）"),
     _spec("base_url", "str", "OpenAI 相容端點位址（只填主機:埠會自動補 /v1）", allow_empty=False),
     _spec("api_key", "str", "端點 API key", secret=True),
+    _spec("provider", "str", "模型供應商：openai（本機或 OpenAI 相容端點）、anthropic、gemini、codex（下次啟動生效）",
+          choices=PROVIDER_NAMES),
     _spec("temperature", "float", "取樣溫度", min_value=0.0, max_value=2.0),
     _spec("top_p", "float", "nucleus 取樣機率門檻（留空＝伺服器預設）", min_value=0.0, max_value=1.0, optional=True),
     _spec("top_k", "int", "只從機率最高的 k 個 token 取樣（0＝停用；留空＝伺服器預設）", min_value=0, optional=True),

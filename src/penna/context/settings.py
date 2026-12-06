@@ -17,7 +17,8 @@ Scope = Literal["user", "project", "local"]
 SCOPES: tuple[str, ...] = ("user", "project", "local")
 UNTRUSTED_SCOPES: tuple[str, ...] = ("project", "local")
 _MODEL_BLOCK_KEYS = {"model": ("name", "model"), "base_url": ("base_url", "baseUrl", "url", "ip", "host", "port"),
-                     "api_key": ("api_key", "apiKey"), "context_tokens": ("context_tokens", "contextTokens")}
+                     "api_key": ("api_key", "apiKey"), "context_tokens": ("context_tokens", "contextTokens"),
+                     "provider": ("provider",)}
 
 
 def settings_files(workdir: Path, home: Path | None = None) -> list[Path]:
@@ -38,6 +39,7 @@ class ModelSettings:
     api_key: str = ""
     model: str = ""
     context_tokens: int = 0
+    provider: str = ""
 
 
 @dataclass(frozen=True)
@@ -179,6 +181,9 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
     if m_name:
         s.model.model = str(m_name).strip()
         s.config_scopes["model"] = scope
+    if str(model_block.get("provider") or "").strip():
+        s.model.provider = str(model_block["provider"]).strip().lower()
+        s.config_scopes["provider"] = scope
     _read_config_block(s, data.get("config"), path, scope)
     raw_models = data.get("models")
     models_block = raw_models if isinstance(raw_models, dict) else {}
@@ -216,7 +221,7 @@ def _read_json(path: Path) -> Any:
 _URL_KEYS = ("base_url", "baseUrl", "url", "ip", "host")
 _KEY_KEYS = ("api_key", "apiKey")
 _NAME_KEYS = ("name", "model")
-_CONFIG_ENDPOINT_KEYS = ("base_url", "api_key", "model")
+_CONFIG_ENDPOINT_KEYS = ("base_url", "api_key", "model", "provider")
 DETAIL_MAX_CHARS = 120
 
 
@@ -329,7 +334,7 @@ def _strip_project_risks(data: dict[str, Any], path: Path) -> tuple[dict[str, An
     elif isinstance(safe.get("model"), dict):
         block = dict(safe["model"])
         block.pop("port", None)
-        safe["model"] = _strip_endpoint(block, source, items, (*_URL_KEYS, *_KEY_KEYS, *_NAME_KEYS))
+        safe["model"] = _strip_endpoint(block, source, items, (*_URL_KEYS, *_KEY_KEYS, *_NAME_KEYS, "provider"))
     if isinstance(safe.get("config"), dict):
         safe["config"] = _strip_endpoint(safe["config"], source, items, _CONFIG_ENDPOINT_KEYS)
     if isinstance(safe.get("models"), dict):
@@ -441,7 +446,8 @@ def add_local_allow(path: Path, rules: list[str]) -> bool:
 
 
 def save_local_model_settings(path: Path, *, base_url: str | None = None, api_key: str | None = None,
-                              model: str | None = None, context_tokens: int | None = None) -> bool:
+                              model: str | None = None, context_tokens: int | None = None,
+                              provider: str | None = None) -> bool:
     from ..context.config import normalize_base_url
 
     def _mutate(data: dict[str, Any]) -> bool:
@@ -461,6 +467,9 @@ def save_local_model_settings(path: Path, *, base_url: str | None = None, api_ke
             changed = True
         if context_tokens is not None and context_tokens > 0:
             block["context_tokens"] = int(context_tokens)
+            changed = True
+        if provider is not None:
+            block["provider"] = provider.strip().lower()
             changed = True
         return changed
     return _write_local_json(path, _mutate)
@@ -526,6 +535,9 @@ def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
                     _pop(data, _MODEL_BLOCK_KEYS[key])
             if data.get("model") == {}:
                 del data["model"]
+            _pop(data.get("config"), (key,))            # 手寫在 config 區塊的同名鍵啟動時也會生效
+            if data.get("config") == {}:
+                del data["config"]
         elif key == "permission_mode":
             _pop(data.get("permissions"), ("defaultMode",))
         else:

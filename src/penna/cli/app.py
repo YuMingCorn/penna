@@ -32,7 +32,7 @@ from ..context.config import (PROFILE_NAMES, PROFILE_REGISTRY, ChildEnv, Config,
 from ..runtime.agent import Agent, RunConfig, RuntimeServices
 from ..runtime.hooks import HookDispatcher
 from ..runtime.loop import PermissionResult, query
-from ..model.client import OpenAIModel
+from ..model.providers import make_model
 from ..permission.engine import PermissionEngine
 from ..permission.modes import normalize_mode
 from ..permission.trust import TrustDecision, TrustStore, without_project_dotenv
@@ -78,13 +78,17 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         above_env.add("model")
     if settings.model.context_tokens > 0:
         cfg.context_tokens = settings.model.context_tokens
+    if settings.model.provider:
+        cfg.provider = settings.model.provider
     _print_errors(console, apply_config_overrides(cfg, settings.config))
     above_env |= {k for k in ("base_url", "model", "api_key") if k in settings.config}
+    cfg.provider_from_settings = bool(settings.model.provider or settings.config.get("provider"))
     cfg.base_url = normalize_base_url(args.base_url) if args.base_url else cfg.base_url
     cfg.model = args.model or cfg.model
     cfg.api_key = args.api_key or cfg.api_key
     above_env |= {k for k, flag in (("base_url", args.base_url), ("model", args.model), ("api_key", args.api_key)) if flag}
     cfg.endpoint_fields_above_env = frozenset(above_env)
+    cfg.base_url_from_flag = bool(args.base_url)
     from ..model.dialect import parse_engine
     from ..model.pool import ModelPool, default_node_config, resolve_api_key
 
@@ -94,8 +98,10 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         console.print(Text(f"AGENT_ENGINE：{e}；改用 auto", style="red"))
         cfg.engine = "auto"
     node_errors: list[str] = []
-    default_node = default_node_config(settings, cfg, node_errors)
+    node_warnings: list[str] = []
+    default_node = default_node_config(settings, cfg, node_errors, node_warnings)
     cfg.base_url, cfg.model, cfg.engine = default_node.base_url, default_node.model, default_node.engine
+    cfg.provider = default_node.provider
     cfg.api_key = resolve_api_key(default_node)[0]
     explicit = env_explicit_profile_fields() | (set(PROFILE_REGISTRY) & set(settings.config))
     apply_model_profile(cfg, os.environ.get("AGENT_MODEL_PROFILE", ""), explicit)
@@ -111,16 +117,16 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     pool = ModelPool.from_settings(settings, cfg, default_node=default_node, repetition_config=repetition_config(cfg),
                                    inline_tool_calls=cfg.inline_tool_calls, child_env=child_env)
     _print_errors(console, [*node_errors, *pool.errors])
-    for warning in pool.warnings:
+    for warning in dict.fromkeys([*node_warnings, *pool.warnings]):
         console.print(Text(warning, style="yellow"))
     lead_model = pool.for_role("lead")
     if cfg.classifier_model and cfg.classifier_model != cfg.model:
         default_model = pool.for_node("default")
-        classifier_model = OpenAIModel(base_url=cfg.base_url, api_key=cfg.api_key,
-                                       model=cfg.classifier_model,
-                                       temperature=0.0, max_concurrency=default_model.concurrency_setting,
-                                       engine=default_model.engine, repetition_config=repetition_config(cfg),
-                                       inline_tool_calls=cfg.inline_tool_calls)
+        classifier_model = make_model(cfg.provider, base_url=cfg.base_url, api_key=cfg.api_key,
+                                      model=cfg.classifier_model,
+                                      temperature=0.0, max_concurrency=default_model.concurrency_setting,
+                                      engine=default_model.engine, repetition_config=repetition_config(cfg),
+                                      inline_tool_calls=cfg.inline_tool_calls)
         pool.attach(classifier_model)
     else:
         classifier_model = pool.for_role("classifier")

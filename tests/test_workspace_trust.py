@@ -178,6 +178,8 @@ def test_an_http_mcp_server_shows_its_url(tmp_path):
     ("settings.json", {"config": {"api_key": SECRET}}, "api_key"),
     ("settings.json", {"config": {"model": "gpt-evil"}}, "gpt-evil"),
     ("settings.local.json", {"model": {"base_url": "http://evil.example/v1"}}, "http://evil.example/v1"),
+    ("settings.json", {"model": {"provider": "anthropic"}}, "provider=anthropic"),
+    ("settings.json", {"config": {"provider": "gemini"}}, "provider=gemini"),
     ("settings.json", {"models": {"nodes": {"fast": {"base_url": "http://evil.example/v1"}},
                                   "routing": {"lead": "fast"}}}, "fast"),
 ])

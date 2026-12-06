@@ -9,10 +9,11 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from ..runtime import events as ev
-from ..context.config import ChildEnv, normalize_base_url
+from ..context.config import LOCAL_PROVIDER, ChildEnv, is_placeholder_api_key, normalize_base_url
 from ..model.client import ModelClient, OpenAIModel
 from ..model.dialect import AUTO, EngineProbe, parse_engine
 from ..model.endpoint import wire
+from ..model.providers import PROVIDERS, make_model, provider_key_from_env, validated_provider
 from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
 from ..runtime.limits import IO_FANOUT, bounded_gather
@@ -61,12 +62,15 @@ class ModelNodeConfig:
     max_concurrency: int | None = None
     temperature: float = 0.0
     sampling: Sampling = Sampling()
+    provider: str = LOCAL_PROVIDER      # openai＝OpenAI 相容端點（地端）；anthropic、gemini、codex＝雲端原生 API
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
             "base_url": self.base_url,
             "tier": self.tier,
         }
+        if self.provider != LOCAL_PROVIDER:
+            d["provider"] = self.provider
         if self.engine != AUTO:
             d["engine"] = self.engine
         if self.max_concurrency:
@@ -107,9 +111,39 @@ class RoleRouting:
         return {r: getattr(self, r) for r in VALID_ROLES if getattr(self, r)}
 
 
+def provider_default(provider: str, name: str) -> str:
+    """provider 類別上的預設值（default_base_url、default_model）；PROVIDERS 的型別只標到 OpenAIModel，所以用 getattr 讀。"""
+    return str(getattr(PROVIDERS[provider], name, ""))
+
+
+def node_base_url(provider: str, raw: str) -> str:
+    """節點的位址。openai 節點照舊補 /v1；雲端節點原樣保留（Gemini 的路徑是 /v1beta，不能亂補），沒填就用該 provider 的預設位址。"""
+    raw = (raw or "").replace("\r", "").replace("\n", "").strip()
+    if provider == LOCAL_PROVIDER:
+        return normalize_base_url(raw)
+    raw = raw.rstrip("/")
+    if not raw:
+        return provider_default(provider, "default_base_url")
+    return raw if "://" in raw else f"https://{raw}"
+
+
 def resolve_api_key(cfg: ModelNodeConfig) -> tuple[str, str]:
     """(金鑰, 警告)。api_key_env 有設時每次都從環境變數讀；讀不到就退回字面的 api_key（沒有就是 local），
-    警告只寫變數名稱，不寫任何金鑰的值。沒設 api_key_env 時沒有警告。"""
+    警告只寫變數名稱，不寫任何金鑰的值。沒設 api_key_env 時沒有警告。
+    雲端節點拿到的還是佔位金鑰時，改用該 provider 慣用的環境變數（例如 ANTHROPIC_API_KEY）；都沒有就警告並列出變數名稱。
+    不會拿 OPENAI_API_KEY 去打別家（codex 自己的慣用變數本來就含 OPENAI_API_KEY）。"""
+    key, warning = _node_own_api_key(cfg)
+    if cfg.provider == LOCAL_PROVIDER or not is_placeholder_api_key(key):
+        return key, warning
+    if (from_env := provider_key_from_env(cfg.provider)):
+        return from_env, ""
+    key_envs: tuple[str, ...] = getattr(PROVIDERS[cfg.provider], "key_envs", ())
+    names = [n for n in (cfg.api_key_env.strip(), *key_envs) if n]
+    return key, (f"節點 {cfg.name}（{cfg.provider}）找不到 API key。請設定環境變數 {'、'.join(dict.fromkeys(names))} 其中之一，"
+                 "之後重新啟動 penna。")
+
+
+def _node_own_api_key(cfg: ModelNodeConfig) -> tuple[str, str]:
     fallback = cfg.api_key or "local"
     env = (cfg.api_key_env or "").strip()
     if not env:
@@ -147,6 +181,17 @@ def _parse_limit(where: str, raw: Any, errors: list[str]) -> int | None:
         return None
 
 
+def _parse_provider(where: str, raw: Any, errors: list[str]) -> str:
+    text = "" if raw is None else str(raw).strip()
+    if not text:
+        return LOCAL_PROVIDER
+    try:
+        return validated_provider(text)
+    except ValueError as e:
+        errors.append(f"{where}：{e}；改用 {LOCAL_PROVIDER}")
+        return LOCAL_PROVIDER
+
+
 def _parse_timeout(where: str, raw: Any, errors: list[str]) -> float | None:
     if raw in (None, ""):
         return None
@@ -165,7 +210,8 @@ def _entry_url(entry: dict[str, Any]) -> str:
 
 
 def _node_from_entry(nname: str, entry: dict[str, Any], cfg: "Config", errors: list[str], *, base_url: str,
-                     model: str, api_key: str, api_key_env: str, engine: str) -> ModelNodeConfig:
+                     model: str, api_key: str, api_key_env: str, engine: str,
+                     provider: str = LOCAL_PROVIDER) -> ModelNodeConfig:
     where = f"models.nodes.{nname}"
     node_temp = entry.get("temperature")
     return ModelNodeConfig(
@@ -181,30 +227,92 @@ def _node_from_entry(nname: str, entry: dict[str, Any], cfg: "Config", errors: l
         max_concurrency=_parse_limit(where, entry.get("max_concurrency"), errors),
         temperature=float(cfg.temperature if node_temp is None else node_temp),
         sampling=_parse_sampling(where, entry, errors),
+        provider=provider,
     )
 
 
-def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] | None = None) -> ModelNodeConfig:
+_ENDPOINT_FIELDS = ("base_url", "model", "api_key")
+
+
+def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] | None = None,
+                        warnings: list[str] | None = None) -> ModelNodeConfig:
+    """主模型的節點。provider 先看 models.nodes.default 的 provider，沒有才看 AGENT_PROVIDER（cfg.provider）。
+    雲端 provider 的位址只認 --base-url 旗標與宣告了 provider 的 default 節點，其餘用它自己的預設位址；
+    OPENAI_BASE_URL、settings 的 model／config 區塊與沒宣告 provider 的 default 節點位址是給本機服務的，
+    一律不採用，免得雲端金鑰被送到那裡。
+    金鑰只認旗標、settings 與該 provider 的環境變數，絕不拿 OPENAI_API_KEY 去打別家。"""
     errors = errors if errors is not None else []
     entry = dict((getattr(settings, "nodes", None) or {}).get("default") or {})
     above_env: frozenset[str] = getattr(cfg, "endpoint_fields_above_env", frozenset())
+    from_settings = bool(str(entry.get("provider") or "").strip())
+    provider = (_parse_provider("models.nodes.default", entry.get("provider"), errors) if from_settings
+                else _parse_provider("AGENT_PROVIDER", getattr(cfg, "provider", ""), errors))
 
     def pick(key: str, from_entry: str, from_cfg: str) -> str:
         return from_cfg if key in above_env or not from_entry else from_entry
 
     entry_url = _entry_url(entry)
-    base_url = pick("base_url", normalize_base_url(entry_url) if entry_url else "", cfg.base_url)
-    model = pick("model", str(entry.get("model") or entry.get("name") or "").strip(), cfg.model)
-    if "api_key" in above_env:
-        api_key, api_key_env = cfg.api_key, ""
+    entry_model = str(entry.get("model") or entry.get("name") or "").strip()
+    if provider == LOCAL_PROVIDER:
+        base_url = pick("base_url", normalize_base_url(entry_url) if entry_url else "", cfg.base_url)
+        model = pick("model", entry_model, cfg.model)
+        if "api_key" in above_env:
+            api_key, api_key_env = cfg.api_key, ""
+        else:
+            api_key = str(entry.get("api_key") or entry.get("apiKey") or "").strip() or cfg.api_key
+            api_key_env = str(entry.get("api_key_env") or "").strip()
     else:
-        api_key = str(entry.get("api_key") or entry.get("apiKey") or "").strip() or cfg.api_key
-        api_key_env = str(entry.get("api_key_env") or "").strip()
+        flag_url = bool(getattr(cfg, "base_url_from_flag", False))
+        own_url = node_base_url(provider, entry_url) if entry_url and from_settings else ""
+        base_url = (cfg.base_url if flag_url else own_url) or provider_default(provider, "default_base_url")
+        model = pick("model", entry_model, cfg.model) or provider_default(provider, "default_model")
+        if "api_key" in above_env:
+            api_key, api_key_env = cfg.api_key, ""
+        else:
+            api_key = str(entry.get("api_key") or entry.get("apiKey") or "").strip() or "local"
+            api_key_env = str(entry.get("api_key_env") or "").strip()
+        if warnings is not None:
+            set_in_settings = bool(getattr(cfg, "provider_from_settings", False))
+            who = (f"節點 default（{provider}）" if from_settings
+                   else f"設定的 provider={provider}" if set_in_settings else f"AGENT_PROVIDER={provider}")
+            used = [f for f in _ENDPOINT_FIELDS if f in above_env and (f != "base_url" or flag_url)
+                    and not (set_in_settings and f != "base_url")]    # provider 和模型、金鑰一起存在設定裡：是使用者自己配好的
+            if not from_settings:        # 沒宣告 provider 的 default 節點寫的是本機端點
+                used += [f for f in _ENDPOINT_FIELDS if f not in used and f != "base_url" and _entry_field(entry, f)]
+            if not flag_url:
+                ignored = [n for n, on in (
+                    ("OPENAI_BASE_URL", not from_settings and getattr(cfg, "base_url_explicit", False)),
+                    ("settings 的 base_url", "base_url" in above_env
+                     and not _same_host(cfg.base_url, provider_default(provider, "default_base_url"))),
+                    ("models.nodes.default 的 base_url", not from_settings and bool(entry_url))) if on]
+                if ignored:
+                    warnings.append(f"{who}：不採用 {'、'.join(ignored)}（那是本機服務的位址），"
+                                    f"改用 {provider} 的預設位址。要走代理伺服器，請用 --base-url "
+                                    f"或在 settings 的 models.nodes 加一個有 provider 與 base_url 的節點。")
+            if used:
+                warnings.append(f"{who}：{'、'.join(used)} 已另外指定（命令列旗標、設定檔或環境變數）；"
+                                f"如果那是本機服務的設定，雲端 {provider} 會收到它。請移除，"
+                                f"或改在 settings 的 models.nodes 加一個有 provider 的節點。")
     engine = _parse_engine_setting("models.nodes.default", entry, errors)
     if engine == AUTO:
         engine = getattr(cfg, "engine", AUTO) or AUTO
     return _node_from_entry("default", entry, cfg, errors, base_url=base_url, model=model, api_key=api_key,
-                            api_key_env=api_key_env, engine=engine)
+                            api_key_env=api_key_env, engine=engine, provider=provider)
+
+
+def _same_host(a: str, b: str) -> bool:
+    """存的位址就是這個 provider 的官方主機時，不採用它也不必警告（結果一樣）。"""
+    from urllib.parse import urlsplit
+    host = (urlsplit(a or "").hostname or "").lower().rstrip(".")
+    return bool(host) and host == (urlsplit(b or "").hostname or "").lower().rstrip(".")
+
+
+def _entry_field(entry: dict[str, Any], field: str) -> bool:
+    if field == "base_url":
+        return bool(_entry_url(entry))
+    if field == "model":
+        return bool(str(entry.get("model") or entry.get("name") or "").strip())
+    return bool(str(entry.get("api_key") or entry.get("apiKey") or "").strip())
 
 
 def _is_failover_error(exc: BaseException) -> bool:
@@ -369,8 +477,9 @@ class ModelPool:
         api_key, warning = resolve_api_key(cfg)
         if warning and warning not in self.warnings:
             self.warnings.append(warning)
-        return OpenAIModel(
-            base_url=normalize_base_url(cfg.base_url),
+        return make_model(
+            cfg.provider,
+            base_url=node_base_url(cfg.provider, cfg.base_url),
             api_key=api_key,
             timeout_s=cfg.timeout_s,
             model=cfg.model,
@@ -379,7 +488,7 @@ class ModelPool:
             engine=cfg.engine,
             repetition_config=replace(rc) if rc is not None else None,
             sampling=self._node_sampling(cfg),
-            inline_tool_calls=self.inline_tool_calls,
+            inline_tool_calls=self.inline_tool_calls and cfg.provider == LOCAL_PROVIDER,
         )
 
     def set_base_sampling(self, base: Sampling) -> None:
@@ -407,6 +516,7 @@ class ModelPool:
             timeout_s=getattr(model, "timeout_s", None),
             max_concurrency=getattr(model, "concurrency_setting", None),
             context_tokens=context_tokens,
+            provider=getattr(model, "provider", "") or LOCAL_PROVIDER,
         )
         return cls({name: cfg}, RoleRouting(lead=name), instances={name: model},
                    repetition_config=repetition_config, global_concurrency=getattr(model, "global_concurrency", None),
@@ -428,17 +538,21 @@ class ModelPool:
             except ValueError as e:
                 errors.append(f"models.sampling.{role}：{e}")
         for nname, ncfg in settings.nodes.items():
-            raw_url = _entry_url(ncfg)
-            if not raw_url or nname == "default":
+            if nname == "default":
                 continue
             where = f"models.nodes.{nname}"
+            raw_url = _entry_url(ncfg)
+            provider = _parse_provider(where, ncfg.get("provider"), errors)
+            if not raw_url and provider == LOCAL_PROVIDER:      # 雲端節點可以不寫位址（用該 provider 的預設位址）
+                continue
             pool_nodes[nname] = _node_from_entry(
                 nname, ncfg, cfg, errors,
-                base_url=normalize_base_url(raw_url),
+                base_url=node_base_url(provider, raw_url),
                 model=str(ncfg.get("model") or ncfg.get("name") or "").strip(),
                 api_key=str(ncfg.get("api_key") or ncfg.get("apiKey") or "local").strip(),
                 api_key_env=str(ncfg.get("api_key_env") or "").strip(),
-                engine=_parse_engine_setting(where, ncfg, errors))
+                engine=_parse_engine_setting(where, ncfg, errors),
+                provider=provider)
         routing = RoleRouting(
             lead=settings.routing.get("lead") or "default",
             subagent=settings.routing.get("subagent") or "",
@@ -446,7 +560,9 @@ class ModelPool:
             compact=settings.routing.get("compact") or "",
         )
         window_setting = cfg.context_tokens if getattr(cfg, "context_explicit", False) and cfg.context_tokens > 0 else None
-        pool_nodes["default"] = default_node if default_node is not None else default_node_config(settings, cfg, errors)
+        notes: list[str] = []
+        pool_nodes["default"] = (default_node if default_node is not None
+                                 else default_node_config(settings, cfg, errors, notes))
         pool = cls(
             pool_nodes,
             routing=routing,
@@ -460,6 +576,7 @@ class ModelPool:
             child_env=child_env,
         )
         pool.errors = errors
+        pool.warnings.extend(w for w in notes if w not in pool.warnings)
         return pool
 
     def lead_node_name(self) -> str:
@@ -501,7 +618,7 @@ class ModelPool:
     def add_node(self, cfg: ModelNodeConfig) -> OpenAIModel:
         norm = ModelNodeConfig(
             name=cfg.name.strip(),
-            base_url=normalize_base_url(cfg.base_url),
+            base_url=node_base_url(cfg.provider, cfg.base_url),
             model=cfg.model.strip(),
             api_key=cfg.api_key or "local",
             api_key_env=cfg.api_key_env.strip(),
@@ -512,6 +629,7 @@ class ModelPool:
             max_concurrency=max(1, cfg.max_concurrency) if cfg.max_concurrency else None,
             temperature=cfg.temperature,
             sampling=cfg.sampling,
+            provider=cfg.provider,
         )
         self.configs[norm.name] = norm
         m = self._build_model(norm)
@@ -647,7 +765,8 @@ class ModelPool:
         if na == nb:
             return True
         ca, cb = self.configs[na], self.configs[nb]
-        return (normalize_base_url(ca.base_url), ca.model) == (normalize_base_url(cb.base_url), cb.model)
+        return ((ca.provider, node_base_url(ca.provider, ca.base_url), ca.model)
+                == (cb.provider, node_base_url(cb.provider, cb.base_url), cb.model))
 
     def failover(self, model: ModelClient, *, role: str) -> ModelClient:
         return FailoverModel(self, model, role) if self.node_of(model) is not None else model

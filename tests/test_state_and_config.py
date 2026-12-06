@@ -281,7 +281,7 @@ async def test_an_interrupted_request_leaves_nothing_running_in_the_store(work):
 # ---------------------------------------------------------------------------
 
 EXPECTED_KEYS = {
-    "model", "base_url", "api_key", "temperature", "max_turns", "max_query_tokens", "context_tokens",
+    "model", "base_url", "api_key", "provider", "temperature", "max_turns", "max_query_tokens", "context_tokens",
     "compact_keep_recent", "compact_threshold", "compact_clear_ratio", "language", "permission_mode",
     "repetition_guard", "repetition_max_repeats", "repetition_max_chars", "browser",
     "history_size", "worktrees", "classifier_model", "profile", "trace_dir",
@@ -290,7 +290,7 @@ EXPECTED_KEYS = {
 
 
 def test_config_specs_registry_maps_to_config_fields():
-    assert set(CONFIG_SPECS) == EXPECTED_KEYS and len(CONFIG_SPECS) == 29
+    assert set(CONFIG_SPECS) == EXPECTED_KEYS and len(CONFIG_SPECS) == 30
     cfg = Config.from_env()
     for key, spec in CONFIG_SPECS.items():
         assert spec.key == key and spec.description
