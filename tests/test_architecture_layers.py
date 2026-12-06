@@ -58,7 +58,6 @@ RUNTIME_MODULE_CYCLES = (
     frozenset({"cli.input_layer", "cli.steering"}),
     frozenset({"context.config", "context.memory", "context.project", "context.settings", "permission.engine",
                "tools.base", "tools.web"}),
-    frozenset({"runtime.agent", "runtime.loop", "task.subagent"}),
 )
 
 CYCLE_DODGING_DEFERRALS = frozenset({

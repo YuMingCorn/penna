@@ -14,13 +14,13 @@ from ..context.session import Session
 from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error
 from ..model.dialect import WindowFact
 from ..runtime import events as ev
-from ..runtime.agent import Agent
 from ..runtime.executor import (CallBreaker, EventQueue, Forwarded, PermissionResult, StreamingToolExecutor,
                                 ToolCallState, _workdir_relative_path)
 from ..runtime.hooks import HookOrigin, ask_model
 from ..runtime.trace import engine_label, model_label, trace_stream, traced
 
 if TYPE_CHECKING:
+    from ..runtime.agent import Agent
     from ..task.runner import TaskRecord
     from ..tools.bash import JobNotice
 
