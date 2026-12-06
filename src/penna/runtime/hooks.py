@@ -25,6 +25,8 @@ settings.json 的格式（結構與 Claude Code 相同，事件名稱只接受�
   http     POST payload JSON；2xx 的本文照 command 的 stdout 規則解析，其他狀態碼是不擋下的錯誤。
   prompt   單次 LLM 判斷（不會多輪、不會呼叫工具、不會派生 agent），由 HookDispatcher.prompt_runner 執行。
   python   程式內部註冊的函式（add），例如任務提醒、編輯後檢查；不能從設定檔載入。
+           回傳 HookOutcome 照欄位處理；回傳非空字串，before_tool 當作擋下的理由、on_stop 當作讓模型續行的提示，
+           其他事件當作額外上下文；回傳 None 或空字串沒有效果。
 每個 hook 都有逾時：command／http 最多 TIMEOUT_CAP 秒，prompt 最多 PROMPT_TIMEOUT_CAP 秒。
 一個事件最多 MAX_HOOKS_PER_EVENT 個設定檔 hook（command／http／prompt）；程式內部註冊的 python hook 數量固定，不計入。
 同一事件符合 matcher 的 hooks 並行執行，結果依註冊順序合併。
@@ -58,6 +60,8 @@ HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_er
 HOOK_EVENTS: tuple[HookEvent, ...] = ("before_tool", "after_tool", "after_edit", "on_stop", "on_error",
                                       "on_permission_denied")
 _EVENT_BY_NAME: dict[str, HookEvent] = {e: e for e in HOOK_EVENTS}
+# Python hook 回傳純字串時，這些事件把它當作擋下的理由（等同 HookOutcome(block=True, reason=...)）；其餘事件是額外上下文
+STRING_BLOCKS = frozenset({"before_tool", "on_stop"})
 TOOL_EVENTS = frozenset({"before_tool", "after_tool", "after_edit", "on_error", "on_permission_denied"})
 REQUIRED_FIELD = {"command": "command", "prompt": "prompt", "http": "url"}
 HOOK_TYPES = tuple(REQUIRED_FIELD)
@@ -292,12 +296,14 @@ def hook_prompt(template: str, payload: dict[str, Any]) -> str:
     return f"{text}\n\n<hook-input>\n{json.dumps(payload, ensure_ascii=False)}\n</hook-input>"
 
 
-def _coerce(result: Any) -> HookOutcome:
+def _coerce(event: str, result: Any) -> HookOutcome:
     if result is None:
         return HookOutcome()
     if isinstance(result, HookOutcome):
         return result
     if isinstance(result, str):
+        if result and event in STRING_BLOCKS:
+            return HookOutcome(block=True, reason=result)
         return HookOutcome(additional_context=result)
     raise TypeError(f"Python hook 必須回傳 None、str 或 HookOutcome，收到 {type(result).__name__}")
 
@@ -332,7 +338,8 @@ class HookDispatcher:
 
     def add(self, event: HookEvent, func: Func, matcher: str = "", name: str = "",
             timeout: int = DEFAULT_TIMEOUT) -> HookSpec:
-        """註冊程式內部的 Python hook。func(payload) 回傳 None、字串（額外上下文）或 HookOutcome。"""
+        """註冊程式內部的 Python hook。func(payload) 回傳 None、字串或 HookOutcome。
+        非空字串：before_tool 擋下（字串是理由）、on_stop 讓模型續行（字串是提示）、其他事件是額外上下文。"""
         if event not in HOOK_EVENTS:
             raise ValueError(f"unknown hook event {event!r}; choose from {', '.join(HOOK_EVENTS)}")
         return self._register(HookSpec(event, matcher, func=func, timeout=min(timeout, TIMEOUT_CAP),
@@ -551,7 +558,7 @@ async def _run_python(manager: HookDispatcher, spec: HookSpec,
         await _call_in_daemon_thread(spec.func, payload, spec.timeout)
     if inspect.isawaitable(res):
         res = await asyncio.wait_for(res, max(0.0, deadline - time.monotonic()))
-    return _coerce(res), 0
+    return _coerce(spec.event, res), 0
 
 
 async def ask_model(model: Any, prompt: str, on_usage: Callable[[ev.Usage], None] | None = None) -> str:

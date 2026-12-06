@@ -281,7 +281,9 @@ office 類型不載入寫程式用的任務清單與 worktree 工具，而且每
 - `prompt`：請模型判斷一次（只呼叫一次模型，不呼叫工具、不派生 agent），和其他模型呼叫一樣有備援節點。
 
 其他類型會在啟動時顯示錯誤。每個 hook 都有逾時：預設 60 秒，`command`／`http` 最多 600 秒，`prompt` 最多 60 秒。一個事件最多 16 個設定檔 hook；符合 matcher 的 hooks 並行執行。
-程式介面可用 `agent.services.hooks.add("before_tool", func, matcher="Bash")` 註冊 Python hook。
+程式介面可用 `agent.services.hooks.add("before_tool", func, matcher="Bash")` 註冊 Python hook。函式可回傳 `None`、字串或 `HookOutcome`：`HookOutcome` 照欄位處理；`before_tool` 回傳非空字串會擋下這次呼叫（字串是模型看到的理由），`on_stop` 回傳非空字串會讓模型再多跑一輪（字串是給模型的提示），其他事件的字串是附加的上下文；`None` 或空字串沒有效果。
+
+> 升級說明：以前所有事件的字串都只是額外上下文。現在 `before_tool` 與 `on_stop` 的字串會擋下或續行。要在這兩個事件附上下文又不擋下，改回傳 `HookOutcome(additional_context="...")`。設定檔的 hook 不受影響。
 
 ### 編輯後檢查
 
