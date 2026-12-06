@@ -16,7 +16,7 @@ from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import set_app
 from prompt_toolkit.completion import CompleteEvent, DynamicCompleter
 from prompt_toolkit.document import Document
-from prompt_toolkit.filters import Condition, Never
+from prompt_toolkit.filters import Condition, Never, is_searching
 from prompt_toolkit.formatted_text import ANSI, FormattedText, to_formatted_text
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import (ConditionalContainer, DynamicContainer, Float, FloatContainer, HSplit, Layout, Window,
@@ -68,7 +68,7 @@ HINTS: dict[Focus, tuple[tuple[str, str], ...]] = {
     Focus.MODAL: (("Esc", " 關閉"),),
     Focus.SEARCH: (("Ctrl-R", " 上一筆"), ("Enter", " 選用"), ("Ctrl-G", " 取消")),
     Focus.APPROVAL: (("Enter", " 確認"), ("Esc", " 取消"), _SCROLL),
-    Focus.AUTOCOMPLETE: (("Tab", " 下一個"), ("↑/↓", " 選擇"), ("Enter", " 送出")),
+    Focus.AUTOCOMPLETE: (),     # 補全選單浮在游標下方、蓋住這一列：選單本身就是提示，這一列留白免得混在一起
     Focus.RUNNING: (("Enter", " 排隊"), ("↑", " 取回"), _SCROLL, ("Ctrl-C", " 中斷")),
     Focus.COMPOSER: (("Enter", " 送出"), ("Alt+Enter", " 換行"), _SCROLL, ("Shift+Tab", " 模式"), ("Ctrl-D", " 離開")),
 }
@@ -988,7 +988,7 @@ class FullScreen:
         def _to_bottom(event):
             self.scroll_to_bottom()
 
-        @kb.add("c-c", filter=~at(Focus.SEARCH))
+        @kb.add("c-c", filter=~is_searching)
         def _ctrl_c(event):
             buf = self.input_area.buffer
             if self.question is not None:
@@ -1172,7 +1172,9 @@ class FullScreen:
                 raise EOFError
             buf = self.input_area.buffer
             draft = buf.document
+            notice = self.notice                     # 換掉草稿不是使用者打字，通知留著
             buf.set_document(Document(), bypass_readonly=True)
+            self.notice = notice
             q.future = asyncio.get_running_loop().create_future()
             q.quiet_since = self.clock()
             self.question = q
@@ -1182,7 +1184,9 @@ class FullScreen:
             finally:
                 if self.question is q:
                     self.question = None
+                notice = self.notice
                 buf.set_document(draft, bypass_readonly=True)
+                self.notice = notice
                 self.app.invalidate()
 
     async def open_panel(self, panel: Any) -> bool:

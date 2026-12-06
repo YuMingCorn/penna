@@ -47,8 +47,8 @@ async def test_the_row_under_the_input_lists_the_keys_of_the_current_focus(tmp_p
 
         h.keys("/he")
         await until(lambda: h.screen.focus() is Focus.AUTOCOMPLETE)
-        drawn = "".join(text for _, text in h.screen._hint_fragments())    # 補全選單浮在游標下方，畫面上蓋住這一列
-        assert drawn.strip() == hint_text(Focus.AUTOCOMPLETE)
+        await until(lambda: "/help" in hint_row(h))                        # 選單蓋在提示列上
+        assert hint_row(h).split() == ["/help", "說明"]                    # 只有選單，沒有混進提示字
         h.keys("\x15")                                                     # Ctrl-U 清掉，補全選單跟著關
         await until(lambda: h.screen.focus() is Focus.RUNNING)
 
@@ -75,3 +75,19 @@ async def test_a_notice_takes_the_hint_row_until_the_draft_changes(tmp_path):
         h.keys("x")
         await until(lambda: h.screen.notice == "")
         await until(lambda: hint_row(h).strip() == hint_text(Focus.RUNNING))
+
+
+@pytest.mark.asyncio
+async def test_a_question_swapping_the_draft_out_and_back_keeps_the_notice(tmp_path):
+    async with Harness(tmp_path) as h:
+        h.screen.is_idle = lambda: False
+        h.router.on_interrupt = lambda: True
+        h.keys("草稿")
+        await until(lambda: h.screen.input_area.text == "草稿")
+        h.screen.notice = "已中斷這次請求"
+        task = asyncio.create_task(h.screen.ask_choice("要執行嗎？", [Choice("y", "允許"), Choice("n", "拒絕")]))
+        await until(lambda: h.screen.focus() is Focus.APPROVAL)
+        assert h.screen.notice == "已中斷這次請求"
+        h.keys("n")
+        assert await asyncio.wait_for(task, 5) == "n"
+        assert h.screen.input_area.text == "草稿" and h.screen.notice == "已中斷這次請求"
