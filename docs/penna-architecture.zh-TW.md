@@ -6,7 +6,7 @@
 
 ## 先看這裡
 
-1. penna 是在終端機裡執行的程式助理：它把你的請求送給 OpenAI 相容的模型端點，再依模型的回覆執行工具，例如讀寫檔案、執行 Bash、擷取網頁。
+1. penna 是在終端機裡執行的程式助理：它把你的請求送給 OpenAI 相容的模型端點（或 Anthropic、Gemini、Codex 的原生雲端 API），再依模型的回覆執行工具，例如讀寫檔案、執行 Bash、擷取網頁。
 2. 一次請求是一串型別明確的事件：`src/penna/runtime/loop.py::query` 一輪一輪地呼叫模型、執行模型要的工具，直到模型回答完成或碰到上限。
 3. 每個工具呼叫執行前都會經過 `before_tool` hook 與權限引擎 `src/penna/permission/engine.py::PermissionEngine`；只有判定為「詢問」時才會問你。
 4. 程式碼在 `src/penna/` 下分成八個子套件：`cli`（介面）、`runtime`（請求迴圈）、`model`（模型用戶端與模型池）、`tools`（工具）、`permission`（權限）、`task`（任務與子 agent）、`context`（設定、對話存檔、記憶、壓縮）與 `utils`（不依賴其他子套件的小函式）。

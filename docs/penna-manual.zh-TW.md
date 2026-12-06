@@ -63,13 +63,15 @@ notepad $HOME\.penna\.env
 | `update.exe` | `[來源]` 這次用的更新來源；`--check` 只檢查；`--force` 版本相同也重裝 |
 | `uninstall.exe` | `--dir <資料夾>` 指定安裝資料夾；`--purge` 一併刪除 `~/.penna`；`--yes` 不詢問 |
 
+`update.exe` 換檔中途失敗時，已換好的檔案會還原成舊版，這次才新加的檔案會被移開；有檔案沒能還原時，訊息會列出檔名，重新執行 `update.exe` 即可。
+
 `uninstall.exe` 只刪 penna 裝的檔案。資料夾裡沒有 `install.json` 時，它不刪任何檔案。
 
 怎麼打包與發佈新版，見 README 的「Windows 安裝程式」。
 
 ## 連到推論引擎
 
-penna 只說一種協定：OpenAI 相容的 chat completions（串流加 function calling）。每個人連自己的伺服器，設定都在 `~/.penna/.env`（`penna setup` 建立）。
+地端推論引擎都走同一種協定：OpenAI 相容的 chat completions（串流加 function calling）。Anthropic、Gemini、Codex 的原生雲端 API 不在這一節，見「雲端 provider」。每個人連自己的伺服器，設定都在 `~/.penna/.env`（`penna setup` 建立）。
 三件事一定要對：`OPENAI_BASE_URL` 指到伺服器的 `/v1`、伺服器有開工具呼叫、`AGENT_CONTEXT_TOKENS` 等於伺服器實際的上下文視窗。
 
 | 引擎 | `OPENAI_BASE_URL` | 伺服器端要注意 |
