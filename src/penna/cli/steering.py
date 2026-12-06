@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 
 from rich.text import Text
 
-from .keymap import add_prompt_bindings, install_vt_parser_guard
+from .keymap import ESC_TIMEOUT_S, add_ignore_alt_chords, add_prompt_bindings, install_vt_parser_guard
 from .render import can_print, safe
 
 if TYPE_CHECKING:
@@ -19,8 +19,8 @@ GUARD_S = 0.5
 EMIT_GAP_S = 0.05
 POLL_S = 0.05
 PREVIEW_CHARS = 80
-HINT = "請求執行中 · Enter 排入下一輪 · Ctrl-C 中斷"
-CTRL_D_HINT = "請求還在執行，Ctrl-D 不會結束 penna（Ctrl-C 可中斷這次請求）"
+HINT = "請求執行中 · Enter 排入下一輪 · Esc 中斷"
+CTRL_D_HINT = "請求還在執行，Ctrl-D 不會結束 penna（Esc 或 Ctrl-C 可中斷這次請求）"
 
 _YIELD_KEEP_DRAFT = "\x00yield"
 _INTERRUPT = "\x00interrupt"
@@ -454,6 +454,7 @@ class SteerInput:
             output=r._pt_output,
         )
         session.default_buffer.on_text_changed += lambda _buffer: setattr(self, "hint", "")
+        session.app.timeoutlen = session.app.ttimeoutlen = ESC_TIMEOUT_S   # 單按 Esc 立刻算數，和全螢幕一樣
         return session
 
     def _key_bindings(self) -> Any:
@@ -471,6 +472,15 @@ class SteerInput:
                 event.app.invalidate()
 
         add_prompt_bindings(kb, on_cycle_mode=_cycle_mode)
+        add_ignore_alt_chords(kb)   # 沒綁定的 Alt+鍵不能拆成 Esc（中斷）加那個鍵
+
+        @kb.add("escape")
+        def _escape(event):
+            buf = event.current_buffer
+            if buf.complete_state is not None:
+                buf.cancel_completion()
+            else:
+                event.app.exit(result=_INTERRUPT)
 
         @kb.add("enter", filter=blank)
         def _empty_enter(event):

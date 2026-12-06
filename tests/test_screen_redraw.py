@@ -336,6 +336,7 @@ async def test_key_press_is_drawn_without_waiting_for_the_frame_timer(tmp_path, 
         await until(lambda: any("> x" in r for r in rows(h)), timeout=0.3)
         assert time.monotonic() - sent < 0.3
         assert any("pending" in r for r in rows(h))     # 按鍵這一幀把已寫入的輸出一起畫了
+        await frames.settle(quiet=0.1)                  # 補全和自動建議是非同步的，結果晚到會再畫一幀（機器忙時才看得到）
         before = len(frames)
         await asyncio.sleep(1.0)                        # 原本排好的計時器已經沒有事可做：不再多畫一幀
         assert len(frames) == before

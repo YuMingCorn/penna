@@ -243,6 +243,38 @@ async def test_ctrl_c_in_the_steering_line_interrupts_the_request_and_keeps_the_
 
 
 @pytest.mark.asyncio
+async def test_esc_in_the_steering_line_interrupts_and_keeps_the_draft():
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe)
+        interrupts: list[int] = []
+        router.on_interrupt = lambda: interrupts.append(1) or True
+        async with router.steering():
+            await live(router)
+            await asyncio.sleep(GUARD_S + 0.1)
+            keys(pipe, "草稿")
+            await until(lambda: router.steer_draft == "草稿" or router._steer._session.default_buffer.text == "草稿")
+            keys(pipe, "\x1b")
+            await until(lambda: interrupts)
+            await live(router)
+            assert router._steer._session.default_buffer.text == "草稿" and interrupts == [1]
+
+
+@pytest.mark.asyncio
+async def test_alt_keys_and_arrows_in_the_steering_line_do_not_interrupt():
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe)
+        interrupts: list[int] = []
+        router.on_interrupt = lambda: interrupts.append(1) or True
+        async with router.steering():
+            await live(router)
+            await asyncio.sleep(GUARD_S + 0.1)
+            keys(pipe, "a\x1b[D\x1bx\x1b\rb")                       # ←、沒綁定的 Alt+x、Alt+Enter
+            await until(lambda: router._steer._session.default_buffer.text == "\nba")
+            await asyncio.sleep(0.2)
+            assert interrupts == []
+
+
+@pytest.mark.asyncio
 async def test_ctrl_d_on_an_empty_steering_line_does_not_end_penna_while_a_request_runs():
     """一般提示上 Ctrl-D 會結束 penna；請求還在跑時結束會丟掉這次工作，所以這裡只提示，不結束。"""
     with create_pipe_input() as pipe:

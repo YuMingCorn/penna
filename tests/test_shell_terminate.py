@@ -62,7 +62,7 @@ async def started(code: str, tmp: Path, *names: str):
             break
         await asyncio.sleep(0.05)
     await asyncio.sleep(0.2)
-    return proc, tree, [int((tmp / f"{n}.pid").read_text()) for n in names]
+    return proc, tree, [int((tmp / f"{n}.pid").read_text(encoding="utf-8")) for n in names]
 
 
 def console_signals_work() -> bool:
