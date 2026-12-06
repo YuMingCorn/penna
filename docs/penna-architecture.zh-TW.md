@@ -105,7 +105,7 @@
   5. `after_tool` hook（檔案修改後還有 `after_edit`）。
   6. 產生 `ToolResult` 事件。
 - 負責：同一個呼叫（同工具、同參數）連續失敗 3 次後，`src/penna/runtime/executor.py::CallBreaker` 直接拒絕這個呼叫。這個呼叫成功，或任何一個不是唯讀的呼叫成功，計數就清掉。
-- 工具本身：`src/penna/tools/base.py::ToolRegistry` 存放所有工具；`src/penna/tools/__init__.py::default_tools` 列出內建工具。子 agent 是 `src/penna/task/subagent.py::agent_tool` 建立的 `Agent` 工具。
+- 工具本身：`src/penna/tools/base.py::ToolRegistry` 存放所有工具；`src/penna/tools/__init__.py::default_tools` 列出內建工具。子 agent 是 `src/penna/runtime/subagent.py::agent_tool` 建立的 `Agent` 工具。
 - 交給下一步：`ToolResult` 寫回對話，回到第 5 步的下一輪。
 
 ### 第 8 步：上下文（context）
@@ -135,7 +135,7 @@
 - `tests/test_architecture_layers.py::UPWARD_IMPORT_EXCEPTIONS` 列出所有允許的「往上匯入」（0.0.207 時共 29 筆，其中 15 筆指向 `runtime.events` 或 `runtime.limits`）。新增往上匯入而沒有登記，測試會失敗。
 - `tests/test_architecture_layers.py::test_top_level_imports_never_form_a_module_cycle` 確保模組之間不會出現匯入時的循環。
 
-在函式裡面延後執行的匯入（deferred import）會形成 4 個執行期的模組循環，例如 `runtime.agent`、`runtime.loop`、`task.subagent` 三者。這 4 個循環登記在 `tests/test_architecture_layers.py::RUNTIME_MODULE_CYCLES`；出現第 5 個，`tests/test_architecture_layers.py::test_module_cycles_including_deferred_imports_are_exactly_the_known_clusters` 就會失敗。
+在函式裡面延後執行的匯入（deferred import）會形成 3 個執行期的模組循環，例如 `cli.input_layer`、`cli.steering` 兩者。這 3 個循環登記在 `tests/test_architecture_layers.py::RUNTIME_MODULE_CYCLES`；出現第 4 個，`tests/test_architecture_layers.py::test_module_cycles_including_deferred_imports_are_exactly_the_known_clusters` 就會失敗。
 
 重新計算這些數字：
 
@@ -189,7 +189,7 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 
 - `src/penna/runtime/executor.py`：`StreamingToolExecutor`、`CallBreaker`、`src/penna/runtime/executor.py::PermissionResult`。
 - `src/penna/model/classifier.py`：`PermissionClassifier`。
-- `src/penna/task/subagent.py`：`agent_tool`。
+- `src/penna/runtime/subagent.py`：`agent_tool`。
 - `src/penna/runtime/agent.py`：`Agent`、`src/penna/runtime/agent.py::RunConfig`（不可變的設定；要改就用 `Agent.reconfigure` 換掉整個值）、`RuntimeServices`、`src/penna/runtime/agent.py::AgentScope`（每個 agent 自己的工作目錄、模型、工具、對話存檔與用量）。
 - `src/penna/runtime/loop.py`：`query`、`TurnRunner`。
 
@@ -235,7 +235,7 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 | 改執行上限（時間、並發、深度） | `src/penna/runtime/agent.py::RunConfig`、`src/penna/runtime/agent.py::DEFAULT_TOOL_TIMEOUT_S`、`src/penna/runtime/limits.py::RunLimits` | `tests/test_concurrency_limits.py`、`tests/test_concurrency_bounds.py`、`tests/test_limits.py` |
 | 改記憶的位置或挑選方式 | `src/penna/context/memory.py::resolve_layout`、`src/penna/context/memory.py::select_relevant_memories` | `tests/test_auto_memory.py`、`tests/test_memory_select_switch.py`、`tests/test_props_memory.py` |
 | 改系統提示 | `src/penna/context/prompt.py::static_system_blocks`、`src/penna/context/prompt.py::mode_blocks` | `tests/test_request_prefix.py::test_system_blocks_end_with_deferred_catalog_then_mode_blocks`、`tests/test_profiles.py` |
-| 改子 agent | `src/penna/task/subagent.py::agent_tool`、`src/penna/runtime/agent.py::Agent.spawn_child`、`src/penna/runtime/agent.py::ChildSpec` | `tests/test_p0_task_and_subagent.py`、`tests/test_props_runtime_task.py`、`tests/test_concurrency_limits.py` |
+| 改子 agent | `src/penna/runtime/subagent.py::agent_tool`、`src/penna/runtime/agent.py::Agent.spawn_child`、`src/penna/runtime/agent.py::ChildSpec` | `tests/test_p0_task_and_subagent.py`、`tests/test_props_runtime_task.py`、`tests/test_concurrency_limits.py` |
 | 改 MCP 伺服器的連線 | `src/penna/tools/mcp.py::MCPManager`、`src/penna/tools/mcp.py::MCPClient` | `tests/test_tool_search_and_mcp.py::test_mcp_client_end_to_end`、`tests/test_mcp_process_tree.py` |
 | 改 `penna web` | `src/penna/cli/web.py::WebApp`、`src/penna/cli/web_page.py` | `tests/test_web.py`、`tests/test_web_security.py`、`tests/test_props_cli_web.py` |
 | 改工作區信任檢查 | `src/penna/cli/trust_gate.py::ensure_workspace_trust`、`src/penna/permission/trust.py::scan_workspace_risks`、`src/penna/permission/trust.py::TrustStore` | `tests/test_workspace_trust.py`、`tests/test_trust.py`、`tests/test_props_permission_trust.py` |

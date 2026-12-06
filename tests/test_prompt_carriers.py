@@ -12,7 +12,7 @@ from penna.context.project import ProjectContext
 from penna.runtime import events as ev
 from penna.runtime.loop import query
 from penna.task.store import TaskStore
-from penna.task.subagent import EXCLUDED_TOOLS
+from penna.runtime.subagent import EXCLUDED_TOOLS
 from penna.tools import default_tools
 
 from .agent_factory import make_agent, scoped_engine

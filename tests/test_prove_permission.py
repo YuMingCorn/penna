@@ -9,7 +9,7 @@ import pytest
 
 from penna.permission.engine import MODE_ORDER, MODES
 from penna.task.store import TaskStore
-from penna.task.subagent import PARENT_MODE_WINS, agent_tool, child_permission_mode
+from penna.runtime.subagent import PARENT_MODE_WINS, agent_tool, child_permission_mode
 from penna.tools import default_tools
 from penna.tools.base import Tool
 from penna.tools.tasks import task_tools

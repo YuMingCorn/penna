@@ -350,7 +350,7 @@ class Agent:
         self.scope.tools.add(skill_tool(project))
 
     def enable_subagents(self, max_turns: int = 50) -> None:
-        from ..task.subagent import agent_tool
+        from .subagent import agent_tool
         self.scope.tools.add(agent_tool(max_turns))
 
     def spawn_child(self, name: str, *, model: ModelClient | None = None, tools: ToolRegistry | None = None,

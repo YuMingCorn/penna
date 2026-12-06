@@ -13,7 +13,7 @@
 | 子系統 | 常見描述 | penna 的對應 | 對應程度 | 主要程式碼 |
 |---|---|---|---|---|
 | Engine | Agent 主迴圈：query → stream → tool-call → loop | `query()` 串起 `TurnRunner` 的七個階段 | 完整 | `runtime/loop.py`、`runtime/executor.py`、`runtime/agent.py` |
-| Tools | 43 個工具：檔案 I/O、Shell、搜尋、Web、MCP | 25 個內建工具，加上 MCP 伺服器提供的工具 | 完整，數量不同 | `tools/`、`task/subagent.py`（Agent 工具） |
+| Tools | 43 個工具：檔案 I/O、Shell、搜尋、Web、MCP | 25 個內建工具，加上 MCP 伺服器提供的工具 | 完整，數量不同 | `tools/`、`runtime/subagent.py`（Agent 工具） |
 | Skills | 按需載入的領域知識（.md 檔案） | `SKILL.md` 資料夾；系統提示只放名稱與描述，全文由 Skill 工具載入 | 完整 | `context/project.py`、`context/skill_install.py`、`tools/project.py` |
 | Plugins | 擴充機制：命令、掛鉤、Agent 定義 | 沒有 plugin 機制 | 沒有 | 替代方案見第 5 節 |
 | Permissions | 三級權限模式、路徑規則、命令黑名單 | 六種權限模式、allow／ask／deny 規則、硬拒絕清單、資料夾信任、檢查點 | 完整，模式比描述多 | `permission/` |
@@ -68,7 +68,7 @@
 | Office | `WriteSpreadsheet`、`UpdateSpreadsheet`、`AggregateCells`、`WriteDocument` | `tools/spreadsheet*.py`、`tools/document_write.py` |
 | 與使用者互動 | `AskUser` | `tools/ask_user.py` |
 | 專案知識 | `Skill`（記憶沒有專屬工具，模型用 `Read`、`Write`、`Edit` 讀寫記憶資料夾，見第 10 節） | `tools/project.py` |
-| 任務與子 agent | `TaskCreate`、`TaskGet`、`TaskList`、`TaskUpdate`、`MergeTaskWorktree`、`Agent` | `tools/tasks.py`、`tools/worktree.py`、`task/subagent.py` |
+| 任務與子 agent | `TaskCreate`、`TaskGet`、`TaskList`、`TaskUpdate`、`MergeTaskWorktree`、`Agent` | `tools/tasks.py`、`tools/worktree.py`、`runtime/subagent.py` |
 | 延遲載入 | `ToolSearch` | `tools/base.py` |
 | MCP | `mcp__<伺服器>__<工具>`，數量由伺服器決定 | `tools/mcp.py` |
 
@@ -81,7 +81,7 @@
 | `coding`（預設） | 25 | 6：Office 四個、`SymbolOutline`、`RepoMap` | 19 | 18 |
 | `office` | 20：沒有任務工具與 `MergeTaskWorktree` | 2：`SymbolOutline`、`RepoMap` | 18 | 17 |
 
-`-p` 少一個，是因為沒有人能回答 `AskUser`，所以不送它（`runtime/agent.py` 的 `hides_tool`）。子 agent 再少一些：它一律拿不到 `MergeTaskWorktree`，到了深度上限也拿不到 `Agent`（`task/subagent.py` 的 `EXCLUDED_TOOLS`）；背景子 agent 也沒有 `AskUser`。例如 `coding` 的背景子 agent 每輪收到 17 個。助理類型的判斷只在 `tools/__init__.py` 的 `apply_profile()` 一處。在 penna 裡輸入 `/tools` 可以看到目前註冊的工具。
+`-p` 少一個，是因為沒有人能回答 `AskUser`，所以不送它（`runtime/agent.py` 的 `hides_tool`）。子 agent 再少一些：它一律拿不到 `MergeTaskWorktree`，到了深度上限也拿不到 `Agent`（`runtime/subagent.py` 的 `EXCLUDED_TOOLS`）；背景子 agent 也沒有 `AskUser`。例如 `coding` 的背景子 agent 每輪收到 17 個。助理類型的判斷只在 `tools/__init__.py` 的 `apply_profile()` 一處。在 penna 裡輸入 `/tools` 可以看到目前註冊的工具。
 
 ## 4. Skills：按需載入的知識
 
@@ -233,7 +233,7 @@ penna 只實作 MCP 的工具部分，沒有實作 resources 與 prompts。
 
 | 機制 | 做什麼 | 程式碼 |
 |---|---|---|
-| `Agent` 工具 | 派生一次性、獨立上下文的子 agent，完成後只回傳一段報告 | `task/subagent.py` |
+| `Agent` 工具 | 派生一次性、獨立上下文的子 agent，完成後只回傳一段報告 | `runtime/subagent.py` |
 | 背景子 agent | `background=true` 時立刻回傳任務 id，報告在主 agent 下一輪開頭注入 | `task/runner.py` |
 | 任務清單 | 存在磁碟、多個 agent 共用的工作項目，有 `blockedBy` 依賴；用檔案鎖保證同一任務只有一個 agent 認領成功 | `task/store.py`、`tools/tasks.py` |
 | git worktree 隔離 | `isolation=worktree` 的任務在 `.agent/worktrees/task-<id>` 建立獨立分支；`MergeTaskWorktree` 合併回來，任何模式都要使用者親自確認；只有 settings 檔裡手寫的 allow 規則算事先確認（`permission/engine.py` 的 `NO_ALWAYS_KINDS`） | `task/worktree.py`、`tools/worktree.py` |

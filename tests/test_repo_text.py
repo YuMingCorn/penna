@@ -78,7 +78,7 @@ def test_text_file_io_names_its_encoding():
 
 
 # The project calls its agent roles Lead, Subagent and Teammate; these older names must not spread. The baseline
-# is the count on 2026-12-05 (three "parent agent" in the subagent prompt, task/subagent.py); it may only go down.
+# is the count on 2026-12-05 (three "parent agent" in the subagent prompt, runtime/subagent.py); it may only go down.
 _AVOIDED_ROLE_NAMES = re.compile(r"\b(main agent|parent agent|orchestrator|child agent|peer agent)\b", re.I)
 _AVOIDED_BASELINE = 3
 

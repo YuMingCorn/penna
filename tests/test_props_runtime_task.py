@@ -17,7 +17,7 @@ from hypothesis import strategies as st
 from penna.task.runner import BackgroundTaskRunner, TaskLimitError
 from penna.task.store import Task, TaskError, TaskStore
 from penna.permission.modes import MODES
-from penna.task.subagent import agent_tool, child_permission_mode
+from penna.runtime.subagent import agent_tool, child_permission_mode
 from penna.task.worktree import WorktreeManager
 from .runner_helpers import task_record
 

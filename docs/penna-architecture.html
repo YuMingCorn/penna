@@ -125,7 +125,7 @@
         </div>
         <div class="band" data-node="b4">
           <div class="name">第 5 到 7 層：執行器、agent、迴圈</div>
-          <div class="chips"><code>runtime/executor.py</code><code>model/classifier.py</code><code>task/subagent.py</code><code>runtime/agent.py</code><code>runtime/loop.py</code></div>
+          <div class="chips"><code>runtime/executor.py</code><code>model/classifier.py</code><code>runtime/subagent.py</code><code>runtime/agent.py</code><code>runtime/loop.py</code></div>
         </div>
         <div class="band" data-node="b5">
           <div class="name">最上層：介面（cli，模組分布在第 0 到 9 層）</div>
@@ -253,7 +253,7 @@
           </ol>
         </dd>
         <dd>同一個呼叫（同工具、同參數）連續失敗 3 次後，<code>src/penna/runtime/executor.py::CallBreaker</code> 直接拒絕它。這個呼叫成功，或任何一個不是唯讀的呼叫成功，計數就清掉。</dd>
-        <dd>子 agent 也是一個工具：<code>src/penna/task/subagent.py::agent_tool</code>。</dd>
+        <dd>子 agent 也是一個工具：<code>src/penna/runtime/subagent.py::agent_tool</code>。</dd>
         <dt>交給下一步</dt>
         <dd><code>ToolResult</code> 寫回對話，迴圈進入下一輪。</dd>
       </dl>
@@ -338,7 +338,7 @@
       <ul>
         <li><code>src/penna/runtime/executor.py::StreamingToolExecutor</code>、<code>src/penna/runtime/executor.py::CallBreaker</code>、<code>src/penna/runtime/executor.py::PermissionResult</code>。</li>
         <li><code>src/penna/model/classifier.py::PermissionClassifier</code>：<code>auto</code> 模式的判定。</li>
-        <li><code>src/penna/task/subagent.py::agent_tool</code>：派出子 agent 的工具。</li>
+        <li><code>src/penna/runtime/subagent.py::agent_tool</code>：派出子 agent 的工具。</li>
         <li><code>src/penna/runtime/agent.py</code>：<code>Agent</code>、<code>src/penna/runtime/agent.py::RunConfig</code>（不可變的設定，要改就用 <code>Agent.reconfigure</code> 換掉整個值）、<code>RuntimeServices</code>（整棵 agent 樹共用）、<code>src/penna/runtime/agent.py::AgentScope</code>（每個 agent 自己的工作目錄、模型、工具、對話存檔與用量）。</li>
         <li><code>src/penna/runtime/loop.py</code>：<code>query</code>、<code>TurnRunner</code>。</li>
       </ul>

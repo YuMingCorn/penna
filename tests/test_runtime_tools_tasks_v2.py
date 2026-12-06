@@ -29,7 +29,7 @@ from penna.runtime.agent import Agent
 from penna.runtime.loop import (INTERRUPTED_NOTE, REPETITION_RESCUE_NOTE, PermissionResult, _compact, _repetition_warning, _task_state,
                                         install_hook_runners, query)
 from penna.task.runner import BackgroundTaskRunner, check_transition
-from penna.task.subagent import agent_tool, child_excluded_tools, child_permission_mode
+from penna.runtime.subagent import agent_tool, child_excluded_tools, child_permission_mode
 from penna.tools.base import (RENDER_ARG_CHARS, RENDER_RESULT_CHARS, Tool, ToolContext, ToolOutput,
                                       ToolRegistry, obj)
 from penna.context.config import LoadedEnv

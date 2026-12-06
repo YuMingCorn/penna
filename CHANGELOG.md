@@ -13,6 +13,10 @@
 - 0.0.26、0.0.28、0.0.30 沒有發佈。這三個號碼在開發中途重新編號時跳過，主線上沒有對應的 commit。
 - 0.0.0 以前是改名前的 giga 時期，不在這份紀錄裡。
 
+## 0.0.218
+
+- 子 agent 模組從 task/subagent.py 移到 runtime/subagent.py，少 4 個往上層的匯入例外（解耦步驟 6）
+
 ## 0.0.217
 
 - 查詢迴圈只在型別檢查時匯入 Agent，runtime.agent、runtime.loop、task.subagent 的模組循環消失（解耦步驟 1）
