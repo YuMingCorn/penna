@@ -60,7 +60,6 @@ CYCLE_DODGING_DEFERRALS = frozenset({
     ("cli.launch", "cli.app"),
     ("cli.steering", "cli.input_layer"),
     ("context.config", "permission.engine"),
-    ("context.project", "context.memory"),
 })
 
 _PRIVATE_NAMES_BY_MODULE_PAIR = {

@@ -7,8 +7,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
+from ..utils.gitroot import git_repo_root
+from .frontmatter import parse_simple_frontmatter, strip_frontmatter
+from .memory import (MemoryHeader, MemoryLayout, is_auto_memory_enabled, load_index, memory_prompt_section,
+                     resolve_layout, scan_headers, sync_index)
+
 if TYPE_CHECKING:
-    from .memory import MemoryHeader, MemoryLayout
     from .skill_usage import SkillUse
 
 INSTRUCTION_NAMES = (".agent/AGENTS.md", "AGENTS.md", "agent.md")
@@ -150,37 +154,6 @@ class Skill:
         return strip_frontmatter(self.path.read_text(encoding="utf-8-sig", errors="replace"))
 
 
-def parse_simple_frontmatter(text: str) -> dict[str, str]:
-    if not text.startswith("---"):
-        return {}
-    end = text.find("\n---", 3)
-    if end == -1:
-        return {}
-    data: dict[str, str] = {}
-    key, buf, block = None, [], False
-    for line in text[3:end].splitlines():
-        m = re.match(r"^([A-Za-z_][\w-]*)\s*:\s*(.*)$", line)
-        if m and not line.startswith((" ", "\t")):
-            if key:
-                data[key] = " ".join(buf).strip()
-            key, val = m.group(1), m.group(2).strip()
-            block = val in (">", "|", ">-", "|-")
-            buf = [] if block else [val.strip("\"'")]
-        elif key and (block or line.startswith((" ", "\t", "- "))):
-            buf.append(line.strip())
-    if key:
-        data[key] = " ".join(buf).strip()
-    return data
-
-
-def strip_frontmatter(text: str) -> str:
-    if text.startswith("---"):
-        end = text.find("\n---", 3)
-        if end != -1:
-            return text[end + 4:].lstrip("\n")
-    return text
-
-
 PLATFORM_ALIASES = {
     "windows": ("windows",), "win": ("windows",), "win32": ("windows",), "win64": ("windows",),
     "macos": ("macos",), "mac": ("macos",), "darwin": ("macos",), "osx": ("macos",),
@@ -289,38 +262,6 @@ def render_skills(skills: dict[str, Skill], *, platform: str | None = None,
     return "\n".join(lines)
 
 
-def _main_repo_root(dotgit: Path) -> Path:
-    """.git 是檔案（git worktree 或 submodule）：照 gitdir 與 commondir 找到主 repo 的根。
-    worktree 的 gitdir 是 <主>/.git/worktrees/<名>，裡面的 commondir 指回 <主>/.git，根就是它的上一層。
-    沒有 commondir（submodule、--separate-git-dir）、commondir 不是名叫 .git 的資料夾（bare repo）、
-    或檔案讀不到、看不懂：這個資料夾自己就是根。"""
-    here = dotgit.parent
-    try:
-        first = (dotgit.read_text(encoding="utf-8", errors="replace").strip().splitlines() or [""])[0]
-        raw = first.removeprefix("gitdir:").strip() if first.startswith("gitdir:") else ""
-        if not raw:
-            return here
-        gitdir = (here / raw).resolve(strict=True)
-        common = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8", errors="replace").strip()).resolve()
-        return common.parent if common.name == ".git" and common.is_dir() else here
-    except (OSError, ValueError):
-        return here
-
-
-def git_repo_root(workdir: Path | str) -> Path:
-    start = Path(workdir).resolve()
-    for d in (start, *start.parents):
-        dotgit = d / ".git"
-        try:
-            if dotgit.is_dir():
-                return d
-            if dotgit.is_file():
-                return _main_repo_root(dotgit)
-        except OSError:
-            continue
-    return start
-
-
 def guard_root(workdir: Path | str, home: Path | str | None = None) -> Path:
     here = Path(workdir).resolve()
     root = git_repo_root(here)
@@ -348,8 +289,6 @@ class ProjectContext:
     @classmethod
     def load(cls, workdir: Path, home: Path | None = None, max_instruction_chars: int = 12_000,
              skill_paths: Iterable[Path | str] = (), memory_layout: "MemoryLayout | None" = None) -> "ProjectContext":
-        from .memory import is_auto_memory_enabled, resolve_layout, scan_headers
-
         workdir, home = Path(workdir).resolve(), Path(home or Path.home())
         extra = tuple(Path(p).expanduser() for p in skill_paths)
         skills, errors = discover_skills(workdir, home, extra)
@@ -399,8 +338,6 @@ class ProjectContext:
         return read_totals(self.skill_usage_file(source))
 
     def rescan_memories(self) -> list["MemoryHeader"]:
-        from .memory import scan_headers
-
         if self.memory_layout is not None:
             self.memories = scan_headers(self.memory_layout)
         return self.memories
@@ -417,8 +354,6 @@ class ProjectContext:
             out.append(Block(f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
         layout = self.memory_layout
         if layout is not None and layout.enabled:
-            from .memory import load_index, memory_prompt_section, sync_index
-
             sync_index(layout)
             out.append(Block("記憶", memory_prompt_section(layout, load_index(layout))))
         return out

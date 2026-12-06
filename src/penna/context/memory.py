@@ -11,9 +11,10 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote, unquote
 from typing import Any, Literal, cast, get_args
 
+from ..utils.gitroot import git_repo_root
 from ..utils.json_text import loads_untrusted
 from .config import user_config_dir
-from .project import git_repo_root, parse_simple_frontmatter, strip_frontmatter
+from .frontmatter import parse_simple_frontmatter, strip_frontmatter
 
 MemoryType = Literal["user", "feedback", "project", "reference"]
 Ownership = Literal["private", "team"]

@@ -13,7 +13,8 @@ from pathlib import Path
 import pytest
 
 from penna.context.memory import resolve_layout, scan_headers
-from penna.context.project import ProjectContext, git_repo_root, guard_root
+from penna.context.project import ProjectContext, guard_root
+from penna.utils.gitroot import git_repo_root
 from penna.tools import default_tools
 from .agent_factory import scoped_engine
 from .memory_helpers import write_md

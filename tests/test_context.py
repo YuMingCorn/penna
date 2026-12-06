@@ -7,8 +7,9 @@ from pathlib import Path
 import pytest
 
 from penna.runtime import events as ev
-from penna.context.project import (ProjectContext, expand_imports, instruction_paths, parse_simple_frontmatter,
+from penna.context.project import (ProjectContext, expand_imports, instruction_paths,
                                    render_instructions, InstructionFile)
+from penna.context.frontmatter import parse_simple_frontmatter
 from penna.runtime.loop import query
 from penna.context.session import Session
 

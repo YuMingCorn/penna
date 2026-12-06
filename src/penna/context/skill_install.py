@@ -12,7 +12,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Callable, Iterable
 
-from .project import parse_simple_frontmatter
+from .frontmatter import parse_simple_frontmatter
 
 _NAME_RX = re.compile(r"[\w][\w.-]*")
 _GITHUB_SHORTHAND_RX = re.compile(r"[\w.-]+/[\w.-]+")
