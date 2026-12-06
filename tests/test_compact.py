@@ -212,6 +212,73 @@ async def test_a_big_unread_batch_still_reaches_the_main_model_as_previews_that_
         assert not is_cleared(got)                                          # 是預覽，不是只剩路徑的佔位字
 
 
+def _long_turn_with_unread_batch(s, ctx, ids: list[str], *, trailing: str | None) -> dict[str, str]:
+    """10 輪較早的讀檔、再來是模型剛要讀的一批（ids，每筆 30,000 字），最後可接一則 user 訊息（插話或背景通知）。"""
+    body = {i: f"HEAD{n} " + "z" * 30_000 + f" TAIL{n}" for n, i in enumerate(ids)}
+    s.append({"role": "user", "content": "先整理 repo 的現況"})
+    s.append({"role": "assistant", "content": "整理結果：" + "x" * 30_000})
+    s.append({"role": "user", "content": "把這八個檔都讀一遍"})
+    for r in range(10):
+        call_msg, result = _round(f"o{r}", size=2_000)
+        s.append({**call_msg, "content": "想一下 " + "y" * 2_000})      # 每輪的 assistant 也帶一段文字，早期各輪加起來才夠大
+        s.append(result)
+        s.trace.tool_output(f"o{r}", "Read", result["content"], agent=ctx.scope.name)
+    s.append(_round(*ids)[0])
+    for i in ids:
+        s.append({"role": "tool", "tool_call_id": i, "content": body[i]})
+        s.trace.tool_output(i, "Read", body[i], agent=ctx.scope.name)
+    if trailing:
+        s.append({"role": "user", "content": trailing})
+    return body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("summarize_at", [100_000, 26_214], ids=["local-cap", "32k-window"])
+async def test_a_steering_message_after_the_unread_batch_does_not_hide_the_batch_from_the_main_model(
+        tmp_path, summarize_at):
+    """批次後面又進來一則 user 訊息（插話、背景工作完成通知）：它不能讓尾段從那則訊息才開始，
+    把模型還沒讀的八筆結果整批推到只進摘要請求。八筆都要在主模型的訊息裡：原文，或頭尾預覽加完整輸出的檔名。"""
+    ctx, s = make(tmp_path, FakeModel(text("摘要")), summarize_at=summarize_at)
+    ids = [f"c{n}" for n in range(8)]
+    body = _long_turn_with_unread_batch(s, ctx, ids, trailing="背景工作做完了")
+    await collect(compact_now(ctx))
+    seen = {m["tool_call_id"]: m["content"] for m in s.messages if m["role"] == "tool"}
+    assert [i for i in ids if i in seen] == ids                             # 八筆都留在主模型的訊息裡
+    assert [c["id"] for m in s.messages for c in m.get("tool_calls") or [] if c["id"] in ids] == ids
+    for n, i in enumerate(ids):
+        got, out_file = seen[i], Path(s.trace.output_path(ctx.scope.name, i)).name
+        assert got == body[i] or (f"HEAD{n} " in got and f" TAIL{n}" in got and out_file in got)
+        assert not is_cleared(got)
+    assert "背景工作做完了" in s.messages[-1]["content"]                     # 插話本身也還在
+
+
+@pytest.mark.asyncio
+async def test_without_an_unread_batch_a_trailing_user_message_still_keeps_only_itself(tmp_path):
+    """模型已經讀過那批結果（後面接著它的文字回覆）時沒有「還沒讀的一批」：尾段照舊只留最後那則 user 訊息，
+    讀過的八筆結果只留在摘要裡。"""
+    ctx, s = make(tmp_path, FakeModel(text("摘要")), summarize_at=26_214)
+    ids = [f"c{n}" for n in range(8)]
+    _long_turn_with_unread_batch(s, ctx, ids, trailing=None)
+    s.append({"role": "assistant", "content": "八個檔都讀完了。"})
+    s.append({"role": "user", "content": "接下來呢？"})
+    await collect(compact_now(ctx))
+    assert not [m for m in s.messages if m["role"] == "tool"]
+    assert "接下來呢？" in s.messages[-1]["content"] and "摘要" in s.messages[0]["content"]
+
+
+def test_a_round_too_big_for_the_budget_is_still_kept_whole_when_a_user_message_follows_it():
+    """一輪（assistant 加它的工具結果）就超過預算：寧可超出預算，也不能丟掉還沒讀的那一輪只留後面的 user 訊息。"""
+    from penna.context.compact import select_recent_tail
+    msgs = [{"role": "user", "content": "讀兩個檔"}, {"role": "assistant", "content": "想很久 " + "y" * 40_000,
+                                                   "tool_calls": _round("a", "b")[0]["tool_calls"]},
+            {"role": "tool", "tool_call_id": "a", "content": "a 結果"}, {"role": "tool", "tool_call_id": "b", "content": "b 結果"},
+            {"role": "user", "content": "背景工作做完了"}]
+    tail = select_recent_tail(msgs, keep_turns=2, max_tokens=4_000)
+    assert tail == msgs[1:]
+    assert select_recent_tail(msgs[:1] + [{"role": "assistant", "content": "好"}, msgs[-1]], keep_turns=1,
+                              max_tokens=10) == []                           # 沒有未讀的一批：放不進就是空
+
+
 @pytest.mark.asyncio
 async def test_summary_keeps_open_tasks(tmp_path):
     from penna.task.store import TaskStore
