@@ -17,7 +17,7 @@ import pytest
 from penna.runtime import events as ev
 from penna.permission.checkpoint import Checkpoint, CheckpointManager
 from penna.model.client import OpenAIModel
-from penna.permission.engine import parse_rule
+from penna.permission.rules import parse_rule
 from penna.tools.base import Tool, ToolContext
 from penna.tools.bash import JobManager
 from penna.tools.browser import BrowserSession, PlaywrightBackend, browser_tool

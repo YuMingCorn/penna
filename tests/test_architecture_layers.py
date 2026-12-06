@@ -24,13 +24,13 @@ SUBPACKAGE_LAYERS_TOP_FIRST = (
 UPWARD_IMPORT_EXCEPTIONS = frozenset({
     ("context.compact", "model.client"),
     ("context.compact", "runtime.events"),
-    ("context.config", "permission.engine"),
+    ("context.config", "permission.modes"),
     ("context.memory", "runtime.events"),
     ("context.prompt", "tools.shell"),
     ("context.session", "runtime.events"),
     ("context.session", "runtime.trace"),
-    ("context.settings", "permission.engine"),
     ("context.settings", "permission.modes"),
+    ("context.settings", "permission.rules"),
     ("model.classifier", "runtime.events"),
     ("model.classifier", "runtime.trace"),
     ("model.classifier", "tools.base"),
@@ -52,14 +52,11 @@ UPWARD_IMPORT_EXCEPTIONS = frozenset({
 RUNTIME_MODULE_CYCLES = (
     frozenset({"cli", "cli.app", "cli.launch"}),
     frozenset({"cli.input_layer", "cli.steering"}),
-    frozenset({"context.config", "context.memory", "context.project", "context.settings", "permission.engine",
-               "tools.base", "tools.web"}),
 )
 
 CYCLE_DODGING_DEFERRALS = frozenset({
     ("cli.launch", "cli.app"),
     ("cli.steering", "cli.input_layer"),
-    ("context.config", "permission.engine"),
 })
 
 _PRIVATE_NAMES_BY_MODULE_PAIR = {

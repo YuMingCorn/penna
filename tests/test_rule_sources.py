@@ -10,7 +10,8 @@ import pytest
 
 from penna.context.session import Session
 from penna.context.settings import load_settings
-from penna.permission.engine import CheckScope, PermissionEngine, Rule, parse_rule
+from penna.permission.engine import CheckScope, PermissionEngine
+from penna.permission.rules import Rule, parse_rule
 from penna.runtime import events as ev
 from penna.runtime.loop import query
 from penna.tools.base import Tool, obj

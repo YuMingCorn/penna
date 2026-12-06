@@ -5,7 +5,8 @@ import itertools
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from ..runtime import events as ev
-from ..permission.engine import MODE_ORDER, MODES, normalize_mode
+from ..permission.engine import MODE_ORDER, MODES
+from ..permission.modes import normalize_mode
 from ..task.runner import TaskLimitError
 from ..tools.base import MAX_TOOL_TIMEOUT, Tool, ToolContext, ToolOutput, obj
 

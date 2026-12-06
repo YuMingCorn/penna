@@ -8,7 +8,9 @@ from typing import Any, AsyncIterator, Iterable, Mapping
 
 from penna.context.compact import CompactionConfig
 from penna.context.session import Session
-from penna.permission.engine import CheckScope, PermissionEngine, normalize_mode, parse_rule
+from penna.permission.engine import CheckScope, PermissionEngine
+from penna.permission.modes import normalize_mode
+from penna.permission.rules import parse_rule
 from penna.runtime import events as ev
 from penna.runtime.agent import Agent, AskUserFn, RunConfig, RuntimeServices, SteerFn
 from penna.runtime.hooks import HookDispatcher, HookEvent, outcome_from_json

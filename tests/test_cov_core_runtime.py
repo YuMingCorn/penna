@@ -484,7 +484,7 @@ def test_permissions_extra_branches(tmp_path: Path):
     from penna.permission.engine import PermissionEngine
     eng = scoped_engine(tmp_path, "default")
     # Deny rule + hard deny + read_only + ask rule
-    from penna.permission.engine import parse_rule
+    from penna.permission.rules import parse_rule
     eng.engine.ask.append(parse_rule("Read(*.secret)"))
     read_tool = Tool("Read", "r", {}, lambda a, c: None, kind="read", read_only=True, path_arg="file_path")
     d = eng.check(read_tool, {"file_path": "a.secret"})

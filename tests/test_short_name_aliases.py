@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from penna.permission.engine import CheckScope, PermissionEngine, Rule
+from penna.permission.engine import CheckScope, PermissionEngine
+from penna.permission.rules import Rule
 from penna.tools import default_tools
 
 BASH = default_tools().get("Bash")

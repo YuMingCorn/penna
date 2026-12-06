@@ -15,7 +15,8 @@ from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
 from penna.context.memory import MemoryLayout
 from penna.permission.bash_policy import bash_outside_paths, is_read_only_bash
-from penna.permission.engine import MODES, parse_rule
+from penna.permission.engine import MODES
+from penna.permission.rules import parse_rule
 from penna.tools import default_tools
 from penna.tools.base import resolve_path
 

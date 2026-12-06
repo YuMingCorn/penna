@@ -23,7 +23,7 @@ from penna.context.session import Session
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from penna.permission.checkpoint import CheckpointManager
-from penna.permission.engine import parse_rule
+from penna.permission.rules import parse_rule
 from penna.runtime import events as ev
 from penna.tools.base import ToolContext, ToolRegistry
 from penna.tools.bash import JobManager

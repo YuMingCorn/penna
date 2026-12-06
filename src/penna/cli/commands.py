@@ -24,7 +24,9 @@ from ..model.sampling import Sampling
 from ..runtime import events as ev
 from ..runtime.agent import Agent
 from ..runtime.loop import INTERRUPTED_NOTE, compact_now
-from ..permission.engine import MODES, MODE_LABELS, mode_table, normalize_mode, parse_rule
+from ..permission.engine import MODES, MODE_LABELS, mode_table
+from ..permission.modes import normalize_mode
+from ..permission.rules import parse_rule
 from ..cli.render import Renderer, data_table, fmt_n, kv_table, safe, section
 from ..cli.theme import current_theme, list_themes, set_theme
 from ..cli.views import (context_grid, context_parts, effective_window, stats_view, status_view, usage_view,

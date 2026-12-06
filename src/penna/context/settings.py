@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from ..permission.modes import MODE_ALIASES, UNPROMPTED_MODES
+from ..permission.rules import parse_rule
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
 from .config import CONFIG_SPECS, mask_url_password
@@ -131,7 +132,6 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
     if not isinstance(perms, dict):
         raise SettingsFormatError("permissions 必須是 JSON 物件")
     lists = {key: perms.get(key) or [] for key in ("allow", "ask", "deny")}
-    from ..permission.engine import parse_rule
     for key, rules in lists.items():
         if not isinstance(rules, list):
             raise SettingsFormatError(f"permissions.{key} 必須是規則清單")

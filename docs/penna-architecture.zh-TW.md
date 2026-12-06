@@ -181,7 +181,7 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 - `src/penna/permission/trust.py`：`TrustStore`、`scan_workspace_risks`。
 - `src/penna/tools/` 下的各個工具：`bash.py`、`files.py`、`web.py`、`ask_user.py`、`mcp.py`、`tasks.py` 等。
 - `src/penna/model/pool.py`：`ModelPool`、`FailoverModel`、`CircuitBreaker`。
-- `src/penna/permission/engine.py`：`PermissionEngine`、`src/penna/permission/engine.py::parse_rule`、`src/penna/permission/engine.py::Decision`。
+- `src/penna/permission/engine.py`：`PermissionEngine`、`src/penna/permission/rules.py::parse_rule`、`src/penna/permission/engine.py::Decision`。
 
 往上之前，你應該能回答：一條 `Bash(git status:*)` 規則怎麼被解析？一個節點失敗時，`FailoverModel` 怎麼選下一個？
 
@@ -215,7 +215,7 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 | 新增一個工具 | `src/penna/tools/base.py::Tool`、`src/penna/tools/__init__.py::default_tools`；參考一個現有工具，例如 `src/penna/tools/files.py` | `tests/test_tool_arguments.py`、`tests/test_props_tools.py`、`tests/test_tool_hiding.py::test_only_tools_a_bare_deny_rule_blocks_are_hidden` |
 | 新增一個斜線指令 | `src/penna/cli/commands.py::command`（裝飾器）、`src/penna/cli/commands.py::COMMANDS`、`src/penna/cli/commands.py::dispatch` | `tests/test_commands.py::test_help_lists_every_handler`、`tests/test_cov_cli_commands.py` |
 | 新增一個命令列旗標或子指令 | `src/penna/cli/__init__.py::parse_args`、`src/penna/cli/__init__.py::SUBCOMMANDS`、`src/penna/cli/launch.py::main` | `tests/test_cov_cli_commands.py::test_parse_args_flags`、`tests/test_cli_readability.py::test_parse_args_routes_subcommands_and_keeps_empty_values`、`tests/test_startup_bootstrap.py` |
-| 改權限規則的語法或比對 | `src/penna/permission/engine.py::parse_rule`、`src/penna/permission/engine.py::Rule`、`src/penna/permission/engine.py::PermissionEngine._rule_check` | `tests/test_permissions.py::test_parse_rule`、`tests/test_prove_permission.py`、`tests/test_props_permission.py`、`tests/test_rule_path_spellings.py` |
+| 改權限規則的語法或比對 | `src/penna/permission/rules.py::parse_rule`、`src/penna/permission/rules.py::Rule`、`src/penna/permission/engine.py::PermissionEngine._rule_check` | `tests/test_permissions.py::test_parse_rule`、`tests/test_prove_permission.py`、`tests/test_props_permission.py`、`tests/test_rule_path_spellings.py` |
 | 改某個權限模式的行為 | `src/penna/permission/modes.py::MODES`、`src/penna/permission/engine.py::PermissionEngine.check_async` | `tests/test_permission_modes.py::test_six_modes_and_labels`、`tests/test_permission_modes.py::test_auto_uses_classifier_for_asks_only` |
 | 改受保護的檔案清單 | `src/penna/permission/engine.py::PROTECTED_NAMES`、`src/penna/permission/engine.py::PermissionEngine.suggest_rules` | `tests/test_user_config_protection.py`、`tests/test_prove_permission.py` |
 | 改唯讀 Bash 指令的判斷 | `src/penna/permission/bash_policy.py::is_read_only_bash`。這個檔案由維護者鎖定，penna-lint 不掃描它（`scripts/penna_lint.py::SEALED_PATHS`） | `tests/test_prove_bash_policy.py`、`tests/test_bash_command_wrappers.py`、`tests/test_bash_opaque_commands.py` |

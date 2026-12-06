@@ -12,7 +12,8 @@ from penna.model.classifier import PermissionClassifier, context_window, parse_v
 from penna.cli.commands import App, dispatch
 from penna.context.project import ProjectContext
 from penna.runtime.loop import query
-from penna.permission.engine import MODE_LABELS, MODES, Decision, mode_table, normalize_mode
+from penna.permission.engine import MODE_LABELS, MODES, Decision, mode_table
+from penna.permission.modes import normalize_mode
 from penna.cli.render import Renderer
 from penna.context.session import Session
 from penna.task.store import TaskStore

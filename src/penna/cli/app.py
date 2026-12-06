@@ -33,7 +33,8 @@ from ..runtime.agent import Agent, RunConfig, RuntimeServices
 from ..runtime.hooks import HookDispatcher
 from ..runtime.loop import PermissionResult, query
 from ..model.client import OpenAIModel
-from ..permission.engine import PermissionEngine, normalize_mode
+from ..permission.engine import PermissionEngine
+from ..permission.modes import normalize_mode
 from ..permission.trust import TrustDecision, TrustStore, without_project_dotenv
 from ..cli.render import JsonOutput, Renderer, fmt_args, safe, status_line, task_status_bits
 from ..context.session import Session

@@ -14,7 +14,8 @@ from hypothesis import strategies as st
 
 from penna.context.compact import CompactionConfig, clear_old_tool_outputs, estimate_tokens
 from penna.context.config import normalize_base_url
-from penna.permission.engine import MODES, CheckScope, PermissionEngine, Rule, is_read_only_bash
+from penna.permission.engine import MODES, CheckScope, PermissionEngine, is_read_only_bash
+from penna.permission.rules import Rule
 from penna.context.session import Session
 from penna.task.store import TaskStore
 from penna.tools.base import Tool

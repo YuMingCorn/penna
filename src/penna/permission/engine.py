@@ -16,6 +16,7 @@ from typing import Callable, Literal, NamedTuple, Protocol
 from ..context.config import USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, user_config_dir
 from ..context.memory import MemoryLayout, PathTraversalError, memory_target
 from ..context.project import guard_root
+from ..context.settings import add_local_allow
 from ..tools.base import Tool, is_secret_env_name
 from ..tools.web import url_host
 from .bash_policy import (
@@ -37,7 +38,8 @@ from .bash_policy import (
     runs_other_commands,
     split_words,
 )
-from .modes import MODE_ALIASES, MODES
+from .modes import MODES
+from .rules import Rule, parse_rule
 
 Verdict = Literal["allow", "ask", "deny"]
 NO_ALWAYS_KINDS = {"git_merge"}
@@ -50,43 +52,14 @@ MODE_LABELS: dict[str, str] = {
     "auto": "對話分類器（LLM）決定允許/拒絕。",
 }
 MODE_ORDER = ("bypassPermissions", "dontAsk", "auto", "acceptEdits", "default", "plan")
-RULE_RX = re.compile(r"^\s*([A-Za-z_][\w.-]*)\s*(?:\((.*)\))?\s*$", re.S)
 
 
 def mode_table() -> str:
     return "\n".join(f"{m:<18} {MODE_LABELS[m]}" for m in MODE_ORDER)
 
 
-def normalize_mode(mode: str) -> str:
-    mode = MODE_ALIASES.get(mode, mode)
-    if mode not in MODES:
-        raise ValueError(f"unknown permission mode {mode!r}; choose from {', '.join(MODES)}")
-    return mode
-
-
 
 READ_PROBE = Tool("Read", "", {}, run=None, kind="read", read_only=True, path_arg="file_path")
-
-
-@dataclass(frozen=True)
-class Rule:
-    tool: str
-    spec: str | None = None
-    source: str = field(default="", compare=False)
-
-    def __str__(self) -> str:
-        return self.tool if self.spec is None else f"{self.tool}({self.spec})"
-
-    def with_source_label(self) -> str:
-        return f"{self}（來自 {self.source}）" if self.source else str(self)
-
-
-def parse_rule(text: str, source: str = "") -> Rule:
-    m = RULE_RX.match(text)
-    if not m:
-        raise ValueError(f"bad permission rule: {text!r}")
-    spec = m.group(2)
-    return Rule(m.group(1), spec.strip() if spec is not None and spec.strip() not in ("", "*") else None, source)
 
 
 @dataclass
@@ -885,6 +858,5 @@ class PermissionEngine:
             return rules
         self.session_allow.extend(r for r in rules if r not in self.session_allow)
         if self.persists(tool):
-            from ..context.settings import add_local_allow
             add_local_allow(self.local_settings, [str(r) for r in rules])
         return rules

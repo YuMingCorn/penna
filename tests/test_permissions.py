@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from penna.permission.engine import parse_rule
+from penna.permission.rules import parse_rule
 from penna.context.settings import load_settings
 from penna.tools import default_tools
 

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from penna.permission.engine import parse_rule
+from penna.permission.rules import parse_rule
 from penna.tools import default_tools
 from .agent_factory import scoped_engine
 

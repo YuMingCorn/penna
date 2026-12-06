@@ -13,6 +13,10 @@
 - 0.0.26、0.0.28、0.0.30 沒有發佈。這三個號碼在開發中途重新編號時跳過，主線上沒有對應的 commit。
 - 0.0.0 以前是改名前的 giga 時期，不在這份紀錄裡。
 
+## 0.0.220
+
+- 權限詞彙（模式正規化與規則）移出 permission.engine，context 不再回頭匯入引擎
+
 ## 0.0.219
 
 - 把 frontmatter 與 git 根目錄函式移出 context.project，解開 memory 與 project 的循環

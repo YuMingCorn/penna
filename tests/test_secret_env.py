@@ -13,7 +13,8 @@ from rich.console import Console
 
 from penna.context import config
 from penna.context.config import ChildEnv
-from penna.permission.engine import PermissionEngine, Rule
+from penna.permission.engine import PermissionEngine
+from penna.permission.rules import Rule
 from penna.runtime import hooks
 from penna.tools import default_tools, mcp
 from penna.tools.base import ToolContext, is_secret_env_name

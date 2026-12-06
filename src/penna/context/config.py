@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Literal, NamedTuple
 
+from ..permission.modes import normalize_mode
 from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
 from ..utils.redact import redact_secrets
 
@@ -419,7 +420,6 @@ class ConfigSpec:
         if self.key == "base_url":
             return normalize_base_url(val)
         if self.key == "permission_mode":
-            from ..permission.engine import normalize_mode
             return normalize_mode(val)
         if self.choices and val not in self.choices:
             raise ValueError(f"{self.key} 必須是 {', '.join(self.choices)} 之一，收到 {val!r}")

@@ -22,7 +22,7 @@ from socketserver import ThreadingMixIn
 
 import pytest
 
-from penna.permission.engine import parse_rule
+from penna.permission.rules import parse_rule
 from penna.task.store import _process_gone
 from penna.tools import shell
 from penna.tools.mcp import MCPClient, MCPHttpClient, mcp_tools_from_client
