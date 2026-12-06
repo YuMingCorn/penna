@@ -142,6 +142,46 @@ def test_planted_secret_never_survives_redaction_in_any_command_form(cases, befo
 
 
 @PROPS
+@given(benign_commands())
+def test_ordinary_commands_are_left_unchanged(command):
+    assert redact(command) == command
+
+
+PER_FLAG_RULE = [   # 每條 _PASSWORD_FLAGS 規則：(會遮的指令, 指令名稱只出現在檔名裡、不該遮的指令)
+    ("curl -u admin:{s} http://x", "cat notes.curl -u admin:{s}"),
+    ("sshpass -p {s} ssh h", "cat notes.sshpass -p {s}"),
+    ("mysql -u root -p{s} db", "cat notes.mysql -p{s}"),
+    ("docker login -u u -p {s}", "cat my.docker login -p {s}"),
+    ("az login -p {s}", "cat my.az login -p {s}"),
+    ("7z a -p{s} x.7z", "cat x.7z -p{s}"),
+    ("zip -P {s} a.zip b", "mysql -h h out.zip -P {s}"),
+    ("sqlcmd -U sa -P {s}", "cat run.sqlcmd -P {s}"),
+    ("redis-cli -h h -a {s}", "cat my.redis-cli -a {s}"),
+    ("smbclient -U bob%{s} //h/s", "cat a.smbclient -U bob%{s}"),
+]
+
+
+def test_every_password_flag_rule_has_a_case():
+    from penna.utils.redact import _PASSWORD_FLAGS
+    assert len(PER_FLAG_RULE) == len(_PASSWORD_FLAGS)
+
+
+@pytest.mark.parametrize("secret_form, file_name_form", PER_FLAG_RULE)
+def test_each_password_flag_rule_hides_the_value_only_after_the_command_itself(secret_form, file_name_form):
+    secret = "Hunter22x"
+    assert secret not in redact(secret_form.format(s=secret))
+    assert secret not in redact("/usr/bin/" + secret_form.format(s=secret))
+    assert secret not in redact("sudo " + secret_form.format(s=secret))
+    kept = file_name_form.format(s=secret)
+    assert redact(kept) == kept
+
+
+def test_the_zip_rule_does_not_fire_on_a_zip_file_name_after_mysql():
+    assert redact("mysql -P out.zip -P -P") == "mysql -P out.zip -P -P"
+    assert redact("zip.exe -P pw a.zip") == "zip.exe -P *** a.zip"
+
+
+@PROPS
 @given(mixed_text)
 def test_redaction_is_idempotent(text):
     once = redact(text)

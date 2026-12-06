@@ -25,7 +25,9 @@ _SECRETS = [
     (re.compile(r"(?i)(\b[\w.-]{0,40}(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]{0,40}"
                 r"[\"']?\s*[=:]\s*|\bauth[\"']?\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s&\"';]+)"), r"\1***"),
     (re.compile(r"(?i)(--?(?:password|passwd|pass|token|api-key|secret)[= ])" + _VALUE), r"\1***"),
-    *[(re.compile(rf"(\b(?:{cmd})\b[^|;&\n]*?\s{flag})" + _VALUE), r"\1***") for cmd, flag in _PASSWORD_FLAGS],
+    # 指令名稱要在指令的位置：前面是開頭、空白、路徑或 shell 符號，後面是空白。out.zip、notes.mysql 這類檔名不算
+    *[(re.compile(rf"((?:^|(?<=[\s/\\;|&(\"'`]))(?:{cmd})(?:\.exe)?(?=\s)[^|;&\n]*?\s{flag})" + _VALUE), r"\1***")
+      for cmd, flag in _PASSWORD_FLAGS],
     (re.compile(r"(?i)(\baws\s+configure\s+set\s+\S*(?:secret|token)\S*\s+)\S+"), r"\1***"),
     (re.compile(r"(?i)(/user:\S+\s+)(?!/)\S+"), r"\1***"),
     (re.compile(r"\b(sk-|sk_live_|sk_test_|ghp_|gho_|ghs_|github_pat_|xox[abp]-)[A-Za-z0-9_-]{8,}"), r"\1***"),
