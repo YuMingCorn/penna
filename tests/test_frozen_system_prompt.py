@@ -122,7 +122,7 @@ async def test_a_summary_compaction_keeps_the_old_prompt_for_the_summary_request
     home, repo, index = _tree(tmp_path)
     model = FakeModel(text("嗨"), text("手動摘要"), text("摘要之後的回答"))
     agent = _agent(repo, home, model)
-    await _run(query("hello", agent))
+    await _run(query("hello " + "x" * 8000, agent))   # 對話要比摘要長，摘要才會取代它
     _save_memory(index)
 
     await _run(compact_now(agent))
