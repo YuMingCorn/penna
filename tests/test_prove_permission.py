@@ -247,6 +247,15 @@ def test_merging_a_worktree_never_proceeds_without_the_user_even_with_an_allowin
     assert merge_verdict(workdir, mode, "allow") in ("ask", "deny")
 
 
+@pytest.mark.parametrize("mode", MODES)
+def test_a_hand_written_allow_rule_counts_as_the_users_confirmation_for_a_merge_outside_plan_mode(mode, workdir):
+    engine = scoped_engine(workdir, mode, allow=["MergeTaskWorktree"])
+    verdict = asyncio.run(engine.check_async(MERGE_TOOL, {"taskId": "1"})).verdict
+    assert verdict == ("deny" if mode == "plan" else "allow")
+    asked = scoped_engine(workdir, mode, allow=["MergeTaskWorktree"], ask=["MergeTaskWorktree"])
+    assert asyncio.run(asked.check_async(MERGE_TOOL, {"taskId": "1"})).verdict in ("ask", "deny")
+
+
 def probe_is_case_insensitive(root: Path) -> bool:
     marker = root / "CaseProbe.TMP"
     marker.write_text("x", encoding="utf-8")

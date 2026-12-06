@@ -400,7 +400,7 @@ pip install playwright && python -m playwright install chromium     # 或 pip in
 
 ### 任務 worktree
 
-`TaskCreate(isolation="worktree")` 的任務在認領時會建立 git worktree（`.agent/worktrees/task-<id>`，分支 `agent/task-<id>`），認領任務（標成進行中）的 agent 會在工具結果裡收到 worktree 的路徑，並被要求所有改檔與指令都在那裡進行（penna 不會自動切換它的工作目錄）。標成完成前必須在 worktree 裡 commit。lead 用 `MergeTaskWorktree` 合併回主目錄，每次都要你確認；有衝突時自動 `git merge --abort`、主目錄不變，任務改成 needs_attention 交給你處理。工作目錄不是 git repo 時直接失敗，不會退回主目錄工作。
+`TaskCreate(isolation="worktree")` 的任務在認領時會建立 git worktree（`.agent/worktrees/task-<id>`，分支 `agent/task-<id>`），認領任務（標成進行中）的 agent 會在工具結果裡收到 worktree 的路徑，並被要求所有改檔與指令都在那裡進行（penna 不會自動切換它的工作目錄）。標成完成前必須在 worktree 裡 commit。lead 用 `MergeTaskWorktree` 合併回主目錄，每次都要你確認：bypassPermissions、dontAsk、auto 模式都不會自動放行，確認時也沒有「一律允許」的選項。唯一的例外是你在 settings 檔裡親手寫的 allow 規則（例如 `"allow": ["MergeTaskWorktree"]`），penna 把它當成你事先確認過，在 plan 以外的模式直接合併；plan 模式一律拒絕，deny 和 ask 規則也照樣優先。有衝突時自動 `git merge --abort`、主目錄不變，任務改成 needs_attention 交給你處理。工作目錄不是 git repo 時直接失敗，不會退回主目錄工作。
 
 ### 對話存檔與崩潰復原
 
