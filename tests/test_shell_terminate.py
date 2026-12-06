@@ -116,3 +116,32 @@ async def test_an_exited_leader_gets_no_signal_and_no_wait_but_the_tree_still_di
     assert time.perf_counter() - t0 < 0.5
     await asyncio.sleep(0.3)
     assert not alive(grand) and not (tmp_path / "grand.cleanup").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not console_signals_work(), reason="Windows 沒有主控台，送不出 CTRL_BREAK")
+async def test_cancelling_the_bash_tool_reaches_the_graceful_stop_through_the_real_shell(tmp_path):
+    """走 Bash 工具本身（spawn → 偵測到的 shell → 指令），不是直接呼叫 collect。"""
+    from types import SimpleNamespace
+
+    from penna.tools.bash import _bash
+
+    script = tmp_path / "child.py"
+    script.write_text(child(tmp_path, "parent", "raise KeyboardInterrupt"), encoding="utf-8")
+    py = Path(sys.executable).as_posix()
+    ctx = SimpleNamespace(workdir=tmp_path,
+                          child_env=SimpleNamespace(environ_without_secrets=lambda: dict(os.environ)))
+    task = asyncio.create_task(_bash({"command": f'"{py}" "{script.as_posix()}"'}, ctx))
+    for _ in range(200):
+        if (tmp_path / "parent.pid").exists():
+            break
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(0.2)
+    pid = int((tmp_path / "parent.pid").read_text(encoding="utf-8"))
+    t0 = time.perf_counter()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert time.perf_counter() - t0 < 2.5
+    assert (tmp_path / "parent.cleanup").exists()
+    assert not alive(pid)

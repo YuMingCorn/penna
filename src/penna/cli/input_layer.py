@@ -518,7 +518,7 @@ class InputRouter:
             full_screen=False,
             input=self._pt_input, output=self._pt_output,
         )
-        app.timeoutlen = ESC_TIMEOUT_S
+        app.timeoutlen = app.ttimeoutlen = ESC_TIMEOUT_S
         app.run()
         if state["cancelled"]:
             raise EOFError
@@ -630,7 +630,7 @@ class InputRouter:
             key_bindings=kb, full_screen=False, erase_when_done=True,
             input=self._pt_input, output=self._pt_output,
         )
-        app.timeoutlen = ESC_TIMEOUT_S
+        app.timeoutlen = app.ttimeoutlen = ESC_TIMEOUT_S
         try:
             app.run()
         except KeyboardInterrupt:
@@ -712,7 +712,7 @@ class InputRouter:
                            on_edit_change=lambda event, editing: focus_window(event.app, field_window if editing else page))
         app = Application(layout=Layout(HSplit([page, field_container]), focused_element=page),
                           key_bindings=kb, full_screen=False, erase_when_done=True)
-        app.timeoutlen = ESC_TIMEOUT_S
+        app.timeoutlen = app.ttimeoutlen = ESC_TIMEOUT_S
         app.run()
 
     def _read_repl_line(self) -> str:

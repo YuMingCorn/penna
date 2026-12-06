@@ -16,6 +16,8 @@ import sys
 import time
 
 import pytest
+
+from penna.cli.keymap import ESC_TIMEOUT_S
 from prompt_toolkit.application import get_app_or_none
 from prompt_toolkit.application.current import set_app
 from prompt_toolkit.formatted_text import fragment_list_to_text, to_formatted_text
@@ -257,6 +259,8 @@ async def test_esc_in_the_steering_line_interrupts_and_keeps_the_draft():
             await until(lambda: interrupts)
             await live(router)
             assert router._steer._session.default_buffer.text == "草稿" and interrupts == [1]
+            app = router._steer._session.app
+            assert app.timeoutlen == app.ttimeoutlen == ESC_TIMEOUT_S        # 單按 Esc 不用等 0.5 秒才算數
 
 
 @pytest.mark.asyncio
