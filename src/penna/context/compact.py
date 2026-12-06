@@ -233,7 +233,13 @@ def select_recent_tail(messages: list[dict[str, Any]], keep_turns: int, max_toke
     turn_starts = [i for i in _turn_starts(messages)
                    if messages[i].get("role") == "user" or messages[i].get("tool_calls")]
     candidates = user_starts[-keep_turns:] + (turn_starts if max_tokens > 0 else turn_starts[-keep_turns:])
-    start = next((i for i in candidates if fits(i)), None)
+    # 還沒讀的那一輪（最後一則 assistant 與它的結果）一定要在尾段裡：後面接的插話或背景通知不能讓尾段從它之後開始；
+    # 這一輪自己就放不進預算時寧可超出預算，也不丟掉（一般壓縮已先用 fit_tool_results 縮過；溢位時沒有，那時只靠截短與清除）。
+    last_assistant = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=None)
+    unread_round = last_assistant if _unread_results(messages) else None
+    if unread_round is not None:
+        candidates = [i for i in candidates if i <= unread_round]
+    start = next((i for i in candidates if fits(i)), unread_round)
     return [] if start is None else [dict(m) for m in messages[start:]]
 
 

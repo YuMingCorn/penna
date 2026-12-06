@@ -437,7 +437,10 @@ def test_tail_is_a_proper_suffix_with_intact_pairs(msgs, keep, budget):
     if tail:
         assert tail == msgs[len(msgs) - len(tail):] and len(tail) < len(msgs)
         assert tail[0]["role"] != "tool" and pairs_ok([m for m in tail])
-        assert budget <= 0 or estimate_tokens(tail) <= budget
+        # 模型還沒讀的那一輪（最後一則 assistant 加它的結果）自己放不進預算時，尾段照樣從它開始
+        unread_round = msgs[-1]["role"] == "tool" and msgs[len(msgs) - len(tail)]["role"] == "assistant" and \
+            all(m["role"] == "tool" for m in tail[1:])
+        assert budget <= 0 or estimate_tokens(tail) <= budget or unread_round
 
 
 @FAST

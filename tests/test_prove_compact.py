@@ -76,6 +76,12 @@ def pairs_intact(messages: list[dict]) -> bool:
     return not pending
 
 
+def starts_at_unread_round(messages: list[dict], tail: list[dict]) -> bool:
+    """尾段正是從模型還沒讀的那一輪（最後一則 assistant 加它的工具結果）開始：這一輪自己放不進預算時照留，不算超出預算。"""
+    last_assistant = max(i for i, m in enumerate(messages) if m["role"] == "assistant")
+    return messages[-1]["role"] == "tool" and len(messages) - len(tail) == last_assistant
+
+
 def has_adjacent_users(messages: list[dict]) -> bool:
     return any(a["role"] == "user" and b["role"] == "user" for a, b in zip(messages, messages[1:]))
 
@@ -96,7 +102,7 @@ def test_recent_tail_is_a_proper_suffix_that_keeps_every_call_with_its_results_a
             else:
                 ok = (tail == messages[len(messages) - len(tail):] and len(tail) < len(messages)
                       and tail[0]["role"] != "tool" and pairs_intact(tail)
-                      and (budget <= 0 or estimate_tokens(tail) <= budget))
+                      and (budget <= 0 or estimate_tokens(tail) <= budget or starts_at_unread_round(messages, tail)))
             if not ok:
                 violations.append((len(messages), keep, budget))
     assert violations == []
