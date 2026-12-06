@@ -88,7 +88,8 @@ async def test_waiting_lines_show_right_above_the_input_in_order_and_vanish_when
 
         assert h.router.drain_steer() == ["先跑測試", "再看 README"]          # 送出的順序就是畫面上的順序
         await until(lambda: preview(h) == [])
-        assert "Enter 送出" in rendered_rows(h)[input_row(h) - 1]            # 空的時候不佔列：輸入框上面直接是分隔線
+        assert set(rendered_rows(h)[input_row(h) - 1]) == {"─"}             # 空的時候不佔列：輸入框上面直接是分隔線
+        assert "Enter 排隊" in rendered_rows(h)[input_row(h) + 1]            # 執行中的操作提示在輸入框下面
 
 
 @pytest.mark.asyncio

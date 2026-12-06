@@ -14,7 +14,7 @@ from rich.console import Console
 
 from penna.cli.app import build, run_once
 from penna.cli.args import parse_args
-from penna.cli.tui_state import AppState, AppStateStore, Approval, RunningTool
+from penna.cli.tui_state import AppState, AppStateStore, RunningTool
 from penna.cli.commands import App, dispatch, repetition_config
 from penna.cli.render import Renderer
 from penna.cli.views import effective_window
@@ -216,16 +216,6 @@ def test_tool_progress_updates_that_tool_and_the_label():
     assert store.get().activity.label == "執行 Slow" and store.get().tools[0].progress == ""
 
 
-def test_renderer_records_the_pending_approval_until_that_call_is_decided():
-    r, store, _ = make_renderer()
-    r.handle(ev.PermissionRequest(tool_call_id="p1", tool="Bash", args={"command": "rm x"}, reason="需要確認"))
-    assert store.get().approval == Approval("p1", "lead", "Bash", "需要確認")
-    r.handle(ev.PermissionDecision(tool_call_id="other", tool="Bash", verdict="allow"))
-    assert store.get().approval is not None
-    r.handle(ev.PermissionDecision(tool_call_id="p1", tool="Bash", verdict="allow", source="user"))
-    assert store.get().approval is None
-
-
 def test_repetition_warning_and_stream_restart_change_the_label():
     r, store, _ = make_renderer()
     r.handle(ev.RepetitionWarning(channel="text", pattern="loop loop", repeat_count=7, reason="repeat"))
@@ -241,12 +231,12 @@ def test_task_changes_do_not_touch_the_ui_state():
     assert store.get() == AppState() and notified.count == 0
 
 
-def test_done_leaves_no_activity_tool_or_approval_behind():
+def test_done_leaves_no_activity_or_tool_behind():
     r, store, _ = make_renderer()
     r.handle(ev.TextDelta(text="hi"))
     r.handle(ev.ToolCall(id="c1", name="Read", args={}))
     r.handle(ev.PermissionRequest(tool_call_id="p2", tool="Write", args={}, reason="r"))
-    assert store.get().activity and store.get().tools and store.get().approval
+    assert store.get().activity and store.get().tools
     r.handle(ev.Done(final_text="", stop_reason="max_turns", turns=3))
     assert store.get() == AppState()   # 上一次請求的標籤不會留到下一次，狀態列不需要再過濾
 
@@ -270,7 +260,7 @@ async def test_an_interrupted_request_leaves_nothing_running_in_the_store(work):
             break
         await asyncio.sleep(0.01)
     app.renderer.handle(ev.PermissionRequest(tool_call_id="p1", tool="Hang", args={}, reason="r"))
-    assert [t.name for t in store.get().tools] == ["Hang"] and store.get().approval is not None
+    assert [t.name for t in store.get().tools] == ["Hang"]
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
     assert store.get() == AppState()

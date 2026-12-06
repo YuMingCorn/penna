@@ -10,7 +10,7 @@ from dataclasses import replace
 
 import pytest
 
-from penna.cli.tui_state import Activity, AppState, AppStateStore, Approval, RunningTool, idle
+from penna.cli.tui_state import Activity, AppState, AppStateStore, RunningTool, idle
 
 from .test_screen import Harness, until
 from .test_screen_redraw import Frames
@@ -28,12 +28,12 @@ def doing(label: str):
 
 
 def asking(reason: str):
-    """換一個等待確認的理由：會讓畫面重繪，但活動列開著時的 5 Hz 轉圈不會混進來（那是 test_screen_redraw 的事）。"""
-    return lambda s: replace(s, approval=Approval("c1", "lead", "Bash", reason))
+    """換一個工具進度：會讓畫面重繪，但活動列開著時的 5 Hz 轉圈不會混進來（那是 test_screen_redraw 的事）。"""
+    return lambda s: replace(s, tools=(RunningTool("c1", "Bash", "lead", reason),))
 
 
 def test_a_new_store_starts_empty():
-    assert AppStateStore().get() == AppState(activity=None, tools=(), approval=None)
+    assert AppStateStore().get() == AppState(activity=None, tools=())
     first = AppState(activity=Activity("回覆中"))
     assert AppStateStore(first).get() is first
 
@@ -61,8 +61,7 @@ def test_a_real_change_notifies_exactly_once_after_the_state_is_stored():
     store = AppStateStore()
     seen: list[AppState] = []
     store.listen(lambda: seen.append(store.get()))
-    new = store.update(lambda s: replace(s, tools=(RunningTool("c1", "Read", "lead"),),
-                                         approval=Approval("p1", "lead", "Bash", "r")))
+    new = store.update(lambda s: replace(s, tools=(RunningTool("c1", "Read", "lead"),)))
     assert seen == [new] and store.get() is new
 
 
@@ -78,7 +77,7 @@ def test_the_listener_can_be_replaced_or_removed():
 
 
 def test_idle_clears_what_belongs_to_one_request():
-    busy = AppState(Activity("執行 Bash"), 1.0, (RunningTool("c1", "Bash", "lead"),), Approval("p1", "lead", "Bash", "r"))
+    busy = AppState(Activity("執行 Bash"), 1.0, (RunningTool("c1", "Bash", "lead"),))
     assert idle(busy) == AppState()
 
 

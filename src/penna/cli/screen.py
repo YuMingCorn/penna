@@ -16,7 +16,7 @@ from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import set_app
 from prompt_toolkit.completion import CompleteEvent, DynamicCompleter
 from prompt_toolkit.document import Document
-from prompt_toolkit.filters import Condition, Never, is_searching
+from prompt_toolkit.filters import Condition, Never
 from prompt_toolkit.formatted_text import ANSI, FormattedText, to_formatted_text
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import (ConditionalContainer, DynamicContainer, Float, FloatContainer, HSplit, Layout, Window,
@@ -36,7 +36,7 @@ from .keymap import (ESC_TIMEOUT_S, add_prompt_bindings, focus_window, hidden_fi
 from .term import (DECRQM_SYNC, ESU, SyncOutput, flag_cells, is_vt_output, parse_sync_reply, replay_text,
                    set_flag_cells, split_raw_lines, supports_sync, sync_override)
 from .theme import current_theme
-from .tui_state import AppStateStore, unseen
+from .tui_state import AppStateStore, Focus, focus_of, unseen
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -63,14 +63,17 @@ WHEEL_ROWS = 3
 WAITING_SHOWN = 2
 MUTED = "fg:#9ca3af"
 SPINNER = "·✢✳✶✻✽"
-HINT_PARTS = (
-    ("Enter", " 送出"),
-    ("Esc Enter", " 換行"),
-    ("PgUp/PgDn", " 捲動"),
-    ("Shift+Tab", " 模式"),
-    ("Ctrl-C", " 中斷"),
-    ("Ctrl-D", " 離開"),
-)
+_SCROLL = ("PgUp/PgDn", " 捲動")
+HINTS: dict[Focus, tuple[tuple[str, str], ...]] = {
+    Focus.MODAL: (("Esc", " 關閉"),),
+    Focus.SEARCH: (("Ctrl-R", " 上一筆"), ("Enter", " 選用"), ("Ctrl-G", " 取消")),
+    Focus.APPROVAL: (("Enter", " 確認"), ("Esc", " 取消"), _SCROLL),
+    Focus.AUTOCOMPLETE: (("Tab", " 下一個"), ("↑/↓", " 選擇"), ("Enter", " 送出")),
+    Focus.RUNNING: (("Enter", " 排隊"), ("↑", " 取回"), _SCROLL, ("Ctrl-C", " 中斷")),
+    Focus.COMPOSER: (("Enter", " 送出"), ("Alt+Enter", " 換行"), _SCROLL, ("Shift+Tab", " 模式"), ("Ctrl-D", " 離開")),
+}
+INTERRUPT_HINT = "Ctrl-C 中斷"
+_INTERRUPTIBLE = frozenset({Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER})   # 這些焦點下 Ctrl-C 會中斷請求
 _MODE_PROMPT_COLORS = {
     "plan": "#c084fc",
     "acceptEdits": "#34d399",
@@ -585,6 +588,7 @@ class FullScreen:
             Window(_WaitingControl(self), dont_extend_height=True),
             self.input_area,
             search,
+            Window(FormattedTextControl(self._hint_fragments), height=1),
             Window(FormattedTextControl(self._status_fragments), height=1),
         ])
         root = FloatContainer(body, floats=[Float(xcursor=True, ycursor=True,
@@ -596,6 +600,7 @@ class FullScreen:
         if self.sync is not None:
             self.app.before_render += self.sync.begin
         self.app.after_render += self._on_frame
+        self.input_area.buffer.on_text_changed += self._drop_notice   # 提示（已中斷、模式）一打字就過時了
 
     @property
     def console(self) -> Console:
@@ -749,7 +754,8 @@ class FullScreen:
         now = self.clock()
         elapsed = fmt_elapsed(now - (state.request_started if state.request_started is not None else now))
         tail = ""
-        for tail in (f" ({elapsed} · Ctrl-C 中斷)", f" ({elapsed})"):
+        tiers = (f" ({elapsed} · {INTERRUPT_HINT})", f" ({elapsed})") if self.focus() in _INTERRUPTIBLE else (f" ({elapsed})",)
+        for tail in tiers:
             if get_cwidth(head) + get_cwidth(label) + get_cwidth(tail) <= width:
                 break
         else:
@@ -816,6 +822,15 @@ class FullScreen:
             self._status_console.print(text, end="", soft_wrap=True)
         return ansi_fragments(cap.get())
 
+    def _drop_notice(self, _buf: Any) -> None:
+        self.notice = ""
+
+    def focus(self) -> Focus:
+        return focus_of(panel=self.panel is not None, searching=self.app.layout.is_searching,
+                        asking=self.question is not None,
+                        completing=self.input_area.buffer.complete_state is not None,
+                        running=self._request_running)
+
     def _picking(self) -> bool:
         q = self.question
         return q is not None and bool(q.choices) and not q.free_mode
@@ -844,16 +859,19 @@ class FullScreen:
         if not self.transcript.at_bottom():
             i, n = self.transcript.position()
             return [("bold bg:#78350f fg:#fef08a", f" {self._scrolled_rule(i, n)} ")]
+        return []
+
+    def _hint_fragments(self) -> Fragments:
+        """輸入框下方那一行：有通知時顯示通知，否則顯示目前焦點能用的按鍵。"""
         t = current_theme()
         if self.notice:
-            return [(f"bold bg:{t.highlight_bg} fg:{t.highlight_fg}", f" {self.notice} ")]
-        frags: Fragments = [("", " ")]
-        for idx, (key, desc) in enumerate(HINT_PARTS):
+            return [(f"bold fg:{t.highlight_fg}", f"  {self.notice}")]
+        frags: Fragments = [("", "  ")]
+        for idx, (key, desc) in enumerate(HINTS[self.focus()]):
             if idx:
                 frags.append(("fg:#475569", " · "))
             frags.append((f"fg:{t.highlight_fg}", key))
             frags.append(("fg:#64748b", desc))
-        frags.append(("", " "))
         return frags
 
     def _scrolled_rule(self, i: int, n: int) -> str:
@@ -927,10 +945,14 @@ class FullScreen:
 
     def _bindings(self) -> KeyBindings:
         kb = KeyBindings()
-        picking = Condition(self._picking)
-        asking = Condition(lambda: self.question is not None)
-        paneling = Condition(lambda: self.panel is not None)
-        editing = ~picking & ~paneling & ~is_searching
+        def at(*focuses: Focus) -> Condition:
+            return Condition(lambda: self.focus() in focuses)
+
+        picking = Condition(self._picking)          # 焦點在 APPROVAL、而且是選單（不是文字提問或自由輸入）
+        asking = at(Focus.APPROVAL)
+        paneling = at(Focus.MODAL)
+        composing = at(Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER)
+        editing = (composing | asking) & ~picking
 
         @kb.add("enter", filter=editing)
         def _enter(event):
@@ -966,7 +988,7 @@ class FullScreen:
         def _to_bottom(event):
             self.scroll_to_bottom()
 
-        @kb.add("c-c", filter=~is_searching)
+        @kb.add("c-c", filter=~at(Focus.SEARCH))
         def _ctrl_c(event):
             buf = self.input_area.buffer
             if self.question is not None:
@@ -988,7 +1010,7 @@ class FullScreen:
             else:
                 self._deliver(None)
 
-        @kb.add("up", filter=~asking & ~paneling & ~is_searching & Condition(lambda: not self.input_area.text))
+        @kb.add("up", filter=composing & Condition(lambda: not self.input_area.text))
         def _pull_back(event):
             buf = self.input_area.buffer
             line = self.take_back()

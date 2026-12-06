@@ -403,7 +403,7 @@ def clear_activity(h: Harness) -> None:
 
 
 def activity_row(h: Harness) -> str | None:
-    """活動列的文字；分隔線的操作提示也寫著「Ctrl-C 中斷」，所以認「(秒數 · Ctrl-C 中斷)」。"""
+    """活動列的文字；輸入框下面的操作提示也寫著「Ctrl-C 中斷」，所以認「(秒數 · Ctrl-C 中斷)」。"""
     return next((r for r in rows(h) if re.search(r"\(\d+(\.\d)?s · Ctrl-C 中斷\)$", r)), None)
 
 
@@ -431,7 +431,7 @@ async def test_activity_row_shows_the_label_and_elapsed_time_only_while_a_reques
         assert row.endswith("思考中… (12s · Ctrl-C 中斷)")
         assert window.render_info.window_height == idle_height - 1      # 多出來的一列是從對話紀錄讓出來的
         below = rows(h)[rows(h).index(row) + 1]
-        assert "Enter 送出" in below                                   # 就在分隔線（操作提示那一列）正上方
+        assert set(below) == {"─"}                                     # 就在輸入框上方的分隔線正上方
 
         clock.now += 3.0                                              # 時間只往前走：已經過的秒數畫的時候才算
         await until(lambda: "(15s · Ctrl-C 中斷)" in (activity_row(h) or ""), timeout=1.0)

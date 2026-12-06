@@ -16,7 +16,7 @@ from rich.text import Text
 from ..runtime import events as ev
 from ..tools.ask_user import call_headers, result_summary
 from .theme import current_theme
-from .tui_state import (Activity, AppState, AppStateStore, Approval, Card, RunningTool, ThinkingCard, ToolCard,
+from .tui_state import (Activity, AppState, AppStateStore, Card, RunningTool, ThinkingCard, ToolCard,
                         cancel_running, idle, put_card, toggle_expanded)
 
 RESULT_PREVIEW_LINES = 4
@@ -744,12 +744,8 @@ class Renderer:
                 if more is not None:
                     self.console.print(Text(more[0], style=more[1]))
         elif isinstance(e, ev.PermissionRequest):
-            approval = Approval(e.tool_call_id, e.agent, e.tool, e.reason)
-            update(lambda s: replace(s, approval=approval))
             self._line(f"? {self._prefix(e.agent)}{e.tool} 需要確認：{e.reason}", "yellow")
         elif isinstance(e, ev.PermissionDecision):
-            update(lambda s: replace(s, approval=None)
-                   if s.approval is not None and s.approval.tool_call_id == e.tool_call_id else s)
             if e.verdict == "deny" and e.source != "user":
                 self._line(f"· 已拒絕 {e.tool}：{e.reason}", "red dim")
             elif e.verdict == "allow" and e.remember and not e.rules:

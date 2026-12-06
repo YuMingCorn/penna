@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -20,14 +21,6 @@ class RunningTool:
     name: str
     agent: str
     progress: str = ""
-
-
-@dataclass(frozen=True)
-class Approval:
-    tool_call_id: str
-    agent: str
-    tool: str
-    reason: str
 
 
 CardState = Literal["running", "success", "error", "canceled"]
@@ -62,7 +55,6 @@ class AppState:
     activity: Activity | None = None
     request_started: float | None = None
     tools: tuple[RunningTool, ...] = ()
-    approval: Approval | None = None
     unseen_output: bool = False
     cards: tuple[Card, ...] = ()
     expanded: frozenset[str] = frozenset()
@@ -94,12 +86,34 @@ def cancel_running(state: AppState) -> AppState:
     return replace(state, cards=tuple(replace(c, state="canceled") if running(c) else c for c in state.cards))
 
 
+class Focus(Enum):
+    """誰收按鍵。由上到下優先：上層存在時下層看不到按鍵。"""
+    MODAL = "modal"                 # 面板（/model、/resume 等）
+    SEARCH = "search"               # Ctrl-R 歷史搜尋
+    APPROVAL = "approval"           # 權限確認、選單或文字提問
+    AUTOCOMPLETE = "autocomplete"   # 補全選單開著
+    RUNNING = "running"             # 請求執行中，輸入框可打字排隊
+    COMPOSER = "composer"           # 閒置的輸入框
+
+
+def focus_of(*, panel: bool, searching: bool, asking: bool, completing: bool, running: bool) -> Focus:
+    if panel:
+        return Focus.MODAL
+    if searching:
+        return Focus.SEARCH
+    if asking:
+        return Focus.APPROVAL
+    if completing:
+        return Focus.AUTOCOMPLETE
+    return Focus.RUNNING if running else Focus.COMPOSER
+
+
 def unseen(value: bool) -> Callable[[AppState], AppState]:
     return lambda state: replace(state, unseen_output=value)
 
 
 def idle(state: AppState) -> AppState:
-    return replace(state, activity=None, request_started=None, tools=(), approval=None)
+    return replace(state, activity=None, request_started=None, tools=())
 
 
 class AppStateStore:

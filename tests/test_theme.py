@@ -117,7 +117,7 @@ def test_the_screen_prompt_and_hint_row_follow_the_theme():
         screen = FullScreen(input=inp, output=DummyOutput(), mouse=False)
         set_theme("forest")
         assert screen._prompt_fragments() == [("bold fg:#34d399", "> ")]
-        styles = {style for style, text in screen._rule_fragments() if text in ("Enter", "Ctrl-C")}
+        styles = {style for style, text in screen._hint_fragments() if text in ("Enter", "Ctrl-D")}
         assert styles == {"fg:#6ee7b7"}
         set_theme("sakura")
         assert screen._prompt_fragments() == [("bold fg:#f472b6", "> ")]
