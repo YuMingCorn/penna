@@ -57,6 +57,36 @@ def test_at_path_finds_a_deep_file_by_fuzzy_name_and_skips_ignored_dirs(tmp_path
     assert completion.at_path_candidates(tmp_path, "zzz") == []
 
 
+def test_at_path_hides_files_a_read_deny_rule_blocks(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "secret_keys.py").write_text("", encoding="utf-8")
+    (tmp_path / "src" / "secret_ok.py").write_text("", encoding="utf-8")
+    (tmp_path / "secret_top.txt").write_text("", encoding="utf-8")
+    completion._scan_cache.clear()
+    denied = lambda p: p.name in {"secret_keys.py", "secret_top.txt"}      # noqa: E731
+    assert completion.at_path_candidates(tmp_path, "secret", denied) == [("src/secret_ok.py", False)]
+    assert completion.at_path_candidates(tmp_path, "src/", denied) == [("src/secret_ok.py", False)]
+
+
+def test_completer_reads_the_deny_rules_each_time(tmp_path):
+    (tmp_path / "keys.txt").write_text("", encoding="utf-8")
+    rules = {"deny": False}
+    comp = completion.make_completer([], tmp_path, lambda: (lambda p: p.name == "keys.txt") if rules["deny"] else None)
+    assert [c.text for c in comp.get_completions(_doc("@ke"), None)] == ["@keys.txt"]
+    rules["deny"] = True
+    assert list(comp.get_completions(_doc("@ke"), None)) == []
+
+
+def test_a_slow_scan_stops_at_the_time_budget_and_keeps_what_it_found(tmp_path, monkeypatch):
+    for i in range(50):
+        (tmp_path / f"f{i:02}.txt").write_text("", encoding="utf-8")
+    ticks = iter(range(10_000))
+    monkeypatch.setattr(completion.time, "perf_counter", lambda: next(ticks) * 0.2)     # 每看一個檔案過 0.2 秒
+    completion._scan_cache.clear()
+    found = completion.project_files(tmp_path)
+    assert 0 < len(found) < 50
+
+
 def test_fuzzy_rank_puts_name_prefix_before_substring_before_scattered_letters():
     names = ["a/xtargetx.py", "a/b/c/t_a_r_g_e_t.py", "a/target.py", "target/readme.md"]
     ranked = sorted((r, n) for n in names if (r := completion.fuzzy_rank("target", n)) is not None)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +11,9 @@ from ..tools.files import ignored_dirs, walk_files
 AT_PATH_MAX_ENTRIES = 200
 AT_SCAN_MAX_FILES = 20_000      # 遞迴找檔案最多看這麼多個，大型專案也不會卡住輸入
 AT_SCAN_TTL_S = 5.0             # 檔案清單快取幾秒：每打一個字不用重新走一次目錄
+AT_SCAN_BUDGET_S = 0.5          # 一次掃描最多花這麼久；超過就用已經找到的
 _scan_cache: dict[str, tuple[float, list[str]]] = {}
+Denied = Callable[[Path], bool] | None
 
 
 def fuzzy_rank(query: str, text: str) -> float | None:
@@ -33,25 +36,27 @@ def fuzzy_rank(query: str, text: str) -> float | None:
 
 
 def project_files(workdir: Path) -> list[str]:
-    """工作目錄底下的檔案（相對路徑，用 /）：略過 .gitignore 列的目錄、隱藏檔與 PRUNE_DIRS。"""
+    """工作目錄底下的檔案（相對路徑，用 /）：略過 .gitignore 列的目錄、隱藏檔與 PRUNE_DIRS。
+    讀取拒絕規則不在這裡套用：規則可能改變，快取不能存著舊的結果。"""
     key = str(workdir)
     now = time.monotonic()
     hit = _scan_cache.get(key)
     if hit is not None and now - hit[0] < AT_SCAN_TTL_S:
         return hit[1]
     files: list[str] = []
+    started = time.perf_counter()
     for entry in walk_files(workdir, ignored_dirs(workdir), hidden=False):
         files.append(Path(os.path.relpath(entry.path, workdir)).as_posix())
-        if len(files) >= AT_SCAN_MAX_FILES:
+        if len(files) >= AT_SCAN_MAX_FILES or time.perf_counter() - started > AT_SCAN_BUDGET_S:
             break
     _scan_cache[key] = (now, files)
     return files
 
 
-def at_path_candidates(workdir: Path, partial: str) -> list[tuple[str, bool]]:
+def at_path_candidates(workdir: Path, partial: str, denied: Denied = None) -> list[tuple[str, bool]]:
     """空的或以 / 結尾就列那一層目錄；否則先列這一層開頭符合的，再接整個專案裡模糊符合的檔案。"""
     norm = partial.replace("\\", "/")
-    listed = _one_level(workdir, norm)
+    listed = _one_level(workdir, norm, denied)
     if not norm or norm.endswith("/") or norm.startswith(("/", ".")):
         return listed                       # 瀏覽目錄、絕對路徑、隱藏檔與 ../ 都只看那一層
     seen = {rel for rel, _ in listed}
@@ -61,11 +66,16 @@ def at_path_candidates(workdir: Path, partial: str) -> list[tuple[str, bool]]:
         if rank is not None and rel not in seen:
             scored.append((rank, len(rel), rel))
     scored.sort()
-    found = listed + [(rel, False) for _, _, rel in scored]
+    found = listed[:]
+    for _, _, rel in scored:
+        if len(found) >= AT_PATH_MAX_ENTRIES:
+            break
+        if denied is None or not denied(Path(os.path.realpath(workdir / rel))):
+            found.append((rel, False))
     return found[:AT_PATH_MAX_ENTRIES]
 
 
-def _one_level(workdir: Path, norm: str) -> list[tuple[str, bool]]:
+def _one_level(workdir: Path, norm: str, denied: Denied = None) -> list[tuple[str, bool]]:
     head, _, prefix = norm.rpartition("/")
     base = workdir / head if head else workdir
     if norm.startswith("/"):
@@ -88,6 +98,8 @@ def _one_level(workdir: Path, norm: str) -> list[tuple[str, bool]]:
             is_dir = entry.is_dir()
         except OSError:
             is_dir = False
+        if not is_dir and denied is not None and denied(Path(os.path.realpath(entry.path))):
+            continue
         found.append((shown_head + name + ("/" if is_dir else ""), is_dir))
     found.sort(key=lambda it: (not it[1], it[0].lower()))
     return found[:AT_PATH_MAX_ENTRIES]
@@ -102,15 +114,19 @@ def slash_matches(commands: list[tuple[str, str]], text: str) -> list[tuple[str,
     return [commands[i] for _, i in scored]
 
 
-def make_completer(commands: list[tuple[str, str]], workdir: Path) -> Any:
-    from prompt_toolkit.completion import Completer, Completion
+def make_completer(commands: list[tuple[str, str]], workdir: Path,
+                   read_denied: Callable[[], Denied] | None = None) -> Any:
+    """read_denied 每次掃描前取一次讀取拒絕規則（規則可能在對話中改變）。
+    包成 ThreadedCompleter：大型專案第一次掃描在背景執行緒跑，不卡住打字。"""
+    from prompt_toolkit.completion import Completer, Completion, ThreadedCompleter
 
     class ReplCompleter(Completer):
         def get_completions(self, document, complete_event):
             text = document.text_before_cursor
             word = text.rsplit(None, 1)[-1] if text.strip() and not text[-1].isspace() else ""
             if word.startswith("@"):
-                for rel, is_dir in at_path_candidates(workdir, word[1:]):
+                denied = read_denied() if read_denied is not None else None
+                for rel, is_dir in at_path_candidates(workdir, word[1:], denied):
                     yield Completion("@" + rel, start_position=-len(word),
                                      display_meta="目錄" if is_dir else "")
                 return
@@ -119,4 +135,4 @@ def make_completer(commands: list[tuple[str, str]], workdir: Path) -> Any:
             for name, desc in slash_matches(commands, text):
                 yield Completion(name, start_position=-len(text), display_meta=desc)
 
-    return ReplCompleter()
+    return ThreadedCompleter(ReplCompleter())

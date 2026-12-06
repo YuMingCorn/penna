@@ -120,8 +120,10 @@ class InputRouter:
         pt_input: Any = None,
         pt_output: Any = None,
         history_size: int = DEFAULT_HISTORY_SIZE,
+        read_denied: Callable[[], Callable[[Path], bool] | None] | None = None,
     ) -> None:
         self.console = console
+        self.read_denied = read_denied      # @ 補全不列出讀取被拒絕的檔案
         self.history_size = history_size
         self._pt_input = pt_input
         self._pt_output = pt_output
@@ -175,6 +177,7 @@ class InputRouter:
         screen.on_cycle_mode = lambda: str(self.on_cycle_mode() or "") if self.on_cycle_mode is not None else ""
         screen.waiting = self.waiting
         screen.take_back = self.take_back
+        screen.read_denied = self.read_denied
         for line in screen.take_pending():
             self._deliver(line)
 
@@ -257,7 +260,7 @@ class InputRouter:
         self._history = make_history(self.history_size)
         return PromptSession(
             history=self._history,
-            completer=make_completer(list(self._commands), self.workdir),
+            completer=make_completer(list(self._commands), self.workdir, self.read_denied),
             complete_while_typing=True,
             key_bindings=self._make_key_bindings(),
             bottom_toolbar=lambda: self._toolbar_text or None,

@@ -444,7 +444,7 @@ class SteerInput:
         r = self.router
         session = PromptSession(
             history=InMemoryHistory(),
-            completer=make_completer(list(r._commands), r.workdir),
+            completer=make_completer(list(r._commands), r.workdir, r.read_denied),
             complete_while_typing=Condition(self._wants_completion),
             key_bindings=self._key_bindings(),
             bottom_toolbar=self._toolbar,

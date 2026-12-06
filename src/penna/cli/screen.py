@@ -570,6 +570,7 @@ class FullScreen:
 
         self._commands = list(commands or [])
         self._workdir = os.fspath(workdir) if workdir else os.getcwd()
+        self.read_denied: Callable[[], Callable[[Path], bool] | None] | None = None
         self._completer_obj: Any = None
         # 啟動時指令清單還沒有（cli.app 在背景執行緒匯入）：每個按鍵都會要補全，補全器第一次建要匯入 input_layer，
         # 事件迴圈執行緒會卡在匯入鎖等背景執行緒。所以先不補全，set_commands 到了才開始
@@ -653,7 +654,8 @@ class FullScreen:
             from pathlib import Path
 
             from .completion import make_completer
-            self._completer_obj = make_completer(self._commands, Path(self._workdir))
+            self._completer_obj = make_completer(self._commands, Path(self._workdir),
+                                                 lambda: self.read_denied() if self.read_denied else None)
         return self._completer_obj
 
     def set_history(self, history: Any) -> None:

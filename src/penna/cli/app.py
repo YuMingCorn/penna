@@ -408,6 +408,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         screen.on_toggle_expand = renderer.toggle_latest_card
     interrupter = RequestInterrupter()
     router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=agent.scope.workdir,
+                         read_denied=lambda: agent.services.permissions.read_deny_filter(agent.check_scope()),
                          history_size=cfg.history_size)
     if screen is not None:
         router.attach_screen(screen)
