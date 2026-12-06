@@ -1,6 +1,6 @@
-"""Check that the code references in README*.md, docs/*.md and docs/*.html still point at real code.
+"""Check that the code references in README*.md (or the given .md/.html files) still point at real code.
 
-    python scripts/check_doc_refs.py            check README*.md, docs/*.md and docs/*.html; exit 1 on a broken reference
+    python scripts/check_doc_refs.py            check README*.md; exit 1 on a broken reference
     python scripts/check_doc_refs.py FILE...    check only these files (.md or .html)
 
 What it checks, inside backticks and fenced code blocks (in HTML: <code>, <pre>, class="mermaid" blocks and the
@@ -198,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("docs", nargs="*", type=Path)
     args = ap.parse_args(argv)
-    docs = [d.resolve() for d in args.docs] or sorted([*ROOT.glob("README*.md"), *ROOT.glob("docs/*.md"), *ROOT.glob("docs/*.html")])
+    docs = [d.resolve() for d in args.docs] or sorted(ROOT.glob("README*.md"))
     total, problems = 0, []
     for doc in docs:
         count, found = check_doc(doc)

@@ -1,11 +1,11 @@
 <p align="center"><img src="assets/penna-icon.svg" width="128" alt="penna 羽毛筆圖示"></p>
 <h1 align="center">penna</h1>
 <p align="center">跑在 OpenAI 相容模型之上的本地 agent。它會寫程式、讀寫 Office 檔案，可以在全螢幕終端機或瀏覽器裡使用。每個人在自己的電腦上執行，連自己的模型伺服器。</p>
-<p align="center"><a href="README.md">English README</a> · <a href="docs/penna-manual.zh-TW.md">使用手冊</a> · <a href="docs/penna-subsystems.zh-TW.md">子系統對照</a> · <a href="docs/penna-architecture.zh-TW.md">架構閱讀指南</a> · <a href="CHANGELOG.md">更新紀錄</a></p>
+<p align="center"><a href="README.md">English README</a> · <a href="CHANGELOG.md">更新紀錄</a></p>
 
 ## 1. 概念
 
-penna 是一個 agent，可以連任何 OpenAI 相容的 chat completions 端點：本機或區網上的模型（vLLM、SGLang、Ollama、llama.cpp、LM Studio），或雲端 API。也能直接打 Anthropic、Gemini 與 OpenAI（Codex）的原生 API：在 penna 裡輸入 `/config set provider anthropic` 後重新啟動，或在 `models.nodes` 給某個節點寫 `"provider": "anthropic"`，細節見手冊的「雲端 provider」一節。penna 把你的需求交給模型，執行模型呼叫的工具，在改動任何東西之前先問你，並即時顯示它在做什麼。
+penna 是一個 agent，可以連任何 OpenAI 相容的 chat completions 端點：本機或區網上的模型（vLLM、SGLang、Ollama、llama.cpp、LM Studio），或雲端 API。也能直接打 Anthropic、Gemini 與 OpenAI（Codex）的原生 API：在 penna 裡輸入 `/config set provider anthropic` 後重新啟動，或在 `models.nodes` 給某個節點寫 `"provider": "anthropic"`。penna 把你的需求交給模型，執行模型呼叫的工具，在改動任何東西之前先問你，並即時顯示它在做什麼。
 
 penna 一開始是給一位開發者用的 coding agent，現在服務兩種使用者：
 
@@ -28,15 +28,12 @@ penna 有 25 個內建工具，涵蓋檔案、shell 指令、網頁、Playwright
 
 ### 怎麼讀這份程式碼
 
-有兩條閱讀路線，兩條都寫在[架構閱讀指南](docs/penna-architecture.zh-TW.md)裡，每一步都標出要打開的檔案與符號。[docs/penna-architecture.html](docs/penna-architecture.html) 用一步加一個部分的圖呈現同樣的兩條路線；請下載後用瀏覽器開啟。
+有兩條閱讀路線。
 
 - **由上而下**：想跟著一次請求走時用這條。從 `penna` 指令往下讀：`cli/__init__.py::main`，接著 `cli/launch.py`（啟動與資料夾信任檢查）、`cli/app.py::build`（組裝 `Agent`）、`cli/app.py::run_session`（互動迴圈）、`runtime/loop.py::TurnRunner`（請求迴圈）、`model/pool.py` 與 `runtime/executor.py`、`permission/engine.py`（模型呼叫，以及帶權限檢查的工具呼叫），最後是 `context/`（設定、對話存檔、記憶、壓縮）。
 - **由下而上**：想先認識資料型別時用這條。模組在匯入時沒有循環，所以可以照匯入順序讀：先讀 `utils/`、`model/repetition.py` 與 `runtime/events.py`，再讀 `context/config.py` 與 `tools/base.py`，接著 `model/client.py` 與 `permission/engine.py`，然後 `runtime/executor.py`、`runtime/agent.py`、`runtime/loop.py`，最後是 `cli/`。
 
-同一份指南還有一張「要改 X，先讀 Y」的表，以及一節說明哪些檢查會抓到錯誤（見下面的「測試與發佈」）。另外兩份文件：
-
-- [子系統對照](docs/penna-subsystems.zh-TW.md)：常見的 agent 子系統（Engine、Tools、Skills、Plugins、Permissions、Hooks、Commands、MCP、Memory、Coordinator）各自在 penna 的哪些程式碼裡，以及 penna 沒有哪些。
-- [penna 整體架構](docs/penna-architecture-six-subsystems.html)：用逐步疊加的圖一次加上一個子系統，並追蹤一次真實請求經過全部子系統。請下載後用瀏覽器開啟。那次執行來自 [docs/penna-architecture-demo.py](docs/penna-architecture-demo.py)，只有模型是腳本化的。
+哪些檢查會抓到錯誤，見下面的「測試與發佈」。
 
 ## 3. 快速開始
 
@@ -80,7 +77,7 @@ penna 有 25 個內建工具，涵蓋檔案、shell 指令、網頁、Playwright
 
    想在瀏覽器裡用，改執行 `penna web`，它會開一個 `127.0.0.1` 的網頁。
 
-模型伺服器必須支援串流的 `/chat/completions` 與 function calling。啟動時 penna 會向伺服器查詢上下文視窗，和 `AGENT_CONTEXT_TOKENS` 不同時會警告。vLLM、SGLang、Ollama、llama.cpp、LM Studio 各自要開的伺服器選項見[使用手冊](docs/penna-manual.zh-TW.md)的「連到推論引擎」一節。
+模型伺服器必須支援串流的 `/chat/completions` 與 function calling。啟動時 penna 會向伺服器查詢上下文視窗，和 `AGENT_CONTEXT_TOKENS` 不同時會警告。
 
 ## 4. 安裝
 
@@ -199,7 +196,7 @@ penna 會檢查專案的設定檔（`.penna/settings.json`、`.penna/settings.lo
 
 在終端機裡 penna 預設開全螢幕介面，`--no-tui` 或 `AGENT_TUI=0` 改用行內介面。PgUp／PgDn 或滑鼠滾輪捲動對話紀錄，Ctrl+Home／Ctrl+End 跳到最上面或回到底部。每個工具呼叫是一張原地更新的卡片，模型的思考收合成一行「✻ 思考 N 字」，Ctrl+O 展開或收合最近一個被截斷的卡片或思考區塊。請求執行中送出的文字先排在輸入框上方的預覽裡，輸入框空著時按 ↑ 取回最新一則。權限詢問把「拒絕」列在第一個，直接按 Enter 就是拒絕。`/theme` 在執行中切換配色主題（`nebula`、`sunset`、`forest`、`sakura`），環境變數 `PENNA_THEME` 指定啟動時的主題。
 
-在 penna 裡輸入 `/help` 會列出全部斜線指令（`test_commands.py::test_help_lists_every_handler` 檢查清單完整）。每個指令的說明見[使用手冊](docs/penna-manual.zh-TW.md)。
+在 penna 裡輸入 `/help` 會列出全部斜線指令（`test_commands.py::test_help_lists_every_handler` 檢查清單完整）。
 
 ### 執行上限、崩潰復原與模型備援
 
@@ -207,11 +204,9 @@ penna 會檢查專案的設定檔（`.penna/settings.json`、`.penna/settings.lo
 - **崩潰復原**：對話存成只往後附加的事件日誌。penna 崩潰或被強制結束後，用 `--continue` 或 `--resume` 接續時，會說明哪些工具沒做完、哪些背景工作的結果不會回來，`/rewind` 也能回到崩潰前的檢查點。
 - **模型備援**：所有模型呼叫（主 agent、子 agent、壓縮、分類器、記憶挑選、prompt hook）都經過模型池。設定了多個節點時，連線錯誤、逾時或 502、503、504 會換到 `fallback_order` 的下一個節點。回覆輸出到一半才斷線時，作廢已輸出的部分並重送，最多 2 次。
 
-詳細的預設值與行為見[使用手冊](docs/penna-manual.zh-TW.md)的「執行上限」「對話存檔與崩潰復原」「多個模型節點與 API key」三節。
-
 ### 用 trace 當訓練資料
 
-每次執行的 trace 記下每次模型呼叫實際送出的請求與完整回應（文字、推理、工具呼叫）。`penna trace export <traces 目錄> -o train.jsonl` 把主 agent 的每一輪轉成一行 `{messages, tools, meta}`，格式是 OpenAI 對話格式。細節見[使用手冊](docs/penna-manual.zh-TW.md)的「把 trace 匯出成訓練資料」。
+每次執行的 trace 記下每次模型呼叫實際送出的請求與完整回應（文字、推理、工具呼叫）。`penna trace export <traces 目錄> -o train.jsonl` 把主 agent 的每一輪轉成一行 `{messages, tools, meta}`，格式是 OpenAI 對話格式。
 
 ### 從 0.0.21 或更早的版本升級
 
@@ -235,7 +230,7 @@ python scripts/verify.py --full   # 落地前：平行跑全部測試，再跑 v
 
 每個改到 `src/penna/` 的 commit 都要升版號：執行 `python scripts/bump_version.py "說明"`，它會升版並在 [CHANGELOG.md](CHANGELOG.md) 加一段。每個 clone 執行一次 `git config core.hooksPath .githooks`，忘了升版的 commit 就會被擋下。這個 pre-commit 也對暫存的檔案跑 `scripts/penna_lint.py --staged`。
 
-其他檢查：`python scripts/penna_lint.py` 的結果必須是 `0 new, 0 stale`；`tests/test_architecture_layers.py` 擋下沒登記的往上匯入與模組之間的匯入循環；Hypothesis 性質測試找到的失敗輸入用 `@example(...)` 釘住，不用 `@seed`；`python scripts/coupling_report.py` 重算耦合數字；`python scripts/check_doc_refs.py` 檢查文件裡的程式碼參照，`tests/test_doc_refs.py` 讓每次 pytest 都跑這個檢查。每一項的說明見[架構閱讀指南](docs/penna-architecture.zh-TW.md)的「安全網」一節。
+其他檢查：`python scripts/penna_lint.py` 的結果必須是 `0 new, 0 stale`；`tests/test_architecture_layers.py` 擋下沒登記的往上匯入與模組之間的匯入循環；Hypothesis 性質測試找到的失敗輸入用 `@example(...)` 釘住，不用 `@seed`；`python scripts/coupling_report.py` 重算耦合數字；`python scripts/check_doc_refs.py` 檢查文件裡的程式碼參照，`tests/test_doc_refs.py` 讓每次 pytest 都跑這個檢查。
 
 CI 的 `gates` 工作另外檢查 `mypy --strict`（`runtime`、`context`、`model`）、分層與並行上限、確定性 eval 與 cassette 回放、SIGKILL 崩潰復原、執行上限與熔斷、全角色備援。專案支援的最低版本是 Python 3.11，部分 `asyncio` 行為在 3.11 上不同：改到 asyncio 相關程式時，落地前也用 3.11 跑一次測試（`uv sync --python 3.11 --extra test`）。
 
@@ -245,9 +240,5 @@ CI 的 `gates` 工作另外檢查 `mypy --strict`（`runtime`、`context`、`mod
 
 | 想做什麼 | 讀這裡 |
 |---|---|
-| 決定先讀哪個檔案、照什麼順序讀 | [架構閱讀指南](docs/penna-architecture.zh-TW.md)：由上而下與由下而上兩條路線、「要改 X，先讀 Y」表、安全網；[docs/penna-architecture.html](docs/penna-architecture.html) 用逐步的圖呈現同樣的兩條路線（離線可用） |
-| 第一次認識 penna 的架構 | [penna 整體架構](docs/penna-architecture-six-subsystems.html)（逐步疊加的圖，附一次真實執行；示範腳本 [docs/penna-architecture-demo.py](docs/penna-architecture-demo.py)） |
-| 查某個子系統對應哪些程式碼 | [子系統對照](docs/penna-subsystems.zh-TW.md)：Engine、Tools、Skills、Plugins、Permissions、Hooks、Commands、MCP、Memory、Coordinator 各自在 penna 的哪裡 |
-| 安裝、設定、每個環境變數與指令 | [使用手冊](docs/penna-manual.zh-TW.md) |
 | 每個版本改了什麼 | [CHANGELOG.md](CHANGELOG.md)：每版附 commit、子系統與行為改變 |
 | `penna web` 的稽核與部署後驗證 | [verify-penna/README.md](verify-penna/README.md) |

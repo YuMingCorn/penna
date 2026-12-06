@@ -1,10 +1,8 @@
-"""Every code reference and link in README*.md, docs/*.md and docs/*.html points at something that exists, and the demo the docs quote still runs."""
+"""Every code reference and link in README*.md points at something that exists."""
 
 from __future__ import annotations
 
 import importlib.util
-import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -54,11 +52,3 @@ def test_pre_blocks_and_mermaid_diagrams_in_html_are_checked_with_their_own_line
     found = sorted((int(line.split("page.html:")[1].split(":")[0]), line.split("`")[1]) for line in problems)
     assert found == [(1, "loop.py:12"), (1, "src/penna/nope.py"), (2, "src/penna/runtime/loop.py::InPre"),
                      (4, "runtime/missing.py"), (6, "tests/test_nope.py")]
-
-
-def test_the_demo_the_docs_quote_still_runs(tmp_path):
-    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONPATH": str(ROOT / "src")}
-    run = subprocess.run([sys.executable, str(ROOT / "docs" / "penna-architecture-demo.py"), str(tmp_path)],
-                         cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", timeout=120)
-    assert run.returncode == 0, run.stderr
-    assert "stop_reason=end_turn" in run.stdout and '"status": "completed"' in run.stdout

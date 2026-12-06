@@ -1,11 +1,11 @@
 <p align="center"><img src="assets/penna-icon.svg" width="128" alt="penna quill icon"></p>
 <h1 align="center">penna</h1>
 <p align="center">A local agent for OpenAI-compatible models. It writes code, reads and writes Office files, and runs in a full-screen terminal or in a browser. Each person runs it on their own computer against their own model server.</p>
-<p align="center"><a href="README.zh-TW.md">繁體中文 README</a> · <a href="docs/penna-manual.zh-TW.md">Manual (Traditional Chinese)</a> · <a href="docs/penna-subsystems.zh-TW.md">Subsystems</a> · <a href="docs/penna-architecture.zh-TW.md">Architecture reading guide</a> · <a href="CHANGELOG.md">Changelog</a></p>
+<p align="center"><a href="README.zh-TW.md">繁體中文 README</a> · <a href="CHANGELOG.md">Changelog</a></p>
 
 ## 1. Concept
 
-penna is an agent that runs on any OpenAI-compatible chat completions endpoint. The endpoint can be a model on your own machine or network (vLLM, SGLang, Ollama, llama.cpp, LM Studio) or a cloud API. It also talks to the native Anthropic, Gemini and OpenAI (Codex) APIs: run `/config set provider anthropic` and restart, or give one model node `"provider": "anthropic"` in `models.nodes`; the manual's 「雲端 provider」 section has the details. penna sends your request to the model, runs the tools that the model calls, asks you before it changes anything, and shows the work as it happens.
+penna is an agent that runs on any OpenAI-compatible chat completions endpoint. The endpoint can be a model on your own machine or network (vLLM, SGLang, Ollama, llama.cpp, LM Studio) or a cloud API. It also talks to the native Anthropic, Gemini and OpenAI (Codex) APIs: run `/config set provider anthropic` and restart, or give one model node `"provider": "anthropic"` in `models.nodes`. penna sends your request to the model, runs the tools that the model calls, asks you before it changes anything, and shows the work as it happens.
 
 penna started as a coding agent for one developer. It now serves two groups of users:
 
@@ -35,15 +35,12 @@ User -> cli/app.py, cli/screen.py, cli/web.py -> runtime/loop.query() -> model s
 
 ### How to read this codebase
 
-Pick one of two reading paths. Both are in [docs/penna-architecture.zh-TW.md](docs/penna-architecture.zh-TW.md) (Traditional Chinese), with the symbol to open at each step. [docs/penna-architecture.html](docs/penna-architecture.html) shows the same two paths as a diagram that adds one part per step; download it and open it in a browser.
+Pick one of two reading paths.
 
 - **Top-down**, if you want to follow one request. Start at the `penna` command and go down: `cli/__init__.py::main`, then `cli/launch.py` (start-up and the folder trust check), `cli/app.py::build` (assembles the `Agent`), `cli/app.py::run_session` (the interactive loop), `runtime/loop.py::TurnRunner` (the request loop), `model/pool.py` and `runtime/executor.py` with `permission/engine.py` (model calls, and tool calls with permission checks), and last `context/` (settings, sessions, memory, compaction).
 - **Bottom-up**, if you want to know the data types first. No module imports another module in a cycle at import time, so you can read in import order: `utils/`, `model/repetition.py` and `runtime/events.py` first, then `context/config.py` and `tools/base.py`, then `model/client.py` and `permission/engine.py`, then `runtime/executor.py`, `runtime/agent.py` and `runtime/loop.py`, and `cli/` last.
 
-The same guide has a table that tells you what to read before you change a given feature, and lists the checks that catch mistakes (see [Development and testing](#development-and-testing)). Two more documents, both in Traditional Chinese:
-
-- [docs/penna-subsystems.zh-TW.md](docs/penna-subsystems.zh-TW.md) maps the common agent subsystems (engine, tools, skills, permissions, hooks, commands, MCP, memory, coordinator) to penna's code, and says which ones penna does not have.
-- [docs/penna-architecture-six-subsystems.html](docs/penna-architecture-six-subsystems.html) builds the architecture one subsystem at a time in diagrams and traces one real request through all of them. Download it and open it in a browser. The run comes from [docs/penna-architecture-demo.py](docs/penna-architecture-demo.py), where only the model is scripted.
+The checks that catch mistakes are listed in [Development and testing](#development-and-testing).
 
 ## 3. Quick start
 
@@ -87,7 +84,7 @@ The same guide has a table that tells you what to read before you change a given
 
    To work in a browser instead, run `penna web`. It opens a page on `127.0.0.1`.
 
-Your model server must support streaming `/chat/completions` with function calling. At startup, penna asks the server for its context window and warns when `AGENT_CONTEXT_TOKENS` differs. The manual's section on inference engines lists the server options that vLLM, SGLang, Ollama, llama.cpp, and LM Studio need.
+Your model server must support streaming `/chat/completions` with function calling. At startup, penna asks the server for its context window and warns when `AGENT_CONTEXT_TOKENS` differs.
 
 ## 4. Install
 
@@ -185,7 +182,6 @@ src/penna/                  Installable Python package
 └── utils/                  Standard-library helpers: file locks, JSON parsing, secret redaction, temporary and private files
 
 tests/                      Offline test suite: unit, property, cassette, and AST layer tests
-docs/                       Manual, subsystem map, architecture reading guide, and architecture walkthrough (Traditional Chinese)
 assets/penna-icon.svg       The quill icon
 packaging/                  PyInstaller spec and entry script for the release executables
 scripts/install.ps1         One-line installer for Windows
@@ -194,7 +190,7 @@ scripts/verify.py           Fast test loop while you change code; --full is the 
 scripts/penna_lint.py       AST lint: each rule is a bug class penna already shipped; known findings are in penna_lint_allowlist.txt
 scripts/bump_version.py     Raises the version and adds a CHANGELOG.md entry; .githooks/pre-commit checks it
 scripts/coupling_report.py  Import-coupling report: module counts, import cycles, fan-in and fan-out
-scripts/check_doc_refs.py   Checks that code references in README*.md, docs/*.md and docs/*.html point at real code
+scripts/check_doc_refs.py   Checks that code references in README*.md point at real code
 scripts/eval_closeness.py   Multi-trial local-model parity benchmark (pass@1, pass^k, p50/p95)
 scripts/test_scorecard.py   Unified coverage, unit pass-rate, and live eval quality scorecard
 scripts/bench_startup.py    Startup time benchmark against a local stub server
@@ -224,7 +220,7 @@ verify-penna/               Code audit and post-deploy verification tool for pen
 | Assistant profiles | `profile=office` replaces the coding prompt with one for accounting and admin staff and drops the task and worktree tools. It also sends the four Office tools on every turn, which `coding` loads on demand through `ToolSearch`. `coding` is the default. | `context/prompt.py`, `cli/app.py` |
 | Permission governance | Combines allow, ask, and deny rules, a hard deny list, a read-only command whitelist, and six modes (`default`, `acceptEdits`, `plan`, `bypassPermissions`, `dontAsk`, `auto`). Edits to protected files ask in `default`, `acceptEdits`, and `auto` mode, and **Always allow** does not cover them. The protected files are anything inside a `.git` folder, the project `.penna/` folder except `worktrees/` and `plans/`, the whole user-level `~/.penna/` folder (it holds your keys and trust list), `.env` files, `AGENTS.md`, and `agent.md`. **Always allow** on an ordinary edit adds `Edit(./**)`, which covers only the workspace. | `permission/engine.py`, `model/classifier.py`, `context/settings.py` |
 | Browser UI | `penna web` serves a page on `127.0.0.1` with a random token per launch. It runs the same agent and permission rules as the terminal. Uploads and downloads also obey the permission rules. `penna web --shortcut` puts a desktop shortcut for a folder on Windows. | `cli/web.py`, `cli/web_page.py`, `cli/shortcut.py` |
-| Training data from traces | Each run's trace stores the exact request and the full response (text, reasoning, tool calls) of every model call. `penna trace export <traces dir> -o train.jsonl` writes one `{messages, tools, meta}` line per lead turn in OpenAI chat format. See the manual's 「把 trace 匯出成訓練資料」 section. |
+| Training data from traces | Each run's trace stores the exact request and the full response (text, reasoning, tool calls) of every model call. `penna trace export <traces dir> -o train.jsonl` writes one `{messages, tools, meta}` line per lead turn in OpenAI chat format. |
 | Context compaction | Runs three layers. Layer 1 clears old tool outputs when the conversation reaches half of the context window (`compact_clear_ratio`, 0.5). Layer 2 summarizes the conversation at 80% of the window (`compact_threshold`, 0.8). For the `local` model profile these points are capped at 64k and 100k tokens (`AGENT_COMPACT_CLEAR_TOKENS`, `AGENT_COMPACT_SUMMARY_TOKENS`); `frontier` has no cap. Layer 3 runs when the server reports that the context is too long: penna shortens the long messages, forces layer 2, and retries once. | `context/compact.py`, `runtime/loop.py` |
 | Token ledger and status line | Each agent keeps its own usage record, and a subagent's usage adds up into its lead's. Renders a live single-line status bar in TTY mode and omits ANSI control codes in pipes. | `runtime/usage.py`, `cli/render.py`, `cli/app.py` |
 | Interactive CLI input | Uses a single stdin owner (`InputRouter`) with arrow-key choice menus, `/` command completion, `/menu`, and exact non-TTY fallback when stdin is piped. While a request runs, an input line stays open at the bottom: lines sent with Enter become steering input for the next turn, and a permission prompt or AskUser form that appears takes the terminal over (the typed draft is kept, and keys pressed in the first 0.5 s do not answer it). | `cli/input_layer.py`, `cli/steering.py`, `cli/commands.py` |
@@ -232,8 +228,6 @@ verify-penna/               Code audit and post-deploy verification tool for pen
 | Project context | Loads layered `.penna/AGENTS.md`, `AGENTS.md`, and `agent.md` files with `@import`, on-demand `SKILL.md` files, and the `MEMORY.md` index of the project's memory folder. | `context/project.py`, `context/memory.py`, `tools/project.py` |
 | Hooks | Supports six lifecycle events (`before_tool`, `after_tool`, `after_edit`, `on_stop`, `on_error`, `on_permission_denied`) through `settings.json` hooks of type `command`, `http`, or `prompt` (one model call), or Python callbacks. Every hook has a time limit. Exit code 2 or `{"decision": "block"}` blocks the action. | `runtime/hooks.py` |
 | Tasks and worktrees | Stores file-locked dependency graphs in `.penna/tasks/`, runs one-shot subagents in the foreground or the background, and isolates `isolation=worktree` tasks in dedicated git branches. | `task/store.py`, `runtime/subagent.py`, `task/runner.py`, `task/worktree.py` |
-
-[docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) describes every environment variable, the profiles, the Office tools, and `penna web` in detail (in Traditional Chinese).
 
 ### CLI flags and slash commands
 
@@ -289,7 +283,7 @@ async def main():
 asyncio.run(main())
 ```
 
-An `Agent` has three parts. `agent.config` (`RunConfig`) is the frozen settings: permission mode, turn limit, token budget, and run limits; change it with `agent.reconfigure(...)`. `agent.services` (`RuntimeServices`) holds what the whole agent tree shares: permissions, hooks, the model pool, background work, and checkpoints. `agent.scope` (`AgentScope`) holds what each agent owns: its working directory, model, tools, session, and usage. The manual lists the `use_project`, `use_tasks`, `enable_subagents`, `use_browser`, and `use_worktrees` helpers.
+An `Agent` has three parts. `agent.config` (`RunConfig`) is the frozen settings: permission mode, turn limit, token budget, and run limits; change it with `agent.reconfigure(...)`. `agent.services` (`RuntimeServices`) holds what the whole agent tree shares: permissions, hooks, the model pool, background work, and checkpoints. `agent.scope` (`AgentScope`) holds what each agent owns: its working directory, model, tools, session, and usage. Helpers such as `use_project`, `use_tasks`, `enable_subagents`, `use_browser`, and `use_worktrees` attach the optional parts.
 
 ### Upgrading from 0.0.21 or earlier
 
@@ -321,9 +315,7 @@ Other checks:
 - `tests/test_architecture_layers.py` fails on an import that goes up a layer without an entry in its exception list, and on an import cycle between modules.
 - When a Hypothesis property test finds a failing input, pin it with `@example(...)`, not `@seed`.
 - `python scripts/coupling_report.py` recomputes the coupling numbers. It reports and never fails.
-- `python scripts/check_doc_refs.py` checks that the code references in the READMEs and `docs/` still exist. tests/test_doc_refs.py runs it on every pytest run.
-
-The safety-net section of [docs/penna-architecture.zh-TW.md](docs/penna-architecture.zh-TW.md) explains each check.
+- `python scripts/check_doc_refs.py` checks that the code references in the READMEs still exist. tests/test_doc_refs.py runs it on every pytest run.
 
 CI has two jobs in [.github/workflows/ci.yml](.github/workflows/ci.yml). The `gates` job (Ubuntu, Python 3.13) runs `mypy --strict` on `runtime`, `context`, and `model`, the layering and concurrency-bound tests, the deterministic eval and cassette replay, the SIGKILL crash-recovery test, the run-limit and breaker tests, and the failover tests. The `test-and-package` job runs the full suite with branch coverage on Ubuntu and Windows across Python 3.11, 3.12, and 3.13, then the scorecard, the wheel build, and a clean-venv smoke test.
 
@@ -352,10 +344,5 @@ Push a tag such as `v0.0.74` to publish a release. [.github/workflows/release.ym
 
 | Document | Purpose |
 |---|---|
-| [docs/penna-manual.zh-TW.md](docs/penna-manual.zh-TW.md) | Package manual covering installation, inference engines, environment variables, permission rules, Office files, `penna web`, hooks, model failover, run limits, the session log and crash recovery, and the Python API. |
-| [docs/penna-subsystems.zh-TW.md](docs/penna-subsystems.zh-TW.md) | Where the common agent subsystems (Engine, Tools, Skills, Plugins, Permissions, Hooks, Commands, MCP, Memory, Coordinator) live in penna, and which of them penna does not have. |
-| [docs/penna-architecture.zh-TW.md](docs/penna-architecture.zh-TW.md) | Reading guide: the top-down and bottom-up reading paths, what to read before you change a feature, and the checks that catch mistakes. |
-| [docs/penna-architecture.html](docs/penna-architecture.html) | The same two reading paths as a diagram that adds one part per step (works offline). |
-| [docs/penna-architecture-six-subsystems.html](docs/penna-architecture-six-subsystems.html) | The query loop, tools, tasks, state, memory, and hooks, built up one subsystem at a time in diagrams, with one real run from [docs/penna-architecture-demo.py](docs/penna-architecture-demo.py). |
 | [verify-penna/README.md](verify-penna/README.md) | The code audit and post-deploy verification tool for `penna web`, and its findings. |
 | [CHANGELOG.md](CHANGELOG.md) | One entry per version, with the commit, the subsystems touched and the behaviour changes (Traditional Chinese). |
