@@ -117,7 +117,7 @@ def _recent_tool_names(messages: list[dict[str, Any]], turns: int = 5) -> list[s
 
 
 def main_request(agent: Agent) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """主對話下一次請求送出的 messages（系統提示加歷史）與工具清單。主請求與記憶挑選請求都從這裡取，兩邊的前綴才會逐字相同。"""
+    """主對話下一次請求送出的 messages（系統提示加歷史）與工具清單。主請求與沿用主對話前綴的摘要請求都從這裡取，兩邊的前綴才會逐字相同。"""
     messages = [{"role": "system", "content": agent.system_prompt()}, *agent.scope.session.model_messages()]
     return messages, agent.scope.tools.schemas(include_deferred=False, hide=agent.hides_tool)
 
@@ -244,8 +244,9 @@ async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: i
     messages, schemas = main_request(agent)
     messages[0] = {"role": "system", "content": system}   # 清除階段之後 agent 的系統提示已換新，伺服器快取的還是壓縮前那份
     instruction = summary_instruction(extra, kept_tail_note(first_kept, kept))
-    # 偏保守：used 若已含伺服器回報的 prompt tokens，工具清單會算兩次
-    needed = used + estimate_text(json.dumps(schemas, ensure_ascii=False)) + estimate_text(instruction) + SUMMARY_OUTPUT_BUDGET
+    # 字元估計比伺服器實際算的少（實測約少兩成；手動壓縮只有估計），所以 used 加 25% 餘量。
+    # used 若已含伺服器回報的 prompt tokens，工具清單會算兩次，同樣偏保守。
+    needed = used * 5 // 4 + estimate_text(json.dumps(schemas, ensure_ascii=False)) + estimate_text(instruction) + SUMMARY_OUTPUT_BUDGET
     if needed > window:
         return None
     try:
