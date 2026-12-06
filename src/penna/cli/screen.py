@@ -19,6 +19,7 @@ from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition, Never, is_searching
 from prompt_toolkit.formatted_text import ANSI, FormattedText, to_formatted_text
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import (ConditionalContainer, DynamicContainer, Float, FloatContainer, HSplit, Layout, Window,
                                    WindowAlign)
 from prompt_toolkit.layout.controls import FormattedTextControl, UIContent, UIControl
@@ -87,6 +88,10 @@ SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("Ctrl+A / Ctrl+E", "行首 / 行尾"), ("Ctrl+W / Ctrl+U / Ctrl+K", "刪字 / 刪到行首 / 刪到行尾"),
 )
 _INTERRUPTIBLE = frozenset({Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER})   # 這些焦點下 Esc 會中斷請求
+# 貼上超過這麼多行或字，輸入框裡收合成一行「[貼上的文字 #N，共 L 行]」，送出時換回原文
+PASTE_COLLAPSE_LINES = 10
+PASTE_COLLAPSE_CHARS = 1000
+PASTE_KEEP = 20                 # 最多記住幾段收合的貼上（↑ 叫回歷史時還能換回原文）
 # 第二次按下才生效的時限（秒）：離開要按兩次免得誤觸；Ctrl-X Ctrl-S 拆成兩次按鍵，因為 timeoutlen 只有 50 ms
 SECOND_PRESS_S = {"c-c": 2.0, "c-d": 0.8, "escape": 0.8, "c-x": 1.5}
 _MODE_PROMPT_COLORS = {
@@ -600,6 +605,8 @@ class FullScreen:
         self._form_done: asyncio.Future | None = None
         self._form_quiet = 0.0
         self.show_shortcuts = False
+        self._pastes: dict[str, str] = {}       # 收合的標記 → 原文
+        self._paste_count = 0
         body = HSplit([
             self._output_window,
             DynamicContainer(lambda: self._panel_field[1] if self._panel_field is not None else _NO_FIELD),
@@ -857,6 +864,32 @@ class FullScreen:
         self.notice = ""
         self.show_shortcuts = False
 
+    def _collapse_paste(self, text: str) -> str:
+        """長的貼上換成一行標記並記住原文；短的照原樣。"""
+        lines = text.count("\n") + 1
+        if lines <= PASTE_COLLAPSE_LINES and len(text) <= PASTE_COLLAPSE_CHARS:
+            return text
+        self._paste_count += 1
+        size = f"共 {lines:,} 行" if lines > 1 else f"共 {len(text):,} 字"
+        mark = f"[貼上的文字 #{self._paste_count}，{size}]"
+        self._pastes[mark] = text
+        while len(self._pastes) > PASTE_KEEP:
+            del self._pastes[next(iter(self._pastes))]
+        return mark
+
+    def expand_pastes(self, text: str) -> str:
+        for mark, body in self._pastes.items():
+            if mark in text:
+                text = text.replace(mark, body)
+        return text
+
+    def collapse_known_pastes(self, text: str) -> str:
+        """反過來：原文換回標記，回顯與 ↑ 取回時不會把整段貼上攤開。"""
+        for mark, body in self._pastes.items():
+            if body in text:
+                text = text.replace(body, mark)
+        return text
+
     def _shortcut_fragments(self) -> Fragments:
         t = current_theme()
         key_w = max(get_cwidth(k) for k, _ in SHORTCUTS) + 2
@@ -1035,6 +1068,11 @@ class FullScreen:
                 self._clear_unseen()
                 self.app.invalidate()
 
+        @kb.add(Keys.BracketedPaste, filter=composing)
+        def _paste(event):
+            text = event.data.replace("\r\n", "\n").replace("\r", "\n")
+            self.input_area.buffer.insert_text(self._collapse_paste(text))
+
         @kb.add("c-l")
         def _redraw(event):
             event.app.renderer.clear()      # 終端機被別的程式寫亂時，整個畫面重畫一次
@@ -1134,7 +1172,7 @@ class FullScreen:
             if line is None:
                 buf.auto_up(count=event.arg)
                 return
-            buf.document = Document(line)
+            buf.document = Document(self.collapse_known_pastes(line))
 
         @kb.add("up", filter=picking)
         def _up(event):
@@ -1252,6 +1290,7 @@ class FullScreen:
         if continued is not None:
             buf.document = Document(continued + "\n")
             return
+        text = self.expand_pastes(text)
         blank = not text.strip()
         record = getattr(buf.history, "record", None)
         if record is not None and not blank and self.is_idle():
@@ -1282,7 +1321,7 @@ class FullScreen:
         echo = Text("\n")
         echo.append(bar, style=t.echo_bar)
         echo.append("> ", style=f"bold {t.highlight_fg}")
-        echo.append(text, style="bold")
+        echo.append(self.collapse_known_pastes(text), style="bold")
         self.console.print(echo, soft_wrap=True)
 
     def _deliver(self, line: str | None) -> None:
