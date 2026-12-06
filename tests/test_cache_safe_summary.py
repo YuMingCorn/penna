@@ -6,15 +6,17 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
-from penna.context.compact import CompactionConfig, SUMMARY_PROMPT, estimate_tokens
+from penna.context.compact import SUMMARY_OUTPUT_BUDGET, CompactionConfig, SUMMARY_PROMPT, estimate_text, estimate_tokens
 from penna.context.session import Session
 from penna.model.dialect import WindowFact
+from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from penna.runtime import events as ev
-from penna.runtime.loop import _compact, _Tokens, compact_now, query
+from penna.runtime.loop import _compact, _Tokens, compact_now, main_request, query
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
@@ -211,3 +213,57 @@ async def test_the_cache_safe_summary_request_keeps_the_pre_compaction_system_pr
     first, summary_request, after = _systems(model)
     assert model.tools[1] and NEW_LINE not in first and summary_request == first
     assert NEW_LINE in after and OLD_LINE in after
+
+
+@pytest.mark.asyncio
+async def test_a_request_whose_rough_estimate_barely_fits_stays_cold(tmp_path):
+    """手動壓縮沒有伺服器回報的 token 數，只有字元估計，而字元估計比伺服器實際算的少（實測約少兩成）。
+    估計剛好塞得進視窗的對話，真的送出去會溢位，所以要留餘量、走冷請求。"""
+    probe = WindowedModel(text("好的，" + "x" * 40_000))
+    ctx, s = make(tmp_path, probe)
+    await collect(query("hello", ctx))
+    messages, schemas = main_request(ctx)
+    used = estimate_tokens(messages)
+    fits_unpadded = (used + estimate_text(json.dumps(schemas, ensure_ascii=False)) + estimate_text(SUMMARY_PROMPT)
+                     + SUMMARY_OUTPUT_BUDGET + used * 12 // 100)   # 不加餘量時剛好放得下（多留的 12% 給指示裡的尾段說明）
+    model = WindowedModel(text("好的，" + "x" * 40_000), text("摘要"), window=fits_unpadded)
+    (tmp_path / "run").mkdir()
+    ctx, s = make(tmp_path / "run", model)
+    await collect(query("hello", ctx))
+
+    await collect(compact_now(ctx))
+
+    assert model.tools[1] == []
+
+
+def _two_node_pool(compact_node: str, main: WindowedModel, edge: WindowedModel):
+    nodes = {"main": ModelNodeConfig("main", "http://127.0.0.1:8080/v1", model="qwen-32b"),
+             "edge": ModelNodeConfig("edge", "http://192.168.1.50:11434/v1", model="qwen-7b")}
+    return ModelPool(nodes, RoleRouting(lead="main", compact=compact_node), instances={"main": main, "edge": edge})
+
+
+@pytest.mark.asyncio
+async def test_a_compact_role_on_another_server_stays_cold(tmp_path):
+    """壓縮角色接的是另一台伺服器：那台沒有主對話的前綴快取，整段送過去只是白算，維持冷請求。"""
+    main, edge = WindowedModel(text("好的，" + "x" * 8000)), WindowedModel(text("另一台的摘要"))
+    pool = _two_node_pool("edge", main, edge)
+    ctx = make_agent(tmp_path, main, model_pool=pool, session=Session.create(tmp_path))
+    await collect(query("hello", ctx))
+
+    await collect(compact_now(ctx))
+
+    assert len(main.requests) == 1 and edge.tools == [[]]
+    assert "另一台的摘要" in ctx.scope.session.messages[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_compact_role_on_the_main_server_reuses_the_main_prefix(tmp_path):
+    main, edge = WindowedModel(text("好的，" + "x" * 8000), text("同一台的摘要")), WindowedModel()
+    pool = _two_node_pool("main", main, edge)
+    ctx = make_agent(tmp_path, main, model_pool=pool, session=Session.create(tmp_path))
+    await collect(query("hello", ctx))
+
+    await collect(compact_now(ctx))
+
+    assert main.tools[1] and main.requests[1][:len(main.requests[0])] == main.requests[0]
+    assert edge.requests == []
