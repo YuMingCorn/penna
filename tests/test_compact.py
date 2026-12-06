@@ -78,17 +78,24 @@ async def test_clear_layer_replaces_old_tool_outputs(tmp_path):
 
 @pytest.mark.asyncio
 async def test_summary_layer_and_resume_from_compact_record(tmp_path):
-    (tmp_path / "big.txt").write_text("z" * 4000, encoding="utf-8")
-    model = FakeModel(call("Read", {"file_path": "big.txt"}),
+    # 兩輪工具呼叫：第一輪比尾段預算（4000 token）長，摘要取代它，尾段留下第二輪。
+    # 只有一輪時尾段會整輪保留，摘要不會讓對話變短，會被保留原訊息的防護擋下
+    (tmp_path / "big.txt").write_text("z" * 20_000, encoding="utf-8")
+    (tmp_path / "small.txt").write_text("s" * 1200, encoding="utf-8")
+    model = FakeModel(call("Read", {"file_path": "big.txt"}, "c1"),
+                      call("Read", {"file_path": "small.txt"}, "c2"),
                       text("摘要：使用者要讀 big.txt，已讀完。"),   # 摘要用的那一次呼叫
                       text("繼續完成"))
-    ctx, s = make(tmp_path, model, clear_at=500, summarize_at=600)
+    ctx, s = make(tmp_path, model, clear_at=10**9, summarize_at=10**9)
+    base = estimate_tokens([{"role": "system", "content": ctx.system_prompt()}])
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=base + 5400, summarize_at=base + 5400))
     events = await collect(query("讀 big.txt", ctx))
     kinds = [e.kind for e in of(events, ev.CompactionStarted)]
     assert "summary" in kinds
-    summary_req = model.requests[1]
-    assert model.tools[1] == [] and "big.txt" in summary_req[-1]["content"]
-    final_req = model.requests[2]
+    summary_req = model.requests[2]
+    assert model.tools[2] == [] and summary_req[1]["content"] == "讀 big.txt"
+    assert not any("small.txt" in str(m.get("tool_calls") or "") for m in summary_req)   # 第二輪在尾段，不送去摘要
+    final_req = model.requests[3]
     # 只有一則 user 訊息時，尾段改從工具呼叫的輪次切：最近一輪（Read 與它的結果）保留下來（P0-3）
     assert [m["role"] for m in final_req] == ["system", "user", "assistant", "tool"]
     assert "<conversation-summary>" in final_req[1]["content"] and "讀 big.txt" in final_req[1]["content"]
@@ -147,7 +154,7 @@ async def test_summary_failure_falls_back_to_current_request(tmp_path):
 async def test_manual_compact(tmp_path):
     ctx, s = make(tmp_path, FakeModel(text("手動摘要")))
     s.append({"role": "user", "content": "hello"})
-    s.append({"role": "assistant", "content": "hi"})
+    s.append({"role": "assistant", "content": "hi " + "x" * 8000})   # 對話要比摘要長，摘要才會取代它
     events = await collect(compact_now(ctx))
     assert of(events, ev.CompactionStarted)[0].reason == "manual"
     assert len(s.messages) == 1 and "手動摘要" in s.messages[0]["content"]
@@ -159,7 +166,7 @@ async def test_summary_keeps_open_tasks(tmp_path):
     ctx, s = make(tmp_path, FakeModel(text("摘要"), text("摘要2")))
     ctx.use_tasks(TaskStore.for_workdir(tmp_path, "default"), 0)
     ctx.services.tasks.create("修 add")
-    s.append({"role": "user", "content": "hello"})
+    s.append({"role": "user", "content": "hello " + "x" * 8000})   # 對話要比摘要長，摘要才會取代它
     await collect(compact_now(ctx))
     assert "<current-tasks>" in s.messages[0]["content"] and "#1 修 add" in s.messages[0]["content"]
     ctx.services.tasks.update("1", agent="lead", status="in_progress")
