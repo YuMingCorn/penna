@@ -57,7 +57,24 @@ _LIMITS: tuple[tuple[str, int, int], ...] = (
 _DEFAULT_MAX_OUTPUT = 64_000
 # 仍接受 temperature／top_p／top_k 的模型（4.6 以前）；其餘一律不送，不認得的模型也不送
 _SAMPLING_PREFIXES = ("claude-opus-4-5", "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5")
+ANTHROPIC_EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "max")
+_EFFORT_PREFIXES = (
+    "claude-fable", "claude-mythos",
+    "claude-opus-5", "claude-sonnet-5", "claude-haiku-5",
+    "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
+    "claude-sonnet-4-6", "claude-opus-4-5",
+)
 _IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
+
+
+def _merge_dict(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_dict(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
 
 
 def _model_key(model: str) -> str:
@@ -481,6 +498,9 @@ class AnthropicModel(ProviderModel):
         found = _limits(model)
         return found[0] if found else self.default_window
 
+    def effort_levels(self) -> tuple[str, ...]:
+        return ANTHROPIC_EFFORT_LEVELS if _has_prefix(_model_key(self.name), _EFFORT_PREFIXES) else ()
+
     def default_max_tokens(self, model: str) -> int:
         """max_tokens 是必填。串流沒有逾時問題；思考也算在 max_tokens 裡，所以取 64K 與模型輸出上限的較小值。"""
         found = _limits(model)
@@ -513,7 +533,13 @@ class AnthropicModel(ProviderModel):
         if tools:
             body["tools"] = _tool_defs(tools)
         body.update(self._sampling_params(sampling))   # min_p、presence_penalty、repetition_penalty、seed 這家沒有
-        body.update(sampling.extra_body or {})         # 最後合併：使用者可以用它設 thinking、output_config 等
+        if sampling.effort and sampling.effort in self.effort_levels():
+            body["output_config"] = {"effort": sampling.effort}
+        for key, value in (sampling.extra_body or {}).items():
+            if key == "output_config" and isinstance(value, dict) and isinstance(body.get("output_config"), dict):
+                body["output_config"] = _merge_dict(body["output_config"], value)
+            else:
+                body[key] = value
         if _manual_thinking(body) and _turn_in_progress_lacks_thinking(convo):
             del body["thinking"]    # 手動思考模式要求進行中的回合以思考區塊開頭；歷史裡沒有時（別家產生的、簽章遺失）這一次不開思考
         return body

@@ -86,6 +86,12 @@ def _context_head(c: Console, cur: int, window: int, bar_width: int, comp) -> Te
     return head
 
 
+def model_effort_levels(model: Any) -> tuple[str, ...]:
+    target = getattr(model, "base", model)
+    fn = getattr(target, "effort_levels", None)
+    return tuple(fn()) if callable(fn) else ()
+
+
 def status_view(app: App, c: Console) -> list[RenderableType]:
     from .. import __version__
 
@@ -93,9 +99,14 @@ def status_view(app: App, c: Console) -> list[RenderableType]:
     window = _window(app)
     cur = context_estimate(agent)
     client = getattr(agent.scope.model, "client", None)
+    levels = model_effort_levels(agent.scope.model)
+    active_effort = (getattr(app.cfg, "effort", None)
+                     or getattr(getattr(agent.scope.model, "sampling", None), "effort", None))
+    effort_text = (active_effort or "預設") if levels else "不支援"
     rows = [
         ("版本", f"penna {__version__}"),
         ("模型", agent.scope.model.name or "(未設定)"),
+        ("推論程度", effort_text),
         ("服務位址", mask_url_password(str(client.base_url) if client else str(getattr(app.cfg, "base_url", "")))),
         ("權限模式", agent.config.mode),
         ("工作目錄", str(agent.scope.workdir)),

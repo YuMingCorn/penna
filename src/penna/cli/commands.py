@@ -740,6 +740,45 @@ async def cmd_model(app: App, args: str) -> Result | None:
     return Result()
 
 
+@command("/effort", "[程度]", "檢視或切換模型推論程度（若目前 provider 支援）", "config")
+async def cmd_effort(app: App, args: str) -> Result | None:
+    from .views import model_effort_levels
+
+    c = app.console
+    model = app.agent.scope.model
+    levels = model_effort_levels(model)
+    if not levels:
+        name = getattr(model, "name", "") or "目前模型"
+        c.print(Text(f"目前的 provider／模型（{name}）不支援調整推論程度。", style="yellow"))
+        return Result()
+    current = getattr(app.cfg, "effort", None)
+    want = args.strip().lower()
+    if not want:
+        if _can_prompt(app):
+            choices = [Choice("default", "default", "回復 provider 預設", value="default")]
+            choices.extend(Choice(lv, lv, value=lv) for lv in levels)
+            default_choice = current if current in levels else "default"
+            want = (await _ask(app.input_layer.ask_choice, "選擇模型推論程度：", choices,
+                               default=default_choice)).lower()
+            if not want:
+                return Result()
+        else:
+            shown = current or "預設"
+            c.print(f"目前推論程度：{shown}")
+            c.print(Text(f"支援的程度：{', '.join(levels)}（或 default 回復預設）", style="dim"))
+            return Result()
+    if want in ("default", "auto", "reset"):
+        _apply_and_record(app, "effort", None, "local", "/effort")
+        c.print(Text("推論程度已回復為預設（由模型／provider 自行決定）。", style="green"))
+        return Result()
+    if want in levels:
+        _apply_and_record(app, "effort", want, "local", "/effort")
+        c.print(Text(f"推論程度已切換為 {want}", style="green"))
+        return Result()
+    c.print(Text(f"不支援的推論程度 {want!r}；目前模型支援：{', '.join(levels)}（或 default 回復預設）", style="red"))
+    return Result(error=True)
+
+
 @command("/language", "[語言]", "顯示或切換回覆語言（留空 = 關閉）", "config")
 async def cmd_language(app: App, args: str) -> Result | None:
     if not args.strip():
@@ -1112,6 +1151,7 @@ def _mask_api_key(key: str) -> str:
 
 _LIVE_VALUES: dict[str, Callable[[App], Any]] = {
     "model": lambda app: app.agent.scope.model.name or config_value(app.cfg, "model"),
+    "effort": lambda app: config_value(app.cfg, "effort"),
     "permission_mode": lambda app: app.agent.config.mode,
     "language": lambda app: app.agent.config.language,
     "max_turns": lambda app: app.agent.config.max_turns,

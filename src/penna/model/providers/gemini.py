@@ -25,10 +25,13 @@ from urllib.parse import quote
 
 import httpx
 
-from ...runtime.events import Event, Notice, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart, Usage
-from ..client import ModelHTTPError, _sse_chunks, repair_tool_json
+from ...runtime.events import Event, Notice, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart
+from ..client import ModelHTTPError, _sse_chunks, repair_tool_json, safe_token_count, usage_event
 from ..sampling import Sampling
 from .base import ProviderModel, content_text, system_text
+
+GEMINI3_EFFORT_LEVELS: tuple[str, ...] = ("minimal", "low", "medium", "high")
+GEMINI25_EFFORT_BUDGETS: dict[str, int] = {"none": 0, "low": 2048, "medium": 8192, "high": 24576}
 
 # 官方文件允許的略過值：給「不是 API 產生的」functionCall part（跨 provider 的歷史）跳過簽章檢查。
 DUMMY_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
@@ -87,6 +90,14 @@ def _supports_thinking(model: str) -> bool:
         return False
     m = _VERSION_RX.match(name)
     return m is None or (int(m[1]), int(m[2] or 0)) >= (2, 5)
+
+
+def _uses_thinking_level(model: str) -> bool:
+    """Gemini 3 以後（或無版本號的 gemini-*）用 thinkingLevel；Gemini 2.5 用 thinkingBudget。"""
+    if not _supports_thinking(model):
+        return False
+    m = _VERSION_RX.match(_bare_name(model))
+    return m is None or int(m[1]) >= 3
 
 
 def _without_none(value: Any) -> Any:
@@ -171,20 +182,6 @@ def _declarations(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def _count(value: Any) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
-
-
-def _usage_event(meta: Mapping[str, Any]) -> Usage:
-    """promptTokenCount 已包含 cachedContentTokenCount（文件：prompt size, including any cached content），
-    所以直接當 prompt_tokens；thinking 的 token 也算輸出。"""
-    prompt = _count(meta.get("promptTokenCount"))
-    completion = _count(meta.get("candidatesTokenCount")) + _count(meta.get("thoughtsTokenCount"))
-    return Usage(prompt_tokens=prompt, completion_tokens=completion,
-                 total_tokens=_count(meta.get("totalTokenCount")) or prompt + completion,
-                 cached_tokens=_count(meta.get("cachedContentTokenCount")))
-
-
 def _failure_text(reason: str, *, prompt: bool, detail: str) -> str:
     if prompt:
         text = f"Gemini 拒絕處理這次的提示詞（promptFeedback.blockReason={reason}）。請調整提示詞或附上的內容後再試。"
@@ -215,6 +212,11 @@ class GeminiModel(ProviderModel):
 
     def window_for(self, model: str) -> int:
         return _WINDOW if _bare_name(model).startswith("gemini") else _UNKNOWN_WINDOW
+
+    def effort_levels(self) -> tuple[str, ...]:
+        if not _supports_thinking(self.name):
+            return ()
+        return GEMINI3_EFFORT_LEVELS if _uses_thinking_level(self.name) else tuple(GEMINI25_EFFORT_BUDGETS)
 
     @property
     def request_timeout(self) -> httpx.Timeout:
@@ -251,7 +253,13 @@ class GeminiModel(ProviderModel):
             if value is not None:
                 config[key] = value
         if _supports_thinking(self.name):
-            config["thinkingConfig"] = {"includeThoughts": True}   # 要思考摘要才有 ThinkingDelta；extra_body 可改
+            thinking: dict[str, Any] = {"includeThoughts": True}   # 要思考摘要才有 ThinkingDelta；extra_body 可改
+            if s.effort:
+                if _uses_thinking_level(self.name) and s.effort in GEMINI3_EFFORT_LEVELS:
+                    thinking["thinkingLevel"] = s.effort.upper()
+                elif not _uses_thinking_level(self.name) and s.effort in GEMINI25_EFFORT_BUDGETS:
+                    thinking["thinkingBudget"] = GEMINI25_EFFORT_BUDGETS[s.effort]
+            config["thinkingConfig"] = thinking
         return config
 
     def _contents(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -359,7 +367,14 @@ class GeminiModel(ProviderModel):
                 if reason not in _NORMAL_FINISH:
                     failure = _failure_text(reason, prompt=False, detail=str(candidate.get("finishMessage") or ""))
         if usage is not None:
-            yield _usage_event(usage)
+            completion = (safe_token_count(usage.get("candidatesTokenCount"))
+                          + safe_token_count(usage.get("thoughtsTokenCount")))
+            yield usage_event(
+                usage.get("promptTokenCount"),
+                completion,
+                total_tokens=usage.get("totalTokenCount"),
+                cached_tokens=usage.get("cachedContentTokenCount"),
+            )
         if failure:
             raise ModelHTTPError(0, failure)
         if finish in _TRUNCATED:

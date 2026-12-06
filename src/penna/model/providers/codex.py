@@ -35,12 +35,13 @@ from typing import Any, AsyncIterator
 import httpx
 
 from ...context.config import scrub_error_text
-from ...runtime.events import Event, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart, Usage
-from ..client import ModelHTTPError, _sse_chunks
+from ...runtime.events import Event, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart
+from ..client import ModelHTTPError, _sse_chunks, usage_event
 from ..sampling import Sampling
 from .base import ProviderModel, content_text, system_text
 
 EXTRA_KEY = "openai"       # 附在 tool call 的 extra_content 底下的鍵
+CODEX_EFFORT_LEVELS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh")
 _IMAGE_DETAILS = ("low", "high", "auto", "original")
 _PHASES = ("commentary", "final_answer")
 
@@ -60,6 +61,9 @@ class CodexModel(ProviderModel):
     def request_path(self) -> str:
         return "responses"
 
+    def effort_levels(self) -> tuple[str, ...]:
+        return CODEX_EFFORT_LEVELS
+
     def build_body(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
                    sampling: Sampling) -> dict[str, Any]:
         instructions, rest = system_text(messages)
@@ -77,6 +81,8 @@ class CodexModel(ProviderModel):
             body["max_output_tokens"] = sampling.max_tokens
         if sampling.top_p is not None:
             body["top_p"] = sampling.top_p
+        if sampling.effort and sampling.effort in self.effort_levels():
+            body["reasoning"]["effort"] = sampling.effort
         _merge_extra(body, sampling.extra_body or {})
         return body
 
@@ -202,20 +208,6 @@ def _assistant_items(m: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 # --- 串流 ------------------------------------------------------------------------------
-
-def _int(value: Any) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
-
-
-def _usage_event(usage: Any) -> Usage | None:
-    if not isinstance(usage, dict):
-        return None
-    prompt, completion = _int(usage.get("input_tokens")), _int(usage.get("output_tokens"))
-    details = usage.get("input_tokens_details")
-    cached = _int(details.get("cached_tokens")) if isinstance(details, dict) else 0
-    return Usage(prompt_tokens=prompt, completion_tokens=completion,
-                 total_tokens=_int(usage.get("total_tokens")) or prompt + completion, cached_tokens=cached)
-
 
 def _replayable_reasoning(item: dict[str, Any]) -> dict[str, Any] | None:
     """只留得住重放的欄位。沒有 encrypted_content 的項目（store=false 時伺服器查不到 id）回傳 None。"""
@@ -362,8 +354,16 @@ class _ResponseReader:
 
     def _usage(self, ev: dict[str, Any]) -> list[Event]:
         response = ev.get("response")
-        usage = _usage_event(response.get("usage") if isinstance(response, dict) else None)
-        return [usage] if usage is not None else []
+        usage = response.get("usage") if isinstance(response, dict) else None
+        if not isinstance(usage, dict):
+            return []
+        details = usage.get("input_tokens_details")
+        return [usage_event(
+            usage.get("input_tokens"),
+            usage.get("output_tokens"),
+            total_tokens=usage.get("total_tokens"),
+            cached_tokens=details.get("cached_tokens") if isinstance(details, dict) else None,
+        )]
 
     def _incomplete(self, ev: dict[str, Any]) -> list[Event]:
         response = ev.get("response")

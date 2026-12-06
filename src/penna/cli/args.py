@@ -36,6 +36,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--mode", choices=list(MODES) + list(MODE_ALIASES))
     p.add_argument("--base-url")
     p.add_argument("--model")
+    p.add_argument("--effort", help="模型推論程度（視 provider 支援而定，例如 low/medium/high）")
     p.add_argument("--api-key")
     p.add_argument("--continue", dest="cont", action="store_true", help="接續這個工作目錄最近一段對話")
     p.add_argument("--resume", metavar="ID", help="接續指定的對話存檔")

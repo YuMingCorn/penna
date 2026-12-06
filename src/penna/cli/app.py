@@ -26,7 +26,7 @@ from .trust_gate import ensure_workspace_trust
 from ..task.store import TaskStore
 from ..task.worktree import WorktreeManager
 from ..tools.browser import BrowserSession, PlaywrightBackend
-from ..context.config import (PROFILE_NAMES, PROFILE_REGISTRY, ChildEnv, Config, apply_config_overrides,
+from ..context.config import (CONFIG_SPECS, PROFILE_NAMES, PROFILE_REGISTRY, ChildEnv, Config, apply_config_overrides,
                               apply_model_profile, compaction_for, env_explicit_profile_fields,
                               init_user_env, load_env, normalize_base_url, profile_guards, traces_root)
 from ..runtime.agent import Agent, RunConfig, RuntimeServices
@@ -86,6 +86,8 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     cfg.base_url = normalize_base_url(args.base_url) if args.base_url else cfg.base_url
     cfg.model = args.model or cfg.model
     cfg.api_key = args.api_key or cfg.api_key
+    if getattr(args, "effort", None) is not None:
+        cfg.effort = CONFIG_SPECS["effort"].coerce(args.effort)
     above_env |= {k for k, flag in (("base_url", args.base_url), ("model", args.model), ("api_key", args.api_key)) if flag}
     cfg.endpoint_fields_above_env = frozenset(above_env)
     cfg.base_url_from_flag = bool(args.base_url)

@@ -7,7 +7,7 @@ from ..context.config import CONFIG_SPECS
 
 STANDARD_FIELDS = ("temperature", "top_p", "presence_penalty", "max_tokens", "seed")
 SERVER_FIELDS = ("top_k", "min_p", "repetition_penalty")
-SAMPLING_KEYS = STANDARD_FIELDS + SERVER_FIELDS + ("extra_body",)
+SAMPLING_KEYS = STANDARD_FIELDS + SERVER_FIELDS + ("extra_body", "effort")
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,7 @@ class Sampling:
     max_tokens: int | None = None
     seed: int | None = None
     extra_body: Mapping[str, Any] | None = None
+    effort: str | None = None
 
     def over(self, base: "Sampling") -> "Sampling":
         merged = {f.name: getattr(base, f.name) if getattr(self, f.name) is None else getattr(self, f.name)

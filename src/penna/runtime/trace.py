@@ -445,6 +445,9 @@ class TracedAuxModel:
     def __init__(self, model: Any, trace: Trace, role: str, agent: str) -> None:
         self._model, self._trace, self._role, self._agent = model, trace, role, agent
 
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._model, name)
+
     def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> AsyncIterator[Any]:
         return trace_stream(self._trace, self._model.stream(messages, tools), agent=self._agent, role=self._role,
                             model=self._model, messages=messages, tools=tools, full_request=True)

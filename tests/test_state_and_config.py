@@ -275,12 +275,12 @@ EXPECTED_KEYS = {
     "compact_keep_recent", "compact_threshold", "compact_clear_ratio", "language", "permission_mode",
     "repetition_guard", "repetition_max_repeats", "repetition_max_chars", "browser",
     "history_size", "worktrees", "classifier_model", "profile", "trace_dir",
-    "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens", "seed", "extra_body",
+    "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens", "seed", "extra_body", "effort",
 }
 
 
 def test_config_specs_registry_maps_to_config_fields():
-    assert set(CONFIG_SPECS) == EXPECTED_KEYS and len(CONFIG_SPECS) == 30
+    assert set(CONFIG_SPECS) == EXPECTED_KEYS and len(CONFIG_SPECS) == 31
     cfg = Config.from_env()
     for key, spec in CONFIG_SPECS.items():
         assert spec.key == key and spec.description

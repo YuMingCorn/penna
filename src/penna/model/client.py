@@ -85,7 +85,8 @@ def _error_message(resp: httpx.Response) -> str:
 
 
 _SAFE_TO_DROP_SAMPLING_PARAMS = ("temperature", "top_p", "presence_penalty", "seed", "top_k", "min_p",
-                                 "repetition_penalty")
+                                 "repetition_penalty", "reasoning_effort")
+OPENAI_EFFORT_LEVELS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh")
 # 「這個模型不接受這個參數」的說法：Anthropic 新模型的 `temperature` is deprecated for this model、
 # `temperature` may only be set to 1 ...、`temperature` and `top_p` cannot both be specified ...；
 # OpenAI 推理模型的 Unsupported parameter／Unsupported value ... does not support；其他伺服器的 unknown／extra inputs 等
@@ -291,6 +292,9 @@ class OpenAIModel:
 
     def derived_concurrency(self) -> int:
         return max(1, self.endpoint.reported_slots or self.dialect.default_concurrency)
+
+    def effort_levels(self) -> tuple[str, ...]:
+        return () if "reasoning_effort" in self.rejected_params else OPENAI_EFFORT_LEVELS
 
     @property
     def name(self) -> str:
@@ -590,6 +594,10 @@ class OpenAIModel:
             effective = sampling.over(self.sampling) if sampling is not None else self.sampling
             params = {k: v for k, v in effective.request_body().items() if k not in self.rejected_params}
             body = dict(model=self.name, messages=messages, stream=True, **params)
+            if (effective.effort and effective.effort in self.effort_levels()
+                    and "reasoning_effort" not in self.rejected_params
+                    and "reasoning_effort" not in body):
+                body["reasoning_effort"] = effective.effort
             if tools:
                 body["tools"] = tools
             if self._stream_usage:
@@ -652,7 +660,12 @@ class OpenAIModel:
             if alert is not None:
                 break
         if usage is not None:
-            yield _usage_event(usage, cache_n)
+            details = usage.get("prompt_tokens_details")
+            cached = details.get("cached_tokens") if isinstance(details, dict) else None
+            yield usage_event(usage.get("prompt_tokens"), usage.get("completion_tokens"),
+                              total_tokens=usage.get("total_tokens"),
+                              cached_tokens=cache_n if cached is None else cached,
+                              sum_total=False)
         if alert is not None:
             if alert.reason.startswith("runaway"):
                 notice = f"模型輸出長度超過上限（{alert.channel}：{alert.reason}），已中止這次串流。"
@@ -677,15 +690,23 @@ class OpenAIModel:
                 yield ToolCallArgsDelta(index=idx, text=cargs)
 
 
-def _usage_event(u: dict[str, Any], cache_n: int | None) -> Usage:
-    """usage 物件轉成事件。快取命中數先看 OpenAI／vLLM 的 prompt_tokens_details.cached_tokens，
-    沒有才用 llama.cpp 的 timings.cache_n（cache_n）；都沒有就是 0。"""
-    details = u.get("prompt_tokens_details")
-    cached = details.get("cached_tokens") if isinstance(details, dict) else None
-    if cached is None:
-        cached = cache_n
-    return Usage(prompt_tokens=u.get("prompt_tokens") or 0, completion_tokens=u.get("completion_tokens") or 0,
-                 total_tokens=u.get("total_tokens") or 0, cached_tokens=int(cached or 0))
+def safe_token_count(value: Any) -> int:
+    """只認整數（排除 bool）；非整數或 None 一律當 0。"""
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def usage_event(prompt_tokens: Any, completion_tokens: Any, *, total_tokens: Any = None,
+                cached_tokens: Any = None, sum_total: bool = True) -> Usage:
+    """把各家 provider 拆出來的 token 數包成 Usage 事件。
+    sum_total=True 時，total_tokens 沒給或為 0 就取 prompt + completion；
+    OpenAI 相容端點沿用伺服器原值（沒給就是 0）。"""
+    prompt = safe_token_count(prompt_tokens)
+    completion = safe_token_count(completion_tokens)
+    total = safe_token_count(total_tokens)
+    if sum_total and not total:
+        total = prompt + completion
+    return Usage(prompt_tokens=prompt, completion_tokens=completion,
+                 total_tokens=total, cached_tokens=safe_token_count(cached_tokens))
 
 
 def _guard_event(detector: RepetitionDetector, event: Event) -> RepetitionAlert | None:

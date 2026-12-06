@@ -47,6 +47,7 @@ def is_placeholder_api_key(api_key: str | None) -> bool:
 
 LOCAL_PROVIDER = "openai"
 PROVIDER_NAMES = (LOCAL_PROVIDER, "anthropic", "gemini", "codex")   # 要和 model.providers.PROVIDERS 一致（有測試對照）
+EFFORT_VALUES: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def resolve_model_profile(requested: str, base_url: str, api_key: str, model: str = "", *, provider: str = "") -> str:
@@ -336,6 +337,7 @@ class Config:
     max_tokens: int | None = None
     seed: int | None = None
     extra_body: dict[str, Any] | None = None
+    effort: str | None = None
     engine: str = "auto"
     context_explicit: bool = False
     endpoint_fields_above_env: frozenset[str] = frozenset()
@@ -487,7 +489,7 @@ class ConfigSpec:
             return normalize_base_url(val)
         if self.key == "permission_mode":
             return normalize_mode(val)
-        if self.key == "provider":
+        if self.key in ("provider", "effort"):
             val = val.lower()
         if self.choices and val not in self.choices:
             raise ValueError(f"{self.key} 必須是 {', '.join(self.choices)} 之一，收到 {val!r}")
@@ -532,6 +534,8 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("max_tokens", "int", "單次回覆的最大輸出 token 數（留空＝伺服器預設）", min_value=1, optional=True),
     _spec("seed", "int", "取樣亂數種子（留空＝不固定）", optional=True),
     _spec("extra_body", "json", "原樣附加到請求的伺服器參數（JSON 物件，例如 {\"mirostat\": 2}）", optional=True),
+    _spec("effort", "str", "模型推論程度（none/minimal/low/medium/high/xhigh/max；留空＝模型預設，視 provider 支援而定）",
+          choices=EFFORT_VALUES, optional=True),
     _spec("max_turns", "int", "單次請求的最大輪數", min_value=1),
     _spec("max_query_tokens", "int", "單次請求（含子 agent）的 token 預算（0＝自動：模型視窗 × 100；沒有不限）", min_value=0),
     _spec("context_tokens", "int", "模型上下文視窗大小（tokens）", min_value=1024),
@@ -554,7 +558,7 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
 
 CONFIG_FIELD = {"permission_mode": "mode"}
 SAMPLING_ENV_KEYS = ("top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens", "seed",
-                     "extra_body")
+                     "extra_body", "effort")
 
 
 def _sampling_from_env() -> dict[str, Any]:
