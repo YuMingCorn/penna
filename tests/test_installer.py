@@ -123,3 +123,74 @@ def test_a_failed_swap_midway_restores_the_files_already_replaced(tmp_path, monk
     assert (target / "penna.exe").read_bytes() == b"a" and (target / "update.exe").read_bytes() == b"b"
     assert not (target / "added.exe").exists()                         # 這次新加的檔也移走了
     assert inst.read_state(target)["version"] == "1.0.0"
+
+
+def test_other_penna_on_path_finds_commands_skips_install_folder_handles_quotes_and_deduplicates(tmp_path):
+    folder = tmp_path / "Programs" / "penna"
+    folder.mkdir(parents=True)
+    (folder / "penna.exe").write_bytes(b"installed")
+
+    dir_a = tmp_path / "dir with space"
+    dir_a.mkdir()
+    (dir_a / "penna.exe").write_bytes(b"old-exe")
+    (dir_a / "penna.cmd").write_bytes(b"old-cmd")
+
+    dir_b = tmp_path / "other"
+    dir_b.mkdir()
+    (dir_b / "penna.cmd").write_bytes(b"other-cmd")
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+
+    dup_a = str(dir_a).upper() if sys.platform == "win32" else str(dir_a)
+    path_value = f' ; "{dir_a}" ; {folder} ; {dup_a} ; {empty_dir} ; {dir_b} '
+    assert inst.other_penna_on_path(folder, path_value) == [
+        dir_a / "penna.exe",
+        dir_a / "penna.cmd",
+        dir_b / "penna.cmd",
+    ]
+
+
+def test_path_with_before_inserts_or_promotes_folder_ahead_of_shadowing_entries(tmp_path):
+    folder = tmp_path / "Programs" / "penna"
+    shadow = tmp_path / ".local" / "bin"
+    other = tmp_path / "Tools"
+
+    inserted = inst.path_with(f"{other};{shadow}", folder, before=[shadow])
+    assert inserted == f"{other};{folder};{shadow}"
+    assert inst.path_with(inserted, folder, before=[shadow]) == inserted
+
+    behind = f"{other};{shadow};{folder}"
+    promoted = inst.path_with(behind, folder, before=[shadow])
+    assert promoted == f"{other};{folder};{shadow}"
+    assert inst.path_with(promoted, folder, before=[shadow]) == promoted
+
+    earlier_shadow = tmp_path / "old"
+    multi = f"{earlier_shadow};{other};{shadow};{folder}"
+    assert inst.path_with(multi, folder, before=[shadow, earlier_shadow]) == (
+        f"{folder};{earlier_shadow};{other};{shadow}"
+    )
+
+
+def test_shadowing_warning_reports_conflicting_paths_and_uv_uninstall_hint(tmp_path):
+    folder = tmp_path / "Programs" / "penna"
+    folder.mkdir(parents=True)
+    (folder / "penna.exe").write_bytes(b"new")
+
+    assert inst.shadowing_warning(folder, f"{folder};{tmp_path / 'empty'}") == ""
+
+    uv_bin = tmp_path / "user" / ".local" / "bin"
+    uv_bin.mkdir(parents=True)
+    uv_exe = uv_bin / "penna.exe"
+    uv_exe.write_bytes(b"old")
+    warning = inst.shadowing_warning(folder, f"{uv_bin};{folder}")
+    assert str(uv_exe) in warning
+    assert "uv tool uninstall penna" in warning
+
+    other_bin = tmp_path / "custom"
+    other_bin.mkdir()
+    other_cmd = other_bin / "penna.cmd"
+    other_cmd.write_bytes(b"old")
+    generic_warning = inst.shadowing_warning(folder, f"{other_bin};{folder}")
+    assert str(other_cmd) in generic_warning
+    assert "uv tool uninstall penna" not in generic_warning

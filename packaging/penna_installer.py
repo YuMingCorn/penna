@@ -25,6 +25,7 @@ APP = "penna"
 MANIFEST = "latest.json"
 STATE = "install.json"
 OWNED = ("penna.exe", "update.exe", "uninstall.exe")       # install.json 沒記檔案清單時的預設
+COMMAND_NAMES = ("penna.exe", "penna.cmd", "penna.bat")
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\penna"
 
 
@@ -52,16 +53,84 @@ def sha256(path: Path) -> str:
 # ---- PATH 與 Windows 登記 --------------------------------------------------------------
 
 def _same(a: str, b: str) -> bool:
-    return os.path.normcase(os.path.normpath(os.path.expandvars(a))) == os.path.normcase(os.path.normpath(b))
+    return (
+        os.path.normcase(os.path.normpath(os.path.expandvars(a.strip().strip('"'))))
+        == os.path.normcase(os.path.normpath(os.path.expandvars(b.strip().strip('"'))))
+    )
 
 
-def path_with(value: str, folder: Path) -> str:
+def other_penna_on_path(folder: Path, path_value: str) -> list[Path]:
+    found: list[Path] = []
+    seen: set[str] = set()
+    for raw in path_value.split(";"):
+        entry = raw.strip().strip('"').strip()
+        if not entry or _same(entry, str(folder)):
+            continue
+        directory = Path(os.path.expandvars(entry))
+        for name in COMMAND_NAMES:
+            candidate = directory / name
+            if not candidate.is_file():
+                continue
+            key = os.path.normcase(os.path.normpath(str(candidate)))
+            if key not in seen:
+                seen.add(key)
+                found.append(candidate)
+    return found
+
+
+def path_with(value: str, folder: Path, *, before: tuple[Path, ...] | list[Path] = ()) -> str:
     parts = [p for p in value.split(";") if p]
-    return value if any(_same(p, str(folder)) for p in parts) else ";".join([*parts, str(folder)])
+    targets = [str(b) for b in before if not _same(str(b), str(folder))]
+    idx = next((i for i, p in enumerate(parts) if any(_same(p, b) for b in targets)), None)
+    if idx is None:
+        return value if any(_same(p, str(folder)) for p in parts) else ";".join([*parts, str(folder)])
+    if any(_same(p, str(folder)) for p in parts[:idx]):
+        return value
+    parts = [p for p in parts if not _same(p, str(folder))]
+    idx = next(i for i, p in enumerate(parts) if any(_same(p, b) for b in targets))
+    parts.insert(idx, str(folder))
+    return ";".join(parts)
 
 
 def path_without(value: str, folder: Path) -> str:
     return ";".join(p for p in value.split(";") if p and not _same(p, str(folder)))
+
+
+def _system_and_user_path() -> str:
+    if sys.platform != "win32":
+        return os.environ.get("PATH", "")
+    import winreg
+    entries: list[str] = []
+    locations = (
+        (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        (winreg.HKEY_CURRENT_USER, "Environment"),
+    )
+    for root, subkey in locations:
+        try:
+            with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ) as key:
+                value, _ = winreg.QueryValueEx(key, "Path")
+                if value:
+                    entries.append(str(value))
+        except OSError:
+            pass
+    return ";".join(entries)
+
+
+def _in_local_bin(path: Path) -> bool:
+    parts = tuple(part.lower() for part in path.parent.parts)
+    return any(parts[i : i + 2] == (".local", "bin") for i in range(len(parts) - 1))
+
+
+def shadowing_warning(folder: Path, path_value: str) -> str:
+    others = other_penna_on_path(folder, path_value)
+    if not others:
+        return ""
+    listed = "、".join(str(p) for p in others)
+    if any(_in_local_bin(p) for p in others):
+        hint = "如果這是之前用 uv 裝的版本，建議執行 uv tool uninstall penna 移除，避免執行到舊版 penna。"
+    else:
+        hint = "建議移除這些舊版檔案，避免執行到舊版 penna。"
+    return f"注意：PATH 上還有其他 penna：{listed}。{hint}"
 
 
 def _broadcast_environment_change() -> None:
@@ -86,7 +155,7 @@ def _edit_user_path(change) -> None:
 
 def register(folder: Path, version: str) -> None:
     import winreg
-    _edit_user_path(lambda v: path_with(v, folder))
+    _edit_user_path(lambda v: path_with(v, folder, before=[p.parent for p in other_penna_on_path(folder, v)]))
     size_kb = sum(p.stat().st_size for p in folder.glob("*.exe")) // 1024
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as key:
         for name, value in (("DisplayName", APP), ("DisplayVersion", version), ("InstallLocation", str(folder)),
@@ -321,6 +390,10 @@ def run(mode: str, argv: list[str]) -> int:
             print(f"這些檔案刪不掉（可能還在執行）：{', '.join(left)}。關掉 penna 後再執行一次")
         else:
             print("penna 已移除" + ("" if purge else f"；{_penna_home()} 保留"))
+    if mode in ("install", "update"):
+        warning = shadowing_warning(folder, _system_and_user_path() if registry else os.environ.get("PATH", ""))
+        if warning:
+            print(warning)
     return 0
 
 

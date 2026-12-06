@@ -53,9 +53,12 @@ def _ask_trust(console: Console, root: Path, risks: WorkspaceRiskSummary, input_
     try:
         console.print("請選擇 [1/y, 2/s, 3/n]（預設 3）：", end="")
         return ((input_fn or input)() or "").strip().lower()
-    except (EOFError, KeyboardInterrupt):
+    except EOFError:
         console.print()
         return ""
+    except KeyboardInterrupt:
+        console.print()
+        raise
 
 
 def ensure_workspace_trust(workdir: Path, console: Console, *, store=None,

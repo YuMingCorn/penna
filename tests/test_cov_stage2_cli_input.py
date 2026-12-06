@@ -234,8 +234,10 @@ def test_cli_ensure_workspace_trust_interactive_paths(tmp_path: Path):
     assert gate(interactive=True, input_fn=lambda: "n") is Trust.RESTRICTED
     # EOFError -> 受限
     assert gate(interactive=True, input_fn=lambda: (_ for _ in ()).throw(EOFError())) is Trust.RESTRICTED
-    # Ctrl-C -> 受限
-    assert gate(interactive=True, input_fn=lambda: (_ for _ in ()).throw(KeyboardInterrupt())) is Trust.RESTRICTED
+    # Ctrl-C -> 中斷離開（不寫入清單）
+    with pytest.raises(KeyboardInterrupt):
+        gate(interactive=True, input_fn=lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
+    assert not store.is_trusted(tmp_path)
     # 2 / s -> 僅本次（不寫入清單）
     assert gate(interactive=True, input_fn=lambda: "s") is Trust.SESSION
     assert not store.is_trusted(tmp_path)

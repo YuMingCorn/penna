@@ -328,6 +328,35 @@ def test_ctrl_c_before_the_screen_opens_leaves_with_130_and_no_traceback(work, m
     assert stopped.value.code == 130
 
 
+def test_ctrl_c_at_the_trust_prompt_exits_130_without_opening_the_screen(work, tmp_path, monkeypatch):
+    penna_home = tmp_path / "penna_home"
+    penna_home.mkdir()
+    monkeypatch.setenv("PENNA_HOME", str(penna_home))
+    (work / ".penna").mkdir()
+    (work / ".penna" / "settings.json").write_text(
+        json.dumps({"hooks": {"on_stop": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}),
+        encoding="utf-8",
+    )
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", interrupted)
+    opened = False
+
+    def fail_open(workdir, boot=None):
+        nonlocal opened
+        opened = True
+        pytest.fail("信任確認按 Ctrl-C 後不該開畫面")
+
+    monkeypatch.setattr(launch, "open_screen", fail_open)
+    with pytest.raises(SystemExit) as stopped:
+        launch.main(["--workdir", str(work), "--tui"], boot=BootstrapState.start())
+    assert stopped.value.code == 130
+    assert not opened
+    assert not (penna_home / "trust.json").exists()
+
+
 def test_agent_tui_zero_in_the_user_env_still_turns_the_full_screen_off(work, tmp_path, monkeypatch):
     _user_env(monkeypatch, tmp_path, "AGENT_TUI=0\n")
     handed: dict = {}

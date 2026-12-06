@@ -130,7 +130,7 @@ $env:PENNA_SOURCE = "D:\src\penna"; irm https://raw.githubusercontent.com/OWNER/
 | `update.exe` | 更新 |
 | `uninstall.exe` | 移除 |
 
-1. 執行 `penna-setup.exe`。它把 EXE 裝進 `%LOCALAPPDATA%\Programs\penna`，加進使用者 `PATH`，並登記到 Windows 的**應用程式**清單。
+1. 執行 `penna-setup.exe`。它把 EXE 裝進 `%LOCALAPPDATA%\Programs\penna`，加進使用者 `PATH`（若使用者 `PATH` 上已有其他 `penna`，會把安裝資料夾排在它前面），並登記到 Windows 的**應用程式**清單。若 `PATH` 上仍偵測到其他位置的 `penna`，`penna-setup.exe` 與 `update.exe` 會印出提醒與移除建議。
 2. 開一個新的終端機，執行 `penna --version`。
 
 更新：執行 `update.exe`。它讀更新來源的 `latest.json`，版本較新才下載，核對每個檔案的 SHA-256 後才換檔。任何一個檔案不符就一個都不換。更新來源預設是安裝時 `penna-setup.exe` 所在的資料夾。要換來源，把資料夾或 http(s) 網址當參數傳給 `update.exe`，或設定 `PENNA_UPDATE_SOURCE`。`update.exe --check` 只檢查不下載。換檔中途失敗時，已換好的檔案會還原成舊版，這次才新加的檔案會被移開。有檔案沒能還原時，訊息會列出檔名，請重新執行 `update.exe`。
@@ -189,6 +189,7 @@ penna 會檢查專案的設定檔（`.penna/settings.json`、`.penna/settings.lo
 1. 輸入 `1` 或 `y`：信任此資料夾並記住（寫入使用者層的 `~/.penna/trust.json`，`PENNA_HOME` 可以改位置）。
 2. 輸入 `2` 或 `s`：僅本次對話信任，不寫入磁碟。
 3. 輸入 `3` 或 `n`：不信任（預設）。penna 以受限模式繼續：略過上面那些專案項目，聊天、讀寫檔案、說明檔與 Skill 照常。
+4. 按 Ctrl-C：直接以結束碼 130 離開，不開啟畫面也不寫入信任清單。
 
 非互動模式（`-p`、`penna web` 或 stdin 不是終端機）不詢問：直接以受限模式繼續，並在 stderr 印一次怎麼信任的說明，結束碼不受影響。要載入那些項目，請加上 `--trust` 或設定 `AGENT_TRUST=1`。信任清單不放在專案資料夾裡，所以 repo 夾帶的 `.penna/trust.json` 不會生效。
 

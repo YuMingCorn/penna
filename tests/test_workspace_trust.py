@@ -358,13 +358,21 @@ def test_interactive_prompt_choices(tmp_path, answer, expected, remembered):
     assert TrustStore.load().is_trusted(project) is remembered
 
 
-@pytest.mark.parametrize("boom", [EOFError, KeyboardInterrupt])
-def test_ctrl_c_or_eof_at_the_prompt_means_restricted_not_exit(tmp_path, boom):
+def test_eof_at_the_prompt_means_restricted_not_exit(tmp_path):
     def reader():
-        raise boom
+        raise EOFError
 
     decision = ensure_workspace_trust(_risky_project(tmp_path), _console(), interactive=True, input_fn=reader)
     assert decision.restricted and not trust_store_path().exists()
+
+
+def test_ctrl_c_at_the_prompt_propagates_interrupt_and_does_not_save_trust(tmp_path):
+    def reader():
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        ensure_workspace_trust(_risky_project(tmp_path), _console(), interactive=True, input_fn=reader)
+    assert not trust_store_path().exists()
 
 
 def test_the_prompt_names_the_risks_in_plain_words_and_defaults_to_restricted(tmp_path):
