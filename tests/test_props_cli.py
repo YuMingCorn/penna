@@ -315,7 +315,7 @@ def test_put_card_matches_an_ordered_list_model_bounded_by_the_cap(ops, cap):
     with mock.patch.object(tui_state, "MAX_CARDS", cap):
         state = AppState()
         model: list[tuple[str, int]] = []
-        expanded: set[str] = set()
+        expand_all = False
         for op, card_id, payload in ops:
             if op == "put":
                 state = tui_state.put_card(ToolCard(card_id, "Read", "lead", str(payload)))(state)
@@ -324,12 +324,11 @@ def test_put_card_matches_an_ordered_list_model_bounded_by_the_cap(ops, cap):
                     model[at] = (card_id, payload)
                 else:
                     model = (model + [(card_id, payload)])[-cap:]
-                    expanded &= {c for c, _ in model}
             else:
-                state = tui_state.toggle_expanded(card_id)(state)
-                expanded ^= {card_id}
+                state = tui_state.toggle_expand_all(state)
+                expand_all = not expand_all
             assert [(c.id, int(c.args_summary)) for c in state.cards] == model
-            assert set(state.expanded) == expanded
+            assert state.expand_all == expand_all
             assert len(state.cards) <= cap
             assert len({c.id for c in state.cards}) == len(state.cards)
 
@@ -341,7 +340,7 @@ def update_fn(name: str):
     return {
         "put_a": tui_state.put_card(ToolCard("a", "Read", "lead", "x")),
         "put_b": tui_state.put_card(ToolCard("b", "Bash", "lead", "y", state="running")),
-        "toggle_a": tui_state.toggle_expanded("a"),
+        "toggle_a": tui_state.toggle_expand_all,
         "idle": tui_state.idle,
         "cancel": tui_state.cancel_running,
         "seen": tui_state.unseen(True),

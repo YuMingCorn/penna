@@ -77,6 +77,24 @@ def test_completer_reads_the_deny_rules_each_time(tmp_path):
     assert list(comp.get_completions(_doc("@ke"), None)) == []
 
 
+def test_only_an_at_query_with_a_cold_file_list_runs_off_the_event_loop_thread(tmp_path, monkeypatch):
+    (tmp_path / "keys.txt").write_text("", encoding="utf-8")
+    scans = []
+    real = completion.project_files
+    monkeypatch.setattr(completion, "project_files", lambda w: (scans.append(threading.get_ident()), real(w))[1])
+    comp = completion.make_completer([("/help", "說明")], tmp_path)
+
+    async def run(text):
+        return [c.text async for c in comp.get_completions_async(_doc(text), None)]
+
+    completion._scan_cache.clear()
+    assert asyncio.run(run("@ke")) == ["@keys.txt"]
+    assert scans[-1] != threading.get_ident()                     # 冷的：背景執行緒掃描
+    assert asyncio.run(run("@ke")) == ["@keys.txt"]
+    assert scans[-1] == threading.get_ident()                     # 快取還新：同步算完
+    assert asyncio.run(run("/he")) == ["/help"]
+
+
 def test_a_slow_scan_stops_at_the_time_budget_and_keeps_what_it_found(tmp_path, monkeypatch):
     for i in range(50):
         (tmp_path / f"f{i:02}.txt").write_text("", encoding="utf-8")

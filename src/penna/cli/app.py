@@ -405,7 +405,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                         ui_store=screen.ui.store if screen is not None else None)
     if screen is not None:
         renderer.card_sink = screen.put_card
-        screen.on_toggle_expand = renderer.toggle_latest_card
+        screen.on_toggle_expand = renderer.toggle_all_cards
     interrupter = RequestInterrupter()
     router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=agent.scope.workdir,
                          read_denied=lambda: agent.services.permissions.read_deny_filter(agent.check_scope()),

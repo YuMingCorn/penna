@@ -57,7 +57,7 @@ class AppState:
     tools: tuple[RunningTool, ...] = ()
     unseen_output: bool = False
     cards: tuple[Card, ...] = ()
-    expanded: frozenset[str] = frozenset()
+    expand_all: bool = False        # Ctrl+O：全部可展開的卡片一起展開（之後的新卡片也是），再按一次全部收合
 
 
 def put_card(card: Card) -> Callable[[AppState], AppState]:
@@ -66,15 +66,12 @@ def put_card(card: Card) -> Callable[[AppState], AppState]:
         at = next((i for i in range(len(cards) - 1, -1, -1) if cards[i].id == card.id), None)
         if at is not None:
             return replace(state, cards=(*cards[:at], card, *cards[at + 1:]))
-        cards = (*cards, card)[-MAX_CARDS:]
-        keep = {c.id for c in cards}
-        expanded = state.expanded if state.expanded <= keep else state.expanded & keep
-        return replace(state, cards=cards, expanded=expanded)
+        return replace(state, cards=(*cards, card)[-MAX_CARDS:])
     return update
 
 
-def toggle_expanded(card_id: str) -> Callable[[AppState], AppState]:
-    return lambda state: replace(state, expanded=state.expanded ^ {card_id})
+def toggle_expand_all(state: AppState) -> AppState:
+    return replace(state, expand_all=not state.expand_all)
 
 
 def cancel_running(state: AppState) -> AppState:

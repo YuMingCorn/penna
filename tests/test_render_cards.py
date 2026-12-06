@@ -187,15 +187,15 @@ def test_a_request_that_ends_with_done_while_a_card_still_runs_cancels_it():
     assert c.blocks["tool1"].endswith("⎿ 已中斷")
 
 
-def test_a_cut_result_offers_ctrl_o_and_toggling_expands_then_collapses_the_latest_cut_card():
+def test_a_cut_result_offers_ctrl_o_and_toggling_expands_then_collapses_it():
     c = Cards()
     c.feed(call("a"), result("a", numbered(6)))
-    c.feed(call("b"), result("b", "短的"))                # 最新的一張沒有被截短：Ctrl+O 找的是最新一張被截短的
+    c.feed(call("b"), result("b", "短的"))                # 沒被截短的卡片不受 Ctrl+O 影響
     assert c.blocks["tool1"].endswith("    … 另 2 行（共 23 字）（Ctrl+O 展開）") and "行 5" not in c.blocks["tool1"]
     assert "Ctrl+O" not in c.blocks["tool2"]
-    assert c.renderer.toggle_latest_card() is True
+    assert c.renderer.toggle_all_cards() is True
     assert "行 6" in c.blocks["tool1"] and c.blocks["tool1"].endswith("已全部展開（共 23 字）（Ctrl+O 收合）")
-    assert c.renderer.toggle_latest_card() is True
+    assert c.renderer.toggle_all_cards() is True
     assert "行 5" not in c.blocks["tool1"] and c.blocks["tool1"].endswith("（Ctrl+O 展開）")
     assert [k for k, _ in c.puts[-2:]] == ["tool1", "tool1"]
 
@@ -204,21 +204,21 @@ def test_ctrl_o_does_nothing_when_no_card_was_cut():
     c = Cards()
     c.feed(call("a"), result("a", "短"))
     puts = len(c.puts)
-    assert c.renderer.toggle_latest_card() is False and len(c.puts) == puts
-    assert c.store.get().expanded == frozenset()
+    assert c.renderer.toggle_all_cards() is False and len(c.puts) == puts
+    assert c.store.get().expand_all is False
 
 
 def test_ctrl_o_does_nothing_without_a_card_sink():
     r = Renderer(Console(file=io.StringIO(), width=80))
     r.handle(call("a"))
     r.handle(result("a", numbered(9)))
-    assert r.toggle_latest_card() is False and r.ui_store.get().cards == ()
+    assert r.toggle_all_cards() is False and r.ui_store.get().cards == ()
 
 
 def test_an_expanded_card_is_capped_at_400_lines_and_says_how_many_were_left_out():
     c = Cards()
     c.feed(call("a"), result("a", numbered(450)))
-    c.renderer.toggle_latest_card()
+    c.renderer.toggle_all_cards()
     body = c.blocks["tool1"].split("\n")
     assert len(body) == 1 + 400 + 1 and body[1] == "  ⎿ 行 1" and body[400] == "    行 400"
     assert body[-1].startswith("    … 另 50 行未顯示（共 ") and body[-1].endswith("（Ctrl+O 收合）")
@@ -259,9 +259,9 @@ def test_cards_and_their_expansion_survive_the_end_of_the_request():
     c.feed(call("a"), result("a", numbered(6)), ev.Done(final_text="好", stop_reason="end_turn", turns=1))
     c.renderer.end_request()
     assert len(c.store.get().cards) == 1
-    assert c.renderer.toggle_latest_card() is True and "行 6" in c.blocks["tool1"]
+    assert c.renderer.toggle_all_cards() is True and "行 6" in c.blocks["tool1"]
     c.feed(call("b"), result("b", "短"), ev.Done(final_text="", stop_reason="end_turn", turns=1))
-    assert c.store.get().expanded == frozenset({"tool1"})            # 展開的記號不會因為請求結束或新卡片而消失
+    assert c.store.get().expand_all is True                          # 展開的狀態不會因為請求結束或新卡片而消失
 
 
 # ---- 思考：全螢幕裡是一個可展開的區塊 ----
@@ -302,39 +302,36 @@ def test_thinking_ends_before_a_tool_card_starts_and_keeps_its_place():
 def test_ctrl_o_expands_the_thinking_in_italic_and_a_second_press_collapses_it():
     c = Clocked()
     c.feed(think("第一行" + chr(10) + "第二行"), ev.TextDelta(text="好"))
-    assert c.renderer.toggle_latest_card() is True
+    assert c.renderer.toggle_all_cards() is True
     assert c.blocks["think1"] == "✻ 思考 7 字（Ctrl+O 收合）" + chr(10) + "  第一行" + chr(10) + "  第二行"
-    assert c.store.get().expanded == frozenset({"think1"})
-    assert c.renderer.toggle_latest_card() is True
+    assert c.store.get().expand_all is True
+    assert c.renderer.toggle_all_cards() is True
     assert c.blocks["think1"] == "✻ 思考 7 字（Ctrl+O 展開）"
 
 
 def test_an_expanded_thinking_is_capped_at_400_lines():
     c = Clocked()
     c.feed(think(chr(10).join(f"想法 {i}" for i in range(1, 451))), ev.TextDelta(text="好"))
-    c.renderer.toggle_latest_card()
+    c.renderer.toggle_all_cards()
     body = c.blocks["think1"].split(chr(10))
     assert len(body) == 1 + 400 + 1 and body[1] == "  想法 1" and body[-1] == "  … 另 50 行未顯示"
 
 
-def test_ctrl_o_picks_the_latest_expandable_item_whether_a_card_or_a_thinking():
+def test_ctrl_o_expands_every_card_and_thinking_and_new_cards_arrive_expanded_until_the_next_press():
     c = Clocked()
     c.feed(call("a"), result("a", numbered(6)), think("後來想的"), ev.TextDelta(text="好"))
-    assert c.renderer.toggle_latest_card() is True
-    assert c.store.get().expanded == frozenset({"think2"})               # 思考比較新
-    c.renderer.toggle_latest_card()
+    assert c.renderer.toggle_all_cards() is True
+    assert "行 6" in c.blocks["tool1"] and "  後來想的" in c.blocks["think2"]      # 卡片和思考一起展開
     c.feed(call("b"), result("b", numbered(6)))
-    c.renderer.toggle_latest_card()
-    assert c.store.get().expanded == frozenset({"tool3"})                 # 又有更新的卡片了
-    c.feed(call("c"), result("c", "短"))
-    c.renderer.toggle_latest_card()
-    assert c.store.get().expanded == frozenset()                          # 最新的可展開項目（tool3）收合；短的那張不算
+    assert "行 6" in c.blocks["tool3"]                                           # 展開時來的新卡片也是展開的
+    assert c.renderer.toggle_all_cards() is True
+    assert all("行 6" not in c.blocks[k] for k in ("tool1", "tool3")) and "後來想的" not in c.blocks["think2"]
 
 
 def test_a_thinking_that_is_still_streaming_cannot_be_expanded():
     c = Clocked()
     c.feed(think("還在想"))
-    assert c.renderer.toggle_latest_card() is False
+    assert c.renderer.toggle_all_cards() is False
     assert c.blocks["think1"] == "✻ 思考中… 3 字"
 
 
@@ -344,7 +341,7 @@ def test_an_interrupted_request_leaves_the_thinking_collapsed_not_stuck_on_strea
     c.renderer.end_stream()                       # run_once 的 finally
     c.renderer.end_request()
     assert c.blocks["think1"] == "✻ 思考 4 字（Ctrl+O 展開）"
-    assert c.renderer.toggle_latest_card() is True and "  想到一半" in c.blocks["think1"]
+    assert c.renderer.toggle_all_cards() is True and "  想到一半" in c.blocks["think1"]
 
 
 def test_a_sub_agent_thinking_is_not_shown_and_an_empty_thinking_makes_no_block():

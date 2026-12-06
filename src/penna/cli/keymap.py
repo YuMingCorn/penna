@@ -155,6 +155,12 @@ def add_ignore_alt_chords(kb: Any, *, filter: Any = True) -> None:
         pass
 
 
+def menu_open(buf: Any) -> bool:
+    """補全選單真的有項目。補全在背景執行緒跑的時候，complete_state 會先是一個空的狀態，那不算開著。"""
+    state = buf.complete_state
+    return state is not None and bool(state.completions)
+
+
 def add_single_line_paste(kb: Any, *, filter: Any = True) -> None:
     from prompt_toolkit.keys import Keys
 

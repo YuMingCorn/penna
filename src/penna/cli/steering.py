@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 
 from rich.text import Text
 
-from .keymap import ESC_TIMEOUT_S, add_ignore_alt_chords, add_prompt_bindings, install_vt_parser_guard
+from .keymap import ESC_TIMEOUT_S, add_ignore_alt_chords, add_prompt_bindings, install_vt_parser_guard, menu_open
 from .render import can_print, safe
 
 if TYPE_CHECKING:
@@ -477,7 +477,7 @@ class SteerInput:
         @kb.add("escape")
         def _escape(event):
             buf = event.current_buffer
-            if buf.complete_state is not None:
+            if menu_open(buf):
                 buf.cancel_completion()
             else:
                 event.app.exit(result=_INTERRUPT)

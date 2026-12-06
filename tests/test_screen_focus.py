@@ -91,3 +91,33 @@ async def test_a_question_swapping_the_draft_out_and_back_keeps_the_notice(tmp_p
         h.keys("n")
         assert await asyncio.wait_for(task, 5) == "n"
         assert h.screen.input_area.text == "草稿" and h.screen.notice == "已中斷這次請求"
+
+
+@pytest.mark.asyncio
+async def test_question_mark_on_an_empty_input_toggles_the_shortcut_list_and_typing_closes_it(tmp_path):
+    async with Harness(tmp_path) as h:
+        await until(lambda: hint_row(h).strip() == hint_text(Focus.COMPOSER))
+        h.keys("?")
+        await until(lambda: "重畫畫面" in "\n".join(rendered_rows(h)))
+        assert h.screen.input_area.text == ""                              # ? 沒有打進輸入框
+        h.keys("?")
+        await until(lambda: "重畫畫面" not in "\n".join(rendered_rows(h)))
+        h.keys("?")
+        await until(lambda: h.screen.show_shortcuts)
+        h.keys("\x1b")
+        await until(lambda: not h.screen.show_shortcuts)                   # Esc 關掉說明
+        h.keys("?")
+        await until(lambda: h.screen.show_shortcuts)
+        h.keys("a?")
+        await until(lambda: h.screen.input_area.text == "a?")              # 打字就關掉；有字之後 ? 是一般字元
+        assert not h.screen.show_shortcuts
+
+
+@pytest.mark.asyncio
+async def test_ctrl_l_redraws_and_keeps_the_draft(tmp_path):
+    async with Harness(tmp_path) as h:
+        h.keys("草稿")
+        await until(lambda: h.screen.input_area.text == "草稿")
+        h.keys("\x0c")
+        h.keys("\r")
+        assert await asyncio.wait_for(h.router.next_prompt(), 5) == "草稿"

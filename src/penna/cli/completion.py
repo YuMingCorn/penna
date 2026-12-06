@@ -39,7 +39,7 @@ def project_files(workdir: Path) -> list[str]:
     """工作目錄底下的檔案（相對路徑，用 /）：略過 .gitignore 列的目錄、隱藏檔與 PRUNE_DIRS。
     讀取拒絕規則不在這裡套用：規則可能改變，快取不能存著舊的結果。"""
     key = str(workdir)
-    now = time.monotonic()
+    now = time.perf_counter()
     hit = _scan_cache.get(key)
     if hit is not None and now - hit[0] < AT_SCAN_TTL_S:
         return hit[1]
@@ -51,6 +51,11 @@ def project_files(workdir: Path) -> list[str]:
             break
     _scan_cache[key] = (now, files)
     return files
+
+
+def scan_is_cached(workdir: Path) -> bool:
+    hit = _scan_cache.get(str(workdir))
+    return hit is not None and time.perf_counter() - hit[0] < AT_SCAN_TTL_S
 
 
 def at_path_candidates(workdir: Path, partial: str, denied: Denied = None) -> list[tuple[str, bool]]:
@@ -116,14 +121,27 @@ def slash_matches(commands: list[tuple[str, str]], text: str) -> list[tuple[str,
 
 def make_completer(commands: list[tuple[str, str]], workdir: Path,
                    read_denied: Callable[[], Denied] | None = None) -> Any:
-    """read_denied 每次掃描前取一次讀取拒絕規則（規則可能在對話中改變）。
-    包成 ThreadedCompleter：大型專案第一次掃描在背景執行緒跑，不卡住打字。"""
-    from prompt_toolkit.completion import Completer, Completion, ThreadedCompleter
+    """read_denied 每次掃描前取一次讀取拒絕規則（規則可能在對話中改變）。"""
+    from prompt_toolkit.completion import Completer, Completion
+
+    def last_word(text: str) -> str:
+        return text.rsplit(None, 1)[-1] if text.strip() and not text[-1].isspace() else ""
 
     class ReplCompleter(Completer):
+        async def get_completions_async(self, document, complete_event):
+            """要重新掃描專案的 @ 查詢才放到背景執行緒（大型專案第一次掃描不卡住打字）；
+            其餘照常同步算完：背景執行時補全狀態會先空著，↑ 這類按鍵會被那個空狀態攔走。"""
+            if last_word(document.text_before_cursor).startswith("@") and not scan_is_cached(workdir):
+                from prompt_toolkit.completion import ThreadedCompleter
+                async for c in ThreadedCompleter(self).get_completions_async(document, complete_event):
+                    yield c
+                return
+            for c in self.get_completions(document, complete_event):
+                yield c
+
         def get_completions(self, document, complete_event):
             text = document.text_before_cursor
-            word = text.rsplit(None, 1)[-1] if text.strip() and not text[-1].isspace() else ""
+            word = last_word(text)
             if word.startswith("@"):
                 denied = read_denied() if read_denied is not None else None
                 for rel, is_dir in at_path_candidates(workdir, word[1:], denied):
@@ -135,4 +153,4 @@ def make_completer(commands: list[tuple[str, str]], workdir: Path,
             for name, desc in slash_matches(commands, text):
                 yield Completion(name, start_position=-len(text), display_meta=desc)
 
-    return ThreadedCompleter(ReplCompleter())
+    return ReplCompleter()

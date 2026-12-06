@@ -27,10 +27,10 @@ def done(i: str, content: str, name: str = "Read", **kw) -> ev.ToolResult:
 
 
 def wire(h: Harness, **kw) -> Renderer:
-    """和 amain 一樣的接法：Renderer 寫進全螢幕的 console 與狀態，卡片走 put_card，Ctrl+O 走 toggle_latest_card。"""
+    """和 amain 一樣的接法：Renderer 寫進全螢幕的 console 與狀態，卡片走 put_card，Ctrl+O 走 toggle_all_cards。"""
     r = Renderer(h.screen.console, ui_store=h.screen.ui.store, **kw)
     r.card_sink = h.screen.put_card
-    h.screen.on_toggle_expand = r.toggle_latest_card
+    h.screen.on_toggle_expand = r.toggle_all_cards
     return r
 
 

@@ -32,7 +32,7 @@ from prompt_toolkit.widgets import SearchToolbar, TextArea
 
 from . import keymap as _keymap
 from .keymap import (ESC_TIMEOUT_S, add_ignore_alt_chords, add_prompt_bindings, focus_window, hidden_field, install_vt_parser_guard,
-                     set_unhandled_key_hook, strip_continuation)
+                     menu_open, set_unhandled_key_hook, strip_continuation)
 from .term import (DECRQM_SYNC, ESU, SyncOutput, flag_cells, is_vt_output, parse_sync_reply, replay_text,
                    set_flag_cells, split_raw_lines, supports_sync, sync_override)
 from .theme import current_theme
@@ -72,9 +72,20 @@ HINTS: dict[Focus, tuple[tuple[str, str], ...]] = {
     Focus.APPROVAL: (("Enter", " 確認"), ("Esc", " 取消"), _SCROLL),
     Focus.AUTOCOMPLETE: (),     # 補全選單浮在游標下方、蓋住這一列：選單本身就是提示，這一列留白免得混在一起
     Focus.RUNNING: (("Enter", " 排隊"), ("↑", " 取回"), _SCROLL, ("Esc", " 中斷")),
-    Focus.COMPOSER: (("Enter", " 送出"), ("Alt+Enter", " 換行"), _SCROLL, ("Shift+Tab", " 模式"), ("Ctrl-D", " 離開")),
+    Focus.COMPOSER: (("Enter", " 送出"), ("Alt+Enter", " 換行"), _SCROLL, ("Shift+Tab", " 模式"), ("?", " 快捷鍵")),
 }
 INTERRUPT_HINT = "Esc 中斷"
+# ? 打開的快捷鍵說明（輸入框空白時）：兩欄排，再按 ? 或 Esc 關閉，打字也會關掉
+SHORTCUTS: tuple[tuple[str, str], ...] = (
+    ("Enter", "送出（執行中：排隊）"), ("Alt+Enter / Ctrl+J", "換行"),
+    ("Esc", "關補全 · 中斷 · 按兩次清空"), ("Ctrl+C", "清空輸入 · 中斷 · 按兩次離開"),
+    ("↑ / ↓", "歷史 · 取回排隊的訊息"), ("Ctrl+R", "搜尋歷史"),
+    ("Shift+Tab", "切換模式"), ("Ctrl+O", "展開/收合全部工具輸出"),
+    ("/", "斜線指令"), ("@", "插入檔案路徑"),
+    ("PgUp / PgDn", "捲動對話"), ("Ctrl+End", "回到底部"),
+    ("Ctrl+X Ctrl+S", "中斷並送出排隊的訊息"), ("Ctrl+L", "重畫畫面"),
+    ("Ctrl+A / Ctrl+E", "行首 / 行尾"), ("Ctrl+W / Ctrl+U / Ctrl+K", "刪字 / 刪到行首 / 刪到行尾"),
+)
 _INTERRUPTIBLE = frozenset({Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER})   # 這些焦點下 Esc 會中斷請求
 # 第二次按下才生效的時限（秒）：離開要按兩次免得誤觸；Ctrl-X Ctrl-S 拆成兩次按鍵，因為 timeoutlen 只有 50 ms
 SECOND_PRESS_S = {"c-c": 2.0, "c-d": 0.8, "escape": 0.8, "c-x": 1.5}
@@ -588,6 +599,7 @@ class FullScreen:
         self._form_fields: list[tuple[Window, Any]] = []
         self._form_done: asyncio.Future | None = None
         self._form_quiet = 0.0
+        self.show_shortcuts = False
         body = HSplit([
             self._output_window,
             DynamicContainer(lambda: self._panel_field[1] if self._panel_field is not None else _NO_FIELD),
@@ -602,6 +614,8 @@ class FullScreen:
             self.input_area,
             search,
             Window(FormattedTextControl(self._hint_fragments), height=1),
+            ConditionalContainer(Window(FormattedTextControl(self._shortcut_fragments), dont_extend_height=True),
+                                 filter=Condition(lambda: self.show_shortcuts)),
             Window(FormattedTextControl(self._status_fragments), height=1),
         ])
         root = FloatContainer(body, floats=[Float(xcursor=True, ycursor=True,
@@ -841,11 +855,27 @@ class FullScreen:
     def _drop_notice(self, _buf: Any) -> None:
         self._armed = None
         self.notice = ""
+        self.show_shortcuts = False
+
+    def _shortcut_fragments(self) -> Fragments:
+        t = current_theme()
+        key_w = max(get_cwidth(k) for k, _ in SHORTCUTS) + 2
+        col_w = key_w + max(get_cwidth(d) for _, d in SHORTCUTS) + 2
+        cols = 2 if self.transcript.width >= 2 * col_w + 2 else 1
+        out: Fragments = []
+        for i, (key, desc) in enumerate(SHORTCUTS):
+            last_col = (i % cols) == cols - 1 or i == len(SHORTCUTS) - 1
+            out.append(("", "  " if i % cols == 0 else ""))
+            out.append((f"fg:{t.highlight_fg}", key + " " * (key_w - get_cwidth(key))))
+            out.append(("fg:#94a3b8", desc if last_col else desc + " " * (col_w - key_w - get_cwidth(desc))))
+            if last_col and i < len(SHORTCUTS) - 1:
+                out.append(("", "\n"))
+        return out
 
     def focus(self) -> Focus:
         return focus_of(panel=self.panel is not None or self.form is not None, searching=self.app.layout.is_searching,
                         asking=self.question is not None,
-                        completing=self.input_area.buffer.complete_state is not None,
+                        completing=menu_open(self.input_area.buffer),
                         running=self._request_running)
 
     def _picking(self) -> bool:
@@ -1005,6 +1035,15 @@ class FullScreen:
                 self._clear_unseen()
                 self.app.invalidate()
 
+        @kb.add("c-l")
+        def _redraw(event):
+            event.app.renderer.clear()      # 終端機被別的程式寫亂時，整個畫面重畫一次
+            event.app.invalidate()
+
+        @kb.add("?", filter=composing & Condition(lambda: not self.input_area.text))
+        def _shortcuts(event):
+            self.show_shortcuts = not self.show_shortcuts
+
         @kb.add("c-home")
         def _to_top(event):
             self.scroll_to_top()
@@ -1034,7 +1073,9 @@ class FullScreen:
         @kb.add("escape", filter=composing)
         def _escape_composer(event):
             buf = self.input_area.buffer
-            if buf.complete_state is not None:
+            if self.show_shortcuts:
+                self.show_shortcuts = False
+            elif menu_open(buf):
                 buf.cancel_completion()
             elif self._request_running and interrupt():
                 pass

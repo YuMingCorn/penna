@@ -17,7 +17,7 @@ from ..runtime import events as ev
 from ..tools.ask_user import call_headers, result_summary
 from .theme import current_theme
 from .tui_state import (Activity, AppState, AppStateStore, Card, RunningTool, ThinkingCard, ToolCard,
-                        cancel_running, idle, put_card, toggle_expanded)
+                        cancel_running, idle, put_card, toggle_expand_all)
 
 RESULT_PREVIEW_LINES = 4
 DIFF_PREVIEW_LINES = 16
@@ -605,7 +605,7 @@ class Renderer:
         return glyph(self.console, ch)
 
     def _show_card(self, card: Card) -> None:
-        expanded = card.id in self.ui_store.get().expanded
+        expanded = self.ui_store.get().expand_all
         if isinstance(card, ThinkingCard):
             text = thinking_text(self.console, card, expanded)
         else:
@@ -622,15 +622,17 @@ class Renderer:
         card = next((c for c in reversed(self.ui_store.get().cards) if c.id == card_id), None) if card_id else None
         return card if isinstance(card, ToolCard) else None
 
-    def toggle_latest_card(self) -> bool:
+    def toggle_all_cards(self) -> bool:
+        """Ctrl+O：全部可展開的卡片一起展開或收合；沒有可展開的卡片就什麼都不做。"""
         if self.card_sink is None:
             return False
-        card = next((c for c in reversed(self.ui_store.get().cards)
-                     if is_collapsible(c, self.result_preview_lines, self.diff_preview_lines)), None)
-        if card is None:
+        cards = [c for c in self.ui_store.get().cards
+                 if is_collapsible(c, self.result_preview_lines, self.diff_preview_lines)]
+        if not cards:
             return False
-        self.ui_store.update(toggle_expanded(card.id))
-        self._show_card(card)
+        self.ui_store.update(toggle_expand_all)
+        for card in cards:
+            self._show_card(card)
         return True
 
     def _cancel_running_cards(self) -> None:
