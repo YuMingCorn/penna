@@ -1,66 +1,98 @@
 from __future__ import annotations
 
-import argparse
-import asyncio
 import os
 import signal
 import sys
 import threading
 from pathlib import Path
-
-from rich.console import Console
-from rich.text import Text
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 from .. import __version__
 from .args import parse_args
 from .bootstrap import BootstrapState
-from ..runtime import events as ev
-from ..cli.banner import print_welcome
-from ..cli.commands import (COMMANDS, App, dispatch, refresh_project, repetition_config,
-                            skill_command_prompt)
-from ..cli.views import context_estimate, effective_window, window_fact, window_warnings
-from ..context.project import ProjectContext
-from ..cli.input_layer import Choice, InputRouter
 from .term import setup_windows_console
 from .trust_gate import ensure_workspace_trust
-from ..task.store import TaskStore
-from ..task.worktree import WorktreeManager
-from ..tools.browser import BrowserSession, PlaywrightBackend
-from ..context.config import (CONFIG_SPECS, PROFILE_NAMES, PROFILE_REGISTRY, ChildEnv, Config, apply_config_overrides,
-                              apply_model_profile, compaction_for, env_explicit_profile_fields,
-                              init_user_env, load_env, normalize_base_url, profile_guards, traces_root)
-from ..runtime.agent import Agent, RunConfig, RuntimeServices
-from ..runtime.hooks import HookDispatcher
-from ..runtime.loop import PermissionResult, query
-from ..model.providers import make_model
-from ..permission.engine import PermissionEngine
-from ..permission.modes import normalize_mode
-from ..permission.trust import TrustDecision, TrustStore, without_project_dotenv
-from ..cli.render import JsonOutput, Renderer, fmt_args, safe, status_line, task_status_bits
-from ..context.session import Session
-from ..context.settings import load_settings, local_settings_path
-from ..tools import default_tools
-from ..tools.shell import current_shell
+
+if TYPE_CHECKING:
+    import argparse
+    import asyncio
+    from rich.console import Console
+    from ..context.config import Config
+    from ..context.session import Session
+    from ..permission.trust import TrustDecision
+    from ..runtime import events as ev
+    from ..runtime.agent import Agent
+    from .input_layer import InputRouter
+    from .render import JsonOutput, Renderer
+
+
+def __getattr__(name: str) -> Any:
+    if name == "InputRouter":
+        from .input_layer import InputRouter
+        return InputRouter
+    if name == "Choice":
+        from .input_layer import Choice
+        return Choice
+    if name == "Renderer":
+        from .render import Renderer
+        return Renderer
+    if name == "load_env":
+        from ..context.config import load_env
+        return load_env
+    if name == "load_settings":
+        from ..context.settings import load_settings
+        return load_settings
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _attr(name: str) -> Any:
+    val = globals().get(name)
+    return __getattr__(name) if val is None else val
+
 
 def _print_errors(console: Console, errors, label: str = "設定檔讀取失敗") -> None:
+    if not errors:
+        return
+    from rich.text import Text
+
     for err in errors:
         console.print(Text(f"{label}：{err}", style="red"))
 
 
-def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
+def _repetition_config(cfg: Any):
+    from ..model.repetition import RepetitionConfig
+
+    return RepetitionConfig(enabled=bool(cfg.repetition_guard),
+                            max_repeats=int(cfg.repetition_max_repeats),
+                            max_channel_chars=int(cfg.repetition_max_chars))
+
+
+def _load_config_and_settings(args: argparse.Namespace, console: Console, *, resolve_node: bool = True):
+    from rich.text import Text
+
+    from ..context.config import (CONFIG_SPECS, LOCAL_PROVIDER, PROFILE_NAMES, PROFILE_REGISTRY, ChildEnv, Config,
+                                  apply_config_overrides, apply_model_profile, env_explicit_profile_fields,
+                                  normalize_base_url)
+    from ..model.dialect import parse_engine
+    from ..permission.modes import normalize_mode
+
     restricted = bool(getattr(args, "restricted", False))
     child_env = ChildEnv()
+    load_env_fn = _attr("load_env")
     if restricted:
+        from ..permission.trust import without_project_dotenv
+
         with without_project_dotenv():
-            loaded = load_env()
+            loaded = load_env_fn()
     else:
-        loaded = load_env()
+        loaded = load_env_fn()
     child_env.dotenv_names |= loaded.names | set(getattr(args, "dotenv_names", ()))
     project_env_names = loaded.project_dotenv_names | frozenset(getattr(args, "dotenv_project_names", ()))
     cfg = Config.from_env()
     if args.workdir:
         cfg.workdir = Path(args.workdir).expanduser().resolve()
-    settings = load_settings(cfg.workdir, restrict_project=restricted)
+    settings = _attr("load_settings")(cfg.workdir, restrict_project=restricted)
     if env_profile := os.environ.get("AGENT_PROFILE", "").strip():
         if env_profile.lower() not in PROFILE_NAMES:
             console.print(Text(f"AGENT_PROFILE={env_profile} 不是 {'、'.join(PROFILE_NAMES)} 之一，改用 coding",
@@ -91,8 +123,6 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     above_env |= {k for k, flag in (("base_url", args.base_url), ("model", args.model), ("api_key", args.api_key)) if flag}
     cfg.endpoint_fields_above_env = frozenset(above_env)
     cfg.base_url_from_flag = bool(args.base_url)
-    from ..model.dialect import parse_engine
-    from ..model.pool import ModelPool, default_node_config, resolve_api_key
 
     try:
         cfg.engine = parse_engine(cfg.engine)
@@ -101,33 +131,64 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         cfg.engine = "auto"
     node_errors: list[str] = []
     node_warnings: list[str] = []
-    default_node = default_node_config(settings, cfg, node_errors, node_warnings)
-    cfg.base_url, cfg.model, cfg.engine = default_node.base_url, default_node.model, default_node.engine
-    cfg.provider = default_node.provider
-    cfg.api_key = resolve_api_key(default_node)[0]
+    default_node = None
+    needs_node = resolve_node or bool((settings.nodes or {}).get("default")) or (
+        (cfg.provider or LOCAL_PROVIDER).strip().lower() != LOCAL_PROVIDER)
+    if needs_node:
+        from ..model.pool import default_node_config, resolve_api_key
+
+        default_node = default_node_config(settings, cfg, node_errors, node_warnings)
+        cfg.base_url, cfg.model, cfg.engine = default_node.base_url, default_node.model, default_node.engine
+        cfg.provider = default_node.provider
+        cfg.api_key = resolve_api_key(default_node)[0]
     explicit = env_explicit_profile_fields() | (set(PROFILE_REGISTRY) & set(settings.config))
     apply_model_profile(cfg, os.environ.get("AGENT_MODEL_PROFILE", ""), explicit)
-
     mode = normalize_mode(args.mode or settings.default_mode or cfg.mode)
+    return cfg, settings, mode, loaded, child_env, project_env_names, default_node, node_errors, node_warnings
+
+
+def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
+    from rich.text import Text
+
+    from ..context.config import compaction_for, legacy_dirs, profile_guards, traces_root
+    from ..context.memory import is_auto_memory_enabled, resolve_layout
+    from ..context.project import ProjectContext
+    from ..context.session import Session
+    from ..context.settings import local_settings_path
+    from ..model.classifier import PermissionClassifier
+    from ..model.pool import ModelPool
+    from ..permission.checkpoint import CheckpointManager
+    from ..permission.engine import PermissionEngine
+    from ..runtime.agent import Agent, RunConfig, RuntimeServices
+    from ..runtime.checks import edit_check_hook, edit_check_timeout, parse_checks
+    from ..runtime.hooks import HookDispatcher
+    from ..tools import default_tools
+    from ..tools.mcp import MCPManager
+
+    (cfg, settings, mode, loaded, child_env, project_env_names,
+     default_node, node_errors, node_warnings) = _load_config_and_settings(args, console, resolve_node=True)
+
     perms = PermissionEngine.from_strings(settings.allow, settings.ask, settings.deny, settings.rule_sources)
     perms.local_settings = local_settings_path(cfg.workdir)
-    from ..model.classifier import PermissionClassifier
 
     cfg.context_explicit = (cfg.context_explicit or settings.model.context_tokens > 0
                             or "context_tokens" in settings.config)
 
-    pool = ModelPool.from_settings(settings, cfg, default_node=default_node, repetition_config=repetition_config(cfg),
+    rep_cfg = _repetition_config(cfg)
+    pool = ModelPool.from_settings(settings, cfg, default_node=default_node, repetition_config=rep_cfg,
                                    inline_tool_calls=cfg.inline_tool_calls, child_env=child_env)
     _print_errors(console, [*node_errors, *pool.errors])
     for warning in dict.fromkeys([*node_warnings, *pool.warnings]):
         console.print(Text(warning, style="yellow"))
     lead_model = pool.for_role("lead")
     if cfg.classifier_model and cfg.classifier_model != cfg.model:
+        from ..model.providers import make_model
+
         default_model = pool.for_node("default")
         classifier_model = make_model(cfg.provider, base_url=cfg.base_url, api_key=cfg.api_key,
                                       model=cfg.classifier_model,
                                       temperature=0.0, max_concurrency=default_model.concurrency_setting,
-                                      engine=default_model.engine, repetition_config=repetition_config(cfg),
+                                      engine=default_model.engine, repetition_config=rep_cfg,
                                       inline_tool_calls=cfg.inline_tool_calls)
         pool.attach(classifier_model)
     else:
@@ -135,8 +196,6 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout, pool=pool)
     perms.classifier_fail_limit = cfg.classifier_fail_limit
     perms.classifier_retry_after = cfg.classifier_retry_after
-    from ..permission.checkpoint import CheckpointManager
-    from ..tools.mcp import MCPManager
     trace_root = traces_root(cfg.workdir, cfg.trace_dir)
     if args.resume:
         session = Session.load(cfg.workdir, args.resume, trace_root)
@@ -153,7 +212,6 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
                                child_env=child_env)
     agent = Agent.create(cfg.workdir, lead_model, session, config=run_config, services=services,
                          tools=default_tools(edit_reindent=cfg.edit_reindent))
-    from ..context.memory import is_auto_memory_enabled, resolve_layout
 
     layout = resolve_layout(cfg.workdir, enabled=is_auto_memory_enabled(cfg), team=cfg.team_memory,
                             trusted_dir=settings.auto_memory_directory,
@@ -165,7 +223,6 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     if loaded.ignored_names:
         console.print(Text(f"· 專案 .env 裡的 {'、'.join(sorted(loaded.ignored_names))} 已忽略（控制程式行為的名稱只信任你自己的環境）",
                            style="yellow"), soft_wrap=True)
-    from ..context.config import legacy_dirs
     for old_dir in legacy_dirs(cfg.workdir):
         console.print(Text(f"· {old_dir} 是改名前的資料夾，penna 已不再讀它；要沿用裡面的設定請自己搬到 .penna",
                            style="yellow"), soft_wrap=True)
@@ -173,16 +230,21 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         console.print(Text(line, style="yellow"), soft_wrap=True)
     office = cfg.profile == "office"
     if not office:
+        from ..task.store import TaskStore
+
         agent.use_tasks(TaskStore.for_workdir(cfg.workdir, cfg.task_list), cfg.task_reminder_turns)
     if perms.classifier is not None:
         perms.classifier.on_usage = lambda p, c: agent.scope.usage.root().child("classifier").call(p, c)
     agent.enable_subagents(cfg.subagent_max_turns)
     if cfg.worktrees and not office:
+        from ..task.worktree import WorktreeManager
+
         agent.use_worktrees(WorktreeManager(cfg.workdir))
     if cfg.browser:
+        from ..tools.browser import BrowserSession, PlaywrightBackend
+
         agent.use_browser(BrowserSession(PlaywrightBackend(headless=cfg.browser_headless)))
     agent.services.hooks.load_settings(settings.hooks)
-    from ..runtime.checks import edit_check_hook, edit_check_timeout, parse_checks
 
     checks, check_errors = parse_checks(settings.post_edit_checks)
     if checks:
@@ -245,6 +307,8 @@ CYCLE_MODES = ("default", "acceptEdits", "plan")
 
 
 def cycle_permission_mode(agent: Agent) -> str:
+    from ..runtime import events as ev
+
     current = agent.config.mode
     nxt = CYCLE_MODES[(CYCLE_MODES.index(current) + 1) % len(CYCLE_MODES)] if current in CYCLE_MODES else CYCLE_MODES[0]
     agent.reconfigure(mode=nxt)
@@ -255,6 +319,13 @@ def cycle_permission_mode(agent: Agent) -> str:
 
 def make_permission_prompt(console: Console, renderer: Renderer, router: InputRouter,
                            lock: asyncio.Lock | None = None):
+    import asyncio
+    from rich.text import Text
+
+    from ..runtime.loop import PermissionResult
+    from .render import fmt_args
+
+    choice_cls = _attr("Choice")
     lock = asyncio.Lock() if lock is None else lock
 
     async def can_use_tool(req: ev.PermissionRequest) -> PermissionResult:
@@ -268,9 +339,9 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
             if can_always:
                 where = "會嘗試寫進 .penna/settings.local.json，之後都不再問" if req.persist else "本次對話有效"
                 console.print(Text(f"  [a] 會一律允許：{suggestion}（{where}）", style="dim"), soft_wrap=True)
-            choices = [Choice("n", "拒絕", "Tab 附上理由，回合繼續；Esc 拒絕並中斷"), Choice("y", "允許")]
+            choices = [choice_cls("n", "拒絕", "Tab 附上理由，回合繼續；Esc 拒絕並中斷"), choice_cls("y", "允許")]
             if can_always:
-                choices.append(Choice("a", f"一律允許 ({suggestion})"))
+                choices.append(choice_cls("a", f"一律允許 ({suggestion})"))
             try:
                 ans = (await router.ask_choice("  允許？", choices, default="n", allow_free_text=True)).strip()
             except EOFError:
@@ -303,11 +374,18 @@ def warn_trace_failure(session: Session | None, console: Console) -> None:
     trace = getattr(session, "trace", None)
     failed = trace.take_failure() if trace is not None else ""
     if failed:
+        from rich.text import Text
+
+        from .render import safe
+
         console.print(Text(safe(console, f"注意：這次執行的 trace 寫不進去，事後追查會缺紀錄（{trace.root}）：{failed}"),
                            style="bold yellow"), soft_wrap=True)
 
 
 async def run_once(prompt: str, agent: Agent, renderer: Renderer | JsonOutput, can_use_tool) -> ev.Done | None:
+    from ..runtime import events as ev
+    from ..runtime.loop import query
+
     done = None
     renderer.begin_request()
     gen = query(prompt, agent, can_use_tool=can_use_tool)
@@ -333,12 +411,79 @@ def try_build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config
     try:
         return build(args, console)
     except (FileNotFoundError, ValueError) as e:
+        from rich.text import Text
+
         console.print(Text(str(e), style="red"))
         return None
 
 
-async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
-                decision: TrustDecision | None = None) -> int:
+_FAST_CONFIG_SUBCOMMANDS = frozenset({"list", "get", "set", "reset"})
+
+
+def _parse_fast_config(subcommand: str) -> tuple[str, str] | None:
+    if not subcommand or not subcommand.startswith("/config "):
+        return None
+    sub, _, rest = subcommand[len("/config "):].strip().partition(" ")
+    sub_l = sub.lower()
+    return (sub_l, rest) if sub_l in _FAST_CONFIG_SUBCOMMANDS else None
+
+
+class _ConfigOnlyAgent:
+    """輕量代理物件：只給 penna config list/get/set/reset 子指令用，避免建構整個 Agent 與 ModelPool。"""
+
+    def __init__(self, cfg: Config, mode: str) -> None:
+        self.scope = SimpleNamespace(
+            workdir=cfg.workdir,
+            model=SimpleNamespace(name=cfg.model, provider="" if cfg.provider == "openai" else cfg.provider,
+                                  base_url=cfg.base_url),
+            session=SimpleNamespace(record=lambda _event: None, persist=False),
+        )
+        self.config = SimpleNamespace(mode=mode, language=cfg.language, max_turns=cfg.max_turns)
+        self.services = SimpleNamespace(
+            child_env=SimpleNamespace(register_credential=lambda _v: None),
+            model_pool=SimpleNamespace(
+                wire=lambda: None,
+                set_base_sampling=lambda _s: None,
+                set_window_setting=lambda _w: None,
+                repetition_config=None,
+                set_repetition_config=lambda _r: None,
+            ),
+        )
+
+    def reconfigure(self, **kwargs: Any) -> None:
+        for k, v in kwargs.items():
+            if hasattr(self.config, k):
+                setattr(self.config, k, v)
+
+    def set_profile(self, _profile: str) -> None:
+        pass
+
+
+def _try_config_subcommand(args: argparse.Namespace, boot: BootstrapState, console: Console) -> int | None:
+    parsed = _parse_fast_config(args.subcommand)
+    if parsed is None:
+        return None
+    sub, rest = parsed
+    try:
+        cfg, _settings, mode, *_ = _load_config_and_settings(args, console, resolve_node=False)
+    except (FileNotFoundError, ValueError) as e:
+        from rich.text import Text
+
+        console.print(Text(str(e), style="red"))
+        return 2
+    boot.mark("agent_built")
+    from .commands import App, run_config_subcommand
+
+    app = App(console=console, agent=_ConfigOnlyAgent(cfg, mode), renderer=None, cfg=cfg)
+    res = run_config_subcommand(sub, rest, app)
+    return 1 if res is not None and res.error else 0
+
+
+def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
+                  decision: TrustDecision | None = None) -> int | tuple[argparse.Namespace, BootstrapState, Console]:
+    from rich.console import Console
+    from rich.text import Text
+
     boot = boot if boot is not None else BootstrapState.start()
     args = args if args is not None else parse_args(argv)
     setup_windows_console()
@@ -349,6 +494,8 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
     if decision is None:
         boot.mark("args_parsed")
     if args.init:
+        from ..context.config import init_user_env
+
         path, created = init_user_env()
         console.print(f"{'已建立' if created else '已存在，未覆寫'}：{path}")
         console.print("用文字編輯器打開它，填好 OPENAI_BASE_URL（和需要的話 OPENAI_API_KEY）後執行 penna。")
@@ -365,6 +512,7 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
     if args.shortcut:
         if not args.web:
             raise SystemExit("--shortcut 要和 penna web 一起用：penna web --shortcut")
+        from ..permission.trust import TrustStore
         from .shortcut import ShortcutError, create_shortcut
         try:
             path = create_shortcut(target_workdir)
@@ -382,37 +530,61 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
                                "要信任它，請加上 --trust 再建立一次捷徑。", style="yellow"))
         console.print("點兩下就會開啟瀏覽器，處理這個資料夾裡的檔案。關掉黑色視窗就會結束 penna。")
         return 0
+    if args.subcommand:
+        fast_rc = _try_config_subcommand(args, boot, console)
+        if fast_rc is not None:
+            return fast_rc
+    return args, boot, console
+
+
+async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
+                decision: TrustDecision | None = None) -> int:
+    prepared = _prepare_main(argv, boot=boot, args=args, decision=decision)
+    if isinstance(prepared, int):
+        return prepared
+    args, boot, console = prepared
     built = try_build(args, console)
     if built is None:
         return 2
     agent, cfg = built
     boot.mark("agent_built")
     if args.subcommand:
+        from .commands import App, dispatch
+
         agent.scope.session.persist = False
-        app = App(console=console, agent=agent, renderer=Renderer(console), cfg=cfg)
+        app = App(console=console, agent=agent, renderer=_attr("Renderer")(console), cfg=cfg)
         return 1 if (await dispatch(args.subcommand, app)).error else 0
     return await run_session(args, boot, console, agent, cfg)
 
 
 async def run_session(args: argparse.Namespace, boot: BootstrapState, console: Console, agent: Agent, cfg: Config, *,
                       screen=None) -> int:
+    import asyncio
+    from rich.text import Text
+
+    from .views import context_estimate, effective_window, window_warnings
+
     json_out = bool(args.prompt) and args.output_format != "text"
     def compaction_thresholds() -> tuple[int, int]:
         comp = agent.effective_compaction()
         return comp.clear_at, comp.summarize_at
 
-    renderer = Renderer(console, window=lambda: effective_window(agent, cfg),
-                        context_fn=lambda: context_estimate(agent),
-                        thresholds_fn=compaction_thresholds,
-                        ui_store=screen.ui.store if screen is not None else None)
+    renderer = _attr("Renderer")(console, window=lambda: effective_window(agent, cfg),
+                                 context_fn=lambda: context_estimate(agent),
+                                 thresholds_fn=compaction_thresholds,
+                                 ui_store=screen.ui.store if screen is not None else None)
     if screen is not None:
         renderer.card_sink = screen.put_card
         screen.on_toggle_expand = renderer.toggle_all_cards
     interrupter = RequestInterrupter()
-    router = InputRouter(console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=agent.scope.workdir,
-                         read_denied=lambda: agent.services.permissions.read_deny_filter(agent.check_scope()),
-                         history_size=cfg.history_size)
+    router = None
     if screen is not None:
+        from .commands import COMMANDS
+
+        router = _attr("InputRouter")(
+            console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=agent.scope.workdir,
+            read_denied=lambda: agent.services.permissions.read_deny_filter(agent.check_scope()),
+            history_size=cfg.history_size)
         router.attach_screen(screen)
         screen.is_idle = lambda: interrupter.request is None
         screen.mode_fn = lambda: agent.config.mode
@@ -430,16 +602,37 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         if args.prompt:
             if agent.services.mcp is not None and agent.services.mcp.configs:
                 await agent.services.mcp.start_all(agent.scope.tools)
-            try:
-                prompt = skill_command_prompt(args.prompt, agent.services.project, agent.scope.session) or args.prompt
-            except OSError as e:
-                console.print(Text(f"無法讀取 skill：{e}", style="red"))
-                return 1
-            out = JsonOutput(args.output_format == "stream-json", agent.scope.session.id) if json_out else renderer
+            prompt = args.prompt
+            if prompt.lstrip().startswith("/"):
+                from .commands import skill_command_prompt
+
+                try:
+                    prompt = skill_command_prompt(prompt, agent.services.project, agent.scope.session) or prompt
+                except OSError as e:
+                    console.print(Text(f"無法讀取 skill：{e}", style="red"))
+                    return 1
+            if json_out:
+                from .render import JsonOutput
+
+                out = JsonOutput(args.output_format == "stream-json", agent.scope.session.id)
+            else:
+                out = renderer
             done = await run_once(prompt, agent, out, None)
             warn_trace_failure(agent.scope.session, console)
             return 0 if done and done.stop_reason == "end_turn" else 1
 
+        from ..runtime import events as ev
+        from ..tools.shell import current_shell
+        from .banner import print_welcome
+        from .commands import COMMANDS, App, dispatch, refresh_project
+        from .render import status_line, task_status_bits
+        from .views import window_fact
+
+        if router is None:
+            router = _attr("InputRouter")(
+                console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=agent.scope.workdir,
+                read_denied=lambda: agent.services.permissions.read_deny_filter(agent.check_scope()),
+                history_size=cfg.history_size)
         fact = window_fact(agent)
         print_welcome(console, version=__version__, model=name, base_url=cfg.base_url,
                       context_tokens=effective_window(agent, cfg), context_source=fact.label if fact else "",
@@ -596,6 +789,13 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
 def main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
          decision: TrustDecision | None = None) -> None:
     try:
-        sys.exit(asyncio.run(amain(argv, boot=boot, args=args, decision=decision)))
+        parsed = args if args is not None else parse_args(argv)
+        if parsed.init or parsed.shortcut or _parse_fast_config(parsed.subcommand) is not None:
+            result = _prepare_main(argv, boot=boot, args=parsed, decision=decision)
+            if isinstance(result, int):
+                sys.exit(result)
+        import asyncio
+
+        sys.exit(asyncio.run(amain(argv, boot=boot, args=parsed, decision=decision)))
     except KeyboardInterrupt:
         sys.exit(130)

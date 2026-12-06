@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import os
 import sys
 from typing import TYPE_CHECKING
@@ -73,6 +72,8 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
             args.dotenv_names, args.dotenv_project_names = loaded.names, loaded.project_dotenv_names
             boot.mark("env_loaded")
             if wants_fullscreen(args):
+                import asyncio
+
                 workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
                 sys.exit(asyncio.run(run_fullscreen(args, boot, workdir)))
     except KeyboardInterrupt:
@@ -89,6 +90,8 @@ def _import_app():
 
 
 async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir: Path) -> int:
+    import asyncio
+
     screen = open_screen(workdir, boot=boot)
     boot.mark("screen_opened")
     boot.mark_first_frame(screen.app.after_render)

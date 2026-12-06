@@ -15,10 +15,10 @@ from ..context.compact import MessageTokenMemo, estimate_text, estimate_tokens
 from ..context.config import mask_url_password
 from ..context.session import Session, is_subagent_session, sessions_dir
 from ..model.dialect import WindowFact
-from ..runtime.agent import Agent
 from .render import can_print, context_level, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section, usage_bar
 
 if TYPE_CHECKING:
+    from ..runtime.agent import Agent
     from .commands import App
 
 

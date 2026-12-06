@@ -6,10 +6,8 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
 from pathlib import Path
-
-from prompt_toolkit.history import History
 
 from ..context.config import user_config_dir
 
@@ -33,13 +31,24 @@ def is_secret(text: str) -> bool:
     return any(pattern.search(text) for pattern in SECRET_PATTERNS)
 
 
-class PennaHistory(History):
+class PennaHistory:
     def __init__(self, path: Path | None, size: int = DEFAULT_HISTORY_SIZE) -> None:
-        super().__init__()
+        self._loaded = False
+        self._loaded_strings: list[str] = []
         self.path = path
         self.size = max(1, int(size))
         self._lock = threading.Lock()
         self._lines = 0
+
+    async def load(self) -> AsyncIterator[str]:
+        if not self._loaded:
+            self._loaded_strings = list(self.load_history_strings())
+            self._loaded = True
+        for item in self._loaded_strings:
+            yield item
+
+    def get_strings(self) -> list[str]:
+        return self._loaded_strings[::-1]
 
     def load_history_strings(self) -> Iterable[str]:
         records, self._lines = self._scan()

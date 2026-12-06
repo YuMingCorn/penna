@@ -1,37 +1,28 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 import json
 import os
 import re
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rich.console import Console, Group
 from rich.text import Text
 
-from ..context.compact import estimate_text, estimate_tokens
 from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, DEFAULT_CONTEXT_TOKENS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
                               Config, compaction_for, config_value, mask_url_password, profile_guards, project_dir)
-from ..context.project import skill_command_message, skill_unmet
 from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
-from ..cli.input_layer import Choice
-from ..cli.panel import ConfigRow, SettingsPanel, rich_lines
 from ..model.repetition import RepetitionConfig
-from ..model.sampling import Sampling
-from ..runtime import events as ev
-from ..runtime.agent import Agent
-from ..runtime.loop import INTERRUPTED_NOTE, compact_now
-from ..permission.engine import MODES, MODE_LABELS, mode_table
-from ..permission.modes import normalize_mode
-from ..permission.rules import parse_rule
+from ..permission.modes import MODES, normalize_mode
 from ..cli.render import Renderer, data_table, fmt_n, kv_table, safe, section
-from ..cli.theme import current_theme, list_themes, set_theme
-from ..cli.views import (context_grid, context_parts, effective_window, stats_view, status_view, usage_view,
-                         window_fact)
-from ..context.session import Session, sessions_dir
+
+if TYPE_CHECKING:
+    from ..cli.panel import ConfigRow
+    from ..context.session import Session
+    from ..runtime.agent import Agent
 
 
 @dataclass
@@ -87,6 +78,8 @@ def _masked(key: str, value: Any) -> Any:
 
 
 def record_setting(app: App, scope: str, key: str, old: Any, new: Any, source: str) -> None:
+    from ..runtime import events as ev
+
     app.agent.scope.session.record(ev.SettingChanged(scope=scope, key=key, old=_masked(key, old), new=_masked(key, new),
                                          source=source))
 
@@ -149,6 +142,8 @@ SKILL_NOTE = "/<skill 名稱> [文字]  直接載入該 skill 再執行（/skill
 def print_help(console: Console) -> None:
     from rich.table import Table
 
+    from .theme import current_theme
+
     console.print(HELP_TITLE)
     table = Table(box=None, show_header=False, pad_edge=False, padding=(0, 2, 0, 0), expand=False)
     table.add_column(no_wrap=True)
@@ -183,18 +178,24 @@ def cmd_exit(app: App, args: str) -> Result:
          aliases=("/tokens", "/cost"))
 async def cmd_usage(app: App, args: str) -> Result | None:
     if not await open_settings(app, "Usage"):
+        from .views import usage_view
+
         _print_all(app, usage_view(app, app.console))
 
 
 @command("/status", "", "目前模型、模式、上下文等狀態（開啟 Settings 頁的 Status 分頁）", "info")
 async def cmd_status(app: App, args: str) -> Result | None:
     if not await open_settings(app, "Status"):
+        from .views import status_view
+
         _print_all(app, status_view(app, app.console))
 
 
 @command("/stats", "", "這個工作目錄所有對話的累計統計與每日活動（開啟 Settings 頁的 Stats 分頁）", "info")
 async def cmd_stats(app: App, args: str) -> Result | None:
     if not await open_settings(app, "Stats"):
+        from .views import stats_view
+
         _print_all(app, stats_view(app, app.console))
 
 
@@ -204,6 +205,8 @@ def _print_all(app: App, renderables: list) -> None:
 
 
 def _list_sessions(workdir: Path) -> list[Path]:
+    from ..context.session import sessions_dir
+
     return sorted(
         (p for p in sessions_dir(workdir).glob("*.jsonl") if "." not in p.stem),
         key=lambda p: p.stat().st_mtime,
@@ -213,6 +216,8 @@ def _list_sessions(workdir: Path) -> list[Path]:
 
 @command("/sessions", "", "列出這個工作目錄的對話存檔", "session", aliases=("/ls-sessions",))
 def cmd_sessions(app: App, args: str) -> Result | None:
+    from ..context.session import sessions_dir
+
     c = app.console
     d = sessions_dir(app.agent.scope.workdir)
     files = _list_sessions(app.agent.scope.workdir)
@@ -240,6 +245,8 @@ async def _switch_session(app: App, new: Session) -> Result:
 
 @command("/new", "", "展開新對話（保留舊存檔）", "session")
 async def cmd_new(app: App, args: str) -> Result:
+    from ..context.session import Session
+
     old = app.agent.scope.session
     return await _switch_session(app, Session.create(app.agent.scope.workdir, persist=old.persist,
                                                      traces_root=old.traces_root))
@@ -255,6 +262,8 @@ async def cmd_clear(app: App, args: str) -> Result | None:
 
 @command("/resume", "<id>", "接續指定的對話存檔", "session", interactive_empty=True)
 async def cmd_resume(app: App, args: str) -> Result:
+    from ..context.session import Session
+
     target = args.strip()
     if not target:
         if not _can_prompt(app):
@@ -264,6 +273,8 @@ async def cmd_resume(app: App, args: str) -> Result:
         if not files:
             app.console.print("這個工作目錄還沒有對話存檔")
             return Result()
+        from .input_layer import Choice
+
         choices = []
         for i, p in enumerate(files, 1):
             when = time.strftime("%m-%d %H:%M", time.localtime(p.stat().st_mtime))
@@ -287,6 +298,8 @@ async def cmd_compact(app: App, args: str) -> Result | None:
         return Result()
     extra = args.strip()
     if not extra and _can_prompt(app):
+        from .input_layer import Choice
+
         choices = [
             Choice("1", "標準摘要壓縮", "使用預設壓縮方式", value=""),
             Choice("2", "保留檔案路徑與修改細節", value="保留所有檔案路徑與修改細節"),
@@ -305,6 +318,8 @@ async def cmd_compact(app: App, args: str) -> Result | None:
                 return Result()
         else:
             extra = picked
+    from ..runtime.loop import compact_now
+
     async for e in compact_now(app.agent, extra=extra):
         app.renderer.handle(e)
 
@@ -373,6 +388,8 @@ async def cmd_build(app: App, args: str) -> Result:
     plan_file = _plan_path(app)
     has_assistant_plan = False
     if was_plan:
+        from ..runtime.loop import INTERRUPTED_NOTE
+
         for m in reversed(app.agent.scope.session.messages):
             if m.get("role") == "assistant" and str(m.get("content") or "").strip() \
                     and m.get("content") != INTERRUPTED_NOTE:
@@ -452,10 +469,14 @@ async def cmd_mcp(app: App, args: str) -> Result | None:
 
 @command("/mode", "[模式]", "切換權限模式（不給參數＝列出六種模式）", "perm")
 async def cmd_mode(app: App, args: str) -> Result | None:
+    from ..permission.engine import MODE_LABELS, mode_table
+
     c = app.console
     want = args.strip()
     if not want:
         if _can_prompt(app):
+            from .input_layer import Choice
+
             choices = [Choice(m, m, MODE_LABELS[m], value=m) for m in MODES]
             want = await _ask(app.input_layer.ask_choice, "選擇權限模式：", choices, default=app.agent.config.mode)
             if not want:
@@ -476,6 +497,8 @@ async def cmd_mode(app: App, args: str) -> Result | None:
 
 @command("/permissions", "", "列出權限模式與 allow / ask / deny 規則", "perm", aliases=("/perm", "/rules"))
 def cmd_permissions(app: App, args: str) -> Result | None:
+    from ..permission.engine import MODE_LABELS
+
     p, c = app.agent.services.permissions, app.console
     mode = app.agent.config.mode
     c.print(f"權限模式：{mode}")
@@ -490,6 +513,8 @@ def cmd_permissions(app: App, args: str) -> Result | None:
 
 
 def _add_permission_rule(app: App, raw: str, target: list, label: str, key: str, source: str) -> Result:
+    from ..permission.rules import parse_rule
+
     try:
         rule = parse_rule(raw.strip(), "session")
     except ValueError as e:
@@ -755,6 +780,8 @@ async def cmd_effort(app: App, args: str) -> Result | None:
     want = args.strip().lower()
     if not want:
         if _can_prompt(app):
+            from .input_layer import Choice
+
             choices = [Choice("default", "default", "回復 provider 預設", value="default")]
             choices.extend(Choice(lv, lv, value=lv) for lv in levels)
             default_choice = current if current in levels else "default"
@@ -783,6 +810,8 @@ async def cmd_effort(app: App, args: str) -> Result | None:
 async def cmd_language(app: App, args: str) -> Result | None:
     if not args.strip():
         if _can_prompt(app):
+            from .input_layer import Choice
+
             choices = [
                 Choice("1", "繁體中文", value="繁體中文"),
                 Choice("2", "English", value="English"),
@@ -827,6 +856,9 @@ def _short(path, workdir) -> str:
 
 @command("/context", "", "上下文格子圖：各來源佔多少 token，以及專案說明檔、Skill、記憶", "info")
 def cmd_context(app: App, args: str) -> Result | None:
+    from ..context.compact import estimate_text, estimate_tokens
+    from .views import context_grid, context_parts, effective_window, window_fact
+
     agent, session, c = app.agent, app.agent.scope.session, app.console
     window = effective_window(agent, app.cfg)
     grid = context_grid(c, context_parts(agent), window, agent.effective_compaction().summarize_at if window else 0)
@@ -891,6 +923,8 @@ def _skill_path(path, project) -> str:
 
 
 def _skill_status(sk, tool_names: list[str]) -> Text:
+    from ..context.project import skill_unmet
+
     unmet = skill_unmet(sk, tool_names=tool_names)
     return Text("不可用：" + "；".join(unmet), style="yellow") if unmet else Text("可用", style="green")
 
@@ -1072,9 +1106,12 @@ def cmd_session(app: App, args: str) -> Result | None:
 @command("/theme", "[名稱]", "檢視或切換 TUI 配色主題（nebula / sunset / forest / sakura）", "config")
 async def cmd_theme(app: App, args: str) -> Result | None:
     from .quill import quill
+    from .theme import current_theme, list_themes, set_theme
 
     name = args.strip().lower()
     if not name and _can_prompt(app):
+        from .input_layer import Choice
+
         cur = current_theme()
         choices = [Choice(th.name, th.name, th.label, value=th.name) for th in list_themes()]
         name = await _ask(app.input_layer.ask_choice, "選擇 TUI 主題：", choices, default=cur.name)
@@ -1124,6 +1161,8 @@ async def cmd_menu(app: App, args: str) -> Result:
                 cmd_str = f"{c.name} {c.args}".strip()
                 app.console.print(f"  {cmd_str:<20} {c.desc}", soft_wrap=True)
         return Result()
+
+    from .input_layer import Choice
 
     choices: list[Choice] = []
     idx = 1
@@ -1193,6 +1232,8 @@ def apply_config(app: App, key: str, value: Any) -> str:
     elif key == "temperature" and hasattr(model, "temperature"):
         model.temperature = value
     elif key in SAMPLING_ENV_KEYS:
+        from ..model.sampling import Sampling
+
         base = Sampling.from_config(cfg)
         agent.services.model_pool.set_base_sampling(base)
     elif key == "max_turns":
@@ -1252,7 +1293,7 @@ def _config_key(app: App, words: list[str], usage: str) -> str | None:
     return words[0]
 
 
-async def _config_list(app: App, rest: str = "") -> Result:
+def _config_list(app: App, rest: str = "") -> Result:
     c = app.console
     scopes = load_settings(app.agent.scope.workdir).config_scopes
     rows = [[key, spec.format(live_config_value(app, key)), scopes.get(key, "—"), Text(spec.description, style="dim")]
@@ -1264,7 +1305,7 @@ async def _config_list(app: App, rest: str = "") -> Result:
     return Result()
 
 
-async def _config_get(app: App, rest: str) -> Result:
+def _config_get(app: App, rest: str) -> Result:
     key = _config_key(app, rest.split(), "用法：/config get <鍵>")
     if key is None:
         return Result(error=True)
@@ -1305,7 +1346,7 @@ def change_config(app: App, key: str, raw: Any, scope: str = "local", source: st
                         changed=True, value=value)
 
 
-async def _config_set(app: App, rest: str) -> Result:
+def _config_set(app: App, rest: str) -> Result:
     c = app.console
     try:
         words, scope = _parse_scope(rest)
@@ -1326,7 +1367,7 @@ async def _config_set(app: App, rest: str) -> Result:
     return Result(error=ch.error)
 
 
-async def _config_reset(app: App, rest: str) -> Result:
+def _config_reset(app: App, rest: str) -> Result:
     c = app.console
     try:
         words, scope = _parse_scope(rest)
@@ -1356,6 +1397,8 @@ async def _config_reset(app: App, rest: str) -> Result:
 
 
 def config_rows(app: App) -> list[ConfigRow]:
+    from .panel import ConfigRow
+
     s = load_settings(app.agent.scope.workdir)
     rows = []
     for key, spec in CONFIG_SPECS.items():
@@ -1376,6 +1419,9 @@ async def open_settings(app: App, tab: str) -> bool:
     opener = getattr(app.input_layer, "open_panel", None)
     if opener is None or not _can_prompt(app):
         return False
+    from .panel import SettingsPanel, rich_lines
+    from .views import stats_view, status_view, usage_view
+
     changes: list[tuple[str, Any]] = []
 
     def on_set(key: str, raw: Any) -> tuple[bool, str]:
@@ -1406,9 +1452,15 @@ def _measure_console(app: App, width: int) -> Console:
     return Console(file=file, width=width, force_terminal=True, highlight=False)
 
 
-_CONFIG_SUBCOMMANDS: dict[str, Callable[[App, str], Awaitable[Result]]] = {
+_CONFIG_SUBCOMMANDS: dict[str, Callable[[App, str], Result]] = {
     "list": _config_list, "get": _config_get, "set": _config_set, "reset": _config_reset,
 }
+CONFIG_SUBCOMMANDS = tuple(_CONFIG_SUBCOMMANDS)
+
+
+def run_config_subcommand(sub: str, rest: str, app: App) -> Result | None:
+    handler = _CONFIG_SUBCOMMANDS.get(sub.lower())
+    return handler(app, rest) if handler is not None else None
 
 
 @command("/settings", "[list|get|set|reset] …",
@@ -1421,6 +1473,8 @@ async def cmd_settings(app: App, args: str) -> Result | None:
     if not raw and await open_settings(app, "Config"):
         return Result()
     if not raw:
+        from .views import effective_window
+
         clf = app.agent.services.permissions.classifier
         clf_desc = ("self（共用主模型）" if clf is not None and clf.model is app.agent.scope.model
                     else (getattr(clf.model, "name", "custom") if clf is not None else "未掛載"))
@@ -1435,13 +1489,13 @@ async def cmd_settings(app: App, args: str) -> Result | None:
         app.console.print(section(app.console, "模型與端點設定", kv_table(rows)))
         app.console.print(Text("用法：/settings ip <主機:埠或網址> | /settings api-key <金鑰> | /settings model <名稱>",
                                style="dim"))
-        return await _config_list(app)
+        return _config_list(app)
 
     sub, _, val = raw.partition(" ")
     sub_l = sub.lower()
     handler = _CONFIG_SUBCOMMANDS.get(sub_l)
     if handler is not None:
-        return await handler(app, val)
+        return handler(app, val)
     val = val.strip()
     if not val:
         app.console.print(Text(f"請提供 {sub} 的值，例如：/settings ip 127.0.0.1:8080", style="yellow"))
@@ -1530,6 +1584,8 @@ def cmd_rewind(app: App, args: str) -> Result | None:
     if cp is None:
         c.print(Text(f"找不到檢查點快照：{raw}（用 /rewind 查看清單）", style="red"))
         return Result()
+    from ..runtime import events as ev
+
     app.agent.scope.session.record(ev.WorkspaceRewound(checkpoint_id=cp.id, label=cp.label, tree_sha=cp.tree_sha, turn=cp.turn))
     label = f"「{cp.label}」" if cp.label else ""
     c.print(Text(f"已回溯工作區至檢查點 #{cp.id} {label}（tree {cp.tree_sha[:8]}，git HEAD 未更動）", style="green"))
@@ -1548,6 +1604,9 @@ def skill_command_prompt(line: str, project: Any, session: Session) -> str | Non
     skill = project.find_skill(head[1:])
     if skill is None:
         return None
+    from ..context.project import skill_command_message
+    from ..runtime import events as ev
+
     message = skill_command_message(skill, head, rest.strip())
     project.record_skill_use(skill, via="slash")
     session.record(ev.SkillLoaded(name=skill.name, source=skill.source, path=str(skill.path), via="slash"))

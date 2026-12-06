@@ -5,14 +5,16 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from prompt_toolkit.buffer import Buffer
-from prompt_toolkit.document import Document
-from prompt_toolkit.formatted_text import ANSI, to_formatted_text
-from prompt_toolkit.utils import get_cwidth
 from rich.console import Console, RenderableType
 
 from .keymap import add_edit_bindings, add_ignore_alt_chords, paste_as_one_line
 from .theme import current_theme
+
+
+def _cwidth(text: str) -> int:
+    from prompt_toolkit.utils import get_cwidth
+
+    return get_cwidth(text)
 
 Fragments = list[tuple[str, str]]
 TABS = ("Status", "Config", "Usage", "Stats")
@@ -38,6 +40,8 @@ class ConfigRow:
 
 
 def rich_lines(renderables: list[RenderableType], width: int) -> list[Fragments]:
+    from prompt_toolkit.formatted_text import ANSI, to_formatted_text
+
     console = Console(file=io.StringIO(), force_terminal=True, color_system="truecolor", legacy_windows=False,
                       highlight=False, width=max(20, width))
     with console.capture() as cap:
@@ -63,11 +67,11 @@ def split_lines(frags: Fragments) -> list[Fragments]:
 def fit(text: str, width: int) -> str:
     if width <= 0:
         return ""
-    if get_cwidth(text) <= width:
-        return text + " " * (width - get_cwidth(text))
+    if _cwidth(text) <= width:
+        return text + " " * (width - _cwidth(text))
     out, used = [], 0
     for ch in text:
-        w = get_cwidth(ch)
+        w = _cwidth(ch)
         if used + w > width - 1:
             break
         out.append(ch)
@@ -78,6 +82,8 @@ def fit(text: str, width: int) -> str:
 class SettingsPanel:
     def __init__(self, *, tab: str, views: dict[str, Callable[[int], list[Fragments]]],
                  rows: Callable[[], list[ConfigRow]], on_set: Callable[[str, Any], tuple[bool, str]]) -> None:
+        from prompt_toolkit.buffer import Buffer
+
         self.tab = tab if tab in TABS else "Config"
         self._views = views
         self._rows_fn = rows
@@ -172,6 +178,8 @@ class SettingsPanel:
                 self._commit(row.key, value)
 
     def _reset_field(self, row: ConfigRow) -> None:
+        from prompt_toolkit.document import Document
+
         self.field.reset(Document(row.raw, len(row.raw)))
 
     def _handle_edit(self, key: str) -> None:
@@ -249,9 +257,9 @@ class SettingsPanel:
         top = self.offsets["Config"]
         top = min(max(top, self.cursor - height + 1), self.cursor)
         self.offsets["Config"] = top
-        key_w = min(24, max(get_cwidth(r.key) for r in rows) + 1)
+        key_w = min(24, max(_cwidth(r.key) for r in rows) + 1)
         scope_w = 9
-        longest = max(get_cwidth(r.shown) for r in rows) + 14
+        longest = max(_cwidth(r.shown) for r in rows) + 14
         value_w = max(8, min(width - key_w - scope_w - 4, max(36, longest)))
         out: list[Fragments] = []
         for i, r in enumerate(rows[top:top + height], start=top):
@@ -261,7 +269,7 @@ class SettingsPanel:
             line: Fragments = [(key_style, pointer + fit(r.key, key_w))]
             if on and self.editing:
                 before, at, after = cursor_view(self.field.text, self.field.cursor_position, value_w)
-                used = get_cwidth(before) + get_cwidth(at) + get_cwidth(after)
+                used = _cwidth(before) + _cwidth(at) + _cwidth(after)
                 line += [("underline", before), ("reverse", at), ("underline", after), ("", " " * max(0, value_w - used))]
             elif on and self.picking is not None:
                 line += self._choice_fragments(r, value_w)
@@ -282,10 +290,10 @@ class SettingsPanel:
         used = 0
         for i, choice in enumerate(r.choices):
             label = f" {choice} "
-            if used + get_cwidth(label) > width:
+            if used + _cwidth(label) > width:
                 break
             out.append((f"reverse bold fg:{current_theme().accent}" if i == self.picking else MUTED, label))
-            used += get_cwidth(label)
+            used += _cwidth(label)
         out.append(("", " " * max(0, width - used)))
         return out
 
@@ -293,7 +301,7 @@ class SettingsPanel:
 def tail_fit(text: str, width: int) -> str:
     out, used = [], 0
     for ch in reversed(text):
-        w = get_cwidth(ch)
+        w = _cwidth(ch)
         if used + w > width:
             break
         out.append(ch)
@@ -304,7 +312,7 @@ def tail_fit(text: str, width: int) -> str:
 def head_fit(text: str, width: int) -> str:
     out, used = [], 0
     for ch in text:
-        w = get_cwidth(ch)
+        w = _cwidth(ch)
         if used + w > width:
             break
         out.append(ch)
@@ -315,10 +323,10 @@ def head_fit(text: str, width: int) -> str:
 def cursor_view(text: str, cursor: int, width: int) -> tuple[str, str, str]:
     cursor = max(0, min(cursor, len(text)))
     at = text[cursor] if cursor < len(text) else " "
-    room = max(0, width - get_cwidth(at))
+    room = max(0, width - _cwidth(at))
     after_all = text[cursor + 1:]
-    before = tail_fit(text[:cursor], room - get_cwidth(head_fit(after_all, room // 2)))
-    after = head_fit(after_all, room - get_cwidth(before))
+    before = tail_fit(text[:cursor], room - _cwidth(head_fit(after_all, room // 2)))
+    after = head_fit(after_all, room - _cwidth(before))
     return before, at, after
 
 

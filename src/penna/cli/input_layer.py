@@ -15,7 +15,6 @@ from rich.text import Text
 
 from ..runtime import events as ev
 from .ask_form import QuestionForm, add_form_bindings, parse_reply, print_question, skipped_answer
-from .completion import make_completer
 from .history import DEFAULT_HISTORY_SIZE, make_history
 from .keymap import (ESC_TIMEOUT_S, add_edit_bindings, add_ignore_alt_chords, add_prompt_bindings,
                      add_single_line_paste, focus_window, hidden_field, install_vt_parser_guard, strip_continuation)
@@ -255,6 +254,8 @@ class InputRouter:
 
     def _build_prompt_session(self) -> Any:
         from prompt_toolkit import PromptSession
+
+        from .completion import make_completer
 
         install_vt_parser_guard()
         self._history = make_history(self.history_size)

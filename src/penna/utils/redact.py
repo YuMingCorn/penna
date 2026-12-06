@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import re
 from typing import Iterable
 
@@ -18,26 +19,30 @@ _PASSWORD_FLAGS = [
     (r"redis-cli", r"-a\s*"),
     (r"smbclient", r"-U\s*[^\s%]+%"),
 ]
-_SECRETS = [
-    (re.compile(r"\b((?i:bearer|basic|token))\s+(?=[A-Za-z0-9._~+/=-][a-z]*[0-9A-Z._~+/=-])[A-Za-z0-9._~+/=-]{8,}"),
-     r"\1 ***"),
-    # 名稱長度設上限，避免很長的 a-a-a-... 讓比對變成平方時間
-    (re.compile(r"(?i)(\b[\w.-]{0,40}(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]{0,40}"
-                r"[\"']?\s*[=:]\s*|\bauth[\"']?\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s&\"';]+)"), r"\1***"),
-    (re.compile(r"(?i)(--?(?:password|passwd|pass|token|api-key|secret)[= ])" + _VALUE), r"\1***"),
-    # 指令名稱要在指令的位置：前面是開頭、空白、路徑或 shell 符號，後面是空白。out.zip、notes.mysql 這類檔名不算
-    *[(re.compile(rf"((?:^|(?<=[\s/\\;|&(\"'`]))(?:{cmd})(?:\.exe)?(?=\s)[^|;&\n]*?\s{flag})" + _VALUE), r"\1***")
-      for cmd, flag in _PASSWORD_FLAGS],
-    (re.compile(r"(?i)(\baws\s+configure\s+set\s+\S*(?:secret|token)\S*\s+)\S+"), r"\1***"),
-    (re.compile(r"(?i)(/user:\S+\s+)(?!/)\S+"), r"\1***"),
-    (re.compile(r"\b(sk-|sk_live_|sk_test_|ghp_|gho_|ghs_|github_pat_|xox[abp]-)[A-Za-z0-9_-]{8,}"), r"\1***"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AKIA***"),
-    (re.compile(r"(://[^/\s:@]+:)[^\s/]*@"), r"\1***@"),
-]
+
+
+@functools.cache
+def _secret_patterns() -> tuple[tuple[re.Pattern[str], str], ...]:
+    return (
+        (re.compile(r"\b((?i:bearer|basic|token))\s+(?=[A-Za-z0-9._~+/=-][a-z]*[0-9A-Z._~+/=-])[A-Za-z0-9._~+/=-]{8,}"),
+         r"\1 ***"),
+        # 名稱長度設上限，避免很長的 a-a-a-... 讓比對變成平方時間
+        (re.compile(r"(?i)(\b[\w.-]{0,40}(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]{0,40}"
+                    r"[\"']?\s*[=:]\s*|\bauth[\"']?\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s&\"';]+)"), r"\1***"),
+        (re.compile(r"(?i)(--?(?:password|passwd|pass|token|api-key|secret)[= ])" + _VALUE), r"\1***"),
+        # 指令名稱要在指令的位置：前面是開頭、空白、路徑或 shell 符號，後面是空白。out.zip、notes.mysql 這類檔名不算
+        *[(re.compile(rf"((?:^|(?<=[\s/\\;|&(\"'`]))(?:{cmd})(?:\.exe)?(?=\s)[^|;&\n]*?\s{flag})" + _VALUE), r"\1***")
+          for cmd, flag in _PASSWORD_FLAGS],
+        (re.compile(r"(?i)(\baws\s+configure\s+set\s+\S*(?:secret|token)\S*\s+)\S+"), r"\1***"),
+        (re.compile(r"(?i)(/user:\S+\s+)(?!/)\S+"), r"\1***"),
+        (re.compile(r"\b(sk-|sk_live_|sk_test_|ghp_|gho_|ghs_|github_pat_|xox[abp]-)[A-Za-z0-9_-]{8,}"), r"\1***"),
+        (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AKIA***"),
+        (re.compile(r"(://[^/\s:@]+:)[^\s/]*@"), r"\1***@"),
+    )
 
 
 def redact(text: str) -> str:
-    for pattern, repl in _SECRETS:
+    for pattern, repl in _secret_patterns():
         text = pattern.sub(repl, text)
     return text
 
