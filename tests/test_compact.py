@@ -43,6 +43,30 @@ def test_clear_keeps_recent_tool_outputs():
     assert [m["content"] == CLEARED for m in msgs] == [True, True, True, True, False, False]
 
 
+def _round(*ids: str, size: int = 1000) -> list[dict]:
+    """一輪：assistant 一次發出 ids 這些 Read 呼叫，後面接各自的結果（內容以 id 開頭，方便認）。"""
+    calls = [{"id": i, "type": "function", "function": {"name": "Read", "arguments": "{}"}} for i in ids]
+    return [{"role": "assistant", "content": None, "tool_calls": calls},
+            *[{"role": "tool", "tool_call_id": i, "content": f"{i} " + "x" * size} for i in ids]]
+
+
+def test_clear_never_hides_the_results_the_model_has_not_read_yet():
+    """模型一次叫了 5 個工具：這 5 筆結果它還沒讀過，不能因為「只留最後 3 筆」就把前兩筆換成佔位字。"""
+    unread = [f"c{i}" for i in range(5)]
+    msgs = [{"role": "user", "content": "讀五個檔"}, *_round("old"), *_round(*unread)]
+    assert clear_old_tool_outputs(msgs, keep=3) == ["old"]          # 已讀過的舊結果照舊清掉
+    by_id = {m["tool_call_id"]: m["content"] for m in msgs if m["role"] == "tool"}
+    assert is_cleared(by_id["old"])
+    assert all(by_id[i].startswith(f"{i} xxx") for i in unread)
+
+
+def test_overflow_clearing_still_clears_the_unread_batch():
+    """溢位時（keep=0）內容本來就放不進上下文，未讀的一批也要清；這一點不變。"""
+    unread = [f"c{i}" for i in range(5)]
+    msgs = [{"role": "user", "content": "讀五個檔"}, *_round("old"), *_round(*unread)]
+    assert clear_old_tool_outputs(msgs, keep=0) == ["old", *unread]
+
+
 def test_overflow_detection():
     class E(Exception):
         status_code = 400
@@ -160,6 +184,32 @@ async def test_manual_compact(tmp_path):
     events = await collect(compact_now(ctx))
     assert of(events, ev.CompactionStarted)[0].reason == "manual"
     assert len(s.messages) == 1 and "手動摘要" in s.messages[0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("summarize_at", [100_000, 26_214], ids=["local-cap", "32k-window"])
+async def test_a_big_unread_batch_still_reaches_the_main_model_as_previews_that_name_their_output_files(
+        tmp_path, summarize_at):
+    """壓縮時模型剛要讀的那一批結果（8 筆 × 30,000 字）超過保留尾段的預算：不能整批只送進摘要請求，
+    也不能把一部分清成沒有內容的佔位字。主模型每一筆都要看得到：原文，或頭尾預覽加完整輸出的檔名。"""
+    ctx, s = make(tmp_path, FakeModel(text("摘要")), summarize_at=summarize_at)
+    ids = [f"c{n}" for n in range(8)]
+    body = {i: f"HEAD{n} " + "z" * 30_000 + f" TAIL{n}" for n, i in enumerate(ids)}
+    s.append({"role": "user", "content": "先整理 repo 的現況"})
+    s.append({"role": "assistant", "content": "整理結果：" + "x" * 30_000})
+    s.append({"role": "user", "content": "把這八個檔都讀一遍"})
+    s.append(_round(*ids)[0])
+    for i in ids:
+        s.append({"role": "tool", "tool_call_id": i, "content": body[i]})
+        s.trace.tool_output(i, "Read", body[i], agent=ctx.scope.name)    # 完整輸出落盤，路徑才查得到
+    await collect(compact_now(ctx))
+    seen = {m["tool_call_id"]: m["content"] for m in s.messages if m["role"] == "tool"}
+    assert sorted(seen) == ids                                              # 八筆都留在主模型的訊息裡
+    assert [c["id"] for m in s.messages for c in m.get("tool_calls") or []] == ids
+    for n, i in enumerate(ids):
+        got, out_file = seen[i], Path(s.trace.output_path(ctx.scope.name, i)).name
+        assert got == body[i] or (f"HEAD{n} " in got and f" TAIL{n}" in got and out_file in got)
+        assert not is_cleared(got)                                          # 是預覽，不是只剩路徑的佔位字
 
 
 @pytest.mark.asyncio
