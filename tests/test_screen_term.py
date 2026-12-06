@@ -478,7 +478,7 @@ async def test_kitty_keys_turn_on_after_the_first_frame_and_off_before_the_repla
     await until(lambda: s.screen.input_area.buffer.text == "a\nb")
     await s.finish("close")
     assert s.term.data.count(KITTY_KEYS_OFF) == 1
-    assert s.term.data.rfind(KITTY_KEYS_OFF) < s.term.data.rfind("\x1b[?7h")   # 重印對話紀錄之前就還原按鍵編碼
+    assert s.term.data.rfind(KITTY_KEYS_ON) < s.term.data.rfind(KITTY_KEYS_OFF) < s.term.data.rfind(ALT_OFF)  # 離開另一個螢幕之前關掉
     assert_restored(s.term, sync=False)
 
 

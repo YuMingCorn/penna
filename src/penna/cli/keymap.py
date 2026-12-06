@@ -10,12 +10,14 @@ from typing import Any
 
 _CSI_COMPLETE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]\Z")
 _CSI_PARTIAL = re.compile(r"\x1b\[[0-?]*[ -/]*\Z")
-# kitty 鍵盤協定（https://sw.kovidgoyal.net/kitty/keyboard-protocol/）：只開「分辨跳脫碼」這一個旗標（1）。
+# kitty 鍵盤協定（https://sw.kovidgoyal.net/kitty/keyboard-protocol/）：開「分辨跳脫碼」（1）與「回報替代鍵」（4）兩個旗標。
 # 開了之後 Shift+Enter 送 ESC[13;2u，和 Enter 分得開；代價是 Esc、Ctrl／Alt 組合鍵也改送 CSI u，由 kitty_key 換回原本的按鍵。
+# 旗標 4 讓序列多帶「美式鍵盤上的同一個鍵」：俄文等非拉丁鍵盤配置下按 Ctrl+C，碼位是 с（1089），要靠它換回 c。
 # 不支援的終端機會忽略這兩個序列。用 push／pop（不是直接設定），離開時還原成 penna 開啟之前的狀態。
-KITTY_KEYS_ON = "\x1b[>1u"
+KITTY_KEYS_ON = "\x1b[>5u"
 KITTY_KEYS_OFF = "\x1b[<u"
-_CSI_U = re.compile(r"\x1b\[(\d+)(?::\d*)*(?:;(\d+)(?::\d+)*)?u\Z")
+# ESC [ 碼位 [:按 Shift 的碼位] [:美式配置的碼位] [; 修飾鍵 [:事件類型]] u
+_CSI_U = re.compile(r"\x1b\[(\d+)(?::(\d*))?(?::(\d+))?(?:;(\d+)(?::\d+)?)?u\Z")
 _KITTY_SHIFT, _KITTY_ALT, _KITTY_CTRL = 1, 2, 4
 _KITTY_LOCKS = 64 | 128                 # Caps Lock、Num Lock：不影響按鍵本身
 # 這些鍵在舊式編碼裡也已經有自己的序列，CSI u 版本照原本的意思解讀：xterm modifyOtherKeys 的 Shift+Enter
@@ -35,7 +37,9 @@ def kitty_key(sequence: str) -> Any:
     from prompt_toolkit.keys import Keys
 
     code = int(m.group(1))
-    mods = (int(m.group(2) or 1) - 1) & ~_KITTY_LOCKS
+    if code > 127 and m.group(3):
+        code = int(m.group(3))                          # 非拉丁配置：照美式鍵盤上的位置解讀
+    mods = (int(m.group(4) or 1) - 1) & ~_KITTY_LOCKS
     if mods & ~(_KITTY_SHIFT | _KITTY_ALT | _KITTY_CTRL):
         return Keys.Ignore                              # Super、Hyper、Meta：penna 沒有這類綁定
     shift, alt, ctrl = mods & _KITTY_SHIFT, mods & _KITTY_ALT, mods & _KITTY_CTRL

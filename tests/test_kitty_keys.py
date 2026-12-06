@@ -35,7 +35,10 @@ E = Keys.Escape
     ("\x1b[91;5u", E),                              # Ctrl+[
     ("\x1b[47;5u", Keys.ControlUnderscore),
     ("\x1b[49;5u", Keys.Control1),
-    ("\x1b[99:67;5u", Keys.ControlC),               # 帶替代碼位的寫法
+    ("\x1b[99:67;5u", Keys.ControlC),               # 帶按 Shift 碼位的寫法
+    ("\x1b[1089::99;5u", Keys.ControlC),            # 俄文配置的 Ctrl+С：照美式配置的 c
+    ("\x1b[1089:1057:99;6u", Keys.ControlC),
+    ("\x1b[99;5:1u", Keys.ControlC),                # 帶事件類型（按下）
     ("\x1b[99;9u", Keys.Ignore),                    # Super+C
     ("\x1b[57399u", Keys.Ignore),                   # 小鍵盤 0（私用區碼位）
 ])

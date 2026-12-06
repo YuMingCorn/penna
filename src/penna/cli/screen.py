@@ -633,6 +633,17 @@ class FullScreen:
         self.app = Application(layout=Layout(root, focused_element=self.input_area), key_bindings=self._bindings(),
                                full_screen=True, mouse_support=mouse, input=input,
                                output=self.sync if self.sync is not None else output)
+        renderer_reset = self.app.renderer.reset
+
+        def reset_then_leave(*args: Any, **kwargs: Any) -> None:
+            """結束時 prompt_toolkit 呼叫 renderer.reset() 離開另一個螢幕。kitty 協定是在另一個螢幕上開的，
+            要在離開之前關掉：兩個螢幕的旗標堆疊各自獨立，離開之後才 pop 會 pop 到主螢幕的堆疊。"""
+            if self._kitty_on and self._exiting():
+                self._kitty_on = False
+                self.output.write_raw(KITTY_KEYS_OFF)
+            renderer_reset(*args, **kwargs)
+
+        setattr(self.app.renderer, "reset", reset_then_leave)
         self.app.timeoutlen = self.app.ttimeoutlen = ESC_TIMEOUT_S
         self._armed: tuple[str, float] | None = None
         self.app.before_render += self._on_render_start
@@ -874,7 +885,7 @@ class FullScreen:
 
     def _collapse_paste(self, text: str) -> str:
         """長的貼上換成一行標記並記住原文；短的照原樣。"""
-        lines = text.count("\n") + 1
+        lines = text.count("\n") + (not text.endswith("\n"))      # 結尾的換行不多算一行
         if lines <= PASTE_COLLAPSE_LINES and len(text) <= PASTE_COLLAPSE_CHARS:
             return text
         self._paste_count += 1
@@ -1502,9 +1513,7 @@ class FullScreen:
         try:
             if self._kitty_on:
                 self._kitty_on = False
-                # 這時 prompt_toolkit 已經離開另一個螢幕。照規格兩個螢幕的旗標堆疊各自獨立，旗標已經跟著另一個螢幕丟掉，
-                # 在主螢幕多 pop 一次也無害（堆疊空了就是全部關掉）；兩個螢幕共用堆疊的終端機則靠這一次還原，shell 才收得到一般的 Ctrl+C
-                self.output.write_raw(KITTY_KEYS_OFF)
+                self.output.write_raw(KITTY_KEYS_OFF)      # 退路：正常結束時 reset_then_leave 已經關掉了
             self.app.renderer.reset()
             self.output.enable_autowrap()
             if self.sync is not None and self.sync.enabled:

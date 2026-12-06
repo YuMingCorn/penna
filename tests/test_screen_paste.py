@@ -43,3 +43,11 @@ async def test_one_very_long_line_collapses_by_its_character_count(tmp_path):
         await until(lambda: h.screen.input_area.text == "[貼上的文字 #1，共 1,500 字]")
         h.keys("\r")
         assert await asyncio.wait_for(h.router.next_prompt(), 5) == "x" * 1500
+
+
+@pytest.mark.asyncio
+async def test_ten_copied_lines_with_a_final_line_end_stay_as_typed(tmp_path):
+    body = "".join(f"row {i}\n" for i in range(10))
+    async with Harness(tmp_path) as h:
+        paste(h, body)
+        await until(lambda: h.screen.input_area.text == body)
