@@ -75,6 +75,17 @@ def test_memories_after_the_budget_is_spent_are_listed_by_path_only(tmp_path):
     assert len(block) <= _budget() + sum(len(str(h.path)) + len(h.name) + 20 for h in (second, third))
 
 
+def test_once_a_memory_is_listed_by_path_a_later_small_one_is_listed_too(tmp_path):
+    # 第一則放得下但幾乎用完額度；第二則放不下又太小塊切不出有用的內容；第三則很短，單看放得下，但額度已經用完
+    (first, second, third), layout = _headers(
+        tmp_path, {"first": "F" * (_budget() - 900), "second": "S" * 3000, "third": "THIRD-BODY"})
+    block = render_selected_memories([first, second, third], layout)
+    assert "F" * 1000 in block
+    assert "S" * 100 not in block and "THIRD-BODY" not in block
+    assert str(second.path) in block and str(third.path) in block
+    assert block.endswith("</selected-memories>")
+
+
 def test_a_path_only_entry_must_still_be_inside_the_memory_folder(tmp_path):
     [first], layout = _headers(tmp_path, {"first": _huge(_budget())})
     elsewhere = tmp_path / "elsewhere"
