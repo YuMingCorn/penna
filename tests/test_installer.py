@@ -2,7 +2,8 @@
 
 - 安裝把 latest.json 列的檔案裝進資料夾，核對 SHA-256，記下版本與更新來源；
 - 更新只在來源版本較新時換檔；任何一個檔案雜湊不符就一個都不換；
-- 移除刪掉安裝資料夾裡的檔案；~/.penna 只有給了 purge 才刪；
+- 移除只刪 penna 裝的檔案，資料夾沒有 install.json 就一個都不刪；~/.penna 只有給了 purge 才刪；
+- 換檔換到一半失敗時，已換的檔案還原成舊版；看不懂的版本號直接報錯；
 - PATH 的增減不重複、不分大小寫、保留其他項目。
 """
 
@@ -11,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -36,7 +38,7 @@ def test_install_copies_the_listed_files_and_records_version_and_source(tmp_path
     target = tmp_path / "app"
     assert inst.install(rel, target, source=str(rel), registry=False) == "0.0.1"
     assert (target / "penna.exe").read_bytes() == b"v1" and (target / "update.exe").read_bytes() == b"u"
-    assert inst.read_state(target) == {"version": "0.0.1", "source": str(rel)}
+    assert inst.read_state(target) == {"version": "0.0.1", "source": str(rel), "files": ["penna.exe", "update.exe"]}
 
 
 def test_update_replaces_files_only_when_the_source_is_newer(tmp_path):
@@ -79,5 +81,44 @@ def test_path_edits_are_idempotent_and_keep_other_entries(tmp_path):
     added = inst.path_with(start, folder)
     assert added == start + ";" + str(folder)
     assert inst.path_with(added, folder) == added
-    assert inst.path_with(added.upper(), folder) == added.upper()           # Windows 路徑不分大小寫
+    if sys.platform == "win32":
+        assert inst.path_with(added.upper(), folder) == added.upper()       # Windows 路徑不分大小寫
     assert inst.path_without(added, folder) == start
+
+
+def test_uninstall_deletes_only_what_penna_installed_and_refuses_other_folders(tmp_path):
+    target = tmp_path / "app"
+    inst.install(_release(tmp_path / "r1", "1.0.0", {"penna.exe": b"a"}), target, source="", registry=False)
+    (target / "notes.txt").write_text("mine", encoding="utf-8")
+    (target / "home" / "projects").mkdir(parents=True)                     # PENNA_HOME 放在安裝資料夾裡
+    assert inst.uninstall(target, registry=False, purge=None) == []
+    assert sorted(p.name for p in target.iterdir()) == ["home", "notes.txt"]
+    with pytest.raises(SystemExit, match="install.json"):
+        inst.uninstall(target, registry=False, purge=None)
+    assert (target / "notes.txt").is_file()
+
+
+def test_versions_must_be_plain_numbers():
+    assert inst.version_key("0.0.10") > inst.version_key("0.0.9")
+    with pytest.raises(SystemExit, match="版本號"):
+        inst.version_key("1.0.1rc1")
+
+
+def test_a_failed_swap_midway_restores_the_files_already_replaced(tmp_path, monkeypatch):
+    target = tmp_path / "app"
+    inst.install(_release(tmp_path / "r1", "1.0.0", {"penna.exe": b"a", "update.exe": b"b"}), target,
+                 source="", registry=False)
+    real, calls = inst.replace_file, []
+
+    def flaky(new, dest):
+        calls.append(dest.name)
+        if len(calls) == 2:
+            raise PermissionError("locked by antivirus")
+        real(new, dest)
+
+    monkeypatch.setattr(inst, "replace_file", flaky)
+    newer = _release(tmp_path / "r2", "2.0.0", {"penna.exe": b"A", "update.exe": b"B"})
+    with pytest.raises(SystemExit, match="已還原"):
+        inst.update(target, str(newer), registry=False)
+    assert (target / "penna.exe").read_bytes() == b"a" and (target / "update.exe").read_bytes() == b"b"
+    assert inst.read_state(target)["version"] == "1.0.0"

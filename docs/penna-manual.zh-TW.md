@@ -61,7 +61,9 @@ notepad $HOME\.penna\.env
 |---|---|
 | `penna-setup.exe` | `--dir <資料夾>` 換安裝位置；`--source <資料夾或網址>` 換更新來源；`--no-register` 不改 `PATH`、不登記到 Windows |
 | `update.exe` | `[來源]` 這次用的更新來源；`--check` 只檢查；`--force` 版本相同也重裝 |
-| `uninstall.exe` | `--purge` 一併刪除 `~/.penna`；`--yes` 不詢問 |
+| `uninstall.exe` | `--dir <資料夾>` 指定安裝資料夾；`--purge` 一併刪除 `~/.penna`；`--yes` 不詢問 |
+
+`uninstall.exe` 只刪 penna 裝的檔案。資料夾裡沒有 `install.json` 時，它不刪任何檔案。
 
 怎麼打包與發佈新版，見 README 的「Windows 安裝程式」。
 
@@ -432,7 +434,7 @@ penna 崩潰或被強制結束後，用 `--continue` 或 `--resume` 接續時：
 
 ### 把 trace 匯出成訓練資料
 
-每次執行的 trace 存在 `AGENT_TRACE_DIR` 指定的位置（預設 `~/.penna/projects/<專案路徑的代號>/traces/<run-id>/`）。trace 記下每次模型呼叫實際送出的請求與模型的完整回應，包含文字、推理與工具呼叫。
+每次執行的 trace 存在 `~/.penna/projects/<專案路徑的代號>/traces/<run-id>/`。`AGENT_TRACE_DIR=project` 時改存 `<專案>/.penna/traces/<run-id>/`。trace 記下每次模型呼叫實際送出的請求與模型的完整回應，包含文字、推理與工具呼叫。
 
 ```bash
 penna trace export ~/.penna/projects/<代號>/traces -o train.jsonl   # 匯出底下所有 run
@@ -445,7 +447,7 @@ penna trace export <run 目錄> -o one.jsonl --agents all            # 只匯出
 - `tools`：那次請求帶的工具定義。
 - `meta`：`run_id`、`seq`、`agent`、`model`、`node`、`finish`、`usage`、`restarts`、`error`、`sampling`、`harness_version`。
 
-預設只匯出主 agent（`--agents lead`），並跳過出錯的呼叫（`--include-errors` 可以加回來）。串流被重送過的呼叫只留最後一次的回應，`meta.restarts` 記下重送次數。0.0.234 以前的 trace 沒有存回應，不會匯出。
+預設只匯出主 agent（`--agents lead`），並跳過出錯的呼叫（`--include-errors` 可以加回來）。串流被重送過的呼叫只留最後一次的回應，`meta.restarts` 記下重送次數。0.0.233 及更早版本的 trace 沒有存回應，不會匯出。
 
 ## 使用
 

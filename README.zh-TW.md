@@ -138,7 +138,7 @@ $env:PENNA_SOURCE = "D:\src\penna"; irm https://raw.githubusercontent.com/OWNER/
 
 更新：執行 `update.exe`。它讀更新來源的 `latest.json`，版本較新才下載，核對每個檔案的 SHA-256 後才換檔。任何一個檔案不符就一個都不換。更新來源預設是安裝時 `penna-setup.exe` 所在的資料夾。要換來源，把資料夾或 http(s) 網址當參數傳給 `update.exe`，或設定 `PENNA_UPDATE_SOURCE`。`update.exe --check` 只檢查不下載。
 
-移除：從**設定 > 應用程式**移除 penna，或執行 `uninstall.exe`。`~/.penna`（設定、對話存檔、trace、記憶）預設保留。要一併刪除，回答提示時選 `y`，或加 `--purge`。
+移除：從**設定 > 應用程式**移除 penna，或執行 `uninstall.exe`。它只刪 penna 裝的檔案，資料夾裡沒有 `install.json` 就不刪。`~/.penna`（設定、對話存檔、trace、記憶）預設保留。要一併刪除，回答提示時選 `y`，或加 `--purge`。
 
 發佈新版：執行 `uv run --no-project --with pyinstaller --with-editable . python packaging/build_exe.py`，再把整個 `dist/release/` 複製到更新來源。
 

@@ -24,6 +24,7 @@ from pathlib import Path
 APP = "penna"
 MANIFEST = "latest.json"
 STATE = "install.json"
+OWNED = ("penna.exe", "update.exe", "uninstall.exe")       # install.json 沒記檔案清單時的預設
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\penna"
 
 
@@ -33,7 +34,11 @@ def default_dir() -> Path:
 
 
 def version_key(text: str) -> tuple[int, ...]:
-    return tuple(int(p) for p in text.strip().split(".") if p.isdigit())
+    """只接受 penna 用的純數字版本號（例如 0.0.235）。其他格式直接報錯，不猜大小。"""
+    parts = str(text).strip().split(".")
+    if not all(p.isdigit() for p in parts):
+        raise SystemExit(f"看不懂的版本號 {text!r}：只接受像 0.0.235 這樣的數字")
+    return tuple(int(p) for p in parts)
 
 
 def sha256(path: Path) -> str:
@@ -104,7 +109,8 @@ def unregister(folder: Path) -> None:
 # ---- 檔案 ------------------------------------------------------------------------------
 
 def _clear_old(folder: Path) -> None:
-    for old in folder.glob("*.old"):
+    """刪掉上次留下的 .old（被換掉的舊檔）與 .new（沒下載完的檔）。"""
+    for old in [*folder.glob("*.old"), *folder.glob("*.new")]:
         try:
             old.unlink()
         except OSError:
@@ -113,12 +119,24 @@ def _clear_old(folder: Path) -> None:
 
 def replace_file(new: Path, target: Path) -> None:
     """把 new 換成 target。執行中的 EXE 不能覆寫但可以改名，所以舊檔先改名成 .old。"""
-    if target.exists():
-        old = target.with_name(target.name + ".old")
+    old = target.with_name(target.name + ".old")
+    moved = target.exists()
+    if moved:
         if old.exists():
             old.unlink()
         target.rename(old)
-    new.replace(target)
+    try:
+        new.replace(target)
+    except OSError:
+        if moved:
+            old.rename(target)                   # 換不進去就把舊檔放回原位
+        raise
+
+
+def _restore(target: Path) -> None:
+    """把已換成新版的 target 換回 .old。執行中的 EXE 不能刪，所以新檔先改名成 .new（下次執行時刪）。"""
+    target.rename(target.with_name(target.name + ".new"))
+    target.with_name(target.name + ".old").rename(target)
 
 
 def read_state(folder: Path) -> dict:
@@ -128,7 +146,7 @@ def read_state(folder: Path) -> dict:
         return {}
 
 
-def write_state(folder: Path, **fields: str) -> None:
+def write_state(folder: Path, **fields: object) -> None:
     state = {**read_state(folder), **fields}
     (folder / STATE).write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
@@ -144,7 +162,7 @@ def install(payload: Path, folder: Path, *, source: str, registry: bool) -> str:
             staged.unlink()
             raise SystemExit(f"{name} 的 SHA-256 不符，安裝檔可能損壞")
         replace_file(staged, folder / name)
-    write_state(folder, version=manifest["version"], source=source)
+    write_state(folder, version=manifest["version"], source=source, files=list(manifest["files"]))
     if registry:
         register(folder, manifest["version"])
     return manifest["version"]
@@ -185,33 +203,52 @@ def update(folder: Path, source: str, *, check_only: bool = False, force: bool =
             new.unlink()
             raise SystemExit(f"{name} 的 SHA-256 不符，沒有換掉任何檔案")
         staged.append((new, folder / name))
-    for new, target in staged:                   # 全部下載並核對完才開始換
-        replace_file(new, target)
-    write_state(folder, version=latest, source=source)
+    done: list[Path] = []
+    try:
+        for new, target in staged:               # 全部下載並核對完才開始換
+            replace_file(new, target)
+            done.append(target)
+    except OSError as e:
+        for target in reversed(done):
+            _restore(target)
+        raise SystemExit(f"換檔失敗（{e}），已還原成 {have}") from e
+    files = sorted({*read_state(folder).get("files", OWNED), *manifest["files"]})
+    write_state(folder, version=latest, source=source, files=files)
     if registry:
         register(folder, latest)
     return f"已更新：{have} → {latest}"
 
 
-def uninstall(folder: Path, *, registry: bool, purge: Path | None) -> None:
+def uninstall(folder: Path, *, registry: bool, purge: Path | None) -> list[str]:
+    """只刪 penna 裝的檔案（install.json 記的清單、install.json、.old、.new），別的檔案不碰。
+    回傳刪不掉的檔名。執行中的 uninstall.exe 自己不刪：交給 self_delete() 在行程結束後刪。"""
+    if not (folder / STATE).is_file():
+        raise SystemExit(f"{folder} 不是 penna 的安裝資料夾（沒有 {STATE}），沒有刪任何檔案")
     if registry:
         unregister(folder)
     me = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
-    for path in list(folder.iterdir()) if folder.is_dir() else []:
-        if path.resolve() == me:
+    names = [*read_state(folder).get("files", OWNED), STATE]
+    targets = [folder / n for n in names] + [*folder.glob("*.old"), *folder.glob("*.new")]
+    left = []
+    for path in dict.fromkeys(targets):
+        if not path.is_file() or path.resolve() == me:
             continue
         try:
-            path.unlink() if path.is_file() else shutil.rmtree(path)
+            path.unlink()
         except OSError:
-            pass
+            left.append(path.name)
     if purge is not None and purge.is_dir():
         shutil.rmtree(purge, ignore_errors=True)
-    if me is not None and me.parent == folder.resolve():
-        # 執行中的 uninstall.exe 刪不掉自己：結束後交給 cmd 刪檔與資料夾
-        subprocess.Popen(f'cmd /c ping 127.0.0.1 -n 3 >nul & del /f /q "{me}" & rmdir "{folder}"',
-                         creationflags=0x08000000 | 0x00000008, close_fds=True)   # CREATE_NO_WINDOW | DETACHED
-    elif folder.is_dir() and not any(folder.iterdir()):
+    if not any(folder.iterdir()):
         folder.rmdir()
+    return left
+
+
+def self_delete(folder: Path) -> None:
+    """執行中的 uninstall.exe 刪不掉自己：交給 cmd 等這個行程結束後刪檔，資料夾空了也刪。"""
+    me = Path(sys.executable).resolve()
+    subprocess.Popen(f'cmd /c ping 127.0.0.1 -n 3 >nul & del /f /q "{me}" & rmdir "{folder}"',
+                     creationflags=0x08000000 | 0x00000008, close_fds=True)   # CREATE_NO_WINDOW | DETACHED
 
 
 # ---- 指令列 ----------------------------------------------------------------------------
@@ -230,6 +267,9 @@ def _payload() -> Path:
 
 def _penna_home() -> Path:
     return Path(os.environ.get("PENNA_HOME") or Path.home() / ".penna").expanduser()
+
+
+_AFTER_EXIT: list = []                            # 行程結束前（「按 Enter 結束」之後）才做的事
 
 
 def run(mode: str, argv: list[str]) -> int:
@@ -257,6 +297,8 @@ def run(mode: str, argv: list[str]) -> int:
         source = a.source or os.environ.get("PENNA_UPDATE_SOURCE") or read_state(folder).get("source", "")
         print(update(folder, source, check_only=a.check, force=a.force, registry=registry))
     else:
+        if not (folder / STATE).is_file():
+            raise SystemExit(f"{folder} 不是 penna 的安裝資料夾（沒有 {STATE}）。用 --dir 指定安裝資料夾")
         if not a.yes and input(f"移除 {folder} 裡的 penna？[y/N] ").strip().lower() != "y":
             print("已取消")
             return 1
@@ -264,8 +306,13 @@ def run(mode: str, argv: list[str]) -> int:
         if a.purge or (not a.yes and input(f"也刪除 {_penna_home()}（設定、對話存檔、trace、記憶）？[y/N] ")
                        .strip().lower() == "y"):
             purge = _penna_home()
-        uninstall(folder, registry=registry, purge=purge)
-        print("penna 已移除" + ("" if purge else f"；{_penna_home()} 保留"))
+        left = uninstall(folder, registry=registry, purge=purge)
+        if getattr(sys, "frozen", False) and Path(sys.executable).resolve().parent == folder:
+            _AFTER_EXIT.append(lambda: self_delete(folder))
+        if left:
+            print(f"這些檔案刪不掉（可能還在執行）：{', '.join(left)}。關掉 penna 後再執行一次")
+        else:
+            print("penna 已移除" + ("" if purge else f"；{_penna_home()} 保留"))
     return 0
 
 
@@ -291,6 +338,8 @@ def main() -> None:
         code = 1
     if pause:
         input("按 Enter 結束")
+    for step in _AFTER_EXIT:
+        step()
     sys.exit(code)
 
 

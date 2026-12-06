@@ -145,7 +145,7 @@ Unpack the archive and put the file in a folder on your `PATH`. The executable l
 
 To update, run `update.exe`. It reads `latest.json` from the update source and downloads only a newer version. It checks the SHA-256 of every file before it replaces any. If one file fails the check, no file changes. The default update source is the folder that held `penna-setup.exe` at install time. To use another source, pass a folder or an http(s) URL to `update.exe`, or set `PENNA_UPDATE_SOURCE`. `update.exe --check` reports a newer version without downloading it.
 
-To uninstall, remove penna in **Settings > Apps**, or run `uninstall.exe`. It keeps `~/.penna` (settings, sessions, traces, memory) unless you answer `y` at the prompt or pass `--purge`.
+To uninstall, remove penna in **Settings > Apps**, or run `uninstall.exe`. It deletes only the files penna installed, and it refuses a folder without `install.json`. It keeps `~/.penna` (settings, sessions, traces, memory) unless you answer `y` at the prompt or pass `--purge`.
 
 To publish a new version, run `uv run --no-project --with pyinstaller --with-editable . python packaging/build_exe.py`, then copy all of `dist/release/` to the update source.
 
