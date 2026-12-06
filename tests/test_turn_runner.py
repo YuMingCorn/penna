@@ -41,6 +41,18 @@ class _OverflowOnce(FakeModel):
             yield e
 
 
+class _Scripted(FakeModel):
+    """照腳本逐次呼叫：腳本裡是 Exception 就丟出（還沒有任何輸出），是事件清單就照放。"""
+
+    async def stream(self, messages, tools):
+        self.requests.append(messages)
+        step = self.turns.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        for e in step:
+            yield e
+
+
 class _Boom(FakeModel):
     async def stream(self, messages, tools):
         raise RuntimeError("engine exploded")
@@ -92,6 +104,26 @@ async def test_an_overflow_retry_does_not_use_up_the_last_turn(tmp_path):
     done = events[-1]
     assert isinstance(done.terminal, ev.TerminalCompleted) and done.final_text == "done" and done.turns == 1
     assert [e.turn for e in events if isinstance(e, ev.TurnStart)] == [0, 0]
+    assert [e.reason for e in events if isinstance(e, ev.CompactionStarted)] == ["overflow"]
+
+
+@pytest.mark.asyncio
+async def test_an_overflow_after_a_successful_turn_is_retried_again(tmp_path):
+    overflow = _Overflow("maximum context length exceeded: too many tokens")
+    model = _Scripted(overflow, text("summary 1"), call("Glob", {"pattern": "*"}),
+                      overflow, text("summary 2"), text("done"))
+    events = await _events(make_agent(tmp_path, model))
+    done = events[-1]
+    assert isinstance(done.terminal, ev.TerminalCompleted) and done.final_text == "done"
+    assert [e.reason for e in events if isinstance(e, ev.CompactionStarted)] == ["overflow", "overflow"]
+
+
+@pytest.mark.asyncio
+async def test_two_overflows_with_no_successful_turn_between_them_stop_with_an_error(tmp_path):
+    overflow = _Overflow("maximum context length exceeded: too many tokens")
+    model = _Scripted(overflow, text("summary"), overflow)
+    events = await _events(make_agent(tmp_path, model))
+    assert isinstance(events[-1].terminal, ev.TerminalError)
     assert [e.reason for e in events if isinstance(e, ev.CompactionStarted)] == ["overflow"]
 
 
