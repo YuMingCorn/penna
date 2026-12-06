@@ -112,13 +112,14 @@ def test_a_failed_swap_midway_restores_the_files_already_replaced(tmp_path, monk
 
     def flaky(new, dest):
         calls.append(dest.name)
-        if len(calls) == 2:
+        if dest.name == "update.exe":                                   # added.exe 與 penna.exe 已換好
             raise PermissionError("locked by antivirus")
         real(new, dest)
 
     monkeypatch.setattr(inst, "replace_file", flaky)
-    newer = _release(tmp_path / "r2", "2.0.0", {"penna.exe": b"A", "update.exe": b"B"})
+    newer = _release(tmp_path / "r2", "2.0.0", {"added.exe": b"N", "penna.exe": b"A", "update.exe": b"B"})
     with pytest.raises(SystemExit, match="已還原"):
         inst.update(target, str(newer), registry=False)
     assert (target / "penna.exe").read_bytes() == b"a" and (target / "update.exe").read_bytes() == b"b"
+    assert not (target / "added.exe").exists()                         # 這次新加的檔也移走了
     assert inst.read_state(target)["version"] == "1.0.0"

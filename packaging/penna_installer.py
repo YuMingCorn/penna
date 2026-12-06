@@ -135,8 +135,10 @@ def replace_file(new: Path, target: Path) -> None:
 
 def _restore(target: Path) -> None:
     """把已換成新版的 target 換回 .old。執行中的 EXE 不能刪，所以新檔先改名成 .new（下次執行時刪）。"""
+    old = target.with_name(target.name + ".old")
     target.rename(target.with_name(target.name + ".new"))
-    target.with_name(target.name + ".old").rename(target)
+    if old.exists():                             # 沒有 .old：這個檔是這次新加的，移走就好
+        old.rename(target)
 
 
 def read_state(folder: Path) -> dict:
@@ -209,8 +211,14 @@ def update(folder: Path, source: str, *, check_only: bool = False, force: bool =
             replace_file(new, target)
             done.append(target)
     except OSError as e:
+        stuck = []
         for target in reversed(done):
-            _restore(target)
+            try:
+                _restore(target)
+            except OSError:
+                stuck.append(target.name)
+        if stuck:
+            raise SystemExit(f"換檔失敗（{e}），這些檔案沒能還原：{', '.join(stuck)}。重新執行 update.exe") from e
         raise SystemExit(f"換檔失敗（{e}），已還原成 {have}") from e
     files = sorted({*read_state(folder).get("files", OWNED), *manifest["files"]})
     write_state(folder, version=latest, source=source, files=files)
@@ -227,7 +235,7 @@ def uninstall(folder: Path, *, registry: bool, purge: Path | None) -> list[str]:
     if registry:
         unregister(folder)
     me = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
-    names = [*read_state(folder).get("files", OWNED), STATE]
+    names = [Path(str(n)).name for n in read_state(folder).get("files", OWNED)] + [STATE]   # 只看檔名，不出資料夾
     targets = [folder / n for n in names] + [*folder.glob("*.old"), *folder.glob("*.new")]
     left = []
     for path in dict.fromkeys(targets):
@@ -239,7 +247,7 @@ def uninstall(folder: Path, *, registry: bool, purge: Path | None) -> list[str]:
             left.append(path.name)
     if purge is not None and purge.is_dir():
         shutil.rmtree(purge, ignore_errors=True)
-    if not any(folder.iterdir()):
+    if folder.is_dir() and not any(folder.iterdir()):
         folder.rmdir()
     return left
 
