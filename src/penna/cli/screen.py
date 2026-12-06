@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from rich.console import Console
     from rich.text import Text
 
+    from ..runtime import events as ev
+    from .ask_form import QuestionForm
     from .bootstrap import BootstrapState
     from .input_layer import Choice
 
@@ -453,10 +455,13 @@ class _OutputControl(UIControl):
         self.screen = screen
 
     def create_content(self, width: int, height: int) -> UIContent:
-        panel = self.screen.panel
-        if panel is not None:
+        panel, form = self.screen.panel, self.screen.form
+        if panel is not None or form is not None:
             from .panel import split_lines
-            rows = split_lines(panel.render(width - 1, height))
+            if panel is not None:
+                rows = split_lines(panel.render(width - 1, height))
+            else:
+                rows = [row for line in split_lines(form.render()) for row in wrap_fragments(line, width - 1)]
             return UIContent(get_line=lambda i: rows[i] if i < len(rows) else [], line_count=max(1, len(rows)))
         self.screen.resize(width, height)
         rows = self.screen.transcript.view()
@@ -546,6 +551,7 @@ class FullScreen:
         self.panel: Any = None
         self._panel_done: asyncio.Future | None = None
         self._panel_bound = False
+        self._form_bound = False
         self.notice = ""
         self.closed = False
         self._exit_requested = False
@@ -577,6 +583,10 @@ class FullScreen:
         )   # 選單中不設唯讀：唯讀緩衝區上 emacs 的 n／N／／／? 綁定會蓋過選項熱鍵（[n] 拒絕會失效）
         self._output_window = Window(_OutputControl(self))
         self._panel_field: tuple[Window, Any] | None = None
+        self.form: QuestionForm | None = None           # 全螢幕的 AskUser 表單，畫在輸出區
+        self._form_fields: list[tuple[Window, Any]] = []
+        self._form_done: asyncio.Future | None = None
+        self._form_quiet = 0.0
         body = HSplit([
             self._output_window,
             DynamicContainer(lambda: self._panel_field[1] if self._panel_field is not None else _NO_FIELD),
@@ -831,7 +841,7 @@ class FullScreen:
         self.notice = ""
 
     def focus(self) -> Focus:
-        return focus_of(panel=self.panel is not None, searching=self.app.layout.is_searching,
+        return focus_of(panel=self.panel is not None or self.form is not None, searching=self.app.layout.is_searching,
                         asking=self.question is not None,
                         completing=self.input_area.buffer.complete_state is not None,
                         running=self._request_running)
@@ -1124,6 +1134,38 @@ class FullScreen:
         self._kb = kb
         return kb
 
+    def _ensure_form_bindings(self) -> None:
+        """第一次開表單才加：ask_form 會載入 rich，第一個畫面不需要它。"""
+        if self._form_bound:
+            return
+        from .ask_form import add_form_bindings
+        add_form_bindings(self._kb, lambda: self.form, self._after_form_key,
+                          filter=Condition(lambda: self.form is not None), held=self._form_held)
+        self._form_bound = True
+
+    def _form_held(self, _data: str) -> bool:
+        """和選單一樣：打字打到一半跳出的表單，要停手滿 guard_s 才收鍵。"""
+        now = self.clock()
+        if now - self._form_quiet < self.guard_s:
+            self._form_quiet = now
+            return True
+        return False
+
+    def _after_form_key(self, _event: Any, form: QuestionForm) -> None:
+        if form.done:
+            if self._form_done is not None and not self._form_done.done():
+                self._form_done.set_result(None)
+        else:
+            self._focus_form()
+
+    def _focus_form(self) -> None:
+        form = self.form
+        if form is not None and form.on_text_row and not form.done:
+            self._panel_field = self._form_fields[form.tab]
+            focus_window(self.app, self._panel_field[0])
+        else:
+            focus_window(self.app, self._output_window)
+
     def _ensure_panel_bindings(self) -> None:
         """同一個鍵後加的優先。
         KeyBindings.add 會讓 prompt_toolkit 的合併快取失效，應用程式已經在跑也看得到新綁定。"""
@@ -1271,6 +1313,36 @@ class FullScreen:
                 self.app.invalidate()
         return True
 
+    async def ask_form(self, form: QuestionForm) -> list[ev.QuestionAnswer]:
+        """AskUser：選項表單畫在輸出區，答完（或 Esc / Ctrl-C 取消）才回到輸入框。"""
+        async with self._ask_lock:
+            if self.closed:
+                form.handle("c-c")
+                return form.answers()
+            self._ensure_form_bindings()
+            self._form_done = asyncio.get_running_loop().create_future()
+            self._form_fields = [hidden_field(field) for field in form.fields]
+            self._form_quiet = self.clock()
+            self.form = form
+            self._focus_form()
+            self.app.invalidate()
+            try:
+                await self._form_done
+            finally:
+                self.form = None
+                self._form_done = None
+                self._form_fields = []
+                self._panel_field = None
+                focus_window(self.app, self.input_area.window)
+                self.app.invalidate()
+            return form.answers()
+
+    def _close_form(self) -> None:
+        if self.form is not None:
+            self.form.handle("c-c")
+        if self._form_done is not None and not self._form_done.done():
+            self._form_done.set_result(None)
+
     def _close_panel(self) -> None:
         if self._panel_done is not None and not self._panel_done.done():
             self._panel_done.set_result(None)
@@ -1305,6 +1377,7 @@ class FullScreen:
                     ticker.cancel()
                 self._fail_question()
                 self._close_panel()
+                self._close_form()
                 self._deliver(None)
                 self.replay()
 

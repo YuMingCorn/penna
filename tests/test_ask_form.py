@@ -476,16 +476,18 @@ async def test_a_menu_that_cannot_start_falls_back_to_lines_and_ctrl_d_there_sti
 
 
 @pytest.mark.asyncio
-async def test_fullscreen_asks_line_by_line_and_ctrl_d_skips_only_that_question(tmp_path):
-    """--tui：題目與編號選項印在對話紀錄裡，答案打在輸入框；Ctrl-D 只略過這一題，全螢幕與輸入層都還在。"""
+async def test_fullscreen_shows_the_form_and_ctrl_d_skips_only_that_question(tmp_path):
+    """--tui：和行內模式同一個選項表單，畫在輸出區；Ctrl-D 只略過這一題，全螢幕與輸入層都還在。"""
     async with Harness(tmp_path) as h:
-        h.router.console = h.screen.console                      # app.py 也是把全螢幕的 console 交給輸入層
         asked = asyncio.create_task(h.router.ask_questions(questions(YEAR, NOTE), who="penna"))
-        await until(lambda: h.screen.question is not None)
-        assert "1. 2023 年" in transcript_text(h.screen) and "去年的完整資料" in transcript_text(h.screen)
+        await until(lambda: h.screen.form is not None)
+        shown = "".join(t for _, t in h.screen.form.render())
+        assert "2023 年" in shown and "去年的完整資料" in shown
         h.keys(RAW["c-d"])                                       # 年度：Ctrl-D
-        await until(lambda: h.screen.question is not None and "備註" in transcript_text(h.screen))
+        await until(lambda: h.screen.form.tab == 1)
         h.keys("好" + RAW["enter"])                              # 備註：打字
+        await until(lambda: h.screen.form.tab == 2)
+        h.keys(RAW["enter"])                                     # 確認頁：送出
         answers = await asyncio.wait_for(asked, TIMEOUT_S)
 
         assert brief(answers) == [("年度", [], None, True), ("備註", [], "好", False)]

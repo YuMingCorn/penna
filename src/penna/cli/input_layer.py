@@ -14,7 +14,7 @@ from rich.console import Console
 from rich.text import Text
 
 from ..runtime import events as ev
-from .ask_form import QuestionForm, parse_reply, print_question, skipped_answer
+from .ask_form import QuestionForm, add_form_bindings, parse_reply, print_question, skipped_answer
 from .completion import make_completer
 from .history import DEFAULT_HISTORY_SIZE, make_history
 from .keymap import (ESC_TIMEOUT_S, add_edit_bindings, add_ignore_alt_chords, add_prompt_bindings,
@@ -582,8 +582,6 @@ class InputRouter:
 
     def _tty_form_sync(self, form: QuestionForm) -> list[ev.QuestionAnswer]:
         from prompt_toolkit.application import Application
-        from prompt_toolkit.filters import Condition
-        from prompt_toolkit.keys import Keys
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.layout import HSplit, Layout
         from prompt_toolkit.layout.containers import Window
@@ -602,35 +600,13 @@ class InputRouter:
         def held(data: str) -> bool:
             return guard is not None and not guard.accept(data)
 
-        def dispatch(event, key: str) -> None:
-            if (key == "enter" or len(key) == 1) and held("\r" if key == "enter" else key):
-                return
-            form.handle(key)
+        def after(event, _form) -> None:
             if form.done:
                 event.app.exit()
             else:
                 sync(event)
 
-        for name in ("up", "down", "left", "right", "tab", "s-tab", "enter", "escape", "c-d", "c-c"):
-            kb.add(name)(lambda event, name=name: dispatch(event, name))
-
-        @kb.add(Keys.BracketedPaste)
-        def _paste(event):
-            if not held(event.data):
-                form.handle_text(event.data)
-                sync(event)
-
-        @kb.add("<any>")
-        def _any(event):
-            data = event.data
-            if len(data) == 1:
-                dispatch(event, data)
-            elif data and data.isprintable() and not held(data):
-                form.handle_text(data)
-                sync(event)
-
-        add_edit_bindings(kb, filter=Condition(lambda: form.on_text_row and not form.done))
-        add_ignore_alt_chords(kb)
+        add_form_bindings(kb, lambda: form, after, held=held)
         app = Application(
             layout=Layout(HSplit([page, *(container for _, container in hidden)]),
                           focused_element=hidden[form.tab][0] if form.on_text_row else page),
@@ -647,7 +623,9 @@ class InputRouter:
     async def ask_questions(self, questions: list[ev.Question], *, who: str = "penna") -> list[ev.QuestionAnswer]:
         if self.eof:
             return [skipped_answer(q) for q in questions]
-        if self.screen is None and self.is_interactive_tty and self._started:
+        if self.screen is not None:
+            return await self.screen.ask_form(QuestionForm(questions, who=who))
+        if self.is_interactive_tty and self._started:
             form = QuestionForm(questions, who=who)
             try:
                 return await self._run_tty(lambda: self._tty_form_sync(form))
