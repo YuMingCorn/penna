@@ -38,9 +38,30 @@ def test_at_path_lists_one_level_dirs_first(tmp_path):
     (tmp_path / ".hidden").write_text("", encoding="utf-8")
     assert completion.at_path_candidates(tmp_path, "") == [("src/", True), ("a.txt", False)]
     assert completion.at_path_candidates(tmp_path, "src/") == [("src/deep.py", False)]
-    assert completion.at_path_candidates(tmp_path, "S") == [("src/", True)]
+    assert completion.at_path_candidates(tmp_path, "S") == [("src/", True), ("src/deep.py", False)]
     assert completion.at_path_candidates(tmp_path, ".") == [(".hidden", False)]
     assert completion.at_path_candidates(tmp_path, "nope/") == []
+
+
+def test_at_path_finds_a_deep_file_by_fuzzy_name_and_skips_ignored_dirs(tmp_path):
+    deep = tmp_path / "src" / "pkg" / "deep"
+    deep.mkdir(parents=True)
+    (deep / "target_file.py").write_text("", encoding="utf-8")
+    (tmp_path / "src" / "other.py").write_text("", encoding="utf-8")
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build" / "target_copy.py").write_text("", encoding="utf-8")
+    (tmp_path / ".gitignore").write_text("build/\n", encoding="utf-8")
+    completion._scan_cache.clear()
+    assert completion.at_path_candidates(tmp_path, "target") == [("src/pkg/deep/target_file.py", False)]
+    assert completion.at_path_candidates(tmp_path, "tgtf") == [("src/pkg/deep/target_file.py", False)]
+    assert completion.at_path_candidates(tmp_path, "zzz") == []
+
+
+def test_fuzzy_rank_puts_name_prefix_before_substring_before_scattered_letters():
+    names = ["a/xtargetx.py", "a/b/c/t_a_r_g_e_t.py", "a/target.py", "target/readme.md"]
+    ranked = sorted((r, n) for n in names if (r := completion.fuzzy_rank("target", n)) is not None)
+    assert [n for _, n in ranked] == ["a/target.py", "a/xtargetx.py", "target/readme.md", "a/b/c/t_a_r_g_e_t.py"]
+    assert completion.fuzzy_rank("xyz", "a/target.py") is None
 
 
 def test_at_path_caps_entries(tmp_path):
@@ -56,6 +77,7 @@ def test_completer_merges_at_and_slash(tmp_path, monkeypatch):
     hits = list(comp.get_completions(_doc("看 @RE"), None))
     assert [(h.text, h.start_position) for h in hits] == [("@README.md", -3)]
     assert [h.text for h in comp.get_completions(_doc("/he"), None)] == ["/help"]
+    assert [h.text for h in comp.get_completions(_doc("/hp"), None)] == ["/help"]      # 模糊：依序出現就算
     assert list(comp.get_completions(_doc("plain"), None)) == []
 
 

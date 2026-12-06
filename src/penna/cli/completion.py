@@ -1,16 +1,71 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from typing import Any
 
-from ..tools.files import ignored_dirs
+from ..tools.files import ignored_dirs, walk_files
 
 AT_PATH_MAX_ENTRIES = 200
+AT_SCAN_MAX_FILES = 20_000      # 遞迴找檔案最多看這麼多個，大型專案也不會卡住輸入
+AT_SCAN_TTL_S = 5.0             # 檔案清單快取幾秒：每打一個字不用重新走一次目錄
+_scan_cache: dict[str, tuple[float, list[str]]] = {}
+
+
+def fuzzy_rank(query: str, text: str) -> float | None:
+    """越小越前面；None 是不符合。檔名開頭 < 檔名包含 < 路徑開頭 < 路徑包含 < 依序出現（字母間隔越小越前面）。"""
+    q, t = query.lower(), text.lower()
+    if not q:
+        return 0.0
+    base = t.rstrip("/").rsplit("/", 1)[-1]
+    for rank, hit in enumerate((base.startswith(q), q in base, t.startswith(q), q in t)):
+        if hit:
+            return float(rank)
+    pos, gaps = -1, 0
+    for ch in q:
+        nxt = t.find(ch, pos + 1)
+        if nxt < 0:
+            return None
+        gaps += nxt - pos - 1
+        pos = nxt
+    return 4.0 + gaps / (len(t) + 1)
+
+
+def project_files(workdir: Path) -> list[str]:
+    """工作目錄底下的檔案（相對路徑，用 /）：略過 .gitignore 列的目錄、隱藏檔與 PRUNE_DIRS。"""
+    key = str(workdir)
+    now = time.monotonic()
+    hit = _scan_cache.get(key)
+    if hit is not None and now - hit[0] < AT_SCAN_TTL_S:
+        return hit[1]
+    files: list[str] = []
+    for entry in walk_files(workdir, ignored_dirs(workdir), hidden=False):
+        files.append(Path(os.path.relpath(entry.path, workdir)).as_posix())
+        if len(files) >= AT_SCAN_MAX_FILES:
+            break
+    _scan_cache[key] = (now, files)
+    return files
 
 
 def at_path_candidates(workdir: Path, partial: str) -> list[tuple[str, bool]]:
+    """空的或以 / 結尾就列那一層目錄；否則先列這一層開頭符合的，再接整個專案裡模糊符合的檔案。"""
     norm = partial.replace("\\", "/")
+    listed = _one_level(workdir, norm)
+    if not norm or norm.endswith("/") or norm.startswith(("/", ".")):
+        return listed                       # 瀏覽目錄、絕對路徑、隱藏檔與 ../ 都只看那一層
+    seen = {rel for rel, _ in listed}
+    scored = []
+    for rel in project_files(workdir):
+        rank = fuzzy_rank(norm, rel)
+        if rank is not None and rel not in seen:
+            scored.append((rank, len(rel), rel))
+    scored.sort()
+    found = listed + [(rel, False) for _, _, rel in scored]
+    return found[:AT_PATH_MAX_ENTRIES]
+
+
+def _one_level(workdir: Path, norm: str) -> list[tuple[str, bool]]:
     head, _, prefix = norm.rpartition("/")
     base = workdir / head if head else workdir
     if norm.startswith("/"):
@@ -38,6 +93,15 @@ def at_path_candidates(workdir: Path, partial: str) -> list[tuple[str, bool]]:
     return found[:AT_PATH_MAX_ENTRIES]
 
 
+def slash_matches(commands: list[tuple[str, str]], text: str) -> list[tuple[str, str]]:
+    """開頭符合的照原順序在前，其餘依模糊比對的分數排；比對時不看開頭的 /。"""
+    query = text[1:]
+    scored = [(rank, i) for i, (name, _) in enumerate(commands)
+              if (rank := fuzzy_rank(query, name[1:])) is not None]
+    scored.sort()
+    return [commands[i] for _, i in scored]
+
+
 def make_completer(commands: list[tuple[str, str]], workdir: Path) -> Any:
     from prompt_toolkit.completion import Completer, Completion
 
@@ -52,9 +116,7 @@ def make_completer(commands: list[tuple[str, str]], workdir: Path) -> Any:
                 return
             if not text.startswith("/") or " " in text:
                 return
-            low = text.lower()
-            for name, desc in commands:
-                if name.lower().startswith(low):
-                    yield Completion(name, start_position=-len(text), display_meta=desc)
+            for name, desc in slash_matches(commands, text):
+                yield Completion(name, start_position=-len(text), display_meta=desc)
 
     return ReplCompleter()

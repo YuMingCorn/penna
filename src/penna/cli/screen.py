@@ -971,6 +971,13 @@ class FullScreen:
 
         @kb.add("enter", filter=editing)
         def _enter(event):
+            buf = self.input_area.buffer
+            state = buf.complete_state
+            if state is not None and state.completions and self.question is None:
+                chosen = state.current_completion or state.completions[0]
+                buf.apply_completion(chosen)        # 選單開著：Enter 接受選中的（沒選就第一個）
+                if not chosen.text.startswith("/"):
+                    return                          # @ 路徑只補上，不送出；斜線指令補完直接執行
             self._submit()
 
         def _cycle(event):

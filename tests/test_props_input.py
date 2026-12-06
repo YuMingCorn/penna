@@ -563,11 +563,18 @@ def completions(text: str) -> list:
 
 @props(100)
 @given(word=slash_words)
-def test_slash_completion_offers_exactly_the_commands_that_start_with_the_text_in_order(word):
+def test_slash_completion_lists_prefix_matches_in_order_then_other_fuzzy_matches(word):
     text = "/" + word
-    offered = completions(text)
-    assert [c.text for c in offered] == [name for name, _ in COMMANDS if name.lower().startswith(text.lower())]
-    assert all(c.start_position == -len(text) for c in offered)
+    offered = [c.text for c in completions(text)]
+    prefix = [name for name, _ in COMMANDS if name.lower().startswith(text.lower())]
+    assert offered[:len(prefix)] == prefix
+    rest = offered[len(prefix):]
+
+    def in_order(query: str, name: str) -> bool:
+        it = iter(name.lower())
+        return all(ch in it for ch in query.lower())
+    assert sorted(rest) == sorted(n for n, _ in COMMANDS if n not in prefix and in_order(word, n[1:]))
+    assert all(c.start_position == -len(text) for c in completions(text))
 
 
 @props(100)
