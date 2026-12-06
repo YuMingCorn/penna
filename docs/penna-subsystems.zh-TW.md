@@ -282,7 +282,7 @@ os.environ["PENNA_HOME"] = tempfile.mkdtemp()
 os.environ["OPENAI_BASE_URL"] = "http://127.0.0.1:9/v1"
 os.environ["AGENT_PROFILE"] = "coding"   # 或 office
 from rich.console import Console
-from penna.cli import parse_args
+from penna.cli.args import parse_args
 from penna.cli.app import build
 
 agent, _ = build(parse_args(["--workdir", tempfile.mkdtemp(), "--no-tui"]), Console(quiet=True))

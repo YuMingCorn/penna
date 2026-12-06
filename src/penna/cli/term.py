@@ -170,3 +170,19 @@ def replay_text(raws: Iterable[str]) -> str:
     if not lines:
         return ""
     return _CONTROL.sub("", _ESC_SEQ.sub(_fix_escape, "\r\n".join(lines) + "\r\n"))
+
+
+def setup_windows_console() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+        ctypes.windll.kernel32.SetConsoleCP(65001)
+    except (OSError, AttributeError):
+        pass
+    for stream in (sys.stdout, sys.stderr, sys.stdin):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, AttributeError):
+            pass

@@ -6,6 +6,7 @@ import sys
 from typing import TYPE_CHECKING
 
 from ..context.config import env_bool
+from .term import setup_windows_console
 from .trust_gate import ensure_workspace_trust
 
 if TYPE_CHECKING:
@@ -15,22 +16,6 @@ if TYPE_CHECKING:
     from ..context.config import LoadedEnv
     from .bootstrap import BootstrapState
     from .screen import FullScreen
-
-
-def setup_windows_console() -> None:
-    if sys.platform != "win32":
-        return
-    try:
-        import ctypes
-        ctypes.windll.kernel32.SetConsoleOutputCP(65001)
-        ctypes.windll.kernel32.SetConsoleCP(65001)
-    except (OSError, AttributeError):
-        pass
-    for stream in (sys.stdout, sys.stderr, sys.stdin):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except (OSError, AttributeError):
-            pass
 
 
 def wants_fullscreen(args: argparse.Namespace) -> bool:
@@ -68,7 +53,7 @@ def open_screen(workdir: Path, boot: BootstrapState | None = None) -> FullScreen
 
 
 def main(argv: list[str], *, boot: BootstrapState) -> None:
-    from . import parse_args
+    from .args import parse_args
 
     try:
         args = parse_args(argv)

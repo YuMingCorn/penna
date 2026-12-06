@@ -146,7 +146,8 @@ async def test_build_gives_the_whole_session_one_child_env(tmp_path, monkeypatch
     """build() 建立的會話只有一個 ChildEnv：工具、hook、MCP 與模型池拿到同一個物件。
     少接一個，那個元件就拿到空的規則，金鑰會悄悄傳給子程序。所以用真的 Bash 檢查兩種金鑰都不在子程序的環境變數裡：
     .env 帶進來的、模型端點正在用的 api_key（使用者自己匯出在真實環境）。"""
-    from penna.cli.app import build, parse_args
+    from penna.cli.app import build
+    from penna.cli.args import parse_args
     from penna.runtime.executor import StreamingToolExecutor
 
     work = _dotenv_workspace(tmp_path, monkeypatch)

@@ -21,7 +21,8 @@ import pytest
 from rich.console import Console
 
 from penna.runtime import events as ev
-from penna.cli.app import amain, build, ensure_workspace_trust, parse_args, run_once
+from penna.cli.app import amain, build, ensure_workspace_trust, run_once
+from penna.cli.args import parse_args
 from penna.cli.commands import App, Result, dispatch
 from penna.context.config import Config
 from penna.context.project import ProjectContext

@@ -371,7 +371,7 @@ def test_an_old_env_variable_does_not_break_the_config(monkeypatch):
 
 
 def test_the_thinking_switches_are_gone():
-    from penna.cli import parse_args
+    from penna.cli.args import parse_args
     from penna.context.config import CONFIG_SPECS
 
     assert "show_thinking" not in CONFIG_SPECS

@@ -488,7 +488,7 @@ def test_ctrl_c_at_any_stage_before_the_screen_opens_exits_with_130(stage):
     fake_args = SimpleNamespace(subcommand="", init=False, shortcut=False, trust=True, workdir=None, prompt=None,
                                 web=False, tui=True)
     patches = {
-        "parse_args": mock.patch("penna.cli.parse_args", lambda argv=None: fake_args),
+        "parse_args": mock.patch("penna.cli.args.parse_args", lambda argv=None: fake_args),
         "setup_windows_console": mock.patch.object(launch, "setup_windows_console", lambda: None),
         "wants_fullscreen": mock.patch.object(launch, "wants_fullscreen", lambda a: True),
         "ensure_workspace_trust": mock.patch.object(
@@ -496,7 +496,7 @@ def test_ctrl_c_at_any_stage_before_the_screen_opens_exits_with_130(stage):
         "load_startup_env": mock.patch.object(
             launch, "load_startup_env", lambda restricted: SimpleNamespace(names=[], project_dotenv_names=set())),
     }
-    patches[stage] = (mock.patch("penna.cli.parse_args", interrupted) if stage == "parse_args"
+    patches[stage] = (mock.patch("penna.cli.args.parse_args", interrupted) if stage == "parse_args"
                       else mock.patch.object(launch, stage, interrupted))
     with contextlib.ExitStack() as stack:
         for patch in patches.values():

@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from penna.cli.app import amain, parse_args
+from penna.cli.app import amain
+from penna.cli.args import parse_args
 from penna.cli.commands import GROUP_LABELS, dispatch, print_help
 from penna.cli.render import Renderer
 from penna.context.project import ProjectContext

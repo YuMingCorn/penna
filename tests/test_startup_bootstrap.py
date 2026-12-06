@@ -14,7 +14,8 @@ import pytest
 from prompt_toolkit.utils import Event
 
 from penna import __version__
-from penna.cli import main, parse_args
+from penna.cli import main
+from penna.cli.args import parse_args
 from penna.cli.bootstrap import BootstrapState
 from penna.permission.modes import MODE_ALIASES, MODES
 from tests.terminal.penna_app import penna_env

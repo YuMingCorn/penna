@@ -507,7 +507,7 @@ async def play(args: argparse.Namespace, k: int, out_dir: Path) -> dict[str, Any
     from rich.console import Console
 
     from penna.cli import app as cli_app
-    from penna.cli import parse_args
+    from penna.cli.args import parse_args
     from penna.cli.commands import refresh_project
     from penna.runtime import events as ev
     from penna.runtime.loop import PermissionResult

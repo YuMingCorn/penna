@@ -249,7 +249,7 @@ def write_settings(work, body: dict) -> None:
 
 
 def built(work, *argv):
-    from penna.cli import parse_args
+    from penna.cli.args import parse_args
 
     console = Console(file=io.StringIO(), force_terminal=False, width=200)
     ctx, cfg = build(parse_args(["--workdir", str(work), *argv]), console)

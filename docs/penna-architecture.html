@@ -82,7 +82,7 @@
   <div>
     <!-- 路線一的圖：一次請求從上往下經過的模組 -->
     <div class="diagram" id="diagram-top" aria-label="由上而下的模組圖">
-      <div class="box" data-node="t1"><div class="name"><code>penna</code> → <code>cli/__init__.py</code></div><div class="sub">入口：main、parse_args</div></div>
+      <div class="box" data-node="t1"><div class="name"><code>penna</code> → <code>cli/__init__.py</code></div><div class="sub">入口：main（參數解析在 cli/args.py）</div></div>
       <div class="arrow" data-node="t2">命令列參數、BootstrapState</div>
       <div class="box" data-node="t2"><div class="name"><code>cli/launch.py</code></div><div class="sub">選擇全螢幕或一般模式、工作區信任檢查</div></div>
       <div class="arrow" data-node="t3">參數、信任結果、已開好的畫面</div>
@@ -142,9 +142,9 @@
       <dl>
         <dt>打開</dt>
         <dd><code>pyproject.toml</code> 的 <code>[project.scripts]</code>：它把 <code>penna</code> 指向 <code>penna.cli:main</code>。<code>python -m penna</code> 走 <code>src/penna/__main__.py</code>，結果相同。</dd>
-        <dd><code>src/penna/cli/__init__.py::main</code> 與 <code>src/penna/cli/__init__.py::parse_args</code>。</dd>
+        <dd><code>src/penna/cli/__init__.py::main</code> 與 <code>src/penna/cli/args.py::parse_args</code>。</dd>
         <dt>負責</dt>
-        <dd><code>--version</code>、<code>-h</code>、<code>--help</code> 在這裡就回答，不載入 agent。<code>penna setup</code> 改寫成 <code>--init</code>，<code>penna web</code> 改寫成 <code>--web</code>，<code>penna config</code> 與 <code>penna skills</code> 改寫成對應的斜線指令（<code>src/penna/cli/__init__.py::SUBCOMMANDS</code>）。</dd>
+        <dd><code>--version</code>、<code>-h</code>、<code>--help</code> 在這裡就回答，不載入 agent。<code>penna setup</code> 改寫成 <code>--init</code>，<code>penna web</code> 改寫成 <code>--web</code>，<code>penna config</code> 與 <code>penna skills</code> 改寫成對應的斜線指令（<code>src/penna/cli/args.py::SUBCOMMANDS</code>）。</dd>
         <dd><code>src/penna/cli/bootstrap.py::BootstrapState</code> 記下啟動的每個時間點。設 <code>PENNA_PROFILE_STARTUP=1</code> 時，結束前印出這張表。</dd>
         <dt>交給下一步</dt>
         <dd>命令列參數與 <code>BootstrapState</code>。</dd>
@@ -289,7 +289,7 @@
       <ul>
         <li><code>tests/test_architecture_layers.py::UPWARD_IMPORT_EXCEPTIONS</code> 列出允許的「往上匯入」（0.0.207 時 29 筆）。新增而沒有登記，測試會失敗。</li>
         <li><code>tests/test_architecture_layers.py::test_top_level_imports_never_form_a_module_cycle</code> 確保模組之間不會出現匯入時的循環。</li>
-        <li>延後匯入（在函式裡匯入）形成的 4 個執行期循環登記在 <code>tests/test_architecture_layers.py::RUNTIME_MODULE_CYCLES</code>。</li>
+        <li><code>tests/test_architecture_layers.py::test_no_module_cycle_even_through_deferred_imports</code> 把延後匯入（在函式裡匯入）也算進去，確保仍然沒有任何模組循環。</li>
       </ul>
       <p>重新計算這些數字：<code>python scripts/coupling_report.py</code>。</p>
     </section>

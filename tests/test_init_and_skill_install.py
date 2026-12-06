@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from penna.cli.app import parse_args
+from penna.cli.args import parse_args
 from penna.cli.commands import dispatch, refresh_project
 from penna.context import skill_install
 from penna.context.config import Config

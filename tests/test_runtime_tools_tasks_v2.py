@@ -13,7 +13,8 @@ from types import SimpleNamespace
 import pytest
 from rich.console import Console
 
-from penna.cli.app import build, parse_args
+from penna.cli.app import build
+from penna.cli.args import parse_args
 from penna.cli.render import Renderer
 from penna.context.compact import CompactionConfig
 from penna.context.memory import MemoryHeader

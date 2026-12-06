@@ -12,7 +12,7 @@ from rich.console import Console
 from rich.text import Text
 
 from .. import __version__
-from . import parse_args
+from .args import parse_args
 from .bootstrap import BootstrapState
 from ..runtime import events as ev
 from ..cli.banner import print_welcome
@@ -21,7 +21,7 @@ from ..cli.commands import (COMMANDS, App, dispatch, refresh_project, repetition
 from ..cli.views import context_estimate, effective_window, window_fact, window_warnings
 from ..context.project import ProjectContext
 from ..cli.input_layer import Choice, InputRouter
-from .launch import setup_windows_console
+from .term import setup_windows_console
 from .trust_gate import ensure_workspace_trust
 from ..task.store import TaskStore
 from ..task.worktree import WorktreeManager

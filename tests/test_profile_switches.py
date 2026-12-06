@@ -185,7 +185,8 @@ def test_edit_description_only_advertises_reindent_when_it_is_on():
 
 @pytest.mark.parametrize("env,expected", [(LOCAL_ENV, True), (FRONTIER_ENV, False)])
 def test_app_build_wires_both_switches_into_the_model_pool_and_the_edit_tool(tmp_path, monkeypatch, env, expected):
-    from penna.cli.app import build, parse_args
+    from penna.cli.app import build
+    from penna.cli.args import parse_args
 
     _env(monkeypatch, env)
     monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))

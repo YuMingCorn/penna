@@ -11,7 +11,8 @@ import pytest
 from rich.console import Console
 
 from penna.cli import app as cli_app
-from penna.cli.app import build, parse_args
+from penna.cli.app import build
+from penna.cli.args import parse_args
 from penna.context.config import LoadedEnv
 
 

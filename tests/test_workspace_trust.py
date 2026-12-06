@@ -15,7 +15,8 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from penna.cli.app import amain, build, ensure_workspace_trust, parse_args
+from penna.cli.app import amain, build, ensure_workspace_trust
+from penna.cli.args import parse_args
 from penna.context.settings import load_settings
 from penna.permission.trust import (Trust, TrustDecision, TrustStore, normalize_dir, scan_workspace_risks,
                                             trust_store_path)

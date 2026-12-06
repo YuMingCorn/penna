@@ -12,7 +12,7 @@ import pytest
 import pytest_asyncio
 from rich.console import Console
 
-from penna.cli import parse_args
+from penna.cli.args import parse_args
 from penna.cli.web import WebApp, plain_file_name, serve
 
 from .fake import FakeModel, call, text

@@ -19,6 +19,7 @@ from rich.text import Text
 
 from penna.cli import app as cli_app
 from penna.cli import launch
+from penna.cli.args import parse_args
 from penna.cli.input_layer import Choice, InputRouter
 from penna.cli.render import Renderer
 from penna.cli.screen import FullScreen, Transcript, wrap_fragments
@@ -471,7 +472,7 @@ async def test_status_line_and_question_after_close(tmp_path):
 
 def test_wants_fullscreen_is_default_on_a_terminal(monkeypatch):
     def full(*argv):
-        return launch.wants_fullscreen(cli_app.parse_args(list(argv)))
+        return launch.wants_fullscreen(parse_args(list(argv)))
 
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)

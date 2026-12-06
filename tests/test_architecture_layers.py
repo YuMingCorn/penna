@@ -49,14 +49,6 @@ UPWARD_IMPORT_EXCEPTIONS = frozenset({
     ("tools.worktree", "runtime.events"),
 })
 
-RUNTIME_MODULE_CYCLES = (
-    frozenset({"cli", "cli.app", "cli.launch"}),
-)
-
-CYCLE_DODGING_DEFERRALS = frozenset({
-    ("cli.launch", "cli.app"),
-})
-
 _PRIVATE_NAMES_BY_MODULE_PAIR = {
     ("cli.screen", "cli.keymap"): {"_unhandled_hook"},
     ("permission.engine", "permission.bash_policy"): {"_ASSIGNMENT", "_bash_spec_matches", "_command_name", "_looks_like_path"},
@@ -125,8 +117,8 @@ def test_top_level_imports_never_form_a_module_cycle():
     assert_ratchet("import-time-cycle", coupling().module_cycle_violations(penna_graph()), allowed=frozenset())
 
 
-def test_module_cycles_including_deferred_imports_are_exactly_the_known_clusters():
-    assert_known_module_cycles(penna_graph(), RUNTIME_MODULE_CYCLES)
+def test_no_module_cycle_even_through_deferred_imports():
+    assert_known_module_cycles(penna_graph(), ())
 
 
 def test_no_module_reaches_into_another_modules_private_names():
@@ -134,8 +126,7 @@ def test_no_module_reaches_into_another_modules_private_names():
 
 
 def test_no_deferred_import_dodges_a_module_cycle():
-    assert_ratchet("cycle-dodging-deferral", coupling().cycle_dodging_deferrals(penna_graph()),
-                   CYCLE_DODGING_DEFERRALS)
+    assert_ratchet("cycle-dodging-deferral", coupling().cycle_dodging_deferrals(penna_graph()), allowed=frozenset())
 
 
 def test_no_module_writes_another_modules_globals():

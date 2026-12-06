@@ -13,7 +13,8 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from penna.cli.app import build, parse_args
+from penna.cli.app import build
+from penna.cli.args import parse_args
 from penna.context.config import PROFILE_REGISTRY, Config
 from penna.context.memory import resolve_layout
 from penna.context.project import ProjectContext

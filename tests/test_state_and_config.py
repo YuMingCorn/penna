@@ -12,7 +12,8 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from penna.cli.app import build, parse_args, run_once
+from penna.cli.app import build, run_once
+from penna.cli.args import parse_args
 from penna.cli.tui_state import AppState, AppStateStore, Approval, RunningTool
 from penna.cli.commands import App, dispatch, repetition_config
 from penna.cli.render import Renderer

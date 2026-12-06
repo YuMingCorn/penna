@@ -89,7 +89,8 @@ def test_subagents_follow_the_parent_profile(tmp_path):
 
 @pytest.mark.parametrize("profile", ["coding", "office"])
 def test_app_build_decides_once_from_the_configured_profile(tmp_path, monkeypatch, profile):
-    from penna.cli.app import build, parse_args
+    from penna.cli.app import build
+    from penna.cli.args import parse_args
 
     monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))

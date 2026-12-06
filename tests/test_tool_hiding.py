@@ -7,7 +7,8 @@ import io
 import pytest
 from rich.console import Console
 
-from penna.cli.app import build, parse_args
+from penna.cli.app import build
+from penna.cli.args import parse_args
 from penna.context.config import LoadedEnv
 from penna.context.session import Session
 from penna.runtime.loop import query

@@ -8,7 +8,8 @@ import json
 import pytest
 from rich.console import Console
 
-from penna.cli.app import build, parse_args
+from penna.cli.app import build
+from penna.cli.args import parse_args
 from penna.cli.commands import App, dispatch
 from penna.context.config import Config
 from penna.model.client import OpenAIModel

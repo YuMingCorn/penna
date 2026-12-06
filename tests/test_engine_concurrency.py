@@ -389,7 +389,8 @@ def test_an_unknown_engine_in_settings_is_reported_and_falls_back_to_auto(monkey
 # ---- app.build：環境變數與分類器 ------------------------------------------------------------
 
 def build_app(tmp_path, monkeypatch, **env: str):
-    from penna.cli.app import build, parse_args
+    from penna.cli.app import build
+    from penna.cli.args import parse_args
 
     for key in ("AGENT_MODEL_PROFILE", "OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL", "AGENT_ENGINE",
                 "AGENT_CLASSIFIER_MODEL", "AGENT_MAX_CONCURRENT_MODEL_CALLS", "AGENT_CONTEXT_TOKENS"):

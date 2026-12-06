@@ -40,8 +40,8 @@
 ### 第 1 步：入口
 
 - 打開：`pyproject.toml` 的 `[project.scripts]`，它把 `penna` 指向 `penna.cli:main`。`python -m penna` 走 `src/penna/__main__.py`，結果相同。
-- 打開：`src/penna/cli/__init__.py::main` 與 `src/penna/cli/__init__.py::parse_args`。
-- 負責：`--version`、`-h`、`--help` 在這裡就回答，不載入 agent。`penna setup` 改寫成 `--init`，`penna web` 改寫成 `--web`，`penna config` 與 `penna skills` 改寫成對應的斜線指令（`src/penna/cli/__init__.py::SUBCOMMANDS`）。
+- 打開：`src/penna/cli/__init__.py::main` 與 `src/penna/cli/args.py::parse_args`。
+- 負責：`--version`、`-h`、`--help` 在這裡就回答，不載入 agent。`penna setup` 改寫成 `--init`，`penna web` 改寫成 `--web`，`penna config` 與 `penna skills` 改寫成對應的斜線指令（`src/penna/cli/args.py::SUBCOMMANDS`）。
 - 負責：`src/penna/cli/bootstrap.py::BootstrapState` 記下啟動的每個時間點。設 `PENNA_PROFILE_STARTUP=1` 時，結束前會印出這張表。
 - 交給下一步：命令列參數與 `BootstrapState`。
 
@@ -135,7 +135,7 @@
 - `tests/test_architecture_layers.py::UPWARD_IMPORT_EXCEPTIONS` 列出所有允許的「往上匯入」（0.0.207 時共 29 筆，其中 15 筆指向 `runtime.events` 或 `runtime.limits`）。新增往上匯入而沒有登記，測試會失敗。
 - `tests/test_architecture_layers.py::test_top_level_imports_never_form_a_module_cycle` 確保模組之間不會出現匯入時的循環。
 
-在函式裡面延後執行的匯入（deferred import）會形成 3 個執行期的模組循環，例如 `cli.input_layer`、`cli.steering` 兩者。這 3 個循環登記在 `tests/test_architecture_layers.py::RUNTIME_MODULE_CYCLES`；出現第 4 個，`tests/test_architecture_layers.py::test_module_cycles_including_deferred_imports_are_exactly_the_known_clusters` 就會失敗。
+在函式裡面延後執行的匯入（deferred import）也不能形成模組循環。`tests/test_architecture_layers.py::test_no_module_cycle_even_through_deferred_imports` 把延後匯入也算進去檢查循環；`tests/test_architecture_layers.py::test_no_deferred_import_dodges_a_module_cycle` 確保沒有任何延後匯入是為了躲開循環才放進函式裡。
 
 重新計算這些數字：
 
@@ -214,7 +214,7 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 |---|---|---|
 | 新增一個工具 | `src/penna/tools/base.py::Tool`、`src/penna/tools/__init__.py::default_tools`；參考一個現有工具，例如 `src/penna/tools/files.py` | `tests/test_tool_arguments.py`、`tests/test_props_tools.py`、`tests/test_tool_hiding.py::test_only_tools_a_bare_deny_rule_blocks_are_hidden` |
 | 新增一個斜線指令 | `src/penna/cli/commands.py::command`（裝飾器）、`src/penna/cli/commands.py::COMMANDS`、`src/penna/cli/commands.py::dispatch` | `tests/test_commands.py::test_help_lists_every_handler`、`tests/test_cov_cli_commands.py` |
-| 新增一個命令列旗標或子指令 | `src/penna/cli/__init__.py::parse_args`、`src/penna/cli/__init__.py::SUBCOMMANDS`、`src/penna/cli/launch.py::main` | `tests/test_cov_cli_commands.py::test_parse_args_flags`、`tests/test_cli_readability.py::test_parse_args_routes_subcommands_and_keeps_empty_values`、`tests/test_startup_bootstrap.py` |
+| 新增一個命令列旗標或子指令 | `src/penna/cli/args.py::parse_args`、`src/penna/cli/args.py::SUBCOMMANDS`、`src/penna/cli/launch.py::main` | `tests/test_cov_cli_commands.py::test_parse_args_flags`、`tests/test_cli_readability.py::test_parse_args_routes_subcommands_and_keeps_empty_values`、`tests/test_startup_bootstrap.py` |
 | 改權限規則的語法或比對 | `src/penna/permission/rules.py::parse_rule`、`src/penna/permission/rules.py::Rule`、`src/penna/permission/engine.py::PermissionEngine._rule_check` | `tests/test_permissions.py::test_parse_rule`、`tests/test_prove_permission.py`、`tests/test_props_permission.py`、`tests/test_rule_path_spellings.py` |
 | 改某個權限模式的行為 | `src/penna/permission/modes.py::MODES`、`src/penna/permission/engine.py::PermissionEngine.check_async` | `tests/test_permission_modes.py::test_six_modes_and_labels`、`tests/test_permission_modes.py::test_auto_uses_classifier_for_asks_only` |
 | 改受保護的檔案清單 | `src/penna/permission/engine.py::PROTECTED_NAMES`、`src/penna/permission/engine.py::PermissionEngine.suggest_rules` | `tests/test_user_config_protection.py`、`tests/test_prove_permission.py` |
