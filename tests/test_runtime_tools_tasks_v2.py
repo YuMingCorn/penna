@@ -972,6 +972,9 @@ class _ScriptedTokens:
     def reset(self):
         pass
 
+    def upper_bound(self, system, messages):
+        return 0
+
 
 @pytest.mark.asyncio
 async def test_compact_summarizes_when_clearing_is_not_enough(tmp_path):

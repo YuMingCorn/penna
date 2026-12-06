@@ -271,7 +271,6 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
     cfg = agent.effective_compaction()
     system = agent.system_prompt()
     before = tokens.current(system, session.messages)
-    upper = tokens.upper_bound(system, session.messages)   # 判斷沿用主對話前綴的摘要請求放不放得進視窗用
     reason = force_reason or "threshold"
     if not force_reason and before < cfg.clear_at:
         return
@@ -323,6 +322,7 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
         text = None
         if not overflow:   # 溢位時原本的內容放不進視窗，只能走截短的冷請求
             cut = tail and len(tail) < len(msgs)
+            upper = tokens.upper_bound(system, session.messages)   # 送的是清除之後的主對話：在這裡算才對得上
             text = await _summary_on_main_prefix(agent, compact_model, system, upper, extra,
                                                  originals[-len(tail)] if cut else None, len(tail) if cut else 0)
         if text is None:
