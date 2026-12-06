@@ -504,6 +504,8 @@ class TurnRunner:
         cfg = self.agent.config
         if not isinstance(outcome, RepetitionCut):
             self.repetition_rescued = False
+        if not isinstance(outcome, ModelFailed):
+            self.overflow_retried = False   # 中間有一輪模型有回應：下一次溢位再給一次壓縮重試的機會
         match outcome:
             case ToolsRan(hook_stop=str(reason)):
                 return Stop(ev.TerminalHookStop(reason=reason),
