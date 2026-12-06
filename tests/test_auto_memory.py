@@ -26,7 +26,7 @@ from .memory_helpers import keyword_pool, layout_at, make_dir_link, write_md
 
 @pytest.fixture(autouse=True)
 def _clean_memory_env(monkeypatch):
-    for name in ("PENNA_MEMORY_PATH_OVERRIDE", "PENNA_DISABLE_AUTO_MEMORY", "AGENT_TEAM_MEMORY", "AGENT_MEMORY_DAILY_LOG"):
+    for name in ("PENNA_MEMORY_PATH_OVERRIDE", "PENNA_DISABLE_AUTO_MEMORY", "AGENT_TEAM_MEMORY"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -72,7 +72,7 @@ def test_the_default_folder_is_under_the_user_config_dir_per_project(tmp_path):
     layout = resolve_layout(work, config_dir=tmp_path / "cfg")
     assert layout.source == "default" and layout.enabled
     assert layout.dir == _abs(tmp_path, "cfg") / "projects" / sanitize_path_key(str(work.resolve())) / "memory"
-    assert layout.team_dir is None and not layout.daily_log
+    assert layout.team_dir is None
 
 
 def test_the_default_config_dir_follows_penna_home(tmp_path, monkeypatch):
@@ -135,11 +135,11 @@ def test_a_home_relative_override_is_expanded(tmp_path, monkeypatch):
     assert layout.dir == _abs(tmp_path, "me") / "notes"
 
 
-def test_the_team_and_daily_log_flags_follow_the_switch(tmp_path):
-    on = resolve_layout(tmp_path, team=True, daily_log=True, config_dir=tmp_path / "cfg")
-    assert on.team_dir == on.dir / "team" and on.daily_log
-    off = resolve_layout(tmp_path, enabled=False, team=True, daily_log=True, config_dir=tmp_path / "cfg")
-    assert not off.enabled and off.team_dir is None and not off.daily_log
+def test_the_team_flag_follows_the_switch(tmp_path):
+    on = resolve_layout(tmp_path, team=True, config_dir=tmp_path / "cfg")
+    assert on.team_dir == on.dir / "team"
+    off = resolve_layout(tmp_path, enabled=False, team=True, config_dir=tmp_path / "cfg")
+    assert not off.enabled and off.team_dir is None
 
 
 # ---- 總開關 ------------------------------------------------------------------------
@@ -158,12 +158,12 @@ def test_the_disable_variable_forces_auto_memory_off_over_the_config():
 
 def test_the_config_rows_read_their_environment_variables(monkeypatch):
     cfg = Config.from_env()
-    assert (cfg.auto_memory, cfg.team_memory, cfg.memory_daily_log) == (True, False, False)
+    assert (cfg.auto_memory, cfg.team_memory) == (True, False)
     monkeypatch.setenv("PENNA_DISABLE_AUTO_MEMORY", "1")
     monkeypatch.setenv("AGENT_TEAM_MEMORY", "true")
-    monkeypatch.setenv("AGENT_MEMORY_DAILY_LOG", "on")
     cfg = Config.from_env()
-    assert (cfg.auto_memory, cfg.team_memory, cfg.memory_daily_log) == (False, True, True)
+    assert (cfg.auto_memory, cfg.team_memory) == (False, True)
+    assert not hasattr(cfg, "memory_daily_log")
 
 
 # ---- validate_memory_path：三層 --------------------------------------------------------
@@ -464,19 +464,17 @@ def test_the_prompt_section_tells_the_model_where_how_and_what_to_save(mem):
     assert "Team memory" not in section and "Daily log" not in section
 
 
-def test_the_team_and_daily_log_paragraphs_appear_only_when_those_switches_are_on(tmp_path):
+def test_the_team_paragraph_appears_only_when_the_switch_is_on(tmp_path):
     base = layout_at(tmp_path / "mem")
     team = layout_at(tmp_path / "mem", team=True)
-    log = layout_at(tmp_path / "mem", daily_log=True)
     assert "Team memory" in memory_prompt_section(team, "") and "conflicts" in memory_prompt_section(team, "")
     assert str(team.team_dir) in memory_prompt_section(team, "")
-    daily = memory_prompt_section(log, "")
-    assert "Daily log mode" in daily and "logs/YYYY/MM/YYYY-MM-DD.md" in daily
-    assert "Team memory" not in memory_prompt_section(base, "") and "Daily log" not in memory_prompt_section(base, "")
+    assert "Team memory" not in memory_prompt_section(base, "")
+    assert "Daily log" not in memory_prompt_section(team, "") and "logs/" not in memory_prompt_section(team, "")
 
 
 def test_the_fixed_text_never_carries_a_date_so_the_prefix_cache_survives_midnight(tmp_path):
-    log = layout_at(tmp_path / "mem", team=True, daily_log=True)
+    log = layout_at(tmp_path / "mem", team=True)
     first = memory_prompt_section(log, "- [a](a.md) — x")
     assert first == memory_prompt_section(log, "- [a](a.md) — x")
     assert time.strftime("%Y-%m-%d") not in first and time.strftime("%Y") not in first.replace("YYYY", "")

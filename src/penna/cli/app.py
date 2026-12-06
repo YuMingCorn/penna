@@ -146,7 +146,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     from ..context.memory import is_auto_memory_enabled, resolve_layout
 
     layout = resolve_layout(cfg.workdir, enabled=is_auto_memory_enabled(cfg), team=cfg.team_memory,
-                            daily_log=cfg.memory_daily_log, trusted_dir=settings.auto_memory_directory,
+                            trusted_dir=settings.auto_memory_directory,
                             project_env_names=project_env_names)
     agent.use_project(ProjectContext.load(cfg.workdir, max_instruction_chars=cfg.instruction_max_chars,
                                           skill_paths=settings.skill_paths, memory_layout=layout))

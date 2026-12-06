@@ -217,7 +217,7 @@ def _language_from_env() -> str:
 
 _ENV_NAMES = {
     "max_query_tokens": "AGENT_MAX_QUERY_TOKENS", "instruction_max_chars": "AGENT_INSTRUCTION_MAX_CHARS",
-    "team_memory": "AGENT_TEAM_MEMORY", "memory_daily_log": "AGENT_MEMORY_DAILY_LOG", "task_list": "AGENT_TASK_LIST",
+    "team_memory": "AGENT_TEAM_MEMORY", "task_list": "AGENT_TASK_LIST",
     "subagent_max_turns": "AGENT_SUBAGENT_MAX_TURNS", "browser": "AGENT_BROWSER", "browser_headless": "AGENT_BROWSER_HEADLESS",
     "history_size": "AGENT_HISTORY_SIZE", "worktrees": "AGENT_WORKTREES", "classifier_model": "AGENT_CLASSIFIER_MODEL",
     "classifier_timeout": "AGENT_CLASSIFIER_TIMEOUT", "classifier_fail_limit": "AGENT_CLASSIFIER_FAIL_LIMIT",
@@ -263,7 +263,6 @@ class Config:
     memory_select: bool = True
     auto_memory: bool = True
     team_memory: bool = False
-    memory_daily_log: bool = False
     repetition_guard: bool = True
     inline_tool_calls: bool = True
     edit_reindent: bool = True

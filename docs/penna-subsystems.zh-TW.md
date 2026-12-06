@@ -217,7 +217,7 @@ penna 只實作 MCP 的工具部分，沒有實作 resources 與 prompts。
 
 **長期記憶放在哪裡**：每個專案一個資料夾，`~/.penna/projects/<專案路徑的代號>/memory/`（可用 `PENNA_MEMORY_PATH_OVERRIDE` 或使用者層 settings 的 `autoMemoryDirectory` 改位置；專案層 settings 的這一項會被忽略）。開 `AGENT_TEAM_MEMORY` 後多一個 `team/` 子資料夾，是團隊共用的記憶。
 
-「專案」是從工作目錄往上找到的第一個有 `.git` 的資料夾，所以從子資料夾啟動、或在 git worktree 裡啟動，都看到同一份記憶。每個主題檔的 frontmatter 有 `name`、`description`、`type`（`user`、`feedback`、`project`、`reference`），掃描只讀前 30 行。挑選時用模型池的 `classifier` 角色，請模型從目錄挑出相關的主題；模型呼叫失敗或回覆解析不出來時，退回關鍵字比對。開 `AGENT_MEMORY_DAILY_LOG` 後，模型改成把當天的紀錄附加到 `logs/YYYY/MM/YYYY-MM-DD.md`，不直接改主題檔。
+「專案」是從工作目錄往上找到的第一個有 `.git` 的資料夾，所以從子資料夾啟動、或在 git worktree 裡啟動，都看到同一份記憶。每個主題檔的 frontmatter 有 `name`、`description`、`type`（`user`、`feedback`、`project`、`reference`），掃描只讀前 30 行。挑選時用模型池的 `classifier` 角色，請模型從目錄挑出相關的主題；模型呼叫失敗或回覆解析不出來時，退回關鍵字比對。
 
 **三層壓縮**：
 

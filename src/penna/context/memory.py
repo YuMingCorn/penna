@@ -58,7 +58,6 @@ class MemoryLayout:
     enabled: bool
     dir: Path
     team_dir: Path | None
-    daily_log: bool
     source: LayoutSource
 
 
@@ -91,7 +90,7 @@ def _absolute_dir(raw: str) -> Path | None:
     return p if p.is_absolute() else None
 
 
-def resolve_layout(workdir: Path | str, *, enabled: bool = True, team: bool = False, daily_log: bool = False,
+def resolve_layout(workdir: Path | str, *, enabled: bool = True, team: bool = False,
                    env: Mapping[str, str] | None = None, project_env_names: Collection[str] = (),
                    trusted_dir: str = "", config_dir: Path | None = None) -> MemoryLayout:
     environ = os.environ if env is None else env
@@ -106,7 +105,7 @@ def resolve_layout(workdir: Path | str, *, enabled: bool = True, team: bool = Fa
         chosen = root / "projects" / sanitize_path_key(str(git_repo_root(workdir))) / "memory"
     mem_dir = Path(os.path.abspath(chosen))
     return MemoryLayout(enabled=enabled, dir=mem_dir, team_dir=mem_dir / TEAM_DIR_NAME if enabled and team else None,
-                        daily_log=enabled and daily_log, source=source)
+                        source=source)
 
 
 _ENCODED = re.compile(r"%(?:2e|2f|5c|00)", re.IGNORECASE)
@@ -378,11 +377,6 @@ _TEAM_TEXT = """\
 The folder `{team_dir}` holds memories shared with teammates; its index is `team/MEMORY.md`. Save to it only when the user asks you to share something with the team.
 Before you save a private feedback memory, check the team memory for a rule that conflicts with it. If one does, do not save the private memory silently; tell the user about the conflict."""
 
-_LOG_TEXT = """\
-## Daily log mode
-In this mode you only append notes to a log file under `{dir}` named `logs/YYYY/MM/YYYY-MM-DD.md`, using the date after `Today:` in <env>. Do not edit the topic files; a later consolidation step turns the logs into topic files."""
-
-
 def memory_prompt_section(layout: MemoryLayout, index_text: str) -> str:
     if not layout.enabled:
         return ""
@@ -400,8 +394,6 @@ def memory_prompt_section(layout: MemoryLayout, index_text: str) -> str:
     ]
     if layout.team_dir is not None:
         parts.append(_TEAM_TEXT.format(team_dir=layout.team_dir))
-    if layout.daily_log:
-        parts.append(_LOG_TEXT.format(dir=layout.dir))
     parts.append("## MEMORY.md (the index)\n" + (index_text if index_text.strip() else "(empty: nothing saved yet)"))
     parts.append("</memory>")
     return "\n\n".join(parts)

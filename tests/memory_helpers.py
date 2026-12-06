@@ -22,10 +22,10 @@ def keyword_pool() -> ModelPool:
     return ModelPool.single(_NoPick())
 
 
-def layout_at(directory: Path, *, enabled: bool = True, team: bool = False, daily_log: bool = False) -> MemoryLayout:
+def layout_at(directory: Path, *, enabled: bool = True, team: bool = False) -> MemoryLayout:
     """直接指定記憶資料夾的 layout（不經過 resolve_layout 的優先序）。"""
     d = Path(os.path.abspath(directory))
-    return MemoryLayout(enabled=enabled, dir=d, team_dir=d / "team" if team else None, daily_log=daily_log,
+    return MemoryLayout(enabled=enabled, dir=d, team_dir=d / "team" if team else None,
                         source="default")
 
 

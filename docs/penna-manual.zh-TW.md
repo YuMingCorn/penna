@@ -114,7 +114,6 @@ AGENT_CONTEXT_TOKENS=65536
 | `PENNA_DISABLE_AUTO_MEMORY` | 空 | 設為 `1`／`true` 就關掉自動記憶：系統提示沒有記憶段落、不挑選記憶、記憶資料夾不再免提示（預設開） |
 | `PENNA_MEMORY_PATH_OVERRIDE` | 絕對路徑 | 改放記憶資料夾的位置。只有你自己的環境變數或 `~/.penna/.env` 有效，專案裡的 `.env` 會被忽略 |
 | `AGENT_TEAM_MEMORY` | `false` | `true` 時多一個團隊記憶區（記憶資料夾下的 `team/`） |
-| `AGENT_MEMORY_DAILY_LOG` | `false` | `true` 時模型把當天的紀錄附加到 `logs/年/月/日期.md` |
 | `AGENT_TASK_LIST` | `default` | 任務清單名稱（`.agent/tasks/<名稱>/`） |
 | `AGENT_MODEL_PROFILE` | `auto` | 模型類型 `local`（開源／小模型）或 `frontier`（雲端前沿模型）；`auto` 依端點、金鑰與模型名稱判斷。下面標著「local／frontier 預設」的開關沒明確設定時，依模型類型取預設值 |
 | `AGENT_REPETITION_GUARD` | `true`／`false` | 偵測模型的重複迴圈輸出：第一次截掉重複的回覆，附上警告請模型重答；連續第二次才結束請求（local／frontier 預設） |

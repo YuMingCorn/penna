@@ -101,14 +101,14 @@ def chosen_dir(kind: str, root: str, label: str) -> str | None:
 
 @PROPS
 @given(env_kind=ENV_CHOICES, trusted_kind=TRUSTED_CHOICES, project_names=PROJECT_NAMES, enabled=st.booleans(),
-       team=st.booleans(), daily=st.booleans())
+       team=st.booleans())
 def test_the_memory_folder_comes_from_the_environment_or_the_trusted_setting_and_never_from_the_project(
-        env_kind, trusted_kind, project_names, enabled, team, daily):
+        env_kind, trusted_kind, project_names, enabled, team):
     with tempfile.TemporaryDirectory() as tmp:
         env_value = chosen_dir(env_kind, tmp, "from-env")
         trusted = chosen_dir(trusted_kind, tmp, "from-settings") or ""
         env = {} if env_value is None else {OVERRIDE_ENV: env_value}
-        layout = resolve_layout(tmp, enabled=enabled, team=team, daily_log=daily, env=env,
+        layout = resolve_layout(tmp, enabled=enabled, team=team, env=env,
                                 project_env_names=project_names, trusted_dir=trusted, config_dir=Path(tmp) / "cfg")
 
         def usable(raw: str | None) -> Path | None:
@@ -126,7 +126,6 @@ def test_the_memory_folder_comes_from_the_environment_or_the_trusted_setting_and
             assert Path(tmp, "cfg", "projects") in layout.dir.parents
         assert layout.enabled == enabled
         assert (layout.team_dir is not None) == (enabled and team)
-        assert layout.daily_log == (enabled and daily)
         assert layout.dir.is_absolute() and ".." not in layout.dir.parts
 
 
@@ -173,7 +172,7 @@ def documented_refusal(raw: str) -> bool:
 def test_a_memory_path_is_refused_when_it_has_a_documented_trick_and_otherwise_lands_inside_the_folder(candidate, absolute):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp) / "memory"
-        layout = MemoryLayout(enabled=True, dir=folder, team_dir=None, daily_log=False, source="env")
+        layout = MemoryLayout(enabled=True, dir=folder, team_dir=None, source="env")
         raw = os.path.join(tmp, candidate) if absolute else candidate
         try:
             result = validate_memory_path(raw, layout)
@@ -189,7 +188,7 @@ def test_a_memory_path_is_refused_when_it_has_a_documented_trick_and_otherwise_l
 def test_plain_relative_paths_are_accepted_and_a_sibling_folder_with_the_same_prefix_is_refused(segments, suffix, sibling):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp) / "memory"
-        layout = MemoryLayout(enabled=True, dir=folder, team_dir=None, daily_log=False, source="env")
+        layout = MemoryLayout(enabled=True, dir=folder, team_dir=None, source="env")
         name = "/".join(segments) + suffix
         if sibling:
             outside = os.path.join(tmp, "memory-evil", name)
@@ -237,7 +236,7 @@ def assert_index_rules(rows: list[str], team_rows: list[str] | None = None) -> N
         if team_rows is not None:
             (folder / "team" / INDEX_NAME).write_bytes(datas[1])
         layout = MemoryLayout(enabled=True, dir=folder, team_dir=folder / "team" if team_rows is not None else None,
-                              daily_log=False, source="env")
+                              source="env")
         text = load_index(layout)
     shown = text.split("\n") if text else []
     cut = bool(shown) and shown[-1] == INDEX_TRUNCATED
@@ -273,25 +272,25 @@ INDEX_TEXT = st.one_of(st.just(""), st.just("  \n"), st.text(alphabet="abc -[]()
 
 
 @PROPS
-@given(first=INDEX_TEXT, second=INDEX_TEXT, team=st.booleans(), daily=st.booleans(), name=SEGMENT)
-def test_the_memory_prompt_text_before_the_index_does_not_depend_on_the_index(first, second, team, daily, name):
+@given(first=INDEX_TEXT, second=INDEX_TEXT, team=st.booleans(), name=SEGMENT)
+def test_the_memory_prompt_text_before_the_index_does_not_depend_on_the_index(first, second, team, name):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp) / name
-        layout = MemoryLayout(enabled=True, dir=folder, team_dir=folder / "team" if team else None, daily_log=daily,
+        layout = MemoryLayout(enabled=True, dir=folder, team_dir=folder / "team" if team else None,
                               source="env")
         one, two = memory_prompt_section(layout, first), memory_prompt_section(layout, second)
     marker = "## MEMORY.md (the index)\n"
     assert one.partition(marker)[0] == two.partition(marker)[0] and marker in one
     assert one.endswith("\n\n</memory>") and str(folder) in one
     assert ("(empty: nothing saved yet)" in one) == (not first.strip())
-    assert ("team/MEMORY.md" in one) == team and ("logs/YYYY/MM" in one) == daily
+    assert ("team/MEMORY.md" in one) == team
 
 
 @PROPS
 @given(index=INDEX_TEXT)
 def test_a_disabled_memory_adds_nothing_to_the_prompt_and_reads_nothing(index):
     with tempfile.TemporaryDirectory() as tmp:
-        layout = MemoryLayout(enabled=False, dir=Path(tmp), team_dir=None, daily_log=False, source="env")
+        layout = MemoryLayout(enabled=False, dir=Path(tmp), team_dir=None, source="env")
         (Path(tmp) / INDEX_NAME).write_text("- [x](x.md)\n", encoding="utf-8")
         assert memory_prompt_section(layout, index) == "" and load_index(layout) == ""
 

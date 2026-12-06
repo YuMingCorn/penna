@@ -81,15 +81,15 @@ def test_tilde_paths_expand_to_the_home_folder_before_the_check(world, monkeypat
     home = tmp_path / "me"
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
-    layout = MemoryLayout(enabled=True, dir=home / "notes", team_dir=None, daily_log=False, source="env")
+    layout = MemoryLayout(enabled=True, dir=home / "notes", team_dir=None, source="env")
     assert verdict(work, layout, "Write", {"file_path": "~/notes/x.md", "content": "x"}) == "allow"
     assert verdict(work, layout, "Write", {"file_path": "~/other/x.md", "content": "x"}) == "ask"
 
 
-def test_the_team_folder_and_the_daily_log_are_inside_the_channel(world):
+def test_the_team_folder_is_inside_the_channel(world):
     work, _hidden, layout = world
-    full = MemoryLayout(enabled=True, dir=layout.dir, team_dir=layout.dir / "team", daily_log=True, source="default")
-    for rel in ("team/project_x.md", "logs/2026/12/2026-12-05.md", "MEMORY.md", "team/MEMORY.md"):
+    full = MemoryLayout(enabled=True, dir=layout.dir, team_dir=layout.dir / "team", source="default")
+    for rel in ("team/project_x.md", "MEMORY.md", "team/MEMORY.md"):
         assert verdict(work, full, "Write", {"file_path": str(layout.dir / rel), "content": "x"}) == "allow", rel
 
 
@@ -274,7 +274,7 @@ def test_bash_writes_under_the_config_dir_stay_guarded_so_always_allow_is_not_of
 # ---- 自己指定的位置（環境變數或設定檔）---------------------------------------------------------
 
 def _custom(dir_: Path, source: LayoutSource = "env") -> MemoryLayout:
-    return MemoryLayout(enabled=True, dir=dir_, team_dir=None, daily_log=False, source=source)
+    return MemoryLayout(enabled=True, dir=dir_, team_dir=None, source=source)
 
 
 def test_a_custom_folder_outside_everything_protected_gets_the_channel(world, tmp_path):
