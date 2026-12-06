@@ -366,7 +366,7 @@ MEMORY.md is loaded into every conversation."""
 _USE_TEXT = """\
 ## When to use memory
 Use it when a memory looks relevant, when the user refers to earlier work, and always when the user asks you to remember or recall something. If the user tells you to ignore memory, do not read or mention it.
-A memory is a fact from the day it was written. If a memory has an age warning, or names a file, function or flag, check it against the current code before you rely on it. If it conflicts with what you see now, trust what you see and update or delete the memory."""
+A memory is a fact from the day it was written. If a memory names a file, function or flag, check it against the current code before you rely on it. If it conflicts with what you see now, trust what you see and update or delete the memory."""
 
 _TEAM_TEXT = """\
 ## Team memory

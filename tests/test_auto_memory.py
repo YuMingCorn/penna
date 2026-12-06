@@ -459,7 +459,7 @@ def test_the_prompt_section_tells_the_model_where_how_and_what_to_save(mem):
         assert f"- {kind}:" in section
     for needle in ("**Why:**", "**How to apply:**", "absolute dates", "YYYY-MM-DD", "<type>_<topic>.md", "Do not edit MEMORY.md",
                    "MEMORY.md", "Secrets", "AGENTS.md", "Git history", "Debugging solutions",
-                   "age warning", "update it instead of creating a duplicate"):
+                   "check it against the current code", "update it instead of creating a duplicate"):
         assert needle in section, needle
     assert section.rstrip().endswith("</memory>") and "- [a](a.md) — hook" in section
     assert "Team memory" not in section and "Daily log" not in section
