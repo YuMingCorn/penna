@@ -115,7 +115,7 @@
 - 設定：`src/penna/context/config.py::Config` 與 `src/penna/context/config.py::CONFIG_SPECS`（`/config` 能改的鍵）；`src/penna/context/settings.py::Settings` 是三層 `settings.json` 合併後的結果。
 - 對話存檔：`src/penna/context/session.py::Session`。程式當掉後，`Session.load` 會切掉寫到一半的最後一行，並把沒完成的工具呼叫補上結果（`src/penna/context/session.py::Recovery`）。
 - 記憶：`src/penna/context/memory.py::resolve_layout` 決定記憶資料夾的位置。`memory_select` 開啟時（預設關閉，用 `AGENT_MEMORY_SELECT=1` 開啟），`src/penna/context/memory.py::select_relevant_memories` 在每次請求開始時挑出相關的記憶。
-- 壓縮：`src/penna/context/compact.py::CompactionConfig` 有兩個門檻。第 1 層 `clear_old_tool_outputs` 清除較舊的工具輸出；第 2 層 `summarize` 請模型摘要較早的對話。門檻的算法見「要改 X，先讀 Y」的壓縮那一列。
+- 壓縮：`src/penna/context/compact.py::CompactionConfig` 有兩個門檻。第 1 層 `clear_old_tool_outputs` 清除較舊的工具輸出；第 2 層 `summarize` 請模型摘要較早的對話。壓縮模型和主模型在同一個伺服器時，`src/penna/runtime/loop.py::_summary_on_main_prefix` 把摘要指示接在主對話下一次會送的請求後面（同樣的系統提示、訊息與工具清單），本機伺服器的前綴快取整段都吃得到；伺服器不同、整段放不進視窗或模型沒給出摘要時，退回不帶工具的冷請求。門檻的算法見「要改 X，先讀 Y」的壓縮那一列。
 - 系統提示：`src/penna/context/prompt.py::static_system_blocks`。
 - 專案說明與 Skill：`src/penna/context/project.py::ProjectContext`。
 
@@ -221,7 +221,7 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 | 改唯讀 Bash 指令的判斷 | `src/penna/permission/bash_policy.py::is_read_only_bash`。這個檔案由維護者鎖定，penna-lint 不掃描它（`scripts/penna_lint.py::SEALED_PATHS`） | `tests/test_prove_bash_policy.py`、`tests/test_bash_command_wrappers.py`、`tests/test_bash_opaque_commands.py` |
 | 新增推論引擎的差異處理 | `src/penna/model/dialect.py::EngineDialect`、`src/penna/model/dialect.py::DIALECTS`、`src/penna/model/dialect.py::parse_engine` | `tests/test_engine_dialect.py::test_every_field_is_set_differently_by_at_least_one_dialect`、`tests/test_engine_dialect.py::test_the_dialect_table_is_frozen`、`tests/test_props_model_engine.py` |
 | 改壓縮的門檻 | `src/penna/context/compact.py::CompactionConfig.for_window`、`src/penna/context/config.py::compaction_for`。清除點 = 視窗 × `compact_clear_ratio`（預設 0.5），摘要點 = 視窗 × `compact_threshold`（預設 0.8）；local 模型另外封頂在 64,000 與 100,000 token（`src/penna/context/config.py::PROFILE_REGISTRY`） | `tests/test_compact_thresholds.py::test_thresholds_by_window_and_profile`、`tests/test_prove_compact.py`、`tests/test_compact.py` |
-| 改壓縮的做法（清什麼、摘要什麼、保留什麼） | `src/penna/context/compact.py::clear_old_tool_outputs`、`src/penna/context/compact.py::summarize`、`src/penna/context/compact.py::select_recent_tail`、`src/penna/runtime/loop.py::compact_now` | `tests/test_compact.py`、`tests/test_compact_keep.py`、`tests/test_p0_compaction_memory.py` |
+| 改壓縮的做法（清什麼、摘要什麼、保留什麼） | `src/penna/context/compact.py::clear_old_tool_outputs`、`src/penna/context/compact.py::summarize`、`src/penna/context/compact.py::summarize_on_main_prefix`、`src/penna/context/compact.py::select_recent_tail`、`src/penna/runtime/loop.py::compact_now` | `tests/test_compact.py`、`tests/test_compact_keep.py`、`tests/test_p0_compaction_memory.py`、`tests/test_cache_safe_summary.py` |
 | 新增一個 hook 事件 | `src/penna/runtime/hooks.py::HOOK_EVENTS`、`src/penna/runtime/hooks.py::HookDispatcher`；觸發點在 `src/penna/runtime/executor.py` 與 `src/penna/runtime/loop.py` | `tests/test_hooks.py::test_six_events_three_configurable_types_and_four_executors`、`tests/test_hook_denied_output.py` |
 | 改 TUI 的狀態列 | `src/penna/cli/render.py::status_line`、`src/penna/cli/views.py::status_view`、`src/penna/cli/tui_state.py::AppState` | `tests/test_statusline.py`、`tests/test_screen.py`、`tests/terminal/` |
 | 改全螢幕的按鍵 | `src/penna/cli/keymap.py::add_prompt_bindings`、`src/penna/cli/screen.py::FullScreen` | `tests/test_keymap.py`、`tests/test_props_screen.py`、`tests/terminal/` |
