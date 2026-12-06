@@ -40,7 +40,22 @@ E = Keys.Escape
     ("\x1b[1089:1057:99;6u", Keys.ControlC),
     ("\x1b[99;5:1u", Keys.ControlC),                # 帶事件類型（按下）
     ("\x1b[99;9u", Keys.Ignore),                    # Super+C
-    ("\x1b[57399u", Keys.Ignore),                   # 小鍵盤 0（私用區碼位）
+    ("\x1b[57399u", "0"),                           # 小鍵盤 0（私用區碼位）
+    ("\x1b[57413u", "+"),
+    ("\x1b[57414u", Keys.ControlM),                 # 小鍵盤 Enter 送出
+    ("\x1b[57414;2u", Keys.ControlJ),               # Shift+小鍵盤 Enter 換行
+    ("\x1b[57414;3u", (Keys.Escape, Keys.ControlM)),
+    ("\x1b[57417u", Keys.Left),                     # Num Lock 關掉時的小鍵盤方向鍵
+    ("\x1b[57419u", Keys.Up),
+    ("\x1b[57421u", Keys.PageUp),
+    ("\x1b[57426u", Keys.Delete),
+    ("\x1b[57417;5u", Keys.ControlLeft),
+    ("\x1b[57417;2u", Keys.ShiftLeft),
+    ("\x1b[57423;6u", Keys.ControlShiftHome),
+    ("\x1b[57420;3u", (Keys.Escape, Keys.Down)),
+    ("\x1b[57399;129u", "0"),                       # 帶 Num Lock 旗標
+    ("\x1b[49:33;4u", (Keys.Escape, "!")),          # Alt+Shift+1：用旗標 4 帶來的按 Shift 字元
+    ("\x1b[97:65;4u", (Keys.Escape, "A")),
 ])
 def test_kitty_key_maps_csi_u_to_the_legacy_key(seq, key):
     assert kitty_key(seq) == key
@@ -86,3 +101,14 @@ async def test_csi_u_esc_interrupts_a_running_request(tmp_path):
         h.router.on_interrupt = lambda: hits.append(1) or True
         h.keys("\x1b[27u")
         await until(lambda: hits == [1])
+
+
+@pytest.mark.asyncio
+async def test_keypad_digits_arrows_and_enter_still_work_with_the_protocol_on(tmp_path):
+    async with Harness(tmp_path) as h:
+        h.keys("ab\x1b[57417u\x1b[57400u\x1b[57413u")   # 小鍵盤 ←、1、+
+        await until(lambda: h.screen.input_area.text == "a1+b")
+        h.keys("\x1b[1089::99;5u")                      # 俄文配置的 Ctrl+С 清掉草稿
+        await until(lambda: h.screen.input_area.text == "")
+        h.keys("ok\x1b[57414u")                         # 小鍵盤 Enter 送出
+        assert await asyncio.wait_for(h.router.next_prompt(), 5) == "ok"

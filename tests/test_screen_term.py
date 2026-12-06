@@ -489,3 +489,20 @@ async def test_penna_kitty_keys_0_never_turns_the_protocol_on(tmp_path):
     await until(lambda: s.screen.input_area.buffer.text == "x")
     await s.finish("close")
     assert KITTY_KEYS_ON not in s.term.data and KITTY_KEYS_OFF not in s.term.data
+
+
+@pytest.mark.asyncio
+async def test_ctrl_l_turns_kitty_keys_off_before_leaving_and_on_again_after(tmp_path, monkeypatch):
+    monkeypatch.setenv("PENNA_KITTY_KEYS", "1")
+    s = await Session(tmp_path).start()
+    await until(lambda: KITTY_KEYS_ON in s.term.data)
+    s.inp.send_text("\x0c")                            # Ctrl+L：離開再回到另一個螢幕
+    await until(lambda: s.term.data.count(KITTY_KEYS_ON) == 2)
+    first_leave = s.term.data.find(ALT_OFF)
+    assert s.term.data.find(KITTY_KEYS_OFF) < first_leave < s.term.data.rfind(KITTY_KEYS_ON)
+    s.inp.send_text("a\x1b[13;2ub")                    # Shift+Enter 在重畫之後仍然換行
+    await until(lambda: s.screen.input_area.buffer.text == "a\nb")
+    await s.finish("close")
+    assert s.term.data.count(KITTY_KEYS_ON) == s.term.data.count(KITTY_KEYS_OFF) == 2
+    assert s.term.data.rfind(KITTY_KEYS_OFF) < s.term.data.rfind(ALT_OFF)
+    assert_restored(s.term, sync=False)

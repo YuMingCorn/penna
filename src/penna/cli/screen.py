@@ -91,7 +91,7 @@ _INTERRUPTIBLE = frozenset({Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER}) 
 # 貼上超過這麼多行或字，輸入框裡收合成一行「[貼上的文字 #N，共 L 行]」，送出時換回原文
 PASTE_COLLAPSE_LINES = 10
 PASTE_COLLAPSE_CHARS = 1000
-PASTE_KEEP = 20                 # 最多記住幾段收合的貼上（↑ 叫回歷史時還能換回原文）
+PASTE_KEEP = 20                 # 最多記住幾段收合的貼上（↑ 收回排隊的訊息時再收合、送出時換回原文）
 # 第二次按下才生效的時限（秒）：離開要按兩次免得誤觸；Ctrl-X Ctrl-S 拆成兩次按鍵，因為 timeoutlen 只有 50 ms
 SECOND_PRESS_S = {"c-c": 2.0, "c-d": 0.8, "escape": 0.8, "c-x": 1.5}
 _MODE_PROMPT_COLORS = {
@@ -636,11 +636,14 @@ class FullScreen:
         renderer_reset = self.app.renderer.reset
 
         def reset_then_leave(*args: Any, **kwargs: Any) -> None:
-            """結束時 prompt_toolkit 呼叫 renderer.reset() 離開另一個螢幕。kitty 協定是在另一個螢幕上開的，
-            要在離開之前關掉：兩個螢幕的旗標堆疊各自獨立，離開之後才 pop 會 pop 到主螢幕的堆疊。"""
-            if self._kitty_on and self._exiting():
+            """renderer.reset() 會離開另一個螢幕（結束時，以及 Ctrl+L 的 clear()）。kitty 協定是在另一個螢幕上開的，
+            要在離開之前關掉：兩個螢幕的旗標堆疊各自獨立，離開之後才 pop 會 pop 到主螢幕的堆疊。
+            沒有要結束時（Ctrl+L），下一個畫面回到另一個螢幕後再開一次。"""
+            leaving = kwargs.get("leave_alternate_screen", True) and self.app.renderer._in_alternate_screen
+            if self._kitty_on and leaving:
                 self._kitty_on = False
                 self.output.write_raw(KITTY_KEYS_OFF)
+                self._kitty_pending = not self._exiting()
             renderer_reset(*args, **kwargs)
 
         setattr(self.app.renderer, "reset", reset_then_leave)

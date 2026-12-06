@@ -24,6 +24,13 @@ _KITTY_LOCKS = 64 | 128                 # Caps Lock、Num Lock：不影響按鍵
 # 在 prompt_toolkit 的表裡是 Enter，這裡改成換行（和 kitty 的 ESC[13;2u 一致）
 _LEGACY_OVERRIDES = {"\x1b[27;2;13~": "c-j"}
 _CTRL_PUNCT = {32: "c-@", 91: "escape", 92: "c-\\", 93: "c-]", 94: "c-^", 54: "c-^", 95: "c-_", 47: "c-_"}
+# 開了旗標 1 之後，小鍵盤「不產生文字」的鍵改送私用區碼位（規格的 functional key 表）：Enter 照一般 Enter，
+# 數字與運算符號照它的字元，方向鍵等照一般的導覽鍵（Num Lock 關掉時的方向鍵就是這些）。
+_KP_ENTER = 57414
+_KP_TEXT = {57399 + i: str(i) for i in range(10)} | {57409: ".", 57410: "/", 57411: "*", 57412: "-", 57413: "+",
+                                                     57415: "=", 57416: ","}
+_KP_NAV = {57417: "left", 57418: "right", 57419: "up", 57420: "down", 57421: "pageup", 57422: "pagedown",
+           57423: "home", 57424: "end", 57425: "insert", 57426: "delete"}
 
 
 def kitty_key(sequence: str) -> Any:
@@ -44,6 +51,16 @@ def kitty_key(sequence: str) -> Any:
         return Keys.Ignore                              # Super、Hyper、Meta：penna 沒有這類綁定
     shift, alt, ctrl = mods & _KITTY_SHIFT, mods & _KITTY_ALT, mods & _KITTY_CTRL
     key: Any
+    if code in _KP_NAV:
+        prefix = ("c-" if ctrl else "") + ("s-" if shift else "")
+        key = Keys(prefix + _KP_NAV[code])
+        return (Keys.Escape, key) if alt else key
+    if code == _KP_ENTER:
+        code = 13
+    elif code in _KP_TEXT:
+        if not (ctrl or alt):
+            return _KP_TEXT[code]
+        code = ord(_KP_TEXT[code])
     if code == 13:
         if alt:
             return (Keys.Escape, Keys.ControlM)
@@ -62,7 +79,10 @@ def kitty_key(sequence: str) -> Any:
         key = Keys(_CTRL_PUNCT[code])
     elif alt and not ctrl and 32 <= code < 127:
         ch = chr(code)
-        return (Keys.Escape, ch.upper() if shift else ch)
+        if shift:                                       # 旗標 4 帶了按 Shift 的字元就用它（Alt+Shift+1 是 Esc !）
+            shifted = int(m.group(2)) if m.group(2) else 0
+            ch = chr(shifted) if 32 <= shifted < 127 else ch.upper()
+        return (Keys.Escape, ch)
     else:
         return Keys.Ignore
     return (Keys.Escape, key) if alt else key
@@ -102,6 +122,7 @@ def install_vt_parser_guard() -> bool:
 
         parser = vp.Vt100Parser
         original = parser._get_match
+        original_call = parser._call_handler
         base_cache = vp._IsPrefixOfLongerMatchCache
         vp._IS_PREFIX_OF_LONGER_MATCH_CACHE
     except (ImportError, AttributeError) as exc:
@@ -131,9 +152,16 @@ def install_vt_parser_guard() -> bool:
             return Keys.Ignore
         return match
 
+    def _call_handler(self: Any, key: Any, insert_text: str) -> None:
+        # kitty_key 把小鍵盤的數字等鍵換成一般字元；prompt_toolkit 會把整段跳脫序列當成要插入的文字，這裡改成那個字元
+        if type(key) is str and len(key) == 1 and insert_text.startswith("\x1b["):
+            insert_text = key
+        original_call(self, key, insert_text)
+
     setattr(_get_match, "_penna_guard", True)
     vp._IS_PREFIX_OF_LONGER_MATCH_CACHE = _Cache()
     parser._get_match = _get_match
+    parser._call_handler = _call_handler
     _guard_installed = True
     return True
 
