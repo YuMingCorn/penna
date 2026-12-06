@@ -1,4 +1,6 @@
-"""記憶挑選開關 memory_select（PROFILE_REGISTRY 的一列：local True、frontier False、AGENT_MEMORY_SELECT）。
+"""記憶挑選開關 memory_select（PROFILE_REGISTRY 的一列：local False、frontier False、AGENT_MEMORY_SELECT）。
+
+本機模型也預設關：挑選請求的開頭跟主對話不同，伺服器的前綴快取幫不上忙，每輪要多等一次冷的提示處理（約 28 秒）。
 
 開著：每次請求前挑出相關記憶（有模型池就多打一次 classifier 角色的模型，沒有就關鍵字評分），內文放進 <selected-memories>。
 關掉：不挑、不打這一次模型、沒有 <selected-memories>、也沒有 MemorySelected 事件；
@@ -80,7 +82,7 @@ def _texts(messages: list[dict]) -> str:
 # ---- 一列登記表 -------------------------------------------------------------
 
 def test_memory_select_is_one_registry_row():
-    assert tuple(PROFILE_REGISTRY["memory_select"]) == (True, False, "AGENT_MEMORY_SELECT")
+    assert tuple(PROFILE_REGISTRY["memory_select"]) == (False, False, "AGENT_MEMORY_SELECT")
     assert Config.from_env().memory_select in (True, False)
 
 
@@ -163,8 +165,9 @@ def _request_row(session: Session) -> dict:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("env, expected", [(LOCAL_ENV, True), (FRONTIER_ENV, False),
+@pytest.mark.parametrize("env, expected", [(LOCAL_ENV, False), (FRONTIER_ENV, False),
                                            ({**FRONTIER_ENV, "AGENT_MEMORY_SELECT": "true"}, True),
+                                           ({**LOCAL_ENV, "AGENT_MEMORY_SELECT": "1"}, True),
                                            ({**LOCAL_ENV, "AGENT_MEMORY_SELECT": "0"}, False)])
 async def test_build_wires_the_switch_and_the_trace_records_it(tmp_path, monkeypatch, env, expected):
     _env(monkeypatch, tmp_path, env)
