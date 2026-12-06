@@ -63,7 +63,7 @@ notepad $HOME\.penna\.env
 | `update.exe` | `[來源]` 這次用的更新來源；`--check` 只檢查；`--force` 版本相同也重裝 |
 | `uninstall.exe` | `--dir <資料夾>` 指定安裝資料夾；`--purge` 一併刪除 `~/.penna`；`--yes` 不詢問 |
 
-`update.exe` 換檔中途失敗時，已換好的檔案會還原成舊版，這次才新加的檔案會被移開；有檔案沒能還原時，訊息會列出檔名，重新執行 `update.exe` 即可。
+`update.exe` 換檔中途失敗時，已換好的檔案會還原成舊版，這次才新加的檔案會被移開。有檔案沒能還原時，訊息會列出檔名，重新執行 `update.exe` 即可。
 
 `uninstall.exe` 只刪 penna 裝的檔案。資料夾裡沒有 `install.json` 時，它不刪任何檔案。
 

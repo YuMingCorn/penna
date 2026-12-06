@@ -252,7 +252,7 @@ penna 只實作 MCP 的工具部分，沒有實作 resources 與 prompts。
 
 | 子系統 | 做什麼 | 程式碼 |
 |---|---|---|
-| 模型 | 預設說 OpenAI 相容的 chat completions；節點設了 `provider` 時改打雲端原生 API（Anthropic Messages、Gemini `streamGenerateContent`、OpenAI Responses，在 `model/providers/`）。多節點模型池、角色分流（主 agent、子 agent、壓縮、分類器可以用不同節點）、備援與中途重送、斷路器、引擎差異表（vLLM、SGLang、Ollama、llama.cpp）、`<think>` 分離、重複輸出偵測 | `model/` |
+| 模型 | 預設說 OpenAI 相容的 chat completions。provider 設成 `anthropic`、`gemini` 或 `codex` 時，改打該家的原生 API（Anthropic Messages、Gemini `streamGenerateContent`、OpenAI Responses），程式在 `model/providers/`。多節點模型池、角色分流（主 agent、子 agent、壓縮、分類器可以用不同節點）、備援與中途重送、斷路器、引擎差異表（vLLM、SGLang、Ollama、llama.cpp）、`<think>` 分離、重複輸出偵測 | `model/` |
 | 介面 | 全螢幕終端機介面（預設）、行內介面（`--no-tui`）、瀏覽器介面（`penna web`）、`-p` 單次執行；Settings 頁、AskUser 表單、輸入歷史 | `cli/` |
 | 設定 | `.env` 與環境變數、三層 `settings.json`（使用者、專案、本機） | `context/config.py`、`context/settings.py` |
 | 執行紀錄 | 每次執行的完整 trace，預設放在 `~/.penna/projects/<專案路徑的代號>/traces/<run-id>/`（設定 `trace_dir` 為 `project` 時放在 `<工作目錄>/.penna/traces/`），用 `rg` 或 `jq` 查 | `runtime/trace.py` |
