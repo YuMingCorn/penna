@@ -240,9 +240,20 @@ def _link_targets(line: str) -> list[str]:
 
 
 def _index_entry(name: str, rel: str, description: str) -> str:
-    """一行索引：`- [name](link) — description`，連結經過 %XX 編碼（空白、括號），超過 INDEX_LINE_MAX 字時把描述截斷。"""
-    line = f"- [{name}]({quote(rel, safe='/')})" + (f" — {description}" if description else "")
-    return line if len(line) <= INDEX_LINE_MAX else line[:INDEX_LINE_MAX - 1].rstrip() + "…"
+    """一行索引：`- [name](link) — description`，連結經過 %XX 編碼（空白、括號），超過 INDEX_LINE_MAX 字時保留連結並截斷描述或名稱。"""
+    link = quote(rel, safe="/")
+    head = f"- [{name}]({link})"
+    if len(head) > INDEX_LINE_MAX:
+        avail = INDEX_LINE_MAX - len(link) - 7
+        short = (name[:avail].rstrip() + "…") if avail > 0 else "…"
+        return f"- [{short}]({link})"
+    if not description:
+        return head
+    line = f"{head} — {description}"
+    if len(line) <= INDEX_LINE_MAX:
+        return line
+    avail = INDEX_LINE_MAX - len(head) - 4
+    return f"{head} — {description[:avail].rstrip()}…" if avail > 0 else head
 
 
 def _write_atomically(path: Path, text: str) -> None:
