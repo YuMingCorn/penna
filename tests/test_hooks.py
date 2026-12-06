@@ -397,7 +397,7 @@ async def test_continue_false_becomes_stop_reason(tmp_path):
 @pytest.mark.asyncio
 async def test_before_tool_context_joins_in_registration_order(tmp_path):
     d = HookDispatcher(tmp_path)
-    python_hooks(d, "before_tool", "第一段", None, HookOutcome(additional_context="第二段"))
+    python_hooks(d, "before_tool", HookOutcome(additional_context="第一段"), None, HookOutcome(additional_context="第二段"))
     gate, _ = await d.before_tool(origin(tmp_path), "Bash", {})
     assert gate.context == "第一段\n第二段"
 
@@ -802,16 +802,73 @@ async def test_http_hook_errors_are_non_blocking(tmp_path):
 @pytest.mark.asyncio
 async def test_python_hook_return_values_and_errors(tmp_path):
     d = HookDispatcher(tmp_path)
-    d.add("before_tool", lambda p: "字串是額外上下文", name="string")
+    d.add("before_tool", lambda p: "字串是阻擋理由", name="string")
     d.add("before_tool", lambda p: 42, name="wrong-type")
     async def coroutine(p):
         return HookOutcome(permission_decision="ask", reason="async ok")
     d.add("before_tool", coroutine, name="async")
     gate, ran = await d.before_tool(origin(tmp_path), "Bash", {})
-    assert gate.context == "字串是額外上下文" and gate.verdict == "ask" and gate.reason == "async ok"
+    assert gate.blocked and gate.verdict == "deny" and gate.reason == "字串是阻擋理由"   # 阻擋勝過 async hook 的 ask
+    assert gate.context == ""
     by_name = {r.name: r for r in ran}
     assert "TypeError" in by_name["wrong-type"].error and by_name["wrong-type"].exit_code is None
     assert by_name["string"].exit_code == 0 and by_name["async"].exit_code == 0
+    assert by_name["string"].blocked and by_name["string"].reason == "字串是阻擋理由"
+
+
+@pytest.mark.asyncio
+async def test_python_hook_string_blocks_a_tool_call_like_exit2(tmp_path):
+    (tmp_path / "build").mkdir()
+    model = FakeModel(call("Bash", {"command": "rm -rf build"}), text("好，不刪"))
+    ctx, s = make(tmp_path, model, mode="bypass")
+    ctx.services.hooks.add("before_tool", lambda p: "不准刪 build", matcher="Bash")
+    events = await collect(query("清掉 build", ctx))
+    hr = of(events, ev.HookRan)[0]
+    assert hr.blocked and hr.reason == "不准刪 build"
+    res = of(events, ev.ToolResult)[0]
+    assert res.is_error and "不准刪 build" in res.content
+    assert (tmp_path / "build").is_dir()
+
+
+@pytest.mark.asyncio
+async def test_python_hook_string_on_stop_makes_the_model_continue_once_more(tmp_path):
+    model = FakeModel(text("做完了"), text("真的做完了"))
+    ctx, s = make(tmp_path, model)
+    asked = []
+
+    def stop(payload):
+        asked.append(payload["stop_hook_active"])
+        return "先跑測試" if len(asked) == 1 else ""
+
+    ctx.services.hooks.add("on_stop", stop)
+    events = await collect(query("x", ctx))
+    assert events[-1].final_text == "真的做完了" and asked == [False, True]
+    assert "先跑測試" in model.requests[1][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_python_hook_string_stays_extra_context_on_the_other_events(tmp_path):
+    d = HookDispatcher(tmp_path)
+    for event in ("after_tool", "after_edit", "on_error"):
+        d.add(event, lambda p, event=event: f"{event} 備註", name=event)
+    fb, _ = await d.after_call(origin(tmp_path), tool_name="Write", tool_input={}, content="boom", is_error=True,
+                               edited=False, turn=1)
+    assert fb.feedback == "after_tool 備註\non_error 備註"
+    ok, ran = await d.after_call(origin(tmp_path), tool_name="Write", tool_input={}, content="ok", is_error=False,
+                                 edited=True, turn=1)
+    assert ok.feedback == "after_tool 備註\nafter_edit 備註" and not any(r.blocked for r in ran)
+
+
+@pytest.mark.asyncio
+async def test_python_hook_empty_string_or_none_has_no_effect(tmp_path):
+    d = HookDispatcher(tmp_path)
+    for event in ("before_tool", "on_stop"):
+        d.add(event, lambda p: "", name="empty")
+        d.add(event, lambda p: None, name="none")
+    gate, ran = await d.before_tool(origin(tmp_path), "Bash", {})
+    assert gate == ToolGate() and not any(r.blocked for r in ran)
+    verdict, ran = await d.on_stop(origin(tmp_path), stop_hook_active=False, final_text="x")
+    assert verdict == StopVerdict("finish", "") and not any(r.blocked for r in ran)
 
 
 @pytest.mark.asyncio
