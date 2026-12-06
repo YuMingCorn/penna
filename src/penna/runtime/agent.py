@@ -385,7 +385,7 @@ class Agent:
         新對話與接續對話（adopt_session）、/clear、壓縮之後（loop._compact）、換權限模式／語言／助理類型（reconfigure）、
         專案上下文重讀（use_project）。工具登錄表多了或少了工具（MCP 連線、/mcp reconnect）也重組：
         工具名稱和凍結當下不同就算變了；ToolSearch 啟用延遲工具不算（登錄表的名單沒變），目錄照舊不縮短。"""
-        names = self.scope.tools.names()
+        names = sorted(self.scope.tools.names())   # 順序不算：/mcp reconnect 移除再加回同一批工具不必重組
         frozen = self._frozen_prompt
         if frozen is None or frozen[1] != names:
             frozen = self._frozen_prompt = (self._build_system_prompt_blocks(), names)

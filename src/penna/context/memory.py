@@ -7,7 +7,8 @@ import re
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote, unquote
 from typing import Any, Literal, cast, get_args
 
 from ..utils.json_text import loads_untrusted
@@ -33,7 +34,8 @@ INDEX_MAX_BYTES = 25 * 1024
 INDEX_LINE_MAX = 150            # penna 自動補上的一行索引最多幾個字
 MAX_KEY_CHARS = 100             # 專案鍵的長度上限，超過時截斷並加短雜湊（Windows 路徑上限 260）
 INDEX_TRUNCATED = (f"[Index truncated: it has more than {INDEX_MAX_LINES} lines or {INDEX_MAX_BYTES // 1024} KB. "
-                   "Merge or remove entries in MEMORY.md to shorten it.]")
+                   "Merge memory files that cover the same topic and delete memory files that are no longer true; "
+                   "penna then updates the index.]")
 
 
 class PathTraversalError(ValueError):
@@ -230,13 +232,32 @@ def _index_lines(path: Path, layout: MemoryLayout) -> tuple[list[str], bool]:
     return (lines[:-1] if over else lines), over
 
 
-_LINK = re.compile(r"\]\(\s*(?:\./)?([^)\s]+)\s*\)")
+_LINK = re.compile(r"\]\(\s*(?:<([^>]*)>|([^)\s]+))[^)]*\)")
 
 
-def _index_entry(name: str, link: str, description: str) -> str:
-    """一行索引：`- [name](link) — description`，超過 INDEX_LINE_MAX 字時把描述截斷並加「…」。"""
-    line = f"- [{name}]({link})" + (f" — {description}" if description else "")
+def _link_targets(line: str) -> list[str]:
+    """一行裡 Markdown 連結的目標，正規化成比對用的相對路徑：去掉 <>、./、#錨點，解開 %XX，小寫。"""
+    out = []
+    for m in _LINK.finditer(line):
+        target = unquote((m.group(1) if m.group(1) is not None else m.group(2)).split("#", 1)[0]).strip()
+        out.append(target.removeprefix("./").lower())
+    return out
+
+
+def _index_entry(name: str, rel: str, description: str) -> str:
+    """一行索引：`- [name](link) — description`，連結經過 %XX 編碼（空白、括號），超過 INDEX_LINE_MAX 字時把描述截斷。"""
+    line = f"- [{name}]({quote(rel, safe='/')})" + (f" — {description}" if description else "")
     return line if len(line) <= INDEX_LINE_MAX else line[:INDEX_LINE_MAX - 1].rstrip() + "…"
+
+
+def _write_atomically(path: Path, text: str) -> None:
+    """先寫同資料夾的暫存檔再換名：中途被中斷或兩個工作階段同時寫，不會留下半份檔案。"""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_bytes(text.encode("utf-8"))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def sync_index(layout: MemoryLayout) -> None:
@@ -254,29 +275,44 @@ def sync_index(layout: MemoryLayout) -> None:
         index = folder / INDEX_NAME
         try:
             validate_memory_path(index, layout)
-            text = index.read_text(encoding="utf-8-sig") if index.is_file() else ""
-        except (PathTraversalError, OSError):
-            continue
-        kept = [ln for ln in text.splitlines() if not _dead_entry(ln, folder, layout.dir)]
-        listed = {m.group(1) for ln in kept for m in _LINK.finditer(ln)}
+            raw = index.read_bytes() if index.is_file() else b""
+            text = raw.decode("utf-8-sig")
+        except (PathTraversalError, OSError, ValueError):
+            continue   # 讀不到或不是 UTF-8（例如 Bash 用 cp950 寫的）：不動它，只在提示裡照原樣顯示
+        old = text.splitlines()
+        kept = [ln for ln in old if not _dead_entry(ln, folder, layout.dir)]
+        listed = {t for ln in kept for t in _link_targets(ln)}
         missing = [h for h in sorted(mine, key=lambda h: (h.mtime, h.rel))
-                   if h.rel[len(prefix):] not in listed and h.rel not in listed]
+                   if h.rel[len(prefix):].lower() not in listed and h.rel.lower() not in listed]
         new = kept + [_index_entry(h.name, h.rel[len(prefix):], h.description) for h in missing]
-        if new == text.splitlines():
+        if new == old:
             continue
+        eol = "\r\n" if "\r\n" in text else "\n"
         try:
-            index.write_text("".join(ln + "\n" for ln in new), encoding="utf-8", newline="\n")
+            _write_atomically(index, "".join(ln + eol for ln in new))
         except OSError:
             continue
 
 
 def _dead_entry(line: str, folder: Path, root: Path) -> bool:
-    """清單行（- 開頭）連到一個 .md 檔，而它在這個資料夾和記憶資料夾裡都不存在。"""
+    """清單行（- 或 * 開頭）的每個連結都指向記憶資料夾裡的 .md 檔，而那些檔案都不存在。
+    指向外面的（..、絕對路徑、網址）一律不算，手寫的這類行永遠保留。"""
     if not line.lstrip().startswith(("- ", "* ")):
         return False
-    links = [m.group(1) for m in _LINK.finditer(line)]
-    return bool(links) and all(ln.lower().endswith(".md") and "://" not in ln
-                               and not (folder / ln).is_file() and not (root / ln).is_file() for ln in links)
+    targets = _link_targets(line)
+
+    def gone(t: str) -> bool:
+        p = PurePosixPath(t)
+        return (t.endswith(".md") and ":" not in t and not p.is_absolute() and ".." not in p.parts
+                and not (folder / t).is_file() and not (root / t).is_file())
+    return bool(targets) and all(gone(t) for t in targets)
+
+
+_TEAM_LINK = re.compile(r"\]\(\s*(<?)(?!team/|\.\./|/|[a-z][a-z0-9+.-]*:)")
+
+
+def _prefix_team(m: re.Match[str]) -> str:
+    return f"]({m.group(1)}{TEAM_DIR_NAME}/"
 
 
 def load_index(layout: MemoryLayout) -> str:
@@ -286,6 +322,8 @@ def load_index(layout: MemoryLayout) -> str:
     over = False
     for src in (layout.dir / INDEX_NAME, *((layout.team_dir / INDEX_NAME,) if layout.team_dir else ())):
         got, big = _index_lines(src, layout)
+        if src.parent != layout.dir:   # 團隊索引的連結相對於 team/：合併顯示時補上 team/，模型才讀得到正確的路徑
+            got = [_TEAM_LINK.sub(_prefix_team, ln) for ln in got]
         lines += got
         over = over or big
     shown: list[str] = []

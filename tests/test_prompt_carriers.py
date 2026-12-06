@@ -117,4 +117,4 @@ async def test_a_cut_memory_index_tells_the_model_how_to_shorten_it(tmp_path):
     (layout.dir / "MEMORY.md").write_text("\n".join(f"- [m{i}](m{i}.md) — x" for i in range(INDEX_MAX_LINES + 1)),
                                           encoding="utf-8")
     section = memory_prompt_section(layout, load_index(layout))
-    assert INDEX_TRUNCATED in section and "Merge or remove entries in MEMORY.md" in INDEX_TRUNCATED
+    assert INDEX_TRUNCATED in section and "delete memory files" in INDEX_TRUNCATED

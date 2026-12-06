@@ -90,3 +90,66 @@ def test_a_line_whose_memory_file_was_deleted_is_removed_and_other_lines_stay(tm
     sync_index(mem)
     assert (mem.dir / "MEMORY.md").read_text(encoding="utf-8") == \
         "# Index\n- [Keep](keep.md) — d\n- see https://example.com/x.md\n"
+
+
+def test_a_file_name_with_a_space_is_listed_once_however_often_the_index_is_synced(tmp_path):
+    mem = layout_at(tmp_path / "m")
+    write_md(mem.dir / "my topic.md", name="Sp", description="d", type="user")
+    for _ in range(3):
+        sync_index(mem)
+    assert (mem.dir / "MEMORY.md").read_text(encoding="utf-8") == "- [Sp](my%20topic.md) — d\n"
+
+
+def test_encoded_anchored_and_angle_bracket_links_count_as_listed_and_are_kept(tmp_path):
+    mem = layout_at(tmp_path / "m")
+    for stem in ("other file", "a", "b c"):
+        write_md(mem.dir / f"{stem}.md", name=stem, description="d", type="user")
+    hand = "- [Enc](other%20file.md) — hand\n- [anch](a.md#sec) — mine\n- [ang](<b c.md>) — angle\n"
+    (mem.dir / "MEMORY.md").write_text(hand, encoding="utf-8")
+    sync_index(mem)
+    assert (mem.dir / "MEMORY.md").read_text(encoding="utf-8") == hand
+
+
+def test_links_that_leave_the_memory_folder_are_never_removed(tmp_path):
+    mem = layout_at(tmp_path / "m")
+    hand = "- [ext](../README.md) — y\n- [abs](/etc/x.md) — z\n"
+    (mem.dir).mkdir(parents=True)
+    (mem.dir / "MEMORY.md").write_text(hand, encoding="utf-8")
+    sync_index(mem)
+    assert (mem.dir / "MEMORY.md").read_text(encoding="utf-8") == hand
+
+
+def test_an_index_that_is_not_utf8_is_left_alone_and_the_prompt_still_builds(tmp_path):
+    mem = layout_at(tmp_path / "m")
+    write_md(mem.dir / "a.md", name="A", description="d", type="user")
+    raw = b"- [x](a.md) \xff\xfe\n"
+    (mem.dir / "MEMORY.md").write_bytes(raw)
+    sync_index(mem)
+    assert (mem.dir / "MEMORY.md").read_bytes() == raw
+    assert "a.md" in load_index(mem)
+
+
+def test_crlf_line_endings_are_kept_when_a_line_is_added(tmp_path):
+    mem = layout_at(tmp_path / "m")
+    write_md(mem.dir / "a.md", name="A", description="d", type="user")
+    write_md(mem.dir / "b.md", name="B", description="e", type="user")
+    (mem.dir / "MEMORY.md").write_bytes(b"- [A](a.md) \xe2\x80\x94 d\r\n")
+    sync_index(mem)
+    assert (mem.dir / "MEMORY.md").read_bytes() == "- [A](a.md) — d\r\n- [B](b.md) — e\r\n".encode("utf-8")
+    assert not [p for p in mem.dir.iterdir() if p.name.startswith(".MEMORY")]   # 暫存檔已換名，沒有留下
+
+
+def test_the_combined_index_shows_team_links_from_the_memory_folder(tmp_path):
+    mem = layout_at(tmp_path / "m", team=True)
+    write_md(mem.dir / "team" / "t.md", name="T", description="d", type="user")
+    write_md(mem.dir / "p.md", name="P", description="e", type="user")
+    sync_index(mem)
+    shown = load_index(mem)
+    assert "- [P](p.md) — e" in shown and "- [T](team/t.md) — d" in shown
+    assert (mem.dir / "team" / "MEMORY.md").read_text(encoding="utf-8") == "- [T](t.md) — d\n"
+
+
+def test_the_truncation_notice_points_at_the_memory_files_not_the_index():
+    from penna.context.memory import INDEX_TRUNCATED
+
+    assert "entries in MEMORY.md" not in INDEX_TRUNCATED and "memory files" in INDEX_TRUNCATED
