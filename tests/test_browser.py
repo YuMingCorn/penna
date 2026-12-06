@@ -82,7 +82,7 @@ def test_always_allow_suggests_domain_rule(tmp_path):
     tool = ctx.scope.tools.get("Browser")
     assert [str(r) for r in ctx.services.permissions.suggest_rules(ctx.check_scope(), tool, {"action": "navigate", "url": "https://a.dev/x"})] \
         == ["Browser(domain:a.dev)"]
-    ctx.services.permissions.local_settings = tmp_path / ".agent/settings.local.json"
+    ctx.services.permissions.local_settings = tmp_path / ".penna/settings.local.json"
     assert ctx.services.permissions.persists(tool)
 
 
@@ -108,7 +108,7 @@ async def test_browser_flow_through_loop(tmp_path):
     assert "Hello 頁面" in res[2].content and "#go" in res[2].content
     assert ("type", "#q", "penna", True) in backend.log
     assert res[4].is_error and "click failed" in res[4].content and "Timeout" in res[4].content
-    assert (tmp_path / ".agent/screenshots/1.png").is_file()
+    assert (tmp_path / ".penna/screenshots/1.png").is_file()
     assert asked == ["navigate", "type", "click"]          # read / screenshot 不用問
     await ctx.services.aclose()
     assert backend.closed

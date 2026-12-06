@@ -218,8 +218,8 @@ async def test_cli_permission_prompt(tmp_path: Path):
 def test_cli_ensure_workspace_trust_interactive_paths(tmp_path: Path):
     from penna.permission.trust import Trust, TrustStore
 
-    (tmp_path / ".agent").mkdir()
-    (tmp_path / ".agent" / "settings.json").write_text(
+    (tmp_path / ".penna").mkdir()
+    (tmp_path / ".penna" / "settings.json").write_text(
         '{"hooks": {"on_stop": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}', encoding="utf-8")
     store = TrustStore(tmp_path / "trust.json")
     console = Console(record=True, width=100)

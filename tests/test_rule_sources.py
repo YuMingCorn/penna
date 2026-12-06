@@ -30,9 +30,9 @@ def write_settings(path: Path, permissions: dict) -> None:
 def layers(tmp_path):
     """三層設定檔：回傳 (工作目錄, home)。"""
     home, work = tmp_path / "home", tmp_path / "repo"
-    write_settings(home / ".agent/settings.json", {"allow": ["Read(docs/**)"], "deny": ["Bash(curl *)"]})
-    write_settings(work / ".agent/settings.json", {"allow": ["Bash(make)"], "ask": ["Write"], "deny": ["Edit(secrets/**)"]})
-    write_settings(work / ".agent/settings.local.json", {"allow": ["Bash(git status)"], "deny": ["WebFetch", "Bash(sudo *)"]})
+    write_settings(home / ".penna/settings.json", {"allow": ["Read(docs/**)"], "deny": ["Bash(curl *)"]})
+    write_settings(work / ".penna/settings.json", {"allow": ["Bash(make)"], "ask": ["Write"], "deny": ["Edit(secrets/**)"]})
+    write_settings(work / ".penna/settings.local.json", {"allow": ["Bash(git status)"], "deny": ["WebFetch", "Bash(sudo *)"]})
     return work, home
 
 

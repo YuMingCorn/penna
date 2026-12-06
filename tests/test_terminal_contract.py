@@ -20,6 +20,7 @@ import pytest
 from penna.context.session import Session
 from penna.runtime import events as ev
 from penna.tools.base import Tool, obj
+from penna.context.config import user_project_dir
 
 from .agent_factory import add_hook, make_agent, run_query
 from .fake import FakeModel, call, text
@@ -44,7 +45,7 @@ class _BoomModel:
 
 
 def _events_file(workdir: Path) -> Path:
-    files = sorted((workdir / ".agent" / "traces").glob("*/events.jsonl"))
+    files = sorted((user_project_dir(workdir) / "traces").glob("*/events.jsonl"))
     assert len(files) == 1, files
     return files[0]
 

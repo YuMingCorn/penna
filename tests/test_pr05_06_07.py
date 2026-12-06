@@ -59,8 +59,8 @@ class _DummyModel:
 async def test_pr05_mcp_manager_settings_and_cmd_mcp(tmp_path: Path):
     srv_py = tmp_path / "echo_mcp.py"
     srv_py.write_text(_ECHO_MCP_SCRIPT, encoding="utf-8")
-    (tmp_path / ".agent").mkdir()
-    (tmp_path / ".agent" / "mcp.json").write_text(json.dumps({
+    (tmp_path / ".penna").mkdir()
+    (tmp_path / ".penna" / "mcp.json").write_text(json.dumps({
         "mcpServers": {
             "echo": {"command": sys.executable, "args": [str(srv_py)]},
             "broken": {"command": "nonexistent_binary_xyz_12345"},
@@ -145,7 +145,7 @@ async def test_pr07_plan_artifact_prebuild_checkpoint_and_diff(tmp_path: Path):
     res_plan = await dispatch("/plan add helper", app)
     assert ctx.config.mode == "plan"
     assert res_plan.run_prompt
-    plan_file = tmp_path / ".agent" / "plans" / f"{sess.id}.md"
+    plan_file = tmp_path / ".penna" / "plans" / f"{sess.id}.md"
     assert plan_file.is_file()
 
     # Simulate assistant plan reply

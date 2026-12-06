@@ -285,7 +285,8 @@ def bench_system_prompt_first(params: dict) -> dict:
 
 def write_big_session(work: Path, turns: int, result_chars: int, children: int = 0) -> Path:
     rnd = random.Random(3)
-    path = work / ".agent" / "sessions" / "20261205-000000-abcdef.jsonl"
+    from penna.context.session import sessions_dir
+    path = sessions_dir(work) / "20261205-000000-abcdef.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
 
@@ -322,6 +323,7 @@ def write_big_session(work: Path, turns: int, result_chars: int, children: int =
 def bench_session_load(params: dict) -> dict:
     turns, chars = int(params.get("turns", 1500)), int(params.get("chars", 6000))
     work = Path(tempfile.mkdtemp(prefix="penna_ovh_"))
+    isolate_user_dirs(work)          # 對話存檔在使用者設定資料夾底下：指到暫存資料夾，結束時一起刪
     try:
         path = write_big_session(work, turns, chars, children=int(params.get("children", 0)))
         from penna.context.session import Session

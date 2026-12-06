@@ -373,7 +373,8 @@ def test_every_stop_reason_maps_to_exactly_one_terminal_and_unknown_ones_become_
 
 class StubSession:
     def __init__(self, root: Path) -> None:
-        self.persist, self.id, self.path = True, "run1", root / ".agent" / "sessions" / "run1.jsonl"
+        self.persist, self.id, self.path = True, "run1", root / "run1.jsonl"
+        self.workdir, self.traces_root = root, root / "traces"
 
 
 def open_trace(root: Path) -> tr.Trace:

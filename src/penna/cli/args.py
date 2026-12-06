@@ -25,7 +25,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         prog="penna", description="penna 本地 coding agent（在目前目錄工作）",
         epilog="子指令（不連線模型）：penna setup　penna config [list|get|set|reset] …　"
                "penna skills [名稱|add <來源> [名稱…]|remove <名稱>]　"
-               "penna web（在瀏覽器操作）")
+               "penna web（在瀏覽器操作）　penna trace export <目錄> -o out.jsonl（trace 轉訓練資料）")
     p.set_defaults(subcommand="")
     p.add_argument("--version", action="version", version=f"penna {__version__}")
     p.add_argument("--init", action="store_true", help="同 penna setup：建立使用者設定檔 ~/.penna/.env 後結束")

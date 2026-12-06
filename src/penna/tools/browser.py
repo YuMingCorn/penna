@@ -205,7 +205,7 @@ def browser_tool(session: BrowserSession) -> Tool:
             if action == "screenshot":
                 if not b.url:
                     return ToolOutput("Error: no page is open; use action=navigate first", True)
-                raw = args.get("path") or f".agent/screenshots/{next(session._shots)}.png"
+                raw = args.get("path") or f".penna/screenshots/{next(session._shots)}.png"
                 path = resolve_path(tctx.workdir, str(raw))
                 path.parent.mkdir(parents=True, exist_ok=True)
                 await b.screenshot(path)

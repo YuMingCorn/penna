@@ -128,7 +128,7 @@ def test_ensure_reuses_existing_branch_and_adds_agent_dir_to_exclude(tmp_path, m
     assert wt.created is True
     add = next(c for c in fake.calls if c[:2] == ("worktree", "add"))
     assert "-b" not in add and add[-1] == "agent/task-3"
-    assert exclude.read_text(encoding="utf-8").splitlines() == ["*.log", ".agent/"]
+    assert exclude.read_text(encoding="utf-8").splitlines() == ["*.log", ".penna/"]
 
 
 def test_ensure_does_not_duplicate_existing_exclude_entry(tmp_path, monkeypatch):
@@ -138,9 +138,9 @@ def test_ensure_does_not_duplicate_existing_exclude_entry(tmp_path, monkeypatch)
     monkeypatch.setattr(wt_mod.subprocess, "run", fake)
     exclude = tmp_path / ".git" / "info" / "exclude"
     exclude.parent.mkdir(parents=True)
-    exclude.write_text(".agent/\n", encoding="utf-8")
+    exclude.write_text(".penna/\n", encoding="utf-8")
     mgr.ensure("3")
-    assert exclude.read_text(encoding="utf-8") == ".agent/\n"
+    assert exclude.read_text(encoding="utf-8") == ".penna/\n"
 
 
 def test_non_git_directory_is_rejected_and_git_directory_detected(tmp_path, monkeypatch):
@@ -262,7 +262,7 @@ def test_list_returns_only_task_worktrees_under_agent_dir(tmp_path, monkeypatch)
     text = (
         f"worktree {tmp_path}\nHEAD a\nbranch refs/heads/main\n\n"
         + _registered_text(mgr.path_for("8"), "agent/task-8")
-        + _registered_text(tmp_path / ".agent" / "worktrees" / "other", "x")
+        + _registered_text(tmp_path / ".penna" / "worktrees" / "other", "x")
     )
     _install(monkeypatch, _repo_rules(tmp_path, text))
     found = mgr.list()

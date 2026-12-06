@@ -91,8 +91,7 @@ async def assert_clean_teardown(*, session: Session, baseline_tasks: set,
     assert not left, f"tasks left over after teardown: {sorted(map(repr, left))}"
 
     assert session.persist, "assert_clean_teardown needs a persisted session"
-    workdir = Path(session.path).parent.parent.parent
-    reloaded = Session.load(workdir, session.id)
+    reloaded = Session.load(session.workdir, session.id)
     assert_valid_history(reloaded.messages)
     assert _shape(reloaded.messages) == _shape(session.messages), \
         "reloaded session differs from the in-memory messages"

@@ -11,7 +11,8 @@ import pytest
 from penna.context.session import Session
 from penna.runtime import events as ev
 from penna.runtime.loop import query
-from penna.runtime.trace import Trace, _platform_label, traces_dir
+from penna.context.config import traces_root
+from penna.runtime.trace import Trace, _platform_label
 from penna.tools.base import MAX_OUTPUT, Tool, ToolOutput, limit_output, obj
 
 from .fake import FakeModel, call, text
@@ -28,7 +29,9 @@ def _big_tool() -> Tool:
 
 
 def _ctx(tmp_path, model, *tools: Tool) -> tuple[Agent, Session]:
-    ctx = make_agent(tmp_path, model, session=Session.create(tmp_path))
+    # trace_dir=project：trace 在 <專案>/.penna/traces，工具結果的路徑相對於工作目錄
+    session = Session.create(tmp_path, traces_root=traces_root(tmp_path, "project"))
+    ctx = make_agent(tmp_path, model, session=session)
     ctx.scope.tools.add(*tools)
     return ctx, ctx.scope.session
 
@@ -43,10 +46,10 @@ async def _run(gen) -> list:
 
 
 def test_limit_output_keeps_head_and_tail_and_names_the_file():
-    shown = limit_output(BIG + TAIL_MARK, 3000, ".agent/traces/r/outputs/000003-Big.txt")
+    shown = limit_output(BIG + TAIL_MARK, 3000, ".penna/traces/r/outputs/000003-Big.txt")
     assert len(shown) < 3200
     assert shown.startswith("line 00000") and shown.endswith(TAIL_MARK)
-    assert ".agent/traces/r/outputs/000003-Big.txt" in shown
+    assert ".penna/traces/r/outputs/000003-Big.txt" in shown
     assert limit_output("short", 3000, "x") == "short"
 
 
@@ -58,7 +61,7 @@ async def test_full_tool_output_is_saved_and_model_sees_head_tail_and_path(tmp_p
 
     result = next(e for e in events if isinstance(e, ev.ToolResult))
     assert result.exit_code == 1 and result.is_error and result.duration_s >= 0
-    assert result.output_path.startswith(".agent/traces/") and result.output_path.endswith("-Big.txt")
+    assert result.output_path.startswith(".penna/traces/") and result.output_path.endswith("-Big.txt")
     saved = (tmp_path / result.output_path).read_text(encoding="utf-8")
     assert saved == BIG + TAIL_MARK                                   # 完整、未截斷
     seen = model.requests[1][-1]["content"]                          # 第二輪模型看到的工具結果
@@ -71,9 +74,9 @@ async def test_trace_records_manifest_request_model_calls_prompts_and_events(tmp
     ctx, s = _ctx(tmp_path, model, _big_tool())
     await _run(query("run it", ctx))
 
-    root = traces_dir(tmp_path / ".agent") / s.id
+    root = s.traces_root / s.id
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["schema"] == 1 and manifest["run_id"] == s.id and manifest["session_file"] == str(s.path)
+    assert manifest["schema"] == 2 and manifest["run_id"] == s.id and manifest["session_file"] == str(s.path)
     assert len(manifest["harness_source_sha"]) == 12
     assert manifest["platform"] == _platform_label()
     assert (root.parent / ".gitignore").read_text(encoding="utf-8").splitlines()[-1] == "*"
@@ -149,7 +152,7 @@ async def test_cleared_tool_result_points_at_its_full_output_and_read_may_open_i
     read = default_tools().get("Read")
     for content in cleared:
         path = re.search(r"完整輸出存在 (\S+)，", content).group(1)
-        assert not Path(path).is_absolute() and path.startswith(".agent/traces/")
+        assert not Path(path).is_absolute() and path.startswith(".penna/traces/")
         assert (tmp_path / path).read_text(encoding="utf-8") == BIG + TAIL_MARK       # 指向它自己的完整輸出
         assert scoped_engine(tmp_path).check(read, {"file_path": path}).verdict == "allow"
 
@@ -241,10 +244,10 @@ def test_gitignore_problems_never_skip_resume_or_manifest(tmp_path, monkeypatch)
     assert again.record("note") == 4                                         # 序號照樣接續，沒有從 1 重來
     monkeypatch.undo()
 
-    mine = tmp_path / "other" / ".agent" / "traces" / ".gitignore"
+    mine = tmp_path / "other" / ".penna" / "traces" / ".gitignore"
     mine.parent.mkdir(parents=True)
     mine.write_text("mine\n", encoding="utf-8")
-    Trace.for_session(Session.create(tmp_path / "other"))
+    Trace.for_session(Session.create(tmp_path / "other", traces_root=traces_root(tmp_path / "other", "project")))
     assert mine.read_text(encoding="utf-8") == "mine\n"                     # 使用者自己的檔案不覆寫
 
 
@@ -272,7 +275,7 @@ async def test_session_without_persistence_has_no_trace(tmp_path):
     result = next(e for e in events if isinstance(e, ev.ToolResult))
     assert s.trace is None and result.output_path == ""
     assert "the full output was not saved" in result.content and result.content.endswith(TAIL_MARK)
-    assert not (tmp_path / ".agent").exists()
+    assert not (tmp_path / ".penna").exists()
 
 
 @pytest.mark.asyncio
@@ -288,7 +291,7 @@ async def test_subagent_events_are_written_once_into_the_parent_trace(tmp_path):
     child_results = [r for r in rows if r["type"] == "tool_result" and r["name"] == "Big"]
     assert len(child_results) == 1 and child_results[0]["agent"] != "lead"
     assert {r["agent"] for r in rows if r["type"] == "request"} == {"lead", child_results[0]["agent"]}
-    runs = [p.name for p in (tmp_path / ".agent" / "traces").iterdir() if p.is_dir()]
+    runs = [p.name for p in s.traces_root.iterdir() if p.is_dir()]
     assert runs == [s.id]                                              # 子 agent 沒有自己的 trace 目錄
 
 
@@ -356,13 +359,13 @@ async def test_bash_exit_code_is_a_structured_field(tmp_path):
 
 def test_directory_walks_skip_transcripts_and_traces_unless_pointed_at(tmp_path):
     from penna.tools.files import walk_files
-    for rel in (".agent/traces/r/outputs/1-Bash.txt", ".agent/sessions/s.jsonl", ".agent/skills/x/SKILL.md",
+    for rel in (".penna/traces/r/outputs/1-Bash.txt", ".penna/skills/x/SKILL.md",
                 "src/traces/keep.txt"):
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_text("x", encoding="utf-8")
     found = {Path(e.path).relative_to(tmp_path).as_posix() for e in walk_files(tmp_path, frozenset())}
-    assert found == {".agent/skills/x/SKILL.md", "src/traces/keep.txt"}
-    inside = {Path(e.path).name for e in walk_files(tmp_path / ".agent" / "traces", frozenset())}
+    assert found == {".penna/skills/x/SKILL.md", "src/traces/keep.txt"}
+    inside = {Path(e.path).name for e in walk_files(tmp_path / ".penna" / "traces", frozenset())}
     assert inside == {"1-Bash.txt"}
 
 

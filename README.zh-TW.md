@@ -145,7 +145,7 @@ Windows 上也可以執行 repo 根目錄的 `install.bat`：它用 uv 建置 wh
 
 ### 在 penna 裡設定模型 IP、API Key 與模型名稱
 
-啟動後輸入 `/settings` 指令即可切換，並寫入專案內的 `.agent/settings.local.json`（不會進 git）：
+啟動後輸入 `/settings` 指令即可切換，並寫入專案內的 `.penna/settings.local.json`（不會進 git）：
 
 ```text
 /settings ip 192.168.1.50:8080
@@ -158,7 +158,7 @@ Windows 上也可以執行 repo 根目錄的 `install.bat`：它用 uv 建置 wh
 
 ### 首次開啟專案的資料夾信任確認
 
-penna 會檢查專案的設定檔（`.agent/settings.json`、`.agent/settings.local.json`、`.agent/mcp.json`）與專案的 `.env`。只有帶著下列內容的資料夾才會詢問：
+penna 會檢查專案的設定檔（`.penna/settings.json`、`.penna/settings.local.json`、`.penna/mcp.json`）與專案的 `.env`。只有帶著下列內容的資料夾才會詢問：
 
 - 專案的 `command` 或 `http` hook，或編輯後檢查指令（`postEditChecks`）。
 - 專案的 MCP 伺服器。
@@ -173,7 +173,7 @@ penna 會檢查專案的設定檔（`.agent/settings.json`、`.agent/settings.lo
 2. 輸入 `2` 或 `s`：僅本次對話信任，不寫入磁碟。
 3. 輸入 `3` 或 `n`：不信任（預設）。penna 以受限模式繼續：略過上面那些專案項目，聊天、讀寫檔案、說明檔與 Skill 照常。
 
-非互動模式（`-p`、`penna web` 或 stdin 不是終端機）不詢問：直接以受限模式繼續，並在 stderr 印一次怎麼信任的說明，結束碼不受影響。要載入那些項目，請加上 `--trust` 或設定 `AGENT_TRUST=1`。信任清單不放在專案資料夾裡，所以 repo 夾帶的 `.agent/trust.json` 不會生效。
+非互動模式（`-p`、`penna web` 或 stdin 不是終端機）不詢問：直接以受限模式繼續，並在 stderr 印一次怎麼信任的說明，結束碼不受影響。要載入那些項目，請加上 `--trust` 或設定 `AGENT_TRUST=1`。信任清單不放在專案資料夾裡，所以 repo 夾帶的 `.penna/trust.json` 不會生效。
 
 ### 全螢幕介面與斜線指令
 

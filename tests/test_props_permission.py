@@ -38,17 +38,17 @@ HOME.mkdir()
 WORK = WD / "work"
 SEPARATORS = ["/", "\\"] if os.name == "nt" else ["/"]
 
-COMPONENTS = [".agent", ".git", ".penna", "worktrees", "plans", "skills", "memory", "sub", "src", "AGENTS.md", "agent.md",
+COMPONENTS = [".penna", ".git", ".penna", "worktrees", "plans", "skills", "memory", "sub", "src", "AGENTS.md", "agent.md",
               ".env", ".env.local", ".env.example", ".envrc", "notes.txt", "app.py", ".agentic", ".gitignore", ".github",
               "settings.local.json", "x"]
 
 
 def edit_protected(parts: list[str], ordinary_agent_dirs: tuple[str, ...] = ("worktrees", "plans")) -> bool:
     names = [p.lower() for p in parts]
-    if ".git" in names or ".penna" in names:
+    if ".git" in names:
         return True
     for i, name in enumerate(names):
-        if name == ".agent":
+        if name == ".penna":
             below = names[i + 1:]
             if len(below) <= 1 or below[0] not in ordinary_agent_dirs:
                 return True
@@ -61,18 +61,18 @@ def secret_env_name(name: str) -> bool:
 
 
 agent_structured = st.builds(
-    lambda prefix, below: [*prefix, ".agent", *below], st.lists(st.sampled_from(["sub", "src", "x"]), max_size=1),
+    lambda prefix, below: [*prefix, ".penna", *below], st.lists(st.sampled_from(["sub", "src", "x"]), max_size=1),
     st.lists(st.sampled_from(["worktrees", "plans", "skills", "memory", "x", "settings.local.json", "notes.txt", ".git", "AGENTS.md"]),
              max_size=3))
 
 
 ordinary_agent_structured = st.builds(
-    lambda prefix, folder, leaf: [*prefix, ".agent", folder, *leaf], st.lists(st.sampled_from(["sub", "src"]), max_size=1),
+    lambda prefix, folder, leaf: [*prefix, ".penna", folder, *leaf], st.lists(st.sampled_from(["sub", "src"]), max_size=1),
     st.sampled_from(["worktrees", "plans", "skills"]), st.lists(st.sampled_from(["task-1", "src", "app.py", "notes.txt"]), min_size=1, max_size=2))
 agent_new_folder_structured = st.builds(
-    lambda prefix, folder, leaf: [*prefix, ".agent", folder, leaf], st.lists(st.sampled_from(["sub", "src"]), max_size=1),
+    lambda prefix, folder, leaf: [*prefix, ".penna", folder, leaf], st.lists(st.sampled_from(["sub", "src"]), max_size=1),
     st.sampled_from(["memory", "sessions", "team-memory", "newdir", "x"]), st.sampled_from(["a.md", "x", "notes.txt"]))
-single_protected_name = st.sampled_from([".git", "AGENTS.md", "agent.md", ".env", ".env.local", ".agent", ".penna"]).map(lambda name: [name])
+single_protected_name = st.sampled_from([".git", "AGENTS.md", "agent.md", ".env", ".env.local", ".penna"]).map(lambda name: [name])
 nested_git_structured = st.builds(
     lambda folders, tail: [*folders, ".git", *tail], st.lists(st.sampled_from(["sub", "src", "x"]), min_size=1, max_size=2),
     st.lists(st.sampled_from(["hooks", "pre-commit", "config"]), max_size=2))
@@ -103,10 +103,11 @@ def spelled_paths(draw, components=None, exclude=(), max_parts=4, streams=True, 
     shown = []
     for name in parts:
         shown.append(draw(st.sampled_from([name, name.upper(), name.lower(), name.title()])) + draw(st.sampled_from(trailing)))
-    stream = draw(st.sampled_from(["", ":s", "::$DATA"])) if streams and len(shown) == 1 else ""
+    one_letter = len(parts) == 1 and len(parts[0]) == 1   # Windows 把 x:s 讀成 X 槽的相對路徑，不是資料流
+    stream = draw(st.sampled_from(["", ":s", "::$DATA"])) if streams and len(shown) == 1 and not one_letter else ""
     prefix = "" if stream else draw(st.sampled_from(["", "./", "x/../", "sub/../"]))
     if draw(st.booleans()) and len(shown) > 1:
-        after_agent = [i + 1 for i, name in enumerate(parts[:-1]) if name == ".agent"]
+        after_agent = [i + 1 for i, name in enumerate(parts[:-1]) if name == ".penna"]
         at = draw(st.sampled_from(after_agent)) if after_agent and draw(st.booleans()) else draw(st.integers(1, len(shown) - 1))
         shown.insert(at, draw(st.sampled_from(["worktrees", "plans", "skills", "sub", "zz"])) + "/..")
     shown[-1] += stream
@@ -191,7 +192,7 @@ def test_files_above_the_folder_in_the_repo_or_in_the_home_keep_their_protection
         path, protected, work = str(REPO) + os.sep + shown, edit_protected(parts), SUBDIR
     else:
         path = ("~/" + shown) if tilde else str(HOME) + os.sep + shown
-        protected, work = parts[0].lower() in (".agent", ".penna"), WORK
+        protected, work = parts[0].lower() == ".penna", WORK
     with mock.patch.dict(os.environ, {"HOME": str(HOME), "USERPROFILE": str(HOME)}):
         verdict, calls = classifier_calls(scoped_engine(work, "auto"), tool, edit_args(tool_name, path))
     assert (verdict, calls) == (("ask", 0) if protected else ("allow", 1)), path
@@ -199,7 +200,7 @@ def test_files_above_the_folder_in_the_repo_or_in_the_home_keep_their_protection
 
 @PROPS
 @given(spelled_paths(components=[".env", ".env.local", ".env.production", ".env.example", ".env.sample", ".env.template",
-                                 ".envrc", "env", "x.env", ".environment", ".env.example.bak", "notes.txt", ".agent", "sub"],
+                                 ".envrc", "env", "x.env", ".environment", ".env.example.bak", "notes.txt", ".penna", "sub"],
                      max_parts=2),
        st.sampled_from(["Read", "Grep", "Bash"]), st.booleans())
 def test_reading_a_secret_env_file_always_asks_and_never_reaches_the_classifier(drawn, tool_name, absolute_path):
@@ -241,9 +242,9 @@ def test_bash_writes_to_a_protected_file_never_get_an_always_rule_or_the_classif
     assert (verdict, calls) == (("ask", 0) if protected else ("allow", 1)), command
 
 
-DETOUR_TARGETS = [(".agent/settings.json", True), (".agent/x", True), (".git/hooks/pre-commit", True), ("sub/AGENTS.md", True),
-                  (".agent/memory/a.md", True), ("src/app.py", False), (".agent/worktrees/t/a.py", False),
-                  (".agent/plans/p.md", False), (".agent/skills/s/run.py", False)]
+DETOUR_TARGETS = [(".penna/settings.json", True), (".penna/x", True), (".git/hooks/pre-commit", True), ("sub/AGENTS.md", True),
+                  (".penna/memory/a.md", True), ("src/app.py", False), (".penna/worktrees/t/a.py", False),
+                  (".penna/plans/p.md", False), (".penna/skills/s/run.py", False)]
 
 
 @PROPS
@@ -331,13 +332,13 @@ ORDINARY_CALLS = [("Bash", {"command": "npm run build"}), ("Bash", {"command": "
                   ("Edit", {"file_path": "src/app.py", "old_string": "a", "new_string": "b"}),
                   ("WebFetch", {"url": "https://example.com/a"})]
 GUARDED_CALLS = [("Write", {"file_path": ".git/hooks/pre-commit", "content": "x"}),
-                 ("Write", {"file_path": ".agent/settings.json", "content": "x"}),
+                 ("Write", {"file_path": ".penna/settings.json", "content": "x"}),
                  ("Write", {"file_path": "AGENTS.md", "content": "x"}), ("Write", {"file_path": ".env", "content": "x"}),
                  ("Write", {"file_path": "sub/.git/config", "content": "x"}),
                  ("Write", {"file_path": "../outside.txt", "content": "x"}),
                  ("Edit", {"file_path": "../outside.txt", "old_string": "a", "new_string": "b"}),
                  ("Read", {"file_path": ".env"}), ("Bash", {"command": "cat .env"}),
-                 ("Bash", {"command": "cp a.txt .agent/settings.json"}), ("Bash", {"command": "echo x > .git/hooks/x"})]
+                 ("Bash", {"command": "cp a.txt .penna/settings.json"}), ("Bash", {"command": "echo x > .git/hooks/x"})]
 
 
 def verdict_of(engine, call) -> str:
@@ -419,7 +420,7 @@ def test_a_search_pattern_that_climbs_out_of_the_memory_folder_loses_the_prompt_
     assert memory_verdict(LAYOUT, tool, args, mode) == ("ask" if climbs_out(*values) else "allow")
 
 
-UNTRUSTED_ROOTS = [".agent/mem", ".git/mem", "sub/.git/mem", ".agent"]
+UNTRUSTED_ROOTS = [".penna/mem", ".git/mem", "sub/.git/mem", ".penna"]
 BAD_TAILS = ["x.md", "sub/../x.md", "..", "../x.md", "a/b/../../x.md", "x.md:stream", "...", "con", "x.md."]
 
 

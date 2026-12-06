@@ -19,8 +19,8 @@ def decide(tmp_path, command: str, mode: str = "default", session_allow=()):
     "cat ENV~1",
     "type .\\ENV~1",
     "cat ENV~1.LOC",
-    "cat AGENT~1/SETTIN~1.JSO",
-    "head -c 100 agent~1/settin~1.jso",
+    "cat PENNA~1/SETTIN~1.JSO",
+    "head -c 100 penna~1/settin~1.jso",
 ])
 def test_reading_a_secrets_file_by_its_short_name_asks(tmp_path, command):
     _, decision = decide(tmp_path, command)
@@ -29,10 +29,10 @@ def test_reading_a_secrets_file_by_its_short_name_asks(tmp_path, command):
 
 
 @pytest.mark.parametrize("command", [
-    "echo x > AGENT~1/settings.json",
+    "echo x > PENNA~1/settings.json",
     "echo x > GIT~1/hooks/pre-commit",
     "echo x > PENNA~1/trust.json",
-    "cp evil.json AGENT~1/hooks.json",
+    "cp evil.json PENNA~1/hooks.json",
 ])
 def test_a_remembered_rule_does_not_cover_writing_a_protected_folder_by_its_short_name(tmp_path, command):
     engine, decision = decide(tmp_path, command, session_allow=["echo:*", "cp:*"])

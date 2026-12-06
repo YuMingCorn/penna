@@ -27,8 +27,8 @@ def _console() -> tuple[Console, io.StringIO]:
 def _risky_project(root, name="repo"):
     """一個帶 shell hook 的專案資料夾（打開它會自動執行指令）。"""
     project = root / name
-    (project / ".agent").mkdir(parents=True)
-    (project / ".agent" / "settings.json").write_text(json.dumps(
+    (project / ".penna").mkdir(parents=True)
+    (project / ".penna" / "settings.json").write_text(json.dumps(
         {"hooks": {"on_stop": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}), encoding="utf-8")
     return project
 
@@ -45,7 +45,7 @@ def test_trust_store_lives_in_the_user_config_dir_not_the_project(tmp_path, monk
 
     assert store.trust(project)
     assert store.path.is_file()
-    assert not (project / ".agent").exists()   # 專案資料夾裡什麼都不寫
+    assert not (project / ".penna").exists()   # 專案資料夾裡什麼都不寫
 
     reloaded = TrustStore.load()
     assert reloaded.is_trusted(project)
@@ -70,10 +70,10 @@ def test_trust_store_follows_penna_home(tmp_path, monkeypatch):
 
 
 def test_a_repo_that_ships_its_own_trust_json_is_not_trusted(tmp_path, monkeypatch):
-    """惡意 repo 把 .agent/trust.json 提交進版控，列出自己的路徑（含 normalize_dir 的寫法）：完全不讀，所以不會通過。"""
+    """惡意 repo 把 .penna/trust.json 提交進版控，列出自己的路徑（含 normalize_dir 的寫法）：完全不讀，所以不會通過。"""
     monkeypatch.delenv("AGENT_TRUST", raising=False)
     repo = _risky_project(tmp_path)
-    for rel in (".agent/trust.json", "trust.json"):
+    for rel in (".penna/trust.json", "trust.json"):
         (repo / rel).write_text(json.dumps({"version": 1, "trusted": [normalize_dir(repo), str(repo.resolve())]}),
                                 encoding="utf-8")
     assert not TrustStore.load().is_trusted(repo)
@@ -111,9 +111,9 @@ def test_a_corrupt_trust_file_trusts_nothing_and_can_be_rewritten(tmp_path):
 def test_only_launch_risks_count_instructions_skills_and_plain_env_do_not(tmp_path):
     """說明檔、Skill、沒有端點變數的 .env、不改端點的設定檔，都不執行程式也不改請求去向：沒有風險、不詢問。"""
     (tmp_path / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
-    (tmp_path / ".agent" / "skills" / "demo").mkdir(parents=True)
-    (tmp_path / ".agent" / "skills" / "demo" / "SKILL.md").write_text("---\nname: demo\ndescription: x\n---\n", encoding="utf-8")
-    (tmp_path / ".agent" / "settings.json").write_text(json.dumps({"permissions": {"deny": ["Bash(rm:*)"]}}), encoding="utf-8")
+    (tmp_path / ".penna" / "skills" / "demo").mkdir(parents=True)
+    (tmp_path / ".penna" / "skills" / "demo" / "SKILL.md").write_text("---\nname: demo\ndescription: x\n---\n", encoding="utf-8")
+    (tmp_path / ".penna" / "settings.json").write_text(json.dumps({"permissions": {"deny": ["Bash(rm:*)"]}}), encoding="utf-8")
     cwd = tmp_path / "cwd"
     cwd.mkdir()
     (cwd / ".env").write_text("AGENT_MODE=default\n", encoding="utf-8")

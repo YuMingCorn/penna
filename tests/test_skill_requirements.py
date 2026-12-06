@@ -25,7 +25,7 @@ def current_platform() -> str:
 
 
 def _skill(root: Path, folder: str, desc: str, extra: str = "", body: str = "內文", name: str | None = None) -> Path:
-    d = root / ".agent" / "skills" / folder
+    d = root / ".penna" / "skills" / folder
     d.mkdir(parents=True, exist_ok=True)
     md = d / "SKILL.md"
     md.write_text(f"---\nname: {name or folder}\ndescription: {desc}\n{extra}---\n\n{body}", encoding="utf-8")

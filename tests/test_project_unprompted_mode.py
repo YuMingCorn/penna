@@ -18,7 +18,7 @@ def write_json(path: Path, data: dict) -> None:
 
 def project_with(tmp_path: Path, settings: dict, name: str = "settings.json") -> Path:
     project = tmp_path / "project"
-    write_json(project / ".agent" / name, settings)
+    write_json(project / ".penna" / name, settings)
     return project
 
 
@@ -72,7 +72,7 @@ def test_a_project_may_pick_a_mode_that_still_asks_or_blocks_writes(tmp_path, mo
 def test_the_user_settings_file_may_pick_a_mode_that_stops_asking(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
-    write_json(tmp_path / "home" / ".agent" / "settings.json", {"permissions": {"defaultMode": "dontAsk"}})
+    write_json(tmp_path / "home" / ".penna" / "settings.json", {"permissions": {"defaultMode": "dontAsk"}})
 
     settings = load(project, tmp_path, restrict=True)
 

@@ -14,7 +14,7 @@ from typing import Any, Literal, cast, get_args
 from ..utils.gitroot import git_repo_root
 from ..utils.json_text import loads_untrusted
 from .compact import shorten_message
-from .config import user_config_dir
+from .config import sanitize_path_key, user_config_dir
 from .frontmatter import parse_simple_frontmatter, strip_frontmatter
 
 MemoryType = Literal["user", "feedback", "project", "reference"]
@@ -40,7 +40,6 @@ INDEX_LINE_MAX = 150            # penna 自動補上的一行索引最多幾個�
 # 中文約一字一 token，最壞要多等一百秒上下，英文約三分之一。最多選 5 則，平均每則還有 2,400 字。
 RECALL_MAX_CHARS = 12_000
 RECALL_MIN_CUT_CHARS = 500      # 剩下的額度少於這個數字就不硬塞一小截，改成只列路徑
-MAX_KEY_CHARS = 100             # 專案鍵的長度上限，超過時截斷並加短雜湊（Windows 路徑上限 260）
 INDEX_TRUNCATED = (f"[Index truncated: it has more than {INDEX_MAX_LINES} lines or {INDEX_MAX_BYTES // 1024} KB. "
                    "Merge memory files that cover the same topic and delete memory files that are no longer true; "
                    "penna then updates the index.]")
@@ -74,17 +73,6 @@ def is_auto_memory_enabled(config: Any = None, env: Mapping[str, str] | None = N
     if environ.get(DISABLE_ENV, "").strip().lower() in TRUE_WORDS:
         return False
     return bool(getattr(config, "auto_memory", True))
-
-
-def sanitize_path_key(path: str) -> str:
-    if not path.strip() or "\0" in path:
-        raise ValueError("path key must be a non-empty string without NUL")
-    key = re.sub(r"[^A-Za-z0-9_-]", "-", path)
-    lossy = re.search(r"[^A-Za-z0-9_\-\\/:.]", path) is not None
-    if lossy or len(key) > MAX_KEY_CHARS:
-        digest = hashlib.sha256(path.encode("utf-8")).hexdigest()[:8]
-        key = f"{key[:MAX_KEY_CHARS - 9]}-{digest}"
-    return key
 
 
 def _absolute_dir(raw: str) -> Path | None:

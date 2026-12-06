@@ -21,7 +21,7 @@ from penna.context.session import Session
 from penna.model.pool import ModelPool
 from penna.runtime import events as ev
 from penna.runtime.loop import query
-from penna.runtime.trace import traces_dir
+from penna.context.config import user_project_dir
 
 from .fake import FakeModel, call, text
 from .test_commands import make_app
@@ -62,7 +62,7 @@ def _session_events(session: Session, type_: str) -> list[dict]:
 
 
 def _trace_rows(workdir: Path, session_id: str) -> list[dict]:
-    path = traces_dir(workdir / ".agent") / session_id.split(".")[0] / "events.jsonl"
+    path = user_project_dir(workdir) / "traces" / session_id.split(".")[0] / "events.jsonl"
     return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
 
 

@@ -106,7 +106,7 @@ async def test_model_stream_rate_limit_bad_request_and_flush(monkeypatch):
 # ---- permissions.py -> >=96% L / >=93% B ----
 
 def test_permissions_additional_branches(tmp_path: Path):
-    eng = scoped_engine(tmp_path, "default", local_settings=tmp_path / ".agent" / "settings.local.json")
+    eng = scoped_engine(tmp_path, "default", local_settings=tmp_path / ".penna" / "settings.local.json")
     # Empty/whitespace rule ignored, patternless rule matches all calls of that tool
     assert parse_rule("Read").tool == "Read"
     assert str(parse_rule("Bash(git *)")) == "Bash(git *)"

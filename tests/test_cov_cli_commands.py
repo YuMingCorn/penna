@@ -777,7 +777,7 @@ async def test_plan_then_build_round_trip(tmp_path):
     res = await dispatch("/plan 重構 cli", app)
     assert app.agent.config.mode == "plan"
     assert "重構 cli" in res.run_prompt and "/build" in res.run_prompt
-    plan_file = tmp_path / ".agent" / "plans" / f"{app.agent.scope.session.id}.md"
+    plan_file = tmp_path / ".penna" / "plans" / f"{app.agent.scope.session.id}.md"
     assert plan_file.is_file()
 
     app.agent.scope.session.append({"role": "assistant", "content": "1. 改 cli.py\n2. 跑測試"})
@@ -1029,6 +1029,7 @@ def isolated_env(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("PENNA_HOME", str(home / ".penna"))   # 使用者設定資料夾就是這個家目錄的 ~/.penna
     monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     for k in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL", "AGENT_MODE", "AGENT_CLASSIFIER_MODEL",
               "AGENT_TRUST", "AGENT_WORKDIR", "AGENT_CONTEXT_TOKENS", "AGENT_TUI"):
@@ -1045,8 +1046,8 @@ def _console():
 
 def test_build_cli_overrides_beat_settings_and_nodes(isolated_env):
     work = isolated_env
-    (work / ".agent").mkdir()
-    (work / ".agent" / "settings.json").write_text(json.dumps({
+    (work / ".penna").mkdir()
+    (work / ".penna" / "settings.json").write_text(json.dumps({
         "model": {"base_url": "10.0.0.1:8000", "api_key": "file-key", "name": "file-model",
                   "context_tokens": 50_000},
         "permissions": {"defaultMode": "acceptEdits", "allow": ["Bash(git *)"]},
@@ -1074,8 +1075,8 @@ def test_build_cli_overrides_beat_settings_and_nodes(isolated_env):
 def test_build_model_nodes_routing_and_separate_classifier(isolated_env, monkeypatch):
     work = isolated_env
     monkeypatch.setenv("AGENT_CLASSIFIER_MODEL", "judge-model")
-    (work / ".agent").mkdir()
-    (work / ".agent" / "settings.json").write_text(json.dumps({
+    (work / ".penna").mkdir()
+    (work / ".penna" / "settings.json").write_text(json.dumps({
         "models": {"nodes": {"big": {"url": "10.0.0.2:8000", "model": "big-m", "tier": "primary",
                                      "context_tokens": 64000},
                              "nourl": {"model": "x"}},
@@ -1107,13 +1108,13 @@ def test_build_resume_and_continue(isolated_env):
 
 def test_build_reports_bad_hooks_and_settings_errors(isolated_env):
     work = isolated_env
-    (work / ".agent").mkdir()
-    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"NotAnEvent": []}}), encoding="utf-8")
+    (work / ".penna").mkdir()
+    (work / ".penna" / "settings.json").write_text(json.dumps({"hooks": {"NotAnEvent": []}}), encoding="utf-8")
     console = _console()
     build(parse_args(["--workdir", str(work)]), console)
     assert "hook 設定錯誤" in console.file.getvalue()
 
-    (work / ".agent" / "settings.json").write_text("{ broken json", encoding="utf-8")
+    (work / ".penna" / "settings.json").write_text("{ broken json", encoding="utf-8")
     console = _console()
     build(parse_args(["--workdir", str(work)]), console)
     assert "設定檔讀取失敗" in console.file.getvalue()
@@ -1122,8 +1123,8 @@ def test_build_reports_bad_hooks_and_settings_errors(isolated_env):
 def test_trust_gate_non_interactive_restricted_vs_flag(isolated_env, monkeypatch):
     work = isolated_env
     assert ensure_workspace_trust(work, _console(), interactive=False).trust is Trust.OPEN   # 沒有風險：不用旗標
-    (work / ".agent").mkdir()
-    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"on_stop": [
+    (work / ".penna").mkdir()
+    (work / ".penna" / "settings.json").write_text(json.dumps({"hooks": {"on_stop": [
         {"hooks": [{"type": "command", "command": "echo hi"}]}]}}), encoding="utf-8")
     console = _console()
     assert ensure_workspace_trust(work, console, interactive=False).trust is Trust.RESTRICTED
@@ -1187,8 +1188,8 @@ async def test_single_shot_untrusted_folder_runs_restricted_instead_of_exiting(i
     work = isolated_env
     script = work.parent / "block.py"
     script.write_text("import sys\nsys.stderr.write('不准')\nsys.exit(2)\n", encoding="utf-8")
-    (work / ".agent").mkdir()
-    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"on_stop": [
+    (work / ".penna").mkdir()
+    (work / ".penna" / "settings.json").write_text(json.dumps({"hooks": {"on_stop": [
         {"hooks": [{"type": "command", "command": f'"{sys.executable}" "{script}"'}]}]}}), encoding="utf-8")
     code, hits = await _amain_with_stub(work, {("POST", "/v1/chat/completions"): (200, _sse("好的"))})
     assert code == 0
@@ -1219,8 +1220,8 @@ async def test_single_shot_exit_1_when_a_hook_stops_the_request(isolated_env):
     work = isolated_env
     script = work.parent / "stop.py"
     script.write_text("import json\nprint(json.dumps({'continue': False, 'stopReason': 'enough'}))\n", encoding="utf-8")
-    (work / ".agent").mkdir()
-    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"after_tool": [
+    (work / ".penna").mkdir()
+    (work / ".penna" / "settings.json").write_text(json.dumps({"hooks": {"after_tool": [
         {"hooks": [{"type": "command", "command": f'"{sys.executable}" "{script}"'}]}]}}), encoding="utf-8")
     code, hits = await _amain_with_stub(
         work, {("POST", "/v1/chat/completions"): (200, _sse_tool_call("Glob", '{"pattern": "*"}'))}, "--trust")
@@ -1265,8 +1266,8 @@ async def test_build_wires_role_sampling_skill_paths_and_post_edit_checks(isolat
     command = f'"{sys.executable}" "{script}" {{file}}'
     if current_shell().kind == "powershell":
         command = "& " + command
-    (work / ".agent").mkdir()
-    (work / ".agent" / "settings.json").write_text(json.dumps({
+    (work / ".penna").mkdir()
+    (work / ".penna" / "settings.json").write_text(json.dumps({
         "permissions": {"defaultMode": "acceptEdits"},
         "models": {"sampling": {"lead": {"top_p": 0.95}}},
         "skillPaths": ["vendor/skills"],
@@ -1284,7 +1285,7 @@ async def test_build_wires_role_sampling_skill_paths_and_post_edit_checks(isolat
     src = work / "incoming" / "late"
     src.mkdir(parents=True)
     (src / "SKILL.md").write_text("---\nname: late\ndescription: added later\n---\nLATE BODY\n", encoding="utf-8")
-    install_skills(str(work / "incoming"), work / ".agent" / "skills")
+    install_skills(str(work / "incoming"), work / ".penna" / "skills")
     assert refresh_project(SimpleNamespace(agent=ctx)) is True
     assert ctx.scope.tools.names().count("Skill") == 1
 

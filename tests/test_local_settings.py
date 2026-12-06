@@ -25,8 +25,8 @@ from .agent_factory import make_agent, scoped_engine
 def test_load_settings_parses_local_ip_port_and_api_key(tmp_path):
     home = tmp_path / "home"
     work = tmp_path / "repo"
-    (work / ".agent").mkdir(parents=True)
-    (work / ".agent" / "settings.local.json").write_text(
+    (work / ".penna").mkdir(parents=True)
+    (work / ".penna" / "settings.local.json").write_text(
         json.dumps({
             "model": {
                 "ip": "192.0.2.10",

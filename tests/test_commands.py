@@ -16,6 +16,7 @@ from penna.context.session import Session
 from penna.task.store import TaskStore
 from penna.tools.base import Tool, obj
 from penna.task.worktree import Worktree
+from penna.context.session import sessions_dir
 
 from .fake import FakeModel
 from .agent_factory import make_agent, scoped_engine
@@ -195,7 +196,7 @@ async def test_new_and_resume_switch_sessions(tmp_path):
     assert app.agent.scope.session.messages == []
     new_id = app.agent.scope.session.id
     # /sessions 用 persist=False 不會真的寫檔，改用手動建立可載入的存檔
-    s = Session(tmp_path / ".agent" / "sessions" / "fixed.jsonl")
+    s = Session(sessions_dir(tmp_path) / "fixed.jsonl")
     s.append({"role": "user", "content": "回來的"})
     s.record(ev.Done(final_text="", stop_reason="end_turn", turns=1))   # 請求有結束（沒有 done 的存檔，載入時會當成請求被中斷）
     res = await run(app, "/resume fixed")
@@ -261,8 +262,8 @@ async def test_tools_shows_read_only_label_for_read_tools(tmp_path):
 async def test_worktrees_table_lists_task_branch_and_path(tmp_path):
     app, console = make_app(tmp_path)
     # 路徑給短的：tmp_path 本身很長，Rich 會把它折行後再切掉，就不是在測表格了
-    wt = Worktree(task_id="7", path=Path("D:/repo/.agent/worktrees/task-7"),
-                  workdir=Path("D:/repo/.agent/worktrees/task-7"), branch="agent/task-7")
+    wt = Worktree(task_id="7", path=Path("D:/repo/.penna/worktrees/task-7"),
+                  workdir=Path("D:/repo/.penna/worktrees/task-7"), branch="agent/task-7")
     app.agent.use_worktrees(SimpleNamespace(list=lambda: [wt], is_git=lambda: True))
     await run(app, "/worktrees")
     t = out(console)

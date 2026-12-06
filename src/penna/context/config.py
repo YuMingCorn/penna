@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -79,10 +80,52 @@ def normalize_base_url(url: str) -> str:
 
 USER_CONFIG_DIR_NAME = ".penna"
 USER_CONFIG_DIR_ENV = "PENNA_HOME"
+PROJECT_DIR_NAME = ".penna"
+PROJECT_KEY_MAX_CHARS = 100     # 專案鍵的長度上限，超過時截斷並加短雜湊（Windows 路徑上限 260）
 
 
 def user_config_dir() -> Path:
     return Path(os.environ.get(USER_CONFIG_DIR_ENV) or Path.home() / USER_CONFIG_DIR_NAME).expanduser()
+
+
+def legacy_dirs(workdir: Path) -> list[Path]:
+    """改名前的資料夾（使用者資料夾旁邊的 .agent、專案的 .agent）還在的話列出來；penna 不再讀它們，也不搬不刪。"""
+    found = [user_config_dir().parent / ".agent", Path(workdir) / ".agent"]
+    return [d for d in dict.fromkeys(found) if d.is_dir()]
+
+
+def penna_home(home: Path | None = None) -> Path:
+    """使用者層級的 penna 資料夾。home 沒給時是 PENNA_HOME 或 ~/.penna；給了（測試）是 <home>/.penna。"""
+    return user_config_dir() if home is None else Path(home) / USER_CONFIG_DIR_NAME
+
+
+def project_dir(workdir: Path | str) -> Path:
+    """專案層級的 penna 資料夾：<workdir>/.penna（設定、Skill、任務、worktree、計畫）。"""
+    return Path(workdir) / PROJECT_DIR_NAME
+
+
+def sanitize_path_key(path: str) -> str:
+    if not path.strip() or "\0" in path:
+        raise ValueError("path key must be a non-empty string without NUL")
+    key = re.sub(r"[^A-Za-z0-9_-]", "-", path)
+    lossy = re.search(r"[^A-Za-z0-9_\-\\/:.]", path) is not None
+    if lossy or len(key) > PROJECT_KEY_MAX_CHARS:
+        digest = hashlib.sha256(path.encode("utf-8")).hexdigest()[:8]
+        key = f"{key[:PROJECT_KEY_MAX_CHARS - 9]}-{digest}"
+    return key
+
+
+TRACE_DIR_CHOICES = ("user", "project")
+
+
+def traces_root(workdir: Path | str, trace_dir: str) -> Path:
+    """trace 的上層資料夾：預設在 ~/.penna/projects/<專案>/traces，設成 project 時在 <專案>/.penna/traces。"""
+    return project_dir(workdir) / "traces" if trace_dir == "project" else user_project_dir(workdir) / "traces"
+
+
+def user_project_dir(workdir: Path | str) -> Path:
+    """~/.penna/projects/<工作目錄的代號>/：這個工作目錄的對話存檔與預設的 trace 位置。"""
+    return user_config_dir() / "projects" / sanitize_path_key(str(Path(workdir).resolve()))
 
 
 def user_env_path() -> Path:
@@ -225,6 +268,7 @@ _ENV_NAMES = {
     "classifier_retry_after": "AGENT_CLASSIFIER_RETRY_AFTER", "compact_keep_recent": "AGENT_COMPACT_KEEP_RECENT",
     "compact_threshold": "AGENT_COMPACT_THRESHOLD", "compact_clear_ratio": "AGENT_COMPACT_CLEAR_RATIO",
     "repetition_max_repeats": "AGENT_REPETITION_MAX_REPEATS", "repetition_max_chars": "AGENT_REPETITION_MAX_CHARS",
+    "trace_dir": "AGENT_TRACE_DIR",
 }
 _ENV_READERS = {bool: env_bool, int: env_int, float: env_float, str: env_str}
 
@@ -245,6 +289,7 @@ class Config:
     max_query_tokens: int = 0
     instruction_max_chars: int = 12_000
     task_list: str = "default"
+    trace_dir: str = "user"
     task_reminder_turns: int = 3
     subagent_max_turns: int = 50
     browser: bool = True
@@ -478,6 +523,8 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("history_size", "int", "輸入歷史保留的筆數（下次啟動生效）", min_value=1, max_value=10_000),
     _spec("worktrees", "bool", "啟用任務 git worktree 隔離（下次啟動生效）"),
     _spec("classifier_model", "str", "auto 模式分類器模型（留空＝共用主模型；下次啟動生效）"),
+    _spec("trace_dir", "str", "trace 放哪裡：user（~/.penna/projects/<專案>/traces）或 project（<專案>/.penna/traces）；"
+          "下個對話生效", choices=TRACE_DIR_CHOICES),
 ]}
 
 CONFIG_FIELD = {"permission_mode": "mode"}

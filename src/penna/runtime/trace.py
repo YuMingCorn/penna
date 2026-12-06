@@ -2,7 +2,7 @@
 
 一個主對話一個目錄（子 agent 的對話存檔是 <主對話id>.<名稱>.jsonl，共用主對話的目錄）：
 
-  .agent/traces/<run-id>/
+  ~/.penna/projects/<工作目錄的代號>/traces/<run-id>/   （預設；trace_dir=project 時是 <專案>/.penna/traces/<run-id>/）
     manifest.json             schema、run id、對話存檔、工作目錄、harness 版本與原始碼雜湊、Python、平台
     events.jsonl              每個非增量事件一行（扁平：type、agent、seq、ts 與事件欄位），
                               另有 process_start、request、model_call、compaction_cleared、
@@ -11,7 +11,8 @@
     outputs/<seq>-<tool>.txt  每次工具呼叫的完整原始輸出，在任何截斷之前寫入；ToolResult.output_path 指向它
     prompts/<sha12>.txt       系統提示全文（同一雜湊只寫一次）；model_call.prompt_sha 指向它
     tools/<sha12>.json        送給模型的工具 schema（同一雜湊只寫一次）；model_call.tools_sha 指向它
-    messages/<sha12>.json     主對話送出的每則訊息（同一雜湊只寫一次）；model_call.message_shas 依序列出
+    messages/<sha12>.json     主對話送出的每則訊息（同一雜湊只寫一次）；model_call.message_shas 依序列出；
+                              模型的完整回應也存在這裡（content、reasoning_content、tool_calls），model_call.response_sha 指向它
     requests/<seq>-<role>.json 輔助模型呼叫的完整請求與回應；role：compact（壓縮摘要）、memory_select（記憶挑選）、
                               classifier（auto 模式的權限分類器）、hook_prompt（prompt 類型 hook）；
                               對應的 model_call.request_file 是這個檔案相對於 trace 目錄的路徑（寫入失敗時是 ""）
@@ -20,6 +21,8 @@
 
 主對話某一輪送出的請求 = prompts/<prompt_sha> 當系統訊息 + 依 message_shas 讀出的訊息 + tools/<tools_sha>，
 取樣欄位在 model_call.sampling（與請求 JSON 一致；已用本機假伺服器收到的請求逐位元組比對過）。
+請求加上 messages/<response_sha> 就是一筆完整的訓練樣本；`penna trace export <目錄> -o out.jsonl` 把它們轉成
+每行一個 {"messages", "tools", "meta"} 的 JSONL（見 runtime/trace_export.py）。
 request.guards 是這次請求實際生效的模型類型開關：model_profile（local 或 frontier）加上登記表（context/config.py 的
 PROFILE_REGISTRY）每個欄位的值，例如 repetition_guard、task_reminder_turns、inline_tool_calls、edit_reindent；
 app 用最後的 Config 算一次放在 Agent 的 config.guards，子 agent 繼承，/config set 改了登記表欄位就重算。拿來分組比較不同設定的執行。
@@ -44,7 +47,7 @@ model_call.engine 是回答那次呼叫的節點的方言名稱（走備援時�
                     slash 的在請求開始前寫入，所以排在那次 request 紀錄之前
 
 查詢範例（過濾式用單引號；PowerShell 5.1 會吃掉內層雙引號，請把過濾式存成檔案改用 jq -f）。
-在 .agent/traces/<run-id>/ 底下跑，每個問題一行 JSON；output_path 相對於工作目錄：
+在 trace 目錄 <run-id>/ 底下跑，每個問題一行 JSON；output_path 在工作目錄裡時相對於工作目錄，否則是絕對路徑：
 
   # 哪些工具呼叫失敗：結束碼，以及完整輸出在哪個檔案
   jq -c 'select(.type=="tool_result" and .is_error) | {seq, agent, name, exit_code, output_path}' events.jsonl
@@ -92,14 +95,10 @@ from ..utils.file_lock import file_lock
 from ..utils.json_text import dumps_utf8_safe
 from ..utils.private_files import PRIVATE_DIR_MODE
 
-SCHEMA = 1
+SCHEMA = 2
 _OPEN: dict[Path, "Trace"] = {}
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
 _JUDGE: ContextVar[tuple[Any, str] | None] = ContextVar("trace_judge", default=None)
-
-
-def traces_dir(agent_dir: Path) -> Path:
-    return Path(agent_dir) / "traces"
 
 
 def _sha(text: str) -> str:
@@ -183,7 +182,7 @@ class Trace:
         if not getattr(session, "persist", False):
             return None
         run_id = str(session.id).split(".")[0]
-        root = traces_dir(Path(session.path).parent.parent) / run_id
+        root = Path(session.traces_root) / run_id
         t = _OPEN.get(root)
         if t is None:
             t = _OPEN[root] = cls(root)
@@ -208,7 +207,7 @@ class Trace:
             if not manifest.is_file():
                 manifest.write_text(dumps_utf8_safe({
                     "schema": SCHEMA, "run_id": self.root.name, "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                    "workdir": str(Path(session.path).parent.parent.parent),
+                    "workdir": str(session.workdir or ""),
                     "session_file": str(session.path), "harness_version": _harness_version(),
                     "harness_source_sha": _source_sha(),
                     "python": sys.version.split()[0], "platform": _platform_label(),
@@ -331,11 +330,27 @@ class Trace:
         self._last_messages[owner] = ([dict(m) for m in messages], list(shas))
         return shas
 
+    def response(self, message: dict[str, Any]) -> str:
+        text = dumps_utf8_safe(message, default=str)
+        sha = _sha(text)
+        self._put_once(f"messages/{sha}.json", text)
+        return sha
+
     def request_file(self, role: str, payload: dict[str, Any]) -> str:
         name = _SAFE.sub("_", role)[:40]
         seq = self.record("request_file", "requests/{seq:06d}-" + name + ".json", role=role)
         rel = f"requests/{seq:06d}-{name}.json"
         return rel if self._put(rel, dumps_utf8_safe(payload, default=str)) else ""
+
+
+def _response_message(text: str, reasoning: str, calls: dict[int, dict[str, Any]]) -> dict[str, Any]:
+    """模型這次回了什麼，寫成 OpenAI 格式的 assistant 訊息；推理放 reasoning_content（vLLM、DeepSeek 的欄位名稱）。"""
+    msg: dict[str, Any] = {"role": "assistant", "content": text or None}
+    if reasoning:
+        msg["reasoning_content"] = reasoning
+    if calls:
+        msg["tool_calls"] = [calls[k] for k in sorted(calls)]
+    return msg
 
 
 def engine_label(model: Any) -> dict[str, Any]:
@@ -370,6 +385,8 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
                 "message_shas": trace.messages(messages[1:] if system else messages, owner=agent)}
     started = time.perf_counter()
     text: list[str] = []
+    reasoning: list[str] = []
+    calls: dict[int, dict[str, Any]] = {}
     usage: dict[str, int] = {}
     error = finish = ""
     tool_calls = restarts = 0
@@ -377,8 +394,14 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
         async for e in stream:
             if isinstance(e, ev.TextDelta):
                 text.append(e.text)
+            elif isinstance(e, ev.ThinkingDelta):
+                reasoning.append(e.text)
+            elif isinstance(e, ev.ToolCallArgsDelta) and e.index in calls:
+                calls[e.index]["function"]["arguments"] += e.text
             elif isinstance(e, ev.StreamRestart):
                 text.clear()
+                reasoning.clear()
+                calls.clear()
                 tool_calls, finish, restarts = 0, "", restarts + 1
             elif isinstance(e, ev.Usage):
                 usage = {"prompt_tokens": e.prompt_tokens, "completion_tokens": e.completion_tokens,
@@ -387,6 +410,7 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
                 finish = e.finish_reason
             elif isinstance(e, ev.ToolCallStart):
                 tool_calls += 1
+                calls[e.index] = {"id": e.id, "type": "function", "function": {"name": e.name, "arguments": ""}}
             yield e
     except BaseException as e:
         error = scrub_error_text(f"{type(e).__name__}: {e}")
@@ -409,6 +433,8 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
                 "role": role, "agent": agent, "messages": messages, "tools": tools,
                 "response": "".join(text), "usage": usage, "error": error, "duration_s": duration})
         fields.update(sent)
+        if not full_request:
+            fields["response_sha"] = trace.response(_response_message("".join(text), "".join(reasoning), calls))
         trace.record("model_call", **fields)
 
 

@@ -158,7 +158,7 @@ async def test_repo_map_skips_ignored_dirs_and_respects_budget(tmp_path: Path):
     (tmp_path / "src" / "beta.js").write_text("function beta() {}\n", encoding="utf-8")
 
     # Files inside skipped directories must not appear in RepoMap
-    for skip in (".git", ".venv", "__pycache__", "node_modules", ".agent"):
+    for skip in (".git", ".venv", "__pycache__", "node_modules", ".penna"):
         d = tmp_path / skip
         d.mkdir()
         (d / "hidden.py").write_text(f"def secret_{skip.strip('.')}():\n    pass\n", encoding="utf-8")
@@ -167,7 +167,7 @@ async def test_repo_map_skips_ignored_dirs_and_respects_budget(tmp_path: Path):
     out = await RepoMap.run({}, tctx)
     assert "src/alpha.py" in out and "def alpha()" in out
     assert "src/beta.js" in out and "function beta()" in out
-    for skip in (".git", ".venv", "__pycache__", "node_modules", ".agent"):
+    for skip in (".git", ".venv", "__pycache__", "node_modules", ".penna"):
         assert skip not in out
         assert "hidden.py" not in out
 
@@ -222,21 +222,21 @@ async def test_checkpoint_snapshot_and_rewind_preserves_git_history(tmp_path: Pa
 
 
 async def test_rewind_never_deletes_transcripts_or_traces(tmp_path: Path):
-    """執行紀錄不進快照：rewind 刪掉快照後新增的檔案時，對話存檔與 trace 要留著（含子資料夾工作目錄）。"""
+    """執行紀錄不進快照：rewind 刪掉快照後新增的檔案時，專案裡的 trace 要留著（含子資料夾工作目錄）。"""
     _init_git_repo(tmp_path)
     sub = tmp_path / "pkg"
     sub.mkdir()
-    old = tmp_path / ".agent" / "traces" / "run0" / "events.jsonl"
+    old = tmp_path / ".penna" / "traces" / "run0" / "events.jsonl"
     old.parent.mkdir(parents=True)
     old.write_text("before\n", encoding="utf-8")
     mgr = CheckpointManager(sub)
     cp = mgr.snapshot(label="before", turn=1)
     assert cp is not None
-    assert ".agent" not in _git(tmp_path, "ls-tree", "-r", "--name-only", cp.tree_sha).stdout
+    assert ".penna" not in _git(tmp_path, "ls-tree", "-r", "--name-only", cp.tree_sha).stdout
 
     old.write_text("before\nafter\n", encoding="utf-8")                  # 快照後追加的紀錄
-    records = [tmp_path / ".agent" / "sessions" / "s1.jsonl", sub / ".agent" / "traces" / "s2" / "events.jsonl",
-               tmp_path / ".agent" / "traces" / "run1" / "outputs" / "000001-Bash.txt"]
+    records = [tmp_path / ".penna" / "traces" / "run2" / "events.jsonl", sub / ".penna" / "traces" / "s2" / "events.jsonl",
+               tmp_path / ".penna" / "traces" / "run1" / "outputs" / "000001-Bash.txt"]
     for p in records:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("record\n", encoding="utf-8")

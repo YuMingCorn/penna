@@ -23,26 +23,26 @@ from penna.tools.bash import JobManager
 def test_settings_edge_cases(tmp_path: Path):
     home = tmp_path / "h"
     work = tmp_path / "w"
-    (work / ".agent").mkdir(parents=True)
+    (work / ".penna").mkdir(parents=True)
 
     # Corrupt settings.json and mcp.json produce errors without crashing
-    (work / ".agent" / "settings.json").write_text("{bad json", encoding="utf-8")
-    (work / ".agent" / "mcp.json").write_text("{bad mcp", encoding="utf-8")
+    (work / ".penna" / "settings.json").write_text("{bad json", encoding="utf-8")
+    (work / ".penna" / "mcp.json").write_text("{bad mcp", encoding="utf-8")
     s = load_settings(work, home=home)
     assert len(s.errors) == 2
 
     # Valid mcp.json without outer mcpServers key + settings.json with fallback_order & mcpServers
-    (work / ".agent" / "settings.json").write_text(json.dumps({
+    (work / ".penna" / "settings.json").write_text(json.dumps({
         "models": {"fallback_order": ["a", "b"]},
         "mcpServers": {"s1": {"command": "echo"}},
     }), encoding="utf-8")
-    (work / ".agent" / "mcp.json").write_text(json.dumps({"s2": {"command": "echo"}}), encoding="utf-8")
+    (work / ".penna" / "mcp.json").write_text(json.dumps({"s2": {"command": "echo"}}), encoding="utf-8")
     s2 = load_settings(work, home=home)
     assert s2.fallback_order == ["a", "b"]
     assert "s1" in s2.mcp_servers and "s2" in s2.mcp_servers
 
     # Corrupt / non-dict local settings refuses writes cleanly
-    local = work / ".agent" / "settings.local.json"
+    local = work / ".penna" / "settings.local.json"
     local.write_text("[1, 2]", encoding="utf-8")
     assert not add_local_allow(local, ["Read"])
     local.write_text("{bad", encoding="utf-8")

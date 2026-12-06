@@ -88,7 +88,7 @@
 **對應程度：完整。**
 
 - **格式**：一個資料夾一個 Skill，裡面有 `SKILL.md`，frontmatter 要有 `name` 與 `description`。
-- **搜尋位置**：settings 的 `skillPaths`、`~/.agent/skills/`（使用者層）與 `<工作目錄>/.agent/skills/`（專案層），優先度由低到高，同名時專案層優先。注意這裡是 `~/.agent`，不是 `~/.penna`。
+- **搜尋位置**：settings 的 `skillPaths`、`~/.penna/skills/`（使用者層）與 `<工作目錄>/.penna/skills/`（專案層），優先度由低到高，同名時專案層優先。
 - **按需載入**：系統提示只放每個 Skill 的名稱與描述。模型要用時呼叫 `Skill` 工具，全文才進入上下文（`context/project.py`、`tools/project.py`）。
 - **使用者呼叫**：在提示列輸入 `/<Skill 名稱> 參數`，等於請模型照這個 Skill 做（`cli/commands.py`）。
 - **安裝**：`penna skills add <來源>` 從本機資料夾、GitHub 簡寫（`owner/repo`）或 git 網址安裝；`penna skills remove <名稱>` 移除（`context/skill_install.py`）。互動模式裡也能用 `/skills add`、`/skills remove`。
@@ -115,7 +115,7 @@
 | 模式 | 行為 |
 |---|---|
 | `default` | 標準互動模式，使用者逐一批准 |
-| `acceptEdits` | 工作區內的檔案編輯自動批准；受保護的檔案仍要詢問：任何 `.git` 或 `.penna` 資料夾裡的檔案、`.agent/`（`worktrees/` 與 `plans/` 除外）、`AGENTS.md`、`agent.md`、`.env`、`.env.*`；其他變更操作也仍要詢問 |
+| `acceptEdits` | 工作區內的檔案編輯自動批准；受保護的檔案仍要詢問：任何 `.git` 資料夾、專案的 `.penna/`（`worktrees/` 與 `plans/` 除外）、整個使用者層的 `~/.penna/`、`.env` 檔、`AGENTS.md`、`agent.md`、`.env.*`；其他變更操作也仍要詢問 |
 | `plan` | 唯讀，所有變更操作都擋下 |
 | `auto` | 本來要詢問的呼叫交給模型分類器判斷；分類器失敗或回答「詢問」時，退回問使用者（`model/classifier.py`） |
 | `dontAsk` | 全部允許、不詢問；放行時仍發出 `PermissionDecision` 事件，看得出是哪個模式放行的 |
@@ -197,7 +197,7 @@ Hook 的類型（`runtime/hooks.py`）：
 
 - **傳輸**：stdio 子行程（一則訊息一行 JSON）與 Streamable HTTP（JSON 或 SSE 回應），純 Python 實作，不依賴 MCP SDK（`tools/mcp.py`）。
 - **流程**：`initialize` → `notifications/initialized` → `tools/list` → `tools/call` → `close()`。
-- **設定位置**：`settings.json` 的 `mcpServers`，或專案的 `.agent/mcp.json`。專案層的 MCP 伺服器要資料夾被信任後才會啟動。
+- **設定位置**：`settings.json` 的 `mcpServers`，或專案的 `.penna/mcp.json`。專案層的 MCP 伺服器要資料夾被信任後才會啟動。
 - **工具名稱**：每個 MCP 工具包成 `mcp__<伺服器>__<工具>`，一律延遲載入，啟用方式見第 3 節。
 - **時間上限**：伺服器設定的逾時再加 10 秒。
 - **指令**：`/mcp` 檢視或重新連線。
@@ -211,7 +211,7 @@ penna 只實作 MCP 的工具部分，沒有實作 resources 與 prompts。
 | 機制 | 存什麼 | 什麼時候進入上下文 | 程式碼 |
 |---|---|---|---|
 | 長期記憶 | 一個主題一個 `.md`，加上索引 `MEMORY.md` | 索引每次組系統提示都重讀；每個請求開始時，請模型從目錄挑出相關的主題全文（`AGENT_MEMORY_SELECT`，預設關閉；關閉時模型看索引，自己用 Read 讀全文） | `context/memory.py`（模型用一般檔案工具讀寫） |
-| 專案說明檔 | 先讀 `~/.agent/AGENTS.md`，再從檔案系統根目錄一路讀到工作目錄，每一層讀 `.agent/AGENTS.md`、`AGENTS.md`、`agent.md`；衝突時越深的目錄優先 | 每次組系統提示 | `context/project.py` |
+| 專案說明檔 | 先讀 `~/.penna/AGENTS.md`，再從檔案系統根目錄一路讀到工作目錄，每一層讀 `.penna/AGENTS.md`、`AGENTS.md`、`agent.md`；衝突時越深的目錄優先 | 每次組系統提示 | `context/project.py` |
 | 上下文壓縮 | 摘要與保留的最近幾輪 | 上下文超過門檻時 | `context/compact.py` |
 | 對話事件日誌 | 每則訊息、檢查點、工具開始與結束、用量 | `--continue`、`--resume`、`/resume` 接續時重播 | `context/session.py` |
 
@@ -225,7 +225,7 @@ penna 只實作 MCP 的工具部分，沒有實作 resources 與 prompts。
 2. 到達第二個門檻：請模型摘要較早的對話，之後帶「摘要（含原始紀錄的路徑）＋最近幾輪＋目前的請求」。摘要後的對話若不比原本短（例如對話只有一輪，或標頭帶的 Skill 全文比被摘要的部分還長），就保留原本的訊息並註明「摘要不會讓對話變短」。
 3. 伺服器回報上下文超長：先截短過長的訊息，再強制摘要，然後重試一次。
 
-**對話事件日誌**：`.agent/sessions/<id>.jsonl` 只往後附加。penna 崩潰或被強制結束後，接續時會說明哪些工具沒做完、哪些背景工作不會回來，`/rewind` 仍能回到崩潰前的檢查點。
+**對話事件日誌**：`~/.penna/projects/<專案路徑的代號>/<id>.jsonl` 只往後附加。penna 崩潰或被強制結束後，接續時會說明哪些工具沒做完、哪些背景工作不會回來，`/rewind` 仍能回到崩潰前的檢查點。
 
 ## 11. Coordinator：多 agent 協調
 
@@ -236,11 +236,11 @@ penna 只實作 MCP 的工具部分，沒有實作 resources 與 prompts。
 | `Agent` 工具 | 派生一次性、獨立上下文的子 agent，完成後只回傳一段報告 | `runtime/subagent.py` |
 | 背景子 agent | `background=true` 時立刻回傳任務 id，報告在主 agent 下一輪開頭注入 | `task/runner.py` |
 | 任務清單 | 存在磁碟、多個 agent 共用的工作項目，有 `blockedBy` 依賴；用檔案鎖保證同一任務只有一個 agent 認領成功 | `task/store.py`、`tools/tasks.py` |
-| git worktree 隔離 | `isolation=worktree` 的任務在 `.agent/worktrees/task-<id>` 建立獨立分支；`MergeTaskWorktree` 合併回來，任何模式都要使用者親自確認；只有 settings 檔裡手寫的 allow 規則算事先確認（`permission/engine.py` 的 `NO_ALWAYS_KINDS`） | `task/worktree.py`、`tools/worktree.py` |
+| git worktree 隔離 | `isolation=worktree` 的任務在 `.penna/worktrees/task-<id>` 建立獨立分支；`MergeTaskWorktree` 合併回來，任何模式都要使用者親自確認；只有 settings 檔裡手寫的 allow 規則算事先確認（`permission/engine.py` 的 `NO_ALWAYS_KINDS`） | `task/worktree.py`、`tools/worktree.py` |
 
 `Agent` 工具的參數：`description`、`prompt`（必填），`node`（把子 agent 放到別的模型節點）、`permission_mode`（只能比主 agent 嚴格；主 agent 在 bypassPermissions、acceptEdits、auto 或 plan 模式時忽略這個參數，子 agent 一律用主 agent 的模式，和 Claude Code 相同）、`background`（選填）。
 
-子 agent 共用主 agent 的模型池、權限引擎、hooks 與任務清單。它的對話存在 `.agent/sessions/<主對話 id>.<子 agent 名稱>.jsonl`。
+子 agent 共用主 agent 的模型池、權限引擎、hooks 與任務清單。它的對話存在 `~/.penna/projects/<專案路徑的代號>/<主對話 id>.<子 agent 名稱>.jsonl`，和主對話放在同一個資料夾。
 
 和常見描述的差異：
 
@@ -255,14 +255,16 @@ penna 只實作 MCP 的工具部分，沒有實作 resources 與 prompts。
 | 模型 | 只說 OpenAI 相容的 chat completions。多節點模型池、角色分流（主 agent、子 agent、壓縮、分類器可以用不同節點）、備援與中途重送、斷路器、引擎差異表（vLLM、SGLang、Ollama、llama.cpp）、`<think>` 分離、重複輸出偵測 | `model/` |
 | 介面 | 全螢幕終端機介面（預設）、行內介面（`--no-tui`）、瀏覽器介面（`penna web`）、`-p` 單次執行；Settings 頁、AskUser 表單、輸入歷史 | `cli/` |
 | 設定 | `.env` 與環境變數、三層 `settings.json`（使用者、專案、本機） | `context/config.py`、`context/settings.py` |
-| 執行紀錄 | 每次執行的完整 trace，放在 `.agent/traces/<run-id>/`，用 `rg` 或 `jq` 查 | `runtime/trace.py` |
+| 執行紀錄 | 每次執行的完整 trace，預設放在 `~/.penna/projects/<專案路徑的代號>/traces/<run-id>/`（設定 `trace_dir` 為 `project` 時放在 `<工作目錄>/.penna/traces/`），用 `rg` 或 `jq` 查 | `runtime/trace.py` |
 
-使用者層的檔案分在兩個資料夾，容易混淆：
+使用者層的檔案都在 `~/.penna/`（可用 `PENNA_HOME` 改位置）：
 
-| 資料夾 | 放什麼 |
+| 路徑 | 放什麼 |
 |---|---|
-| `~/.penna/`（可用 `PENNA_HOME` 改位置） | `.env`、`trust.json`、`input_history.jsonl`、`projects/<專案>/memory/` |
-| `~/.agent/` | `settings.json`、`AGENTS.md`、`skills/`、`skill-usage.jsonl` |
+| `~/.penna/` | `settings.json`、`AGENTS.md`、`skills/`、`skill-usage.jsonl`、`.env`、`trust.json`、`input_history.jsonl` |
+| `~/.penna/projects/<專案路徑的代號>/` | 對話存檔 `<id>.jsonl`（子 agent 是 `<id>.<名稱>.jsonl`）、`traces/<run-id>/`、`memory/` |
+
+專案層的檔案在 `<工作目錄>/.penna/`：`settings.json`、`settings.local.json`、`mcp.json`、`AGENTS.md`、`skills/`、`tasks/`、`worktrees/`、`plans/`、`screenshots/`，以及你自己寫的 hook。舊的 `.agent/` 與 `~/.agent/` 不再讀取，penna 也不會搬移它們。
 
 ## 13. 怎麼重新量測這些數字
 

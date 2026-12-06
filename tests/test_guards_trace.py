@@ -80,8 +80,8 @@ async def test_trace_request_records_every_registry_field_with_its_effective_val
 @pytest.mark.asyncio
 async def test_guards_are_the_final_values_after_environment_and_settings_overrides(tmp_path, monkeypatch):
     _env(monkeypatch, tmp_path, {**FRONTIER_ENV, "AGENT_TASK_REMINDER_TURNS": "5"})
-    (tmp_path / ".agent").mkdir()
-    (tmp_path / ".agent" / "settings.json").write_text(
+    (tmp_path / ".penna").mkdir()
+    (tmp_path / ".penna" / "settings.json").write_text(
         json.dumps({"config": {"repetition_guard": True}}), encoding="utf-8")
     ctx, _cfg = _build(tmp_path)
     row = await _request_row(ctx, tmp_path)

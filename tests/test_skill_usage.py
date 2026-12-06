@@ -20,7 +20,7 @@ USAGE_NAME = "skill-usage.jsonl"
 
 
 def _skill(layer_root: Path, folder: str, desc: str, body: str, name: str | None = None) -> Path:
-    d = layer_root / ".agent" / "skills" / folder
+    d = layer_root / ".penna" / "skills" / folder
     d.mkdir(parents=True, exist_ok=True)
     md = d / "SKILL.md"
     md.write_text(f"---\nname: {name or folder}\ndescription: {desc}\n---\n\n{body}", encoding="utf-8")
@@ -36,7 +36,7 @@ def dirs(tmp_path):
 
 
 def _usage_file(root: Path) -> Path:
-    return root / ".agent" / USAGE_NAME
+    return root / ".penna" / USAGE_NAME
 
 
 def _totals(root: Path):
@@ -113,7 +113,7 @@ async def test_same_name_in_both_layers_project_wins_and_command_shows_override(
     assert "同層重名" not in text
     # 被取代的個人端 Skill 要列出它自己的來源與路徑（家目錄下顯示成 ~ 開頭）
     assert "個人端" in text
-    assert squash(str(Path("~") / ".agent" / "skills" / "release" / "SKILL.md")) in text
+    assert squash(str(Path("~") / ".penna" / "skills" / "release" / "SKILL.md")) in text
 
 
 async def test_name_in_personal_and_twice_in_project_lists_both_replaced_skills(dirs):
@@ -127,8 +127,8 @@ async def test_name_in_personal_and_twice_in_project_lists_both_replaced_skills(
     text = squash(out(console))
     assert "Skill（1個生效）" in text
     assert "同層重名" in text and "被專案端覆蓋" in text
-    assert squash(str(Path(".agent") / "skills" / "w1" / "SKILL.md")) in text
-    assert squash(str(Path("~") / ".agent" / "skills" / "p" / "SKILL.md")) in text
+    assert squash(str(Path(".penna") / "skills" / "w1" / "SKILL.md")) in text
+    assert squash(str(Path("~") / ".penna" / "skills" / "p" / "SKILL.md")) in text
 
 
 async def test_same_name_twice_in_one_layer_is_a_duplicate_not_an_override(dirs):

@@ -382,10 +382,10 @@ def _project_tree(tmp_path: Path) -> tuple[Path, Path]:
     repo = home / "repo"
     memory = resolve_layout(repo).dir
     memory.mkdir(parents=True)
-    (repo / ".agent" / "skills" / "deploy").mkdir(parents=True)
-    (repo / ".agent" / "AGENTS.md").write_text("repo .agent AGENTS：用 unittest", encoding="utf-8")
+    (repo / ".penna" / "skills" / "deploy").mkdir(parents=True)
+    (repo / ".penna" / "AGENTS.md").write_text("repo .penna AGENTS：用 unittest", encoding="utf-8")
     (repo / "AGENTS.md").write_text("repo AGENTS：用 pytest", encoding="utf-8")
-    (repo / ".agent" / "skills" / "deploy" / "SKILL.md").write_text(
+    (repo / ".penna" / "skills" / "deploy" / "SKILL.md").write_text(
         "---\nname: deploy\ndescription: 發版流程\n---\n1. 跑測試", encoding="utf-8")
     (memory / "t.md").write_text("---\nname: t\ndescription: 測試用 pytest -q\ntype: feedback\n---\nbody\n",
                                  encoding="utf-8")

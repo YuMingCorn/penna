@@ -95,7 +95,7 @@ class TaskStore:
 
     @classmethod
     def for_workdir(cls, workdir: Path, list_name: str = "default") -> "TaskStore":
-        return cls(Path(workdir) / ".agent" / "tasks" / list_name)
+        return cls(Path(workdir) / ".penna" / "tasks" / list_name)
 
     @contextmanager
     def _locked(self):

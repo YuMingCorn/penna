@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Iterator, Literal
 
 from ..runtime.events import Event
+from .config import user_project_dir
 from ..runtime.trace import Trace
 from ..utils.json_text import dumps_utf8_safe, loads_untrusted
 from ..utils.private_files import PRIVATE_FILE_MODE
@@ -36,7 +37,7 @@ def _subagent_may_write(rec: dict[str, Any]) -> bool:
 
 
 def sessions_dir(workdir: Path) -> Path:
-    return Path(workdir) / ".agent" / "sessions"
+    return user_project_dir(workdir)
 
 
 @dataclass(frozen=True)
@@ -147,9 +148,12 @@ def _unanswered(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
 
 
 class Session:
-    def __init__(self, path: Path, messages: list[dict[str, Any]] | None = None, persist: bool = True):
+    def __init__(self, path: Path, messages: list[dict[str, Any]] | None = None, persist: bool = True,
+                 workdir: Path | None = None, traces_root: Path | None = None):
         self.path = path
         self.id = path.stem
+        self.workdir = workdir
+        self.traces_root = traces_root if traces_root is not None else path.parent / "traces"
         self.messages: list[dict[str, Any]] = messages or []
         self.persist = persist
         self.recovery = Recovery()
@@ -161,9 +165,10 @@ class Session:
         self._unreported: list[Orphan] = []
 
     @classmethod
-    def create(cls, workdir: Path, persist: bool = True) -> "Session":
+    def create(cls, workdir: Path, persist: bool = True, traces_root: Path | None = None) -> "Session":
         sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
-        return cls(sessions_dir(workdir) / f"{sid}.jsonl", persist=persist)
+        return cls(sessions_dir(workdir) / f"{sid}.jsonl", persist=persist, workdir=Path(workdir),
+                   traces_root=traces_root)
 
     @classmethod
     def _replay(cls, path: Path, warnings: list[str]) -> "Session":
@@ -180,12 +185,15 @@ class Session:
         return s._orphans()
 
     @classmethod
-    def load(cls, workdir: Path, session_id: str) -> "Session":
+    def load(cls, workdir: Path, session_id: str, traces_root: Path | None = None) -> "Session":
         path = sessions_dir(workdir) / f"{session_id.removesuffix('.jsonl')}.jsonl"
         if not path.is_file():
             raise FileNotFoundError(f"找不到對話存檔 {path}")
         warnings: list[str] = []
         s = cls._replay(path, warnings)
+        s.workdir = Path(workdir)
+        if traces_root is not None:
+            s.traces_root = traces_root
         unfinished = s.repair()
         cut_off = s._request_unfinished and bool(s.messages)
         if cut_off:
@@ -201,12 +209,12 @@ class Session:
         return s
 
     @classmethod
-    def latest(cls, workdir: Path) -> "Session":
+    def latest(cls, workdir: Path, traces_root: Path | None = None) -> "Session":
         files = sorted((p for p in sessions_dir(workdir).glob("*.jsonl") if not is_subagent_session(p)),
                        key=lambda p: p.stat().st_mtime)
         if not files:
             raise FileNotFoundError("這個工作目錄還沒有對話存檔")
-        return cls.load(workdir, files[-1].stem)
+        return cls.load(workdir, files[-1].stem, traces_root)
 
     def _apply(self, rec: dict[str, Any]) -> None:
         kind = rec.get("kind")

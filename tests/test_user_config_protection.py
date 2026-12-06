@@ -1,8 +1,8 @@
-"""使用者設定資料夾（~/.penna；PENNA_HOME 可以改位置）和 ~/.agent/ 一樣受保護（P5）。
+"""使用者設定資料夾（~/.penna；PENNA_HOME 可以改位置）和 ~/.penna/ 一樣受保護（P5）。
 
 資料夾裡有放 API 金鑰的 .env 和信任清單 trust.json：模型自己用 Write / Edit / Bash 改它們，等於替使用者
 決定哪些資料夾可以自動執行程式、或把請求送去哪裡。所以每次都問：不自動放行、「一律允許」不涵蓋、
-auto 模式不交給分類器。做法沿用 ~/.agent/ 那一套（test_invariants.py 的 HOME_AGENT、BASH_TARGETS、_never_auto），
+auto 模式不交給分類器。做法沿用 ~/.penna/ 那一套（test_invariants.py 的 HOME_AGENT、BASH_TARGETS、_never_auto），
 不另外建一份清單。
 """
 

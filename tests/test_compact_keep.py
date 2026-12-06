@@ -36,7 +36,7 @@ def _ask(question: str, *labels: str) -> dict:
 
 
 def _skill_md(work: Path, name: str, body: str) -> None:
-    d = work / ".agent" / "skills" / name
+    d = work / ".penna" / "skills" / name
     d.mkdir(parents=True, exist_ok=True)
     (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: the {name} workflow\n---\n\n{body}\n", encoding="utf-8")
 
@@ -177,7 +177,7 @@ async def test_a_skill_loaded_twice_is_carried_once_with_its_latest_text(tmp_pat
     model = FakeModel(call("Skill", {"name": "tdd"}, "s1"), call("Read", {"file_path": "big_a.txt"}, "r1"),
                       call("Skill", {"name": "tdd"}, "s2"), text("done"))
     ctx, s = _agent(tmp_path, model, keep_recent_turns=0)
-    skill_file = ctx.scope.workdir / ".agent" / "skills" / "tdd" / "SKILL.md"
+    skill_file = ctx.scope.workdir / ".penna" / "skills" / "tdd" / "SKILL.md"
     real_run = ctx.scope.tools.get("Skill").run
     first = True
 

@@ -12,9 +12,10 @@ from hypothesis import HealthCheck, assume, example, given, settings
 from hypothesis import strategies as st
 
 from penna.context.config import DEFAULT_LANGUAGE
-from penna.context.memory import (INDEX_MAX_BYTES, INDEX_MAX_LINES, INDEX_NAME, INDEX_TRUNCATED, MAX_KEY_CHARS,
+from penna.context.config import PROJECT_KEY_MAX_CHARS as MAX_KEY_CHARS, sanitize_path_key
+from penna.context.memory import (INDEX_MAX_BYTES, INDEX_MAX_LINES, INDEX_NAME, INDEX_TRUNCATED,
                                   OVERRIDE_ENV, MemoryLayout, PathTraversalError, load_index, memory_prompt_section,
-                                  resolve_layout, sanitize_path_key, validate_memory_path)
+                                  resolve_layout, validate_memory_path)
 from penna.context.prompt import (BASE, PROFILES, calculation_python, language_block, shell_guidance, static_system_blocks,
                                   system_blocks)
 from penna.tools.shell import Shell

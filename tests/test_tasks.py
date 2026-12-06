@@ -13,6 +13,7 @@ from penna.runtime import events as ev
 from penna.runtime.loop import PermissionResult, query
 from penna.context.session import Session
 from penna.task.store import TaskError, TaskStore
+from penna.context.session import sessions_dir
 
 from .fake import FakeModel, call, text
 from .agent_factory import make_agent
@@ -128,7 +129,7 @@ async def test_task_tools_no_permission_and_events(tmp_path):
     results = of(events, ev.ToolResult)
     assert results[2].is_error and "擋住" in results[2].content
     assert "✓ #1 寫測試" in results[5].content
-    assert json.loads((tmp_path / ".agent/tasks/default/1.json").read_text(encoding="utf-8"))["result"] == "3 個測試"
+    assert json.loads((tmp_path / ".penna/tasks/default/1.json").read_text(encoding="utf-8"))["result"] == "3 個測試"
 
 
 @pytest.mark.asyncio
@@ -165,7 +166,7 @@ async def test_subagent_runs_with_own_context_and_returns_report(tmp_path):
     # lead 拿到的只有報告
     lead_tool = [m for m in model.requests[3] if m["role"] == "tool"][0]["content"]
     assert "x 定義在 a.py 第 1 行" in lead_tool and "x = 1" not in lead_tool
-    assert (tmp_path / ".agent/sessions" / f"{s.id}.sub1.jsonl").is_file()
+    assert (sessions_dir(tmp_path) / f"{s.id}.sub1.jsonl").is_file()
 
 
 @pytest.mark.asyncio

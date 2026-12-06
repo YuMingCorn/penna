@@ -44,7 +44,7 @@ def test_sibling_temp_fails_fast_when_the_folder_refuses_new_files(tmp_path, den
 
 
 def test_a_settings_write_in_a_folder_that_refuses_new_files_returns_false_at_once(tmp_path, denied_creates):
-    path = tmp_path / ".agent" / "settings.local.json"
+    path = tmp_path / ".penna" / "settings.local.json"
     assert settings_module.add_local_allow(path, ["Bash(ls)"]) is False
     assert len(denied_creates) == 1
 

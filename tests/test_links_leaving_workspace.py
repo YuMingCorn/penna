@@ -61,15 +61,15 @@ def test_a_deny_rule_for_the_real_location_applies_through_the_link(outside_link
 
 def test_a_link_to_penna_settings_stays_protected(tmp_path):
     workdir = tmp_path / "work"
-    (workdir / ".agent").mkdir(parents=True)
+    (workdir / ".penna").mkdir(parents=True)
     link = workdir / "innocent"
     if os.name == "nt":
-        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(workdir / ".agent")], capture_output=True)
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(workdir / ".penna")], capture_output=True)
         if made.returncode != 0:
             pytest.skip("cannot create a junction here")
     else:
         try:
-            link.symlink_to(workdir / ".agent", target_is_directory=True)
+            link.symlink_to(workdir / ".penna", target_is_directory=True)
         except OSError:
             pytest.skip("cannot create a symbolic link here")
 

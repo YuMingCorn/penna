@@ -446,7 +446,7 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
 
 PRUNE_DIRS = frozenset({".git", ".hg", ".svn", ".bzr", ".jj", ".sl", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
                         ".pytest_cache", ".ruff_cache", ".tox", ".hypothesis", ".idea", ".eggs"})
-AGENT_RECORD_DIRS = frozenset({"sessions", "traces"})
+AGENT_RECORD_DIRS = frozenset({"traces"})
 _MAGIC = re.compile(r"[*?\[]")
 
 
@@ -483,7 +483,7 @@ def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_dep
                     continue
                 try:
                     if e.is_dir(follow_symlinks=False):
-                        if e.name in AGENT_RECORD_DIRS and os.path.basename(d) == ".agent":
+                        if e.name in AGENT_RECORD_DIRS and os.path.basename(d) == ".penna":
                             continue
                         if e.name not in skip and (max_depth is None or depth < max_depth):
                             stack.append((e.path, depth + 1))

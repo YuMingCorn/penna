@@ -43,6 +43,7 @@ def isolated(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.delenv("PENNA_HOME", raising=False)          # 使用者設定資料夾回到預設的 ~/.penna
     for var in list(os.environ):
         if var.startswith(("AGENT_", "OPENAI_")):
             monkeypatch.delenv(var)
@@ -283,13 +284,13 @@ EXPECTED_KEYS = {
     "model", "base_url", "api_key", "temperature", "max_turns", "max_query_tokens", "context_tokens",
     "compact_keep_recent", "compact_threshold", "compact_clear_ratio", "language", "permission_mode",
     "repetition_guard", "repetition_max_repeats", "repetition_max_chars", "browser",
-    "history_size", "worktrees", "classifier_model", "profile",
+    "history_size", "worktrees", "classifier_model", "profile", "trace_dir",
     "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens", "seed", "extra_body",
 }
 
 
 def test_config_specs_registry_maps_to_config_fields():
-    assert set(CONFIG_SPECS) == EXPECTED_KEYS and len(CONFIG_SPECS) == 28
+    assert set(CONFIG_SPECS) == EXPECTED_KEYS and len(CONFIG_SPECS) == 29
     cfg = Config.from_env()
     for key, spec in CONFIG_SPECS.items():
         assert spec.key == key and spec.description
@@ -364,10 +365,10 @@ def test_repetition_config_follows_config_and_keeps_other_thresholds():
 # ---------------------------------------------------------------------------
 
 def test_settings_path_for_scope(work, isolated):
-    assert settings_path_for_scope("user", work) == isolated / ".agent" / "settings.json"
-    assert settings_path_for_scope("project", work) == work / ".agent" / "settings.json"
-    assert settings_path_for_scope("local", work) == work / ".agent" / "settings.local.json"
-    assert settings_path_for_scope("user", work, home=work) == work / ".agent" / "settings.json"
+    assert settings_path_for_scope("user", work) == isolated / ".penna" / "settings.json"
+    assert settings_path_for_scope("project", work) == work / ".penna" / "settings.json"
+    assert settings_path_for_scope("local", work) == work / ".penna" / "settings.local.json"
+    assert settings_path_for_scope("user", work, home=work) == work / ".penna" / "settings.json"
     with pytest.raises(ValueError):
         settings_path_for_scope("global", work)
 
@@ -387,8 +388,8 @@ def test_save_setting_writes_expected_blocks_and_preserves_other_keys(work, isol
     assert data["permissions"]["allow"] == ["Bash(git status:*)"]
     assert data["config"] == {"temperature": 0.3}
     assert data["model"] == {"api_key": SECRET, "context_tokens": 65536}
-    assert read_json(work / ".agent" / "settings.json") == {"permissions": {"defaultMode": "plan"}}
-    assert read_json(isolated / ".agent" / "settings.json") == {"model": {"name": "qwen-u"}}
+    assert read_json(work / ".penna" / "settings.json") == {"permissions": {"defaultMode": "plan"}}
+    assert read_json(isolated / ".penna" / "settings.json") == {"model": {"name": "qwen-u"}}
 
     with pytest.raises(KeyError):
         save_setting("nope", 1, workdir=work)
@@ -510,7 +511,7 @@ def test_save_and_reset_setting_accept_positional_workdir(work):
 def test_save_and_reset_setting_default_to_current_directory(work, monkeypatch):
     monkeypatch.chdir(work)
     assert save_setting("max_turns", 9)
-    assert read_json(work / ".agent" / "settings.local.json")["config"]["max_turns"] == 9
+    assert read_json(work / ".penna" / "settings.local.json")["config"]["max_turns"] == 9
     assert reset_setting("max_turns")
     assert load_settings(work).saved_value("max_turns") is None
 
@@ -587,7 +588,7 @@ async def test_config_set_rejects_bad_input_without_side_effects(work):
     assert "未知範圍 ''" in await run(app, "/config set temperature 0.5 --scope")
     assert "用法：/config set" in await run(app, "/config set")
     assert app.agent.config.max_turns == turns and app.cfg.temperature == 0.0
-    assert not (work / ".agent").exists()
+    assert not (work / ".penna").exists()
 
 
 @pytest.mark.asyncio
@@ -775,3 +776,14 @@ def test_renderer_says_so_when_an_always_allow_was_not_remembered():
     r.handle(ev.PermissionDecision(tool_call_id="p2", tool="Bash", verdict="allow", source="user", remember=True,
                                    rules=["Bash(ls)"]))
     assert r.console.file.getvalue().count("沒有記住") == 1
+
+
+def test_old_agent_folders_are_listed_but_never_touched(tmp_path, monkeypatch):
+    from penna.context.config import legacy_dirs
+
+    monkeypatch.setenv("PENNA_HOME", str(tmp_path / "home" / ".penna"))
+    work = tmp_path / "work"
+    (work / ".agent").mkdir(parents=True)
+    (tmp_path / "home" / ".agent").mkdir(parents=True)
+    assert legacy_dirs(work) == [tmp_path / "home" / ".agent", work / ".agent"]
+    assert legacy_dirs(tmp_path / "elsewhere") == [tmp_path / "home" / ".agent"]

@@ -21,7 +21,7 @@ _PANEL_TAB_BAR = re.compile(r"Settings\s+.*Status")
 
 def penna_env(home: Path) -> dict[str, str]:
     """子程序的環境：先拿掉開發機上會改變行為的 AGENT_／PENNA_／OPENAI_／ANTHROPIC_ 變數，再設測試要的值。
-    HOME 與 USERPROFILE 也指向暫存資料夾：不讀開發機的 ~/.agent/settings.json 與個人 Skill。"""
+    HOME 與 USERPROFILE 也指向暫存資料夾：不讀開發機的 ~/.penna/settings.json 與個人 Skill。"""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENT_", "PENNA_", "OPENAI_", "ANTHROPIC_"))}
     env.update(
         HOME=str(home),

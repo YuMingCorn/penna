@@ -389,10 +389,10 @@ def test_grep_output_modes_report_the_same_hits_as_a_line_by_line_reference(tree
 
 PRUNED_NAMES = [".git", ".hg", ".svn", ".bzr", ".jj", ".sl", ".venv", "venv", "node_modules", "__pycache__",
                 ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".hypothesis", ".idea", ".eggs"]
-DIR_POOL = PRUNED_NAMES + ["src", "lib", "build", "dist", "sessions", "traces", ".agent"]
+DIR_POOL = PRUNED_NAMES + ["src", "lib", "build", "dist", "sessions", "traces", ".penna"]
 FILE_POOL = ["f.txt", "note.txt", ".env", ".env.local", ".env.production", ".env.example", ".env.sample"]
-RECORD_CHAINS = [[".agent", "sessions"], [".agent", "traces"], ["src", ".agent", "traces"], ["sessions"], ["traces"],
-                 [".agent"], [".agent", "skills"]]
+RECORD_CHAINS = [[".penna", "sessions"], [".penna", "traces"], ["src", ".penna", "traces"], ["sessions"], ["traces"],
+                 [".penna"], [".penna", "skills"]]
 tree_paths = st.tuples(st.one_of(st.lists(st.sampled_from(DIR_POOL), max_size=3), st.sampled_from(RECORD_CHAINS)),
                        st.sampled_from(FILE_POOL)).map(lambda t: (*t[0], t[1]))
 ignore_choices = st.fixed_dictionaries({"build": st.booleans(), "dist": st.booleans(), "lib": st.booleans(),
@@ -429,7 +429,7 @@ def listed_by_walk(parts: tuple[str, ...], pruned: set[str], root_depth: int = 0
     if any(d in pruned for d in dirs):
         return False
     chain = parts[max(root_depth - 1, 0):-1]
-    if any(a == ".agent" and b in ("sessions", "traces") for a, b in zip(chain, chain[1:])):
+    if any(a == ".penna" and b in ("sessions", "traces") for a, b in zip(chain, chain[1:])):
         return False
     return not is_secret(parts[-1])
 

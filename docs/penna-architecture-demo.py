@@ -1,7 +1,7 @@
 # 用法：python docs/penna-architecture-demo.py <空的暫存資料夾>（在 repo 根目錄執行）
 # 一次請求同時用到六個子系統：查詢迴圈、工具、任務、狀態（存檔＋trace）、記憶、鉤子。
 # 真的 query()、執行器、TaskStore、ProjectContext（記憶掃描與挑選）、HookDispatcher、Session（寫檔）；只有模型是腳本化的。
-# 家目錄與記憶資料夾都指到暫存資料夾裡，不會讀到真正的 ~/.agent（設定、Skill）或 ~/.penna（記憶）。
+# 家目錄與記憶資料夾都指到暫存資料夾裡，不會讀到真正的 ~/.penna（設定、Skill、記憶）。
 import asyncio, json, sys
 from collections import Counter
 from pathlib import Path
@@ -119,12 +119,12 @@ async def main():
             print(f"  事件 Done stop_reason={e.stop_reason} turns={e.turns} terminal={type(e.terminal).__name__}")
 
     print("\n=== 狀態：磁碟上留下了什麼 ===")
-    for p in sorted((work / ".agent").rglob("*")):
+    for p in sorted((work / ".penna").rglob("*")):
         if p.is_file() and "memory" not in p.parts:
             print("  " + p.relative_to(work).as_posix())
     print("\n對話存檔每種紀錄的筆數：",
           dict(Counter(json.loads(l)["kind"] for l in session.path.read_text(encoding="utf-8").splitlines())))
-    print("任務檔 .agent/tasks/default/1.json：")
-    print("  " + (work / ".agent/tasks/default/1.json").read_text(encoding="utf-8").replace("\n", "\n  "))
+    print("任務檔 .penna/tasks/default/1.json：")
+    print("  " + (work / ".penna/tasks/default/1.json").read_text(encoding="utf-8").replace("\n", "\n  "))
 
 asyncio.run(main())

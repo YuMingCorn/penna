@@ -90,15 +90,15 @@ def test_glob_matches_relative_path_or_file_name():
 
 
 def test_parse_checks_from_settings(tmp_path):
-    (tmp_path / ".agent").mkdir()
-    (tmp_path / ".agent" / "settings.json").write_text(json.dumps({"postEditChecks": [
+    (tmp_path / ".penna").mkdir()
+    (tmp_path / ".penna" / "settings.json").write_text(json.dumps({"postEditChecks": [
         {"glob": "*.py", "command": "ruff check {file}", "timeout": 20},
         {"command": "mypy ."},
         {"glob": "*.py"},
         {"command": "x", "timeout": 0},
         "nope",
     ]}), encoding="utf-8")
-    (tmp_path / ".agent" / "settings.local.json").write_text(json.dumps({"postEditChecks": "ruff"}),
+    (tmp_path / ".penna" / "settings.local.json").write_text(json.dumps({"postEditChecks": "ruff"}),
                                                              encoding="utf-8")
     checks, errors = parse_checks(load_settings(tmp_path, home=tmp_path / "home").post_edit_checks)
     assert checks == [EditCheck("*.py", "ruff check {file}", 20), EditCheck("*", "mypy .", 60)]

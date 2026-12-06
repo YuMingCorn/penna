@@ -30,8 +30,8 @@
 | 角色 | 模型呼叫的用途：`lead`、`subagent`、`classifier`、`compact` | `src/penna/model/pool.py::VALID_ROLES` |
 | 權限模式 | 沒有規則命中時怎麼處理工具呼叫，共六種，例如 `default`、`plan`、`auto` | `src/penna/permission/modes.py::MODES` |
 | hook | 在固定時間點執行的指令、HTTP 呼叫、模型呼叫或 Python 函式 | `src/penna/runtime/hooks.py::HookDispatcher` |
-| 對話存檔 | 每段對話一個只往後附加的 `.jsonl` 檔，在 `.agent/sessions/` | `src/penna/context/session.py::Session` |
-| trace | 每次模型呼叫與工具呼叫的完整紀錄，在 `.agent/traces/` | `src/penna/runtime/trace.py::Trace` |
+| 對話存檔 | 每段對話一個只往後附加的 `.jsonl` 檔，在 `~/.penna/projects/<專案路徑的代號>/` | `src/penna/context/session.py::Session` |
+| trace | 每次模型呼叫與工具呼叫的完整紀錄，預設在 `~/.penna/projects/<專案路徑的代號>/traces/`；設成 `trace_dir=project` 時在 `<工作目錄>/.penna/traces/` | `src/penna/runtime/trace.py::Trace` |
 
 ## 路線一：由上而下（從 `penna` 指令到葉模組）
 
@@ -165,7 +165,7 @@ PYTHONUTF8=1 python scripts/coupling_report.py
 - `src/penna/context/config.py`：`Config`、`CONFIG_SPECS`、`src/penna/context/config.py::PROFILE_REGISTRY`（local 與 frontier 模型的預設值表）、`src/penna/context/config.py::user_config_dir`（`~/.penna`，`PENNA_HOME` 可改位置）。
 - `src/penna/context/compact.py`：`CompactionConfig`、`src/penna/context/compact.py::estimate_tokens`。
 - `src/penna/tools/base.py`：`Tool`、`ToolContext`、`ToolOutput`、`ToolRegistry`。一個工具有送給模型的名稱、說明與參數的 JSON Schema，一個執行函式 `run`，以及 penna 自己用的欄位，例如 `kind`、`read_only`、`timeout_s`、`defer`。
-- `src/penna/task/store.py::TaskStore`：待辦清單，存在 `.agent/tasks/<清單名稱>/`，每個任務一個 JSON 檔，多個 agent 共用。`src/penna/task/runner.py::BackgroundTaskRunner`：背景工作的狀態機（pending → running → completed、failed 或 killed）。
+- `src/penna/task/store.py::TaskStore`：待辦清單，存在 `.penna/tasks/<清單名稱>/`，每個任務一個 JSON 檔，多個 agent 共用。`src/penna/task/runner.py::BackgroundTaskRunner`：背景工作的狀態機（pending → running → completed、failed 或 killed）。
 - `src/penna/context/settings.py`：`Settings`、`load_settings`。
 - `src/penna/model/sampling.py`：取樣參數（`temperature`、`top_p` 等）。值依「全域 < 節點 < 角色」疊加。
 - `src/penna/runtime/trace.py`：`Trace`、`src/penna/runtime/trace.py::TracedAuxModel`。

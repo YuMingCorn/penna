@@ -14,7 +14,7 @@ from rich.text import Text
 
 from ..context.compact import estimate_text, estimate_tokens
 from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, DEFAULT_CONTEXT_TOKENS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
-                              Config, compaction_for, config_value, mask_url_password, profile_guards)
+                              Config, compaction_for, config_value, mask_url_password, profile_guards, project_dir)
 from ..context.project import skill_command_message, skill_unmet
 from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
 from ..cli.input_layer import Choice
@@ -240,7 +240,9 @@ async def _switch_session(app: App, new: Session) -> Result:
 
 @command("/new", "", "展開新對話（保留舊存檔）", "session")
 async def cmd_new(app: App, args: str) -> Result:
-    return await _switch_session(app, Session.create(app.agent.scope.workdir, persist=app.agent.scope.session.persist))
+    old = app.agent.scope.session
+    return await _switch_session(app, Session.create(app.agent.scope.workdir, persist=old.persist,
+                                                     traces_root=old.traces_root))
 
 
 @command("/clear", "", "清空目前對話的上下文", "session")
@@ -271,7 +273,7 @@ async def cmd_resume(app: App, args: str) -> Result:
         if not target:
             return Result()
     try:
-        s = Session.load(app.agent.scope.workdir, target)
+        s = Session.load(app.agent.scope.workdir, target, app.agent.scope.session.traces_root)
     except FileNotFoundError as e:
         app.console.print(Text(str(e), style="red"))
         return Result()
@@ -308,10 +310,10 @@ async def cmd_compact(app: App, args: str) -> Result | None:
 
 
 def _plan_path(app: App) -> Path:
-    return app.agent.scope.workdir / ".agent" / "plans" / f"{app.agent.scope.session.id}.md"
+    return project_dir(app.agent.scope.workdir) / "plans" / f"{app.agent.scope.session.id}.md"
 
 
-@command("/plan", "[需求]", "切到 plan 模式並請模型提出計畫（唯讀，存檔至 .agent/plans/）", "plan")
+@command("/plan", "[需求]", "切到 plan 模式並請模型提出計畫（唯讀，存檔至 .penna/plans/）", "plan")
 def cmd_plan(app: App, args: str) -> Result:
     _set_mode(app, "plan", "/plan", pre_plan_mode=app.agent.config.mode)
     plan_file = _plan_path(app)
@@ -422,7 +424,7 @@ async def cmd_mcp(app: App, args: str) -> Result | None:
     c = app.console
     mgr = app.agent.services.mcp
     if mgr is None or not getattr(mgr, "configs", None):
-        c.print("尚未設定任何 MCP 伺服器（可在 .agent/mcp.json 或 .agent/settings.json 新增 mcpServers）")
+        c.print("尚未設定任何 MCP 伺服器（可在 .penna/mcp.json 或 .penna/settings.json 新增 mcpServers）")
         return Result()
     raw = args.strip()
     parts = raw.split()
@@ -923,7 +925,7 @@ def cmd_skills(app: App, args: str) -> Result | None:
     if verb in ("add", "remove") and p is not None:
         return (_skills_add if verb == "add" else _skills_remove)(app, rest)
     if p is None or not p.skills:
-        c.print("沒有任何 Skill（放在 ~/.agent/skills 或 <專案>/.agent/skills 的 <名稱>/SKILL.md，"
+        c.print("沒有任何 Skill（放在 ~/.penna/skills 或 <專案>/.penna/skills 的 <名稱>/SKILL.md，"
                 "或用 penna skills add <git 網址> 安裝）")
         return Result(error=bool(args.strip()))
     totals = {src: p.skill_usage(src) for src in _SOURCE_LABELS}
@@ -998,10 +1000,16 @@ def cmd_session(app: App, args: str) -> Result | None:
 
 
 @command("/theme", "[名稱]", "檢視或切換 TUI 配色主題（nebula / sunset / forest / sakura）", "config")
-def cmd_theme(app: App, args: str) -> Result | None:
+async def cmd_theme(app: App, args: str) -> Result | None:
     from .quill import quill
 
     name = args.strip().lower()
+    if not name and _can_prompt(app):
+        cur = current_theme()
+        choices = [Choice(th.name, th.name, th.label, value=th.name) for th in list_themes()]
+        name = await _ask(app.input_layer.ask_choice, "選擇 TUI 主題：", choices, default=cur.name)
+        if not name:
+            return Result()
     if not name:
         cur = current_theme()
         app.console.print(Text(f"目前主題：{cur.name}（{cur.label}）", style=f"bold {cur.accent}"))

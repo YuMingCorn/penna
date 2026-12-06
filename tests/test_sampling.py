@@ -85,8 +85,8 @@ async def test_model_sends_only_set_fields():
 
 
 def _pool_from(tmp_path, cfg: Config, settings_json: dict) -> ModelPool:
-    (tmp_path / ".agent").mkdir(exist_ok=True)
-    (tmp_path / ".agent" / "settings.json").write_text(json.dumps(settings_json), encoding="utf-8")
+    (tmp_path / ".penna").mkdir(exist_ok=True)
+    (tmp_path / ".penna" / "settings.json").write_text(json.dumps(settings_json), encoding="utf-8")
     settings = load_settings(tmp_path, home=tmp_path / "home")
     return ModelPool.from_settings(settings, cfg)
 

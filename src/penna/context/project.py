@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from ..utils.gitroot import git_repo_root
+from .config import PROJECT_DIR_NAME, penna_home, project_dir
 from .frontmatter import parse_simple_frontmatter, strip_frontmatter
 from .memory import (MemoryHeader, MemoryLayout, is_auto_memory_enabled, load_index, memory_prompt_section,
                      resolve_layout, scan_headers, sync_index)
@@ -15,7 +16,7 @@ from .memory import (MemoryHeader, MemoryLayout, is_auto_memory_enabled, load_in
 if TYPE_CHECKING:
     from .skill_usage import SkillUse
 
-INSTRUCTION_NAMES = (".agent/AGENTS.md", "AGENTS.md", "agent.md")
+INSTRUCTION_NAMES = (f"{PROJECT_DIR_NAME}/AGENTS.md", "AGENTS.md", "agent.md")
 IMPORT_RX = re.compile(r"(?<![\w`])@((?:~/|\.{1,2}/|/)?[\w./\\-]+\.\w+)")
 MAX_IMPORT_DEPTH = 5
 
@@ -26,8 +27,8 @@ class InstructionFile:
     text: str
 
 
-def instruction_paths(workdir: Path, home: Path) -> list[Path]:
-    candidates = [home / ".agent" / "AGENTS.md"]
+def instruction_paths(workdir: Path, home: Path | None = None) -> list[Path]:
+    candidates = [penna_home(home) / "AGENTS.md"]
     workdir = workdir.resolve()
     for d in [*reversed(workdir.parents), workdir]:
         candidates += [d / name for name in INSTRUCTION_NAMES]
@@ -190,11 +191,11 @@ SKILL_SOURCES: tuple[SkillSource, ...] = ("personal", "project")
 EXTRA_SKILL_SOURCE: SkillSource = "extra"
 
 
-def skill_dirs(workdir: Path, home: Path) -> list[Path]:
-    return [home / ".agent" / "skills", workdir / ".agent" / "skills"]
+def skill_dirs(workdir: Path, home: Path | None = None) -> list[Path]:
+    return [penna_home(home) / "skills", project_dir(workdir) / "skills"]
 
 
-def skill_roots(workdir: Path, home: Path, extra: Iterable[Path] = ()) -> list[tuple[Path, SkillSource]]:
+def skill_roots(workdir: Path, home: Path | None, extra: Iterable[Path] = ()) -> list[tuple[Path, SkillSource]]:
     return [*((Path(d), EXTRA_SKILL_SOURCE) for d in extra), *zip(skill_dirs(workdir, home), SKILL_SOURCES)]
 
 
@@ -276,7 +277,7 @@ def guard_root(workdir: Path | str, home: Path | str | None = None) -> Path:
 @dataclass
 class ProjectContext:
     workdir: Path
-    home: Path = field(default_factory=Path.home)
+    home: Path | None = None    # 使用者的家目錄；None 時用 PENNA_HOME 或 ~/.penna（測試才會給）
     max_instruction_chars: int = 12_000
     instructions: list[InstructionFile] = field(default_factory=list)
     skills: dict[str, Skill] = field(default_factory=dict)
@@ -289,7 +290,7 @@ class ProjectContext:
     @classmethod
     def load(cls, workdir: Path, home: Path | None = None, max_instruction_chars: int = 12_000,
              skill_paths: Iterable[Path | str] = (), memory_layout: "MemoryLayout | None" = None) -> "ProjectContext":
-        workdir, home = Path(workdir).resolve(), Path(home or Path.home())
+        workdir, home = Path(workdir).resolve(), (Path(home) if home is not None else None)
         extra = tuple(Path(p).expanduser() for p in skill_paths)
         skills, errors = discover_skills(workdir, home, extra)
         layout = memory_layout or resolve_layout(workdir, enabled=is_auto_memory_enabled())
@@ -325,7 +326,7 @@ class ProjectContext:
     def skill_usage_file(self, source: str) -> Path:
         from .skill_usage import usage_path
 
-        return usage_path(self.workdir if source == "project" else self.home)
+        return usage_path(project_dir(self.workdir) if source == "project" else penna_home(self.home))
 
     def record_skill_use(self, skill: Skill, via: str = "tool") -> None:
         from .skill_usage import append_use

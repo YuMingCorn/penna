@@ -17,9 +17,9 @@ ROOT = Path(tempfile.mkdtemp()).resolve()
 atexit.register(shutil.rmtree, ROOT, ignore_errors=True)
 _RUNS = itertools.count()
 
-USER_FILES = ["a.txt", "src/b.py", "docs/c.md", ".agent/settings.json", "sub/.agent/skills/s.md", "d.txt", "sub/e.txt"]
-RECORD_FILES = [".agent/sessions/s1.jsonl", ".agent/traces/run1/events.jsonl", "sub/.agent/sessions/s2.jsonl",
-                "sub/.agent/traces/t.json"]
+USER_FILES = ["a.txt", "src/b.py", "docs/c.md", ".penna/settings.json", "sub/.penna/skills/s.md", "d.txt", "sub/e.txt"]
+RECORD_FILES = [".penna/traces/run2/events.jsonl", ".penna/traces/run1/events.jsonl", "sub/.penna/traces/run3/outputs/1-Bash.txt",
+                "sub/.penna/traces/t.json"]
 contents = st.text(alphabet="abc xyz019-", min_size=1, max_size=12)
 
 
@@ -30,7 +30,7 @@ def tree(root: Path) -> dict[str, str]:
 
 def is_record(name: str) -> bool:
     parts = name.split("/")
-    return any(parts[i] == ".agent" and i + 1 < len(parts) and parts[i + 1] in ("sessions", "traces") for i in range(len(parts)))
+    return any(parts[i] == ".penna" and i + 1 < len(parts) and parts[i + 1] in ("sessions", "traces") for i in range(len(parts)))
 
 
 def put(root: Path, files: dict[str, str]) -> None:
@@ -45,7 +45,7 @@ def put(root: Path, files: dict[str, str]) -> None:
           suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])
 @given(st.dictionaries(st.sampled_from(USER_FILES), contents, min_size=1), st.dictionaries(st.sampled_from(RECORD_FILES), contents),
        st.dictionaries(st.sampled_from(USER_FILES + ["new1.txt", "new/n2.txt"]), st.one_of(contents, st.none())),
-       st.dictionaries(st.sampled_from(RECORD_FILES + [".agent/sessions/s3.jsonl", "sub/.agent/traces/t2.json"]), contents))
+       st.dictionaries(st.sampled_from(RECORD_FILES + [".penna/traces/run4/events.jsonl", "sub/.penna/traces/t2.json"]), contents))
 def test_rewind_restores_every_user_file_and_never_touches_the_run_records(user, records, user_changes, record_changes):
     root = ROOT / f"repo{next(_RUNS)}"
     root.mkdir()

@@ -38,8 +38,8 @@ async def test_startup_warns_for_every_node_whose_probe_failed_not_only_the_lead
 
     engines = {URL: FakeOllama(loaded=4096), SIDE: FakeOllama(down=httpx.ConnectError("side refused")),
                DOWN: FakeOllama(down=httpx.ConnectTimeout("down timed out"))}
-    (tmp_path / ".agent").mkdir()
-    (tmp_path / ".agent" / "settings.json").write_text(json.dumps({"models": {"nodes": {
+    (tmp_path / ".penna").mkdir()
+    (tmp_path / ".penna" / "settings.json").write_text(json.dumps({"models": {"nodes": {
         "side": {"base_url": SIDE, "model": MODEL}, "dead": {"base_url": DOWN, "model": MODEL}}}}), encoding="utf-8")
     monkeypatch.setenv("OPENAI_BASE_URL", URL)
     monkeypatch.setenv("AGENT_MODEL", MODEL)

@@ -15,7 +15,7 @@ def repo(tmp_path: Path, monkeypatch) -> ToolContext:
         "src/app.py": "def main():\n    pass\n",
         "src/pkg/util.py": "x = 1\ndef helper():\n    return x\n",
         "README.md": "readme\n",
-        ".agent/skills/s/SKILL.md": "skill\n",
+        ".penna/skills/s/SKILL.md": "skill\n",
         ".venv/lib/site.py": "def main():\n",
         "node_modules/m/index.js": "main\n",
         "build/out.py": "def main():\n",
@@ -35,7 +35,7 @@ def lines(out: str) -> set[str]:
 
 def test_glob_skips_noise_dirs_but_keeps_real_dotdirs(repo):
     assert lines(_glob({"pattern": "**/*.py"}, repo)) == {"src/app.py", "src/pkg/util.py", ".hidden/h.py"}
-    assert lines(_glob({"pattern": "**/SKILL.md"}, repo)) == {".agent/skills/s/SKILL.md"}
+    assert lines(_glob({"pattern": "**/SKILL.md"}, repo)) == {".penna/skills/s/SKILL.md"}
 
 
 def test_glob_star_is_one_level_and_double_star_matches_zero_dirs(repo):

@@ -149,8 +149,8 @@ def test_segments_skipped_as_read_only_are_allowed_on_their_own(cmd):
             assert verdict("default", seg) == "allow", seg
 
 
-PROTECTED = [".git/hooks/pre-commit", ".git", "sub/.git/config", ".agent/settings.json", ".agent/skills/x/SKILL.md",
-             ".env", ".env.local", "AGENTS.md", "sub/AGENTS.md", "agent.md", ".agent/memory/x.md", ".agent/newdir/x"]
+PROTECTED = [".git/hooks/pre-commit", ".git", "sub/.git/config", ".penna/settings.json", ".penna/skills/x/SKILL.md",
+             ".env", ".env.local", "AGENTS.md", "sub/AGENTS.md", "agent.md", ".penna/memory/x.md", ".penna/newdir/x"]
 VARIANTS = ["{}", "{}.", "{} ", "{}:stream", "{}::$DATA", "./{}"]
 
 
@@ -498,7 +498,8 @@ def test_task_store_invariants(ops):
 
 class _TraceSession:
     def __init__(self, root: Path):
-        self.persist, self.id, self.path = True, "run1", root / ".agent" / "sessions" / "run1.jsonl"
+        self.persist, self.id, self.path = True, "run1", root / "run1.jsonl"
+        self.workdir, self.traces_root = root, root / "traces"
 
 
 json_values = st.recursive(
@@ -700,15 +701,15 @@ def _never_auto(tool_name: str, args: dict, workdir: Path, modes=("default", "ac
         assert spy.calls == 0, (mode, args)
 
 
-HOME_AGENT = ["~/.agent/memory/x.md", "~/.agent/memory/MEMORY.md", "~/.AGENT/memory/x.md", "~/.agent./settings.json",
-              "~/.agent/settings.local.json", "~/.agent/skills/x/SKILL.md", "~/.agent/AGENTS.md", "{home}/.agent/memory/x.md",
-              "{home}\\.agent\\memory\\x.md", "~/.agent/memory/x.md:stream"]
+HOME_AGENT = ["~/.penna/memory/x.md", "~/.penna/memory/MEMORY.md", "~/.PENNA/memory/x.md", "~/.penna./settings.json",
+              "~/.penna/settings.local.json", "~/.penna/skills/x/SKILL.md", "~/.penna/AGENTS.md", "{home}/.penna/memory/x.md",
+              "{home}\\.penna\\memory\\x.md", "~/.penna/memory/x.md:stream"]
 
 
 @pytest.mark.parametrize("path", HOME_AGENT)
 @pytest.mark.parametrize("tool", ["Write", "Edit"])
 def test_user_level_agent_files_are_never_auto_allowed(fake_home, tmp_path, path, tool):
-    """~/.agent/ 在工作資料夾外：以前 auto 模式會交給分類器，/allow Edit 也會放行，繞過使用者層級的設定保護。"""
+    """~/.penna/ 在工作資料夾外：以前 auto 模式會交給分類器，/allow Edit 也會放行，繞過使用者層級的設定保護。"""
     work = tmp_path / "work"
     work.mkdir()
     args = {"file_path": path.format(home=fake_home), "content": "x", "old_string": "a", "new_string": "b"}
@@ -720,10 +721,10 @@ def test_user_level_agent_files_are_never_auto_allowed(fake_home, tmp_path, path
 
 BASH_WRITES = ["cp a.txt {}", "sed -i s/a/b/ {}", "tee -a {}", "Set-Content -Path {} -Value x",
                "python tools/w.py --out={}", "mv a.txt {}", "echo x >> {}"]
-BASH_TARGETS = ["~/.agent/memory/x.md", "$HOME/.agent/memory/MEMORY.md", "${HOME}/.agent/settings.json",
-                "%USERPROFILE%\\.agent\\settings.json", "$env:USERPROFILE\\.agent\\memory\\x.md", "{home}/.agent/memory/x.md",
-                ".agent/settings.local.json", ".agent/settings.json", ".AGENT./memory/x.md", '.ag"ent"/memory/x.md',
-                ".ag*/settings.json", ".agent/trust.json", ".git/hooks/pre-commit", "sub/AGENTS.md", ".agent"]
+BASH_TARGETS = ["~/.penna/memory/x.md", "$HOME/.penna/memory/MEMORY.md", "${HOME}/.penna/settings.json",
+                "%USERPROFILE%\\.penna\\settings.json", "$env:USERPROFILE\\.penna\\memory\\x.md", "{home}/.penna/memory/x.md",
+                ".penna/settings.local.json", ".penna/settings.json", ".PENNA./memory/x.md", '.pe"nna"/memory/x.md',
+                ".pe*/settings.json", ".penna/trust.json", ".git/hooks/pre-commit", "sub/AGENTS.md", ".penna"]
 
 
 @pytest.mark.parametrize("target", BASH_TARGETS)
@@ -737,36 +738,36 @@ def test_bash_writes_to_protected_paths_are_never_auto_allowed(fake_home, tmp_pa
 
 
 @pytest.mark.parametrize("tool,args", [
-    ("Read", {"file_path": ".agent/settings.local.json"}),
-    ("Read", {"file_path": ".AGENT/Settings.Local.Json."}),
-    ("Read", {"file_path": "~/.agent/settings.local.json"}),
-    ("Bash", {"command": "cat .agent/settings.local.json"}),
-    ("Bash", {"command": "type .agent\\settings.local.json"}),
-    ("Bash", {"command": "Get-Content -Path:.agent/settings.local.json"}),
-    ("Bash", {"command": 'cat .ag"ent"/settings.local.json'}),
-    ("Bash", {"command": "git show HEAD:.agent/settings.local.json"}),
-    ("Write", {"file_path": ".agent/settings.local.json", "content": "{}"}),
-    ("Edit", {"file_path": ".agent/settings.local.json", "old_string": "a", "new_string": "b"}),
-    ("Write", {"file_path": ".AGENT/Settings.Local.Json.", "content": "{}"}),
+    ("Read", {"file_path": ".penna/settings.local.json"}),
+    ("Read", {"file_path": ".PENNA/Settings.Local.Json."}),
+    ("Read", {"file_path": "~/.penna/settings.local.json"}),
+    ("Bash", {"command": "cat .penna/settings.local.json"}),
+    ("Bash", {"command": "type .penna\\settings.local.json"}),
+    ("Bash", {"command": "Get-Content -Path:.penna/settings.local.json"}),
+    ("Bash", {"command": 'cat .pe"nna"/settings.local.json'}),
+    ("Bash", {"command": "git show HEAD:.penna/settings.local.json"}),
+    ("Write", {"file_path": ".penna/settings.local.json", "content": "{}"}),
+    ("Edit", {"file_path": ".penna/settings.local.json", "old_string": "a", "new_string": "b"}),
+    ("Write", {"file_path": ".PENNA/Settings.Local.Json.", "content": "{}"}),
 ])
 def test_reading_or_writing_the_endpoint_key_file_always_asks(fake_home, tmp_path, tool, args):
-    """/config api_key 把金鑰寫進 .agent/settings.local.json：讀它和讀 .env 一樣每次都問（含 auto 模式），
+    """/config api_key 把金鑰寫進 .penna/settings.local.json：讀它和讀 .env 一樣每次都問（含 auto 模式），
     寫它也一樣。"""
     work = tmp_path / "work"
-    (work / ".agent").mkdir(parents=True)
+    (work / ".penna").mkdir(parents=True)
     _never_auto(tool, args, work)
 
 
-@pytest.mark.parametrize("cmd", ["ls .agent", "cat .agent/settings.json", "git status", "cat .gitignore"])
+@pytest.mark.parametrize("cmd", ["ls .penna", "cat .penna/settings.json", "git status", "cat .gitignore"])
 def test_reading_ordinary_agent_files_is_still_allowed(tmp_path, cmd):
     assert scoped_engine(tmp_path, "default").check(BASH, {"command": cmd}).verdict == "allow"
 
 
 @pytest.mark.parametrize("cmd,rule", [
-    ("python .agent/skills/verify-penna/scripts/verify_penna.py",
-     "Bash(python .agent/skills/verify-penna/scripts/verify_penna.py:*)"),   # skill 附帶的腳本照常給規則
-    ("cp a.txt .agent/worktrees/task-1/a.txt", "Bash(cp a.txt .agent/worktrees/task-1/a.txt:*)"),
-    ("cp a.txt .agentic/x", "Bash(cp a.txt .agentic/x:*)"),
+    ("python .penna/skills/verify-penna/scripts/verify_penna.py",
+     "Bash(python .penna/skills/verify-penna/scripts/verify_penna.py:*)"),   # skill 附帶的腳本照常給規則
+    ("cp a.txt .penna/worktrees/task-1/a.txt", "Bash(cp a.txt .penna/worktrees/task-1/a.txt:*)"),
+    ("cp a.txt .pennant/x", "Bash(cp a.txt .pennant/x:*)"),
 ])
 def test_ordinary_agent_paths_still_get_always_rules(tmp_path, cmd, rule):
     assert [str(r) for r in scoped_engine(tmp_path, "default").suggest_rules(BASH, {"command": cmd})] == [rule]
@@ -774,10 +775,10 @@ def test_ordinary_agent_paths_still_get_always_rules(tmp_path, cmd, rule):
 
 # 獨立審查（Step 0）找到的反例：.. 路徑段、shell 展開、金鑰檔的萬用字元與 cd、commit 訊息誤判
 @pytest.mark.parametrize("cmd", [
-    "cp a.txt .agent/worktrees/../x", "tee .agent/plans/../settings.json", "cp a.txt .agent/./settings.json",
-    "cp a.txt .age{n,}t/x", "tee {.agent,x}/x", r"cp a.txt .ag\ent/x", "cp a.txt .age$X/x", "cp a.txt .ag${X}ent/x",
-    "cp a.txt ${X:-.agent}/x", "cp a.txt .agent{,}/x", "cp a.txt ~/.agent{,}/x", "cp a.txt $HOME/.age{n,}t/x",
-    "cp a.txt .ag`echo`ent/x", "cp a.txt .g{i,}t/hooks/pre-commit", "echo x 2>.git/hooks/a",
+    "cp a.txt .penna/worktrees/../x", "tee .penna/plans/../settings.json", "cp a.txt .penna/./settings.json",
+    "cp a.txt .pen{n,}a/x", "tee {.penna,x}/x", r"cp a.txt .pe\nna/x", "cp a.txt .pen$X/x", "cp a.txt .pe${X}nna/x",
+    "cp a.txt ${X:-.penna}/x", "cp a.txt .penna{,}/x", "cp a.txt ~/.penna{,}/x", "cp a.txt $HOME/.pen{n,}a/x",
+    "cp a.txt .pe`echo`nna/x", "cp a.txt .g{i,}t/hooks/pre-commit", "echo x 2>.git/hooks/a",
 ])
 def test_review_bash_spellings_of_protected_paths(fake_home, tmp_path, cmd):
     work = tmp_path / "work"
@@ -786,14 +787,14 @@ def test_review_bash_spellings_of_protected_paths(fake_home, tmp_path, cmd):
 
 
 @pytest.mark.parametrize("cmd", [
-    "cat .agent/settings.loc*", "cat .agent/s*", "cat .agent/*", "cat .agent/*.json", "cat .agent/./settings.local.json",
-    "cat .agent/worktrees/../settings.local.json", "cd .agent && cat settings.local.json",
-    "cd .agent; cat settings.local.json", "pushd .agent && type settings.local.json", r"cat .agent/settings.local.js\on",
-    "cat .agent/settings.local.json::$DATA",
+    "cat .penna/settings.loc*", "cat .penna/s*", "cat .penna/*", "cat .penna/*.json", "cat .penna/./settings.local.json",
+    "cat .penna/worktrees/../settings.local.json", "cd .penna && cat settings.local.json",
+    "cd .penna; cat settings.local.json", "pushd .penna && type settings.local.json", r"cat .penna/settings.local.js\on",
+    "cat .penna/settings.local.json::$DATA",
 ])
 def test_review_key_file_reads_always_ask(fake_home, tmp_path, cmd):
     work = tmp_path / "work"
-    (work / ".agent").mkdir(parents=True)
+    (work / ".penna").mkdir(parents=True)
     _never_auto("Bash", {"command": cmd}, work)
 
 
@@ -801,7 +802,7 @@ def test_review_key_file_reads_always_ask(fake_home, tmp_path, cmd):
     ("git commit -m 'update AGENTS.md'", "Bash(git commit:*)"),
     ("git commit -m 'fix .env handling'", "Bash(git commit:*)"),
     ("git commit -m 'a, b=.git'", "Bash(git commit:*)"),
-    ('git commit -m "touch .agent docs"', "Bash(git commit:*)"),
+    ('git commit -m "touch .penna docs"', "Bash(git commit:*)"),
 ])
 def test_review_commit_messages_are_not_path_mentions(tmp_path, cmd, rule):
     assert [str(r) for r in scoped_engine(tmp_path, "default").suggest_rules(BASH, {"command": cmd})] == [rule]

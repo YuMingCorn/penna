@@ -77,7 +77,7 @@ def race_second_writer_during_first(children: Children, tmp_path: Path, first_mo
 
 
 def test_a_rule_remembered_by_another_process_is_not_lost(children, tmp_path):
-    settings = tmp_path / ".agent" / "settings.local.json"
+    settings = tmp_path / ".penna" / "settings.local.json"
     settings.parent.mkdir()
     settings.write_text(json.dumps({"permissions": {"allow": ["Bash(seed:*)"]}}), encoding="utf-8")
 
@@ -98,7 +98,7 @@ def test_a_folder_trusted_by_another_process_is_not_lost(children, tmp_path):
 
 
 def test_a_failed_replace_returns_false_and_leaves_no_temp_file(tmp_path, monkeypatch):
-    settings = tmp_path / ".agent" / "settings.local.json"
+    settings = tmp_path / ".penna" / "settings.local.json"
     settings.parent.mkdir()
     settings.write_text(json.dumps({"permissions": {"allow": ["Bash(seed:*)"]}}), encoding="utf-8")
     before = settings.read_text(encoding="utf-8")
@@ -114,7 +114,7 @@ def test_a_failed_replace_returns_false_and_leaves_no_temp_file(tmp_path, monkey
 
 
 def test_concurrent_writers_all_leave_a_valid_file_with_every_key(children, tmp_path):
-    settings = tmp_path / ".agent" / "settings.local.json"
+    settings = tmp_path / ".penna" / "settings.local.json"
     settings.parent.mkdir()
     for i in range(6):
         children.start("allow", str(settings), "--value", f"Bash(rule{i}:*)")
@@ -126,7 +126,7 @@ def test_concurrent_writers_all_leave_a_valid_file_with_every_key(children, tmp_
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
 def test_saved_endpoint_key_is_readable_only_by_its_owner(tmp_path):
-    settings = tmp_path / ".agent" / "settings.local.json"
+    settings = tmp_path / ".penna" / "settings.local.json"
 
     assert save_local_model_settings(settings, api_key="sk-secret")
 

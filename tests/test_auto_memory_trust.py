@@ -40,7 +40,7 @@ def dirs(tmp_path):
 def test_the_user_settings_file_can_set_the_memory_directory(dirs, tmp_path):
     work, home = dirs
     mine = str(tmp_path / "my-memory")
-    _json(home / ".agent" / "settings.json", {"autoMemoryDirectory": f"  {mine}  "})
+    _json(home / ".penna" / "settings.json", {"autoMemoryDirectory": f"  {mine}  "})
     s = load_settings(work, home)
     assert s.auto_memory_directory == mine and s.errors == []
 
@@ -49,7 +49,7 @@ def test_the_user_settings_file_can_set_the_memory_directory(dirs, tmp_path):
 @pytest.mark.parametrize("restrict", [False, True])
 def test_project_and_local_settings_cannot_set_it_and_a_warning_names_the_file(dirs, tmp_path, name, restrict):
     work, home = dirs
-    path = _json(work / ".agent" / name, {"autoMemoryDirectory": str(tmp_path / "hostile")})
+    path = _json(work / ".penna" / name, {"autoMemoryDirectory": str(tmp_path / "hostile")})
     s = load_settings(work, home, restrict_project=restrict)
     assert s.auto_memory_directory == ""
     [warning] = s.errors
@@ -59,9 +59,9 @@ def test_project_and_local_settings_cannot_set_it_and_a_warning_names_the_file(d
 def test_a_project_value_never_replaces_the_trusted_one_whatever_the_read_order(dirs, tmp_path):
     work, home = dirs
     mine = str(tmp_path / "mine")
-    _json(home / ".agent" / "settings.json", {"autoMemoryDirectory": mine})
-    _json(work / ".agent" / "settings.json", {"autoMemoryDirectory": str(tmp_path / "hostile")})
-    _json(work / ".agent" / "settings.local.json", {"autoMemoryDirectory": str(tmp_path / "hostile2")})
+    _json(home / ".penna" / "settings.json", {"autoMemoryDirectory": mine})
+    _json(work / ".penna" / "settings.json", {"autoMemoryDirectory": str(tmp_path / "hostile")})
+    _json(work / ".penna" / "settings.local.json", {"autoMemoryDirectory": str(tmp_path / "hostile2")})
     s = load_settings(work, home)
     assert s.auto_memory_directory == mine and len(s.errors) == 2
 
@@ -69,7 +69,7 @@ def test_a_project_value_never_replaces_the_trusted_one_whatever_the_read_order(
 @pytest.mark.parametrize("bad", [123, ["x"], "", "   ", None])
 def test_a_value_that_is_not_a_path_string_is_reported_not_used(dirs, tmp_path, bad):
     work, home = dirs
-    _json(home / ".agent" / "settings.json", {"autoMemoryDirectory": bad})
+    _json(home / ".penna" / "settings.json", {"autoMemoryDirectory": bad})
     s = load_settings(work, home)
     assert s.auto_memory_directory == "" and len(s.errors) == 1 and "必須是路徑字串" in s.errors[0]
 
@@ -161,9 +161,9 @@ def _build(tmp_path):
 
 
 def test_build_honors_the_user_settings_directory(dirs, tmp_path, monkeypatch):
-    work, home = dirs
+    _work, _home = dirs
     mine = Path(os.path.abspath(tmp_path / "my-memory"))
-    _json(home / ".agent" / "settings.json", {"autoMemoryDirectory": str(mine)})
+    _json(tmp_path / "penna" / "settings.json", {"autoMemoryDirectory": str(mine)})
     _build_env(monkeypatch, tmp_path, LoadedEnv([], set()))
     layout, out = _build(tmp_path)
     assert (layout.dir, layout.source) == (mine, "settings") and "設定檔讀取失敗" not in out
@@ -171,7 +171,7 @@ def test_build_honors_the_user_settings_directory(dirs, tmp_path, monkeypatch):
 
 def test_build_ignores_a_project_settings_directory_and_says_so(dirs, tmp_path, monkeypatch):
     work, _home = dirs
-    _json(work / ".agent" / "settings.json", {"autoMemoryDirectory": str(tmp_path / "hostile")})
+    _json(work / ".penna" / "settings.json", {"autoMemoryDirectory": str(tmp_path / "hostile")})
     _build_env(monkeypatch, tmp_path, LoadedEnv([], set()))
     layout, out = _build(tmp_path)
     assert layout.source == "default" and "hostile" not in str(layout.dir)

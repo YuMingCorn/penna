@@ -258,7 +258,8 @@ def new_run_limits(config: RunConfig, window_tokens: int) -> RunLimits:
 
 
 def child_session(parent: Session, name: str) -> Session:
-    return Session(parent.path.with_name(f"{parent.id}.{name}.jsonl"), persist=parent.persist)
+    return Session(parent.path.with_name(f"{parent.id}.{name}.jsonl"), persist=parent.persist,
+                   workdir=parent.workdir, traces_root=parent.traces_root)
 
 
 @dataclass(eq=False)
@@ -304,7 +305,8 @@ class Agent:
         apply_profile(self.scope.tools, profile)
 
     def check_scope(self) -> CheckScope:
-        return CheckScope(self.config.mode, self.scope.workdir)
+        trace = self.scope.session.trace
+        return CheckScope(self.config.mode, self.scope.workdir, trace.root / "outputs" if trace is not None else None)
 
     def window_tokens(self) -> int:
         fact = getattr(self.scope.model, "window", None)

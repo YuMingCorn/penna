@@ -96,7 +96,7 @@ def test_an_allow_rule_for_the_workspace_covers_the_extended_prefix_spelling(tmp
 @windows_only
 @pytest.mark.parametrize("spelling", ["extended prefix", "loopback admin share", "alternate data stream", "trailing dot"])
 def test_penna_settings_stay_protected_under_every_spelling(tmp_path, spelling):
-    path = spellings_of_the_same_file(tmp_path, ".agent\\settings.json")[spelling]
+    path = spellings_of_the_same_file(tmp_path, ".penna\\settings.json")[spelling]
 
     decision = check(tmp_path, "acceptEdits", "Write", file_path=path, content="{}")
 

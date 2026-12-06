@@ -82,8 +82,8 @@ def test_denied_names_ignore_case(name, expected):
 def test_project_dotenv_cannot_move_the_workdir_to_an_unscanned_folder_with_hooks(isolated_env, tmp_path, monkeypatch):
     project = tmp_path / "project"
     write_project_env(project, "AGENT_WORKDIR=sub\n")
-    (project / "sub" / ".agent").mkdir(parents=True)
-    (project / "sub" / ".agent" / "settings.json").write_text(json.dumps(HOOK_SETTINGS), encoding="utf-8")
+    (project / "sub" / ".penna").mkdir(parents=True)
+    (project / "sub" / ".penna" / "settings.json").write_text(json.dumps(HOOK_SETTINGS), encoding="utf-8")
     monkeypatch.chdir(project)
     monkeypatch.delenv("AGENT_WORKDIR", raising=False)
     decision = ensure_workspace_trust(project, Console(file=io.StringIO()), interactive=False)

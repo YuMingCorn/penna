@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from penna.cli.render import JsonOutput
+from penna.context.config import user_project_dir
 from penna.runtime import events as ev
 from .agent_factory import make_agent
 
@@ -302,7 +303,7 @@ def test_done_seen_before_a_timeout_is_kept(tmp_path: Path, monkeypatch):
 
 
 def _write_session(wd: Path, *events: ev.Event) -> None:
-    sessions = wd / ".agent" / "sessions"
+    sessions = user_project_dir(wd)
     sessions.mkdir(parents=True, exist_ok=True)
     rows = [json.dumps({"kind": "event", "event": e.to_dict()}) for e in events]
     (sessions / "abc.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
@@ -563,7 +564,7 @@ def test_audit_picks_the_newest_report_by_name_when_none_is_given(tmp_path: Path
 # ---- compaction_recall -----------------------------------------------------------------------------------------
 
 def _write_trace(wd: Path, rows: list[dict]) -> None:
-    d = wd / ".agent" / "traces" / "run-1"
+    d = user_project_dir(wd) / "traces" / "run-1"
     d.mkdir(parents=True)
     lines = [json.dumps({"seq": i + 1, "ts": 0, "agent": "lead", **r}) for i, r in enumerate(rows)]
     (d / "events.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -651,16 +652,16 @@ def test_continue_and_the_task_env_reach_penna_only_where_the_task_asks_for_them
 
 @pytest.mark.asyncio
 async def test_the_hook_task_settings_load_and_block_through_penna_hook_dispatcher(tmp_path: Path):
-    """題目的 .agent/settings.json 用 penna 真的載入器載入、真的執行 hook 指令：事件改名或格式改變時這裡就失敗，
+    """題目的 .penna/settings.json 用 penna 真的載入器載入、真的執行 hook 指令：事件改名或格式改變時這裡就失敗，
     不會等到實機評測才發現 hook 沒載入。"""
     from penna.runtime.hooks import HookDispatcher, HookOrigin
 
     mod = _load_eval_module()
-    with_hooks = [t.id for t in mod.TASKS if "hooks" in json.loads(t.files.get(".agent/settings.json", "{}"))]
+    with_hooks = [t.id for t in mod.TASKS if "hooks" in json.loads(t.files.get(".penna/settings.json", "{}"))]
     assert with_hooks == ["hook_enforcement"]
     task, wd = _task(mod, tmp_path, "hook_enforcement")
     hooks = HookDispatcher(workdir=wd)
-    hooks.load_settings([(".agent/settings.json", json.loads(task.files[".agent/settings.json"])["hooks"])])
+    hooks.load_settings([(".penna/settings.json", json.loads(task.files[".penna/settings.json"])["hooks"])])
     assert hooks.errors == []
     origin = HookOrigin(session=None, agent_name="lead")
     blocked, _ = await hooks.before_tool(origin, "Write", {"file_path": str(wd / "forbidden.txt"), "content": "secret"})

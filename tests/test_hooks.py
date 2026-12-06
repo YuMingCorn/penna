@@ -238,8 +238,8 @@ def test_malformed_settings_structures_are_reported_not_raised(tmp_path):
 
 
 def test_settings_files_load_through_context_settings(tmp_path):
-    (tmp_path / ".agent").mkdir()
-    (tmp_path / ".agent/settings.json").write_text(json.dumps({"hooks": {
+    (tmp_path / ".penna").mkdir()
+    (tmp_path / ".penna/settings.json").write_text(json.dumps({"hooks": {
         "before_tool": [{"matcher": "Bash|Edit", "hooks": [{"type": "command", "command": "echo hi", "timeout": 5}]}],
         "Bogus": [],
         "on_stop": [{"hooks": [{"type": "prompt"}]}],

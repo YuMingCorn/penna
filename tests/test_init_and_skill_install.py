@@ -169,7 +169,7 @@ async def test_skills_add_and_remove_commands_reload_the_project(dirs, tmp_path)
     app, console = _app(home, work)
     res = await dispatch(f'/skills add "{src}" --scope user', app)
     assert not res.error and "已安裝 tdd" in out(console)
-    assert (home / ".agent" / "skills" / "tdd" / "SKILL.md").is_file()
+    assert (home / ".penna" / "skills" / "tdd" / "SKILL.md").is_file()
     assert app.agent.services.project.skills["tdd"].source == "personal"
     assert (await dispatch(f'/skills add "{src}" --scope user', app)).error   # 已存在、沒加 --force
     assert not (await dispatch(f'/skills add "{src}" --scope user --force', app)).error
@@ -183,12 +183,12 @@ async def test_skills_add_and_remove_commands_reload_the_project(dirs, tmp_path)
 
 def test_skill_paths_setting_adds_lowest_priority_folders(dirs):
     home, work = dirs
-    (work / ".agent").mkdir()
-    (work / ".agent" / "settings.json").write_text(json.dumps({"skillPaths": ["vendor/skills", str(home / "x")]}),
+    (work / ".penna").mkdir()
+    (work / ".penna" / "settings.json").write_text(json.dumps({"skillPaths": ["vendor/skills", str(home / "x")]}),
                                                    encoding="utf-8")
     _skill_src(work / "vendor" / "skills", "shared")
     _skill_src(work / "vendor" / "skills", "mine", desc="外部版本")
-    _skill_src(work / ".agent" / "skills", "mine", desc="專案版本")
+    _skill_src(work / ".penna" / "skills", "mine", desc="專案版本")
     settings = load_settings(work, home=home)
     assert settings.skill_paths == [work / "vendor" / "skills", home / "x"]
     project = ProjectContext.load(work, home, skill_paths=settings.skill_paths)
@@ -199,8 +199,8 @@ def test_skill_paths_setting_adds_lowest_priority_folders(dirs):
 
 def test_skill_paths_must_be_a_list(dirs):
     home, work = dirs
-    (work / ".agent").mkdir()
-    (work / ".agent" / "settings.json").write_text(json.dumps({"skillPaths": "vendor"}), encoding="utf-8")
+    (work / ".penna").mkdir()
+    (work / ".penna" / "settings.json").write_text(json.dumps({"skillPaths": "vendor"}), encoding="utf-8")
     assert any("skillPaths" in e for e in load_settings(work, home=home).errors)
 
 
@@ -241,7 +241,7 @@ def test_symlinks_and_staging_folders_are_not_installed_or_loaded(tmp_path):
 
 def test_leftover_staging_folder_is_not_a_skill(dirs):
     home, work = dirs
-    _skill_src(work / ".agent" / "skills", ".tdd.installing", name="tdd")
+    _skill_src(work / ".penna" / "skills", ".tdd.installing", name="tdd")
     assert "tdd" not in ProjectContext.load(work, home).skills
 
 
@@ -305,5 +305,5 @@ def test_linked_skill_folder_is_replaced_or_removed_without_touching_its_target(
 
 def test_install_folder_inside_the_skill_is_refused(tmp_path):
     root = _skill_src(tmp_path, "proj", name="proj")
-    report = install_skills(str(root), root / ".agent" / "skills")
+    report = install_skills(str(root), root / ".penna" / "skills")
     assert report.installed == [] and "裡面" in dict(report.skipped)["proj"]

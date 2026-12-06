@@ -244,8 +244,8 @@ async def test_the_usage_text_lists_every_flag_and_steers_to_the_env_form(tmp_pa
 # ---- 預設節點只有一個來源 ------------------------------------------------------------------------------
 
 def write_settings(work, body: dict) -> None:
-    (work / ".agent").mkdir(exist_ok=True)
-    (work / ".agent" / "settings.json").write_text(json.dumps(body), encoding="utf-8")
+    (work / ".penna").mkdir(exist_ok=True)
+    (work / ".penna" / "settings.json").write_text(json.dumps(body), encoding="utf-8")
 
 
 def built(work, *argv):

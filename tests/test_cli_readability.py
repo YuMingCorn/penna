@@ -14,13 +14,14 @@ from penna.cli.commands import GROUP_LABELS, dispatch, print_help
 from penna.cli.render import Renderer
 from penna.context.project import ProjectContext
 from penna.runtime import events as ev
+from penna.context.session import sessions_dir
 
 from .test_commands import make_app, out, squash
 from .test_cov_cli_commands import _sse, _start_stub, isolated_env  # noqa: F811
 
 
 def _skill(root: Path, name: str, extra: str = "", body: str = "第一行\n第二行") -> None:
-    d = root / ".agent" / "skills" / name
+    d = root / ".penna" / "skills" / name
     d.mkdir(parents=True, exist_ok=True)
     (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {name} 的說明\n{extra}---\n\n{body}",
                                 encoding="utf-8")
@@ -86,7 +87,7 @@ async def test_penna_config_subcommand_writes_setting_without_model(tmp_path, mo
     assert await amain(["config", "set", "max_turns", "7"]) == 0
     assert await amain(["config", "get", "max_turns"]) == 0
     assert "max_turns = 7" in capsys.readouterr().out
-    assert not (tmp_path / ".agent" / "sessions").exists()
+    assert not sessions_dir(tmp_path).exists()
 
 
 @pytest.mark.asyncio

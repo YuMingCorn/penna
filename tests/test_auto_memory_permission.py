@@ -184,9 +184,9 @@ def test_file_content_with_dot_dot_in_it_does_not_cost_the_write_its_channel(wor
 
 
 def test_an_untrusted_custom_root_is_fully_inert_not_even_a_deny(world):
-    """指到家目錄或 .agent 底下的自訂位置：通道什麼都不給，也不替那裡的 .. 或連結路徑下拒絕令；照一般規則問。"""
+    """指到家目錄或 .penna 底下的自訂位置：通道什麼都不給，也不替那裡的 .. 或連結路徑下拒絕令；照一般規則問。"""
     work, _hidden, _layout = world
-    folder = work / ".agent" / "memory"
+    folder = work / ".penna" / "memory"
     folder.mkdir(parents=True)
     sneaky = str(folder) + os.sep + "sub" + os.sep + ".." + os.sep + "x.md"
     for target in (str(folder / "x.md"), sneaky):
@@ -196,7 +196,7 @@ def test_an_untrusted_custom_root_is_fully_inert_not_even_a_deny(world):
 # ---- 資料夾裡仍受保護的名稱 ---------------------------------------------------------------
 
 @pytest.mark.parametrize("rel", [".env", ".env.local", "AGENTS.md", "agent.md", ".git/hooks/pre-commit",
-                                 ".agent/settings.json", "sub/.env", ".penna/trust.json"])
+                                 ".penna/settings.json", "sub/.env", ".penna/trust.json"])
 def test_protected_names_inside_the_folder_stay_on_the_ordinary_path(world, rel):
     work, _hidden, layout = world
     target = str(layout.dir / rel)
@@ -284,7 +284,7 @@ def test_a_custom_folder_outside_everything_protected_gets_the_channel(world, tm
     assert verdict(work, _custom(mine, "settings"), "Read", {"file_path": str(mine / "x.md")}) == "allow"
 
 
-@pytest.mark.parametrize("where", [".agent", ".git", ".agent/memory", "sub/.git"])
+@pytest.mark.parametrize("where", [".penna", ".git", ".penna/memory", "sub/.git"])
 def test_a_custom_folder_inside_a_protected_location_gets_no_channel(world, where):
     work, _hidden, _layout = world
     folder = work / where
@@ -309,7 +309,7 @@ def test_a_custom_folder_above_the_home_still_protects_the_dotfiles_under_it(wor
     work, _hidden, _layout = world
     folder = tmp_path / "shared"
     folder.mkdir()
-    for rel in (".agent/settings.json", ".penna/.env", ".git/config", "AGENTS.md", ".env"):
+    for rel in (".penna/settings.json", ".penna/.env", ".git/config", "AGENTS.md", ".env"):
         args = {"file_path": str(folder / rel), "content": "x"}
         assert verdict(work, _custom(folder), "Write", args, "acceptEdits") == "ask", rel
 

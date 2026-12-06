@@ -62,7 +62,7 @@ async def test_non_git_fails_closed(tmp_path):
     assert res[0].is_error and "不是 git repo" in res[0].content
     t = ctx.services.tasks.get("1")
     assert t.status == "needs_attention" and "worktree" in t.result
-    assert not (tmp_path / ".agent/worktrees").exists()
+    assert not (tmp_path / ".penna/worktrees").exists()
 
 
 @pytest.mark.asyncio
@@ -74,11 +74,11 @@ async def test_claim_creates_worktree_and_commit_required(tmp_path):
     ctx, s = make(tmp_path, model)
     ctx.services.tasks.create("修 add", isolation="worktree")
     ev1 = await run(ctx, s)
-    wt = tmp_path / ".agent/worktrees/task-1"
+    wt = tmp_path / ".penna/worktrees/task-1"
     created = [e for e in ev1 if isinstance(e, ev.WorktreeCreated)]
     assert created and created[0].branch == "agent/task-1" and wt.is_dir()
     assert str(wt) in results(ev1)[0].content and "Commit your work" in results(ev1)[0].content
-    assert ".agent/" in (tmp_path / ".git/info/exclude").read_text(encoding="utf-8")
+    assert ".penna/" in (tmp_path / ".git/info/exclude").read_text(encoding="utf-8")
     assert "agent/task-1" in git(tmp_path, "branch")
     # 改了但沒 commit：不能完成
     (wt / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
@@ -138,7 +138,7 @@ def test_merge_conflict_aborts_and_dirty_main_refused(tmp_path):
     git(tmp_path, "commit", "-qam", "main change")
     res = mgr.merge("1")
     assert not res.ok and res.conflicts == ["calc.py"]
-    assert not git(tmp_path, "status", "--porcelain").strip()    # .agent/ 已在 info/exclude，主目錄乾淨
+    assert not git(tmp_path, "status", "--porcelain").strip()    # .penna/ 已在 info/exclude，主目錄乾淨
     assert "# main" in (tmp_path / "calc.py").read_text(encoding="utf-8")       # merge --abort 後主目錄維持原狀
     (wt.path / "new.txt").write_text("x", encoding="utf-8")
     with pytest.raises(WorktreeError, match="不刪除"):
@@ -173,6 +173,6 @@ def test_workdir_in_repo_subdirectory(tmp_path):
     git(tmp_path, "commit", "-qm", "pkg")
     mgr = WorktreeManager(sub)
     wt = mgr.ensure("3")
-    assert wt.path == (sub / ".agent/worktrees/task-3").resolve()
+    assert wt.path == (sub / ".penna/worktrees/task-3").resolve()
     assert wt.workdir == wt.path / "pkg" and (wt.workdir / "m.py").is_file()
     assert [w.task_id for w in mgr.list()] == ["3"]

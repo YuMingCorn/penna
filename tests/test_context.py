@@ -24,10 +24,10 @@ def tree(tmp_path):
     repo = home / "repo"
     sub = repo / "sub"
     sub.mkdir(parents=True)
-    (home / ".agent").mkdir()
-    (home / ".agent/AGENTS.md").write_text("使用者層：回答用繁體中文", encoding="utf-8")
-    (repo / ".agent").mkdir()
-    (repo / ".agent/AGENTS.md").write_text("repo .agent AGENTS：用 unittest", encoding="utf-8")
+    (home / ".penna").mkdir()
+    (home / ".penna/AGENTS.md").write_text("使用者層：回答用繁體中文", encoding="utf-8")
+    (repo / ".penna").mkdir()
+    (repo / ".penna/AGENTS.md").write_text("repo .penna AGENTS：用 unittest", encoding="utf-8")
     (repo / "AGENTS.md").write_text("repo AGENTS：用 pytest\n@docs/style.md", encoding="utf-8")
     (repo / "docs").mkdir()
     (repo / "docs/style.md").write_text("風格：snake_case", encoding="utf-8")
@@ -38,7 +38,7 @@ def tree(tmp_path):
 def test_instruction_order_from_home_down_to_workdir(tree):
     home, repo, sub = tree
     paths = [p.relative_to(home).as_posix() for p in instruction_paths(sub, home) if p.is_relative_to(home)]
-    assert paths == [".agent/AGENTS.md", "repo/.agent/AGENTS.md", "repo/AGENTS.md", "repo/sub/agent.md"]
+    assert paths == [".penna/AGENTS.md", "repo/.penna/AGENTS.md", "repo/AGENTS.md", "repo/sub/agent.md"]
 
 
 def test_imports_expand_and_skip_code(tree, tmp_path):
@@ -56,7 +56,7 @@ def test_prompt_contains_instructions_in_priority_order(tree):
     home, repo, sub = tree
     p = ProjectContext.load(sub, home)
     text_ = "\n\n".join(t for _, t in p.section_texts())
-    order = [text_.index(x) for x in ("使用者層", "repo .agent AGENTS", "repo AGENTS", "風格：snake_case", "sub：這裡是前端")]
+    order = [text_.index(x) for x in ("使用者層", "repo .penna AGENTS", "repo AGENTS", "風格：snake_case", "sub：這裡是前端")]
     assert order == sorted(order) and "以後面的為準" in text_
 
 
@@ -82,10 +82,10 @@ def _skill(d: Path, name: str, desc: str, body: str):
 @pytest.mark.asyncio
 async def test_skill_listed_in_prompt_and_loaded_by_tool(tree):
     home, repo, _ = tree
-    _skill(home / ".agent/skills", "release", "發版流程", "舊版內容")
-    _skill(repo / ".agent/skills", "release", "發版流程（專案版）", "1. 跑測試\n2. 打 tag")
-    (repo / ".agent/skills/broken").mkdir(parents=True)
-    (repo / ".agent/skills/broken/SKILL.md").write_text("---\nname: broken\n---\nx", encoding="utf-8")
+    _skill(home / ".penna/skills", "release", "發版流程", "舊版內容")
+    _skill(repo / ".penna/skills", "release", "發版流程（專案版）", "1. 跑測試\n2. 打 tag")
+    (repo / ".penna/skills/broken").mkdir(parents=True)
+    (repo / ".penna/skills/broken/SKILL.md").write_text("---\nname: broken\n---\nx", encoding="utf-8")
     project = ProjectContext.load(repo, home)
     assert list(project.skills) == ["release"] and "description" in project.errors[0]
 

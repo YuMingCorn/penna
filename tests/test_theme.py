@@ -147,3 +147,18 @@ def test_the_theme_module_imports_nothing_heavy():
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "[]"
+
+
+@pytest.mark.asyncio
+async def test_the_theme_command_offers_a_keyboard_picker_and_escape_keeps_the_theme(tmp_path):
+    from .test_input_layer import FakeInputLayer, make_app as make_tty_app
+
+    fake = FakeInputLayer(choices=["forest", EOFError()])
+    app, _buf = make_tty_app(tmp_path, input_layer=fake)
+    start = current_theme().name
+    res = await dispatch("/theme", app)
+    prompt, choices, default, _free = fake.choice_calls[0]
+    assert [c.key for c in choices] == [th.name for th in list_themes()] and default == start
+    assert not res.error and current_theme().name == "forest"
+    await dispatch("/theme", app)                                   # Esc：不換主題
+    assert current_theme().name == "forest"

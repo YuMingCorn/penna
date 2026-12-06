@@ -65,7 +65,7 @@ def test_the_nearest_git_wins_for_nested_repos(tmp_path):
 @pytest.mark.parametrize("relative", [True, False])
 def test_a_git_file_worktree_resolves_to_the_main_repo_root(tmp_path, relative):
     main = _repo(tmp_path, "main")
-    wt = _linked_worktree(main, main / ".agent" / "worktrees" / "task-7", relative=relative)
+    wt = _linked_worktree(main, main / ".penna" / "worktrees" / "task-7", relative=relative)
     sub = wt / "src"
     sub.mkdir()
     assert git_repo_root(wt) == main.resolve()
@@ -122,7 +122,7 @@ def test_a_real_git_worktree_shares_the_main_repo_root(tmp_path):
     (main / "f.txt").write_text("x", encoding="utf-8")
     git("add", "f.txt")
     git("commit", "-q", "-m", "init")
-    wt = main / ".agent" / "worktrees" / "task-1"
+    wt = main / ".penna" / "worktrees" / "task-1"
     git("worktree", "add", "-q", "-b", "agent/task-1", str(wt))
     assert (wt / ".git").is_file()
     assert git_repo_root(wt) == main.resolve()
@@ -140,7 +140,7 @@ def test_the_memory_dir_is_one_per_repo_whatever_subfolder_penna_starts_in(tmp_p
     sub.mkdir(parents=True)
     assert _dir(sub, tmp_path) == _dir(root, tmp_path)
     assert _dir(root, tmp_path).parent.parent == tmp_path / "cfg" / "projects"
-    assert _dir(root, tmp_path).name == "memory" and not (root / ".agent").exists()      # 記憶不放在 repo 裡
+    assert _dir(root, tmp_path).name == "memory" and not (root / ".penna").exists()      # 記憶不放在 repo 裡
 
 
 def test_different_repos_get_different_memory_dirs(tmp_path):
@@ -151,13 +151,13 @@ def test_a_git_file_worktree_shares_the_main_repo_memory(tmp_path):
     main, home = _repo(tmp_path, "main"), tmp_path / "home"
     write_md(resolve_layout(main, config_dir=tmp_path / "cfg").dir / "feedback_shared.md", name="shared",
              description="the project uses uv", type="feedback")
-    wt = _linked_worktree(main, main / ".agent" / "worktrees" / "task-3", relative=True)
+    wt = _linked_worktree(main, main / ".penna" / "worktrees" / "task-3", relative=True)
     assert _dir(wt, tmp_path) == _dir(main, tmp_path)
     sub = wt / "pkg"
     sub.mkdir()
     assert _dir(sub, tmp_path) == _dir(main, tmp_path)
     assert [h.rel for h in scan_headers(resolve_layout(sub, config_dir=tmp_path / "cfg"))] == ["feedback_shared.md"]
-    assert not (wt / ".agent" / "memory").exists()                           # worktree 自己沒有另一份
+    assert not (wt / ".penna" / "memory").exists()                           # worktree 自己沒有另一份
 
 
 def test_without_git_the_workdir_names_the_memory_dir(tmp_path):
@@ -189,7 +189,7 @@ def test_guard_root_is_the_repo_root_except_at_the_workdir_or_the_home_folder(tm
     assert guard_root(work, home) == work
 
 
-# ---- 權限：repo 根目錄的 .agent/ 在工作資料夾之外 ---------------------------------
+# ---- 權限：repo 根目錄的 .penna/ 在工作資料夾之外 ---------------------------------
 
 class _AllowingClassifier:
     async def classify(self, tool, args, context):
@@ -197,7 +197,7 @@ class _AllowingClassifier:
 
 
 def test_repo_root_penna_files_stay_protected_from_a_subfolder(tmp_path):
-    """記憶改放 repo 根之後，從子資料夾啟動時根目錄的 .agent/ 落在工作資料夾外。它仍是 penna 會讀回來的設定與記憶，
+    """記憶改放 repo 根之後，從子資料夾啟動時根目錄的 .penna/ 落在工作資料夾外。它仍是 penna 會讀回來的設定與記憶，
     所以和在工作資料夾裡時一樣受保護（P5）：auto 模式不交給分類器、每次都問。根目錄的一般檔案照舊交給分類器。"""
     root = _repo(tmp_path)
     sub = root / "service"
@@ -209,6 +209,6 @@ def test_repo_root_penna_files_stay_protected_from_a_subfolder(tmp_path):
     def decide(rel: str):
         return asyncio.run(engine.check_async(write, {"file_path": str(root / rel), "content": "x"}))
 
-    for rel in (".agent/memory/x.md", ".agent/memory/MEMORY.md", ".agent/settings.json", ".git/hooks/pre-commit"):
+    for rel in (".penna/memory/x.md", ".penna/memory/MEMORY.md", ".penna/settings.json", ".git/hooks/pre-commit"):
         assert decide(rel).verdict == "ask", rel
     assert decide("README.txt").verdict == "allow"

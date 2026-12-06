@@ -102,17 +102,17 @@ async def test_model_pool_failover_and_probe_all():
 def test_settings_layered_nodes_and_persistence(tmp_path: Path):
     home = tmp_path / "home"
     work = tmp_path / "work"
-    (home / ".agent").mkdir(parents=True)
-    (work / ".agent").mkdir(parents=True)
+    (home / ".penna").mkdir(parents=True)
+    (work / ".penna").mkdir(parents=True)
 
-    (home / ".agent" / "settings.json").write_text(json.dumps({
+    (home / ".penna" / "settings.json").write_text(json.dumps({
         "models": {
             "nodes": {"home-gpu": {"base_url": "http://10.0.0.1:8080/v1", "engine": "llamacpp"}},
             "routing": {"lead": "home-gpu"},
         }
     }), encoding="utf-8")
 
-    local_path = work / ".agent" / "settings.local.json"
+    local_path = work / ".penna" / "settings.local.json"
     assert save_local_node(local_path, "edge", {"base_url": "http://127.0.0.1:11434/v1", "engine": "ollama", "tier": "low"})
     assert save_local_routing(local_path, "classifier", "edge")
 
@@ -133,7 +133,7 @@ async def test_cmd_model_add_route_and_probe(tmp_path: Path):
     )
     cfg = Config.from_env()
     cfg.workdir = tmp_path
-    perms = scoped_engine(tmp_path, local_settings=tmp_path / ".agent" / "settings.local.json")
+    perms = scoped_engine(tmp_path, local_settings=tmp_path / ".penna" / "settings.local.json")
     ctx = make_agent(tmp_path, m_main, permissions=perms, model_pool=pool, session=Session.create(tmp_path, persist=False))
     sess = ctx.scope.session
     console = Console(record=True, width=120)

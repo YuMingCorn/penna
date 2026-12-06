@@ -33,8 +33,8 @@ def work(tmp_path, monkeypatch) -> Path:
 
 
 def _settings(work: Path, data: dict) -> None:
-    (work / ".agent").mkdir(exist_ok=True)
-    (work / ".agent" / "settings.json").write_text(json.dumps(data), encoding="utf-8")
+    (work / ".penna").mkdir(exist_ok=True)
+    (work / ".penna" / "settings.json").write_text(json.dumps(data), encoding="utf-8")
 
 
 def _printed(work: Path, mutate=None) -> list[str]:
@@ -63,9 +63,9 @@ def test_a_clean_build_prints_nothing(work):
 
 def test_loop_1_settings_reader_errors_are_red_lines(work):
     _settings(work, {"config": {"bogus_key": 1}})
-    assert _printed(work) == ["設定檔讀取失敗：<WORK>/.agent/settings.json: 未知設定鍵 bogus_key"]
+    assert _printed(work) == ["設定檔讀取失敗：<WORK>/.penna/settings.json: 未知設定鍵 bogus_key"]
     _settings(work, {"config": {"max_turns": "x"}})
-    assert _printed(work) == ["設定檔讀取失敗：<WORK>/.agent/settings.json: max_turns 需要整數，收到 'x'"]
+    assert _printed(work) == ["設定檔讀取失敗：<WORK>/.penna/settings.json: max_turns 需要整數，收到 'x'"]
 
 
 def test_loop_2_config_override_errors_use_the_same_prefix(work):
@@ -88,24 +88,24 @@ def test_pool_warning_is_printed_as_is(work):
 
 
 def test_loop_5_skill_problems_have_a_skill_prefix(work):
-    folder = work / ".agent" / "skills" / "bad"
+    folder = work / ".penna" / "skills" / "bad"
     folder.mkdir(parents=True)
     (folder / "SKILL.md").write_text("---\nname: bad\n---\nbody", encoding="utf-8")
-    assert _printed(work) == ["Skill 讀取問題：<WORK>/.agent/skills/bad/SKILL.md: frontmatter 缺少 description，已略過"]
+    assert _printed(work) == ["Skill 讀取問題：<WORK>/.penna/skills/bad/SKILL.md: frontmatter 缺少 description，已略過"]
 
 
 def test_loop_6_hook_and_check_errors_share_one_prefix(work):
     _settings(work, {"hooks": {"NoEvent": []}})
     assert _printed(work) == [
-        "hook 設定錯誤：<WORK>/.agent/settings.json: 不支援的 hook 事件 'NoEvent'"
+        "hook 設定錯誤：<WORK>/.penna/settings.json: 不支援的 hook 事件 'NoEvent'"
         "（可用：before_tool、after_tool、after_edit、on_stop、on_error、on_permission_denied）"]
     _settings(work, {"postEditChecks": "x"})
-    assert _printed(work) == ["hook 設定錯誤：<WORK>/.agent/settings.json: postEditChecks 必須是清單"]
+    assert _printed(work) == ["hook 設定錯誤：<WORK>/.penna/settings.json: postEditChecks 必須是清單"]
 
 
 def test_all_kinds_together_come_out_in_loop_order(work):
     _settings(work, {"config": {"bogus_key": 1}, "models": {"sampling": {"nolead": {}}}, "hooks": {"NoEvent": []}})
-    folder = work / ".agent" / "skills" / "bad"
+    folder = work / ".penna" / "skills" / "bad"
     folder.mkdir(parents=True)
     (folder / "SKILL.md").write_text("---\nname: bad\n---\nbody", encoding="utf-8")
 

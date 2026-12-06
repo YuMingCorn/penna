@@ -1,6 +1,6 @@
 """P1-1：harness 對一次執行做的每個決定，都要在這次執行的 trace 裡看得到。
 
-trace = .agent/traces/<run-id>/events.jsonl 與底下的檔案。這裡只看公開行為：跑 query() / dispatch() / amain()，
+trace = .penna/traces/<run-id>/events.jsonl 與底下的檔案。這裡只看公開行為：跑 query() / dispatch() / amain()，
 再從 events.jsonl 與檔案讀回紀錄；模型一律是假的，不連網。
 涵蓋四塊：輔助判斷呼叫（auto 分類器、prompt hook）、權限與設定的改動、既有 trace 的四個錯誤、
 WebFetch 與 Browser 的完整原始輸出。
@@ -151,7 +151,7 @@ async def test_prompt_hook_under_an_unsaved_session_writes_nothing(tmp_path):
 
     assert [e for e in events if isinstance(e, ev.Done)][-1].final_text == "lead done"
     assert len(judge.requests) == 1                                  # 判斷真的跑了
-    assert s.trace is None and not (tmp_path / ".agent").exists()
+    assert s.trace is None and not (tmp_path / ".penna").exists()
 
 
 # ---- 2. 權限決定與設定改動 --------------------------------------------------------------

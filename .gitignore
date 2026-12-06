@@ -20,14 +20,16 @@ wheels/
 eval*.local.json
 
 # penna 執行期狀態（對話存檔、settings.local.json、任務、信箱、worktree）
-# 用 /* 而非 /，才能把 .agent/skills/ 反向納入版控
-.agent/*
-!.agent/skills/
+# 用 /* 而非 /，才能把 .penna/skills/ 反向納入版控；.agent/ 是改名前的舊位置
+.penna/*
+!.penna/skills/
+.agent/
 .claude/settings.local.json
 
 # 本機暫存（分析報告與 skill 留檔，其餘不進版控）
 temp/notes.txt
 temp/.agent/
+temp/.penna/
 
 # 測試覆蓋率與本機暫存（smoke venv、wheel、記分卡輸出）
 .coverage
@@ -35,3 +37,6 @@ temp/
 
 # internal reports, design notes and bench data (not published)
 internal/
+
+# 版本紀錄只留在本機（scripts/bump_version.py 仍會寫入）
+CHANGELOG.md

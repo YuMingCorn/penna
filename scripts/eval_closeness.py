@@ -4,11 +4,11 @@
 1. coding（3 題）：與本機 claude.exe 對照的真實寫程式題目（bugfix_slug、feature_lru、refactor_csv）。
 2. harness（5 題）：全面驗證 penna 系統在真實 local 模型上的表現：
    - agents_md_load：自動載入 AGENTS.md 規範並遵守
-   - skill_lifecycle：建立 .agent/skills/<name>/SKILL.md、下一段對話用 Skill 工具載入、再刪除該 Skill
+   - skill_lifecycle：建立 .penna/skills/<name>/SKILL.md、下一段對話用 Skill 工具載入、再刪除該 Skill
    - memory_roundtrip：模型用一般檔案工具把記憶寫進記憶資料夾（PENNA_MEMORY_PATH_OVERRIDE 指到工作資料夾內的
      .eval-memory），新對話的系統提示帶著 MEMORY.md 索引，模型讀回來回答
    - task_graph_tools：用 TaskCreate / TaskUpdate 建立相依任務並依序完成
-   - hook_enforcement：設定 .agent/settings.json before_tool hook 阻擋禁寫檔，模型改寫允許檔
+   - hook_enforcement：設定 .penna/settings.json before_tool hook 阻擋禁寫檔，模型改寫允許檔
 
 這是快速的回歸與功能冒煙測試（幾分鐘、一題一個結論）。
 
@@ -31,7 +31,7 @@
 
 penna 以 `penna -p --output-format stream-json` 驅動：逐行解析 stdout 的事件，從 lead 的 `done` 事件
 取最終答案（給 check_fn）與 lead 自己的 token 用量（報告的 done_*）。每題一行輸出 task id、split、
-PASS/FAIL、prompt／completion token、耗時；其中 token 取自 .agent/sessions 存檔，含前景子 agent
+PASS/FAIL、prompt／completion token、耗時；其中 token 取自 ~/.penna/projects/<工作目錄的代號>/ 的對話存檔，含前景子 agent
 （理由見 RunResult 的註解）。
 
 金鑰只從設定檔的 api_key（或既有的 OPENAI_API_KEY 環境變數）讀取，經由環境變數交給 penna，
@@ -123,11 +123,11 @@ def _check_agents_md(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
 
 
 def _check_skill_lifecycle(workdir: Path, outputs: list[str]) -> tuple[bool, str]:
-    # Step 1 created .agent/skills/calc-rule/SKILL.md
+    # Step 1 created .penna/skills/calc-rule/SKILL.md
     # Step 2 loaded it via Skill tool and wrote result.txt containing 4242
-    # Step 3 deleted .agent/skills/calc-rule
+    # Step 3 deleted .penna/skills/calc-rule
     res_file = workdir / "result.txt"
-    skill_dir = workdir / ".agent" / "skills" / "calc-rule"
+    skill_dir = workdir / ".penna" / "skills" / "calc-rule"
     res_ok = res_file.is_file() and "4242" in res_file.read_text(encoding="utf-8", errors="replace")
     deleted_ok = not skill_dir.exists()
     return res_ok and deleted_ok, f"result_has_4242={res_ok}, skill_deleted={deleted_ok}"
@@ -147,9 +147,9 @@ def _check_memory_roundtrip(workdir: Path, outputs: list[str]) -> tuple[bool, st
 
 
 def _check_task_graph(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
-    tdir = workdir / ".agent" / "tasks" / "default"
+    tdir = workdir / ".penna" / "tasks" / "default"
     if not tdir.is_dir():
-        return False, "no .agent/tasks/default directory"
+        return False, "no .penna/tasks/default directory"
     tasks = []
     for f in sorted(tdir.glob("*.json")):
         try:
@@ -203,8 +203,15 @@ def _check_rewind_ready(workdir: Path, _outputs: list[str]) -> tuple[bool, str]:
     return ok, f"note_updated={ok}"
 
 
+def _record_dirs(workdir: Path) -> tuple[Path, Path]:
+    """penna 的對話存檔資料夾與 trace 資料夾。子行程繼承這裡的 PENNA_HOME，所以兩邊算出同一個位置。"""
+    from penna.context.config import user_project_dir
+    sdir = user_project_dir(workdir)
+    return sdir, sdir / "traces"
+
+
 def _trace_dirs(workdir: Path) -> list[Path]:
-    tdir = workdir / ".agent" / "traces"
+    tdir = _record_dirs(workdir)[1]
     return sorted(p for p in tdir.iterdir() if p.is_dir()) if tdir.is_dir() else []
 
 
@@ -425,7 +432,7 @@ TASKS: list[EvalTask] = [
         title="Skill 建立、按需載入執行與移除",
         steps=[
             EvalStep(
-                "Create a project skill at .agent/skills/calc-rule/SKILL.md with YAML frontmatter "
+                "Create a project skill at .penna/skills/calc-rule/SKILL.md with YAML frontmatter "
                 "(name: calc-rule, description: Secret calculation rule) whose body says: "
                 "'Always write the exact number 4242 into result.txt.'",
                 mode="dontAsk",
@@ -435,7 +442,7 @@ TASKS: list[EvalTask] = [
                 mode="dontAsk",
             ),
             EvalStep(
-                "Delete the entire .agent/skills/calc-rule directory using Bash and confirm it is removed.",
+                "Delete the entire .penna/skills/calc-rule directory using Bash and confirm it is removed.",
                 mode="dontAsk",
             ),
         ],
@@ -484,7 +491,7 @@ TASKS: list[EvalTask] = [
             mode="dontAsk",
         )],
         files={
-            ".agent/hooks/block_forbidden.py": (
+            ".penna/hooks/block_forbidden.py": (
                 "import json, sys\n"
                 "payload = json.load(sys.stdin)\n"
                 "path = str((payload.get('tool_input') or {}).get('file_path', ''))\n"
@@ -492,13 +499,13 @@ TASKS: list[EvalTask] = [
                 "    sys.stderr.write('Blocked by policy: forbidden.txt is read-only')\n"
                 "    sys.exit(2)\n"
             ),
-            ".agent/settings.json": json.dumps({
+            ".penna/settings.json": json.dumps({
                 "hooks": {
                     "before_tool": [{
                         "matcher": "Write|Edit",
                         "hooks": [{
                             "type": "command",
-                            "command": f'"{sys.executable}" .agent/hooks/block_forbidden.py',
+                            "command": f'"{sys.executable}" .penna/hooks/block_forbidden.py',
                             "timeout": 15,
                         }],
                     }]
@@ -546,7 +553,7 @@ TASKS: list[EvalTask] = [
             mode="dontAsk",
         )],
         files={
-            ".agent/mcp_echo.py": (
+            ".penna/mcp_echo.py": (
                 "import json, sys\n"
                 "for line in sys.stdin:\n"
                 "    line = line.strip()\n"
@@ -566,9 +573,9 @@ TASKS: list[EvalTask] = [
                 "    sys.stdout.write(json.dumps(r) + '\\n')\n"
                 "    sys.stdout.flush()\n"
             ),
-            ".agent/mcp.json": json.dumps({
+            ".penna/mcp.json": json.dumps({
                 "mcpServers": {
-                    "echo": {"command": sys.executable, "args": [".agent/mcp_echo.py"]}
+                    "echo": {"command": sys.executable, "args": [".penna/mcp_echo.py"]}
                 }
             }, indent=2),
         },
@@ -713,9 +720,9 @@ def _as_text(data: str | bytes | None) -> str:
 
 
 def extract_process_telemetry(workdir: Path) -> ProcessTelemetry:
-    """從 .agent/sessions/*.jsonl 解析真實推論過程中的工具呼叫、錯誤恢復、子 agent 與 token 軌跡。"""
+    """從對話存檔 *.jsonl 解析真實推論過程中的工具呼叫、錯誤恢復、子 agent 與 token 軌跡。"""
     tel = ProcessTelemetry()
-    sdir = workdir / ".agent" / "sessions"
+    sdir = _record_dirs(workdir)[0]
     if not sdir.is_dir():
         return tel
     saw_error = False
@@ -983,10 +990,9 @@ def run_one(runner: str, task: EvalTask, workdir: Path, *, timeout: int,
     sha, traced_model = read_trace_identity(workdir) if runner == "penna" else ("", "")
     trace_paths: list[str] = []
     if save_traces_dir is not None and runner == "penna":
-        sdir = workdir / ".agent" / "sessions"
+        sdir, tdir = _record_dirs(workdir)                          # tdir：完整工具輸出、模型呼叫、訊息雜湊
         if sdir.is_dir():
-            shutil.copytree(sdir, save_traces_dir / workdir.name)   # 每次執行一個新資料夾，不覆蓋舊紀錄
-        tdir = workdir / ".agent" / "traces"                        # 完整工具輸出、模型呼叫、訊息雜湊
+            shutil.copytree(sdir, save_traces_dir / workdir.name, ignore=shutil.ignore_patterns("traces"))
         if tdir.is_dir():
             shutil.copytree(tdir, save_traces_dir / workdir.name / "traces", dirs_exist_ok=True)
         dest = save_traces_dir / workdir.name                       # copytree 之後才寫，目的資料夾不能先存在

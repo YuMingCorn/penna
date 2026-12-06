@@ -88,12 +88,12 @@ def test_auto_allow_tools(tmp_path):
 
 def test_settings_merge(tmp_path):
     home = tmp_path / "home"
-    (home / ".agent").mkdir(parents=True)
-    (home / ".agent/settings.json").write_text('{"permissions": {"allow": ["Bash(make)"]}}', encoding="utf-8")
+    (home / ".penna").mkdir(parents=True)
+    (home / ".penna/settings.json").write_text('{"permissions": {"allow": ["Bash(make)"]}}', encoding="utf-8")
     wd = tmp_path / "proj"
-    (wd / ".agent").mkdir(parents=True)
-    (wd / ".agent/settings.json").write_text('{"permissions": {"deny": ["Read(*.env)"], "defaultMode": "plan"}}', encoding="utf-8")
-    (wd / ".agent/settings.local.json").write_text("{broken", encoding="utf-8")
+    (wd / ".penna").mkdir(parents=True)
+    (wd / ".penna/settings.json").write_text('{"permissions": {"deny": ["Read(*.env)"], "defaultMode": "plan"}}', encoding="utf-8")
+    (wd / ".penna/settings.local.json").write_text("{broken", encoding="utf-8")
     s = load_settings(wd, home)
     assert s.allow == ["Bash(make)"] and s.deny == ["Read(*.env)"] and s.default_mode == "plan"
     assert len(s.errors) == 1
@@ -180,7 +180,7 @@ def test_always_persists_to_local_settings(tmp_path):
 
 
 def test_add_local_allow_keeps_other_keys_and_refuses_broken(tmp_path):
-    p = tmp_path / ".agent/settings.local.json"
+    p = tmp_path / ".penna/settings.local.json"
     p.parent.mkdir()
     p.write_text('{"hooks": {"x": 1}, "permissions": {"allow": ["Bash(make)"]}}', encoding="utf-8")
     assert add_local_allow(p, ["Bash(make)", "Bash(git add:*)"])
@@ -193,10 +193,10 @@ def test_add_local_allow_keeps_other_keys_and_refuses_broken(tmp_path):
 
 def test_settings_with_utf8_bom(tmp_path):
     # PowerShell 5.1 的 Out-File -Encoding utf8 會寫 BOM
-    (tmp_path / ".agent").mkdir()
-    (tmp_path / ".agent/settings.json").write_bytes(b"\xef\xbb\xbf" + b'{"permissions": {"allow": ["Bash(make)"]}}')
+    (tmp_path / ".penna").mkdir()
+    (tmp_path / ".penna/settings.json").write_bytes(b"\xef\xbb\xbf" + b'{"permissions": {"allow": ["Bash(make)"]}}')
     assert load_settings(tmp_path, home=tmp_path / "nohome").allow == ["Bash(make)"]
-    assert add_local_allow(tmp_path / ".agent/settings.json", ["Bash(x)"])
+    assert add_local_allow(tmp_path / ".penna/settings.json", ["Bash(x)"])
 
 
 
@@ -216,9 +216,9 @@ def test_always_allowing_an_edit_covers_only_the_workspace(tmp_path):
 
 
 
-@pytest.mark.parametrize("name", [".agent/settings.local.json", ".git/hooks/pre-commit", ".env", ".env.local",
+@pytest.mark.parametrize("name", [".penna/settings.local.json", ".git/hooks/pre-commit", ".env", ".env.local",
                                   "AGENTS.md", "sub/AGENTS.md", "agent.md", "sub/.git/hooks/pre-commit",
-                                  "sub/.agent/settings.local.json", "AGENTS.md:x", ".GIT/hooks/x",
+                                  "sub/.penna/settings.local.json", "AGENTS.md:x", ".GIT/hooks/x",
                                   "AGENTS.md.", ".env ", ".git./hooks/x", ".git", "sub/.git"])
 def test_always_allow_does_not_cover_penna_settings_git_or_env(tmp_path, name):
     """「一律允許」按鈕不涵蓋會改變 penna 行為或之後會執行的檔案：每次都問。設定檔裡管理者寫的 allow 規則仍有效。"""
@@ -257,13 +257,13 @@ def test_protected_files_get_no_always_and_ask_in_accept_edits(tmp_path):
 
 
 @pytest.mark.parametrize("name, protected", [
-    (".agent/settings.local.json", True), (".agent/trust.json", True), (".agent/AGENTS.md", True),
-    (".agent/skills/x/SKILL.md", True), ("sub/.agent/settings.json", True),
-    (".agent/worktrees/task-1/src/app.py", False),   # worktree 任務的修改：一般檔案
-    (".agent/worktrees/task-1/.git", True),           # worktree 的 gitlink
-    (".agent/memory/notes.md", True), (".agent/team-memory/x.md", True),   # 會被載入提示
-    (".agent/sessions/s.jsonl", True), (".agent/mailboxes/a.jsonl", True), (".agent/new-folder/x", True),
-    (".agent/plans/s1.md", False),
+    (".penna/settings.local.json", True), (".penna/trust.json", True), (".penna/AGENTS.md", True),
+    (".penna/skills/x/SKILL.md", True), ("sub/.penna/settings.json", True),
+    (".penna/worktrees/task-1/src/app.py", False),   # worktree 任務的修改：一般檔案
+    (".penna/worktrees/task-1/.git", True),           # worktree 的 gitlink
+    (".penna/memory/notes.md", True), (".penna/team-memory/x.md", True),   # 會被載入提示
+    (".penna/sessions/s.jsonl", True), (".penna/mailboxes/a.jsonl", True), (".penna/new-folder/x", True),
+    (".penna/plans/s1.md", False),
 ])
 def test_dot_agent_is_protected_except_worktrees_and_plans(tmp_path, name, protected):
     accept = eng(tmp_path, mode="acceptEdits")
@@ -283,6 +283,6 @@ async def test_auto_mode_never_hands_protected_files_to_the_classifier(tmp_path)
     e.engine.classifier = _AllowAll()
     ordinary = await e.check_async(T.get("Write"), {"file_path": "report.txt", "content": "x"})
     assert ordinary.verdict == "allow"
-    for name in (".git/hooks/pre-commit", "AGENTS.md", ".agent/settings.json"):
+    for name in (".git/hooks/pre-commit", "AGENTS.md", ".penna/settings.json"):
         d = await e.check_async(T.get("Write"), {"file_path": name, "content": "x"})
         assert d.verdict == "ask" and d.reason == "修改 penna 設定、git 或 .env 這類檔案"

@@ -299,6 +299,7 @@ class Env:
             if not self.workdir.is_dir():
                 raise SystemExit("--workdir must be the folder that penna web serves")
             self.outside = None
+            self.penna_home = None
             self.seed = f"{self.prefix}seed.txt"
             (self.workdir / self.seed).write_bytes(b"seed\n")
             self.created.add(self.seed)
@@ -316,15 +317,16 @@ class Env:
         for name, data in seeds.items():
             (self.workdir / name).write_bytes(data)
         self.created |= set(seeds)
-        (self.workdir / ".agent").mkdir()
+        (self.workdir / ".penna").mkdir()
         # deny rules: the web routes must honour them (web.py _check, _visible)
-        (self.workdir / ".agent" / "settings.json").write_text(json.dumps(
+        (self.workdir / ".penna" / "settings.json").write_text(json.dumps(
             {"permissions": {"deny": [f"Write({self.prefix}blocked*)", f"Read({self.prefix}private*)"]}}),
             encoding="utf-8")
+        self.penna_home = self.root / "penna_home"
         self.stub = StubModel().start()
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(SCRUB)}
         env.update({"OPENAI_BASE_URL": self.stub.base_url, "OPENAI_API_KEY": "stub-key", "AGENT_MODEL": "stub",
-                     "AGENT_CONTEXT_TOKENS": "128000", "AGENT_BROWSER": "false", "PENNA_HOME": str(self.root / "penna_home"),
+                     "AGENT_CONTEXT_TOKENS": "128000", "AGENT_BROWSER": "false", "PENNA_HOME": str(self.penna_home),
                      "HOME": str(home), "USERPROFILE": str(home), "PYTHONPATH": str(self.args.penna_root),
                      "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "AGENT_MODE": "default", "NO_COLOR": "1"})
         env.pop("HOMEDRIVE", None)
@@ -390,7 +392,10 @@ class Env:
         return report
 
     def main_session_events(self) -> list[dict]:
-        sdir = self.workdir / ".agent" / "sessions"
+        sys.path.insert(0, str(self.args.penna_root))
+        from penna.context.config import sanitize_path_key
+        home = Path(self.penna_home or os.environ.get("PENNA_HOME") or Path.home() / ".penna")
+        sdir = home / "projects" / sanitize_path_key(str(self.workdir.resolve()))
         out = []
         for p in sorted(sdir.glob("*.jsonl")) if sdir.is_dir() else []:
             if "." in p.stem:

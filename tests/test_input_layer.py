@@ -20,6 +20,7 @@ from penna.cli.input_layer import FALLBACK_NOTICE, Choice, InputRouter
 from penna.cli.render import Renderer
 from penna.context.session import Session
 from penna.task.store import TaskStore
+from penna.context.session import sessions_dir
 
 from .fake import FakeModel
 from .agent_factory import make_agent, scoped_engine
@@ -277,10 +278,10 @@ async def test_mode_interactive_picker_and_fallback(tmp_path):
 @pytest.mark.asyncio
 async def test_resume_interactive_picker_and_fallback(tmp_path):
     # 建立兩個可載入的對話存檔
-    s1 = Session(tmp_path / ".agent" / "sessions" / "sess-one.jsonl")
+    s1 = Session(sessions_dir(tmp_path) / "sess-one.jsonl")
     s1.append({"role": "user", "content": "hi 1"})
     s1.record(ev.Done(final_text="", stop_reason="end_turn", turns=1))   # 請求有結束
-    s2 = Session(tmp_path / ".agent" / "sessions" / "sess-two.jsonl")
+    s2 = Session(sessions_dir(tmp_path) / "sess-two.jsonl")
     s2.append({"role": "user", "content": "hi 2"})
     s2.record(ev.Done(final_text="", stop_reason="end_turn", turns=1))
 

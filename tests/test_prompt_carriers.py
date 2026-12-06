@@ -77,7 +77,7 @@ async def test_starting_a_background_command_says_the_model_will_be_notified(tmp
 
 async def test_the_skill_tool_is_sent_wherever_the_skill_list_is(tmp_path):
     home, work = tmp_path / "home", tmp_path / "work"
-    skill = work / ".agent" / "skills" / "demo" / "SKILL.md"
+    skill = work / ".penna" / "skills" / "demo" / "SKILL.md"
     skill.parent.mkdir(parents=True)
     home.mkdir()
     skill.write_text("---\nname: demo\ndescription: demo skill\n---\n\nbody", encoding="utf-8")

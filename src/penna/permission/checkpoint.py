@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-RECORD_EXCLUDES = (":(exclude,glob)**/.agent/sessions/**", ":(exclude,glob)**/.agent/traces/**")
+RECORD_EXCLUDES = (":(exclude,glob)**/.penna/traces/**",)
 MAX_SUMMARY_PATHS = 50
 TREE_ID = re.compile(r"[0-9a-f]{1,64}")
 

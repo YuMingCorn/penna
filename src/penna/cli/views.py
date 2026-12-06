@@ -275,7 +275,7 @@ def stats_view(app: App, c: Console, *, today: dt.date | None = None) -> list[Re
     st = collect_stats(app.agent.scope.workdir)
     today = today or dt.date.today()
     if not st.sessions:
-        return [section(c, "統計", Text("這個工作目錄還沒有對話存檔（.agent/sessions/）", style="dim"))]
+        return [section(c, "統計", Text("這個工作目錄還沒有對話存檔（~/.penna/projects/）", style="dim"))]
     total = st.prompt_tokens + st.completion_tokens
     active = len(st.days)
     streak, day = 0, today
@@ -291,7 +291,7 @@ def stats_view(app: App, c: Console, *, today: dt.date | None = None) -> list[Re
         rows.append(("平均每次請求", f"{fmt_k(total // st.requests)} tokens · {fmt_s(st.duration_s / st.requests) or '-'}"))
     if st.longest.requests:
         rows.append(("最多請求的對話", f"{st.longest.session}（{st.longest.requests} 次）"))
-    out: list[RenderableType] = [section(c, "總覽", kv_table(rows), subtitle="本工作目錄的 .agent/sessions/"),
+    out: list[RenderableType] = [section(c, "總覽", kv_table(rows), subtitle="本工作目錄在 ~/.penna/projects/ 的存檔"),
                                  section(c, f"每日請求（最近 {HEAT_WEEKS} 週）", activity_heatmap(c, st.days, today))]
     if st.tools:
         top = st.tools.most_common(8)

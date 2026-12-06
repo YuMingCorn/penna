@@ -28,7 +28,7 @@ from ..task.worktree import WorktreeManager
 from ..tools.browser import BrowserSession, PlaywrightBackend
 from ..context.config import (PROFILE_NAMES, PROFILE_REGISTRY, ChildEnv, Config, apply_config_overrides,
                               apply_model_profile, compaction_for, env_explicit_profile_fields,
-                              init_user_env, load_env, normalize_base_url, profile_guards)
+                              init_user_env, load_env, normalize_base_url, profile_guards, traces_root)
 from ..runtime.agent import Agent, RunConfig, RuntimeServices
 from ..runtime.hooks import HookDispatcher
 from ..runtime.loop import PermissionResult, query
@@ -129,12 +129,13 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     perms.classifier_retry_after = cfg.classifier_retry_after
     from ..permission.checkpoint import CheckpointManager
     from ..tools.mcp import MCPManager
+    trace_root = traces_root(cfg.workdir, cfg.trace_dir)
     if args.resume:
-        session = Session.load(cfg.workdir, args.resume)
+        session = Session.load(cfg.workdir, args.resume, trace_root)
     elif args.cont:
-        session = Session.latest(cfg.workdir)
+        session = Session.latest(cfg.workdir, trace_root)
     else:
-        session = Session.create(cfg.workdir)
+        session = Session.create(cfg.workdir, traces_root=trace_root)
     run_config = RunConfig(mode=mode, max_turns=cfg.max_turns, compaction=compaction_for(cfg), language=cfg.language,
                            profile=cfg.profile, guards=profile_guards(cfg), memory_select=cfg.memory_select,
                            token_budget=cfg.max_query_tokens or "auto")
@@ -155,6 +156,10 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         console.print(Text(f"Skill 讀取問題：{err}", style="yellow"))
     if loaded.ignored_names:
         console.print(Text(f"· 專案 .env 裡的 {'、'.join(sorted(loaded.ignored_names))} 已忽略（控制程式行為的名稱只信任你自己的環境）",
+                           style="yellow"), soft_wrap=True)
+    from ..context.config import legacy_dirs
+    for old_dir in legacy_dirs(cfg.workdir):
+        console.print(Text(f"· {old_dir} 是改名前的資料夾，penna 已不再讀它；要沿用裡面的設定請自己搬到 .penna",
                            style="yellow"), soft_wrap=True)
     for line in session.recovery.notices():
         console.print(Text(line, style="yellow"), soft_wrap=True)
@@ -253,7 +258,7 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
             suggestion = ", ".join("修改這個資料夾裡的檔案，penna 設定、.git、.env、AGENTS.md 除外" if s == "Edit(./**)" else s
                                    for s in req.suggestion) if can_always else ""
             if can_always:
-                where = "會嘗試寫進 .agent/settings.local.json，之後都不再問" if req.persist else "本次對話有效"
+                where = "會嘗試寫進 .penna/settings.local.json，之後都不再問" if req.persist else "本次對話有效"
                 console.print(Text(f"  [a] 會一律允許：{suggestion}（{where}）", style="dim"), soft_wrap=True)
             choices = [Choice("n", "拒絕", "可輸入 n <理由>"), Choice("y", "允許")]
             if can_always:

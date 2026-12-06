@@ -14,8 +14,8 @@ class SkillUse:
     last_used: float = 0.0
 
 
-def usage_path(root: Path) -> Path:
-    return Path(root) / ".agent" / USAGE_FILE
+def usage_path(penna_dir: Path) -> Path:
+    return Path(penna_dir) / USAGE_FILE
 
 
 def append_use(path: Path, name: str, via: str, ts: float | None = None) -> None:

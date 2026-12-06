@@ -17,7 +17,7 @@ SKIP_DIRS: frozenset[str] = frozenset({
     "venv",
     "__pycache__",
     "node_modules",
-    ".agent",
+    ".penna",
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",
@@ -386,7 +386,7 @@ SymbolOutline = Tool(
 
 RepoMap = Tool(
     "RepoMap",
-    "Return a compact token-budgeted symbol map of the repository (skipping .git, .venv, __pycache__, node_modules, .agent).",
+    "Return a compact token-budgeted symbol map of the repository (skipping .git, .venv, __pycache__, node_modules, .penna).",
     obj(
         {
             "path": {"type": "string", "description": "Optional subdirectory to map (default: workspace root)."},

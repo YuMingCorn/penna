@@ -63,7 +63,7 @@ class WorktreeManager:
         return f"agent/task-{task_id}"
 
     def path_for(self, task_id: str) -> Path:
-        return self.workdir / ".agent" / "worktrees" / f"task-{task_id}"
+        return self.workdir / ".penna" / "worktrees" / f"task-{task_id}"
 
     @staticmethod
     def _key(p: Path) -> str:
@@ -103,8 +103,8 @@ class WorktreeManager:
             else Path(common) / "info" / "exclude"
         exclude.parent.mkdir(parents=True, exist_ok=True)
         text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
-        if not any(line.strip() in (".agent/", ".agent", "/.agent/") for line in text.splitlines()):
-            exclude.write_text(text + ("" if text.endswith("\n") or not text else "\n") + ".agent/\n", encoding="utf-8")
+        if not any(line.strip() in (".penna/", ".penna", "/.penna/") for line in text.splitlines()):
+            exclude.write_text(text + ("" if text.endswith("\n") or not text else "\n") + ".penna/\n", encoding="utf-8")
 
     def ensure(self, task_id: str) -> Worktree:
         self.toplevel()
@@ -178,7 +178,7 @@ class WorktreeManager:
             self.toplevel()
         except WorktreeError:
             return []
-        root = self._key(self.workdir / ".agent" / "worktrees")
+        root = self._key(self.workdir / ".penna" / "worktrees")
         out = []
         for path, branch in self._registered().values():
             if self._key(path.parent) == root and path.name.startswith("task-"):

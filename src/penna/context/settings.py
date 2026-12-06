@@ -11,7 +11,7 @@ from ..permission.modes import MODE_ALIASES, UNPROMPTED_MODES
 from ..permission.rules import parse_rule
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
-from .config import CONFIG_SPECS, mask_url_password
+from .config import CONFIG_SPECS, mask_url_password, penna_home, project_dir
 
 Scope = Literal["user", "project", "local"]
 SCOPES: tuple[str, ...] = ("user", "project", "local")
@@ -21,10 +21,9 @@ _MODEL_BLOCK_KEYS = {"model": ("name", "model"), "base_url": ("base_url", "baseU
 
 
 def settings_files(workdir: Path, home: Path | None = None) -> list[Path]:
-    home = home or Path.home()
-    return [home / ".agent/settings.json",
-            workdir / ".agent/settings.json",
-            workdir / ".agent/settings.local.json"]
+    return [penna_home(home) / "settings.json",
+            project_dir(workdir) / "settings.json",
+            project_dir(workdir) / "settings.local.json"]
 
 
 def settings_path_for_scope(scope: Scope, workdir: Path, home: Path | None = None) -> Path:
@@ -364,7 +363,7 @@ def load_settings(workdir: Path, home: Path | None = None, restrict_project: boo
             s.errors.append(f"{path}: {e}")
             continue
         s.skipped.extend(skipped)
-    mcp_file = Path(workdir) / ".agent" / "mcp.json"
+    mcp_file = project_dir(workdir) / "mcp.json"
     if mcp_file.is_file():
         try:
             mdata = _read_json(mcp_file)
@@ -381,7 +380,7 @@ def load_settings(workdir: Path, home: Path | None = None, restrict_project: boo
 
 
 def local_settings_path(workdir: Path) -> Path:
-    return Path(workdir) / ".agent" / "settings.local.json"
+    return project_dir(workdir) / "settings.local.json"
 
 
 LOCAL_SETTINGS_LOCK_SECONDS = 10

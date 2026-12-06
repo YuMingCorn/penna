@@ -24,7 +24,7 @@ BODY = "BODY-MARK：每次發版都要在 RELEASES.md 寫一行"
 
 
 def _skill(layer_root: Path, folder: str, desc: str, body: str, name: str | None = None) -> Path:
-    d = layer_root / ".agent" / "skills" / folder
+    d = layer_root / ".penna" / "skills" / folder
     d.mkdir(parents=True, exist_ok=True)
     md = d / "SKILL.md"
     md.write_text(f"---\nname: {name or folder}\ndescription: {desc}\n---\n\n{body}", encoding="utf-8")
@@ -46,7 +46,7 @@ def _app_for(home: Path, work: Path, model: FakeModel | None = None):
 
 
 def _usage_lines(root: Path) -> list[dict]:
-    p = root / ".agent" / "skill-usage.jsonl"
+    p = root / ".penna" / "skill-usage.jsonl"
     if not p.is_file():
         return []
     return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -192,7 +192,7 @@ async def test_single_shot_in_restricted_mode_still_loads_the_project_skill(isol
     work = isolated_env
     monkeypatch.delenv("AGENT_TRUST", raising=False)
     _skill(work, "release", "發版流程", BODY)
-    (work / ".agent" / "settings.json").write_text(json.dumps({"hooks": {"on_stop": [
+    (work / ".penna" / "settings.json").write_text(json.dumps({"hooks": {"on_stop": [
         {"hooks": [{"type": "command", "command": "echo hi"}]}]}}), encoding="utf-8")
     routes = {("GET", "/v1/models"): (200, {"data": [{"id": "m"}]}),
               ("POST", "/v1/chat/completions"): (200, _sse("好"))}

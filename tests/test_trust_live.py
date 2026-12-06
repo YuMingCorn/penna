@@ -1,6 +1,6 @@
 """信任閘門的真實執行檢查：用真的 CLI 行程（python -m penna -p），對本機假的 OpenAI 伺服器跑。
 
-專案的 .agent/settings.json 放一個會建立標記檔的 command hook，使用者層（家目錄）也放一個：
+專案的 .penna/settings.json 放一個會建立標記檔的 command hook，使用者層（家目錄）也放一個：
 沒有 --trust 時，penna 照常回答（結束碼 0）、專案的 hook 沒有執行、使用者自己的 hook 照常執行；
 加上 --trust，專案的 hook 才執行。信任清單、家目錄、PENNA_HOME 都在暫存資料夾，不碰開發機的 ~/.penna。
 """
@@ -32,16 +32,16 @@ def _marker_hook(marker: Path) -> dict:
 async def _run_penna(tmp_path: Path, *extra: str) -> tuple[int, str, str, list[tuple[str, str]]]:
     project, home = tmp_path / "project", tmp_path / "home"
     project_marker, user_marker = tmp_path / "project-hook-ran", tmp_path / "user-hook-ran"
-    for folder in (project / ".agent", home / ".agent"):
+    for folder in (project / ".penna", home / ".penna"):
         folder.mkdir(parents=True, exist_ok=True)
-    (project / ".agent" / "settings.json").write_text(json.dumps(_marker_hook(project_marker)), encoding="utf-8")
-    (home / ".agent" / "settings.json").write_text(json.dumps(_marker_hook(user_marker)), encoding="utf-8")
+    (project / ".penna" / "settings.json").write_text(json.dumps(_marker_hook(project_marker)), encoding="utf-8")
+    (home / ".penna" / "settings.json").write_text(json.dumps(_marker_hook(user_marker)), encoding="utf-8")
 
     server, url, hits = await _start_stub({("GET", "/v1/models"): (200, {"data": [{"id": "m"}]}),
                                            ("POST", "/v1/chat/completions"): (200, _sse("STUB-ANSWER"))})
     env = {k: v for k, v in os.environ.items()
            if k not in ("AGENT_TRUST", "OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL", "AGENT_WORKDIR")}
-    env.update(HOME=str(home), USERPROFILE=str(home), PENNA_HOME=str(tmp_path / "penna-home"),
+    env.update(HOME=str(home), USERPROFILE=str(home), PENNA_HOME=str(home / ".penna"),
                AGENT_BROWSER="false", PYTHONUTF8="1",
                PYTHONPATH=str(Path(penna.__file__).resolve().parents[1]))   # 跑的是這份程式碼，不是別處安裝的
     try:

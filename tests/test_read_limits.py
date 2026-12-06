@@ -190,5 +190,5 @@ async def test_the_model_can_read_a_directory(tmp_path):
                        permissions=scoped_engine(tmp_path, "default", allow=["Read"]))
     events = [e async for e in query("what is here", agent)]
     result = next(e for e in events if isinstance(e, ev.ToolResult))
-    lines = result.content.splitlines()   # 對話存檔也會在這個資料夾建 .agent/
+    lines = result.content.splitlines()   # 對話存檔也會在這個資料夾建 .penna/
     assert not result.is_error and lines[lines.index("pkg/"):] == ["pkg/", "a.py"]

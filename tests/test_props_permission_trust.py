@@ -161,12 +161,12 @@ def test_a_trust_file_of_any_shape_trusts_only_the_valid_entries_and_can_be_rewr
 
 
 @PROPS
-@given(st.lists(st.sampled_from(["trust.json", ".agent/trust.json", "AGENTS.md"]), min_size=1, max_size=3, unique=True),
+@given(st.lists(st.sampled_from(["trust.json", ".penna/trust.json", "AGENTS.md"]), min_size=1, max_size=3, unique=True),
        st.lists(st.integers(0, 2), min_size=1, max_size=3), st.booleans())
 def test_a_repository_cannot_ship_its_own_trust_and_only_the_user_store_counts(files, variants, user_trusts):
     repo = ROOT / f"repo{next(_RUNS)}"
-    (repo / ".agent").mkdir(parents=True)
-    (repo / ".agent" / "settings.json").write_text(json.dumps(
+    (repo / ".penna").mkdir(parents=True)
+    (repo / ".penna" / "settings.json").write_text(json.dumps(
         {"hooks": {"on_stop": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}), encoding="utf-8")
     shown = [str(repo), str(repo).upper(), normalize_dir(repo)]
     payload = json.dumps({"version": 1, "trusted": [shown[v] for v in variants] + [normalize_dir(repo)]})
@@ -282,11 +282,11 @@ def loaded_hook_types(settings_obj) -> list:
 def test_restricted_loading_drops_exactly_the_launch_risks_and_reports_each_kind(project, local):
     base = ROOT / f"restricted{next(_RUNS)}"
     home, work = base / "home", base / "work"
-    (home / ".agent").mkdir(parents=True)
-    (work / ".agent").mkdir(parents=True)
-    (home / ".agent" / "settings.json").write_text(json.dumps({"mcpServers": {"user-mcp": {"command": "mine"}}}), encoding="utf-8")
-    (work / ".agent" / "settings.json").write_text(json.dumps(project), encoding="utf-8")
-    (work / ".agent" / "settings.local.json").write_text(json.dumps(local), encoding="utf-8")
+    (home / ".penna").mkdir(parents=True)
+    (work / ".penna").mkdir(parents=True)
+    (home / ".penna" / "settings.json").write_text(json.dumps({"mcpServers": {"user-mcp": {"command": "mine"}}}), encoding="utf-8")
+    (work / ".penna" / "settings.json").write_text(json.dumps(project), encoding="utf-8")
+    (work / ".penna" / "settings.local.json").write_text(json.dumps(local), encoding="utf-8")
     missing = base / "no-managed.json"
     restricted = load_settings(work, home=home, restrict_project=True)
     open_ = load_settings(work, home=home)
@@ -320,10 +320,10 @@ HOOK_SHAPES = [{"type": "command", "command": "echo hi"}, {"type": "command", "c
 def test_a_single_hook_shape_is_a_risk_only_when_it_would_run_a_command_or_call_a_url(entry, scope, event, neighbours):
     base = ROOT / f"hook{next(_RUNS)}"
     home, work = base / "home", base / "work"
-    (work / ".agent").mkdir(parents=True)
+    (work / ".penna").mkdir(parents=True)
     name = "settings.json" if scope == "project" else "settings.local.json"
     doc = {"hooks": {event: [{"hooks": [entry, *neighbours]}]}}
-    (work / ".agent" / name).write_text(json.dumps(doc), encoding="utf-8")
+    (work / ".penna" / name).write_text(json.dumps(doc), encoding="utf-8")
     restricted = load_settings(work, home=home, restrict_project=True)
     kinds = {item.kind for item in restricted.skipped}
     assert kinds == reference_risk_kinds(doc)

@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Callable, Literal, NamedTuple, Protocol
 
-from ..context.config import USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, user_config_dir
+from ..context.config import PROJECT_DIR_NAME, USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, user_config_dir
 from ..context.memory import MemoryLayout, PathTraversalError, memory_target
 from ..context.project import guard_root
 from ..context.settings import add_local_allow
@@ -45,7 +45,7 @@ Verdict = Literal["allow", "ask", "deny"]
 NO_ALWAYS_KINDS = {"git_merge"}
 MODE_LABELS: dict[str, str] = {
     "default": "標準互動模式。使用者逐一批准每個操作。",
-    "acceptEdits": "檔案編輯自動批准（.git、.agent（worktrees 與 plans 除外）、.env、AGENTS.md 除外）；其他所有變更操作需提示。",
+    "acceptEdits": "檔案編輯自動批准（.git、.penna（worktrees 與 plans 除外）、.env、AGENTS.md 除外）；其他所有變更操作需提示。",
     "plan": "唯讀。所有變更操作被阻擋。",
     "bypassPermissions": "一切允許。不檢查。僅內部/測試用。",
     "dontAsk": "全部允許，但仍記錄。不提示使用者。",
@@ -137,12 +137,12 @@ PROTECTED_NAMES = ("agents.md", "agent.md")
 UNPROTECTED_AGENT_SUBDIRS = ("worktrees", "plans")
 BASH_UNPROTECTED_AGENT_SUBDIRS = (*UNPROTECTED_AGENT_SUBDIRS, "skills")
 PROTECTED_REASON = "修改 penna 設定、git 或 .env 這類檔案"
-SECRET_ENV_REASON = "讀取 .env 或 .agent/settings.local.json 這類放金鑰的檔案"
+SECRET_ENV_REASON = "讀取 .env 或 .penna/settings.local.json 這類放金鑰的檔案"
 _GLOB_CHARS = re.compile(r"[*?\[]")
 
 
 _SHORT_NAME_ALIAS = re.compile(r"^([^~.]+)~\d+(?:\.([^.]*))?$")
-_SHORT_STEM_TO_LONG_NAME = {"agent": ".agent", "git": ".git", USER_CONFIG_DIR_NAME.lstrip("."): USER_CONFIG_DIR_NAME}
+_SHORT_STEM_TO_LONG_NAME = {"git": ".git", USER_CONFIG_DIR_NAME.lstrip("."): USER_CONFIG_DIR_NAME}
 
 
 def _long_form(name: str) -> str:
@@ -167,10 +167,10 @@ def _norm_part(part: str) -> str:
 def _protected_parts(parts: list[str], unprotected_subdirs: tuple[str, ...] = UNPROTECTED_AGENT_SUBDIRS) -> bool:
     if not parts:
         return False
-    if ".git" in parts or USER_CONFIG_DIR_NAME in parts:   # sub/.git/hooks，以及名為 .git 的檔案（gitlink，會把 git 導到別的資料夾）
+    if ".git" in parts:   # sub/.git/hooks，以及名為 .git 的檔案（gitlink，會把 git 導到別的資料夾）
         return True
     for i, p in enumerate(parts):
-        if p == ".agent" and (i >= len(parts) - 2 or parts[i + 1] not in unprotected_subdirs):
+        if p == PROJECT_DIR_NAME and (i >= len(parts) - 2 or parts[i + 1] not in unprotected_subdirs):
             return True
     name = parts[-1]
     return name in PROTECTED_NAMES or name == ".env" or name.startswith(".env.")
@@ -185,7 +185,7 @@ def _matches_key_file_name(name: str) -> bool:
 
 
 def _is_key_file(parts: list[str]) -> bool:
-    return any(a == ".agent" and _matches_key_file_name(b) for a, b in itertools.pairwise(parts))
+    return any(a == PROJECT_DIR_NAME and _matches_key_file_name(b) for a, b in itertools.pairwise(parts))
 
 
 def _path_pieces(word: str) -> list[str]:
@@ -205,7 +205,7 @@ def _is_stream_owner(name: str) -> bool:
 
 def _word_parts(word: str) -> list[str]:
     parts: list[str] = []
-    dot_names = (".agent", ".git", USER_CONFIG_DIR_NAME)
+    dot_names = (".git", USER_CONFIG_DIR_NAME)
     for raw in _path_pieces(word.replace('"', "").replace("'", "")):
         p = _norm_part(raw) if raw != ".." else ".."
         if not p:
@@ -237,7 +237,7 @@ def _bash_path_words(cmd: str) -> list[str]:
 
 
 _UNKNOWN_EXPANSION = re.compile(r"[$`{]")
-_DOT_AG = re.compile(r"(?:^|[/\\{,:=-])\.[ag]", re.IGNORECASE)
+_DOT_AG = re.compile(r"(?:^|[/\\{,:=-])\.[gp]", re.IGNORECASE)
 
 
 _USER_CONFIG_ENV_REF = re.compile(re.escape(USER_CONFIG_DIR_ENV), re.IGNORECASE)
@@ -292,7 +292,7 @@ def _bash_names_key_file(cmd: str) -> bool:
     if any(_is_key_file(p) for p in parts):
         return True
     names_key = any(p and _matches_key_file_name(p[-1]) for p in parts)
-    return names_key and any(".agent" in p for p in parts)
+    return names_key and any(PROJECT_DIR_NAME in p for p in parts)
 
 
 def _bash_mentions_secret_env(cmd: str) -> bool:
@@ -481,6 +481,7 @@ def deny_ask_match_views(command: str, depth: int = 0, finds: bool = False) -> C
 class CheckScope:
     mode: str
     workdir: Path
+    trace_outputs: Path | None = None   # 這個對話的 trace outputs/：被清掉的工具結果全文放這裡，模型可以讀回
 
 
 class Classifier(Protocol):
@@ -618,7 +619,7 @@ class PermissionEngine:
             parts = path.relative_to(Path.home().resolve()).parts
         except ValueError:
             return False
-        return bool(parts) and _norm_part(parts[0]) in (".agent", USER_CONFIG_DIR_NAME)
+        return bool(parts) and _norm_part(parts[0]) == USER_CONFIG_DIR_NAME
 
     def _memory_root_trusted(self, at: CheckScope, layout: MemoryLayout) -> bool:
         if layout.source == "default":
@@ -653,6 +654,14 @@ class PermissionEngine:
         if _protected_parts(parts) or _is_key_file(parts) or (parts and is_secret_env_name(parts[-1])):
             return None
         return Decision("allow", "自動記憶資料夾", "memory")
+
+    def _reads_trace_output(self, at: CheckScope, tool: Tool, args: dict) -> bool:
+        if at.trace_outputs is None or tool.kind != "read" or not tool.path_arg or self._read_source(tool, args):
+            return False
+        if _search_args_have_parent_segment(args):
+            return False
+        path = self._target(at, tool, args)
+        return path is not None and path.is_relative_to(at.trace_outputs.resolve())
 
     def _secret_env(self, at: CheckScope, tool: Tool, args: dict) -> bool:
         if tool.kind == "bash":
@@ -692,6 +701,8 @@ class PermissionEngine:
             return Decision("ask", "指令包在 bash -c、xargs、eval 裡或無法解析，看不出實際執行的內容", "rule")
         if (memory := self._memory_decision(at, tool, args)) is not None:
             return memory
+        if self._reads_trace_output(at, tool, args):
+            return Decision("allow", "這個對話的工具結果全文", "trace")
         allowed = self.allow + self.session_allow
         if self._guarded(at, tool, args):
             allowed = self.allow

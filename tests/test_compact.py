@@ -320,7 +320,7 @@ async def test_the_same_failing_call_is_refused_after_three_failures(tmp_path):
 async def test_permission_request_carries_always_suggestion(tmp_path):
     model = FakeModel(call("Bash", {"command": "git commit -m x"}), text("ok"))
     ctx, s = make(tmp_path, model)
-    ctx.services.permissions.local_settings = tmp_path / ".agent/settings.local.json"
+    ctx.services.permissions.local_settings = tmp_path / ".penna/settings.local.json"
     seen = []
 
     async def answer(req):
@@ -329,4 +329,4 @@ async def test_permission_request_carries_always_suggestion(tmp_path):
 
     await collect(query("commit", ctx, can_use_tool=answer))
     assert seen[0].suggestion == ["Bash(git commit:*)"] and seen[0].persist
-    assert "git commit:*" in (tmp_path / ".agent/settings.local.json").read_text(encoding="utf-8")
+    assert "git commit:*" in (tmp_path / ".penna/settings.local.json").read_text(encoding="utf-8")

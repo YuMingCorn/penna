@@ -10,9 +10,10 @@ from pathlib import Path
 import pytest
 
 from penna.context.config import Config
-from penna.context.memory import (INDEX_MAX_BYTES, INDEX_MAX_LINES, INDEX_TRUNCATED, MAX_HEADERS, MAX_KEY_CHARS,
+from penna.context.config import PROJECT_KEY_MAX_CHARS as MAX_KEY_CHARS, sanitize_path_key
+from penna.context.memory import (INDEX_MAX_BYTES, INDEX_MAX_LINES, INDEX_TRUNCATED, MAX_HEADERS,
                                   MemoryLayout, PathTraversalError, is_auto_memory_enabled,
-                                  load_index, memory_prompt_section, resolve_layout, sanitize_path_key, scan_headers,
+                                  load_index, memory_prompt_section, resolve_layout, scan_headers,
                                   validate_memory_path)
 from penna.context.project import ProjectContext
 from penna.context.session import Session

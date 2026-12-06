@@ -20,6 +20,7 @@ from penna.context.config import Config
 from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.context.settings import settings_path_for_scope
+from penna.context.session import sessions_dir
 from penna.task.store import TaskStore
 
 from .fake import FakeModel
@@ -287,7 +288,7 @@ def _call(name):
 
 
 def test_collect_stats_counts_lead_requests_and_all_tokens(tmp_path):
-    d = tmp_path / ".agent" / "sessions"
+    d = sessions_dir(tmp_path)
     d.mkdir(parents=True)
     main = [_call("Bash"), _done(), _call("Read"), _call("Read"), _done("worker", 50, 5), _done(turns=3)]
     (d / "20261201-100000-aaaaaa.jsonl").write_text("\n".join(json.dumps(x) for x in main) + "\n{broken",
@@ -300,7 +301,7 @@ def test_collect_stats_counts_lead_requests_and_all_tokens(tmp_path):
 
 
 def test_collect_stats_counts_a_request_whose_text_holds_a_unicode_line_separator(tmp_path):
-    d = tmp_path / ".agent" / "sessions"
+    d = sessions_dir(tmp_path)
     d.mkdir(parents=True)
     finished = _done()
     finished["event"]["final_text"] = "before after"
@@ -309,7 +310,7 @@ def test_collect_stats_counts_a_request_whose_text_holds_a_unicode_line_separato
 
 
 def test_stats_view_shows_overview_and_streak(tmp_path):
-    d = tmp_path / ".agent" / "sessions"
+    d = sessions_dir(tmp_path)
     d.mkdir(parents=True)
     for day in ("20261202", "20261203"):
         (d / f"{day}-090000-abcdef.jsonl").write_text(json.dumps(_done()), encoding="utf-8")
