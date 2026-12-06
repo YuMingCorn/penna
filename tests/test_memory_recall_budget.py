@@ -25,7 +25,7 @@ OLD_LINE = "以下是與這次輸入相關的記憶全文；與目前的使用�
 
 
 def _budget() -> int:
-    return getattr(memory_mod, "RECALL_MAX_CHARS", 12_000)    # 紅燈階段這個常數還不存在
+    return memory_mod.RECALL_MAX_CHARS
 
 
 def _headers(tmp_path, bodies: dict[str, str]):
