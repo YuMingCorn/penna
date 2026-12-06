@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import importlib.util
-import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -15,8 +14,8 @@ from rich.console import Console
 from rich.text import Text
 
 from ..runtime import events as ev
-from ..tools.files import ignored_dirs
 from .ask_form import QuestionForm, parse_reply, print_question, skipped_answer
+from .completion import make_completer
 from .history import DEFAULT_HISTORY_SIZE, make_history
 from .keymap import (ESC_TIMEOUT_S, add_edit_bindings, add_ignore_alt_chords, add_prompt_bindings,
                      add_single_line_paste, focus_window, hidden_field, install_vt_parser_guard, strip_continuation)
@@ -36,63 +35,11 @@ class Choice:
         return self.key if self.value is None else self.value
 
 
-AT_PATH_MAX_ENTRIES = 200
 PANEL_MAX_ROWS = 32
-
-
-def at_path_candidates(workdir: Path, partial: str) -> list[tuple[str, bool]]:
-    norm = partial.replace("\\", "/")
-    head, _, prefix = norm.rpartition("/")
-    base = workdir / head if head else workdir
-    if norm.startswith("/"):
-        base = Path(head or "/")
-    try:
-        entries = list(os.scandir(base))
-    except OSError:
-        return []
-    skip = ignored_dirs(workdir)
-    low = prefix.lower()
-    shown_head = head + "/" if head else ""
-    found: list[tuple[str, bool]] = []
-    for entry in entries:
-        name = entry.name
-        if name in skip or not name.lower().startswith(low):
-            continue
-        if name.startswith(".") and not prefix.startswith("."):
-            continue
-        try:
-            is_dir = entry.is_dir()
-        except OSError:
-            is_dir = False
-        found.append((shown_head + name + ("/" if is_dir else ""), is_dir))
-    found.sort(key=lambda it: (not it[1], it[0].lower()))
-    return found[:AT_PATH_MAX_ENTRIES]
 
 
 def _has_prompt_toolkit() -> bool:
     return importlib.util.find_spec("prompt_toolkit") is not None
-
-
-def make_completer(commands: list[tuple[str, str]], workdir: Path) -> Any:
-    from prompt_toolkit.completion import Completer, Completion
-
-    class ReplCompleter(Completer):
-        def get_completions(self, document, complete_event):
-            text = document.text_before_cursor
-            word = text.rsplit(None, 1)[-1] if text.strip() and not text[-1].isspace() else ""
-            if word.startswith("@"):
-                for rel, is_dir in at_path_candidates(workdir, word[1:]):
-                    yield Completion("@" + rel, start_position=-len(word),
-                                     display_meta="目錄" if is_dir else "")
-                return
-            if not text.startswith("/") or " " in text:
-                return
-            low = text.lower()
-            for name, desc in commands:
-                if name.lower().startswith(low):
-                    yield Completion(name, start_position=-len(text), display_meta=desc)
-
-    return ReplCompleter()
 
 
 def _match_choice(raw: str, choices: list[Choice], *, default: str | None, allow_free_text: bool) -> str | None:

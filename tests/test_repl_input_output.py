@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from rich.console import Console
 
-from penna.cli import input_layer as il
+from penna.cli import completion, input_layer as il
 from penna.cli.render import Renderer
 from penna.runtime import events as ev
 
@@ -36,17 +36,17 @@ def test_at_path_lists_one_level_dirs_first(tmp_path):
     (tmp_path / "a.txt").write_text("", encoding="utf-8")
     (tmp_path / "node_modules").mkdir()
     (tmp_path / ".hidden").write_text("", encoding="utf-8")
-    assert il.at_path_candidates(tmp_path, "") == [("src/", True), ("a.txt", False)]
-    assert il.at_path_candidates(tmp_path, "src/") == [("src/deep.py", False)]
-    assert il.at_path_candidates(tmp_path, "S") == [("src/", True)]
-    assert il.at_path_candidates(tmp_path, ".") == [(".hidden", False)]
-    assert il.at_path_candidates(tmp_path, "nope/") == []
+    assert completion.at_path_candidates(tmp_path, "") == [("src/", True), ("a.txt", False)]
+    assert completion.at_path_candidates(tmp_path, "src/") == [("src/deep.py", False)]
+    assert completion.at_path_candidates(tmp_path, "S") == [("src/", True)]
+    assert completion.at_path_candidates(tmp_path, ".") == [(".hidden", False)]
+    assert completion.at_path_candidates(tmp_path, "nope/") == []
 
 
 def test_at_path_caps_entries(tmp_path):
-    for i in range(il.AT_PATH_MAX_ENTRIES + 20):
+    for i in range(completion.AT_PATH_MAX_ENTRIES + 20):
         (tmp_path / f"f{i:04}.txt").write_text("", encoding="utf-8")
-    assert len(il.at_path_candidates(tmp_path, "")) == il.AT_PATH_MAX_ENTRIES
+    assert len(completion.at_path_candidates(tmp_path, "")) == completion.AT_PATH_MAX_ENTRIES
 
 
 def test_completer_merges_at_and_slash(tmp_path, monkeypatch):

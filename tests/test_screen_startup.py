@@ -120,11 +120,11 @@ async def test_a_screen_without_commands_still_completes_file_paths(tmp_path):
 
 @pytest.mark.asyncio
 async def test_a_deferred_screen_completes_nothing_until_the_commands_arrive_and_then_menus_the_draft(tmp_path, monkeypatch):
-    from penna.cli import input_layer
+    from penna.cli import completion
 
     built: list = []
-    real = input_layer.make_completer
-    monkeypatch.setattr(input_layer, "make_completer", lambda *a, **k: built.append(a) or real(*a, **k))
+    real = completion.make_completer
+    monkeypatch.setattr(completion, "make_completer", lambda *a, **k: built.append(a) or real(*a, **k))
     async with running(tmp_path, defer_completion=True) as (screen, inp):
         inp.send_text("/he")
         await until(lambda: screen.input_area.text == "/he")

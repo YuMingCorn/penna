@@ -633,7 +633,7 @@ class FullScreen:
         if self._completer_obj is None:
             from pathlib import Path
 
-            from .input_layer import make_completer
+            from .completion import make_completer
             self._completer_obj = make_completer(self._commands, Path(self._workdir))
         return self._completer_obj
 

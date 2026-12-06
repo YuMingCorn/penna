@@ -438,7 +438,7 @@ class SteerInput:
         from prompt_toolkit.history import InMemoryHistory
         from prompt_toolkit.styles import Style
 
-        from .input_layer import make_completer
+        from .completion import make_completer
 
         install_vt_parser_guard()
         r = self.router

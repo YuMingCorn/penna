@@ -51,12 +51,10 @@ UPWARD_IMPORT_EXCEPTIONS = frozenset({
 
 RUNTIME_MODULE_CYCLES = (
     frozenset({"cli", "cli.app", "cli.launch"}),
-    frozenset({"cli.input_layer", "cli.steering"}),
 )
 
 CYCLE_DODGING_DEFERRALS = frozenset({
     ("cli.launch", "cli.app"),
-    ("cli.steering", "cli.input_layer"),
 })
 
 _PRIVATE_NAMES_BY_MODULE_PAIR = {

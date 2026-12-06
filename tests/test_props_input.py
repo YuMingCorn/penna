@@ -24,7 +24,8 @@ from penna.cli import history as hist
 from penna.cli import keymap
 from penna.cli.ask_form import QuestionForm, parse_reply
 from penna.cli.history import HISTORY_FILE, PennaHistory
-from penna.cli.input_layer import InputRouter, DeferredEchoLine, make_completer
+from penna.cli.completion import make_completer
+from penna.cli.input_layer import InputRouter, DeferredEchoLine
 from penna.runtime import events as ev
 
 PROFILE = dict(deadline=None, derandomize=True, database=None,
