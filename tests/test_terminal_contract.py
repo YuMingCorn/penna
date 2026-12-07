@@ -115,7 +115,8 @@ CASES: dict[str, tuple[Callable[[Path], tuple[Any, asyncio.Event | None]], type,
     "stop_blocked": (_stop_blocked, ev.TerminalStopBlocked,
                      lambda ms: ms[-1]["role"] == "assistant" and ms[-1]["content"] == "r3"),
     "error": (_error, ev.TerminalError,
-              lambda ms: ms[-1]["role"] == "user" and "x" in ms[-1]["content"]),
+              lambda ms: len(ms) >= 2 and ms[-2]["role"] == "user" and "x" in ms[-2]["content"]
+              and ms[-1]["role"] == "assistant" and "error" in ms[-1]["content"].lower()),
     "interrupted": (_interrupted, ev.TerminalInterrupted,
                     lambda ms: len(ms) >= 2 and ms[-2]["role"] == "tool" and ms[-2]["tool_call_id"] == "c1"
                     and ms[-1]["role"] == "assistant" and "Interrupted" in ms[-1]["content"]),

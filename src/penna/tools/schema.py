@@ -82,10 +82,6 @@ def _coerce_lossless(kind: str, value: Any) -> tuple[bool, Any]:
     return False, value
 
 
-def _enum_equal(a: Any, b: Any) -> bool:
-    return isinstance(a, bool) == isinstance(b, bool) and a == b
-
-
 def _is_checkable_schema(schema: Any) -> bool:
     return isinstance(schema, dict) and not any(k in schema for k in PASSTHROUGH_KEYS)
 
@@ -114,7 +110,7 @@ def _check(schema: Any, value: Any, path: str, check_items: bool) -> tuple[Any, 
             errors += problems
         value = fitted
     enum = schema.get("enum")
-    if isinstance(enum, list) and not any(_enum_equal(value, e) for e in enum):
+    if isinstance(enum, list) and not any(isinstance(value, bool) == isinstance(e, bool) and value == e for e in enum):
         shown = ", ".join(_show(e) for e in enum[:ERROR_ENUM_MAX_CHOICES]) + (", …" if len(enum) > ERROR_ENUM_MAX_CHOICES else "")
         errors.append(f"{path}: expected one of {shown}, received {_show(value)}")
     return value, errors

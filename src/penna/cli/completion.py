@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -129,6 +129,22 @@ def slash_matches(commands: Sequence[tuple[str, str]], text: str) -> list[tuple[
     return [commands[i] for _, i in scored]
 
 
+def with_alias_matches(commands: Sequence[tuple[str, str]], aliases: Mapping[str, str],
+                       text: str) -> list[tuple[str, str]]:
+    """slash_matches 再加上別名（/q、/config）：只在查詢字非空、別名以它開頭、目標指令在清單裡時才列，
+    排在開頭符合的指令之後、模糊結果之前；和輸入完全相同的別名排第一個。說明沿用目標指令的。"""
+    matches = slash_matches(commands, text)
+    low = text.lower()
+    if len(low) < 2:
+        return matches
+    descs = {name.lower(): desc for name, desc in commands}
+    hits = [(alias, f"{descs[target.lower()]}（同 {target}）") for alias, target in aliases.items()
+            if alias.lower().startswith(low) and target.lower() in descs and alias.lower() not in descs]
+    hits.sort(key=lambda hit: hit[0].lower() != low)
+    cut = next((i for i, (name, _) in enumerate(matches) if not name.lower().startswith(low)), len(matches))
+    return matches[:cut] + hits + matches[cut:]
+
+
 def model_subcommand_matches(text: str) -> list[tuple[str, str]] | None:
     """輸入是「/model 」加上還沒打完的子指令時，回傳開頭符合的子指令；不是這種輸入時回 None。"""
     head, sep, rest = text.partition(" ")
@@ -138,14 +154,31 @@ def model_subcommand_matches(text: str) -> list[tuple[str, str]] | None:
     return [(name, desc) for name, desc in MODEL_SUBCOMMANDS if name.startswith(low)]
 
 
+DEFAULT_ALIASES: dict[str, str] = {
+    "/quit": "/exit",
+    "/q": "/exit",
+    "/tokens": "/usage",
+    "/cost": "/usage",
+    "/ls-sessions": "/sessions",
+    "/perm": "/permissions",
+    "/rules": "/permissions",
+    "/config": "/settings",
+}
+
+
 def make_completer(commands: SlashCommands, workdir: Path,
-                   read_denied: Callable[[], Denied] | None = None) -> Any:
+                   read_denied: Callable[[], Denied] | None = None,
+                   aliases: Mapping[str, str] | None = None) -> Any:
     """commands 可以是固定的清單，也可以是每次補全時才呼叫的函式（Skill 熱載入後，補全清單馬上跟著變）。
-    read_denied 每次掃描前取一次讀取拒絕規則（規則可能在對話中改變）。"""
+    read_denied 每次掃描前取一次讀取拒絕規則（規則可能在對話中改變）。
+    aliases 是別名 → 指令名稱；沒給時用內建指令的別名表。"""
     from prompt_toolkit.completion import Completer, Completion
 
     def current_commands() -> Sequence[tuple[str, str]]:
         return commands() if callable(commands) else commands
+
+    def current_aliases() -> Mapping[str, str]:
+        return DEFAULT_ALIASES if aliases is None else aliases
 
     def last_word(text: str) -> str:
         return text.rsplit(None, 1)[-1] if text.strip() and not text[-1].isspace() else ""
@@ -179,7 +212,7 @@ def make_completer(commands: SlashCommands, workdir: Path,
                 return
             if not text.startswith("/") or " " in text:
                 return
-            for name, desc in slash_matches(current_commands(), text):
+            for name, desc in with_alias_matches(current_commands(), current_aliases(), text):
                 yield Completion(name, start_position=-len(text), display_meta=desc)
 
     return ReplCompleter()

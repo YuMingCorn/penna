@@ -221,7 +221,19 @@ def _word_parts(word: str) -> list[str]:
     return parts
 
 
-def _bash_path_words(cmd: str) -> list[str]:
+_CACHED_TEXT_MAX_CHARS = 4096   # 比這長的指令（heredoc 寫檔）不進快取，免得快取留住大量文字
+
+
+def _bash_path_words(cmd: str) -> tuple[str, ...]:
+    return _bash_path_words_cached(cmd) if len(cmd) <= _CACHED_TEXT_MAX_CHARS else _bash_path_words_uncached(cmd)
+
+
+@lru_cache(maxsize=1024)
+def _bash_path_words_cached(cmd: str) -> tuple[str, ...]:
+    return _bash_path_words_uncached(cmd)
+
+
+def _bash_path_words_uncached(cmd: str) -> tuple[str, ...]:
     out: list[str] = []
     for seg in bash_segments(cmd):
         try:
@@ -233,7 +245,7 @@ def _bash_path_words(cmd: str) -> list[str]:
             for p in pieces:
                 if p:
                     out += [p, p.replace("\\", "")] if "\\" in p else [p]
-    return out
+    return tuple(out)
 
 
 _UNKNOWN_EXPANSION = re.compile(r"[$`{]")
@@ -251,27 +263,27 @@ def _is_prefix(prefix: list[str], parts: list[str]) -> bool:
     return bool(prefix) and parts[:len(prefix)] == prefix
 
 
-def _config_dir_prefixes(workdir: Path) -> list[list[str]]:
-    cfg = user_config_dir().resolve()
+def _config_dir_prefixes(workdir: Path, resolve: Callable[[Path], Path] = Path.resolve) -> list[list[str]]:
+    cfg = resolve(user_config_dir())
     prefixes = [_word_parts(str(cfg))]
     try:
-        prefixes.append(_word_parts(str(cfg.relative_to(workdir.resolve()))))
+        prefixes.append(_word_parts(str(cfg.relative_to(resolve(workdir)))))
     except ValueError:
         pass
     return [p for p in prefixes if p]
 
 
-def _cmd_contains_config_dir_literal(cmd: str) -> bool:
-    cfg = _squash(str(user_config_dir().resolve()))
+def _cmd_contains_config_dir_literal(cmd: str, resolve: Callable[[Path], Path] = Path.resolve) -> bool:
+    cfg = _squash(str(resolve(user_config_dir())))
     return bool(cfg) and re.search(re.escape(cfg) + r"(?![\w.-])", _squash(cmd)) is not None
 
 
-def _bash_touches_config_dir(cmd: str, workdir: Path) -> bool:
-    prefixes = _config_dir_prefixes(workdir)
+def _bash_touches_config_dir(cmd: str, workdir: Path, resolve: Callable[[Path], Path] = Path.resolve) -> bool:
+    prefixes = _config_dir_prefixes(workdir, resolve)
     if any(_USER_CONFIG_ENV_REF.search(w) or any(_is_prefix(p, _word_parts(w)) for p in prefixes)
            for w in _bash_path_words(cmd)):
         return True
-    return _cmd_contains_config_dir_literal(cmd)
+    return _cmd_contains_config_dir_literal(cmd, resolve)
 
 
 def _may_expand_to_protected_dir(word: str) -> bool:
@@ -335,7 +347,8 @@ def _relative_posix(path: PurePath, base: PurePath) -> str | None:
     return PurePosixPath(*path.parts[prefix:]).as_posix()
 
 
-def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path) -> bool:
+def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path,
+                        resolve: Callable[[Path], Path] = Path.resolve) -> bool:
     if spec.startswith("//"):
         pat = spec[2:]
         drive, rel = _strip_anchor(path)
@@ -351,7 +364,7 @@ def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path) -> bo
             base, pat = resolved_workdir, spec.lstrip("/").removeprefix("./")
             if "/" not in pat:
                 pat = "**/" + pat
-        rel = _relative_posix(path, base if base is resolved_workdir else base.resolve())
+        rel = _relative_posix(path, base if base is resolved_workdir else resolve(base))
         if rel is None:
             return False
     rx = _glob_to_regex(pat)
@@ -386,14 +399,220 @@ def _fragment_tokenizations(fragment: str) -> list[list[str]]:
     return found or [fragment.split()]
 
 
+_STDIN_REDIRECT = re.compile(r"^\d*<")
+_HEREDOC_DELIM_QUOTED = re.compile(
+    r"""(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|\\([A-Za-z_][A-Za-z0-9_]*))(?=$|[\s;|&()<>#])"""
+)
+_HEREDOC_DELIM_UNQUOTED = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?=$|[\s;|&()<>#])")
+_HEREDOC_UNSAFE_COMMANDS = _POSIX_SHELLS | _OPAQUE_HEADS | _COMMAND_RUNNERS | {"source", "ssh", "busybox"}
+
+
+def _shell_reads_stdin_or_string(words: list[str]) -> bool:
+    args = words[1:]
+    if len(args) == 1 and args[0] in ("--version", "--help"):
+        return False
+    has_operand = False
+    for w in args:
+        if _STDIN_REDIRECT.match(w):
+            return True
+        if w.startswith("-") and not w.startswith("--"):
+            if "c" in w or "s" in w:
+                return True
+        elif not w.startswith("-"):
+            has_operand = True
+    return not has_operand
+
+
 def _opaque_head(head: str, words: list[str]) -> bool:
     if head in _OPAQUE_HEADS:
         return True
-    return head in _POSIX_SHELLS and any(w.startswith("-") and not w.startswith("--") and "c" in w for w in words[1:])
+    return head in _POSIX_SHELLS and _shell_reads_stdin_or_string(words)
+
+
+def _header_invokes_unsafe_command(line: str) -> bool:
+    for fragment in _FINE_SPLIT.split(line):
+        fragment = fragment.strip()
+        if not fragment:
+            continue
+        for words in _fragment_tokenizations(fragment):
+            i = 0
+            wide = False
+            while i < len(words):
+                name = _command_name(_bare(words[i]).lstrip("\\"))
+                if _ASSIGNMENT.match(words[i]) or name in _SHELL_KEYWORDS:
+                    i += 1
+                elif name in _LAUNCHERS:
+                    i += 1
+                    while i < len(words) and words[i].startswith("-"):
+                        i += 1
+                        wide = True
+                else:
+                    break
+            rest = [_bare(w) for w in words[i:]]
+            if not rest:
+                continue
+            head = _command_name(rest[0].lstrip("\\"))
+            if head in _HEREDOC_UNSAFE_COMMANDS or head == ".":
+                return True
+            if wide or runs_other_commands(rest):
+                if any(_command_name(w.lstrip("\\")) in _HEREDOC_UNSAFE_COMMANDS for w in rest[1:]):
+                    return True
+    return False
+
+
+def _scan_heredoc_line(
+    line: str,
+    in_single: bool,
+    in_double: bool,
+    in_backtick: bool,
+    paren_stack: list[str],
+) -> tuple[list[tuple[str, bool, bool]], bool, bool, bool, bool, bool]:
+    heredocs: list[tuple[str, bool, bool]] = []
+    unsafe_syntax = False
+    escaped = False
+    i, n = 0, len(line)
+    while i < n:
+        c = line[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if in_single:
+            if c == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if c == "\\":
+                escaped = True
+            elif c == '"':
+                in_double = False
+            i += 1
+            continue
+        if c == "\\":
+            escaped = True
+            i += 1
+            continue
+        if c == "'":
+            in_single = True
+            i += 1
+            continue
+        if c == '"':
+            in_double = True
+            i += 1
+            continue
+        if c == "`":
+            in_backtick = not in_backtick
+            i += 1
+            continue
+        if c == "$" and i + 2 < n and line[i + 1:i + 3] == "((":
+            paren_stack.append("arith")
+            i += 3
+            continue
+        if c == "$" and i + 1 < n and line[i + 1] == "(":
+            paren_stack.append("cmd")
+            i += 2
+            continue
+        if c == "(" and i + 1 < n and line[i + 1] == "(" and "arith" not in paren_stack:
+            paren_stack.append("arith")
+            i += 2
+            continue
+        if c == "(" and paren_stack:
+            paren_stack.append("paren")
+            i += 1
+            continue
+        if c == ")" and paren_stack:
+            if paren_stack[-1] == "arith" and i + 1 < n and line[i + 1] == ")":
+                paren_stack.pop()
+                i += 2
+                continue
+            if paren_stack[-1] in ("cmd", "paren"):
+                paren_stack.pop()
+            i += 1
+            continue
+        if c == "#" and (i == 0 or line[i - 1] in " \t;|&()<>"):
+            break
+        if c == "<" and i + 1 < n and line[i + 1] == "<":
+            if i + 2 < n and line[i + 2] == "<":
+                i += 3
+                continue
+            if "arith" in paren_stack:
+                i += 2
+                continue
+            if "cmd" in paren_stack or in_backtick:
+                unsafe_syntax = True
+            j = i + 2
+            strip_tabs = j < n and line[j] == "-"
+            if strip_tabs:
+                j += 1
+            while j < n and line[j] in " \t":
+                j += 1
+            if m := _HEREDOC_DELIM_QUOTED.match(line, j):
+                delim = m.group(1) or m.group(2) or m.group(3)
+                heredocs.append((delim, strip_tabs, True))
+                i = m.end()
+            elif m := _HEREDOC_DELIM_UNQUOTED.match(line, j):
+                heredocs.append((m.group(1), strip_tabs, False))
+                i = m.end()
+            else:
+                unsafe_syntax = True
+                i = j
+            continue
+        i += 1
+    return heredocs, unsafe_syntax, in_single, in_double, escaped, in_backtick
+
+
+def _inspect_heredocs(command: str) -> tuple[str | None, bool]:
+    """Strip bodies of safe quoted heredocs; return (cleaned_or_None, unterminated)."""
+    if "<<" not in command:
+        return None, False
+    lines = command.replace("\r\n", "\n").split("\n")
+    kept: list[str] = []
+    pending: list[tuple[str, bool]] = []
+    logical_parts: list[str] = []
+    found_heredoc = False
+    safe_to_strip = True
+    in_single = in_double = in_backtick = False
+    paren_stack: list[str] = []
+    for line in lines:
+        if pending:
+            delim, strip_tabs = pending[0]
+            candidate = line.lstrip("\t") if strip_tabs else line
+            if candidate == delim:
+                pending.pop(0)
+            continue
+        heredocs, unsafe_syntax, in_single, in_double, line_continued, in_backtick = _scan_heredoc_line(
+            line, in_single, in_double, in_backtick, paren_stack
+        )
+        kept.append(line)
+        logical_parts.append(line[:-1] if line_continued else line)
+        logical_line = "".join(logical_parts)
+        if not line_continued:
+            logical_parts.clear()
+        if not heredocs:
+            if unsafe_syntax:
+                safe_to_strip = False
+            continue
+        found_heredoc = True
+        if (unsafe_syntax or in_single or in_double or line_continued
+                or logical_line.rstrip().endswith(("|", "|&"))
+                or not all(is_quoted for _, _, is_quoted in heredocs)
+                or _header_invokes_unsafe_command(logical_line)):
+            safe_to_strip = False
+        pending.extend((delim, strip_tabs) for delim, strip_tabs, _ in heredocs)
+    if pending:
+        return None, True
+    if not found_heredoc or not safe_to_strip:
+        return None, False
+    return "\n".join(kept), False
+
+
+def _strip_safe_quoted_heredocs(command: str) -> str | None:
+    return _inspect_heredocs(command)[0]
 
 
 class CommandViews(NamedTuple):
-    strings: list[str]
+    strings: tuple[str, ...]
     opaque: bool
 
 
@@ -404,7 +623,7 @@ def _executed_command_views(fragment: str, depth: int, finds: bool) -> CommandVi
         found, hidden = _words_views(words, depth, finds)
         views += found
         opaque = opaque or hidden
-    return CommandViews(views, opaque)
+    return CommandViews(tuple(views), opaque)
 
 
 def _find_views(words: list[str], depth: int) -> CommandViews:
@@ -418,7 +637,7 @@ def _find_views(words: list[str], depth: int) -> CommandViews:
             inner, hidden = _words_views([*words[k + 1:], _FIND_PLACEHOLDER], depth + 1, True)
             views += inner
             opaque = opaque or hidden
-    return CommandViews(views, opaque)
+    return CommandViews(tuple(views), opaque)
 
 
 def _words_views(words: list[str], depth: int, finds: bool) -> CommandViews:
@@ -437,7 +656,7 @@ def _words_views(words: list[str], depth: int, finds: bool) -> CommandViews:
             break
     rest = [_bare(w) for w in words[i:]]
     if not rest:
-        return [], False
+        return CommandViews((), False)
     head = _command_name(rest[0])
     views = [" ".join([head, *rest[1:]])]
     opaque = _opaque_head(head, rest)
@@ -454,19 +673,37 @@ def _words_views(words: list[str], depth: int, finds: bool) -> CommandViews:
                 inner, inner_opaque = deny_ask_match_views(rest[j], depth + 1, finds)
                 views += inner
                 opaque = opaque or inner_opaque
-    return CommandViews(views, opaque)
+    return CommandViews(tuple(views), opaque)
 
 
 def deny_ask_match_views(command: str, depth: int = 0, finds: bool = False) -> CommandViews:
-    views: list[str] = list(bash_segments(command)) if depth == 0 else []
+    """一次 check() 會為同一個指令要兩三次；最外層的結果只看指令文字，所以快取起來。"""
+    if depth == 0 and not finds and len(command) <= _CACHED_TEXT_MAX_CHARS:
+        return _top_level_views(command)
+    return _match_views(command, depth, finds)
+
+
+@lru_cache(maxsize=1024)
+def _top_level_views(command: str) -> CommandViews:
+    return _match_views(command, 0, False)
+
+
+def _match_views(command: str, depth: int, finds: bool) -> CommandViews:
+    source = command
     opaque = False
     if depth == 0:
+        cleaned, unterminated = _inspect_heredocs(command)
+        if unterminated:
+            opaque = True
+        elif cleaned is not None:
+            source = cleaned
         try:
-            shlex.split(command, posix=True)
+            shlex.split(source, posix=True)
         except ValueError:
             opaque = True
-    finds = finds or bool(_FIND_WORD.search(_bare(command)))
-    for fragment in _FINE_SPLIT.split(command):
+    views: list[str] = list(bash_segments(source)) if depth == 0 else []
+    finds = finds or bool(_FIND_WORD.search(_bare(source)))
+    for fragment in _FINE_SPLIT.split(source):
         fragment = fragment.strip()
         if not fragment:
             continue
@@ -474,7 +711,7 @@ def deny_ask_match_views(command: str, depth: int = 0, finds: bool = False) -> C
         found, hidden = _executed_command_views(fragment, depth, finds)
         views += found
         opaque = opaque or hidden
-    return CommandViews(list(dict.fromkeys(views)), opaque)
+    return CommandViews(tuple(dict.fromkeys(views)), opaque)
 
 
 @dataclass(frozen=True)
@@ -482,6 +719,17 @@ class CheckScope:
     mode: str
     workdir: Path
     trace_outputs: Path | None = None   # 這個對話的 trace outputs/：被清掉的工具結果全文放這裡，模型可以讀回
+    # 這個範圍內已解析過的路徑。鍵是解析前的路徑文字，所以 PENNA_HOME、HOME 改了就會重新解析
+    _resolved: dict[tuple[str, str], Path] = field(default_factory=dict, init=False, repr=False,
+                                                   compare=False, hash=False)
+
+    def resolved(self, path: Path) -> Path:
+        """path.resolve()，同一個範圍（一次工具呼叫）內每個路徑只向檔案系統問一次。"""
+        key = (str(path), "" if path.is_absolute() else os.getcwd())
+        hit = self._resolved.get(key)
+        if hit is None:
+            hit = self._resolved[key] = path.resolve()
+        return hit
 
 
 class Classifier(Protocol):
@@ -525,7 +773,7 @@ class PermissionEngine:
             return segment is not None and _bash_spec_matches(rule.spec, segment)
         if tool.kind in ("read", "edit"):
             path = self._target(at, tool, args)
-            return path is not None and path_spec_matches(rule.spec, path, at.workdir)
+            return path is not None and _spec_matches_under(rule.spec, path, at.resolved(at.workdir), at.resolved)
         if tool.kind in ("web", "browser") and rule.spec.startswith("domain:"):
             host, dom = self._host(tool, args), normalized_host(rule.spec[7:])
             return bool(host) and (host == dom or host.endswith("." + dom))
@@ -543,11 +791,12 @@ class PermissionEngine:
         rules = [r for r in self.deny if self._rule_applies(r, READ_PROBE)]
         if not rules:
             return None
-        resolved_workdir = at.workdir.resolve()
+        resolved_workdir = at.resolved(at.workdir)
 
         def denied(path: Path) -> bool:
             target = canonical_target(path)
-            return any(r.spec is None or _spec_matches_under(r.spec, target, resolved_workdir) for r in rules)
+            return any(r.spec is None or _spec_matches_under(r.spec, target, resolved_workdir, at.resolved)
+                       for r in rules)
 
         return denied
 
@@ -608,15 +857,15 @@ class PermissionEngine:
         return path is not None and self._protected_path(at, path)
 
     def _protected_path(self, at: CheckScope, path: Path) -> bool:
-        if _is_prefix(_word_parts(str(user_config_dir().resolve())), _word_parts(str(path))):
+        if _is_prefix(_word_parts(str(at.resolved(user_config_dir()))), _word_parts(str(path))):
             return True
-        for base in dict.fromkeys((at.workdir.resolve(), guard_root(at.workdir).resolve())):
+        for base in dict.fromkeys((at.resolved(at.workdir), guard_root(at.workdir).resolve())):
             try:
                 return _protected_parts([_norm_part(p) for p in path.relative_to(base).parts])
             except ValueError:
                 continue
         try:
-            parts = path.relative_to(Path.home().resolve()).parts
+            parts = path.relative_to(at.resolved(Path.home())).parts
         except ValueError:
             return False
         return bool(parts) and _norm_part(parts[0]) == USER_CONFIG_DIR_NAME
@@ -624,10 +873,10 @@ class PermissionEngine:
     def _memory_root_trusted(self, at: CheckScope, layout: MemoryLayout) -> bool:
         if layout.source == "default":
             return True
-        root = Path(os.path.abspath(layout.dir)).resolve()
+        root = at.resolved(Path(os.path.abspath(layout.dir)))
         if self._protected_path(at, root):
             return False
-        return not any(guarded.resolve().is_relative_to(root) for guarded in (Path.home(), user_config_dir()))
+        return not any(at.resolved(guarded).is_relative_to(root) for guarded in (Path.home(), user_config_dir()))
 
     def _memory_decision(self, at: CheckScope, tool: Tool, args: dict) -> Decision | None:
         layout = self.memory_layout
@@ -661,7 +910,7 @@ class PermissionEngine:
         if _search_args_have_parent_segment(args):
             return False
         path = self._target(at, tool, args)
-        return path is not None and path.is_relative_to(at.trace_outputs.resolve())
+        return path is not None and path.is_relative_to(at.resolved(at.trace_outputs))
 
     def _secret_env(self, at: CheckScope, tool: Tool, args: dict) -> bool:
         if tool.kind == "bash":
@@ -675,7 +924,8 @@ class PermissionEngine:
     def _guarded(self, at: CheckScope, tool: Tool, args: dict) -> bool:
         return ((tool.kind == "edit" and self._protected(at, tool, args)) or self._secret_env(at, tool, args)
                 or (tool.kind == "bash" and (_bash_touches_protected(str(args.get("command", "")))
-                                             or _bash_touches_config_dir(str(args.get("command", "")), at.workdir))))
+                                             or _bash_touches_config_dir(str(args.get("command", "")), at.workdir,
+                                                                         at.resolved))))
 
     def _rule_check(self, at: CheckScope, tool: Tool, args: dict) -> Decision | None:
         if r := self._any(at, self.deny, tool, args):

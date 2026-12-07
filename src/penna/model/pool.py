@@ -8,6 +8,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
+import httpx
+
 from ..runtime import events as ev
 from ..context.config import LOCAL_PROVIDER, ChildEnv, is_placeholder_api_key, normalize_base_url
 from ..model.client import ModelClient, OpenAIModel
@@ -318,6 +320,8 @@ def _entry_field(entry: dict[str, Any], field: str) -> bool:
 def _is_failover_error(exc: BaseException) -> bool:
     status = getattr(exc, "status_code", None)
     if status in (502, 503, 504):
+        return True
+    if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)):   # 串流中途對方斷線或連線被重設
         return True
     name = type(exc).__name__.lower()
     if any(k in name for k in ("connect", "timeout", "unreachable")):

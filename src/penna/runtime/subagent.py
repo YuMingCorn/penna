@@ -33,9 +33,6 @@ NO_ASK_NOTE = ("You cannot ask the user questions: AskUser is not available to y
                "guessing; the parent agent will ask the user.")
 
 
-def subagent_prompt(can_ask: bool) -> str:
-    return SUBAGENT_PROMPT.format(ask_note=ASK_NOTE if can_ask else NO_ASK_NOTE)
-
 Forward = Callable[[Any], Awaitable[None]]
 
 
@@ -74,10 +71,6 @@ def child_excluded_tools(parent: Agent) -> set[str]:
     return set(EXCLUDED_TOOLS)
 
 
-def _short_tokens(n: int) -> str:
-    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
-
-
 def _progress_reporter(tctx: ToolContext) -> Callable[[Any], None]:
     """把子 agent 的 TurnStart／ToolCall／Usage 轉成父工具卡上的 ToolProgress，例如「輪次 2 · 執行 Read · 1.2k tokens」。"""
     turn, tool, tokens = 0, "", 0
@@ -92,7 +85,7 @@ def _progress_reporter(tctx: ToolContext) -> Callable[[Any], None]:
             tokens += e.total_tokens
         else:
             return
-        parts = [f"輪次 {turn}"] + ([f"執行 {tool}"] if tool else []) + [f"{_short_tokens(tokens)} tokens"]
+        parts = [f"輪次 {turn}"] + ([f"執行 {tool}"] if tool else []) + [f"{tokens / 1000:.1f}k tokens" if tokens >= 1000 else f"{tokens} tokens"]
         tctx.send(ev.ToolProgress(tool_call_id=tctx.tool_call_id, name="Agent", message=" · ".join(parts)))
 
     return on
@@ -199,7 +192,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
             exclude_tools=child_excluded_tools(parent),
             mode=mode,
             max_turns=max_turns,
-            system_prompt_extra=subagent_prompt(can_ask),
+            system_prompt_extra=SUBAGENT_PROMPT.format(ask_note=ASK_NOTE if can_ask else NO_ASK_NOTE),
             can_ask=can_ask,
         )
 

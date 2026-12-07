@@ -41,9 +41,7 @@ class PennaHistory:
         self._lines = 0
 
     async def load(self) -> AsyncIterator[str]:
-        if not self._loaded:
-            self._loaded_strings = list(self.load_history_strings())
-            self._loaded = True
+        self._ensure_loaded()
         for item in self._loaded_strings:
             yield item
 

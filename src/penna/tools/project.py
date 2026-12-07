@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..context.project import skill_text
+from ..context.project import listed_skills, skill_text, skill_unmet
 from ..runtime.events import SkillLoaded
 from .base import Tool, ToolContext, ToolOutput, obj
 
@@ -21,19 +21,25 @@ def _current_project(project: Any, ctx: ToolContext) -> Any:
     return fresh
 
 
-def _load_skill(project: Any, ctx: ToolContext, name: str) -> tuple[Any, Any]:
-    """先確認專案沒有過期，再用名稱找 Skill。回傳（找的那個專案, Skill 或 None）。"""
-    live = _current_project(project, ctx)
-    return live, live.skills.get(name)
+def _tool_names(ctx: ToolContext) -> list[str] | None:
+    """agent 目前可用的工具名稱；拿不到時回 None（skill_unmet 就不檢查 requires-tools）。"""
+    names = getattr(getattr(getattr(getattr(ctx, "agent", None), "scope", None), "tools", None), "names", None)
+    return list(names()) if callable(names) else None
 
 
 def skill_tool(project) -> Tool:
     async def run(args: dict, ctx: ToolContext) -> ToolOutput:
         name = str(args.get("name", "")).strip()
-        live, skill = _load_skill(project, ctx, name)
+        live = _current_project(project, ctx)        # 先確認專案沒有過期
+        skill = live.find_skill(name.removeprefix("/"))   # 同 /<skill>：可帶開頭的 /，大小寫不同但只有一個相符也算
+        tools = _tool_names(ctx)
         if skill is None:
-            avail = ", ".join(live.skills) or "（沒有）"
+            avail = ", ".join(s.name for s in listed_skills(live.skills, tool_names=tools)) or "（沒有）"
             return ToolOutput(f"Error: unknown skill {name!r}. Available: {avail}", True)
+        unmet = skill_unmet(skill, tool_names=tools)
+        if unmet:
+            return ToolOutput(f"Error: skill {skill.name!r} cannot be loaded on this machine because its requirements "
+                              f"are not met ({'; '.join(unmet)}). Do the task without it, or tell the user.", True)
         try:
             content = skill_text(skill)
         except OSError as e:

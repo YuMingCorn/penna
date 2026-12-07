@@ -16,8 +16,6 @@
     requests/<seq>-<role>.json 輔助模型呼叫的完整請求與回應；role：compact（壓縮摘要）、memory_select（記憶挑選）、
                               classifier（auto 模式的權限分類器）、hook_prompt（prompt 類型 hook）；
                               對應的 model_call.request_file 是這個檔案相對於 trace 目錄的路徑（寫入失敗時是 ""）
-    agent hook 的評審 agent 是一個子 agent：事件、model_call 與工具輸出都在這個目錄，agent 欄位是 <觸發者>.hook，
-    它的對話存檔是 <主對話id>.<觸發者>.hook-<隨機碼>.jsonl
 
 主對話某一輪送出的請求 = prompts/<prompt_sha> 當系統訊息 + 依 message_shas 讀出的訊息 + tools/<tools_sha>，
 取樣欄位在 model_call.sampling（與請求 JSON 一致；已用本機假伺服器收到的請求逐位元組比對過）。
@@ -150,6 +148,13 @@ def _source_sha() -> str:
 
 
 def _harness_version() -> str:
+    """執行中的原始碼版本。用 penna.__version__：可編輯安裝時，套件中繼資料停在上次安裝的版本。"""
+    try:
+        from .. import __version__
+        if __version__:
+            return str(__version__)
+    except ImportError:
+        pass
     try:
         from importlib.metadata import version
         return version("penna")
@@ -168,6 +173,9 @@ def _platform_label() -> str:
 class Trace:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
+        self._events_path = self.root / "events.jsonl"
+        self._lock_path = self.root / "events.lock"
+        self._last_schemas: tuple[list[Any], str] | None = None
         self.failed = ""
         self._failure_already_reported = ""
         self._seq = 0
@@ -215,13 +223,13 @@ class Trace:
         return t
 
     def _open(self, session: Any) -> None:
-        events = self.root / "events.jsonl"
+        events = self._events_path
         try:
             self.root.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIR_MODE)
             if events.is_file():
                 with ExitStack() as stack:
                     try:
-                        stack.enter_context(file_lock(self.root / "events.lock", 2))
+                        stack.enter_context(file_lock(self._lock_path, 2))
                     except (TimeoutError, OSError):
                         pass
                     self._seq, rows, self._events_file_size = _read_from(events)
@@ -252,12 +260,16 @@ class Trace:
         """寫一行紀錄；回傳它的序號。每個序號只有一行，序號嚴格遞增。
         file_template（例如 "outputs/{seq:06d}-Bash.txt"）：用拿到的序號填出這筆紀錄的 file 欄位。
         兩個行程可能接續同一個對話、寫同一個 trace：取序號與寫入都在跨行程的檔案鎖內，並先讀進別人寫的新紀錄。"""
-        with ExitStack() as stack:
-            try:
-                stack.enter_context(file_lock(self.root / "events.lock", 2))
-            except (TimeoutError, OSError):
-                pass
+        lock: Any = file_lock(self._lock_path, 2)   # 每個事件都要寫：不建 ExitStack，直接進出鎖
+        try:
+            lock.__enter__()
+        except (TimeoutError, OSError):
+            lock = None   # 拿不到鎖照樣寫（與舊行為相同）
+        try:
             seq = self._append(type_, file_template, fields)
+        finally:
+            if lock is not None:
+                lock.__exit__(None, None, None)
         if type_ == "model_call":
             usage = fields.get("usage") or {}
             self.obs.dataflow("model", "session", "model_response", size_before=usage.get("prompt_tokens"),
@@ -266,7 +278,7 @@ class Trace:
         return seq
 
     def _append(self, type_: str, file_template: str, fields: dict[str, Any]) -> int:
-        events = self.root / "events.jsonl"
+        events = self._events_path
         try:
             size = events.stat().st_size if events.is_file() else 0
             if size != self._events_file_size:
@@ -343,9 +355,18 @@ class Trace:
         return sha
 
     def schemas(self, schemas: list[dict[str, Any]]) -> str:
+        # 工具清單每一輪幾乎都一樣：與上次相同時不再序列化、不再算雜湊
+        last = self._last_schemas
+        if last is not None and last[0] == schemas:
+            return last[1]
         text = dumps_utf8_safe(schemas, default=str)
         sha = _sha(text)
-        self._put_once(f"tools/{sha}.json", text)
+        rel = f"tools/{sha}.json"
+        self._put_once(rel, text)
+        if rel in self._files_known_to_exist:   # 寫入失敗時不記，下一輪照舊重試
+            # 存 JSON 讀回來的副本：呼叫端之後就地改了 schema 也不會誤判成相同；
+            # 不能如實存成 JSON 的值（tuple、物件）讀回來不相等，只是每次重算
+            self._last_schemas = (json.loads(text), sha)
         return sha
 
     def messages(self, messages: list[dict[str, Any]], owner: str = "") -> list[str]:
@@ -360,7 +381,8 @@ class Trace:
             sha = _sha(text)
             self._put_once(f"messages/{sha}.json", text)
             shas.append(sha)
-        self._last_messages[owner] = ([dict(m) for m in messages], list(shas))
+        # 相同的前段沿用上次的副本，只複製新加的訊息
+        self._last_messages[owner] = (previous[:shared] + [dict(m) for m in messages[shared:]], list(shas))
         return shas
 
     def response(self, message: dict[str, Any]) -> str:

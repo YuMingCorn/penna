@@ -220,6 +220,7 @@ SPAWN_BOUNDS: dict[str, str] = {
     "model/client.py:_start_reprobe": "at most one per model: the flag is flipped before the task starts",
     "runtime/executor.py:maybe_launch": "early starts are capped at max_parallel_tools per turn",
     "runtime/executor.py:_prepare_early": "one per early start (capped above); the run waits for a tool slot",
+    "runtime/executor.py:_call_tool": "one worker-thread future per tool call inside self._slots (max_parallel_tools)",
     "runtime/executor.py:_drain_while": "one runner and one queue reader per batch",
     "runtime/limits.py:bounded_gather": "each task waits on the semaphore before it starts its work",
     "task/runner.py:start": "submit() refuses past limit (max_background_tasks)",

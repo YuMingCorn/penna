@@ -41,24 +41,15 @@ PRICES = MappingProxyType({
 LOCAL_MARKERS = ("local", "ollama", "llama.cpp", "llamacpp", "lmstudio", "gguf", "vllm", "localhost", "127.0.0.1")
 
 
-def pricing_for(model_name: str) -> ModelPricing | None:
-    """最長的表格鍵是模型名稱的子字串者勝；認不得回 None。"""
-    name = (model_name or "").lower()
-    hits = [k for k in PRICES if k in name]
-    return PRICES[max(hits, key=len)] if hits else None
-
-
-def is_local(model_name: str) -> bool:
-    name = (model_name or "").lower()
-    return any(m in name for m in LOCAL_MARKERS)
-
-
 def estimate_cost_usd(model_name: str, prompt_tokens: int, completion_tokens: int,
                       cached_tokens: int = 0) -> float | None:
-    """cached_tokens 是 prompt_tokens 裡命中快取的部分。本機模型回 0.0，認不得的模型回 None。"""
-    price = pricing_for(model_name)
-    if price is None:
-        return 0.0 if is_local(model_name) else None
+    """cached_tokens 是 prompt_tokens 裡命中快取的部分。本機模型回 0.0，認不得的模型回 None。
+    價格表裡最長、且是模型名稱子字串的鍵勝出。"""
+    name = (model_name or "").lower()
+    hits = [k for k in PRICES if k in name]
+    if not hits:
+        return 0.0 if any(m in name for m in LOCAL_MARKERS) else None
+    price = PRICES[max(hits, key=len)]
     cached = max(0, min(cached_tokens or 0, prompt_tokens or 0))
     fresh = max(0, (prompt_tokens or 0) - cached)
     return (fresh * price.input_per_mtok + cached * price.cached_input_per_mtok

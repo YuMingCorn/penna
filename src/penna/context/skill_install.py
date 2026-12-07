@@ -19,10 +19,6 @@ _GITHUB_SHORTHAND_RX = re.compile(r"[\w.-]+/[\w.-]+")
 _IGNORED_NAMES = shutil.ignore_patterns(".git", "__pycache__")
 
 
-def _skip_vcs_cache_and_symlinks(directory: str, names: list[str]) -> set[str]:
-    return set(_IGNORED_NAMES(directory, names)) | {n for n in names if Path(directory, n).is_symlink()}
-
-
 class SkillInstallError(RuntimeError):
     ...
 
@@ -47,10 +43,6 @@ def find_skill_dirs(root: Path) -> list[Path]:
             continue
         found.append(d)
     return found
-
-
-def _git_url(source: str) -> str:
-    return f"https://github.com/{source}" if _GITHUB_SHORTHAND_RX.fullmatch(source) else source
 
 
 def _clone(url: str, into: Path) -> None:
@@ -109,7 +101,8 @@ def _replace_tree(src: Path, target: Path) -> None:
     staging = target.with_name(f".{target.name}.installing")
     retired = target.with_name(f".{target.name}.old")
     _remove(staging)
-    shutil.copytree(src, staging, ignore=_skip_vcs_cache_and_symlinks)
+    shutil.copytree(src, staging, ignore=lambda directory, names: (     # 略過 .git、__pycache__ 與 symlink
+        set(_IGNORED_NAMES(directory, names)) | {n for n in names if Path(directory, n).is_symlink()}))
     if target.exists() or _is_link(target):
         _remove(retired)
         target.rename(retired)
@@ -162,7 +155,7 @@ def install_skills(source: str, dest: Path, *, only: Iterable[str] = (), force: 
         return _install_from(local.resolve(), dest, wanted, force)
     with tempfile.TemporaryDirectory(prefix="penna-skill-", ignore_cleanup_errors=True) as tmp:
         checkout = Path(tmp) / "src"
-        _clone(_git_url(source), checkout)
+        _clone(f"https://github.com/{source}" if _GITHUB_SHORTHAND_RX.fullmatch(source) else source, checkout)
         return _install_from(checkout, dest, wanted, force)
 
 

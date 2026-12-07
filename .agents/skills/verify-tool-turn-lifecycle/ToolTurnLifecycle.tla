@@ -4,15 +4,15 @@
  * stream restart / abort, foreground batching, user interrupt, and
  * session tool-call / tool-result pairing.
  *
- * Covered source code (sync commit e781deed4691d792a43ebba22d725324a4560909):
+ * Covered source code (sync: uncommitted local changes after e781deed4691d792a43ebba22d725324a4560909):
  *   - src/penna/runtime/loop.py:
  *       TurnRunner.stream_model_turn, TurnRunner._take,
  *       TurnRunner._discard_repetition, TurnRunner.execute_tool_batch,
  *       TurnRunner.interrupt, TurnRunner._close_pending, query
  *   - src/penna/runtime/executor.py:
  *       StreamingToolExecutor.maybe_launch, _prepare_early, _prepare,
- *       adopt_finished_early_results, cancel_nowait, cancel, _claim,
- *       finish, _finish, _run_call, _resolve, _checkpoint
+ *       adopt_finished_early_results, cancel_nowait, cancel, _settle_unclaimed,
+ *       _claim, finish, _finish, _run_call, _resolve, _checkpoint
  *   - src/penna/context/session.py:
  *       Session.repair, _unanswered
  *   - src/penna/model/client.py:
@@ -33,10 +33,10 @@ Calls == {1, 2}
 
 VARIABLES
     phase,              \* "streaming" | "finish_claim" | "finish_resolve" |
-                        \* "finish_checkpoint" | "finish_batch" |
+                        \* "finish_settle" | "finish_checkpoint" | "finish_batch" |
                         \* "committed" | "aborted_stream" | "interrupted"
     streamGen,          \* 1 | 2  (incremented by StreamRestart)
-    streamed,           \* [Calls -> {"none", "started", "args_mutated"}]
+    streamed,           \* [Calls -> {"none", "started", "args_same_parsed", "args_invalid"}]
     callKind,           \* [Calls -> {"read", "write"}]  initial tool kind
     prefixOk,           \* BOOLEAN: StreamingToolExecutor._prefix_ok
     execClosed,         \* BOOLEAN: StreamingToolExecutor._closed
@@ -77,12 +77,12 @@ InSameParallelBatch ==
 CanAdoptEarly(i) ==
     /\ ~resultReady[i]
     /\ earlyPrep[i] /= "none"
-    /\ streamed[i] = "started"        \* _claim(c) checks (id, name, raw_args)
+    /\ streamed[i] \in {"started", "args_same_parsed"} \* _claim(c) matches raw_args or validated args
     /\ callAllowed[i] /= "deny"       \* c.error is None
     /\ earlyTask[i] = "done"
 
 ClaimMatches(i) ==
-    earlyPrep[i] /= "none" /\ streamed[i] = "started"
+    earlyPrep[i] /= "none" /\ streamed[i] \in {"started", "args_same_parsed"}
 
 \* An early task for call i is executing (running or unawaited cancelling)
 EarlyActive(i) == earlyTask[i] \in {"running", "cancelling"}
@@ -159,28 +159,35 @@ StreamStartCall2 ==
                    assistantCommitted, committedCalls, toolMsgCount>>
 
 \* Late ToolCallArgsDelta(index=0) arrives after ToolCallStart(1) already
-\* triggered maybe_launch(0), changing c.raw_args so _claim(c) will miss.
-\* client.py:646-654, loop.py:701-703
+\* triggered maybe_launch(0). Because call 1 already passed _strict_args
+\* (complete valid JSON object), appending a suffix can only either:
+\*   - "args_same_parsed": repair_tool_json + validate_args produces the same
+\*     validated args (trailing whitespace or salvaged suffix) -> _claim matches
+\*   - "args_invalid": parse/validation fails -> _finish Loop 1 sets c.error
+\*     so foreground never calls _run_tool a second time.
+\* client.py:646-654, loop.py:729-731, executor.py:390-436
 StreamLateArgsDeltaCall1 ==
     /\ phase = "streaming"
     /\ streamed[1] = "started"
     /\ streamed[2] = "started"
     /\ earlyPrep[1] /= "none"
-    /\ streamed' = [streamed EXCEPT ![1] = "args_mutated"]
+    /\ \E outcome \in {"args_same_parsed", "args_invalid"} :
+        streamed' = [streamed EXCEPT ![1] = outcome]
     /\ UNCHANGED <<phase, streamGen, callKind, prefixOk, execClosed, earlyPrep,
                    earlyDec, earlyTask, abandonedRunning, claimed, resolveIdx,
                    callAllowed, callEffKind, checkpointTaken, fgTask, execCount,
                    resultReady, assistantCommitted, committedCalls, toolMsgCount>>
 
-\* ModelPool emits StreamRestart mid-stream: calls cancel_nowait() on old
-\* executor (does NOT await settle) and swaps to a fresh executor.
-\* pool.py:838-845, loop.py:707-715
+\* ModelPool emits StreamRestart mid-stream: stream_model_turn awaits
+\* turn.executor.cancel() (settling all old early prep/tasks) BEFORE _take
+\* swaps to a fresh executor.
+\* pool.py:838-845, loop.py:676-679, 737-745, executor.py:368-374
 StreamRestart ==
     /\ phase = "streaming"
     /\ streamGen = 1
     /\ StreamedCalls /= {}
     /\ streamGen' = 2
-    /\ abandonedRunning' = (abandonedRunning \/ \E i \in Calls : EarlyActive(i))
+    /\ abandonedRunning' = abandonedRunning
     /\ streamed' = [i \in Calls |-> "none"]
     /\ callKind' = [i \in Calls |-> "read"]
     /\ callEffKind' = [i \in Calls |-> "read"]
@@ -231,7 +238,7 @@ StreamAbortOrError ==
 \* _prepare(p) finishes inside _prepare_early(p, prev).
 \* executor.py:281-309
 EarlyPrepareFinish(i) ==
-    /\ phase \in {"streaming", "finish_claim", "finish_resolve", "finish_checkpoint", "finish_batch"}
+    /\ phase \in {"streaming", "finish_claim", "finish_resolve", "finish_settle", "finish_checkpoint", "finish_batch"}
     /\ earlyPrep[i] = "running"
     /\ \E d \in {"allow_ro", "allow_write", "ask", "deny"} :
         /\ earlyDec' = [earlyDec EXCEPT ![i] = d]
@@ -277,21 +284,25 @@ AbandonedTaskFinish ==
 
 \* Foreground _finish (executor.py:352-455) --------------------------------
 
-\* Loop 1: validate and claim prepared early launches.
-\* executor.py:353-375
+\* Loop 1: parse/validate args and claim matching prepared early launches.
+\* Invalid args set c.error (modeled as callAllowed[i] = "deny").
+\* executor.py:415-436
 FinishClaim ==
     /\ phase = "finish_claim"
     /\ claimed' = [i \in Calls |-> i \in committedCalls /\ ClaimMatches(i)]
+    /\ callAllowed' = [i \in Calls |->
+           IF i \in committedCalls /\ streamed[i] = "args_invalid"
+           THEN "deny" ELSE callAllowed[i]]
     /\ phase' = "finish_resolve"
     /\ resolveIdx' = 1
     /\ UNCHANGED <<streamGen, streamed, callKind, prefixOk, execClosed,
                    earlyPrep, earlyDec, earlyTask, abandonedRunning,
-                   callAllowed, callEffKind, checkpointTaken, fgTask, execCount,
+                   callEffKind, checkpointTaken, fgTask, execCount,
                    resultReady, assistantCommitted, committedCalls, toolMsgCount>>
 
 \* Loop 2 (step A): resolve a call that was claimed from early launch
 \* (awaits p.prep, then runs _resolve).
-\* executor.py:386-412
+\* executor.py:438-481
 FinishResolveClaimed(i) ==
     /\ phase = "finish_resolve"
     /\ resolveIdx = i
@@ -312,30 +323,50 @@ FinishResolveClaimed(i) ==
           /\ callAllowed' = [callAllowed EXCEPT ![i] = "deny"]
           /\ callEffKind' = [callEffKind EXCEPT ![i] = callKind[i]]
     /\ resolveIdx' = i + 1
-    /\ phase' = IF (i + 1) \notin committedCalls THEN "finish_checkpoint" ELSE "finish_resolve"
+    /\ phase' = IF (i + 1) \notin committedCalls THEN "finish_settle" ELSE "finish_resolve"
     /\ UNCHANGED <<streamGen, streamed, callKind, prefixOk, execClosed,
                    earlyPrep, earlyDec, earlyTask, abandonedRunning, claimed,
                    checkpointTaken, fgTask, execCount, resultReady,
                    assistantCommitted, committedCalls, toolMsgCount>>
 
 \* Loop 2 (step B): resolve a call not claimed from early launch
-\* (runs fresh _prepare + _resolve).
-\* executor.py:392-412
+\* (skips if Loop 1 already set c.error; otherwise runs fresh _prepare + _resolve).
+\* executor.py:438-481
 FinishResolveFresh(i) ==
     /\ phase = "finish_resolve"
     /\ resolveIdx = i
     /\ i \in committedCalls
     /\ ~claimed[i]
-    /\ \E ans \in {"allow", "deny"} :
-        \E eff \in (IF callKind[i] = "write" THEN {"write"} ELSE {"read", "write"}) :
-            /\ callAllowed' = [callAllowed EXCEPT ![i] = ans]
-            /\ callEffKind' = [callEffKind EXCEPT ![i] = eff]
+    /\ IF streamed[i] = "args_invalid"
+       THEN UNCHANGED <<callAllowed, callEffKind>>
+       ELSE \E ans \in {"allow", "deny"} :
+                \E eff \in (IF callKind[i] = "write" THEN {"write"} ELSE {"read", "write"}) :
+                    /\ callAllowed' = [callAllowed EXCEPT ![i] = ans]
+                    /\ callEffKind' = [callEffKind EXCEPT ![i] = eff]
     /\ resolveIdx' = i + 1
-    /\ phase' = IF (i + 1) \notin committedCalls THEN "finish_checkpoint" ELSE "finish_resolve"
+    /\ phase' = IF (i + 1) \notin committedCalls THEN "finish_settle" ELSE "finish_resolve"
     /\ UNCHANGED <<streamGen, streamed, callKind, prefixOk, execClosed,
                    earlyPrep, earlyDec, earlyTask, abandonedRunning, claimed,
                    checkpointTaken, fgTask, execCount, resultReady,
                    assistantCommitted, committedCalls, toolMsgCount>>
+
+\* _settle_unclaimed(claimed): cancels and settles any unclaimed early prep/task
+\* before _checkpoint(calls) and foreground batch execution.
+\* executor.py:376-389, 483
+FinishSettleUnclaimed ==
+    /\ phase = "finish_settle"
+    /\ earlyPrep' = [i \in Calls |->
+           IF ~claimed[i] /\ earlyPrep[i] \in {"running", "wait_prev"}
+           THEN "done_false" ELSE earlyPrep[i]]
+    /\ earlyTask' = [i \in Calls |->
+           IF ~claimed[i] /\ earlyTask[i] \in {"running", "cancelling"}
+           THEN "cancelled" ELSE earlyTask[i]]
+    /\ phase' = "finish_checkpoint"
+    /\ UNCHANGED <<streamGen, streamed, callKind, prefixOk, execClosed,
+                   earlyDec, abandonedRunning, claimed, resolveIdx,
+                   callAllowed, callEffKind, checkpointTaken, fgTask,
+                   execCount, resultReady, assistantCommitted,
+                   committedCalls, toolMsgCount>>
 
 \* _checkpoint(calls): takes a snapshot if any allowed call may mutate files.
 \* executor.py:414, 500-512
@@ -418,7 +449,7 @@ CommitTurn ==
 \*   3. append tool messages for calls with c.result /= None
 \*   4. session.repair() appends Interrupted tool messages for unanswered calls
 UserInterrupt ==
-    /\ phase \in {"streaming", "finish_claim", "finish_resolve", "finish_checkpoint", "finish_batch"}
+    /\ phase \in {"streaming", "finish_claim", "finish_resolve", "finish_settle", "finish_checkpoint", "finish_batch"}
     /\ phase' = "interrupted"
     /\ execClosed' = TRUE
     /\ earlyPrep' = [i \in Calls |->
@@ -461,6 +492,7 @@ Next ==
     \/ FinishClaim
     \/ \E i \in Calls : FinishResolveClaimed(i)
     \/ \E i \in Calls : FinishResolveFresh(i)
+    \/ FinishSettleUnclaimed
     \/ FinishCheckpoint
     \/ \E i \in Calls : FgStart(i)
     \/ \E i \in Calls : FgFinish(i)

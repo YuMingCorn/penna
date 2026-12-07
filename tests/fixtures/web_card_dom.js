@@ -43,6 +43,8 @@ function load(pagePath) {
   const config = {answerOk: true, answerFails: false};
   for (const id of ["log", "q", "send", "stop", "form", "up", "files"]) ids[id] = new El(id === "q" ? "textarea" : "div");
   const doc = {
+    listeners: {},
+    addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); },
     getElementById: (id) => ids[id], createElement: (tag) => new El(tag),
     createDocumentFragment: () => new El("fragment"), querySelector: () => new El("div"), querySelectorAll: () => [],
   };

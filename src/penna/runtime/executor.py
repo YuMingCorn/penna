@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from collections import deque
@@ -34,6 +35,10 @@ class CallBreaker:
     limit: int
     streaks: dict[CallKey, int] = field(default_factory=dict)
     denied: dict[CallKey, str] = field(default_factory=dict)
+    last_ok_key: CallKey | None = None
+    last_ok_digest: str = ""
+    same_ok_streak: int = 0
+    repeat_loop_limit: int = field(default=0)
 
     @staticmethod
     def key(name: str, args: dict[str, Any] | None, raw_args: str) -> CallKey:
@@ -44,24 +49,49 @@ class CallBreaker:
     def is_open(self, key: CallKey) -> bool:
         return self.streaks.get(key, 0) >= self.limit
 
-    def record(self, key: CallKey, failed: bool, *, changed_state: bool) -> None:
+    def is_looping(self, key: CallKey) -> bool:
+        eff_limit = self.repeat_loop_limit if self.repeat_loop_limit > 0 else max(4, self.limit + 1)
+        return key == self.last_ok_key and self.same_ok_streak >= eff_limit
+
+    def record(self, key: CallKey, failed: bool, *, changed_state: bool, output_text: str = "") -> None:
         if failed:
             self.streaks[key] = self.streaks.get(key, 0) + 1
-        elif changed_state:
-            self.streaks.clear()
+            self.last_ok_key = None
+            self.last_ok_digest = ""
+            self.same_ok_streak = 0
         else:
-            self.streaks.pop(key, None)
+            if changed_state:
+                self.streaks.clear()
+            else:
+                self.streaks.pop(key, None)
+            digest = hashlib.sha1(output_text.encode("utf-8", "replace"), usedforsecurity=False).hexdigest()
+            if key == self.last_ok_key and digest == self.last_ok_digest:
+                self.same_ok_streak += 1
+            else:
+                self.last_ok_key = key
+                self.last_ok_digest = digest
+                self.same_ok_streak = 1
 
     def refusal(self, key: CallKey) -> str:
         return (f"Error: [circuit_open] tool={key[0]} consecutive_failures={self.streaks.get(key, 0)}. "
                 "The same call with exactly these arguments failed every time, so this call was not run. "
                 "Do not repeat it: change the arguments, use a different tool or approach, or ask the user.")
 
+    def loop_refusal(self, key: CallKey) -> str:
+        return (f"Error: [repeat_loop] tool={key[0]} consecutive_identical_runs={self.same_ok_streak}. "
+                "The exact same call with these arguments already succeeded with identical output "
+                f"{self.same_ok_streak} times in a row, so this call was not run. "
+                "Stop repeating the same command and output: try a different approach, change the arguments, "
+                "or report the blocker.")
+
     def note_denied(self, key: CallKey, mode: str) -> None:
         self.denied[key] = mode
 
     def forget_denials(self) -> None:
         self.denied.clear()
+        self.last_ok_key = None
+        self.last_ok_digest = ""
+        self.same_ok_streak = 0
 
     def repeats_denied(self, key: CallKey, mode: str) -> bool:
         return self.denied.get(key) == mode
@@ -219,6 +249,7 @@ class _Prepared:
     decision: Decision | None = None
     prep: asyncio.Future[bool] | None = None
     task: asyncio.Future[ToolOutput] | None = None
+    thread_task: asyncio.Future[Any] | None = None
 
 
 class StreamingToolExecutor:
@@ -243,7 +274,8 @@ class StreamingToolExecutor:
         self.tctx = ToolContext(workdir=agent.scope.workdir, agent_name=agent.scope.name, jobs=agent.services.jobs,
                                 emit=self.queue.put, aemit=self.queue.aput, can_use_tool=can_use_tool,
                                 agent=agent, session=self.session, child_env=agent.services.child_env,
-                                max_background_jobs=agent.config.max_background_jobs)
+                                max_background_jobs=agent.config.max_background_jobs,
+                                read_mtimes=agent.scope.read_mtimes)
         self.breaker = breaker if breaker is not None else CallBreaker(agent.config.repeat_failure_limit)
         self.max_parallel = agent.config.max_parallel_tools
         self._slots = asyncio.Semaphore(self.max_parallel)
@@ -268,8 +300,11 @@ class StreamingToolExecutor:
         tool = self.registry.get(name)
         args = _strict_args(tool, raw_args) if tool is not None else None
         if (tool is None or args is None or name in NO_EARLY_LAUNCH or not _read_only(tool, args)
-                or len(self._launched) >= self.max_parallel
-                or self.breaker.is_open(CallBreaker.key(name, args, raw_args))):
+                or len(self._launched) >= self.max_parallel):
+            self._prefix_ok = False
+            return False
+        key = CallBreaker.key(name, args, raw_args)
+        if self.breaker.is_open(key) or self.breaker.is_looping(key):
             self._prefix_ok = False
             return False
         p = _Prepared(call_index, call_id, name, raw_args, args)
@@ -287,7 +322,9 @@ class StreamingToolExecutor:
             ok = bool(await prev.prep)
         if not ok or self._closed or tool is None or p.run_args is None:
             return False
-        p.task = asyncio.ensure_future(self._run_tool(tool, p.run_args, self._call_ctx(p.id, p.name)))
+        p.task = asyncio.ensure_future(
+            self._run_tool(tool, p.run_args, self._call_ctx(p.id, p.name),
+                           on_thread=lambda fut: setattr(p, "thread_task", fut)))
         return True
 
     async def _prepare(self, p: _Prepared) -> None:
@@ -334,15 +371,51 @@ class StreamingToolExecutor:
 
     async def cancel(self) -> None:
         self._closed = True
+        launched = list(self._launched.values())
         pending = self._pending()
         for t in pending:
             t.cancel()
         await settle(pending)
+        threads = [p.thread_task for p in launched if p.thread_task is not None and not p.thread_task.done()]
+        if threads:
+            await settle(threads)
         self._launched.clear()
 
-    def _claim(self, c: ToolCallState) -> _Prepared | None:
+    async def _settle_unclaimed(self, claimed: dict[int, _Prepared]) -> None:
+        kept = {id(p) for p in claimed.values()}
+        unclaimed = [self._launched.pop(idx) for idx, p in list(self._launched.items()) if id(p) not in kept]
+        if not unclaimed:
+            return
+        pending = [t for p in unclaimed for t in (p.prep, p.task) if t is not None and not t.done()]
+        for t in pending:
+            t.cancel()
+        await settle(pending)
+        stragglers = [p.task for p in unclaimed if p.task is not None and not p.task.done()]
+        for t in stragglers:
+            t.cancel()
+        if stragglers:
+            await settle(stragglers)
+        threads = [p.thread_task for p in unclaimed if p.thread_task is not None and not p.thread_task.done()]
+        if threads:
+            await settle(threads)
+
+    def _claim(self, c: ToolCallState, args: dict[str, Any] | None = None) -> _Prepared | None:
         p = self._launched.get(c.index)
-        if p is not None and (p.id, p.name, p.raw_args) == (c.id, c.name, c.raw_args):
+        if p is None or (p.id, p.name) != (c.id, c.name):
+            return None
+        if args is not None:
+            return p if p.args == args and _canonical(p.args) == _canonical(args) else None
+        if p.raw_args == c.raw_args:
+            return p
+        tool = self.registry.get(c.name)
+        if tool is None:
+            return None
+        try:
+            parsed = repair_tool_json(c.raw_args or "{}")
+        except (json.JSONDecodeError, ValueError):
+            return None
+        fitted, problems = validate_args(tool.parameters, parsed)
+        if not problems and p.args == fitted and _canonical(p.args) == _canonical(fitted):
             return p
         return None
 
@@ -360,22 +433,21 @@ class StreamingToolExecutor:
             if tool is None:
                 c.error = f"Error: unknown tool {c.name!r}. Available tools: {', '.join(self.registry.names())}"
                 continue
-            p = self._claim(c)
-            if p is not None:
-                claimed[pos] = p
-                c.args = dict(p.args)
+            try:
+                args = repair_tool_json(c.raw_args or "{}")
+            except (json.JSONDecodeError, ValueError) as exc:
+                c.error = (f"Error: invalid arguments for {c.name}: {exc}. "
+                           "Call the tool again with a valid JSON object.")
             else:
-                try:
-                    args = repair_tool_json(c.raw_args or "{}")
-                except (json.JSONDecodeError, ValueError) as exc:
-                    c.error = (f"Error: invalid arguments for {c.name}: {exc}. "
-                               "Call the tool again with a valid JSON object.")
+                args, problems = validate_args(tool.parameters, args)
+                if problems:
+                    c.error = _invalid_arguments(tool, problems, self.registry)
                 else:
-                    args, problems = validate_args(tool.parameters, args)
-                    if problems:
-                        c.error = _invalid_arguments(tool, problems, self.registry)
-                    else:
-                        c.args = args
+                    c.args = args
+                    p = self._claim(c, args)
+                    if p is not None:
+                        claimed[pos] = p
+                        c.args = dict(p.args)
             yield ev.ToolCall(id=c.id, name=c.name, args=c.args if c.args is not None else {"_raw": c.raw_args})
 
         for pos, c in enumerate(calls):
@@ -384,6 +456,10 @@ class StreamingToolExecutor:
             key = CallBreaker.key(c.name, c.args, c.raw_args)   # 模型給的參數（before_tool 改寫之前）
             if self.breaker.is_open(key):
                 c.error = self.breaker.refusal(key)
+                claimed.pop(pos, None)
+                continue
+            if self.breaker.is_looping(key):
+                c.error = self.breaker.loop_refusal(key)
                 claimed.pop(pos, None)
                 continue
             tool = self.registry.get(c.name)
@@ -415,6 +491,7 @@ class StreamingToolExecutor:
                 c.circuit_key = key
                 self.registry.activate([c.name])   # 延遲載入的工具參數正確、獲准執行：和 ToolSearch 一樣，下一輪起送 schema
 
+        await self._settle_unclaimed(claimed)
         await self._checkpoint(calls)
 
         batches: list[list[ToolCallState]] = []
@@ -442,7 +519,8 @@ class StreamingToolExecutor:
                     raise RuntimeError(f"tool call {c.id} finished without a result")
                 if c.circuit_key is not None:
                     self.breaker.record(c.circuit_key, result.is_error,
-                                        changed_state=not _read_only(self.registry.get(c.name), c.args))
+                                        changed_state=not _read_only(self.registry.get(c.name), c.args),
+                                        output_text=result.content)
                 if (asked := self.registry.get(c.name)) is not None and asked.needs_user and not result.is_error:
                     self.breaker.forget_denials()
                 async for e in self._post(c):
@@ -574,7 +652,8 @@ class StreamingToolExecutor:
             return ToolOutput(f"Error: unknown tool {c.name!r}", True)
         return await self._run_tool(tool, c.args, self._call_ctx(c.id, c.name))
 
-    async def _run_tool(self, tool: Tool, args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
+    async def _run_tool(self, tool: Tool, args: dict[str, Any], tctx: ToolContext, *,
+                        on_thread: Callable[[asyncio.Future[Any]], None] | None = None) -> ToolOutput:
         limit = tool.timeout_s if tool.timeout_s is not None else self.agent.config.tool_timeout_s
         async with self._slots:
             self.session.log("tool_started", tool_call_id=tctx.tool_call_id, name=tool.name,
@@ -585,7 +664,7 @@ class StreamingToolExecutor:
                 # 吞掉取消、做完才回傳的工具（git merge）的實際結果就進不了對話。asyncio.timeout 在 3.11 到 3.14
                 # 都把取消直接丟進工具的協程，工具回傳的結果照樣拿得到。
                 async with asyncio.timeout(limit):
-                    res = await _call_tool(tool, args, tctx)
+                    res = await _call_tool(tool, args, tctx, on_thread=on_thread)
             except TimeoutError:
                 res = ToolOutput(f"Error: {tool.name} did not finish within its time limit of {limit:g}s and was "
                                  "cancelled. Break the work into smaller steps, or run long commands in the background.",
@@ -600,9 +679,29 @@ class StreamingToolExecutor:
                        duration_s=round(time.perf_counter() - started, 3), untruncated=None)
 
 
-async def _call_tool(tool: Tool, args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
+def _sync_runner(run: Any) -> Callable[[dict[str, Any], ToolContext], Any] | None:
+    if getattr(run, "__module__", "") == "penna.tools.base" and getattr(run, "__qualname__", "") == "_async.<locals>.run":
+        cells = getattr(run, "__closure__", None) or ()
+        if len(cells) == 1 and callable(cells[0].cell_contents):
+            return cells[0].cell_contents
+    return None
+
+
+def _discard_task_exception(task: asyncio.Future[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+async def _call_tool(tool: Tool, args: dict[str, Any], tctx: ToolContext, *,
+                     on_thread: Callable[[asyncio.Future[Any]], None] | None = None) -> ToolOutput:
     try:
-        res = await tool.run(args, tctx)
+        if on_thread is not None and (sync_fn := _sync_runner(tool.run)) is not None:
+            inner = asyncio.ensure_future(asyncio.to_thread(sync_fn, args, tctx))
+            inner.add_done_callback(_discard_task_exception)
+            on_thread(inner)
+            res = await asyncio.shield(inner)
+        else:
+            res = await tool.run(args, tctx)
     except asyncio.CancelledError:
         raise
     except Exception as e:  # noqa: BLE001

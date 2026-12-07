@@ -479,6 +479,9 @@ q.addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); document.getElementById("form").requestSubmit(); }
 });
 stopBtn.onclick = () => fetch("/stop", {method: "POST", headers: H});
+document.addEventListener("keydown", (ev) => {   // Esc 中斷執行中的請求；提問卡已處理（preventDefault）的 Esc 不算
+  if (ev.key === "Escape" && !ev.defaultPrevented && !ev.isComposing && !stopBtn.disabled) { ev.preventDefault(); stopBtn.onclick(); }
+});
 document.getElementById("up").onchange = async (ev) => {
   const f = ev.target.files[0]; if (!f) return;
   if (f.size > __MAX_MB__ * 1024 * 1024) {   // 先在頁面擋：伺服器拒絕後關掉連線，瀏覽器常只顯示 Failed to fetch

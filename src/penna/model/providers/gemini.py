@@ -158,16 +158,6 @@ def _user_parts(content: Any) -> list[dict[str, Any]]:
     return parts
 
 
-def _clean_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """parametersJsonSchema 收 JSON Schema；只拿掉最外層的 $schema（文件沒說它收不收，拿掉不影響語意）。"""
-    return {k: v for k, v in schema.items() if k != "$schema"}
-
-
-def _is_empty_object(schema: Mapping[str, Any]) -> bool:
-    return (schema.get("type") in (None, "object") and not schema.get("properties")
-            and not any(k in schema for k in ("anyOf", "oneOf", "allOf", "$ref")))
-
-
 def _declarations(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for tool in tools:
@@ -176,8 +166,12 @@ def _declarations(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         decl: dict[str, Any] = {"name": fn["name"], "description": fn.get("description") or fn["name"]}
         schema = fn.get("parameters")
-        if isinstance(schema, dict) and schema and not _is_empty_object(schema):
-            decl["parametersJsonSchema"] = _clean_schema(schema)
+        empty_object = (isinstance(schema, dict) and schema.get("type") in (None, "object")
+                        and not schema.get("properties")
+                        and not any(k in schema for k in ("anyOf", "oneOf", "allOf", "$ref")))
+        if isinstance(schema, dict) and schema and not empty_object:
+            # parametersJsonSchema 收 JSON Schema；只拿掉最外層的 $schema（文件沒說它收不收，拿掉不影響語意）
+            decl["parametersJsonSchema"] = {k: v for k, v in schema.items() if k != "$schema"}
         out.append(decl)
     return out
 

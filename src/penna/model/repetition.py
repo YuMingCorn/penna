@@ -41,14 +41,6 @@ class _ChannelState:
     pending_escape: bool = False
 
 
-def _is_meaningful(pattern: str) -> bool:
-    return len({c for c in pattern if not c.isspace()}) >= _MIN_DISTINCT_CHARS
-
-
-def _primitive_unit(s: str) -> str:
-    return s[:(s + s).find(s, 1)]
-
-
 class RepetitionDetector:
     """有狀態的串流重複偵測器；每次 `OpenAIModel.stream()` 用一個新的實例。"""
 
@@ -127,8 +119,9 @@ class RepetitionDetector:
             if buf[-1] != buf[-1 - p] or buf[-2 * p:-p] != buf[-p:]:
                 continue
             last = buf[-p:]
-            unit = _primitive_unit(last)
-            if len(unit) < _MIN_UNIT_CHARS or not _is_meaningful(unit):
+            unit = last[:(last + last).find(last, 1)]       # 最短的重複單位
+            if (len(unit) < _MIN_UNIT_CHARS
+                    or len({c for c in unit if not c.isspace()}) < _MIN_DISTINCT_CHARS):
                 continue
             multi_line = "\n" in last or (channel == "tool_args" and "\\n" in last + last)
             need = self._block_repeats if multi_line else self._max_repeats

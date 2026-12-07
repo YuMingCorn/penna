@@ -31,13 +31,19 @@ REPETITION_RESCUE_NOTE = (
     "were discarded. Do not repeat that text. Continue the task from where the useful part ended: say something new, "
     "or call a tool.\n</repetition-warning>")
 INTERRUPTED_NOTE = "Interrupted: the user stopped this answer before it finished. Do not continue it unless the user asks."
+ERROR_NOTE = "Error: this answer stopped on an error before it finished. Do not continue it unless the user asks."
 
 
-def _note_interruption(session: Session) -> None:
+def _close_with_note(session: Session, note: str) -> None:
+    """讓對話以 assistant 結尾：下一個請求才不會送出兩則連續的 user 訊息（嚴格的 chat template 會報錯）。"""
     last = session.messages[-1] if session.messages else {}
     if last.get("role") == "assistant" and not last.get("tool_calls"):
         return
-    session.append({"role": "assistant", "content": INTERRUPTED_NOTE})
+    session.append({"role": "assistant", "content": note})
+
+
+def _note_interruption(session: Session) -> None:
+    _close_with_note(session, INTERRUPTED_NOTE)
 
 
 __all__ = ["CanUseTool", "PermissionResult", "TurnDecision", "TurnOutcome", "TurnRunner", "compact_now", "query"]
@@ -156,6 +162,7 @@ class _Tokens:
         self.reported = 0
         self.count_at_report = 0
         self.next_compact_at = 0   # 壓縮後的冷卻門檻：token 沒長到這裡之前，門檻壓縮不再觸發（reset 不清它）
+        self.low_yield_clears = 0  # 連續低效益清除的次數（reset 不清它）
         self._messages = MessageTokenMemo()
         self._system_text = ""
         self._system_estimate = 0
@@ -282,9 +289,14 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
     usage = agent.scope.usage
     shown_before = usage.last_prompt_tokens
     if not force_reason and before < cfg.summarize_at:
-        cleared = clear_old_tool_outputs(session.messages, cfg.keep_tool_results, _output_path_for(agent))
+        candidate = list(session.messages)
+        cleared = clear_old_tool_outputs(candidate, cfg.keep_tool_results, _output_path_for(agent))
         if not cleared:   # 沒有可清的舊輸出：什麼都沒變，不報壓縮（長工作在清除層時每輪都會走到這裡）
             return
+        updates = [{"index": i, "tool_call_id": str(candidate[i].get("tool_call_id") or ""),
+                    "content": candidate[i]["content"]}
+                   for i in range(len(candidate)) if candidate[i] is not session.messages[i]]
+        session.clear_outputs(updates)
         yield ev.CompactionStarted(kind="clear", reason=reason, tokens_before=before)
         if session.trace is not None:
             session.trace.record("compaction_cleared", agent=name, tool_call_ids=cleared)
@@ -295,7 +307,11 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
         usage.set_context_tokens(after)
         yield ev.CompactionDone(kind="clear", tokens_before=before, tokens_after=after,
                                 detail=f"清除 {len(cleared)} 筆工具輸出")
-        if after < cfg.summarize_at:
+        if after >= cfg.clear_at and (before - after) < max(1_000, cfg.clear_at // 20):
+            tokens.low_yield_clears = getattr(tokens, "low_yield_clears", 0) + 1
+        else:
+            tokens.low_yield_clears = 0
+        if after < cfg.summarize_at and tokens.low_yield_clears < 2:
             return
         before = after
 
@@ -339,6 +355,7 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
             text = await summarize(compact_model, system, to_summarize, extra,
                                    on_usage=agent.record_model_call)
     except asyncio.CancelledError:
+        tokens.low_yield_clears = 0
         raise
     except (httpx.HTTPError, OSError, RuntimeError, ValueError) as e:
         text = "(摘要失敗，較早的對話已捨棄；最近幾輪保留在下面。完整紀錄在下面列出的檔案，需要時可以讀取)"
@@ -367,6 +384,7 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
         new = [header]
     if estimate_tokens(new) >= estimate_tokens(session.messages):
         # 沒變短：沒有成長就不再重試（不然每輪都會再做一次同樣的摘要）；摘要請求的 prompt 數不算目前上下文
+        tokens.low_yield_clears = 0
         tokens.next_compact_at = max(cfg.summarize_at, _cooldown(before, cfg.summarize_at))
         usage.set_context_tokens(shown_before)
         yield ev.CompactionDone(kind="summary", tokens_before=before, tokens_after=before,
@@ -375,6 +393,7 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
     session.replace(new)
     agent.refresh_system_prompt()   # 整段訊息換成摘要：前綴快取全空，這時才換新的系統提示（摘要請求用的是壓縮前的 system）
     tokens.reset()
+    tokens.low_yield_clears = 0
     after = tokens.current(agent.system_prompt(), session.messages)
     tokens.next_compact_at = _cooldown(after, cfg.summarize_at)
     usage.set_context_tokens(after)
@@ -558,10 +577,13 @@ class TurnRunner:
         install_hook_runners(agent)
         self.session.repair()
         if self.session.trace is not None:
+            eff = agent.effective_compaction()
             self.session.trace.record("request", agent=self.name, depth=scope.depth, prompt=self.prompt,
                                       **model_label(scope.model), permission_mode=cfg.mode, profile=cfg.profile,
                                       language=cfg.language, max_turns=cfg.max_turns, workdir=str(scope.workdir),
-                                      guards=dict(cfg.guards), **engine_label(scope.model))
+                                      guards=dict(cfg.guards), window_tokens=agent.window_tokens(),
+                                      compact_clear_at=eff.clear_at, compact_summarize_at=eff.summarize_at,
+                                      **engine_label(scope.model))
         memory_block, memory_events = await _select_memories(agent, self.prompt)
         for e in memory_events:
             yield self.out(e)
@@ -663,6 +685,8 @@ class TurnRunner:
         served: dict[str, Any] = {}
         try:
             async for event in self._model_stream(messages, schemas, served):
+                if isinstance(event, ev.StreamRestart):
+                    await turn.executor.cancel()
                 notice = self._take(turn, event, messages, schemas, served)
                 yield self.out(event)
                 if notice is not None:
@@ -721,6 +745,8 @@ class TurnRunner:
         elif isinstance(e, ev.StreamDone):
             if e.finish_reason == REPETITION_ABORT:
                 turn.abort = e
+            elif e.finish_reason == "length":
+                notice = ev.Notice(text="模型回應達到上下文或輸出長度上限而被截斷（finish_reason=length）")
         elif isinstance(e, ev.StreamRestart):
             turn.executor.cancel_nowait()
             turn.executor = self.executor = self._new_executor()
@@ -797,6 +823,8 @@ class TurnRunner:
         return {"role": "tool", "tool_call_id": c.id, "content": result.content}
 
     def finalize(self, terminal: ev.Terminal) -> ev.Done:
+        if isinstance(terminal, ev.TerminalError):
+            _close_with_note(self.session, ERROR_NOTE)
         duration = time.perf_counter() - self.started
         self.agent.scope.usage.request(self.usage_total, self.turns, terminal.stop_reason, duration_s=duration)
         trace = self.session.trace

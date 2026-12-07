@@ -72,6 +72,8 @@ class Settings:
     auto_memory_directory: str = ""
 
     def saved_value(self, key: str) -> Any:
+        if key == "permission_mode" and self.default_mode:
+            return self.default_mode        # 只有生效的那一層的 defaultMode 會留著（同層也比 config 區塊優先）
         if key in self.config:
             return self.config[key]
         if key in _MODEL_BLOCK_KEYS:
@@ -97,6 +99,8 @@ def _read_config_block(s: Settings, block: Any, path: Path, scope: str) -> None:
         except ValueError as e:
             s.errors.append(f"{path}: {e}")
             continue
+        if key == "permission_mode" and s.config_scopes.get(key) != scope:
+            s.default_mode = None       # 較低層的 permissions.defaultMode 不再生效；同一層仍是 defaultMode 優先
         s.config_scopes[key] = scope
 
 
@@ -128,6 +132,14 @@ def _read_memory_directory(s: Settings, raw: Any, path: Path, scope: str) -> Non
         s.errors.append(f"{path}: autoMemoryDirectory 必須是路徑字串")
 
 
+def _set_model_field(s: Settings, key: str, value: Any, scope: str) -> None:
+    """層由低到高讀（user、project、local）。這層 model 區塊寫的鍵蓋過較低層 config 區塊的同名鍵；
+    同一層 config 區塊比 model 區塊晚讀，所以同層仍是 config 區塊優先。"""
+    setattr(s.model, key, value)
+    s.config.pop(key, None)
+    s.config_scopes[key] = scope
+
+
 def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workdir: Path) -> None:
     perms = data.get("permissions") or {}
     if not isinstance(perms, dict):
@@ -146,6 +158,7 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
         s.rule_sources[key].extend([scope] * len(rules))
     if perms.get("defaultMode"):
         s.default_mode = str(perms["defaultMode"])
+        s.config.pop("permission_mode", None)       # 較低層 config 區塊的 permission_mode 不再生效
         s.config_scopes["permission_mode"] = scope
     if data.get("hooks"):
         s.hooks.append((str(path), data["hooks"]))
@@ -167,23 +180,18 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
     for src in (data, model_block):
         ep = _endpoint_from_dict(src)
         if ep:
-            s.model.base_url = ep
-            s.config_scopes["base_url"] = scope
-        api_key = src.get("api_key") or src.get("apiKey")
+            _set_model_field(s, "base_url", ep, scope)
+        api_key = str(src.get("api_key") or src.get("apiKey") or "").strip()
         if api_key:
-            s.model.api_key = str(api_key).strip()
-            s.config_scopes["api_key"] = scope
+            _set_model_field(s, "api_key", api_key, scope)
         ctx_tok = src.get("context_tokens") or src.get("contextTokens")
         if isinstance(ctx_tok, int) and ctx_tok > 0:
-            s.model.context_tokens = ctx_tok
-            s.config_scopes["context_tokens"] = scope
+            _set_model_field(s, "context_tokens", ctx_tok, scope)
     m_name = model_block.get("name") or model_block.get("model") or (raw_model if isinstance(raw_model, str) else "")
-    if m_name:
-        s.model.model = str(m_name).strip()
-        s.config_scopes["model"] = scope
+    if str(m_name or "").strip():
+        _set_model_field(s, "model", str(m_name).strip(), scope)
     if str(model_block.get("provider") or "").strip():
-        s.model.provider = str(model_block["provider"]).strip().lower()
-        s.config_scopes["provider"] = scope
+        _set_model_field(s, "provider", str(model_block["provider"]).strip().lower(), scope)
     _read_config_block(s, data.get("config"), path, scope)
     raw_models = data.get("models")
     models_block = raw_models if isinstance(raw_models, dict) else {}
@@ -540,6 +548,9 @@ def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
                 del data["config"]
         elif key == "permission_mode":
             _pop(data.get("permissions"), ("defaultMode",))
+            _pop(data.get("config"), (key,))            # 手寫在 config 區塊的 permission_mode 也會生效
+            if data.get("config") == {}:
+                del data["config"]
         else:
             _pop(data.get("config"), (key,))
             if data.get("config") == {}:

@@ -262,10 +262,13 @@ def env_float(name: str, default: float) -> float:
 
 
 def env_bool(name: str, default: bool) -> bool:
+    """和 ConfigSpec.coerce 用同一組布林寫法（_TRUE、_FALSE）；空字串或認不得的值用預設值。"""
     raw = os.environ.get(name, "").strip().lower()
-    if not raw:
-        return default
-    return raw in ("1", "true", "yes", "on")
+    if raw in _TRUE:
+        return True
+    if raw in _FALSE:
+        return False
+    return default
 
 
 def _language_from_env() -> str:

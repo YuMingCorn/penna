@@ -181,6 +181,8 @@ class AgentScope:
     system_prompt_extra: str = _policy(Inherit.DERIVE, default="")
     ask_user: AskUserFn | None = _policy(Inherit.DERIVE, default=None)
     steer: SteerFn | None = _policy(Inherit.RESET, default=None)
+    # 讀過或寫過的檔案當時的修改時間：跨回合、跨請求保留，Edit 才能發現「上一輪讀完之後檔案被別人改過」
+    read_mtimes: dict[Path, float] = _policy(Inherit.DERIVE, default_factory=dict)
 
     @property
     def is_lead(self) -> bool:
@@ -220,6 +222,7 @@ SCOPE_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
     "task_owner": lambda parent, spec: f"{spec.name}#{parent.services.next_owner_id()}",
     "system_prompt_extra": lambda parent, spec: spec.system_prompt_extra,
     "ask_user": lambda parent, spec: parent.scope.ask_user if spec.can_ask else None,
+    "read_mtimes": lambda parent, spec: {},   # 子 agent 沒看過上層讀到的內容，自己從頭記
 })
 
 D = TypeVar("D", bound="DataclassInstance")

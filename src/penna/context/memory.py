@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -269,6 +268,8 @@ def _write_atomically(path: Path, text: str) -> None:
 def sync_index(layout: MemoryLayout) -> None:
     """讓 MEMORY.md 跟上主題檔：沒有索引行的主題檔補一行（取 frontmatter 的 name 與 description），
     連到已不存在的 .md 檔的清單行刪掉。其他行（標題、手寫的說明、使用者改過的描述）不改、不排序。
+    新行平常附加在尾端；附加後會超過 load_index 的顯示上限時，連到主題檔的清單行改依時間排成最新的在最上面
+    （見 _newest_entries_first），超過上限被截掉的就是最舊的項目。
     團隊檔寫進 team/MEMORY.md，連結相對於 team/；寫成從記憶資料夾算起的 team/x.md 也算已列出。
     小模型常用 Bash 改寫或刪掉索引，所以索引改由 penna 維護，模型只寫主題檔。"""
     if not layout.enabled or not layout.dir.is_dir():
@@ -291,6 +292,8 @@ def sync_index(layout: MemoryLayout) -> None:
         missing = [h for h in sorted(mine, key=lambda h: (h.mtime, h.rel))
                    if h.rel[len(prefix):].lower() not in listed and h.rel.lower() not in listed]
         new = kept + [_index_entry(h.name, h.rel[len(prefix):], h.description) for h in missing]
+        if missing and not _fits_index(new):
+            new = _newest_entries_first(kept, missing, mine, prefix)
         if new == old:
             continue
         eol = "\r\n" if "\r\n" in text else "\n"
@@ -300,10 +303,41 @@ def sync_index(layout: MemoryLayout) -> None:
             continue
 
 
+def _fits_index(lines: list[str]) -> bool:
+    """這些行寫進索引後，load_index 能不能全部顯示（不超過行數與位元組上限）。"""
+    shown = [ln.rstrip() for ln in lines if ln.strip()]
+    return len(shown) <= INDEX_MAX_LINES and sum(len(ln.encode("utf-8")) + 1 for ln in shown) <= INDEX_MAX_BYTES
+
+
+def _is_list_line(line: str) -> bool:
+    return line.lstrip().startswith(("- ", "* "))
+
+
+def _newest_entries_first(kept: list[str], missing: list[MemoryHeader], mine: list[MemoryHeader],
+                          prefix: str) -> list[str]:
+    """索引放不下時用（load_index 只顯示前面的行）：連到主題檔的清單行，加上這次要補的行，
+    依主題檔的修改時間排成一段、最新的在最上面，放在第一個清單行的位置。
+    其他行（標題、手寫的說明、連不到掃描到的主題檔的行）照原本的順序留在這段前後。超過上限被截掉的就是最舊的項目。"""
+    when: dict[str, float] = {}
+    for h in mine:
+        when[h.rel.lower()] = when[h.rel[len(prefix):].lower()] = h.mtime
+    at = next((i for i, ln in enumerate(kept) if _is_list_line(ln)), len(kept))
+    entries = [(h.mtime, _index_entry(h.name, h.rel[len(prefix):], h.description)) for h in missing]
+    rest: list[str] = []
+    for ln in kept[at:]:
+        times = [when[t] for t in _link_targets(ln) if t in when] if _is_list_line(ln) else []
+        if times:
+            entries.append((max(times), ln))
+        else:
+            rest.append(ln)
+    entries.sort(key=lambda e: -e[0])       # 穩定排序：同一時間的照原本的先後
+    return kept[:at] + [ln for _, ln in entries] + rest
+
+
 def _dead_entry(line: str, folder: Path, root: Path) -> bool:
     """清單行（- 或 * 開頭）的每個連結都指向記憶資料夾裡的 .md 檔，而那些檔案都不存在。
     指向外面的（..、絕對路徑、網址）一律不算，手寫的這類行永遠保留。"""
-    if not line.lstrip().startswith(("- ", "* ")):
+    if not _is_list_line(line):
         return False
     targets = _link_targets(line)
 

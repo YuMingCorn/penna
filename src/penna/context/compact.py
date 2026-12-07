@@ -229,7 +229,7 @@ def clear_old_tool_outputs(messages: list[dict[str, Any]], keep: int,
                 placeholder = read_cleared_placeholder(args, content, brief=True)
         else:
             placeholder = cleared_placeholder(path_for(call_id) if path_for is not None and call_id else "")
-        if len(placeholder) < len(content) and (name != "Read" or estimate_text(placeholder) < estimate_text(content)):
+        if len(placeholder) < len(content) and estimate_text(placeholder) < estimate_text(content):
             messages[i] = {**messages[i], "content": placeholder}
             cleared.append(call_id)
     return cleared

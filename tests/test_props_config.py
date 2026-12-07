@@ -8,7 +8,7 @@ import httpx
 from hypothesis import HealthCheck, assume, example, given, settings
 from hypothesis import strategies as st
 
-from penna.context.config import (CONFIG_SPECS, DEFAULT_BASE_URL, DEFAULT_LANGUAGE, PROFILE_REGISTRY, Config, apply_model_profile, env_bool,
+from penna.context.config import (_FALSE, _TRUE, CONFIG_SPECS, DEFAULT_BASE_URL, DEFAULT_LANGUAGE, PROFILE_REGISTRY, Config, apply_model_profile, env_bool,
                                   env_float, env_int, env_str, mask_url_password, normalize_base_url,
                                   resolve_model_profile)
 from penna.model.client import ModelEndpointError, ModelHTTPError, explain_model_error
@@ -236,8 +236,10 @@ def test_environment_readers_never_raise_and_fall_back_to_the_default(raw, defau
         assert got_int == default_int
     else:
         assert got_int == int(raw.strip())
-    if raw.strip():
-        assert got_bool == (raw.strip().lower() in ("1", "true", "yes", "on"))
+    if raw.strip():                     # 和 ConfigSpec.coerce 同一組寫法；認不得的值用預設值
+        token = raw.strip().lower()
+        expected = True if token in _TRUE else False if token in _FALSE else default_bool
+        assert got_bool == expected
 
 
 NUMERIC_SPECS = [s for s in CONFIG_SPECS.values() if s.kind in ("int", "float")]

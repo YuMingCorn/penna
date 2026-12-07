@@ -4,6 +4,7 @@ import re
 from html.parser import HTMLParser
 from urllib.parse import urlparse
 
+from .. import __version__
 from .base import Tool, ToolContext, ToolOutput, obj, truncate
 
 SKIP = {"script", "style", "noscript", "svg", "head"}
@@ -74,7 +75,7 @@ async def _web_fetch(args: dict, ctx: ToolContext) -> ToolOutput:
         return ToolOutput("Error: only http(s) URLs are supported", True)
     try:
         async with httpx.AsyncClient(follow_redirects=False, timeout=30,
-                                     headers={"User-Agent": "agent-harness/0.1"}) as client:
+                                     headers={"User-Agent": f"penna/{__version__}"}) as client:
             current = url
             for _ in range(MAX_REDIRECTS + 1):
                 async with client.stream("GET", current) as r:

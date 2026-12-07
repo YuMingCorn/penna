@@ -622,6 +622,7 @@ class OpenAIModel:
         alert: RepetitionAlert | None = None
         usage: dict[str, Any] | None = None   # 最後一個 usage 物件；cache_n（llama.cpp）可能在別的 chunk，所以串流結束才送出
         cache_n: int | None = None
+        finish_reason: str = ""
         async for chunk in _sse_chunks(resp, (self.api_key,)):
             pending: list[Event] = []
             if u := chunk.get("usage"):
@@ -630,6 +631,8 @@ class OpenAIModel:
             if isinstance(timings, dict) and isinstance(timings.get("cache_n"), int):
                 cache_n = timings["cache_n"]
             choice = (chunk.get("choices") or [None])[0]
+            if isinstance(choice, dict) and choice.get("finish_reason"):
+                finish_reason = str(choice["finish_reason"])
             delta = choice.get("delta") if choice else None
             if delta:
                 reasoning = delta.get("reasoning_content") or delta.get("reasoning")
@@ -688,6 +691,8 @@ class OpenAIModel:
                 cid = f"call_{uuid.uuid4().hex[:12]}"
                 yield ToolCallStart(index=idx, id=cid, name=cname)
                 yield ToolCallArgsDelta(index=idx, text=cargs)
+        if finish_reason:
+            yield StreamDone(finish_reason=finish_reason)
 
 
 def safe_token_count(value: Any) -> int:

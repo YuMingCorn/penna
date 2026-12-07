@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 from functools import partial
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterator
 
+from .. import __version__
 from ..context.config import ChildEnv, scrub_error_text
 from ..runtime.limits import IO_FANOUT, bounded_gather
 from ..tools.base import MAX_TOOL_TIMEOUT, MCP_TOOL_PREFIX, Tool, ToolContext, ToolOutput, ToolRegistry
@@ -14,7 +15,7 @@ from ..tools.shell import ProcessTree, spawn_tree
 from ..utils.json_text import loads_untrusted
 
 PROTOCOL_VERSION = "2024-11-05"
-CLIENT_INFO = {"name": "penna", "version": "0.1"}
+CLIENT_INFO = {"name": "penna", "version": __version__}
 _STREAM_LIMIT = 16 * 1024 * 1024  # tools/list 可能很長，預設 64KB 的行長上限不夠
 
 
@@ -398,8 +399,15 @@ class MCPManager:
         return out
 
     def status_list(self) -> list[MCPServerStatus]:
-        return [self.statuses.get(name) or MCPServerStatus(name=name, connected=False, error="not started")
-                for name in self.configs]
+        return [self._live_status(name) for name in self.configs]
+
+    def _live_status(self, name: str) -> MCPServerStatus:
+        """記錄的是連線那一刻的結果；伺服器之後自己結束了，要顯示實際狀態，不是過期的 connected。"""
+        st = self.statuses.get(name) or MCPServerStatus(name=name, connected=False, error="not started")
+        client = self.clients.get(name)
+        if st.connected and client is not None and not client.running:
+            return replace(st, connected=False, error="server stopped; use /mcp reconnect")
+        return st
 
     async def close_all(self) -> None:
         clients = list(self.clients.items())

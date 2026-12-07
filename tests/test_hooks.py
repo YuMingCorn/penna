@@ -234,7 +234,8 @@ def test_malformed_settings_structures_are_reported_not_raised(tmp_path):
     assert d.count() == 1 and d.specs[0].event == "after_tool"
     assert any("a.json" in e and "必須是物件" in e for e in d.errors)
     assert any("b.json" in e and "必須是物件" in e for e in d.errors)
-    assert len(d.errors) == 2          # 事件的值不是清單：靜默略過；其他沒有受影響
+    assert any("c.json" in e and "on_stop" in e and "必須是清單" in e for e in d.errors)
+    assert len(d.errors) == 3
 
 
 def test_settings_files_load_through_context_settings(tmp_path):

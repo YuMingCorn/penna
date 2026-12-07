@@ -46,7 +46,8 @@ def instruction_paths(workdir: Path, home: Path | None = None) -> list[Path]:
     return out
 
 
-def expand_imports(text: str, base: Path, home: Path, seen: set[Path], depth: int = 0) -> str:
+def expand_imports(text: str, base: Path, home: Path | None, seen: set[Path], depth: int = 0) -> str:
+    """展開 @路徑 匯入。home 為 None 時，@~/ 用 Path.home()；找不到家目錄就保留原文不展開。"""
     if depth >= MAX_IMPORT_DEPTH:
         return text
     out, in_fence = [], False
@@ -68,14 +69,17 @@ def expand_imports(text: str, base: Path, home: Path, seen: set[Path], depth: in
 
         def repl(m: re.Match[str]) -> str:
             raw = m.group(1)
-            target = (home / raw[2:]) if raw.startswith("~/") else (base / raw)
             try:
+                if raw.startswith("~/"):
+                    target = (home if home is not None else Path.home()) / raw[2:]
+                else:
+                    target = base / raw
                 target = target.resolve()
                 if target in seen or not target.is_file():
                     return m.group(0)
                 seen.add(target)
                 body = target.read_text(encoding="utf-8-sig", errors="replace")
-            except OSError:
+            except (OSError, RuntimeError):     # RuntimeError：Path.home() 找不到家目錄
                 return m.group(0)
             inner = expand_imports(body, target.parent, home, seen, depth + 1)
             return f"\n<!-- imported from {target} -->\n{inner}\n<!-- end import -->\n"

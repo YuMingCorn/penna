@@ -19,10 +19,6 @@ def _load(root: Path, rel: str) -> Any:
     return json.loads((root / rel).read_text(encoding="utf-8", errors="surrogatepass"))
 
 
-def _public(message: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in message.items() if not k.startswith("_")}
-
-
 def run_dirs(path: Path) -> list[Path]:
     """path 是一個 run 目錄（有 events.jsonl）就是它自己，否則是它底下所有的 run 目錄。"""
     path = Path(path)
@@ -49,7 +45,8 @@ def samples(root: Path, *, agents: str = "lead", include_errors: bool = False) -
         try:
             system = (root / "prompts" / f"{row['prompt_sha']}.txt").read_text(encoding="utf-8", errors="surrogatepass")
             messages = [{"role": "system", "content": system}] if system else []
-            messages += [_public(_load(root, f"messages/{sha}.json")) for sha in row["message_shas"]]
+            messages += [{k: v for k, v in _load(root, f"messages/{sha}.json").items() if not k.startswith("_")}
+                         for sha in row["message_shas"]]
             messages.append(_load(root, f"messages/{row['response_sha']}.json"))
             tools = _load(root, f"tools/{row['tools_sha']}.json")
         except (OSError, ValueError, KeyError, RecursionError):

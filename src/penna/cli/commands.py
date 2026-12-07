@@ -101,15 +101,16 @@ def _settings_skill_paths(project: Any) -> tuple[Path, ...] | None:
 
 def all_slash_commands(project: ProjectContext | None) -> list[tuple[str, str]]:
     """補全用的指令清單：內建指令，加上每個 Skill（/名稱，說明前面標 [skill]）。
-    和內建指令或別名同名的 Skill 不列，因為輸入時內建指令優先。"""
+    和內建指令或別名同名的 Skill 不列，因為輸入時內建指令優先。只差大小寫的 Skill 只列第一個。"""
     out = [(c.name, c.desc) for c in COMMANDS]
     if project is None:
         return out
-    builtin = {name.lower() for name, _ in out} | {k.lower() for k in HANDLERS} | {k.lower() for k in ALIASES}
+    seen = {name.lower() for name, _ in out} | {k.lower() for k in HANDLERS} | {k.lower() for k in ALIASES}
     for name in sorted(project.skills, key=str.casefold):
         slash = f"/{name}"
-        if not name or any(ch.isspace() for ch in name) or slash.lower() in builtin:
+        if not name or any(ch.isspace() for ch in name) or slash.lower() in seen:
             continue
+        seen.add(slash.lower())
         desc = " ".join(str(project.skills[name].description).split())
         out.append((slash, f"[skill] {desc}"))
     return out
@@ -453,11 +454,11 @@ async def cmd_build(app: App, args: str) -> Result:
     plan_file = _plan_path(app)
     has_assistant_plan = False
     if was_plan:
-        from ..runtime.loop import INTERRUPTED_NOTE
+        from ..runtime.loop import ERROR_NOTE, INTERRUPTED_NOTE
 
         for m in reversed(app.agent.scope.session.messages):
             if m.get("role") == "assistant" and str(m.get("content") or "").strip() \
-                    and m.get("content") != INTERRUPTED_NOTE:
+                    and m.get("content") not in (INTERRUPTED_NOTE, ERROR_NOTE):
                 plan_file.parent.mkdir(parents=True, exist_ok=True)
                 plan_file.write_text(str(m["content"]).strip() + "\n", encoding="utf-8")
                 has_assistant_plan = True
@@ -501,7 +502,7 @@ def cmd_diff(app: App, args: str) -> Result | None:
         c.print(section(c, "工作區變更（git diff）", Syntax(out, "diff", theme="ansi_dark", word_wrap=False)))
 
 
-@command("/mcp", "[status|reconnect]", "檢視或重新連線設定好的 MCP 伺服器", "config")
+@command("/mcp", "[status|reconnect|reload|restart] [名稱]", "檢視或重新連線設定好的 MCP 伺服器", "config")
 async def cmd_mcp(app: App, args: str) -> Result | None:
     c = app.console
     mgr = app.agent.services.mcp
@@ -529,7 +530,7 @@ async def cmd_mcp(app: App, args: str) -> Result | None:
         ])
     c.print(section(c, "MCP 伺服器狀態",
                     data_table(["名稱", "狀態", "工具數", "備註"], rows, align="left")))
-    c.print(Text("用法：/mcp | /mcp reconnect [名稱]", style="dim"))
+    c.print(Text("用法：/mcp | /mcp reconnect|reload|restart [名稱]", style="dim"))
 
 
 @command("/mode", "[模式]", "切換權限模式（不給參數＝列出六種模式）", "perm")
@@ -615,11 +616,6 @@ def cmd_tools(app: App, args: str) -> Result | None:
                     data_table(["名稱", "種類", "說明"],
                                [[r[0], r[1], Text(r[2], style="dim")] for r in rows],
                                align="left", wrap_columns=(2,))))
-
-
-def _engine_cell(model: Any, setting: str) -> str:
-    dialect = getattr(model, "dialect", None)
-    return setting if setting != "auto" or dialect is None else f"auto→{dialect.name}"
 
 
 async def _reprobe_node(app: App, model: Any) -> None:
@@ -729,10 +725,12 @@ def _print_model_table(app: App) -> None:
         m = pool.models[nname]
         roles = [r for r in VALID_ROLES if pool.role_node_name(r) == nname]
         cloud = ncfg.provider != LOCAL_PROVIDER
+        dialect = getattr(m, "dialect", None)
+        engine = ncfg.engine if ncfg.engine != "auto" or dialect is None else f"auto→{dialect.name}"
         rows.append([
             nname,
             *([ncfg.provider] if any_cloud else []),
-            "—" if cloud else _engine_cell(m, ncfg.engine),
+            "—" if cloud else engine,
             ncfg.tier,
             m.name or "(自動)",
             mask_url_password(m.base_url),
@@ -1170,7 +1168,13 @@ async def cmd_effort(app: App, args: str) -> Result | None:
 
 @command("/language", "[語言]", "顯示或切換回覆語言（留空 = 關閉）", "config")
 async def cmd_language(app: App, args: str) -> Result | None:
-    if not args.strip():
+    raw = args.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+        # /language '' 或 /language "" 是關閉；引號包住的值去掉引號
+        app.agent.reconfigure(language=raw[1:-1].strip())
+        app.console.print(f"回覆語言：{app.agent.config.language or '（未設定，用模型預設）'}（下一輪起生效）")
+        return Result()
+    if not raw:
         if _can_prompt(app):
             from .input_layer import Choice
 
@@ -1199,7 +1203,7 @@ async def cmd_language(app: App, args: str) -> Result | None:
             return Result()
         app.console.print(f"回覆語言：{app.agent.config.language or '（未設定，用模型預設）'}")
         return Result()
-    app.agent.reconfigure(language=args.strip())
+    app.agent.reconfigure(language=raw)
     app.console.print(f"回覆語言：{app.agent.config.language}（下一輪起生效；/language '' 關閉）")
 
 
@@ -1278,6 +1282,8 @@ _SOURCE_LABELS = {"extra": "skillPaths", "personal": "個人端", "project": "�
 
 def _skill_path(path, project) -> str:
     for root, prefix in ((project.workdir, ""), (project.home, "~")):
+        if root is None:
+            continue
         try:
             return str(Path(prefix) / Path(path).relative_to(root))
         except ValueError:
@@ -1548,10 +1554,6 @@ async def cmd_menu(app: App, args: str) -> Result:
     return await dispatch(picked, app)
 
 
-def _mask_api_key(key: str) -> str:
-    return CONFIG_SPECS["api_key"].format((key or "").strip())
-
-
 _LIVE_VALUES: dict[str, Callable[[App], Any]] = {
     "model": lambda app: app.agent.scope.model.name or config_value(app.cfg, "model"),
     "effort": lambda app: config_value(app.cfg, "effort"),
@@ -1819,7 +1821,6 @@ def _measure_console(app: App, width: int) -> Console:
 _CONFIG_SUBCOMMANDS: dict[str, Callable[[App, str], Result]] = {
     "list": _config_list, "get": _config_get, "set": _config_set, "reset": _config_reset,
 }
-CONFIG_SUBCOMMANDS = tuple(_CONFIG_SUBCOMMANDS)
 
 
 def run_config_subcommand(sub: str, rest: str, app: App) -> Result | None:
@@ -1844,7 +1845,7 @@ async def cmd_settings(app: App, args: str) -> Result | None:
                     else (getattr(clf.model, "name", "custom") if clf is not None else "未掛載"))
         rows = [
             ("端點位址", mask_url_password(app.cfg.base_url)),
-            ("API Key", _mask_api_key(app.cfg.api_key)),
+            ("API Key", CONFIG_SPECS["api_key"].format((app.cfg.api_key or "").strip())),
             ("模型", app.agent.scope.model.name or app.cfg.model or "(自動偵測)"),
             ("上下文視窗", f"{effective_window(app.agent, app.cfg):,} tokens"),
             ("分類器", clf_desc),
@@ -2004,7 +2005,9 @@ def skill_command_prompt(line: str, project: Any, session: Session, *, tool_name
 
 async def dispatch(line: str, app: App) -> Result:
     refresh_project(app)
-    cmd, _, rest = line.partition(" ")
+    stripped = line.strip()
+    parts = re.split(r"[ \t]+", stripped, maxsplit=1) if stripped else [""]
+    cmd, rest = (parts + ["", ""])[:2]
     cmd = ALIASES.get(cmd.lower(), cmd.lower())
     trace = getattr(app.agent.scope.session, "trace", None)
     fn = HANDLERS.get(cmd)

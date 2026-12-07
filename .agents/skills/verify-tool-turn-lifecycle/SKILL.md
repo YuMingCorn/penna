@@ -91,13 +91,13 @@ When you intentionally change covered product code:
 3. Rerun `/statechart`. If an invariant that previously failed now passes because you fixed a product bug, verify the check can still fail by briefly breaking the fix in a scratch copy of the model and confirming TLC catches it.
 4. Update the Coverage Record and move the `Last verified sync commit` hash forward ONLY after you have confirmed that `ToolTurnLifecycle.tla` accurately describes the code at the new commit and `/statechart` produces the expected result.
 
-## Known Baseline Findings at Sync Commit `e781deed4691d792a43ebba22d725324a4560909`
+## Known Baseline Findings (uncommitted local fixes after `e781deed4691d792a43ebba22d725324a4560909`)
 
-At commit `e781deed4691d792a43ebba22d725324a4560909`, TLC checks 7,752 reachable states (~2 seconds):
-- **Hold**: `NoUnapprovedToolRun`, `NoEarlyWriteRun`, `CheckpointBeforeMutation`, `SessionPairingExact`, `NoDeadlock`.
-- **Fail (verified real bugs in current code)**:
-  1. `NoDuplicateExecution` and `NoConcurrentWithWrite` via late `ToolCallArgsDelta`: after `ToolCallStart(1)` triggers `maybe_launch(0)` on a read-only call 0, a later `ToolCallArgsDelta(0)` mutates `turn.calls[0].raw_args`. In `_finish`, `_claim(c0)` fails because `p.raw_args != c.raw_args`, leaving `p0.task` running without cancelling it until `finish()` exits. Call 0 runs a second time in `_execute(c0)`, and a write call can start while `p0.task` is still executing.
-  2. `NoConcurrentWithWrite` via `StreamRestart`: on mid-stream disconnect, `ModelPool._stream_chain` yields `ev.StreamRestart`, and `TurnRunner._take` calls `turn.executor.cancel_nowait()` without awaiting `settle`, then swaps to a fresh executor. Because read-only file tools run inside `asyncio.to_thread` (`src/penna/tools/base.py:184`), the old task can remain active while the restarted stream commits and executes a write tool.
+With the uncommitted fixes in `src/penna/runtime/loop.py` and `src/penna/runtime/executor.py`, TLC checks 3,588 distinct reachable states (6,271 states generated, depth 19, <1 second):
+- **Hold**: `NoUnapprovedToolRun`, `NoEarlyWriteRun`, `NoConcurrentWithWrite`, `NoDuplicateExecution`, `CheckpointBeforeMutation`, `SessionPairingExact`, `NoDeadlock`.
+- **Fail**: None. Both baseline bugs from `e781deed4691d792a43ebba22d725324a4560909` are resolved:
+  1. Late `ToolCallArgsDelta` / unclaimed early launches: `_finish` parses and validates `c.raw_args` first, `_claim(c, args)` matches on `(id, name)` and validated canonical `args` (reusing identical parsed args without duplicate execution, while invalid late deltas set `c.error`), and `_settle_unclaimed(claimed)` cancels and settles all unclaimed early `prep`/`task` futures before `_checkpoint` and foreground batches.
+  2. `StreamRestart`: `TurnRunner.stream_model_turn` awaits `turn.executor.cancel()` before `_take` swaps to the fresh executor, settling any thread-backed early tasks before the restarted stream can run a write tool.
 
 ## Scope, Bounds, and Exclusions
 

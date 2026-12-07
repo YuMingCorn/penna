@@ -5,7 +5,7 @@ import os
 import time
 import uuid
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
@@ -30,10 +30,6 @@ TASK_KIND_LABEL: dict[str, OrphanKind] = {"subagent": "background subagent", "ba
 
 def is_subagent_session(path: Path) -> bool:
     return "." in path.stem
-
-
-def _subagent_may_write(rec: dict[str, Any]) -> bool:
-    return rec.get("mode") != "plan"
 
 
 def sessions_dir(workdir: Path) -> Path:
@@ -134,6 +130,60 @@ def _append_record(path: Path, rec: dict[str, Any]) -> None:
             os.fsync(f.fileno())
 
 
+_CACHED_ARGUMENTS_MAX_CHARS = 4096   # 比這長的參數（Write 的檔案內容）不進快取，免得快取留住大量文字
+
+
+def safe_tool_arguments(raw: Any) -> str:
+    if raw is None:
+        return "{}"
+    if isinstance(raw, str):
+        # 每一輪 model_messages() 都會重看整段對話的參數：一樣的字串只解析一次
+        if type(raw) is str and len(raw) <= _CACHED_ARGUMENTS_MAX_CHARS:
+            return _safe_string_arguments_cached(raw)
+        return _safe_string_arguments(raw)
+    return dumps_utf8_safe({"_raw": str(raw)})
+
+
+@lru_cache(maxsize=1024)
+def _safe_string_arguments_cached(raw: str) -> str:
+    return _safe_string_arguments(raw)
+
+
+def _safe_string_arguments(raw: str) -> str:
+    if not raw.strip():
+        return "{}"
+    try:
+        parsed = loads_untrusted(raw)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return raw
+    return dumps_utf8_safe({"_raw": raw})
+
+
+def _sanitize_tool_call(tc: Any) -> Any:
+    if not isinstance(tc, dict):
+        return tc
+    fn = tc.get("function")
+    if not isinstance(fn, dict):
+        return tc
+    raw = fn.get("arguments")
+    clean = safe_tool_arguments(raw)
+    if isinstance(raw, str) and clean == raw:
+        return tc
+    return {**tc, "function": {**fn, "arguments": clean}}
+
+
+def _sanitize_message(m: dict[str, Any]) -> dict[str, Any]:
+    out = {k: v for k, v in m.items() if not k.startswith("_")}
+    if out.get("role") == "assistant" and isinstance(out.get("tool_calls"), list):
+        calls = out["tool_calls"]
+        sanitized = [_sanitize_tool_call(tc) for tc in calls]
+        if any(new is not old for new, old in zip(sanitized, calls)):
+            out["tool_calls"] = sanitized
+    return out
+
+
 def _unanswered(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
     open_calls: list[tuple[str, str]] = []
     for m in messages:
@@ -163,6 +213,7 @@ class Session:
         self._live: dict[tuple[str, str], Orphan] = {}
         self._request_unfinished = False
         self._unreported: list[Orphan] = []
+        self._folder_made: Path | None = None
 
     @classmethod
     def create(cls, workdir: Path, persist: bool = True, traces_root: Path | None = None) -> "Session":
@@ -225,6 +276,15 @@ class Session:
                 self._forget_call(str(rec["message"].get("tool_call_id")))
         elif kind == "compact":
             self.messages = list(rec.get("messages") or [])
+        elif kind == "clear_outputs":
+            for item in rec.get("updates") or ():
+                if not isinstance(item, dict):
+                    continue
+                idx, cid, content = item.get("index"), str(item.get("tool_call_id") or ""), item.get("content")
+                if (isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(self.messages)
+                        and isinstance(content, str) and self.messages[idx].get("role") == "tool"
+                        and str(self.messages[idx].get("tool_call_id") or "") == cid):
+                    self.messages[idx] = {**self.messages[idx], "content": content}
         elif kind == "event":
             if (rec.get("event") or {}).get("type") == "done":
                 self._request_unfinished = False
@@ -254,7 +314,7 @@ class Session:
             self._live.pop((proc, str(rec.get("task_id") or "")), None)
         elif kind == "subagent_started":
             name = str(rec.get("name") or "")
-            if _subagent_may_write(rec) and rec.get("tool_call_id"):
+            if rec.get("mode") != "plan" and rec.get("tool_call_id"):   # plan 模式的子 agent 不會改檔
                 self._read_only[str(rec["tool_call_id"])] = False
             if not rec.get("background"):
                 self._live[(proc, "agent:" + name)] = Orphan(
@@ -271,8 +331,15 @@ class Session:
 
     def _commit(self, rec: dict[str, Any]) -> None:
         if self.persist:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            _append_record(self.path, rec)
+            folder = self.path.parent
+            if self._folder_made != folder:   # 每筆紀錄都 mkdir 很慢；建過一次就只在資料夾被刪掉時再建
+                folder.mkdir(parents=True, exist_ok=True)
+                self._folder_made = folder
+            try:
+                _append_record(self.path, rec)
+            except FileNotFoundError:
+                folder.mkdir(parents=True, exist_ok=True)
+                _append_record(self.path, rec)
         self._apply(rec)
 
     def log(self, kind: str, **fields: Any) -> None:
@@ -287,6 +354,10 @@ class Session:
     def replace(self, messages: list[dict[str, Any]]) -> None:
         self._commit({"kind": "compact", "messages": list(messages)})
 
+    def clear_outputs(self, updates: list[dict[str, Any]]) -> None:
+        if updates:
+            self._commit({"kind": "clear_outputs", "updates": list(updates)})
+
     @cached_property
     def trace(self) -> Trace | None:
         return Trace.for_session(self)
@@ -298,7 +369,7 @@ class Session:
                 self.trace.event(event)
 
     def model_messages(self) -> list[dict[str, Any]]:
-        return [{k: v for k, v in m.items() if not k.startswith("_")} for m in self.messages]
+        return [_sanitize_message(m) for m in self.messages]
 
     def repair(self) -> list[UnfinishedTool]:
         out: list[UnfinishedTool] = []

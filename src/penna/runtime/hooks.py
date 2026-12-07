@@ -358,7 +358,8 @@ class HookDispatcher:
             raise ValueError(f"unknown hook type {kind!r}; choose from {', '.join(HOOK_TYPES)}")
         if not config.get(need):
             raise ValueError(f"{kind} hook 需要 {need!r} 欄位")
-        timeout = int(config.get("timeout") or DEFAULT_TIMEOUT)
+        raw_timeout = config.get("timeout")
+        timeout = DEFAULT_TIMEOUT if raw_timeout is None else int(raw_timeout)
         if timeout <= 0:
             raise ValueError("timeout 必須是正整數")
         timeout = min(timeout, PROMPT_TIMEOUT_CAP if kind == "prompt" else TIMEOUT_CAP)
@@ -380,8 +381,12 @@ class HookDispatcher:
                 if settings_event(event) is None:
                     self.errors.append(f"{source}: 不支援的 hook 事件 {event!r}（可用：{'、'.join(HOOK_EVENTS)}）")
                     continue
-                for group in groups if isinstance(groups, list) else []:
+                if not isinstance(groups, list):
+                    self.errors.append(f"{source}: {event} 的值必須是清單，收到 {type(groups).__name__}")
+                    continue
+                for group in groups:
                     if not isinstance(group, dict):
+                        self.errors.append(f"{source}: {event} 的群組必須是物件，收到 {group!r}")
                         continue
                     matcher = str(group.get("matcher") or "")
                     for h in group.get("hooks") or []:

@@ -108,8 +108,8 @@ async def test_fifty_read_only_calls_run_at_most_eight_at_a_time_including_their
 
 @pytest.mark.asyncio
 async def test_the_tool_limit_holds_when_an_early_started_call_is_not_reused(tmp_path):
-    # 每個呼叫的參數在下一個呼叫開始後又多了一個空白：串流中提早啟動的那一次（參數不同）不會被 finish 認領，
-    # 它還在跑的同時 finish 又執行一次。兩邊加起來同時在跑的工具仍然不超過上限
+    # 每個呼叫的參數在下一個呼叫開始後又多了一個空白：驗證後參數仍與提早啟動那次相同，
+    # finish 應直接認領不重複執行，且同時在跑的工具數量不超過上限
     peak = Peak()
     events: list[ev.Event] = []
     for i in range(10):
@@ -118,7 +118,7 @@ async def test_the_tool_limit_holds_when_an_early_started_call_is_not_reused(tmp
             events.append(ev.ToolCallArgsDelta(index=i - 1, text=" "))
     agent = make_agent(tmp_path, FakeModel(events, text("done")), tools=[probe_tool(peak, seconds=0.1)])
     await run_all(agent)
-    assert peak.total == 18 and peak.peak == 8      # 8 次提早啟動（沒被認領）＋ 10 次正式執行
+    assert peak.total == 10 and peak.peak == 8      # 10 次皆不重複執行，同時並行上限仍為 8
 
 
 @pytest.mark.asyncio

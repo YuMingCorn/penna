@@ -2,7 +2,8 @@
 
 收 OpenAI 格式的訊息與工具定義，轉成 Messages API 的內容區塊；回應的 SSE 事件再轉回 penna 的事件。
 - system 訊息 → 頂層 system 區塊；連續的 tool 訊息 → 同一則 user 訊息裡的 tool_result 區塊（排在文字前面）。
-- prompt caching：最後一個 system 區塊、最後一則訊息的最後一個區塊各放一個 cache_control 斷點（共 2 個，API 上限 4 個）。
+- prompt caching：system 結尾是權限模式區塊時切成靜態前綴與模式兩塊，各放一個 cache_control 斷點，
+  最後一則訊息的最後一個區塊再放一個（共最多 3 個，API 上限 4 個）。/mode 切換只讓模式那塊失效。
   tools、system、messages 依序組成前綴，所以 system 的斷點同時涵蓋 tools。
 - 思考區塊（thinking、redacted_thinking）：Opus 5.5 這類新模型預設一律開著思考，沒設定 thinking 也會回思考區塊；
   帶工具呼叫的回合必須把它們原樣送回，所以一律抓下來放進 ToolCallStart.extra_content["anthropic"]，下一輪再放回 tool_use 前面。
@@ -34,6 +35,7 @@ _NO_RESULT = "[no result recorded for this tool call; it may have been interrupt
 _DATA_URL = re.compile(r"^data:([^;,]+);base64,(.*)$", re.S)
 _ID_CHARS = re.compile(r"[^A-Za-z0-9_-]")
 _LINE_END = re.compile(r"\r\n|\r|\n")
+_MODE_MARKER = "\n\nPermission mode: "   # system 文字以 \n\n 串接區塊；權限模式區塊永遠排在最後（agent.py、prompt.py）
 
 # 舊的思考區塊和現在的對話對不上（或簽章壞了）時，API 回的 400 內文；結尾那句的措辭會變，只比對固定的片語
 _THINKING_MISMATCH = ("bound to a different conversation", "cannot be modified",
@@ -253,10 +255,22 @@ def _repair_tool_pairs(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _system_blocks(system: str) -> list[dict[str, Any]]:
+    """system 文字 → 區塊。結尾是權限模式區塊（context/prompt.py 的 mode_blocks，以「Permission mode: 」開頭）時
+    切成兩塊：靜態前綴一塊、模式區塊一塊，兩塊都放斷點，/mode 切換後靜態前綴的快取還能命中。"""
+    if not system.strip():
+        return []
+    cut = system.rfind(_MODE_MARKER)
+    if cut < 0 or not system[:cut].strip():
+        return [{"type": "text", "text": system}]
+    # 分隔的 \n\n 留在模式區塊開頭：兩塊接起來和原文一字不差，靜態前綴在每個模式下也完全相同
+    return [{"type": "text", "text": system[:cut]}, {"type": "text", "text": system[cut:]}]
+
+
 def _convert(messages: list[dict[str, Any]], stale: set[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """OpenAI 格式訊息 → （system 區塊, Anthropic messages）。輸出全是新建的 dict，之後在上面放 cache_control 不會汙染輸入。"""
     system, rest = system_text(messages)
-    system_blocks = [{"type": "text", "text": system}] if system.strip() else []
+    system_blocks = _system_blocks(system)
     out: list[dict[str, Any]] = []
     ids = _Ids()
 
@@ -285,9 +299,10 @@ def _convert(messages: list[dict[str, Any]], stale: set[str]) -> tuple[list[dict
 
 
 def _mark_cache(system_blocks: list[dict[str, Any]], convo: list[dict[str, Any]]) -> None:
-    """兩個斷點：最後一個 system 區塊（連 tools 一起快取），以及最後一則訊息最後一個能放斷點的區塊（每回合往後滾）。"""
-    if system_blocks:
-        system_blocks[-1]["cache_control"] = dict(_EPHEMERAL)
+    """每個 system 區塊各一個斷點（最多兩塊：靜態前綴與權限模式，連 tools 一起快取），
+    以及最後一則訊息最後一個能放斷點的區塊（每回合往後滾）。共最多 3 個，API 上限 4 個。"""
+    for block in system_blocks:
+        block["cache_control"] = dict(_EPHEMERAL)
     if convo:
         for block in reversed(convo[-1]["content"]):
             if block["type"] in _CACHEABLE:
