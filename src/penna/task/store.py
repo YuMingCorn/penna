@@ -78,10 +78,14 @@ class Task:
     createdAt: float = field(default_factory=time.time)
     updatedAt: float = field(default_factory=time.time)
 
-    def line(self, store: "TaskStore | None" = None) -> str:
+    def line(self, store: "TaskStore | None" = None, statuses: dict[str, str] | None = None) -> str:
         blocked = ""
         if self.blockedBy:
-            open_ = [b for b in self.blockedBy if store is None or store._status(b) != "completed"]
+            def status_of(b: str) -> str:
+                if statuses is not None:
+                    return statuses.get(b, "missing")
+                return store._status(b) if store is not None else "?"
+            open_ = [b for b in self.blockedBy if status_of(b) != "completed"]
             if open_ and self.status == "pending":
                 blocked = f"  (blocked by #{', #'.join(open_)})"
         owner = f"  [{self.owner}]" if self.owner else ""
@@ -247,6 +251,18 @@ class TaskStore:
     def _claimer_is_gone(t: Task) -> bool:
         return bool(t.ownerPid) and t.ownerHost == socket.gethostname() and _process_gone(t.ownerPid)
 
+    def delete(self, task_id: str) -> Task:
+        """刪除任務，並把其他任務 blockedBy 裡指向它的項目一併移除。"""
+        task_id = str(task_id).strip().lstrip("#")
+        with self._locked():
+            gone = self._read(task_id)
+            for o in self._all():
+                if task_id in o.blockedBy:
+                    o.blockedBy = [b for b in o.blockedBy if b != task_id]
+                    self._write(o)
+            self._path(task_id).unlink(missing_ok=True)
+            return gone
+
     def get(self, task_id: str) -> Task:
         with self._locked():
             return self._read(task_id)
@@ -259,7 +275,8 @@ class TaskStore:
         tasks = self.list()
         if not tasks:
             return "(no tasks)"
-        return "\n".join(t.line(self) for t in tasks)
+        statuses = {t.id: t.status for t in tasks}
+        return "\n".join(t.line(statuses=statuses) for t in tasks)
 
     def open_count(self) -> int:
         return sum(1 for t in self.list() if t.status != "completed")

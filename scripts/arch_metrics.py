@@ -224,6 +224,7 @@ SPAWN_BOUNDS: dict[str, str] = {
     "runtime/limits.py:bounded_gather": "each task waits on the semaphore before it starts its work",
     "task/runner.py:start": "submit() refuses past limit (max_background_tasks)",
     "tools/bash.py:start": "start() refuses past limit (max_background_jobs)",
+    "tools/bash.py:_pump": "one output reader per background job; start() caps the jobs (max_background_jobs)",
     "tools/shell.py:collect": "one output reader per running command",
     "tools/worktree.py:run": "one merge per tool call; tool calls wait for a tool slot",
 }

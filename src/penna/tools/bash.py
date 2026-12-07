@@ -6,8 +6,9 @@ import itertools
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from ..utils.humanize import fmt_bytes
 from .base import DEFAULT_BACKGROUND_JOBS, Tool, ToolContext, ToolOutput, obj
-from .shell import PIPE_CLOSE_GRACE_S, ProcessTree, collect, current_shell, decode, spawn
+from .shell import PIPE_CLOSE_GRACE_S, ProcessTree, collect, current_shell, decode, spawn, wait_exited
 
 SHUTDOWN_WAIT_SECONDS = 0.4
 FINISHED_JOBS_KEPT = 32
@@ -101,18 +102,35 @@ class JobManager:
             del self.jobs[job_id]
 
     async def _pump(self, job: Job) -> None:
-        assert job.proc.stdout
+        stdout = job.proc.stdout
+        assert stdout is not None
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        try:
-            while chunk := await job.proc.stdout.read(4096):
+
+        async def read() -> None:
+            while chunk := await stdout.read(4096):
                 job.append_output(dec.decode(chunk))
-            job.append_output(dec.decode(b"", final=True))
-            await job.proc.wait()
+
+        reader = asyncio.ensure_future(read())
+        stopped = False
+        try:
+            # 等殼層本身結束（不用 proc.wait()：3.12 起它要等管線關閉）。之後若還有後代握著管線，
+            # 就永遠讀不到 EOF：寬限 PIPE_CLOSE_GRACE_S 秒後結束整棵樹，和前景指令的 collect 一樣。
+            await wait_exited(job.proc)
+            _, lingering = await asyncio.wait({reader}, timeout=PIPE_CLOSE_GRACE_S)
+            if lingering:
+                stopped = True
+                job.tree.kill()
+                await asyncio.wait({reader}, timeout=PIPE_CLOSE_GRACE_S)
         finally:
             job.tree.kill()
+            reader.cancel()
+            job.append_output(dec.decode(b"", final=True))
+            if stopped:
+                job.append_output("\n(Processes still running when the command ended were stopped.)")
             if job.wal is not None:
                 code = job.proc.returncode
                 job.wal("bg_task_finished", task_id=job.id, state="killed" if code is None else f"exited {code}")
+            await asyncio.gather(reader, return_exceptions=True)   # 取回 reader 的結果，不留未取回的例外
         job.done = True
         if job.notify:
             self.notices.append(JobNotice(job.id, job.command, job.proc.returncode, job.agent,
@@ -172,14 +190,27 @@ async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
                           f"use BashOutput(job_id=\"{job.id}\") to check output earlier.")
     timeout = max(1, min(int(args.get("timeout") or 120), BASH_MAX_TIMEOUT))
     proc, tree = await spawn(command, ctx.workdir, env=ctx.child_env.environ_without_secrets())
-    res = await collect(proc, tree, timeout)
-    text = decode(res.stdout).strip() or "(no output)"
+    res = await collect(proc, tree, timeout, on_progress=lambda n: ctx.report_progress(f"已讀取 {fmt_bytes(n)}"))
+    output = decode(res.stdout).strip()
     if res.timed_out:
+        if not output:
+            return ToolOutput(f"Error: command timed out after {timeout}s and was killed. It printed no output "
+                              "before the timeout. A program that writes to a pipe may keep its output in a buffer "
+                              "until it exits, or the command may still have been reading a large file or "
+                              "directory tree. Limit the work (head, tail, or rg with a pattern and a path), or use "
+                              "run_in_background=true and check the job with BashOutput.", True)
         return ToolOutput(f"Error: command timed out after {timeout}s and was killed. "
-                          f"Output before the timeout:\n{text}", True)
+                          f"Output before the timeout:\n{output}", True)
+    text = output or "(no output)"
     if res.killed_background_descendants:
         text += ("\n(Processes still running when the command ended were stopped. "
                  "Use run_in_background=true for servers and other long-running commands.)")
+    if res.output_truncated:
+        # 提示放最前面：之後 limit_output 只保留開頭與結尾，放後面可能被截掉。結束碼來自我們的強制結束，不回報
+        return ToolOutput(f"[Output truncated: the command printed more than {fmt_bytes(res.total_bytes)}, so it "
+                          "was stopped there. Only the start and the end of that output are shown below. For a "
+                          "large file or log, read only the part you need: head or tail, rg with a pattern, or "
+                          f"the Read tool with offset and limit.]\n{text}")
     if proc.returncode:
         return ToolOutput(f"[exit code {proc.returncode}]\n{text}", True, exit_code=proc.returncode)
     return ToolOutput(text, exit_code=0)

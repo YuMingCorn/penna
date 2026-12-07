@@ -202,6 +202,15 @@ class SubagentFinished(Event):
     stop_reason: str
     turns: int
     result_preview: str = ""
+    description: str = ""
+    tool_calls: int = 0
+    duration_s: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    cost_usd: float | None = None
+    model: str = ""
+    background: bool = False
 
 
 @dataclass(kw_only=True)

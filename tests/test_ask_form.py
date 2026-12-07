@@ -64,14 +64,14 @@ def test_one_single_choice_question_shows_numbered_options_with_dimmed_descripti
     assert "報表要用哪一年的資料？" in lines[0] and "☐" not in text and "送出" not in text   # 沒有題目標籤和送出步驟
     assert "❯ 1. 2023 年" in text and "  2. 2024 年" in text
     assert lines[lines.index("❯ 1. 2023 年") + 1].strip() == "去年的完整資料"      # 說明在標籤下面一行
-    assert "3. 自己輸入" in text                                                   # 最後一列可以自己輸入
+    assert "3. (type something)" in text                                           # 最後一列可以自己輸入
     assert "Enter 選擇" in lines[-1] and "Esc" in lines[-1]                       # 最後一行是按鍵提示
 
 
 def test_a_question_without_options_shows_one_unnumbered_typing_row():
     lines = screen(form(NOTE)).splitlines()
 
-    assert lines[0] == "還有什麼要交代的？" and "❯ █自己輸入…" in lines
+    assert lines[0] == "還有什麼要交代的？" and "❯ █(type something)" in lines
     assert not any(line.lstrip("❯ ").startswith("1.") for line in lines)
 
 

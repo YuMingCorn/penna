@@ -155,6 +155,7 @@ class _Tokens:
     def __init__(self) -> None:
         self.reported = 0
         self.count_at_report = 0
+        self.next_compact_at = 0   # 壓縮後的冷卻門檻：token 沒長到這裡之前，門檻壓縮不再觸發（reset 不清它）
         self._messages = MessageTokenMemo()
         self._system_text = ""
         self._system_estimate = 0
@@ -185,6 +186,10 @@ class _Tokens:
             self._system_text = system
             self._system_estimate = estimate_tokens([{"role": "system", "content": system}])
         return self._system_estimate
+
+
+def _cooldown(after: int, threshold: int) -> int:
+    return after + max(2_000, threshold // 10)
 
 
 def _output_path_for(agent: Agent) -> Callable[[str], str] | None:
@@ -272,8 +277,10 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
     system = agent.system_prompt()
     before = tokens.current(system, session.messages)
     reason = force_reason or "threshold"
-    if not force_reason and before < cfg.clear_at:
+    if not force_reason and before < max(cfg.clear_at, getattr(tokens, "next_compact_at", 0)):
         return
+    usage = agent.scope.usage
+    shown_before = usage.last_prompt_tokens
     if not force_reason and before < cfg.summarize_at:
         cleared = clear_old_tool_outputs(session.messages, cfg.keep_tool_results, _output_path_for(agent))
         if not cleared:   # 沒有可清的舊輸出：什麼都沒變，不報壓縮（長工作在清除層時每輪都會走到這裡）
@@ -284,6 +291,8 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
         tokens.reset()
         agent.refresh_system_prompt()   # 舊的工具輸出被改寫，前綴快取從第一筆被清掉的開始就要重算：這時才換新的系統提示
         after = tokens.current(agent.system_prompt(), session.messages)   # 接著要做摘要時，摘要請求仍用上面取的舊 system
+        tokens.next_compact_at = min(_cooldown(after, cfg.clear_at), cfg.summarize_at)
+        usage.set_context_tokens(after)
         yield ev.CompactionDone(kind="clear", tokens_before=before, tokens_after=after,
                                 detail=f"清除 {len(cleared)} 筆工具輸出")
         if after < cfg.summarize_at:
@@ -357,6 +366,9 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
     else:
         new = [header]
     if estimate_tokens(new) >= estimate_tokens(session.messages):
+        # 沒變短：沒有成長就不再重試（不然每輪都會再做一次同樣的摘要）；摘要請求的 prompt 數不算目前上下文
+        tokens.next_compact_at = max(cfg.summarize_at, _cooldown(before, cfg.summarize_at))
+        usage.set_context_tokens(shown_before)
         yield ev.CompactionDone(kind="summary", tokens_before=before, tokens_after=before,
                                 detail="摘要不會讓對話變短，保留原本的訊息")
         return
@@ -364,6 +376,8 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
     agent.refresh_system_prompt()   # 整段訊息換成摘要：前綴快取全空，這時才換新的系統提示（摘要請求用的是壓縮前的 system）
     tokens.reset()
     after = tokens.current(agent.system_prompt(), session.messages)
+    tokens.next_compact_at = _cooldown(after, cfg.summarize_at)
+    usage.set_context_tokens(after)
     yield ev.CompactionDone(kind="summary", tokens_before=before, tokens_after=after, detail=detail)
 
 
@@ -538,6 +552,9 @@ class TurnRunner:
 
     async def start(self) -> AsyncIterator[ev.Event]:
         agent, scope, cfg = self.agent, self.agent.scope, self.agent.config
+        trace = self.session.trace
+        if trace is not None:
+            trace.obs.path_entry("query", "loop", agent=self.name, prompt_chars=len(self.prompt))
         install_hook_runners(agent)
         self.session.repair()
         if self.session.trace is not None:
@@ -747,6 +764,13 @@ class TurnRunner:
         prompt = self.usage_total["prompt_tokens"] - turn.usage_at_turn_start[0]
         completion = self.usage_total["completion_tokens"] - turn.usage_at_turn_start[1]
         duration = time.perf_counter() - turn.started
+        trace = self.session.trace
+        if trace is not None:
+            trace.obs.path_checkpoint("query", f"turn_{turn.index}_end", "loop", agent=self.name,
+                                      stop_reason=stop_reason, tool_calls=tool_calls, duration_ms=round(duration * 1000, 3))
+            trace.sample_resources(active_children=self.agent.services.jobs.live_count(),
+                                   active_tasks=self.agent.services.background_tasks.live_count(),
+                                   phase=f"turn_{turn.index}")
         return self.out(ev.TurnEnd(turn=turn.index, stop_reason=stop_reason, prompt_tokens=prompt,
                                    completion_tokens=completion, tool_calls=tool_calls, duration_s=duration))
 
@@ -775,6 +799,10 @@ class TurnRunner:
     def finalize(self, terminal: ev.Terminal) -> ev.Done:
         duration = time.perf_counter() - self.started
         self.agent.scope.usage.request(self.usage_total, self.turns, terminal.stop_reason, duration_s=duration)
+        trace = self.session.trace
+        if trace is not None:
+            trace.obs.path_exit("query", "loop", status="ok" if terminal.stop_reason == "end_turn" else terminal.stop_reason,
+                                duration_ms=round(duration * 1000, 3), agent=self.name, turns=self.turns)
         return self.out(ev.Done(final_text=self.final_text, stop_reason=terminal.stop_reason, turns=self.turns,
                                 usage=self.usage_total, duration_s=duration, terminal=terminal))
 
@@ -785,6 +813,10 @@ class TurnRunner:
         self._record_end(ev.TerminalInterrupted())
 
     def crash(self, exc: Exception) -> None:
+        trace = self.session.trace
+        if trace is not None:
+            trace.record_error(exc, component="loop", operation="query",
+                               state={"agent": self.name, "turn": self.turns, "pending": len(self.pending)}, fatal=True)
         self._close_pending()
         self._record_end(ev.TerminalError(message=f"internal error: {type(exc).__name__}: {exc}"))
 

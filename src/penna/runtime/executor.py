@@ -309,7 +309,11 @@ class StreamingToolExecutor:
         p.decision = d
 
     def _call_ctx(self, call_id: str, name: str) -> ToolContext:
-        return replace(self.tctx, tool_call_id=call_id, tool_name=name)
+        def progress(message: str, percent: float | None = None) -> None:
+            self.queue.put(ev.ToolProgress(tool_call_id=call_id, name=name, message=message, percent=percent,
+                                           agent=self.agent_name))
+
+        return replace(self.tctx, tool_call_id=call_id, tool_name=name, on_progress=progress)
 
     def _pending(self) -> list[asyncio.Future[Any]]:
         early = [t for p in self._launched.values() for t in (p.prep, p.task) if t is not None]
@@ -372,7 +376,7 @@ class StreamingToolExecutor:
                         c.error = _invalid_arguments(tool, problems, self.registry)
                     else:
                         c.args = args
-            yield ev.ToolCall(id=c.id, name=c.name, args=c.args or {"_raw": c.raw_args})
+            yield ev.ToolCall(id=c.id, name=c.name, args=c.args if c.args is not None else {"_raw": c.raw_args})
 
         for pos, c in enumerate(calls):
             if c.error:
@@ -602,6 +606,10 @@ async def _call_tool(tool: Tool, args: dict[str, Any], tctx: ToolContext) -> Too
     except asyncio.CancelledError:
         raise
     except Exception as e:  # noqa: BLE001
+        trace = getattr(tctx.session, "trace", None)
+        if trace is not None:
+            trace.record_error(e, component="executor", operation=f"tool:{tool.name}",
+                               state={"tool_call_id": tctx.tool_call_id, "agent": tctx.agent_name})
         return ToolOutput(f"Error: {type(e).__name__}: {e}", True)
     return ToolOutput(res, res.startswith("Error")) if isinstance(res, str) else res
 

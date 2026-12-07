@@ -967,13 +967,13 @@ async def test_next_prompt_waits_for_later_line():
 async def test_drain_steer_holds_slash_commands_and_preserves_eof():
     r = InputRouter(None, force_fallback=True)
     for line in ("改用 pytest", "  ", "/usage", "順便看 README", "/mode plan"):
-        r._deliver(line)
+        r.deliver_steer(line)
     assert r.drain_steer() == ["改用 pytest", "順便看 README"]
     assert r.take_held() == ["/usage", "/mode plan"]
     assert r.pop_held() == []
     assert r.drain_steer() == []
 
-    r._deliver("最後一句")
+    r.deliver_steer("最後一句")
     r._deliver(None)
     assert r.drain_steer() == ["最後一句"]
     # EOF 記號原樣放回：主迴圈仍會結束

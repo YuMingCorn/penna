@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from . import events as ev
 from .executor import DEFAULT_QUEUE_MAXSIZE
 from .hooks import HookDispatcher
-from .limits import BudgetLedger, RunLimits
+from .limits import IO_FANOUT, BudgetLedger, RunLimits, bounded_gather
 from .usage import UsageTracker
 from ..context.compact import CompactionConfig
 from ..context.config import DEFAULT_LANGUAGE, ChildEnv
@@ -32,6 +32,7 @@ from ..tools.base import DEFAULT_BACKGROUND_JOBS, MAX_TOOL_TIMEOUT, Tool
 from ..tools.bash import JobManager
 from ..tools.browser import BrowserSession
 from ..tools.mcp import MCPManager
+from ..utils.pricing import estimate_cost_usd
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -111,24 +112,22 @@ def _most_urgent_failure(failures: list[BaseException]) -> BaseException:
     return winner
 
 
-async def run_all_closers(closers: Iterable[Callable[[], Awaitable[None]]]) -> None:
-    pending = list(closers)
-    failures: list[BaseException] = []
-
-    async def close_from(position: int) -> None:
-        if position == len(pending):
-            return
+async def run_all_closers(closers: Iterable[Callable[[], Awaitable[None]]], timeout_s: float | None = None) -> None:
+    """同時跑所有 closer（每個可各自設上限秒數），全部結束後才把失敗彙整丟出；中斷類例外優先。"""
+    async def guarded(close: Callable[[], Awaitable[None]]) -> BaseException | None:
         try:
-            await pending[position]()
-        except BaseException as failure:
-            failures.append(failure)
-            raise
-        finally:
-            await close_from(position + 1)
+            if timeout_s is None:
+                await close()
+            else:
+                async with asyncio.timeout(timeout_s):
+                    await close()
+        except (Exception, KeyboardInterrupt, SystemExit) as failure:
+            return failure
+        return None
 
-    try:
-        await close_from(0)
-    except BaseException:
+    results = await bounded_gather(IO_FANOUT, [lambda c=c: guarded(c) for c in list(closers)])
+    failures = [r for r in results if isinstance(r, BaseException)]
+    if failures:
         raise _most_urgent_failure(failures)
 
 
@@ -157,14 +156,14 @@ class RuntimeServices:
     def next_owner_id(self) -> int:
         return next(self.owner_ids)
 
-    async def aclose(self) -> None:
+    async def aclose(self, closer_timeout_s: float = 2.5) -> None:
         await run_all_closers([
             *([self.browser.close] if self.browser is not None else []),
             *([self.mcp.close_all] if self.mcp is not None else []),
             self.background_tasks.shutdown,
             self.model_pool.aclose,
             self.jobs.shutdown,
-        ])
+        ], timeout_s=closer_timeout_s)
 
 
 @dataclass(eq=False)
@@ -318,10 +317,13 @@ class Agent:
         self.scope.run = new_run_limits(self.config, self.window_tokens())
 
     def record_model_call(self, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> None:
-        self.scope.usage.call(prompt_tokens, completion_tokens, cached_tokens)
+        model_name = getattr(self.scope.model, "name", "") or ""
+        cost = estimate_cost_usd(model_name, prompt_tokens or 0, completion_tokens or 0, cached_tokens or 0)
+        self.scope.usage.call(prompt_tokens, completion_tokens, cached_tokens, cost_usd=cost)
         self.scope.run.ledger.charge((prompt_tokens or 0) + (completion_tokens or 0))
         self.scope.session.log("usage_delta", agent=self.scope.name, prompt_tokens=prompt_tokens or 0,
-                               completion_tokens=completion_tokens or 0, cached_tokens=cached_tokens or 0)
+                               completion_tokens=completion_tokens or 0, cached_tokens=cached_tokens or 0,
+                               cost_usd=cost)
 
     def effective_compaction(self) -> CompactionConfig:
         return self.config.compaction.at_window(self.window_tokens())

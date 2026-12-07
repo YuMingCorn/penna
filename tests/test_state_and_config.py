@@ -7,6 +7,8 @@ import dataclasses
 import io
 import json
 import os
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -94,9 +96,9 @@ class Notified:
         store.listen(lambda: setattr(self, "count", self.count + 1))
 
 
-def make_renderer() -> tuple[Renderer, AppStateStore, Notified]:
+def make_renderer(clock: Callable[[], float] = time.monotonic) -> tuple[Renderer, AppStateStore, Notified]:
     store = AppStateStore()
-    renderer = Renderer(Console(force_terminal=False, width=120, file=io.StringIO()), ui_store=store)
+    renderer = Renderer(Console(force_terminal=False, width=120, file=io.StringIO()), ui_store=store, clock=clock)
     return renderer, store, Notified(store)
 
 
@@ -128,12 +130,11 @@ def test_a_request_starts_as_processing_and_the_clock_starts_with_the_request():
     assert store.get() == AppState()                                  # 請求結束：活動與計時一起清掉
 
 
-def test_changing_the_label_during_a_request_does_not_restart_the_elapsed_time(monkeypatch):
-    """活動列顯示的是整個請求花了多久，不是目前這個階段花了多久。"""
-    from penna.cli import render as render_mod
+def test_changing_the_label_during_a_request_does_not_restart_the_elapsed_time():
+    """換標籤不會重設請求的起點 request_started，下一次請求才重算。活動列在沒有工具執行時顯示從這個起點算起的時間
+    （有工具執行時改顯示該工具自己的時間，見 test_bash_large_and_timing）。"""
     now = [100.0]
-    monkeypatch.setattr(render_mod.time, "monotonic", lambda: now[0])
-    r, store, _ = make_renderer()
+    r, store, _ = make_renderer(clock=lambda: now[0])
     r.begin_request()
     for step, event in enumerate([ev.TurnStart(turn=0), ev.ThinkingDelta(text="a"), ev.TextDelta(text="b"),
                                   ev.ToolCall(id="c1", name="Read", args={}),
@@ -177,14 +178,17 @@ def test_the_request_clock_is_filled_in_when_the_first_activity_arrives_without_
 
 
 def test_renderer_tracks_running_tools_by_call_id():
-    r, store, notified = make_renderer()
+    now = [7.0]
+    r, store, notified = make_renderer(clock=lambda: now[0])
     r.handle(ev.ToolCall(id="c1", name="Read", args={"path": "a"}))
-    assert store.get().tools == (RunningTool("c1", "Read", "lead"),)
+    assert store.get().tools == (RunningTool("c1", "Read", "lead", started=7.0),)
     assert store.get().activity.label == "執行 Read"
+    now[0] = 9.5                                                            # 每個呼叫記下自己開始的時間
     r.handle(ev.ToolCall(id="c2", name="Bash", args={"command": "ls"}, agent="sub-1"))
     r.handle(ev.ToolCall(id="c3", name="Read", args={"path": "b"}))
     assert [t.id for t in store.get().tools] == ["c1", "c2", "c3"]
-    assert store.get().tools[1] == RunningTool("c2", "Bash", "sub-1")
+    assert store.get().tools[1] == RunningTool("c2", "Bash", "sub-1", started=9.5)
+    assert store.get().tools[0].started == 7.0
     r.handle(ev.ToolResult(tool_call_id="c3", name="Read", content="ok"))   # 同名的兩個呼叫：依 id 移除，不是依名字
     assert [t.id for t in store.get().tools] == ["c1", "c2"]
     count = notified.count

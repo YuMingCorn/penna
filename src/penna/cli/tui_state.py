@@ -21,6 +21,7 @@ class RunningTool:
     name: str
     agent: str
     progress: str = ""
+    started: float | None = None    # 這個工具呼叫開始的時間（與 request_started 同一個時鐘）
 
 
 CardState = Literal["running", "success", "error", "canceled"]
@@ -37,6 +38,7 @@ class ToolCard:
     content: str = ""
     is_diff: bool = False
     progress: str = ""
+    duration_s: float | None = None   # 工具執行花的秒數；完成後才有
 
 
 @dataclass(frozen=True)

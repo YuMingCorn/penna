@@ -88,7 +88,7 @@ def test_fmt_s_blank_for_zero_or_none_and_two_forms():
     assert fmt_s(0) == "" and fmt_s(None) == ""     # 沒耗時就留空（摘要會省略這段）
     assert fmt_s(0.04) == "0.0s"                    # 小於 10 秒留一位小數
     assert fmt_s(3.14) == "3.1s" and fmt_s(9.9) == "9.9s"
-    assert fmt_s(10) == "10s" and fmt_s(12.6) == "13s" and fmt_s(59.6) == "60s"
+    assert fmt_s(10) == "10s" and fmt_s(12.6) == "13s" and fmt_s(59.6) == "1m0s"   # 進位到 60 秒就換成分鐘
 
 
 def test_bar_style_changes_with_ratio():

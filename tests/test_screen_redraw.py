@@ -410,7 +410,7 @@ def activity_row(h: Harness) -> str | None:
 
 def test_elapsed_seconds_read_like_the_done_summary_but_zero_is_shown():
     assert [fmt_elapsed(x) for x in (0, 0.04, 3.2, 9.94, 12.4, 75.0, -1.0)] == [
-        "0.0s", "0.0s", "3.2s", "9.9s", "12s", "75s", "0.0s"]
+        "0.0s", "0.0s", "3.2s", "9.9s", "12s", "1m15s", "0.0s"]
 
 
 @pytest.mark.asyncio
@@ -475,11 +475,11 @@ def test_activity_row_stays_one_row_and_within_the_width_at_every_width(tmp_path
             assert "\n" not in text and get_cwidth(text) <= width, (width, text)
         screen.transcript.resize(30, 24)
         text = "".join(t for _, t in screen._activity_fragments())
-        assert text.startswith("· 執行 很長") and "…" in text and text.endswith("(125s)")   # 窄了先丟「Esc 中斷」，標籤縮短，秒數還在
+        assert text.startswith("· 執行 很長") and "…" in text and text.endswith("(2m5s)")   # 窄了先丟「Esc 中斷」，標籤縮短，秒數還在
         screen.ui.store.update(lambda s: replace(s, activity=Activity("執行 Read"), request_started=clock() - 125.0))
         screen.transcript.resize(80, 24)
         short = "".join(t for _, t in screen._activity_fragments())
-        assert short.endswith("執行 Read… (125s · Esc 中斷)")
+        assert short.endswith("執行 Read… (2m5s · Esc 中斷)")
 
 
 def test_the_activity_row_shows_the_time_since_the_request_began_across_label_changes(tmp_path):

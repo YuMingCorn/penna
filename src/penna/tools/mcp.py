@@ -32,7 +32,7 @@ def _sse_event_payloads(text: str) -> Iterator[str]:
             yield payload
 
 
-_AFTER_KILL_DRAIN_S = 5.0
+_AFTER_KILL_DRAIN_S = 0.4
 
 
 async def _drain_after_kill(proc: asyncio.subprocess.Process) -> None:
@@ -123,7 +123,7 @@ class _MCPBaseClient:
 class MCPClient(_MCPBaseClient):
     def __init__(self, name: str, command: str, args: tuple[str, ...] | list[str] = (),
                  env: dict[str, str] | None = None, timeout: float = 30.0,
-                 cwd: str | Path | None = None, exit_grace_s: float = 5.0, child_env: ChildEnv | None = None):
+                 cwd: str | Path | None = None, exit_grace_s: float = 0.4, child_env: ChildEnv | None = None):
         super().__init__(name, timeout=timeout)
         self.exit_grace_s = exit_grace_s
         self.command = command
@@ -321,7 +321,8 @@ class MCPHttpClient(_MCPBaseClient):
     async def close(self) -> None:
         c, self._client = self._client, None
         if c is not None:
-            await c.aclose()
+            async with asyncio.timeout(1.0):
+                await c.aclose()
 
 
 @dataclass(frozen=True)
@@ -403,9 +404,14 @@ class MCPManager:
     async def close_all(self) -> None:
         clients = list(self.clients.items())
         self.clients.clear()
-        for name, c in clients:
+        async def close_one(name: str, c) -> None:
             try:
                 await c.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:
+                self._record(name, connected=False, error=f"close failed: {type(exc).__name__}: {exc}")
+                return
             self._record(name, connected=False, error="closed")
+
+        if not clients:
+            return
+        await bounded_gather(IO_FANOUT, [partial(close_one, name, c) for name, c in clients])

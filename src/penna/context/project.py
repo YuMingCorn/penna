@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -237,10 +237,15 @@ def skill_text(skill: Skill) -> str:
             f"(Paths in the skill are relative to that directory.)\n\n{skill.body()}")
 
 
-def skill_command_message(skill: Skill, command: str, args: str) -> str:
+def skill_command_message(skill: Skill, command: str, args: str, unmet: Sequence[str] = ()) -> str:
+    """unmet 是 skill_unmet 的結果：有不符的條件時多一行提醒，模型才知道哪些步驟這次做不到。"""
     lead = f"使用者用 {command} 載入了 skill「{skill.name}」。照著這個 skill 做"
     lead += "；skill 後面是使用者這次的輸入。" if args else "。"
-    parts = [lead, "", f'<skill name="{skill.name}">', skill_text(skill), "</skill>"]
+    parts = [lead]
+    if unmet:
+        parts.append("注意：這個 skill 有條件目前不符（" + "；".join(unmet) + "）。缺少的工具這次不能用；"
+                     "做不到的步驟要跟使用者說明。")
+    parts += ["", f'<skill name="{skill.name}">', skill_text(skill), "</skill>"]
     if args:
         parts += ["", args]
     return "\n".join(parts)
@@ -284,7 +289,7 @@ class ProjectContext:
     errors: list[str] = field(default_factory=list)
     memories: list["MemoryHeader"] = field(default_factory=list)
     skill_paths: tuple[Path, ...] = ()
-    stamp: tuple[tuple[str, int], ...] = ()
+    stamp: tuple[tuple[str, ...], tuple[tuple[str, int, int], ...]] = ((), ())
     memory_layout: "MemoryLayout | None" = None
 
     @classmethod
@@ -299,23 +304,30 @@ class ProjectContext:
         ctx.stamp = ctx.source_stamp()
         return ctx
 
-    def reloaded(self) -> "ProjectContext":
-        return ProjectContext.load(self.workdir, self.home, self.max_instruction_chars, self.skill_paths,
-                                   self.memory_layout)
+    def reloaded(self, skill_paths: Iterable[Path | str] | None = None) -> "ProjectContext":
+        """重新讀一次；skill_paths 有給就換成新的額外 Skill 位置（設定檔的 skillPaths 改了）。"""
+        paths = self.skill_paths if skill_paths is None else skill_paths
+        return ProjectContext.load(self.workdir, self.home, self.max_instruction_chars, paths, self.memory_layout)
 
-    def source_stamp(self) -> tuple[tuple[str, int], ...]:
+    def source_stamp(self, skill_paths: Iterable[Path | str] | None = None
+                     ) -> tuple[tuple[str, ...], tuple[tuple[str, int, int], ...]]:
+        """額外 Skill 位置的清單，加上每個說明檔與 SKILL.md 的（路徑, mtime_ns, 大小）。
+        新增或刪除 Skill 時檔案清單會變；大小也要比，因為 Windows 上很快的連續寫入可能留下相同的 mtime。"""
+        extra = self.skill_paths if skill_paths is None else tuple(Path(p).expanduser() for p in skill_paths)
         files = [*instruction_paths(self.workdir, self.home),
-                 *(md for d, _ in skill_roots(self.workdir, self.home, self.skill_paths) for md in skill_files(d))]
+                 *(md for d, _ in skill_roots(self.workdir, self.home, extra) for md in skill_files(d))]
         out = []
         for p in files:
             try:
-                out.append((str(p), p.stat().st_mtime_ns))
+                st = p.stat()
             except OSError:
                 continue
-        return tuple(out)
+            out.append((str(p), st.st_mtime_ns, st.st_size))
+        return tuple(str(root) for root in extra), tuple(out)
 
-    def is_stale(self) -> bool:
-        return self.source_stamp() != self.stamp
+    def is_stale(self, skill_paths: Iterable[Path | str] | None = None) -> bool:
+        """skill_paths 有給時，也比對設定檔裡目前的額外 Skill 位置。"""
+        return self.source_stamp(skill_paths) != self.stamp
 
     def find_skill(self, name: str) -> Skill | None:
         if name in self.skills:

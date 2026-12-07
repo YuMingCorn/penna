@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +14,16 @@ AT_SCAN_TTL_S = 5.0             # 檔案清單快取幾秒：每打一個字不�
 AT_SCAN_BUDGET_S = 0.5          # 一次掃描最多花這麼久；超過就用已經找到的
 _scan_cache: dict[str, tuple[float, list[str]]] = {}
 Denied = Callable[[Path], bool] | None
+SlashCommands = Sequence[tuple[str, str]] | Callable[[], Sequence[tuple[str, str]]]
+# 「/model 」後面的子指令。list 放第一個：選單開著直接按 Enter 時跑的是列出節點，和以前只打 /model 一樣。
+MODEL_SUBCOMMANDS: tuple[tuple[str, str], ...] = (
+    ("list", "列出模型節點與角色分流"),
+    ("add", "新增模型節點（不帶參數會一步步問）"),
+    ("use", "把主模型換成某個節點或模型"),
+    ("route", "把某個角色分流到某個節點"),
+    ("test", "探測節點的健康與上下文視窗"),
+    ("remove", "移除本機設定裡的節點"),
+)
 
 
 def fuzzy_rank(query: str, text: str) -> float | None:
@@ -110,7 +120,7 @@ def _one_level(workdir: Path, norm: str, denied: Denied = None) -> list[tuple[st
     return found[:AT_PATH_MAX_ENTRIES]
 
 
-def slash_matches(commands: list[tuple[str, str]], text: str) -> list[tuple[str, str]]:
+def slash_matches(commands: Sequence[tuple[str, str]], text: str) -> list[tuple[str, str]]:
     """開頭符合的照原順序在前，其餘依模糊比對的分數排；比對時不看開頭的 /。"""
     query = text[1:]
     scored = [(rank, i) for i, (name, _) in enumerate(commands)
@@ -119,10 +129,23 @@ def slash_matches(commands: list[tuple[str, str]], text: str) -> list[tuple[str,
     return [commands[i] for _, i in scored]
 
 
-def make_completer(commands: list[tuple[str, str]], workdir: Path,
+def model_subcommand_matches(text: str) -> list[tuple[str, str]] | None:
+    """輸入是「/model 」加上還沒打完的子指令時，回傳開頭符合的子指令；不是這種輸入時回 None。"""
+    head, sep, rest = text.partition(" ")
+    if head.lower() != "/model" or not sep or any(ch.isspace() for ch in rest):
+        return None
+    low = rest.lower()
+    return [(name, desc) for name, desc in MODEL_SUBCOMMANDS if name.startswith(low)]
+
+
+def make_completer(commands: SlashCommands, workdir: Path,
                    read_denied: Callable[[], Denied] | None = None) -> Any:
-    """read_denied 每次掃描前取一次讀取拒絕規則（規則可能在對話中改變）。"""
+    """commands 可以是固定的清單，也可以是每次補全時才呼叫的函式（Skill 熱載入後，補全清單馬上跟著變）。
+    read_denied 每次掃描前取一次讀取拒絕規則（規則可能在對話中改變）。"""
     from prompt_toolkit.completion import Completer, Completion
+
+    def current_commands() -> Sequence[tuple[str, str]]:
+        return commands() if callable(commands) else commands
 
     def last_word(text: str) -> str:
         return text.rsplit(None, 1)[-1] if text.strip() and not text[-1].isspace() else ""
@@ -148,9 +171,15 @@ def make_completer(commands: list[tuple[str, str]], workdir: Path,
                     yield Completion("@" + rel, start_position=-len(word),
                                      display_meta="目錄" if is_dir else "")
                 return
+            subs = model_subcommand_matches(text)
+            if subs is not None:
+                partial = text.partition(" ")[2]
+                for name, desc in subs:
+                    yield Completion(name, start_position=-len(partial), display_meta=desc)
+                return
             if not text.startswith("/") or " " in text:
                 return
-            for name, desc in slash_matches(commands, text):
+            for name, desc in slash_matches(current_commands(), text):
                 yield Completion(name, start_position=-len(text), display_meta=desc)
 
     return ReplCompleter()

@@ -40,6 +40,8 @@ Include, as short sections:
 4. Commands run and their important results or errors.
 5. Current state: what is done, what is in progress.
 6. Next steps to finish the current request.
+For every file you read, record the key facts, symbols and line numbers you learned from it, so you can continue
+without reading the same file again after compaction.
 Do not call tools. Output only the summary."""
 
 OVERFLOW_MARKERS = ("context length", "context_length", "maximum context", "context size", "context window",
@@ -157,6 +159,47 @@ def _result_names(messages: list[dict[str, Any]]) -> dict[int, str]:
     return out
 
 
+_READ_ROW = re.compile(r"^ *(\d+)\t(.*)$", re.M)
+READ_CLEARED_NOTE = ("已讀過並清除以節省上下文；請直接依既有資訊繼續，僅在確實需要特定片段時用 Grep 或小範圍 Read(offset/limit) 查詢，"
+                     "勿重複整檔重讀")
+READ_DIGEST_CHARS = 220
+
+
+def _result_calls(messages: list[dict[str, Any]]) -> dict[int, tuple[str, dict[str, Any]]]:
+    """同 _result_names，但連參數一起：工具結果訊息索引 -> (工具名稱, 呼叫參數)。"""
+    bound: dict[str, tuple[str, Any]] = {}
+    out: dict[int, tuple[str, dict[str, Any]]] = {}
+    for i, m in enumerate(messages):
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                bound[str(tc.get("id") or "")] = (str(fn.get("name") or ""), fn.get("arguments"))
+        elif m.get("role") == "tool":
+            name, raw = bound.get(str(m.get("tool_call_id") or ""), ("", None))
+            out[i] = (name, _tool_args(raw) if name == "Read" else {})
+    return out
+
+
+def read_cleared_placeholder(args: dict[str, Any], content: str, brief: bool = False) -> str:
+    """清掉的 Read 輸出：留下讀了哪個檔、哪幾行與第一行的開頭（合計不超過 READ_DIGEST_CHARS 字），並明說不要整檔重讀。
+    brief：原輸出很短、完整說明反而更貴時，只留檔名與行號。"""
+    rows = _READ_ROW.findall(content)
+    path = str(args.get("file_path") or "?")
+    if rows:
+        span = f"lines {rows[0][0]}-{rows[-1][0]}"
+        first = next((" ".join(t.split()) for _, t in rows if t.strip()), "")
+    else:
+        span = f"offset={args.get('offset') or 1} limit={args.get('limit') or 'default'}"
+        first = " ".join(content.split())
+    digest = f"{path} {span}"
+    if brief:
+        return f"{_CLEARED_HEAD}；已讀過 {digest[:READ_DIGEST_CHARS]}]"
+    room = READ_DIGEST_CHARS - len(digest) - 3
+    if room > 10 and first:
+        digest += f"：{first[:room]}"
+    return f"{_CLEARED_HEAD}；{digest[:READ_DIGEST_CHARS]}；{READ_CLEARED_NOTE}]"
+
+
 def _unread_results(messages: list[dict[str, Any]]) -> list[int]:
     """模型要求過、還沒讀到的那一批：最後一則 assistant 之後的所有工具結果。沒有 assistant 就沒有要求過的結果。"""
     last = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=len(messages))
@@ -170,17 +213,23 @@ def clear_old_tool_outputs(messages: list[dict[str, Any]], keep: int,
     # 保留「最後 keep 筆」與「還沒讀的一批」兩者較大的那段；keep=0（溢位）是內容本來就放不進去，全清
     kept = max(keep, len(_unread_results(messages))) if keep > 0 else 0
     old = tool_idx[:-kept] if kept > 0 else tool_idx
-    names = _result_names(messages) if protect else {}
+    calls = _result_calls(messages)
     cleared: list[str] = []
     for i in old:
         content = messages[i].get("content") or ""
-        if is_cleared(content) or len(content) <= 200:
+        if not isinstance(content, str) or is_cleared(content) or len(content) <= 200:
             continue
         call_id = str(messages[i].get("tool_call_id") or "")
-        if names.get(i) in protect:
+        name, args = calls.get(i, ("", {}))
+        if name in protect:
             continue
-        placeholder = cleared_placeholder(path_for(call_id) if path_for is not None and call_id else "")
-        if len(placeholder) < len(content):
+        if name == "Read":
+            placeholder = read_cleared_placeholder(args, content)
+            if estimate_text(placeholder) >= estimate_text(content):   # 中文說明比短的 ASCII 輸出還貴：用短版
+                placeholder = read_cleared_placeholder(args, content, brief=True)
+        else:
+            placeholder = cleared_placeholder(path_for(call_id) if path_for is not None and call_id else "")
+        if len(placeholder) < len(content) and (name != "Read" or estimate_text(placeholder) < estimate_text(content)):
             messages[i] = {**messages[i], "content": placeholder}
             cleared.append(call_id)
     return cleared
@@ -327,11 +376,14 @@ def fit_tool_results(messages: list[dict[str, Any]], max_tokens: int,
     start = max(i for i, m in enumerate(messages) if m.get("role") == "assistant")
     original = {i: messages[i]["content"] for i in unread}
     paths = {i: path_for(str(messages[i].get("tool_call_id") or "")) if path_for is not None else "" for i in unread}
+    names = _result_names(messages)
     shortened: list[str] = []
     for head in (SHRINK_HEAD_CHARS, SHRINK_HEAD_CHARS // 4, SHRINK_HEAD_CHARS // 20, 0):
         for i in sorted(unread, key=lambda n: len(original[n]), reverse=True):
             if estimate_tokens(messages[start:]) <= max_tokens:
                 return shortened
+            if head == 0 and names.get(i) == "Read":   # 剛讀到的檔案至少留一段摘錄：換成空白佔位字只會逼模型立刻重讀
+                continue
             text = cleared_placeholder(paths[i]) if head == 0 else _preview(original[i], head, paths[i])
             if len(text) < len(messages[i]["content"]):
                 messages[i] = {**messages[i], "content": text}

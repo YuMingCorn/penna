@@ -138,11 +138,15 @@ async def test_submitted_line_is_echoed_and_queued(tmp_path):
 @pytest.mark.asyncio
 async def test_line_sent_while_request_runs_becomes_steering(tmp_path):
     async with Harness(tmp_path) as h:
-        h.keys("改用 pathlib\r")
-        h.keys("/status\r")
-        await until(lambda: h.router.prompts.qsize() == 2)
+        h.screen.is_idle = lambda: False
+        # Ctrl+M (Kitty CSI u) 立即注入；Enter 排隊等當前任務跑完
+        h.keys("改用 pathlib\x1b[109;5u")
+        h.keys("/status\x1b[109;5u")
+        h.keys("下一輪再做\r")
+        await until(lambda: h.router.steers.qsize() == 2 and h.router.prompts.qsize() == 1)
         assert h.router.drain_steer() == ["改用 pathlib"]
         assert h.router.take_held() == ["/status"]
+        assert await asyncio.wait_for(h.router.next_prompt(), 5) == "下一輪再做"
 
 
 @pytest.mark.asyncio

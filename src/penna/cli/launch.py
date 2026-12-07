@@ -5,7 +5,7 @@ import sys
 from typing import TYPE_CHECKING
 
 from ..context.config import env_bool
-from .term import setup_windows_console
+from .term import restore_windows_console, setup_windows_console
 from .trust_gate import ensure_workspace_trust
 
 if TYPE_CHECKING:
@@ -75,7 +75,10 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                 import asyncio
 
                 workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
-                sys.exit(asyncio.run(run_fullscreen(args, boot, workdir)))
+                try:
+                    sys.exit(asyncio.run(run_fullscreen(args, boot, workdir)))
+                finally:
+                    restore_windows_console()
     except KeyboardInterrupt:
         sys.exit(130)
     from .app import main as run_app
@@ -113,8 +116,10 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
             return 2
         boot.mark("agent_built")
         agent, cfg = built
+        from .commands import all_slash_commands
         from .history import make_history
 
+        screen.set_commands(all_slash_commands(agent.services.project))
         screen.set_history(make_history(cfg.history_size))
         return await app.run_session(args, boot, console, agent, cfg, screen=screen)
     finally:

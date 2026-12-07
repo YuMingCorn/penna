@@ -31,8 +31,10 @@ from prompt_toolkit.shortcuts import print_formatted_text
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
 
+from ..utils.humanize import format_duration
 from . import keymap as _keymap
-from .keymap import (ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON, add_ignore_alt_chords, add_prompt_bindings, focus_window, hidden_field, install_vt_parser_guard,
+from .keymap import (ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON, STEER_NOW_KEY, add_ignore_alt_chords,
+                     add_prompt_bindings, delete_selection, focus_window, hidden_field, install_vt_parser_guard,
                      menu_open, set_unhandled_key_hook, strip_continuation)
 from .term import (DECRQM_SYNC, ESU, SyncOutput, flag_cells, is_vt_output, parse_sync_reply, replay_text,
                    set_flag_cells, split_raw_lines, supports_sync, sync_override)
@@ -72,20 +74,20 @@ HINTS: dict[Focus, tuple[tuple[str, str], ...]] = {
     Focus.SEARCH: (("Ctrl-R", " 上一筆"), ("Enter", " 選用"), ("Ctrl-G", " 取消")),
     Focus.APPROVAL: (("Enter", " 確認"), ("Esc", " 取消"), _SCROLL),
     Focus.AUTOCOMPLETE: (),     # 補全選單浮在游標下方、蓋住這一列：選單本身就是提示，這一列留白免得混在一起
-    Focus.RUNNING: (("Enter", " 排隊"), ("↑", " 取回"), _SCROLL, ("Esc", " 中斷")),
+    Focus.RUNNING: (("Ctrl+M", " 立即注入"), ("Enter", " 排隊等待"), ("Esc", " 中斷")),
     Focus.COMPOSER: (("Enter", " 送出"), ("Alt+Enter", " 換行"), _SCROLL, ("Shift+Tab", " 模式"), ("?", " 快捷鍵")),
 }
 INTERRUPT_HINT = "Esc 中斷"
 # ? 打開的快捷鍵說明（輸入框空白時）：兩欄排，再按 ? 或 Esc 關閉，打字也會關掉
 SHORTCUTS: tuple[tuple[str, str], ...] = (
-    ("Enter", "送出（執行中：排隊）"), ("Alt+Enter / Ctrl+J", "換行（支援的終端機也可用 Shift+Enter）"),
+    ("Enter", "送出（執行中：排隊等待）"), ("Ctrl+M / Alt+M", "執行中：立即注入"), ("Alt+Enter / Ctrl+J", "換行（支援的終端機也可用 Shift+Enter）"),
     ("Esc", "關補全 · 中斷 · 按兩次清空"), ("Ctrl+C", "清空輸入 · 中斷 · 按兩次離開"),
     ("↑ / ↓", "歷史 · 取回排隊的訊息"), ("Ctrl+R", "搜尋歷史"),
     ("Shift+Tab", "切換模式"), ("Ctrl+O", "展開/收合全部工具輸出"),
     ("/", "斜線指令"), ("@", "插入檔案路徑"),
     ("PgUp / PgDn", "捲動對話"), ("Ctrl+End", "回到底部"),
     ("Ctrl+X Ctrl+S", "中斷並送出排隊的訊息"), ("Ctrl+L", "重畫畫面"),
-    ("Ctrl+A / Ctrl+E", "行首 / 行尾"), ("Ctrl+W / Ctrl+U / Ctrl+K", "刪字 / 刪到行首 / 刪到行尾"),
+    ("Home / End", "行首 / 行尾"), ("Ctrl+A", "全選（Shift+方向鍵選取）"), ("Ctrl+W / Ctrl+U / Ctrl+K", "刪字 / 刪到行首 / 刪到行尾"),
 )
 _INTERRUPTIBLE = frozenset({Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER})   # 這些焦點下 Esc 會中斷請求
 # 貼上超過這麼多行或字，輸入框裡收合成一行「[貼上的文字 #N，共 L 行]」，送出時換回原文
@@ -94,14 +96,7 @@ PASTE_COLLAPSE_CHARS = 1000
 PASTE_KEEP = 20                 # 最多記住幾段收合的貼上（↑ 收回排隊的訊息時再收合、送出時換回原文）
 # 第二次按下才生效的時限（秒）：離開要按兩次免得誤觸；Ctrl-X Ctrl-S 拆成兩次按鍵，因為 timeoutlen 只有 50 ms
 SECOND_PRESS_S = {"c-c": 2.0, "c-d": 0.8, "escape": 0.8, "c-x": 1.5}
-_MODE_PROMPT_COLORS = {
-    "plan": "#c084fc",
-    "acceptEdits": "#34d399",
-    "accept_edits": "#34d399",
-    "bypassPermissions": "#fbbf24",
-    "bypass": "#fbbf24",
-    "dontAsk": "#fb923c",
-}
+CHOICE_PLACEHOLDER = "(type something)"
 
 
 def wrap_fragments(frags: Fragments, width: int) -> list[Fragments]:
@@ -145,9 +140,7 @@ def waiting_rows(lines: list[str], commands: list[str], width: int) -> list[Frag
     return rows
 
 
-def fmt_elapsed(sec: float) -> str:
-    sec = max(0.0, sec)
-    return f"{sec:.1f}s" if sec < 10 else f"{sec:.0f}s"
+fmt_elapsed = format_duration
 
 
 def cut_cells(text: str, room: int) -> str:
@@ -471,13 +464,10 @@ class _OutputControl(UIControl):
         self.screen = screen
 
     def create_content(self, width: int, height: int) -> UIContent:
-        panel, form = self.screen.panel, self.screen.form
-        if panel is not None or form is not None:
+        panel = self.screen.panel
+        if panel is not None:           # 只有 /settings 這類整頁面板蓋掉對話；AskUser 表單畫在分隔線下方
             from .panel import split_lines
-            if panel is not None:
-                rows = split_lines(panel.render(width - 1, height))
-            else:
-                rows = [row for line in split_lines(form.render()) for row in wrap_fragments(line, width - 1)]
+            rows = split_lines(panel.render(width - 1, height))
             return UIContent(get_line=lambda i: rows[i] if i < len(rows) else [], line_count=max(1, len(rows)))
         self.screen.resize(width, height)
         rows = self.screen.transcript.view()
@@ -564,6 +554,7 @@ class FullScreen:
         self.take_back: Callable[[], str | None] = lambda: None
         self.is_idle: Callable[[], bool] = lambda: True
         self.mode_fn: Callable[[], str] | None = None
+        self.on_steer: Callable[[str], None] | None = None       # Ctrl+M／Alt+M：請求執行中立即注入
         self.guard_s = guard_s
         self.clock = clock
         self.question: _Question | None = None
@@ -620,6 +611,9 @@ class FullScreen:
             ConditionalContainer(Window(FormattedTextControl(self._choice_fragments), dont_extend_height=True,
                                         wrap_lines=True),
                                  filter=Condition(lambda: self.question is not None and bool(self.question.choices))),
+            ConditionalContainer(Window(FormattedTextControl(self._form_fragments), dont_extend_height=True,
+                                        wrap_lines=True),
+                                 filter=Condition(lambda: self.form is not None)),
             Window(_WaitingControl(self), dont_extend_height=True),
             self.input_area,
             search,
@@ -811,7 +805,10 @@ class FullScreen:
         head = f"{SPINNER[self._spin % len(SPINNER)]} "
         label = f"{activity.label}…"
         now = self.clock()
-        elapsed = fmt_elapsed(now - (state.request_started if state.request_started is not None else now))
+        # 有工具在跑時算這個工具跑了多久，不是整個請求：卡在一個慢工具上時才看得出來
+        tools = state.tools
+        started = tools[-1].started if tools and tools[-1].started is not None else state.request_started
+        elapsed = fmt_elapsed(now - (started if started is not None else now))
         tail = ""
         tiers = (f" ({elapsed} · {INTERRUPT_HINT})", f" ({elapsed})") if self.focus() in _INTERRUPTIBLE else (f" ({elapsed})",)
         for tail in tiers:
@@ -928,8 +925,8 @@ class FullScreen:
         return out
 
     def focus(self) -> Focus:
-        return focus_of(panel=self.panel is not None or self.form is not None, searching=self.app.layout.is_searching,
-                        asking=self.question is not None,
+        return focus_of(panel=self.panel is not None, searching=self.app.layout.is_searching,
+                        asking=self.question is not None or self.form is not None,
                         completing=menu_open(self.input_area.buffer),
                         running=self._request_running)
 
@@ -939,17 +936,8 @@ class FullScreen:
 
     def _prompt_fragments(self) -> Fragments:
         q = self.question
-        if q is None:
-            mode = ""
-            if self.mode_fn is not None:
-                try:
-                    mode = self.mode_fn() or ""
-                except (RuntimeError, AttributeError):
-                    mode = ""
-            color = _MODE_PROMPT_COLORS.get(mode, current_theme().accent)
-            if mode and mode != "default":
-                return [(f"bold fg:{color}", f"[{mode}] > ")]
-            return [(f"bold fg:{color}", "> ")]
+        if q is None:           # 模式只顯示在底部狀態列，輸入框旁一律是乾淨的 >
+            return [(f"bold fg:{current_theme().accent}", "> ")]
         if q.choices:
             return [("fg:#a5b4fc", "選擇 › ")] if not q.free_mode else [("bold fg:#67e8f9", "輸入：")]
         frags = [("bold fg:#7dd3fc", q.prompt.strip() + " ")]
@@ -1017,12 +1005,27 @@ class FullScreen:
                 if desc:
                     out.append(("fg:#64748b", desc))
                 out.append(("", "\n"))
-        if q.free_mode:
-            hint = "輸入內容後按 Enter · Esc 回到選單"
-        else:
-            hint = "↑/↓ 移動 · Enter 確認 · 直接按選項鍵" + (" · Tab 自行輸入" if q.allow_free_text else "") + " · Esc 取消"
+        if q.allow_free_text:           # 最後一個選項下面就是自由輸入列：↓ 或直接打字就到，不用按 Tab
+            typed = self.input_area.text
+            if q.free_mode:
+                out.append((f"bold bg:{t.highlight_bg} fg:{t.highlight_fg}", "❯ "))
+                out.append(("bold", typed) if typed else ("fg:#64748b", CHOICE_PLACEHOLDER))
+            else:
+                out.append(("", "  "))
+                out.append(("", typed) if typed else ("fg:#64748b", CHOICE_PLACEHOLDER))
+            out.append(("", "\n"))
+        hint = "↑↓ 選擇或直接輸入 · Enter 確認 · Esc 取消" if q.allow_free_text else "↑↓ 選擇 · Enter 確認 · Esc 取消"
         out.append(("fg:#64748b", hint))
         return out
+
+    def _form_fragments(self) -> Fragments:
+        form = self.form
+        return form.render() if form is not None else []
+
+    def invalidate_status(self) -> None:
+        """狀態列的數字變了（例如上下文壓縮完成）：丟掉快取，馬上重算。"""
+        self._status_cache = (-1e9, -1, [])
+        self._refresh_status(force=True)
 
     def _compute_status(self) -> Fragments:
         now = time.monotonic()
@@ -1054,18 +1057,28 @@ class FullScreen:
         asking = at(Focus.APPROVAL)
         paneling = at(Focus.MODAL)
         composing = at(Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER)
-        editing = (composing | asking) & ~picking
+        formless = Condition(lambda: self.form is None)     # AskUser 表單的按鍵由 add_form_bindings 處理
+        editing = (composing | asking) & ~picking & formless
+        questioning = Condition(lambda: self.question is not None)
+        free_typing = Condition(lambda: self.question is not None and bool(self.question.choices)
+                                and self.question.free_mode)
 
         @kb.add("enter", filter=editing)
         def _enter(event):
             buf = self.input_area.buffer
             state = buf.complete_state
             if state is not None and state.completions and self.question is None:
-                chosen = state.current_completion or state.completions[0]
-                buf.apply_completion(chosen)        # 選單開著：Enter 接受選中的（沒選就第一個）
-                if not chosen.text.startswith("/"):
-                    return                          # @ 路徑只補上，不送出；斜線指令補完直接執行
+                chosen = state.current_completion or self._unambiguous(buf, state.completions)
+                if chosen is not None:
+                    buf.apply_completion(chosen)    # 選單開著：Enter 接受選中的（沒選時只接受沒有歧義的那一個）
+                    if not chosen.text.startswith("/"):
+                        return                      # @ 路徑只補上，不送出；斜線指令補完直接執行
             self._submit()
+
+        @kb.add(STEER_NOW_KEY, filter=editing)
+        @kb.add("escape", "m", filter=editing)      # Alt+M：Ctrl+M 和 Enter 送一樣位元組（\r）的終端機用這個
+        def _steer_now(event):
+            self._submit(steer=True)
 
         def _cycle(event):
             if self.on_cycle_mode is not None:
@@ -1093,7 +1106,9 @@ class FullScreen:
         @kb.add(Keys.BracketedPaste, filter=composing)
         def _paste(event):
             text = event.data.replace("\r\n", "\n").replace("\r", "\n")
-            self.input_area.buffer.insert_text(self._collapse_paste(text))
+            buf = self.input_area.buffer
+            delete_selection(buf)
+            buf.insert_text(self._collapse_paste(text))
 
         @kb.add("c-l")
         def _redraw(event):
@@ -1204,7 +1219,16 @@ class FullScreen:
         @kb.add("down", filter=picking)
         def _down(event):
             q = self.question
-            q.index = (q.index + 1) % len(q.choices)
+            if q.allow_free_text and q.index == len(q.choices) - 1:
+                q.free_mode = True              # 最後一個選項往下：自由輸入列
+            else:
+                q.index = (q.index + 1) % len(q.choices)
+
+        @kb.add("up", filter=free_typing)
+        def _back_to_choices(event):
+            q = self.question
+            q.free_mode = False
+            q.index = len(q.choices) - 1
 
         @kb.add("enter", filter=picking)
         def _pick_enter(event):
@@ -1216,7 +1240,7 @@ class FullScreen:
             if self._settled():
                 self.question.free_mode = True
 
-        @kb.add("escape", filter=asking)
+        @kb.add("escape", filter=asking & questioning)
         def _escape(event):
             q = self.question
             if q.free_mode:
@@ -1232,7 +1256,7 @@ class FullScreen:
             if not ch or len(ch) != 1 or ord(ch) < 32 or not self._settled():
                 return
             if q.allow_free_text and ch == ":":
-                q.free_mode = True
+                q.free_mode = True              # 和 Tab 一樣只是跳過去，: 不算進文字
                 return
             for i, c in enumerate(q.choices):
                 if c.key.lower() == ch.lower():
@@ -1240,6 +1264,11 @@ class FullScreen:
                     return
             if ch.isdigit() and 1 <= int(ch) <= len(q.choices):
                 self._pick(int(ch) - 1)
+            elif q.allow_free_text and ch.isprintable():
+                q.free_mode = True              # 不是選項鍵：直接跳到自由輸入列，這個字就是開頭
+                buf = self.input_area.buffer
+                delete_selection(buf)
+                buf.insert_text(ch)
 
         self._kb = kb
         return kb
@@ -1301,7 +1330,20 @@ class FullScreen:
             return False
         return True
 
-    def _submit(self) -> None:
+    @staticmethod
+    def _unambiguous(buf: Any, completions: list[Any]) -> Any:
+        """沒有用方向鍵選的時候，Enter 只在不會改掉使用者打的字時才補全：@ 路徑照舊補第一個；
+        斜線指令要是唯一的候選、而且是打的字往後補，不然照打的送出（/<skill> 不會被換成相近的內建指令）。"""
+        typed = buf.document.text_before_cursor
+        first = completions[0]
+        if not typed.lstrip().startswith("/"):
+            return first
+        if " " in typed.strip():
+            return None
+        candidate = typed[:len(typed) + first.start_position] + first.text
+        return first if len(completions) == 1 and candidate.startswith(typed) else None
+
+    def _submit(self, steer: bool = False) -> None:
         buf = self.input_area.buffer
         text = buf.text
         if self.question is not None:
@@ -1327,7 +1369,11 @@ class FullScreen:
         self.scroll_to_bottom()
         if self._request_running or any(self.waiting()):
             from .input_layer import DeferredEchoLine
-            self._deliver(DeferredEchoLine(text))
+            if steer and self._request_running and self.on_steer is not None:
+                self.on_steer(DeferredEchoLine(text))        # 立即注入：下一個回合邊界就送給模型
+                self.notice = "[立即注入] 下個回合送出"
+            else:
+                self._deliver(DeferredEchoLine(text))        # 排隊：等這次請求整個結束
             return
         self.echo_prompt(text)
         self._deliver(text)

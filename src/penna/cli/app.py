@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from .. import __version__
 from .args import parse_args
 from .bootstrap import BootstrapState
-from .term import setup_windows_console
+from .term import restore_windows_console, setup_windows_console
 from .trust_gate import ensure_workspace_trust
 
 if TYPE_CHECKING:
@@ -553,7 +553,10 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
 
         agent.scope.session.persist = False
         app = App(console=console, agent=agent, renderer=_attr("Renderer")(console), cfg=cfg)
-        return 1 if (await dispatch(args.subcommand, app)).error else 0
+        try:
+            return 1 if (await dispatch(args.subcommand, app)).error else 0
+        finally:
+            await agent.services.aclose()
     return await run_session(args, boot, console, agent, cfg)
 
 
@@ -575,19 +578,26 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                                  ui_store=screen.ui.store if screen is not None else None)
     if screen is not None:
         renderer.card_sink = screen.put_card
+        renderer.on_status_stale = screen.invalidate_status
         screen.on_toggle_expand = renderer.toggle_all_cards
     interrupter = RequestInterrupter()
     router = None
     if screen is not None:
-        from .commands import COMMANDS
+        from .commands import all_slash_commands
 
         router = _attr("InputRouter")(
-            console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=agent.scope.workdir,
+            console, commands=all_slash_commands(agent.services.project), workdir=agent.scope.workdir,
             read_denied=lambda: agent.services.permissions.read_deny_filter(agent.check_scope()),
             history_size=cfg.history_size)
         router.attach_screen(screen)
         screen.is_idle = lambda: interrupter.request is None
         screen.mode_fn = lambda: agent.config.mode
+    trace = agent.scope.session.trace
+    if trace is not None:
+        boot.flush_to(trace)
+        trace.sample_resources(active_children=agent.services.jobs.live_count(),
+                               active_tasks=agent.services.background_tasks.live_count(), phase="startup")
+    exit_code = 0
     try:
         name, _, _ = await asyncio.gather(agent.scope.model.resolve_name(), agent.scope.model.probe_context_window(),
                                           settle_other_nodes(agent))
@@ -606,8 +616,14 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             if prompt.lstrip().startswith("/"):
                 from .commands import skill_command_prompt
 
+                proj = agent.services.project
+                if proj is not None and proj.is_stale():
+                    agent.use_project(proj.reloaded())
                 try:
-                    prompt = skill_command_prompt(prompt, agent.services.project, agent.scope.session) or prompt
+                    prompt = skill_command_prompt(
+                        prompt, agent.services.project, agent.scope.session,
+                        tool_names=agent.scope.tools.names(),
+                        notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True)) or prompt
                 except OSError as e:
                     console.print(Text(f"無法讀取 skill：{e}", style="red"))
                     return 1
@@ -624,13 +640,13 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         from ..runtime import events as ev
         from ..tools.shell import current_shell
         from .banner import print_welcome
-        from .commands import COMMANDS, App, dispatch, refresh_project
+        from .commands import App, all_slash_commands, dispatch, refresh_project
         from .render import status_line, task_status_bits
         from .views import window_fact
 
         if router is None:
             router = _attr("InputRouter")(
-                console, commands=[(c.name, c.desc) for c in COMMANDS], workdir=agent.scope.workdir,
+                console, commands=all_slash_commands(agent.services.project), workdir=agent.scope.workdir,
                 read_denied=lambda: agent.services.permissions.read_deny_filter(agent.check_scope()),
                 history_size=cfg.history_size)
         fact = window_fact(agent)
@@ -744,6 +760,10 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             return False
 
         boot.mark("ready")
+        if trace is not None:
+            boot.flush_to(trace)
+            trace.lifecycle("ready")
+            trace.lifecycle("running", detail="repl")
         interrupter.serve(asyncio.get_running_loop(), asyncio.current_task())
         while True:
             if interactive_tty:
@@ -779,11 +799,39 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         if not interrupter.quit_requested:
             raise
         asyncio.current_task().uncancel()
+        exit_code = 130
         return 130
+    except Exception as exc:
+        exit_code = 1
+        if trace is not None:
+            trace.record_error(exc, component="cli", operation="run_session", fatal=True)
+        raise
     finally:
+        if trace is not None:
+            trace.lifecycle("shutdown_start")
+            trace.sample_resources(active_children=agent.services.jobs.live_count(),
+                                   active_tasks=agent.services.background_tasks.live_count(), phase="shutdown")
         interrupter.release()
+        _close_router(router)
+        if screen is not None:
+            screen.close()
         await agent.services.aclose()
+        if trace is not None:
+            trace.lifecycle("shutdown_complete", status="error" if exit_code else "ok", exit_code=exit_code)
     return 0
+
+
+def _close_router(router) -> None:
+    """關掉 InputRouter；它沒有 close() 時，至少收掉讀終端機用的執行緒池，免得 /exit 等它。"""
+    if router is None:
+        return
+    close = getattr(router, "close", None)
+    if callable(close):
+        close()
+        return
+    executor = getattr(router, "_tty_executor", None)
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 def main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
@@ -799,3 +847,5 @@ def main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namesp
         sys.exit(asyncio.run(amain(argv, boot=boot, args=parsed, decision=decision)))
     except KeyboardInterrupt:
         sys.exit(130)
+    finally:
+        restore_windows_console()

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Callable
 
 from .base import MAX_OUTPUT, Tool, ToolContext, _async, _rel, is_secret_env_name, obj, resolve_path
+from ..context.compact import estimate_text
 from .documents import (BINARY_DOCUMENTS, MAX_TEXT_FILE_BYTES, DocumentError, decode_text, document_lines,
                         document_suffix, looks_binary)
 from ..utils.temp_files import write_atomic
@@ -31,25 +32,38 @@ def _cut_oversized_first_line(row: str, budget: int) -> str:
     return f"{row[:max(budget - 80, 0)]} ... [line cut: it has {len(row)} chars; the rest is not shown]"
 
 
-def _whole_lines(rows, budget: int) -> list[str]:
+def _whole_lines(rows, budget: int, token_budget: int = 0) -> list[str]:
     out: list[str] = []
-    used = 0
+    used = tokens = 0
     for row in rows:
-        if used + len(row) + 1 > budget:
+        cost = estimate_text(row) + 1 if token_budget > 0 else 0
+        if used + len(row) + 1 > budget or (token_budget > 0 and tokens + cost > token_budget):
             if not out:
-                out.append(_cut_oversized_first_line(row, budget))
+                out.append(_cut_oversized_first_line(row, min(budget, token_budget) if token_budget > 0 else budget))
             break
         out.append(row)
         used += len(row) + 1
+        tokens += cost
     return out
 
 
-def _page(rows, total: int, start: int, note: str = "") -> str:
-    shown = _whole_lines(rows, READ_MAX_OUTPUT - READ_FOOTER_RESERVE)
+def read_token_budget(window: int) -> int:
+    """單頁 Read 的 token 上限：依模型視窗縮放，一頁永遠放得進壓縮時的尾段預算（64k 視窗也一樣）。視窗不明時 0（只限字數）。"""
+    return min(8_000, max(2_500, window // 10)) if window > 0 else 0
+
+
+def _window_of(ctx: ToolContext) -> int:
+    agent = ctx.agent
+    return int(agent.window_tokens() or 0) if agent is not None else 0
+
+
+def _page(rows, total: int, start: int, note: str = "", token_budget: int = 0) -> str:
+    shown = _whole_lines(rows, READ_MAX_OUTPUT - READ_FOOTER_RESERVE, token_budget)
     body = "\n".join(shown) + note
     rest = total - (start + len(shown))
     if rest > 0:
-        body += f"\n... ({rest} more lines; continue with offset={start + len(shown) + 1})"
+        more = f", limit={len(shown)}" if token_budget > 0 else ""
+        body += f"\n... ({rest} more lines; continue with offset={start + len(shown) + 1}{more})"
     return body
 
 
@@ -107,7 +121,61 @@ def _read(args: dict, ctx: ToolContext) -> str:
         return f"(offset {offset} is past the end: the file has {len(lines)} lines)" + note
     end = min(len(lines), start + max(limit, 1))
     rows = (f"{i:>6}\t{lines[i - 1]}" for i in range(start + 1, end + 1))
-    return _page(rows, len(lines), start, note)
+    key = (str(p.resolve()), offset, limit)
+    ledger = _read_ledger(ctx)
+    mtime_ns = _mtime_ns(p)
+    seen = ledger.get(key) if ledger is not None else None
+    if seen is not None and seen["mtime_ns"] == mtime_ns:
+        if len(seen["body"]) >= 500 and _still_visible(ctx, seen["body"]):
+            return (f"[already in context: {args['file_path']} lines {start + 1}-{seen['end']} is unchanged and still "
+                    "visible above; continue without re-reading]")
+        if not _still_visible(ctx, seen["body"]):
+            seen["repeats"] += 1
+    else:
+        seen = {"mtime_ns": mtime_ns, "repeats": 0, "body": "", "end": end}
+    body = _page(rows, len(lines), start, note, read_token_budget(_window_of(ctx)))
+    seen["body"] = body
+    seen["end"] = start + sum(1 for row in body.split("\n") if row[:6].strip().isdigit())
+    if ledger is not None:
+        ledger[key] = seen
+    if seen["repeats"] >= LOOP_BREAK_REPEATS:
+        return _loop_breaker(body, args["file_path"])
+    return body
+
+
+LOOP_BREAK_REPEATS = 2
+LOOP_BREAK_CHARS = 2_000
+
+
+def _mtime_ns(p: Path) -> int:
+    try:
+        return p.stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
+def _read_ledger(ctx: ToolContext) -> dict | None:
+    """這個對話讀過的 (路徑, offset, limit) -> 讀到時的 mtime、輸出與壓縮後重讀次數；掛在 Session 物件上（不是模組全域）。"""
+    session = ctx.session
+    if session is None or not hasattr(session, "messages"):
+        return None
+    ledger = getattr(session, "read_ledger", None)
+    if not isinstance(ledger, dict):
+        ledger = {}
+        setattr(session, "read_ledger", ledger)
+    return ledger
+
+
+def _still_visible(ctx: ToolContext, body: str) -> bool:
+    messages = getattr(ctx.session, "messages", None) or []
+    return bool(body) and any(m.get("role") == "tool" and m.get("content") == body for m in messages)
+
+
+def _loop_breaker(body: str, file_path: str) -> str:
+    half = LOOP_BREAK_CHARS // 2
+    short = body if len(body) <= LOOP_BREAK_CHARS else f"{body[:half]}\n…\n{body[-half:]}"
+    return (f"[loop breaker: {file_path} was already read in full and cleared by compaction more than once; "
+            "only a short excerpt is shown. Use Grep, or Read with a narrow offset/limit (at most 80 lines).]\n" + short)
 
 
 DOCUMENT_WRITER_HINTS = (

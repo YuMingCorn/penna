@@ -433,7 +433,8 @@ class InputQueueMachine(RuleBasedStateMachine):
         self.router = InputRouter(None)
         self.screen = FakeScreen()
         self.router.screen = self.screen
-        self.queue: list[tuple[str, bool]] = []
+        self.queue: list[tuple[str | None, bool]] = []
+        self.steers: list[tuple[str, bool]] = []
         self.held: list[tuple[str, bool]] = []
         self.echoes: list[str] = []
         self.typed: Counter = Counter()
@@ -446,7 +447,7 @@ class InputQueueMachine(RuleBasedStateMachine):
         for held in self.router.take_held():
             self.router.show_consumed(held)
             self.used[str(held).strip()] += 1
-        while not self.router.prompts.empty():
+        while not self.router.steers.empty() or not self.router.prompts.empty():
             try:
                 self.used[asyncio.run(self.router.next_prompt()).strip()] += 1
             except EOFError:
@@ -469,6 +470,14 @@ class InputQueueMachine(RuleBasedStateMachine):
         self.queue.append((text, True))
         self.router._deliver(DeferredEchoLine(text))
 
+    @rule(text=QUEUED_ANY)
+    def type_immediate_steer(self, text: str) -> None:
+        if self.ended:
+            return
+        self.typed[text.strip()] += 1
+        self.steers.append((text, True))
+        self.router.deliver_steer(DeferredEchoLine(text))
+
     @precondition(lambda self: not self.ended and sum(self.typed.values()) >= 8)
     @rule()
     def end_of_input(self) -> None:
@@ -480,23 +489,27 @@ class InputQueueMachine(RuleBasedStateMachine):
     def a_request_asks_for_steering(self) -> None:
         got = self.router.drain_steer()
         expected: list[str] = []
-        kept: list[tuple[str, bool]] = []
-        for text, quiet in self.queue:
-            if text is None:
-                kept.append((text, quiet))
-                break
+        for text, quiet in self.steers:
             stripped = text.strip()
             if stripped.startswith("/"):
                 self.held.append((stripped, quiet))
             else:
                 expected.append(stripped)
-        self.queue = kept
+        self.steers = []
         self.used.update(expected)
         assert got == expected
         assert all(type(line) is str for line in got)
 
     @rule()
     def the_main_loop_takes_the_next_prompt(self) -> None:
+        if self.steers:
+            text, quiet = self.steers.pop(0)
+            got = asyncio.run(self.router.next_prompt())
+            assert got == text and type(got) is str
+            self.used[text.strip()] += 1
+            if quiet:
+                self.echoes.append(text)
+            return
         if not self.queue:
             return
         text, quiet = self.queue.pop(0)
@@ -515,14 +528,21 @@ class InputQueueMachine(RuleBasedStateMachine):
     @rule()
     def up_takes_back_the_newest_waiting_line(self) -> None:
         taken = self.router.take_back()
-        candidates = [i for i, (text, _) in enumerate(self.queue)
-                      if text is not None and text.strip() and not text.strip().startswith("/")]
-        if not candidates:
-            assert taken is None
+        q_cands = [i for i, (text, _) in enumerate(self.queue)
+                   if text is not None and text.strip() and not text.strip().startswith("/")]
+        if q_cands:
+            text, _ = self.queue.pop(q_cands[-1])
+            assert taken == text and type(taken) is str
+            self.used[text.strip()] += 1
             return
-        text, _ = self.queue.pop(candidates[-1])
-        assert taken == text and type(taken) is str
-        self.used[text.strip()] += 1
+        s_cands = [i for i, (text, _) in enumerate(self.steers)
+                   if text.strip() and not text.strip().startswith("/")]
+        if s_cands:
+            text, _ = self.steers.pop(s_cands[-1])
+            assert taken == text and type(taken) is str
+            self.used[text.strip()] += 1
+            return
+        assert taken is None
 
     @rule()
     def the_request_ends_and_held_commands_run(self) -> None:
@@ -537,9 +557,13 @@ class InputQueueMachine(RuleBasedStateMachine):
 
     @invariant()
     def the_preview_is_the_queue_and_echoes_happen_only_when_a_line_is_used(self) -> None:
-        shown = [text.strip() for text, _ in self.queue if text is not None and text.strip()]
-        lines = [t for t in shown if not t.startswith("/")]
-        commands = [t for t, _ in self.held] + [t for t in shown if t.startswith("/")]
+        from penna.cli.input_layer import STEER_BADGE
+
+        s_shown = [text.strip() for text, _ in self.steers if text.strip()]
+        q_shown = [text.strip() for text, _ in self.queue if text is not None and text.strip()]
+        lines = [STEER_BADGE + t for t in s_shown if not t.startswith("/")] + [t for t in q_shown if not t.startswith("/")]
+        commands = ([t for t, _ in self.held] + [t for t in s_shown if t.startswith("/")]
+                    + [t for t in q_shown if t.startswith("/")])
         assert self.router.waiting() == (lines, commands)
         assert self.screen.echoes == self.echoes
 
@@ -581,7 +605,7 @@ def test_slash_completion_lists_prefix_matches_in_order_then_other_fuzzy_matches
 @given(text=plain_words)
 def test_completion_stays_silent_for_ordinary_text_and_for_a_command_followed_by_arguments(text):
     assert completions(text) == []
-    assert completions("/model " + text) == []
+    assert completions("/help " + text) == []
     assert completions("/model c") == []
 
 

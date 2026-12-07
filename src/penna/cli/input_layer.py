@@ -17,9 +17,14 @@ from ..runtime import events as ev
 from .ask_form import QuestionForm, add_form_bindings, parse_reply, print_question, skipped_answer
 from .history import DEFAULT_HISTORY_SIZE, make_history
 from .keymap import (ESC_TIMEOUT_S, add_edit_bindings, add_ignore_alt_chords, add_prompt_bindings,
-                     add_single_line_paste, focus_window, hidden_field, install_vt_parser_guard, strip_continuation)
+                     add_single_line_paste, delete_selection, field_fragments, focus_window, hidden_field,
+                     install_vt_parser_guard, strip_continuation)
 from .steering import InputGuard, SteerInput
 
+CHOICE_PLACEHOLDER = "(type something)"
+CHOICE_HINT = "↑↓ 選擇 · Enter 確認 · Esc 取消"
+CHOICE_HINT_FREE = "↑↓ 選擇或直接輸入 · Enter 確認 · Esc 取消"
+STEER_BADGE = "[立即注入] "
 FALLBACK_NOTICE = "互動選單未啟用（未安裝 prompt_toolkit）"
 
 
@@ -129,7 +134,8 @@ class InputRouter:
         self.workdir = Path(workdir) if workdir is not None else Path.cwd()
         self.on_cycle_mode: Callable[[], str] | None = None
         self._toolbar_text = ""
-        self.prompts = WaitingLines(self._waiting_changed)
+        self.prompts = WaitingLines(self._waiting_changed)     # Enter：排隊，等這次請求整個結束才當下一個請求
+        self.steers = WaitingLines(self._waiting_changed)      # Ctrl+M／Alt+M：立即注入，下一個回合邊界就送進去
         self._waiters: list[asyncio.Future[str]] = []
         self._held: list[str] = []
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -169,9 +175,13 @@ class InputRouter:
     def steer_hint(self) -> str:
         return self._steer.hint
 
+    def set_commands(self, commands: list[tuple[str, str]]) -> None:
+        self._commands = list(commands)
+
     def attach_screen(self, screen: Any) -> None:
         self.screen = screen
         screen.on_submit = self._deliver
+        screen.on_steer = self.deliver_steer
         screen.on_interrupt = lambda: bool(self.on_interrupt is not None and self.on_interrupt())
         screen.on_cycle_mode = lambda: str(self.on_cycle_mode() or "") if self.on_cycle_mode is not None else ""
         screen.waiting = self.waiting
@@ -261,7 +271,7 @@ class InputRouter:
         self._history = make_history(self.history_size)
         return PromptSession(
             history=self._history,
-            completer=make_completer(list(self._commands), self.workdir, self.read_denied),
+            completer=make_completer(lambda: self._commands, self.workdir, self.read_denied),
             complete_while_typing=True,
             key_bindings=self._make_key_bindings(),
             bottom_toolbar=lambda: self._toolbar_text or None,
@@ -295,6 +305,15 @@ class InputRouter:
                 fut.set_result(line)
                 return
         self.prompts.put_nowait(line)
+
+    def deliver_steer(self, line: str) -> None:
+        """立即注入：drain_steer 只取這個佇列；請求結束時還沒注入的，next_prompt 會先處理。"""
+        self.steers.put_nowait(line)
+
+    def close(self) -> None:
+        executor, self._tty_executor = self._tty_executor, None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     async def _run_tty(self, fn) -> Any:
         if self._tty_executor is None:
@@ -410,10 +429,9 @@ class InputRouter:
         from prompt_toolkit.buffer import Buffer
         from prompt_toolkit.filters import Condition
         from prompt_toolkit.key_binding import KeyBindings
-        from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, VSplit
+        from prompt_toolkit.layout import HSplit, Layout
         from prompt_toolkit.layout.containers import Window
-        from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
-        from prompt_toolkit.utils import get_cwidth
+        from prompt_toolkit.layout.controls import FormattedTextControl
 
         install_vt_parser_guard()
         idx = 0
@@ -434,22 +452,26 @@ class InputRouter:
                 pointer = "❯ " if i == state["idx"] and not state["free_mode"] else "  "
                 style = "reverse" if i == state["idx"] and not state["free_mode"] else ""
                 desc = f" — {ch.description}" if ch.description else ""
-                frags.append((style, f"{pointer}[{ch.key}] {ch.label}{desc}"))
-                if i < len(choices) - 1 or not state["free_mode"]:
-                    frags.append(("", "\n"))
-            if not state["free_mode"]:
-                hint = "↑/↓ 移動 · Enter 確認 · 直接按選項鍵"
-                if allow_free_text:
-                    hint += " · Tab 自行輸入"
-                frags.append(("fg:#888888", hint))
+                frags.append((style, f"{pointer}[{ch.key}] {ch.label}{desc}\n"))
+            if allow_free_text:
+                if state["free_mode"]:
+                    frags += [("bold", "❯ "), *field_fragments(free, CHOICE_PLACEHOLDER)]
+                else:
+                    frags.append(("fg:#888888" if not free.text else "", f"  {free.text or CHOICE_PLACEHOLDER}"))
+                frags.append(("", "\n"))
+            frags.append(("fg:#888888", CHOICE_HINT_FREE if allow_free_text else CHOICE_HINT))
             return frags
 
-        label = "輸入："
         options = Window(FormattedTextControl(render_text))
-        free_window = Window(BufferControl(buffer=free), wrap_lines=True, dont_extend_height=True)
-        free_row = ConditionalContainer(
-            VSplit([Window(FormattedTextControl([("bold", label)]), width=get_cwidth(label), dont_extend_width=True),
-                    free_window]), filter=free_mode)
+        free_window, free_row = hidden_field(free)
+
+        def enter_free(event, text: str = "") -> None:
+            state["free_mode"] = True
+            focus_window(event.app, free_window)
+            if text:
+                free.save_to_undo_stack()
+                delete_selection(free)
+                free.insert_text(text)
 
         kb = KeyBindings()
         guard = self._active_guard
@@ -459,12 +481,20 @@ class InputRouter:
 
         @kb.add("up")
         def _up(event):
-            if not state["free_mode"]:
+            if state["free_mode"]:
+                state["free_mode"] = False
+                state["idx"] = len(choices) - 1
+                focus_window(event.app, options)
+            else:
                 state["idx"] = (state["idx"] - 1) % len(choices)
 
         @kb.add("down")
         def _down(event):
-            if not state["free_mode"]:
+            if state["free_mode"]:
+                return
+            if allow_free_text and state["idx"] == len(choices) - 1:
+                enter_free(event)
+            else:
                 state["idx"] = (state["idx"] + 1) % len(choices)
 
         @kb.add("enter")
@@ -485,10 +515,8 @@ class InputRouter:
 
         @kb.add("c-i", filter=~free_mode & Condition(lambda: allow_free_text))
         def _free_text(event):
-            if not held("	"):
-                state["free_mode"] = True
-                free.reset()
-                focus_window(event.app, free_window)
+            if not held("\t"):
+                enter_free(event)
 
         @kb.add("escape")
         def _esc(event):
@@ -505,20 +533,19 @@ class InputRouter:
             data = event.data
             if state["free_mode"]:
                 if data and data.isprintable() and not held(data):
-                    free.save_to_undo_stack()
-                    free.insert_text(data)
+                    enter_free(event, data)
                 return
             if not data or len(data) != 1 or ord(data) < 32 or held(data):
                 return
             if allow_free_text and data == ":":
-                state["free_mode"] = True
-                free.reset()
-                focus_window(event.app, free_window)
+                enter_free(event)                 # 和 Tab 一樣只是跳過去，: 不算進文字
                 return
             matched = _match_choice(data, choices, default=None, allow_free_text=False)
             if matched is not None:
                 state["result"] = matched
                 event.app.exit()
+            elif allow_free_text and data.isprintable():
+                enter_free(event, data)       # 不是選項鍵：直接跳到 (type something) 那一列開始打字
 
         add_edit_bindings(kb, filter=free_mode)
         add_single_line_paste(kb, filter=free_mode)
@@ -717,6 +744,8 @@ class InputRouter:
             return ""
 
     async def next_prompt(self) -> str:
+        if not self.steers.empty():
+            return self.show_consumed(self.steers.get_nowait())
         if not self.prompts.empty():
             line = self.prompts.get_nowait()
             if line is None:
@@ -741,16 +770,15 @@ class InputRouter:
         return str(line)
 
     def drain_steer(self) -> list[str]:
+        """只取立即注入的佇列；Enter 排隊的 prompts 留給 next_prompt。"""
         out: list[str] = []
-        eof_marker = False
         while True:
             try:
-                line = self.prompts.get_nowait()
+                line = self.steers.get_nowait()
             except asyncio.QueueEmpty:
                 break
             if line is None:
-                eof_marker = True
-                break
+                continue
             quiet = isinstance(line, DeferredEchoLine)
             line = line.strip()
             if not line:
@@ -759,8 +787,6 @@ class InputRouter:
                 self._held.append(DeferredEchoLine(line) if quiet else line)
                 continue
             out.append(line)
-        if eof_marker:
-            self.prompts.put_nowait(None)
         return out
 
     def take_held(self) -> list[str]:
@@ -773,16 +799,22 @@ class InputRouter:
     def waiting(self) -> tuple[list[str], list[str]]:
         lines: list[str] = []
         commands = list(self._held)
-        for line in self.prompts.snapshot():
-            line = line.strip()
-            if _is_command(line):
-                commands.append(line)
-            elif line:
-                lines.append(line)
+        for badge, queue in ((STEER_BADGE, self.steers), ("", self.prompts)):
+            for line in queue.snapshot():
+                line = line.strip()
+                if _is_command(line):
+                    commands.append(line)
+                elif line:
+                    lines.append(badge + line)
         return lines, commands
 
     def take_back(self) -> str | None:
-        line = self.prompts.pop_last(lambda line: bool(line.strip()) and not _is_command(line))
+        def accept(line: str) -> bool:
+            return bool(line.strip()) and not _is_command(line)
+
+        line = self.prompts.pop_last(accept)
+        if line is None:
+            line = self.steers.pop_last(accept)
         return None if line is None else str(line)
 
     def _waiting_changed(self) -> None:

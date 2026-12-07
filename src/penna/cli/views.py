@@ -15,6 +15,7 @@ from ..context.compact import MessageTokenMemo, estimate_text, estimate_tokens
 from ..context.config import mask_url_password
 from ..context.session import Session, is_subagent_session, sessions_dir
 from ..model.dialect import WindowFact
+from ..utils.pricing import format_cost_usd
 from .render import can_print, context_level, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section, usage_bar
 
 if TYPE_CHECKING:
@@ -151,6 +152,8 @@ def usage_view(app: App, c: Console) -> list[RenderableType]:
     body.append(f"{fmt_k(t['total_tokens'])} tokens", style="bold")
     if t["turns"]:
         body.append(f"   平均每輪 {fmt_k(t['prompt_tokens'] // t['turns'])} in", style="dim")
+    if usage.total.cost_usd > 0:
+        body.append(f"   估算費用 {format_cost_usd(usage.total.cost_usd)}", style="dim")
     last = usage.last_request
     if last:
         dur = fmt_s(last.get("duration_s"))
@@ -162,13 +165,15 @@ def usage_view(app: App, c: Console) -> list[RenderableType]:
     if len(breakdown) > 1:
         table_rows = []
         for name, u in breakdown:
+            cost_col = format_cost_usd(u.cost_usd) if u.cost_usd > 0 else "-"
             table_rows.append([name, fmt_k(u.prompt_tokens), fmt_k(u.completion_tokens),
-                               fmt_k(u.prompt_tokens + u.completion_tokens), str(u.calls), str(u.turns),
+                               fmt_k(u.prompt_tokens + u.completion_tokens), cost_col, str(u.calls), str(u.turns),
                                str(u.tool_calls)])
+        total_cost = format_cost_usd(usage.total.cost_usd) if usage.total.cost_usd > 0 else "-"
         table_rows.append([Text(x, style="bold") for x in (
             "合計", fmt_k(t["prompt_tokens"]), fmt_k(t["completion_tokens"]), fmt_k(t["total_tokens"]),
-            str(t["calls"]), str(t["turns"]), str(t["tool_calls"]))])
-        out.append(section(c, "依 agent", data_table(["agent", "輸入", "輸出", "合計", "呼叫", "輪", "工具"], table_rows)))
+            total_cost, str(t["calls"]), str(t["turns"]), str(t["tool_calls"]))])
+        out.append(section(c, "依 agent", data_table(["agent", "輸入", "輸出", "合計", "費用", "呼叫", "輪", "工具"], table_rows)))
     return out
 
 

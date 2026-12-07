@@ -7,7 +7,7 @@ from typing import Any
 
 from rich.console import Console, RenderableType
 
-from .keymap import add_edit_bindings, add_ignore_alt_chords, paste_as_one_line
+from .keymap import add_edit_bindings, add_ignore_alt_chords, delete_selection, paste_as_one_line, selection_span
 from .theme import current_theme
 
 
@@ -127,6 +127,7 @@ class SettingsPanel:
         if not text:
             return
         if self.editing:
+            delete_selection(self.field)
             self.field.insert_text(text)
         elif pasted:
             return
@@ -267,7 +268,10 @@ class SettingsPanel:
             pointer = "❯ " if on else "  "
             key_style = f"bold fg:{current_theme().accent}" if on else ""
             line: Fragments = [(key_style, pointer + fit(r.key, key_w))]
-            if on and self.editing:
+            span = selection_span(self.field) if on and self.editing else None
+            if span is not None:
+                line += _selected_view(self.field.text, span, value_w)
+            elif on and self.editing:
                 before, at, after = cursor_view(self.field.text, self.field.cursor_position, value_w)
                 used = _cwidth(before) + _cwidth(at) + _cwidth(after)
                 line += [("underline", before), ("reverse", at), ("underline", after), ("", " " * max(0, value_w - used))]
@@ -328,6 +332,21 @@ def cursor_view(text: str, cursor: int, width: int) -> tuple[str, str, str]:
     before = tail_fit(text[:cursor], room - _cwidth(head_fit(after_all, room // 2)))
     after = head_fit(after_all, room - _cwidth(before))
     return before, at, after
+
+
+def _selected_view(text: str, span: tuple[int, int], width: int) -> Fragments:
+    """選取中的欄位：選取的部分反白；太長時從選取開頭附近開始顯示。"""
+    s, e = span
+    start = max(0, s - max(0, width - _cwidth(text[s:e])))
+    out: Fragments = []
+    used = 0
+    for kind, part in (("underline", text[start:s]), ("reverse", text[s:e]), ("underline", text[e:])):
+        part = head_fit(part, width - used)
+        if part:
+            out.append((kind, part))
+            used += _cwidth(part)
+    out.append(("", " " * max(0, width - used)))
+    return out
 
 
 def _value_style(r: ConfigRow) -> str:

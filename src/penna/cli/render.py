@@ -15,6 +15,8 @@ from rich.text import Text
 
 from ..runtime import events as ev
 from ..tools.ask_user import call_headers, result_summary
+from ..utils.humanize import format_duration
+from ..utils.pricing import format_cost_usd
 from .theme import current_theme
 from .tui_state import (Activity, AppState, AppStateStore, Card, RunningTool, ThinkingCard, ToolCard,
                         cancel_running, idle, put_card, toggle_expand_all)
@@ -88,9 +90,9 @@ def fmt_pct(a: int, b: int) -> str:
 
 
 def fmt_s(sec: float | None) -> str:
-    if not sec:
+    if not sec or sec <= 0:
         return ""
-    return f"{sec:.1f}s" if sec < 10 else f"{sec:.0f}s"
+    return format_duration(sec)
 
 
 def bar_style(ratio: float) -> str:
@@ -256,7 +258,9 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
 
     names = [n for n in ("task", "ctx", "tokens", "last", "hint") if n in segs or (n == "ctx" and window > 0)]
     width = console.width or 80
-    for drop in ("hint", "tokens", "last"):
+    # 非預設模式時，模式提示是唯一看得到目前模式的地方（輸入框旁不再標示），所以最後才丟
+    order = ("hint", "tokens", "last") if mode in (None, "default") else ("tokens", "last", "hint")
+    for drop in order:
         if compose(names).cell_len <= width:
             break
         if drop in names:
@@ -388,6 +392,8 @@ THINKING_STYLE = "#94a3b8 italic"
 def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines: int = RESULT_PREVIEW_LINES,
               diff_lines: int = DIFF_PREVIEW_LINES) -> Text:
     t = tool_head(console, card.name, card.agent, card.args_summary, CARD_STATE_STYLE[card.state])
+    if card.state in ("success", "error") and card.duration_s and card.duration_s > 0:
+        t.append(f" ({fmt_s(card.duration_s)})", style="dim")
     body: list[tuple[str, str]] = []
     if card.state == "running":
         body.append((f"  {glyph(console, '⎿')} 執行中{glyph(console, '…')}" + (f" {card.progress}" if card.progress else ""),
@@ -469,10 +475,11 @@ STOP_LABELS = {"end_turn": "完成", "interrupted": "已中斷", "max_turns": "�
                "hook_stop": "hook 要求停止", "stop_blocked": "on_stop hook 不放行", "error": "出錯"}
 
 
-def _doing(state: AppState, label: str) -> AppState:
+def _doing(state: AppState, label: str, now: float) -> AppState:
+    """now 來自 Renderer._clock()：和 request_started、RunningTool.started 用同一個時鐘。"""
     if state.activity is not None and state.activity.label == label:
         return state
-    started = state.request_started if state.request_started is not None else time.monotonic()
+    started = state.request_started if state.request_started is not None else now
     return replace(state, activity=Activity(label), request_started=started)
 
 
@@ -494,6 +501,7 @@ class Renderer:
         self.context_fn = context_fn
         self.status_fn = status_fn
         self.draw_status_elsewhere: Callable[[Text], bool] | None = None
+        self.on_status_stale: Callable[[], None] | None = None     # 全螢幕：狀態列快取作廢、馬上重算
         self.card_sink: Callable[[str, Text], None] | None = None
         self._card_seq = 0
         self._card_id_by_call_id: dict[str, str] = {}
@@ -665,8 +673,8 @@ class Renderer:
             self._on_status_line = False
 
     def begin_request(self) -> None:
-        now = time.monotonic()
-        self.ui_store.update(lambda s: _doing(replace(s, request_started=now), "處理中"))
+        now = self._clock()
+        self.ui_store.update(lambda s: _doing(replace(s, request_started=now), "處理中", now))
 
     def end_request(self) -> None:
         self.ui_store.update(idle)
@@ -690,7 +698,7 @@ class Renderer:
             if self._kind != "thinking":
                 self.end_stream()
                 self._kind = "thinking"
-                update(lambda s: _doing(s, "思考中"))
+                update(lambda s: _doing(s, "思考中", self._clock()))
                 if self.card_sink is not None:
                     self._card_seq += 1
                     self._thinking_id = f"think{self._card_seq}"
@@ -706,13 +714,14 @@ class Renderer:
             if self._kind != "text":
                 self.end_stream()
                 self._kind = "text"
-                update(lambda s: _doing(s, "回覆中"))
+                update(lambda s: _doing(s, "回覆中", self._clock()))
             self._w(e.text)
         elif isinstance(e, ev.ToolCall):
             self.end_stream()
-            tool = RunningTool(e.id, e.name, e.agent)
+            started = self._clock()
+            tool = RunningTool(e.id, e.name, e.agent, started=started)
             update(lambda s: _doing(replace(s, tools=(*(t for t in s.tools if t.id != e.id), tool)),
-                                    f"執行 {self._prefix(e.agent)}{e.name}"))
+                                    f"執行 {self._prefix(e.agent)}{e.name}", started))
             summary = (UNPARSEABLE_ARGS_LABEL if "_raw" in e.args
                        else (call_headers(e.args) if e.name == "AskUser" else "") or fmt_args(e.args))
             if self.card_sink is not None:
@@ -735,7 +744,8 @@ class Renderer:
                     self._card_seq += 1
                     card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, "")
                 self._card_id_by_call_id.pop(e.tool_call_id, None)
-                self._set_card(replace(card, state=state, content=content, is_diff=is_diff, progress=""))
+                self._set_card(replace(card, state=state, content=content, is_diff=is_diff, progress="",
+                                       duration_s=e.duration_s))
             else:
                 self.end_stream()
                 limit = self.diff_preview_lines if is_diff else self.result_preview_lines
@@ -759,7 +769,7 @@ class Renderer:
 
             def progress(s: AppState) -> AppState:
                 tools = tuple(replace(t, progress=text) if t.id == e.tool_call_id else t for t in s.tools)
-                return _doing(replace(s, tools=tools), label)
+                return _doing(replace(s, tools=tools), label, self._clock())
 
             update(progress)
             if self.card_sink is not None and (card := self._card_for(e.tool_call_id)) is not None \
@@ -768,7 +778,7 @@ class Renderer:
             if self.console.is_terminal:
                 self.print_status(inline=True)
         elif isinstance(e, ev.RepetitionWarning):
-            update(lambda s: _doing(s, "重複輸出已中止"))
+            update(lambda s: _doing(s, "重複輸出已中止", self._clock()))
             pattern = " ".join(e.pattern.split())
             pattern = pattern if len(pattern) <= 60 else pattern[:59] + "…"
             detail = f"，重複 {e.repeat_count} 次" if e.repeat_count else ""
@@ -784,6 +794,10 @@ class Renderer:
         elif isinstance(e, ev.CompactionDone):
             self._line(f"· 上下文已壓縮：{fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)} tokens"
                        + (f"（{e.detail}）" if e.detail else ""), "#a78bfa")
+            if self.on_status_stale is not None:
+                self.on_status_stale()                  # 壓縮一完成，上下文進度條就換成新的數字
+            else:
+                self.print_status(inline=True)
         elif isinstance(e, ev.HookRan):
             who = f"{e.event} hook {e.name if len(e.name) <= 40 else e.name[:39] + '…'}"
             if e.blocked:
@@ -809,7 +823,19 @@ class Renderer:
             self._line(f"· {self._prefix(e.agent)}派出子 agent {e.name}：{e.description}", "magenta")
         elif isinstance(e, ev.SubagentFinished):
             preview = e.result_preview.replace("\n", " ")[:80]
-            self._line(f"· 子 agent {e.name} 結束（{e.stop_reason}，{e.turns} 輪）：{preview}", "magenta dim")
+            meta = [e.stop_reason, f"{e.turns} 輪"]
+            if e.tool_calls:
+                meta.append(f"{e.tool_calls} 次工具")
+            if e.prompt_tokens or e.completion_tokens:
+                meta.append(f"{fmt_k(e.prompt_tokens)} in / {fmt_k(e.completion_tokens)} out")
+            if e.cost_usd is not None:
+                meta.append(format_cost_usd(e.cost_usd))
+            if e.duration_s:
+                meta.append(fmt_s(e.duration_s))
+            prefix = "背景子 agent" if e.background else "子 agent"
+            desc = f"（{e.description}）" if e.description else ""
+            tail = f"：{preview}" if preview else ""
+            self._line(f"· {prefix} {e.name}{desc} 結束（{' · '.join(meta)}）{tail}", "magenta dim")
         elif isinstance(e, ev.WorktreeCreated):
             self._line(f"· {self._prefix(e.agent)}建立 worktree：任務 #{e.task_id} → {e.path}（{e.branch}）", "cyan")
         elif isinstance(e, ev.WorktreeRemoved):
@@ -817,14 +843,14 @@ class Renderer:
             self._line(f"· 任務 #{e.task_id} 的 worktree {what}（分支 {e.branch} 保留）", "cyan dim")
         elif isinstance(e, ev.StreamRestart):
             self._line("· 上面這段回覆不完整，已作廢", "dim")
-            update(lambda s: _doing(s, "重送中"))
+            update(lambda s: _doing(s, "重送中", self._clock()))
         elif isinstance(e, ev.SteeringInjected):
             preview = e.text.replace("\n", " ")[:80]
             self._line(f"· 已注入你的中途指示：{preview}", "cyan")
         elif isinstance(e, ev.Notice):
             self._line(f"· {e.text}", "dim")
         elif isinstance(e, ev.TurnStart):
-            update(lambda s: _doing(s, "處理中"))
+            update(lambda s: _doing(s, "處理中", self._clock()))
         elif isinstance(e, ev.TurnEnd):
             bits = []
             if e.prompt_tokens or e.completion_tokens:

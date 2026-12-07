@@ -13,6 +13,7 @@ class AgentUsage:
     requests: int = 0
     turns: int = 0
     tool_calls: int = 0
+    cost_usd: float = 0.0
 
     def as_dict(self) -> dict[str, int]:
         return {"calls": self.calls, "prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
@@ -53,18 +54,27 @@ class UsageTracker:
             node = node.parent
         return chain
 
-    def call(self, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> None:
+    def call(self, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0, *,
+             update_context: bool = True, cost_usd: float | None = None) -> None:
         self.own.calls += 1
         self.own.prompt_tokens += prompt_tokens or 0
         self.own.completion_tokens += completion_tokens or 0
         self.own.cached_tokens += cached_tokens or 0
-        if prompt_tokens:
+        if cost_usd is not None and cost_usd > 0:
+            self.own.cost_usd += cost_usd
+        if prompt_tokens and update_context:
             self.last_prompt_tokens = prompt_tokens
         for node in self._chain():
             node.total.calls += 1
             node.total.prompt_tokens += prompt_tokens or 0
             node.total.completion_tokens += completion_tokens or 0
             node.total.cached_tokens += cached_tokens or 0
+            if cost_usd is not None and cost_usd > 0:
+                node.total.cost_usd += cost_usd
+
+    def set_context_tokens(self, tokens: int) -> None:
+        """壓縮之後把目前上下文的 token 數設成壓縮後的估計，上下文進度條不必等下一輪就會反映。"""
+        self.last_prompt_tokens = max(0, int(tokens))
 
     def tools(self, n: int) -> None:
         self.own.tool_calls += n
@@ -75,7 +85,7 @@ class UsageTracker:
         for node in self._chain():
             node.telemetry[key] = node.telemetry.get(key, 0) + n
 
-    def request(self, usage: dict[str, int], turns: int, stop_reason: str, *, duration_s: float = 0.0) -> None:
+    def request(self, usage: dict[str, Any], turns: int, stop_reason: str, *, duration_s: float = 0.0) -> None:
         self.own.requests += 1
         self.own.turns += turns
         for node in self._chain():
@@ -118,6 +128,8 @@ class UsageTracker:
 
     def snapshot(self) -> dict[str, Any]:
         out: dict[str, Any] = dict(self.totals())
+        if self.total.cost_usd > 0:
+            out["cost_usd"] = round(self.total.cost_usd, 6)
         out["last_prompt_tokens"] = self.last_prompt_tokens
         out["last_request_s"] = float(self.last_request.get("duration_s") or 0.0)
         return out

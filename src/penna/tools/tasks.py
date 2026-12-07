@@ -12,21 +12,86 @@ def _changed(tctx: ToolContext, task, action: str) -> None:
                              action=action))
 
 
+STATUS_ALIASES = {"done": "completed", "finished": "completed", "complete": "completed",
+                  "wip": "in_progress", "active": "in_progress", "running": "in_progress", "working": "in_progress",
+                  "in-progress": "in_progress", "todo": "pending", "open": "pending", "blocked": "needs_attention",
+                  "delete": "deleted", "cancel": "deleted", "cancelled": "deleted", "canceled": "deleted"}
+
+
+def _text(v) -> str | None:
+    """JSON null／空白 → None；其他值轉成去頭尾空白的字串（絕不產生 "None"）。"""
+    if v is None:
+        return None
+    s = str(v).strip()
+    return s or None
+
+
+def _first(args: dict, *keys: str) -> str | None:
+    for k in keys:
+        v = _text(args.get(k))
+        if v is not None:
+            return v
+    return None
+
+
+def _task_id(args: dict) -> str | None:
+    v = _first(args, "taskId", "id", "task_id")
+    return v.lstrip("#").strip() or None if v is not None else None
+
+
+def _ids(v) -> list[str]:
+    items = [v] if isinstance(v, (str, int)) else list(v) if isinstance(v, (list, tuple)) else []
+    if len(items) == 1 and isinstance(items[0], str) and "," in items[0]:
+        items = items[0].split(",")
+    out = [s.lstrip("#").strip() for s in (_text(i) for i in items) if s is not None]
+    return list(dict.fromkeys(i for i in out if i))
+
+
+def _status(v) -> str | None:
+    s = _text(v)
+    if s is None:
+        return None
+    s = s.lower()
+    return STATUS_ALIASES.get(s, s)
+
+
+def _args(args) -> dict:
+    return args if isinstance(args, dict) else {}
+
+
 def task_tools(store: TaskStore) -> list[Tool]:
     async def create(args: dict, tctx: ToolContext) -> ToolOutput:
+        args = _args(args)
+        subject = _first(args, "subject", "title", "name")
+        if subject is None:
+            return ToolOutput("Error: TaskCreate 需要非空的 subject（簡短的祈使句標題，例如 'Add login test'）", True)
         try:
-            t = store.create(str(args.get("subject", "")), str(args.get("description") or ""),
-                             list(args.get("blockedBy") or []), str(args.get("isolation") or "none"),
-                             str(args.get("activeForm") or ""))
+            t = store.create(subject, _first(args, "description") or "", _ids(args.get("blockedBy")),
+                             _first(args, "isolation") or "none", _first(args, "activeForm") or "")
         except TaskError as e:
             return ToolOutput(f"Error: {e}", True)
         _changed(tctx, t, "created")
         return ToolOutput(f"Created task #{t.id}: {t.subject}\n\n{store.render()}")
 
     async def update(args: dict, tctx: ToolContext) -> ToolOutput:
-        tid = str(args.get("taskId", "")).lstrip("#")
+        args = _args(args)
+        tid = _task_id(args)
+        if tid is None:
+            return ToolOutput("Error: TaskUpdate 需要 taskId（例如 \"1\"）；先用 TaskList 看有哪些任務", True)
+        status = _status(args.get("status"))
+        if status == "deleted":
+            try:
+                gone = store.delete(tid)
+            except TaskError as e:
+                return ToolOutput(f"Error: {e}", True)
+            tctx.send(ev.TaskChanged(task_id=gone.id, subject=gone.subject, status="deleted", owner=gone.owner,
+                                     action="deleted"))
+            return ToolOutput(f"Deleted task #{gone.id}: {gone.subject}\n\n{store.render()}")
+        add = [b for b in _ids(args.get("addBlockedBy")) if b != tid]
+        remove = _ids(args.get("removeBlockedBy"))
+        blocks = [b for b in _ids(args.get("addBlocks")) if b != tid]
         mgr = tctx.agent.services.worktrees if tctx.agent is not None else None
-        if args.get("status") == "completed" and mgr is not None:
+        if status == "completed" and mgr is not None:
             try:
                 cur = store.get(tid)
             except TaskError as e:
@@ -42,10 +107,12 @@ def task_tools(store: TaskStore) -> list[Tool]:
                                       "請先在 worktree 裡 git add 與 git commit，再標成 completed。", True)
         try:
             t, old = store.update(
-                tid, agent=tctx.agent_name, status=args.get("status"), owner=args.get("owner"),
-                subject=args.get("subject"), description=args.get("description"),
-                active_form=args.get("activeForm"), result=args.get("result"),
-                add_blocked_by=args.get("addBlockedBy"), remove_blocked_by=args.get("removeBlockedBy"))
+                tid, agent=tctx.agent_name, status=status, owner=_first(args, "owner"),
+                subject=_first(args, "subject", "title"), description=_first(args, "description"),
+                active_form=_first(args, "activeForm"), result=_first(args, "result"),
+                add_blocked_by=add or None, remove_blocked_by=remove or None)
+            for b in blocks:
+                store.update(b, agent=tctx.agent_name, add_blocked_by=[tid])
         except TaskError as e:
             return ToolOutput(f"Error: {e}", True)
         note = ""
@@ -62,11 +129,21 @@ def task_tools(store: TaskStore) -> list[Tool]:
         return ToolOutput(f"Updated task #{t.id} ({old} → {t.status}){note}\n\n{store.render()}")
 
     async def list_(args: dict, tctx: ToolContext) -> ToolOutput:
-        return ToolOutput(store.render())
+        args = _args(args)
+        status, owner = _status(args.get("status")), _first(args, "owner")
+        if status is None and owner is None:
+            return ToolOutput(store.render())
+        tasks = store.list()
+        statuses = {t.id: t.status for t in tasks}
+        shown = [t for t in tasks if (status is None or t.status == status) and (owner is None or t.owner == owner)]
+        return ToolOutput("\n".join(t.line(statuses=statuses) for t in shown) or "(no matching tasks)")
 
     async def get(args: dict, tctx: ToolContext) -> ToolOutput:
+        tid = _task_id(_args(args))
+        if tid is None:
+            return ToolOutput("Error: TaskGet 需要 taskId（例如 \"1\"）", True)
         try:
-            t = store.get(str(args.get("taskId", "")))
+            t = store.get(tid)
         except TaskError as e:
             return ToolOutput(f"Error: {e}", True)
         lines = [t.line(store), f"status: {t.status}", f"owner: {t.owner or '-'}",
@@ -95,14 +172,18 @@ def task_tools(store: TaskStore) -> list[Tool]:
              "Update a task. Setting in_progress claims the task and fails if blockers "
              "are not completed or another agent owns it.",
              obj({"taskId": {"type": "string"},
-                  "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "needs_attention"]},
+                  "status": {"type": "string",
+                             "enum": ["pending", "in_progress", "completed", "needs_attention", "deleted"],
+                             "description": "deleted removes the task and unblocks its dependents"},
                   "owner": {"type": "string"}, "subject": {"type": "string"}, "description": {"type": "string"},
                   "activeForm": {"type": "string"},
                   "result": {"type": "string", "description": "Short outcome when completing"},
-                  "addBlockedBy": ids, "removeBlockedBy": ids},
+                  "addBlockedBy": ids, "removeBlockedBy": ids, "addBlocks": ids},
                  ["taskId"]),
              update, kind="other", auto_allow=True),
-        Tool("TaskList", "List all tasks with status, owner and blockers.", obj({}), list_,
+        Tool("TaskList", "List all tasks with status, owner and blockers.",
+             obj({"status": {"type": "string", "description": "Optional status filter"},
+                  "owner": {"type": "string", "description": "Optional owner filter"}}), list_,
              kind="other", read_only=True, auto_allow=True),
         Tool("TaskGet", "Show one task in detail.", obj({"taskId": {"type": "string"}}, ["taskId"]), get,
              kind="other", read_only=True, auto_allow=True),

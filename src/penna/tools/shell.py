@@ -7,6 +7,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,7 +43,7 @@ class Shell:
             return [self.exe, "-c", command]
         if self.kind == "powershell":
             return [self.exe, "-NoProfile", "-NonInteractive", "-Command", _PWSH_FORCE_UTF8_OUTPUT + command]
-        return [self.exe, "/d", "/s", "/c", command]
+        return [self.exe, "/d", "/c", command]
 
 
 _PWSH_FORCE_UTF8_OUTPUT = (
@@ -95,12 +97,15 @@ def group_kwargs() -> dict:
 
 
 async def spawn(command: str, cwd, *, env: dict[str, str], stdin_pipe: bool = False,
-                separate_stderr: bool = False) -> tuple[asyncio.subprocess.Process, "ProcessTree"]:
-    shell = current_shell()
+                separate_stderr: bool = False,
+                shell: Shell | None = None) -> tuple[asyncio.subprocess.Process, "ProcessTree"]:
+    shell = shell or current_shell()
     common = dict(cwd=str(cwd), stdout=asyncio.subprocess.PIPE,
                   stderr=asyncio.subprocess.PIPE if separate_stderr else asyncio.subprocess.STDOUT,
                   stdin=asyncio.subprocess.PIPE if stdin_pipe else asyncio.subprocess.DEVNULL,
                   env=env)
+    if IS_WINDOWS and shell.kind == "cmd":
+        return await spawn_cmd_tree(shell, command, **common)
     return await spawn_tree(*shell.argv(command), **common)
 
 
@@ -110,6 +115,11 @@ TERMINATE_GRACE_S = 2.0
 
 
 CAPTURE_LIMIT = 1_000_000
+# 一個指令的 stdout 加 stderr 最多讀這麼多；超過就丟掉之後的輸出、結束整棵樹（`yes`、cat 一個 200 MB 的 log），不等逾時
+MAX_STREAM_BYTES = 16_000_000
+# 進度回報的節流：讀滿第一個 256 KB 時回報一次，之後要再多讀 256 KB、而且離上次至少 0.4 秒才再回報
+PROGRESS_STEP_BYTES = 256 * 1024
+PROGRESS_INTERVAL_S = 0.4
 
 
 def _incomplete_utf8_tail(data: bytes) -> int:
@@ -165,9 +175,11 @@ class Collected:
     returncode: int | None
     timed_out: bool = False
     killed_background_descendants: bool = False
+    output_truncated: bool = False   # 兩條管線合計超過 max_bytes：之後的輸出丟掉，整棵樹已結束
+    total_bytes: int = 0             # 收下的位元組（stdout 加 stderr）；截斷時正好是 max_bytes
 
 
-async def _exited(proc: asyncio.subprocess.Process, interval: float = 0.05) -> None:
+async def wait_exited(proc: asyncio.subprocess.Process, interval: float = 0.05) -> None:
     """等到 proc 本身結束。不能用 proc.wait()：Python 3.12 起它要等所有管線關閉才返回，
     孫行程握著管線時就一直等。returncode 在行程結束時就會設定。"""
     while proc.returncode is None:
@@ -175,13 +187,37 @@ async def _exited(proc: asyncio.subprocess.Process, interval: float = 0.05) -> N
 
 
 async def collect(proc: asyncio.subprocess.Process, tree: "ProcessTree", timeout: float,
-                  data: bytes | None = None) -> Collected:
+                  data: bytes | None = None, *, max_bytes: int | None = MAX_STREAM_BYTES,
+                  on_progress: Callable[[int], None] | None = None) -> Collected:
+    """讀 proc 的 stdout/stderr（各留頭尾共 CAPTURE_LIMIT），等它結束，最後一定結束整棵樹。
+    兩條管線合計超過 max_bytes 時，之後的輸出丟掉並立刻結束整棵樹，不必等到逾時。
+    逾時時先 terminate（短暫寬限，讓程式把緩衝的輸出寫出來）再硬殺。
+    on_progress(已收位元組) 有節流，規則見 PROGRESS_STEP_BYTES。"""
     out, err = _HeadAndTail(CAPTURE_LIMIT), _HeadAndTail(CAPTURE_LIMIT)
+    total = reported = 0
+    reported_at = time.perf_counter() - PROGRESS_INTERVAL_S
+    truncated = False
 
-    async def read(stream, buf: _HeadAndTail) -> None:
+    def take(chunk: bytes, buf: _HeadAndTail) -> None:
+        nonlocal total, reported, reported_at, truncated
+        if truncated:
+            return      # 已到上限：照樣讀到 EOF（樹結束後管線才會關閉），但不再收
+        if max_bytes is not None and total + len(chunk) > max_bytes:
+            chunk = chunk[:max_bytes - total]
+            truncated = True
+            tree.kill()
+        buf.add(chunk)
+        total += len(chunk)
+        if on_progress is not None and total - reported >= PROGRESS_STEP_BYTES:
+            now = time.perf_counter()
+            if now - reported_at >= PROGRESS_INTERVAL_S:
+                reported, reported_at = total, now
+                on_progress(total)
+
+    async def read(stream: asyncio.StreamReader | None, buf: _HeadAndTail) -> None:
         if stream is not None:
             while chunk := await stream.read(65536):
-                buf.add(chunk)
+                take(chunk, buf)
 
     async def feed() -> None:
         if proc.stdin is None:
@@ -199,16 +235,19 @@ async def collect(proc: asyncio.subprocess.Process, tree: "ProcessTree", timeout
     timed_out = killed_background_descendants = False
     try:
         try:
-            await asyncio.wait_for(_exited(proc), timeout)
-        except asyncio.TimeoutError:
+            async with asyncio.timeout(timeout):
+                await wait_exited(proc)
+        except TimeoutError:
             timed_out = True
+            await tree.terminate(min(0.5, TERMINATE_GRACE_S))   # 短暫寬限：讓程式把緩衝的輸出寫出來，再硬殺
         except asyncio.CancelledError:
             await tree.terminate()
             raise
         else:
             try:
-                await asyncio.wait_for(asyncio.shield(io), PIPE_CLOSE_GRACE_S)
-            except asyncio.TimeoutError:
+                async with asyncio.timeout(PIPE_CLOSE_GRACE_S):
+                    await asyncio.shield(io)
+            except TimeoutError:
                 killed_background_descendants = True
     finally:
         tree.kill()
@@ -219,7 +258,8 @@ async def collect(proc: asyncio.subprocess.Process, tree: "ProcessTree", timeout
                     await waiting()
             except (TimeoutError, OSError, ValueError):
                 pass
-    return Collected(out.value(), err.value(), proc.returncode, timed_out, killed_background_descendants)
+    return Collected(out.value(), err.value(), proc.returncode, timed_out, killed_background_descendants,
+                     truncated, total)
 
 
 def kill_tree(proc: asyncio.subprocess.Process) -> None:
@@ -401,16 +441,33 @@ def anchored_program(program: str) -> str:
     return program
 
 
-async def spawn_tree(*argv: str, **kwargs) -> tuple[asyncio.subprocess.Process, ProcessTree]:
-    group = group_kwargs()
-    if IS_WINDOWS:
-        group["creationflags"] |= _CREATE_SUSPENDED
-    proc = await asyncio.create_subprocess_exec(anchored_program(argv[0]), *argv[1:], **group, **kwargs)
+def _adopt(proc: asyncio.subprocess.Process) -> tuple[asyncio.subprocess.Process, ProcessTree]:
     try:
         return proc, ProcessTree(proc)
     except BaseException:
         kill_tree(proc)
         raise
+
+
+async def spawn_tree(*argv: str, **kwargs) -> tuple[asyncio.subprocess.Process, ProcessTree]:
+    group = group_kwargs()
+    if IS_WINDOWS:
+        group["creationflags"] |= _CREATE_SUSPENDED
+    proc = await asyncio.create_subprocess_exec(anchored_program(argv[0]), *argv[1:], **group, **kwargs)
+    return _adopt(proc)
+
+
+async def spawn_cmd_tree(shell: Shell, command: str, **kwargs) -> tuple[asyncio.subprocess.Process, ProcessTree]:
+    """Windows 的 cmd.exe 專用。exec 形式的參數會經過 list2cmdline，指令裡的引號被寫成反斜線加引號，
+    cmd 不認得這種跳脫，所以 type "<有空白的路徑>" 這類指令會壞掉（拿掉 /s 也一樣）。
+    這裡改用 Python 的 shell=True：命令列是 `<cmd> /c "<指令>"`，cmd 去掉最外層一對引號後就是原來的指令。
+    代價是不能加 /d，所以登錄檔裡設定的 AutoRun 會先執行。"""
+    group = group_kwargs()
+    if IS_WINDOWS:
+        group["creationflags"] |= _CREATE_SUSPENDED
+    executable = shell.exe if os.path.isabs(shell.exe) else None
+    proc = await asyncio.create_subprocess_shell(command, executable=executable, **group, **kwargs)
+    return _adopt(proc)
 
 
 def decode(data: bytes) -> str:

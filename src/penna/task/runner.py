@@ -147,7 +147,11 @@ class BackgroundTaskRunner:
         for rec in list(self._records.values()):
             if not rec.done:
                 self.kill(rec.id)
-        await settle(self._tasks.values())
+        try:
+            async with asyncio.timeout(1.5):
+                await settle(list(self._tasks.values()))
+        except TimeoutError:
+            pass
 
     def _require(self, task_id: str) -> TaskRecord:
         rec = self._records.get(task_id)

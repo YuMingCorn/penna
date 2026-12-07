@@ -120,16 +120,18 @@ def test_activity_row_stays_one_row_and_shows_the_request_time_whatever_the_labe
                elapsed=st.floats(0, 3600, allow_nan=False))
         def check(first, second, width, elapsed):
             screen.transcript.resize(width, 24)
+            started = clock() - elapsed
             shown = []
             for label in (first, second):
-                screen.ui.store.update(lambda s: replace(s, activity=Activity(label),
-                                                         request_started=clock() - elapsed))
+                screen.ui.store.update(lambda s: replace(s, activity=Activity(label), request_started=started))
                 text = "".join(t for _, t in screen._activity_fragments())
                 assert "\n" not in text
                 assert cells(text) <= width
                 shown.append(text)
-            times = [re.findall(r"\((\d+(?:\.\d)?s)", text) for text in shown]
-            assert all(t in ([], [fmt_elapsed(elapsed)]) for t in times)
+            # 畫面算的是 now - request_started。浮點數相減不一定剛好還原 elapsed（0.95 會變成 0.9500000000000455），
+            # 所以預期值用同一個算式
+            times = [re.findall(r"\(((?:\d+h)?(?:\d+m)?\d+(?:\.\d)?s)", text) for text in shown]
+            assert all(t in ([], [fmt_elapsed(clock() - started)]) for t in times)
 
         check()
 
@@ -173,7 +175,8 @@ async def up_with_queued_lines(queued: list[str], draft: str) -> tuple[str, int,
                 await asyncio.sleep(0.15)
             else:
                 await until(lambda: h.screen.input_area.text == queued[-1])
-            return h.screen.input_area.text, h.router.prompts.qsize(), h.router.drain_steer()
+            return h.screen.input_area.text, h.router.prompts.qsize(), [
+                str(await h.router.next_prompt()) for _ in range(h.router.prompts.qsize())]
 
 
 @props(5)

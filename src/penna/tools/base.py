@@ -46,6 +46,12 @@ class ToolContext:
     aemit: Callable[[Any], Awaitable[None]] | None = None
     child_env: ChildEnv = field(default_factory=ChildEnv)
     max_background_jobs: int = DEFAULT_BACKGROUND_JOBS
+    on_progress: Callable[[str, float | None], None] | None = None   # 由 executor 接上，送出 ToolProgress 事件
+
+    def report_progress(self, message: str, percent: float | None = None) -> None:
+        """報告執行中的進度（例如已讀了多少輸出）。沒有接收者時什麼都不做。"""
+        if self.on_progress is not None:
+            self.on_progress(message, percent)
 
     def send(self, event: Any) -> None:
         if self.emit is not None:

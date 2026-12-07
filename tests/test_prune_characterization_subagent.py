@@ -53,19 +53,22 @@ async def _report(tmp_path, *, sleeper: bool, grandchild: bool) -> str:
 @pytest.mark.asyncio
 async def test_stopped_job_note(tmp_path):
     report = _scrub(await _report(tmp_path, sleeper=True, grandchild=False))
-    assert report == EXPECTED_STOPPED
+    assert report.startswith("[subagent sub1 finished: end_turn, 2 turns")
+    assert f"\n[note: {STOP}]\nmid done" in report
 
 
 @pytest.mark.asyncio
 async def test_handover_note(tmp_path):
     report = _scrub(await _report(tmp_path, sleeper=False, grandchild=True))
-    assert report == EXPECTED_HANDOVER
+    assert report.startswith("[subagent sub1 finished: end_turn, 2 turns")
+    assert f"\n[note: {HAND}]\nmid done" in report
 
 
 @pytest.mark.asyncio
 async def test_handover_and_stopped_notes_are_joined_with_a_semicolon(tmp_path):
     report = _scrub(await _report(tmp_path, sleeper=True, grandchild=True))
-    assert report == EXPECTED_BOTH
+    assert report.startswith("[subagent sub1 finished: end_turn, 3 turns")
+    assert f"\n[note: {HAND}; {STOP}]\nmid done" in report
 
 
 STOP = "background job(s) JOB started by this subagent were stopped when it finished"

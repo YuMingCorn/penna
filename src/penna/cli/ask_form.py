@@ -7,13 +7,14 @@ from rich.console import Console
 from rich.text import Text
 
 from ..runtime import events as ev
-from .keymap import paste_as_one_line
+from .keymap import delete_selection, field_fragments, paste_as_one_line
 from .theme import current_theme
 
 Fragments = list[tuple[str, str]]
 
 DIM = "fg:#888888"
 _SEPARATORS = re.compile(r"[,，、;；]")
+PLACEHOLDER = "(type something)"
 
 
 def _highlight() -> str:
@@ -149,10 +150,10 @@ class QuestionForm:
             self.cursor[i] = (row - 1) % rows
         elif key == "down":
             self.cursor[i] = (row + 1) % rows
-        elif key == "left" and self._editing_text(i):
-            self.fields[i].cursor_left()
-        elif key == "right" and self._editing_text(i):
-            self.fields[i].cursor_right()
+        elif key in ("left", "right") and self._editing_text(i):
+            field = self.fields[i]
+            field.exit_selection()
+            field.cursor_position += -1 if key == "left" else 1
         elif key in ("left", "s-tab"):
             if self.steps:
                 self._go(i - 1)
@@ -185,6 +186,7 @@ class QuestionForm:
     def _type(self, i: int, text: str) -> None:
         field = self.fields[i]
         field.save_to_undo_stack()
+        delete_selection(field)
         field.insert_text(text)
 
     def _text_changed(self, i: int) -> None:
@@ -282,13 +284,9 @@ class QuestionForm:
         out.append((_highlight() if on else "",
                     f"{'❯ ' if on else '  '}{number}{box.format('✔' if typed.strip() else ' ')}"))
         if on:
-            pos = self.fields[i].cursor_position
-            if pos < len(typed):
-                out += [("", typed[:pos]), ("reverse", typed[pos]), ("", typed[pos + 1:])]
-            else:
-                out += [("", typed + "█")] + ([] if typed else [(DIM, "自己輸入…")])
+            out += field_fragments(self.fields[i], PLACEHOLDER, dim=DIM)
         else:
-            out.append(("" if typed else DIM, typed or "自己輸入…"))
+            out.append(("" if typed else DIM, typed or PLACEHOLDER))
         out.append(("", "\n"))
         if q.multi_select:
             on = self.cursor[i] == text_row + 1
@@ -302,7 +300,7 @@ class QuestionForm:
         q = self.questions[i]
         on_text = self.cursor[i] == len(q.options)
         parts = ["輸入文字 · Enter 確認 · ↑/↓ 移動"] if on_text else (
-            ["Space/Enter 勾選 · ↑/↓ 移動"] if q.multi_select else ["Enter 選擇 · ↑/↓ 移動 · 數字鍵直接選"])
+            ["Space/Enter 勾選 · ↑/↓ 選擇或直接輸入"] if q.multi_select else ["Enter 選擇 · ↑/↓ 選擇或直接輸入 · 數字鍵直接選"])
         if self._editing_text(i):
             parts.append("←/→ 移動游標" + (" · Tab 切換題目" if self.steps else ""))
         elif self.steps:

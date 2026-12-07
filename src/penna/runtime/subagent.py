@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import time
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from ..runtime import events as ev
@@ -9,6 +10,7 @@ from ..permission.engine import MODE_ORDER, MODES
 from ..permission.modes import normalize_mode
 from ..task.runner import TaskLimitError
 from ..tools.base import MAX_TOOL_TIMEOUT, Tool, ToolContext, ToolOutput, obj
+from ..utils.pricing import estimate_cost_usd, format_cost_usd
 
 if TYPE_CHECKING:
     from ..model.client import ModelClient
@@ -72,13 +74,40 @@ def child_excluded_tools(parent: Agent) -> set[str]:
     return set(EXCLUDED_TOOLS)
 
 
-async def _drive(child: Agent, prompt: str, can_use_tool: Any, forward: Forward | None) -> ev.Done | None:
+def _short_tokens(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def _progress_reporter(tctx: ToolContext) -> Callable[[Any], None]:
+    """把子 agent 的 TurnStart／ToolCall／Usage 轉成父工具卡上的 ToolProgress，例如「輪次 2 · 執行 Read · 1.2k tokens」。"""
+    turn, tool, tokens = 0, "", 0
+
+    def on(e: Any) -> None:
+        nonlocal turn, tool, tokens
+        if isinstance(e, ev.TurnStart):
+            turn, tool = e.turn, ""
+        elif isinstance(e, ev.ToolCall):
+            tool = e.name
+        elif isinstance(e, ev.Usage):
+            tokens += e.total_tokens
+        else:
+            return
+        parts = [f"輪次 {turn}"] + ([f"執行 {tool}"] if tool else []) + [f"{_short_tokens(tokens)} tokens"]
+        tctx.send(ev.ToolProgress(tool_call_id=tctx.tool_call_id, name="Agent", message=" · ".join(parts)))
+
+    return on
+
+
+async def _drive(child: Agent, prompt: str, can_use_tool: Any, forward: Forward | None,
+                 progress: Callable[[Any], None] | None = None) -> ev.Done | None:
     from ..runtime.loop import query
 
     done: ev.Done | None = None
     async for e in query(prompt, child, can_use_tool=can_use_tool):
         if forward is not None:
             await forward(e)
+        if progress is not None:
+            progress(e)
         if isinstance(e, ev.Done):
             done = e
     return done
@@ -99,6 +128,21 @@ def _with_stopped_jobs(note: str, stopped: list[str]) -> str:
     if not stopped:
         return note
     return _append_note(note, f"background job(s) {', '.join(stopped)} started by this subagent were stopped when it finished")
+
+
+def _metrics(child: Agent, model: str, started: float) -> dict[str, Any]:
+    """子 agent 自己（含它的子孫）的用量、費用與耗時；用來填 SubagentFinished 與回報尾註。"""
+    snap = child.scope.usage.totals()
+    prompt_t, comp_t, cached_t = snap["prompt_tokens"], snap["completion_tokens"], snap["cached_tokens"]
+    return {"tool_calls": snap["tool_calls"], "prompt_tokens": prompt_t, "completion_tokens": comp_t,
+            "cached_tokens": cached_t, "cost_usd": estimate_cost_usd(model, prompt_t, comp_t, cached_t),
+            "duration_s": round(time.perf_counter() - started, 3), "model": model}
+
+
+def _footer(name: str, stop: str, turns: int, m: dict[str, Any]) -> str:
+    return (f"[subagent {name} finished: {stop}, {turns} turns, {m['tool_calls']} tools, "
+            f"{m['prompt_tokens']} in / {m['completion_tokens']} out tokens, {format_cost_usd(m['cost_usd'])}, "
+            f"{m['duration_s']:.1f}s]")
 
 
 def _report(name: str, done: ev.Done | None, note: str) -> tuple[str, str, int, str]:
@@ -161,9 +205,12 @@ def agent_tool(max_turns: int = 50) -> Tool:
 
         jobs = parent.services.jobs
         wal = scope.session
+        model_name = str(getattr(child_model, "name", "") or "")
+        started = time.perf_counter()
         if background:
             async def job() -> str:
                 state = "failed"
+                done = None
                 try:
                     done = await _drive(child, prompt, None, None)
                     state = "completed" if done is not None and done.stop_reason == "end_turn" else "failed"
@@ -171,10 +218,14 @@ def agent_tool(max_turns: int = 50) -> Tool:
                     state = "killed"
                     raise
                 finally:
-                    wal.log("subagent_finished", name=name, stop_reason=state)
+                    m = _metrics(child, model_name, started)
+                    wal.log("subagent_finished", name=name, stop_reason=state, background=True, **m)
                     handed = runner.reassign(child.scope.task_owner, rec.owner)
                     stopped = jobs.kill_owned_by(child.scope.name)
-                text, stop, _, _ = _report(name, done, _with_stopped_jobs(_with_handover(note, handed), stopped))
+                text, stop, turns, final = _report(name, done, _with_stopped_jobs(_with_handover(note, handed), stopped))
+                tctx.send(ev.SubagentFinished(name=name, stop_reason=stop, turns=turns, result_preview=final[:200],
+                                              description=desc, background=True, **m))
+                text += "\n" + _footer(name, stop, turns, m)
                 if stop != "end_turn":
                     raise RuntimeError(text)
                 return text
@@ -204,14 +255,17 @@ def agent_tool(max_turns: int = 50) -> Tool:
                     session=child.scope.session.id)
             done = None
             try:
-                done = await _drive(child, prompt, tctx.can_use_tool, tctx.forward)
+                done = await _drive(child, prompt, tctx.can_use_tool, tctx.forward, _progress_reporter(tctx))
             finally:
-                wal.log("subagent_finished", name=name, stop_reason=done.stop_reason if done else "interrupted")
+                m = _metrics(child, model_name, started)
+                wal.log("subagent_finished", name=name, stop_reason=done.stop_reason if done else "interrupted",
+                        background=False, **m)
                 handed = runner.reassign(child.scope.task_owner, scope.task_owner)
                 stopped = jobs.kill_owned_by(child.scope.name)
         text, stop, turns, final = _report(name, done, _with_stopped_jobs(_with_handover(note, handed), stopped))
-        tctx.send(ev.SubagentFinished(name=name, stop_reason=stop, turns=turns, result_preview=final[:200]))
-        return ToolOutput(text, stop != "end_turn")
+        tctx.send(ev.SubagentFinished(name=name, stop_reason=stop, turns=turns, result_preview=final[:200],
+                                      description=desc, **m))
+        return ToolOutput(f"{text}\n{_footer(name, stop, turns, m)}", stop != "end_turn")
 
     return Tool(
         "Agent",

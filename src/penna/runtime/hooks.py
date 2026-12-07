@@ -54,6 +54,7 @@ from .limits import IO_FANOUT, bounded_gather
 from .trace import judge_scope, traced_when_in_judge_scope
 from ..context.config import ChildEnv, scrub_error_text
 from ..tools.shell import collect, decode, spawn
+from ..utils.humanize import fmt_bytes
 from ..utils.json_text import loads_untrusted
 
 HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied"]
@@ -503,6 +504,8 @@ class HookDispatcher:
         res = await collect(proc, tree, spec.timeout, data)
         if res.timed_out:
             return HookOutcome(error=f"逾時（{spec.timeout} 秒）"), None
+        if res.output_truncated:
+            return HookOutcome(error=f"輸出超過 {fmt_bytes(res.total_bytes)}，已中止"), None
         return parse_outcome(spec.event, res.returncode, decode(res.stdout), decode(res.stderr)), res.returncode
 
 

@@ -393,34 +393,36 @@ requests = st.lists(st.tuples(st.booleans(), st.lists(st.integers(0, 8), max_siz
 @given(plan=requests, card_mode=st.booleans())
 def test_request_clock_stays_fixed_through_every_label_change_until_the_request_ends(plan, card_mode):
     ticks = iter(range(1000, 100000))
-    with mock.patch.object(render.time, "monotonic", lambda: float(next(ticks))):
-        renderer = render.Renderer(Console(file=io.StringIO(), width=80, highlight=False))
-        if card_mode:
-            renderer.card_sink = lambda card_id, text: None
-        builders = event_builders()
-        n = 0
-        for begin, picks, finish in plan:
-            started = None
-            if begin:
-                renderer.begin_request()
-                started = renderer.ui_store.get().request_started
-                assert started is not None
-            for pick in picks:
-                n += 1
-                before = renderer.ui_store.get().request_started
-                renderer.handle(builders[pick](n))
-                after = renderer.ui_store.get().request_started
-                assert after == before or before is None
-                if started is not None:
-                    assert after == started
-                else:
-                    started = after
-            if finish == "done":
-                renderer.handle(ev.Done(final_text="", stop_reason="end_turn", turns=1))
+    # 每讀一次時鐘就前進一秒：計時若在換標籤時被重設，request_started 一定會變（真時鐘在 Windows 上
+    # 解析度約 15.6 ms，連續兩次常拿到同一個值，就看不出來）
+    renderer = render.Renderer(Console(file=io.StringIO(), width=80, highlight=False),
+                               clock=lambda: float(next(ticks)))
+    if card_mode:
+        renderer.card_sink = lambda card_id, text: None
+    builders = event_builders()
+    n = 0
+    for begin, picks, finish in plan:
+        started = None
+        if begin:
+            renderer.begin_request()
+            started = renderer.ui_store.get().request_started
+            assert started is not None
+        for pick in picks:
+            n += 1
+            before = renderer.ui_store.get().request_started
+            renderer.handle(builders[pick](n))
+            after = renderer.ui_store.get().request_started
+            assert after == before or before is None
+            if started is not None:
+                assert after == started
             else:
-                renderer.end_request()
-            state = renderer.ui_store.get()
-            assert state.request_started is None and state.activity is None and state.tools == ()
+                started = after
+        if finish == "done":
+            renderer.handle(ev.Done(final_text="", stop_reason="end_turn", turns=1))
+        else:
+            renderer.end_request()
+        state = renderer.ui_store.get()
+        assert state.request_started is None and state.activity is None and state.tools == ()
 
 
 bar_text = st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cc")), min_size=1, max_size=20).filter(str.strip)

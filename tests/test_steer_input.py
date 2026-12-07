@@ -121,13 +121,17 @@ async def test_a_line_typed_while_a_request_runs_reaches_drain_steer():
         router = tty_router(pipe)
         async with router.steering():
             await live(router)
-            keys(pipe, "先跑測試\r")
-            await until(lambda: router.prompts.qsize() == 1)
+            keys(pipe, "先跑測試\x1b[109;5u")               # Ctrl+M (Kitty) 立即注入
+            await until(lambda: router.steers.qsize() == 1)
             assert router.drain_steer() == ["先跑測試"]
             assert router.eof is False
-            keys(pipe, "再補一句\r")                     # 送出之後輸入框馬上又開著
-            await until(lambda: router.prompts.qsize() == 1)
+            keys(pipe, "再補一句\x1bm")                     # Alt+M 後備鍵同樣立即注入
+            await until(lambda: router.steers.qsize() == 1)
             assert router.drain_steer() == ["再補一句"]
+            keys(pipe, "排隊等這輪完\r")                    # Enter 進入排隊佇列，不中途注入
+            await until(lambda: router.prompts.qsize() == 1)
+            assert router.drain_steer() == []
+            assert await asyncio.wait_for(router.next_prompt(), 5) == "排隊等這輪完"
 
 
 @pytest.mark.asyncio
@@ -151,8 +155,8 @@ async def test_the_next_model_request_carries_what_the_user_typed_during_a_slow_
             task = asyncio.create_task(run())
             await asyncio.wait_for(gate.reached.wait(), 5)
             await live(router)
-            keys(pipe, "改用 tab 縮排\r")
-            await until(lambda: router.prompts.qsize() == 1)
+            keys(pipe, "改用 tab 縮排\x1b[109;5u")
+            await until(lambda: router.steers.qsize() == 1)
             gate.release.set()
             await asyncio.wait_for(task, 5)
 
@@ -170,7 +174,7 @@ async def test_each_queued_line_is_acknowledged_on_screen():
             await live(router)
             keys(pipe, "改用 tab\r")
             await until(lambda: "改用 tab" in shown(router))
-        assert "已排入：改用 tab" in shown(router)
+        assert "[排隊] 請求結束後送出：改用 tab" in shown(router)
 
 
 @pytest.mark.asyncio
@@ -186,8 +190,8 @@ async def test_the_acknowledgement_goes_through_the_renderer_so_it_never_sticks_
             await live(router)
             renderer.print_status(inline=True)
             keys(pipe, "改用 tab\r")
-            await until(lambda: "已排入" in buf.getvalue())
-    assert "狀態列\x1b[2K\r↳ 已排入：改用 tab\n" in buf.getvalue()
+            await until(lambda: "[排隊]" in buf.getvalue())
+    assert "狀態列\x1b[2K\r↳ [排隊] 請求結束後送出：改用 tab\n" in buf.getvalue()
 
 
 @pytest.mark.asyncio
@@ -197,13 +201,13 @@ async def test_a_slash_command_typed_mid_run_is_held_until_the_request_ends():
         router = tty_router(pipe)
         async with router.steering():
             await live(router)
-            keys(pipe, "/usage\r")
-            keys(pipe, "繼續\r")
-            await until(lambda: router.prompts.qsize() == 2)
+            keys(pipe, "/usage\x1b[109;5u")
+            keys(pipe, "繼續\x1b[109;5u")
+            await until(lambda: router.steers.qsize() == 2)
             assert router.drain_steer() == ["繼續"]
             assert router.take_held() == ["/usage"]
         out = shown(router)
-        assert "已排入指令（請求結束後執行）：/usage" in out and "已排入：繼續" in out
+        assert "已排入指令（請求結束後執行）：/usage" in out and "[立即注入] 下個回合送出：繼續" in out
 
 
 @pytest.mark.asyncio
@@ -223,9 +227,9 @@ async def test_enter_on_an_empty_line_queues_nothing_and_the_line_stays_open():
             await live(router)
             keys(pipe, "\r   \r好\r")
             await until(lambda: router.prompts.qsize() == 1)
-            assert router.drain_steer() == ["好"]
+            assert (await asyncio.wait_for(router.next_prompt(), 5)).strip() == "好"
             await until(lambda: len(opened) == 2)         # 只有送出「好」才重開一次；兩次空 Enter 沒有
-            assert "已排入" not in shown(router).replace("已排入：好", "")
+            assert "[排隊]" not in shown(router).replace("[排隊] 請求結束後送出：好", "")
 
 
 @pytest.mark.asyncio
@@ -241,7 +245,7 @@ async def test_ctrl_c_in_the_steering_line_interrupts_the_request_and_keeps_the_
             await live(router)                           # 輸入框還在（中斷後請求才會真的收掉）
             keys(pipe, "補一句\r")
             await until(lambda: router.prompts.qsize() == 1)
-            assert router.drain_steer() == ["補一句"] and router.eof is False
+            assert await asyncio.wait_for(router.next_prompt(), 5) == "補一句" and router.eof is False
 
 
 @pytest.mark.asyncio
@@ -290,7 +294,7 @@ async def test_ctrl_d_on_an_empty_steering_line_does_not_end_penna_while_a_reque
             assert router.eof is False and router.prompts.qsize() == 0
             keys(pipe, "還在\r")
             await until(lambda: router.prompts.qsize() == 1)
-            assert router.drain_steer() == ["還在"] and router.eof is False
+            assert await asyncio.wait_for(router.next_prompt(), 5) == "還在" and router.eof is False
 
 
 @pytest.mark.asyncio
@@ -441,7 +445,7 @@ async def test_a_permission_menu_arriving_mid_line_keeps_the_draft_and_the_typed
             assert router.steer_draft == "先看y"          # 草稿還在，被吞掉的可印字元也還給草稿；Enter 丟掉
             keys(pipe, "測試\r")
             await until(lambda: router.prompts.qsize() == 1)
-            assert router.drain_steer() == ["先看y測試"]
+            assert await asyncio.wait_for(router.next_prompt(), 5) == "先看y測試"
 
 
 @pytest.mark.asyncio

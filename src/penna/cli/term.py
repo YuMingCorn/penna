@@ -172,11 +172,17 @@ def replay_text(raws: Iterable[str]) -> str:
     return _CONTROL.sub("", _ESC_SEQ.sub(_fix_escape, "\r\n".join(lines) + "\r\n"))
 
 
+_SAVED_CODE_PAGES: dict[str, int] = {}
+
+
 def setup_windows_console() -> None:
     if sys.platform != "win32":
         return
     try:
         import ctypes
+        k32 = ctypes.windll.kernel32
+        if not _SAVED_CODE_PAGES:
+            _SAVED_CODE_PAGES.update(input=int(k32.GetConsoleCP()), output=int(k32.GetConsoleOutputCP()))
         ctypes.windll.kernel32.SetConsoleOutputCP(65001)
         ctypes.windll.kernel32.SetConsoleCP(65001)
     except (OSError, AttributeError):
@@ -186,3 +192,20 @@ def setup_windows_console() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except (OSError, AttributeError):
             pass
+
+
+def restore_windows_console() -> None:
+    """把主控台的輸入／輸出 code page 還原成 setup_windows_console 之前的值；可重複呼叫，非 Windows 不做事。"""
+    saved = dict(_SAVED_CODE_PAGES)
+    _SAVED_CODE_PAGES.clear()
+    if sys.platform != "win32" or not saved:
+        return
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        if saved.get("input"):
+            k32.SetConsoleCP(saved["input"])
+        if saved.get("output"):
+            k32.SetConsoleOutputCP(saved["output"])
+    except (OSError, AttributeError):
+        pass

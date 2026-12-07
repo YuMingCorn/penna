@@ -93,6 +93,7 @@ from typing import Any, AsyncIterator, Iterator, NamedTuple
 from ..context.config import scrub_error_text
 from ..utils.file_lock import file_lock
 from ..utils.json_text import dumps_utf8_safe
+from ..utils.observability import OBS_TYPE, ObservabilityLog, ResourceMonitor, sample_resources
 from ..utils.private_files import PRIVATE_DIR_MODE
 
 SCHEMA = 2
@@ -174,6 +175,30 @@ class Trace:
         self._files_known_to_exist: set[str] = set()
         self._last_messages: dict[str, tuple[list[dict[str, Any]], list[str]]] = {}
         self._output_paths: dict[tuple[str, str], str] = {}
+        self.write_errors: list[str] = []
+        self.obs = ObservabilityLog(sink=self._obs_sink)
+        self.resources = ResourceMonitor()
+
+    def _fail(self, e: BaseException) -> None:
+        msg = f"{type(e).__name__}: {e}"
+        self.failed = self.failed or msg
+        self.write_errors.append(scrub_error_text(msg))
+
+    def _obs_sink(self, record: dict[str, Any]) -> None:
+        self.record(OBS_TYPE, **record)
+
+    def lifecycle(self, stage: str, **fields: Any) -> None:
+        self.obs.lifecycle(stage, **fields)
+
+    def sample_resources(self, active_children: int = 0, active_tasks: int = 0, **fields: Any) -> dict[str, Any]:
+        return self.resources.record(self.obs, sample_resources(active_children, active_tasks), **fields)
+
+    def record_error(self, exc: BaseException, *, component: str, operation: str,
+                     state: dict[str, Any] | None = None, fatal: bool = False) -> dict[str, Any]:
+        state = dict(state or {})
+        if self.write_errors:
+            state.setdefault("trace_write_errors", list(self.write_errors))
+        return self.obs.error(exc, component=component, operation=operation, state=state, fatal=fatal)
 
     @classmethod
     def for_session(cls, session: Any) -> "Trace | None":
@@ -213,13 +238,13 @@ class Trace:
                     "python": sys.version.split()[0], "platform": _platform_label(),
                 }, default=str) + "\n", encoding="utf-8")
         except OSError as e:
-            self.failed = self.failed or f"{type(e).__name__}: {e}"
+            self._fail(e)
         try:
             ignore = self.root.parent / ".gitignore"
             if not ignore.exists():
                 ignore.write_text("# PENNA 執行紀錄（完整工具輸出），不進版本控制\n*\n", encoding="utf-8")
         except OSError as e:
-            self.failed = self.failed or f"{type(e).__name__}: {e}"
+            self._fail(e)
         self.record("process_start", pid=os.getpid(), session_file=str(session.path),
                     harness_version=_harness_version(), harness_source_sha=_source_sha())
 
@@ -232,7 +257,13 @@ class Trace:
                 stack.enter_context(file_lock(self.root / "events.lock", 2))
             except (TimeoutError, OSError):
                 pass
-            return self._append(type_, file_template, fields)
+            seq = self._append(type_, file_template, fields)
+        if type_ == "model_call":
+            usage = fields.get("usage") or {}
+            self.obs.dataflow("model", "session", "model_response", size_before=usage.get("prompt_tokens"),
+                              size_after=usage.get("completion_tokens"), agent=fields.get("agent", ""),
+                              role=fields.get("role", ""), model_seq=seq)
+        return seq
 
     def _append(self, type_: str, file_template: str, fields: dict[str, Any]) -> int:
         events = self.root / "events.jsonl"
@@ -242,7 +273,7 @@ class Trace:
                 from_offset = self._events_file_size if size > self._events_file_size else 0
                 self._seq, _, self._events_file_size = _read_from(events, from_offset, self._seq)
         except OSError as e:
-            self.failed = self.failed or f"{type(e).__name__}: {e}"
+            self._fail(e)
         self._seq += 1
         seq = self._seq
         if file_template:
@@ -253,7 +284,7 @@ class Trace:
                 f.write((line + "\n").encode("utf-8", errors="replace"))
                 self._events_file_size = f.tell()
         except (OSError, ValueError) as e:
-            self.failed = self.failed or f"{type(e).__name__}: {e}"
+            self._fail(e)
         return seq
 
     def event(self, event: Any) -> None:
@@ -276,7 +307,7 @@ class Trace:
             path.write_bytes(data)
             return True
         except (OSError, ValueError) as e:
-            self.failed = self.failed or f"{type(e).__name__}: {e}"
+            self._fail(e)
             return False
 
     def _put_once(self, rel: str, text: str) -> None:
@@ -293,6 +324,8 @@ class Trace:
         self._put(rel, text)
         path = self.root / rel
         self._remember(agent, tool_call_id, str(path))
+        self.obs.dataflow("tool", "trace", "tool_output", size_before=len(text), agent=agent, tool=tool,
+                          tool_call_id=tool_call_id, output_seq=seq)
         return path
 
     def _remember(self, agent: str, tool_call_id: str, path: str) -> None:

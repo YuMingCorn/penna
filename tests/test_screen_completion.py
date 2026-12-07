@@ -31,7 +31,8 @@ async def test_a_fuzzy_slash_query_still_finds_the_command(tmp_path):
     async with Harness(tmp_path) as h:
         h.keys("/hp")
         await until(lambda: menu(h) == ["/help"])
-        h.keys("\r")
+        # 沒用方向鍵挑時，非前綴模糊結果不主動劫持 Enter（避免 /<skill> 被換成內建指令）；方向鍵選中後按 Enter 照樣執行
+        h.keys("\x1b[B\r")
         assert await asyncio.wait_for(h.router.next_prompt(), 5) == "/help"
 
 

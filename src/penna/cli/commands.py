@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 import json
 import os
 import re
@@ -21,6 +21,7 @@ from ..cli.render import Renderer, data_table, fmt_n, kv_table, safe, section
 
 if TYPE_CHECKING:
     from ..cli.panel import ConfigRow
+    from ..context.project import ProjectContext
     from ..context.session import Session
     from ..runtime.agent import Agent
 
@@ -32,6 +33,7 @@ class App:
     renderer: Renderer
     cfg: Any = None
     input_layer: Any = None
+    slash_commands: list[tuple[str, str]] | None = None    # 上次送給輸入框補全的指令清單（含 /<skill>）
 
 
 def repetition_config(cfg: Any, base: RepetitionConfig | None = None) -> RepetitionConfig:
@@ -62,10 +64,73 @@ class Result:
 
 
 def refresh_project(app: App) -> bool:
-    if not app.agent.services.project.is_stale():
+    """說明檔、SKILL.md 或設定檔的 skillPaths 有變就重新載入專案，新的 Skill 馬上能用；只印出這次新出現的讀取問題。
+    也把內建指令加上 /<skill> 同步到輸入框的補全清單。回傳是否重新載入。"""
+    project = app.agent.services.project
+    if project is None:
         return False
-    app.agent.use_project(app.agent.services.project.reloaded())
-    return True
+    wanted = _settings_skill_paths(project)
+    stale = project.is_stale() if wanted is None else project.is_stale(skill_paths=wanted)
+    if stale:
+        fresh = project.reloaded() if wanted is None else project.reloaded(skill_paths=wanted)
+        app.agent.use_project(fresh)
+        console = getattr(app, "console", None)
+        if console is not None:
+            for err in fresh.errors:
+                if err not in project.errors:
+                    console.print(Text(f"Skill 讀取問題：{err}", style="yellow"), soft_wrap=True)
+        project = fresh
+    sync_slash_commands(app, project)
+    return stale
+
+
+def _settings_skill_paths(project: Any) -> tuple[Path, ...] | None:
+    """設定檔目前的 skillPaths（和啟動時一樣展開 ~）。設定檔讀不了或有錯時回 None：沿用專案載入時的位置，
+    不會因為一個寫到一半的設定檔就把額外的 Skill 丟掉。"""
+    workdir = getattr(project, "workdir", None)
+    if workdir is None:
+        return None
+    try:
+        settings = load_settings(workdir, getattr(project, "home", None))
+    except (OSError, ValueError):
+        return None
+    if settings.errors:
+        return None
+    return tuple(Path(p).expanduser() for p in settings.skill_paths)
+
+
+def all_slash_commands(project: ProjectContext | None) -> list[tuple[str, str]]:
+    """補全用的指令清單：內建指令，加上每個 Skill（/名稱，說明前面標 [skill]）。
+    和內建指令或別名同名的 Skill 不列，因為輸入時內建指令優先。"""
+    out = [(c.name, c.desc) for c in COMMANDS]
+    if project is None:
+        return out
+    builtin = {name.lower() for name, _ in out} | {k.lower() for k in HANDLERS} | {k.lower() for k in ALIASES}
+    for name in sorted(project.skills, key=str.casefold):
+        slash = f"/{name}"
+        if not name or any(ch.isspace() for ch in name) or slash.lower() in builtin:
+            continue
+        desc = " ".join(str(project.skills[name].description).split())
+        out.append((slash, f"[skill] {desc}"))
+    return out
+
+
+def sync_slash_commands(app: Any, project: Any) -> None:
+    """把 all_slash_commands 送給有 set_commands 的輸入元件（app.screen、app.input、輸入層與它的全螢幕畫面）。
+    清單和上次送的一樣就不送。"""
+    layer = getattr(app, "input_layer", None)
+    targets: list[Any] = []
+    for obj in (getattr(app, "screen", None), getattr(app, "input", None), layer, getattr(layer, "screen", None)):
+        if obj is not None and callable(getattr(obj, "set_commands", None)) and all(obj is not t for t in targets):
+            targets.append(obj)
+    if not targets:
+        return
+    commands = all_slash_commands(project)
+    if commands == getattr(app, "slash_commands", None):
+        return
+    for obj in targets:
+        obj.set_commands(list(commands))
+    app.slash_commands = commands
 
 
 def _masked(key: str, value: Any) -> Any:
@@ -477,7 +542,7 @@ async def cmd_mode(app: App, args: str) -> Result | None:
         if _can_prompt(app):
             from .input_layer import Choice
 
-            choices = [Choice(m, m, MODE_LABELS[m], value=m) for m in MODES]
+            choices = [Choice(str(i), m, MODE_LABELS[m], value=m) for i, m in enumerate(MODES, 1)]
             want = await _ask(app.input_layer.ask_choice, "選擇權限模式：", choices, default=app.agent.config.mode)
             if not want:
                 return Result()
@@ -492,6 +557,10 @@ async def cmd_mode(app: App, args: str) -> Result | None:
         c.print(mode_table())
         return Result()
     _set_mode(app, mode, "/mode")
+    screen = getattr(getattr(app, "input_layer", None), "screen", None)
+    invalidate = getattr(screen, "invalidate_status", None)
+    if callable(invalidate):
+        invalidate()
     c.print(f"權限模式：{app.agent.config.mode}")
 
 
@@ -568,12 +637,25 @@ async def _reprobe_node(app: App, model: Any) -> None:
 
 
 _MODEL_ADD_USAGE = ("用法：/model add <節點名稱> <位址> [模型名稱] [primary|fast|low] "
-                    "[--key-env 環境變數名稱] [--ctx 視窗tokens] [--engine 引擎] [--timeout 秒] "
-                    "[--provider openai|anthropic|gemini|codex]\n"
-                    "雲端 provider 的位址可以寫 -，表示用官方位址，例如 /model add claude - claude-haiku-5-5 --provider anthropic。\n"
+                    "[--provider openai|anthropic|gemini|codex] [--key-env 環境變數名稱] [--ctx 視窗tokens] "
+                    "[--engine 引擎] [--timeout 秒]\n"
+                    "互動模式下只打 /model add（不帶參數）會一步步問。\n"
+                    "本機範例：\n"
+                    "  Ollama：/model add ollama http://127.0.0.1:11434/v1 qwen2.5-coder:32b\n"
+                    "  vLLM / LM Studio / llama.cpp：/model add local http://127.0.0.1:8000/v1 "
+                    "Qwen/Qwen2.5-Coder-32B-Instruct primary\n"
+                    "雲端範例（位址寫 - 表示用官方端點）：\n"
+                    "  Anthropic：/model add claude - claude-sonnet-4-5 --provider anthropic --key-env ANTHROPIC_API_KEY\n"
+                    "  Gemini：/model add gemini - gemini-2.5-pro --provider gemini --key-env GEMINI_API_KEY\n"
+                    "  OpenAI：/model add openai - gpt-5 --provider codex --key-env OPENAI_API_KEY\n"
                     "API key 請放在環境變數，用 --key-env 指給節點（金鑰不會寫進設定檔）；"
                     "雲端 provider 沒給 --key-env 時讀它慣用的變數，例如 ANTHROPIC_API_KEY。")
 _ENV_NAME_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+
+
+def _valid_env_name(value: str) -> bool:
+    """是環境變數的名稱，不是金鑰本身：全大寫，或是目前已經設定的變數（小寫名稱）。"""
+    return bool(_ENV_NAME_RX.fullmatch(value)) and (value == value.upper() or value in os.environ)
 
 
 def _parse_tokens(raw: str) -> int | None:
@@ -607,7 +689,7 @@ def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
             value, i = tokens[i], i + 1
         key = flags[flag]
         if key == "api_key_env":
-            if not _ENV_NAME_RX.fullmatch(value) or (value != value.upper() and value not in os.environ):
+            if not _valid_env_name(value):
                 return [], {}, "--key-env 要填環境變數的名稱（例如 OPENAI_API_KEY），不是金鑰本身。"
             opts[key] = value
         elif key == "context_tokens":
@@ -636,56 +718,340 @@ def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
     return positional, opts, ""
 
 
+def _print_model_table(app: App) -> None:
+    from ..context.config import LOCAL_PROVIDER
+    from ..model.pool import VALID_ROLES
+
+    pool, c = app.agent.services.model_pool, app.console
+    rows = []
+    any_cloud = any(n.provider != LOCAL_PROVIDER for n in pool.configs.values())      # 有雲端節點才多一欄供應商
+    for nname, ncfg in pool.configs.items():
+        m = pool.models[nname]
+        roles = [r for r in VALID_ROLES if pool.role_node_name(r) == nname]
+        cloud = ncfg.provider != LOCAL_PROVIDER
+        rows.append([
+            nname,
+            *([ncfg.provider] if any_cloud else []),
+            "—" if cloud else _engine_cell(m, ncfg.engine),
+            ncfg.tier,
+            m.name or "(自動)",
+            mask_url_password(m.base_url),
+            ", ".join(roles) or "—",
+            pool.circuit_label(nname),
+        ])
+    headers = ["節點", *(["供應商"] if any_cloud else []), "引擎", "層級", "模型", "位址", "角色", "狀態"]
+    c.print(section(c, "模型節點與角色分流", data_table(headers, rows, align="left")))
+    c.print(Text("用法：/model <節點或模型> | /model use <節點或模型> | /model test [節點] | "
+                 "/model add（互動模式不帶參數會一步步問）| /model add <名稱> <位址> [模型] [層級] "
+                 "[--provider openai|anthropic|gemini|codex] [--key-env 變數] [--ctx N] [--engine 名稱] "
+                 "[--timeout 秒] | /model remove <節點> | /model route <角色> <節點>", style="dim"))
+
+
+async def _probe_nodes(app: App, names: list[str]) -> Result:
+    """/model test（或 probe）：不給名稱就探測全部節點，給了名稱只探測那幾個。"""
+    pool, c = app.agent.services.model_pool, app.console
+    unknown = [n for n in names if n not in pool.models]
+    if unknown:
+        c.print(Text(f"找不到節點 {unknown[0]!r}；用 /model list 看有哪些節點", style="red"))
+        return Result(error=True)
+    if names:
+        found = {}
+        for nname in names:
+            refresh = getattr(pool.models[nname], "refresh_probe", None)
+            if refresh is not None:
+                found[nname] = await refresh()
+    else:
+        found = await pool.probe_all()
+    rows = []
+    for nname, info in found.items():
+        status = f"OK ({info.latency_ms:.0f}ms)" if info.healthy else f"ERR: {info.error[:40]}"
+        ctx_s = f"{info.context_tokens:,}" if info.context_tokens else "—"
+        models_s = ", ".join(info.models[:3]) + ("…" if len(info.models) > 3 else "")
+        rows.append([nname, info.dialect, pool.configs[nname].tier, ctx_s, models_s or "(無)", status])
+    c.print(section(c, "節點健康與引擎探測",
+                    data_table(["節點", "引擎", "層級", "視窗", "可用模型", "狀態"], rows, align="left")))
+    return Result()
+
+
+async def _register_node(app: App, path: Path, ncfg: Any) -> None:
+    """指令列與引導式 /model add 共用：加進模型池、重新綁定用到它的角色、寫進本機設定檔、印出確認並重新探測。"""
+    from ..context.settings import save_local_node
+
+    pool, c = app.agent.services.model_pool, app.console
+    nname = ncfg.name
+    warned = len(pool.warnings)
+    pool.add_node(ncfg)
+    for warning in pool.warnings[warned:]:
+        c.print(Text(warning, style="yellow"), soft_wrap=True)
+    if pool.role_node_name("lead") == nname:
+        app.agent.scope.model = pool.for_role("lead")
+    if pool.role_node_name("classifier") == nname and app.agent.services.permissions.classifier is not None:
+        app.agent.services.permissions.classifier.model = pool.for_role("classifier")
+    saved = save_local_node(path, nname, pool.configs[nname].to_dict())
+    note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
+    key_note = f"，API key 讀自環境變數 {ncfg.api_key_env}" if ncfg.api_key_env else ""
+    shown = mask_url_password(pool.configs[nname].base_url or pool.models[nname].base_url)   # 雲端官方端點：設定是空的
+    c.print(Text(f"已新增節點 {nname} → {shown} [{ncfg.tier}]{key_note} {note}", style="green"))
+    await _reprobe_node(app, pool.models[nname])
+
+
+def _drop_local_node(path: Path, name: str) -> bool:
+    """從本機設定檔拿掉 models.nodes 裡的這個節點；回傳檔案裡原本是否有它。"""
+    from ..context.settings import LOCAL_SETTINGS_LOCK_SECONDS
+    from ..utils.file_lock import file_lock
+    from ..utils.temp_files import sibling_temp
+
+    if not path.is_file():
+        return False
+    try:
+        with file_lock(path.with_name(f"{path.name}.lock"), LOCAL_SETTINGS_LOCK_SECONDS):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
+            except (ValueError, RecursionError):
+                return False
+            models = data.get("models") if isinstance(data, dict) else None
+            nodes = models.get("nodes") if isinstance(models, dict) else None
+            if not isinstance(nodes, dict) or name not in nodes:
+                return False
+            del nodes[name]
+            tmp = sibling_temp(path.parent, ".tmp")
+            try:
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", errors="replace")
+                os.replace(tmp, path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+    except OSError:
+        return False
+    return True
+
+
+def _remove_node(app: App, path: Path, args: list[str]) -> Result:
+    from ..model.pool import VALID_ROLES
+
+    pool, c = app.agent.services.model_pool, app.console
+    if len(args) != 1:
+        c.print(Text("用法：/model remove <節點名稱>（/model list 看有哪些節點）", style="yellow"))
+        return Result()
+    name = args[0]
+    if name not in pool.configs:
+        c.print(Text(f"找不到節點 {name!r}；用 /model list 看有哪些節點", style="red"))
+        return Result(error=True)
+    roles = [r for r in VALID_ROLES if pool.role_node_name(r) == name]
+    if name == "default" or roles:
+        why = "這是預設節點" if name == "default" else f"角色 {'、'.join(roles)} 正在用它"
+        c.print(Text(f"沒有移除 {name}：{why}。先用 /model route <角色> <其他節點> 把角色換走。", style="yellow"))
+        return Result(error=True)
+    pool.configs.pop(name, None)
+    pool.models.pop(name, None)
+    pool.wire()
+    if _drop_local_node(path, name):
+        note = f"（已從 {path.name} 移除）"
+    else:
+        note = "（本機設定檔裡沒有它；若寫在其他設定檔，下次啟動還會出現）"
+    c.print(Text(f"已移除節點 {name}{note}", style="green"))
+    return Result()
+
+
+_ADD_KEYS_HINT = "↑↓ 選擇 · Enter 確認 · Esc 取消"
+_OFFICIAL_ENDPOINT = "(官方端點)"
+_ASK_ATTEMPTS = 3
+
+
+@dataclass(frozen=True)
+class _NodePreset:
+    key: str
+    label: str
+    note: str
+    provider: str
+    cloud: bool
+    url: str            # 本機類型的預設位址；雲端是空字串（官方端點）；自訂類型也是空字串（一定要輸入）
+    key_env: str
+    example: str
+    default_name: str
+
+
+_NODE_PRESETS = (
+    _NodePreset("ollama", "Local (Ollama)", "本機 Ollama，預設埠 11434", "openai", False,
+                "http://127.0.0.1:11434/v1", "", "qwen2.5-coder:32b", "ollama"),
+    _NodePreset("vllm", "Local (vLLM / LM Studio / llama.cpp)", "本機 OpenAI 相容伺服器，預設埠 8000", "openai", False,
+                "http://127.0.0.1:8000/v1", "", "Qwen/Qwen2.5-Coder-32B-Instruct", "local"),
+    _NodePreset("anthropic", "Anthropic (Claude)", "官方 API；金鑰讀自環境變數", "anthropic", True,
+                "", "ANTHROPIC_API_KEY", "claude-sonnet-4-5", "claude"),
+    _NodePreset("gemini", "Google Gemini", "官方 API；金鑰讀自環境變數", "gemini", True,
+                "", "GEMINI_API_KEY", "gemini-2.5-pro", "gemini"),
+    _NodePreset("openai", "OpenAI / Codex", "官方 API（Responses）；金鑰讀自環境變數", "codex", True,
+                "", "OPENAI_API_KEY", "gpt-5", "openai"),
+    _NodePreset("custom", "Other OpenAI-compatible URL", "自己輸入位址，例如區網主機或其他 OpenAI 相容服務", "openai", False,
+                "", "", "", "custom"),
+)
+_TIER_CHOICES = (("primary", "主模型"), ("fast", "快速模型"), ("low", "輕量備用"))
+
+
+class _AddCancelled(Exception):
+    """引導式 /model add 裡按了 Esc（或輸入已經結束）。"""
+
+
+async def _ask_step(ask: Any, prompt: str, *args: Any, **kwargs: Any) -> str:
+    try:
+        answer = await ask(prompt, *args, **kwargs)
+    except EOFError as exc:
+        raise _AddCancelled from exc
+    return str(answer or "").strip()
+
+
+async def _ask_node_name(app: App, preset: _NodePreset) -> str:
+    pool, c, layer = app.agent.services.model_pool, app.console, app.input_layer
+    default, n = preset.default_name, 2
+    while default in pool.configs:
+        default, n = f"{preset.default_name}-{n}", n + 1
+    for _ in range(_ASK_ATTEMPTS):
+        name = await _ask_step(layer.ask_text, f"輸入節點名稱（Enter 套用預設 {default}，Esc 取消）",
+                               default=default) or default
+        if not any(ch.isspace() or ch == ":" for ch in name):
+            return name
+        c.print(Text("節點名稱不能有空白或冒號，請再輸入一次。", style="yellow"))
+    raise _AddCancelled
+
+
+async def _ask_node_url(app: App, preset: _NodePreset) -> str:
+    """雲端預設是官方端點（回傳空字串，使用者不必知道 - 的寫法）；本機預設是類型的位址；自訂類型一定要輸入位址。"""
+    c, layer = app.console, app.input_layer
+    if preset.cloud:
+        raw = await _ask_step(layer.ask_text, "服務位址（Enter 使用官方端點；要自訂就輸入位址，Esc 取消）",
+                              default=_OFFICIAL_ENDPOINT)
+        return "" if raw in ("", "-", _OFFICIAL_ENDPOINT) else raw
+    if preset.url:
+        raw = await _ask_step(layer.ask_text, f"服務位址（Enter 套用預設 {preset.url}，Esc 取消）", default=preset.url)
+        return preset.url if raw in ("", "-") else raw
+    for _ in range(_ASK_ATTEMPTS):
+        raw = await _ask_step(layer.ask_text, "服務位址（OpenAI 相容的端點，例如 http://192.168.1.20:8000/v1；Esc 取消）",
+                              default="")
+        if raw and raw != "-":
+            return raw
+        c.print(Text("這個類型一定要填服務位址。", style="yellow"))
+    raise _AddCancelled
+
+
+async def _ask_key_env(app: App, preset: _NodePreset) -> str:
+    """雲端一定問（預設是慣用的變數）；自訂位址可以留空；本機伺服器不問。只收變數名稱，貼上金鑰會被擋下，也不會顯示。"""
+    if not preset.cloud and preset.key != "custom":
+        return ""
+    c, layer = app.console, app.input_layer
+    if preset.cloud:
+        prompt = (f"API key 的環境變數名稱（Enter 套用預設 {preset.key_env}，Esc 取消）。"
+                  "penna 每次從這個環境變數讀金鑰，不會把金鑰寫進設定檔")
+    else:
+        prompt = ("API key 的環境變數名稱（服務不需要金鑰就留空，Esc 取消）。"
+                  "penna 從這個環境變數讀金鑰，不會把金鑰寫進設定檔")
+    for _ in range(_ASK_ATTEMPTS):
+        raw = await _ask_step(layer.ask_text, prompt, default=preset.key_env)
+        if not raw:
+            return preset.key_env
+        if _valid_env_name(raw):
+            return raw
+        c.print(Text("要填環境變數的名稱（例如 OPENAI_API_KEY），不是金鑰本身。", style="yellow"))
+    raise _AddCancelled
+
+
+async def _ask_window(app: App) -> int:
+    c, layer = app.console, app.input_layer
+    for _ in range(_ASK_ATTEMPTS):
+        raw = await _ask_step(layer.ask_text, "上下文視窗 tokens（64000 / 128000 / 256000，留空自動偵測；Esc 取消）",
+                              default="")
+        if not raw:
+            return 0
+        tokens = _parse_tokens(raw.replace(",", "").replace("_", ""))
+        if tokens is not None:
+            return tokens
+        c.print(Text("上下文視窗要填 1024 以上的 tokens 數（例如 128000 或 128k）。", style="yellow"))
+    raise _AddCancelled
+
+
+async def _guided_model_add(app: App, path: Path) -> None:
+    """不帶參數的 /model add：一步步問類型、名稱、位址、模型、層級，雲端再問金鑰的環境變數，最後問上下文視窗。
+    預覽之後走和指令列同一條路新增（_register_node）。任何一步按 Esc 都會取消，什麼都不寫。"""
+    from ..model.pool import ModelNodeConfig, node_base_url, provider_default
+    from .input_layer import Choice
+
+    c, layer = app.console, app.input_layer
+    pool = app.agent.services.model_pool
+    c.print(Text("新增模型節點：每一步按 Enter 套用預設值，按 Esc 取消。", style="dim"))
+    try:
+        key = await _ask_step(layer.ask_choice, f"選擇類型（{_ADD_KEYS_HINT}）",
+                              [Choice(p.key, p.label, p.note) for p in _NODE_PRESETS], default=_NODE_PRESETS[0].key)
+        preset = next((p for p in _NODE_PRESETS if p.key == key), None)
+        if preset is None:
+            raise _AddCancelled
+        name = await _ask_node_name(app, preset)
+        url = await _ask_node_url(app, preset)
+        example = f"例如 {preset.example}，" if preset.example else ""
+        hint = (f"留空用預設模型 {provider_default(preset.provider, 'default_model')}" if preset.cloud
+                else "留空自動偵測")
+        model = await _ask_step(layer.ask_text, f"模型名稱（{example}{hint}）", default="")
+        tier = await _ask_step(layer.ask_choice, f"層級（{_ADD_KEYS_HINT}）",
+                               [Choice(t, t, d) for t, d in _TIER_CHOICES], default="fast")
+        if tier not in {t for t, _ in _TIER_CHOICES}:
+            raise _AddCancelled
+        key_env = await _ask_key_env(app, preset)
+        window = await _ask_window(app)
+        shown = mask_url_password(node_base_url(preset.provider, url))
+        rows = [
+            ("類型", preset.label),
+            ("名稱", name + ("（會取代現有的同名節點）" if name in pool.configs else "")),
+            ("位址", shown + ("（官方端點）" if preset.cloud and not url else "")),
+            ("模型", model or ("供應商的預設模型" if preset.cloud else "自動偵測")),
+            ("層級", tier),
+            ("API key", f"每次從環境變數 {key_env} 讀取，設定檔只記變數名稱" if key_env else "不需要"),
+            ("上下文視窗", f"{window:,} tokens" if window else "自動偵測"),
+        ]
+        c.print(Text("即將新增的模型節點：", style="bold"))
+        for label, value in rows:
+            c.print(Text(f"  {label}：{value}"), soft_wrap=True)
+        confirm = await _ask_step(layer.ask_choice, f"確認新增？（{_ADD_KEYS_HINT}）",
+                                  [Choice("yes", "新增", f"寫入 {path.name}"), Choice("no", "取消", "什麼都不寫")],
+                                  default="yes")
+        if confirm != "yes":
+            raise _AddCancelled
+    except _AddCancelled:
+        c.print(Text("已取消新增模型", style="yellow"))
+        return
+    opts: dict[str, Any] = {"provider": preset.provider}
+    if key_env:
+        opts["api_key_env"] = key_env
+    if window:
+        opts["context_tokens"] = window
+    await _register_node(app, path, ModelNodeConfig(name=name, base_url=url, model=model, tier=tier, **opts))
+    c.print(Text(f"要讓主模型改用這個節點：/model use {name}；指定給某個角色：/model route <角色> {name}", style="dim"))
+
+
 @command("/model", "[名稱]", "顯示或切換模型", "config")
 async def cmd_model(app: App, args: str) -> Result | None:
     from ..context.config import LOCAL_PROVIDER
     from ..model.pool import ModelNodeConfig, VALID_ROLES
-    from ..context.settings import local_settings_path, save_local_node, save_local_routing
+    from ..context.settings import local_settings_path, save_local_routing
 
     raw = args.strip()
     pool = app.agent.services.model_pool
     c = app.console
     path = app.agent.services.permissions.local_settings or local_settings_path(app.agent.scope.workdir)
-
-    if not raw:
-        rows = []
-        any_cloud = any(n.provider != LOCAL_PROVIDER for n in pool.configs.values())      # 有雲端節點才多一欄供應商
-        for nname, ncfg in pool.configs.items():
-            m = pool.models[nname]
-            roles = [r for r in VALID_ROLES if pool.role_node_name(r) == nname]
-            cloud = ncfg.provider != LOCAL_PROVIDER
-            rows.append([
-                nname,
-                *([ncfg.provider] if any_cloud else []),
-                "—" if cloud else _engine_cell(m, ncfg.engine),
-                ncfg.tier,
-                m.name or "(自動)",
-                mask_url_password(m.base_url),
-                ", ".join(roles) or "—",
-                pool.circuit_label(nname),
-            ])
-        headers = ["節點", *(["供應商"] if any_cloud else []), "引擎", "層級", "模型", "位址", "角色", "狀態"]
-        c.print(section(c, "模型節點與角色分流", data_table(headers, rows, align="left")))
-        c.print(Text("用法：/model <節點或模型> | /model probe | /model add <名稱> <位址> [模型] [層級] "
-                     "[--key-env 變數] [--ctx N] [--engine 名稱] [--timeout 秒] | "
-                     "/model route <角色> <節點>", style="dim"))
-        return Result()
-
     parts = raw.split()
-    sub = parts[0].lower()
+    sub = parts[0].lower() if parts else ""
 
-    if sub == "probe":
-        rows = []
-        for nname, info in (await pool.probe_all()).items():
-            status = f"OK ({info.latency_ms:.0f}ms)" if info.healthy else f"ERR: {info.error[:40]}"
-            ctx_s = f"{info.context_tokens:,}" if info.context_tokens else "—"
-            models_s = ", ".join(info.models[:3]) + ("…" if len(info.models) > 3 else "")
-            rows.append([nname, info.dialect, pool.configs[nname].tier, ctx_s, models_s or "(無)", status])
-        c.print(section(c, "節點健康與引擎探測",
-                        data_table(["節點", "引擎", "層級", "視窗", "可用模型", "狀態"], rows, align="left")))
+    if sub in ("", "list"):
+        _print_model_table(app)
         return Result()
+
+    if sub in ("probe", "test"):
+        return await _probe_nodes(app, parts[1:])
 
     if sub == "add":
+        if len(parts) == 1:
+            if _can_prompt(app):
+                await _guided_model_add(app, path)
+            else:
+                c.print(Text(_MODEL_ADD_USAGE, style="yellow"))
+            return Result()
         positional, opts, bad = _parse_model_add(parts[1:])
         if bad:
             c.print(Text(bad, style="yellow"))
@@ -701,21 +1067,17 @@ async def cmd_model(app: App, args: str) -> Result | None:
             nurl = ""
         nmodel = positional[2] if len(positional) >= 3 else ""
         ntier = positional[3] if len(positional) >= 4 else "fast"
-        ncfg = ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier, **opts)
-        warned = len(pool.warnings)
-        pool.add_node(ncfg)
-        for warning in pool.warnings[warned:]:
-            c.print(Text(warning, style="yellow"), soft_wrap=True)
-        if pool.role_node_name("lead") == nname:
-            app.agent.scope.model = pool.for_role("lead")
-        if pool.role_node_name("classifier") == nname and app.agent.services.permissions.classifier is not None:
-            app.agent.services.permissions.classifier.model = pool.for_role("classifier")
-        saved = save_local_node(path, nname, pool.configs[nname].to_dict())
-        note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
-        key_note = f"，API key 讀自環境變數 {ncfg.api_key_env}" if ncfg.api_key_env else ""
-        c.print(Text(f"已新增節點 {nname} → {mask_url_password(pool.configs[nname].base_url)} [{ntier}]{key_note} {note}", style="green"))
-        await _reprobe_node(app, pool.models[nname])
+        await _register_node(app, path, ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier, **opts))
         return Result()
+
+    if sub == "remove":
+        return _remove_node(app, path, parts[1:])
+
+    if sub == "use":
+        if len(parts) < 2:
+            c.print(Text("用法：/model use <節點或模型>（例如 /model use ollama；/model list 看有哪些節點）", style="yellow"))
+            return Result()
+        raw = raw.split(None, 1)[1].strip()
 
     if sub == "route":
         if len(parts) != 3 or parts[1] not in VALID_ROLES:
@@ -859,6 +1221,7 @@ def cmd_context(app: App, args: str) -> Result | None:
     from ..context.compact import estimate_text, estimate_tokens
     from .views import context_grid, context_parts, effective_window, window_fact
 
+    refresh_project(app)
     agent, session, c = app.agent, app.agent.scope.session, app.console
     window = effective_window(agent, app.cfg)
     grid = context_grid(c, context_parts(agent), window, agent.effective_compaction().summarize_at if window else 0)
@@ -1024,6 +1387,7 @@ def _skills_remove(app: App, rest: str) -> Result:
 @command("/skills", "[名稱|add|remove]", "列出 Skill 的來源、可用狀態與使用次數；給名稱則顯示內容；add/remove 安裝或移除",
          "info")
 def cmd_skills(app: App, args: str) -> Result | None:
+    refresh_project(app)
     c, p = app.console, app.agent.services.project
     verb, _, rest = args.strip().partition(" ")
     if verb in ("add", "remove") and p is not None:
@@ -1594,40 +1958,77 @@ def cmd_rewind(app: App, args: str) -> Result | None:
 COMMANDS.sort(key=lambda c: _GROUP_ORDER.get(c.group, 99))
 
 
-def skill_command_prompt(line: str, project: Any, session: Session) -> str | None:
+def _unmet_warning(name: str, unmet: list[str]) -> str:
+    tools: list[str] = []
+    bits: list[str] = []
+    for item in unmet:
+        kind, _, value = item.partition(":")
+        if kind == "requires-tools":
+            tools.append(value.strip())
+        elif kind == "platforms":
+            bits.append(f"只適用 {value.strip()} 平台")
+        else:
+            bits.append(item)
+    if tools:
+        bits.insert(0, "缺少工具 " + "、".join(tools))
+    return f"Skill「{name}」的條件目前不符（{'；'.join(bits)}）；仍照你的指令載入，需要這些條件的步驟可能做不到。"
+
+
+def skill_command_prompt(line: str, project: Any, session: Session, *, tool_names: Iterable[str] | None = None,
+                         notify: Callable[[str], None] | None = None) -> str | None:
+    """「/名稱 參數」載入同名 Skill，回傳要送給模型的訊息；不是 Skill 時回 None。
+    專案過期（Skill 剛新增、修改或刪除）就先重新讀一次，-p 和其他直接呼叫的路徑也看得到新的 Skill。
+    Skill 的條件（平台、所需工具）不符時照樣載入，但用 notify 提醒使用者，訊息裡也告訴模型。"""
     parts = line.strip().split(None, 1)
     head, rest = (parts + ["", ""])[:2]
     if project is None or len(head) < 2 or not head.startswith("/"):
         return None
     if ALIASES.get(head.lower(), head.lower()) in HANDLERS:
         return None
+    if project.is_stale():
+        project = project.reloaded()
     skill = project.find_skill(head[1:])
     if skill is None:
         return None
-    from ..context.project import skill_command_message
+    from ..context.project import skill_command_message, skill_unmet
     from ..runtime import events as ev
 
-    message = skill_command_message(skill, head, rest.strip())
+    unmet = skill_unmet(skill, tool_names=None if tool_names is None else list(tool_names))
+    if unmet and notify is not None:
+        notify(_unmet_warning(skill.name, unmet))
+    message = skill_command_message(skill, head, rest.strip(), unmet)
     project.record_skill_use(skill, via="slash")
     session.record(ev.SkillLoaded(name=skill.name, source=skill.source, path=str(skill.path), via="slash"))
     return message
 
 
 async def dispatch(line: str, app: App) -> Result:
+    refresh_project(app)
     cmd, _, rest = line.partition(" ")
     cmd = ALIASES.get(cmd.lower(), cmd.lower())
+    trace = getattr(app.agent.scope.session, "trace", None)
     fn = HANDLERS.get(cmd)
     if fn is None:
         try:
-            prompt = skill_command_prompt(line, app.agent.services.project, app.agent.scope.session)
+            prompt = skill_command_prompt(
+                line, app.agent.services.project, app.agent.scope.session, tool_names=app.agent.scope.tools.names(),
+                notify=lambda msg: app.console.print(Text(msg, style="yellow"), soft_wrap=True))
         except OSError as e:
             app.console.print(Text(f"無法讀取 skill：{e}", style="red"))
             return Result()
         if prompt:
+            if trace is not None:
+                trace.obs.path_checkpoint("command", "skill_slash", "cli", command=cmd)
             return Result(run_prompt=prompt)
         app.console.print(Text(f"未知指令 {cmd}，/help 看說明", style="red"))
         return Result()
-    out = fn(app, rest)
-    if hasattr(out, "__await__"):
-        out = await out
+    if trace is not None:
+        with trace.obs.span("command", "cli", command=cmd):
+            out = fn(app, rest)
+            if hasattr(out, "__await__"):
+                out = await out
+    else:
+        out = fn(app, rest)
+        if hasattr(out, "__await__"):
+            out = await out
     return Result() if out is None else out

@@ -86,10 +86,12 @@ async def test_waiting_lines_show_right_above_the_input_in_order_and_vanish_when
         assert input_row(h) == idle_input_row                               # 輸入框沒有動
         assert rows[input_row(h) - 2:input_row(h)] == preview(h)            # 預覽緊貼在輸入框上方
 
-        assert h.router.drain_steer() == ["先跑測試", "再看 README"]          # 送出的順序就是畫面上的順序
+        assert h.router.drain_steer() == []                                 # Enter 排隊：不中途注入
+        assert await asyncio.wait_for(h.router.next_prompt(), 5) == "先跑測試"
+        assert await asyncio.wait_for(h.router.next_prompt(), 5) == "再看 README"
         await until(lambda: preview(h) == [])
         assert set(rendered_rows(h)[input_row(h) - 1]) == {"─"}             # 空的時候不佔列：輸入框上面直接是分隔線
-        assert "Enter 排隊" in rendered_rows(h)[input_row(h) + 1]            # 執行中的操作提示在輸入框下面
+        assert "Enter 排隊等待" in rendered_rows(h)[input_row(h) + 1]        # 執行中的操作提示在輸入框下面
 
 
 @pytest.mark.asyncio
@@ -98,7 +100,7 @@ async def test_more_than_two_waiting_lines_collapse_into_a_count(tmp_path):
         await submit(h, "一", "二", "三", "四")
         await until(lambda: len(preview(h)) == 3)
         assert preview(h) == ["↳ 待送：一", "↳ 待送：二", "↳ +2 則待送"]
-        assert h.router.drain_steer() == ["一", "二", "三", "四"]
+        assert [await asyncio.wait_for(h.router.next_prompt(), 5) for _ in range(4)] == ["一", "二", "三", "四"]
 
 
 @pytest.mark.asyncio
@@ -133,10 +135,10 @@ async def test_up_on_an_empty_input_takes_back_only_the_newest_line(tmp_path):
         await until(lambda: h.screen.input_area.text == "丙")
         assert h.screen.input_area.buffer.cursor_position == 1               # 游標在最後
         assert h.router.prompts.qsize() == 2
-        assert h.router.drain_steer() == ["甲", "乙"]                         # 取回的那一行不會再被送出
+        assert [await asyncio.wait_for(h.router.next_prompt(), 5) for _ in range(2)] == ["甲", "乙"]
         await until(lambda: preview(h) == [])
         await asyncio.sleep(0.05)
-        assert transcript_text(h.screen).strip() == ""                       # 排著的行沒進過對話紀錄，取回也沒有任何說明或痕跡
+        assert "丙" not in transcript_text(h.screen)                         # 取回的那一行不會被送出或回顯
 
 
 @pytest.mark.asyncio
@@ -147,7 +149,7 @@ async def test_up_with_text_in_the_input_leaves_the_queue_alone(tmp_path):
         await until(lambda: h.screen.input_area.text == "草稿")
         h.keys(UP)
         await asyncio.sleep(0.1)
-        assert h.router.prompts.qsize() == 1 and h.router.drain_steer() == ["排著的"]
+        assert h.router.prompts.qsize() == 1 and await asyncio.wait_for(h.router.next_prompt(), 5) == "排著的"
 
 
 @pytest.mark.asyncio
@@ -175,9 +177,12 @@ async def test_up_belongs_to_an_open_question(tmp_path):
 @pytest.mark.asyncio
 async def test_slash_commands_are_listed_as_to_run_and_are_not_taken_back_once_held(tmp_path):
     async with Harness(tmp_path) as h:
-        await submit(h, "/usage", "改成 B")
+        running(h)
+        h.keys("/usage\x1b[109;5u")
+        h.keys("改成 B\x1b[109;5u")
+        await until(lambda: h.router.steers.qsize() == 2)
         await until(lambda: len(preview(h)) == 2)
-        assert preview(h) == ["↳ 待送：改成 B", "↳ 待執行：/usage"]             # 指令在請求結束後才跑，排在注入的行後面
+        assert preview(h) == ["↳ 待送：[立即注入] 改成 B", "↳ 待執行：/usage"]
 
         assert h.router.drain_steer() == ["改成 B"]                           # 指令收進 _held，等請求結束
         await until(lambda: preview(h) == ["↳ 待執行：/usage"])
@@ -194,7 +199,7 @@ def test_taking_back_keeps_the_end_of_input_marker_so_the_main_loop_still_ends()
     router.prompts.put_nowait(None)                                          # Ctrl-D
     assert router.waiting() == (["甲", "乙"], [])
     assert router.take_back() == "乙"
-    assert router.drain_steer() == ["甲"]
+    assert router.prompts.get_nowait() == "甲"
     assert router.prompts.qsize() == 1 and router.prompts.get_nowait() is None
     assert router.take_back() is None
 
@@ -233,7 +238,7 @@ async def test_up_takes_back_the_last_waiting_line_not_a_slash_command_still_in_
         assert preview(h) == ["↳ 待送：改成 B", "↳ 待執行：/usage", "↳ +1 則待送"]
         h.keys(UP)
         await until(lambda: h.screen.input_area.text == "改成 B")             # 預覽裡最後一則「待送」，不是最後打的 /mode plan
-        assert h.router.drain_steer() == [] and h.router.take_held() == ["/usage", "/mode plan"]
+        assert [await asyncio.wait_for(h.router.next_prompt(), 5) for _ in range(2)] == ["/usage", "/mode plan"]
 
 
 # ---- 排著的行什麼時候進對話紀錄 ----
@@ -245,10 +250,11 @@ def echoes(h: Harness, line: str) -> int:
 @pytest.mark.asyncio
 async def test_a_line_typed_while_a_request_runs_is_in_the_preview_and_not_in_the_transcript(tmp_path):
     async with Harness(tmp_path) as h:
-        await submit(h, "先跑測試")
-        await until(lambda: preview(h) == ["↳ 待送：先跑測試"])
+        running(h)
+        h.keys("先跑測試\x1b[109;5u")
+        await until(lambda: preview(h) == ["↳ 待送：[立即注入] 先跑測試"])
         assert "先跑測試" not in transcript_text(h.screen)                  # 還沒送出，不能看起來像送出了
-        h.router.drain_steer()                                              # 注入由 Renderer 的「已注入你的中途指示」記錄（見下面的啟動流程測試）
+        h.router.drain_steer()                                              # 注入由 Renderer 的「已注入你的中途指示」記錄
         await until(lambda: preview(h) == [])
         assert "先跑測試" not in transcript_text(h.screen)
 
@@ -287,7 +293,10 @@ async def test_a_waiting_slash_command_is_echoed_when_it_is_taken_as_the_next_pr
 @pytest.mark.asyncio
 async def test_a_held_slash_command_is_echoed_when_it_runs_not_when_it_is_held(tmp_path):
     async with Harness(tmp_path) as h:
-        await submit(h, "/usage", "改成 B")
+        running(h)
+        h.keys("/usage\x1b[109;5u")
+        h.keys("改成 B\x1b[109;5u")
+        await until(lambda: h.router.steers.qsize() == 2)
         assert h.router.drain_steer() == ["改成 B"]                          # 指令收進 _held
         assert echoes(h, "/usage") == 0
         (held,) = h.router.take_held()
@@ -367,7 +376,7 @@ def typed_during_the_first_request(work, monkeypatch, keys, waiting, *turns):
 
 def test_a_line_typed_mid_request_enters_the_transcript_once_as_the_injected_instruction(work, monkeypatch):
     read = call("Read", {"file_path": str(work / "a.txt")})
-    run, model, midway = typed_during_the_first_request(work, monkeypatch, "改用 tab 縮排\r\x04\x04", 1,
+    run, model, midway = typed_during_the_first_request(work, monkeypatch, "改用 tab 縮排\x1b[109;5u\x04\x04", 1,
                                                         read, text("好了"))
     assert "改用 tab 縮排" not in midway                                       # 請求跑著的時候只在預覽裡
     shown = run.text

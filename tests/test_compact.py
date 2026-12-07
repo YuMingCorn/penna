@@ -85,8 +85,9 @@ def test_thresholds_follow_small_windows():
 @pytest.mark.asyncio
 async def test_clear_layer_replaces_old_tool_outputs(tmp_path):
     (tmp_path / "big.txt").write_text("y" * 3000, encoding="utf-8")
+    (tmp_path / "big2.txt").write_text("y" * 3000, encoding="utf-8")   # 同一檔沒變的重讀會被去重，所以讀兩個檔
     model = FakeModel(call("Read", {"file_path": "big.txt"}, "c1"),
-                      call("Read", {"file_path": "big.txt"}, "c2"),
+                      call("Read", {"file_path": "big2.txt"}, "c2"),
                       text("讀完了"))
     ctx, s = make(tmp_path, model, clear_at=10**9, summarize_at=10**9, keep_tool_results=1)
     base = estimate_tokens([{"role": "system", "content": ctx.system_prompt()}])

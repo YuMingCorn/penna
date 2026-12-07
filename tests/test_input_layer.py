@@ -156,8 +156,8 @@ async def test_ask_text_non_tty_default_and_value():
 
 def test_pop_held_and_take_held_compatible():
     router = InputRouter(Console(quiet=True), force_fallback=True)
-    router.prompts.put_nowait("/status")
-    router.prompts.put_nowait("繼續")
+    router.deliver_steer("/status")
+    router.deliver_steer("繼續")
     assert router.drain_steer() == ["繼續"]
     assert router.pop_held() == ["/status"]
     assert router.take_held() == []

@@ -147,11 +147,17 @@ class PlaywrightBackend:
         await page.screenshot(path=str(path), full_page=True)
 
     async def close(self) -> None:
-        async with self._launching:
-            browser, pw = self._browser, self._pw
+        try:
+            async with asyncio.timeout(1.5):
+                async with self._launching:
+                    browser, pw = self._browser, self._pw
+                    self._pw = self._browser = self._page = None
+                    self.url = ""
+                    await _close_quietly(*([browser.close] if browser is not None else []),
+                                         *([pw.stop] if pw is not None else []))
+        except TimeoutError:
             self._pw = self._browser = self._page = None
             self.url = ""
-            await _close_quietly(*([browser.close] if browser is not None else []), *([pw.stop] if pw is not None else []))
 
 
 class BrowserSession:

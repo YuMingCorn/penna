@@ -123,12 +123,13 @@ def test_the_screen_prompt_and_hint_row_follow_the_theme():
         assert screen._prompt_fragments() == [("bold fg:#f472b6", "> ")]
 
 
-def test_a_permission_mode_colors_the_prompt_whatever_the_theme():
+def test_a_permission_mode_keeps_the_prompt_clean_whatever_the_theme():
     with create_pipe_input() as inp:
         screen = FullScreen(input=inp, output=DummyOutput(), mouse=False)
         screen.mode_fn = lambda: "plan"
         set_theme("forest")
-        assert screen._prompt_fragments() == [("bold fg:#c084fc", "[plan] > ")]
+        # 模式只在底端狀態列顯示，輸入框旁不再畫出 [plan] 標籤
+        assert screen._prompt_fragments() == [("bold fg:#34d399", "> ")]
 
 
 def test_a_tool_card_header_is_colored_by_the_kind_of_tool_and_the_dot_by_its_state():

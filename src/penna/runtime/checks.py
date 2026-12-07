@@ -11,6 +11,7 @@ from typing import Any, Awaitable, Callable
 from ..context.config import ChildEnv
 from .limits import IO_FANOUT, bounded_gather
 from ..tools.shell import PIPE_CLOSE_GRACE_S, collect, decode, spawn
+from ..utils.humanize import fmt_bytes
 
 DEFAULT_TIMEOUT = 60
 MAX_OUTPUT_CHARS = 3000
@@ -64,6 +65,8 @@ async def _run(check: EditCheck, rel: str, workdir: Path, child_env: ChildEnv) -
     res = await collect(proc, tree, check.timeout)
     if res.timed_out:
         return f"[check] {command}: 超過 {check.timeout:g} 秒，已中止"
+    if res.output_truncated:
+        return f"[check] {command}: 輸出超過 {fmt_bytes(res.total_bytes)}，已中止"
     if res.returncode == 0:
         return ""
     text = decode(res.stdout).strip()

@@ -12,7 +12,6 @@ src/penna/runtime/hooks.py:PL003:_run_prompt|asyncio.wait_for(manager.prompt_run
 src/penna/tools/mcp.py:PL003:_drain_after_kill|asyncio.wait_for(proc.communicate(), _AFTER_KILL_DRAIN_S)
 src/penna/tools/mcp.py:PL003:MCPClient.request|asyncio.wait_for(self._read_response(rid), self.timeout)
 src/penna/tools/mcp.py:PL003:MCPHttpClient.request|asyncio.wait_for( self._client.post(self.url, json=self._envelope(method, params, rid), hea~2a79558e
-src/penna/tools/shell.py:PL003:collect|asyncio.wait_for(_exited(proc), timeout)
 
 # PL006 json-flag-by-truthiness: F1/F2 in the web /answer handler are real (the string "false" allows and is remembered); the security lane fixes them, then delete these two entries.
 # model/client.py _sse_chunks tests chunk.get("error") for presence, not as a yes/no flag; an `is not None` test retires it.
@@ -74,7 +73,6 @@ src/penna/runtime/executor.py:PL018:_may_change_files|Exception
 src/penna/runtime/executor.py:PL018:_read_only|Exception
 src/penna/runtime/loop.py:PL018:TurnRunner._record_end|Exception
 src/penna/runtime/trace.py:PL018:_harness_version|Exception
-src/penna/tools/mcp.py:PL018:MCPManager.close_all|Exception
 
 # PL019 inert-noqa: BLE001 markers with no linter behind them; the comments lanes delete them, then run --prune.
 src/penna/cli/input_layer.py:PL019:InputRouter._call_on_loop._run|# noqa: BLE001
@@ -101,7 +99,6 @@ src/penna/runtime/loop.py:PL019:TurnRunner.stream_model_turn|# noqa: BLE001
 src/penna/runtime/loop.py:PL019:_drain_steer|# noqa: BLE001
 src/penna/runtime/trace.py:PL019:_harness_version|# noqa: BLE001
 src/penna/tools/browser.py:PL019:browser_tool.run|# noqa: BLE001
-src/penna/tools/mcp.py:PL019:MCPManager.close_all|# noqa: BLE001
 src/penna/tools/mcp.py:PL019:MCPManager.start_one|# noqa: BLE001
 
 # PL020 check-await-claim: cli/web.py _ask is H1 (the sec-web lane makes the check and the claim atomic). browser.py and input_layer.py: baseline, not reviewed one by one.

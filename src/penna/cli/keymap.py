@@ -22,7 +22,12 @@ _KITTY_SHIFT, _KITTY_ALT, _KITTY_CTRL = 1, 2, 4
 _KITTY_LOCKS = 64 | 128                 # Caps Lock、Num Lock：不影響按鍵本身
 # 這些鍵在舊式編碼裡也已經有自己的序列，CSI u 版本照原本的意思解讀：xterm modifyOtherKeys 的 Shift+Enter
 # 在 prompt_toolkit 的表裡是 Enter，這裡改成換行（和 kitty 的 ESC[13;2u 一致）
-_LEGACY_OVERRIDES = {"\x1b[27;2;13~": "c-j"}
+# Ctrl+M 與 Ctrl+Shift+A 在舊式編碼裡分別等於 Enter（\r）與 Ctrl+A，只有 kitty 協定或 xterm modifyOtherKeys 分得開；
+# 各自換成 penna 沒用到的功能鍵（prompt_toolkit 也把 Shift+F12、Shift+F11 解成這兩個鍵）。分不開的終端機用 Alt+M 立即注入。
+STEER_NOW_KEY = "f24"
+SELECT_ALL_KEY = "f23"
+_LEGACY_OVERRIDES = {"\x1b[27;2;13~": "c-j", "\x1b[27;5;109~": STEER_NOW_KEY,
+                     "\x1b[27;6;97~": SELECT_ALL_KEY, "\x1b[27;6;65~": SELECT_ALL_KEY}
 _CTRL_PUNCT = {32: "c-@", 91: "escape", 92: "c-\\", 93: "c-]", 94: "c-^", 54: "c-^", 95: "c-_", 47: "c-_"}
 # 開了旗標 1 之後，小鍵盤「不產生文字」的鍵改送私用區碼位（規格的 functional key 表）：Enter 照一般 Enter，
 # 數字與運算符號照它的字元，方向鍵等照一般的導覽鍵（Num Lock 關掉時的方向鍵就是這些）。
@@ -71,6 +76,10 @@ def kitty_key(sequence: str) -> Any:
         key = Keys.Escape
     elif code == 9:
         key = Keys.BackTab if shift else Keys.ControlI
+    elif ctrl and not alt and code == 109 and not shift:
+        return Keys(STEER_NOW_KEY)                      # Ctrl+M：立即注入（ESC[13u 才是 Enter）
+    elif ctrl and shift and not alt and code in (97, 65):
+        return Keys(SELECT_ALL_KEY)
     elif ctrl and 97 <= code <= 122:
         key = Keys("c-" + chr(code))
     elif ctrl and 48 <= code <= 57 and code != 54:
@@ -185,6 +194,44 @@ def ctrl_backspace_data(app: Any) -> str:
     return "\x7f" if type(reader).__name__ == "ConsoleInputReader" else "\x08"
 
 
+def delete_selection(buf: Any) -> bool:
+    """有選取就剪掉選取的文字並回傳 True（Backspace、Delete、打字、貼上都先呼叫它）。"""
+    if buf.selection_state is None:
+        return False
+    buf.cut_selection()
+    return True
+
+
+def select_all(buf: Any) -> None:
+    """全選；進 Shift 選取模式，接著打字或貼上會取代選取，方向鍵會取消選取（prompt_toolkit 的 emacs 綁定）。"""
+    if not buf.text:
+        return
+    buf.cursor_position = 0
+    buf.start_selection()
+    buf.selection_state.enter_shift_mode()
+    buf.cursor_position = len(buf.text)
+
+
+def selection_span(buf: Any) -> tuple[int, int] | None:
+    """選取的範圍，和 cut_selection 剪掉的一樣；沒有選取或選取是空的時回傳 None。"""
+    if buf.selection_state is None:
+        return None
+    start, end = next(iter(buf.document.selection_ranges()), (0, 0))
+    return (start, end) if start < end else None
+
+
+def field_fragments(buf: Any, placeholder: str = "", *, dim: str = "fg:#888888") -> list[tuple[str, str]]:
+    """自己畫的單行文字欄位：選取反白，沒有選取時游標所在的字反白（在結尾就畫 █），空白時接著顯示提示字。"""
+    text, pos = buf.text, buf.cursor_position
+    span = selection_span(buf)
+    if span is not None:
+        s, e = span
+        return [(kind, part) for kind, part in (("", text[:s]), ("reverse", text[s:e]), ("", text[e:])) if part]
+    if pos < len(text):
+        return [("", text[:pos]), ("reverse", text[pos]), ("", text[pos + 1:])]
+    return [("", text + "█")] + ([(dim, placeholder)] if not text and placeholder else [])
+
+
 def add_edit_bindings(kb: Any, *, filter: Any = True) -> None:
     from prompt_toolkit.filters import is_read_only, to_filter
     from prompt_toolkit.key_binding.bindings.named_commands import get_by_name
@@ -193,7 +240,7 @@ def add_edit_bindings(kb: Any, *, filter: Any = True) -> None:
 
     def kill(event: Any, offset: int) -> None:
         buf = event.current_buffer
-        if not offset:
+        if delete_selection(buf) or not offset:
             return
         deleted = buf.delete_before_cursor(count=-offset) if offset < 0 else buf.delete(count=offset)
         if deleted:
@@ -215,10 +262,23 @@ def add_edit_bindings(kb: Any, *, filter: Any = True) -> None:
     # Backspace 與 Ctrl+Backspace 在 prompt_toolkit 裡都是 c-h，只能用 event.data 分辨（見 ctrl_backspace_data）
     @kb.add("c-h", filter=editable, save_before=lambda event: not event.is_repeat)
     def _backspace(event: Any) -> None:
+        if delete_selection(event.current_buffer):
+            return
         if event.data == ctrl_backspace_data(event.app):
             kill(event, previous_word_offset(event.current_buffer.document, event.arg))
         else:
             get_by_name("backward-delete-char").call(event)
+
+    @kb.add("delete", filter=editable)
+    def _delete(event: Any) -> None:
+        if not delete_selection(event.current_buffer):
+            get_by_name("delete-char").call(event)
+
+    # 全選：Ctrl+A（所有終端機都分得出來；行首改用 Home）與 Ctrl+Shift+A（kitty／modifyOtherKeys）
+    @kb.add("c-a", filter=editable)
+    @kb.add(SELECT_ALL_KEY, filter=editable)
+    def _select_all(event: Any) -> None:
+        select_all(event.current_buffer)
 
 
 def add_newline_bindings(kb: Any, *, filter: Any = True) -> None:
@@ -259,6 +319,7 @@ def add_single_line_paste(kb: Any, *, filter: Any = True) -> None:
     def _paste(event: Any) -> None:
         text = paste_as_one_line(event.data)
         if text:
+            delete_selection(event.current_buffer)
             event.current_buffer.insert_text(text)
 
 
