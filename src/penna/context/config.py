@@ -6,7 +6,7 @@ import os
 import re
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, NamedTuple, TypeVar
 
 from ..permission.modes import normalize_mode
 from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
@@ -246,7 +246,10 @@ def env_str(name: str, default: str = "") -> str:
     return os.environ.get(name, "").strip() or default
 
 
-def _env_number(convert, name: str, default):
+_Num = TypeVar("_Num", int, float)
+
+
+def _env_number(convert: Callable[[Any], _Num], name: str, default: _Num) -> _Num:
     try:
         return convert(os.environ.get(name, "").strip() or default)
     except ValueError:
@@ -288,7 +291,7 @@ _ENV_NAMES = {
     "repetition_max_repeats": "AGENT_REPETITION_MAX_REPEATS", "repetition_max_chars": "AGENT_REPETITION_MAX_CHARS",
     "trace_dir": "AGENT_TRACE_DIR",
 }
-_ENV_READERS = {bool: env_bool, int: env_int, float: env_float, str: env_str}
+_ENV_READERS: dict[type[Any], Callable[[str, Any], Any]] = {bool: env_bool, int: env_int, float: env_float, str: env_str}
 
 
 @dataclass

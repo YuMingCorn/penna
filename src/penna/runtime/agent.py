@@ -5,6 +5,7 @@ import itertools
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import MISSING, Field, dataclass, field, fields, replace
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -102,9 +103,10 @@ class RunConfig:
 
 
 def _most_urgent_failure(failures: list[BaseException]) -> BaseException:
+    exc_failures = [failure for failure in failures if isinstance(failure, Exception)]
     interrupts = [failure for failure in failures if not isinstance(failure, Exception)]
     if not interrupts:
-        return failures[0] if len(failures) == 1 else ExceptionGroup("closers failed", failures)
+        return exc_failures[0] if len(exc_failures) == 1 else ExceptionGroup("closers failed", exc_failures)
     winner = next((failure for failure in interrupts if isinstance(failure, asyncio.CancelledError)), interrupts[0])
     others = [failure for failure in failures if failure is not winner]
     if others:
@@ -125,7 +127,7 @@ async def run_all_closers(closers: Iterable[Callable[[], Awaitable[None]]], time
             return failure
         return None
 
-    results = await bounded_gather(IO_FANOUT, [lambda c=c: guarded(c) for c in list(closers)])
+    results = await bounded_gather(IO_FANOUT, [partial(guarded, c) for c in list(closers)])
     failures = [r for r in results if isinstance(r, BaseException)]
     if failures:
         raise _most_urgent_failure(failures)

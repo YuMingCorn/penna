@@ -8,7 +8,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, NamedTuple
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, NamedTuple, cast
 
 from . import events as ev
 from .limits import bounded_gather, settle
@@ -681,9 +681,11 @@ class StreamingToolExecutor:
 
 def _sync_runner(run: Any) -> Callable[[dict[str, Any], ToolContext], Any] | None:
     if getattr(run, "__module__", "") == "penna.tools.base" and getattr(run, "__qualname__", "") == "_async.<locals>.run":
-        cells = getattr(run, "__closure__", None) or ()
-        if len(cells) == 1 and callable(cells[0].cell_contents):
-            return cells[0].cell_contents
+        cells: tuple[Any, ...] = getattr(run, "__closure__", None) or ()
+        if len(cells) == 1:
+            fn = cells[0].cell_contents
+            if callable(fn):
+                return cast(Callable[[dict[str, Any], ToolContext], Any], fn)
     return None
 
 

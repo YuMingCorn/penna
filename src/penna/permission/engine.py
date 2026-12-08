@@ -38,7 +38,7 @@ from .bash_policy import (
     runs_other_commands,
     split_words,
 )
-from .modes import MODES
+from .modes import MODES as MODES
 from .rules import Rule, parse_rule
 
 Verdict = Literal["allow", "ask", "deny"]

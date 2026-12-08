@@ -6,8 +6,8 @@ import time
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from ..runtime import events as ev
-from ..permission.engine import MODE_ORDER, MODES
-from ..permission.modes import normalize_mode
+from ..permission.engine import MODE_ORDER
+from ..permission.modes import MODES, normalize_mode
 from ..task.runner import TaskLimitError
 from ..tools.base import MAX_TOOL_TIMEOUT, Tool, ToolContext, ToolOutput, obj
 from ..utils.pricing import estimate_cost_usd, format_cost_usd
@@ -156,7 +156,7 @@ def _report(name: str, done: ev.Done | None, note: str) -> tuple[str, str, int, 
 def agent_tool(max_turns: int = 50) -> Tool:
     counter = itertools.count(1)
 
-    async def run(args: dict, tctx: ToolContext) -> ToolOutput:
+    async def run(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
         parent = tctx.agent
         if parent is None:
             return ToolOutput("Error: Agent tool needs an agent context", True)

@@ -553,9 +553,10 @@ class OpenAIModel:
             await resp.aread()
             await resp.aclose()
             status, message = resp.status_code, _error_message(resp)
-            if status == 404 and getattr(self, "provider", ""):   # 雲端的位址是官方固定的，404 幾乎都是模型名稱錯
+            provider_name = str(getattr(self, "provider", "") or "")
+            if status == 404 and provider_name:   # 雲端的位址是官方固定的，404 幾乎都是模型名稱錯
                 raise ModelEndpointError(
-                    status, self._without_key(f"{message}。{self.provider} 找不到模型 {self.name!r}：請用 /model "
+                    status, self._without_key(f"{message}。{provider_name} 找不到模型 {self.name!r}：請用 /model "
                                               "換成存在的模型名稱"), resp.headers)
             if status == 404:
                 raise ModelEndpointError(

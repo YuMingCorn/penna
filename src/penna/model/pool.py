@@ -6,7 +6,7 @@ import os
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator, cast
 
 import httpx
 
@@ -509,7 +509,7 @@ class ModelPool:
                 m.repetition_config = replace(cfg)
 
     @classmethod
-    def single(cls, model: OpenAIModel, *, name: str = "default", context_tokens: int = 0,
+    def single(cls, model: ModelClient, *, name: str = "default", context_tokens: int = 0,
                repetition_config: RepetitionConfig | None = None, child_env: ChildEnv | None = None) -> "ModelPool":
         cfg = ModelNodeConfig(
             name=name,
@@ -522,7 +522,7 @@ class ModelPool:
             context_tokens=context_tokens,
             provider=getattr(model, "provider", "") or LOCAL_PROVIDER,
         )
-        return cls({name: cfg}, RoleRouting(lead=name), instances={name: model},
+        return cls({name: cfg}, RoleRouting(lead=name), instances={name: cast(OpenAIModel, model)},
                    repetition_config=repetition_config, global_concurrency=getattr(model, "global_concurrency", None),
                    child_env=child_env)
 

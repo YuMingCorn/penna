@@ -89,7 +89,7 @@ def expand_imports(text: str, base: Path, home: Path | None, seen: set[Path], de
     return "\n".join(out)
 
 
-def load_instructions(workdir: Path, home: Path) -> list[InstructionFile]:
+def load_instructions(workdir: Path, home: Path | None = None) -> list[InstructionFile]:
     files = []
     for p in instruction_paths(workdir, home):
         try:
@@ -209,7 +209,7 @@ def skill_files(directory: Path) -> list[Path]:
     return sorted(md for md in directory.glob("*/SKILL.md") if not md.parent.name.startswith("."))
 
 
-def discover_skills(workdir: Path, home: Path, extra: Iterable[Path] = ()) -> tuple[dict[str, Skill], list[str]]:
+def discover_skills(workdir: Path, home: Path | None = None, extra: Iterable[Path] = ()) -> tuple[dict[str, Skill], list[str]]:
     skills: dict[str, Skill] = {}
     errors: list[str] = []
     for d, source in skill_roots(workdir, home, extra):
