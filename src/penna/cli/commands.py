@@ -322,6 +322,7 @@ async def cmd_new(app: App, args: str) -> Result:
 @command("/clear", "", "清空目前對話的上下文", "session")
 async def cmd_clear(app: App, args: str) -> Result | None:
     app.agent.scope.session.replace([])
+    app.agent.discard_sidecar("/clear")   # 背景摘要寫的是剛清掉的那段
     app.agent.refresh_system_prompt()   # 訊息清空：前綴快取本來就要重來，下一次請求換新的系統提示（新的記憶索引）
     app.agent.scope.usage.reset()
     app.console.print("已清空目前對話的上下文（存檔仍保留在舊的 compact 紀錄之前）")
@@ -1167,6 +1168,8 @@ async def cmd_model(app: App, args: str) -> Result | None:
             c.print(Text(f"找不到節點 {target!r}；先用 /model add 新增", style="red"))
             return Result()
         node_name, new_model = pool.switch_role(role, target)
+        if role in ("lead", "compact"):   # 背景摘要用的是這兩個角色的模型
+            app.agent.discard_sidecar(f"/model route {role}")
         if role == "lead":
             app.agent.scope.model = new_model
         elif role == "classifier" and app.agent.services.permissions.classifier is not None:
@@ -1193,6 +1196,7 @@ async def cmd_model(app: App, args: str) -> Result | None:
             raw = f"{target_node}:{wanted}" if target_node == prefix and sep else wanted
     known = set(pool.configs)
     node_name, new_model = pool.switch_role("lead", raw)
+    app.agent.discard_sidecar("/model")   # 換了模型：背景摘要的快取前綴與模型都不同了
     app.agent.scope.model = new_model
     resolve = getattr(new_model, "resolve_name", None)
     name = await resolve() if resolve else new_model.name

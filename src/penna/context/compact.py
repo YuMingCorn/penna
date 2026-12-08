@@ -536,9 +536,9 @@ def kept_tail_note(first_kept: dict[str, Any] | None, count: int) -> str:
 
 
 async def summarize(model: "ModelClient", system_prompt: str, messages: list[dict[str, Any]], extra_instructions: str = "",
-                    on_usage: Callable[[int, int], None] | None = None) -> str:
+                    on_usage: Callable[[int, int], None] | None = None, instruction: str | None = None) -> str:
     req = [{"role": "system", "content": system_prompt},
-           *_with_instruction(messages, summary_instruction(extra_instructions))]
+           *_with_instruction(messages, summary_instruction(extra_instructions) if instruction is None else instruction)]
     record = None if on_usage is None else lambda u: on_usage(u.prompt_tokens, u.completion_tokens)
     text = (await ev.stream_text(model.stream(req, []), record)).strip()
     if not text:

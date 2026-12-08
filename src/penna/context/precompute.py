@@ -104,20 +104,23 @@ class Sidecar:
         return (self.state is SidecarState.READY and self.prefix_hash == prefix_hash
                 and self.system_hash == system_hash)
 
-    def start(self, work: Coroutine[Any, Any, str]) -> None:
-        """Run `work` (a coroutine returning the Summary) in the background and move the state when it ends."""
+    def start(self, work: Callable[[], Coroutine[Any, Any, str]]) -> None:
+        """Run work() in the background; the task moves the state when it ends. The coroutine is made inside the task,
+        so a Sidecar that is discarded before its first step leaves no coroutine that was never awaited."""
         self.task = asyncio.ensure_future(self._run(work))
+        self.task.add_done_callback(self._ended)
 
-    async def _run(self, work: Coroutine[Any, Any, str]) -> None:
+    async def _run(self, work: Callable[[], Coroutine[Any, Any, str]]) -> None:
         try:
-            text = await work
-        except asyncio.CancelledError:
-            self.discard("cancelled")   # no-op when a discard already moved the state
-            raise
+            text = await work()
         except Exception as exc:   # nothing may escape a background task unretrieved
             self.fail(f"{type(exc).__name__}: {exc}")
         else:
             self.ready(text)
+
+    def _ended(self, task: "asyncio.Task[None]") -> None:
+        if task.cancelled():
+            self.discard("cancelled")   # no-op when a discard already moved the state
 
 
 def write_sidecar_json(trace_root: Path | str, sidecar: Sidecar) -> Path | None:

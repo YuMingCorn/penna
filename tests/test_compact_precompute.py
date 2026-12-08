@@ -329,8 +329,8 @@ async def test_the_background_task_moves_the_state_itself():
         raise RuntimeError("no model")
 
     good, bad = _sidecar(), _sidecar()
-    good.start(ok())
-    bad.start(boom())
+    good.start(ok)
+    bad.start(boom)
     await asyncio.gather(good.task, bad.task)                         # nothing escapes the task: no exception to retrieve
     assert good.state is SidecarState.READY and good.summary == "summary"
     assert bad.state is SidecarState.FAILED and "RuntimeError: no model" in bad.error
@@ -345,7 +345,7 @@ async def test_discarding_a_pending_sidecar_cancels_its_task():
         return "never"
 
     s = _sidecar()
-    s.start(slow())
+    s.start(slow)
     await asyncio.sleep(0)
     assert s.discard("new conversation")
     await asyncio.gather(s.task, return_exceptions=True)
@@ -359,8 +359,35 @@ async def test_cancelling_the_task_from_outside_marks_the_sidecar_discarded():
         return "never"
 
     s = _sidecar()
-    s.start(slow())
+    s.start(slow)
     await asyncio.sleep(0)
+    s.task.cancel()
+    await asyncio.gather(s.task, return_exceptions=True)
+    assert s.state is SidecarState.DISCARDED and s.reason == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_a_sidecar_discarded_before_its_first_step_leaves_no_unawaited_coroutine():
+    made: list[int] = []
+
+    async def work() -> str:
+        made.append(1)
+        return "never"
+
+    s = _sidecar()
+    s.start(work)
+    assert s.discard("right away")                                    # the task has not run a single step yet
+    await asyncio.gather(s.task, return_exceptions=True)
+    assert made == [] and s.state is SidecarState.DISCARDED
+
+
+@pytest.mark.asyncio
+async def test_a_task_cancelled_before_its_first_step_still_ends_in_the_discarded_state():
+    async def work() -> str:
+        return "never"
+
+    s = _sidecar()
+    s.start(work)
     s.task.cancel()
     await asyncio.gather(s.task, return_exceptions=True)
     assert s.state is SidecarState.DISCARDED and s.reason == "cancelled"
@@ -709,3 +736,588 @@ def test_a_reply_without_the_tag_is_kept_whole_and_nothing_is_carried():
 def test_without_a_previous_header_the_summary_is_unchanged():
     summary = "## 6. All user messages\n<all-user-messages>\nA\n</all-user-messages>"
     assert carry_forward(summary, None, 100) == (summary, True)
+
+
+# ---- U4: the runtime wiring (a real Agent, scripted fake model) -----------------------------------------------------
+
+from dataclasses import replace  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from penna.cli.commands import App, dispatch  # noqa: E402
+from penna.context.precompute import SidecarState as State  # noqa: E402
+from penna.context.session import Session  # noqa: E402
+from penna.model.dialect import WindowFact  # noqa: E402
+from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting  # noqa: E402
+from penna.runtime.loop import _compact, _Tokens, compact_now, query  # noqa: E402
+from tests.agent_factory import make_agent  # noqa: E402
+from tests.fake import call, text  # noqa: E402
+
+SYNC_TEXT = "SYNC SUMMARY"
+
+
+class PModel(ShardModel):
+    """ShardModel that also answers main-conversation requests from a script and the four-section sync prompt."""
+
+    def __init__(self, *main_turns, window: int = 200_000, replies: dict[str, list] | None = None, **kw) -> None:
+        defaults = {"A": [A_TEXT] * 5, "B": [B_TEXT] * 5, "C": [C_TEXT] * 5, "full": [FULL_TEXT] * 5,
+                    "sync": [SYNC_TEXT] * 5}
+        super().__init__({**defaults, **(replies or {})}, **kw)
+        self.window = WindowFact(window, "setting", None, window)
+        self.main = list(main_turns)
+        self.kinds: list[str] = []
+
+    @staticmethod
+    def is_summary(messages: list[dict]) -> bool:
+        last = messages[-1]["content"]
+        return "Your context window is almost full" in (last if isinstance(last, str) else json.dumps(last))
+
+    @staticmethod
+    def key_of(messages: list[dict]) -> str:
+        last = messages[-1]["content"]
+        return "sync" if "active_goal:" in str(last) else ShardModel.key_of(messages)
+
+    async def stream(self, messages, tools):
+        if not self.is_summary(messages):
+            self.requests.append(messages)
+            self.tools.append(tools)
+            self.kinds.append("main")
+            for e in self.main.pop(0):
+                yield e
+            return
+        self.kinds.append(self.key_of(messages))
+        async for e in super().stream(messages, tools):
+            yield e
+
+
+def _fill(session: Session, pairs: int = 4, size: int = 400, *, pending_user: str = "") -> None:
+    """pairs finished question/answer pairs, then either a pending user request or the newest unread tool round."""
+    for i in range(pairs):
+        session.append(_user(f"question {i} " + "x" * size))
+        session.append(_assistant(f"answer {i} " + "y" * size))
+    if pending_user:
+        session.append(_user(pending_user))
+        return
+    session.append(_user("latest request"))
+    session.append(_assistant(None, "c9"))
+    session.append(_tool("c9", "tool output"))
+
+
+def _agent(tmp_path: Path, model, **fill_kw):
+    ctx = make_agent(tmp_path, model, session=Session.create(tmp_path, persist=False))
+    _fill(ctx.scope.session, **fill_kw)
+    return ctx
+
+
+def _points(agent, *, swap_in: int = 5000, precompute_in: int = -50, strategy: str = "precompute", **kw) -> int:
+    """Put the thresholds around the current conversation size. Returns that size."""
+    now = _Tokens().current(agent.system_prompt(), agent.scope.session.messages)
+    swap_at = now + swap_in
+    agent.reconfigure(compaction=CompactionConfig(strategy=strategy, clear_at=swap_at, summarize_at=swap_at,
+                                                  precompute_at=now + precompute_in, shard_min_tokens=1,
+                                                  **kw))
+    return now
+
+
+async def _step(agent, prompt: str = "latest request", **kw) -> list[ev.Event]:
+    return [e async for e in _compact(agent, _Tokens(), prompt, **kw)]
+
+
+def _kinds(events: list[ev.Event]) -> list[str]:
+    return [f"{type(e).__name__}:{getattr(e, 'kind', '')}".rstrip(":") for e in events]
+
+
+async def _ready_sidecar(agent):
+    events = await _step(agent)
+    assert agent.sidecar is not None and isinstance(events[0], ev.SidecarStarted)
+    await agent.sidecar.task
+    assert agent.sidecar.state is State.READY
+    return events
+
+
+@pytest.mark.asyncio
+async def test_below_the_precompute_point_nothing_starts(tmp_path):
+    ctx = _agent(tmp_path, PModel())
+    _points(ctx, precompute_in=+500)
+    assert await _step(ctx) == [] and ctx.sidecar is None
+
+
+@pytest.mark.asyncio
+async def test_between_the_points_a_sidecar_starts_without_blocking_the_turn(tmp_path):
+    hold = {"A": asyncio.Event()}
+    model = PModel(hold=hold)
+    ctx = _agent(tmp_path, model)
+    _points(ctx)
+    events = await _step(ctx)
+    assert _kinds(events) == ["SidecarStarted"] and events[0].snapshot == 9
+    assert ctx.sidecar is not None and ctx.sidecar.pending and ctx.sidecar.snapshot == 9
+    assert ctx.sidecar.prefix_hash == prefix_hash(ctx.scope.session.model_messages(), 9)
+    for _ in range(30):
+        await asyncio.sleep(0)
+    assert model.kinds[0] == "A"                      # the request is on its way while this turn carries on
+    assert await _step(ctx) == []                     # a second turn does not start a second Sidecar
+    hold["A"].set()
+    await ctx.sidecar.task
+    assert [k for k in model.kinds] == ["A", "B", "C"] or sorted(model.kinds) == ["A", "B", "C"]
+    ctx.discard_sidecar("test over")
+
+
+@pytest.mark.asyncio
+async def test_the_sync_strategy_never_starts_a_sidecar_even_above_the_precompute_point(tmp_path):
+    ctx = _agent(tmp_path, PModel())
+    _points(ctx, strategy="sync", precompute_in=-50)
+    assert await _step(ctx) == [] and ctx.sidecar is None
+
+
+@pytest.mark.asyncio
+async def test_shard_usage_is_counted_as_compaction_usage_but_does_not_move_the_context_bar(tmp_path):
+    model = PModel()
+    ctx = _agent(tmp_path, model)
+    _points(ctx)
+    ctx.scope.usage.set_context_tokens(1234)
+    calls_before = ctx.scope.usage.total.calls
+    await _ready_sidecar(ctx)
+    assert ctx.scope.usage.total.calls - calls_before == 3 and ctx.scope.usage.total.prompt_tokens >= 300
+    assert ctx.scope.usage.last_prompt_tokens == 1234          # a background request does not change the shown context
+
+
+@pytest.mark.asyncio
+async def test_at_the_swap_point_a_ready_summary_replaces_the_old_messages_without_another_request(tmp_path):
+    model = PModel()
+    ctx = _agent(tmp_path, model)
+    session = ctx.scope.session
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    originals = [dict(m) for m in session.messages]
+    requests_before = len(model.requests)
+    _points(ctx, swap_in=-50, precompute_in=-5000)              # now the conversation is at the Swap Point
+    events = await _step(ctx)
+    assert _kinds(events) == ["SidecarReady", "CompactionStarted:swap", "CompactionDone:swap"]
+    assert len(model.requests) == requests_before and model.kinds.count("main") == 0   # the swap needed no request at all
+    assert session.messages[0]["content"].startswith("<conversation-summary>")
+    assert session.messages[1:] == originals[9:]                  # the Kept Tail, word for word
+    assert "## 1. Primary Request and Intent" in session.messages[0]["content"]
+    assert "message 6" in session.messages[0]["content"]
+    assert ctx.sidecar is None
+    done = events[-1]
+    assert done.tokens_after < done.tokens_before
+
+
+@pytest.mark.asyncio
+async def test_a_kept_tail_that_starts_with_a_user_message_gets_the_header_merged_into_it(tmp_path):
+    model = PModel()
+    ctx = _agent(tmp_path, model, pending_user="next request")
+    session = ctx.scope.session
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    assert ctx.sidecar.snapshot == 8
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    await _step(ctx, prompt="next request")
+    assert [m["role"] for m in session.messages] == ["user"]      # no two user messages in a row
+    content = session.messages[0]["content"]
+    assert content.startswith("<conversation-summary>") and content.rstrip().endswith("next request")
+
+
+@pytest.mark.asyncio
+async def test_a_pending_sidecar_at_the_swap_point_is_waited_for_and_then_used(tmp_path):
+    hold = {"A": asyncio.Event()}
+    model = PModel(hold=hold)
+    ctx = _agent(tmp_path, model)
+    _points(ctx)
+    await _step(ctx)
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    gen_events: list[ev.Event] = []
+
+    async def run() -> None:
+        async for e in _compact(ctx, _Tokens(), "latest request"):
+            gen_events.append(e)
+
+    task = asyncio.ensure_future(run())
+    for _ in range(40):
+        await asyncio.sleep(0)
+    assert _kinds(gen_events) == ["SidecarWaiting"] and not task.done()
+    hold["A"].set()
+    await task
+    assert _kinds(gen_events) == ["SidecarWaiting", "SidecarReady", "CompactionStarted:swap", "CompactionDone:swap"]
+    assert model.kinds.count("main") == 0
+
+
+@pytest.mark.asyncio
+async def test_esc_while_waiting_ends_the_turn_but_not_the_sidecar_and_the_next_turn_uses_it(tmp_path):
+    hold = {"A": asyncio.Event()}
+    model = PModel(hold=hold)
+    ctx = _agent(tmp_path, model)
+    _points(ctx)
+    await _step(ctx)
+    sidecar = ctx.sidecar
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    seen: list[ev.Event] = []
+
+    async def run() -> None:
+        async for e in _compact(ctx, _Tokens(), "latest request"):
+            seen.append(e)
+
+    task = asyncio.ensure_future(run())
+    for _ in range(40):
+        await asyncio.sleep(0)
+    assert _kinds(seen) == ["SidecarWaiting"]
+    task.cancel()                                                  # Esc
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert ctx.sidecar is sidecar and sidecar.pending and not sidecar.task.done()    # the Sidecar keeps running
+    hold["A"].set()
+    await sidecar.task
+    assert sidecar.state is State.READY
+    assert _kinds(await _step(ctx)) == ["SidecarReady", "CompactionStarted:swap", "CompactionDone:swap"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["TOOL", "", RuntimeError("503")], ids=["tool-call", "empty", "request-error"])
+async def test_a_failed_sidecar_falls_back_to_one_nine_section_request_at_the_swap_point(tmp_path, bad):
+    model = PModel(replies={"C": [bad, bad]})
+    ctx = _agent(tmp_path, model)
+    _points(ctx)
+    await _step(ctx)
+    await ctx.sidecar.task
+    assert ctx.sidecar.state is State.FAILED
+    kinds_before = list(model.kinds)
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    events = await _step(ctx)
+    assert _kinds(events) == ["SidecarFailed", "CompactionStarted:summary", "CompactionDone:summary"]
+    assert model.kinds[len(kinds_before):] == ["full"]             # the fallback is one nine-section request
+    assert "## 9. Context for Continuing Work" in model.requests[-1][-1]["content"]
+    assert "active_goal:" not in model.requests[-1][-1]["content"]  # not the synchronous strategy's prompt
+    assert ctx.sidecar is None and ctx.scope.session.messages[0]["content"].startswith("<conversation-summary>")
+
+
+@pytest.mark.asyncio
+async def test_a_summary_whose_prefix_changed_is_discarded_and_the_fallback_runs(tmp_path):
+    model = PModel()
+    ctx = _agent(tmp_path, model)
+    session = ctx.scope.session
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    session.messages[1] = {**session.messages[1], "content": "answer 0 was edited"}     # an old message changed
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    events = await _step(ctx)
+    assert _kinds(events) == ["SidecarReady", "CompactionStarted:summary", "CompactionDone:summary"]
+    assert model.kinds[-1] == "full" and ctx.sidecar is None
+
+
+@pytest.mark.asyncio
+async def test_a_changed_system_prompt_makes_the_ready_summary_stale(tmp_path):
+    model = PModel()
+    ctx = _agent(tmp_path, model)
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    ctx.scope.system_prompt_extra = "new instructions"
+    ctx.refresh_system_prompt()                                     # a refresh that is not a reconfigure
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    events = await _step(ctx)
+    assert "CompactionStarted:swap" not in _kinds(events) and "CompactionStarted:summary" in _kinds(events)
+
+
+@pytest.mark.asyncio
+async def test_after_a_swap_that_leaves_the_conversation_above_the_swap_point_the_summary_runs_at_once(tmp_path):
+    model = PModel()
+    ctx = _agent(tmp_path, model, size=2000)
+    session = ctx.scope.session
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    for i in range(10, 13):
+        session.append(_assistant(None, f"c{i}"))
+        session.append(_tool(f"c{i}", "ok " * 800))                   # a big Kept Tail: the swap alone cannot get under
+    ctx.reconfigure(compaction=CompactionConfig(strategy="precompute", clear_at=1500, summarize_at=1500,
+                                                precompute_at=1000, shard_min_tokens=1))
+    kinds = _kinds(await _step(ctx))
+    assert kinds[:3] == ["SidecarReady", "CompactionStarted:swap", "CompactionDone:swap"]
+    assert kinds[3:5] == ["CompactionStarted:summary", "CompactionDone:summary"]      # the fallback, at once
+
+
+@pytest.mark.asyncio
+async def test_after_a_swap_between_the_points_the_next_sidecar_starts_at_once(tmp_path):
+    model = PModel()
+    ctx = _agent(tmp_path, model, size=2000)
+    session = ctx.scope.session
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    for i in range(10, 13):                                          # the conversation went on while the Sidecar wrote
+        session.append(_assistant(None, f"c{i}"))
+        session.append(_tool(f"c{i}", "ok"))
+    now = _Tokens().current(ctx.system_prompt(), session.messages)
+    ctx.reconfigure(compaction=CompactionConfig(strategy="precompute", clear_at=now - 100, summarize_at=now - 100,
+                                                precompute_at=1, shard_min_tokens=1))
+    events = await _step(ctx)
+    kinds = _kinds(events)
+    assert kinds[:3] == ["SidecarReady", "CompactionStarted:swap", "CompactionDone:swap"]
+    assert kinds[-1] == "SidecarStarted" and ctx.sidecar is not None and ctx.sidecar.pending
+    assert [m["role"] for m in session.messages[1:]] == ["assistant", "tool"] * 4      # the Kept Tail, rounds intact
+    ctx.discard_sidecar("test over")
+
+
+@pytest.mark.asyncio
+async def test_manual_compact_uses_a_ready_valid_sidecar_without_extra_instructions(tmp_path):
+    model = PModel()
+    ctx = _agent(tmp_path, model)
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    requests = len(model.kinds)
+    events = [e async for e in compact_now(ctx)]
+    assert _kinds(events)[-2:] == ["CompactionStarted:swap", "CompactionDone:swap"] and len(model.kinds) == requests
+    assert events[-2].reason == "manual"
+
+
+@pytest.mark.asyncio
+async def test_manual_compact_with_extra_instructions_discards_the_sidecar_and_runs_the_fallback(tmp_path):
+    model = PModel()
+    ctx = _agent(tmp_path, model)
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    events = [e async for e in compact_now(ctx, extra="keep the file names")]
+    assert "CompactionStarted:swap" not in _kinds(events) and _kinds(events)[-1] == "CompactionDone:summary"
+    assert "keep the file names" in model.requests[-1][-1]["content"] and model.kinds[-1] == "full"
+    assert ctx.sidecar is None
+
+
+@pytest.mark.asyncio
+async def test_manual_compact_does_not_wait_for_a_pending_sidecar(tmp_path):
+    hold = {"A": asyncio.Event()}
+    model = PModel(hold=hold)
+    ctx = _agent(tmp_path, model)
+    _points(ctx)
+    await _step(ctx)
+    pending = ctx.sidecar
+    for _ in range(30):
+        await asyncio.sleep(0)
+    events = [e async for e in compact_now(ctx)]
+    assert _kinds(events)[-1] == "CompactionDone:summary" and ctx.sidecar is None
+    await asyncio.gather(pending.task, return_exceptions=True)
+    assert pending.state is State.DISCARDED                         # cancelled, never swapped
+
+
+@pytest.mark.asyncio
+async def test_overflow_uses_a_ready_valid_sidecar_and_otherwise_the_forced_path(tmp_path):
+    model = PModel()
+    ctx = _agent(tmp_path, model)
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    events = await _step(ctx, force_reason="overflow")
+    assert _kinds(events)[-2:] == ["CompactionStarted:swap", "CompactionDone:swap"] and events[-2].reason == "overflow"
+
+    other = PModel()
+    ctx2 = _agent(tmp_path, other)
+    _points(ctx2)
+    events = await _step(ctx2, force_reason="overflow")
+    assert _kinds(events)[-2:] == ["CompactionStarted:summary", "CompactionDone:summary"]
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_with_precompute_configured_still_compacts_synchronously(tmp_path):
+    model = PModel()
+    ctx = _agent(tmp_path, model)
+    _points(ctx)
+    child = ctx.spawn_child("helper", session=Session.create(tmp_path, persist=False))
+    assert child.effective_compaction().strategy == "precompute" and not child.scope.is_lead
+    _fill(child.scope.session)
+    now = _Tokens().current(child.system_prompt(), child.scope.session.messages)
+    child.reconfigure(compaction=CompactionConfig(strategy="precompute", clear_at=now - 50, summarize_at=now - 50,
+                                                  precompute_at=now - 100, shard_min_tokens=1))
+    events = await _step(child)
+    assert child.sidecar is None and "SidecarStarted" not in _kinds(events)
+    assert _kinds(events)[-2:] == ["CompactionStarted:summary", "CompactionDone:summary"]
+    assert model.kinds[-1] == "sync" and "active_goal:" in model.requests[-1][-1]["content"]
+
+
+# ---- U4: every point that invalidates a Sidecar ---------------------------------------------------------------------
+
+async def _pending(tmp_path, **kw):
+    hold = {"A": asyncio.Event()}
+    model = PModel(hold=hold, **kw)
+    ctx = _agent(tmp_path, model)
+    _points(ctx)
+    await _step(ctx)
+    sidecar = ctx.sidecar
+    assert sidecar is not None and sidecar.pending
+    for _ in range(20):
+        await asyncio.sleep(0)
+    return ctx, sidecar, model
+
+
+async def _assert_cancelled(ctx, sidecar, reason_part: str) -> None:
+    await asyncio.gather(sidecar.task, return_exceptions=True)
+    assert ctx.sidecar is None and sidecar.state is State.DISCARDED and reason_part in sidecar.reason
+
+
+def _app(ctx, cfg=None):
+    from rich.console import Console
+    from penna.cli.render import Renderer
+    from penna.context.config import Config
+    console = Console(file=io.StringIO(), width=120)
+    return App(agent=ctx, cfg=cfg or Config.from_env(), console=console, renderer=Renderer(console))
+
+
+@pytest.mark.asyncio
+async def test_a_new_conversation_cancels_the_pending_sidecar(tmp_path):
+    ctx, sidecar, _ = await _pending(tmp_path)
+    ctx.adopt_session(Session.create(tmp_path, persist=False))      # what /new, /resume and a startup resume call
+    await _assert_cancelled(ctx, sidecar, "conversation changed")
+
+
+@pytest.mark.asyncio
+async def test_clear_cancels_the_pending_sidecar(tmp_path):
+    ctx, sidecar, _ = await _pending(tmp_path)
+    await dispatch("/clear", _app(ctx))
+    await _assert_cancelled(ctx, sidecar, "/clear")
+
+
+@pytest.mark.asyncio
+async def test_a_change_of_the_system_prompt_cancels_the_pending_sidecar(tmp_path):
+    ctx, sidecar, _ = await _pending(tmp_path)
+    ctx.reconfigure(language="Klingon")
+    await _assert_cancelled(ctx, sidecar, "system prompt")
+
+
+@pytest.mark.asyncio
+async def test_a_change_of_the_strategy_cancels_the_pending_sidecar(tmp_path):
+    ctx, sidecar, _ = await _pending(tmp_path)
+    ctx.reconfigure(compaction=replace(ctx.config.compaction, strategy="sync"))
+    await _assert_cancelled(ctx, sidecar, "strategy")
+
+
+@pytest.mark.asyncio
+async def test_changing_another_compaction_setting_keeps_the_sidecar(tmp_path):
+    ctx, sidecar, _ = await _pending(tmp_path)
+    ctx.reconfigure(compaction=replace(ctx.config.compaction, shard_min_tokens=5))
+    assert ctx.sidecar is sidecar and sidecar.pending
+    ctx.discard_sidecar("test over")
+
+
+@pytest.mark.asyncio
+async def test_manual_compact_cancels_the_pending_sidecar(tmp_path):
+    ctx, sidecar, _ = await _pending(tmp_path)
+    [e async for e in compact_now(ctx)]
+    await _assert_cancelled(ctx, sidecar, "manual")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command, reason", [("/model use edge", "/model"), ("/model route lead edge", "/model route lead"),
+                                              ("/model route compact edge", "/model route compact")])
+async def test_switching_the_lead_or_the_compact_model_cancels_the_pending_sidecar(tmp_path, command, reason):
+    hold = {"A": asyncio.Event()}
+    model = PModel(hold=hold)
+    other = PModel()
+    pool = ModelPool({"default": ModelNodeConfig("default", model.base_url, model="fake"),
+                      "edge": ModelNodeConfig("edge", "http://127.0.0.1:11434/v1", model="other")},
+                     RoleRouting(lead="default"), instances={"default": model, "edge": other})
+    ctx = make_agent(tmp_path, model, model_pool=pool, session=Session.create(tmp_path, persist=False))
+    _fill(ctx.scope.session)
+    _points(ctx)
+    await _step(ctx)
+    sidecar = ctx.sidecar
+    assert sidecar is not None and sidecar.pending
+    await dispatch(command, _app(ctx))
+    await _assert_cancelled(ctx, sidecar, reason)
+
+
+@pytest.mark.asyncio
+async def test_routing_another_role_keeps_the_sidecar(tmp_path):
+    hold = {"A": asyncio.Event()}
+    model = PModel(hold=hold)
+    pool = ModelPool({"default": ModelNodeConfig("default", model.base_url, model="fake"),
+                      "edge": ModelNodeConfig("edge", "http://127.0.0.1:11434/v1", model="other")},
+                     RoleRouting(lead="default"), instances={"default": model, "edge": PModel()})
+    ctx = make_agent(tmp_path, model, model_pool=pool, session=Session.create(tmp_path, persist=False))
+    _fill(ctx.scope.session)
+    _points(ctx)
+    await _step(ctx)
+    sidecar = ctx.sidecar
+    await dispatch("/model route classifier edge", _app(ctx))
+    assert ctx.sidecar is sidecar and sidecar.pending
+    ctx.discard_sidecar("test over")
+
+
+@pytest.mark.asyncio
+async def test_a_sidecar_that_was_cancelled_from_outside_is_replaced_by_a_new_one(tmp_path):
+    ctx, sidecar, _ = await _pending(tmp_path)
+    sidecar.task.cancel()                                           # for example the event loop is closing the task
+    await asyncio.gather(sidecar.task, return_exceptions=True)
+    assert ctx.sidecar is sidecar and sidecar.state is State.DISCARDED
+    events = await _step(ctx)
+    assert _kinds(events) == ["SidecarStarted"] and ctx.sidecar is not sidecar
+    ctx.discard_sidecar("test over")
+
+
+@pytest.mark.asyncio
+async def test_the_debug_copy_and_the_log_record_follow_every_state_change(tmp_path):
+    model = PModel()
+    ctx = make_agent(tmp_path, model, session=Session.create(tmp_path))
+    _fill(ctx.scope.session)
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    root = ctx.scope.session.trace.root
+    copies = sorted((root / "sidecar").glob("sidecar-*.json"))
+    assert copies and json.loads(copies[-1].read_text(encoding="utf-8"))["state"] == "ready"
+    log = [json.loads(line) for line in Path(ctx.scope.session.path).read_text(encoding="utf-8").splitlines()]
+    assert [r["state"] for r in log if r.get("kind") == "sidecar"] == ["pending", "ready"]
+
+
+# ---- U4: section 6 over two compactions -----------------------------------------------------------------------------
+
+def _six(text_: str) -> str:
+    return f"## 6. All user messages\n<user-message>\n{text_}\n</user-message>"
+
+
+@pytest.mark.asyncio
+async def test_section_six_is_carried_forward_word_for_word_over_two_compactions(tmp_path):
+    first_c = _reply(6).replace("message 6", "first compaction message")
+    second_c = _reply(6).replace("message 6", "second compaction message")
+    model = PModel(replies={"C": [first_c, second_c]})
+    ctx = _agent(tmp_path, model)
+    session = ctx.scope.session
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    await _step(ctx)
+    assert "first compaction message" in session.messages[0]["content"]
+
+    _fill(session)                                                   # the conversation grows again
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    assert "Shard C" not in model.requests[-1][-1]["content"]
+    assert "write only the user messages that come after that header" in model.requests[-1][-1]["content"]
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    await _step(ctx)
+    header = session.messages[0]["content"]
+    assert header.index("first compaction message") < header.index("second compaction message")
+    assert header.count("<all-user-messages>") == 1
+
+
+@pytest.mark.asyncio
+async def test_over_the_user_messages_budget_the_oldest_messages_are_cut_to_their_first_line(tmp_path):
+    long_first = _six("old first line\n" + "z" * 3000)
+    model = PModel(replies={"C": [long_first, _six("the newest message")]})
+    ctx = _agent(tmp_path, model, size=3000)
+    session = ctx.scope.session
+    _points(ctx, user_messages_budget=500)
+    await _ready_sidecar(ctx)
+    _points(ctx, swap_in=-50, precompute_in=-5000, user_messages_budget=500)
+    await _step(ctx)
+    _fill(session, size=3000)
+    _points(ctx, user_messages_budget=500)
+    await _ready_sidecar(ctx)
+    _points(ctx, swap_in=-50, precompute_in=-5000, user_messages_budget=500)
+    await _step(ctx)
+    header = session.messages[0]["content"]
+    assert "old first line [shortened; the full message is in the Transcript]" in header and "z" * 3000 not in header
+    assert "the newest message" in header
+
+
+@pytest.mark.asyncio
+async def test_a_single_request_reply_without_the_tag_is_kept_whole_and_not_carried(tmp_path):
+    model = PModel(replies={"full": ["## 6. All user messages\nthey asked for things\n\n## 9. Context for Continuing Work\nnext"] * 3})
+    ctx = _agent(tmp_path, model)
+    _points(ctx)
+    ctx.scope.session.log("marker")                                   # (keeps the log non-empty)
+    ctx.reconfigure(compaction=replace(ctx.config.compaction, shard_min_tokens=10**9))   # one request, no shards
+    await _ready_sidecar(ctx)
+    assert model.kinds.count("full") == 1 and "they asked for things" in ctx.sidecar.summary and \
+        "<all-user-messages>" not in ctx.sidecar.summary

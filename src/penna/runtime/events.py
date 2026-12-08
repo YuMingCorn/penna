@@ -156,17 +156,41 @@ class SteeringInjected(Event):
 
 @dataclass(kw_only=True)
 class CompactionStarted(Event):
-    kind: Literal["clear", "summary"]
+    kind: Literal["clear", "summary", "swap"]
     reason: str
     tokens_before: int
 
 
 @dataclass(kw_only=True)
 class CompactionDone(Event):
-    kind: Literal["clear", "summary"]
+    kind: Literal["clear", "summary", "swap"]
     tokens_before: int
     tokens_after: int
     detail: str = ""
+
+
+@dataclass(kw_only=True)
+class SidecarStarted(Event):
+    """precompute 策略：背景開始寫摘要。snapshot = 摘要涵蓋的訊息數。"""
+    snapshot: int
+    tokens_before: int
+
+
+@dataclass(kw_only=True)
+class SidecarReady(Event):
+    snapshot: int
+    seconds: float
+
+
+@dataclass(kw_only=True)
+class SidecarFailed(Event):
+    error: str
+
+
+@dataclass(kw_only=True)
+class SidecarWaiting(Event):
+    """到了換手點背景摘要還沒寫完：等它寫完再換。"""
+    tokens_before: int
 
 
 @dataclass(kw_only=True)

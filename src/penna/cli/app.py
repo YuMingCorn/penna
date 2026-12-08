@@ -561,6 +561,7 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
         try:
             return 1 if (await dispatch(args.subcommand, app)).error else 0
         finally:
+            agent.discard_sidecar("shutdown")
             await agent.services.aclose()
     return await run_session(args, boot, console, agent, cfg)
 
@@ -822,6 +823,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         _close_router(router)
         if screen is not None:
             screen.close()
+        agent.discard_sidecar("shutdown")   # 還在背景跑的摘要請求隨程式結束取消
         await agent.services.aclose()
         if trace is not None:
             trace.lifecycle("shutdown_complete", status="error" if exit_code else "ok", exit_code=exit_code)

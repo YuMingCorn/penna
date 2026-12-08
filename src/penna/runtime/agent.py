@@ -24,6 +24,7 @@ from ..config.defaults import (
     MAX_UNVERIFIED_TASKS,
 )
 from ..context.compact import CompactionConfig
+from ..context.precompute import Sidecar, SidecarState, write_sidecar_json
 from ..context.config import DEFAULT_LANGUAGE, ChildEnv
 from ..context.project import Block, ProjectContext
 from ..context.prompt import mode_blocks, static_system_blocks
@@ -314,6 +315,8 @@ class Agent:
     scope: AgentScope
     # 凍結的系統提示（區塊, 凍結當下的工具名稱）；None = 下次要用時重組。見 system_prompt_blocks / refresh_system_prompt
     _frozen_prompt: tuple[list[Block], list[str]] | None = field(default=None, init=False, repr=False)
+    # precompute 策略的背景摘要：要比單次 query（TurnRunner）活得久，所以由 Agent 持有。只有 lead 會用到
+    sidecar: Sidecar | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def create(cls, workdir: Path, model: ModelClient, session: Session, *, config: RunConfig | None = None,
@@ -333,6 +336,7 @@ class Agent:
         return agent
 
     def adopt_session(self, session: Session) -> None:
+        self.discard_sidecar("conversation changed")   # 換對話：背景摘要寫的是舊的那一段，記錄也寫進舊對話
         self.scope.session = session
         self.refresh_system_prompt()   # 新的對話：訊息從頭開始，前綴快取本來就是空的，這時才換新的系統提示
         self.scope.usage.reset()
@@ -341,9 +345,13 @@ class Agent:
 
     def reconfigure(self, **changes: Any) -> None:
         shown = any(k in PROMPT_CONFIG_FIELDS and getattr(self.config, k) != v for k, v in changes.items())
+        strategy = self.config.compaction.strategy
         self.config = replace(self.config, **changes)
         if shown:
             self.refresh_system_prompt()
+            self.discard_sidecar("system prompt changed")
+        if self.config.compaction.strategy != strategy:
+            self.discard_sidecar("compaction strategy changed")
         if GATE_CONFIG_FIELDS.intersection(changes):
             self.scope.execution_gate.configure(
                 enabled=self.config.execution_gates,
@@ -370,10 +378,13 @@ class Agent:
         派生的 agent 沿用上層的那一份，不呼叫這個。"""
         self.scope.run = new_run_limits(self.config, self.window_tokens())
 
-    def record_model_call(self, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> None:
+    def record_model_call(self, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0, *,
+                          update_context: bool = True) -> None:
+        """update_context=False：這次呼叫不是主對話的請求（背景摘要），不要拿它的 prompt 數去動上下文進度條。"""
         model_name = getattr(self.scope.model, "name", "") or ""
         cost = estimate_cost_usd(model_name, prompt_tokens or 0, completion_tokens or 0, cached_tokens or 0)
-        self.scope.usage.call(prompt_tokens, completion_tokens, cached_tokens, cost_usd=cost)
+        self.scope.usage.call(prompt_tokens, completion_tokens, cached_tokens, cost_usd=cost,
+                              update_context=update_context)
         self.scope.run.ledger.charge((prompt_tokens or 0) + (completion_tokens or 0))
         self.scope.session.log("usage_delta", agent=self.scope.name, prompt_tokens=prompt_tokens or 0,
                                completion_tokens=completion_tokens or 0, cached_tokens=cached_tokens or 0,
@@ -381,6 +392,20 @@ class Agent:
 
     def effective_compaction(self) -> CompactionConfig:
         return self.config.compaction.at_window(self.window_tokens())
+
+    def discard_sidecar(self, reason: str) -> None:
+        """Cancel and drop the background Summary, pending or ready: what it describes is gone or has changed."""
+        sidecar, self.sidecar = self.sidecar, None
+        if sidecar is not None:
+            sidecar.discard(reason)
+
+    def sidecar_changed(self, sidecar: Sidecar) -> None:
+        """Every Sidecar state change: one record in the conversation log and a debug copy in the trace directory."""
+        session = self.scope.session
+        session.log("sidecar", agent=self.scope.name, state=sidecar.state.value, snapshot=sidecar.snapshot,
+                    error=sidecar.error, reason=sidecar.reason)
+        if session.trace is not None and sidecar.state is not SidecarState.PENDING:
+            write_sidecar_json(session.trace.root, sidecar)
 
     def use_tasks(self, store: TaskStore, reminder_every: int = 3) -> None:
         from ..tools.tasks import task_reminder_hook, task_tools
