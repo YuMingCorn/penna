@@ -19,7 +19,7 @@ This skill checks six safety properties and deadlock freedom across Penna's stre
 
 ## Coverage Record
 
-Last verified sync commit: `695235bc8616fcfb396a852420d2e55ca8cd2ade`
+Last verified sync commit: `26fe5cfb42d00754a576d73208652d78bd525bef`
 
 Covered files and functions:
 - `src/penna/runtime/loop.py`:
@@ -50,7 +50,7 @@ Covered files and functions:
 Run this diff against the last verified sync commit:
 
 ```powershell
-git diff 695235bc8616fcfb396a852420d2e55ca8cd2ade -- src/penna/runtime/executor.py src/penna/runtime/loop.py src/penna/context/session.py src/penna/model/client.py src/penna/model/pool.py
+git diff 26fe5cfb42d00754a576d73208652d78bd525bef -- src/penna/runtime/executor.py src/penna/runtime/loop.py src/penna/context/session.py src/penna/model/client.py src/penna/model/pool.py
 ```
 
 Also inspect uncommitted edits in those files (`git diff -- ...`). If any covered function changed shape (split/merged `await` points, new cancellation/claim/batching guard, changed `StreamRestart` settlement, or changed `repair()` behavior), update `.agents/skills/verify-tool-turn-lifecycle/ToolTurnLifecycle.tla` from the code BEFORE running TLC.
@@ -94,9 +94,9 @@ When you intentionally change covered product code:
 3. Rerun `/statechart`. If an invariant that previously failed now passes because you fixed a product bug, verify the check can still fail by briefly breaking the fix in a scratch copy of the model and confirming TLC catches it.
 4. Update the Coverage Record and move the `Last verified sync commit` hash forward ONLY after you have confirmed that `ToolTurnLifecycle.tla` accurately describes the code at the new commit and `/statechart` produces the expected result.
 
-## Known Baseline Findings (verified at `695235bc8616fcfb396a852420d2e55ca8cd2ade`)
+## Known Baseline Findings (verified at `26fe5cfb42d00754a576d73208652d78bd525bef`)
 
-At `695235bc8616fcfb396a852420d2e55ca8cd2ade`, TLC checks 4,406 distinct reachable states (8,137 states generated, <1 second):
+At `26fe5cfb42d00754a576d73208652d78bd525bef`, TLC checks 4,406 distinct reachable states (8,137 states generated, <1 second):
 - **Hold**: `NoUnapprovedToolRun`, `NoEarlyWriteRun`, `NoConcurrentWithWrite`, `NoDuplicateExecution`, `CheckpointBeforeMutation`, `SessionPairingExact`, `NoDeadlock`.
 - **Fail**: None. Both baseline bugs from `e781deed4691d792a43ebba22d725324a4560909` remain resolved, and both new mid-turn steering transitions (`SteerMidStream`, `SteerMidBatch`) are verified:
   1. Late `ToolCallArgsDelta` / unclaimed early launches: `_finish` parses and validates `c.raw_args` first, `_claim(c, args)` matches on `(id, name)` and validated canonical `args` (reusing identical parsed args without duplicate execution, while invalid late deltas set `c.error`), and `_settle_unclaimed(claimed)` cancels and settles all unclaimed early `prep`/`task` futures before `_checkpoint` and foreground batches.
@@ -110,4 +110,5 @@ At `695235bc8616fcfb396a852420d2e55ca8cd2ade`, TLC checks 4,406 distinct reachab
 - Not covered:
   - Steering that arrives just as an `Answered` text turn ends (`evaluate_termination` -> `NextTurn`): it runs no tools, so it is tested in `tests/test_mid_turn_injection.py` instead of modeled.
   - `prev.prep` chaining between two early-launched calls (`executor.py:286-287`), which requires at least 3 tool calls in one turn because `maybe_launch(k)` only fires when a higher-index `ToolCallStart` arrives.
+  - The precompute compaction strategy's background Sidecar (`context/precompute.py`, `loop._precompute_phase`): it sends model requests only, runs no tool and appends no message, so it cannot reach the modelled turn lifecycle; its Swap replaces messages between turns like the synchronous compaction (not modeled; tested in `tests/test_compact_precompute.py`).
   - Multi-turn `CallBreaker` streak/denial memory across turns, `EventQueue` overflow/backpressure, `_post` (`after_call`) hook output rewriting, compaction between turns, and subagent/worktree concurrency (`task/store.py`, `tools/worktree.py`).
