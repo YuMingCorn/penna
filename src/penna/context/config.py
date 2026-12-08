@@ -8,6 +8,13 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, NamedTuple, TypeVar
 
+from ..config.defaults import (
+    COMPACT_HARD_RATIO,
+    COMPACT_KEEP_RECENT_TURNS,
+    COMPACT_SOFT_RATIO,
+    DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_MAX_TURNS,
+)
 from ..permission.modes import normalize_mode
 from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
 from ..utils.redact import redact_secrets
@@ -30,7 +37,7 @@ def scrub_error_text(text: str, known_secrets: Iterable[str] = ()) -> str:
     return redact_secrets(mask_url_password(text), known_secrets)
 
 
-DEFAULT_CONTEXT_TOKENS = 256_000
+DEFAULT_CONTEXT_TOKENS = DEFAULT_CONTEXT_WINDOW
 FALLBACK_MODEL = "qwen3.8-flash-next"
 DEFAULT_LANGUAGE = "繁體中文"
 PROFILE_NAMES = ("coding", "office")
@@ -305,8 +312,8 @@ class Config:
     context_tokens: int
     max_turns: int
     max_concurrent_model_calls: int | None
-    compact_clear_tokens: int = 64_000
-    compact_summary_tokens: int = 100_000
+    compact_clear_tokens: int = 0
+    compact_summary_tokens: int = 0
     max_query_tokens: int = 0
     instruction_max_chars: int = 12_000
     task_list: str = "default"
@@ -324,9 +331,9 @@ class Config:
     classifier_timeout: float = 60.0
     classifier_fail_limit: int = 2
     classifier_retry_after: float = 60.0
-    compact_keep_recent: int = 2
-    compact_threshold: float = 0.8
-    compact_clear_ratio: float = 0.5
+    compact_keep_recent: int = COMPACT_KEEP_RECENT_TURNS
+    compact_threshold: float = COMPACT_HARD_RATIO
+    compact_clear_ratio: float = COMPACT_SOFT_RATIO
     memory_select: bool = True
     auto_memory: bool = True
     team_memory: bool = False
@@ -366,7 +373,7 @@ class Config:
             mode=env_str("AGENT_MODE", "default"),
             workdir=Path(env_str("AGENT_WORKDIR", os.getcwd())).expanduser().resolve(),
             context_tokens=env_int("AGENT_CONTEXT_TOKENS", DEFAULT_CONTEXT_TOKENS),
-            max_turns=env_int("AGENT_MAX_TURNS", 100),
+            max_turns=env_int("AGENT_MAX_TURNS", DEFAULT_MAX_TURNS),
             max_concurrent_model_calls=env_int("AGENT_MAX_CONCURRENT_MODEL_CALLS", 0) or None,
             auto_memory=not env_bool("PENNA_DISABLE_AUTO_MEMORY", False),
             language=_language_from_env(),
@@ -395,8 +402,8 @@ PROFILE_REGISTRY: dict[str, ProfileRow] = {
     "task_reminder_turns": ProfileRow(3, 0, "AGENT_TASK_REMINDER_TURNS"),
     "inline_tool_calls": ProfileRow(True, False, "AGENT_INLINE_TOOL_CALLS"),
     "edit_reindent": ProfileRow(True, False, "AGENT_EDIT_REINDENT"),
-    "compact_clear_tokens": ProfileRow(64_000, 0, "AGENT_COMPACT_CLEAR_TOKENS"),
-    "compact_summary_tokens": ProfileRow(100_000, 0, "AGENT_COMPACT_SUMMARY_TOKENS"),
+    "compact_clear_tokens": ProfileRow(0, 0, "AGENT_COMPACT_CLEAR_TOKENS"),
+    "compact_summary_tokens": ProfileRow(0, 0, "AGENT_COMPACT_SUMMARY_TOKENS"),
     "memory_select": ProfileRow(False, False, "AGENT_MEMORY_SELECT"),   # 本機也關：挑選請求跟主對話開頭不同，快取幫不上忙，每輪多一次冷的提示處理
 }
 

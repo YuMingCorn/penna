@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from ..runtime import events as ev
 from ..task.store import TaskError, TaskStore
@@ -12,21 +13,61 @@ def _changed(tctx: ToolContext, task, action: str) -> None:
                              action=action))
 
 
-STATUS_ALIASES = {"done": "completed", "finished": "completed", "complete": "completed",
-                  "wip": "in_progress", "active": "in_progress", "running": "in_progress", "working": "in_progress",
-                  "in-progress": "in_progress", "todo": "pending", "open": "pending", "blocked": "needs_attention",
-                  "delete": "deleted", "cancel": "deleted", "cancelled": "deleted", "canceled": "deleted"}
+def _record_gate_trace(tctx: ToolContext, op: str, decision: Any, gate: Any) -> None:
+    if tctx.session is not None and tctx.session.trace is not None:
+        tctx.session.trace.obs.path_checkpoint(
+            "task_gate",
+            op,
+            "gate",
+            allowed=decision.allowed,
+            gate=decision.gate,
+            reason=decision.reason,
+            **gate.metrics().to_dict(),
+        )
 
 
-def _text(v) -> str | None:
-    """JSON null／空白 → None；其他值轉成去頭尾空白的字串（絕不產生 "None"）。"""
-    if v is None:
+STATUS_ALIASES = {
+    "done": "completed",
+    "finished": "completed",
+    "complete": "completed",
+    "completed": "completed",
+    "wip": "in_progress",
+    "active": "in_progress",
+    "running": "in_progress",
+    "working": "in_progress",
+    "in-progress": "in_progress",
+    "in progress": "in_progress",
+    "in_progress": "in_progress",
+    "todo": "pending",
+    "open": "pending",
+    "queued": "pending",
+    "pending": "pending",
+    "blocked": "blocked",
+    "block": "blocked",
+    "stuck": "blocked",
+    "waiting": "blocked",
+    "cancel": "cancelled",
+    "canceled": "cancelled",
+    "cancelled": "cancelled",
+    "abort": "cancelled",
+    "aborted": "cancelled",
+    "delete": "deleted",
+    "deleted": "deleted",
+    "remove": "deleted",
+    "needs_attention": "needs_attention",
+    "attention": "needs_attention",
+}
+
+
+def _text(v: Any) -> str | None:
+    """JSON null／空白／非純量 → None；其他純量轉成去頭尾空白的字串（絕不產生 "None"）。"""
+    if v is None or isinstance(v, (bool, list, dict)):
         return None
     s = str(v).strip()
     return s or None
 
 
-def _first(args: dict, *keys: str) -> str | None:
+def _first(args: dict[str, Any], *keys: str) -> str | None:
     for k in keys:
         v = _text(args.get(k))
         if v is not None:
@@ -34,20 +75,63 @@ def _first(args: dict, *keys: str) -> str | None:
     return None
 
 
-def _task_id(args: dict) -> str | None:
+def _pick_raw(args: dict[str, Any], *keys: str) -> Any:
+    for k in keys:
+        if k in args and args[k] is not None:
+            return args[k]
+    lowered = {str(k).lower(): v for k, v in args.items()}
+    for k in keys:
+        val = lowered.get(k.lower())
+        if val is not None:
+            return val
+    return None
+
+
+def _pick_text(args: dict[str, Any], *keys: str) -> str | None:
+    for k in keys:
+        if k in args:
+            v = _text(args[k])
+            if v is not None:
+                return v
+    lowered = {str(k).lower(): v for k, v in args.items()}
+    for k in keys:
+        v = _text(lowered.get(k.lower()))
+        if v is not None:
+            return v
+    return None
+
+
+def _copy_text_field(args: dict[str, Any], out: dict[str, Any], target: str, *aliases: str) -> None:
+    text = _pick_text(args, target, *aliases)
+    if text is not None:
+        out[target] = text
+        return
+    raw = _pick_raw(args, target, *aliases)
+    if raw is not None and (isinstance(raw, bool) or not isinstance(raw, (str, int, float))):
+        out[target] = raw
+
+
+def _normalize_id(val: Any) -> str | None:
+    if isinstance(val, bool) or not isinstance(val, (str, int)):
+        return None
+    s = str(val).strip().lstrip("#").strip()
+    return s or None
+
+
+def _task_id(args: dict[str, Any]) -> str | None:
     v = _first(args, "taskId", "id", "task_id")
     return v.lstrip("#").strip() or None if v is not None else None
 
 
-def _ids(v) -> list[str]:
-    items = [v] if isinstance(v, (str, int)) else list(v) if isinstance(v, (list, tuple)) else []
+def _ids(v: Any) -> list[str]:
+    items = [v] if isinstance(v, (str, int)) and not isinstance(v, bool) else list(v) if isinstance(v, (list, tuple)) else []
     if len(items) == 1 and isinstance(items[0], str) and "," in items[0]:
         items = items[0].split(",")
     out = [s.lstrip("#").strip() for s in (_text(i) for i in items) if s is not None]
     return list(dict.fromkeys(i for i in out if i))
 
 
-def _status(v) -> str | None:
+def _status(v: Any) -> str | None:
     s = _text(v)
     if s is None:
         return None
@@ -55,26 +139,147 @@ def _status(v) -> str | None:
     return STATUS_ALIASES.get(s, s)
 
 
-def _args(args) -> dict:
+def _args(args: Any) -> dict[str, Any]:
     return args if isinstance(args, dict) else {}
+
+
+def _normalize_task_list_args(args: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        return {}
+    out: dict[str, Any] = {}
+    raw_status = _pick_raw(args, "status", "statuses", "state", "filter")
+    if isinstance(raw_status, (list, tuple)):
+        parts: list[str] = []
+        has_all = False
+        for item in raw_status:
+            if not isinstance(item, str):
+                continue
+            norm = _status(item)
+            if norm is None:
+                continue
+            if norm in ("all", "*"):
+                has_all = True
+                break
+            parts.append(norm)
+        if parts and not has_all:
+            out["status"] = ",".join(dict.fromkeys(parts))
+    elif isinstance(raw_status, str):
+        stripped = raw_status.strip()
+        if stripped and stripped.lower() not in ("all", "*"):
+            parts = []
+            has_all = False
+            for part in stripped.split(","):
+                norm = _status(part)
+                if norm is None:
+                    continue
+                if norm in ("all", "*"):
+                    has_all = True
+                    break
+                parts.append(norm)
+            if parts and not has_all:
+                out["status"] = ",".join(dict.fromkeys(parts))
+    raw_owner = _pick_raw(args, "owner", "assignee", "agent")
+    if isinstance(raw_owner, str):
+        owner = raw_owner.strip()
+        if owner and owner.lower() not in ("all", "*"):
+            out["owner"] = owner
+    return out
+
+
+def _normalize_task_create_args(args: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        return {}
+    out: dict[str, Any] = {}
+    _copy_text_field(args, out, "subject", "title", "name")
+    _copy_text_field(args, out, "description", "desc", "details")
+    raw_blocked = _pick_raw(args, "blockedBy", "blocked_by", "depends_on", "dependencies")
+    if raw_blocked is not None:
+        coerced = _ids(raw_blocked)
+        if coerced or isinstance(raw_blocked, list):
+            out["blockedBy"] = coerced
+    raw_iso = _pick_raw(args, "isolation")
+    if isinstance(raw_iso, str):
+        out["isolation"] = raw_iso.strip().lower() or "none"
+    elif raw_iso is not None:
+        out["isolation"] = raw_iso
+    _copy_text_field(args, out, "activeForm", "active_form")
+    _copy_text_field(args, out, "verification_criteria", "verificationCriteria", "criteria")
+    return out
+
+
+def _normalize_task_update_args(args: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        return {}
+    out: dict[str, Any] = {}
+    raw_id = _pick_raw(args, "taskId", "task_id", "id")
+    if raw_id is not None:
+        tid = _normalize_id(raw_id)
+        if tid is not None:
+            out["taskId"] = tid
+        elif isinstance(raw_id, bool) or not isinstance(raw_id, (str, int)):
+            out["taskId"] = raw_id
+    raw_status = _pick_raw(args, "status", "state")
+    if isinstance(raw_status, str):
+        norm = _status(raw_status)
+        if norm is not None:
+            out["status"] = norm
+    elif raw_status is not None:
+        out["status"] = raw_status
+    _copy_text_field(args, out, "owner", "assignee")
+    _copy_text_field(args, out, "subject", "title")
+    _copy_text_field(args, out, "description", "desc")
+    _copy_text_field(args, out, "activeForm", "active_form")
+    _copy_text_field(args, out, "result", "summary")
+    _copy_text_field(args, out, "verification_criteria", "verificationCriteria", "criteria")
+    _copy_text_field(args, out, "verification_evidence", "verificationEvidence", "evidence")
+    for target, alias in (("addBlockedBy", "add_blocked_by"),
+                          ("removeBlockedBy", "remove_blocked_by"),
+                          ("addBlocks", "add_blocks")):
+        raw_ids = _pick_raw(args, target, alias)
+        if raw_ids is not None:
+            coerced = _ids(raw_ids)
+            if coerced or isinstance(raw_ids, list):
+                out[target] = coerced
+    return out
+
+
+def _normalize_task_get_args(args: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        return {}
+    out: dict[str, Any] = {}
+    raw_id = _pick_raw(args, "taskId", "task_id", "id")
+    if raw_id is not None:
+        tid = _normalize_id(raw_id)
+        if tid is not None:
+            out["taskId"] = tid
+        elif isinstance(raw_id, bool) or not isinstance(raw_id, (str, int)):
+            out["taskId"] = raw_id
+    return out
 
 
 def task_tools(store: TaskStore) -> list[Tool]:
     async def create(args: dict, tctx: ToolContext) -> ToolOutput:
-        args = _args(args)
+        args = _normalize_task_create_args(_args(args))
         subject = _first(args, "subject", "title", "name")
         if subject is None:
             return ToolOutput("Error: TaskCreate 需要非空的 subject（簡短的祈使句標題，例如 'Add login test'）", True)
+        if tctx.agent is not None:
+            gate = tctx.agent.scope.execution_gate
+            decision = gate.check_task_create(store)
+            _record_gate_trace(tctx, "create", decision, gate)
+            if not decision.allowed:
+                return ToolOutput(f"Error: [hard_gate:{decision.gate}] {decision.reason}", True)
         try:
             t = store.create(subject, _first(args, "description") or "", _ids(args.get("blockedBy")),
-                             _first(args, "isolation") or "none", _first(args, "activeForm") or "")
+                             _first(args, "isolation") or "none", _first(args, "activeForm") or "",
+                             verification_criteria=_first(args, "verification_criteria") or "")
         except TaskError as e:
             return ToolOutput(f"Error: {e}", True)
         _changed(tctx, t, "created")
         return ToolOutput(f"Created task #{t.id}: {t.subject}\n\n{store.render()}")
 
     async def update(args: dict, tctx: ToolContext) -> ToolOutput:
-        args = _args(args)
+        args = _normalize_task_update_args(_args(args))
         tid = _task_id(args)
         if tid is None:
             return ToolOutput("Error: TaskUpdate 需要 taskId（例如 \"1\"）；先用 TaskList 看有哪些任務", True)
@@ -105,11 +310,28 @@ def task_tools(store: TaskStore) -> list[Tool]:
                 if dirty:
                     return ToolOutput(f"Error: 任務 #{tid} 的 worktree 還有未 commit 的變更：{', '.join(dirty[:10])}。"
                                       "請先在 worktree 裡 git add 與 git commit，再標成 completed。", True)
+        if tctx.agent is not None and status in ("in_progress", "completed"):
+            try:
+                cur = store.get(tid)
+            except TaskError as e:
+                return ToolOutput(f"Error: {e}", True)
+            gate = tctx.agent.scope.execution_gate
+            decision = gate.check_task_update(
+                store,
+                cur,
+                status,
+                verification_evidence=_first(args, "verification_evidence"),
+            )
+            _record_gate_trace(tctx, "update", decision, gate)
+            if not decision.allowed:
+                return ToolOutput(f"Error: [hard_gate:{decision.gate}] {decision.reason}", True)
         try:
             t, old = store.update(
                 tid, agent=tctx.agent_name, status=status, owner=_first(args, "owner"),
                 subject=_first(args, "subject", "title"), description=_first(args, "description"),
                 active_form=_first(args, "activeForm"), result=_first(args, "result"),
+                verification_criteria=_first(args, "verification_criteria"),
+                verification_evidence=_first(args, "verification_evidence"),
                 add_blocked_by=add or None, remove_blocked_by=remove or None)
             for b in blocks:
                 store.update(b, agent=tctx.agent_name, add_blocked_by=[tid])
@@ -129,25 +351,41 @@ def task_tools(store: TaskStore) -> list[Tool]:
         return ToolOutput(f"Updated task #{t.id} ({old} → {t.status}){note}\n\n{store.render()}")
 
     async def list_(args: dict, tctx: ToolContext) -> ToolOutput:
-        args = _args(args)
-        status, owner = _status(args.get("status")), _first(args, "owner")
-        if status is None and owner is None:
+        args = _normalize_task_list_args(_args(args))
+        status_raw, owner = _text(args.get("status")), _first(args, "owner")
+        wanted_statuses: set[str] | None = None
+        if status_raw is not None:
+            parts = {s for s in (_status(p) for p in status_raw.split(",")) if s}
+            if parts:
+                wanted_statuses = parts
+        if wanted_statuses is None and owner is None:
             return ToolOutput(store.render())
         tasks = store.list()
         statuses = {t.id: t.status for t in tasks}
-        shown = [t for t in tasks if (status is None or t.status == status) and (owner is None or t.owner == owner)]
+        shown = [t for t in tasks
+                 if (wanted_statuses is None or t.status in wanted_statuses)
+                 and (owner is None or t.owner == owner)]
         return ToolOutput("\n".join(t.line(statuses=statuses) for t in shown) or "(no matching tasks)")
 
     async def get(args: dict, tctx: ToolContext) -> ToolOutput:
-        tid = _task_id(_args(args))
+        tid = _task_id(_normalize_task_get_args(_args(args)))
         if tid is None:
             return ToolOutput("Error: TaskGet 需要 taskId（例如 \"1\"）", True)
         try:
             t = store.get(tid)
         except TaskError as e:
             return ToolOutput(f"Error: {e}", True)
-        lines = [t.line(store), f"status: {t.status}", f"owner: {t.owner or '-'}",
-                 f"blockedBy: {', '.join('#' + b for b in t.blockedBy) or '-'}", f"isolation: {t.isolation}"]
+        lines = [
+            t.line(store),
+            f"status: {t.status}",
+            f"owner: {t.owner or '-'}",
+            f"blockedBy: {', '.join('#' + b for b in t.blockedBy) or '-'}",
+            f"isolation: {t.isolation}",
+            f"verification_criteria: {t.verification_criteria or '-'}",
+            f"verification_evidence: {t.verification_evidence or '-'}",
+            f"created_at: {t.created_at}",
+            f"updated_at: {t.updated_at}",
+        ]
         if t.description:
             lines += ["", t.description]
         if t.result:
@@ -165,28 +403,43 @@ def task_tools(store: TaskStore) -> list[Tool]:
                   "blockedBy": {**ids, "description": "Task ids that must be completed first"},
                   "isolation": {"type": "string", "enum": ["none", "worktree"],
                                 "description": "worktree = run in an isolated git worktree"},
-                  "activeForm": {"type": "string", "description": "Present continuous, e.g. 'Adding login test'"}},
+                  "activeForm": {"type": "string", "description": "Present continuous, e.g. 'Adding login test'"},
+                  "verification_criteria": {"type": "string",
+                                            "description": "Concrete check/command proving the task is complete"}},
                  ["subject"]),
-             create, kind="other", auto_allow=True),
+             create, kind="other", auto_allow=True,
+             normalize_args=_normalize_task_create_args,
+             example_args={"subject": "Add login test", "verification_criteria": "pytest passes"}),
         Tool("TaskUpdate",
              "Update a task. Setting in_progress claims the task and fails if blockers "
              "are not completed or another agent owns it.",
              obj({"taskId": {"type": "string"},
                   "status": {"type": "string",
-                             "enum": ["pending", "in_progress", "completed", "needs_attention", "deleted"],
+                             "enum": ["pending", "in_progress", "completed", "blocked", "cancelled",
+                                      "needs_attention", "deleted"],
                              "description": "deleted removes the task and unblocks its dependents"},
                   "owner": {"type": "string"}, "subject": {"type": "string"}, "description": {"type": "string"},
                   "activeForm": {"type": "string"},
                   "result": {"type": "string", "description": "Short outcome when completing"},
+                  "verification_criteria": {"type": "string",
+                                            "description": "Concrete check/command proving the task is complete"},
+                  "verification_evidence": {"type": "string",
+                                            "description": "Observed verification output or evidence"},
                   "addBlockedBy": ids, "removeBlockedBy": ids, "addBlocks": ids},
                  ["taskId"]),
-             update, kind="other", auto_allow=True),
+             update, kind="other", auto_allow=True,
+             normalize_args=_normalize_task_update_args,
+             example_args={"taskId": "1", "status": "in_progress"}),
         Tool("TaskList", "List all tasks with status, owner and blockers.",
-             obj({"status": {"type": "string", "description": "Optional status filter"},
+             obj({"status": {"type": "string", "description": "Optional status filter (or comma-separated statuses)"},
                   "owner": {"type": "string", "description": "Optional owner filter"}}), list_,
-             kind="other", read_only=True, auto_allow=True),
+             kind="other", read_only=True, auto_allow=True,
+             normalize_args=_normalize_task_list_args,
+             example_args={}),
         Tool("TaskGet", "Show one task in detail.", obj({"taskId": {"type": "string"}}, ["taskId"]), get,
-             kind="other", read_only=True, auto_allow=True),
+             kind="other", read_only=True, auto_allow=True,
+             normalize_args=_normalize_task_get_args,
+             example_args={"taskId": "1"}),
     ]
 
 

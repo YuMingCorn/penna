@@ -13,7 +13,7 @@ from rich.console import Console
 from penna.cli.commands import App, dispatch
 from penna.cli.render import Renderer
 from penna.cli.views import effective_window
-from penna.context.compact import CompactionConfig
+from penna.context.compact import CompactionConfig, compute_compaction_thresholds
 from penna.context.config import DEFAULT_CONTEXT_TOKENS, Config
 from penna.context.project import ProjectContext
 from penna.context.session import Session
@@ -89,12 +89,13 @@ async def started(tmp_path, lead_engine: FakeOllama, *others: tuple[str, FakeOll
 async def test_switching_to_a_node_whose_engine_reports_another_window_updates_thresholds_and_denominator(tmp_path):
     app = await started(tmp_path, FakeOllama(loaded=4096), ("big", FakeOllama(loaded=16384), BIG_URL))
     ctx = app.agent
-    assert (effective_window(ctx), ctx.effective_compaction().summarize_at, app.renderer.window) == (4096, 3276, 4096)
+    assert (effective_window(ctx), ctx.effective_compaction().summarize_at, app.renderer.window) == (
+        4096, compute_compaction_thresholds(4096)[1], 4096)
 
     await dispatch("/model big", app)
     assert ctx.scope.model is ctx.services.model_pool.models["big"]
     assert (effective_window(ctx), app.renderer.window) == (16384, 16384)
-    assert (ctx.effective_compaction().clear_at, ctx.effective_compaction().summarize_at) == (8192, 13107)
+    assert (ctx.effective_compaction().clear_at, ctx.effective_compaction().summarize_at) == compute_compaction_thresholds(16384)
     assert "已切換模型" in out(app) and "上下文視窗 16,384 tokens（引擎回報）" in out(app)
 
     clear(app)
@@ -102,7 +103,8 @@ async def test_switching_to_a_node_whose_engine_reports_another_window_updates_t
     assert "視窗 16,384 tokens（引擎回報）" in out(app)
 
     await dispatch("/model main", app)                     # 切回去：4096 又回來了
-    assert (effective_window(ctx), ctx.effective_compaction().summarize_at) == (4096, 3276)
+    assert (effective_window(ctx), ctx.effective_compaction().summarize_at) == (
+        4096, compute_compaction_thresholds(4096)[1])
 
 
 @pytest.mark.asyncio
@@ -165,7 +167,7 @@ async def test_config_set_context_tokens_is_a_setting_that_caps_but_never_raises
     await dispatch("/config set context_tokens 2048", app)
     assert app.cfg.context_tokens == 2048 and app.cfg.context_explicit is True
     assert app.agent.window_tokens() == 2048 and app.agent.scope.model.window.source == "setting"
-    assert app.agent.effective_compaction().summarize_at == 1638
+    assert app.agent.effective_compaction().summarize_at == compute_compaction_thresholds(2048)[1]
     await dispatch("/config set context_tokens 50000", app)
     assert app.agent.window_tokens() == 4096 and app.agent.scope.model.window.engine_tokens == 4096
     assert "超過伺服器實際提供的 4,096" in app.agent.scope.model.window.warning

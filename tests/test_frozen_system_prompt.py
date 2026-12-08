@@ -70,7 +70,7 @@ async def test_a_memory_written_by_a_tool_call_does_not_change_the_next_requests
     home, repo, index = _tree(tmp_path)
     write = call("Write", {"file_path": str(index), "content": f"{OLD_LINE}\n{NEW_LINE}"}, "w1")
     model = FakeModel(call("Glob", {"pattern": "*"}, "g1"), write, text("存好了"), text("第二個問題的回答"))
-    agent = _agent(repo, home, model)
+    agent = _agent(repo, home, model, execution_gates=False)
 
     await _run(query("先看一下", agent))
     await _run(query("再問一個", agent))               # 同一段對話的下一個請求

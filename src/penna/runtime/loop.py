@@ -7,11 +7,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, TypeVar, assert_never
 
+from ..config.defaults import (
+    COMPACT_COOLDOWN_DIVISOR,
+    COMPACT_COOLDOWN_FLOOR_TOKENS,
+    COMPACT_MIN_REDUCTION_RATIO,
+)
 from ..context.compact import (SUMMARY_OUTPUT_BUDGET, MessageTokenMemo, clear_old_tool_outputs, collect_kept,
-                               estimate_text, estimate_tokens, fit_tool_results, is_context_overflow, kept_context,
-                               kept_tail_note, merge_kept, parse_kept, select_recent_tail, shorten_message,
-                               shrink_for_summary, summarize, summarize_on_main_prefix, summary_instruction,
-                               summary_message)
+                               estimate_text, estimate_tokens, extract_structured_state, fit_tool_results,
+                               is_context_overflow, kept_context, kept_tail_note, merge_kept, parse_kept,
+                               progressive_hard_truncate, select_recent_tail, shorten_message, shrink_for_summary,
+                               summarize, summarize_on_main_prefix, summary_instruction, summary_message)
 from ..context.session import Session
 from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error
 from ..model.dialect import WindowFact
@@ -19,6 +24,7 @@ from ..runtime import events as ev
 from ..runtime.executor import (CallBreaker, EventQueue, Forwarded, PermissionResult, StreamingToolExecutor,
                                 ToolCallState, _workdir_relative_path)
 from ..runtime.hooks import HookOrigin, ask_model
+from ..runtime.loop_guard import LoopGuard
 from ..runtime.trace import engine_label, model_label, trace_stream, traced
 
 if TYPE_CHECKING:
@@ -44,6 +50,19 @@ def _close_with_note(session: Session, note: str) -> None:
 
 def _note_interruption(session: Session) -> None:
     _close_with_note(session, INTERRUPTED_NOTE)
+
+
+def _inject_user_note(session: Session, text: str) -> None:
+    """加一段 user 提示：最後一則已是純文字 user 訊息就併進去，嚴格的 chat template 才不會看到兩則連續 user 訊息。
+    合併用 session.replace 寫回，WAL 重播得到的訊息逐字相同。"""
+    if not text.strip():
+        return
+    last = session.messages[-1] if session.messages else None
+    if last is not None and last.get("role") == "user" and isinstance(last.get("content"), str):
+        merged = {**last, "content": f"{last['content']}\n\n{text}" if last["content"] else text}
+        session.replace([*session.messages[:-1], merged])
+        return
+    session.append({"role": "user", "content": text})
 
 
 __all__ = ["CanUseTool", "PermissionResult", "TurnDecision", "TurnOutcome", "TurnRunner", "compact_now", "query"]
@@ -196,7 +215,7 @@ class _Tokens:
 
 
 def _cooldown(after: int, threshold: int) -> int:
-    return after + max(2_000, threshold // 10)
+    return after + max(COMPACT_COOLDOWN_FLOOR_TOKENS, threshold // COMPACT_COOLDOWN_DIVISOR)
 
 
 def _output_path_for(agent: Agent) -> Callable[[str], str] | None:
@@ -372,7 +391,11 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
                and not (request and item.kind == "skill" and not item.call_id and item.text in request)]
     kept_budget = (cfg.summarize_at // 2 if overflow else cfg.summarize_at) // 4
     kept = kept_context(carried, kept_budget, _output_path_for(agent), sources)
-    header = summary_message(text, request, _task_state(agent), sources, kept)
+    task_text = _task_state(agent)
+    # 請求原文還在尾段時不再寫進標頭（request 為空），目標欄只指向最近的訊息，避免同一段請求出現兩次
+    structured = extract_structured_state(originals, active_goal=request, tasks=task_text,
+                                          fallback_goal_from_messages=bool(request))
+    header = summary_message(text, request, task_text, sources, kept, structured_state=structured)
     if tail and tail[0].get("role") != "user":
         new = [header, *tail]   # 尾段從 assistant 的輪次開始：摘要自成一則 user 訊息，順序仍是 user、assistant
     elif tail:
@@ -382,6 +405,15 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
         new = [first, *tail[1:]]
     else:
         new = [header]
+    before_msgs = estimate_tokens(session.messages)
+    after_msgs = estimate_tokens(new)
+    reduction = (before_msgs - after_msgs) / max(1, before_msgs)
+    if before_msgs > 0 and reduction < COMPACT_MIN_REDUCTION_RATIO:
+        target_tokens = max(1, int(before_msgs * (1.0 - COMPACT_MIN_REDUCTION_RATIO)))
+        new, trunc_n = progressive_hard_truncate(new, target_tokens, path_for=_output_path_for(agent))
+        if trunc_n > 0:
+            trunc_note = f"已漸進截短 {trunc_n} 則過長訊息"
+            detail = f"{detail}；{trunc_note}" if detail else trunc_note
     if estimate_tokens(new) >= estimate_tokens(session.messages):
         # 沒變短：沒有成長就不再重試（不然每輪都會再做一次同樣的摘要）；摘要請求的 prompt 數不算目前上下文
         tokens.low_yield_clears = 0
@@ -437,8 +469,10 @@ def inject_turn_inputs(
     recovered = scope.session.take_recovery_note() if turn == 0 else ""
     content = "\n\n".join(x for x in (recovered, _notice_text(notices), _background_task_text(finished),
                                       _steer_text(steers), prompt, memory_context) if x)
-    if turn == 0 or content:
+    if turn == 0:
         scope.session.append({"role": "user", "content": content})
+    elif content:   # 同一輪前面可能已注入 gate／hook 回饋：併進同一則 user 訊息
+        _inject_user_note(scope.session, content)
     return events
 
 
@@ -558,6 +592,9 @@ class TurnRunner:
         self.repetition_rescued = False
         self.stop_continuations = 0
         self.breaker = CallBreaker(agent.config.repeat_failure_limit)
+        self.loop_guard = LoopGuard()
+        self.compaction_break_stop: str | None = None
+        self.loop_break_stop: str | None = None
         self.started = time.perf_counter()
         self.cp_taken = [False]
         self.cp_label = prompt.strip().splitlines()[0][:60] if prompt.strip() else "turn"
@@ -571,6 +608,7 @@ class TurnRunner:
 
     async def start(self) -> AsyncIterator[ev.Event]:
         agent, scope, cfg = self.agent, self.agent.scope, self.agent.config
+        scope.execution_gate.begin_request(cfg.max_turns)
         trace = self.session.trace
         if trace is not None:
             trace.obs.path_entry("query", "loop", agent=self.name, prompt_chars=len(self.prompt))
@@ -600,12 +638,53 @@ class TurnRunner:
             case ToolsRan(hook_stop=str(reason)):
                 return Stop(ev.TerminalHookStop(reason=reason),
                             (ev.Notice(text=f"hook 要求停止：{reason or '（未提供理由）'}"),))
+            case ToolsRan() if self.loop_break_stop is not None:
+                return Stop(ev.TerminalError(message=self.loop_break_stop), (ev.Notice(text=self.loop_break_stop),))
             case FirstTurn() | ToolsRan():
                 return self._within_limits(NextTurn())
             case Answered(text=text):
                 verdict, hook_events = await self.agent.services.hooks.on_stop(
                     self.origin, stop_hook_active=self.stop_continuations > 0, final_text=text)
                 if verdict.kind == "finish":
+                    gate = self.agent.scope.execution_gate
+                    decision = gate.check_turn_end(self.agent.services.tasks)
+                    if self.session.trace is not None:
+                        self.session.trace.obs.path_checkpoint(
+                            "task_gate",
+                            "turn_end",
+                            "gate",
+                            allowed=decision.allowed,
+                            gate=decision.gate,
+                            reason=decision.reason,
+                            retries=gate.completion_gate_retries,
+                            **gate.metrics().to_dict(),
+                        )
+                    if not decision.allowed:
+                        if gate.completion_gate_retries < gate.max_completion_gate_retries:
+                            gate.completion_gate_retries += 1
+                            notice = ev.Notice(
+                                text=(
+                                    f"[Turn-End Gate] 攔截未驗證結案（第 {gate.completion_gate_retries}/"
+                                    f"{gate.max_completion_gate_retries} 次）：{decision.reason}"
+                                )
+                            )
+                            feedback = (
+                                "<completion-gate-feedback>\n"
+                                f"{decision.reason}\n"
+                                "Complete any in-progress tasks with verification_evidence and run a passing "
+                                "verification command after your latest file edits before finishing.\n"
+                                "</completion-gate-feedback>"
+                            )
+                            return self._within_limits(NextTurn((*hook_events, notice), user_note=feedback))
+                        warning = f"\n\n[UNVERIFIED COMPLETION WARNING] {decision.reason}"
+                        self.final_text = (text or "") + warning
+                        notice = ev.Notice(
+                            text=(
+                                f"[Turn-End Gate] 已達重試上限（{gate.max_completion_gate_retries} 次），"
+                                f"結尾附加未驗證警告：{decision.reason}"
+                            )
+                        )
+                        return Stop(ev.TerminalCompleted(), (*hook_events, notice))
                     return Stop(ev.TerminalCompleted(), tuple(hook_events))
                 if verdict.kind == "stop":
                     return Stop(ev.TerminalHookStop(reason=verdict.reason), tuple(hook_events))
@@ -646,26 +725,53 @@ class TurnRunner:
                         (*nxt.events, notice))
         return nxt
 
+    async def _run_compaction(self, *, force_reason: str | None = None) -> AsyncIterator[ev.Event]:
+        # 一次 _compact 可能先清除再升級成摘要：整次做完才算一次壓縮，交給 LoopGuard 判斷有沒有空轉
+        first_before = last_after = 0
+        last_kind = ""
+        saw_done = False
+        async for e in _compact(self.agent, self.tokens, self.prompt, force_reason=force_reason):
+            yield self.out(e)
+            if isinstance(e, ev.CompactionDone):
+                if not saw_done:
+                    first_before = e.tokens_before
+                saw_done = True
+                last_after, last_kind = e.tokens_after, e.kind
+        if not saw_done:
+            return
+        brk = self.loop_guard.record_compaction(last_kind, first_before, last_after)
+        if brk is None:
+            return
+        yield self.out(ev.Notice(text=brk.notice))
+        if brk.should_stop:
+            self.compaction_break_stop = brk.notice
+            return
+        _inject_user_note(self.session, brk.convergence_note)
+
     async def prepare_turn(self, decision: NextTurn) -> AsyncIterator[ev.Event]:
         agent = self.agent
         if decision.compact is not None:
-            async for e in _compact(agent, self.tokens, self.prompt, force_reason=decision.compact):
-                yield self.out(e)
+            async for e in self._run_compaction(force_reason=decision.compact):
+                yield e
+            if self.compaction_break_stop is not None:
+                return
         if decision.user_note is not None:
-            self.session.append({"role": "user", "content": decision.user_note})
+            _inject_user_note(self.session, decision.user_note)
         if self.turns:
             for e in inject_turn_inputs(agent, turn=self.turns):
                 if isinstance(e, ev.SteeringInjected):
                     self.breaker.forget_denials()
+                    self.loop_guard.reset_progress_on_steering()
                 yield self.out(e)
         for e in _late_notices(agent):
             yield self.out(e)
-        async for e in _compact(agent, self.tokens, self.prompt):
-            yield self.out(e)
+        async for e in self._run_compaction():
+            yield e
 
     def begin_turn(self) -> ModelTurn:
         index = self.turns
         self.turns += 1
+        self.agent.scope.execution_gate.update_turn(self.turns, self.agent.config.max_turns)
         self.executor = self._new_executor()
         return ModelTurn(index, self.executor, time.perf_counter(),
                          (self.usage_total["prompt_tokens"], self.usage_total["completion_tokens"]))
@@ -675,10 +781,15 @@ class TurnRunner:
         return StreamingToolExecutor(agent.scope.tools, agent, agent.services.hooks,
                                      emit=EventQueue(agent.config.event_queue_maxsize), can_use_tool=self.can_use_tool,
                                      turn=self.turns, cp_taken=self.cp_taken, cp_label=self.cp_label,
-                                     breaker=self.breaker)
+                                     breaker=self.breaker, loop_guard=self.loop_guard)
 
     async def stream_model_turn(self, turn: ModelTurn) -> AsyncIterator[ev.Event]:
         agent, session = self.agent, self.session
+        conv_note = agent.scope.execution_gate.consume_convergence_notice()
+        if conv_note is not None:
+            _inject_user_note(session, conv_note)
+            yield self.out(ev.Notice(text="[Convergence Mode] 剩餘輪數不足，進入收斂階段：不再開新任務，"
+                                          "請完成目前工作並跑過驗證後再結束。"))
         messages, schemas = main_request(agent)
         yield self.out(ev.TurnStart(turn=turn.index))
         turn.messages_sent_count = len(session.messages)
@@ -815,6 +926,8 @@ class TurnRunner:
         for c in calls:
             self.session.append(self._tool_message(c))
         self.pending = []
+        if turn.executor.loop_break_stop is not None:   # 每個呼叫都已有對應的 tool 訊息，這時才停
+            self.loop_break_stop = turn.executor.loop_break_stop
 
     def _tool_message(self, c: ToolCallState) -> dict[str, Any]:
         result = c.result
@@ -829,6 +942,12 @@ class TurnRunner:
         self.agent.scope.usage.request(self.usage_total, self.turns, terminal.stop_reason, duration_s=duration)
         trace = self.session.trace
         if trace is not None:
+            trace.obs.path_checkpoint(
+                "task_gate",
+                "summary",
+                "gate",
+                **self.agent.scope.execution_gate.metrics().to_dict(),
+            )
             trace.obs.path_exit("query", "loop", status="ok" if terminal.stop_reason == "end_turn" else terminal.stop_reason,
                                 duration_ms=round(duration * 1000, 3), agent=self.name, turns=self.turns)
         return self.out(ev.Done(final_text=self.final_text, stop_reason=terminal.stop_reason, turns=self.turns,
@@ -877,6 +996,9 @@ async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = 
                 yield run.out(e)
             async for e in run.prepare_turn(decision):
                 yield e
+            if run.compaction_break_stop is not None:
+                decision = Stop(ev.TerminalError(message=run.compaction_break_stop))
+                break
             turn = run.begin_turn()
             async for e in run.stream_model_turn(turn):
                 yield e

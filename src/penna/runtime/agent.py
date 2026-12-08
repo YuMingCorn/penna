@@ -12,9 +12,17 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from . import events as ev
 from .executor import DEFAULT_QUEUE_MAXSIZE
+from .gates import ExecutionGate
 from .hooks import HookDispatcher
 from .limits import IO_FANOUT, BudgetLedger, RunLimits, bounded_gather
 from .usage import UsageTracker
+from ..config.defaults import (
+    CONVERGENCE_TURN_THRESHOLD,
+    DEFAULT_MAX_TURNS,
+    MAX_COMPLETION_GATE_RETRIES,
+    MAX_CONCURRENT_IN_PROGRESS_TASKS,
+    MAX_UNVERIFIED_TASKS,
+)
 from ..context.compact import CompactionConfig
 from ..context.config import DEFAULT_LANGUAGE, ChildEnv
 from ..context.project import Block, ProjectContext
@@ -43,7 +51,8 @@ DEFAULT_TOOL_TIMEOUT_S = 120.0
 AUTO_BUDGET_WINDOW_MULTIPLE = 100
 FALLBACK_TOKEN_BUDGET = 5_000_000
 POSITIVE_LIMITS = ("max_turns", "max_depth", "repeat_failure_limit", "max_parallel_tools", "max_concurrent_subagents",
-                   "max_total_subagents", "max_background_tasks", "max_background_jobs")
+                   "max_total_subagents", "max_background_tasks", "max_background_jobs",
+                   "max_concurrent_in_progress_tasks", "max_unverified_tasks")
 AskUserFn = Callable[[ev.UserQuestion], Awaitable[list[ev.QuestionAnswer] | None]]   # 每題一個回答；None = 全都沒有回答
 SteerFn = Callable[[], list[str]]
 
@@ -72,7 +81,7 @@ def policy_of(f: Field[Any]) -> Inherit:
 class RunConfig:
     mode: str = _policy(Inherit.DERIVE, default="default")
     pre_plan_mode: str | None = _policy(Inherit.RESET, default=None)
-    max_turns: int = _policy(Inherit.DERIVE, default=100)
+    max_turns: int = _policy(Inherit.DERIVE, default=DEFAULT_MAX_TURNS)
     max_stop_continuations: int = _policy(Inherit.INHERIT, default=3)
     compaction: CompactionConfig = _policy(Inherit.INHERIT, default_factory=CompactionConfig)
     language: str = _policy(Inherit.INHERIT, default=DEFAULT_LANGUAGE)
@@ -89,6 +98,11 @@ class RunConfig:
     max_total_subagents: int = _policy(Inherit.INHERIT, default=16)
     max_background_tasks: int = _policy(Inherit.INHERIT, default=8)
     max_background_jobs: int = _policy(Inherit.INHERIT, default=DEFAULT_BACKGROUND_JOBS)
+    execution_gates: bool = _policy(Inherit.INHERIT, default=True)
+    max_concurrent_in_progress_tasks: int = _policy(Inherit.INHERIT, default=MAX_CONCURRENT_IN_PROGRESS_TASKS)
+    max_unverified_tasks: int = _policy(Inherit.INHERIT, default=MAX_UNVERIFIED_TASKS)
+    convergence_turn_threshold: float = _policy(Inherit.INHERIT, default=CONVERGENCE_TURN_THRESHOLD)
+    max_completion_gate_retries: int = _policy(Inherit.INHERIT, default=MAX_COMPLETION_GATE_RETRIES)
 
     def __post_init__(self) -> None:
         if not isinstance(self.guards, MappingProxyType):
@@ -96,10 +110,31 @@ class RunConfig:
         for name in POSITIVE_LIMITS:
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be >= 1, got {getattr(self, name)}")
+        if self.max_completion_gate_retries < 0:
+            raise ValueError(f"max_completion_gate_retries must be >= 0, got {self.max_completion_gate_retries}")
+        if not 0.0 <= self.convergence_turn_threshold <= 1.0:
+            raise ValueError(f"convergence_turn_threshold must be in [0.0, 1.0], got {self.convergence_turn_threshold}")
         if not 0 < self.tool_timeout_s <= MAX_TOOL_TIMEOUT:
             raise ValueError(f"tool_timeout_s must be in (0, {MAX_TOOL_TIMEOUT:g}], got {self.tool_timeout_s}")
         if self.token_budget != "auto" and self.token_budget < 1:
             raise ValueError(f"token_budget must be >= 1 or 'auto', got {self.token_budget}")
+
+
+GATE_CONFIG_FIELDS = frozenset({
+    "execution_gates", "max_concurrent_in_progress_tasks", "max_unverified_tasks",
+    "convergence_turn_threshold", "max_completion_gate_retries",
+})
+
+
+def _make_gate(config: RunConfig) -> ExecutionGate:
+    """Construct a per-scope ExecutionGate from RunConfig gate settings."""
+    return ExecutionGate(
+        enabled=config.execution_gates,
+        max_concurrent_in_progress=config.max_concurrent_in_progress_tasks,
+        max_unverified_tasks=config.max_unverified_tasks,
+        convergence_turn_threshold=config.convergence_turn_threshold,
+        max_completion_gate_retries=config.max_completion_gate_retries,
+    )
 
 
 def _most_urgent_failure(failures: list[BaseException]) -> BaseException:
@@ -185,6 +220,7 @@ class AgentScope:
     steer: SteerFn | None = _policy(Inherit.RESET, default=None)
     # 讀過或寫過的檔案當時的修改時間：跨回合、跨請求保留，Edit 才能發現「上一輪讀完之後檔案被別人改過」
     read_mtimes: dict[Path, float] = _policy(Inherit.DERIVE, default_factory=dict)
+    execution_gate: ExecutionGate = _policy(Inherit.DERIVE, default_factory=ExecutionGate)
 
     @property
     def is_lead(self) -> bool:
@@ -225,6 +261,7 @@ SCOPE_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
     "system_prompt_extra": lambda parent, spec: spec.system_prompt_extra,
     "ask_user": lambda parent, spec: parent.scope.ask_user if spec.can_ask else None,
     "read_mtimes": lambda parent, spec: {},   # 子 agent 沒看過上層讀到的內容，自己從頭記
+    "execution_gate": lambda parent, spec: _make_gate(parent.config),
 })
 
 D = TypeVar("D", bound="DataclassInstance")
@@ -286,7 +323,7 @@ class Agent:
         scope = AgentScope(workdir=root, model=model, tools=registry, session=session, usage=UsageTracker(name),
                            run=new_run_limits(cfg, 0), subagent_slots=asyncio.Semaphore(cfg.max_concurrent_subagents),
                            name=name, task_owner=name, system_prompt_extra=system_prompt_extra, ask_user=ask_user,
-                           steer=steer)
+                           steer=steer, execution_gate=_make_gate(cfg))
         agent = cls(cfg, services if services is not None else RuntimeServices.minimal(root, model), scope)
         agent.adopt_session(session)
         return agent
@@ -303,6 +340,14 @@ class Agent:
         self.config = replace(self.config, **changes)
         if shown:
             self.refresh_system_prompt()
+        if GATE_CONFIG_FIELDS.intersection(changes):
+            self.scope.execution_gate.configure(
+                enabled=self.config.execution_gates,
+                max_concurrent_in_progress=self.config.max_concurrent_in_progress_tasks,
+                max_unverified_tasks=self.config.max_unverified_tasks,
+                convergence_turn_threshold=self.config.convergence_turn_threshold,
+                max_completion_gate_retries=self.config.max_completion_gate_retries,
+            )
 
     def set_profile(self, profile: str) -> None:
         self.reconfigure(profile=profile)

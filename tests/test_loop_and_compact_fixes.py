@@ -11,8 +11,9 @@ from pathlib import Path
 
 import pytest
 
-from penna.context.compact import (CompactionConfig, clear_old_tool_outputs, cleared_placeholder, estimate_text,
-                                   estimate_tokens)
+from penna.config.defaults import MAX_IDENTICAL_TOOL_CALLS
+from penna.context.compact import (CompactionConfig, clear_old_tool_outputs, cleared_placeholder,
+                                   compute_compaction_thresholds, estimate_text, estimate_tokens)
 from penna.context.config import traces_root
 from penna.context.session import Session
 from penna.model.client import REPETITION_ABORT
@@ -53,7 +54,8 @@ def _other_tool(ran: list[dict]) -> Tool:
         ran.append(dict(args))
         return ToolOutput("other ok", False)
 
-    return Tool("OtherTool", "other", obj({}), run, read_only=True, auto_allow=True)
+    # 會改變狀態的工具：中間跑過它，先前 Bash 的快取輸出就可能過期，LoopGuard 必須清掉重複紀錄
+    return Tool("OtherTool", "other", obj({}), run, read_only=False, auto_allow=True)
 
 
 # ---- 1. clear_old_tool_outputs: non-Read token guard --------------------------------------------
@@ -137,10 +139,13 @@ async def test_query_stops_identical_succeeding_bash_loop_after_four_runs(tmp_pa
     events = await _collect(query("check status", agent))
 
     results = [e for e in events if isinstance(e, ev.ToolResult)]
-    assert len(ran) == 4
+    # LoopGuard 在第 MAX_IDENTICAL_TOOL_CALLS + 1 次相同呼叫就攔截，比 CallBreaker 的 repeat_loop（4 次）早
+    assert MAX_IDENTICAL_TOOL_CALLS == 3
+    assert len(ran) == MAX_IDENTICAL_TOOL_CALLS
     assert len(results) == 5
-    assert all(not r.is_error for r in results[:4])
-    assert results[4].is_error and results[4].content.startswith("Error: [repeat_loop]")
+    assert all(not r.is_error for r in results[:MAX_IDENTICAL_TOOL_CALLS])
+    assert all(r.is_error and r.content.startswith("Error: [loop_guard]")
+               for r in results[MAX_IDENTICAL_TOOL_CALLS:])
     assert isinstance(events[-1], ev.Done) and events[-1].final_text == "stopped"
 
 
@@ -187,8 +192,9 @@ async def test_query_resets_repeat_loop_on_steering_injected(tmp_path: Path):
     def steer():
         nonlocal steer_calls
         steer_calls += 1
-        # turn 1, 2, 3 不插話；turn 4（已連跑 4 次相同輸出後）插話重置連擊
-        return ["please run it one more time"] if steer_calls == 4 else []
+        # 插話只在 turn > 0 的回合邊界取用：第 3 次取用在第 4 輪之前（已連跑 3 次相同輸出），
+        # 插話重置 LoopGuard 的重複視窗，第 4、5 次照常執行
+        return ["please run it one more time"] if steer_calls == MAX_IDENTICAL_TOOL_CALLS else []
 
     model = FakeModel(*[call("Bash", cmd, f"c{i}") for i in range(5)], text("done"))
     agent = make_agent(tmp_path, model, tools=[_bash_tool("same", ran)], steer=steer)
@@ -349,9 +355,10 @@ async def test_turn_runner_start_records_window_and_effective_compaction_in_requ
     rows = [json.loads(line) for line in (session.trace.root / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     req = next(r for r in rows if r.get("type") == "request")
     eff = agent.effective_compaction()
+    clear_at, summarize_at = compute_compaction_thresholds(window)
     assert req["window_tokens"] == window
-    assert req["compact_clear_at"] == eff.clear_at == 32_768
-    assert req["compact_summarize_at"] == eff.summarize_at == 52_428
+    assert req["compact_clear_at"] == eff.clear_at == clear_at
+    assert req["compact_summarize_at"] == eff.summarize_at == summarize_at
 
 
 @pytest.mark.asyncio

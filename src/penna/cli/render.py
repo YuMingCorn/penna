@@ -13,6 +13,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from ..config.defaults import COMPACT_HARD_RATIO, COMPACT_SOFT_RATIO
 from ..runtime import events as ev
 from ..tools.ask_user import call_headers, result_summary
 from ..utils.humanize import format_duration
@@ -96,9 +97,9 @@ def fmt_s(sec: float | None) -> str:
 
 
 def bar_style(ratio: float) -> str:
-    if ratio >= 0.8:
+    if ratio >= COMPACT_HARD_RATIO:
         return "red"
-    if ratio >= 0.5:
+    if ratio >= COMPACT_SOFT_RATIO:
         return "yellow"
     return "green"
 
@@ -807,13 +808,22 @@ class Renderer:
             elif e.additional_context:
                 self._line(f"· {who} 加入上下文（{len(e.additional_context)} 字）", "dim")
         elif isinstance(e, ev.TaskChanged):
-            icon = {"pending": "○", "in_progress": "✱", "completed": "✓", "needs_attention": "!"}.get(e.status, "?")
+            icon = {
+                "pending": "○",
+                "in_progress": "✱",
+                "completed": "✓",
+                "blocked": "⊘",
+                "cancelled": "×",
+                "needs_attention": "!",
+            }.get(e.status, "?")
             icon = self._g(icon)
             verb = "新增任務" if e.action == "created" else "任務"
             owner = f"（{e.owner}）" if e.owner and e.status == "in_progress" else ""
             task_style = {
                 "completed": "#34d399",
                 "in_progress": "#c084fc",
+                "blocked": "#fbbf24",
+                "cancelled": "#64748b",
                 "needs_attention": "#fbbf24",
             }.get(e.status, "#94a3b8")
             self._line(f"· {self._prefix(e.agent)}{verb} {icon} #{e.task_id} {e.subject}{owner}", task_style)

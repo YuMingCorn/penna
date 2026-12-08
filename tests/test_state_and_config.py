@@ -337,7 +337,7 @@ def test_compaction_for_defaults_match_and_respects_overrides():
     cfg.context_tokens = 100_000
     assert compaction_for(cfg) == CompactionConfig.for_window(cfg.context_tokens, cfg.compact_clear_tokens,
                                                               cfg.compact_summary_tokens)
-    cfg.compact_keep_recent, cfg.compact_threshold = 6, 0.5
+    cfg.compact_keep_recent, cfg.compact_clear_ratio, cfg.compact_threshold = 6, 0.3, 0.5
     comp = compaction_for(cfg)
     assert comp.keep_recent_turns == 6
     assert comp.clear_at <= comp.summarize_at <= 50_000

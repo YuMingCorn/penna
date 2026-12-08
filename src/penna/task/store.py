@@ -7,7 +7,9 @@ import sys
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
@@ -53,9 +55,26 @@ else:
         return False
 
 
-STATUSES = ("pending", "in_progress", "completed", "needs_attention")
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _float_to_iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+STATUSES = ("pending", "in_progress", "completed", "blocked", "cancelled", "needs_attention")
+TERMINAL_STATUSES = frozenset({"completed", "cancelled"})
 ISOLATIONS = ("none", "worktree")
-ICON = {"pending": "○", "in_progress": "✱", "completed": "✓", "needs_attention": "!"}
+ICON = {"pending": "○", "in_progress": "✱", "completed": "✓", "blocked": "⊘", "cancelled": "×", "needs_attention": "!"}
+VALID_TRANSITIONS: MappingProxyType[str, frozenset[str]] = MappingProxyType({
+    "pending": frozenset({"pending", "in_progress", "blocked", "cancelled", "needs_attention", "completed"}),
+    "in_progress": frozenset({"pending", "in_progress", "completed", "blocked", "cancelled", "needs_attention"}),
+    "blocked": frozenset({"pending", "in_progress", "completed", "blocked", "cancelled", "needs_attention"}),
+    "needs_attention": frozenset({"pending", "in_progress", "completed", "blocked", "cancelled", "needs_attention"}),
+    "completed": frozenset({"pending", "in_progress", "completed", "blocked", "cancelled", "needs_attention"}),
+    "cancelled": frozenset({"pending", "cancelled"}),
+})
 
 
 class TaskError(ValueError):
@@ -77,6 +96,10 @@ class Task:
     result: str = ""
     createdAt: float = field(default_factory=time.time)
     updatedAt: float = field(default_factory=time.time)
+    verification_criteria: str = ""
+    verification_evidence: str = ""
+    created_at: str = field(default_factory=_utc_now_iso)
+    updated_at: str = field(default_factory=_utc_now_iso)
 
     def line(self, store: "TaskStore | None" = None, statuses: dict[str, str] | None = None) -> str:
         blocked = ""
@@ -112,7 +135,11 @@ class TaskStore:
         return self.root / f"{task_id}.json"
 
     def _write(self, task: Task) -> None:
-        task.updatedAt = time.time()
+        now = time.time()
+        task.updatedAt = now
+        task.updated_at = _float_to_iso(now)
+        if not task.created_at:
+            task.created_at = _float_to_iso(task.createdAt)
         tmp = sibling_temp(self.root)
         tmp.write_text(json.dumps(asdict(task), ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self._path(task.id))
@@ -122,7 +149,12 @@ class TaskStore:
         if not p.is_file():
             raise TaskError(f"找不到任務 #{task_id}")
         data = json.loads(p.read_text(encoding="utf-8"))
-        return Task(**{k: v for k, v in data.items() if k in Task.__dataclass_fields__})
+        fields = {k: v for k, v in data.items() if k in Task.__dataclass_fields__}
+        if not fields.get("created_at") and isinstance(fields.get("createdAt"), (int, float)):
+            fields["created_at"] = _float_to_iso(float(fields["createdAt"]))
+        if not fields.get("updated_at") and isinstance(fields.get("updatedAt"), (int, float)):
+            fields["updated_at"] = _float_to_iso(float(fields["updatedAt"]))
+        return Task(**fields)
 
     def _all(self) -> list[Task]:
         if not self.root.is_dir():
@@ -173,7 +205,8 @@ class TaskStore:
             stack.extend(graph.get(cur, []))
 
     def create(self, subject: str, description: str = "", blocked_by: list[str] | None = None,
-               isolation: str = "none", active_form: str = "") -> Task:
+               isolation: str = "none", active_form: str = "",
+               verification_criteria: str = "", verification_evidence: str = "") -> Task:
         if not subject.strip():
             raise TaskError("subject 不能是空的")
         if isolation not in ISOLATIONS:
@@ -182,7 +215,8 @@ class TaskStore:
         with self._locked():
             tasks = {t.id: t for t in self._all()}
             task = Task(id="?", subject=subject.strip(), description=description, blockedBy=blocked,
-                        isolation=isolation, activeForm=active_form)
+                        isolation=isolation, activeForm=active_form,
+                        verification_criteria=verification_criteria, verification_evidence=verification_evidence)
             self._check_graph("__new__", blocked, tasks)
             task.id = self._next_id()
             self._write(task)
@@ -190,7 +224,8 @@ class TaskStore:
 
     def update(self, task_id: str, *, agent: str = "lead", status: str | None = None, owner: str | None = None,
                subject: str | None = None, description: str | None = None, active_form: str | None = None,
-               result: str | None = None, add_blocked_by: list[str] | None = None,
+               result: str | None = None, verification_criteria: str | None = None,
+               verification_evidence: str | None = None, add_blocked_by: list[str] | None = None,
                remove_blocked_by: list[str] | None = None) -> tuple[Task, str]:
         """回傳 (更新後的任務, 舊狀態)。"""
         task_id = str(task_id).lstrip("#")
@@ -220,6 +255,8 @@ class TaskStore:
             if status is not None:
                 if status not in STATUSES:
                     raise TaskError(f"status 必須是 {' / '.join(STATUSES)}")
+                if status not in VALID_TRANSITIONS.get(old, frozenset()):
+                    raise TaskError(f"任務 #{task_id} 無法從 {old} 轉成 {status}")
                 if status != "completed" and old == "completed":
                     active_deps = [o.id for o in tasks.values() if task_id in o.blockedBy and o.status == "in_progress"]
                     if active_deps:
@@ -241,7 +278,9 @@ class TaskStore:
             elif status == "in_progress" or t.owner != old_owner:
                 t.ownerPid, t.ownerHost = os.getpid(), socket.gethostname()
             for attr, val in (("subject", subject), ("description", description),
-                              ("activeForm", active_form), ("result", result)):
+                              ("activeForm", active_form), ("result", result),
+                              ("verification_criteria", verification_criteria),
+                              ("verification_evidence", verification_evidence)):
                 if val is not None:
                     setattr(t, attr, val)
             self._write(t)
@@ -279,4 +318,4 @@ class TaskStore:
         return "\n".join(t.line(statuses=statuses) for t in tasks)
 
     def open_count(self) -> int:
-        return sum(1 for t in self.list() if t.status != "completed")
+        return sum(1 for t in self.list() if t.status not in TERMINAL_STATUSES)

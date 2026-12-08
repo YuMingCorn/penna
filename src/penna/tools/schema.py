@@ -136,3 +136,44 @@ def validate_args(schema: dict, args: dict) -> tuple[dict, list[str]]:
         out[key], problems = _check(props.get(key), value, key, True)
         errors += problems
     return out, errors
+
+
+def _example_value(prop_schema: Any) -> Any:
+    if not isinstance(prop_schema, dict):
+        return "..."
+    enum = prop_schema.get("enum")
+    if isinstance(enum, list) and enum:
+        return enum[0]
+    if "const" in prop_schema:
+        return prop_schema["const"]
+    kind = prop_schema.get("type")
+    if kind == "integer":
+        return 1
+    if kind == "number":
+        return 1.0
+    if kind == "boolean":
+        return True
+    if kind == "array":
+        return []
+    if kind == "object":
+        return {}
+    if kind == "null":
+        return None
+    return "..."
+
+
+def build_example_args(schema: dict[str, Any], example_args: dict[str, Any] | None = None) -> dict[str, Any]:
+    if example_args is not None:
+        return dict(example_args)
+    if not isinstance(schema, dict):
+        return {}
+    props = schema.get("properties")
+    props = props if isinstance(props, dict) else {}
+    required = schema.get("required")
+    required_keys = [k for k in required if isinstance(k, str)] if isinstance(required, list) else []
+    return {key: _example_value(props.get(key)) for key in required_keys}
+
+
+def format_example_hint(tool_name: str, schema: dict[str, Any], example_args: dict[str, Any] | None = None) -> str:
+    example = build_example_args(schema, example_args)
+    return f"Valid JSON example for {tool_name}: {json.dumps(example, ensure_ascii=False)}"

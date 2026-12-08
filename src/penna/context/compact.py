@@ -3,11 +3,26 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import math
 import re
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from itertools import islice
-from typing import TYPE_CHECKING, Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
+from ..config.defaults import (
+    COMPACT_HARD_RATIO,
+    COMPACT_KEEP_RECENT_TURNS,
+    COMPACT_KEEP_TOOL_RESULTS,
+    COMPACT_MIN_CLEAR_CONTENT_CHARS,
+    COMPACT_READ_DIGEST_CHARS,
+    COMPACT_RESERVE_OUTPUT_TOKENS,
+    COMPACT_SHRINK_HEAD_CHARS,
+    COMPACT_SHRINK_TAIL_CHARS,
+    COMPACT_SOFT_RATIO,
+    COMPACT_SUMMARY_OUTPUT_BUDGET,
+    DEFAULT_CONTEXT_WINDOW,
+)
 from ..runtime import events as ev
 from ..utils.json_text import loads_untrusted
 
@@ -32,25 +47,69 @@ def is_cleared(content: str | list[Any] | None) -> bool:
     return isinstance(content, str) and content.startswith(_CLEARED_HEAD)
 
 SUMMARY_PROMPT = """Your context window is almost full, so this conversation will be compacted.
-Write a summary that lets you continue the work without the original messages. Use the user's language.
-Include, as short sections:
-1. The user's requests and goals (quote exact wording of the current request).
-2. Key decisions, constraints and preferences the user stated.
-3. Files read, created or modified (full paths) and what changed.
-4. Commands run and their important results or errors.
-5. Current state: what is done, what is in progress.
-6. Next steps to finish the current request.
-For every file you read, record the key facts, symbols and line numbers you learned from it, so you can continue
-without reading the same file again after compaction.
-Do not call tools. Output only the summary."""
+Write a structured summary that lets you continue the work without the original messages. Use the user's language.
+Include these four exact labeled sections:
+
+active_goal:
+- Quote the exact wording of the current user requests, key decisions, constraints, and preferences.
+
+completed_actions_and_evidence:
+- DO NOT RE-RUN/RE-READ UNLESS FILE CHANGED: list every file read (full paths, line numbers, key facts, symbols)
+  and every command or search run (exact command/query, important results, conclusions, or errors).
+
+modified_files:
+- Full paths of all files created or modified and what changed in each (or "none").
+
+active_tasks_and_blockers:
+- Current state: what is done, what is in progress, open blockers, and immediate next steps.
+
+Do not call tools. Output only the structured summary."""
 
 OVERFLOW_MARKERS = ("context length", "context_length", "maximum context", "context size", "context window",
                     "prompt is too long", "too many tokens", "exceeds the", "n_ctx", "reduce the length",
                     "input is too long")
 
 
-DEFAULT_CLEAR_RATIO = 0.5
-DEFAULT_SUMMARY_RATIO = 0.8
+DEFAULT_CLEAR_RATIO = COMPACT_SOFT_RATIO
+DEFAULT_SUMMARY_RATIO = COMPACT_HARD_RATIO
+
+
+def _valid_ratio(value: float, fallback: float) -> float:
+    return value if math.isfinite(value) and 0 < value <= 1 else fallback
+
+
+def compute_compaction_thresholds(
+    context_tokens: int,
+    *,
+    clear_ratio: float = COMPACT_SOFT_RATIO,
+    summary_ratio: float = COMPACT_HARD_RATIO,
+    reserve_output_tokens: int = COMPACT_RESERVE_OUTPUT_TOKENS,
+    clear_cap: int = 0,
+    summary_cap: int = 0,
+) -> tuple[int, int]:
+    """Compute proportional (clear_at, summarize_at) compaction thresholds for a context window."""
+    eff_clear = _valid_ratio(clear_ratio, COMPACT_SOFT_RATIO)
+    eff_summary = _valid_ratio(summary_ratio, COMPACT_HARD_RATIO)
+    if context_tokens <= 0:
+        base_reserve = min(max(0, reserve_output_tokens), DEFAULT_CONTEXT_WINDOW // 5)
+        base_usable = max(1, DEFAULT_CONTEXT_WINDOW - base_reserve)
+        base_clear = max(1, int(base_usable * eff_clear))
+        base_sum = max(1, int(base_usable * eff_summary))
+        clear_at = clear_cap if clear_cap > 0 else base_clear
+        summarize_at = summary_cap if summary_cap > 0 else base_sum
+        return clear_at, max(summarize_at, clear_at)
+    effective_reserve = min(max(0, reserve_output_tokens), context_tokens // 5)
+    usable = max(1, context_tokens - effective_reserve)
+    clear_at = max(1, int(usable * eff_clear))
+    summarize_at = max(1, int(usable * eff_summary))
+    if clear_cap > 0:
+        clear_at = min(clear_at, clear_cap)
+    if summary_cap > 0:
+        summarize_at = min(summarize_at, summary_cap)
+    return clear_at, max(summarize_at, clear_at)
+
+
+_DEFAULT_CLEAR_AT, _DEFAULT_SUMMARIZE_AT = compute_compaction_thresholds(DEFAULT_CONTEXT_WINDOW)
 
 
 @dataclass(frozen=True)
@@ -59,41 +118,42 @@ class WindowPolicy:
     summary_ratio: float
     clear_cap: int
     summary_cap: int
+    reserve_output_tokens: int = COMPACT_RESERVE_OUTPUT_TOKENS
 
 
 @dataclass(frozen=True)
 class CompactionConfig:
-    clear_at: int = 64_000
-    summarize_at: int = 100_000
-    keep_tool_results: int = 3
-    keep_recent_turns: int = 2
+    clear_at: int = _DEFAULT_CLEAR_AT
+    summarize_at: int = _DEFAULT_SUMMARIZE_AT
+    keep_tool_results: int = COMPACT_KEEP_TOOL_RESULTS
+    keep_recent_turns: int = COMPACT_KEEP_RECENT_TURNS
     policy: WindowPolicy | None = None
 
     @classmethod
-    def for_window(cls, context_tokens: int, clear_cap: int = 64_000, summary_cap: int = 100_000,
+    def for_window(cls, context_tokens: int, clear_cap: int = 0, summary_cap: int = 0,
                    clear_ratio: float = DEFAULT_CLEAR_RATIO,
-                   summary_ratio: float = DEFAULT_SUMMARY_RATIO) -> "CompactionConfig":
-        clear_ratio = clear_ratio if 0 < clear_ratio <= 1 else DEFAULT_CLEAR_RATIO
-        summary_ratio = summary_ratio if 0 < summary_ratio <= 1 else DEFAULT_SUMMARY_RATIO
-        defaults = cls()
-        if context_tokens > 0:
-            clear_at, summarize_at = (max(1, int(context_tokens * r)) for r in (clear_ratio, summary_ratio))
-            if clear_cap > 0:
-                clear_at = min(clear_at, clear_cap)
-            if summary_cap > 0:
-                summarize_at = min(summarize_at, summary_cap)
-        else:
-            clear_at = clear_cap if clear_cap > 0 else defaults.clear_at
-            summarize_at = summary_cap if summary_cap > 0 else defaults.summarize_at
-        return cls(clear_at=clear_at, summarize_at=max(summarize_at, clear_at),
-                   policy=WindowPolicy(clear_ratio, summary_ratio, clear_cap, summary_cap))
+                   summary_ratio: float = DEFAULT_SUMMARY_RATIO,
+                   reserve_output_tokens: int = COMPACT_RESERVE_OUTPUT_TOKENS) -> "CompactionConfig":
+        eff_clear = _valid_ratio(clear_ratio, DEFAULT_CLEAR_RATIO)
+        eff_summary = _valid_ratio(summary_ratio, DEFAULT_SUMMARY_RATIO)
+        clear_at, summarize_at = compute_compaction_thresholds(
+            context_tokens,
+            clear_ratio=eff_clear,
+            summary_ratio=eff_summary,
+            reserve_output_tokens=reserve_output_tokens,
+            clear_cap=clear_cap,
+            summary_cap=summary_cap,
+        )
+        return cls(clear_at=clear_at, summarize_at=summarize_at,
+                   policy=WindowPolicy(eff_clear, eff_summary, clear_cap, summary_cap, reserve_output_tokens))
 
     def at_window(self, context_tokens: int) -> "CompactionConfig":
         if self.policy is None or context_tokens <= 0:
             return self
         p = self.policy
         fresh = CompactionConfig.for_window(context_tokens, p.clear_cap, p.summary_cap, clear_ratio=p.clear_ratio,
-                                            summary_ratio=p.summary_ratio)
+                                            summary_ratio=p.summary_ratio,
+                                            reserve_output_tokens=p.reserve_output_tokens)
         return replace(self, clear_at=fresh.clear_at, summarize_at=fresh.summarize_at)
 
 
@@ -162,10 +222,10 @@ def _result_names(messages: list[dict[str, Any]]) -> dict[int, str]:
 _READ_ROW = re.compile(r"^ *(\d+)\t(.*)$", re.M)
 READ_CLEARED_NOTE = ("已讀過並清除以節省上下文；請直接依既有資訊繼續，僅在確實需要特定片段時用 Grep 或小範圍 Read(offset/limit) 查詢，"
                      "勿重複整檔重讀")
-READ_DIGEST_CHARS = 220
+READ_DIGEST_CHARS = COMPACT_READ_DIGEST_CHARS
 
 
-def _result_calls(messages: list[dict[str, Any]]) -> dict[int, tuple[str, dict[str, Any]]]:
+def _result_calls(messages: list[dict[str, Any]], *, include_all_args: bool = False) -> dict[int, tuple[str, dict[str, Any]]]:
     """同 _result_names，但連參數一起：工具結果訊息索引 -> (工具名稱, 呼叫參數)。"""
     bound: dict[str, tuple[str, Any]] = {}
     out: dict[int, tuple[str, dict[str, Any]]] = {}
@@ -176,7 +236,7 @@ def _result_calls(messages: list[dict[str, Any]]) -> dict[int, tuple[str, dict[s
                 bound[str(tc.get("id") or "")] = (str(fn.get("name") or ""), fn.get("arguments"))
         elif m.get("role") == "tool":
             name, raw = bound.get(str(m.get("tool_call_id") or ""), ("", None))
-            out[i] = (name, _tool_args(raw) if name == "Read" else {})
+            out[i] = (name, _tool_args(raw) if (include_all_args or name == "Read") else {})
     return out
 
 
@@ -217,7 +277,7 @@ def clear_old_tool_outputs(messages: list[dict[str, Any]], keep: int,
     cleared: list[str] = []
     for i in old:
         content = messages[i].get("content") or ""
-        if not isinstance(content, str) or is_cleared(content) or len(content) <= 200:
+        if not isinstance(content, str) or is_cleared(content) or len(content) <= COMPACT_MIN_CLEAR_CONTENT_CHARS:
             continue
         call_id = str(messages[i].get("tool_call_id") or "")
         name, args = calls.get(i, ("", {}))
@@ -242,7 +302,7 @@ def is_context_overflow(exc: BaseException) -> bool:
     return any(k in msg for k in OVERFLOW_MARKERS) and ("token" in msg or "context" in msg or "length" in msg)
 
 
-SUMMARY_OUTPUT_BUDGET = 4_000   # 沿用主對話前綴送摘要請求時，視窗裡要留給摘要本身的 token
+SUMMARY_OUTPUT_BUDGET = COMPACT_SUMMARY_OUTPUT_BUDGET   # 沿用主對話前綴送摘要請求時，視窗裡要留給摘要本身的 token
 
 _NO_TOOL_NOTE = "This request lists the same tools as the conversation only so the server can reuse its cache; call no tool."
 
@@ -347,8 +407,8 @@ def select_recent_tail(messages: list[dict[str, Any]], keep_turns: int, max_toke
     return [] if start is None else [dict(m) for m in messages[start:]]
 
 
-SHRINK_HEAD_CHARS = 2_000
-SHRINK_TAIL_CHARS = 1_000
+SHRINK_HEAD_CHARS = COMPACT_SHRINK_HEAD_CHARS
+SHRINK_TAIL_CHARS = COMPACT_SHRINK_TAIL_CHARS
 
 
 def _shorten_text(text: str, head: int = SHRINK_HEAD_CHARS, tail: int = SHRINK_TAIL_CHARS) -> str:
@@ -584,13 +644,194 @@ def kept_context(items: list[KeptItem], budget: int, path_for: Callable[[str], s
     return "\n".join(parts)
 
 
-def summary_message(summary: str, current_request: str, tasks: str = "", sources: str = "", kept: str = "") -> dict[str, Any]:
+_ERROR_KEYWORDS = ("error", "traceback", "exception", "failed")
+_TRUNCATION_BUDGETS = ((600, 300), (200, 120), (80, 60), (0, 0))
+_MUTATING_FILE_TOOLS = frozenset({"Write", "Edit", "DocumentWrite"})
+
+
+def _text_of(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+    return ""
+
+
+def _error_excerpt(text: str, limit: int = 3, line_chars: int = 160) -> str:
+    hits: list[str] = []
+    for line in text.split("\n"):
+        low = line.lower()
+        if any(k in low for k in _ERROR_KEYWORDS):
+            cleaned = " ".join(line.split())
+            if cleaned:
+                hits.append(cleaned[:line_chars])
+            if len(hits) >= limit:
+                break
+    return f"[error summary: {' | '.join(hits)}]" if hits else ""
+
+
+def _read_span(args: dict[str, Any], content: str) -> str:
+    rows = _READ_ROW.findall(content)
+    if rows:
+        return f"lines {rows[0][0]}-{rows[-1][0]}"
+    if args.get("offset") is not None or args.get("limit") is not None:
+        return f"offset={args.get('offset') or 1}, limit={args.get('limit') or 'default'}"
+    return "read"
+
+
+def extract_structured_state(
+    messages: list[dict[str, Any]],
+    *,
+    active_goal: str = "",
+    modified_files: Iterable[str] = (),
+    tasks: str = "",
+    fallback_goal_from_messages: bool = True,
+) -> str:
+    """Extract deterministic anti-amnesia structured state from conversation messages.
+
+    Without active_goal, the goal falls back to the first user message; pass
+    fallback_goal_from_messages=False when that request is still verbatim in the kept tail.
+    """
+    goal = " ".join(active_goal.split())[:300]
+    if not goal and not fallback_goal_from_messages:
+        goal = "(in recent messages)"
+    if not goal:
+        for m in messages:
+            if m.get("role") == "user":
+                excerpt = " ".join(_text_of(m.get("content")).split())[:300]
+                if excerpt:
+                    goal = excerpt
+                    break
+    goal = goal or "none"
+
+    calls = _result_calls(messages, include_all_args=True)
+    read_entries: dict[tuple[str, str], str] = {}
+    other_entries: list[str] = []
+    modified: set[str] = {str(p).strip() for p in modified_files if str(p).strip()}
+
+    for i, m in enumerate(messages):
+        if m.get("role") != "tool":
+            continue
+        content = _text_of(m.get("content"))
+        name, args = calls.get(i, ("", {}))
+        if not name:
+            continue
+        is_err = content.startswith("Error")
+        if name in _MUTATING_FILE_TOOLS and not is_err:
+            target = str(args.get("file_path") or args.get("path") or "").strip()
+            if target:
+                modified.add(target)
+        if name == "Read":
+            path = str(args.get("file_path") or args.get("path") or "?").strip()
+            span = _read_span(args, content)
+            read_entries[(path, span)] = f"Read {path} ({span})"
+        else:
+            status = "error" if is_err else "ok"
+            digest = " ".join(content.split())[:100]
+            if name == "Bash":
+                cmd = " ".join(str(args.get("command") or "").split())[:100]
+                desc = f"Bash({cmd})"
+            elif name in ("Grep", "Glob"):
+                pat = str(args.get("pattern") or "")
+                tgt = str(args.get("path") or ".")
+                desc = f"{name}(pattern={pat!r}, path={tgt!r})"
+            else:
+                arg_text = json.dumps(args, ensure_ascii=False, sort_keys=True) if args else "{}"
+                desc = f"{name}({arg_text[:80]})"
+            entry = f"{desc} -> {status}: {digest}" if digest else f"{desc} -> {status}"
+            other_entries.append(entry)
+
+    evidence = list(dict.fromkeys([*read_entries.values(), *other_entries]))[-30:]
+    mod_sorted = sorted(modified)
+    evidence_block = "\n".join(f"- {item}" for item in evidence) if evidence else "- none"
+    mod_block = "\n".join(f"- {path}" for path in mod_sorted) if mod_sorted else "- none"
+    tasks_block = tasks.strip() or "none"
+    return (
+        "<structured-state>\n"
+        f"active_goal: {goal}\n"
+        "completed_actions_and_evidence (DO NOT RE-RUN/RE-READ UNLESS FILE CHANGED):\n"
+        f"{evidence_block}\n"
+        "modified_files:\n"
+        f"{mod_block}\n"
+        "active_tasks_and_blockers:\n"
+        f"{tasks_block}\n"
+        "</structured-state>"
+    )
+
+
+def _truncate_with_budget(orig: str, head: int, tail: int, placeholder: str) -> str:
+    err = _error_excerpt(orig)
+    if head == 0 and tail == 0:
+        return f"{err}\n{placeholder}" if err else placeholder
+    if len(orig) <= head + tail + 60:
+        return orig
+    cut = len(orig) - head - tail
+    body = f"{orig[:head]}\n…[省略 {cut} 字]…\n{orig[-tail:]}"
+    return f"{err}\n{body}" if err and err not in body else body
+
+
+def progressive_hard_truncate(
+    messages: list[dict[str, Any]],
+    target_tokens: int,
+    *,
+    path_for: Callable[[str], str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Progressively shrink oldest tool payloads then non-header messages until <= target_tokens."""
+    out = [dict(m) for m in messages]
+    if estimate_tokens(out) <= target_tokens:
+        return out, 0
+
+    truncated: set[int] = set()
+    tool_indices = [i for i, m in enumerate(out) if m.get("role") == "tool" and isinstance(m.get("content"), str)]
+    tool_orig = {i: str(out[i]["content"]) for i in tool_indices}
+
+    for head, tail in _TRUNCATION_BUDGETS:
+        for i in tool_indices:
+            if estimate_tokens(out) <= target_tokens:
+                return out, len(truncated)
+            call_id = str(out[i].get("tool_call_id") or "")
+            path = path_for(call_id) if path_for is not None and call_id else ""
+            candidate = _truncate_with_budget(tool_orig[i], head, tail, cleared_placeholder(path))
+            current = str(out[i].get("content") or "")
+            if len(candidate) < len(current) and estimate_text(candidate) < estimate_text(current):
+                out[i] = {**out[i], "content": candidate}
+                truncated.add(i)
+
+    if estimate_tokens(out) <= target_tokens:
+        return out, len(truncated)
+
+    first_content = out[0].get("content") if out else None
+    protect_zero = isinstance(first_content, str) and (
+        "<conversation-summary>" in first_content or "<structured-state>" in first_content
+    )
+    msg_indices = [
+        i for i, m in enumerate(out)
+        if not (i == 0 and protect_zero)
+        and m.get("role") in ("assistant", "user")
+        and isinstance(m.get("content"), str)
+    ]
+    msg_orig = {i: str(out[i]["content"]) for i in msg_indices}
+    for head, tail in _TRUNCATION_BUDGETS[:-1]:
+        for i in msg_indices:
+            if estimate_tokens(out) <= target_tokens:
+                return out, len(truncated)
+            candidate = _truncate_with_budget(msg_orig[i], head, tail, "")
+            current = str(out[i].get("content") or "")
+            if len(candidate) < len(current) and estimate_text(candidate) < estimate_text(current):
+                out[i] = {**out[i], "content": candidate}
+                truncated.add(i)
+    return out, len(truncated)
+
+
+def summary_message(summary: str, current_request: str, tasks: str = "", sources: str = "",
+                    kept: str = "", structured_state: str = "") -> dict[str, Any]:
+    structured_block = f"{structured_state}\n\n" if structured_state else ""
     kept_block = f"{kept}\n\n" if kept else ""
     task_block = f"<current-tasks>\n{tasks}\n</current-tasks>\n\n" if tasks else ""
     source_note = f" {sources}" if sources else ""
     request = f"\nCurrent user request (verbatim):\n<current-request>\n{current_request}\n</current-request>" \
         if current_request else ""
     return {"role": "user", "content":
-            f"<conversation-summary>\n{summary}\n</conversation-summary>\n\n{kept_block}{task_block}"
+            f"<conversation-summary>\n{summary}\n</conversation-summary>\n\n{structured_block}{kept_block}{task_block}"
             "The earlier conversation was compacted into the summary above to save context."
             f"{source_note} Continue the current task from where it left off.{request}"}

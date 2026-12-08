@@ -438,7 +438,7 @@ def test_water_style_prefers_red_when_both_thresholds_are_equal():
 
 def test_context_level_falls_back_to_the_ratio_without_thresholds():
     c = make_console(width=200)
-    for tokens, level in ((70_000, "green"), (140_000, "yellow"), (210_000, "red")):    # 27%、55%、82%
+    for tokens, level in ((150_000, "green"), (200_000, "yellow"), (230_000, "red")):    # 59%、78%、90%
         line = status_line(c, task_bits=None, usage={}, ctx_tokens=tokens, window=256_000)
         assert {sp.style for sp in line.spans} & {"green", "yellow", "red"} == {level}
 

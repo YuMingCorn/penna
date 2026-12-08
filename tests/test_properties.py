@@ -12,6 +12,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from penna.config.defaults import COMPACT_HARD_RATIO, COMPACT_SOFT_RATIO
 from penna.context.compact import CompactionConfig, clear_old_tool_outputs, estimate_tokens
 from penna.context.config import normalize_base_url
 from penna.permission.engine import MODES, CheckScope, PermissionEngine, is_read_only_bash
@@ -140,8 +141,8 @@ def test_prop3_estimate_tokens_and_compaction_window_bounds(
     assert t1 >= t0
 
     cfg = CompactionConfig.for_window(window)
-    assert cfg.clear_at <= window * 0.5
-    assert cfg.summarize_at <= window * 0.8
+    assert 0 < cfg.clear_at <= window * COMPACT_SOFT_RATIO
+    assert cfg.summarize_at <= window * COMPACT_HARD_RATIO
     assert cfg.clear_at <= cfg.summarize_at
 
 

@@ -13,13 +13,13 @@ PKG = Path(__file__).resolve().parents[1] / "src" / "penna"
 DOMAIN_SUBPKGS = ("runtime", "model", "context", "permission", "task", "tools", "cli")
 
 # Subpackages that must never import the presentation layer (cli)
-NO_UI_SUBPKGS = ("runtime", "model", "context", "permission", "task", "tools")
+NO_UI_SUBPKGS = ("runtime", "model", "context", "permission", "task", "tools", "config")
 
 # Lower-level subpackages that must never import task orchestration or cli
 LOWER_SUBPKGS = ("model", "context", "permission")
 
 SUBPACKAGE_LAYERS_TOP_FIRST = (
-    "__main__", "cli", "runtime", "tools", "task", "permission", "model", "context", "utils", "(root)")
+    "__main__", "cli", "runtime", "tools", "task", "permission", "model", "context", "utils", "config", "(root)")
 
 UPWARD_IMPORT_EXCEPTIONS = frozenset({
     ("context.compact", "model.client"),

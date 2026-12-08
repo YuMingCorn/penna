@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from penna.runtime import events as ev
-from penna.context.compact import (CLEARED, CompactionConfig, clear_old_tool_outputs, estimate_tokens, is_cleared,
-                                   is_context_overflow)
+from penna.context.compact import (CLEARED, CompactionConfig, clear_old_tool_outputs, compute_compaction_thresholds,
+                                   estimate_tokens, is_cleared, is_context_overflow)
 from penna.runtime.loop import PermissionResult, compact_now, query
 from penna.context.session import Session
 
@@ -77,9 +77,10 @@ def test_overflow_detection():
 
 def test_thresholds_follow_small_windows():
     c = CompactionConfig.for_window(32_768)
-    assert c.clear_at == 16_384 and c.summarize_at == 26_214
+    assert (c.clear_at, c.summarize_at) == compute_compaction_thresholds(32_768)
     c = CompactionConfig.for_window(250_000)
-    assert c.clear_at == 64_000 and c.summarize_at == 100_000
+    assert (c.clear_at, c.summarize_at) == compute_compaction_thresholds(250_000)
+    assert c.clear_at > 64_000 and c.summarize_at > 100_000
 
 
 @pytest.mark.asyncio

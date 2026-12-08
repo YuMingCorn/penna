@@ -12,7 +12,7 @@ from rich.console import Console
 
 from penna.cli.render import Renderer, status_line
 from penna.cli.views import effective_window
-from penna.context.compact import CompactionConfig
+from penna.context.compact import CompactionConfig, compute_compaction_thresholds
 from penna.context.config import DEFAULT_CONTEXT_TOKENS
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
@@ -133,7 +133,7 @@ async def test_ps_4096_drives_the_thresholds_the_status_denominator_and_a_subage
     await pool.probe_non_lead(lead=lead)
 
     comp = ctx.effective_compaction()
-    assert (comp.clear_at, comp.summarize_at) == (2048, 3276)                   # 4096 × 0.5、× 0.8，不再被 64k／100k 蓋住
+    assert (comp.clear_at, comp.summarize_at) == compute_compaction_thresholds(4096)
     assert effective_window(ctx) == 4096
     console = Console(file=io.StringIO(), width=200, force_terminal=False)
     line = status_line(console, task_bits=None, usage={}, ctx_tokens=1000, window=effective_window(ctx)).plain
@@ -142,9 +142,9 @@ async def test_ps_4096_drives_the_thresholds_the_status_denominator_and_a_subage
     assert renderer.window == 4096
 
     child = ctx.spawn_child("sub1", model=pool.for_role("subagent"))            # 子 agent：自己節點的視窗
-    assert child.window_tokens() == 8192 and child.effective_compaction().summarize_at == 6553
+    assert child.window_tokens() == 8192 and child.effective_compaction().summarize_at == compute_compaction_thresholds(8192)[1]
     same_node = ctx.spawn_child("sub2", model=pool.for_node("main"))
-    assert same_node.window_tokens() == 4096 and same_node.effective_compaction().clear_at == 2048
+    assert same_node.window_tokens() == 4096 and same_node.effective_compaction().clear_at == compute_compaction_thresholds(4096)[0]
     assert ctx.window_tokens() == 4096                                          # 子 agent 不影響 lead
 
 
@@ -206,7 +206,7 @@ async def test_ps_empty_at_startup_reports_a_value_after_the_first_response_and_
     await m.settle_background()
     notices = m.drain_notices()
     assert len(notices) == 1 and "4,096" in notices[0].text and "引擎回報" in notices[0].text
-    assert ctx.window_tokens() == 4096 and ctx.effective_compaction().summarize_at == 3276
+    assert ctx.window_tokens() == 4096 and ctx.effective_compaction().summarize_at == compute_compaction_thresholds(4096)[1]
     assert m.window.warning == "" and m.window.source == "engine"
     assert len(engine.to("/api/ps")) == 2                                       # 啟動一次、第一個回應之後一次
     [e async for e in m.stream([{"role": "user", "content": "again"}], [])]
@@ -364,7 +364,7 @@ async def test_the_reprobe_also_fires_when_the_model_is_driven_through_the_agent
     first = await run_query(ctx, tmp_path, "hi")
     assert not [e for e in first if isinstance(e, ev.Notice) and "上下文長度更新為" in e.text]   # 這一回合不等再探測
     await m.settle_background()
-    assert ctx.window_tokens() == 4096 and ctx.effective_compaction().summarize_at == 3276
+    assert ctx.window_tokens() == 4096 and ctx.effective_compaction().summarize_at == compute_compaction_thresholds(4096)[1]
     assert len(engine.to("/api/ps")) == 2
     second = await run_query(ctx, tmp_path, "again")      # 通知在下一次請求的第一輪開始時送出
     updates = [e.text for e in second if isinstance(e, ev.Notice) and "上下文長度更新為" in e.text]
@@ -382,7 +382,7 @@ async def test_a_role_model_wrapper_reads_and_writes_the_window_of_its_node(tmp_
     await node.probe_context_window()
     role = RoleModel(node, Sampling(temperature=0.7))
     ctx = make_ctx(tmp_path, role)                     # type: ignore[arg-type]
-    assert ctx.window_tokens() == 4096 and ctx.effective_compaction().summarize_at == 3276
+    assert ctx.window_tokens() == 4096 and ctx.effective_compaction().summarize_at == compute_compaction_thresholds(4096)[1]
     role.window_setting = 2048                         # 寫入也落在節點上
     assert node.window_setting == 2048 and ctx.window_tokens() == 2048
     assert ctx.spawn_child("c", model=role).window_tokens() == 2048

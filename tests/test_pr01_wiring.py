@@ -89,7 +89,7 @@ async def test_loop_auto_checkpoint_before_mutating_tool_and_rewind(tmp_path: Pa
         [ev.TextDelta(text="Updated app.py.")],
     ])
     cp_mgr = CheckpointManager(tmp_path)
-    ctx = make_agent(tmp_path, model, mode="bypassPermissions", checkpoints=cp_mgr, session=Session.create(tmp_path, persist=False))
+    ctx = make_agent(tmp_path, model, mode="bypassPermissions", checkpoints=cp_mgr, session=Session.create(tmp_path, persist=False), execution_gates=False)
     sess = ctx.scope.session
     events = [e async for e in query("Change VALUE to 99", ctx)]
     assert any(isinstance(e, ev.Done) and e.stop_reason == "end_turn" for e in events)

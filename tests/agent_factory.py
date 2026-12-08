@@ -55,14 +55,15 @@ def make_agent(workdir: Path, model: Any, *, tools: Iterable[Tool] = (), registr
                compaction: CompactionConfig | None = None, memory_select: bool | None = None,
                guards: Mapping[str, Any] | None = None, profile: str | None = None, language: str | None = None,
                max_depth: int | None = None, depth: int = 0, steer: SteerFn | None = None,
-               ask_user: AskUserFn | None = None) -> Agent:
+               ask_user: AskUserFn | None = None, execution_gates: bool | None = None) -> Agent:
     """一個最上層（depth 0）的 agent。session 沒給就開一個不寫檔的新對話（agent.scope.session）。"""
     if isinstance(permissions, ScopedEngine):   # 引擎與它的模式一起給：模式沒另外指定就用它的
         mode = permissions.at.mode if mode is None else mode
         permissions = permissions.engine
     changes: dict[str, Any] = {"mode": normalize_mode(mode or "default")}
     for key, value in (("max_turns", max_turns), ("compaction", compaction), ("memory_select", memory_select),
-                       ("guards", guards), ("profile", profile), ("language", language), ("max_depth", max_depth)):
+                       ("guards", guards), ("profile", profile), ("language", language), ("max_depth", max_depth),
+                       ("execution_gates", execution_gates)):
         if value is not None:
             changes[key] = value
     config = RunConfig(**changes)

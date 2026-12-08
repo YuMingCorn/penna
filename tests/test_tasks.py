@@ -118,7 +118,8 @@ async def test_task_tools_no_permission_and_events(tmp_path):
                       call("TaskCreate", {"subject": "實作", "blockedBy": ["1"]}, "c2"),
                       call("TaskUpdate", {"taskId": "2", "status": "in_progress"}, "c3"),
                       call("TaskUpdate", {"taskId": "1", "status": "in_progress"}, "c4"),
-                      call("TaskUpdate", {"taskId": "1", "status": "completed", "result": "3 個測試"}, "c5"),
+                      call("TaskUpdate", {"taskId": "1", "status": "completed", "result": "3 個測試",
+                                          "verification_evidence": "3 個測試通過"}, "c5"),
                       call("TaskList", {}, "c6"), text("ok"))
     ctx, s = make(tmp_path, model)
     events = await collect(query("規劃", ctx))

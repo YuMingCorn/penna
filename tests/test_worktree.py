@@ -39,8 +39,9 @@ async def allow(req):
     return PermissionResult(True)
 
 
-def make(tmp_path, model, mode="default"):
-    ctx = make_agent(tmp_path, model, mode=mode, session=Session.create(tmp_path))
+def make(tmp_path, model, mode="default", *, execution_gates: bool | None = None):
+    ctx = make_agent(tmp_path, model, mode=mode, session=Session.create(tmp_path),
+                     execution_gates=execution_gates)
     ctx.use_tasks(TaskStore.for_workdir(tmp_path, "default"), 0)
     ctx.use_worktrees(WorktreeManager(tmp_path))
     return ctx, ctx.scope.session
@@ -71,7 +72,7 @@ async def test_claim_creates_worktree_and_commit_required(tmp_path):
     model = FakeModel(call("TaskUpdate", {"taskId": "1", "status": "in_progress"}, "c1"), text("ok"),
                       call("TaskUpdate", {"taskId": "1", "status": "completed"}, "c2"), text("ok"),
                       call("TaskUpdate", {"taskId": "1", "status": "completed"}, "c3"), text("ok"))
-    ctx, s = make(tmp_path, model)
+    ctx, s = make(tmp_path, model, execution_gates=False)
     ctx.services.tasks.create("修 add", isolation="worktree")
     ev1 = await run(ctx, s)
     wt = tmp_path / ".penna/worktrees/task-1"

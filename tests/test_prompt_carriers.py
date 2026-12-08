@@ -102,7 +102,8 @@ async def test_ask_user_schema_carries_the_question_shape(tmp_path):
 
 async def test_task_update_schema_names_every_field(tmp_path):
     params = sent(coding_agent(tmp_path))["TaskUpdate"]["parameters"]["properties"]
-    assert params["status"]["enum"] == ["pending", "in_progress", "completed", "needs_attention", "deleted"]
+    assert params["status"]["enum"] == ["pending", "in_progress", "completed", "blocked", "cancelled",
+                                        "needs_attention", "deleted"]
     assert {"owner", "subject", "description", "result", "addBlockedBy", "removeBlockedBy"} <= params.keys()
 
 

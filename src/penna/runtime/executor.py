@@ -11,13 +11,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, NamedTuple, cast
 
 from . import events as ev
-from .limits import bounded_gather, settle
 from .hooks import HookDispatcher, HookOrigin, ToolGate
+from .gates import is_bash_file_mutation, is_verification_command
+from .limits import bounded_gather, settle
+from .loop_guard import LoopGuard
 from .trace import judge_scope
 from ..model.client import repair_tool_json
 from ..permission.engine import Decision
 from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output
-from ..tools.schema import validate_args
+from ..tools.schema import format_example_hint, validate_args
 from ..utils.json_text import loads_untrusted
 
 if TYPE_CHECKING:
@@ -195,6 +197,10 @@ class EventQueue:
             self._space.set()
 
 
+_DEGENERATE_EMPTY_ARGS = frozenset({"", "null", "none", "undefined"})
+_BENIGN_EMPTY_COMPACT = frozenset({"[]", '""', "''", "{}"})
+
+
 def _canonical(args: dict[str, Any]) -> str:
     return json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
 
@@ -206,10 +212,24 @@ def _strict_args(tool: Tool, raw_args: str) -> dict[str, Any] | None:
         return None
     if not isinstance(args, dict):
         return None
-    fitted, problems = validate_args(tool.parameters, args)
+    normalized = tool.normalize_args(args) if tool.normalize_args is not None else args
+    fitted, problems = validate_args(tool.parameters, normalized)
     if problems or _canonical(fitted) != _canonical(args):
         return None
-    return args
+    return fitted
+
+
+def _parse_call_args(tool: Tool, raw_args: str) -> dict[str, Any]:
+    stripped = (raw_args or "").strip()
+    if stripped.lower() in _DEGENERATE_EMPTY_ARGS:
+        return {}
+    try:
+        return repair_tool_json(stripped)
+    except (json.JSONDecodeError, ValueError):
+        has_required = bool(tool.parameters.get("required") or [])
+        if not has_required and "".join(stripped.split()) in _BENIGN_EMPTY_COMPACT:
+            return {}
+        raise
 
 
 def _invalid_arguments(tool: Tool, problems: list[str], registry: ToolRegistry) -> str:
@@ -217,6 +237,8 @@ def _invalid_arguments(tool: Tool, problems: list[str], registry: ToolRegistry) 
     text = f"Error: invalid arguments for {tool.name}:\n{lines}\nCall the tool again with valid arguments."
     if tool.defer and not registry.is_active(tool.name):
         text += f" Its full schema is not loaded: call ToolSearch with select:{tool.name} first."
+    if tool.example_args is not None:
+        text += f"\n{format_example_hint(tool.name, tool.parameters, tool.example_args)}"
     return text
 
 
@@ -257,7 +279,7 @@ class StreamingToolExecutor:
                  check_permission: CheckPermission | None = None, emit: EventQueue | None = None, *,
                  can_use_tool: Callable[[ev.PermissionRequest], Awaitable[PermissionResult]] | None = None,
                  turn: int = 0, cp_taken: list[bool] | None = None, cp_label: str = "",
-                 breaker: CallBreaker | None = None):
+                 breaker: CallBreaker | None = None, loop_guard: LoopGuard | None = None):
         self.registry = registry
         self.agent = agent
         self.hooks = hooks
@@ -277,6 +299,8 @@ class StreamingToolExecutor:
                                 max_background_jobs=agent.config.max_background_jobs,
                                 read_mtimes=agent.scope.read_mtimes)
         self.breaker = breaker if breaker is not None else CallBreaker(agent.config.repeat_failure_limit)
+        self.loop_guard = loop_guard
+        self.loop_break_stop: str | None = None
         self.max_parallel = agent.config.max_parallel_tools
         self._slots = asyncio.Semaphore(self.max_parallel)
         self._launched: dict[int, _Prepared] = {}
@@ -304,7 +328,10 @@ class StreamingToolExecutor:
             self._prefix_ok = False
             return False
         key = CallBreaker.key(name, args, raw_args)
-        if self.breaker.is_open(key) or self.breaker.is_looping(key):
+        # 重複迴圈只有一個主人：有 LoopGuard 時由它判定，沒有時才用 CallBreaker 的 is_looping
+        looping = (self.loop_guard.check_before_call(name, args) is not None if self.loop_guard is not None
+                   else self.breaker.is_looping(key))
+        if self.breaker.is_open(key) or looping:
             self._prefix_ok = False
             return False
         p = _Prepared(call_index, call_id, name, raw_args, args)
@@ -414,6 +441,8 @@ class StreamingToolExecutor:
             parsed = repair_tool_json(c.raw_args or "{}")
         except (json.JSONDecodeError, ValueError):
             return None
+        if tool.normalize_args is not None:
+            parsed = tool.normalize_args(parsed)
         fitted, problems = validate_args(tool.parameters, parsed)
         if not problems and p.args == fitted and _canonical(p.args) == _canonical(fitted):
             return p
@@ -434,11 +463,15 @@ class StreamingToolExecutor:
                 c.error = f"Error: unknown tool {c.name!r}. Available tools: {', '.join(self.registry.names())}"
                 continue
             try:
-                args = repair_tool_json(c.raw_args or "{}")
+                args = _parse_call_args(tool, c.raw_args)
             except (json.JSONDecodeError, ValueError) as exc:
                 c.error = (f"Error: invalid arguments for {c.name}: {exc}. "
                            "Call the tool again with a valid JSON object.")
+                if tool.example_args is not None:
+                    c.error += f"\n{format_example_hint(tool.name, tool.parameters, tool.example_args)}"
             else:
+                if tool.normalize_args is not None:
+                    args = tool.normalize_args(args)
                 args, problems = validate_args(tool.parameters, args)
                 if problems:
                     c.error = _invalid_arguments(tool, problems, self.registry)
@@ -458,7 +491,19 @@ class StreamingToolExecutor:
                 c.error = self.breaker.refusal(key)
                 claimed.pop(pos, None)
                 continue
-            if self.breaker.is_looping(key):
+            if self.loop_guard is not None:
+                intercept = self.loop_guard.check_before_call(c.name, c.args or {})
+                if intercept is not None:
+                    brk = self.loop_guard.record_intercept(intercept)
+                    c.error = intercept.message
+                    if brk.should_stop:
+                        if self.loop_break_stop is None:
+                            self.loop_break_stop = brk.notice
+                    elif brk.strategy_note:
+                        c.error = f"{c.error}\n{brk.strategy_note}"
+                    claimed.pop(pos, None)
+                    continue
+            elif self.breaker.is_looping(key):
                 c.error = self.breaker.loop_refusal(key)
                 claimed.pop(pos, None)
                 continue
@@ -518,9 +563,37 @@ class StreamingToolExecutor:
                 if result is None:   # bounded_gather 正常結束 = 每個呼叫都有結果
                     raise RuntimeError(f"tool call {c.id} finished without a result")
                 if c.circuit_key is not None:
+                    changed_state = not _read_only(self.registry.get(c.name), c.args)
                     self.breaker.record(c.circuit_key, result.is_error,
-                                        changed_state=not _read_only(self.registry.get(c.name), c.args),
+                                        changed_state=changed_state,
                                         output_text=result.content)
+                    if self.loop_guard is not None:
+                        self.loop_guard.record_call(
+                            c.name,
+                            c.args or {},
+                            result.content,
+                            is_error=result.is_error,
+                            mutates=changed_state,
+                        )
+                    exec_gate = self.agent.scope.execution_gate
+                    if not result.is_error:
+                        tool_obj = self.registry.get(c.name)
+                        if (tool_obj is not None
+                                and (tool_obj.kind == "edit"
+                                     or tool_obj.changes_files(c.args or {}, self.agent.config.mode))
+                                and c.name not in ("Bash", "Agent")):
+                            edited_path = str((c.args or {}).get("file_path")
+                                              or (c.args or {}).get("path")
+                                              or (c.args or {}).get("output_path")
+                                              or c.name)
+                            exec_gate.record_file_edit(edited_path)
+                    if result.exit_code is not None:
+                        cmd = str((c.args or {}).get("command") or "")
+                        exit_code = result.exit_code if not result.is_error else (result.exit_code or 1)
+                        if c.name != "Bash" or is_verification_command(cmd):
+                            exec_gate.record_verification(c.name, cmd, exit_code, summary=result.content[:200])
+                        elif not result.is_error and is_bash_file_mutation(cmd):
+                            exec_gate.record_file_edit("<bash-edit>")
                 if (asked := self.registry.get(c.name)) is not None and asked.needs_user and not result.is_error:
                     self.breaker.forget_denials()
                 async for e in self._post(c):

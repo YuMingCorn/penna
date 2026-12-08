@@ -326,10 +326,16 @@ def test_stats_view_shows_overview_and_streak(tmp_path):
 
 @pytest.mark.asyncio
 async def test_context_grid_has_100_cells_and_a_legend(tmp_path):
+    from penna.cli.views import fmt_share, fmt_tokens
+    from penna.context.compact import compute_compaction_thresholds
     from penna.context.config import compaction_for
 
+    window = 200_000
+    _, summarize_at = compute_compaction_thresholds(window)   # 摘要門檻低於視窗，才有自動摘要保留區
+    reserve = window - summarize_at
+    reserve_cells = round(reserve * 100 / window)
     app = make_app(tmp_path)
-    app.cfg.context_tokens = 200_000          # 摘要門檻 100k 低於視窗，才有自動摘要保留區
+    app.cfg.context_tokens = window
     app.agent.reconfigure(compaction=compaction_for(app.cfg))
     app.agent.scope.session.append({"role": "user", "content": "你好" * 500})
     await dispatch("/context", app)
@@ -339,11 +345,13 @@ async def test_context_grid_has_100_cells_and_a_legend(tmp_path):
     grid = [ln[:20] for ln in lines[1:11]]                  # 10 列，每列 10 格（符號加空白）
     cells = "".join(g.replace(" ", "") for g in grid)
     assert len(cells) == 100 and set(cells) <= set("⛁⛶⛝")
-    assert cells.startswith("⛁") and cells.endswith("⛝" * 50)   # 用掉的在前，保留區（200k−100k＝50%）在最後
+    assert 0 < reserve_cells < 100
+    assert cells.startswith("⛁") and cells.endswith("⛝" * reserve_cells)   # 用掉的在前，保留區在最後
+    assert not cells.endswith("⛝" * (reserve_cells + 1))
     legend = [ln[21:] for ln in lines[1:11]]
     assert legend[0].startswith("⛁ 系統提示: ") and legend[0].endswith("%)")
     assert any(x.startswith("⛶ 剩餘空間: ") for x in legend)
-    assert any(x == "⛝ 自動摘要保留區: 100k (50%)" for x in legend)
+    assert any(x == f"⛝ 自動摘要保留區: {fmt_tokens(reserve)} ({fmt_share(reserve, window)})" for x in legend)
 
 
 def test_token_and_share_format_match_claude_code():

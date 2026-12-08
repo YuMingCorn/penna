@@ -14,6 +14,7 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
+from penna.config.defaults import COMPACT_HARD_RATIO, COMPACT_SOFT_RATIO
 from penna.runtime import events as ev
 from penna.cli import render as render_mod
 from penna.context.config import DEFAULT_LANGUAGE
@@ -92,9 +93,9 @@ def test_fmt_s_blank_for_zero_or_none_and_two_forms():
 
 
 def test_bar_style_changes_with_ratio():
-    assert bar_style(0.0) == "green" and bar_style(0.49) == "green"
-    assert bar_style(0.5) == "yellow" and bar_style(0.79) == "yellow"
-    assert bar_style(0.8) == "red" and bar_style(1.0) == "red"
+    assert bar_style(0.0) == "green" and bar_style(COMPACT_SOFT_RATIO - 0.01) == "green"
+    assert bar_style(COMPACT_SOFT_RATIO) == "yellow" and bar_style(COMPACT_HARD_RATIO - 0.01) == "yellow"
+    assert bar_style(COMPACT_HARD_RATIO) == "red" and bar_style(1.0) == "red"
 
 
 # ---- B. 終端機字元降級 --------------------------------------------------

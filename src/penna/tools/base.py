@@ -92,6 +92,8 @@ class Tool:
     render_result_fn: Callable[["str | ToolOutput"], str | None] | None = None
     changes_files_fn: Callable[[dict, str], bool] | None = None
     timeout_s: float | None = None
+    normalize_args: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    example_args: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.timeout_s is not None and not 0 < self.timeout_s <= MAX_TOOL_TIMEOUT:

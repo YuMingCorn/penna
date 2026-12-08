@@ -20,6 +20,7 @@ from penna.cli import commands, launch, render, tui_state
 from penna.cli import term, views
 from penna.cli.shortcut import ShortcutError, shortcut_command, shortcut_name
 from penna.cli.tui_state import AppState, AppStateStore, ToolCard
+from penna.config.defaults import COMPACT_HARD_RATIO, COMPACT_SOFT_RATIO
 from penna.runtime import events as ev
 
 PROFILE = dict(deadline=None, derandomize=True, database=None,
@@ -73,7 +74,8 @@ def test_context_level_is_a_monotone_step_function_of_tokens(window, limits, tok
         if clear_at > 0 and summarize_at > 0:
             expected = "red" if t >= summarize_at else "yellow" if t >= clear_at else "green"
         else:
-            expected = "red" if t / window >= 0.8 else "yellow" if t / window >= 0.5 else "green"
+            expected = ("red" if t / window >= COMPACT_HARD_RATIO
+                        else "yellow" if t / window >= COMPACT_SOFT_RATIO else "green")
         assert level == expected
 
 
