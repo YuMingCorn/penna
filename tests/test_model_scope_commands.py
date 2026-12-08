@@ -68,7 +68,7 @@ def test_set_user_env_var_creates_a_private_file_with_the_header(tmp_path):
         assert path.stat().st_mode & 0o077 == 0
 
 
-@pytest.mark.parametrize("bad", ["a\nb", "it's"])
+@pytest.mark.parametrize("bad", ["a\nb", "it's", "a\\b"])
 def test_set_user_env_var_refuses_values_it_cannot_hold_without_quoting_them(tmp_path, bad):
     with pytest.raises(ValueError) as err:
         set_user_env_var("PENNA_KEY_X", bad, home=tmp_path)
@@ -164,7 +164,7 @@ async def test_model_add_api_key_lands_only_in_dotenv_and_is_read_back_through_a
     assert app.agent.services.model_pool.for_node("my-node").api_key == KEY           # 這次對話馬上能用
     assert KEY in app.agent.services.child_env.credentials                            # 子行程輸出會被遮蔽
     # 重新啟動：行程環境沒有它，從 ~/.penna/.env 載入後經 api_key_env 讀得到
-    monkeypatch.delenv("PENNA_KEY_MY_NODE")
+    os.environ.pop("PENNA_KEY_MY_NODE")                  # monkeypatch would put the value back at teardown
     from penna.context.config import load_env
     load_env()
     settings = load_settings(tmp_path)
@@ -196,7 +196,7 @@ async def test_config_set_api_key_and_legacy_api_key_write_the_key_to_dotenv_onl
     app = make_app(tmp_path)
     await dispatch(f"/config set api_key {KEY} --scope user", app)
     assert KEY not in every_json(tmp_path) and KEY not in out(app)
-    assert read(user_file(tmp_path))["models"]["nodes"]["default"] == {"api_key_env": "PENNA_KEY_DEFAULT"}
+    assert read(user_file(tmp_path))["model"] == {"api_key_env": "PENNA_KEY_DEFAULT"}
     assert f"PENNA_KEY_DEFAULT={KEY}" in user_env_path().read_text(encoding="utf-8")
     await dispatch("/settings api-key sk-second-1234567890", app)
     assert "sk-second-1234567890" not in every_json(tmp_path) and "sk-second-1234567890" not in out(app)
@@ -207,7 +207,7 @@ async def test_config_set_api_key_and_legacy_api_key_write_the_key_to_dotenv_onl
 @pytest.mark.asyncio
 async def test_the_main_endpoint_key_is_read_back_after_restart(tmp_path, monkeypatch):
     save_setting("api_key", KEY, "user", tmp_path)
-    monkeypatch.delenv("PENNA_KEY_DEFAULT", raising=False)
+    os.environ.pop("PENNA_KEY_DEFAULT", None)
     from penna.context.config import Config, load_env
     from penna.model.pool import ModelPool
 
@@ -215,23 +215,21 @@ async def test_the_main_endpoint_key_is_read_back_after_restart(tmp_path, monkey
     settings = load_settings(tmp_path)
     cfg = Config.from_resolved(resolve_config_settings(SourceInputs(), settings.layers, settings.generated_settings()))
     pool = ModelPool.from_settings(settings, cfg)
-    assert pool.configs["default"].api_key_env == "PENNA_KEY_DEFAULT"
+    assert settings.model.api_key == KEY and cfg.api_key == KEY
     assert pool.for_node("default").api_key == KEY
 
 
 def test_saving_the_key_removes_a_literal_key_left_in_the_same_file(tmp_path):
     path = local_settings_path(tmp_path)
     path.parent.mkdir()
-    path.write_text(json.dumps({"model": {"api_key": "sk-old-literal", "name": "m"},
-                                "models": {"nodes": {"default": {"api_key": "sk-old-literal", "tier": "fast"}}}}),
+    path.write_text(json.dumps({"model": {"api_key": "sk-old-literal", "name": "m"}, "config": {"api_key": "sk-old-literal"}}),
                     encoding="utf-8")
     assert save_setting("api_key", KEY, "local", tmp_path)
     data = read(path)
     assert "sk-old-literal" not in json.dumps(data) and KEY not in json.dumps(data)
-    assert data["models"]["nodes"]["default"] == {"tier": "fast", "api_key_env": "PENNA_KEY_DEFAULT"}
-    assert data["model"] == {"name": "m"}
+    assert data == {"model": {"name": "m", "api_key_env": "PENNA_KEY_DEFAULT"}}
     assert reset_setting("api_key", "local", tmp_path)
-    assert read(path)["models"]["nodes"]["default"] == {"tier": "fast"}
+    assert read(path) == {"model": {"name": "m"}}
 
 
 def test_save_setting_refuses_an_empty_key_and_a_node_with_a_literal_key_is_refused(tmp_path):
@@ -354,3 +352,39 @@ def test_panel_scope_row_cycles_and_names_the_target_file():
 def test_panel_without_scope_keeps_the_old_rows():
     p = ModelAddPanel([ModelEntry("Local", "本機", NodeDraft(name="ollama", base_url="http://x/v1"))])
     assert ("param", "scope") not in p.rows()
+
+
+@pytest.mark.asyncio
+async def test_a_local_key_write_keeps_the_user_default_node_and_outranks_a_user_literal_key(tmp_path):
+    user = user_file(tmp_path)
+    user.parent.mkdir(parents=True, exist_ok=True)
+    user.write_text(json.dumps({"model": {"api_key": "sk-user-literal"},
+                                "models": {"nodes": {"default": {"provider": "anthropic", "model": "claude-x"}}}}),
+                    encoding="utf-8")
+    app = make_app(tmp_path)
+    await dispatch(f"/settings api-key {KEY} --scope local", app)
+    assert "已寫入 local：" in out(app) and "優先" not in out(app)               # local ranks above user
+    settings = load_settings(tmp_path)
+    assert settings.nodes["default"] == {"provider": "anthropic", "model": "claude-x"}     # the User default node survives
+    assert settings.model.api_key == KEY and settings.config_scopes["api_key"] == "local"
+    assert KEY not in every_json(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_a_real_openai_api_key_variable_outranks_the_saved_user_key_and_says_so(tmp_path):
+    app = make_app(tmp_path)
+    app.cfg.source_inputs = SourceInputs(real_env={"OPENAI_API_KEY": "sk-from-shell-123456"})
+    await dispatch(f"/config set api_key {KEY} --scope user", app)
+    assert "但 環境變數 OPENAI_API_KEY 優先" in out(app) and KEY not in out(app)
+    assert app.agent.scope.model.api_key != KEY
+
+
+@pytest.mark.asyncio
+async def test_two_node_names_that_sanitize_to_one_variable_are_refused(tmp_path):
+    app = make_app(tmp_path)
+    await dispatch(f"/model add a-b http://x.test/v1 m low --api-key {KEY}", app)
+    await dispatch("/model add a_b http://y.test/v1 m low --api-key sk-second-1234567890", app)
+    assert "PENNA_KEY_A_B 已經是節點 a-b 的金鑰" in out(app) and "a_b" not in app.agent.services.model_pool.configs
+    assert f"PENNA_KEY_A_B={KEY}" in user_env_path().read_text(encoding="utf-8")
+    await dispatch(f"/model add default http://z.test/v1 m low --api-key {KEY}", app)
+    assert "沒有新增節點" in out(app)

@@ -12,7 +12,7 @@ from ..permission.modes import MODE_ALIASES, UNPROMPTED_MODES
 from ..permission.rules import parse_rule
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
-from .config import CONFIG_SPECS, mask_api_key, mask_url_password, node_key_env_name, penna_home, project_dir, set_user_env_var
+from .config import CONFIG_SPECS, activate_user_env_var, mask_api_key, mask_url_password, node_key_env_name, penna_home, project_dir, set_user_env_var
 from .user_file import (Baseline, builtin_defaults, constant_names, generated_slots, read_baseline, read_json, record_explicit,
                         record_generated, setting_keys, slot_for_setting, slot_value, update_baseline)
 
@@ -20,7 +20,7 @@ Scope = Literal["user", "project", "local"]
 SCOPES: tuple[str, ...] = ("user", "project", "local")
 UNTRUSTED_SCOPES: tuple[str, ...] = ("project", "local")
 _MODEL_BLOCK_KEYS = {"model": ("name", "model"), "base_url": ("base_url", "baseUrl", "url", "ip", "host", "port"),
-                     "api_key": ("api_key", "apiKey"), "context_tokens": ("context_tokens", "contextTokens"),
+                     "api_key": ("api_key", "apiKey", "api_key_env"), "context_tokens": ("context_tokens", "contextTokens"),
                      "provider": ("provider",)}
 
 
@@ -229,6 +229,13 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
         api_key = str(src.get("api_key") or src.get("apiKey") or "").strip()
         if api_key:
             _set_model_field(s, "api_key", api_key, scope)
+        key_env = str(src.get("api_key_env") or "").strip() if src is model_block else ""
+        if key_env:                         # Q21：金鑰在 ~/.penna/.env 的變數裡；讀出來照一般的 api_key 排順位
+            from_env = os.environ.get(key_env, "").strip()
+            if from_env:
+                _set_model_field(s, "api_key", from_env, scope)
+            else:
+                s.errors.append(f"{path}: model.api_key_env 指到的環境變數 {key_env} 沒有設定")
         ctx_tok = src.get("context_tokens") or src.get("contextTokens")
         if isinstance(ctx_tok, int) and ctx_tok > 0:
             _set_model_field(s, "context_tokens", ctx_tok, scope)
@@ -271,7 +278,7 @@ _read_json = read_json
 
 
 _URL_KEYS = ("base_url", "baseUrl", "url", "ip", "host")
-_KEY_KEYS = ("api_key", "apiKey")
+_KEY_KEYS = ("api_key", "apiKey", "api_key_env")
 _NAME_KEYS = ("name", "model")
 _CONFIG_ENDPOINT_KEYS = ("base_url", "api_key", "model", "provider")
 DETAIL_MAX_CHARS = 120
@@ -577,25 +584,25 @@ _LITERAL_KEY_NAMES = ("api_key", "apiKey")
 
 def save_endpoint_key(path: Path, key: str, home: Path | None = None) -> bool:
     """The key of the main endpoint (`/config set api_key`, `/settings api-key`): into ~/.penna/.env as
-    PENNA_KEY_DEFAULT, and `models.nodes.default.api_key_env` in `path` names it. A literal key an older version left in
-    the same file is removed, since it would outrank `api_key_env`. ValueError (no value in the text) when .env cannot
-    hold the key; False when `path` could not be written."""
+    PENNA_KEY_DEFAULT, and the `model` block of `path` holds `api_key_env` naming it; the loader turns that into the
+    `api_key` of that scope, so the one resolver ranks it. A literal key an older version left in the same file is
+    removed. ValueError (never quoting the key) when .env cannot hold the key; False when `path` could not be written."""
     if not key.strip():
         raise ValueError("金鑰不可以是空的；要移除請用 /config reset api_key")
     env_name = node_key_env_name(DEFAULT_NODE)
     try:
         set_user_env_var(env_name, key, home)
-    except OSError:
-        return False
+    except OSError as e:
+        raise ValueError(f"金鑰寫不進 ~/.penna/.env（{e.strerror or type(e).__name__}）") from e
+    activate_user_env_var(env_name, key)            # 同一個對話馬上讀得到；真實的環境變數已有同名時不蓋它
 
     def _mutate(data: dict[str, Any]) -> bool:
-        node = _dict_block(_dict_block(data, "models"), "nodes")
-        entry = node.get(DEFAULT_NODE)
-        if not isinstance(entry, dict):
-            entry = {}
-            node[DEFAULT_NODE] = entry
-        entry["api_key_env"] = env_name
-        for holder in (data.get("model"), data.get("config"), entry):
+        block = data.get("model")
+        if not isinstance(block, dict):
+            block = {"name": block} if isinstance(block, str) and block else {}
+            data["model"] = block
+        block["api_key_env"] = env_name
+        for holder in (data, block, data.get("config")):
             if isinstance(holder, dict):
                 for name in _LITERAL_KEY_NAMES:
                     holder.pop(name, None)
@@ -663,13 +670,6 @@ def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
             _pop(data.get("config"), (key,))            # 手寫在 config 區塊的同名鍵啟動時也會生效
             if data.get("config") == {}:
                 del data["config"]
-            if key == "api_key":                        # 主端點的金鑰記在 default 節點的 api_key_env（見 save_endpoint_key）
-                models = data.get("models")
-                nodes = models.get("nodes") if isinstance(models, dict) else None
-                entry = nodes.get(DEFAULT_NODE) if isinstance(nodes, dict) else None
-                _pop(entry, ("api_key_env",))
-                if isinstance(nodes, dict) and entry == {}:
-                    del nodes[DEFAULT_NODE]
         elif key == "permission_mode":
             _pop(data.get("permissions"), ("defaultMode",))
             _pop(data.get("config"), (key,))            # 手寫在 config 區塊的 permission_mode 也會生效

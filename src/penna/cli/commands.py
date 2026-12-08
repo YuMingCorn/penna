@@ -831,6 +831,11 @@ def _scope_layers(app: App, attr: str, name: str) -> dict[str, Any]:
     return dict(getattr(settings, attr).get(name, {}))
 
 
+def _all_node_layers(app: App) -> dict[str, dict[str, Any]]:
+    settings = load_settings(app.agent.scope.workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False)))
+    return settings.node_layers
+
+
 def _node_summary(entry: Any) -> str:
     if not isinstance(entry, dict):
         return str(entry)
@@ -863,6 +868,14 @@ def _store_node_key(app: App, ncfg: Any) -> tuple[Any, str, str]:
     if not mask_api_key(secret):
         return ncfg, "", ""
     env_name = node_key_env_name(ncfg.name)
+    pool = app.agent.services.model_pool
+    taken = [n for n, c in pool.configs.items() if n != ncfg.name and c.api_key_env == env_name]
+    taken += [n for n, layers in _all_node_layers(app).items()
+              if n != ncfg.name and any(v.get("api_key_env") == env_name for v in layers.values())]
+    if taken or (ncfg.name != "default" and env_name == node_key_env_name("default")):
+        who = taken[0] if taken else "default（主端點）"
+        return ncfg, (f"沒有新增節點：變數 {env_name} 已經是節點 {who} 的金鑰，兩個名稱整理成同一個變數；"
+                      "請換一個節點名稱，或改用 --key-env 指定另一個環境變數"), ""
     try:
         set_user_env_var(env_name, secret)
     except ValueError as e:
@@ -974,9 +987,13 @@ def _remove_node(app: App, scope: str, args: list[str]) -> Result:
         c.print(Text(f"{head}；但 {elsewhere} 範圍仍有同名節點，它還是生效的，沒有從這次對話拿掉。"
                      f"要連它一起移除請加 --scope {elsewhere}（Penna 不會自己改動那個檔案）", style="yellow"), soft_wrap=True)
         return Result()
+    key_var = pool.configs[name].api_key_env
     pool.configs.pop(name, None)
     pool.models.pop(name, None)
     pool.wire()
+    if key_var == node_key_env_name(name):
+        c.print(Text(f"節點的金鑰還留在 ~/.penna/.env 的 {key_var}；Penna 不會自己刪它，不要了請自己編輯那個檔案。", style="dim"),
+                soft_wrap=True)
     if dropped:
         note = f"（已從 {scope}：{path} 移除）"
     else:
@@ -1994,21 +2011,6 @@ class ConfigChange:
     live: str = ""              # 套用到這次對話時的附註
 
 
-def _key_shadow(app: App, scope: str) -> str:
-    """After the main endpoint's key was saved (PENNA_KEY_DEFAULT in .env, named by `api_key_env`): why it is not the key
-    the next start uses. A --api-key flag or a literal key in any settings file wins over `api_key_env`; so does a real
-    environment variable of the same name over the .env line."""
-    from ..context.config import injected_env_names
-
-    name = node_key_env_name("default")
-    if name in os.environ and name not in injected_env_names():
-        return f"但環境變數 {name} 優先於 ~/.penna/.env 的那一行"
-    r = effective_sources(app)["api_key"]
-    if r.source == "flag" or (r.source in JSON_SOURCES and r.chosen):
-        return f"但{describe(r)}{'' if r.source in JSON_SOURCES else ' '}優先，下次啟動用的是它，不是剛存的金鑰"
-    return ""
-
-
 def change_config(app: App, key: str, raw: Any, scope: str = "local", source: str = "/config set") -> ConfigChange:
     spec = CONFIG_SPECS[key]
     try:
@@ -2028,11 +2030,8 @@ def change_config(app: App, key: str, raw: Any, scope: str = "local", source: st
         note = _apply_and_record(app, key, value, "session", source)
         return ConfigChange(f"{key} = {spec.format(value)}（設定檔格式異常，僅本次對話有效：{path}）{note}", "yellow",
                             changed=True, value=value, head=f"設定檔格式異常，僅本次對話有效：{path}", live=note)
-    if key == "api_key":
-        blocked = _key_shadow(app, scope)
-    else:
-        blocked = "" if user_only else written_value_notice(effective_sources(app)[key], scope,
-                                                             lambda _v: spec.format(live_config_value(app, key)))
+    blocked = "" if user_only else written_value_notice(effective_sources(app)[key], scope,
+                                                        lambda _v: spec.format(live_config_value(app, key)))
     if blocked:
         return ConfigChange(f"已寫入 {scope}：{path}；{blocked}", "yellow", head=f"已寫入 {scope}：{path}")
     note = _apply_and_record(app, key, value, scope, source)

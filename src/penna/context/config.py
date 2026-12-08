@@ -13,9 +13,7 @@ from ..config.sources import (ENV_SOURCES, JSON_SOURCES, DotenvFile, Resolved, S
                               resolve_settings)
 from ..permission.modes import normalize_mode
 from ..utils.file_lock import file_lock
-from ..utils.file_lock import file_lock
 from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
-from ..utils.temp_files import sibling_temp
 from ..utils.temp_files import sibling_temp
 from ..utils.redact import redact_secrets
 
@@ -196,6 +194,8 @@ def dotenv_line(name: str, value: str) -> str:
         raise ValueError(f"{name} 的值不可含換行")
     if not value or re.fullmatch(r"[A-Za-z0-9_.:/+=@-]+", value):
         return f"{name}={value}\n"
+    if "\\" in value:
+        raise ValueError(f"{name} 的值含反斜線，無法安全寫進 .env；請自己編輯 {user_env_path()}")
     if "'" in value:
         raise ValueError(f"{name} 的值含單引號，無法安全寫進 .env；請自己編輯 {user_env_path()}")
     return f"{name}='{value}'\n"

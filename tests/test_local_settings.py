@@ -132,7 +132,6 @@ async def test_settings_command_updates_ip_api_key_and_persists(tmp_path):
 
     saved = load_settings(tmp_path, home=tmp_path / "empty_home")
     assert saved.model.base_url == "http://192.168.1.50:8080/v1"
-    assert saved.model.api_key == ""                                    # 金鑰不進設定檔（Q21），只有 api_key_env
-    assert saved.nodes["default"]["api_key_env"] == "PENNA_KEY_DEFAULT"
+    assert saved.model.api_key == "sk-supersecret1234"                  # 讀自 api_key_env 指的變數（Q21），不在設定檔裡
     assert "sk-supersecret1234" not in local_settings_path(tmp_path).read_text(encoding="utf-8")
     assert saved.model.model == "qwen-new"
