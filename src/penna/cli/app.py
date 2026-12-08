@@ -485,11 +485,16 @@ def run_init(args: argparse.Namespace, console: Console) -> int:
     Explicit Values, and put only the key into ~/.penna/.env (an existing .env is never touched)."""
     from rich.text import Text
 
-    from ..context.config import init_user_env, normalize_base_url, user_config_dir, user_dotenv_file
+    from ..context.config import init_user_env, mask_url_password, normalize_base_url, user_config_dir, user_dotenv_file
     from ..context.settings import save_setting
     from ..context.user_file import sync_user_file
+    from ..utils.redact import redact
 
     folder = user_config_dir()
+    for flag, value in (("--base-url", args.base_url), ("--model", args.model)):
+        if value and (mask_url_password(value) != value or redact(value) != value):
+            console.print(Text(f"{flag} 的值含密碼或金鑰，不能寫進 settings.json（金鑰只放 .env 或環境變數）", style="red"))
+            return 1
     try:
         env_path, env_created = init_user_env(args.api_key or "")
     except ValueError as e:
@@ -497,10 +502,13 @@ def run_init(args: argparse.Namespace, console: Console) -> int:
         return 1
     report = sync_user_file(folder, user_dotenv_file())
     _print_errors(console, report.errors, "使用者設定檔")
+    if report.errors:
+        return 1
     given = {key: value for key, value in (("base_url", normalize_base_url(args.base_url) if args.base_url else ""),
                                            ("model", args.model or "")) if value}
-    written = [key for key, value in given.items() if save_setting(key, value, "user", Path.cwd())] if not report.errors else []
-    if report.errors:
+    written = [key for key, value in given.items() if save_setting(key, value, "user", Path.cwd())]
+    if failed := [key for key in given if key not in written]:
+        console.print(Text(f"{'、'.join(failed)} 沒有寫進 {report.path}（檔案寫入失敗）", style="red"), soft_wrap=True)
         return 1
     console.print(f"{'已建立' if report.created else '已更新' if report.changed else '已存在，沒有變動'}：{report.path}"
                   + ("（每個設定與常數都寫出內建預設值）" if report.created else ""), soft_wrap=True)

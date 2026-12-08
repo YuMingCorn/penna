@@ -519,3 +519,99 @@ async def test_a_hidden_generated_default_is_no_reason_for_a_star_in_the_list(tm
     row = next(line for line in listing.splitlines() if " temperature " in line)
     assert "env" in row and "env*" not in row
     assert "自動產生的預設值" in await run(app, "/config get temperature")
+
+
+# ---- findings of the independent check ---------------------------------------------------------------------------
+
+def test_a_user_file_that_predates_the_baseline_keeps_every_value_as_the_users(tmp_path):
+    work, home = tmp_path / "work", tmp_path / "home"
+    folder = home / ".penna"
+    folder.mkdir(parents=True)
+    write_user(folder, {"model": {"context_tokens": 256_000, "base_url": DEFAULT_BASE_URL}, "config": {"max_turns": 100}})
+    before = load_settings(work, home)
+    assert before.generated == frozenset()                          # no baseline: nothing is a Generated Default
+    report = sync_user_file(folder)
+    assert not report.errors and report.added                       # the missing slots are filled in
+    base = read_baseline(folder)
+    assert {"model.context_tokens", "model.base_url", "config.max_turns"} <= base.explicit
+    settings = load_settings(work, home)
+    cfg = Config.from_resolved(resolve_config_settings(SourceInputs(), settings.layers, settings.generated_settings()))
+    assert cfg.context_explicit is True and "base_url" in cfg.endpoint_fields_above_env      # the user's pins still count
+
+
+def test_the_first_baseline_written_by_a_setting_change_adopts_what_the_file_already_held(tmp_path):
+    work, home = tmp_path / "work", tmp_path / "home"
+    folder = home / ".penna"
+    folder.mkdir(parents=True)
+    write_user(folder, {"config": {"max_turns": 100, "theme": "forest"}})
+    assert save_setting("temperature", 0.3, "user", work, home)
+    assert {"config.max_turns", "config.theme", "config.temperature"} <= read_baseline(folder).explicit
+    assert reset_setting("temperature", "user", work, home)
+    base = read_baseline(folder)
+    assert "config.temperature" in base.generated and "config.max_turns" in base.explicit
+
+
+def test_a_failed_write_does_not_announce_a_file_that_was_not_created(tmp_path):
+    folder = tmp_path / ".penna"
+    folder.mkdir()
+    (folder / "settings.json").mkdir()                               # a directory where the file should go
+    report = sync_user_file(folder)
+    assert report.errors and not report.created and not report.added
+    assert [n for n in report.notices() if "已建立" in n] == []
+
+
+def test_a_dotenv_value_that_holds_a_secret_is_not_copied_into_json():
+    carried, blocked = carried_from_env(_env(AGENT_EXTRA_BODY='{"api_key": "sk-supersecret123456", "mirostat": 2}',
+                                             AGENT_MODEL="sk-abcdefgh12345678", AGENT_TEMPERATURE="0.4"))
+    assert carried == {"config.temperature": 0.4}
+    assert blocked == {"config.extra_body", "model.name"}
+
+
+def test_init_refuses_an_endpoint_with_a_password_and_writes_nothing(tmp_path, monkeypatch):
+    home = tmp_path / "h" / ".penna"
+    monkeypatch.setenv("PENNA_HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    for flag, value in (("--base-url", "http://u:pw@h:1/v1"), ("--base-url", "http://h:1/v1?key=abc12345678")):
+        console = Console(file=io.StringIO(), force_terminal=False, width=300)
+        assert cli_app.run_init(parse_args(["--init", flag, value]), console) == 1
+        assert "pw@" not in console.file.getvalue() and "abc12345678" not in console.file.getvalue()
+    assert not home.exists() or not (home / "settings.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_settings_command_does_not_leave_a_phantom_reload_line(tmp_path):
+    app = make_app(tmp_path)
+    sync_user_file(user_config_dir())
+    await run(app, "/settings model qwen-legacy")
+    text = await run(app, "/config reload")
+    assert "model：" not in text and "沒有需要套用的變動" in text
+
+
+def test_a_hidden_value_that_repeats_the_generated_default_is_not_worth_a_mark():
+    from penna.config.sources import visible_shadowed
+
+    layers = {"user": {"context_tokens": 256_000}}
+    same_text = resolve_config_settings(SourceInputs(dotenv=(_env(AGENT_CONTEXT_TOKENS="256000"),)), layers, {"context_tokens"})
+    assert same_text["context_tokens"].shadowed and visible_shadowed(same_text["context_tokens"]) == ()
+    other = resolve_config_settings(SourceInputs(dotenv=(_env(AGENT_CONTEXT_TOKENS="65536"),)), layers, {"context_tokens"})
+    assert [c.value for c in visible_shadowed(other["context_tokens"])] == [65_536]
+
+
+def test_many_starts_at_once_create_the_file_once_and_agree_on_its_content(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    folder = tmp_path / ".penna"
+    gate = Barrier(8)
+
+    def start(_: int):
+        gate.wait()
+        return sync_user_file(folder)
+
+    with ThreadPoolExecutor(8) as pool:
+        reports = list(pool.map(start, range(8)))
+    assert sum(r.created for r in reports) == 1 and not any(r.errors for r in reports)
+    reference = tmp_path / "ref" / ".penna"
+    sync_user_file(reference)
+    assert (folder / "settings.json").read_text(encoding="utf-8") == (reference / "settings.json").read_text(encoding="utf-8")
+    assert (folder / BASELINE_NAME).read_text(encoding="utf-8") == (reference / BASELINE_NAME).read_text(encoding="utf-8")

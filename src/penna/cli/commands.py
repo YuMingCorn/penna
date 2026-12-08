@@ -14,7 +14,7 @@ from rich.text import Text
 
 from ..config.defaults import CONSTANTS, constant, int_constant, set_constant_overrides
 from ..config.sources import (JSON_SOURCES, Resolved, SourceInputs, describe, shadow_summary, short_label,
-                              written_value_notice)
+                              visible_shadowed, written_value_notice)
 from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
                               USER_SCOPE_KEYS, Config, compaction_for, config_value, mask_api_key, mask_url_password,
                               parse_token_count, profile_guards, project_dir, resolve_config_settings, valid_env_name)
@@ -1783,12 +1783,17 @@ def apply_config(app: App, key: str, value: Any) -> str:
     return ""
 
 
+def remember_applied(app: App, key: str, value: Any) -> None:
+    """/config reload applies only the keys a settings file changed: a value written and applied here is not one of them."""
+    if isinstance(getattr(app.cfg, "resolved_values", None), dict):
+        app.cfg.resolved_values[key] = value
+
+
 def _apply_and_record(app: App, key: str, value: Any, scope: str, source: str) -> str:
     old = live_config_value(app, key)
     note = apply_config(app, key, value)
     record_setting(app, scope, key, old, value, source)
-    if isinstance(getattr(app.cfg, "resolved_values", None), dict):
-        app.cfg.resolved_values[key] = value        # /config reload 只套用「檔案自己變了」的鍵；這個值已經套用過
+    remember_applied(app, key, value)
     return note
 
 
@@ -1839,8 +1844,7 @@ def _scope_text(source: Resolved) -> str:
 
 def _source_cell(source: Resolved) -> str:
     """The short source label. A Generated Default is the built-in default written into the file, so it reads as 「—」."""
-    hides_a_choice = any(not c.generated for c in source.shadowed)      # a hidden Generated Default is not worth a mark
-    return ("—" if source.generated else short_label(source)) + ("*" if hides_a_choice else "")
+    return ("—" if source.generated else short_label(source)) + ("*" if visible_shadowed(source) else "")
 
 
 def _config_list(app: App, rest: str = "") -> Result:
@@ -2128,6 +2132,7 @@ async def cmd_settings(app: App, args: str) -> Result | None:
     live = apply_config(app, key, value)
     saved = save_local_model_settings(path, **{key: value})
     record_setting(app, "local" if saved else "session", key, old, value, "/settings")
+    remember_applied(app, key, value)
     note = f"（已寫入 {path.name}）" if saved else "（設定檔格式異常，僅本次對話有效）"
     shown = CONFIG_SPECS[key].format(value)
     if live:

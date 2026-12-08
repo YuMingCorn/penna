@@ -31,7 +31,8 @@ from typing import Any, Callable, Collection, Iterable, Mapping
 from ..config.defaults import CONSTANTS, without_overrides
 from ..config.sources import DotenvFile, SourceInputs
 from ..utils.file_lock import file_lock
-from ..utils.temp_files import REPLACE_RETRIES, sibling_temp, write_atomic
+from ..utils.redact import redact
+from ..utils.temp_files import sibling_temp, write_atomic
 from .config import CONFIG_SPECS, PROFILE_REGISTRY, SETTING_DEFS, mask_url_password, resolve_config_settings
 
 USER_FILE_NAME = "settings.json"
@@ -133,6 +134,7 @@ def same(a: Any, b: Any) -> bool:
 class Baseline:
     generated: dict[str, Any] = field(default_factory=dict)     # slot id -> value Penna wrote
     explicit: set[str] = field(default_factory=set)             # slot ids the user chose
+    present: bool = True            # False: there was no readable baseline file, so the User file predates it (or it was lost)
 
     def to_text(self) -> str:
         ordered = {i: self.generated[i] for i in _BY_ID if i in self.generated}
@@ -141,7 +143,7 @@ class Baseline:
                           ensure_ascii=False, indent=2) + "\n"
 
     def copy(self) -> "Baseline":
-        return Baseline(dict(self.generated), set(self.explicit))
+        return Baseline(dict(self.generated), set(self.explicit), self.present)
 
     def __eq__(self, other: object) -> bool:
         return (isinstance(other, Baseline) and self.explicit == other.explicit
@@ -156,14 +158,15 @@ def read_json(path: Path) -> Any:
 
 
 def read_baseline(folder: Path) -> Baseline:
-    """The baseline next to the User file. Missing or unreadable means empty: every value is then judged by whether
-    it equals the built-in default, which is safe (nothing the user chose is lost)."""
+    """The baseline next to the User file. Missing or unreadable gives an empty one with `present` False: a User file
+    that exists without a baseline was written before it (or the baseline was lost), so every value in it counts as
+    chosen and nothing the user pinned is ever replaced."""
     try:
         data = read_json(folder / BASELINE_NAME)
     except (OSError, ValueError, RecursionError):
-        return Baseline()
+        return Baseline(present=False)
     if not isinstance(data, dict):
-        return Baseline()
+        return Baseline(present=False)
     generated = data.get("generated")
     explicit = data.get("explicit")
     return Baseline({str(k): v for k, v in generated.items()} if isinstance(generated, dict) else {},
@@ -174,11 +177,22 @@ def update_baseline(folder: Path, mutate: Callable[[Baseline], None]) -> bool:
     """Read-modify-write the baseline; the caller holds the User file lock. Returns True when it was written."""
     old = read_baseline(folder)
     new = old.copy()
+    new.present = True
+    if not old.present:                 # the first baseline for a file that predates it: what is in it is the user's
+        new.explicit |= _present_slots(folder / USER_FILE_NAME)
     mutate(new)
-    if new == old and (folder / BASELINE_NAME).is_file():
+    if new == old and old.present:
         return False
     _write_text(folder / BASELINE_NAME, new.to_text())
     return True
+
+
+def _present_slots(path: Path) -> set[str]:
+    try:
+        data = read_json(path)
+    except (OSError, ValueError, RecursionError):
+        return set()
+    return {slot.id for slot in SLOTS if isinstance(data, dict) and slot_value(data, slot)[0]}
 
 
 def record_explicit(folder: Path, slot_ids: Iterable[str]) -> None:
@@ -225,8 +239,8 @@ def slot_value(data: Mapping[str, Any], slot: Slot) -> tuple[bool, Any]:
 
 def classify(slot_id: str, value: Any, baseline: Baseline, default: Any) -> str:
     """'generated' when Penna wrote this value (the recorded one, or the built-in default now) and the user has not
-    pinned it; otherwise 'explicit'."""
-    if slot_id in baseline.explicit:
+    pinned it; otherwise 'explicit'. Without a baseline file everything in the User file is the user's."""
+    if not baseline.present or slot_id in baseline.explicit:
         return "explicit"
     recorded = baseline.generated.get(slot_id, _MISSING)
     if recorded is not _MISSING and same(value, recorded):
@@ -311,6 +325,7 @@ def merge(existing: Mapping[str, Any] | None, baseline: Baseline, defaults: Mapp
     report = SyncReport(created=existing is None)
     out: dict[str, Any] = copy.deepcopy(dict(existing)) if existing is not None else {}
     new = baseline.copy()
+    new.present = True
     blocks: dict[str, dict[str, Any] | None] = {}
     for name in ("model", "config", "constants"):
         raw = out.get(name)
@@ -390,6 +405,12 @@ def _add_containers(out: dict[str, Any]) -> None:
 
 # ---- what ~/.penna/.env supplies ----------------------------------------------------------------------------------
 
+def _looks_secret(value: Any) -> bool:
+    """A value that holds a password or key (URL userinfo, a ?key= query, an sk- token, an api_key field): never copy it into JSON."""
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return mask_url_password(text) != text or redact(text) != text
+
+
 def carried_from_env(user_env: DotenvFile | None, packaged_env: DotenvFile | None = None) -> tuple[dict[str, Any], set[str]]:
     """(values, blocked): per slot id, what ~/.penna/.env sets that differs from the built-in default and can be copied
     into JSON; and the slots whose .env value cannot be copied (a URL with a password or key in it, a value the setting
@@ -416,7 +437,7 @@ def carried_from_env(user_env: DotenvFile | None, packaged_env: DotenvFile | Non
         except ValueError:
             blocked.add(slot.id)
             continue
-        if isinstance(value, str) and mask_url_password(value) != value:
+        if _looks_secret(value):
             blocked.add(slot.id)
             continue
         carried[slot.id] = value
@@ -449,6 +470,7 @@ def sync_user_file(folder: Path, user_env: DotenvFile | None = None, packaged_en
     a file Penna cannot parse is left alone, and a failure to write (read-only folder, lock timeout) is reported."""
     path = folder / USER_FILE_NAME
     report = SyncReport(path=str(path))
+    wrote_file = False
     try:
         carried, blocked = carried_from_env(user_env, packaged_env)
         folder.mkdir(parents=True, exist_ok=True)
@@ -469,9 +491,13 @@ def sync_user_file(folder: Path, user_env: DotenvFile | None = None, packaged_en
             report.path = str(path)
             if report.changed:
                 _write_text(path, _dump(data))
+                wrote_file = True
             if report.changed or new_baseline != baseline or not (folder / BASELINE_NAME).is_file():
                 _write_text(folder / BASELINE_NAME, new_baseline.to_text())
     except (OSError, TimeoutError) as e:
+        if not wrote_file:              # nothing was written: do not announce a file that is not there
+            report.created = report.changed = False
+            report.added, report.updated, report.retired, report.migrated = [], [], [], []
         report.errors.append(f"{path}: 無法更新預設值（{e}）")
     return report
 

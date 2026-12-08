@@ -186,11 +186,18 @@ def short_label(resolved: Resolved) -> str:
     return SHORT_LABELS[resolved.source]
 
 
+def visible_shadowed(resolved: Resolved) -> tuple[Candidate, ...]:
+    """The hidden values worth a mark or a line: not a Generated Default, and, when the value in force is itself a
+    Generated Default, not a value that says the same thing (a .env line that repeats the built-in default)."""
+    return tuple(c for c in resolved.shadowed
+                 if not c.generated and not (resolved.generated and c.value == resolved.value))
+
+
 def shadow_summary(resolved: Resolved, fmt: Callable[[Any], str] = str, with_generated: bool = True) -> str:
     """「user 範圍的設定 = x；使用者 .env 的 AGENT_MODEL = y」: the values `resolved` hides, highest first. Empty when none.
-    A hidden Generated Default is the built-in default and is listed only when `with_generated`."""
-    return "；".join(f"{describe(c)} = {fmt(c.value)}" + ("（自動產生的預設值）" if c.generated else "")
-                    for c in resolved.shadowed if with_generated or not c.generated)
+    With `with_generated` False only the `visible_shadowed` ones are listed."""
+    shown = resolved.shadowed if with_generated else visible_shadowed(resolved)
+    return "；".join(f"{describe(c)} = {fmt(c.value)}" + ("（自動產生的預設值）" if c.generated else "") for c in shown)
 
 
 def hidden_by_environment(resolved: Resolved) -> list[Candidate]:
