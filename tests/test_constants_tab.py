@@ -190,9 +190,9 @@ def test_reset_follows_config_reset(tmp_path):
 def test_screen_groups_rows_by_subsystem_and_fits_every_width(tmp_path):
     app, _ = make_panel_app(tmp_path)
     local_settings_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
-    local_settings_path(tmp_path).write_text(json.dumps({"constants": {"MAX_IDENTICAL_TOOL_CALLS": 9999}}), encoding="utf-8")
+    local_settings_path(tmp_path).write_text(json.dumps({"constants": {"MAX_IDENTICAL_TOOL_CALLS": 9999, RESTART: 9999}}), encoding="utf-8")
     panel = real_panel(app)
-    for width in (60, 80, 100, 140):
+    for width in (30, 40, 50, 60, 80, 100, 140):
         for height in (8, 20, 40):
             screen = text(panel.render(width, height))
             assert all(_cwidth(line) <= width for line in screen.split("\n")), (width, height)

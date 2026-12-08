@@ -453,7 +453,7 @@ class SettingsPanel:
         val_w = min(14, max(_cwidth(r.shown) for r in every) + 1)
         def_w = min(15, max(_cwidth(r.default) for r in every) + 1)
         bounds_w = min(26, max(_cwidth(r.bounds) for r in every) + 1)
-        src_w, mark_w = 9, 5
+        src_w, mark_w = 9, 6
         show_bounds = show_default = True
         name_w = width - 2 - val_w - src_w - def_w - bounds_w - mark_w
         if name_w < 26:
@@ -506,7 +506,7 @@ class SettingsPanel:
                 marks.append(("fg:#ef4444", "✗" if not marks else " ✗"))
             line += marks
             out.append(line)
-        body = [head, header] + out
+        body = [head, clip(header, width)] + [clip(line, width) for line in out]
         body += [[] for _ in range(list_h - len(out))]
         body.append([(MUTED, fit(f"{cur.name}：{cur.description}", width))])
         facts = [f"預設 {cur.default}", f"範圍 {cur.bounds}"]
