@@ -188,9 +188,10 @@ def hidden_by_environment(resolved: Resolved) -> list[Candidate]:
 
 
 def written_value_notice(resolved: Resolved, written: str, fmt: Callable[[Any], str] = str) -> str:
-    """After a write to scope `written`: empty when that write is the value in force, else why it is not.
+    """After a write to scope `written`: empty when nothing above that scope supplies the key (the write is in force,
+    or it cleared the key to a lower source), else why it is not.
     「但 local 範圍的設定優先，目前值維持 0.9」「但 環境變數 AGENT_MODEL 優先，目前值維持 qwen」."""
-    if resolved.source == written:
+    if RANK[resolved.source] <= RANK[written]:
         return ""
     who = describe(resolved)
     return f"但 {who}優先，目前值維持 {fmt(resolved.value)}" if resolved.source in JSON_SOURCES         else f"但 {who} 優先，目前值維持 {fmt(resolved.value)}"

@@ -82,6 +82,14 @@ def test_a_write_that_is_not_the_value_in_force_says_who_is():
     assert shadow_summary(r) == "user 範圍的設定 = a"
 
 
+def test_a_write_that_clears_the_key_to_a_lower_source_is_not_called_shadowed():
+    cleared = resolve("model", [Candidate("default", ""), Candidate("user_env", "z", "AGENT_MODEL")])
+    assert written_value_notice(cleared, "local") == ""          # 寫入空字串：設定檔裡沒留下值，回到較低來源
+    assert written_value_notice(resolve("model", [Candidate("default", "")]), "user") == ""
+    flagged = resolve("model", [Candidate("default", ""), Candidate("flag", "f", "--model")])
+    assert written_value_notice(flagged, "local") == "但 命令列旗標 --model 優先，目前值維持 f"
+
+
 def test_only_json_values_hidden_by_the_environment_are_reported():
     hidden = resolve("model", [Candidate("default", ""), Candidate("user", "a"), Candidate("user_env", "z"),
                                Candidate("env", "b", "AGENT_MODEL")])
@@ -426,3 +434,33 @@ def test_load_settings_records_each_layers_own_values(tmp_path):
     assert s.layers["local"]["permission_mode"] == "dontAsk"        # 同一層 defaultMode 優先於 config 區塊
     assert s.layers["user"]["max_turns"] == 5
     assert set(JSON_SOURCES) >= set(s.layers)
+
+
+@pytest.mark.asyncio
+async def test_config_set_into_a_key_a_flag_holds_says_so_and_keeps_the_session_value(app_home):
+    app = make_app(app_home)
+    app.cfg.model = "flag-model"
+    app.cfg.source_inputs = SourceInputs(flags={"model": "flag-model"})
+    out = await run(app, "/config set model other --scope local")
+    assert "已寫入 local" in out and "但 命令列旗標 --model 優先，目前值維持" in out
+    assert app.cfg.model == "flag-model"
+
+
+@pytest.mark.asyncio
+async def test_config_set_to_empty_still_applies_when_no_source_is_above_it(app_home):
+    app = make_app(app_home)
+    out = await run(app, "/config set model qwen-saved")
+    assert "（已寫入 local" in out and app.cfg.model == "qwen-saved"
+    out = await run(app, '/config set model ""')                # 空字串：設定檔沒有留下值，仍要生效（回到預設的自動偵測）
+    assert "但" not in out and app.cfg.model == ""
+
+
+@pytest.mark.asyncio
+async def test_config_reset_of_a_profile_switch_returns_to_the_running_profiles_value(app_home):
+    from penna.context.config import PROFILE_REGISTRY
+
+    app = make_app(app_home, model_profile="frontier")
+    await run(app, "/config set repetition_guard true")
+    out = await run(app, "/config reset repetition_guard")
+    assert "已從 local 移除 repetition_guard" in out
+    assert app.cfg.repetition_guard is PROFILE_REGISTRY["repetition_guard"].frontier is False

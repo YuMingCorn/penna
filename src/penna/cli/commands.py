@@ -1819,6 +1819,12 @@ def effective_sources(app: App) -> dict[str, Resolved]:
     return resolve_config_settings(inputs, load_settings(app.agent.scope.workdir).layers)
 
 
+def profile_default(app: App, key: str) -> Any:
+    """A model-profile switch with no source gets its value from the running model profile, not the local default."""
+    row = PROFILE_REGISTRY[key]
+    return row.local if getattr(app.cfg, "model_profile", "local") == "local" else row.frontier
+
+
 def _scope_text(source: Resolved) -> str:
     """「project」「環境變數 AGENT_MODEL」「—」: where the value in force comes from."""
     return source.source if source.source in JSON_SOURCES else "—" if source.source == "default" else describe(source)
@@ -1929,8 +1935,10 @@ def _config_reset(app: App, rest: str) -> Result:
         c.print(Text(f"{head}；目前值維持 {spec.format(live_config_value(app, key))}", style="yellow"),
                 soft_wrap=True)
         return Result()
+    after = effective_sources(app)[key]
     try:
-        value = spec.coerce(effective_sources(app)[key].value)
+        value = spec.coerce(profile_default(app, key) if after.source == "default" and key in PROFILE_REGISTRY
+                            else after.value)
     except ValueError as e:
         c.print(Text(f"{head}；但回復後的值不合法，目前值維持不變：{e}", style="red"), soft_wrap=True)
         return Result()
