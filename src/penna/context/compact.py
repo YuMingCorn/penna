@@ -23,6 +23,7 @@ from ..config.defaults import (
     COMPACT_SUMMARY_OUTPUT_BUDGET,
     DEFAULT_CONTEXT_WINDOW,
 )
+from ..config.defaults import COMPACT_PRECOMPUTE_RATIO, COMPACT_SHARD_MIN_TOKENS, COMPACT_USER_MESSAGES_BUDGET
 from ..runtime import events as ev
 from ..utils.json_text import loads_untrusted
 
@@ -69,6 +70,7 @@ Do not call tools. Output only the structured summary."""
 # ---- Precompute strategy: the nine-section Summary (used only under the precompute strategy; SUMMARY_PROMPT above
 # ---- stays the synchronous strategy's prompt, word for word) --------------------------------------------------------
 
+COMPACTION_STRATEGIES = ("sync", "precompute")   # the synchronous strategy is the default; precompute is opt-in
 ALL_USER_MESSAGES_TAG = "all-user-messages"   # section 6 sits inside this tag in the Summary, so code can find it again
 USER_MESSAGE_TAG = "user-message"             # one user message inside section 6
 RECOVERY_HEADER_END = "<end-of-recovery-header/>"   # last line of a Recovery Header; text after it in a message is the user's
@@ -237,6 +239,8 @@ class WindowPolicy:
     clear_cap: int
     summary_cap: int
     reserve_output_tokens: int = COMPACT_RESERVE_OUTPUT_TOKENS
+    precompute_ratio: float = COMPACT_PRECOMPUTE_RATIO   # only read under the precompute strategy
+    swap_cap: int = 0                                    # optional absolute cap on the Swap Point (0 = off)
 
 
 @dataclass(frozen=True)
@@ -246,12 +250,25 @@ class CompactionConfig:
     keep_tool_results: int = COMPACT_KEEP_TOOL_RESULTS
     keep_recent_turns: int = COMPACT_KEEP_RECENT_TURNS
     policy: WindowPolicy | None = None
+    strategy: str = "sync"          # "sync" or "precompute"; under precompute summarize_at is the Swap Point
+    precompute_at: int = 0          # the Precompute Point (0 under sync)
+    shard_min_tokens: int = COMPACT_SHARD_MIN_TOKENS
+    user_messages_budget: int = COMPACT_USER_MESSAGES_BUDGET
+
+    def __post_init__(self) -> None:
+        if self.strategy not in COMPACTION_STRATEGIES:
+            object.__setattr__(self, "strategy", "sync")
+        if self.strategy == "precompute" and self.precompute_at <= 0:
+            object.__setattr__(self, "precompute_at", max(1, int(self.summarize_at * COMPACT_PRECOMPUTE_RATIO)))
 
     @classmethod
     def for_window(cls, context_tokens: int, clear_cap: int = 0, summary_cap: int = 0,
                    clear_ratio: float = DEFAULT_CLEAR_RATIO,
                    summary_ratio: float = DEFAULT_SUMMARY_RATIO,
-                   reserve_output_tokens: int = COMPACT_RESERVE_OUTPUT_TOKENS) -> "CompactionConfig":
+                   reserve_output_tokens: int = COMPACT_RESERVE_OUTPUT_TOKENS, strategy: str = "sync",
+                   precompute_ratio: float = COMPACT_PRECOMPUTE_RATIO, swap_cap: int = 0,
+                   shard_min_tokens: int = COMPACT_SHARD_MIN_TOKENS,
+                   user_messages_budget: int = COMPACT_USER_MESSAGES_BUDGET) -> "CompactionConfig":
         eff_clear = _valid_ratio(clear_ratio, DEFAULT_CLEAR_RATIO)
         eff_summary = _valid_ratio(summary_ratio, DEFAULT_SUMMARY_RATIO)
         clear_at, summarize_at = compute_compaction_thresholds(
@@ -262,8 +279,19 @@ class CompactionConfig:
             clear_cap=clear_cap,
             summary_cap=summary_cap,
         )
+        strategy = strategy if strategy in COMPACTION_STRATEGIES else "sync"
+        eff_precompute = _valid_ratio(precompute_ratio, COMPACT_PRECOMPUTE_RATIO)
+        precompute_at = 0
+        if strategy == "precompute":   # the clear layer is off, so it never runs before the Swap Point
+            if swap_cap > 0:
+                summarize_at = min(summarize_at, swap_cap)
+            clear_at = summarize_at
+            precompute_at = max(1, int(summarize_at * eff_precompute))
         return cls(clear_at=clear_at, summarize_at=summarize_at,
-                   policy=WindowPolicy(eff_clear, eff_summary, clear_cap, summary_cap, reserve_output_tokens))
+                   policy=WindowPolicy(eff_clear, eff_summary, clear_cap, summary_cap, reserve_output_tokens,
+                                       eff_precompute, max(0, swap_cap)),
+                   strategy=strategy, precompute_at=precompute_at, shard_min_tokens=shard_min_tokens,
+                   user_messages_budget=user_messages_budget)
 
     def at_window(self, context_tokens: int) -> "CompactionConfig":
         if self.policy is None or context_tokens <= 0:
@@ -271,8 +299,10 @@ class CompactionConfig:
         p = self.policy
         fresh = CompactionConfig.for_window(context_tokens, p.clear_cap, p.summary_cap, clear_ratio=p.clear_ratio,
                                             summary_ratio=p.summary_ratio,
-                                            reserve_output_tokens=p.reserve_output_tokens)
-        return replace(self, clear_at=fresh.clear_at, summarize_at=fresh.summarize_at)
+                                            reserve_output_tokens=p.reserve_output_tokens, strategy=self.strategy,
+                                            precompute_ratio=p.precompute_ratio, swap_cap=p.swap_cap)
+        return replace(self, clear_at=fresh.clear_at, summarize_at=fresh.summarize_at,
+                       precompute_at=fresh.precompute_at)
 
 
 def estimate_text(text: str) -> int:

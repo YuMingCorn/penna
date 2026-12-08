@@ -1752,7 +1752,8 @@ def apply_config(app: App, key: str, value: Any) -> str:
     elif key == "max_query_tokens":
         agent.reconfigure(token_budget=value or "auto")
     elif key in ("context_tokens", "compact_keep_recent", "compact_threshold",
-                 "compact_clear_ratio"):
+                 "compact_clear_ratio", "compaction_strategy", "compact_precompute_ratio",
+                 "compact_swap_cap_tokens", "compact_shard_min_tokens", "compact_user_messages_budget"):
         if key == "context_tokens":
             cfg.context_explicit = value != DEFAULT_CONTEXT_TOKENS
             agent.services.model_pool.set_window_setting(value if cfg.context_explicit else None)

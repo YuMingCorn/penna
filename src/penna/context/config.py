@@ -15,6 +15,7 @@ from ..config.defaults import (
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MAX_TURNS,
 )
+from ..config.defaults import COMPACT_PRECOMPUTE_RATIO, COMPACT_SHARD_MIN_TOKENS, COMPACT_USER_MESSAGES_BUDGET
 from ..permission.modes import normalize_mode
 from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
 from ..utils.redact import redact_secrets
@@ -323,6 +324,9 @@ _ENV_NAMES = {
     "classifier_retry_after": "AGENT_CLASSIFIER_RETRY_AFTER", "compact_keep_recent": "AGENT_COMPACT_KEEP_RECENT",
     "compact_threshold": "AGENT_COMPACT_THRESHOLD", "compact_clear_ratio": "AGENT_COMPACT_CLEAR_RATIO",
     "repetition_max_repeats": "AGENT_REPETITION_MAX_REPEATS", "repetition_max_chars": "AGENT_REPETITION_MAX_CHARS",
+    "compaction_strategy": "AGENT_COMPACTION_STRATEGY", "compact_precompute_ratio": "AGENT_COMPACT_PRECOMPUTE_RATIO",
+    "compact_swap_cap_tokens": "AGENT_COMPACT_SWAP_CAP_TOKENS", "compact_shard_min_tokens": "AGENT_COMPACT_SHARD_MIN_TOKENS",
+    "compact_user_messages_budget": "AGENT_COMPACT_USER_MESSAGES_BUDGET",
     "trace_dir": "AGENT_TRACE_DIR",
 }
 _ENV_READERS: dict[type[Any], Callable[[str, Any], Any]] = {bool: env_bool, int: env_int, float: env_float, str: env_str}
@@ -362,6 +366,11 @@ class Config:
     compact_keep_recent: int = COMPACT_KEEP_RECENT_TURNS
     compact_threshold: float = COMPACT_HARD_RATIO
     compact_clear_ratio: float = COMPACT_SOFT_RATIO
+    compaction_strategy: str = "sync"           # "sync" (default) or "precompute"
+    compact_precompute_ratio: float = COMPACT_PRECOMPUTE_RATIO
+    compact_swap_cap_tokens: int = 0            # optional absolute cap on the Swap Point (0 = off)
+    compact_shard_min_tokens: int = COMPACT_SHARD_MIN_TOKENS
+    compact_user_messages_budget: int = COMPACT_USER_MESSAGES_BUDGET
     memory_select: bool = True
     auto_memory: bool = True
     team_memory: bool = False
@@ -466,7 +475,12 @@ def compaction_for(cfg: Config, context_tokens: int | None = None) -> "Compactio
     window = cfg.context_tokens if context_tokens is None else context_tokens
     comp = CompactionConfig.for_window(window, cfg.compact_clear_tokens, cfg.compact_summary_tokens,
                                        clear_ratio=cfg.compact_clear_ratio,
-                                       summary_ratio=cfg.compact_threshold)
+                                       summary_ratio=cfg.compact_threshold,
+                                       strategy=cfg.compaction_strategy,
+                                       precompute_ratio=cfg.compact_precompute_ratio,
+                                       swap_cap=cfg.compact_swap_cap_tokens,
+                                       shard_min_tokens=cfg.compact_shard_min_tokens,
+                                       user_messages_budget=cfg.compact_user_messages_budget)
     return replace(comp, keep_recent_turns=max(0, int(cfg.compact_keep_recent)))
 
 
@@ -586,6 +600,13 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("compact_keep_recent", "int", "摘要壓縮時原樣保留的最近輪數", min_value=0, max_value=50),
     _spec("compact_threshold", "float", "上下文達視窗多少比例時摘要壓縮", min_value=0.1, max_value=1.0),
     _spec("compact_clear_ratio", "float", "上下文達視窗多少比例時清除較舊的工具輸出", min_value=0.05, max_value=1.0),
+    _spec("compaction_strategy", "str", "壓縮策略：sync（預設，達門檻時同步摘要）或 precompute（先在背景寫好摘要，到門檻時直接換上）",
+          choices=("sync", "precompute"), allow_empty=False),
+    _spec("compact_precompute_ratio", "float", "precompute 策略：上下文達換手點的多少比例時開始在背景寫摘要",
+          min_value=0.1, max_value=0.95),
+    _spec("compact_swap_cap_tokens", "int", "precompute 策略：換手點的 token 上限（0＝不封頂）", min_value=0),
+    _spec("compact_shard_min_tokens", "int", "precompute 策略：前綴達這個 token 數才分三路平行寫摘要，否則單一請求", min_value=0),
+    _spec("compact_user_messages_budget", "int", "precompute 策略：摘要裡「所有使用者訊息」一節的 token 預算", min_value=500),
     _spec("language", "str", "回覆語言（留空＝關閉語言指示）"),
     _spec("profile", "str", "助理類型：coding（寫程式）或 office（會計、行政等文書工作）", choices=PROFILE_NAMES),
     _spec("permission_mode", "str", "權限模式（default、acceptEdits、plan、bypassPermissions、dontAsk、auto）"),
