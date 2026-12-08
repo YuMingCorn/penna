@@ -13,9 +13,11 @@ from rich.console import Console, Group
 from rich.text import Text
 
 from ..config.defaults import int_constant
+from ..config.sources import (JSON_SOURCES, Resolved, SourceInputs, describe, shadow_summary, short_label,
+                              written_value_notice)
 from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
                               USER_SCOPE_KEYS, Config, compaction_for, config_value, mask_api_key, mask_url_password,
-                              parse_token_count, profile_guards, project_dir, valid_env_name)
+                              parse_token_count, profile_guards, project_dir, resolve_config_settings, valid_env_name)
 from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
 from ..model.repetition import RepetitionConfig
 from ..permission.modes import MODES, normalize_mode
@@ -1810,14 +1812,32 @@ def _config_key(app: App, words: list[str], usage: str) -> str | None:
     return words[0]
 
 
+def effective_sources(app: App) -> dict[str, Resolved]:
+    """Effective Source and Shadowed Values of every setting, from the sources captured at startup plus the settings
+    files as they are now (so a just-written value shows up)."""
+    inputs = getattr(app.cfg, "source_inputs", None) or SourceInputs()
+    return resolve_config_settings(inputs, load_settings(app.agent.scope.workdir).layers)
+
+
+def _scope_text(source: Resolved) -> str:
+    """「project」「環境變數 AGENT_MODEL」「—」: where the value in force comes from."""
+    return source.source if source.source in JSON_SOURCES else "—" if source.source == "default" else describe(source)
+
+
+def _source_cell(source: Resolved) -> str:
+    return short_label(source) + ("*" if source.shadowed else "")
+
+
 def _config_list(app: App, rest: str = "") -> Result:
     c = app.console
-    scopes = load_settings(app.agent.scope.workdir).config_scopes
-    rows = [[key, spec.format(live_config_value(app, key)), scopes.get(key, "—"), Text(spec.description, style="dim")]
-            for key, spec in CONFIG_SPECS.items()]
+    sources = effective_sources(app)
+    rows = [[key, spec.format(live_config_value(app, key)), _source_cell(sources[key]),
+             Text(spec.description, style="dim")] for key, spec in CONFIG_SPECS.items()]
     c.print(section(c, f"可調整的設定（{len(rows)} 個）",
-                    data_table(["設定鍵", "目前值", "範圍", "說明"], rows, align="left", wrap_columns=(3,)),
-                    subtitle="範圍：已寫入的最高優先設定檔；— ＝ 環境變數或預設值"))
+                    data_table(["設定鍵", "目前值", "來源", "說明"], rows, align="left", wrap_columns=(3,)),
+                    subtitle="來源由高到低：flag 命令列 > env 環境變數 > local > proj.env 專案 .env > project > user > "
+                             "user.env ~/.penna/.env > pkg.env > —（內建預設）；* ＝ 有較低來源的值被蓋過，"
+                             "用 /config get <鍵> 看細節"))
     c.print(Text(CONFIG_USAGE, style="dim"))
     return Result()
 
@@ -1827,9 +1847,12 @@ def _config_get(app: App, rest: str) -> Result:
     if key is None:
         return Result(error=True)
     spec = CONFIG_SPECS[key]
-    scope = load_settings(app.agent.scope.workdir).config_scopes.get(key, "—")
-    app.console.print(f"{key} = {spec.format(live_config_value(app, key))}（範圍：{scope}）", soft_wrap=True)
+    source = effective_sources(app)[key]
+    app.console.print(f"{key} = {spec.format(live_config_value(app, key))}（範圍：{_scope_text(source)}）", soft_wrap=True)
     app.console.print(Text(f"  {spec.description}", style="dim"), soft_wrap=True)
+    if source.shadowed:
+        app.console.print(Text(f"  被蓋過、沒有生效的值：{shadow_summary(source, spec.format)}", style="yellow"),
+                          soft_wrap=True)
     return Result()
 
 
@@ -1857,10 +1880,9 @@ def change_config(app: App, key: str, raw: Any, scope: str = "local", source: st
         note = _apply_and_record(app, key, value, "session", source)
         return ConfigChange(f"{key} = {spec.format(value)}（設定檔格式異常，僅本次對話有效：{path}）{note}", "yellow",
                             changed=True, value=value)
-    winner = scope if user_only else load_settings(workdir).config_scopes.get(key, scope)
-    if winner != scope:
-        return ConfigChange(f"已寫入 {scope}：{path}；但 {winner} 範圍的設定優先，目前值維持 "
-                            f"{spec.format(live_config_value(app, key))}", "yellow")
+    if not user_only and (blocked := written_value_notice(effective_sources(app)[key], scope,
+                                                          lambda _v: spec.format(live_config_value(app, key)))):
+        return ConfigChange(f"已寫入 {scope}：{path}；{blocked}", "yellow")
     note = _apply_and_record(app, key, value, scope, source)
     return ConfigChange(f"{key} = {spec.format(value)}（已寫入 {scope}：{path}）{note}", "green",
                         changed=True, value=value)
@@ -1900,16 +1922,15 @@ def _config_reset(app: App, rest: str) -> Result:
     if key in USER_SCOPE_KEYS:
         scope = "user"
     workdir, spec = app.agent.scope.workdir, CONFIG_SPECS[key]
-    winner = load_settings(workdir).config_scopes.get(key)
+    winner = effective_sources(app)[key].source
     removed = reset_setting(key, scope, workdir)
     head = f"已從 {scope} 移除 {key}" if removed else f"{scope} 範圍沒有設定 {key}"
     if not removed or winner != scope:
         c.print(Text(f"{head}；目前值維持 {spec.format(live_config_value(app, key))}", style="yellow"),
                 soft_wrap=True)
         return Result()
-    saved = load_settings(workdir).saved_value(key)
     try:
-        value = spec.coerce(saved if saved is not None else config_value(Config.from_env(), key))
+        value = spec.coerce(effective_sources(app)[key].value)
     except ValueError as e:
         c.print(Text(f"{head}；但回復後的值不合法，目前值維持不變：{e}", style="red"), soft_wrap=True)
         return Result()
@@ -1921,7 +1942,7 @@ def _config_reset(app: App, rest: str) -> Result:
 def config_rows(app: App) -> list[ConfigRow]:
     from .panel import ConfigRow
 
-    s = load_settings(app.agent.scope.workdir)
+    sources = effective_sources(app)
     rows = []
     for key, spec in CONFIG_SPECS.items():
         live = live_config_value(app, key)
@@ -1932,8 +1953,8 @@ def config_rows(app: App) -> list[ConfigRow]:
         else:
             raw = json.dumps(live, ensure_ascii=False) if spec.kind == "json" else str(live)
         rows.append(ConfigRow(key=key, shown=spec.format(live), raw=raw, kind=kind, choices=tuple(choices),
-                              current=live, scope=s.config_scopes.get(key, "—"), description=spec.description,
-                              secret=spec.secret))
+                              current=live, scope=_source_cell(sources[key]), description=spec.description,
+                              secret=spec.secret, hidden=shadow_summary(sources[key], spec.format)))
     return rows
 
 

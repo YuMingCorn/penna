@@ -6,9 +6,11 @@ import os
 import re
 from dataclasses import MISSING, dataclass, field, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, NamedTuple, TypeVar, cast
 
 from ..config.defaults import float_constant, int_constant
+from ..config.sources import (ENV_SOURCES, JSON_SOURCES, DotenvFile, Resolved, SettingDef, SourceInputs,
+                              resolve_settings)
 from ..permission.modes import normalize_mode
 from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
 from ..utils.redact import redact_secrets
@@ -211,10 +213,21 @@ class LoadedEnv(NamedTuple):
     names: set[str]
     project_dotenv_names: frozenset[str] = frozenset()
     ignored_names: frozenset[str] = frozenset()
+    dotenv: tuple[DotenvFile, ...] = ()
 
 
 def _same_file(a: str, b: str) -> bool:
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _env_name(name: str) -> str:
+    return name.upper() if os.name == "nt" else name        # Windows 的環境變數名稱不分大小寫（os.environ 一律大寫）
+
+
+def _dotenv_values(path: str, *, interpolate: bool = True) -> dict[str, str]:
+    from dotenv import dotenv_values
+
+    return {_env_name(n): v for n, v in dotenv_values(path, interpolate=interpolate).items() if v is not None}
 
 
 def _load_project_env(path: str) -> frozenset[str]:
@@ -231,7 +244,18 @@ def _load_project_env(path: str) -> frozenset[str]:
     return frozenset(ignored)
 
 
+_INJECTED_ENV: dict[str, str] = {}      # load_env 從 .env 檔複製進 os.environ 的名稱與值（行程內的紀錄）
+
+
+def injected_env_names() -> set[str]:
+    """Names in os.environ that came from a .env file, not from the real environment: copied in by any earlier
+    `load_env` call in this process and still holding the copied value. A second load sees them already set."""
+    return {n for n, v in _INJECTED_ENV.items() if os.environ.get(n) == v}
+
+
 def load_env() -> LoadedEnv:
+    """Copy .env values into os.environ (project .env first, then ~/.penna/.env, then the packaged one; a real
+    variable always stays), and also return each file's own values so each can take its place in the source order."""
     try:
         from dotenv import find_dotenv, load_dotenv
     except ImportError:
@@ -240,6 +264,7 @@ def load_env() -> LoadedEnv:
     loaded: list[str] = []
     project: set[str] = set()
     ignored: frozenset[str] = frozenset()
+    files: list[DotenvFile] = []
     package_env = str(Path(__file__).resolve().parents[1] / ".env")
     first = find_dotenv(usecwd=True)
     for path in (first, str(user_env_path()), package_env):
@@ -248,10 +273,17 @@ def load_env() -> LoadedEnv:
             if path == first and not _same_file(path, str(user_env_path())) and not _same_file(path, package_env):
                 ignored = _load_project_env(path)
                 project |= set(os.environ) - seen
+                values = {n: v for n, v in _dotenv_values(path, interpolate=False).items() if not is_project_env_denied(n)}
+                files.append(DotenvFile("project_env", path, values))
             else:
                 load_dotenv(path, override=False)
+                if not any(_same_file(path, f.path) for f in files):
+                    files.append(DotenvFile("user_env" if _same_file(path, str(user_env_path())) else "packaged_env",
+                                            path, _dotenv_values(path)))
             loaded.append(path)
-    return LoadedEnv(loaded, set(os.environ) - before, frozenset(project), ignored)
+    names = set(os.environ) - before
+    _INJECTED_ENV.update({n: os.environ[n] for n in names})
+    return LoadedEnv(loaded, names, frozenset(project), ignored, tuple(files))
 
 
 @dataclass
@@ -301,12 +333,6 @@ def env_bool(name: str, default: bool) -> bool:
     return default
 
 
-def _language_from_env() -> str:
-    if "AGENT_LANGUAGE" in os.environ:
-        return os.environ["AGENT_LANGUAGE"].strip()
-    return DEFAULT_LANGUAGE
-
-
 _ENV_NAMES = {
     "max_query_tokens": "AGENT_MAX_QUERY_TOKENS", "instruction_max_chars": "AGENT_INSTRUCTION_MAX_CHARS",
     "team_memory": "AGENT_TEAM_MEMORY", "task_list": "AGENT_TASK_LIST",
@@ -321,7 +347,6 @@ _ENV_NAMES = {
     "compact_user_messages_budget": "AGENT_COMPACT_USER_MESSAGES_BUDGET",
     "trace_dir": "AGENT_TRACE_DIR",
 }
-_ENV_READERS: dict[type[Any], Callable[[str, Any], Any]] = {bool: env_bool, int: env_int, float: env_float, str: env_str}
 
 
 def env_workdir() -> Path:
@@ -391,38 +416,35 @@ class Config:
     base_url_explicit: bool = False     # OPENAI_BASE_URL 有設；雲端 provider 不採用它，只用來在啟動時說明它被略過
     base_url_from_flag: bool = False    # 位址來自 --base-url 旗標：雲端 provider 只認這個（settings 存的位址多半是本機服務）
     provider_from_settings: bool = False   # provider 來自 settings（/config set provider）而不是 AGENT_PROVIDER
+    source_inputs: Any = field(default=None, repr=False)    # 啟動時的來源快照（.env 檔、真實環境變數、旗標；只含設定用的名稱），/config 用它重新解析來源
 
     @classmethod
     def from_env(cls) -> "Config":
-        default_window = int_constant("DEFAULT_CONTEXT_WINDOW")
-        base_url = normalize_base_url(env_str("OPENAI_BASE_URL", DEFAULT_BASE_URL))
-        api_key = env_str("OPENAI_API_KEY", "local")
-        values: dict[str, Any] = dict(
-            base_url=base_url,
-            api_key=api_key,
-            model=env_str("AGENT_MODEL"),
-            provider=env_str("AGENT_PROVIDER", LOCAL_PROVIDER).lower(),
-            base_url_explicit=bool(env_str("OPENAI_BASE_URL")),
-            temperature=env_float("AGENT_TEMPERATURE", 0.0),
-            mode=env_str("AGENT_MODE", "default"),
-            workdir=env_workdir(),
-            context_tokens=env_int("AGENT_CONTEXT_TOKENS", default_window),
-            max_turns=env_int("AGENT_MAX_TURNS", int_constant("DEFAULT_MAX_TURNS")),
-            max_concurrent_model_calls=env_int("AGENT_MAX_CONCURRENT_MODEL_CALLS", 0) or None,
-            auto_memory=not env_bool("PENNA_DISABLE_AUTO_MEMORY", False),
-            language=_language_from_env(),
-            profile=env_str("AGENT_PROFILE", "coding").lower() if env_str("AGENT_PROFILE").lower() in PROFILE_NAMES
-            else "coding",
-        )
-        defaults = {f.name: f.default if f.default is not MISSING else cast(Callable[[], Any], f.default_factory)()
-                    for f in fields(cls) if f.default is not MISSING or callable(f.default_factory)}
-        values.update({name: _ENV_READERS[type(defaults[name])](env, defaults[name]) for name, env in _ENV_NAMES.items()})
-        values.update(_sampling_from_env())
-        values.update(engine=env_str("AGENT_ENGINE", "auto"),
-                      context_explicit=env_int("AGENT_CONTEXT_TOKENS", default_window) != default_window)
-        values.update(_profile_from_env())
+        """Only the process environment and built-in defaults. Startup resolves every source (`from_resolved`)."""
+        inputs = SourceInputs(real_env={k: v for k, v in os.environ.items() if k in SETTING_ENV_NAMES})
+        cfg = cls.from_resolved(resolve_config_settings(inputs))
+        cfg.source_inputs = inputs
+        return cfg
+
+    @classmethod
+    def from_resolved(cls, resolved: Mapping[str, Resolved]) -> "Config":
+        """`Config` from resolved settings, plus the facts about where the endpoint fields came from."""
+        values: dict[str, Any] = {d.config_field: resolved[key].value for key, d in SETTING_DEFS.items()
+                                  if key not in _NOT_CONFIG_FIELDS}
+        base_url = resolved["base_url"]
+        values.update(workdir=env_workdir(),
+                      max_concurrent_model_calls=resolved["max_concurrent_model_calls"].value or None,
+                      auto_memory=not resolved["disable_auto_memory"].value,
+                      theme=resolved["theme"].value,
+                      context_explicit=_context_explicit(resolved["context_tokens"]),
+                      base_url_explicit=any(c.source in ENV_SOURCES for c in (
+                          base_url.effective, *base_url.shadowed, *(c for c, _why in base_url.rejected))),
+                      base_url_from_flag=base_url.source == "flag",
+                      provider_from_settings=resolved["provider"].source in JSON_SOURCES,
+                      endpoint_fields_above_env=frozenset(k for k in ("base_url", "api_key", "model")
+                                                          if resolved[k].source in (*JSON_SOURCES, "flag")))
         cfg = cls(**values)
-        apply_model_profile(cfg, env_str("AGENT_MODEL_PROFILE", "auto"), env_explicit_profile_fields())
+        apply_model_profile(cfg, str(resolved["model_profile"].value), explicit_profile_fields(resolved))
         return cfg
 
 
@@ -443,20 +465,8 @@ PROFILE_REGISTRY: dict[str, ProfileRow] = {
 }
 
 
-def _profile_from_env() -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for field, row in PROFILE_REGISTRY.items():
-        default = row.local
-        out[field] = env_bool(row.env, default) if isinstance(default, bool) else env_int(row.env, default)
-    return out
-
-
 def profile_guards(cfg: "Config") -> dict[str, Any]:
     return {"model_profile": cfg.model_profile, **{field: getattr(cfg, field) for field in PROFILE_REGISTRY}}
-
-
-def env_explicit_profile_fields() -> set[str]:
-    return {f for f, row in PROFILE_REGISTRY.items() if env_str(row.env)}
 
 
 def apply_model_profile(cfg: "Config", requested: str, explicit: set[str]) -> None:
@@ -626,29 +636,138 @@ SAMPLING_ENV_KEYS = ("top_p", "top_k", "min_p", "presence_penalty", "repetition_
                      "extra_body", "effort")
 
 
-def _sampling_from_env() -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key in SAMPLING_ENV_KEYS:
-        try:
-            out[key] = CONFIG_SPECS[key].coerce(os.environ.get(f"AGENT_{key.upper()}", ""))
-        except ValueError:
-            pass
-    return out
-
-
 def config_value(cfg: Any, key: str) -> Any:
     return getattr(cfg, CONFIG_FIELD.get(key, key), None)
 
 
-def apply_config_overrides(cfg: Config, overrides: dict[str, Any]) -> list[str]:
-    errors: list[str] = []
-    for key, raw in overrides.items():
-        spec = CONFIG_SPECS.get(key)
-        if spec is None:
-            errors.append(f"未知設定鍵 {key}")
-            continue
-        try:
-            setattr(cfg, CONFIG_FIELD.get(key, key), spec.coerce(raw))
-        except ValueError as e:
-            errors.append(str(e))
-    return errors
+# ---- 每個設定從哪些來源取值（ADR 0001）-----------------------------------------------------------
+# 設定鍵 → 環境變數與讀法。優先順序本身在 config/sources.py（resolve）；這裡只回答「這個鍵有哪些來源可以給值」。
+
+FLAG_NAMES: dict[str, str] = {"base_url": "--base-url", "model": "--model", "api_key": "--api-key",
+                              "effort": "--effort", "permission_mode": "--mode"}
+_NOT_CONFIG_FIELDS = ("model_profile", "disable_auto_memory", "max_concurrent_model_calls")   # 另外處理的來源鍵
+
+
+def _text(raw: str) -> str:
+    return raw.strip()
+
+
+def _lower(raw: str) -> str:
+    return raw.strip().lower()
+
+
+def _int(raw: str) -> int:
+    return int(raw.strip())
+
+
+def _float(raw: str) -> float:
+    return float(raw.strip())
+
+
+def _bool(raw: str) -> bool:
+    low = raw.strip().lower()
+    if low in _TRUE:
+        return True
+    if low in _FALSE:
+        return False
+    raise ValueError(f"需要布林值（true/false、on/off、1/0），收到 {raw!r}")
+
+
+def _profile_name(raw: str) -> str:
+    low = raw.strip().lower()
+    if low not in PROFILE_NAMES:
+        raise ValueError(f"{raw.strip()} 不是 {'、'.join(PROFILE_NAMES)} 之一")
+    return low
+
+
+def _field_default(name: str) -> Any:
+    f = Config.__dataclass_fields__[name]
+    return f.default if f.default is not MISSING else cast(Callable[[], Any], f.default_factory)()
+
+
+def _default_of(name: str) -> Callable[[], Any]:
+    return lambda: _field_default(name)
+
+
+def _constant(value: Any) -> Callable[[], Any]:
+    return lambda: value
+
+
+def _by_type(sample: Any) -> Callable[[str], Any]:
+    return {bool: _bool, int: _int, float: _float}.get(type(sample), _text)
+
+
+def _build_setting_defs() -> dict[str, SettingDef]:
+    defs: dict[str, SettingDef] = {}
+
+    def add(key: str, env: str, parse: Callable[[str], Any], default: Callable[[], Any], **kw: Any) -> None:
+        defs[key] = SettingDef(key, env, parse, default, **kw)
+
+    add("base_url", "OPENAI_BASE_URL", lambda raw: normalize_base_url(raw.strip()), _constant(DEFAULT_BASE_URL),
+        local_only=True)
+    add("api_key", "OPENAI_API_KEY", _text, _constant("local"), local_only=True)
+    add("model", "AGENT_MODEL", _text, _constant(""))
+    add("provider", "AGENT_PROVIDER", _lower, _constant(LOCAL_PROVIDER))
+    add("temperature", "AGENT_TEMPERATURE", _float, _constant(0.0))
+    add("permission_mode", "AGENT_MODE", _text, _constant("default"), field="mode")
+    add("context_tokens", "AGENT_CONTEXT_TOKENS", _int, lambda: int_constant("DEFAULT_CONTEXT_WINDOW"))
+    add("max_turns", "AGENT_MAX_TURNS", _int, lambda: int_constant("DEFAULT_MAX_TURNS"))
+    add("language", "AGENT_LANGUAGE", _text, _constant(DEFAULT_LANGUAGE), empty_ok=True)
+    add("profile", "AGENT_PROFILE", _profile_name, _constant("coding"))
+    add("engine", "AGENT_ENGINE", _text, _constant("auto"))
+    add("model_profile", "AGENT_MODEL_PROFILE", _text, _constant("auto"))
+    add("max_concurrent_model_calls", "AGENT_MAX_CONCURRENT_MODEL_CALLS", _int, _constant(0))
+    add("disable_auto_memory", "PENNA_DISABLE_AUTO_MEMORY", _bool, _constant(False))
+    for key, env in _ENV_NAMES.items():
+        add(key, env, _by_type(_field_default(key)), _default_of(key))
+    for key in SAMPLING_ENV_KEYS:
+        add(key, f"AGENT_{key.upper()}", CONFIG_SPECS[key].coerce, _constant(None))
+    for key, row in PROFILE_REGISTRY.items():
+        add(key, row.env, _bool if isinstance(row.local, bool) else _int, _constant(row.local))
+    return defs
+
+
+SETTING_DEFS: dict[str, SettingDef] = _build_setting_defs()
+SETTING_KEYS: tuple[str, ...] = tuple(dict.fromkeys([*SETTING_DEFS, *CONFIG_SPECS]))     # CONFIG_SPECS 的 theme 只有設定檔
+SETTING_ENV_NAMES = frozenset(d.env for d in SETTING_DEFS.values())
+
+
+def _is_cloud_provider(provider: Resolved) -> bool:
+    return provider.value in PROVIDER_NAMES and provider.value != LOCAL_PROVIDER
+
+
+def resolve_config_settings(inputs: SourceInputs, layers: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, Resolved]:
+    """One `Resolved` record (value, Effective Source, Shadowed Values) per setting key."""
+    return resolve_settings(SETTING_DEFS, SETTING_KEYS, inputs, layers, FLAG_NAMES, _is_cloud_provider)
+
+
+def collect_sources(loaded: LoadedEnv, injected_names: Iterable[str], flags: Mapping[str, Any]) -> SourceInputs:
+    """The non-JSON sources of this start: `loaded` .env files, the real environment (os.environ without the names
+    copied in from .env files, by this call chain or an earlier `load_env` in the process) and the CLI flags."""
+    return SourceInputs.collect(SETTING_ENV_NAMES, loaded.dotenv, {*injected_names, *injected_env_names()}, flags)
+
+
+def flags_from_args(args: Any) -> dict[str, Any]:
+    flags: dict[str, Any] = {}
+    if args.base_url:
+        flags["base_url"] = normalize_base_url(args.base_url)
+    if args.model:
+        flags["model"] = args.model
+    if args.api_key:
+        flags["api_key"] = args.api_key
+    if getattr(args, "effort", None) is not None:
+        flags["effort"] = CONFIG_SPECS["effort"].coerce(args.effort)
+    if args.mode:
+        flags["permission_mode"] = args.mode
+    return flags
+
+
+def explicit_profile_fields(resolved: Mapping[str, Resolved]) -> set[str]:
+    """Profile switches the user set somewhere (not the built-in default): the model profile must not override them."""
+    return {f for f in PROFILE_REGISTRY if resolved[f].source != "default"}
+
+
+def _context_explicit(r: Resolved) -> bool:
+    """The user chose a window: from a JSON file or flag, or an environment value that differs from the built-in
+    default (the template .env writes the default itself, which must not stop the server's real window from being used)."""
+    return r.source in (*JSON_SOURCES, "flag") or (r.source != "default" and r.value != int_constant("DEFAULT_CONTEXT_WINDOW"))

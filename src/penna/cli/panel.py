@@ -38,6 +38,7 @@ class ConfigRow:
     scope: str = "—"
     description: str = ""
     secret: bool = False
+    hidden: str = ""        # 被蓋過、沒有生效的較低來源的值（空字串＝沒有）
 
 
 def rich_lines(renderables: list[RenderableType], width: int) -> list[Fragments]:
@@ -288,6 +289,8 @@ class SettingsPanel:
         detail = cur.description
         if cur.kind == "choice" and cur.choices:
             detail += "（" + " / ".join(cur.choices) + "）"
+        if cur.hidden:
+            detail += f"　被蓋過：{cur.hidden}"
         return out, [(MUTED, fit(f"{cur.key}：{detail}", width))]
 
 

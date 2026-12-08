@@ -73,6 +73,7 @@ class Settings:
     auto_memory_directory: str = ""
     constants: dict[str, int | float] = field(default_factory=dict)         # Operational Constant 的生效覆寫值
     constant_scopes: dict[str, str] = field(default_factory=dict)           # 每個覆寫值來自哪一層
+    layers: dict[str, dict[str, Any]] = field(default_factory=dict)         # 每一層自己寫的設定值（設定鍵 → 值），供來源解析
 
     def saved_value(self, key: str) -> Any:
         if key == "permission_mode" and self.default_mode:
@@ -105,6 +106,10 @@ def _read_config_block(s: Settings, block: Any, path: Path, scope: str) -> None:
         if key == "permission_mode" and s.config_scopes.get(key) != scope:
             s.default_mode = None       # 較低層的 permissions.defaultMode 不再生效；同一層仍是 defaultMode 優先
         s.config_scopes[key] = scope
+        if key == "permission_mode":
+            s.layers.setdefault(scope, {}).setdefault(key, s.config[key])     # 同一層的 defaultMode 已先寫入，優先
+        else:
+            s.layers.setdefault(scope, {})[key] = s.config[key]
 
 
 def _endpoint_from_dict(d: dict[str, Any]) -> str:
@@ -161,6 +166,7 @@ def _set_model_field(s: Settings, key: str, value: Any, scope: str) -> None:
     setattr(s.model, key, value)
     s.config.pop(key, None)
     s.config_scopes[key] = scope
+    s.layers.setdefault(scope, {})[key] = value
 
 
 def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workdir: Path) -> None:
@@ -183,6 +189,7 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
         s.default_mode = str(perms["defaultMode"])
         s.config.pop("permission_mode", None)       # 較低層 config 區塊的 permission_mode 不再生效
         s.config_scopes["permission_mode"] = scope
+        s.layers.setdefault(scope, {})["permission_mode"] = s.default_mode
     if data.get("hooks"):
         s.hooks.append((str(path), data["hooks"]))
     if "postEditChecks" in data:

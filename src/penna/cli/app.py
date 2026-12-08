@@ -71,10 +71,10 @@ def _repetition_config(cfg: Any):
 def _load_config_and_settings(args: argparse.Namespace, console: Console, *, resolve_node: bool = True):
     from rich.text import Text
 
-    from ..context.config import (CONFIG_SPECS, LOCAL_PROVIDER, PROFILE_NAMES, PROFILE_REGISTRY, ChildEnv, Config,
-                                  apply_config_overrides, apply_model_profile, env_explicit_profile_fields,
-                                  env_workdir, normalize_base_url)
     from ..config.defaults import set_constant_overrides
+    from ..config.sources import describe, hidden_by_environment
+    from ..context.config import (LOCAL_PROVIDER, PROFILE_NAMES, ChildEnv, Config, apply_model_profile, collect_sources,
+                                  env_workdir, explicit_profile_fields, flags_from_args, resolve_config_settings)
     from ..model.dialect import parse_engine
     from ..permission.modes import normalize_mode
 
@@ -92,39 +92,20 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
     project_env_names = loaded.project_dotenv_names | frozenset(getattr(args, "dotenv_project_names", ()))
     workdir = Path(args.workdir).expanduser().resolve() if args.workdir else env_workdir()
     settings = _attr("load_settings")(workdir, restrict_project=restricted)
-    set_constant_overrides(settings.constants)      # Config.from_env 的預設值要看得到覆寫，所以放在它之前
-    cfg = Config.from_env()
+    set_constant_overrides(settings.constants)      # 設定值的預設值要看得到覆寫，所以放在解析之前
+    inputs = collect_sources(loaded, child_env.dotenv_names, flags_from_args(args))
+    resolved = resolve_config_settings(inputs, settings.layers)
+    cfg = Config.from_resolved(resolved)
     cfg.workdir = workdir
-    if env_profile := os.environ.get("AGENT_PROFILE", "").strip():
-        if env_profile.lower() not in PROFILE_NAMES:
-            console.print(Text(f"AGENT_PROFILE={env_profile} 不是 {'、'.join(PROFILE_NAMES)} 之一，改用 coding",
-                               style="yellow"))
+    cfg.source_inputs = inputs
+    for rejected, reason in resolved["profile"].rejected:
+        console.print(Text(f"{rejected.name}={rejected.value} 不是 {'、'.join(PROFILE_NAMES)} 之一，改用 {cfg.profile}",
+                           style="yellow"))
     _print_errors(console, settings.errors)
-    above_env: set[str] = set()
-    if settings.model.base_url:
-        cfg.base_url = settings.model.base_url
-        above_env.add("base_url")
-    if settings.model.api_key:
-        cfg.api_key = settings.model.api_key
-        above_env.add("api_key")
-    if settings.model.model:
-        cfg.model = settings.model.model
-        above_env.add("model")
-    if settings.model.context_tokens > 0:
-        cfg.context_tokens = settings.model.context_tokens
-    if settings.model.provider:
-        cfg.provider = settings.model.provider
-    _print_errors(console, apply_config_overrides(cfg, settings.config))
-    above_env |= {k for k in ("base_url", "model", "api_key") if k in settings.config}
-    cfg.provider_from_settings = bool(settings.model.provider or settings.config.get("provider"))
-    cfg.base_url = normalize_base_url(args.base_url) if args.base_url else cfg.base_url
-    cfg.model = args.model or cfg.model
-    cfg.api_key = args.api_key or cfg.api_key
-    if getattr(args, "effort", None) is not None:
-        cfg.effort = CONFIG_SPECS["effort"].coerce(args.effort)
-    above_env |= {k for k, flag in (("base_url", args.base_url), ("model", args.model), ("api_key", args.api_key)) if flag}
-    cfg.endpoint_fields_above_env = frozenset(above_env)
-    cfg.base_url_from_flag = bool(args.base_url)
+    if hidden := {key: hidden_by_environment(r) for key, r in resolved.items() if hidden_by_environment(r)}:
+        console.print(Text("· 設定檔的值被更高優先的來源蓋過：" + "、".join(
+            f"{key}（{describe(resolved[key])} 蓋過 {'、'.join(c.source for c in found)} 範圍的設定）"
+            for key, found in hidden.items()) + "；/config get <鍵> 可看細節", style="yellow"), soft_wrap=True)
 
     try:
         cfg.engine = parse_engine(cfg.engine)
@@ -143,9 +124,8 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
         cfg.base_url, cfg.model, cfg.engine = default_node.base_url, default_node.model, default_node.engine
         cfg.provider = default_node.provider
         cfg.api_key = resolve_api_key(default_node)[0]
-    explicit = env_explicit_profile_fields() | (set(PROFILE_REGISTRY) & set(settings.config))
-    apply_model_profile(cfg, os.environ.get("AGENT_MODEL_PROFILE", ""), explicit)
-    mode = normalize_mode(args.mode or settings.default_mode or cfg.mode)
+    apply_model_profile(cfg, str(resolved["model_profile"].value), explicit_profile_fields(resolved))
+    mode = normalize_mode(cfg.mode)
     return cfg, settings, mode, loaded, child_env, project_env_names, default_node, node_errors, node_warnings
 
 
@@ -172,9 +152,6 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
 
     perms = PermissionEngine.from_strings(settings.allow, settings.ask, settings.deny, settings.rule_sources)
     perms.local_settings = local_settings_path(cfg.workdir)
-
-    cfg.context_explicit = (cfg.context_explicit or settings.model.context_tokens > 0
-                            or "context_tokens" in settings.config)
 
     rep_cfg = _repetition_config(cfg)
     pool = ModelPool.from_settings(settings, cfg, default_node=default_node, repetition_config=rep_cfg,

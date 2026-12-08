@@ -4,6 +4,7 @@ Live code reads a constant through `int_constant("NAME")` / `float_constant("NAM
 import time, so a value changed with `set_constant_overrides` applies on the next call. Values come from the
 `constants` block of the merged Setting Layers (see context/settings.py); the CLI installs them once after loading.
 Constants flagged `restart_bound` are captured into objects built at startup and change only after a restart.
+No constant has an environment variable (Q18); only the `constants` block of the settings files changes one.
 """
 
 from __future__ import annotations

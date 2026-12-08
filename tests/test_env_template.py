@@ -8,7 +8,8 @@ import os
 import re
 
 from penna.context import config as config_module
-from penna.context.config import PROFILE_REGISTRY, Config, env_explicit_profile_fields, env_template
+from penna.context.config import (PROFILE_REGISTRY, Config, collect_sources, env_template, explicit_profile_fields,
+                                  resolve_config_settings)
 
 
 def _assignments(text: str) -> dict[str, str]:
@@ -54,8 +55,10 @@ def test_a_fresh_user_env_does_not_make_any_profile_field_explicit(tmp_path, mon
     monkeypatch.chdir(tmp_path)
     path, created = config_module.init_user_env()
     assert created and path.is_file()
-    assert config_module.load_env().files
-    assert env_explicit_profile_fields() == set()
+    loaded = config_module.load_env()
+    assert loaded.files
+    resolved = resolve_config_settings(collect_sources(loaded, loaded.names, {}))
+    assert explicit_profile_fields(resolved) == set()
     monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-real-key-123")
     monkeypatch.setenv("AGENT_MODEL", "gpt-5")

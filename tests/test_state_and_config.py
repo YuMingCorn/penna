@@ -21,7 +21,7 @@ from penna.cli.commands import App, dispatch, repetition_config
 from penna.cli.render import Renderer
 from penna.cli.views import effective_window
 from penna.context.compact import CompactionConfig
-from penna.context.config import (CONFIG_FIELD, CONFIG_SPECS, Config, apply_config_overrides,
+from penna.context.config import (CONFIG_FIELD, CONFIG_SPECS, Config,
                                           compaction_for)
 from penna.context.session import Session
 from penna.context.settings import (load_settings, reset_setting, save_local_model_settings,
@@ -327,14 +327,6 @@ def test_config_spec_format_masks_secrets():
     assert CONFIG_SPECS["max_turns"].format(5) == "5"
 
 
-def test_apply_config_overrides_sets_fields_and_reports_errors():
-    cfg = Config.from_env()
-    errors = apply_config_overrides(cfg, {"temperature": "0.5", "permission_mode": "plan", "nope": 1,
-                                          "max_turns": "x", "repetition_guard": False})
-    assert cfg.temperature == 0.5 and cfg.mode == "plan" and cfg.repetition_guard is False
-    assert len(errors) == 2 and any("nope" in e for e in errors)
-
-
 def test_compaction_for_defaults_match_and_respects_overrides():
     cfg = Config.from_env()
     cfg.context_tokens = 100_000
@@ -486,16 +478,21 @@ def test_build_applies_saved_config_and_initializes_state(work):
     assert ctx.scope.session.id == session.id and ctx.scope.workdir == work
 
 
-def test_build_permission_mode_settings_beat_env_and_cli_flag_beats_both(work, monkeypatch):
+def test_build_permission_mode_real_env_beats_settings_and_cli_flag_beats_both(work, monkeypatch):
+    """ADR 0001：設定檔 < 真實環境變數 < 命令列旗標。"""
     console = Console(file=io.StringIO(), force_terminal=False, width=200)
     monkeypatch.setenv("AGENT_MODE", "plan")
     ctx, _ = build(parse_args(["--workdir", str(work)]), console)
     assert ctx.config.mode == "plan"   # 沒有設定檔時沿用環境變數
     save_setting("permission_mode", "acceptEdits", "local", work)
     ctx, _ = build(parse_args(["--workdir", str(work)]), console)
-    assert ctx.config.mode == "acceptEdits"
+    assert ctx.config.mode == "plan"   # 環境變數蓋過 local 設定檔
+    assert "AGENT_MODE" in console.file.getvalue() and "蓋過" in console.file.getvalue()      # 啟動時說明有值被蓋過
     ctx, _ = build(parse_args(["--workdir", str(work), "--mode", "dontAsk"]), console)
     assert ctx.config.mode == "dontAsk"
+    monkeypatch.delenv("AGENT_MODE")
+    ctx, _ = build(parse_args(["--workdir", str(work)]), console)
+    assert ctx.config.mode == "acceptEdits"
 
 
 def test_save_and_reset_setting_accept_positional_workdir(work):

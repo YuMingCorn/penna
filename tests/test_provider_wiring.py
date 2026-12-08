@@ -567,8 +567,17 @@ def test_a_provider_saved_with_the_model_block_makes_the_lead_a_cloud_model_with
     assert ANT_KEY not in printed and OPENAI_KEY not in printed
 
 
-def test_a_settings_provider_beats_agent_provider(tmp_path, monkeypatch):
+def test_a_real_agent_provider_beats_a_settings_provider(tmp_path, monkeypatch):
+    """ADR 0001：真實環境變數在 Local 設定檔之上。"""
     monkeypatch.setenv("AGENT_PROVIDER", "gemini")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", ANT_KEY)
+    _write_local(tmp_path, {"model": {"provider": "anthropic"}})
+    ctx, cfg, _ = built(tmp_path)
+    assert type(ctx.services.model_pool.for_node("default")) is PROVIDERS["gemini"] and cfg.provider == "gemini"
+
+
+def test_a_settings_provider_applies_when_the_environment_does_not_set_one(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_PROVIDER", raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", ANT_KEY)
     _write_local(tmp_path, {"model": {"provider": "anthropic"}})
     ctx, cfg, _ = built(tmp_path)

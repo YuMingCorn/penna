@@ -68,11 +68,6 @@ def test_loop_1_settings_reader_errors_are_red_lines(work):
     assert _printed(work) == ["設定檔讀取失敗：<WORK>/.penna/settings.json: max_turns 需要整數，收到 'x'"]
 
 
-def test_loop_2_config_override_errors_use_the_same_prefix(work):
-    # a real settings file never reaches this loop (the reader already filters), so feed it directly
-    assert _printed(work, lambda s: s.config.update({"bogus_cfg": 1})) == ["設定檔讀取失敗：未知設定鍵 bogus_cfg"]
-
-
 def test_loop_4_node_and_pool_errors_use_the_settings_prefix(work):
     _settings(work, {"models": {"nodes": {"default": {"engine": "bogus"}}}})
     assert _printed(work) == [
@@ -109,11 +104,8 @@ def test_all_kinds_together_come_out_in_loop_order(work):
     folder.mkdir(parents=True)
     (folder / "SKILL.md").write_text("---\nname: bad\n---\nbody", encoding="utf-8")
 
-    def mutate(s):
-        s.config.update({"bogus_cfg": 1})
-
-    assert [line.split("：")[0] for line in _printed(work, mutate)] == [
-        "設定檔讀取失敗", "設定檔讀取失敗", "設定檔讀取失敗", "Skill 讀取問題", "hook 設定錯誤"]
+    assert [line.split("：")[0] for line in _printed(work)] == [
+        "設定檔讀取失敗", "設定檔讀取失敗", "Skill 讀取問題", "hook 設定錯誤"]
 
 
 # ---- run_session: the slash-command path of the interactive loop ----------------------------------

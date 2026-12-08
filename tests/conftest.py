@@ -28,3 +28,11 @@ def _default_theme(monkeypatch):
     from penna.cli import theme
     monkeypatch.delenv("PENNA_THEME", raising=False)
     monkeypatch.setattr(theme, "_active", theme.THEMES[theme.DEFAULT_THEME])
+
+
+@pytest.fixture(autouse=True)
+def _no_dotenv_names_carried_between_tests(monkeypatch):
+    """load_env 會記下它從 .env 檔複製進 os.environ 的名稱（同一個行程裡第二次載入時用來分辨真實環境變數）。
+    測試之間不共用這份紀錄，免得上一個測試載入的 .env 值，讓下一個測試設的同名同值環境變數被當成 .env 的。"""
+    from penna.context import config
+    monkeypatch.setattr(config, "_INJECTED_ENV", {})
