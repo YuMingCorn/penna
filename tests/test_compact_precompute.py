@@ -1116,7 +1116,8 @@ async def test_a_subagent_with_precompute_configured_still_compacts_synchronousl
     ctx = _agent(tmp_path, model)
     _points(ctx)
     child = ctx.spawn_child("helper", session=Session.create(tmp_path, persist=False))
-    assert child.effective_compaction().strategy == "precompute" and not child.scope.is_lead
+    assert child.config.compaction.strategy == "precompute" and not child.scope.is_lead   # inherited setting...
+    assert child.effective_compaction().strategy == "sync"                                  # ...but never used by a subagent
     _fill(child.scope.session)
     now = _Tokens().current(child.system_prompt(), child.scope.session.messages)
     child.reconfigure(compaction=CompactionConfig(strategy="precompute", clear_at=now - 50, summarize_at=now - 50,
@@ -1125,6 +1126,50 @@ async def test_a_subagent_with_precompute_configured_still_compacts_synchronousl
     assert child.sidecar is None and "SidecarStarted" not in _kinds(events)
     assert _kinds(events)[-2:] == ["CompactionStarted:summary", "CompactionDone:summary"]
     assert model.kinds[-1] == "sync" and "active_goal:" in model.requests[-1][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_gets_the_synchronous_thresholds_not_the_leads_precompute_ones(tmp_path):
+    lead_cfg = CompactionConfig.for_window(200_000, strategy="precompute", swap_cap=100_000)
+    lead = make_agent(tmp_path, PModel(window=200_000), compaction=lead_cfg, session=Session.create(tmp_path, persist=False))
+    child = lead.spawn_child("helper", session=Session.create(tmp_path, persist=False))
+    sync = CompactionConfig.for_window(200_000)
+    got = child.effective_compaction()
+    assert (got.strategy, got.clear_at, got.summarize_at, got.precompute_at) == ("sync", sync.clear_at, sync.summarize_at, 0)
+    assert got.keep_tool_results == sync.keep_tool_results and got.keep_recent_turns == sync.keep_recent_turns
+    lead_now = lead.effective_compaction()
+    assert (lead_now.strategy, lead_now.clear_at, lead_now.summarize_at) == ("precompute", 100_000, 100_000)   # lead unchanged
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_still_clears_old_tool_outputs_when_the_lead_runs_precompute(tmp_path):
+    lead_cfg = CompactionConfig.for_window(20_000, strategy="precompute", swap_cap=5_000)   # the lead's Swap Point is tiny
+    lead = make_agent(tmp_path, PModel(window=20_000), compaction=lead_cfg, session=Session.create(tmp_path, persist=False))
+    child = lead.spawn_child("helper", session=Session.create(tmp_path, persist=False))
+    cfg = child.effective_compaction()
+    session = child.scope.session
+    session.append(_user("go"))
+    i = 0
+    while _Tokens().current(child.system_prompt(), session.messages) < cfg.clear_at + 200:
+        session.append(_calling("Read", f"r{i}"))
+        session.append(_tool(f"r{i}", "x" * 3000))
+        i += 1
+    assert cfg.clear_at <= _Tokens().current(child.system_prompt(), session.messages) < cfg.summarize_at
+    events = await _step(child)
+    assert _kinds(events)[:2] == ["CompactionStarted:clear", "CompactionDone:clear"] and child.sidecar is None
+
+
+def test_as_sync_keeps_a_config_without_a_policy_and_recomputes_one_with_a_policy():
+    assert CompactionConfig().as_sync(100_000) is not None and CompactionConfig().as_sync(100_000).strategy == "sync"
+    by_hand = CompactionConfig(strategy="precompute", clear_at=10, summarize_at=1000, precompute_at=800)
+    plain = by_hand.as_sync(100_000)                                   # nothing to recompute from: the points stay
+    assert (plain.strategy, plain.clear_at, plain.summarize_at, plain.precompute_at) == ("sync", 10, 1000, 0)
+    with_policy = CompactionConfig.for_window(200_000, strategy="precompute", swap_cap=50_000)
+    unknown_window = with_policy.as_sync(0)                            # no window to recompute for: the points stay
+    assert (unknown_window.strategy, unknown_window.summarize_at) == ("sync", 50_000)
+    assert with_policy.as_sync(200_000).summarize_at == CompactionConfig.for_window(200_000).summarize_at
+    sync = CompactionConfig.for_window(200_000)
+    assert sync.as_sync(200_000) is sync
 
 
 # ---- U4: every point that invalidates a Sidecar ---------------------------------------------------------------------

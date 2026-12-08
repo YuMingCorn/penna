@@ -391,7 +391,10 @@ class Agent:
                                cost_usd=cost)
 
     def effective_compaction(self) -> CompactionConfig:
-        return self.config.compaction.at_window(self.window_tokens())
+        comp = self.config.compaction
+        if not self.scope.is_lead:   # a subagent compacts synchronously, whatever strategy the lead runs (Q15)
+            comp = comp.as_sync(self.window_tokens())
+        return comp.at_window(self.window_tokens())
 
     def discard_sidecar(self, reason: str) -> None:
         """Cancel and drop the background Summary, pending or ready: what it describes is gone or has changed."""

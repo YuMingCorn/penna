@@ -293,6 +293,20 @@ class CompactionConfig:
                    strategy=strategy, precompute_at=precompute_at, shard_min_tokens=shard_min_tokens,
                    user_messages_budget=user_messages_budget)
 
+    def as_sync(self, context_tokens: int) -> "CompactionConfig":
+        """The same settings under the synchronous strategy. Subagents never use precompute (Q15), so they get the clear
+        and summary points a sync configuration has, not the lead's Swap Point with the clear layer off. Without a
+        policy (a hand-built config) or a known window there is nothing to recompute from: the points stay as given."""
+        if self.strategy == "sync":
+            return self
+        plain = replace(self, strategy="sync", precompute_at=0)
+        p = self.policy
+        if p is None or context_tokens <= 0:
+            return plain
+        fresh = CompactionConfig.for_window(context_tokens, p.clear_cap, p.summary_cap, clear_ratio=p.clear_ratio,
+                                            summary_ratio=p.summary_ratio, reserve_output_tokens=p.reserve_output_tokens)
+        return replace(plain, clear_at=fresh.clear_at, summarize_at=fresh.summarize_at)
+
     def at_window(self, context_tokens: int) -> "CompactionConfig":
         if self.policy is None or context_tokens <= 0:
             return self
