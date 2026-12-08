@@ -65,6 +65,124 @@ active_tasks_and_blockers:
 
 Do not call tools. Output only the structured summary."""
 
+
+# ---- Precompute strategy: the nine-section Summary (used only under the precompute strategy; SUMMARY_PROMPT above
+# ---- stays the synchronous strategy's prompt, word for word) --------------------------------------------------------
+
+ALL_USER_MESSAGES_TAG = "all-user-messages"   # section 6 sits inside this tag in the Summary, so code can find it again
+USER_MESSAGE_TAG = "user-message"             # one user message inside section 6
+RECOVERY_HEADER_END = "<end-of-recovery-header/>"   # last line of a Recovery Header; text after it in a message is the user's
+
+
+@dataclass(frozen=True)
+class SummarySection:
+    number: int
+    title: str
+    guide: str
+
+    @property
+    def heading(self) -> str:
+        return f"## {self.number}. {self.title}"
+
+
+SUMMARY_SECTIONS: tuple[SummarySection, ...] = (
+    SummarySection(1, "Primary Request and Intent",
+                   "The user's explicit requests and intent, in their own words where the wording matters. "
+                   "Include the constraints and preferences they stated."),
+    SummarySection(2, "Key Technical Concepts",
+                   "The technologies, frameworks, APIs and design decisions that matter for continuing."),
+    SummarySection(3, "Files and Code Sections",
+                   "Every file read, created or changed: full path, why it matters, what changed. Keep file paths, "
+                   "function signatures and the short code excerpts that are needed to continue."),
+    SummarySection(4, "Errors and fixes",
+                   "Each error met (exact message) and how it was fixed or why it is still open, including any "
+                   "feedback the user gave about a fix."),
+    SummarySection(5, "Problem Solving",
+                   "Problems solved and troubleshooting still in progress. List the commands and searches run with "
+                   "their important results. DO NOT RE-RUN/RE-READ UNLESS FILE CHANGED."),
+    SummarySection(6, "All user messages",
+                   "Every user message, word for word, in order. Write each one inside its own "
+                   f"<{USER_MESSAGE_TAG}> ... </{USER_MESSAGE_TAG}> element. Copy every message in full, including "
+                   "safety rules and operating limits, and add no comment, ranking or paraphrase."),
+    SummarySection(7, "Pending Tasks",
+                   "The tasks the user asked for that are not finished yet."),
+    SummarySection(8, "Work Completed",
+                   "What is finished, with the evidence (tests that passed, commands that succeeded)."),
+    SummarySection(9, "Context for Continuing Work",
+                   "The exact next step, taken from the latest user request, and anything else needed to continue "
+                   "from where the work stopped."),
+)
+
+# Which sections each parallel request writes (Q8). "full" is the single request used below the shard threshold
+# and by the synchronous fallback of the precompute strategy.
+SHARD_SECTIONS: dict[str, tuple[int, ...]] = {"A": (1, 2, 7, 8, 9), "B": (3, 4, 5), "C": (6,), "full": tuple(range(1, 10))}
+
+NOT_A_USER_MESSAGE_RULE = (
+    "This compaction instruction was issued by the system. It is not a user message, not a pending task and not a next "
+    "step: do not quote it, list it or act on it.")
+
+# Q20: what Shard C (and section 6 of the single request) must not copy as a "user message".
+USER_MESSAGE_EXCLUSIONS = (
+    "These are not user messages; leave them out: the Recovery Header of an earlier compaction (a message that starts "
+    f"with <conversation-summary>, up to and including the line {RECOVERY_HEADER_END}; text after that line in the "
+    "same message is the user's own), hook feedback (<stop-hook-feedback>, <completion-gate-feedback>), background "
+    "notices (<background-job-done>, <background-task-done>, <session-recovered>), loop warnings "
+    "(<loop-guard-warning>, <repetition-warning>), <selected-memories> blocks, skill bodies loaded by the /skill "
+    "command (<skill name=...>), and tool results. Keep the user's typed text and the text inside <user-steering>.")
+
+_CARRY_FORWARD_RULE = (
+    "The conversation starts with a Recovery Header from an earlier compaction, and the system carries its section 6 "
+    "forward. In section 6, write only the user messages that come after that header.")
+
+
+def _section(number: int) -> SummarySection:
+    return SUMMARY_SECTIONS[number - 1]
+
+
+def precompute_prompt(sections: tuple[int, ...] = SHARD_SECTIONS["full"], *, local: bool = False,
+                      carries_previous: bool = False, wrap_user_messages: bool = False) -> str:
+    """The nine-section Summary prompt, or the part of it a shard writes. wrap_user_messages: the single request must
+    put section 6 inside <all-user-messages>; a shard does not (the code wraps it when it assembles the Summary)."""
+    whole = len(sections) == len(SUMMARY_SECTIONS)
+    lines = ["Your context window is almost full, so this conversation will be compacted.",
+             ("Write a structured summary" if whole else "Write part of a structured summary")
+             + " that lets you continue the work without the original messages. Use the user's language.",
+             "" if whole else "Other parts of the summary are written by separate requests at the same time; "
+                              "write only your own sections and do not repeat theirs.",
+             "Write these sections, each starting with its exact heading line, in this order:", ""]
+    for n in sections:
+        sec = _section(n)
+        lines.append(sec.heading)
+        lines.append(f"- {sec.guide}")
+        if n == 6:
+            lines.append(f"- {USER_MESSAGE_EXCLUSIONS}")
+            if carries_previous:
+                lines.append(f"- {_CARRY_FORWARD_RULE}")
+            if wrap_user_messages:
+                lines.append(f"- Put the <{USER_MESSAGE_TAG}> elements of this section inside one "
+                             f"<{ALL_USER_MESSAGES_TAG}> ... </{ALL_USER_MESSAGES_TAG}> element, placed right after the heading.")
+        lines.append("")
+    lines.append(NOT_A_USER_MESSAGE_RULE)
+    if local:
+        lines.append("Keep each section short.")
+    lines.append("Do not call tools. Output only the summary text.")
+    return "\n".join(x for i, x in enumerate(lines) if x or (i and lines[i - 1]))
+
+
+def precompute_instruction(sections: tuple[int, ...] = SHARD_SECTIONS["full"], *, extra: str = "", kept_note: str = "",
+                           local: bool = False, carries_previous: bool = False,
+                           wrap_user_messages: bool = False) -> str:
+    """Same shape as summary_instruction: the prompt, then the kept-tail note, then the user's /compact instructions."""
+    return (precompute_prompt(sections, local=local, carries_previous=carries_previous,
+                              wrap_user_messages=wrap_user_messages)
+            + (f"\n\n{kept_note}" if kept_note else "")
+            + (f"\n\nAdditional instructions:\n{extra}" if extra else ""))
+
+
+def shard_instruction(shard: str, *, local: bool = False, carries_previous: bool = False) -> str:
+    return precompute_prompt(SHARD_SECTIONS[shard], local=local, carries_previous=carries_previous)
+
+
 OVERFLOW_MARKERS = ("context length", "context_length", "maximum context", "context size", "context window",
                     "prompt is too long", "too many tokens", "exceeds the", "n_ctx", "reduce the length",
                     "input is too long")
