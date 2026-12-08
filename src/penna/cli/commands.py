@@ -1816,7 +1816,8 @@ def effective_sources(app: App) -> dict[str, Resolved]:
     """Effective Source and Shadowed Values of every setting, from the sources captured at startup plus the settings
     files as they are now (so a just-written value shows up)."""
     inputs = getattr(app.cfg, "source_inputs", None) or SourceInputs()
-    return resolve_config_settings(inputs, load_settings(app.agent.scope.workdir).layers)
+    return resolve_config_settings(inputs, load_settings(
+        app.agent.scope.workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False))).layers)
 
 
 def profile_default(app: App, key: str) -> Any:

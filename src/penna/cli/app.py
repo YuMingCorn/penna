@@ -98,6 +98,7 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
     cfg = Config.from_resolved(resolved)
     cfg.workdir = workdir
     cfg.source_inputs = inputs
+    cfg.restrict_project = restricted
     for rejected, reason in resolved["profile"].rejected:
         console.print(Text(f"{rejected.name}={rejected.value} 不是 {'、'.join(PROFILE_NAMES)} 之一，改用 {cfg.profile}",
                            style="yellow"))
