@@ -9,8 +9,9 @@ from typing import Any, Iterator
 
 from .. import __version__
 from ..context.config import ChildEnv, scrub_error_text
-from ..runtime.limits import IO_FANOUT, bounded_gather
-from ..tools.base import MAX_TOOL_TIMEOUT, MCP_TOOL_PREFIX, Tool, ToolContext, ToolOutput, ToolRegistry
+from ..runtime.limits import bounded_gather
+from ..config.defaults import float_constant, int_constant
+from ..tools.base import MCP_TOOL_PREFIX, Tool, ToolContext, ToolOutput, ToolRegistry
 from ..tools.shell import ProcessTree, spawn_tree
 from ..utils.json_text import loads_untrusted
 
@@ -235,7 +236,7 @@ async def mcp_tools_from_client(client: _MCPBaseClient) -> list[Tool]:
             description=spec.get("description") or f"MCP tool {tool_name} from {client.name}",
             parameters=spec.get("inputSchema") or {"type": "object", "properties": {}},
             run=run, kind="other", read_only=read_only, defer=True,
-            timeout_s=min(MAX_TOOL_TIMEOUT, client.timeout + _SERVER_ERROR_MARGIN_S)))
+            timeout_s=min(float_constant("MAX_TOOL_TIMEOUT"), client.timeout + _SERVER_ERROR_MARGIN_S)))
     return out
 
 
@@ -377,7 +378,7 @@ class MCPManager:
     async def start_all(self, registry: ToolRegistry) -> list[MCPServerStatus]:
         if not self.configs:
             return []
-        return await bounded_gather(IO_FANOUT, [partial(self.start_one, name, cfg, registry)
+        return await bounded_gather(int_constant("IO_FANOUT"), [partial(self.start_one, name, cfg, registry)
                                                 for name, cfg in self.configs.items()])
 
     async def reconnect(self, registry: ToolRegistry, name: str | None = None) -> list[MCPServerStatus]:
@@ -422,4 +423,4 @@ class MCPManager:
 
         if not clients:
             return
-        await bounded_gather(IO_FANOUT, [partial(close_one, name, c) for name, c in clients])
+        await bounded_gather(int_constant("IO_FANOUT"), [partial(close_one, name, c) for name, c in clients])

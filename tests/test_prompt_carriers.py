@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from penna.context.memory import INDEX_MAX_LINES, INDEX_TRUNCATED, load_index, memory_prompt_section
+from penna.context.memory import INDEX_TRUNCATED, load_index, memory_prompt_section
 from penna.context.project import ProjectContext
 from penna.runtime import events as ev
 from penna.runtime.loop import query
@@ -18,6 +18,10 @@ from penna.tools import default_tools
 from .agent_factory import make_agent, scoped_engine
 from .fake import FakeModel, call, text
 from .memory_helpers import layout_at
+from penna.config.defaults import int_constant
+
+INDEX_MAX_LINES = int_constant("MEMORY_INDEX_MAX_LINES")
+
 
 pytestmark = pytest.mark.asyncio
 

@@ -7,12 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Sequence, TypeVar, assert_never
 
-from ..config.defaults import (
-    COMPACT_COOLDOWN_DIVISOR,
-    COMPACT_COOLDOWN_FLOOR_TOKENS,
-    COMPACT_MIN_REDUCTION_RATIO,
-)
-from ..context.compact import (SUMMARY_OUTPUT_BUDGET, MessageTokenMemo, clear_old_tool_outputs, collect_kept,
+from ..config.defaults import float_constant, int_constant
+from ..context.compact import (MessageTokenMemo, clear_old_tool_outputs, collect_kept,
                                estimate_text, estimate_tokens, extract_structured_state, fit_tool_results,
                                is_context_overflow, kept_context, kept_tail_note, merge_kept, parse_kept,
                                progressive_hard_truncate, select_recent_tail, shorten_message, shrink_for_summary,
@@ -220,7 +216,7 @@ class _Tokens:
 
 
 def _cooldown(after: int, threshold: int) -> int:
-    return after + max(COMPACT_COOLDOWN_FLOOR_TOKENS, threshold // COMPACT_COOLDOWN_DIVISOR)
+    return after + max(int_constant("COMPACT_COOLDOWN_FLOOR_TOKENS"), threshold // int_constant("COMPACT_COOLDOWN_DIVISOR"))
 
 
 def _output_path_for(agent: Agent) -> Callable[[str], str] | None:
@@ -289,7 +285,7 @@ async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: i
     messages[0] = {"role": "system", "content": system}   # 清除階段之後 agent 的系統提示已換新，伺服器快取的還是壓縮前那份
     note = kept_tail_note(first_kept, kept)
     instruction = _nine_instruction(agent, messages[1:], extra, note) if nine else summary_instruction(extra, note)
-    reserve = SUMMARY_OUTPUT_BUDGET + (agent.effective_compaction().user_messages_budget if nine else 0)
+    reserve = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + (agent.effective_compaction().user_messages_budget if nine else 0)
     # used 是 _Tokens.upper_bound：字元估計的部分已加餘量。伺服器回報的數字已含工具清單，這裡再算一次，偏保守。
     needed = used + estimate_text(json.dumps(schemas, ensure_ascii=False)) + estimate_text(instruction) + reserve
     if needed > window:
@@ -403,8 +399,9 @@ async def _swap(agent: Agent, tokens: _Tokens, prompt: str, cfg: CompactionConfi
     new = _header_then_tail(header, tail)
     detail = ""
     before_msgs = estimate_tokens(session.messages)
-    if before_msgs > 0 and (before_msgs - estimate_tokens(new)) / before_msgs < COMPACT_MIN_REDUCTION_RATIO:
-        new, trunc_n = progressive_hard_truncate(new, max(1, int(before_msgs * (1.0 - COMPACT_MIN_REDUCTION_RATIO))),
+    min_ratio = float_constant("COMPACT_MIN_REDUCTION_RATIO")
+    if before_msgs > 0 and (before_msgs - estimate_tokens(new)) / before_msgs < min_ratio:
+        new, trunc_n = progressive_hard_truncate(new, max(1, int(before_msgs * (1.0 - min_ratio))),
                                                  path_for=_output_path_for(agent))
         detail = f"已漸進截短 {trunc_n} 則過長訊息" if trunc_n > 0 else ""
     if estimate_tokens(new) >= before_msgs:
@@ -595,8 +592,9 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
     before_msgs = estimate_tokens(session.messages)
     after_msgs = estimate_tokens(new)
     reduction = (before_msgs - after_msgs) / max(1, before_msgs)
-    if before_msgs > 0 and reduction < COMPACT_MIN_REDUCTION_RATIO:
-        target_tokens = max(1, int(before_msgs * (1.0 - COMPACT_MIN_REDUCTION_RATIO)))
+    min_reduction = float_constant("COMPACT_MIN_REDUCTION_RATIO")
+    if before_msgs > 0 and reduction < min_reduction:
+        target_tokens = max(1, int(before_msgs * (1.0 - min_reduction)))
         new, trunc_n = progressive_hard_truncate(new, target_tokens, path_for=_output_path_for(agent))
         if trunc_n > 0:
             trunc_note = f"已漸進截短 {trunc_n} 則過長訊息"

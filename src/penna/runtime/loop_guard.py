@@ -9,14 +9,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
-from ..config.defaults import (
-    LOOP_GUARD_CACHE_SUMMARY_CHARS,
-    LOOP_GUARD_WINDOW_SIZE,
-    MAX_COMPACTIONS_WITHOUT_MUTATION,
-    MAX_CONSECUTIVE_COMPACTIONS_WITHOUT_PROGRESS,
-    MAX_IDENTICAL_TOOL_CALLS,
-    MAX_LOOP_INTERCEPTS,
-)
+from ..config.defaults import int_constant
 
 _SEARCH_TOOLS = frozenset({"Grep", "Glob"})
 
@@ -82,19 +75,18 @@ class LoopGuard:
     def __init__(
         self,
         *,
-        window_size: int = LOOP_GUARD_WINDOW_SIZE,
-        max_identical_calls: int = MAX_IDENTICAL_TOOL_CALLS,
-        max_compactions_without_progress: int = MAX_CONSECUTIVE_COMPACTIONS_WITHOUT_PROGRESS,
-        cache_summary_chars: int = LOOP_GUARD_CACHE_SUMMARY_CHARS,
-        max_loop_intercepts: int = MAX_LOOP_INTERCEPTS,
-        max_compactions_without_mutation: int = MAX_COMPACTIONS_WITHOUT_MUTATION,
+        window_size: int | None = None,
+        max_identical_calls: int | None = None,
+        max_compactions_without_progress: int | None = None,
+        cache_summary_chars: int | None = None,
+        max_loop_intercepts: int | None = None,
+        max_compactions_without_mutation: int | None = None,
     ) -> None:
-        self.window_size = max(1, int(window_size))
-        self.max_identical_calls = max(1, int(max_identical_calls))
-        self.max_compactions_without_progress = max(1, int(max_compactions_without_progress))
-        self.cache_summary_chars = max(50, int(cache_summary_chars))
-        self.max_loop_intercepts = max(1, int(max_loop_intercepts))
-        self.max_compactions_without_mutation = max(1, int(max_compactions_without_mutation))
+        self.window_size = max(1, int(int_constant("LOOP_GUARD_WINDOW_SIZE") if window_size is None else window_size))
+        self._limits = {"max_identical_calls": max_identical_calls,
+                        "max_compactions_without_progress": max_compactions_without_progress,
+                        "cache_summary_chars": cache_summary_chars, "max_loop_intercepts": max_loop_intercepts,
+                        "max_compactions_without_mutation": max_compactions_without_mutation}
         self._window: deque[ToolCallFingerprint] = deque(maxlen=self.window_size)
         self._seen_fingerprints: set[tuple[str, str, str]] = set()
         self._step: int = 0
@@ -103,6 +95,31 @@ class LoopGuard:
         self._consecutive_compactions_without_progress: int = 0
         self._compactions_without_mutation: int = 0
         self._consecutive_intercepts: int = 0
+
+    def _limit(self, key: str, constant_name: str, floor: int) -> int:
+        """Explicit constructor value if one was given, else the live Operational Constant."""
+        explicit = self._limits[key]
+        return max(floor, int(int_constant(constant_name) if explicit is None else explicit))
+
+    @property
+    def max_identical_calls(self) -> int:
+        return self._limit("max_identical_calls", "MAX_IDENTICAL_TOOL_CALLS", 1)
+
+    @property
+    def max_compactions_without_progress(self) -> int:
+        return self._limit("max_compactions_without_progress", "MAX_CONSECUTIVE_COMPACTIONS_WITHOUT_PROGRESS", 1)
+
+    @property
+    def cache_summary_chars(self) -> int:
+        return self._limit("cache_summary_chars", "LOOP_GUARD_CACHE_SUMMARY_CHARS", 50)
+
+    @property
+    def max_loop_intercepts(self) -> int:
+        return self._limit("max_loop_intercepts", "MAX_LOOP_INTERCEPTS", 1)
+
+    @property
+    def max_compactions_without_mutation(self) -> int:
+        return self._limit("max_compactions_without_mutation", "MAX_COMPACTIONS_WITHOUT_MUTATION", 1)
 
     @staticmethod
     def normalize_args(args: dict[str, Any]) -> str:

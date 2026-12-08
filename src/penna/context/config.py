@@ -4,18 +4,11 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import MISSING, dataclass, field, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, NamedTuple, TypeVar, cast
 
-from ..config.defaults import (
-    COMPACT_HARD_RATIO,
-    COMPACT_KEEP_RECENT_TURNS,
-    COMPACT_SOFT_RATIO,
-    DEFAULT_CONTEXT_WINDOW,
-    DEFAULT_MAX_TURNS,
-)
-from ..config.defaults import COMPACT_PRECOMPUTE_RATIO, COMPACT_SHARD_MIN_TOKENS, COMPACT_USER_MESSAGES_BUDGET
+from ..config.defaults import float_constant, int_constant
 from ..permission.modes import normalize_mode
 from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
 from ..utils.redact import redact_secrets
@@ -65,7 +58,6 @@ def parse_token_count(raw: str) -> int | None:
     return n if n >= 1024 else None
 
 
-DEFAULT_CONTEXT_TOKENS = DEFAULT_CONTEXT_WINDOW
 FALLBACK_MODEL = "qwen3.8-flash-next"
 DEFAULT_LANGUAGE = "繁體中文"
 PROFILE_NAMES = ("coding", "office")
@@ -332,6 +324,10 @@ _ENV_NAMES = {
 _ENV_READERS: dict[type[Any], Callable[[str, Any], Any]] = {bool: env_bool, int: env_int, float: env_float, str: env_str}
 
 
+def env_workdir() -> Path:
+    return Path(env_str("AGENT_WORKDIR", os.getcwd())).expanduser().resolve()
+
+
 @dataclass
 class Config:
     base_url: str
@@ -363,14 +359,14 @@ class Config:
     classifier_timeout: float = 60.0
     classifier_fail_limit: int = 2
     classifier_retry_after: float = 60.0
-    compact_keep_recent: int = COMPACT_KEEP_RECENT_TURNS
-    compact_threshold: float = COMPACT_HARD_RATIO
-    compact_clear_ratio: float = COMPACT_SOFT_RATIO
+    compact_keep_recent: int = field(default_factory=lambda: int_constant("COMPACT_KEEP_RECENT_TURNS"))
+    compact_threshold: float = field(default_factory=lambda: float_constant("COMPACT_HARD_RATIO"))
+    compact_clear_ratio: float = field(default_factory=lambda: float_constant("COMPACT_SOFT_RATIO"))
     compaction_strategy: str = "sync"           # "sync" (default) or "precompute"
-    compact_precompute_ratio: float = COMPACT_PRECOMPUTE_RATIO
+    compact_precompute_ratio: float = field(default_factory=lambda: float_constant("COMPACT_PRECOMPUTE_RATIO"))
     compact_swap_cap_tokens: int = 0            # optional absolute cap on the Swap Point (0 = off)
-    compact_shard_min_tokens: int = COMPACT_SHARD_MIN_TOKENS
-    compact_user_messages_budget: int = COMPACT_USER_MESSAGES_BUDGET
+    compact_shard_min_tokens: int = field(default_factory=lambda: int_constant("COMPACT_SHARD_MIN_TOKENS"))
+    compact_user_messages_budget: int = field(default_factory=lambda: int_constant("COMPACT_USER_MESSAGES_BUDGET"))
     memory_select: bool = True
     auto_memory: bool = True
     team_memory: bool = False
@@ -398,6 +394,7 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
+        default_window = int_constant("DEFAULT_CONTEXT_WINDOW")
         base_url = normalize_base_url(env_str("OPENAI_BASE_URL", DEFAULT_BASE_URL))
         api_key = env_str("OPENAI_API_KEY", "local")
         values: dict[str, Any] = dict(
@@ -408,20 +405,21 @@ class Config:
             base_url_explicit=bool(env_str("OPENAI_BASE_URL")),
             temperature=env_float("AGENT_TEMPERATURE", 0.0),
             mode=env_str("AGENT_MODE", "default"),
-            workdir=Path(env_str("AGENT_WORKDIR", os.getcwd())).expanduser().resolve(),
-            context_tokens=env_int("AGENT_CONTEXT_TOKENS", DEFAULT_CONTEXT_TOKENS),
-            max_turns=env_int("AGENT_MAX_TURNS", DEFAULT_MAX_TURNS),
+            workdir=env_workdir(),
+            context_tokens=env_int("AGENT_CONTEXT_TOKENS", default_window),
+            max_turns=env_int("AGENT_MAX_TURNS", int_constant("DEFAULT_MAX_TURNS")),
             max_concurrent_model_calls=env_int("AGENT_MAX_CONCURRENT_MODEL_CALLS", 0) or None,
             auto_memory=not env_bool("PENNA_DISABLE_AUTO_MEMORY", False),
             language=_language_from_env(),
             profile=env_str("AGENT_PROFILE", "coding").lower() if env_str("AGENT_PROFILE").lower() in PROFILE_NAMES
             else "coding",
         )
-        defaults = {f.name: f.default for f in fields(cls)}
+        defaults = {f.name: f.default if f.default is not MISSING else cast(Callable[[], Any], f.default_factory)()
+                    for f in fields(cls) if f.default is not MISSING or callable(f.default_factory)}
         values.update({name: _ENV_READERS[type(defaults[name])](env, defaults[name]) for name, env in _ENV_NAMES.items()})
         values.update(_sampling_from_env())
         values.update(engine=env_str("AGENT_ENGINE", "auto"),
-                      context_explicit=env_int("AGENT_CONTEXT_TOKENS", DEFAULT_CONTEXT_TOKENS) != DEFAULT_CONTEXT_TOKENS)
+                      context_explicit=env_int("AGENT_CONTEXT_TOKENS", default_window) != default_window)
         values.update(_profile_from_env())
         cfg = cls(**values)
         apply_model_profile(cfg, env_str("AGENT_MODEL_PROFILE", "auto"), env_explicit_profile_fields())

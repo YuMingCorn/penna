@@ -12,7 +12,8 @@ from typing import TYPE_CHECKING, Any
 from rich.console import Console, Group
 from rich.text import Text
 
-from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, DEFAULT_CONTEXT_TOKENS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
+from ..config.defaults import int_constant
+from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
                               USER_SCOPE_KEYS, Config, compaction_for, config_value, mask_api_key, mask_url_password,
                               parse_token_count, profile_guards, project_dir, valid_env_name)
 from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
@@ -1759,7 +1760,7 @@ def apply_config(app: App, key: str, value: Any) -> str:
                  "compact_clear_ratio", "compaction_strategy", "compact_precompute_ratio",
                  "compact_swap_cap_tokens", "compact_shard_min_tokens", "compact_user_messages_budget"):
         if key == "context_tokens":
-            cfg.context_explicit = value != DEFAULT_CONTEXT_TOKENS
+            cfg.context_explicit = value != int_constant("DEFAULT_CONTEXT_WINDOW")
             agent.services.model_pool.set_window_setting(value if cfg.context_explicit else None)
         agent.reconfigure(compaction=compaction_for(cfg))
     elif key == "language":

@@ -18,7 +18,8 @@ from ..model.endpoint import wire
 from ..model.providers import PROVIDERS, make_model, provider_key_from_env, validated_provider
 from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
-from ..runtime.limits import IO_FANOUT, bounded_gather
+from ..config.defaults import float_constant, int_constant
+from ..runtime.limits import bounded_gather
 
 if TYPE_CHECKING:
     from ..context.config import Config
@@ -330,11 +331,6 @@ def _is_failover_error(exc: BaseException) -> bool:
     return any(k in msg for k in ("connection error", "connection refused", "timed out", "service unavailable"))
 
 
-BREAKER_FAILURES = 2
-BREAKER_COOLDOWN_S = 60.0
-STREAM_RETRIES = 2
-RETRY_BACKOFF_S = 0.5
-
 
 class CircuitBreaker:
     def __init__(self, clock: Callable[[], float]) -> None:
@@ -346,12 +342,12 @@ class CircuitBreaker:
     def state(self) -> str:
         if self.opened_at is None:
             return "closed"
-        return "open" if self.clock() - self.opened_at < BREAKER_COOLDOWN_S else "half-open"
+        return "open" if self.clock() - self.opened_at < float_constant("MODEL_BREAKER_COOLDOWN_S") else "half-open"
 
     def retry_in(self) -> float:
         if self.opened_at is None:
             return 0.0
-        return max(0.0, BREAKER_COOLDOWN_S - (self.clock() - self.opened_at))
+        return max(0.0, float_constant("MODEL_BREAKER_COOLDOWN_S") - (self.clock() - self.opened_at))
 
     def usable(self) -> bool:
         state = self.state()
@@ -380,7 +376,7 @@ class CircuitBreaker:
         if was_open:
             self.opened_at = self.clock()
             return False
-        if self.failures >= BREAKER_FAILURES:
+        if self.failures >= int_constant("MODEL_BREAKER_FAILURES"):
             self.opened_at = self.clock()
             return True
         return False
@@ -420,7 +416,7 @@ class ModelPool:
         self.child_env = child_env if child_env is not None else ChildEnv()
         self.clock = clock
         self.sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
-        self.stream_retries = STREAM_RETRIES
+        self.stream_retries = int_constant("MODEL_STREAM_RETRIES")
         self._breakers: dict[str, CircuitBreaker] = {}
         self.late_notices: list[ev.Notice] = []
         self.global_concurrency = global_concurrency
@@ -718,7 +714,7 @@ class ModelPool:
         return await self._probe(names, timeout) if names else {}
 
     async def _probe(self, names: list[str], timeout: float) -> dict[str, EngineProbe]:
-        infos = await bounded_gather(IO_FANOUT, [partial(self.models[n].probe_engine, timeout=timeout) for n in names])
+        infos = await bounded_gather(int_constant("IO_FANOUT"), [partial(self.models[n].probe_engine, timeout=timeout) for n in names])
         for n, info in zip(names, infos):
             apply = getattr(self.models[n], "apply_probe", None)
             if apply is not None:
@@ -749,10 +745,10 @@ class ModelPool:
         return out
 
     async def settle_background(self) -> None:
-        await bounded_gather(IO_FANOUT, [m.settle_background for m in self._node_models()])
+        await bounded_gather(int_constant("IO_FANOUT"), [m.settle_background for m in self._node_models()])
 
     async def aclose(self) -> None:
-        await bounded_gather(IO_FANOUT, [m.aclose for m in self._node_models()])
+        await bounded_gather(int_constant("IO_FANOUT"), [m.aclose for m in self._node_models()])
 
     def _node_models(self) -> list[OpenAIModel]:
         return [m for m in [*self.models.values(), *self.attached] if isinstance(m, OpenAIModel)]
@@ -825,7 +821,7 @@ class ModelPool:
                     raise
                 outcome_recorded = True
                 if br.failure():
-                    for n in say(f"節點 {node_name} 連續 {BREAKER_FAILURES} 次連線失敗，暫停使用 {BREAKER_COOLDOWN_S:.0f} 秒"
+                    for n in say(f"節點 {node_name} 連續 {int_constant("MODEL_BREAKER_FAILURES")} 次連線失敗，暫停使用 {float_constant("MODEL_BREAKER_COOLDOWN_S"):.0f} 秒"
                                  "（之後會試探一次）"):
                         yield n
                 untried = [n for n in chain if n not in tried]
@@ -838,7 +834,7 @@ class ModelPool:
                     raise
                 retries += 1
                 nxt = untried[0] if untried else chain[(chain.index(node_name) + 1) % len(chain)]
-                delay = RETRY_BACKOFF_S * 2 ** (retries - 1)
+                delay = float_constant("MODEL_RETRY_BACKOFF_S") * 2 ** (retries - 1)
                 if emitted:
                     yield ev.StreamRestart(attempt=retries, node=nxt, reason=f"{type(exc).__name__}: {exc}")
                 what = "串流中途斷線" if emitted else "連線異常"

@@ -3,7 +3,7 @@
     任一個丟出例外時，取消其餘的工作，等它們結束後再把例外往外丟。
 settle(tasks)：等一組已經開始（或已經取消）的工作結束，吞掉它們的例外與取消。它不開始新的工作，所以不需要上限；
     關閉與取消時收尾用。
-IO_FANOUT：內部的輸入輸出並行（探測節點、啟動 MCP 伺服器、跑 hook 與檢查、收尾）共用的上限。
+IO_FANOUT（Operational Constant）：內部的輸入輸出並行（探測節點、啟動 MCP 伺服器、跑 hook 與檢查、收尾）共用的上限。
 """
 
 from __future__ import annotations
@@ -14,8 +14,6 @@ from dataclasses import dataclass
 from typing import Any, TypeVar
 
 T = TypeVar("T")
-
-IO_FANOUT = 8
 
 
 async def bounded_gather(limit: int, factories: Iterable[Callable[[], Awaitable[T]]]) -> list[T]:

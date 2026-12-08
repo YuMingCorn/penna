@@ -13,14 +13,27 @@ from hypothesis import strategies as st
 
 from penna.context.config import DEFAULT_LANGUAGE
 from penna.context.config import PROJECT_KEY_MAX_CHARS as MAX_KEY_CHARS, sanitize_path_key
-from penna.context.memory import (INDEX_MAX_BYTES, INDEX_MAX_LINES, INDEX_NAME, INDEX_TRUNCATED,
-                                  OVERRIDE_ENV, MemoryLayout, PathTraversalError, load_index, memory_prompt_section,
-                                  resolve_layout, validate_memory_path)
+from penna.context.memory import (
+    INDEX_NAME,
+    INDEX_TRUNCATED,
+    OVERRIDE_ENV,
+    MemoryLayout,
+    PathTraversalError,
+    load_index,
+    memory_prompt_section,
+    resolve_layout,
+    validate_memory_path,
+)
 from penna.context.prompt import (BASE, PROFILES, calculation_python, language_block, shell_guidance, static_system_blocks,
                                   system_blocks)
 from penna.tools.shell import Shell
 
 from .prompt_helpers import build_system_prompt
+from penna.config.defaults import int_constant
+
+INDEX_MAX_BYTES = int_constant("MEMORY_INDEX_MAX_BYTES")
+INDEX_MAX_LINES = int_constant("MEMORY_INDEX_MAX_LINES")
+
 
 PROPS = settings(max_examples=40, deadline=None, derandomize=True, database=None,
                  suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])

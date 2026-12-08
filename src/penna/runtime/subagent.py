@@ -9,7 +9,8 @@ from ..runtime import events as ev
 from ..permission.engine import MODE_ORDER
 from ..permission.modes import MODES, normalize_mode
 from ..task.runner import TaskLimitError
-from ..tools.base import MAX_TOOL_TIMEOUT, Tool, ToolContext, ToolOutput, obj
+from ..config.defaults import float_constant, int_constant
+from ..tools.base import Tool, ToolContext, ToolOutput, obj
 from ..utils.pricing import estimate_cost_usd, format_cost_usd
 
 if TYPE_CHECKING:
@@ -17,7 +18,6 @@ if TYPE_CHECKING:
     from ..runtime.agent import Agent
 
 EXCLUDED_TOOLS = {"Agent", "MergeTaskWorktree"}
-RESULT_LIMIT = 100_000
 TRUE_STRINGS = {"1", "true", "yes", "on"}
 
 SUBAGENT_PROMPT = """You are a subagent launched by another agent to handle one focused task.
@@ -144,8 +144,9 @@ def _report(name: str, done: ev.Done | None, note: str) -> tuple[str, str, int, 
     stop = done.stop_reason if done else "error"
     turns = done.turns if done else 0
     body = final
-    if len(body) > RESULT_LIMIT:
-        body = body[:RESULT_LIMIT] + "\n…(truncated)"
+    result_limit = int_constant("SUBAGENT_RESULT_LIMIT")
+    if len(body) > result_limit:
+        body = body[:result_limit] + "\n…(truncated)"
     header = f"[subagent {name} finished: {stop}, {turns} turns]"
     if note:
         header += f"\n[note: {note}]"
@@ -278,6 +279,6 @@ def agent_tool(max_turns: int = 50) -> Tool:
                             "description": "Return a task id now and deliver the final report in a later turn "
                                            "(default false)"}},
             ["description", "prompt"]),
-        run, kind="other", read_only=True, auto_allow=True, max_output=RESULT_LIMIT,
-        timeout_s=MAX_TOOL_TIMEOUT,
+        run, kind="other", read_only=True, auto_allow=True, max_output_constant="SUBAGENT_RESULT_LIMIT",
+        timeout_s=float_constant("MAX_TOOL_TIMEOUT"),
         changes_files_fn=lambda args, mode: child_permission_mode(mode, args.get("permission_mode"))[0] != "plan")

@@ -20,8 +20,12 @@ from penna.cli import commands, launch, render, tui_state
 from penna.cli import term, views
 from penna.cli.shortcut import ShortcutError, shortcut_command, shortcut_name
 from penna.cli.tui_state import AppState, AppStateStore, ToolCard
-from penna.config.defaults import COMPACT_HARD_RATIO, COMPACT_SOFT_RATIO
 from penna.runtime import events as ev
+from penna.config.defaults import float_constant
+
+COMPACT_HARD_RATIO = float_constant("COMPACT_HARD_RATIO")
+COMPACT_SOFT_RATIO = float_constant("COMPACT_SOFT_RATIO")
+
 
 PROFILE = dict(deadline=None, derandomize=True, database=None,
                suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])

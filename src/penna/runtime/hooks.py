@@ -27,7 +27,7 @@ settings.json 的格式（結構與 Claude Code 相同，事件名稱只接受�
   python   程式內部註冊的函式（add），例如任務提醒、編輯後檢查；不能從設定檔載入。
            回傳 HookOutcome 照欄位處理；回傳非空字串，before_tool 當作擋下的理由、on_stop 當作讓模型續行的提示，
            其他事件當作額外上下文；回傳 None 或空字串沒有效果。
-每個 hook 都有逾時：command／http 最多 TIMEOUT_CAP 秒，prompt 最多 PROMPT_TIMEOUT_CAP 秒。
+每個 hook 都有逾時：command／http 最多 HOOK_TIMEOUT_CAP_S 秒，prompt 最多 HOOK_PROMPT_TIMEOUT_CAP_S 秒。
 一個事件最多 MAX_HOOKS_PER_EVENT 個設定檔 hook（command／http／prompt）；程式內部註冊的 python hook 數量固定，不計入。
 同一事件符合 matcher 的 hooks 並行執行，結果依註冊順序合併。
 matcher 是正規表示式（完整比對），空字串或 "*" 代表全部；on_stop 以外的事件比對工具名稱。
@@ -50,7 +50,8 @@ from typing import Any, Awaitable, Callable, Literal
 import httpx
 
 from . import events as ev
-from .limits import IO_FANOUT, bounded_gather
+from ..config.defaults import int_constant
+from .limits import bounded_gather
 from .trace import judge_scope, traced_when_in_judge_scope
 from ..context.config import ChildEnv, scrub_error_text
 from ..tools.shell import collect, decode, spawn
@@ -66,9 +67,6 @@ STRING_BLOCKS = frozenset({"before_tool", "on_stop"})
 TOOL_EVENTS = frozenset({"before_tool", "after_tool", "after_edit", "on_error", "on_permission_denied"})
 REQUIRED_FIELD = {"command": "command", "prompt": "prompt", "http": "url"}
 HOOK_TYPES = tuple(REQUIRED_FIELD)
-DEFAULT_TIMEOUT = 60
-TIMEOUT_CAP = 600
-PROMPT_TIMEOUT_CAP = 60
 MAX_HOOKS_PER_EVENT = 16
 PLACEHOLDER_RX = re.compile(r"\$ARGUMENTS|\{\{\s*([A-Za-z_][\w.]*)\s*\}\}")
 FENCE_RX = re.compile(r"```(?:json)?\s*(.*?)```", re.S)
@@ -103,7 +101,7 @@ class HookSpec:
     matcher: str = ""
     command: str | None = None
     func: Func | None = None
-    timeout: int = DEFAULT_TIMEOUT
+    timeout: int = field(default_factory=lambda: int_constant("HOOK_DEFAULT_TIMEOUT_S"))
     name: str = ""
     source: str = ""
     kind: str = "command"
@@ -338,12 +336,13 @@ class HookDispatcher:
         return spec
 
     def add(self, event: HookEvent, func: Func, matcher: str = "", name: str = "",
-            timeout: int = DEFAULT_TIMEOUT) -> HookSpec:
+            timeout: int | None = None) -> HookSpec:
         """註冊程式內部的 Python hook。func(payload) 回傳 None、字串或 HookOutcome。
         非空字串：before_tool 擋下（字串是理由）、on_stop 讓模型續行（字串是提示）、其他事件是額外上下文。"""
         if event not in HOOK_EVENTS:
             raise ValueError(f"unknown hook event {event!r}; choose from {', '.join(HOOK_EVENTS)}")
-        return self._register(HookSpec(event, matcher, func=func, timeout=min(timeout, TIMEOUT_CAP),
+        return self._register(HookSpec(event, matcher, func=func, timeout=min(int_constant("HOOK_DEFAULT_TIMEOUT_S") if timeout is None else timeout,
+                                                  int_constant("HOOK_TIMEOUT_CAP_S")),
                                        name=name or getattr(func, "__name__", "python"), source="python", kind="python"))
 
     def add_hook(self, event: str, config: dict[str, Any], matcher: str = "", source: str = "") -> HookSpec:
@@ -359,10 +358,10 @@ class HookDispatcher:
         if not config.get(need):
             raise ValueError(f"{kind} hook 需要 {need!r} 欄位")
         raw_timeout = config.get("timeout")
-        timeout = DEFAULT_TIMEOUT if raw_timeout is None else int(raw_timeout)
+        timeout = int_constant("HOOK_DEFAULT_TIMEOUT_S") if raw_timeout is None else int(raw_timeout)
         if timeout <= 0:
             raise ValueError("timeout 必須是正整數")
-        timeout = min(timeout, PROMPT_TIMEOUT_CAP if kind == "prompt" else TIMEOUT_CAP)
+        timeout = min(timeout, int_constant("HOOK_PROMPT_TIMEOUT_CAP_S" if kind == "prompt" else "HOOK_TIMEOUT_CAP_S"))
         if kind == "http" and not isinstance(config.get("headers") or {}, dict):
             raise ValueError("http hook 的 headers 必須是物件")
         if kind == "command":
@@ -477,7 +476,7 @@ class HookDispatcher:
                 "cwd": str(self.workdir), "hook_event_name": event, "agent_name": origin.agent_name,
                 "depth": origin.depth, **payload}
         with judge_scope(origin.session, origin.agent_name):
-            runs = await bounded_gather(IO_FANOUT, [partial(self._run_one, s, full) for s in specs])
+            runs = await bounded_gather(int_constant("IO_FANOUT"), [partial(self._run_one, s, full) for s in specs])
         results = HookResults(list(runs))
         return results, _ran_events(results, event, origin.agent_name)
 

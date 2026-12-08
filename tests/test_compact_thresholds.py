@@ -14,9 +14,14 @@ from penna.cli.app import build
 from penna.cli.args import parse_args
 from penna.cli.commands import App, apply_config
 from penna.cli.render import Renderer
-from penna.config.defaults import COMPACT_HARD_RATIO, COMPACT_RESERVE_OUTPUT_TOKENS, COMPACT_SOFT_RATIO
 from penna.context.compact import CompactionConfig, compute_compaction_thresholds
 from penna.context.config import CONFIG_SPECS, PROFILE_REGISTRY, Config, LoadedEnv, ProfileRow, compaction_for
+from penna.config.defaults import float_constant, int_constant
+
+COMPACT_HARD_RATIO = float_constant("COMPACT_HARD_RATIO")
+COMPACT_RESERVE_OUTPUT_TOKENS = int_constant("COMPACT_RESERVE_OUTPUT_TOKENS")
+COMPACT_SOFT_RATIO = float_constant("COMPACT_SOFT_RATIO")
+
 
 FRONTIER_ENV = {"OPENAI_BASE_URL": "https://api.openai.com/v1", "OPENAI_API_KEY": "sk-real-key-123",
                 "AGENT_MODEL": "gpt-5"}

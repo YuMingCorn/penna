@@ -14,7 +14,7 @@ from penna.cli.commands import App, dispatch
 from penna.cli.render import Renderer
 from penna.cli.views import effective_window
 from penna.context.compact import CompactionConfig, compute_compaction_thresholds
-from penna.context.config import DEFAULT_CONTEXT_TOKENS, Config
+from penna.context.config import Config
 from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.model.client import OpenAIModel
@@ -22,6 +22,10 @@ from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 
 from .test_window_fact import URL, FakeOllama, run_query
 from .agent_factory import make_agent
+from penna.config.defaults import int_constant
+
+DEFAULT_CONTEXT_TOKENS = int_constant("DEFAULT_CONTEXT_WINDOW")
+
 
 BIG_URL = "http://big.test:11434/v1"
 

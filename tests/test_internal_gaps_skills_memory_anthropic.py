@@ -16,7 +16,7 @@ from prompt_toolkit.document import Document
 
 from penna.cli.commands import ALIASES, all_slash_commands
 from penna.cli.completion import make_completer
-from penna.context.memory import INDEX_MAX_LINES, INDEX_TRUNCATED, load_index, sync_index
+from penna.context.memory import INDEX_TRUNCATED, load_index, sync_index
 from penna.context.project import ProjectContext
 from penna.context.prompt import mode_blocks
 from penna.model.providers.anthropic import AnthropicModel
@@ -25,6 +25,10 @@ from penna.tools.base import ToolContext
 from penna.tools.project import skill_tool
 
 from .memory_helpers import layout_at, write_md
+from penna.config.defaults import int_constant
+
+INDEX_MAX_LINES = int_constant("MEMORY_INDEX_MAX_LINES")
+
 
 OTHER_PLATFORMS = {"windows": "macos, linux", "macos": "windows, linux", "linux": "windows, macos"}
 

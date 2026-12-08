@@ -13,13 +13,16 @@ from rich.console import Console
 from penna.cli.render import Renderer, status_line
 from penna.cli.views import effective_window
 from penna.context.compact import CompactionConfig, compute_compaction_thresholds
-from penna.context.config import DEFAULT_CONTEXT_TOKENS
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from penna.runtime import events as ev
 from penna.runtime.loop import query
 from penna.context.config import LoadedEnv
 from .agent_factory import make_agent
+from penna.config.defaults import int_constant
+
+DEFAULT_CONTEXT_TOKENS = int_constant("DEFAULT_CONTEXT_WINDOW")
+
 
 MODEL = "qwen3:8b"
 URL = "http://ollama.test:11434/v1"

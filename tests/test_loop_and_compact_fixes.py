@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 
-from penna.config.defaults import MAX_IDENTICAL_TOOL_CALLS
 from penna.context.compact import (CompactionConfig, clear_old_tool_outputs, cleared_placeholder,
                                    compute_compaction_thresholds, estimate_text, estimate_tokens)
 from penna.context.config import traces_root
@@ -25,6 +24,10 @@ from penna.tools.base import Tool, ToolOutput, obj
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
+from penna.config.defaults import int_constant
+
+MAX_IDENTICAL_TOOL_CALLS = int_constant("MAX_IDENTICAL_TOOL_CALLS")
+
 
 
 async def _collect(gen) -> list[ev.Event]:

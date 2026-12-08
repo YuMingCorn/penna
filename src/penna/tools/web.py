@@ -5,10 +5,10 @@ from html.parser import HTMLParser
 from urllib.parse import urlparse
 
 from .. import __version__
+from ..config.defaults import int_constant
 from .base import Tool, ToolContext, ToolOutput, obj, truncate
 
 SKIP = {"script", "style", "noscript", "svg", "head"}
-WEB_FETCH_MAX_BYTES = 5_000_000
 BLOCK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "pre"}
 
 
@@ -51,8 +51,9 @@ MAX_REDIRECTS = 5
 async def _read_capped(response) -> tuple[bytes, bool]:
     chunks: list[bytes] = []
     size = 0
+    max_bytes = int_constant("WEB_FETCH_MAX_BYTES")
     async for chunk in response.aiter_bytes():
-        room = WEB_FETCH_MAX_BYTES - size
+        room = max_bytes - size
         chunks.append(chunk[:room])
         size += len(chunks[-1])
         if len(chunk) > room:
@@ -97,7 +98,7 @@ async def _web_fetch(args: dict, ctx: ToolContext) -> ToolOutput:
     ctype = r.headers.get("content-type", "")
     body = html_to_text(text) if "html" in ctype else text
     full = f"[{r.status_code} {current}]\n" + body
-    cut_off_note = f"\n[stopped reading after {WEB_FETCH_MAX_BYTES} bytes]" if cut_off else ""
+    cut_off_note = f"\n[stopped reading after {int_constant("WEB_FETCH_MAX_BYTES")} bytes]" if cut_off else ""
     shown = truncate(full, int(args.get("max_chars") or 30_000)) + cut_off_note
     return ToolOutput(shown, r.status_code >= 400, untruncated=full + cut_off_note)
 

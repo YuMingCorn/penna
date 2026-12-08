@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from ..config.defaults import COMPACT_SUMMARY_OUTPUT_BUDGET
+from ..config.defaults import int_constant
 from ..utils.redact import redact
 from .compact import (ALL_USER_MESSAGES_TAG, SHARD_SECTIONS, SUMMARY_SECTIONS, USER_MESSAGE_TAG, CompactionConfig,
                       estimate_text, estimate_tokens, join_instruction, precompute_instruction, read_summary_reply,
@@ -362,14 +362,14 @@ async def run_shards(model: SummaryModel, main_messages: list[dict[str, Any]], t
     prefix_tokens = estimate_tokens(main_messages[:snapshot + 1]) + estimate_text(json.dumps(tools, ensure_ascii=False))
     fits = window > 0 and shares_server
     if fits and prefix_tokens >= cfg.shard_min_tokens:
-        longest = max(COMPACT_SUMMARY_OUTPUT_BUDGET, cfg.user_messages_budget)
+        longest = max(int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET"), cfg.user_messages_budget)
         biggest = max(estimate_text(shard_instruction(k, local=local, carries_previous=carries_previous)) for k in "ABC")
         if prefix_tokens + biggest + longest <= window:
             return await _staggered(model, main_messages, tools, snapshot, on_usage, explicit_cache, local,
                                     carries_previous)
     instruction = precompute_instruction(extra=extra, local=local, carries_previous=carries_previous,
                                          wrap_user_messages=True)
-    if fits and prefix_tokens + estimate_text(instruction) + COMPACT_SUMMARY_OUTPUT_BUDGET + cfg.user_messages_budget <= window:
+    if fits and prefix_tokens + estimate_text(instruction) + int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + cfg.user_messages_budget <= window:
         request = shard_request(main_messages, snapshot, instruction, explicit_cache=explicit_cache)
         return await _single(model, request, tools, on_usage)
     cold = shrink_for_summary(main_messages[1:snapshot + 1], max(2_000, cold_budget))

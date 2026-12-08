@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from penna.config.defaults import int_constant
 from penna.context.config import ChildEnv
 from penna.runtime import hooks
 from penna.runtime.checks import EditCheck, _run as run_check
@@ -197,7 +198,7 @@ def test_blocking_sync_python_hook_is_abandoned_and_process_can_exit(tmp_path):
 def test_hook_add_accepts_timeout(tmp_path):
     mgr = hooks.HookDispatcher(tmp_path)
     assert mgr.add("before_tool", lambda p: None, timeout=7).timeout == 7
-    assert mgr.add("before_tool", lambda p: None).timeout == hooks.DEFAULT_TIMEOUT
+    assert mgr.add("before_tool", lambda p: None).timeout == int_constant("HOOK_DEFAULT_TIMEOUT_S")
 
 
 def test_edit_check_hook_timeout_covers_the_longest_check():

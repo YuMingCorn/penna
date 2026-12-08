@@ -16,6 +16,7 @@ from unittest import mock
 from hypothesis import HealthCheck, assume, example, given, settings
 from hypothesis import strategies as st
 
+from penna.config import defaults
 from penna.runtime import events as ev
 from penna.tools import files
 from penna.tools.ask_user import answers_from_payload, final_answers, parse_questions
@@ -341,7 +342,7 @@ def test_grep_pages_follow_each_other_without_gap_or_overlap(tree, pattern, igno
 def test_grep_without_head_limit_stops_at_the_default_cap_and_head_limit_zero_lifts_it(tree, cap):
     pattern = "HIT|hit|x|miss|nothing"
     hit_count = sum(1 for lines in tree.values() for line in lines if re.search(pattern, line))
-    with workspace() as (root, ctx), python_grep(), mock.patch.object(files, "MAX_MATCHES", cap):
+    with workspace() as (root, ctx), python_grep(), mock.patch.dict(defaults._overrides, {"GLOB_MAX_MATCHES": cap}):
         write_tree(root, tree)
         total = unlimited_grep(ctx, pattern=pattern)
         default = files._grep({"pattern": pattern}, ctx)
@@ -512,7 +513,7 @@ text_lines = st.one_of(st.text(alphabet=plain_chars, max_size=40), st.text(alpha
 @given(st.lists(text_lines, max_size=30), st.integers(1, 40), st.one_of(st.none(), st.integers(1, 12)))
 def test_read_pages_reproduce_the_file_in_whole_lines_within_the_output_limit(lines, start, limit):
     budget = READ_LIMIT - files.READ_FOOTER_RESERVE
-    with workspace() as (root, ctx), mock.patch.object(files, "READ_MAX_OUTPUT", READ_LIMIT):
+    with workspace() as (root, ctx), mock.patch.dict(defaults._overrides, {"READ_MAX_OUTPUT": READ_LIMIT}):
         put_bytes(root / "f.txt", ("\n".join(lines) + "\n").encode("utf-8") if lines else b"")
         consumed, offset = [], start
         for _ in range(len(lines) + 3):

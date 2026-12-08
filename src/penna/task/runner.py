@@ -7,6 +7,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
 
+from ..config.defaults import int_constant
 from ..runtime.limits import settle
 
 TaskState = Literal["pending", "running", "completed", "failed", "killed"]
@@ -49,7 +50,6 @@ class TaskRecord:
 
 
 
-DEFAULT_BACKGROUND_TASKS = 8
 DELIVERED_TASKS_KEPT = 32
 
 
@@ -101,10 +101,11 @@ class BackgroundTaskRunner:
 
     async def submit(self, name: str, coro_factory: CoroFactory, *, description: str = "", depth: int = 0,
                      permission_mode: str = "", owner: str = "lead", start: bool = True,
-                     limit: int = DEFAULT_BACKGROUND_TASKS, wal: Callable[..., None] | None = None) -> TaskRecord:
+                     limit: int | None = None, wal: Callable[..., None] | None = None) -> TaskRecord:
         """建立任務（pending）；start=True 時立即開始。還沒結束的任務已有 limit 個時丟 TaskLimitError。
         wal：發起 agent 的對話存檔的 log。建立時寫 bg_task_started，任務以任何方式結束時（_settle，含開始前就被停掉）
         寫 bg_task_finished，所以重啟後不會把正常結束的任務誤報成孤兒。"""
+        limit = int_constant("MAX_BACKGROUND_TASKS") if limit is None else limit
         if not self.has_room(limit):
             raise TaskLimitError(f"{self.live_count()} background tasks are already running (limit {limit}); "
                                  "wait for one to finish or stop one first")

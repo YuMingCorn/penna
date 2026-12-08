@@ -4,16 +4,16 @@ from functools import partial
 import fnmatch
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from ..context.config import ChildEnv
-from .limits import IO_FANOUT, bounded_gather
+from ..config.defaults import float_constant, int_constant
+from .limits import bounded_gather
 from ..tools.shell import PIPE_CLOSE_GRACE_S, collect, decode, spawn
 from ..utils.humanize import fmt_bytes
 
-DEFAULT_TIMEOUT = 60
 MAX_OUTPUT_CHARS = 3000
 
 
@@ -21,7 +21,7 @@ MAX_OUTPUT_CHARS = 3000
 class EditCheck:
     glob: str
     command: str
-    timeout: float = DEFAULT_TIMEOUT
+    timeout: float = field(default_factory=lambda: float_constant("POST_EDIT_CHECK_TIMEOUT_S"))
 
     def applies_to(self, rel: str) -> bool:
         return fnmatch.fnmatch(rel, self.glob) or fnmatch.fnmatch(rel.rsplit("/", 1)[-1], self.glob)
@@ -39,7 +39,7 @@ def parse_checks(entries: list[tuple[str, Any]]) -> tuple[list[EditCheck], list[
             try:
                 if not isinstance(item, dict) or not str(item.get("command") or "").strip():
                     raise ValueError("每一項需要 command")
-                timeout = float(item.get("timeout", DEFAULT_TIMEOUT))
+                timeout = float(item.get("timeout", float_constant("POST_EDIT_CHECK_TIMEOUT_S")))
                 if timeout <= 0:
                     raise ValueError("timeout 必須大於 0")
                 checks.append(EditCheck(str(item.get("glob") or "*"), str(item["command"]).strip(), timeout))
@@ -92,7 +92,7 @@ def edit_check_hook(checks: list[EditCheck], workdir: Path,
             rel = path.resolve().relative_to(root).as_posix()
         except ValueError:
             return None
-        results = await bounded_gather(IO_FANOUT, [partial(_run, c, rel, root, child_env)
+        results = await bounded_gather(int_constant("IO_FANOUT"), [partial(_run, c, rel, root, child_env)
                                                    for c in checks if c.applies_to(rel)])
         failed = [r for r in results if r]
         return "\n\n".join(failed) or None

@@ -10,6 +10,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, NamedTuple, cast
 
+from ..config.defaults import int_constant
 from . import events as ev
 from .hooks import HookDispatcher, HookOrigin, ToolGate
 from .gates import is_bash_file_mutation, is_verification_command
@@ -26,7 +27,6 @@ if TYPE_CHECKING:
     from .agent import Agent
 
 NO_EARLY_LAUNCH = frozenset({"Agent"})
-DEFAULT_QUEUE_MAXSIZE = 256
 STEER_SKIPPED = "[Skipped: interrupted by user mid-turn steering]"
 STEER_STOPPED = (STEER_SKIPPED + " This call was already running and was stopped part way; "
                  "check its effects before retrying.")
@@ -151,8 +151,8 @@ class EventQueue:
     佇列（含溢位區）滿時等到消費端騰出空位。maxsize <= 0 表示不設上限。
     """
 
-    def __init__(self, maxsize: int = DEFAULT_QUEUE_MAXSIZE):
-        self.maxsize = max(0, int(maxsize or 0))
+    def __init__(self, maxsize: int | None = None):
+        self.maxsize = max(0, int_constant("EVENT_QUEUE_MAXSIZE") if maxsize is None else int(maxsize))
         self._queue: asyncio.Queue[Any] = asyncio.Queue(self.maxsize)
         self._overflow: deque[Any] = deque()
         self._space = asyncio.Event()
@@ -770,7 +770,7 @@ class StreamingToolExecutor:
         content = c.result.content
         if fb.updated_output is not None:
             if tool is not None and tool.is_mcp:
-                content = limit_output(fb.updated_output, tool.max_output)
+                content = limit_output(fb.updated_output, tool.output_limit())
             elif warning := self.hooks.warn_ignored_output(c.name):
                 yield ev.Notice(text=warning)
         if c.hook_context:
@@ -818,7 +818,7 @@ class StreamingToolExecutor:
             raw = res.content if res.untruncated is None else res.untruncated
             full = trace.tool_output(tctx.tool_call_id, tool.name, raw, agent=tctx.agent_name)
             shown = _workdir_relative_path(full, tctx.workdir)
-        return replace(res, content=limit_output(res.content, tool.max_output, shown), output_path=shown,
+        return replace(res, content=limit_output(res.content, tool.output_limit(), shown), output_path=shown,
                        duration_s=round(time.perf_counter() - started, 3), untruncated=None)
 
 

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from penna.context.compact import SUMMARY_OUTPUT_BUDGET, CompactionConfig, SUMMARY_PROMPT, estimate_text, estimate_tokens
+from penna.context.compact import CompactionConfig, SUMMARY_PROMPT, estimate_text, estimate_tokens
 from penna.context.session import Session
 from penna.model.dialect import WindowFact
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
@@ -22,6 +22,10 @@ from .agent_factory import make_agent
 from .fake import FakeModel, call, text
 from .test_frozen_system_prompt import (NEW_LINE, OLD_LINE, _agent, _no_index_sync, _save_memory,  # noqa: F401
                                         _systems, _tree)   # _no_index_sync 是 autouse 的 fixture：要在這個模組的命名空間裡才生效
+from penna.config.defaults import int_constant
+
+SUMMARY_OUTPUT_BUDGET = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET")
+
 
 WINDOW = 200_000
 

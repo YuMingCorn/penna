@@ -12,7 +12,6 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from penna.config.defaults import COMPACT_HARD_RATIO, COMPACT_SOFT_RATIO
 from penna.context.compact import CompactionConfig, clear_old_tool_outputs, estimate_tokens
 from penna.context.config import normalize_base_url
 from penna.permission.engine import MODES, CheckScope, PermissionEngine, is_read_only_bash
@@ -21,6 +20,11 @@ from penna.context.session import Session
 from penna.task.store import TaskStore
 from penna.tools.base import Tool
 from penna.permission.trust import normalize_dir
+from penna.config.defaults import float_constant
+
+COMPACT_HARD_RATIO = float_constant("COMPACT_HARD_RATIO")
+COMPACT_SOFT_RATIO = float_constant("COMPACT_SOFT_RATIO")
+
 
 SETTINGS = settings(max_examples=150, deadline=None)
 

@@ -14,7 +14,6 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
-from penna.config.defaults import COMPACT_HARD_RATIO, COMPACT_SOFT_RATIO
 from penna.runtime import events as ev
 from penna.cli import render as render_mod
 from penna.context.config import DEFAULT_LANGUAGE
@@ -22,13 +21,31 @@ from penna.context.memory import resolve_layout
 from penna.context.project import (InstructionFile, ProjectContext, instruction_blocks,
                                    render_instructions)
 from penna.context.prompt import shell_guidance, system_blocks
-from penna.cli.render import (ARG_PREVIEW_CHARS, Renderer, bar_style, can_print, data_table,
-                                  fmt_args, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, safe, section,
-                                  usage_bar)
+from penna.cli.render import (
+    Renderer,
+    bar_style,
+    can_print,
+    data_table,
+    fmt_args,
+    fmt_k,
+    fmt_n,
+    fmt_pct,
+    fmt_s,
+    kv_table,
+    safe,
+    section,
+    usage_bar,
+)
 from penna.tools.shell import Shell
 
 from .fake import FakeModel
 from .agent_factory import make_agent
+from penna.config.defaults import float_constant, int_constant
+
+ARG_PREVIEW_CHARS = int_constant("ARG_PREVIEW_CHARS")
+COMPACT_HARD_RATIO = float_constant("COMPACT_HARD_RATIO")
+COMPACT_SOFT_RATIO = float_constant("COMPACT_SOFT_RATIO")
+
 
 # ---- 測試用 Console ------------------------------------------------------
 

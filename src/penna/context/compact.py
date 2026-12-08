@@ -6,24 +6,11 @@ import json
 import math
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..config.defaults import (
-    COMPACT_HARD_RATIO,
-    COMPACT_KEEP_RECENT_TURNS,
-    COMPACT_KEEP_TOOL_RESULTS,
-    COMPACT_MIN_CLEAR_CONTENT_CHARS,
-    COMPACT_READ_DIGEST_CHARS,
-    COMPACT_RESERVE_OUTPUT_TOKENS,
-    COMPACT_SHRINK_HEAD_CHARS,
-    COMPACT_SHRINK_TAIL_CHARS,
-    COMPACT_SOFT_RATIO,
-    COMPACT_SUMMARY_OUTPUT_BUDGET,
-    DEFAULT_CONTEXT_WINDOW,
-)
-from ..config.defaults import COMPACT_PRECOMPUTE_RATIO, COMPACT_SHARD_MIN_TOKENS, COMPACT_USER_MESSAGES_BUDGET
+from ..config.defaults import float_constant, int_constant
 from ..runtime import events as ev
 from ..utils.json_text import loads_untrusted
 
@@ -190,10 +177,6 @@ OVERFLOW_MARKERS = ("context length", "context_length", "maximum context", "cont
                     "input is too long")
 
 
-DEFAULT_CLEAR_RATIO = COMPACT_SOFT_RATIO
-DEFAULT_SUMMARY_RATIO = COMPACT_HARD_RATIO
-
-
 def _valid_ratio(value: float, fallback: float) -> float:
     return value if math.isfinite(value) and 0 < value <= 1 else fallback
 
@@ -201,18 +184,22 @@ def _valid_ratio(value: float, fallback: float) -> float:
 def compute_compaction_thresholds(
     context_tokens: int,
     *,
-    clear_ratio: float = COMPACT_SOFT_RATIO,
-    summary_ratio: float = COMPACT_HARD_RATIO,
-    reserve_output_tokens: int = COMPACT_RESERVE_OUTPUT_TOKENS,
+    clear_ratio: float | None = None,
+    summary_ratio: float | None = None,
+    reserve_output_tokens: int | None = None,
     clear_cap: int = 0,
     summary_cap: int = 0,
 ) -> tuple[int, int]:
     """Compute proportional (clear_at, summarize_at) compaction thresholds for a context window."""
-    eff_clear = _valid_ratio(clear_ratio, COMPACT_SOFT_RATIO)
-    eff_summary = _valid_ratio(summary_ratio, COMPACT_HARD_RATIO)
+    default_clear, default_summary = float_constant("COMPACT_SOFT_RATIO"), float_constant("COMPACT_HARD_RATIO")
+    eff_clear = _valid_ratio(default_clear if clear_ratio is None else clear_ratio, default_clear)
+    eff_summary = _valid_ratio(default_summary if summary_ratio is None else summary_ratio, default_summary)
+    if reserve_output_tokens is None:
+        reserve_output_tokens = int_constant("COMPACT_RESERVE_OUTPUT_TOKENS")
     if context_tokens <= 0:
-        base_reserve = min(max(0, reserve_output_tokens), DEFAULT_CONTEXT_WINDOW // 5)
-        base_usable = max(1, DEFAULT_CONTEXT_WINDOW - base_reserve)
+        default_window = int_constant("DEFAULT_CONTEXT_WINDOW")
+        base_reserve = min(max(0, reserve_output_tokens), default_window // 5)
+        base_usable = max(1, default_window - base_reserve)
         base_clear = max(1, int(base_usable * eff_clear))
         base_sum = max(1, int(base_usable * eff_summary))
         clear_at = clear_cap if clear_cap > 0 else base_clear
@@ -229,7 +216,12 @@ def compute_compaction_thresholds(
     return clear_at, max(summarize_at, clear_at)
 
 
-_DEFAULT_CLEAR_AT, _DEFAULT_SUMMARIZE_AT = compute_compaction_thresholds(DEFAULT_CONTEXT_WINDOW)
+def _default_clear_at() -> int:
+    return compute_compaction_thresholds(int_constant("DEFAULT_CONTEXT_WINDOW"))[0]
+
+
+def _default_summarize_at() -> int:
+    return compute_compaction_thresholds(int_constant("DEFAULT_CONTEXT_WINDOW"))[1]
 
 
 @dataclass(frozen=True)
@@ -238,39 +230,46 @@ class WindowPolicy:
     summary_ratio: float
     clear_cap: int
     summary_cap: int
-    reserve_output_tokens: int = COMPACT_RESERVE_OUTPUT_TOKENS
-    precompute_ratio: float = COMPACT_PRECOMPUTE_RATIO   # only read under the precompute strategy
+    reserve_output_tokens: int = field(default_factory=lambda: int_constant("COMPACT_RESERVE_OUTPUT_TOKENS"))
+    precompute_ratio: float = field(default_factory=lambda: float_constant("COMPACT_PRECOMPUTE_RATIO"))  # only read under the precompute strategy
     swap_cap: int = 0                                    # optional absolute cap on the Swap Point (0 = off)
 
 
 @dataclass(frozen=True)
 class CompactionConfig:
-    clear_at: int = _DEFAULT_CLEAR_AT
-    summarize_at: int = _DEFAULT_SUMMARIZE_AT
-    keep_tool_results: int = COMPACT_KEEP_TOOL_RESULTS
-    keep_recent_turns: int = COMPACT_KEEP_RECENT_TURNS
+    clear_at: int = field(default_factory=_default_clear_at)
+    summarize_at: int = field(default_factory=_default_summarize_at)
+    keep_tool_results: int = field(default_factory=lambda: int_constant("COMPACT_KEEP_TOOL_RESULTS"))
+    keep_recent_turns: int = field(default_factory=lambda: int_constant("COMPACT_KEEP_RECENT_TURNS"))
     policy: WindowPolicy | None = None
     strategy: str = "sync"          # "sync" or "precompute"; under precompute summarize_at is the Swap Point
     precompute_at: int = 0          # the Precompute Point (0 under sync)
-    shard_min_tokens: int = COMPACT_SHARD_MIN_TOKENS
-    user_messages_budget: int = COMPACT_USER_MESSAGES_BUDGET
+    shard_min_tokens: int = field(default_factory=lambda: int_constant("COMPACT_SHARD_MIN_TOKENS"))
+    user_messages_budget: int = field(default_factory=lambda: int_constant("COMPACT_USER_MESSAGES_BUDGET"))
 
     def __post_init__(self) -> None:
         if self.strategy not in COMPACTION_STRATEGIES:
             object.__setattr__(self, "strategy", "sync")
         if self.strategy == "precompute" and self.precompute_at <= 0:
-            object.__setattr__(self, "precompute_at", max(1, int(self.summarize_at * COMPACT_PRECOMPUTE_RATIO)))
+            object.__setattr__(self, "precompute_at", max(1, int(self.summarize_at * float_constant("COMPACT_PRECOMPUTE_RATIO"))))
 
     @classmethod
     def for_window(cls, context_tokens: int, clear_cap: int = 0, summary_cap: int = 0,
-                   clear_ratio: float = DEFAULT_CLEAR_RATIO,
-                   summary_ratio: float = DEFAULT_SUMMARY_RATIO,
-                   reserve_output_tokens: int = COMPACT_RESERVE_OUTPUT_TOKENS, strategy: str = "sync",
-                   precompute_ratio: float = COMPACT_PRECOMPUTE_RATIO, swap_cap: int = 0,
-                   shard_min_tokens: int = COMPACT_SHARD_MIN_TOKENS,
-                   user_messages_budget: int = COMPACT_USER_MESSAGES_BUDGET) -> "CompactionConfig":
-        eff_clear = _valid_ratio(clear_ratio, DEFAULT_CLEAR_RATIO)
-        eff_summary = _valid_ratio(summary_ratio, DEFAULT_SUMMARY_RATIO)
+                   clear_ratio: float | None = None,
+                   summary_ratio: float | None = None,
+                   reserve_output_tokens: int | None = None, strategy: str = "sync",
+                   precompute_ratio: float | None = None, swap_cap: int = 0,
+                   shard_min_tokens: int | None = None,
+                   user_messages_budget: int | None = None) -> "CompactionConfig":
+        default_clear, default_summary = float_constant("COMPACT_SOFT_RATIO"), float_constant("COMPACT_HARD_RATIO")
+        eff_clear = _valid_ratio(default_clear if clear_ratio is None else clear_ratio, default_clear)
+        eff_summary = _valid_ratio(default_summary if summary_ratio is None else summary_ratio, default_summary)
+        if reserve_output_tokens is None:
+            reserve_output_tokens = int_constant("COMPACT_RESERVE_OUTPUT_TOKENS")
+        if shard_min_tokens is None:
+            shard_min_tokens = int_constant("COMPACT_SHARD_MIN_TOKENS")
+        if user_messages_budget is None:
+            user_messages_budget = int_constant("COMPACT_USER_MESSAGES_BUDGET")
         clear_at, summarize_at = compute_compaction_thresholds(
             context_tokens,
             clear_ratio=eff_clear,
@@ -280,7 +279,9 @@ class CompactionConfig:
             summary_cap=summary_cap,
         )
         strategy = strategy if strategy in COMPACTION_STRATEGIES else "sync"
-        eff_precompute = _valid_ratio(precompute_ratio, COMPACT_PRECOMPUTE_RATIO)
+        default_precompute = float_constant("COMPACT_PRECOMPUTE_RATIO")
+        eff_precompute = _valid_ratio(default_precompute if precompute_ratio is None else precompute_ratio,
+                                      default_precompute)
         precompute_at = 0
         if strategy == "precompute":   # the clear layer is off, so it never runs before the Swap Point
             if swap_cap > 0:
@@ -328,7 +329,6 @@ def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     return sum(_estimate_message(m) for m in messages)
 
 
-IMAGE_TOKEN_ESTIMATE = 1024   # 每張圖固定估這麼多 token；base64 字元數跟模型實際算的圖片 token 無關
 IMAGE_OMITTED_MARKER = "[image omitted from earlier turn]"
 
 
@@ -361,7 +361,7 @@ def _estimate_message(message: dict[str, Any]) -> int:
     n = image_count(content)
     if n and isinstance(content, list):
         rest = [p for p in content if not _is_image_part(p)]
-        return estimate_text(json.dumps({**message, "content": rest}, ensure_ascii=False)) + 4 + n * IMAGE_TOKEN_ESTIMATE
+        return estimate_text(json.dumps({**message, "content": rest}, ensure_ascii=False)) + 4 + n * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE")
     return estimate_text(json.dumps(message, ensure_ascii=False)) + 4
 
 
@@ -417,7 +417,6 @@ def _result_names(messages: list[dict[str, Any]]) -> dict[int, str]:
 _READ_ROW = re.compile(r"^ *(\d+)\t(.*)$", re.M)
 READ_CLEARED_NOTE = ("已讀過並清除以節省上下文；請直接依既有資訊繼續，僅在確實需要特定片段時用 Grep 或小範圍 Read(offset/limit) 查詢，"
                      "勿重複整檔重讀")
-READ_DIGEST_CHARS = COMPACT_READ_DIGEST_CHARS
 
 
 def _result_calls(messages: list[dict[str, Any]], *, include_all_args: bool = False) -> dict[int, tuple[str, dict[str, Any]]]:
@@ -436,7 +435,7 @@ def _result_calls(messages: list[dict[str, Any]], *, include_all_args: bool = Fa
 
 
 def read_cleared_placeholder(args: dict[str, Any], content: str, brief: bool = False) -> str:
-    """清掉的 Read 輸出：留下讀了哪個檔、哪幾行與第一行的開頭（合計不超過 READ_DIGEST_CHARS 字），並明說不要整檔重讀。
+    """清掉的 Read 輸出：留下讀了哪個檔、哪幾行與第一行的開頭（合計不超過 COMPACT_READ_DIGEST_CHARS 字），並明說不要整檔重讀。
     brief：原輸出很短、完整說明反而更貴時，只留檔名與行號。"""
     rows = _READ_ROW.findall(content)
     path = str(args.get("file_path") or "?")
@@ -447,12 +446,13 @@ def read_cleared_placeholder(args: dict[str, Any], content: str, brief: bool = F
         span = f"offset={args.get('offset') or 1} limit={args.get('limit') or 'default'}"
         first = " ".join(content.split())
     digest = f"{path} {span}"
+    limit = int_constant("COMPACT_READ_DIGEST_CHARS")
     if brief:
-        return f"{_CLEARED_HEAD}；已讀過 {digest[:READ_DIGEST_CHARS]}]"
-    room = READ_DIGEST_CHARS - len(digest) - 3
+        return f"{_CLEARED_HEAD}；已讀過 {digest[:limit]}]"
+    room = limit - len(digest) - 3
     if room > 10 and first:
         digest += f"：{first[:room]}"
-    return f"{_CLEARED_HEAD}；{digest[:READ_DIGEST_CHARS]}；{READ_CLEARED_NOTE}]"
+    return f"{_CLEARED_HEAD}；{digest[:limit]}；{READ_CLEARED_NOTE}]"
 
 
 def _unread_results(messages: list[dict[str, Any]]) -> list[int]:
@@ -479,14 +479,14 @@ def clear_old_tool_outputs(messages: list[dict[str, Any]], keep: int,
             if name in protect:
                 continue
             text = _list_text(content)
-            if len(text) > COMPACT_MIN_CLEAR_CONTENT_CHARS:
+            if len(text) > int_constant("COMPACT_MIN_CLEAR_CONTENT_CHARS"):
                 placeholder = (read_cleared_placeholder(args, text, brief=True) if name == "Read"
                                else cleared_placeholder(path_for(call_id) if path_for is not None and call_id else ""))
                 text = placeholder if len(placeholder) < len(text) else text
             messages[i] = {**messages[i], "content": _with_image_markers(text, images)}
             cleared.append(call_id)
             continue
-        if not isinstance(content, str) or is_cleared(content) or len(content) <= COMPACT_MIN_CLEAR_CONTENT_CHARS:
+        if not isinstance(content, str) or is_cleared(content) or len(content) <= int_constant("COMPACT_MIN_CLEAR_CONTENT_CHARS"):
             continue
         if name in protect:
             continue
@@ -508,8 +508,6 @@ def is_context_overflow(exc: BaseException) -> bool:
     msg = str(exc).lower()
     return any(k in msg for k in OVERFLOW_MARKERS) and ("token" in msg or "context" in msg or "length" in msg)
 
-
-SUMMARY_OUTPUT_BUDGET = COMPACT_SUMMARY_OUTPUT_BUDGET   # 沿用主對話前綴送摘要請求時，視窗裡要留給摘要本身的 token
 
 _NO_TOOL_NOTE = "This request lists the same tools as the conversation only so the server can reuse its cache; call no tool."
 
@@ -644,11 +642,10 @@ def select_recent_tail(messages: list[dict[str, Any]], keep_turns: int, max_toke
     return [] if start is None else [dict(m) for m in messages[start:]]
 
 
-SHRINK_HEAD_CHARS = COMPACT_SHRINK_HEAD_CHARS
-SHRINK_TAIL_CHARS = COMPACT_SHRINK_TAIL_CHARS
 
-
-def _shorten_text(text: str, head: int = SHRINK_HEAD_CHARS, tail: int = SHRINK_TAIL_CHARS) -> str:
+def _shorten_text(text: str, head: int | None = None, tail: int | None = None) -> str:
+    head = int_constant("COMPACT_SHRINK_HEAD_CHARS") if head is None else head
+    tail = int_constant("COMPACT_SHRINK_TAIL_CHARS") if tail is None else tail
     if len(text) <= head + tail + 100:
         return text
     cut = len(text) - head - tail
@@ -673,11 +670,12 @@ def fit_tool_results(messages: list[dict[str, Any]], max_tokens: int,
         return []
     start = max(i for i, m in enumerate(messages) if m.get("role") == "assistant")
     original = {i: str(without_images(messages[i]["content"])) for i in unread}
-    weight = {i: len(original[i]) + image_count(messages[i]["content"]) * IMAGE_TOKEN_ESTIMATE * 4 for i in unread}
+    weight = {i: len(original[i]) + image_count(messages[i]["content"]) * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE") * 4 for i in unread}
     paths = {i: path_for(str(messages[i].get("tool_call_id") or "")) if path_for is not None else "" for i in unread}
     names = _result_names(messages)
     shortened: list[str] = []
-    for head in (SHRINK_HEAD_CHARS, SHRINK_HEAD_CHARS // 4, SHRINK_HEAD_CHARS // 20, 0):
+    shrink_head = int_constant("COMPACT_SHRINK_HEAD_CHARS")
+    for head in (shrink_head, shrink_head // 4, shrink_head // 20, 0):
         for i in sorted(unread, key=lambda n: weight[n], reverse=True):
             if estimate_tokens(messages[start:]) <= max_tokens:
                 return shortened
@@ -693,9 +691,10 @@ def fit_tool_results(messages: list[dict[str, Any]], max_tokens: int,
     return shortened
 
 
-def shorten_message(message: dict[str, Any], head: int = SHRINK_HEAD_CHARS) -> dict[str, Any]:
+def shorten_message(message: dict[str, Any], head: int | None = None) -> dict[str, Any]:
     """過長的文字只留頭（head 字）尾（head/2 字）。工具呼叫的參數改成一段仍是合法 JSON 的說明
     （本機模型的 chat template 會解析它）。"""
+    head = int_constant("COMPACT_SHRINK_HEAD_CHARS") if head is None else head
     m = dict(message)
     if image_count(m.get("content")):   # 圖片換成一行說明；文字段落接成字串後照常截短
         m["content"] = without_images(m["content"])
@@ -725,7 +724,8 @@ def shrink_for_summary(messages: list[dict[str, Any]], max_tokens: int) -> list[
     start = next((i for i in starts if suffix[i] + note_cost <= max_tokens), starts[-1] if starts else 0)
     note = f"[較早的 {start} 則訊息太長，摘要時省略；完整內容在對話存檔]"
     rest = out[start:]
-    for head in (SHRINK_HEAD_CHARS // 4, SHRINK_HEAD_CHARS // 20):
+    shrink_head = int_constant("COMPACT_SHRINK_HEAD_CHARS")
+    for head in (shrink_head // 4, shrink_head // 20):
         if estimate_tokens(rest) + note_cost <= max_tokens:
             break
         rest = [shorten_message(m, head) for m in messages[start:]]

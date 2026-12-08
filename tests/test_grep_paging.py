@@ -14,10 +14,14 @@ from penna.runtime import events as ev
 from penna.runtime.loop import query
 from penna.tools.bash import JobManager
 from penna.tools.base import ToolContext
-from penna.tools.files import MAX_MATCHES, _glob, _grep
+from penna.tools.files import _glob, _grep
 
 from .agent_factory import make_agent, scoped_engine
 from .fake import FakeModel, call, text
+from penna.config.defaults import int_constant
+
+MAX_MATCHES = int_constant("GLOB_MAX_MATCHES")
+
 
 NOTE = re.compile(r"\n?\.\.\. \((\d+) more matches; continue with offset=(\d+)\)\Z")
 

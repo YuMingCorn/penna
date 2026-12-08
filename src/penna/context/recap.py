@@ -12,13 +12,14 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequen
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..config.defaults import int_constant
+
 # 讀完模型串流、回傳文字的函式（cli 層傳 runtime.events.stream_text 進來；context 層不往上 import runtime）
 ReadText = Callable[[AsyncIterator[Any]], Awaitable[str]]
 
 RECAP_TITLE = "對話摘要（Recap）"
 SECTIONS = ("目標與主題", "已完成的動作", "決策與修改的檔案", "未完成任務", "下一步")
 MUTATING_TOOLS = frozenset({"Write", "Edit", "DocumentWrite", "SpreadsheetUpdate", "NotebookEdit"})
-TRANSCRIPT_BUDGET = 48_000          # 給模型的對話稿上限（字元）；超過時保留開頭的目標，其餘只留最新的部分
 _OPEN = ("in_progress", "needs_attention", "blocked", "pending")
 
 SYSTEM_PROMPT = (
@@ -113,8 +114,10 @@ def gather(messages: Sequence[dict[str, Any]], tasks: Iterable[Any] = (), focus:
     )
 
 
-def transcript(messages: Sequence[dict[str, Any]], budget: int = TRANSCRIPT_BUDGET) -> str:
-    """把對話壓成純文字稿（不送 tool_calls 結構，哪個供應商都能讀）；太長時保留第一則使用者訊息與最新的部分。"""
+def transcript(messages: Sequence[dict[str, Any]], budget: int | None = None) -> str:
+    """把對話壓成純文字稿（不送 tool_calls 結構，哪個供應商都能讀）；太長時保留第一則使用者訊息與最新的部分。
+    budget 沒給時用 RECAP_TRANSCRIPT_BUDGET（字元）。"""
+    budget = int_constant("RECAP_TRANSCRIPT_BUDGET") if budget is None else budget
     rows: list[str] = []
     names: dict[str, str] = {}
     for m in messages:

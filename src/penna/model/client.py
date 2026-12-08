@@ -11,7 +11,7 @@ from typing import Any, AsyncIterator, NamedTuple, Protocol
 
 import httpx
 
-from ..context.config import DEFAULT_CONTEXT_TOKENS, FALLBACK_MODEL, mask_url_password, scrub_error_text
+from ..context.config import FALLBACK_MODEL, mask_url_password, scrub_error_text
 from ..runtime.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta,
                               ToolCallStart, Usage)
 from ..model.dialect import (AUTO, DIALECTS, EngineDialect, EngineProbe, ProbeSource, WindowFact,
@@ -20,7 +20,8 @@ from ..model.dialect import (AUTO, DIALECTS, EngineDialect, EngineProbe, ProbeSo
 from ..model.endpoint import Endpoint, ResizableSemaphore
 from ..model.repetition import Channel, RepetitionAlert, RepetitionConfig, RepetitionDetector
 from ..model.sampling import Sampling
-from ..runtime.limits import IO_FANOUT, bounded_gather, settle
+from ..config.defaults import float_constant, int_constant
+from ..runtime.limits import bounded_gather, settle
 from ..model.thinking import ThinkSplitter
 from ..utils.json_text import loads_untrusted
 
@@ -69,10 +70,8 @@ def explain_model_error(e: Exception, base_url: str = "") -> str:
     return f"{why}\n技術細節：{type(e).__name__}: {scrub_error_text(str(e))}"
 
 
-_TIMEOUT = httpx.Timeout(600.0, connect=10.0)
 _RATE_LIMIT_BACKOFF = (4.0, 8.0, 16.0, 30.0)
 _TRANSIENT_STATUS = frozenset({408, 409, 500, 502, 503, 504})
-_TRANSIENT_RETRIES = 2
 
 
 def _error_message(resp: httpx.Response) -> str:
@@ -315,7 +314,7 @@ class OpenAIModel:
         self.endpoint.refresh()
         self.last_probe: EngineProbe | None = None
         self.window_setting: int | None = None
-        self.window_default = DEFAULT_CONTEXT_TOKENS
+        self.window_default = int_constant("DEFAULT_CONTEXT_WINDOW")
         self._last_healthy_probe: EngineProbe | None = None
         self._reprobe_pending = False
         self._reprobed = False
@@ -395,8 +394,8 @@ class OpenAIModel:
     @property
     def request_timeout(self) -> httpx.Timeout:
         if self.timeout_s and self.timeout_s > 0:
-            return httpx.Timeout(self.timeout_s, connect=_TIMEOUT.connect)
-        return _TIMEOUT
+            return httpx.Timeout(self.timeout_s, connect=float_constant("MODEL_CONNECT_TIMEOUT_S"))
+        return httpx.Timeout(float_constant("MODEL_REQUEST_TIMEOUT_S"), connect=float_constant("MODEL_CONNECT_TIMEOUT_S"))
 
     @property
     def http(self) -> httpx.AsyncClient:
@@ -469,7 +468,7 @@ class OpenAIModel:
         paths = native_paths([self.engine] if fixed else None)
         async with httpx.AsyncClient(headers={"Authorization": f"Bearer {self.api_key}"},
                                      transport=self.transport, timeout=max(0.5, timeout)) as c:
-            results = await bounded_gather(IO_FANOUT, [partial(fetch, c, p) for p in ["/v1/models", *paths]])
+            results = await bounded_gather(int_constant("IO_FANOUT"), [partial(fetch, c, p) for p in ["/v1/models", *paths]])
             (_, listing, _), *rest = results
             native = {p: body for p, (ok, body, _) in zip(paths, rest) if ok}
             any_ok = any(ok for ok, _, _ in results)
@@ -596,7 +595,7 @@ class OpenAIModel:
             try:
                 resp = await self.http.send(self.http.build_request("POST", url, json=body), stream=True)
             except httpx.TransportError:
-                if transient >= _TRANSIENT_RETRIES:
+                if transient >= int_constant("MODEL_TRANSIENT_RETRIES"):
                     raise
                 transient += 1
                 await asyncio.sleep(0.5 * transient)
@@ -634,7 +633,7 @@ class OpenAIModel:
                     wait = max(wait, min(float(resp.headers.get("retry-after", "")), 60.0))
                 except ValueError:
                     pass
-            elif status in _TRANSIENT_STATUS and transient < _TRANSIENT_RETRIES:
+            elif status in _TRANSIENT_STATUS and transient < int_constant("MODEL_TRANSIENT_RETRIES"):
                 transient += 1
                 wait = 0.5 * transient
             else:

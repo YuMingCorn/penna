@@ -9,7 +9,6 @@ import httpx
 import pytest
 
 from penna.context.compact import CompactionConfig
-from penna.context.config import DEFAULT_CONTEXT_TOKENS
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelPool
 from penna.runtime import events as ev
@@ -17,6 +16,10 @@ from penna.runtime.loop import query
 
 from .test_window_fact import MODEL, URL, FakeOllama
 from .agent_factory import make_agent
+from penna.config.defaults import int_constant
+
+DEFAULT_CONTEXT_TOKENS = int_constant("DEFAULT_CONTEXT_WINDOW")
+
 
 
 @pytest.fixture(autouse=True)

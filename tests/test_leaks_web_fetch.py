@@ -3,6 +3,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from penna.config import defaults
 from penna.tools import web
 from penna.tools.base import ToolContext
 from penna.tools.bash import JobManager
@@ -28,7 +29,7 @@ def _ctx(tmp_path) -> ToolContext:
 
 @pytest.mark.asyncio
 async def test_fetch_stops_reading_a_huge_response_at_the_byte_limit(tmp_path, monkeypatch):
-    monkeypatch.setattr(web, "WEB_FETCH_MAX_BYTES", 10 * CHUNK)
+    monkeypatch.setitem(defaults._overrides, "WEB_FETCH_MAX_BYTES", 10 * CHUNK)
     produced = 0
 
     async def endless():
@@ -47,7 +48,7 @@ async def test_fetch_stops_reading_a_huge_response_at_the_byte_limit(tmp_path, m
 
 @pytest.mark.asyncio
 async def test_the_model_sees_the_byte_limit_note_when_the_text_is_also_cut_to_max_chars(tmp_path, monkeypatch):
-    monkeypatch.setattr(web, "WEB_FETCH_MAX_BYTES", 10 * CHUNK)
+    monkeypatch.setitem(defaults._overrides, "WEB_FETCH_MAX_BYTES", 10 * CHUNK)
 
     async def endless():
         for _ in range(1_000):
@@ -63,7 +64,7 @@ async def test_the_model_sees_the_byte_limit_note_when_the_text_is_also_cut_to_m
 
 @pytest.mark.asyncio
 async def test_a_response_exactly_at_the_byte_limit_has_no_note(tmp_path, monkeypatch):
-    monkeypatch.setattr(web, "WEB_FETCH_MAX_BYTES", 10 * CHUNK)
+    monkeypatch.setitem(defaults._overrides, "WEB_FETCH_MAX_BYTES", 10 * CHUNK)
     _serve(monkeypatch, lambda request: httpx.Response(200, headers={"content-type": "text/plain"}, content=b"y" * (10 * CHUNK)))
     out = await WEB_FETCH.run({"url": "https://example.test/exact", "max_chars": 1_000_000}, _ctx(tmp_path))
     assert "stopped reading" not in out.content

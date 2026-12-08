@@ -31,6 +31,7 @@ from prompt_toolkit.shortcuts import print_formatted_text
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
 
+from ..config.defaults import int_constant
 from ..utils.humanize import format_duration
 from . import keymap as _keymap
 from .history import mask_command_secrets
@@ -92,9 +93,6 @@ SHORTCUTS: tuple[tuple[str, str], ...] = (
 )
 _INTERRUPTIBLE = frozenset({Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER})   # 這些焦點下 Esc 會中斷請求
 # 貼上超過這麼多行或字，輸入框裡收合成一行「[貼上的文字 #N，共 L 行]」，送出時換回原文
-PASTE_COLLAPSE_LINES = 10
-PASTE_COLLAPSE_CHARS = 1000
-PASTE_KEEP = 20                 # 最多記住幾段收合的貼上（↑ 收回排隊的訊息時再收合、送出時換回原文）
 # 第二次按下才生效的時限（秒）：離開要按兩次免得誤觸；Ctrl-X Ctrl-S 拆成兩次按鍵，因為 timeoutlen 只有 50 ms
 SECOND_PRESS_S = {"c-c": 2.0, "c-d": 0.8, "escape": 0.8, "c-x": 1.5}
 CHOICE_PLACEHOLDER = "(type something)"
@@ -898,13 +896,13 @@ class FullScreen:
     def _collapse_paste(self, text: str) -> str:
         """長的貼上換成一行標記並記住原文；短的照原樣。"""
         lines = text.count("\n") + (not text.endswith("\n"))      # 結尾的換行不多算一行
-        if lines <= PASTE_COLLAPSE_LINES and len(text) <= PASTE_COLLAPSE_CHARS:
+        if lines <= int_constant("PASTE_COLLAPSE_LINES") and len(text) <= int_constant("PASTE_COLLAPSE_CHARS"):
             return text
         self._paste_count += 1
         size = f"共 {lines:,} 行" if lines > 1 else f"共 {len(text):,} 字"
         mark = f"[貼上的文字 #{self._paste_count}，{size}]"
         self._pastes[mark] = text
-        while len(self._pastes) > PASTE_KEEP:
+        while len(self._pastes) > int_constant("PASTE_KEEP"):
             del self._pastes[next(iter(self._pastes))]
         return mark
 

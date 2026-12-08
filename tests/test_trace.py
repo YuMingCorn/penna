@@ -13,10 +13,14 @@ from penna.runtime import events as ev
 from penna.runtime.loop import query
 from penna.context.config import traces_root
 from penna.runtime.trace import Trace, _platform_label
-from penna.tools.base import MAX_OUTPUT, Tool, ToolOutput, limit_output, obj
+from penna.tools.base import Tool, ToolOutput, limit_output, obj
 
 from .fake import FakeModel, call, text
 from .agent_factory import make_agent, scoped_engine
+from penna.config.defaults import int_constant
+
+MAX_OUTPUT = int_constant("TOOL_MAX_OUTPUT")
+
 
 BIG = "".join(f"line {i:05d}\n" for i in range(10_000))          # 110k 字，開頭與結尾都可辨認
 TAIL_MARK = "FAILED tests/test_x.py::test_y - AssertionError"

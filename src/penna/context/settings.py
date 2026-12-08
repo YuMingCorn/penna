@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+from ..config.defaults import CONSTANTS
 from ..permission.modes import MODE_ALIASES, UNPROMPTED_MODES
 from ..permission.rules import parse_rule
 from ..utils.file_lock import file_lock
@@ -70,6 +71,8 @@ class Settings:
     config_scopes: dict[str, str] = field(default_factory=dict)
     skipped: list[RiskItem] = field(default_factory=list)
     auto_memory_directory: str = ""
+    constants: dict[str, int | float] = field(default_factory=dict)         # Operational Constant 的生效覆寫值
+    constant_scopes: dict[str, str] = field(default_factory=dict)           # 每個覆寫值來自哪一層
 
     def saved_value(self, key: str) -> Any:
         if key == "permission_mode" and self.default_mode:
@@ -121,6 +124,26 @@ def _merge_mcp_servers(s: Settings, raw: Any) -> None:
         for sname, scfg in raw.items():
             if isinstance(scfg, dict):
                 s.mcp_servers[str(sname).strip()] = dict(scfg)
+
+
+def _read_constants_block(s: Settings, block: Any, path: Path, scope: str) -> None:
+    """constants 區塊：每個鍵驗證型別與上下限；不合格的略過並記警告，生效值維持較低層（或內建預設）。"""
+    if block is None:
+        return
+    if not isinstance(block, dict):
+        s.errors.append(f"{path}: constants 區塊必須是物件")
+        return
+    for name, raw in block.items():
+        spec = CONSTANTS.get(name)
+        if spec is None:
+            s.errors.append(f"{path}: 未知常數 {name}")
+            continue
+        try:
+            s.constants[name] = spec.parse(raw)
+        except ValueError as e:
+            s.errors.append(f"{path}: constants.{e}；已忽略")
+            continue
+        s.constant_scopes[name] = scope
 
 
 def _read_memory_directory(s: Settings, raw: Any, path: Path, scope: str) -> None:
@@ -367,9 +390,14 @@ def load_settings(workdir: Path, home: Path | None = None, restrict_project: boo
             if not isinstance(data, dict):
                 raise SettingsFormatError("設定檔必須是 JSON 物件")
             skipped: list[RiskItem] = []
+            raw_constants = data.get("constants")
             if restrict_project and scope in UNTRUSTED_SCOPES:
                 data, skipped = _strip_project_risks(data, path)
             _read_layer(s, data, path, scope, Path(workdir))
+            if restrict_project and scope == "project" and raw_constants is not None:
+                s.errors.append(f"{path}: 專案尚未受信任，constants 區塊已忽略")
+            else:
+                _read_constants_block(s, raw_constants, path, scope)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, SettingsFormatError, RecursionError) as e:
             if isinstance(e, RecursionError):
                 e = SettingsFormatError("JSON 巢狀層數太深")

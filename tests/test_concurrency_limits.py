@@ -26,6 +26,10 @@ from penna.tools.shell import collect, spawn_tree
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
+from penna.config.defaults import int_constant
+
+FALLBACK_TOKEN_BUDGET = int_constant("FALLBACK_TOKEN_BUDGET")
+
 
 Decide = Callable[[list[dict[str, Any]]], Awaitable[list[ev.Event]]]
 
@@ -498,7 +502,7 @@ async def test_each_request_gets_a_fresh_budget(tmp_path):
 
 
 def test_the_default_budget_follows_the_model_window_and_is_never_unlimited():
-    from penna.runtime.agent import FALLBACK_TOKEN_BUDGET, RunConfig, resolve_token_budget
+    from penna.runtime.agent import RunConfig, resolve_token_budget
 
     assert resolve_token_budget(RunConfig(), 32_000) == 3_200_000
     assert resolve_token_budget(RunConfig(), 0) == FALLBACK_TOKEN_BUDGET

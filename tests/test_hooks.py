@@ -15,16 +15,39 @@ from penna.context.session import Session
 from penna.context.settings import load_settings
 from penna.permission.engine import PermissionEngine
 from penna.runtime import events as ev
-from penna.runtime.hooks import (DEFAULT_TIMEOUT, EXECUTORS, HOOK_EVENTS, HOOK_TYPES, MAX_HOOKS_PER_EVENT,
-                                 PROMPT_HOOK_SYSTEM, PROMPT_TIMEOUT_CAP, TIMEOUT_CAP, CallFeedback, HookDispatcher,
-                                 HookOrigin, HookOutcome, HookResults, HookRun, HookSpec, StopVerdict, ToolGate,
-                                 ask_model, decision_outcome, hook_prompt, outcome_from_json, parse_outcome,
-                                 render_template)
+from penna.runtime.hooks import (
+    EXECUTORS,
+    HOOK_EVENTS,
+    HOOK_TYPES,
+    MAX_HOOKS_PER_EVENT,
+    PROMPT_HOOK_SYSTEM,
+    CallFeedback,
+    HookDispatcher,
+    HookOrigin,
+    HookOutcome,
+    HookResults,
+    HookRun,
+    HookSpec,
+    StopVerdict,
+    ToolGate,
+    ask_model,
+    decision_outcome,
+    hook_prompt,
+    outcome_from_json,
+    parse_outcome,
+    render_template,
+)
 from penna.runtime.loop import PermissionResult, query
 from penna.tools.shell import current_shell
 
 from .fake import FakeModel, call, text
 from .agent_factory import make_agent
+from penna.config.defaults import int_constant
+
+DEFAULT_TIMEOUT = int_constant("HOOK_DEFAULT_TIMEOUT_S")
+PROMPT_TIMEOUT_CAP = int_constant("HOOK_PROMPT_TIMEOUT_CAP_S")
+TIMEOUT_CAP = int_constant("HOOK_TIMEOUT_CAP_S")
+
 
 PY = sys.executable
 

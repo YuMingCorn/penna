@@ -8,13 +8,12 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Protocol
 
+from ..config.defaults import int_constant
 from .base import Tool, ToolContext, ToolOutput, obj, resolve_path, truncate
 from .web import url_host
 
 READ_ONLY_ACTIONS = {"read", "screenshot", "close"}
-TEXT_LIMIT = 20_000
 ELEMENT_LIMIT = 60
-NAV_TIMEOUT_MS = 30_000
 ACTION_TIMEOUT_MS = 10_000
 
 INSTALL_HINT = ("Browser 工具需要 Playwright：pip install playwright && python -m playwright install chromium"
@@ -104,7 +103,7 @@ class PlaywrightBackend:
 
     async def navigate(self, url: str) -> str:
         page = await self._ensure()
-        await page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
+        await page.goto(url, wait_until="domcontentloaded", timeout=int_constant("BROWSER_NAV_TIMEOUT_MS"))
         self.url = page.url
         return await page.title()
 
@@ -195,7 +194,7 @@ def browser_tool(session: BrowserSession) -> Tool:
                 title, text, elements = await b.read(args.get("selector") or None)
                 head = [f"URL: {b.url}", f"Title: {title}", ""]
                 tail = ["", "Interactive elements (kind  selector  text):", *elements] if elements else []
-                shown = "\n".join([*head, truncate(text.strip(), TEXT_LIMIT), *tail])
+                shown = "\n".join([*head, truncate(text.strip(), int_constant("BROWSER_TEXT_LIMIT")), *tail])
                 return ToolOutput(shown, untruncated="\n".join([*head, text.strip(), *tail]))
             if action in ("click", "type"):
                 sel = str(args.get("selector") or "")

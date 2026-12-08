@@ -14,17 +14,16 @@ from functools import partial
 from pathlib import Path
 from typing import Callable
 
-from .base import MAX_OUTPUT, Tool, ToolContext, ToolOutput, _async, _rel, is_secret_env_name, obj, resolve_path
-from .images import MAX_IMAGE_FILE_BYTES, extension_note, load_image, oversize_message, sniff_image_file
+from ..config.defaults import int_constant
+from .base import Tool, ToolContext, ToolOutput, _async, _rel, is_secret_env_name, obj, resolve_path
+from .images import extension_note, load_image, oversize_message, sniff_image_file
 from ..context.compact import estimate_text
 from .documents import (BINARY_DOCUMENTS, MAX_TEXT_FILE_BYTES, DocumentError, decode_text, document_lines,
                         document_suffix, looks_binary)
 from ..utils.temp_files import write_atomic
 
-MAX_MATCHES = 200
 
 
-READ_MAX_OUTPUT = MAX_OUTPUT
 READ_FOOTER_RESERVE = 400
 SYNTAX_CHECK_MAX_CHARS = 100_000
 
@@ -59,7 +58,7 @@ def _window_of(ctx: ToolContext) -> int:
 
 
 def _page(rows, total: int, start: int, note: str = "", token_budget: int = 0) -> str:
-    shown = _whole_lines(rows, READ_MAX_OUTPUT - READ_FOOTER_RESERVE, token_budget)
+    shown = _whole_lines(rows, int_constant("READ_MAX_OUTPUT") - READ_FOOTER_RESERVE, token_budget)
     body = "\n".join(shown) + note
     rest = total - (start + len(shown))
     if rest > 0:
@@ -98,7 +97,7 @@ def _read_image(p: Path, label: str) -> ToolOutput | str | None:
     if media is None:
         return None
     size = p.stat().st_size
-    if size > MAX_IMAGE_FILE_BYTES:
+    if size > int_constant("MAX_IMAGE_BYTES"):
         return oversize_message(label, size)
     image = load_image(p, media)
     if image is None:
@@ -157,13 +156,9 @@ def _read(args: dict, ctx: ToolContext) -> str | ToolOutput:
     seen["end"] = start + sum(1 for row in body.split("\n") if row[:6].strip().isdigit())
     if ledger is not None:
         ledger[key] = seen
-    if seen["repeats"] >= LOOP_BREAK_REPEATS:
+    if seen["repeats"] >= int_constant("READ_REPEAT_BREAK_REPEATS"):
         return _loop_breaker(body, args["file_path"])
     return body
-
-
-LOOP_BREAK_REPEATS = 2
-LOOP_BREAK_CHARS = 2_000
 
 
 def _mtime_ns(p: Path) -> int:
@@ -198,8 +193,9 @@ def _still_visible(ctx: ToolContext, body: str) -> bool:
 
 
 def _loop_breaker(body: str, file_path: str) -> str:
-    half = LOOP_BREAK_CHARS // 2
-    short = body if len(body) <= LOOP_BREAK_CHARS else f"{body[:half]}\n…\n{body[-half:]}"
+    limit = int_constant("READ_REPEAT_BREAK_CHARS")
+    half = limit // 2
+    short = body if len(body) <= limit else f"{body[:half]}\n…\n{body[-half:]}"
     return (f"[loop breaker: {file_path} was already read in full and cleared by compaction more than once; "
             "only a short excerpt is shown. Use Grep, or Read with a narrow offset/limit (at most 80 lines).]\n" + short)
 
@@ -273,7 +269,6 @@ def _remember_mtime(ctx: ToolContext, p: Path) -> None:
         pass
 
 
-DIFF_MAX_LINES = 40
 
 
 def _eol_of(text: str) -> str:
@@ -428,7 +423,8 @@ def _apply(text: str, spans: list[tuple[int, int, str]]) -> str:
     return "".join(parts)
 
 
-def _diff_snippet(before: str, after: str, label: str, max_lines: int = DIFF_MAX_LINES) -> str:
+def _diff_snippet(before: str, after: str, label: str, max_lines: int | None = None) -> str:
+    max_lines = int_constant("EDIT_DIFF_MAX_LINES") if max_lines is None else max_lines
     a, b = before.splitlines(), after.splitlines()
     m = min(len(a), len(b))
     p = 0
@@ -650,9 +646,10 @@ def _glob(args: dict, ctx: ToolContext) -> str:
             except OSError:
                 continue
     matches.sort(reverse=True)
-    shown = [_rel(ctx.workdir, Path(m)) for _, m in matches[:MAX_MATCHES]]
-    if len(matches) > MAX_MATCHES:
-        shown.append(f"... ({len(matches) - MAX_MATCHES} more; narrow the pattern)")
+    max_matches = int_constant("GLOB_MAX_MATCHES")
+    shown = [_rel(ctx.workdir, Path(m)) for _, m in matches[:max_matches]]
+    if len(matches) > max_matches:
+        shown.append(f"... ({len(matches) - max_matches} more; narrow the pattern)")
     if shown:
         return "\n".join(shown)
     named = sorted({p for p in rest if p in skip})
@@ -672,7 +669,7 @@ def _grep(args: dict, ctx: ToolContext) -> str:
     files_only, count = mode == "files_with_matches", mode == "count"
     context = max(0, min(int(args.get("context") or 0), 20)) if mode == "content" else 0
     raw_limit = args.get("head_limit")
-    limit = None if raw_limit is not None and int(raw_limit) == 0 else max(1, min(int(raw_limit or MAX_MATCHES), 2000))
+    limit = None if raw_limit is not None and int(raw_limit) == 0 else max(1, min(int(raw_limit or int_constant("GLOB_MAX_MATCHES")), 2000))
     skip = max(0, int(args.get("offset") or 0))
     denied = denied_reads(ctx)
     if _ripgrep_available(shutil.which) and denied is None:
@@ -799,7 +796,7 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
                   "offset": {"type": "integer", "description": "1-based line to start from."},
                   "limit": {"type": "integer", "description": "Max lines to return (default 2000)."}},
                  ["file_path"]),
-             _async(_read), kind="read", read_only=True, path_arg="file_path", max_output=READ_MAX_OUTPUT),
+             _async(_read), kind="read", read_only=True, path_arg="file_path", max_output_constant="READ_MAX_OUTPUT"),
         Tool("Write", "Create or overwrite a file with the given full content.",
              obj({"file_path": {"type": "string"}, "content": {"type": "string"}}, ["file_path", "content"]),
              _async(_write), kind="edit", path_arg="file_path"),
@@ -826,7 +823,7 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
                                   "description": "content (default): matching lines; files_with_matches: paths; "
                                                  "count: matches per file."},
                   "context": {"type": "integer", "description": "Lines of context around each match (content mode)."},
-                  "head_limit": {"type": "integer", "description": f"Max output lines (default {MAX_MATCHES}; 0 = no line "
+                  "head_limit": {"type": "integer", "description": "Max output lines (default 200, set by the GLOB_MAX_MATCHES constant; 0 = no line "
                                                                    "limit, the output size limit still applies)."},
                   "offset": {"type": "integer", "description": "Skip this many output lines first, to page through "
                                                                "results together with head_limit."},

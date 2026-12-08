@@ -7,16 +7,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Literal
 
+from ..config.defaults import float_constant, int_constant
 from ..context.config import ChildEnv
 from .images import ImageAttachment
 
 if TYPE_CHECKING:
     from ..runtime.agent import Agent
 
-MAX_OUTPUT = 30_000
 MCP_TOOL_PREFIX = "mcp__"
-MAX_TOOL_TIMEOUT = 3600.0
-DEFAULT_BACKGROUND_JOBS = 8
 RENDER_ARG_CHARS = 80
 RENDER_RESULT_CHARS = 120
 PRIMARY_ARGS = ("file_path", "path", "command", "pattern", "url", "query", "name", "description", "prompt")
@@ -47,7 +45,7 @@ class ToolContext:
     tool_name: str = ""
     aemit: Callable[[Any], Awaitable[None]] | None = None
     child_env: ChildEnv = field(default_factory=ChildEnv)
-    max_background_jobs: int = DEFAULT_BACKGROUND_JOBS
+    max_background_jobs: int = field(default_factory=lambda: int_constant("MAX_BACKGROUND_JOBS"))
     on_progress: Callable[[str, float | None], None] | None = None   # 由 executor 接上，送出 ToolProgress 事件
 
     def report_progress(self, message: str, percent: float | None = None) -> None:
@@ -89,7 +87,8 @@ class Tool:
     defer: bool = False
     needs: str | None = None
     needs_user: bool = False
-    max_output: int = MAX_OUTPUT
+    max_output: int = 0                       # 0 = 用 max_output_constant 指定的常數（執行時查詢）
+    max_output_constant: str = "TOOL_MAX_OUTPUT"
     render_call_fn: Callable[[dict], str] | None = None
     render_result_fn: Callable[["str | ToolOutput"], str | None] | None = None
     changes_files_fn: Callable[[dict, str], bool] | None = None
@@ -98,8 +97,13 @@ class Tool:
     example_args: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
-        if self.timeout_s is not None and not 0 < self.timeout_s <= MAX_TOOL_TIMEOUT:
-            raise ValueError(f"tool {self.name!r}: timeout_s must be in (0, {MAX_TOOL_TIMEOUT:g}], got {self.timeout_s}")
+        max_timeout = float_constant("MAX_TOOL_TIMEOUT")
+        if self.timeout_s is not None and not 0 < self.timeout_s <= max_timeout:
+            raise ValueError(f"tool {self.name!r}: timeout_s must be in (0, {max_timeout:g}], got {self.timeout_s}")
+
+    def output_limit(self) -> int:
+        """Character cap for this tool's output: an explicit `max_output`, else the live constant it names."""
+        return self.max_output or int_constant(self.max_output_constant)
 
     @property
     def is_mcp(self) -> bool:
@@ -195,13 +199,15 @@ def _async(fn):
     return run
 
 
-def truncate(text: str, limit: int = MAX_OUTPUT) -> str:
+def truncate(text: str, limit: int | None = None) -> str:
+    limit = int_constant("TOOL_MAX_OUTPUT") if limit is None else limit
     if len(text) <= limit:
         return text
     return text[:limit] + f"\n... (output truncated, {len(text) - limit} more chars)"
 
 
-def limit_output(text: str, limit: int = MAX_OUTPUT, full_path: str = "") -> str:
+def limit_output(text: str, limit: int | None = None, full_path: str = "") -> str:
+    limit = int_constant("TOOL_MAX_OUTPUT") if limit is None else limit
     if limit <= 0 or len(text) <= limit:
         return text
     head = limit * 2 // 3

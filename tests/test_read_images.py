@@ -14,9 +14,15 @@ from typing import Any
 import httpx
 import pytest
 
-from penna.context.compact import (IMAGE_OMITTED_MARKER, IMAGE_TOKEN_ESTIMATE, _estimate_message,
-                                   clear_old_tool_outputs, estimate_tokens, fit_tool_results,
-                                   progressive_hard_truncate, shorten_message)
+from penna.context.compact import (
+    IMAGE_OMITTED_MARKER,
+    _estimate_message,
+    clear_old_tool_outputs,
+    estimate_tokens,
+    fit_tool_results,
+    progressive_hard_truncate,
+    shorten_message,
+)
 from penna.context.session import Session
 from penna.model.client import TOOL_IMAGES_NOTE, OpenAIModel, split_tool_images
 from penna.model.providers.anthropic import AnthropicModel
@@ -28,10 +34,15 @@ from penna.tools import ToolContext
 from penna.tools.base import ToolOutput
 from penna.tools.bash import JobManager
 from penna.tools.files import _read, _still_visible
-from penna.tools.images import (MAX_IMAGE_FILE_BYTES, ImageAttachment, image_dimensions, sniff_image_type)
+from penna.tools.images import ImageAttachment, image_dimensions, sniff_image_type
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, chunk, sse_transport, text
+from penna.config.defaults import int_constant
+
+IMAGE_TOKEN_ESTIMATE = int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE")
+MAX_IMAGE_FILE_BYTES = int_constant("MAX_IMAGE_BYTES")
+
 
 
 # ---------- 測試圖片 ----------

@@ -11,10 +11,17 @@ import pytest
 
 from penna.context.config import Config
 from penna.context.config import PROJECT_KEY_MAX_CHARS as MAX_KEY_CHARS, sanitize_path_key
-from penna.context.memory import (INDEX_MAX_BYTES, INDEX_MAX_LINES, INDEX_TRUNCATED, MAX_HEADERS,
-                                  MemoryLayout, PathTraversalError, is_auto_memory_enabled,
-                                  load_index, memory_prompt_section, resolve_layout, scan_headers,
-                                  validate_memory_path)
+from penna.context.memory import (
+    INDEX_TRUNCATED,
+    MemoryLayout,
+    PathTraversalError,
+    is_auto_memory_enabled,
+    load_index,
+    memory_prompt_section,
+    resolve_layout,
+    scan_headers,
+    validate_memory_path,
+)
 from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.runtime import events as ev
@@ -23,6 +30,12 @@ from penna.runtime.loop import PermissionResult, query
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
 from .memory_helpers import keyword_pool, layout_at, make_dir_link, write_md
+from penna.config.defaults import int_constant
+
+INDEX_MAX_BYTES = int_constant("MEMORY_INDEX_MAX_BYTES")
+INDEX_MAX_LINES = int_constant("MEMORY_INDEX_MAX_LINES")
+MAX_HEADERS = int_constant("MEMORY_MAX_HEADERS")
+
 
 
 @pytest.fixture(autouse=True)

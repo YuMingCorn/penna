@@ -13,6 +13,10 @@ from penna.model.client import ModelHTTPError, OpenAIModel
 from penna.model.sampling import Sampling
 from penna.runtime import events as ev
 from tests.fake import chunk, sse_transport
+from penna.config.defaults import int_constant
+
+DEFAULT_CONTEXT_TOKENS = int_constant("DEFAULT_CONTEXT_WINDOW")
+
 
 DEPRECATED = "`temperature` is deprecated for this model."
 OPENAI = "Unsupported parameter: 'top_p' is not supported with this model."
@@ -114,7 +118,6 @@ async def test_the_notice_survives_when_the_retry_fails_for_another_reason():
 async def test_the_user_sees_the_notice_through_the_agent_loop_once(tmp_path, monkeypatch):
     """從頭到尾：loop 在下一輪開始時從模型池取走通知送出；只送一次，請求本身照常完成。"""
     from penna.context.compact import CompactionConfig
-    from penna.context.config import DEFAULT_CONTEXT_TOKENS
     from penna.model.pool import ModelPool
     from penna.runtime.loop import query
 

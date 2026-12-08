@@ -9,18 +9,7 @@ from typing import Any, cast
 
 import pytest
 
-from penna.config import (
-    COMPACT_HARD_RATIO,
-    COMPACT_MIN_REDUCTION_RATIO,
-    COMPACT_RESERVE_OUTPUT_TOKENS,
-    COMPACT_SOFT_RATIO,
-    DEFAULTS_REGISTRY,
-    DEFAULT_CONTEXT_WINDOW,
-    LOOP_GUARD_WINDOW_SIZE,
-    MAX_CONSECUTIVE_COMPACTIONS_WITHOUT_PROGRESS,
-    MAX_IDENTICAL_TOOL_CALLS,
-    export_defaults,
-)
+from penna.config import DEFAULTS_REGISTRY, export_defaults
 from penna.context.compact import (
     CompactionConfig,
     compute_compaction_thresholds,
@@ -36,6 +25,19 @@ from penna.tools.base import Tool, obj
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
+from penna.config.defaults import float_constant, int_constant
+
+COMPACT_HARD_RATIO = float_constant("COMPACT_HARD_RATIO")
+COMPACT_MIN_REDUCTION_RATIO = float_constant("COMPACT_MIN_REDUCTION_RATIO")
+COMPACT_RESERVE_OUTPUT_TOKENS = int_constant("COMPACT_RESERVE_OUTPUT_TOKENS")
+COMPACT_SOFT_RATIO = float_constant("COMPACT_SOFT_RATIO")
+DEFAULT_CONTEXT_WINDOW = int_constant("DEFAULT_CONTEXT_WINDOW")
+LOOP_GUARD_WINDOW_SIZE = int_constant("LOOP_GUARD_WINDOW_SIZE")
+MAX_COMPACTIONS_WITHOUT_MUTATION = int_constant("MAX_COMPACTIONS_WITHOUT_MUTATION")
+MAX_CONSECUTIVE_COMPACTIONS_WITHOUT_PROGRESS = int_constant("MAX_CONSECUTIVE_COMPACTIONS_WITHOUT_PROGRESS")
+MAX_IDENTICAL_TOOL_CALLS = int_constant("MAX_IDENTICAL_TOOL_CALLS")
+MAX_LOOP_INTERCEPTS = int_constant("MAX_LOOP_INTERCEPTS")
+
 
 
 def test_defaults_registry_and_export_are_complete_and_immutable():
@@ -279,7 +281,6 @@ def test_loop_guard_generic_mutation_clears_stale_window_entries():
 
 @pytest.mark.asyncio
 async def test_query_force_stops_repeated_identical_mutating_bash_with_exact_pairing(tmp_path):
-    from penna.config.defaults import MAX_LOOP_INTERCEPTS
     from penna.tools.base import ToolOutput
 
     runs = 0
@@ -307,7 +308,6 @@ async def test_query_force_stops_repeated_identical_mutating_bash_with_exact_pai
 
 
 def test_loop_guard_novel_reads_without_mutation_trip_compaction_thrashing():
-    from penna.config.defaults import MAX_COMPACTIONS_WITHOUT_MUTATION
 
     guard = LoopGuard()
     results = []
@@ -323,7 +323,6 @@ def test_loop_guard_novel_reads_without_mutation_trip_compaction_thrashing():
 
 @pytest.mark.asyncio
 async def test_turn_runner_read_only_compaction_cycles_merge_warning_and_force_stop(tmp_path):
-    from penna.config.defaults import MAX_COMPACTIONS_WITHOUT_MUTATION
 
     model = FakeModel(text("摘要"))
     agent = make_agent(tmp_path, model, compaction=CompactionConfig(clear_at=100, summarize_at=100, keep_recent_turns=0))

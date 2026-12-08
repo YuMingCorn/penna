@@ -13,10 +13,14 @@ from penna.runtime import events as ev
 from penna.runtime.loop import query
 from penna.tools.bash import JobManager
 from penna.tools.base import ToolContext
-from penna.tools.files import READ_MAX_OUTPUT, _read
+from penna.tools.files import _read
 
 from .agent_factory import make_agent, scoped_engine
 from .fake import FakeModel, call, text
+from penna.config.defaults import int_constant
+
+READ_MAX_OUTPUT = int_constant("READ_MAX_OUTPUT")
+
 
 CONTINUE = re.compile(r"\n\.\.\. \((\d+) more lines; continue with offset=(\d+)\)\Z")
 

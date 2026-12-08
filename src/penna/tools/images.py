@@ -9,7 +9,8 @@ import base64
 from dataclasses import dataclass
 from pathlib import Path
 
-MAX_IMAGE_FILE_BYTES = 5 * 1024 * 1024
+from ..config.defaults import int_constant
+
 SNIFF_BYTES = 32
 IMAGE_EXTENSIONS: dict[str, str] = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".jpe": "image/jpeg",
@@ -164,15 +165,16 @@ def extension_note(path: Path, media_type: str) -> str:
 
 
 def oversize_message(label: str, size: int) -> str:
+    limit = int_constant("MAX_IMAGE_BYTES")
     return (f"Error: {label} is an image of {size:,} bytes; Read attaches images up to "
-            f"{MAX_IMAGE_FILE_BYTES:,} bytes ({MAX_IMAGE_FILE_BYTES // (1024 * 1024)} MiB). "
+            f"{limit:,} bytes ({limit // (1024 * 1024)} MiB). "
             "Downscale or crop it first (for example with Bash), then Read the smaller copy.")
 
 
 def load_image(path: Path, media_type: str) -> ImageAttachment | None:
     """讀整個檔案並做成附件；讀不出寬高（標頭損壞、被截斷）就回 None。大小上限由呼叫端先用 st_size 檢查。"""
     data = path.read_bytes()
-    if len(data) > MAX_IMAGE_FILE_BYTES:      # 檢查後檔案又變大
+    if len(data) > int_constant("MAX_IMAGE_BYTES"):      # 檢查後檔案又變大
         return None
     width, height = image_dimensions(data, media_type)
     if width is None or height is None:

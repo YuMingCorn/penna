@@ -12,13 +12,17 @@ from rich.console import Console
 
 from penna.context.session import Session
 from penna.model.client import OpenAIModel
-from penna.model.pool import (BREAKER_COOLDOWN_S, BREAKER_FAILURES, FailoverModel, ModelNodeConfig, ModelPool,
-                              RoleRouting)
+from penna.model.pool import FailoverModel, ModelNodeConfig, ModelPool, RoleRouting
 from penna.runtime import events as ev
 from penna.runtime.loop import query
 
 from .fake import FakeModel, text
 from .agent_factory import make_agent
+from penna.config.defaults import float_constant, int_constant
+
+BREAKER_COOLDOWN_S = float_constant("MODEL_BREAKER_COOLDOWN_S")
+BREAKER_FAILURES = int_constant("MODEL_BREAKER_FAILURES")
+
 
 
 class Http400(RuntimeError):

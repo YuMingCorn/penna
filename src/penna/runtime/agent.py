@@ -11,18 +11,11 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from . import events as ev
-from .executor import DEFAULT_QUEUE_MAXSIZE
 from .gates import ExecutionGate
 from .hooks import HookDispatcher
-from .limits import IO_FANOUT, BudgetLedger, RunLimits, bounded_gather
+from .limits import BudgetLedger, RunLimits, bounded_gather
 from .usage import UsageTracker
-from ..config.defaults import (
-    CONVERGENCE_TURN_THRESHOLD,
-    DEFAULT_MAX_TURNS,
-    MAX_COMPLETION_GATE_RETRIES,
-    MAX_CONCURRENT_IN_PROGRESS_TASKS,
-    MAX_UNVERIFIED_TASKS,
-)
+from ..config.defaults import float_constant, int_constant
 from ..context.compact import CompactionConfig
 from ..context.precompute import Sidecar, SidecarState, write_sidecar_json
 from ..context.config import DEFAULT_LANGUAGE, ChildEnv
@@ -38,7 +31,7 @@ from ..task.runner import BackgroundTaskRunner
 from ..task.store import TaskStore
 from ..task.worktree import WorktreeManager
 from ..tools import ToolRegistry, apply_profile, default_tools
-from ..tools.base import DEFAULT_BACKGROUND_JOBS, MAX_TOOL_TIMEOUT, Tool
+from ..tools.base import Tool
 from ..tools.bash import JobManager
 from ..tools.browser import BrowserSession
 from ..tools.mcp import MCPManager
@@ -48,10 +41,6 @@ from ..utils.redact import redact
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
-DEFAULT_MAX_DEPTH = 3
-DEFAULT_TOOL_TIMEOUT_S = 120.0
-AUTO_BUDGET_WINDOW_MULTIPLE = 100
-FALLBACK_TOKEN_BUDGET = 5_000_000
 POSITIVE_LIMITS = ("max_turns", "max_depth", "repeat_failure_limit", "max_parallel_tools", "max_concurrent_subagents",
                    "max_total_subagents", "max_background_tasks", "max_background_jobs",
                    "max_concurrent_in_progress_tasks", "max_unverified_tasks")
@@ -83,28 +72,28 @@ def policy_of(f: Field[Any]) -> Inherit:
 class RunConfig:
     mode: str = _policy(Inherit.DERIVE, default="default")
     pre_plan_mode: str | None = _policy(Inherit.RESET, default=None)
-    max_turns: int = _policy(Inherit.DERIVE, default=DEFAULT_MAX_TURNS)
+    max_turns: int = _policy(Inherit.DERIVE, default_factory=lambda: int_constant("DEFAULT_MAX_TURNS"))
     max_stop_continuations: int = _policy(Inherit.INHERIT, default=3)
     compaction: CompactionConfig = _policy(Inherit.INHERIT, default_factory=CompactionConfig)
     language: str = _policy(Inherit.INHERIT, default=DEFAULT_LANGUAGE)
     profile: str = _policy(Inherit.INHERIT, default="coding")
     guards: Mapping[str, Any] = _policy(Inherit.INHERIT, default_factory=lambda: MappingProxyType({}))
     memory_select: bool = _policy(Inherit.INHERIT, default=True)
-    max_depth: int = _policy(Inherit.INHERIT, default=DEFAULT_MAX_DEPTH)
-    event_queue_maxsize: int = _policy(Inherit.INHERIT, default=DEFAULT_QUEUE_MAXSIZE)
+    max_depth: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("DEFAULT_MAX_DEPTH"))
+    event_queue_maxsize: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("EVENT_QUEUE_MAXSIZE"))
     token_budget: int | Literal["auto"] = _policy(Inherit.INHERIT, default="auto")
     repeat_failure_limit: int = _policy(Inherit.INHERIT, default=3)
-    tool_timeout_s: float = _policy(Inherit.INHERIT, default=DEFAULT_TOOL_TIMEOUT_S)
-    max_parallel_tools: int = _policy(Inherit.INHERIT, default=8)
-    max_concurrent_subagents: int = _policy(Inherit.INHERIT, default=4)
-    max_total_subagents: int = _policy(Inherit.INHERIT, default=16)
-    max_background_tasks: int = _policy(Inherit.INHERIT, default=8)
-    max_background_jobs: int = _policy(Inherit.INHERIT, default=DEFAULT_BACKGROUND_JOBS)
+    tool_timeout_s: float = _policy(Inherit.INHERIT, default_factory=lambda: min(float_constant("DEFAULT_TOOL_TIMEOUT_S"), float_constant("MAX_TOOL_TIMEOUT")))
+    max_parallel_tools: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("MAX_PARALLEL_TOOLS"))
+    max_concurrent_subagents: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("MAX_CONCURRENT_SUBAGENTS"))
+    max_total_subagents: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("MAX_TOTAL_SUBAGENTS"))
+    max_background_tasks: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("MAX_BACKGROUND_TASKS"))
+    max_background_jobs: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("MAX_BACKGROUND_JOBS"))
     execution_gates: bool = _policy(Inherit.INHERIT, default=True)
-    max_concurrent_in_progress_tasks: int = _policy(Inherit.INHERIT, default=MAX_CONCURRENT_IN_PROGRESS_TASKS)
-    max_unverified_tasks: int = _policy(Inherit.INHERIT, default=MAX_UNVERIFIED_TASKS)
-    convergence_turn_threshold: float = _policy(Inherit.INHERIT, default=CONVERGENCE_TURN_THRESHOLD)
-    max_completion_gate_retries: int = _policy(Inherit.INHERIT, default=MAX_COMPLETION_GATE_RETRIES)
+    max_concurrent_in_progress_tasks: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("MAX_CONCURRENT_IN_PROGRESS_TASKS"))
+    max_unverified_tasks: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("MAX_UNVERIFIED_TASKS"))
+    convergence_turn_threshold: float = _policy(Inherit.INHERIT, default_factory=lambda: float_constant("CONVERGENCE_TURN_THRESHOLD"))
+    max_completion_gate_retries: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("MAX_COMPLETION_GATE_RETRIES"))
 
     def __post_init__(self) -> None:
         if not isinstance(self.guards, MappingProxyType):
@@ -116,8 +105,9 @@ class RunConfig:
             raise ValueError(f"max_completion_gate_retries must be >= 0, got {self.max_completion_gate_retries}")
         if not 0.0 <= self.convergence_turn_threshold <= 1.0:
             raise ValueError(f"convergence_turn_threshold must be in [0.0, 1.0], got {self.convergence_turn_threshold}")
-        if not 0 < self.tool_timeout_s <= MAX_TOOL_TIMEOUT:
-            raise ValueError(f"tool_timeout_s must be in (0, {MAX_TOOL_TIMEOUT:g}], got {self.tool_timeout_s}")
+        max_timeout = float_constant("MAX_TOOL_TIMEOUT")
+        if not 0 < self.tool_timeout_s <= max_timeout:
+            raise ValueError(f"tool_timeout_s must be in (0, {max_timeout:g}], got {self.tool_timeout_s}")
         if self.token_budget != "auto" and self.token_budget < 1:
             raise ValueError(f"token_budget must be >= 1 or 'auto', got {self.token_budget}")
 
@@ -164,7 +154,7 @@ async def run_all_closers(closers: Iterable[Callable[[], Awaitable[None]]], time
             return failure
         return None
 
-    results = await bounded_gather(IO_FANOUT, [partial(guarded, c) for c in list(closers)])
+    results = await bounded_gather(int_constant("IO_FANOUT"), [partial(guarded, c) for c in list(closers)])
     failures = [r for r in results if isinstance(r, BaseException)]
     if failures:
         raise _most_urgent_failure(failures)
@@ -297,7 +287,9 @@ def derive(cls: type[D], current: D, derivations: Mapping[str, Derivation], pare
 def resolve_token_budget(config: RunConfig, window_tokens: int) -> int:
     if config.token_budget != "auto":
         return config.token_budget
-    return window_tokens * AUTO_BUDGET_WINDOW_MULTIPLE if window_tokens > 0 else FALLBACK_TOKEN_BUDGET
+    if window_tokens > 0:
+        return window_tokens * int_constant("AUTO_BUDGET_WINDOW_MULTIPLE")
+    return int_constant("FALLBACK_TOKEN_BUDGET")
 
 
 def new_run_limits(config: RunConfig, window_tokens: int) -> RunLimits:

@@ -16,10 +16,16 @@ from penna.context.config import Config
 from penna.context.settings import Settings
 from penna.model.client import ModelHTTPError
 from penna.model.dialect import EngineProbe
-from penna.model.pool import (BREAKER_COOLDOWN_S, BREAKER_FAILURES, RETRY_BACKOFF_S, STREAM_RETRIES, VALID_ROLES,
-                              CircuitBreaker, ModelNodeConfig, ModelPool, RoleRouting, resolve_api_key)
+from penna.model.pool import VALID_ROLES, CircuitBreaker, ModelNodeConfig, ModelPool, RoleRouting, resolve_api_key
 from penna.model.sampling import Sampling
 from penna.runtime import events as ev
+from penna.config.defaults import float_constant, int_constant
+
+BREAKER_COOLDOWN_S = float_constant("MODEL_BREAKER_COOLDOWN_S")
+BREAKER_FAILURES = int_constant("MODEL_BREAKER_FAILURES")
+RETRY_BACKOFF_S = float_constant("MODEL_RETRY_BACKOFF_S")
+STREAM_RETRIES = int_constant("MODEL_STREAM_RETRIES")
+
 
 PROPS = settings(max_examples=40, deadline=None, derandomize=True, database=None,
                  suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])

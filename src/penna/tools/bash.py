@@ -6,8 +6,9 @@ import itertools
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from ..config.defaults import float_constant, int_constant
 from ..utils.humanize import fmt_bytes
-from .base import DEFAULT_BACKGROUND_JOBS, Tool, ToolContext, ToolOutput, obj
+from .base import Tool, ToolContext, ToolOutput, obj
 from .shell import PIPE_CLOSE_GRACE_S, ProcessTree, collect, current_shell, decode, spawn, wait_exited
 
 SHUTDOWN_WAIT_SECONDS = 0.4
@@ -49,9 +50,6 @@ class JobNotice:
     tail: str
 
 
-BASH_MAX_TIMEOUT = 600
-BASH_TOOL_TIMEOUT = BASH_MAX_TIMEOUT + 2 * PIPE_CLOSE_GRACE_S + 30
-
 
 class JobLimitError(RuntimeError):
     ...
@@ -68,7 +66,8 @@ class JobManager:
         return sum(1 for j in self.jobs.values() if not j.done) + self._reserved_slots
 
     async def start(self, command: str, cwd, agent: str, env: dict[str, str], *,
-                    limit: int = DEFAULT_BACKGROUND_JOBS, wal: Callable[..., None] | None = None) -> Job:
+                    limit: int | None = None, wal: Callable[..., None] | None = None) -> Job:
+        limit = int_constant("MAX_BACKGROUND_JOBS") if limit is None else limit
         if self.live_count() >= limit:
             raise JobLimitError(f"{self.live_count()} background jobs are already running (limit {limit}); "
                                 "wait for one to finish or stop one with KillShell first")
@@ -188,7 +187,7 @@ async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
             return ToolOutput(f"Error: {e}", True)
         return ToolOutput(f"Started background job {job.id}. You will be notified when it finishes; "
                           f"use BashOutput(job_id=\"{job.id}\") to check output earlier.")
-    timeout = max(1, min(int(args.get("timeout") or 120), BASH_MAX_TIMEOUT))
+    timeout = max(1, min(int(args.get("timeout") or 120), int_constant("BASH_MAX_TIMEOUT")))
     proc, tree = await spawn(command, ctx.workdir, env=ctx.child_env.environ_without_secrets())
     res = await collect(proc, tree, timeout, on_progress=lambda n: ctx.report_progress(f"已讀取 {fmt_bytes(n)}"))
     output = decode(res.stdout).strip()
@@ -225,15 +224,17 @@ async def _kill_shell(args: dict, ctx: ToolContext) -> str:
 
 
 def bash_tools() -> list[Tool]:
+    bash_max = int_constant("BASH_MAX_TIMEOUT")      # 工具逾時在建立工具時定下來，所以 BASH_MAX_TIMEOUT 是 restart_bound
+    bash_tool_timeout = min(float_constant("MAX_TOOL_TIMEOUT"), bash_max + 2 * PIPE_CLOSE_GRACE_S + 30)
     return [
         Tool("Bash", f"Run a shell command in the workspace directory and return stdout+stderr. "
                      f"The shell is {current_shell().label}; use its syntax. "
                      "Set run_in_background=true for long-running commands (dev servers, long test suites); "
                      "processes a foreground command leaves running are stopped when it ends.",
              obj({"command": {"type": "string"},
-                  "timeout": {"type": "integer", "description": "Seconds before the command is killed (default 120, max 600)."},
+                  "timeout": {"type": "integer", "description": f"Seconds before the command is killed (default 120, max {bash_max})."},
                   "run_in_background": {"type": "boolean"}}, ["command"]),
-             _bash, kind="bash", timeout_s=BASH_TOOL_TIMEOUT),
+             _bash, kind="bash", timeout_s=bash_tool_timeout),
         Tool("BashOutput", "Read new output from a background job started with Bash run_in_background.",
              obj({"job_id": {"type": "string"}}, ["job_id"]),
              _bash_output, read_only=True, auto_allow=True, needs="Bash"),

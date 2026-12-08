@@ -19,13 +19,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from ..config.defaults import float_constant, int_constant
 from .json_text import dumps_utf8_safe
 from .redact import redact
 
 CATEGORIES = ("lifecycle", "path", "dataflow", "resource", "error")
 OBS_TYPE = "obs"
 _MAX_DEPTH = 6
-_MAX_CHAIN = 5
 
 
 def scrub(value: Any, depth: int = 0) -> Any:
@@ -123,7 +123,7 @@ class ObservabilityLog:
         chain: list[dict[str, str]] = []
         seen = {id(exc)}
         cur: BaseException | None = exc
-        while cur is not None and len(chain) < _MAX_CHAIN:
+        while cur is not None and len(chain) < int_constant("OBS_MAX_EXCEPTION_CHAIN"):
             nxt, relation = (cur.__cause__, "cause") if cur.__cause__ is not None else (
                 (None, "") if cur.__suppress_context__ else (cur.__context__, "context"))
             if nxt is None or id(nxt) in seen:
@@ -208,10 +208,10 @@ def sample_resources(active_children: int = 0, active_tasks: int = 0) -> Resourc
 @dataclass
 class ResourceMonitor:
     """在 window 筆連續樣本裡嚴格遞增、總增量達門檻，才算異常；持平或下降永遠不算。"""
-    window: int = 4
-    rss_growth_threshold_bytes: int = 64 * 1024 * 1024
-    handle_growth_threshold: int = 50
-    child_growth_threshold: int = 2
+    window: int = field(default_factory=lambda: int_constant("OBS_RESOURCE_WINDOW_SIZE"))
+    rss_growth_threshold_bytes: int = field(default_factory=lambda: int(float_constant("MEMORY_GROWTH_WARN_MB") * 1024 * 1024))
+    handle_growth_threshold: int = field(default_factory=lambda: int_constant("HANDLE_GROWTH_WARN_COUNT"))
+    child_growth_threshold: int = field(default_factory=lambda: int_constant("CHILD_PROC_GROWTH_WARN_COUNT"))
     samples: deque[ResourceSnapshot] = field(default_factory=deque)
 
     def observe(self, snap: ResourceSnapshot) -> tuple[list[str], int]:

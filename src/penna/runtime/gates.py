@@ -8,13 +8,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
-from ..config.defaults import (
-    CONVERGENCE_TURN_THRESHOLD,
-    DEFAULT_MAX_TURNS,
-    MAX_COMPLETION_GATE_RETRIES,
-    MAX_CONCURRENT_IN_PROGRESS_TASKS,
-    MAX_UNVERIFIED_TASKS,
-)
+from ..config.defaults import float_constant, int_constant
 from ..permission.bash_policy import (
     command_index,
     is_read_only_bash,
@@ -229,11 +223,19 @@ class ExecutionGate:
         self,
         *,
         enabled: bool = True,
-        max_concurrent_in_progress: int = MAX_CONCURRENT_IN_PROGRESS_TASKS,
-        max_unverified_tasks: int = MAX_UNVERIFIED_TASKS,
-        convergence_turn_threshold: float = CONVERGENCE_TURN_THRESHOLD,
-        max_completion_gate_retries: int = MAX_COMPLETION_GATE_RETRIES,
+        max_concurrent_in_progress: int | None = None,
+        max_unverified_tasks: int | None = None,
+        convergence_turn_threshold: float | None = None,
+        max_completion_gate_retries: int | None = None,
     ) -> None:
+        if max_concurrent_in_progress is None:
+            max_concurrent_in_progress = int_constant("MAX_CONCURRENT_IN_PROGRESS_TASKS")
+        if max_unverified_tasks is None:
+            max_unverified_tasks = int_constant("MAX_UNVERIFIED_TASKS")
+        if convergence_turn_threshold is None:
+            convergence_turn_threshold = float_constant("CONVERGENCE_TURN_THRESHOLD")
+        if max_completion_gate_retries is None:
+            max_completion_gate_retries = int_constant("MAX_COMPLETION_GATE_RETRIES")
         self.enabled = enabled
         self.max_concurrent_in_progress = max(1, max_concurrent_in_progress)
         self.max_unverified_tasks = max(1, max_unverified_tasks)
@@ -241,7 +243,7 @@ class ExecutionGate:
         self.max_completion_gate_retries = max(0, max_completion_gate_retries)
         self._step = 0
         self.current_turn = 0
-        self.max_turns = DEFAULT_MAX_TURNS
+        self.max_turns = int_constant("DEFAULT_MAX_TURNS")
         self._modified_files: dict[str, int] = {}
         self._verifications: list[VerificationRecord] = []
         self._last_passing_verification_step = 0

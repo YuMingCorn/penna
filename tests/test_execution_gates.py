@@ -10,12 +10,6 @@ import pytest
 from rich.console import Console
 
 from penna.cli.render import Renderer
-from penna.config.defaults import (
-    CONVERGENCE_TURN_THRESHOLD,
-    MAX_COMPLETION_GATE_RETRIES,
-    MAX_CONCURRENT_IN_PROGRESS_TASKS,
-    MAX_UNVERIFIED_TASKS,
-)
 from penna.context.config import traces_root
 from penna.context.session import Session
 from penna.runtime import events as ev
@@ -27,6 +21,13 @@ from penna.tools.base import Tool, ToolOutput, obj
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
+from penna.config.defaults import float_constant, int_constant
+
+CONVERGENCE_TURN_THRESHOLD = float_constant("CONVERGENCE_TURN_THRESHOLD")
+MAX_COMPLETION_GATE_RETRIES = int_constant("MAX_COMPLETION_GATE_RETRIES")
+MAX_CONCURRENT_IN_PROGRESS_TASKS = int_constant("MAX_CONCURRENT_IN_PROGRESS_TASKS")
+MAX_UNVERIFIED_TASKS = int_constant("MAX_UNVERIFIED_TASKS")
+
 
 
 def _make_gated_agent(

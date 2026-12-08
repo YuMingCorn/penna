@@ -18,10 +18,14 @@ from penna.model.dialect import WindowFact
 from penna.runtime import events as ev
 from penna.runtime.loop import _compact, _Tokens, query
 from penna.tools.base import ToolContext
-from penna.tools.files import LOOP_BREAK_CHARS, _read, read_token_budget
+from penna.tools.files import _read, read_token_budget
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
+from penna.config.defaults import int_constant
+
+LOOP_BREAK_CHARS = int_constant("READ_REPEAT_BREAK_CHARS")
+
 
 WINDOWS = (65_536, 131_072, 256_000)
 PROFILES = {"local": (64_000, 100_000), "frontier": (0, 0)}

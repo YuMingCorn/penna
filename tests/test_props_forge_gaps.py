@@ -20,7 +20,6 @@ from hypothesis import strategies as st
 
 from penna.context import memory as memory_mod
 from penna.context.compact import (
-    SUMMARY_OUTPUT_BUDGET,
     SUMMARY_PROMPT,
     CompactionConfig,
     clear_old_tool_outputs,
@@ -33,7 +32,6 @@ from penna.context.compact import (
 )
 from penna.context.memory import (
     INDEX_NAME,
-    RECALL_MAX_CHARS,
     RECALL_MIN_CUT_CHARS,
     TEAM_DIR_NAME,
     MemoryHeader,
@@ -70,6 +68,12 @@ from penna.tools.tasks import task_tools
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
+from penna.config import defaults
+from penna.config.defaults import int_constant
+
+RECALL_MAX_CHARS = int_constant("MEMORY_RECALL_MAX_CHARS")
+SUMMARY_OUTPUT_BUDGET = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET")
+
 
 PROPS = settings(
     max_examples=60,
@@ -1545,7 +1549,7 @@ def test_inv6_memory_recall_budget_spent_forces_path_only_and_obeys_cap(
                 )
             )
 
-        with mock.patch.object(memory_mod, "RECALL_MAX_CHARS", budget):
+        with mock.patch.dict(defaults._overrides, {"MEMORY_RECALL_MAX_CHARS": budget}):
             rendered = render_selected_memories(headers, layout)
 
         if not rendered:

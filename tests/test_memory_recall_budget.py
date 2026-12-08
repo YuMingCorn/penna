@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pytest
 
+from penna.config.defaults import int_constant
 from penna.context import memory as memory_mod
 from penna.context.memory import render_selected_memories, scan_headers
 from penna.context.project import ProjectContext
@@ -25,7 +26,7 @@ OLD_LINE = "以下是與這次輸入相關的記憶全文；與目前的使用�
 
 
 def _budget() -> int:
-    return memory_mod.RECALL_MAX_CHARS
+    return int_constant("MEMORY_RECALL_MAX_CHARS")
 
 
 def _headers(tmp_path, bodies: dict[str, str]):

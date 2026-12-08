@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from ..config.defaults import int_constant
 from ..runtime import events as ev
 from ..runtime.trace import traced_when_in_judge_scope
 from ..tools.base import Tool
@@ -20,9 +21,6 @@ ASK <short reason>     -- you cannot tell; a human should decide
 Be conservative: when in doubt answer ASK. Never answer ALLOW just because the agent seems to need it."""
 
 VERDICT_RX = re.compile(r"\b(ALLOW|DENY|ASK)\b", re.I)
-MAX_ARG_CHARS = 2000
-MAX_CONTEXT_MSGS = 8
-MAX_CONTEXT_CHARS = 1200
 
 
 def _clip(text: str, limit: int) -> str:
@@ -32,9 +30,9 @@ def _clip(text: str, limit: int) -> str:
 
 def _args_text(args: dict[str, Any]) -> str:
     try:
-        return _clip(json.dumps(args, ensure_ascii=False), MAX_ARG_CHARS)
+        return _clip(json.dumps(args, ensure_ascii=False), int_constant("CLASSIFIER_MAX_ARG_CHARS"))
     except (TypeError, ValueError):
-        return _clip(str(args), MAX_ARG_CHARS)
+        return _clip(str(args), int_constant("CLASSIFIER_MAX_ARG_CHARS"))
 
 
 def context_window(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -43,11 +41,11 @@ def context_window(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         role = m.get("role")
         if role not in ("user", "assistant"):
             continue
-        content = _clip(m.get("content") or "", MAX_CONTEXT_CHARS).strip()
+        content = _clip(m.get("content") or "", int_constant("CLASSIFIER_MAX_CONTEXT_CHARS")).strip()
         if not content:
             continue
         out.append({"role": role, "content": content})
-        if len(out) >= MAX_CONTEXT_MSGS:
+        if len(out) >= int_constant("CLASSIFIER_MAX_CONTEXT_MSGS"):
             break
     out.reverse()
     return out

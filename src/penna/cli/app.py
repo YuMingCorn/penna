@@ -73,7 +73,8 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
 
     from ..context.config import (CONFIG_SPECS, LOCAL_PROVIDER, PROFILE_NAMES, PROFILE_REGISTRY, ChildEnv, Config,
                                   apply_config_overrides, apply_model_profile, env_explicit_profile_fields,
-                                  normalize_base_url)
+                                  env_workdir, normalize_base_url)
+    from ..config.defaults import set_constant_overrides
     from ..model.dialect import parse_engine
     from ..permission.modes import normalize_mode
 
@@ -89,10 +90,11 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
         loaded = load_env_fn()
     child_env.dotenv_names |= loaded.names | set(getattr(args, "dotenv_names", ()))
     project_env_names = loaded.project_dotenv_names | frozenset(getattr(args, "dotenv_project_names", ()))
+    workdir = Path(args.workdir).expanduser().resolve() if args.workdir else env_workdir()
+    settings = _attr("load_settings")(workdir, restrict_project=restricted)
+    set_constant_overrides(settings.constants)      # Config.from_env 的預設值要看得到覆寫，所以放在它之前
     cfg = Config.from_env()
-    if args.workdir:
-        cfg.workdir = Path(args.workdir).expanduser().resolve()
-    settings = _attr("load_settings")(cfg.workdir, restrict_project=restricted)
+    cfg.workdir = workdir
     if env_profile := os.environ.get("AGENT_PROFILE", "").strip():
         if env_profile.lower() not in PROFILE_NAMES:
             console.print(Text(f"AGENT_PROFILE={env_profile} 不是 {'、'.join(PROFILE_NAMES)} 之一，改用 coding",

@@ -13,7 +13,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from ..config.defaults import COMPACT_HARD_RATIO, COMPACT_SOFT_RATIO
+from ..config.defaults import float_constant, int_constant
 from ..runtime import events as ev
 from ..tools.ask_user import call_headers, result_summary
 from ..utils.humanize import format_duration
@@ -22,12 +22,8 @@ from .theme import current_theme
 from .tui_state import (Activity, AppState, AppStateStore, Card, RunningTool, ThinkingCard, ToolCard,
                         cancel_running, idle, put_card, toggle_expand_all)
 
-RESULT_PREVIEW_LINES = 4
-DIFF_PREVIEW_LINES = 16
-CARD_EXPANDED_LINES = 400
 THINKING_PUT_INTERVAL_S = 0.1
 UNPARSEABLE_ARGS_LABEL = "格式錯誤的參數"
-ARG_PREVIEW_CHARS = 80
 
 _GLYPH_FALLBACK = {
     "⏺": "*", "⎿": ">", "✻": "*", "✗": "x", "✓": "+", "✱": "*", "○": "o", "✉": "M",
@@ -97,9 +93,9 @@ def fmt_s(sec: float | None) -> str:
 
 
 def bar_style(ratio: float) -> str:
-    if ratio >= COMPACT_HARD_RATIO:
+    if ratio >= float_constant("COMPACT_HARD_RATIO"):
         return "red"
-    if ratio >= COMPACT_SOFT_RATIO:
+    if ratio >= float_constant("COMPACT_SOFT_RATIO"):
         return "yellow"
     return "green"
 
@@ -352,7 +348,8 @@ def fmt_args(args: dict) -> str:
     else:
         s = ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in args.items())
     s = s.replace("\n", "\\n")
-    return s if len(s) <= ARG_PREVIEW_CHARS else s[: ARG_PREVIEW_CHARS - 1] + "…"
+    limit = int_constant("ARG_PREVIEW_CHARS")
+    return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
 def classify_result(e: ev.ToolResult) -> tuple[str, bool]:
@@ -385,7 +382,9 @@ def result_rows(console: Console, lines: list[str], *, is_diff: bool, is_error: 
     return rows, more
 
 
-def is_cut(card: ToolCard, preview_lines: int = RESULT_PREVIEW_LINES, diff_lines: int = DIFF_PREVIEW_LINES) -> bool:
+def is_cut(card: ToolCard, preview_lines: int | None = None, diff_lines: int | None = None) -> bool:
+    preview_lines = int_constant("RESULT_PREVIEW_LINES") if preview_lines is None else preview_lines
+    diff_lines = int_constant("DIFF_PREVIEW_LINES") if diff_lines is None else diff_lines
     if card.state not in ("success", "error"):
         return False
     return len(output_lines(card.content, card.is_diff)) > (diff_lines if card.is_diff else preview_lines)
@@ -395,8 +394,10 @@ CARD_STATE_STYLE = {"running": "yellow", "success": "green", "error": "red", "ca
 THINKING_STYLE = "#94a3b8 italic"
 
 
-def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines: int = RESULT_PREVIEW_LINES,
-              diff_lines: int = DIFF_PREVIEW_LINES) -> Text:
+def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines: int | None = None,
+              diff_lines: int | None = None) -> Text:
+    preview_lines = int_constant("RESULT_PREVIEW_LINES") if preview_lines is None else preview_lines
+    diff_lines = int_constant("DIFF_PREVIEW_LINES") if diff_lines is None else diff_lines
     t = tool_head(console, card.name, card.agent, card.args_summary, CARD_STATE_STYLE[card.state])
     if card.state in ("success", "error") and card.duration_s and card.duration_s > 0:
         t.append(f" ({fmt_s(card.duration_s)})", style="dim")
@@ -411,7 +412,7 @@ def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines
         cut = len(lines) > (diff_lines if card.is_diff else preview_lines)
         error = card.state == "error"
         if expanded and cut:
-            body, more = result_rows(console, lines, is_diff=card.is_diff, is_error=error, limit=CARD_EXPANDED_LINES,
+            body, more = result_rows(console, lines, is_diff=card.is_diff, is_error=error, limit=int_constant("CARD_EXPANDED_LINES"),
                                      chars=len(card.content), left_out="另 {n} 行未顯示", hint="（Ctrl+O 收合）")
             more = more or (f"    {glyph(console, '…')} 已全部展開（共 {fmt_n(len(card.content))} 字）（Ctrl+O 收合）", "dim")
         else:
@@ -438,14 +439,15 @@ def thinking_text(console: Console, card: ThinkingCard, expanded: bool) -> Text:
         return head(f"思考 {card.chars} 字（Ctrl+O 展開）")
     lines = card.text.strip().splitlines()
     t = head(f"思考 {card.chars} 字（Ctrl+O 收合）")
-    for ln in lines[:CARD_EXPANDED_LINES]:
+    cap = int_constant("CARD_EXPANDED_LINES")
+    for ln in lines[:cap]:
         t.append("\n  " + ln, style=THINKING_STYLE)
-    if len(lines) > CARD_EXPANDED_LINES:
-        t.append(f"\n  {glyph(console, '…')} 另 {len(lines) - CARD_EXPANDED_LINES} 行未顯示", style=THINKING_STYLE)
+    if len(lines) > cap:
+        t.append(f"\n  {glyph(console, '…')} 另 {len(lines) - cap} 行未顯示", style=THINKING_STYLE)
     return t
 
 
-def is_collapsible(card: Card, preview_lines: int = RESULT_PREVIEW_LINES, diff_lines: int = DIFF_PREVIEW_LINES) -> bool:
+def is_collapsible(card: Card, preview_lines: int | None = None, diff_lines: int | None = None) -> bool:
     if isinstance(card, ThinkingCard):
         return card.done and card.chars > 0
     return is_cut(card, preview_lines, diff_lines)
@@ -496,13 +498,13 @@ class Renderer:
                  status_fn: Callable[[], Text | None] | None = None,
                  on_event: Callable[[ev.Event], None] | None = None,
                  ui_store: AppStateStore | None = None,
-                 result_preview_lines: int = RESULT_PREVIEW_LINES,
-                 diff_preview_lines: int = DIFF_PREVIEW_LINES,
+                 result_preview_lines: int | None = None,
+                 diff_preview_lines: int | None = None,
                  clock: Callable[[], float] = time.monotonic):
         self.console = console or Console(highlight=False)
         self.thresholds_fn = thresholds_fn
-        self.result_preview_lines = result_preview_lines
-        self.diff_preview_lines = diff_preview_lines
+        self._result_preview_lines = result_preview_lines
+        self._diff_preview_lines = diff_preview_lines
         self._window = window
         self.context_fn = context_fn
         self.status_fn = status_fn
@@ -521,6 +523,14 @@ class Renderer:
         self._thinking_id: str | None = None
         self._thinking_put_at = 0.0
         self._clock = clock
+
+    @property
+    def result_preview_lines(self) -> int:
+        return int_constant("RESULT_PREVIEW_LINES") if self._result_preview_lines is None else self._result_preview_lines
+
+    @property
+    def diff_preview_lines(self) -> int:
+        return int_constant("DIFF_PREVIEW_LINES") if self._diff_preview_lines is None else self._diff_preview_lines
 
     @property
     def window(self) -> int:
