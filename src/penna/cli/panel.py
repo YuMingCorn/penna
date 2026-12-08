@@ -18,11 +18,14 @@ def _cwidth(text: str) -> int:
     return get_cwidth(text)
 
 Fragments = list[tuple[str, str]]
-TABS = ("Status", "Config", "Usage", "Stats")
-TAB_LABELS = {"Status": "狀態", "Config": "設定", "Usage": "用量", "Stats": "統計"}
+TABS = ("Status", "Config", "Usage", "Stats", "Constants")
+TAB_LABELS = {"Status": "狀態", "Config": "設定", "Usage": "用量", "Stats": "統計", "Constants": "常數"}
+SCOPE_CYCLE = ("user", "project", "local")
 HINT_VIEW = "←/→ 或 Tab 切換分頁 · ↑/↓ 捲動 · Esc 關閉"
 HINT_CONFIG = "↑/↓ 選擇 · Enter 修改（開關與選項直接切換）· ←/→ 切換分頁 · Esc 關閉"
 HINT_EDIT = "輸入新值後按 Enter 儲存 · Esc 取消 · 可選的設定留空＝清除"
+HINT_CONSTANTS = "↑/↓ 選擇 · Enter 修改 · / 篩選 · s 換範圍 · r 還原 · ←/→ 分頁 · Esc 關閉"
+HINT_FILTER = "輸入名稱或說明的關鍵字 · Enter 套用 · Esc 取消 · 留空＝清除篩選"
 HINT_PICK = "←/→ 或 ↑/↓ 選擇 · Enter 確定 · Esc 取消"
 DIM, MUTED = "fg:#6b7280", "fg:#9ca3af"
 
@@ -39,6 +42,26 @@ class ConfigRow:
     description: str = ""
     secret: bool = False
     hidden: str = ""        # 被蓋過、沒有生效的較低來源的值（空字串＝沒有）
+
+
+@dataclass(frozen=True)
+class ConstantRow:
+    """One Operational Constant as the Constants tab shows it. Every text is already formatted for display."""
+    name: str
+    group: str                  # 子系統名稱（分組標題）
+    shown: str                  # 檔案解析後生效的值
+    raw: str                    # 編輯欄預填的文字
+    source: str                 # Effective Source 的短標籤；有被蓋過的較低來源時尾端加 *
+    default: str
+    bounds: str
+    restart_bound: bool
+    description: str
+    kind: str = "int"
+    error: str = ""             # 檔案裡不合格的值為什麼不採用（空字串＝沒有）
+    hidden: str = ""            # 被蓋過、沒有生效的較低來源的值
+    pending: str = ""           # 執行中的值和檔案不同時的說明
+    minimum: str = ""
+    maximum: str = ""
 
 
 def rich_lines(renderables: list[RenderableType], width: int) -> list[Fragments]:
@@ -83,7 +106,9 @@ def fit(text: str, width: int) -> str:
 
 class SettingsPanel:
     def __init__(self, *, tab: str, views: dict[str, Callable[[int], list[Fragments]]],
-                 rows: Callable[[], list[ConfigRow]], on_set: Callable[[str, Any], tuple[bool, str]]) -> None:
+                 rows: Callable[[], list[ConfigRow]], on_set: Callable[[str, Any], tuple[bool, str]],
+                 constants: Callable[[], list[ConstantRow]] | None = None,
+                 on_constant: Callable[[str, str | None, str], tuple[bool, str]] | None = None) -> None:
         from prompt_toolkit.buffer import Buffer
 
         self.tab = tab if tab in TABS else "Config"
@@ -92,6 +117,13 @@ class SettingsPanel:
         self.on_set = on_set
         self.rows: list[ConfigRow] = rows()
         self.cursor = 0
+        self._constants_fn = constants
+        self.on_constant = on_constant
+        self.constant_rows: list[ConstantRow] = constants() if constants is not None else []
+        self.constant_cursor = 0
+        self.scope = SCOPE_CYCLE[0]         # 常數頁寫入的範圍
+        self.filter = ""                    # 常數頁的篩選字（名稱與說明）
+        self.filtering = False              # 編輯欄正在輸入篩選字（不是常數的值）
         self.offsets: dict[str, int] = {t: 0 for t in TABS}
         self.editing = False
         self.field = Buffer(multiline=False)
@@ -118,6 +150,8 @@ class SettingsPanel:
             self._switch(-1)
         elif self.tab == "Config":
             self._handle_config(key)
+        elif self.tab == "Constants":
+            self._handle_constants(key)
         else:
             step = {"up": -1, "down": 1, "pageup": -self._page, "pagedown": self._page,
                     "home": -10 ** 9, "end": 10 ** 9}.get(key)
@@ -137,6 +171,8 @@ class SettingsPanel:
             self.closed = True
         elif self.picking is None and text == " " and self.tab == "Config" and self.rows:
             self._activate(self.rows[self.cursor])
+        elif self.picking is None and self.tab == "Constants":
+            self._constants_text(text)
 
     def _switch(self, delta: int) -> None:
         self.tab = TABS[(TABS.index(self.tab) + delta) % len(TABS)]
@@ -186,6 +222,9 @@ class SettingsPanel:
         self.field.reset(Document(row.raw, len(row.raw)))
 
     def _handle_edit(self, key: str) -> None:
+        if self.tab == "Constants":
+            self._handle_constant_edit(key)
+            return
         row = self.rows[self.cursor]
         if key in ("escape", "c-c", "c-d"):
             self.editing = False
@@ -197,6 +236,91 @@ class SettingsPanel:
                 self.message = (MUTED, f"{row.key} 沒有修改（金鑰留空視為取消）")
             else:
                 self._commit(row.key, value)
+
+    # ---- Constants 分頁 ----
+
+    def visible_constants(self) -> list[ConstantRow]:
+        """The rows the filter lets through: the typed text (live while typing) against name and description."""
+        needle = (self.field.text if self.filtering else self.filter).strip().lower()
+        if not needle:
+            return self.constant_rows
+        return [r for r in self.constant_rows if needle in r.name.lower() or needle in r.description.lower()]
+
+    def _constant_row(self) -> ConstantRow | None:
+        rows = self.visible_constants()
+        if not rows:
+            return None
+        self.constant_cursor = min(self.constant_cursor, len(rows) - 1)
+        return rows[self.constant_cursor]
+
+    def _handle_constants(self, key: str) -> None:
+        n = len(self.visible_constants())
+        moves = {"up": -1, "down": 1, "pageup": -self._page, "pagedown": self._page}
+        if not n:
+            return
+        if key in moves:
+            self.constant_cursor = min(n - 1, max(0, self.constant_cursor + moves[key]))
+        elif key == "home":
+            self.constant_cursor = 0
+        elif key == "end":
+            self.constant_cursor = n - 1
+        elif key == "enter":
+            self._edit_constant()
+
+    def _constants_text(self, text: str) -> None:
+        if text == "/":
+            self.filtering = self.editing = True
+            self._set_field(self.filter)
+            self.message = None
+        elif text == "s":
+            self.scope = SCOPE_CYCLE[(SCOPE_CYCLE.index(self.scope) + 1) % len(SCOPE_CYCLE)]
+            self.message = (MUTED, f"常數寫入範圍：{self.scope}")
+        elif text == " ":
+            self._edit_constant()
+        elif text == "r":
+            row = self._constant_row()
+            if row is not None and self.on_constant is not None:
+                self._commit_constant(row.name, None)
+
+    def _edit_constant(self) -> None:
+        row = self._constant_row()
+        if row is not None and self.on_constant is not None:
+            self._set_field(row.raw)
+            self.editing = True
+            self.message = None
+
+    def _set_field(self, text: str) -> None:
+        from prompt_toolkit.document import Document
+
+        self.field.reset(Document(text, len(text)))
+
+    def _handle_constant_edit(self, key: str) -> None:
+        if key in ("escape", "c-c", "c-d"):
+            self.editing = self.filtering = False
+            self.constant_cursor = min(self.constant_cursor, max(0, len(self.visible_constants()) - 1))
+        elif key == "enter":
+            value, was_filtering = self.field.text, self.filtering
+            self.editing = self.filtering = False
+            if was_filtering:
+                self.filter = value.strip()
+                self.constant_cursor = 0
+                self._cache.clear()
+                return
+            row = self._constant_row()
+            if row is None:
+                return
+            if not value.strip():
+                self.message = (MUTED, f"{row.name} 沒有修改（留空視為取消）")
+            else:
+                self._commit_constant(row.name, value)
+
+    def _commit_constant(self, name: str, raw: str | None) -> None:
+        assert self.on_constant is not None
+        ok, text = self.on_constant(name, raw, self.scope)
+        self.message = ("fg:#22c55e" if ok else "fg:#ef4444", text)
+        if self._constants_fn is not None:
+            self.constant_rows = self._constants_fn()
+        self._cache.clear()
 
     def _commit(self, key: str, value: Any) -> None:
         ok, text = self.on_set(key, value)
@@ -217,9 +341,11 @@ class SettingsPanel:
         width, height = max(30, width), max(8, height)
         body_h = height - 4
         self._page = max(1, body_h - 1)
-        lines: list[Fragments] = [self._tab_bar(), [(DIM, "─" * width)]]
+        lines: list[Fragments] = [clip(self._tab_bar(width), width), [(DIM, "─" * width)]]
         if self.tab == "Config":
             body, foot = self._config_lines(width, body_h)
+        elif self.tab == "Constants":
+            body, foot = self._constants_lines(width, body_h)
         else:
             content = self.view_lines(self.tab, width - 1)
             top = min(self.offsets[self.tab], max(0, len(content) - body_h))
@@ -228,7 +354,7 @@ class SettingsPanel:
             more = len(content) - top - body_h
             foot = [(DIM, f"還有 {more} 行 · ↓/PgDn 往下" if more > 0 else ("↑ 往上捲" if top else ""))]
         body += [[] for _ in range(body_h - len(body))]
-        lines += body + [foot, self._hint_line()]
+        lines += body + [foot, clip(self._hint_line(), width)]
         out: Fragments = []
         for i, line in enumerate(lines):
             if i:
@@ -236,10 +362,11 @@ class SettingsPanel:
             out.extend(line)
         return out
 
-    def _tab_bar(self) -> Fragments:
-        frags: Fragments = [(f"bold fg:{current_theme().accent}", " Settings "), ("", " ")]
+    def _tab_bar(self, width: int = 10 ** 6) -> Fragments:
+        full = _cwidth(" Settings  ") + sum(_cwidth(f" {t} {TAB_LABELS[t]}  ") for t in TABS)
+        frags: Fragments = [(f"bold fg:{current_theme().accent}", " Settings "), ("", " ")] if full <= width else []
         for t in TABS:
-            label = f" {t} {TAB_LABELS[t]} "
+            label = f" {t} {TAB_LABELS[t]} " if full <= width else f" {t} "
             frags.append((f"reverse bold fg:{current_theme().accent}", label) if t == self.tab else (MUTED, label))
             frags.append(("", " "))
         return frags
@@ -247,11 +374,16 @@ class SettingsPanel:
     def _hint_line(self) -> Fragments:
         if self.message is not None:
             return [self.message]
+        if self.editing and self.filtering:
+            return [(DIM, HINT_FILTER)]
+        if self.editing and self.tab == "Constants":
+            row = self._constant_row()
+            return [(DIM, f"輸入新值後按 Enter 儲存 · Esc 取消 · 範圍 {row.bounds}" if row else HINT_EDIT)]
         if self.editing:
             return [(DIM, HINT_EDIT)]
         if self.picking is not None:
             return [(DIM, HINT_PICK)]
-        return [(DIM, HINT_CONFIG if self.tab == "Config" else HINT_VIEW)]
+        return [(DIM, {"Config": HINT_CONFIG, "Constants": HINT_CONSTANTS}.get(self.tab, HINT_VIEW))]
 
     def _config_lines(self, width: int, height: int) -> tuple[list[Fragments], Fragments]:
         rows = self.rows
@@ -270,14 +402,8 @@ class SettingsPanel:
             pointer = "❯ " if on else "  "
             key_style = f"bold fg:{current_theme().accent}" if on else ""
             line: Fragments = [(key_style, pointer + fit(r.key, key_w))]
-            span = selection_span(self.field) if on and self.editing else None
-            if span is not None:
-                line += selected_view(self.field.text, span, self.field.cursor_position, value_w)
-            elif on and self.editing:
-                before, at, after = cursor_view(self.field.text, self.field.cursor_position, value_w)
-                used = _cwidth(before) + _cwidth(at) + _cwidth(after)
-                line += [("underline", before), (CURSOR_MARK, ""), ("reverse", at), ("underline", after),
-                         ("", " " * max(0, value_w - used))]
+            if on and self.editing:
+                line += self._field_fragments(value_w)
             elif on and self.picking is not None:
                 line += self._choice_fragments(r, value_w)
             else:
@@ -294,6 +420,106 @@ class SettingsPanel:
         return out, [(MUTED, fit(f"{cur.key}：{detail}", width))]
 
 
+    def _field_fragments(self, width: int) -> Fragments:
+        """The edit field as it is drawn: selection in reverse, the insertion point marked for the real cursor."""
+        span = selection_span(self.field)
+        if span is not None:
+            return selected_view(self.field.text, span, self.field.cursor_position, width)
+        before, at, after = cursor_view(self.field.text, self.field.cursor_position, width)
+        used = _cwidth(before) + _cwidth(at) + _cwidth(after)
+        return [("underline", before), (CURSOR_MARK, ""), ("reverse", at), ("underline", after),
+                ("", " " * max(0, width - used))]
+
+    def _constants_lines(self, width: int, height: int) -> tuple[list[Fragments], Fragments]:
+        """狀態列、欄名、依子系統分組的常數、目前這列的說明；腳註列放這列的預設值、範圍與來源。"""
+        accent = f"bold fg:{current_theme().accent}"
+        scopes: Fragments = [(MUTED, "寫入範圍 ")]
+        for sc in SCOPE_CYCLE:
+            scopes += [(f"reverse {accent}" if sc == self.scope else MUTED, f" {sc} "), ("", " ")]
+        rows = self.visible_constants()
+        total = len(self.constant_rows)
+        if self.filtering:
+            head: Fragments = scopes + [(MUTED, " 篩選 /")] + self._field_fragments(max(8, width - 40))
+        else:
+            tail = f" 篩選 /{self.filter}（{len(rows)}/{total}）" if self.filter else f" 共 {total} 項"
+            head = scopes + [(MUTED, tail)]
+        head = clip(head, width)
+        if not rows:
+            return [head, [], [(DIM, "沒有符合篩選的常數" if total else "沒有可調整的常數")]], []
+        cur = self._constant_row()
+        assert cur is not None
+        every = self.constant_rows                      # 欄寬依全部的常數算，篩選時欄位不會跳動
+        name_w0 = min(46, max(_cwidth(r.name) for r in every) + 1)
+        val_w = min(14, max(_cwidth(r.shown) for r in every) + 1)
+        def_w = min(15, max(_cwidth(r.default) for r in every) + 1)
+        bounds_w = min(26, max(_cwidth(r.bounds) for r in every) + 1)
+        src_w, mark_w = 9, 5
+        show_bounds = show_default = True
+        name_w = width - 2 - val_w - src_w - def_w - bounds_w - mark_w
+        if name_w < 26:
+            show_bounds, name_w = False, name_w + bounds_w
+        if name_w < 26:
+            show_default, name_w = False, name_w + def_w
+        name_w = max(14, min(name_w0, name_w))
+        header: Fragments = [(DIM, "  " + fit("名稱", name_w) + fit("值", val_w) + fit("來源", src_w)
+                              + (fit("預設", def_w) if show_default else "") + (fit("範圍", bounds_w) if show_bounds else "")
+                              + "標記")]
+        entries: list[tuple[str, int]] = []      # ("h", 列索引) 分組標題，("r", 列索引) 常數
+        last = None
+        for i, r in enumerate(rows):
+            if r.group != last:
+                entries.append(("h", i))
+                last = r.group
+            entries.append(("r", i))
+        list_h = max(1, height - 3)
+        at = next(k for k, (kind, i) in enumerate(entries) if kind == "r" and i == self.constant_cursor)
+        if at > 0 and entries[at - 1][0] == "h":
+            at_top = at - 1                      # 往上捲時，分組標題跟著那一列一起露出來
+        else:
+            at_top = at
+        top = self.offsets["Constants"]
+        top = max(0, min(max(top, at - list_h + 1), at_top))
+        self.offsets["Constants"] = top
+        out: list[Fragments] = []
+        for kind, i in entries[top:top + list_h]:
+            r = rows[i]
+            if kind == "h":
+                out.append([(MUTED, f"── {r.group} " + "─" * max(0, width - 4 - _cwidth(r.group)))])
+                continue
+            on = i == self.constant_cursor
+            bad = bool(r.error)
+            style = ("fg:#ef4444" if bad else "") + (" bold" if on else "")
+            line: Fragments = [(accent if on else "", ("❯ " if on else "  ") + fit(r.name, name_w))]
+            if on and self.editing and not self.filtering:
+                line += self._field_fragments(val_w)
+            else:
+                line.append((style.strip(), fit(r.shown, val_w)))
+            line.append((DIM, fit(r.source, src_w)))
+            if show_default:
+                line.append((DIM, fit(r.default, def_w)))
+            if show_bounds:
+                line.append((DIM, fit(r.bounds, bounds_w)))
+            marks: Fragments = []
+            if r.restart_bound:
+                marks.append(("fg:#eab308", "重啟"))
+            if bad:
+                marks.append(("fg:#ef4444", "✗" if not marks else " ✗"))
+            line += marks
+            out.append(line)
+        body = [head, header] + out
+        body += [[] for _ in range(list_h - len(out))]
+        body.append([(MUTED, fit(f"{cur.name}：{cur.description}", width))])
+        facts = [f"預設 {cur.default}", f"範圍 {cur.bounds}"]
+        if cur.restart_bound:
+            facts.append("重啟生效的常數：新值要下次啟動才生效")
+        if cur.error:
+            facts.append(cur.error)
+        if cur.hidden:
+            facts.append(f"被蓋過：{cur.hidden}")
+        if cur.pending:
+            facts.append(cur.pending)
+        return body, [(("fg:#ef4444" if cur.error else MUTED), fit("　".join(facts), width))]
+
     def _choice_fragments(self, r: ConfigRow, width: int) -> Fragments:
         out: Fragments = []
         used = 0
@@ -305,6 +531,20 @@ class SettingsPanel:
             used += _cwidth(label)
         out.append(("", " " * max(0, width - used)))
         return out
+
+
+def clip(frags: Fragments, width: int) -> Fragments:
+    """The fragments cut at `width` cells, so a line never wraps in a narrow terminal."""
+    out: Fragments = []
+    used = 0
+    for style, part in frags:
+        room = width - used
+        if room <= 0:
+            break
+        piece = head_fit(part, room) if _cwidth(part) > room else part
+        out.append((style, piece))
+        used += _cwidth(piece)
+    return out
 
 
 def tail_fit(text: str, width: int) -> str:
@@ -409,8 +649,8 @@ def add_panel_bindings(kb: Any, get_panel: Callable[[], Any], on_closed: Callabl
             kb.add(pt_key, filter=edit)(lambda event, n=name: feed(event, n))
     for name in _EDIT_IGNORED:
         kb.add(_PT_KEYS[name], filter=edit)(lambda event: None)
-    kb.add("q", filter=nav)(lambda event: feed(event, text="q"))
-    kb.add(" ", filter=nav)(lambda event: feed(event, text=" "))
+    for char in ("q", " ", "/", "s", "r"):         # /、s、r 只在 Constants 分頁有作用（篩選、換寫入範圍、還原預設）
+        kb.add(char, filter=nav)(lambda event, c=char: feed(event, text=c))
     add_edit_bindings(kb, filter=edit)
     add_ignore_alt_chords(kb, filter=base)
 

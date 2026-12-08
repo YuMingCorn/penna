@@ -76,6 +76,8 @@ class Settings:
     auto_memory_directory: str = ""
     constants: dict[str, int | float] = field(default_factory=dict)         # Operational Constant 的生效覆寫值
     constant_scopes: dict[str, str] = field(default_factory=dict)           # 每個覆寫值來自哪一層
+    constant_layers: dict[str, dict[str, int | float]] = field(default_factory=dict)   # 常數名稱 → {範圍: 該範圍寫的合格值}（不含自動產生的預設值）
+    constant_errors: dict[str, dict[str, str]] = field(default_factory=dict)           # 常數名稱 → {範圍: 該範圍的值為什麼不採用}
     layers: dict[str, dict[str, Any]] = field(default_factory=dict)         # 每一層自己寫的設定值（設定鍵 → 值），供來源解析
     generated: frozenset[str] = frozenset()                                 # User 檔裡仍是自動產生預設值的欄位（block.name），見 user_file
     node_layers: dict[str, dict[str, Any]] = field(default_factory=dict)    # 節點名稱 → {範圍: 該範圍寫的節點設定}；最高範圍的那份生效
@@ -157,11 +159,14 @@ def _read_constants_block(s: Settings, block: Any, path: Path, scope: str, skip:
             s.errors.append(f"{path}: 未知常數 {name}")
             continue
         try:
-            s.constants[name] = spec.parse(raw)
+            value = spec.parse(raw)
         except ValueError as e:
             s.errors.append(f"{path}: constants.{e}；已忽略")
+            s.constant_errors.setdefault(name, {})[scope] = str(e)
             continue
+        s.constants[name] = value
         s.constant_scopes[name] = scope
+        s.constant_layers.setdefault(name, {})[scope] = value
 
 
 def _read_memory_directory(s: Settings, raw: Any, path: Path, scope: str) -> None:
@@ -683,4 +688,56 @@ def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
             _dict_block(data, slot.block)[slot.name] = default
         return removed
     after = (lambda: record_generated(path.parent, {slot.id: default})) if slot is not None else None
+    return _write_local_json(path, _mutate, after) and removed
+
+
+def save_constant(name: str, value: Any, scope: Scope = "local", workdir: Path | None = None,
+                  home: Path | None = None, path: Path | None = None) -> bool:
+    """Write one Operational Constant into the `constants` block of the file of `scope`. The value is validated against
+    the registry first (ValueError, nothing written). In User Scope the value becomes an Explicit Value."""
+    spec = CONSTANTS.get(name)
+    if spec is None:
+        raise KeyError(name)
+    val = spec.parse(value)
+    path = path or settings_path_for_scope(scope, workdir if workdir is not None else Path.cwd(), home)
+    after = (lambda: record_explicit(path.parent, [f"constants.{name}"])) if scope == "user" else None
+
+    def _mutate(data: dict[str, Any]) -> bool:
+        _dict_block(data, "constants")[name] = val
+        return True
+    return _write_local_json(path, _mutate, after)
+
+
+def reset_constant(name: str, scope: Scope = "local", workdir: Path | None = None, home: Path | None = None,
+                   path: Path | None = None) -> bool:
+    """Take one constant back to the built-in default, the way /config reset does: User Scope keeps the complete file
+    (the default is written back and the entry is a Generated Default again); Project and Local drop the key.
+    False when there was nothing to reset."""
+    spec = CONSTANTS.get(name)
+    if spec is None:
+        raise KeyError(name)
+    path = path or settings_path_for_scope(scope, workdir if workdir is not None else Path.cwd(), home)
+    if not path.is_file():
+        return False
+    slot_id = f"constants.{name}"
+    removed = False
+
+    def _mutate(data: dict[str, Any]) -> bool:
+        nonlocal removed
+        block = data.get("constants")
+        if scope == "user":
+            if slot_id in generated_slots(data, read_baseline(path.parent)):
+                return False                # 已經是 Penna 寫的內建預設值
+            if not isinstance(block, dict) or name not in block:
+                return False
+            block[name] = spec.default
+        else:
+            if not isinstance(block, dict) or name not in block:
+                return False
+            del block[name]
+            if not block:
+                del data["constants"]
+        removed = True
+        return True
+    after = (lambda: record_generated(path.parent, {slot_id: spec.default})) if scope == "user" else None
     return _write_local_json(path, _mutate, after) and removed

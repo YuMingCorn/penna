@@ -12,21 +12,22 @@ from typing import TYPE_CHECKING, Any
 from rich.console import Console, Group
 from rich.text import Text
 
-from ..config.defaults import CONSTANTS, constant, int_constant, set_constant_overrides
-from ..config.sources import (JSON_SOURCES, Resolved, SourceInputs, describe, scoped_value_notice, shadow_summary,
+from ..config.defaults import CONSTANTS, Constant, GROUPS, constant, constant_overrides, int_constant, set_constant_overrides
+from ..config.sources import (JSON_SOURCES, Candidate, Resolved, resolve, SourceInputs, describe, scoped_value_notice, shadow_summary,
                               short_label, visible_shadowed, written_value_notice)
 from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
                               USER_SCOPE_KEYS, Config, activate_user_env_var, compaction_for, config_value, mask_api_key,
                               mask_url_password, node_key_env_name, parse_token_count, profile_guards, project_dir,
                               resolve_config_settings, set_user_env_var, valid_env_name)
-from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
+from ..context.settings import (SCOPES, load_settings, reset_constant, reset_setting, save_constant, save_setting,
+                                settings_path_for_scope)
 from ..context.user_file import slot_for_setting
 from ..model.repetition import RepetitionConfig
 from ..permission.modes import MODES, normalize_mode
 from ..cli.render import Renderer, data_table, fmt_n, kv_table, safe, section
 
 if TYPE_CHECKING:
-    from ..cli.panel import ConfigRow
+    from ..cli.panel import ConfigRow, ConstantRow
     from ..context.project import ProjectContext
     from ..context.session import Session
     from ..runtime.agent import Agent
@@ -2116,6 +2117,129 @@ def config_rows(app: App) -> list[ConfigRow]:
     return rows
 
 
+def fmt_constant(spec: Constant, value: int | float) -> str:
+    """A constant's value as people read it: 256,000 and 0.72; a float with no fraction reads as an integer."""
+    if isinstance(value, float) and not value.is_integer():
+        return f"{value:g}"
+    return f"{int(value):,}"
+
+
+def constant_formatter(spec: Constant) -> Callable[[int | float], str]:
+    return lambda value: fmt_constant(spec, value)
+
+
+def _raw_constant(value: int | float) -> str:
+    return repr(value) if isinstance(value, float) else str(value)      # 編輯欄預填：不帶千分位，原樣能再解析
+
+
+def constant_resolutions(app: App) -> tuple[dict[str, Resolved], Any]:
+    """Effective Source and Shadowed Values of every Operational Constant, from the settings files as they are now
+    (only the three JSON layers carry constants, Q18), plus the loaded Settings (per-scope values and errors)."""
+    settings = load_settings(app.agent.scope.workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False)))
+    out = {name: resolve(name, [Candidate("default", spec.default)] +
+                         [Candidate(scope, v, name) for scope, v in settings.constant_layers.get(name, {}).items()])
+           for name, spec in CONSTANTS.items()}
+    return out, settings
+
+
+def constant_rows(app: App) -> list[ConstantRow]:
+    from .panel import ConstantRow
+
+    resolved, settings = constant_resolutions(app)
+    rows = []
+    for name, spec in CONSTANTS.items():
+        r = resolved[name]
+        fmt = constant_formatter(spec)
+        live = constant(name)
+        pending = ""
+        if live != r.value:
+            pending = (f"執行中仍是 {fmt(live)}，下次啟動才生效" if spec.restart_bound
+                       else f"執行中是 {fmt(live)}；/config reload 可套用")
+        errors = settings.constant_errors.get(name, {})
+        rows.append(ConstantRow(
+            name=name, group=GROUPS[spec.group], shown=fmt(r.value), raw=_raw_constant(r.value),
+            source=short_label(r) + ("*" if r.shadowed else ""), default=fmt(spec.default),
+            bounds=f"{fmt(spec.minimum)} ~ {fmt(spec.maximum)}", restart_bound=spec.restart_bound,
+            description=spec.description, kind="int" if spec.kind is int else "float",
+            error="；".join(f"{scope} 範圍的值不採用（{msg}）" for scope, msg in errors.items()),
+            hidden=shadow_summary(r, fmt), pending=pending, minimum=fmt(spec.minimum), maximum=fmt(spec.maximum)))
+    return rows
+
+
+def _parse_constant_text(spec: Constant, text: str) -> int | float:
+    """The text a person typed as the constant's value (thousands separators allowed), checked against the registry."""
+    clean = text.strip().replace(",", "").replace("_", "")
+    number: int | float
+    try:
+        number = int(clean)
+    except ValueError:
+        try:
+            number = float(clean)
+        except ValueError:
+            raise ValueError(f"{spec.name} 必須是{'整數' if spec.kind is int else '數字'}，收到 {text.strip()!r}") from None
+    return spec.parse(number)
+
+
+def _apply_constant(name: str, value: int | float) -> None:
+    """Make one constant's new value live without touching the others (an earlier Restart-Bound edit stays pending)."""
+    overrides = constant_overrides()
+    overrides[name] = value
+    set_constant_overrides(overrides)
+
+
+def change_constant(app: App, name: str, raw: str | None, scope: str = "user", source: str = "settings_panel") -> ConfigChange:
+    """Panel edit of one Operational Constant (`raw` None = reset): validate against the registry, write the `constants`
+    block of `scope`, apply to this session unless Restart-Bound or shadowed, and say which source wins if it is not
+    the one just written."""
+    spec = CONSTANTS[name]
+    fmt = constant_formatter(spec)
+    workdir, path = app.agent.scope.workdir, _scope_path(app, scope)
+    before, _ = constant_resolutions(app)
+    if raw is None:
+        return _reset_constant(app, spec, scope, path, before[name], source)
+    try:
+        value = _parse_constant_text(spec, raw)
+    except ValueError as e:
+        return ConfigChange(str(e), "red", error=True)
+    try:
+        saved = save_constant(name, value, scope, workdir, path=path)
+    except ValueError as e:
+        return ConfigChange(str(e), "red", error=True)
+    if not saved:
+        return ConfigChange(f"{scope} 範圍的設定檔讀不進來或寫不進去，沒有修改：{path}", "red", error=True)
+    where = f"已寫入 {scope}"                     # 面板的訊息只有一行：路徑不放，重點才不會被截掉
+    if scope == "project" and getattr(app.cfg, "restrict_project", False):
+        return ConfigChange(f"{name} = {fmt(value)}（{where}；專案尚未受信任，這一層的常數不會生效）", "yellow", head=where)
+    after, _ = constant_resolutions(app)
+    blocked = written_value_notice(after[name], scope, fmt)
+    if blocked:
+        return ConfigChange(f"{name}：{where}；{blocked}", "yellow", head=where)
+    record_setting(app, scope, name, before[name].value, value, source)
+    if spec.restart_bound:
+        return ConfigChange(f"{name} = {fmt(value)}（{where}；下次啟動才生效）", "green", changed=True, value=value,
+                            head=where, live="下次啟動才生效")
+    _apply_constant(name, value)
+    return ConfigChange(f"{name} = {fmt(value)}（{where}）", "green", changed=True, value=value, head=where)
+
+
+def _reset_constant(app: App, spec: Constant, scope: str, path: Path, before: Resolved, source: str) -> ConfigChange:
+    """Same meaning as /config reset: User Scope gets the built-in default written back, Project and Local lose the key."""
+    name = spec.name
+    fmt = constant_formatter(spec)
+    removed = reset_constant(name, scope, app.agent.scope.workdir, path=path)
+    head = (f"已把 {scope} 範圍的 {name} 還原成內建預設值" if scope == "user" else f"已從 {scope} 移除 {name}") if removed \
+        else (f"{scope} 範圍的 {name} 已經是內建預設值" if scope == "user" else f"{scope} 範圍沒有設定 {name}")
+    after = constant_resolutions(app)[0][name]
+    if not removed or before.source != scope:
+        return ConfigChange(f"{head}；目前值維持 {fmt(after.value)}", "yellow", head=head)
+    record_setting(app, scope, name, before.value, after.value, source)
+    if spec.restart_bound:
+        return ConfigChange(f"{head}；目前值 {fmt(after.value)}（下次啟動才生效）", "green", changed=True,
+                            value=after.value, head=head, live="下次啟動才生效")
+    _apply_constant(name, after.value)
+    return ConfigChange(f"{head}；目前值 {fmt(after.value)}", "green", changed=True, value=after.value, head=head)
+
+
 async def open_settings(app: App, tab: str) -> bool:
     opener = getattr(app.input_layer, "open_panel", None)
     if opener is None or not _can_prompt(app):
@@ -2134,7 +2258,16 @@ async def open_settings(app: App, tab: str) -> bool:
     def view(builder):
         return lambda width: rich_lines(builder(app, _measure_console(app, width)), width)
 
-    panel = SettingsPanel(tab=tab, rows=lambda: config_rows(app), on_set=on_set,
+    constant_changes: list[tuple[str, str, Any, bool]] = []
+
+    def on_constant(name: str, raw: str | None, scope: str) -> tuple[bool, str]:
+        ch = change_constant(app, name, raw, scope)
+        if ch.changed:
+            constant_changes.append((scope, name, ch.value, raw is None))
+        return not ch.error, ch.message
+
+    panel = SettingsPanel(tab=tab, rows=lambda: config_rows(app), on_set=on_set, constants=lambda: constant_rows(app),
+                          on_constant=on_constant,
                           views={"Status": view(status_view), "Usage": view(usage_view), "Stats": view(stats_view)})
     if not await opener(panel):
         return False
@@ -2145,6 +2278,14 @@ async def open_settings(app: App, tab: str) -> bool:
             if keys:
                 shown = "、".join(f"{k} = {CONFIG_SPECS[k].format(latest[k])}" for k in keys)
                 app.console.print(Text(f"已修改設定（{scope}）：{shown}", style="green"), soft_wrap=True)
+    if constant_changes:
+        latest_constant = {(scope, name, reset): v for scope, name, v, reset in constant_changes}
+        for scope in SCOPES:
+            for reset, label, arrow in ((False, "已修改常數", "="), (True, "已還原常數", "→")):
+                shown = "、".join(f"{name} {arrow} {fmt_constant(CONSTANTS[name], v)}"
+                                 for (sc, name, rs), v in latest_constant.items() if sc == scope and rs == reset)
+                if shown:
+                    app.console.print(Text(f"{label}（{scope}）：{shown}", style="green"), soft_wrap=True)
     return True
 
 

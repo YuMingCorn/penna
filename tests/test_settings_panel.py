@@ -99,13 +99,13 @@ def make_panel(tab="Config", rows=None):
 
 # ---- 面板本身 ----
 
-def test_tab_bar_lists_all_four_tabs_and_arrows_wrap_around():
+def test_tab_bar_lists_all_five_tabs_and_arrows_wrap_around():
     panel, _ = make_panel(tab="Status")
     screen = text(panel.render(100, 20))
-    assert all(t in screen for t in ("Settings", "Status", "Config", "Usage", "Stats"))
+    assert all(t in screen for t in ("Settings", "Status", "Config", "Usage", "Stats", "Constants", "常數"))
     assert "Status 內容" in screen
     panel.handle("left")
-    assert panel.tab == "Stats"
+    assert panel.tab == "Constants"
     panel.handle("right")
     panel.handle("tab")
     assert panel.tab == "Config"

@@ -207,6 +207,11 @@ def set_constant_overrides(values: Mapping[str, int | float]) -> None:
     _overrides.update({name: CONSTANTS[name].parse(v) for name, v in values.items()})
 
 
+def constant_overrides() -> dict[str, int | float]:
+    """A copy of the overrides in force now (name -> value); the built-in default is not listed."""
+    return dict(_overrides)
+
+
 @contextmanager
 def without_overrides() -> Iterator[None]:
     """Inside the block every lookup returns the built-in default: used to ask what a Generated Default would be."""
