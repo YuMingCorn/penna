@@ -296,7 +296,7 @@ async def test_settings_tab_edit_is_recorded(tmp_path):
 async def test_secrets_never_reach_the_trace_or_the_session_file(tmp_path):
     app = _app(tmp_path)
     await dispatch("/config set api_key sk-live-SECRET-1234567890", app)
-    await dispatch("/settings api-key sk-other-SECRET-0987654321", app)               # 舊的寫法也走得到
+    await dispatch("/settings api-key sk-other-SECRET-0987654321 --scope local", app)               # 舊的寫法也走得到
     await dispatch("/config set base_url http://bob:hunter2@127.0.0.1:9/v1", app)
 
     api_first, api_second, url = _changes(app)
