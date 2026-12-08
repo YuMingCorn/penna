@@ -5,7 +5,7 @@ description: Formally verify Penna's streaming tool execution, early-launch pref
 
 # Verify Streaming Tool Turn Lifecycle
 
-This skill checks six safety properties and deadlock freedom across Penna's streaming tool execution, early-launch background preparation, stream restart and abort paths, user interruption, and session repair using a TLA+ model checked exhaustively by TLC.
+This skill checks six safety properties and deadlock freedom across Penna's streaming tool execution, early-launch background preparation, stream restart and abort paths, user interruption, mid-turn steering (Ctrl+Enter / Alt+S), and session repair using a TLA+ model checked exhaustively by TLC.
 
 ## Properties Checked
 
@@ -14,12 +14,12 @@ This skill checks six safety properties and deadlock freedom across Penna's stre
 - `NoConcurrentWithWrite`: Whenever a mutating tool executes, no other tool is executing concurrently in the foreground batch, as an unclaimed early-launched task, or as an unawaited task from a prior `StreamRestart`. Harm if broken: a write modifies workspace files while another read or abandoned tool still touches the workspace.
 - `NoDuplicateExecution`: No tool call in a committed turn executes `_run_tool` more than once. Harm if broken: the same tool call runs twice in one turn, wasting work or duplicating side effects.
 - `CheckpointBeforeMutation`: On a lead agent, no mutating tool starts before `CheckpointManager.snapshot` is taken. Harm if broken: `/rewind` cannot restore files modified by the turn.
-- `SessionPairingExact`: At every terminal phase (`committed`, `aborted_stream`, `interrupted`), every committed assistant `tool_call` has exactly one matching `role="tool"` message in `session.messages`, and an uncommitted turn has zero `tool` messages. Harm if broken: the conversation history becomes invalid and subsequent model API calls fail with HTTP 400.
+- `SessionPairingExact`: At every terminal phase (`committed`, `aborted_stream`, `interrupted`, `steered_stream`, `steered_batch`), every committed assistant `tool_call` has exactly one matching `role="tool"` message in `session.messages`, and an uncommitted turn has zero `tool` messages. Harm if broken: the conversation history becomes invalid and subsequent model API calls fail with HTTP 400.
 - `NoDeadlock`: Every non-terminal state has an enabled transition until the turn terminates and background tasks finish unwinding.
 
 ## Coverage Record
 
-Last verified sync commit: `e382199fde0c7765c1b26b607bbff15d4bc26085`
+Last verified sync commit: `695235bc8616fcfb396a852420d2e55ca8cd2ade`
 
 Covered files and functions:
 - `src/penna/runtime/loop.py`:
@@ -28,12 +28,15 @@ Covered files and functions:
   - `TurnRunner._discard_repetition` -> `StreamAbortOrError`
   - `TurnRunner.execute_tool_batch` -> `CommitTurn`
   - `TurnRunner.interrupt`, `TurnRunner._close_pending`, `query` -> `UserInterrupt`
+  - `TurnRunner._steerable`, `TurnRunner._discard_for_steering` -> `SteerMidStream`
+  - `TurnRunner.execute_tool_batch` (steered batch) -> `SteerMidBatch`
 - `src/penna/runtime/executor.py`:
   - `StreamingToolExecutor.maybe_launch` -> `StreamStartCall2`
   - `StreamingToolExecutor._prepare_early`, `_prepare` -> `EarlyPrepareFinish`
   - `StreamingToolExecutor.adopt_finished_early_results`, `cancel_nowait`, `cancel` -> `UserInterrupt`, `StreamRestart`, `StreamAbortOrError`, `EarlyTaskUnwind`, `AbandonedTaskFinish`
   - `StreamingToolExecutor._claim`, `finish`, `_finish` -> `FinishClaim`, `FinishResolveClaimed`, `FinishResolveFresh`
   - `StreamingToolExecutor._checkpoint` -> `FinishCheckpoint`
+  - `StreamingToolExecutor._drain_while` (steer_signal race), `_finish` steered batch path (`STEER_SKIPPED`) -> `SteerMidBatch`
   - `StreamingToolExecutor._run_call`, `_execute`, `_run_tool` -> `FgStart`, `FgFinish`, `EarlyTaskFinish`
 - `src/penna/context/session.py`:
   - `Session.repair`, `_unanswered` -> `UserInterrupt`
@@ -47,7 +50,7 @@ Covered files and functions:
 Run this diff against the last verified sync commit:
 
 ```powershell
-git diff e382199fde0c7765c1b26b607bbff15d4bc26085 -- src/penna/runtime/executor.py src/penna/runtime/loop.py src/penna/context/session.py src/penna/model/client.py src/penna/model/pool.py
+git diff 695235bc8616fcfb396a852420d2e55ca8cd2ade -- src/penna/runtime/executor.py src/penna/runtime/loop.py src/penna/context/session.py src/penna/model/client.py src/penna/model/pool.py
 ```
 
 Also inspect uncommitted edits in those files (`git diff -- ...`). If any covered function changed shape (split/merged `await` points, new cancellation/claim/batching guard, changed `StreamRestart` settlement, or changed `repair()` behavior), update `.agents/skills/verify-tool-turn-lifecycle/ToolTurnLifecycle.tla` from the code BEFORE running TLC.
@@ -91,18 +94,20 @@ When you intentionally change covered product code:
 3. Rerun `/statechart`. If an invariant that previously failed now passes because you fixed a product bug, verify the check can still fail by briefly breaking the fix in a scratch copy of the model and confirming TLC catches it.
 4. Update the Coverage Record and move the `Last verified sync commit` hash forward ONLY after you have confirmed that `ToolTurnLifecycle.tla` accurately describes the code at the new commit and `/statechart` produces the expected result.
 
-## Known Baseline Findings (verified at `e382199fde0c7765c1b26b607bbff15d4bc26085`)
+## Known Baseline Findings (verified at `695235bc8616fcfb396a852420d2e55ca8cd2ade`)
 
-At `e382199fde0c7765c1b26b607bbff15d4bc26085`, TLC checks 3,588 distinct reachable states (6,271 states generated, <1 second):
+At `695235bc8616fcfb396a852420d2e55ca8cd2ade`, TLC checks 4,406 distinct reachable states (8,137 states generated, <1 second):
 - **Hold**: `NoUnapprovedToolRun`, `NoEarlyWriteRun`, `NoConcurrentWithWrite`, `NoDuplicateExecution`, `CheckpointBeforeMutation`, `SessionPairingExact`, `NoDeadlock`.
-- **Fail**: None. Both baseline bugs from `e781deed4691d792a43ebba22d725324a4560909` are resolved:
+- **Fail**: None. Both baseline bugs from `e781deed4691d792a43ebba22d725324a4560909` remain resolved, and both new mid-turn steering transitions (`SteerMidStream`, `SteerMidBatch`) are verified:
   1. Late `ToolCallArgsDelta` / unclaimed early launches: `_finish` parses and validates `c.raw_args` first, `_claim(c, args)` matches on `(id, name)` and validated canonical `args` (reusing identical parsed args without duplicate execution, while invalid late deltas set `c.error`), and `_settle_unclaimed(claimed)` cancels and settles all unclaimed early `prep`/`task` futures before `_checkpoint` and foreground batches.
   2. `StreamRestart`: `TurnRunner.stream_model_turn` awaits `turn.executor.cancel()` before `_take` swaps to the fresh executor, settling any thread-backed early tasks before the restarted stream can run a write tool.
+  3. Mid-turn steering (`SteerMidStream` and `SteerMidBatch`): reachability confirmed via temporary `phase /= "steered_stream"` and `phase /= "steered_batch"` invariants; mutation confirmed by dropping tool messages from `SteerMidBatch` and observing `SessionPairingExact` fail.
 
 ## Scope, Bounds, and Exclusions
 
-- Verified bounds: 1 model turn, `Calls = {1, 2}` (Python call indices 0 and 1), `max_parallel = 2`, lead agent with checkpoints enabled, at most one `StreamRestart` (`streamGen` in `{1, 2}`), distinct `tool_call_id`s per turn.
+- Verified bounds: 1 model turn, `Calls = {1, 2}` (Python call indices 0 and 1), `max_parallel = 2`, lead agent with checkpoints enabled, at most one `StreamRestart` (`streamGen` in `{1, 2}`), distinct `tool_call_id`s per turn, at most one mid-turn steer per turn (both steering actions are terminal; the next turn is outside the model).
 - Assumptions: `Session.append` and `Session.repair` complete atomically in-process without disk failure; `PermissionEngine` rules and `bash_policy` classification are verified separately in `tests/test_prove_permission.py` and `tests/test_prove_bash_policy.py`.
 - Not covered:
+  - Steering that arrives just as an `Answered` text turn ends (`evaluate_termination` -> `NextTurn`): it runs no tools, so it is tested in `tests/test_mid_turn_injection.py` instead of modeled.
   - `prev.prep` chaining between two early-launched calls (`executor.py:286-287`), which requires at least 3 tool calls in one turn because `maybe_launch(k)` only fires when a higher-index `ToolCallStart` arrives.
   - Multi-turn `CallBreaker` streak/denial memory across turns, `EventQueue` overflow/backpressure, `_post` (`after_call`) hook output rewriting, compaction between turns, and subagent/worktree concurrency (`task/store.py`, `tools/worktree.py`).
