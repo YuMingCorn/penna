@@ -567,6 +567,36 @@ async def summarize_on_main_prefix(model: "ModelClient", main_messages: list[dic
     return None if called or not text else text
 
 
+def join_instruction(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
+    """The rule that puts an instruction after a conversation (no two user messages in a row), under its public name."""
+    return _with_instruction(messages, instruction)
+
+
+async def read_summary_reply(model: "ModelClient", request: list[dict[str, Any]], tools: list[dict[str, Any]],
+                             on_usage: Callable[[int, int, int], None] | None = None,
+                             on_first_event: Callable[[], None] | None = None) -> tuple[str, str]:
+    """One summary request of the precompute strategy. Returns (text, "") or ("", why the reply does not count):
+    the model called a tool, or wrote nothing. A StreamRestart throws away what came before it."""
+    parts: list[str] = []
+    called = False
+    async for e in model.stream(request, tools):
+        if on_first_event is not None:
+            on_first_event()
+        if isinstance(e, ev.TextDelta):
+            parts.append(e.text)
+        elif isinstance(e, ev.StreamRestart):
+            parts.clear()
+            called = False
+        elif isinstance(e, ev.ToolCallStart):
+            called = True
+        elif isinstance(e, ev.Usage) and on_usage is not None:
+            on_usage(e.prompt_tokens, e.completion_tokens, e.cached_tokens)
+    text = "".join(parts).strip()
+    if called:
+        return "", "the model called a tool"
+    return (text, "") if text else ("", "the reply was empty")
+
+
 def _turn_starts(messages: list[dict[str, Any]]) -> list[int]:
     return [i for i, m in enumerate(messages) if i > 0 and m.get("role") in ("user", "assistant")]
 

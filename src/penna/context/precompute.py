@@ -1,0 +1,395 @@
+"""Precompute strategy: write the Summary in the background before the window is full, apply it later with a Swap.
+
+The pieces here are mostly pure functions so they are easy to test:
+- Sidecar: one background attempt (a state machine: pending -> ready | failed | discarded; every move goes through
+  Sidecar._move).
+- snapshot_boundary, prefix_hash: where the Summary stops, and a check that the messages before it did not change.
+- run_shards: write the nine-section Summary (three staggered requests that share one cached prefix, or one request).
+- carry-forward of section 6 ("All user messages") from the previous Recovery Header to the next one.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import enum
+import hashlib
+import json
+import re
+import time
+from collections.abc import AsyncIterator, Callable, Coroutine
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+from ..config.defaults import COMPACT_SUMMARY_OUTPUT_BUDGET
+from .compact import (ALL_USER_MESSAGES_TAG, SHARD_SECTIONS, SUMMARY_SECTIONS, USER_MESSAGE_TAG, CompactionConfig,
+                      estimate_text, estimate_tokens, join_instruction, precompute_instruction, read_summary_reply,
+                      shard_instruction, shrink_for_summary)
+
+
+class SummaryModel(Protocol):
+    """What the summary requests need from a model client (the same shape as penna.model.client.ModelClient)."""
+    name: str
+
+    def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> AsyncIterator[Any]: ...
+
+
+UsageFn = Callable[[int, int, int], None]
+SHORTENED_NOTE = "[shortened; the full message is in the Transcript]"
+MIN_SNAPSHOT_MESSAGES = 2   # fewer messages than this before the Snapshot: nothing worth summarizing
+
+
+# ---- the Sidecar: one state machine, every transition in one place ---------------------------------------------------
+
+class SidecarState(enum.Enum):
+    PENDING = "pending"
+    READY = "ready"
+    FAILED = "failed"
+    DISCARDED = "discarded"
+
+
+_MOVES: dict[SidecarState, frozenset[SidecarState]] = {
+    SidecarState.PENDING: frozenset({SidecarState.READY, SidecarState.FAILED, SidecarState.DISCARDED}),
+    SidecarState.READY: frozenset({SidecarState.DISCARDED}),
+    SidecarState.FAILED: frozenset({SidecarState.DISCARDED}),
+    SidecarState.DISCARDED: frozenset(),
+}
+
+
+@dataclass(eq=False)
+class Sidecar:
+    """One background attempt to write a Summary of the conversation as it stood at its Snapshot."""
+    snapshot: int
+    prefix_hash: str
+    system_hash: str
+    started_at: float = field(default_factory=time.time)
+    state: SidecarState = SidecarState.PENDING
+    finished_at: float | None = None
+    summary: str = ""
+    error: str = ""            # why it failed
+    reason: str = ""           # why it was discarded
+    task: asyncio.Task[None] | None = field(default=None, repr=False)
+    announced: SidecarState | None = None   # the last state the lead reported to the UI
+    on_change: Callable[["Sidecar"], None] | None = field(default=None, repr=False)
+
+    def _move(self, to: SidecarState, *, summary: str = "", error: str = "", reason: str = "") -> bool:
+        """The only place the state changes. An illegal move (for example a finished task reporting after a discard)
+        does nothing and returns False, so callers never need to check the state first."""
+        if to not in _MOVES[self.state]:
+            return False
+        self.state, self.finished_at = to, time.time()
+        self.summary, self.error, self.reason = summary or self.summary, error or self.error, reason or self.reason
+        if (to is SidecarState.DISCARDED and self.task is not None and not self.task.done()
+                and self.task is not asyncio.current_task()):
+            self.task.cancel()
+        if self.on_change is not None:
+            self.on_change(self)
+        return True
+
+    def ready(self, summary: str) -> bool:
+        return self._move(SidecarState.READY, summary=summary)
+
+    def fail(self, error: str) -> bool:
+        return self._move(SidecarState.FAILED, error=error)
+
+    def discard(self, reason: str) -> bool:
+        return self._move(SidecarState.DISCARDED, reason=reason)
+
+    @property
+    def pending(self) -> bool:
+        return self.state is SidecarState.PENDING
+
+    def usable_for(self, prefix_hash: str, system_hash: str) -> bool:
+        """A ready Summary may be swapped in only when nothing it covers has changed since it was written."""
+        return (self.state is SidecarState.READY and self.prefix_hash == prefix_hash
+                and self.system_hash == system_hash)
+
+    def start(self, work: Coroutine[Any, Any, str]) -> None:
+        """Run `work` (a coroutine returning the Summary) in the background and move the state when it ends."""
+        self.task = asyncio.ensure_future(self._run(work))
+
+    async def _run(self, work: Coroutine[Any, Any, str]) -> None:
+        try:
+            text = await work
+        except asyncio.CancelledError:
+            self.discard("cancelled")   # no-op when a discard already moved the state
+            raise
+        except Exception as exc:   # nothing may escape a background task unretrieved
+            self.fail(f"{type(exc).__name__}: {exc}")
+        else:
+            self.ready(text)
+
+
+def write_sidecar_json(trace_root: Path | str, sidecar: Sidecar) -> Path | None:
+    """A debug copy of the Sidecar in the trace directory. Nothing ever reads it back (Q17); /resume starts fresh."""
+    try:
+        folder = Path(trace_root) / "sidecar"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"sidecar-{int(sidecar.started_at * 1000)}.json"
+        path.write_text(json.dumps({
+            "state": sidecar.state.value, "snapshot": sidecar.snapshot, "prefix_hash": sidecar.prefix_hash,
+            "system_hash": sidecar.system_hash, "started_at": sidecar.started_at, "finished_at": sidecar.finished_at,
+            "error": sidecar.error, "reason": sidecar.reason, "summary": sidecar.summary,
+        }, ensure_ascii=False, indent=2), encoding="utf-8", errors="replace")
+        return path
+    except OSError:
+        return None
+
+
+# ---- Snapshot and hashes ---------------------------------------------------------------------------------------------
+
+def snapshot_boundary(messages: list[dict[str, Any]]) -> int:
+    """How many leading messages the Summary covers. The newest round stays out of it and becomes the Kept Tail:
+    - the last assistant message with tool calls, with its results the model has not read yet;
+    - a pending request (the user messages after the last assistant answer).
+    The boundary never falls between an assistant tool_calls message and its results. 0 = nothing to summarize yet."""
+    last = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=None)
+    if last is None:
+        return 0
+    boundary = last if messages[last].get("tool_calls") or any(
+        m.get("role") == "tool" for m in messages[last + 1:]) else last + 1
+    boundary = min(boundary, _first_unanswered_round(messages[:boundary]))
+    return boundary if boundary >= MIN_SNAPSHOT_MESSAGES else 0
+
+
+def _first_unanswered_round(messages: list[dict[str, Any]]) -> int:
+    """Index of the first assistant message in `messages` whose tool calls have no result inside `messages`
+    (len(messages) when every call is answered)."""
+    open_at: dict[str, int] = {}
+    for i, m in enumerate(messages):
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                open_at[str(tc.get("id") or "")] = i
+        elif m.get("role") == "tool":
+            open_at.pop(str(m.get("tool_call_id") or ""), None)
+    return min(open_at.values(), default=len(messages))
+
+
+def prefix_hash(messages: list[dict[str, Any]], end: int) -> str:
+    """Hash of the model's view of messages[:end] (private keys, which start with "_", are not part of it)."""
+    view = [{k: v for k, v in m.items() if not k.startswith("_")} for m in messages[:end]]
+    blob = json.dumps(view, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def text_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# ---- the shard requests ----------------------------------------------------------------------------------------------
+
+def shard_request(main_messages: list[dict[str, Any]], snapshot: int, instruction: str, *,
+                  explicit_cache: bool = False) -> list[dict[str, Any]]:
+    """The main request (system message first) cut at the Snapshot, plus one instruction at the end.
+
+    Every shard request starts with the same bytes; only the last instruction differs. Without explicit cache
+    breakpoints (local servers, Gemini, Codex) the instruction is joined to the last user message by the usual rule, so
+    no two user messages follow each other. With them (Anthropic) the instruction is its own message, and the last
+    shared message carries a private `_cache_here` mark: the provider puts a breakpoint on its last block, so the cache
+    entry ends there and the other shards can read it instead of ending inside the first shard's own instruction."""
+    prefix = [dict(m) for m in main_messages[:snapshot + 1]]
+    if explicit_cache and len(prefix) > 1:
+        prefix[-1]["_cache_here"] = True
+        return [*prefix, {"role": "user", "content": instruction}]
+    return join_instruction(prefix, instruction)
+
+
+# ---- section parsing and assembly ------------------------------------------------------------------------------------
+
+def split_sections(text: str, wanted: tuple[int, ...]) -> dict[int, str] | None:
+    """Cut a shard's reply at its `## N. Title` headings. Every wanted heading must appear, in order; otherwise None
+    (the shard is treated like an empty reply: it gets one retry, then the Sidecar fails)."""
+    at: list[int] = []
+    cursor = 0
+    for n in wanted:
+        hit = re.compile(rf"^##[ \t]*{n}\.[ \t]+\S", re.M).search(text, cursor)
+        if hit is None:
+            return None
+        at.append(hit.start())
+        cursor = hit.end()
+    ends = [*at[1:], len(text)]
+    return {n: text[start:end].strip() for n, start, end in zip(wanted, at, ends)}
+
+
+def _esc_tag(text: str, tag: str) -> str:
+    return re.sub(rf"<(\\*)/({re.escape(tag)})>", lambda m: f"<\\{m.group(1)}/{m.group(2)}>", text)
+
+
+def _unesc_tag(text: str, tag: str) -> str:
+    return re.sub(rf"<\\(\\*)/({re.escape(tag)})>", lambda m: f"<{m.group(1)}/{m.group(2)}>", text)
+
+
+def wrap_user_messages(body: str) -> str:
+    return f"<{ALL_USER_MESSAGES_TAG}>\n{_esc_tag(body, ALL_USER_MESSAGES_TAG)}\n</{ALL_USER_MESSAGES_TAG}>"
+
+
+def assemble_summary(sections: dict[int, str]) -> str:
+    """Join the shards' sections in order 1-9. Section 6 goes inside its own tag so code can find it again."""
+    out: list[str] = []
+    for sec in SUMMARY_SECTIONS:
+        text = sections[sec.number]
+        if sec.number == 6:
+            head, _, body = text.partition("\n")
+            text = f"{head}\n{wrap_user_messages(body.strip())}"
+        out.append(text)
+    return "\n\n".join(out)
+
+
+_ALL_USER_MESSAGES_RX = re.compile(rf"<{ALL_USER_MESSAGES_TAG}>\n?(.*?)\n?</{ALL_USER_MESSAGES_TAG}>", re.S)
+_USER_MESSAGE_RX = re.compile(rf"<{USER_MESSAGE_TAG}>\n?(.*?)\n?</{USER_MESSAGE_TAG}>", re.S)
+
+
+def parse_user_messages(messages: list[dict[str, Any]]) -> str | None:
+    """Section 6 of the Recovery Header the conversation starts with, word for word; None when it does not start
+    with one that carries section 6 (a conversation never compacted, or compacted by the synchronous strategy)."""
+    first = messages[0] if messages else {}
+    content = first.get("content")
+    if first.get("role") != "user" or not isinstance(content, str) or not content.startswith("<conversation-summary>"):
+        return None
+    hit = _ALL_USER_MESSAGES_RX.search(content)
+    return _unesc_tag(hit.group(1), ALL_USER_MESSAGES_TAG) if hit else None
+
+
+def _items(block: str) -> list[str]:
+    found = _USER_MESSAGE_RX.findall(block)
+    return found if found else ([block.strip()] if block.strip() else [])
+
+
+def _shorten(item: str) -> str:
+    """One message cut to its first line (at most 200 characters) and a pointer to the Transcript."""
+    if SHORTENED_NOTE in item:
+        return item
+    first_line = next((ln.strip() for ln in item.splitlines() if ln.strip()), "")[:200]
+    return item if item.strip() == first_line else f"{first_line} {SHORTENED_NOTE}"
+
+
+def join_user_messages(old: str, new: str, budget: int) -> str:
+    """Old and new section-6 text joined (old first). Over `budget` tokens, the oldest messages are cut to their first
+    line with a pointer to the Transcript, one by one, until it fits or only the newest message is left whole."""
+    items = [*_items(old), *_items(new)]
+
+    def render() -> str:
+        return "\n".join(f"<{USER_MESSAGE_TAG}>\n{i}\n</{USER_MESSAGE_TAG}>" for i in items)
+
+    for n in range(len(items) - 1):
+        if estimate_text(render()) <= budget:
+            break
+        items[n] = _shorten(items[n])
+    return render()
+
+
+def carry_forward(summary: str, previous: str | None, budget: int) -> tuple[str, bool]:
+    """Put the previous header's section 6 in front of the new messages inside the Summary's all-user-messages tag.
+    Returns (summary, carried). No tag in the reply (the single request left it out): the whole reply is kept as it
+    is and nothing is carried for this compaction."""
+    hit = _ALL_USER_MESSAGES_RX.search(summary)
+    if hit is None:
+        return summary, False
+    if previous is None:
+        return summary, True
+    new = _unesc_tag(hit.group(1), ALL_USER_MESSAGES_TAG)
+    joined = wrap_user_messages(join_user_messages(previous, new, budget))
+    return summary[:hit.start()] + joined + summary[hit.end():], True
+
+
+# ---- running the requests --------------------------------------------------------------------------------------------
+
+class ShardFailed(RuntimeError):
+    pass
+
+
+async def _shard(model: SummaryModel, request: list[dict[str, Any]], tools: list[dict[str, Any]], wanted: tuple[int, ...],
+                 on_usage: UsageFn | None, started: asyncio.Event | None) -> dict[int, str]:
+    """One shard, with one retry: a tool call, an empty or unparsable reply, or a request error counts as a failure."""
+    why = ""
+    try:
+        for _ in range(2):
+            try:
+                text, why = await read_summary_reply(model, request, tools, on_usage,
+                                                     started.set if started is not None else None)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:   # any request error: retry once
+                why = f"{type(exc).__name__}: {exc}"
+                continue
+            if not why:
+                sections = split_sections(text, wanted)
+                if sections is not None:
+                    return sections
+                why = "the reply did not contain its section headings"
+        raise ShardFailed(why)
+    finally:
+        if started is not None:
+            started.set()   # whatever happened, never leave the next shards waiting for this one
+
+
+async def _single(model: SummaryModel, request: list[dict[str, Any]], tools: list[dict[str, Any]],
+                  on_usage: UsageFn | None) -> str:
+    why = ""
+    for _ in range(2):
+        try:
+            text, why = await read_summary_reply(model, request, tools, on_usage)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            why = f"{type(exc).__name__}: {exc}"
+            continue
+        if not why:
+            return text
+    raise ShardFailed(why)
+
+
+async def run_shards(model: SummaryModel, main_messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+                     snapshot: int, cfg: CompactionConfig, on_usage: UsageFn | None = None, *,
+                     shares_server: bool, window: int, cold_budget: int, explicit_cache: bool = False,
+                     local: bool = False, carries_previous: bool = False, extra: str = "") -> str:
+    """Write the nine-section Summary of main_messages[1:snapshot + 1] (main_messages[0] is the system message).
+
+    - Staggered shards (the compact model is on the main model's server and the prefix is at least
+      cfg.shard_min_tokens): shard A first; once A's stream gives its first event, B and C together. Each is one
+      request on the same prefix and tool list, so the server's cache entry written by A is read by B and C.
+    - Otherwise one request with all nine sections: on the main prefix when the compact model shares the server and it
+      fits the window, else a cold request (no tools, long messages shortened to cold_budget tokens).
+    A shard that fails twice fails the whole call; a summary with missing shards is never returned (Q12)."""
+    prefix_tokens = estimate_tokens(main_messages[:snapshot + 1]) + estimate_text(json.dumps(tools, ensure_ascii=False))
+    fits = window > 0 and shares_server
+    if fits and prefix_tokens >= cfg.shard_min_tokens:
+        longest = max(COMPACT_SUMMARY_OUTPUT_BUDGET, cfg.user_messages_budget)
+        biggest = max(estimate_text(shard_instruction(k, local=local, carries_previous=carries_previous)) for k in "ABC")
+        if prefix_tokens + biggest + longest <= window:
+            return await _staggered(model, main_messages, tools, snapshot, on_usage, explicit_cache, local,
+                                    carries_previous)
+    instruction = precompute_instruction(extra=extra, local=local, carries_previous=carries_previous,
+                                         wrap_user_messages=True)
+    if fits and prefix_tokens + estimate_text(instruction) + COMPACT_SUMMARY_OUTPUT_BUDGET + cfg.user_messages_budget <= window:
+        request = shard_request(main_messages, snapshot, instruction, explicit_cache=explicit_cache)
+        return await _single(model, request, tools, on_usage)
+    cold = shrink_for_summary(main_messages[1:snapshot + 1], max(2_000, cold_budget))
+    return await _single(model, [main_messages[0], *join_instruction(cold, instruction)], [], on_usage)
+
+
+async def _staggered(model: SummaryModel, main_messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+                     snapshot: int, on_usage: UsageFn | None, explicit_cache: bool, local: bool,
+                     carries_previous: bool) -> str:
+    def make(key: str, started: asyncio.Event | None) -> "asyncio.Task[dict[int, str]]":
+        instruction = shard_instruction(key, local=local, carries_previous=carries_previous)
+        request = shard_request(main_messages, snapshot, instruction, explicit_cache=explicit_cache)
+        return asyncio.ensure_future(_shard(model, request, tools, SHARD_SECTIONS[key], on_usage, started))
+
+    a_started = asyncio.Event()
+    tasks = [make("A", a_started)]
+    try:
+        await a_started.wait()
+        if tasks[0].done():
+            tasks[0].result()   # A failed before it sent anything useful: raise now, B and C never start
+        tasks += [make("B", None), make("C", None)]
+        parts = await asyncio.gather(*tasks)
+    except BaseException:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    sections: dict[int, str] = {}
+    for part in parts:
+        sections.update(part)
+    return assemble_summary(sections)

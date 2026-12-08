@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 
 import pytest
 
 from penna.context.compact import (ALL_USER_MESSAGES_TAG, NOT_A_USER_MESSAGE_RULE, RECOVERY_HEADER_END, SHARD_SECTIONS,
-                                   SUMMARY_PROMPT, SUMMARY_SECTIONS, CompactionConfig,
+                                   SUMMARY_PROMPT, SUMMARY_SECTIONS, CompactionConfig, estimate_tokens,
                                    precompute_instruction, precompute_prompt, shard_instruction, summary_instruction)
+from penna.context.precompute import (Sidecar, SidecarState, ShardFailed, assemble_summary, carry_forward,
+                                      join_user_messages, parse_user_messages, prefix_hash, run_shards, shard_request,
+                                      snapshot_boundary, split_sections, text_hash, write_sidecar_json)
+from penna.runtime import events as ev
 
 
 def _headings(prompt: str) -> list[int]:
@@ -222,3 +228,484 @@ def test_config_set_rebuilds_the_live_compaction_for_each_new_setting(tmp_path, 
     apply_config(app, "compact_shard_min_tokens", 1234)
     apply_config(app, "compact_user_messages_budget", 4321)
     assert (agent.config.compaction.shard_min_tokens, agent.config.compaction.user_messages_budget) == (1234, 4321)
+
+
+# ---- U3: the Snapshot -----------------------------------------------------------------------------------------------
+
+def _user(text: str) -> dict:
+    return {"role": "user", "content": text}
+
+
+def _assistant(text: str | None = None, *calls: str) -> dict:
+    m: dict = {"role": "assistant", "content": text}
+    if calls:
+        m["tool_calls"] = [{"id": c, "type": "function", "function": {"name": "Read", "arguments": "{}"}} for c in calls]
+    return m
+
+
+def _tool(call_id: str, text: str = "result") -> dict:
+    return {"role": "tool", "tool_call_id": call_id, "content": text}
+
+
+def test_snapshot_keeps_the_unread_round_out_of_the_summary():
+    msgs = [_user("a"), _assistant("done a"), _user("b"), _assistant(None, "c1", "c2"), _tool("c1"), _tool("c2")]
+    assert snapshot_boundary(msgs) == 3            # the assistant that asked for c1, c2 and its results stay in the tail
+
+
+def test_snapshot_never_splits_a_round_that_is_still_open():
+    msgs = [_user("a"), _assistant("ok"), _user("b"), _assistant(None, "c1", "c2"), _tool("c1")]   # c2 not answered yet
+    assert snapshot_boundary(msgs) == 3
+
+
+def test_snapshot_keeps_a_pending_request_in_the_tail():
+    msgs = [_user("a"), _assistant("ok"), _user("b"), _assistant("ok b"), _user("c")]
+    assert snapshot_boundary(msgs) == 4            # the unanswered user message "c" is not summarized
+
+
+def test_snapshot_after_a_final_answer_covers_everything():
+    msgs = [_user("a"), _assistant("ok"), _user("b"), _assistant("ok b")]
+    assert snapshot_boundary(msgs) == 4
+
+
+def test_snapshot_moves_back_before_an_earlier_call_that_never_got_a_result():
+    msgs = [_user("a"), _assistant("ok"), _user("b"), _assistant(None, "lost"), _user("c"), _assistant("ok c"), _user("d")]
+    assert snapshot_boundary(msgs) == 3            # a summary must not contain a tool call without its result
+
+
+@pytest.mark.parametrize("msgs", [[], [_user("only")], [_user("a"), _assistant(None, "c1"), _tool("c1")]],
+                         ids=["empty", "one-message", "first-round-unread"])
+def test_snapshot_is_zero_when_there_is_nothing_worth_summarizing(msgs):
+    assert snapshot_boundary(msgs) == 0
+
+
+def test_prefix_hash_follows_the_model_view_of_the_messages_before_the_end():
+    base = [_user("a"), _assistant("b"), _user("c")]
+    same = [{**base[0], "_private": 1}, base[1], _user("changed after the end")]
+    assert prefix_hash(base, 2) == prefix_hash(same, 2)               # private keys and later messages do not count
+    assert prefix_hash(base, 2) != prefix_hash([_user("a2"), *base[1:]], 2)
+    assert prefix_hash(base, 2) != prefix_hash(base, 3)
+    assert text_hash("x") == text_hash("x") != text_hash("y")
+
+
+# ---- U3: the Sidecar state machine ----------------------------------------------------------------------------------
+
+def _sidecar(**kw) -> Sidecar:
+    return Sidecar(snapshot=4, prefix_hash="p", system_hash="s", **kw)
+
+
+def test_the_sidecar_moves_only_along_the_legal_transitions():
+    s = _sidecar()
+    assert s.state is SidecarState.PENDING and s.pending
+    assert s.ready("S") and s.state is SidecarState.READY and s.summary == "S" and s.finished_at is not None
+    assert not s.fail("late") and s.state is SidecarState.READY      # a ready Sidecar cannot fail afterwards
+    assert s.discard("stale") and s.state is SidecarState.DISCARDED and s.reason == "stale"
+    assert not s.ready("again") and not s.discard("twice") and s.state is SidecarState.DISCARDED
+    failed = _sidecar()
+    assert failed.fail("boom") and failed.error == "boom" and failed.discard("cleanup")
+
+
+def test_a_ready_sidecar_is_usable_only_for_the_same_prefix_and_system_prompt():
+    s = _sidecar()
+    assert not s.usable_for("p", "s")                                 # still pending
+    s.ready("S")
+    assert s.usable_for("p", "s") and not s.usable_for("other", "s") and not s.usable_for("p", "other")
+
+
+def test_every_transition_calls_on_change_once_and_an_illegal_move_calls_nothing():
+    seen: list[SidecarState] = []
+    s = _sidecar(on_change=lambda sc: seen.append(sc.state))
+    s.ready("S")
+    s.fail("illegal move")
+    s.discard("x")
+    assert seen == [SidecarState.READY, SidecarState.DISCARDED]
+
+
+@pytest.mark.asyncio
+async def test_the_background_task_moves_the_state_itself():
+    async def ok() -> str:
+        return "summary"
+
+    async def boom() -> str:
+        raise RuntimeError("no model")
+
+    good, bad = _sidecar(), _sidecar()
+    good.start(ok())
+    bad.start(boom())
+    await asyncio.gather(good.task, bad.task)                         # nothing escapes the task: no exception to retrieve
+    assert good.state is SidecarState.READY and good.summary == "summary"
+    assert bad.state is SidecarState.FAILED and "RuntimeError: no model" in bad.error
+
+
+@pytest.mark.asyncio
+async def test_discarding_a_pending_sidecar_cancels_its_task():
+    gate = asyncio.Event()
+
+    async def slow() -> str:
+        await gate.wait()
+        return "never"
+
+    s = _sidecar()
+    s.start(slow())
+    await asyncio.sleep(0)
+    assert s.discard("new conversation")
+    await asyncio.gather(s.task, return_exceptions=True)
+    assert s.task.done() and s.state is SidecarState.DISCARDED and s.reason == "new conversation" and s.summary == ""
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_task_from_outside_marks_the_sidecar_discarded():
+    async def slow() -> str:
+        await asyncio.sleep(60)
+        return "never"
+
+    s = _sidecar()
+    s.start(slow())
+    await asyncio.sleep(0)
+    s.task.cancel()
+    await asyncio.gather(s.task, return_exceptions=True)
+    assert s.state is SidecarState.DISCARDED and s.reason == "cancelled"
+
+
+def test_the_debug_copy_is_written_into_the_trace_directory(tmp_path):
+    s = _sidecar()
+    s.ready("the summary")
+    path = write_sidecar_json(tmp_path, s)
+    assert path is not None and path.parent == tmp_path / "sidecar"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["state"] == "ready" and data["summary"] == "the summary" and data["snapshot"] == 4
+
+
+# ---- U3: shard requests and the staggered runner --------------------------------------------------------------------
+
+def _reply(*numbers: int) -> str:
+    out = []
+    for n in numbers:
+        body = f"<user-message>\nmessage {n}\n</user-message>" if n == 6 else f"- body of section {n}"
+        out.append(f"{SUMMARY_SECTIONS[n - 1].heading}\n{body}")
+    return "\n\n".join(out)
+
+
+A_TEXT, B_TEXT, C_TEXT = _reply(1, 2, 7, 8, 9), _reply(3, 4, 5), _reply(6)
+FULL_TEXT = assemble_summary({n: _reply(n) for n in range(1, 10)})     # one reply with section 6 already in its tag
+
+
+class ShardModel:
+    """Fake model for the summary requests. It tells which request it got from the instruction, records the order in
+    which requests start, and can hold a stream open (after its first event) until the test releases it."""
+    name = "fake"
+    base_url = "http://127.0.0.1:8080/v1"
+
+    def __init__(self, replies: dict[str, list] | None = None, *, hold: dict[str, asyncio.Event] | None = None) -> None:
+        self.replies: dict[str, list] = {"A": [A_TEXT], "B": [B_TEXT], "C": [C_TEXT], "full": [FULL_TEXT]}
+        self.replies.update(replies or {})
+        self.hold = hold or {}
+        self.requests: list[list[dict]] = []
+        self.tools: list[list[dict]] = []
+        self.started: list[str] = []
+        self.finished: list[str] = []
+
+    @staticmethod
+    def key_of(messages: list[dict]) -> str:
+        last = messages[-1]["content"]
+        tail = (last if isinstance(last, str) else json.dumps(last))[-6000:]
+        if "## 1. " in tail and "## 6. " in tail:
+            return "full"
+        return "C" if "## 6. " in tail else "B" if "## 3. " in tail else "A"
+
+    async def stream(self, messages, tools):
+        key = self.key_of(messages)
+        self.requests.append(messages)
+        self.tools.append(tools)
+        self.started.append(key)
+        script = self.replies[key].pop(0)
+        if isinstance(script, Exception):
+            raise script
+        if script == "TOOL":
+            yield ev.ToolCallStart(index=0, id="t1", name="Read")
+            return
+        half = max(1, len(script) // 2)
+        yield ev.TextDelta(text=script[:half])
+        if key in self.hold:
+            await self.hold[key].wait()
+        yield ev.TextDelta(text=script[half:])
+        yield ev.Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110, cached_tokens=0)
+        self.finished.append(key)
+
+
+TOOLS = [{"type": "function", "function": {"name": "Read"}}]
+
+
+def _main(filler: int = 50) -> list[dict]:
+    """A main request: the system message first, then three finished questions, then a newest round that is unread."""
+    msgs: list[dict] = [{"role": "system", "content": "SYSTEM"}]
+    for i in range(3):
+        msgs += [_user(f"question {i} " + "x" * filler), _assistant(f"answer {i} " + "y" * filler)]
+    return [*msgs, _user("latest"), _assistant(None, "c9"), _tool("c9")]
+
+
+def _snapshot(main: list[dict]) -> int:
+    return snapshot_boundary(main[1:])
+
+
+async def _run(model, main, cfg=None, snapshot=None, **kw):
+    options = dict(shares_server=True, window=1_000_000, cold_budget=100_000)
+    options.update(kw)
+    return await run_shards(model, main, TOOLS, _snapshot(main) if snapshot is None else snapshot,
+                            cfg or CompactionConfig(shard_min_tokens=1), None, **options)
+
+
+@pytest.mark.asyncio
+async def test_three_shards_write_one_summary_in_section_order_with_section_six_in_its_tag():
+    model = ShardModel()
+    text = await _run(model, _main())
+    assert _headings(text) == list(range(1, 10))
+    assert ("## 6. All user messages\n<all-user-messages>\n<user-message>\nmessage 6\n</user-message>\n"
+            "</all-user-messages>") in text
+    assert sorted(model.started) == ["A", "B", "C"] and len(model.requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_all_three_shard_requests_share_the_prefix_and_the_tool_list_and_differ_only_in_the_last_instruction():
+    model = ShardModel()
+    main = _main()
+    await _run(model, main, snapshot=4)    # the Snapshot ends after the assistant message "answer 1"
+    by_key = dict(zip(model.started, model.requests))
+    assert all(r[:-1] == main[:5] for r in by_key.values())                          # system + 4 messages, word for word
+    assert {r[-1]["role"] for r in by_key.values()} == {"user"}
+    assert len({r[-1]["content"] for r in by_key.values()}) == 3                     # only the instruction differs
+    assert all("question 2" not in json.dumps(r) for r in by_key.values())          # nothing after the Snapshot is sent
+    assert model.tools == [TOOLS, TOOLS, TOOLS]
+
+
+@pytest.mark.asyncio
+async def test_when_the_last_shared_message_is_a_user_message_the_instruction_joins_it_and_the_rest_stays_identical():
+    model = ShardModel()
+    main = _main()
+    await _run(model, main, snapshot=5)    # the Snapshot ends after the user message "question 2"
+    by_key = dict(zip(model.started, model.requests))
+    assert all(r[:-1] == main[:5] for r in by_key.values())
+    assert all(len(r) == 6 and r[-1]["content"].startswith(main[5]["content"] + "\n\n") for r in by_key.values())
+    assert len({r[-1]["content"] for r in by_key.values()}) == 3
+
+
+@pytest.mark.asyncio
+async def test_b_and_c_start_together_as_soon_as_a_streams_its_first_event_without_waiting_for_a_to_finish():
+    hold = {"A": asyncio.Event()}
+    model = ShardModel(hold=hold)
+    main = _main()
+    task = asyncio.ensure_future(_run(model, main))
+    for _ in range(30):
+        await asyncio.sleep(0)
+    assert model.started[0] == "A" and sorted(model.started) == ["A", "B", "C"]
+    assert "A" not in model.finished                    # A is still streaming when B and C are sent
+    hold["A"].set()
+    assert _headings(await task) == list(range(1, 10))
+
+
+@pytest.mark.asyncio
+async def test_b_and_c_are_not_sent_while_a_has_sent_nothing():
+    class SilentA(ShardModel):
+        async def stream(self, messages, tools):
+            if self.key_of(messages) != "A":
+                async for e in super().stream(messages, tools):
+                    yield e
+                return
+            self.started.append("A")
+            self.requests.append(messages)
+            self.tools.append(tools)
+            await self.hold["A"].wait()
+            yield ev.TextDelta(text=A_TEXT)
+
+    model = SilentA(hold={"A": asyncio.Event()})
+    task = asyncio.ensure_future(_run(model, _main()))
+    for _ in range(30):
+        await asyncio.sleep(0)
+    assert model.started == ["A"]                       # no event from A yet: B and C have not been sent
+    model.hold["A"].set()
+    assert _headings(await task) == list(range(1, 10))
+    assert model.started[0] == "A" and sorted(model.started) == ["A", "B", "C"]
+
+
+@pytest.mark.asyncio
+async def test_below_the_shard_threshold_one_request_writes_all_nine_sections_on_the_main_prefix():
+    model = ShardModel()
+    text = await _run(model, _main(), CompactionConfig(shard_min_tokens=10**9))
+    assert model.started == ["full"] and len(model.requests) == 1
+    assert _headings(text) == list(range(1, 10)) and "<all-user-messages>" in text
+    assert model.tools == [TOOLS]                       # same tool list as the main request, so the server cache applies
+
+
+@pytest.mark.asyncio
+async def test_when_the_compact_model_is_on_another_server_one_cold_request_is_sent_without_tools():
+    model = ShardModel()
+    text = await _run(model, _main(), shares_server=False)
+    assert model.started == ["full"] and model.tools == [[]]
+    assert _headings(text) == list(range(1, 10))
+
+
+@pytest.mark.asyncio
+async def test_a_summary_that_does_not_fit_the_window_is_written_by_a_cold_request():
+    model = ShardModel()
+    main = _main(filler=2000)
+    await _run(model, main, window=estimate_tokens(main) // 2)
+    assert model.started == ["full"] and model.tools == [[]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["TOOL", "", RuntimeError("503"), "no headings at all"],
+                         ids=["tool-call", "empty", "request-error", "no-headings"])
+async def test_a_failing_shard_is_retried_once_and_the_retry_can_succeed(bad):
+    model = ShardModel({"B": [bad, B_TEXT]})
+    text = await _run(model, _main())
+    assert model.started.count("B") == 2 and _headings(text) == list(range(1, 10))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["TOOL", "", RuntimeError("503")], ids=["tool-call", "empty", "request-error"])
+async def test_a_shard_that_fails_twice_fails_the_whole_summary(bad):
+    model = ShardModel({"C": [bad, bad]})
+    with pytest.raises(ShardFailed):
+        await _run(model, _main())
+    assert model.started.count("C") == 2
+
+
+@pytest.mark.asyncio
+async def test_when_a_fails_twice_b_and_c_are_never_sent():
+    model = ShardModel({"A": ["", ""]})
+    with pytest.raises(ShardFailed):
+        await _run(model, _main())
+    assert model.started == ["A", "A"]
+
+
+@pytest.mark.asyncio
+async def test_the_single_request_also_retries_once_then_fails():
+    model = ShardModel({"full": ["TOOL", "TOOL"]})
+    with pytest.raises(ShardFailed):
+        await _run(model, _main(), CompactionConfig(shard_min_tokens=10**9))
+    assert model.started == ["full", "full"]
+
+
+def test_without_explicit_cache_marks_the_instruction_joins_the_last_user_message():
+    main = [{"role": "system", "content": "S"}, _user("q"), _assistant("a"), _user("q2"), _assistant(None, "c")]
+    req = shard_request(main, 3, "INSTR")
+    assert req[-1] == {"role": "user", "content": "q2\n\nINSTR"} and len(req) == 4
+    assert not any("_cache_here" in m for m in req)
+
+
+def test_with_explicit_cache_marks_the_last_shared_message_and_keeps_the_instruction_separate():
+    main = [{"role": "system", "content": "S"}, _user("q"), _assistant("a"), _user("q2"), _assistant(None, "c")]
+    req = shard_request(main, 3, "INSTR", explicit_cache=True)
+    assert req[-2] == {"role": "user", "content": "q2", "_cache_here": True}
+    assert req[-1] == {"role": "user", "content": "INSTR"} and "_cache_here" not in req[0]
+    assert "_cache_here" not in main[3]                  # the session's own messages are not touched
+
+
+# ---- U3: the Anthropic cache breakpoint -----------------------------------------------------------------------------
+
+def _anthropic_bodies(main: list[dict], snapshot: int) -> dict[str, dict]:
+    from penna.model.providers.anthropic import AnthropicModel
+    from penna.model.sampling import Sampling
+    model = AnthropicModel(api_key="k", model="claude-sonnet-5-5")
+    return {key: model.build_body(shard_request(main, snapshot, shard_instruction(key), explicit_cache=True), TOOLS,
+                                  Sampling())
+            for key in "ABC"}
+
+
+def _blocks(body: dict) -> list[dict]:
+    return [b for m in body["messages"] for b in m["content"]]
+
+
+@pytest.mark.parametrize("snapshot", [4, 5, 7], ids=["ends-on-assistant", "ends-on-user", "ends-on-user-before-tool-round"])
+def test_the_three_anthropic_shard_payloads_are_identical_up_to_and_including_the_shared_breakpoint(snapshot):
+    main = _main()
+    bodies = _anthropic_bodies(main, snapshot)
+    marks = {k: [i for i, b in enumerate(_blocks(body)) if "cache_control" in b] for k, body in bodies.items()}
+    assert len({tuple(m) for m in marks.values()}) == 1
+    shared, last = marks["A"]
+    assert last == len(_blocks(bodies["A"])) - 1 and shared < last                  # one shared mark and the rolling mark
+    for key in "BC":
+        assert bodies[key]["system"] == bodies["A"]["system"] and bodies[key]["tools"] == bodies["A"]["tools"]
+        assert _blocks(bodies[key])[:shared + 1] == _blocks(bodies["A"])[:shared + 1]    # includes the marked block itself
+    assert len({json.dumps(_blocks(b)[shared + 1:]) for b in bodies.values()}) == 3     # only the instruction differs
+    for body in bodies.values():
+        breakpoints = sum("cache_control" in b for b in [*body["system"], *_blocks(body)])
+        assert breakpoints <= 4
+
+
+def test_the_shared_breakpoint_sits_on_the_last_block_of_the_last_shared_message():
+    main = _main()
+    body = _anthropic_bodies(main, 4)["A"]            # the last shared message is the assistant answer "answer 1"
+    blocks = _blocks(body)
+    shared = [i for i, b in enumerate(blocks) if "cache_control" in b][0]
+    assert blocks[shared]["type"] == "text" and blocks[shared]["text"].startswith("answer 1")
+
+
+def test_without_the_mark_the_rolling_breakpoint_alone_would_end_inside_the_instruction():
+    from penna.model.providers.anthropic import AnthropicModel
+    from penna.model.sampling import Sampling
+    main = _main()
+    body = AnthropicModel(api_key="k", model="claude-sonnet-5-5").build_body(
+        shard_request(main, 4, shard_instruction("A")), TOOLS, Sampling())
+    assert sum("cache_control" in b for b in _blocks(body)) == 1                    # only the rolling mark, on the instruction
+
+
+def test_the_private_mark_never_reaches_an_openai_compatible_server():
+    from penna.model.client import without_cache_marks
+    req = shard_request(_main(), 4, "INSTR", explicit_cache=True)
+    clean = without_cache_marks(req)
+    assert not any("_cache_here" in m for m in clean) and clean[-1] == req[-1] and len(clean) == len(req)
+    plain = [{"role": "user", "content": "x"}]
+    assert without_cache_marks(plain) is plain
+
+
+# ---- U3: section parsing and carry-forward --------------------------------------------------------------------------
+
+def test_split_sections_needs_every_wanted_heading_in_order():
+    assert list(split_sections(B_TEXT, (3, 4, 5)) or {}) == [3, 4, 5]
+    assert split_sections(B_TEXT, (3, 4, 5, 6)) is None
+    assert split_sections("## 5. x\n## 3. y", (3, 5)) is None          # out of order
+    sections = split_sections("chatter before\n" + A_TEXT, (1, 2, 7, 8, 9))
+    assert sections is not None and sections[1].startswith("## 1. ")
+
+
+def test_assemble_wraps_section_six_and_escapes_a_closing_tag_inside_a_message():
+    parts = {n: f"## {n}. T\n- b" for n in range(1, 10)}
+    parts[6] = "## 6. All user messages\n<user-message>\nsay </all-user-messages> now\n</user-message>"
+    text = assemble_summary(parts)
+    assert text.count("</all-user-messages>") == 1                         # the one inside the message is escaped
+    header = [{"role": "user", "content": f"<conversation-summary>\n{text}\n</conversation-summary>"}]
+    assert "say </all-user-messages> now" in (parse_user_messages(header) or "")
+
+
+def test_parse_user_messages_needs_a_recovery_header_at_the_start():
+    assert parse_user_messages([]) is None
+    assert parse_user_messages([_user("hello")]) is None
+    assert parse_user_messages([_user("<conversation-summary>\nno section six\n</conversation-summary>")]) is None
+
+
+def test_join_keeps_old_then_new_and_cuts_the_oldest_to_a_first_line_when_over_budget():
+    old = ("<user-message>\nfirst line\nsecond line\n</user-message>\n<user-message>\nmiddle " + "m" * 400
+           + "\n</user-message>")
+    new = "<user-message>\nnewest message " + "n" * 400 + "\n</user-message>"
+    roomy = join_user_messages(old, new, 10**6)
+    assert roomy.index("first line\nsecond line") < roomy.index("middle") < roomy.index("newest")
+    tight = join_user_messages(old, new, 150)
+    assert "first line [shortened; the full message is in the Transcript]" in tight and "second line" not in tight
+    assert "n" * 400 in tight                                              # the newest message is never cut
+
+
+def test_carry_forward_puts_the_old_messages_before_the_new_ones():
+    new_summary = ("x\n## 6. All user messages\n<all-user-messages>\n<user-message>\nnew one\n</user-message>\n"
+                   "</all-user-messages>\ny")
+    out, carried = carry_forward(new_summary, "<user-message>\nold one\n</user-message>", 10**6)
+    assert carried and out.index("old one") < out.index("new one") and out.startswith("x\n") and out.endswith("\ny")
+
+
+def test_a_reply_without_the_tag_is_kept_whole_and_nothing_is_carried():
+    reply = "## 6. All user messages\nthey asked for things"
+    assert carry_forward(reply, "<user-message>\nold\n</user-message>", 10**6) == (reply, False)
+
+
+def test_without_a_previous_header_the_summary_is_unchanged():
+    summary = "## 6. All user messages\n<all-user-messages>\nA\n</all-user-messages>"
+    assert carry_forward(summary, None, 100) == (summary, True)

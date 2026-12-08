@@ -153,6 +153,13 @@ def _is_image_part(part: Any) -> bool:
     return isinstance(part, dict) and part.get("type") == "image_url"
 
 
+def without_cache_marks(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """去掉摘要請求的私有 _cache_here 標記（只有 Anthropic 用得到）；沒有標記時回傳原本的 list。"""
+    if not any("_cache_here" in m for m in messages):
+        return messages
+    return [{k: v for k, v in m.items() if k != "_cache_here"} for m in messages]
+
+
 def split_tool_images(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """OpenAI Chat Completions 的 tool 訊息只收文字：把 tool 結果裡的 image_url 移到同一段連續 tool 訊息後面的 user 訊息。
 
@@ -640,7 +647,7 @@ class OpenAIModel:
         async with self.semaphore:
             effective = sampling.over(self.sampling) if sampling is not None else self.sampling
             params = {k: v for k, v in effective.request_body().items() if k not in self.rejected_params}
-            body = dict(model=self.name, messages=split_tool_images(messages), stream=True, **params)
+            body = dict(model=self.name, messages=split_tool_images(without_cache_marks(messages)), stream=True, **params)
             if (effective.effort and effective.effort in self.effort_levels()
                     and "reasoning_effort" not in self.rejected_params
                     and "reasoning_effort" not in body):

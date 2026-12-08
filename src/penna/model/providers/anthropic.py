@@ -290,12 +290,23 @@ def _convert(messages: list[dict[str, Any]], stale: set[str]) -> tuple[list[dict
             push("user", [_tool_result_block(m, ids)])
         elif role == "user":
             push("user", _parts(m.get("content")))
+        if m.get("_cache_here") and out:   # 摘要請求：這則是各分片共用的最後一則，斷點放在它的最後一個區塊
+            _mark_last_cacheable(out[-1]["content"])
     for msg in out:
         if msg["role"] == "user":     # tool_result 一定要排在同一則 user 訊息的文字前面
             blocks = msg["content"]
             msg["content"] = ([b for b in blocks if b["type"] == "tool_result"]
                               + [b for b in blocks if b["type"] != "tool_result"])
     return system_blocks, out
+
+
+def _mark_last_cacheable(blocks: list[dict[str, Any]]) -> None:
+    """在最後一個能放斷點的區塊放 cache_control。precompute 策略的三個摘要請求共用同一段前綴，分片指示是各自的最後一則：
+    共用前綴的最後一塊放一個斷點，三個請求才讀得到同一筆快取（滾動斷點只會停在各自的分片指示上）。"""
+    for block in reversed(blocks):
+        if block["type"] in _CACHEABLE:
+            block["cache_control"] = dict(_EPHEMERAL)
+            return
 
 
 def _mark_cache(system_blocks: list[dict[str, Any]], convo: list[dict[str, Any]]) -> None:
