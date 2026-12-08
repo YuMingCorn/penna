@@ -12,13 +12,14 @@ from typing import TYPE_CHECKING, Any
 from rich.console import Console, Group
 from rich.text import Text
 
-from ..config.defaults import int_constant
+from ..config.defaults import CONSTANTS, constant, int_constant, set_constant_overrides
 from ..config.sources import (JSON_SOURCES, Resolved, SourceInputs, describe, shadow_summary, short_label,
                               written_value_notice)
 from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
                               USER_SCOPE_KEYS, Config, compaction_for, config_value, mask_api_key, mask_url_password,
                               parse_token_count, profile_guards, project_dir, resolve_config_settings, valid_env_name)
 from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
+from ..context.user_file import slot_for_setting
 from ..model.repetition import RepetitionConfig
 from ..permission.modes import MODES, normalize_mode
 from ..cli.render import Renderer, data_table, fmt_n, kv_table, safe, section
@@ -1712,7 +1713,8 @@ _LEGACY_KEYS = {"ip": "base_url", "host": "base_url", "url": "base_url", "base_u
                 "model": "model"}
 _LEGACY_MESSAGES = {"base_url": "端點位址已切換為 {}", "api_key": "API Key 已更新為 {}", "model": "模型已切換為 {}"}
 CONFIG_USAGE = ("用法：/config list | /config get <鍵> | /config set <鍵> <值> [--scope user|project|local] | "
-                "/config reset <鍵> [--scope user|project|local]（預設 local；空字串寫 \"\"）")
+                "/config reset <鍵> [--scope user|project|local]（預設 local；空字串寫 \"\"）| "
+                "/config reload（重新讀設定檔：手動改過 JSON 後用）")
 
 
 def live_config_value(app: App, key: str) -> Any:
@@ -1785,6 +1787,8 @@ def _apply_and_record(app: App, key: str, value: Any, scope: str, source: str) -
     old = live_config_value(app, key)
     note = apply_config(app, key, value)
     record_setting(app, scope, key, old, value, source)
+    if isinstance(getattr(app.cfg, "resolved_values", None), dict):
+        app.cfg.resolved_values[key] = value        # /config reload 只套用「檔案自己變了」的鍵；這個值已經套用過
     return note
 
 
@@ -1816,8 +1820,8 @@ def effective_sources(app: App) -> dict[str, Resolved]:
     """Effective Source and Shadowed Values of every setting, from the sources captured at startup plus the settings
     files as they are now (so a just-written value shows up)."""
     inputs = getattr(app.cfg, "source_inputs", None) or SourceInputs()
-    return resolve_config_settings(inputs, load_settings(
-        app.agent.scope.workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False))).layers)
+    settings = load_settings(app.agent.scope.workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False)))
+    return resolve_config_settings(inputs, settings.layers, settings.generated_settings())
 
 
 def profile_default(app: App, key: str) -> Any:
@@ -1828,11 +1832,14 @@ def profile_default(app: App, key: str) -> Any:
 
 def _scope_text(source: Resolved) -> str:
     """「project」「環境變數 AGENT_MODEL」「—」: where the value in force comes from."""
+    if source.generated:
+        return "user（自動產生的預設值）"
     return source.source if source.source in JSON_SOURCES else "—" if source.source == "default" else describe(source)
 
 
 def _source_cell(source: Resolved) -> str:
-    return short_label(source) + ("*" if source.shadowed else "")
+    """The short source label. A Generated Default is the built-in default written into the file, so it reads as 「—」."""
+    return ("—" if source.generated else short_label(source)) + ("*" if source.shadowed else "")
 
 
 def _config_list(app: App, rest: str = "") -> Result:
@@ -1857,6 +1864,10 @@ def _config_get(app: App, rest: str) -> Result:
     source = effective_sources(app)[key]
     app.console.print(f"{key} = {spec.format(live_config_value(app, key))}（範圍：{_scope_text(source)}）", soft_wrap=True)
     app.console.print(Text(f"  {spec.description}", style="dim"), soft_wrap=True)
+    if source.generated:
+        app.console.print(Text(f"  user 設定檔裡的 {key} 是 Penna 自動寫的內建預設值，不是你的選擇；"
+                               f"/config set {key} <值> --scope user 之後，升級時才不會被新的預設值取代", style="dim"),
+                          soft_wrap=True)
     if source.shadowed:
         app.console.print(Text(f"  被蓋過、沒有生效的值：{shadow_summary(source, spec.format)}", style="yellow"),
                           soft_wrap=True)
@@ -1931,7 +1942,11 @@ def _config_reset(app: App, rest: str) -> Result:
     workdir, spec = app.agent.scope.workdir, CONFIG_SPECS[key]
     winner = effective_sources(app)[key].source
     removed = reset_setting(key, scope, workdir)
-    head = f"已從 {scope} 移除 {key}" if removed else f"{scope} 範圍沒有設定 {key}"
+    kept_in_file = scope == "user" and slot_for_setting(key) is not None       # User 檔保持完整：還原＝寫回內建預設值
+    if kept_in_file:
+        head = f"已把 {scope} 範圍的 {key} 還原成內建預設值" if removed else f"{scope} 範圍的 {key} 已經是內建預設值"
+    else:
+        head = f"已從 {scope} 移除 {key}" if removed else f"{scope} 範圍沒有設定 {key}"
     if not removed or winner != scope:
         c.print(Text(f"{head}；目前值維持 {spec.format(live_config_value(app, key))}", style="yellow"),
                 soft_wrap=True)
@@ -2007,8 +2022,54 @@ def _measure_console(app: App, width: int) -> Console:
     return Console(file=file, width=width, force_terminal=True, highlight=False)
 
 
+def _config_reload(app: App, rest: str) -> Result:
+    """Re-read the settings files and apply what a hand edit changed (no file watcher, Q19). Only keys whose value in
+    force changed because of the files are applied: a session-only switch (/language, Shift+Tab) stays as it is."""
+    c, cfg = app.console, app.cfg
+    constants_before = {name: constant(name) for name in CONSTANTS}
+    settings = load_settings(app.agent.scope.workdir, restrict_project=bool(getattr(cfg, "restrict_project", False)))
+    set_constant_overrides(settings.constants)
+    resolved = resolve_config_settings(getattr(cfg, "source_inputs", None) or SourceInputs(), settings.layers,
+                                       settings.generated_settings())
+    for err in settings.errors:
+        c.print(Text(f"設定檔讀取失敗：{err}", style="red"), soft_wrap=True)
+    remembered = getattr(cfg, "resolved_values", None)
+    if not isinstance(remembered, dict):
+        remembered = {}
+    lines: list[str] = []
+    for key, spec in CONFIG_SPECS.items():
+        new = resolved[key].value
+        old = live_config_value(app, key)
+        if remembered.get(key, old) == new:
+            remembered[key] = new
+            continue
+        try:
+            note = apply_config(app, key, new)
+        except (ValueError, TypeError, AttributeError) as e:
+            lines.append(f"{key}：新值 {spec.format(new)} 套用失敗（{e}）")
+            continue
+        record_setting(app, resolved[key].source if resolved[key].source in JSON_SOURCES else "session", key, old, new,
+                       "/config reload")
+        remembered[key] = new
+        lines.append(f"{key}：{spec.format(old)} → {spec.format(new)}{note}")
+    cfg.resolved_values = remembered
+    for name in CONSTANTS:
+        now = constant(name)
+        if now != constants_before[name]:
+            later = "（下次啟動才生效）" if CONSTANTS[name].restart_bound else ""
+            lines.append(f"常數 {name}：{constants_before[name]} → {now}{later}")
+    if lines:
+        c.print(Text("已重新讀取設定檔，有變動的項目：", style="green"))
+        for line in lines:
+            c.print(Text(f"  {line}", style="green"), soft_wrap=True)
+    else:
+        c.print(Text("已重新讀取設定檔，沒有需要套用的變動", style="green"))
+    c.print(Text("hooks、MCP 伺服器、權限規則與 skillPaths 不會在這裡重讀，改了要重新啟動 penna", style="dim"), soft_wrap=True)
+    return Result(error=bool(settings.errors))
+
+
 _CONFIG_SUBCOMMANDS: dict[str, Callable[[App, str], Result]] = {
-    "list": _config_list, "get": _config_get, "set": _config_set, "reset": _config_reset,
+    "list": _config_list, "get": _config_get, "set": _config_set, "reset": _config_reset, "reload": _config_reload,
 }
 
 
@@ -2017,8 +2078,8 @@ def run_config_subcommand(sub: str, rest: str, app: App) -> Result | None:
     return handler(app, rest) if handler is not None else None
 
 
-@command("/settings", "[list|get|set|reset] …",
-         "開啟 Settings 頁，用方向鍵選設定、Enter 修改；也可用 list/get/set/reset 子指令（別名 /config）", "config", aliases=("/config",))
+@command("/settings", "[list|get|set|reset|reload] …",
+         "開啟 Settings 頁，用方向鍵選設定、Enter 修改；也可用 list/get/set/reset/reload 子指令（別名 /config）", "config", aliases=("/config",))
 async def cmd_settings(app: App, args: str) -> Result | None:
     from ..context.settings import local_settings_path, save_local_model_settings
 

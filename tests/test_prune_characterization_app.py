@@ -15,6 +15,8 @@ from penna.cli.app import build
 from penna.cli.args import parse_args
 from penna.context.config import LoadedEnv
 
+from .user_file_helpers import settle_user_file
+
 
 @pytest.fixture
 def work(tmp_path, monkeypatch) -> Path:
@@ -26,6 +28,7 @@ def work(tmp_path, monkeypatch) -> Path:
         if var.startswith(("AGENT_", "OPENAI_", "PENNA_")):
             monkeypatch.delenv(var)
     monkeypatch.setenv("PENNA_HOME", str(home / "penna-home"))
+    settle_user_file()
     monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     folder = tmp_path / "repo"
     folder.mkdir()

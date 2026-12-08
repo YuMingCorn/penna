@@ -142,6 +142,7 @@ def scratch(tmp_path, monkeypatch):
         os.environ["PENNA_HOME"] = str(home)
         monkeypatch.setattr(config_module, "__file__", str(pkg / "context" / "config.py"))
         monkeypatch.setattr(config_module, "_INJECTED_ENV", {})
+        monkeypatch.setattr(cli_app, "_sync_user_file", lambda *_a, **_k: None)   # 這裡測的是來源順序：User 檔照測試寫的讀（同步另有 test_user_file.py）
         monkeypatch.chdir(proj)
         yield Scratch(tmp_path, home, proj, pkg)
 

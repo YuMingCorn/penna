@@ -56,24 +56,15 @@ The checks that catch mistakes are listed in [Development and testing](#developm
    curl -fsSL https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.sh | sh
    ```
 
-2. Create your configuration file at `~/.penna/.env` (Windows: `%USERPROFILE%\.penna\.env`):
+2. Create your configuration files in `~/.penna/` (Windows: `%USERPROFILE%\.penna\`) and point penna at your model server:
 
    ```bash
-   penna setup
+   penna setup --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key ollama
    ```
 
-3. Open `~/.penna/.env` and point penna at your model server:
+   `penna setup` writes `~/.penna/settings.json`, a complete file that lists every setting and tunable constant with its default, and `~/.penna/.env`, which holds only the API key (any value for a local server without one). The flags are optional: `--base-url` and `--model` go into `settings.json` as your own values, `--api-key` goes into `.env`. An existing file is never overwritten. When a later release changes a default, values you did not touch follow it and one startup line lists the change; values you set are kept. `/config reload` re-reads the file after you edit it by hand.
 
-   ```ini
-   # The server's OpenAI-compatible /v1 address
-   OPENAI_BASE_URL=http://127.0.0.1:11434/v1
-   # The server's API key; any value for a local server without one
-   OPENAI_API_KEY=ollama
-   # Leave empty to use the first model the server lists
-   AGENT_MODEL=qwen3-coder:30b
-   # Must equal the server's real context window
-   AGENT_CONTEXT_TOKENS=65536
-   ```
+3. Open `~/.penna/settings.json` to adjust anything else. In the `model` block, `base_url` is the server address, `name` is the model (leave empty to use the first model the server lists), and `context_tokens` must equal the server's real context window. Keep keys and tokens out of this file: they belong in `.env`.
 
 4. Go to the folder you want to work in and start penna:
 
@@ -84,7 +75,7 @@ The checks that catch mistakes are listed in [Development and testing](#developm
 
    To work in a browser instead, run `penna web`. It opens a page on `127.0.0.1`.
 
-Your model server must support streaming `/chat/completions` with function calling. At startup, penna asks the server for its context window and warns when `AGENT_CONTEXT_TOKENS` differs.
+Your model server must support streaming `/chat/completions` with function calling. At startup, penna asks the server for its context window and warns when the `context_tokens` setting differs.
 
 ## 4. Install
 
@@ -101,7 +92,7 @@ Each script does three things:
 
 1. It installs [uv](https://docs.astral.sh/uv/) with the official uv installer when `uv` is not on your `PATH`.
 2. It runs `uv tool install --python 3.12` on the wheel from the latest GitHub release. uv downloads Python 3.12 when you do not have it.
-3. It prints the next steps: `penna setup`, then edit `~/.penna/.env`, then `penna`.
+3. It prints the next steps: `penna setup`, then edit `~/.penna/settings.json` and `~/.penna/.env`, then `penna`.
 
 To install from another source, set `PENNA_SOURCE` before you run the script. The value can be a git URL, a wheel file or URL, or a local folder:
 
@@ -236,7 +227,7 @@ Flags: `--init`, `-p` / `--print`, `--output-format text|json|stream-json`, `--w
 
 | Subcommand | Effect |
 |---|---|
-| `penna setup` | Creates `~/.penna/.env` and exits. `--init` is an alias. |
+| `penna setup` | Creates or completes `~/.penna/settings.json` (every setting and constant with its default) and a key-only `~/.penna/.env`, then exits. `--base-url` and `--model` write your own values into `settings.json`; `--api-key` writes the key into a new `.env`. `--init` is an alias. |
 | `penna config [list|get|set|reset] ...` | Runs `/config` (the alias of `/settings`) through a fast config path without building the agent or connecting to a model. |
 | `penna skills [name|add <source> [name...]|remove <name>]` | Lists, shows, installs, or removes skills. |
 | `penna web [--port N] [--no-browser] [--shortcut]` | Runs penna in the browser on this computer. `--shortcut` creates a desktop shortcut on Windows. |

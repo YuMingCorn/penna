@@ -409,7 +409,8 @@ def test_scope_precedence_and_reset_falls_back(work):
     assert load_settings(work).config_scopes["temperature"] == "user"
     assert reset_setting("temperature", "user", workdir=work)
     s = load_settings(work)
-    assert s.saved_value("temperature") is None and "temperature" not in s.config_scopes
+    assert "config.temperature" in s.generated and s.saved_value("temperature") == 0.0    # User 檔保持完整：寫回內建預設值（ADR 0002）
+    assert reset_setting("temperature", "user", workdir=work) is False                       # 已經是自動產生的預設值
     assert "config" not in read_json(settings_path_for_scope("local", work))   # 空區塊一併移除
     with pytest.raises(KeyError):
         reset_setting("nope", workdir=work)

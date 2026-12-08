@@ -6,7 +6,7 @@ import os
 import re
 from dataclasses import MISSING, dataclass, field, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Literal, Mapping, NamedTuple, TypeVar, cast
 
 from ..config.defaults import float_constant, int_constant
 from ..config.sources import (ENV_SOURCES, JSON_SOURCES, DotenvFile, Resolved, SettingDef, SourceInputs,
@@ -180,13 +180,37 @@ def env_template() -> str:
     return (Path(__file__).resolve().parents[1] / ".env.example").read_text(encoding="utf-8")
 
 
-def init_user_env() -> tuple[Path, bool]:
+USER_ENV_HEADER = (
+    "# penna 的金鑰檔（含金鑰，不要提交到 git）。\n"
+    "# 端點位址、模型和其他設定都在同一個資料夾的 settings.json（用 /config set 或直接編輯）；這裡只放金鑰。\n"
+    "# 伺服器用 --api-key 啟動時填同一個值；Ollama 隨便填（例如 ollama）；雲端 API 填金鑰；都沒有就留空。\n")
+
+
+def dotenv_line(name: str, value: str) -> str:
+    """`NAME=value` that python-dotenv reads back as `value` (single quotes when the text has characters it would cut)."""
+    if any(ch in value for ch in ("\n", "\r", "\0")):
+        raise ValueError(f"{name} 的值不可含換行")
+    if not value or re.fullmatch(r"[A-Za-z0-9_.:/+=@-]+", value):
+        return f"{name}={value}\n"
+    if "'" in value:
+        raise ValueError(f"{name} 的值含單引號，無法安全寫進 .env；請自己編輯 {user_env_path()}")
+    return f"{name}='{value}'\n"
+
+
+def init_user_env(api_key: str = "") -> tuple[Path, bool]:
+    """Create ~/.penna/.env holding only the key (private file). An existing file is never touched."""
     path = user_env_path()
     if path.exists():
         return path, False
     path.parent.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIR_MODE)
-    create_private_text(path, env_template())
+    create_private_text(path, USER_ENV_HEADER + dotenv_line("OPENAI_API_KEY", api_key.strip()))
     return path, True
+
+
+def user_dotenv_file() -> DotenvFile | None:
+    """~/.penna/.env as a Setting Source (every name it sets), or None when there is no such file."""
+    path = user_env_path()
+    return DotenvFile("user_env", str(path), _dotenv_values(str(path))) if path.is_file() else None
 
 
 _SECRET_NAME = re.compile(r"KEY|TOKEN(?!S)|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
@@ -418,6 +442,7 @@ class Config:
     provider_from_settings: bool = False   # provider 來自 settings（/config set provider）而不是 AGENT_PROVIDER
     restrict_project: bool = False    # 專案尚未受信任：/config 重新讀設定檔時也要拿掉專案的風險項目
     source_inputs: Any = field(default=None, repr=False)    # 啟動時的來源快照（.env 檔、真實環境變數、旗標；只含設定用的名稱），/config 用它重新解析來源
+    resolved_values: dict[str, Any] = field(default_factory=dict, repr=False)    # 設定檔目前生效的值（設定鍵 → 值），/config reload 用它判斷哪些鍵被檔案改過
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -441,10 +466,11 @@ class Config:
                       base_url_explicit=any(c.source in ENV_SOURCES for c in (
                           base_url.effective, *base_url.shadowed, *(c for c, _why in base_url.rejected))),
                       base_url_from_flag=base_url.source == "flag",
-                      provider_from_settings=resolved["provider"].source in JSON_SOURCES,
+                      provider_from_settings=_written_in_settings(resolved["provider"]),
                       endpoint_fields_above_env=frozenset(k for k in ("base_url", "api_key", "model")
-                                                          if resolved[k].source in (*JSON_SOURCES, "flag")))
+                                                          if resolved[k].source == "flag" or _written_in_settings(resolved[k])))
         cfg = cls(**values)
+        cfg.resolved_values = {key: resolved[key].value for key in CONFIG_SPECS}
         apply_model_profile(cfg, str(resolved["model_profile"].value), explicit_profile_fields(resolved))
         return cfg
 
@@ -737,9 +763,12 @@ def _is_cloud_provider(provider: Resolved) -> bool:
     return provider.value in PROVIDER_NAMES and provider.value != LOCAL_PROVIDER
 
 
-def resolve_config_settings(inputs: SourceInputs, layers: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, Resolved]:
-    """One `Resolved` record (value, Effective Source, Shadowed Values) per setting key."""
-    return resolve_settings(SETTING_DEFS, SETTING_KEYS, inputs, layers, FLAG_NAMES, _is_cloud_provider)
+def resolve_config_settings(inputs: SourceInputs, layers: Mapping[str, Mapping[str, Any]] | None = None,
+                            generated: Collection[str] = ()) -> dict[str, Resolved]:
+    """One `Resolved` record (value, Effective Source, Shadowed Values) per setting key. `generated` = the setting
+    keys whose User Scope value is a Generated Default (`Settings.generated_settings()`)."""
+    return resolve_settings(SETTING_DEFS, SETTING_KEYS, inputs, layers, FLAG_NAMES, _is_cloud_provider,
+                            generated=generated)
 
 
 def collect_sources(loaded: LoadedEnv, injected_names: Iterable[str], flags: Mapping[str, Any]) -> SourceInputs:
@@ -765,10 +794,18 @@ def flags_from_args(args: Any) -> dict[str, Any]:
 
 def explicit_profile_fields(resolved: Mapping[str, Resolved]) -> set[str]:
     """Profile switches the user set somewhere (not the built-in default): the model profile must not override them."""
-    return {f for f in PROFILE_REGISTRY if resolved[f].source != "default"}
+    return {f for f in PROFILE_REGISTRY if resolved[f].chosen}
+
+
+def _written_in_settings(r: Resolved) -> bool:
+    """A settings file holds this value because someone wrote it, not because Penna generated it (ADR 0002)."""
+    return r.source in JSON_SOURCES and not r.generated
 
 
 def _context_explicit(r: Resolved) -> bool:
     """The user chose a window: from a JSON file or flag, or an environment value that differs from the built-in
-    default (the template .env writes the default itself, which must not stop the server's real window from being used)."""
+    default (the template .env writes the default itself, which must not stop the server's real window from being used).
+    A Generated Default in the User file is not a choice."""
+    if r.generated:
+        return False
     return r.source in (*JSON_SOURCES, "flag") or (r.source != "default" and r.value != int_constant("DEFAULT_CONTEXT_WINDOW"))

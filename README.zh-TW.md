@@ -49,24 +49,15 @@ penna 有 25 個內建工具，涵蓋檔案、shell 指令、網頁、Playwright
    curl -fsSL https://raw.githubusercontent.com/OWNER/penna/master/scripts/install.sh | sh
    ```
 
-2. 建立設定檔 `~/.penna/.env`（Windows 是 `%USERPROFILE%\.penna\.env`）：
+2. 在 `~/.penna/`（Windows 是 `%USERPROFILE%\.penna\`）建立設定檔，並指向你的模型伺服器：
 
    ```bash
-   penna setup
+   penna setup --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key ollama
    ```
 
-3. 打開 `~/.penna/.env`，填好模型伺服器：
+   `penna setup` 會寫出 `~/.penna/settings.json`（完整的設定檔，每個設定與常數都列出預設值）和只放金鑰的 `~/.penna/.env`（本機伺服器沒有金鑰時隨便填）。三個旗標都可省略：`--base-url`、`--model` 會當成你自己的值寫進 `settings.json`，`--api-key` 寫進 `.env`。已存在的檔案不會被覆寫。之後的版本改了預設值，你沒動過的值會跟著更新，啟動時用一行告訴你；你自己設的值不動。手動改過檔案後用 `/config reload` 重新讀取。
 
-   ```ini
-   # 伺服器 OpenAI 相容介面的 /v1 位址
-   OPENAI_BASE_URL=http://127.0.0.1:11434/v1
-   # 伺服器的金鑰；本機伺服器沒有金鑰時隨便填
-   OPENAI_API_KEY=ollama
-   # 留空就用伺服器列出的第一個模型
-   AGENT_MODEL=qwen3-coder:30b
-   # 必須等於伺服器實際的上下文視窗
-   AGENT_CONTEXT_TOKENS=65536
-   ```
+3. 要調整其他設定就打開 `~/.penna/settings.json`：在 `model` 區塊裡，`base_url` 是伺服器位址，`name` 是模型（留空就用伺服器列出的第一個模型），`context_tokens` 必須等於伺服器實際的上下文視窗。金鑰與 token 不要放在這個檔案，放 `.env`。
 
 4. 到要工作的資料夾啟動 penna：
 
@@ -77,7 +68,7 @@ penna 有 25 個內建工具，涵蓋檔案、shell 指令、網頁、Playwright
 
    想在瀏覽器裡用，改執行 `penna web`，它會開一個 `127.0.0.1` 的網頁。
 
-模型伺服器必須支援串流的 `/chat/completions` 與 function calling。啟動時 penna 會向伺服器查詢上下文視窗，和 `AGENT_CONTEXT_TOKENS` 不同時會警告。
+模型伺服器必須支援串流的 `/chat/completions` 與 function calling。啟動時 penna 會向伺服器查詢上下文視窗，和 `context_tokens` 設定不同時會警告。
 
 ## 4. 安裝
 
@@ -94,7 +85,7 @@ penna 有 25 個內建工具，涵蓋檔案、shell 指令、網頁、Playwright
 
 1. `PATH` 上沒有 `uv` 時，用官方安裝程式安裝 [uv](https://docs.astral.sh/uv/)。
 2. 對最新 GitHub Release 的 wheel 執行 `uv tool install --python 3.12`。沒有 Python 3.12 時 uv 會自動下載。
-3. 印出接下來的步驟：`penna setup`、編輯 `~/.penna/.env`、執行 `penna`。
+3. 印出接下來的步驟：`penna setup`、編輯 `~/.penna/settings.json` 與 `~/.penna/.env`、執行 `penna`。
 
 要從別的來源安裝，執行腳本前先設定 `PENNA_SOURCE`。值可以是 git 網址、wheel 檔案或網址，或本機資料夾：
 
@@ -171,7 +162,7 @@ Windows 上也可以執行 repo 根目錄的 `install.bat`：它用 uv 建置 wh
 /settings
 ```
 
-只輸入 IP 與埠（例如 `192.168.1.50:8080`）會自動補成 `http://192.168.1.50:8080/v1`，畫面上的金鑰會遮罩。跨專案的預設值放在 `penna setup` 建立的 `~/.penna/.env`。
+只輸入 IP 與埠（例如 `192.168.1.50:8080`）會自動補成 `http://192.168.1.50:8080/v1`，畫面上的金鑰會遮罩。跨專案的預設值放在 `penna setup` 建立的 `~/.penna/settings.json`。
 
 ### 首次開啟專案的資料夾信任確認
 

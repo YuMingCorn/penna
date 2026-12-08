@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Mapping, NamedTuple
+from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple
 
 SOURCES: tuple[str, ...] = ("default", "packaged_env", "user_env", "user", "project", "project_env", "local", "env", "flag")
 RANK: dict[str, int] = {name: i for i, name in enumerate(SOURCES)}
@@ -34,6 +34,7 @@ class Candidate:
     value: Any
     name: str = ""
     origin: str = ""
+    generated: bool = False     # User Scope 檔裡的自動產生預設值（Generated Default），不是使用者自己選的
 
 
 @dataclass(frozen=True)
@@ -48,10 +49,16 @@ class Resolved:
     shadowed: tuple[Candidate, ...] = ()        # 被蓋過的較低來源（不含內建預設值），由高到低
     rejected: tuple[tuple[Candidate, str], ...] = ()    # 不採用的值與原因（型別不合格、或雲端 provider 不用 OPENAI_*）
     default: Any = None                         # 內建預設值
+    generated: bool = False                     # 生效的值是 Generated Default：照樣佔 user 的順位，但不算使用者的選擇
 
     @property
     def effective(self) -> Candidate:
-        return Candidate(self.source, self.value, self.name, self.origin)
+        return Candidate(self.source, self.value, self.name, self.origin, self.generated)
+
+    @property
+    def chosen(self) -> bool:
+        """The value in force was written by someone (a file, an environment variable, a flag), not by Penna itself."""
+        return self.source != "default" and not self.generated
 
 
 def resolve(key: str, candidates: Iterable[Candidate],
@@ -63,7 +70,7 @@ def resolve(key: str, candidates: Iterable[Candidate],
         raise ValueError(f"{key} 缺少內建預設值")
     top = ordered[-1]
     return Resolved(key, top.value, top.source, top.name, top.origin, tuple(reversed(ordered[1:-1])), tuple(rejected),
-                    ordered[0].value)
+                    ordered[0].value, top.generated)
 
 
 class DotenvFile(NamedTuple):
@@ -123,9 +130,12 @@ def _env_candidate(d: SettingDef, source: str, raw: str | None, origin: str,
 
 def resolve_settings(defs: Mapping[str, SettingDef], keys: Iterable[str], inputs: SourceInputs,
                      layers: Mapping[str, Mapping[str, Any]] | None = None, flag_names: Mapping[str, str] | None = None,
-                     is_cloud: Callable[[Resolved], bool] = lambda _r: False, first: str = "provider") -> dict[str, Resolved]:
+                     is_cloud: Callable[[Resolved], bool] = lambda _r: False, first: str = "provider",
+                     generated: Collection[str] = ()) -> dict[str, Resolved]:
     """One `Resolved` record per key. `layers` is `Settings.layers` (JSON values per scope). Keys flagged
-    `local_only` ignore their environment variables once the `first` key's record says `is_cloud`."""
+    `local_only` ignore their environment variables once the `first` key's record says `is_cloud`.
+    `generated` names the User Scope keys whose file value is a Generated Default: they keep User's rank but are
+    read as the built-in default of this moment, and `Resolved.chosen` is False for them (ADR 0002)."""
     layers = layers or {}
     flag_names = flag_names or {}
     out: dict[str, Resolved] = {}
@@ -148,7 +158,9 @@ def resolve_settings(defs: Mapping[str, SettingDef], keys: Iterable[str], inputs
                 candidates.extend(env_candidates)
         for scope in JSON_SOURCES:
             if key in layers.get(scope, {}):
-                candidates.append(Candidate(scope, layers[scope][key], key))
+                made = scope == "user" and key in generated
+                candidates.append(Candidate(scope, d.default() if made and d is not None else layers[scope][key], key,
+                                            generated=made))
         if key in inputs.flags:
             candidates.append(Candidate("flag", inputs.flags[key], flag_names.get(key, key)))
         out[key] = resolve(key, candidates, rejected)
@@ -176,7 +188,8 @@ def short_label(resolved: Resolved) -> str:
 
 def shadow_summary(resolved: Resolved, fmt: Callable[[Any], str] = str) -> str:
     """「user 範圍的設定 = x；使用者 .env 的 AGENT_MODEL = y」: the values `resolved` hides, highest first. Empty when none."""
-    return "；".join(f"{describe(c)} = {fmt(c.value)}" for c in resolved.shadowed)
+    return "；".join(f"{describe(c)} = {fmt(c.value)}" + ("（自動產生的預設值）" if c.generated else "")
+                    for c in resolved.shadowed)
 
 
 def hidden_by_environment(resolved: Resolved) -> list[Candidate]:
@@ -184,7 +197,7 @@ def hidden_by_environment(resolved: Resolved) -> list[Candidate]:
     a flag above JSON was always so and needs no notice)."""
     if resolved.source not in ("project_env", "env"):
         return []
-    return [c for c in resolved.shadowed if c.source in JSON_SOURCES and c.value != resolved.value]
+    return [c for c in resolved.shadowed if c.source in JSON_SOURCES and not c.generated and c.value != resolved.value]
 
 
 def written_value_notice(resolved: Resolved, written: str, fmt: Callable[[Any], str] = str) -> str:

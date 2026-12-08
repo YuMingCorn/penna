@@ -13,6 +13,8 @@ from ..permission.rules import parse_rule
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
 from .config import CONFIG_SPECS, mask_url_password, penna_home, project_dir
+from .user_file import (Baseline, builtin_defaults, constant_names, generated_slots, read_baseline, read_json, record_explicit,
+                        record_generated, setting_keys, slot_for_setting, slot_value, update_baseline)
 
 Scope = Literal["user", "project", "local"]
 SCOPES: tuple[str, ...] = ("user", "project", "local")
@@ -74,6 +76,11 @@ class Settings:
     constants: dict[str, int | float] = field(default_factory=dict)         # Operational Constant 的生效覆寫值
     constant_scopes: dict[str, str] = field(default_factory=dict)           # 每個覆寫值來自哪一層
     layers: dict[str, dict[str, Any]] = field(default_factory=dict)         # 每一層自己寫的設定值（設定鍵 → 值），供來源解析
+    generated: frozenset[str] = frozenset()                                 # User 檔裡仍是自動產生預設值的欄位（block.name），見 user_file
+
+    def generated_settings(self) -> frozenset[str]:
+        """The /config keys whose User Scope value is a Generated Default (the resolver reads them as the default)."""
+        return setting_keys(self.generated)
 
     def saved_value(self, key: str) -> Any:
         if key == "permission_mode" and self.default_mode:
@@ -131,14 +138,17 @@ def _merge_mcp_servers(s: Settings, raw: Any) -> None:
                 s.mcp_servers[str(sname).strip()] = dict(scfg)
 
 
-def _read_constants_block(s: Settings, block: Any, path: Path, scope: str) -> None:
-    """constants 區塊：每個鍵驗證型別與上下限；不合格的略過並記警告，生效值維持較低層（或內建預設）。"""
+def _read_constants_block(s: Settings, block: Any, path: Path, scope: str, skip: frozenset[str] = frozenset()) -> None:
+    """constants 區塊：每個鍵驗證型別與上下限；不合格的略過並記警告，生效值維持較低層（或內建預設）。
+    skip：自動產生的預設值（等於內建預設值，不當成覆寫）。"""
     if block is None:
         return
     if not isinstance(block, dict):
         s.errors.append(f"{path}: constants 區塊必須是物件")
         return
     for name, raw in block.items():
+        if name in skip:
+            continue
         spec = CONSTANTS.get(name)
         if spec is None:
             s.errors.append(f"{path}: 未知常數 {name}")
@@ -156,6 +166,8 @@ def _read_memory_directory(s: Settings, raw: Any, path: Path, scope: str) -> Non
         s.errors.append(f"{path}: autoMemoryDirectory 只在使用者的設定檔有效，專案設定檔裡的這一項已忽略")
     elif isinstance(raw, str) and raw.strip():
         s.auto_memory_directory = raw.strip()
+    elif raw == "":
+        pass        # 完整的 User 檔把它寫成空字串：用預設位置
     else:
         s.errors.append(f"{path}: autoMemoryDirectory 必須是路徑字串")
 
@@ -250,10 +262,7 @@ class SettingsFormatError(ValueError):
     pass
 
 
-def _read_json(path: Path) -> Any:
-    raw = path.read_bytes()
-    text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
-    return json.loads(text)
+_read_json = read_json
 
 
 _URL_KEYS = ("base_url", "baseUrl", "url", "ip", "host")
@@ -389,14 +398,20 @@ def _strip_project_risks(data: dict[str, Any], path: Path) -> tuple[dict[str, An
 
 def load_settings(workdir: Path, home: Path | None = None, restrict_project: bool = False) -> Settings:
     s = Settings()
+    read: set[str] = set()
     for scope, path in zip(SCOPES, settings_files(Path(workdir), home)):
         if not path.is_file():
             continue
+        same_file = os.path.normcase(os.path.realpath(path))
+        if same_file in read:
+            continue                # 工作目錄就是家目錄時，專案層的 .penna/settings.json 與使用者層是同一個檔案：只讀一次
+        read.add(same_file)
         try:
             data = _read_json(path)
             if not isinstance(data, dict):
                 raise SettingsFormatError("設定檔必須是 JSON 物件")
             skipped: list[RiskItem] = []
+            generated = generated_slots(data, read_baseline(path.parent)) if scope == "user" else frozenset()
             raw_constants = data.get("constants")
             if restrict_project and scope in UNTRUSTED_SCOPES:
                 data, skipped = _strip_project_risks(data, path)
@@ -404,7 +419,8 @@ def load_settings(workdir: Path, home: Path | None = None, restrict_project: boo
             if restrict_project and scope == "project" and raw_constants is not None:
                 s.errors.append(f"{path}: 專案尚未受信任，constants 區塊已忽略")
             else:
-                _read_constants_block(s, raw_constants, path, scope)
+                _read_constants_block(s, raw_constants, path, scope, constant_names(generated))
+            s.generated |= generated
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, SettingsFormatError, RecursionError) as e:
             if isinstance(e, RecursionError):
                 e = SettingsFormatError("JSON 巢狀層數太深")
@@ -434,16 +450,20 @@ def local_settings_path(workdir: Path) -> Path:
 LOCAL_SETTINGS_LOCK_SECONDS = 10
 
 
-def _write_local_json(path: Path, mutate: Callable[[dict[str, Any]], bool]) -> bool:
+def _write_local_json(path: Path, mutate: Callable[[dict[str, Any]], bool],
+                      after: Callable[[], None] | None = None) -> bool:
+    """Locked read-modify-write of one settings file. `after` runs inside the lock once the file was written (the
+    User file uses it to update its baseline)."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with file_lock(path.with_name(f"{path.name}.lock"), LOCAL_SETTINGS_LOCK_SECONDS):
-            return _mutate_json_file(path, mutate)
+            return _mutate_json_file(path, mutate, after)
     except OSError:
         return False
 
 
-def _mutate_json_file(path: Path, mutate: Callable[[dict[str, Any]], bool]) -> bool:
+def _mutate_json_file(path: Path, mutate: Callable[[dict[str, Any]], bool],
+                      after: Callable[[], None] | None = None) -> bool:
     data: dict[str, Any] = {}
     if path.is_file():
         try:
@@ -455,6 +475,11 @@ def _mutate_json_file(path: Path, mutate: Callable[[dict[str, Any]], bool]) -> b
     if not mutate(data):
         return True
     _replace_with_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    if after is not None:
+        try:
+            after()
+        except OSError:
+            pass            # 檔案已寫好；基準檔沒更新時，下次啟動的同步會補上
     return True
 
 
@@ -490,7 +515,7 @@ def add_local_allow(path: Path, rules: list[str]) -> bool:
 
 def save_local_model_settings(path: Path, *, base_url: str | None = None, api_key: str | None = None,
                               model: str | None = None, context_tokens: int | None = None,
-                              provider: str | None = None) -> bool:
+                              provider: str | None = None, after: Callable[[], None] | None = None) -> bool:
     from ..context.config import normalize_base_url
 
     def _mutate(data: dict[str, Any]) -> bool:
@@ -498,24 +523,30 @@ def save_local_model_settings(path: Path, *, base_url: str | None = None, api_ke
         if not isinstance(block, dict):
             block = {"name": block} if isinstance(block, str) and block else {}
             data["model"] = block
-        changed = False
+        changed: list[str] = []
         if base_url is not None:
             block["base_url"] = normalize_base_url(base_url)
-            changed = True
+            changed.append("base_url")
         if api_key is not None:
             block["api_key"] = api_key.strip()
-            changed = True
+            changed.append("api_key")
         if model is not None:
             block["name"] = model.strip()
-            changed = True
+            changed.append("model")
         if context_tokens is not None and context_tokens > 0:
             block["context_tokens"] = int(context_tokens)
-            changed = True
+            changed.append("context_tokens")
         if provider is not None:
             block["provider"] = provider.strip().lower()
-            changed = True
-        return changed
-    return _write_local_json(path, _mutate)
+            changed.append("provider")
+        config = data.get("config")
+        if isinstance(config, dict):
+            for key in changed:                 # 同一個檔案的 config 區塊讀得比 model 區塊晚，會蓋過剛寫的值：把同名鍵拿掉
+                config.pop(key, None)
+            if not config:
+                del data["config"]
+        return bool(changed)
+    return _write_local_json(path, _mutate, after)
 
 
 def save_local_node(path: Path, name: str, node_dict: dict[str, Any]) -> bool:
@@ -539,8 +570,10 @@ def save_setting(key: str, value: Any, scope: Scope = "local", workdir: Path | N
         raise KeyError(key)
     val = spec.coerce(value)
     path = settings_path_for_scope(scope, workdir if workdir is not None else Path.cwd(), home)
+    slot = slot_for_setting(key) if scope == "user" else None
+    after = (lambda: record_explicit(path.parent, [slot.id])) if slot is not None else None   # 你選的值，升級時不動
     if key in _MODEL_BLOCK_KEYS:
-        return save_local_model_settings(path, **{key: val})
+        return save_local_model_settings(path, after=after, **{key: val})
 
     def _mutate(data: dict[str, Any]) -> bool:
         if key == "permission_mode":
@@ -548,7 +581,7 @@ def save_setting(key: str, value: Any, scope: Scope = "local", workdir: Path | N
         else:
             _dict_block(data, "config")[key] = val
         return True
-    return _write_local_json(path, _mutate)
+    return _write_local_json(path, _mutate, after)
 
 
 def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
@@ -559,6 +592,8 @@ def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
     if not path.is_file():
         return False
     removed = False
+    slot = slot_for_setting(key) if scope == "user" else None
+    default = builtin_defaults()[slot.id] if slot is not None else None
 
     def _pop(d: Any, names: tuple[str, ...]) -> None:
         nonlocal removed
@@ -569,6 +604,8 @@ def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
                     removed = True
 
     def _mutate(data: dict[str, Any]) -> bool:
+        if slot is not None and slot.id in generated_slots(data, read_baseline(path.parent)):
+            return False                    # 已經是 Penna 寫的內建預設值，沒有可還原的
         if key in _MODEL_BLOCK_KEYS:
             if key == "model" and isinstance(data.get("model"), str):
                 _pop(data, ("model",))
@@ -590,5 +627,8 @@ def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
             _pop(data.get("config"), (key,))
             if data.get("config") == {}:
                 del data["config"]
+        if slot is not None and removed:    # User 檔要保持完整：寫回內建預設值，再標成自動產生
+            _dict_block(data, slot.block)[slot.name] = default
         return removed
-    return _write_local_json(path, _mutate) and removed
+    after = (lambda: record_generated(path.parent, {slot.id: default})) if slot is not None else None
+    return _write_local_json(path, _mutate, after) and removed

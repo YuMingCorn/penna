@@ -392,6 +392,8 @@ def build_app(tmp_path, monkeypatch, **env: str):
     from penna.cli.app import build
     from penna.cli.args import parse_args
 
+    from .user_file_helpers import settle_user_file
+
     for key in ("AGENT_MODEL_PROFILE", "OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL", "AGENT_ENGINE",
                 "AGENT_CLASSIFIER_MODEL", "AGENT_MAX_CONCURRENT_MODEL_CALLS", "AGENT_CONTEXT_TOKENS"):
         monkeypatch.delenv(key, raising=False)
@@ -401,6 +403,7 @@ def build_app(tmp_path, monkeypatch, **env: str):
     for key in ("USERPROFILE", "HOME"):
         monkeypatch.setenv(key, str(tmp_path / "home"))
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
+    settle_user_file()
     out = io.StringIO()
     ctx, cfg = build(parse_args(["--workdir", str(tmp_path)]), Console(file=out, width=200))
     session = ctx.scope.session

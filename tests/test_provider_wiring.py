@@ -28,6 +28,7 @@ from penna.model.providers.base import ProviderModel
 from penna.model.sampling import Sampling
 
 from .agent_factory import make_agent
+from .user_file_helpers import settle_user_file
 
 CLOUD = ("anthropic", "gemini", "codex")
 EDGE = "http://edge.test:8080/v1"
@@ -426,6 +427,7 @@ def test_resolve_model_profile_is_frontier_for_every_cloud_provider_but_explicit
 # ---- build：旗標、分類器與 cfg --------------------------------------------------------------------------
 
 def built(work, *argv):
+    settle_user_file()
     console = Console(file=io.StringIO(), force_terminal=False, width=200)
     ctx, cfg = build(parse_args(["--workdir", str(work), *argv]), console)
     return ctx, cfg, console.file.getvalue()

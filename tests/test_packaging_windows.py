@@ -64,10 +64,12 @@ def test_windows_read_only_commands():
 
 def test_init_user_env(tmp_path, monkeypatch):
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "gh"))
-    path, created = config.init_user_env()
-    assert created and path == tmp_path / "gh" / ".env" and "OPENAI_BASE_URL" in path.read_text(encoding="utf-8")
+    path, created = config.init_user_env("sk-test-key")
+    text = path.read_text(encoding="utf-8")
+    assert created and path == tmp_path / "gh" / ".env"
+    assert "OPENAI_API_KEY=sk-test-key" in text and "OPENAI_BASE_URL" not in text       # 只放金鑰；端點在 settings.json
     path.write_text("OPENAI_BASE_URL=http://x/v1\n", encoding="utf-8")
-    assert config.init_user_env() == (path, False)
+    assert config.init_user_env("other") == (path, False)
     assert path.read_text(encoding="utf-8") == "OPENAI_BASE_URL=http://x/v1\n"
 
 

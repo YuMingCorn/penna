@@ -60,6 +60,21 @@ def _print_errors(console: Console, errors, label: str = "設定檔讀取失敗"
         console.print(Text(f"{label}：{err}", style="red"))
 
 
+def _sync_user_file(console: Console, loaded: Any) -> None:
+    """Create or update the complete User file (~/.penna/settings.json) and its baseline before settings are read.
+    Never stops startup: a failure is printed and the file is read as it is."""
+    from rich.text import Text
+
+    from ..context.config import user_config_dir
+    from ..context.user_file import sync_user_file
+
+    files = {f.source: f for f in getattr(loaded, "dotenv", ())}
+    report = sync_user_file(user_config_dir(), files.get("user_env"), files.get("packaged_env"))
+    for line in report.notices():
+        console.print(Text(line, style="yellow" if line.startswith("· 內建預設值有更新") else "dim"), soft_wrap=True)
+    _print_errors(console, report.errors, "使用者設定檔")
+
+
 def _repetition_config(cfg: Any):
     from ..model.repetition import RepetitionConfig
 
@@ -91,10 +106,11 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
     child_env.dotenv_names |= loaded.names | set(getattr(args, "dotenv_names", ()))
     project_env_names = loaded.project_dotenv_names | frozenset(getattr(args, "dotenv_project_names", ()))
     workdir = Path(args.workdir).expanduser().resolve() if args.workdir else env_workdir()
+    _sync_user_file(console, loaded)
     settings = _attr("load_settings")(workdir, restrict_project=restricted)
     set_constant_overrides(settings.constants)      # 設定值的預設值要看得到覆寫，所以放在解析之前
     inputs = collect_sources(loaded, child_env.dotenv_names, flags_from_args(args))
-    resolved = resolve_config_settings(inputs, settings.layers)
+    resolved = resolve_config_settings(inputs, settings.layers, settings.generated_settings())
     cfg = Config.from_resolved(resolved)
     cfg.workdir = workdir
     cfg.source_inputs = inputs
@@ -464,6 +480,40 @@ def _try_config_subcommand(args: argparse.Namespace, boot: BootstrapState, conso
     return 1 if res is not None and res.error else 0
 
 
+def run_init(args: argparse.Namespace, console: Console) -> int:
+    """`penna --init` / `penna setup`: write the complete User file, put endpoint and model from the flags into it as
+    Explicit Values, and put only the key into ~/.penna/.env (an existing .env is never touched)."""
+    from rich.text import Text
+
+    from ..context.config import init_user_env, normalize_base_url, user_config_dir, user_dotenv_file
+    from ..context.settings import save_setting
+    from ..context.user_file import sync_user_file
+
+    folder = user_config_dir()
+    try:
+        env_path, env_created = init_user_env(args.api_key or "")
+    except ValueError as e:
+        console.print(Text(str(e), style="red"))
+        return 1
+    report = sync_user_file(folder, user_dotenv_file())
+    _print_errors(console, report.errors, "使用者設定檔")
+    given = {key: value for key, value in (("base_url", normalize_base_url(args.base_url) if args.base_url else ""),
+                                           ("model", args.model or "")) if value}
+    written = [key for key, value in given.items() if save_setting(key, value, "user", Path.cwd())] if not report.errors else []
+    if report.errors:
+        return 1
+    console.print(f"{'已建立' if report.created else '已更新' if report.changed else '已存在，沒有變動'}：{report.path}"
+                  + ("（每個設定與常數都寫出內建預設值）" if report.created else ""), soft_wrap=True)
+    console.print(f"{'已建立（只放金鑰）' if env_created else '已存在，未覆寫'}：{env_path}", soft_wrap=True)
+    if args.api_key and not env_created:
+        console.print(Text(f"{env_path} 已存在，--api-key 沒有寫入；請自己在裡面加上 OPENAI_API_KEY=…", style="yellow"), soft_wrap=True)
+    if written:
+        console.print("已寫入 " + "、".join(f"{key} = {given[key]}" for key in written) + "（你的選擇，升級時不會被預設值取代）", soft_wrap=True)
+    console.print("用文字編輯器打開 settings.json 調整設定（端點位址用 model.base_url），金鑰放在 .env 的 OPENAI_API_KEY；"
+                  "之後執行 penna。", soft_wrap=True)
+    return 0
+
+
 def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
                   decision: TrustDecision | None = None) -> int | tuple[argparse.Namespace, BootstrapState, Console]:
     from rich.console import Console
@@ -479,12 +529,7 @@ def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argpar
     if decision is None:
         boot.mark("args_parsed")
     if args.init:
-        from ..context.config import init_user_env
-
-        path, created = init_user_env()
-        console.print(f"{'已建立' if created else '已存在，未覆寫'}：{path}")
-        console.print("用文字編輯器打開它，填好 OPENAI_BASE_URL（和需要的話 OPENAI_API_KEY）後執行 penna。")
-        return 0
+        return run_init(args, console)
     target_workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
     non_interactive = bool(args.prompt or args.web) or not sys.stdin.isatty()
     boot.workdir = target_workdir

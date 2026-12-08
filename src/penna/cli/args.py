@@ -28,7 +28,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                "penna web（在瀏覽器操作）　penna trace export <目錄> -o out.jsonl（trace 轉訓練資料）")
     p.set_defaults(subcommand="")
     p.add_argument("--version", action="version", version=f"penna {__version__}")
-    p.add_argument("--init", action="store_true", help="同 penna setup：建立使用者設定檔 ~/.penna/.env 後結束")
+    p.add_argument("--init", action="store_true",
+                   help="同 penna setup：建立使用者設定檔 ~/.penna/settings.json（每個設定與常數的預設值）與金鑰檔 ~/.penna/.env 後結束；"
+                        "可搭配 --base-url、--model 寫進設定檔，--api-key 寫進 .env")
     p.add_argument("-p", "--print", dest="prompt", help="單次執行這個提示後結束")
     p.add_argument("--output-format", choices=OUTPUT_FORMATS, default="text",
                    help="-p 的輸出格式：text、json（結束時一個結果物件）、stream-json（每個事件一行 JSON）")

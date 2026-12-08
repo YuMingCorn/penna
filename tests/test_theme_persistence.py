@@ -152,7 +152,7 @@ async def test_config_set_and_reset_theme_use_the_user_layer(tmp_path):
     await dispatch("/config set theme sunset", app)
     assert current_theme().name == "sunset" and user_settings()["config"]["theme"] == "sunset"
     await dispatch("/config reset theme", app)
-    assert "theme" not in user_settings().get("config", {}) and current_theme().name == "nebula"
+    assert user_settings()["config"]["theme"] is None and current_theme().name == "nebula"    # User 檔保持完整：theme 留著，值回到預設
 
 
 # ---- 互動選單：即時預覽，Esc 還原 ----

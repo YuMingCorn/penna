@@ -66,12 +66,20 @@ def test_a_project_value_never_replaces_the_trusted_one_whatever_the_read_order(
     assert s.auto_memory_directory == mine and len(s.errors) == 2
 
 
-@pytest.mark.parametrize("bad", [123, ["x"], "", "   ", None])
+@pytest.mark.parametrize("bad", [123, ["x"], "   ", None])
 def test_a_value_that_is_not_a_path_string_is_reported_not_used(dirs, tmp_path, bad):
     work, home = dirs
     _json(home / ".penna" / "settings.json", {"autoMemoryDirectory": bad})
     s = load_settings(work, home)
     assert s.auto_memory_directory == "" and len(s.errors) == 1 and "必須是路徑字串" in s.errors[0]
+
+
+def test_an_empty_string_means_the_default_place_and_is_not_an_error(dirs):
+    """The complete User file writes autoMemoryDirectory as "" (ADR 0002)."""
+    work, home = dirs
+    _json(home / ".penna" / "settings.json", {"autoMemoryDirectory": ""})
+    s = load_settings(work, home)
+    assert s.auto_memory_directory == "" and s.errors == []
 
 
 def test_a_settings_value_is_used_by_the_layout_and_a_relative_one_is_skipped(dirs, tmp_path):

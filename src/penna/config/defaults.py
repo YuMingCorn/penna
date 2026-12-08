@@ -10,9 +10,10 @@ No constant has an environment variable (Q18); only the `constants` block of the
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 KB = 1024
 MB = 1024 * 1024
@@ -204,6 +205,17 @@ def set_constant_overrides(values: Mapping[str, int | float]) -> None:
         raise KeyError(f"未知常數 {', '.join(unknown)}")
     _overrides.clear()
     _overrides.update({name: CONSTANTS[name].parse(v) for name, v in values.items()})
+
+
+@contextmanager
+def without_overrides() -> Iterator[None]:
+    """Inside the block every lookup returns the built-in default: used to ask what a Generated Default would be."""
+    saved = dict(_overrides)
+    _overrides.clear()
+    try:
+        yield
+    finally:
+        _overrides.update(saved)
 
 
 def export_defaults() -> dict[str, Any]:
