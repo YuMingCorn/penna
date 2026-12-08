@@ -164,6 +164,23 @@ Windows 上也可以執行 repo 根目錄的 `install.bat`：它用 uv 建置 wh
 
 只輸入 IP 與埠（例如 `192.168.1.50:8080`）會自動補成 `http://192.168.1.50:8080/v1`，畫面上的金鑰會遮罩。`/model add`、`/model remove`、`/model route` 一樣預設寫進 `~/.penna/settings.json`，可加 `--scope user|project|local`；`/model add --api-key` 的金鑰存在 `~/.penna/.env` 的 `PENNA_KEY_<節點名稱>`。要寫的那一層被更高優先的來源（環境變數、命令列旗標、local 或專案設定）蓋過時，指令會說出真正生效的是哪一個。
 
+### 設定來源與優先順序
+
+每個設定都依同一個順序決定，由低到高：內建預設值、套件內附的 `.env`、`~/.penna/.env`、使用者設定檔 `~/.penna/settings.json`、專案的 `.penna/settings.json`、專案的 `.env`、`.penna/settings.local.json`、真實的環境變數、命令列旗標。`/config get <名稱>` 會顯示目前生效的值、它來自哪一層，以及被它蓋過的值。
+
+- 使用者設定檔列出每個設定與可調常數。`~/.penna/settings.baseline.json` 記下哪些值是 penna 自動寫的；之後的版本改了預設值，你沒動過的值會跟著更新，你自己設的值不動。
+- 手動改檔後用 `/config reload` 重新讀取，不必重啟；`/config reset <名稱>` 還原成內建預設值。
+- `/settings` 面板的第五個分頁「常數」列出每個常數的值、來源、預設值與範圍。`/` 篩選，`s` 切換要寫入的檔案，Enter 修改，`r` 還原。啟動時就決定大小的常數（標示「重啟」）要下次啟動才生效。
+- 注意：使用者設定檔的順位高於 `~/.penna/.env`。端點與模型請改在 `settings.json` 設定，`.env` 只放金鑰。
+
+### 上下文壓縮策略
+
+預設的 `sync` 策略在上下文達門檻時當場摘要。可選的 `precompute` 策略（`compaction_strategy`，環境變數 `AGENT_COMPACTION_STRATEGY`）會先在背景寫好摘要：
+
+- 用量到摘要點的 80%（`compact_precompute_ratio`）時開始背景摘要。前綴達 100,000 token（`compact_shard_min_tokens`）時分成三個錯開送出的請求，否則一個請求。
+- 到摘要點時直接換上寫好的摘要，加上一段接續說明，最近幾則訊息逐字保留。`compact_swap_cap_tokens` 可另設摘要點上限（0 表示不設）；`compact_user_messages_budget`（8,000 token）是摘要裡列出所有使用者訊息那一節的預算。
+- 背景摘要失敗或對話在它寫的期間被改動時，退回同步摘要。子 agent 一律用 `sync`。
+
 ### 首次開啟專案的資料夾信任確認
 
 penna 會檢查專案的設定檔（`.penna/settings.json`、`.penna/settings.local.json`、`.penna/mcp.json`）與專案的 `.env`。只有帶著下列內容的資料夾才會詢問：
