@@ -1622,3 +1622,26 @@ async def test_the_usage_view_names_both_points_under_precompute_and_the_old_one
     console = Console(file=io.StringIO(), width=140)
     console.print(*views.usage_view(app, console))
     assert "清除舊工具輸出 ≥" in console.file.getvalue()
+
+
+# ---- U4: leaving the program ----------------------------------------------------------------------------------------
+
+from penna.cli import app as cli_app  # noqa: E402
+from tests.test_prune_characterization_app import _session, work  # noqa: E402,F401  (work is a fixture used by _session)
+
+
+@pytest.mark.asyncio
+async def test_leaving_the_interactive_session_cancels_a_pending_sidecar(work, monkeypatch, capsys):
+    agent, _, _ = _session(work, monkeypatch, ["/exit"])
+
+    async def never_finishes() -> str:
+        await asyncio.sleep(60)
+        return "never"
+
+    sidecar = Sidecar(snapshot=3, prefix_hash="p", system_hash="s")
+    sidecar.start(never_finishes)
+    agent.sidecar = sidecar
+    await asyncio.sleep(0)
+    assert await cli_app.amain(["--workdir", str(work), "--trust"]) == 0
+    await asyncio.gather(sidecar.task, return_exceptions=True)
+    assert agent.sidecar is None and sidecar.state is State.DISCARDED and sidecar.reason == "shutdown"
