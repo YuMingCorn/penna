@@ -89,9 +89,9 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("COMPACT_COOLDOWN_FLOOR_TOKENS", 2_000, 0, 10_000_000, "context", "壓縮後再次壓縮前，至少要再增加的 token"),
     _c("COMPACT_COOLDOWN_DIVISOR", 10, 1, 1_000, "context", "壓縮後冷卻量＝門檻除以此數（與上一項取大者）"),
     _c("COMPACT_IMAGE_TOKEN_ESTIMATE", 1_024, 1, 1_000_000, "context", "每張圖片估算的 token 數"),
-    _c("COMPACT_PRECOMPUTE_RATIO", 0.8, 0.05, 1.0, "context", "precompute 策略：用量到換手點的此比例就在背景開始寫摘要"),
-    _c("COMPACT_SHARD_MIN_TOKENS", 100_000, 1_000, 10_000_000, "context", "precompute 策略：前綴達此 token 數才分三路平行寫摘要"),
-    _c("COMPACT_USER_MESSAGES_BUDGET", 8_000, 0, 1_000_000, "context", "摘要裡「所有使用者訊息」一節的 token 預算"),
+    _c("COMPACT_PRECOMPUTE_RATIO", 0.8, 0.05, 1.0, "context", "precompute 策略：用量到換手點的此比例就在背景開始寫摘要", True),
+    _c("COMPACT_SHARD_MIN_TOKENS", 100_000, 1_000, 10_000_000, "context", "precompute 策略：前綴達此 token 數才分三路平行寫摘要", True),
+    _c("COMPACT_USER_MESSAGES_BUDGET", 8_000, 0, 1_000_000, "context", "摘要裡「所有使用者訊息」一節的 token 預算", True),
     # Loop guard
     _c("LOOP_GUARD_WINDOW_SIZE", 24, 2, 10_000, "loop_guard", "迴圈守衛記住最近幾次工具呼叫", True),
     _c("MAX_IDENTICAL_TOOL_CALLS", 3, 2, 100, "loop_guard", "同一工具、同一參數、同一結果重複幾次就攔截"),

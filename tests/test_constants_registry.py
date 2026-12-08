@@ -193,6 +193,9 @@ def test_read_output_limit_follows_constant():
 def test_restart_bound_flag_marks_startup_sized_constants():
     assert CONSTANTS["LOOP_GUARD_WINDOW_SIZE"].restart_bound and CONSTANTS["EVENT_QUEUE_MAXSIZE"].restart_bound
     assert not CONSTANTS["READ_MAX_OUTPUT"].restart_bound and not CONSTANTS["TOOL_MAX_OUTPUT"].restart_bound
+    # precompute 的三個常數在啟動時就被抄進 CompactionConfig，面板改了要說「下次啟動才生效」
+    assert all(CONSTANTS[n].restart_bound for n in ("COMPACT_PRECOMPUTE_RATIO", "COMPACT_SHARD_MIN_TOKENS",
+                                                      "COMPACT_USER_MESSAGES_BUDGET"))
 
 
 def test_export_defaults_matches_registry():
