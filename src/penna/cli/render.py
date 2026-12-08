@@ -209,7 +209,8 @@ MIN_TASK_CELLS = 8
 
 def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
                 ctx_tokens: int, window: int, bar_width: int = 12,
-                clear_at: int = 0, summarize_at: int = 0, mode: str | None = None) -> Text:
+                clear_at: int = 0, summarize_at: int = 0, mode: str | None = None,
+                background: str | None = None) -> Text:
     sep = f" {safe(console, '·')} "
     theme = current_theme()
     segs: dict[str, Text] = {}
@@ -234,6 +235,8 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         hint = f"{safe(console, '⏵⏵')} {mode}（Shift+Tab 切換）" if mode != "default" else "Shift+Tab 切換模式"
         segs["hint"] = Text(hint, style="dim" if mode == "default" else "yellow", no_wrap=True)
 
+    if background:   # precompute 策略：背景摘要的狀態（由 agent.sidecar.state 即時讀）
+        segs["bg"] = Text(background, style=theme.info, no_wrap=True)
     level = context_level(ctx_tokens, window, clear_at, summarize_at) if window > 0 else ""
 
     def ctx_seg(bar_w: int) -> Text:
@@ -259,10 +262,10 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
             line.append_text(seg)
         return line
 
-    names = [n for n in ("task", "ctx", "tokens", "last", "hint") if n in segs or (n == "ctx" and window > 0)]
+    names = [n for n in ("task", "ctx", "bg", "tokens", "last", "hint") if n in segs or (n == "ctx" and window > 0)]
     width = console.width or 80
     # 非預設模式時，模式提示是唯一看得到目前模式的地方（輸入框旁不再標示），所以最後才丟
-    order = ("hint", "tokens", "last") if mode in (None, "default") else ("tokens", "last", "hint")
+    order = (("hint", "tokens", "last", "bg") if mode in (None, "default") else ("tokens", "last", "bg", "hint"))
     for drop in order:
         if compose(names).cell_len <= width:
             break
@@ -686,6 +689,12 @@ class Renderer:
     def _prefix(self, agent: str) -> str:
         return "" if agent == "lead" else f"[{agent}] "
 
+    def _status_stale(self) -> None:
+        if self.on_status_stale is not None:
+            self.on_status_stale()
+        else:
+            self.print_status(inline=True)
+
     def handle(self, e: ev.Event) -> None:
         if self.on_event is not None:
             self.on_event(e)
@@ -791,7 +800,7 @@ class Renderer:
             self._line(f"· 背景工作 {e.job_id} 結束（exit {e.exit_code}）：{e.command}",
                        "#34d399" if e.exit_code == 0 else "#fbbf24")
         elif isinstance(e, ev.CompactionStarted):
-            what = "清除舊的工具輸出" if e.kind == "clear" else "摘要對話"
+            what = {"clear": "清除舊的工具輸出", "swap": "換上背景寫好的摘要"}.get(e.kind, "摘要對話")
             why = "伺服器回報上下文超長，" if e.reason == "overflow" else ""
             self._line(f"· {why}上下文約 {fmt_k(e.tokens_before)} tokens，{what}中…", "#a78bfa")
         elif isinstance(e, ev.CompactionDone):
@@ -801,6 +810,18 @@ class Renderer:
                 self.on_status_stale()                  # 壓縮一完成，上下文進度條就換成新的數字
             else:
                 self.print_status(inline=True)
+        elif isinstance(e, ev.SidecarStarted):
+            self._line(f"· 上下文約 {fmt_k(e.tokens_before)} tokens，背景開始寫摘要（涵蓋前 {e.snapshot} 則訊息），對話照常進行", "#a78bfa")
+            self._status_stale()
+        elif isinstance(e, ev.SidecarReady):
+            self._line(f"· 背景摘要已就緒（寫了 {e.seconds:.0f} 秒）：到換手點時直接換上", "#a78bfa")
+            self._status_stale()
+        elif isinstance(e, ev.SidecarFailed):
+            self._line(f"⚠ 背景摘要失敗：{e.error}；到換手點時改為同步摘要", "yellow")
+            self._status_stale()
+        elif isinstance(e, ev.SidecarWaiting):
+            update(lambda s: _doing(s, "等待背景摘要完成", self._clock()))
+            self._line(f"· 上下文約 {fmt_k(e.tokens_before)} tokens，等待背景摘要完成…", "#a78bfa")
         elif isinstance(e, ev.HookRan):
             who = f"{e.event} hook {e.name if len(e.name) <= 40 else e.name[:39] + '…'}"
             if e.blocked:

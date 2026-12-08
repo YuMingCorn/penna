@@ -127,6 +127,14 @@ def status_view(app: App, c: Console) -> list[RenderableType]:
     return [Group(*parts)]
 
 
+def background_summary_label(agent: Any) -> str | None:
+    """狀態列上背景摘要的文字：寫的時候「背景摘要中」，寫好了「背景摘要已就緒」；沒有就不顯示。直接讀 agent.sidecar。"""
+    sidecar = getattr(agent, "sidecar", None)
+    if sidecar is None:
+        return None
+    return {"pending": "背景摘要中", "ready": "背景摘要已就緒"}.get(sidecar.state.value)
+
+
 def usage_view(app: App, c: Console) -> list[RenderableType]:
     agent = app.agent
     window = _window(app)
@@ -137,7 +145,9 @@ def usage_view(app: App, c: Console) -> list[RenderableType]:
 
     head = _context_head(c, cur, window, min(30, max(12, c.width - 46)), comp)
     rows = [
-        ("壓縮門檻", f"清除舊工具輸出 ≥ {fmt_k(comp.clear_at)}，摘要對話 ≥ {fmt_k(comp.summarize_at)}"),
+        ("壓縮門檻", f"背景寫摘要 ≥ {fmt_k(comp.precompute_at)}，換手 ≥ {fmt_k(comp.summarize_at)}（precompute 策略）"
+                     if getattr(comp, "strategy", "sync") == "precompute" else
+                     f"清除舊工具輸出 ≥ {fmt_k(comp.clear_at)}，摘要對話 ≥ {fmt_k(comp.summarize_at)}"),
         ("已壓縮", f"{usage.compactions} 次"),
     ]
     if usage.last_prompt_tokens:

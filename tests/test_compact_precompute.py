@@ -1447,3 +1447,91 @@ async def test_the_sync_strategy_keeps_its_old_header(tmp_path):
     assert header.startswith(f"<conversation-summary>\n{SYNC_TEXT}\n</conversation-summary>\n\n")
     assert "The earlier conversation was compacted into the summary above to save context." in header
     assert RECOVERY_HEADER_END not in header and "<tools-used-before-summary>" not in header
+
+
+# ---- U6: events in the terminal UI ----------------------------------------------------------------------------------
+
+from penna.cli.render import status_line  # noqa: E402
+from penna.cli.tui_state import AppStateStore  # noqa: E402
+from penna.cli.views import background_summary_label, usage_view  # noqa: E402
+
+
+def _renderer():
+    console = Console(file=io.StringIO(), force_terminal=False, width=140)
+    store = AppStateStore()
+    return Renderer(console, ui_store=store), console, store
+
+
+def test_the_sidecar_events_are_shown_as_one_line_each():
+    r, console, _ = _renderer()
+    r.handle(ev.SidecarStarted(snapshot=40, tokens_before=210_000))
+    r.handle(ev.SidecarReady(snapshot=40, seconds=37.0))
+    r.handle(ev.SidecarFailed(error="ShardFailed: the reply was empty"))
+    out = console.file.getvalue()
+    assert "背景開始寫摘要（涵蓋前 40 則訊息）" in out and "210" in out
+    assert "背景摘要已就緒（寫了 37 秒）" in out
+    assert "背景摘要失敗：ShardFailed: the reply was empty" in out and "改為同步摘要" in out
+
+
+def test_waiting_for_the_sidecar_sets_the_activity_label_and_prints_a_line():
+    r, console, store = _renderer()
+    r.handle(ev.SidecarWaiting(tokens_before=300_000))
+    assert store.get().activity.label == "等待背景摘要完成"
+    assert "等待背景摘要完成" in console.file.getvalue()
+
+
+def test_a_swap_is_announced_as_putting_in_the_background_summary():
+    r, console, _ = _renderer()
+    r.handle(ev.CompactionStarted(kind="swap", reason="threshold", tokens_before=300_000))
+    r.handle(ev.CompactionDone(kind="swap", tokens_before=300_000, tokens_after=60_000))
+    out = console.file.getvalue()
+    assert "換上背景寫好的摘要" in out and "上下文已壓縮" in out
+    r2, console2, _ = _renderer()
+    r2.handle(ev.CompactionStarted(kind="summary", reason="threshold", tokens_before=1000))
+    assert "摘要對話中" in console2.file.getvalue() and "換上" not in console2.file.getvalue()
+
+
+def test_the_status_line_shows_the_background_summary_only_when_there_is_one():
+    console = Console(file=io.StringIO(), width=120)
+    quiet = status_line(console, task_bits=None, usage={}, ctx_tokens=1000, window=100_000)
+    busy = status_line(console, task_bits=None, usage={}, ctx_tokens=1000, window=100_000, background="背景摘要中")
+    assert "背景摘要" not in quiet.plain and "背景摘要中" in busy.plain
+    assert busy.plain.index("ctx") < busy.plain.index("背景摘要中")
+
+
+def test_a_narrow_status_line_drops_the_background_label_before_the_context_bar():
+    console = Console(file=io.StringIO(), width=34)
+    line = status_line(console, task_bits=None, usage={"prompt_tokens": 5000, "completion_tokens": 300, "turns": 2},
+                       ctx_tokens=20_000, window=100_000, background="背景摘要已就緒")
+    assert "ctx" in line.plain and line.cell_len <= 34
+
+
+@pytest.mark.asyncio
+async def test_the_status_label_follows_the_state_of_the_sidecar(tmp_path):
+    hold = {"A": asyncio.Event()}
+    ctx = _agent(tmp_path, PModel(hold=hold))
+    assert background_summary_label(ctx) is None
+    _points(ctx)
+    await _step(ctx)
+    assert background_summary_label(ctx) == "背景摘要中"
+    hold["A"].set()
+    await ctx.sidecar.task
+    assert background_summary_label(ctx) == "背景摘要已就緒"       # read from the Sidecar itself, no event needed
+    ctx.discard_sidecar("test over")
+    assert background_summary_label(ctx) is None
+
+
+@pytest.mark.asyncio
+async def test_the_usage_view_names_both_points_under_precompute_and_the_old_ones_under_sync(tmp_path):
+    from penna.cli import views
+    ctx = _agent(tmp_path, PModel())
+    app = _app(ctx)
+    _points(ctx)
+    console = Console(file=io.StringIO(), width=140)
+    console.print(*usage_view(app, console))
+    text_ = console.file.getvalue()
+    assert "背景寫摘要 ≥" in text_ and "換手 ≥" in text_ and "清除舊工具輸出" not in text_
+    _points(ctx, strategy="sync")
+    console = Console(file=io.StringIO(), width=140)
+    console.print(*views.usage_view(app, console))
+    assert "清除舊工具輸出 ≥" in console.file.getvalue()
