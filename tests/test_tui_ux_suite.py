@@ -1,6 +1,6 @@
 """Comprehensive behavior & property tests for Items 4 (UI sync), 7 (subagent cost/render),
 8 (dynamic slash completion & no hijack), 9 (AskUser inline), 10 (no-Tab '(type something)'),
-11 (Ctrl+M vs Enter dual-mode), 12 (universal Ctrl+Shift selection/select-all + delete), and 14 (/mode clean display).
+11 (Ctrl+Enter / Alt+S vs Enter dual-mode), 12 (universal Ctrl+Shift selection/select-all + delete), and 14 (/mode clean display).
 """
 from __future__ import annotations
 
@@ -105,25 +105,31 @@ async def test_ask_user_custom_input_by_arrows_and_typing_without_tab(tmp_path):
         assert answers[0].text == "Flask" and answers[0].selected == []
 
 
-# ---- Item 11: Ctrl+M immediate inject vs Enter queue wait -------------------
+# ---- Item 11: Ctrl+Enter / Alt+S immediate inject vs Enter queue wait --------
 
-def test_kitty_and_modify_other_keys_distinguish_ctrl_m_from_enter():
+def test_kitty_and_modify_other_keys_distinguish_ctrl_enter_from_enter():
     from prompt_toolkit.keys import Keys
 
+    from penna.cli.keymap import _LEGACY_OVERRIDES
+
     assert kitty_key("\x1b[13u") == Keys.ControlM             # Enter
-    assert kitty_key("\x1b[109;5u") == Keys(STEER_NOW_KEY)    # Kitty Ctrl+M != Enter
-    assert kitty_key("\x1b[109;5u") != kitty_key("\x1b[13u")
+    assert kitty_key("\x1b[13;5u") == Keys(STEER_NOW_KEY)    # Kitty Ctrl+Enter != Enter
+    assert kitty_key("\x1b[13;5u") != kitty_key("\x1b[13u")
+    assert kitty_key("\x1b[13;2u") == Keys.ControlJ           # Shift+Enter 仍是換行
+    assert kitty_key("\x1b[109;5u") != Keys(STEER_NOW_KEY)    # Ctrl+M 不再立即注入（VSCode 衝突）
+    assert _LEGACY_OVERRIDES["\x1b[27;5;13~"] == STEER_NOW_KEY  # xterm modifyOtherKeys 的 Ctrl+Enter
+    assert "\x1b[27;5;109~" not in _LEGACY_OVERRIDES
     assert kitty_key("\x1b[97;6u") == Keys(SELECT_ALL_KEY)    # Kitty Ctrl+Shift+A
 
 
 @pytest.mark.asyncio
-async def test_mid_turn_dual_mode_ctrl_m_injects_immediately_while_enter_queues(tmp_path):
+async def test_mid_turn_dual_mode_ctrl_enter_injects_immediately_while_enter_queues(tmp_path):
     async with Harness(tmp_path) as h:
         h.screen.is_idle = lambda: False
-        # 先按 Enter 排隊，再按 Ctrl+M 立即注入，再按 Alt+M 後備立即注入
+        # 先按 Enter 排隊，再按 Ctrl+Enter 立即注入，再按 Alt+S 後備立即注入
         h.keys("等這輪跑完再做\r")
-        h.keys("馬上改用 pytest\x1b[109;5u")
-        h.keys("同時檢查型別\x1bm")
+        h.keys("馬上改用 pytest\x1b[13;5u")
+        h.keys("同時檢查型別\x1bs")
         await until(lambda: h.router.prompts.qsize() == 1 and h.router.steers.qsize() == 2)
         # drain_steer 只抽立即注入，絕不碰 Enter 排隊
         assert h.router.drain_steer() == ["馬上改用 pytest", "同時檢查型別"]

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Literal
 
 from ..context.config import ChildEnv
+from .images import ImageAttachment
 
 if TYPE_CHECKING:
     from ..runtime.agent import Agent
@@ -29,6 +30,7 @@ class ToolOutput:
     output_path: str = ""
     duration_s: float = 0.0
     untruncated: str | None = None
+    images: tuple[ImageAttachment, ...] = ()     # content 是文字摘要；圖片本體在這裡，由 TurnRunner 轉成 image_url 區塊
 
 
 @dataclass

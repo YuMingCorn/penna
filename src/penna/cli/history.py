@@ -19,6 +19,7 @@ _O_BINARY = getattr(os, "O_BINARY", 0)
 SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^\s*/(?:settings|config)\s+(?:api[-_]?key|key)\b", re.IGNORECASE),
     re.compile(r"^\s*/(?:settings|config)\s+set\s+\S*(?:key|token|secret)", re.IGNORECASE),
+    re.compile(r"^\s*/model\s+add\b.*\s--api-key(?:[=\s]|$)", re.IGNORECASE),
     re.compile(r"(?<![\w-])sk-[A-Za-z0-9_-]{16,}"),
     re.compile(r"(?<![\w-])gsk_[A-Za-z0-9]{16,}"),
     re.compile(r"(?<![\w-])xai-[A-Za-z0-9]{16,}"),
@@ -29,6 +30,18 @@ SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 def is_secret(text: str) -> bool:
     return any(pattern.search(text) for pattern in SECRET_PATTERNS)
+
+
+_API_KEY_FLAG = re.compile(r"(\s--api-key(?:=|\s+))(\S+)", re.IGNORECASE)
+
+
+def mask_command_secrets(text: str) -> str:
+    """畫面回顯用：/model add ... --api-key 金鑰 只顯示遮罩（sk-***1234）。"""
+    from ..context.config import mask_api_key
+
+    if not text.lstrip().startswith("/"):
+        return text
+    return _API_KEY_FLAG.sub(lambda m: m.group(1) + (mask_api_key(m.group(2)) or "****"), text)
 
 
 class PennaHistory:
@@ -57,6 +70,18 @@ class PennaHistory:
 
     def append_string(self, string: str) -> None:
         ...
+
+    @property
+    def count(self) -> int:
+        """目前可用 ↑ 找回的筆數（O(1)；第一次讀才掃描檔案，之後只看記憶體裡的清單）。"""
+        if not self._loaded:
+            with self._lock:
+                self._ensure_loaded()
+        return len(self._loaded_strings)
+
+    @property
+    def limit(self) -> int:
+        return self.size
 
     def record(self, text: str) -> bool:
         if not text.strip() or is_secret(text):

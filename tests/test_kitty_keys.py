@@ -16,7 +16,9 @@ E = Keys.Escape
 
 @pytest.mark.parametrize("seq, key", [
     ("\x1b[13;2u", Keys.ControlJ),                  # Shift+Enter：換行
-    ("\x1b[13;5u", Keys.ControlJ),                  # Ctrl+Enter：換行
+    ("\x1b[13;5u", Keys("f24")),                    # Ctrl+Enter：立即注入（STEER_NOW_KEY）
+    ("\x1b[13;6u", Keys.ControlJ),                  # Ctrl+Shift+Enter：換行
+    ("\x1b[109;5u", Keys.ControlM),                 # Ctrl+M：不再是立即注入（VSCode 會攔它）
     ("\x1b[13;3u", (E, Keys.ControlM)),             # Alt+Enter：和舊式的 Esc Enter 一樣
     ("\x1b[13u", Keys.ControlM),
     ("\x1b[27u", E),

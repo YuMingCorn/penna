@@ -146,10 +146,9 @@ class QuestionForm:
         text_row = len(q.options)
         rows = text_row + 1 + (1 if q.multi_select else 0)
         row = self.cursor[i]
-        if key == "up":
-            self.cursor[i] = (row - 1) % rows
-        elif key == "down":
-            self.cursor[i] = (row + 1) % rows
+        if key in ("up", "down"):
+            self.fields[i].exit_selection()      # 離開文字列時把選取收掉，回來時不會一打字就取代整段
+            self.cursor[i] = (row + (-1 if key == "up" else 1)) % rows
         elif key in ("left", "right") and self._editing_text(i):
             field = self.fields[i]
             field.exit_selection()
@@ -229,6 +228,8 @@ class QuestionForm:
             self._finish()
 
     def _go(self, tab: int) -> None:
+        if self.tab < len(self.fields):
+            self.fields[self.tab].exit_selection()
         self.tab = max(0, min(tab, len(self.questions)))
 
     def _finish(self, cancel: bool = False) -> None:
@@ -284,7 +285,7 @@ class QuestionForm:
         out.append((_highlight() if on else "",
                     f"{'❯ ' if on else '  '}{number}{box.format('✔' if typed.strip() else ' ')}"))
         if on:
-            out += field_fragments(self.fields[i], PLACEHOLDER, dim=DIM)
+            out += field_fragments(self.fields[i], PLACEHOLDER, dim=DIM, caret=True)
         else:
             out.append(("" if typed else DIM, typed or PLACEHOLDER))
         out.append(("", "\n"))

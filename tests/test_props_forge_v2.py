@@ -572,12 +572,16 @@ def test_prop_task_store_no_dangling_blocked_by_and_list_filter_oracle(
             statuses = {t.id: t.status for t in tasks}
             for raw_status, raw_owner in filter_queries:
                 res = await tools["TaskList"].run({"status": raw_status, "owner": raw_owner}, tctx)
-                assert not res.is_error
 
                 norm_status = None
                 if raw_status is not None and raw_status.strip():
                     s_low = raw_status.strip().lower()
                     norm_status = STATUS_ALIASES.get(s_low, s_low)
+                if norm_status is not None and norm_status not in STATUSES:
+                    # 不認得的 status 要回錯誤並列出合法值，不能默默回空清單
+                    assert res.is_error and "Valid statuses" in res.content
+                    continue
+                assert not res.is_error
                 norm_owner = raw_owner.strip() if (raw_owner is not None and raw_owner.strip()) else None
 
                 if norm_status is None and norm_owner is None:

@@ -121,11 +121,11 @@ async def test_a_line_typed_while_a_request_runs_reaches_drain_steer():
         router = tty_router(pipe)
         async with router.steering():
             await live(router)
-            keys(pipe, "先跑測試\x1b[109;5u")               # Ctrl+M (Kitty) 立即注入
+            keys(pipe, "先跑測試\x1b[13;5u")               # Ctrl+Enter (Kitty) 立即注入
             await until(lambda: router.steers.qsize() == 1)
             assert router.drain_steer() == ["先跑測試"]
             assert router.eof is False
-            keys(pipe, "再補一句\x1bm")                     # Alt+M 後備鍵同樣立即注入
+            keys(pipe, "再補一句\x1bs")                     # Alt+S 後備鍵同樣立即注入
             await until(lambda: router.steers.qsize() == 1)
             assert router.drain_steer() == ["再補一句"]
             keys(pipe, "排隊等這輪完\r")                    # Enter 進入排隊佇列，不中途注入
@@ -155,7 +155,7 @@ async def test_the_next_model_request_carries_what_the_user_typed_during_a_slow_
             task = asyncio.create_task(run())
             await asyncio.wait_for(gate.reached.wait(), 5)
             await live(router)
-            keys(pipe, "改用 tab 縮排\x1b[109;5u")
+            keys(pipe, "改用 tab 縮排\x1b[13;5u")
             await until(lambda: router.steers.qsize() == 1)
             gate.release.set()
             await asyncio.wait_for(task, 5)
@@ -201,8 +201,8 @@ async def test_a_slash_command_typed_mid_run_is_held_until_the_request_ends():
         router = tty_router(pipe)
         async with router.steering():
             await live(router)
-            keys(pipe, "/usage\x1b[109;5u")
-            keys(pipe, "繼續\x1b[109;5u")
+            keys(pipe, "/usage\x1b[13;5u")
+            keys(pipe, "繼續\x1b[13;5u")
             await until(lambda: router.steers.qsize() == 2)
             assert router.drain_steer() == ["繼續"]
             assert router.take_held() == ["/usage"]
@@ -403,7 +403,7 @@ async def test_a_menu_that_takes_over_gets_everything_printed_before_it_and_the_
         router._steer.direct = written.append
         seen: list[tuple[bool, str]] = []
 
-        def menu(prompt, choices, *, default, allow_free_text):
+        def menu(prompt, choices, *, default, allow_free_text, on_highlight=None):
             seen.append((router.steer_live, "".join(written)))
             return "y"
 
@@ -532,7 +532,7 @@ async def test_two_prompts_never_draw_at_once():
         running = 0
         most = 0
 
-        def menu(prompt, choices, *, default, allow_free_text):
+        def menu(prompt, choices, *, default, allow_free_text, on_highlight=None):
             nonlocal running, most
             running += 1
             most = max(most, running)

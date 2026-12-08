@@ -14,7 +14,8 @@ from functools import partial
 from pathlib import Path
 from typing import Callable
 
-from .base import MAX_OUTPUT, Tool, ToolContext, _async, _rel, is_secret_env_name, obj, resolve_path
+from .base import MAX_OUTPUT, Tool, ToolContext, ToolOutput, _async, _rel, is_secret_env_name, obj, resolve_path
+from .images import MAX_IMAGE_FILE_BYTES, extension_note, load_image, oversize_message, sniff_image_file
 from ..context.compact import estimate_text
 from .documents import (BINARY_DOCUMENTS, MAX_TEXT_FILE_BYTES, DocumentError, decode_text, document_lines,
                         document_suffix, looks_binary)
@@ -91,7 +92,21 @@ def _too_large(p: Path, label: str) -> str:
             "Search it with Grep or look at part of it with Bash (head, tail).")
 
 
-def _read(args: dict, ctx: ToolContext) -> str:
+def _read_image(p: Path, label: str) -> ToolOutput | str | None:
+    """檔頭是 PNG/JPEG/WebP/GIF/BMP 就回附件（或超過大小上限的錯誤）；不是圖片、或標頭讀不出寬高就回 None 走一般流程。"""
+    media = sniff_image_file(p)
+    if media is None:
+        return None
+    size = p.stat().st_size
+    if size > MAX_IMAGE_FILE_BYTES:
+        return oversize_message(label, size)
+    image = load_image(p, media)
+    if image is None:
+        return None
+    return ToolOutput(image.summary(extension_note(p, media)), images=(image,))
+
+
+def _read(args: dict, ctx: ToolContext) -> str | ToolOutput:
     p = resolve_path(ctx.workdir, args["file_path"])
     offset, limit = int(args.get("offset") or 1), int(args.get("limit") or 2000)
     if p.is_dir():
@@ -100,6 +115,10 @@ def _read(args: dict, ctx: ToolContext) -> str:
     try:
         lines = document_lines(p)
         if lines is None:
+            if (image := _read_image(p, args["file_path"])) is not None:
+                if isinstance(image, ToolOutput):
+                    _remember_mtime(ctx, p)
+                return image
             if refusal := _too_large(p, args["file_path"]):
                 return refusal
             data = p.read_bytes()
@@ -166,9 +185,16 @@ def _read_ledger(ctx: ToolContext) -> dict | None:
     return ledger
 
 
+def _tool_text(content: object) -> object:
+    """tool 訊息的文字：帶圖片的 content 是 parts 清單，只取 text 部分接起來比對。"""
+    if not isinstance(content, list):
+        return content
+    return "".join(str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+
+
 def _still_visible(ctx: ToolContext, body: str) -> bool:
     messages = getattr(ctx.session, "messages", None) or []
-    return bool(body) and any(m.get("role") == "tool" and m.get("content") == body for m in messages)
+    return bool(body) and any(m.get("role") == "tool" and _tool_text(m.get("content")) == body for m in messages)
 
 
 def _loop_breaker(body: str, file_path: str) -> str:
@@ -764,6 +790,7 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
                      if edit_reindent else "")
     return [
         Tool("Read", ("Read a text file, or the text of an Excel (.xlsx), Word (.docx), PowerPoint (.pptx) or PDF file. "
+                      "Image files (PNG, JPG/JPEG, WebP, GIF, BMP; up to 5 MiB) are attached as images you can see. "
                       "Output lines are prefixed with line numbers (cat -n style). Excel rows keep their sheet row "
                       "numbers and column letters; dates show as YYYY-MM-DD and formulas as [=...]. "
                       "Returns whole lines only; when more remain, the last line says which offset to continue with. "

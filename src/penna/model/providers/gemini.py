@@ -43,6 +43,8 @@ _WINDOW = 1_048_576          # gemini-4-hydrogen、gemini-4-carbon、gemini-3.8-
 _UNKNOWN_WINDOW = 128_000    # 不是 gemini-* 的名稱（例如 gemma）：沒有文件可查，取保守值
 _VERSION_RX = re.compile(r"gemini-(\d+)(?:\.(\d+))?")
 _DATA_URL_RX = re.compile(r"^data:([^;,]+);base64,(.*)$", re.S)
+# 文件列出的圖片格式（另有 heic/heif，但 Penna 不會產生）；其他格式（gif、bmp）送了整個請求會被拒，改成一行文字
+_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/heic", "image/heif"})
 # 這些完成原因是正常結束（或只是被截斷）；其餘一律當錯誤丟出
 _TRUNCATED = frozenset({"MAX_TOKENS", "CONTINUATION"})
 _NORMAL_FINISH = frozenset({"", "STOP", "FINISH_REASON_UNSPECIFIED"}) | _TRUNCATED
@@ -148,14 +150,29 @@ def _user_parts(content: Any) -> list[dict[str, Any]]:
             if isinstance(text, str) and text.strip():
                 parts.append({"text": text})
         elif p.get("type") == "image_url":
-            image = p.get("image_url")
-            url = str((image.get("url") if isinstance(image, dict) else image) or "")
-            m = _DATA_URL_RX.match(url)
-            if m:
-                parts.append({"inlineData": {"mimeType": m[1], "data": m[2]}})
-            elif url:
-                parts.append({"text": f"[圖片：{url}]"})
+            if (part := _image_part(p)) is not None:
+                parts.append(part)
     return parts
+
+
+def _image_part(p: Mapping[str, Any]) -> dict[str, Any] | None:
+    """OpenAI 的 image_url part → Gemini 的 inlineData；不支援的格式或非 data URL 換成一行文字。"""
+    image = p.get("image_url")
+    url = str((image.get("url") if isinstance(image, dict) else image) or "")
+    m = _DATA_URL_RX.match(url)
+    if m:
+        media = m[1].strip().lower().replace("image/jpg", "image/jpeg")
+        if media not in _IMAGE_TYPES:
+            return {"text": f"[image omitted: unsupported type {media}]"}
+        return {"inlineData": {"mimeType": media, "data": m[2]}}
+    return {"text": f"[圖片：{url}]"} if url else None
+
+
+def _tool_image_parts(content: Any) -> list[dict[str, Any]]:
+    if not isinstance(content, list):
+        return []
+    return [part for p in content if isinstance(p, dict) and p.get("type") == "image_url"
+            and (part := _image_part(p)) is not None]
 
 
 def _declarations(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -270,15 +287,22 @@ class GeminiModel(ProviderModel):
         last_user = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
         patch_signatures = _signature_required(self.name)
         names: dict[str, str] = {}          # tool_call_id → 函式名稱，tool 訊息的 functionResponse 要用
+        images: list[dict[str, Any]] = []   # 這一段連續 tool 訊息帶的圖片：等全部 functionResponse 之後才放
         for i, m in enumerate(messages):
             role = m.get("role")
+            if role != "tool" and images:
+                push("user", images)
+                images = []
             if role == "user":
                 push("user", _user_parts(m.get("content")))
             elif role == "assistant":
                 # 簽章只在「本回合」（最後一則 user 訊息之後）被檢查
                 push("model", self._model_parts(m, names, patch_signatures and i > last_user))
             elif role == "tool":
+                # 平行呼叫的 functionResponse 要連在一起；圖片放在它們全部之後，同一個 user 回合
                 push("user", [self._tool_result_part(m, names)])
+                images += _tool_image_parts(m.get("content"))
+        push("user", images)
         return contents
 
     @staticmethod

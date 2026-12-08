@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import dataclasses
 from dataclasses import FrozenInstanceError, dataclass, fields
 from types import MappingProxyType
@@ -67,6 +69,8 @@ def _non_default_parent(tmp_path) -> Agent:
                           config=RunConfig(mode="acceptEdits", pre_plan_mode="default", max_turns=40,
                                            guards={"g": 1}, compaction=CompactionConfig(clear_at=7, summarize_at=9)),
                           ask_user=_answer, steer=lambda: ["keep going"], system_prompt_extra="lead only")
+    parent.scope.steer_signal = asyncio.Event()
+    parent.scope.steer_return = lambda lines: None
     return parent
 
 

@@ -6,6 +6,14 @@ import pytest
 collect_ignore = ["fixtures"]
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _vt_parser_guard():
+    """正式執行時，任何按鍵被解析之前 guard 就已經裝好。Windows 的 pipe 輸入在 send_text 時就解析，
+    測試常在 Application 起來（呼叫 install_vt_parser_guard）之前送按鍵：一開始就裝好，結果才不會跟著執行順序變。"""
+    from penna.cli.keymap import install_vt_parser_guard
+    install_vt_parser_guard()
+
+
 @pytest.fixture(autouse=True)
 def _isolated_penna_home(tmp_path_factory, monkeypatch):
     """信任清單與 ~/.penna/.env 都放在使用者層：測試一律指向每個測試自己的暫存資料夾，

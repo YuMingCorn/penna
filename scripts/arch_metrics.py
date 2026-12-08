@@ -222,6 +222,7 @@ SPAWN_BOUNDS: dict[str, str] = {
     "runtime/executor.py:_prepare_early": "one per early start (capped above); the run waits for a tool slot",
     "runtime/executor.py:_call_tool": "one worker-thread future per tool call inside self._slots (max_parallel_tools)",
     "runtime/executor.py:_drain_while": "one runner and one queue reader per batch",
+    "runtime/loop.py:_steerable": "one stream pump, one steer-signal waiter and one queue reader per model stream; all settled in finally",
     "runtime/limits.py:bounded_gather": "each task waits on the semaphore before it starts its work",
     "task/runner.py:start": "submit() refuses past limit (max_background_tasks)",
     "tools/bash.py:start": "start() refuses past limit (max_background_jobs)",

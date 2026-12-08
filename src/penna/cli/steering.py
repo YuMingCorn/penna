@@ -22,7 +22,7 @@ GUARD_S = 0.5
 EMIT_GAP_S = 0.05
 POLL_S = 0.05
 PREVIEW_CHARS = 80
-HINT = "請求執行中 · Ctrl+M 立即注入（或 Alt+M） · Enter 排隊等待 · Esc 中斷"
+HINT = "請求執行中 · Ctrl+Enter 立即注入（或 Alt+S） · Enter 排隊等待 · Esc 中斷"
 CTRL_D_HINT = "請求還在執行，Ctrl-D 不會結束 penna（Esc 或 Ctrl-C 可中斷這次請求）"
 
 _YIELD_KEEP_DRAFT = "\x00yield"
@@ -240,7 +240,7 @@ class SteerInput:
             self._say(f"· 請求執行中無法保留輸入框：{exc}")
             yield
             return
-        # 和全螢幕一樣開 kitty 鍵盤協定，Ctrl+M 才和 Enter 分得開；PENNA_KITTY_KEYS=0 不開
+        # 和全螢幕一樣開 kitty 鍵盤協定，Ctrl+Enter 才和 Enter 分得開；PENNA_KITTY_KEYS=0 不開
         kitty = is_vt_output(self._out) and os.environ.get("PENNA_KITTY_KEYS", "1") != "0"
         if kitty:
             self._write_terminal(KITTY_KEYS_ON)
@@ -504,12 +504,12 @@ class SteerInput:
 
         @kb.add("enter", filter=blank)
         @kb.add(STEER_NOW_KEY, filter=blank)
-        @kb.add("escape", "m", filter=blank)
+        @kb.add("escape", "s", filter=blank)
         def _empty_enter(event):
             ...
 
         @kb.add(STEER_NOW_KEY, filter=~blank)
-        @kb.add("escape", "m", filter=~blank)     # Alt+M：Ctrl+M 和 Enter 送一樣位元組（\r）的終端機用這個
+        @kb.add("escape", "s", filter=~blank)     # Alt+S：送不出 Ctrl+Enter 的終端機用這個
         def _steer_now(event):
             event.app.exit(result=_STEER + event.current_buffer.text)
 

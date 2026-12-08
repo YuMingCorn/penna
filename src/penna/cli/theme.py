@@ -21,6 +21,11 @@ class Theme(NamedTuple):
     highlight_stops: Stops
     shadow_stops: Stops
     rachis_stops: Stops
+    # 介面的細節色：輸入框上方的分隔線、次要的數字、提問的提示文字、狀態列的上下行 token（預設值就是 nebula 的顏色）
+    rule: str = "#334155"
+    muted: str = "#94a3b8"
+    info: str = "#7dd3fc"
+    info_alt: str = "#c084fc"
 
 
 THEMES: dict[str, Theme] = {
@@ -93,6 +98,10 @@ THEMES: dict[str, Theme] = {
             (0.45, (254, 243, 199)),
             (1.00, (251, 207, 232)),
         ),
+        rule="#4a2c22",
+        muted="#a8a29e",
+        info="#fdba74",
+        info_alt="#f9a8d4",
     ),
     "forest": Theme(
         name="forest",
@@ -128,6 +137,10 @@ THEMES: dict[str, Theme] = {
             (0.45, (209, 250, 229)),
             (1.00, (186, 230, 253)),
         ),
+        rule="#1e3a36",
+        muted="#99b4ad",
+        info="#6ee7b7",
+        info_alt="#7dd3fc",
     ),
     "sakura": Theme(
         name="sakura",
@@ -163,6 +176,10 @@ THEMES: dict[str, Theme] = {
             (0.45, (252, 231, 243)),
             (1.00, (233, 213, 255)),
         ),
+        rule="#4a2741",
+        muted="#b4a1b8",
+        info="#f9a8d4",
+        info_alt="#c4b5fd",
     ),
 }
 
@@ -186,3 +203,12 @@ def set_theme(name: str) -> Theme:
 
 def list_themes() -> list[Theme]:
     return list(THEMES.values())
+
+
+def startup_theme(saved: str = "") -> Theme:
+    """啟動時的主題：PENNA_THEME 優先，其次是存在 ~/.penna/settings.json 的主題（/theme 寫的），都不認得就用 nebula。"""
+    for name in (os.environ.get("PENNA_THEME", ""), saved):
+        key = (name or "").strip().lower()
+        if key in THEMES:
+            return set_theme(key)
+    return set_theme(DEFAULT_THEME)

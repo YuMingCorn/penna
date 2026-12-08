@@ -272,14 +272,29 @@ def render_skills(skills: dict[str, Skill], *, platform: str | None = None,
     return "\n".join(lines)
 
 
+def user_home() -> Path | None:
+    """Path.home()；找不到家目錄（RuntimeError，舊版 Python 是 KeyError）時回 None，不讓呼叫端崩潰。"""
+    try:
+        return Path.home()
+    except (RuntimeError, KeyError, OSError):
+        return None
+
+
+def safe_resolve(path: Path | str | None) -> Path | None:
+    """path.resolve()；path 是 None、空字串或 resolve 失敗（OSError、RuntimeError：符號連結迴圈）時回 None。"""
+    if path is None or (isinstance(path, str) and not path.strip()):
+        return None
+    try:
+        return Path(path).resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 def guard_root(workdir: Path | str, home: Path | str | None = None) -> Path:
     here = Path(workdir).resolve()
     root = git_repo_root(here)
-    home_dir = Path(home) if home is not None else Path.home()
-    try:
-        at_home = root == home_dir.resolve()
-    except OSError:
-        at_home = False
+    home_dir = safe_resolve(home if home is not None else user_home())
+    at_home = home_dir is not None and root == home_dir
     return Path(workdir) if root == here or at_home else root
 
 
@@ -299,7 +314,7 @@ class ProjectContext:
     @classmethod
     def load(cls, workdir: Path, home: Path | None = None, max_instruction_chars: int = 12_000,
              skill_paths: Iterable[Path | str] = (), memory_layout: "MemoryLayout | None" = None) -> "ProjectContext":
-        workdir, home = Path(workdir).resolve(), (Path(home) if home is not None else None)
+        workdir, home = Path(workdir).resolve(), ((safe_resolve(home) or Path(home)) if home is not None else None)
         extra = tuple(Path(p).expanduser() for p in skill_paths)
         skills, errors = discover_skills(workdir, home, extra)
         layout = memory_layout or resolve_layout(workdir, enabled=is_auto_memory_enabled())

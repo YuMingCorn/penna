@@ -17,7 +17,7 @@ from ..runtime import events as ev
 from .ask_form import QuestionForm, add_form_bindings, parse_reply, print_question, skipped_answer
 from .history import DEFAULT_HISTORY_SIZE, make_history
 from .keymap import (ESC_TIMEOUT_S, add_edit_bindings, add_ignore_alt_chords, add_prompt_bindings,
-                     add_single_line_paste, delete_selection, field_fragments, focus_window, hidden_field,
+                     add_single_line_paste, caret_window, delete_selection, field_fragments, focus_window, hidden_field,
                      install_vt_parser_guard, strip_continuation)
 from .steering import InputGuard, SteerInput
 
@@ -135,9 +135,13 @@ class InputRouter:
         self.on_cycle_mode: Callable[[], str] | None = None
         self._toolbar_text = ""
         self.prompts = WaitingLines(self._waiting_changed)     # Enter：排隊，等這次請求整個結束才當下一個請求
-        self.steers = WaitingLines(self._waiting_changed)      # Ctrl+M／Alt+M：立即注入，下一個回合邊界就送進去
+        self.steers = WaitingLines(self._steers_changed)       # Ctrl+Enter／Alt+S：立即注入，下一個回合邊界就送進去
+        # steers 裡有可注入的行（不是斜線指令）時設起來：agent.scope.steer_signal 用它打斷進行中的串流或工具批次。
+        # 每次 steers 增減都重算（deliver_steer、drain_steer、next_prompt、take_back），訊號不會過期
+        self.steer_signal = asyncio.Event()
         self._waiters: list[asyncio.Future[str]] = []
         self._held: list[str] = []
+        self._drained_quiet: list[str] = []   # drain_steer 交出的「用到才回顯」行，交還時再包回 DeferredEchoLine
         self._loop: asyncio.AbstractEventLoop | None = None
         self.eof = False
         self.on_interrupt: Callable[[], Any] | None = None
@@ -424,13 +428,13 @@ class InputRouter:
         *,
         default: str | None,
         allow_free_text: bool,
+        on_highlight: Callable[[Choice], None] | None = None,
     ) -> str:
         from prompt_toolkit.application import Application
         from prompt_toolkit.buffer import Buffer
         from prompt_toolkit.filters import Condition
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.layout import HSplit, Layout
-        from prompt_toolkit.layout.containers import Window
         from prompt_toolkit.layout.controls import FormattedTextControl
 
         install_vt_parser_guard()
@@ -455,15 +459,15 @@ class InputRouter:
                 frags.append((style, f"{pointer}[{ch.key}] {ch.label}{desc}\n"))
             if allow_free_text:
                 if state["free_mode"]:
-                    frags += [("bold", "❯ "), *field_fragments(free, CHOICE_PLACEHOLDER)]
+                    frags += [("bold", "❯ "), *field_fragments(free, CHOICE_PLACEHOLDER, caret=True)]
                 else:
                     frags.append(("fg:#888888" if not free.text else "", f"  {free.text or CHOICE_PLACEHOLDER}"))
                 frags.append(("", "\n"))
             frags.append(("fg:#888888", CHOICE_HINT_FREE if allow_free_text else CHOICE_HINT))
             return frags
 
-        options = Window(FormattedTextControl(render_text))
         free_window, free_row = hidden_field(free)
+        options = caret_window(FormattedTextControl(render_text), lambda: free_window if state["free_mode"] else None)
 
         def enter_free(event, text: str = "") -> None:
             state["free_mode"] = True
@@ -479,6 +483,10 @@ class InputRouter:
         def held(data: str) -> bool:
             return guard is not None and not guard.accept(data)
 
+        def highlight() -> None:
+            if on_highlight is not None:
+                self._call_on_loop(on_highlight, choices[state["idx"]])
+
         @kb.add("up")
         def _up(event):
             if state["free_mode"]:
@@ -487,6 +495,7 @@ class InputRouter:
                 focus_window(event.app, options)
             else:
                 state["idx"] = (state["idx"] - 1) % len(choices)
+            highlight()
 
         @kb.add("down")
         def _down(event):
@@ -496,6 +505,7 @@ class InputRouter:
                 enter_free(event)
             else:
                 state["idx"] = (state["idx"] + 1) % len(choices)
+                highlight()
 
         @kb.add("enter")
         def _enter(event):
@@ -569,18 +579,22 @@ class InputRouter:
         *,
         default: str | None = None,
         allow_free_text: bool = False,
+        on_highlight: Callable[[Choice], None] | None = None,
     ) -> str:
+        """on_highlight：上下移動到另一個選項時呼叫（在事件迴圈上），用來即時預覽；選定或取消之後由呼叫端自己收尾。"""
         if not choices:
             raise ValueError("choices 不可為空")
         if self.eof:
             raise EOFError
         if self.screen is not None:
-            return await self.screen.ask_choice(prompt, choices, default=default, allow_free_text=allow_free_text)
+            return await self.screen.ask_choice(prompt, choices, default=default, allow_free_text=allow_free_text,
+                                                on_highlight=on_highlight)
 
         if self.is_interactive_tty and self._started:
             try:
                 return await self._run_tty(
-                    lambda: self._tty_choice_sync(prompt, choices, default=default, allow_free_text=allow_free_text)
+                    lambda: self._tty_choice_sync(prompt, choices, default=default, allow_free_text=allow_free_text,
+                                                  on_highlight=on_highlight)
                 )
             except EOFError:
                 raise
@@ -615,14 +629,14 @@ class InputRouter:
         from prompt_toolkit.application import Application
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.layout import HSplit, Layout
-        from prompt_toolkit.layout.containers import Window
         from prompt_toolkit.layout.controls import FormattedTextControl
 
         install_vt_parser_guard()
         kb = KeyBindings()
         guard = self._active_guard
-        page = Window(FormattedTextControl(form.render, show_cursor=False), wrap_lines=True)
         hidden = [hidden_field(field) for field in form.fields]
+        page = caret_window(FormattedTextControl(form.render, show_cursor=False),
+                            lambda: hidden[form.tab][0] if form.tab < len(hidden) else None, wrap_lines=True)
 
         def sync(event) -> None:
             target = hidden[form.tab][0] if form.on_text_row and not form.done else page
@@ -683,12 +697,14 @@ class InputRouter:
             return await self.screen.open_panel(panel)
         if not (self.is_interactive_tty and self._started):
             return False
-        on_set = panel.on_set
-        panel.on_set = lambda key, value: self._call_on_loop(on_set, key, value)
+        on_set = getattr(panel, "on_set", None)          # 新增模型的面板沒有 on_set：關掉之後才在迴圈上儲存
+        if on_set is not None:
+            panel.on_set = lambda key, value: self._call_on_loop(on_set, key, value)
         try:
             await self._run_tty(lambda: self._tty_panel_sync(panel))
         finally:
-            panel.on_set = on_set
+            if on_set is not None:
+                panel.on_set = on_set
         return True
 
     def _call_on_loop(self, fn: Callable[..., Any], *args: Any, timeout: float = 30.0) -> Any:
@@ -710,7 +726,6 @@ class InputRouter:
         from prompt_toolkit.application import Application
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.layout import HSplit, Layout
-        from prompt_toolkit.layout.containers import Window
         from prompt_toolkit.layout.controls import FormattedTextControl
 
         from .panel import add_panel_bindings
@@ -721,13 +736,14 @@ class InputRouter:
             size = app.output.get_size()
             return panel.render(size.columns - 1, min(PANEL_MAX_ROWS, max(8, size.rows - 2)))
 
-        page = Window(FormattedTextControl(render, show_cursor=False))
         field_window, field_container = hidden_field(panel.field)
+        page = caret_window(FormattedTextControl(render, show_cursor=False), lambda: field_window)
         kb = KeyBindings()
         add_panel_bindings(kb, lambda: panel, lambda event: event.app.exit(),
                            on_edit_change=lambda event, editing: focus_window(event.app, field_window if editing else page))
         app = Application(layout=Layout(HSplit([page, field_container]), focused_element=page),
-                          key_bindings=kb, full_screen=False, erase_when_done=True)
+                          key_bindings=kb, full_screen=False, erase_when_done=True,
+                          input=self._pt_input, output=self._pt_output)
         app.timeoutlen = app.ttimeoutlen = ESC_TIMEOUT_S
         app.run()
 
@@ -769,9 +785,26 @@ class InputRouter:
             self.screen.echo_prompt(line)
         return str(line)
 
+    def return_steers(self, lines: list[str]) -> None:
+        """請求停了但沒注入的中途指示放回佇列最前面（比之後才打的行早），請求結束後 next_prompt 先處理它們。"""
+        later = self.steers.snapshot()
+        while not self.steers.empty():
+            self.steers.get_nowait()
+        quiet, self._drained_quiet = self._drained_quiet, []
+        returned: list[str] = []
+        for line in lines:
+            if line in quiet:
+                quiet.remove(line)
+                returned.append(DeferredEchoLine(line))
+            else:
+                returned.append(line)
+        for line in [*returned, *later]:
+            self.steers.put_nowait(line)
+
     def drain_steer(self) -> list[str]:
         """只取立即注入的佇列；Enter 排隊的 prompts 留給 next_prompt。"""
         out: list[str] = []
+        self._drained_quiet = []
         while True:
             try:
                 line = self.steers.get_nowait()
@@ -786,7 +819,9 @@ class InputRouter:
             if line.startswith("/"):
                 self._held.append(DeferredEchoLine(line) if quiet else line)
                 continue
-            out.append(line)
+            if quiet:
+                self._drained_quiet.append(str(line))
+            out.append(str(line))
         return out
 
     def take_held(self) -> list[str]:
@@ -816,6 +851,20 @@ class InputRouter:
         if line is None:
             line = self.steers.pop_last(accept)
         return None if line is None else str(line)
+
+    def _steers_changed(self) -> None:
+        live = any(line.strip() and not _is_command(line) for line in self.steers.snapshot())
+        apply = self.steer_signal.set if live else self.steer_signal.clear
+        loop = self._loop
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if loop is not None and running is not loop and loop.is_running():
+            loop.call_soon_threadsafe(apply)    # asyncio.Event 不是執行緒安全的：從別的執行緒來就交給迴圈設
+        else:
+            apply()
+        self._waiting_changed()
 
     def _waiting_changed(self) -> None:
         if self.screen is not None:

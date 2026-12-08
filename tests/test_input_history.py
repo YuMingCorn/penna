@@ -154,6 +154,7 @@ def test_the_file_is_0600_also_after_a_trim(tmp_path):
 SECRET_SAMPLES = (
     "/settings api-key abc",                                  # /settings 的 api-key 寫法
     "/config set api_key whatever",                           # /config set 的鍵名含 key
+    "/model add cloud - m --api-key short1",                  # /model add 的 --api-key（短金鑰也算）
     "把 sk-abcdefghijklmnopqrstuvwxyz 設成金鑰",                   # sk-
     "export GROQ=gsk_abcdefghijklmnopqrstuvwxyz0123",         # gsk_
     "xai-abcdefghijklmnopqrstuvwxyz0123456789",               # xai-

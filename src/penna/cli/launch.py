@@ -46,6 +46,24 @@ def load_startup_env(restricted: bool) -> LoadedEnv:
     return load_env()
 
 
+def apply_startup_theme() -> None:
+    """/theme 存在 ~/.penna/settings.json 的 config.theme；PENNA_THEME 優先。全螢幕的第一幀之前就要套用，
+    所以這裡只用 json 直接讀使用者層的設定檔（load_settings 太重）。"""
+    import json
+
+    from ..context.config import penna_home
+    from .theme import startup_theme
+
+    saved: object = ""
+    try:
+        data = json.loads((penna_home() / "settings.json").read_text(encoding="utf-8"))
+        block = data.get("config") if isinstance(data, dict) else None
+        saved = block.get("theme", "") if isinstance(block, dict) else ""
+    except (OSError, ValueError, RecursionError):
+        pass
+    startup_theme(saved if isinstance(saved, str) else "")
+
+
 def open_screen(workdir: Path, boot: BootstrapState | None = None) -> FullScreen:
     from .screen import FullScreen
     return FullScreen(workdir=workdir, defer_completion=True, boot=boot)
@@ -56,6 +74,7 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
 
     try:
         args = parse_args(argv)
+        apply_startup_theme()
         decision = None
         if not (args.subcommand or args.init or args.shortcut) and wants_fullscreen(args):
             from pathlib import Path

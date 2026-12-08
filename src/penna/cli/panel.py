@@ -7,7 +7,8 @@ from typing import Any
 
 from rich.console import Console, RenderableType
 
-from .keymap import add_edit_bindings, add_ignore_alt_chords, delete_selection, paste_as_one_line, selection_span
+from .keymap import (CURSOR_MARK, add_edit_bindings, add_ignore_alt_chords, delete_selection, paste_as_one_line,
+                     selection_span, with_caret)
 from .theme import current_theme
 
 
@@ -59,7 +60,7 @@ def split_lines(frags: Fragments) -> list[Fragments]:
         for i, part in enumerate(text.split("\n")):
             if i:
                 lines.append([])
-            if part:
+            if part or (not i and style == CURSOR_MARK):      # 游標標記沒有文字，也要留著
                 lines[-1].append((style, part))
     return lines
 
@@ -270,11 +271,12 @@ class SettingsPanel:
             line: Fragments = [(key_style, pointer + fit(r.key, key_w))]
             span = selection_span(self.field) if on and self.editing else None
             if span is not None:
-                line += _selected_view(self.field.text, span, value_w)
+                line += selected_view(self.field.text, span, self.field.cursor_position, value_w)
             elif on and self.editing:
                 before, at, after = cursor_view(self.field.text, self.field.cursor_position, value_w)
                 used = _cwidth(before) + _cwidth(at) + _cwidth(after)
-                line += [("underline", before), ("reverse", at), ("underline", after), ("", " " * max(0, value_w - used))]
+                line += [("underline", before), (CURSOR_MARK, ""), ("reverse", at), ("underline", after),
+                         ("", " " * max(0, value_w - used))]
             elif on and self.picking is not None:
                 line += self._choice_fragments(r, value_w)
             else:
@@ -334,19 +336,24 @@ def cursor_view(text: str, cursor: int, width: int) -> tuple[str, str, str]:
     return before, at, after
 
 
-def _selected_view(text: str, span: tuple[int, int], width: int) -> Fragments:
-    """選取中的欄位：選取的部分反白；太長時從選取開頭附近開始顯示。"""
+def selected_view(text: str, span: tuple[int, int], cursor: int, width: int) -> Fragments:
+    """選取中的欄位：選取的部分反白，插入點放 CURSOR_MARK。太長時從選取開頭附近開始顯示，
+    但插入點一定留在畫面內（例如從結尾往回 Shift+Home 選了一長段時，看得到游標所在的那一端）。"""
     s, e = span
+    cursor = max(0, min(cursor, len(text)))
     start = max(0, s - max(0, width - _cwidth(text[s:e])))
+    if cursor < start or _cwidth(text[start:cursor]) > width - 1:
+        start = cursor - len(tail_fit(text[:cursor], width - 1))
     out: Fragments = []
     used = 0
-    for kind, part in (("underline", text[start:s]), ("reverse", text[s:e]), ("underline", text[e:])):
-        part = head_fit(part, width - used)
+    for kind, lo, hi in (("underline", start, max(start, s)), ("reverse", max(start, s), e),
+                         ("underline", max(start, e), len(text))):
+        part = head_fit(text[lo:hi], width - used)
         if part:
             out.append((kind, part))
             used += _cwidth(part)
     out.append(("", " " * max(0, width - used)))
-    return out
+    return with_caret(out, cursor - start)
 
 
 def _value_style(r: ConfigRow) -> str:
@@ -359,12 +366,12 @@ def _value_style(r: ConfigRow) -> str:
 
 _PT_KEYS = {"up": "up", "down": "down", "left": "left", "right": "right", "tab": "c-i", "s-tab": "s-tab",
             "pageup": "pageup", "pagedown": "pagedown", "home": "home", "end": "end", "enter": "c-m",
-            "escape": "escape", "c-c": "c-c", "c-d": "c-d"}
-_EDIT_KEYS = ("enter", "escape", "c-c", "c-d")
+            "escape": "escape", "c-c": "c-c", "c-d": "c-d", "c-s": "c-s"}
+_EDIT_KEYS = ("enter", "escape", "c-c", "c-d", "c-s")
 _EDIT_IGNORED = ("up", "down", "tab", "s-tab", "pageup", "pagedown")
 
 
-def add_panel_bindings(kb: Any, get_panel: Callable[[], SettingsPanel | None], on_closed: Callable[[Any], None],
+def add_panel_bindings(kb: Any, get_panel: Callable[[], Any], on_closed: Callable[[Any], None],
                        *, filter: Any = True, on_edit_change: Callable[[Any, bool], None] | None = None) -> None:
     """要加在其他綁定之後：同一個鍵後加的優先。
     Esc 不用 eager：prompt_toolkit 會先等一下，確認後面沒有接字元（Alt+鍵）才當成 Esc。"""

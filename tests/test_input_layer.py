@@ -54,8 +54,10 @@ class FakeInputLayer:
         *,
         default: str | None = None,
         allow_free_text: bool = False,
+        on_highlight=None,
     ) -> str:
         self.choice_calls.append((prompt, list(choices), default, allow_free_text))
+        self.on_highlight = on_highlight
         ans = self._choices.pop(0)
         if isinstance(ans, BaseException):
             raise ans

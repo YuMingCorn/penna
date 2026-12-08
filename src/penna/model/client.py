@@ -146,6 +146,52 @@ _TRAILING_COMMA_RX = re.compile(r",\s*([}\]])")
 _INLINE_TOOL_CALL_RX = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S | re.I)
 
 
+TOOL_IMAGES_NOTE = "Images returned by the tool call(s) above:"
+
+
+def _is_image_part(part: Any) -> bool:
+    return isinstance(part, dict) and part.get("type") == "image_url"
+
+
+def split_tool_images(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """OpenAI Chat Completions 的 tool 訊息只收文字：把 tool 結果裡的 image_url 移到同一段連續 tool 訊息後面的 user 訊息。
+
+    tool 訊息只留文字；後面緊接著已有 user 訊息就把圖片併到它前面（嚴格的 chat template 不接受連續兩則 user）。
+    不改動傳入的訊息；沒有圖片時回傳原本的 list。"""
+    if not any(m.get("role") == "tool" and isinstance(m.get("content"), list) for m in messages):
+        return messages
+    out: list[dict[str, Any]] = []
+    i, n = 0, len(messages)
+    while i < n:
+        if messages[i].get("role") != "tool":
+            out.append(messages[i])
+            i += 1
+            continue
+        images: list[dict[str, Any]] = []
+        while i < n and messages[i].get("role") == "tool":
+            m = messages[i]
+            content = m.get("content")
+            if isinstance(content, list):
+                text = "".join(str(p.get("text") or "") for p in content
+                               if isinstance(p, dict) and p.get("type") == "text")
+                images += [p for p in content if _is_image_part(p)]
+                m = {**m, "content": text}
+            out.append(m)
+            i += 1
+        if not images:
+            continue
+        lead: list[dict[str, Any]] = [{"type": "text", "text": TOOL_IMAGES_NOTE}, *images]
+        nxt = messages[i] if i < n else None
+        if nxt is not None and nxt.get("role") == "user":
+            body = nxt.get("content")
+            rest = body if isinstance(body, list) else ([{"type": "text", "text": body}] if body else [])
+            out.append({**nxt, "content": [*lead, *rest]})
+            i += 1
+        else:
+            out.append({"role": "user", "content": lead})
+    return out
+
+
 def repair_tool_json(raw: str) -> dict[str, Any]:
     s = (raw or "").strip()
     if not s:
@@ -594,7 +640,7 @@ class OpenAIModel:
         async with self.semaphore:
             effective = sampling.over(self.sampling) if sampling is not None else self.sampling
             params = {k: v for k, v in effective.request_body().items() if k not in self.rejected_params}
-            body = dict(model=self.name, messages=messages, stream=True, **params)
+            body = dict(model=self.name, messages=split_tool_images(messages), stream=True, **params)
             if (effective.effort and effective.effort in self.effort_levels()
                     and "reasoning_effort" not in self.rejected_params
                     and "reasoning_effort" not in body):

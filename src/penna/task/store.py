@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
@@ -81,6 +82,40 @@ class TaskError(ValueError):
     ...
 
 
+def check_status(status: str) -> None:
+    """status 必須是 STATUSES 之一；不是就丟 TaskError，訊息列出合法值。"""
+    if status not in STATUSES:
+        raise TaskError(f"status 必須是 {' / '.join(STATUSES)}（要刪除任務請用 deleted），收到 {status!r}")
+
+
+def check_transition(task_id: str, old: str, new: str) -> None:
+    """status 是否合法、能否從 old 轉成 new；不行就丟 TaskError，訊息列出合法的選項。"""
+    check_status(new)
+    allowed = VALID_TRANSITIONS.get(old, frozenset())
+    if new not in allowed:
+        options = " / ".join(s for s in STATUSES if s in allowed) or "（無）"
+        raise TaskError(f"任務 #{task_id} 無法從 {old} 轉成 {new}；{old} 只能轉成 {options}")
+
+
+def merge_metadata(current: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    """Claude Code 的 metadata 合併規則：patch 的鍵覆蓋舊值，值為 None 的鍵從結果刪除。回傳新的 dict。"""
+    merged = dict(current)
+    for key, value in patch.items():
+        if value is None:
+            merged.pop(str(key), None)
+        else:
+            merged[str(key)] = value
+    return merged
+
+
+def _metadata_arg(metadata: Any) -> dict[str, Any]:
+    if metadata is None:
+        return {}
+    if not isinstance(metadata, dict):
+        raise TaskError(f"metadata 必須是 JSON 物件，收到 {type(metadata).__name__}")
+    return metadata
+
+
 @dataclass
 class Task:
     id: str
@@ -100,6 +135,7 @@ class Task:
     verification_evidence: str = ""
     created_at: str = field(default_factory=_utc_now_iso)
     updated_at: str = field(default_factory=_utc_now_iso)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def line(self, store: "TaskStore | None" = None, statuses: dict[str, str] | None = None) -> str:
         blocked = ""
@@ -154,6 +190,8 @@ class TaskStore:
             fields["created_at"] = _float_to_iso(float(fields["createdAt"]))
         if not fields.get("updated_at") and isinstance(fields.get("updatedAt"), (int, float)):
             fields["updated_at"] = _float_to_iso(float(fields["updatedAt"]))
+        if not isinstance(fields.get("metadata", {}), dict):   # 舊檔沒有 metadata；壞掉的值當成空的
+            fields["metadata"] = {}
         return Task(**fields)
 
     def _all(self) -> list[Task]:
@@ -206,17 +244,20 @@ class TaskStore:
 
     def create(self, subject: str, description: str = "", blocked_by: list[str] | None = None,
                isolation: str = "none", active_form: str = "",
-               verification_criteria: str = "", verification_evidence: str = "") -> Task:
+               verification_criteria: str = "", verification_evidence: str = "",
+               metadata: dict[str, Any] | None = None) -> Task:
         if not subject.strip():
             raise TaskError("subject 不能是空的")
         if isolation not in ISOLATIONS:
             raise TaskError(f"isolation 必須是 {' / '.join(ISOLATIONS)}")
         blocked = list(dict.fromkeys(str(b).lstrip("#") for b in blocked_by or []))
+        meta = merge_metadata({}, _metadata_arg(metadata))
         with self._locked():
             tasks = {t.id: t for t in self._all()}
             task = Task(id="?", subject=subject.strip(), description=description, blockedBy=blocked,
                         isolation=isolation, activeForm=active_form,
-                        verification_criteria=verification_criteria, verification_evidence=verification_evidence)
+                        verification_criteria=verification_criteria, verification_evidence=verification_evidence,
+                        metadata=meta)
             self._check_graph("__new__", blocked, tasks)
             task.id = self._next_id()
             self._write(task)
@@ -226,9 +267,13 @@ class TaskStore:
                subject: str | None = None, description: str | None = None, active_form: str | None = None,
                result: str | None = None, verification_criteria: str | None = None,
                verification_evidence: str | None = None, add_blocked_by: list[str] | None = None,
-               remove_blocked_by: list[str] | None = None) -> tuple[Task, str]:
-        """回傳 (更新後的任務, 舊狀態)。"""
+               remove_blocked_by: list[str] | None = None,
+               metadata: dict[str, Any] | None = None) -> tuple[Task, str]:
+        """回傳 (更新後的任務, 舊狀態)。metadata 依 merge_metadata 合併（值為 None 的鍵刪除）。"""
         task_id = str(task_id).lstrip("#")
+        patch = _metadata_arg(metadata)
+        if status is not None:
+            check_status(status)     # 不合法的 status 先擋，不必等鎖和讀檔
         with self._locked():
             tasks = {t.id: t for t in self._all()}
             if task_id not in tasks:
@@ -253,10 +298,7 @@ class TaskStore:
             if owner is not None:
                 t.owner = owner
             if status is not None:
-                if status not in STATUSES:
-                    raise TaskError(f"status 必須是 {' / '.join(STATUSES)}")
-                if status not in VALID_TRANSITIONS.get(old, frozenset()):
-                    raise TaskError(f"任務 #{task_id} 無法從 {old} 轉成 {status}")
+                check_transition(task_id, old, status)
                 if status != "completed" and old == "completed":
                     active_deps = [o.id for o in tasks.values() if task_id in o.blockedBy and o.status == "in_progress"]
                     if active_deps:
@@ -283,6 +325,8 @@ class TaskStore:
                               ("verification_evidence", verification_evidence)):
                 if val is not None:
                     setattr(t, attr, val)
+            if patch:
+                t.metadata = merge_metadata(t.metadata, patch)
             self._write(t)
             return t, old
 
@@ -309,6 +353,18 @@ class TaskStore:
     def list(self) -> list[Task]:
         with self._locked():
             return self._all()
+
+    @staticmethod
+    def blocks_map(tasks: "list[Task]") -> dict[str, list[str]]:
+        """反向依賴：任務 id -> 被它擋住的任務 id（也就是 blockedBy 裡列了它的任務）。算出來的，不存檔。"""
+        out: dict[str, list[str]] = {t.id: [] for t in tasks}
+        for t in tasks:
+            for b in t.blockedBy:
+                out.setdefault(b, []).append(t.id)
+        return out
+
+    def blocks(self, task_id: str) -> list[str]:
+        return self.blocks_map(self.list()).get(str(task_id).strip().lstrip("#"), [])
 
     def render(self) -> str:
         tasks = self.list()

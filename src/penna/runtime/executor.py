@@ -27,6 +27,11 @@ if TYPE_CHECKING:
 
 NO_EARLY_LAUNCH = frozenset({"Agent"})
 DEFAULT_QUEUE_MAXSIZE = 256
+STEER_SKIPPED = "[Skipped: interrupted by user mid-turn steering]"
+STEER_STOPPED = (STEER_SKIPPED + " This call was already running and was stopped part way; "
+                 "check its effects before retrying.")
+STEER_FINISHED_UNSEEN = (STEER_SKIPPED + " This call had already started in a background thread and ran to "
+                         "completion, so its effects were applied, but its output was discarded.")
 
 CheckPermission = Callable[[Tool, dict[str, Any], list[dict[str, Any]]], Awaitable[Decision]]
 CallKey = tuple[str, str]
@@ -201,6 +206,22 @@ _DEGENERATE_EMPTY_ARGS = frozenset({"", "null", "none", "undefined"})
 _BENIGN_EMPTY_COMPACT = frozenset({"[]", '""', "''", "{}"})
 
 
+def _carries_no_arguments(compact: str) -> bool:
+    """去掉空白後的 payload 是否完全不帶資訊：空容器（可重複，例如 "{}{}"、"{}[]"）或裸的數字／布林／空字串。"""
+    if compact in _BENIGN_EMPTY_COMPACT:
+        return True
+    rest = compact
+    while rest[:2] in ("{}", "[]"):
+        rest = rest[2:]
+    if not rest and compact:
+        return True
+    try:
+        value = json.loads(compact)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(value, (bool, int, float)) or value == ""
+
+
 def _canonical(args: dict[str, Any]) -> str:
     return json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
 
@@ -227,7 +248,7 @@ def _parse_call_args(tool: Tool, raw_args: str) -> dict[str, Any]:
         return repair_tool_json(stripped)
     except (json.JSONDecodeError, ValueError):
         has_required = bool(tool.parameters.get("required") or [])
-        if not has_required and "".join(stripped.split()) in _BENIGN_EMPTY_COMPACT:
+        if not has_required and _carries_no_arguments("".join(stripped.split())):
             return {}
         raise
 
@@ -309,6 +330,10 @@ class StreamingToolExecutor:
         self._tail: _Prepared | None = None
         self._closed = False
         self._running: set[asyncio.Future[Any]] = set()
+        # 一般（非提前啟動）同步工具的執行緒：取消等不到它停，中途注入時要等它真的做完，下一輪才不會和寫入重疊
+        self._threads: set[asyncio.Future[Any]] = set()
+        self.steered = False
+        self._started: dict[str, asyncio.Future[Any] | None] = {}   # 已開始執行的呼叫 → 它的執行緒（沒有就是 None）
 
     async def _check_permission(self, tool: Tool, args: dict[str, Any], messages: list[dict[str, Any]]) -> Decision:
         agent = self.agent
@@ -404,6 +429,7 @@ class StreamingToolExecutor:
             t.cancel()
         await settle(pending)
         threads = [p.thread_task for p in launched if p.thread_task is not None and not p.thread_task.done()]
+        threads += [t for t in self._threads if not t.done()]
         if threads:
             await settle(threads)
         self._launched.clear()
@@ -448,14 +474,18 @@ class StreamingToolExecutor:
             return p
         return None
 
-    async def finish(self, calls: list[ToolCallState]) -> AsyncIterator[Any]:
+    async def finish(self, calls: list[ToolCallState], *,
+                     steer_signal: asyncio.Event | None = None) -> AsyncIterator[Any]:
+        """steer_signal 被設起來（使用者中途注入）時：跑到一半的子批次取消並等它完全停下，已完成的呼叫保留真實結果，
+        其餘呼叫填上「被中途注入略過」的錯誤結果，每個 tool_call_id 照樣各有一則 tool 訊息；self.steered 設成 True。"""
         try:
-            async for e in self._finish(calls):
+            async for e in self._finish(calls, steer_signal):
                 yield e
         finally:
             self.cancel_nowait()
 
-    async def _finish(self, calls: list[ToolCallState]) -> AsyncIterator[Any]:
+    async def _finish(self, calls: list[ToolCallState],
+                      steer_signal: asyncio.Event | None = None) -> AsyncIterator[Any]:
         claimed: dict[int, _Prepared] = {}
         for pos, c in enumerate(calls):
             tool = self.registry.get(c.name)
@@ -550,58 +580,82 @@ class StreamingToolExecutor:
             last_parallel = parallel
         positions = {id(c): pos for pos, c in enumerate(calls)}
         for batch in batches:
-            runs = [partial(self._run_call, c, claimed.get(positions[id(c)])) for c in batch]
-            try:
-                async for item in self._drain_while(bounded_gather(self.max_parallel, runs)):
-                    if isinstance(item, Forwarded):
-                        yield item
-            except (asyncio.CancelledError, GeneratorExit):
-                # 已完成的呼叫，結果在完成時就寫在呼叫上：上層把它們寫進對話，不會只剩「被中斷」的佔位訊息
-                raise
+            if steer_signal is not None and steer_signal.is_set():
+                self.steered = True
+            if not self.steered:
+                runs = [partial(self._run_call, c, claimed.get(positions[id(c)])) for c in batch]
+                try:
+                    async for item in self._drain_while(bounded_gather(self.max_parallel, runs), steer_signal):
+                        if isinstance(item, Forwarded):
+                            yield item
+                except (asyncio.CancelledError, GeneratorExit):
+                    # 已完成的呼叫，結果在完成時就寫在呼叫上：上層把它們寫進對話，不會只剩「被中斷」的佔位訊息
+                    raise
+            if self.steered:
+                # 中途注入：先讓所有背景工作（含提前啟動的唯讀工具與執行緒）完全停下，才回到迴圈開下一輪
+                self.adopt_finished_early_results(calls)
+                await self.cancel()
             for c in batch:
-                result = c.result
-                if result is None:   # bounded_gather 正常結束 = 每個呼叫都有結果
-                    raise RuntimeError(f"tool call {c.id} finished without a result")
-                if c.circuit_key is not None:
-                    changed_state = not _read_only(self.registry.get(c.name), c.args)
-                    self.breaker.record(c.circuit_key, result.is_error,
-                                        changed_state=changed_state,
-                                        output_text=result.content)
-                    if self.loop_guard is not None:
-                        self.loop_guard.record_call(
-                            c.name,
-                            c.args or {},
-                            result.content,
-                            is_error=result.is_error,
-                            mutates=changed_state,
-                        )
-                    exec_gate = self.agent.scope.execution_gate
-                    if not result.is_error:
-                        tool_obj = self.registry.get(c.name)
-                        if (tool_obj is not None
-                                and (tool_obj.kind == "edit"
-                                     or tool_obj.changes_files(c.args or {}, self.agent.config.mode))
-                                and c.name not in ("Bash", "Agent")):
-                            edited_path = str((c.args or {}).get("file_path")
-                                              or (c.args or {}).get("path")
-                                              or (c.args or {}).get("output_path")
-                                              or c.name)
-                            exec_gate.record_file_edit(edited_path)
-                    if result.exit_code is not None:
-                        cmd = str((c.args or {}).get("command") or "")
-                        exit_code = result.exit_code if not result.is_error else (result.exit_code or 1)
-                        if c.name != "Bash" or is_verification_command(cmd):
-                            exec_gate.record_verification(c.name, cmd, exit_code, summary=result.content[:200])
-                        elif not result.is_error and is_bash_file_mutation(cmd):
-                            exec_gate.record_file_edit("<bash-edit>")
-                if (asked := self.registry.get(c.name)) is not None and asked.needs_user and not result.is_error:
-                    self.breaker.forget_denials()
-                async for e in self._post(c):
+                if c.result is None and self.steered:
+                    c.result = ToolOutput(c.error or self._steered_note(c.id), True)
+                    yield ev.ToolResult(tool_call_id=c.id, name=c.name, content=c.result.content, is_error=True)
+                    continue
+                async for e in self._complete(c):
                     yield e
-                result = c.result if c.result is not None else result
-                yield ev.ToolResult(tool_call_id=c.id, name=c.name, content=result.content,
-                                    is_error=result.is_error, exit_code=result.exit_code,
-                                    duration_s=result.duration_s, output_path=result.output_path)
+
+    def _steered_note(self, call_id: str) -> str:
+        """被中途注入打斷、沒有結果的呼叫：沒開始的是略過；執行緒裡已經跑完的照實說效果已套用。"""
+        if call_id not in self._started:
+            return STEER_SKIPPED
+        thread = self._started[call_id]
+        if thread is not None and thread.done() and not thread.cancelled() and thread.exception() is None:
+            return STEER_FINISHED_UNSEEN
+        return STEER_STOPPED
+
+    async def _complete(self, c: ToolCallState) -> AsyncIterator[Any]:
+        result = c.result
+        if result is None:   # bounded_gather 正常結束 = 每個呼叫都有結果
+            raise RuntimeError(f"tool call {c.id} finished without a result")
+        if c.circuit_key is not None:
+            changed_state = not _read_only(self.registry.get(c.name), c.args)
+            self.breaker.record(c.circuit_key, result.is_error,
+                                changed_state=changed_state,
+                                output_text=result.content)
+            if self.loop_guard is not None:
+                self.loop_guard.record_call(
+                    c.name,
+                    c.args or {},
+                    result.content,
+                    is_error=result.is_error,
+                    mutates=changed_state,
+                )
+            exec_gate = self.agent.scope.execution_gate
+            if not result.is_error:
+                tool_obj = self.registry.get(c.name)
+                if (tool_obj is not None
+                        and (tool_obj.kind == "edit"
+                             or tool_obj.changes_files(c.args or {}, self.agent.config.mode))
+                        and c.name not in ("Bash", "Agent")):
+                    edited_path = str((c.args or {}).get("file_path")
+                                      or (c.args or {}).get("path")
+                                      or (c.args or {}).get("output_path")
+                                      or c.name)
+                    exec_gate.record_file_edit(edited_path)
+            if result.exit_code is not None:
+                cmd = str((c.args or {}).get("command") or "")
+                exit_code = result.exit_code if not result.is_error else (result.exit_code or 1)
+                if c.name != "Bash" or is_verification_command(cmd):
+                    exec_gate.record_verification(c.name, cmd, exit_code, summary=result.content[:200])
+                elif not result.is_error and is_bash_file_mutation(cmd):
+                    exec_gate.record_file_edit("<bash-edit>")
+        if (asked := self.registry.get(c.name)) is not None and asked.needs_user and not result.is_error:
+            self.breaker.forget_denials()
+        async for e in self._post(c):
+            yield e
+        result = c.result if c.result is not None else result
+        yield ev.ToolResult(tool_call_id=c.id, name=c.name, content=result.content,
+                            is_error=result.is_error, exit_code=result.exit_code,
+                            duration_s=result.duration_s, output_path=result.output_path)
 
     async def _run_call(self, c: ToolCallState, p: _Prepared | None) -> None:
         if p is not None and p.task is not None and c.allowed and not c.error:
@@ -666,16 +720,23 @@ class StreamingToolExecutor:
             if cp is not None:
                 self.session.log("checkpoint", **cp.record())
 
-    async def _drain_while(self, aw: Awaitable[Any]) -> AsyncIterator[Any]:
+    async def _drain_while(self, aw: Awaitable[Any], steer_signal: asyncio.Event | None = None) -> AsyncIterator[Any]:
         runner = asyncio.ensure_future(aw)
         self._running.add(runner)
         runner.add_done_callback(self._running.discard)
         getter: asyncio.Future[Any] | None = None
+        steer: asyncio.Future[Any] | None = (asyncio.ensure_future(steer_signal.wait())
+                                             if steer_signal is not None else None)
+        result: Any = None
         try:
             while not runner.done() or not self.queue.empty():
+                if steer is not None and steer.done() and not runner.done():
+                    self.steered = True     # 中途注入：跑到一半的工具在 finally 取消並等它停下
+                    break
                 if self.queue.empty():
                     getter = asyncio.ensure_future(self.queue.get())
-                    await asyncio.wait({runner, getter}, return_when=asyncio.FIRST_COMPLETED)
+                    waits = {runner, getter} if steer is None else {runner, getter, steer}
+                    await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
                     if not getter.done():
                         getter.cancel()
                         await asyncio.gather(getter, return_exceptions=True)
@@ -683,13 +744,16 @@ class StreamingToolExecutor:
                     yield Forwarded(getter.result())
                 else:
                     yield Forwarded(self.queue.get_nowait())
-            result = runner.result()
+            if not self.steered:
+                result = runner.result()
         finally:
             # 等待佇列事件的 getter 也要收掉：取消剛好發生在 asyncio.wait 時它仍在等待
-            leftovers = [t for t in (runner, getter) if t is not None and not t.done()]
+            leftovers = [t for t in (runner, getter, steer) if t is not None and not t.done()]
             for t in leftovers:
                 t.cancel()
             await settle(leftovers)
+        while not self.queue.empty():
+            yield Forwarded(self.queue.get_nowait())
         yield result
 
     async def _post(self, c: ToolCallState) -> AsyncIterator[Any]:
@@ -723,7 +787,13 @@ class StreamingToolExecutor:
         tool = self.registry.get(c.name)
         if tool is None or c.args is None:
             return ToolOutput(f"Error: unknown tool {c.name!r}", True)
-        return await self._run_tool(tool, c.args, self._call_ctx(c.id, c.name))
+        self._started[c.id] = None
+
+        def on_thread(fut: asyncio.Future[Any]) -> None:
+            self._threads.add(fut)
+            self._started[c.id] = fut
+
+        return await self._run_tool(tool, c.args, self._call_ctx(c.id, c.name), on_thread=on_thread)
 
     async def _run_tool(self, tool: Tool, args: dict[str, Any], tctx: ToolContext, *,
                         on_thread: Callable[[asyncio.Future[Any]], None] | None = None) -> ToolOutput:

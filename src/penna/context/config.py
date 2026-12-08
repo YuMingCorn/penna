@@ -37,6 +37,33 @@ def scrub_error_text(text: str, known_secrets: Iterable[str] = ()) -> str:
     return redact_secrets(mask_url_password(text), known_secrets)
 
 
+_MIN_TAILED_KEY_CHARS = 12
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_TOKEN_COUNT = re.compile(r"(\d+)\s*([kKmM]?)")
+
+
+def mask_api_key(key: str) -> str:
+    """顯示用的金鑰：sk-***1234（前三後四）；太短的只顯示 ****，免得露出大半。"""
+    key = (key or "").strip()
+    if not key or key == "local":
+        return ""
+    return "****" if len(key) < _MIN_TAILED_KEY_CHARS else f"{key[:3]}***{key[-4:]}"
+
+
+def valid_env_name(value: str) -> bool:
+    """是環境變數的名稱，不是金鑰本身：全大寫，或是目前已經設定的變數（小寫名稱）。"""
+    return bool(_ENV_NAME.fullmatch(value)) and (value == value.upper() or value in os.environ)
+
+
+def parse_token_count(raw: str) -> int | None:
+    """32768、32k（×1024）、1M（×1024²）；逗號與底線當分隔符號。少於 1024 不算。"""
+    m = _TOKEN_COUNT.fullmatch(raw.strip().replace(",", "").replace("_", ""))
+    if m is None:
+        return None
+    n = int(m.group(1)) * {"": 1, "k": 1024, "m": 1024 ** 2}[m.group(2).lower()]
+    return n if n >= 1024 else None
+
+
 DEFAULT_CONTEXT_TOKENS = DEFAULT_CONTEXT_WINDOW
 FALLBACK_MODEL = "qwen3.8-flash-next"
 DEFAULT_LANGUAGE = "繁體中文"
@@ -318,6 +345,7 @@ class Config:
     instruction_max_chars: int = 12_000
     task_list: str = "default"
     trace_dir: str = "user"
+    theme: str | None = None            # /theme 存的主題；生效中的主題看 penna.cli.theme.current_theme()
     task_reminder_turns: int = 3
     subagent_max_turns: int = 50
     browser: bool = True
@@ -447,6 +475,9 @@ _FALSE = ("0", "false", "no", "off", "n", "關")
 
 
 ConfigSpecKind = Literal["str", "int", "float", "bool", "json"]
+THEME_NAMES = ("nebula", "sunset", "forest", "sakura")      # 和 penna.cli.theme.THEMES 一致（測試檢查）
+# 跟著使用者走、不跟著專案走的設定：/settings 與 /config set 沒指定範圍時一律寫到使用者層 ~/.penna/settings.json
+USER_SCOPE_KEYS = ("theme",)
 
 
 @dataclass(frozen=True)
@@ -502,7 +533,7 @@ class ConfigSpec:
             return normalize_base_url(val)
         if self.key == "permission_mode":
             return normalize_mode(val)
-        if self.key in ("provider", "effort"):
+        if self.key in ("provider", "effort", "theme"):
             val = val.lower()
         if self.choices and val not in self.choices:
             raise ValueError(f"{self.key} 必須是 {', '.join(self.choices)} 之一，收到 {val!r}")
@@ -565,6 +596,8 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("history_size", "int", "輸入歷史保留的筆數（下次啟動生效）", min_value=1, max_value=10_000),
     _spec("worktrees", "bool", "啟用任務 git worktree 隔離（下次啟動生效）"),
     _spec("classifier_model", "str", "auto 模式分類器模型（留空＝共用主模型；下次啟動生效）"),
+    _spec("theme", "str", "TUI 配色主題（nebula、sunset、forest、sakura；存在使用者層，環境變數 PENNA_THEME 優先）",
+          choices=THEME_NAMES, optional=True),
     _spec("trace_dir", "str", "trace 放哪裡：user（~/.penna/projects/<專案>/traces）或 project（<專案>/.penna/traces）；"
           "下個對話生效", choices=TRACE_DIR_CHOICES),
 ]}

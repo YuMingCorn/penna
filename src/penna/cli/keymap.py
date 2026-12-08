@@ -22,11 +22,12 @@ _KITTY_SHIFT, _KITTY_ALT, _KITTY_CTRL = 1, 2, 4
 _KITTY_LOCKS = 64 | 128                 # Caps Lock、Num Lock：不影響按鍵本身
 # 這些鍵在舊式編碼裡也已經有自己的序列，CSI u 版本照原本的意思解讀：xterm modifyOtherKeys 的 Shift+Enter
 # 在 prompt_toolkit 的表裡是 Enter，這裡改成換行（和 kitty 的 ESC[13;2u 一致）
-# Ctrl+M 與 Ctrl+Shift+A 在舊式編碼裡分別等於 Enter（\r）與 Ctrl+A，只有 kitty 協定或 xterm modifyOtherKeys 分得開；
-# 各自換成 penna 沒用到的功能鍵（prompt_toolkit 也把 Shift+F12、Shift+F11 解成這兩個鍵）。分不開的終端機用 Alt+M 立即注入。
+# Ctrl+Enter 與 Ctrl+Shift+A 在舊式編碼裡分別等於 Enter（\r）與 Ctrl+A，只有 kitty 協定或 xterm modifyOtherKeys 分得開；
+# 各自換成 penna 沒用到的功能鍵（prompt_toolkit 也把 Shift+F12、Shift+F11 解成這兩個鍵）。分不開的終端機用 Alt+S 立即注入。
+# 不用 Ctrl+M：VSCode 終端機把它當 toggleTabFocusMode，沒有 kitty 協定時它也只是 \r。
 STEER_NOW_KEY = "f24"
 SELECT_ALL_KEY = "f23"
-_LEGACY_OVERRIDES = {"\x1b[27;2;13~": "c-j", "\x1b[27;5;109~": STEER_NOW_KEY,
+_LEGACY_OVERRIDES = {"\x1b[27;2;13~": "c-j", "\x1b[27;5;13~": STEER_NOW_KEY,
                      "\x1b[27;6;97~": SELECT_ALL_KEY, "\x1b[27;6;65~": SELECT_ALL_KEY}
 _CTRL_PUNCT = {32: "c-@", 91: "escape", 92: "c-\\", 93: "c-]", 94: "c-^", 54: "c-^", 95: "c-_", 47: "c-_"}
 # 開了旗標 1 之後，小鍵盤「不產生文字」的鍵改送私用區碼位（規格的 functional key 表）：Enter 照一般 Enter，
@@ -41,7 +42,7 @@ _KP_NAV = {57417: "left", 57418: "right", 57419: "up", 57420: "down", 57421: "pa
 def kitty_key(sequence: str) -> Any:
     """kitty 鍵盤協定的 CSI u 序列換成 prompt_toolkit 的按鍵（或按鍵組）。不是 CSI u 時回傳 None，認不得的組合回傳 Keys.Ignore。
 
-    Shift+Enter 和 Ctrl+Enter 是換行（c-j），Alt+Enter 照舊是 Esc Enter；Ctrl／Alt+Backspace 是刪前一個詞（Esc c-h）；
+    Shift+Enter 是換行（c-j），Ctrl+Enter 是立即注入（STEER_NOW_KEY），Alt+Enter 照舊是 Esc Enter；Ctrl／Alt+Backspace 是刪前一個詞（Esc c-h）；
     Alt+鍵是 Esc 加那個鍵，和舊式編碼一樣，所以既有的 Alt 綁定與 add_ignore_alt_chords 不用改。"""
     m = _CSI_U.match(sequence)
     if m is None:
@@ -69,15 +70,15 @@ def kitty_key(sequence: str) -> Any:
     if code == 13:
         if alt:
             return (Keys.Escape, Keys.ControlM)
-        return Keys.ControlJ if shift or ctrl else Keys.ControlM
+        if ctrl and not shift:
+            return Keys(STEER_NOW_KEY)                  # Ctrl+Enter：立即注入
+        return Keys.ControlJ if shift else Keys.ControlM
     if code == 127:
         return (Keys.Escape, Keys.ControlH) if ctrl or alt else Keys.ControlH
     if code == 27:
         key = Keys.Escape
     elif code == 9:
         key = Keys.BackTab if shift else Keys.ControlI
-    elif ctrl and not alt and code == 109 and not shift:
-        return Keys(STEER_NOW_KEY)                      # Ctrl+M：立即注入（ESC[13u 才是 Enter）
     elif ctrl and shift and not alt and code in (97, 65):
         return Keys(SELECT_ALL_KEY)
     elif ctrl and 97 <= code <= 122:
@@ -220,16 +221,119 @@ def selection_span(buf: Any) -> tuple[int, int] | None:
     return (start, end) if start < end else None
 
 
-def field_fragments(buf: Any, placeholder: str = "", *, dim: str = "fg:#888888") -> list[tuple[str, str]]:
-    """自己畫的單行文字欄位：選取反白，沒有選取時游標所在的字反白（在結尾就畫 █），空白時接著顯示提示字。"""
+def field_fragments(buf: Any, placeholder: str = "", *, dim: str = "fg:#888888",
+                    caret: bool = False) -> list[tuple[str, str]]:
+    """自己畫的單行文字欄位：選取反白，沒有選取時游標所在的字反白（在結尾就畫 █），空白時接著顯示提示字。
+
+    caret=True 時在插入點加上 CURSOR_MARK，讓 caret_window 把終端機的真實游標（輸入法的組字窗跟著它）放到這裡。"""
     text, pos = buf.text, buf.cursor_position
     span = selection_span(buf)
     if span is not None:
         s, e = span
-        return [(kind, part) for kind, part in (("", text[:s]), ("reverse", text[s:e]), ("", text[e:])) if part]
-    if pos < len(text):
-        return [("", text[:pos]), ("reverse", text[pos]), ("", text[pos + 1:])]
-    return [("", text + "█")] + ([(dim, placeholder)] if not text and placeholder else [])
+        frags = [(kind, part) for kind, part in (("", text[:s]), ("reverse", text[s:e]), ("", text[e:])) if part]
+    elif pos < len(text):
+        frags = [("", text[:pos]), ("reverse", text[pos]), ("", text[pos + 1:])]
+    else:
+        frags = [("", text + "█")] + ([(dim, placeholder)] if not text and placeholder else [])
+    return with_caret(frags, pos) if caret else frags
+
+
+# prompt_toolkit 的 FormattedTextControl 認得這個樣式：它所在的位置就是這個控制項的游標位置
+CURSOR_MARK = "[SetCursorPosition]"
+
+
+def with_caret(frags: list[tuple[str, str]], index: int) -> list[tuple[str, str]]:
+    """在第 index 個字元前插入 (CURSOR_MARK, "")。prompt_toolkit 只記錄畫出來的字元位置，所以標記後面一定要有一個字：
+    index 在結尾時補一個空白。"""
+    out: list[tuple[str, str]] = []
+    left = index
+    placed = False
+    for style, text in frags:
+        if not placed and left < len(text):
+            if left:
+                out.append((style, text[:left]))
+            out.append((CURSOR_MARK, ""))
+            if text[left:]:
+                out.append((style, text[left:]))
+            placed = True
+            continue
+        if not placed:
+            left -= len(text)
+        out.append((style, text))
+    if not placed:
+        out += [(CURSOR_MARK, ""), ("", " ")]
+    return out
+
+
+def caret_point(lines: list[list[tuple[str, str]]]) -> Any:
+    """CURSOR_MARK 在第幾列、第幾個字元（不是第幾格；prompt_toolkit 自己換算全形字的寬度）；沒有標記時回傳 None。"""
+    from prompt_toolkit.data_structures import Point
+
+    for y, line in enumerate(lines):
+        x = 0
+        for style, text, *_ in line:
+            if style == CURSOR_MARK:
+                return Point(x=x, y=y)
+            x += len(text)
+    return None
+
+
+def has_caret(control: Any) -> bool:
+    """控制項這一幀畫的內容裡有 CURSOR_MARK。自訂控制項用 has_caret 屬性回報；FormattedTextControl 看它快取的片段。"""
+    flag = getattr(control, "has_caret", None)
+    if flag is not None:
+        return bool(flag)
+    frags = getattr(control, "_fragments", None) or []
+    return any(CURSOR_MARK in frag[0] for frag in frags)
+
+
+_caret_window_cls: Any = None
+
+
+def caret_window(content: Any, caret_target: Callable[[], Any], **kwargs: Any) -> Any:
+    """畫得出來的 Window，把自己內容裡 CURSOR_MARK 的螢幕位置複製給 caret_target() 回傳的視窗。
+
+    文字欄位真正的焦點在 hidden_field 的隱藏視窗上；它從不畫到螢幕，所以 prompt_toolkit 找不到它的游標，
+    終端機游標（和中文輸入法的組字窗）會跑到 (0, 0)。這裡在可見的視窗畫完後，把標記的位置（已經算進中文全形字的寬度）
+    設成焦點視窗的游標位置，並打開游標顯示。目標視窗沒有焦點、或內容裡沒有標記時什麼都不做。"""
+    global _caret_window_cls
+    if _caret_window_cls is None:
+        from prompt_toolkit.application.current import get_app
+        from prompt_toolkit.data_structures import Point
+        from prompt_toolkit.layout import Window
+
+        class CaretWindow(Window):
+            def __init__(self, content: Any, caret_target: Callable[[], Any], **kw: Any) -> None:
+                super().__init__(content, **kw)
+                self.caret_target = caret_target
+
+            # write_to_screen 遇到 z_index 會延後繪製；這個方法跑完時 render_info 一定是這一幀的
+            def _write_to_screen_at_index(self, screen: Any, *args: Any, **kw: Any) -> None:
+                super()._write_to_screen_at_index(screen, *args, **kw)
+                self._copy_caret(screen)
+
+            def _copy_caret(self, screen: Any) -> None:
+                target = self.caret_target()
+                info = self.render_info
+                if target is None or info is None or get_app().layout.current_window is not target:
+                    return
+                if not has_caret(self.content):
+                    return
+                cpos = info.ui_content.cursor_position
+                mapping = info._rowcol_to_yx
+                yx = mapping.get((cpos.y, cpos.x))
+                if yx is None and cpos.x > 0:       # 標記後面沒有畫出字元（被截掉）：退一格再加上那個字的寬度
+                    prev = mapping.get((cpos.y, cpos.x - 1))
+                    if prev is not None:
+                        y, x = prev
+                        yx = (y, x + max(1, screen.data_buffer[y][x].width))
+                if yx is None:
+                    return
+                screen.set_cursor_position(target, Point(x=yx[1], y=yx[0]))
+                screen.show_cursor = True
+
+        _caret_window_cls = CaretWindow
+    return _caret_window_cls(content, caret_target, **kwargs)
 
 
 def add_edit_bindings(kb: Any, *, filter: Any = True) -> None:

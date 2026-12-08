@@ -43,6 +43,8 @@ from .base import ProviderModel, content_text, system_text
 EXTRA_KEY = "openai"       # 附在 tool call 的 extra_content 底下的鍵
 CODEX_EFFORT_LEVELS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh")
 _IMAGE_DETAILS = ("low", "high", "auto", "original")
+# OpenAI 文件列出的圖片格式（GIF 限非動畫）；bmp 等其他格式的 data URL 換成一行文字，免得整個請求被拒
+_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 _PHASES = ("commentary", "final_answer")
 
 
@@ -143,6 +145,11 @@ def _image_part(part: dict[str, Any]) -> dict[str, Any]:
     image = part.get("image_url")
     url = image.get("url") if isinstance(image, dict) else image
     detail = image.get("detail") if isinstance(image, dict) else None
+    head = str(url or "")[:64].lower()
+    if head.startswith("data:"):
+        media = head[5:].split(";", 1)[0].split(",", 1)[0].strip().replace("image/jpg", "image/jpeg")
+        if media not in _IMAGE_TYPES:
+            return {"type": "input_text", "text": f"[image omitted: unsupported type {media}]"}
     return {"type": "input_image", "image_url": str(url or ""),
             "detail": detail if detail in _IMAGE_DETAILS else "auto"}
 

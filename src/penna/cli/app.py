@@ -688,6 +688,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         agent.scope.ask_user = make_user_asker(renderer, router, prompt_lock)
         app = App(console=console, agent=agent, renderer=renderer, cfg=cfg, input_layer=router)
         agent.scope.steer = router.drain_steer
+        agent.scope.steer_signal = router.steer_signal
+        agent.scope.steer_return = router.return_steers
 
         interactive_tty = screen is not None or sys.stdin.isatty()
 

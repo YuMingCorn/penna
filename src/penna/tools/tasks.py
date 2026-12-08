@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 from ..runtime import events as ev
-from ..task.store import TaskError, TaskStore
+from ..task.store import STATUSES, TaskError, TaskStore
 from .base import Tool, ToolContext, ToolOutput, obj
 
 
@@ -143,47 +144,65 @@ def _args(args: Any) -> dict[str, Any]:
     return args if isinstance(args, dict) else {}
 
 
+_LIST_ALL = ("all", "*")
+LIST_STATUS_HELP = (f"Valid statuses: {', '.join(STATUSES)} "
+                    "(a single status, an array, or a comma-separated string; \"all\" or omit for every task)")
+
+
+def _list_status_filter(raw: Any) -> str | list[Any] | None:
+    """把 TaskList 的 status 整理成逗號分隔的標準字串；None 表示不篩選。
+
+    不認得的字串照樣保留（交給 list_ 回報錯誤）；陣列裡有非字串的項目就原樣傳下去，同樣由 list_ 拒絕。
+    最外層的非字串純量（true、0）一律當成沒給，跟以前一樣列出全部。"""
+    if isinstance(raw, (list, tuple)):
+        if any(not isinstance(item, str) for item in raw):
+            return list(raw)
+        tokens = [part for item in raw for part in item.split(",")]
+    elif isinstance(raw, str):
+        tokens = raw.split(",")
+    else:
+        return None
+    parts: list[str] = []
+    for token in tokens:
+        norm = _status(token)
+        if norm is None:
+            continue
+        if norm in _LIST_ALL:
+            return None
+        parts.append(norm)
+    return ",".join(dict.fromkeys(parts)) or None
+
+
 def _normalize_task_list_args(args: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(args, dict):
         return {}
     out: dict[str, Any] = {}
-    raw_status = _pick_raw(args, "status", "statuses", "state", "filter")
-    if isinstance(raw_status, (list, tuple)):
-        parts: list[str] = []
-        has_all = False
-        for item in raw_status:
-            if not isinstance(item, str):
-                continue
-            norm = _status(item)
-            if norm is None:
-                continue
-            if norm in ("all", "*"):
-                has_all = True
-                break
-            parts.append(norm)
-        if parts and not has_all:
-            out["status"] = ",".join(dict.fromkeys(parts))
-    elif isinstance(raw_status, str):
-        stripped = raw_status.strip()
-        if stripped and stripped.lower() not in ("all", "*"):
-            parts = []
-            has_all = False
-            for part in stripped.split(","):
-                norm = _status(part)
-                if norm is None:
-                    continue
-                if norm in ("all", "*"):
-                    has_all = True
-                    break
-                parts.append(norm)
-            if parts and not has_all:
-                out["status"] = ",".join(dict.fromkeys(parts))
+    status = _list_status_filter(_pick_raw(args, "status", "statuses", "state", "filter"))
+    if status is not None:
+        out["status"] = status
     raw_owner = _pick_raw(args, "owner", "assignee", "agent")
     if isinstance(raw_owner, str):
         owner = raw_owner.strip()
-        if owner and owner.lower() not in ("all", "*"):
+        if owner and owner.lower() not in _LIST_ALL:
             out["owner"] = owner
     return out
+
+
+def _metadata_value(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """回傳 (metadata, 錯誤訊息)。接受 dict 或內容是 JSON 物件的字串；None 表示沒給。"""
+    if raw is None:
+        return None, None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None, None
+        try:
+            raw = json.loads(text)
+        except (ValueError, RecursionError):
+            return None, "metadata 必須是 JSON 物件，例如 {\"priority\": \"high\"}"
+    if not isinstance(raw, dict):
+        return None, f"metadata 必須是 JSON 物件，收到 {type(raw).__name__}"
+    return raw, None
 
 
 def _normalize_task_create_args(args: dict[str, Any]) -> dict[str, Any]:
@@ -204,6 +223,9 @@ def _normalize_task_create_args(args: dict[str, Any]) -> dict[str, Any]:
         out["isolation"] = raw_iso
     _copy_text_field(args, out, "activeForm", "active_form")
     _copy_text_field(args, out, "verification_criteria", "verificationCriteria", "criteria")
+    raw_meta = _pick_raw(args, "metadata", "meta")
+    if raw_meta is not None:
+        out["metadata"] = raw_meta
     return out
 
 
@@ -240,6 +262,9 @@ def _normalize_task_update_args(args: dict[str, Any]) -> dict[str, Any]:
             coerced = _ids(raw_ids)
             if coerced or isinstance(raw_ids, list):
                 out[target] = coerced
+    raw_meta = _pick_raw(args, "metadata", "meta")
+    if raw_meta is not None:
+        out["metadata"] = raw_meta
     return out
 
 
@@ -263,6 +288,9 @@ def task_tools(store: TaskStore) -> list[Tool]:
         subject = _first(args, "subject", "title", "name")
         if subject is None:
             return ToolOutput("Error: TaskCreate 需要非空的 subject（簡短的祈使句標題，例如 'Add login test'）", True)
+        metadata, bad_meta = _metadata_value(args.get("metadata"))
+        if bad_meta is not None:
+            return ToolOutput(f"Error: {bad_meta}", True)
         if tctx.agent is not None:
             gate = tctx.agent.scope.execution_gate
             decision = gate.check_task_create(store)
@@ -272,7 +300,8 @@ def task_tools(store: TaskStore) -> list[Tool]:
         try:
             t = store.create(subject, _first(args, "description") or "", _ids(args.get("blockedBy")),
                              _first(args, "isolation") or "none", _first(args, "activeForm") or "",
-                             verification_criteria=_first(args, "verification_criteria") or "")
+                             verification_criteria=_first(args, "verification_criteria") or "",
+                             metadata=metadata)
         except TaskError as e:
             return ToolOutput(f"Error: {e}", True)
         _changed(tctx, t, "created")
@@ -284,6 +313,9 @@ def task_tools(store: TaskStore) -> list[Tool]:
         if tid is None:
             return ToolOutput("Error: TaskUpdate 需要 taskId（例如 \"1\"）；先用 TaskList 看有哪些任務", True)
         status = _status(args.get("status"))
+        metadata, bad_meta = _metadata_value(args.get("metadata"))
+        if bad_meta is not None:
+            return ToolOutput(f"Error: {bad_meta}", True)
         if status == "deleted":
             try:
                 gone = store.delete(tid)
@@ -332,7 +364,7 @@ def task_tools(store: TaskStore) -> list[Tool]:
                 active_form=_first(args, "activeForm"), result=_first(args, "result"),
                 verification_criteria=_first(args, "verification_criteria"),
                 verification_evidence=_first(args, "verification_evidence"),
-                add_blocked_by=add or None, remove_blocked_by=remove or None)
+                add_blocked_by=add or None, remove_blocked_by=remove or None, metadata=metadata)
             for b in blocks:
                 store.update(b, agent=tctx.agent_name, add_blocked_by=[tid])
         except TaskError as e:
@@ -352,12 +384,21 @@ def task_tools(store: TaskStore) -> list[Tool]:
 
     async def list_(args: dict, tctx: ToolContext) -> ToolOutput:
         args = _normalize_task_list_args(_args(args))
-        status_raw, owner = _text(args.get("status")), _first(args, "owner")
+        raw_status, owner = args.get("status"), _first(args, "owner")
         wanted_statuses: set[str] | None = None
-        if status_raw is not None:
-            parts = {s for s in (_status(p) for p in status_raw.split(",")) if s}
-            if parts:
-                wanted_statuses = parts
+        if raw_status is not None:
+            items = raw_status if isinstance(raw_status, list) else str(raw_status).split(",")
+            odd = [item for item in items if not isinstance(item, str)]
+            if odd:
+                return ToolOutput(f"Error: TaskList 的 status 陣列只能放字串，收到 {json.dumps(odd, ensure_ascii=False, default=str)}。"
+                                  f"{LIST_STATUS_HELP}", True)
+            wanted = {n for n in (_status(item) for item in items) if n is not None}
+            unknown = sorted(n for n in wanted if n not in STATUSES and n not in _LIST_ALL)
+            if unknown:
+                why = "（deleted 的任務已經移除，無法列出）" if "deleted" in unknown else ""
+                return ToolOutput(f"Error: TaskList 不認得的 status：{', '.join(unknown)}{why}。{LIST_STATUS_HELP}", True)
+            if wanted and not wanted & set(_LIST_ALL):
+                wanted_statuses = wanted
         if wanted_statuses is None and owner is None:
             return ToolOutput(store.render())
         tasks = store.list()
@@ -373,6 +414,7 @@ def task_tools(store: TaskStore) -> list[Tool]:
             return ToolOutput("Error: TaskGet 需要 taskId（例如 \"1\"）", True)
         try:
             t = store.get(tid)
+            blocks = store.blocks(tid)
         except TaskError as e:
             return ToolOutput(f"Error: {e}", True)
         lines = [
@@ -380,11 +422,13 @@ def task_tools(store: TaskStore) -> list[Tool]:
             f"status: {t.status}",
             f"owner: {t.owner or '-'}",
             f"blockedBy: {', '.join('#' + b for b in t.blockedBy) or '-'}",
+            f"blocks: {', '.join('#' + b for b in blocks) or '-'}",
             f"isolation: {t.isolation}",
             f"verification_criteria: {t.verification_criteria or '-'}",
             f"verification_evidence: {t.verification_evidence or '-'}",
             f"created_at: {t.created_at}",
             f"updated_at: {t.updated_at}",
+            f"metadata: {json.dumps(t.metadata, ensure_ascii=False, sort_keys=True, default=str) if t.metadata else '-'}",
         ]
         if t.description:
             lines += ["", t.description]
@@ -405,7 +449,9 @@ def task_tools(store: TaskStore) -> list[Tool]:
                                 "description": "worktree = run in an isolated git worktree"},
                   "activeForm": {"type": "string", "description": "Present continuous, e.g. 'Adding login test'"},
                   "verification_criteria": {"type": "string",
-                                            "description": "Concrete check/command proving the task is complete"}},
+                                            "description": "Concrete check/command proving the task is complete"},
+                  "metadata": {"type": "object",
+                               "description": "Optional free-form key/value data to attach to the task"}},
                  ["subject"]),
              create, kind="other", auto_allow=True,
              normalize_args=_normalize_task_create_args,
@@ -425,14 +471,19 @@ def task_tools(store: TaskStore) -> list[Tool]:
                                             "description": "Concrete check/command proving the task is complete"},
                   "verification_evidence": {"type": "string",
                                             "description": "Observed verification output or evidence"},
-                  "addBlockedBy": ids, "removeBlockedBy": ids, "addBlocks": ids},
+                  "addBlockedBy": ids, "removeBlockedBy": ids, "addBlocks": ids,
+                  "metadata": {"type": "object",
+                               "description": "Keys to merge into the task's metadata; set a key to null to delete it"}},
                  ["taskId"]),
              update, kind="other", auto_allow=True,
              normalize_args=_normalize_task_update_args,
              example_args={"taskId": "1", "status": "in_progress"}),
         Tool("TaskList", "List all tasks with status, owner and blockers.",
-             obj({"status": {"type": "string", "description": "Optional status filter (or comma-separated statuses)"},
-                  "owner": {"type": "string", "description": "Optional owner filter"}}), list_,
+             obj({"status": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
+                             "description": "Optional status filter: one status, an array of statuses, or a "
+                                            "comma-separated string. One of: " + ", ".join(STATUSES)
+                                            + ". Omit or use \"all\" for every task."},
+                  "owner": {"type": "string", "description": "Optional owner filter (exact agent name)"}}), list_,
              kind="other", read_only=True, auto_allow=True,
              normalize_args=_normalize_task_list_args,
              example_args={}),

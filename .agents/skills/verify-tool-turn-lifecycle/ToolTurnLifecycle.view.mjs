@@ -47,6 +47,8 @@ export const state = (v) => {
   if (v.phase === "committed") return "Turn committed";
   if (v.phase === "aborted_stream") return "Stream aborted";
   if (v.phase === "interrupted") return "Turn interrupted";
+  if (v.phase === "steered_stream") return "Stream stopped by mid-turn steering";
+  if (v.phase === "steered_batch") return "Batch stopped by mid-turn steering";
   return v.phase;
 };
 
@@ -97,6 +99,10 @@ export const step = (action, from, to) => {
       return "append tool results and finish turn";
     case "UserInterrupt":
       return "user interrupts turn and repairs session";
+    case "SteerMidStream":
+      return "user steers mid-stream: early tools settled, no tool calls committed";
+    case "SteerMidBatch":
+      return "user steers mid-batch: tools settled, unfinished calls get skipped results";
     case "Terminated":
       return "turn idle";
     default:

@@ -47,11 +47,12 @@ async def test_an_inline_call_whose_arguments_are_not_json_reaches_the_model_as_
 
 
 @pytest.mark.asyncio
-async def test_an_inline_call_whose_arguments_are_a_number_reaches_the_model_as_an_error(tmp_path):
+async def test_an_inline_call_whose_arguments_are_a_number_still_reaches_the_executor(tmp_path):
+    # RepoMap 沒有必填參數；裸數字不帶任何參數資訊，executor 當成 {} 用預設值執行（Phase 1：零必填工具的退化 payload）
     replies = await _tool_replies_the_model_saw(
         tmp_path, '<tool_call>{"name": "RepoMap", "arguments": 123}</tool_call>')
     assert len(replies) == 1
-    assert "invalid arguments for RepoMap" in replies[0]
+    assert "invalid arguments" not in replies[0]
 
 
 @pytest.mark.asyncio

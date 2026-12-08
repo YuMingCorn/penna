@@ -178,8 +178,8 @@ async def test_up_belongs_to_an_open_question(tmp_path):
 async def test_slash_commands_are_listed_as_to_run_and_are_not_taken_back_once_held(tmp_path):
     async with Harness(tmp_path) as h:
         running(h)
-        h.keys("/usage\x1b[109;5u")
-        h.keys("改成 B\x1b[109;5u")
+        h.keys("/usage\x1b[13;5u")
+        h.keys("改成 B\x1b[13;5u")
         await until(lambda: h.router.steers.qsize() == 2)
         await until(lambda: len(preview(h)) == 2)
         assert preview(h) == ["↳ 待送：[立即注入] 改成 B", "↳ 待執行：/usage"]
@@ -251,7 +251,7 @@ def echoes(h: Harness, line: str) -> int:
 async def test_a_line_typed_while_a_request_runs_is_in_the_preview_and_not_in_the_transcript(tmp_path):
     async with Harness(tmp_path) as h:
         running(h)
-        h.keys("先跑測試\x1b[109;5u")
+        h.keys("先跑測試\x1b[13;5u")
         await until(lambda: preview(h) == ["↳ 待送：[立即注入] 先跑測試"])
         assert "先跑測試" not in transcript_text(h.screen)                  # 還沒送出，不能看起來像送出了
         h.router.drain_steer()                                              # 注入由 Renderer 的「已注入你的中途指示」記錄
@@ -294,8 +294,8 @@ async def test_a_waiting_slash_command_is_echoed_when_it_is_taken_as_the_next_pr
 async def test_a_held_slash_command_is_echoed_when_it_runs_not_when_it_is_held(tmp_path):
     async with Harness(tmp_path) as h:
         running(h)
-        h.keys("/usage\x1b[109;5u")
-        h.keys("改成 B\x1b[109;5u")
+        h.keys("/usage\x1b[13;5u")
+        h.keys("改成 B\x1b[13;5u")
         await until(lambda: h.router.steers.qsize() == 2)
         assert h.router.drain_steer() == ["改成 B"]                          # 指令收進 _held
         assert echoes(h, "/usage") == 0
@@ -342,6 +342,7 @@ class TypingModel(FakeModel):
     def __init__(self, run: Launch, keys: str, waiting: int, seen: list[str], *turns) -> None:
         super().__init__(*turns)
         self.run, self.keys, self.waiting, self.seen = run, keys, waiting, seen
+        self.typed = False
 
     async def resolve_name(self):
         return "fake"
@@ -350,13 +351,16 @@ class TypingModel(FakeModel):
         return 64_000
 
     async def stream(self, messages, tools):
-        if not self.requests:
+        if not self.typed:                     # 只打一次：Ctrl+Enter 會立刻打斷這次請求，它不會記進 requests
+            self.typed = True
             self.run.inp.send_text(self.keys)
             end = time.monotonic() + 5
-            while sum(map(len, self.run.screen.waiting())) != self.waiting:
-                assert time.monotonic() < end, "輸入沒有排進預覽"
-                await asyncio.sleep(0.01)
-            self.seen.append(transcript_text(self.run.screen))
+            try:
+                while sum(map(len, self.run.screen.waiting())) != self.waiting:
+                    assert time.monotonic() < end, "輸入沒有排進預覽"
+                    await asyncio.sleep(0.01)
+            finally:                           # 被立即注入打斷時也記下那一刻的對話紀錄
+                self.seen.append(transcript_text(self.run.screen))
         async for e in super().stream(messages, tools):
             yield e
 
@@ -376,13 +380,13 @@ def typed_during_the_first_request(work, monkeypatch, keys, waiting, *turns):
 
 def test_a_line_typed_mid_request_enters_the_transcript_once_as_the_injected_instruction(work, monkeypatch):
     read = call("Read", {"file_path": str(work / "a.txt")})
-    run, model, midway = typed_during_the_first_request(work, monkeypatch, "改用 tab 縮排\x1b[109;5u\x04\x04", 1,
+    run, model, midway = typed_during_the_first_request(work, monkeypatch, "改用 tab 縮排\x1b[13;5u\x04\x04", 1,
                                                         read, text("好了"))
     assert "改用 tab 縮排" not in midway                                       # 請求跑著的時候只在預覽裡
     shown = run.text
     assert shown.count("改用 tab 縮排") == 1 and "> 改用 tab 縮排" not in shown
     assert "· 已注入你的中途指示：改用 tab 縮排" in shown
-    assert "改用 tab 縮排" in model.requests[1][-1]["content"]                # 模型真的收到了
+    assert "改用 tab 縮排" in model.requests[0][-1]["content"]                # 被打斷的那次沒送出，下一個請求就收到了
     assert shown.count("> go") == 1                                          # 一開始打的行照舊馬上回顯一次
 
 

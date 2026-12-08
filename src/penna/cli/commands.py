@@ -13,7 +13,8 @@ from rich.console import Console, Group
 from rich.text import Text
 
 from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, DEFAULT_CONTEXT_TOKENS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
-                              Config, compaction_for, config_value, mask_url_password, profile_guards, project_dir)
+                              USER_SCOPE_KEYS, Config, compaction_for, config_value, mask_api_key, mask_url_password,
+                              parse_token_count, profile_guards, project_dir, valid_env_name)
 from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
 from ..model.repetition import RepetitionConfig
 from ..permission.modes import MODES, normalize_mode
@@ -390,6 +391,34 @@ async def cmd_compact(app: App, args: str) -> Result | None:
         app.renderer.handle(e)
 
 
+@command("/recap", "[重點]", "整理目前對話的摘要：目標、做了什麼、改了哪些檔、未完成任務、下一步（唯讀）", "session")
+async def cmd_recap(app: App, args: str) -> Result | None:
+    from rich.markdown import Markdown
+
+    from ..context.recap import RECAP_TITLE, build_recap, pick_models
+    from ..runtime.events import stream_text
+
+    c = app.console
+    messages = app.agent.scope.session.messages
+    if not messages:
+        c.print("還沒有對話可以摘要；先聊幾句或做點事，再用 /recap 回顧。")
+        return Result()
+    focus = args.strip()
+    store = app.agent.services.tasks
+    try:
+        tasks = store.list() if store is not None else []
+    except Exception:                    # 任務清單讀不到時照樣摘要
+        tasks = []
+    models = pick_models(app.agent.services.model_pool, app.agent.scope.model)
+    c.print(Text("正在整理對話摘要…", style="dim"))
+    recap = await build_recap(list(messages), tasks, models, stream_text, focus)
+    subtitle = f"重點：{focus}" if focus else ""
+    c.print(section(c, RECAP_TITLE, Markdown(recap.text), subtitle=subtitle))
+    if recap.fallback_reason:
+        c.print(Text(f"模型摘要失敗（{recap.fallback_reason}），以上是本機整理的摘要", style="dim"), soft_wrap=True)
+    return Result()
+
+
 def _plan_path(app: App) -> Path:
     return project_dir(app.agent.scope.workdir) / "plans" / f"{app.agent.scope.session.id}.md"
 
@@ -633,7 +662,7 @@ async def _reprobe_node(app: App, model: Any) -> None:
 
 
 _MODEL_ADD_USAGE = ("用法：/model add <節點名稱> <位址> [模型名稱] [primary|fast|low] "
-                    "[--provider openai|anthropic|gemini|codex] [--key-env 環境變數名稱] [--ctx 視窗tokens] "
+                    "[--provider openai|anthropic|gemini|codex] [--key-env 環境變數名稱 | --api-key 金鑰] [--ctx 視窗tokens] "
                     "[--engine 引擎] [--timeout 秒]\n"
                     "互動模式下只打 /model add（不帶參數）會一步步問。\n"
                     "本機範例：\n"
@@ -644,29 +673,18 @@ _MODEL_ADD_USAGE = ("用法：/model add <節點名稱> <位址> [模型名稱] 
                     "  Anthropic：/model add claude - claude-sonnet-4-5 --provider anthropic --key-env ANTHROPIC_API_KEY\n"
                     "  Gemini：/model add gemini - gemini-2.5-pro --provider gemini --key-env GEMINI_API_KEY\n"
                     "  OpenAI：/model add openai - gpt-5 --provider codex --key-env OPENAI_API_KEY\n"
-                    "API key 請放在環境變數，用 --key-env 指給節點（金鑰不會寫進設定檔）；"
-                    "雲端 provider 沒給 --key-env 時讀它慣用的變數，例如 ANTHROPIC_API_KEY。")
-_ENV_NAME_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
-
-
-def _valid_env_name(value: str) -> bool:
-    """是環境變數的名稱，不是金鑰本身：全大寫，或是目前已經設定的變數（小寫名稱）。"""
-    return bool(_ENV_NAME_RX.fullmatch(value)) and (value == value.upper() or value in os.environ)
-
-
-def _parse_tokens(raw: str) -> int | None:
-    m = re.fullmatch(r"(\d+)\s*([kK]?)", raw.strip())
-    if m is None:
-        return None
-    n = int(m.group(1)) * (1024 if m.group(2) else 1)
-    return n if n >= 1024 else None
+                    "API key 建議放在環境變數，用 --key-env 指給節點（設定檔只記變數名稱）；"
+                    "也可以用 --api-key 直接給金鑰，它會寫進本機設定檔 .penna/settings.local.json，畫面上只顯示遮罩。"
+                    "雲端 provider 兩個都沒給時讀它慣用的變數，例如 ANTHROPIC_API_KEY。")
+_valid_env_name = valid_env_name
+_parse_tokens = parse_token_count
 
 
 def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
     from ..model.dialect import parse_engine
 
-    flags = {"--key-env": "api_key_env", "--ctx": "context_tokens", "--engine": "engine", "--timeout": "timeout_s",
-             "--provider": "provider"}
+    flags = {"--key-env": "api_key_env", "--api-key": "api_key", "--ctx": "context_tokens", "--engine": "engine",
+             "--timeout": "timeout_s", "--provider": "provider"}
     positional: list[str] = []
     opts: dict = {}
     i = 0
@@ -688,6 +706,10 @@ def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
             if not _valid_env_name(value):
                 return [], {}, "--key-env 要填環境變數的名稱（例如 OPENAI_API_KEY），不是金鑰本身。"
             opts[key] = value
+        elif key == "api_key":
+            if not value.strip() or value.strip() == "local":
+                return [], {}, "--api-key 後面要接金鑰本身；金鑰放在環境變數的話改用 --key-env 變數名稱。"
+            opts[key] = value.strip()
         elif key == "context_tokens":
             n = _parse_tokens(value)
             if n is None:
@@ -711,7 +733,16 @@ def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
             if seconds <= 0:
                 return [], {}, "--timeout 要填大於 0 的秒數（例如 120）。"
             opts[key] = seconds
+    if "api_key" in opts and "api_key_env" in opts:
+        return [], {}, "--api-key 和 --key-env 只能擇一：金鑰直接寫進設定檔，或從環境變數讀。"
     return positional, opts, ""
+
+
+def _key_label(ncfg: Any) -> str:
+    """節點金鑰的顯示方式：env:變數名稱、遮罩後的字面金鑰（sk-***1234），或 —。絕不顯示原始金鑰。"""
+    if ncfg.api_key_env:
+        return f"env:{ncfg.api_key_env}"
+    return mask_api_key(ncfg.api_key) or "—"
 
 
 def _print_model_table(app: App) -> None:
@@ -721,6 +752,7 @@ def _print_model_table(app: App) -> None:
     pool, c = app.agent.services.model_pool, app.console
     rows = []
     any_cloud = any(n.provider != LOCAL_PROVIDER for n in pool.configs.values())      # 有雲端節點才多一欄供應商
+    any_key = any(_key_label(n) != "—" for n in pool.configs.values())                 # 有節點設了金鑰才多一欄（只顯示遮罩）
     for nname, ncfg in pool.configs.items():
         m = pool.models[nname]
         roles = [r for r in VALID_ROLES if pool.role_node_name(r) == nname]
@@ -734,14 +766,16 @@ def _print_model_table(app: App) -> None:
             ncfg.tier,
             m.name or "(自動)",
             mask_url_password(m.base_url),
+            *([_key_label(ncfg)] if any_key else []),
             ", ".join(roles) or "—",
             pool.circuit_label(nname),
         ])
-    headers = ["節點", *(["供應商"] if any_cloud else []), "引擎", "層級", "模型", "位址", "角色", "狀態"]
+    headers = ["節點", *(["供應商"] if any_cloud else []), "引擎", "層級", "模型", "位址", *(["金鑰"] if any_key else []),
+               "角色", "狀態"]
     c.print(section(c, "模型節點與角色分流", data_table(headers, rows, align="left")))
     c.print(Text("用法：/model <節點或模型> | /model use <節點或模型> | /model test [節點] | "
                  "/model add（互動模式不帶參數會一步步問）| /model add <名稱> <位址> [模型] [層級] "
-                 "[--provider openai|anthropic|gemini|codex] [--key-env 變數] [--ctx N] [--engine 名稱] "
+                 "[--provider openai|anthropic|gemini|codex] [--key-env 變數 | --api-key 金鑰] [--ctx N] [--engine 名稱] "
                  "[--timeout 秒] | /model remove <節點> | /model route <角色> <節點>", style="dim"))
 
 
@@ -787,7 +821,12 @@ async def _register_node(app: App, path: Path, ncfg: Any) -> None:
         app.agent.services.permissions.classifier.model = pool.for_role("classifier")
     saved = save_local_node(path, nname, pool.configs[nname].to_dict())
     note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
-    key_note = f"，API key 讀自環境變數 {ncfg.api_key_env}" if ncfg.api_key_env else ""
+    if ncfg.api_key_env:
+        key_note = f"，API key 讀自環境變數 {ncfg.api_key_env}"
+    elif mask_api_key(ncfg.api_key):
+        key_note = f"，API key {mask_api_key(ncfg.api_key)}（寫在 {path.name}）"
+    else:
+        key_note = ""
     shown = mask_url_password(pool.configs[nname].base_url or pool.models[nname].base_url)   # 雲端官方端點：設定是空的
     c.print(Text(f"已新增節點 {nname} → {shown} [{ncfg.tier}]{key_note} {note}", style="green"))
     await _reprobe_node(app, pool.models[nname])
@@ -1023,6 +1062,47 @@ async def _guided_model_add(app: App, path: Path) -> None:
     c.print(Text(f"要讓主模型改用這個節點：/model use {name}；指定給某個角色：/model route <角色> {name}", style="dim"))
 
 
+def _model_entries(app: App) -> list[Any]:
+    """面板的模型清單：六種預設類型（名稱避開現有節點），後面接著既有節點（可以改它的金鑰與參數）。"""
+    from .model_panel import ModelEntry, NodeDraft, draft_from_node
+
+    pool = app.agent.services.model_pool
+    entries = []
+    for p in _NODE_PRESETS:
+        name, n = p.default_name, 2
+        while name in pool.configs:
+            name, n = f"{p.default_name}-{n}", n + 1
+        mode = "env" if p.key_env else "none"
+        entries.append(ModelEntry(p.label, p.note + (f"，例如 {p.example}" if p.example else ""),
+                                  NodeDraft(name=name, provider=p.provider, base_url=p.url, tier="fast",
+                                            auth_mode=mode, api_key_env=p.key_env)))
+    for nname, ncfg in pool.configs.items():
+        shown = mask_url_password(ncfg.base_url) or "(官方端點)"
+        entries.append(ModelEntry(f"既有節點：{nname}", f"{ncfg.provider} · {shown} · 金鑰 {_key_label(ncfg)}",
+                                  draft_from_node(ncfg), existing=True))
+    return entries
+
+
+async def _panel_model_add(app: App, path: Path) -> bool:
+    """互動的 /model add：開新增模型的面板（全螢幕與行內 TTY 都可以）。開不了面板就回傳 False，改走逐步提問。"""
+    from .model_panel import ModelAddPanel
+
+    opener = getattr(app.input_layer, "open_panel", None)
+    if opener is None:
+        return False
+    c, pool = app.console, app.agent.services.model_pool
+    panel = ModelAddPanel(_model_entries(app), existing=set(pool.configs), target=path.name)
+    if not await opener(panel):
+        return False
+    if panel.result is None:
+        c.print(Text("已取消新增模型", style="yellow"))
+        return True
+    await _register_node(app, path, panel.result)
+    name = panel.result.name
+    c.print(Text(f"要讓主模型改用這個節點：/model use {name}；指定給某個角色：/model route <角色> {name}", style="dim"))
+    return True
+
+
 @command("/model", "[名稱]", "顯示或切換模型", "config")
 async def cmd_model(app: App, args: str) -> Result | None:
     from ..context.config import LOCAL_PROVIDER
@@ -1046,7 +1126,8 @@ async def cmd_model(app: App, args: str) -> Result | None:
     if sub == "add":
         if len(parts) == 1:
             if _can_prompt(app):
-                await _guided_model_add(app, path)
+                if not await _panel_model_add(app, path):
+                    await _guided_model_add(app, path)
             else:
                 c.print(Text(_MODEL_ADD_USAGE, style="yellow"))
             return Result()
@@ -1208,13 +1289,16 @@ async def cmd_language(app: App, args: str) -> Result | None:
 
 
 def _short(path, workdir) -> str:
+    from ..context.project import user_home
+
     s = str(path)
     try:
         return str(Path(s).relative_to(workdir))
     except (ValueError, TypeError):
         pass
-    home = str(Path.home())
-    if s.startswith(home):
+    home_dir = user_home()
+    home = str(home_dir) if home_dir is not None else ""
+    if home and s.startswith(home):
         return "~" + s[len(home):]
     parts = Path(s).parts
     return "\\".join(parts[-2:]) if len(parts) > 2 else s
@@ -1280,13 +1364,27 @@ def cmd_context(app: App, args: str) -> Result | None:
 _SOURCE_LABELS = {"extra": "skillPaths", "personal": "個人端", "project": "專案端"}
 
 
+SKILL_PATH_UNKNOWN = "（未設定）"
+SKILL_PATH_MISSING = "（找不到 skill 路徑）"
+
+
 def _skill_path(path, project) -> str:
-    for root, prefix in ((project.workdir, ""), (project.home, "~")):
-        if root is None:
+    """Skill 路徑的顯示文字：在專案裡就給相對路徑，在家目錄裡就用 ~ 開頭；路徑不明時回 SKILL_PATH_UNKNOWN，絕不丟例外。"""
+    from ..context.project import safe_resolve, user_home
+
+    if path is None or not str(path).strip():
+        return SKILL_PATH_UNKNOWN
+    target = safe_resolve(path)
+    if target is None:
+        return str(path)
+    home = getattr(project, "home", None)
+    for root, prefix in ((getattr(project, "workdir", None), ""), (home if home is not None else user_home(), "~")):
+        base = safe_resolve(root)
+        if base is None:
             continue
         try:
-            return str(Path(prefix) / Path(path).relative_to(root))
-        except ValueError:
+            return str(Path(prefix) / target.relative_to(base))
+        except (ValueError, TypeError, OSError):
             continue
     return str(path)
 
@@ -1300,14 +1398,19 @@ def _skill_status(sk, tool_names: list[str]) -> Text:
 
 def _skill_detail(app: App, sk, use) -> Result:
     c, p = app.console, app.agent.services.project
-    rows = [("來源", _SOURCE_LABELS.get(sk.source, sk.source)), ("路徑", _skill_path(sk.path, p)),
+    has_path = sk.path is not None and bool(str(sk.path).strip())
+    rows = [("來源", _SOURCE_LABELS.get(sk.source, sk.source)),
+            ("路徑", _skill_path(sk.path, p) if has_path else SKILL_PATH_MISSING),
             ("說明", sk.description),
             ("平台", ", ".join(sk.platforms) or "不限"), ("需要的工具", ", ".join(sk.requires_tools) or "無"),
             ("載入次數", str(use.count if use else 0))]
-    try:
-        body = sk.body().strip().splitlines()
-    except OSError as e:
-        body = [f"（無法讀取：{e}）"]
+    if not has_path:
+        body = [SKILL_PATH_MISSING]
+    else:
+        try:
+            body = sk.body().strip().splitlines()
+        except OSError as e:
+            body = [f"（無法讀取：{e}）"]
     preview = Text("\n".join(body[:SKILL_PREVIEW_LINES]), style="dim")
     if len(body) > SKILL_PREVIEW_LINES:
         preview.append(f"\n… 還有 {len(body) - SKILL_PREVIEW_LINES} 行", style="dim italic")
@@ -1369,6 +1472,7 @@ def _skills_add(app: App, rest: str) -> Result:
 
 
 def _skills_remove(app: App, rest: str) -> Result:
+    from ..context.project import safe_resolve
     from ..context.skill_install import SkillInstallError, remove_skill
 
     c = app.console
@@ -1377,7 +1481,11 @@ def _skills_remove(app: App, rest: str) -> Result:
         if len(words) != 1:
             raise ValueError(SKILLS_USAGE)
         sk = app.agent.services.project.find_skill(words[0])
-        folder = sk.path.parent.name if sk is not None and sk.path.parent.parent == dest else words[0]
+        folder = words[0]
+        if sk is not None and sk.path is not None and str(sk.path).strip():
+            skill_root, dest_root = safe_resolve(Path(sk.path).parent.parent), safe_resolve(dest)
+            if skill_root is not None and skill_root == dest_root:
+                folder = Path(sk.path).parent.name
         removed = remove_skill(folder, dest)
     except (ValueError, SkillInstallError, OSError) as e:
         c.print(Text(str(e), style="red"), soft_wrap=True)
@@ -1473,19 +1581,27 @@ def cmd_session(app: App, args: str) -> Result | None:
     app.console.print(str(app.agent.scope.session.path), soft_wrap=True)
 
 
-@command("/theme", "[名稱]", "檢視或切換 TUI 配色主題（nebula / sunset / forest / sakura）", "config")
+@command("/theme", "[名稱]", "檢視或切換 TUI 配色主題（nebula / sunset / forest / sakura；存到使用者設定）", "config")
 async def cmd_theme(app: App, args: str) -> Result | None:
     from .quill import quill
-    from .theme import current_theme, list_themes, set_theme
+    from .theme import THEMES, current_theme, list_themes, set_theme
 
     name = args.strip().lower()
     if not name and _can_prompt(app):
         from .input_layer import Choice
 
-        cur = current_theme()
+        start = current_theme()
         choices = [Choice(th.name, th.name, th.label, value=th.name) for th in list_themes()]
-        name = await _ask(app.input_layer.ask_choice, "選擇 TUI 主題：", choices, default=cur.name)
+
+        def preview(choice: Choice) -> None:
+            set_theme(choice.resolved_value())          # 上下移動就換顏色；Esc 時換回 start
+            refresh_screen(app)
+
+        name = await _ask(app.input_layer.ask_choice, "選擇 TUI 主題：", choices, default=start.name,
+                          on_highlight=preview)
         if not name:
+            set_theme(start.name)
+            refresh_screen(app)
             return Result()
     if not name:
         cur = current_theme()
@@ -1499,16 +1615,22 @@ async def cmd_theme(app: App, args: str) -> Result | None:
                 row.append(safe(app.console, "█"), style=col)
             row.append(f"  {th.label}", style="dim")
             app.console.print(row)
-        app.console.print(Text("用 /theme <名稱> 切換，或設環境變數 PENNA_THEME。", style="dim"))
+        app.console.print(Text("用 /theme <名稱> 切換並存到使用者設定（~/.penna/settings.json）；"
+                               "環境變數 PENNA_THEME 優先。", style="dim"))
         return Result()
-    try:
-        th = set_theme(name)
-    except KeyError:
+    if name not in THEMES:
         names = " / ".join(t.name for t in list_themes())
         app.console.print(Text(f"未知主題：{name}。可用主題：{names}", style="yellow"))
         return Result(error=True)
+    ch = change_config(app, "theme", name, "user", "/theme")
+    if ch.error:
+        app.console.print(Text(ch.message, style="red"), soft_wrap=True)
+        return Result(error=True)
+    th = current_theme()
     app.console.print(quill(app.console.encoding, ascii_style=f"bold {th.accent}"))
     app.console.print(Text(f"已切換 TUI 主題為 {th.name}（{th.label}）", style=f"bold {th.accent}"))
+    app.console.print(Text(ch.message, style="dim" if ch.style == "green" else ch.style), soft_wrap=True)
+    return Result()
 
 
 @command("/menu", "", "開啟互動指令選單", "general")
@@ -1560,7 +1682,22 @@ _LIVE_VALUES: dict[str, Callable[[App], Any]] = {
     "permission_mode": lambda app: app.agent.config.mode,
     "language": lambda app: app.agent.config.language,
     "max_turns": lambda app: app.agent.config.max_turns,
+    "theme": lambda app: _current_theme_name(),
 }
+
+
+def _current_theme_name() -> str:
+    from .theme import current_theme
+    return current_theme().name
+
+
+def refresh_screen(app: App) -> None:
+    """換了主題之類只影響畫面的設定：全螢幕的狀態列、分隔線、提示馬上用新的顏色重畫（行內模式下一次輸出就是新的）。"""
+    screen = getattr(app.input_layer, "screen", None)
+    if screen is None:
+        return
+    screen.invalidate_status()
+    screen.app.invalidate()
 _NEXT_START_KEYS = ("browser", "worktrees", "classifier_model", "history_size", "provider")
 _LEGACY_KEYS = {"ip": "base_url", "host": "base_url", "url": "base_url", "base_url": "base_url",
                 "base-url": "base_url", "endpoint": "base_url",
@@ -1583,6 +1720,14 @@ def apply_config(app: App, key: str, value: Any) -> str:
                 "雲端金鑰只送到官方位址，或啟動時 --base-url 指定的位址）")
     if key == "provider":
         return "（下次啟動生效）"
+    if key == "theme":
+        from .theme import DEFAULT_THEME, set_theme
+
+        if cfg is not None:
+            cfg.theme = value
+        set_theme(value or DEFAULT_THEME)
+        refresh_screen(app)
+        return "" if not os.environ.get("PENNA_THEME", "").strip() else "（PENNA_THEME 有設：下次啟動仍以環境變數為準）"
     setattr(cfg, CONFIG_FIELD.get(key, key), value)
     if key in PROFILE_REGISTRY:
         agent.reconfigure(guards=profile_guards(cfg))
@@ -1698,12 +1843,15 @@ def change_config(app: App, key: str, raw: Any, scope: str = "local", source: st
     except ValueError as e:
         return ConfigChange(str(e), "red", error=True)
     workdir = app.agent.scope.workdir
+    user_only = key in USER_SCOPE_KEYS
+    if user_only:
+        scope = "user"                  # 主題跟著使用者走：啟動時只讀使用者層
     path = settings_path_for_scope(scope, workdir)
     if not save_setting(key, value, scope, workdir):
         note = _apply_and_record(app, key, value, "session", source)
         return ConfigChange(f"{key} = {spec.format(value)}（設定檔格式異常，僅本次對話有效：{path}）{note}", "yellow",
                             changed=True, value=value)
-    winner = load_settings(workdir).config_scopes.get(key, scope)
+    winner = scope if user_only else load_settings(workdir).config_scopes.get(key, scope)
     if winner != scope:
         return ConfigChange(f"已寫入 {scope}：{path}；但 {winner} 範圍的設定優先，目前值維持 "
                             f"{spec.format(live_config_value(app, key))}", "yellow")
@@ -1743,6 +1891,8 @@ def _config_reset(app: App, rest: str) -> Result:
     key = _config_key(app, words, "用法：/config reset <鍵> [--scope user|project|local]")
     if key is None:
         return Result(error=True)
+    if key in USER_SCOPE_KEYS:
+        scope = "user"
     workdir, spec = app.agent.scope.workdir, CONFIG_SPECS[key]
     winner = load_settings(workdir).config_scopes.get(key)
     removed = reset_setting(key, scope, workdir)
@@ -1791,7 +1941,7 @@ async def open_settings(app: App, tab: str) -> bool:
     changes: list[tuple[str, Any]] = []
 
     def on_set(key: str, raw: Any) -> tuple[bool, str]:
-        ch = change_config(app, key, raw, "local", "settings_panel")
+        ch = change_config(app, key, raw, "user" if key in USER_SCOPE_KEYS else "local", "settings_panel")
         if ch.changed:
             changes.append((key, ch.value))
         return not ch.error, ch.message
@@ -1805,8 +1955,11 @@ async def open_settings(app: App, tab: str) -> bool:
         return False
     if changes:
         latest = {k: v for k, v in changes}
-        shown = "、".join(f"{k} = {CONFIG_SPECS[k].format(v)}" for k, v in latest.items())
-        app.console.print(Text(f"已修改設定（local）：{shown}", style="green"), soft_wrap=True)
+        for scope in ("local", "user"):
+            keys = [k for k in latest if (k in USER_SCOPE_KEYS) == (scope == "user")]
+            if keys:
+                shown = "、".join(f"{k} = {CONFIG_SPECS[k].format(latest[k])}" for k in keys)
+                app.console.print(Text(f"已修改設定（{scope}）：{shown}", style="green"), soft_wrap=True)
     return True
 
 

@@ -124,7 +124,7 @@ def usage_bar(console: Console, cur: int, window: int, width: int | None = None,
     full, empty = ("█", "·") if can_print(console, "█") else ("#", ".")
     t = Text()
     t.append(full * filled, style=style or bar_style(cur / window))
-    t.append(empty * (avail - filled), style="#334155")
+    t.append(empty * (avail - filled), style=current_theme().rule)
     return t
 
 
@@ -161,15 +161,16 @@ def task_status_bits(console: Console, tasks: list) -> list[Text]:
     if in_progress:
         first = in_progress[0]
         subj = first.subject if len(first.subject) <= 30 else first.subject[:29] + safe(console, "…")
+        theme = current_theme()
         bit = Text()
-        bit.append(safe(console, "✱"), style="bold #c084fc")
-        bit.append(f" #{first.id}", style="#7dd3fc")
+        bit.append(safe(console, "✱"), style=f"bold {theme.info_alt}")
+        bit.append(f" #{first.id}", style=theme.info)
         bit.append(f" {subj}")
         if getattr(first, "owner", ""):
-            bit.append(f" ({first.owner})", style="#a5b4fc")
+            bit.append(f" ({first.owner})", style=theme.secondary)
         bits = [bit]
         if len(in_progress) > 1:
-            bits.append(Text(f"+{len(in_progress) - 1} 進行中", style="#94a3b8"))
+            bits.append(Text(f"+{len(in_progress) - 1} 進行中", style=theme.muted))
         return bits
     pending = [t for t in tasks if getattr(t, "status", None) == "pending"]
     if pending:
@@ -210,6 +211,7 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
                 ctx_tokens: int, window: int, bar_width: int = 12,
                 clear_at: int = 0, summarize_at: int = 0, mode: str | None = None) -> Text:
     sep = f" {safe(console, '·')} "
+    theme = current_theme()
     segs: dict[str, Text] = {}
     if task_bits:
         task = Text(no_wrap=True)
@@ -219,12 +221,12 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
             task.append_text(bit)
         segs["task"] = task
     tokens = Text(no_wrap=True)
-    tokens.append(safe(console, f"↑{fmt_k(usage.get('prompt_tokens', 0) or 0)}"), style="#7dd3fc")
+    tokens.append(safe(console, f"↑{fmt_k(usage.get('prompt_tokens', 0) or 0)}"), style=theme.info)
     tokens.append(" ")
-    tokens.append(safe(console, f"↓{fmt_k(usage.get('completion_tokens', 0) or 0)}"), style="#c084fc")
+    tokens.append(safe(console, f"↓{fmt_k(usage.get('completion_tokens', 0) or 0)}"), style=theme.info_alt)
     if (usage.get("turns", 0) or 0) > 0:
         tokens.append(sep, style="dim")
-        tokens.append(f"{usage['turns']} 輪", style="#a5b4fc")
+        tokens.append(f"{usage['turns']} 輪", style=theme.secondary)
     segs["tokens"] = tokens
     if dur := fmt_s(usage.get("last_request_s")):
         segs["last"] = Text(f"上次 {dur}", style="dim", no_wrap=True)
@@ -241,12 +243,12 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         if bar_w > 0:
             t.append(" ")
             t.append_text(usage_bar(console, ctx_tokens, window, width=bar_w, style=level))
-        t.append(f" {fmt_k(ctx_tokens)}/{fmt_k(window)}", style="#94a3b8")
+        t.append(f" {fmt_k(ctx_tokens)}/{fmt_k(window)}", style=theme.muted)
         return t
 
     def compose(names: list[str], bar_w: int = bar_width, task_cells: int | None = None) -> Text:
         line = Text(no_wrap=True)
-        line.append(safe(console, "⏺") + " ", style="#67e8f9")
+        line.append(safe(console, "⏺") + " ", style=theme.highlight_fg)
         for i, name in enumerate(names):
             if i:
                 line.append(sep, style="dim")

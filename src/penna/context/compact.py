@@ -166,7 +166,40 @@ def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     return sum(_estimate_message(m) for m in messages)
 
 
+IMAGE_TOKEN_ESTIMATE = 1024   # 每張圖固定估這麼多 token；base64 字元數跟模型實際算的圖片 token 無關
+IMAGE_OMITTED_MARKER = "[image omitted from earlier turn]"
+
+
+def _is_image_part(part: Any) -> bool:
+    return isinstance(part, dict) and part.get("type") == "image_url"
+
+
+def image_count(content: Any) -> int:
+    return sum(1 for p in content if _is_image_part(p)) if isinstance(content, list) else 0
+
+
+def without_images(content: Any) -> Any:
+    """含圖片的 list content 換成純文字：文字段落照順序接起來，每張圖留一行 IMAGE_OMITTED_MARKER。
+    沒有圖片的內容原樣回傳。結果是 str，session WAL 的 clear_outputs 才能重播。"""
+    n = image_count(content)
+    return _with_image_markers(_list_text(content), n) if n else content
+
+
+def _list_text(content: list[Any]) -> str:
+    return "\n".join(t for t in (str(p.get("text") or "") for p in content
+                                 if isinstance(p, dict) and p.get("type") == "text") if t)
+
+
+def _with_image_markers(text: str, images: int) -> str:
+    return "\n".join(([text] if text else []) + [IMAGE_OMITTED_MARKER] * images)
+
+
 def _estimate_message(message: dict[str, Any]) -> int:
+    content = message.get("content")
+    n = image_count(content)
+    if n and isinstance(content, list):
+        rest = [p for p in content if not _is_image_part(p)]
+        return estimate_text(json.dumps({**message, "content": rest}, ensure_ascii=False)) + 4 + n * IMAGE_TOKEN_ESTIMATE
     return estimate_text(json.dumps(message, ensure_ascii=False)) + 4
 
 
@@ -277,10 +310,22 @@ def clear_old_tool_outputs(messages: list[dict[str, Any]], keep: int,
     cleared: list[str] = []
     for i in old:
         content = messages[i].get("content") or ""
-        if not isinstance(content, str) or is_cleared(content) or len(content) <= COMPACT_MIN_CLEAR_CONTENT_CHARS:
-            continue
         call_id = str(messages[i].get("tool_call_id") or "")
         name, args = calls.get(i, ("", {}))
+        images = image_count(content)
+        if images and isinstance(content, list):   # 舊結果裡的圖片一律拿掉（每張約 1k token）；文字也太長時再換成佔位字
+            if name in protect:
+                continue
+            text = _list_text(content)
+            if len(text) > COMPACT_MIN_CLEAR_CONTENT_CHARS:
+                placeholder = (read_cleared_placeholder(args, text, brief=True) if name == "Read"
+                               else cleared_placeholder(path_for(call_id) if path_for is not None and call_id else ""))
+                text = placeholder if len(placeholder) < len(text) else text
+            messages[i] = {**messages[i], "content": _with_image_markers(text, images)}
+            cleared.append(call_id)
+            continue
+        if not isinstance(content, str) or is_cleared(content) or len(content) <= COMPACT_MIN_CLEAR_CONTENT_CHARS:
+            continue
         if name in protect:
             continue
         if name == "Read":
@@ -430,22 +475,25 @@ def fit_tool_results(messages: list[dict[str, Any]], max_tokens: int,
     """最新一輪（最後一則 assistant、它發出的工具結果，與其後的訊息）放進 max_tokens：太大時把還沒讀的那批結果
     由大到小換成頭尾預覽加完整輸出的路徑，直到放得進；一輪預覽還不夠就逐級縮短，最後才換成只剩路徑的佔位字。
     只動最新這一輪，更早的訊息不變。回傳被縮短的 call id。"""
-    unread = [i for i in _unread_results(messages) if isinstance(messages[i].get("content"), str)]
+    unread = [i for i in _unread_results(messages)
+              if isinstance(messages[i].get("content"), str) or image_count(messages[i].get("content"))]
     if not unread:
         return []
     start = max(i for i, m in enumerate(messages) if m.get("role") == "assistant")
-    original = {i: messages[i]["content"] for i in unread}
+    original = {i: str(without_images(messages[i]["content"])) for i in unread}
+    weight = {i: len(original[i]) + image_count(messages[i]["content"]) * IMAGE_TOKEN_ESTIMATE * 4 for i in unread}
     paths = {i: path_for(str(messages[i].get("tool_call_id") or "")) if path_for is not None else "" for i in unread}
     names = _result_names(messages)
     shortened: list[str] = []
     for head in (SHRINK_HEAD_CHARS, SHRINK_HEAD_CHARS // 4, SHRINK_HEAD_CHARS // 20, 0):
-        for i in sorted(unread, key=lambda n: len(original[n]), reverse=True):
+        for i in sorted(unread, key=lambda n: weight[n], reverse=True):
             if estimate_tokens(messages[start:]) <= max_tokens:
                 return shortened
             if head == 0 and names.get(i) == "Read":   # 剛讀到的檔案至少留一段摘錄：換成空白佔位字只會逼模型立刻重讀
                 continue
             text = cleared_placeholder(paths[i]) if head == 0 else _preview(original[i], head, paths[i])
-            if len(text) < len(messages[i]["content"]):
+            current = messages[i]["content"]
+            if not isinstance(current, str) or len(text) < len(current):   # 還帶圖片的結果：換成文字就是縮短
                 messages[i] = {**messages[i], "content": text}
                 call_id = str(messages[i].get("tool_call_id") or "")
                 if call_id not in shortened:
@@ -457,6 +505,8 @@ def shorten_message(message: dict[str, Any], head: int = SHRINK_HEAD_CHARS) -> d
     """過長的文字只留頭（head 字）尾（head/2 字）。工具呼叫的參數改成一段仍是合法 JSON 的說明
     （本機模型的 chat template 會解析它）。"""
     m = dict(message)
+    if image_count(m.get("content")):   # 圖片換成一行說明；文字段落接成字串後照常截短
+        m["content"] = without_images(m["content"])
     if isinstance(m.get("content"), str):
         m["content"] = _shorten_text(m["content"], head, head // 2)
     if m.get("tool_calls"):
@@ -782,8 +832,9 @@ def progressive_hard_truncate(
         return out, 0
 
     truncated: set[int] = set()
-    tool_indices = [i for i, m in enumerate(out) if m.get("role") == "tool" and isinstance(m.get("content"), str)]
-    tool_orig = {i: str(out[i]["content"]) for i in tool_indices}
+    tool_indices = [i for i, m in enumerate(out) if m.get("role") == "tool"
+                    and (isinstance(m.get("content"), str) or image_count(m.get("content")))]
+    tool_orig = {i: str(without_images(out[i]["content"])) for i in tool_indices}
 
     for head, tail in _TRUNCATION_BUDGETS:
         for i in tool_indices:
@@ -792,7 +843,12 @@ def progressive_hard_truncate(
             call_id = str(out[i].get("tool_call_id") or "")
             path = path_for(call_id) if path_for is not None and call_id else ""
             candidate = _truncate_with_budget(tool_orig[i], head, tail, cleared_placeholder(path))
-            current = str(out[i].get("content") or "")
+            raw = out[i].get("content")
+            if not isinstance(raw, str):   # 還帶圖片：先只拿掉圖片，文字留給下一輪預算再截
+                out[i] = {**out[i], "content": tool_orig[i]}
+                truncated.add(i)
+                continue
+            current = raw
             if len(candidate) < len(current) and estimate_text(candidate) < estimate_text(current):
                 out[i] = {**out[i], "content": candidate}
                 truncated.add(i)

@@ -4,9 +4,10 @@
  * stream restart / abort, foreground batching, user interrupt, and
  * session tool-call / tool-result pairing.
  *
- * Covered source code (sync: uncommitted local changes after e781deed4691d792a43ebba22d725324a4560909):
+ * Covered source code (sync: uncommitted mid-turn steering changes after dfbb51a7b557b667763511ccf94e886b62425a41):
  *   - src/penna/runtime/loop.py:
  *       TurnRunner.stream_model_turn, TurnRunner._take,
+ *       TurnRunner._steerable, TurnRunner._discard_for_steering,
  *       TurnRunner._discard_repetition, TurnRunner.execute_tool_batch,
  *       TurnRunner.interrupt, TurnRunner._close_pending, query
  *   - src/penna/runtime/executor.py:
@@ -24,6 +25,7 @@
  *   - One model turn with Calls = {1, 2} (Python call indices 0 and 1).
  *   - max_parallel = 2, lead agent with checkpoints enabled.
  *   - At most one StreamRestart (streamGen in {1, 2}).
+ *   - At most one mid-turn steer per turn (both steering actions are terminal).
  *   - Distinct tool_call_ids per turn.
  ***************************************************************************)
 
@@ -34,7 +36,8 @@ Calls == {1, 2}
 VARIABLES
     phase,              \* "streaming" | "finish_claim" | "finish_resolve" |
                         \* "finish_settle" | "finish_checkpoint" | "finish_batch" |
-                        \* "committed" | "aborted_stream" | "interrupted"
+                        \* "committed" | "aborted_stream" | "interrupted" |
+                        \* "steered_stream" | "steered_batch"
     streamGen,          \* 1 | 2  (incremented by StreamRestart)
     streamed,           \* [Calls -> {"none", "started", "args_same_parsed", "args_invalid"}]
     callKind,           \* [Calls -> {"read", "write"}]  initial tool kind
@@ -468,10 +471,63 @@ UserInterrupt ==
                    callEffKind, checkpointTaken, execCount, assistantCommitted,
                    committedCalls>>
 
+\* Mid-Turn Steering (Ctrl+Enter / Alt+S sets steer_signal) ----------------
+\* One steer per modeled turn: both actions end the turn in a terminal phase,
+\* and the injected steering starts the NEXT turn (outside this model).
+
+\* Point A: steer_signal fires while the model stream is open.
+\* _steerable closes the stream; _discard_for_steering awaits
+\* turn.executor.cancel() (settles every early prep/task, including
+\* thread-backed ones) and appends only a text assistant note: no
+\* tool_calls are committed.
+\* loop.py: TurnRunner._steerable, _discard_for_steering, stream_model_turn
+SteerMidStream ==
+    /\ phase = "streaming"
+    /\ phase' = "steered_stream"
+    /\ execClosed' = TRUE
+    /\ earlyPrep' = [i \in Calls |->
+           IF earlyPrep[i] \in {"running", "wait_prev"} THEN "done_false" ELSE earlyPrep[i]]
+    /\ earlyTask' = [i \in Calls |->
+           IF earlyTask[i] \in {"running", "cancelling"} THEN "cancelled" ELSE earlyTask[i]]
+    /\ UNCHANGED <<streamGen, streamed, callKind, prefixOk, earlyDec,
+                   abandonedRunning, claimed, resolveIdx, callAllowed,
+                   callEffKind, checkpointTaken, fgTask, execCount, resultReady,
+                   assistantCommitted, committedCalls, toolMsgCount>>
+
+\* Point B: steer_signal fires before or during a foreground batch.
+\* _drain_while stops waiting, cancels and settles the running batch;
+\* adopt_finished_early_results keeps finished early results; cancel()
+\* settles remaining early tasks and awaits tool threads. Calls with a
+\* result keep it; every other committed call gets an error result
+\* (STEER_SKIPPED if never started, STEER_STOPPED if cancelled mid-run,
+\* STEER_FINISHED_UNSEEN if its thread ran to completion during cancel()).
+\* execute_tool_batch appends one tool message per call. Steering lines that
+\* were taken but never injected go back via TurnRunner.return_steers.
+\* executor.py: _finish batch loop, _drain_while, cancel; loop.py: execute_tool_batch
+SteerMidBatch ==
+    /\ phase = "finish_batch"
+    /\ phase' = "steered_batch"
+    /\ execClosed' = TRUE
+    /\ earlyPrep' = [i \in Calls |->
+           IF earlyPrep[i] \in {"running", "wait_prev"} THEN "done_false" ELSE earlyPrep[i]]
+    /\ earlyTask' = [i \in Calls |->
+           IF earlyTask[i] \in {"running", "cancelling"} THEN "cancelled" ELSE earlyTask[i]]
+    /\ fgTask' = [i \in Calls |-> IF fgTask[i] = "running" THEN "done" ELSE fgTask[i]]
+    /\ resultReady' = [i \in Calls |->
+           IF i \in committedCalls THEN TRUE ELSE resultReady[i]]  \* real or STEER_SKIPPED
+    /\ toolMsgCount' = [i \in Calls |->
+           IF i \in committedCalls THEN toolMsgCount[i] + 1 ELSE toolMsgCount[i]]
+    /\ UNCHANGED <<streamGen, streamed, callKind, prefixOk, earlyDec,
+                   abandonedRunning, claimed, resolveIdx, callAllowed,
+                   callEffKind, checkpointTaken, execCount,
+                   assistantCommitted, committedCalls>>
+
 \* Terminal Stutter (keeps NoDeadlock meaningful for live phases) ----------
 
+TerminalPhases == {"committed", "aborted_stream", "interrupted", "steered_stream", "steered_batch"}
+
 Terminated ==
-    /\ phase \in {"committed", "aborted_stream", "interrupted"}
+    /\ phase \in TerminalPhases
     /\ \A i \in Calls : ~EarlyActive(i)
     /\ ~abandonedRunning
     /\ UNCHANGED vars
@@ -498,6 +554,8 @@ Next ==
     \/ \E i \in Calls : FgFinish(i)
     \/ CommitTurn
     \/ UserInterrupt
+    \/ SteerMidStream
+    \/ SteerMidBatch
     \/ Terminated
 
 Spec == Init /\ [][Next]_vars
@@ -529,7 +587,7 @@ CheckpointBeforeMutation ==
 \* 6. At every terminal phase, every committed assistant tool_call has exactly
 \*    one matching tool message, and uncommitted turns have zero tool messages.
 SessionPairingExact ==
-    phase \in {"committed", "aborted_stream", "interrupted"} =>
+    phase \in TerminalPhases =>
         IF assistantCommitted
         THEN \A i \in Calls :
                  toolMsgCount[i] = IF i \in committedCalls THEN 1 ELSE 0

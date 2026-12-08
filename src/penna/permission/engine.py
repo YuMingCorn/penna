@@ -15,7 +15,7 @@ from typing import Callable, Literal, NamedTuple, Protocol
 
 from ..context.config import PROJECT_DIR_NAME, USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, user_config_dir
 from ..context.memory import MemoryLayout, PathTraversalError, memory_target
-from ..context.project import guard_root
+from ..context.project import guard_root, user_home
 from ..context.settings import add_local_allow
 from ..tools.base import Tool, is_secret_env_name
 from ..tools.web import url_host
@@ -52,6 +52,14 @@ MODE_LABELS: dict[str, str] = {
     "auto": "對話分類器（LLM）決定允許/拒絕。",
 }
 MODE_ORDER = ("bypassPermissions", "dontAsk", "auto", "acceptEdits", "default", "plan")
+
+
+def _user_config_dir_or_none() -> Path | None:
+    """user_config_dir()；沒設 PENNA_HOME 又找不到家目錄時回 None（呼叫端略過這項比對，不崩潰）。"""
+    try:
+        return user_config_dir()
+    except (RuntimeError, KeyError, OSError):
+        return None
 
 
 def mode_table() -> str:
@@ -359,7 +367,10 @@ def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path,
             pat = m.group(2)
     else:
         if spec.startswith("~/"):
-            base, pat = Path.home(), spec[2:]
+            home = user_home()
+            if home is None:     # 找不到家目錄：~/ 規則無從比對
+                return False
+            base, pat = home, spec[2:]
         else:
             base, pat = resolved_workdir, spec.lstrip("/").removeprefix("./")
             if "/" not in pat:
@@ -857,15 +868,19 @@ class PermissionEngine:
         return path is not None and self._protected_path(at, path)
 
     def _protected_path(self, at: CheckScope, path: Path) -> bool:
-        if _is_prefix(_word_parts(str(at.resolved(user_config_dir()))), _word_parts(str(path))):
+        config_dir = _user_config_dir_or_none()
+        if config_dir is not None and _is_prefix(_word_parts(str(at.resolved(config_dir))), _word_parts(str(path))):
             return True
         for base in dict.fromkeys((at.resolved(at.workdir), guard_root(at.workdir).resolve())):
             try:
                 return _protected_parts([_norm_part(p) for p in path.relative_to(base).parts])
             except ValueError:
                 continue
+        home = user_home()
+        if home is None:     # 找不到家目錄：沒有 ~/.penna 可比對（上面的 user_config_dir 檢查仍然有效）
+            return False
         try:
-            parts = path.relative_to(at.resolved(Path.home())).parts
+            parts = path.relative_to(at.resolved(home)).parts
         except ValueError:
             return False
         return bool(parts) and _norm_part(parts[0]) == USER_CONFIG_DIR_NAME
@@ -876,7 +891,8 @@ class PermissionEngine:
         root = at.resolved(Path(os.path.abspath(layout.dir)))
         if self._protected_path(at, root):
             return False
-        return not any(at.resolved(guarded).is_relative_to(root) for guarded in (Path.home(), user_config_dir()))
+        guarded_dirs = [d for d in (user_home(), _user_config_dir_or_none()) if d is not None]
+        return not any(at.resolved(guarded).is_relative_to(root) for guarded in guarded_dirs)
 
     def _memory_decision(self, at: CheckScope, tool: Tool, args: dict) -> Decision | None:
         layout = self.memory_layout
