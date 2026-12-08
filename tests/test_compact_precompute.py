@@ -1321,3 +1321,129 @@ async def test_a_single_request_reply_without_the_tag_is_kept_whole_and_not_carr
     await _ready_sidecar(ctx)
     assert model.kinds.count("full") == 1 and "they asked for things" in ctx.sidecar.summary and \
         "<all-user-messages>" not in ctx.sidecar.summary
+
+
+# ---- U5: the Recovery Header ----------------------------------------------------------------------------------------
+
+from penna.context.compact import (KeptItem, kept_context, parse_kept, progressive_hard_truncate,  # noqa: E402
+                                   recovery_header, summary_message, tool_names_used)
+
+
+def _calling(name: str, call_id: str) -> dict:
+    return {"role": "assistant", "content": None, "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": name, "arguments": "{}"}}]}
+
+
+def test_the_recovery_header_has_its_parts_in_the_planned_order():
+    header = recovery_header("## 1. X\n- a", "do the thing", "T1: open", "The full original record is in FILE.",
+                             "<kept-context>\nK\n</kept-context>", "<structured-state>\nS\n</structured-state>",
+                             ["Read", "Edit"])["content"]
+    order = ["<conversation-summary>", "<tools-used-before-summary>\nRead, Edit", "## 1. X", "The full original record is in FILE.",
+             "do not guess what they said", "never run again a tool that changes state", "happened after the summary was written",
+             "</conversation-summary>", "<structured-state>", "<kept-context>", "<current-tasks>", "<current-request>\ndo the thing",
+             "Continue the last task directly", RECOVERY_HEADER_END]
+    positions = [header.index(part) for part in order]
+    assert positions == sorted(positions) and header.startswith("<conversation-summary>")
+    assert header.endswith(RECOVERY_HEADER_END)
+    assert "do not greet" in header and "do not ask the user" in header and "do not restate the summary" in header.lower()
+
+
+def test_empty_parts_are_left_out_of_the_recovery_header():
+    header = recovery_header("S", "", tools_used=[])["content"]
+    for part in ("<tools-used-before-summary>", "<current-tasks>", "<current-request>", "<structured-state>"):
+        assert part not in header
+    assert header.startswith("<conversation-summary>\nS\n") and header.endswith(RECOVERY_HEADER_END)
+
+
+def test_tool_names_used_lists_each_tool_once_in_the_order_first_used():
+    msgs = [_user("q"), _calling("Read", "1"), _tool("1"), _calling("Grep", "2"), _tool("2"), _calling("Read", "3"), _tool("3"),
+            {"role": "assistant", "content": "text only"}]
+    assert tool_names_used(msgs) == ["Read", "Grep"] and tool_names_used([]) == []
+
+
+def test_kept_items_are_still_found_in_a_recovery_header():
+    item = KeptItem("skill", "deploy", "step 1\nstep 2", call_id="c1")
+    header = recovery_header("S", "go", kept=kept_context([item], 10_000), tools_used=["Skill"])
+    assert [(i.kind, i.key, i.text) for i in parse_kept([header])] == [("skill", "deploy", "step 1\nstep 2")]
+
+
+def test_a_hard_truncation_leaves_the_recovery_header_alone():
+    header = recovery_header("S" * 400, "go", tools_used=["Read"])
+    msgs = [header, _assistant(None, "c1"), _tool("c1", "x" * 20_000)]
+    out, _ = progressive_hard_truncate(msgs, 800)
+    assert out[0] == header and len(out[2]["content"]) < 20_000
+
+
+def _conversation_with_tools(session: Session) -> None:
+    session.append(_user("first request " + "x" * 2000))
+    session.append(_calling("Read", "r1"))
+    session.append(_tool("r1", "contents " * 200))
+    session.append(_calling("Grep", "g1"))
+    session.append(_tool("g1", "matches " * 200))
+    session.append(_assistant("answer " + "y" * 2000))
+    session.append(_user("latest request"))
+    session.append(_calling("Edit", "e1"))      # used only in the Kept Tail
+    session.append(_tool("e1", "edited"))
+
+
+@pytest.mark.asyncio
+async def test_a_swap_writes_the_recovery_header_and_lists_only_the_tools_used_before_the_summary(tmp_path):
+    model = PModel()
+    ctx = make_agent(tmp_path, model, session=Session.create(tmp_path))
+    session = ctx.scope.session
+    _conversation_with_tools(session)
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    await _step(ctx)
+    header = session.messages[0]["content"]
+    assert header.startswith("<conversation-summary>\n<tools-used-before-summary>\nRead, Grep\n</tools-used-before-summary>")
+    assert "Edit" not in header.split("</tools-used-before-summary>")[0]            # used only after the Snapshot
+    assert "## 9. Context for Continuing Work" in header and RECOVERY_HEADER_END in header
+    assert "The full original record is in the conversation file" in header and session.path.name in header
+    assert "<structured-state>" in header and "do not guess what they said" in header
+    assert [m["role"] for m in session.messages] == ["user", "assistant", "tool"]     # the header, then the Kept Tail
+
+
+@pytest.mark.asyncio
+async def test_text_after_the_end_marker_in_a_merged_message_is_the_users_own(tmp_path):
+    model = PModel()
+    ctx = _agent(tmp_path, model, pending_user="my next request")
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    await _step(ctx, prompt="my next request")
+    content = ctx.scope.session.messages[0]["content"]
+    assert content.count(RECOVERY_HEADER_END) == 1
+    assert content.split(RECOVERY_HEADER_END)[1].strip() == "my next request"
+
+
+@pytest.mark.asyncio
+async def test_the_precompute_fallback_also_writes_the_recovery_header(tmp_path):
+    model = PModel(replies={"C": ["TOOL", "TOOL"]})
+    ctx = make_agent(tmp_path, model, session=Session.create(tmp_path))
+    _conversation_with_tools(ctx.scope.session)
+    _points(ctx)
+    await _step(ctx)
+    await ctx.sidecar.task
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    events = await _step(ctx)
+    header = ctx.scope.session.messages[0]["content"]
+    assert _kinds(events)[-2:] == ["CompactionStarted:summary", "CompactionDone:summary"]
+    assert "<tools-used-before-summary>\nRead, Grep" in header and RECOVERY_HEADER_END in header
+    assert "## 1. Primary Request and Intent" in header
+
+
+@pytest.mark.asyncio
+async def test_the_sync_strategy_keeps_its_old_header(tmp_path):
+    model = PModel()
+    ctx = make_agent(tmp_path, model, session=Session.create(tmp_path))
+    _conversation_with_tools(ctx.scope.session)
+    now = _Tokens().current(ctx.system_prompt(), ctx.scope.session.messages)
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=now - 100, summarize_at=now - 100))
+    events = await _step(ctx)
+    header = ctx.scope.session.messages[0]["content"]
+    assert _kinds(events)[-1] == "CompactionDone:summary" and model.kinds[-1] == "sync"
+    assert header.startswith(f"<conversation-summary>\n{SYNC_TEXT}\n</conversation-summary>\n\n")
+    assert "The earlier conversation was compacted into the summary above to save context." in header
+    assert RECOVERY_HEADER_END not in header and "<tools-used-before-summary>" not in header

@@ -17,7 +17,7 @@ from ..context.compact import (SUMMARY_OUTPUT_BUDGET, MessageTokenMemo, clear_ol
                                is_context_overflow, kept_context, kept_tail_note, merge_kept, parse_kept,
                                progressive_hard_truncate, select_recent_tail, shorten_message, shrink_for_summary,
                                summarize, summarize_on_main_prefix, summary_instruction, summary_message)
-from ..context.compact import CompactionConfig, precompute_instruction
+from ..context.compact import CompactionConfig, precompute_instruction, recovery_header, tool_names_used
 from ..context.precompute import (Sidecar, SidecarState, carry_forward, parse_user_messages, prefix_hash, run_shards,
                                   snapshot_boundary, text_hash)
 from ..context.session import Session
@@ -398,8 +398,9 @@ async def _swap(agent: Agent, tokens: _Tokens, prompt: str, cfg: CompactionConfi
     task_text = _task_state(agent)
     structured = extract_structured_state(originals, active_goal=request, tasks=task_text,
                                           fallback_goal_from_messages=bool(request))
-    new = _header_then_tail(summary_message(sidecar.summary, request, task_text, sources, kept,
-                                            structured_state=structured), tail)
+    header = recovery_header(sidecar.summary, request, task_text, sources, kept, structured_state=structured,
+                             tools_used=tool_names_used(originals[:sidecar.snapshot]))
+    new = _header_then_tail(header, tail)
     detail = ""
     before_msgs = estimate_tokens(session.messages)
     if before_msgs > 0 and (before_msgs - estimate_tokens(new)) / before_msgs < COMPACT_MIN_REDUCTION_RATIO:
@@ -576,7 +577,9 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
     # 請求原文還在尾段時不再寫進標頭（request 為空），目標欄只指向最近的訊息，避免同一段請求出現兩次
     structured = extract_structured_state(originals, active_goal=request, tasks=task_text,
                                           fallback_goal_from_messages=bool(request))
-    header = summary_message(text, request, task_text, sources, kept, structured_state=structured)
+    header = (recovery_header(text, request, task_text, sources, kept, structured_state=structured,
+                              tools_used=tool_names_used(originals[:len(originals) - len(tail)]))
+              if precompute else summary_message(text, request, task_text, sources, kept, structured_state=structured))
     if tail and tail[0].get("role") != "user":
         new = [header, *tail]   # 尾段從 assistant 的輪次開始：摘要自成一則 user 訊息，順序仍是 user、assistant
     elif tail:

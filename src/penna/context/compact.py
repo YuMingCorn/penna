@@ -1069,3 +1069,43 @@ def summary_message(summary: str, current_request: str, tasks: str = "", sources
             f"<conversation-summary>\n{summary}\n</conversation-summary>\n\n{structured_block}{kept_block}{task_block}"
             "The earlier conversation was compacted into the summary above to save context."
             f"{source_note} Continue the current task from where it left off.{request}"}
+
+
+# ---- the Recovery Header (precompute strategy; summary_message above stays the synchronous strategy's header) ---------
+
+RECOVERY_BOUNDARY_NOTES = (
+    "Earlier messages that were cut or shortened: do not guess what they said; read the original record if you need it.",
+    "Large tool results that were left out: you may run read-only tools again to get them; never run again a tool that "
+    "changes state.",
+    "The messages after this header happened after the summary was written; they are the newest part of the "
+    "conversation, word for word.",
+)
+RECOVERY_CONTINUE = ("Continue the last task directly. Do not restate the summary, do not greet, and do not ask the user "
+                     "what to do next.")
+
+
+def tool_names_used(messages: list[dict[str, Any]]) -> list[str]:
+    """Names of the tools the assistant called in these messages, each once, in the order first used."""
+    names = (str((tc.get("function") or {}).get("name") or "")
+             for m in messages if m.get("role") == "assistant" for tc in m.get("tool_calls") or [])
+    return [n for n in dict.fromkeys(names) if n]
+
+
+def recovery_header(summary: str, current_request: str, tasks: str = "", sources: str = "", kept: str = "",
+                    structured_state: str = "", tools_used: Iterable[str] = ()) -> dict[str, Any]:
+    """The first message of a conversation compacted by the precompute strategy. <conversation-summary> stays the first
+    tag (parse_kept and progressive_hard_truncate look for it). Order: the tools used before the summary, the Summary,
+    where the full record is, the boundary notes; then the state blocks computed at swap time, the current request,
+    the instruction to continue, and the end marker (text after it in the same message is the user's own)."""
+    names = ", ".join(tools_used)
+    tools_block = f"<tools-used-before-summary>\n{names}\n</tools-used-before-summary>\n\n" if names else ""
+    record = f"\n\n{sources}" if sources else ""
+    notes = "\n".join(f"- {n}" for n in RECOVERY_BOUNDARY_NOTES)
+    blocks = "".join(f"{b}\n\n" for b in (structured_state, kept) if b)
+    task_block = f"<current-tasks>\n{tasks}\n</current-tasks>\n\n" if tasks else ""
+    request = (f"Current user request (verbatim):\n<current-request>\n{current_request}\n</current-request>\n\n"
+               if current_request else "")
+    return {"role": "user", "content":
+            f"<conversation-summary>\n{tools_block}{summary}{record}\n\n{notes}\n</conversation-summary>\n\n"
+            f"{blocks}{task_block}The earlier conversation was compacted into the summary above to save context.\n"
+            f"{request}{RECOVERY_CONTINUE}\n{RECOVERY_HEADER_END}"}
