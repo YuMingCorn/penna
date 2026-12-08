@@ -12,7 +12,8 @@ EVENT_TYPES = [
     "event",   # the Event base class itself
     "thinking_delta", "text_delta", "tool_call_start", "tool_call_args_delta", "usage", "tool_call",
     "permission_request", "permission_decision", "user_question", "tool_result", "background_job_done",
-    "notice", "steering_injected", "compaction_started", "compaction_done", "hook_ran", "task_changed",
+    "notice", "steering_injected", "compaction_started", "compaction_done", "sidecar_started", "sidecar_ready",
+    "sidecar_failed", "sidecar_waiting", "hook_ran", "task_changed",
     "subagent_spawned", "subagent_finished", "worktree_created", "worktree_removed", "turn_start", "turn_end",
     "error", "tool_progress", "repetition_warning", "memory_selected", "skill_loaded", "setting_changed",
     "workspace_rewound", "stream_restart", "stream_done", "done",
@@ -28,7 +29,7 @@ def _subclasses(cls: type) -> list[type]:
 
 
 def test_event_type_names_are_pinned():
-    assert len(EVENT_TYPES) == 34
+    assert len(EVENT_TYPES) == 38
     assert [ev.Event.type] + [c.type for c in _subclasses(ev.Event)] == EVENT_TYPES
 
 

@@ -380,17 +380,23 @@ async def _staggered(model: SummaryModel, main_messages: list[dict[str, Any]], t
         return asyncio.ensure_future(_shard(model, request, tools, SHARD_SECTIONS[key], on_usage, started))
 
     a_started = asyncio.Event()
-    tasks = [make("A", a_started)]
+    a = make("A", a_started)
+    b: asyncio.Task[dict[int, str]] | None = None
+    c: asyncio.Task[dict[int, str]] | None = None
     try:
         await a_started.wait()
-        if tasks[0].done():
-            tasks[0].result()   # A failed before it sent anything useful: raise now, B and C never start
-        tasks += [make("B", None), make("C", None)]
-        parts = await asyncio.gather(*tasks)
+        if a.done():
+            a.result()   # A failed before it sent anything useful: raise now, B and C never start
+        b, c = make("B", None), make("C", None)
+        parts = await asyncio.gather(a, b, c)
     except BaseException:
-        for t in tasks:
+        started = [t for t in (a, b, c) if t is not None]
+        for t in started:
             t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.wait(started)
+        for t in started:
+            if not t.cancelled():
+                t.exception()   # mark a second failure as seen: no "exception was never retrieved" noise
         raise
     sections: dict[int, str] = {}
     for part in parts:

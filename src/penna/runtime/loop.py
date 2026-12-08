@@ -554,7 +554,10 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
                                    on_usage=agent.record_model_call,
                                    instruction=_nine_instruction(agent, originals, extra) if precompute else None)
         if precompute:   # section 6 of the previous Recovery Header comes first, word for word (Q14)
-            text, _ = carry_forward(text, parse_user_messages(originals), cfg.user_messages_budget)
+            previous = parse_user_messages(originals)
+            text, joined = carry_forward(text, previous, cfg.user_messages_budget)
+            if previous is not None and not joined:   # the reply left out the tag: nothing is carried this time
+                session.log("carry_forward_skipped", agent=name, snapshot=len(originals) - len(tail))
     except asyncio.CancelledError:
         tokens.low_yield_clears = 0
         raise

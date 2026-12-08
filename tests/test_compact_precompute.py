@@ -1170,6 +1170,26 @@ async def test_clear_cancels_the_pending_sidecar(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_the_new_command_cancels_the_pending_sidecar(tmp_path):
+    ctx, sidecar, _ = await _pending(tmp_path)
+    await dispatch("/new", _app(ctx))
+    await _assert_cancelled(ctx, sidecar, "conversation changed")
+    assert ctx.scope.session.messages == []
+
+
+@pytest.mark.asyncio
+async def test_the_resume_command_cancels_the_pending_sidecar_and_starts_without_one(tmp_path):
+    other = Session.create(tmp_path)                                  # an older conversation saved on disk
+    other.append(_user("an older question"))
+    other.append(_assistant("an older answer"))
+    ctx, sidecar, _ = await _pending(tmp_path)
+    await dispatch(f"/resume {other.id}", _app(ctx))
+    await _assert_cancelled(ctx, sidecar, "conversation changed")
+    assert [m["content"] for m in ctx.scope.session.messages] == ["an older question", "an older answer"]
+    assert await _step(ctx) == []                                      # the resumed conversation is small: nothing starts
+
+
+@pytest.mark.asyncio
 async def test_a_change_of_the_system_prompt_cancels_the_pending_sidecar(tmp_path):
     ctx, sidecar, _ = await _pending(tmp_path)
     ctx.reconfigure(language="Klingon")
@@ -1321,6 +1341,28 @@ async def test_a_single_request_reply_without_the_tag_is_kept_whole_and_not_carr
     await _ready_sidecar(ctx)
     assert model.kinds.count("full") == 1 and "they asked for things" in ctx.sidecar.summary and \
         "<all-user-messages>" not in ctx.sidecar.summary
+
+
+@pytest.mark.asyncio
+async def test_the_fallback_logs_a_reply_that_cannot_carry_section_six_forward(tmp_path):
+    model = PModel()
+    ctx = make_agent(tmp_path, model, session=Session.create(tmp_path))
+    _fill(ctx.scope.session, size=1500)
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    await _step(ctx)                                                  # first compaction: the header now holds section 6
+    model.replies["C"] = ["TOOL", "TOOL"]                              # the next Sidecar fails, so the fallback runs
+    model.replies["full"] = ["## 6. All user messages\nthey asked for things\n\n## 9. Context for Continuing Work\nnext"]
+    _fill(ctx.scope.session, size=1500)
+    _points(ctx)
+    await _step(ctx)
+    await ctx.sidecar.task
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    events = await _step(ctx)
+    assert _kinds(events)[-1] == "CompactionDone:summary"
+    log = [json.loads(line) for line in Path(ctx.scope.session.path).read_text(encoding="utf-8").splitlines()]
+    assert [r["kind"] for r in log if r.get("kind") == "carry_forward_skipped"] == ["carry_forward_skipped"]
 
 
 # ---- U5: the Recovery Header ----------------------------------------------------------------------------------------

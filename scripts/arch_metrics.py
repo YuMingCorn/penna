@@ -217,6 +217,8 @@ SPAWN_BOUNDS: dict[str, str] = {
     "cli/steering.py:scope": "one input reader per running request",
     "cli/steering.py:_kick": "one pump; a new one starts only after the previous one is done",
     "cli/web.py:_ask": "one running request and one disconnect watcher per page request",
+    "context/precompute.py:start": "one per Sidecar; the Agent keeps at most one and starts the next only after it is discarded or swapped",
+    "context/precompute.py:make": "at most three per summary (shards A, B, C); B and C start only after A streams its first event",
     "model/client.py:_start_reprobe": "at most one per model: the flag is flipped before the task starts",
     "runtime/executor.py:maybe_launch": "early starts are capped at max_parallel_tools per turn",
     "runtime/executor.py:_prepare_early": "one per early start (capped above); the run waits for a tool slot",
