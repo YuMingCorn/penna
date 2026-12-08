@@ -69,6 +69,7 @@ class Settings:
     mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     hooks: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    unreadable: list[str] = field(default_factory=list)                     # 讀不進來的設定檔（JSON 壞了、格式不對）；/config reload 遇到就不套用任何變動
     config: dict[str, Any] = field(default_factory=dict)
     config_scopes: dict[str, str] = field(default_factory=dict)
     skipped: list[RiskItem] = field(default_factory=list)
@@ -425,6 +426,7 @@ def load_settings(workdir: Path, home: Path | None = None, restrict_project: boo
             if isinstance(e, RecursionError):
                 e = SettingsFormatError("JSON 巢狀層數太深")
             s.errors.append(f"{path}: {e}")
+            s.unreadable.append(str(path))
             continue
         s.skipped.extend(skipped)
     mcp_file = project_dir(workdir) / "mcp.json"

@@ -186,10 +186,11 @@ def short_label(resolved: Resolved) -> str:
     return SHORT_LABELS[resolved.source]
 
 
-def shadow_summary(resolved: Resolved, fmt: Callable[[Any], str] = str) -> str:
-    """「user 範圍的設定 = x；使用者 .env 的 AGENT_MODEL = y」: the values `resolved` hides, highest first. Empty when none."""
+def shadow_summary(resolved: Resolved, fmt: Callable[[Any], str] = str, with_generated: bool = True) -> str:
+    """「user 範圍的設定 = x；使用者 .env 的 AGENT_MODEL = y」: the values `resolved` hides, highest first. Empty when none.
+    A hidden Generated Default is the built-in default and is listed only when `with_generated`."""
     return "；".join(f"{describe(c)} = {fmt(c.value)}" + ("（自動產生的預設值）" if c.generated else "")
-                    for c in resolved.shadowed)
+                    for c in resolved.shadowed if with_generated or not c.generated)
 
 
 def hidden_by_environment(resolved: Resolved) -> list[Candidate]:

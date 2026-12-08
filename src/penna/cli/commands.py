@@ -1839,7 +1839,8 @@ def _scope_text(source: Resolved) -> str:
 
 def _source_cell(source: Resolved) -> str:
     """The short source label. A Generated Default is the built-in default written into the file, so it reads as 「—」."""
-    return ("—" if source.generated else short_label(source)) + ("*" if source.shadowed else "")
+    hides_a_choice = any(not c.generated for c in source.shadowed)      # a hidden Generated Default is not worth a mark
+    return ("—" if source.generated else short_label(source)) + ("*" if hides_a_choice else "")
 
 
 def _config_list(app: App, rest: str = "") -> Result:
@@ -1978,7 +1979,7 @@ def config_rows(app: App) -> list[ConfigRow]:
             raw = json.dumps(live, ensure_ascii=False) if spec.kind == "json" else str(live)
         rows.append(ConfigRow(key=key, shown=spec.format(live), raw=raw, kind=kind, choices=tuple(choices),
                               current=live, scope=_source_cell(sources[key]), description=spec.description,
-                              secret=spec.secret, hidden=shadow_summary(sources[key], spec.format)))
+                              secret=spec.secret, hidden=shadow_summary(sources[key], spec.format, with_generated=False)))
     return rows
 
 
@@ -2028,11 +2029,14 @@ def _config_reload(app: App, rest: str) -> Result:
     c, cfg = app.console, app.cfg
     constants_before = {name: constant(name) for name in CONSTANTS}
     settings = load_settings(app.agent.scope.workdir, restrict_project=bool(getattr(cfg, "restrict_project", False)))
+    for err in settings.errors:
+        c.print(Text(f"設定檔讀取失敗：{err}", style="red"), soft_wrap=True)
+    if settings.unreadable:         # 讀不進來的檔案會讓它那一層的值全部消失：套用的話會把目前的設定退回較低層
+        c.print(Text("有設定檔讀不進來（見上方），這次沒有套用任何變動；修好後再 /config reload", style="red"), soft_wrap=True)
+        return Result(error=True)
     set_constant_overrides(settings.constants)
     resolved = resolve_config_settings(getattr(cfg, "source_inputs", None) or SourceInputs(), settings.layers,
                                        settings.generated_settings())
-    for err in settings.errors:
-        c.print(Text(f"設定檔讀取失敗：{err}", style="red"), soft_wrap=True)
     remembered = getattr(cfg, "resolved_values", None)
     if not isinstance(remembered, dict):
         remembered = {}

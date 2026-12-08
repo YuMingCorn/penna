@@ -1,4 +1,4 @@
-"""src/penna/.env.example 會原樣複製成 ~/.penna/.env（init_user_env），而環境變數只要有設就算「明確設定」，
+"""src/penna/.env.example 是環境變數的範本，使用者會把它複製成 .env 用；而環境變數只要有設就算「明確設定」，
 會蓋過模型類型（local／frontier）的預設值。所以範本裡登記表（PROFILE_REGISTRY）的變數一律要註解掉。
 測試從登記表算出名稱，之後新增的開關自動受檢。"""
 
@@ -46,15 +46,16 @@ def test_template_still_documents_each_registry_variable_with_both_defaults():
 
 
 def test_a_fresh_user_env_does_not_make_any_profile_field_explicit(tmp_path, monkeypatch):
-    """走一次真的流程：init_user_env 複製範本 → load_env 載入 → 前沿模型仍拿到 frontier 預設。"""
+    """走一次真的流程：把範本複製成 ~/.penna/.env → load_env 載入 → 前沿模型仍拿到 frontier 預設。"""
     env = dict(os.environ)
     for key in [k for k in env if k.startswith(("AGENT_", "OPENAI_"))]:
         del env[key]
     monkeypatch.setattr(os, "environ", env)                        # load_dotenv 寫進這份複本，不污染其他測試
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
     monkeypatch.chdir(tmp_path)
-    path, created = config_module.init_user_env()
-    assert created and path.is_file()
+    path = config_module.user_env_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(env_template(), encoding="utf-8")
     loaded = config_module.load_env()
     assert loaded.files
     resolved = resolve_config_settings(collect_sources(loaded, loaded.names, {}))

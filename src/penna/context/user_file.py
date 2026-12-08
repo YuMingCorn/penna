@@ -49,6 +49,12 @@ _LEGACY_TOP_LEVEL: Mapping[str, tuple[str, ...]] = {
     "base_url": ("base_url", "baseUrl", "url", "ip", "host", "port"),
     "context_tokens": ("context_tokens", "contextTokens"),
 }
+# other spellings inside the `model` block itself: settings.py reads `base_url` before these, so a generated
+# `base_url` beside one of them would win and the endpoint the user wrote would be lost
+_IN_BLOCK_ALIASES: Mapping[str, tuple[str, ...]] = {
+    "base_url": ("baseUrl", "url", "ip", "host", "port"),
+    "context_tokens": ("contextTokens",),
+}
 _BLOCK_ORDER = ("model", "config", "constants", "models", "permissions", "hooks", "mcpServers", "postEditChecks",
                 "skillPaths", "autoMemoryDirectory")
 # placeholders for what stays project-level: written empty, never tracked
@@ -198,8 +204,11 @@ def _model_slot_hidden(data: Mapping[str, Any], slot: Slot) -> bool:
     beside one (it would be read as a default and hide the value the user wrote there)."""
     if slot.block != "model":
         return False
-    if not isinstance(data.get("model"), dict):
-        return bool(data.get("model")) if "model" in data else False      # `"model": "name"` (legacy string)
+    block = data.get("model")
+    if not isinstance(block, dict):
+        return bool(block) if "model" in data else False      # `"model": "name"` (legacy string)
+    if any(block.get(alias) not in (None, "") for alias in _IN_BLOCK_ALIASES.get(slot.setting, ())):
+        return True
     config = data.get("config")
     if isinstance(config, dict) and slot.setting in config:
         return True

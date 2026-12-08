@@ -141,6 +141,8 @@ def test_older_file_shapes_are_kept_as_they_are():
     top_level, base, _ = merge({"base_url": "http://x:1/v1", "model": {"name": "m"}}, Baseline(), defaults)
     assert "base_url" not in top_level["model"] and top_level["base_url"] == "http://x:1/v1"      # the top-level one wins
     assert "model.name" in base.explicit
+    in_block, _, _ = merge({"model": {"ip": "10.0.0.5", "port": 8000, "contextTokens": 8192}}, Baseline(), defaults)
+    assert "base_url" not in in_block["model"] and "context_tokens" not in in_block["model"]      # the old spellings win
     in_config, _, _ = merge({"config": {"model": "from-config"}}, Baseline(), defaults)
     assert "name" not in in_config["model"] and in_config["config"]["model"] == "from-config"
 
@@ -488,3 +490,32 @@ def test_a_project_folder_that_is_the_home_folder_does_not_read_the_user_file_tw
     s = load_settings(tmp_path, tmp_path)
     assert s.errors == [] and s.constants == {}
     assert s.layers["user"]["max_turns"] == 7 and "project" not in s.layers and s.config_scopes["max_turns"] == "user"
+
+
+@pytest.mark.asyncio
+async def test_reload_applies_nothing_when_a_settings_file_cannot_be_read(tmp_path):
+    app = make_app(tmp_path)
+    folder = user_config_dir()
+    sync_user_file(folder)
+    data = user_json(folder)
+    data["config"]["max_turns"] = 7
+    data["constants"]["READ_MAX_OUTPUT"] = 12_000
+    write_user(folder, data)
+    await run(app, "/config reload")
+    assert app.agent.config.max_turns == 7 and int_constant("READ_MAX_OUTPUT") == 12_000
+    (folder / "settings.json").write_text('{"config": {"max_turns": 9,', encoding="utf-8")        # a typo while editing
+    text = await run(app, "/config reload")
+    assert "沒有套用任何變動" in text and "設定檔讀取失敗" in text
+    assert app.agent.config.max_turns == 7 and int_constant("READ_MAX_OUTPUT") == 12_000       # nothing fell back to a lower layer
+
+
+@pytest.mark.asyncio
+async def test_a_hidden_generated_default_is_no_reason_for_a_star_in_the_list(tmp_path, monkeypatch):
+    app = make_app(tmp_path)
+    sync_user_file(user_config_dir())
+    monkeypatch.setenv("AGENT_TEMPERATURE", "0.5")
+    app.cfg.source_inputs = SourceInputs(real_env={"AGENT_TEMPERATURE": "0.5"})
+    listing = await run(app, "/config list")
+    row = next(line for line in listing.splitlines() if " temperature " in line)
+    assert "env" in row and "env*" not in row
+    assert "自動產生的預設值" in await run(app, "/config get temperature")
