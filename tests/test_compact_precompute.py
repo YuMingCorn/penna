@@ -1645,3 +1645,22 @@ async def test_leaving_the_interactive_session_cancels_a_pending_sidecar(work, m
     assert await cli_app.amain(["--workdir", str(work), "--trust"]) == 0
     await asyncio.gather(sidecar.task, return_exceptions=True)
     assert agent.sidecar is None and sidecar.state is State.DISCARDED and sidecar.reason == "shutdown"
+
+
+def test_the_sidecar_debug_copy_never_holds_a_key_quoted_in_the_summary_or_error(tmp_path):
+    from penna.context.precompute import write_sidecar_json
+    key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"
+    ready = Sidecar(3, "a", "b")
+    ready.ready(f"API_KEY={key} and Authorization: Bearer abcdefghijklmnop12345678")
+    failed = Sidecar(3, "a", "b")
+    failed.fail(f"HTTPError: bad key {key}")
+    for sidecar in (ready, failed):
+        text = write_sidecar_json(tmp_path / str(id(sidecar)), sidecar).read_text(encoding="utf-8")
+        assert key not in text and "abcdefghijklmnop12345678" not in text
+
+
+def test_a_failing_change_callback_neither_undoes_the_move_nor_escapes():
+    def boom(_sidecar):
+        raise RuntimeError("log failed")
+    sidecar = Sidecar(3, "a", "b", on_change=boom)
+    assert sidecar.ready("summary") and sidecar.state is SidecarState.READY

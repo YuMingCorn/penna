@@ -43,6 +43,7 @@ from ..tools.bash import JobManager
 from ..tools.browser import BrowserSession
 from ..tools.mcp import MCPManager
 from ..utils.pricing import estimate_cost_usd
+from ..utils.redact import redact
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -406,7 +407,7 @@ class Agent:
         """Every Sidecar state change: one record in the conversation log and a debug copy in the trace directory."""
         session = self.scope.session
         session.log("sidecar", agent=self.scope.name, state=sidecar.state.value, snapshot=sidecar.snapshot,
-                    error=sidecar.error, reason=sidecar.reason)
+                    error=redact(sidecar.error), reason=sidecar.reason)
         if session.trace is not None and sidecar.state is not SidecarState.PENDING:
             write_sidecar_json(session.trace.root, sidecar)
 

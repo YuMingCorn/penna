@@ -14,6 +14,7 @@ import asyncio
 import enum
 import hashlib
 import json
+import logging
 import re
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ..config.defaults import COMPACT_SUMMARY_OUTPUT_BUDGET
+from ..utils.redact import redact
 from .compact import (ALL_USER_MESSAGES_TAG, SHARD_SECTIONS, SUMMARY_SECTIONS, USER_MESSAGE_TAG, CompactionConfig,
                       estimate_text, estimate_tokens, join_instruction, precompute_instruction, read_summary_reply,
                       shard_instruction, shrink_for_summary)
@@ -83,7 +85,10 @@ class Sidecar:
                 and self.task is not asyncio.current_task()):
             self.task.cancel()
         if self.on_change is not None:
-            self.on_change(self)
+            try:
+                self.on_change(self)
+            except Exception:   # a logging callback must not undo a state move or escape a background task
+                logging.getLogger(__name__).exception("sidecar on_change failed")
         return True
 
     def ready(self, summary: str) -> bool:
@@ -132,7 +137,7 @@ def write_sidecar_json(trace_root: Path | str, sidecar: Sidecar) -> Path | None:
         path.write_text(json.dumps({
             "state": sidecar.state.value, "snapshot": sidecar.snapshot, "prefix_hash": sidecar.prefix_hash,
             "system_hash": sidecar.system_hash, "started_at": sidecar.started_at, "finished_at": sidecar.finished_at,
-            "error": sidecar.error, "reason": sidecar.reason, "summary": sidecar.summary,
+            "error": redact(sidecar.error), "reason": sidecar.reason, "summary": redact(sidecar.summary),
         }, ensure_ascii=False, indent=2), encoding="utf-8", errors="replace")
         return path
     except OSError:
