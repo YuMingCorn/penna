@@ -15,7 +15,7 @@ from penna.cli.commands import App, dispatch
 from penna.cli.render import Renderer
 from penna.context.config import Config
 from penna.context.session import Session
-from penna.context.settings import Settings, local_settings_path
+from penna.context.settings import Settings, local_settings_path, settings_path_for_scope
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting, default_node_config, resolve_api_key
 from penna.context.config import LoadedEnv
@@ -171,10 +171,10 @@ async def test_model_add_takes_key_env_ctx_engine_and_timeout(tmp_path, monkeypa
     assert live.api_key == SECRET and live.engine == "ollama" and live.http.timeout.read == 90.0
     o = out(app)
     assert "已新增節點 side" in o and "NODE_TEST_KEY" in o and SECRET not in o
-    saved = json.loads(local_settings_path(tmp_path).read_text(encoding="utf-8"))["models"]["nodes"]["side"]
+    saved = json.loads(settings_path_for_scope("user", tmp_path).read_text(encoding="utf-8"))["models"]["nodes"]["side"]
     assert saved["api_key_env"] == "NODE_TEST_KEY" and saved["context_tokens"] == 32768 and saved["timeout_s"] == 90.0
     assert saved["engine"] == "ollama" and "api_key" not in saved
-    assert SECRET not in local_settings_path(tmp_path).read_text(encoding="utf-8")
+    assert SECRET not in settings_path_for_scope("user", tmp_path).read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio

@@ -128,7 +128,7 @@ def test_concurrent_writers_all_leave_a_valid_file_with_every_key(children, tmp_
 def test_saved_endpoint_key_is_readable_only_by_its_owner(tmp_path):
     settings = tmp_path / ".penna" / "settings.local.json"
 
-    assert save_local_model_settings(settings, api_key="sk-secret")
+    assert save_local_model_settings(settings, model="qwen3")
 
     assert stat.S_IMODE(settings.stat().st_mode) == 0o600
 

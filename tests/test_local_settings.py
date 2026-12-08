@@ -50,11 +50,11 @@ def test_save_local_model_settings_preserves_permissions(tmp_path):
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"permissions": {"allow": ["Bash(git status:*)"]}}), encoding="utf-8")
 
-    assert save_local_model_settings(path, base_url="127.0.0.1:11434", api_key="sk-test-9999", model="qwen3")
+    assert save_local_model_settings(path, base_url="127.0.0.1:11434", model="qwen3")
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert saved["permissions"]["allow"] == ["Bash(git status:*)"]
     assert saved["model"]["base_url"] == "http://127.0.0.1:11434/v1"
-    assert saved["model"]["api_key"] == "sk-test-9999"
+    assert "api_key" not in saved["model"]                      # Q21：金鑰不進 JSON，這個函式也不再收 api_key
     assert saved["model"]["name"] == "qwen3"
 
 
@@ -66,7 +66,9 @@ def test_build_uses_settings_and_attaches_self_model_classifier(tmp_path, monkey
     monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
 
     path = local_settings_path(tmp_path)
-    assert save_local_model_settings(path, base_url="10.0.0.8:8080", api_key="local-secret", model="qwen-self")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"model": {"base_url": "10.0.0.8:8080", "api_key": "local-secret", "name": "qwen-self"}}),
+                    encoding="utf-8")                           # 手寫的設定檔仍然讀得進來
 
     console = Console(file=io.StringIO(), force_terminal=False)
     ctx, cfg = build(parse_args(["--workdir", str(tmp_path)]), console)
@@ -82,7 +84,9 @@ def test_build_uses_settings_and_attaches_self_model_classifier(tmp_path, monkey
 def test_build_cli_flags_override_local_settings(tmp_path, monkeypatch):
     monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
     path = local_settings_path(tmp_path)
-    assert save_local_model_settings(path, base_url="10.0.0.8:8080", api_key="from-file", model="from-file-model")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"model": {"base_url": "10.0.0.8:8080", "api_key": "from-file", "name": "from-file-model"}}),
+                    encoding="utf-8")
 
     console = Console(file=io.StringIO(), force_terminal=False)
     _ctx, cfg = build(
@@ -110,9 +114,9 @@ async def test_settings_command_updates_ip_api_key_and_persists(tmp_path):
                  max_turns=20, max_concurrent_model_calls=2)
     app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=cfg)
 
-    await dispatch("/settings ip 192.168.1.50:8080", app)
-    await dispatch("/settings api-key sk-supersecret1234", app)
-    await dispatch("/settings model qwen-new", app)
+    await dispatch("/settings ip 192.168.1.50:8080 --scope local", app)
+    await dispatch("/settings api-key sk-supersecret1234 --scope local", app)
+    await dispatch("/settings model qwen-new --scope local", app)
     await dispatch("/settings", app)
 
     out = buf.getvalue()
@@ -128,5 +132,7 @@ async def test_settings_command_updates_ip_api_key_and_persists(tmp_path):
 
     saved = load_settings(tmp_path, home=tmp_path / "empty_home")
     assert saved.model.base_url == "http://192.168.1.50:8080/v1"
-    assert saved.model.api_key == "sk-supersecret1234"
+    assert saved.model.api_key == ""                                    # 金鑰不進設定檔（Q21），只有 api_key_env
+    assert saved.nodes["default"]["api_key_env"] == "PENNA_KEY_DEFAULT"
+    assert "sk-supersecret1234" not in local_settings_path(tmp_path).read_text(encoding="utf-8")
     assert saved.model.model == "qwen-new"

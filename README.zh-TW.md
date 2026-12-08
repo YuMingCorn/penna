@@ -153,7 +153,7 @@ Windows 上也可以執行 repo 根目錄的 `install.bat`：它用 uv 建置 wh
 
 ### 在 penna 裡設定模型 IP、API Key 與模型名稱
 
-啟動後輸入 `/settings` 指令即可切換，並寫入專案內的 `.penna/settings.local.json`（不會進 git）：
+啟動後輸入 `/settings` 指令即可切換。預設寫進使用者層的 `~/.penna/settings.json`，每個專案都用得到；加 `--scope project` 或 `--scope local` 改寫專案內的 `.penna/settings.json` 或 `.penna/settings.local.json`。金鑰不寫進任何設定檔，只存進 `~/.penna/.env`（變數 `PENNA_KEY_DEFAULT`），設定檔只記變數名稱：
 
 ```text
 /settings ip 192.168.1.50:8080
@@ -162,7 +162,7 @@ Windows 上也可以執行 repo 根目錄的 `install.bat`：它用 uv 建置 wh
 /settings
 ```
 
-只輸入 IP 與埠（例如 `192.168.1.50:8080`）會自動補成 `http://192.168.1.50:8080/v1`，畫面上的金鑰會遮罩。跨專案的預設值放在 `penna setup` 建立的 `~/.penna/settings.json`。
+只輸入 IP 與埠（例如 `192.168.1.50:8080`）會自動補成 `http://192.168.1.50:8080/v1`，畫面上的金鑰會遮罩。`/model add`、`/model remove`、`/model route` 一樣預設寫進 `~/.penna/settings.json`，可加 `--scope user|project|local`；`/model add --api-key` 的金鑰存在 `~/.penna/.env` 的 `PENNA_KEY_<節點名稱>`。要寫的那一層被更高優先的來源（環境變數、命令列旗標、local 或專案設定）蓋過時，指令會說出真正生效的是哪一個。
 
 ### 首次開啟專案的資料夾信任確認
 

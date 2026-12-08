@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+from pathlib import Path
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -626,7 +628,8 @@ async def test_model_add_with_a_cloud_provider_and_a_dash_url_uses_the_official_
     node = pool.for_node("claude")
     assert type(node) is PROVIDERS["anthropic"] and node.api_key == ANT_KEY
     assert node.base_url == PROVIDERS["anthropic"].default_base_url and node.name == "claude-haiku-5-5"
-    saved = json.loads((tmp_path / ".penna" / "settings.local.json").read_text(encoding="utf-8"))
+    user_file = Path(os.environ["PENNA_HOME"]) / "settings.json"           # /model add 預設寫進 User Scope
+    saved = json.loads(user_file.read_text(encoding="utf-8"))
     assert saved["models"]["nodes"]["claude"]["provider"] == "anthropic"
     assert ANT_KEY not in json.dumps(saved) and ANT_KEY not in app.console.file.getvalue()
 

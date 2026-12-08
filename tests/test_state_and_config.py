@@ -376,7 +376,10 @@ def test_save_setting_writes_expected_blocks_and_preserves_other_keys(work, isol
     data = read_json(local)
     assert data["permissions"]["allow"] == ["Bash(git status:*)"]
     assert data["config"] == {"temperature": 0.3}
-    assert data["model"] == {"api_key": SECRET, "context_tokens": 65536}
+    assert data["model"] == {"context_tokens": 65536}                          # 金鑰不進 JSON（Q21）
+    assert data["models"]["nodes"]["default"] == {"api_key_env": "PENNA_KEY_DEFAULT"}
+    assert f"PENNA_KEY_DEFAULT={SECRET}" in (isolated / ".penna" / ".env").read_text(encoding="utf-8")
+    assert SECRET not in local.read_text(encoding="utf-8")
     assert read_json(work / ".penna" / "settings.json") == {"permissions": {"defaultMode": "plan"}}
     assert read_json(isolated / ".penna" / "settings.json") == {"model": {"name": "qwen-u"}}
 
@@ -639,7 +642,8 @@ async def test_config_secret_is_never_echoed_but_saved_in_full(work):
     app = make_app(work)
     out = await run(app, f"/config set api_key {SECRET}")
     assert "sk-...1234" in out and "supersecret" not in out
-    assert read_json(settings_path_for_scope("local", work))["model"]["api_key"] == SECRET
+    assert SECRET not in settings_path_for_scope("local", work).read_text(encoding="utf-8")
+    assert read_json(settings_path_for_scope("local", work))["models"]["nodes"]["default"]["api_key_env"] == "PENNA_KEY_DEFAULT"
     assert app.cfg.api_key == SECRET
     got = await run(app, "/config get api_key")
     assert "sk-...1234" in got and "supersecret" not in got
@@ -710,15 +714,16 @@ async def test_config_set_strips_one_pair_of_quotes(work):
 async def test_legacy_settings_subcommands_still_work(work):
     app = make_app(work)
     local = settings_path_for_scope("local", work)
-    assert "端點位址已切換為 http://10.1.2.3:9000/v1 （已寫入 settings.local.json）" \
-        in await run(app, "/settings ip 10.1.2.3:9000")
+    assert f"端點位址已切換為 http://10.1.2.3:9000/v1 （已寫入 local：{local}）" \
+        in await run(app, "/settings ip 10.1.2.3:9000 --scope local")
     assert app.cfg.base_url == "http://10.1.2.3:9000/v1"
-    assert "API Key 已更新為 sk-...mnop" in await run(app, "/config api-key sk-abcdefghijklmnop")
-    assert "API Key 已更新為 ****" in await run(app, "/settings key short")
-    assert "模型已切換為 qwen-x" in await run(app, "/settings model qwen-x")
+    assert "API Key 已更新為 sk-...mnop" in await run(app, "/config api-key sk-abcdefghijklmnop --scope local")
+    assert "API Key 已更新為 ****" in await run(app, "/settings key short --scope local")
+    assert "模型已切換為 qwen-x" in await run(app, "/settings model qwen-x --scope local")
     assert app.agent.scope.model.name == "qwen-x"
-    assert read_json(local)["model"] == {"base_url": "http://10.1.2.3:9000/v1", "api_key": "short",
-                                         "name": "qwen-x"}
+    assert read_json(local)["model"] == {"base_url": "http://10.1.2.3:9000/v1", "name": "qwen-x"}
+    assert read_json(local)["models"]["nodes"]["default"] == {"api_key_env": "PENNA_KEY_DEFAULT"}
+    assert "short" not in local.read_text(encoding="utf-8")
     assert "請提供 ip 的值" in await run(app, "/settings ip")
     assert "未知設定項目 color" in await run(app, "/settings color red")
 
@@ -729,7 +734,7 @@ async def test_legacy_settings_uses_permission_local_settings_path(work, tmp_pat
     app = make_app(work)
     app.agent.services.permissions.local_settings = custom
     save_local_model_settings(custom, model="old")
-    assert "（已寫入 settings.local.json）" in await run(app, "/settings model new")
+    assert f"（已寫入 local：{custom}）" in await run(app, "/settings model new --scope local")
     assert read_json(custom)["model"]["name"] == "new"
     assert not settings_path_for_scope("local", work).exists()
 

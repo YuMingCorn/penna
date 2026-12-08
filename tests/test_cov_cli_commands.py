@@ -469,7 +469,7 @@ async def test_model_add_route_switch_and_errors(tmp_path):
     assert "用法：/model add" in out(app)
 
     reset_out(app)
-    await dispatch("/model add fast1 127.0.0.1:9001 qwen-fast fast", app)
+    await dispatch("/model add fast1 127.0.0.1:9001 qwen-fast fast --scope local", app)
     assert "已新增節點 fast1" in out(app)
     pool = app.agent.services.model_pool
     assert pool is not None and "fast1" in pool.models
@@ -492,7 +492,7 @@ async def test_model_add_route_switch_and_errors(tmp_path):
     pool.configs["fast1"] = dataclasses.replace(pool.configs["fast1"], context_tokens=32_000)
     pool.apply_window_settings()          # 節點自己的設定改了：重新放給模型
     reset_out(app)
-    await dispatch("/model route lead fast1", app)
+    await dispatch("/model route lead fast1 --scope local", app)
     assert app.agent.scope.model is pool.models["fast1"]
     assert app.agent.window_tokens() == 32_000        # 視窗是節點的事實；不再改寫使用者的設定值 cfg.context_tokens
     assert app.cfg.context_tokens == 100_000
@@ -588,19 +588,19 @@ async def test_settings_show_ip_api_key_model_and_invalid(tmp_path):
     o = out(app)
     assert "模型與端點設定" in o and "未掛載" in o and "http://127.0.0.1:8080/v1" in o
 
-    await dispatch("/settings ip 10.1.2.3:8000", app)
+    await dispatch("/settings ip 10.1.2.3:8000 --scope local", app)
     assert app.cfg.base_url == "http://10.1.2.3:8000/v1"
-    await dispatch("/config api-key sk-abcdefghijklmnop", app)
+    await dispatch("/config api-key sk-abcdefghijklmnop --scope local", app)
     assert app.cfg.api_key == "sk-abcdefghijklmnop"
     reset_out(app)
     await dispatch("/settings", app)
     assert "sk-...mnop" in out(app)
-    await dispatch("/settings key short", app)
+    await dispatch("/settings key short --scope local", app)
     reset_out(app)
     await dispatch("/settings", app)
     assert "****" in out(app)
 
-    await dispatch("/settings model qwen-x", app)   # FakeModel 無 reconfigure → 直接改 name
+    await dispatch("/settings model qwen-x --scope local", app)   # FakeModel 無 reconfigure → 直接改 name
     assert app.cfg.model == "qwen-x" and app.agent.scope.model.name == "qwen-x"
     saved = json.loads(local_settings_path(tmp_path).read_text(encoding="utf-8"))
     assert saved["model"]["base_url"] == "http://10.1.2.3:8000/v1"

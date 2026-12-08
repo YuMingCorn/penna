@@ -22,7 +22,8 @@ from penna.cli.model_panel import (CTX_CUSTOM, SAVE, SECRET_DOT, ModelAddPanel, 
                                    draft_from_node)
 from penna.cli.panel import split_lines
 from penna.context.config import mask_api_key, parse_token_count
-from penna.context.settings import local_settings_path
+from penna.context.config import user_env_path
+from penna.context.settings import settings_path_for_scope
 from penna.model.pool import ModelNodeConfig
 
 from .terminal.keys import ENTER
@@ -36,7 +37,7 @@ UP, DOWN, LEFT, RIGHT, TAB, ESC, CTRL_S = "\x1b[A", "\x1b[B", "\x1b[D", "\x1b[C"
 
 
 def _saved(tmp_path: Path) -> dict:
-    p = local_settings_path(tmp_path)
+    p = settings_path_for_scope("user", tmp_path)
     if not p.is_file():
         return {}
     return json.loads(p.read_text(encoding="utf-8")).get("models", {}).get("nodes", {})
@@ -93,11 +94,14 @@ async def test_model_add_with_api_key_writes_the_literal_key_and_shows_only_the_
     app = make_app(tmp_path)
     await dispatch(f"/model add claude - claude-sonnet-4-5 fast --provider anthropic --api-key {KEY}", app)
     node = _saved(tmp_path)["claude"]
-    assert node["api_key"] == KEY and node["provider"] == "anthropic" and "api_key_env" not in node
-    assert app.agent.services.model_pool.configs["claude"].api_key == KEY
+    assert node["api_key_env"] == "PENNA_KEY_CLAUDE" and node["provider"] == "anthropic" and "api_key" not in node
+    assert KEY not in settings_path_for_scope("user", tmp_path).read_text(encoding="utf-8")        # Q21：金鑰不進 JSON
+    assert f"PENNA_KEY_CLAUDE={KEY}" in user_env_path().read_text(encoding="utf-8")
+    pool = app.agent.services.model_pool
+    assert pool.configs["claude"].api_key_env == "PENNA_KEY_CLAUDE" and pool.for_node("claude").api_key == KEY
     await dispatch("/model list", app)
     o = out(app)
-    assert KEY not in o and "sk-***1234" in o and "金鑰" in o
+    assert KEY not in o and "env:PENNA_KEY_CLAUDE" in o and "金鑰" in o
 
 
 @pytest.mark.asyncio
@@ -349,9 +353,10 @@ async def test_interactive_model_add_opens_the_panel_and_saves_through_register_
     assert "既有節點：default" in labels
     node = _saved(tmp_path)["openai"]
     assert node["provider"] == "codex" and node["model"] == "gpt-5" and node["tier"] == "primary"
-    assert node["api_key"] == KEY and "api_key_env" not in node
+    assert node["api_key_env"] == "PENNA_KEY_OPENAI" and "api_key" not in node
+    assert f"PENNA_KEY_OPENAI={KEY}" in user_env_path().read_text(encoding="utf-8")
     o = out(app)
-    assert KEY not in o and "sk-***1234" in o and "已新增節點 openai" in o and "/model use openai" in o
+    assert KEY not in o and "PENNA_KEY_OPENAI" in o and "已新增節點 openai" in o and "/model use openai" in o
 
 
 @pytest.mark.usefixtures("fake_engine_nodes")
@@ -375,8 +380,9 @@ async def test_the_panel_can_change_an_existing_nodes_key(tmp_path):
     await dispatch("/model add", app)
     assert app.input_layer.panel.entries[7].label == "既有節點：box"
     node = _saved(tmp_path)["box"]
-    assert node["api_key"] == KEY and node["tier"] == "low" and node["model"] == "m"
-    assert KEY not in out(app)
+    assert node["api_key_env"] == "PENNA_KEY_BOX" and "api_key" not in node and node["tier"] == "low" and node["model"] == "m"
+    assert f"PENNA_KEY_BOX={KEY}" in user_env_path().read_text(encoding="utf-8")
+    assert KEY not in out(app) and KEY not in settings_path_for_scope("user", tmp_path).read_text(encoding="utf-8")
 
 
 @pytest.mark.usefixtures("fake_engine_nodes")
@@ -420,7 +426,7 @@ async def _drive_add(send, layer: _Router, app) -> None:
     await until(lambda: panel.field.text == KEY)
     send(ENTER)
     await until(lambda: not panel.editing)
-    send(DOWN + DOWN)                                                  # context_tokens → [確認儲存]
+    send(DOWN * 3)                                                     # context_tokens → scope → [確認儲存]
     await until(lambda: panel.current_row() == ("action", SAVE))
     send(ENTER)
     await asyncio.wait_for(task, 10)
@@ -436,7 +442,7 @@ async def test_full_screen_model_add_with_real_keys(tmp_path):
         app.input_layer = layer
         await _drive_add(h.keys, layer, app)
         node = _saved(tmp_path)["claude"]
-        assert node["api_key"] == KEY and node["provider"] == "anthropic"
+        assert node["api_key_env"] == "PENNA_KEY_CLAUDE" and "api_key" not in node and node["provider"] == "anthropic"
         assert KEY not in term.tap.getvalue() and KEY not in out(app)
 
 
@@ -450,7 +456,8 @@ async def test_inline_tty_model_add_with_real_keys(tmp_path):
         layer = _Router(router)
         app.input_layer = layer
         await _drive_add(pipe.send_text, layer, app)
-        assert _saved(tmp_path)["claude"]["api_key"] == KEY
+        assert _saved(tmp_path)["claude"]["api_key_env"] == "PENNA_KEY_CLAUDE"
+        assert f"PENNA_KEY_CLAUDE={KEY}" in user_env_path().read_text(encoding="utf-8")
         assert KEY not in term.tap.getvalue() and KEY not in out(app)
 
 

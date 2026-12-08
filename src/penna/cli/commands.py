@@ -13,11 +13,12 @@ from rich.console import Console, Group
 from rich.text import Text
 
 from ..config.defaults import CONSTANTS, constant, int_constant, set_constant_overrides
-from ..config.sources import (JSON_SOURCES, Resolved, SourceInputs, describe, shadow_summary, short_label,
-                              visible_shadowed, written_value_notice)
+from ..config.sources import (JSON_SOURCES, Resolved, SourceInputs, describe, scoped_value_notice, shadow_summary,
+                              short_label, visible_shadowed, written_value_notice)
 from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
-                              USER_SCOPE_KEYS, Config, compaction_for, config_value, mask_api_key, mask_url_password,
-                              parse_token_count, profile_guards, project_dir, resolve_config_settings, valid_env_name)
+                              USER_SCOPE_KEYS, Config, activate_user_env_var, compaction_for, config_value, mask_api_key,
+                              mask_url_password, node_key_env_name, parse_token_count, profile_guards, project_dir,
+                              resolve_config_settings, set_user_env_var, valid_env_name)
 from ..context.settings import SCOPES, load_settings, reset_setting, save_setting, settings_path_for_scope
 from ..context.user_file import slot_for_setting
 from ..model.repetition import RepetitionConfig
@@ -668,7 +669,8 @@ async def _reprobe_node(app: App, model: Any) -> None:
 
 _MODEL_ADD_USAGE = ("用法：/model add <節點名稱> <位址> [模型名稱] [primary|fast|low] "
                     "[--provider openai|anthropic|gemini|codex] [--key-env 環境變數名稱 | --api-key 金鑰] [--ctx 視窗tokens] "
-                    "[--engine 引擎] [--timeout 秒]\n"
+                    "[--engine 引擎] [--timeout 秒] [--scope user|project|local]\n"
+                    "寫入哪一層：預設 user（~/.penna/settings.json，每個專案都用得到）；project 是專案共用的設定，local 只在這台機器的這個專案。\n"
                     "互動模式下只打 /model add（不帶參數）會一步步問。\n"
                     "本機範例：\n"
                     "  Ollama：/model add ollama http://127.0.0.1:11434/v1 qwen2.5-coder:32b\n"
@@ -679,7 +681,7 @@ _MODEL_ADD_USAGE = ("用法：/model add <節點名稱> <位址> [模型名稱] 
                     "  Gemini：/model add gemini - gemini-2.5-pro --provider gemini --key-env GEMINI_API_KEY\n"
                     "  OpenAI：/model add openai - gpt-5 --provider codex --key-env OPENAI_API_KEY\n"
                     "API key 建議放在環境變數，用 --key-env 指給節點（設定檔只記變數名稱）；"
-                    "也可以用 --api-key 直接給金鑰，它會寫進本機設定檔 .penna/settings.local.json，畫面上只顯示遮罩。"
+                    "也可以用 --api-key 直接給金鑰，它只會寫進 ~/.penna/.env 的 PENNA_KEY_<節點名稱>，設定檔只記變數名稱，畫面上只顯示遮罩。"
                     "雲端 provider 兩個都沒給時讀它慣用的變數，例如 ANTHROPIC_API_KEY。")
 _valid_env_name = valid_env_name
 _parse_tokens = parse_token_count
@@ -739,7 +741,7 @@ def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
                 return [], {}, "--timeout 要填大於 0 的秒數（例如 120）。"
             opts[key] = seconds
     if "api_key" in opts and "api_key_env" in opts:
-        return [], {}, "--api-key 和 --key-env 只能擇一：金鑰直接寫進設定檔，或從環境變數讀。"
+        return [], {}, "--api-key 和 --key-env 只能擇一：金鑰直接給（寫進 ~/.penna/.env），或從你指定的環境變數讀。"
     return positional, opts, ""
 
 
@@ -781,7 +783,8 @@ def _print_model_table(app: App) -> None:
     c.print(Text("用法：/model <節點或模型> | /model use <節點或模型> | /model test [節點] | "
                  "/model add（互動模式不帶參數會一步步問）| /model add <名稱> <位址> [模型] [層級] "
                  "[--provider openai|anthropic|gemini|codex] [--key-env 變數 | --api-key 金鑰] [--ctx N] [--engine 名稱] "
-                 "[--timeout 秒] | /model remove <節點> | /model route <角色> <節點>", style="dim"))
+                 "[--timeout 秒] | /model remove <節點> | /model route <角色> <節點>（add、remove、route 可加 "
+                 "--scope user|project|local，預設 user）", style="dim"))
 
 
 async def _probe_nodes(app: App, names: list[str]) -> Result:
@@ -810,12 +813,91 @@ async def _probe_nodes(app: App, names: list[str]) -> Result:
     return Result()
 
 
-async def _register_node(app: App, path: Path, ncfg: Any) -> None:
-    """指令列與引導式 /model add 共用：加進模型池、重新綁定用到它的角色、寫進本機設定檔、印出確認並重新探測。"""
+MODEL_SCOPE_DEFAULT = "user"        # Q7：/model add|remove|route 與舊的 /settings ip|api-key|model 預設寫進 User Scope
+
+
+def _scope_path(app: App, scope: str) -> Path:
+    """The settings file of a scope. Local follows the file the permission system was started with."""
+    if scope == "local":
+        local = getattr(getattr(app.agent.services, "permissions", None), "local_settings", None)
+        if local:
+            return Path(local)
+    return settings_path_for_scope(scope, app.agent.scope.workdir)
+
+
+def _scope_layers(app: App, attr: str, name: str) -> dict[str, Any]:
+    """What each JSON layer holds right now for one node (`node_layers`) or one role's route (`routing_layers`)."""
+    settings = load_settings(app.agent.scope.workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False)))
+    return dict(getattr(settings, attr).get(name, {}))
+
+
+def _node_summary(entry: Any) -> str:
+    if not isinstance(entry, dict):
+        return str(entry)
+    return str(entry.get("model") or entry.get("base_url") or entry.get("provider") or "(未指定)")
+
+
+def _node_shadow(app: App, name: str, scope: str, entry: dict[str, Any]) -> str:
+    """Why a node written to `scope` is not the one in force (empty when it is): the resolver's sentence."""
+    layers = _scope_layers(app, "node_layers", name)
+    layers[scope] = entry
+    return scoped_value_notice(f"models.nodes.{name}", layers, scope, _node_summary)
+
+
+def _node_still_defined(app: App, name: str, scope: str) -> str:
+    """The highest scope other than `scope` that still defines node `name` ("" when none does)."""
+    others = [s for s in _scope_layers(app, "node_layers", name) if s != scope]
+    return max(others, key=SCOPES.index) if others else ""
+
+
+def _route_shadow(app: App, role: str, scope: str, node: str) -> str:
+    layers = _scope_layers(app, "routing_layers", role)
+    layers[scope] = node
+    return scoped_value_notice(f"models.routing.{role}", layers, scope)
+
+
+def _store_node_key(app: App, ncfg: Any) -> tuple[Any, str, str]:
+    """Q21: a key given as text goes to ~/.penna/.env as PENNA_KEY_<NODE> and the node keeps only `api_key_env`.
+    Returns (node config without the key, error text, note text). The key is never printed; the session sees it at once."""
+    secret = (ncfg.api_key or "").strip()
+    if not mask_api_key(secret):
+        return ncfg, "", ""
+    env_name = node_key_env_name(ncfg.name)
+    try:
+        set_user_env_var(env_name, secret)
+    except ValueError as e:
+        return ncfg, f"沒有新增節點：{e}", ""
+    except OSError as e:
+        return ncfg, f"沒有新增節點：金鑰寫不進 ~/.penna/.env（{e.strerror or type(e).__name__}）", ""
+    note = "" if activate_user_env_var(env_name, secret) else (
+        f"但行程裡已經有真實的環境變數 {env_name}，它優先於 ~/.penna/.env 的這一行；這次對話用的是環境變數的值")
+    child_env = getattr(app.agent.services, "child_env", None)
+    if child_env is not None:
+        child_env.register_credential(secret)
+        child_env.dotenv_names.add(env_name)
+    return replace(ncfg, api_key="local", api_key_env=env_name), "", note
+
+
+async def _register_node(app: App, scope: str, ncfg: Any) -> None:
+    """指令列與引導式 /model add 共用：金鑰另存 ~/.penna/.env、寫進選定範圍的設定檔、加進模型池、重新綁定用到它的角色、
+    印出確認並重新探測。高一層的範圍已經有同名節點時，只寫檔並說明生效的是哪一份，這次對話的模型池不動。"""
     from ..context.settings import save_local_node
 
     pool, c = app.agent.services.model_pool, app.console
     nname = ncfg.name
+    path = _scope_path(app, scope)
+    ncfg, key_error, key_warning = _store_node_key(app, ncfg)
+    if key_error:
+        c.print(Text(key_error, style="red"), soft_wrap=True)
+        return
+    where = f"{scope}：{path}"
+    stored = ncfg.api_key_env == node_key_env_name(nname) and ncfg.api_key_env != ""
+    shadow = _node_shadow(app, nname, scope, ncfg.to_dict())
+    if shadow:
+        saved = save_local_node(path, nname, ncfg.to_dict())
+        head = f"已寫入 {where}" if saved else f"寫不進 {path}（設定檔格式異常）"
+        c.print(Text(f"{head}；{shadow}。這次對話沿用生效的那份，新設定下次啟動才換。", style="yellow"), soft_wrap=True)
+        return
     warned = len(pool.warnings)
     pool.add_node(ncfg)
     for warning in pool.warnings[warned:]:
@@ -825,15 +907,14 @@ async def _register_node(app: App, path: Path, ncfg: Any) -> None:
     if pool.role_node_name("classifier") == nname and app.agent.services.permissions.classifier is not None:
         app.agent.services.permissions.classifier.model = pool.for_role("classifier")
     saved = save_local_node(path, nname, pool.configs[nname].to_dict())
-    note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
+    note = f"（已寫入 {where}）" if saved else "（僅本次對話有效）"
+    key_note = ""
     if ncfg.api_key_env:
-        key_note = f"，API key 讀自環境變數 {ncfg.api_key_env}"
-    elif mask_api_key(ncfg.api_key):
-        key_note = f"，API key {mask_api_key(ncfg.api_key)}（寫在 {path.name}）"
-    else:
-        key_note = ""
+        key_note = f"，API key 讀自環境變數 {ncfg.api_key_env}" + ("（你給的金鑰存在 ~/.penna/.env）" if stored else "")
     shown = mask_url_password(pool.configs[nname].base_url or pool.models[nname].base_url)   # 雲端官方端點：設定是空的
     c.print(Text(f"已新增節點 {nname} → {shown} [{ncfg.tier}]{key_note} {note}", style="green"))
+    if key_warning:
+        c.print(Text(key_warning, style="yellow"), soft_wrap=True)
     await _reprobe_node(app, pool.models[nname])
 
 
@@ -868,7 +949,7 @@ def _drop_local_node(path: Path, name: str) -> bool:
     return True
 
 
-def _remove_node(app: App, path: Path, args: list[str]) -> Result:
+def _remove_node(app: App, scope: str, args: list[str]) -> Result:
     from ..model.pool import VALID_ROLES
 
     pool, c = app.agent.services.model_pool, app.console
@@ -884,13 +965,22 @@ def _remove_node(app: App, path: Path, args: list[str]) -> Result:
         why = "這是預設節點" if name == "default" else f"角色 {'、'.join(roles)} 正在用它"
         c.print(Text(f"沒有移除 {name}：{why}。先用 /model route <角色> <其他節點> 把角色換走。", style="yellow"))
         return Result(error=True)
+    path = _scope_path(app, scope)
+    dropped = _drop_local_node(path, name)
+    elsewhere = _node_still_defined(app, name, scope)
+    if elsewhere:
+        # 其他範圍還定義著這個節點：它仍然生效，不能從模型池拿掉（下次啟動也還在）
+        head = f"已從 {scope}：{path} 移除 {name}" if dropped else f"{scope} 範圍的設定檔裡沒有節點 {name}"
+        c.print(Text(f"{head}；但 {elsewhere} 範圍仍有同名節點，它還是生效的，沒有從這次對話拿掉。"
+                     f"要連它一起移除請加 --scope {elsewhere}（Penna 不會自己改動那個檔案）", style="yellow"), soft_wrap=True)
+        return Result()
     pool.configs.pop(name, None)
     pool.models.pop(name, None)
     pool.wire()
-    if _drop_local_node(path, name):
-        note = f"（已從 {path.name} 移除）"
+    if dropped:
+        note = f"（已從 {scope}：{path} 移除）"
     else:
-        note = "（本機設定檔裡沒有它；若寫在其他設定檔，下次啟動還會出現）"
+        note = f"（{scope} 範圍的設定檔裡沒有它；它不在其他範圍的設定檔，下次啟動不會出現）"
     c.print(Text(f"已移除節點 {name}{note}", style="green"))
     return Result()
 
@@ -1010,7 +1100,7 @@ async def _ask_window(app: App) -> int:
     raise _AddCancelled
 
 
-async def _guided_model_add(app: App, path: Path) -> None:
+async def _guided_model_add(app: App, scope: str) -> None:
     """不帶參數的 /model add：一步步問類型、名稱、位址、模型、層級，雲端再問金鑰的環境變數，最後問上下文視窗。
     預覽之後走和指令列同一條路新增（_register_node）。任何一步按 Esc 都會取消，什麼都不寫。"""
     from ..model.pool import ModelNodeConfig, node_base_url, provider_default
@@ -1051,7 +1141,7 @@ async def _guided_model_add(app: App, path: Path) -> None:
         for label, value in rows:
             c.print(Text(f"  {label}：{value}"), soft_wrap=True)
         confirm = await _ask_step(layer.ask_choice, f"確認新增？（{_ADD_KEYS_HINT}）",
-                                  [Choice("yes", "新增", f"寫入 {path.name}"), Choice("no", "取消", "什麼都不寫")],
+                                  [Choice("yes", "新增", f"寫入 {scope} 範圍"), Choice("no", "取消", "什麼都不寫")],
                                   default="yes")
         if confirm != "yes":
             raise _AddCancelled
@@ -1063,7 +1153,7 @@ async def _guided_model_add(app: App, path: Path) -> None:
         opts["api_key_env"] = key_env
     if window:
         opts["context_tokens"] = window
-    await _register_node(app, path, ModelNodeConfig(name=name, base_url=url, model=model, tier=tier, **opts))
+    await _register_node(app, scope, ModelNodeConfig(name=name, base_url=url, model=model, tier=tier, **opts))
     c.print(Text(f"要讓主模型改用這個節點：/model use {name}；指定給某個角色：/model route <角色> {name}", style="dim"))
 
 
@@ -1088,7 +1178,7 @@ def _model_entries(app: App) -> list[Any]:
     return entries
 
 
-async def _panel_model_add(app: App, path: Path) -> bool:
+async def _panel_model_add(app: App, scope: str) -> bool:
     """互動的 /model add：開新增模型的面板（全螢幕與行內 TTY 都可以）。開不了面板就回傳 False，改走逐步提問。"""
     from .model_panel import ModelAddPanel
 
@@ -1096,13 +1186,14 @@ async def _panel_model_add(app: App, path: Path) -> bool:
     if opener is None:
         return False
     c, pool = app.console, app.agent.services.model_pool
-    panel = ModelAddPanel(_model_entries(app), existing=set(pool.configs), target=path.name)
+    panel = ModelAddPanel(_model_entries(app), existing=set(pool.configs), scope=scope,
+                          targets={s: str(_scope_path(app, s)) for s in SCOPES})
     if not await opener(panel):
         return False
     if panel.result is None:
         c.print(Text("已取消新增模型", style="yellow"))
         return True
-    await _register_node(app, path, panel.result)
+    await _register_node(app, panel.scope, panel.result)
     name = panel.result.name
     c.print(Text(f"要讓主模型改用這個節點：/model use {name}；指定給某個角色：/model route <角色> {name}", style="dim"))
     return True
@@ -1112,14 +1203,21 @@ async def _panel_model_add(app: App, path: Path) -> bool:
 async def cmd_model(app: App, args: str) -> Result | None:
     from ..context.config import LOCAL_PROVIDER
     from ..model.pool import ModelNodeConfig, VALID_ROLES
-    from ..context.settings import local_settings_path, save_local_routing
+    from ..context.settings import save_local_routing
 
     raw = args.strip()
     pool = app.agent.services.model_pool
     c = app.console
-    path = app.agent.services.permissions.local_settings or local_settings_path(app.agent.scope.workdir)
     parts = raw.split()
     sub = parts[0].lower() if parts else ""
+    scope = MODEL_SCOPE_DEFAULT
+    if sub in ("add", "remove", "route"):           # Q7：寫檔的子指令可選範圍；use 只換這次對話，什麼都不寫
+        try:
+            words, scope = _parse_scope(" ".join(parts[1:]), MODEL_SCOPE_DEFAULT)
+        except ValueError as e:
+            c.print(Text(str(e), style="red"))
+            return Result(error=True)
+        parts = [parts[0], *words]
 
     if sub in ("", "list"):
         _print_model_table(app)
@@ -1131,8 +1229,8 @@ async def cmd_model(app: App, args: str) -> Result | None:
     if sub == "add":
         if len(parts) == 1:
             if _can_prompt(app):
-                if not await _panel_model_add(app, path):
-                    await _guided_model_add(app, path)
+                if not await _panel_model_add(app, scope):
+                    await _guided_model_add(app, scope)
             else:
                 c.print(Text(_MODEL_ADD_USAGE, style="yellow"))
             return Result()
@@ -1151,11 +1249,11 @@ async def cmd_model(app: App, args: str) -> Result | None:
             nurl = ""
         nmodel = positional[2] if len(positional) >= 3 else ""
         ntier = positional[3] if len(positional) >= 4 else "fast"
-        await _register_node(app, path, ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier, **opts))
+        await _register_node(app, scope, ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier, **opts))
         return Result()
 
     if sub == "remove":
-        return _remove_node(app, path, parts[1:])
+        return _remove_node(app, scope, parts[1:])
 
     if sub == "use":
         if len(parts) < 2:
@@ -1171,6 +1269,12 @@ async def cmd_model(app: App, args: str) -> Result | None:
         if target not in pool.models:
             c.print(Text(f"找不到節點 {target!r}；先用 /model add 新增", style="red"))
             return Result()
+        path = _scope_path(app, scope)
+        if shadow := _route_shadow(app, role, scope, target):
+            saved = save_local_routing(path, role, target)
+            head = f"已寫入 {scope}：{path}" if saved else f"寫不進 {path}（設定檔格式異常）"
+            c.print(Text(f"{head}；{shadow}。這次對話的分流沒有改，新設定下次啟動才換。", style="yellow"), soft_wrap=True)
+            return Result()
         node_name, new_model = pool.switch_role(role, target)
         if role in ("lead", "compact"):   # 背景摘要用的是這兩個角色的模型
             app.agent.discard_sidecar(f"/model route {role}")
@@ -1179,7 +1283,7 @@ async def cmd_model(app: App, args: str) -> Result | None:
         elif role == "classifier" and app.agent.services.permissions.classifier is not None:
             app.agent.services.permissions.classifier.model = new_model
         saved = save_local_routing(path, role, node_name)
-        note = f"（已寫入 {path.name}）" if saved else "（僅本次對話有效）"
+        note = f"（已寫入 {scope}：{path}）" if saved else "（僅本次對話有效）"
         c.print(Text(f"已將角色 {role} 分流至節點 {node_name}（{new_model.name or mask_url_password(new_model.base_url)}）{note}",
                      style="green"))
         await _reprobe_node(app, new_model)
@@ -1797,8 +1901,8 @@ def _apply_and_record(app: App, key: str, value: Any, scope: str, source: str) -
     return note
 
 
-def _parse_scope(rest: str) -> tuple[list[str], str]:
-    words, scope, it = [], "local", iter(rest.split())
+def _parse_scope(rest: str, default: str = "local") -> tuple[list[str], str]:
+    words, scope, it = [], default, iter(rest.split())
     for w in it:
         if w == "--scope":
             scope = next(it, "")
@@ -1886,6 +1990,23 @@ class ConfigChange:
     error: bool = False
     changed: bool = False
     value: Any = None
+    head: str = ""              # 寫入結果的前半句（「已寫入 user：<路徑>」之類），舊的 /settings 用它組自己的訊息
+    live: str = ""              # 套用到這次對話時的附註
+
+
+def _key_shadow(app: App, scope: str) -> str:
+    """After the main endpoint's key was saved (PENNA_KEY_DEFAULT in .env, named by `api_key_env`): why it is not the key
+    the next start uses. A --api-key flag or a literal key in any settings file wins over `api_key_env`; so does a real
+    environment variable of the same name over the .env line."""
+    from ..context.config import injected_env_names
+
+    name = node_key_env_name("default")
+    if name in os.environ and name not in injected_env_names():
+        return f"但環境變數 {name} 優先於 ~/.penna/.env 的那一行"
+    r = effective_sources(app)["api_key"]
+    if r.source == "flag" or (r.source in JSON_SOURCES and r.chosen):
+        return f"但{describe(r)}{'' if r.source in JSON_SOURCES else ' '}優先，下次啟動用的是它，不是剛存的金鑰"
+    return ""
 
 
 def change_config(app: App, key: str, raw: Any, scope: str = "local", source: str = "/config set") -> ConfigChange:
@@ -1898,17 +2019,26 @@ def change_config(app: App, key: str, raw: Any, scope: str = "local", source: st
     user_only = key in USER_SCOPE_KEYS
     if user_only:
         scope = "user"                  # 主題跟著使用者走：啟動時只讀使用者層
-    path = settings_path_for_scope(scope, workdir)
-    if not save_setting(key, value, scope, workdir):
+    path = _scope_path(app, scope)
+    try:
+        saved = save_setting(key, value, scope, workdir, path=path)
+    except ValueError as e:                     # 金鑰存不進 ~/.penna/.env（訊息不含金鑰）
+        return ConfigChange(str(e), "red", error=True)
+    if not saved:
         note = _apply_and_record(app, key, value, "session", source)
         return ConfigChange(f"{key} = {spec.format(value)}（設定檔格式異常，僅本次對話有效：{path}）{note}", "yellow",
-                            changed=True, value=value)
-    if not user_only and (blocked := written_value_notice(effective_sources(app)[key], scope,
-                                                          lambda _v: spec.format(live_config_value(app, key)))):
-        return ConfigChange(f"已寫入 {scope}：{path}；{blocked}", "yellow")
+                            changed=True, value=value, head=f"設定檔格式異常，僅本次對話有效：{path}", live=note)
+    if key == "api_key":
+        blocked = _key_shadow(app, scope)
+    else:
+        blocked = "" if user_only else written_value_notice(effective_sources(app)[key], scope,
+                                                             lambda _v: spec.format(live_config_value(app, key)))
+    if blocked:
+        return ConfigChange(f"已寫入 {scope}：{path}；{blocked}", "yellow", head=f"已寫入 {scope}：{path}")
     note = _apply_and_record(app, key, value, scope, source)
-    return ConfigChange(f"{key} = {spec.format(value)}（已寫入 {scope}：{path}）{note}", "green",
-                        changed=True, value=value)
+    where = f"已寫入 {scope}：{path}" + ("；金鑰存在 ~/.penna/.env（PENNA_KEY_DEFAULT）" if key == "api_key" else "")
+    return ConfigChange(f"{key} = {spec.format(value)}（{where}）{note}", "green",
+                        changed=True, value=value, head=where, live=note)
 
 
 def _config_set(app: App, rest: str) -> Result:
@@ -2089,10 +2219,8 @@ def run_config_subcommand(sub: str, rest: str, app: App) -> Result | None:
 @command("/settings", "[list|get|set|reset|reload] …",
          "開啟 Settings 頁，用方向鍵選設定、Enter 修改；也可用 list/get/set/reset/reload 子指令（別名 /config）", "config", aliases=("/config",))
 async def cmd_settings(app: App, args: str) -> Result | None:
-    from ..context.settings import local_settings_path, save_local_model_settings
-
     raw = args.strip()
-    path = app.agent.services.permissions.local_settings or local_settings_path(app.agent.scope.workdir)
+    path = _scope_path(app, MODEL_SCOPE_DEFAULT)
     if not raw and await open_settings(app, "Config"):
         return Result()
     if not raw:
@@ -2107,11 +2235,11 @@ async def cmd_settings(app: App, args: str) -> Result | None:
             ("模型", app.agent.scope.model.name or app.cfg.model or "(自動偵測)"),
             ("上下文視窗", f"{effective_window(app.agent, app.cfg):,} tokens"),
             ("分類器", clf_desc),
-            ("本機設定檔", str(path)),
+            ("寫入位置（預設 user）", str(path)),
         ]
         app.console.print(section(app.console, "模型與端點設定", kv_table(rows)))
-        app.console.print(Text("用法：/settings ip <主機:埠或網址> | /settings api-key <金鑰> | /settings model <名稱>",
-                               style="dim"))
+        app.console.print(Text("用法：/settings ip <主機:埠或網址> | /settings api-key <金鑰> | /settings model <名稱>"
+                               "（都可加 --scope user|project|local，預設 user；金鑰只寫進 ~/.penna/.env）", style="dim"))
         return _config_list(app)
 
     sub, _, val = raw.partition(" ")
@@ -2119,7 +2247,12 @@ async def cmd_settings(app: App, args: str) -> Result | None:
     handler = _CONFIG_SUBCOMMANDS.get(sub_l)
     if handler is not None:
         return handler(app, val)
-    val = val.strip()
+    try:
+        words, scope = _parse_scope(val, MODEL_SCOPE_DEFAULT)
+    except ValueError as e:
+        app.console.print(Text(str(e), style="red"))
+        return Result(error=True)
+    val = " ".join(words).strip()
     if not val:
         app.console.print(Text(f"請提供 {sub} 的值，例如：/settings ip 127.0.0.1:8080", style="yellow"))
         return Result(error=True)
@@ -2127,18 +2260,15 @@ async def cmd_settings(app: App, args: str) -> Result | None:
     if key is None:
         app.console.print(Text(f"未知設定項目 {sub}；支援 ip、api-key、model，或 /config set <鍵> <值>", style="red"))
         return Result(error=True)
-    value = CONFIG_SPECS[key].coerce(val)
-    old = live_config_value(app, key)
-    live = apply_config(app, key, value)
-    saved = save_local_model_settings(path, **{key: value})
-    record_setting(app, "local" if saved else "session", key, old, value, "/settings")
-    remember_applied(app, key, value)
-    note = f"（已寫入 {path.name}）" if saved else "（設定檔格式異常，僅本次對話有效）"
-    shown = CONFIG_SPECS[key].format(value)
-    if live:
-        app.console.print(Text(f"{key} = {shown} {note}{live}", style="yellow"), soft_wrap=True)
+    ch = change_config(app, key, val, scope, "/settings")
+    if not ch.changed:                      # 值不合格、金鑰存不進 .env，或高一層的來源優先（只寫了檔）
+        app.console.print(Text(ch.message, style=ch.style), soft_wrap=True)
+        return Result(error=ch.error)
+    shown = CONFIG_SPECS[key].format(ch.value)
+    if ch.live:
+        app.console.print(Text(f"{key} = {shown} （{ch.head}）{ch.live}", style="yellow"), soft_wrap=True)
         return None
-    app.console.print(Text(f"{_LEGACY_MESSAGES[key].format(shown)} {note}", style="green"))
+    app.console.print(Text(f"{_LEGACY_MESSAGES[key].format(shown)} （{ch.head}）", style="green"), soft_wrap=True)
 
 
 @command("/trust", "[add|remove]", "檢視或管理本專案資料夾的信任狀態（使用者層的 trust.json）", "perm")

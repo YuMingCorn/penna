@@ -10,7 +10,7 @@ from prompt_toolkit.document import Document
 
 from penna.cli.commands import dispatch
 from penna.cli.completion import make_completer
-from penna.context.settings import local_settings_path
+from penna.context.settings import settings_path_for_scope
 
 from .test_node_config import fake_engine_nodes, isolated, make_app, out  # noqa: F401
 
@@ -40,7 +40,7 @@ class ScriptedLayer:
 
 
 def _saved(tmp_path: Path) -> dict:
-    p = local_settings_path(tmp_path)
+    p = settings_path_for_scope("user", tmp_path)
     if not p.is_file():
         return {}
     return json.loads(p.read_text(encoding="utf-8")).get("models", {}).get("nodes", {})

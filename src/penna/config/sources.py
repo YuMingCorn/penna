@@ -216,3 +216,10 @@ def written_value_notice(resolved: Resolved, written: str, fmt: Callable[[Any], 
         return ""
     who = describe(resolved)
     return f"但 {who}優先，目前值維持 {fmt(resolved.value)}" if resolved.source in JSON_SOURCES         else f"但 {who} 優先，目前值維持 {fmt(resolved.value)}"
+
+
+def scoped_value_notice(key: str, by_scope: Mapping[str, Any], written: str, fmt: Callable[[Any], str] = str) -> str:
+    """`written_value_notice` for a value only the three JSON layers can carry (a model node, a role's route): `by_scope`
+    is what each layer holds for `key` right now, the just-written one included. Same resolver, same sentence."""
+    candidates = [Candidate("default", None)] + [Candidate(s, v) for s, v in by_scope.items() if s in JSON_SOURCES]
+    return written_value_notice(resolve(key, candidates), written, fmt)

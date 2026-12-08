@@ -12,7 +12,7 @@ from ..permission.modes import MODE_ALIASES, UNPROMPTED_MODES
 from ..permission.rules import parse_rule
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
-from .config import CONFIG_SPECS, mask_url_password, penna_home, project_dir
+from .config import CONFIG_SPECS, mask_api_key, mask_url_password, node_key_env_name, penna_home, project_dir, set_user_env_var
 from .user_file import (Baseline, builtin_defaults, constant_names, generated_slots, read_baseline, read_json, record_explicit,
                         record_generated, setting_keys, slot_for_setting, slot_value, update_baseline)
 
@@ -78,6 +78,8 @@ class Settings:
     constant_scopes: dict[str, str] = field(default_factory=dict)           # 每個覆寫值來自哪一層
     layers: dict[str, dict[str, Any]] = field(default_factory=dict)         # 每一層自己寫的設定值（設定鍵 → 值），供來源解析
     generated: frozenset[str] = frozenset()                                 # User 檔裡仍是自動產生預設值的欄位（block.name），見 user_file
+    node_layers: dict[str, dict[str, Any]] = field(default_factory=dict)    # 節點名稱 → {範圍: 該範圍寫的節點設定}；最高範圍的那份生效
+    routing_layers: dict[str, dict[str, str]] = field(default_factory=dict)  # 角色 → {範圍: 該範圍分流到的節點}
 
     def generated_settings(self) -> frozenset[str]:
         """The /config keys whose User Scope value is a Generated Default (the resolver reads them as the default)."""
@@ -243,11 +245,13 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
         for nname, ncfg in raw_nodes.items():
             if isinstance(ncfg, dict):
                 s.nodes[str(nname).strip()] = dict(ncfg)
+                s.node_layers.setdefault(str(nname).strip(), {})[scope] = dict(ncfg)
     raw_routing = models_block.get("routing")
     if isinstance(raw_routing, dict):
         for rname, target in raw_routing.items():
             if str(target or "").strip():
                 s.routing[str(rname).strip()] = str(target).strip()
+                s.routing_layers.setdefault(str(rname).strip(), {})[scope] = str(target).strip()
     raw_sampling = models_block.get("sampling")
     if isinstance(raw_sampling, dict):
         for rname, params in raw_sampling.items():
@@ -515,7 +519,7 @@ def add_local_allow(path: Path, rules: list[str]) -> bool:
     return _write_local_json(path, _mutate)
 
 
-def save_local_model_settings(path: Path, *, base_url: str | None = None, api_key: str | None = None,
+def save_local_model_settings(path: Path, *, base_url: str | None = None,
                               model: str | None = None, context_tokens: int | None = None,
                               provider: str | None = None, after: Callable[[], None] | None = None) -> bool:
     from ..context.config import normalize_base_url
@@ -529,9 +533,6 @@ def save_local_model_settings(path: Path, *, base_url: str | None = None, api_ke
         if base_url is not None:
             block["base_url"] = normalize_base_url(base_url)
             changed.append("base_url")
-        if api_key is not None:
-            block["api_key"] = api_key.strip()
-            changed.append("api_key")
         if model is not None:
             block["name"] = model.strip()
             changed.append("model")
@@ -552,6 +553,11 @@ def save_local_model_settings(path: Path, *, base_url: str | None = None, api_ke
 
 
 def save_local_node(path: Path, name: str, node_dict: dict[str, Any]) -> bool:
+    """Write one node into `models.nodes`. A node never carries its key: a literal `api_key` is refused (ValueError,
+    without the value); the key goes to ~/.penna/.env and the node holds `api_key_env` (Q21)."""
+    if mask_api_key(str(node_dict.get("api_key") or node_dict.get("apiKey") or "")):
+        raise ValueError(f"節點 {name} 帶著金鑰本身；金鑰只能放在 ~/.penna/.env，節點只記 api_key_env")
+
     def _mutate(data: dict[str, Any]) -> bool:
         _dict_block(_dict_block(data, "models"), "nodes")[name.strip()] = dict(node_dict)
         return True
@@ -565,13 +571,50 @@ def save_local_routing(path: Path, role: str, node_name: str) -> bool:
     return _write_local_json(path, _mutate)
 
 
+DEFAULT_NODE = "default"
+_LITERAL_KEY_NAMES = ("api_key", "apiKey")
+
+
+def save_endpoint_key(path: Path, key: str, home: Path | None = None) -> bool:
+    """The key of the main endpoint (`/config set api_key`, `/settings api-key`): into ~/.penna/.env as
+    PENNA_KEY_DEFAULT, and `models.nodes.default.api_key_env` in `path` names it. A literal key an older version left in
+    the same file is removed, since it would outrank `api_key_env`. ValueError (no value in the text) when .env cannot
+    hold the key; False when `path` could not be written."""
+    if not key.strip():
+        raise ValueError("金鑰不可以是空的；要移除請用 /config reset api_key")
+    env_name = node_key_env_name(DEFAULT_NODE)
+    try:
+        set_user_env_var(env_name, key, home)
+    except OSError:
+        return False
+
+    def _mutate(data: dict[str, Any]) -> bool:
+        node = _dict_block(_dict_block(data, "models"), "nodes")
+        entry = node.get(DEFAULT_NODE)
+        if not isinstance(entry, dict):
+            entry = {}
+            node[DEFAULT_NODE] = entry
+        entry["api_key_env"] = env_name
+        for holder in (data.get("model"), data.get("config"), entry):
+            if isinstance(holder, dict):
+                for name in _LITERAL_KEY_NAMES:
+                    holder.pop(name, None)
+        if data.get("config") == {}:
+            del data["config"]
+        return True
+    return _write_local_json(path, _mutate)
+
+
 def save_setting(key: str, value: Any, scope: Scope = "local", workdir: Path | None = None,
-                 home: Path | None = None) -> bool:
+                 home: Path | None = None, path: Path | None = None) -> bool:
+    """Write one setting into the file of `scope` (`path` names that file when it is not the standard one)."""
     spec = CONFIG_SPECS.get(key)
     if spec is None:
         raise KeyError(key)
     val = spec.coerce(value)
-    path = settings_path_for_scope(scope, workdir if workdir is not None else Path.cwd(), home)
+    path = path or settings_path_for_scope(scope, workdir if workdir is not None else Path.cwd(), home)
+    if key == "api_key":
+        return save_endpoint_key(path, str(val), home)          # 金鑰不進任何 JSON（Q21）
     slot = slot_for_setting(key) if scope == "user" else None
     after = (lambda: record_explicit(path.parent, [slot.id])) if slot is not None else None   # 你選的值，升級時不動
     if key in _MODEL_BLOCK_KEYS:
@@ -620,6 +663,13 @@ def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
             _pop(data.get("config"), (key,))            # 手寫在 config 區塊的同名鍵啟動時也會生效
             if data.get("config") == {}:
                 del data["config"]
+            if key == "api_key":                        # 主端點的金鑰記在 default 節點的 api_key_env（見 save_endpoint_key）
+                models = data.get("models")
+                nodes = models.get("nodes") if isinstance(models, dict) else None
+                entry = nodes.get(DEFAULT_NODE) if isinstance(nodes, dict) else None
+                _pop(entry, ("api_key_env",))
+                if isinstance(nodes, dict) and entry == {}:
+                    del nodes[DEFAULT_NODE]
         elif key == "permission_mode":
             _pop(data.get("permissions"), ("defaultMode",))
             _pop(data.get("config"), (key,))            # 手寫在 config 區塊的 permission_mode 也會生效

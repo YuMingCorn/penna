@@ -12,7 +12,11 @@ from ..config.defaults import float_constant, int_constant
 from ..config.sources import (ENV_SOURCES, JSON_SOURCES, DotenvFile, Resolved, SettingDef, SourceInputs,
                               resolve_settings)
 from ..permission.modes import normalize_mode
+from ..utils.file_lock import file_lock
+from ..utils.file_lock import file_lock
 from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
+from ..utils.temp_files import sibling_temp
+from ..utils.temp_files import sibling_temp
 from ..utils.redact import redact_secrets
 
 if TYPE_CHECKING:
@@ -207,6 +211,50 @@ def init_user_env(api_key: str = "") -> tuple[Path, bool]:
     return path, True
 
 
+NODE_KEY_ENV_PREFIX = "PENNA_KEY_"
+USER_ENV_LOCK_SECONDS = 10
+
+
+def node_key_env_name(node: str) -> str:
+    """The variable a node's key lives in: PENNA_KEY_ plus the node name in upper case, anything but A-Z0-9_ turned into _."""
+    return NODE_KEY_ENV_PREFIX + re.sub(r"[^A-Z0-9_]", "_", node.strip().upper())
+
+
+def set_user_env_var(name: str, value: str, home: Path | None = None) -> Path:
+    """Set one variable in ~/.penna/.env (Q21: a secret lives only in a Dotenv Source). The write is atomic and takes
+    the file lock; every other line, comment and the line ending stay as they were; a missing file is created private
+    with the header. Raises ValueError (never quoting the value) for a bad name or a value the file cannot hold."""
+    if not _ENV_NAME.fullmatch(name):
+        raise ValueError(f"環境變數名稱 {name!r} 不合格")
+    line = dotenv_line(name, value.strip())
+    path = penna_home(home) / ".env"
+    path.parent.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIR_MODE)
+    with file_lock(path.with_name(".env.lock"), USER_ENV_LOCK_SECONDS):
+        text = path.read_bytes().decode("utf-8-sig") if path.is_file() else USER_ENV_HEADER
+        eol = "\r\n" if "\r\n" in text else "\n"
+        mine = re.compile(rf"\s*(?:export\s+)?{re.escape(name)}\s*=")
+        out: list[str] = []
+        done = False
+        for old in text.splitlines(keepends=True):
+            if not mine.match(old):
+                out.append(old)
+            elif not done:
+                out.append(line.rstrip("\n") + eol)       # 第一處換成新值，同名的其餘行拿掉（dotenv 以最後一行為準）
+                done = True
+        if not done:
+            if out and not out[-1].endswith(("\n", "\r")):
+                out[-1] += eol
+            out.append(line.rstrip("\n") + eol)
+        tmp = sibling_temp(path.parent, ".tmp")
+        try:
+            tmp.write_bytes("".join(out).encode("utf-8"))
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    return path
+
+
 def user_dotenv_file() -> DotenvFile | None:
     """~/.penna/.env as a Setting Source (every name it sets), or None when there is no such file."""
     path = user_env_path()
@@ -269,6 +317,17 @@ def _load_project_env(path: str) -> frozenset[str]:
 
 
 _INJECTED_ENV: dict[str, str] = {}      # load_env 從 .env 檔複製進 os.environ 的名稱與值（行程內的紀錄）
+
+
+def activate_user_env_var(name: str, value: str) -> bool:
+    """Make a variable just written to ~/.penna/.env visible in this session, recorded as copied from a .env file (as
+    `load_env` would at startup). False, and nothing changed, when a real environment variable of that name exists:
+    it outranks the .env line, and the caller says so."""
+    if name in os.environ and name not in injected_env_names():
+        return False
+    os.environ[name] = value.strip()
+    _INJECTED_ENV[name] = value.strip()
+    return True
 
 
 def injected_env_names() -> set[str]:

@@ -36,3 +36,17 @@ def _no_dotenv_names_carried_between_tests(monkeypatch):
     測試之間不共用這份紀錄，免得上一個測試載入的 .env 值，讓下一個測試設的同名同值環境變數被當成 .env 的。"""
     from penna.context import config
     monkeypatch.setattr(config, "_INJECTED_ENV", {})
+
+
+@pytest.fixture(autouse=True)
+def _no_node_key_variables_carried_between_tests():
+    """/model add --api-key 把金鑰寫進 ~/.penna/.env 的 PENNA_KEY_<節點>，並同時放進這個行程的環境變數，讓這次對話馬上用得到。
+    測試結束時把這類變數還原，下一個測試不會看到上一個測試的金鑰。"""
+    import os
+    before = {k: v for k, v in os.environ.items() if k.startswith("PENNA_KEY_")}
+    yield
+    for name in [k for k in os.environ if k.startswith("PENNA_KEY_")]:
+        if name not in before:
+            del os.environ[name]
+        else:
+            os.environ[name] = before[name]

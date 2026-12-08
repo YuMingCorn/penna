@@ -25,8 +25,10 @@ CTX_PRESETS = (("auto", 0), ("32k", 32 * 1024), ("64k", 64 * 1024), ("128k", 128
                ("1M", 1024 * 1024))
 CTX_CUSTOM = "custom"
 CTX_LABELS = (*(label for label, _ in CTX_PRESETS), CTX_CUSTOM)
+SCOPE_ROW = "scope"
+SCOPES = ("user", "project", "local")
 CHOICES: dict[str, tuple[str, ...]] = {"provider": PROVIDER_NAMES, "tier": TIERS, "auth_mode": AUTH_MODES,
-                                       "context_tokens": CTX_LABELS}
+                                       "context_tokens": CTX_LABELS, SCOPE_ROW: SCOPES}
 TEXT_KEYS = ("name", "base_url", "model", "api_key_env", "api_key")
 SAVE = "[確認儲存]"
 SECRET_DOT = "•"
@@ -40,9 +42,10 @@ PARAM_HELP = {
     "base_url": "服務位址；雲端留空就用官方端點",
     "model": "模型名稱；留空時本機自動偵測，雲端用供應商的預設模型",
     "tier": "層級：primary 主模型、fast 快速模型、low 輕量備用",
-    "auth_mode": "金鑰來源：env 從環境變數讀（建議）、api_key 直接寫進本機設定檔、none 不需要金鑰",
+    SCOPE_ROW: "寫入哪一層：user 是 ~/.penna/settings.json（每個專案都用得到，預設）；project 是專案共用；local 只在這台機器的這個專案",
+    "auth_mode": "金鑰來源：env 從環境變數讀（建議）、api_key 直接給金鑰（只存進 ~/.penna/.env，設定檔只記變數名稱）、none 不需要金鑰",
     "api_key_env": "放金鑰的環境變數名稱（例如 OPENAI_API_KEY），不是金鑰本身",
-    "api_key": "金鑰本身；會寫進本機設定檔 .penna/settings.local.json，畫面上只顯示遮罩",
+    "api_key": "金鑰本身；只會存進 ~/.penna/.env 的 PENNA_KEY_<節點名稱>，不進任何設定檔，畫面上只顯示遮罩",
     "context_tokens": "上下文視窗：auto 自動偵測；custom 按 Enter 輸入 tokens 數（例如 200k）",
     SAVE: "按 Enter 或 Ctrl+S 新增這個節點；同名的節點會被取代",
 }
@@ -111,7 +114,7 @@ def _key_envs(provider: str) -> tuple[str, ...]:
 
 class ModelAddPanel:
     def __init__(self, entries: list[ModelEntry], *, existing: set[str] | frozenset[str] = frozenset(),
-                 target: str = "settings.local.json") -> None:
+                 target: str = "settings.local.json", scope: str = "", targets: dict[str, str] | None = None) -> None:
         from prompt_toolkit.buffer import Buffer
 
         if not entries:
@@ -119,6 +122,8 @@ class ModelAddPanel:
         self.entries = entries
         self.existing = set(existing)
         self.target = target
+        self.scope = scope                  # 空字串＝面板不提供選範圍（舊的呼叫方式）；否則 scope 列可以在 user、project、local 之間切
+        self.targets = dict(targets or {})
         self.selected = 0
         self.cursor = 0
         self.editing = False
@@ -138,9 +143,16 @@ class ModelAddPanel:
             self._drafts[self.selected] = replace(self.entries[self.selected].draft)
         return self._drafts[self.selected]
 
+    def keys(self) -> list[str]:
+        """參數列：有選範圍時，最後一列（確認儲存之前）是寫入的範圍（整個面板共用，不隨選的模型變）。"""
+        return param_keys(self.draft) + ([SCOPE_ROW] if self.scope else [])
+
+    def current(self, key: str) -> str:
+        return self.scope if key == SCOPE_ROW else ctx_label(self.draft) if key == "context_tokens" else getattr(self.draft, key)
+
     def rows(self) -> list[tuple[str, Any]]:
         """("model", 第幾個模型)、("param", 參數名稱)、("action", SAVE)。"""
-        return ([("model", i) for i in range(len(self.entries))] + [("param", k) for k in param_keys(self.draft)]
+        return ([("model", i) for i in range(len(self.entries))] + [("param", k) for k in self.keys()]
                 + [("action", SAVE)])
 
     def current_row(self) -> tuple[str, Any]:
@@ -201,9 +213,11 @@ class ModelAddPanel:
             return
         d = self.draft
         options = CHOICES[key]
-        now = ctx_label(d) if key == "context_tokens" else getattr(d, key)
+        now = self.current(key)
         value = options[(options.index(now) + delta) % len(options)] if now in options else options[0]
-        if key == "context_tokens":
+        if key == SCOPE_ROW:
+            self.scope = value
+        elif key == "context_tokens":
             d.custom_ctx = value == CTX_CUSTOM
             if not d.custom_ctx:
                 d.context_tokens = dict(CTX_PRESETS)[value]
@@ -326,8 +340,9 @@ class ModelAddPanel:
         width, height = max(40, width), max(10, height)
         accent = current_theme().accent
         body_h = height - 4
+        target = self.targets.get(self.scope, self.target) if self.scope else self.target
         title: Fragments = [(f"bold fg:{accent}", " 新增模型節點 "),
-                            (DIM, f" 儲存時才寫入 {self.target}；Esc 取消，什麼都不寫")]
+                            (DIM, f" 儲存時才寫入 {self.scope + '：' if self.scope else ''}{target}；Esc 取消，什麼都不寫")]
         body, cursor_line = self._body(width)
         top = min(max(self._top, cursor_line - body_h + 1), max(0, cursor_line - 1))
         self._top = top = max(0, min(top, max(0, len(body) - body_h)))
@@ -361,7 +376,7 @@ class ModelAddPanel:
         lines.append([])
         lines.append([(DIM, f" 參數 · {self.entries[self.selected].label}")])
         d = self.draft
-        keys = param_keys(d)
+        keys = self.keys()
         key_w = max(get_cwidth(k) for k in keys) + 2
         value_w = max(8, width - 2 - key_w)
         base = len(self.entries)
@@ -401,7 +416,7 @@ class ModelAddPanel:
 
     def _choices(self, key: str, width: int, on: bool) -> Fragments:
         d = self.draft
-        now = ctx_label(d) if key == "context_tokens" else getattr(d, key)
+        now = self.current(key)
         accent = current_theme().accent
         out: Fragments = []
         used = 0

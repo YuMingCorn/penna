@@ -50,7 +50,7 @@ def test_settings_edge_cases(tmp_path: Path):
 
     # Non-dict model / models entries normalized on write
     local.write_text(json.dumps({"model": "old-str", "models": "not-a-dict"}), encoding="utf-8")
-    assert save_local_model_settings(local, base_url="http://127.0.0.1:8080", api_key="k", model="m", context_tokens=32768)
+    assert save_local_model_settings(local, base_url="http://127.0.0.1:8080", model="m", context_tokens=32768)
     assert save_local_node(local, "n1", {"base_url": "http://127.0.0.1:11434/v1"})
     assert save_local_routing(local, "compact", "n1")
     data = json.loads(local.read_text(encoding="utf-8"))
