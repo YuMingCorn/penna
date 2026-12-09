@@ -31,6 +31,7 @@ from .bash_policy import (
     command_index,
     exact_only,
     exact_rule_spec,
+    file_targets,
     is_read_only_bash,
     known_test_command,
     plain_test_args,
@@ -70,6 +71,9 @@ def mode_table() -> str:
 
 
 READ_PROBE = Tool("Read", "", {}, run=None, kind="read", read_only=True, path_arg="file_path")
+# Bash 的檔案指令與重新導向目標拿去比對 deny 規則時，充當被寫入的檔案：EDIT_PROBE 比對 Edit(...) 規則，WRITE_PROBE 比對 Write(...) 規則
+EDIT_PROBE = Tool("Edit", "", {}, run=None, kind="edit", path_arg="file_path")
+WRITE_PROBE = Tool("Write", "", {}, run=None, kind="edit", path_arg="file_path")
 
 
 @dataclass
@@ -733,6 +737,12 @@ def _match_views(command: str, depth: int, finds: bool) -> CommandViews:
     return CommandViews(tuple(dict.fromkeys(views)), opaque)
 
 
+def _raw_fragments(command: str) -> list[str]:
+    """指令照 _FINE_SPLIT 切開、引號原樣保留的段落（安全的 quoted heredoc 內文已去掉）。"""
+    source = _strip_safe_quoted_heredocs(command) or command
+    return [f for f in (part.strip() for part in _FINE_SPLIT.split(source)) if f]
+
+
 @dataclass(frozen=True)
 class CheckScope:
     mode: str
@@ -961,12 +971,40 @@ class PermissionEngine:
                                              or _bash_touches_config_dir(str(args.get("command", "")), at.workdir,
                                                                          at.resolved))))
 
+    def _bash_file_deny(self, at: CheckScope, command: str) -> Decision | None:
+        """Read、Edit、Write 的 deny 規則也約束 Bash（Q17）：認得的檔案指令（cat、head、tail、sed、tee 這類）的運算元，
+        和 > >> < 的重新導向目標，拿去比對規則。盡力而為，不是安全邊界：只看指令文字（見 bash_policy.file_targets）。"""
+        probes = [p for p in (READ_PROBE, EDIT_PROBE, WRITE_PROBE) if any(self._rule_applies(r, p) for r in self.deny)]
+        if not probes:
+            return None
+        # 包在 timeout、env 裡的指令只有去掉引號的版本（deny_ask_match_views），重新導向要看原樣的段落
+        views = [(v, False) for v in deny_ask_match_views(command).strings] + [(f, True) for f in _raw_fragments(command)]
+        checked: set[tuple[str, str]] = set()      # 同一個檔案在好幾段、好幾個運算元出現，只比對一次
+        for view, redirects in views:
+            reads, writes = file_targets(view, redirects)
+            for probe in probes:
+                reading = probe is READ_PROBE
+                for path in reads if reading else writes:
+                    if (probe.name, path) in checked:
+                        continue
+                    checked.add((probe.name, path))
+                    try:
+                        rule = self._any(at, self.deny, probe, {"file_path": path})
+                    except (OSError, ValueError):    # 路徑文字不是合法路徑（含 NUL、Windows 不接受的字元）：略過這一個
+                        continue
+                    if rule is not None:
+                        return Decision("deny", f"Bash 指令{'讀取' if reading else '寫入'}的檔案 {path} 命中 deny 規則 "
+                                                f"{rule.with_source_label()}", "rule")
+        return None
+
     def _rule_check(self, at: CheckScope, tool: Tool, args: dict) -> Decision | None:
         if r := self._any(at, self.deny, tool, args):
             return Decision("deny", f"命中 deny 規則 {r.with_source_label()}", "rule")
         source = self._read_source(tool, args)
         if source is not None and (r := self._any(at, self.deny, READ_PROBE, source)):
             return Decision("deny", f"來源檔命中 deny 規則 {r.with_source_label()}", "rule")
+        if tool.kind == "bash" and (hit := self._bash_file_deny(at, str(args.get("command", "")))) is not None:
+            return hit
         if tool.kind == "bash":
             cmd = str(args.get("command", ""))
             for pat in DENY_PATTERNS:

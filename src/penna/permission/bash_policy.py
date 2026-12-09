@@ -455,3 +455,135 @@ def _bash_spec_matches(spec: str, segment: str) -> bool:
         prefix = spec[:-2].rstrip()
         return segment == prefix or segment.startswith(prefix + " ")
     return fnmatch.fnmatchcase(segment, spec)
+
+
+# ---- 檔案指令的運算元（Q17：Read 與 Edit 的 deny 規則也約束 Bash）-----------------------------------
+# 只看指令文字，盡力而為，不是安全邊界：萬用字元、$VAR、cd 之後的相對路徑、直譯器自己開的檔案看不到。
+# 寧可漏掉也不要誤擋：運算元分不清是檔案還是選項值的指令不列。
+FILE_READERS = {
+    "cat", "tac", "head", "tail", "less", "more", "nl", "wc", "od", "xxd", "strings", "base64", "cksum",
+    "md5sum", "sha1sum", "sha256sum", "sha512sum", "diff", "cmp", "file", "type", "get-content", "gc", "sort", "cut",
+}
+PATTERN_READERS = {"grep", "egrep", "fgrep", "rg", "sed", "awk", "gawk", "select-string", "sls"}   # 第一個運算元是樣式或程式
+FILE_WRITERS = {
+    "tee", "rm", "touch", "truncate", "set-content", "sc", "add-content", "ac", "out-file", "clear-content",
+    "remove-item", "ri", "del", "erase", "new-item", "ni",
+}
+FILE_COPIERS = {"cp", "copy", "copy-item"}          # 最後一個運算元是目的地，其餘是來源
+FILE_MOVERS = {"mv", "move", "move-item", "mi"}     # 來源會被移走，所以來源也算寫入
+# 吃掉下一個詞的選項（運算元不是檔案）
+_VALUE_OPTIONS = {
+    "head": {"-n", "-c"}, "tail": {"-n", "-c", "-s"}, "sort": {"-k", "-t", "-S", "-T", "-o", "--output"},
+    "cut": {"-d", "-f", "-c", "-b"}, "touch": {"-d", "-t", "-r"}, "truncate": {"-s", "-r"},
+    "cp": {"-t", "--target-directory"}, "mv": {"-t", "--target-directory"},
+    "grep": {"-A", "-B", "-C", "-m", "-d", "-D", "--include", "--exclude", "--exclude-dir", "--max-count"},
+    "rg": {"-A", "-B", "-C", "-m", "-g", "--glob", "-t", "-T", "--type", "-M", "-j", "-d", "--max-depth"},
+    "sed": {"-l"}, "awk": {"-F", "-v"},
+}
+_VALUE_OPTIONS["egrep"] = _VALUE_OPTIONS["fgrep"] = _VALUE_OPTIONS["grep"]
+_VALUE_OPTIONS["gawk"] = _VALUE_OPTIONS["awk"]
+_PATTERN_OPTIONS = {"-e", "--regexp", "-f", "--file", "-pattern"}    # 有給這些選項，所有運算元都是檔案；選項的值是樣式或樣式檔
+_PATH_OPTIONS = {"-path", "-literalpath", "-filepath", "-pspath", "-destination"}   # PowerShell：下一個詞是路徑
+_REDIRECT = re.compile(r"(?:(?<!\w)\d+|&)?(>>|>\||<<<|<<|>&|<&|>|<)")
+_SED_IN_PLACE = re.compile(r"-[A-Za-z]*i|--in-place(?:=|$)")
+
+
+def _unquote(word: str) -> str:
+    return word[1:-1] if len(word) >= 2 and word[0] == word[-1] and word[0] in "\"'" else word
+
+
+def _discarded(target: str) -> bool:
+    """丟掉輸出的重新導向目標（>/dev/null、>$null、Windows 的 >nul）不是檔案。"""
+    low = target.lower()
+    return low.startswith(("/dev/", "&")) or low == "$null" or (IS_WINDOWS and low == "nul")
+
+
+def _file_operands(args: list[str], value_options: set[str] = frozenset()) -> list[str]:
+    """args 裡的檔案運算元：跳過選項與選項的值；-- 之後都是檔案；PowerShell 的 -Path 之類的值是檔案。"""
+    out: list[str] = []
+    i, only_files = 0, False
+    while i < len(args):
+        word = args[i]
+        if only_files:
+            out.append(word)
+        elif word == "--":
+            only_files = True
+        elif word.lower() in _PATH_OPTIONS:
+            if i + 1 < len(args):
+                out.append(args[i + 1])
+            i += 1
+        elif word.startswith("-") and len(word) > 1:
+            if word in value_options:
+                i += 1
+        else:
+            out.append(word)
+        i += 1
+    return out
+
+
+def _pattern_reader_targets(head: str, args: list[str]) -> tuple[list[str], list[str]]:
+    args = ["-pattern" if w.lower() == "-pattern" else w for w in args]    # PowerShell 的選項不分大小寫
+    reads: list[str] = []
+    if any(w in _PATTERN_OPTIONS or w.startswith(("--regexp=", "--file=")) for w in args):
+        operands = _file_operands(args, _VALUE_OPTIONS.get(head, set()) | _PATTERN_OPTIONS)
+        reads += [args[i + 1] for i, w in enumerate(args[:-1]) if w in ("-f", "--file")]   # 樣式檔或程式檔也是讀
+    else:
+        operands = _file_operands(args, _VALUE_OPTIONS.get(head, set()))[1:]     # 第一個運算元是樣式或程式
+    reads += operands
+    in_place = head == "sed" and any(_SED_IN_PLACE.match(w) for w in args)
+    return reads, (operands if in_place else [])
+
+
+def _split_redirects(token: str) -> list[str]:
+    """把詞裡的重新導向運算子拆成獨立的詞（echo x>f、2>f）。引號開頭的詞或運算子前面有引號的詞是字串，不拆。"""
+    match = _REDIRECT.search(token)
+    if token[:1] in "\"'" or match is None or any(c in token[:match.start()] for c in "\"'"):
+        return [token]
+    pieces = [p for p in (token[:match.start()], match.group(0)) if p]
+    rest = token[match.end():]
+    return pieces + (_split_redirects(rest) if rest else [])
+
+
+def file_targets(view: str, redirects: bool = True) -> tuple[list[str], list[str]]:
+    """一段指令會讀哪些檔案、寫哪些檔案：重新導向目標（> >> < 與 2> &>），加上認得的檔案指令的運算元。
+    view 是管線、&&、; 已拆開的一段。redirects=False 時重新導向只跳過、不算：deny_ask_match_views 為包在 timeout、env 裡
+    的指令補的那幾段已經去掉引號（echo 'x > f' 會變成 echo x > f），看不出 > 是不是字串；原樣的段落才看重新導向。"""
+    try:
+        tokens = [piece for t in shlex.split(view, posix=False) for piece in _split_redirects(t)]   # 保留引號：'>x' 是字串
+    except ValueError:
+        return [], []
+    reads: list[str] = []
+    writes: list[str] = []
+    words: list[str] = []
+    i = 0
+    while i < len(tokens):
+        match = _REDIRECT.fullmatch(tokens[i])
+        if match is None:
+            words.append(_unquote(tokens[i]))
+        else:
+            op = match.group(1)
+            target = _unquote(tokens[i + 1]) if i + 1 < len(tokens) else ""
+            if op in ("<<", "<<<", ">&", "<&"):
+                pass    # 下一個詞是 heredoc 的結束字串、here-string 的內容或檔案描述符，不是檔案
+            elif redirects and target and not _discarded(target):
+                (reads if op == "<" else writes).append(target)
+            i += 1
+        i += 1
+    while words and _ASSIGNMENT.match(words[0]):
+        del words[0]
+    if not words:
+        return reads, writes
+    head, args = _command_name(words[0]), words[1:]
+    if head in FILE_READERS:
+        reads += _file_operands(args, _VALUE_OPTIONS.get(head, set()))
+    elif head in PATTERN_READERS:
+        more_reads, more_writes = _pattern_reader_targets(head, args)
+        reads += more_reads
+        writes += more_writes
+    elif head in FILE_WRITERS:
+        writes += _file_operands(args, _VALUE_OPTIONS.get(head, set()))
+    elif head in FILE_COPIERS | FILE_MOVERS:
+        operands = _file_operands(args, _VALUE_OPTIONS.get("cp" if head in FILE_COPIERS else "mv", set()))
+        reads += operands[:-1]
+        writes += operands[-1:] if head in FILE_COPIERS else operands
+    return reads, writes
