@@ -458,8 +458,9 @@ def task_tools(store: TaskStore) -> list[Tool]:
              normalize_args=_normalize_task_create_args,
              example_args={"subject": "Add login test", "verification_criteria": "pytest passes"}),
         Tool("TaskUpdate",
-             "Update a task. Setting in_progress claims the task and fails if blockers "
-             "are not completed or another agent owns it.",
+             "Update a task. Setting in_progress claims the task and fails if a blocker is still open "
+             "(not completed or cancelled) or another agent owns it. Completing a task fails while a blocker is open "
+             "or while another running agent has it in_progress.",
              obj({"taskId": {"type": "string"},
                   "status": {"type": "string",
                              "enum": ["pending", "in_progress", "completed", "blocked", "cancelled",
