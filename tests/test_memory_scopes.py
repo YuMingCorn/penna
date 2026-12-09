@@ -250,6 +250,16 @@ def test_the_user_folder_is_read_without_a_prompt_but_every_write_asks(world, mo
         assert _verdict(work, layout, tool, args, mode) == want, (tool, mode)
 
 
+@pytest.mark.parametrize("mode", ["default", "acceptEdits", "auto"])
+def test_with_memory_off_no_tool_gets_the_channel_in_either_folder(world, mode):
+    """記憶關閉時，兩層資料夾（在工作區外）的 Write、Edit、Read 都走一般路徑：要問。這是重構權限引擎前釘住的行為。"""
+    work, hidden, _ = world
+    off = resolve_layout(work, enabled=False, env={}, config_dir=hidden)
+    for folder in (off.dir, off.user.dir):
+        for tool, args in _five(folder):
+            assert _verdict(work, off, tool, args, mode) == "ask", (tool, mode, folder)
+
+
 class _AllowAll:
     async def classify(self, tool, args, context):
         return "allow", "looks fine"
