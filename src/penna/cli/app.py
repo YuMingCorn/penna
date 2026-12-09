@@ -236,7 +236,13 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     if not office:
         from ..task.store import TaskStore
 
-        agent.use_tasks(TaskStore.for_workdir(cfg.workdir, cfg.task_list), cfg.task_reminder_turns)
+        tasks = TaskStore.for_workdir(cfg.workdir, cfg.task_list)
+        if released := tasks.release_dead_claims():
+            named = "、".join(f"#{t.id} {t.subject[:30]}" for t in released[:5])
+            more = f" 等 {len(released)} 個" if len(released) > 5 else ""
+            console.print(Text(f"· 前一次工作階段留下 {len(released)} 個進行中的任務，認領它的程序已不在，已放回待辦：{named}{more}",
+                               style="yellow"), soft_wrap=True)
+        agent.use_tasks(tasks, cfg.task_reminder_turns)
     if perms.classifier is not None:
         perms.classifier.on_usage = lambda p, c: agent.scope.usage.root().child("classifier").call(p, c)
     agent.enable_subagents(cfg.subagent_max_turns)

@@ -640,7 +640,10 @@ class StreamingToolExecutor:
                                       or (c.args or {}).get("path")
                                       or (c.args or {}).get("output_path")
                                       or c.name)
-                    exec_gate.record_file_edit(edited_path)
+                    project = self.agent.services.project
+                    layout = project.memory_layout if project is not None else None
+                    exec_gate.record_file_edit(edited_path, memory_dir=layout.dir if layout is not None else None,
+                                               workdir=self.agent.scope.workdir)
             if result.exit_code is not None:
                 cmd = str((c.args or {}).get("command") or "")
                 exit_code = result.exit_code if not result.is_error else (result.exit_code or 1)

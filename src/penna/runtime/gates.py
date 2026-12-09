@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -38,6 +40,25 @@ _MUTATING_HEADS = frozenset({"tee", "patch", "set-content", "out-file", "add-con
 _QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\`]|[\\`].)*\"", re.S)
 _SAFE_REDIRECT = re.compile(r"\d?>&\d|&?\d?>{1,2}\s*(?:/dev/null|\$null|nul)\b", re.I)
 _SEGMENT_TOKEN = re.compile(r"'[^']*'|\"(?:[^\"\\`]|[\\`].)*\"|\|\||&&|[;|\n]", re.S)
+
+
+_DOC_SUFFIXES = frozenset({".md", ".txt", ".rst"})
+
+
+def is_unverifiable_edit(path: str, *, memory_dir: Path | None = None, workdir: Path | None = None) -> bool:
+    """True for files no test run can verify: documentation (*.md, *.txt, *.rst) and anything under the memory folder."""
+    norm = path.strip().replace("\\", "/")
+    if Path(norm).suffix.lower() in _DOC_SUFFIXES:
+        return True
+    if memory_dir is None:
+        return False
+    target = Path(norm)
+    if not target.is_absolute():
+        if workdir is None:
+            return False
+        target = Path(workdir) / target
+    resolved, root = os.path.normcase(os.path.abspath(target)), os.path.normcase(os.path.abspath(memory_dir))
+    return resolved == root or resolved.startswith(root.rstrip(os.sep) + os.sep)
 
 
 def _segments(command: str) -> list[str]:
@@ -302,10 +323,14 @@ class ExecutionGate:
         remaining_ratio = max(0, self.max_turns - self.current_turn) / self.max_turns
         return remaining_ratio <= self.convergence_turn_threshold
 
-    def record_file_edit(self, path: str) -> None:
-        """Record a successful file modification at the next logical step."""
+    def record_file_edit(self, path: str, *, memory_dir: Path | None = None, workdir: Path | None = None) -> None:
+        """Record a successful file modification at the next logical step.
+
+        Documentation and memory files are not recorded: no test run can verify them, so they must not hold the
+        turn open. `memory_dir` and `workdir` let a path be recognized as a memory file.
+        """
         norm = path.strip().replace("\\", "/")
-        if not norm:
+        if not norm or is_unverifiable_edit(norm, memory_dir=memory_dir, workdir=workdir):
             return
         self._step += 1
         self._modified_files[norm] = self._step

@@ -6,7 +6,7 @@ import socket
 import sys
 import time
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
@@ -342,6 +342,21 @@ class TaskStore:
     def holds_live_claim(cls, t: Task, agent: str) -> bool:
         """t 是 agent 目前進行中的任務：status 是 in_progress、owner 是 agent、認領的程序還活著。"""
         return t.status == "in_progress" and t.owner == agent and not cls._claimer_is_gone(t)
+
+    def release_dead_claims(self) -> list[Task]:
+        """啟動時用：認領者已經不在的 in_progress 任務放回 pending，持有者一併清掉（誰都能重新認領）。
+
+        回傳放回前的任務，讓呼叫端能告訴使用者是哪幾個。任務資料夾還不存在就什麼都不做，也不建資料夾。"""
+        if not self.root.is_dir():
+            return []
+        released: list[Task] = []
+        with self._locked():
+            for t in self._all():
+                if t.status == "in_progress" and self._claimer_is_gone(t):
+                    released.append(replace(t))
+                    t.status, t.owner, t.ownerPid, t.ownerHost = "pending", "", 0, ""
+                    self._write(t)
+        return released
 
     def delete(self, task_id: str) -> Task:
         """刪除任務，並把其他任務 blockedBy 裡指向它的項目一併移除。"""
