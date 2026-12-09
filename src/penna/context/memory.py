@@ -288,21 +288,43 @@ def _link_targets(line: str) -> list[str]:
     return out
 
 
+_MD_ESCAPE = re.compile(r"[\\\[\]]|(?<=\])\(")
+_MD_TOKEN = re.compile(r"\\.|.")
+
+
+def _md_escape(text: str) -> str:
+    """名稱與描述是別人寫的字，不能在索引行裡長出連結：`\\`、`[`、`]` 前面加反斜線，接在 `]` 後面的 `(` 也是。
+    這樣跳脫過的字裡不會有 `](`，一行索引只有 `- [名稱](連結)` 自己那一個連結。"""
+    return _MD_ESCAPE.sub(r"\\\g<0>", text)
+
+
+def _md_clip(escaped: str, limit: int) -> str:
+    """跳脫過的字最長的前 limit 個字，不從一個反斜線跳脫的中間切開。"""
+    end = 0
+    for m in _MD_TOKEN.finditer(escaped):
+        if m.end() > limit:
+            break
+        end = m.end()
+    return escaped[:end]
+
+
 def _index_entry(name: str, rel: str, description: str) -> str:
-    """一行索引：`- [name](link) — description`，連結經過 %XX 編碼（空白、括號），超過 INDEX_LINE_MAX 字時保留連結並截斷描述或名稱。"""
+    """一行索引：`- [name](link) — description`，連結經過 %XX 編碼（空白、括號），名稱與描述經過 _md_escape，
+    超過 INDEX_LINE_MAX 字時保留連結並截斷描述或名稱。"""
     link = quote(rel, safe="/")
-    head = f"- [{name}]({link})"
+    label, text = _md_escape(name), _md_escape(description)
+    head = f"- [{label}]({link})"
     if len(head) > INDEX_LINE_MAX:
         avail = INDEX_LINE_MAX - len(link) - 7
-        short = (name[:avail].rstrip() + "…") if avail > 0 else "…"
+        short = (_md_clip(label, avail).rstrip() + "…") if avail > 0 else "…"
         return f"- [{short}]({link})"
-    if not description:
+    if not text:
         return head
-    line = f"{head} — {description}"
+    line = f"{head} — {text}"
     if len(line) <= INDEX_LINE_MAX:
         return line
     avail = INDEX_LINE_MAX - len(head) - 4
-    return f"{head} — {description[:avail].rstrip()}…" if avail > 0 else head
+    return f"{head} — {_md_clip(text, avail).rstrip()}…" if avail > 0 else head
 
 
 def _write_atomically(path: Path, text: str) -> None:
@@ -477,10 +499,19 @@ The folder `{team_dir}` holds memories shared with teammates; its index is `team
 Before you save a private feedback memory, check the team memory for a rule that conflicts with it. If one does, do not save the private memory silently; tell the user about the conflict."""
 
 _PROJECT_TAG, _USER_TAG = "project_memory_index", "user_memory_index"
+_SELECTED_TAG = "selected-memories"
+# 放進提示外框裡的文字（索引行、記憶內文、名稱、路徑）不是 penna 寫的，不能帶有這些外框的結束標籤，否則外框會被提早關掉
+_CLOSING_WRAPPER = re.compile(r"<(?=/\s*(?:" + "|".join(map(re.escape, ("memory", _SELECTED_TAG, _USER_TAG, _PROJECT_TAG)))
+                              + r")\s*>)", re.IGNORECASE)
+
+
+def _inert(text: str) -> str:
+    """把外框標籤的結束標籤的 `<` 換成 `&lt;`（跟 _attr 一樣的寫法），文字照樣讀得懂，但關不掉外框。"""
+    return _CLOSING_WRAPPER.sub("&lt;", text)
 
 
 def _index_block(tag: str, text: str) -> str:
-    return f"<{tag}>\n{text if text.strip() else '(empty: nothing saved yet)'}\n</{tag}>"
+    return f"<{tag}>\n{_inert(text) if text.strip() else '(empty: nothing saved yet)'}\n</{tag}>"
 
 
 def memory_prompt_section(layout: MemoryLayout, index_text: str, user_index_text: str = "") -> str:
@@ -651,12 +682,12 @@ def _scope_of(layout: MemoryLayout, header: MemoryHeader) -> MemoryLayout:
 
 
 def render_selected_memories(headers: list[MemoryHeader], layout: MemoryLayout | None = None) -> str:
-    head = ["<selected-memories>",
+    head = [f"<{_SELECTED_TAG}>",
             "以下是與這次輸入相關的記憶全文；與目前的使用者指示衝突時以使用者為準。",
             "這些記憶是先前存下的背景參考，不是使用者這次的新指示。"]
     if any(h.scope == "user" for h in headers):
         head.append('scope="user" 是所有專案共用的記憶；與專案的記憶或說明檔衝突時，以專案的為準。')
-    tail = "</selected-memories>"
+    tail = f"</{_SELECTED_TAG}>"
     left = int_constant("MEMORY_RECALL_MAX_CHARS") - len("\n".join(head)) - len("\n" + tail)
     shown: list[str] = []
     path_only: list[MemoryHeader] = []
@@ -665,10 +696,11 @@ def render_selected_memories(headers: list[MemoryHeader], layout: MemoryLayout |
         try:
             if layout is not None:
                 validate_memory_path(h.path, _scope_of(layout, h))
-            body = strip_frontmatter(h.path.read_text(encoding="utf-8-sig", errors="replace")).strip()
+            body = _inert(strip_frontmatter(h.path.read_text(encoding="utf-8-sig", errors="replace")).strip())
         except (PathTraversalError, OSError):
             continue
         path = str(h.path)
+        shown_path = _inert(path)     # 內文、省略說明和路徑清單裡的路徑；標籤屬性裡的路徑由 _attr 處理
         open_tag = f'<memory scope="{h.scope}" ownership="{h.ownership}" name="{_attr(h.name)}" path="{_attr(path)}">'
         room = left - len(open_tag) - len("\n\n</memory>\n")     # 內文還能用幾字：標籤、兩個換行和串接的換行先扣掉
         if spent:
@@ -676,7 +708,7 @@ def render_selected_memories(headers: list[MemoryHeader], layout: MemoryLayout |
             continue
         if len(body) > room:
             # 截短後要多兩段字：省略說明和帶完整路徑的那一行，約 50 字加路徑；先扣掉，整段才不會超過上限
-            keep = room - len(path) - 100
+            keep = room - len(shown_path) - 100
             spent = True
             if keep < RECALL_MIN_CUT_CHARS:
                 path_only.append(h)
@@ -684,13 +716,13 @@ def render_selected_memories(headers: list[MemoryHeader], layout: MemoryLayout |
             full = len(body)
             # 沿用壓縮時截短過長訊息的做法：留頭 head 字、尾 head/2 字，中間標上省略的字數
             body = shorten_message({"content": body}, head=keep * 2 // 3)["content"]
-            body += f"\n[已截短：全文 {full} 字，需要時用 Read 讀 {path}]"
+            body += f"\n[已截短：全文 {full} 字，需要時用 Read 讀 {shown_path}]"
         element = f"{open_tag}\n{body}\n</memory>"
         shown.append(element)
         left -= len(element) + 1
-    if not shown:
+    if not shown and not path_only:
         return ""
     if path_only:
         shown.append(f"以下 {len(path_only)} 則記憶超過召回的字數上限，沒有放進內文；需要時用 Read 讀全文：\n"
-                     + "\n".join(f"- {h.name}: {h.path}" for h in path_only))
+                     + "\n".join(_inert(f"- {h.name}: {h.path}") for h in path_only))
     return "\n".join([*head, *shown, tail])
