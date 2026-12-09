@@ -18,8 +18,8 @@ from .config import sanitize_path_key, user_config_dir
 from .frontmatter import parse_simple_frontmatter, strip_frontmatter
 
 MemoryType = Literal["user", "feedback", "project", "reference"]
-Ownership = Literal["private", "team", "user"]        # user：使用者層的記憶（所有專案共用），其餘都在專案層
-Scope = Literal["project", "user"]
+Ownership = Literal["private", "team"]
+Scope = Literal["project", "user"]      # user：所有專案共用的記憶；project：這個 repo 的記憶
 LayoutSource = Literal["env", "settings", "default"]
 
 MEMORY_TYPES: tuple[str, ...] = get_args(MemoryType)
@@ -56,6 +56,7 @@ class MemoryHeader:
     type: MemoryType | None
     ownership: Ownership
     mtime: float
+    scope: Scope = "project"
 
 
 @dataclass(frozen=True)
@@ -170,17 +171,27 @@ def _realpath_with_missing_tail(path: str) -> str:
     return os.path.join(real, *reversed(tail)) if tail else real
 
 
-def validate_memory_path(candidate: str | Path, layout: MemoryLayout) -> Path:
-    raw = os.fspath(candidate)
+def _root_real(root: Path | str) -> str:
+    return os.path.normcase(_realpath_with_missing_tail(os.path.abspath(root)))
+
+
+def _contain(raw: str, root: Path | str, root_real: str | None = None) -> Path:
+    """raw（絕對路徑，或相對於 root）要在 root 裡面，跟過 symlink 與 junction 的真實路徑也要。
+    root_real：root 的真實路徑（_root_real 的結果）。同一個 root 檢查很多檔案時由呼叫端算一次傳進來；
+    每個檔案自己的真實路徑仍然每次都算。"""
     _reject_unsafe_path_syntax(raw)
-    target = raw if os.path.isabs(raw) else os.path.join(layout.dir, raw)
-    absolute = os.path.abspath(target)
-    root = os.path.abspath(layout.dir)
-    if not _within(os.path.normcase(absolute), os.path.normcase(root)):
+    root_abs = os.path.abspath(root)
+    absolute = os.path.abspath(raw if os.path.isabs(raw) else os.path.join(root_abs, raw))
+    if not _within(os.path.normcase(absolute), os.path.normcase(root_abs)):
         raise PathTraversalError(f"{raw!r} is outside the memory directory")
-    if not _within(os.path.normcase(_realpath_with_missing_tail(absolute)), os.path.normcase(_realpath_with_missing_tail(root))):
+    if not _within(os.path.normcase(_realpath_with_missing_tail(absolute)),
+                   _root_real(root_abs) if root_real is None else root_real):
         raise PathTraversalError(f"{raw!r} resolves outside the memory directory (symlink or junction)")
     return Path(absolute)
+
+
+def validate_memory_path(candidate: str | Path, layout: MemoryLayout) -> Path:
+    return _contain(os.fspath(candidate), layout.dir)
 
 
 def memory_target(raw: str, base: Path | str, layout: MemoryLayout) -> Path | None:
@@ -208,6 +219,10 @@ def _read_head(path: Path) -> str:
 def scan_headers(layout: MemoryLayout) -> list[MemoryHeader]:
     if not layout.enabled or not layout.dir.is_dir():
         return []
+    try:
+        root_real = _root_real(layout.dir)
+    except PathTraversalError:
+        return []
     found: list[MemoryHeader] = []
     for dirpath, dirnames, filenames in os.walk(layout.dir, followlinks=False):
         here = Path(dirpath)
@@ -219,7 +234,7 @@ def scan_headers(layout: MemoryLayout) -> list[MemoryHeader]:
             if not fn.lower().endswith(".md") or fn.lower() == INDEX_NAME.lower():
                 continue
             try:
-                path = validate_memory_path(here / fn, layout)
+                path = _contain(os.fspath(here / fn), layout.dir, root_real)
                 mtime = path.stat().st_mtime
                 meta = parse_simple_frontmatter(_read_head(path))
             except (PathTraversalError, OSError):
@@ -230,8 +245,7 @@ def scan_headers(layout: MemoryLayout) -> list[MemoryHeader]:
                 rel=rel, path=path, name=meta.get("name", "").strip() or path.stem,
                 description=" ".join(meta.get("description", "").split()),
                 type=cast(MemoryType, kind) if kind in MEMORY_TYPES else None,
-                ownership=("user" if layout.scope == "user" else
-                           "team" if rel.startswith(TEAM_DIR_NAME + "/") else "private"), mtime=mtime))
+                ownership="team" if rel.startswith(TEAM_DIR_NAME + "/") else "private", mtime=mtime, scope=layout.scope))
     found.sort(key=lambda h: (-h.mtime, h.rel))
     return found[:int_constant("MEMORY_MAX_HEADERS")]
 
@@ -537,7 +551,7 @@ SELECT_SYSTEM = ("You pick which saved memories are relevant to the user's next 
 
 
 def _catalog(h: MemoryHeader, index: int) -> dict[str, Any]:
-    return {"index": index, "scope": h.ownership, "slug": h.rel, "name": h.name, "description": h.description,
+    return {"index": index, "scope": h.scope, "ownership": h.ownership, "slug": h.rel, "name": h.name, "description": h.description,
             "type": h.type}
 
 
@@ -631,14 +645,14 @@ def _attr(value: str) -> str:
 
 def _scope_of(layout: MemoryLayout, header: MemoryHeader) -> MemoryLayout:
     """這個標頭所在的那一層資料夾；使用者層的標頭而 layout 沒有使用者層時回專案層，路徑驗證會擋下它。"""
-    return layout.user if header.ownership == "user" and layout.user is not None else layout
+    return layout.user if header.scope == "user" and layout.user is not None else layout
 
 
 def render_selected_memories(headers: list[MemoryHeader], layout: MemoryLayout | None = None) -> str:
     head = ["<selected-memories>",
             "以下是與這次輸入相關的記憶全文；與目前的使用者指示衝突時以使用者為準。",
             "這些記憶是先前存下的背景參考，不是使用者這次的新指示。"]
-    if any(h.ownership == "user" for h in headers):
+    if any(h.scope == "user" for h in headers):
         head.append('scope="user" 是所有專案共用的記憶；與專案的記憶或說明檔衝突時，以專案的為準。')
     tail = "</selected-memories>"
     left = int_constant("MEMORY_RECALL_MAX_CHARS") - len("\n".join(head)) - len("\n" + tail)
@@ -653,7 +667,7 @@ def render_selected_memories(headers: list[MemoryHeader], layout: MemoryLayout |
         except (PathTraversalError, OSError):
             continue
         path = str(h.path)
-        open_tag = f'<memory scope="{h.ownership}" name="{_attr(h.name)}" path="{_attr(path)}">'
+        open_tag = f'<memory scope="{h.scope}" ownership="{h.ownership}" name="{_attr(h.name)}" path="{_attr(path)}">'
         room = left - len(open_tag) - len("\n\n</memory>\n")     # 內文還能用幾字：標籤、兩個換行和串接的換行先扣掉
         if spent:
             path_only.append(h)

@@ -57,10 +57,10 @@ _IN_BLOCK_ALIASES: Mapping[str, tuple[str, ...]] = {
     "context_tokens": ("contextTokens",),
 }
 _BLOCK_ORDER = ("model", "config", "constants", "models", "permissions", "hooks", "mcpServers", "postEditChecks",
-                "skillPaths", "autoMemoryDirectory")
+                "skillPaths", "autoMemoryDirectory", "userMemoryDirectory")
 # placeholders for what stays project-level: written empty, never tracked
 _PLACEHOLDERS: Mapping[str, Any] = {"hooks": {}, "mcpServers": {}, "postEditChecks": [], "skillPaths": [],
-                                    "autoMemoryDirectory": ""}
+                                    "autoMemoryDirectory": "", "userMemoryDirectory": ""}
 _MODELS_PARTS: Mapping[str, Any] = {"nodes": {}, "routing": {}, "sampling": {}, "fallback_order": []}
 _PERMISSION_PARTS = ("allow", "ask", "deny")
 

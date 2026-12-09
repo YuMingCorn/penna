@@ -53,7 +53,8 @@ async def test_llm_selection_sends_a_catalog_of_headers_without_bodies(memdir):
     assert system["role"] == "system" and "JSON" in system["content"]
     catalog = [json.loads(line) for line in user["content"].split("<memories>\n")[1].split("\n</memories>")[0].splitlines()]
     assert sorted(c["slug"] for c in catalog) == sorted(rels(headers))
-    assert catalog[deploy] == {"index": deploy, "scope": "team", "slug": "team/reference_deploy.md",
+    assert catalog[deploy] == {"index": deploy, "scope": "project", "ownership": "team",
+                               "slug": "team/reference_deploy.md",
                                "name": "deploy-notes", "description": "How the team deploys to staging",
                                "type": "reference"}
     assert "orders 表" not in user["content"] and "怎麼部署到 staging？" in user["content"]   # 目錄不含內文
@@ -96,7 +97,7 @@ def test_rendering_reads_the_body_now_and_drops_files_that_vanished_or_escape(me
     assert render_selected_memories([]) == ""
     block = render_selected_memories(headers, memdir)
     assert block.startswith("<selected-memories>") and block.endswith("</selected-memories>")
-    assert "orders 表有 user_id 外鍵。" in block and 'scope="team"' in block and "name: " not in block   # frontmatter 不進內文
+    assert "orders 表有 user_id 外鍵。" in block and 'ownership="team"' in block and "name: " not in block   # frontmatter 不進內文
     gone = headers[0]
     gone.path.unlink()
     assert render_selected_memories([gone], memdir) == ""     # 檔案在掃描之後被刪掉：略過，不丟錯

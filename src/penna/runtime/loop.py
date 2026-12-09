@@ -174,7 +174,7 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
     if not block:
         return "", []
     agent.scope.usage.count("memories_selected", len(picked))
-    memories = [{"scope": m.ownership, "slug": m.rel, "name": m.name, "path": str(m.path)} for m in picked]
+    memories = [{"scope": m.scope, "ownership": m.ownership, "slug": m.rel, "name": m.name, "path": str(m.path)} for m in picked]
     return block, [ev.MemorySelected(memories=memories, candidates=len(headers), method=method)]
 
 

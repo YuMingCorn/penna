@@ -50,7 +50,7 @@ def test_when_everything_fits_only_the_note_line_is_new(tmp_path):
     block = render_selected_memories(headers, layout)
     expected = "\n".join([
         "<selected-memories>", OLD_LINE, NOTE,
-        *(f'<memory scope="{h.ownership}" name="{h.name}" path="{h.path}">\n{h.name} body\n</memory>' for h in headers),
+        *(f'<memory scope="{h.scope}" ownership="{h.ownership}" name="{h.name}" path="{h.path}">\n{h.name} body\n</memory>' for h in headers),
         "</selected-memories>"])
     assert block == expected
 

@@ -16,7 +16,7 @@ from penna.context.settings import load_settings
 from penna.tools import default_tools
 
 from .agent_factory import scoped_engine
-from .memory_helpers import layout_at, write_md
+from .memory_helpers import layout_at, make_dir_link, write_md
 
 TOOLS = default_tools()
 
@@ -117,6 +117,13 @@ def test_a_user_memory_directory_that_is_not_a_path_string_is_reported_not_used(
     assert s.user_memory_directory == "" and len(s.errors) == 1 and "必須是路徑字串" in s.errors[0]
 
 
+def test_the_generated_user_settings_file_lists_the_new_key_empty_beside_the_old_one():
+    from penna.context.user_file import Baseline, builtin_defaults, merge
+
+    data, _baseline, _report = merge(None, Baseline(), builtin_defaults())
+    assert data["userMemoryDirectory"] == "" and data["autoMemoryDirectory"] == ""
+
+
 # ---- 提示段落 --------------------------------------------------------------------------
 
 def test_the_section_names_both_folders_carries_both_indexes_and_says_the_project_overrides_the_user(world):
@@ -176,7 +183,8 @@ def test_recall_lists_both_scopes_newest_first_and_marks_user_memories(world):
     os.utime(old, (1_000_000, 1_000_000))
     os.utime(new, (2_000_000, 2_000_000))
     got = scan_all_headers(layout)
-    assert [(h.rel, h.ownership) for h in got] == [("user_b.md", "user"), ("project_a.md", "private")]
+    assert [(h.rel, h.scope, h.ownership) for h in got] == [("user_b.md", "user", "private"),
+                                                          ("project_a.md", "project", "private")]
 
 
 def test_a_project_memory_with_the_same_file_name_hides_the_user_one(world):
@@ -185,8 +193,8 @@ def test_a_project_memory_with_the_same_file_name_hides_the_user_one(world):
     write_md(layout.user.dir / "feedback_testing.md", "user says unittest", name="Testing", description="u",
              type="feedback")
     write_md(layout.user.dir / "feedback_style.md", name="Style", description="s", type="feedback")
-    got = {h.rel: h.ownership for h in scan_all_headers(layout)}
-    assert got == {"feedback_Testing.md": "private", "feedback_style.md": "user"}
+    got = {h.rel: h.scope for h in scan_all_headers(layout)}
+    assert got == {"feedback_Testing.md": "project", "feedback_style.md": "user"}
 
 
 def test_the_project_context_rescans_both_scopes(world, tmp_path):
@@ -202,9 +210,9 @@ def test_a_recalled_user_memory_is_tagged_with_its_scope_and_the_precedence_note
     write_md(layout.user.dir / "user_role.md", "I am a data scientist", name="Role", description="r", type="user")
     write_md(layout.dir / "project_x.md", "project fact", name="X", description="x", type="project")
     block = render_selected_memories(scan_all_headers(layout), layout)
-    assert 'scope="user" name="Role"' in block and 'scope="private" name="X"' in block
+    assert 'scope="user" ownership="private" name="Role"' in block and 'scope="project" ownership="private" name="X"' in block
     assert "I am a data scientist" in block and "以專案的為準" in block
-    only_project = render_selected_memories([h for h in scan_all_headers(layout) if h.ownership != "user"], layout)
+    only_project = render_selected_memories([h for h in scan_all_headers(layout) if h.scope != "user"], layout)
     assert "以專案的為準" not in only_project
 
 
@@ -284,3 +292,13 @@ def test_a_symlink_or_dot_dot_that_leaves_the_user_folder_is_refused(world):
     layout.user.dir.mkdir(parents=True)
     sneaky = str(layout.user.dir / "sub" / ".." / ".." / "escape.md")
     assert _verdict(work, layout, "Write", {"file_path": sneaky, "content": "x"}) != "allow"
+
+
+def test_a_folder_link_inside_the_user_folder_that_leaves_it_is_not_scanned(world, tmp_path):
+    _work, _hidden, layout = world
+    outside = tmp_path / "outside"
+    write_md(outside / "user_leak.md", "leaked", name="Leak", description="d", type="user")
+    write_md(layout.user.dir / "user_ok.md", name="Ok", description="d", type="user")
+    if not make_dir_link(outside, layout.user.dir / "link"):
+        pytest.skip("this system cannot create a directory link")
+    assert [h.rel for h in scan_all_headers(layout)] == ["user_ok.md"]

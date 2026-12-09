@@ -292,8 +292,9 @@ class RepetitionWarning(Event):
 
 @dataclass(kw_only=True)
 class MemorySelected(Event):
-    """這次請求挑進上下文的記憶（至少一則才送）。memories 的每一項是 {scope, slug, name, path}：
-    scope 是 private 或 team，slug 是相對記憶資料夾的路徑（例如 feedback_testing.md）；
+    """這次請求挑進上下文的記憶（至少一則才送）。memories 的每一項是 {scope, ownership, slug, name, path}：
+    scope 是 project（這個 repo 的記憶）或 user（所有專案共用的記憶），ownership 是 private 或 team，
+    slug 是相對那一層記憶資料夾的路徑（例如 feedback_testing.md）；
     candidates 是當時掃到的記憶總數；method 是怎麼挑的：model（模型挑，含模型明確回空清單）、
     keyword（沒有模型，或模型出錯、回覆無效時改用關鍵字評分）。"""
     memories: list[dict[str, str]]

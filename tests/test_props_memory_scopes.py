@@ -71,8 +71,8 @@ def test_recall_sees_every_project_memory_and_each_user_memory_the_project_does_
         _fill(layout.user.dir, user)
         got = scan_all_headers(layout)
     taken = {f"{n}.md".lower() for n in project}
-    expected = {f"{n}.md": "private" for n in project} | {f"{n}.md": "user" for n in user if f"{n}.md".lower() not in taken}
-    assert {h.rel: h.ownership for h in got} == expected
+    expected = {f"{n}.md": "project" for n in project} | {f"{n}.md": "user" for n in user if f"{n}.md".lower() not in taken}
+    assert {h.rel: h.scope for h in got} == expected
     assert len(got) <= int_constant("MEMORY_MAX_HEADERS")
     assert [h.mtime for h in got] == sorted((h.mtime for h in got), reverse=True)
 

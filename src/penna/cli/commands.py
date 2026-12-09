@@ -1533,7 +1533,7 @@ def cmd_context(app: App, args: str) -> Result | None:
                              data_table(["名稱", "說明"], skill_rows, align="left")))
     layout = p.memory_layout
     if layout is not None and layout.enabled:
-        counts = {"user": sum(m.ownership == "user" for m in p.memories)}
+        counts = {"user": sum(m.scope == "user" for m in p.memories)}
         counts["project"] = len(p.memories) - counts["user"]
         mem_rows = [[scope.scope, scope.source, f"{counts[scope.scope]} 個主題", _short(scope.dir, agent.scope.workdir)]
                     for scope in layout.scopes()]
