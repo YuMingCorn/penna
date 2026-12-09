@@ -61,6 +61,9 @@ def test_a_unc_read_gets_no_hint_because_no_rule_could_lift_it(tmp_path):
     d = PermissionEngine.from_strings().check(
         CheckScope("dontAsk", tmp_path), default_tools().get("Read"), {"file_path": r"\\server\share\dir\x.txt"})
     assert d.verdict == "deny" and d.rules == ()
+    engine = PermissionEngine.from_strings()
+    assert engine.remember(CheckScope("default", tmp_path), default_tools().get("Read"),
+                           {"file_path": r"\\server\share\dir\x.txt"}) == []
 
 
 @pytest.mark.parametrize("name, args, rules", [

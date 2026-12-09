@@ -1432,8 +1432,8 @@ class PermissionEngine:
 
     def remember(self, at: CheckScope, tool: Tool, args: dict) -> list[Rule]:
         rules = [replace(r, source="session") for r in self.suggest_rules(at, tool, args)]
-        if not rules and tool.kind in NO_ALWAYS_KINDS:
-            return []
+        if not rules and (tool.kind in NO_ALWAYS_KINDS or tool.kind == "read"):
+            return []  # read 沒有建議規則只會是 UNC：退回整個 Read 會放行到處的讀取
         if not rules and (tool.kind == "edit" or self._guarded(at, tool, args)):
             return []
         if not rules:
