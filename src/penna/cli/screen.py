@@ -1707,10 +1707,14 @@ class FullScreen:
             self.panel = panel
             self._panel_field = hidden_field(panel.field)
             self._focus_panel(False)
+            if hasattr(panel, "redraw"):            # 面板在背景更新（例如探測結果回來）時用它重繪
+                panel.redraw = self.app.invalidate
             self.app.invalidate()
             try:
                 await self._panel_done
             finally:
+                if hasattr(panel, "redraw"):
+                    panel.redraw = lambda: None
                 self.panel = None
                 self._panel_done = None
                 focus_window(self.app, self.input_area.window)

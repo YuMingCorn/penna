@@ -85,3 +85,17 @@ def test_help_lists_the_slash_commands(tmp_path):
             for command in ("/clear", "/compact", "/theme", "/mode"):
                 assert command in screen, f"{command} is missing from /help\n{term.dump()}"
             assert "Esc" in screen and "Ctrl-D" in screen
+
+
+def test_bare_model_opens_the_keyboard_panel_probes_in_place_and_esc_closes_it(tmp_path):
+    with TuiModelServer([]) as server:                                     # no chat request: the panel only probes
+        with open_tui(tmp_path / "work", server) as term:
+            submit(term, "/model", echo=False)
+            term.wait_for("Enter 換主模型", 15)                              # the panel's key hint row
+            assert locate(term, "角色分流") is not None, term.dump()
+            term.send("p")
+            term.wait_until(lambda: any("OK (" in row for row in term.screen_lines()), 20,
+                            "the probe result in the node row")
+            assert locate(term, "Enter 換主模型") is not None, term.dump()   # the panel stayed open while probing
+            term.send("\x1b")
+            term.wait_until(lambda: locate(term, "Enter 換主模型") is None, 10, "the panel to close")

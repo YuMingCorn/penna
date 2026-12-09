@@ -745,7 +745,13 @@ class InputRouter:
                           key_bindings=kb, full_screen=False, erase_when_done=True,
                           input=self._pt_input, output=self._pt_output)
         app.timeoutlen = app.ttimeoutlen = ESC_TIMEOUT_S
-        app.run()
+        if hasattr(panel, "redraw"):                # 背景更新（探測結果）從事件迴圈那條執行緒呼叫；invalidate 可以跨執行緒
+            panel.redraw = app.invalidate
+        try:
+            app.run()
+        finally:
+            if hasattr(panel, "redraw"):
+                panel.redraw = lambda: None
 
     def _read_repl_line(self) -> str:
         try:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+import asyncio
 import json
 import os
 import re
@@ -806,24 +807,32 @@ def _print_model_table(app: App) -> None:
                  "--scope user|project|local，預設 user）", style="dim"))
 
 
+async def _probe_infos(app: App, names: list[str]) -> dict[str, Any]:
+    """探測這幾個節點（空清單＝全部），回傳 節點 → 探測結果；不支援探測的節點不在結果裡。什麼都不印。"""
+    pool = app.agent.services.model_pool
+    if not names:
+        return await pool.probe_all()
+    found = {}
+    for nname in names:
+        refresh = getattr(pool.models.get(nname), "refresh_probe", None)
+        if refresh is not None:
+            found[nname] = await refresh()
+    return found
+
+
 async def _probe_nodes(app: App, names: list[str]) -> Result:
     """/model test（或 probe）：不給名稱就探測全部節點，給了名稱只探測那幾個。"""
+    from .model_manager import probe_status
+
     pool, c = app.agent.services.model_pool, app.console
     unknown = [n for n in names if n not in pool.models]
     if unknown:
         c.print(Text(f"找不到節點 {unknown[0]!r}；用 /model list 看有哪些節點", style="red"))
         return Result(error=True)
-    if names:
-        found = {}
-        for nname in names:
-            refresh = getattr(pool.models[nname], "refresh_probe", None)
-            if refresh is not None:
-                found[nname] = await refresh()
-    else:
-        found = await pool.probe_all()
+    found = await _probe_infos(app, names)
     rows = []
     for nname, info in found.items():
-        status = f"OK ({info.latency_ms:.0f}ms)" if info.healthy else f"ERR: {info.error[:40]}"
+        status = probe_status(info)
         ctx_s = f"{info.context_tokens:,}" if info.context_tokens else "—"
         models_s = ", ".join(info.models[:3]) + ("…" if len(info.models) > 3 else "")
         rows.append([nname, info.dialect, pool.configs[nname].tier, ctx_s, models_s or "(無)", status])
@@ -1244,16 +1253,22 @@ def _model_entries(app: App) -> list[Any]:
     return entries
 
 
-async def _panel_model_add(app: App, scope: str) -> bool:
-    """互動的 /model add：開新增模型的面板（全螢幕與行內 TTY 都可以）。開不了面板就回傳 False，改走逐步提問。"""
+async def _panel_model_add(app: App, scope: str, edit: str = "") -> bool:
+    """互動的 /model add：開新增模型的面板（全螢幕與行內 TTY 都可以）。開不了面板就回傳 False，改走逐步提問。
+    edit 是既有節點的名稱時，游標直接停在那個節點的參數上。"""
     from .model_panel import ModelAddPanel
 
     opener = getattr(app.input_layer, "open_panel", None)
     if opener is None:
         return False
     c, pool = app.console, app.agent.services.model_pool
-    panel = ModelAddPanel(_model_entries(app), existing=set(pool.configs), scope=scope,
+    entries = _model_entries(app)
+    panel = ModelAddPanel(entries, existing=set(pool.configs), scope=scope,
                           targets={s: str(_scope_path(app, s)) for s in SCOPES})
+    mine = next((i for i, e in enumerate(entries) if e.existing and e.draft.name == edit), None)
+    if mine is not None:
+        panel._move(mine)
+        panel._move(len(entries))            # 跳到參數第一列
     if not await opener(panel):
         return False
     if panel.result is None:
@@ -1263,6 +1278,72 @@ async def _panel_model_add(app: App, scope: str) -> bool:
     name = panel.result.name
     c.print(Text(f"要讓主模型改用這個節點：/model use {name}；指定給某個角色：/model route <角色> {name}", style="dim"))
     return True
+
+
+def _model_snapshot(app: App) -> Any:
+    from ..model.pool import VALID_ROLES
+    from .model_manager import NodeRow, Snapshot
+
+    pool = app.agent.services.model_pool
+    nodes = tuple(NodeRow(name=nname, provider=ncfg.provider, tier=ncfg.tier, model=pool.models[nname].name or "",
+                          url=mask_url_password(pool.models[nname].base_url),
+                          roles=tuple(r for r in VALID_ROLES if pool.role_node_name(r) == nname),
+                          status=pool.circuit_label(nname))
+                  for nname, ncfg in pool.configs.items() if nname in pool.models)
+    return Snapshot(nodes=nodes, routes=tuple((r, pool.role_node_name(r)) for r in VALID_ROLES))
+
+
+class _Outcome:
+    """記下一段指令印出的第一行結果（灰色的附註不算；照樣印出），放回管理面板的提示列。
+    取第一行：換模型、改分流之後的重新探測還會再印幾行，那些不是這個動作的結果。"""
+    STYLES = (("red", "fg:#ef4444"), ("yellow", "fg:#eab308"), ("green", "fg:#22c55e"))
+
+    def __init__(self) -> None:
+        self.line: tuple[str, str] | None = None
+
+    def process_renderables(self, renderables: list[Any]) -> list[Any]:
+        for r in renderables:
+            style = str(getattr(r, "style", "") or "")
+            if self.line is None and isinstance(r, Text) and r.plain.strip() and "dim" not in style:
+                color = next((c for name, c in self.STYLES if name in style), "fg:#94a3b8")
+                self.line = (color, r.plain.strip().splitlines()[0])
+        return renderables
+
+
+async def _panel_model_manage(app: App) -> bool:
+    """不帶參數的 /model：開管理面板。面板回傳動作就關閉，這裡用原本的 /model 子指令執行，再開回同一個面板。
+    開不了面板時回傳 False，改印表格。"""
+    from .model_manager import ModelManagerPanel
+
+    opener = getattr(app.input_layer, "open_panel", None)
+    if opener is None:
+        return False
+    panel = ModelManagerPanel(lambda: _model_snapshot(app), lambda names: _probe_infos(app, names),
+                              asyncio.get_running_loop(), scope=MODEL_SCOPE_DEFAULT,
+                              targets={s: str(_scope_path(app, s)) for s in SCOPES})
+    opened = False
+    while await opener(panel):
+        opened = True
+        action = panel.result
+        if action is None:
+            return True
+        last = _Outcome()
+        app.console.push_render_hook(last)
+        try:
+            kind, *rest = action
+            if kind in ("add", "edit"):
+                if not await _panel_model_add(app, panel.scope, edit=rest[0] if rest else ""):
+                    return True
+            elif kind == "use":
+                await cmd_model(app, f"use {rest[0]}")
+            elif kind == "remove":
+                await cmd_model(app, f"remove {rest[0]} --scope {panel.scope}")
+            elif kind == "route":
+                await cmd_model(app, f"route {rest[0]} {rest[1]} --scope {panel.scope}")
+        finally:
+            app.console.pop_render_hook()
+        panel.reopen(last.line)
+    return opened
 
 
 @command("/model", "[名稱]", "顯示或切換模型", "config")
@@ -1285,6 +1366,8 @@ async def cmd_model(app: App, args: str) -> Result | None:
             return Result(error=True)
         parts = [parts[0], *words]
 
+    if sub == "" and _can_prompt(app) and await _panel_model_manage(app):
+        return Result()
     if sub in ("", "list"):
         _print_model_table(app)
         return Result()

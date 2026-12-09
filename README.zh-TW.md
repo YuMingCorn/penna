@@ -162,6 +162,8 @@ Windows 上也可以執行 repo 根目錄的 `install.bat`：它用 uv 建置 wh
 
 只輸入 IP 與埠（例如 `192.168.1.50:8080`）會自動補成 `http://192.168.1.50:8080/v1`，畫面上的金鑰會遮罩。`/model add`、`/model remove`、`/model route` 一樣預設寫進 `~/.penna/settings.json`，可加 `--scope user|project|local`；`/model add --api-key` 的金鑰存在 `~/.penna/.env` 的 `PENNA_KEY_<節點名稱>`。要寫的那一層被更高優先的來源（環境變數、命令列旗標、local 或專案設定）蓋過時，指令會說出真正生效的是哪一個。
 
+在互動終端機只輸入 `/model` 會開啟鍵盤管理面板：↑／↓ 選節點，Enter 換主模型（只在這次對話有效），`a` 新增、`e` 編輯、`d` 刪除（再按 `d` 或 `y` 確認），`p` 探測選到的節點、`P` 探測全部（在背景跑），Tab 切到角色分流，用 ←／→ 換角色的節點或寫入範圍，Esc 關閉。`/model list` 照舊印出表格。
+
 ### 設定來源與優先順序
 
 每個設定都依同一個順序決定，由低到高：內建預設值、套件內附的 `.env`、使用者設定檔裡 penna 自動產生的預設值、`~/.penna/.env`、使用者設定檔 `~/.penna/settings.json`（你自己設的值）、專案的 `.penna/settings.json`、專案的 `.env`、`.penna/settings.local.json`、真實的環境變數、命令列旗標。`/config get <名稱>` 會顯示目前生效的值、它來自哪一層，以及被它蓋過的值。

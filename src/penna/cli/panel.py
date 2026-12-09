@@ -609,7 +609,7 @@ def _value_style(r: ConfigRow) -> str:
 
 _PT_KEYS = {"up": "up", "down": "down", "left": "left", "right": "right", "tab": "c-i", "s-tab": "s-tab",
             "pageup": "pageup", "pagedown": "pagedown", "home": "home", "end": "end", "enter": "c-m",
-            "escape": "escape", "c-c": "c-c", "c-d": "c-d", "c-s": "c-s"}
+            "escape": "escape", "c-c": "c-c", "c-d": "c-d", "c-s": "c-s", "delete": "delete"}
 _EDIT_KEYS = ("enter", "escape", "c-c", "c-d", "c-s")
 _EDIT_IGNORED = ("up", "down", "tab", "s-tab", "pageup", "pagedown")
 
@@ -649,7 +649,8 @@ def add_panel_bindings(kb: Any, get_panel: Callable[[], Any], on_closed: Callabl
             kb.add(pt_key, filter=edit)(lambda event, n=name: feed(event, n))
     for name in _EDIT_IGNORED:
         kb.add(_PT_KEYS[name], filter=edit)(lambda event: None)
-    for char in ("q", " ", "/", "s", "r"):         # /、s、r 只在 Constants 分頁有作用（篩選、換寫入範圍、還原預設）
+    # /、s、r 只在 Constants 分頁有作用（篩選、換寫入範圍、還原預設）；a、e、d、p、P、y 給 /model 管理面板
+    for char in ("q", " ", "/", "s", "r", "a", "e", "d", "p", "P", "y"):
         kb.add(char, filter=nav)(lambda event, c=char: feed(event, text=c))
     add_edit_bindings(kb, filter=edit)
     add_ignore_alt_chords(kb, filter=base)
