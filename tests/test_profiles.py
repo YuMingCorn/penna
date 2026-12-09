@@ -8,7 +8,7 @@ from penna.cli.commands import dispatch
 from penna.context.prompt import BASE, OFFICE
 
 from .prompt_helpers import build_system_prompt
-from .test_commands import make_app, out
+from .helpers.commands import make_app, out
 
 
 def test_coding_profile_keeps_original_prompt(tmp_path):

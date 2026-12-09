@@ -7,7 +7,7 @@ import pytest
 from penna.cli.app import cycle_permission_mode
 from penna.cli.commands import dispatch
 
-from .test_cov_cli_commands import make_app
+from .helpers.cov_cli_commands import make_app
 
 
 def start_in(app, mode: str) -> None:

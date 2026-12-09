@@ -16,8 +16,8 @@ from penna.context.project import ProjectContext
 from penna.runtime import events as ev
 from penna.context.session import sessions_dir
 
-from .test_commands import make_app, out, squash
-from .test_cov_cli_commands import _sse, _start_stub, isolated_env  # noqa: F811
+from .helpers.commands import make_app, out, squash
+from .helpers.cov_cli_commands import _sse, _start_stub, isolated_env  # noqa: F811
 
 
 def _skill(root: Path, name: str, extra: str = "", body: str = "第一行\n第二行") -> None:

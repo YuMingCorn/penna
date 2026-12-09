@@ -17,7 +17,7 @@ import pytest
 
 import penna
 
-from .test_cov_cli_commands import _sse, _start_stub
+from .helpers.cov_cli_commands import _sse, _start_stub
 
 pytestmark = pytest.mark.asyncio
 

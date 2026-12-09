@@ -17,7 +17,7 @@ from penna.runtime.hooks import HookDispatcher
 from penna.tools import ToolContext, default_tools
 from penna.tools.bash import JobManager
 
-from .test_commands import make_app, out, run
+from .helpers.commands import make_app, out, run
 
 
 # ---- /language ----------------------------------------------------------------

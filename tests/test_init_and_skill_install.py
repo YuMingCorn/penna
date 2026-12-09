@@ -17,7 +17,7 @@ from penna.context.project import ProjectContext
 from penna.context.settings import load_settings
 from penna.context.skill_install import SkillInstallError, install_skills, remove_skill
 
-from .test_commands import make_app, out
+from .helpers.commands import make_app, out
 
 
 def _skill_src(root: Path, folder: str, name: str | None = None, desc: str | None = "說明") -> Path:

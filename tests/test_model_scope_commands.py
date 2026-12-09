@@ -19,7 +19,7 @@ from penna.context.settings import (load_settings, local_settings_path, reset_se
                                     settings_path_for_scope)
 from penna.model.pool import ModelNodeConfig, resolve_api_key
 
-from .test_node_config import fake_engine_nodes, isolated, make_app, out  # noqa: F401
+from .helpers.node_config import fake_engine_nodes, isolated, make_app, out  # noqa: F401
 
 KEY = "sk-live-AAAABBBBCCCCDDDD-7788"
 pytestmark = pytest.mark.usefixtures("fake_engine_nodes")

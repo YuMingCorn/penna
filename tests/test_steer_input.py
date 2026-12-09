@@ -35,25 +35,13 @@ from penna.runtime.loop import query
 
 from .fake import FakeModel, call, text
 from .interrupt_helpers import Gate, gated_tool
-from .test_ask_form import RAW, brief, questions
-from .test_ask_user import YEAR
-from .test_screen import until
+from .helpers.ask_form import RAW, brief, questions
+from .helpers.ask_user import YEAR
+from .helpers.screen import until
 from .agent_factory import make_agent, scoped_engine
+from .helpers.steer_input import GUARD_S, FakeTTY, NeverSession, tty_router, live, keys
 
-GUARD_S = 0.3
 CHOICES = [Choice("y", "允許"), Choice("n", "拒絕")]
-
-
-class FakeTTY:
-    def isatty(self) -> bool:
-        return True
-
-
-class NeverSession:
-    """主提示的 PromptSession 替身：這些測試不該走到它。"""
-
-    def prompt(self, *args, **kwargs):
-        raise AssertionError("主提示不該在請求執行中被讀")
 
 
 class RecordingSession:
@@ -68,27 +56,8 @@ class RecordingSession:
         return self.line
 
 
-def tty_router(pipe, *, console: Console | None = None) -> InputRouter:
-    console = console or Console(file=io.StringIO(), width=100, highlight=False)
-    router = InputRouter(console, stdin=FakeTTY(), pt_input=pipe, pt_output=DummyOutput())
-    router._loop = asyncio.get_running_loop()
-    router._started = True
-    router._tty_session = NeverSession()
-    router._steer.guard_s = GUARD_S
-    assert router.is_interactive_tty
-    return router
-
-
 def shown(router: InputRouter) -> str:
     return router.console.file.getvalue()
-
-
-async def live(router: InputRouter) -> None:
-    await until(lambda: router.steer_live)
-
-
-def keys(pipe, text_: str) -> None:
-    pipe.send_text(text_)
 
 
 def fake_clock(router: InputRouter) -> list[float]:

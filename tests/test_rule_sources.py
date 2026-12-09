@@ -18,7 +18,7 @@ from penna.tools.base import Tool, obj
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
-from .test_commands import make_app, out, run
+from .helpers.commands import make_app, out, run
 
 
 def write_settings(path: Path, permissions: dict) -> None:

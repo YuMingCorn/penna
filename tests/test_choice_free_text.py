@@ -15,7 +15,7 @@ from penna.cli.input_layer import Choice
 
 from .terminal.keys import (ALT_B, ALT_BACKSPACE, BACKSPACE, CTRL_BACKSPACE, CTRL_LEFT, CTRL_U, CTRL_W, CTRL_Z, ENTER,
                             ESC, LEFT, UNKNOWN_CSI, bracketed)
-from .test_ask_form import tty_router
+from .helpers.ask_form import tty_router
 
 CHOICES = [Choice("y", "允許"), Choice("n", "拒絕", value="deny")]
 TIMEOUT_S = 15

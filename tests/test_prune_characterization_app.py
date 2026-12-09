@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -13,26 +12,8 @@ from rich.console import Console
 from penna.cli import app as cli_app
 from penna.cli.app import build
 from penna.cli.args import parse_args
-from penna.context.config import LoadedEnv
+from tests.helpers.prune_characterization_app import work, _session
 
-from .user_file_helpers import settle_user_file
-
-
-@pytest.fixture
-def work(tmp_path, monkeypatch) -> Path:
-    """Own home folder, clean AGENT_* and OPENAI_* variables, no .env loading; returns the project folder."""
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
-    for var in list(os.environ):
-        if var.startswith(("AGENT_", "OPENAI_", "PENNA_")):
-            monkeypatch.delenv(var)
-    monkeypatch.setenv("PENNA_HOME", str(home / "penna-home"))
-    settle_user_file()
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
-    folder = tmp_path / "repo"
-    folder.mkdir()
-    return folder
 
 
 def _settings(work: Path, data: dict) -> None:
@@ -112,47 +93,6 @@ def test_all_kinds_together_come_out_in_loop_order(work):
 
 
 # ---- run_session: the slash-command path of the interactive loop ----------------------------------
-
-def _session(work: Path, monkeypatch, lines: list[str]):
-    from penna.cli.input_layer import InputRouter
-    from penna.context.config import Config
-    from penna.context.project import ProjectContext
-    from penna.context.session import Session
-
-    from .agent_factory import make_agent
-    from .fake import FakeModel, text
-
-    class Model(FakeModel):
-        base_url = "http://127.0.0.1:8080/v1"
-
-        async def resolve_name(self):
-            return "fake"
-
-        async def probe_context_window(self):
-            return 64_000
-
-    model = Model(text("答覆"))
-    cfg = Config.from_env()
-    cfg.workdir, cfg.browser, cfg.context_tokens = work, False, 128_000
-    agent = make_agent(work, model, mode="default", session=Session.create(work, persist=False))
-    agent.use_project(ProjectContext.load(work))
-    monkeypatch.setattr(cli_app, "build", lambda args, console: (agent, cfg))
-    monkeypatch.setattr(cli_app, "setup_windows_console", lambda: None)
-    scripted = iter(lines)
-
-    class Router(InputRouter):
-        def start(self):
-            self._started = True
-
-        async def next_prompt(self):
-            try:
-                return next(scripted)
-            except StopIteration:
-                raise EOFError
-
-    monkeypatch.setattr(cli_app, "InputRouter", Router)
-    return agent, model, scripted
-
 
 def _command_output(capsys) -> list[str]:
     out = capsys.readouterr().out.replace("\r", "")

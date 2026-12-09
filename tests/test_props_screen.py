@@ -15,7 +15,7 @@ from penna.cli.history import PennaHistory
 from penna.cli.screen import FullScreen, cut_cells, fmt_elapsed, waiting_rows, wrap_fragments
 from penna.cli.tui_state import Activity
 
-from .test_screen import Harness, until
+from .helpers.screen import Harness, until
 
 PROFILE = dict(deadline=None, derandomize=True, database=None,
                suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])

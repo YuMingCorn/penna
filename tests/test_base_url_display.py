@@ -14,7 +14,7 @@ from penna.model.client import OpenAIModel
 from penna.model.pool import ModelPool
 
 from .agent_factory import make_agent
-from .test_commands import make_app as make_plain_app
+from .helpers.commands import make_app as make_plain_app
 
 URL_PASSWORD = "S3cretPw"
 URL_QUERY_KEY = "QueryKey123"

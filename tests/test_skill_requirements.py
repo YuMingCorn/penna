@@ -11,7 +11,7 @@ from penna.cli.commands import dispatch
 from penna.context.project import ProjectContext, render_skills
 
 from .interrupt_helpers import gated_tool
-from .test_commands import make_app
+from .helpers.commands import make_app
 
 pytestmark = pytest.mark.asyncio
 

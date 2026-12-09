@@ -20,7 +20,7 @@ from penna.context.session import Session
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 
-from .test_window_fact import URL, FakeOllama, run_query
+from .helpers.window_fact import URL, FakeOllama, run_query
 from .agent_factory import make_agent
 from penna.config.defaults import int_constant
 

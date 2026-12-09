@@ -34,10 +34,10 @@ from penna.tools.browser import BrowserSession
 from penna.tools.web import web_tools
 
 from .fake import FakeModel, call, text
-from .test_browser import FakeBackend
-from .test_cov_cli_commands import isolated_env  # noqa: F401  pytest fixture
-from .test_settings_panel import PanelLayer
-from .test_settings_panel import make_app as make_config_app
+from .helpers.browser import FakeBackend
+from .helpers.cov_cli_commands import isolated_env  # noqa: F401  pytest fixture
+from .helpers.settings_panel import PanelLayer
+from .helpers.settings_panel import make_app as make_config_app
 from .agent_factory import make_agent
 
 

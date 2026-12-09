@@ -27,9 +27,9 @@ from penna.context.settings import settings_path_for_scope
 from penna.model.pool import ModelNodeConfig
 
 from .terminal.keys import ENTER
-from .test_node_config import fake_engine_nodes, make_app, out  # noqa: F401  （fixture 由 usefixtures 取用）
-from .test_screen import Harness, transcript_text, until
-from .test_text_field_selection_and_ime import (CTRL_A, SELECTION_CASES, SHIFT_LEFT, Term, _assert_cjk_steps,
+from .helpers.node_config import fake_engine_nodes, make_app, out  # noqa: F401  （fixture 由 usefixtures 取用）
+from .helpers.screen import Harness, transcript_text, until
+from .helpers.text_field_selection_and_ime import (CTRL_A, SELECTION_CASES, SHIFT_LEFT, Term, _assert_cjk_steps,
                                                 _tty_term_router, _type_and_track)
 
 KEY = "sk-ant-api03-SECRETSECRETSECRET-9f3a1234"
@@ -388,7 +388,7 @@ async def test_the_panel_can_change_an_existing_nodes_key(tmp_path):
 @pytest.mark.usefixtures("fake_engine_nodes")
 @pytest.mark.asyncio
 async def test_layers_without_a_panel_still_get_the_step_by_step_flow(tmp_path):
-    from .test_model_add_flow import ScriptedLayer
+    from .helpers.model_add_flow import ScriptedLayer
 
     app = make_app(tmp_path)
     app.input_layer = ScriptedLayer(["ollama", None, None, "qwen", "primary", "", "yes"])

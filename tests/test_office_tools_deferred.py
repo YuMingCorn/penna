@@ -11,7 +11,7 @@ from rich.console import Console
 from penna.context.config import LoadedEnv
 
 from .fake import FakeModel
-from .test_commands import make_app, out
+from .helpers.commands import make_app, out
 from .agent_factory import make_agent
 
 OFFICE_TOOLS = {"WriteSpreadsheet", "UpdateSpreadsheet", "AggregateCells", "WriteDocument"}

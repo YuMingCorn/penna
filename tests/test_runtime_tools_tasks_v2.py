@@ -36,7 +36,7 @@ from penna.tools.base import (RENDER_ARG_CHARS, RENDER_RESULT_CHARS, Tool, ToolC
 from penna.context.config import LoadedEnv
 
 from .fake import FakeModel, call, text
-from .test_state_and_config import make_app, run as run_command
+from .helpers.state_and_config import make_app, run as run_command
 from .agent_factory import make_agent
 from .runner_helpers import wait_task, task_record
 

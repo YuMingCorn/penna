@@ -9,7 +9,7 @@ from hypothesis import HealthCheck, Phase, given, settings, strategies as st
 
 from penna.cli.history import PennaHistory
 
-from .test_screen import Harness
+from .helpers.screen import Harness
 
 typed_lines = st.lists(st.text(alphabet=st.sampled_from(list("abcxyz中文")), min_size=2, max_size=6),
                        min_size=1, max_size=3, unique=True)

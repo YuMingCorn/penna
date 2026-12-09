@@ -9,7 +9,7 @@ from prompt_toolkit.keys import Keys
 
 from penna.cli.steering import _INTERRUPT, SteerInput
 
-from .test_screen import Harness, until
+from .helpers.screen import Harness, until
 
 
 # ---- 全螢幕 TUI（cli/screen.py）：快捷鍵說明 → 補全選單 → 中斷 → 閒置時 Esc Esc 清空 ----------------

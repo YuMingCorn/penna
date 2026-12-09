@@ -5,38 +5,24 @@ InputRouter 的測試用真的 prompt_toolkit 應用程式，輸入從管線送�
 from __future__ import annotations
 
 import asyncio
-import io
 
 import pytest
 from prompt_toolkit.input import create_pipe_input
-from prompt_toolkit.output import DummyOutput
-from rich.console import Console
 
 from penna.cli.ask_form import QuestionForm, skipped_answer
 from penna.cli.input_layer import InputRouter
 from penna.runtime import events as ev
-from penna.tools.ask_user import parse_questions
 
 from .terminal import keys as vt            # VT 序列（和 Settings 欄位、選單自由輸入的測試共用）
-from .test_ask_user import FORMAT, NOTE, YEAR
-from .test_screen import Harness, transcript_text, until
+from .helpers.ask_user import FORMAT, NOTE, YEAR
+from .helpers.screen import Harness, transcript_text, until
+from .helpers.ask_form import RAW, questions, brief, tty_router
 
 TIMEOUT_S = 15
 
 # QuestionForm.handle 收到的按鍵名稱（prompt_toolkit 的名稱；可印出的字元就是它自己）
 UP, DOWN, LEFT, RIGHT, TAB, SHIFT_TAB = "up", "down", "left", "right", "tab", "s-tab"
 ENTER, ESC, CTRL_D, CTRL_C, BACKSPACE = "enter", "escape", "c-d", "c-c", "backspace"
-# 送進管線的原始位元組（模擬終端機收到的按鍵）
-RAW = {"up": "\x1b[A", "down": "\x1b[B", "left": "\x1b[D", "right": "\x1b[C", "enter": "\r", "esc": "\x1b",
-       "c-d": "\x04", "c-c": "\x03"}
-
-
-def questions(*raw: dict) -> list[ev.Question]:
-    parsed = parse_questions({"questions": list(raw)})
-    assert not isinstance(parsed, str), parsed
-    return parsed
-
-
 def form(*raw: dict, who: str = "penna") -> QuestionForm:
     return QuestionForm(questions(*raw), who=who)
 
@@ -49,10 +35,6 @@ def press(f: QuestionForm, *keys: str) -> QuestionForm:
 
 def screen(f: QuestionForm) -> str:
     return "".join(t for _, t in f.render())
-
-
-def brief(answers: list[ev.QuestionAnswer]) -> list[tuple]:
-    return [(a.header, a.selected, a.text, a.skipped) for a in answers]
 
 
 # ---- 版面 ----------------------------------------------------------------------------
@@ -358,18 +340,6 @@ def test_skipped_answer_helper_marks_a_question_skipped():
 
 # ---- InputRouter 的 TTY 路徑：真的 prompt_toolkit 應用程式，按鍵從管線送進去 -------------------
 
-class FakeTTY:
-    def isatty(self) -> bool:
-        return True
-
-
-class DeadSession:
-    """逐行輸入的 PromptSession 替身：一讀就是 Ctrl-D。"""
-
-    def prompt(self, *args, **kwargs):
-        raise EOFError
-
-
 class LineSession:
     """逐行輸入的 PromptSession 替身：使用者打了一句話。"""
 
@@ -378,16 +348,6 @@ class LineSession:
 
     def prompt(self, *args, **kwargs):
         return self.line
-
-
-def tty_router(pipe) -> InputRouter:
-    router = InputRouter(Console(file=io.StringIO(), width=100), stdin=FakeTTY(), pt_input=pipe, pt_output=DummyOutput())
-    router._loop = asyncio.get_running_loop()
-    router._started = True
-    router._tty_session = DeadSession()
-    router._ask_session = DeadSession()           # 詢問用不接輸入歷史的另一個提示（InputRouter._ask_prompt_session）
-    assert router.is_interactive_tty
-    return router
 
 
 async def ask(router: InputRouter, *raw: dict, who: str = "penna") -> list[ev.QuestionAnswer]:

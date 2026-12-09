@@ -1891,7 +1891,7 @@ async def test_the_usage_view_names_both_points_under_precompute_and_the_old_one
 # ---- U4: leaving the program ----------------------------------------------------------------------------------------
 
 from penna.cli import app as cli_app  # noqa: E402
-from tests.test_prune_characterization_app import _session, work  # noqa: E402,F401  (work is a fixture used by _session)
+from tests.helpers.prune_characterization_app import _session, work  # noqa: E402,F401  (work is a fixture used by _session)
 
 
 @pytest.mark.asyncio

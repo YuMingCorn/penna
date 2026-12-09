@@ -11,7 +11,7 @@ import pytest
 from penna.cli import app as cli_app
 from penna.runtime import events as ev
 
-from .test_screen_launch import Launch, fake_agent, work  # noqa: F401  (work is a fixture)
+from .helpers.screen_launch import Launch, fake_agent, work  # noqa: F401  (work is a fixture)
 
 ESC = "\x1b"
 EXIT_KEYS = "\x04\x04"
@@ -85,7 +85,7 @@ async def test_esc_in_the_steering_line_interrupts_a_slash_command_and_an_instan
 
     from penna.cli.input_layer import InputRouter
 
-    from .test_steer_input import FakeTTY
+    from .helpers.steer_input import FakeTTY
 
     model = HangingModel()
     agent, cfg = fake_agent(work, model)
@@ -137,7 +137,7 @@ async def test_a_picker_opened_by_a_slash_command_inside_the_steering_scope_take
 
     from penna.cli.input_layer import InputRouter
 
-    from .test_steer_input import FakeTTY, NeverSession
+    from .helpers.steer_input import FakeTTY, NeverSession
 
     agent, cfg = fake_agent(work)
     monkeypatch.setattr(cli_app, "build", lambda args, console: (agent, cfg))

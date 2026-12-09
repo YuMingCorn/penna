@@ -11,7 +11,7 @@ from penna.cli.commands import SKILL_PATH_MISSING, SKILL_PATH_UNKNOWN, _short, _
 from penna.context.project import ProjectContext, Skill, guard_root, safe_resolve, user_home
 from penna.permission.engine import _user_config_dir_or_none
 
-from .test_commands import make_app, out, squash
+from .helpers.commands import make_app, out, squash
 
 def _skill(root: Path, folder: str, body: str = "skill body line") -> Path:
     d = root / ".penna" / "skills" / folder

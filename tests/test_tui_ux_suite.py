@@ -33,7 +33,7 @@ from penna.runtime.usage import UsageTracker
 from penna.tools.base import ToolOutput
 from tests.agent_factory import make_agent
 from tests.fake import FakeModel, call, text
-from tests.test_screen import Harness, transcript_text, until
+from tests.helpers.screen import Harness, transcript_text, until
 
 
 # ---- Item 9: AskUser inline expansion below conversation --------------------

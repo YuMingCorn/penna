@@ -13,10 +13,10 @@ from penna.cli.render import Renderer
 
 from .agent_factory import make_agent
 from .fake import FakeModel
-from .test_cov_cli_commands import make_app, out
-from .test_screen import Harness, transcript_text
-from .test_screen_cards import calls, done, wire
-from .test_screen_launch import Launch, fake_agent, work  # noqa: F401  (work is a fixture)
+from .helpers.cov_cli_commands import make_app, out
+from .helpers.screen import Harness, transcript_text
+from .helpers.screen_cards import calls, done, wire
+from .helpers.screen_launch import Launch, fake_agent, work  # noqa: F401  (work is a fixture)
 
 
 def test_clear_in_the_fullscreen_removes_the_old_transcript_and_keeps_one_confirmation_line(work, monkeypatch):  # noqa: F811

@@ -21,7 +21,7 @@ from penna.cli import screen as screen_mod
 from penna.cli.screen import Transcript, ansi_fragments
 from penna.cli.term import RESET, replay_text, split_raw_lines
 
-from .test_transcript import norm
+from .helpers.transcript import norm
 
 # derandomize：每次跑同一批例子，失敗一定能重現（和 tests/test_transcript.py 一樣）
 FAST = settings(max_examples=400, deadline=None, derandomize=True, suppress_health_check=list(HealthCheck))

@@ -13,7 +13,7 @@ from penna.cli.app import make_permission_prompt
 from penna.cli.render import Renderer
 from penna.runtime import events as ev
 
-from .test_screen import Harness, until
+from .helpers.screen import Harness, until
 
 REQ = ev.PermissionRequest(tool_call_id="p1", tool="Bash", args={"command": "rm -rf build"}, reason="x")
 

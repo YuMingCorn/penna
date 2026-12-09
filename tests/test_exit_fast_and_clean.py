@@ -11,7 +11,7 @@ from penna.runtime.agent import RuntimeServices
 from penna.tools.mcp import MCPManager
 
 from .fake import FakeModel
-from .test_mcp_process_tree import _alive, _force_kill, _start, _wait_gone
+from .helpers.mcp_process_tree import _alive, _force_kill, _start, _wait_gone
 
 
 @pytest.mark.asyncio

@@ -22,8 +22,8 @@ from penna.cli.history import PennaHistory
 from penna.cli.input_layer import InputRouter
 from penna.cli.screen import FullScreen
 
-from .test_screen import transcript_text, until
-from .test_settings_panel import make_panel
+from .helpers.screen import transcript_text, until
+from .helpers.settings_panel import make_panel
 
 UP, DOWN, CTRL_R, CTRL_C = "\x1b[A", "\x1b[B", "\x12", "\x03"
 

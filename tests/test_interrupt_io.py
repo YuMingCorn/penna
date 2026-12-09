@@ -32,11 +32,11 @@ from penna.permission.engine import PermissionEngine
 from penna.runtime.loop import PermissionResult, query
 from penna.task.worktree import WorktreeManager
 from penna.task.store import TaskStore
-from penna.tools.shell import current_shell
 
 from .fake import FakeModel, call, text
 from .interrupt_helpers import Gate, assert_clean_teardown, assert_valid_history, cancel_at
 from .agent_factory import make_agent
+from .helpers.interrupt_io import shell_command
 
 pytestmark = pytest.mark.asyncio
 
@@ -143,15 +143,6 @@ import os, sys, time
 open(os.path.join(sys.argv[1], "child.pid"), "w").write(str(os.getpid()))
 time.sleep(60)
 """
-
-
-def shell_command(*argv: str) -> str:
-    kind = current_shell().kind
-    if kind in ("sh", "bash"):
-        return " ".join("'" + a.replace("\\", "/") + "'" for a in argv)
-    if kind == "powershell":
-        return "& " + " ".join("'" + a + "'" for a in argv)
-    return " ".join('"' + a + '"' for a in argv)
 
 
 async def test_cancel_running_bash_kills_whole_process_tree(tmp_path):

@@ -11,27 +11,11 @@ import pytest
 from rich.text import Text
 
 from penna.cli.input_layer import Choice
-from penna.cli.render import Renderer
 from penna.runtime import events as ev
 
-from .test_screen import Harness, plain, transcript_text, until
-from .test_screen_launch import Launch, fake_agent, work  # noqa: F401   work 是 fixture：pytest 從這個模組的名稱表找
-
-
-def calls(*ids: str, name: str = "Read") -> list[ev.ToolCall]:
-    return [ev.ToolCall(id=i, name=name, args={"file_path": f"{i}.py"}) for i in ids]
-
-
-def done(i: str, content: str, name: str = "Read", **kw) -> ev.ToolResult:
-    return ev.ToolResult(tool_call_id=i, name=name, content=content, **kw)
-
-
-def wire(h: Harness, **kw) -> Renderer:
-    """和 amain 一樣的接法：Renderer 寫進全螢幕的 console 與狀態，卡片走 put_card，Ctrl+O 走 toggle_all_cards。"""
-    r = Renderer(h.screen.console, ui_store=h.screen.ui.store, **kw)
-    r.card_sink = h.screen.put_card
-    h.screen.on_toggle_expand = r.toggle_all_cards
-    return r
+from .helpers.screen import Harness, plain, transcript_text, until
+from .helpers.screen_launch import Launch, fake_agent, work  # noqa: F401   work 是 fixture：pytest 從這個模組的名稱表找
+from .helpers.screen_cards import calls, done, wire
 
 
 def top_row(h: Harness) -> str:

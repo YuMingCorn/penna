@@ -9,7 +9,7 @@ import pytest
 
 from penna.runtime import events as ev
 
-from .test_screen import Harness, until
+from .helpers.screen import Harness, until
 
 COLOR = ev.Question(header="顏色", question="選哪個顏色？",
                     options=[ev.QuestionOption(label="紅"), ev.QuestionOption(label="藍", description="比較冷")])

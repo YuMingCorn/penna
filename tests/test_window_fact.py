@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import io
-import json
 
 import httpx
 import pytest
@@ -16,63 +15,12 @@ from penna.context.compact import CompactionConfig, compute_compaction_threshold
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from penna.runtime import events as ev
-from penna.runtime.loop import query
 from penna.context.config import LoadedEnv
 from .agent_factory import make_agent
 from penna.config.defaults import int_constant
+from .helpers.window_fact import MODEL, URL, FakeOllama, run_query
 
 DEFAULT_CONTEXT_TOKENS = int_constant("DEFAULT_CONTEXT_WINDOW")
-
-
-MODEL = "qwen3:8b"
-URL = "http://ollama.test:11434/v1"
-
-
-class FakeOllama:
-    """假的 Ollama 伺服器。loaded：/api/ps 回報的 context_length（None＝模型還沒載入，清單是空的；
-    ps_status 不是 200＝這個版本沒有 /api/ps）。loaded_after_chat：第一次聊天回應之後 /api/ps 才有的值。
-    calls 記下每個請求 (方法, 路徑, 內容)。"""
-
-    def __init__(self, *, loaded: int | None = 4096, loaded_after_chat: int | None = None, model: str = MODEL,
-                 train_limit: int | None = 131072, ps_status: int = 200, prompt_tokens: int = 10,
-                 down: Exception | None = None) -> None:
-        self.loaded, self.loaded_after_chat, self.model = loaded, loaded_after_chat, model
-        self.train_limit, self.ps_status, self.prompt_tokens, self.down = train_limit, ps_status, prompt_tokens, down
-        self.installed = [model]                   # 伺服器上有的模型
-        self.calls: list[tuple[str, str, bytes]] = []
-
-    def to(self, path: str, method: str | None = None) -> list[bytes]:
-        return [body for m, p, body in self.calls if p == path and (method is None or m == method)]
-
-    def transport(self) -> httpx.MockTransport:
-        def handler(request: httpx.Request) -> httpx.Response:
-            path = request.url.path
-            self.calls.append((request.method, path, request.content))
-            if self.down is not None:
-                raise self.down
-            if path == "/v1/models":
-                return httpx.Response(200, json={"data": [{"id": n, "owned_by": "library"} for n in self.installed]})
-            if path == "/api/tags":
-                return httpx.Response(200, json={"models": [{"name": n} for n in self.installed]})
-            if path == "/api/ps":
-                models = [{"name": self.model, "model": self.model, "context_length": self.loaded}] if self.loaded else []
-                return httpx.Response(self.ps_status, json={"models": models})
-            if path == "/api/show":
-                info = {"model_info": {"qwen3.context_length": self.train_limit}} if self.train_limit else {}
-                return httpx.Response(200, json=info)
-            if path.endswith("/chat/completions"):
-                if self.loaded_after_chat:
-                    self.loaded, self.loaded_after_chat = self.loaded_after_chat, None
-                chunk = {"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}],
-                         "usage": {"prompt_tokens": self.prompt_tokens, "completion_tokens": 1,
-                                   "total_tokens": self.prompt_tokens + 1}}
-                body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
-                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
-            return httpx.Response(404, json={})
-        return httpx.MockTransport(handler)
-
-    def model_client(self, url: str = URL, **kw) -> OpenAIModel:
-        return OpenAIModel(base_url=url, api_key="local", model=self.model, transport=self.transport(), **kw)
 
 
 def make_ctx(tmp_path, model: OpenAIModel, pool: ModelPool | None = None) -> Agent:
@@ -240,10 +188,6 @@ async def test_no_reprobe_when_the_engine_already_reported_the_exact_window():
 
 
 # ---- 疑似被引擎截斷：只警告，每個節點每個會話一次 ----------------------------------------------------
-
-async def run_query(ctx: Agent, tmp_path, text: str) -> list[ev.Event]:
-    return [e async for e in query(text, ctx)]
-
 
 def notices(events: list[ev.Event]) -> list[str]:
     return [e.text for e in events if isinstance(e, ev.Notice) and "疑似被引擎截斷" in e.text]

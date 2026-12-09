@@ -22,32 +22,13 @@ import penna.cli.screen as screen_mod
 from penna.cli.screen import SPINNER, FullScreen, fmt_elapsed
 from penna.cli.tui_state import Activity
 
-from .test_screen import Harness, transcript_text, until
+from .helpers.screen import Harness, transcript_text, until
+from .helpers.screen_redraw import Frames
 
 
 def tune(monkeypatch, **values: float) -> None:
     for name, value in values.items():
         monkeypatch.setattr(screen_mod, name, value, raising=False)
-
-
-class Frames:
-    """數 after_render（每畫完一幀一次）。"""
-
-    def __init__(self, screen: FullScreen) -> None:
-        self.times: list[float] = [time.monotonic()]
-        screen.app.after_render += lambda _app: self.times.append(time.monotonic())
-
-    def __len__(self) -> int:
-        return len(self.times) - 1
-
-    async def settle(self, quiet: float = 0.2, timeout: float = 3.0) -> None:
-        """等到至少 quiet 秒沒有新的幀（啟動時的幾幀、歷史載入的重繪）。"""
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            if time.monotonic() - self.times[-1] >= quiet:
-                return
-            await asyncio.sleep(0.02)
-        raise AssertionError("frames never settled")
 
 
 def rows(h: Harness) -> list[str]:

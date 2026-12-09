@@ -17,13 +17,11 @@ from rich.console import Console
 from penna.cli.app import build, run_once
 from penna.cli.args import parse_args
 from penna.cli.tui_state import AppState, AppStateStore, RunningTool
-from penna.cli.commands import App, dispatch, repetition_config
+from penna.cli.commands import repetition_config
 from penna.cli.render import Renderer
-from penna.cli.views import effective_window
 from penna.context.compact import CompactionConfig
 from penna.context.config import (CONFIG_FIELD, CONFIG_SPECS, Config,
                                           compaction_for)
-from penna.context.session import Session
 from penna.context.settings import (load_settings, reset_setting, save_local_model_settings,
                                             save_setting, settings_path_for_scope)
 from penna.model.client import OpenAIModel
@@ -34,7 +32,7 @@ from penna.context.config import LoadedEnv
 from penna.tools.base import Tool, obj
 
 from .fake import FakeModel, call, text
-from .agent_factory import make_agent
+from .helpers.state_and_config import make_app, run
 
 SECRET = "sk-supersecret1234"
 
@@ -58,26 +56,6 @@ def work(tmp_path) -> Path:
     path = tmp_path / "repo"
     path.mkdir()
     return path
-
-
-def make_app(workdir: Path, model=None, **cfg_over) -> App:
-    cfg = Config.from_env()
-    cfg.workdir = workdir
-    for key, value in cfg_over.items():
-        setattr(cfg, key, value)
-    ctx = make_agent(workdir, model if model is not None else FakeModel(), mode="default", max_turns=cfg.max_turns, compaction=compaction_for(cfg), language=cfg.language, session=Session.create(workdir, persist=False))
-    console = Console(force_terminal=False, width=220, file=io.StringIO())
-    # 和 app.py 一樣傳函式：視窗會隨設定與模型節點而變，不能是建立時的快照
-    return App(console=console, agent=ctx, renderer=Renderer(console, window=lambda: effective_window(ctx, cfg)), cfg=cfg)
-
-
-async def run(app: App, line: str) -> str:
-    """清空主控台緩衝、執行一行指令，回傳這行指令的輸出。"""
-    buf = app.console.file
-    buf.seek(0)
-    buf.truncate()
-    await dispatch(line, app)
-    return buf.getvalue()
 
 
 def read_json(path: Path) -> dict:

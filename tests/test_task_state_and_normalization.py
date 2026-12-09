@@ -8,18 +8,17 @@ import pytest
 
 from penna.context.session import Session
 from penna.runtime import events as ev
-from penna.runtime.executor import StreamingToolExecutor, ToolCallState
-from penna.runtime.hooks import HookDispatcher
+from penna.runtime.executor import ToolCallState
 from penna.runtime.loop import query
-from penna.permission.engine import Decision
 from penna.task.store import ICON, STATUSES, TERMINAL_STATUSES, VALID_TRANSITIONS, TaskError, TaskStore
-from penna.tools.base import Tool, ToolContext, ToolRegistry, obj
+from penna.tools.base import Tool, ToolContext, obj
 from penna.tools.bash import JobManager
 from penna.tools.schema import build_example_args, format_example_hint
 from penna.tools.tasks import task_tools
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
+from .helpers.task_state_and_normalization import _task_executor
 
 
 # ---- TaskStore state machine & verification fields ----------------------------------------
@@ -114,28 +113,6 @@ def test_build_example_args_and_format_example_hint():
 
 
 # ---- Executor normalization, degenerate args & Task tools --------------------------------
-
-async def _allow(tool, args, messages):
-    return Decision("allow")
-
-
-class _Perms:
-    def suggest_rules(self, at, tool, args):
-        return []
-
-    def persists(self, tool):
-        return False
-
-    def remember(self, at, tool, args):
-        return None
-
-
-def _task_executor(tmp_path):
-    store = TaskStore.for_workdir(tmp_path)
-    agent = make_agent(tmp_path, FakeModel(), session=Session(tmp_path / "s.jsonl", persist=False))
-    agent.services.permissions = _Perms()
-    return store, StreamingToolExecutor(ToolRegistry().add(*task_tools(store)), agent, HookDispatcher(tmp_path), _allow)
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("raw", ["", "null", "None", "undefined", "[]", "[ ]", '""', "{}", "{ }"])

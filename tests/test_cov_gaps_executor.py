@@ -6,20 +6,13 @@ import asyncio
 
 import pytest
 
-from penna.context.session import Session
 from penna.permission.engine import Decision
 from penna.runtime import events as ev
-from penna.runtime.executor import (
-    Forwarded,
-    PermissionResult,
-    StreamingToolExecutor,
-    ToolCallState,
-)
+from penna.runtime.executor import Forwarded, PermissionResult
 from penna.runtime.hooks import HookDispatcher, HookOutcome
-from penna.tools.base import Tool, ToolOutput, ToolRegistry, obj
+from penna.tools.base import ToolOutput
+from tests.helpers.cov_gaps_executor import _tool, _make, _call, _drain, _results_of
 
-from .agent_factory import make_agent
-from .fake import FakeModel
 
 
 def _hooks(tmp_path, **script) -> HookDispatcher:
@@ -28,69 +21,6 @@ def _hooks(tmp_path, **script) -> HookDispatcher:
     for event, value in script.items():
         dispatcher.add(event, value if callable(value) else (lambda payload, v=value: v), name=f"{event}-hook")
     return dispatcher
-
-
-class FakePerms:
-    def __init__(self):
-        self.remembered = []
-        self.suggestions = []
-
-    def suggest_rules(self, at, tool, args):
-        return self.suggestions
-
-    def persists(self, tool):
-        return False
-
-    def remember(self, at, tool, args):
-        self.remembered.append(args)
-
-
-async def allow(tool, args, messages):
-    return Decision("allow")
-
-
-def _tool(name="Read", run=None, read_only=True, required=("x",), kind="read", read_only_fn=None):
-    async def default_run(args, ctx):
-        return f"ran {name} {args.get('x')}"
-
-    return Tool(
-        name,
-        "d",
-        obj({"x": {"type": "string"}}, list(required)),
-        run or default_run,
-        kind=kind,
-        read_only=read_only,
-        read_only_fn=read_only_fn,
-    )
-
-
-def _make(tmp_path, *tools, hooks=None, check=allow, can_use_tool=None, checkpoints=None, cp_taken=None):
-    agent = make_agent(tmp_path, FakeModel(), session=Session(tmp_path / "s1.jsonl", persist=False),
-                       checkpoints=checkpoints)
-    agent.services.permissions = FakePerms()
-    agent.scope.name = "main"
-    registry = ToolRegistry().add(*tools)
-    return StreamingToolExecutor(
-        registry,
-        agent,
-        hooks or HookDispatcher(tmp_path),
-        check,
-        can_use_tool=can_use_tool,
-        cp_taken=cp_taken,
-        cp_label="L",
-    )
-
-
-def _call(i, name="Read", raw='{"x": "1"}', id_=None):
-    return ToolCallState(id=id_ or f"c{i}", name=name, raw_args=raw, index=i)
-
-
-async def _drain(ex, calls):
-    return [e async for e in ex.finish(calls)]
-
-
-def _results_of(events):
-    return [e for e in events if isinstance(e, ev.ToolResult)]
 
 
 # ---------- maybe_launch gating ----------

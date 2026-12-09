@@ -19,7 +19,7 @@ from penna.cli import history as hist
 from penna.cli.history import HISTORY_FILE, SECRET_PATTERNS, TRIM_SLACK, PennaHistory, is_secret, make_history
 from penna.context.config import CONFIG_SPECS, Config, user_config_dir
 
-from .test_screen import Harness, until
+from .helpers.screen import Harness, until
 
 
 def entries(path: Path) -> list[str]:

@@ -12,31 +12,10 @@ from penna.cli.commands import dispatch
 from penna.cli.completion import make_completer
 from penna.context.settings import settings_path_for_scope
 
-from .test_node_config import fake_engine_nodes, isolated, make_app, out  # noqa: F401
+from .helpers.node_config import fake_engine_nodes, isolated, make_app, out  # noqa: F401
+from .helpers.model_add_flow import ScriptedLayer
 
 pytestmark = pytest.mark.asyncio
-
-
-class ScriptedLayer:
-    """依序回答 ask_choice / ask_text；答案是 EOFError 時當成按了 Esc。"""
-    is_interactive_tty = True
-
-    def __init__(self, answers: list) -> None:
-        self.answers = list(answers)
-        self.prompts: list[str] = []
-
-    async def _next(self, prompt: str, default: str) -> str:
-        self.prompts.append(prompt)
-        answer = self.answers.pop(0)
-        if answer is EOFError:
-            raise EOFError
-        return default if answer is None else answer
-
-    async def ask_choice(self, prompt, choices, *, default=None, **_):
-        return await self._next(prompt, default or "")
-
-    async def ask_text(self, prompt, *, default=""):
-        return await self._next(prompt, default)
 
 
 def _saved(tmp_path: Path) -> dict:

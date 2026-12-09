@@ -17,7 +17,7 @@ from penna.context.settings import (load_settings, local_settings_path, reset_co
                                     settings_path_for_scope)
 from penna.context.user_file import read_baseline, sync_user_file
 
-from .test_settings_panel import PanelLayer, make_app, press, text
+from .helpers.settings_panel import PanelLayer, make_app, press, text
 
 NORMAL = "READ_MAX_OUTPUT"                 # 即時生效，預設 30,000，範圍 1,000 ~ 10,000,000
 RESTART = "MAX_PARALLEL_TOOLS"             # Restart-Bound，預設 8，範圍 1 ~ 256

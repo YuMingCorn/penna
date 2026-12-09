@@ -9,7 +9,7 @@ import pytest
 
 from penna.cli import completion
 
-from .test_screen import Harness, until
+from .helpers.screen import Harness, until
 
 
 def menu(h: Harness) -> list[str]:

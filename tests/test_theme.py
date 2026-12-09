@@ -27,7 +27,7 @@ from penna.cli.screen import FullScreen
 from penna.cli.theme import current_theme, list_themes, set_theme
 from penna.cli.tui_state import ToolCard
 
-from .test_cov_cli_commands import make_app, out, reset_out
+from .helpers.cov_cli_commands import make_app, out, reset_out
 
 HEX = re.compile(r"^#[0-9a-f]{6}$")
 
@@ -152,7 +152,7 @@ def test_the_theme_module_imports_nothing_heavy():
 
 @pytest.mark.asyncio
 async def test_the_theme_command_offers_a_keyboard_picker_and_escape_keeps_the_theme(tmp_path):
-    from .test_input_layer import FakeInputLayer, make_app as make_tty_app
+    from .helpers.input_layer import FakeInputLayer, make_app as make_tty_app
 
     fake = FakeInputLayer(choices=["forest", EOFError()])
     app, _buf = make_tty_app(tmp_path, input_layer=fake)

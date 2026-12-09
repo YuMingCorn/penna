@@ -41,8 +41,8 @@ from penna.tools.shell import (
 )
 from penna.utils.humanize import fmt_bytes, format_duration
 
-from .test_cov_gaps_executor import _call, _drain, _make, _results_of, _tool
-from .test_shell_terminate import alive
+from .helpers.cov_gaps_executor import _call, _drain, _make, _results_of, _tool
+from .helpers.shell_terminate import alive
 
 PROFILE = dict(deadline=None, derandomize=True, database=None,
                suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])

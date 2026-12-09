@@ -11,6 +11,7 @@ import pytest
 from penna.tools import ToolContext
 from penna.tools.bash import JobManager
 from penna.tools.files import _edit, _read, _write
+from tests.helpers.documents import _xlsx
 
 FIXTURES = Path(__file__).parent / "fixtures" / "documents"
 
@@ -118,23 +119,6 @@ def test_plain_utf8_has_no_note(tmp_path):
 def test_binary_file_is_refused(tmp_path):
     (tmp_path / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00")
     assert "is a binary file" in read(tmp_path, "pic.png")
-
-
-def _xlsx(path: Path, cells: str, *, styles: str = "", strings: str = "") -> None:
-    """手工做最小的 xlsx，用來測真實 Office 不容易產生的邊界情況。"""
-    ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
-    rel = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
-    pkg = "http://schemas.openxmlformats.org/package/2006/relationships"
-    with zipfile.ZipFile(path, "w") as zf:
-        zf.writestr("xl/workbook.xml", f'<workbook {ns} {rel}><sheets><sheet name="S" sheetId="1" r:id="rId1"/>'
-                                       "</sheets></workbook>")
-        zf.writestr("xl/_rels/workbook.xml.rels",
-                    f'<Relationships xmlns="{pkg}"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/>'
-                    '<Relationship Id="rId2" Target="styles.xml"/><Relationship Id="rId3" Target="sharedStrings.xml"/>'
-                    "</Relationships>")
-        zf.writestr("xl/worksheets/sheet1.xml", f"<worksheet {ns}><sheetData>{cells}</sheetData></worksheet>")
-        zf.writestr("xl/styles.xml", f"<styleSheet {ns}>{styles}</styleSheet>")
-        zf.writestr("xl/sharedStrings.xml", f"<sst {ns}>{strings}</sst>")
 
 
 DATE_STYLES = ('<numFmts><numFmt numFmtId="164" formatCode="[Red]General"/></numFmts>'

@@ -23,8 +23,9 @@ from penna.cli.screen import waiting_rows
 from penna.runtime import events as ev
 
 from .fake import FakeModel, call, text
-from .test_screen import Harness, transcript_text, until
-from .test_screen_launch import Launch, fake_agent, work  # noqa: F401   work 是 fixture：pytest 從這個模組的名稱表找
+from .helpers.screen import Harness, transcript_text, until
+from .helpers.screen_launch import Launch, fake_agent, work  # noqa: F401   work 是 fixture：pytest 從這個模組的名稱表找
+from .helpers.screen_queue import rendered_rows, input_row
 
 UP = "\x1b[A"
 CTRL_D = "\x04\x04"
@@ -41,22 +42,8 @@ class SizedOutput(DummyOutput):
         return self._size
 
 
-def rendered_rows(h: Harness) -> list[str]:
-    """最近一幀畫出來的每一列文字（全形字後面那一格是空字串，所以直接接起來）。"""
-    drawn = h.screen.app.renderer.last_rendered_screen
-    if drawn is None:
-        return []
-    size = h.screen.output.get_size()
-    return ["".join(drawn.data_buffer[y][x].char for x in range(size.columns)).rstrip() for y in range(size.rows)]
-
-
 def preview(h: Harness) -> list[str]:
     return [row for row in rendered_rows(h) if row.startswith("↳")]
-
-
-def input_row(h: Harness) -> int:
-    """輸入框那一列：最後一個以 > 開頭的列（對話紀錄裡送出過的行也以 > 開頭，但都在輸入框上面）。"""
-    return max(i for i, row in enumerate(rendered_rows(h)) if row.startswith(">"))
 
 
 def running(h: Harness, on: bool = True) -> None:

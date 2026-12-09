@@ -11,44 +11,22 @@ import pytest
 from rich.console import Console
 
 from penna.cli.app import build
-from penna.cli.commands import App, dispatch
-from penna.cli.render import Renderer
+from penna.cli.commands import dispatch
 from penna.context.config import Config
-from penna.context.session import Session
 from penna.context.settings import Settings, local_settings_path, settings_path_for_scope
-from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting, default_node_config, resolve_api_key
-from penna.context.config import LoadedEnv
 from .agent_factory import make_agent
+from .helpers.node_config import (
+    MAIN,
+    isolated,
+    recording_transport,
+    make_app,
+    out,
+    fake_engine_nodes,
+)
 
 EDGE = "http://edge.test:8080/v1"
-MAIN = "http://main.test:8000/v1"
 SECRET = "sk-super-secret-value"
-
-SSE = (b'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n'
-       b"data: [DONE]\n\n")
-
-
-@pytest.fixture(autouse=True)
-def isolated(tmp_path, monkeypatch):
-    for key in ("AGENT_CONTEXT_TOKENS", "AGENT_ENGINE", "AGENT_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY",
-                "AGENT_MODEL_PROFILE", "AGENT_CLASSIFIER_MODEL", "AGENT_MODE", "AGENT_TRUST", "NODE_TEST_KEY"):
-        monkeypatch.delenv(key, raising=False)
-    for key in ("USERPROFILE", "HOME"):
-        monkeypatch.setenv(key, str(tmp_path / "home"))
-    monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
-    monkeypatch.setenv("AGENT_BROWSER", "false")
-    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
-
-
-def recording_transport(seen: list[httpx.Request]) -> httpx.MockTransport:
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        if request.url.path.endswith("/chat/completions"):
-            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=SSE)
-        return httpx.Response(404, json={})
-    return httpx.MockTransport(handler)
-
 
 async def say_hi(model) -> None:
     async for _ in model.stream([{"role": "user", "content": "hi"}], []):
@@ -152,34 +130,6 @@ def test_numeric_strings_in_a_node_are_still_accepted():
 
 
 # ---- /model add 的旗標 ----------------------------------------------------------------------------------
-
-def make_app(tmp_path) -> App:
-    lead = OpenAIModel(base_url=MAIN, api_key="local", model="base",
-                       transport=recording_transport([]))
-    pool = ModelPool.single(lead)
-    ctx = make_agent(tmp_path, lead, mode="default", model_pool=pool, memory_select=False, session=Session.create(tmp_path, persist=False))
-    cfg = Config.from_env()
-    cfg.workdir = tmp_path
-    console = Console(force_terminal=False, width=200, file=io.StringIO())
-    return App(console=console, agent=ctx, renderer=Renderer(console), cfg=cfg)
-
-
-def out(app: App) -> str:
-    return app.console.file.getvalue()
-
-
-@pytest.fixture
-def fake_engine_nodes(monkeypatch):
-    """新增的節點接上假引擎，/model add 的重新探測不連網。"""
-    real = ModelPool._build_model
-
-    def build(self, cfg):
-        m = real(self, cfg)
-        m.transport = recording_transport([])
-        return m
-
-    monkeypatch.setattr(ModelPool, "_build_model", build)
-
 
 @pytest.mark.asyncio
 async def test_model_add_takes_key_env_ctx_engine_and_timeout(tmp_path, monkeypatch, fake_engine_nodes):

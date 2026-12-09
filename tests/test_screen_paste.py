@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from .test_screen import Harness, until
+from .helpers.screen import Harness, until
 
 PASTE_START, PASTE_END = "\x1b[200~", "\x1b[201~"
 

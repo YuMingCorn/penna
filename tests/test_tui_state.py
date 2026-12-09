@@ -12,8 +12,8 @@ import pytest
 
 from penna.cli.tui_state import Activity, AppState, AppStateStore, RunningTool, idle
 
-from .test_screen import Harness, until
-from .test_screen_redraw import Frames
+from .helpers.screen import Harness, until
+from .helpers.screen_redraw import Frames
 
 
 def counted(store: AppStateStore) -> list[int]:

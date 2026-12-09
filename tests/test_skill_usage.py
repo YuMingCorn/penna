@@ -12,7 +12,7 @@ from penna.context.project import ProjectContext, render_skills
 from penna.tools.base import ToolContext
 from penna.tools.project import skill_tool
 
-from .test_commands import make_app, out, squash
+from .helpers.commands import make_app, out, squash
 
 pytestmark = pytest.mark.asyncio
 

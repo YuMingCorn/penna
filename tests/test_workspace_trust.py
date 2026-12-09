@@ -22,7 +22,7 @@ from penna.permission.trust import (Trust, TrustDecision, TrustStore, normalize_
 from penna.runtime.hooks import HookOrigin
 from penna.tools.shell import current_shell
 
-from .test_cov_cli_commands import _sse, _start_stub, isolated_env  # noqa: F401
+from .helpers.cov_cli_commands import _sse, _start_stub, isolated_env  # noqa: F401
 
 SECRET = "sk-secret-1234567890"
 

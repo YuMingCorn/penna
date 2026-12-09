@@ -23,8 +23,8 @@ from penna.tools.base import Tool, _async, obj
 from .agent_factory import make_agent, scoped_engine
 from .fake import call, text
 from .interrupt_helpers import Gate, assert_valid_history
-from .test_screen import until
-from .test_steer_input import keys, live, tty_router
+from .helpers.screen import until
+from .helpers.steer_input import keys, live, tty_router
 
 
 class SteerBox:

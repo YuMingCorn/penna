@@ -15,7 +15,7 @@ from penna.tools.documents import decode_text
 from penna.tools.files import _read
 from penna.tools.spreadsheet import MAX_CELLS, _write_spreadsheet
 
-from .test_documents import _xlsx
+from .helpers.documents import _xlsx
 
 
 def read(root: Path, name: str) -> str:

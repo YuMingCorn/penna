@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
-from pathlib import Path
 
 import pytest
 from prompt_toolkit.data_structures import Point
@@ -20,32 +19,16 @@ from rich.text import Text
 from penna.cli import app as cli_app
 from penna.cli import launch
 from penna.cli.args import parse_args
-from penna.cli.input_layer import Choice, InputRouter
+from penna.cli.input_layer import Choice
 from penna.cli.render import Renderer
 from penna.cli.screen import FullScreen, Transcript, wrap_fragments
 from penna.runtime import events as ev
 from .agent_factory import make_agent
+from .helpers.screen import plain, transcript_text, until, Harness, rule_text
 
 
 PERMISSION_REQUEST = ev.PermissionRequest(tool_call_id="p1", tool="Bash", args={"command": "rm x"},
                                          reason="需要確認", suggestion=["Bash(rm:*)"])
-
-
-def plain(rows) -> list[str]:
-    return ["".join(t for _, t in r) for r in rows]
-
-
-def transcript_text(screen: FullScreen) -> str:
-    return "\n".join(plain(screen.transcript.logical_lines()))
-
-
-async def until(cond, timeout: float = 5.0) -> None:
-    loop = asyncio.get_running_loop()
-    end = loop.time() + timeout
-    while not cond():
-        if loop.time() > end:
-            raise AssertionError("condition not reached")
-        await asyncio.sleep(0.01)
 
 
 # ---- 純資料：換行與捲動 ----
@@ -98,31 +81,6 @@ def test_transcript_caps_lines_and_rewraps_on_resize():
 
 
 # ---- 全螢幕應用程式 ----
-
-class Harness:
-    def __init__(self, tmp_path: Path, **kw):
-        self._pipe = create_pipe_input()
-        self.inp = self._pipe.__enter__()
-        self.screen = FullScreen(commands=[("/help", "說明")], workdir=tmp_path, input=self.inp,
-                                 output=kw.pop("output", None) or DummyOutput(), guard_s=kw.pop("guard_s", 0), **kw)
-        self.router = InputRouter(None, workdir=tmp_path)
-        self.router.attach_screen(self.screen)
-        self.task: asyncio.Task | None = None
-
-    async def __aenter__(self) -> Harness:
-        self.router.start()
-        self.task = asyncio.create_task(self.screen.run())
-        await until(lambda: self.screen.app.is_running)
-        return self
-
-    async def __aexit__(self, *exc) -> None:
-        self.screen.close()
-        await self.task
-        self._pipe.__exit__(None, None, None)
-
-    def keys(self, text: str) -> None:
-        self.inp.send_text(text)
-
 
 @pytest.mark.asyncio
 async def test_submitted_line_is_echoed_and_queued(tmp_path):
@@ -360,10 +318,6 @@ async def test_scrolling_with_page_keys_and_wheel(tmp_path):
 CTRL_HOME, CTRL_END, PAGE_UP, PAGE_DOWN = "\x1b[1;5H", "\x1b[1;5F", "\x1b[5~", "\x1b[6~"
 
 
-def rule_text(screen: FullScreen) -> str:
-    return "".join(t for _, t in screen._rule_fragments())
-
-
 @pytest.mark.asyncio
 async def test_ctrl_home_and_ctrl_end_jump_to_the_first_line_and_back_to_following(tmp_path):
     async with Harness(tmp_path) as h:
@@ -496,7 +450,7 @@ def test_wants_fullscreen_is_default_on_a_terminal(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_the_scrollback_shows_how_many_lines_were_skipped_when_scrolled_to_the_top(tmp_path):
-    from .test_screen_queue import rendered_rows
+    from .helpers.screen_queue import rendered_rows
 
     async with Harness(tmp_path) as h:
         h.screen.transcript.max_lines = 60                 # 比視窗高，才有往上捲的空間

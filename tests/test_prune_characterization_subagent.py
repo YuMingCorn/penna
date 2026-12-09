@@ -9,7 +9,7 @@ import pytest
 
 from .agent_factory import make_agent
 from .fake import call, text
-from .test_concurrency_limits import Brain, answered, first_user, results, run_all
+from .helpers.concurrency_limits import Brain, answered, first_user, results, run_all
 
 
 def _scrub(report: str) -> str:

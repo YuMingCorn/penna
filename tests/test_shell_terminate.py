@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -16,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from penna.tools.shell import collect, spawn_tree
+from tests.helpers.shell_terminate import alive
 
 
 def handler(action: str) -> str:
@@ -41,17 +41,6 @@ def parent(tmp: Path, on_signal: str, *, leader_exits: bool = False) -> str:
     grand = child(tmp, "grand", on_signal)
     tail = "sys.exit(0)\n" if leader_exits else child(tmp, "parent", on_signal)
     return f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {grand!r}])\n" + tail
-
-
-def alive(pid: int) -> bool:
-    if os.name == "nt":
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, errors="replace").stdout
-        return str(pid) in out
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
 
 
 async def started(code: str, tmp: Path, *names: str):

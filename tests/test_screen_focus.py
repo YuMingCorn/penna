@@ -14,8 +14,8 @@ from penna.cli.input_layer import Choice
 from penna.cli.screen import HINTS
 from penna.cli.tui_state import Focus, focus_of
 
-from .test_screen import Harness, until
-from .test_screen_queue import input_row, rendered_rows
+from .helpers.screen import Harness, until
+from .helpers.screen_queue import input_row, rendered_rows
 
 LAYERS = ("panel", "searching", "asking", "completing", "running")
 ORDER = (Focus.MODAL, Focus.SEARCH, Focus.APPROVAL, Focus.AUTOCOMPLETE, Focus.RUNNING)

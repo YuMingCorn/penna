@@ -14,7 +14,7 @@ from penna.model.pool import ModelPool
 from penna.runtime import events as ev
 from penna.runtime.loop import query
 
-from .test_window_fact import MODEL, URL, FakeOllama
+from .helpers.window_fact import MODEL, URL, FakeOllama
 from .agent_factory import make_agent
 from penna.config.defaults import int_constant
 

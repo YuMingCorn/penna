@@ -334,7 +334,7 @@ async def test_bash_timeout_keeps_output_printed_before_the_kill(tmp_path):
     from penna.tools.bash import JobManager, bash_tools
     from penna.tools.base import ToolContext
 
-    from .test_interrupt_io import shell_command
+    from .helpers.interrupt_io import shell_command
     script = tmp_path / "slow.py"
     script.write_text("import time\nprint('early-output', flush=True)\ntime.sleep(30)\n", encoding="utf-8")
     bash = next(t for t in bash_tools() if t.name == "Bash")
@@ -350,7 +350,7 @@ async def test_bash_exit_code_is_a_structured_field(tmp_path):
     from penna.tools.bash import JobManager, bash_tools
     from penna.tools.base import ToolContext
 
-    from .test_interrupt_io import shell_command
+    from .helpers.interrupt_io import shell_command
     script = tmp_path / "fail.py"
     script.write_text("import sys\nprint('boom')\nsys.exit(3)\n", encoding="utf-8")
     bash = next(t for t in bash_tools() if t.name == "Bash")

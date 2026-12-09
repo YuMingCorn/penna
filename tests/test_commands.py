@@ -1,66 +1,22 @@
 from __future__ import annotations
 
-import io
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from rich.console import Console
 
 from penna.runtime import events as ev
-from penna.cli.commands import App, COMMANDS, dispatch
-from penna.context.project import ProjectContext
-from penna.cli.render import Renderer
+from penna.cli.commands import COMMANDS, dispatch
 from penna.context.session import Session
-from penna.task.store import TaskStore
 from penna.tools.base import Tool, obj
 from penna.task.worktree import Worktree
 from penna.context.session import sessions_dir
 
 from .fake import FakeModel
-from .agent_factory import make_agent, scoped_engine
+from .helpers.commands import make_app, run, out, squash
 
 pytestmark = pytest.mark.asyncio
-
-
-class Cfg:
-    context_tokens = 100_000
-    base_url = "http://x/v1"
-
-
-def make_app(tmp_path: Path, model: FakeModel | None = None, *, encoding: str | None = None):
-    """encoding 給定時換成聲明該編碼的 StringIO（Console.encoding 讀 file.encoding），
-    藉此模擬印不出方塊字元的終端機（cp950 / ascii 的 bar 降級）。"""
-    model = model or FakeModel()
-    perms = scoped_engine(tmp_path, "default")
-    ctx = make_agent(tmp_path, model, mode="default", permissions=perms, session=Session.create(tmp_path, persist=False))
-    ctx.use_project(ProjectContext.load(tmp_path))
-    ctx.use_tasks(TaskStore.for_workdir(tmp_path, "test"), 0)
-    session = ctx.scope.session
-    if encoding is None:
-        buf = io.StringIO()
-    else:
-        buf = type("EncodedStringIO", (io.StringIO,), {"encoding": encoding})()
-    console = Console(force_terminal=False, width=120, file=buf)
-    app = App(console=console, agent=ctx, renderer=Renderer(console), cfg=Cfg())
-    return app, console
-
-
-async def run(app: App, line: str):
-    return await dispatch(line, app)
-
-
-def out(console: Console) -> str:
-    return console.file.getvalue()
-
-
-# Rich 會依終端機寬度換行、並用框線字元包住區塊：比對長文字時先壓扁掉空白與框線。
-_BOX_CHARS = set("│─═┌┐└┘├┤╭╮╰╯")
-
-
-def squash(text: str) -> str:
-    return "".join(ch for ch in text if not ch.isspace() and ch not in _BOX_CHARS)
 
 
 async def test_help_lists_every_handler(tmp_path):

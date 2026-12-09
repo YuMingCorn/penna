@@ -24,7 +24,7 @@ from penna.config.sources import (JSON_SOURCES, RANK, SOURCES, Candidate, Resolv
 from penna.context.config import CONFIG_SPECS, SETTING_DEFS, Config, LoadedEnv, load_env, resolve_config_settings
 from penna.context.settings import load_settings
 
-from .test_state_and_config import make_app, run
+from .helpers.state_and_config import make_app, run
 
 ORDER = ["default", "packaged_env", "user_env", "user", "project", "project_env", "local", "env", "flag"]
 

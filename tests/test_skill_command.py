@@ -11,25 +11,15 @@ from penna.cli.app import amain, run_once
 from penna.cli.commands import dispatch
 from penna.context.compact import CLEARED, CompactionConfig
 from penna.context.project import ProjectContext
-from penna.context.session import Session, sessions_dir
+from penna.context.session import sessions_dir
 
 from .fake import FakeModel, call, text
 from .interrupt_helpers import assert_valid_history, gated_tool
-from .test_commands import make_app, out
-from .test_cov_cli_commands import _sse, _start_stub, isolated_env  # noqa: F811
+from .helpers.commands import make_app, out
+from .helpers.cov_cli_commands import _sse, _start_stub, isolated_env  # noqa: F811
+from .helpers.skill_command import BODY, _skill, _single_shot
 
 pytestmark = pytest.mark.asyncio
-
-BODY = "BODY-MARK：每次發版都要在 RELEASES.md 寫一行"
-
-
-def _skill(layer_root: Path, folder: str, desc: str, body: str, name: str | None = None) -> Path:
-    d = layer_root / ".penna" / "skills" / folder
-    d.mkdir(parents=True, exist_ok=True)
-    md = d / "SKILL.md"
-    md.write_text(f"---\nname: {name or folder}\ndescription: {desc}\n---\n\n{body}", encoding="utf-8")
-    return md
-
 
 @pytest.fixture
 def dirs(tmp_path):
@@ -160,20 +150,6 @@ async def test_any_whitespace_after_the_name_loads_the_skill(dirs, line):
     res = await dispatch(line, app)
     assert "未知指令" not in out(console)
     assert res.run_prompt and BODY in res.run_prompt and "1.2.0" in res.run_prompt
-
-
-async def _single_shot(work: Path, prompt: str) -> tuple[int, Session]:
-    routes = {("GET", "/v1/models"): (200, {"data": [{"id": "m"}]}),
-              ("POST", "/v1/chat/completions"): (200, _sse("好"))}
-    server, url, _hits = await _start_stub(routes)
-    try:
-        code = await amain(["-p", prompt, "--workdir", str(work), "--base-url", url, "--model", "m", "--trust"])
-    finally:
-        server.close()
-        await server.wait_closed()
-    files = sorted(sessions_dir(work).glob("*.jsonl"))
-    assert len(files) == 1
-    return code, Session.load(work, files[0].stem)
 
 
 async def test_single_shot_prompt_starting_with_a_skill_name_loads_the_skill(isolated_env):

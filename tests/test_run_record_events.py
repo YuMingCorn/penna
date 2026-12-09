@@ -24,9 +24,9 @@ from penna.runtime.loop import query
 from penna.context.config import user_project_dir
 
 from .fake import FakeModel, call, text
-from .test_commands import make_app
-from .test_cov_cli_commands import isolated_env
-from .test_skill_command import BODY, _single_shot, _skill
+from .helpers.commands import make_app
+from .helpers.cov_cli_commands import isolated_env
+from .helpers.skill_command import BODY, _single_shot, _skill
 from .agent_factory import make_agent
 from .memory_helpers import keyword_pool, write_md
 

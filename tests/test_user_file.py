@@ -21,7 +21,7 @@ from penna.context.settings import load_settings, reset_setting, save_local_mode
 from penna.context.user_file import (BASELINE_NAME, SLOTS, Baseline, builtin_defaults, carried_from_env, merge,
                                      read_baseline, sync_user_file)
 
-from .test_state_and_config import make_app, run
+from .helpers.state_and_config import make_app, run
 
 
 def user_json(folder: Path) -> dict:

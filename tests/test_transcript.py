@@ -16,6 +16,7 @@ from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 
 from penna.cli import screen as screen_mod
 from penna.cli.screen import Transcript, ansi_fragments, wrap_fragments
+from tests.helpers.transcript import norm
 
 # derandomize：每次跑同一批例子，失敗一定能重現（和 tests/test_invariants.py 一樣）
 FAST = settings(max_examples=300, deadline=None, derandomize=True, suppress_health_check=list(HealthCheck))
@@ -23,19 +24,6 @@ FAST = settings(max_examples=300, deadline=None, derandomize=True, suppress_heal
 
 def plain(rows) -> list[str]:
     return ["".join(t for _, t in r) for r in rows]
-
-
-def norm(row) -> tuple:
-    """合併相鄰同樣式的片段、丟掉空片段：增量換行和一次換行切片段的方式不同，內容要一樣。"""
-    out: list[tuple[str, str]] = []
-    for style, text in row:
-        if not text:
-            continue
-        if out and out[-1][0] == style:
-            out[-1] = (style, out[-1][1] + text)
-        else:
-            out.append((style, text))
-    return tuple(out)
 
 
 def numbered(t: Transcript, n: int) -> None:

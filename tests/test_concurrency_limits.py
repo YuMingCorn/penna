@@ -13,13 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 
 from penna.runtime import events as ev
-from penna.runtime.loop import query
 from penna.tools.base import Tool, ToolContext, obj
 from penna.tools.bash import JobLimitError, JobManager
 from penna.tools.shell import collect, spawn_tree
@@ -27,31 +26,9 @@ from penna.tools.shell import collect, spawn_tree
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
 from penna.config.defaults import int_constant
+from .helpers.concurrency_limits import Brain, first_user, answered, run_all, results
 
 FALLBACK_TOKEN_BUDGET = int_constant("FALLBACK_TOKEN_BUDGET")
-
-
-Decide = Callable[[list[dict[str, Any]]], Awaitable[list[ev.Event]]]
-
-
-class Brain:
-    """依收到的對話決定回覆的假模型：lead 與所有子 agent 共用同一個，所以並行的子 agent 不會搶腳本。"""
-    name = "brain"
-
-    def __init__(self, decide: Decide):
-        self.decide = decide
-
-    async def stream(self, messages, tools):
-        for e in await self.decide(messages):
-            yield e
-
-
-def first_user(messages: list[dict[str, Any]]) -> str:
-    return next(str(m.get("content") or "") for m in messages if m.get("role") == "user")
-
-
-def answered(messages: list[dict[str, Any]]) -> bool:
-    return messages[-1].get("role") == "tool"
 
 
 def calls(name: str, args_list: list[dict[str, Any]]) -> list[ev.Event]:
@@ -81,14 +58,6 @@ def probe_tool(peak: Peak, seconds: float = 0.02) -> Tool:
         return f"probe {args.get('i')}"
 
     return Tool("Probe", "probe", obj({"i": {"type": "integer"}}, ["i"]), run, read_only=True, auto_allow=True)
-
-
-async def run_all(agent, prompt: str = "go") -> list[ev.Event]:
-    return [e async for e in query(prompt, agent)]
-
-
-def results(events: list[ev.Event], name: str | None = None) -> list[ev.ToolResult]:
-    return [e for e in events if isinstance(e, ev.ToolResult) and (name is None or e.name == name)]
 
 
 # ---- 單輪 50 個唯讀呼叫 -------------------------------------------------------------------------

@@ -20,7 +20,7 @@ from prompt_toolkit.output import DummyOutput
 from penna.cli.input_layer import InputRouter
 from penna.cli.panel import HINT_EDIT
 
-from ..test_settings_panel import make_panel, text
+from ..helpers.settings_panel import make_panel, text
 from .keys import DOWN, ENTER, ESC
 
 

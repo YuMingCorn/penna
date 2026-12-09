@@ -9,7 +9,7 @@ import pytest
 from penna.cli.commands import dispatch
 from penna.permission.checkpoint import (GIT_FAILED, NOT_FOUND, NOT_GIT, Checkpoint, CheckpointManager)
 
-from .test_cov_cli_commands import git_repo, make_app, out, reset_out
+from .helpers.cov_cli_commands import git_repo, make_app, out, reset_out
 
 
 def repo_app(repo, **kw):

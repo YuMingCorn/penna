@@ -18,8 +18,8 @@ from penna.context.session import Session
 from penna.runtime import events as ev
 from penna.task.store import TaskStore
 
-from .test_node_config import make_app, out
-from .test_screen import Harness, rule_text, until
+from .helpers.node_config import make_app, out
+from .helpers.screen import Harness, rule_text, until
 
 PAGE_UP = "\x1b[5~"
 

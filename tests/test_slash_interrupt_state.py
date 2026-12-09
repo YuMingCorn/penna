@@ -11,7 +11,7 @@ from penna.model.classifier import PermissionClassifier
 from penna.permission.checkpoint import CheckpointManager
 
 from .fake import FakeModel
-from .test_cov_cli_commands import git_repo, make_app
+from .helpers.cov_cli_commands import git_repo, make_app
 
 
 @pytest.mark.asyncio

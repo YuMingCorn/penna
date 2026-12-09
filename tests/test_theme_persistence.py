@@ -25,9 +25,9 @@ from penna.cli.theme import THEMES, current_theme, list_themes, set_theme, start
 from penna.context.config import CONFIG_SPECS, THEME_NAMES, penna_home
 from penna.context.settings import load_settings
 
-from .test_cov_cli_commands import make_app, out
-from .test_screen import Harness, until
-from .test_text_field_selection_and_ime import Term
+from .helpers.cov_cli_commands import make_app, out
+from .helpers.screen import Harness, until
+from .helpers.text_field_selection_and_ime import Term
 
 HEX = re.compile(r"^#[0-9a-f]{6}$")
 

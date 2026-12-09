@@ -14,7 +14,7 @@ from penna.context.project import ProjectContext
 from penna.tools.base import ToolContext
 from penna.tools.project import skill_tool
 
-from .test_commands import make_app, out
+from .helpers.commands import make_app, out
 
 pytestmark = pytest.mark.asyncio
 

@@ -27,7 +27,7 @@ from penna.tools.base import Tool, ToolContext, obj
 
 from .agent_factory import make_agent
 from .fake import call, text
-from .test_failover import pool_of
+from .helpers.failover import pool_of
 
 Decide = Callable[[str, list[dict[str, Any]]], list[ev.Event]]
 

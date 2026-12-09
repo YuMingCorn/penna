@@ -21,21 +21,13 @@ from penna.runtime.loop import query
 from penna.tools.ask_user import MAX_HEADER_CHARS, MAX_OPTIONS, MAX_QUESTIONS, NO_USER
 
 from .fake import FakeModel, call, text
-from .test_cov_cli_commands import drive, isolated_env  # noqa: F811
-from .test_input_layer import make_console
+from .helpers.cov_cli_commands import drive, isolated_env  # noqa: F811
+from .helpers.input_layer import make_console
 from .agent_factory import make_agent
 from .runner_helpers import wait_task
+from .helpers.ask_user import YEAR, FORMAT, NOTE
 
 TIMEOUT_S = 10   # 沒有回答者時工具必須馬上回來；掛住就是 bug，不能讓測試跟著掛
-
-YEAR = {"header": "年度", "question": "報表要用哪一年的資料？",
-        "options": [{"label": "2023 年", "description": "去年的完整資料"},
-                    {"label": "2024 年", "description": "今年到目前為止"}]}
-FORMAT = {"header": "格式", "question": "要輸出哪些格式？", "multi_select": True,
-          "options": [{"label": "Excel", "description": "可以再計算"}, {"label": "PDF", "description": "適合列印"},
-                      {"label": "CSV", "description": "給其他系統匯入"}]}
-NOTE = {"header": "備註", "question": "還有什麼要交代的？"}
-
 
 def ask_call(*questions: dict, id_: str = "q1"):
     return call("AskUser", {"questions": list(questions or [YEAR])}, id_)

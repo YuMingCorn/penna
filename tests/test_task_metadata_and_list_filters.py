@@ -12,7 +12,7 @@ from penna.task.store import STATUSES, Task, TaskError, TaskStore, check_transit
 from penna.tools.base import Tool, ToolContext, obj
 from penna.tools.tasks import _normalize_task_list_args, task_tools
 
-from .test_task_state_and_normalization import _task_executor
+from .helpers.task_state_and_normalization import _task_executor
 
 
 def _tools(store: TaskStore) -> dict[str, Tool]:

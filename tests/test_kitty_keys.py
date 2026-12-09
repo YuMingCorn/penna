@@ -9,7 +9,7 @@ from prompt_toolkit.keys import Keys
 
 from penna.cli.keymap import kitty_key
 
-from .test_screen import Harness, until
+from .helpers.screen import Harness, until
 
 E = Keys.Escape
 

@@ -12,7 +12,7 @@ from penna.model.dialect import EngineProbe, resolve_window
 from penna.context.config import LoadedEnv
 from penna.runtime.agent import RuntimeServices
 
-from .test_window_fact import MODEL, URL, FakeOllama
+from .helpers.window_fact import MODEL, URL, FakeOllama
 
 SIDE = "http://side.test:11434/v1"
 DOWN = "http://down.test:11434/v1"
