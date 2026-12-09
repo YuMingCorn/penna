@@ -1892,6 +1892,8 @@ def apply_config(app: App, key: str, value: Any) -> str:
     setattr(cfg, CONFIG_FIELD.get(key, key), value)
     if key in PROFILE_REGISTRY:
         agent.reconfigure(guards=profile_guards(cfg))
+        if key == "memory_select":
+            agent.reconfigure(memory_select=bool(value))
     if key in ("model", "base_url", "api_key"):
         if hasattr(model, "reconfigure"):
             model.reconfigure(**{key: value})

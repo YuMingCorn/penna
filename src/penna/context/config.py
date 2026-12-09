@@ -742,6 +742,7 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("language", "str", "回覆語言（留空＝關閉語言指示）"),
     _spec("profile", "str", "助理類型：coding（寫程式）或 office（會計、行政等文書工作）", choices=PROFILE_NAMES),
     _spec("permission_mode", "str", "權限模式（default、acceptEdits、plan、bypassPermissions、dontAsk、auto）"),
+    _spec("memory_select", "bool", "每則訊息先請模型從記憶挑出相關的幾則放進上下文（預設關：挑選請求多一次冷的提示處理）"),
     _spec("repetition_guard", "bool", "偵測並中止模型的重複迴圈輸出"),
     _spec("repetition_max_repeats", "int", "同一片段連續重複幾次視為迴圈", min_value=2, max_value=100),
     _spec("repetition_max_chars", "int", "單一頻道輸出字元上限（超過即中止）", min_value=1000),

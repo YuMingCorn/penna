@@ -282,12 +282,12 @@ EXPECTED_KEYS = {
     "repetition_guard", "repetition_max_repeats", "repetition_max_chars", "browser",
     "history_size", "worktrees", "classifier_model", "profile", "trace_dir",
     "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens", "seed", "extra_body", "effort",
-    "theme",
+    "theme", "memory_select",
 }
 
 
 def test_config_specs_registry_maps_to_config_fields():
-    assert set(CONFIG_SPECS) == EXPECTED_KEYS and len(CONFIG_SPECS) == 37
+    assert set(CONFIG_SPECS) == EXPECTED_KEYS and len(CONFIG_SPECS) == 38
     cfg = Config.from_env()
     for key, spec in CONFIG_SPECS.items():
         assert spec.key == key and spec.description
@@ -572,6 +572,36 @@ async def test_config_set_applies_live_persists_by_scope_and_syncs_state(work, i
 
     assert (app.agent.config.max_turns, app.agent.config.mode, app.cfg.repetition_guard) == (12, "plan", False)
     assert (app.cfg.temperature, app.agent.config.language, app.cfg.context_tokens) == (0.4, "", 65536)
+
+
+@pytest.mark.asyncio
+async def test_config_set_memory_select_turns_per_message_memory_recall_on_and_reset_turns_it_off(work, isolated):
+    app = make_app(work)
+    app.agent.reconfigure(memory_select=False)                  # the startup state: recall is off by default
+    assert "memory_select = false" in await run(app, "/config get memory_select")
+    out = await run(app, "/config set memory_select true --scope local")
+    assert "已寫入 local" in out
+    assert app.agent.config.memory_select is True and app.cfg.memory_select is True
+    assert read_json(settings_path_for_scope("local", work))["config"]["memory_select"] is True
+    assert "memory_select = true" in await run(app, "/config get memory_select")
+    await run(app, "/config reset memory_select --scope local")
+    assert app.agent.config.memory_select is False and app.cfg.memory_select is False
+
+
+def test_memory_select_saved_in_the_user_settings_file_is_on_at_the_next_start(tmp_path, monkeypatch):
+    for name, value in {"OPENAI_BASE_URL": "https://api.openai.com/v1", "OPENAI_API_KEY": "sk-real-key-123",
+                        "AGENT_MODEL": "gpt-5"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
+    for name in ("USERPROFILE", "HOME"):
+        monkeypatch.setenv(name, str(tmp_path / "home"))
+    monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert build(parse_args(["--workdir", str(repo)]), Console(file=io.StringIO()))[0].config.memory_select is False
+    save_setting("memory_select", True, "user", workdir=repo)
+    agent, cfg = build(parse_args(["--workdir", str(repo)]), Console(file=io.StringIO()))
+    assert cfg.memory_select is True and agent.config.memory_select is True
 
 
 @pytest.mark.asyncio
