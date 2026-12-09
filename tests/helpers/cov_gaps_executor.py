@@ -28,6 +28,12 @@ class FakePerms:
     def remember(self, at, tool, args):
         self.remembered.append(args)
 
+    def mode_default_ask(self, at, tool, args, d):
+        return False
+
+    def convert_ask(self, at, tool, args, d):
+        return d
+
 
 async def allow(tool, args, messages):
     return Decision("allow")

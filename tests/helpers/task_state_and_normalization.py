@@ -29,6 +29,12 @@ class _Perms:
     def remember(self, at, tool, args):
         return None
 
+    def mode_default_ask(self, at, tool, args, d):
+        return False
+
+    def convert_ask(self, at, tool, args, d):
+        return d
+
 
 def _task_executor(tmp_path):
     store = TaskStore.for_workdir(tmp_path)

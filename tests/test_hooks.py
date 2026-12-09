@@ -61,8 +61,8 @@ OLD_EVENT_NAMES = (
 )
 
 
-def make(tmp_path: Path, model, mode="default", allow=(), deny=()):
-    ctx = make_agent(tmp_path, model, mode=mode, permissions=PermissionEngine.from_strings(allow, (), deny), session=Session.create(tmp_path))
+def make(tmp_path: Path, model, mode="default", allow=(), deny=(), ask=()):
+    ctx = make_agent(tmp_path, model, mode=mode, permissions=PermissionEngine.from_strings(allow, ask, deny), session=Session.create(tmp_path))
     return ctx, ctx.scope.session
 
 
@@ -962,17 +962,76 @@ async def test_a_before_tool_hook_cannot_make_dont_ask_mode_prompt(tmp_path):
     assert result.is_error and "dontAsk mode" in result.content and "想確認" in result.content
 
 
+def _asker():
+    asked: list[str] = []
+
+    async def answer(req):
+        asked.append(req.tool)
+        return PermissionResult(False)
+
+    return asked, answer
+
+
 @pytest.mark.asyncio
-async def test_a_before_tool_hook_allow_does_not_lift_a_dont_ask_denial_either(tmp_path):
-    """釘住現況：dontAsk 把要問的改成拒絕之後，hook 回 allow 也蓋不過去（和 plan 模式的拒絕一樣）。
-    是否讓 hook 的 allow 當作預先批准，是還沒決定的事項。"""
+@pytest.mark.parametrize("mode", ["default", "dontAsk"])
+async def test_a_before_tool_hook_allow_approves_a_mode_default_ask_in_every_mode(tmp_path, mode):
+    """hook 的 allow 是預先批准（同 Claude Code）：這個 Write 只是「模式預設要問」，hook 放行了就執行；
+    default 沒人可問（-p）時和 dontAsk 的結果一樣，不再 default 放行、dontAsk 拒絕。"""
     model = FakeModel(call("Write", {"file_path": "a.txt", "content": "x"}, "c1"), text("ok"))
-    ctx, s = make(tmp_path, model, mode="dontAsk")
+    ctx, s = make(tmp_path, model, mode=mode)
     ctx.services.hooks.add("before_tool", lambda p: HookOutcome(permission_decision="allow", reason="沒問題"))
     events = await collect(query("x", ctx))
+    assert of(events, ev.PermissionRequest) == []
+    assert not of(events, ev.ToolResult)[0].is_error
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "x"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,args,ask", [
+    ("Write", {"file_path": "a.txt", "content": "x"}, ["Write"]),                 # ask 規則
+    ("Write", {"file_path": ".env", "content": "K=1"}, []),                       # 受保護的檔案
+    ("Bash", {"command": "bash -c 'echo hi'"}, []),                              # 看不出內容的 Bash 指令
+    ("Bash", {"command": "cat .env"}, []),                                        # 放金鑰的檔案
+], ids=["ask-rule", "protected-file", "opaque-bash", "secret-file"])
+async def test_a_before_tool_hook_allow_does_not_lift_an_ask_that_a_person_must_decide(tmp_path, name, args, ask):
+    """hook 的 allow 不蓋過 ask 規則、受保護或放金鑰的目標、看不出內容的指令：default 照常問，dontAsk 照常拒絕。"""
+    (tmp_path / ".env").write_text("K=0", encoding="utf-8")
+    hook = lambda p: HookOutcome(permission_decision="allow", reason="沒問題")  # noqa: E731
+    asked, answer = _asker()
+    ctx, s = make(tmp_path, FakeModel(call(name, args, "c1"), text("ok")), ask=ask)
+    ctx.services.hooks.add("before_tool", hook)
+    await collect(query("x", ctx, can_use_tool=answer))
+    assert asked == [name]
+
+    ctx, s = make(tmp_path, FakeModel(call(name, args, "c1"), text("ok")), mode="dontAsk", ask=ask)
+    ctx.services.hooks.add("before_tool", hook)
+    events = await collect(query("x", ctx, can_use_tool=answer))
+    assert asked == [name] and of(events, ev.PermissionRequest) == []
     result = of(events, ev.ToolResult)[0]
     assert result.is_error and "dontAsk mode" in result.content
-    assert not (tmp_path / "a.txt").exists()
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == "K=0" and not (tmp_path / "a.txt").exists()
+
+
+def test_only_a_mode_default_ask_can_be_pre_approved(tmp_path):
+    """hook 的 allow 與 auto 的分類器共用同一個判斷：規則、記憶、受保護或放金鑰的目標、worktree 合併的 ask 都排除。"""
+    from penna.permission.engine import CheckScope, Decision
+    from penna.tools import default_tools
+    from penna.tools.base import Tool
+
+    engine = PermissionEngine.from_strings((), ["Bash(git push:*)"], ())
+    at = CheckScope("default", tmp_path)
+    write, bash = default_tools().get("Write"), default_tools().get("Bash")
+    args = {"file_path": "a.txt", "content": "x"}
+    ask = lambda source: Decision("ask", "x", source)  # noqa: E731
+    assert engine.mode_default_ask(at, write, args, ask("default"))
+    assert engine.mode_default_ask(at, write, args, ask("classifier"))
+    assert not engine.mode_default_ask(at, write, args, ask("rule"))
+    assert not engine.mode_default_ask(at, write, args, ask("memory"))
+    assert not engine.mode_default_ask(at, write, args, Decision("allow", "", "default"))
+    assert not engine.mode_default_ask(at, write, {"file_path": ".env", "content": ""}, ask("default"))
+    assert not engine.mode_default_ask(at, bash, {"command": "cat .env"}, ask("default"))
+    merge = Tool("MergeTaskWorktree", "", {}, run=None, kind="git_merge")
+    assert not engine.mode_default_ask(at, merge, {"taskId": "1"}, ask("default"))
 
 
 @pytest.mark.asyncio

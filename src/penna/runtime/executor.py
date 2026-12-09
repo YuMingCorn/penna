@@ -17,7 +17,7 @@ from .limits import bounded_gather, settle
 from .loop_guard import LoopGuard
 from .trace import judge_scope
 from ..model.client import repair_tool_json
-from ..permission.engine import Decision, dont_ask_denial
+from ..permission.engine import Decision
 from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output
 from ..tools.schema import format_example_hint, validate_args
 from ..utils.json_text import loads_untrusted
@@ -336,7 +336,7 @@ class StreamingToolExecutor:
 
     async def _check_permission(self, tool: Tool, args: dict[str, Any], messages: list[dict[str, Any]]) -> Decision:
         agent = self.agent
-        return await agent.services.permissions.check_async(agent.check_scope(), tool, args, messages)
+        return await agent.services.permissions.decide_async(agent.check_scope(), tool, args, messages)
 
     def maybe_launch(self, call_index: int, call_id: str, name: str, raw_args: str) -> bool:
         """參數已完整的呼叫：符合條件就在背景開始處理並回傳 True。不會 await，串流不會被卡住。"""
@@ -387,16 +387,16 @@ class StreamingToolExecutor:
         run_args = {**p.args, **(gate.updated_input or {})}
         p.run_args = run_args
         with judge_scope(self.session, self.agent_name):
-            d = await self.check_permission(tool, run_args, self.session.messages)
+            d = await self.check_permission(tool, run_args, self.session.messages)   # 還沒套 dontAsk 的轉換
+        perms, at = self.agent.services.permissions, self.agent.check_scope()
         if d.verdict != "deny" and gate.verdict is not None:
             if gate.blocked:
                 d = Decision("deny", f"before_tool hook 阻擋：{gate.reason}", "hook")
-            else:
+            elif gate.verdict != "allow" or d.verdict == "allow" or perms.mode_default_ask(at, tool, run_args, d):
+                # hook 的 allow 只預先批准「模式預設要問」的 ask，每個模式都一樣；ask 規則、受保護的檔案等照舊要問
                 d = Decision(gate.verdict, f"before_tool hook：{gate.reason}" if gate.reason else "before_tool hook",
                              "hook")
-                if d.verdict == "ask" and self.agent.config.mode == "dontAsk":   # hook 也不能讓 dontAsk 去問使用者
-                    d = dont_ask_denial(d)
-        p.decision = d
+        p.decision = perms.convert_ask(at, tool, run_args, d)   # dontAsk：剩下的 ask（含 hook 的 ask）一律拒絕
 
     def _call_ctx(self, call_id: str, name: str) -> ToolContext:
         def progress(message: str, percent: float | None = None) -> None:

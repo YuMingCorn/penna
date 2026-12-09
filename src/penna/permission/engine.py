@@ -52,7 +52,7 @@ MODE_LABELS: dict[str, str] = {
     "acceptEdits": "檔案編輯自動批准（.git、.penna（worktrees 與 plans 除外）、.env、AGENTS.md 除外）；其他所有變更操作需提示。",
     "plan": "唯讀。所有變更操作被阻擋。",
     "bypassPermissions": "一般操作一律允許、不提示。deny 規則仍會拒絕；ask 規則、看不出內容的 Bash 指令（bash -c、xargs、eval）、合併 worktree 仍會提示。僅內部/測試用。",
-    "dontAsk": "不詢問：本來要詢問的操作一律拒絕，不提示使用者。allow 規則放行的與唯讀操作照常執行；ask 規則、看不出內容的 Bash 指令（bash -c、xargs、eval）、合併 worktree 也一律拒絕。",
+    "dontAsk": "不詢問：本來要詢問的操作一律拒絕，不提示使用者。allow 規則或 before_tool hook 放行的與唯讀操作照常執行；ask 規則、看不出內容的 Bash 指令（bash -c、xargs、eval）、受保護的檔案、合併 worktree 也一律拒絕，hook 的 allow 放不過這些。",
     "auto": "對話分類器（LLM）決定允許/拒絕。",
 }
 # 由寬鬆到嚴格。dontAsk 把要詢問的操作改成拒絕，比會詢問的 default 窄，所以排在 default 後面、plan 前面。
@@ -1200,19 +1200,34 @@ class PermissionEngine:
             return Decision("allow", "bypassPermissions 模式", "mode")
         return None
 
-    def check(self, at: CheckScope, tool: Tool, args: dict) -> Decision:
+    def decide(self, at: CheckScope, tool: Tool, args: dict) -> Decision:
+        """判定，還沒套 dontAsk 的轉換：可能還是 ask。hook 要先看這個結果，才知道它的 allow 該不該算數。"""
         d = self._rule_check(at, tool, args)
-        if d is None:
-            d = self._default(at, tool, args)
+        return d if d is not None else self._default(at, tool, args)
+
+    def convert_ask(self, at: CheckScope, tool: Tool, args: dict, d: Decision) -> Decision:
+        """dontAsk 不詢問使用者：把 ask 轉成拒絕；其他判定原樣回傳。"""
         return dont_ask_denial(d) if at.mode == "dontAsk" and d.verdict == "ask" else d
 
-    async def check_async(self, at: CheckScope, tool: Tool, args: dict, context: list[dict] | None = None) -> Decision:
-        d = self.check(at, tool, args)
-        if d.verdict == "ask" and at.mode == "auto" and d.source not in ("rule", "memory") \
-                and tool.kind not in NO_ALWAYS_KINDS \
-                and not self._guarded(at, tool, args):
+    def check(self, at: CheckScope, tool: Tool, args: dict) -> Decision:
+        return self.convert_ask(at, tool, args, self.decide(at, tool, args))
+
+    def mode_default_ask(self, at: CheckScope, tool: Tool, args: dict, d: Decision) -> bool:
+        """d 是「模式預設要問」的 ask，沒有規則、記憶資料夾、受保護檔案、金鑰檔或 worktree 合併的理由。
+        只有這種 ask 能被 hook 的 allow 或 auto 的分類器預先批准：ask 規則、看不出內容的 Bash 指令、
+        使用者層記憶的寫入、受保護或放金鑰的目標、worktree 合併，都是明確要人決定的。"""
+        return (d.verdict == "ask" and d.source not in ("rule", "memory") and tool.kind not in NO_ALWAYS_KINDS
+                and not self._guarded(at, tool, args))
+
+    async def decide_async(self, at: CheckScope, tool: Tool, args: dict, context: list[dict] | None = None) -> Decision:
+        """decide()，加上 auto 模式的分類器；還沒套 dontAsk 的轉換。"""
+        d = self.decide(at, tool, args)
+        if at.mode == "auto" and self.mode_default_ask(at, tool, args, d):
             return await self._classify(tool, args, context or [])
         return d
+
+    async def check_async(self, at: CheckScope, tool: Tool, args: dict, context: list[dict] | None = None) -> Decision:
+        return self.convert_ask(at, tool, args, await self.decide_async(at, tool, args, context))
 
     async def _classify(self, tool: Tool, args: dict, context: list[dict]) -> Decision:
         if self.classifier is None:

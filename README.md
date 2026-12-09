@@ -241,7 +241,7 @@ Permission modes (rule checks always run before the mode default):
 | `acceptEdits` | Auto-approves file edits inside the workspace (except `.git` folders, the project `.penna/` other than worktrees and plans, the user-level `~/.penna/`, `.env` files and `AGENTS.md`) and asks for other mutations. |
 | `plan` | Allows read-only tools and blocks all mutations. MCP tools are denied unless their server is marked `"trust": true` and the tool declares `readOnlyHint`. |
 | `bypassPermissions` | Allows ordinary tool calls without prompting. Deny rules and the hard deny list still deny. Ask rules, Bash commands whose content penna cannot see (`bash -c`, `xargs`, `eval`), and worktree merges still prompt. |
-| `dontAsk` | Denies every call that would ask, without prompting (the same as Claude Code). Calls that an allow rule covers, and read-only calls, run as usual. Ask rules, Bash commands whose content penna cannot see (`bash -c`, `xargs`, `eval`), and worktree merges are denied too. |
+| `dontAsk` | Denies every call that would ask, without prompting (the same as Claude Code). Calls that an allow rule or a `before_tool` hook approves, and read-only calls, run as usual. Ask rules, Bash commands whose content penna cannot see (`bash -c`, `xargs`, `eval`), protected files, and worktree merges are denied too; a hook `allow` does not lift them. |
 | `auto` | Routes prompts to an independent LLM classifier (`model/classifier.py`) and falls back to asking on timeout or `ASK`. Edits to protected files never go to the classifier. |
 
 ### Python library
