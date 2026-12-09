@@ -33,10 +33,6 @@ TRUE_WORDS = ("true", "yes", "1", "on")
 HEADER_LINES = 30
 MAX_SCAN_DEPTH = 3
 INDEX_LINE_MAX = 150            # penna 自動補上的一行索引最多幾個字
-# 一次召回的 <selected-memories> 區塊總字數上限（含開頭說明、標籤和截短說明；只列路徑的行不算，每行約 70 字）。
-# 12,000 約是系統提示裡索引上限（25 KB）的一半、單一工具結果上限（30,000）的五分之二：
-# 這段文字進的是使用者訊息，每輪都要重送；本機單槽伺服器每秒約處理 110 個 token，
-# 中文約一字一 token，最壞要多等一百秒上下，英文約三分之一。最多選 5 則，平均每則還有 2,400 字。
 RECALL_MIN_CUT_CHARS = 500      # 剩下的額度少於這個數字就不硬塞一小截，改成只列路徑
 INDEX_TRUNCATED = ("[Index truncated: it is over the index size limit (MEMORY_INDEX_MAX_LINES lines or MEMORY_INDEX_MAX_BYTES bytes). "
                    "Merge memory files that cover the same topic and delete memory files that are no longer true; "
@@ -556,8 +552,6 @@ def _tokens(text: str) -> set[str]:
 
 
 def keyword_select(headers: list[MemoryHeader], user_prompt: str, limit: int) -> list[MemoryHeader]:
-    if limit <= 0:
-        return []
     want = _tokens(user_prompt)
     if not want:
         return []
@@ -569,7 +563,7 @@ def keyword_select(headers: list[MemoryHeader], user_prompt: str, limit: int) ->
         if score > 0:
             scored.append((-score, i, h))
     scored.sort(key=lambda t: (t[0], t[1]))
-    return [h for _, _, h in scored[:limit]]
+    return [h for _, _, h in scored[:max(limit, 0)]]
 
 
 SELECT_SYSTEM = ("You pick which saved memories are relevant to the user's next message. "
@@ -583,20 +577,17 @@ SELECT_SYSTEM = ("You pick which saved memories are relevant to the user's next 
                  "that only explain how to use those tools; warnings or rules about behavior can still be relevant.")
 
 
-def _catalog(h: MemoryHeader, index: int) -> dict[str, Any]:
-    return {"index": index, "scope": h.scope, "ownership": h.ownership, "slug": h.rel, "name": h.name, "description": h.description,
-            "type": h.type}
-
-
-async def _ask_model(model: Any, catalog: list[dict[str, Any]], user_prompt: str, limit: int,
+async def _ask_model(model: Any, headers: list[MemoryHeader], user_prompt: str, limit: int,
                      recent_tools: list[str]) -> str:
     from ..runtime import events as ev
 
     tools = f"<recent-tools>{', '.join(recent_tools)}</recent-tools>\n" if recent_tools else ""
+    catalog = "\n".join(json.dumps({"index": i, "scope": h.scope, "ownership": h.ownership, "slug": h.rel, "name": h.name,
+                                    "description": h.description, "type": h.type}, ensure_ascii=False)
+                        for i, h in enumerate(headers))
     messages = [{"role": "system", "content": SELECT_SYSTEM},
-                {"role": "user", "content": f"Pick at most {limit}.\n<memories>\n"
-                 + "\n".join(json.dumps(c, ensure_ascii=False) for c in catalog)
-                 + f"\n</memories>\n{tools}<user-message>\n{user_prompt}\n</user-message>"}]
+                {"role": "user", "content": f"Pick at most {limit}.\n<memories>\n{catalog}\n"
+                 f"</memories>\n{tools}<user-message>\n{user_prompt}\n</user-message>"}]
     return await ev.stream_text(model.stream(messages, []))
 
 
@@ -664,8 +655,7 @@ async def select_relevant_memories(headers: list[MemoryHeader], user_prompt: str
         return MemorySelection([], "none")
     if model is not None:
         try:
-            reply = await _ask_model(model, [_catalog(h, i) for i, h in enumerate(headers)], user_prompt, max_selected,
-                                     list(dict.fromkeys(recent_tools)))
+            reply = await _ask_model(model, headers, user_prompt, max_selected, list(dict.fromkeys(recent_tools)))
             return MemorySelection(_parse_selection(reply, headers, max_selected), "model")
         except Exception:  # noqa: BLE001
             pass

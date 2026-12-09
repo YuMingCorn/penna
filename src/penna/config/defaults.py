@@ -149,6 +149,10 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("MEMORY_MAX_HEADERS", 200, 1, 10_000, "memory", "掃描記憶目錄時最多讀幾份主題檔的標頭"),
     _c("MEMORY_INDEX_MAX_LINES", 200, 10, 100_000, "memory", "載入 MEMORY.md 索引的行數上限"),
     _c("MEMORY_INDEX_MAX_BYTES", 25 * KB, KB, 100 * MB, "memory", "載入 MEMORY.md 索引的位元組上限"),
+    # 一次召回的 <selected-memories> 區塊總字數上限（含開頭說明、標籤和截短說明；只列路徑的行不算，每行約 70 字）。
+    # 12,000 約是系統提示裡索引上限（25 KB）的一半、單一工具結果上限（30,000）的五分之二：
+    # 這段文字進的是使用者訊息，每輪都要重送；本機單槽伺服器每秒約處理 110 個 token，
+    # 中文約一字一 token，最壞要多等一百秒上下，英文約三分之一。最多選 5 則，平均每則還有 2,400 字。
     _c("MEMORY_RECALL_MAX_CHARS", 12_000, 500, 1_000_000, "memory", "一次回想最多放進上下文的記憶字元數"),
     _c("RECAP_TRANSCRIPT_BUDGET", 48_000, 1_000, 10_000_000, "memory", "回顧時給模型的對話稿字元上限"),
     # Classifier & duplicate / repetition detection
