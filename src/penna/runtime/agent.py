@@ -339,10 +339,13 @@ class Agent:
     def reconfigure(self, **changes: Any) -> None:
         shown = any(k in PROMPT_CONFIG_FIELDS and getattr(self.config, k) != v for k, v in changes.items())
         strategy = self.config.compaction.strategy
+        before = {k: getattr(self.config, k) for k in changes if k in PROMPT_CONFIG_FIELDS}
         self.config = replace(self.config, **changes)
         if shown:
             self.refresh_system_prompt()
-            self.discard_sidecar("system prompt changed")
+            # A mode switch keeps the Sidecar: the summary text does not depend on the mode.
+            if any(k != "mode" and getattr(self.config, k) != old for k, old in before.items()):
+                self.discard_sidecar("system prompt changed")
         if self.config.compaction.strategy != strategy:
             self.discard_sidecar("compaction strategy changed")
         if GATE_CONFIG_FIELDS.intersection(changes):
@@ -494,3 +497,9 @@ class Agent:
 
     def system_prompt(self) -> str:
         return "\n\n".join(text for _, text in self.system_prompt_blocks())
+
+    def system_prompt_without_mode(self) -> str:
+        """The system prompt minus the permission-mode blocks at its end. A background Summary stays valid across a
+        mode switch, so the Sidecar compares this text, not the full prompt."""
+        blocks = self.system_prompt_blocks()
+        return "\n\n".join(text for _, text in blocks[:len(blocks) - len(mode_blocks(self.config.mode))])

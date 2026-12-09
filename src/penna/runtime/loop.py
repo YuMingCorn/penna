@@ -338,7 +338,8 @@ def _start_sidecar(agent: Agent, cfg: CompactionConfig, system: str, before: int
                            else agent.scope.model, session, "compact", name)
     shares = pool is None or pool.shares_server(pool.for_role("compact"), agent.scope.model)
     previous = parse_user_messages(view[:snapshot])
-    sidecar = Sidecar(snapshot, prefix_hash(view, snapshot), text_hash(system), on_change=agent.sidecar_changed)
+    sidecar = Sidecar(snapshot, prefix_hash(view, snapshot), text_hash(agent.system_prompt_without_mode()),
+                      on_change=agent.sidecar_changed)
 
     def on_usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> None:
         agent.record_model_call(prompt_tokens, completion_tokens, cached_tokens, update_context=False)
@@ -375,7 +376,9 @@ def _header_then_tail(header: dict[str, Any], tail: list[dict[str, Any]]) -> lis
 
 async def _swap(agent: Agent, tokens: _Tokens, prompt: str, cfg: CompactionConfig, sidecar: Sidecar, before: int,
                 reason: str) -> AsyncIterator[ev.Event]:
-    """Replace every message before the Snapshot with the Sidecar's Summary; the Kept Tail follows word for word."""
+    """Replace every message before the Snapshot with the Sidecar's Summary; the Kept Tail follows.
+    User messages stay word for word; long tool output may be shortened when the Swap shrinks the conversation by
+    less than 12%."""
     session, usage = agent.scope.session, agent.scope.usage
     shown_before = usage.last_prompt_tokens
     yield ev.CompactionStarted(kind="swap", reason=reason, tokens_before=before)
@@ -455,7 +458,8 @@ async def _precompute_phase(agent: Agent, tokens: _Tokens, prompt: str, cfg: Com
         agent.discard_sidecar("/compact with extra instructions")
         sidecar = None
     if (sidecar is not None and sidecar.state is SidecarState.READY
-            and sidecar.usable_for(prefix_hash(agent.scope.session.model_messages(), sidecar.snapshot), text_hash(system))):
+            and sidecar.usable_for(prefix_hash(agent.scope.session.model_messages(), sidecar.snapshot),
+                              text_hash(agent.system_prompt_without_mode()))):
         async for e in _swap(agent, tokens, prompt, cfg, sidecar, before, reason):
             yield e
         return

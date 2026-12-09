@@ -1242,6 +1242,45 @@ async def test_a_change_of_the_system_prompt_cancels_the_pending_sidecar(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_a_permission_mode_switch_keeps_a_pending_sidecar(tmp_path):
+    ctx, sidecar, _ = await _pending(tmp_path)
+    ctx.reconfigure(mode="plan")
+    assert ctx.sidecar is sidecar and sidecar.pending
+    ctx.discard_sidecar("test over")
+
+
+@pytest.mark.asyncio
+async def test_a_swap_after_a_mode_switch_uses_the_sidecar_summary_and_the_new_mode_prompt(tmp_path):
+    model = PModel()
+    ctx = _agent(tmp_path, model)
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    assert "Permission mode: plan" not in ctx.system_prompt()
+    ctx.reconfigure(mode="plan")                                       # Shift+Tab between the two points
+    assert ctx.sidecar is not None and ctx.sidecar.state is State.READY
+    requests = len(model.kinds)
+    ctx.reconfigure(compaction=replace(ctx.config.compaction, clear_at=1, summarize_at=1))   # the Swap Point is reached
+    kinds = _kinds(await _step(ctx))
+    assert kinds[:3] == ["SidecarReady", "CompactionStarted:swap", "CompactionDone:swap"]
+    assert len(model.kinds) == requests                                # 0 extra summarization requests
+    assert "Permission mode: plan" in ctx.system_prompt()              # the request after the Swap carries the new mode
+
+
+@pytest.mark.asyncio
+async def test_a_mode_switch_and_a_changed_prompt_text_still_makes_the_ready_sidecar_stale(tmp_path):
+    model = PModel()
+    ctx = _agent(tmp_path, model)
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    ctx.scope.system_prompt_extra = "new project rule"
+    ctx.reconfigure(mode="plan")
+    ctx.refresh_system_prompt()
+    ctx.reconfigure(compaction=replace(ctx.config.compaction, clear_at=1, summarize_at=1))
+    kinds = _kinds(await _step(ctx))
+    assert "CompactionStarted:swap" not in kinds                       # the stable part of the prompt changed
+
+
+@pytest.mark.asyncio
 async def test_a_change_of_the_strategy_cancels_the_pending_sidecar(tmp_path):
     ctx, sidecar, _ = await _pending(tmp_path)
     ctx.reconfigure(compaction=replace(ctx.config.compaction, strategy="sync"))
@@ -1664,3 +1703,20 @@ def test_a_failing_change_callback_neither_undoes_the_move_nor_escapes():
         raise RuntimeError("log failed")
     sidecar = Sidecar(3, "a", "b", on_change=boom)
     assert sidecar.ready("summary") and sidecar.state is SidecarState.READY
+
+
+# ---- a single-slot server: one startup notice ------------------------------------------------------------------------
+
+@pytest.mark.parametrize("strategy, slots, expect", [("precompute", 1, True), ("precompute", 4, False),
+                                                      ("sync", 1, False)])
+def test_a_single_slot_server_gets_one_startup_notice_only_for_precompute(tmp_path, strategy, slots, expect):
+    from penna.cli.views import single_slot_notice
+
+    model = PModel()
+    model.max_concurrency = slots                       # what a probe that reported `slots` leaves on the client
+    ctx = _agent(tmp_path, model)
+    _points(ctx, strategy=strategy)
+    note = single_slot_notice(ctx)
+    assert (note is not None) is expect
+    if expect:
+        assert "slot" in note and "背景摘要" in note and ctx.config.compaction.strategy == "precompute"
