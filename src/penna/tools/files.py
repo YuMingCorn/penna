@@ -259,11 +259,26 @@ def _existing_eol(p: Path) -> str:
     return _eol_of(head.decode("utf-8", errors="replace"))
 
 
+def _stale_read(ctx: ToolContext, p: Path, action: str) -> str:
+    """讀過的檔案在 Read 之後被別處改過就回錯誤訊息；沒讀過的檔案不檢查。"""
+    seen = ctx.read_mtimes.get(p.resolve())
+    if seen is None:
+        return ""
+    try:
+        if p.stat().st_mtime > seen + 1e-6:
+            return f"Error: file was modified externally since last Read; please Read it again before {action}."
+    except OSError:
+        pass
+    return ""
+
+
 def _write(args: dict, ctx: ToolContext) -> str:
     p = resolve_path(ctx.workdir, args["file_path"])
     content = args.get("content", "")
     if refusal := _refuse_document(p):
         return refusal
+    if stale := _stale_read(ctx, p, "writing"):
+        return stale
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(p, _to_eol(content, _existing_eol(p)).encode("utf-8"))
@@ -474,14 +489,8 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
         text = p.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as e:
         return f"Error: {e}"
-    seen = ctx.read_mtimes
-    key = p.resolve()
-    if key in seen:
-        try:
-            if p.stat().st_mtime > seen[key] + 1e-6:
-                return "Error: file was modified externally since last Read; please Read it again before editing."
-        except OSError:
-            pass
+    if stale := _stale_read(ctx, p, "editing"):
+        return stale
     if old == new:
         return "Error: old_string and new_string are identical"
     if not old:
