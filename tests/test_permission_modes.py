@@ -294,7 +294,9 @@ async def test_build_restores_the_mode_before_plan(tmp_path):
 async def test_permissions_command_shows_mode_meaning(tmp_path):
     app, console = make_app(tmp_path, mode="dontAsk")
     await dispatch("/permissions", app)
-    assert "全部允許，但仍記錄" in console.file.getvalue()
+    shown = "".join(console.file.getvalue().split())      # 說明很長，終端寬度不夠時會折行：忽略空白與換行再比
+    assert "".join(MODE_LABELS["dontAsk"].split()) in shown
+    assert "deny規則仍會拒絕" in shown and "ask規則" in shown
 
 
 # ---- 團隊成員的模式切換仍正確 ------------------------------------------

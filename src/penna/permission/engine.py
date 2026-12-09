@@ -47,8 +47,8 @@ MODE_LABELS: dict[str, str] = {
     "default": "標準互動模式。使用者逐一批准每個操作。",
     "acceptEdits": "檔案編輯自動批准（.git、.penna（worktrees 與 plans 除外）、.env、AGENTS.md 除外）；其他所有變更操作需提示。",
     "plan": "唯讀。所有變更操作被阻擋。",
-    "bypassPermissions": "一切允許。不檢查。僅內部/測試用。",
-    "dontAsk": "全部允許，但仍記錄。不提示使用者。",
+    "bypassPermissions": "一般操作一律允許、不提示。deny 規則仍會拒絕；ask 規則、看不出內容的 Bash 指令（bash -c、xargs、eval）、合併 worktree 仍會提示。僅內部/測試用。",
+    "dontAsk": "本來要詢問的操作改為允許並記錄，不提示使用者。deny 規則仍會拒絕；ask 規則、看不出內容的 Bash 指令（bash -c、xargs、eval）、合併 worktree 仍會提示。",
     "auto": "對話分類器（LLM）決定允許/拒絕。",
 }
 MODE_ORDER = ("bypassPermissions", "dontAsk", "auto", "acceptEdits", "default", "plan")
