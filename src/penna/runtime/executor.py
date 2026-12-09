@@ -34,6 +34,8 @@ STEER_FINISHED_UNSEEN = (STEER_SKIPPED + " This call had already started in a ba
 
 DONT_ASK_NOTE = ("This call was not run: dontAsk mode does not ask the user. Do not retry it: continue without it, "
                  "or tell the user it needs approval.")
+# 判定本身就是拒絕、沒有人可問的來源：模式（plan、dontAsk）、deny 規則、硬拒絕清單。hook 與分類器的判定會變，不算
+POLICY_DENIAL_SOURCES = frozenset({"mode", "rule", "hard_deny"})
 CheckPermission = Callable[[Tool, dict[str, Any], list[dict[str, Any]]], Awaitable[Decision]]
 CallKey = tuple[str, str]
 
@@ -43,6 +45,7 @@ class CallBreaker:
     limit: int
     streaks: dict[CallKey, int] = field(default_factory=dict)
     denied: dict[CallKey, str] = field(default_factory=dict)
+    policy_denials: dict[CallKey, tuple[str, int]] = field(default_factory=dict)   # 呼叫 → (模式, 被模式或規則拒絕的次數)
     last_ok_key: CallKey | None = None
     last_ok_digest: str = ""
     same_ok_streak: int = 0
@@ -70,6 +73,7 @@ class CallBreaker:
         else:
             if changed_state:
                 self.streaks.clear()
+                self.policy_denials.clear()     # 有進展（改了東西）：被拒絕的呼叫夾在成功的修改之間，不算空轉
             else:
                 self.streaks.pop(key, None)
             digest = hashlib.sha1(output_text.encode("utf-8", "replace"), usedforsecurity=False).hexdigest()
@@ -95,8 +99,25 @@ class CallBreaker:
     def note_denied(self, key: CallKey, mode: str) -> None:
         self.denied[key] = mode
 
+    def note_policy_denial(self, key: CallKey, mode: str) -> int:
+        """模式或規則又拒絕了這個呼叫，回傳這個模式下已拒絕幾次。換了模式從頭數：同一個呼叫換一個判定。"""
+        seen_mode, count = self.policy_denials.get(key, (mode, 0))
+        count = count + 1 if seen_mode == mode else 1
+        self.policy_denials[key] = (mode, count)
+        return count
+
+    def policy_denial_stops_at(self) -> int:
+        """第幾次相同的拒絕就停下這次請求：repeat_failure_limit，但至少 2，單次拒絕不能停掉整個請求。"""
+        return max(2, self.limit)
+
+    def policy_denial_refusal(self, key: CallKey, count: int) -> str:
+        return (f"Error: [denied_repeat] tool={key[0]}. This exact call was denied {count} times by the permission "
+                "settings and nobody can be asked about it, so the run stops here. "
+                "Do not repeat it: continue without it, or report to the user that it needs approval.")
+
     def forget_denials(self) -> None:
         self.denied.clear()
+        self.policy_denials.clear()
         self.last_ok_key = None
         self.last_ok_digest = ""
         self.same_ok_streak = 0
@@ -685,6 +706,13 @@ class StreamingToolExecutor:
                 c.error += "\n" + DONT_ASK_NOTE
                 if d.rules:
                     c.error += " The user can permit it with: " + ", ".join(f"/allow {r}" for r in d.rules)
+            if d.source in POLICY_DENIAL_SOURCES:
+                count = self.breaker.note_policy_denial(key, at.mode)
+                if count >= self.breaker.policy_denial_stops_at():   # 小模型原樣重送同一個被拒的呼叫：停下來，不空轉到輪數上限
+                    c.error += "\n" + self.breaker.policy_denial_refusal(key, count)
+                    if self.loop_break_stop is None:
+                        self.loop_break_stop = (f"工具 {c.name} 的同一個呼叫被權限設定拒絕了 {count} 次，已停止這次請求以避免空轉；"
+                                                "請調整權限（例如 /allow）或指示下一步。")
             yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name, verdict="deny",
                                         reason=d.reason, source=d.source, rules=list(d.rules))
         else:
