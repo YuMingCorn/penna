@@ -42,11 +42,11 @@ _SAFE_REDIRECT = re.compile(r"\d?>&\d|&?\d?>{1,2}\s*(?:/dev/null|\$null|nul)\b",
 _SEGMENT_TOKEN = re.compile(r"'[^']*'|\"(?:[^\"\\`]|[\\`].)*\"|\|\||&&|[;|\n]", re.S)
 
 
-_DOC_SUFFIXES = frozenset({".md", ".txt", ".rst"})
+_DOC_SUFFIXES = frozenset({".md", ".rst"})   # 不含 .txt：requirements.txt、CMakeLists.txt 會改變建置
 
 
 def is_unverifiable_edit(path: str, *, memory_dir: Path | None = None, workdir: Path | None = None) -> bool:
-    """True for files no test run can verify: documentation (*.md, *.txt, *.rst) and anything under the memory folder."""
+    """True for files no test run can verify: documentation (*.md, *.rst) and anything under the memory folder."""
     norm = path.strip().replace("\\", "/")
     if Path(norm).suffix.lower() in _DOC_SUFFIXES:
         return True

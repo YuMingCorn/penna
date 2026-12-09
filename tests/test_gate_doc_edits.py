@@ -36,7 +36,7 @@ def _done(events: list[ev.Event]) -> ev.Done:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["README.md", "notes.txt", "guide.rst", "NOTES.MD"])
+@pytest.mark.parametrize("name", ["README.md", "guide.rst", "NOTES.MD"])
 async def test_a_documentation_file_edit_needs_no_verification(tmp_path: Path, name: str) -> None:
     model = FakeModel(call("Write", {"file_path": str(tmp_path / name), "content": "hello\n"}, "w1"), text("written"))
     agent = _agent(tmp_path, model)
@@ -70,6 +70,13 @@ async def test_a_file_under_the_memory_directory_needs_no_verification(tmp_path:
     done = _done(await _run(agent))
     assert memory_file.is_file()
     assert done.turns == 2 and done.final_text == "remembered"
+
+
+@pytest.mark.parametrize("name", ["requirements.txt", "CMakeLists.txt", "notes.txt"])
+def test_a_txt_file_still_needs_verification(tmp_path: Path, name: str) -> None:
+    gate = ExecutionGate()                  # requirements.txt 之類會改變建置或相依套件，不能當成文件放行
+    gate.record_file_edit(str(tmp_path / name), memory_dir=None, workdir=tmp_path)
+    assert gate.unverified_files() != []
 
 
 def test_is_exempt_path_resolution(tmp_path: Path) -> None:
