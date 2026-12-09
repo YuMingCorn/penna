@@ -9,11 +9,10 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
+import penna.task.store as store_module
 from penna.cli.app import build
 from penna.cli.args import parse_args
-import penna.task.store as store_module
 from penna.task.store import TaskStore
-
 
 DEAD_PID = 2_000_000_000   # no such process: the fixture below makes the store see exactly this pid as gone
 
