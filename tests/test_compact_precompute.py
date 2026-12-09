@@ -811,12 +811,13 @@ def test_the_rebuilt_section_leaves_out_what_the_system_injected_and_keeps_the_u
     injected = ("<session-recovered>\nthe last run crashed\n</session-recovered>\n"
                 '<background-job-done id="1" exit_code="0">\nbuild ok\n</background-job-done>\n'
                 "<user-steering>\nuse tabs\n</user-steering>\nfix the parser\n\n"
+                "<convergence-mode>\nfinish up\n</convergence-mode>\n"
                 "<selected-memories>\nnote\n</selected-memories>")
     covered = [_user(injected), _assistant("ok"), _user("<stop-hook-feedback>\nkeep going\n</stop-hook-feedback>"),
                {"role": "user", "content": [{"type": "text", "text": "second request"}, {"type": "image_url"}]}]
     out, rebuilt = carry_forward("## 6. All user messages\nx", None, 10**6, covered)
     assert rebuilt and "fix the parser" in out and "use tabs" in out and "second request" in out
-    for left_out in ("the last run crashed", "build ok", "note", "keep going"):
+    for left_out in ("the last run crashed", "build ok", "note", "keep going", "finish up"):
         assert left_out not in out
 
 
@@ -1663,7 +1664,10 @@ async def test_a_fallback_summary_that_was_cut_is_asked_for_again_in_a_cold_requ
 async def test_a_fallback_summary_that_is_cut_every_time_is_a_failed_summary_that_says_why(tmp_path):
     cut = ("length", FULL_TEXT.replace("message 6", "CUT TEXT"))
     ctx, _, events, log = await _fallback_after_a_failed_sidecar(tmp_path, [cut, cut])
-    assert "CUT TEXT" not in ctx.scope.session.messages[0]["content"]
+    header = ctx.scope.session.messages[0]["content"]
+    assert "CUT TEXT" not in header
+    assert "message 6" in header and "question 0 " in header     # no summary, but no user message is lost with it
+    assert parse_user_messages(ctx.scope.session.messages) is not None   # and the next compaction can carry them
     [done] = [e for e in events if isinstance(e, ev.CompactionDone)]
     assert "摘要失敗" in done.detail and "截斷" in done.detail
     [record] = [r for r in log if r.get("kind") == "summary_failed"]

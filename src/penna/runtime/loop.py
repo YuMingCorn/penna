@@ -570,6 +570,9 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
         raise
     except (httpx.HTTPError, OSError, RuntimeError, ValueError) as e:
         text = "(摘要失敗，較早的對話已捨棄；最近幾輪保留在下面。完整紀錄在下面列出的檔案，需要時可以讀取)"
+        if precompute:   # no summary, but the user's messages do not go with it: the code writes section 6 alone
+            text, _ = carry_forward(text, parse_user_messages(originals), cfg.user_messages_budget,
+                                    originals[:len(originals) - len(tail)])
         detail = f"摘要失敗，已捨棄較早的對話（保留最近 {len(tail)} 則訊息）：{e if isinstance(e, SummaryCut) else type(e).__name__}"
         session.log("summary_failed", agent=name, error=redact(f"{type(e).__name__}: {e}"))
     # 目前的請求原文一定要留著：尾段裡沒有它（例如尾段從背景通知或 stop hook 回饋開始）就寫進摘要標頭

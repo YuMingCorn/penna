@@ -588,6 +588,18 @@ async def test_config_set_memory_select_turns_per_message_memory_recall_on_and_r
     assert app.agent.config.memory_select is False and app.cfg.memory_select is False
 
 
+@pytest.mark.asyncio
+async def test_memory_select_set_and_reset_without_a_scope_go_through_the_user_file_and_end_off(work, isolated):
+    app = make_app(work)
+    app.agent.reconfigure(memory_select=False)
+    user = settings_path_for_scope("user", work)
+    await run(app, "/config set memory_select true")
+    assert app.agent.config.memory_select is True and read_json(user)["config"]["memory_select"] is True
+    await run(app, "/config reset memory_select")
+    assert app.agent.config.memory_select is False and app.cfg.memory_select is False
+    assert read_json(user).get("config", {}).get("memory_select", False) is False
+
+
 def test_memory_select_saved_in_the_user_settings_file_is_on_at_the_next_start(tmp_path, monkeypatch):
     for name, value in {"OPENAI_BASE_URL": "https://api.openai.com/v1", "OPENAI_API_KEY": "sk-real-key-123",
                         "AGENT_MODEL": "gpt-5"}.items():
@@ -602,6 +614,9 @@ def test_memory_select_saved_in_the_user_settings_file_is_on_at_the_next_start(t
     save_setting("memory_select", True, "user", workdir=repo)
     agent, cfg = build(parse_args(["--workdir", str(repo)]), Console(file=io.StringIO()))
     assert cfg.memory_select is True and agent.config.memory_select is True
+    save_setting("memory_select", False, "user", workdir=repo)
+    agent, cfg = build(parse_args(["--workdir", str(repo)]), Console(file=io.StringIO()))
+    assert cfg.memory_select is False and agent.config.memory_select is False
 
 
 @pytest.mark.asyncio

@@ -292,7 +292,8 @@ def join_user_messages(old: str, new: str, budget: int) -> str:
 # <user-steering> is the user's own text and stays.
 _INJECTED_RX = re.compile(
     r"<(session-recovered|background-job-done|background-task-done|selected-memories|stop-hook-feedback|"
-    r"completion-gate-feedback|loop-guard-warning|repetition-warning|skill)\b[^>]*>.*?</\1>", re.S)
+    r"completion-gate-feedback|loop-guard-warning|loop-guard-strategy|repetition-warning|convergence-mode|skill)"
+    r"\b[^>]*>.*?</\1>", re.S)
 _SECTION_SIX_RX = re.compile(r"^##[ \t]*6\.[ \t]+\S.*$", re.M)
 _NEXT_SECTION_RX = re.compile(r"^##[ \t]*\d+\.[ \t]+\S", re.M)
 _AFTER_SIX_RX = re.compile(r"^##[ \t]*[789]\.[ \t]+\S", re.M)
