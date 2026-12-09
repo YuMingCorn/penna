@@ -108,8 +108,15 @@ async def test_environment_values_never_appear_in_the_error(tmp_path):
 
 @pytest.mark.asyncio
 async def test_a_server_that_hangs_after_printing_an_error_shows_it_in_the_timeout(tmp_path):
-    client = _client(tmp_path, HANG, timeout=1.5)
+    client = _client(tmp_path, HANG, timeout=15)
     try:
+        await client.start()
+        for _ in range(200):                      # 等伺服器真的印出那一行（直譯器啟動慢時不看時鐘），再開始計逾時
+            if "DEMO_LICENSE" in client.stderr_tail():
+                break
+            await asyncio.sleep(0.05)
+        assert "DEMO_LICENSE" in client.stderr_tail()
+        client.timeout = 0.5
         with pytest.raises(MCPError, match="timed out") as caught:
             await client.initialize()
     finally:
