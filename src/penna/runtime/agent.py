@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from . import events as ev
+from .agent_registry import AgentRegistry
 from .hooks import HookDispatcher
 from .limits import BudgetLedger, RunLimits, bounded_gather
 from .usage import UsageTracker
@@ -143,6 +144,7 @@ class RuntimeServices:
     model_pool: ModelPool = _policy(Inherit.INHERIT)
     jobs: JobManager = _policy(Inherit.INHERIT, default_factory=JobManager)
     background_tasks: BackgroundTaskRunner = _policy(Inherit.INHERIT, default_factory=BackgroundTaskRunner)
+    agent_registry: AgentRegistry = _policy(Inherit.INHERIT, default_factory=AgentRegistry)
     project: ProjectContext | None = _policy(Inherit.INHERIT, default=None)
     tasks: TaskStore | None = _policy(Inherit.INHERIT, default=None)
     browser: BrowserSession | None = _policy(Inherit.INHERIT, default=None)

@@ -6,6 +6,7 @@ import time
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from ..runtime import events as ev
+from ..runtime.agent_registry import DONE, FAILED, STOPPED
 from ..permission.engine import MODE_ORDER
 from ..permission.modes import MODES, never_asks, normalize_mode
 from ..task.runner import TaskLimitError
@@ -205,17 +206,24 @@ def agent_tool(max_turns: int = 50) -> Tool:
         wal = scope.session
         model_name = str(getattr(child_model, "name", "") or "")
         started = time.perf_counter()
+        registry = parent.services.agent_registry
+        registry.attach_main(scope.usage.root(), model=str(getattr(scope.model, "name", "") or ""))
+
+        def observe(e: Any) -> None:
+            registry.observe(name, e)
+
         if background:
             async def job() -> str:
                 state = "failed"
                 done = None
                 try:
-                    done = await _drive(child, prompt, None, None)
+                    done = await _drive(child, prompt, None, None, observe)
                     state = "completed" if done is not None and done.stop_reason == "end_turn" else "failed"
                 except asyncio.CancelledError:
                     state = "killed"
                     raise
                 finally:
+                    registry.finish(name, DONE if state == "completed" else STOPPED if state == "killed" else FAILED)
                     m = _metrics(child, model_name, started)
                     wal.log("subagent_finished", name=name, stop_reason=state, background=True, **m)
                     handed = runner.reassign(child.scope.task_owner, rec.owner)
@@ -228,12 +236,16 @@ def agent_tool(max_turns: int = 50) -> Tool:
                     raise RuntimeError(text)
                 return text
 
+            entry = registry.start(name, description=desc, model=model_name, background=True, usage=child.scope.usage)
             try:
                 rec = await runner.submit(
                     f"Agent {name}: {desc}", job, description=prompt[:500], depth=child.scope.depth,
                     permission_mode=mode, owner=scope.task_owner, limit=cfg.max_background_tasks, wal=wal.log)
             except TaskLimitError as e:
+                registry.finish(name, FAILED)
+                registry.clear(name)
                 return ToolOutput(f"Error: {e}", True)
+            entry.stop = lambda: runner.kill(rec.id)
             wal.log("subagent_started", name=name, tool_call_id=tctx.tool_call_id, mode=mode, background=True,
                     session=child.scope.session.id)
             tctx.send(ev.SubagentSpawned(name=name, description=f"{desc} (background {rec.id})"))
@@ -241,6 +253,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
             if note:
                 lines.append(f"[note: {note}]")
             if rec.state == "killed":
+                registry.finish(name, FAILED)
                 lines.append(rec.error)
                 return ToolOutput("\n".join(lines), True)
             lines.append("Its final report will be delivered to you at the start of a later turn "
@@ -251,10 +264,23 @@ def agent_tool(max_turns: int = 50) -> Tool:
             tctx.send(ev.SubagentSpawned(name=name, description=desc))
             wal.log("subagent_started", name=name, tool_call_id=tctx.tool_call_id, mode=mode, background=False,
                     session=child.scope.session.id)
+            registry.start(name, description=desc, model=model_name, usage=child.scope.usage)
             done = None
+            status = FAILED
+            report = _progress_reporter(tctx)
+
+            def on_event(e: Any) -> None:
+                report(e)
+                observe(e)
+
             try:
-                done = await _drive(child, prompt, tctx.can_use_tool, tctx.forward, _progress_reporter(tctx))
+                done = await _drive(child, prompt, tctx.can_use_tool, tctx.forward, on_event)
+                status = DONE if done is not None and done.stop_reason == "end_turn" else FAILED
+            except asyncio.CancelledError:
+                status = STOPPED
+                raise
             finally:
+                registry.finish(name, status)
                 m = _metrics(child, model_name, started)
                 wal.log("subagent_finished", name=name, stop_reason=done.stop_reason if done else "interrupted",
                         background=False, **m)
