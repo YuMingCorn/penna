@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -575,27 +574,3 @@ async def test_single_shot_in_a_folder_without_risks_needs_no_flag(isolated_env,
         await server.wait_closed()
     assert code == 0 and ("POST", "/v1/chat/completions") in hits
     assert "--trust" not in capsys.readouterr().err
-
-
-# ---- penna web --shortcut：只在明確信任時才記住 ---------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_shortcut_remembers_trust_only_when_the_folder_was_explicitly_trusted(isolated_env, monkeypatch, capsys):
-    work = _risky_project(isolated_env.parent)
-    made = []
-    monkeypatch.setattr("penna.cli.shortcut.create_shortcut", lambda w: made.append(w) or work / "x.lnk")
-
-    assert await amain(["--web", "--shortcut", "--workdir", str(work)]) == 0   # web 不詢問：受限
-    assert made == [work.resolve()] and not TrustStore.load().is_trusted(work)
-    assert "--trust" in capsys.readouterr().err
-
-    assert await amain(["--web", "--shortcut", "--workdir", str(work), "--trust"]) == 0
-    assert TrustStore.load().is_trusted(work)
-
-
-@pytest.mark.asyncio
-async def test_a_folder_without_risks_gets_no_trust_entry_from_the_shortcut(isolated_env, monkeypatch):
-    monkeypatch.setattr("penna.cli.shortcut.create_shortcut", lambda w: w / "x.lnk")
-    assert await amain(["--web", "--shortcut", "--workdir", str(isolated_env)]) == 0
-    assert not TrustStore.load().is_trusted(isolated_env)   # 之後它長出 hook 時，還是會問
-    assert os.environ.get("AGENT_TRUST") is None

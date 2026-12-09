@@ -485,7 +485,7 @@ def test_wants_fullscreen_is_default_on_a_terminal(monkeypatch):
     monkeypatch.delenv("AGENT_TUI", raising=False)
     assert full() and full("--tui")
     assert not full("--no-tui")
-    assert not full("-p", "hi") and not full("--tui", "-p", "hi") and not full("--web")
+    assert not full("-p", "hi") and not full("--tui", "-p", "hi")
     monkeypatch.setenv("AGENT_TUI", "0")
     assert not full() and full("--tui")
     monkeypatch.setenv("AGENT_TUI", "1")

@@ -456,8 +456,8 @@ def test_the_handoff_to_the_inline_ui_keeps_ignoring_a_project_env_override(work
 # ---- 其他路徑照舊：不開畫面、不在 launch 跑信任閘門 ----
 
 @pytest.mark.parametrize("argv, env", [
-    (["-p", "hi"], {}), (["--web"], {}), (["config", "list"], {}), (["--init"], {}), (["--no-tui"], {}),
-    ([], {"AGENT_TUI": "0"}), (["--web", "--shortcut"], {}),
+    (["-p", "hi"], {}), (["config", "list"], {}), (["--init"], {}), (["--no-tui"], {}),
+    ([], {"AGENT_TUI": "0"}),
 ])
 def test_every_other_path_goes_straight_to_cli_app_in_todays_order(work, monkeypatch, argv, env):
     for name, value in env.items():

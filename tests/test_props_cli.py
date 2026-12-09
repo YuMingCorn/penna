@@ -4,7 +4,6 @@ import asyncio
 import contextlib
 import io
 import sys
-from pathlib import PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 from unittest import mock
 
@@ -18,7 +17,6 @@ from rich.text import Text
 
 from penna.cli import commands, launch, render, tui_state
 from penna.cli import term, views
-from penna.cli.shortcut import ShortcutError, shortcut_command, shortcut_name
 from penna.cli.tui_state import AppState, AppStateStore, ToolCard
 from penna.runtime import events as ev
 from penna.config.defaults import float_constant
@@ -219,96 +217,6 @@ def test_set_flag_cells_resizes_the_text_width_and_the_screen_char_in_any_switch
         term.set_flag_cells(original)
 
 
-def parse_windows_command_line(text: str) -> list[str]:
-    args: list[str] = []
-    current: list[str] = []
-    in_quotes = False
-    started = False
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if ch == "\\":
-            run = 0
-            while i < len(text) and text[i] == "\\":
-                run += 1
-                i += 1
-            started = True
-            if i < len(text) and text[i] == '"':
-                current.append("\\" * (run // 2))
-                if run % 2:
-                    current.append('"')
-                    i += 1
-            else:
-                current.append("\\" * run)
-            continue
-        if ch == '"':
-            in_quotes = not in_quotes
-            started = True
-        elif ch in " \t" and not in_quotes:
-            if started:
-                args.append("".join(current))
-                current, started = [], False
-        else:
-            current.append(ch)
-            started = True
-        i += 1
-    if started:
-        args.append("".join(current))
-    return args
-
-
-segment = st.text(alphabet=st.sampled_from(list("abcXYZ09 月結共用資料_-.")), min_size=1, max_size=8).filter(
-    lambda s: s.strip() and not s.endswith((" ", ".")))
-windows_roots = st.one_of(
-    st.sampled_from(["C:\\", "D:\\", "Z:\\"]),
-    st.tuples(st.sampled_from(["srv", "NAS01"]), st.sampled_from(["share", "共用"])).map(lambda p: f"\\\\{p[0]}\\{p[1]}\\"))
-windows_dirs = st.tuples(windows_roots, st.lists(segment, max_size=3)).map(
-    lambda p: PureWindowsPath(p[0], *p[1]))
-python_paths = st.tuples(st.sampled_from(["C:\\Program Files\\penna", "C:\\py", "D:\\工具\\python"]),
-                         st.sampled_from(["python.exe", "penna.exe"])).map(lambda p: p[0] + "\\" + p[1])
-
-
-@props(100)
-@given(workdir=windows_dirs, python=python_paths, frozen=st.booleans())
-def test_shortcut_command_line_parses_back_to_the_launcher_and_the_folder(workdir, python, frozen):
-    with mock.patch.object(sys, "frozen", frozen, create=True):
-        _, arguments = shortcut_command(workdir, python=python)
-    assert arguments.startswith('/c "') and arguments.endswith(' || pause"')
-    inner = arguments[len('/c "'):-len(' || pause"')]
-    folder = str(workdir)
-    folder = folder + "." if folder.endswith("\\") else folder
-    expected = [python] + ([] if frozen else ["-m", "penna"]) + ["web", "--workdir", folder]
-    assert parse_windows_command_line(inner) == expected
-
-
-@props()
-@given(workdir=windows_dirs, python=python_paths, percent=st.sampled_from(["workdir", "python", None]))
-def test_shortcut_command_refuses_exactly_the_paths_that_cmd_would_expand(workdir, python, percent):
-    if percent == "workdir":
-        workdir = type(workdir)(str(workdir) + "%x")
-    if percent == "python":
-        python = python + "%x"
-    if percent is None:
-        shortcut_command(workdir, python=python)
-    else:
-        with pytest.raises(ShortcutError):
-            shortcut_command(workdir, python=python)
-
-
-folder_names = st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cc"), blacklist_characters="/\x00"),
-                       min_size=0, max_size=12)
-
-
-@props()
-@given(parent=folder_names, name=folder_names, with_parent=st.booleans())
-def test_shortcut_names_are_valid_windows_file_names(parent, name, with_parent):
-    workdir = PurePosixPath("/") / parent / name if parent else PurePosixPath("/") / name
-    label = shortcut_name(workdir, with_parent)
-    assert label.startswith("penna（") and label.endswith("）.lnk")
-    assert not (set(label[len("penna（"):-len("）.lnk")]) & set('\\/:*?"<>|'))
-    assert len(label) > len("penna（）.lnk")
-
-
 card_ids = st.sampled_from([f"c{i}" for i in range(9)])
 card_ops = st.lists(st.one_of(
     st.tuples(st.just("put"), card_ids, st.integers(0, 9)),
@@ -492,7 +400,7 @@ def test_ctrl_c_at_any_stage_before_the_screen_opens_exits_with_130(stage):
     from penna.cli import bootstrap
 
     boot = bootstrap.BootstrapState.start()
-    fake_args = SimpleNamespace(subcommand="", init=False, shortcut=False, trust=True, workdir=None, prompt=None,
+    fake_args = SimpleNamespace(subcommand="", init=False, trust=True, workdir=None, prompt=None,
                                 web=False, tui=True)
     patches = {
         "parse_args": mock.patch("penna.cli.args.parse_args", lambda argv=None: fake_args),
@@ -539,24 +447,6 @@ def test_help_text_is_valid_utf8_whatever_encoding_the_output_pipe_has(encoding,
     assert stopped.value.code == 0
     text = raw.getvalue().decode("utf-8")
     assert "全螢幕介面" in text and "--workdir" in text
-
-
-clean_names = st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cc"), blacklist_characters="/\x00"),
-                      min_size=1, max_size=10)
-
-
-def shortcut_label_part(text: str) -> str:
-    return "".join("_" if ch in '\\/:*?"<>|' else ch for ch in text).strip()
-
-
-@props(200)
-@given(leaf=clean_names, first=clean_names, second=clean_names)
-def test_same_named_folders_in_different_parents_get_different_shortcut_names(leaf, first, second):
-    one = shortcut_name(PurePosixPath("/") / first / leaf, True)
-    two = shortcut_name(PurePosixPath("/") / second / leaf, True)
-    if shortcut_label_part(first) != shortcut_label_part(second):
-        assert one != two
-    assert shortcut_name(PurePosixPath("/") / first / leaf) == shortcut_name(PurePosixPath("/") / second / leaf)
 
 
 ANSI_LEVEL = {"green": "\x1b[32m", "yellow": "\x1b[33m", "red": "\x1b[31m"}

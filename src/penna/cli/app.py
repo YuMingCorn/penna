@@ -540,8 +540,6 @@ def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argpar
     boot = boot if boot is not None else BootstrapState.start()
     args = args if args is not None else parse_args(argv)
     setup_windows_console()
-    if args.web and args.prompt:
-        raise SystemExit("penna web 不能和 -p 一起用")
     json_out = bool(args.prompt) and args.output_format != "text"
     console = Console(highlight=False, stderr=json_out)
     if decision is None:
@@ -549,7 +547,7 @@ def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argpar
     if args.init:
         return run_init(args, console)
     target_workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
-    non_interactive = bool(args.prompt or args.web) or not sys.stdin.isatty()
+    non_interactive = bool(args.prompt) or not sys.stdin.isatty()
     boot.workdir = target_workdir
     if decision is None:
         decision = ensure_workspace_trust(target_workdir, Console(highlight=False, stderr=True) if non_interactive
@@ -557,27 +555,6 @@ def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argpar
                                           interactive=not non_interactive)
         boot.mark("trust_checked")
     args.restricted = decision.restricted
-    if args.shortcut:
-        if not args.web:
-            raise SystemExit("--shortcut 要和 penna web 一起用：penna web --shortcut")
-        from ..permission.trust import TrustStore
-        from .shortcut import ShortcutError, create_shortcut
-        try:
-            path = create_shortcut(target_workdir)
-        except ShortcutError as e:
-            console.print(Text(str(e), style="red"))
-            return 1
-        console.print(f"已在桌面建立捷徑：{path}")
-        if decision.granted:
-            if TrustStore.load().trust(target_workdir):
-                console.print("已記住信任這個資料夾，從捷徑開啟時不會再詢問。")
-            else:
-                console.print(Text("無法寫入信任清單，從捷徑開啟時可能要再信任一次。", style="yellow"))
-        elif decision.restricted:
-            console.print(Text("這個資料夾含有未信任的設定（見上方說明），沒有記住信任，從捷徑開啟時仍是受限模式。"
-                               "要信任它，請加上 --trust 再建立一次捷徑。", style="yellow"))
-        console.print("點兩下就會開啟瀏覽器，處理這個資料夾裡的檔案。關掉黑色視窗就會結束 penna。")
-        return 0
     if args.subcommand:
         fast_rc = _try_config_subcommand(args, boot, console)
         if fast_rc is not None:
@@ -655,11 +632,6 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         if (slot_note := single_slot_notice(agent)) is not None:
             console.print(Text(slot_note, style="dim"))
 
-        if args.web:
-            if agent.services.mcp is not None and agent.services.mcp.configs:
-                await agent.services.mcp.start_all(agent.scope.tools)
-            from .web import serve
-            return await serve(agent, console, port=args.port, open_browser=not args.no_browser)
         if args.prompt:
             if agent.services.mcp is not None and agent.services.mcp.configs:
                 await agent.services.mcp.start_all(agent.scope.tools)
@@ -905,7 +877,7 @@ def main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namesp
          decision: TrustDecision | None = None) -> None:
     try:
         parsed = args if args is not None else parse_args(argv)
-        if parsed.init or parsed.shortcut or _parse_fast_config(parsed.subcommand) is not None:
+        if parsed.init or _parse_fast_config(parsed.subcommand) is not None:
             result = _prepare_main(argv, boot=boot, args=parsed, decision=decision)
             if isinstance(result, int):
                 sys.exit(result)

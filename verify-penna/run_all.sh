@@ -2,9 +2,8 @@
 # verify-penna entry point. Usage:
 #   bash verify-penna/run_all.sh --selftest            syntax checks, grounding-gate unit tests, prefilter run (no model)
 #   bash verify-penna/run_all.sh --static [args]       prefilter + small-model audit (needs LLM_BASE_URL, LLM_MODEL)
-#   bash verify-penna/run_all.sh --post-deploy [args]  post-deploy verification of penna web
-#   bash verify-penna/run_all.sh --all                 selftest, static, post-deploy
-# Extra args go to run_small_llm_audit.py (--static) or post_deploy_verify.py (--post-deploy).
+#   bash verify-penna/run_all.sh --all                 selftest, static
+# Extra args go to run_small_llm_audit.py (--static).
 # Exit code: 0 when every selected step passed, 1 otherwise, 2 on bad usage.
 set -u
 
@@ -25,7 +24,7 @@ pick_python() {
 }
 PY="$(pick_python)"
 
-usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 [ $# -ge 1 ] || usage
 MODE="$1"; shift
@@ -39,8 +38,7 @@ step() {   # step <label> <command...>
 }
 
 selftest() {
-    step "py_compile" "$PY" -m py_compile "$SCRIPTS"/prefilter.py "$SCRIPTS"/run_small_llm_audit.py \
-        "$SCRIPTS"/post_deploy_verify.py "$SCRIPTS"/stub_model.py "$SCRIPTS"/test_grounding_gate.py
+    step "py_compile" "$PY" -m py_compile "$SCRIPTS"/prefilter.py "$SCRIPTS"/run_small_llm_audit.py "$SCRIPTS"/test_grounding_gate.py
     step "bash -n run_all.sh" bash -n "$HERE/run_all.sh"
     step "grounding gate unit tests" "$PY" "$SCRIPTS/test_grounding_gate.py"
     step "prefilter run" "$PY" "$SCRIPTS/prefilter.py"
@@ -63,15 +61,10 @@ static() {
     step "small-model audit" "$PY" "$SCRIPTS/run_small_llm_audit.py" "$@"
 }
 
-post_deploy() {
-    step "post-deploy verification" "$PY" "$SCRIPTS/post_deploy_verify.py" "$@"
-}
-
 case "$MODE" in
     --selftest) selftest ;;
     --static) static "$@" ;;
-    --post-deploy) post_deploy "$@" ;;
-    --all) selftest; static; post_deploy ;;
+    --all) selftest; static ;;
     -h|--help) usage ;;
     *) echo "unknown mode: $MODE" >&2; usage ;;
 esac

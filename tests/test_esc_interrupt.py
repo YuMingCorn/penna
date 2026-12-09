@@ -8,7 +8,6 @@ import pytest
 from prompt_toolkit.keys import Keys
 
 from penna.cli.steering import _INTERRUPT, SteerInput
-from penna.cli.web_page import PAGE
 
 from .test_screen import Harness, until
 
@@ -113,19 +112,3 @@ def test_steering_esc_without_a_menu_interrupts():
     buf = FakeBuffer([])
     assert press_steering_escape(buf) == [_INTERRUPT]
     assert buf.cancelled == 0
-
-
-# ---- Web UI（cli/web_page.py）：全頁 Esc 在請求執行中呼叫 /stop，提問卡處理過的 Esc 不算 --------------
-
-def test_web_page_has_a_global_escape_handler_that_stops_a_running_request():
-    start = PAGE.index('document.addEventListener("keydown"')
-    handler = PAGE[start:PAGE.index("});", start)]
-    assert 'ev.key === "Escape"' in handler
-    assert "!ev.defaultPrevented" in handler                               # 提問卡的 Esc（preventDefault）優先
-    assert "!stopBtn.disabled" in handler                                  # 只有執行中才中斷
-    assert "stopBtn.onclick()" in handler
-    assert 'fetch("/stop"' in PAGE
-
-
-def test_web_page_question_card_escape_still_prevents_default():
-    assert 'if (ev.key === "Escape" && tab < qs.length) { ev.preventDefault(); skip(tab); }' in PAGE

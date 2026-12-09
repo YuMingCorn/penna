@@ -19,13 +19,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw and raw[0].lower() == "setup":
         raw = ["--init", *raw[1:]]
-    if raw and raw[0].lower() == "web":
-        raw = ["--web", *raw[1:]]
     p = argparse.ArgumentParser(
         prog="penna", description="penna 本地 coding agent（在目前目錄工作）",
         epilog="子指令（不連線模型）：penna setup　penna config [list|get|set|reset] …　"
                "penna skills [名稱|add <來源> [名稱…]|remove <名稱>]　"
-               "penna web（在瀏覽器操作）　penna trace export <目錄> -o out.jsonl（trace 轉訓練資料）")
+               "penna trace export <目錄> -o out.jsonl（trace 轉訓練資料）")
     p.set_defaults(subcommand="")
     p.add_argument("--version", action="version", version=f"penna {__version__}")
     p.add_argument("--init", action="store_true",
@@ -45,11 +43,6 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--tui", action=argparse.BooleanOptionalAction,
                    help="全螢幕介面（預設）：對話紀錄可捲動，輸入框固定在下方；--no-tui 或 AGENT_TUI=0 改用行內介面")
     p.add_argument("--trust", action="store_true", help="直接信任目標工作目錄（非互動模式與 CI 使用）")
-    p.add_argument("--web", action="store_true", help="同 penna web：在這台電腦的瀏覽器裡操作（只聽 127.0.0.1）")
-    p.add_argument("--port", type=int, default=0, help="penna web 的連接埠（預設：自動選一個空的）")
-    p.add_argument("--no-browser", action="store_true", help="penna web 啟動後不自動開瀏覽器")
-    p.add_argument("--shortcut", action="store_true",
-                   help="和 penna web 一起用：在桌面建立捷徑，點兩下就用這個資料夾（或 --workdir）開啟 penna web")
     if raw and raw[0].lower() in SUBCOMMANDS:
         ns, rest, it = p.parse_args([]), [], iter(raw[1:])
         for a in it:

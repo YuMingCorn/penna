@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/penna-icon.svg" width="128" alt="penna 羽毛筆圖示"></p>
 <h1 align="center">penna</h1>
-<p align="center">跑在 OpenAI 相容模型之上的本地 agent。它會寫程式、讀寫 Office 檔案，可以在全螢幕終端機或瀏覽器裡使用。每個人在自己的電腦上執行，連自己的模型伺服器。</p>
+<p align="center">跑在 OpenAI 相容模型之上的本地 agent。它會寫程式、讀寫 Office 檔案，在全螢幕終端機裡使用。每個人在自己的電腦上執行，連自己的模型伺服器。</p>
 <p align="center"><a href="README.md">English README</a> · <a href="CHANGELOG.md">更新紀錄</a></p>
 
 ## 1. 概念
@@ -10,13 +10,13 @@ penna 是一個 agent，可以連任何 OpenAI 相容的 chat completions 端點
 penna 一開始是給一位開發者用的 coding agent，現在服務兩種使用者：
 
 - 想在本機或自架模型上用 coding agent 的開發者。penna 會改檔、執行指令、搜尋程式碼，大一點的工作可以用子 agent 與 git worktree。
-- 會計與行政人員。penna 讀 Excel、Word、PowerPoint、PDF，寫 Excel 與 Word，也能用 `penna web` 在瀏覽器裡使用。
+- 會計與行政人員。penna 讀 Excel、Word、PowerPoint、PDF，寫 Excel 與 Word。
 
 每個人在自己的電腦上安裝 penna，連自己的模型伺服器。不要把 penna 架成多人共用的服務：那樣 agent 會用服務帳號執行，能讀到每個人的檔案。
 
 ## 2. 設計
 
-penna 的核心是 `src/penna/runtime/loop.py` 的 `query()`。它是一個 async generator，把一次請求跑成一個迴圈：呼叫模型、執行模型要的工具、決定要不要再跑一輪。每一步都輸出一個型別化的事件。全螢幕終端機、行內終端機、`penna web` 與單次執行的 `-p` 模式都讀同一條事件流。一個 `Agent` 分成三部分：不可變的設定（`RunConfig`）、整棵 agent 樹共用的服務（`RuntimeServices`）、每個 agent 自己的狀態（`AgentScope`）。
+penna 的核心是 `src/penna/runtime/loop.py` 的 `query()`。它是一個 async generator，把一次請求跑成一個迴圈：呼叫模型、執行模型要的工具、決定要不要再跑一輪。每一步都輸出一個型別化的事件。全螢幕終端機、行內終端機與單次執行的 `-p` 模式都讀同一條事件流。一個 `Agent` 分成三部分：不可變的設定（`RunConfig`）、整棵 agent 樹共用的服務（`RuntimeServices`）、每個 agent 自己的狀態（`AgentScope`）。
 
 penna 有 25 個內建工具，涵蓋檔案、shell 指令、網頁、Playwright 瀏覽器、程式碼符號、Office 文件、任務與子 agent。部分工具要等模型透過 `ToolSearch` 要求才載入，讓本機模型的提示保持精簡。MCP 客戶端（stdio 與 Streamable HTTP）可以加入 MCP 伺服器提供的工具。伺服器宣告的 `readOnlyHint` 只有在 `mcp.json` 裡該伺服器標了 `"trust": true` 時才算數；沒標的話，它的工具在 `default` 模式會詢問，在 `plan` 模式會被拒絕，因為伺服器可以隨意宣告。stdio 伺服器啟動失敗或逾時時，錯誤訊息會附上它最後寫到 stderr 的幾行。Skill 是按需載入的 `SKILL.md` 資料夾。
 
@@ -66,8 +66,6 @@ penna 有 25 個內建工具，涵蓋檔案、shell 指令、網頁、Playwright
    penna
    ```
 
-   想在瀏覽器裡用，改執行 `penna web`，它會開一個 `127.0.0.1` 的網頁。
-
 模型伺服器必須支援串流的 `/chat/completions` 與 function calling。啟動時 penna 會向伺服器查詢上下文視窗，和 `context_tokens` 設定不同時會警告。
 
 ## 4. 安裝
@@ -108,7 +106,7 @@ $env:PENNA_SOURCE = "D:\src\penna"; irm https://raw.githubusercontent.com/OWNER/
 | Windows x64 | [penna-windows-x64.zip](https://github.com/OWNER/penna/releases/latest/download/penna-windows-x64.zip) | `penna.exe` |
 | Linux x64 | [penna-linux-x64.tar.gz](https://github.com/OWNER/penna/releases/latest/download/penna-linux-x64.tar.gz) | `penna` |
 
-解壓縮後把檔案放進 `PATH` 上的資料夾。執行檔不含 Playwright 的 `Browser` 工具。有兩個功能需要安裝 Python：`penna web --shortcut`，以及 `office` 助理類型的 Python 計算腳本。需要它們時請改用安裝腳本。
+解壓縮後把檔案放進 `PATH` 上的資料夾。執行檔不含 Playwright 的 `Browser` 工具。`office` 助理類型的 Python 計算腳本需要安裝 Python。需要時請改用安裝腳本。
 
 ### Windows 安裝程式
 
@@ -202,11 +200,11 @@ penna 會檢查專案的設定檔（`.penna/settings.json`、`.penna/settings.lo
 3. 輸入 `3` 或 `n`：不信任（預設）。penna 以受限模式繼續：略過上面那些專案項目，聊天、讀寫檔案、說明檔與 Skill 照常。
 4. 按 Ctrl-C：直接以結束碼 130 離開，不開啟畫面也不寫入信任清單。
 
-非互動模式（`-p`、`penna web` 或 stdin 不是終端機）不詢問：直接以受限模式繼續，並在 stderr 印一次怎麼信任的說明，結束碼不受影響。要載入那些項目，請加上 `--trust` 或設定 `AGENT_TRUST=1`。信任清單不放在專案資料夾裡，所以 repo 夾帶的 `.penna/trust.json` 不會生效。
+非互動模式（`-p` 或 stdin 不是終端機）不詢問：直接以受限模式繼續，並在 stderr 印一次怎麼信任的說明，結束碼不受影響。要載入那些項目，請加上 `--trust` 或設定 `AGENT_TRUST=1`。信任清單不放在專案資料夾裡，所以 repo 夾帶的 `.penna/trust.json` 不會生效。
 
 ### 全螢幕介面與斜線指令
 
-在終端機裡 penna 預設開全螢幕介面，`--no-tui` 或 `AGENT_TUI=0` 改用行內介面。PgUp／PgDn 或滑鼠滾輪捲動對話紀錄，Ctrl+Home／Ctrl+End 跳到最上面或回到底部。每個工具呼叫是一張原地更新的卡片並顯示單次耗時（超過 1 分鐘為 `1m0s`、超過 1 小時為 `1h0m0s`），Bash 大檔或失控串流會在上限安全截斷並即時回報進度；模型的思考收合成一行「✻ 思考 N 字」，Ctrl+O 一次展開或收合全部被截斷的卡片與思考區塊。`AskUser` 表單於分隔線下方原地展開而不蓋掉上方對話，所有選項清單的最後一項下方都直接提供 `(type something)` 輸入框，純靠方向鍵與打字即可自訂回答，不必按 Tab。全站文字輸入框（包含 `/settings`、主輸入框與提問表單）共用 Ctrl+A 全選、Ctrl+Shift+方向鍵選取與直接刪除／覆蓋。請求或需要等模型的斜線指令（例如 `/compact`、`/recap`）執行中按 Esc 可中斷它（全螢幕 TUI、行內 steering 與 `penna web` 行為一致，優先關閉開啟中的覆蓋層、補全選單或提問卡片）；輸入支援雙模式：Ctrl+Enter（不支援 kitty 協定或 modifyOtherKeys 的終端機可用 Alt+S）立即注入：馬上停下模型串流或正在跑的工具批次，下一輪帶著這段指示繼續，Enter 則排隊等待當前請求跑完再送出，輸入框空白時按 ↑ 取回最新一則。`/mode` 切換後輸入框旁保持乾淨不加標籤，僅於底端狀態列同步顯示目前模式；上下文壓縮完成當下即刻更新進度條，清除舊工具輸出時僅在佔位符確實省下 token 時才替換，並以 append-only `clear_outputs` 紀錄持久化（磁碟保留原始輸出，重載還原清除後狀態），連續兩次低收益清除自動升級摘要，針對 64k／128k／256k 視窗控制單次讀檔量、重讀去重與冷卻門檻以防止讀檔壓縮死循環。新增或修改 Skill 免重啟即自動熱重載，可直接透過 `/<skill>` 呼叫並出現在 `/` 補全選單，並支援斜線指令別名補全。`/model add` 不帶參數時進入互動引導流程，內建本機與雲端常用預設。`/exit` 並行關閉服務與子行程並還原終端機狀態。
+在終端機裡 penna 預設開全螢幕介面，`--no-tui` 或 `AGENT_TUI=0` 改用行內介面。PgUp／PgDn 或滑鼠滾輪捲動對話紀錄，Ctrl+Home／Ctrl+End 跳到最上面或回到底部。每個工具呼叫是一張原地更新的卡片並顯示單次耗時（超過 1 分鐘為 `1m0s`、超過 1 小時為 `1h0m0s`），Bash 大檔或失控串流會在上限安全截斷並即時回報進度；模型的思考收合成一行「✻ 思考 N 字」，Ctrl+O 一次展開或收合全部被截斷的卡片與思考區塊。`AskUser` 表單於分隔線下方原地展開而不蓋掉上方對話，所有選項清單的最後一項下方都直接提供 `(type something)` 輸入框，純靠方向鍵與打字即可自訂回答，不必按 Tab。全站文字輸入框（包含 `/settings`、主輸入框與提問表單）共用 Ctrl+A 全選、Ctrl+Shift+方向鍵選取與直接刪除／覆蓋。請求或需要等模型的斜線指令（例如 `/compact`、`/recap`）執行中按 Esc 可中斷它（全螢幕 TUI 與行內 steering 行為一致，優先關閉開啟中的覆蓋層、補全選單或提問卡片）；輸入支援雙模式：Ctrl+Enter（不支援 kitty 協定或 modifyOtherKeys 的終端機可用 Alt+S）立即注入：馬上停下模型串流或正在跑的工具批次，下一輪帶著這段指示繼續，Enter 則排隊等待當前請求跑完再送出，輸入框空白時按 ↑ 取回最新一則。`/mode` 切換後輸入框旁保持乾淨不加標籤，僅於底端狀態列同步顯示目前模式；上下文壓縮完成當下即刻更新進度條，清除舊工具輸出時僅在佔位符確實省下 token 時才替換，並以 append-only `clear_outputs` 紀錄持久化（磁碟保留原始輸出，重載還原清除後狀態），連續兩次低收益清除自動升級摘要，針對 64k／128k／256k 視窗控制單次讀檔量、重讀去重與冷卻門檻以防止讀檔壓縮死循環。新增或修改 Skill 免重啟即自動熱重載，可直接透過 `/<skill>` 呼叫並出現在 `/` 補全選單，並支援斜線指令別名補全。`/model add` 不帶參數時進入互動引導流程，內建本機與雲端常用預設。`/exit` 並行關閉服務與子行程並還原終端機狀態。
 
 在 penna 裡輸入 `/help` 會列出全部斜線指令（`test_commands.py::test_help_lists_every_handler` 檢查清單完整）。`/effort`（或啟動旗標 `--effort`、`AGENT_EFFORT`、`penna config set effort`）可調整模型推論程度，依目前 provider 轉成對應欄位（OpenAI 相容端點送 `reasoning_effort`、Codex 送 `reasoning.effort`、支援的 Anthropic 模型送 `output_config.effort`、Gemini 依版本送 `thinkingLevel` 或 `thinkingBudget`）；不支援的 provider 或模型不送出該欄位，`/status` 也會顯示目前推論程度。`penna config list|get|set|reset` 透過快速路徑執行，不建構完整 agent 也不連線模型。子 agent 執行中會即時回報進度，結束後回報任務內容、token 與估算美元費用並計入總帳（`/usage` 可看各 agent 費用明細）。
 
@@ -254,4 +252,4 @@ CI 的 `gates` 工作另外檢查 `mypy --strict`（`runtime`、`context`、`mod
 | 想做什麼 | 讀這裡 |
 |---|---|
 | 每個版本改了什麼 | [CHANGELOG.md](CHANGELOG.md)：每版附 commit、子系統與行為改變 |
-| `penna web` 的稽核與部署後驗證 | [verify-penna/README.md](verify-penna/README.md) |
+| 小模型靜態程式碼稽核 | [verify-penna/README.md](verify-penna/README.md) |

@@ -1,43 +1,34 @@
-# verify-penna：小模型可執行的程式碼稽核與部署後驗證
+# verify-penna：小模型可執行的程式碼稽核
 
-這個資料夾是 penna（`penna/`，一個 CLI coding agent）的驗證工具。它分成兩條獨立的路線：
+這個資料夾是 penna（`penna/`，一個 CLI coding agent）的靜態稽核工具：先挑出高風險檔案，切成有真實行號的小片段，再交給小模型（7B 級或 Haiku 級）依四個面向檢查，最後用 **Grounding Gate** 丟掉引文對不上原始碼的發現。
 
-1. **靜態稽核**：先挑出高風險檔案，切成有真實行號的小片段，再交給小模型（7B 級或 Haiku 級）依四個面向檢查，最後用 **Grounding Gate** 丟掉引文對不上原始碼的發現。
-2. **部署後驗證**：對真正在執行的 `penna web` 送出真實的 HTTP 請求。驗證內容包括同時湧入的競態請求、重放、非法狀態轉換、邊界與越權輸入，以及壓測之後的不變量。
-
-這個專案唯一能「部署」的網路服務是 `penna web`（`src/penna/cli/web.py`）。它只聽 127.0.0.1，每次啟動會產生一個隨機 token。專案裡沒有資料庫，也沒有付款或庫存服務，所以部署後驗證只針對它。所有腳本都只用 Python 3 標準函式庫和 Bash，而且不修改 `src/penna/` 的任何程式碼。這份文件說明檢查什麼、怎麼執行，不列出個別的稽核發現。
+原本的第二條路線「部署後驗證」只針對 `penna web`。0.0.328 刪掉網頁 UI 時一併刪除。`scripts/fixture_web.py.txt` 是刪除前的 `cli/web.py`，只給 Grounding Gate 的單元測試當固定輸入。下方盤點一節仍提到 `cli/web.py`，那是當時的稽核紀錄。所有腳本都只用 Python 3 標準函式庫和 Bash，而且不修改 `src/penna/` 的任何程式碼。
 
 ## 目錄
 
 | 路徑 | 用途 |
 |---|---|
-| `run_all.sh` | 總入口：`--static`、`--post-deploy`、`--all`、`--selftest` |
+| `run_all.sh` | 總入口：`--static`、`--all`、`--selftest` |
 | `scripts/prefilter.py` | 依風險模式評分檔案；切成 150–200 行的片段，相鄰片段重疊 30 行，保留真實行號 |
 | `prompts/01_state_machine.md` … `04_invariants_edges.md` | 四個小模型提示詞（在 `claude-haiku-5-5` 上實測為 256、267、277、280 token，每個都少於 300，只輸出 JSON，沒有發現時回 `{"findings": []}`，每筆都要附 `exact_quote`） |
 | `scripts/run_small_llm_audit.py` | 呼叫 OpenAI 相容端點，經過 Grounding Gate 之後輸出 JSON 報告 |
 | `scripts/test_grounding_gate.py` | Grounding Gate 的單元測試：真實引文會被接受，偽造的會被拒絕 |
-| `scripts/post_deploy_verify.py` | 部署後驗證（自架模式或附掛模式） |
-| `scripts/stub_model.py` | 自架模式使用的腳本化假模型（OpenAI 串流格式），讓每次測試結果都一樣 |
-| `out/` | 執行結果（`slices.json`、`llm_audit_report.json`、`post_deploy_results.json`），可以隨時刪除 |
+| `scripts/fixture_web.py.txt` | Grounding Gate 單元測試的固定輸入（刪除前的 `cli/web.py`） |
+| `out/` | 執行結果（`slices.json`、`llm_audit_report.json`），可以隨時刪除 |
 
 ## 快速開始
 
 ```bash
 bash verify-penna/run_all.sh --selftest        # 語法檢查 + Grounding Gate 單元測試 + prefilter 實跑，不需模型
-bash verify-penna/run_all.sh --post-deploy     # 自己啟動 penna web（使用假模型），測完後關閉並清除暫存
 bash verify-penna/run_all.sh --static          # 需要 LLM_BASE_URL、LLM_MODEL（與 LLM_API_KEY）
-bash verify-penna/run_all.sh --all             # 上面三項全部執行；沒有 LLM_* 變數時 static 會失敗並說明，其他步驟照跑，exit 1
+bash verify-penna/run_all.sh --all             # 上面兩項全部執行；沒有 LLM_* 變數時 static 會失敗並說明，其他步驟照跑，exit 1
 ```
 
 `run_all.sh` 也接受後面附加參數，會轉交給對應的腳本：
 
 ```bash
-# 只稽核 web.py，先看會花多少 token
-bash verify-penna/run_all.sh --static --paths cli/web.py --dry-run
-# 附掛到已經在執行的 penna web（使用 penna web 印出的網址與它服務的資料夾）
-bash verify-penna/run_all.sh --post-deploy --url 'http://127.0.0.1:53124/?t=...' --workdir D:/work/reports
-# 已知發現也算失敗（產品修好後用來把關）
-bash verify-penna/run_all.sh --post-deploy --strict
+# 只稽核 runtime/loop.py，先看會花多少 token
+bash verify-penna/run_all.sh --static --paths runtime/loop.py --dry-run
 ```
 
 ### 環境變數
@@ -188,36 +179,6 @@ prefilter.py ──> out/slices.json ──> run_small_llm_audit.py ──> out/
   - 行號不合理時（例如 `Infinity`），改用引文的真實位置。
 - **被接受的發現只是線索，不是已證實的缺陷**。Grounding Gate 只能證明「引文是真的」，不能證明「推論是對的」。每一項都要經過人工分類：成立、假設、被實測推翻，或屬於刻意的設計。
 
-## Step 3：部署後驗證
-
-`post_deploy_verify.py` 有兩種模式：
-
-- **自架模式（預設）**：在暫存資料夾建立工作目錄，放進種子檔案和 deny 規則（`Write(vh-blocked*)`、`Read(vh-private*)`）。接著啟動假模型，再用 `python -m penna web --no-browser --trust --mode default` 啟動 penna web，從它的輸出讀出網址和 token，然後執行所有測試。最後終止整個程序樹，並刪除暫存資料夾。teardown 的結果會寫進 JSON。
-- **附掛模式**：使用 `--url` 和 `--workdir`。只執行不需要假模型的測試（auth、route、上傳競態、邊界、不需要假模型的已知發現檢查、不變量）。
-  - 它不會送出 `/stop`，所以不會中斷使用者正在進行的執行。
-  - 它會在工作目錄裡建立以 `vh-<執行 id>-` 為前綴的測試檔案，結束時只刪除這些檔案。
-  - 「沒有新檔案出現」這項檢查只看這次上傳可能產生的檔名，所以使用者同時存檔也不會造成誤判。
-
-| 測試 | 內容 |
-|---|---|
-| `auth_matrix` | 6 種錯誤請求 × 6 個路由，都要 403；不建立檔案、不呼叫模型；正確的 token（標頭或 `?t=`）要 200 |
-| `route_matrix` | 未知路徑回 404，已知路徑用錯方法回 405 |
-| `race_upload_same_name` | N 個執行緒以 `threading.Barrier` 同時送出同名上傳：剛好 1 個 200、N-1 個 409；內容等於贏家的內容；重放回 409 |
-| `race_ask` | N 個 `/ask` 同時送出：剛好 1 個 200、N-1 個 409 |
-| `race_answer` | 同一張卡的 N 個回答同時送出（一半允許、一半拒絕）：剛好 1 個 200；工具依被接受的回答執行或不執行；之後的重放都回 404；session 記錄只有一筆結果；模型只被呼叫 2 次 |
-| `stop_cancels_card` | 非法轉換：停止之後才回答 → 404；工具沒有執行；閒置時 `/stop` 回 `stopped:false`；下一個 `/ask` 可以正常完成 |
-| `ask_user_answer_shape` | 提問只接受 `{id, answer}` 格式 |
-| `boundary_inputs` | 17 種不合法檔名、Content-Length 為 -1 或超過上限、沒有 body、壞掉的 JSON、無效的 UTF-8、路徑穿越下載、deny 規則；另有兩項正向對照（Unicode 檔名、會被裁掉的前後空白） |
-| `security_regressions` | 曾經漏掉的輸入現在都要被擋下：不合法的 Content-Length、分塊上傳、壞 token 加上沒送完的大 body、壞掉的請求目標、裝置名稱、deny 規則，以及字串形式的 `allow` 與 `always`。每一項檢查什麼寫在 `scripts/post_deploy_verify.py` 的 `t_security_regressions`。檢查可以標成已知未修（`known`）：失敗時顯示 `KNOWN`，預設不影響 exit code，`--strict` 時才算失敗 |
-| `post_burst_invariants` | I7 |
-
-輸出：終端機摘要，加上 `out/post_deploy_results.json`（每項檢查的 ok、detail 與 known 欄位，以及 teardown 結果；有失敗時附上 penna web 輸出的最後一段）。所有檢查都通過時 exit 0，否則 exit 1。
-
 ## 驗證盲區
 
-- **跨程序的競態**（`settings.local.json`、`trust.json`、任務清單）：部署後驗證只測一個 penna web 程序，沒有同時啟動兩個 penna 去寫同一個 `settings.local.json` 或 `trust.json`。
-- **真實模型的行為**：自架模式使用假模型，所以測的是 penna web 的協定與狀態機，不測模型會不會亂呼叫工具。
-- **附掛模式**看不到伺服器內部，所以跳過 4 個需要假模型的測試，也跳過 `security_regressions` 裡需要假模型的檢查（deny 規則、字串形式的 `allow` 與 `always`）。
-- **MCP 伺服器在逾時後是否還在執行**、**hook 指令是否冪等**：這兩項取決於使用者自己設定的外部程式。
 - **Grounding Gate 的限制**：它只擋得住捏造的引文，擋不住推論錯誤；也可能讓一段真實、但與結論無關的引文通過。
-- **作業系統差異**：上標數字的裝置名稱（`COM¹` 這類）只在 Windows 上是保留名稱；CRLF 換行（`tools/files.py:99` 用文字模式寫檔）也只在 Windows 上出現，測試比對前已經先正規化。

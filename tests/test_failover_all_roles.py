@@ -254,44 +254,6 @@ def test_the_terminal_marks_the_lost_text_and_starts_the_retry_on_a_new_line():
     assert buf.getvalue().splitlines() == ["half an ans", "· 上面這段回覆不完整，已作廢", f"· {notice}", "full answer"]
 
 
-NODE_HARNESS = """
-const log = {children: [], scrollTop: 0, scrollHeight: 0, appendChild(el) { this.children.push(el); }};
-const document = {createElement: () => ({className: "", textContent: "",
-  remove() { log.children.splice(log.children.indexOf(this), 1); }})};
-let current = null;
-function render(el) { el.pending = false; el.textContent = el.raw; }
-function setTimeout(f) { f(); }
-function target() { return ""; }
-%s
-%s
-for (const e of %s) handle(e);
-console.log(JSON.stringify(log.children.map(c => [c.className, c.textContent])));
-"""
-
-
-def test_the_web_page_removes_the_lost_text_and_shows_the_retry_in_a_new_message(tmp_path):
-    """執行頁面真正的 add 與 handle（node 加最小的假 DOM）：作廢的半段回覆從畫面移除，重送的回覆另起一則。"""
-    import shutil
-    import subprocess
-
-    from penna.cli.web_page import PAGE
-
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("沒有 node，無法執行頁面的 JS")
-    add = "function add(cls, text) {" + PAGE.split("function add(cls, text) {")[1].split("\n}\n")[0] + "\n}"
-    handle = "function handle(e) {" + PAGE.split("function handle(e) {")[1].split("\nasync function ask(")[0]
-    stream = [ev.TextDelta(text="half an ans"), ev.StreamRestart(attempt=1, node="b", reason="ConnectError: x"),
-              ev.Notice(text="重送"), ev.TextDelta(text="full answer"),
-              ev.Done(final_text="full answer", stop_reason="end_turn", turns=1)]
-    script = tmp_path / "page_handle.js"
-    script.write_text(NODE_HARNESS % (add, handle, json.dumps([e.to_dict() for e in stream], default=str)),
-                      encoding="utf-8")
-    run = subprocess.run([node, str(script)], capture_output=True, text=True, encoding="utf-8", timeout=60)
-    assert run.returncode == 0, run.stderr
-    assert json.loads(run.stdout) == [["note", "重送"], ["msg md", "full answer"]]
-
-
 def lead_reads_then_answers(node: str, messages: list[dict[str, Any]]) -> list[ev.Event]:
     """lead：先讀一個大檔（讓上下文超過摘要門檻），看到工具結果後回答。"""
     if messages[-1].get("role") == "tool":

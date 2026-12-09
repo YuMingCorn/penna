@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 
 def wants_fullscreen(args: argparse.Namespace) -> bool:
-    if args.prompt or getattr(args, "web", False):
+    if args.prompt:
         return False
     tui = env_bool("AGENT_TUI", True) if args.tui is None else args.tui
     return tui and sys.stdin.isatty() and sys.stdout.isatty()
@@ -76,7 +76,7 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
         args = parse_args(argv)
         apply_startup_theme()
         decision = None
-        if not (args.subcommand or args.init or args.shortcut) and wants_fullscreen(args):
+        if not (args.subcommand or args.init) and wants_fullscreen(args):
             from pathlib import Path
 
             setup_windows_console()

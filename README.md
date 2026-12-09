@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/penna-icon.svg" width="128" alt="penna quill icon"></p>
 <h1 align="center">penna</h1>
-<p align="center">A local agent for OpenAI-compatible models. It writes code, reads and writes Office files, and runs in a full-screen terminal or in a browser. Each person runs it on their own computer against their own model server.</p>
+<p align="center">A local agent for OpenAI-compatible models. It writes code, reads and writes Office files, and runs in a full-screen terminal. Each person runs it on their own computer against their own model server.</p>
 <p align="center"><a href="README.zh-TW.md">繁體中文 README</a> · <a href="CHANGELOG.md">Changelog</a></p>
 
 ## 1. Concept
@@ -10,13 +10,13 @@ penna is an agent that runs on any OpenAI-compatible chat completions endpoint. 
 penna started as a coding agent for one developer. It now serves two groups of users:
 
 - Developers who want a coding agent on a local or self-hosted model. penna edits files, runs commands, searches code, and uses subagents and git worktrees for larger tasks.
-- Accounting and admin staff. penna reads Excel, Word, PowerPoint, and PDF files, writes Excel and Word files, and runs in a browser with `penna web`.
+- Accounting and admin staff. penna reads Excel, Word, PowerPoint, and PDF files, and writes Excel and Word files.
 
 Each person installs penna on their own computer and connects it to their own model server. Do not run penna as a shared service for many users: the agent would then act with the service account's access to every user's files.
 
 ## 2. Design
 
-The center of penna is `query()` in `src/penna/runtime/loop.py`. It is an async generator that runs one request as a loop: call the model, run the tools it asks for, and decide whether to run another turn. Each step yields a typed event. The full-screen terminal, the inline terminal, `penna web`, and single-shot `-p` mode all read the same event stream. An `Agent` has three parts: frozen settings (`RunConfig`), services that the whole agent tree shares (`RuntimeServices`), and the state of one agent (`AgentScope`).
+The center of penna is `query()` in `src/penna/runtime/loop.py`. It is an async generator that runs one request as a loop: call the model, run the tools it asks for, and decide whether to run another turn. Each step yields a typed event. The full-screen terminal, the inline terminal, and single-shot `-p` mode all read the same event stream. An `Agent` has three parts: frozen settings (`RunConfig`), services that the whole agent tree shares (`RuntimeServices`), and the state of one agent (`AgentScope`).
 
 penna has 25 built-in tools for files, shell commands, the web, a Playwright browser, code symbols, Office documents, tasks, and subagents. Some tools load only when the model asks for them through `ToolSearch`, so the prompt stays small for local models. An MCP client (stdio and Streamable HTTP) adds tools from MCP servers. A server's `readOnlyHint` counts only when its entry in `mcp.json` has `"trust": true`. Without it, the server's tools prompt in `default` mode and are denied in `plan` mode, because a server can declare any hint it likes. When a stdio server fails to start or times out, the error shows the last lines it wrote to stderr. Skills are `SKILL.md` folders that load on demand.
 
@@ -27,10 +27,10 @@ The context subsystem compacts the conversation in three layers as it grows, kee
 The code is eight subpackages under `src/penna/`: seven for the concepts above (`cli`, `context`, `model`, `permission`, `runtime`, `task`, `tools`) and `utils` for small standard-library helpers. `tests/test_architecture_layers.py` enforces the import boundaries between them.
 
 ```text
-User -> cli/app.py, cli/screen.py, cli/web.py -> runtime/loop.query() -> model stream -> typed Event stream
-                                                       |                                 |
-                                                       +-> permissions, tools,           +-> cli/render.py (Rich + status line)
-                                                           compaction, hooks             +-> cli/screen.py (default), cli/web.py (penna web)
+User -> cli/app.py, cli/screen.py -> runtime/loop.query() -> model stream -> typed Event stream
+                                         |                                 |
+                                         +-> permissions, tools,           +-> cli/render.py (Rich + status line)
+                                             compaction, hooks             +-> cli/screen.py (default)
 ```
 
 ### How to read this codebase
@@ -73,8 +73,6 @@ The checks that catch mistakes are listed in [Development and testing](#developm
    penna
    ```
 
-   To work in a browser instead, run `penna web`. It opens a page on `127.0.0.1`.
-
 Your model server must support streaming `/chat/completions` with function calling. At startup, penna asks the server for its context window and warns when the `context_tokens` setting differs.
 
 ## 4. Install
@@ -115,7 +113,7 @@ Each [GitHub release](https://github.com/OWNER/penna/releases/latest) has single
 | Windows x64 | [penna-windows-x64.zip](https://github.com/OWNER/penna/releases/latest/download/penna-windows-x64.zip) | `penna.exe` |
 | Linux x64 | [penna-linux-x64.tar.gz](https://github.com/OWNER/penna/releases/latest/download/penna-linux-x64.tar.gz) | `penna` |
 
-Unpack the archive and put the file in a folder on your `PATH`. The executable leaves out the Playwright `Browser` tool. Two features expect a Python installation: `penna web --shortcut` and the Python calculation scripts of the `office` profile. Use the install script when you need them.
+Unpack the archive and put the file in a folder on your `PATH`. The executable leaves out the Playwright `Browser` tool. The Python calculation scripts of the `office` profile expect a Python installation. Use the install script when you need them.
 
 ### Windows installer
 
@@ -169,7 +167,7 @@ src/penna/                  Installable Python package
 ├── permission/             Six-mode rule engine, protected files, Bash policy, workspace trust gate, git-tree checkpoints
 ├── task/                   File-locked task graph, subagents, background tasks, git worktree isolation
 ├── tools/                  Files, Bash, web, browser, AST symbols, Office documents, spreadsheets, Word output, tasks, MCP
-├── cli/                    CLI, slash commands, InputRouter, Rich renderer, full-screen TUI, color themes, penna web
+├── cli/                    CLI, slash commands, InputRouter, Rich renderer, full-screen TUI, color themes
 └── utils/                  Standard-library helpers: file locks, JSON parsing, secret redaction, duration and byte formatting, pricing, observability, temporary and private files
 
 tests/                      Offline test suite: unit, property, cassette, and AST layer tests
@@ -185,7 +183,7 @@ scripts/check_doc_refs.py   Checks that code references in README*.md point at r
 scripts/eval_closeness.py   Multi-trial local-model parity benchmark (pass@1, pass^k, p50/p95)
 scripts/test_scorecard.py   Unified coverage, unit pass-rate, and live eval quality scorecard
 scripts/bench_startup.py    Startup time benchmark against a local stub server
-verify-penna/               Code audit and post-deploy verification tool for penna web
+verify-penna/               Small-model static code audit tool
 .githooks/pre-commit        Refuses a commit that changes src/penna/ without a version bump, or that adds a lint finding
 .github/workflows/          CI (ci.yml) and the release build (release.yml)
 ```
@@ -210,7 +208,6 @@ verify-penna/               Code audit and post-deploy verification tool for pen
 | Office documents | `Read` reads `.xlsx`, `.docx`, `.pptx`, and `.pdf` files, and text in Big5 or UTF-16. `WriteSpreadsheet` creates Excel files and `WriteDocument` creates Word files. `UpdateSpreadsheet` writes changes into a copy of a workbook and leaves the source file unchanged. `AggregateCells` computes exact totals, filtered sums, and group subtotals without Bash. | `tools/documents.py`, `tools/spreadsheet.py`, `tools/spreadsheet_update.py`, `tools/spreadsheet_calc.py`, `tools/document_write.py` |
 | Assistant profiles | `profile=office` replaces the coding prompt with one for accounting and admin staff and drops the task and worktree tools. It also sends the four Office tools on every turn, which `coding` loads on demand through `ToolSearch`. `coding` is the default. | `context/prompt.py`, `cli/app.py` |
 | Permission governance | Combines allow, ask, and deny rules, a hard deny list, a read-only command whitelist, safe quoted non-shell heredoc stripping, and six modes (`default`, `acceptEdits`, `plan`, `bypassPermissions`, `dontAsk`, `auto`). Edits to protected files ask in `default`, `acceptEdits`, and `auto` mode, and **Always allow** does not cover them. The protected files are anything inside a `.git` folder, the project `.penna/` folder except `worktrees/` and `plans/`, the whole user-level `~/.penna/` folder (it holds your keys and trust list), `.env` files, `AGENTS.md`, and `agent.md`. **Always allow** on an ordinary edit adds `Edit(./**)`, which covers only the workspace. | `permission/engine.py`, `model/classifier.py`, `context/settings.py` |
-| Browser UI | `penna web` serves a page on `127.0.0.1` with a random token per launch. It runs the same agent and permission rules as the terminal, and pressing `Esc` interrupts a running request (while respecting `Esc` handled by an active AskUser card). Uploads and downloads also obey the permission rules. `penna web --shortcut` puts a desktop shortcut for a folder on Windows. | `cli/web.py`, `cli/web_page.py`, `cli/shortcut.py` |
 | Training data from traces | Each run's trace stores the exact request and the full response (text, reasoning, tool calls) of every model call. `penna trace export <traces dir> -o train.jsonl` writes one `{messages, tools, meta}` line per lead turn in OpenAI chat format. |
 | Context compaction | Runs three layers with read-compaction loop protection across 64k, 128k, and 256k windows. Layer 1 clears old tool outputs when the conversation reaches 72% of the context window (`compact_clear_ratio`, 0.72), only replaces outputs when the placeholder actually saves tokens, persists clears via append-only `clear_outputs` WAL markers, skips redundant re-reads of unchanged files, and tracks a file-read ledger. After two consecutive low-yield clears while still above the clear threshold, penna escalates directly to Layer 2. Layer 2 summarizes the conversation at 85% of the window (`compact_threshold`, 0.85), preserving recent read state and syncing the status bar context meter immediately when compaction finishes. Both ratios apply to the window minus the tokens kept for output (8,000, at most a fifth of the window). `AGENT_COMPACT_CLEAR_TOKENS` and `AGENT_COMPACT_SUMMARY_TOKENS` can cap these points in tokens; both are 0 (no cap) in both model profiles. Layer 3 runs when the server reports that the context is too long: penna shortens the long messages, forces layer 2, and retries once. The opt-in `precompute` strategy (`compaction_strategy`, default `sync`) writes the summary in the background before it is needed: at 80% of the summary point (`compact_precompute_ratio`) penna starts a background summary, sent as three staggered requests when the prefix is at least 100,000 tokens (`compact_shard_min_tokens`) and as one request otherwise, and at the summary point it swaps the finished summary in with a recovery header and the recent messages kept. User messages stay word for word; when a swap would shrink the conversation by less than 12% (`COMPACT_MIN_REDUCTION_RATIO`), long tool output in the kept recent messages may be shortened. `compact_swap_cap_tokens` caps the summary point (0 = off), and `compact_user_messages_budget` (8,000 tokens) sizes the summary section that lists every user message. Under `precompute` Layer 1 does not run on its own: the clear point equals the summary point. A summary reply that was cut off (repetition guard, `length`, or `max_tokens`) counts as failed: penna retries once, then falls back. If the background summary failed or the conversation changed under it, penna falls back to the synchronous summary. When a summary reply leaves out the list of user messages, penna rebuilds that section from the earlier header and the messages since, word for word, and says so on the compaction line. Subagents always use `sync`. | `context/compact.py`, `context/precompute.py`, `runtime/loop.py` |
 | Settings | Every setting comes from one source order, lowest to highest: built-in default, the packaged `.env`, a Generated Default in the User file (a value penna wrote itself; shown as `user（自動產生）`), `~/.penna/.env`, the User file `~/.penna/settings.json` (values you set), the project `.penna/settings.json`, the project `.env`, `.penna/settings.local.json`, real environment variables, and command-line flags. `/config get <key>` shows the value in force, the source it came from, and the values it hides. The User file lists every setting and tunable constant; `~/.penna/settings.baseline.json` records which values penna wrote, so a later release can update the defaults you never touched. `/config reload` re-reads the files without a restart (a Restart-Bound constant is listed and applies at the next start); `/config set` and `/config reset` write the User file unless you pass `--scope local` or `--scope project`; `/config reset` restores a default. API keys live only in `.env` files: `/model add --api-key` and `/settings api-key` store the key as `PENNA_KEY_<NODE>` in `~/.penna/.env` and write only its variable name to JSON. When a write lands below a higher source, the command says which source is really in force. The `/settings` panel has a Constants tab (`/` filters, `s` changes the target file, `r` resets); a constant that sizes something built at startup takes effect after a restart. | `config/sources.py`, `config/defaults.py`, `context/settings.py`, `context/user_file.py`, `cli/panel.py` |
@@ -224,14 +221,13 @@ verify-penna/               Code audit and post-deploy verification tool for pen
 
 ### CLI flags and slash commands
 
-Flags: `--init`, `-p` / `--print`, `--output-format text|json|stream-json`, `--workdir`, `--mode` (the six modes below, or `bypass` for `bypassPermissions`), `--base-url`, `--model`, `--effort`, `--api-key`, `--continue`, `--resume ID`, `--tui` / `--no-tui`, `--trust`, `--web`, `--port`, `--no-browser`, `--shortcut`, `--version`.
+Flags: `--init`, `-p` / `--print`, `--output-format text|json|stream-json`, `--workdir`, `--mode` (the six modes below, or `bypass` for `bypassPermissions`), `--base-url`, `--model`, `--effort`, `--api-key`, `--continue`, `--resume ID`, `--tui` / `--no-tui`, `--trust`, `--version`.
 
 | Subcommand | Effect |
 |---|---|
 | `penna setup` | Creates or completes `~/.penna/settings.json` (every setting and constant with its default) and a key-only `~/.penna/.env`, then exits. `--base-url` and `--model` write your own values into `settings.json`; `--api-key` writes the key into a new `.env`. `--init` is an alias. |
 | `penna config [list|get|set|reset] ...` | Runs `/config` (the alias of `/settings`) through a fast config path without building the agent or connecting to a model. |
 | `penna skills [name|add <source> [name...]|remove <name>]` | Lists, shows, installs, or removes skills. |
-| `penna web [--port N] [--no-browser] [--shortcut]` | Runs penna in the browser on this computer. `--shortcut` creates a desktop shortcut on Windows. |
 
 Single-shot mode (`-p`) runs without interactive prompts and denies any tool call that requires confirmation. penna checks the project settings files (`.penna/settings.json`, `.penna/settings.local.json`, `.penna/mcp.json`) and the project `.env` for items that run code or change where requests go: `command` and `http` hooks, `postEditChecks` commands, MCP servers, model-endpoint or proxy overrides, and project `allow` rules or a default mode that does not ask (`bypassPermissions`, `dontAsk`, `auto`). A folder that has none of them opens with no trust question. In an interactive terminal, penna asks once whether you trust a folder that has any of them; pressing Ctrl-C at that prompt exits immediately with code 130 without opening the screen or saving trust. In single-shot mode, such a folder opens in restricted mode when it is not yet trusted: penna skips those project items, prints one notice on stderr that says how to trust the folder, and chat and file work run as usual. Pass `--trust` (or set `AGENT_TRUST=1`) to load them in non-interactive mode. The trust list lives in `~/.penna/trust.json` (`PENNA_HOME` moves it). It exits with code `0` on `end_turn` and `1` otherwise.
 
@@ -337,5 +333,5 @@ Push a tag such as `v0.0.74` to publish a release. [.github/workflows/release.ym
 
 | Document | Purpose |
 |---|---|
-| [verify-penna/README.md](verify-penna/README.md) | The code audit and post-deploy verification tool for `penna web`, and its findings. |
+| [verify-penna/README.md](verify-penna/README.md) | The small-model static code audit tool. |
 | [CHANGELOG.md](CHANGELOG.md) | One entry per version, with the commit, the subsystems touched and the behaviour changes (Traditional Chinese). |

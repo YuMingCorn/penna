@@ -1,5 +1,5 @@
 """AskUser 工具：一次問 1 到 4 題，每題有短標題、帶說明的選項、可多選；回答以 JSON 回給模型。
-核心（工具、事件、子 agent）、終端機文字路徑的回答者與網頁的 /answer。TTY 選單在 test_ask_form.py，網頁卡片在 test_ask_web_card.py。"""
+核心（工具、事件、子 agent）、終端機文字路徑的回答者。TTY 選單在 test_ask_form.py。"""
 
 from __future__ import annotations
 
@@ -11,11 +11,9 @@ import subprocess
 import httpx
 import pytest
 
-from penna.cli import web
 from penna.cli.app import make_permission_prompt, make_user_asker
 from penna.cli.input_layer import InputRouter
 from penna.cli.render import Renderer
-from penna.cli.web_page import PAGE
 from penna.context.session import Session
 from penna.model.pool import ModelPool
 from penna.runtime import events as ev
@@ -25,7 +23,6 @@ from penna.tools.ask_user import MAX_HEADER_CHARS, MAX_OPTIONS, MAX_QUESTIONS, N
 from .fake import FakeModel, call, text
 from .test_cov_cli_commands import drive, isolated_env  # noqa: F811
 from .test_input_layer import make_console
-from .test_web import lines, running  # noqa: F811
 from .agent_factory import make_agent
 from .runner_helpers import wait_task
 
@@ -737,192 +734,6 @@ async def test_the_permission_prompt_still_builds_its_own_lock_when_none_is_give
         tool_call_id="p1", tool="Bash", args={"command": "ls"}, reason="x")), "n 不要")
 
     assert not result.allow and result.message == "不要"
-
-
-# ---- 網頁的 /answer ------------------------------------------------------------------
-
-async def ask_page(client: httpx.AsyncClient, *replies: dict) -> tuple[list[dict], list[httpx.Response]]:
-    """像瀏覽器一樣送出 /ask；每遇到一個 user_question 或 permission_request，依序用 replies 的下一個回答它。"""
-    events, sent, todo = [], [], list(replies)
-    async with client.stream("POST", "/ask", content=json.dumps({"prompt": "問我"}).encode()) as r:
-        assert r.status_code == 200
-        async for e in lines(r):
-            events.append(e)
-            if e["type"] in ("user_question", "permission_request") and todo:
-                body = {"id": e["tool_call_id"], **todo.pop(0)}
-                sent.append(await client.post("/answer", content=json.dumps(body).encode()))
-    return events, sent
-
-
-def pick(*labels: str, text_: str | None = None) -> dict:
-    return {"selected": list(labels), "text": text_, "skipped": False}
-
-
-SKIP = {"selected": [], "text": None, "skipped": True}
-
-
-@pytest.mark.asyncio
-async def test_web_the_page_gets_the_questions_and_the_answers_reach_the_model(running):
-    app, client = await running(ask_call(YEAR, FORMAT, NOTE), text("好，用 2024"))
-
-    events, replies = await ask_page(client, {"answers": [pick("2024 年"), pick("Excel", "CSV", text_="加摘要"), SKIP]})
-
-    asked = next(e for e in events if e["type"] == "user_question")
-    assert (asked["tool_call_id"], asked["agent"]) == ("q1", "lead")
-    assert [(q["header"], q["multi_select"], [o["label"] for o in q["options"]]) for q in asked["questions"]] == [
-        ("年度", False, ["2023 年", "2024 年"]), ("格式", True, ["Excel", "PDF", "CSV"]), ("備註", False, [])]
-    assert asked["questions"][0]["options"][0] == {"label": "2023 年", "description": "去年的完整資料"}
-    assert [r.status_code for r in replies] == [200]
-    assert [(a["header"], a["selected"], a["text"], a["skipped"]) for a in tool_answers(app.agent.scope.model)] == [
-        ("年度", ["2024 年"], None, False), ("格式", ["Excel", "CSV"], "加摘要", False), ("備註", [], None, True)]
-    assert events[-1]["type"] == "done" and events[-1]["final_text"] == "好，用 2024"
-    assert not app.questions and not app.pending
-
-
-@pytest.mark.asyncio
-async def test_web_typed_text_is_trimmed_and_a_blank_one_is_no_text(running):
-    app, client = await running(ask_call(YEAR, NOTE), text("好"))
-
-    await ask_page(client, {"answers": [pick(text_="  前年的  "), {"selected": [], "text": "   ", "skipped": True}]})
-
-    assert [(a["selected"], a["text"], a["skipped"]) for a in tool_answers(app.agent.scope.model)] == [
-        ([], "前年的", False), ([], None, True)]
-
-
-@pytest.mark.asyncio
-async def test_web_an_unknown_or_already_answered_question_id_is_the_usual_404(running):
-    app, client = await running(ask_call(NOTE), text("好"))
-
-    assert (await client.post("/answer", content=b'{"id":"none","answers":[]}')).status_code == 404
-    _, replies = await ask_page(client, {"answers": [pick(text_="一次")]})
-    again = await client.post("/answer", content=json.dumps({"id": "q1", "answers": [pick(text_="兩次")]}).encode())
-
-    assert [r.status_code for r in replies] == [200] and again.status_code == 404
-    assert tool_answers(app.agent.scope.model)[0]["text"] == "一次"
-
-
-WRONG_SHAPES = [
-    ({"allow": True}, "answers"),                                    # 確認的格式
-    ({"answer": "藍色"}, "answers"),                                  # 舊的單題格式
-    ({}, "answers"),
-    ({"answers": "藍色"}, "list"),
-    ({"answers": []}, "2 answers"),                                  # 題數不對
-    ({"answers": [pick("2024 年")]}, "2 answers"),
-    ({"answers": [pick("2024 年"), "x"]}, "answers[1]"),
-    ({"answers": [pick("2025 年"), SKIP]}, "2025 年"),                # 不是這題的選項
-    ({"answers": [pick("2023 年", "2024 年"), SKIP]}, "one choice"),   # 單選題選了兩個
-    ({"answers": [pick("2024 年", "2024 年"), SKIP]}, "one choice"),
-    ({"answers": [{"selected": [], "text": "   ", "skipped": False}, SKIP]}, "answered or skipped"),   # 沒答也沒略過
-    ({"answers": [{"selected": "2024 年", "text": None, "skipped": False}, SKIP]}, "selected"),
-    ({"answers": [{"selected": [5], "text": None, "skipped": False}, SKIP]}, "selected"),
-    ({"answers": [{"selected": [], "text": 5, "skipped": False}, SKIP]}, "text"),
-    ({"answers": [{"selected": [], "text": "x", "skipped": "no"}, SKIP]}, "skipped"),
-]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("body, complaint", WRONG_SHAPES)
-async def test_web_a_reply_in_the_wrong_shape_does_not_answer_the_question(running, body, complaint):
-    app, client = await running(ask_call(YEAR, NOTE), text("好"))
-    seen: list = []
-
-    async with client.stream("POST", "/ask", content=b'{"prompt":"x"}') as r:
-        async for e in lines(r):
-            if e["type"] != "user_question":
-                continue
-            bad = await client.post("/answer", content=json.dumps({"id": "q1", **body}).encode())
-            seen.append((bad.status_code, bad.json().get("error", ""), "q1" in app.questions))   # 問題還在等
-            final = await client.post("/answer", content=json.dumps(
-                {"id": "q1", "answers": [pick("2024 年"), pick(text_="好")]}).encode())
-            seen.append(final.status_code)
-
-    assert seen[0][0] == 400 and complaint in seen[0][1] and seen[0][2] is True
-    assert seen[1] == 200 and tool_answers(app.agent.scope.model)[0]["selected"] == ["2024 年"]
-
-
-@pytest.mark.asyncio
-async def test_web_questions_and_permission_prompts_are_answered_in_their_own_formats(running):
-    app, client = await running(ask_call({"header": "檔案", "question": "要寫在哪個檔案？",
-                                          "options": [{"label": "a.txt"}]}, id_="q1"),
-                                call("Write", {"file_path": "a.txt", "content": "hi"}, "w1"), text("寫好了"))
-
-    events, replies = await ask_page(client, {"answers": [pick("a.txt")]}, {"allow": True})
-
-    assert [r.status_code for r in replies] == [200, 200]
-    kinds = [e["type"] for e in events]
-    assert kinds.index("user_question") < kinds.index("permission_request")
-    assert (app.workdir / "a.txt").read_text(encoding="utf-8") == "hi"
-    assert tool_answers(app.agent.scope.model, 1, "q1")[0]["selected"] == ["a.txt"]
-
-
-@pytest.mark.asyncio
-async def test_web_a_permission_shaped_answer_cannot_answer_a_question_and_the_reverse(running):
-    """確認用 {allow}，提問用 {answers}：拿錯格式回答，不能同意工具也不能回答問題。"""
-    app, client = await running(call("Write", {"file_path": "a.txt", "content": "hi"}, "w1"), text("好"))
-
-    async with client.stream("POST", "/ask", content=b'{"prompt":"x"}') as r:
-        async for e in lines(r):
-            if e["type"] == "permission_request":
-                wrong = await client.post("/answer", content=json.dumps(
-                    {"id": "w1", "answers": [pick(text_="x")]}).encode())
-                assert wrong.status_code == 200   # 確認只看 allow：沒有 allow 就是拒絕
-                assert not (app.workdir / "a.txt").exists()
-
-
-@pytest.mark.asyncio
-async def test_web_nobody_answering_in_time_skips_every_question(running, monkeypatch):
-    monkeypatch.setattr(web, "PERMISSION_TIMEOUT_S", 0.05)
-    app, client = await running(ask_call(YEAR, NOTE), text("我自己決定"))
-
-    events, _ = await ask_page(client)    # 不回答
-
-    assert [a["skipped"] for a in tool_answers(app.agent.scope.model)] == [True, True]
-    assert events[-1]["final_text"] == "我自己決定" and not app.questions
-
-
-@pytest.mark.asyncio
-async def test_web_stop_while_a_question_waits_ends_the_run(running):
-    app, client = await running(ask_call(), text("不會走到這裡"))
-
-    async with client.stream("POST", "/ask", content=b'{"prompt":"x"}') as r:
-        async for e in lines(r):
-            if e["type"] == "user_question":
-                assert (await client.post("/stop")).json() == {"stopped": True}
-
-    assert app.running.done() and not app.questions
-    assert len(app.agent.scope.model.requests) == 1       # 沒有人回答，模型不會繼續
-
-
-@pytest.mark.asyncio
-async def test_web_a_subagents_question_reaches_the_page(running):
-    app, client = await running()
-    color = {"header": "顏色", "question": "用什麼顏色？", "options": [{"label": "藍"}, {"label": "紅"}]}
-    lead = FakeModel(call("Agent", {"description": "選色", "prompt": "選一個顏色"}, "a1"), text("子 agent 說完了"))
-    sub = FakeModel(ask_call(color, id_="sq"), text("好"))
-    app.agent.scope.model = RoutedModel(lead, sub)
-    app.agent.services.model_pool = ModelPool.single(app.agent.scope.model)
-    app.agent.enable_subagents()
-
-    events, replies = await ask_page(client, {"answers": [pick("藍")]})
-
-    asked = next(e for e in events if e["type"] == "user_question")
-    assert (asked["agent"], asked["questions"][0]["question"], asked["tool_call_id"]) == ("sub1", "用什麼顏色？", "sq")
-    assert [r.status_code for r in replies] == [200] and tool_answers(sub, 1, "sq")[0]["selected"] == ["藍"]
-
-
-def test_web_page_script_is_valid_and_shows_questions_from_every_agent(tmp_path):
-    """沒有測試會真的執行頁面的 JS：至少檢查整段 script 語法正確（壞了整頁都不能用），
-    而且 user_question 和 permission_request 一樣不被「只顯示 lead 的事件」那一行擋掉。"""
-    assert 'e.type !== "permission_request" && e.type !== "user_question"' in PAGE
-    assert 'case "user_question"' in PAGE and "/answer" in PAGE
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("沒有 node，略過 JS 語法檢查")
-    script = PAGE.split('<script nonce="__NONCE__">')[1].split("</script>")[0].replace("__MAX_MB__", "50")
-    path = tmp_path / "page.js"
-    path.write_text(script, encoding="utf-8")
-    check = subprocess.run([node, "--check", str(path)], capture_output=True, text=True, timeout=60)
-    assert check.returncode == 0, check.stderr
 
 
 # ---- penna 的兩個進入點：-p 沒有人可以回答，互動模式問得到人 ----------------------------------

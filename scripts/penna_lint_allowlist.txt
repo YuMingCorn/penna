@@ -19,13 +19,10 @@ src/penna/tools/mcp.py:PL003:MCPHttpClient.request|asyncio.wait_for( self._clien
 # PL007 int-on-wire-digits: F5, Content-Length parsed with int() accepts 1_0, +5 and non-ASCII digits; the security lane fixes it, then delete this entry.
 
 # PL008 cancellation-swallowed: all four swallow on purpose (web: a closed browser tab ends the run; worktree merge: report what git did, see 1299de8; hooks: SystemExit must not be lost inside a Future). Kept as the visible list of deliberate swallows.
-src/penna/cli/web.py:PL008:WebApp._ask|(asyncio.CancelledError, ConnectionError)
-src/penna/cli/web.py:PL008:serve|asyncio.CancelledError
 src/penna/runtime/hooks.py:PL008:_call_in_daemon_thread.target|BaseException
 src/penna/tools/worktree.py:PL008:merge_tool.run|asyncio.CancelledError
 
 # PL009 existence-answered-before-permission: F3, /download answers 404 before the deny rule is checked; the security lane fixes it, then delete this entry.
-src/penna/cli/web.py:PL009:WebApp._download|path.is_file()
 
 # PL010 exclusive-create-leaves-partial-file: F6, a failed write in /upload leaves a half file that blocks every retry; the security or leak lane fixes it, then delete this entry.
 

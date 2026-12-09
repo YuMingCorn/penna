@@ -538,9 +538,9 @@ def _tilde_guard(src: Source, node: ast.AST) -> bool:
       bug="Path.expanduser() reads the Office lock file '~$total.xlsx' and a name like '~draft.docx' as another user's home "
           "folder: it raises RuntimeError, or quietly turns the name into someone else's home",
       use="expand_home() in tools/base.py, which expands only '~', '~/' and '~' plus a backslash",
-      evidence="48f4056 a9ed854; scope: where model- or user-typed names enter (tools/, cli/web.py), not CLI, env and settings folders")
+      evidence="48f4056 a9ed854; scope: where model-typed names enter (tools/), not CLI, env and settings folders")
 def _expanduser_on_a_file_name(src: Source) -> Iterator[Hit]:
-    if not (src.path.startswith("src/penna/tools/") or src.path == "src/penna/cli/web.py"):
+    if not src.path.startswith("src/penna/tools/"):
         return
     for call in src.calls:
         is_expanduser = (isinstance(call.func, ast.Attribute) and call.func.attr == "expanduser") or src.canonical(call.func) == "os.path.expanduser"

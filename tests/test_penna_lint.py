@@ -810,7 +810,6 @@ def test_staged_mode_with_nothing_staged_is_clean(tmp_path):
 def test_expanduser_is_only_flagged_where_untrusted_names_enter():
     code = "from pathlib import Path\n\n\ndef folder(arg):\n    return Path(arg).expanduser()\n"
     assert found(code, "PL005", "src/penna/tools/files.py") != []
-    assert found(code, "PL005", "src/penna/cli/web.py") != []
     assert found(code, "PL005", "src/penna/cli/app.py") == []
     assert found(code, "PL005", "src/penna/context/config.py") == []
 

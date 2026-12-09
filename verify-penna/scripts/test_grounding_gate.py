@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests of the grounding gate in run_small_llm_audit.py, against the real src/penna/cli/web.py.
+"""Unit tests of the grounding gate in run_small_llm_audit.py, against fixture_web.py.txt (penna web as of 0.0.327, before its removal).
 
 Run: python verify-penna/scripts/test_grounding_gate.py   (standard library unittest; exit 0 = all pass)
 """
@@ -16,7 +16,7 @@ sys.path.insert(0, str(HERE))
 from prefilter import numbered, slice_lines  # noqa: E402
 from run_small_llm_audit import ground, parse_json_object  # noqa: E402
 
-WEB = HERE.parents[1] / "src" / "penna" / "cli" / "web.py"
+WEB = HERE / "fixture_web.py.txt"
 LINES = WEB.read_text(encoding="utf-8").splitlines()
 REAL = "if self.running is not None and not self.running.done():"   # the /ask busy check in _ask
 
