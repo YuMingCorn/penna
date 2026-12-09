@@ -26,6 +26,20 @@ def prompt(h: Harness):
 
 
 @pytest.mark.asyncio
+async def test_tab_opens_a_reason_and_the_deny_carries_it_without_stopping_the_turn(tmp_path):
+    async with Harness(tmp_path) as h:
+        can_use_tool, interrupts = prompt(h)
+        result = asyncio.create_task(can_use_tool(REQ))
+        await until(lambda: h.screen.question is not None)
+        h.keys("\t")
+        await until(lambda: h.screen.question.free_mode)
+        h.keys("先跑 make clean\r")
+        r = await asyncio.wait_for(result, 5)
+        assert not r.allow and r.message == "先跑 make clean"
+        assert interrupts == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("key", ["\x1b", "\x03"])
 async def test_esc_or_ctrl_c_at_the_prompt_denies_and_stops_the_turn(tmp_path, key):
     async with Harness(tmp_path) as h:
@@ -37,3 +51,19 @@ async def test_esc_or_ctrl_c_at_the_prompt_denies_and_stops_the_turn(tmp_path, k
         assert not r.allow and interrupts == [1]
 
 
+@pytest.mark.asyncio
+async def test_esc_in_the_reason_field_goes_back_to_the_menu_and_n_still_denies_at_once(tmp_path):
+    async with Harness(tmp_path) as h:
+        can_use_tool, interrupts = prompt(h)
+        result = asyncio.create_task(can_use_tool(REQ))
+        await until(lambda: h.screen.question is not None)
+        h.keys("\t")
+        await until(lambda: h.screen.question.free_mode)
+        h.keys("半句")
+        await until(lambda: h.screen.input_area.text == "半句")
+        h.keys("\x1b")
+        await until(lambda: not h.screen.question.free_mode)
+        assert not result.done()
+        h.keys("n")
+        r = await asyncio.wait_for(result, 5)
+        assert not r.allow and r.message == "使用者拒絕" and interrupts == []
