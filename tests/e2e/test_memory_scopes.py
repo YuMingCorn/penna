@@ -1,8 +1,9 @@
 """Two memory scopes as a user of `penna -p` meets them: a user folder shared by every project and a project folder.
 
 Both MEMORY.md indexes reach the model's first request. The model writes a memory into the folder of the scope it
-picks with the ordinary Write tool, and that needs no confirmation (`-p` cannot ask, so a call that needed one would be
-refused). The next run lists the new memories in the index of the folder they were written to.
+picks with the ordinary Write tool. A project-folder write needs no confirmation; a user-folder write always asks,
+because every project loads that folder (`-p` cannot ask, so that write is refused). The next run lists the new
+memory in the index of the folder it was written to.
 """
 
 from __future__ import annotations
@@ -46,7 +47,7 @@ def test_the_first_request_carries_both_indexes_and_both_folders(tmp_path):
     assert "override user memory" in system and "it goes in the user folder" in system
 
 
-def test_the_model_saves_into_either_folder_without_a_prompt_and_the_next_run_indexes_each_in_its_own_scope(tmp_path):
+def test_a_project_save_needs_no_prompt_a_user_save_asks_and_the_next_run_indexes_the_saved_one(tmp_path):
     work, home, user_dir, project_dir, env = _setup(tmp_path)
     user_note = _topic("Prefers short answers", "The user wants short answers in every repo", "feedback", "Be brief.")
     project_note = _topic("Release freeze", "No merges after 2026-12-20 in this repo", "project", "Freeze starts 2026-12-20.")
@@ -59,9 +60,10 @@ def test_the_model_saves_into_either_folder_without_a_prompt_and_the_next_run_in
 
     assert first.ok, first.describe()
     user_write, project_write, other_write = first.tool_results("Write")
-    assert not user_write["is_error"] and not project_write["is_error"]
+    assert user_write["is_error"] and user_write["content"].startswith("Permission denied")   # asked; -p cannot ask
+    assert not project_write["is_error"]
     assert other_write["is_error"] and other_write["content"].startswith("Permission denied")   # the control: not memory
-    assert (user_dir / "feedback_brevity.md").read_text(encoding="utf-8") == user_note
+    assert not (user_dir / "feedback_brevity.md").exists()
     assert (project_dir / "project_freeze.md").read_text(encoding="utf-8") == project_note
     assert not (work / "notes.txt").exists()
 
@@ -69,11 +71,10 @@ def test_the_model_saves_into_either_folder_without_a_prompt_and_the_next_run_in
 
     assert second.ok, second.describe()
     blocks = _blocks(message_text(server.requests[0].messages[0]))
-    assert "[Prefers short answers](feedback_brevity.md)" in blocks["user_memory_index"]
     assert "project_freeze" not in blocks["user_memory_index"]
     assert "[Release freeze](project_freeze.md)" in blocks["project_memory_index"]
-    assert "feedback_brevity" not in blocks["project_memory_index"]
-    assert (user_dir / "MEMORY.md").is_file() and (project_dir / "MEMORY.md").is_file()
+    assert "feedback_brevity" not in blocks["project_memory_index"] + blocks["user_memory_index"]
+    assert (project_dir / "MEMORY.md").is_file()
 
 
 def test_a_project_settings_file_cannot_move_the_user_folder(tmp_path):
@@ -97,15 +98,16 @@ def test_the_user_settings_file_can_move_the_user_folder(tmp_path):
     mine = tmp_path / "my-user-memory"
     (home / ".penna").mkdir(parents=True)
     (home / ".penna" / "settings.json").write_text(json.dumps({"userMemoryDirectory": str(mine)}), encoding="utf-8")
-    note = _topic("Prefers tabs", "The user indents with tabs", "user", "Tabs, always.")
-    script = [use("Write", {"file_path": str(mine / "user_tabs.md"), "content": note}), say("saved")]
+    write_files(mine, {"user_tabs.md": _topic("Prefers tabs", "The user indents with tabs", "user", "Tabs, always.")})
+    script = [use("Read", {"file_path": str(mine / "user_tabs.md")}), say("tabs")]
 
-    result, server = run_script(work, script, "remember my indent style", home=home, env=env)
+    result, server = run_script(work, script, "how do I indent?", home=home, env=env)
 
     assert result.ok, result.describe()
-    assert str(mine) in message_text(server.requests[0].messages[0])
-    assert not result.tool_results("Write")[0]["is_error"]
-    assert (mine / "user_tabs.md").read_text(encoding="utf-8") == note
+    system = message_text(server.requests[0].messages[0])
+    assert str(mine) in system
+    assert _blocks(system)["user_memory_index"] == "- [Prefers tabs](user_tabs.md) — The user indents with tabs"
+    assert not result.tool_results("Read")[0]["is_error"]
 
 
 def test_turning_auto_memory_off_removes_both_scopes_from_the_prompt(tmp_path):

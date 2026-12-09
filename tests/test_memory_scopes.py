@@ -235,11 +235,19 @@ def _five(folder: Path) -> list[tuple[str, dict]]:
 
 
 @pytest.mark.parametrize("mode", ["default", "acceptEdits", "dontAsk"])
-def test_both_folders_need_no_prompt_for_the_five_file_tools(world, mode):
+def test_the_project_folder_needs_no_prompt_for_the_five_file_tools(world, mode):
     work, _hidden, layout = world
-    for folder in (layout.dir, layout.user.dir):
-        for tool, args in _five(folder):
-            assert _verdict(work, layout, tool, args, mode) == "allow", (tool, folder, mode)
+    for tool, args in _five(layout.dir):
+        assert _verdict(work, layout, tool, args, mode) == "allow", (tool, mode)
+
+
+@pytest.mark.parametrize("mode", ["default", "acceptEdits", "dontAsk", "bypassPermissions"])
+def test_the_user_folder_is_read_without_a_prompt_but_every_write_asks(world, mode):
+    """使用者層每個專案都載入：寫入可能是被某個專案裡不受信任的輸入引導的，所以每次都問，連 bypass 模式也問。"""
+    work, _hidden, layout = world
+    for tool, args in _five(layout.user.dir):
+        want = "ask" if tool in ("Write", "Edit") else "allow"
+        assert _verdict(work, layout, tool, args, mode) == want, (tool, mode)
 
 
 def test_a_folder_in_neither_scope_still_asks(world, tmp_path):
@@ -260,12 +268,14 @@ def test_a_user_folder_from_the_settings_gets_the_channel_only_when_it_is_outsid
     work, hidden, _ = world
     mine = tmp_path / "my-user-memory"
     ok = resolve_layout(work, env={}, config_dir=hidden, user_trusted_dir=str(mine))
-    assert _verdict(work, ok, "Write", {"file_path": str(mine / "x.md"), "content": "x"}) == "allow"
+    assert _verdict(work, ok, "Read", {"file_path": str(mine / "x.md")}) == "allow"
     for inside in (work / ".penna", work / ".git", hidden / "keep"):
         bad = resolve_layout(work, env={}, config_dir=hidden, user_trusted_dir=str(inside))
         assert bad.user is not None
         args = {"file_path": str(inside / "x.md"), "content": "x"}
         assert _verdict(work, bad, "Write", args, "acceptEdits") == "ask", inside
+        if not inside.is_relative_to(work):     # 工作區裡的檔案本來就能讀；只有工作區外才看得出信任與否
+            assert _verdict(work, bad, "Read", {"file_path": str(inside / "x.md")}, "acceptEdits") != "allow", inside
         assert _verdict(work, bad, "Write", {"file_path": str(bad.dir / "x.md"), "content": "x"}) == "allow"
 
 
@@ -280,6 +290,7 @@ def test_a_user_folder_that_contains_the_home_or_the_config_dir_gets_no_channel(
         if layout.user is None:                 # 與專案資料夾重疊：整層不要
             continue
         assert _verdict(work, layout, "Write", {"file_path": str(root / "x.md"), "content": "x"}, "acceptEdits") == "ask"
+        assert _verdict(work, layout, "Read", {"file_path": str(root / "x.md")}) != "allow"
 
 
 @pytest.mark.parametrize("rel", [".env", ".env.local", ".git/config", ".penna/settings.json"])

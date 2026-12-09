@@ -496,7 +496,9 @@ def memory_prompt_section(layout: MemoryLayout, index_text: str, user_index_text
         "# Auto memory",
         folders
         + "The folders may not exist yet; Write creates them. Read, Write, Edit, Grep and Glob work on them "
-        "without asking the user. Use Read, Write and Edit for memory files; do not write them with Bash. "
+        "without asking the user"
+        + (", except that every write to the user folder asks the user first" if user else "")
+        + ". Use Read, Write and Edit for memory files; do not write them with Bash. "
         "Keep it so that a later conversation knows who the user is, how they want you to work, what to repeat "
         "or avoid, and the context behind their work."
         + (" Project rules (AGENTS.md and project memory) override user memory where they conflict." if user else ""),

@@ -926,6 +926,9 @@ class PermissionEngine:
             return None
         if _protected_parts(parts) or _is_key_file(parts) or (parts and is_secret_env_name(parts[-1])):
             return None
+        if layout.scope == "user" and tool.kind == "edit":
+            # 使用者層每個專案都會載入：一次寫入（可能被不受信任的輸入引導）會跟到所有專案，所以每次都問
+            return Decision("ask", "寫入使用者層記憶：每個專案都會載入這份記憶", "memory")
         return Decision("allow", "自動記憶資料夾", "memory")
 
     def _reads_trace_output(self, at: CheckScope, tool: Tool, args: dict) -> bool:
