@@ -618,6 +618,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         renderer.card_sink = screen.put_card
         renderer.on_status_stale = screen.invalidate_status
         screen.on_toggle_expand = renderer.toggle_all_cards
+        renderer.agent_log_fn = agent.services.agent_registry.transcript
     interrupter = RequestInterrupter()
     router = None
     if screen is not None:
@@ -685,7 +686,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         from .commands import App, all_slash_commands, dispatch, refresh_project
         import time
 
-        from .agent_panel import agent_panel_lines
+        from .agent_panel import agent_panel_lines, selectable_rows
+        from .task_list import task_list_lines
         from .render import status_line, task_status_bits
         from .views import window_fact
 
@@ -777,20 +779,36 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     shells=app.agent.services.jobs.live_count(),
                 )
 
-            def _build_panel(width: int) -> list[Text]:
-                services = app.agent.services
+            def _shells_by_agent() -> dict[str, int]:
                 shells: dict[str, int] = {}
-                for job in services.jobs.jobs.values():
+                for job in app.agent.services.jobs.jobs.values():
                     if not job.done:
                         key = "main" if job.agent == "lead" else job.agent
                         shells[key] = shells.get(key, 0) + 1
-                return agent_panel_lines(services.agent_registry.snapshot(time.monotonic()), width, shells=shells)
+                return shells
+
+            def _build_panel(width: int, selected: str | None = None) -> list[Text]:
+                registry = app.agent.services.agent_registry
+                return agent_panel_lines(registry.snapshot(time.monotonic()), width, shells=_shells_by_agent(),
+                                         selected=selected)
+
+            def _panel_rows() -> list:
+                registry = app.agent.services.agent_registry
+                return selectable_rows(registry.snapshot(time.monotonic()), _shells_by_agent())
+
+            def _build_tasks(width: int) -> list[Text]:
+                return task_list_lines(_get_tasks(), width)
 
             if screen is None:
                 renderer.status_fn = _build_status
             else:
                 screen.status_fn = _build_status
                 screen.panel_fn = _build_panel
+                screen.agents_fn = _panel_rows
+                screen.agent_stop = app.agent.services.agent_registry.stop
+                screen.agent_clear = app.agent.services.agent_registry.clear
+                screen.agent_log = app.agent.services.agent_registry.transcript
+                screen.task_fn = _build_tasks
 
         async def run_interruptible(work) -> asyncio.Task:
             """跑 work（一次請求或一個斜線指令），讓 Esc、Ctrl-C、SIGINT 能取消它：回傳結束的 task，被取消時 task.cancelled()。"""

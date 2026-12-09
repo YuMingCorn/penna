@@ -19,7 +19,8 @@ from ..tools.ask_user import call_headers, result_summary
 from ..utils.humanize import format_duration
 from ..utils.pricing import format_cost_usd
 from .theme import current_theme
-from .tui_state import (Activity, AppState, AppStateStore, Card, RunningTool, ThinkingCard, ToolCard,
+from .agent_panel import fmt_clock, fmt_tokens
+from .tui_state import (Activity, AgentCard, AppState, AppStateStore, Card, RunningTool, ThinkingCard, ToolCard,
                         cancel_running, idle, put_card, toggle_expand_all)
 
 THINKING_PUT_INTERVAL_S = 0.1
@@ -450,7 +451,55 @@ def thinking_text(console: Console, card: ThinkingCard, expanded: bool) -> Text:
     return t
 
 
+AGENT_DOT_STYLE = {"running": "yellow", "done": "green", "failed": "red", "stopped": "yellow"}
+
+
+def agent_status_text(card: AgentCard) -> str:
+    """區塊第二行（⎿ 之後）：執行中是目前活動；背景是管理提示；結束是「完成（12 次工具 · 34.5k tokens · 1m 3s）」。"""
+    if card.status == "running":
+        if card.background:
+            return "背景 agent（↓ 管理 · Ctrl+O 展開）"
+        return card.activity or "執行中…"
+    label = card.label or {"done": "完成", "failed": "失敗", "stopped": "已停止"}[card.status]
+    return f"{label}（{card.summary}）" if card.summary else label
+
+
+def agent_text(console: Console, card: AgentCard, expanded: bool, *, log: list[str] | None = None,
+               preview_lines: int | None = None, diff_lines: int | None = None) -> Text:
+    """● <name>(<描述>) <model> ＋ ⎿ <狀態>。收合時子 agent 的工具卡不印；展開時縮排列在下面。"""
+    t = Text()
+    t.append(glyph(console, "●") + " ", style=AGENT_DOT_STYLE[card.status])
+    t.append(card.name, style="bold")
+    if card.description:
+        t.append("(", style="dim")
+        t.append(card.description, style="#cbd5e1")
+        t.append(")", style="dim")
+    if card.model:
+        t.append(" " + card.model, style="dim")
+    t.append(f"\n  {glyph(console, '⎿')} ", style="dim")
+    t.append(agent_status_text(card), style="" if card.status == "running" else "dim")
+    if not expanded:
+        return t
+    out_lines: list[Text] = []
+    for k in card.children:
+        for ln in card_text(console, k, True, preview_lines=preview_lines, diff_lines=diff_lines).split("\n"):
+            out_lines.append(Text("    ") + ln)
+    if not out_lines and log:
+        out_lines = [Text("    " + ln, style="dim") for ln in log]
+    elif card.result:
+        out_lines.append(Text("    ■ " + card.result, style="dim"))
+    if not out_lines:
+        out_lines = [Text("    （還沒有工具呼叫）", style="dim")]
+    for ln in out_lines:
+        t.append("\n")
+        t.append_text(ln)
+    t.append("\n    （Ctrl+O 收合）", style="dim")
+    return t
+
+
 def is_collapsible(card: Card, preview_lines: int | None = None, diff_lines: int | None = None) -> bool:
+    if isinstance(card, AgentCard):
+        return True
     if isinstance(card, ThinkingCard):
         return card.done and card.chars > 0
     return is_cut(card, preview_lines, diff_lines)
@@ -517,6 +566,9 @@ class Renderer:
         self.card_sink: Callable[[str, Text], None] | None = None
         self._card_seq = 0
         self._card_id_by_call_id: dict[str, str] = {}
+        self._agent_cards: dict[str, str] = {}          # 子 agent 名稱 → 它的區塊卡片 id
+        self._child_calls: dict[str, tuple[str, str]] = {}   # 子 agent 的 tool call id → (子 agent 名稱, 子卡片 id)
+        self.agent_log_fn: Callable[[str], list[str]] | None = None   # 登記表的逐字稿：背景 agent 沒有轉送工具卡時展開用
         self.on_event = on_event
         self.ui_store = ui_store if ui_store is not None else AppStateStore()
         self._kind: str | None = None
@@ -636,6 +688,10 @@ class Renderer:
         expanded = self.ui_store.get().expand_all
         if isinstance(card, ThinkingCard):
             text = thinking_text(self.console, card, expanded)
+        elif isinstance(card, AgentCard):
+            log = self.agent_log_fn(card.name) if expanded and self.agent_log_fn is not None else None
+            text = agent_text(self.console, card, expanded, log=log, preview_lines=self.result_preview_lines,
+                              diff_lines=self.diff_preview_lines)
         else:
             text = card_text(self.console, card, expanded, preview_lines=self.result_preview_lines,
                              diff_lines=self.diff_preview_lines)
@@ -649,6 +705,55 @@ class Renderer:
         card_id = self._card_id_by_call_id.get(tool_call_id)
         card = next((c for c in reversed(self.ui_store.get().cards) if c.id == card_id), None) if card_id else None
         return card if isinstance(card, ToolCard) else None
+
+    def _agent_card(self, name: str) -> AgentCard | None:
+        card_id = self._agent_cards.get(name)
+        card = next((c for c in reversed(self.ui_store.get().cards) if c.id == card_id), None) if card_id else None
+        return card if isinstance(card, AgentCard) else None
+
+    def _child_call(self, e: ev.ToolCall) -> bool:
+        """卡片模式下，子 agent 的工具呼叫收進它的區塊，不另外印卡片。回傳有沒有處理。"""
+        parent = self._agent_card(e.agent) if self.card_sink is not None and e.agent != "lead" else None
+        if parent is None:
+            return False
+        summary = (UNPARSEABLE_ARGS_LABEL if "_raw" in e.args else fmt_args(e.args))
+        self._card_seq += 1
+        kid = ToolCard(f"tool{self._card_seq}", e.name, "lead", summary)   # 區塊標題已經是 agent 名，不再加 [name]
+        self._child_calls[e.id] = (e.agent, kid.id)
+        self._set_card(replace(parent, activity=f"執行 {e.name}", children=(*parent.children, kid)))
+        return True
+
+    def _child_result(self, e: ev.ToolResult) -> bool:
+        found = self._child_calls.pop(e.tool_call_id, None)
+        parent = self._agent_card(found[0]) if found is not None else None
+        if found is None or parent is None:
+            return False
+        content, is_diff = classify_result(e)
+        kids = tuple(replace(k, state="error" if e.is_error else "success", content=content, is_diff=is_diff,
+                             progress="", duration_s=e.duration_s) if k.id == found[1] else k
+                     for k in parent.children)
+        self._set_card(replace(parent, children=kids))
+        return True
+
+    def _finish_agent_card(self, e: ev.SubagentFinished) -> None:
+        card = self._agent_card(e.name)
+        if card is None:
+            return
+        meta = []
+        if e.tool_calls:
+            meta.append(f"{e.tool_calls} 次工具")
+        total = e.prompt_tokens + e.completion_tokens
+        if total:
+            meta.append(f"{fmt_tokens(total)} tokens")
+        if e.duration_s:
+            meta.append(fmt_clock(e.duration_s))
+        if e.stopped_jobs:
+            meta.append(f"停掉背景任務 {', '.join(e.stopped_jobs)}")
+        ok = e.stop_reason == "end_turn"
+        status = "done" if ok else "stopped" if e.stop_reason in ("interrupted", "killed") else "failed"
+        label = STOP_LABELS.get(e.stop_reason, e.stop_reason) if not ok else "完成"
+        self._set_card(replace(card, status=status, activity="", summary=" · ".join(meta), label=label,
+                               result=e.result_preview.replace("\n", " ")[:200]))
 
     def toggle_all_cards(self) -> bool:
         """Ctrl+O：全部可展開的卡片一起展開或收合；沒有可展開的卡片就什麼都不做。"""
@@ -667,12 +772,12 @@ class Renderer:
         self._card_id_by_call_id.clear()
         if self.card_sink is None:
             return
-        running = {c.id for c in self.ui_store.get().cards if isinstance(c, ToolCard) and c.state == "running"}
-        if running:
-            self.ui_store.update(cancel_running)
-            for card in self.ui_store.get().cards:
-                if card.id in running:
-                    self._show_card(card)
+        before = self.ui_store.get().cards
+        self.ui_store.update(cancel_running)
+        changed = {c.id for c in before} - {c.id for c in self.ui_store.get().cards if c in before}
+        for card in self.ui_store.get().cards:
+            if card.id in changed:
+                self._show_card(card)
 
     def end_stream(self) -> None:
         chars = self._thinking_chars if self._kind == "thinking" else 0
@@ -743,6 +848,8 @@ class Renderer:
                 update(lambda s: _doing(s, "回覆中", self._clock()))
             self._w(e.text)
         elif isinstance(e, ev.ToolCall):
+            if self._child_call(e):
+                return
             self.end_stream()
             started = self._clock()
             tool = RunningTool(e.id, e.name, e.agent, started=started)
@@ -760,6 +867,8 @@ class Renderer:
             if self.console.is_terminal:
                 self.print_status(inline=True)
         elif isinstance(e, ev.ToolResult):
+            if self._child_result(e):
+                return
             update(lambda s: replace(s, tools=tuple(t for t in s.tools if t.id != e.tool_call_id)))
             content, is_diff = classify_result(e)
             state = "error" if e.is_error else "success"
@@ -782,6 +891,9 @@ class Renderer:
                 if more is not None:
                     self.console.print(Text(more[0], style=more[1]))
         elif isinstance(e, ev.PermissionRequest):
+            parent = self._agent_card(e.agent) if self.card_sink is not None and e.agent != "lead" else None
+            if parent is not None:
+                self._set_card(replace(parent, activity=f"等待確認 {e.tool}"))
             self._line(f"? {self._prefix(e.agent)}{e.tool} 需要確認：{e.reason}", "yellow")
         elif isinstance(e, ev.PermissionDecision):
             if e.verdict == "deny" and e.source != "user":
@@ -867,6 +979,14 @@ class Renderer:
             self._line(f"· {self._prefix(e.agent)}{verb} {icon} #{e.task_id} {e.subject}{owner}", task_style)
             if self.console.is_terminal:
                 self.print_status(inline=True)
+        elif isinstance(e, ev.SubagentSpawned) and self.card_sink is not None:
+            self.end_stream()
+            self._card_seq += 1
+            card = AgentCard(f"agent{self._card_seq}", e.name, e.label or e.description, e.model, e.background)
+            self._agent_cards[e.name] = card.id
+            self._set_card(card)
+        elif isinstance(e, ev.SubagentFinished) and self.card_sink is not None and self._agent_card(e.name) is not None:
+            self._finish_agent_card(e)
         elif isinstance(e, ev.SubagentSpawned):
             self._line(f"· {self._prefix(e.agent)}派出子 agent {e.name}：{e.description}", "magenta")
         elif isinstance(e, ev.SubagentFinished):

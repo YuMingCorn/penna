@@ -14,6 +14,7 @@ from .theme import current_theme
 MAX_ROWS = 5            # 含 main；超過的列收成「+N」
 IDLE_COLLAPSE_OVER = 3  # 閒置 agent 超過這個數就收成一列
 INDENT = "  "
+POINTER = "❯ "
 GAP = 2                 # 左右兩塊之間至少留的空格
 SEP = " · "
 _GLYPH = {RUNNING: ("◯", ""), DONE: ("✓", "green"), FAILED: ("✗", "red"), STOPPED: ("✗", "yellow")}
@@ -65,12 +66,13 @@ def _stats(row: AgentRow, level: int) -> str:
     return SEP.join([parts[0], " ".join(tokens)])
 
 
-def _line(row: AgentRow, shells: int, name_w: int, width: int, level: int) -> tuple[Text, bool]:
-    """回傳（這一列, 靠左那塊是不是被截斷了）。"""
+def _line(row: AgentRow, shells: int, name_w: int, width: int, level: int,
+          selected: bool = False) -> tuple[Text, bool]:
+    """回傳（這一列, 靠左那塊是不是被截斷了）。selected：鍵盤選中的列，行首換成 ❯ 並整列加粗。"""
     theme = current_theme()
     glyph, style = ("●", "bold") if row.name == MAIN else _GLYPH.get(row.status, ("◯", ""))
     left = Text(no_wrap=True)
-    left.append(INDENT)
+    left.append(POINTER if selected else INDENT, style=f"bold {theme.accent}")
     left.append(glyph, style=style)
     left.append(" ")
     left.append(row.name, style="bold" if row.name == MAIN else "")
@@ -93,30 +95,43 @@ def _line(row: AgentRow, shells: int, name_w: int, width: int, level: int) -> tu
     pad = max(GAP, width - left.cell_len - right.cell_len)
     left.append(" " * pad)
     left.append_text(right)
+    if selected:
+        left.stylize("bold", 0, len(left.plain))
     return left, cut
 
 
-def agent_panel_lines(rows: Sequence[AgentRow], width: int, *, shells: Mapping[str, int] | None = None) -> list[Text]:
-    """rows 是 AgentRegistry.snapshot() 的結果（main 在最前）。只有 main 或沒有列時回傳 []（整個面板隱藏）。
-    shells：agent 名稱 → 它還在跑的背景 shell 數（可省略）。"""
+def _plan(rows: Sequence[AgentRow], shells: Mapping[str, int]) -> tuple[list[AgentRow], list[AgentRow], bool, int]:
+    """（顯示的列含 main, 被收成「N 個閒置 agent」的列, 有沒有收, 被 +N 擠掉的數量）。"""
     others = [r for r in rows if r.name != MAIN]
-    if not others:
-        return []
-    shells = shells or {}
     main = [r for r in rows if r.name == MAIN]
     idle = [r for r in others if _is_idle(r, shells.get(r.name, 0))]
     collapsed = len(idle) > IDLE_COLLAPSE_OVER
     shown_src = [r for r in others if not (collapsed and r in idle)]
     room = MAX_ROWS - len(main) - (1 if collapsed else 0)
     shown = main + shown_src[:max(0, room)]
-    hidden = len(shown_src) - max(0, room)
+    return shown, idle, collapsed, len(shown_src) - max(0, room)
+
+
+def selectable_rows(rows: Sequence[AgentRow], shells: Mapping[str, int] | None = None) -> list[AgentRow]:
+    """面板上看得到、鍵盤選得到的列（不含 main，也不含被收起來的）。"""
+    return [r for r in _plan(rows, shells or {})[0] if r.name != MAIN]
+
+
+def agent_panel_lines(rows: Sequence[AgentRow], width: int, *, shells: Mapping[str, int] | None = None,
+                      selected: str | None = None) -> list[Text]:
+    """rows 是 AgentRegistry.snapshot() 的結果（main 在最前）。只有 main 或沒有列時回傳 []（整個面板隱藏）。
+    shells：agent 名稱 → 它還在跑的背景 shell 數（可省略）。selected：鍵盤選中的 agent 名稱。"""
+    if not any(r.name != MAIN for r in rows):
+        return []
+    shells = shells or {}
+    shown, idle, collapsed, hidden = _plan(rows, shells)
     width = max(20, width)
 
     def build(level: int) -> tuple[list[Text], bool]:
         name_w = max((Text(r.name).cell_len for r in shown), default=0)
         out, cuts = [], False
         for r in shown:
-            line, cut = _line(r, shells.get(r.name, 0), name_w, width, level)
+            line, cut = _line(r, shells.get(r.name, 0), name_w, width, level, selected=r.name == selected)
             out.append(line)
             cuts = cuts or cut
         if collapsed:
@@ -130,4 +145,3 @@ def agent_panel_lines(rows: Sequence[AgentRow], width: int, *, shells: Mapping[s
         if not cut:
             return lines
     return build(LEVELS - 1)[0]
-

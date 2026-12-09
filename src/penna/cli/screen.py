@@ -80,12 +80,14 @@ HINTS: dict[Focus, tuple[tuple[str, str], ...]] = {
     Focus.COMPOSER: (("Enter", " 送出"), ("Alt+Enter", " 換行"), _SCROLL, ("Shift+Tab", " 模式"), ("?", " 快捷鍵")),
 }
 INTERRUPT_HINT = "Esc 中斷"
+PANEL_HINT = (("↑↓", " 選擇"), ("Enter", " 查看逐字稿"), ("x", " 停止／清除"), ("Esc", " 返回"))
 # ? 打開的快捷鍵說明（輸入框空白時）：兩欄排，再按 ? 或 Esc 關閉，打字也會關掉
 SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("Enter", "送出（執行中：排隊等待）"), ("Ctrl+Enter / Alt+S", "執行中：立即注入"), ("Alt+Enter / Ctrl+J", "換行（支援的終端機也可用 Shift+Enter）"),
     ("Esc", "關補全 · 中斷 · 按兩次清空"), ("Ctrl+C", "清空輸入 · 中斷 · 按兩次離開"),
     ("↑ / ↓", "歷史 · 取回排隊的訊息"), ("Ctrl+R", "搜尋歷史"),
-    ("Shift+Tab", "切換模式"), ("Ctrl+O", "展開/收合全部工具輸出"),
+    ("Shift+Tab", "切換模式"), ("Ctrl+O", "展開/收合全部工具輸出"), ("Ctrl+T", "顯示/隱藏任務清單"),
+    ("↓（輸入框空白）", "選 agent 面板：Enter 查看 · x 停止/清除 · Esc 返回"),
     ("/", "斜線指令"), ("@", "插入檔案路徑"),
     ("PgUp / PgDn", "捲動對話"), ("Ctrl+End", "回到底部"),
     ("Ctrl+X Ctrl+S", "中斷並送出排隊的訊息"), ("Ctrl+L", "重畫畫面"),
@@ -599,7 +601,14 @@ class FullScreen:
         self._ask_lock = asyncio.Lock()
         self._writes = 0
         self._status_cache: tuple[float, int, Fragments] = (-1e9, -1, [])
-        self.panel_fn: Callable[[int], list[Text]] | None = None    # agent 面板：寬度 → 各列；沒有列就整個隱藏
+        self.panel_fn: Callable[[int, str | None], list[Text]] | None = None    # agent 面板：（寬度, 選中的名稱）→ 各列；沒有列就整個隱藏
+        self.agents_fn: Callable[[], list[Any]] | None = None       # 面板上選得到的列（AgentRow）
+        self.agent_stop: Callable[[str], bool] | None = None
+        self.agent_clear: Callable[[str], None] | None = None
+        self.agent_log: Callable[[str], list[str]] | None = None
+        self.task_fn: Callable[[int], list[Text]] | None = None     # 任務清單：寬度 → 各列；沒有任務就整個隱藏
+        self.show_tasks = True                                      # Ctrl+T
+        self._agent_sel: str | None = None                          # 鍵盤選中的 agent 名稱；None＝焦點在輸入框
         self._panel_cache: tuple[int, int, Fragments] = (-1, -1, [])   # (秒, 寬度, 片段)
         self._status_drawn: Fragments | None = None
         self._last_write = -1e9
@@ -640,6 +649,8 @@ class FullScreen:
             DynamicContainer(lambda: self._panel_field[1] if self._panel_field is not None else _NO_FIELD),
             ConditionalContainer(Window(FormattedTextControl(self._activity_fragments), height=1),
                                  filter=Condition(self._activity_visible)),
+            ConditionalContainer(Window(FormattedTextControl(self._task_fragments), dont_extend_height=True),
+                                 filter=Condition(lambda: bool(self._task_fragments()))),
             Window(FormattedTextControl(self._rule_fragments), height=1, char="─", style=lambda: f"fg:{current_theme().rule}",
                    align=WindowAlign.RIGHT),
             ConditionalContainer(Window(FormattedTextControl(self._choice_fragments), dont_extend_height=True,
@@ -872,6 +883,79 @@ class FullScreen:
                 label, tail = cut_cells(label, width - get_cwidth(head)), ""
         return [(f"bold fg:{current_theme().accent}", head), ("", label), ("fg:#6b7280", tail)]
 
+    def _task_fragments(self) -> Fragments:
+        """任務清單（◼ ☐ ☒，最多 5 項）：spinner 下方、輸入框上方。Ctrl+T 收合；沒有任務就是空的。"""
+        if self.task_fn is None or not self.show_tasks:
+            return []
+        try:
+            lines = self.task_fn(max(1, self.transcript.width))
+        except (RuntimeError, ValueError, TypeError, OSError, AttributeError):
+            return []
+        frags: Fragments = []
+        for i, line in enumerate(lines):
+            if i:
+                frags.append(("", "\n"))
+            frags.extend(self._rich_fragments(line))
+        return frags
+
+    def _selectable(self) -> list[Any]:
+        if self.agents_fn is None:
+            return []
+        try:
+            return list(self.agents_fn())
+        except (RuntimeError, ValueError, TypeError, OSError, AttributeError):
+            return []
+
+    def _select(self, name: str | None) -> None:
+        self._agent_sel = name
+        self._panel_cache = (-1, -1, [])
+        self.app.invalidate()
+
+    def _move_sel(self, step: int) -> None:
+        names = [r.name for r in self._selectable()]
+        if not names:
+            self._select(None)
+            return
+        at = names.index(self._agent_sel) if self._agent_sel in names else 0
+        self._select(names[max(0, min(len(names) - 1, at + step))])
+
+    def _act_on_sel(self) -> None:
+        """x：執行中的 agent 停止；完成或失敗的列清掉。"""
+        rows = self._selectable()
+        row = next((r for r in rows if r.name == self._agent_sel), None)
+        if row is None:
+            self._select(None)
+            return
+        names = [r.name for r in rows]
+        if row.status == "running":
+            if row.stoppable and self.agent_stop is not None and self.agent_stop(row.name):
+                self.notice = f"已停止 {row.name}"
+            else:
+                self.notice = f"{row.name} 在前景執行，不能單獨停止（Esc 中斷整個請求）"
+            self._select(self._agent_sel)
+            return
+        if self.agent_clear is not None:
+            self.agent_clear(row.name)
+        rest = [n for n in names if n != row.name]
+        self._select(rest[min(names.index(row.name), len(rest) - 1)] if rest else None)
+
+    def _open_agent_transcript(self) -> None:
+        from .pager import PagerPanel
+
+        name = self._agent_sel
+        row = next((r for r in self._selectable() if r.name == name), None)
+        if name is None or row is None:
+            return
+        title = f"{name}（{row.description}）" if row.description else name
+
+        def status() -> str:
+            now = next((r for r in self._selectable() if r.name == name), None)
+            return "" if now is None else f"{now.status}{' · ' + now.activity if now.activity else ''}"
+
+        log = self.agent_log
+        pager = PagerPanel(title, lambda: log(name) if log is not None else [], status)
+        self.app.create_background_task(self.open_panel(pager))
+
     def _panel_fragments(self) -> Fragments:
         """agent 面板的片段，一秒才重算一次（沿用 spinner 的時脈，不另開計時器）。多行用 "\n" 片段分開。"""
         if self.panel_fn is None:
@@ -879,8 +963,10 @@ class FullScreen:
         second, width = int(time.monotonic()), max(1, self.transcript.width)
         at, w, frags = self._panel_cache
         if at != second or w != width:
+            if self._agent_sel is not None and self._agent_sel not in [r.name for r in self._selectable()]:
+                self._agent_sel = None              # 選中的列消失了（30 秒到期、被清掉）
             try:
-                lines = self.panel_fn(width)
+                lines = self.panel_fn(width, self._agent_sel)
             except (RuntimeError, ValueError, TypeError, OSError, AttributeError):
                 lines = []
             frags = []
@@ -899,6 +985,8 @@ class FullScreen:
                 was, busy = busy, self._busy()
                 if busy or was:
                     self._refresh_status(force=busy != was)
+                if self.panel is not None and getattr(self.panel, "live", False):
+                    self._request_frame()
                 if self._activity_visible():
                     self._spin += 1
                     self._request_frame()
@@ -1042,7 +1130,9 @@ class FullScreen:
         if self.notice:
             return [(f"bold fg:{t.highlight_fg}", f"  {self.notice}")]
         frags: Fragments = [("", "  ")]
-        for idx, (key, desc) in enumerate(HINTS[self.focus()]):
+        focus = self.focus()
+        hints = PANEL_HINT if self._agent_sel is not None and focus in _INTERRUPTIBLE else HINTS[focus]
+        for idx, (key, desc) in enumerate(hints):
             if idx:
                 frags.append(("fg:#475569", " · "))
             frags.append((f"fg:{t.highlight_fg}", key))
@@ -1319,6 +1409,45 @@ class FullScreen:
                 buf.auto_up(count=event.arg)
                 return
             buf.document = Document(self.collapse_known_pastes(line))
+
+        in_panel = composing & Condition(lambda: self._agent_sel is not None)
+        empty_box = Condition(lambda: not self.input_area.text)
+
+        @kb.add("down", filter=composing & empty_box & ~in_panel & Condition(lambda: bool(self._selectable())))
+        def _enter_panel(event):
+            self._select(self._selectable()[0].name)
+
+        @kb.add("up", filter=in_panel)
+        def _panel_up(event):
+            self._move_sel(-1)
+
+        @kb.add("down", filter=in_panel)
+        def _panel_down(event):
+            self._move_sel(1)
+
+        @kb.add("enter", filter=in_panel)
+        def _panel_open(event):
+            self._open_agent_transcript()
+
+        @kb.add("x", filter=in_panel)
+        def _panel_x(event):
+            self._act_on_sel()
+
+        @kb.add("escape", filter=in_panel)
+        def _panel_escape(event):
+            self._select(None)
+
+        @kb.add("<any>", filter=in_panel)
+        def _panel_other(event):
+            """面板選中時打其他字：回到輸入框，這個字照常打進去。"""
+            self._select(None)
+            if len(event.data) == 1 and event.data.isprintable():
+                self.input_area.buffer.insert_text(event.data)
+
+        @kb.add("c-t", filter=composing)
+        def _toggle_tasks(event):
+            self.show_tasks = not self.show_tasks
+            self.app.invalidate()
 
         @kb.add("up", filter=picking)
         def _up(event):

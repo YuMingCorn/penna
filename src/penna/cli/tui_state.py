@@ -49,7 +49,26 @@ class ThinkingCard:
     done: bool = False
 
 
-Card = ToolCard | ThinkingCard
+AgentState = Literal["running", "done", "failed", "stopped"]
+
+
+@dataclass(frozen=True)
+class AgentCard:
+    """逐字稿裡一個子 agent 的區塊：兩行標題＋狀態；它的工具卡收在 children，Ctrl+O 才展開。"""
+    id: str
+    name: str
+    description: str = ""
+    model: str = ""
+    background: bool = False
+    status: AgentState = "running"
+    activity: str = ""               # 例如「執行 Read」「等待確認 Bash」
+    summary: str = ""                # 結束後的「完成（12 次工具 · 34.5k tokens · 1m 3s）」括號內文字
+    label: str = ""                  # 結束狀態的字（完成、已中斷…）
+    result: str = ""                 # 結束時的報告預覽，展開才看得到
+    children: tuple[ToolCard, ...] = ()
+
+
+Card = ToolCard | ThinkingCard | AgentCard
 
 
 @dataclass(frozen=True)
@@ -80,9 +99,18 @@ def cancel_running(state: AppState) -> AppState:
     def running(c: Card) -> bool:
         return isinstance(c, ToolCard) and c.state == "running"
 
-    if not any(running(c) for c in state.cards):
+    def orphan(c: Card) -> bool:
+        return isinstance(c, AgentCard) and c.status == "running" and not c.background
+
+    def fix(c: Card) -> Card:
+        if isinstance(c, AgentCard) and orphan(c):     # 前景子 agent 被中斷：不會再有結束事件
+            kids = tuple(replace(k, state="canceled") if running(k) else k for k in c.children)
+            return replace(c, status="stopped", activity="", label="已中斷", children=kids)
+        return replace(c, state="canceled") if running(c) else c
+
+    if not any(running(c) or orphan(c) for c in state.cards):
         return state
-    return replace(state, cards=tuple(replace(c, state="canceled") if running(c) else c for c in state.cards))
+    return replace(state, cards=tuple(fix(c) for c in state.cards))
 
 
 class Focus(Enum):

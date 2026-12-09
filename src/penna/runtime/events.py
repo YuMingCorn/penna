@@ -219,6 +219,9 @@ class TaskChanged(Event):
 class SubagentSpawned(Event):
     name: str
     description: str
+    model: str = ""             # 子 agent 用的模型名（逐字稿區塊標題用）
+    background: bool = False
+    label: str = ""             # 不含「(background task_N)」的乾淨描述；空字串時用 description
 
 
 @dataclass(kw_only=True)

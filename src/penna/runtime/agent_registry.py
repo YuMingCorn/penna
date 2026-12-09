@@ -13,8 +13,17 @@ from . import events as ev
 from .usage import UsageTracker
 
 DONE_VISIBLE_S = 30.0
+LOG_LIMIT = 400                 # 每個 agent 最多留這麼多行逐字稿（Enter 全螢幕看）
 RUNNING, DONE, FAILED, STOPPED = "running", "done", "failed", "stopped"
 MAIN = "main"
+
+
+def _args_summary(args: dict[str, Any]) -> str:
+    if not args:
+        return ""
+    val = next(iter(args.values())) if len(args) == 1 else ", ".join(f"{k}={v!r}" for k, v in args.items())
+    text = str(val).replace("\n", "\\n")
+    return text if len(text) <= 120 else text[:119] + "…"
 
 
 @dataclass(eq=False)
@@ -31,6 +40,7 @@ class AgentEntry:
     activity: str = ""            # 例如「執行 Read」
     usage: UsageTracker | None = field(default=None, repr=False)
     stop: Callable[[], bool] | None = field(default=None, repr=False)
+    log: list[str] = field(default_factory=list, repr=False)    # 逐字稿：工具呼叫、結果第一行、最後報告
 
 
 @dataclass(frozen=True)
@@ -79,8 +89,28 @@ class AgentRegistry:
             return
         if isinstance(e, ev.ToolCall):
             entry.activity = f"執行 {e.name}"
+            self._log(entry, f"● {e.name}({_args_summary(e.args)})")
+        elif isinstance(e, ev.ToolResult):
+            first = next((ln for ln in e.content.strip().splitlines() if ln.strip()), "(no output)")
+            self._log(entry, f"  ⎿ {'✗ ' if e.is_error else ''}{first[:160]}")
         elif isinstance(e, ev.TurnStart):
             entry.activity = ""
+
+    @staticmethod
+    def _log(entry: AgentEntry, line: str) -> None:
+        entry.log.append(line)
+        if len(entry.log) > LOG_LIMIT:
+            del entry.log[:len(entry.log) - LOG_LIMIT]
+
+    def note(self, name: str, text: str) -> None:
+        """在逐字稿尾端加一行（例如最後報告）；結束後也可以加。"""
+        entry = self._entries.get(name)
+        if entry is not None:
+            self._log(entry, text)
+
+    def transcript(self, name: str) -> list[str]:
+        entry = self._entries.get(name)
+        return list(entry.log) if entry is not None else []
 
     def finish(self, name: str, status: str) -> None:
         entry = self._entries.get(name)

@@ -229,6 +229,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
                     handed = runner.reassign(child.scope.task_owner, rec.owner)
                     stopped = jobs.kill_owned_by(child.scope.name)
                 text, stop, turns, final = _report(name, done, _with_stopped_jobs(_with_handover(note, handed), stopped))
+                registry.note(name, f"■ 結束（{stop}）：{final[:300]}")
                 tctx.send(ev.SubagentFinished(name=name, stop_reason=stop, turns=turns, result_preview=final[:200],
                                               description=desc, background=True, stopped_jobs=list(stopped), **m))
                 text += "\n" + _footer(name, stop, turns, m)
@@ -248,7 +249,8 @@ def agent_tool(max_turns: int = 50) -> Tool:
             entry.stop = lambda: runner.kill(rec.id)
             wal.log("subagent_started", name=name, tool_call_id=tctx.tool_call_id, mode=mode, background=True,
                     session=child.scope.session.id)
-            tctx.send(ev.SubagentSpawned(name=name, description=f"{desc} (background {rec.id})"))
+            tctx.send(ev.SubagentSpawned(name=name, description=f"{desc} (background {rec.id})",
+                                            model=model_name, background=True, label=desc))
             lines = [f"[subagent {name} started in background: task_id={rec.id}, state={rec.state}]"]
             if note:
                 lines.append(f"[note: {note}]")
@@ -261,7 +263,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
             return ToolOutput("\n".join(lines))
 
         async with scope.subagent_slots:
-            tctx.send(ev.SubagentSpawned(name=name, description=desc))
+            tctx.send(ev.SubagentSpawned(name=name, description=desc, model=model_name, label=desc))
             wal.log("subagent_started", name=name, tool_call_id=tctx.tool_call_id, mode=mode, background=False,
                     session=child.scope.session.id)
             registry.start(name, description=desc, model=model_name, usage=child.scope.usage)
@@ -287,6 +289,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
                 handed = runner.reassign(child.scope.task_owner, scope.task_owner)
                 stopped = jobs.kill_owned_by(child.scope.name)
         text, stop, turns, final = _report(name, done, _with_stopped_jobs(_with_handover(note, handed), stopped))
+        registry.note(name, f"■ 結束（{stop}）：{final[:300]}")
         tctx.send(ev.SubagentFinished(name=name, stop_reason=stop, turns=turns, result_preview=final[:200],
                                       description=desc, stopped_jobs=list(stopped), **m))
         return ToolOutput(f"{text}\n{_footer(name, stop, turns, m)}", stop != "end_turn")
