@@ -15,7 +15,7 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from penna.context.compact import clear_old_tool_outputs, select_recent_tail
-from penna.context.memory import INDEX_NAME, MemoryLayout, sync_index
+from penna.context.memory import INDEX_NAME, FileMemoryStore, sync_index
 from penna.context.session import INTERRUPTED
 from penna.runtime import events as ev
 from penna.runtime.executor import StreamingToolExecutor
@@ -72,10 +72,10 @@ def test_prop_sync_index_idempotent_with_long_memory_names(name: str) -> None:
             f"---\nname: {name}\ndescription: short\ntype: project\n---\nbody\n",
             encoding="utf-8",
         )
-        layout = MemoryLayout(enabled=True, dir=mem_dir, source="default")
-        sync_index(layout)
+        store = FileMemoryStore(mem_dir)
+        sync_index(store)
         first = (mem_dir / INDEX_NAME).read_bytes()
-        sync_index(layout)
+        sync_index(store)
         second = (mem_dir / INDEX_NAME).read_bytes()
         assert second == first
 

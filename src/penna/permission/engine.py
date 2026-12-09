@@ -8,13 +8,14 @@ import shlex
 import socket
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Callable, Literal, NamedTuple, Protocol
 
 from ..context.config import PROJECT_DIR_NAME, USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, user_config_dir
-from ..context.memory import MemoryLayout, PathTraversalError, memory_target
+from ..context.memory import FileMemoryStore, PathTraversalError, memory_target
 from ..context.project import guard_root, user_home
 from ..context.settings import add_local_allow
 from ..tools.base import Tool, is_secret_env_name
@@ -758,7 +759,7 @@ class PermissionEngine:
     classifier: "Classifier | None" = None
     classifier_fail_limit: int = 2
     classifier_retry_after: float = 60.0
-    memory_layout: MemoryLayout | None = None
+    memory_stores: Sequence[FileMemoryStore] = ()      # 空的＝記憶關閉，沒有記憶資料夾的免詢問通道
     _classifier_failures: int = field(default=0, repr=False)
     _classifier_paused_until: float = field(default=0.0, repr=False)
     _clock: "Callable[[], float]" = field(default=time.monotonic, repr=False)
@@ -885,35 +886,34 @@ class PermissionEngine:
             return False
         return bool(parts) and _norm_part(parts[0]) == USER_CONFIG_DIR_NAME
 
-    def _memory_root_trusted(self, at: CheckScope, layout: MemoryLayout) -> bool:
-        if layout.source == "default":
+    def _memory_root_trusted(self, at: CheckScope, store: FileMemoryStore) -> bool:
+        if store.source == "default":
             return True
-        root = at.resolved(Path(os.path.abspath(layout.dir)))
+        root = at.resolved(Path(os.path.abspath(store.root)))
         if self._protected_path(at, root):
             return False
         guarded_dirs = [d for d in (user_home(), _user_config_dir_or_none()) if d is not None]
         return not any(at.resolved(guarded).is_relative_to(root) for guarded in guarded_dirs)
 
     def _memory_decision(self, at: CheckScope, tool: Tool, args: dict) -> Decision | None:
-        top = self.memory_layout
-        if (top is None or not top.enabled or tool.kind not in ("read", "edit")
+        if (not self.memory_stores or tool.kind not in ("read", "edit")
                 or not tool.path_arg or self._read_source(tool, args) is not None):
             return None
         raw = args.get(tool.path_arg)
         if not isinstance(raw, str) or not raw.strip():
             return None
-        for layout in top.scopes():
-            if (decision := self._scope_memory_decision(at, tool, args, layout, raw)) is not None:
+        for store in self.memory_stores:
+            if (decision := self._scope_memory_decision(at, tool, args, store, raw)) is not None:
                 return decision
         return None
 
-    def _scope_memory_decision(self, at: CheckScope, tool: Tool, args: dict, layout: MemoryLayout,
+    def _scope_memory_decision(self, at: CheckScope, tool: Tool, args: dict, store: FileMemoryStore,
                                raw: str) -> Decision | None:
         """一層記憶資料夾（專案層或使用者層）各自判斷：資料夾本身要受信任，路徑要在資料夾裡，受保護的檔案與金鑰檔不放行。"""
-        if not self._memory_root_trusted(at, layout):
+        if not self._memory_root_trusted(at, store):
             return None
         try:
-            target = memory_target(raw, at.workdir, layout)
+            target = memory_target(raw, at.workdir, store.root)
         except PathTraversalError as e:
             return Decision("deny", f"記憶資料夾的路徑不合格：{e}", "memory")
         if target is None:
@@ -921,12 +921,12 @@ class PermissionEngine:
         if tool.kind == "read" and _search_args_have_parent_segment(args):
             return None
         try:
-            parts = [_norm_part(p) for p in target.relative_to(Path(os.path.abspath(layout.dir))).parts]
+            parts = [_norm_part(p) for p in target.relative_to(Path(os.path.abspath(store.root))).parts]
         except ValueError:
             return None
         if _protected_parts(parts) or _is_key_file(parts) or (parts and is_secret_env_name(parts[-1])):
             return None
-        if layout.scope == "user" and tool.kind == "edit":
+        if store.scope == "user" and tool.kind == "edit":
             # 使用者層每個專案都會載入：一次寫入（可能被不受信任的輸入引導）會跟到所有專案，所以每次都問
             return Decision("ask", "寫入使用者層記憶：每個專案都會載入這份記憶", "memory")
         return Decision("allow", "自動記憶資料夾", "memory")

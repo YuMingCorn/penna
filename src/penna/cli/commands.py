@@ -1531,12 +1531,11 @@ def cmd_context(app: App, args: str) -> Result | None:
     if skill_rows:
         parts.append(section(c, f"Skill（{len(skill_rows)} 個，只送名稱與說明）",
                              data_table(["名稱", "說明"], skill_rows, align="left")))
-    layout = p.memory_layout
-    if layout is not None and layout.enabled:
+    if p.memory_stores:
         counts = {"user": sum(m.scope == "user" for m in p.memories)}
         counts["project"] = len(p.memories) - counts["user"]
-        mem_rows = [[scope.scope, scope.source, f"{counts[scope.scope]} 個主題", _short(scope.dir, agent.scope.workdir)]
-                    for scope in layout.scopes()]
+        mem_rows = [[store.scope, store.source, f"{counts[store.scope]} 個主題", _short(store.root, agent.scope.workdir)]
+                    for store in p.memory_stores]
         parts.append(section(c, "記憶", data_table(["層", "來源", "主題數", "資料夾"], mem_rows, align="left")))
     parts.append(section(c, "Hook", kv_table([("已載入", f"{agent.services.hooks.count()} 個（/hooks 查看）")])))
 

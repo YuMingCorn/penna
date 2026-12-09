@@ -132,13 +132,12 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
     自動記憶關閉或 agent.config.memory_select 是 false 時整段略過：模型看系統提示裡的記憶索引，要全文自己讀。
     每次請求開始時重新掃描標題：模型上一輪可能剛用 Write 存了新的記憶。"""
     project = agent.services.project
-    layout = getattr(project, "memory_layout", None)
-    if not agent.config.memory_select or project is None or (layout is not None and not layout.enabled):
+    if not agent.config.memory_select or project is None or not project.memory_stores:
         return "", []
     headers = await asyncio.to_thread(project.rescan_memories)
     if not headers or not prompt.strip():
         return "", []
-    from ..context.memory import render_selected_memories, select_relevant_memories
+    from ..context.memory import display_path, render_selected_memories, select_relevant_memories
     pool = agent.services.model_pool
     model = pool.failover(pool.for_role("classifier"), role="classifier") if pool is not None else None
     selection = await select_relevant_memories(list(headers), prompt,
@@ -147,11 +146,13 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
     picked, method = selection.headers, selection.method
     if not picked or method == "none":
         return "", []
-    block = render_selected_memories(picked, layout)
+    by_scope = {s.scope: s for s in project.memory_stores}
+    block = render_selected_memories(picked, project.memory_stores)
     if not block:
         return "", []
     agent.scope.usage.count("memories_selected", len(picked))
-    memories = [{"scope": m.scope, "slug": m.rel, "name": m.name, "path": str(m.path)} for m in picked]
+    memories = [{"scope": m.scope, "slug": m.rel, "name": m.name, "path": display_path(by_scope[m.scope], m.rel)}
+                for m in picked]
     return block, [ev.MemorySelected(memories=memories, candidates=len(headers), method=method)]
 
 

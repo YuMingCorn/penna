@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from penna.context.memory import resolve_layout
+from penna.context.memory import resolve_stores
 from penna.context.project import ProjectContext
 
 from tests.agent_factory import make_agent
@@ -21,7 +21,7 @@ NEW_LINE = "- [new](new.md) — 剛存下來的記憶"
 @pytest.fixture(autouse=True)
 def _no_index_sync(monkeypatch):
     """這裡驗的是系統提示何時重建；索引行指向的主題檔不存在，關掉 sync_index，索引照測試寫的內容顯示。"""
-    monkeypatch.setattr("penna.context.project.sync_index", lambda layout: None)   # 換掉 project 匯入的那一份
+    monkeypatch.setattr("penna.context.project.sync_index", lambda store: None)   # 換掉 project 匯入的那一份
 
 
 def _tree(tmp_path: Path) -> tuple[Path, Path, Path]:
@@ -29,7 +29,7 @@ def _tree(tmp_path: Path) -> tuple[Path, Path, Path]:
     home = tmp_path / "home"
     repo = home / "repo"
     repo.mkdir(parents=True)
-    memory = resolve_layout(repo).dir
+    memory = resolve_stores(repo)[0].root
     memory.mkdir(parents=True)
     index = memory / "MEMORY.md"
     index.write_text(OLD_LINE, encoding="utf-8")

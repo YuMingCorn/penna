@@ -15,7 +15,7 @@ from rich.console import Console
 from penna.cli.app import run_once
 from penna.cli.commands import dispatch
 from penna.cli.render import Renderer
-from penna.context.memory import resolve_layout
+from penna.context.memory import resolve_stores
 from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.model.pool import ModelPool
@@ -35,7 +35,7 @@ BILLING = ("billing", "invoice and refund rules", "refunds need approval")
 
 
 def _memory(work: Path, slug: str, description: str, body: str) -> Path:
-    return write_md(resolve_layout(work).dir / f"project_{slug}.md", body, name=slug, description=description,
+    return write_md(resolve_stores(work)[0].root / f"project_{slug}.md", body, name=slug, description=description,
                     type="project")
 
 

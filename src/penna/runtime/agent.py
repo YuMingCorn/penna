@@ -392,7 +392,7 @@ class Agent:
         from ..tools.project import skill_tool
         self.services.project = project
         self.refresh_system_prompt()
-        self.services.permissions.memory_layout = project.memory_layout
+        self.services.permissions.memory_stores = project.memory_stores
         self.scope.tools.add(skill_tool(project))
 
     def enable_subagents(self, max_turns: int = 50) -> None:

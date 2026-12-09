@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from penna.context.memory import resolve_layout, scan_headers
+from penna.context.memory import resolve_stores
 from penna.context.project import ProjectContext, guard_root
 from penna.utils.gitroot import git_repo_root
 from penna.tools import default_tools
@@ -131,7 +131,7 @@ def test_a_real_git_worktree_shares_the_main_repo_root(tmp_path):
 # ---- 記憶資料夾跟著 repo 根 --------------------------------------------------
 
 def _dir(workdir: Path, tmp_path: Path) -> Path:
-    return resolve_layout(workdir, config_dir=tmp_path / "cfg").dir
+    return resolve_stores(workdir, config_dir=tmp_path / "cfg")[0].root
 
 
 def test_the_memory_dir_is_one_per_repo_whatever_subfolder_penna_starts_in(tmp_path):
@@ -149,14 +149,14 @@ def test_different_repos_get_different_memory_dirs(tmp_path):
 
 def test_a_git_file_worktree_shares_the_main_repo_memory(tmp_path):
     main, home = _repo(tmp_path, "main"), tmp_path / "home"
-    write_md(resolve_layout(main, config_dir=tmp_path / "cfg").dir / "feedback_shared.md", name="shared",
+    write_md(resolve_stores(main, config_dir=tmp_path / "cfg")[0].root / "feedback_shared.md", name="shared",
              description="the project uses uv", type="feedback")
     wt = _linked_worktree(main, main / ".penna" / "worktrees" / "task-3", relative=True)
     assert _dir(wt, tmp_path) == _dir(main, tmp_path)
     sub = wt / "pkg"
     sub.mkdir()
     assert _dir(sub, tmp_path) == _dir(main, tmp_path)
-    assert [h.rel for h in scan_headers(resolve_layout(sub, config_dir=tmp_path / "cfg"))] == ["feedback_shared.md"]
+    assert [h.rel for h in resolve_stores(sub, config_dir=tmp_path / "cfg")[0].headers()] == ["feedback_shared.md"]
     assert not (wt / ".penna" / "memory").exists()                           # worktree 自己沒有另一份
 
 
@@ -172,9 +172,9 @@ def test_project_context_loads_the_layout_of_the_repo_root_from_a_subfolder(tmp_
     root, home = _repo(tmp_path), tmp_path / "home"
     sub = root / "service"
     sub.mkdir()
-    write_md(resolve_layout(root).dir / "project_deploy.md", name="deploy", description="run make deploy", type="project")
+    write_md(resolve_stores(root)[0].root / "project_deploy.md", name="deploy", description="run make deploy", type="project")
     ctx = ProjectContext.load(sub, home)
-    assert [h.rel for h in ctx.memories] == ["project_deploy.md"] and ctx.memory_layout.dir == resolve_layout(root).dir
+    assert [h.rel for h in ctx.memories] == ["project_deploy.md"] and ctx.memory_stores[0].root == resolve_stores(root)[0].root
 
 
 def test_guard_root_is_the_repo_root_except_at_the_workdir_or_the_home_folder(tmp_path):

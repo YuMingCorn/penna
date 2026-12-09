@@ -42,8 +42,7 @@ async def main() -> None:
     from penna.context import memory as mem  # noqa: E402
 
     root = CORPUS / "memories"
-    layout = mem.MemoryLayout(enabled=True, dir=root, source="env")
-    headers = mem.scan_headers(layout)
+    headers = mem.FileMemoryStore(root, "project", "env").headers()
     queries = [json.loads(line) for line in (CORPUS / "queries.jsonl").read_text(encoding="utf-8").splitlines()
                if line.strip()]
     queries = [q for q in queries if a.split == "all" or q["split"] == a.split]

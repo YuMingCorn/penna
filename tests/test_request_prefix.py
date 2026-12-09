@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from penna.context.memory import resolve_layout
+from penna.context.memory import resolve_stores
 from penna.context.project import ProjectContext
 from penna.model.client import OpenAIModel
 from penna.runtime.loop import query
@@ -30,7 +30,7 @@ MEMORY_LINE = "[t](t.md)"
 def _project_tree(tmp_path: Path) -> tuple[Path, Path]:
     home = tmp_path / "home"
     repo = home / "repo"
-    memory = resolve_layout(repo).dir
+    memory = resolve_stores(repo)[0].root
     memory.mkdir(parents=True)
     (repo / ".penna" / "skills" / "deploy").mkdir(parents=True)
     (repo / "AGENTS.md").write_text(AGENTS_TEXT, encoding="utf-8")

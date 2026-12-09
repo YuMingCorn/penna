@@ -10,8 +10,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 from ..utils.gitroot import git_repo_root
 from .config import PROJECT_DIR_NAME, penna_home, project_dir
 from .frontmatter import parse_simple_frontmatter, strip_frontmatter
-from .memory import (MemoryHeader, MemoryLayout, load_index, memory_prompt_section, resolve_layout, scan_all_headers,
-                     sync_index)
+from .memory import FileMemoryStore, MemoryHeader, memory_prompt_section, merge_headers, resolve_stores, sync_index
 
 if TYPE_CHECKING:
     from .skill_usage import SkillUse
@@ -309,24 +308,24 @@ class ProjectContext:
     memories: list["MemoryHeader"] = field(default_factory=list)
     skill_paths: tuple[Path, ...] = ()
     stamp: tuple[tuple[str, ...], tuple[tuple[str, int, int], ...]] = ((), ())
-    memory_layout: "MemoryLayout | None" = None
+    memory_stores: Sequence[FileMemoryStore] = ()      # 空的＝記憶關閉
 
     @classmethod
     def load(cls, workdir: Path, home: Path | None = None, max_instruction_chars: int = 12_000,
-             skill_paths: Iterable[Path | str] = (), memory_layout: "MemoryLayout | None" = None) -> "ProjectContext":
+             skill_paths: Iterable[Path | str] = (), memory_stores: Sequence[FileMemoryStore] | None = None) -> "ProjectContext":
         workdir, home = Path(workdir).resolve(), ((safe_resolve(home) or Path(home)) if home is not None else None)
         extra = tuple(Path(p).expanduser() for p in skill_paths)
         skills, errors = discover_skills(workdir, home, extra)
-        layout = memory_layout or resolve_layout(workdir)
+        stores = resolve_stores(workdir) if memory_stores is None else memory_stores     # 沒給就用預設位置；給 [] 是關閉
         ctx = cls(workdir, home, max_instruction_chars, load_instructions(workdir, home), skills, errors,
-                  scan_all_headers(layout), extra, memory_layout=layout)
+                  merge_headers(stores), extra, memory_stores=stores)
         ctx.stamp = ctx.source_stamp()
         return ctx
 
     def reloaded(self, skill_paths: Iterable[Path | str] | None = None) -> "ProjectContext":
         """重新讀一次；skill_paths 有給就換成新的額外 Skill 位置（設定檔的 skillPaths 改了）。"""
         paths = self.skill_paths if skill_paths is None else skill_paths
-        return ProjectContext.load(self.workdir, self.home, self.max_instruction_chars, paths, self.memory_layout)
+        return ProjectContext.load(self.workdir, self.home, self.max_instruction_chars, paths, self.memory_stores)
 
     def source_stamp(self, skill_paths: Iterable[Path | str] | None = None
                      ) -> tuple[tuple[str, ...], tuple[tuple[str, int, int], ...]]:
@@ -370,8 +369,7 @@ class ProjectContext:
         return read_totals(self.skill_usage_file(source))
 
     def rescan_memories(self) -> list["MemoryHeader"]:
-        if self.memory_layout is not None:
-            self.memories = scan_all_headers(self.memory_layout)
+        self.memories = merge_headers(self.memory_stores)
         return self.memories
 
     def section_texts(self, tool_names: Iterable[str] | None = None) -> list[Block]:
@@ -384,13 +382,10 @@ class ProjectContext:
         skills = render_skills(self.skills, tool_names=names)
         if skills:
             out.append(Block(f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
-        layout = self.memory_layout
-        if layout is not None and layout.enabled:
-            for scope in layout.scopes():
-                sync_index(scope)
-            user = layout.user if layout.user is not None and layout.user.enabled else None
-            out.append(Block("記憶", memory_prompt_section(layout, load_index(layout),
-                                                          load_index(user) if user is not None else "")))
+        if self.memory_stores:
+            for store in self.memory_stores:
+                sync_index(store)
+            out.append(Block("記憶", memory_prompt_section(self.memory_stores)))
         return out
 
     def instruction_sizes(self) -> list[tuple[str, str]]:

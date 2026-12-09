@@ -307,10 +307,10 @@ def replies(reply: str) -> Decide:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", FAILURES)
 async def test_memory_selection_in_the_agent_loop_picks_on_the_fallback_node(tmp_path, failure):
-    from penna.context.memory import resolve_layout
+    from penna.context.memory import resolve_stores
     from penna.context.project import ProjectContext
 
-    memory = resolve_layout(tmp_path).dir
+    memory = resolve_stores(tmp_path)[0].root
     memory.mkdir(parents=True)
     (memory / "project_deploy.md").write_text("---\nname: deploy\ndescription: how to deploy the api server\n"
                                               "type: project\n---\n\nrun make deploy-staging\n", encoding="utf-8")

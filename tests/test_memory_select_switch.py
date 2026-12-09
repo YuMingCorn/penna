@@ -18,7 +18,7 @@ from rich.console import Console
 from penna.cli.app import build
 from penna.cli.args import parse_args
 from penna.context.config import PROFILE_REGISTRY, Config
-from penna.context.memory import resolve_layout
+from penna.context.memory import resolve_stores
 from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.model.pool import ModelPool
@@ -49,7 +49,7 @@ class CountingModel:
 
 
 def _memory(work: Path, slug: str, description: str, body: str) -> None:
-    d = resolve_layout(work).dir
+    d = resolve_stores(work)[0].root
     write_md(d / f"project_{slug}.md", body, name=slug, description=description, type="project")
     with (d / "MEMORY.md").open("a", encoding="utf-8") as f:
         f.write(f"- [{slug}](project_{slug}.md) — {description}\n")

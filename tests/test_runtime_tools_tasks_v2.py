@@ -17,7 +17,7 @@ from penna.cli.app import build
 from penna.cli.args import parse_args
 from penna.cli.render import Renderer
 from penna.context.compact import CompactionConfig
-from penna.context.memory import MemoryHeader
+from penna.context.memory import FileMemoryStore
 from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.model.client import REPETITION_ABORT, OpenAIModel
@@ -655,22 +655,23 @@ async def test_two_same_named_agents_keep_separate_task_queues(tmp_path):
 
 # ---- 記憶挑選 ---------------------------------------------------------------------
 
-def _deploy_header(tmp_path):
-    path = tmp_path / "project_deploy.md"
-    path.write_text("---\nname: deploy steps\ndescription: how to deploy the api server\ntype: project\n---\n\n"
-                    "run make deploy\n", encoding="utf-8")
-    return MemoryHeader(rel="project_deploy.md", path=path, name="deploy steps", description="how to deploy the api server",
-                        type="project", mtime=path.stat().st_mtime)
+def _deploy_store(tmp_path):
+    folder = tmp_path / "memory"
+    folder.mkdir()
+    (folder / "project_deploy.md").write_text(
+        "---\nname: deploy steps\ndescription: how to deploy the api server\ntype: project\n---\n\nrun make deploy\n",
+        encoding="utf-8")
+    return FileMemoryStore(folder)
 
 
 @pytest.mark.asyncio
 async def test_memory_selection_runs_only_when_memories_exist(tmp_path):
-    mem = _deploy_header(tmp_path)
+    store = _deploy_store(tmp_path)
     ctx, s = make(tmp_path, FakeModel(text("ok"), text("ok")))
     await collect(query("how do I deploy the api server?", ctx))
     assert "memories_selected" not in ctx.scope.usage.telemetry                        # 沒有記憶：不挑選
 
-    ctx.services.project = ProjectContext(workdir=tmp_path, home=tmp_path, memories=[mem])
+    ctx.services.project = ProjectContext(workdir=tmp_path, home=tmp_path, memory_stores=[store])
     await collect(query("how do I deploy the api server?", ctx))
     assert ctx.scope.usage.telemetry["memories_selected"] == 1
     assert "<selected-memories>" in [m for m in s.messages if m["role"] == "user"][-1]["content"]
@@ -950,9 +951,9 @@ async def test_default_prompt_hook_runner_uses_classifier_node_and_counts_usage(
 
 @pytest.mark.asyncio
 async def test_unrelated_prompts_skip_memories_and_related_ones_inject_them(tmp_path):
-    mem = _deploy_header(tmp_path)
+    store = _deploy_store(tmp_path)
     ctx, s = make(tmp_path, FakeModel(text("ok"), text("ok")))
-    ctx.services.project = ProjectContext(workdir=tmp_path, home=tmp_path, memories=[mem])
+    ctx.services.project = ProjectContext(workdir=tmp_path, home=tmp_path, memory_stores=[store])
     await collect(query("zebra crossing", ctx))
     assert "<selected-memories>" not in s.messages[0]["content"]
     await collect(query("how do I deploy the api server?", ctx))

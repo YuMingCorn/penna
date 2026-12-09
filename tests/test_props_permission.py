@@ -13,7 +13,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
-from penna.context.memory import MemoryLayout
+from penna.context.memory import FileMemoryStore
 from penna.permission.bash_policy import bash_outside_paths, is_read_only_bash
 from penna.permission.engine import MODES
 from penna.permission.rules import parse_rule
@@ -385,7 +385,7 @@ TestRememberAnswers = RememberAnswers.TestCase
 
 MEMORY_DIR = WD / "mem" / "projects" / "p" / "memory"
 MEMORY_DIR.mkdir(parents=True)
-LAYOUT = MemoryLayout(enabled=True, dir=MEMORY_DIR, source="default")
+STORE = FileMemoryStore(MEMORY_DIR)
 TOPIC = str(MEMORY_DIR / "feedback_x.md")
 PATH_PIECES = ["..", "a", "*.md", "x..y", "...", ".", "~", "**", "b.txt"]
 path_like = st.builds(lambda pieces, sep: sep.join(pieces), st.lists(st.sampled_from(PATH_PIECES), min_size=1, max_size=4),
@@ -397,16 +397,16 @@ def climbs_out(*values: str) -> bool:
     return any(seg == ".." for value in values for seg in value.replace("\\", "/").split("/"))
 
 
-def memory_verdict(layout, tool: str, args: dict, mode: str = "default") -> str:
+def memory_verdict(store, tool: str, args: dict, mode: str = "default") -> str:
     with mock.patch.dict(os.environ, {"PENNA_HOME": str(WD / "mem" / "hidden")}):
-        return scoped_engine(WORK, mode, memory_layout=layout).check(TOOLS.get(tool), args).verdict
+        return scoped_engine(WORK, mode, memory_stores=[store]).check(TOOLS.get(tool), args).verdict
 
 
 @PROPS
 @given(file_content, file_content, st.sampled_from(["default", "acceptEdits", "auto"]))
 def test_file_content_never_changes_whether_a_memory_write_needs_no_prompt(content, old, mode):
-    assert memory_verdict(LAYOUT, "Write", {"file_path": TOPIC, "content": content}, mode) == "allow"
-    assert memory_verdict(LAYOUT, "Edit", {"file_path": TOPIC, "old_string": old, "new_string": content}, mode) == "allow"
+    assert memory_verdict(STORE, "Write", {"file_path": TOPIC, "content": content}, mode) == "allow"
+    assert memory_verdict(STORE, "Edit", {"file_path": TOPIC, "old_string": old, "new_string": content}, mode) == "allow"
 
 
 @PROPS
@@ -417,7 +417,7 @@ def test_a_search_pattern_that_climbs_out_of_the_memory_folder_loses_the_prompt_
     if tool == "Grep":
         args["glob"] = glob
         values.append(glob)
-    assert memory_verdict(LAYOUT, tool, args, mode) == ("ask" if climbs_out(*values) else "allow")
+    assert memory_verdict(STORE, tool, args, mode) == ("ask" if climbs_out(*values) else "allow")
 
 
 UNTRUSTED_ROOTS = [".penna/mem", ".git/mem", "sub/.git/mem", ".penna"]
@@ -429,15 +429,15 @@ BAD_TAILS = ["x.md", "sub/../x.md", "..", "../x.md", "a/b/../../x.md", "x.md:str
        st.sampled_from(["default", "acceptEdits", "auto"]))
 def test_a_custom_memory_root_in_a_protected_place_neither_allows_nor_denies_anything(root, tail, tool, mode):
     folder = WORK / root
-    layout = MemoryLayout(enabled=True, dir=folder, source="env")
+    store = FileMemoryStore(folder, source="env")
     path = str(folder) + os.sep + tail.replace("/", os.sep)
     args = {"Write": {"file_path": path, "content": "x"}, "Read": {"file_path": path},
             "Edit": {"file_path": path, "old_string": "a", "new_string": "b"}}[tool]
     with mock.patch.dict(os.environ, {"PENNA_HOME": str(WD / "mem" / "hidden")}):
-        with_layout = scoped_engine(WORK, mode, memory_layout=layout).check(TOOLS.get(tool), args)
+        with_store = scoped_engine(WORK, mode, memory_stores=[store]).check(TOOLS.get(tool), args)
         without = scoped_engine(WORK, mode).check(TOOLS.get(tool), args)
-    assert (with_layout.verdict, with_layout.source) == (without.verdict, without.source)
-    assert with_layout.source != "memory"
+    assert (with_store.verdict, with_store.source) == (without.verdict, without.source)
+    assert with_store.source != "memory"
 
 
 

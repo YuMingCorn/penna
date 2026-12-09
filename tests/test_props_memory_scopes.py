@@ -11,8 +11,8 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from penna.config.defaults import int_constant
-from penna.context.memory import (INDEX_NAME, MemoryLayout, PathTraversalError, memory_target, resolve_layout,
-                                  scan_all_headers, sync_index)
+from penna.context.memory import (INDEX_NAME, FileMemoryStore, PathTraversalError, memory_target, merge_headers,
+                                  resolve_stores, sync_index)
 from penna.tools import default_tools
 
 from .agent_factory import scoped_engine
@@ -27,10 +27,9 @@ FILES = st.dictionaries(NAMES, st.tuples(st.text(alphabet="abc xyz", min_size=1,
 LINK = re.compile(r"\]\(([^)]*)\)")
 
 
-def _layouts(tmp: str) -> MemoryLayout:
-    layout = resolve_layout(tmp, env={}, config_dir=Path(tmp) / "cfg")
-    assert layout.user is not None
-    return layout
+def _stores(tmp: str) -> tuple[FileMemoryStore, FileMemoryStore]:
+    project, user = resolve_stores(tmp, env={}, config_dir=Path(tmp) / "cfg")
+    return project, user
 
 
 def _fill(folder: Path, files: dict[str, tuple[str, int]]) -> None:
@@ -44,21 +43,21 @@ def _fill(folder: Path, files: dict[str, tuple[str, int]]) -> None:
 def test_each_index_lists_exactly_its_own_topic_files_keeps_hand_written_lines_and_stays_put_when_synced_again(
         project, user, hand):
     with tempfile.TemporaryDirectory() as tmp:
-        layout = _layouts(tmp)
-        for scope, files in ((layout, project), (layout.user, user)):
-            scope.dir.mkdir(parents=True)
-            _fill(scope.dir, files)
-            (scope.dir / INDEX_NAME).write_text(f"# Notes\n{hand.strip()}\n", encoding="utf-8")
-        for scope in layout.scopes():
+        stores = _stores(tmp)
+        for scope, files in zip(stores, (project, user)):
+            scope.root.mkdir(parents=True)
+            _fill(scope.root, files)
+            (scope.root / INDEX_NAME).write_text(f"# Notes\n{hand.strip()}\n", encoding="utf-8")
+        for scope in stores:
             sync_index(scope)
-        after_first = {s.scope: (s.dir / INDEX_NAME).read_bytes() for s in layout.scopes()}
-        for scope in layout.scopes():
+        after_first = {s.scope: (s.root / INDEX_NAME).read_bytes() for s in stores}
+        for scope in stores:
             sync_index(scope)
-        for scope, files in ((layout, project), (layout.user, user)):
-            text = (scope.dir / INDEX_NAME).read_text(encoding="utf-8")
+        for scope, files in zip(stores, (project, user)):
+            text = (scope.root / INDEX_NAME).read_text(encoding="utf-8")
             assert sorted(LINK.findall(text)) == sorted(f"{name}.md" for name in files)
             assert text.startswith(f"# Notes\n{hand.strip()}\n")
-            assert (scope.dir / INDEX_NAME).read_bytes() == after_first[scope.scope]
+            assert (scope.root / INDEX_NAME).read_bytes() == after_first[scope.scope]
 
 
 @PROPS
@@ -66,10 +65,10 @@ def test_each_index_lists_exactly_its_own_topic_files_keeps_hand_written_lines_a
 def test_recall_sees_every_project_memory_and_each_user_memory_the_project_does_not_have_and_project_wins_a_clash(
         project, user):
     with tempfile.TemporaryDirectory() as tmp:
-        layout = _layouts(tmp)
-        _fill(layout.dir, project)
-        _fill(layout.user.dir, user)
-        got = scan_all_headers(layout)
+        stores = _stores(tmp)
+        _fill(stores[0].root, project)
+        _fill(stores[1].root, user)
+        got = merge_headers(stores)
     taken = {f"{n}.md".lower() for n in project}
     expected = {f"{n}.md": "project" for n in project} | {f"{n}.md": "user" for n in user if f"{n}.md".lower() not in taken}
     assert {h.rel: h.scope for h in got} == expected
@@ -93,19 +92,19 @@ def _inside(path: str, folder: Path) -> bool:
 @given(parts=SEGMENTS, into_user=st.booleans())
 def test_a_scope_only_ever_accepts_paths_inside_its_own_folder_and_never_the_other_scopes(parts, into_user):
     with tempfile.TemporaryDirectory() as tmp:
-        layout = _layouts(tmp)
-        mine, other = (layout.user, layout) if into_user else (layout, layout.user)
-        raw = os.path.join(mine.dir, *parts)
+        project, user = _stores(tmp)
+        mine, other = (user, project) if into_user else (project, user)
+        raw = os.path.join(mine.root, *parts)
         for scope in (mine, other):
             try:
-                target = memory_target(raw, tmp, scope)
+                target = memory_target(raw, tmp, scope.root)
             except PathTraversalError:
                 continue
             if target is not None:
-                assert _inside(_landing(str(target)), scope.dir)
-                assert not _inside(_landing(str(target)), (other if scope is mine else mine).dir)
-        if _inside(_landing(raw), mine.dir):
-            assert memory_target(raw, tmp, other) is None
+                assert _inside(_landing(str(target)), scope.root)
+                assert not _inside(_landing(str(target)), (other if scope is mine else mine).root)
+        if _inside(_landing(raw), mine.root):
+            assert memory_target(raw, tmp, other.root) is None
 
 
 TOOLS = default_tools()
@@ -119,10 +118,10 @@ def test_the_engine_lets_a_call_through_without_asking_only_when_the_path_lands_
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "work"
         work.mkdir()
-        layout = _layouts(tmp)
-        path = os.path.join((layout.user if into_user else layout).dir, *parts)
-        scoped = scoped_engine(work, "default", memory_layout=layout)
+        stores = _stores(tmp)
+        path = os.path.join(stores[1 if into_user else 0].root, *parts)
+        scoped = scoped_engine(work, "default", memory_stores=stores)
         args = {"file_path": path} if tool == "Read" else {"file_path": path, "content": "x"}
         verdict = scoped.engine.check(scoped.at, TOOLS.get(tool), args).verdict
         if verdict == "allow":
-            assert any(_inside(_landing(path), scope.dir) for scope in layout.scopes())
+            assert any(_inside(_landing(path), scope.root) for scope in stores)

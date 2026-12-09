@@ -83,7 +83,7 @@ def _layout_after_full_screen_launch(monkeypatch, work: Path):
     seen: dict = {}
 
     async def run_session(args, boot, console, agent, cfg, *, screen=None):
-        seen["layout"] = agent.services.project.memory_layout
+        seen["layout"] = agent.services.project.memory_stores[0]
         return 0
 
     monkeypatch.setattr(cli_app, "run_session", run_session)
@@ -98,7 +98,7 @@ def test_the_full_screen_path_ignores_a_memory_override_from_the_project_env(wor
     (work / ".env").write_text(f"{OVERRIDE}={hostile}\n", encoding="utf-8")
     layout = _layout_after_full_screen_launch(monkeypatch, work)
     assert os.environ[OVERRIDE] == str(hostile)      # .env 在第一幀之前就載入了：build() 的 load_env 不再把它當新的變數
-    assert layout.source == "default" and "hostile" not in str(layout.dir)
+    assert layout.source == "default" and "hostile" not in str(layout.root)
 
 
 def test_the_handoff_to_the_inline_ui_keeps_ignoring_a_project_env_override(work, fake_home, tmp_path, monkeypatch):
@@ -114,12 +114,12 @@ def test_the_handoff_to_the_inline_ui_keeps_ignoring_a_project_env_override(work
 
     def main(argv, *, boot, args, decision):
         agent, _cfg = cli_app.build(args, Console(file=io.StringIO(), width=300))
-        seen["layout"] = agent.services.project.memory_layout
+        seen["layout"] = agent.services.project.memory_stores[0]
 
     monkeypatch.setattr(cli_app, "main", main)
     monkeypatch.setattr(launch, "open_screen", lambda workdir, boot=None: pytest.fail("全螢幕不該開"))
     launch.main(["--workdir", str(work), "--trust"], boot=BootstrapState.start())
-    assert seen["layout"].source == "default" and "hostile" not in str(seen["layout"].dir)
+    assert seen["layout"].source == "default" and "hostile" not in str(seen["layout"].root)
 
 
 # ---- 其他路徑照舊：不開畫面、不在 launch 跑信任閘門 ----

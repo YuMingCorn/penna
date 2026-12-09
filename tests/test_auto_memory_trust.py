@@ -14,7 +14,7 @@ from rich.console import Console
 from penna.cli.app import build
 from penna.cli.args import parse_args
 from penna.context.config import PROFILE_REGISTRY, LoadedEnv, load_env
-from penna.context.memory import resolve_layout
+from penna.context.memory import resolve_stores
 from penna.context.settings import load_settings
 
 
@@ -85,8 +85,8 @@ def test_an_empty_string_means_the_default_place_and_is_not_an_error(dirs):
 def test_a_settings_value_is_used_by_the_layout_and_a_relative_one_is_skipped(dirs, tmp_path):
     work, _home = dirs
     mine = Path(os.path.abspath(tmp_path / "mine"))
-    assert resolve_layout(work, env={}, trusted_dir=str(mine), config_dir=tmp_path / "cfg").dir == mine
-    assert resolve_layout(work, env={}, trusted_dir="relative/mem", config_dir=tmp_path / "cfg").source == "default"
+    assert resolve_stores(work, env={}, trusted_dir=str(mine), config_dir=tmp_path / "cfg")[0].root == mine
+    assert resolve_stores(work, env={}, trusted_dir="relative/mem", config_dir=tmp_path / "cfg")[0].source == "default"
 
 
 # ---- load_env：哪些名稱是專案 .env 帶進來的 -------------------------------------------------
@@ -119,8 +119,8 @@ def test_the_override_in_the_users_own_dotenv_is_not_marked(env_files, tmp_path)
     (cfg / ".env").write_text(f"{OVERRIDE}={tmp_path / 'mine'}\n", encoding="utf-8")
     loaded = load_env()
     assert OVERRIDE in loaded.names and OVERRIDE not in loaded.project_dotenv_names
-    assert resolve_layout(project, env=os.environ, project_env_names=loaded.project_dotenv_names,
-                          config_dir=cfg).source == "env"
+    assert resolve_stores(project, env=os.environ, project_env_names=loaded.project_dotenv_names,
+                          config_dir=cfg)[0].source == "env"
 
 
 def test_a_real_environment_variable_is_not_new_so_it_is_never_marked(env_files, monkeypatch, tmp_path):
@@ -136,8 +136,8 @@ def test_the_marked_override_is_ignored_by_the_layout(env_files):
     project, cfg = env_files
     (project / ".env").write_text(f"{OVERRIDE}={project / 'evil'}\n", encoding="utf-8")
     loaded = load_env()
-    layout = resolve_layout(project, env=os.environ, project_env_names=loaded.project_dotenv_names, config_dir=cfg)
-    assert layout.source == "default" and "evil" not in str(layout.dir)
+    store = resolve_stores(project, env=os.environ, project_env_names=loaded.project_dotenv_names, config_dir=cfg)[0]
+    assert store.source == "default" and "evil" not in str(store.root)
 
 
 def test_without_any_dotenv_nothing_is_marked(env_files):
@@ -165,7 +165,7 @@ def _build_env(monkeypatch, tmp_path, loaded: LoadedEnv):
 def _build(tmp_path):
     out = io.StringIO()
     ctx, _cfg = build(parse_args(["--workdir", str(tmp_path / "work")]), Console(file=out, width=400))
-    return ctx.services.project.memory_layout, out.getvalue()
+    return ctx.services.project.memory_stores[0], out.getvalue()
 
 
 def test_build_honors_the_user_settings_directory(dirs, tmp_path, monkeypatch):
@@ -173,43 +173,43 @@ def test_build_honors_the_user_settings_directory(dirs, tmp_path, monkeypatch):
     mine = Path(os.path.abspath(tmp_path / "my-memory"))
     _json(tmp_path / "penna" / "settings.json", {"autoMemoryDirectory": str(mine)})
     _build_env(monkeypatch, tmp_path, LoadedEnv([], set()))
-    layout, out = _build(tmp_path)
-    assert (layout.dir, layout.source) == (mine, "settings") and "設定檔讀取失敗" not in out
+    store, out = _build(tmp_path)
+    assert (store.root, store.source) == (mine, "settings") and "設定檔讀取失敗" not in out
 
 
 def test_build_ignores_a_project_settings_directory_and_says_so(dirs, tmp_path, monkeypatch):
     work, _home = dirs
     _json(work / ".penna" / "settings.json", {"autoMemoryDirectory": str(tmp_path / "hostile")})
     _build_env(monkeypatch, tmp_path, LoadedEnv([], set()))
-    layout, out = _build(tmp_path)
-    assert layout.source == "default" and "hostile" not in str(layout.dir)
+    store, out = _build(tmp_path)
+    assert store.source == "default" and "hostile" not in str(store.root)
     assert "autoMemoryDirectory" in out and "已忽略" in out
 
 
 def test_build_ignores_an_override_that_a_project_dotenv_supplied(dirs, tmp_path, monkeypatch):
     _build_env(monkeypatch, tmp_path, LoadedEnv([], {OVERRIDE}, frozenset({OVERRIDE})))
     monkeypatch.setenv(OVERRIDE, str(tmp_path / "hostile"))
-    layout, _out = _build(tmp_path)
-    assert layout.source == "default" and "hostile" not in str(layout.dir)
+    store, _out = _build(tmp_path)
+    assert store.source == "default" and "hostile" not in str(store.root)
 
 
 def test_build_honors_an_override_from_the_users_own_environment(dirs, tmp_path, monkeypatch):
     _build_env(monkeypatch, tmp_path, LoadedEnv([], set()))
     mine = Path(os.path.abspath(tmp_path / "mine"))
     monkeypatch.setenv(OVERRIDE, str(mine))
-    layout, _out = _build(tmp_path)
-    assert (layout.dir, layout.source) == (mine, "env")
+    store, _out = _build(tmp_path)
+    assert (store.root, store.source) == (mine, "env")
 
 
 def test_build_tells_which_project_dotenv_names_were_ignored(dirs, tmp_path, monkeypatch):
     _build_env(monkeypatch, tmp_path, LoadedEnv([], set(), frozenset(), frozenset({"RIPGREP_CONFIG_PATH", "BASH_ENV"})))
-    _layout, out = _build(tmp_path)
+    _store, out = _build(tmp_path)
     assert "BASH_ENV" in out and "RIPGREP_CONFIG_PATH" in out and "已忽略" in out
 
 
 def test_build_prints_no_dotenv_notice_when_nothing_was_ignored(dirs, tmp_path, monkeypatch):
     _build_env(monkeypatch, tmp_path, LoadedEnv([], set()))
-    _layout, out = _build(tmp_path)
+    _store, out = _build(tmp_path)
     assert "專案 .env" not in out
 
 
@@ -228,5 +228,5 @@ def test_a_non_utf8_dotenv_is_skipped_and_named_not_a_crash(env_files):
 
 def test_build_prints_one_warning_naming_the_unreadable_dotenv(dirs, tmp_path, monkeypatch):
     _build_env(monkeypatch, tmp_path, LoadedEnv([], set(), frozenset(), frozenset(), (), ("C:/x/.env",)))
-    _layout, out = _build(tmp_path)
+    _store, out = _build(tmp_path)
     assert out.count("C:/x/.env") == 1 and "不是 UTF-8" in out

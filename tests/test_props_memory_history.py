@@ -3,8 +3,8 @@
 Every bug below was fixed once by a commit and pinned with one input. Each property states the general rule
 that the fix restored, and every check function takes the memory folder as its first argument. A test runs a
 check over each scope in SCOPES, so a new scope (for example a user folder next to the project folder) is one
-more builder in SCOPES. Nothing else in this file builds a MemoryLayout. make_layout gets only a folder today: if
-the user folder becomes a second field of MemoryLayout, make_layout also needs to know which scope it builds.
+more builder in SCOPES. Nothing else in this file builds a FileMemoryStore. make_store gets only a folder today: it builds
+the project-scope store for every scope in SCOPES.
 
 fix commit  rule that the properties keep
 a4f211d     a long name never cuts into the link, so sync_index lists each topic once and is a fixed point
@@ -36,12 +36,10 @@ from penna.context.memory import (
     INDEX_LINE_MAX,
     INDEX_NAME,
     INDEX_TRUNCATED,
+    FileMemoryStore,
     LayoutSource,
-    MemoryLayout,
     MemoryHeader,
-    load_index,
     render_selected_memories,
-    scan_headers,
     sync_index,
 )
 from penna.context.project import ProjectContext
@@ -55,7 +53,7 @@ PROPS = settings(max_examples=60, deadline=None, derandomize=True, database=None
 TOOLS = default_tools()
 
 
-# ---- scopes: the only place that knows where a memory folder lives and how a layout is built -------------------
+# ---- scopes: the only place that knows where a memory folder lives and how a store is built -------------------
 
 def project_folder(config: Path) -> Path:
     return config / "projects" / "some-repo-key" / "memory"
@@ -69,9 +67,8 @@ SCOPES: dict[str, Callable[[Path], Path]] = {"project": project_folder, "user": 
 every_scope = pytest.mark.parametrize("scope", list(SCOPES))
 
 
-def make_layout(folder: Path, *, source: LayoutSource = "default") -> MemoryLayout:
-    root = Path(os.path.abspath(folder))
-    return MemoryLayout(enabled=True, dir=root, source=source)
+def make_store(folder: Path, *, source: LayoutSource = "default") -> FileMemoryStore:
+    return FileMemoryStore(Path(os.path.abspath(folder)), source=source)
 
 
 @contextmanager
@@ -150,12 +147,12 @@ def topics_strategy(draw: st.DrawFn, stems: st.SearchStrategy[str], names: st.Se
 # ---- a4f211d, 2bf0637 (a): sync_index lists every topic once and a second run changes nothing -------------------
 
 def check_every_topic_is_listed_once_and_sync_is_a_fixed_point(folder: Path, topics: list[Topic]) -> None:
-    layout = make_layout(folder)
+    store = make_store(folder)
     for t in topics:
         write_topic(folder, t)
-    found = [h.rel for h in scan_headers(layout)]
+    found = [h.rel for h in store.headers()]
     assert sorted(found) == sorted(t.rel for t in topics)
-    sync_index(layout)
+    sync_index(store)
     first = index_bytes(folder)
     lines = first.decode("utf-8-sig").splitlines()
     for rel in found:
@@ -165,7 +162,7 @@ def check_every_topic_is_listed_once_and_sync_is_a_fixed_point(folder: Path, top
         if len(f"- […]({link})") <= INDEX_LINE_MAX:
             assert len(hits[0]) <= INDEX_LINE_MAX, hits[0]
     for _ in range(2):
-        sync_index(layout)
+        sync_index(store)
         assert index_bytes(folder) == first
 
 
@@ -230,15 +227,15 @@ def hand_written_index(draw: st.DrawFn) -> tuple[list[Topic], list[tuple[str, st
 
 def check_hand_written_lines_survive_and_dead_ones_go(folder: Path, topics: list[Topic], rows: list[tuple[str, str]],
                                                       eol: str) -> None:
-    layout = make_layout(folder)
+    store = make_store(folder)
     for t in topics:
         write_topic(folder, t)
-    found = [h.rel for h in scan_headers(layout)]
+    found = [h.rel for h in store.headers()]
     assert sorted(found) == sorted(t.rel for t in topics)
     original = "".join(text + eol for _, text in rows).encode("utf-8")
     if original:
         (folder / INDEX_NAME).write_bytes(original)
-    sync_index(layout)
+    sync_index(store)
     after = index_bytes(folder)
     lines = after.decode("utf-8-sig").splitlines()
     keep = [text for kind, text in rows if kind == "keep"]
@@ -253,7 +250,7 @@ def check_hand_written_lines_survive_and_dead_ones_go(folder: Path, topics: list
         assert not re.search(rb"(?<!\r)\n", after), after
     elif after:
         assert b"\r" not in after
-    sync_index(layout)
+    sync_index(store)
     assert index_bytes(folder) == after
 
 
@@ -282,7 +279,7 @@ BINARY_INDEX = st.one_of(
 
 
 def check_an_undecodable_index_is_left_alone_and_the_prompt_builds(folder: Path, raw: bytes) -> None:
-    layout = make_layout(folder)
+    store = make_store(folder)
     write_topic(folder, Topic("feedback_a.md", "a", "d"))
     (folder / INDEX_NAME).write_bytes(raw)
     try:
@@ -290,7 +287,7 @@ def check_an_undecodable_index_is_left_alone_and_the_prompt_builds(folder: Path,
         decodes = True
     except UnicodeDecodeError:
         decodes = False
-    blocks = ProjectContext(folder.parent, memory_layout=layout).section_texts()
+    blocks = ProjectContext(folder.parent, memory_stores=[store]).section_texts()
     assert any(b.name == "記憶" and b.text for b in blocks)
     if not decodes:
         assert index_bytes(folder) == raw
@@ -323,11 +320,11 @@ def root_and_subfolder_topics(draw: st.DrawFn) -> list[Topic]:
 
 
 def check_every_link_in_the_loaded_index_opens_from_the_memory_folder(folder: Path, topics: list[Topic]) -> None:
-    layout = make_layout(folder)
+    store = make_store(folder)
     for t in topics:
         write_topic(folder, t)
-    sync_index(layout)
-    lines = load_index(layout).split("\n")
+    sync_index(store)
+    lines = store.index_text().split("\n")
     for t in topics:
         hits = lines_linking_to(lines, t.rel)
         assert len(hits) == 1, (t.rel, lines)
@@ -369,7 +366,7 @@ def overflow_plans(draw: st.DrawFn) -> OverflowPlan:
 
 
 def check_the_newest_topic_files_stay_visible_when_the_index_overflows(folder: Path, plan: OverflowPlan) -> None:
-    layout = make_layout(folder)
+    store = make_store(folder)
     folder.mkdir(parents=True, exist_ok=True)
     headings = ["# Memory", "Notes for me.", "## Topics"][:plan.headings]
     if headings:
@@ -381,9 +378,9 @@ def check_the_newest_topic_files_stay_visible_when_the_index_overflows(folder: P
         for i, rel in enumerate(rels):
             write_topic(folder, Topic(rel, f"topic {i}", plan.description), mtime=base + 10 * plan.ranks[i])
             if i + 1 in plan.sync_after:
-                sync_index(layout)
-        sync_index(layout)
-        shown = load_index(layout).split("\n")
+                sync_index(store)
+        sync_index(store)
+        shown = store.index_text().split("\n")
     written = index_lines(folder)
     overflow = (len(written) > plan.lines_cap
                 or sum(len(ln.encode("utf-8")) + 1 for ln in written) > plan.bytes_cap)
@@ -423,16 +420,16 @@ def recall_plans(draw: st.DrawFn) -> tuple[int, list[int], list[int]]:
 
 def check_after_the_first_memory_that_is_not_whole_every_later_one_is_listed_by_path(
         folder: Path, cap: int, sizes: list[int], order: list[int]) -> None:
-    layout = make_layout(folder)
+    store = make_store(folder)
     bodies = {i: f"[{i}] " + "x" * size for i, size in enumerate(sizes)}
     for i, body in bodies.items():
         path = folder / f"feedback_{i}.md"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"---\nname: n{i}\ndescription: d\ntype: project\n---\n\n{body}\n", encoding="utf-8")
-    by_number = {int(h.rel.removeprefix("feedback_").removesuffix(".md")): h for h in scan_headers(layout)}
+    by_number = {int(h.rel.removeprefix("feedback_").removesuffix(".md")): h for h in store.headers()}
     headers: list[MemoryHeader] = [by_number[i] for i in order]
     with mock.patch.dict(defaults._overrides, {"MEMORY_RECALL_MAX_CHARS": cap}):
-        text = render_selected_memories(headers, layout)
+        text = render_selected_memories(headers, [store])
     if not text:
         return
     inline: dict[int, str] = {}
@@ -441,7 +438,7 @@ def check_after_the_first_memory_that_is_not_whole_every_later_one_is_listed_by_
     outside = re.sub(r"<memory .*?</memory>", "", text, flags=re.S)
     status = []
     for i in order:
-        listed_by_path = str(by_number[i].path) in outside
+        listed_by_path = str(store.root / by_number[i].rel) in outside
         assert (i in inline) != listed_by_path, (i, text)                    # shown or listed, never both or neither
         status.append("path" if listed_by_path else "whole" if inline[i] == bodies[i] else "cut")
     first_partial = next((k for k, s in enumerate(status) if s != "whole"), len(status))
@@ -466,8 +463,8 @@ def test_once_a_recalled_memory_is_cut_or_listed_by_path_every_later_one_is_list
 
 # ---- bbdfcf0: the memory channel of the permission engine ----------------------------------------------------------
 
-def decide(work: Path, layout: MemoryLayout | None, tool: str, args: dict) -> Decision:
-    return PermissionEngine(memory_layout=layout).check(CheckScope(normalize_mode("default"), work), TOOLS.get(tool), args)
+def decide(work: Path, stores: list[FileMemoryStore], tool: str, args: dict) -> Decision:
+    return PermissionEngine(memory_stores=stores).check(CheckScope(normalize_mode("default"), work), TOOLS.get(tool), args)
 
 
 JUNK = st.one_of(st.sampled_from(["..", "a/../b", "x\\..\\y", "../..", "see src/../tests", "plain", ""]),
@@ -478,15 +475,15 @@ PATTERNS_THAT_CLIMB = ["../*.md", "../../x", "sub/../../*.md", "..\\*.md", "a/..
 
 def check_dotdot_in_file_content_keeps_the_channel_and_dotdot_in_a_search_pattern_loses_it(
         folder: Path, work: Path, stem: str, junk: str, inside: str, climbing: str) -> None:
-    layout = make_layout(folder)
+    store = make_store(folder)
     target = str(folder / f"feedback_{stem}.md")
-    assert decide(work, layout, "Write", {"file_path": target, "content": junk}).verdict == "allow"
+    assert decide(work, [store], "Write", {"file_path": target, "content": junk}).verdict == "allow"
     edit = {"file_path": target, "old_string": junk, "new_string": junk}
-    assert decide(work, layout, "Edit", edit).verdict == "allow"
+    assert decide(work, [store], "Edit", edit).verdict == "allow"
     for tool in ("Grep", "Glob"):
-        assert decide(work, layout, tool, {"pattern": inside, "path": str(folder)}).verdict == "allow", (tool, inside)
-        assert decide(work, layout, tool, {"pattern": climbing, "path": str(folder)}).verdict != "allow", (tool, climbing)
-    assert decide(work, layout, "Grep", {"pattern": "x", "path": str(folder), "glob": climbing}).verdict != "allow"
+        assert decide(work, [store], tool, {"pattern": inside, "path": str(folder)}).verdict == "allow", (tool, inside)
+        assert decide(work, [store], tool, {"pattern": climbing, "path": str(folder)}).verdict != "allow", (tool, climbing)
+    assert decide(work, [store], "Grep", {"pattern": "x", "path": str(folder), "glob": climbing}).verdict != "allow"
 
 
 @every_scope
@@ -512,11 +509,11 @@ def check_an_untrusted_root_is_inert_and_a_trusted_one_refuses_bad_paths(
         folder: Path, work: Path, home: Path, name: str, tool: str) -> None:
     args = {"Read": lambda p: {"file_path": p}, "Write": lambda p: {"file_path": p, "content": "x"},
             "Edit": lambda p: {"file_path": p, "old_string": "a", "new_string": "b"}}[tool]
-    untrusted = make_layout(home, source="env")        # covers the home folder and PENNA_HOME inside it
-    got = decide(work, untrusted, tool, args(os.path.join(home, name)))
+    untrusted = make_store(home, source="env")        # covers the home folder and PENNA_HOME inside it
+    got = decide(work, [untrusted], tool, args(os.path.join(home, name)))
     assert got.source != "memory", got
-    trusted = make_layout(folder)
-    got = decide(work, trusted, tool, args(os.path.join(folder, name)))
+    trusted = make_store(folder)
+    got = decide(work, [trusted], tool, args(os.path.join(folder, name)))
     assert got.source == "memory"
     assert got.verdict == ("deny" if name in BAD_NAMES else "allow")
 
@@ -540,16 +537,16 @@ def check_the_trust_check_survives_a_missing_home_folder(folder: Path, work: Pat
                                                          keep_penna_home: bool) -> None:
     root = home / "notes"
     root.mkdir()
-    custom = make_layout(root, source="env")
+    custom = make_store(root, source="env")
     args = {"Read": lambda p: {"file_path": p}, "Write": lambda p: {"file_path": p, "content": "x"},
             "Edit": lambda p: {"file_path": p, "old_string": "a", "new_string": "b"}}[tool]
     env = {k: v for k, v in os.environ.items() if keep_penna_home or k != "PENNA_HOME"}
     with mock.patch.dict(os.environ, env, clear=True), \
             mock.patch.object(Path, "home", side_effect=RuntimeError("Could not determine home directory.")):
         for target in (os.path.join(root, name), os.path.join(work, name)):
-            decision = decide(work, custom, tool, args(target))
+            decision = decide(work, [custom], tool, args(target))
             assert decision.verdict in ("allow", "ask", "deny")
-        inside = decide(work, custom, tool, args(os.path.join(root, name)))
+        inside = decide(work, [custom], tool, args(os.path.join(root, name)))
     assert inside.source == "memory" and inside.verdict == "allow"
 
 

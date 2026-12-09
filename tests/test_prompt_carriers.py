@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from penna.context.memory import INDEX_TRUNCATED, load_index, memory_prompt_section
+from penna.context.memory import INDEX_TRUNCATED, memory_prompt_section
 from penna.context.project import ProjectContext
 from penna.runtime import events as ev
 from penna.runtime.loop import query
@@ -17,7 +17,7 @@ from penna.tools import default_tools
 
 from .agent_factory import make_agent, scoped_engine
 from .fake import FakeModel, call, text
-from .memory_helpers import layout_at
+from .memory_helpers import store_at
 from penna.config.defaults import int_constant
 
 INDEX_MAX_LINES = int_constant("MEMORY_INDEX_MAX_LINES")
@@ -117,9 +117,9 @@ async def test_agent_background_parameter_says_the_report_arrives_later(tmp_path
 
 
 async def test_a_cut_memory_index_tells_the_model_how_to_shorten_it(tmp_path):
-    layout = layout_at(tmp_path / "memory")
-    layout.dir.mkdir(parents=True)
-    (layout.dir / "MEMORY.md").write_text("\n".join(f"- [m{i}](m{i}.md) — x" for i in range(INDEX_MAX_LINES + 1)),
+    store = store_at(tmp_path / "memory")
+    store.root.mkdir(parents=True)
+    (store.root / "MEMORY.md").write_text("\n".join(f"- [m{i}](m{i}.md) — x" for i in range(INDEX_MAX_LINES + 1)),
                                           encoding="utf-8")
-    section = memory_prompt_section(layout, load_index(layout))
+    section = memory_prompt_section([store])
     assert INDEX_TRUNCATED in section and "delete memory files" in INDEX_TRUNCATED

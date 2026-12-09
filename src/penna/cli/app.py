@@ -155,7 +155,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
 
     from ..context.config import (USER_CONFIG_DIR_ENV, compaction_for, legacy_dirs, migrate_legacy_project_folders,
                                   profile_guards, traces_root)
-    from ..context.memory import resolve_layout
+    from ..context.memory import resolve_stores
     from ..context.project import ProjectContext
     from ..context.session import Session
     from ..context.settings import local_settings_path
@@ -216,16 +216,16 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     agent = Agent.create(cfg.workdir, lead_model, session, config=run_config, services=services,
                          tools=default_tools(edit_reindent=cfg.edit_reindent))
 
-    layout = resolve_layout(cfg.workdir, enabled=cfg.auto_memory, trusted_dir=settings.auto_memory_directory,
+    stores = resolve_stores(cfg.workdir, trusted_dir=settings.auto_memory_directory,
                             user_trusted_dir=settings.user_memory_directory,
-                            project_env_names=project_env_names)
+                            project_env_names=project_env_names) if cfg.auto_memory else []
     # 說明檔的 @~/ 匯入要有家目錄。設了 PENNA_HOME 時不傳：傳了 home 會讓使用者層改讀 <home>/.penna
     try:
         home = None if os.environ.get(USER_CONFIG_DIR_ENV) else Path.home()
     except RuntimeError:        # 找不到家目錄
         home = None
     agent.use_project(ProjectContext.load(cfg.workdir, home=home, max_instruction_chars=cfg.instruction_max_chars,
-                                          skill_paths=settings.skill_paths, memory_layout=layout))
+                                          skill_paths=settings.skill_paths, memory_stores=stores))
     for err in agent.services.project.errors:
         console.print(Text(f"Skill 讀取問題：{err}", style="yellow"))
     if loaded.ignored_names:

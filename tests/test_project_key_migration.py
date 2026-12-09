@@ -26,7 +26,7 @@ from penna.context.config import (
     migrate_legacy_project_folders,
     sanitize_path_key,
 )
-from penna.context.memory import resolve_layout
+from penna.context.memory import resolve_stores
 
 PROPS = settings(max_examples=300, deadline=None, derandomize=True, database=None,
                  suppress_health_check=[HealthCheck.too_slow])
@@ -253,8 +253,8 @@ def test_the_memory_folder_of_the_git_root_moves_even_when_penna_starts_in_a_sub
     sub.mkdir(parents=True)
     _old_folder(cfg, repo)
     assert len(migrate_legacy_project_folders(sub, config_dir=cfg)) == 1
-    layout = resolve_layout(sub, env={}, config_dir=cfg)
-    assert (layout.dir / "user_colour.md").read_text(encoding="utf-8") == "teal\n"
+    store = resolve_stores(sub, env={}, config_dir=cfg)[0]
+    assert (store.root / "user_colour.md").read_text(encoding="utf-8") == "teal\n"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="only Windows ignores the case of a path")
