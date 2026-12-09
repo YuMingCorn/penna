@@ -76,7 +76,7 @@ _ENTRIES: tuple[Constant, ...] = (
     # Context & compaction
     _c("DEFAULT_CONTEXT_WINDOW", 256_000, 1_024, 100_000_000, "context", "模型沒有回報視窗大小時假設的上下文視窗（token）", True),
     _c("COMPACT_SOFT_RATIO", 0.72, 0.05, 1.0, "context", "上下文用量達此比例就清掉舊的工具輸出（視窗先扣掉預留的輸出 token；precompute 策略下不單獨執行）", True),
-    _c("COMPACT_HARD_RATIO", 0.85, 0.05, 1.0, "context", "上下文用量達此比例就做摘要壓縮", True),
+    _c("COMPACT_HARD_RATIO", 0.85, 0.05, 1.0, "context", "上下文用量達此比例就做摘要壓縮（視窗先扣掉預留的輸出 token）", True),
     _c("COMPACT_RESERVE_OUTPUT_TOKENS", 8_000, 0, 1_000_000, "context", "算壓縮門檻時，視窗裡預留給模型輸出的 token", True),
     _c("COMPACT_MIN_REDUCTION_RATIO", 0.12, 0.0, 0.9, "context", "一次壓縮至少要省下的比例，否則視為沒有效果"),
     _c("COMPACT_KEEP_TOOL_RESULTS", 3, 0, 1_000, "context", "清除舊工具輸出時，保留最近幾筆", True),
