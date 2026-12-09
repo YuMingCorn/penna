@@ -344,7 +344,12 @@ async def cmd_clear(app: App, args: str) -> Result | None:
     app.agent.discard_sidecar("/clear")   # 背景摘要寫的是剛清掉的那段
     app.agent.refresh_system_prompt()   # 訊息清空：前綴快取本來就要重來，下一次請求換新的系統提示（新的記憶索引）
     app.agent.scope.usage.reset()
-    app.console.print("已清空目前對話的上下文（存檔仍保留在舊的 compact 紀錄之前）")
+    screen = getattr(app.input_layer, "screen", None)
+    if screen is not None:
+        screen.clear_transcript()            # 全螢幕：畫面上的舊內容一起清掉，只留下面這一行
+    else:
+        app.console.rule(style="dim")        # 一般終端機清不掉捲動紀錄：畫一條分隔線，線以上是已經清掉的對話
+    app.console.print("已清空畫面與對話上下文")
 
 
 @command("/resume", "<id>", "接續指定的對話存檔", "session", interactive_empty=True)

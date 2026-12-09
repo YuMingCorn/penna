@@ -7,7 +7,7 @@ import re
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import chain, groupby
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Callable
@@ -272,6 +272,17 @@ class Transcript:
         self._trim()
         self._settle()
         return False
+
+    def clear(self) -> None:
+        """全部清掉（/clear）：行、還沒寫完的一行、卡片區塊、捲動位置、被裁掉的行數。base 不歸零，絕對行號照舊只增不減。"""
+        self.base += len(self.lines)
+        self.lines.clear()
+        self.raws.clear()
+        self.wraps.clear()
+        self.open, self.open_raw, self.open_rows, self.open_width = [], [], [[]], self.width
+        self.blocks.clear()
+        self.anchor = None
+        self.dropped = 0
 
     def hold_top(self, change: Callable[[], None]) -> None:
         if self.anchor is None and self._count():
@@ -764,6 +775,20 @@ class FullScreen:
             self._status_console.print(text, end="", soft_wrap=True)
         if self.transcript.put_block(key, cap.get() + "\n") and not self.transcript.at_bottom():
             self.ui.store.update(unseen(True))
+        self._writes += 1
+        self._last_write = time.monotonic()
+        self._request_frame()
+
+    def clear_transcript(self) -> None:
+        """/clear：畫面上的舊內容也清掉。卡片一併忘掉，不然 Ctrl+O 會把舊卡片重新畫出來。"""
+        if self._loop is not None and threading.get_ident() != self._thread_id:
+            try:
+                self._loop.call_soon_threadsafe(self.clear_transcript)
+            except RuntimeError:
+                pass
+            return
+        self.transcript.clear()
+        self.ui.store.update(lambda state: replace(state, cards=(), unseen_output=False))
         self._writes += 1
         self._last_write = time.monotonic()
         self._request_frame()
