@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Literal, Mapping, NamedTuple, TypeVar, cast
 
 from ..config.defaults import float_constant, int_constant
-from ..config.sources import (ENV_SOURCES, JSON_SOURCES, DotenvFile, Resolved, SettingDef, SourceInputs,
+from ..config.sources import (ENV_SOURCES, JSON_SOURCES, DotenvFile, Resolved, effective_rank, SettingDef, SourceInputs,
                               resolve_settings)
 from ..permission.modes import normalize_mode
 from ..utils.file_lock import file_lock
@@ -255,10 +255,39 @@ def set_user_env_var(name: str, value: str, home: Path | None = None) -> Path:
     return path
 
 
+def remove_user_env_var(name: str, home: Path | None = None) -> bool:
+    """Take every line that sets `name` out of ~/.penna/.env (atomic, under the file lock; other lines, comments and the
+    line ending stay as they were). True when a line was removed; False when the file or the name was not there.
+    A copy of the value in this process that came from the file is dropped too."""
+    path = penna_home(home) / ".env"
+    if not path.is_file():
+        return False
+    with file_lock(path.with_name(".env.lock"), USER_ENV_LOCK_SECONDS):
+        text = path.read_bytes().decode("utf-8-sig")
+        mine = re.compile(rf"\s*(?:export\s+)?{re.escape(name)}\s*=")
+        kept = [line for line in text.splitlines(keepends=True) if not mine.match(line)]
+        if len(kept) == len(text.splitlines(keepends=True)):
+            return False
+        tmp = sibling_temp(path.parent, ".tmp")
+        try:
+            tmp.write_bytes("".join(kept).encode("utf-8"))
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    if name in injected_env_names():
+        os.environ.pop(name, None)
+        _INJECTED_ENV.pop(name, None)
+    return True
+
+
 def user_dotenv_file() -> DotenvFile | None:
     """~/.penna/.env as a Setting Source (every name it sets), or None when there is no such file."""
     path = user_env_path()
-    return DotenvFile("user_env", str(path), _dotenv_values(str(path))) if path.is_file() else None
+    try:
+        return DotenvFile("user_env", str(path), _dotenv_values(str(path))) if path.is_file() else None
+    except UnicodeDecodeError:          # 不是 UTF-8：當作沒有這個檔（load_env 會告訴使用者）
+        return None
 
 
 _SECRET_NAME = re.compile(r"KEY|TOKEN(?!S)|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
@@ -286,6 +315,7 @@ class LoadedEnv(NamedTuple):
     project_dotenv_names: frozenset[str] = frozenset()
     ignored_names: frozenset[str] = frozenset()
     dotenv: tuple[DotenvFile, ...] = ()
+    unreadable: tuple[str, ...] = ()        # 不是 UTF-8、讀不進來而被略過的 .env 檔
 
 
 def _same_file(a: str, b: str) -> bool:
@@ -347,11 +377,17 @@ def load_env() -> LoadedEnv:
     loaded: list[str] = []
     project: set[str] = set()
     ignored: frozenset[str] = frozenset()
+    unreadable: list[str] = []
     files: list[DotenvFile] = []
     package_env = str(Path(__file__).resolve().parents[1] / ".env")
     first = find_dotenv(usecwd=True)
     for path in (first, str(user_env_path()), package_env):
         if path and Path(path).is_file() and path not in loaded:
+            try:
+                _dotenv_values(path, interpolate=False)
+            except UnicodeDecodeError:           # 不是 UTF-8：整個檔略過，不讓啟動當掉（啟動訊息會點名這個檔）
+                unreadable.append(path)
+                continue
             seen = set(os.environ)
             if path == first and not _same_file(path, str(user_env_path())) and not _same_file(path, package_env):
                 ignored = _load_project_env(path)
@@ -366,7 +402,7 @@ def load_env() -> LoadedEnv:
             loaded.append(path)
     names = set(os.environ) - before
     _INJECTED_ENV.update({n: os.environ[n] for n in names})
-    return LoadedEnv(loaded, names, frozenset(project), ignored, tuple(files))
+    return LoadedEnv(loaded, names, frozenset(project), ignored, tuple(files), tuple(unreadable))
 
 
 @dataclass
@@ -495,6 +531,7 @@ class Config:
     engine: str = "auto"
     context_explicit: bool = False
     endpoint_fields_above_env: frozenset[str] = frozenset()
+    endpoint_ranks: dict[str, float] = field(default_factory=dict)   # base_url／model／api_key 生效值的來源順位（config.sources.RANK 的尺度）；模型池用它和 models.nodes.default 比高低
     provider: str = LOCAL_PROVIDER      # AGENT_PROVIDER 的原值（小寫）；是不是合法的 provider 由 model.pool 檢查
     base_url_explicit: bool = False     # OPENAI_BASE_URL 有設；雲端 provider 不採用它，只用來在啟動時說明它被略過
     base_url_from_flag: bool = False    # 位址來自 --base-url 旗標：雲端 provider 只認這個（settings 存的位址多半是本機服務）
@@ -526,6 +563,7 @@ class Config:
                           base_url.effective, *base_url.shadowed, *(c for c, _why in base_url.rejected))),
                       base_url_from_flag=base_url.source == "flag",
                       provider_from_settings=_written_in_settings(resolved["provider"]),
+                      endpoint_ranks={k: effective_rank(resolved[k]) for k in ("base_url", "api_key", "model")},
                       endpoint_fields_above_env=frozenset(k for k in ("base_url", "api_key", "model")
                                                           if resolved[k].source == "flag" or _written_in_settings(resolved[k])))
         cfg = cls(**values)
@@ -759,6 +797,13 @@ def _bool(raw: str) -> bool:
     raise ValueError(f"需要布林值（true/false、on/off、1/0），收到 {raw!r}")
 
 
+def _theme_name(raw: str) -> str:
+    low = raw.strip().lower()
+    if low not in THEME_NAMES:
+        raise ValueError(f"{raw.strip()} 不是 {'、'.join(THEME_NAMES)} 之一")
+    return low
+
+
 def _profile_name(raw: str) -> str:
     low = raw.strip().lower()
     if low not in PROFILE_NAMES:
@@ -804,6 +849,7 @@ def _build_setting_defs() -> dict[str, SettingDef]:
     add("model_profile", "AGENT_MODEL_PROFILE", _text, _constant("auto"))
     add("max_concurrent_model_calls", "AGENT_MAX_CONCURRENT_MODEL_CALLS", _int, _constant(0))
     add("disable_auto_memory", "PENNA_DISABLE_AUTO_MEMORY", _bool, _constant(False))
+    add("theme", "PENNA_THEME", _theme_name, _constant(None))
     for key, env in _ENV_NAMES.items():
         add(key, env, _by_type(_field_default(key)), _default_of(key))
     for key in SAMPLING_ENV_KEYS:

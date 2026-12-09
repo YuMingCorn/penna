@@ -304,3 +304,17 @@ async def test_switching_the_theme_recolors_the_rule_on_a_real_terminal_at_once(
         await term.stable()
         assert current_theme().name == "forest" and _rule_color(term) == THEMES["forest"].rule
         assert user_settings()["config"]["theme"] == "forest"
+
+
+def test_penna_theme_goes_through_the_one_resolver():
+    from penna.config.sources import SourceInputs, DotenvFile
+    from penna.context.config import resolve_config_settings
+
+    layers = {"user": {"theme": "sakura"}}
+    r = resolve_config_settings(SourceInputs(real_env={"PENNA_THEME": " Forest "}), layers)["theme"]
+    assert (r.value, r.source, r.name) == ("forest", "env", "PENNA_THEME")
+    assert [c.source for c in r.shadowed] == ["user"]
+    dot = DotenvFile("user_env", "/h/.penna/.env", {"PENNA_THEME": "sunset"})
+    assert resolve_config_settings(SourceInputs(dotenv=(dot,)), layers)["theme"].value == "sakura"     # User JSON beats ~/.penna/.env
+    bad = resolve_config_settings(SourceInputs(real_env={"PENNA_THEME": "no-such"}), layers)["theme"]
+    assert bad.value == "sakura" and bad.rejected

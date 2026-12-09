@@ -271,7 +271,8 @@ def test_the_default_node_in_settings_configures_the_live_default_model_complete
     assert (cfg.base_url, cfg.model, cfg.api_key) == (EDGE, "node-model", SECRET)   # cfg 與活的模型是同一份值
 
 
-def test_the_default_node_beats_the_environment(tmp_path, monkeypatch):
+def test_the_real_environment_beats_the_default_node(tmp_path, monkeypatch):
+    """R1: models.nodes.default is a JSON value; the one resolver order puts the real environment above JSON."""
     monkeypatch.setenv("OPENAI_BASE_URL", "http://from-env.test/v1")
     monkeypatch.setenv("AGENT_MODEL", "env-model")
     monkeypatch.setenv("OPENAI_API_KEY", "env-key")
@@ -279,7 +280,24 @@ def test_the_default_node_beats_the_environment(tmp_path, monkeypatch):
                                                                "api_key": "node-key"}}}})
     ctx, cfg, _ = built(tmp_path)
     default = ctx.services.model_pool.for_node("default")
-    assert (default.base_url, default.name, default.api_key) == (EDGE, "node-model", "node-key")
+    assert (default.base_url, default.name, default.api_key) == ("http://from-env.test/v1", "env-model", "env-key")
+
+
+def test_a_default_node_in_a_higher_scope_beats_the_user_scope_endpoint_and_a_lower_one_does_not(tmp_path):
+    """R1: a User file model block (a migrated endpoint is one) is one JSON value; the default node's own scope decides."""
+    from penna.context.config import penna_home
+
+    penna_home().mkdir(parents=True, exist_ok=True)
+    (penna_home() / "settings.json").write_text(json.dumps({"model": {"name": "user-model"}}), encoding="utf-8")
+    write_settings(tmp_path, {"models": {"nodes": {"default": {"model": "project-node-model"}}}})      # project outranks user
+    ctx, _, _ = built(tmp_path)
+    assert ctx.services.model_pool.for_node("default").name == "project-node-model"
+    (tmp_path / ".penna" / "settings.json").unlink()
+    (tmp_path / ".penna" / "settings.local.json").write_text(json.dumps({"model": {"name": "local-model"}}), encoding="utf-8")
+    penna_home().joinpath("settings.json").write_text(json.dumps({"models": {"nodes": {"default": {"model": "user-node-model"}}}}),
+                                                      encoding="utf-8")
+    ctx, _, _ = built(tmp_path)
+    assert ctx.services.model_pool.for_node("default").name == "local-model"                 # local outranks the user node
 
 
 def test_the_environment_still_fills_what_the_default_node_leaves_out(tmp_path, monkeypatch):

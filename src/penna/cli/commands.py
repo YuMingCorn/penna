@@ -18,7 +18,7 @@ from ..config.sources import (JSON_SOURCES, Candidate, Resolved, resolve, Source
 from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
                               USER_SCOPE_KEYS, Config, activate_user_env_var, compaction_for, config_value, mask_api_key,
                               mask_url_password, node_key_env_name, parse_token_count, profile_guards, project_dir,
-                              resolve_config_settings, set_user_env_var, valid_env_name)
+                              remove_user_env_var, resolve_config_settings, set_user_env_var, valid_env_name)
 from ..context.settings import (SCOPES, load_settings, reset_constant, reset_setting, save_constant, save_setting,
                                 settings_path_for_scope)
 from ..context.user_file import slot_for_setting
@@ -963,6 +963,23 @@ def _drop_local_node(path: Path, name: str) -> bool:
     return True
 
 
+def _forget_node_key(app: App, key_var: str) -> str:
+    """The notice after a node is removed: its PENNA_KEY_<NODE> line leaves ~/.penna/.env unless a node that is still
+    defined (this session's pool, or any scope's file) names the same variable. Never prints the key."""
+    pool = app.agent.services.model_pool
+    users = [n for n, c in pool.configs.items() if c.api_key_env == key_var]
+    users += [n for n, layers in _all_node_layers(app).items() if n not in pool.configs
+              and any(v.get("api_key_env") == key_var for v in layers.values())]
+    if users:
+        return f"金鑰變數 {key_var} 還有節點 {users[0]} 在用，所以留在 ~/.penna/.env。"
+    try:
+        removed = remove_user_env_var(key_var)
+    except OSError as e:
+        return f"節點的金鑰還留在 ~/.penna/.env 的 {key_var}，刪不掉（{e.strerror or type(e).__name__}）；請自己編輯那個檔案。"
+    return (f"已把金鑰那一行 {key_var} 從 ~/.penna/.env 刪掉。" if removed
+            else f"~/.penna/.env 裡本來就沒有 {key_var}。")
+
+
 def _remove_node(app: App, scope: str, args: list[str]) -> Result:
     from ..model.pool import VALID_ROLES
 
@@ -992,9 +1009,8 @@ def _remove_node(app: App, scope: str, args: list[str]) -> Result:
     pool.configs.pop(name, None)
     pool.models.pop(name, None)
     pool.wire()
-    if key_var == node_key_env_name(name):
-        c.print(Text(f"節點的金鑰還留在 ~/.penna/.env 的 {key_var}；Penna 不會自己刪它，不要了請自己編輯那個檔案。", style="dim"),
-                soft_wrap=True)
+    if key_var and key_var == node_key_env_name(name):
+        c.print(Text(_forget_node_key(app, key_var), style="dim"), soft_wrap=True)
     if dropped:
         note = f"（已從 {scope}：{path} 移除）"
     else:
@@ -1835,7 +1851,7 @@ _LEGACY_KEYS = {"ip": "base_url", "host": "base_url", "url": "base_url", "base_u
                 "model": "model"}
 _LEGACY_MESSAGES = {"base_url": "端點位址已切換為 {}", "api_key": "API Key 已更新為 {}", "model": "模型已切換為 {}"}
 CONFIG_USAGE = ("用法：/config list | /config get <鍵> | /config set <鍵> <值> [--scope user|project|local] | "
-                "/config reset <鍵> [--scope user|project|local]（預設 local；空字串寫 \"\"）| "
+                "/config reset <鍵> [--scope user|project|local]（預設 user；寫專案檔用 --scope local|project；空字串寫 \"\"）| "
                 "/config reload（重新讀設定檔：手動改過 JSON 後用）")
 
 
@@ -1919,7 +1935,7 @@ def _apply_and_record(app: App, key: str, value: Any, scope: str, source: str) -
     return note
 
 
-def _parse_scope(rest: str, default: str = "local") -> tuple[list[str], str]:
+def _parse_scope(rest: str, default: str = "user") -> tuple[list[str], str]:
     words, scope, it = [], default, iter(rest.split())
     for w in it:
         if w == "--scope":
@@ -1960,13 +1976,13 @@ def profile_default(app: App, key: str) -> Any:
 def _scope_text(source: Resolved) -> str:
     """「project」「環境變數 AGENT_MODEL」「—」: where the value in force comes from."""
     if source.generated:
-        return "user（自動產生的預設值）"
+        return "user（自動產生）"
     return source.source if source.source in JSON_SOURCES else "—" if source.source == "default" else describe(source)
 
 
 def _source_cell(source: Resolved) -> str:
-    """The short source label. A Generated Default is the built-in default written into the file, so it reads as 「—」."""
-    return ("—" if source.generated else short_label(source)) + ("*" if visible_shadowed(source) else "")
+    """The short source label. A Generated Default reads as 「user（自動產生）」."""
+    return short_label(source) + ("*" if visible_shadowed(source) else "")
 
 
 def _config_list(app: App, rest: str = "") -> Result:
@@ -1977,7 +1993,7 @@ def _config_list(app: App, rest: str = "") -> Result:
     c.print(section(c, f"可調整的設定（{len(rows)} 個）",
                     data_table(["設定鍵", "目前值", "來源", "說明"], rows, align="left", wrap_columns=(3,)),
                     subtitle="來源由高到低：flag 命令列 > env 環境變數 > local > proj.env 專案 .env > project > user > "
-                             "user.env ~/.penna/.env > pkg.env > —（內建預設）；* ＝ 有較低來源的值被蓋過，"
+                             "user.env ~/.penna/.env > user（自動產生）> pkg.env > —（內建預設）；* ＝ 有較低來源的值被蓋過，"
                              "用 /config get <鍵> 看細節"))
     c.print(Text(CONFIG_USAGE, style="dim"))
     return Result()
@@ -2012,7 +2028,7 @@ class ConfigChange:
     live: str = ""              # 套用到這次對話時的附註
 
 
-def change_config(app: App, key: str, raw: Any, scope: str = "local", source: str = "/config set") -> ConfigChange:
+def change_config(app: App, key: str, raw: Any, scope: str = "user", source: str = "/config set") -> ConfigChange:
     spec = CONFIG_SPECS[key]
     try:
         value = spec.coerce(raw)
@@ -2250,7 +2266,7 @@ async def open_settings(app: App, tab: str) -> bool:
     changes: list[tuple[str, Any]] = []
 
     def on_set(key: str, raw: Any) -> tuple[bool, str]:
-        ch = change_config(app, key, raw, "user" if key in USER_SCOPE_KEYS else "local", "settings_panel")
+        ch = change_config(app, key, raw, "user", "settings_panel")
         if ch.changed:
             changes.append((key, ch.value))
         return not ch.error, ch.message
@@ -2273,11 +2289,8 @@ async def open_settings(app: App, tab: str) -> bool:
         return False
     if changes:
         latest = {k: v for k, v in changes}
-        for scope in ("local", "user"):
-            keys = [k for k in latest if (k in USER_SCOPE_KEYS) == (scope == "user")]
-            if keys:
-                shown = "、".join(f"{k} = {CONFIG_SPECS[k].format(latest[k])}" for k in keys)
-                app.console.print(Text(f"已修改設定（{scope}）：{shown}", style="green"), soft_wrap=True)
+        shown = "、".join(f"{k} = {CONFIG_SPECS[k].format(v)}" for k, v in latest.items())
+        app.console.print(Text(f"已修改設定（user）：{shown}", style="green"), soft_wrap=True)
     if constant_changes:
         latest_constant = {(scope, name, reset): v for scope, name, v, reset in constant_changes}
         for scope in SCOPES:

@@ -228,7 +228,7 @@ async def test_commands_open_the_matching_tab(tmp_path, line, tab):
 
 
 @pytest.mark.asyncio
-async def test_config_tab_change_applies_live_and_writes_local_settings(tmp_path):
+async def test_config_tab_change_applies_live_and_writes_user_settings(tmp_path):
     app = make_app(tmp_path)
     from penna.context.config import CONFIG_SPECS
 
@@ -240,9 +240,10 @@ async def test_config_tab_change_applies_live_and_writes_local_settings(tmp_path
     await dispatch("/config", app)
     assert app.cfg.repetition_guard is False
     assert app.cfg.temperature == 0.7
-    saved = json.loads(settings_path_for_scope("local", tmp_path).read_text(encoding="utf-8"))
+    saved = json.loads(settings_path_for_scope("user", tmp_path).read_text(encoding="utf-8"))
     assert saved["config"]["repetition_guard"] is False and saved["config"]["temperature"] == 0.7
-    assert "已修改設定（local）" in app.console.file.getvalue()
+    assert not settings_path_for_scope("local", tmp_path).exists()               # Q2: the panel writes User, not the project file
+    assert "已修改設定（user）" in app.console.file.getvalue()
     assert any("repetition_guard" in s and "false" in s for s in layer.screens)
 
 

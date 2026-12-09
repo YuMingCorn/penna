@@ -14,7 +14,7 @@ from rich.console import Console
 from penna.cli import app as cli_app
 from penna.cli.args import parse_args
 from penna.config.defaults import CONSTANTS, int_constant, set_constant_overrides
-from penna.config.sources import DotenvFile, SourceInputs, hidden_by_environment, shadow_summary
+from penna.config.sources import DotenvFile, SourceInputs, hidden_by_environment, shadow_summary, short_label
 from penna.context.config import (CONFIG_SPECS, DEFAULT_BASE_URL, Config, LoadedEnv, resolve_config_settings,
                                   user_config_dir)
 from penna.context.settings import load_settings, reset_setting, save_local_model_settings, save_setting
@@ -158,6 +158,10 @@ def _env(**values: str) -> DotenvFile:
     return DotenvFile("user_env", "/home/me/.penna/.env", values)
 
 
+def _packaged(**values: str) -> DotenvFile:
+    return DotenvFile("packaged_env", "/pkg/.env", values)
+
+
 def test_endpoint_and_model_from_the_old_dotenv_are_copied_as_explicit_and_the_key_is_not():
     carried, blocked = carried_from_env(_env(
         OPENAI_BASE_URL="http://10.0.0.5:8000/v1", AGENT_MODEL="qwen", OPENAI_API_KEY="sk-secret-0123456789",
@@ -268,8 +272,12 @@ def test_a_generated_default_keeps_the_user_rank_but_is_not_a_choice():
     names = {"temperature", "max_turns", "base_url", "provider", "context_tokens"}
     inputs = SourceInputs(dotenv=(_env(AGENT_TEMPERATURE="0.5"),))
     r = resolve_config_settings(inputs, layers, names)
-    assert (r["temperature"].source, r["temperature"].value) == ("user", 0.0)     # the rank is the ADR's: it beats ~/.penna/.env
-    assert r["temperature"].generated and not r["temperature"].chosen
+    assert (r["temperature"].source, r["temperature"].value) == ("user_env", 0.5)  # ADR 0001 amendment: ~/.penna/.env beats a Generated Default
+    assert [c.source for c in r["temperature"].shadowed] == ["user"] and r["temperature"].shadowed[0].generated
+    assert r["max_turns"].generated and not r["max_turns"].chosen and r["max_turns"].source == "user"   # alone, it still ranks above the built-in default
+    assert short_label(r["max_turns"]) == "user（自動產生）"
+    explicit = resolve_config_settings(inputs, layers, names - {"temperature"})["temperature"]
+    assert (explicit.source, explicit.value) == ("user", 0.0)                       # an Explicit Value keeps the User rank
     cfg = Config.from_resolved(r)
     assert cfg.context_explicit is False and cfg.provider_from_settings is False and cfg.endpoint_fields_above_env == frozenset()
     chosen = resolve_config_settings(inputs, layers, names - {"context_tokens", "provider", "base_url"})
@@ -591,9 +599,9 @@ def test_a_hidden_value_that_repeats_the_generated_default_is_not_worth_a_mark()
     from penna.config.sources import visible_shadowed
 
     layers = {"user": {"context_tokens": 256_000}}
-    same_text = resolve_config_settings(SourceInputs(dotenv=(_env(AGENT_CONTEXT_TOKENS="256000"),)), layers, {"context_tokens"})
+    same_text = resolve_config_settings(SourceInputs(dotenv=(_packaged(AGENT_CONTEXT_TOKENS="256000"),)), layers, {"context_tokens"})
     assert same_text["context_tokens"].shadowed and visible_shadowed(same_text["context_tokens"]) == ()
-    other = resolve_config_settings(SourceInputs(dotenv=(_env(AGENT_CONTEXT_TOKENS="65536"),)), layers, {"context_tokens"})
+    other = resolve_config_settings(SourceInputs(dotenv=(_packaged(AGENT_CONTEXT_TOKENS="65536"),)), layers, {"context_tokens"})
     assert [c.value for c in visible_shadowed(other["context_tokens"])] == [65_536]
 
 
@@ -615,3 +623,31 @@ def test_many_starts_at_once_create_the_file_once_and_agree_on_its_content(tmp_p
     sync_user_file(reference)
     assert (folder / "settings.json").read_text(encoding="utf-8") == (reference / "settings.json").read_text(encoding="utf-8")
     assert (folder / BASELINE_NAME).read_text(encoding="utf-8") == (reference / BASELINE_NAME).read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_a_generated_default_in_force_shows_user_auto_generated_as_its_source(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_TEMPERATURE", raising=False)
+    app = make_app(tmp_path)
+    sync_user_file(user_config_dir())
+    app.cfg.source_inputs = SourceInputs()
+    row = next(line for line in (await run(app, "/config list")).splitlines() if " temperature " in line)
+    assert "user（自動產生）" in row and " — " not in row
+    assert "範圍：user（自動產生）" in await run(app, "/config get temperature")
+
+
+@pytest.mark.asyncio
+async def test_config_set_and_reset_write_user_scope_unless_scope_names_a_project_file(tmp_path):
+    from penna.context.settings import settings_path_for_scope
+
+    app = make_app(tmp_path)
+    await run(app, "/config set max_turns 33")
+    user_path, local_path = settings_path_for_scope("user", tmp_path), settings_path_for_scope("local", tmp_path)
+    assert json.loads(user_path.read_text(encoding="utf-8"))["config"]["max_turns"] == 33 and not local_path.exists()
+    await run(app, "/config set max_turns 44 --scope local")
+    assert json.loads(local_path.read_text(encoding="utf-8"))["config"]["max_turns"] == 44
+    assert json.loads(user_path.read_text(encoding="utf-8"))["config"]["max_turns"] == 33
+    await run(app, "/config reset max_turns --scope local")
+    assert "max_turns" not in json.loads(local_path.read_text(encoding="utf-8")).get("config", {})
+    await run(app, "/config reset max_turns")                       # no scope: the User file
+    assert "config.max_turns" in read_baseline(user_config_dir()).generated

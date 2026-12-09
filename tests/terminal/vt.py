@@ -115,7 +115,7 @@ class PanelHarness:
         """key 那一列的值（拿掉指標、欄位名稱與右邊的範圍欄；空白也拿掉，免得游標方塊的空格干擾）。"""
         for line in self.screen().splitlines():
             if line.startswith("❯ " + key):
-                value = line[2:].removeprefix(key).rstrip().removesuffix("—")
+                value = line[2:].removeprefix(key).rstrip().removesuffix("user（自動產生）").rstrip().removesuffix("—")
                 return "".join(value.split())
         return None
 

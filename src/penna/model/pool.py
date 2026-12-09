@@ -237,6 +237,14 @@ def _node_from_entry(nname: str, entry: dict[str, Any], cfg: "Config", errors: l
 _ENDPOINT_FIELDS = ("base_url", "model", "api_key")
 
 
+def _default_entry_rank(settings: "Settings") -> float:
+    """Source rank of the scope that supplied the models.nodes.default entry (the highest scope that defines it)."""
+    from ..config.sources import JSON_SOURCES, RANK
+
+    scopes = (getattr(settings, "node_layers", None) or {}).get("default") or {}
+    return max((RANK[sc] for sc in scopes if sc in JSON_SOURCES), default=RANK["local"])
+
+
 def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] | None = None,
                         warnings: list[str] | None = None) -> ModelNodeConfig:
     """主模型的節點。provider 先看 models.nodes.default 的 provider，沒有才看 AGENT_PROVIDER（cfg.provider）。
@@ -251,15 +259,23 @@ def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] |
     provider = (_parse_provider("models.nodes.default", entry.get("provider"), errors) if from_settings
                 else _parse_provider("AGENT_PROVIDER", getattr(cfg, "provider", ""), errors))
 
+    ranks: dict[str, float] = getattr(cfg, "endpoint_ranks", None) or {}
+    entry_rank = _default_entry_rank(settings)
+
+    def above_entry(key: str) -> bool:
+        """The ordinary settings resolver's value for `key` outranks the models.nodes.default entry (the entry is a JSON
+        value of its own scope; a real environment variable or flag beats it, a lower source does not)."""
+        return ranks.get(key, 0) >= entry_rank if ranks else key in above_env
+
     def pick(key: str, from_entry: str, from_cfg: str) -> str:
-        return from_cfg if key in above_env or not from_entry else from_entry
+        return from_cfg if above_entry(key) or not from_entry else from_entry
 
     entry_url = _entry_url(entry)
     entry_model = str(entry.get("model") or entry.get("name") or "").strip()
     if provider == LOCAL_PROVIDER:
         base_url = pick("base_url", normalize_base_url(entry_url) if entry_url else "", cfg.base_url)
         model = pick("model", entry_model, cfg.model)
-        if "api_key" in above_env:
+        if above_entry("api_key"):
             api_key, api_key_env = cfg.api_key, ""
         else:
             api_key = str(entry.get("api_key") or entry.get("apiKey") or "").strip() or cfg.api_key
@@ -269,7 +285,7 @@ def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] |
         own_url = node_base_url(provider, entry_url) if entry_url and from_settings else ""
         base_url = (cfg.base_url if flag_url else own_url) or provider_default(provider, "default_base_url")
         model = pick("model", entry_model, cfg.model) or provider_default(provider, "default_model")
-        if "api_key" in above_env:
+        if above_entry("api_key"):
             api_key, api_key_env = cfg.api_key, ""
         else:
             api_key = str(entry.get("api_key") or entry.get("apiKey") or "").strip() or "local"

@@ -393,7 +393,7 @@ class SettingsPanel:
         top = min(max(top, self.cursor - height + 1), self.cursor)
         self.offsets["Config"] = top
         key_w = min(24, max(_cwidth(r.key) for r in rows) + 1)
-        scope_w = 9
+        scope_w = 17          # 「user（自動產生）」是 16 格
         longest = max(_cwidth(r.shown) for r in rows) + 14
         value_w = max(8, min(width - key_w - scope_w - 4, max(36, longest)))
         out: list[Fragments] = []

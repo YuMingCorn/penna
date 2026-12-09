@@ -4,6 +4,7 @@ Every setting is looked up in the same nine sources, lowest to highest:
 
     default < packaged .env < ~/.penna/.env < User JSON < Project JSON < project .env < Local JSON < real environment < CLI flag
 
+A Generated Default (a User file value Penna wrote itself) ranks just below ~/.penna/.env, above the packaged .env.
 `resolve` takes every value the sources supply for one key and returns a single `Resolved` record: the value in
 force, its Effective Source, and the Shadowed Values it hides. Nothing else in the code base decides which source
 wins; display (/config, panel, startup notice) and `Config` construction both read these records.
@@ -61,11 +62,22 @@ class Resolved:
         return self.source != "default" and not self.generated
 
 
+def _rank(c: Candidate) -> float:
+    """A Generated Default sits in User Scope's file but ranks just below ~/.penna/.env (ADR 0001, amendment 2026-12-09):
+    the user's own .env edit beats a value Penna wrote; an Explicit Value keeps User's rank."""
+    return RANK["user_env"] - 0.5 if c.generated else RANK[c.source]
+
+
+def effective_rank(resolved: "Resolved") -> float:
+    """The rank of the value in force, on the same scale as `RANK` (a Generated Default sits just below ~/.penna/.env)."""
+    return _rank(resolved.effective)
+
+
 def resolve(key: str, candidates: Iterable[Candidate],
             rejected: Iterable[tuple[Candidate, str]] = ()) -> Resolved:
     """Highest-ranked candidate wins; the other written values become its Shadowed Values (the built-in default is
     kept apart: it is not a written value). A "default" candidate is required."""
-    ordered = sorted(candidates, key=lambda c: RANK[c.source])
+    ordered = sorted(candidates, key=_rank)
     if not ordered or ordered[0].source != "default":
         raise ValueError(f"{key} 缺少內建預設值")
     top = ordered[-1]
@@ -183,6 +195,8 @@ def describe(item: Resolved | Candidate) -> str:
 
 
 def short_label(resolved: Resolved) -> str:
+    if resolved.generated:
+        return "user（自動產生）"
     return SHORT_LABELS[resolved.source]
 
 

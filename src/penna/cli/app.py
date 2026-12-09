@@ -103,6 +103,9 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
             loaded = load_env_fn()
     else:
         loaded = load_env_fn()
+    if loaded.unreadable:
+        console.print(Text(f"· .env 檔不是 UTF-8，已略過：{'、'.join(loaded.unreadable)}（請另存成 UTF-8）", style="yellow"),
+                      soft_wrap=True)
     child_env.dotenv_names |= loaded.names | set(getattr(args, "dotenv_names", ()))
     project_env_names = loaded.project_dotenv_names | frozenset(getattr(args, "dotenv_project_names", ()))
     workdir = Path(args.workdir).expanduser().resolve() if args.workdir else env_workdir()

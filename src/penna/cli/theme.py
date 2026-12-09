@@ -185,7 +185,7 @@ THEMES: dict[str, Theme] = {
 
 DEFAULT_THEME = "nebula"
 
-_active: Theme = THEMES.get(os.environ.get("PENNA_THEME", "").strip().lower(), THEMES[DEFAULT_THEME])
+_active: Theme = THEMES[DEFAULT_THEME]
 
 
 def current_theme() -> Theme:
@@ -206,9 +206,13 @@ def list_themes() -> list[Theme]:
 
 
 def startup_theme(saved: str = "") -> Theme:
-    """啟動時的主題：PENNA_THEME 優先，其次是存在 ~/.penna/settings.json 的主題（/theme 寫的），都不認得就用 nebula。"""
-    for name in (os.environ.get("PENNA_THEME", ""), saved):
-        key = (name or "").strip().lower()
-        if key in THEMES:
-            return set_theme(key)
-    return set_theme(DEFAULT_THEME)
+    """啟動時的主題：照設定來源的固定順序（PENNA_THEME 環境變數高於 ~/.penna/settings.json 的主題，/theme 寫的），
+    不認得就用 nebula。"""
+    from ..config.sources import SourceInputs, resolve_settings
+    from ..context.config import SETTING_DEFS
+
+    raw = os.environ.get("PENNA_THEME")
+    inputs = SourceInputs(real_env={"PENNA_THEME": raw} if raw is not None else {})
+    found = resolve_settings(SETTING_DEFS, ["theme"], inputs, {"user": {"theme": saved}} if saved else {})["theme"]
+    key = str(found.value or "").strip().lower()
+    return set_theme(key if key in THEMES else DEFAULT_THEME)

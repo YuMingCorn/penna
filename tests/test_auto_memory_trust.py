@@ -211,3 +211,22 @@ def test_build_prints_no_dotenv_notice_when_nothing_was_ignored(dirs, tmp_path, 
     _build_env(monkeypatch, tmp_path, LoadedEnv([], set()))
     _layout, out = _build(tmp_path)
     assert "專案 .env" not in out
+
+
+# ---- R4：不是 UTF-8 的 .env 不讓啟動當掉 ----------------------------------------------------
+
+def test_a_non_utf8_dotenv_is_skipped_and_named_not_a_crash(env_files):
+    project, cfg = env_files
+    (cfg / ".env").write_bytes("USER_ONLY_VAR=caf\xe9\n".encode("latin-1"))        # 0xE9 alone is not valid UTF-8
+    (project / ".env").write_text("PROJECT_ONLY_VAR=1\n", encoding="utf-8")
+    loaded = load_env()
+    assert loaded.unreadable == (str(cfg / ".env"),)
+    assert "USER_ONLY_VAR" not in loaded.names and "PROJECT_ONLY_VAR" in loaded.names     # the readable file still loads
+    from penna.context.config import user_dotenv_file
+    assert user_dotenv_file() is None
+
+
+def test_build_prints_one_warning_naming_the_unreadable_dotenv(dirs, tmp_path, monkeypatch):
+    _build_env(monkeypatch, tmp_path, LoadedEnv([], set(), frozenset(), frozenset(), (), ("C:/x/.env",)))
+    _layout, out = _build(tmp_path)
+    assert out.count("C:/x/.env") == 1 and "不是 UTF-8" in out

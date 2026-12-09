@@ -388,3 +388,29 @@ async def test_two_node_names_that_sanitize_to_one_variable_are_refused(tmp_path
     assert f"PENNA_KEY_A_B={KEY}" in user_env_path().read_text(encoding="utf-8")
     await dispatch(f"/model add default http://z.test/v1 m low --api-key {KEY}", app)
     assert "沒有新增節點" in out(app)
+
+
+# ---- R5：/model remove 一併刪掉不再有人用的金鑰那一行 ----
+
+@pytest.mark.asyncio
+async def test_model_remove_deletes_its_key_line_when_no_other_node_names_the_variable(tmp_path):
+    app = make_app(tmp_path)
+    await dispatch(f"/model add my-node http://side.test/v1 m low --api-key {KEY}", app)
+    await dispatch("/config set max_turns 7", app)          # an unrelated line must stay too
+    set_user_env_var("OTHER_VAR", "keep-me")
+    await dispatch("/model remove my-node", app)
+    shown = out(app)
+    assert "PENNA_KEY_MY_NODE" in shown and "刪掉" in shown and KEY not in shown
+    text = user_env_path().read_text(encoding="utf-8")
+    assert "PENNA_KEY_MY_NODE" not in text and KEY not in text and "OTHER_VAR=keep-me" in text
+    assert "PENNA_KEY_MY_NODE" not in os.environ
+
+
+@pytest.mark.asyncio
+async def test_model_remove_keeps_the_key_line_while_another_node_still_names_the_variable(tmp_path):
+    app = make_app(tmp_path)
+    await dispatch(f"/model add my-node http://side.test/v1 m low --api-key {KEY}", app)
+    await dispatch("/model add twin http://twin.test/v1 m low --key-env PENNA_KEY_MY_NODE", app)
+    await dispatch("/model remove my-node", app)
+    assert f"PENNA_KEY_MY_NODE={KEY}" in user_env_path().read_text(encoding="utf-8")
+    assert "還有節點 twin 在用" in out(app) and KEY not in out(app)
