@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import re
+import shlex
+import sys
 from dataclasses import MISSING, dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Literal, Mapping, NamedTuple, TypeVar, cast
@@ -206,6 +208,21 @@ def _owned_by(old: Path, path: Path) -> bool:
     return want is not None and bool(runs) and all(_manifest_workdir(traces / run / "manifest.json") == want for run in runs)
 
 
+def _move_memory_command(old: Path, new: Path, *, windows: bool) -> str:
+    """把舊資料夾的 memory/ 搬進新資料夾的一行指令，給使用者自己複製執行（penna 不自動搬）。
+    新資料夾這時還不存在，所以先建資料夾。路徑都用單引號包起來：POSIX 用 shlex.quote；
+    PowerShell 單引號裡只有單引號要加倍（彎單引號 PowerShell 也當引號，一樣加倍）。"""
+    src, dst = str(old / "memory"), str(new / "memory")
+    if not windows:
+        return f"mkdir -p {shlex.quote(str(new))} && mv {shlex.quote(src)} {shlex.quote(dst)}"
+
+    def quote(text: str) -> str:
+        return "'" + re.sub("['‘’‚‛]", lambda m: m.group() * 2, text) + "'"
+
+    return (f"New-Item -ItemType Directory -Force -Path {quote(str(new))} | Out-Null; "
+            f"Move-Item -LiteralPath {quote(src)} -Destination {quote(dst)}")
+
+
 def _migrate_legacy_folder(projects: Path, path: Path) -> str:
     old, new = projects / legacy_path_key(str(path)), projects / sanitize_path_key(str(path))
 
@@ -219,8 +236,14 @@ def _migrate_legacy_folder(projects: Path, path: Path) -> str:
             if not pending():          # 等鎖的時候，另一個行程已經搬完了
                 return ""
             if not _owned_by(old, path):
-                return (f"· 找到舊命名的資料夾 {old}，但裡面的紀錄不能證明它只屬於 {path}（舊命名會讓不同路徑共用同一個資料夾），"
+                note = (f"· 找到舊命名的資料夾 {old}，但裡面的紀錄不能證明它只屬於 {path}（舊命名會讓不同路徑共用同一個資料夾），"
                         f"所以沒有動它；這個專案改用 {new}")
+                if not (old / "memory").is_dir():
+                    return note
+                windows = sys.platform == "win32"
+                # 指令單獨一行，整行複製貼上就能執行；是否搬由使用者決定（猜錯會讓記憶跨專案外洩）
+                return (f"{note}。如果裡面的 memory/ 確實是這個專案的，複製下一行{'（PowerShell）' if windows else ''}"
+                        f"可以把它搬過去：\n{_move_memory_command(old, new, windows=windows)}")
             os.rename(old, new)        # 同一個磁碟上的改名是原子的：不複製、不刪除，中途當掉也只會是搬完或沒搬
     except OSError as e:
         return f"· 無法把 {old} 改名為 {new}（{e}）；兩個資料夾都留著，這個專案改用 {new}"

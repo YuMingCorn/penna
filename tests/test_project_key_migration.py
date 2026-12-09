@@ -12,8 +12,9 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 from hypothesis import HealthCheck, example, given, settings
@@ -244,6 +245,43 @@ def test_a_folder_is_left_alone_unless_every_run_in_it_is_proven_to_be_this_proj
     notes = migrate_legacy_project_folders(work, config_dir=cfg)
     assert len(notes) == 1 and "沒有動它" in notes[0]
     assert _all_trees(cfg) == before and not _new(cfg, work).exists()
+
+
+def test_an_unproven_folder_with_memory_gets_a_copyable_move_command_and_nothing_is_moved(work, cfg):
+    old = _old_folder(cfg, work)
+    for session in old.glob("*.jsonl"):                            # only memory/ is left, so nothing proves who owns it
+        session.unlink()
+    shutil.rmtree(old / "traces")
+    before = _all_trees(cfg)
+    [note] = migrate_legacy_project_folders(work, config_dir=cfg)
+    lines = note.splitlines()
+    assert len(lines) == 2 and "沒有動它" in lines[0]
+    command = config_module._move_memory_command(old, _new(cfg, work), windows=sys.platform == "win32")
+    assert lines[1] == command                                     # the command is alone on its line, ready to copy
+    assert str(old / "memory") in command and str(_new(cfg, work) / "memory") in command
+    assert _all_trees(cfg) == before and not _new(cfg, work).exists()
+
+
+def test_an_unproven_folder_without_memory_gets_the_plain_notice(work, cfg):
+    old = _old_folder(cfg, work, memory=False)
+    _manifest(old, RUN, work / "elsewhere")
+    [note] = migrate_legacy_project_folders(work, config_dir=cfg)
+    assert "沒有動它" in note and "\n" not in note
+
+
+def test_the_move_command_for_posix_quotes_every_path():
+    old, new = PurePosixPath("/home/me/it's here/old"), PurePosixPath("/home/me/it's here/new")
+    assert config_module._move_memory_command(old, new, windows=False) == (
+        "mkdir -p '/home/me/it'\"'\"'s here/new' && "
+        "mv '/home/me/it'\"'\"'s here/old/memory' '/home/me/it'\"'\"'s here/new/memory'")
+
+
+def test_the_move_command_for_powershell_quotes_every_path_and_doubles_every_kind_of_single_quote():
+    old, new = PureWindowsPath("C:/Users/O'Neil/p $x/old"), PureWindowsPath("C:/Users/O\u2019Neil/p `x/new")
+    assert config_module._move_memory_command(old, new, windows=True) == (
+        "New-Item -ItemType Directory -Force -Path 'C:\\Users\\O\u2019\u2019Neil\\p `x\\new' | Out-Null; "
+        "Move-Item -LiteralPath 'C:\\Users\\O\'\'Neil\\p $x\\old\\memory' "
+        "-Destination 'C:\\Users\\O\u2019\u2019Neil\\p `x\\new\\memory'")
 
 
 def test_the_memory_folder_of_the_git_root_moves_even_when_penna_starts_in_a_subfolder(tmp_path, cfg):
