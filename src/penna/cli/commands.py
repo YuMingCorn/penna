@@ -494,17 +494,17 @@ async def cmd_build(app: App, args: str) -> Result:
 
     cfg = app.agent.config
     was_plan = cfg.mode == "plan"
+    mgr = app.agent.services.checkpoints
+    if mgr is not None:   # 先拍檢查點再換模式：Esc 落在等待快照時，仍留在 plan 模式
+        cp = await asyncio.to_thread(mgr.snapshot, "pre-build", len(app.agent.scope.session.messages))
+        if cp is not None:
+            app.agent.scope.session.log("checkpoint", **cp.record())
+            app.console.print(Text(f"· 已建立 pre-build 檢查點 #{cp.id}（可用 /rewind {cp.id} 還原）", style="dim"))
     if was_plan:
         back = cfg.pre_plan_mode or "default"
         _set_mode(app, back, "/build")
         app.console.print(f"已切回 {back} 模式"
                           + ("（寫入類工具會再詢問）" if back == "default" else ""))
-    mgr = app.agent.services.checkpoints
-    if mgr is not None:
-        cp = await asyncio.to_thread(mgr.snapshot, "pre-build", len(app.agent.scope.session.messages))
-        if cp is not None:
-            app.agent.scope.session.log("checkpoint", **cp.record())
-            app.console.print(Text(f"· 已建立 pre-build 檢查點 #{cp.id}（可用 /rewind {cp.id} 還原）", style="dim"))
     plan_file = _plan_path(app)
     has_assistant_plan = False
     if was_plan:
@@ -1372,11 +1372,12 @@ async def cmd_model(app: App, args: str) -> Result | None:
     node_name, new_model = pool.switch_role("lead", raw)
     app.agent.discard_sidecar("/model")   # 換了模型：背景摘要的快取前綴與模型都不同了
     app.agent.scope.model = new_model
-    resolve = getattr(new_model, "resolve_name", None)
-    name = await resolve() if resolve else new_model.name
     classifier = getattr(app.agent.services.permissions, "classifier", None)
     if classifier is not None and getattr(app.cfg, "classifier_model", "") == "" and not pool.routing.classifier:
         classifier.model = pool.for_role("classifier")
+    # 狀態全部改完才等網路：Esc 落在這裡時，lead 與分類器已經一致，只少了確認訊息
+    resolve = getattr(new_model, "resolve_name", None)
+    name = await resolve() if resolve else new_model.name
     c.print(f"已切換模型：{name}（節點 {node_name}）")
     if node_name not in known:
         c.print(Text(f"其他角色仍使用原節點的模型，沒有被改到（lead 改用複製出來的節點 {node_name}）。", style="dim"))
