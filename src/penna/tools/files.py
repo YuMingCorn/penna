@@ -639,6 +639,24 @@ def glob_regex(parts: list[str]) -> re.Pattern:
     return re.compile(rx, re.IGNORECASE if os.name == "nt" else 0)
 
 
+def _glob_split(base: Path, parts: list[str]) -> tuple[Path, list[str]]:
+    """樣式開頭沒有萬用字元的幾段接在 base 後面成為搜尋的起點，其餘是要比對的部分。"""
+    i = 0
+    while i < len(parts) - 1 and not _MAGIC.search(parts[i]):
+        i += 1
+    return base.joinpath(*parts[:i]), parts[i:]
+
+
+def _glob_target(args: dict, workdir: Path) -> Path:
+    """權限檢查的目標：path 加上樣式的固定前綴（"../outside/*.txt" 的搜尋起點是 ../outside，不是 path）。"""
+    base = resolve_path(workdir, str(args.get("path") or "."))
+    pattern = str(args.get("pattern") or "").replace("\\", "/")
+    if pattern.startswith("/") or re.match(r"^[A-Za-z]:", pattern):
+        return base          # 工具會拒絕絕對樣式，不會真的搜尋
+    root, _ = _glob_split(base, [p for p in pattern.split("/") if p not in ("", ".")])
+    return root.resolve()
+
+
 def _glob(args: dict, ctx: ToolContext) -> str:
     base = resolve_path(ctx.workdir, args.get("path") or ".")
     pattern = args["pattern"].replace("\\", "/")
@@ -647,10 +665,7 @@ def _glob(args: dict, ctx: ToolContext) -> str:
     parts = [p for p in pattern.split("/") if p not in ("", ".")]
     if not parts:
         return "(no matches)"
-    i = 0
-    while i < len(parts) - 1 and not _MAGIC.search(parts[i]):
-        i += 1
-    root, rest = base.joinpath(*parts[:i]), parts[i:]
+    root, rest = _glob_split(base, parts)
     if not root.is_dir():
         return "(no matches)"
     try:
@@ -834,7 +849,7 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
                       "Skips .env and .env.* files (templates such as .env.example are listed)."),
              obj({"pattern": {"type": "string"}, "path": {"type": "string", "description": "Directory to search."}},
                  ["pattern"]),
-             _async(_glob), kind="read", read_only=True, path_arg="path"),
+             _async(_glob), kind="read", read_only=True, path_arg="path", target_path_fn=_glob_target),
         Tool("Grep", ("Search file contents with a regular expression (ripgrep syntax). Skips hidden, ignored "
                       "and binary files, and never searches .env and .env.* files inside a directory; "
                       "to search one, set path to that file (the user is asked first)."),

@@ -95,6 +95,7 @@ class Tool:
     timeout_s: float | None = None
     normalize_args: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     example_args: dict[str, Any] | None = None
+    target_path_fn: Callable[[dict, Path], Path | None] | None = None   # 要檢查的目標路徑不只是 path_arg 時用（Glob 的樣式前綴）
 
     def __post_init__(self) -> None:
         max_timeout = float_constant("MAX_TOOL_TIMEOUT")
@@ -156,6 +157,8 @@ class Tool:
             "name": self.name, "description": self.description, "parameters": self.parameters}}
 
     def target_path(self, args: dict, workdir: Path) -> Path | None:
+        if self.target_path_fn is not None:
+            return self.target_path_fn(args, workdir)
         if not self.path_arg:
             return None
         return resolve_path(workdir, str(args.get(self.path_arg) or "."))
