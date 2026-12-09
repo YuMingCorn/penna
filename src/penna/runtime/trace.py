@@ -410,6 +410,12 @@ def _response_message(text: str, reasoning: str, calls: dict[int, dict[str, Any]
     return msg
 
 
+def repetition_label(model: Any) -> dict[str, Any]:
+    """The repetition guard's runaway char cap of the model, so a trace shows why a long reply was cut."""
+    cfg = getattr(model, "repetition_config", None) or getattr(getattr(model, "base", None), "repetition_config", None)
+    return {} if cfg is None else {"repetition_max_chars": cfg.max_channel_chars}
+
+
 def engine_label(model: Any) -> dict[str, Any]:
     dialect = getattr(model, "dialect", None)
     if dialect is None:

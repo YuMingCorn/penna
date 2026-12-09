@@ -26,7 +26,7 @@ from ..config.defaults import int_constant
 from ..utils.redact import redact
 from .compact import (ALL_USER_MESSAGES_TAG, RECOVERY_HEADER_END, SHARD_SECTIONS, SUMMARY_SECTIONS, USER_MESSAGE_TAG,
                       CompactionConfig, estimate_text, estimate_tokens, join_instruction, precompute_instruction,
-                      read_summary_reply, shard_instruction, shrink_for_summary)
+                      is_cut_reason, read_summary_reply, shard_instruction, shrink_for_summary)
 
 
 class SummaryModel(Protocol):
@@ -372,6 +372,9 @@ async def _shard(model: SummaryModel, request: list[dict[str, Any]], tools: list
                 if sections is not None:
                     return sections
                 why = "the reply did not contain its section headings"
+            else:
+                if is_cut_reason(why):   # the same request would be cut at the same place: do not send it again
+                    break
         raise ShardFailed(why)
     finally:
         if started is not None:
@@ -391,6 +394,8 @@ async def _single(model: SummaryModel, request: list[dict[str, Any]], tools: lis
             continue
         if not why:
             return text
+        if is_cut_reason(why):   # the same request would be cut at the same place: do not send it again
+            break
     raise ShardFailed(why)
 
 

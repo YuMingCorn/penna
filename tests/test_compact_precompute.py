@@ -314,3 +314,37 @@ async def test_a_summary_that_quotes_a_kept_answer_with_broken_options_does_not_
     _points(ctx, swap_in=-50, precompute_in=-5000)
     events = await _step(ctx)
     assert _kinds(events)[-1] == "CompactionDone:swap"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["length", "max_tokens", "repetition_abort"])
+async def test_a_cut_summary_request_is_not_sent_again(finish):
+    from penna.context.precompute import ShardFailed, _single
+
+    class CutModel:
+        calls = 0
+
+        async def stream(self, messages, tools):
+            CutModel.calls += 1
+            yield ev.TextDelta(text="half a summary")
+            yield ev.StreamDone(finish_reason=finish)
+
+    with pytest.raises(ShardFailed, match="cut"):
+        await _single(CutModel(), [{"role": "user", "content": "x"}], [], None)
+    assert CutModel.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_an_empty_summary_reply_is_still_retried_once():
+    from penna.context.precompute import ShardFailed, _single
+
+    class EmptyModel:
+        calls = 0
+
+        async def stream(self, messages, tools):
+            EmptyModel.calls += 1
+            yield ev.StreamDone(finish_reason="stop")
+
+    with pytest.raises(ShardFailed):
+        await _single(EmptyModel(), [{"role": "user", "content": "x"}], [], None)
+    assert EmptyModel.calls == 2

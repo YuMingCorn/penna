@@ -11,6 +11,7 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from ..config.defaults import float_constant, int_constant
+from ..model.repetition import without_runaway_cap
 from ..runtime import events as ev
 from ..utils.json_text import loads_untrusted
 
@@ -581,25 +582,31 @@ def _cut_reason(finish: str) -> str:
     return ""
 
 
+def is_cut_reason(why: str) -> bool:
+    """True when `why` (from read_summary_reply) says the reply was cut: the same request would be cut again."""
+    return why.startswith("the reply was cut")
+
+
 async def _read_stream(stream: Any, on_usage: Callable[[int, int, int], None] | None = None,
                        on_first_event: Callable[[], None] | None = None) -> StreamReply:
     """Read a summary reply to its end. A StreamRestart throws away what came before it, the cut mark included."""
     parts: list[str] = []
     called, cut = False, ""
-    async for e in stream:
-        if on_first_event is not None:
-            on_first_event()
-        if isinstance(e, ev.TextDelta):
-            parts.append(e.text)
-        elif isinstance(e, ev.StreamRestart):
-            parts.clear()
-            called, cut = False, ""
-        elif isinstance(e, ev.ToolCallStart):
-            called = True
-        elif isinstance(e, ev.StreamDone):
-            cut = _cut_reason(e.finish_reason)
-        elif isinstance(e, ev.Usage) and on_usage is not None:
-            on_usage(e.prompt_tokens, e.completion_tokens, e.cached_tokens)
+    with without_runaway_cap():   # a long summary is cut only by max_tokens, not by the repetition guard's char cap
+        async for e in stream:
+            if on_first_event is not None:
+                on_first_event()
+            if isinstance(e, ev.TextDelta):
+                parts.append(e.text)
+            elif isinstance(e, ev.StreamRestart):
+                parts.clear()
+                called, cut = False, ""
+            elif isinstance(e, ev.ToolCallStart):
+                called = True
+            elif isinstance(e, ev.StreamDone):
+                cut = _cut_reason(e.finish_reason)
+            elif isinstance(e, ev.Usage) and on_usage is not None:
+                on_usage(e.prompt_tokens, e.completion_tokens, e.cached_tokens)
     return StreamReply("".join(parts).strip(), called, cut)
 
 

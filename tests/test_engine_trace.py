@@ -43,6 +43,7 @@ async def test_request_records_the_engine_next_to_the_guards(tmp_path):
     [request] = [r for r in rows_of(session, "request") if r["agent"] == "lead"]
     assert request["engine"] == {"name": "vllm", "source": "setting", "max_concurrency": 3}
     assert request["guards"] == {"g": 1}                                   # guards 本身不變
+    assert request["repetition_max_chars"] == 32000                        # the runaway char cap in force
     [call] = [r for r in rows_of(session, "model_call") if r["role"] == "turn"]
     assert call["engine"] == "vllm"
 

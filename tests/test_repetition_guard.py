@@ -433,3 +433,28 @@ async def test_query_loop_finishes_after_repetition_abort(tmp_path):
     assert any(isinstance(e, StreamDone) for e in events)
     assert isinstance(events[-1], ev.Done)
     assert resp.pulls < 50 and resp.closed
+
+
+def test_summary_stream_has_no_runaway_char_cap():
+    from penna.model.repetition import without_runaway_cap
+    with without_runaway_cap():
+        d = RepetitionDetector(RepetitionConfig(max_channel_chars=500))
+    capped = RepetitionDetector(RepetitionConfig(max_channel_chars=500))
+    for i in range(200):
+        line = f"step {i}: value {i * i}\n"
+        assert d.feed("text", line) is None
+    assert any(capped.feed("text", f"step {i}: value {i * i}\n") for i in range(200))
+    assert RepetitionDetector(RepetitionConfig(max_channel_chars=500))._no_runaway_cap is False   # the flag does not leak
+
+
+@pytest.mark.asyncio
+async def test_read_stream_for_a_summary_lifts_the_runaway_cap():
+    from penna.context.compact import _read_stream
+
+    async def stream():
+        d = RepetitionDetector(RepetitionConfig(max_channel_chars=500))   # built inside the read, as a model does
+        for i in range(200):
+            assert d.feed("text", f"step {i}: value {i * i}\n") is None
+            yield ev.TextDelta(text="x")
+    reply = await _read_stream(stream())
+    assert len(reply.text) == 200

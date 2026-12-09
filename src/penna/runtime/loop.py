@@ -16,7 +16,7 @@ from ..runtime.executor import CallBreaker, EventQueue, Forwarded, PermissionRes
 from ..runtime.hooks import HookOrigin, ask_model
 from ..runtime.limits import settle
 from ..runtime.loop_guard import LoopGuard
-from ..runtime.trace import engine_label, model_label, trace_stream, traced
+from ..runtime.trace import engine_label, model_label, repetition_label, trace_stream, traced
 
 if TYPE_CHECKING:
     from ..runtime.agent import Agent
@@ -369,7 +369,7 @@ class TurnRunner:
                                       language=cfg.language, max_turns=cfg.max_turns, workdir=str(scope.workdir),
                                       guards=dict(cfg.guards), window_tokens=agent.window_tokens(),
                                       compact_clear_at=eff.clear_at, compact_summarize_at=eff.summarize_at,
-                                      **engine_label(scope.model))
+                                      **engine_label(scope.model), **repetition_label(scope.model))
         memory_block, memory_events = await _select_memories(agent, self.prompt)
         for e in memory_events:
             yield self.out(e)
