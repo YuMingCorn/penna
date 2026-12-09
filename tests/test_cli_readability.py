@@ -112,6 +112,21 @@ def test_help_is_grouped():
     assert "/config" in text and "/quit" in text
 
 
+def test_help_names_the_keys_that_really_interrupt_clear_and_leave():
+    # Real behavior (tests/test_screen_keys_m2.py): Esc interrupts; Ctrl-C clears a draft first and interrupts only
+    # when the box is empty; Ctrl-D (and Ctrl-C when idle) need a second press in the full-screen TUI.
+    buf = io.StringIO()
+    print_help(Console(file=buf, width=200))
+    lines = buf.getvalue().splitlines()
+    esc = next(line for line in lines if line.startswith("Esc"))
+    ctrl_c = next(line for line in lines if line.startswith("Ctrl-C"))
+    ctrl_d = next(line for line in lines if line.startswith("Ctrl-D"))
+    exit_row = next(line for line in lines if "/exit" in line)
+    assert "中斷" in esc
+    assert "清空" in ctrl_c and "中斷" in ctrl_c and "連按兩次離開" in ctrl_c
+    assert "連按兩次" in ctrl_d and "連按兩次" in exit_row
+
+
 def test_edit_result_shows_whole_diff_without_file_headers():
     buf = io.StringIO()
     r = Renderer(Console(file=buf, width=100, force_terminal=False))

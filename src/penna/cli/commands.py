@@ -208,7 +208,11 @@ def command(
 
 
 HELP_TITLE = "指令："
-CTRL_NOTE = "Ctrl-C  中斷目前這次請求"
+KEY_NOTES = (
+    "Esc  中斷目前的請求或指令（全螢幕：輸入框有字時連按兩次清空）",
+    "Ctrl-C  輸入框有字時清空；空白時中斷請求（全螢幕：閒置時連按兩次離開）",
+    "Ctrl-D  輸入框空白時離開（全螢幕：連按兩次）",
+)
 SKILL_NOTE = "/<skill 名稱> [文字]  直接載入該 skill 再執行（/skills 列出可用的）"
 
 
@@ -234,7 +238,8 @@ def print_help(console: Console) -> None:
             table.add_row(usage, desc)
     console.print(table)
     console.print(SKILL_NOTE)
-    console.print(CTRL_NOTE)
+    for note in KEY_NOTES:
+        console.print(note)
 
 
 @command("/help", "", "顯示說明", "general")
@@ -242,7 +247,7 @@ def cmd_help(app: App, args: str) -> Result | None:
     print_help(app.console)
 
 
-@command("/exit", "", "離開（也可按 Ctrl-D）", "general", aliases=("/quit", "/q"))
+@command("/exit", "", "離開（空白輸入框按 Ctrl-D 也行，全螢幕要連按兩次）", "general", aliases=("/quit", "/q"))
 def cmd_exit(app: App, args: str) -> Result:
     return Result(exit=True)
 

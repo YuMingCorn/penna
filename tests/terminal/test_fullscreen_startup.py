@@ -74,7 +74,7 @@ def test_lines_typed_right_after_spawn_are_handled_after_startup_and_the_checkpo
     home, work = dirs
     with start(["-m", "penna", "--trust", "--workdir", str(work)], home, work, PENNA_PROFILE_STARTUP="1") as term:
         term.send("/help\r")                     # 第一幀之前就打：輸入還在等 cli.app 匯入與 build()
-        term.wait_for("中斷目前這次請求", 60)      # /help 輸出的最後一行（標題捲出畫面了）：啟動完成之後照樣被處理
+        term.wait_for("輸入框空白時離開", 60)      # /help 輸出的最後一行（Ctrl-D 那行）（標題捲出畫面了）：啟動完成之後照樣被處理
         term.send(CTRL_D * 2)                    # 空白時 Ctrl-D 要按兩次才離開
         assert term.wait_exit(60) == 0
         table = ANSI.sub("", term.raw[term.raw.rfind(ALT_OFF):]).replace("\r\n", "\n")
