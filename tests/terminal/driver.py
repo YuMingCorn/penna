@@ -20,6 +20,8 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from wcwidth import wcwidth
+
 COLS, ROWS = 120, 40
 
 
@@ -210,8 +212,22 @@ class TerminalSession:
 
     def screen_lines(self) -> list[str]:
         """目前整個畫面，一列一個字串（右邊的空白已去掉）。中文字佔兩格，列字串裡仍只出現一次。"""
+        # Not pyte's `display`: when penna draws a narrow character over one half of a Chinese character, pyte leaves an
+        # empty cell behind and `display` raises IndexError on every later read. An empty cell is skipped here, as the
+        # second half of a wide character is.
         with self._lock:
-            return [line.rstrip() for line in self._screen.display]
+            rows = []
+            for y in range(self._screen.lines):
+                cells, text, skip = self._screen.buffer[y], [], False
+                for x in range(self._screen.columns):
+                    data = cells[x].data
+                    if skip or data == "":
+                        skip = False
+                        continue
+                    text.append(data)
+                    skip = wcwidth(data[0]) == 2
+                rows.append("".join(text).rstrip())
+            return rows
 
     def screen_text(self) -> str:
         return "\n".join(self.screen_lines())

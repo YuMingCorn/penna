@@ -15,7 +15,6 @@ import re
 import sys
 import threading
 import time
-import types
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -31,35 +30,14 @@ HISTORY_TALLY = re.compile(r"(\d[\d,]*)/(\d[\d,]*) history")
 
 # ---- starting the program -----------------------------------------------------------------------------------------
 
-def _screen_lines(term: TerminalSession) -> list[str]:
-    """`TerminalSession.screen_lines()` without pyte's crash. When penna draws a narrow character over one half of a
-    Chinese (two cell) character, pyte leaves an empty cell behind and its `display` raises IndexError on every
-    later read, until that cell is drawn again. Here an empty cell is skipped, as the second half of a wide one is."""
-    with term._lock:
-        screen = term._screen
-        rows = []
-        for y in range(screen.lines):
-            cells, text, skip = screen.buffer[y], [], False
-            for x in range(screen.columns):
-                data = cells[x].data
-                if skip or data == "":
-                    skip = False
-                    continue
-                text.append(data)
-                skip = wcwidth(data[0]) == 2
-            rows.append("".join(text).rstrip())
-        return rows
-
-
 def open_tui(workdir: Path, server: ScriptedModelServer, *, home: Path | None = None, timeout: float = 60.0) -> TerminalSession:
     """Start the full-screen penna in a pseudo terminal against `server`, like `harness.start_tui`, and return when the
-    welcome banner and an empty prompt show. The session reads its rows with `_screen_lines` from the start."""
+    welcome banner and an empty prompt show."""
     home = home or workdir.with_name(workdir.name + "-home")
     workdir.mkdir(parents=True, exist_ok=True)
     argv = [sys.executable, "-m", "penna", "--trust", "--workdir", str(workdir), "--base-url", server.base_url,
             "--api-key", API_KEY, "--model", server.model]
     term = TerminalSession.start(argv, isolated_env(home, server, tui=True), workdir)
-    term.screen_lines = types.MethodType(_screen_lines, term)          # type: ignore[method-assign]
     try:
         term.wait_for("Welcome to penna", timeout)
         term.wait_until(lambda: prompt_text(term) == "", timeout, "an empty prompt line")
