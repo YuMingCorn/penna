@@ -929,9 +929,9 @@ class FullScreen:
         names = [r.name for r in rows]
         if row.status == "running":
             if row.stoppable and self.agent_stop is not None and self.agent_stop(row.name):
-                self.notice = f"已停止 {row.name}"
+                self.notice = f"已停止 {row.title}"
             else:
-                self.notice = f"{row.name} 在前景執行，不能單獨停止（Esc 中斷整個請求）"
+                self.notice = f"{row.title} 在前景執行，不能單獨停止（Esc 中斷整個請求）"
             self._select(self._agent_sel)
             return
         if self.agent_clear is not None:
@@ -946,7 +946,7 @@ class FullScreen:
         row = next((r for r in self._selectable() if r.name == name), None)
         if name is None or row is None:
             return
-        title = f"{name}（{row.description}）" if row.description else name
+        title = f"{row.title}（{row.description}）" if row.description else row.title
 
         def status() -> str:
             now = next((r for r in self._selectable() if r.name == name), None)

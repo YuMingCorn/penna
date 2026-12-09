@@ -60,6 +60,7 @@ class AgentCard:
     description: str = ""
     model: str = ""
     background: bool = False
+    title: str = ""                  # 畫面上的名字（agent 類型）；空字串時用 name
     status: AgentState = "running"
     activity: str = ""               # 例如「執行 Read」「等待確認 Bash」
     summary: str = ""                # 結束後的「完成（12 次工具 · 34.5k tokens · 1m 3s）」括號內文字

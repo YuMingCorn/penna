@@ -222,6 +222,7 @@ class SubagentSpawned(Event):
     model: str = ""             # 子 agent 用的模型名（逐字稿區塊標題用）
     background: bool = False
     label: str = ""             # 不含「(background task_N)」的乾淨描述；空字串時用 description
+    title: str = ""             # 畫面上的名字（agent 類型，例如 general-purpose）；空字串時用 name
 
 
 @dataclass(kw_only=True)
@@ -230,6 +231,7 @@ class SubagentFinished(Event):
     stop_reason: str
     turns: int
     result_preview: str = ""
+    title: str = ""             # 畫面上的名字（agent 類型）；空字串時用 name
     description: str = ""
     tool_calls: int = 0
     duration_s: float = 0.0

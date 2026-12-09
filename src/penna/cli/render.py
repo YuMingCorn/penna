@@ -469,7 +469,7 @@ def agent_text(console: Console, card: AgentCard, expanded: bool, *, log: list[s
     """● <name>(<描述>) <model> ＋ ⎿ <狀態>。收合時子 agent 的工具卡不印；展開時縮排列在下面。"""
     t = Text()
     t.append(glyph(console, "●") + " ", style=AGENT_DOT_STYLE[card.status])
-    t.append(card.name, style="bold")
+    t.append(card.title or card.name, style="bold")
     if card.description:
         t.append("(", style="dim")
         t.append(card.description, style="#cbd5e1")
@@ -982,13 +982,14 @@ class Renderer:
         elif isinstance(e, ev.SubagentSpawned) and self.card_sink is not None:
             self.end_stream()
             self._card_seq += 1
-            card = AgentCard(f"agent{self._card_seq}", e.name, e.label or e.description, e.model, e.background)
+            card = AgentCard(f"agent{self._card_seq}", e.name, e.label or e.description, e.model, e.background,
+                             title=e.title)
             self._agent_cards[e.name] = card.id
             self._set_card(card)
         elif isinstance(e, ev.SubagentFinished) and self.card_sink is not None and self._agent_card(e.name) is not None:
             self._finish_agent_card(e)
         elif isinstance(e, ev.SubagentSpawned):
-            self._line(f"· {self._prefix(e.agent)}派出子 agent {e.name}：{e.description}", "magenta")
+            self._line(f"· {self._prefix(e.agent)}派出子 agent {e.title or e.name}：{e.description}", "magenta")
         elif isinstance(e, ev.SubagentFinished):
             preview = e.result_preview.replace("\n", " ")[:80]
             meta = [e.stop_reason, f"{e.turns} 輪"]
@@ -1005,7 +1006,7 @@ class Renderer:
             prefix = "背景子 agent" if e.background else "子 agent"
             desc = f"（{e.description}）" if e.description else ""
             tail = f"：{preview}" if preview else ""
-            self._line(f"· {prefix} {e.name}{desc} 結束（{' · '.join(meta)}）{tail}", "magenta dim")
+            self._line(f"· {prefix} {e.title or e.name}{desc} 結束（{' · '.join(meta)}）{tail}", "magenta dim")
         elif isinstance(e, ev.WorktreeCreated):
             self._line(f"· {self._prefix(e.agent)}建立 worktree：任務 #{e.task_id} → {e.path}（{e.branch}）", "cyan")
         elif isinstance(e, ev.WorktreeRemoved):

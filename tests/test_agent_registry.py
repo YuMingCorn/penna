@@ -95,3 +95,33 @@ def test_stop_calls_handle_only_while_running():
     assert reg.stop("a") and calls == [1]
     reg.finish("a", STOPPED)
     assert not reg.stop("a") and calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_is_shown_by_its_type_not_its_internal_id(tmp_path):
+    lead = FakeModel([*call("Agent", {"description": "look", "prompt": "read a.txt"}, "a1"), usage(1000, 50)],
+                     [*text("done"), usage(1200, 30)])
+    ctx = _agent(tmp_path, lead, _sub_script())
+    from penna.runtime.loop import query
+    spawned = [e async for e in query("go", ctx) if isinstance(e, ev.SubagentSpawned)]
+    assert [e.title for e in spawned] == ["general-purpose"]
+    sub = ctx.services.agent_registry.snapshot(_now())[1]
+    assert sub.title == "general-purpose" and sub.title != sub.name
+
+
+@pytest.mark.asyncio
+async def test_plain_mode_names_the_agent_type_at_spawn_and_at_finish(tmp_path):
+    import io
+    from rich.console import Console
+    from penna.cli.render import Renderer
+    lead = FakeModel([*call("Agent", {"description": "look", "prompt": "read a.txt"}, "a1"), usage(1000, 50)],
+                     [*text("done"), usage(1200, 30)])
+    ctx = _agent(tmp_path, lead, _sub_script())
+    out = io.StringIO()
+    r = Renderer(Console(file=out, width=120, color_system=None))
+    from penna.runtime.loop import query
+    async for e in query("go", ctx):
+        if isinstance(e, (ev.SubagentSpawned, ev.SubagentFinished)):
+            r.handle(e)
+    lines = [ln for ln in out.getvalue().splitlines() if "子 agent" in ln]
+    assert len(lines) == 2 and all("general-purpose" in ln and "sub1" not in ln for ln in lines), lines

@@ -75,8 +75,8 @@ def _line(row: AgentRow, shells: int, name_w: int, width: int, level: int,
     left.append(POINTER if selected else INDENT, style=f"bold {theme.accent}")
     left.append(glyph, style=style)
     left.append(" ")
-    left.append(row.name, style="bold" if row.name == MAIN else "")
-    left.append(" " * max(0, name_w - Text(row.name).cell_len))
+    left.append(row.title, style="bold" if row.name == MAIN else "")
+    left.append(" " * max(0, name_w - Text(row.title).cell_len))
     act = _activity(row, shells)
     extra = [act] if act else []
     if level < 2 and row.description and row.name != MAIN:
@@ -128,7 +128,7 @@ def agent_panel_lines(rows: Sequence[AgentRow], width: int, *, shells: Mapping[s
     width = max(20, width)
 
     def build(level: int) -> tuple[list[Text], bool]:
-        name_w = max((Text(r.name).cell_len for r in shown), default=0)
+        name_w = max((Text(r.title).cell_len for r in shown), default=0)
         out, cuts = [], False
         for r in shown:
             line, cut = _line(r, shells.get(r.name, 0), name_w, width, level, selected=r.name == selected)

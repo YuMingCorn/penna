@@ -30,7 +30,8 @@ def _args_summary(args: dict[str, Any]) -> str:
 @dataclass(eq=False)
 class AgentEntry:
     id: str
-    name: str                     # 顯示名稱：子 agent 的名字，lead 是 "main"
+    name: str                     # 內部名字（sub1、sub1.sub2），也是登記表的 key；lead 是 "main"
+    title: str = ""               # 畫面上的名字（agent 類型）；空字串時用 name
     description: str = ""
     model: str = ""
     background: bool = False
@@ -50,6 +51,7 @@ class AgentRow:
     """snapshot 回傳給渲染端的唯讀一列。"""
     id: str
     name: str
+    title: str
     description: str
     model: str
     background: bool
@@ -77,9 +79,9 @@ class AgentRegistry:
             entry.usage = usage
             entry.model = model or entry.model
 
-    def start(self, name: str, *, description: str = "", model: str = "", background: bool = False,
+    def start(self, name: str, *, title: str = "", description: str = "", model: str = "", background: bool = False,
               usage: UsageTracker | None = None, stop: Callable[[], bool] | None = None) -> AgentEntry:
-        entry = AgentEntry(name, name, description=description, model=model, background=background,
+        entry = AgentEntry(name, name, title=title, description=description, model=model, background=background,
                            started=time.monotonic(), started_wall=time.time(), usage=usage, stop=stop)
         self._entries[name] = entry
         return entry
@@ -146,7 +148,7 @@ class AgentRegistry:
             end = entry.finished if entry.finished is not None else now
             own = entry.usage.total if entry.usage is not None else None
             rows.append(AgentRow(
-                id=entry.id, name=entry.name, description=entry.description, model=entry.model,
+                id=entry.id, name=entry.name, title=entry.title or entry.name, description=entry.description, model=entry.model,
                 background=entry.background, status=entry.status, activity=entry.activity,
                 since_wall=entry.started_wall, elapsed_s=max(0.0, end - entry.started),
                 prompt_tokens=own.prompt_tokens if own else 0, completion_tokens=own.completion_tokens if own else 0,

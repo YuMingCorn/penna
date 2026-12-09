@@ -15,7 +15,7 @@ WALL = time.mktime((2026, 12, 10, 14, 2, 0, 0, 0, -1))
 
 def row(name="a", *, status="running", activity="執行 Read", desc="survey auth", elapsed=63.0, up=12000, down=1100,
         wall=WALL) -> AgentRow:
-    return AgentRow(id=name, name=name, description=desc, model="m", background=True, status=status, activity=activity,
+    return AgentRow(id=name, name=name, title=name, description=desc, model="m", background=True, status=status, activity=activity,
                     since_wall=wall, elapsed_s=elapsed, prompt_tokens=up, completion_tokens=down, stoppable=True)
 
 
@@ -139,3 +139,10 @@ def test_agent_segment_is_dropped_first_on_a_narrow_terminal():
     narrow = seg(3, 5, width)
     assert "agents" not in narrow
     assert "↑5.0k" in narrow and "ctx" in narrow
+
+
+def test_the_panel_prints_the_agent_type_not_the_internal_id():
+    from dataclasses import replace
+    rows = [replace(row("sub1"), title="general-purpose")]
+    text = "\n".join(ln.plain for ln in agent_panel_lines(rows, 100))
+    assert "general-purpose" in text and "sub1" not in text
