@@ -104,4 +104,8 @@ def test_a_subagent_works_in_a_fresh_context_and_only_its_report_comes_back_to_t
     assert "swordfish" in tool_texts(sub_second)[-1]
     report = tool_texts(parent_last)[-1]
     assert "SUB-REPORT: secret.txt says swordfish." in report
-    assert "Read secret.txt" not in all_text(parent_last)       # the sub-agent's own steps stay out of the parent's context
+    # the sub-agent's own steps stay out of the parent's context: one tool result (the report), no Read call, no raw file text
+    assert len(tool_texts(parent_last)) == 1
+    parent_calls = [c["function"]["name"] for m in parent_last.messages for c in m.get("tool_calls") or []]
+    assert parent_calls == ["Agent"]
+    assert tool_texts(sub_second)[-1] not in all_text(parent_last)
