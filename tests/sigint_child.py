@@ -58,7 +58,7 @@ SCENARIOS: dict[str, dict] = {
     "ptk_idle_key_event": {"ptk": True, "preload": ["<KI>", "QUICK one", "/exit"]},
     # D：要呼叫模型的斜線指令跑到一半被中斷：回到提示字元，對話不變，下一個請求照常
     "slash_recap_interrupt": {"lines": ["QUICK one", "/recap HANGSLASH", "QUICK two"]},
-    "slash_compact_interrupt": {"lines": ["QUICK one", "/compact HANGSLASH", "QUICK two"]},
+    "slash_compact_interrupt": {"lines": ["QUICK one " + "x" * 6000, "/compact HANGSLASH", "QUICK two"]},  # the first message is long enough that /compact asks the model
 }
 
 SCEN: dict = {}

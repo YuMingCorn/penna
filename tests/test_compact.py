@@ -183,6 +183,9 @@ async def test_overflow_error_forces_compaction_and_retries_once(tmp_path):
 
     model = M(text("摘要"), text("好了"))
     ctx, s = make(tmp_path, model)
+    for i in range(8):   # long enough that a summary can shorten the conversation
+        s.append({"role": "user", "content": f"old question {i} " + "x" * 800})
+        s.append({"role": "assistant", "content": f"old answer {i} " + "y" * 800})
     events = await collect(query("hi", ctx))
     assert of(events, ev.CompactionStarted)[0].reason == "overflow"
     assert events[-1].final_text == "好了" and events[-1].stop_reason == "end_turn"

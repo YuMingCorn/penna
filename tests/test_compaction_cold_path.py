@@ -61,3 +61,18 @@ async def test_summary_keeps_an_image_message_as_blocks_with_the_header_in_front
     assert isinstance(first["content"], list)
     assert first["content"][0]["type"] == "text" and "SUMMARY" in first["content"][0]["text"]
     assert first["content"][1:] == [{"type": "text", "text": "look at this picture"}, image]
+
+
+@pytest.mark.asyncio
+async def test_no_summary_request_when_even_an_empty_summary_cannot_shorten_the_conversation(tmp_path):
+    model = FakeModel(text("SUMMARY"))
+    agent, s = _agent(tmp_path, model, keep_recent_turns=5)   # the kept tail covers the whole conversation
+    s.append({"role": "user", "content": "hello"})
+    s.append({"role": "assistant", "content": "hi"})
+    before = list(s.messages)
+    events = await _run(agent)
+    assert model.requests == []
+    done = [e for e in events if isinstance(e, ev.CompactionDone)]
+    assert len(done) == 1 and done[0].tokens_after == done[0].tokens_before
+    assert "不會讓對話變短" in done[0].detail
+    assert s.messages == before

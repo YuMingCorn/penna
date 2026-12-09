@@ -498,6 +498,13 @@ class LLMSummarizer:
         # 要摘要的內容本身可能就放不進上下文（溢位時一定如此）：先截短再送
         summary_budget = (cfg.summarize_at // 2 if overflow else cfg.summarize_at) - estimate_text(system)
         to_summarize = shrink_for_summary(to_summarize, max(2_000, summary_budget))
+        # 連空白的摘要都換不出較短的對話（尾段已涵蓋幾乎全部，例如剛壓縮完）：摘要請求只是白花，直接當作沒變短
+        floor = _header_then_tail(_recovery_header(agent, "", originals, tail, len(originals) - len(tail), prompt, cfg,
+                                                   overflow=overflow, nine=self.nine), tail)
+        if _shorter(agent, floor)[0] is None:
+            tokens.low_yield_clears = 0
+            yield _unchanged(agent, tokens, cfg, before, shown_before, "summary")
+            return
         # 尾段之後留給主模型逐字看的訊息：兩種摘要請求都要告訴摘要模型，它只摘要在這之前的內容
         cut = bool(tail) and len(tail) < len(msgs)
         first_kept, kept = (originals[-len(tail)], len(tail)) if cut else (None, 0)

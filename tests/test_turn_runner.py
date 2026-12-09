@@ -59,6 +59,13 @@ class _Boom(FakeModel):
         yield  # pragma: no cover  讓這個函式成為 async generator
 
 
+def _long_history(agent, pairs: int = 8) -> None:
+    """Old turns long enough that a summary can make the conversation shorter (a one-message conversation cannot)."""
+    for i in range(pairs):
+        agent.scope.session.append({"role": "user", "content": f"old question {i} " + "x" * 800})
+        agent.scope.session.append({"role": "assistant", "content": f"old answer {i} " + "y" * 800})
+
+
 async def _events(agent, prompt: str = "go") -> list[ev.Event]:
     return [e async for e in run_query(prompt, agent)]
 
@@ -100,6 +107,7 @@ async def test_a_plain_answer_at_the_limits_completes(tmp_path):
 @pytest.mark.asyncio
 async def test_an_overflow_retry_does_not_use_up_the_last_turn(tmp_path):
     agent = make_agent(tmp_path, _OverflowOnce(text("summary"), text("done")), max_turns=1)
+    _long_history(agent)
     events = await _events(agent)
     done = events[-1]
     assert isinstance(done.terminal, ev.TerminalCompleted) and done.final_text == "done" and done.turns == 1
@@ -112,7 +120,9 @@ async def test_an_overflow_after_a_successful_turn_is_retried_again(tmp_path):
     overflow = _Overflow("maximum context length exceeded: too many tokens")
     model = _Scripted(overflow, text("summary 1"), call("Glob", {"pattern": "*"}),
                       overflow, text("summary 2"), text("done"))
-    events = await _events(make_agent(tmp_path, model))
+    agent = make_agent(tmp_path, model)
+    _long_history(agent)
+    events = await _events(agent)
     done = events[-1]
     assert isinstance(done.terminal, ev.TerminalCompleted) and done.final_text == "done"
     assert [e.reason for e in events if isinstance(e, ev.CompactionStarted)] == ["overflow", "overflow"]
@@ -122,7 +132,9 @@ async def test_an_overflow_after_a_successful_turn_is_retried_again(tmp_path):
 async def test_two_overflows_with_no_successful_turn_between_them_stop_with_an_error(tmp_path):
     overflow = _Overflow("maximum context length exceeded: too many tokens")
     model = _Scripted(overflow, text("summary"), overflow)
-    events = await _events(make_agent(tmp_path, model))
+    agent = make_agent(tmp_path, model)
+    _long_history(agent)
+    events = await _events(agent)
     assert isinstance(events[-1].terminal, ev.TerminalError)
     assert [e.reason for e in events if isinstance(e, ev.CompactionStarted)] == ["overflow"]
 

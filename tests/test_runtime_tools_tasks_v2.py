@@ -998,11 +998,14 @@ async def test_compact_summarizes_when_clearing_is_not_enough(tmp_path):
 @pytest.mark.asyncio
 async def test_compact_lets_cancellation_through_without_touching_history(tmp_path):
     ctx, s = make(tmp_path, _CancelledModel())
-    s.append({"role": "user", "content": "q"})
+    for i in range(8):   # long enough that a summary can shorten the conversation: the request goes out and is cancelled
+        s.append({"role": "user", "content": f"old question {i} " + "x" * 800})
+        s.append({"role": "assistant", "content": f"old answer {i} " + "y" * 800})
+    before = [m["content"] for m in s.messages]
     with pytest.raises(asyncio.CancelledError):
         async for _ in compact_context(ctx, _ScriptedTokens(500), "q", force_reason="overflow"):
             pass
-    assert [m["content"] for m in s.messages] == ["q"]
+    assert [m["content"] for m in s.messages] == before
 
 
 def test_context_helpers_handle_missing_pieces(tmp_path):
