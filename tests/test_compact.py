@@ -219,7 +219,7 @@ async def test_summary_failure_falls_back_to_current_request(tmp_path):
     ctx.reconfigure(compaction=replace(ctx.config.compaction, clear_at=100, summarize_at=100))
     events = await collect(query("新問題", ctx))
     # threshold reason: the failed summary keeps every message, only a notice says so
-    assert "摘要失敗，對話保持原樣" in of(events, ev.CompactionDone)[0].detail
+    assert "摘要失敗" in of(events, ev.CompactionDone)[0].detail
     assert s.messages[0]["content"] == "舊" * 2000 and events[-1].final_text == "ok"
 
 

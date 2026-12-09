@@ -535,8 +535,7 @@ class LLMSummarizer:
             if not overflow:   # a manual or threshold compaction must not throw the conversation away: the context still fits
                 tokens.low_yield_clears = 0
                 done = _unchanged(agent, tokens, cfg, before, shown_before, "summary")
-                done.detail = (f"摘要失敗，對話保持原樣：{e if isinstance(e, SummaryCut) else type(e).__name__}"
-                               "（下次門檻或再執行 /compact 會重試）")
+                done.detail = (f"摘要失敗：{e if isinstance(e, SummaryCut) else type(e).__name__}；對話保持原樣，下次門檻或再執行 /compact 會重試")
                 yield done
                 return
             text = "(摘要失敗，較早的對話已捨棄；最近幾輪保留在下面。完整紀錄在下面列出的檔案，需要時可以讀取)"

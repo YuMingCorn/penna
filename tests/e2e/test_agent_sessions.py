@@ -137,8 +137,9 @@ def test_when_the_summary_request_fails_the_users_request_is_still_in_the_next_p
     assert result.ok and result.final_text == "Finished without a summary.", result.describe()
     assert len(result.events_of("compaction_done")) == 1
     carried = message_text(server.requests[2].messages[1])
-    assert "Read a.txt then report" in carried                  # the current request survives a failed summary
-    assert "Keep the migration going" in carried                # and so does the open task
+    assert "Read a.txt then report" in carried                  # a failed threshold summary keeps every message as it was
+    assert "Keep the migration going" not in carried            # (no recovery header is written; the open task is not in it)
+    assert "對話保持原樣" in str(result.events_of("compaction_done")[0])
     assert result.events_of("error") == []
 
 

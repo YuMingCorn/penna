@@ -313,8 +313,10 @@ async def test_a_failed_summary_still_carries_the_kept_text(tmp_path):
 
     ctx, s, model = await _worked_session(tmp_path, keep_recent_turns=0)
     ctx.services.model_pool = ModelPool.single(Down())   # 壓縮用的是模型池的 compact 角色
-    await _compact_now(ctx)
-    assert _skill_text(ctx, "tdd") in _header(s) and ANSWER in _header(s)
+    msgs_before = list(s.messages)
+    events = await _compact_now(ctx)
+    # a manual compaction whose summary fails keeps the conversation as it was, kept text included
+    assert s.messages == msgs_before and "對話保持原樣" in [e for e in events if isinstance(e, ev.CompactionDone)][0].detail
 
 
 @pytest.mark.asyncio

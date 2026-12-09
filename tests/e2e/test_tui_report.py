@@ -343,9 +343,5 @@ def test_a_summary_cut_at_the_output_limit_leaves_a_usable_session_and_says_so(c
     assert SUMMARY_ASK not in cut_second_summary.last_text
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="items 6/7: when the second summary is cut at the output limit, the placeholder "
-                          "'(摘要失敗，較早的對話已捨棄…)' replaces the whole earlier conversation, including the "
-                          "first summary, which had been written fine (runtime/compaction.py LLMSummarizer except branch)")
 def test_a_cut_second_summary_does_not_throw_away_the_first_summary(cut_second_summary):
     assert "alpha-7731" in cut_second_summary.last_text, "summary one is gone from the request after the failed compaction"

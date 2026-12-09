@@ -293,7 +293,7 @@ async def test_compaction_keeps_the_conversation_when_every_node_fails(tmp_path)
     events = await run_query(agent, "read big.txt")
     [done] = [e for e in events if isinstance(e, ev.CompactionDone) and e.kind == "summary"]
     session = agent.scope.session
-    assert done.detail.startswith("摘要失敗，對話保持原樣") and pool.slept == [0.5, 1.0] and a.calls + b.calls == 4
+    assert done.detail.startswith("摘要失敗") and "對話保持原樣" in done.detail and pool.slept == [0.5, 1.0] and a.calls + b.calls == 4
     assert session.messages[0]["content"] == "earlier request"      # threshold reason: nothing is thrown away
     assert "earlier answer" in session.messages[1]["content"]
     assert events[-1].final_text == "lead done"

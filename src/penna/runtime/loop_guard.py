@@ -247,8 +247,8 @@ class LoopGuard:
         """
         if tool_name == "Bash":
             self._bash_since_edit += 1
-            limit = int(int_constant("BASH_NO_PROGRESS_STREAK") if self._limits.get("bash_no_progress") is None
-                        else self._limits["bash_no_progress"])
+            explicit = self._limits["bash_no_progress"]
+            limit = int(int_constant("BASH_NO_PROGRESS_STREAK") if explicit is None else explicit)
             if self._bash_since_edit == limit:
                 self._nudge_pending = (
                     "<loop-guard-nudge>\n"

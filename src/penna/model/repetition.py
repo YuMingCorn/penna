@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Iterator, Literal
+from typing import Literal
+
+from ..utils.stream_flags import NO_RUNAWAY_CAP
 
 Channel = Literal["thinking", "text", "tool_args"]
 CHANNELS: tuple[Channel, ...] = ("thinking", "text", "tool_args")
@@ -13,19 +13,6 @@ _MIN_LINE_CHARS = 8
 _MIN_UNIT_CHARS = 8
 _RUNAWAY_SAMPLE_CHARS = 80
 _CHANNELS_EXEMPT_FROM_RUNAWAY_CAP: tuple[Channel, ...] = ("tool_args",)
-
-# A summary request has no runaway char cap: a long, honest summary is cut only by max_tokens. Set by
-# `without_runaway_cap()`; a detector reads it when its stream starts, so the flag follows the task that reads the stream.
-_NO_RUNAWAY_CAP: ContextVar[bool] = ContextVar("penna_no_runaway_cap", default=False)
-
-
-@contextmanager
-def without_runaway_cap() -> Iterator[None]:
-    token = _NO_RUNAWAY_CAP.set(True)
-    try:
-        yield
-    finally:
-        _NO_RUNAWAY_CAP.reset(token)
 
 
 @dataclass
@@ -69,7 +56,7 @@ class RepetitionDetector:
         self._block_repeats = max(self._max_repeats, self._max_line_repeats)
         self._tail_cap = self._window * self._block_repeats
         self._states: dict[str, _ChannelState] = {ch: _ChannelState() for ch in CHANNELS}
-        self._no_runaway_cap = _NO_RUNAWAY_CAP.get()
+        self._no_runaway_cap = NO_RUNAWAY_CAP.get()
 
     def feed(self, channel: Channel, delta: str) -> RepetitionAlert | None:
         if not self.config.enabled or not delta:

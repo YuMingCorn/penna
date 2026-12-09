@@ -436,7 +436,7 @@ async def test_query_loop_finishes_after_repetition_abort(tmp_path):
 
 
 def test_summary_stream_has_no_runaway_char_cap():
-    from penna.model.repetition import without_runaway_cap
+    from penna.utils.stream_flags import without_runaway_cap
     with without_runaway_cap():
         d = RepetitionDetector(RepetitionConfig(max_channel_chars=500))
     capped = RepetitionDetector(RepetitionConfig(max_channel_chars=500))

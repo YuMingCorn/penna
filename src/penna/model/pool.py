@@ -819,8 +819,8 @@ class ModelPool:
         full = [primary] + [n for n in self.fallback_order if n in self.models and n != primary]
         chain = [n for n in full if self.breaker(n).usable()] or full
         if len(full) > 1:   # another node can answer: do not wait for this one to come back, switch at once
-            for n in full:
-                self.models[n].connect_retry_budget_s = 0.0
+            for each in full:
+                self.models[each].connect_retry_budget_s = 0.0
 
         def say(text: str) -> list[ev.Event]:
             notice = ev.Notice(text=text)

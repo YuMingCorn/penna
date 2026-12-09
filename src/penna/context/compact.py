@@ -11,9 +11,9 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from ..config.defaults import float_constant, int_constant
-from ..model.repetition import without_runaway_cap
 from ..runtime import events as ev
 from ..utils.json_text import loads_untrusted
+from ..utils.stream_flags import without_runaway_cap
 
 if TYPE_CHECKING:
     from ..model.client import ModelClient
