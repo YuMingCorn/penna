@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from penna.cli.commands import dispatch
 from penna.context.memory import (INDEX_NAME, MemoryLayout, memory_prompt_section, render_selected_memories,
                                   resolve_layout, scan_all_headers)
 from penna.context.project import ProjectContext
@@ -16,6 +17,7 @@ from penna.context.settings import load_settings
 from penna.tools import default_tools
 
 from .agent_factory import scoped_engine
+from .helpers.cov_cli_commands import make_app, out
 from .memory_helpers import layout_at, make_dir_link, write_md
 
 TOOLS = default_tools()
@@ -302,3 +304,17 @@ def test_a_folder_link_inside_the_user_folder_that_leaves_it_is_not_scanned(worl
     if not make_dir_link(outside, layout.user.dir / "link"):
         pytest.skip("this system cannot create a directory link")
     assert [h.rel for h in scan_all_headers(layout)] == ["user_ok.md"]
+
+
+@pytest.mark.asyncio
+async def test_the_context_report_has_one_memory_row_per_scope_with_its_topic_count(world, tmp_path):
+    work, _hidden, layout = world
+    write_md(layout.dir / "project_a.md", name="A", description="a", type="project")
+    write_md(layout.user.dir / "user_b.md", name="B", description="b", type="user")
+    write_md(layout.user.dir / "user_c.md", name="C", description="c", type="user")
+    app = make_app(work)
+    app.console.width = 400                 # a pytest temporary path is long enough to squeeze the other columns
+    app.agent.use_project(ProjectContext.load(work, tmp_path / "h", memory_layout=layout))
+    await dispatch("/context", app)
+    words = [line.split() for line in out(app).splitlines() if "default" in line and "個主題" in line]
+    assert {w[1]: w[3] for w in words} == {"project": "1", "user": "2"}
