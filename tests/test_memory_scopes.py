@@ -250,6 +250,27 @@ def test_the_user_folder_is_read_without_a_prompt_but_every_write_asks(world, mo
         assert _verdict(work, layout, tool, args, mode) == want, (tool, mode)
 
 
+class _AllowAll:
+    async def classify(self, tool, args, context):
+        return "allow", "looks fine"
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_in_auto_mode_the_classifier_cannot_approve_a_write_to_the_user_folder(world, tmp_path, moved):
+    """auto 模式下，非規則來源的 ask 會交給分類器；使用者層的寫入不能交出去，資料夾被設定搬到 ~/.penna 外面也一樣。"""
+    import asyncio
+    work, hidden, layout = world
+    if moved:
+        layout = resolve_layout(work, env={}, config_dir=hidden, user_trusted_dir=str(tmp_path / "mine"))
+    scoped = scoped_engine(work, "auto", memory_layout=layout, classifier=_AllowAll())
+    for tool, args in _five(layout.user.dir):
+        d = asyncio.run(scoped.engine.check_async(scoped.at, TOOLS.get(tool), args))
+        assert d.verdict == ("ask" if tool in ("Write", "Edit") else "allow"), (tool, moved, d)
+    project = asyncio.run(scoped.engine.check_async(scoped.at, TOOLS.get("Write"),
+                                                    {"file_path": str(layout.dir / "a.md"), "content": "x"}))
+    assert project.verdict == "allow"
+
+
 def test_a_folder_in_neither_scope_still_asks(world, tmp_path):
     work, _hidden, layout = world
     outside = tmp_path / "other"

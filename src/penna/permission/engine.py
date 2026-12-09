@@ -1002,7 +1002,7 @@ class PermissionEngine:
 
     async def check_async(self, at: CheckScope, tool: Tool, args: dict, context: list[dict] | None = None) -> Decision:
         d = self.check(at, tool, args)
-        if d.verdict == "ask" and at.mode == "auto" and d.source != "rule" \
+        if d.verdict == "ask" and at.mode == "auto" and d.source not in ("rule", "memory") \
                 and tool.kind not in NO_ALWAYS_KINDS \
                 and not self._guarded(at, tool, args):
             return await self._classify(tool, args, context or [])
