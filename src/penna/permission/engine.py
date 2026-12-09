@@ -17,9 +17,10 @@ from typing import Callable, Literal, NamedTuple, Protocol
 from ..context.config import PROJECT_DIR_NAME, USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, user_config_dir
 from ..context.memory import FileMemoryStore, PathTraversalError, memory_target
 from ..context.project import guard_root, user_home
-from ..context.settings import add_local_allow
+from ..context.settings import add_local_allow, settings_files
 from ..tools.base import Tool, is_secret_env_name
 from ..tools.web import url_host
+from .trust import TRUST_FILE_NAME
 from .bash_policy import (
     DENY_PATTERNS,
     _ASSIGNMENT,
@@ -47,6 +48,11 @@ from .rules import Rule, parse_rule
 
 Verdict = Literal["allow", "ask", "deny"]
 NO_ALWAYS_KINDS = {"git_merge"}
+# bypassPermissions 也要問的系統資料夾：刪改它們或它們底下的東西（B3）
+_SYSTEM_DIRS = ("C:/Windows", "C:/Program Files", "C:/Program Files (x86)", "C:/ProgramData",
+                "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/sbin", "/sys", "/usr", "/var",
+                "/System", "/Library", "/Applications")
+_HOME_VARS = re.compile(r"^(?:\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%)(?=$|[\\/])", re.IGNORECASE)
 MODE_LABELS: dict[str, str] = {
     "default": "標準互動模式。使用者逐一批准每個操作。",
     "acceptEdits": "檔案編輯自動批准（.git、.penna（worktrees 與 plans 除外）、.env、AGENTS.md 除外）；其他所有變更操作需提示。",
@@ -1269,7 +1275,34 @@ class PermissionEngine:
                 return Decision("ask", "讀取工作區之外的路徑", "default")
             return Decision("allow", f"命中 allow 規則 {r}", "rule")
         if at.mode == "bypassPermissions" and tool.kind not in NO_ALWAYS_KINDS:
+            if (reason := self._bypass_still_asks(at, tool, args)) is not None:
+                return Decision("ask", reason, "guard")
             return Decision("allow", "bypassPermissions 模式", "mode")
+        return None
+
+    def _bypass_still_asks(self, at: CheckScope, tool: Tool, args: dict) -> str | None:
+        """bypassPermissions 也要問的寫入（B3）。其餘受保護的路徑（.git、.env、記憶）照 Claude Code 放行。
+        - penna 自己的控制檔：settings.json、settings.local.json、trust.json。一個 bypass 對話改掉它們，
+          之後每個對話的 deny 規則和專案信任都跟著變
+        - Bash 刪改關鍵路徑：控制檔所在的資料夾和它們的上層（工作區、家目錄、磁碟根目錄）、工作區的 .git、系統資料夾
+        只看指令文字，盡力而為（同 _bash_file_deny）。"""
+        controls = [at.resolved(f) for f in (*settings_files(at.workdir), user_config_dir() / TRUST_FILE_NAME)]
+        if tool.kind == "edit":
+            target = self._target(at, tool, args)
+            return "修改 penna 的設定或信任檔" if target is not None and at.resolved(target) in controls else None
+        if tool.kind != "bash":
+            return None
+        workdir = at.resolved(at.workdir)
+        for view, redirects in _file_deny_views(str(args.get("command", ""))):
+            for word in file_targets(view, redirects)[1]:
+                path = _shell_write_path(at, word, workdir)
+                if path is None:
+                    continue
+                if path in controls:
+                    return "Bash 指令修改 penna 的設定或信任檔"
+                if (any(c.is_relative_to(path) for c in controls) or path == workdir / ".git"
+                        or any(path.is_relative_to(d) for d in _system_dirs(at))):
+                    return f"Bash 指令刪改關鍵路徑 {path}"
         return None
 
     def decide(self, at: CheckScope, tool: Tool, args: dict) -> Decision:
@@ -1445,3 +1478,30 @@ class PermissionEngine:
         if self.persists(tool):
             add_local_allow(self.local_settings, [str(r) for r in rules])
         return rules
+
+
+
+def _system_dirs(at: CheckScope) -> list[Path]:
+    roots = [os.environ.get("SystemRoot") or "", *_SYSTEM_DIRS]
+    return [at.resolved(Path(d)) for d in dict.fromkeys(roots) if d and Path(d).is_absolute()]
+
+
+def _shell_write_path(at: CheckScope, word: str, workdir: Path) -> Path | None:
+    """Bash 寫入目標的實際路徑：~、$HOME、%USERPROFILE% 換成家目錄，結尾的萬用字元段落換成它的資料夾（rm -rf ~/* 算刪家目錄）。"""
+    home = user_home()
+    text = shell_drive_path(word)
+    if home is not None:
+        text = _HOME_VARS.sub(lambda _: str(home).replace("\\", "/"), text)
+        if text == "~" or text.startswith(("~/", "~\\")):
+            text = str(home) + text[1:]
+    pieces = re.split(r"[\\/]", text)
+    while len(pieces) > 1 and (_GLOB_CHARS.search(pieces[-1]) or pieces[-1] in ("", ".")):
+        pieces.pop()
+    text = "/".join(pieces) or "/"
+    if "$" in text or "%" in text:   # 其他變數展開成什麼看不出來
+        return None
+    try:
+        path = Path(text)
+        return at.resolved(path if path.is_absolute() else workdir / path)
+    except (OSError, ValueError):
+        return None
