@@ -6,8 +6,9 @@ fails now, and when the problem is fixed pytest reports it, so the marker is rem
 regression guards. Item numbers: 1 history counter, 2 /clear, 3 /theme, 4 copying text, 5 colors of tool calls and
 Task markers, 6 compaction keeps the earlier summary, 7 a summary cut at the output limit.
 
-An xfail test has exactly one plain `assert`, the one that states the problem. A setup step that times out raises a
-different exception, so a broken harness shows as a failure and is never hidden by the marker.
+An xfail test has exactly one plain `assert`, the one that states the problem. Setup steps raise `TerminalTimeout` or
+`LookupError`, not `AssertionError`, so xfail does not hide a broken harness. (A script mismatch of the model server is an
+`AssertionError` when its `with` block ends; the fixtures that share one server with a guard test still show it there.)
 """
 
 from __future__ import annotations
@@ -125,14 +126,15 @@ def theme_run(tmp_path_factory) -> ThemeRun:
         with open_tui(base / "work", server) as term:
             before = chrome_colors(term)
             banner = locate(term, "╭")
-            assert banner is not None
+            if banner is None:
+                raise LookupError(f"no welcome banner on the screen\n{term.dump()}")
             banner_before = cell_fg(term, *banner)
             run_command(term, "/theme sunset", "已切換 TUI 主題為 sunset")
             term.wait_stable(0.5)
             banner = locate(term, "╭")
-            assert banner is not None, term.dump()
             reply = locate(term, "已切換 TUI 主題為 sunset")
-            assert reply is not None
+            if banner is None or reply is None:
+                raise LookupError(f"banner {banner} or confirmation line {reply} not on the screen\n{term.dump()}")
             return ThemeRun(before, chrome_colors(term), banner_before, cell_fg(term, *banner), cell_fg(term, *reply),
                             term.dump())
 

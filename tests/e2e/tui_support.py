@@ -168,11 +168,11 @@ def submit(term: TerminalSession, text: str, *, echo: bool = True, timeout: floa
 
 
 def rows_after(term: TerminalSession, text: str) -> list[str]:
-    """The screen rows from the last echo of the submitted line `text` down. When the echo has scrolled off the top
+    """The screen rows below the last echo of the submitted line `text`. When the echo has scrolled off the top
     (a long reply), nothing from an earlier request is on screen either, so all rows count."""
     rows = term.screen_lines()
     at = locate(term, f"▎> {text}", last=True)
-    return rows if at is None else rows[at[0]:]
+    return rows if at is None else rows[at[0] + 1:]
 
 
 def wait_answered(term: TerminalSession, text: str, timeout: float = 30.0) -> None:
@@ -195,7 +195,8 @@ def run_command(term: TerminalSession, command: str, done: str, *, echo: bool = 
 def compact(term: TerminalSession, timeout: float = 30.0) -> None:
     """Run `/compact` with the standard choice, and wait until the compaction result line shows."""
     submit(term, "/compact")
-    term.wait_for("選擇壓縮方式", 10)
+    term.wait_until(lambda: any("Enter 確認" in row for row in term.screen_lines()[-3:]), 10,
+                    "the choice list (its hint row)")
     time.sleep(0.8)                      # the choice list ignores keys for 0.5 s so a typed key cannot pick by accident
     term.send("\r")
     term.wait_until(lambda: any("上下文已壓縮" in row for row in rows_after(term, "/compact")), timeout,
