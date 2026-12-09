@@ -188,8 +188,4 @@ async def test_single_shot_keeps_other_slash_text_unchanged(isolated_env):
     _skill(work, "help", "和內建指令同名", BODY)
     code, session = await _single_shot(work, "/nope 原樣交給模型")
     assert code == 0 and _user_texts(session.messages)[0] == "/nope 原樣交給模型"
-    for f in sessions_dir(work).glob("*.jsonl"):
-        f.unlink()
-    code, session = await _single_shot(work, "/help")
-    assert code == 0 and _user_texts(session.messages)[0] == "/help"
-    assert _usage_lines(work) == []
+    assert _usage_lines(work) == []                              # 內建指令（/help）在 -p 被拒絕：tests/e2e/test_print_mode.py

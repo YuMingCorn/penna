@@ -443,7 +443,7 @@ async def test_print_mode_tells_the_user_once_when_the_trace_cannot_be_written(i
 
     shown = capsys.readouterr()
     assert rc == 0 and session.trace.failed != ""
-    assert shown.out.count(session.trace.failed) == 1 and "trace" in shown.out
+    assert shown.err.count(session.trace.failed) == 1 and "trace" in shown.err and session.trace.failed not in shown.out
 
 
 @pytest.mark.asyncio

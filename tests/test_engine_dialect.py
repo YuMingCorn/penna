@@ -377,7 +377,8 @@ async def run_startup(tmp_path, monkeypatch, capsys, routes, **env) -> str:
 
     monkeypatch.setattr(cli_app, "build", build_with_fake_engine)
     await cli_app.amain(["--workdir", str(tmp_path), "--trust", "-p", "hi"])
-    return capsys.readouterr().out
+    shown = capsys.readouterr()
+    return shown.out + shown.err                     # -p：通知和警告走 stderr
 
 
 OLLAMA_ROUTES = routes_of(get("/v1/models", listing(owned_by="library")), get("/api/tags", OLLAMA_TAGS),

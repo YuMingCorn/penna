@@ -270,7 +270,8 @@ async def run_amain(tmp_path, monkeypatch, capsys, engine: FakeOllama, **env) ->
 
     monkeypatch.setattr(cli_app, "build", build_with_fake_engine)
     await cli_app.amain(["--workdir", str(tmp_path), "--trust", "-p", "hi"])
-    return capsys.readouterr().out
+    shown = capsys.readouterr()
+    return shown.out + shown.err                     # -p：通知和警告走 stderr
 
 
 @pytest.mark.asyncio

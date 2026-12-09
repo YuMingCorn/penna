@@ -502,6 +502,7 @@ class Renderer:
                  diff_preview_lines: int | None = None,
                  clock: Callable[[], float] = time.monotonic):
         self.console = console or Console(highlight=False)
+        self.answer_console: Console | None = None      # 有值：模型的回覆文字寫到這裡（-p 的 stdout），其餘照常寫 console
         self.thresholds_fn = thresholds_fn
         self._result_preview_lines = result_preview_lines
         self._diff_preview_lines = diff_preview_lines
@@ -614,7 +615,7 @@ class Renderer:
             if self.console.is_terminal:
                 self.console.file.write("\x1b[2K\r")
             self._on_status_line = False
-        self.console.print(Text(text, style=style), end="", soft_wrap=True)
+        (self.answer_console or self.console).print(Text(text, style=style), end="", soft_wrap=True)
         if text:
             self._mid_line = not text.endswith("\n")
 
@@ -681,7 +682,7 @@ class Renderer:
         elif chars:
             self._line(f"✻ 思考 {chars} 字", "dim italic")
         if self._mid_line:
-            self.console.print()
+            (self.answer_console or self.console).print()
             self._mid_line = False
         if self._on_status_line:
             if self.console.is_terminal:

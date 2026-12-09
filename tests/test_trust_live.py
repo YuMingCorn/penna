@@ -74,5 +74,5 @@ async def test_with_trust_flag_the_project_hook_runs(tmp_path):
     assert "STUB-ANSWER" in out
     assert (tmp_path / "project-hook-ran").exists()
     assert (tmp_path / "user-hook-ran").exists()
-    assert err.strip() == ""
+    assert "AGENT_TRUST=1" not in err and "Traceback" not in err     # 已信任：沒有「受限」通知，也沒有錯誤
     assert not (tmp_path / "penna-home" / "trust.json").exists()   # --trust 只管這一次，不寫入清單

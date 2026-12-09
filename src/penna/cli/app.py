@@ -551,8 +551,7 @@ def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argpar
     boot = boot if boot is not None else BootstrapState.start()
     args = args if args is not None else parse_args(argv)
     setup_windows_console()
-    json_out = bool(args.prompt) and args.output_format != "text"
-    console = Console(highlight=False, stderr=json_out)
+    console = Console(highlight=False, stderr=bool(args.prompt))      # -p：stdout 只留答案（或 json），其餘一律走 stderr
     if decision is None:
         boot.mark("args_parsed")
     if args.init:
@@ -600,6 +599,7 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
 async def run_session(args: argparse.Namespace, boot: BootstrapState, console: Console, agent: Agent, cfg: Config, *,
                       screen=None) -> int:
     import asyncio
+    from rich.console import Console
     from rich.text import Text
 
     from .views import background_summary_label, context_estimate, effective_window, single_slot_notice, window_warnings
@@ -613,6 +613,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                                  context_fn=lambda: context_estimate(agent),
                                  thresholds_fn=compaction_thresholds,
                                  ui_store=screen.ui.store if screen is not None else None)
+    if args.prompt and not json_out:
+        renderer.answer_console = Console(highlight=False)       # 模型的回覆文字走 stdout；工具卡、狀態列留在 stderr
     if screen is not None:
         renderer.card_sink = screen.put_card
         renderer.on_status_stale = screen.invalidate_status
@@ -661,6 +663,13 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 except OSError as e:
                     console.print(Text(f"無法讀取 skill：{e}", style="red"))
                     return 1
+            if not json_out and prompt == args.prompt and (head := prompt.split(None, 1)[0] if prompt.strip() else "") \
+                    .startswith("/"):
+                from .commands import ALIASES, HANDLERS
+
+                if ALIASES.get(head.lower(), head.lower()) in HANDLERS:
+                    console.print(Text(f"-p 不支援內建指令 {head}；請在互動模式使用，或把它寫成一般的問題。", style="red"))
+                    return 2
             if json_out:
                 from .render import JsonOutput
 
