@@ -80,6 +80,15 @@ def test_split_instruction_when_it_is_merged_into_the_last_user_message():
     assert head[-1] == {"role": "user", "content": "now do the second part"} and instruction == SHARD
 
 
+def test_the_current_six_section_instruction_is_split_and_its_focus_text_found():
+    instruction = summary_instruction("keep every path", kept_tail_note(CONV[3], 1))
+    unit, _ = rc.parse_request(doc(instruction=instruction), "x")
+    assert unit.kept == 1 and unit.extra == "keep every path" and not unit.warnings and unit.conv == CONV
+    conv = [*CONV[:3], {"role": "user", "content": "go on"}]
+    merged, _ = rc.parse_request(doc(conv, summary_instruction("", kept_tail_note(None, 0)), merged=True), "x")
+    assert merged.conv == conv and merged.kept == 0 and merged.extra == ""
+
+
 def test_split_instruction_fails_loudly_without_the_instruction():
     with pytest.raises(ValueError):
         rc.split_instruction([{"role": "user", "content": "hello"}])
@@ -93,6 +102,16 @@ def test_paths_are_normalised_and_line_references_are_kept():
     ids = rc.extract_identifiers(CONV)
     assert {"d:/proj/src/app/core.py", "d:/proj/docs/guide.md", "src/app/core.py", "src/app/other.py"} <= keys(ids, "path")
     assert keys(ids, "pathline") == {"src/app/core.py:42", "src/app/other.py:7"}
+
+
+def test_relative_paths_with_one_letter_folders_and_unix_drive_spelling():
+    ids = rc.extract_identifiers([{"role": "user", "content": "edit ./a/b.py and ../y/z.py, C:\\x\\y.py and /d/q/r.py"}])
+    assert keys(ids, "path") == {"./a/b.py", "../y/z.py", "c:/x/y.py", "d:/q/r.py"}
+
+
+def test_hash_and_standard_names_are_not_error_codes():
+    text = {"role": "assistant", "content": "SHA256 ISO8601 HTTP404 A100 but E501 and TS2322 fail"}
+    assert keys(rc.extract_identifiers([text]), "error") == {"e501", "ts2322"}
 
 
 def test_symbols_come_from_text_and_backticks_not_from_shell_scripts():
@@ -297,6 +316,27 @@ def test_empty_reply_and_timeout():
     assert replay(Fake(mode="hang"), unit, timeout=0.05).status == "timeout"
 
 
+def test_paired_difference_skips_small_units_and_a_unit_with_no_ok_reply_says_so():
+    unit, _ = rc.parse_request(doc(), "x")
+    old = replay(Fake(reply_old="core.py"), unit, "old")
+    new = replay(Fake(reply_new="core.py parse_header git status uv run guide.md"), unit, "new")
+    agg = rc.summarise([unit], [old, new])
+    assert agg["paired"]["units"] == 1 and agg["paired"]["headline"] > 0
+    assert "percentage points" in rc.render([unit], [old, new], 1)
+    tiny, _ = rc.parse_request(doc([CONV[0]]), "x")
+    assert rc.MIN_IDS > 3 and rc.summarise([tiny], [replay(Fake(reply_new="core.py"), tiny, "new")])["by_prompt"]["new"]["units"] == 0
+    failed = replay(Fake(mode="cut"), unit)
+    assert "all replies failed" in rc.render([unit], [failed], 1)
+
+
+def test_the_two_prompts_run_in_alternating_order_across_repeats(tmp_path):
+    unit, _ = rc.parse_request(doc(), "x")
+    model = Fake(reply_old="a", reply_new="b")
+    asyncio.run(rc.run(model, [unit], rc.PROMPTS, 2, 5, False, log=lambda line: None))
+    sent = ["old" if "four exact labeled sections" in m[-1]["content"] else "new" for m, _ in model.requests]
+    assert sent == ["old", "new", "new", "old"]
+
+
 def test_failures_stay_out_of_the_means_and_show_in_ok_over_total():
     unit, _ = rc.parse_request(doc(), "x")
     good = replay(Fake(reply_new="core.py parse_header"), unit)
@@ -326,8 +366,10 @@ def test_remote_endpoints_are_refused(url):
 
 def test_a_dns_name_needs_allow_remote_but_a_cloud_host_never_passes():
     rc.check_endpoint("http://gpu-box.lan:8080/v1", allow_remote=True)
-    with pytest.raises(ValueError):
-        rc.check_endpoint("https://api.anthropic.com/v1", allow_remote=True)
+    for url in ("https://api.anthropic.com/v1", "https://api.anthropic.com./v1", "https://API.ANTHROPIC.COM/v1",
+                "http://169.254.169.254/v1"):
+        with pytest.raises(ValueError):
+            rc.check_endpoint(url, allow_remote=True)
 
 
 def test_main_without_a_base_url_sends_nothing_and_prints_units_and_baseline(tmp_path, capsys, monkeypatch):
@@ -338,6 +380,12 @@ def test_main_without_a_base_url_sends_nothing_and_prints_units_and_baseline(tmp
     assert "## Units" in out and "## Baseline" in out and "## Replay" not in out
     assert rc.main([str(root), "--out", str(tmp_path / "off")]) == 0
     assert json.loads((tmp_path / "off" / "results.json").read_text(encoding="utf-8"))["baseline"]
+
+
+def test_main_names_an_unknown_prompt(tmp_path, capsys):
+    root = write_trace(tmp_path, {"000010-compact.json": doc()})
+    assert rc.main([str(root), "--base-url", "http://127.0.0.1:8080/v1", "--prompts", "old,bogus"]) == 2
+    assert "unknown prompt 'bogus'" in capsys.readouterr().err
 
 
 def test_main_refuses_a_cloud_endpoint_and_stops_when_the_server_is_down(tmp_path, capsys, monkeypatch):

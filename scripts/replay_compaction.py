@@ -16,10 +16,11 @@ addresses are accepted (--allow-remote lifts that for a DNS name, never for a kn
 read through penna's own read_summary_reply, so a tool call, an empty reply and a cut reply count as failures.
 
 Units. Shard requests of one compaction share the same conversation and differ only in the instruction. They are
-replayed once, so "n" counts distinct conversations. The instruction is split off the last message at MARKER (the
+replayed once, so "n" counts distinct conversations. The instruction is split off the last message at MARKERS (the
 recorded instruction may be its own message or merged into a user message). A kept-tail note ("The newest N messages
 stay ...") is rebuilt with kept_tail_note and sent to every prompt; those N messages are left out of the identifier
-set. A /compact "Additional instructions:" text is dropped from every prompt unless --keep-extra is given.
+set. A /compact text ("Additional instructions:" in the old shape, "Focus:" in the current one) is dropped from every
+prompt unless --keep-extra is given.
 
 Identifiers (extract_identifiers). Every item is (kind, key); the key is lower-case with / as the separator.
   path      absolute or relative file or folder path (drive, ~/, ./, /, or a last segment with an extension) and bare
@@ -61,7 +62,9 @@ from penna.context.compact import (estimate_text, join_instruction, kept_tail_no
                                    summary_instruction)
 from penna.context.config import mask_url_password
 
-MARKER = "Your context window is almost full, so this conversation will be compacted."
+# First line of a recorded instruction: the old four-label and nine-section prompts, then the current six-section one.
+MARKERS = ("Your context window is almost full, so this conversation will be compacted.", "## Context Compaction")
+MARKER = MARKERS[0]
 
 # SUMMARY_PROMPT of the synchronous strategy at commit 75a60a0 (src/penna/context/compact.py), word for word.
 OLD_SUMMARY_PROMPT = """Your context window is almost full, so this conversation will be compacted.
@@ -115,7 +118,8 @@ def split_instruction(messages: list[dict[str, Any]]) -> tuple[list[dict[str, An
         raise ValueError("the last message is not a user message")
     last = messages[-1]
     text = _text(last.get("content"))
-    at = text.find(MARKER)
+    found = [i for i in (text.find(m) for m in MARKERS) if i >= 0]
+    at = min(found) if found else -1
     if at < 0:
         raise ValueError("the last message holds no compaction instruction")
     before = text[:at].removesuffix("\n\n")
@@ -164,7 +168,8 @@ def parse_request(doc: dict[str, Any], source: str) -> tuple[Unit, Recorded]:
     conv = head[1:] if system else head
     kept_m = re.search(r"The newest (\d+) messages stay", instruction)
     kept = min(int(kept_m.group(1)), len(conv)) if kept_m else 0
-    extra = instruction.partition("\n\nAdditional instructions:\n")[2].strip()
+    focus = re.search(r"\nFocus: (.*?)\n\n### ", instruction, re.S)
+    extra = (focus.group(1) if focus else instruction.partition("\n\nAdditional instructions:\n")[2]).strip()
     key = json.dumps([conv, doc.get("tools") or [], kept, extra], ensure_ascii=False, sort_keys=True)
     unit = Unit(hashlib.sha256(key.encode("utf-8")).hexdigest()[:6], system, conv, doc.get("tools") or [], kept, extra)
     if kept and unit.kept_note not in instruction:
@@ -217,6 +222,7 @@ _DOTTED = re.compile(r"(?<![\w.])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+(?=\()")
 _DEFINED = re.compile(r"\b(?:def|class|function|fn)\s+([A-Za-z_]\w{2,})")
 _ERROR_CLASS = re.compile(r"(?<![\w.])[A-Z][A-Za-z0-9]*(?:Error|Exception|Warning)(?![\w])")
 _ERROR_CODE = re.compile(r"(?<![\w.\-])[A-Z]{1,5}\d{3,5}(?![\w])")
+_NOT_CODE = re.compile(r"(?:SHA|ISO|HTTP|UTF|RFC|GPT|MD|IPV|AES|RSA|TLS|SSL|USB|PEP|CVE)\d|[AHVBL]\d{3}$")   # not errors
 _EXIT_CODE = re.compile(r"\bexit(?:ed)?(?: with)? code[: =]+(-?[1-9]\d*)", re.I)
 _SPLIT = re.compile(r"&&|\|\||[;|\n]")
 _QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
@@ -233,7 +239,7 @@ RESULT_KINDS = {"path", "pathline", "error"}
 
 def norm_text(text: str) -> str:
     text = re.sub(r"\s+", " ", text.lower().replace("\\", "/"))
-    return re.sub(r"(?<![\w])/([a-z])/", r"\1:/", text)
+    return re.sub(r"(?<![^\s\"'(=,])/([a-z])/", r"\1:/", text)   # git-bash /d/x, only where a path starts
 
 
 def norm_path(p: str) -> str:
@@ -310,7 +316,7 @@ def _scan(text: str, kinds: set[str] | None, backticks: bool) -> list[tuple[str,
                     out.append(("symbol", tok.lower()))
     if want("error"):
         out += [("error", m.group(0).lower()) for m in _ERROR_CLASS.finditer(text)]
-        out += [("error", m.group(0).lower()) for m in _ERROR_CODE.finditer(text)]
+        out += [("error", m.group(0).lower()) for m in _ERROR_CODE.finditer(text) if not _NOT_CODE.match(m.group(0))]
         out += [("error", f"exit code {m.group(1)}") for m in _EXIT_CODE.finditer(text)]
     return out
 
@@ -422,12 +428,16 @@ def pct(pair: list[int]) -> float | None:
 
 # ---- replay -------------------------------------------------------------------------------------------------------
 
+MIN_IDS = 10   # a conversation with fewer headline identifiers is shown but not averaged: one item would swing the mean
+
 REMOTE_DENY = ("anthropic.com", "openai.com", "googleapis.com", "azure.com", "amazonaws.com", "openrouter.ai",
-               "mistral.ai", "cohere.com", "groq.com", "deepseek.com", "x.ai", "chatgpt.com")
+               "mistral.ai", "cohere.com", "groq.com", "deepseek.com", "x.ai", "chatgpt.com", "together.ai", "together.xyz",
+               "fireworks.ai", "perplexity.ai", "huggingface.co", "replicate.com", "moonshot.cn", "moonshot.ai",
+               "aliyuncs.com", "volcengine.com", "bigmodel.cn", "siliconflow.cn")
 
 
 def check_endpoint(base_url: str, allow_remote: bool = False) -> None:
-    host = (urlsplit(base_url).hostname or "").lower()
+    host = (urlsplit(base_url).hostname or "").lower().rstrip(".")
     if not host:
         raise ValueError(f"not a URL: {mask_url_password(base_url)!r}")
     if any(host == d or host.endswith("." + d) for d in REMOTE_DENY):
@@ -440,6 +450,8 @@ def check_endpoint(base_url: str, allow_remote: bool = False) -> None:
         if allow_remote:
             return
         raise ValueError(f"{host} is a DNS name; pass --allow-remote if it is your own local server") from None
+    if str(ip) == "169.254.169.254":
+        raise ValueError(f"{host} is a cloud metadata address")
     if not (ip.is_loopback or ip.is_private or ip.is_link_local):
         raise ValueError(f"{host} is a public address; this tool replays on a local model only")
 
@@ -523,19 +535,26 @@ def summarise(units: list[Unit], replies: list[Reply]) -> dict[str, Any]:
             vals = [v for v in (pct(x[key]) for x in s) if v is not None]
             row[key] = _mean(vals)
             row[key + "_sd"] = statistics.pstdev(vals) if len(vals) > 1 else None
-        row["found_total"] = s[0]["headline"] if s else [0, 0]
+        row["found_total"] = s[0]["headline"] if s else [0, 0]   # no ok reply: render shows "-"
         row["user"] = s[0]["by_source"]["user"] if s else [0, 0]
         row["result_only"] = _mean([v for v in (pct(x["result_only"]) for x in s) if v is not None])
         row["tokens"], row["seconds"] = _mean(row["tokens"]), _mean(row["seconds"])
         out_rows.append(row)
     by_prompt = {}
     for name in dict.fromkeys(r.prompt for r in replies):
-        mine = [r for r in out_rows if r["prompt"] == name]
+        mine = [r for r in out_rows if r["prompt"] == name and r["found_total"][1] >= MIN_IDS]
         by_prompt[name] = {"units_with_replies": sum(1 for r in mine if r["ok"]), "units": len(mine),
                            "ok": sum(r["ok"] for r in mine), "total": sum(r["total"] for r in mine)}
         for key in ("headline", "exact", "tail", "result_only", "tokens"):
             by_prompt[name][key] = _mean([r[key] for r in mine if r[key] is not None])
-    return {"rows": out_rows, "by_prompt": by_prompt, "baseline": {u.id: baseline(u) for u in units}}
+    paired: dict[str, Any] = {}
+    if {"old", "new"} <= set(by_prompt):   # new minus old on the conversations both prompts scored
+        mean = {(r["unit"], r["prompt"]): r for r in out_rows if r["found_total"][1] >= MIN_IDS and r["ok"]}
+        both = [u for u in dict.fromkeys(r["unit"] for r in out_rows) if (u, "old") in mean and (u, "new") in mean]
+        paired = {"units": len(both), **{k: _mean([mean[(u, "new")][k] - mean[(u, "old")][k] for u in both
+                                                   if mean[(u, "new")][k] is not None and mean[(u, "old")][k] is not None])
+                                         for k in ("headline", "exact", "tail")}}
+    return {"rows": out_rows, "by_prompt": by_prompt, "paired": paired, "baseline": {u.id: baseline(u) for u in units}}
 
 
 # ---- report -------------------------------------------------------------------------------------------------------
@@ -577,14 +596,19 @@ def render(units: list[Unit], replies: list[Reply], repeats: int) -> str:
                   "|---|---|---|---|---|---|---|---|---|---|"]
         for r in sorted(agg["rows"], key=lambda r: (r["unit"], r["prompt"])):
             sd = f" ±{r['headline_sd']:.1f}" if r["headline_sd"] is not None else ""
-            lines.append(f"| {r['unit']} | {r['prompt']} | {r['ok']}/{r['total']} | {_f(r['headline'])}{sd} ({_kn(r['found_total'])}) | "
+            counted = f"({_kn(r['found_total'])})" if r["ok"] else "(all replies failed)"
+            lines.append(f"| {r['unit']} | {r['prompt']} | {r['ok']}/{r['total']} | {_f(r['headline'])}{sd} {counted} | "
                          f"{_f(r['exact'])} | {_f(r['tail'])} | {_kn(r['user'])} | {_f(r['result_only'])} | "
                          f"{_f(r['tokens'], 0)} | {_f(r['seconds'], 0)} |")
-        lines += ["", "## Per prompt (mean of the unit means)", "",
+        lines += ["", f"## Per prompt (mean of the unit means; conversations with under {MIN_IDS} headline identifiers are not averaged)", "",
                   "| prompt | units | ok/total | headline % | exact % | tail % | result-only % | ~summary tokens |", "|---|---|---|---|---|---|---|---|"]
         for name, a in agg["by_prompt"].items():
             lines.append(f"| {name} | {a['units_with_replies']}/{a['units']} | {a['ok']}/{a['total']} | {_f(a['headline'])} | "
                          f"{_f(a['exact'])} | {_f(a['tail'])} | {_f(a['result_only'])} | {_f(a['tokens'], 0)} |")
+        p = agg["paired"]
+        if p:
+            lines.append(f"\nnew minus old over {p['units']} conversation(s) both prompts scored: headline {_f(p['headline'])}, "
+                         f"exact {_f(p['exact'])}, tail {_f(p['tail'])} percentage points")
     return "\n".join(lines) + "\n"
 
 
@@ -624,7 +648,8 @@ async def run(model: Any, units: list[Unit], builders: dict[str, Builder], repea
     replies: list[Reply] = []
     for unit in units:   # one conversation at a time, so the server's prefix cache holds the shared prefix
         for repeat in range(1, repeats + 1):
-            for name, builder in builders.items():
+            order = list(builders.items())
+            for name, builder in (order[::-1] if repeat % 2 == 0 else order):   # alternate, so order does not favour a prompt
                 reply = await replay_one(model, unit, name, builder, repeat, timeout, keep_extra)
                 score_reply(reply, unit)
                 replies.append(reply)
@@ -663,8 +688,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         check_endpoint(args.base_url, args.allow_remote)
+        unknown = [p for p in args.prompts.split(",") if p not in PROMPTS and not p.startswith("file:")]
+        if unknown:
+            raise ValueError(f"unknown prompt {unknown[0]!r}; use {', '.join(PROMPTS)} or file:PATH")
         builders = {p: (file_prompt(p[5:]) if p.startswith("file:") else PROMPTS[p]) for p in args.prompts.split(",")}
-    except (ValueError, KeyError, OSError) as e:
+    except (ValueError, OSError) as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2
     why = asyncio.run(_reachable(args.base_url))
