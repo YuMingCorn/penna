@@ -53,13 +53,14 @@ class AgentRow:
 class AgentRegistry:
     def __init__(self) -> None:
         self._entries: dict[str, AgentEntry] = {}
+        self._born = (time.monotonic(), time.time())    # 登記表隨 session 建立：main 的「自 …」與時間從這裡算
 
     def attach_main(self, usage: UsageTracker, *, model: str = "") -> None:
         """登記 lead；重複呼叫不會重置開始時間。"""
         entry = self._entries.get(MAIN)
         if entry is None:
-            self._entries[MAIN] = AgentEntry(MAIN, MAIN, model=model, started=time.monotonic(),
-                                             started_wall=time.time(), usage=usage)
+            self._entries[MAIN] = AgentEntry(MAIN, MAIN, model=model, started=self._born[0],
+                                             started_wall=self._born[1], usage=usage)
         else:
             entry.usage = usage
             entry.model = model or entry.model

@@ -165,11 +165,11 @@ class RuntimeServices:
 
     async def aclose(self, closer_timeout_s: float = 2.5) -> None:
         await run_all_closers([
+            self.jobs.shutdown,     # 最先：背景 shell 一定要收，後面的 closer 卡住也不能讓它餓死
             *([self.browser.close] if self.browser is not None else []),
             *([self.mcp.close_all] if self.mcp is not None else []),
             self.background_tasks.shutdown,
             self.model_pool.aclose,
-            self.jobs.shutdown,
         ], timeout_s=closer_timeout_s)
 
 

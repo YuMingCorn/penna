@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import locale
+import logging
 import os
 import shutil
 import signal
@@ -342,9 +343,19 @@ if sys.platform == "win32":
                     ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
                     ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
+    _job_warned: list[bool] = []
+
+    def _warn_no_job_object(error: int) -> None:
+        """Job object 建不起來：子行程樹退出時不會被一起收掉。只警告一次，免得每個 shell 都刷一行。"""
+        if not _job_warned:
+            _job_warned.append(True)
+            logging.getLogger(__name__).warning(
+                "Windows job object unavailable (error %s): background shells will not be killed with their children", error)
+
     def _new_job(process: int) -> int | None:
         job = _kernel32.CreateJobObjectW(None, None)
         if not job:
+            _warn_no_job_object(ctypes.get_last_error())
             return None
         info = _ExtendedLimits()
         info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -353,6 +364,7 @@ if sys.platform == "win32":
                 and _kernel32.AssignProcessToJobObject(job, process)):
             return job
         _kernel32.CloseHandle(job)
+        _warn_no_job_object(ctypes.get_last_error())
         return None
 
     def _end_job(job: int) -> None:

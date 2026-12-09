@@ -206,7 +206,7 @@ MIN_TASK_CELLS = 8
 def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
                 ctx_tokens: int, window: int, bar_width: int = 12,
                 clear_at: int = 0, summarize_at: int = 0, mode: str | None = None,
-                background: str | None = None) -> Text:
+                background: str | None = None, agents: int = 0, shells: int = 0) -> Text:
     sep = f" {safe(console, '·')} "
     theme = current_theme()
     segs: dict[str, Text] = {}
@@ -231,6 +231,8 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         hint = f"{safe(console, '⏵⏵')} {mode}（Shift+Tab 切換）" if mode != "default" else "Shift+Tab 切換模式"
         segs["hint"] = Text(hint, style="dim" if mode == "default" else "yellow", no_wrap=True)
 
+    if agents > 0:   # 照 Claude Code：「← 3 agents · 5 個背景任務 · ↓ 管理」
+        segs["agents"] = Text(safe(console, f"← {agents} agents{sep}{shells} 個背景任務{sep}↓ 管理"), style="dim", no_wrap=True)
     if background:   # precompute 策略：背景摘要的狀態（由 agent.sidecar.state 即時讀）
         segs["bg"] = Text(background, style=theme.info, no_wrap=True)
     level = context_level(ctx_tokens, window, clear_at, summarize_at) if window > 0 else ""
@@ -258,10 +260,11 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
             line.append_text(seg)
         return line
 
-    names = [n for n in ("task", "ctx", "bg", "tokens", "last", "hint") if n in segs or (n == "ctx" and window > 0)]
+    names = [n for n in ("task", "ctx", "bg", "tokens", "last", "hint", "agents") if n in segs or (n == "ctx" and window > 0)]
     width = console.width or 80
     # 非預設模式時，模式提示是唯一看得到目前模式的地方（輸入框旁不再標示），所以最後才丟
-    order = (("hint", "tokens", "last", "bg") if mode in (None, "default") else ("tokens", "last", "bg", "hint"))
+    order = (("agents", "hint", "tokens", "last", "bg") if mode in (None, "default")
+             else ("agents", "tokens", "last", "bg", "hint"))
     for drop in order:
         if compose(names).cell_len <= width:
             break
@@ -877,6 +880,8 @@ class Renderer:
                 meta.append(format_cost_usd(e.cost_usd))
             if e.duration_s:
                 meta.append(fmt_s(e.duration_s))
+            if e.stopped_jobs:
+                meta.append(f"停掉背景任務 {', '.join(e.stopped_jobs)}")
             prefix = "背景子 agent" if e.background else "子 agent"
             desc = f"（{e.description}）" if e.description else ""
             tail = f"：{preview}" if preview else ""

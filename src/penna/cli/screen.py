@@ -599,6 +599,8 @@ class FullScreen:
         self._ask_lock = asyncio.Lock()
         self._writes = 0
         self._status_cache: tuple[float, int, Fragments] = (-1e9, -1, [])
+        self.panel_fn: Callable[[int], list[Text]] | None = None    # agent 面板：寬度 → 各列；沒有列就整個隱藏
+        self._panel_cache: tuple[int, int, Fragments] = (-1, -1, [])   # (秒, 寬度, 片段)
         self._status_drawn: Fragments | None = None
         self._last_write = -1e9
         self._last_frame = -1e9
@@ -653,6 +655,8 @@ class FullScreen:
             ConditionalContainer(Window(FormattedTextControl(self._shortcut_fragments), dont_extend_height=True),
                                  filter=Condition(lambda: self.show_shortcuts)),
             Window(FormattedTextControl(self._status_fragments), height=1),
+            ConditionalContainer(Window(FormattedTextControl(self._panel_fragments), dont_extend_height=True),
+                                 filter=Condition(lambda: bool(self._panel_fragments()))),
         ])
         root = FloatContainer(body, floats=[Float(xcursor=True, ycursor=True,
                                                   content=CompletionsMenu(max_height=8, scroll_offset=1))])
@@ -868,6 +872,25 @@ class FullScreen:
                 label, tail = cut_cells(label, width - get_cwidth(head)), ""
         return [(f"bold fg:{current_theme().accent}", head), ("", label), ("fg:#6b7280", tail)]
 
+    def _panel_fragments(self) -> Fragments:
+        """agent 面板的片段，一秒才重算一次（沿用 spinner 的時脈，不另開計時器）。多行用 "\n" 片段分開。"""
+        if self.panel_fn is None:
+            return []
+        second, width = int(time.monotonic()), max(1, self.transcript.width)
+        at, w, frags = self._panel_cache
+        if at != second or w != width:
+            try:
+                lines = self.panel_fn(width)
+            except (RuntimeError, ValueError, TypeError, OSError, AttributeError):
+                lines = []
+            frags = []
+            for i, line in enumerate(lines):
+                if i:
+                    frags.append(("", "\n"))
+                frags.extend(self._rich_fragments(line))
+            self._panel_cache = (second, width, frags)
+        return frags
+
     async def _tick(self) -> None:
         busy = False
         while True:
@@ -879,6 +902,10 @@ class FullScreen:
                 if self._activity_visible():
                     self._spin += 1
                     self._request_frame()
+                elif self.panel_fn is not None:
+                    old = self._panel_cache
+                    if self._panel_fragments() != old[2] or old[0] < 0:
+                        self._request_frame()
             except Exception:
                 pass
 

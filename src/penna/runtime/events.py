@@ -236,6 +236,7 @@ class SubagentFinished(Event):
     cost_usd: float | None = None
     model: str = ""
     background: bool = False
+    stopped_jobs: list[str] = field(default_factory=list)   # 結束時被它停掉的背景 shell 任務 id
 
 
 @dataclass(kw_only=True)

@@ -683,6 +683,9 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         from ..tools.shell import current_shell
         from .banner import print_welcome
         from .commands import App, all_slash_commands, dispatch, refresh_project
+        import time
+
+        from .agent_panel import agent_panel_lines
         from .render import status_line, task_status_bits
         from .views import window_fact
 
@@ -758,6 +761,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 tasks = _get_tasks()
                 bits = task_status_bits(console, tasks) if tasks is not None else None
                 comp = app.agent.effective_compaction()
+                sub = [r for r in app.agent.services.agent_registry.snapshot(time.monotonic())
+                       if r.name != "main" and r.status == "running"]
                 return status_line(
                     console,
                     task_bits=bits,
@@ -768,12 +773,24 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     summarize_at=comp.summarize_at,
                     mode=app.agent.config.mode,
                     background=background_summary_label(app.agent),
+                    agents=len(sub),
+                    shells=app.agent.services.jobs.live_count(),
                 )
+
+            def _build_panel(width: int) -> list[Text]:
+                services = app.agent.services
+                shells: dict[str, int] = {}
+                for job in services.jobs.jobs.values():
+                    if not job.done:
+                        key = "main" if job.agent == "lead" else job.agent
+                        shells[key] = shells.get(key, 0) + 1
+                return agent_panel_lines(services.agent_registry.snapshot(time.monotonic()), width, shells=shells)
 
             if screen is None:
                 renderer.status_fn = _build_status
             else:
                 screen.status_fn = _build_status
+                screen.panel_fn = _build_panel
 
         async def run_interruptible(work) -> asyncio.Task:
             """跑 work（一次請求或一個斜線指令），讓 Esc、Ctrl-C、SIGINT 能取消它：回傳結束的 task，被取消時 task.cancelled()。"""

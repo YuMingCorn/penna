@@ -230,7 +230,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
                     stopped = jobs.kill_owned_by(child.scope.name)
                 text, stop, turns, final = _report(name, done, _with_stopped_jobs(_with_handover(note, handed), stopped))
                 tctx.send(ev.SubagentFinished(name=name, stop_reason=stop, turns=turns, result_preview=final[:200],
-                                              description=desc, background=True, **m))
+                                              description=desc, background=True, stopped_jobs=list(stopped), **m))
                 text += "\n" + _footer(name, stop, turns, m)
                 if stop != "end_turn":
                     raise RuntimeError(text)
@@ -288,7 +288,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
                 stopped = jobs.kill_owned_by(child.scope.name)
         text, stop, turns, final = _report(name, done, _with_stopped_jobs(_with_handover(note, handed), stopped))
         tctx.send(ev.SubagentFinished(name=name, stop_reason=stop, turns=turns, result_preview=final[:200],
-                                      description=desc, **m))
+                                      description=desc, stopped_jobs=list(stopped), **m))
         return ToolOutput(f"{text}\n{_footer(name, stop, turns, m)}", stop != "end_turn")
 
     return Tool(
