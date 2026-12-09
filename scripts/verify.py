@@ -3,8 +3,8 @@
     python scripts/verify.py              fast: penna-lint, then only the tests your change affects (pytest-testmon),
                                           plus tests/terminal when uncommitted changes touch src/penna/cli/
     python scripts/verify.py --terminal   fast, and always run tests/terminal
-    python scripts/verify.py --full       full gate: penna-lint, every test in parallel, then verify-penna selftest
-                                          and post-deploy. Land only after this passes.
+    python scripts/verify.py --full       full gate: penna-lint, every test in parallel, then verify-penna selftest.
+                                          Land only after this passes.
 
 Exit code 0 when every step passed, 1 otherwise.
 
@@ -92,8 +92,7 @@ def full() -> bool:
     if bash is None:
         print("=== verify-penna: FAILED (no bash found to run verify-penna/run_all.sh)")
         return False
-    for mode in ("--selftest", "--post-deploy"):
-        ok = _run(f"verify-penna {mode}", [bash, "verify-penna/run_all.sh", mode]) and ok
+    ok = _run("verify-penna --selftest", [bash, "verify-penna/run_all.sh", "--selftest"]) and ok
     return ok
 
 

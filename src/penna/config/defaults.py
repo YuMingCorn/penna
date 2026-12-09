@@ -99,7 +99,7 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("LOOP_GUARD_CACHE_SUMMARY_CHARS", 600, 50, 100_000, "loop_guard", "攔截重複呼叫時，回給模型的舊結果摘要字數"),
     _c("MAX_LOOP_INTERCEPTS", 2, 1, 100, "loop_guard", "連續攔截幾次後硬性停止"),
     _c("MAX_COMPACTIONS_WITHOUT_MUTATION", 4, 1, 100, "loop_guard", "連續幾次壓縮都沒有修改檔案就停止"),
-    # Task & hard gates
+    # Task and turn limits
     _c("MAX_CONCURRENT_IN_PROGRESS_TASKS", 2, 1, 50, "gates", "每個 agent 同時進行中的任務建議上限，超過時 TaskUpdate 附一行提醒（只算自己認領、且行程還活著的任務）", True),
     _c("DEFAULT_MAX_TURNS", 100, 1, 100_000, "gates", "每個請求的預設回合上限（AGENT_MAX_TURNS 優先）", True),
     _c("AUTO_BUDGET_WINDOW_MULTIPLE", 100, 1, 100_000, "gates", "token 預算 auto 時＝視窗大小乘以此數"),

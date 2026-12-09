@@ -103,8 +103,6 @@ class RunConfig:
             raise ValueError(f"token_budget must be >= 1 or 'auto', got {self.token_budget}")
 
 
-
-
 def _most_urgent_failure(failures: list[BaseException]) -> BaseException:
     exc_failures = [failure for failure in failures if isinstance(failure, Exception)]
     interrupts = [failure for failure in failures if not isinstance(failure, Exception)]
