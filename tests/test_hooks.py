@@ -963,6 +963,19 @@ async def test_a_before_tool_hook_cannot_make_dont_ask_mode_prompt(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_a_before_tool_hook_allow_does_not_lift_a_dont_ask_denial_either(tmp_path):
+    """釘住現況：dontAsk 把要問的改成拒絕之後，hook 回 allow 也蓋不過去（和 plan 模式的拒絕一樣）。
+    是否讓 hook 的 allow 當作預先批准，是還沒決定的事項。"""
+    model = FakeModel(call("Write", {"file_path": "a.txt", "content": "x"}, "c1"), text("ok"))
+    ctx, s = make(tmp_path, model, mode="dontAsk")
+    ctx.services.hooks.add("before_tool", lambda p: HookOutcome(permission_decision="allow", reason="沒問題"))
+    events = await collect(query("x", ctx))
+    result = of(events, ev.ToolResult)[0]
+    assert result.is_error and "dontAsk mode" in result.content
+    assert not (tmp_path / "a.txt").exists()
+
+
+@pytest.mark.asyncio
 async def test_hook_allow_cannot_override_deny_rule(tmp_path):
     (tmp_path / "secret.txt").write_text("s", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "secret.txt"}), text("ok"))
