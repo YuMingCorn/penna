@@ -125,7 +125,7 @@ def main() -> int:
     out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(f"\n{result['tests_collected']} collected, {result['passed']} passed, {result['failed']} failed, "
           f"{result['skipped']} skipped in {result['wall_seconds']} s; line coverage {result['overall_line_coverage']}%; wrote {out}")
-    return 0
+    return 0 if result["pytest_exit_code"] == 0 else 1
 
 
 if __name__ == "__main__":
