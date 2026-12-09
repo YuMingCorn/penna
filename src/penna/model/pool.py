@@ -208,6 +208,24 @@ def _parse_timeout(where: str, raw: Any, errors: list[str]) -> float | None:
     return value
 
 
+def _parse_context_tokens(where: str, raw: Any, errors: list[str]) -> int:
+    if raw in (None, ""):
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        errors.append(f"{where}：context_tokens 需要整數，收到 {raw!r}；視為未設定")
+        return 0
+
+
+def _node_temperature(raw: Any, default: float) -> float:
+    """節點的 temperature；不是數字就用預設值。錯誤訊息由 _parse_sampling 報（它用 /config 同一套規則驗證 temperature）。"""
+    try:
+        return float(default if raw is None else raw)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def _entry_url(entry: dict[str, Any]) -> str:
     return str(entry.get("base_url") or entry.get("url") or entry.get("ip") or "").strip()
 
@@ -216,7 +234,6 @@ def _node_from_entry(nname: str, entry: dict[str, Any], cfg: "Config", errors: l
                      model: str, api_key: str, api_key_env: str, engine: str,
                      provider: str = LOCAL_PROVIDER) -> ModelNodeConfig:
     where = f"models.nodes.{nname}"
-    node_temp = entry.get("temperature")
     return ModelNodeConfig(
         name=nname,
         base_url=base_url,
@@ -226,9 +243,9 @@ def _node_from_entry(nname: str, entry: dict[str, Any], cfg: "Config", errors: l
         timeout_s=_parse_timeout(where, entry.get("timeout_s"), errors),
         engine=engine,
         tier=str(entry.get("tier") or "primary").strip(),
-        context_tokens=int(entry.get("context_tokens") or 0),
+        context_tokens=_parse_context_tokens(where, entry.get("context_tokens"), errors),
         max_concurrency=_parse_limit(where, entry.get("max_concurrency"), errors),
-        temperature=float(cfg.temperature if node_temp is None else node_temp),
+        temperature=_node_temperature(entry.get("temperature"), cfg.temperature),
         sampling=_parse_sampling(where, entry, errors),
         provider=provider,
     )

@@ -128,6 +128,29 @@ def test_timeout_survives_to_dict_and_bad_values_are_reported():
     assert sum("timeout_s" in e for e in pool.errors) == 2
 
 
+@pytest.mark.parametrize("where", ["named", "default"])
+def test_bad_context_tokens_and_temperature_are_reported_not_raised(where):
+    """models.nodes 的 context_tokens／temperature 寫成 "128k"、"hot" 這類值：以前 int()／float() 直接丟 ValueError，
+    啟動就崩潰；現在和 timeout_s 一樣記進 pool.errors，節點用預設值（視窗不明、全域 temperature）。"""
+    config = Config.from_env()
+    settings = Settings()
+    entry = {"context_tokens": "128k", "temperature": "hot"}
+    settings.nodes = {"default": entry} if where == "default" else {"edge": {"base_url": EDGE, **entry}}
+    pool = ModelPool.from_settings(settings, config)
+    node = pool.configs["default" if where == "default" else "edge"]
+    assert node.context_tokens == 0 and node.temperature == config.temperature
+    assert sum("context_tokens" in e for e in pool.errors) == 1
+    assert sum("temperature" in e for e in pool.errors) == 1
+
+
+def test_numeric_strings_in_a_node_are_still_accepted():
+    settings = Settings()
+    settings.nodes = {"edge": {"base_url": EDGE, "context_tokens": "32768", "temperature": "0.25"}}
+    pool = ModelPool.from_settings(settings, Config.from_env())
+    assert (pool.configs["edge"].context_tokens, pool.configs["edge"].temperature) == (32768, 0.25)
+    assert not [e for e in pool.errors if "context_tokens" in e or "temperature" in e]
+
+
 # ---- /model add 的旗標 ----------------------------------------------------------------------------------
 
 def make_app(tmp_path) -> App:
