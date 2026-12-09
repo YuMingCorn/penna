@@ -437,7 +437,7 @@ def check_after_the_first_memory_that_is_not_whole_every_later_one_is_listed_by_
     if not text:
         return
     inline: dict[int, str] = {}
-    for m in re.finditer(r'<memory scope="[^"]*" name="[^"]*" path="[^"]*">\n(.*?)\n</memory>', text, re.S):
+    for m in re.finditer(r'<memory [^>]*>\n(.*?)\n</memory>', text, re.S):
         inline[int(re.match(r"\[(\d+)\] ", m.group(1)).group(1))] = m.group(1)
     outside = re.sub(r"<memory .*?</memory>", "", text, flags=re.S)
     status = []
