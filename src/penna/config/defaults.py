@@ -75,7 +75,7 @@ def _c(name: str, default: int | float, minimum: int | float, maximum: int | flo
 _ENTRIES: tuple[Constant, ...] = (
     # Context & compaction
     _c("DEFAULT_CONTEXT_WINDOW", 256_000, 1_024, 100_000_000, "context", "模型沒有回報視窗大小時假設的上下文視窗（token）", True),
-    _c("COMPACT_SOFT_RATIO", 0.72, 0.05, 1.0, "context", "上下文用量達此比例就清掉舊的工具輸出", True),
+    _c("COMPACT_SOFT_RATIO", 0.72, 0.05, 1.0, "context", "上下文用量達此比例就清掉舊的工具輸出（視窗先扣掉預留的輸出 token；precompute 策略下不單獨執行）", True),
     _c("COMPACT_HARD_RATIO", 0.85, 0.05, 1.0, "context", "上下文用量達此比例就做摘要壓縮", True),
     _c("COMPACT_RESERVE_OUTPUT_TOKENS", 8_000, 0, 1_000_000, "context", "算壓縮門檻時，視窗裡預留給模型輸出的 token", True),
     _c("COMPACT_MIN_REDUCTION_RATIO", 0.12, 0.0, 0.9, "context", "一次壓縮至少要省下的比例，否則視為沒有效果"),
@@ -100,7 +100,7 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("MAX_LOOP_INTERCEPTS", 2, 1, 100, "loop_guard", "連續攔截幾次後硬性停止"),
     _c("MAX_COMPACTIONS_WITHOUT_MUTATION", 4, 1, 100, "loop_guard", "連續幾次壓縮都沒有修改檔案就停止"),
     # Task & hard gates
-    _c("MAX_CONCURRENT_IN_PROGRESS_TASKS", 2, 1, 50, "gates", "同時進行中的任務上限", True),
+    _c("MAX_CONCURRENT_IN_PROGRESS_TASKS", 2, 1, 50, "gates", "每個 agent 同時進行中的任務上限（只算自己認領、且行程還活著的任務）", True),
     _c("MAX_UNVERIFIED_TASKS", 3, 1, 100, "gates", "已完成但未驗證的任務上限", True),
     _c("CONVERGENCE_TURN_THRESHOLD", 0.20, 0.0, 1.0, "gates", "剩餘回合比例低於此值就進入收斂模式", True),
     _c("MAX_COMPLETION_GATE_RETRIES", 2, 0, 20, "gates", "完成關卡最多退回幾次", True),

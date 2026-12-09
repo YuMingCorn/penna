@@ -18,7 +18,7 @@ penna 一開始是給一位開發者用的 coding agent，現在服務兩種使�
 
 penna 的核心是 `src/penna/runtime/loop.py` 的 `query()`。它是一個 async generator，把一次請求跑成一個迴圈：呼叫模型、執行模型要的工具、決定要不要再跑一輪。每一步都輸出一個型別化的事件。全螢幕終端機、行內終端機、`penna web` 與單次執行的 `-p` 模式都讀同一條事件流。一個 `Agent` 分成三部分：不可變的設定（`RunConfig`）、整棵 agent 樹共用的服務（`RuntimeServices`）、每個 agent 自己的狀態（`AgentScope`）。
 
-penna 有 25 個內建工具，涵蓋檔案、shell 指令、網頁、Playwright 瀏覽器、程式碼符號、Office 文件、任務與子 agent。部分工具要等模型透過 `ToolSearch` 要求才載入，讓本機模型的提示保持精簡。MCP 客戶端（stdio 與 Streamable HTTP）可以加入 MCP 伺服器提供的工具。Skill 是按需載入的 `SKILL.md` 資料夾。
+penna 有 25 個內建工具，涵蓋檔案、shell 指令、網頁、Playwright 瀏覽器、程式碼符號、Office 文件、任務與子 agent。部分工具要等模型透過 `ToolSearch` 要求才載入，讓本機模型的提示保持精簡。MCP 客戶端（stdio 與 Streamable HTTP）可以加入 MCP 伺服器提供的工具。伺服器宣告的 `readOnlyHint` 只有在 `mcp.json` 裡該伺服器標了 `"trust": true` 時才算數；沒標的話，它的工具在 `default` 模式會詢問，在 `plan` 模式會被拒絕，因為伺服器可以隨意宣告。stdio 伺服器啟動失敗或逾時時，錯誤訊息會附上它最後寫到 stderr 的幾行。Skill 是按需載入的 `SKILL.md` 資料夾。
 
 每個工具呼叫都經過權限引擎：deny、ask、allow 規則，硬拒絕清單，以及六種權限模式，其中一種改由模型分類器代替你判斷。資料夾信任檢查會擋住專案自己會執行程式或改變連線目標的設定（hooks、編輯後檢查指令、MCP 伺服器、模型端點覆寫、不詢問的權限設定），直到你信任這個資料夾。一次請求第一次改檔之前，penna 先拍一個 git-tree 檢查點，`/rewind` 可以回到它。
 
