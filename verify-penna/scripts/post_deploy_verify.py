@@ -486,7 +486,7 @@ def _tool_turn(call_id: str, name: str, args: dict) -> dict:
 def t_race_ask_and_answer(R: Results, T: Target, E: Env, n: int) -> None:
     R.test("race_ask", f"{n} POST /ask released together while idle: exactly one run starts (200), the rest get "
                        "409")
-    raced = f"{E.prefix}raced.txt"
+    raced = f"{E.prefix}raced.md"   # a doc file: the turn-end gate asks for no check, so the model runs exactly twice
     E.stub.push(_tool_turn("call_race_1", "Write", {"file_path": raced, "content": "raced-content\n"}),
                 {"text": "Finished."})
     n_model = len(E.stub.requests)
