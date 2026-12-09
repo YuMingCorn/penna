@@ -11,7 +11,7 @@ from penna.context.compact import (CompactionConfig, clear_old_tool_outputs, est
                                    shrink_for_summary)
 from penna.context.session import Session
 from penna.runtime import events as ev
-from penna.runtime.loop import _compact, _Tokens
+from penna.runtime.compaction import compact_context, Tokens
 
 from .agent_factory import make_agent
 
@@ -156,7 +156,7 @@ async def compact_once(agent, messages: list[dict], reason: str | None) -> list[
     session = agent.scope.session
     session.messages = [dict(m) for m in messages]
     prompt = [m for m in messages if m["role"] == "user"][-1]["content"]
-    [e async for e in _compact(agent, _Tokens(), prompt, force_reason=reason)]
+    [e async for e in compact_context(agent, Tokens(), prompt, force_reason=reason)]
     return session.messages
 
 
@@ -222,7 +222,7 @@ def test_compaction_that_cannot_shrink_the_conversation_keeps_it_and_reports_no_
     async def main() -> list[ev.Event]:
         agent = new_agent(tmp_path, 2)
         agent.scope.session.messages = [dict(m) for m in messages]
-        events = [e async for e in _compact(agent, _Tokens(), "x", force_reason="manual")]
+        events = [e async for e in compact_context(agent, Tokens(), "x", force_reason="manual")]
         assert agent.scope.session.messages == messages
         return events
 

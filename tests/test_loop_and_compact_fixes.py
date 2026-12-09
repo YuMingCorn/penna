@@ -1,7 +1,7 @@
 """針對三項 trace 根因修復的行為測試：
 1. clear_old_tool_outputs() 對所有工具強制 estimate_text(placeholder) < estimate_text(content)。
 2. CallBreaker + StreamingToolExecutor 偵測並阻擋跨輪完全相同的成功工具呼叫迴圈。
-3. _compact() 連續低效益清除升級為摘要；TurnRunner 記錄視窗／壓縮門檻並在 finish_reason=length 時發出 Notice。
+3. compact_context() 連續低效益清除升級為摘要；TurnRunner 記錄視窗／壓縮門檻並在 finish_reason=length 時發出 Notice。
 """
 
 from __future__ import annotations
@@ -19,7 +19,8 @@ from penna.model.client import REPETITION_ABORT
 from penna.model.dialect import WindowFact
 from penna.runtime import events as ev
 from penna.runtime.executor import CallBreaker, StreamingToolExecutor, ToolCallState
-from penna.runtime.loop import _compact, _Tokens, query
+from penna.runtime.loop import query
+from penna.runtime.compaction import compact_context, Tokens
 from penna.tools.base import Tool, ToolOutput, obj
 
 from .agent_factory import make_agent
@@ -228,7 +229,7 @@ async def test_maybe_launch_and_finish_refuse_looping_read_only_call(tmp_path: P
     assert len(results) == 1 and results[0].is_error and results[0].content.startswith("Error: [repeat_loop]")
 
 
-# ---- 3. _compact() low-yield clear escalation ---------------------------------------------------
+# ---- 3. compact_context() low-yield clear escalation ---------------------------------------------------
 
 
 def _add_tool_turn(session: Session, call_id: str, output: str, assistant_note: str = "") -> None:
@@ -243,7 +244,7 @@ async def test_compact_escalates_from_clear_to_summary_after_two_low_yield_clear
     cfg = CompactionConfig(clear_at=10_000, summarize_at=40_000, keep_tool_results=1, keep_recent_turns=1)
     agent = make_agent(tmp_path, model, compaction=cfg)
     s = agent.scope.session
-    tokens = _Tokens()
+    tokens = Tokens()
 
     # 讓背景對話大到清掉一筆小輸出後依然 >= clear_at，且每次清掉的量 < max(1000, clear_at // 20) == 1000
     s.append({"role": "user", "content": "開始工作"})
@@ -251,7 +252,7 @@ async def test_compact_escalates_from_clear_to_summary_after_two_low_yield_clear
     _add_tool_turn(s, "t1", "x" * 1_600)                      # ~400 tokens，清除只省 ~370 tokens (< 1000)
     _add_tool_turn(s, "t2", "y" * 1_600)                      # keep_tool_results=1 會保留這筆
 
-    first = await _collect(_compact(agent, tokens, "開始工作"))
+    first = await _collect(compact_context(agent, tokens, "開始工作"))
     first_done = [e for e in first if isinstance(e, ev.CompactionDone)]
     assert [e.kind for e in first_done] == ["clear"]
     assert first_done[0].tokens_after >= cfg.clear_at
@@ -262,7 +263,7 @@ async def test_compact_escalates_from_clear_to_summary_after_two_low_yield_clear
     s.append({"role": "assistant", "content": "b" * 12_000})  # +~3,000 tokens 跨過冷卻
     _add_tool_turn(s, "t3", "z" * 1_600)                      # 現在 t2 會被清，t3 保留
 
-    second = await _collect(_compact(agent, tokens, "開始工作"))
+    second = await _collect(compact_context(agent, tokens, "開始工作"))
     second_done = [e for e in second if isinstance(e, ev.CompactionDone)]
     assert [e.kind for e in second_done] == ["clear", "summary"]
     assert tokens.low_yield_clears == 0
@@ -275,19 +276,19 @@ async def test_compact_resets_low_yield_clears_after_high_yield_clear(tmp_path: 
     cfg = CompactionConfig(clear_at=10_000, summarize_at=40_000, keep_tool_results=1, keep_recent_turns=1)
     agent = make_agent(tmp_path, model, compaction=cfg)
     s = agent.scope.session
-    tokens = _Tokens()
+    tokens = Tokens()
 
     s.append({"role": "user", "content": "開始工作"})
     s.append({"role": "assistant", "content": "a" * 52_000})
     _add_tool_turn(s, "t1", "x" * 1_600)
     _add_tool_turn(s, "t2", "y" * 12_000)   # 下一輪清 t2 會省 ~3,000 tokens (>= 1,000)
-    first = await _collect(_compact(agent, tokens, "開始工作"))
+    first = await _collect(compact_context(agent, tokens, "開始工作"))
     assert [e.kind for e in first if isinstance(e, ev.CompactionDone)] == ["clear"]
     assert tokens.low_yield_clears == 1
 
     s.append({"role": "assistant", "content": "b" * 12_000})
     _add_tool_turn(s, "t3", "z" * 1_600)
-    second = await _collect(_compact(agent, tokens, "開始工作"))
+    second = await _collect(compact_context(agent, tokens, "開始工作"))
     assert [e.kind for e in second if isinstance(e, ev.CompactionDone)] == ["clear"]
     assert tokens.low_yield_clears == 0
 
@@ -299,18 +300,18 @@ async def test_compact_resets_low_yield_clears_when_summary_aborts(tmp_path: Pat
     cfg = CompactionConfig(clear_at=10_000, summarize_at=40_000, keep_tool_results=1, keep_recent_turns=1)
     agent = make_agent(tmp_path, model, compaction=cfg)
     s = agent.scope.session
-    tokens = _Tokens()
+    tokens = Tokens()
 
     s.append({"role": "user", "content": "開始工作"})
     s.append({"role": "assistant", "content": "a" * 52_000})
     _add_tool_turn(s, "t1", "x" * 1_600)
     _add_tool_turn(s, "t2", "y" * 1_600)
-    await _collect(_compact(agent, tokens, "開始工作"))
+    await _collect(compact_context(agent, tokens, "開始工作"))
     assert tokens.low_yield_clears == 1
 
     s.append({"role": "assistant", "content": "b" * 12_000})
     _add_tool_turn(s, "t3", "z" * 1_600)
-    second = await _collect(_compact(agent, tokens, "開始工作"))
+    second = await _collect(compact_context(agent, tokens, "開始工作"))
     second_done = [e for e in second if isinstance(e, ev.CompactionDone)]
     assert [e.kind for e in second_done] == ["clear", "summary"]
     assert "不會讓對話變短" in second_done[-1].detail
@@ -369,7 +370,7 @@ async def test_clear_compaction_persists_append_only_wal_and_replays_cleared_sta
     cfg = CompactionConfig(clear_at=2_000, summarize_at=50_000, keep_tool_results=1, keep_recent_turns=1)
     session = Session(tmp_path / "wal_clear.jsonl", persist=True, workdir=tmp_path)
     agent = make_agent(tmp_path, FakeModel(), compaction=cfg, session=session)
-    tokens = _Tokens()
+    tokens = Tokens()
 
     raw_first = "BIG_RAW_MARKER_" + ("a" * 12_000)
     session.append({"role": "user", "content": "start"})
@@ -377,7 +378,7 @@ async def test_clear_compaction_persists_append_only_wal_and_replays_cleared_sta
     _add_tool_turn(session, "c2", "recent output")
     session.record(ev.Done(final_text="ok", stop_reason="end_turn", turns=1))
 
-    events = await _collect(_compact(agent, tokens, "start"))
+    events = await _collect(compact_context(agent, tokens, "start"))
     assert [e.kind for e in events if isinstance(e, ev.CompactionDone)] == ["clear"]
     assert session.messages[2]["content"].startswith("[舊的工具輸出已清除以節省上下文")
 

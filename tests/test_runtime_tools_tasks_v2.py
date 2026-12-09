@@ -27,8 +27,8 @@ from penna.runtime import events as ev
 from penna.runtime.executor import EventQueue
 from penna.runtime.hooks import HookOutcome
 from penna.runtime.agent import Agent
-from penna.runtime.loop import (INTERRUPTED_NOTE, REPETITION_RESCUE_NOTE, PermissionResult, _compact, _repetition_warning, _task_state,
-                                        install_hook_runners, query)
+from penna.runtime.loop import INTERRUPTED_NOTE, REPETITION_RESCUE_NOTE, PermissionResult, _repetition_warning, install_hook_runners, query
+from penna.runtime.compaction import compact_context, _task_state
 from penna.task.runner import BackgroundTaskRunner, check_transition
 from penna.runtime.subagent import agent_tool, child_excluded_tools, child_permission_mode
 from penna.tools.base import (RENDER_ARG_CHARS, RENDER_RESULT_CHARS, Tool, ToolContext, ToolOutput,
@@ -986,7 +986,7 @@ async def test_compact_summarizes_when_clearing_is_not_enough(tmp_path):
               "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "Read", "arguments": "{}"}}]})
     s.append({"role": "tool", "tool_call_id": "c1", "content": "x" * 2000})
     s.append({"role": "assistant", "content": "a" * 4000})   # 摘要要比原對話短，壓縮才會取代對話
-    events = [e async for e in _compact(ctx, _ScriptedTokens(50, 150, 20), "q")]
+    events = [e async for e in compact_context(ctx, _ScriptedTokens(50, 150, 20), "q")]
     assert [type(e).__name__ for e in events] == ["CompactionStarted", "CompactionDone", "CompactionStarted",
                                                   "CompactionDone"]
     assert [e.kind for e in of(events, ev.CompactionDone)] == ["clear", "summary"]
@@ -999,7 +999,7 @@ async def test_compact_lets_cancellation_through_without_touching_history(tmp_pa
     ctx, s = make(tmp_path, _CancelledModel())
     s.append({"role": "user", "content": "q"})
     with pytest.raises(asyncio.CancelledError):
-        async for _ in _compact(ctx, _ScriptedTokens(500), "q", force_reason="overflow"):
+        async for _ in compact_context(ctx, _ScriptedTokens(500), "q", force_reason="overflow"):
             pass
     assert [m["content"] for m in s.messages] == ["q"]
 

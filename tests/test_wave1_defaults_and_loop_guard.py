@@ -355,7 +355,7 @@ async def test_single_turn_clear_then_summary_escalation_counts_as_one_compactio
         yield ev.CompactionDone(kind="clear", tokens_before=10_000, tokens_after=9_500)
         yield ev.CompactionDone(kind="summary", tokens_before=9_500, tokens_after=2_000)
 
-    monkeypatch.setattr(loop_mod, "_compact", fake_compact)
+    monkeypatch.setattr(loop_mod, "compact_context", fake_compact)
     agent = make_agent(tmp_path, FakeModel())
     runner = TurnRunner(agent, "go")
     _ = [e async for e in runner._run_compaction()]

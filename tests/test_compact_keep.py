@@ -19,7 +19,8 @@ from penna.context.session import Session
 from penna.model.pool import ModelPool
 from penna.runtime import events as ev
 from penna.tools.ask_user import answers_json
-from penna.runtime.loop import _compact, _Tokens, compact_now, query
+from penna.runtime.loop import query
+from penna.runtime.compaction import compact_context, Tokens, compact_now
 
 from .fake import FakeModel, call, text
 from .agent_factory import make_agent
@@ -296,7 +297,7 @@ async def test_a_failed_skill_load_is_not_carried(tmp_path):
 async def test_the_overflow_path_carries_the_full_text_even_though_the_summary_input_is_shortened(tmp_path):
     ctx, s, model = await _worked_session(tmp_path, keep_recent_turns=0, summarize_at=100_000)
     model.turns.append(text("摘要"))
-    async for _ in _compact(ctx, _Tokens(), "接著做", force_reason="overflow"):
+    async for _ in compact_context(ctx, Tokens(), "接著做", force_reason="overflow"):
         pass
     header = _header(s)
     assert _skill_text(ctx, "tdd") in header and ANSWER in header           # 比 shorten 的上限（約 3000 字）長
@@ -384,7 +385,7 @@ async def test_the_skill_text_survives_when_the_kept_tail_only_holds_a_cleared_c
 async def test_the_skill_text_survives_an_overflow_compaction_that_keeps_a_tail(tmp_path):
     ctx, s = _agent(tmp_path, _four_reads_after_a_skill(), summarize_at=100_000)
     await _run(ctx, "用 tdd，再讀四次檔")
-    async for _ in _compact(ctx, _Tokens(), "接著做", force_reason="overflow"):
+    async for _ in compact_context(ctx, Tokens(), "接著做", force_reason="overflow"):
         pass
     skill = _skill_text(ctx, "tdd")
     assert [m["role"] for m in s.messages].count("tool") >= 1
@@ -397,7 +398,7 @@ async def test_a_slash_skill_that_is_the_current_request_is_not_repeated_in_the_
     _earlier_work(s)
     body = skill_command_message(ctx.services.project.skills["tdd"], "/tdd", "fix add()")
     await _run(ctx, body)
-    async for _ in _compact(ctx, _Tokens(), body, force_reason="manual"):
+    async for _ in compact_context(ctx, Tokens(), body, force_reason="manual"):
         pass
     header = _header(s)
     assert "<current-request>" in header and header.count(_skill_text(ctx, "tdd")) == 1

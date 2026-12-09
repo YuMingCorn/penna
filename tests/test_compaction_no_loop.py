@@ -16,7 +16,8 @@ from penna.context.compact import (SUMMARY_PROMPT, CompactionConfig, clear_old_t
                                    estimate_tokens)
 from penna.model.dialect import WindowFact
 from penna.runtime import events as ev
-from penna.runtime.loop import _compact, _Tokens, query
+from penna.runtime.loop import query
+from penna.runtime.compaction import compact_context, Tokens
 from penna.tools.base import ToolContext
 from penna.tools.files import _read, read_token_budget
 
@@ -172,10 +173,10 @@ def test_a_summary_that_does_not_shrink_never_retriggers_without_growth(tmp_path
     s.append({"role": "user", "content": "go"})
     s.append({"role": "assistant", "content": "x" * (cfg.summarize_at * 4 + 400)})
     model.turns = [text("y" * (cfg.summarize_at * 8))] * 3   # 摘要比原文還長：不會變短
-    tokens = _Tokens()
-    first = asyncio.run(_collect(_compact(agent, tokens, "go")))
+    tokens = Tokens()
+    first = asyncio.run(_collect(compact_context(agent, tokens, "go")))
     assert any(isinstance(e, ev.CompactionDone) for e in first)
     for _ in range(3):   # 沒有成長：之後的門檻檢查一律不再壓縮
-        assert asyncio.run(_collect(_compact(agent, tokens, "go"))) == []
-    forced = asyncio.run(_collect(_compact(agent, tokens, "go", force_reason="manual")))
+        assert asyncio.run(_collect(compact_context(agent, tokens, "go"))) == []
+    forced = asyncio.run(_collect(compact_context(agent, tokens, "go", force_reason="manual")))
     assert any(isinstance(e, ev.CompactionStarted) for e in forced)

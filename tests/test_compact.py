@@ -10,7 +10,8 @@ import pytest
 from penna.runtime import events as ev
 from penna.context.compact import (CLEARED, CompactionConfig, clear_old_tool_outputs, compute_compaction_thresholds,
                                    estimate_tokens, is_cleared, is_context_overflow)
-from penna.runtime.loop import PermissionResult, compact_now, query
+from penna.runtime.loop import PermissionResult, query
+from penna.runtime.compaction import compact_now
 from penna.context.session import Session
 
 from .fake import FakeModel, call, text

@@ -119,7 +119,7 @@ from penna.cli.commands import App
 from penna.context.precompute import SidecarState as State  # noqa: E402
 from penna.context.session import Session  # noqa: E402
 from penna.model.dialect import WindowFact  # noqa: E402
-from penna.runtime.loop import _compact, _Tokens
+from penna.runtime.compaction import compact_context, Tokens
 from tests.agent_factory import make_agent  # noqa: E402
 from tests.fake import text
 
@@ -182,7 +182,7 @@ def _agent(tmp_path: Path, model, **fill_kw):
 
 def _points(agent, *, swap_in: int = 5000, precompute_in: int = -50, strategy: str = "precompute", **kw) -> int:
     """Put the thresholds around the current conversation size. Returns that size."""
-    now = _Tokens().current(agent.system_prompt(), agent.scope.session.messages)
+    now = Tokens().current(agent.system_prompt(), agent.scope.session.messages)
     swap_at = now + swap_in
     agent.reconfigure(compaction=CompactionConfig(strategy=strategy, clear_at=swap_at, summarize_at=swap_at,
                                                   precompute_at=now + precompute_in, shard_min_tokens=1,
@@ -191,7 +191,7 @@ def _points(agent, *, swap_in: int = 5000, precompute_in: int = -50, strategy: s
 
 
 async def _step(agent, prompt: str = "latest request", **kw) -> list[ev.Event]:
-    return [e async for e in _compact(agent, _Tokens(), prompt, **kw)]
+    return [e async for e in compact_context(agent, Tokens(), prompt, **kw)]
 
 
 def _kinds(events: list[ev.Event]) -> list[str]:

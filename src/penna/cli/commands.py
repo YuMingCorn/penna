@@ -410,7 +410,7 @@ async def cmd_compact(app: App, args: str) -> Result | None:
                 return Result()
         else:
             extra = picked
-    from ..runtime.loop import compact_now
+    from ..runtime.compaction import compact_now
 
     async for e in compact_now(app.agent, extra=extra):
         app.renderer.handle(e)

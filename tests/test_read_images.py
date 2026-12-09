@@ -393,7 +393,7 @@ def test_progressive_hard_truncate_drops_images():
 
 
 def test_a_cleared_image_survives_a_session_reload_as_plain_text(tmp_path):
-    """loop._compact 的清除路徑：clear_outputs 寫進 WAL，重新載入時只接受字串內容。"""
+    """loop.compact_context 的清除路徑：clear_outputs 寫進 WAL，重新載入時只接受字串內容。"""
     session = Session.create(tmp_path)
     for m in ({"role": "user", "content": "go"}, read_call("old"), image_tool("old"),
               read_call("new"), {"role": "tool", "tool_call_id": "new", "content": "fresh"},
@@ -442,7 +442,7 @@ async def test_the_loop_clear_layer_strips_the_old_image_and_a_reload_matches(tm
 
 @pytest.mark.asyncio
 async def test_a_manual_compact_after_an_image_read_reloads_to_the_same_messages(tmp_path):
-    from penna.runtime.loop import compact_now
+    from penna.runtime.compaction import compact_now
     (tmp_path / "shot.png").write_bytes(png())
     model = FakeModel(call("Read", {"file_path": "shot.png"}, "c1"), text("seen " + "x" * 6000), text("summary"))
     agent = make_agent(tmp_path, model, session=Session.create(tmp_path))

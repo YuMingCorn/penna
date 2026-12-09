@@ -16,7 +16,8 @@ from penna.context.session import Session
 from penna.model.dialect import WindowFact
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from penna.runtime import events as ev
-from penna.runtime.loop import _compact, _Tokens, compact_now, main_request, query
+from penna.runtime.loop import query
+from penna.runtime.compaction import compact_context, Tokens, compact_now
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
@@ -197,7 +198,7 @@ async def test_the_overflow_summary_request_stays_cold(tmp_path):
     ctx, s = make(tmp_path, model)
     await collect(query("hello", ctx))
 
-    await collect(_compact(ctx, _Tokens(), "接著做", force_reason="overflow"))
+    await collect(compact_context(ctx, Tokens(), "接著做", force_reason="overflow"))
 
     assert model.tools[1] == []                                          # 溢位時原本的內容放不進視窗，維持截短的做法
 
@@ -226,7 +227,7 @@ async def test_a_request_whose_rough_estimate_barely_fits_stays_cold(tmp_path):
     probe = WindowedModel(text("好的，" + "x" * 40_000))
     ctx, s = make(tmp_path, probe)
     await collect(query("hello", ctx))
-    messages, schemas = main_request(ctx)
+    messages, schemas = ctx.main_request()
     used = estimate_tokens(messages)
     fits_unpadded = (used + estimate_text(json.dumps(schemas, ensure_ascii=False)) + estimate_text(SUMMARY_PROMPT)
                      + SUMMARY_OUTPUT_BUDGET + used * 12 // 100)   # 不加餘量時剛好放得下（多留的 12% 給指示裡的尾段說明）
@@ -284,9 +285,9 @@ async def test_a_threshold_summary_at_the_local_window_reuses_the_main_prefix(tm
     for m in [{"role": "user", "content": "第一個問題 " + "x" * 4000}, {"role": "assistant", "content": "第一個答案"},
               {"role": "user", "content": "第二個問題"}, {"role": "assistant", "content": "第二個答案"}]:
         s.append(m)
-    tokens = _Tokens()
+    tokens = Tokens()
     tokens.report(cfg.summarize_at + 50, len(s.messages))      # 上一次主請求伺服器回報的 prompt tokens，剛過摘要門檻
 
-    await collect(_compact(ctx, tokens, "接著做"))
+    await collect(compact_context(ctx, tokens, "接著做"))
 
     assert model.tools[0]                                       # 帶著主對話的工具清單：沿用前綴，不是冷請求

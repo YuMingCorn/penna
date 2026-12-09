@@ -176,13 +176,13 @@ def _seed_conversation(s: Session) -> None:
 @pytest.mark.parametrize("reply,marker", [("", "摘要失敗"), ("THE SUMMARY", "THE SUMMARY")])
 async def test_summary_keeps_recent_tail_and_the_verbatim_request(tmp_path, reply, marker):
     from penna.context.compact import CompactionConfig
-    from penna.runtime.loop import _compact, _Tokens
+    from penna.runtime.compaction import compact_context, Tokens
 
     ctx, s = _ctx(tmp_path, FakeModel(text(reply)))
     ctx.reconfigure(compaction=CompactionConfig(clear_at=10, summarize_at=20, keep_recent_turns=2))
     _seed_conversation(s)
     request = s.messages[0]["content"]
-    await _run(_compact(ctx, _Tokens(), request))
+    await _run(compact_context(ctx, Tokens(), request))
 
     first = s.messages[0]["content"]
     assert marker in first
@@ -195,14 +195,14 @@ async def test_summary_keeps_recent_tail_and_the_verbatim_request(tmp_path, repl
 @pytest.mark.asyncio
 async def test_summary_does_not_repeat_a_request_that_is_still_in_the_tail(tmp_path):
     from penna.context.compact import CompactionConfig
-    from penna.runtime.loop import _compact, _Tokens
+    from penna.runtime.compaction import compact_context, Tokens
 
     ctx, s = _ctx(tmp_path, FakeModel(text("S")))
     ctx.reconfigure(compaction=CompactionConfig(clear_at=10, summarize_at=20, keep_recent_turns=2))
     _seed_conversation(s)
     s.append({"role": "user", "content": "NEW REQUEST: add tests"})
     s.append({"role": "assistant", "content": "ok"})
-    await _run(_compact(ctx, _Tokens(), "NEW REQUEST: add tests"))
+    await _run(compact_context(ctx, Tokens(), "NEW REQUEST: add tests"))
     assert sum(str(m["content"]).count("NEW REQUEST: add tests") for m in s.messages) == 1
 
 
@@ -258,7 +258,7 @@ def test_gitignore_problems_never_skip_resume_or_manifest(tmp_path, monkeypatch)
 @pytest.mark.asyncio
 async def test_manual_compact_writes_no_current_request_block(tmp_path):
     from penna.context.compact import CompactionConfig
-    from penna.runtime.loop import _contains_text, compact_now
+    from penna.runtime.compaction import _contains_text, compact_now
 
     ctx, s = _ctx(tmp_path, FakeModel(text("S")))
     ctx.reconfigure(compaction=CompactionConfig(keep_recent_turns=2))

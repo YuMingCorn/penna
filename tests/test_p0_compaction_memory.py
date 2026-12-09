@@ -15,7 +15,7 @@ import pytest
 from penna.context import compact
 from penna.context.compact import CompactionConfig, estimate_tokens, select_recent_tail
 from penna.context.session import Session
-from penna.runtime.loop import _compact, _Tokens, compact_now
+from penna.runtime.compaction import compact_context, Tokens, compact_now
 
 from .fake import FakeModel, text
 from .agent_factory import make_agent
@@ -117,7 +117,7 @@ def test_shrink_for_summary_leaves_small_input_alone():
     assert compact.shrink_for_summary(msgs, 100_000) == msgs
 
 
-# ---- 經過 _compact 的整段流程 ---------------------------------------------------------------
+# ---- 經過 compact_context 的整段流程 ---------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_threshold_compaction_keeps_recent_rounds(tmp_path):
@@ -132,7 +132,7 @@ async def test_threshold_compaction_keeps_recent_rounds(tmp_path):
 @pytest.mark.asyncio
 async def test_overflow_with_failed_summary_keeps_recent_rounds(tmp_path):
     ctx, s = make(tmp_path, FailingSummary())
-    events = await drain(_compact(ctx, _Tokens(), "請重構整個模組", force_reason="overflow"))
+    events = await drain(compact_context(ctx, Tokens(), "請重構整個模組", force_reason="overflow"))
     assert "c29" in call_ids(s.messages), "溢位又摘要失敗時，最近幾輪不見了"
     assert "請重構整個模組" in s.messages[0]["content"]
     assert_pairs_intact(s.messages)
@@ -146,7 +146,7 @@ async def test_overflow_summary_input_is_shrunk(tmp_path):
     s = ctx.scope.session
     for m in history(rounds=40, size=20_000, said=20_000):   # 工具結果溢位時會被清掉，assistant 文字不會
         s.append(m)
-    await drain(_compact(ctx, _Tokens(), "請重構整個模組", force_reason="overflow"))
+    await drain(compact_context(ctx, Tokens(), "請重構整個模組", force_reason="overflow"))
     assert estimate_tokens(model.requests[0]) < ctx.config.compaction.summarize_at, "溢位時沒有先截短就送去摘要"
     assert "c39" in call_ids(s.messages)
     assert_pairs_intact(s.messages)

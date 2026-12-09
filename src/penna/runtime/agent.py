@@ -428,7 +428,7 @@ class Agent:
         （實測：寫一則記憶讓索引多一行，就重算了 8803 tokens）。所以系統提示每段對話只組一次，之後每次請求
         （含壓縮的摘要請求）都用同一份，記憶索引、延遲載入工具目錄也就停在組出來的那一刻。
         只有對話的訊息本來就要整段重算、或使用者明確改了提示會顯示的東西時才重組（refresh_system_prompt 的呼叫點）：
-        新對話與接續對話（adopt_session）、/clear、壓縮之後（loop._compact）、換權限模式／語言／助理類型（reconfigure）、
+        新對話與接續對話（adopt_session）、/clear、壓縮之後（compaction.compact_context）、換權限模式／語言／助理類型（reconfigure）、
         專案上下文重讀（use_project）。工具登錄表多了或少了工具（MCP 連線、/mcp reconnect）也重組：
         工具名稱和凍結當下不同就算變了；ToolSearch 啟用延遲工具不算（登錄表的名單沒變），目錄照舊不縮短。"""
         names = sorted(self.scope.tools.names())   # 順序不算：/mcp reconnect 移除再加回同一批工具不必重組
@@ -461,6 +461,11 @@ class Agent:
 
     def system_prompt(self) -> str:
         return "\n\n".join(text for _, text in self.system_prompt_blocks())
+
+    def main_request(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """主對話下一次請求送出的 messages（系統提示加歷史）與工具清單。主請求與沿用主對話前綴的摘要請求都從這裡取，兩邊的前綴才會逐字相同。"""
+        messages = [{"role": "system", "content": self.system_prompt()}, *self.scope.session.model_messages()]
+        return messages, self.scope.tools.schemas(include_deferred=False, hide=self.hides_tool)
 
     def system_prompt_without_mode(self) -> str:
         """The system prompt minus the permission-mode blocks at its end. A background Summary stays valid across a

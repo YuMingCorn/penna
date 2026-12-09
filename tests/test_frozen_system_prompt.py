@@ -16,7 +16,8 @@ from penna.context.compact import CompactionConfig, estimate_tokens, is_cleared
 from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.runtime import events as ev
-from penna.runtime.loop import compact_now, query
+from penna.runtime.loop import query
+from penna.runtime.compaction import compact_now
 from penna.tools.base import Tool, obj
 
 from .fake import FakeModel, call, text
