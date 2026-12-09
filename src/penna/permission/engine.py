@@ -895,13 +895,21 @@ class PermissionEngine:
         return not any(at.resolved(guarded).is_relative_to(root) for guarded in guarded_dirs)
 
     def _memory_decision(self, at: CheckScope, tool: Tool, args: dict) -> Decision | None:
-        layout = self.memory_layout
-        if (layout is None or not layout.enabled or tool.kind not in ("read", "edit")
+        top = self.memory_layout
+        if (top is None or not top.enabled or tool.kind not in ("read", "edit")
                 or not tool.path_arg or self._read_source(tool, args) is not None):
             return None
         raw = args.get(tool.path_arg)
         if not isinstance(raw, str) or not raw.strip():
             return None
+        for layout in top.scopes():
+            if (decision := self._scope_memory_decision(at, tool, args, layout, raw)) is not None:
+                return decision
+        return None
+
+    def _scope_memory_decision(self, at: CheckScope, tool: Tool, args: dict, layout: MemoryLayout,
+                               raw: str) -> Decision | None:
+        """一層記憶資料夾（專案層或使用者層）各自判斷：資料夾本身要受信任，路徑要在資料夾裡，受保護的檔案與金鑰檔不放行。"""
         if not self._memory_root_trusted(at, layout):
             return None
         try:

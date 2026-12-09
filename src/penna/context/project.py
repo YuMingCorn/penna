@@ -11,7 +11,7 @@ from ..utils.gitroot import git_repo_root
 from .config import PROJECT_DIR_NAME, penna_home, project_dir
 from .frontmatter import parse_simple_frontmatter, strip_frontmatter
 from .memory import (MemoryHeader, MemoryLayout, is_auto_memory_enabled, load_index, memory_prompt_section,
-                     resolve_layout, scan_headers, sync_index)
+                     resolve_layout, scan_all_headers, sync_index)
 
 if TYPE_CHECKING:
     from .skill_usage import SkillUse
@@ -319,7 +319,7 @@ class ProjectContext:
         skills, errors = discover_skills(workdir, home, extra)
         layout = memory_layout or resolve_layout(workdir, enabled=is_auto_memory_enabled())
         ctx = cls(workdir, home, max_instruction_chars, load_instructions(workdir, home), skills, errors,
-                  scan_headers(layout), extra, memory_layout=layout)
+                  scan_all_headers(layout), extra, memory_layout=layout)
         ctx.stamp = ctx.source_stamp()
         return ctx
 
@@ -371,7 +371,7 @@ class ProjectContext:
 
     def rescan_memories(self) -> list["MemoryHeader"]:
         if self.memory_layout is not None:
-            self.memories = scan_headers(self.memory_layout)
+            self.memories = scan_all_headers(self.memory_layout)
         return self.memories
 
     def section_texts(self, tool_names: Iterable[str] | None = None) -> list[Block]:
@@ -386,8 +386,11 @@ class ProjectContext:
             out.append(Block(f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
         layout = self.memory_layout
         if layout is not None and layout.enabled:
-            sync_index(layout)
-            out.append(Block("記憶", memory_prompt_section(layout, load_index(layout))))
+            for scope in layout.scopes():
+                sync_index(scope)
+            user = layout.user if layout.user is not None and layout.user.enabled else None
+            out.append(Block("記憶", memory_prompt_section(layout, load_index(layout),
+                                                          load_index(user) if user is not None else "")))
         return out
 
     def instruction_sizes(self) -> list[tuple[str, str]]:

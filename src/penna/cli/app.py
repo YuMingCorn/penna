@@ -214,6 +214,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
 
     layout = resolve_layout(cfg.workdir, enabled=is_auto_memory_enabled(cfg), team=cfg.team_memory,
                             trusted_dir=settings.auto_memory_directory,
+                            user_trusted_dir=settings.user_memory_directory,
                             project_env_names=project_env_names)
     # 說明檔的 @~/ 匯入要有家目錄。設了 PENNA_HOME 時不傳：傳了 home 會讓使用者層改讀 <home>/.penna
     try:

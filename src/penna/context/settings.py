@@ -73,7 +73,8 @@ class Settings:
     config: dict[str, Any] = field(default_factory=dict)
     config_scopes: dict[str, str] = field(default_factory=dict)
     skipped: list[RiskItem] = field(default_factory=list)
-    auto_memory_directory: str = ""
+    auto_memory_directory: str = ""         # 專案層記憶資料夾的位置（名稱沿用舊版）
+    user_memory_directory: str = ""         # 使用者層記憶資料夾的位置
     constants: dict[str, int | float] = field(default_factory=dict)         # Operational Constant 的生效覆寫值
     constant_scopes: dict[str, str] = field(default_factory=dict)           # 每個覆寫值來自哪一層
     constant_layers: dict[str, dict[str, int | float]] = field(default_factory=dict)   # 常數名稱 → {範圍: 該範圍寫的合格值}（不含自動產生的預設值）
@@ -182,15 +183,18 @@ def _read_constants_block(s: Settings, block: Any, path: Path, scope: str, skip:
         s.constant_layers.setdefault(name, {})[scope] = value
 
 
-def _read_memory_directory(s: Settings, raw: Any, path: Path, scope: str) -> None:
+_MEMORY_DIRECTORY_KEYS = {"autoMemoryDirectory": "auto_memory_directory", "userMemoryDirectory": "user_memory_directory"}
+
+
+def _read_memory_directory(s: Settings, raw: Any, path: Path, scope: str, key: str) -> None:
     if scope in UNTRUSTED_SCOPES:
-        s.errors.append(f"{path}: autoMemoryDirectory 只在使用者的設定檔有效，專案設定檔裡的這一項已忽略")
+        s.errors.append(f"{path}: {key} 只在使用者的設定檔有效，專案設定檔裡的這一項已忽略")
     elif isinstance(raw, str) and raw.strip():
-        s.auto_memory_directory = raw.strip()
+        setattr(s, _MEMORY_DIRECTORY_KEYS[key], raw.strip())
     elif raw == "":
         pass        # 完整的 User 檔把它寫成空字串：用預設位置
     else:
-        s.errors.append(f"{path}: autoMemoryDirectory 必須是路徑字串")
+        s.errors.append(f"{path}: {key} 必須是路徑字串")
 
 
 def _set_model_field(s: Settings, key: str, value: Any, scope: str) -> None:
@@ -227,8 +231,9 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
         s.hooks.append((str(path), data["hooks"]))
     if "postEditChecks" in data:
         s.post_edit_checks.append((str(path), data["postEditChecks"]))
-    if "autoMemoryDirectory" in data:
-        _read_memory_directory(s, data["autoMemoryDirectory"], path, scope)
+    for key in _MEMORY_DIRECTORY_KEYS:
+        if key in data:
+            _read_memory_directory(s, data[key], path, scope, key)
     raw_skill_paths = data.get("skillPaths")
     if isinstance(raw_skill_paths, list):
         for raw in raw_skill_paths:
