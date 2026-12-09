@@ -667,7 +667,8 @@ def _find_views(words: list[str], depth: int) -> CommandViews:
     return CommandViews(tuple(views), opaque)
 
 
-def _words_views(words: list[str], depth: int, finds: bool) -> CommandViews:
+def _command_start(words: list[str]) -> tuple[int, bool]:
+    """真正的指令從 words 的哪個位置開始（跳過 NAME=值、if 這類關鍵字、env 與 nohup 這類啟動器），以及啟動器有沒有帶選項。"""
     i = 0
     wide = False
     while i < len(words):
@@ -681,6 +682,11 @@ def _words_views(words: list[str], depth: int, finds: bool) -> CommandViews:
                 wide = True
         else:
             break
+    return i, wide
+
+
+def _words_views(words: list[str], depth: int, finds: bool) -> CommandViews:
+    i, wide = _command_start(words)
     rest = [_bare(w) for w in words[i:]]
     if not rest:
         return CommandViews((), False)
@@ -753,15 +759,21 @@ class _UnclosedQuote(Exception):
     """雙引號沒有收尾，看不出哪裡是字串。呼叫端退回不看引號的寬切法。"""
 
 
-def _lex(text: str, i: int, out: list[str], nested: bool) -> int:
+class _Prose(str):
+    """沒有引號的 heredoc 內文的一行。內文是資料，所以只看它像不像檔案指令（cat .env），不看 > 與 <：->、2>1 是文字。"""
+
+
+def _lex(text: str, i: int, out: list[str], nested: bool, in_backtick: bool = False) -> int:
     """從 text[i] 往後掃，只在引號外的運算子（同 _FINE_SPLIT）切開，每一段放進 out；段落保留引號原樣。
     - 單引號裡的一切都是字串。雙引號裡的 $( ) 與反引號照樣會執行，所以它們的內容也切成段落放進 out，段落本身只留空殼。
-    - heredoc 內文：引號形式（<<'EOF'）整段是資料；沒有引號的形式只有 $( ) 與反引號會執行；開頭是 bash、sh 這類殼層時，內文就是指令。
+    - heredoc 內文：引號形式（<<'EOF'）整段是資料；沒有引號的形式只有 $( ) 與反引號會執行；開頭是 bash、sh 這類殼層時，內文就是指令；
+      $( ) 或反引號裡沒有引號的 heredoc 內文，每一行再當成指令看一次，但只看檔案指令、不看重新導向（_Prose）。
     - 單引號沒有收尾時，當成普通字元，後面的指令照樣掃；雙引號沒有收尾時丟 _UnclosedQuote（往下掃會一層層重掃，時間隨巢狀層數倍增）。
-    nested=True 時，掃到與開頭 $( 配對的 ) 就停。回傳停下來的位置。"""
+    nested=True 時，掃到與開頭 $( 配對的 ) 就停。in_backtick=True 表示 text 是反引號裡面的內容。回傳停下來的位置。"""
     buf: list[str] = []
     depth = 0                                      # nested 時，已經開了幾個 (
     pending: list[tuple[str, bool, bool]] = []     # 等著讀內文的 heredoc：(結束字串, <<- 嗎, 有引號嗎)
+    opened: list[bool] = []                        # 最外層才用：還沒關的括號，True 是 $( ) 這類會執行內容的
     line_start = i
     n = len(text)
 
@@ -796,12 +808,16 @@ def _lex(text: str, i: int, out: list[str], nested: bool) -> int:
             pending.append((delimiter, bool(mark[1]), mark[5] is None or bool(mark[4])))
             buf.append(mark[0])
             i = mark.end()
+        elif text.startswith(">|", i):                        # >| 是蓋過 noclobber 的重新導向，不是管線：> 與 | 不能切開
+            buf.append(">|")
+            i += 2
         elif c == "\n" and pending:
             flush()
             header = text[line_start:i]
             # 標頭結尾的 | 把內文接給下一行的指令（cat <<EOF | 之後下一行是 bash）：看不出接給誰，內文當成指令
             runs_commands = _header_invokes_unsafe_command(header) or header.rstrip().endswith(("|", "|&"))
-            i = _skip_heredoc_bodies(text, i + 1, pending, runs_commands, out)
+            in_substitution = nested or in_backtick or any(opened)
+            i = _skip_heredoc_bodies(text, i + 1, pending, runs_commands, in_substitution, out)
             pending.clear()
             line_start = i
         elif (op := _FINE_SPLIT.match(text, i)) is None:      # 不是運算子的 < > $ 或沒有收尾的單引號
@@ -815,6 +831,12 @@ def _lex(text: str, i: int, out: list[str], nested: bool) -> int:
                 depth -= 1
             elif nested and op[0] in ("(", "$(", "<(", ">("):
                 depth += 1
+            elif not nested and op[0] in ("(", "$(", "<(", ">("):
+                opened.append(op[0] != "(")
+            elif not nested and op[0] == ")" and opened:
+                opened.pop()
+            elif op[0] == "`":
+                in_backtick = not in_backtick
             flush()
             i = op.end()
             if op[0] == "\n":
@@ -846,7 +868,7 @@ def _double_quoted(text: str, start: int, out: list[str]) -> tuple[str, int]:
             i = _lex(text, i + 2, found, True)
             parts.append("$()")
         elif c == "`" and (end := text.find("`", i + 1)) >= 0:
-            _lex(text[i + 1:end], 0, found, False)
+            _lex(text[i + 1:end], 0, found, False, True)
             parts.append("``")
             i = end + 1
         else:                                                # 單獨的 $ 或沒有收尾的反引號
@@ -856,8 +878,10 @@ def _double_quoted(text: str, start: int, out: list[str]) -> tuple[str, int]:
 
 
 def _skip_heredoc_bodies(text: str, i: int, pending: list[tuple[str, bool, bool]], runs_commands: bool,
-                         out: list[str]) -> int:
-    """text[i] 是 heredoc 內文的第一行。依序跳過每個 heredoc 到結束字串那一行，回傳之後的位置。"""
+                         in_substitution: bool, out: list[str]) -> int:
+    """text[i] 是 heredoc 內文的第一行。依序跳過每個 heredoc 到結束字串那一行，回傳之後的位置。
+    in_substitution：這個 heredoc 在 $( ) 或反引號裡（有沒有包在雙引號裡都一樣）。沒有引號的 heredoc 內文在這裡也逐行掃一次，
+    只看檔案指令（_Prose），寧可多擋；有引號的仍是資料，所以 git commit -m "$(cat <<'EOF' … EOF)" 的訊息不受影響。"""
     n = len(text)
     for delimiter, strip_tabs, quoted in pending:
         start = i
@@ -871,7 +895,18 @@ def _skip_heredoc_bodies(text: str, i: int, pending: list[tuple[str, bool, bool]
             _lex(text[start:i], 0, out, False)
         elif not quoted:                                     # 沒有引號：內文是資料，只有 $( ) 與反引號會執行
             _body_substitutions(text[start:i], out)
+            if in_substitution:
+                out.extend(_prose_lines(text[start:i]))
     return i
+
+
+def _prose_lines(body: str) -> list[_Prose]:
+    fragments: list[str] = []
+    try:
+        _lex(body, 0, fragments, False)
+    except (RecursionError, _UnclosedQuote):     # 內文裡有落單的雙引號：退回不看引號的切法
+        fragments = [f for f in (part.strip() for part in _FINE_SPLIT.split(body)) if f]
+    return [_Prose(f) for f in fragments]
 
 
 def _body_substitutions(body: str, out: list[str]) -> None:
@@ -883,27 +918,52 @@ def _body_substitutions(body: str, out: list[str]) -> None:
         elif body.startswith("$(", i):
             i = _lex(body, i + 2, out, True)
         elif body[i] == "`" and (end := body.find("`", i + 1)) >= 0:
-            _lex(body[i + 1:end], 0, out, False)
+            _lex(body[i + 1:end], 0, out, False, True)
             i = end + 1
         else:
             i += 1
 
 
-def _file_deny_views(command: str) -> list[tuple[str, bool]]:
+def _shell_c_strings(fragment: str) -> list[str]:
+    """fragment 裡 bash -c STRING、sh -lc STRING 這類殼層的指令字串。引號只去掉最外層，裡面的引號還在，
+    所以 STRING 可以當成一行獨立的指令再掃一次。"""
+    found: list[str] = []
+    for words in _fragment_tokenizations(fragment):
+        start, wide = _command_start(words)
+        rest = words[start:]
+        if not rest:
+            continue
+        runs_others = wide or _command_name(_bare(rest[0])) in _COMMAND_RUNNERS or runs_other_commands([_bare(w) for w in rest])
+        for at in range(len(rest)) if runs_others else range(1):
+            if _command_name(_bare(rest[at])) not in _POSIX_SHELLS:
+                continue
+            for k in range(at + 1, len(rest) - 1):
+                flag = rest[k]
+                if flag.startswith("-") and not flag.startswith("--") and "c" in flag:
+                    found.append(rest[k + 1])
+                    break
+    return found
+
+
+def _file_deny_views(command: str, depth: int = 0) -> list[tuple[str, bool]]:
     """Read、Edit、Write 的 deny 規則要看的 (一段指令, 要不要看重新導向)。引號外的運算子才切開（_lex）；
     每一段原樣看一次（引號還在，所以看得出 > 是不是字串），再看它實際執行的指令（包在 timeout、env 裡的）。
-    後者已經去掉引號，看不出 > 是不是字串，所以不看重新導向。"""
+    後者已經去掉引號，看不出 > 是不是字串，所以不看重新導向。
+    bash -c 的字串是另一行指令，引號還在，所以整段當成新的指令再掃一次，重新導向也算。"""
     finds = bool(_FIND_WORD.search(_bare(command)))
     fragments: list[str] = []
     try:
         _lex(command.replace("\r\n", "\n"), 0, fragments, False)
     except (RecursionError, _UnclosedQuote):     # 巢狀幾百層、或雙引號沒有收尾：退回不看引號的切法，寧可多擋
-        fragments = [f for f in (part.strip() for part in _FINE_SPLIT.split(command)) if f]
+        fragments = [f for f in (part.strip() for part in _FINE_SPLIT.split(command.replace(">|", ">"))) if f]
     views: dict[tuple[str, bool], None] = {}
     for fragment in fragments:
-        views[(fragment, True)] = None
+        views[(fragment, not isinstance(fragment, _Prose))] = None
         for view in _executed_command_views(fragment, 0, finds).strings:
             views[(view, False)] = None
+        if depth < _VIEW_DEPTH:
+            for inner in _shell_c_strings(fragment):
+                views.update(dict.fromkeys(_file_deny_views(inner, depth + 1)))
     return list(views)
 
 

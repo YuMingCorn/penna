@@ -273,7 +273,8 @@ def test_the_move_command_for_posix_quotes_every_path():
     old, new = PurePosixPath("/home/me/it's here/old"), PurePosixPath("/home/me/it's here/new")
     assert config_module._move_memory_command(old, new, windows=False) == (
         "mkdir -p '/home/me/it'\"'\"'s here/new/memory' && "
-        "mv -n '/home/me/it'\"'\"'s here/old/memory/'* '/home/me/it'\"'\"'s here/new/memory/'")
+        "find '/home/me/it'\"'\"'s here/old/memory/' -mindepth 1 -maxdepth 1 "
+        "-exec mv -n {} '/home/me/it'\"'\"'s here/new/memory/' ';'")
 
 
 def test_the_move_command_for_powershell_quotes_every_path_and_doubles_every_kind_of_single_quote():
@@ -315,6 +316,9 @@ def test_the_move_command_moves_the_contents_keeps_existing_files_and_never_nest
     (old / "memory" / "MEMORY.md").write_text("old index\n", encoding="utf-8")
     (old / "memory" / "user_colour.md").write_text("teal\n", encoding="utf-8")
     (old / "memory" / "sub" / "deep.md").write_text("deep\n", encoding="utf-8")
+    (old / "memory" / ".pinned.md").write_text("hidden\n", encoding="utf-8")                  # a dotfile moves too
+    (old / "memory" / ".hidden_dir").mkdir()
+    (old / "memory" / ".hidden_dir" / "inner.md").write_text("inner\n", encoding="utf-8")
     if target_exists:
         (new / "memory").mkdir(parents=True)
         (new / "memory" / "MEMORY.md").write_text("new index\n", encoding="utf-8")
@@ -322,7 +326,7 @@ def test_the_move_command_moves_the_contents_keeps_existing_files_and_never_nest
     _run_move_command(config_module._move_memory_command(old, new, windows=windows), windows=windows)
     assert not (new / "memory" / "memory").exists()
     expected = {"MEMORY.md": "new index\n" if target_exists else "old index\n", "user_colour.md": "teal\n",
-                "sub/deep.md": "deep\n"}
+                "sub/deep.md": "deep\n", ".pinned.md": "hidden\n", ".hidden_dir/inner.md": "inner\n"}
     if target_exists:
         expected["project_x.md"] = "x\n"
     assert _memory_tree(new / "memory") == expected
@@ -330,6 +334,20 @@ def test_the_move_command_moves_the_contents_keeps_existing_files_and_never_nest
         assert _memory_tree(old / "memory") == {"MEMORY.md": "old index\n"}
     else:
         assert _memory_tree(old / "memory") == {}
+
+
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "powershell"])
+def test_the_move_command_succeeds_on_an_empty_folder_and_a_folder_holding_only_a_dotfile(tmp_path, windows):
+    if windows and (sys.platform != "win32" or shutil.which("powershell") is None):
+        pytest.skip("PowerShell command: Windows only")
+    old, new = tmp_path / "old", tmp_path / "new"
+    (old / "memory").mkdir(parents=True)
+    command = config_module._move_memory_command(old, new, windows=windows)
+    _run_move_command(command, windows=windows)                       # nothing to move: still a success, no ". / .." error
+    assert (new / "memory").is_dir() and _memory_tree(new / "memory") == {}
+    (old / "memory" / ".only.md").write_text("only\n", encoding="utf-8")
+    _run_move_command(command, windows=windows)
+    assert _memory_tree(new / "memory") == {".only.md": "only\n"} and _memory_tree(old / "memory") == {}
 
 
 def test_the_hints_list_each_old_folder_whose_memory_still_holds_files_and_stay_after_the_new_folder_exists(

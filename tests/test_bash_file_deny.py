@@ -483,3 +483,111 @@ def test_the_config_folder_guard_catches_a_cygdrive_path_into_a_penna_home_outsi
     for prefix in ("/", "/cygdrive/"):
         assert _bash_touches_config_dir(f'cat "{git_bash_form(home, prefix)}/settings.json"', workdir, Path.resolve)
     assert not _bash_touches_config_dir(f'cat "{git_bash_form(tmp_path / "other", "/cygdrive/")}/x"', workdir, Path.resolve)
+
+
+# ---- 獨立檢查找到的漏洞：$( ) 裡的 heredoc、>|、bash -c 裡的重新導向、$'…' ---------------------------------------
+# 規則都是 Read(.env) 加 Edit(.env)，預設模式：要得到 deny。放行的對照組用 bypassPermissions（.env 另有放金鑰的護欄會問）。
+
+BOTH_DENY = {"deny": ["Read(.env)", "Edit(.env)"]}
+
+
+def _denied(tmp_path, command: str) -> bool:
+    d = check(tmp_path, command, **BOTH_DENY)
+    return d.verdict == "deny" and d.source == "rule" and ".env" in d.reason
+
+
+@pytest.mark.parametrize("command", [
+    'echo "$(cat <<EOF\ncat .env\nEOF\n)"',                       # 沒有引號的 heredoc 在雙引號的 $( ) 裡：內文當成指令掃
+    'echo "$(cat <<-EOF\n\tcat .env\n\tEOF\n)"',
+    'echo "$(cat <<EOF\nhello\nEOF\n; cat .env)"',                # heredoc 之後的指令照樣檢查
+    'echo "$(sh <<\'EOF\'\ncat .env\nEOF\n)"',                    # 有引號但交給殼層：內文本來就是指令
+    "echo $(cat <<EOF\ncat .env\nEOF\n)",                         # 沒有包在雙引號裡的 $( ) 也一樣
+    "x=$(cat <<EOF\ncat .env\nEOF\n)",
+    "echo `cat <<EOF\ncat .env\nEOF\n`",
+    'echo "`cat <<EOF\ncat .env\nEOF\n`"',
+    "echo $(echo $(cat <<EOF\ncat .env\nEOF\n))",
+    "echo $( (cat <<EOF\ncat .env\nEOF\n) )",
+])
+def test_an_unquoted_heredoc_inside_a_substitution_is_scanned_for_file_commands(tmp_path, command):
+    assert _denied(tmp_path, command), command
+
+
+@pytest.mark.parametrize("rule", ["Edit", "Edit(**)", "Edit(.env)", "Write(.env)"])
+@pytest.mark.parametrize("command", [
+    'git commit -m "$(cat <<EOF\nfix: map a -> b\n> a quoted line\nEOF\n)"',
+    'out="$(python3 - <<EOF\nprint(1 if 2>1 else 0)\nEOF\n)"',
+    "msg=$(cat <<EOF\nx >= 3 and y => z\nEOF\n)",
+    "echo $(cat <<EOF\necho x > .env\nEOF\n)",                  # 內文是資料：沒有人執行這行
+])
+def test_a_redirect_shaped_text_in_an_unquoted_heredoc_inside_a_substitution_is_not_a_write(tmp_path, command, rule):
+    assert verdict(tmp_path, command, "bypassPermissions", deny=[rule]) == "allow", (command, rule)
+
+
+def test_a_command_substitution_in_the_body_of_such_a_heredoc_still_runs(tmp_path):
+    command = "echo $(cat <<EOF\n$(echo x > .env)\nEOF\n)"
+    assert verdict(tmp_path, command, "bypassPermissions", **BOTH_DENY) == "deny"
+
+
+def test_a_quoted_heredoc_inside_a_substitution_in_double_quotes_is_still_data(tmp_path):
+    for command in (
+        "git commit -m \"$(cat <<'EOF'\nfix: don't (cat .env) now\ncat .env shows it\nEOF\n)\"",
+        'git commit -m "$(cat <<"EOF"\ncat .env\nEOF\n)"',
+        'git commit -m "$(cat <<\\EOF\ncat .env\nEOF\n)"',
+        'git commit -m "$(cat <<EOF\nfix: tidy the notes\nEOF\n)"',          # 沒有引號，但內文沒有讀被拒的檔案
+        "echo $(cat <<'EOF'\ncat .env\nEOF\n)", "echo `cat <<'EOF'\ncat .env\nEOF\n`",
+    ):
+        assert verdict(tmp_path, command, "bypassPermissions", **BOTH_DENY) == "allow", command
+    top_level = "cat >> README.md <<EOF\ncat .env\necho x > .env\nEOF"        # 最外層沒有引號的 heredoc 仍是資料
+    assert verdict(tmp_path, top_level, "bypassPermissions", **BOTH_DENY) == "allow"
+
+
+@pytest.mark.parametrize("command", [
+    "echo x >| .env", "echo x >|.env", "echo x 2>| .env", "echo x >| './.env'", "ls && echo x >| .env",
+    'echo "a" >| .env', "echo x >| .env ; echo \"",       # 最後一個雙引號沒有收尾：退回寬切法，照樣看得出 >|
+])
+def test_a_noclobber_override_redirect_is_a_write_to_the_file(tmp_path, command):
+    assert _denied(tmp_path, command), command
+
+
+def test_a_noclobber_override_redirect_to_another_file_or_inside_quotes_is_not_a_write_to_the_denied_file(tmp_path):
+    assert verdict(tmp_path, "echo x >| other.txt", "bypassPermissions", **BOTH_DENY) == "allow"
+    assert verdict(tmp_path, 'echo "a >| .env"', "bypassPermissions", **BOTH_DENY) == "allow"
+    assert verdict(tmp_path, "echo 'a >| .env'", "bypassPermissions", **BOTH_DENY) == "allow"
+    assert file_targets("echo x >| .env") == ([], [".env"])
+    assert file_targets("echo x >|.env") == ([], [".env"])
+
+
+@pytest.mark.parametrize("command", [
+    'bash -c "echo x > .env"', "bash -c 'echo x > .env'", "sh -c 'echo x >> .env'", 'bash -lc "echo x > .env"',
+    "bash -c 'echo x>.env'", "bash -c 'echo x >| .env'", "bash -c 'echo x 2> .env'",
+    "timeout 5 bash -c 'echo x > .env'", "env FOO=1 sh -c 'echo x > .env'", "bash -o pipefail -c 'echo x > .env'",
+    "ls && bash -c 'echo x > .env'", "bash -c \"bash -c 'echo x > .env'\"", 'bash -c "echo hi; echo x > .env"',
+    "bash -c 'cat .env'", "bash -c 'cat < .env'",         # 讀的那一半本來就看得到
+])
+def test_a_redirect_inside_a_shell_dash_c_string_is_a_write_like_a_file_read_there_is_a_read(tmp_path, command):
+    assert _denied(tmp_path, command), command
+
+
+@pytest.mark.parametrize("command", [
+    "bash -c \"echo 'x > .env'\"", "bash -c 'echo \"x > .env\"'", "bash -c 'echo hi'", "sh -c 'echo 1 > other.txt'",
+    "echo bash -c 'x > .env'",                            # bash 在這裡只是 echo 的參數
+    "bash script.sh > other.txt", "python -c 'print(1 if 2>1 else 0)'",
+])
+def test_a_dash_c_string_that_only_quotes_the_redirect_or_writes_elsewhere_is_not_denied(tmp_path, command):
+    # bash -c 本來就看不透，所以是 ask（不是 allow）；這裡要看的是規則沒有誤擋
+    assert verdict(tmp_path, command, "bypassPermissions", **BOTH_DENY) != "deny", command
+
+
+@pytest.mark.parametrize("command", [
+    "cat $'.env'", "cat $'\\x2eenv'", "cat $'\\056env'", "cat $'.e\\156v'", "cat $'\\u002eenv'", "head -n 1 $'.env'",
+    "echo x > $'.env'", "echo x >> $'\\x2eenv'", "cat < $'.env'",
+])
+def test_an_ansi_c_quoted_file_name_is_resolved_before_the_rule_is_matched(tmp_path, command):
+    assert _denied(tmp_path, command), command
+
+
+def test_an_ansi_c_quoted_name_of_another_file_is_not_denied_and_resolves_like_bash():
+    assert file_targets("cat $'readme.md'") == (["readme.md"], [])
+    assert file_targets("cat $'.env'") == ([".env"], [])
+    assert file_targets("cat $'a\\tb' $'it\\'s' $'\\\\x' $'\\x41\\101' $'\\q'") == (
+        ["a\tb", "it's", "\\x", "AA", "\\q"], [])

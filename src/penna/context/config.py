@@ -212,10 +212,13 @@ def _move_memory_command(old: Path, new: Path, *, windows: bool) -> str:
     """把舊資料夾 memory/ 裡的檔案搬進新資料夾 memory/ 的一行指令，給使用者自己複製執行（penna 不自動搬）。
     搬的是裡面的內容，不是資料夾本身：新的 memory/ 不管存不存在（模型可能已經先存了一則記憶）都不會變成 memory/memory。
     已經有的同名檔案不蓋掉（POSIX 用 mv -n；PowerShell 先檢查名字，有就略過）。路徑都用單引號包起來：POSIX 用 shlex.quote；
-    PowerShell 單引號裡只有單引號要加倍（彎單引號 PowerShell 也當引號，一樣加倍）。"""
+    PowerShell 單引號裡只有單引號要加倍（彎單引號 PowerShell 也當引號，一樣加倍）。
+    POSIX 用 find 列出裡面這一層：* 不含 .開頭的檔案（.notes.md 會留在舊資料夾），.[!.]* 在沒有符合的檔案時會原樣傳給 mv 而失敗；
+    find 不會列出 . 與 ..，資料夾是空的時也成功結束。"""
     src, dst = str(old / "memory"), str(new / "memory")
     if not windows:
-        return f"mkdir -p {shlex.quote(dst)} && mv -n {shlex.quote(src + '/')}* {shlex.quote(dst + '/')}"
+        return (f"mkdir -p {shlex.quote(dst)} && "
+                f"find {shlex.quote(src + '/')} -mindepth 1 -maxdepth 1 -exec mv -n {{}} {shlex.quote(dst + '/')} ';'")
 
     def quote(text: str) -> str:
         return "'" + re.sub("['‘’‚‛]", lambda m: m.group() * 2, text) + "'"

@@ -511,7 +511,27 @@ _REDIRECT = re.compile(r"(?:(?<!\w)\d+|&)?(>>|>\||<<<|<<|>&|<&|>|<)")
 _SED_IN_PLACE = re.compile(r"-[A-Za-z]*i|--in-place(?:=|$)")
 
 
+_ANSI_C_ESCAPE = re.compile(r"\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|([0-7]{1,3})|(.))", re.S)
+_ANSI_C_SIMPLE = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+                  "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+
+
+def _ansi_c(match: re.Match[str]) -> str:
+    hex2, hex4, hex8, octal, other = match.groups()
+    try:
+        if octal:
+            return chr(int(octal, 8) & 0xFF)
+        if hex2 or hex4 or hex8:
+            return chr(int(hex2 or hex4 or hex8, 16))
+    except ValueError:                  # 超出 Unicode 範圍：原樣留著
+        return match.group()
+    return _ANSI_C_SIMPLE.get(other, match.group())
+
+
 def _unquote(word: str) -> str:
+    """去掉整個詞外面的引號。$'…' 是 ANSI-C 引號：$'.env' 與 $'\\x2eenv' 都是 .env，跳脫序列要還原。"""
+    if len(word) >= 3 and word.startswith("$'") and word.endswith("'"):
+        return _ANSI_C_ESCAPE.sub(_ansi_c, word[2:-1])
     return word[1:-1] if len(word) >= 2 and word[0] == word[-1] and word[0] in "\"'" else word
 
 
