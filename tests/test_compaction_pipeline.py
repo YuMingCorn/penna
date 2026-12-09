@@ -6,9 +6,13 @@ from __future__ import annotations
 
 import pytest
 
-from penna.context.compact import CompactionConfig
+from penna.context.compact import COMPACTION_STRATEGIES, CompactionConfig
 from penna.runtime import events as ev
-from penna.runtime.compaction import CompactionPipeline, Env, LLMSummarizer, Pass, Tokens, ToolOutputClearer
+from penna.runtime.compaction import (STRATEGIES, CompactionPipeline, Env, LLMSummarizer, Pass, SidecarSummarizer, Tokens,
+                                      ToolOutputClearer)
+
+from .agent_factory import make_agent
+from .fake import FakeModel
 
 
 def make_pass(before: int, *, clear_at: int = 100, summarize_at: int = 200, forced: bool = False, cooldown: int = 0,
@@ -100,3 +104,22 @@ async def test_a_stage_passes_the_new_size_and_the_escalation_flag_to_the_next()
 
     seen = await run([Recorder("a", escalate=True, new_before=42), SeesIt("b")], make_pass(10))
     assert seen == ["a", "a", "b", "b"]
+
+
+def test_every_compaction_strategy_has_a_pipeline_of_the_stages_it_names():
+    assert set(STRATEGIES) == set(COMPACTION_STRATEGIES)
+    assert [type(s) for s in STRATEGIES["sync"].stages] == [ToolOutputClearer, LLMSummarizer]
+    precompute = STRATEGIES["precompute"].stages
+    assert [type(s) for s in precompute] == [SidecarSummarizer, LLMSummarizer] and precompute[1].nine
+
+
+def test_the_precompute_stage_is_due_on_every_pass(tmp_path):
+    assert SidecarSummarizer().due(make_pass(0)) and SidecarSummarizer().due(make_pass(10**9, forced=True))
+
+
+def test_a_subagent_gets_the_sync_pipeline_whatever_strategy_the_lead_runs(tmp_path):
+    config = CompactionConfig.for_window(200_000, strategy="precompute")
+    lead = make_agent(tmp_path, FakeModel(), compaction=config)
+    child = make_agent(tmp_path, FakeModel(), compaction=config, depth=1)
+    assert lead.effective_compaction().strategy == "precompute"
+    assert child.effective_compaction().strategy == "sync"

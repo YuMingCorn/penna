@@ -141,12 +141,6 @@ async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: i
         return None
 
 
-@dataclass
-class _PrecomputeStep:
-    """What the precompute phase of compact decided: fallback = go on with the summary path (nine sections)."""
-    fallback: bool = False
-
-
 def _is_local_model(agent: Agent) -> bool:
     return agent.config.guards.get("model_profile") == "local"
 
@@ -273,46 +267,6 @@ async def _swap(agent: Agent, tokens: Tokens, prompt: str, cfg: CompactionConfig
             yield e
 
 
-async def _precompute_phase(agent: Agent, tokens: Tokens, prompt: str, cfg: CompactionConfig, system: str, before: int,
-                            force_reason: str | None, extra: str, step: _PrecomputeStep) -> AsyncIterator[ev.Event]:
-    """The precompute strategy's part of compact. Below the Precompute Point nothing happens; between the points a
-    Sidecar is started; at the Swap Point a ready, unchanged Summary is swapped in (waiting for a pending one), and in
-    every other case step.fallback asks compact to write the Summary now."""
-    for e in _sidecar_news(agent):
-        yield e
-    if not force_reason:
-        if before < cfg.precompute_at:
-            return
-        if before < cfg.summarize_at:
-            if agent.sidecar is None or agent.sidecar.state is SidecarState.DISCARDED:
-                for e in _start_sidecar(agent, cfg, system, before):
-                    yield e
-            return
-    reason = force_reason or "threshold"
-    sidecar = agent.sidecar
-    if sidecar is not None and sidecar.pending:
-        if force_reason is None and sidecar.task is not None:   # Q16: wait for it; Esc ends the turn, not the Sidecar
-            yield ev.SidecarWaiting(tokens_before=before)
-            await asyncio.wait([sidecar.task])
-            for e in _sidecar_news(agent):
-                yield e
-            sidecar = sidecar if agent.sidecar is sidecar else None
-        else:
-            agent.discard_sidecar(f"{reason} compaction does not wait for it")
-            sidecar = None
-    if sidecar is not None and force_reason == "manual" and extra:   # Q21: extra instructions need a request of their own
-        agent.discard_sidecar("/compact with extra instructions")
-        sidecar = None
-    if (sidecar is not None and sidecar.state is SidecarState.READY
-            and sidecar.usable_for(prefix_hash(agent.scope.session.model_messages(), sidecar.snapshot),
-                              text_hash(agent.system_prompt_without_mode()))):
-        async for e in _swap(agent, tokens, prompt, cfg, sidecar, before, reason):
-            yield e
-        return
-    agent.discard_sidecar("failed, stale or changed" if sidecar is not None else "none ready")
-    step.fallback = True
-
-
 @dataclass
 class Pass:
     """One compaction pass as plain data: the facts the stages decide from, and the two flags a stage sets for the next
@@ -401,6 +355,54 @@ class ToolOutputClearer:
             return
         p.before = after
         p.escalate = True
+
+
+@dataclass(frozen=True)
+class SidecarSummarizer:
+    """Layer 2 under the precompute strategy. Below the Precompute Point nothing happens; between the points a Sidecar
+    is started; at the Swap Point a ready, unchanged Summary is swapped in (waiting for a pending one). In every other
+    case it leaves the pass open and the next stage writes the Summary now."""
+
+    def due(self, p: Pass) -> bool:
+        return True   # every pass: a Sidecar that finished in the background is announced even when nothing else happens
+
+    async def run(self, p: Pass, env: Env) -> AsyncIterator[ev.Event]:
+        agent, cfg, before = env.agent, p.cfg, p.before
+        for e in _sidecar_news(agent):
+            yield e
+        if not p.forced:
+            if before < cfg.precompute_at:
+                p.done = True
+                return
+            if before < cfg.summarize_at:
+                if agent.sidecar is None or agent.sidecar.state is SidecarState.DISCARDED:
+                    for e in _start_sidecar(agent, cfg, p.system, before):
+                        yield e
+                p.done = True
+                return
+        reason = p.reason
+        sidecar = agent.sidecar
+        if sidecar is not None and sidecar.pending:
+            if not p.forced and sidecar.task is not None:   # Q16: wait for it; Esc ends the turn, not the Sidecar
+                yield ev.SidecarWaiting(tokens_before=before)
+                await asyncio.wait([sidecar.task])
+                for e in _sidecar_news(agent):
+                    yield e
+                sidecar = sidecar if agent.sidecar is sidecar else None
+            else:
+                agent.discard_sidecar(f"{reason} compaction does not wait for it")
+                sidecar = None
+        if sidecar is not None and reason == "manual" and p.extra:   # Q21: extra instructions need a request of their own
+            agent.discard_sidecar("/compact with extra instructions")
+            sidecar = None
+        if (sidecar is not None and sidecar.state is SidecarState.READY
+                and sidecar.usable_for(prefix_hash(agent.scope.session.model_messages(), sidecar.snapshot),
+                                       text_hash(agent.system_prompt_without_mode()))):
+            async for e in _swap(agent, env.tokens, env.prompt, cfg, sidecar, before, reason):
+                yield e
+            p.done = True
+            return
+        agent.discard_sidecar("failed, stale or changed" if sidecar is not None else "none ready")
 
 
 @dataclass(frozen=True)
@@ -531,23 +533,23 @@ class LLMSummarizer:
         yield ev.CompactionDone(kind="summary", tokens_before=before, tokens_after=after, detail=detail)
 
 
+# One pipeline per Compaction Strategy (COMPACTION_STRATEGIES). A subagent always runs "sync": effective_compaction()
+# turns the lead's precompute configuration into a sync one for it (Q15).
+STRATEGIES: dict[str, CompactionPipeline] = {
+    "sync": CompactionPipeline((ToolOutputClearer(), LLMSummarizer())),
+    "precompute": CompactionPipeline((SidecarSummarizer(), LLMSummarizer(nine=True))),
+}
+
+
 async def compact_context(agent: Agent, tokens: Tokens, prompt: str,
                           force_reason: str | None = None, extra: str = "") -> AsyncIterator[ev.Event]:
     """依門檻（或 force_reason="overflow" 時強制）壓縮。產生 Compaction 事件。"""
     cfg = agent.effective_compaction()
     system = agent.system_prompt()
-    before = tokens.current(system, agent.scope.session.messages)
-    precompute = cfg.strategy == "precompute" and agent.scope.is_lead   # subagents always compact synchronously (Q15)
-    if precompute:
-        step = _PrecomputeStep()
-        async for e in _precompute_phase(agent, tokens, prompt, cfg, system, before, force_reason, extra, step):
-            yield e
-        if not step.fallback:
-            return
-    p = Pass(before=before, cfg=cfg, system=system, reason=force_reason or "threshold", forced=bool(force_reason),
-             cooldown=tokens.next_compact_at, shown_before=agent.scope.usage.last_prompt_tokens, extra=extra)
-    stages: tuple[Stage, ...] = (LLMSummarizer(nine=True),) if precompute else (ToolOutputClearer(), LLMSummarizer())
-    async for e in CompactionPipeline(stages).run(p, Env(agent, tokens, prompt)):
+    p = Pass(before=tokens.current(system, agent.scope.session.messages), cfg=cfg, system=system,
+             reason=force_reason or "threshold", forced=bool(force_reason), cooldown=tokens.next_compact_at,
+             shown_before=agent.scope.usage.last_prompt_tokens, extra=extra)
+    async for e in STRATEGIES[cfg.strategy].run(p, Env(agent, tokens, prompt)):
         yield e
 
 
