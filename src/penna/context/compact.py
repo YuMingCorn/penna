@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from itertools import islice
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from ..config.defaults import float_constant, int_constant
 from ..runtime import events as ev
@@ -547,36 +547,69 @@ def kept_tail_note(first_kept: dict[str, Any] | None, count: int) -> str:
     return kept + _NO_TOOL_NOTE
 
 
+class SummaryCut(RuntimeError):
+    """The summary reply ended before the model finished it (the repetition guard stopped it, or it hit a length limit)."""
+
+
+class StreamReply(NamedTuple):
+    text: str
+    called: bool   # the model asked for a tool
+    cut: str       # why the stream ended before the model finished ("" when it did not)
+
+
+def _cut_reason(finish: str) -> str:
+    """Why a stream that ended with this finish reason does not hold a finished reply ("" when it does)."""
+    from ..model.client import REPETITION_ABORT
+
+    if finish == REPETITION_ABORT:
+        return "the reply was cut: the repetition guard stopped it (repetition_abort)"
+    if finish in ("length", "max_tokens"):
+        return f"the reply was cut at the output length limit ({finish})"
+    return ""
+
+
+async def _read_stream(stream: Any, on_usage: Callable[[int, int, int], None] | None = None,
+                       on_first_event: Callable[[], None] | None = None) -> StreamReply:
+    """Read a summary reply to its end. A StreamRestart throws away what came before it, the cut mark included."""
+    parts: list[str] = []
+    called, cut = False, ""
+    async for e in stream:
+        if on_first_event is not None:
+            on_first_event()
+        if isinstance(e, ev.TextDelta):
+            parts.append(e.text)
+        elif isinstance(e, ev.StreamRestart):
+            parts.clear()
+            called, cut = False, ""
+        elif isinstance(e, ev.ToolCallStart):
+            called = True
+        elif isinstance(e, ev.StreamDone):
+            cut = _cut_reason(e.finish_reason)
+        elif isinstance(e, ev.Usage) and on_usage is not None:
+            on_usage(e.prompt_tokens, e.completion_tokens, e.cached_tokens)
+    return StreamReply("".join(parts).strip(), called, cut)
+
+
 async def summarize(model: "ModelClient", system_prompt: str, messages: list[dict[str, Any]], extra_instructions: str = "",
                     on_usage: Callable[[int, int], None] | None = None, instruction: str | None = None) -> str:
     req = [{"role": "system", "content": system_prompt},
            *_with_instruction(messages, summary_instruction(extra_instructions) if instruction is None else instruction)]
-    record = None if on_usage is None else lambda u: on_usage(u.prompt_tokens, u.completion_tokens)
-    text = (await ev.stream_text(model.stream(req, []), record)).strip()
-    if not text:
+    record = None if on_usage is None else lambda p, c, _cached: on_usage(p, c)
+    reply = await _read_stream(model.stream(req, []), record)
+    if reply.cut:
+        raise SummaryCut(f"摘要被截斷：{reply.cut}")
+    if not reply.text:
         raise RuntimeError("模型回傳空白摘要")
-    return text
+    return reply.text
 
 
 async def summarize_on_main_prefix(model: "ModelClient", main_messages: list[dict[str, Any]], tools: list[dict[str, Any]],
                                    instruction: str, on_usage: Callable[[int, int, int], None] | None = None) -> str | None:
     """摘要請求 = 主對話下一次會送的請求（含系統提示）加一段摘要指示，工具清單也一樣：伺服器的前綴快取整段都吃得到。
-    最後一則是還沒送過的 user 訊息時把指示併進去（不產生連續兩則 user）。模型還是回了工具呼叫或空白就回傳 None，由呼叫端退回冷請求。"""
-    req = _with_instruction(main_messages, instruction)
-    parts: list[str] = []
-    called = False
-    async for e in model.stream(req, tools):
-        if isinstance(e, ev.TextDelta):
-            parts.append(e.text)
-        elif isinstance(e, ev.StreamRestart):
-            parts.clear()
-            called = False
-        elif isinstance(e, ev.ToolCallStart):
-            called = True
-        elif isinstance(e, ev.Usage) and on_usage is not None:
-            on_usage(e.prompt_tokens, e.completion_tokens, e.cached_tokens)
-    text = "".join(parts).strip()
-    return None if called or not text else text
+    最後一則是還沒送過的 user 訊息時把指示併進去（不產生連續兩則 user）。模型還是回了工具呼叫、空白，或回覆被截斷
+    （重複迴圈保護中止、長度上限）就回傳 None，由呼叫端退回冷請求。"""
+    reply = await _read_stream(model.stream(_with_instruction(main_messages, instruction), tools), on_usage)
+    return None if reply.called or reply.cut or not reply.text else reply.text
 
 
 def join_instruction(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
@@ -588,25 +621,13 @@ async def read_summary_reply(model: "ModelClient", request: list[dict[str, Any]]
                              on_usage: Callable[[int, int, int], None] | None = None,
                              on_first_event: Callable[[], None] | None = None) -> tuple[str, str]:
     """One summary request of the precompute strategy. Returns (text, "") or ("", why the reply does not count):
-    the model called a tool, or wrote nothing. A StreamRestart throws away what came before it."""
-    parts: list[str] = []
-    called = False
-    async for e in model.stream(request, tools):
-        if on_first_event is not None:
-            on_first_event()
-        if isinstance(e, ev.TextDelta):
-            parts.append(e.text)
-        elif isinstance(e, ev.StreamRestart):
-            parts.clear()
-            called = False
-        elif isinstance(e, ev.ToolCallStart):
-            called = True
-        elif isinstance(e, ev.Usage) and on_usage is not None:
-            on_usage(e.prompt_tokens, e.completion_tokens, e.cached_tokens)
-    text = "".join(parts).strip()
-    if called:
+    the model called a tool, wrote nothing, or the reply was cut (the repetition guard stopped it, or a length limit)."""
+    reply = await _read_stream(model.stream(request, tools), on_usage, on_first_event)
+    if reply.called:
         return "", "the model called a tool"
-    return (text, "") if text else ("", "the reply was empty")
+    if reply.cut:
+        return "", reply.cut
+    return (reply.text, "") if reply.text else ("", "the reply was empty")
 
 
 def _turn_starts(messages: list[dict[str, Any]]) -> list[int]:

@@ -13,7 +13,7 @@ from ..context.compact import (MessageTokenMemo, clear_old_tool_outputs, collect
                                is_context_overflow, kept_context, kept_tail_note, merge_kept, parse_kept,
                                progressive_hard_truncate, select_recent_tail, shorten_message, shrink_for_summary,
                                summarize, summarize_on_main_prefix, summary_instruction, summary_message)
-from ..context.compact import CompactionConfig, precompute_instruction, recovery_header, tool_names_used
+from ..context.compact import CompactionConfig, SummaryCut, precompute_instruction, recovery_header, tool_names_used
 from ..context.precompute import (USER_MESSAGES_REBUILT_NOTE, Sidecar, SidecarState, carry_forward, parse_user_messages,
                                   prefix_hash, run_shards, snapshot_boundary, text_hash)
 from ..context.session import Session
@@ -26,6 +26,7 @@ from ..runtime.hooks import HookOrigin, ask_model
 from ..runtime.limits import settle
 from ..runtime.loop_guard import LoopGuard
 from ..runtime.trace import engine_label, model_label, trace_stream, traced
+from ..utils.redact import redact
 
 if TYPE_CHECKING:
     from ..runtime.agent import Agent
@@ -569,7 +570,8 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
         raise
     except (httpx.HTTPError, OSError, RuntimeError, ValueError) as e:
         text = "(摘要失敗，較早的對話已捨棄；最近幾輪保留在下面。完整紀錄在下面列出的檔案，需要時可以讀取)"
-        detail = f"摘要失敗，已捨棄較早的對話（保留最近 {len(tail)} 則訊息）：{type(e).__name__}"
+        detail = f"摘要失敗，已捨棄較早的對話（保留最近 {len(tail)} 則訊息）：{e if isinstance(e, SummaryCut) else type(e).__name__}"
+        session.log("summary_failed", agent=name, error=redact(f"{type(e).__name__}: {e}"))
     # 目前的請求原文一定要留著：尾段裡沒有它（例如尾段從背景通知或 stop hook 回饋開始）就寫進摘要標頭
     request = "" if _contains_text(tail, prompt) else prompt
     sources = _record_sources(agent)

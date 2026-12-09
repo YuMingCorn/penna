@@ -452,12 +452,17 @@ class ShardModel:
         if script == "TOOL":
             yield ev.ToolCallStart(index=0, id="t1", name="Read")
             return
+        reason = None
+        if isinstance(script, tuple):   # (finish_reason, text): the whole text arrives, then the stream ends that way
+            reason, script = script
         half = max(1, len(script) // 2)
         yield ev.TextDelta(text=script[:half])
         if key in self.hold:
             await self.hold[key].wait()
         yield ev.TextDelta(text=script[half:])
         yield ev.Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110, cached_tokens=0)
+        if reason is not None:
+            yield ev.StreamDone(finish_reason=reason)
         self.finished.append(key)
 
 
@@ -596,6 +601,51 @@ async def test_a_shard_that_fails_twice_fails_the_whole_summary(bad):
     with pytest.raises(ShardFailed):
         await _run(model, _main())
     assert model.started.count("C") == 2
+
+
+CUT_FINISHES = ["repetition_abort", "length", "max_tokens"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", CUT_FINISHES)
+async def test_a_shard_reply_that_was_cut_is_retried_even_when_the_cut_text_has_every_heading(finish):
+    model = ShardModel({"C": [(finish, C_TEXT.replace("message 6", "CUT TEXT")), C_TEXT]})
+    text = await _run(model, _main())
+    assert model.started.count("C") == 2 and "CUT TEXT" not in text and _headings(text) == list(range(1, 10))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", CUT_FINISHES)
+async def test_a_shard_that_is_cut_twice_fails_the_whole_summary_and_says_why(finish):
+    model = ShardModel({"C": [(finish, C_TEXT)] * 2})
+    with pytest.raises(ShardFailed, match=r"cut"):
+        await _run(model, _main())
+
+
+@pytest.mark.asyncio
+async def test_a_single_or_cold_request_reply_that_was_cut_is_not_accepted():
+    model = ShardModel({"full": [("repetition_abort", FULL_TEXT), ("length", FULL_TEXT)]})
+    with pytest.raises(ShardFailed, match=r"cut"):
+        await _run(model, _main(), CompactionConfig(shard_min_tokens=10**9))
+    assert model.started == ["full", "full"]
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_stream_that_ends_normally_is_accepted():
+    class Restarting(ShardModel):
+        async def stream(self, messages, tools):
+            if self.key_of(messages) == "C" and not self.started:
+                self.started.append("C")
+                yield ev.TextDelta(text="partial")
+                yield ev.StreamDone(finish_reason="repetition_abort")
+                yield ev.StreamRestart()
+                yield ev.TextDelta(text=C_TEXT)
+                yield ev.StreamDone(finish_reason="stop")
+                return
+            async for e in super().stream(messages, tools):
+                yield e
+    text = await _run(Restarting({"A": [A_TEXT], "B": [B_TEXT]}), _main())
+    assert _headings(text) == list(range(1, 10))
 
 
 @pytest.mark.asyncio
@@ -1553,6 +1603,64 @@ async def test_the_synchronous_fallback_keeps_every_older_user_message_when_the_
     assert [e.detail for e in events if isinstance(e, ev.CompactionDone)] == [USER_MESSAGES_REBUILT_NOTE]
     log = [json.loads(line) for line in Path(ctx.scope.session.path).read_text(encoding="utf-8").splitlines()]
     assert [r["kind"] for r in log if r.get("kind") == "carry_forward_rebuilt"] == ["carry_forward_rebuilt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", CUT_FINISHES)
+async def test_the_synchronous_summary_requests_do_not_accept_a_reply_that_was_cut(finish):
+    from penna.context.compact import SummaryCut, summarize, summarize_on_main_prefix
+
+    class Cut:
+        name = "fake"
+
+        async def stream(self, messages, tools):
+            yield ev.TextDelta(text="a summary")
+            yield ev.StreamDone(finish_reason=finish)
+
+    main = [{"role": "system", "content": "s"}, _user("hi"), _assistant("ok")]
+    assert await summarize_on_main_prefix(Cut(), main, [], "instruction") is None   # the caller sends a cold request
+    with pytest.raises(SummaryCut, match="截斷"):
+        await summarize(Cut(), "s", main[1:], instruction="instruction")
+
+
+async def _fallback_after_a_failed_sidecar(tmp_path, full_replies):
+    model = PModel()
+    ctx = make_agent(tmp_path, model, session=Session.create(tmp_path))
+    _fill(ctx.scope.session, size=1500)
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    await _step(ctx)                                                  # first compaction
+    model.replies["C"] = ["TOOL", "TOOL"]                              # the next Sidecar fails, so the fallback runs
+    model.replies["full"] = full_replies
+    _fill(ctx.scope.session, size=1500)
+    _points(ctx)
+    await _step(ctx)
+    await ctx.sidecar.task
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    events = await _step(ctx)
+    log = [json.loads(line) for line in Path(ctx.scope.session.path).read_text(encoding="utf-8").splitlines()]
+    return ctx, model, events, log
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_summary_that_was_cut_is_asked_for_again_in_a_cold_request(tmp_path):
+    cut = ("repetition_abort", FULL_TEXT.replace("message 6", "CUT TEXT"))
+    ctx, model, events, _ = await _fallback_after_a_failed_sidecar(tmp_path, [cut, FULL_TEXT])
+    header = ctx.scope.session.messages[0]["content"]
+    assert model.kinds.count("full") == 2 and "CUT TEXT" not in header and "message 6" in header
+    assert _kinds(events)[-1] == "CompactionDone:summary"
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_summary_that_is_cut_every_time_is_a_failed_summary_that_says_why(tmp_path):
+    cut = ("length", FULL_TEXT.replace("message 6", "CUT TEXT"))
+    ctx, _, events, log = await _fallback_after_a_failed_sidecar(tmp_path, [cut, cut])
+    assert "CUT TEXT" not in ctx.scope.session.messages[0]["content"]
+    [done] = [e for e in events if isinstance(e, ev.CompactionDone)]
+    assert "摘要失敗" in done.detail and "截斷" in done.detail
+    [record] = [r for r in log if r.get("kind") == "summary_failed"]
+    assert "length" in record["error"]
 
 
 # ---- U5: the Recovery Header ----------------------------------------------------------------------------------------
