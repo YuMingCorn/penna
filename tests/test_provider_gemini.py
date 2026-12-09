@@ -14,7 +14,7 @@ from penna.model.client import ModelHTTPError
 from penna.model.providers import PROVIDERS, make_model, provider_key_from_env
 from penna.model.providers.gemini import (DUMMY_THOUGHT_SIGNATURE, GENERATED_ID_PREFIX, GeminiModel)
 from penna.model.sampling import Sampling
-from penna.runtime.events import (Event, Notice, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart,
+from penna.runtime.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart,
                                   Usage)
 
 URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
@@ -460,6 +460,16 @@ async def test_truncated_output_is_a_notice_not_an_error(reason: str):
     events = await run(model, USER)
     assert events[0] == TextDelta(text="半截")
     assert isinstance(events[-1], Notice) and reason in events[-1].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["MAX_TOKENS", "CONTINUATION"])
+async def test_truncated_output_also_ends_the_stream_with_a_max_tokens_finish_reason(reason: str):
+    model, _ = make(sse(parts_chunk({"text": "半截"}, finish=reason)))
+    events = await run(model, USER)
+    assert [e.finish_reason for e in events if isinstance(e, StreamDone)] == ["max_tokens"]
+    model, _ = make(sse(parts_chunk({"text": "完整"}, finish="STOP")))
+    assert not [e for e in await run(model, USER) if isinstance(e, StreamDone)]
 
 
 @pytest.mark.asyncio

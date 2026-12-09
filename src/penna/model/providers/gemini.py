@@ -25,7 +25,7 @@ from urllib.parse import quote
 
 import httpx
 
-from ...runtime.events import Event, Notice, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart
+from ...runtime.events import Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart
 from ..client import ModelHTTPError, _sse_chunks, repair_tool_json, safe_token_count, usage_event
 from ..sampling import Sampling
 from .base import ProviderModel, content_text, system_text
@@ -396,5 +396,6 @@ class GeminiModel(ProviderModel):
         if failure:
             raise ModelHTTPError(0, failure)
         if finish in _TRUNCATED:
+            yield StreamDone(finish_reason="max_tokens")   # 摘要請求靠它知道回覆被截斷（主迴圈只認 length，不會重複提示）
             yield Notice(text=f"Gemini 的輸出達到長度上限（finishReason={finish}），回答可能被截斷。"
                               "思考用掉的 token 也算在上限內。")

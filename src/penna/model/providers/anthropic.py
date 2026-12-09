@@ -22,7 +22,7 @@ from typing import Any, AsyncIterator, Callable, ClassVar
 
 import httpx
 
-from ...runtime.events import Event, Notice, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart, Usage
+from ...runtime.events import Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart, Usage
 from ...utils.json_text import loads_untrusted
 from ..client import ModelHTTPError, repair_tool_json
 from ..sampling import Sampling
@@ -482,6 +482,7 @@ class _Reader:
         out: list[Event] = []
         reason = self.stop_reason
         if reason == "max_tokens":
+            out.append(StreamDone(finish_reason="max_tokens"))   # 摘要請求靠它知道回覆被截斷（主迴圈只認 length，不會重複提示）
             out.append(Notice(text="Claude 的回應達到 max_tokens 上限而被截斷；可以在設定調高 max_tokens。"))
         elif reason == "model_context_window_exceeded":
             out.append(Notice(text="輸入加輸出超過模型的上下文視窗，回應被中止；請壓縮對話後再試。"))

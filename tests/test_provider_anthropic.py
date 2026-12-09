@@ -594,6 +594,14 @@ async def test_auth_error_does_not_leak_the_key() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_max_tokens_stop_ends_the_stream_with_a_max_tokens_finish_reason_and_a_normal_stop_does_not() -> None:
+    cut = await collect(Rig(turn(text_block(0, "cut"), stop="max_tokens")).model(), [{"role": "user", "content": "x"}])
+    assert [e.finish_reason for e in cut if isinstance(e, ev.StreamDone)] == ["max_tokens"]   # summary readers need it
+    whole = await collect(Rig(turn(text_block(0, "done"))).model(), [{"role": "user", "content": "x"}])
+    assert not [e for e in whole if isinstance(e, ev.StreamDone)]
+
+
+@pytest.mark.asyncio
 async def test_stop_reasons_max_tokens_and_refusal_become_notices() -> None:
     events = await collect(Rig(turn(text_block(0, "cut"), stop="max_tokens")).model(), [{"role": "user", "content": "x"}])
     assert any(isinstance(e, ev.Notice) and "max_tokens" in e.text for e in events)
