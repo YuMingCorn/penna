@@ -295,6 +295,10 @@ class TaskStore:
             if (old == "in_progress" and old_owner and old_owner != agent and stays_in_progress and takes_over
                     and not self._claimer_is_gone(t)):
                 raise TaskError(f"任務 #{task_id} 已由 {old_owner} 認領。若確定對方已停手：先把 status 設成 pending，再帶 owner 重新認領")
+            if status == "completed" and old == "in_progress" and old_owner and old_owner != agent \
+                    and not self._claimer_is_gone(t):
+                raise TaskError(f"任務 #{task_id} 正由 {old_owner} 進行中（對方還在跑），{agent} 不能把它標成 completed。"
+                                "請 owner 自己完成；若確定對方已停手：先把 status 設成 pending，再帶 owner 重新認領")
             if owner is not None:
                 t.owner = owner
             if status is not None:
@@ -333,6 +337,11 @@ class TaskStore:
     @staticmethod
     def _claimer_is_gone(t: Task) -> bool:
         return bool(t.ownerPid) and t.ownerHost == socket.gethostname() and _process_gone(t.ownerPid)
+
+    @classmethod
+    def holds_live_claim(cls, t: Task, agent: str) -> bool:
+        """t 是 agent 目前進行中的任務：status 是 in_progress、owner 是 agent、認領的程序還活著。"""
+        return t.status == "in_progress" and t.owner == agent and not cls._claimer_is_gone(t)
 
     def delete(self, task_id: str) -> Task:
         """刪除任務，並把其他任務 blockedBy 裡指向它的項目一併移除。"""

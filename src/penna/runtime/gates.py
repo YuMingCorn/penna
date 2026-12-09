@@ -398,8 +398,13 @@ class ExecutionGate:
         new_status: str | None,
         *,
         verification_evidence: str | None = None,
+        agent: str = "lead",
     ) -> GateDecision:
-        """Validate task status transitions against WIP limit, convergence mode, and verification evidence."""
+        """Validate task status transitions against WIP limit, convergence mode, and verification evidence.
+
+        The WIP limit counts only `agent`'s own live claims: another agent's tasks, and tasks whose claiming
+        process has exited, do not use up this agent's slots.
+        """
         if not self.enabled or new_status is None:
             return GateDecision(True, "ok")
         if new_status == "in_progress" and task.status != "in_progress":
@@ -414,7 +419,7 @@ class ExecutionGate:
                         f"cannot start new in_progress task #{task.id}; finish and verify current work."
                     ),
                 )
-            active = [t for t in store.list() if t.status == "in_progress" and t.id != task.id]
+            active = [t for t in store.list() if t.id != task.id and store.holds_live_claim(t, agent)]
             attempted = len(active) + 1
             self.overreach_peak_wip = max(self.overreach_peak_wip, attempted)
             if len(active) >= self.max_concurrent_in_progress:
@@ -464,11 +469,15 @@ class ExecutionGate:
             return GateDecision(True, "ok")
         return GateDecision(True, "ok")
 
-    def check_turn_end(self, store: TaskStore | None) -> GateDecision:
-        """Validate whether the agent may finish the request cleanly without active tasks or unverified edits."""
+    def check_turn_end(self, store: TaskStore | None, agent: str = "lead") -> GateDecision:
+        """Validate whether `agent` may finish the request cleanly without active tasks or unverified edits.
+
+        Only tasks `agent` itself holds count: a subagent is not blocked by the lead's tasks, and a task whose
+        claiming process has exited (an earlier crashed session) is not anyone's active work.
+        """
         if not self.enabled:
             return GateDecision(True, "turn_end")
-        active = [t for t in store.list() if t.status == "in_progress"] if store is not None else []
+        active = [t for t in store.list() if store.holds_live_claim(t, agent)] if store is not None else []
         unverified = self.unverified_files()
         self.close_attempts += 1
         if not active and not unverified:

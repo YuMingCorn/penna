@@ -860,7 +860,7 @@ class TurnRunner:
                     self.origin, stop_hook_active=self.stop_continuations > 0, final_text=text)
                 if verdict.kind == "finish":
                     gate = self.agent.scope.execution_gate
-                    decision = gate.check_turn_end(self.agent.services.tasks)
+                    decision = gate.check_turn_end(self.agent.services.tasks, self.agent.scope.name)
                     if self.session.trace is not None:
                         self.session.trace.obs.path_checkpoint(
                             "task_gate",

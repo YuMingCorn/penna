@@ -353,6 +353,7 @@ def task_tools(store: TaskStore) -> list[Tool]:
                 cur,
                 status,
                 verification_evidence=_first(args, "verification_evidence"),
+                agent=tctx.agent_name,
             )
             _record_gate_trace(tctx, "update", decision, gate)
             if not decision.allowed:
