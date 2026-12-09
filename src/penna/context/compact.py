@@ -34,24 +34,24 @@ def cleared_placeholder(path: str = "") -> str:
 def is_cleared(content: str | list[Any] | None) -> bool:
     return isinstance(content, str) and content.startswith(_CLEARED_HEAD)
 
-SUMMARY_PROMPT = """Your context window is almost full, so this conversation will be compacted.
-Write a structured summary that lets you continue the work without the original messages. Use the user's language.
-Include these four exact labeled sections:
+FOCUS_HINT_SLOT = "{{OPTIONAL_FOCUS_HINT}}"
+SUMMARY_PROMPT = """## Context Compaction
+Produce a high-fidelity handoff state so the agent can seamlessly continue without re-asking the user.
+Do NOT execute tools or answer the user — output ONLY the structured summary below.
+{{OPTIONAL_FOCUS_HINT}}
 
-active_goal:
-- Quote the exact wording of the current user requests, key decisions, constraints, and preferences.
+### Strict Rules
+- **Preserve verbatim**: exact file paths, symbol/function names, error codes, CLI commands, and key constraints from user messages. Never paraphrase identifiers.
+- **Drop noise**: omit superseded attempts, verbose logs, and raw file contents that can be re-read.
+- **Separate facts from guesses**: mark what is verified (e.g., tests passed) vs. still hypotheses.
 
-completed_actions_and_evidence:
-- DO NOT RE-RUN/RE-READ UNLESS FILE CHANGED: list every file read (full paths, line numbers, key facts, symbols)
-  and every command or search run (exact command/query, important results, conclusions, or errors).
-
-modified_files:
-- Full paths of all files created or modified and what changed in each (or "none").
-
-active_tasks_and_blockers:
-- Current state: what is done, what is in progress, open blockers, and immediate next steps.
-
-Do not call tools. Output only the structured summary."""
+### Required Sections
+1. **User Goal & Constraints**: Core request plus all key user corrections/preferences in chronological order.
+2. **Verified Decisions & Architecture**: Key technical choices made and why.
+3. **Touched Files & Exact Symbols**: `path:line` + symbol names + what changed (keep critical short snippets verbatim).
+4. **Errors & Resolutions**: Root causes hit and confirmed fixes (prevent repeating dead ends).
+5. **Task State**: `[x]` completed (outcomes only) / `[ ]` pending / current blocker.
+6. **Immediate Next Step**: Exact action to resume right now, grounded in the latest user intent."""
 
 
 # ---- Precompute strategy: the nine-section Summary (used only under the precompute strategy; SUMMARY_PROMPT above
@@ -513,8 +513,10 @@ _NO_TOOL_NOTE = "This request lists the same tools as the conversation only so t
 
 
 def summary_instruction(extra_instructions: str = "", kept_note: str = "") -> str:
-    return (SUMMARY_PROMPT + (f"\n\n{kept_note}" if kept_note else "")
-            + (f"\n\nAdditional instructions:\n{extra_instructions}" if extra_instructions else ""))
+    """SUMMARY_PROMPT with its focus slot filled: the kept-tail note, then the user's /compact instructions.
+    With neither, the slot line goes away."""
+    hint = "\n".join(x for x in (kept_note, f"Focus: {extra_instructions}" if extra_instructions else "") if x)
+    return SUMMARY_PROMPT.replace(FOCUS_HINT_SLOT + "\n", f"{hint}\n" if hint else "")
 
 
 def _with_instruction(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:

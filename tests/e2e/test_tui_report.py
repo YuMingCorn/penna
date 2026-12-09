@@ -257,7 +257,7 @@ def test_a_task_tool_call_does_not_look_like_a_file_edit_call(head_colors):
 
 SUMMARY_ONE = "SUMMARY-ONE alpha-7731: the user asked about lemons and we agreed on citrus."
 SUMMARY_TWO = "SUMMARY-TWO beta-4412: still carrying alpha-7731 forward; then limes, kiwis and figs."
-SUMMARY_ASK = "context window is almost full"       # the instruction every summary request ends with
+SUMMARY_ASK = "## Context Compaction"               # the instruction every summary request ends with
 
 
 def filler(tag: str) -> str:

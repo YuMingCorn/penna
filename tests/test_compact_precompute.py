@@ -140,12 +140,13 @@ class PModel(ShardModel):
     @staticmethod
     def is_summary(messages: list[dict]) -> bool:
         last = messages[-1]["content"]
-        return "Your context window is almost full" in (last if isinstance(last, str) else json.dumps(last))
+        text = last if isinstance(last, str) else json.dumps(last)
+        return "Your context window is almost full" in text or "## Context Compaction" in text
 
     @staticmethod
     def key_of(messages: list[dict]) -> str:
         last = messages[-1]["content"]
-        return "sync" if "active_goal:" in str(last) else ShardModel.key_of(messages)
+        return "sync" if "## Context Compaction" in str(last) else ShardModel.key_of(messages)
 
     async def stream(self, messages, tools):
         if not self.is_summary(messages):
