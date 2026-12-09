@@ -199,8 +199,7 @@ async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: i
         return None
     messages, schemas = agent.main_request()
     messages[0] = {"role": "system", "content": system}   # 清除階段之後 agent 的系統提示已換新，伺服器快取的還是壓縮前那份
-    note = kept_tail_note(first_kept, kept)
-    instruction = _nine_instruction(agent, messages[1:], extra, note) if nine else summary_instruction(extra, note)
+    instruction = _summary_request_text(agent, messages[1:], extra, first_kept, kept, nine=nine, tools_listed=True)
     reserve = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + (agent.effective_compaction().user_messages_budget if nine else 0)
     # used 是 Tokens.upper_bound：字元估計的部分已加餘量。伺服器回報的數字已含工具清單，這裡再算一次，偏保守。
     needed = used + estimate_text(json.dumps(schemas, ensure_ascii=False)) + estimate_text(instruction) + reserve
@@ -216,6 +215,14 @@ async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: i
 
 def _is_local_model(agent: Agent) -> bool:
     return agent.config.guards.get("model_profile") == "local"
+
+
+def _summary_request_text(agent: Agent, messages: list[dict[str, Any]], extra: str, first_kept: dict[str, Any] | None,
+                          kept: int, *, nine: bool, tools_listed: bool) -> str:
+    """The instruction that ends every summary request, main-prefix or cold: the prompt, the note about the newest
+    messages that stay after the Summary, then the user's /compact instructions."""
+    note = kept_tail_note(first_kept, kept, tools_listed=tools_listed)
+    return _nine_instruction(agent, messages, extra, note) if nine else summary_instruction(extra, note)
 
 
 def _nine_instruction(agent: Agent, messages: list[dict[str, Any]], extra: str, kept_note: str = "") -> str:
@@ -491,19 +498,20 @@ class LLMSummarizer:
         # 要摘要的內容本身可能就放不進上下文（溢位時一定如此）：先截短再送
         summary_budget = (cfg.summarize_at // 2 if overflow else cfg.summarize_at) - estimate_text(system)
         to_summarize = shrink_for_summary(to_summarize, max(2_000, summary_budget))
+        # 尾段之後留給主模型逐字看的訊息：兩種摘要請求都要告訴摘要模型，它只摘要在這之前的內容
+        cut = bool(tail) and len(tail) < len(msgs)
+        first_kept, kept = (originals[-len(tail)], len(tail)) if cut else (None, 0)
         import httpx
         try:
             text = None
             if not overflow:   # 溢位時原本的內容放不進視窗，只能走截短的冷請求
-                cut = tail and len(tail) < len(msgs)
                 upper = tokens.upper_bound(system, session.messages)   # 送的是清除之後的主對話：在這裡算才對得上
-                text = await _summary_on_main_prefix(agent, compact_model, system, upper, extra,
-                                                     originals[-len(tail)] if cut else None, len(tail) if cut else 0,
+                text = await _summary_on_main_prefix(agent, compact_model, system, upper, extra, first_kept, kept,
                                                      nine=self.nine)
             if text is None:
-                text = await summarize(compact_model, system, to_summarize, extra,
-                                       on_usage=agent.record_model_call,
-                                       instruction=_nine_instruction(agent, originals, extra) if self.nine else None)
+                text = await summarize(compact_model, system, to_summarize, extra, on_usage=agent.record_model_call,
+                                       instruction=_summary_request_text(agent, originals, extra, first_kept, kept,
+                                                                         nine=self.nine, tools_listed=False))
             if self.nine:   # section 6 of the previous Recovery Header comes first, word for word (Q14)
                 previous = parse_user_messages(originals)
                 end = len(originals) - len(tail)

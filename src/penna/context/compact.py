@@ -539,14 +539,15 @@ def _message_head(message: dict[str, Any], limit: int = 80) -> str:
     return head[:limit]
 
 
-def kept_tail_note(first_kept: dict[str, Any] | None, count: int) -> str:
-    """沿用主對話前綴的摘要請求裡，告訴模型最新的幾則訊息會逐字留在摘要之後，不必摘要；引出第一則的開頭讓模型找得到起點。"""
+def kept_tail_note(first_kept: dict[str, Any] | None, count: int, *, tools_listed: bool = True) -> str:
+    """摘要請求裡，告訴模型最新的幾則訊息會逐字留在摘要之後，不必摘要；引出第一則的開頭讓模型找得到起點。
+    tools_listed：請求沿用主對話的前綴、列著工具清單（只為了吃快取）時，加一句不要呼叫工具；冷請求不帶工具，不加。"""
     kept = ""
     if first_kept is not None and count > 0:
         kept = (f"The newest {count} messages stay in the conversation word for word after your summary, starting at the "
                 f"{first_kept.get('role', 'user')} message that begins {json.dumps(_message_head(first_kept), ensure_ascii=False)}. "
                 "Summarize only what comes before that message. ")
-    return kept + _NO_TOOL_NOTE
+    return kept + (_NO_TOOL_NOTE if tools_listed else "")
 
 
 class SummaryCut(RuntimeError):
