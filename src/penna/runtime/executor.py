@@ -32,6 +32,8 @@ STEER_STOPPED = (STEER_SKIPPED + " This call was already running and was stopped
 STEER_FINISHED_UNSEEN = (STEER_SKIPPED + " This call had already started in a background thread and ran to "
                          "completion, so its effects were applied, but its output was discarded.")
 
+DONT_ASK_NOTE = ("This call was not run: dontAsk mode does not ask the user. Do not retry it: continue without it, "
+                 "or tell the user it needs approval.")
 CheckPermission = Callable[[Tool, dict[str, Any], list[dict[str, Any]]], Awaitable[Decision]]
 CallKey = tuple[str, str]
 
@@ -679,8 +681,12 @@ class StreamingToolExecutor:
         elif d.verdict == "deny":
             c.decision = CallDecision("deny", d.source, d.reason)
             c.error = f"Permission denied: {d.reason}" if d.source != "hook" else d.reason
+            if d.asked:
+                c.error += "\n" + DONT_ASK_NOTE
+                if d.rules:
+                    c.error += " The user can permit it with: " + ", ".join(f"/allow {r}" for r in d.rules)
             yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name, verdict="deny",
-                                        reason=d.reason, source=d.source)
+                                        reason=d.reason, source=d.source, rules=list(d.rules))
         else:
             c.allowed = True
             c.decision = CallDecision("allow", d.source, d.reason)

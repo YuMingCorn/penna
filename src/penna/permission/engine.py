@@ -85,12 +85,15 @@ class Decision:
     reason: str = ""
     source: str = ""
     record: bool = False
+    asked: bool = False                  # 這個拒絕是把 ask 轉成的（dontAsk）：模型該放棄這個呼叫，使用者可以放行
+    rules: tuple[str, ...] = ()          # 放行這個呼叫的 allow 規則，給 /allow 用；只有 allow 規則放得過的才有
 
 
-def dont_ask_denial(asked: Decision) -> Decision:
+def dont_ask_denial(asked: Decision, rules: Sequence[Rule] = ()) -> Decision:
     """dontAsk 模式（同 Claude Code）：本來要詢問的操作一律拒絕。原本要問的理由留在訊息裡，讓模型知道怎麼補救。"""
     return Decision("deny", f"dontAsk 模式不詢問使用者，這個操作需要確認，所以拒絕"
-                            f"（denied because the session is in dontAsk mode）：{asked.reason or '需確認'}", "mode")
+                            f"（denied because the session is in dontAsk mode）：{asked.reason or '需確認'}", "mode",
+                    asked=True, rules=tuple(str(r) for r in rules))
 
 
 CASE_INSENSITIVE_PATHS = sys.platform in ("win32", "darwin")
@@ -1216,7 +1219,11 @@ class PermissionEngine:
 
     def convert_ask(self, at: CheckScope, tool: Tool, args: dict, d: Decision) -> Decision:
         """從不詢問的範圍（dontAsk，或 dontAsk 父 agent 底下的子 agent）：把 ask 轉成拒絕；其他判定原樣回傳。"""
-        return dont_ask_denial(d) if at.never_asks and d.verdict == "ask" else d
+        if not (at.never_asks and d.verdict == "ask"):
+            return d
+        # 只有「模式預設要問」的 ask，加一條 allow 規則就放得過；ask 規則、hook 的 ask、受保護的目標、記憶寫入都放不過
+        rules = self.suggest_rules(at, tool, args) if d.source == "default" else []
+        return dont_ask_denial(d, rules)
 
     def check(self, at: CheckScope, tool: Tool, args: dict) -> Decision:
         return self.convert_ask(at, tool, args, self.decide(at, tool, args))
