@@ -28,7 +28,7 @@ from penna.runtime.executor import EventQueue
 from penna.runtime.hooks import HookOutcome
 from penna.runtime.agent import Agent
 from penna.runtime.loop import INTERRUPTED_NOTE, REPETITION_RESCUE_NOTE, PermissionResult, _repetition_warning, install_hook_runners, query
-from penna.runtime.compaction import compact_context, _task_state
+from penna.runtime.compaction import Tokens, compact_context, _task_state
 from penna.task.runner import BackgroundTaskRunner, check_transition
 from penna.runtime.subagent import agent_tool, child_excluded_tools, child_permission_mode
 from penna.tools.base import (RENDER_ARG_CHARS, RENDER_RESULT_CHARS, Tool, ToolContext, ToolOutput,
@@ -960,10 +960,11 @@ async def test_unrelated_prompts_skip_memories_and_related_ones_inject_them(tmp_
     assert "<selected-memories>" in user and "run make deploy" in user
 
 
-class _ScriptedTokens:
+class _ScriptedTokens(Tokens):
     """依序回報上下文大小，讓壓縮走到「清掉工具輸出後仍超過摘要門檻」的分支。"""
 
     def __init__(self, *sizes):
+        super().__init__()
         self.sizes = list(sizes)
 
     def current(self, system, messages):
