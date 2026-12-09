@@ -9,9 +9,11 @@
 
 Why TERM and NO_COLOR are removed: a tool shell sets TERM=dumb and NO_COLOR=1, and about 22 terminal and card-colour
 tests fail from those two variables alone.
-Why coverage uses a temporary config: a test that starts penna in a subprocess (the real CLI, the terminal tests)
-runs most of src/penna/cli, and pytest-cov 7 measures a subprocess only when the coverage config has
-patch = ["subprocess"]. The temporary config is pyproject.toml plus that one line, so pyproject.toml stays unchanged.
+Why coverage uses a temporary config: a test that runs penna through subprocess.run or Popen (the cassette,
+startup and CLI-interrupt tests) runs most of src/penna/cli in the child, and pytest-cov 7 measures that child only when
+the coverage config has patch = ["subprocess"]. The temporary config is pyproject.toml plus that one line, so
+pyproject.toml stays unchanged. Limits: a child started in a pseudo-terminal (tests/terminal) added no coverage in a
+check of test_real_terminal.py (cause not confirmed), and any child that is killed instead of exiting cleanly loses its data.
 Coverage here is line coverage: covered lines / statements. Branch data is recorded by pyproject.toml but not used.
 """
 
