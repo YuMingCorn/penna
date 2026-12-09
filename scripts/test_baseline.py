@@ -1,7 +1,8 @@
 """Measure penna's test suite once, or compare two measurements.
 
     python scripts/test_baseline.py -o internal/00-overview/test-baseline-0.0.330.json
-        run the whole suite once with coverage and write one JSON: test counts, wall time,
+        run the whole suite once with coverage and write one JSON: test counts (pytest items, and test functions with
+        parametrize ids removed), wall time,
         per-module line coverage, per-test-file seconds
     python scripts/test_baseline.py --compare OLD.json NEW.json [--drop 15]
         print the count delta and every module whose line coverage fell by more than --drop points;
@@ -83,6 +84,7 @@ def measure(workers: int) -> dict:
         "workers": workers,
         "pytest_exit_code": exit_code,
         "tests_collected": len(status),
+        "test_functions": len({(cls, name.split("[")[0]) for cls, name in status}),
         "passed": sum(s == "passed" for s in status.values()),
         "failed": sum(s == "failed" for s in status.values()),
         "skipped": sum(s == "skipped" for s in status.values()),
@@ -95,7 +97,9 @@ def measure(workers: int) -> dict:
 
 def compare(old_path: str, new_path: str, drop: float) -> int:
     old, new = (json.loads(Path(p).read_text(encoding="utf-8")) for p in (old_path, new_path))
-    for key in ("tests_collected", "passed", "failed", "skipped"):
+    for key in ("tests_collected", "test_functions", "passed", "failed", "skipped"):
+        if key not in old or key not in new:
+            continue
         print(f"{key:16} {old[key]:>6} -> {new[key]:>6}  ({new[key] - old[key]:+d})")
     print(f"{'wall_seconds':16} {old['wall_seconds']:>6} -> {new['wall_seconds']:>6}  ({new['wall_seconds'] - old['wall_seconds']:+.1f})")
     print(f"{'overall coverage':16} {old['overall_line_coverage']:>6} -> {new['overall_line_coverage']:>6}")
@@ -123,7 +127,7 @@ def main() -> int:
     result = measure(args.workers)
     out = Path(args.out or f"test-baseline-{result['penna_version']}.json")
     out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    print(f"\n{result['tests_collected']} collected, {result['passed']} passed, {result['failed']} failed, "
+    print(f"\n{result['tests_collected']} collected ({result['test_functions']} test functions), {result['passed']} passed, {result['failed']} failed, "
           f"{result['skipped']} skipped in {result['wall_seconds']} s; line coverage {result['overall_line_coverage']}%; wrote {out}")
     return 0 if result["pytest_exit_code"] == 0 else 1
 
