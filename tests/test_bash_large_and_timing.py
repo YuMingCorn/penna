@@ -382,6 +382,17 @@ async def test_bash_explains_a_timeout_that_printed_nothing(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_bash_long_sleep_points_to_the_background_output_tool(tmp_path, monkeypatch):
+    run_python_instead_of_the_shell(monkeypatch, PARTIAL)
+    ctx = ToolContext(workdir=tmp_path, agent_name="lead", jobs=JobManager())
+    async with asyncio.timeout(30):
+        long = await _bash({"command": "sleep 45 && echo hi", "timeout": 1}, ctx)
+        short = await _bash({"command": "sleep 5", "timeout": 1}, ctx)
+    assert "`sleep 45` blocks this call" in long.content and "BashOutput(job_id=" in long.content
+    assert "blocks this call" not in short.content
+
+
+@pytest.mark.asyncio
 async def test_bash_keeps_the_output_printed_before_a_timeout(tmp_path, monkeypatch):
     run_python_instead_of_the_shell(monkeypatch, PARTIAL)
     ctx = ToolContext(workdir=tmp_path, agent_name="lead", jobs=JobManager())
@@ -389,7 +400,8 @@ async def test_bash_keeps_the_output_printed_before_a_timeout(tmp_path, monkeypa
         out = await _bash({"command": "slow", "timeout": 1}, ctx)
     assert out.is_error
     assert out.content.startswith("Error: command timed out after 1s and was killed. Output before the timeout:\n")
-    assert out.content.endswith("partial line")
+    assert "partial line" in out.content
+    assert "run_in_background=true" in out.content and "BashOutput" in out.content   # every timeout carries the hint
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="cmd.exe only exists on Windows")

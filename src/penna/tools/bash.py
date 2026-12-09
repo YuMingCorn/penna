@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import itertools
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -176,7 +177,23 @@ class JobManager:
             await asyncio.wait(pending, timeout=SHUTDOWN_WAIT_SECONDS)
 
 
+_LONG_SLEEP = re.compile(r"^\s*sleep\s+(\d+(?:\.\d+)?)")
+_LONG_SLEEP_SECONDS = 30
+_BACKGROUND_HINT = ("Hint: for a command that may run long, use run_in_background=true and check the job with "
+                    "BashOutput(job_id=...) instead of waiting.")
+
+
 async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
+    out = await _run_bash(args, ctx)
+    m = _LONG_SLEEP.match(str(args.get("command", "")))
+    if m and float(m.group(1)) > _LONG_SLEEP_SECONDS and not args.get("run_in_background"):
+        out.content += (f"\n(Note: `sleep {m.group(1)}` blocks this call. To wait for something, start it with "
+                        "run_in_background=true and poll it with BashOutput(job_id=...); you are also notified when "
+                        "a background job finishes.)")
+    return out
+
+
+async def _run_bash(args: dict, ctx: ToolContext) -> ToolOutput:
     command = args["command"]
     if args.get("run_in_background"):
         try:
@@ -199,7 +216,7 @@ async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
                               "directory tree. Limit the work (head, tail, or rg with a pattern and a path), or use "
                               "run_in_background=true and check the job with BashOutput.", True)
         return ToolOutput(f"Error: command timed out after {timeout}s and was killed. "
-                          f"Output before the timeout:\n{output}", True)
+                          f"Output before the timeout:\n{output}\n{_BACKGROUND_HINT}", True)
     text = output or "(no output)"
     if res.killed_background_descendants:
         text += ("\n(Processes still running when the command ended were stopped. "
