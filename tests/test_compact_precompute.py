@@ -1826,3 +1826,33 @@ def test_a_single_slot_server_gets_one_startup_notice_only_for_precompute(tmp_pa
     assert (note is not None) is expect
     if expect:
         assert "slot" in note and "背景摘要" in note and ctx.config.compaction.strategy == "precompute"
+
+
+# ---- a kept answer quoted inside a summary, with options that are not JSON ----------------------------------------------
+
+QUOTED_KEPT = ('<kept-context>\n<kept-answer tool_call_id="c1">\n<question>\nwhich?\n</question>\n'
+               '<options>{OPTIONS}</options>\n<answer>\nthe first\n</answer>\n</kept-answer>\n</kept-context>')
+
+
+@pytest.mark.parametrize("options, expected", [("not json", ()), ("5", ()), ('"abc"', ()), ('{"a": 1}', ()),
+                                               ('["a", "b"]', ("a", "b")), ("[" * 5000, ())])
+def test_kept_answer_options_that_are_not_a_json_list_are_dropped_and_the_answer_is_kept(options, expected):
+    header = {"role": "user", "content": "<conversation-summary>\nx\n</conversation-summary>\n\n"
+              + QUOTED_KEPT.replace("{OPTIONS}", options)}
+    [item] = parse_kept([header])
+    assert (item.kind, item.text, item.question, item.options) == ("ask", "the first", "which?", expected)
+
+
+@pytest.mark.asyncio
+async def test_a_summary_that_quotes_a_kept_answer_with_broken_options_does_not_crash_the_next_swap(tmp_path):
+    quoted = QUOTED_KEPT.replace("{OPTIONS}", "not json")
+    model = PModel()
+    ctx = make_agent(tmp_path, model, session=Session.create(tmp_path, persist=False))
+    ctx.scope.session.append(recovery_header(f"## 1. X\nthe user pasted this:\n{quoted}", "", "", "", ""))
+    ctx.scope.session.append(_assistant("seen"))
+    _fill(ctx.scope.session, size=1500)
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    events = await _step(ctx)
+    assert _kinds(events)[-1] == "CompactionDone:swap"

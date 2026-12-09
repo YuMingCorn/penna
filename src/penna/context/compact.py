@@ -812,6 +812,16 @@ def _as_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
+def _kept_options(raw: str) -> tuple[str, ...]:
+    """The options of a kept answer. The text comes out of a header message, which can carry a block a summary or the
+    user wrote, so anything that is not a JSON list is dropped (the answer itself is kept)."""
+    try:
+        data = loads_untrusted(raw)
+    except ValueError:
+        return ()
+    return tuple(str(o) for o in data) if isinstance(data, list) else ()
+
+
 def parse_kept(messages: list[dict[str, Any]]) -> list[KeptItem]:
     items: list[KeptItem] = []
     for m in messages:
@@ -827,7 +837,7 @@ def parse_kept(messages: list[dict[str, Any]]) -> list[KeptItem]:
             found.append((hit.start(), KeptItem("skill", html.unescape(hit.group(1)), _unesc(hit.group(3)),
                                                 call_id=html.unescape(hit.group(2) or ""))))
         for hit in _ASK_RX.finditer(block):
-            options = tuple(json.loads(_unesc(hit.group(3)))) if hit.group(3) else ()
+            options = _kept_options(_unesc(hit.group(3))) if hit.group(3) else ()
             found.append((hit.start(), KeptItem("ask", html.unescape(hit.group(1)), _unesc(hit.group(4)),
                                                 question=_unesc(hit.group(2)), options=options,
                                                 call_id=html.unescape(hit.group(1)))))
