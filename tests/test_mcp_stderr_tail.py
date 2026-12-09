@@ -144,3 +144,23 @@ async def test_a_noisy_stderr_does_not_block_the_server_and_only_the_tail_is_kep
     finally:
         await client.close()
     assert not client.running
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_close_still_stops_the_stderr_reader(tmp_path, monkeypatch):
+    import penna.tools.mcp as mcp_mod
+
+    client = _client(tmp_path, NOISY, timeout=30)
+    await asyncio.wait_for(client.initialize(), 30)
+    reader, proc = client._stderr_task, client._proc
+    assert reader is not None and not reader.done()
+
+    async def cancelled_wait(proc, timeout):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(mcp_mod, "_wait_exit", cancelled_wait)
+    with pytest.raises(asyncio.CancelledError):
+        await client.close()
+    await asyncio.sleep(0)
+    assert reader.done()
+    await mcp_mod._drain_after_kill(proc)       # 收尾：取消的 close() 沒走到這一步，管線要自己關

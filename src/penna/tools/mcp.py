@@ -243,6 +243,8 @@ class MCPClient(_MCPBaseClient):
             await _wait_exit(proc, self.exit_grace_s)
         finally:
             tree.kill()
+            if self._stderr_task is not None:
+                self._stderr_task.cancel()  # 被取消或出錯時也停掉背景讀取：之後 _proc 是 None，沒人能再停它
         await self._stop_stderr_drain()     # 先停掉背景讀取，communicate() 才能自己讀 stderr
         await _drain_after_kill(proc)
 
