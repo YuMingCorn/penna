@@ -254,9 +254,9 @@ async def test_mode_changes_from_every_entry_point_are_recorded(tmp_path):
 async def test_config_set_and_reset_commands_record_old_new_and_scope(tmp_path):
     app = _app(tmp_path)
     before = app.agent.config.language
-    await dispatch("/config set language English", app)
+    await dispatch("/config set language English --scope local", app)
     await dispatch("/config set max_turns 7 --scope project", app)
-    await dispatch("/config reset language", app)
+    await dispatch("/config reset language --scope local", app)
 
     language, turns, reset = _changes(app)
     assert (language["scope"], language["key"], language["old"], language["new"], language["source"]) == (
@@ -269,7 +269,7 @@ async def test_config_set_and_reset_commands_record_old_new_and_scope(tmp_path):
 @pytest.mark.asyncio
 async def test_a_value_hidden_by_a_higher_scope_is_not_recorded_as_a_change(tmp_path):
     app = _app(tmp_path)
-    await dispatch("/config set max_turns 9", app)                  # local 優先
+    await dispatch("/config set max_turns 9 --scope local", app)                  # local 優先
     await dispatch("/config set max_turns 5 --scope project", app)  # 寫進較低的範圍：目前值不變
     assert [(r["scope"], r["new"]) for r in _changes(app)] == [("local", 9)]
     assert app.agent.config.max_turns == 9
@@ -288,7 +288,7 @@ async def test_settings_tab_edit_is_recorded(tmp_path):
 
     [row] = _changes(app)
     assert (row["scope"], row["key"], row["old"], row["new"], row["source"]) == (
-        "local", "repetition_guard", True, False, "settings_panel")
+        "user", "repetition_guard", True, False, "settings_panel")
     assert app.cfg.repetition_guard is False
 
 

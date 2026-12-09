@@ -551,23 +551,23 @@ async def test_config_set_applies_live_persists_by_scope_and_syncs_state(work, i
     project = settings_path_for_scope("project", work)
     user = settings_path_for_scope("user", work)
 
-    out = await run(app, "/config set temperature 0.4")
+    out = await run(app, "/config set temperature 0.4 --scope local")
     assert app.cfg.temperature == 0.4 and read_json(local)["config"]["temperature"] == 0.4
     assert "已寫入 local" in out
     await run(app, "/config set max_turns 12 --scope project")
     assert app.agent.config.max_turns == 12 and read_json(project)["config"]["max_turns"] == 12
     await run(app, "/config set repetition_guard off --scope=user")
     assert app.cfg.repetition_guard is False and read_json(user)["config"]["repetition_guard"] is False
-    await run(app, '/config set language ""')
+    await run(app, '/config set language "" --scope local')
     assert app.agent.config.language == "" and read_json(local)["config"]["language"] == ""
-    await run(app, "/config set permission_mode plan")
+    await run(app, "/config set permission_mode plan --scope local")
     assert app.agent.config.mode == "plan" and read_json(local)["permissions"]["defaultMode"] == "plan"
-    await run(app, "/config set compact_keep_recent 7")
+    await run(app, "/config set compact_keep_recent 7 --scope local")
     assert app.agent.config.compaction.keep_recent_turns == 7
-    await run(app, "/config set context_tokens 65536")
+    await run(app, "/config set context_tokens 65536 --scope local")
     assert app.renderer.window == 65536 and app.cfg.context_tokens == 65536
     assert read_json(local)["model"]["context_tokens"] == 65536
-    assert "下次啟動生效" in await run(app, "/config set browser true")
+    assert "下次啟動生效" in await run(app, "/config set browser true --scope local")
     assert app.cfg.browser is True
 
     assert (app.agent.config.max_turns, app.agent.config.mode, app.cfg.repetition_guard) == (12, "plan", False)
@@ -609,16 +609,16 @@ async def test_config_reset_falls_back_to_lower_scope_then_default(work):
     app = make_app(work)
     default_temp = Config.from_env().temperature
     await run(app, "/config set temperature 0.2 --scope project")
-    await run(app, "/config set temperature 0.9")
+    await run(app, "/config set temperature 0.9 --scope local")
     assert app.cfg.temperature == 0.9
-    out = await run(app, "/config reset temperature")
+    out = await run(app, "/config reset temperature --scope local")
     assert "已從 local 移除 temperature" in out and app.cfg.temperature == 0.2
-    assert "local 範圍沒有設定 temperature" in await run(app, "/config reset temperature")
+    assert "local 範圍沒有設定 temperature" in await run(app, "/config reset temperature --scope local")
     await run(app, "/config reset temperature --scope project")
     assert app.cfg.temperature == default_temp
 
-    await run(app, "/config set permission_mode plan")
-    await run(app, "/config reset permission_mode")
+    await run(app, "/config set permission_mode plan --scope local")
+    await run(app, "/config reset permission_mode --scope local")
     assert app.agent.config.mode == "default"
     assert "未知範圍" in await run(app, "/config reset temperature --scope nope")
     assert "用法：/config reset" in await run(app, "/config reset")
@@ -630,8 +630,8 @@ async def test_config_reset_rejects_invalid_fallback_without_changes(work):
     project = settings_path_for_scope("project", work)
     project.parent.mkdir(parents=True)
     project.write_text(json.dumps({"permissions": {"defaultMode": "broken"}}), encoding="utf-8")
-    await run(app, "/config set permission_mode plan")
-    out = await run(app, "/config reset permission_mode")
+    await run(app, "/config set permission_mode plan --scope local")
+    out = await run(app, "/config reset permission_mode --scope local")
     assert "已從 local 移除 permission_mode" in out and "不合法" in out
     assert app.agent.config.mode == "plan"
 
@@ -639,7 +639,7 @@ async def test_config_reset_rejects_invalid_fallback_without_changes(work):
 @pytest.mark.asyncio
 async def test_config_secret_is_never_echoed_but_saved_in_full(work):
     app = make_app(work)
-    out = await run(app, f"/config set api_key {SECRET}")
+    out = await run(app, f"/config set api_key {SECRET} --scope local")
     assert "sk-...1234" in out and "supersecret" not in out
     assert SECRET not in settings_path_for_scope("local", work).read_text(encoding="utf-8")
     assert read_json(settings_path_for_scope("local", work))["model"]["api_key_env"] == "PENNA_KEY_DEFAULT"
@@ -663,19 +663,19 @@ async def test_config_model_key_round_trips_through_project_scope(work):
 @pytest.mark.asyncio
 async def test_config_set_at_shadowed_scope_persists_but_keeps_live_value(work):
     app = make_app(work)
-    await run(app, "/config set temperature 0.9")
+    await run(app, "/config set temperature 0.9 --scope local")
     out = await run(app, "/config set temperature 0.2 --scope project")
     assert "已寫入 project" in out and "local 範圍的設定優先" in out and "目前值維持 0.9" in out
     assert app.cfg.temperature == 0.9
     assert read_json(settings_path_for_scope("project", work))["config"]["temperature"] == 0.2
-    await run(app, "/config set permission_mode plan")
+    await run(app, "/config set permission_mode plan --scope local")
     assert "local 範圍的設定優先" in await run(app, "/config set permission_mode acceptEdits --scope user")
     assert app.agent.config.mode == "plan"
     # 移除不生效的那一層不改目前值；移除生效中的那一層後，被遮蔽的值才生效
     out = await run(app, "/config reset temperature --scope project")
     assert "已從 project 移除 temperature" in out and "目前值維持 0.9" in out and app.cfg.temperature == 0.9
     await run(app, "/config set temperature 0.2 --scope project")
-    await run(app, "/config reset temperature")
+    await run(app, "/config reset temperature --scope local")
     assert app.cfg.temperature == 0.2
 
 
@@ -683,7 +683,7 @@ async def test_config_set_at_shadowed_scope_persists_but_keeps_live_value(work):
 async def test_config_reset_with_nothing_saved_keeps_flag_and_mode_values(work):
     app = make_app(work)
     app.agent.reconfigure(mode="plan")   # 等同 --mode plan 或 /mode plan，沒有寫進設定檔
-    out = await run(app, "/config reset permission_mode")
+    out = await run(app, "/config reset permission_mode --scope local")
     assert "local 範圍沒有設定 permission_mode" in out and "目前值維持 plan" in out
     assert app.agent.config.mode == "plan"
     app.agent.scope.model.name = "cli-model"
@@ -694,14 +694,14 @@ async def test_config_reset_with_nothing_saved_keeps_flag_and_mode_values(work):
 @pytest.mark.asyncio
 async def test_config_set_strips_one_pair_of_quotes(work):
     app = make_app(work)
-    await run(app, '/config set language "Traditional Chinese"')
+    await run(app, '/config set language "Traditional Chinese" --scope local')
     assert app.agent.config.language == "Traditional Chinese"
     assert read_json(settings_path_for_scope("local", work))["config"]["language"] == "Traditional Chinese"
-    await run(app, "/config set classifier_model 'qwen small'")
+    await run(app, "/config set classifier_model 'qwen small' --scope local")
     assert app.cfg.classifier_model == "qwen small"
-    await run(app, "/config set language ''")
+    await run(app, "/config set language '' --scope local")
     assert app.agent.config.language == ""
-    assert "base_url 不可為空" in await run(app, '/config set base_url ""')
+    assert "base_url 不可為空" in await run(app, '/config set base_url "" --scope local')
     assert app.cfg.base_url == Config.from_env().base_url
 
 
@@ -749,14 +749,14 @@ async def test_config_set_sampling_reaches_every_pool_node_and_reset_unsets(work
                      instances={"default": lead})
     app = make_app(work, model=lead)
     app.agent.services.model_pool = pool
-    out = await run(app, "/config set top_p 0.9")
+    out = await run(app, "/config set top_p 0.9 --scope local")
     assert "top_p = 0.9" in out and read_json(settings_path_for_scope("local", work))["config"]["top_p"] == 0.9
     assert lead.sampling == Sampling(temperature=0.5, top_p=0.9)
     assert pool.for_node("edge").sampling.top_p == 0.3   # 節點自己的設定優先
-    await run(app, '/config set extra_body {"mirostat": 2}')
+    await run(app, '/config set extra_body {"mirostat": 2} --scope local')
     assert lead.sampling.request_body()["mirostat"] == 2
-    assert "需要 JSON 物件" in await run(app, "/config set extra_body [1]")
-    await run(app, "/config reset top_p")
+    assert "需要 JSON 物件" in await run(app, "/config set extra_body [1] --scope local")
+    await run(app, "/config reset top_p --scope local")
     assert lead.sampling.top_p is None and "top_p" not in lead.sampling.request_body()
 
 

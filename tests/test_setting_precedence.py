@@ -102,8 +102,8 @@ def test_only_json_values_hidden_by_the_environment_are_reported():
 
 # ---- the setting table ---------------------------------------------------------------------------
 
-def test_every_setting_key_has_an_environment_variable_except_the_theme():
-    assert [k for k in CONFIG_SPECS if k not in SETTING_DEFS] == ["theme"]
+def test_every_setting_key_has_an_environment_variable():           # R3: the theme (PENNA_THEME) is in the table too
+    assert [k for k in CONFIG_SPECS if k not in SETTING_DEFS] == []
     assert len({d.env for d in SETTING_DEFS.values()}) == len(SETTING_DEFS)
 
 
@@ -121,9 +121,9 @@ def test_a_bad_environment_value_is_skipped_and_the_next_lower_source_applies():
     assert [(c.name, c.value) for c, _why in r.rejected] == [("AGENT_MAX_TURNS", "many")]
 
 
-def test_config_never_reads_the_theme_from_the_environment():
+def test_the_theme_is_read_from_the_environment_through_the_resolver():
     r = resolve_config_settings(SourceInputs(real_env={"PENNA_THEME": "sakura"}), {"user": {"theme": "forest"}})["theme"]
-    assert (r.source, r.value) == ("user", "forest")
+    assert (r.source, r.value) == ("env", "sakura")
 
 
 # ---- through the real loader ---------------------------------------------------------------------
@@ -393,16 +393,16 @@ async def test_config_set_into_a_layer_that_the_environment_shadows_says_so_and_
 async def test_config_set_applies_when_nothing_above_the_written_layer_supplies_the_key(app_home):
     app = make_app(app_home)
     app.cfg.source_inputs = SourceInputs(real_env={"AGENT_TEMPERATURE": "0.9"})
-    out = await run(app, "/config set max_turns 12")
+    out = await run(app, "/config set max_turns 12 --scope local")
     assert "（已寫入 local" in out and app.agent.config.max_turns == 12
 
 
 @pytest.mark.asyncio
 async def test_config_reset_of_a_layer_the_environment_shadows_keeps_the_value(app_home):
     app = make_app(app_home)
-    await run(app, "/config set temperature 0.3")
+    await run(app, "/config set temperature 0.3 --scope local")
     app.cfg.source_inputs = SourceInputs(real_env={"AGENT_TEMPERATURE": "0.9"})
-    out = await run(app, "/config reset temperature")
+    out = await run(app, "/config reset temperature --scope local")
     assert "已從 local 移除 temperature" in out and "目前值維持" in out
 
 
@@ -450,9 +450,9 @@ async def test_config_set_into_a_key_a_flag_holds_says_so_and_keeps_the_session_
 @pytest.mark.asyncio
 async def test_config_set_to_empty_still_applies_when_no_source_is_above_it(app_home):
     app = make_app(app_home)
-    out = await run(app, "/config set model qwen-saved")
+    out = await run(app, "/config set model qwen-saved --scope local")
     assert "（已寫入 local" in out and app.cfg.model == "qwen-saved"
-    out = await run(app, '/config set model ""')                # 空字串：設定檔沒有留下值，仍要生效（回到預設的自動偵測）
+    out = await run(app, '/config set model "" --scope local')                # 空字串：設定檔沒有留下值，仍要生效（回到預設的自動偵測）
     assert "但" not in out and app.cfg.model == ""
 
 
@@ -461,8 +461,8 @@ async def test_config_reset_of_a_profile_switch_returns_to_the_running_profiles_
     from penna.context.config import PROFILE_REGISTRY
 
     app = make_app(app_home, model_profile="frontier")
-    await run(app, "/config set repetition_guard true")
-    out = await run(app, "/config reset repetition_guard")
+    await run(app, "/config set repetition_guard true --scope local")
+    out = await run(app, "/config reset repetition_guard --scope local")
     assert "已從 local 移除 repetition_guard" in out
     assert app.cfg.repetition_guard is PROFILE_REGISTRY["repetition_guard"].frontier is False
 

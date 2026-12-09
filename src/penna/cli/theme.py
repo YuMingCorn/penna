@@ -216,3 +216,6 @@ def startup_theme(saved: str = "") -> Theme:
     found = resolve_settings(SETTING_DEFS, ["theme"], inputs, {"user": {"theme": saved}} if saved else {})["theme"]
     key = str(found.value or "").strip().lower()
     return set_theme(key if key in THEMES else DEFAULT_THEME)
+
+
+startup_theme()         # 模組載入時就依來源順序選好主題（環境變數 PENNA_THEME 優先）；啟動流程之後還會再依設定檔解析一次

@@ -15,6 +15,7 @@ import httpx
 import pytest
 from rich.console import Console
 
+from penna.config.sources import RANK
 from penna.cli.app import build
 from penna.cli.args import parse_args
 from penna.cli.commands import App, dispatch
@@ -319,6 +320,7 @@ def test_agent_provider_respects_a_flag_url_the_model_and_the_flag_key(monkeypat
     assert (node.base_url, node.model, node.provider) == ("https://proxy.test/anthropic/v1", "my-model", "anthropic")
     cfg = Config.from_env()
     cfg.api_key, cfg.endpoint_fields_above_env = "flag-key-0123456789", frozenset({"api_key"})
+    cfg.endpoint_ranks = {"api_key": RANK["flag"]}
     assert resolve_api_key(default_node_config(Settings(), cfg))[0] == "flag-key-0123456789"
 
 
@@ -606,15 +608,15 @@ def test_an_openai_provider_in_settings_keeps_the_local_route(tmp_path):
 @pytest.mark.asyncio
 async def test_config_set_provider_saves_it_in_the_model_block_and_reset_removes_it(tmp_path):
     app = make_app(tmp_path, ModelPool({"default": ModelNodeConfig("default", EDGE, model="q")}))
-    await dispatch("/config set provider Anthropic", app)
+    await dispatch("/config set provider Anthropic --scope local", app)
     shown = app.console.file.getvalue()
     assert "下次啟動" in shown
     data = json.loads((tmp_path / ".penna" / "settings.local.json").read_text(encoding="utf-8"))
     assert data["model"]["provider"] == "anthropic" and "provider" not in data.get("config", {})
-    await dispatch("/config set provider bogus", app)
+    await dispatch("/config set provider bogus --scope local", app)
     data = json.loads((tmp_path / ".penna" / "settings.local.json").read_text(encoding="utf-8"))
     assert data["model"]["provider"] == "anthropic"                      # 不合法的值不寫入
-    await dispatch("/config reset provider", app)
+    await dispatch("/config reset provider --scope local", app)
     data = json.loads((tmp_path / ".penna" / "settings.local.json").read_text(encoding="utf-8"))
     assert "provider" not in data.get("model", {})
 
@@ -679,7 +681,7 @@ async def test_config_set_provider_does_not_touch_the_live_session(tmp_path):
 async def test_config_reset_provider_also_removes_a_hand_written_config_provider(tmp_path):
     _write_local(tmp_path, {"config": {"provider": "anthropic", "max_turns": 5}, "model": {"provider": "gemini"}})
     app = make_app(tmp_path, ModelPool({"default": ModelNodeConfig("default", EDGE, model="q")}))
-    await dispatch("/config reset provider", app)
+    await dispatch("/config reset provider --scope local", app)
     data = json.loads((tmp_path / ".penna" / "settings.local.json").read_text(encoding="utf-8"))
     assert "provider" not in data.get("config", {}) and "provider" not in data.get("model", {})
     assert data["config"]["max_turns"] == 5
