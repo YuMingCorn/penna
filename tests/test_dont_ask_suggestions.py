@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import io
+import os
 
 import pytest
 from rich.console import Console
@@ -53,6 +54,13 @@ def test_an_outside_read_suggests_its_folder_not_every_read(tmp_path):
     engine = PermissionEngine.from_strings(allow=list(denied.rules))
     assert engine.check(at, read, {"file_path": str(outside / "sub" / "b.txt")}).verdict == "allow"
     assert engine.check(at, read, {"file_path": str(tmp_path.parent / "elsewhere.txt")}).verdict == "deny"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="UNC paths exist only on Windows")
+def test_a_unc_read_gets_no_hint_because_no_rule_could_lift_it(tmp_path):
+    d = PermissionEngine.from_strings().check(
+        CheckScope("dontAsk", tmp_path), default_tools().get("Read"), {"file_path": r"\\server\share\dir\x.txt"})
+    assert d.verdict == "deny" and d.rules == ()
 
 
 @pytest.mark.parametrize("name, args, rules", [

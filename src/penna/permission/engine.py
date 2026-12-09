@@ -1422,6 +1422,8 @@ class PermissionEngine:
             p = self._target(at, tool, args)
             assert p is not None
             folder = (p if p.is_dir() else p.parent).as_posix()
+            if folder.startswith("//"):
+                return []  # UNC 網路路徑：沒有規則寫法能放行它，寧可不給提示
             return [Rule(tool.name, ("/" if folder.startswith("/") else "//") + folder.rstrip("/") + "/**")]
         return [Rule(tool.name)]
 
