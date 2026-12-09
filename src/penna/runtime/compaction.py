@@ -531,15 +531,7 @@ class LLMSummarizer:
             session.log("summary_failed", agent=name, error=redact(f"{type(e).__name__}: {e}"))
         header = _recovery_header(agent, text, originals, tail, len(originals) - len(tail), prompt, cfg,
                                   overflow=overflow, nine=self.nine)
-        if tail and tail[0].get("role") != "user":
-            new = [header, *tail]   # 尾段從 assistant 的輪次開始：摘要自成一則 user 訊息，順序仍是 user、assistant
-        elif tail:
-            # 合併摘要到 tail 第一則 user 訊息前，避免產生兩則連續 user 訊息破壞本機模型 chat template
-            first = dict(tail[0])
-            first["content"] = f"{header['content'].rstrip()}\n\n{first.get('content') or ''}"
-            new = [first, *tail[1:]]
-        else:
-            new = [header]
+        new = _header_then_tail(header, tail)
         shortened, trunc_note = _shorter(agent, new)
         if trunc_note:
             detail = f"{detail}；{trunc_note}" if detail else trunc_note

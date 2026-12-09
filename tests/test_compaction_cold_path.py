@@ -46,3 +46,18 @@ async def test_cold_summary_request_names_the_messages_kept_after_it(tmp_path):
     assert "fix the bug in stock.py" in last   # the note quotes the first kept message so the model finds the start
     assert "keep every path" in last
     assert "call no tool" not in last   # this request lists no tools
+
+
+@pytest.mark.asyncio
+async def test_summary_keeps_an_image_message_as_blocks_with_the_header_in_front(tmp_path):
+    model = FakeModel(text("SUMMARY"))
+    agent, s = _agent(tmp_path, model, keep_recent_turns=1)
+    _old_turns(s)
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    s.append({"role": "user", "content": [{"type": "text", "text": "look at this picture"}, image]})
+    s.append({"role": "assistant", "content": "I see it"})
+    await _run(agent)
+    first = s.messages[0]
+    assert isinstance(first["content"], list)
+    assert first["content"][0]["type"] == "text" and "SUMMARY" in first["content"][0]["text"]
+    assert first["content"][1:] == [{"type": "text", "text": "look at this picture"}, image]

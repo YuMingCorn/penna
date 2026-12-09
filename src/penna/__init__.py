@@ -1,4 +1,4 @@
-__version__ = "0.0.347"
+__version__ = "0.0.348"
 
 __all__ = ["__version__", "Agent", "Event", "PermissionResult", "query"]
 
