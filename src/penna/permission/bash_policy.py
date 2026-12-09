@@ -8,6 +8,8 @@ import shlex
 import sys
 from pathlib import Path
 
+from ..tools.shell import current_shell
+
 IS_WINDOWS = sys.platform == "win32"
 
 
@@ -413,6 +415,25 @@ def _shell_path(word: str) -> Path | None:
         return None
 
 
+_GIT_BASH_DRIVE = re.compile(r"/(?:cygdrive/)?([A-Za-z])(?:/(.*))?", re.S)
+
+
+def git_bash_path(word: str) -> str:
+    """Git Bash 把 /d/x 與 /cygdrive/d/x 當成 D:\\x。轉成 D:/x；不是這種寫法的詞原樣傳回。"""
+    drive = _GIT_BASH_DRIVE.fullmatch(word)
+    return word if drive is None else f"{drive[1].upper()}:/{drive[2] or ''}"
+
+
+def _git_bash_active() -> bool:
+    return IS_WINDOWS and current_shell().kind == "bash"
+
+
+def shell_drive_path(word: str) -> str:
+    """word 在 shell 眼裡的路徑。只有 Windows 的 Git Bash 認 /d/x；PowerShell 與 cmd 裡 /d/x 是目前磁碟機上的 \\d\\x，
+    轉了會讓工作區外的路徑看起來在裡面。"""
+    return git_bash_path(word) if _git_bash_active() else word
+
+
 def bash_outside_paths(cmd: str, workdir: Path) -> list[str]:
     """Return path arguments (including cd targets and variable paths) pointing outside workdir."""
     workdir = Path(workdir).resolve()
@@ -436,7 +457,7 @@ def bash_outside_paths(cmd: str, workdir: Path) -> list[str]:
                 continue
             if not _looks_like_path(w) and head not in ("cd", "pushd", "set-location", "sl", "chdir"):
                 continue
-            shell_path = _shell_path(w)
+            shell_path = _shell_path(shell_drive_path(w))
             if shell_path is None:
                 outside.append(w)
                 continue
@@ -473,16 +494,18 @@ FILE_COPIERS = {"cp", "copy", "copy-item"}          # 最後一個運算元是�
 FILE_MOVERS = {"mv", "move", "move-item", "mi"}     # 來源會被移走，所以來源也算寫入
 # 吃掉下一個詞的選項（運算元不是檔案）
 _VALUE_OPTIONS = {
-    "head": {"-n", "-c"}, "tail": {"-n", "-c", "-s"}, "sort": {"-k", "-t", "-S", "-T", "-o", "--output"},
+    "head": {"-n", "-c"}, "tail": {"-n", "-c", "-s"}, "sort": {"-k", "-t", "-S", "-T"},
     "cut": {"-d", "-f", "-c", "-b"}, "touch": {"-d", "-t", "-r"}, "truncate": {"-s", "-r"},
-    "cp": {"-t", "--target-directory"}, "mv": {"-t", "--target-directory"},
+    "xxd": {"-l", "-s", "-c", "-g"}, "base64": {"-w", "--wrap"}, "od": {"-N", "-j", "-A", "-t", "-w"},
+    "strings": {"-n"},
     "grep": {"-A", "-B", "-C", "-m", "-d", "-D", "--include", "--exclude", "--exclude-dir", "--max-count"},
     "rg": {"-A", "-B", "-C", "-m", "-g", "--glob", "-t", "-T", "--type", "-M", "-j", "-d", "--max-depth"},
     "sed": {"-l"}, "awk": {"-F", "-v"},
 }
 _VALUE_OPTIONS["egrep"] = _VALUE_OPTIONS["fgrep"] = _VALUE_OPTIONS["grep"]
 _VALUE_OPTIONS["gawk"] = _VALUE_OPTIONS["awk"]
-_PATTERN_OPTIONS = {"-e", "--regexp", "-f", "--file", "-pattern"}    # 有給這些選項，所有運算元都是檔案；選項的值是樣式或樣式檔
+_PATTERN_OPTIONS = {"-e", "--regexp", "-f", "--file", "--expression", "-pattern"}    # 有給這些選項，所有運算元都是檔案；選項的值是樣式或樣式檔
+_PATTERN_OPTIONS_WITH_VALUE = ("--regexp=", "--file=", "--expression=")
 _PATH_OPTIONS = {"-path", "-literalpath", "-filepath", "-pspath", "-destination"}   # PowerShell：下一個詞是路徑
 _REDIRECT = re.compile(r"(?:(?<!\w)\d+|&)?(>>|>\||<<<|<<|>&|<&|>|<)")
 _SED_IN_PLACE = re.compile(r"-[A-Za-z]*i|--in-place(?:=|$)")
@@ -521,12 +544,46 @@ def _file_operands(args: list[str], value_options: set[str] = frozenset()) -> li
     return out
 
 
+def _take_option(args: list[str], short: str, long: str, takes_value: str) -> tuple[list[str], list[str]]:
+    """args 裡帶值的選項：-s VALUE、-sVALUE、和別的短選項合寫的 -rs VALUE、--long=VALUE、--long VALUE。
+    takes_value 是這個指令所有會吃參數的短選項字母（合寫時，第一個吃參數的字母把後面的字都當成它的值）。
+    回傳 (這個選項的值, 拿掉這個選項與它的值之後的 args)。"""
+    values: list[str] = []
+    rest: list[str] = []
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            rest.append(word)
+            rest.extend(words)
+            break
+        found, value = False, ""
+        if word.startswith("--"):
+            name, eq, value = word[2:].partition("=")
+            found, needs_next = name == long, not eq
+        elif word.startswith("-") and len(word) > 1:
+            needs_next = False
+            for at, letter in enumerate(word[1:], 2):
+                if letter in takes_value:
+                    found, value = letter == short, word[at:]
+                    needs_next = not value
+                    break
+        if not found:
+            rest.append(word)
+            continue
+        if needs_next:
+            value = next(words, "")
+        if value:
+            values.append(value)
+    return values, rest
+
+
 def _pattern_reader_targets(head: str, args: list[str]) -> tuple[list[str], list[str]]:
     args = ["-pattern" if w.lower() == "-pattern" else w for w in args]    # PowerShell 的選項不分大小寫
     reads: list[str] = []
-    if any(w in _PATTERN_OPTIONS or w.startswith(("--regexp=", "--file=")) for w in args):
+    if any(w in _PATTERN_OPTIONS or w.startswith(_PATTERN_OPTIONS_WITH_VALUE) for w in args):
         operands = _file_operands(args, _VALUE_OPTIONS.get(head, set()) | _PATTERN_OPTIONS)
         reads += [args[i + 1] for i, w in enumerate(args[:-1]) if w in ("-f", "--file")]   # 樣式檔或程式檔也是讀
+        reads += [w.partition("=")[2] for w in args if w.startswith("--file=")]
     else:
         operands = _file_operands(args, _VALUE_OPTIONS.get(head, set()))[1:]     # 第一個運算元是樣式或程式
     reads += operands
@@ -575,6 +632,9 @@ def file_targets(view: str, redirects: bool = True) -> tuple[list[str], list[str
         return reads, writes
     head, args = _command_name(words[0]), words[1:]
     if head in FILE_READERS:
+        if head == "sort":    # sort -o OUT IN：OUT 是寫入，不是運算元
+            outputs, args = _take_option(args, "o", "output", "kotST")
+            writes += outputs
         reads += _file_operands(args, _VALUE_OPTIONS.get(head, set()))
     elif head in PATTERN_READERS:
         more_reads, more_writes = _pattern_reader_targets(head, args)
@@ -583,7 +643,9 @@ def file_targets(view: str, redirects: bool = True) -> tuple[list[str], list[str
     elif head in FILE_WRITERS:
         writes += _file_operands(args, _VALUE_OPTIONS.get(head, set()))
     elif head in FILE_COPIERS | FILE_MOVERS:
-        operands = _file_operands(args, _VALUE_OPTIONS.get("cp" if head in FILE_COPIERS else "mv", set()))
-        reads += operands[:-1]
-        writes += operands[-1:] if head in FILE_COPIERS else operands
-    return reads, writes
+        into, args = _take_option(args, "t", "target-directory", "tS") if head in ("cp", "mv") else ([], args)
+        operands = _file_operands(args)
+        sources, destination = (operands, into) if into else (operands[:-1], operands[-1:])   # cp -t DIR A B：A、B 都是來源
+        reads += sources
+        writes += destination + (sources if head in FILE_MOVERS else [])
+    return reads, [path for path in writes if not _discarded(path)]    # tee /dev/null 這類丟掉輸出的運算元不是檔案

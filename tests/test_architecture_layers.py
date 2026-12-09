@@ -42,6 +42,7 @@ UPWARD_IMPORT_EXCEPTIONS = frozenset({
     ("model.providers.codex", "runtime.events"),
     ("model.providers.gemini", "runtime.events"),
     ("model.pool", "runtime.limits"),
+    ("permission.bash_policy", "tools.shell"),
     ("permission.engine", "tools.base"),
     ("permission.engine", "tools.web"),
     ("task.runner", "runtime.limits"),

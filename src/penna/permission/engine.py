@@ -32,12 +32,14 @@ from .bash_policy import (
     exact_only,
     exact_rule_spec,
     file_targets,
+    git_bash_path,
     is_read_only_bash,
     known_test_command,
     plain_test_args,
     prefix_rule_covers,
     runs_never_always,
     runs_other_commands,
+    shell_drive_path,
     split_words,
 )
 from .modes import MODES as MODES
@@ -266,6 +268,8 @@ def _bash_path_words_uncached(cmd: str) -> tuple[str, ...]:
             for p in pieces:
                 if p:
                     out += [p, p.replace("\\", "")] if "\\" in p else [p]
+                    if (drive_form := git_bash_path(p)) != p:    # /cygdrive/c/x 與 /c/x：護欄多比對一個 C:/x，多比對只會多問
+                        out.append(drive_form)
     return tuple(out)
 
 
@@ -1148,7 +1152,7 @@ class PermissionEngine:
                         continue
                     checked.add((probe.name, path))
                     try:
-                        rule = self._any(at, rules, probe, {"file_path": path})
+                        rule = self._any(at, rules, probe, {"file_path": shell_drive_path(path)})   # Git Bash 的 /d/x 就是 D:/x
                     except (OSError, ValueError):    # 路徑文字不是合法路徑（含 NUL、Windows 不接受的字元）：略過這一個
                         continue
                     if rule is not None:

@@ -6,9 +6,15 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import pytest
 
 from penna.context.session import Session
+from penna.permission import bash_policy
+from penna.permission.bash_policy import bash_outside_paths, file_targets, git_bash_path
+from penna.permission.engine import _bash_path_words, _bash_touches_config_dir
 from penna.runtime import events as ev
 from penna.runtime.loop import query
 from penna.tools import default_tools
@@ -315,6 +321,23 @@ def test_a_command_after_a_heredoc_is_still_checked_and_each_heredoc_is_decided_
     assert verdict(tmp_path, "cat <<A <<B\ncat .env\nA\ncat .env\nB", "bypassPermissions", **ENV_READ_DENY) == "allow"
 
 
+# ---- 選項的值不是檔案（審計 9）-----------------------------------------------------------------------
+
+@pytest.mark.parametrize("command", [
+    "ls | xxd -l 16", "ls | xxd -s 4 -c 8", "ls | base64 -w 0", "ls | od -N 16 -j 4 -A x", "ls | strings -n 8",
+])
+def test_an_option_value_of_a_file_reader_is_not_a_file_under_a_rule_for_all_reads(tmp_path, command):
+    assert verdict(tmp_path, command, "bypassPermissions", **{"deny": ["Read"]}) == "allow", command
+    assert verdict(tmp_path, command.replace("ls |", "ls | cat a.txt |"), "bypassPermissions",
+                   **{"deny": ["Read"]}) == "deny"
+
+
+@pytest.mark.parametrize("rule", ["Edit", "Edit(**)", "Edit(./**)"])
+def test_tee_to_the_null_device_is_not_a_write_under_a_rule_for_all_edits(tmp_path, rule):
+    assert verdict(tmp_path, "ls | tee /dev/null", "bypassPermissions", deny=[rule]) == "allow"
+    assert verdict(tmp_path, "ls | tee -a /dev/null out.txt", "bypassPermissions", deny=[rule]) == "deny"
+
+
 # ---- 沒有路徑的 Write 規則不約束 Bash（審計 10）-------------------------------------------------------
 
 @pytest.mark.parametrize("command", [
@@ -337,3 +360,126 @@ def test_a_write_rule_with_a_path_and_an_edit_rule_with_a_path_still_bind_bash(t
     for rule in ("Write(out.txt)", "Edit(out.txt)", "Write(**/out.txt)"):
         assert verdict(tmp_path, "echo hi > out.txt", "bypassPermissions", deny=[rule]) == "deny", rule
         assert verdict(tmp_path, "echo hi > other.txt", "bypassPermissions", deny=[rule]) == "allow", rule
+
+
+# ---- file_targets 讀錯的三個指令（審計 12）-------------------------------------------------------------
+
+@pytest.mark.parametrize("command, reads, writes", [
+    ("cp -t dest .env", [".env"], ["dest"]),
+    ("cp --target-directory=dest .env a", [".env", "a"], ["dest"]),
+    ("cp --target-directory dest .env", [".env"], ["dest"]),
+    ("cp -tdest .env", [".env"], ["dest"]),
+    ("cp -rt dest .env", [".env"], ["dest"]),
+    ("cp .env dest", [".env"], ["dest"]),
+    ("mv -t dest a b", ["a", "b"], ["dest", "a", "b"]),
+    ("mv --target-directory=dest a", ["a"], ["dest", "a"]),
+    ("mv a dest", ["a"], ["dest", "a"]),
+    ("sort -o out.txt in.txt", ["in.txt"], ["out.txt"]),
+    ("sort -oout.txt in.txt", ["in.txt"], ["out.txt"]),
+    ("sort --output=out.txt in.txt", ["in.txt"], ["out.txt"]),
+    ("sort --output out.txt in.txt", ["in.txt"], ["out.txt"]),
+    ("sort -k 2 -t , in.txt", ["in.txt"], []),
+    ("sed --expression='s/a/b/' .env", [".env"], []),
+    ("sed --expression 's/a/b/' .env", [".env"], []),
+    ("sed -i --expression=s/a/b/ .env", [".env"], [".env"]),
+    ("sed --file=prog.sed .env", ["prog.sed", ".env"], []),
+])
+def test_file_targets_reads_the_three_misread_file_commands_right(command, reads, writes):
+    got_reads, got_writes = file_targets(command)
+    assert sorted(got_reads) == sorted(reads) and sorted(got_writes) == sorted(writes), (command, got_reads, got_writes)
+
+
+def test_a_read_rule_sees_a_file_copied_with_a_target_directory_and_an_edit_rule_sees_a_sort_output(tmp_path):
+    assert verdict(tmp_path, "cp -t dest .env", "bypassPermissions", **ENV_READ_DENY) == "deny"
+    assert verdict(tmp_path, "cp -t .env a", "bypassPermissions", **{"deny": ["Edit(.env)"]}) == "deny"
+    assert verdict(tmp_path, "cp -t dest .env", "bypassPermissions", **{"deny": ["Edit(.env)"]}) == "allow"
+    assert verdict(tmp_path, "sort -o out.txt in.txt", "bypassPermissions", deny=["Edit(out.txt)"]) == "deny"
+    assert verdict(tmp_path, "sort -o out.txt in.txt", "bypassPermissions", deny=["Edit(in.txt)"]) == "allow"
+    assert verdict(tmp_path, "sed --expression='s/a/b/' .env", "bypassPermissions", **ENV_READ_DENY) == "deny"
+    assert verdict(tmp_path, "sed --expression='s/.env/x/' a.txt", "bypassPermissions", **ENV_READ_DENY) == "allow"
+
+
+# ---- Git Bash 的 /d/x 路徑（審計 1，只在 Windows 有意義）---------------------------------------------
+
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Git Bash 的磁碟機路徑只在 Windows 有")
+
+
+def git_bash_form(path: Path, prefix: str = "/") -> str:
+    resolved = path.resolve()
+    return prefix + resolved.drive[0].lower() + resolved.as_posix()[2:]
+
+
+@pytest.fixture
+def in_git_bash(monkeypatch):
+    monkeypatch.setattr(bash_policy, "_git_bash_active", lambda: True)
+
+
+@pytest.mark.parametrize("word, mapped", [
+    ("/d/Projects/x/README.md", "D:/Projects/x/README.md"), ("/cygdrive/d/x", "D:/x"), ("/c", "C:/"), ("/c/", "C:/"),
+    ("/C/Users", "C:/Users"), ("/cygdrive/c", "C:/"),
+    ("/dev/null", "/dev/null"), ("/tmp/x", "/tmp/x"), ("/usr/bin/cat", "/usr/bin/cat"), ("/cygdrive/x", "X:/"),
+    ("/cygdrive", "/cygdrive"), ("d/x", "d/x"), ("D:/x", "D:/x"), ("secret.txt", "secret.txt"), ("//d/x", "//d/x"),
+])
+def test_git_bash_path_maps_only_a_one_letter_drive_root(word, mapped):
+    assert git_bash_path(word) == mapped
+
+
+@windows_only
+@pytest.mark.parametrize("prefix", ["/", "/cygdrive/"])
+def test_dontask_does_not_deny_a_git_bash_path_inside_the_workspace(tmp_path, in_git_bash, prefix):
+    inside = git_bash_form(tmp_path / "README.md", prefix)
+    assert bash_outside_paths(f'cat "{inside}"', tmp_path) == []
+    assert verdict(tmp_path, f'cat "{inside}"', "dontAsk") == "allow"
+    assert verdict(tmp_path, f'cat "{inside}"', "default") == "allow"
+    assert verdict(tmp_path, f'cd "{git_bash_form(tmp_path, prefix)}" && cat README.md', "dontAsk") == "allow"
+
+
+@windows_only
+def test_a_git_bash_path_outside_the_workspace_is_still_outside(tmp_path, in_git_bash):
+    outside = git_bash_form(tmp_path.parent / "elsewhere.txt")
+    assert bash_outside_paths(f'cat "{outside}"', tmp_path) == [outside]      # 回報的是原本的寫法
+    d = check(tmp_path, f'cat "{outside}"', "dontAsk")
+    assert d.verdict == "deny" and outside in d.reason
+    assert verdict(tmp_path, f'cat "{outside}"', "default") == "ask"
+
+
+@windows_only
+def test_without_git_bash_a_slash_d_path_is_the_current_drives_d_folder_and_stays_outside(tmp_path, monkeypatch):
+    monkeypatch.setattr(bash_policy, "_git_bash_active", lambda: False)    # PowerShell 或 cmd
+    inside = git_bash_form(tmp_path / "README.md")
+    assert bash_outside_paths(f'cat "{inside}"', tmp_path) == [inside]
+    assert verdict(tmp_path, f'cat "{inside}"', "dontAsk") == "deny"
+
+
+@windows_only
+def test_a_read_or_edit_deny_rule_sees_a_git_bash_spelling_of_the_denied_file(tmp_path, in_git_bash):
+    secret = git_bash_form(tmp_path / "secrets" / "key.pem")
+    assert verdict(tmp_path, "cat secrets/key.pem", "bypassPermissions", deny=["Read(./secrets/**)"]) == "deny"
+    for command in (f'cat "{secret}"', f'head -n 3 "{secret}"', f'cat < "{secret}"'):
+        assert verdict(tmp_path, command, "bypassPermissions", deny=["Read(./secrets/**)"]) == "deny", command
+    assert verdict(tmp_path, f'echo x > "{secret}"', "bypassPermissions", deny=["Edit(./secrets/**)"]) == "deny"
+    assert verdict(tmp_path, f'cat "{git_bash_form(tmp_path / "public" / "a.txt")}"', "bypassPermissions",
+                   deny=["Read(./secrets/**)"]) == "allow"
+
+
+@windows_only
+def test_a_deny_rule_does_not_see_a_slash_d_path_when_the_shell_is_not_git_bash(tmp_path, monkeypatch):
+    monkeypatch.setattr(bash_policy, "_git_bash_active", lambda: False)
+    secret = git_bash_form(tmp_path / "secrets" / "key.pem")
+    assert verdict(tmp_path, f'cat "{secret}"', "bypassPermissions", deny=["Read(./secrets/**)"]) == "allow"
+
+
+def test_the_config_folder_guard_also_looks_at_the_drive_spelling_of_a_cygdrive_path():
+    assert "C:/Users/me/.penna/x" in _bash_path_words("cat /cygdrive/c/Users/me/.penna/x")
+    assert "C:/Users/me/.penna/x" in _bash_path_words("cat /c/Users/me/.penna/x")
+    assert _bash_path_words("cat /usr/x") == ("cat", "/usr/x")
+
+
+@windows_only
+def test_the_config_folder_guard_catches_a_cygdrive_path_into_a_penna_home_outside_the_workspace(tmp_path, monkeypatch):
+    home = tmp_path / "penna-home"
+    monkeypatch.setenv("PENNA_HOME", str(home))
+    workdir = tmp_path / "work"
+    for prefix in ("/", "/cygdrive/"):
+        assert _bash_touches_config_dir(f'cat "{git_bash_form(home, prefix)}/settings.json"', workdir, Path.resolve)
+    assert not _bash_touches_config_dir(f'cat "{git_bash_form(tmp_path / "other", "/cygdrive/")}/x"', workdir, Path.resolve)
