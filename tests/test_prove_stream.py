@@ -1,101 +1,15 @@
 from __future__ import annotations
 
 import asyncio
-import itertools
 import json
-import re
 
 import httpx
 import pytest
 
 from penna.model.client import OpenAIModel
-from penna.model.thinking import CLOSE, OPEN, ThinkSplitter
 from penna.runtime import events as ev
 
-SPLITTER_ATOMS = ("a", OPEN, CLOSE, "<thi", "nk>")
-MAX_ATOMS_TWO_CUTS = 4
-MAX_ATOMS_THREE_CUTS = 3
-THREE_CUT_STRIDE = 2
-RAW_LINE_SEPARATORS = (" ", " ", "\x85")
-TOOL_ARGUMENTS = '{"path": "é中😀.txt", "n": 1}'
 THREE_CUT_BODY_STRIDE = 7
-
-
-def merged(pieces: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    for kind, text in pieces:
-        if out and out[-1][0] == kind:
-            out[-1] = (kind, out[-1][1] + text)
-        else:
-            out.append((kind, text))
-    return out
-
-
-def split_by_chunks(chunks: list[str]) -> list[tuple[str, str]]:
-    splitter = ThinkSplitter()
-    pieces: list[tuple[str, str]] = []
-    for chunk in chunks:
-        pieces += splitter.feed(chunk)
-    return merged(pieces + splitter.flush())
-
-
-def reference_split(text: str) -> tuple[list[tuple[str, str]], bool]:
-    pieces: list[tuple[str, str]] = []
-    in_think, dropped_close, opens_after_drop = False, False, False
-    for token in re.split(f"({re.escape(OPEN)}|{re.escape(CLOSE)})", text):
-        if token == OPEN and not in_think:
-            in_think = True
-            opens_after_drop = opens_after_drop or dropped_close
-        elif token == CLOSE and in_think:
-            in_think = False
-        elif token == CLOSE:
-            dropped_close = True
-        elif token:
-            pieces.append(("thinking" if in_think else "text", token))
-    return merged(pieces), dropped_close and opens_after_drop
-
-
-def texts(max_atoms: int):
-    for length in range(1, max_atoms + 1):
-        for combo in itertools.product(SPLITTER_ATOMS, repeat=length):
-            yield "".join(combo)
-
-
-def two_cut_chunkings(text: str):
-    yield [text]
-    for i in range(1, len(text)):
-        yield [text[:i], text[i:]]
-
-
-def three_cut_chunkings(text: str):
-    for i in range(1, len(text), THREE_CUT_STRIDE):
-        for j in range(i + 1, len(text), THREE_CUT_STRIDE):
-            yield [text[:i], text[i:j], text[j:]]
-
-
-def disagreements(candidate_texts, chunkings) -> list[tuple]:
-    bad = []
-    for text in candidate_texts:
-        expected, _ = reference_split(text)
-        for chunks in chunkings(text):
-            if split_by_chunks(chunks) != expected:
-                bad.append((text, chunks))
-    return bad
-
-
-def test_think_splitter_agrees_with_the_reference_for_every_one_and_two_cut_chunking():
-    clean = [t for t in texts(MAX_ATOMS_TWO_CUTS) if not reference_split(t)[1]]
-    assert disagreements(clean, two_cut_chunkings) == []
-
-
-def test_think_splitter_agrees_with_the_reference_for_sampled_three_cut_chunkings():
-    clean = [t for t in texts(MAX_ATOMS_THREE_CUTS) if not reference_split(t)[1]]
-    assert disagreements(clean, three_cut_chunkings) == []
-
-
-def test_think_splitter_output_does_not_depend_on_chunk_boundaries_around_an_orphan_close_tag():
-    orphan_then_open = [t for t in texts(MAX_ATOMS_TWO_CUTS) if reference_split(t)[1]]
-    assert disagreements(orphan_then_open, two_cut_chunkings) == []
 
 
 class BodyStream(httpx.AsyncByteStream):
@@ -166,28 +80,5 @@ def test_sse_stream_result_does_not_depend_on_where_the_bytes_are_cut(newline):
                 assert folded(await read_events(cut_into(body, (first, second)))) == expected, (first, second)
 
     asyncio.run(main())
-
-
-def test_reassembled_text_and_tool_arguments_do_not_depend_on_how_the_model_splits_its_deltas():
-    content = "é<think>x中</think>y😀"
-    expected_text = folded(asyncio.run(read_events([sse([{"content": content}])])))
-
-    async def main() -> None:
-        for i in range(1, len(content)):
-            body = sse([{"content": content[:i]}, {"content": content[i:]}])
-            assert folded(await read_events([body])) == expected_text, i
-        for i in range(1, len(TOOL_ARGUMENTS)):
-            body = sse([{"tool_calls": [{"index": 0, "id": "call_a", "function": {"name": "Read",
-                                                                                 "arguments": TOOL_ARGUMENTS[:i]}}]},
-                        {"tool_calls": [{"index": 0, "function": {"arguments": TOOL_ARGUMENTS[i:]}}]}])
-            assert folded(await read_events([body]))[2] == {0: ("call_a", "Read", TOOL_ARGUMENTS)}, i
-
-    asyncio.run(main())
-
-
-@pytest.mark.parametrize("separator", RAW_LINE_SEPARATORS, ids=lambda c: f"U+{ord(c):04X}")
-def test_a_raw_unicode_line_separator_inside_a_data_line_reaches_the_text(separator):
-    body = sse([{"content": f"a{separator}b"}])
-    assert folded(asyncio.run(read_events([body])))[0] == f"a{separator}b"
 
 

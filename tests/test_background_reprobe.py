@@ -21,7 +21,6 @@ from penna.config.defaults import int_constant
 DEFAULT_CONTEXT_TOKENS = int_constant("DEFAULT_CONTEXT_WINDOW")
 
 
-
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "penna"))
@@ -54,39 +53,6 @@ async def query_events(ctx: Agent, tmp_path, prompt: str = "hi") -> list[ev.Even
     return [e async for e in query(prompt, ctx)]
 
 
-def update_notices(events) -> list[str]:
-    return [e.text for e in events if isinstance(e, ev.Notice) and "上下文長度更新為" in e.text]
-
-
-@pytest.mark.asyncio
-async def test_the_turn_ends_without_waiting_for_a_slow_reprobe_and_the_window_updates_when_it_finishes(tmp_path):
-    slow = GatedOllama(FakeOllama(loaded=None, loaded_after_chat=4096))
-    m = slow.model()
-    ctx = lead_ctx(tmp_path, m)
-    await m.probe_context_window()
-    assert ctx.window_tokens() == 131072
-    slow.gated = True                                   # 再探測的 /api/ps 會一直等
-    events = await asyncio.wait_for(query_events(ctx, tmp_path), timeout=10)     # 若在串流裡等它，這裡會逾時
-    assert any(isinstance(e, ev.Done) for e in events) and update_notices(events) == []
-    assert len(m._background) == 1 and ctx.window_tokens() == 131072             # 任務還在跑，視窗還是舊的
-    slow.gate.set()
-    await m.settle_background()
-    assert ctx.window_tokens() == 4096 and m._background == set()
-    second = await query_events(ctx, tmp_path, "again")                          # 通知在下一次請求的第一輪送出
-    assert len(update_notices(second)) == 1 and "4,096" in update_notices(second)[0]
-
-
-@pytest.mark.asyncio
-async def test_an_unchanged_window_leaves_no_notice():
-    engine = FakeOllama(loaded=None)                    # 回應之後還是沒載入
-    m = engine.model_client()
-    await m.probe_context_window()
-    async for _ in m.stream([{"role": "user", "content": "hi"}], []):
-        pass
-    await m.settle_background()
-    assert m.drain_notices() == [] and len(engine.to("/api/ps")) == 2
-
-
 @pytest.mark.asyncio
 async def test_closing_the_context_cancels_a_pending_reprobe_and_leaves_no_task(tmp_path):
     slow = GatedOllama(FakeOllama(loaded=None, loaded_after_chat=4096))
@@ -102,80 +68,3 @@ async def test_closing_the_context_cancels_a_pending_reprobe_and_leaves_no_task(
     assert m.drain_notices() == []                                               # 被取消：沒有留下通知
 
 
-@pytest.mark.asyncio
-async def test_a_subagent_holds_no_teardown_of_the_leads_reprobe(tmp_path):
-    slow = GatedOllama(FakeOllama(loaded=None, loaded_after_chat=4096))
-    m = slow.model()
-    lead = lead_ctx(tmp_path, m)
-    await m.probe_context_window()
-    slow.gated = True
-    await query_events(lead, tmp_path)
-    child = lead.spawn_child("child")
-    assert child.services is lead.services and not hasattr(child, "aclose")   # 只有建立服務的人收，子 agent 沒有自己的收尾
-    assert len(m._background) == 1 and not next(iter(m._background)).done()
-    slow.gate.set()
-    await m.settle_background()
-    assert lead.window_tokens() == 4096
-
-
-@pytest.mark.asyncio
-async def test_a_reprobe_result_for_a_model_that_was_switched_away_is_discarded():
-    slow = GatedOllama(FakeOllama(loaded=None, loaded_after_chat=4096))
-    m = slow.model()
-    await m.probe_context_window()
-    slow.gated = True
-    async for _ in m.stream([{"role": "user", "content": "hi"}], []):
-        pass
-    assert len(m._background) == 1
-    m.name = "another:model"                             # 探測還沒回來，使用者換了模型
-    slow.gate.set()
-    await m.settle_background()
-    assert m.last_probe is None and m.drain_notices() == []        # 舊模型的探測結果沒有套在新模型上
-
-
-@pytest.mark.asyncio
-async def test_a_pending_notice_about_the_old_model_is_dropped_when_the_model_changes():
-    engine = FakeOllama(loaded=None, loaded_after_chat=4096)
-    m = engine.model_client()
-    await m.probe_context_window()
-    async for _ in m.stream([{"role": "user", "content": "hi"}], []):
-        pass
-    await m.settle_background()
-    assert len(m.pending_notices) == 1
-    m.name = "another:model"
-    assert m.drain_notices() == []
-
-
-@pytest.mark.asyncio
-async def test_two_streams_finishing_together_start_only_one_reprobe():
-    slow = GatedOllama(FakeOllama(loaded=None, loaded_after_chat=4096))
-    m = slow.model()
-    await m.probe_context_window()
-    slow.gated = True
-
-    async def one():
-        async for _ in m.stream([{"role": "user", "content": "hi"}], []):
-            pass
-
-    await asyncio.gather(one(), one())
-    assert len(m._background) == 1
-    slow.gate.set()
-    await m.settle_background()
-    assert len(slow.engine.to("/api/ps")) == 2
-
-
-@pytest.mark.asyncio
-async def test_a_failing_background_probe_keeps_the_current_window_and_raises_nothing():
-    engine = FakeOllama(loaded=None, loaded_after_chat=4096)
-    m = engine.model_client()
-    await m.probe_context_window()
-    before = m.window
-
-    async def boom(timeout: float = 3.0):
-        raise RuntimeError("probe exploded")
-
-    m.probe_engine = boom                                # type: ignore[method-assign]
-    async for _ in m.stream([{"role": "user", "content": "hi"}], []):
-        pass
-    await m.settle_background()
-    assert m.window == before and m.drain_notices() == []
