@@ -653,6 +653,8 @@ class StreamingToolExecutor:
                     is_error=result.is_error,
                     mutates=changed_state,
                 )
+                if (nudge := self.loop_guard.take_nudge()) is not None:
+                    result.content = f"{result.content}\n\n{nudge}"
         if (asked := self.registry.get(c.name)) is not None and asked.needs_user and not result.is_error:
             self.breaker.forget_denials()
         async for e in self._post(c):

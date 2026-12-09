@@ -361,3 +361,45 @@ async def test_single_turn_clear_then_summary_escalation_counts_as_one_compactio
     _ = [e async for e in runner._run_compaction()]
     assert runner.loop_guard._compactions_without_mutation == 1
     assert runner.loop_guard._consecutive_compactions_without_progress == 1
+
+
+def test_bash_no_progress_streak_nudges_once_and_resets_on_an_edit():
+    from penna.runtime.loop_guard import LoopGuard
+    guard = LoopGuard(bash_no_progress=8)
+    nudges = []
+    for i in range(20):   # varied commands: the identical-repeat check never fires
+        guard.record_call("Bash", {"command": f"pytest -k case{i}"}, f"out {i}", mutates=True)
+        nudges.append(guard.take_nudge())
+    assert [i for i, n in enumerate(nudges) if n] == [7]          # exactly one nudge, at the 8th call
+    assert "ask the user" in nudges[7] and "8 Bash" in nudges[7]
+    guard.record_call("Edit", {"file_path": "a.py"}, "ok", mutates=True)       # a successful edit resets the streak
+    got = []
+    for i in range(8):
+        guard.record_call("Bash", {"command": f"echo {i}"}, "x", mutates=True)
+        got.append(guard.take_nudge())
+    assert [i for i, n in enumerate(got) if n] == [7]
+
+
+def test_bash_streak_ignores_reads_and_failed_edits_but_counts_failed_bash():
+    from penna.runtime.loop_guard import LoopGuard
+    guard = LoopGuard(bash_no_progress=3)
+    guard.record_call("Bash", {"command": "a"}, "1", is_error=True)
+    guard.record_call("Read", {"file_path": "x"}, "r")
+    guard.record_call("Edit", {"file_path": "x"}, "denied", is_error=True, mutates=True)   # failed edit: no reset
+    guard.record_call("Bash", {"command": "b"}, "2")
+    assert guard.take_nudge() is None
+    guard.record_call("Bash", {"command": "c"}, "3")
+    assert guard.take_nudge() is not None
+
+
+@pytest.mark.asyncio
+async def test_the_nudge_reaches_the_model_in_the_tool_result(tmp_path):
+    from .agent_factory import make_agent
+    from .fake import FakeModel, call, text
+    from penna.runtime import events as ev
+    from penna.runtime.loop import query
+    turns = [call("Bash", {"command": f"echo step{i}"}, id_=f"c{i}") for i in range(9)] + [text("done")]
+    agent = make_agent(tmp_path, FakeModel(*turns), max_turns=30)
+    results = [e async for e in query("go", agent) if isinstance(e, ev.ToolResult)]
+    nudged = [i for i, r in enumerate(results) if "loop-guard-nudge" in r.content]
+    assert nudged == [7]

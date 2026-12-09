@@ -81,12 +81,14 @@ class LoopGuard:
         cache_summary_chars: int | None = None,
         max_loop_intercepts: int | None = None,
         max_compactions_without_mutation: int | None = None,
+        bash_no_progress: int | None = None,
     ) -> None:
         self.window_size = max(1, int(int_constant("LOOP_GUARD_WINDOW_SIZE") if window_size is None else window_size))
         self._limits = {"max_identical_calls": max_identical_calls,
                         "max_compactions_without_progress": max_compactions_without_progress,
                         "cache_summary_chars": cache_summary_chars, "max_loop_intercepts": max_loop_intercepts,
-                        "max_compactions_without_mutation": max_compactions_without_mutation}
+                        "max_compactions_without_mutation": max_compactions_without_mutation,
+                        "bash_no_progress": bash_no_progress}
         self._window: deque[ToolCallFingerprint] = deque(maxlen=self.window_size)
         self._seen_fingerprints: set[tuple[str, str, str]] = set()
         self._step: int = 0
@@ -95,6 +97,8 @@ class LoopGuard:
         self._consecutive_compactions_without_progress: int = 0
         self._compactions_without_mutation: int = 0
         self._consecutive_intercepts: int = 0
+        self._bash_since_edit: int = 0
+        self._nudge_pending: str | None = None
 
     def _limit(self, key: str, constant_name: str, floor: int) -> int:
         """Explicit constructor value if one was given, else the live Operational Constant."""
@@ -194,6 +198,7 @@ class LoopGuard:
         count as progress. A mutating call counts as progress only when its (args, output) pair is new.
         """
         self._step += 1
+        self._track_bash_streak(tool_name, is_error=is_error, mutates=mutates)
         if is_error:
             return
         norm = self.normalize_args(args)
@@ -233,6 +238,31 @@ class LoopGuard:
                 target_path=target_path,
             )
         )
+
+    def _track_bash_streak(self, tool_name: str, *, is_error: bool, mutates: bool) -> None:
+        """Count Bash calls since the last successful file edit; at the limit queue one nudge (never blocks a call).
+
+        Near-identical commands (a tweaked flag, a new sleep) slip past the identical-repeat check, so this counts calls,
+        not fingerprints. Only a successful mutating non-Bash tool (Edit, Write, ...) resets the streak.
+        """
+        if tool_name == "Bash":
+            self._bash_since_edit += 1
+            limit = int(int_constant("BASH_NO_PROGRESS_STREAK") if self._limits.get("bash_no_progress") is None
+                        else self._limits["bash_no_progress"])
+            if self._bash_since_edit == limit:
+                self._nudge_pending = (
+                    "<loop-guard-nudge>\n"
+                    f"You have run {limit} Bash commands in a row without a successful file edit. The approach may not be "
+                    "working: stop varying the same command. Change approach (read the code or the error again, try a "
+                    "different tool), or ask the user for help.\n</loop-guard-nudge>")
+        elif mutates and not is_error:
+            self._bash_since_edit = 0
+            self._nudge_pending = None
+
+    def take_nudge(self) -> str | None:
+        """The pending no-progress nudge, once; None when there is none."""
+        nudge, self._nudge_pending = self._nudge_pending, None
+        return nudge
 
     def _invalidate_on_mutation(self, tool_name: str, target_path: str) -> None:
         """Drop fingerprints whose cached output the mutation may have made stale.
@@ -314,5 +344,6 @@ class LoopGuard:
         self._consecutive_intercepts = 0
         self._consecutive_compactions_without_progress = 0
         self._compactions_without_mutation = 0
+        self._bash_since_edit = 0
         self._novel_calls_since_compaction = 0
         self._progress_since_compaction = True
