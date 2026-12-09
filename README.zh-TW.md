@@ -166,12 +166,13 @@ Windows 上也可以執行 repo 根目錄的 `install.bat`：它用 uv 建置 wh
 
 ### 設定來源與優先順序
 
-每個設定都依同一個順序決定，由低到高：內建預設值、套件內附的 `.env`、`~/.penna/.env`、使用者設定檔 `~/.penna/settings.json`、專案的 `.penna/settings.json`、專案的 `.env`、`.penna/settings.local.json`、真實的環境變數、命令列旗標。`/config get <名稱>` 會顯示目前生效的值、它來自哪一層，以及被它蓋過的值。
+每個設定都依同一個順序決定，由低到高：內建預設值、套件內附的 `.env`、使用者設定檔裡 penna 自動產生的預設值、`~/.penna/.env`、使用者設定檔 `~/.penna/settings.json`（你自己設的值）、專案的 `.penna/settings.json`、專案的 `.env`、`.penna/settings.local.json`、真實的環境變數、命令列旗標。`/config get <名稱>` 會顯示目前生效的值、它來自哪一層，以及被它蓋過的值。
 
 - 使用者設定檔列出每個設定與可調常數。`~/.penna/settings.baseline.json` 記下哪些值是 penna 自動寫的；之後的版本改了預設值，你沒動過的值會跟著更新，你自己設的值不動。
 - 手動改檔後用 `/config reload` 重新讀取，不必重啟；`/config reset <名稱>` 還原成內建預設值。
 - `/settings` 面板的第五個分頁「常數」列出每個常數的值、來源、預設值與範圍。`/` 篩選，`s` 切換要寫入的檔案，Enter 修改，`r` 還原。啟動時就決定大小的常數（標示「重啟」）要下次啟動才生效。
-- 注意：使用者設定檔的順位高於 `~/.penna/.env`。端點與模型請改在 `settings.json` 設定，`.env` 只放金鑰。
+- 注意：使用者設定檔裡你自己設的值，順位高於 `~/.penna/.env`；penna 自動寫的預設值（`/config get` 標成「user（自動產生）」）順位低於 `~/.penna/.env`、高於套件內附的 `.env`，所以你在 `~/.penna/.env` 手動加的行會生效。`/config set` 與 `/config reset` 預設寫使用者設定檔，要寫專案檔加 `--scope local` 或 `--scope project`。
+- `/config reload` 不套用標示「重啟」的常數，只列出它們，下次啟動才生效。`.env` 不是 UTF-8 時，啟動會略過那個檔並警告。
 
 ### 上下文壓縮策略
 
