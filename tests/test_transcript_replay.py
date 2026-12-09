@@ -59,6 +59,14 @@ def parse_replay(text: str) -> list[tuple]:
     return [norm(line) for line in lines[:-1]]
 
 
+def without_notice(t: Transcript, replayed: list[tuple]) -> list[tuple]:
+    """裁掉舊行時，重印的最前面多一行「已略過前 N 行」：先確認它在、再拿掉，剩下的才和畫面上的行比。"""
+    if not t.dropped:
+        return replayed
+    assert "".join(part for _, part in replayed[0]) == f"… 已略過前 {t.dropped} 行"
+    return replayed[1:]
+
+
 def fill(writes: list[str], max_lines: int = 1000) -> Transcript:
     t = Transcript(max_lines=max_lines, width=20, height=5)
     for w in writes:
@@ -87,7 +95,7 @@ def test_replay_equals_the_logical_lines(writes, max_lines):
     t = fill(writes, max_lines)
     want = oracle(writes, max_lines)
     assert [norm(line) for line in t.logical_lines()] == want       # 逐行解析和整次解析在畫面上沒有差別
-    assert parse_replay(t.replay_text()) == want                    # 重印的每一行等於畫面上的那一行，樣式也不漏到別行
+    assert without_notice(t, parse_replay(t.replay_text())) == want     # 重印的每一行等於畫面上的那一行，樣式也不漏到別行
 
 
 JUNK = st.sampled_from(["\x1b", "[", "0", "1", ";", "m", "C", "\n", "a", " ", "?", "3", "8", "\x1b[", "\x1b]", "\x07", "\\"])
@@ -100,7 +108,7 @@ def test_junk_input_keeps_the_same_lines_and_replays_only_safe_bytes(writes, max
     t = fill(writes, max_lines)
     assert [norm(line) for line in t.logical_lines()] == oracle(writes, max_lines)
     text = t.replay_text()
-    assert text.count("\r\n") == len(t.logical_lines()) and text.count("\n") == text.count("\r\n")
+    assert text.count("\r\n") == len(t.logical_lines()) + (1 if t.dropped else 0) and text.count("\n") == text.count("\r\n")
     assert "\x1b" not in re.sub(r"\x1b\[[0-9;]*m|\x1b\]8;[^\x07\x1b]*\x1b\\", "", text), "只留 SGR 與完整的 OSC 8"
     assert not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f-\x9f]", text)
 
@@ -122,7 +130,7 @@ def test_a_style_open_across_newlines_inside_one_write_carries_to_each_line():
 def test_a_kept_line_whose_style_was_opened_on_a_trimmed_line_keeps_its_style():
     t = fill(["\x1b[1;31mfirst\nsecond\nthird\n"], max_lines=2)
     assert [norm(line) for line in t.logical_lines()] == [(("ansired bold", "second"),), (("ansired bold", "third"),)]
-    assert parse_replay(t.replay_text()) == [(("ansired bold", "second"),), (("ansired bold", "third"),)]
+    assert without_notice(t, parse_replay(t.replay_text())) == [(("ansired bold", "second"),), (("ansired bold", "third"),)]
 
 
 def test_each_write_starts_from_a_clean_style_like_the_screen_does():

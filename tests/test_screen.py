@@ -492,3 +492,18 @@ def test_wants_fullscreen_is_default_on_a_terminal(monkeypatch):
     assert full() and not full("--no-tui")
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False, raising=False)
     assert not full() and not full("--tui")
+
+
+@pytest.mark.asyncio
+async def test_the_scrollback_shows_how_many_lines_were_skipped_when_scrolled_to_the_top(tmp_path):
+    from .test_screen_queue import rendered_rows
+
+    async with Harness(tmp_path) as h:
+        h.screen.transcript.max_lines = 60                 # 比視窗高，才有往上捲的空間
+        h.screen.write("".join(f"n{i}\n" for i in range(100)))
+        await until(lambda: h.screen._last_frame > 0)
+        assert "已略過前" not in "\n".join(rendered_rows(h))                 # 在底部沒有
+        h.screen.transcript.scroll_to_top()
+        h.screen.app.invalidate()
+        await until(lambda: "… 已略過前 40 行" in "\n".join(rendered_rows(h)))
+        assert "n40" in "\n".join(rendered_rows(h))

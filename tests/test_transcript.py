@@ -557,3 +557,33 @@ def test_scroll_does_nothing_on_an_empty_transcript(n):
     t = Transcript(width=10, height=3)
     t.scroll(n), t.scroll(-n), t.scroll_to_top()
     assert t.at_bottom() and t.view() == [] and t.position() == (0, 0)
+
+
+# ---- 7. 裁掉的行不會悄悄消失：最上面與離開時的重印各有一行「已略過前 N 行」 ----
+
+def test_a_trimmed_transcript_says_how_many_lines_it_skipped_at_the_top_of_the_scrollback():
+    t = Transcript(max_lines=3, width=20, height=2)
+    numbered(t, 10)                                              # 留 8、9、10，裁掉 7 行
+    assert plain(t.with_dropped_notice(t.view())) == ["9", "10"]    # 在底部看不到說明，畫面照舊
+    t.scroll_to_top()
+    assert plain(t.with_dropped_notice(t.view())) == ["… 已略過前 7 行", "8"]
+    assert plain(t.logical_lines()) == ["8", "9", "10"]         # 說明不佔 max_lines
+    t.write("11\n")
+    t.scroll_to_top()
+    assert plain(t.with_dropped_notice(t.view()))[0] == "… 已略過前 8 行"
+
+
+def test_nothing_is_added_when_no_line_was_trimmed():
+    t = Transcript(max_lines=10, width=20, height=2)
+    numbered(t, 5)
+    t.scroll_to_top()
+    assert plain(t.with_dropped_notice(t.view())) == ["1", "2"]
+
+
+def test_the_exit_replay_starts_with_the_skipped_line_count_only_when_lines_were_trimmed():
+    t = Transcript(max_lines=3, width=20, height=3)
+    numbered(t, 3)
+    assert t.replay_text().splitlines() == ["1", "2", "3"]
+    numbered(t, 7)
+    lines = t.replay_text().splitlines()
+    assert "… 已略過前 7 行" in lines[0] and lines[1:] == ["5", "6", "7"]

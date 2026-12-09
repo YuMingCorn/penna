@@ -187,6 +187,7 @@ class Transcript:
         self.open_rows: list[Fragments] = [[]]
         self.open_width = self.width
         self.base = 0
+        self.dropped = 0            # 超過 max_lines 被裁掉的行數：捲到最上面與離開時重印的最前面各有一行「已略過前 N 行」
         self.anchor: tuple[int, int] | None = None
         self.blocks: dict[str, tuple[int, int]] = {}
 
@@ -224,6 +225,7 @@ class Transcript:
             del self.raws[:extra]
             del self.wraps[:extra]
             self.base += extra
+            self.dropped += extra
             if self.anchor is not None and self.anchor[0] < self.base:
                 self.anchor = (self.base, 0)
                 self._settle()
@@ -386,6 +388,15 @@ class Transcript:
         self._settle()
         return self.anchor is None
 
+    def _dropped_raw(self) -> str:
+        return f"\x1b[2m… 已略過前 {self.dropped} 行\x1b[0m"
+
+    def with_dropped_notice(self, rows: list[Fragments]) -> list[Fragments]:
+        """view() 捲到最上面（最舊保留的那一行）時，在頂端放一列「已略過前 N 行」，其餘列往下擠、總列數不變。"""
+        if not self.dropped or self.height < 2 or self.anchor is None or self._settle() != (0, 0):
+            return rows
+        return [ansi_fragments(self._dropped_raw()), *rows[:self.height - 1]]
+
     def position(self) -> tuple[int, int]:
         total = self._count()
         if not total:
@@ -431,7 +442,7 @@ class Transcript:
 
     def replay_text(self) -> str:
         raws = self.raws + ["".join(self.open_raw)] if self.open else self.raws
-        return replay_text(raws)
+        return replay_text([self._dropped_raw(), *raws] if self.dropped else raws)
 
 
 class TranscriptSink:
@@ -474,7 +485,7 @@ class _OutputControl(UIControl):
                              cursor_position=cursor)
         self.has_caret = False
         self.screen.resize(width, height)
-        rows = self.screen.transcript.view()
+        rows = self.screen.transcript.with_dropped_notice(self.screen.transcript.view())
         return UIContent(get_line=lambda i: rows[i] if i < len(rows) else [], line_count=max(1, len(rows)))
 
     def mouse_handler(self, mouse_event):
