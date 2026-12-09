@@ -1035,7 +1035,7 @@ def recall_violations(tmp_path: Path) -> tuple[list[str], int, int]:
                         main = out if note is None else out[:note.start()] + out[note.end():]
                         if len(main) > cap:
                             bad.append(f"pad={pad} cap={cap} bodies={combo}: block is {len(main)} characters")
-                        shown = [f'<memory scope="private" name="t{i}"' in main for i in range(n)]
+                        shown = [f'<memory scope="project" ownership="private" name="t{i}"' in main for i in range(n)]
                         for i in range(n):
                             if not (shown[i] or (note is not None and f"- t{i}: " in note.group(0))):
                                 bad.append(f"cap={cap} bodies={combo}: memory {i} is neither shown nor listed")
