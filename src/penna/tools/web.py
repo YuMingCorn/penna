@@ -8,7 +8,8 @@ from .. import __version__
 from ..config.defaults import int_constant
 from .base import Tool, ToolContext, ToolOutput, obj, truncate
 
-SKIP = {"script", "style", "noscript", "svg", "head"}
+SKIP = {"script", "style", "noscript", "svg"}
+HEAD_TAGS = {"html", "head", "title", "meta", "link", "base", "style", "script", "noscript", "template"}
 BLOCK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "pre"}
 
 
@@ -17,19 +18,26 @@ class _Text(HTMLParser):
         super().__init__()
         self.parts: list[str] = []
         self._skip = 0
+        self._in_head = False
 
     def handle_starttag(self, tag, attrs):
+        if tag == "head":
+            self._in_head = True
+        elif self._in_head and tag not in HEAD_TAGS:
+            self._in_head = False      # HTML5 可以省略 </head>：第一個 body 內容的標籤（含 <body>）就結束 <head>
         if tag in SKIP:
             self._skip += 1
         elif tag in BLOCK:
             self.parts.append("\n")
 
     def handle_endtag(self, tag):
-        if tag in SKIP and self._skip:
+        if tag == "head":
+            self._in_head = False
+        elif tag in SKIP and self._skip:
             self._skip -= 1
 
     def handle_data(self, data):
-        if not self._skip:
+        if not self._skip and not self._in_head:
             self.parts.append(data)
 
 
