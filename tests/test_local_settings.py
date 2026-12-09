@@ -45,6 +45,42 @@ def test_load_settings_parses_local_ip_port_and_api_key(tmp_path):
     assert s.model.context_tokens == 131072
 
 
+def _settings_with_model(tmp_path, block: dict):
+    work = tmp_path / "repo"
+    (work / ".penna").mkdir(parents=True)
+    (work / ".penna" / "settings.local.json").write_text(json.dumps({"model": block}), encoding="utf-8")
+    return load_settings(work, home=tmp_path / "home")
+
+
+@pytest.mark.parametrize("base_url, expected", [
+    ("http://192.0.2.10", "http://192.0.2.10:8080/v1"),
+    ("https://llm.example.com/v1", "https://llm.example.com:8080/v1"),
+    ("http://[::1]", "http://[::1]:8080/v1"),
+    ("http://user:pw@192.0.2.10", "http://user:pw@192.0.2.10:8080/v1"),
+    ("192.0.2.10/openai", "http://192.0.2.10:8080/openai"),
+])
+def test_a_port_is_applied_to_a_base_url_that_has_none(tmp_path, base_url, expected):
+    s = _settings_with_model(tmp_path, {"base_url": base_url, "port": 8080})
+    assert s.model.base_url == expected and not s.errors
+
+
+def test_a_port_that_agrees_with_the_one_in_base_url_is_fine(tmp_path):
+    s = _settings_with_model(tmp_path, {"base_url": "http://192.0.2.10:8080", "port": "8080"})
+    assert s.model.base_url == "http://192.0.2.10:8080/v1" and not s.errors
+
+
+def test_a_port_that_is_not_a_number_is_a_settings_error_and_the_url_is_unchanged(tmp_path):
+    s = _settings_with_model(tmp_path, {"base_url": "http://192.0.2.10", "port": "eighty"})
+    assert s.model.base_url == "http://192.0.2.10/v1" and len(s.errors) == 1 and "eighty" in s.errors[0]
+
+
+@pytest.mark.parametrize("base_url", ["http://192.0.2.10:9000", "192.0.2.10:9000"])
+def test_a_port_that_differs_from_the_one_in_base_url_is_a_settings_error_and_the_url_wins(tmp_path, base_url):
+    s = _settings_with_model(tmp_path, {"base_url": base_url, "port": 8080})
+    assert s.model.base_url == "http://192.0.2.10:9000/v1"
+    assert len(s.errors) == 1 and "8080" in s.errors[0] and "9000" in s.errors[0] and "port" in s.errors[0]
+
+
 def test_save_local_model_settings_preserves_permissions(tmp_path):
     path = local_settings_path(tmp_path)
     path.parent.mkdir(parents=True)

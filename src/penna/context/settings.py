@@ -124,15 +124,28 @@ def _read_config_block(s: Settings, block: Any, path: Path, scope: str) -> None:
             s.layers.setdefault(scope, {})[key] = s.config[key]
 
 
-def _endpoint_from_dict(d: dict[str, Any]) -> str:
+def _endpoint_from_dict(d: dict[str, Any], problems: list[str]) -> str:
+    """The endpoint a settings block names. A separate `port` goes into a URL that has none; one that disagrees with
+    the port in the URL is a problem (added to `problems`) and the URL's port wins."""
+    from urllib.parse import urlsplit
+
     from ..context.config import normalize_base_url
 
     raw = str(d.get("base_url") or d.get("baseUrl") or d.get("url") or d.get("ip") or d.get("host") or "").strip()
     if not raw:
         return ""
     port = d.get("port")
-    if port and "://" not in raw and ":" not in raw.split("/")[0]:
-        raw = f"{raw}:{port}"
+    if port:
+        parts = urlsplit(raw if "://" in raw else f"http://{raw}")
+        try:
+            want, have = int(str(port).strip()), parts.port
+        except ValueError:
+            problems.append(f"port {port!r} 或 base_url 裡的埠不是有效的埠號，port 已忽略")
+        else:
+            if have is None:
+                raw = parts._replace(netloc=f"{parts.netloc.rstrip(':')}:{want}").geturl()
+            elif have != want:
+                problems.append(f"port {want} 與 base_url 裡的埠 {have} 不一致，採用 base_url 裡的 {have}")
     return normalize_base_url(raw)
 
 
@@ -228,7 +241,9 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
     raw_model = data.get("model")
     model_block = raw_model if isinstance(raw_model, dict) else {}
     for src in (data, model_block):
-        ep = _endpoint_from_dict(src)
+        problems: list[str] = []
+        ep = _endpoint_from_dict(src, problems)
+        s.errors.extend(f"{path}: {m}" for m in problems)
         if ep:
             _set_model_field(s, "base_url", ep, scope)
         api_key = str(src.get("api_key") or src.get("apiKey") or "").strip()
