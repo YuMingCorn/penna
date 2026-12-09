@@ -16,9 +16,11 @@ DEFAULT_HISTORY_SIZE = 100
 TRIM_SLACK = 20
 _O_BINARY = getattr(os, "O_BINARY", 0)
 
+_SCOPE_FLAG = r"(?:--scope(?:=|\s+)\S+\s+)*"      # 範圍旗標可以排在鍵名前面
+
 SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^\s*/(?:settings|config)\s+(?:api[-_]?key|key)\b", re.IGNORECASE),
-    re.compile(r"^\s*/(?:settings|config)\s+set\s+\S*(?:key|token|secret)", re.IGNORECASE),
+    re.compile(rf"^\s*/(?:settings|config)\s+{_SCOPE_FLAG}(?:api[-_]?key|key)\b", re.IGNORECASE),
+    re.compile(rf"^\s*/(?:settings|config)\s+set\s+{_SCOPE_FLAG}\S*(?:key|token|secret)", re.IGNORECASE),
     re.compile(r"^\s*/model\s+add\b.*\s--api-key(?:[=\s]|$)", re.IGNORECASE),
     re.compile(r"(?<![\w-])sk-[A-Za-z0-9_-]{16,}"),
     re.compile(r"(?<![\w-])gsk_[A-Za-z0-9]{16,}"),

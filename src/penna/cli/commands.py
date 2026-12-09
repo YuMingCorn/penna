@@ -13,7 +13,7 @@ from rich.console import Console, Group
 from rich.text import Text
 
 from ..config.defaults import CONSTANTS, Constant, GROUPS, constant, constant_overrides, int_constant, set_constant_overrides
-from ..config.sources import (JSON_SOURCES, Candidate, Resolved, resolve, SourceInputs, describe, scoped_value_notice, shadow_summary,
+from ..config.sources import (JSON_SOURCES, RANK, Candidate, effective_rank, Resolved, resolve, SourceInputs, describe, scoped_value_notice, shadow_summary,
                               short_label, visible_shadowed, written_value_notice)
 from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
                               USER_SCOPE_KEYS, Config, activate_user_env_var, compaction_for, config_value, mask_api_key,
@@ -847,7 +847,20 @@ def _node_shadow(app: App, name: str, scope: str, entry: dict[str, Any]) -> str:
     """Why a node written to `scope` is not the one in force (empty when it is): the resolver's sentence."""
     layers = _scope_layers(app, "node_layers", name)
     layers[scope] = entry
-    return scoped_value_notice(f"models.nodes.{name}", layers, scope, _node_summary)
+    notice = scoped_value_notice(f"models.nodes.{name}", layers, scope, _node_summary)
+    if name != "default":
+        return notice
+    # 主端點的欄位還有環境變數、命令列旗標和別的設定值要比：順位不低於這個範圍的來源會蓋過節點的值（模型池用同一個順位）
+    resolved = effective_sources(app)
+    present = {"base_url": str(entry.get("base_url") or entry.get("url") or entry.get("ip") or "").strip(), "model": str(entry.get("model") or entry.get("name") or "").strip(),
+               "api_key": str(entry.get("api_key_env") or entry.get("api_key") or "").strip()}
+    above = [f"{field}（{describe(r)}）" for field, value in present.items()
+             if value and (r := resolved.get(field)) is not None and r.source != "default" and not r.generated
+             and effective_rank(r) >= RANK[scope]]
+    if not above:
+        return notice
+    extra = f"但主端點的 {'、'.join(above)} 優先，節點裡的同名欄位不生效"
+    return f"{notice}；{extra}" if notice else extra
 
 
 def _node_still_defined(app: App, name: str, scope: str) -> str:
@@ -2321,7 +2334,10 @@ def _config_reload(app: App, rest: str) -> Result:
     if settings.unreadable:         # 讀不進來的檔案會讓它那一層的值全部消失：套用的話會把目前的設定退回較低層
         c.print(Text("有設定檔讀不進來（見上方），這次沒有套用任何變動；修好後再 /config reload", style="red"), soft_wrap=True)
         return Result(error=True)
-    set_constant_overrides(settings.constants)
+    live_overrides = constant_overrides()
+    applied = {n: v for n, v in settings.constants.items() if not CONSTANTS[n].restart_bound}
+    applied.update({n: v for n, v in live_overrides.items() if n in CONSTANTS and CONSTANTS[n].restart_bound})
+    set_constant_overrides(applied)         # 重啟才生效的常數維持執行中的值；檔案裡的新值只報告，不套用
     resolved = resolve_config_settings(getattr(cfg, "source_inputs", None) or SourceInputs(), settings.layers,
                                        settings.generated_settings())
     remembered = getattr(cfg, "resolved_values", None)
@@ -2344,11 +2360,14 @@ def _config_reload(app: App, rest: str) -> Result:
         remembered[key] = new
         lines.append(f"{key}：{spec.format(old)} → {spec.format(new)}{note}")
     cfg.resolved_values = remembered
-    for name in CONSTANTS:
+    for name, spec in CONSTANTS.items():
         now = constant(name)
         if now != constants_before[name]:
-            later = "（下次啟動才生效）" if CONSTANTS[name].restart_bound else ""
-            lines.append(f"常數 {name}：{constants_before[name]} → {now}{later}")
+            lines.append(f"常數 {name}：{constants_before[name]} → {now}")
+        if spec.restart_bound:
+            wanted = settings.constants.get(name, spec.default)
+            if wanted != now:
+                lines.append(f"常數 {name}：檔案裡是 {wanted}，執行中仍是 {now}（下次啟動才生效，這次沒有套用）")
     if lines:
         c.print(Text("已重新讀取設定檔，有變動的項目：", style="green"))
         for line in lines:

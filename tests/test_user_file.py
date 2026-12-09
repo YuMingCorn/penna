@@ -13,7 +13,7 @@ from rich.console import Console
 
 from penna.cli import app as cli_app
 from penna.cli.args import parse_args
-from penna.config.defaults import CONSTANTS, int_constant, set_constant_overrides
+from penna.config.defaults import CONSTANTS, float_constant, int_constant, set_constant_overrides
 from penna.config.sources import DotenvFile, SourceInputs, hidden_by_environment, shadow_summary, short_label
 from penna.context.config import (CONFIG_SPECS, DEFAULT_BASE_URL, Config, LoadedEnv, resolve_config_settings,
                                   user_config_dir)
@@ -371,7 +371,10 @@ async def test_reload_applies_a_hand_edit_names_restart_bound_constants_and_leav
     restart_line = next(line for line in text.splitlines() if "MODEL_REQUEST_TIMEOUT_S" in line)
     assert "下次啟動才生效" in restart_line and "下次啟動才生效" not in next(
         line for line in text.splitlines() if "READ_MAX_OUTPUT" in line)
-    assert "沒有需要套用的變動" in await run(app, "/config reload")
+    assert float_constant("MODEL_REQUEST_TIMEOUT_S") != 700.0                  # R9: a Restart-Bound edit is reported, not applied
+    again = await run(app, "/config reload")
+    assert "READ_MAX_OUTPUT" not in again and "檔案裡是 700.0" in again and "這次沒有套用" in again
+    assert float_constant("MODEL_REQUEST_TIMEOUT_S") != 700.0
     data["constants"]["READ_MAX_OUTPUT"] = 30_000
     write_user(folder, data)
     assert "常數 READ_MAX_OUTPUT：12000 → 30000" in await run(app, "/config reload")

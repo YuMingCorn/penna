@@ -531,7 +531,7 @@ class Config:
     engine: str = "auto"
     context_explicit: bool = False
     endpoint_fields_above_env: frozenset[str] = frozenset()
-    endpoint_ranks: dict[str, float] = field(default_factory=dict)   # base_url／model／api_key 生效值的來源順位（config.sources.RANK 的尺度）；模型池用它和 models.nodes.default 比高低
+    endpoint_ranks: dict[str, float] = field(default_factory=dict, compare=False)   # base_url／model／api_key 生效值的來源順位（config.sources.RANK 的尺度）；模型池用它和 models.nodes.default 比高低
     provider: str = LOCAL_PROVIDER      # AGENT_PROVIDER 的原值（小寫）；是不是合法的 provider 由 model.pool 檢查
     base_url_explicit: bool = False     # OPENAI_BASE_URL 有設；雲端 provider 不採用它，只用來在啟動時說明它被略過
     base_url_from_flag: bool = False    # 位址來自 --base-url 旗標：雲端 provider 只認這個（settings 存的位址多半是本機服務）

@@ -173,6 +173,8 @@ def test_every_secret_pattern_has_a_sample_that_it_catches():
 @pytest.mark.parametrize("text", [
     "/settings api-key sk-live", "/Settings  API-KEY x", "/config api_key x", "/config apikey x", "/settings key x",
     "/config set api_key x", "/settings set MY_TOKEN x", "/config set openai_secret x", "/config set  api_key=x",
+    "/config set --scope user api_key x", "/config set --scope=local api_key x", "/config --scope user api-key x",
+    "/settings --scope project key x",         # R7：範圍旗標排在鍵名前面也一樣
     "/config set max_tokens 100",              # 鍵名含 token：照字面規則一起擋（寧可多擋）
 ])
 def test_secret_commands_are_matched_case_insensitively_under_both_names(text):

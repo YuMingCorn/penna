@@ -414,3 +414,23 @@ async def test_model_remove_keeps_the_key_line_while_another_node_still_names_th
     await dispatch("/model remove my-node", app)
     assert f"PENNA_KEY_MY_NODE={KEY}" in user_env_path().read_text(encoding="utf-8")
     assert "還有節點 twin 在用" in out(app) and KEY not in out(app)
+
+
+# ---- R8：default 節點也會說「環境變數／旗標蓋過它」 ----
+
+@pytest.mark.asyncio
+async def test_a_default_node_written_while_an_environment_variable_outranks_it_says_so(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_MODEL", "env-model")
+    app = make_app(tmp_path)
+    await dispatch("/model add default http://main.test/v1 node-model", app)
+    shown = out(app)
+    assert "已寫入 user：" in shown and "model（環境變數 AGENT_MODEL） 優先" in shown
+    assert "base_url（" not in shown                                           # only the field that is actually covered
+
+
+@pytest.mark.asyncio
+async def test_a_default_node_with_nothing_above_it_gets_no_extra_notice(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_MODEL", raising=False)
+    app = make_app(tmp_path)
+    await dispatch("/model add default http://main.test/v1 node-model", app)
+    assert "但主端點" not in out(app)
