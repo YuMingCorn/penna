@@ -14,8 +14,8 @@ from ..context.compact import (MessageTokenMemo, clear_old_tool_outputs, collect
                                progressive_hard_truncate, select_recent_tail, shorten_message, shrink_for_summary,
                                summarize, summarize_on_main_prefix, summary_instruction, summary_message)
 from ..context.compact import CompactionConfig, precompute_instruction, recovery_header, tool_names_used
-from ..context.precompute import (Sidecar, SidecarState, carry_forward, parse_user_messages, prefix_hash, run_shards,
-                                  snapshot_boundary, text_hash)
+from ..context.precompute import (USER_MESSAGES_REBUILT_NOTE, Sidecar, SidecarState, carry_forward, parse_user_messages,
+                                  prefix_hash, run_shards, snapshot_boundary, text_hash)
 from ..context.session import Session
 from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error
 from ..model.dialect import WindowFact
@@ -349,9 +349,10 @@ def _start_sidecar(agent: Agent, cfg: CompactionConfig, system: str, before: int
                                 window=agent.window_tokens(), cold_budget=cfg.summarize_at - estimate_text(system),
                                 explicit_cache=getattr(compact_model, "provider", "") == "anthropic",
                                 local=_is_local_model(agent), carries_previous=previous is not None)
-        text, carried = carry_forward(text, previous, cfg.user_messages_budget)
-        if previous is not None and not carried:
-            session.log("carry_forward_skipped", agent=name, snapshot=snapshot)
+        text, rebuilt = carry_forward(text, previous, cfg.user_messages_budget, view[:snapshot])
+        if rebuilt:   # the reply left out the tag: the code wrote section 6; _swap tells the user when it swaps
+            sidecar.user_messages_rebuilt = True
+            session.log("carry_forward_rebuilt", agent=name, snapshot=snapshot)
         return text
 
     agent.sidecar = sidecar
@@ -415,6 +416,8 @@ async def _swap(agent: Agent, tokens: _Tokens, prompt: str, cfg: CompactionConfi
                                 detail="換手不會讓對話變短，保留原本的訊息")
         return
     session.replace(new)
+    if sidecar.user_messages_rebuilt:
+        detail = f"{detail}；{USER_MESSAGES_REBUILT_NOTE}" if detail else USER_MESSAGES_REBUILT_NOTE
     agent.discard_sidecar("swapped")   # used up: the next Sidecar starts from the new conversation (Q13)
     agent.refresh_system_prompt()
     tokens.reset()
@@ -556,9 +559,11 @@ async def _compact(agent: Agent, tokens: _Tokens, prompt: str,
                                    instruction=_nine_instruction(agent, originals, extra) if precompute else None)
         if precompute:   # section 6 of the previous Recovery Header comes first, word for word (Q14)
             previous = parse_user_messages(originals)
-            text, joined = carry_forward(text, previous, cfg.user_messages_budget)
-            if previous is not None and not joined:   # the reply left out the tag: nothing is carried this time
-                session.log("carry_forward_skipped", agent=name, snapshot=len(originals) - len(tail))
+            end = len(originals) - len(tail)
+            text, rebuilt = carry_forward(text, previous, cfg.user_messages_budget, originals[:end])
+            if rebuilt:   # the reply left out the tag: the code wrote section 6
+                detail = USER_MESSAGES_REBUILT_NOTE
+                session.log("carry_forward_rebuilt", agent=name, snapshot=end)
     except asyncio.CancelledError:
         tokens.low_yield_clears = 0
         raise

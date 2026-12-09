@@ -13,7 +13,9 @@ from penna.context.compact import (ALL_USER_MESSAGES_TAG, NOT_A_USER_MESSAGE_RUL
                                    precompute_instruction, precompute_prompt, shard_instruction, summary_instruction)
 from penna.context.precompute import (Sidecar, SidecarState, ShardFailed, assemble_summary, carry_forward,
                                       join_user_messages, parse_user_messages, prefix_hash, run_shards, shard_request,
-                                      snapshot_boundary, split_sections, text_hash, write_sidecar_json)
+                                      snapshot_boundary, split_sections, text_hash, wrap_user_messages,
+                                      write_sidecar_json)
+from penna.context.precompute import USER_MESSAGES_REBUILT_NOTE  # noqa: E402
 from penna.runtime import events as ev
 
 
@@ -724,18 +726,67 @@ def test_join_keeps_old_then_new_and_cuts_the_oldest_to_a_first_line_when_over_b
 def test_carry_forward_puts_the_old_messages_before_the_new_ones():
     new_summary = ("x\n## 6. All user messages\n<all-user-messages>\n<user-message>\nnew one\n</user-message>\n"
                    "</all-user-messages>\ny")
-    out, carried = carry_forward(new_summary, "<user-message>\nold one\n</user-message>", 10**6)
-    assert carried and out.index("old one") < out.index("new one") and out.startswith("x\n") and out.endswith("\ny")
+    out, rebuilt = carry_forward(new_summary, "<user-message>\nold one\n</user-message>", 10**6)
+    assert not rebuilt and out.index("old one") < out.index("new one") and out.startswith("x\n") and out.endswith("\ny")
 
 
-def test_a_reply_without_the_tag_is_kept_whole_and_nothing_is_carried():
-    reply = "## 6. All user messages\nthey asked for things"
-    assert carry_forward(reply, "<user-message>\nold\n</user-message>", 10**6) == (reply, False)
+def _header_message(old: list[str], after: str = "") -> dict:
+    """A conversation's first message the way a swap leaves it: a Recovery Header (section 6 in its tag), then the
+    end marker, then (merged in) the first kept user message."""
+    items = "\n".join(f"<user-message>\n{m}\n</user-message>" for m in old)
+    return {"role": "user", "content": f"<conversation-summary>\n## 6. All user messages\n{wrap_user_messages(items)}\n"
+            f"</conversation-summary>\n\n{RECOVERY_HEADER_END}" + (f"\n\n{after}" if after else "")}
 
 
-def test_without_a_previous_header_the_summary_is_unchanged():
+def test_a_reply_without_the_tag_gets_section_six_built_from_the_old_and_the_new_user_messages():
+    reply = "## 5. B\nb\n\n## 6. All user messages\nthey asked for things\n\n## 7. Pending Tasks\nnone"
+    covered = [_header_message(["old one"], after="typed after the header"), _assistant("ok"),
+               _user("new one"), _assistant("fine")]
+    out, rebuilt = carry_forward(reply, parse_user_messages(covered), 10**6, covered)
+    assert rebuilt
+    assert out.count("<all-user-messages>") == 1 and "they asked for things" not in out
+    body = parse_user_messages([{"role": "user", "content": "<conversation-summary>\n" + out}])
+    assert body is not None and body.index("old one") < body.index("typed after the header") < body.index("new one")
+    assert out.index("## 5. B") < out.index("## 6. All user messages") < out.index("<all-user-messages>") < out.index("## 7. Pending Tasks")
+
+
+def test_the_rebuilt_section_leaves_out_what_the_system_injected_and_keeps_the_user_typed_text():
+    injected = ("<session-recovered>\nthe last run crashed\n</session-recovered>\n"
+                '<background-job-done id="1" exit_code="0">\nbuild ok\n</background-job-done>\n'
+                "<user-steering>\nuse tabs\n</user-steering>\nfix the parser\n\n"
+                "<selected-memories>\nnote\n</selected-memories>")
+    covered = [_user(injected), _assistant("ok"), _user("<stop-hook-feedback>\nkeep going\n</stop-hook-feedback>"),
+               {"role": "user", "content": [{"type": "text", "text": "second request"}, {"type": "image_url"}]}]
+    out, rebuilt = carry_forward("## 6. All user messages\nx", None, 10**6, covered)
+    assert rebuilt and "fix the parser" in out and "use tabs" in out and "second request" in out
+    for left_out in ("the last run crashed", "build ok", "note", "keep going"):
+        assert left_out not in out
+
+
+def test_the_rebuilt_section_is_added_before_section_seven_or_at_the_end_when_the_reply_has_no_such_heading():
+    covered = [_user("only message"), _assistant("ok")]
+    out, _ = carry_forward("## 1. A\na\n\n## 7. Pending Tasks\nnone", None, 10**6, covered)
+    assert out.index("## 6. All user messages") < out.index("only message") < out.index("## 7. Pending Tasks")
+    out, _ = carry_forward("## 1. A\na", None, 10**6, covered)
+    assert out.startswith("## 1. A\na") and out.endswith("</all-user-messages>") and "only message" in out
+
+
+def test_a_user_message_that_contains_the_closing_tag_of_its_own_element_is_not_cut_short():
+    covered = [_user("text </user-message> and more"), _assistant("ok"), _user("second")]
+    out, _ = carry_forward("## 6. All user messages\nx", None, 10**6, covered)
+    assert "and more" in out and "second" in out
+
+
+def test_over_the_budget_the_rebuilt_section_cuts_the_oldest_messages_first():
+    covered = [_header_message(["old first line\n" + "z" * 3000]), _assistant("ok"), _user("the newest message")]
+    out, rebuilt = carry_forward("## 6. All user messages\nx", parse_user_messages(covered), 500, covered)
+    assert rebuilt and "old first line [shortened; the full message is in the Transcript]" in out
+    assert "z" * 3000 not in out and "the newest message" in out
+
+
+def test_a_reply_with_the_tag_is_not_rebuilt_and_a_summary_without_a_previous_header_keeps_its_tagged_section():
     summary = "## 6. All user messages\n<all-user-messages>\nA\n</all-user-messages>"
-    assert carry_forward(summary, None, 100) == (summary, True)
+    assert carry_forward(summary, None, 100, [_user("ignored")]) == (summary, False)
 
 
 # ---- U4: the runtime wiring (a real Agent, scripted fake model) -----------------------------------------------------
@@ -1415,20 +1466,69 @@ async def test_over_the_user_messages_budget_the_oldest_messages_are_cut_to_thei
     assert "the newest message" in header
 
 
+NO_TAG_REPLY = "## 6. All user messages\nthey asked for things\n\n## 9. Context for Continuing Work\nnext"
+
+
+def _section_six(text_: str) -> str:
+    body = parse_user_messages([{"role": "user", "content": text_}])
+    assert body is not None, "the Summary has no <all-user-messages> tag, so the next compaction could not carry it"
+    return body
+
+
 @pytest.mark.asyncio
-async def test_a_single_request_reply_without_the_tag_is_kept_whole_and_not_carried(tmp_path):
-    model = PModel(replies={"full": ["## 6. All user messages\nthey asked for things\n\n## 9. Context for Continuing Work\nnext"] * 3})
+async def test_a_single_request_reply_without_the_tag_gets_section_six_written_by_the_code(tmp_path):
+    model = PModel(replies={"full": [NO_TAG_REPLY] * 3})
     ctx = _agent(tmp_path, model)
     _points(ctx)
-    ctx.scope.session.log("marker")                                   # (keeps the log non-empty)
     ctx.reconfigure(compaction=replace(ctx.config.compaction, shard_min_tokens=10**9))   # one request, no shards
     await _ready_sidecar(ctx)
-    assert model.kinds.count("full") == 1 and "they asked for things" in ctx.sidecar.summary and \
-        "<all-user-messages>" not in ctx.sidecar.summary
+    summary = ctx.sidecar.summary
+    assert model.kinds.count("full") == 1 and summary.count("<all-user-messages>") == 1
+    assert "they asked for things" not in summary and "question 0 " in _section_six("<conversation-summary>\n" + summary)
 
 
 @pytest.mark.asyncio
-async def test_the_fallback_logs_a_reply_that_cannot_carry_section_six_forward(tmp_path):
+async def test_a_swap_whose_reply_has_no_tag_keeps_every_older_user_message_and_tells_the_user(tmp_path):
+    first_c = _reply(6).replace("message 6", "first compaction message")
+    model = PModel(replies={"C": [first_c], "full": [NO_TAG_REPLY] * 3})
+    ctx = _agent(tmp_path, model)
+    session = ctx.scope.session
+    _points(ctx)
+    await _ready_sidecar(ctx)
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    await _step(ctx)                                                  # first compaction: the header holds section 6
+    assert "first compaction message" in session.messages[0]["content"]
+
+    session.append(_user("typed after the first swap"))
+    session.append(_assistant("noted"))
+    _fill(session)
+    _points(ctx)
+    ctx.reconfigure(compaction=replace(ctx.config.compaction, shard_min_tokens=10**9))   # one request, no shards
+    await _ready_sidecar(ctx)
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    events = await _step(ctx)
+    header = session.messages[0]["content"]
+    assert header.count("<all-user-messages>") == 1 and "they asked for things" not in header
+    assert header.index("first compaction message") < header.index("typed after the first swap") < header.index("question 0 ")
+    done = [e for e in events if isinstance(e, ev.CompactionDone)]
+    assert [e.detail for e in done] == [USER_MESSAGES_REBUILT_NOTE]
+
+    session.append(_user("typed after the second swap"))              # and the next compaction can carry all of it
+    session.append(_assistant("noted"))
+    _fill(session)
+    model.replies["C"] = [_reply(6).replace("message 6", "third compaction message")]
+    _points(ctx)
+    ctx.reconfigure(compaction=replace(ctx.config.compaction, shard_min_tokens=1))
+    await _ready_sidecar(ctx)
+    _points(ctx, swap_in=-50, precompute_in=-5000)
+    await _step(ctx)
+    third = session.messages[0]["content"]
+    assert (third.index("first compaction message") < third.index("typed after the first swap")
+            < third.index("third compaction message"))
+
+
+@pytest.mark.asyncio
+async def test_the_synchronous_fallback_keeps_every_older_user_message_when_the_reply_has_no_tag(tmp_path):
     model = PModel()
     ctx = make_agent(tmp_path, model, session=Session.create(tmp_path))
     _fill(ctx.scope.session, size=1500)
@@ -1436,8 +1536,10 @@ async def test_the_fallback_logs_a_reply_that_cannot_carry_section_six_forward(t
     await _ready_sidecar(ctx)
     _points(ctx, swap_in=-50, precompute_in=-5000)
     await _step(ctx)                                                  # first compaction: the header now holds section 6
+    ctx.scope.session.append(_user("typed after the first swap"))
+    ctx.scope.session.append(_assistant("noted"))
     model.replies["C"] = ["TOOL", "TOOL"]                              # the next Sidecar fails, so the fallback runs
-    model.replies["full"] = ["## 6. All user messages\nthey asked for things\n\n## 9. Context for Continuing Work\nnext"]
+    model.replies["full"] = [NO_TAG_REPLY]
     _fill(ctx.scope.session, size=1500)
     _points(ctx)
     await _step(ctx)
@@ -1445,8 +1547,12 @@ async def test_the_fallback_logs_a_reply_that_cannot_carry_section_six_forward(t
     _points(ctx, swap_in=-50, precompute_in=-5000)
     events = await _step(ctx)
     assert _kinds(events)[-1] == "CompactionDone:summary"
+    header = ctx.scope.session.messages[0]["content"]
+    assert header.count("<all-user-messages>") == 1 and "they asked for things" not in header
+    assert header.index("message 6") < header.index("typed after the first swap") < header.index("question 0 ")
+    assert [e.detail for e in events if isinstance(e, ev.CompactionDone)] == [USER_MESSAGES_REBUILT_NOTE]
     log = [json.loads(line) for line in Path(ctx.scope.session.path).read_text(encoding="utf-8").splitlines()]
-    assert [r["kind"] for r in log if r.get("kind") == "carry_forward_skipped"] == ["carry_forward_skipped"]
+    assert [r["kind"] for r in log if r.get("kind") == "carry_forward_rebuilt"] == ["carry_forward_rebuilt"]
 
 
 # ---- U5: the Recovery Header ----------------------------------------------------------------------------------------

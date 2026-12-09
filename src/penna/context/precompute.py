@@ -17,14 +17,15 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
 from ..config.defaults import int_constant
 from ..utils.redact import redact
-from .compact import (ALL_USER_MESSAGES_TAG, SHARD_SECTIONS, SUMMARY_SECTIONS, USER_MESSAGE_TAG, CompactionConfig,
+from .compact import (ALL_USER_MESSAGES_TAG, RECOVERY_HEADER_END, SHARD_SECTIONS, SUMMARY_SECTIONS, USER_MESSAGE_TAG,
+                      CompactionConfig,
                       estimate_text, estimate_tokens, join_instruction, precompute_instruction, read_summary_reply,
                       shard_instruction, shrink_for_summary)
 
@@ -38,6 +39,7 @@ class SummaryModel(Protocol):
 
 UsageFn = Callable[[int, int, int], None]
 SHORTENED_NOTE = "[shortened; the full message is in the Transcript]"
+USER_MESSAGES_REBUILT_NOTE = "摘要沒有照格式列出使用者訊息，已改由程式把先前與這段期間的使用者訊息照原文補進去"
 MIN_SNAPSHOT_MESSAGES = 2   # fewer messages than this before the Snapshot: nothing worth summarizing
 
 
@@ -68,6 +70,7 @@ class Sidecar:
     state: SidecarState = SidecarState.PENDING
     finished_at: float | None = None
     summary: str = ""
+    user_messages_rebuilt: bool = False   # the reply left out the all-user-messages tag, so the code wrote section 6
     error: str = ""            # why it failed
     reason: str = ""           # why it was discarded
     task: asyncio.Task[None] | None = field(default=None, repr=False)
@@ -286,18 +289,62 @@ def join_user_messages(old: str, new: str, budget: int) -> str:
     return render()
 
 
-def carry_forward(summary: str, previous: str | None, budget: int) -> tuple[str, bool]:
+# What the system puts into a user message besides the user's own words (see USER_MESSAGE_EXCLUSIONS in compact.py).
+# <user-steering> is the user's own text and stays.
+_INJECTED_RX = re.compile(
+    r"<(session-recovered|background-job-done|background-task-done|selected-memories|stop-hook-feedback|"
+    r"completion-gate-feedback|loop-guard-warning|repetition-warning|skill)\b[^>]*>.*?</\1>", re.S)
+_SECTION_SIX_RX = re.compile(r"^##[ \t]*6\.[ \t]+\S.*$", re.M)
+_NEXT_SECTION_RX = re.compile(r"^##[ \t]*\d+\.[ \t]+\S", re.M)
+_AFTER_SIX_RX = re.compile(r"^##[ \t]*[789]\.[ \t]+\S", re.M)
+
+
+def _typed_text(message: dict[str, Any]) -> str:
+    """What the user typed in one message: the injected blocks cut out; for a Recovery Header, only the text after
+    its end marker (a swap merges the header into the first kept user message); images are left out."""
+    if message.get("role") != "user":
+        return ""
+    content = message.get("content")
+    text = content if isinstance(content, str) else "\n".join(
+        str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+    ) if isinstance(content, list) else ""
+    if text.startswith("<conversation-summary>"):
+        _, found, text = text.partition(RECOVERY_HEADER_END)
+        if not found:
+            return ""
+    return re.sub(r"\n{3,}", "\n\n", _INJECTED_RX.sub("", text)).strip()
+
+
+def _put_section_six(summary: str, block: str) -> str:
+    """The reply with its section 6 replaced by `block` (heading kept); no section 6 in the reply: it goes in front of
+    the first later section, or at the end."""
+    heading = _SECTION_SIX_RX.search(summary)
+    if heading is not None:
+        rest = _NEXT_SECTION_RX.search(summary, heading.end())
+        return f"{summary[:heading.end()]}\n{block}" + (f"\n\n{summary[rest.start():]}" if rest else "")
+    title = SUMMARY_SECTIONS[5].heading
+    later = _AFTER_SIX_RX.search(summary)
+    if later is not None:
+        return f"{summary[:later.start()]}{title}\n{block}\n\n{summary[later.start():]}"
+    return f"{summary.rstrip()}\n\n{title}\n{block}"
+
+
+def carry_forward(summary: str, previous: str | None, budget: int,
+                  covered: Sequence[dict[str, Any]] = ()) -> tuple[str, bool]:
     """Put the previous header's section 6 in front of the new messages inside the Summary's all-user-messages tag.
-    Returns (summary, carried). No tag in the reply (the single request left it out): the whole reply is kept as it
-    is and nothing is carried for this compaction."""
+    Returns (summary, rebuilt). No tag in the reply (the single request left it out): the code writes section 6
+    itself, from `previous` and the user's own messages in `covered` (the messages the Summary covers, a Recovery
+    Header first when there is one), word for word and within `budget`; rebuilt is then True."""
     hit = _ALL_USER_MESSAGES_RX.search(summary)
     if hit is None:
-        return summary, False
+        since = "\n".join(f"<{USER_MESSAGE_TAG}>\n{_esc_tag(t, USER_MESSAGE_TAG)}\n</{USER_MESSAGE_TAG}>"
+                          for t in map(_typed_text, covered) if t)
+        return _put_section_six(summary, wrap_user_messages(join_user_messages(previous or "", since, budget))), True
     if previous is None:
-        return summary, True
+        return summary, False
     new = _unesc_tag(hit.group(1), ALL_USER_MESSAGES_TAG)
     joined = wrap_user_messages(join_user_messages(previous, new, budget))
-    return summary[:hit.start()] + joined + summary[hit.end():], True
+    return summary[:hit.start()] + joined + summary[hit.end():], False
 
 
 # ---- running the requests --------------------------------------------------------------------------------------------
