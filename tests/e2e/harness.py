@@ -55,14 +55,23 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class Turn:
-    """One model reply: optional reasoning, optional text, optional tool calls. No tool calls means the turn ends."""
+    """One model reply: optional reasoning, optional text, optional tool calls. No tool calls means the turn ends.
+
+    `status` other than 200 makes the server answer that HTTP error instead (see `fail`); the request still uses up
+    this turn, so a retry by penna takes the next one."""
     text: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
     reasoning: str = ""
+    status: int = 200
 
 
 def say(text: str) -> Turn:
     return Turn(text=text)
+
+
+def fail(status: int = 500, message: str = "scripted server error") -> Turn:
+    """A turn where the server answers an HTTP error (500: penna retries, 4xx other than 408/409/429: it gives up)."""
+    return Turn(text=message, status=status)
 
 
 def use(name: str, arguments: dict[str, Any] | str, *, text: str = "", id: str = "") -> Turn:
@@ -154,6 +163,9 @@ class _Handler(BaseHTTPRequestHandler):
         if turn is None:
             self._json(EXHAUSTED_STATUS, {"error": {"message": f"ScriptedModelServer: the script has no turn for "
                                                                f"chat request #{number}"}})
+            return
+        if turn.status != 200:
+            self._json(turn.status, {"error": {"message": turn.text}})
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
