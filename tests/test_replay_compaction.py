@@ -14,7 +14,10 @@ from typing import Any
 import pytest
 
 from penna.context.compact import kept_tail_note, summary_instruction
+from penna.model.client import OpenAIModel
 from penna.runtime import events as ev
+
+from .fake import chunk, sse_transport
 
 
 def _load():
@@ -52,7 +55,9 @@ def doc(conv: list[dict[str, Any]] = CONV, instruction: str = SHARD, response: s
         messages[-1] = {**messages[-1], "role": "user", "content": f"{messages[-1]['content']}\n\n{instruction}"}
     else:
         messages.append({"role": "user", "content": instruction})
-    return {"role": "compact", "agent": "lead", "messages": messages, "tools": TOOLS, "response": response, "error": ""}
+    usage = {"prompt_tokens": 1, "completion_tokens": 1} if response else {}   # a finished reply has server usage
+    return {"role": "compact", "agent": "lead", "messages": messages, "tools": TOOLS, "response": response, "error": "",
+            "usage": usage}
 
 
 def write_trace(root: Path, docs: dict[str, dict[str, Any]]) -> Path:
@@ -110,8 +115,15 @@ def test_relative_paths_with_one_letter_folders_and_unix_drive_spelling():
 
 
 def test_hash_and_standard_names_are_not_error_codes():
-    text = {"role": "assistant", "content": "SHA256 ISO8601 HTTP404 A100 but E501 and TS2322 fail"}
-    assert keys(rc.extract_identifiers([text]), "error") == {"e501", "ts2322"}
+    text = {"role": "assistant", "content": "SHA256 ISO8601 HTTP404 A100 H200 but E501, B006, H301 and TS2322 fail"}
+    assert keys(rc.extract_identifiers([text]), "error") == {"e501", "b006", "h301", "ts2322"}
+
+
+@pytest.mark.parametrize("quote", ["`", "'", '"', "(", "[", "<", "*"])
+def test_a_unix_drive_path_in_a_summary_matches_after_any_opening_character(quote):
+    ids = rc.extract_identifiers(CONV[:1])
+    s = rc.score(f"see {quote}/d/proj/docs/guide.md{quote}", ids, 1)
+    assert "path:guide.md" not in s["missed"] and s["exact"][0] >= 1
 
 
 def test_symbols_come_from_text_and_backticks_not_from_shell_scripts():
@@ -265,9 +277,13 @@ class Fake:
     def __init__(self, reply_old: str = "", reply_new: str = "", mode: str = "") -> None:
         self.reply_old, self.reply_new, self.mode = reply_old, reply_new, mode
         self.requests: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]] = []
+        self.raw_dir: Path | None = None
+        self.raw_seen: list[int] = []   # how many raw reply files exist when each request arrives
 
     async def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]):
         self.requests.append((messages, tools))
+        if self.raw_dir is not None:
+            self.raw_seen.append(len(list(self.raw_dir.glob("*.json"))) if self.raw_dir.exists() else 0)
         if self.mode == "hang":
             await asyncio.sleep(30)
         if self.mode == "boom":
@@ -327,6 +343,48 @@ def test_paired_difference_skips_small_units_and_a_unit_with_no_ok_reply_says_so
     assert rc.MIN_IDS > 3 and rc.summarise([tiny], [replay(Fake(reply_new="core.py"), tiny, "new")])["by_prompt"]["new"]["units"] == 0
     failed = replay(Fake(mode="cut"), unit)
     assert "all replies failed" in rc.render([unit], [failed], 1)
+
+
+def test_a_unit_whose_replies_all_fail_still_counts_in_its_prompts_totals():
+    unit, _ = rc.parse_request(doc(), "x")
+    good = replay(Fake(reply_old="core.py"), unit, "old")
+    cut = replay(Fake(mode="cut"), unit, "new")
+    agg = rc.summarise([unit], [good, cut])
+    assert agg["by_prompt"]["new"]["units"] == 1 and agg["by_prompt"]["new"]["units_with_replies"] == 0
+    assert (agg["by_prompt"]["new"]["ok"], agg["by_prompt"]["new"]["total"]) == (0, 1)
+    assert agg["paired"]["units"] == 0
+
+
+def test_a_unit_without_tools_gets_no_call_no_tool_note():
+    bare = {**doc(instruction=f"{rc.MARKER}\nsummarise."), "tools": []}
+    unit, _ = rc.parse_request(bare, "x")
+    assert unit.kept_note == "" and "call no tool" not in unit.instruction(rc.PROMPTS["new"])
+    assert "call no tool" in rc.parse_request(doc(), "x")[0].instruction(rc.PROMPTS["new"])
+
+
+def test_cut_recorded_replies_are_left_out_of_the_baseline():
+    finished = doc(response="core.py parse_header")
+    cut = {**doc(response="git status uv run guide.md"), "usage": {}}
+    unit, first = rc.parse_request(finished, "a")
+    unit.recorded += [first, rc.parse_request(cut, "b")[1]]
+    s = rc.baseline(unit)
+    assert "command:git status" in s["missed"] and "symbol:parse_header" not in s["missed"]
+    assert "1/2 (20 chars)" in rc.render([unit], [], 0)
+
+
+def test_the_real_model_client_sends_the_instruction_tools_and_sampling_and_reads_the_reply():
+    unit, _ = rc.parse_request(doc(), "x")
+    sent: list[dict[str, Any]] = []
+    usage = {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
+    transport = sse_transport([chunk("core.py parse_header", finish="stop"), {"choices": [], "usage": usage}], requests=sent)
+    args = type("Args", (), dict(base_url="http://127.0.0.1:8080/v1", model="m", temperature=0.6, max_tokens=777, timeout=5))()
+    model = rc._build_model(args, transport=transport)
+    (reply,) = asyncio.run(rc.run(model, [unit], {"new": rc.PROMPTS["new"]}, 1, 5, False, log=lambda line: None))
+    body = next(b for b in sent if "messages" in b)
+    assert body["tools"] == TOOLS and body["temperature"] == 0.6 and body["max_tokens"] == 777 and body["model"] == "m"
+    assert body["messages"][0]["role"] == "system" and body["messages"][-1]["content"] == reply.instruction
+    assert reply.status == "ok" and reply.summary == "core.py parse_header" and reply.completion_tokens == 4
+    assert reply.score["headline"][0] > 0
 
 
 def test_the_two_prompts_run_in_alternating_order_across_repeats(tmp_path):
@@ -404,14 +462,16 @@ def test_main_refuses_a_cloud_endpoint_and_stops_when_the_server_is_down(tmp_pat
 def test_main_runs_all_prompts_and_repeats_and_keeps_raw_outputs(tmp_path, capsys, monkeypatch):
     root = write_trace(tmp_path, {"000010-compact.json": doc(), "000011-compact.json": doc(response="x")})
     model = Fake(reply_old="core.py", reply_new="core.py parse_header")
+    out = tmp_path / "out"
+    model.raw_dir = out / "raw"
 
     async def up(base_url: str) -> str:
         return ""
     monkeypatch.setattr(rc, "_reachable", up)
     monkeypatch.setattr(rc, "_build_model", lambda args: model)
-    out = tmp_path / "out"
     assert rc.main([str(root), "--base-url", "http://127.0.0.1:8080/v1", "--repeats", "2", "--out", str(out)]) == 0
     assert len(model.requests) == 4                                      # one unit x two prompts x two repeats
+    assert model.raw_seen == [0, 1, 2, 3]                                # each raw reply is on disk before the next call
     raw = sorted(p.name for p in (out / "raw").iterdir())
     assert len(raw) == 4 and raw[0].endswith("__new__r1.json")
     first = json.loads((out / "raw" / raw[0]).read_text(encoding="utf-8"))

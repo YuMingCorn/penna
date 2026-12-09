@@ -132,6 +132,7 @@ class Recorded:
     response: str
     error: str
     instruction: str
+    finished: bool   # the trace holds server usage: a reply the guard cut (repetition_abort) or a failed call has none
 
 
 @dataclass
@@ -152,7 +153,9 @@ class Unit:
 
     @property
     def kept_note(self) -> str:
-        return kept_tail_note(self.conv[-self.kept], self.kept) if self.kept else kept_tail_note(None, 0)
+        if self.kept:
+            return kept_tail_note(self.conv[-self.kept], self.kept)
+        return kept_tail_note(None, 0) if self.tools else ""   # the "call no tool" note belongs to requests that list tools
 
     def instruction(self, builder: Builder, keep_extra: bool = False) -> str:
         return builder(self.extra if keep_extra else "", self.kept_note)
@@ -174,7 +177,7 @@ def parse_request(doc: dict[str, Any], source: str) -> tuple[Unit, Recorded]:
     unit = Unit(hashlib.sha256(key.encode("utf-8")).hexdigest()[:6], system, conv, doc.get("tools") or [], kept, extra)
     if kept and unit.kept_note not in instruction:
         unit.warnings.append("the rebuilt kept-tail note differs from the recorded one")
-    return unit, Recorded(source, doc.get("response") or "", doc.get("error") or "", instruction)
+    return unit, Recorded(source, doc.get("response") or "", doc.get("error") or "", instruction, bool(doc.get("usage")))
 
 
 def _compact_files(path: Path) -> list[tuple[str, bytes]]:
@@ -222,7 +225,7 @@ _DOTTED = re.compile(r"(?<![\w.])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+(?=\()")
 _DEFINED = re.compile(r"\b(?:def|class|function|fn)\s+([A-Za-z_]\w{2,})")
 _ERROR_CLASS = re.compile(r"(?<![\w.])[A-Z][A-Za-z0-9]*(?:Error|Exception|Warning)(?![\w])")
 _ERROR_CODE = re.compile(r"(?<![\w.\-])[A-Z]{1,5}\d{3,5}(?![\w])")
-_NOT_CODE = re.compile(r"(?:SHA|ISO|HTTP|UTF|RFC|GPT|MD|IPV|AES|RSA|TLS|SSL|USB|PEP|CVE)\d|[AHVBL]\d{3}$")   # not errors
+_NOT_CODE = re.compile(r"(?:SHA|ISO|HTTP|UTF|RFC|GPT|MD|IPV|AES|RSA|TLS|SSL|USB|PEP|CVE)\d|(?:A100|A800|V100|H100|H200|H800|B100|B200|GB200)$")   # not errors
 _EXIT_CODE = re.compile(r"\bexit(?:ed)?(?: with)? code[: =]+(-?[1-9]\d*)", re.I)
 _SPLIT = re.compile(r"&&|\|\||[;|\n]")
 _QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
@@ -239,7 +242,7 @@ RESULT_KINDS = {"path", "pathline", "error"}
 
 def norm_text(text: str) -> str:
     text = re.sub(r"\s+", " ", text.lower().replace("\\", "/"))
-    return re.sub(r"(?<![^\s\"'(=,])/([a-z])/", r"\1:/", text)   # git-bash /d/x, only where a path starts
+    return re.sub(r"(?<![^\s\"'`(\[{<=,*|>])/([a-z])/", r"\1:/", text)   # git-bash /d/x, only where a path starts
 
 
 def norm_path(p: str) -> str:
@@ -507,8 +510,9 @@ def score_reply(reply: Reply, unit: Unit) -> None:
 
 
 def baseline(unit: Unit) -> dict[str, Any]:
-    """Retention of the recorded replies of one unit (its shard replies joined), a baseline for the recorded prompt."""
-    text = "\n".join(r.response for r in unit.recorded if r.response)
+    """Retention of the finished recorded replies of one unit (its shard replies joined), a baseline for the recorded
+    prompt. Cut replies are left out: a reply stopped by the repetition guard is a partial text."""
+    text = "\n".join(r.response for r in unit.recorded if r.response and r.finished)
     return score(text, extract_identifiers(unit.summarised), len(unit.summarised)) if text else {}
 
 
@@ -540,16 +544,17 @@ def summarise(units: list[Unit], replies: list[Reply]) -> dict[str, Any]:
         row["result_only"] = _mean([v for v in (pct(x["result_only"]) for x in s) if v is not None])
         row["tokens"], row["seconds"] = _mean(row["tokens"]), _mean(row["seconds"])
         out_rows.append(row)
+    big = {u.id for u in units if score("", extract_identifiers(u.summarised), len(u.summarised))["headline"][1] >= MIN_IDS}
     by_prompt = {}
     for name in dict.fromkeys(r.prompt for r in replies):
-        mine = [r for r in out_rows if r["prompt"] == name and r["found_total"][1] >= MIN_IDS]
+        mine = [r for r in out_rows if r["prompt"] == name and r["unit"] in big]   # failed replies still count in ok/total
         by_prompt[name] = {"units_with_replies": sum(1 for r in mine if r["ok"]), "units": len(mine),
                            "ok": sum(r["ok"] for r in mine), "total": sum(r["total"] for r in mine)}
         for key in ("headline", "exact", "tail", "result_only", "tokens"):
             by_prompt[name][key] = _mean([r[key] for r in mine if r[key] is not None])
     paired: dict[str, Any] = {}
     if {"old", "new"} <= set(by_prompt):   # new minus old on the conversations both prompts scored
-        mean = {(r["unit"], r["prompt"]): r for r in out_rows if r["found_total"][1] >= MIN_IDS and r["ok"]}
+        mean = {(r["unit"], r["prompt"]): r for r in out_rows if r["unit"] in big and r["ok"]}
         both = [u for u in dict.fromkeys(r["unit"] for r in out_rows) if (u, "old") in mean and (u, "new") in mean]
         paired = {"units": len(both), **{k: _mean([mean[(u, "new")][k] - mean[(u, "old")][k] for u in both
                                                    if mean[(u, "new")][k] is not None and mean[(u, "old")][k] is not None])
@@ -584,12 +589,13 @@ def render(units: list[Unit], replies: list[Reply], repeats: int) -> str:
     agg = summarise(units, replies)
     lines = ["## Units", "", *describe(units), "",
              "## Baseline: recorded replies (the recorded prompts, not the candidates; shard replies joined per unit)", "",
-             "| unit | headline % (k/n) | exact % | tail % | recorded ok | note |", "|---|---|---|---|---|---|"]
+             "| unit | headline % (k/n) | exact % | tail % | finished replies (text length) | note |", "|---|---|---|---|---|---|"]
     for u in units:
         b = agg["baseline"][u.id]
-        cut = sum(1 for r in u.recorded if not r.response)
+        finished = [r for r in u.recorded if r.response and r.finished]
+        done = f"{len(finished)}/{len(u.recorded)} ({sum(len(r.response) for r in finished)} chars)"
         lines.append(f"| {u.id} | " + (f"{_f(pct(b['headline']))} ({_kn(b['headline'])}) | {_f(pct(b['exact']))} | "
-                                       f"{_f(pct(b['tail']))} |" if b else "- | - | - |") + f" {len(u.recorded) - cut}/{len(u.recorded)} | |")
+                                       f"{_f(pct(b['tail']))} |" if b else "- | - | - |") + f" {done} | |")
     if replies:
         lines += ["", f"## Replay ({repeats} repeat(s); mean over ok replies, ±sd across repeats)", "",
                   "| unit | prompt | ok/total | headline % (k/n) | exact % | tail % | user k/n | result-only % | ~summary tokens | s |",
@@ -612,24 +618,28 @@ def render(units: list[Unit], replies: list[Reply], repeats: int) -> str:
     return "\n".join(lines) + "\n"
 
 
+def write_raw(out: Path, r: Reply) -> None:
+    (out / "raw").mkdir(parents=True, exist_ok=True)
+    (out / "raw" / f"{r.unit}__{r.prompt}__r{r.repeat}.json").write_text(
+        json.dumps({**r.__dict__, "tokens_estimate": r.tokens}, ensure_ascii=False, indent=1),
+        encoding="utf-8", errors="replace")   # a model can emit a lone surrogate
+
+
 def write_outputs(out: Path, units: list[Unit], replies: list[Reply], repeats: int) -> None:
-    raw = out / "raw"
-    raw.mkdir(parents=True, exist_ok=True)
+    (out / "raw").mkdir(parents=True, exist_ok=True)
     for r in replies:
-        (raw / f"{r.unit}__{r.prompt}__r{r.repeat}.json").write_text(
-            json.dumps({**r.__dict__, "tokens_estimate": r.tokens}, ensure_ascii=False, indent=1),
-            encoding="utf-8", errors="replace")   # a model can emit a lone surrogate
+        write_raw(out, r)
     data = {"units": [{"id": u.id, "messages": len(u.conv), "kept": u.kept, "extra": u.extra, "warnings": u.warnings,
                        "sources": [r.source for r in u.recorded]} for u in units], **summarise(units, replies)}
     (out / "results.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8", errors="replace")
     (out / "report.md").write_text(render(units, replies, repeats), encoding="utf-8", errors="replace")
 
 
-def _build_model(args: argparse.Namespace) -> Any:
+def _build_model(args: argparse.Namespace, transport: Any = None) -> Any:
     from penna.model.client import OpenAIModel
     from penna.model.sampling import Sampling
     return OpenAIModel(base_url=args.base_url, api_key="local", model=args.model, temperature=args.temperature,
-                       sampling=Sampling(max_tokens=args.max_tokens), timeout_s=args.timeout)
+                       sampling=Sampling(max_tokens=args.max_tokens), timeout_s=args.timeout, transport=transport)
 
 
 async def _reachable(base_url: str) -> str:
@@ -644,7 +654,8 @@ async def _reachable(base_url: str) -> str:
 
 
 async def run(model: Any, units: list[Unit], builders: dict[str, Builder], repeats: int, timeout: float,
-              keep_extra: bool, log: Callable[[str], None] = print) -> list[Reply]:
+              keep_extra: bool, log: Callable[[str], None] = print,
+              on_reply: Callable[[Reply], None] | None = None) -> list[Reply]:
     replies: list[Reply] = []
     for unit in units:   # one conversation at a time, so the server's prefix cache holds the shared prefix
         for repeat in range(1, repeats + 1):
@@ -653,6 +664,8 @@ async def run(model: Any, units: list[Unit], builders: dict[str, Builder], repea
                 reply = await replay_one(model, unit, name, builder, repeat, timeout, keep_extra)
                 score_reply(reply, unit)
                 replies.append(reply)
+                if on_reply:
+                    on_reply(reply)   # the raw reply is on disk before the next call starts
                 log(f"{unit.id} {name} r{repeat}: {reply.status} {reply.seconds}s ~{reply.tokens} tokens"
                     + (f" headline {_kn(reply.score['headline'])}" if reply.score else ""))
     return replies
@@ -667,7 +680,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repeats", type=int, default=1)
     ap.add_argument("--timeout", type=float, default=900, help="seconds per call")
     ap.add_argument("--temperature", type=float, default=0.6)
-    ap.add_argument("--max-tokens", type=int, default=16384)
+    ap.add_argument("--max-tokens", type=int, default=65535, help="as in the recorded runs")
     ap.add_argument("--keep-extra", action="store_true", help="send the recorded /compact instructions to every prompt")
     ap.add_argument("--allow-remote", action="store_true", help="accept a DNS name as the local server")
     ap.add_argument("--only", default="", help="comma list of unit ids to replay")
@@ -699,7 +712,8 @@ def main(argv: list[str] | None = None) -> int:
     if why:
         print(f"endpoint {mask_url_password(args.base_url)} is not reachable ({why}); nothing was sent", file=sys.stderr)
         return 3
-    replies = asyncio.run(run(_build_model(args), units, builders, args.repeats, args.timeout, args.keep_extra))
+    save = (lambda r: write_raw(args.out, r)) if args.out else None
+    replies = asyncio.run(run(_build_model(args), units, builders, args.repeats, args.timeout, args.keep_extra, on_reply=save))
     print(render(units, replies, args.repeats))
     if args.out:
         write_outputs(args.out, units, replies, args.repeats)
