@@ -56,6 +56,9 @@ SCENARIOS: dict[str, dict] = {
     "startup_interrupted": {"lines": ["QUICK one"], "startup": "sigint"},
     # C 的守門：prompt_toolkit 路徑閒置時按 Ctrl-C，什麼都不發生
     "ptk_idle_key_event": {"ptk": True, "preload": ["<KI>", "QUICK one", "/exit"]},
+    # D：要呼叫模型的斜線指令跑到一半被中斷：回到提示字元，對話不變，下一個請求照常
+    "slash_recap_interrupt": {"lines": ["QUICK one", "/recap HANGSLASH", "QUICK two"]},
+    "slash_compact_interrupt": {"lines": ["QUICK one", "/compact HANGSLASH", "QUICK two"]},
 }
 
 SCEN: dict = {}
@@ -124,6 +127,13 @@ class ScriptedModel:
             return
         if BG["task"] is None:
             BG["task"] = asyncio.get_running_loop().create_task(heartbeat())
+        if any("HANGSLASH" in str(m.get("content")) for m in messages):     # 斜線指令（/recap、/compact）自己的模型請求
+            OBS["slash_model_calls"] = OBS.get("slash_model_calls", 0) + 1
+            yield ev.TextDelta(text="partial ")
+            fire(1)
+            await hang()
+            yield ev.TextDelta(text="FINISHED-NORMALLY")
+            return
         OBS["requests"].append({"prompt": text[:24], "bg": bg_state()})
         if text.startswith("FAIL"):
             raise RuntimeError("model exploded")
@@ -189,6 +199,7 @@ class ScriptedRouter(InputRouter):
         self._started = True
 
     async def next_prompt(self) -> str:
+        OBS.setdefault("messages_at_prompt", []).append(len(RUN["session"].messages))
         try:
             item = next(self._script)
         except StopIteration:

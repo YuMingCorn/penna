@@ -224,3 +224,24 @@ def test_regression_guard_prompt_toolkit_idle_ctrl_c_does_nothing(run_child):
     assert "QUICK-OK" in r.stdout
     assert r.code == 0, f"exit code {r.code}\n{r.stderr[-1500:]}"
     assert_cleanup_complete(r)
+
+
+# ---- D: slash commands that call the model are interrupted like a prompt ----------------------------------------
+
+@pytest.mark.parametrize("scenario", ["slash_recap_interrupt", "slash_compact_interrupt"])
+def test_an_interrupted_slash_command_returns_to_the_prompt_and_the_next_request_runs(run_child, scenario):
+    r = run_child(scenario)
+    assert r.obs.get("slash_model_calls") == 1, "the slash command never reached the model"
+    assert r.code == 0, f"exit code {r.code} (an interrupted slash command must not quit penna)\n{r.stderr[-1500:]}"
+    assert r.interrupts == 1, r.stdout[-1500:]
+    assert "FINISHED-NORMALLY" not in r.stdout
+    assert r.stdout.count("QUICK-OK") == 2, "the prompt after the interrupted slash command did not run"
+    assert_no_traceback(r)
+    assert_cleanup_complete(r)
+
+
+def test_an_interrupted_compact_leaves_the_conversation_unchanged(run_child):
+    r = run_child("slash_compact_interrupt")
+    before_command, after_command = r.obs["messages_at_prompt"][1:3]       # prompt 0 = "QUICK one", 1 = "/compact", 2 = next
+    assert after_command == before_command and before_command > 0
+    assert r.obs["history"]["unanswered"] == [] and r.obs["history"]["orphans"] == []

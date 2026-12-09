@@ -367,3 +367,13 @@ async def test_send_writes_a_lone_surrogate_instead_of_raising():
 
     await send(Writer(), 200, {"text": "a\ud800b"})
     assert json.loads(chunks[0].split(b"\r\n\r\n", 1)[1].decode("utf-8")) == {"text": "a\ud800b"}
+
+
+@pytest.mark.asyncio
+async def test_a_slash_line_in_the_browser_is_an_ordinary_prompt_so_stop_already_covers_it(running):
+    # The web UI has no slash commands: "/compact" goes to the model like any text, so /stop interrupts it
+    # the same way as every other question (regression guard for the slash-command interrupt work).
+    app, client = await running(text("好"))
+    async with client.stream("POST", "/ask", content=b'{"prompt":"/compact"}') as r:
+        [e async for e in lines(r)]
+    assert [m["content"] for m in app.agent.scope.model.requests[0] if m["role"] == "user"] == ["/compact"]

@@ -783,8 +783,9 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             else:
                 screen.status_fn = _build_status
 
-        async def run_prompt(text: str) -> None:
-            task = asyncio.create_task(run_once(text, agent, renderer, can_use_tool))
+        async def run_interruptible(work) -> asyncio.Task:
+            """跑 work（一次請求或一個斜線指令），讓 Esc、Ctrl-C、SIGINT 能取消它：回傳結束的 task，被取消時 task.cancelled()。"""
+            task = asyncio.create_task(work)
             interrupter.request = task
             try:
                 async with router.steering():
@@ -795,6 +796,10 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 raise
             finally:
                 interrupter.request = None
+            return task
+
+        async def run_prompt(text: str) -> None:
+            task = await run_interruptible(run_once(text, agent, renderer, can_use_tool))
             if task.cancelled():
                 console.print(Text("· 已中斷", style="dim"))
             else:
@@ -804,7 +809,14 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 console.print(Text("· 專案說明檔或 Skill 有變動，已重新載入", style="dim"))
 
         async def run_command(text: str) -> bool:
-            res = await dispatch(text, app)
+            task = await run_interruptible(dispatch(text, app))
+            if task.cancelled():
+                renderer.end_stream()           # 被中斷的指令（/compact、/recap）可能留下串流到一半的行與活動列
+                renderer.end_request()
+                console.print(Text("· 已中斷", style="dim"))
+                warn_trace_failure(agent.scope.session, console)
+                return False
+            res = task.result()
             warn_trace_failure(agent.scope.session, console)
             if res.exit:
                 return True
