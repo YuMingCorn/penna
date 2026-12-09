@@ -22,7 +22,7 @@ MB = 1024 * 1024
 GROUPS: Mapping[str, str] = MappingProxyType({
     "context": "上下文與壓縮",
     "loop_guard": "迴圈守衛",
-    "gates": "任務與硬性關卡",
+    "gates": "任務與回合上限",
     "observability": "可觀測性",
     "read": "讀檔與圖片",
     "model": "模型網路與斷路器",
@@ -100,10 +100,7 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("MAX_LOOP_INTERCEPTS", 2, 1, 100, "loop_guard", "連續攔截幾次後硬性停止"),
     _c("MAX_COMPACTIONS_WITHOUT_MUTATION", 4, 1, 100, "loop_guard", "連續幾次壓縮都沒有修改檔案就停止"),
     # Task & hard gates
-    _c("MAX_CONCURRENT_IN_PROGRESS_TASKS", 2, 1, 50, "gates", "每個 agent 同時進行中的任務上限（只算自己認領、且行程還活著的任務）", True),
-    _c("MAX_UNVERIFIED_TASKS", 3, 1, 100, "gates", "已完成但未驗證的任務上限", True),
-    _c("CONVERGENCE_TURN_THRESHOLD", 0.20, 0.0, 1.0, "gates", "剩餘回合比例低於此值就進入收斂模式", True),
-    _c("MAX_COMPLETION_GATE_RETRIES", 2, 0, 20, "gates", "完成關卡最多退回幾次", True),
+    _c("MAX_CONCURRENT_IN_PROGRESS_TASKS", 2, 1, 50, "gates", "每個 agent 同時進行中的任務建議上限，超過時 TaskUpdate 附一行提醒（只算自己認領、且行程還活著的任務）", True),
     _c("DEFAULT_MAX_TURNS", 100, 1, 100_000, "gates", "每個請求的預設回合上限（AGENT_MAX_TURNS 優先）", True),
     _c("AUTO_BUDGET_WINDOW_MULTIPLE", 100, 1, 100_000, "gates", "token 預算 auto 時＝視窗大小乘以此數"),
     _c("FALLBACK_TOKEN_BUDGET", 5_000_000, 1_000, 10_000_000_000, "gates", "視窗大小未知時 auto 預算採用的 token 數"),

@@ -824,7 +824,6 @@ class TurnRunner:
 
     async def start(self) -> AsyncIterator[ev.Event]:
         agent, scope, cfg = self.agent, self.agent.scope, self.agent.config
-        scope.execution_gate.begin_request(cfg.max_turns)
         trace = self.session.trace
         if trace is not None:
             trace.obs.path_entry("query", "loop", agent=self.name, prompt_chars=len(self.prompt))
@@ -869,45 +868,6 @@ class TurnRunner:
                 verdict, hook_events = await self.agent.services.hooks.on_stop(
                     self.origin, stop_hook_active=self.stop_continuations > 0, final_text=text)
                 if verdict.kind == "finish":
-                    gate = self.agent.scope.execution_gate
-                    decision = gate.check_turn_end(self.agent.services.tasks, self.agent.scope.name)
-                    if self.session.trace is not None:
-                        self.session.trace.obs.path_checkpoint(
-                            "task_gate",
-                            "turn_end",
-                            "gate",
-                            allowed=decision.allowed,
-                            gate=decision.gate,
-                            reason=decision.reason,
-                            retries=gate.completion_gate_retries,
-                            **gate.metrics().to_dict(),
-                        )
-                    if not decision.allowed:
-                        if gate.completion_gate_retries < gate.max_completion_gate_retries:
-                            gate.completion_gate_retries += 1
-                            notice = ev.Notice(
-                                text=(
-                                    f"[Turn-End Gate] 攔截未驗證結案（第 {gate.completion_gate_retries}/"
-                                    f"{gate.max_completion_gate_retries} 次）：{decision.reason}"
-                                )
-                            )
-                            feedback = (
-                                "<completion-gate-feedback>\n"
-                                f"{decision.reason}\n"
-                                "Complete any in-progress tasks with verification_evidence and run a passing "
-                                "verification command after your latest file edits before finishing.\n"
-                                "</completion-gate-feedback>"
-                            )
-                            return self._within_limits(NextTurn((*hook_events, notice), user_note=feedback))
-                        warning = f"\n\n[UNVERIFIED COMPLETION WARNING] {decision.reason}"
-                        self.final_text = (text or "") + warning
-                        notice = ev.Notice(
-                            text=(
-                                f"[Turn-End Gate] 已達重試上限（{gate.max_completion_gate_retries} 次），"
-                                f"結尾附加未驗證警告：{decision.reason}"
-                            )
-                        )
-                        return Stop(ev.TerminalCompleted(), (*hook_events, notice))
                     return Stop(ev.TerminalCompleted(), tuple(hook_events))
                 if verdict.kind == "stop":
                     return Stop(ev.TerminalHookStop(reason=verdict.reason), tuple(hook_events))
@@ -995,7 +955,6 @@ class TurnRunner:
     def begin_turn(self) -> ModelTurn:
         index = self.turns
         self.turns += 1
-        self.agent.scope.execution_gate.update_turn(self.turns, self.agent.config.max_turns)
         self.executor = self._new_executor()
         return ModelTurn(index, self.executor, time.perf_counter(),
                          (self.usage_total["prompt_tokens"], self.usage_total["completion_tokens"]))
@@ -1119,11 +1078,6 @@ class TurnRunner:
 
     async def stream_model_turn(self, turn: ModelTurn) -> AsyncIterator[ev.Event]:
         agent, session = self.agent, self.session
-        conv_note = agent.scope.execution_gate.consume_convergence_notice()
-        if conv_note is not None:
-            _inject_user_note(session, conv_note)
-            yield self.out(ev.Notice(text="[Convergence Mode] 剩餘輪數不足，進入收斂階段：不再開新任務，"
-                                          "請完成目前工作並跑過驗證後再結束。"))
         messages, schemas = main_request(agent)
         yield self.out(ev.TurnStart(turn=turn.index))
         turn.messages_sent_count = len(session.messages)
@@ -1292,12 +1246,6 @@ class TurnRunner:
         self.agent.scope.usage.request(self.usage_total, self.turns, terminal.stop_reason, duration_s=duration)
         trace = self.session.trace
         if trace is not None:
-            trace.obs.path_checkpoint(
-                "task_gate",
-                "summary",
-                "gate",
-                **self.agent.scope.execution_gate.metrics().to_dict(),
-            )
             trace.obs.path_exit("query", "loop", status="ok" if terminal.stop_reason == "end_turn" else terminal.stop_reason,
                                 duration_ms=round(duration * 1000, 3), agent=self.name, turns=self.turns)
         return self.out(ev.Done(final_text=self.final_text, stop_reason=terminal.stop_reason, turns=self.turns,

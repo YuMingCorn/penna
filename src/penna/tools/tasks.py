@@ -14,17 +14,14 @@ def _changed(tctx: ToolContext, task, action: str) -> None:
                              action=action))
 
 
-def _record_gate_trace(tctx: ToolContext, op: str, decision: Any, gate: Any) -> None:
-    if tctx.session is not None and tctx.session.trace is not None:
-        tctx.session.trace.obs.path_checkpoint(
-            "task_gate",
-            op,
-            "gate",
-            allowed=decision.allowed,
-            gate=decision.gate,
-            reason=decision.reason,
-            **gate.metrics().to_dict(),
-        )
+def _wip_reminder(store: TaskStore, task: Any, agent: str, limit: int) -> str:
+    """One line when the agent now holds more in_progress tasks than the limit; never blocks the update."""
+    others = [x.id for x in store.list() if x.id != task.id and store.holds_live_claim(x, agent)]
+    if len(others) < limit:
+        return ""
+    ids = ", ".join(f"#{i}" for i in others)
+    return (f"\n\n提醒：你現在同時有 {len(others) + 1} 個 in_progress 任務（建議上限 {limit}；其他是 {ids}）。"
+            "先把手上的做完，或把暫時不做的改回 pending。")
 
 
 STATUS_ALIASES = {
@@ -291,12 +288,6 @@ def task_tools(store: TaskStore) -> list[Tool]:
         metadata, bad_meta = _metadata_value(args.get("metadata"))
         if bad_meta is not None:
             return ToolOutput(f"Error: {bad_meta}", True)
-        if tctx.agent is not None:
-            gate = tctx.agent.scope.execution_gate
-            decision = gate.check_task_create(store, tctx.agent_name)
-            _record_gate_trace(tctx, "create", decision, gate)
-            if not decision.allowed:
-                return ToolOutput(f"Error: [hard_gate:{decision.gate}] {decision.reason}", True)
         try:
             t = store.create(subject, _first(args, "description") or "", _ids(args.get("blockedBy")),
                              _first(args, "isolation") or "none", _first(args, "activeForm") or "",
@@ -342,22 +333,6 @@ def task_tools(store: TaskStore) -> list[Tool]:
                 if dirty:
                     return ToolOutput(f"Error: 任務 #{tid} 的 worktree 還有未 commit 的變更：{', '.join(dirty[:10])}。"
                                       "請先在 worktree 裡 git add 與 git commit，再標成 completed。", True)
-        if tctx.agent is not None and status in ("in_progress", "completed"):
-            try:
-                cur = store.get(tid)
-            except TaskError as e:
-                return ToolOutput(f"Error: {e}", True)
-            gate = tctx.agent.scope.execution_gate
-            decision = gate.check_task_update(
-                store,
-                cur,
-                status,
-                verification_evidence=_first(args, "verification_evidence"),
-                agent=tctx.agent_name,
-            )
-            _record_gate_trace(tctx, "update", decision, gate)
-            if not decision.allowed:
-                return ToolOutput(f"Error: [hard_gate:{decision.gate}] {decision.reason}", True)
         try:
             t, old = store.update(
                 tid, agent=tctx.agent_name, status=status, owner=_first(args, "owner"),
@@ -381,6 +356,8 @@ def task_tools(store: TaskStore) -> list[Tool]:
                                   "任務已改成 needs_attention；請告訴 lead／使用者。", True)
             note = "\n\n" + worktree_note(wt)
         _changed(tctx, t, "updated")
+        if t.status == "in_progress" and old != "in_progress" and tctx.agent is not None:
+            note += _wip_reminder(store, t, tctx.agent_name, tctx.agent.config.max_concurrent_in_progress_tasks)
         return ToolOutput(f"Updated task #{t.id} ({old} → {t.status}){note}\n\n{store.render()}")
 
     async def list_(args: dict, tctx: ToolContext) -> ToolOutput:

@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Named
 from ..config.defaults import int_constant
 from . import events as ev
 from .hooks import HookDispatcher, HookOrigin, ToolGate
-from .gates import is_bash_file_mutation, is_verification_command
 from .limits import bounded_gather, settle
 from .loop_guard import LoopGuard
 from .trace import judge_scope
@@ -629,30 +628,6 @@ class StreamingToolExecutor:
                     is_error=result.is_error,
                     mutates=changed_state,
                 )
-            exec_gate = self.agent.scope.execution_gate
-            if not result.is_error:
-                tool_obj = self.registry.get(c.name)
-                if (tool_obj is not None
-                        and (tool_obj.kind == "edit"
-                             or tool_obj.changes_files(c.args or {}, self.agent.config.mode))
-                        and c.name not in ("Bash", "Agent")):
-                    edited_path = str((c.args or {}).get("file_path")
-                                      or (c.args or {}).get("path")
-                                      or (c.args or {}).get("output_path")
-                                      or c.name)
-                    project = self.agent.services.project
-                    layout = project.memory_layout if project is not None else None
-                    exec_gate.record_file_edit(edited_path, memory_dir=layout.dir if layout is not None else None,
-                                               workdir=self.agent.scope.workdir)
-            if result.exit_code is not None:
-                cmd = str((c.args or {}).get("command") or "")
-                exit_code = result.exit_code if not result.is_error else (result.exit_code or 1)
-                if c.name != "Bash" or is_verification_command(cmd):
-                    exec_gate.record_verification(c.name, cmd, exit_code, summary=result.content[:200])
-                else:
-                    if not result.is_error and is_bash_file_mutation(cmd):
-                        exec_gate.record_file_edit("<bash-edit>")
-                    exec_gate.note_unrecognized_bash(cmd)   # a piped test run (`| tee out`) is a mutation too
         if (asked := self.registry.get(c.name)) is not None and asked.needs_user and not result.is_error:
             self.breaker.forget_denials()
         async for e in self._post(c):
