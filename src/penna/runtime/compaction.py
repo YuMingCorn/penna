@@ -61,7 +61,8 @@ class Tokens:
         return est
 
     def upper_bound(self, system: str, messages: list[dict[str, Any]]) -> int:
-        """偏高的 token 數：伺服器回報過的部分照用，只有字元估計的部分加 25%（字元估計比伺服器實際算的少約 5–15%）。"""
+        """偏高的 token 數：伺服器回報過的部分照用，只有字元估計的部分加 25%。
+        字元估計跟伺服器實際算的差多少看內容：在 qwen 上整體約少 2%，依內容類型從高 8%（JSON）到少 10%（數字多的文字）。"""
         if self.reported:
             padded = self.reported + self._messages.total(messages, self.count_at_report) * 5 // 4
         else:

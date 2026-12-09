@@ -272,16 +272,101 @@ def test_an_unproven_folder_without_memory_gets_the_plain_notice(work, cfg):
 def test_the_move_command_for_posix_quotes_every_path():
     old, new = PurePosixPath("/home/me/it's here/old"), PurePosixPath("/home/me/it's here/new")
     assert config_module._move_memory_command(old, new, windows=False) == (
-        "mkdir -p '/home/me/it'\"'\"'s here/new' && "
-        "mv '/home/me/it'\"'\"'s here/old/memory' '/home/me/it'\"'\"'s here/new/memory'")
+        "mkdir -p '/home/me/it'\"'\"'s here/new/memory' && "
+        "mv -n '/home/me/it'\"'\"'s here/old/memory/'* '/home/me/it'\"'\"'s here/new/memory/'")
 
 
 def test_the_move_command_for_powershell_quotes_every_path_and_doubles_every_kind_of_single_quote():
     old, new = PureWindowsPath("C:/Users/O'Neil/p $x/old"), PureWindowsPath("C:/Users/O\u2019Neil/p `x/new")
+    target = "'C:\\Users\\O\u2019\u2019Neil\\p `x\\new\\memory'"
     assert config_module._move_memory_command(old, new, windows=True) == (
-        "New-Item -ItemType Directory -Force -Path 'C:\\Users\\O\u2019\u2019Neil\\p `x\\new' | Out-Null; "
-        "Move-Item -LiteralPath 'C:\\Users\\O\'\'Neil\\p $x\\old\\memory' "
-        "-Destination 'C:\\Users\\O\u2019\u2019Neil\\p `x\\new\\memory'")
+        f"New-Item -ItemType Directory -Force -Path {target} | Out-Null; "
+        "Get-ChildItem -LiteralPath 'C:\\Users\\O\'\'Neil\\p $x\\old\\memory' -Force | "
+        f"Where-Object {{ -not (Test-Path -LiteralPath (Join-Path {target} $_.Name)) }} | "
+        f"Move-Item -Destination {target}")
+
+
+# ---- the command, run for real: a copy-pasted line must never nest memory/memory or overwrite a file ----------------
+
+def _run_move_command(command: str, *, windows: bool) -> None:
+    import subprocess
+    if windows:
+        argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+    else:
+        bash = shutil.which("bash")
+        if bash is None:
+            pytest.skip("no bash on this machine")
+        argv = [bash, "-c", command]
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+
+
+def _memory_tree(folder: Path) -> dict[str, str]:
+    return {p.relative_to(folder).as_posix(): p.read_text(encoding="utf-8") for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "powershell"])
+@pytest.mark.parametrize("target_exists", [False, True], ids=["target-missing", "target-exists"])
+def test_the_move_command_moves_the_contents_keeps_existing_files_and_never_nests(tmp_path, windows, target_exists):
+    if windows and (sys.platform != "win32" or shutil.which("powershell") is None):
+        pytest.skip("PowerShell command: Windows only")
+    old, new = tmp_path / "old folder's here", tmp_path / "new folder"
+    (old / "memory" / "sub").mkdir(parents=True)
+    (old / "memory" / "MEMORY.md").write_text("old index\n", encoding="utf-8")
+    (old / "memory" / "user_colour.md").write_text("teal\n", encoding="utf-8")
+    (old / "memory" / "sub" / "deep.md").write_text("deep\n", encoding="utf-8")
+    if target_exists:
+        (new / "memory").mkdir(parents=True)
+        (new / "memory" / "MEMORY.md").write_text("new index\n", encoding="utf-8")
+        (new / "memory" / "project_x.md").write_text("x\n", encoding="utf-8")
+    _run_move_command(config_module._move_memory_command(old, new, windows=windows), windows=windows)
+    assert not (new / "memory" / "memory").exists()
+    expected = {"MEMORY.md": "new index\n" if target_exists else "old index\n", "user_colour.md": "teal\n",
+                "sub/deep.md": "deep\n"}
+    if target_exists:
+        expected["project_x.md"] = "x\n"
+    assert _memory_tree(new / "memory") == expected
+    if target_exists:                       # the one name that already existed stays behind, untouched
+        assert _memory_tree(old / "memory") == {"MEMORY.md": "old index\n"}
+    else:
+        assert _memory_tree(old / "memory") == {}
+
+
+def test_the_hints_list_each_old_folder_whose_memory_still_holds_files_and_stay_after_the_new_folder_exists(
+        work, cfg):
+    old = _old_folder(cfg, work)
+    for session in old.glob("*.jsonl"):
+        session.unlink()
+    shutil.rmtree(old / "traces")
+    assert migrate_legacy_project_folders(work, config_dir=cfg)           # the one-time notice
+    _new(cfg, work).mkdir(parents=True)                                  # the first session now creates the new folder
+    assert migrate_legacy_project_folders(work, config_dir=cfg) == []    # so the notice does not come again
+    [hint] = config_module.legacy_memory_hints(work, config_dir=cfg)     # but the hint is still there
+    windows = sys.platform == "win32"
+    assert hint.splitlines()[1] == config_module._move_memory_command(old, _new(cfg, work), windows=windows)
+    (old / "memory" / "user_colour.md").unlink()
+    assert config_module.legacy_memory_hints(work, config_dir=cfg) == []  # nothing left to move, nothing to say
+
+
+@pytest.mark.asyncio
+async def test_the_context_report_shows_the_move_command_while_the_old_memory_still_holds_files(work, cfg, monkeypatch):
+    from penna.cli.commands import dispatch
+    from .helpers.cov_cli_commands import make_app, out
+    monkeypatch.setenv(config_module.USER_CONFIG_DIR_ENV, str(cfg))
+    old = _old_folder(cfg, work)
+    for session in old.glob("*.jsonl"):
+        session.unlink()
+    shutil.rmtree(old / "traces")
+    _new(cfg, work).mkdir(parents=True)
+    app = make_app(work)
+    app.console.width = 80
+    await dispatch("/context", app)
+    command = config_module._move_memory_command(old, _new(cfg, work), windows=sys.platform == "win32")
+    assert command in out(app).splitlines()           # on one line, so it can be copied
+    (old / "memory" / "user_colour.md").unlink()
+    app = make_app(work)
+    await dispatch("/context", app)
+    assert "還有記憶檔" not in out(app)
 
 
 def test_the_memory_folder_of_the_git_root_moves_even_when_penna_starts_in_a_subfolder(tmp_path, cfg):

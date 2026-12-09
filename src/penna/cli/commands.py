@@ -17,7 +17,7 @@ from ..config.sources import (JSON_SOURCES, RANK, Candidate, effective_rank, Res
                               short_label, visible_shadowed, written_value_notice)
 from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
                               USER_SCOPE_KEYS, Config, activate_user_env_var, compaction_for, config_value, mask_api_key,
-                              mask_url_password, node_key_env_name, parse_token_count, profile_guards, project_dir,
+                              legacy_memory_hints, mask_url_password, node_key_env_name, parse_token_count, profile_guards, project_dir,
                               remove_user_env_var, resolve_config_settings, set_user_env_var, valid_env_name)
 from ..context.settings import (SCOPES, load_settings, reset_constant, reset_setting, save_constant, save_setting,
                                 settings_path_for_scope)
@@ -1537,6 +1537,12 @@ def cmd_context(app: App, args: str) -> Result | None:
         mem_rows = [[store.scope, store.source, f"{counts[store.scope]} 個主題", _short(store.root, agent.scope.workdir)]
                     for store in p.memory_stores]
         parts.append(section(c, "記憶", data_table(["層", "來源", "主題數", "資料夾"], mem_rows, align="left")))
+    hints = legacy_memory_hints(agent.scope.workdir)
+    if hints:
+        _print_all(app, parts)       # 搬移指令要整行複製：用 soft_wrap 印，不讓 rich 在中間插換行
+        parts = []
+        for hint in hints:
+            c.print(Text(f"· {hint}", style="yellow"), soft_wrap=True)
     parts.append(section(c, "Hook", kv_table([("已載入", f"{agent.services.hooks.count()} 個（/hooks 查看）")])))
 
     _print_all(app, parts)

@@ -209,18 +209,44 @@ def _owned_by(old: Path, path: Path) -> bool:
 
 
 def _move_memory_command(old: Path, new: Path, *, windows: bool) -> str:
-    """把舊資料夾的 memory/ 搬進新資料夾的一行指令，給使用者自己複製執行（penna 不自動搬）。
-    新資料夾這時還不存在，所以先建資料夾。路徑都用單引號包起來：POSIX 用 shlex.quote；
+    """把舊資料夾 memory/ 裡的檔案搬進新資料夾 memory/ 的一行指令，給使用者自己複製執行（penna 不自動搬）。
+    搬的是裡面的內容，不是資料夾本身：新的 memory/ 不管存不存在（模型可能已經先存了一則記憶）都不會變成 memory/memory。
+    已經有的同名檔案不蓋掉（POSIX 用 mv -n；PowerShell 先檢查名字，有就略過）。路徑都用單引號包起來：POSIX 用 shlex.quote；
     PowerShell 單引號裡只有單引號要加倍（彎單引號 PowerShell 也當引號，一樣加倍）。"""
     src, dst = str(old / "memory"), str(new / "memory")
     if not windows:
-        return f"mkdir -p {shlex.quote(str(new))} && mv {shlex.quote(src)} {shlex.quote(dst)}"
+        return f"mkdir -p {shlex.quote(dst)} && mv -n {shlex.quote(src + '/')}* {shlex.quote(dst + '/')}"
 
     def quote(text: str) -> str:
         return "'" + re.sub("['‘’‚‛]", lambda m: m.group() * 2, text) + "'"
 
-    return (f"New-Item -ItemType Directory -Force -Path {quote(str(new))} | Out-Null; "
-            f"Move-Item -LiteralPath {quote(src)} -Destination {quote(dst)}")
+    return (f"New-Item -ItemType Directory -Force -Path {quote(dst)} | Out-Null; "
+            f"Get-ChildItem -LiteralPath {quote(src)} -Force | "
+            f"Where-Object {{ -not (Test-Path -LiteralPath (Join-Path {quote(dst)} $_.Name)) }} | "
+            f"Move-Item -Destination {quote(dst)}")
+
+
+def _holds_files(folder: Path) -> bool:
+    try:
+        return folder.is_dir() and any(folder.iterdir())
+    except OSError:
+        return False
+
+
+def legacy_memory_hints(workdir: Path | str, *, config_dir: Path | None = None) -> list[str]:
+    """舊鍵資料夾裡的 memory/ 還有檔案、而新資料夾不是同一個時，每個這樣的資料夾回傳一則說明（內含可複製的搬移指令）。
+    啟動時的通知只出現一次；這份是給 /context 隨時再查的。裡面的記憶屬不屬於這個專案由使用者決定，所以只是提示。"""
+    projects = (Path(config_dir) if config_dir is not None else user_config_dir()) / "projects"
+    here = Path(workdir).resolve()
+    windows = sys.platform == "win32"
+    hints = []
+    for path in dict.fromkeys((here, git_repo_root(here))):
+        old, new = projects / legacy_path_key(str(path)), projects / sanitize_path_key(str(path))
+        if os.path.normcase(old) != os.path.normcase(new) and _holds_files(old / "memory"):
+            hints.append(f"舊命名的資料夾 {old / 'memory'} 還有記憶檔。如果它們確實是這個專案的，複製下一行"
+                         f"{'（PowerShell）' if windows else ''}可以搬到 {new / 'memory'}（已有的同名檔案不會被蓋掉）：\n"
+                         f"{_move_memory_command(old, new, windows=windows)}")
+    return hints
 
 
 def _migrate_legacy_folder(projects: Path, path: Path) -> str:
@@ -238,7 +264,7 @@ def _migrate_legacy_folder(projects: Path, path: Path) -> str:
             if not _owned_by(old, path):
                 note = (f"· 找到舊命名的資料夾 {old}，但裡面的紀錄不能證明它只屬於 {path}（舊命名會讓不同路徑共用同一個資料夾），"
                         f"所以沒有動它；這個專案改用 {new}")
-                if not (old / "memory").is_dir():
+                if not _holds_files(old / "memory"):
                     return note
                 windows = sys.platform == "win32"
                 # 指令單獨一行，整行複製貼上就能執行；是否搬由使用者決定（猜錯會讓記憶跨專案外洩）
