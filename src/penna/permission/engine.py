@@ -42,7 +42,7 @@ from .bash_policy import (
     shell_drive_path,
     split_words,
 )
-from .modes import MODES as MODES
+from .modes import MODES as MODES, never_asks
 from .rules import Rule, parse_rule
 
 Verdict = Literal["allow", "ask", "deny"]
@@ -909,9 +909,14 @@ class CheckScope:
     mode: str
     workdir: Path
     trace_outputs: Path | None = None   # 這個對話的 trace outputs/：被清掉的工具結果全文放這裡，模型可以讀回
+    deny_asks: bool = False             # 從不詢問，不跟著模式走：dontAsk 父 agent 的 plan 子 agent 本來會問的呼叫也直接拒絕
     # 這個範圍內已解析過的路徑。鍵是解析前的路徑文字，所以 PENNA_HOME、HOME 改了就會重新解析
     _resolved: dict[tuple[str, str], Path] = field(default_factory=dict, init=False, repr=False,
                                                    compare=False, hash=False)
+
+    @property
+    def never_asks(self) -> bool:
+        return never_asks(self.mode, self.deny_asks)
 
     def resolved(self, path: Path) -> Path:
         """path.resolve()，同一個範圍（一次工具呼叫）內每個路徑只向檔案系統問一次。"""
@@ -1206,8 +1211,8 @@ class PermissionEngine:
         return d if d is not None else self._default(at, tool, args)
 
     def convert_ask(self, at: CheckScope, tool: Tool, args: dict, d: Decision) -> Decision:
-        """dontAsk 不詢問使用者：把 ask 轉成拒絕；其他判定原樣回傳。"""
-        return dont_ask_denial(d) if at.mode == "dontAsk" and d.verdict == "ask" else d
+        """從不詢問的範圍（dontAsk，或 dontAsk 父 agent 底下的子 agent）：把 ask 轉成拒絕；其他判定原樣回傳。"""
+        return dont_ask_denial(d) if at.never_asks and d.verdict == "ask" else d
 
     def check(self, at: CheckScope, tool: Tool, args: dict) -> Decision:
         return self.convert_ask(at, tool, args, self.decide(at, tool, args))

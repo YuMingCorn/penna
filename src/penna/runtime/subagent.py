@@ -41,8 +41,11 @@ PARENT_MODE_WINS = frozenset({"bypassPermissions", "acceptEdits", "auto", "plan"
 
 def child_permission_mode(parent_mode: str, requested: Any) -> tuple[str | None, str]:
     """決定子 agent 的權限模式，回傳 (模式, 說明)。
-    沒指定時沿用父 agent；不認得的模式回傳 (None, 錯誤訊息)。父 agent 在 PARENT_MODE_WINS 裡的模式時，子 agent
-    一律用父 agent 的模式（同 Claude Code）；其他父模式下，比父 agent 寬鬆的要求收斂成父 agent 的模式並附說明。"""
+    沒指定時沿用父 agent；不認得的模式回傳 (None, 錯誤訊息)。這裡比 Claude Code 嚴：Claude Code 的子 agent 用自己定義裡
+    寫的模式，只擋 bypassPermissions；penna 的模式是模型呼叫時自己挑的，所以父 agent 在 PARENT_MODE_WINS 裡的模式時，
+    子 agent 一律用父 agent 的模式；其他父模式下，比父 agent 寬鬆的要求收斂成父 agent 的模式並附說明。
+    plan 與 dontAsk 限制的東西不同，排不出高低：dontAsk 父 agent 底下的 plan 子 agent 照 plan 的規則判定，
+    但「從不詢問」另外由 RunConfig.deny_asks 帶下去，本來要問的呼叫直接拒絕。"""
     raw = str(requested or "").strip()
     if not raw:
         return parent_mode, ""
@@ -269,7 +272,8 @@ def agent_tool(max_turns: int = 50) -> Tool:
         "detail it needs. Several Agent calls in one turn run in parallel, a limited number at a time. "
         "Set permission_mode to run the subagent under a stricter mode ('plan' for read-only research, 'dontAsk' "
         "to deny every call that would need approval); it applies only when you run in default or dontAsk mode "
-        "(from dontAsk only 'plan' is stricter), otherwise the subagent runs in your mode.",
+        "(from dontAsk only 'plan' is stricter, and that subagent still never asks the user: a call that would need "
+        "approval is denied), otherwise the subagent runs in your mode.",
         obj({"description": {"type": "string", "description": "3-6 word summary shown to the user"},
              "prompt": {"type": "string", "description": "Complete, self-contained task for the subagent"},
              "node": {"type": "string", "description": "Optional model node name or tier ('primary', 'fast', 'low') to offload this subagent"},

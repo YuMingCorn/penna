@@ -26,6 +26,7 @@ from ..model.dialect import WindowFact
 from ..model.pool import ModelPool
 from ..permission.checkpoint import CheckpointManager
 from ..permission.engine import CheckScope, PermissionEngine
+from ..permission.modes import never_asks
 from ..task.runner import BackgroundTaskRunner
 from ..task.store import TaskStore
 from ..task.worktree import WorktreeManager
@@ -70,6 +71,7 @@ def policy_of(f: Field[Any]) -> Inherit:
 @dataclass(frozen=True)
 class RunConfig:
     mode: str = _policy(Inherit.DERIVE, default="default")
+    deny_asks: bool = _policy(Inherit.DERIVE, default=False)   # 從不詢問，不跟著模式走（見 CheckScope.deny_asks）
     pre_plan_mode: str | None = _policy(Inherit.RESET, default=None)
     max_turns: int = _policy(Inherit.DERIVE, default_factory=lambda: int_constant("DEFAULT_MAX_TURNS"))
     max_stop_continuations: int = _policy(Inherit.INHERIT, default=3)
@@ -215,6 +217,7 @@ Derivation = Callable[["Agent", ChildSpec], Any]
 
 CONFIG_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
     "mode": lambda parent, spec: spec.mode,
+    "deny_asks": lambda parent, spec: never_asks(parent.config.mode, parent.config.deny_asks),
     "max_turns": lambda parent, spec: min(parent.config.max_turns, spec.max_turns),
 })
 
@@ -327,7 +330,8 @@ class Agent:
 
     def check_scope(self) -> CheckScope:
         trace = self.scope.session.trace
-        return CheckScope(self.config.mode, self.scope.workdir, trace.root / "outputs" if trace is not None else None)
+        return CheckScope(self.config.mode, self.scope.workdir, trace.root / "outputs" if trace is not None else None,
+                          self.config.deny_asks)
 
     def window_tokens(self) -> int:
         fact = getattr(self.scope.model, "window", None)
