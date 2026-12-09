@@ -66,6 +66,17 @@ def window_warnings(agent: Agent) -> list[str]:
     return out
 
 
+def single_slot_notice(agent: Agent) -> str | None:
+    """One startup line when the precompute strategy runs on a server with a single slot: the background summary then
+    waits for the main turn instead of running beside it. Precompute stays on."""
+    if agent.config.compaction.strategy != "precompute":
+        return None
+    model = getattr(agent.scope.model, "base", agent.scope.model)
+    if getattr(model, "max_concurrency", 0) != 1:
+        return None
+    return "· 這台模型伺服器只有一個 slot，背景摘要無法和主要回合同時進行（仍照設定使用 precompute 策略）。"
+
+
 def _window(app: App) -> int:
     return effective_window(app.agent, app.cfg)
 

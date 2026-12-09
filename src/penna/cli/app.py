@@ -607,7 +607,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     import asyncio
     from rich.text import Text
 
-    from .views import background_summary_label, context_estimate, effective_window, window_warnings
+    from .views import background_summary_label, context_estimate, effective_window, single_slot_notice, window_warnings
 
     json_out = bool(args.prompt) and args.output_format != "text"
     def compaction_thresholds() -> tuple[int, int]:
@@ -645,6 +645,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                                           settle_other_nodes(agent))
         for note in window_warnings(agent):
             console.print(Text(note, style="yellow"))
+        if (slot_note := single_slot_notice(agent)) is not None:
+            console.print(Text(slot_note, style="dim"))
 
         if args.web:
             if agent.services.mcp is not None and agent.services.mcp.configs:
