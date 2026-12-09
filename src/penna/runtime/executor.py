@@ -653,7 +653,7 @@ class StreamingToolExecutor:
                 return
             req = ev.PermissionRequest(tool_call_id=c.id, tool=c.name, args=args, reason=d.reason,
                                        suggestion=[str(r) for r in perms.suggest_rules(at, tool, args)],
-                                       persist=perms.persists(tool))
+                                       persist=perms.persists(tool), source=d.source)
             yield req
             if self.can_use_tool is None:
                 ans = PermissionResult(False, "非互動模式，無法向使用者確認")

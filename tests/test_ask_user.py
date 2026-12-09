@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 import subprocess
 
@@ -715,6 +716,23 @@ async def test_the_text_permission_prompt_lists_deny_first_and_an_empty_answer_d
     shown = out.getvalue()
     assert shown.index("[n] 拒絕") < shown.index("[y] 允許") < shown.index("[a] 一律允許")
     assert "[n] 拒絕" in next(line for line in shown.splitlines() if "（預設）" in line)
+
+
+@pytest.mark.asyncio
+async def test_a_user_memory_approval_shows_the_full_path_and_the_whole_content():
+    """B2：使用者層記憶的寫入確認不能把路徑和內容截成一行 80 字。"""
+    router, out, console, _ = terminal()
+    can_use_tool = make_permission_prompt(console, Renderer(console), router)
+    path = "C:\\Users\\someone\\.penna\\memory\\" + "very_long_directory_name\\" * 3 + "feedback_tail_name.md"
+    content = "# 規則\n" + "每個專案都要先跑測試。" * 12 + "\nLAST-LINE-OF-CONTENT"
+    req = ev.PermissionRequest(tool_call_id="p1", tool="Write", args={"file_path": path, "content": content},
+                               reason="寫入使用者層記憶", source="memory")
+
+    await drive(router, can_use_tool(req), "n")
+
+    shown = re.sub(r"\s+", "", out.getvalue())
+    assert re.sub(r"\s+", "", path) in shown and "feedback_tail_name.md" in shown
+    assert "LAST-LINE-OF-CONTENT" in shown and "每個專案都要先跑測試。" * 12 in shown
 
 
 @pytest.mark.asyncio

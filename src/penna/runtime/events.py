@@ -76,6 +76,7 @@ class PermissionRequest(Event):
     reason: str
     suggestion: list[str] = field(default_factory=list)
     persist: bool = False
+    source: str = ""          # 這個「要確認」的判定從哪來（Decision.source），例如 "memory"
 
 
 @dataclass(kw_only=True)

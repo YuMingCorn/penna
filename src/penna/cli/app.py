@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import signal
 import sys
@@ -347,7 +348,13 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
         async with lock:
             renderer.end_stream()
             who = "" if req.agent == "lead" else f"[{req.agent}] "
-            console.print(Text(f"  {who}{req.tool}({fmt_args(req.args)})", style="yellow"), soft_wrap=True)
+            if req.source == "memory":      # 使用者層記憶會載入每個專案：路徑和內容要完整給人看，不能截成一行
+                console.print(Text(f"  {who}{req.tool}", style="yellow"), soft_wrap=True)
+                for key, val in req.args.items():
+                    console.print(Text(f"    {key}: {val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)}",
+                                       style="yellow"), soft_wrap=True)
+            else:
+                console.print(Text(f"  {who}{req.tool}({fmt_args(req.args)})", style="yellow"), soft_wrap=True)
             can_always = bool(req.suggestion)
             suggestion = ", ".join("修改這個資料夾裡的檔案，penna 設定、.git、.env、AGENTS.md 除外" if s == "Edit(./**)" else s
                                    for s in req.suggestion) if can_always else ""

@@ -350,3 +350,26 @@ async def test_the_context_report_has_one_memory_row_per_scope_with_its_topic_co
     await dispatch("/context", app)
     words = [line.split() for line in out(app).splitlines() if "default" in line and "個主題" in line]
     assert {w[1]: w[3] for w in words} == {"project": "1", "user": "2"}
+
+
+@pytest.mark.asyncio
+async def test_the_approval_request_for_a_user_memory_write_says_it_comes_from_the_memory_rule(world):
+    """B2：確認提示靠 request.source 知道要把路徑和內容完整列出。"""
+    from penna.runtime import events as ev
+    from penna.runtime.executor import PermissionResult
+    from penna.runtime.loop import query
+    from .agent_factory import make_agent
+    from .fake import FakeModel, call, text
+
+    work, _hidden, layout = world
+    seen: list[ev.PermissionRequest] = []
+
+    async def asker(req):
+        seen.append(req)
+        return PermissionResult(False)
+
+    args = {"file_path": str(layout.user.dir / "feedback_x.md"), "content": "x"}
+    scoped = scoped_engine(work, "default", memory_layout=layout)
+    agent = make_agent(work, FakeModel(call("Write", args, "a"), text("done")), permissions=scoped)
+    [_ async for _ in query("go", agent, can_use_tool=asker)]
+    assert [r.source for r in seen] == ["memory"]
