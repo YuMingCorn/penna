@@ -36,6 +36,7 @@ from typing import Any
 import penna
 
 from ..terminal.driver import TerminalSession
+from ..terminal.penna_app import prompt_text
 
 MODEL = "scripted-model"
 API_KEY = "e2e-key"
@@ -384,7 +385,7 @@ def run_penna(workdir: Path, server: ScriptedModelServer, prompt: str, *args: st
 def start_tui(workdir: Path, server: ScriptedModelServer, *, home: Path | None = None, inline: bool = False,
               env: dict[str, str] | None = None, timeout: float = 60.0) -> TerminalSession:
     """Start penna in a pseudo terminal (full-screen UI; `inline=True` for the `--no-tui` line UI), talking to
-    `server`. Returns once the welcome screen shows. Use as `with start_tui(...) as term:`."""
+    `server`. Returns once the welcome screen and an empty prompt line show. Use as `with start_tui(...) as term:`."""
     home = home or _default_home(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     argv = [sys.executable, "-m", "penna", "--trust", "--workdir", str(workdir),
@@ -393,6 +394,8 @@ def start_tui(workdir: Path, server: ScriptedModelServer, *, home: Path | None =
     term = TerminalSession.start(argv, {**isolated_env(home, server, tui=True), **(env or {})}, workdir)
     try:
         term.wait_for("Welcome to penna", timeout)
+        term.wait_until(lambda: prompt_text(term) == "", timeout, "an empty prompt line")
+        term.wait_stable(0.5)       # the prompt is drawn before prompt_toolkit starts reading keys
     except BaseException:
         term.close()
         raise
