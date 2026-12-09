@@ -3,8 +3,8 @@
 Every bug below was fixed once by a commit and pinned with one input. Each property states the general rule
 that the fix restored, and every check function takes the memory folder as its first argument. A test runs a
 check over each scope in SCOPES, so a new scope (for example a user folder next to the project folder) is one
-more builder in SCOPES, and one edit in make_layout if MemoryLayout changes. Nothing else in this file builds
-a MemoryLayout.
+more builder in SCOPES. Nothing else in this file builds a MemoryLayout. make_layout gets only a folder today: if
+the user folder becomes a second field of MemoryLayout, make_layout also needs to know which scope it builds.
 
 fix commit  rule that the properties keep
 a4f211d     a long name never cuts into the link, so sync_index lists each topic once and is a fixed point
@@ -154,6 +154,7 @@ def check_every_topic_is_listed_once_and_sync_is_a_fixed_point(folder: Path, top
     for t in topics:
         write_topic(folder, t)
     found = [h.rel for h in scan_headers(layout)]
+    assert sorted(found) == sorted(t.rel for t in topics)
     sync_index(layout)
     first = index_bytes(folder)
     lines = first.decode("utf-8-sig").splitlines()
@@ -233,6 +234,7 @@ def check_hand_written_lines_survive_and_dead_ones_go(folder: Path, topics: list
     for t in topics:
         write_topic(folder, t)
     found = [h.rel for h in scan_headers(layout)]
+    assert sorted(found) == sorted(t.rel for t in topics)
     original = "".join(text + eol for _, text in rows).encode("utf-8")
     if original:
         (folder / INDEX_NAME).write_bytes(original)
@@ -456,8 +458,8 @@ def check_after_the_first_memory_that_is_not_whole_every_later_one_is_listed_by_
 @example(plan=(2000, [4000, 5, 5], [0, 1, 2]))
 @given(plan=recall_plans())
 def test_once_a_recalled_memory_is_cut_or_listed_by_path_every_later_one_is_listed_by_path(scope, plan):
-    """20fb9d7: after a big memory was listed by path, a later small one was still shown whole, so the
-    recall block no longer followed the order of relevance and the budget did not hold."""
+    """20fb9d7: a memory that was cut or listed by path did not use up the budget, so a later small file was
+    still shown whole after a larger file before it had been listed by path."""
     cap, sizes, order = plan
     with sandbox(scope) as (folder, _work, _home):
         check_after_the_first_memory_that_is_not_whole_every_later_one_is_listed_by_path(folder, cap, sizes, order)
