@@ -246,6 +246,19 @@ def _syntax_diagnostic(p: Path, text: str) -> str:
     return ""
 
 
+EOL_SAMPLE_BYTES = 1 << 20
+
+
+def _existing_eol(p: Path) -> str:
+    """已存在的檔案用的換行（和 Edit 同一個判斷：CRLF 比單獨的 LF 多才算 CRLF）；新檔、讀不到的檔是 LF。"""
+    try:
+        with p.open("rb") as f:
+            head = f.read(EOL_SAMPLE_BYTES)
+    except OSError:
+        return "\n"
+    return _eol_of(head.decode("utf-8", errors="replace"))
+
+
 def _write(args: dict, ctx: ToolContext) -> str:
     p = resolve_path(ctx.workdir, args["file_path"])
     content = args.get("content", "")
@@ -253,7 +266,7 @@ def _write(args: dict, ctx: ToolContext) -> str:
         return refusal
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        write_atomic(p, content.replace("\n", os.linesep).encode("utf-8"))
+        write_atomic(p, _to_eol(content, _existing_eol(p)).encode("utf-8"))
     except OSError as e:
         return f"Error: {e}"
     _remember_mtime(ctx, p)

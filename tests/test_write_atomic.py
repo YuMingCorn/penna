@@ -48,10 +48,10 @@ async def test_a_write_that_fails_halfway_leaves_the_original_file_and_no_temp_f
 
 
 @pytest.mark.asyncio
-async def test_write_creates_a_new_file_and_keeps_the_platform_line_ending(tmp_path):
+async def test_write_creates_a_new_file_with_lf_line_endings(tmp_path):
     message = await _run("Write", tmp_path, file_path="sub/new.txt", content="a\nb\n")
     assert message.startswith("Wrote")
-    assert (tmp_path / "sub" / "new.txt").read_bytes() == f"a{os.linesep}b{os.linesep}".encode()
+    assert (tmp_path / "sub" / "new.txt").read_bytes() == b"a\nb\n"
     assert _leftovers(tmp_path / "sub") == []
 
 
