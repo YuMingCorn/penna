@@ -13,6 +13,7 @@ from . import events as ev
 from .usage import UsageTracker
 
 DONE_VISIBLE_S = 30.0
+KEEP_FINISHED = 20             # 完成／停止的 agent 最多留這麼多筆（給 Ctrl+O 展開）；更舊的整筆刪掉，不會越積越多
 LOG_LIMIT = 400                 # 每個 agent 最多留這麼多行逐字稿（Enter 全螢幕看）
 RUNNING, DONE, FAILED, STOPPED = "running", "done", "failed", "stopped"
 MAIN = "main"
@@ -40,6 +41,7 @@ class AgentEntry:
     activity: str = ""            # 例如「執行 Read」
     usage: UsageTracker | None = field(default=None, repr=False)
     stop: Callable[[], bool] | None = field(default=None, repr=False)
+    ended: Callable[[], str | None] | None = field(default=None, repr=False)   # 背景任務已結束時回傳狀態；開始前就被停掉時靠它收尾
     log: list[str] = field(default_factory=list, repr=False)    # 逐字稿：工具呼叫、結果第一行、最後報告
 
 
@@ -116,7 +118,11 @@ class AgentRegistry:
         entry = self._entries.get(name)
         if entry is None or entry.status != RUNNING:
             return
-        entry.status, entry.finished, entry.activity, entry.stop = status, time.monotonic(), "", None
+        entry.status, entry.finished, entry.activity, entry.stop, entry.ended = status, time.monotonic(), "", None, None
+        old = sorted((e for e in self._entries.values() if e.status in (DONE, STOPPED) and e.finished is not None),
+                     key=lambda e: e.finished or 0.0)
+        for e in old[:max(0, len(old) - KEEP_FINISHED)]:
+            del self._entries[e.name]
 
     def stop(self, name: str) -> bool:
         entry = self._entries.get(name)
@@ -130,6 +136,9 @@ class AgentRegistry:
 
     def snapshot(self, now: float) -> list[AgentRow]:
         """now 是 time.monotonic()。main 在最前面，其餘依開始時間排序；完成／停止超過 30 秒的列不回傳，失敗的列留著。"""
+        for entry in list(self._entries.values()):
+            if entry.status == RUNNING and entry.ended is not None and (status := entry.ended()) is not None:
+                self.finish(entry.name, status)
         rows: list[AgentRow] = []
         for entry in sorted(self._entries.values(), key=lambda x: (x.name != MAIN, x.started)):
             if entry.status in (DONE, STOPPED) and entry.finished is not None and now - entry.finished > DONE_VISIBLE_S:

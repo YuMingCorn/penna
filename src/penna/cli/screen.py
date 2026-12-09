@@ -1441,8 +1441,9 @@ class FullScreen:
         def _panel_other(event):
             """面板選中時打其他字：回到輸入框，這個字照常打進去。"""
             self._select(None)
-            if len(event.data) == 1 and event.data.isprintable():
-                self.input_area.buffer.insert_text(event.data)
+            data = event.data.replace("\r\n", "\n").replace("\r", "\n")
+            if data and (len(data) > 1 or data.isprintable()):   # 一般字元與貼上的整段文字都照打進去
+                self.input_area.buffer.insert_text(data)
 
         @kb.add("c-t", filter=composing)
         def _toggle_tasks(event):

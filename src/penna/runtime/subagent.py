@@ -247,6 +247,8 @@ def agent_tool(max_turns: int = 50) -> Tool:
                 registry.clear(name)
                 return ToolOutput(f"Error: {e}", True)
             entry.stop = lambda: runner.kill(rec.id)
+            # 任務在開始前就被停掉時 job() 的 finally 不會跑：由登記表在下一次刷新時照任務狀態收尾
+            entry.ended = lambda: (None if not rec.done else STOPPED if rec.state == "killed" else FAILED)
             wal.log("subagent_started", name=name, tool_call_id=tctx.tool_call_id, mode=mode, background=True,
                     session=child.scope.session.id)
             tctx.send(ev.SubagentSpawned(name=name, description=f"{desc} (background {rec.id})",

@@ -314,3 +314,52 @@ def test_pager_scrolls_and_follows_the_tail():
     assert "row 49" in "".join(t for _, t in pager.render(60, 10)) and pager.top is None
     pager.handle("escape")
     assert pager.closed
+
+
+# ── checker 找到的三個問題 ────────────────────────────────────────────────
+
+def test_finished_agents_beyond_the_keep_limit_are_dropped_from_the_registry():
+    from penna.runtime.agent_registry import DONE, KEEP_FINISHED
+    reg = AgentRegistry()
+    for i in range(KEEP_FINISHED + 5):
+        reg.start(f"a{i}")
+        reg.note(f"a{i}", "line")
+        reg.finish(f"a{i}", DONE)
+    assert reg.transcript("a0") == [] and reg.transcript("a4") == []
+    assert reg.transcript(f"a{KEEP_FINISHED + 4}") == ["line"]
+
+
+def test_a_failed_agent_is_never_dropped_by_the_keep_limit():
+    from penna.runtime.agent_registry import DONE, FAILED, KEEP_FINISHED
+    reg = AgentRegistry()
+    reg.start("bad")
+    reg.finish("bad", FAILED)
+    for i in range(KEEP_FINISHED + 3):
+        reg.start(f"a{i}")
+        reg.finish(f"a{i}", DONE)
+    assert any(r.name == "bad" and r.status == FAILED for r in reg.snapshot(time.monotonic()))
+
+
+def test_a_task_stopped_before_it_started_does_not_stay_running():
+    from penna.runtime.agent_registry import STOPPED
+    reg = AgentRegistry()
+    entry = reg.start("early", background=True)
+    state = {"done": None}
+    entry.ended = lambda: state["done"]
+    assert reg.snapshot(time.monotonic())[-1].status == "running"
+    state["done"] = STOPPED                      # 背景任務在 job() 開始前就被停掉
+    row = reg.snapshot(time.monotonic())[-1]
+    assert row.status == STOPPED and not row.stoppable
+    reg.clear("early")
+    assert all(r.name != "early" for r in reg.snapshot(time.monotonic()))
+
+
+@pytest.mark.asyncio
+async def test_pasting_while_a_row_is_selected_lands_in_the_input_box(tmp_path):
+    reg = registry_with("a")
+    async with Harness(tmp_path) as h:
+        wire(h, reg, [])
+        h.keys(DOWN)
+        await until(lambda: h.screen._agent_sel == "a")
+        h.keys("\x1b[200~hello world\x1b[201~")
+        await until(lambda: h.screen.input_area.text == "hello world")
