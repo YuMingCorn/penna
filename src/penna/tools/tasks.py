@@ -293,7 +293,7 @@ def task_tools(store: TaskStore) -> list[Tool]:
             return ToolOutput(f"Error: {bad_meta}", True)
         if tctx.agent is not None:
             gate = tctx.agent.scope.execution_gate
-            decision = gate.check_task_create(store)
+            decision = gate.check_task_create(store, tctx.agent_name)
             _record_gate_trace(tctx, "create", decision, gate)
             if not decision.allowed:
                 return ToolOutput(f"Error: [hard_gate:{decision.gate}] {decision.reason}", True)

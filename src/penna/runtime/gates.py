@@ -15,7 +15,7 @@ from ..permission.bash_policy import (
     known_test_command,
     split_words,
 )
-from ..task.store import TERMINAL_STATUSES, Task, TaskStore
+from ..task.store import Task, TaskStore
 
 _VERIFY_HEADS = frozenset({
     "pytest", "py.test", "mypy", "ruff", "pyright", "basedpyright", "flake8", "pylint", "tox", "nox",
@@ -361,8 +361,12 @@ class ExecutionGate:
         """Return sorted paths modified after the latest passing verification run."""
         return sorted(p for p, step in self._modified_files.items() if step > self._last_passing_verification_step)
 
-    def check_task_create(self, store: TaskStore) -> GateDecision:
-        """Validate whether a new task can be created under convergence mode and unverified-task cap."""
+    def check_task_create(self, store: TaskStore, agent: str = "lead") -> GateDecision:
+        """Validate whether a new task can be created under convergence mode and the unverified-task cap.
+
+        The cap counts `agent`'s completed tasks that carry no verification evidence. Pending and in_progress
+        tasks never count, so a plan with one task per step can be written in one go.
+        """
         if not self.enabled:
             return GateDecision(True, "ok")
         if self.in_convergence_mode:
@@ -376,7 +380,8 @@ class ExecutionGate:
                     "cannot create new tasks; finish and verify existing work."
                 ),
             )
-        unverified = [t for t in store.list() if t.status not in TERMINAL_STATUSES and not t.verification_evidence.strip()]
+        unverified = [t for t in store.list()
+                      if t.status == "completed" and t.owner == agent and not t.verification_evidence.strip()]
         if len(unverified) >= self.max_unverified_tasks:
             self.overreach_rejects += 1
             ids = ", ".join(f"#{t.id}" for t in unverified)
@@ -384,8 +389,8 @@ class ExecutionGate:
                 False,
                 "unverified_cap",
                 reason=(
-                    f"Cannot create new task: {len(unverified)} open unverified tasks already exist "
-                    f"(limit {self.max_unverified_tasks}: {ids}). Verify and complete existing tasks first."
+                    f"Cannot create new task: {len(unverified)} completed tasks have no verification evidence "
+                    f"(limit {self.max_unverified_tasks}: {ids}). Add verification_evidence to them with TaskUpdate first."
                 ),
                 details=MappingProxyType({"unverified_tasks": tuple(t.id for t in unverified), "limit": self.max_unverified_tasks}),
             )

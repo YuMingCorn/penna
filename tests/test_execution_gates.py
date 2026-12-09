@@ -101,21 +101,44 @@ async def test_wip_limit_hard_reject_and_overreach_metrics(tmp_path: Path) -> No
     assert metrics.overreach_rejects == 1
 
 
+def _complete_without_evidence(store: TaskStore, subject: str, agent: str) -> str:
+    """A task closed outside the gate (gates were off, an older version, another writer): completed, no evidence."""
+    task = store.create(subject)
+    store.update(task.id, agent=agent, owner=agent, status="completed")
+    return task.id
+
+
 @pytest.mark.asyncio
-async def test_unverified_task_cap_hard_reject(tmp_path: Path) -> None:
-    turns = [call("TaskCreate", {"subject": f"task {i}"}, f"c{i}") for i in range(1, MAX_UNVERIFIED_TASKS + 2)]
-    turns.append(call("TaskUpdate", {"taskId": "1", "status": "completed", "verification_evidence": "verified"}, "u1"))
-    turns.append(call("TaskCreate", {"subject": "task extra"}, "c_extra"))
-    turns.append(text("done"))
-    model = FakeModel(*turns)
+async def test_pending_tasks_are_not_capped_so_a_plan_can_be_written_in_one_go(tmp_path: Path) -> None:
+    steps = MAX_UNVERIFIED_TASKS + 2
+    model = FakeModel(*(call("TaskCreate", {"subject": f"step {i}"}, f"c{i}") for i in range(1, steps + 1)),
+                      text("planned"))
     agent, _ = _make_gated_agent(tmp_path, model)
 
-    events = await _collect(agent)
-    results = _tool_results(events)
-    rejected = results[MAX_UNVERIFIED_TASKS]
-    assert rejected.is_error and "[hard_gate:unverified_cap]" in rejected.content
-    after_complete = results[MAX_UNVERIFIED_TASKS + 2]
-    assert not after_complete.is_error and "Created task #4" in after_complete.content
+    results = _tool_results(await _collect(agent))
+    assert [r.is_error for r in results] == [False] * steps
+    assert len(agent.services.tasks.list()) == steps
+    assert agent.scope.execution_gate.metrics().overreach_rejects == 0
+
+
+@pytest.mark.asyncio
+async def test_unverified_task_cap_counts_my_completed_tasks_without_evidence(tmp_path: Path) -> None:
+    model = FakeModel(
+        call("TaskCreate", {"subject": "blocked by the cap"}, "c1"),
+        call("TaskUpdate", {"taskId": "4", "verification_evidence": "verified"}, "u1"),
+        call("TaskCreate", {"subject": "fits now"}, "c2"),
+        text("done"))
+    agent, _ = _make_gated_agent(tmp_path, model)
+    store = agent.services.tasks
+    for i in range(MAX_UNVERIFIED_TASKS):
+        _complete_without_evidence(store, f"theirs {i}", "someone-else")   # other agents' tasks do not count
+    mine = [_complete_without_evidence(store, f"mine {i}", "lead") for i in range(MAX_UNVERIFIED_TASKS)]
+    assert mine[0] == "4"
+
+    results = _tool_results(await _collect(agent))
+    assert results[0].is_error and "[hard_gate:unverified_cap]" in results[0].content
+    assert not results[1].is_error
+    assert not results[2].is_error and "fits now" in results[2].content
     assert agent.scope.execution_gate.metrics().overreach_rejects == 1
 
 
