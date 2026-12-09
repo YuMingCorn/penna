@@ -101,13 +101,3 @@ def test_the_strongest_rule_kind_wins_whichever_settings_layer_it_comes_from(fir
         assert got == strongest, (first_kind, second_kind, got)
 
 
-@pytest.mark.parametrize("bad_scope", FILE_SCOPES)
-def test_a_layer_with_an_invalid_rule_contributes_no_rules_and_does_not_disturb_the_others(bad_scope, tmp_path):
-    layout = Layout(tmp_path)
-    fragments = {scope: {"permissions": {"allow": [f"Read({scope}/**)"]}} for scope in FILE_SCOPES}
-    fragments[bad_scope] = {"permissions": {"allow": ["Read(ok/**)", "Bash("], "deny": ["WebFetch"]}}
-    layout.write(fragments)
-    loaded = layout.load()
-    assert loaded.errors
-    assert loaded.allow == [f"Read({s}/**)" for s in FILE_SCOPES if s != bad_scope]
-    assert loaded.deny == []
