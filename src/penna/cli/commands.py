@@ -987,8 +987,9 @@ def _forget_node_key(app: App, key_var: str) -> str:
         return f"金鑰變數 {key_var} 還有節點 {users[0]} 在用，所以留在 ~/.penna/.env。"
     try:
         removed = remove_user_env_var(key_var)
-    except OSError as e:
-        return f"節點的金鑰還留在 ~/.penna/.env 的 {key_var}，刪不掉（{e.strerror or type(e).__name__}）；請自己編輯那個檔案。"
+    except (OSError, UnicodeDecodeError) as e:   # 不是 UTF-8 的 .env 也只是刪不掉，不讓 /model remove 半途當掉
+        why = (e.strerror if isinstance(e, OSError) else "") or type(e).__name__
+        return f"節點的金鑰還留在 ~/.penna/.env 的 {key_var}，刪不掉（{why}）；請自己編輯那個檔案。"
     return (f"已把金鑰那一行 {key_var} 從 ~/.penna/.env 刪掉。" if removed
             else f"~/.penna/.env 裡本來就沒有 {key_var}。")
 

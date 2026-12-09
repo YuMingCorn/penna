@@ -416,6 +416,15 @@ async def test_model_remove_keeps_the_key_line_while_another_node_still_names_th
     assert "還有節點 twin 在用" in out(app) and KEY not in out(app)
 
 
+@pytest.mark.asyncio
+async def test_model_remove_with_a_non_utf8_user_dotenv_reports_and_does_not_crash(tmp_path):
+    app = make_app(tmp_path)
+    await dispatch(f"/model add my-node http://side.test/v1 m low --api-key {KEY}", app)
+    user_env_path().write_bytes(b"PENNA_KEY_MY_NODE=\xff\xfe\n")
+    await dispatch("/model remove my-node", app)
+    assert "刪不掉（UnicodeDecodeError）" in out(app) and KEY not in out(app)
+
+
 # ---- R8：default 節點也會說「環境變數／旗標蓋過它」 ----
 
 @pytest.mark.asyncio
