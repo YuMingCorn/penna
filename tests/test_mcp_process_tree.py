@@ -2,7 +2,7 @@
 
 - close() 之後，伺服器自己啟動的所有行程（孫行程）都要結束：伺服器卡住不理 stdin EOF，
   或伺服器已正常結束但孫行程還在（孤兒），兩種都要處理。
-- annotations.readOnlyHint 只有「布林 true」才讓工具變成唯讀（預設模式不再詢問）。
+- annotations.readOnlyHint 只有「布林 true」、而且伺服器標了 trust 才讓工具變成唯讀（預設模式不再詢問）。
 - 唯讀工具可能被執行器並行呼叫：同一個 client 的 request 必須序列化（stdio 與 HTTP 都一樣）。
 """
 
@@ -252,10 +252,11 @@ HINTED_TOOLS = [
 
 
 @pytest.mark.asyncio
-async def test_only_a_boolean_true_read_only_hint_skips_the_permission_prompt(tmp_path):
+async def test_on_a_trusted_server_only_a_boolean_true_read_only_hint_skips_the_permission_prompt(tmp_path):
     client, grandchild = await _start(tmp_path, "orphan", tools=HINTED_TOOLS, exit_grace_s=30.0)
     try:
-        tools = {t.name.removeprefix("mcp__fake__"): t for t in await mcp_tools_from_client(client)}
+        tools = {t.name.removeprefix("mcp__fake__"): t
+                 for t in await mcp_tools_from_client(client, trusted=True)}
         engine = scoped_engine(tmp_path)   # 預設模式
         verdicts = {name: engine.check(tool, {}).verdict for name, tool in tools.items()}
         assert verdicts == {"reads": "allow", "writes": "ask", "plain": "ask", "string_true": "ask",

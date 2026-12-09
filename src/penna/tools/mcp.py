@@ -218,7 +218,9 @@ def _result_to_output(result: dict) -> ToolOutput:
 _SERVER_ERROR_MARGIN_S = 10
 
 
-async def mcp_tools_from_client(client: _MCPBaseClient) -> list[Tool]:
+async def mcp_tools_from_client(client: _MCPBaseClient, *, trusted: bool = False) -> list[Tool]:
+    """trusted：設定裡標了 "trust": true 的伺服器。只有它宣告的 readOnlyHint 才算數；伺服器自己的宣告不可信，
+    沒標的伺服器工具一律不是唯讀（預設模式詢問、plan 模式拒絕）。"""
     out = []
     for spec in await client.list_tools():
         tool_name = spec["name"]
@@ -230,7 +232,7 @@ async def mcp_tools_from_client(client: _MCPBaseClient) -> list[Tool]:
                 return ToolOutput(f"Error: {e}", is_error=True)
 
         annotations = spec.get("annotations")
-        read_only = isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
+        read_only = trusted and isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
         out.append(Tool(
             name=f"{MCP_TOOL_PREFIX}{client.name}__{tool_name}",
             description=spec.get("description") or f"MCP tool {tool_name} from {client.name}",
@@ -367,7 +369,7 @@ class MCPManager:
             return self._record(name, connected=False, error="missing stdio command or url")
         try:
             await client.initialize()
-            tools = await mcp_tools_from_client(client)
+            tools = await mcp_tools_from_client(client, trusted=cfg.get("trust") is True)
             registry.add(*tools)
             self.clients[name] = client
             return self._record(name, connected=True, tool_count=len(tools))
