@@ -52,6 +52,7 @@ testpaths = ["tests"]
 asyncio_default_fixture_loop_scope = "function"
 markers = [
     "terminal: 在真的偽終端機（Windows ConPTY／POSIX pty）裡啟動 penna，用 pyte 讀畫面（tests/terminal）",
+    "e2e: 用真的 penna 行程對腳本化的模型伺服器跑完一個請求（tests/e2e；伺服器會記錄每個請求，工具是真的）",
 ]
 
 [tool.mypy]
