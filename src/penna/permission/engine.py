@@ -71,7 +71,8 @@ def mode_table() -> str:
 
 
 READ_PROBE = Tool("Read", "", {}, run=None, kind="read", read_only=True, path_arg="file_path")
-# Bash 的檔案指令與重新導向目標拿去比對 deny 規則時，充當被寫入的檔案：EDIT_PROBE 比對 Edit(...) 規則，WRITE_PROBE 比對 Write(...) 規則
+# Bash 的檔案指令與重新導向目標拿去比對 deny 規則時，充當被寫入的檔案：EDIT_PROBE 比對 Edit 與 Edit(...) 規則，
+# WRITE_PROBE 只比對 Write(...) 規則（沒有路徑的 Write 只藏起 Write 工具，不約束 Bash）
 EDIT_PROBE = Tool("Edit", "", {}, run=None, kind="edit", path_arg="file_path")
 WRITE_PROBE = Tool("Write", "", {}, run=None, kind="edit", path_arg="file_path")
 
@@ -630,10 +631,6 @@ def _inspect_heredocs(command: str) -> tuple[str | None, bool]:
     return "\n".join(kept), False
 
 
-def _strip_safe_quoted_heredocs(command: str) -> str | None:
-    return _inspect_heredocs(command)[0]
-
-
 class CommandViews(NamedTuple):
     strings: tuple[str, ...]
     opaque: bool
@@ -737,10 +734,170 @@ def _match_views(command: str, depth: int, finds: bool) -> CommandViews:
     return CommandViews(tuple(dict.fromkeys(views)), opaque)
 
 
-def _raw_fragments(command: str) -> list[str]:
-    """指令照 _FINE_SPLIT 切開、引號原樣保留的段落（安全的 quoted heredoc 內文已去掉）。"""
-    source = _strip_safe_quoted_heredocs(command) or command
-    return [f for f in (part.strip() for part in _FINE_SPLIT.split(source)) if f]
+# ---- Read、Edit、Write 的 deny 規則要看的指令段落（Q17）-----------------------------------------------------------
+# 和 _match_views 的差別：Bash 規則寧可多比對（引號裡的文字也當成指令掃），檔案規則寧可少擋（引號裡的 > 與 ( 是字串）。
+_LEX_SPECIAL = re.compile(r"""[\\'"<>$|&;\n\r`(){}]""")
+_DOUBLE_QUOTE_SPECIAL = re.compile(r'[\\"$`]')
+_BODY_SPECIAL = re.compile(r"[\\$`]")
+_HEREDOC_MARK = re.compile(r"""<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|(\\)?([A-Za-z_][A-Za-z0-9_]*))""")
+
+
+class _UnclosedQuote(Exception):
+    """雙引號沒有收尾，看不出哪裡是字串。呼叫端退回不看引號的寬切法。"""
+
+
+def _lex(text: str, i: int, out: list[str], nested: bool) -> int:
+    """從 text[i] 往後掃，只在引號外的運算子（同 _FINE_SPLIT）切開，每一段放進 out；段落保留引號原樣。
+    - 單引號裡的一切都是字串。雙引號裡的 $( ) 與反引號照樣會執行，所以它們的內容也切成段落放進 out，段落本身只留空殼。
+    - heredoc 內文：引號形式（<<'EOF'）整段是資料；沒有引號的形式只有 $( ) 與反引號會執行；開頭是 bash、sh 這類殼層時，內文就是指令。
+    - 單引號沒有收尾時，當成普通字元，後面的指令照樣掃；雙引號沒有收尾時丟 _UnclosedQuote（往下掃會一層層重掃，時間隨巢狀層數倍增）。
+    nested=True 時，掃到與開頭 $( 配對的 ) 就停。回傳停下來的位置。"""
+    buf: list[str] = []
+    depth = 0                                      # nested 時，已經開了幾個 (
+    pending: list[tuple[str, bool, bool]] = []     # 等著讀內文的 heredoc：(結束字串, <<- 嗎, 有引號嗎)
+    line_start = i
+    n = len(text)
+
+    def flush() -> None:
+        fragment = "".join(buf).strip()
+        buf.clear()
+        if fragment:
+            out.append(fragment)
+
+    while i < n:
+        hit = _LEX_SPECIAL.search(text, i)
+        if hit is None:
+            buf.append(text[i:])
+            break
+        buf.append(text[i:hit.start()])
+        i = hit.start()
+        c = text[i]
+        if c == "\\":
+            buf.append(text[i:i + 2])
+            i += 2
+        elif c == "'" and (end := text.find("'", i + 1)) >= 0:
+            buf.append(text[i:end + 1])
+            i = end + 1
+        elif c == '"':
+            piece, i = _double_quoted(text, i, out)
+            buf.append(piece)
+        elif text.startswith("<<<", i) and not text.startswith("<<<(", i):
+            buf.append("<<<")
+            i += 3
+        elif text.startswith("<<", i) and (mark := _HEREDOC_MARK.match(text, i)) is not None:
+            delimiter = next(g for g in (mark[2], mark[3], mark[5]) if g is not None)
+            pending.append((delimiter, bool(mark[1]), mark[5] is None or bool(mark[4])))
+            buf.append(mark[0])
+            i = mark.end()
+        elif c == "\n" and pending:
+            flush()
+            header = text[line_start:i]
+            # 標頭結尾的 | 把內文接給下一行的指令（cat <<EOF | 之後下一行是 bash）：看不出接給誰，內文當成指令
+            runs_commands = _header_invokes_unsafe_command(header) or header.rstrip().endswith(("|", "|&"))
+            i = _skip_heredoc_bodies(text, i + 1, pending, runs_commands, out)
+            pending.clear()
+            line_start = i
+        elif (op := _FINE_SPLIT.match(text, i)) is None:      # 不是運算子的 < > $ 或沒有收尾的單引號
+            buf.append(c)
+            i += 1
+        else:
+            if nested and op[0] == ")":
+                if depth == 0:
+                    flush()
+                    return op.end()
+                depth -= 1
+            elif nested and op[0] in ("(", "$(", "<(", ">("):
+                depth += 1
+            flush()
+            i = op.end()
+            if op[0] == "\n":
+                line_start = i
+    flush()
+    return n
+
+
+def _double_quoted(text: str, start: int, out: list[str]) -> tuple[str, int]:
+    """text[start] 是 "。回傳 (這個字串的原文，$( ) 與反引號換成空殼；字串之後的位置)。
+    $( ) 與反引號裡的指令放進 out。沒有收尾的引號丟 _UnclosedQuote。"""
+    parts = ['"']
+    found: list[str] = []
+    i, n = start + 1, len(text)
+    while i < n:
+        hit = _DOUBLE_QUOTE_SPECIAL.search(text, i)
+        if hit is None:
+            raise _UnclosedQuote
+        parts.append(text[i:hit.start()])
+        i = hit.start()
+        c = text[i]
+        if c == '"':
+            out.extend(found)
+            return "".join(parts) + '"', i + 1
+        if c == "\\":
+            parts.append(text[i:i + 2])
+            i += 2
+        elif text.startswith("$(", i):
+            i = _lex(text, i + 2, found, True)
+            parts.append("$()")
+        elif c == "`" and (end := text.find("`", i + 1)) >= 0:
+            _lex(text[i + 1:end], 0, found, False)
+            parts.append("``")
+            i = end + 1
+        else:                                                # 單獨的 $ 或沒有收尾的反引號
+            parts.append(c)
+            i += 1
+    raise _UnclosedQuote
+
+
+def _skip_heredoc_bodies(text: str, i: int, pending: list[tuple[str, bool, bool]], runs_commands: bool,
+                         out: list[str]) -> int:
+    """text[i] 是 heredoc 內文的第一行。依序跳過每個 heredoc 到結束字串那一行，回傳之後的位置。"""
+    n = len(text)
+    for delimiter, strip_tabs, quoted in pending:
+        start = i
+        while i < n:
+            end = n if (found := text.find("\n", i)) < 0 else found
+            line = text[i:end].rstrip("\r")
+            i = min(end + 1, n)
+            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                break
+        if runs_commands:                                    # bash <<EOF：內文是要執行的指令
+            _lex(text[start:i], 0, out, False)
+        elif not quoted:                                     # 沒有引號：內文是資料，只有 $( ) 與反引號會執行
+            _body_substitutions(text[start:i], out)
+    return i
+
+
+def _body_substitutions(body: str, out: list[str]) -> None:
+    i = 0
+    while (hit := _BODY_SPECIAL.search(body, i)) is not None:
+        i = hit.start()
+        if body[i] == "\\":
+            i += 2
+        elif body.startswith("$(", i):
+            i = _lex(body, i + 2, out, True)
+        elif body[i] == "`" and (end := body.find("`", i + 1)) >= 0:
+            _lex(body[i + 1:end], 0, out, False)
+            i = end + 1
+        else:
+            i += 1
+
+
+def _file_deny_views(command: str) -> list[tuple[str, bool]]:
+    """Read、Edit、Write 的 deny 規則要看的 (一段指令, 要不要看重新導向)。引號外的運算子才切開（_lex）；
+    每一段原樣看一次（引號還在，所以看得出 > 是不是字串），再看它實際執行的指令（包在 timeout、env 裡的）。
+    後者已經去掉引號，看不出 > 是不是字串，所以不看重新導向。"""
+    finds = bool(_FIND_WORD.search(_bare(command)))
+    fragments: list[str] = []
+    try:
+        _lex(command.replace("\r\n", "\n"), 0, fragments, False)
+    except (RecursionError, _UnclosedQuote):     # 巢狀幾百層、或雙引號沒有收尾：退回不看引號的切法，寧可多擋
+        fragments = [f for f in (part.strip() for part in _FINE_SPLIT.split(command)) if f]
+    views: dict[tuple[str, bool], None] = {}
+    for fragment in fragments:
+        views[(fragment, True)] = None
+        for view in _executed_command_views(fragment, 0, finds).strings:
+            views[(view, False)] = None
+    return list(views)
 
 
 @dataclass(frozen=True)
@@ -973,23 +1130,25 @@ class PermissionEngine:
 
     def _bash_file_deny(self, at: CheckScope, command: str) -> Decision | None:
         """Read、Edit、Write 的 deny 規則也約束 Bash（Q17）：認得的檔案指令（cat、head、tail、sed、tee 這類）的運算元，
-        和 > >> < 的重新導向目標，拿去比對規則。盡力而為，不是安全邊界：只看指令文字（見 bash_policy.file_targets）。"""
-        probes = [p for p in (READ_PROBE, EDIT_PROBE, WRITE_PROBE) if any(self._rule_applies(r, p) for r in self.deny)]
+        和 > >> < 的重新導向目標，拿去比對規則。盡力而為，不是安全邊界：只看指令文字（見 bash_policy.file_targets）。
+        沒有路徑的 Write 規則只藏起 Write 工具，不約束 Bash：Bash 的寫入對應 Edit，Write(路徑) 才拿去比對。"""
+        probes = [(READ_PROBE, [r for r in self.deny if self._rule_applies(r, READ_PROBE)]),
+                  (EDIT_PROBE, [r for r in self.deny if self._rule_applies(r, EDIT_PROBE)]),
+                  (WRITE_PROBE, [r for r in self.deny if r.tool == WRITE_PROBE.name and r.spec is not None])]
+        probes = [(probe, rules) for probe, rules in probes if rules]
         if not probes:
             return None
-        # 包在 timeout、env 裡的指令只有去掉引號的版本（deny_ask_match_views），重新導向要看原樣的段落
-        views = [(v, False) for v in deny_ask_match_views(command).strings] + [(f, True) for f in _raw_fragments(command)]
         checked: set[tuple[str, str]] = set()      # 同一個檔案在好幾段、好幾個運算元出現，只比對一次
-        for view, redirects in views:
+        for view, redirects in _file_deny_views(command):
             reads, writes = file_targets(view, redirects)
-            for probe in probes:
+            for probe, rules in probes:
                 reading = probe is READ_PROBE
                 for path in reads if reading else writes:
                     if (probe.name, path) in checked:
                         continue
                     checked.add((probe.name, path))
                     try:
-                        rule = self._any(at, self.deny, probe, {"file_path": path})
+                        rule = self._any(at, rules, probe, {"file_path": path})
                     except (OSError, ValueError):    # 路徑文字不是合法路徑（含 NUL、Windows 不接受的字元）：略過這一個
                         continue
                     if rule is not None:

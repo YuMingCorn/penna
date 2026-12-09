@@ -6,13 +6,17 @@ from pathlib import Path
 
 import pytest
 
-from penna.permission.engine import SECRET_ENV_REASON, _strip_safe_quoted_heredocs
+from penna.permission.engine import SECRET_ENV_REASON, _inspect_heredocs
 from penna.tools import default_tools
 
 from .agent_factory import scoped_engine
 
 BASH = default_tools().get("Bash")
 WORKDIR = Path(tempfile.mkdtemp()).resolve()
+
+
+def _strip_safe_quoted_heredocs(command: str) -> str | None:
+    return _inspect_heredocs(command)[0]
 
 
 def check(command: str, mode: str = "default", workdir: Path = WORKDIR, **rules):

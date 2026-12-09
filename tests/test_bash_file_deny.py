@@ -192,3 +192,148 @@ async def test_the_model_cannot_write_a_denied_file_through_a_redirect(tmp_path)
     result = next(e for e in events if isinstance(e, ev.ToolResult))
     assert result.is_error and "Edit(denied.txt)" in result.content
     assert not (tmp_path / "denied.txt").exists()
+
+
+# ---- 引號裡的文字是字串，不是指令（審計 3）---------------------------------------------------------
+# 用 bypassPermissions：.env 另有「放金鑰的檔案」護欄會問，這裡只看 deny 規則有沒有誤擋。
+
+ENV_READ_DENY = {"deny": ["Read(.env)"]}
+
+
+@pytest.mark.parametrize("command", [
+    'git commit -m "fix: reading (cat .env) is denied"',
+    'git commit -m "fix: one\n\ngrep KEY .env\ncat .env shows the keys"',
+    'gh pr create --title t --body "step 1; cat .env | head\nstep 2 && grep KEY .env"',
+    "git commit -m 'fix: (cat .env) and $(cat .env) and `cat .env`'",
+    "echo 'a; cat .env'",
+    'echo "a & cat .env"',
+])
+def test_text_inside_quotes_is_not_scanned_as_a_command(tmp_path, command):
+    d = check(tmp_path, command, "bypassPermissions", **ENV_READ_DENY)
+    assert d.verdict == "allow", (command, d)
+
+
+@pytest.mark.parametrize("rule", ["Write", "Edit", "Edit(./**)", "Edit(**)"])
+@pytest.mark.parametrize("command", [
+    "python -c 'print(1 if 2>1 else 0)'",
+    "node -e 'console.log(a => a)'",
+    "awk '{ if ($3 > 100) print }' data.txt",
+    "jq 'select(.n > 3)' data.json",
+    "python -c \"print(1 if 2>1 else 0)\"",
+])
+def test_a_comparison_inside_quotes_is_not_a_redirect_under_a_write_rule(tmp_path, command, rule):
+    d = check(tmp_path, command, "bypassPermissions", deny=[rule])
+    assert d.verdict == "allow", (command, rule, d)
+
+
+@pytest.mark.parametrize("command", [
+    "timeout 5 cat .env", "bash -c 'cat .env'", 'echo "$(cat .env)"', "echo `cat .env`", 'echo "`cat .env`"',
+    "echo $(cat .env)", "echo hi; cat .env", "echo 'x' && cat .env", 'echo "x"; cat .env',
+    "git commit -m 'don't'; cat .env", "cat .env # note",
+    "cat <(cat .env)", 'echo "a (b)" | cat .env',
+])
+def test_a_file_read_outside_the_quotes_or_inside_a_substitution_is_still_denied(tmp_path, command):
+    d = check(tmp_path, command, "bypassPermissions", **ENV_READ_DENY)
+    assert d.verdict == "deny" and d.source == "rule", (command, d)
+
+
+def test_a_redirect_outside_the_quotes_is_still_a_write(tmp_path):
+    rules = {"deny": ["Edit(.env)"]}
+    assert verdict(tmp_path, "echo x > .env", "bypassPermissions", **rules) == "deny"
+    assert verdict(tmp_path, 'echo "a > b" > .env', "bypassPermissions", **rules) == "deny"
+    assert verdict(tmp_path, 'echo "a > .env"', "bypassPermissions", **rules) == "allow"
+    assert verdict(tmp_path, 'echo "$(echo x > .env)"', "bypassPermissions", **rules) == "deny"
+
+
+def test_a_quote_without_an_end_does_not_hide_the_commands_after_it(tmp_path):
+    assert verdict(tmp_path, "echo it's; cat .env", "bypassPermissions", **ENV_READ_DENY) == "deny"
+    assert verdict(tmp_path, 'echo 5" ; cat .env', "bypassPermissions", **ENV_READ_DENY) == "deny"
+
+
+def test_an_unclosed_double_quote_is_scanned_once_not_once_per_nesting_level(tmp_path, monkeypatch):
+    from penna.permission import engine
+
+    scans = []
+    real_lex = engine._lex
+
+    def counting_lex(*args):
+        scans.append(1)
+        assert len(scans) < 2000, "the scan repeats itself on an unclosed quote"
+        return real_lex(*args)
+
+    monkeypatch.setattr(engine, "_lex", counting_lex)
+    unclosed = '"$(' * 40 + "cat .env"
+    assert verdict(tmp_path, unclosed, "bypassPermissions", **ENV_READ_DENY) == "deny"      # 退回寬切法，照樣擋
+    assert len(scans) < 200
+
+
+def test_quotes_nested_hundreds_deep_fall_back_to_the_wide_scan_instead_of_crashing(tmp_path):
+    deep = '"$(' * 700 + "cat .env" + ')"' * 700
+    assert verdict(tmp_path, deep, "bypassPermissions", **ENV_READ_DENY) == "deny"
+    assert verdict(tmp_path, '"$(' * 60 + "cat .env" + ')"' * 60, "bypassPermissions", **ENV_READ_DENY) == "deny"
+
+
+def test_the_heredoc_commit_message_pattern_is_data_and_a_command_after_it_is_not(tmp_path):
+    message = ("git commit -m \"$(cat <<'EOF'\nfix: don't (cat .env) now\n\nsecond line: grep KEY .env\n"
+               "cat .env shows it\nEOF\n)\"")
+    assert verdict(tmp_path, message, "bypassPermissions", **ENV_READ_DENY) == "allow"
+    assert verdict(tmp_path, message + " && cat .env", "bypassPermissions", **ENV_READ_DENY) == "deny"
+    body = "gh pr create --body \"$(cat <<'EOF'\n## Why\nit read (cat .env)\nEOF\n)\""
+    assert verdict(tmp_path, body, "bypassPermissions", **ENV_READ_DENY) == "allow"
+
+
+# ---- heredoc 內文（審計 9）-------------------------------------------------------------------------
+
+def test_a_heredoc_body_is_data_whether_or_not_the_delimiter_is_quoted(tmp_path):
+    rules = {"deny": ["Edit(.env)"]}
+    for delimiter in ("<<EOF", "<<'EOF'", '<<"EOF"', "<<\\EOF", "<<-EOF"):
+        command = f"cat >> README.md {delimiter}\ncp .env.example .env\necho x > .env\nEOF"
+        assert verdict(tmp_path, command, "bypassPermissions", **rules) == "allow", delimiter
+
+
+def test_a_command_substitution_in_an_unquoted_heredoc_body_runs_but_in_a_quoted_one_does_not(tmp_path):
+    assert verdict(tmp_path, "cat > a.txt <<EOF\n$(cat .env)\nEOF", "bypassPermissions", **ENV_READ_DENY) == "deny"
+    assert verdict(tmp_path, "cat > a.txt <<EOF\nx `cat .env` y\nEOF", "bypassPermissions", **ENV_READ_DENY) == "deny"
+    assert verdict(tmp_path, "cat > a.txt <<EOF\n$(\ncat .env\n)\nEOF", "bypassPermissions", **ENV_READ_DENY) == "deny"
+    assert verdict(tmp_path, "cat > a.txt <<'EOF'\n$(cat .env)\nEOF", "bypassPermissions", **ENV_READ_DENY) == "allow"
+    assert verdict(tmp_path, "cat > a.txt <<EOF\n\\$(cat .env)\nEOF", "bypassPermissions", **ENV_READ_DENY) == "allow"
+
+
+@pytest.mark.parametrize("command", [
+    "bash <<EOF\ncat .env\nEOF", "sh <<'EOF'\ncat .env\nEOF", "cat <<EOF | bash\ncat .env\nEOF",
+    "ssh host <<EOF\ncat .env\nEOF", "cat <<EOF |\ncat .env\nEOF\nbash", "cat <<'EOF' |\ncat .env\nEOF\nsh",
+    "cat <<EOF |&\ncat .env\nEOF\nbash",
+])
+def test_the_body_of_a_heredoc_fed_to_a_shell_is_still_scanned_as_commands(tmp_path, command):
+    assert verdict(tmp_path, command, "bypassPermissions", **ENV_READ_DENY) == "deny"
+
+
+def test_a_command_after_a_heredoc_is_still_checked_and_each_heredoc_is_decided_alone(tmp_path):
+    command = "cat > a.txt <<'ONE'\ncat .env\nONE\ncat > b.txt <<TWO\ncat .env\nTWO\ncat .env"
+    assert verdict(tmp_path, command, "bypassPermissions", **ENV_READ_DENY) == "deny"
+    assert verdict(tmp_path, command.rsplit("\n", 1)[0], "bypassPermissions", **ENV_READ_DENY) == "allow"
+    assert verdict(tmp_path, "cat <<A <<B\ncat .env\nA\ncat .env\nB", "bypassPermissions", **ENV_READ_DENY) == "allow"
+
+
+# ---- 沒有路徑的 Write 規則不約束 Bash（審計 10）-------------------------------------------------------
+
+@pytest.mark.parametrize("command", [
+    "echo hi > out.txt", "pytest -q 2> err.log", "rm build/x", "sed -i s/a/b/ f.txt", "tee out.txt", "cp a b", "touch x",
+])
+def test_a_write_rule_with_no_path_does_not_bind_bash_but_an_edit_rule_does(tmp_path, command):
+    assert verdict(tmp_path, command, "bypassPermissions", **{"deny": ["Write"]}) == "allow", command
+    assert verdict(tmp_path, command, "bypassPermissions", **{"deny": ["Write(*)"]}) == "allow", command
+    assert verdict(tmp_path, command, "bypassPermissions", **{"deny": ["Edit"]}) == "deny", command
+
+
+def test_a_write_rule_with_no_path_still_hides_and_denies_the_write_tool(tmp_path):
+    engine = scoped_engine(tmp_path, "default", deny=["Write"]).engine
+    write = default_tools().get("Write")
+    assert engine.hidden_from_model(write)
+    assert engine.check(scoped_engine(tmp_path).at, write, {"file_path": "a.txt", "content": "x"}).verdict == "deny"
+
+
+def test_a_write_rule_with_a_path_and_an_edit_rule_with_a_path_still_bind_bash(tmp_path):
+    for rule in ("Write(out.txt)", "Edit(out.txt)", "Write(**/out.txt)"):
+        assert verdict(tmp_path, "echo hi > out.txt", "bypassPermissions", deny=[rule]) == "deny", rule
+        assert verdict(tmp_path, "echo hi > other.txt", "bypassPermissions", deny=[rule]) == "allow", rule
