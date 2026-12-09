@@ -15,7 +15,7 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from penna.context.compact import clear_old_tool_outputs, select_recent_tail
-from penna.context.memory import sync_index
+from penna.context.memory import INDEX_NAME, MemoryLayout, sync_index
 from penna.context.session import INTERRUPTED
 from penna.runtime import events as ev
 from penna.runtime.executor import StreamingToolExecutor
@@ -26,6 +26,14 @@ from penna.tools.tasks import task_tools
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
 
+
+PROPS = settings(
+    max_examples=60,
+    deadline=None,
+    derandomize=True,
+    database=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow],
+)
 
 ASYNC_PROPS = settings(
     max_examples=50,
@@ -46,6 +54,30 @@ ASYNC_PROPS = settings(
 # ===========================================================================
 
 # --- A1: memory.sync_index (commit 2bf0637) --------------------------------
+
+
+@PROPS
+@given(
+    name=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=141, max_size=180),
+)
+@example(name="a" * 141)
+def test_prop_sync_index_idempotent_with_long_memory_names(name: str) -> None:
+    """Part A1 (bug finder): sync_index must stay idempotent even when a memory file's
+    frontmatter name causes `- [name](rel)` to exceed INDEX_LINE_MAX (150 chars).
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        mem_dir = Path(tmp) / "memory"
+        mem_dir.mkdir()
+        (mem_dir / "a.md").write_text(
+            f"---\nname: {name}\ndescription: short\ntype: project\n---\nbody\n",
+            encoding="utf-8",
+        )
+        layout = MemoryLayout(enabled=True, dir=mem_dir, team_dir=None, source="default")
+        sync_index(layout)
+        first = (mem_dir / INDEX_NAME).read_bytes()
+        sync_index(layout)
+        second = (mem_dir / INDEX_NAME).read_bytes()
+        assert second == first
 
 
 # --- A2: Compaction summary fit bound & padding (commits 3b2a190, 7263ce6, fed375e) ---
