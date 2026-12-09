@@ -9,7 +9,7 @@ import asyncio
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Protocol
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Literal, Protocol
 
 from ..config.defaults import float_constant, int_constant
 from ..context.compact import (MessageTokenMemo, clear_old_tool_outputs, collect_kept,
@@ -114,15 +114,88 @@ def _contains_text(messages: list[dict[str, Any]], text: str) -> bool:
     return False
 
 
+def _compact_model(agent: Agent) -> Any:
+    """The model that writes Summaries: the pool's compact role with failover, traced under the session."""
+    pool = agent.services.model_pool
+    model = pool.failover(pool.for_role("compact"), role="compact") if pool is not None else agent.scope.model
+    return traced(model, agent.scope.session, "compact", agent.scope.name)
+
+
+def _shares_server(agent: Agent) -> bool:
+    """The compact model runs on the main model's server, so a request that repeats the main prefix hits its cache."""
+    pool = agent.services.model_pool
+    return pool is None or pool.shares_server(pool.for_role("compact"), agent.scope.model)
+
+
+def _rebased(agent: Agent, tokens: Tokens) -> int:
+    """The messages changed under the prefix cache, so it is empty anyway: take a fresh system prompt, forget the
+    token counts and measure the conversation again."""
+    agent.refresh_system_prompt()
+    tokens.reset()
+    return tokens.current(agent.system_prompt(), agent.scope.session.messages)
+
+
+def _recovery_header(agent: Agent, summary: str, originals: list[dict[str, Any]], tail: list[dict[str, Any]], cut: int,
+                     prompt: str, cfg: CompactionConfig, *, overflow: bool, nine: bool) -> dict[str, Any]:
+    """The first message of a compacted conversation: the Summary and what lets the model go on without the old
+    messages. cut = how many of `originals` the Summary covers; `tail` is what stays after them."""
+    # 目前的請求原文一定要留著：尾段裡沒有它（例如尾段從背景通知或 stop hook 回饋開始）就寫進摘要標頭
+    request = "" if _contains_text(tail, prompt) else prompt
+    sources = _record_sources(agent)
+    # 每個 Skill 的最新全文與每一筆 AskUser 的問答原文：接上前一次標頭帶的。尾段裡原文還完整看得到的不重複帶
+    # （尾段是清除、截短之後的副本：那邊已被換成佔位字或截短的，原文照帶）；目前的請求已逐字在標頭裡的 /<名稱> 內文也不重複。
+    # 預算是摘要預算的四分之一（溢位時摘要預算減半），放不下就丟並留一行指向完整原文
+    in_tail = {item.slot: item.text for item in collect_kept(tail)}
+    carried = [item for item in merge_kept(parse_kept(originals), collect_kept(originals))
+               if in_tail.get(item.slot) != item.text
+               and not (request and item.kind == "skill" and not item.call_id and item.text in request)]
+    kept = kept_context(carried, (cfg.summarize_at // 2 if overflow else cfg.summarize_at) // 4,
+                        _output_path_for(agent), sources)
+    task_text = _task_state(agent)
+    # 請求原文還在尾段時不再寫進標頭（request 為空），目標欄只指向最近的訊息，避免同一段請求出現兩次
+    structured = extract_structured_state(originals, active_goal=request, tasks=task_text,
+                                          fallback_goal_from_messages=bool(request))
+    if nine:
+        return recovery_header(summary, request, task_text, sources, kept, structured_state=structured,
+                               tools_used=tool_names_used(originals[:cut]))
+    return summary_message(summary, request, task_text, sources, kept, structured_state=structured)
+
+
+def _shorter(agent: Agent, new: list[dict[str, Any]]) -> tuple[list[dict[str, Any]] | None, str]:
+    """The compacted conversation must be shorter than the one it replaces, by at least COMPACT_MIN_REDUCTION_RATIO;
+    when it is not, shorten its longest messages. Returns (messages, note about what was shortened), or (None, note)
+    when the result is still not shorter."""
+    before_msgs = estimate_tokens(agent.scope.session.messages)
+    min_ratio = float_constant("COMPACT_MIN_REDUCTION_RATIO")
+    note = ""
+    if before_msgs > 0 and (before_msgs - estimate_tokens(new)) / before_msgs < min_ratio:
+        new, shortened = progressive_hard_truncate(new, max(1, int(before_msgs * (1.0 - min_ratio))),
+                                                   path_for=_output_path_for(agent))
+        if shortened > 0:
+            note = f"已漸進截短 {shortened} 則過長訊息"
+    return (new if estimate_tokens(new) < before_msgs else None), note
+
+
+_NOT_SHORTER = {"summary": "摘要不會讓對話變短，保留原本的訊息", "swap": "換手不會讓對話變短，保留原本的訊息"}
+
+
+def _unchanged(agent: Agent, tokens: Tokens, cfg: CompactionConfig, before: int, shown_before: int,
+               kind: Literal["summary", "swap"]) -> ev.CompactionDone:
+    """The compaction would not make the conversation shorter, so nothing changes. No growth, no retry: the next
+    attempt waits until the conversation has grown. The summary request's prompt tokens do not count as the context."""
+    tokens.next_compact_at = max(cfg.summarize_at, _cooldown(before, cfg.summarize_at))
+    agent.scope.usage.set_context_tokens(shown_before)
+    return ev.CompactionDone(kind=kind, tokens_before=before, tokens_after=before, detail=_NOT_SHORTER[kind])
+
+
 async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: int, extra: str,
                                   first_kept: dict[str, Any] | None, kept: int, nine: bool = False) -> str | None:
     """門檻與手動壓縮的摘要請求：沿用主對話的請求（同樣的系統提示、訊息、工具清單），本機伺服器的前綴快取整段吃得到，
     只有最新幾則訊息與摘要指示要重算。壓縮模型和主模型不是同一個伺服器、視窗不明、整段放不進視窗，或模型沒給出摘要
     （回了工具呼叫、空白、請求出錯）時回傳 None，呼叫端退回冷請求（清除、截短、不帶工具）。"""
     import httpx
-    pool = agent.services.model_pool
     window = agent.window_tokens()
-    if window <= 0 or (pool is not None and not pool.shares_server(pool.for_role("compact"), agent.scope.model)):
+    if window <= 0 or not _shares_server(agent):
         return None
     messages, schemas = agent.main_request()
     messages[0] = {"role": "system", "content": system}   # 清除階段之後 agent 的系統提示已換新，伺服器快取的還是壓縮前那份
@@ -170,10 +243,8 @@ def _start_sidecar(agent: Agent, cfg: CompactionConfig, system: str, before: int
     if snapshot <= 0:
         return []
     main, schemas = agent.main_request()
-    pool = agent.services.model_pool
-    compact_model = traced(pool.failover(pool.for_role("compact"), role="compact") if pool is not None
-                           else agent.scope.model, session, "compact", name)
-    shares = pool is None or pool.shares_server(pool.for_role("compact"), agent.scope.model)
+    compact_model = _compact_model(agent)
+    shares = _shares_server(agent)
     previous = parse_user_messages(view[:snapshot])
     sidecar = Sidecar(snapshot, prefix_hash(view, snapshot), text_hash(agent.system_prompt_without_mode()),
                       on_change=agent.sidecar_changed)
@@ -224,41 +295,18 @@ async def _swap(agent: Agent, tokens: Tokens, prompt: str, cfg: CompactionConfig
     overflow = reason == "overflow"
     originals = session.model_messages()
     tail = [dict(m) for m in session.messages[sidecar.snapshot:]]
-    request = "" if _contains_text(tail, prompt) else prompt
-    sources = _record_sources(agent)
-    in_tail = {item.slot: item.text for item in collect_kept(tail)}
-    carried = [item for item in merge_kept(parse_kept(originals), collect_kept(originals))
-               if in_tail.get(item.slot) != item.text
-               and not (request and item.kind == "skill" and not item.call_id and item.text in request)]
-    kept = kept_context(carried, (cfg.summarize_at // 2 if overflow else cfg.summarize_at) // 4,
-                        _output_path_for(agent), sources)
-    task_text = _task_state(agent)
-    structured = extract_structured_state(originals, active_goal=request, tasks=task_text,
-                                          fallback_goal_from_messages=bool(request))
-    header = recovery_header(sidecar.summary, request, task_text, sources, kept, structured_state=structured,
-                             tools_used=tool_names_used(originals[:sidecar.snapshot]))
-    new = _header_then_tail(header, tail)
-    detail = ""
-    before_msgs = estimate_tokens(session.messages)
-    min_ratio = float_constant("COMPACT_MIN_REDUCTION_RATIO")
-    if before_msgs > 0 and (before_msgs - estimate_tokens(new)) / before_msgs < min_ratio:
-        new, trunc_n = progressive_hard_truncate(new, max(1, int(before_msgs * (1.0 - min_ratio))),
-                                                 path_for=_output_path_for(agent))
-        detail = f"已漸進截短 {trunc_n} 則過長訊息" if trunc_n > 0 else ""
-    if estimate_tokens(new) >= before_msgs:
+    header = _recovery_header(agent, sidecar.summary, originals, tail, sidecar.snapshot, prompt, cfg,
+                              overflow=overflow, nine=True)
+    shortened, detail = _shorter(agent, _header_then_tail(header, tail))
+    if shortened is None:
         agent.discard_sidecar("the swap would not shorten the conversation")
-        tokens.next_compact_at = max(cfg.summarize_at, _cooldown(before, cfg.summarize_at))
-        usage.set_context_tokens(shown_before)
-        yield ev.CompactionDone(kind="swap", tokens_before=before, tokens_after=before,
-                                detail="換手不會讓對話變短，保留原本的訊息")
+        yield _unchanged(agent, tokens, cfg, before, shown_before, "swap")
         return
-    session.replace(new)
+    session.replace(shortened)
     if sidecar.user_messages_rebuilt:
         detail = f"{detail}；{USER_MESSAGES_REBUILT_NOTE}" if detail else USER_MESSAGES_REBUILT_NOTE
+    after = _rebased(agent, tokens)
     agent.discard_sidecar("swapped")   # used up: the next Sidecar starts from the new conversation (Q13)
-    agent.refresh_system_prompt()
-    tokens.reset()
-    after = tokens.current(agent.system_prompt(), session.messages)
     tokens.next_compact_at = 0
     usage.set_context_tokens(after)
     yield ev.CompactionDone(kind="swap", tokens_before=before, tokens_after=after, detail=detail)
@@ -339,9 +387,8 @@ class ToolOutputClearer:
         yield ev.CompactionStarted(kind="clear", reason=reason, tokens_before=before)
         if session.trace is not None:
             session.trace.record("compaction_cleared", agent=name, tool_call_ids=cleared)
-        tokens.reset()
-        agent.refresh_system_prompt()   # 舊的工具輸出被改寫，前綴快取從第一筆被清掉的開始就要重算：這時才換新的系統提示
-        after = tokens.current(agent.system_prompt(), session.messages)   # 接著要做摘要時，摘要請求仍用上面取的舊 system
+        # 舊的工具輸出被改寫，前綴快取從第一筆被清掉的開始就要重算：這時才換新的系統提示（接著要做摘要時，摘要請求仍用 p.system）
+        after = _rebased(agent, tokens)
         tokens.next_compact_at = min(_cooldown(after, cfg.clear_at), cfg.summarize_at)
         usage.set_context_tokens(after)
         yield ev.CompactionDone(kind="clear", tokens_before=before, tokens_after=after,
@@ -420,17 +467,14 @@ class LLMSummarizer:
         system, extra, prompt, reason = p.system, p.extra, env.prompt, p.reason
         before, shown_before = p.before, p.shown_before
         yield ev.CompactionStarted(kind="summary", reason=reason, tokens_before=before)
-        agent.scope.usage.compaction()
+        usage.compaction()
         originals = session.model_messages()   # Skill 全文與 AskUser 回答要從原始訊息取（下面的清除與截短會動到副本）
         msgs = [dict(m) for m in originals]
         # protect=()：Skill、AskUser 的舊結果在摘要的輸入裡也清成佔位字（原文另外帶進標頭，摘要不必再讀一遍）
         clear_old_tool_outputs(msgs, 0 if reason == "overflow" else cfg.keep_tool_results, _output_path_for(agent),
                                protect=())
         detail = ""
-        pool = agent.services.model_pool
-        compact_model = traced(pool.failover(pool.for_role("compact"), role="compact") if pool is not None
-                               else agent.scope.model,
-                               session, "compact", name)
+        compact_model = _compact_model(agent)
         overflow = reason == "overflow"
         if overflow:   # 原本的內容放不進上下文：過長的訊息先截成頭尾，尾段才放得進較小的預算
             msgs = [shorten_message(m) for m in msgs]
@@ -477,25 +521,8 @@ class LLMSummarizer:
                                         originals[:len(originals) - len(tail)])
             detail = f"摘要失敗，已捨棄較早的對話（保留最近 {len(tail)} 則訊息）：{e if isinstance(e, SummaryCut) else type(e).__name__}"
             session.log("summary_failed", agent=name, error=redact(f"{type(e).__name__}: {e}"))
-        # 目前的請求原文一定要留著：尾段裡沒有它（例如尾段從背景通知或 stop hook 回饋開始）就寫進摘要標頭
-        request = "" if _contains_text(tail, prompt) else prompt
-        sources = _record_sources(agent)
-        # 每個 Skill 的最新全文與每一筆 AskUser 的問答原文：接上前一次標頭帶的。尾段裡原文還完整看得到的不重複帶
-        # （尾段是清除、截短之後的副本：那邊已被換成佔位字或截短的，原文照帶）；目前的請求已逐字在標頭裡的 /<名稱> 內文也不重複。
-        # 預算是摘要預算的四分之一（溢位時摘要預算減半），放不下就丟並留一行指向完整原文
-        in_tail = {item.slot: item.text for item in collect_kept(tail)}
-        carried = [item for item in merge_kept(parse_kept(originals), collect_kept(originals))
-                   if in_tail.get(item.slot) != item.text
-                   and not (request and item.kind == "skill" and not item.call_id and item.text in request)]
-        kept_budget = (cfg.summarize_at // 2 if overflow else cfg.summarize_at) // 4
-        kept = kept_context(carried, kept_budget, _output_path_for(agent), sources)
-        task_text = _task_state(agent)
-        # 請求原文還在尾段時不再寫進標頭（request 為空），目標欄只指向最近的訊息，避免同一段請求出現兩次
-        structured = extract_structured_state(originals, active_goal=request, tasks=task_text,
-                                              fallback_goal_from_messages=bool(request))
-        header = (recovery_header(text, request, task_text, sources, kept, structured_state=structured,
-                                  tools_used=tool_names_used(originals[:len(originals) - len(tail)]))
-                  if self.nine else summary_message(text, request, task_text, sources, kept, structured_state=structured))
+        header = _recovery_header(agent, text, originals, tail, len(originals) - len(tail), prompt, cfg,
+                                  overflow=overflow, nine=self.nine)
         if tail and tail[0].get("role") != "user":
             new = [header, *tail]   # 尾段從 assistant 的輪次開始：摘要自成一則 user 訊息，順序仍是 user、assistant
         elif tail:
@@ -505,29 +532,17 @@ class LLMSummarizer:
             new = [first, *tail[1:]]
         else:
             new = [header]
-        before_msgs = estimate_tokens(session.messages)
-        after_msgs = estimate_tokens(new)
-        reduction = (before_msgs - after_msgs) / max(1, before_msgs)
-        min_reduction = float_constant("COMPACT_MIN_REDUCTION_RATIO")
-        if before_msgs > 0 and reduction < min_reduction:
-            target_tokens = max(1, int(before_msgs * (1.0 - min_reduction)))
-            new, trunc_n = progressive_hard_truncate(new, target_tokens, path_for=_output_path_for(agent))
-            if trunc_n > 0:
-                trunc_note = f"已漸進截短 {trunc_n} 則過長訊息"
-                detail = f"{detail}；{trunc_note}" if detail else trunc_note
-        if estimate_tokens(new) >= estimate_tokens(session.messages):
-            # 沒變短：沒有成長就不再重試（不然每輪都會再做一次同樣的摘要）；摘要請求的 prompt 數不算目前上下文
+        shortened, trunc_note = _shorter(agent, new)
+        if trunc_note:
+            detail = f"{detail}；{trunc_note}" if detail else trunc_note
+        if shortened is None:
+            # 沒變短：沒有成長就不再重試（不然每輪都會再做一次同樣的摘要）
             tokens.low_yield_clears = 0
-            tokens.next_compact_at = max(cfg.summarize_at, _cooldown(before, cfg.summarize_at))
-            usage.set_context_tokens(shown_before)
-            yield ev.CompactionDone(kind="summary", tokens_before=before, tokens_after=before,
-                                    detail="摘要不會讓對話變短，保留原本的訊息")
+            yield _unchanged(agent, tokens, cfg, before, shown_before, "summary")
             return
-        session.replace(new)
-        agent.refresh_system_prompt()   # 整段訊息換成摘要：前綴快取全空，這時才換新的系統提示（摘要請求用的是壓縮前的 system）
-        tokens.reset()
+        session.replace(shortened)
         tokens.low_yield_clears = 0
-        after = tokens.current(agent.system_prompt(), session.messages)
+        after = _rebased(agent, tokens)   # 整段訊息換成摘要：前綴快取全空，這時才換新的系統提示（摘要請求用的是壓縮前的 system）
         tokens.next_compact_at = _cooldown(after, cfg.summarize_at)
         usage.set_context_tokens(after)
         yield ev.CompactionDone(kind="summary", tokens_before=before, tokens_after=after, detail=detail)
