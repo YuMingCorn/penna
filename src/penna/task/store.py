@@ -303,7 +303,8 @@ class TaskStore:
             if status == "completed" and old == "in_progress" and old_owner and old_owner != agent \
                     and not self._claimer_is_gone(t):
                 raise TaskError(f"任務 #{task_id} 正由 {old_owner} 進行中（對方還在跑），{agent} 不能把它標成 completed。"
-                                "請 owner 自己完成；若確定對方已停手：先把 status 設成 pending，再帶 owner 重新認領")
+                                f"請 owner 自己完成；若確定對方已停手（或 owner 名字打錯了）：先把 status 設成 pending，"
+                                f"再用 status=in_progress、owner=\"{agent}\" 重新認領")
             if owner is not None:
                 t.owner = owner
             if status is not None:

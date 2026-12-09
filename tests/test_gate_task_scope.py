@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
+import penna.task.store as store_module
 from penna.config.defaults import int_constant
 from penna.context.session import Session
 from penna.runtime import events as ev
@@ -21,11 +20,12 @@ from .fake import FakeModel, call, text
 MAX_CONCURRENT_IN_PROGRESS_TASKS = int_constant("MAX_CONCURRENT_IN_PROGRESS_TASKS")
 
 
-def _dead_pid() -> int:
-    """Process id of a child that has already exited, so the store sees its claimer as gone."""
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    proc.wait()
-    return proc.pid
+DEAD_PID = 2_000_000_000   # no such process: the fixture below makes the store see exactly this pid as gone
+
+
+@pytest.fixture(autouse=True)
+def _only_the_sentinel_pid_is_gone(monkeypatch):
+    monkeypatch.setattr(store_module, "_process_gone", lambda pid: pid == DEAD_PID)
 
 
 def _claim(store: TaskStore, subject: str, agent: str = "lead", *, dead: bool = False) -> str:
@@ -34,7 +34,7 @@ def _claim(store: TaskStore, subject: str, agent: str = "lead", *, dead: bool = 
     if dead:
         path = store.root / f"{task.id}.json"
         data = json.loads(path.read_text(encoding="utf-8"))
-        data["ownerPid"] = _dead_pid()
+        data["ownerPid"] = DEAD_PID
         path.write_text(json.dumps(data), encoding="utf-8")
     return task.id
 
@@ -165,3 +165,15 @@ def test_the_refusal_says_how_to_take_the_task_over(tmp_path: Path) -> None:
     with pytest.raises(TaskError) as err:
         store.update(tid, agent="bob", status="completed")
     assert "pending" in str(err.value)
+
+
+def test_claiming_under_a_made_up_owner_leaves_a_recovery_path(tmp_path: Path) -> None:
+    store = TaskStore.for_workdir(tmp_path)
+    tid = store.create("work").id
+    store.update(tid, agent="lead", owner="assistant", status="in_progress")   # the model invented an owner name
+    with pytest.raises(TaskError) as err:
+        store.update(tid, agent="lead", status="completed")
+    assert "pending" in str(err.value) and 'owner="lead"' in str(err.value)
+    store.update(tid, agent="lead", status="pending")
+    store.update(tid, agent="lead", status="in_progress", owner="lead")
+    assert store.update(tid, agent="lead", status="completed")[0].status == "completed"

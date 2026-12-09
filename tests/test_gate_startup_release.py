@@ -4,21 +4,23 @@ from __future__ import annotations
 
 import io
 import json
-import subprocess
-import sys
 from pathlib import Path
 
+import pytest
 from rich.console import Console
 
 from penna.cli.app import build
 from penna.cli.args import parse_args
+import penna.task.store as store_module
 from penna.task.store import TaskStore
 
 
-def _dead_pid() -> int:
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    proc.wait()
-    return proc.pid
+DEAD_PID = 2_000_000_000   # no such process: the fixture below makes the store see exactly this pid as gone
+
+
+@pytest.fixture(autouse=True)
+def _only_the_sentinel_pid_is_gone(monkeypatch):
+    monkeypatch.setattr(store_module, "_process_gone", lambda pid: pid == DEAD_PID)
 
 
 def _claim(store: TaskStore, subject: str, agent: str = "lead", *, dead: bool = False) -> str:
@@ -27,7 +29,7 @@ def _claim(store: TaskStore, subject: str, agent: str = "lead", *, dead: bool = 
     if dead:
         path = store.root / f"{task.id}.json"
         data = json.loads(path.read_text(encoding="utf-8"))
-        data["ownerPid"] = _dead_pid()
+        data["ownerPid"] = DEAD_PID
         path.write_text(json.dumps(data), encoding="utf-8")
     return task.id
 

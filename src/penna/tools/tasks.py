@@ -466,7 +466,11 @@ def task_tools(store: TaskStore) -> list[Tool]:
                              "enum": ["pending", "in_progress", "completed", "blocked", "cancelled",
                                       "needs_attention", "deleted"],
                              "description": "deleted removes the task and unblocks its dependents"},
-                  "owner": {"type": "string"}, "subject": {"type": "string"}, "description": {"type": "string"},
+                  "owner": {"type": "string",
+                            "description": "Exact name of the agent that works on the task (as shown by TaskList). "
+                                           "Omit it to claim the task for yourself; a made-up name leaves the task "
+                                           "owned by nobody who exists, and then you cannot complete it."},
+                  "subject": {"type": "string"}, "description": {"type": "string"},
                   "activeForm": {"type": "string"},
                   "result": {"type": "string", "description": "Short outcome when completing"},
                   "verification_criteria": {"type": "string",
