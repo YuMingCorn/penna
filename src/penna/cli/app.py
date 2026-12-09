@@ -318,10 +318,11 @@ CYCLE_MODES = ("default", "acceptEdits", "plan")
 
 def cycle_permission_mode(agent: Agent) -> str:
     from ..runtime import events as ev
+    from .commands import mode_changes
 
     current = agent.config.mode
     nxt = CYCLE_MODES[(CYCLE_MODES.index(current) + 1) % len(CYCLE_MODES)] if current in CYCLE_MODES else CYCLE_MODES[0]
-    agent.reconfigure(mode=nxt)
+    agent.reconfigure(mode=nxt, **mode_changes(current, nxt))
     agent.scope.session.record(ev.SettingChanged(scope="session", key="permission_mode", old=current, new=nxt,
                                                  source="shift_tab"))
     return f"權限模式：{nxt}（Shift+Tab 切換）"

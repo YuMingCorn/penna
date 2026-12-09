@@ -157,9 +157,17 @@ def record_setting(app: App, scope: str, key: str, old: Any, new: Any, source: s
                                          source=source))
 
 
+def mode_changes(current: str, mode: str) -> dict[str, Any]:
+    """換權限模式時 reconfigure 要一起改的欄位：從別的模式進 plan 才記下原本的模式（/build 回得去），
+    已經在 plan 就不覆蓋；離開 plan 就清掉。每一條換模式的路（/plan、/mode、/config、Shift+Tab）都走這裡。"""
+    if mode == "plan":
+        return {} if current == "plan" else {"pre_plan_mode": current}
+    return {"pre_plan_mode": None}
+
+
 def _set_mode(app: App, mode: str, source: str, **also: Any) -> None:
     old = app.agent.config.mode
-    app.agent.reconfigure(mode=mode, **also)
+    app.agent.reconfigure(mode=mode, **mode_changes(old, mode), **also)
     record_setting(app, "session", "permission_mode", old, mode, source)
 
 
@@ -437,7 +445,7 @@ def _plan_path(app: App) -> Path:
 
 @command("/plan", "[需求]", "切到 plan 模式並請模型提出計畫（唯讀，存檔至 .penna/plans/）", "plan")
 def cmd_plan(app: App, args: str) -> Result:
-    _set_mode(app, "plan", "/plan", pre_plan_mode=app.agent.config.mode)
+    _set_mode(app, "plan", "/plan")
     plan_file = _plan_path(app)
     plan_file.parent.mkdir(parents=True, exist_ok=True)
     ask = args.strip() or "根據目前對話的脈絡，提出接下來的執行計畫。"
@@ -483,7 +491,7 @@ async def cmd_build(app: App, args: str) -> Result:
     was_plan = cfg.mode == "plan"
     if was_plan:
         back = cfg.pre_plan_mode or "default"
-        _set_mode(app, back, "/build", pre_plan_mode=None)
+        _set_mode(app, back, "/build")
         app.console.print(f"已切回 {back} 模式"
                           + ("（寫入類工具會再詢問）" if back == "default" else ""))
     mgr = app.agent.services.checkpoints
@@ -1931,7 +1939,7 @@ def apply_config(app: App, key: str, value: Any) -> str:
     elif key == "profile":
         agent.set_profile(value)
     elif key == "permission_mode":
-        agent.reconfigure(mode=value)
+        agent.reconfigure(mode=value, **mode_changes(agent.config.mode, value))
     elif key.startswith("repetition_"):
         pool = agent.services.model_pool
         pool.set_repetition_config(repetition_config(cfg, pool.repetition_config))
