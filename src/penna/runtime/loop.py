@@ -27,6 +27,10 @@ REPETITION_RESCUE_NOTE = (
     "<repetition-warning>\nYour previous reply got stuck repeating the same text and was cut off; any tool calls in it "
     "were discarded. Do not repeat that text. Continue the task from where the useful part ended: say something new, "
     "or call a tool.\n</repetition-warning>")
+THINKING_RUNAWAY_NOTE = (
+    "<repetition-warning>\nYour previous reasoning ran too long and was cut off; it was discarded. Do not deliberate at "
+    "length again: decide, then answer or call a tool.\n</repetition-warning>")
+MAX_REPETITION_RESCUES = 3   # consecutive repetition rescues (real loops) before the run stops
 INTERRUPTED_NOTE = "Interrupted: the user stopped this answer before it finished. Do not continue it unless the user asks."
 ERROR_NOTE = "Error: this answer stopped on an error before it finished. Do not continue it unless the user asks."
 STEERED_NOTE = "[penna] Interrupted by user mid-turn steering."
@@ -253,6 +257,7 @@ class ModelFailed:
 @dataclass(frozen=True)
 class RepetitionCut:
     message: str
+    thinking_runaway: bool = False   # only the length cap fired on the thinking channel: a truncation, not a loop
 
 
 @dataclass(frozen=True)
@@ -337,7 +342,7 @@ class TurnRunner:
         self.turns = 0
         self.final_text = ""
         self.overflow_retried = False
-        self.repetition_rescued = False
+        self.repetition_rescues = 0
         self.stop_continuations = 0
         self.breaker = CallBreaker(agent.config.repeat_failure_limit)
         self.loop_guard = LoopGuard()
@@ -379,7 +384,7 @@ class TurnRunner:
     async def evaluate_termination(self, outcome: TurnOutcome) -> TurnDecision:
         cfg = self.agent.config
         if not isinstance(outcome, RepetitionCut):
-            self.repetition_rescued = False
+            self.repetition_rescues = 0
         if not isinstance(outcome, ModelFailed):
             self.overflow_retried = False   # 中間有一輪模型有回應：下一次溢位再給一次壓縮重試的機會
         match outcome:
@@ -417,11 +422,16 @@ class TurnRunner:
                     self.turns -= 1
                     return self._within_limits(NextTurn(compact="overflow"))
                 return await self._failed(message, (ev.Error(message=message),))
+            case RepetitionCut(message=message, thinking_runaway=True):
+                # a long thought is truncation, never fatal: go on without it (max_turns still bounds the run)
+                notice = ev.Notice(text=f"思考過長（{message}）：已丟掉這段思考，提醒模型直接決定後繼續")
+                return self._within_limits(NextTurn((notice,), user_note=THINKING_RUNAWAY_NOTE))
             case RepetitionCut(message=message):
-                if self.repetition_rescued:
+                if self.repetition_rescues >= MAX_REPETITION_RESCUES:
                     return await self._failed(message, ())
-                self.repetition_rescued = True
-                notice = ev.Notice(text=f"偵測到重複迴圈（{message}）：已丟掉重複的輸出，提醒模型後自動重試一次")
+                self.repetition_rescues += 1
+                notice = ev.Notice(text=f"偵測到重複迴圈（{message}）：已丟掉重複的輸出，提醒模型後自動重試"
+                                        f"（第 {self.repetition_rescues}/{MAX_REPETITION_RESCUES} 次）")
                 return self._within_limits(NextTurn((notice,), user_note=REPETITION_RESCUE_NOTE))
         assert_never(outcome)
 
@@ -718,13 +728,14 @@ class TurnRunner:
         note = (f"[penna] Output cut off: repeated {warning.channel} loop detected ({warning.reason}). "
                 "Any tool calls from this reply were discarded.")
         msg: dict[str, Any] = {"role": "assistant", "content": f"{self.final_text}\n\n{note}" if self.final_text else note}
-        if turn.thinking:
+        thinking_runaway = warning.channel == "thinking" and warning.reason.startswith("runaway")
+        if turn.thinking and not thinking_runaway:   # a runaway thought is dropped whole
             msg["_thinking"] = _cut_repetition("".join(turn.thinking),
                                                warning.pattern if warning.channel == "thinking" else "")
         self.session.append(msg)
         yield self._turn_end(turn, REPETITION_ABORT, 0)
         turn.cut = RepetitionCut(f"{REPETITION_ABORT}: {warning.channel} loop "
-                                 f"(x{warning.repeat_count}, {warning.reason})")
+                                 f"(x{warning.repeat_count}, {warning.reason})", thinking_runaway)
 
     def _turn_end(self, turn: ModelTurn, stop_reason: str, tool_calls: int) -> ev.TurnEnd:
         prompt = self.usage_total["prompt_tokens"] - turn.usage_at_turn_start[0]

@@ -17,7 +17,7 @@ import pytest
 from penna.context.session import INTERRUPTED, Session
 from penna.model.client import REPETITION_ABORT
 from penna.runtime import events as ev
-from penna.runtime.loop import (INTERRUPTED_NOTE, REPETITION_RESCUE_NOTE, Answered, FirstTurn, ModelFailed, NextTurn, RepetitionCut, Stop,
+from penna.runtime.loop import (INTERRUPTED_NOTE, MAX_REPETITION_RESCUES, THINKING_RUNAWAY_NOTE, REPETITION_RESCUE_NOTE, Answered, FirstTurn, ModelFailed, NextTurn, RepetitionCut, Stop,
                                 ToolsRan, TurnRunner)
 from penna.runtime.executor import ToolCallState
 from penna.tools.base import Tool, ToolOutput
@@ -176,12 +176,13 @@ def _looping_turn() -> list[ev.Event]:
 
 
 @pytest.mark.asyncio
-async def test_a_repetition_cut_twice_in_a_row_emits_warnings_then_on_error_hooks_then_done(tmp_path):
-    agent = make_agent(tmp_path, FakeModel(_looping_turn(), _looping_turn()))
+async def test_a_repetition_cut_past_the_rescue_limit_emits_warnings_then_on_error_hooks_then_done(tmp_path):
+    n = MAX_REPETITION_RESCUES + 1
+    agent = make_agent(tmp_path, FakeModel(*[_looping_turn() for _ in range(n)]))
     add_hook(agent, "on_error", {})
     events = await _events(agent)
     assert _kinds(events, ev.RepetitionWarning, ev.TurnEnd, ev.HookRan, ev.Done) == [
-        ev.RepetitionWarning, ev.TurnEnd, ev.RepetitionWarning, ev.TurnEnd, ev.HookRan, ev.Done]
+        *[ev.RepetitionWarning, ev.TurnEnd] * n, ev.HookRan, ev.Done]
     assert not any(isinstance(e, ev.ToolResult) for e in events)   # 兩輪的工具呼叫都丟棄，不執行
     assert isinstance(events[-1].terminal, ev.TerminalError)
     assert REPETITION_ABORT in events[-1].terminal.message
@@ -193,18 +194,36 @@ async def test_one_repetition_cut_is_rescued_with_a_warning_to_the_model(tmp_pat
     agent = make_agent(tmp_path, model)
     events = await _events(agent)
     assert events[-1].stop_reason == "end_turn" and events[-1].final_text == "a fresh answer"
-    assert any(isinstance(e, ev.Notice) and "自動重試一次" in e.text for e in events)
+    assert any(isinstance(e, ev.Notice) and "自動重試" in e.text for e in events)
     rescue = model.requests[1]
     assert rescue[-1] == {"role": "user", "content": REPETITION_RESCUE_NOTE}
     assert rescue[-2]["role"] == "assistant" and "tool_calls" not in rescue[-2]   # 重複的那一輪已丟掉工具呼叫
 
 
 @pytest.mark.asyncio
+async def test_a_thinking_runaway_is_a_truncation_and_never_ends_the_run(tmp_path):
+    from penna.model import RepetitionAlert
+
+    def runaway() -> list[ev.Event]:
+        alert = RepetitionAlert(channel="thinking", pattern="p", repeat_count=0, reason="runaway: 40000 chars > 32000")
+        return [ev.ThinkingDelta(text="deliberating " * 50), ev.StreamDone(finish_reason=REPETITION_ABORT, alert=alert)]
+
+    n = MAX_REPETITION_RESCUES + 2     # more than the loop-rescue limit: still never fatal
+    model = FakeModel(*[runaway() for _ in range(n)], text("fine"))
+    agent = make_agent(tmp_path, model, max_turns=20)
+    events = await _events(agent)
+    assert events[-1].stop_reason == "end_turn" and events[-1].final_text == "fine"
+    assert model.requests[1][-1] == {"role": "user", "content": THINKING_RUNAWAY_NOTE}
+    assert not any("_thinking" in m for m in agent.scope.session.messages)    # the runaway thought is dropped
+
+
+@pytest.mark.asyncio
 async def test_the_rescue_is_allowed_again_after_a_turn_that_did_not_repeat(tmp_path):
     run = _runner(tmp_path)
     run.turns = 1
-    assert isinstance(await run.evaluate_termination(RepetitionCut("loop")), NextTurn)
-    assert isinstance(await run.evaluate_termination(RepetitionCut("loop")), Stop)      # 連續第二次：停止
+    for _ in range(MAX_REPETITION_RESCUES):
+        assert isinstance(await run.evaluate_termination(RepetitionCut("loop")), NextTurn)
+    assert isinstance(await run.evaluate_termination(RepetitionCut("loop")), Stop)      # 連續超過上限：停止
     run2 = _runner(tmp_path)
     run2.turns = 1
     await run2.evaluate_termination(RepetitionCut("loop"))
