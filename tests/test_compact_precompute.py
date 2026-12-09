@@ -606,6 +606,13 @@ async def test_a_shard_that_fails_twice_fails_the_whole_summary(bad):
 CUT_FINISHES = ["repetition_abort", "length", "max_tokens"]
 
 
+def test_the_cut_finish_reasons_include_the_one_the_repetition_guard_sends():
+    from penna.context.compact import CUT_FINISH_REASONS
+    from penna.model.client import REPETITION_ABORT
+
+    assert CUT_FINISH_REASONS[0] == REPETITION_ABORT and set(CUT_FINISHES) == set(CUT_FINISH_REASONS)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish", CUT_FINISHES)
 async def test_a_shard_reply_that_was_cut_is_retried_even_when_the_cut_text_has_every_heading(finish):

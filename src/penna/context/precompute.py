@@ -25,9 +25,8 @@ from typing import Any, Protocol
 from ..config.defaults import int_constant
 from ..utils.redact import redact
 from .compact import (ALL_USER_MESSAGES_TAG, RECOVERY_HEADER_END, SHARD_SECTIONS, SUMMARY_SECTIONS, USER_MESSAGE_TAG,
-                      CompactionConfig,
-                      estimate_text, estimate_tokens, join_instruction, precompute_instruction, read_summary_reply,
-                      shard_instruction, shrink_for_summary)
+                      CompactionConfig, estimate_text, estimate_tokens, join_instruction, precompute_instruction,
+                      read_summary_reply, shard_instruction, shrink_for_summary)
 
 
 class SummaryModel(Protocol):

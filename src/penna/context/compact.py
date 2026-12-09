@@ -557,13 +557,17 @@ class StreamReply(NamedTuple):
     cut: str       # why the stream ended before the model finished ("" when it did not)
 
 
+# Finish reasons of a stream that stopped before the model was done: the repetition guard (penna.model.client.
+# REPETITION_ABORT; this module cannot import it without a module cycle, a test keeps the two equal) and a length limit
+# (OpenAI-compatible "length", Anthropic and Gemini "max_tokens").
+CUT_FINISH_REASONS = ("repetition_abort", "length", "max_tokens")
+
+
 def _cut_reason(finish: str) -> str:
     """Why a stream that ended with this finish reason does not hold a finished reply ("" when it does)."""
-    from ..model.client import REPETITION_ABORT
-
-    if finish == REPETITION_ABORT:
+    if finish == CUT_FINISH_REASONS[0]:
         return "the reply was cut: the repetition guard stopped it (repetition_abort)"
-    if finish in ("length", "max_tokens"):
+    if finish in CUT_FINISH_REASONS:
         return f"the reply was cut at the output length limit ({finish})"
     return ""
 
