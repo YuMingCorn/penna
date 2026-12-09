@@ -496,14 +496,15 @@ Before you save a private feedback memory, check the team memory for a rule that
 
 _PROJECT_TAG, _USER_TAG = "project_memory_index", "user_memory_index"
 _SELECTED_TAG = "selected-memories"
-# 放進提示外框裡的文字（索引行、記憶內文、名稱、路徑）不是 penna 寫的，不能帶有這些外框的結束標籤，否則外框會被提早關掉
-_CLOSING_WRAPPER = re.compile(r"<(?=/\s*(?:" + "|".join(map(re.escape, ("memory", _SELECTED_TAG, _USER_TAG, _PROJECT_TAG)))
-                              + r")\s*>)", re.IGNORECASE)
+# 放進提示外框裡的文字（索引行、記憶內文、名稱、路徑）不是 penna 寫的，不能帶有這些外框的開頭或結束標籤，
+# 否則外框會被提早關掉，或冒出一個看起來像真的元素
+_WRAPPER = re.compile(r"<(?=\s*/?\s*(?:" + "|".join(map(re.escape, ("memory", _SELECTED_TAG, _USER_TAG, _PROJECT_TAG)))
+                      + r")(?:[\s/>]|$))", re.IGNORECASE)
 
 
 def _inert(text: str) -> str:
-    """把外框標籤的結束標籤的 `<` 換成 `&lt;`（跟 _attr 一樣的寫法），文字照樣讀得懂，但關不掉外框。"""
-    return _CLOSING_WRAPPER.sub("&lt;", text)
+    """把外框標籤（開頭和結束）的 `<` 換成 `&lt;`（跟 _attr 一樣的寫法），文字照樣讀得懂，但關不掉外框、也偽造不出元素。"""
+    return _WRAPPER.sub("&lt;", text)
 
 
 def _index_block(tag: str, text: str) -> str:
