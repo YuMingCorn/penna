@@ -179,7 +179,7 @@ Windows 上也可以執行 repo 根目錄的 `install.bat`：它用 uv 建置 wh
 預設的 `sync` 策略在上下文達門檻時當場摘要。可選的 `precompute` 策略（`compaction_strategy`，環境變數 `AGENT_COMPACTION_STRATEGY`）會先在背景寫好摘要：
 
 - 用量到摘要點的 80%（`compact_precompute_ratio`）時開始背景摘要。前綴達 100,000 token（`compact_shard_min_tokens`）時分成三個錯開送出的請求，否則一個請求。
-- 到摘要點時直接換上寫好的摘要，加上一段接續說明，最近幾則訊息逐字保留。`compact_swap_cap_tokens` 可另設摘要點上限（0 表示不設）；`compact_user_messages_budget`（8,000 token）是摘要裡列出所有使用者訊息那一節的預算。
+- 到摘要點時直接換上寫好的摘要，加上一段接續說明，最近幾則訊息一併保留。使用者訊息一律逐字保留；若換上摘要後對話縮短不到 12%（`COMPACT_MIN_REDUCTION_RATIO`），保留的最近訊息裡過長的工具輸出可能被截短。`compact_swap_cap_tokens` 可另設摘要點上限（0 表示不設）；`compact_user_messages_budget`（8,000 token）是摘要裡列出所有使用者訊息那一節的預算。
 - 背景摘要失敗或對話在它寫的期間被改動時，退回同步摘要。子 agent 一律用 `sync`。
 
 ### 首次開啟專案的資料夾信任確認
