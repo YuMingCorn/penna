@@ -2482,7 +2482,10 @@ def cmd_trust(app: App, args: str) -> Result | None:
     app.console.print(Text("用法：/trust add 寫入信任 | /trust remove 移除信任", style="dim"))
 
 
-@command("/rewind", "[id]", "回溯工作區檔案到先前的檢查點快照（不動 git 歷史）", "session")
+REWIND_UNDO_LABEL = "rewind 前的狀態"
+
+
+@command("/rewind", "[id]", "回溯工作區檔案到先前的檢查點快照（不動 git 歷史；回溯前的狀態會另存成檢查點，可以還原）", "session")
 def cmd_rewind(app: App, args: str) -> Result | None:
     from ..permission.checkpoint import CheckpointManager
 
@@ -2514,15 +2517,31 @@ def cmd_rewind(app: App, args: str) -> Result | None:
             c.print(Text(f"無效的檢查點 ID：{raw}（請輸入數字或 latest）", style="red"))
             return Result()
 
-    cp = mgr.rewind(target_id)
-    if cp is None:
-        c.print(Text(f"找不到檢查點快照：{raw}（用 /rewind 查看清單）", style="red"))
-        return Result()
+    from ..permission.checkpoint import GIT_FAILED, NOT_GIT
     from ..runtime import events as ev
 
-    app.agent.scope.session.record(ev.WorkspaceRewound(checkpoint_id=cp.id, label=cp.label, tree_sha=cp.tree_sha, turn=cp.turn))
+    session = app.agent.scope.session
+    res = mgr.restore(target_id, undo_label=REWIND_UNDO_LABEL, undo_turn=len(session.messages))
+    if res.undo is not None:
+        session.log("checkpoint", **res.undo.record())       # 重開對話後 /rewind 還找得到「回溯前」這一張
+    cp = res.checkpoint
+    if cp is None:
+        if res.problem == NOT_GIT:
+            note = f"（{res.detail}）" if res.detail else ""
+            c.print(Text(f"工作目錄不是 git repo，無法回溯{note}", style="red"), soft_wrap=True)
+        elif res.problem == GIT_FAILED:
+            c.print(Text(f"git 執行失敗：{res.detail or '沒有錯誤訊息'}", style="red"), soft_wrap=True)
+        else:
+            c.print(Text(f"找不到檢查點快照：{raw}（用 /rewind 查看清單）", style="red"))
+        if res.undo is not None:
+            c.print(Text(f"回溯沒有完成，檔案可能只還原了一部分；回溯前的狀態在檢查點 #{res.undo.id}，用 /rewind {res.undo.id} 還原", style="yellow"),
+                    soft_wrap=True)
+        return Result()
+    session.record(ev.WorkspaceRewound(checkpoint_id=cp.id, label=cp.label, tree_sha=cp.tree_sha, turn=cp.turn))
     label = f"「{cp.label}」" if cp.label else ""
     c.print(Text(f"已回溯工作區至檢查點 #{cp.id} {label}（tree {cp.tree_sha[:8]}，git HEAD 未更動）", style="green"))
+    if res.undo is not None:
+        c.print(Text(f"· 回溯前的狀態已存成檢查點 #{res.undo.id}，用 /rewind {res.undo.id} 可以取消這次回溯", style="dim"), soft_wrap=True)
 
 
 COMMANDS.sort(key=lambda c: _GROUP_ORDER.get(c.group, 99))

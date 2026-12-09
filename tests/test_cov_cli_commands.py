@@ -334,7 +334,7 @@ async def test_rewind_non_git_empty_and_invalid(tmp_path):
     assert "無效的檢查點 ID：abc" in out(app)
     reset_out(app)
     await dispatch("/rewind latest", app)
-    assert "找不到檢查點快照" in out(app)
+    assert "工作目錄不是 git repo，無法回溯" in out(app) and "找不到檢查點快照" not in out(app)
 
 
 @pytest.mark.asyncio
