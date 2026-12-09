@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import pytest
 
+# 共用輔助函式搬到 tests/helpers 後仍帶 assert：pytest 只改寫測試檔，不登記的話這些 assert 失敗時只剩一行 AssertionError，看不到比對細節
+pytest.register_assert_rewrite("tests.helpers")
+
 # tests/fixtures/ 放的是資料與給別的程式跑的小專案（bench_repo 刻意帶一個失敗的測試）：不是這個專案的測試，不收集
 collect_ignore = ["fixtures"]
 
