@@ -219,6 +219,16 @@ penna 會檢查專案的設定檔（`.penna/settings.json`、`.penna/settings.lo
 
 每次執行的 trace 記下每次模型呼叫實際送出的請求與完整回應（文字、推理、工具呼叫）。`penna trace export <traces 目錄> -o train.jsonl` 把主 agent 的每一輪轉成一行 `{messages, tools, meta}`，格式是 OpenAI 對話格式。
 
+### 升級到 0.1.0
+
+- **專案資料夾**：`~/.penna/projects/<鍵>/` 的鍵改成 `<名字>-<16 位十六進位>`，雜湊算自正規化後的完整路徑。`foo-bar`、`foo/bar`、`foo.bar` 不再共用對話、trace 與記憶。
+  - 第一次啟動時，舊鍵資料夾裡每次執行的 `~/.penna` trace manifest 都指向這個路徑，penna 才把它改名成新鍵，並印一行說明。
+  - 無法證明歸屬的資料夾留在原地，並印出原因。例如只有 `memory/` 的資料夾（總在 repo 子目錄啟動時就是這樣，因為專案記憶以 git 根為鍵），或設了 `trace_dir=project`。請手動搬到新鍵，說明裡列有新舊兩個路徑。
+- **記憶**：分兩層：使用者層（`~/.penna/memory`，所有專案都載入，每次寫入先問你）與專案層。使用者層寫入的確認畫面列出完整路徑與內容。
+- **`-p` 文字模式**：stdout 只留答案；通知、工具卡、狀態列改走 stderr。`-p "/compact"` 這類內建指令回傳 2，不送給模型。
+- **壓縮**：`sync` 策略的摘要改用六節的「Context Compaction」提示詞。壓縮流程搬到 `runtime/compaction.py`（由 stage 組成的管線）。Python 呼叫端：`main_request(agent)` 改成 `agent.main_request()`；`compact_now` 改從 `penna.runtime.compaction` 匯入。
+- **重播工具**：`scripts/replay_compaction.py` 用另一份摘要提示詞重播 trace 裡記下的壓縮請求，並計算摘要保留了多少識別字（路徑、符號、指令）。預設只送到本機或私有網段的 `--base-url`（`--allow-remote` 可解除）。
+
 ### 從 0.0.21 或更早的版本升級
 
 0.0.22 到 0.0.33 重建了執行期。升級時請檢查下列項目：

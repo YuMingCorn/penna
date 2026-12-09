@@ -274,6 +274,16 @@ asyncio.run(main())
 
 An `Agent` has three parts. `agent.config` (`RunConfig`) is the frozen settings: permission mode, turn limit, token budget, and run limits; change it with `agent.reconfigure(...)`. `agent.services` (`RuntimeServices`) holds what the whole agent tree shares: permissions, hooks, the model pool, background work, and checkpoints. `agent.scope` (`AgentScope`) holds what each agent owns: its working directory, model, tools, session, and usage. Helpers such as `use_project`, `use_tasks`, `enable_subagents`, `use_browser`, and `use_worktrees` attach the optional parts.
 
+### Upgrading to 0.1.0
+
+- **Project folders.** The key of `~/.penna/projects/<key>/` is now `<name>-<16 hex>`, a hash of the full normalized path. `foo-bar`, `foo/bar` and `foo.bar` no longer share sessions, traces and memory.
+  - On first start, penna renames an old-key folder to the new key when every run in it has a `~/.penna` trace manifest that names this path, and prints one line.
+  - It leaves a folder it cannot prove in place and prints why. Examples: a folder that holds only `memory/` (the usual case when you always start penna in a subfolder of the repo, because project memory is keyed by the git root), or `trace_dir=project`. Move such a folder to the new key by hand; the note names both paths.
+- **Memory.** There are two scopes: user (`~/.penna/memory`, loaded by every project; each write asks first) and project. The approval for a user-scope write shows the full path and content.
+- **`-p` text mode.** stdout holds only the answer; notices, tool cards and status lines go to stderr. A built-in command such as `-p "/compact"` exits with code 2 and is not sent to the model.
+- **Compaction.** Under the `sync` strategy the summary uses the six-section "Context Compaction" prompt. The compaction flow moved to `runtime/compaction.py` (a pipeline of stages). Python callers: `main_request(agent)` is now `agent.main_request()`, and `compact_now` imports from `penna.runtime.compaction`.
+- **Replay.** `scripts/replay_compaction.py` replays recorded compaction requests from traces with another summary prompt and scores how many identifiers the summary keeps. By default it sends requests only to a local or private-network `--base-url` (`--allow-remote` lifts this).
+
 ### Upgrading from 0.0.21 or earlier
 
 Versions 0.0.22 to 0.0.33 rebuilt the runtime. Check these items when you upgrade:
