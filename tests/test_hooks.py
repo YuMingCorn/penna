@@ -944,6 +944,25 @@ async def test_before_tool_permission_decisions(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_a_before_tool_hook_cannot_make_dont_ask_mode_prompt(tmp_path):
+    """hook 回 ask 本來會變成向使用者詢問；dontAsk 不詢問，所以改成拒絕（讀工作區內的檔案本來不用問）。"""
+    (tmp_path / "a.txt").write_text("內容", encoding="utf-8")
+    model = FakeModel(call("Read", {"file_path": "a.txt"}, "c1"), text("ok"))
+    ctx, s = make(tmp_path, model, mode="dontAsk")
+    ctx.services.hooks.add("before_tool", lambda p: HookOutcome(permission_decision="ask", reason="想確認"))
+    asked = []
+
+    async def answer(req):
+        asked.append(req.tool)
+        return PermissionResult(True)
+
+    events = await collect(query("x", ctx, can_use_tool=answer))
+    assert asked == [] and of(events, ev.PermissionRequest) == []
+    result = of(events, ev.ToolResult)[0]
+    assert result.is_error and "dontAsk mode" in result.content and "想確認" in result.content
+
+
+@pytest.mark.asyncio
 async def test_hook_allow_cannot_override_deny_rule(tmp_path):
     (tmp_path / "secret.txt").write_text("s", encoding="utf-8")
     model = FakeModel(call("Read", {"file_path": "secret.txt"}), text("ok"))

@@ -1,4 +1,4 @@
-"""六種權限模式的行為測試：dontAsk（允許但記錄）、auto（分類器判定）、
+"""六種權限模式的行為測試：dontAsk（要詢問的一律拒絕）、auto（分類器判定）、
 bypassPermissions（別名與規則優先）、plan／acceptEdits 仍照舊，以及 /mode、/plan、/build 的還原。"""
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from penna.runtime import events as ev
 from penna.model.classifier import PermissionClassifier, context_window, parse_verdict
 from penna.cli.commands import App, dispatch
 from penna.context.project import ProjectContext
-from penna.runtime.loop import query
+from penna.runtime.loop import PermissionResult, query
 from penna.permission.engine import MODE_LABELS, MODES, Decision, mode_table
 from penna.permission.modes import normalize_mode
 from penna.cli.render import Renderer
@@ -43,30 +43,58 @@ def test_six_modes_and_labels():
     assert normalize_mode("dontAsk") == "dontAsk"
 
 
-# ---- dontAsk：允許但不詢問，仍要記錄 ------------------------------------
-def test_dont_ask_allows_but_records(tmp_path):
+# ---- dontAsk：要詢問的一律拒絕（同 Claude Code）-------------------------
+def test_dont_ask_denies_what_would_ask_and_names_the_mode(tmp_path):
     e = eng(tmp_path, "dontAsk")
     d = e.check(_tool("Bash"), {"command": "make"})
-    assert d.verdict == "allow" and d.record and d.source == "mode"
-    # 硬拒絕清單與 deny 規則仍然優先
+    assert d.verdict == "deny" and d.source == "mode" and not d.record
+    assert "denied because the session is in dontAsk mode" in d.reason
+    assert "執行可能修改系統的指令" in d.reason            # 原本要問的理由留給模型看
+    assert e.check(_tool("Write"), {"file_path": "a.py", "content": ""}).verdict == "deny"
+    assert e.check(_tool("WebFetch"), {"url": "https://example.com"}).verdict == "deny"
+
+
+def test_dont_ask_still_runs_what_never_asked_and_what_an_allow_rule_covers(tmp_path):
+    e = eng(tmp_path, "dontAsk", allow=["Bash(make:*)", "Edit(src/**)"])
+    assert e.check(_tool("Bash"), {"command": "make test"}).verdict == "allow"
+    assert e.check(_tool("Bash"), {"command": "git status"}).verdict == "allow"
+    assert e.check(_tool("Read"), {"file_path": "a.py"}).verdict == "allow"
+    assert e.check(_tool("Write"), {"file_path": "src/a.py", "content": ""}).verdict == "allow"
+    assert e.check(_tool("Write"), {"file_path": "docs/a.md", "content": ""}).verdict == "deny"
+
+
+def test_dont_ask_denies_ask_rules_and_opaque_commands_instead_of_prompting(tmp_path):
+    e = eng(tmp_path, "dontAsk", allow=["Bash"], ask=["Bash(git push:*)"])
+    assert e.check(_tool("Bash"), {"command": "git push origin main"}).verdict == "deny"
+    assert e.check(_tool("Bash"), {"command": 'bash -c "echo hi"'}).verdict == "deny"
+
+
+def test_dont_ask_keeps_the_hard_deny_list_and_deny_rules_as_they_were(tmp_path):
+    e = eng(tmp_path, "dontAsk")
     assert e.check(_tool("Bash"), {"command": "sudo make"}).verdict == "deny"
     e2 = eng(tmp_path, "dontAsk", deny=["Bash(git push:*)"])
-    assert e2.check(_tool("Bash"), {"command": "git push origin main"}).verdict == "deny"
-    # plan 的唯讀限制不受 dontAsk 影響
-    e3 = eng(tmp_path, "dontAsk")
-    assert e3.check(_tool("Write"), {"file_path": "a.py", "content": ""}).verdict == "allow"
+    d = e2.check(_tool("Bash"), {"command": "git push origin main"})
+    assert d.verdict == "deny" and d.source == "rule"       # 命中規則的拒絕不被改寫成模式拒絕
 
 
 @pytest.mark.asyncio
-async def test_dont_ask_emits_permission_decision(tmp_path):
-    """dontAsk 放行時要留下 PermissionDecision，讓記錄與狀態列看得出「被模式放行」。"""
+async def test_dont_ask_never_prompts_and_the_model_gets_a_clear_refusal(tmp_path):
+    """dontAsk 不留 PermissionRequest：模型看到的錯誤說明是模式拒絕，不是「使用者拒絕」。"""
     model = FakeModel(call("Bash", {"command": "make"}, id_="t1"), text("完成"))
     perms = eng(tmp_path, "dontAsk")
     ctx = make_agent(tmp_path, model, permissions=perms, session=Session.create(tmp_path))
-    s = ctx.scope.session
-    events = [e async for e in query("build it", ctx)]
+    asked = []
+
+    async def can_use(req):
+        asked.append(req)
+        return PermissionResult(True)
+
+    events = [e async for e in query("build it", ctx, can_use_tool=can_use)]
+    assert asked == [] and not any(isinstance(e, ev.PermissionRequest) for e in events)
     decisions = [e for e in events if isinstance(e, ev.PermissionDecision)]
-    assert [(d.tool, d.verdict, d.source) for d in decisions] == [("Bash", "allow", "mode")]
+    assert [(d.tool, d.verdict, d.source) for d in decisions] == [("Bash", "deny", "mode")]
+    result = next(e for e in events if isinstance(e, ev.ToolResult))
+    assert result.is_error and "dontAsk mode" in result.content
     assert isinstance(events[-1], ev.Done) and events[-1].stop_reason == "end_turn"
 
 
@@ -296,7 +324,7 @@ async def test_permissions_command_shows_mode_meaning(tmp_path):
     await dispatch("/permissions", app)
     shown = "".join(console.file.getvalue().split())      # 說明很長，終端寬度不夠時會折行：忽略空白與換行再比
     assert "".join(MODE_LABELS["dontAsk"].split()) in shown
-    assert "deny規則仍會拒絕" in shown and "ask規則" in shown
+    assert "一律拒絕" in shown and "ask規則" in shown
 
 
 # ---- 團隊成員的模式切換仍正確 ------------------------------------------

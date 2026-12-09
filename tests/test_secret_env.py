@@ -237,13 +237,13 @@ def test_secret_env_read_asks_in_every_mode_that_asks_about_protected_edits(tmp_
         assert verdict(e, "Edit", file_path=".env", old_string="a", new_string="b") == "ask"
 
 
-def test_bypass_and_dont_ask_treat_secret_env_reads_like_protected_edits(tmp_path):
+def test_bypass_allows_and_dont_ask_denies_secret_env_reads_like_protected_edits(tmp_path):
     bypass = eng(tmp_path, "bypass")
     assert verdict(bypass, "Read", file_path=".env") == "allow"
     assert verdict(bypass, "Edit", file_path=".env", old_string="a", new_string="b") == "allow"
     dont_ask = eng(tmp_path, "dontAsk").check(T.get("Read"), {"file_path": ".env"})
-    assert dont_ask.verdict == "allow" and dont_ask.record   # 放行但留下記錄，和受保護檔案的 Edit 一樣
-    assert "讀取 .env" in dont_ask.reason
+    assert dont_ask.verdict == "deny" and dont_ask.source == "mode"   # 本來要問的，dontAsk 一律拒絕，和受保護檔案的 Edit 一樣
+    assert "讀取 .env" in dont_ask.reason and "dontAsk mode" in dont_ask.reason
     assert verdict(bypass, "Bash", command="sudo cat .env") == "deny"   # 硬拒絕清單照舊
 
 

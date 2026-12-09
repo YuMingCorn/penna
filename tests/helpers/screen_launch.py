@@ -43,7 +43,7 @@ class _Model:
 def fake_agent(work: Path, model=None):
     cfg = Config.from_env()
     cfg.workdir, cfg.browser, cfg.context_tokens = work, False, 64_000
-    agent = make_agent(work, model or _Model(), mode="dontAsk", session=Session.create(work, persist=False))
+    agent = make_agent(work, model or _Model(), mode="bypassPermissions", session=Session.create(work, persist=False))
     agent.use_project(ProjectContext.load(work))
     return agent, cfg
 

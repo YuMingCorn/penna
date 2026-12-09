@@ -446,7 +446,10 @@ async def test_agent_recursion_depth_0_1_2_blocked_at_max_depth(tmp_path):
 def test_child_permission_mode_only_tightens():
     assert child_permission_mode("default", None) == ("default", "")
     assert child_permission_mode("default", "plan") == ("plan", "")
-    assert child_permission_mode("dontAsk", "default") == ("default", "")
+    mode, note = child_permission_mode("dontAsk", "default")     # dontAsk 把要問的改成拒絕，default 會問：default 比較寬鬆
+    assert mode == "dontAsk" and "more permissive" in note
+    assert child_permission_mode("dontAsk", "plan") == ("plan", "")
+    assert child_permission_mode("default", "dontAsk") == ("dontAsk", "")
     mode, note = child_permission_mode("default", "bypass")
     assert mode == "default" and "more permissive" in note
     assert child_permission_mode("default", "acceptEdits")[0] == "default"

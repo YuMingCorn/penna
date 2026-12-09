@@ -33,7 +33,7 @@ class _AllowAllClassifier:
 def test_quoted_heredoc_with_apostrophe_allows_in_bypass_and_asks_in_default():
     cmd = 'cd "C:/tmp" && python - <<\'EOF\'\n# apostrophe\'s test\nprint("ok")\nEOF'
     assert verdict(cmd, "bypassPermissions") == "allow"
-    assert verdict(cmd, "dontAsk") == "allow"
+    assert verdict(cmd, "dontAsk") == "deny"      # 要問的，dontAsk 一律拒絕
     assert verdict(cmd, "default") == "ask"
     assert verdict(cmd, "plan") == "deny"
 
@@ -71,9 +71,9 @@ def test_quoted_heredoc_delimiter_variants_allow_in_bypass(command):
     "python - <<EOF\nprint('x')",
     "python - <<'A' 3<<'B'\nok\nA\nstill open",
 ])
-@pytest.mark.parametrize("mode", ["bypassPermissions", "dontAsk"])
-def test_unterminated_heredoc_still_asks(command, mode):
-    assert verdict(command, mode) == "ask"
+@pytest.mark.parametrize("mode, expected", [("bypassPermissions", "ask"), ("dontAsk", "deny")])   # dontAsk 把要問的改成拒絕
+def test_unterminated_heredoc_still_asks(command, mode, expected):
+    assert verdict(command, mode) == expected
 
 
 # ---- Unquoted heredocs -----------------------------------------------------
@@ -89,10 +89,10 @@ def test_unquoted_heredoc_with_command_substitution_is_still_denied():
     assert verdict(cmd_non_root, "bypassPermissions", ask=["Bash(rm:*)"]) == "ask"
 
 
-@pytest.mark.parametrize("mode", ["bypassPermissions", "dontAsk"])
-def test_unquoted_heredoc_with_unmatched_quote_still_asks(mode):
+@pytest.mark.parametrize("mode, expected", [("bypassPermissions", "ask"), ("dontAsk", "deny")])   # dontAsk 把要問的改成拒絕
+def test_unquoted_heredoc_with_unmatched_quote_still_asks(mode, expected):
     cmd = "python - <<EOF\n# don't parse\nEOF"
-    assert verdict(cmd, mode) == "ask"
+    assert verdict(cmd, mode) == expected
 
 
 # ---- Shell-targeted & opaque-command heredocs ------------------------------
@@ -124,7 +124,7 @@ def test_shell_targeted_heredoc_with_rm_rf_root_triggers_deny_rule(command):
 def test_shell_or_opaque_targeted_heredoc_triggers_deny_and_asks_without_deny(command):
     assert verdict(command, "bypassPermissions", deny=["Bash(rm:*)"]) == "deny"
     assert verdict(command, "bypassPermissions") == "ask"
-    assert verdict(command, "dontAsk") == "ask"
+    assert verdict(command, "dontAsk") == "deny"
 
 
 def test_command_runner_heredoc_is_not_stripped():
@@ -218,6 +218,6 @@ def test_strip_helper_preserves_header_and_trailing_lines():
     "powershell -Command 'Get-Date'",
     "echo 'unterminated",
 ])
-@pytest.mark.parametrize("mode", ["bypassPermissions", "dontAsk"])
-def test_existing_opaque_commands_remain_ask(command, mode):
-    assert verdict(command, mode) == "ask"
+@pytest.mark.parametrize("mode, expected", [("bypassPermissions", "ask"), ("dontAsk", "deny")])   # dontAsk 把要問的改成拒絕
+def test_existing_opaque_commands_remain_ask(command, mode, expected):
+    assert verdict(command, mode) == expected

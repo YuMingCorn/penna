@@ -123,9 +123,9 @@ def test_a_command_that_removes_nothing_still_passes_a_deny_rule_for_rm(command)
     "find . -exec sh -c 'echo hi' \\;",
     "find . -exec xargs echo {} \\;",
 ])
-@pytest.mark.parametrize("mode", ["bypassPermissions", "dontAsk"])
-def test_a_shell_string_behind_a_wrapper_is_never_allowed_without_asking(command, mode):
-    assert verdict(command, mode) == "ask"
+@pytest.mark.parametrize("mode, expected", [("bypassPermissions", "ask"), ("dontAsk", "deny")])   # dontAsk 把要問的改成拒絕
+def test_a_shell_string_behind_a_wrapper_is_never_allowed_without_asking(command, mode, expected):
+    assert verdict(command, mode) == expected
 
 
 @pytest.mark.parametrize("command", ["find . -exec ls {} +", "find . -name x -exec echo {} \\;", "timeout 5 echo hi"])

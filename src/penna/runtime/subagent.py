@@ -267,14 +267,16 @@ def agent_tool(max_turns: int = 50) -> Tool:
         "across many files, or do a self-contained change), and get back only its final report. Use it to keep "
         "your own context small. The subagent cannot see this conversation, so the prompt must contain every "
         "detail it needs. Several Agent calls in one turn run in parallel, a limited number at a time. "
-        "Set permission_mode to run the subagent under a stricter mode (e.g. 'plan' for read-only research); "
-        "it applies only when you run in default or dontAsk mode, otherwise the subagent runs in your mode.",
+        "Set permission_mode to run the subagent under a stricter mode ('plan' for read-only research, 'dontAsk' "
+        "to deny every call that would need approval); it applies only when you run in default or dontAsk mode "
+        "(from dontAsk only 'plan' is stricter), otherwise the subagent runs in your mode.",
         obj({"description": {"type": "string", "description": "3-6 word summary shown to the user"},
              "prompt": {"type": "string", "description": "Complete, self-contained task for the subagent"},
              "node": {"type": "string", "description": "Optional model node name or tier ('primary', 'fast', 'low') to offload this subagent"},
              "permission_mode": {"type": "string", "enum": list(MODES),
                                  "description": "Optional permission mode for this subagent; cannot be more permissive than "
-                                                "yours, and ignored unless you run in default or dontAsk mode"},
+                                                "yours (plan is stricter than dontAsk, dontAsk is stricter than "
+                                                "default), and ignored unless you run in default or dontAsk mode"},
              "background": {"type": "boolean",
                             "description": "Return a task id now and deliver the final report in a later turn "
                                            "(default false)"}},

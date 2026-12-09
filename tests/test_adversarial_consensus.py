@@ -78,7 +78,7 @@ async def test_adv_multinode_failover_transparent_end_to_end(tmp_path: Path):
         fallback_order=["primary", "backup"],
         instances={"primary": _DeadModel(), "backup": _BackupModel()},
     )
-    ctx = make_agent(tmp_path, pool.for_role("lead"), mode="dontAsk", model_pool=pool, session=Session.create(tmp_path, persist=False))
+    ctx = make_agent(tmp_path, pool.for_role("lead"), mode="bypassPermissions", model_pool=pool, session=Session.create(tmp_path, persist=False))
     sess = ctx.scope.session
     events = [e async for e in query("ping", ctx)]
     done = [e for e in events if isinstance(e, ev.Done)][-1]
@@ -104,7 +104,7 @@ async def test_adv_compaction_preserves_strict_role_alternation(tmp_path: Path):
                 yield ev.TextDelta(text=f"Reply {self.calls}")
 
     model = _RecordingModel()
-    ctx = make_agent(tmp_path, model, mode="dontAsk", compaction=CompactionConfig(clear_at=200, summarize_at=250, keep_recent_turns=2), session=Session.create(tmp_path, persist=False))
+    ctx = make_agent(tmp_path, model, mode="bypassPermissions", compaction=CompactionConfig(clear_at=200, summarize_at=250, keep_recent_turns=2), session=Session.create(tmp_path, persist=False))
     sess = ctx.scope.session
     for i in range(4):
         events = [e async for e in query(f"Turn {i}: " + ("context payload " * 30), ctx)]

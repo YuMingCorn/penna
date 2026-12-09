@@ -17,7 +17,7 @@ from .limits import bounded_gather, settle
 from .loop_guard import LoopGuard
 from .trace import judge_scope
 from ..model.client import repair_tool_json
-from ..permission.engine import Decision
+from ..permission.engine import Decision, dont_ask_denial
 from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output
 from ..tools.schema import format_example_hint, validate_args
 from ..utils.json_text import loads_untrusted
@@ -394,6 +394,8 @@ class StreamingToolExecutor:
             else:
                 d = Decision(gate.verdict, f"before_tool hook：{gate.reason}" if gate.reason else "before_tool hook",
                              "hook")
+                if d.verdict == "ask" and self.agent.config.mode == "dontAsk":   # hook 也不能讓 dontAsk 去問使用者
+                    d = dont_ask_denial(d)
         p.decision = d
 
     def _call_ctx(self, call_id: str, name: str) -> ToolContext:

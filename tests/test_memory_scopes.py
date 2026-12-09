@@ -243,10 +243,11 @@ def test_the_project_folder_needs_no_prompt_for_the_five_file_tools(world, mode)
 
 @pytest.mark.parametrize("mode", ["default", "acceptEdits", "dontAsk", "bypassPermissions"])
 def test_the_user_folder_is_read_without_a_prompt_but_every_write_asks(world, mode):
-    """使用者層每個專案都載入：寫入可能是被某個專案裡不受信任的輸入引導的，所以每次都問，連 bypass 模式也問。"""
+    """使用者層每個專案都載入：寫入可能是被某個專案裡不受信任的輸入引導的，所以每次都問，連 bypass 模式也問。
+    dontAsk 不問，所以寫入被拒絕。"""
     work, _hidden, stores = world
     for tool, args in _five(stores[1].root):
-        want = "ask" if tool in ("Write", "Edit") else "allow"
+        want = ("deny" if mode == "dontAsk" else "ask") if tool in ("Write", "Edit") else "allow"
         assert _verdict(work, stores, tool, args, mode) == want, (tool, mode)
 
 

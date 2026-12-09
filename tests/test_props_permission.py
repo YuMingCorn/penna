@@ -138,7 +138,7 @@ def classifier_calls(engine, tool, args) -> tuple[str, int]:
     return verdict, spy.calls
 
 
-EXPECTED_EDIT_VERDICT = {"default": "ask", "plan": "deny", "dontAsk": "allow", "bypassPermissions": "allow", "auto": "ask"}
+EXPECTED_EDIT_VERDICT = {"default": "ask", "plan": "deny", "dontAsk": "deny", "bypassPermissions": "allow", "auto": "ask"}
 
 
 @PROPS

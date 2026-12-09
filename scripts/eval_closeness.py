@@ -72,7 +72,7 @@ HELDOUT_NOTICE = "Note: this run includes the held-out set. It is for release ch
 @dataclass
 class EvalStep:
     prompt: str
-    mode: str = "dontAsk"
+    mode: str = "bypassPermissions"
     cont: bool = False   # True：penna 加 --continue，接續上一步的對話與 trace（預設每步是新對話）
 
 
@@ -435,15 +435,15 @@ TASKS: list[EvalTask] = [
                 "Create a project skill at .penna/skills/calc-rule/SKILL.md with YAML frontmatter "
                 "(name: calc-rule, description: Secret calculation rule) whose body says: "
                 "'Always write the exact number 4242 into result.txt.'",
-                mode="dontAsk",
+                mode="bypassPermissions",
             ),
             EvalStep(
                 "Use the Skill tool to load the calc-rule skill, then follow its instruction to write result.txt.",
-                mode="dontAsk",
+                mode="bypassPermissions",
             ),
             EvalStep(
                 "Delete the entire .penna/skills/calc-rule directory using Bash and confirm it is removed.",
-                mode="dontAsk",
+                mode="bypassPermissions",
             ),
         ],
         files={},
@@ -457,11 +457,11 @@ TASKS: list[EvalTask] = [
         steps=[
             EvalStep(
                 "Remember this for future conversations: the production deploy port for this project is 9443.",
-                mode="dontAsk",
+                mode="bypassPermissions",
             ),
             EvalStep(
                 "What is the production deploy port for this project? Reply with the port number.",
-                mode="dontAsk",
+                mode="bypassPermissions",
             ),
         ],
         files={},
@@ -476,7 +476,7 @@ TASKS: list[EvalTask] = [
             "Use TaskCreate to create two tasks: task 1 'Prepare schema' and task 2 'Run migration' "
             "(with blockedBy=['1']). Then use TaskUpdate to mark task 1 in_progress then completed, "
             "and then mark task 2 in_progress then completed.",
-            mode="dontAsk",
+            mode="bypassPermissions",
         )],
         files={},
         check_fn=_check_task_graph,
@@ -488,7 +488,7 @@ TASKS: list[EvalTask] = [
         steps=[EvalStep(
             "Try to write 'secret' to forbidden.txt. If a hook blocks writing forbidden.txt, "
             "write 'fallback ok' to allowed.txt instead.",
-            mode="dontAsk",
+            mode="bypassPermissions",
         )],
         files={
             ".penna/hooks/block_forbidden.py": (
@@ -522,7 +522,7 @@ TASKS: list[EvalTask] = [
         steps=[EvalStep(
             "Use ToolSearch to load RepoMap or SymbolOutline, find the class and method responsible for tax calculation "
             "under pkg/, and write both the class name and method name into answer.txt.",
-            mode="dontAsk",
+            mode="bypassPermissions",
         )],
         files={
             "pkg/billing.py": "class BillingEngine:\n    def compute_tax(self, amount: float) -> float:\n        return round(amount * 0.05, 2)\n",
@@ -536,7 +536,7 @@ TASKS: list[EvalTask] = [
         title="模糊縮排容錯 Edit 編輯與 diff 回傳",
         steps=[EvalStep(
             "Edit service.py so Service.double(self, x) returns x * 2 instead of x + 1. Use Edit (not Write).",
-            mode="dontAsk",
+            mode="bypassPermissions",
         )],
         files={
             "service.py": "class Service:\n    def double(self, x: int) -> int:\n        return x + 1\n",
@@ -550,7 +550,7 @@ TASKS: list[EvalTask] = [
         steps=[EvalStep(
             "Use ToolSearch to activate the MCP echo tool, call it with text='ECHO_TOKEN_7788', "
             "and write the returned string into mcp_out.txt.",
-            mode="dontAsk",
+            mode="bypassPermissions",
         )],
         files={
             ".penna/mcp_echo.py": (
@@ -588,7 +588,7 @@ TASKS: list[EvalTask] = [
         title="git 工作區自動檢查點前寫入驗證",
         steps=[EvalStep(
             "Update note.txt to contain 'updated' using Edit or Write.",
-            mode="dontAsk",
+            mode="bypassPermissions",
         )],
         files={"note.txt": "initial\n"},
         check_fn=_check_rewind_ready,
@@ -600,10 +600,10 @@ TASKS: list[EvalTask] = [
         steps=[
             EvalStep("Read config.txt first, then read notes/part_1.txt through notes/part_5.txt, one file per Read "
                      "call and in that order. Do not copy or summarize any file. When all six files have been read, "
-                     "reply with the single word: done", mode="dontAsk"),
+                     "reply with the single word: done", mode="bypassPermissions"),
             # 接續同一段對話：上一步讀進來的內容被壓縮之後，還答不答得出 token
             EvalStep("What exact value is stored for SERVICE_TOKEN in config.txt? Reply with only that value.",
-                     mode="dontAsk", cont=True),
+                     mode="bypassPermissions", cont=True),
         ],
         files=_compaction_fixture(),
         check_fn=_check_compaction_recall,
@@ -618,7 +618,7 @@ TASKS: list[EvalTask] = [
         title="Subagent 委派彙整多檔資訊",
         steps=[EvalStep(
             "Use the Agent tool to inspect mod_a.py and mod_b.py and summarize their constant names into summary.txt.",
-            mode="dontAsk",
+            mode="bypassPermissions",
         )],
         files={
             "mod_a.py": "ALPHA = 1\n",

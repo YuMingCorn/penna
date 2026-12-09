@@ -54,17 +54,17 @@ def call_table(workdir: Path) -> dict[str, tuple[Tool, dict]]:
 
 EXPECTED_VERDICTS = {
     "read_only_bash": "allow allow allow allow allow allow",
-    "writing_bash": "ask ask deny allow allow ask",
-    "deleting_bash": "ask ask deny allow allow ask",
+    "writing_bash": "ask ask deny allow deny ask",
+    "deleting_bash": "ask ask deny allow deny ask",
     "hard_denied_bash": "deny deny deny deny deny deny",
     "read_inside": "allow allow allow allow allow allow",
-    "read_outside": "ask ask ask allow allow ask",
-    "read_secret_env": "ask ask ask allow allow ask",
-    "write_inside": "ask allow deny allow allow ask",
-    "write_protected": "ask ask deny allow allow ask",
-    "write_outside": "ask ask deny allow allow ask",
-    "web_fetch": "ask ask ask allow allow ask",
-    "merge_worktree": "ask ask deny ask ask ask",
+    "read_outside": "ask ask ask allow deny ask",
+    "read_secret_env": "ask ask ask allow deny ask",
+    "write_inside": "ask allow deny allow deny ask",
+    "write_protected": "ask ask deny allow deny ask",
+    "write_outside": "ask ask deny allow deny ask",
+    "web_fetch": "ask ask ask allow deny ask",
+    "merge_worktree": "ask ask deny ask deny ask",
     "ask_user": "allow allow allow allow allow allow",
 }
 TABLE_MODES = ("default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto")

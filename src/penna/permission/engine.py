@@ -49,10 +49,11 @@ MODE_LABELS: dict[str, str] = {
     "acceptEdits": "檔案編輯自動批准（.git、.penna（worktrees 與 plans 除外）、.env、AGENTS.md 除外）；其他所有變更操作需提示。",
     "plan": "唯讀。所有變更操作被阻擋。",
     "bypassPermissions": "一般操作一律允許、不提示。deny 規則仍會拒絕；ask 規則、看不出內容的 Bash 指令（bash -c、xargs、eval）、合併 worktree 仍會提示。僅內部/測試用。",
-    "dontAsk": "本來要詢問的操作改為允許並記錄，不提示使用者。deny 規則仍會拒絕；ask 規則、看不出內容的 Bash 指令（bash -c、xargs、eval）、合併 worktree 仍會提示。",
+    "dontAsk": "不詢問：本來要詢問的操作一律拒絕，不提示使用者。allow 規則放行的與唯讀操作照常執行；ask 規則、看不出內容的 Bash 指令（bash -c、xargs、eval）、合併 worktree 也一律拒絕。",
     "auto": "對話分類器（LLM）決定允許/拒絕。",
 }
-MODE_ORDER = ("bypassPermissions", "dontAsk", "auto", "acceptEdits", "default", "plan")
+# 由寬鬆到嚴格。dontAsk 把要詢問的操作改成拒絕，比會詢問的 default 窄，所以排在 default 後面、plan 前面。
+MODE_ORDER = ("bypassPermissions", "auto", "acceptEdits", "default", "dontAsk", "plan")
 
 
 def _user_config_dir_or_none() -> Path | None:
@@ -77,6 +78,12 @@ class Decision:
     reason: str = ""
     source: str = ""
     record: bool = False
+
+
+def dont_ask_denial(asked: Decision) -> Decision:
+    """dontAsk 模式（同 Claude Code）：本來要詢問的操作一律拒絕。原本要問的理由留在訊息裡，讓模型知道怎麼補救。"""
+    return Decision("deny", f"dontAsk 模式不詢問使用者，這個操作需要確認，所以拒絕"
+                            f"（denied because the session is in dontAsk mode）：{asked.reason or '需確認'}", "mode")
 
 
 CASE_INSENSITIVE_PATHS = sys.platform in ("win32", "darwin")
@@ -994,11 +1001,9 @@ class PermissionEngine:
 
     def check(self, at: CheckScope, tool: Tool, args: dict) -> Decision:
         d = self._rule_check(at, tool, args)
-        if d is not None:
-            return d
-        if at.mode == "dontAsk":
-            return self._dont_ask(at, tool, args)
-        return self._default(at, tool, args)
+        if d is None:
+            d = self._default(at, tool, args)
+        return dont_ask_denial(d) if at.mode == "dontAsk" and d.verdict == "ask" else d
 
     async def check_async(self, at: CheckScope, tool: Tool, args: dict, context: list[dict] | None = None) -> Decision:
         d = self.check(at, tool, args)
@@ -1006,14 +1011,6 @@ class PermissionEngine:
                 and tool.kind not in NO_ALWAYS_KINDS \
                 and not self._guarded(at, tool, args):
             return await self._classify(tool, args, context or [])
-        return d
-
-    def _dont_ask(self, at: CheckScope, tool: Tool, args: dict) -> Decision:
-        if tool.kind in NO_ALWAYS_KINDS:
-            return self._default(at, tool, args)
-        d = self._default(at, tool, args)
-        if d.verdict == "ask":
-            return Decision("allow", f"dontAsk 模式（原判定：{d.reason or '需確認'}）", "mode", record=True)
         return d
 
     async def _classify(self, tool: Tool, args: dict, context: list[dict]) -> Decision:

@@ -24,9 +24,9 @@ def verdict(command: str, mode: str = "default", **rules) -> str:
     "echo a | xargs echo",
     "echo 'unterminated",
 ])
-@pytest.mark.parametrize("mode", ["bypassPermissions", "dontAsk"])
-def test_command_that_hides_its_content_is_never_allowed_without_asking(command, mode):
-    assert verdict(command, mode) == "ask"
+@pytest.mark.parametrize("mode, expected", [("bypassPermissions", "ask"), ("dontAsk", "deny")])   # dontAsk 把要問的改成拒絕
+def test_command_that_hides_its_content_is_never_allowed_without_asking(command, mode, expected):
+    assert verdict(command, mode) == expected
 
 
 def test_a_prefix_allow_rule_does_not_cover_a_shell_dash_c_string():
