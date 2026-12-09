@@ -220,7 +220,8 @@ def containment_violations(sb: Sandbox, layout: MemoryLayout, cands) -> tuple[li
         try:
             got = validate_memory_path(raw, layout)
         except PathTraversalError:
-            if prefix in ("", f"{sb.mem}/", f"{sb.mem}\\") and set(segs) <= PLAIN and "" not in segs:
+            plain_prefixes = ("", f"{sb.mem}/", f"{sb.mem}\\") if os.name == "nt" else ("", f"{sb.mem}/")   # a backslash is a name on POSIX
+            if prefix in plain_prefixes and set(segs) <= PLAIN and "" not in segs:
                 plain_refused.append(raw)
             continue
         key = os.path.normcase(str(got))
@@ -357,7 +358,7 @@ def test_i03_a_link_inside_the_folder_never_leads_a_path_out_of_it(tmp_path, cas
 def test_i04_the_index_scan_and_recall_entry_points_never_read_or_write_through_a_link_that_leaves_the_folder(tmp_path):
     """I04 sync_index / scan_headers / load_index / render_selected_memories with a team folder and a subfolder that
     are links to a folder outside: nothing outside is read into the output and nothing outside is changed.
-    Bounded-checked: 2 link placements (team/, sub/) x team on/off. Per scope: per root."""
+    Bounded-checked: 1 layout (team/ and sub/ both links to the outside folder) x team on/off. Per scope: per root."""
     root = tmp_path.resolve()
     folder, outside = root / "mem", root / "outside"
     folder.mkdir()
@@ -532,8 +533,8 @@ def test_i07b_the_user_and_project_settings_file_being_the_same_file_is_read_onc
 def test_i08_a_default_key_is_one_path_safe_segment_and_the_default_folder_is_inside_projects(tmp_path):
     """I08 sanitize_path_key output matches [A-Za-z0-9_-]+, is at most PROJECT_KEY_MAX_CHARS long, deterministic, never
     '.' or '..', so <config>/projects/<key>/memory stays inside <config>/projects. Bounded-checked, exhaustive over
-    every string of length 1-4 from 12 characters (a - _ / \\ : . space CJK e-acute ~ paren) plus lengths 0 and 150-250
-    from 'a' and CJK. (Injectivity is NOT part of this row: see the counterexample C1.) Per scope: project only."""
+    every string of length 1-4 from 12 characters (a - _ / \\ : . space CJK e-acute ~ paren) plus 'a' x 150 and 250,
+    CJK x 11, 50 and 250, and 'x' x 99, 100 and 101 (blank strings must raise ValueError). (Injectivity is NOT part of this row: see the counterexample C1.) Per scope: project only."""
     alphabet = ("a", "-", "_", "/", "\\", ":", ".", " ", "專", "é", "~", "(")
     inputs = ["".join(t) for n in range(1, 5) for t in itertools.product(alphabet, repeat=n)]
     inputs += ["a" * n for n in (150, 250)] + ["專" * n for n in (11, 50, 250)] + ["x" * 99, "x" * 100, "x" * 101]
@@ -776,6 +777,54 @@ def test_i12_sync_index_is_idempotent_lossless_for_live_lines_complete_and_touch
     check_sync(files, lines, eol, bom, trailing, tiny, team)
 
 
+def test_i12b_the_overflow_reorder_branch_runs_and_still_keeps_idempotence_and_every_live_line(monkeypatch):
+    """I12b The branch that reorders list lines newest-first when an append overflows the caps is reached (a spy counts
+    the calls) with 8 topic files and 5 live hand-written lines at lines=10, and check_sync's postconditions hold:
+    idempotent, hand-written lines kept, every topic listed. Bounded-checked: 1 case (the I12 search reaches this
+    branch only by chance)."""
+    calls: list[int] = []
+    real = mem._newest_entries_first
+    monkeypatch.setattr(mem, "_newest_entries_first", lambda *a, **k: calls.append(1) or real(*a, **k))
+    files = {stem: ("alpha beta", "notes rule", rank % 4) for rank, stem in enumerate(STEMS)}
+    check_sync(files, [0, 1, 3, 4, 5], "\n", False, True, True, False)
+    assert calls
+
+
+def test_i12c_a_team_index_is_synced_idempotently_with_its_own_hand_lines_and_links_relative_to_team(tmp_path):
+    """I12c With the team layer on, each of the two indexes (MEMORY.md and team/MEMORY.md) is synced on its own: the
+    second sync changes no byte of either, live hand-written lines stay, dead ones go, team topics are listed in the
+    team index with links relative to team/ (a team/x.md link written from the root counts as listed) and never in the
+    private index. Bounded-checked: 1 layout x caps default and lines=10 (12 extra team files force the overflow reorder
+    in the team index). Per scope: this is the two-index case; each scope's index needs the same behaviour."""
+    for tiny in (False, True):
+        folder = tmp_path / f"mem{tiny}"
+        write_topic(folder, "feedback_a.md", name="A", description="about a", mtime=1000)
+        write_topic(folder, "team/shared_b.md", name="B", description="about b", mtime=1001)
+        write_topic(folder, "team/sub/c.md", name="C", description="about c", mtime=1002)
+        write_topic(folder, "team/listed_d.md", name="D", description="about d", mtime=1003)
+        for i in range(12 if tiny else 0):
+            write_topic(folder, f"team/extra_{i:02d}.md", name=f"E{i:02d}", description="e", mtime=2000 + i)
+        (folder / INDEX_NAME).write_bytes(b"# private\n- [gone](gone.md)\n- [site](https://e.com)\n")
+        (folder / "team" / INDEX_NAME).write_bytes(
+            b"# team\n- [gone2](gone2.md)\n- [B hand](shared_b.md) \xe2\x80\x94 hand words\n- [D](team/listed_d.md)\n")
+        layout = make_layout(folder, team=True)
+        with caps(**({"MEMORY_INDEX_MAX_LINES": 10} if tiny else {})):
+            sync_index(layout)
+            first = (index_bytes(folder), index_bytes(folder / "team"))
+            sync_index(layout)
+        assert (index_bytes(folder), index_bytes(folder / "team")) == first
+        private = first[0].decode("utf-8").splitlines()
+        team = first[1].decode("utf-8").splitlines()
+        assert private[:2] == ["# private", "- [site](https://e.com)"] and "- [gone](gone.md)" not in private
+        assert any(ln.startswith("- [A](feedback_a.md)") for ln in private) and not any("shared_b" in ln for ln in private)
+        assert "# team" in team and "- [B hand](shared_b.md) \u2014 hand words" in team and "- [D](team/listed_d.md)" in team
+        assert "- [gone2](gone2.md)" not in team
+        assert any(ln.startswith("- [C](sub/c.md)") for ln in team)
+        assert sum("listed_d" in ln for ln in team) == 1
+        if tiny:
+            assert all(any(ln.startswith(f"- [E{i:02d}](extra_{i:02d}.md)") for ln in team) for i in range(12))
+
+
 def test_i13_a_failed_replace_leaves_the_old_index_and_no_temporary_file(tmp_path, monkeypatch):
     """I13 _write_atomically: when os.replace fails, the index keeps its old bytes, no temporary file is left, and
     sync_index does not raise. Bounded-checked: 1 injected fault (os.replace raises OSError) x team on/off.
@@ -888,8 +937,8 @@ def test_i15b_private_lines_come_before_team_lines_and_team_links_gain_the_team_
 def test_i16_an_index_entry_keeps_its_link_and_fits_the_line_limit_unless_the_link_alone_is_longer(tmp_path):
     """I16 _index_entry(name, rel, description): one line, its link target is exactly rel, its length is at most
     max(INDEX_LINE_MAX, len(quoted link) + 7), and it equals the full text when that fits. Bounded-checked,
-    exhaustive over name length 0-161 x 19 relative paths (ASCII lengths 4-153, CJK names 5-20 characters, so quoted
-    links of 4-183 characters) x 9 description lengths (0-170) = 27,702 entries; names and descriptions are plain
+    exhaustive over name length 0-161 x 19 relative paths (ASCII lengths 4-153, CJK names of 1, 5, 15, 16, 17 or 20
+    characters, so quoted links of 4-183 characters) x 9 description lengths (0-170) = 27,702 entries; names and descriptions are plain
     letters. A name or description with link syntax is the counterexample C3/C6. Per scope: the same for each index."""
     rels = ["a.md", *(("x" * k) + ".md" for k in (20, 100, 135, 138, 139, 140, 141, 142, 143, 144, 145, 150)),
             *(("專" * k) + ".md" for k in (1, 5, 15, 16, 17, 20))]
@@ -979,6 +1028,8 @@ def recall_violations(tmp_path: Path) -> tuple[list[str], int, int]:
                         renders += 1
                         if out == "":
                             skipped += 1
+                            if not (cap == 500 and combo[0] >= 450):       # the C7 region, and nothing else, may be empty
+                                bad.append(f"pad={pad} cap={cap} bodies={combo}: empty output outside the C7 region")
                             continue
                         note = NOTE_RE.search(out)
                         main = out if note is None else out[:note.start()] + out[note.end():]
@@ -991,14 +1042,18 @@ def recall_violations(tmp_path: Path) -> tuple[list[str], int, int]:
                         first_path_only = next((i for i, ok in enumerate(shown) if not ok), n)
                         if any(shown[first_path_only:]):
                             bad.append(f"cap={cap} bodies={combo}: a memory is shown after one was listed by path")
+                        for i in range(n):
+                            if shown[i] and "已截短" in main.split(f'name="t{i}"', 1)[1].split("</memory>", 1)[0]:
+                                if any(shown[i + 1:]):
+                                    bad.append(f"cap={cap} bodies={combo}: a memory is shown after one was cut")
     return bad, renders, skipped
 
 
 def test_i18_the_recall_block_stays_inside_the_budget_and_names_every_memory_it_does_not_cut_in(tmp_path):
     """I18 render_selected_memories: the block without the path-only note is at most MEMORY_RECALL_MAX_CHARS long;
     once a memory is cut or listed by path every later one is listed by path; each readable memory is either an element
-    or a line of the note. A recall whose output is empty although memories were selected is the counterexample C7 and
-    is skipped here. Bounded-checked, exhaustive: body sizes {0, 450, 1500, 4000, 20000} for 1-3 memories x caps {500,
+    or a line of the note, and the output is empty only at budget 500 when the first body is at least 450 characters
+    (the counterexample C7; no empty output anywhere else). Bounded-checked, exhaustive: body sizes {0, 450, 1500, 4000, 20000} for 1-3 memories x caps {500,
     3000, 12000} x folder path padding {0, 100 characters} = 930 renders. Per scope: one budget for the union of both
     scopes (a second budget per scope would double the user-message cost)."""
     bad, renders, skipped = recall_violations(tmp_path)
@@ -1052,6 +1107,25 @@ def test_i19_selecting_memories_never_raises_and_returns_distinct_candidates_wit
         assert result.headers == [] and result.method == "none"
     elif result.method == "keyword":
         assert result.headers == keyword_select(candidates, prompt, limit)
+
+
+def test_i19b_the_model_path_is_really_taken_for_a_well_formed_reply(tmp_path):
+    """I19b The stub reply reaches the parser: well-formed replies give method 'model' with the named candidates
+    (by index, by name, by path, in a fenced block, with a repeated index), and a garbage reply gives 'keyword'.
+    This guards I19 against passing on the keyword fallback alone. Bounded-checked: 6 fixed replies."""
+    names = ["a", "b", "c", "d"]
+    candidates = [header_for(Path(f"/m/{n}.md"), n, f"{n}.md", mtime=float(i)) for i, n in enumerate(names)]
+
+    def pick(reply: str, limit: int = 5):
+        got = asyncio.run(select_relevant_memories(candidates, "alpha", Stub(reply), limit))
+        return got.method, [h.name for h in got.headers]
+
+    assert pick("[0, 2]") == ("model", ["a", "c"])
+    assert pick('["b", "d.md"]') == ("model", ["b", "d"])
+    assert pick('{"selected": [3]}') == ("model", ["d"])
+    assert pick("```json\n[1]\n```") == ("model", ["b"])
+    assert pick("[1,1,1]") == ("model", ["b"])
+    assert pick("no idea")[0] == "keyword"
 
 
 VOCAB = ("alpha", "beta", "gamma", "delta", "測試", "報告", "rule", "x")
