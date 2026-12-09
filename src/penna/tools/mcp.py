@@ -35,6 +35,9 @@ def _sse_event_payloads(text: str) -> Iterator[str]:
 
 
 _AFTER_KILL_DRAIN_S = 0.4
+STDERR_TAIL_BYTES = 4096
+STDERR_TAIL_LINES = 20
+_STDERR_SETTLE_S = 0.3
 
 
 async def _drain_after_kill(proc: asyncio.subprocess.Process) -> None:
@@ -135,10 +138,40 @@ class MCPClient(_MCPBaseClient):
         self.cwd = str(cwd) if cwd is not None else None
         self._proc: asyncio.subprocess.Process | None = None
         self._tree: ProcessTree | None = None
+        self._stderr_task: asyncio.Task | None = None
+        self._stderr_tail = bytearray()
 
     @property
     def running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        """一直讀走伺服器的 stderr，只留最後 STDERR_TAIL_BYTES 個位元組：管線沒人讀會塞滿，伺服器就卡死。"""
+        tail = self._stderr_tail
+        try:
+            while chunk := await stream.read(4096):
+                tail += chunk
+                if len(tail) > STDERR_TAIL_BYTES:
+                    del tail[:-STDERR_TAIL_BYTES]
+        except OSError:
+            pass
+
+    def stderr_tail(self) -> str:
+        """伺服器 stderr 的最後幾行（最多 STDERR_TAIL_LINES 行）。伺服器設定裡的環境變數值會被遮掉。"""
+        text = self._stderr_tail.decode("utf-8", errors="replace")
+        lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()][-STDERR_TAIL_LINES:]
+        return scrub_error_text("\n".join(lines), (self.env or {}).values())
+
+    def _stderr_note(self) -> str:
+        tail = self.stderr_tail()
+        return "\nserver stderr (last lines):\n" + "\n".join(f"  {ln}" for ln in tail.splitlines()) if tail else ""
+
+    async def _stop_stderr_drain(self) -> None:
+        task, self._stderr_task = self._stderr_task, None
+        if task is None:
+            return
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
     async def start(self) -> None:
         if self._proc is not None:
@@ -149,9 +182,12 @@ class MCPClient(_MCPBaseClient):
         self._proc, self._tree = await spawn_tree(
             self.command, *self.args,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,  # 不讀 stderr 時用 PIPE 會塞滿而卡死
+            stderr=asyncio.subprocess.PIPE,     # 背景讀走；啟動失敗時把尾巴放進錯誤訊息
             cwd=self.cwd,
             env=env, limit=_STREAM_LIMIT)
+        self._stderr_tail.clear()
+        if self._proc.stderr is not None:
+            self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
 
     async def _send(self, msg: dict) -> None:
         if not self.running or self._proc.stdin is None:
@@ -170,14 +206,21 @@ class MCPClient(_MCPBaseClient):
             try:
                 return await asyncio.wait_for(self._read_response(rid), self.timeout)
             except asyncio.TimeoutError:
-                raise MCPError(f"MCP {self.name!r}: {method} timed out after {self.timeout}s") from None
+                raise MCPError(f"MCP {self.name!r}: {method} timed out after {self.timeout}s"
+                               f"{self._stderr_note()}") from None
+
+    async def _closed(self) -> MCPError:
+        task = self._stderr_task
+        if task is not None and not task.done():     # 行程結束時 stderr 通常也同時關閉；孫行程握著管線時最多等一下
+            await asyncio.wait({task}, timeout=_STDERR_SETTLE_S)
+        return MCPError(f"MCP server {self.name!r} closed the connection{self._stderr_note()}")
 
     async def _read_response(self, rid: int) -> dict:
         assert self._proc is not None and self._proc.stdout is not None
         while True:
             line = await self._proc.stdout.readline()
             if not line:
-                raise MCPError(f"MCP server {self.name!r} closed the connection")
+                raise await self._closed()
             line = line.strip()
             if not line:
                 continue
@@ -200,6 +243,7 @@ class MCPClient(_MCPBaseClient):
             await _wait_exit(proc, self.exit_grace_s)
         finally:
             tree.kill()
+        await self._stop_stderr_drain()     # 先停掉背景讀取，communicate() 才能自己讀 stderr
         await _drain_after_kill(proc)
 
 

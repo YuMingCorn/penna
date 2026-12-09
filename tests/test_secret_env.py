@@ -131,7 +131,7 @@ async def test_mcp_stdio_env_drops_dotenv_secrets_but_keeps_declared_env(dotenv_
 
     async def fake_exec(*argv, **kw):
         seen.update(kw["env"])
-        return object(), object()
+        return SimpleNamespace(stderr=None), object()    # start() 也會看行程的 stderr
 
     monkeypatch.setattr(mcp, "spawn_tree", fake_exec)   # MCPClient.start 經由 spawn_tree 啟動伺服器
     await mcp.MCPClient("srv", "server-cmd", env={"SERVER_API_KEY": "declared", PLAIN: "override"},
