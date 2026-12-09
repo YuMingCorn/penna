@@ -9,7 +9,7 @@ import pytest
 
 from penna.runtime import events as ev
 from penna.context.compact import (CLEARED, CompactionConfig, clear_old_tool_outputs, compute_compaction_thresholds,
-                                   estimate_tokens, is_cleared, is_context_overflow)
+                                   estimate_text, estimate_tokens, is_cleared, is_context_overflow)
 from penna.runtime.loop import PermissionResult, query
 from penna.runtime.compaction import compact_now
 from penna.context.session import Session
@@ -35,6 +35,14 @@ def of(events, cls):
 def test_estimate_counts_cjk_heavier():
     assert estimate_tokens([{"role": "user", "content": "中" * 400}]) > estimate_tokens(
         [{"role": "user", "content": "a" * 400}])
+
+
+def test_estimate_counts_each_digit_as_a_token_and_leaves_prose_alone():
+    digits = "3141592653" * 40
+    assert estimate_text(digits) >= len(digits)
+    prose = "The quick brown fox jumps over the lazy dog. " * 20
+    assert estimate_text(prose) == len(prose) // 4
+    assert estimate_text(prose + digits) >= estimate_text(prose) + len(digits)
 
 
 def test_clear_keeps_recent_tool_outputs():

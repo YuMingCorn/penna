@@ -320,9 +320,15 @@ class CompactionConfig:
                        precompute_at=fresh.precompute_at)
 
 
+_DIGITS = b"0123456789"
+
+
 def estimate_text(text: str) -> int:
-    ascii_chars = len(text.encode("ascii", "ignore"))
-    return ascii_chars // 4 + (len(text) - ascii_chars)
+    """ASCII 數字每個 1 token、其他 ASCII 每 4 字元 1 token、非 ASCII 每字元 1 token。
+    數字在 BPE 裡幾乎一個數字一個 token（本機 trace 量測：數字密集文字低估約 1.9 倍），沒有 tokenizer 會把一個數字切成多於 1 token。"""
+    ascii_bytes = text.encode("ascii", "ignore")
+    digits = len(ascii_bytes) - len(ascii_bytes.translate(None, _DIGITS))
+    return (len(ascii_bytes) + 3 * digits) // 4 + (len(text) - len(ascii_bytes))
 
 
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:

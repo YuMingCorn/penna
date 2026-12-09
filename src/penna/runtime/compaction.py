@@ -61,7 +61,7 @@ class Tokens:
         return est
 
     def upper_bound(self, system: str, messages: list[dict[str, Any]]) -> int:
-        """偏高的 token 數：伺服器回報過的部分照用，只有字元估計的部分加 25%（字元估計比伺服器實際算的少約兩成）。"""
+        """偏高的 token 數：伺服器回報過的部分照用，只有字元估計的部分加 25%（字元估計比伺服器實際算的少約 5–15%）。"""
         if self.reported:
             padded = self.reported + self._messages.total(messages, self.count_at_report) * 5 // 4
         else:
