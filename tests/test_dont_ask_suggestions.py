@@ -44,6 +44,17 @@ def test_the_suggested_rule_really_lifts_the_denial(tmp_path, index):
     assert allowed.verdict == "allow", (name, args, denied.rules)
 
 
+def test_an_outside_read_suggests_its_folder_not_every_read(tmp_path):
+    outside = tmp_path.parent / f"{tmp_path.name}-other"
+    outside.mkdir()
+    read, at = default_tools().get("Read"), CheckScope("dontAsk", tmp_path)
+    denied = PermissionEngine.from_strings().check(at, read, {"file_path": str(outside / "a.txt")})
+    assert len(denied.rules) == 1 and denied.rules[0].startswith("Read(/") and denied.rules[0].endswith("/**)"), denied.rules
+    engine = PermissionEngine.from_strings(allow=list(denied.rules))
+    assert engine.check(at, read, {"file_path": str(outside / "sub" / "b.txt")}).verdict == "allow"
+    assert engine.check(at, read, {"file_path": str(tmp_path.parent / "elsewhere.txt")}).verdict == "deny"
+
+
 @pytest.mark.parametrize("name, args, rules", [
     ("Bash", {"command": "git push origin main"}, {"allow": ["Bash"], "ask": ["Bash(git push:*)"]}),   # ask 規則
     ("Bash", {"command": 'bash -c "echo hi"'}, {}),                                                      # 看不出內容

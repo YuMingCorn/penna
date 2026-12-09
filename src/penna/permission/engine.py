@@ -1417,6 +1417,12 @@ class PermissionEngine:
             return [Rule("Edit", "./**")] if self._inside(at, tool, args) else []
         if tool.kind in NO_ALWAYS_KINDS:
             return []
+        if tool.kind == "read" and not self._inside(at, tool, args):
+            # 工作區外的讀取：只放行那個資料夾，不給整個 Read（那會放行到處的讀取）
+            p = self._target(at, tool, args)
+            assert p is not None
+            folder = (p if p.is_dir() else p.parent).as_posix()
+            return [Rule(tool.name, ("/" if folder.startswith("/") else "//") + folder.rstrip("/") + "/**")]
         return [Rule(tool.name)]
 
     def persists(self, tool: Tool) -> bool:
