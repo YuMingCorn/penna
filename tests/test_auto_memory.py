@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from pathlib import Path
 
@@ -50,15 +51,15 @@ def _abs(tmp_path: Path, name: str) -> Path:
 
 # ---- sanitize_path_key ----------------------------------------------------------
 
-def test_a_plain_path_becomes_a_readable_key_without_a_hash():
+def test_a_plain_path_becomes_a_readable_name_followed_by_a_hash_of_the_whole_path():
     key = sanitize_path_key("C:\\code\\my_project")
-    assert key == "C--code-my_project"
-    assert sanitize_path_key("/home/me/my.proj") == "-home-me-my-proj"
+    assert re.fullmatch(r"c-code-my_project-[0-9a-f]{16}", key, re.IGNORECASE)
+    assert re.fullmatch(r"home-me-my-proj-[0-9a-f]{16}", sanitize_path_key("/home/me/my.proj"))
 
 
-def test_paths_that_lose_information_get_a_short_hash_so_they_do_not_share_a_folder():
+def test_paths_that_lose_information_in_the_readable_name_do_not_share_a_folder():
     a, b = sanitize_path_key("D:\\專案\\app"), sanitize_path_key("D:\\報告\\app")
-    assert a != b and a.startswith("D---") and len(a) <= MAX_KEY_CHARS
+    assert a != b and a.lower().startswith("d-app-") and len(a) <= MAX_KEY_CHARS
     assert sanitize_path_key("/a b") != sanitize_path_key("/a-b")
 
 

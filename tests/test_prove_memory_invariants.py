@@ -534,7 +534,7 @@ def test_i08_a_default_key_is_one_path_safe_segment_and_the_default_folder_is_in
     """I08 sanitize_path_key output matches [A-Za-z0-9_-]+, is at most PROJECT_KEY_MAX_CHARS long, deterministic, never
     '.' or '..', so <config>/projects/<key>/memory stays inside <config>/projects. Bounded-checked, exhaustive over
     every string of length 1-4 from 12 characters (a - _ / \\ : . space CJK e-acute ~ paren) plus 'a' x 150 and 250,
-    CJK x 11, 50 and 250, and 'x' x 99, 100 and 101 (blank strings must raise ValueError). (Injectivity is NOT part of this row: see the counterexample C1.) Per scope: project only."""
+    CJK x 11, 50 and 250, and 'x' x 99, 100 and 101 (blank strings must raise ValueError). (Injectivity is NOT part of this row: see C1 below and tests/test_project_key_migration.py.) Per scope: project only."""
     alphabet = ("a", "-", "_", "/", "\\", ":", ".", " ", "專", "é", "~", "(")
     inputs = ["".join(t) for n in range(1, 5) for t in itertools.product(alphabet, repeat=n)]
     inputs += ["a" * n for n in (150, 250)] + ["專" * n for n in (11, 50, 250)] + ["x" * 99, "x" * 100, "x" * 101]
@@ -1206,18 +1206,17 @@ def test_i22_a_linked_git_worktree_with_a_matching_back_link_shares_the_main_rep
 
 
 # ======================================================================================================================
-# E. Counterexamples: each test states the invariant we want and is a strict xfail today
+# E. Counterexamples: each test states the invariant we want; one that still fails is a strict xfail, a fixed one has no marker
 # ======================================================================================================================
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "C1: sanitize_path_key maps '/', '\\\\', ':', '.' and '-' to the same '-' and hashes only when another character was "
-    "replaced, so foo-bar, foo/bar and foo.bar get one key, i.e. one memory folder"))
 def test_c1_two_different_project_roots_get_two_different_memory_folders():
-    """C1 (Counterexample) Per scope: project. Distinct git roots must map to distinct <config>/projects/<key>/memory
+    """C1 (Counterexample, fixed: sanitize_path_key is a readable name plus a hash of the whole normalized path, and
+    folders made under the old key move to the new one only when their own records prove the owner; see
+    test_project_key_migration.py) Per scope: project. Distinct git roots must map to distinct <config>/projects/<key>/memory
     folders, because the key is the whole identity of the project scope. Paths made only of letters, digits and the
-    characters _ - / \\ : . get no hash, so D:\\code\\foo-bar, D:\\code\\foo\\bar and D:\\code\\foo.bar (and the POSIX
-    forms) collide: two repositories read and write each other's memory. (A path with a space or a non-ASCII
-    character gets a hash and does not collide, which is why a pytest temp folder on this machine hides it.)"""
+    characters _ - / \\ : . got no hash, so D:\\code\\foo-bar, D:\\code\\foo\\bar and D:\\code\\foo.bar (and the POSIX
+    forms) collided: two repositories read and wrote each other's memory. (A path with a space or a non-ASCII
+    character got a hash and did not collide, which is why a pytest temp folder on this machine hid it.)"""
     families = (("D:\\code\\foo-bar", "D:\\code\\foo\\bar", "D:\\code\\foo.bar", "D:\\code\\foo_bar"),
                 ("/home/u/foo-bar", "/home/u/foo/bar", "/home/u/foo.bar", "/home/u/foo_bar"))
     for roots in families:

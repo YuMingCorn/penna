@@ -13,6 +13,7 @@ from ..config.sources import (ENV_SOURCES, JSON_SOURCES, DotenvFile, Resolved, e
                               resolve_settings)
 from ..permission.modes import normalize_mode
 from ..utils.file_lock import file_lock
+from ..utils.gitroot import git_repo_root
 from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
 from ..utils.temp_files import sibling_temp
 from ..utils.redact import redact_secrets
@@ -124,7 +125,9 @@ def normalize_base_url(url: str) -> str:
 USER_CONFIG_DIR_NAME = ".penna"
 USER_CONFIG_DIR_ENV = "PENNA_HOME"
 PROJECT_DIR_NAME = ".penna"
-PROJECT_KEY_MAX_CHARS = 100     # 專案鍵的長度上限，超過時截斷並加短雜湊（Windows 路徑上限 260）
+PROJECT_KEY_MAX_CHARS = 100     # 專案鍵的長度上限（Windows 路徑上限 260）：名字被截短，雜湊不截
+PROJECT_KEY_HASH_CHARS = 16     # 專案鍵尾端的雜湊長度（十六進位字元，64 位元）
+PROJECT_MIGRATION_LOCK_SECONDS = 10.0
 
 
 def user_config_dir() -> Path:
@@ -150,7 +153,9 @@ def project_dir(workdir: Path | str) -> Path:
     return Path(workdir) / PROJECT_DIR_NAME
 
 
-def sanitize_path_key(path: str) -> str:
+def legacy_path_key(path: str) -> str:
+    """0.0.337 以前的專案鍵，只留給搬家用（migrate_legacy_project_folders）。
+    它把 / \\ : . - 都換成 -，只有出現別的字元才加雜湊，所以 foo-bar、foo/bar、foo.bar 會共用同一個資料夾。"""
     if not path.strip() or "\0" in path:
         raise ValueError("path key must be a non-empty string without NUL")
     key = re.sub(r"[^A-Za-z0-9_-]", "-", path)
@@ -159,6 +164,79 @@ def sanitize_path_key(path: str) -> str:
         digest = hashlib.sha256(path.encode("utf-8")).hexdigest()[:8]
         key = f"{key[:PROJECT_KEY_MAX_CHARS - 9]}-{digest}"
     return key
+
+
+def sanitize_path_key(path: str) -> str:
+    """路徑 → 一個資料夾名：<可讀的名字>-<完整路徑的雜湊>。名字只是給人看的（只留英數與底線、保留尾端、可能被截短），
+    身分全在雜湊裡：它算自 os.path.normcase 之後的整串路徑（Windows 不分大小寫、/ 與 \\ 相同），所以不同的路徑
+    有不同的鍵，同一個路徑的不同寫法有同一個鍵。呼叫的人要先把路徑 resolve 成絕對路徑。"""
+    if not path.strip() or "\0" in path:
+        raise ValueError("path key must be a non-empty string without NUL")
+    folded = os.path.normcase(path)
+    digest = hashlib.sha256(folded.encode("utf-8", "surrogatepass")).hexdigest()[:PROJECT_KEY_HASH_CHARS]
+    name = re.sub(r"[^A-Za-z0-9_]+", "-", folded).strip("-")
+    name = name[-(PROJECT_KEY_MAX_CHARS - PROJECT_KEY_HASH_CHARS - 1):].lstrip("-")
+    return f"{name}-{digest}" if name else digest
+
+
+def _folded_path(path: Path | str) -> str | None:
+    try:
+        return os.path.normcase(str(Path(path).resolve()))
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _manifest_workdir(manifest: Path) -> str | None:
+    try:
+        workdir = json.loads(manifest.read_text(encoding="utf-8")).get("workdir")
+    except (OSError, ValueError, RecursionError, AttributeError):
+        return None
+    # 相對路徑（例如 "."）會被解成「現在在哪個資料夾」，等於替每個啟動的專案作證：只收絕對路徑
+    return _folded_path(workdir) if isinstance(workdir, str) and Path(workdir).is_absolute() else None
+
+
+def _owned_by(old: Path, path: Path) -> bool:
+    """舊資料夾裡的每一次執行（對話存檔 <id>.jsonl 或 <id>.<名稱>.jsonl，加上 traces/<id>/）都有 manifest.json，
+    而且它記的 workdir 全都是 path 才算數。沒有任何執行（例如只有 memory/）、少一份 manifest、或有一份指向別的路徑，
+    都不能證明歸屬。只看 ~/.penna 裡的紀錄，不信專案資料夾裡的檔案。"""
+    want = _folded_path(path)
+    traces = old / "traces"
+    runs = {p.name.split(".")[0] for p in old.glob("*.jsonl")}
+    runs |= {d.name for d in traces.iterdir() if d.is_dir()} if traces.is_dir() else set()
+    return want is not None and bool(runs) and all(_manifest_workdir(traces / run / "manifest.json") == want for run in runs)
+
+
+def _migrate_legacy_folder(projects: Path, path: Path) -> str:
+    old, new = projects / legacy_path_key(str(path)), projects / sanitize_path_key(str(path))
+
+    def pending() -> bool:
+        return os.path.normcase(old) != os.path.normcase(new) and not new.exists() and old.is_dir()
+
+    try:
+        if not pending():
+            return ""
+        with file_lock(projects / ".migrate.lock", PROJECT_MIGRATION_LOCK_SECONDS):    # 只有真的要搬時才建鎖檔
+            if not pending():          # 等鎖的時候，另一個行程已經搬完了
+                return ""
+            if not _owned_by(old, path):
+                return (f"· 找到舊命名的資料夾 {old}，但裡面的紀錄不能證明它只屬於 {path}（舊命名會讓不同路徑共用同一個資料夾），"
+                        f"所以沒有動它；這個專案改用 {new}")
+            os.rename(old, new)        # 同一個磁碟上的改名是原子的：不複製、不刪除，中途當掉也只會是搬完或沒搬
+    except OSError as e:
+        return f"· 無法把 {old} 改名為 {new}（{e}）；兩個資料夾都留著，這個專案改用 {new}"
+    return f"· 專案資料夾的命名規則改了：已把 {old} 改名為 {new}（對話、trace 與記憶都在裡面）"
+
+
+def migrate_legacy_project_folders(workdir: Path | str, *, config_dir: Path | None = None) -> list[str]:
+    """第一次用新鍵時，把舊鍵（legacy_path_key）的專案資料夾改名成新鍵，回傳要給使用者看的說明（沒事就是空的）。
+    工作目錄與它的 git 根各算一次（對話存檔用工作目錄的鍵，記憶用 git 根的鍵）。
+    只有「新資料夾還不存在、舊資料夾存在、而且舊資料夾裡的紀錄證明它屬於這個路徑」才搬（見 _owned_by）；
+    證明不了就原地不動並說一聲，不猜：舊鍵讓不同路徑共用一個資料夾，那個資料夾可能是別的專案的。
+    重跑沒有副作用（搬完舊資料夾就不在了）；永遠不刪資料，也不會蓋掉已有的新資料夾。"""
+    projects = (Path(config_dir) if config_dir is not None else user_config_dir()) / "projects"
+    here = Path(workdir).resolve()
+    notes = [_migrate_legacy_folder(projects, p) for p in dict.fromkeys((here, git_repo_root(here)))]
+    return [n for n in notes if n]
 
 
 TRACE_DIR_CHOICES = ("user", "project")

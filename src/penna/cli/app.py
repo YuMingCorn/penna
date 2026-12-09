@@ -152,7 +152,8 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
 def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     from rich.text import Text
 
-    from ..context.config import USER_CONFIG_DIR_ENV, compaction_for, legacy_dirs, profile_guards, traces_root
+    from ..context.config import (USER_CONFIG_DIR_ENV, compaction_for, legacy_dirs, migrate_legacy_project_folders,
+                                  profile_guards, traces_root)
     from ..context.memory import is_auto_memory_enabled, resolve_layout
     from ..context.project import ProjectContext
     from ..context.session import Session
@@ -195,6 +196,8 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout, pool=pool)
     perms.classifier_fail_limit = cfg.classifier_fail_limit
     perms.classifier_retry_after = cfg.classifier_retry_after
+    for line in migrate_legacy_project_folders(cfg.workdir):     # 要在第一次用到新鍵的資料夾之前
+        console.print(Text(line, style="yellow"), soft_wrap=True)
     trace_root = traces_root(cfg.workdir, cfg.trace_dir)
     if args.resume:
         session = Session.load(cfg.workdir, args.resume, trace_root)
