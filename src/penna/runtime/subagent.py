@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from ..runtime import events as ev
 from ..permission.engine import MODE_ORDER
-from ..permission.modes import MODES, normalize_mode
+from ..permission.modes import MODES, never_asks, normalize_mode
 from ..task.runner import TaskLimitError
 from ..config.defaults import float_constant, int_constant
 from ..tools.base import Tool, ToolContext, ToolOutput, obj
@@ -189,7 +189,8 @@ def agent_tool(max_turns: int = 50) -> Tool:
         node_hint = str(args.get("node") or args.get("tier") or "").strip()
         pool = parent.services.model_pool
         child_model: ModelClient = pool.for_tier(node_hint) if node_hint else pool.for_role("subagent")
-        can_ask = not background and scope.ask_user is not None
+        # 從不詢問的子 agent（dontAsk，或 dontAsk 父 agent 底下的）問不到人：不給 AskUser，提示也不說能問
+        can_ask = not background and scope.ask_user is not None and not never_asks(mode, parent.check_scope().never_asks)
         child = parent.spawn_child(
             name,
             model=child_model,

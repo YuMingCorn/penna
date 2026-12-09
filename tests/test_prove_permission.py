@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from penna.permission.engine import MODE_ORDER, MODES
+from penna.permission.modes import never_asks
 from penna.task.store import TaskStore
 from penna.runtime.subagent import PARENT_MODE_WINS, agent_tool, child_permission_mode
 from penna.tools import default_tools
@@ -65,7 +66,7 @@ EXPECTED_VERDICTS = {
     "write_outside": "ask ask deny allow deny ask",
     "web_fetch": "ask ask ask allow deny ask",
     "merge_worktree": "ask ask deny ask deny ask",
-    "ask_user": "allow allow allow allow allow allow",
+    "ask_user": "allow allow allow allow deny allow",      # dontAsk 不詢問使用者，AskUser 也一樣
 }
 TABLE_MODES = ("default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto")
 
@@ -210,19 +211,21 @@ class FixedClassifier:
         return self.verdict, "fixed"
 
 
-def unattended_allows(workdir: Path, mode: str, classifier_verdict: str) -> set[str]:
-    engine = scoped_engine(workdir, mode, classifier=FixedClassifier(classifier_verdict))
+def unattended_allows(workdir: Path, mode: str, classifier_verdict: str, deny_asks: bool = False) -> set[str]:
+    engine = scoped_engine(workdir, mode, classifier=FixedClassifier(classifier_verdict), deny_asks=deny_asks)
     table = call_table(workdir)
     return {call for call, (tool, args) in table.items() if call != "merge_worktree"
             and asyncio.run(engine.check_async(tool, args)).verdict == "allow"}
 
 
 def pairs_where_the_child_gains_unattended_allows(workdir: Path, classifier_verdict: str) -> list[tuple[str, str, set]]:
-    allows = {mode: unattended_allows(workdir, mode, classifier_verdict) for mode in MODES}
+    # 一個 agent 的判定由（模式，從不詢問）決定；子 agent 的「從不詢問」是從父 agent 的（模式，從不詢問）算出來的
+    allows = {(mode, never): unattended_allows(workdir, mode, classifier_verdict, never)
+              for mode in MODES for never in (False, True)}
     found = []
-    for parent, requested in itertools.product(MODES, MODES):
+    for parent, parent_never, requested in itertools.product(MODES, (False, True), MODES):
         child, _ = child_permission_mode(parent, requested)
-        gained = allows[child] - allows[parent]
+        gained = allows[(child, never_asks(parent, parent_never))] - allows[(parent, parent_never)]
         if gained:
             found.append((parent, child, gained))
     return found

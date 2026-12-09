@@ -155,8 +155,8 @@ def test_the_context_view_counts_only_the_tools_that_are_sent(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["plan", "dontAsk", "default"])
-async def test_asking_the_user_needs_no_permission_in_any_mode(tmp_path, mode):
+@pytest.mark.parametrize("mode", ["plan", "default"])
+async def test_asking_the_user_needs_no_permission_in_a_mode_that_can_prompt(tmp_path, mode):
     model = FakeModel(ask_call(), text("好"))
     ctx, session = make(tmp_path, model, mode=mode)
 
@@ -164,6 +164,47 @@ async def test_asking_the_user_needs_no_permission_in_any_mode(tmp_path, mode):
 
     assert not any(isinstance(e, ev.PermissionRequest) for e in events)
     assert tool_content(model) == NO_USER
+
+
+@pytest.mark.asyncio
+async def test_dont_ask_denies_asking_the_user_at_call_time_and_keeps_the_tool_listed(tmp_path):
+    """dontAsk 不詢問使用者，AskUser 也一樣（同 Claude Code）：有回答者也不問，模型拿到拒絕與下一步。
+    工具照常列在清單裡（呼叫時才拒絕），前綴快取不因為模式而變。"""
+    asked: list = []
+
+    async def reply(q):
+        asked.append(q)
+        return [answer("年度", "報表要用哪一年的資料？", ["2024 年"])]
+
+    model = FakeModel(ask_call(), text("好，我自己決定"))
+    ctx, session = make(tmp_path, model, ask_user=reply, mode="dontAsk")
+
+    events = await run(ctx, session)
+
+    assert asked == [] and not any(isinstance(e, (ev.UserQuestion, ev.PermissionRequest)) for e in events)
+    assert "AskUser" in sent_tools(model, 0)
+    content = tool_content(model)
+    assert "dontAsk mode" in content and "自己決定" in content
+    assert [(d.tool, d.verdict, d.source) for d in events if isinstance(d, ev.PermissionDecision)] == \
+        [("AskUser", "deny", "mode")]
+    assert events[-1].final_text == "好，我自己決定"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_mode, requested", [("dontAsk", None), ("dontAsk", "plan"), ("default", "dontAsk")])
+async def test_a_subagent_that_never_asks_gets_no_ask_tool_and_is_told_so(tmp_path, parent_mode, requested):
+    async def reply(q):
+        return None
+
+    args = {"description": "查", "prompt": "查", **({"permission_mode": requested} if requested else {})}
+    lead = FakeModel(call("Agent", args, "a1"), text("好"))
+    sub = FakeModel(text("報告"))
+    ctx, session = make(tmp_path, RoutedModel(lead, sub), ask_user=reply, mode=parent_mode, subagents=True)
+
+    await run(ctx, session)
+
+    assert "AskUser" not in sent_tools(sub, 0)
+    assert "cannot ask the user" in system_prompt(sub)
 
 
 # ---- 有回答者：回答是結構化的 JSON ---------------------------------------------------------

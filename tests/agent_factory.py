@@ -40,12 +40,13 @@ class ScopedEngine:
 
 
 def scoped_engine(workdir: Path, mode: str = "default", allow: Iterable[Any] = (), ask: Iterable[Any] = (),
-                  deny: Iterable[Any] = (), **engine_fields: Any) -> ScopedEngine:
-    """規則可以是字串或 Rule；engine_fields 是引擎的其他欄位（local_settings、disabled_modes…）。"""
+                  deny: Iterable[Any] = (), *, deny_asks: bool = False, **engine_fields: Any) -> ScopedEngine:
+    """規則可以是字串或 Rule；deny_asks 是「從不詢問」（dontAsk 父 agent 底下的子 agent）；
+    engine_fields 是引擎的其他欄位（local_settings、disabled_modes…）。"""
     def rules(items: Iterable[Any]) -> list[Any]:
         return [parse_rule(r) if isinstance(r, str) else r for r in items]
     engine = PermissionEngine(rules(allow), rules(ask), rules(deny), **engine_fields)
-    return ScopedEngine(engine, CheckScope(normalize_mode(mode), Path(workdir)))
+    return ScopedEngine(engine, CheckScope(normalize_mode(mode), Path(workdir), deny_asks=deny_asks))
 
 
 def make_agent(workdir: Path, model: Any, *, tools: Iterable[Tool] = (), registry: ToolRegistry | None = None,

@@ -1178,6 +1178,10 @@ class PermissionEngine:
             for pat in DENY_PATTERNS:
                 if re.search(pat, cmd):
                     return Decision("deny", f"命中硬拒絕清單：{pat}", "hard_deny")
+        if tool.needs_user and at.never_asks:
+            # 問使用者就是要使用者回答：不詢問的範圍不放行。呼叫時才拒絕，工具清單不變，前綴快取留著
+            return Decision("deny", "dontAsk 模式不詢問使用者，所以拒絕這次提問（denied because the session is in "
+                                    "dontAsk mode）：自己決定，或把問題寫在最後的回覆裡", "mode")
         if tool.auto_allow:
             return Decision("allow", "", "tool")
         plan_ok = self._is_read_only_call(tool, args) or (tool.kind == "browser" and args.get("action") == "navigate")
