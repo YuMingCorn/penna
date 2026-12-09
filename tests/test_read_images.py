@@ -393,7 +393,7 @@ def test_progressive_hard_truncate_drops_images():
 
 
 def test_a_cleared_image_survives_a_session_reload_as_plain_text(tmp_path):
-    """loop.compact_context 的清除路徑：clear_outputs 寫進 WAL，重新載入時只接受字串內容。"""
+    """compaction.compact_context 的清除路徑：clear_outputs 寫進 WAL，重新載入時只接受字串內容。"""
     session = Session.create(tmp_path)
     for m in ({"role": "user", "content": "go"}, read_call("old"), image_tool("old"),
               read_call("new"), {"role": "tool", "tool_call_id": "new", "content": "fresh"},
