@@ -1237,24 +1237,22 @@ def _forged_worktree(tmp_path: Path) -> tuple[Path, Path, Path]:
     return cfg, victim, attacker
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "C2: gitroot._main_repo_root follows the .git file's gitdir/commondir without checking that the worktree entry "
-    "points back at this .git file, so a repository can name another project's worktree entry and share that project's memory folder"))
 def test_c2_a_repository_cannot_choose_another_projects_memory_folder_with_a_forged_dot_git_file(tmp_path):
-    """C2 (Counterexample) Per scope: project. The memory folder of a working folder must depend on where the folder
-    is, not on the contents of files inside it. Preconditions for the exploit: the .git FILE arrives inside the
-    folder (an archive or copy, not a clone), the victim repository has a worktree entry (.git/worktrees/<name> with
-    a commondir file), and the attacker knows its absolute or relative path."""
+    """C2 (Counterexample, fixed: gitroot._main_repo_root accepts a worktree entry only when it sits under
+    <commondir>/worktrees and its gitdir file points back at this folder's .git) Per scope: project. The memory
+    folder of a working folder must depend on where the folder is, not on the contents of files inside it.
+    Preconditions for the exploit: the .git FILE arrives inside the folder (an archive or copy, not a clone), the
+    victim repository has a worktree entry (.git/worktrees/<name> with a commondir file), and the attacker knows its
+    absolute or relative path. More cases (valid victim back-link, forged entry folder, real git) are in
+    test_gitroot_backlink.py."""
     cfg, victim, attacker = _forged_worktree(tmp_path)
     assert resolve_layout(attacker, env={}, config_dir=cfg).dir != resolve_layout(victim, env={}, config_dir=cfg).dir
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "C2 consequence: the forged folder resolves to the victim's memory folder with source 'default', which the permission "
-    "engine trusts by label, so Write/Edit/Read there are auto-allowed from the attacker's workdir"))
 def test_c2b_the_engine_does_not_auto_allow_a_write_into_another_projects_memory_from_a_forged_dot_git_file(tmp_path, home_env):
-    """C2b (Counterexample, consequence of C2) Same setup as C2; the attacker's session gets the victim's memory
-    folder as its own and the engine allows writes into it without a prompt. Per scope: project only."""
+    """C2b (Counterexample, consequence of C2, fixed with C2) Same setup as C2; before the fix the attacker's session
+    got the victim's memory folder as its own (source 'default', which the engine trusts by label) and the engine
+    allowed writes into it without a prompt. Per scope: project only."""
     cfg, victim, attacker = _forged_worktree(tmp_path)
     victim_layout = resolve_layout(victim, env={}, config_dir=cfg)
     victim_layout.dir.mkdir(parents=True)
