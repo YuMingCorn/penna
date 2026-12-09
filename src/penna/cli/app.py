@@ -155,7 +155,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
 
     from ..context.config import (USER_CONFIG_DIR_ENV, compaction_for, legacy_dirs, migrate_legacy_project_folders,
                                   profile_guards, traces_root)
-    from ..context.memory import is_auto_memory_enabled, resolve_layout
+    from ..context.memory import resolve_layout
     from ..context.project import ProjectContext
     from ..context.session import Session
     from ..context.settings import local_settings_path
@@ -216,8 +216,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     agent = Agent.create(cfg.workdir, lead_model, session, config=run_config, services=services,
                          tools=default_tools(edit_reindent=cfg.edit_reindent))
 
-    layout = resolve_layout(cfg.workdir, enabled=is_auto_memory_enabled(cfg), team=cfg.team_memory,
-                            trusted_dir=settings.auto_memory_directory,
+    layout = resolve_layout(cfg.workdir, enabled=cfg.auto_memory, trusted_dir=settings.auto_memory_directory,
                             user_trusted_dir=settings.user_memory_directory,
                             project_env_names=project_env_names)
     # 說明檔的 @~/ 匯入要有家目錄。設了 PENNA_HOME 時不傳：傳了 home 會讓使用者層改讀 <home>/.penna

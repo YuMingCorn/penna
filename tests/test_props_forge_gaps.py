@@ -72,7 +72,7 @@ def test_prop_sync_index_idempotent_with_long_memory_names(name: str) -> None:
             f"---\nname: {name}\ndescription: short\ntype: project\n---\nbody\n",
             encoding="utf-8",
         )
-        layout = MemoryLayout(enabled=True, dir=mem_dir, team_dir=None, source="default")
+        layout = MemoryLayout(enabled=True, dir=mem_dir, source="default")
         sync_index(layout)
         first = (mem_dir / INDEX_NAME).read_bytes()
         sync_index(layout)

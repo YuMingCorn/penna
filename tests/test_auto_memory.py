@@ -16,7 +16,6 @@ from penna.context.memory import (
     INDEX_TRUNCATED,
     MemoryLayout,
     PathTraversalError,
-    is_auto_memory_enabled,
     load_index,
     memory_prompt_section,
     resolve_layout,
@@ -87,7 +86,6 @@ def test_the_default_folder_is_under_the_user_config_dir_per_project(tmp_path):
     layout = resolve_layout(work, config_dir=tmp_path / "cfg")
     assert layout.source == "default" and layout.enabled
     assert layout.dir == _abs(tmp_path, "cfg") / "projects" / sanitize_path_key(str(work.resolve())) / "memory"
-    assert layout.team_dir is None
 
 
 def test_the_default_config_dir_follows_penna_home(tmp_path, monkeypatch):
@@ -100,7 +98,7 @@ def test_the_default_config_dir_follows_penna_home(tmp_path, monkeypatch):
 def test_loading_a_layout_never_creates_the_folder(tmp_path):
     work = tmp_path / "work"
     work.mkdir()
-    layout = resolve_layout(work, config_dir=tmp_path / "cfg", team=True)
+    layout = resolve_layout(work, config_dir=tmp_path / "cfg")
     assert not layout.dir.exists() and not (tmp_path / "cfg").exists()
     ProjectContext.load(work, tmp_path / "home", memory_layout=layout)
     assert not layout.dir.exists()
@@ -150,35 +148,35 @@ def test_a_home_relative_override_is_expanded(tmp_path, monkeypatch):
     assert layout.dir == _abs(tmp_path, "me") / "notes"
 
 
-def test_the_team_flag_follows_the_switch(tmp_path):
-    on = resolve_layout(tmp_path, team=True, config_dir=tmp_path / "cfg")
-    assert on.team_dir == on.dir / "team"
-    off = resolve_layout(tmp_path, enabled=False, team=True, config_dir=tmp_path / "cfg")
-    assert not off.enabled and off.team_dir is None
-
-
 # ---- 總開關 ------------------------------------------------------------------------
 
-def test_the_disable_variable_forces_auto_memory_off_over_the_config():
-    cfg = Config.from_env()
-    assert cfg.auto_memory is True and is_auto_memory_enabled(cfg, {})
+def test_the_disable_variable_is_read_once_by_the_config(monkeypatch):
+    assert Config.from_env().auto_memory is True
     for value in ("1", "true", "YES", "on"):
-        assert not is_auto_memory_enabled(cfg, {"PENNA_DISABLE_AUTO_MEMORY": value})
-    for value in ("", "0", "false", "no"):
-        assert is_auto_memory_enabled(cfg, {"PENNA_DISABLE_AUTO_MEMORY": value})
-    cfg.auto_memory = False
-    assert not is_auto_memory_enabled(cfg, {})
-    assert is_auto_memory_enabled(None, {})                    # 沒有設定物件：預設開
+        monkeypatch.setenv("PENNA_DISABLE_AUTO_MEMORY", value)
+        assert Config.from_env().auto_memory is False, value
+    for value in ("0", "false", "no"):
+        monkeypatch.setenv("PENNA_DISABLE_AUTO_MEMORY", value)
+        assert Config.from_env().auto_memory is True, value
 
 
-def test_the_config_rows_read_their_environment_variables(monkeypatch):
-    cfg = Config.from_env()
-    assert (cfg.auto_memory, cfg.team_memory) == (True, False)
-    monkeypatch.setenv("PENNA_DISABLE_AUTO_MEMORY", "1")
+def test_the_removed_team_memory_variable_is_ignored(monkeypatch):
+    """舊的 AGENT_TEAM_MEMORY（團隊記憶層已刪除）還留在環境或 .env 裡時，啟動不受影響。"""
     monkeypatch.setenv("AGENT_TEAM_MEMORY", "true")
     cfg = Config.from_env()
-    assert (cfg.auto_memory, cfg.team_memory) == (False, True)
-    assert not hasattr(cfg, "memory_daily_log")
+    assert cfg.auto_memory is True
+    assert not hasattr(cfg, "team_memory") and not hasattr(cfg, "memory_daily_log")
+
+
+def test_a_settings_file_that_still_has_team_memory_loads_and_reports_the_key_as_unknown(tmp_path):
+    from penna.context.settings import load_settings
+
+    work, home = tmp_path / "w", tmp_path / "h"
+    work.mkdir()
+    (home / ".penna").mkdir(parents=True)
+    (home / ".penna" / "settings.json").write_text('{"config": {"team_memory": true}}', encoding="utf-8")
+    s = load_settings(work, home)
+    assert "team_memory" not in s.config and any("team_memory" in e for e in s.errors)
 
 
 # ---- validate_memory_path：三層 --------------------------------------------------------
@@ -309,7 +307,7 @@ def test_headers_come_from_frontmatter_and_unknown_types_are_listed_without_one(
     write_md(mem.dir / "plain.md", "no frontmatter at all")
     by_rel = {h.rel: h for h in scan_headers(mem)}
     odd, plain, fb = by_rel["odd.md"], by_rel["plain.md"], by_rel["feedback_testing.md"]
-    assert (fb.name, fb.description, fb.type, fb.ownership) == ("Testing rules", "Use pytest", "feedback", "private")
+    assert (fb.name, fb.description, fb.type) == ("Testing rules", "Use pytest", "feedback")
     assert fb.path == mem.dir / "feedback_testing.md" and fb.mtime > 0
     assert odd.type is None and odd.name == "odd"
     assert plain.name == "plain" and plain.description == "" and plain.type is None       # 沒有 frontmatter：名字用檔名
@@ -352,14 +350,12 @@ def test_the_index_the_logs_and_hidden_folders_are_not_topics(mem):
     assert [h.rel for h in scan_headers(mem)] == ["feedback_a.md"]
 
 
-def test_team_memories_are_listed_only_when_the_team_switch_is_on(tmp_path):
+def test_a_team_folder_left_from_the_removed_team_layer_is_an_ordinary_subfolder(tmp_path):
     d = tmp_path / "mem"
     write_md(d / "user_me.md", "x", name="me", description="d", type="user")
     write_md(d / "team" / "project_release.md", "x", name="release", description="d", type="project")
     write_md(d / "team" / "MEMORY.md", "- [r](project_release.md) — x")
-    assert [h.rel for h in scan_headers(layout_at(d))] == ["user_me.md"]
-    team = {h.rel: h.ownership for h in scan_headers(layout_at(d, team=True))}
-    assert team == {"user_me.md": "private", "team/project_release.md": "team"}
+    assert sorted(h.rel for h in scan_headers(layout_at(d))) == ["team/project_release.md", "user_me.md"]
 
 
 def test_a_disabled_layout_or_a_missing_folder_has_no_headers(tmp_path):
@@ -401,13 +397,11 @@ def test_no_index_file_means_no_index_text(mem):
     assert load_index(mem) == "" and load_index(layout_at(mem.dir, enabled=False)) == ""
 
 
-def test_the_index_is_the_private_one_then_the_team_one(tmp_path):
+def test_the_index_is_the_root_one_only_and_a_leftover_team_index_is_not_read(tmp_path):
     d = tmp_path / "mem"
-    write_md(d / "MEMORY.md", "- [a](a.md) — private line\n\n- [b](b.md) — another")
+    write_md(d / "MEMORY.md", "- [a](a.md) — line\n\n- [b](b.md) — another")
     write_md(d / "team" / "MEMORY.md", "- [t](team/t.md) — team line")
-    assert load_index(layout_at(d)) == "- [a](a.md) — private line\n- [b](b.md) — another"
-    assert load_index(layout_at(d, team=True)).splitlines() == [
-        "- [a](a.md) — private line", "- [b](b.md) — another", "- [t](team/t.md) — team line"]
+    assert load_index(layout_at(d)) == "- [a](a.md) — line\n- [b](b.md) — another"
 
 
 def test_the_line_cap_keeps_200_lines_and_adds_one_warning(mem):
@@ -445,15 +439,6 @@ def test_a_file_far_over_the_cap_is_read_only_up_to_the_cap(mem):
     assert shown[-1] == INDEX_TRUNCATED and len(shown) == INDEX_MAX_LINES + 1
 
 
-def test_the_caps_apply_to_the_private_and_team_index_together(tmp_path):
-    d = tmp_path / "mem"
-    write_md(d / "MEMORY.md", "\n".join(f"- [p{i}](p{i}.md) — x" for i in range(150)))
-    write_md(d / "team" / "MEMORY.md", "\n".join(f"- [t{i}](t{i}.md) — x" for i in range(100)))
-    lines = load_index(layout_at(d, team=True)).splitlines()
-    assert len(lines) == INDEX_MAX_LINES + 1 and lines[149].startswith("- [p149]") and lines[150].startswith("- [t0]")
-    assert lines[-2].startswith("- [t49]") and lines[-1] == INDEX_TRUNCATED
-
-
 def test_a_linked_index_that_leaves_the_folder_is_not_read(mem, tmp_path):
     secret = tmp_path / "secret.md"
     secret.write_text("TOP SECRET", encoding="utf-8")
@@ -479,17 +464,13 @@ def test_the_prompt_section_tells_the_model_where_how_and_what_to_save(mem):
     assert "Team memory" not in section and "Daily log" not in section
 
 
-def test_the_team_paragraph_appears_only_when_the_switch_is_on(tmp_path):
-    base = layout_at(tmp_path / "mem")
-    team = layout_at(tmp_path / "mem", team=True)
-    assert "Team memory" in memory_prompt_section(team, "") and "conflicts" in memory_prompt_section(team, "")
-    assert str(team.team_dir) in memory_prompt_section(team, "")
-    assert "Team memory" not in memory_prompt_section(base, "")
-    assert "Daily log" not in memory_prompt_section(team, "") and "logs/" not in memory_prompt_section(team, "")
+def test_the_section_has_no_team_or_daily_log_paragraph(tmp_path):
+    section = memory_prompt_section(layout_at(tmp_path / "mem"), "")
+    assert "Team memory" not in section and "Daily log" not in section and "logs/" not in section
 
 
 def test_the_fixed_text_never_carries_a_date_so_the_prefix_cache_survives_midnight(tmp_path):
-    log = layout_at(tmp_path / "mem", team=True)
+    log = layout_at(tmp_path / "mem")
     first = memory_prompt_section(log, "- [a](a.md) — x")
     assert first == memory_prompt_section(log, "- [a](a.md) — x")
     assert time.strftime("%Y-%m-%d") not in first and time.strftime("%Y") not in first.replace("YYYY", "")
@@ -518,18 +499,15 @@ def test_the_project_context_carries_the_layout_headers_and_the_prompt_block(tmp
     assert ctx.reloaded().memory_layout == ctx.memory_layout
 
 
-def test_the_disable_switch_removes_the_section_and_the_headers(tmp_path, monkeypatch):
+def test_the_disable_switch_removes_the_section_and_the_headers(tmp_path):
     work, home = tmp_path / "work", tmp_path / "home"
     work.mkdir()
     layout = resolve_layout(work)
     write_md(layout.dir / "user_me.md", "x", name="me", description="d", type="user")
     assert [h.rel for h in ProjectContext.load(work, home).memories] == ["user_me.md"]
-    monkeypatch.setenv("PENNA_DISABLE_AUTO_MEMORY", "1")
-    off = ProjectContext.load(work, home)
+    off = ProjectContext.load(work, home, memory_layout=resolve_layout(work, enabled=False))
     assert not off.memory_layout.enabled and off.memories == [] and off.section_texts() == []
     assert off.rescan_memories() == []
-    explicit = ProjectContext.load(work, home, memory_layout=resolve_layout(work, enabled=False))
-    assert explicit.memories == [] and explicit.section_texts() == []
 
 
 @pytest.mark.asyncio

@@ -37,14 +37,12 @@ from penna.config.defaults import constant_overrides, set_constant_overrides
 from penna.context import memory as mem
 from penna.context.config import PROJECT_KEY_MAX_CHARS, sanitize_path_key
 from penna.context.memory import (
-    DISABLE_ENV,
     INDEX_LINE_MAX,
     INDEX_NAME,
     INDEX_TRUNCATED,
     OVERRIDE_ENV,
     MemoryLayout,
     PathTraversalError,
-    is_auto_memory_enabled,
     keyword_select,
     load_index,
     memory_prompt_section,
@@ -70,11 +68,10 @@ TOOLS = default_tools()
 
 # ---- self-contained helpers (no imports from other test files) ---------------------------------------------------
 
-def make_layout(directory: Path | str, *, enabled: bool = True, team: bool = False, source: str = "env") -> MemoryLayout:
+def make_layout(directory: Path | str, *, enabled: bool = True, source: str = "env") -> MemoryLayout:
     """The one place that builds a MemoryLayout, with keyword arguments only."""
     d = Path(os.path.abspath(directory))
-    return MemoryLayout(enabled=enabled, dir=d, team_dir=d / "team" if enabled and team else None,
-                        source=source)
+    return MemoryLayout(enabled=enabled, dir=d, source=source)
 
 
 @contextlib.contextmanager
@@ -356,9 +353,9 @@ def test_i03_a_link_inside_the_folder_never_leads_a_path_out_of_it(tmp_path, cas
 
 
 def test_i04_the_index_scan_and_recall_entry_points_never_read_or_write_through_a_link_that_leaves_the_folder(tmp_path):
-    """I04 sync_index / scan_headers / load_index / render_selected_memories with a team folder and a subfolder that
-    are links to a folder outside: nothing outside is read into the output and nothing outside is changed.
-    Bounded-checked: 1 layout (team/ and sub/ both links to the outside folder) x team on/off. Per scope: per root."""
+    """I04 sync_index / scan_headers / load_index / render_selected_memories with two subfolders that are links to a
+    folder outside: nothing outside is read into the output and nothing outside is changed.
+    Bounded-checked: 1 layout (team/ and sub/ both links to the outside folder). Per scope: per root."""
     root = tmp_path.resolve()
     folder, outside = root / "mem", root / "outside"
     folder.mkdir()
@@ -369,15 +366,14 @@ def test_i04_the_index_scan_and_recall_entry_points_never_read_or_write_through_
     if not (make_dir_link(outside, folder / "team") and make_dir_link(outside, folder / "sub")):
         pytest.skip("this system cannot create a directory link")
     before = tree_snapshot(outside)
-    for team in (False, True):
-        layout = make_layout(folder, team=team)
-        sync_index(layout)
-        headers = scan_headers(layout)
-        text = load_index(layout)
-        recall = render_selected_memories(scan_headers(layout), layout)
-        assert [h.rel for h in headers] == ["own.md"], team
-        assert "SECRET" not in text + recall + (folder / INDEX_NAME).read_text(encoding="utf-8"), team
-        assert tree_snapshot(outside) == before, team
+    layout = make_layout(folder)
+    sync_index(layout)
+    headers = scan_headers(layout)
+    text = load_index(layout)
+    recall = render_selected_memories(scan_headers(layout), layout)
+    assert [h.rel for h in headers] == ["own.md"]
+    assert "SECRET" not in text + recall + (folder / INDEX_NAME).read_text(encoding="utf-8")
+    assert tree_snapshot(outside) == before
     assert render_selected_memories([header_for(outside / "secret.md", "x")], make_layout(folder)) == ""
 
 
@@ -394,29 +390,27 @@ def home_env(tmp_path, monkeypatch):
         monkeypatch.setenv(name, str(home))
     monkeypatch.setenv("PENNA_HOME", str(home / ".penna"))
     monkeypatch.delenv(OVERRIDE_ENV, raising=False)
-    monkeypatch.delenv(DISABLE_ENV, raising=False)
+    monkeypatch.delenv("PENNA_DISABLE_AUTO_MEMORY", raising=False)
     return home
 
 
-def test_i05_auto_memory_is_off_exactly_when_the_env_word_is_true_or_the_config_says_off():
-    """I05 is_auto_memory_enabled == not (env word in {true,yes,1,on} after strip+lower) and config.auto_memory.
-    Bounded-checked, exhaustive over behaviour classes (not over all strings): 18 env strings (each true word in 3
-    spellings, and 6 non-true words) x 4 config shapes. Per scope: PENNA_DISABLE_AUTO_MEMORY must switch every scope off."""
+def test_i05_auto_memory_is_off_exactly_when_the_env_word_is_true(monkeypatch):
+    """I05 Config.auto_memory == not (PENNA_DISABLE_AUTO_MEMORY word in {true,yes,1,on} after strip+lower); the config
+    is the only place that reads the variable. Bounded-checked, exhaustive over behaviour classes (not over all
+    strings): 18 env strings (each true word in 3 spellings, and 6 non-true words). Per scope: PENNA_DISABLE_AUTO_MEMORY
+    must switch every scope off."""
+    from penna.context.config import Config
+
     words = ["true", "yes", "1", "on"]
-    env_values = [*words, *(w.upper() for w in words), *(f" {w}\t" for w in words), "", "0", "false", "no", "off", "2"]
-
-    class Cfg:
-        def __init__(self, value):
-            self.auto_memory = value
-
-    class Bare:
-        pass
-
+    env_values = [*words, *(w.upper() for w in words), *(f" {w}\t" for w in words), "0", "false", "no", "off", "2"]
     for env_value in env_values:
-        for cfg, flag in ((None, True), (Bare(), True), (Cfg(True), True), (Cfg(False), False)):
-            expected = env_value.strip().lower() not in words and flag
-            assert is_auto_memory_enabled(cfg, {DISABLE_ENV: env_value}) is expected, (env_value, cfg)
-    assert is_auto_memory_enabled(None, {}) is True
+        monkeypatch.setenv("PENNA_DISABLE_AUTO_MEMORY", env_value)
+        try:
+            enabled = Config.from_env().auto_memory
+        except ValueError:      # 認不得的值（"2"）：設定載入就報錯，不會悄悄關掉或打開
+            assert env_value == "2"
+            continue
+        assert enabled is (env_value.strip().lower() not in words), env_value
 
 
 VALUE_KINDS = ("absent", "empty", "blank", "relative", "absolute", "tilde", "nul")
@@ -437,16 +431,15 @@ def spec_dir(raw: str | None) -> Path | None:
 
 
 def layout_violations(tmp_path: Path, cfg: Path, work: Path) -> tuple[list[str], int]:
-    """Resolve every combination of (env value, settings value, override-name-from-project, enabled, team) and compare
+    """Resolve every combination of (env value, settings value, override-name-from-project, enabled) and compare
     with the documented order. Looks resolve_layout up on the module so a test can swap it."""
     bad: list[str] = []
     n = 0
-    for env_kind, set_kind, from_project, enabled, team in itertools.product(VALUE_KINDS, VALUE_KINDS, (False, True),
-                                                                           (True, False), (False, True)):
+    for env_kind, set_kind, from_project, enabled in itertools.product(VALUE_KINDS, VALUE_KINDS, (False, True), (True, False)):
         env_raw = raw_value(env_kind, str(tmp_path), "from-env")
         set_raw = raw_value(set_kind, str(tmp_path), "from-settings")
         env = {} if env_raw is None else {OVERRIDE_ENV: env_raw}
-        layout = mem.resolve_layout(work, enabled=enabled, team=team, env=env,
+        layout = mem.resolve_layout(work, enabled=enabled, env=env,
                                     project_env_names=(OVERRIDE_ENV,) if from_project else (),
                                     trusted_dir=set_raw or "", config_dir=cfg)
         n += 1
@@ -458,8 +451,8 @@ def layout_violations(tmp_path: Path, cfg: Path, work: Path) -> tuple[list[str],
             want = ("default", Path(os.path.abspath(cfg / "projects" / sanitize_path_key(str(work.resolve())) / "memory")))
         if (layout.source, layout.dir) != want:
             bad.append(f"env={env_kind} settings={set_kind} project_name={from_project}: got {layout.source} {layout.dir}")
-        if layout.enabled is not enabled or (layout.team_dir == layout.dir / "team") is not (enabled and team):
-            bad.append(f"enabled/team flags wrong for {env_kind}/{set_kind}")
+        if layout.enabled is not enabled:
+            bad.append(f"enabled flag wrong for {env_kind}/{set_kind}")
         if not layout.dir.is_absolute() or ".." in layout.dir.parts or layout.dir != Path(os.path.abspath(layout.dir)):
             bad.append(f"folder not absolute and normalised: {layout.dir}")
     return bad, n
@@ -468,14 +461,14 @@ def layout_violations(tmp_path: Path, cfg: Path, work: Path) -> tuple[list[str],
 def test_i06_the_memory_folder_source_order_is_env_then_trusted_setting_then_default(tmp_path, home_env):
     """I06 resolve_layout precedence: the user's own env value beats the user-settings value beats the default; an
     env name that came from a project .env is ignored; only absolute usable values count; source labels the winner;
-    team_dir exists iff enabled and team; the default is <config>/projects/<key>/memory. Bounded-checked, exhaustive over
-    7 value classes for env x 7 for settings x 2 (override name from project or not) x enabled x team = 392 cases.
+    the default is <config>/projects/<key>/memory. Bounded-checked, exhaustive over
+    7 value classes for env x 7 for settings x 2 (override name from project or not) x enabled = 196 cases.
     Per scope: the user scope needs the same order (env > user-settings key > default) and a project .env must not
     reach the user directory either."""
     work = tmp_path / "work"
     work.mkdir()
     bad, n = layout_violations(tmp_path, tmp_path / "cfg", work)
-    assert bad == [] and n == 392
+    assert bad == [] and n == 196
 
 
 SETTING_VALUES = ("absent", "abs", "padded", "empty", "bad")
@@ -658,23 +651,21 @@ def test_i10_a_default_labelled_folder_gets_exactly_its_own_subtree_inside_the_p
 def test_i11_a_disabled_layout_reads_writes_and_allows_nothing(tmp_path, home_env):
     """I11 enabled=False: sync_index, load_index, scan_headers, memory_prompt_section, render_selected_memories,
     memory_target and the permission engine do nothing and change nothing, even with files present. Bounded-checked:
-    7 entry points x team on/off. Per scope: PENNA_DISABLE_AUTO_MEMORY must disable both scopes."""
+    7 entry points. Per scope: PENNA_DISABLE_AUTO_MEMORY must disable both scopes."""
     folder = tmp_path / "mem"
     write_topic(folder, "a.md", name="A", description="d")
     (folder / INDEX_NAME).write_text("- [old](gone.md)\n- [A](a.md)\n", encoding="utf-8")
     snapshot = tree_snapshot(tmp_path)
     mtimes = {p: p.stat().st_mtime_ns for p in folder.iterdir()}
-    for team in (False, True):
-        layout = make_layout(folder, enabled=False, team=team)
-        assert layout.team_dir is None
-        sync_index(layout)
-        assert load_index(layout) == "" and scan_headers(layout) == [] and memory_prompt_section(layout, "x") == ""
-        assert memory_target(str(folder / "a.md"), tmp_path, layout) is None
-        assert render_selected_memories(scan_headers(layout), layout) == ""
-        engine = PermissionEngine(memory_layout=layout)
-        for tool in ENGINE_TOOLS:
-            d = engine.check(CheckScope(normalize_mode("default"), tmp_path), TOOLS.get(tool), _call(tool, str(folder / "a.md")))
-            assert d.source != "memory"
+    layout = make_layout(folder, enabled=False)
+    sync_index(layout)
+    assert load_index(layout) == "" and scan_headers(layout) == [] and memory_prompt_section(layout, "x") == ""
+    assert memory_target(str(folder / "a.md"), tmp_path, layout) is None
+    assert render_selected_memories(scan_headers(layout), layout) == ""
+    engine = PermissionEngine(memory_layout=layout)
+    for tool in ENGINE_TOOLS:
+        d = engine.check(CheckScope(normalize_mode("default"), tmp_path), TOOLS.get(tool), _call(tool, str(folder / "a.md")))
+        assert d.source != "memory"
     assert tree_snapshot(tmp_path) == snapshot and {p: p.stat().st_mtime_ns for p in folder.iterdir()} == mtimes
 
 
@@ -711,7 +702,7 @@ def fits(lines: list[str], max_lines: int, max_bytes: int) -> bool:
     return len(shown) <= max_lines and sum(len(ln.encode("utf-8")) + 1 for ln in shown) <= max_bytes
 
 
-def check_sync(files, lines, eol, bom, trailing, tiny, team, complete=True):
+def check_sync(files, lines, eol, bom, trailing, tiny, complete=True):
     with tempfile.TemporaryDirectory() as tmp, caps(**({"MEMORY_INDEX_MAX_LINES": 10, "MEMORY_INDEX_MAX_BYTES": 1024} if tiny else {})):
         folder = Path(tmp).resolve() / "mem"
         folder.mkdir()
@@ -725,7 +716,7 @@ def check_sync(files, lines, eol, bom, trailing, tiny, team, complete=True):
         dead = [kind_of[t] == "dead" or (kind_of[t].startswith("topic:") and kind_of[t][6:] not in existing) for t in texts]
         if lines:
             (folder / INDEX_NAME).write_bytes((b"\xef\xbb\xbf" if bom else b"") + written.encode("utf-8"))
-        layout = make_layout(folder, team=team)
+        layout = make_layout(folder)
         sync_index(layout)
         first = index_bytes(folder)
         stamp = (folder / INDEX_NAME).stat().st_mtime_ns if first else 0
@@ -763,9 +754,9 @@ def check_sync(files, lines, eol, bom, trailing, tiny, team, complete=True):
 @PROPS
 @given(files=st.dictionaries(st.sampled_from(STEMS), st.tuples(SAFE_TEXT, SAFE_TEXT, st.integers(0, 3)), max_size=8),
        lines=st.lists(st.integers(0, len(HAND_LINES) - 1), max_size=8), eol=st.sampled_from(["\n", "\r\n"]),
-       bom=st.booleans(), trailing=st.booleans(), tiny=st.booleans(), team=st.booleans())
+       bom=st.booleans(), trailing=st.booleans(), tiny=st.booleans())
 def test_i12_sync_index_is_idempotent_lossless_for_live_lines_complete_and_touches_only_the_index(
-        files, lines, eol, bom, trailing, tiny, team):
+        files, lines, eol, bom, trailing, tiny):
     """I12 sync_index on a folder with hand-written index lines and topic files: (a) a second sync leaves the bytes
     (and the modification time) alone; (b) every hand-written line that is not a dead entry survives, in order unless
     an overflow reorder ran; (c) dead entries (list lines whose links are all missing .md files in the folder) are gone;
@@ -774,7 +765,7 @@ def test_i12_sync_index_is_idempotent_lossless_for_live_lines_complete_and_touch
     seed, names and descriptions from a safe word list (brackets and parentheses are the counterexamples C3/C6);
     index caps either the defaults or lines=10 / bytes=1024 so the reorder branch runs. Per scope: each scope's index."""
 
-    check_sync(files, lines, eol, bom, trailing, tiny, team)
+    check_sync(files, lines, eol, bom, trailing, tiny)
 
 
 def test_i12b_the_overflow_reorder_branch_runs_and_still_keeps_idempotence_and_every_live_line(monkeypatch):
@@ -786,59 +777,23 @@ def test_i12b_the_overflow_reorder_branch_runs_and_still_keeps_idempotence_and_e
     real = mem._newest_entries_first
     monkeypatch.setattr(mem, "_newest_entries_first", lambda *a, **k: calls.append(1) or real(*a, **k))
     files = {stem: ("alpha beta", "notes rule", rank % 4) for rank, stem in enumerate(STEMS)}
-    check_sync(files, [0, 1, 3, 4, 5], "\n", False, True, True, False)
+    check_sync(files, [0, 1, 3, 4, 5], "\n", False, True, True)
     assert calls
-
-
-def test_i12c_a_team_index_is_synced_idempotently_with_its_own_hand_lines_and_links_relative_to_team(tmp_path):
-    """I12c With the team layer on, each of the two indexes (MEMORY.md and team/MEMORY.md) is synced on its own: the
-    second sync changes no byte of either, live hand-written lines stay, dead ones go, team topics are listed in the
-    team index with links relative to team/ (a team/x.md link written from the root counts as listed) and never in the
-    private index. Bounded-checked: 1 layout x caps default and lines=10 (12 extra team files force the overflow reorder
-    in the team index). Per scope: this is the two-index case; each scope's index needs the same behaviour."""
-    for tiny in (False, True):
-        folder = tmp_path / f"mem{tiny}"
-        write_topic(folder, "feedback_a.md", name="A", description="about a", mtime=1000)
-        write_topic(folder, "team/shared_b.md", name="B", description="about b", mtime=1001)
-        write_topic(folder, "team/sub/c.md", name="C", description="about c", mtime=1002)
-        write_topic(folder, "team/listed_d.md", name="D", description="about d", mtime=1003)
-        for i in range(12 if tiny else 0):
-            write_topic(folder, f"team/extra_{i:02d}.md", name=f"E{i:02d}", description="e", mtime=2000 + i)
-        (folder / INDEX_NAME).write_bytes(b"# private\n- [gone](gone.md)\n- [site](https://e.com)\n")
-        (folder / "team" / INDEX_NAME).write_bytes(
-            b"# team\n- [gone2](gone2.md)\n- [B hand](shared_b.md) \xe2\x80\x94 hand words\n- [D](team/listed_d.md)\n")
-        layout = make_layout(folder, team=True)
-        with caps(**({"MEMORY_INDEX_MAX_LINES": 10} if tiny else {})):
-            sync_index(layout)
-            first = (index_bytes(folder), index_bytes(folder / "team"))
-            sync_index(layout)
-        assert (index_bytes(folder), index_bytes(folder / "team")) == first
-        private = first[0].decode("utf-8").splitlines()
-        team = first[1].decode("utf-8").splitlines()
-        assert private[:2] == ["# private", "- [site](https://e.com)"] and "- [gone](gone.md)" not in private
-        assert any(ln.startswith("- [A](feedback_a.md)") for ln in private) and not any("shared_b" in ln for ln in private)
-        assert "# team" in team and "- [B hand](shared_b.md) \u2014 hand words" in team and "- [D](team/listed_d.md)" in team
-        assert "- [gone2](gone2.md)" not in team
-        assert any(ln.startswith("- [C](sub/c.md)") for ln in team)
-        assert sum("listed_d" in ln for ln in team) == 1
-        if tiny:
-            assert all(any(ln.startswith(f"- [E{i:02d}](extra_{i:02d}.md)") for ln in team) for i in range(12))
 
 
 def test_i13_a_failed_replace_leaves_the_old_index_and_no_temporary_file(tmp_path, monkeypatch):
     """I13 _write_atomically: when os.replace fails, the index keeps its old bytes, no temporary file is left, and
-    sync_index does not raise. Bounded-checked: 1 injected fault (os.replace raises OSError) x team on/off.
+    sync_index does not raise. Bounded-checked: 1 injected fault (os.replace raises OSError).
     Per scope: each index file is written the same way."""
-    for team in (False, True):
-        folder = tmp_path / f"mem{team}"
-        write_topic(folder, "a.md", name="A", description="d")
-        write_topic(folder, "team/b.md", name="B", description="d")
-        (folder / INDEX_NAME).write_bytes(b"# keep me\n")
-        monkeypatch.setattr(mem.os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError("injected")))
-        sync_index(make_layout(folder, team=team))
-        monkeypatch.undo()
-        assert (folder / INDEX_NAME).read_bytes() == b"# keep me\n"
-        assert [p.name for p in folder.rglob("*") if p.name.endswith(".tmp")] == []
+    folder = tmp_path / "mem"
+    write_topic(folder, "a.md", name="A", description="d")
+    write_topic(folder, "team/b.md", name="B", description="d")
+    (folder / INDEX_NAME).write_bytes(b"# keep me\n")
+    monkeypatch.setattr(mem.os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError("injected")))
+    sync_index(make_layout(folder))
+    monkeypatch.undo()
+    assert (folder / INDEX_NAME).read_bytes() == b"# keep me\n"
+    assert [p.name for p in folder.rglob("*") if p.name.endswith(".tmp")] == []
 
 
 def reference_cut(rows: list[str], max_lines: int, max_bytes: int) -> list[str]:
@@ -904,36 +859,6 @@ def test_i14_load_index_shows_a_prefix_within_both_caps_and_says_so_exactly_when
     assert text.endswith(INDEX_TRUNCATED)
 
 
-def test_i15_the_private_and_team_indexes_share_one_set_of_caps_so_a_full_first_index_hides_the_second(tmp_path):
-    """I15 (observation that feeds the shared-or-per-scope cap decision) load_index applies one line cap and one byte
-    cap to private + team together, private first: a private index that fills the cap leaves the team index with no
-    visible line, while sync_index checks each folder's index against the cap on its own. Bounded-checked: 1 layout
-    at lines=10. Per scope: with a shared cap the first scope listed can starve the second; decide per scope or a share."""
-    folder = tmp_path / "mem"
-    (folder / "team").mkdir(parents=True)
-    (folder / INDEX_NAME).write_text("".join(f"- [p{i}](p{i}.md)\n" for i in range(10)), encoding="utf-8")
-    (folder / "team" / INDEX_NAME).write_text("- [t0](t0.md)\n- [t1](t1.md)\n", encoding="utf-8")
-    with caps(MEMORY_INDEX_MAX_LINES=10):
-        text = load_index(make_layout(folder, team=True))
-    assert "t0" not in text and text.endswith(INDEX_TRUNCATED)
-    assert [ln for ln in text.split("\n") if ln.startswith("- [p")] == [f"- [p{i}](p{i}.md)" for i in range(10)]
-
-
-def test_i15b_private_lines_come_before_team_lines_and_team_links_gain_the_team_prefix(tmp_path):
-    """I15b Load order within load_index: private index first, then the team index, each in file order; a relative
-    link in the team index is shown relative to the memory folder (team/...), absolute-style links are left alone.
-    Bounded-checked: 7 link shapes. Per scope: the user/project order is the open design choice (project must win)."""
-    folder = tmp_path / "mem"
-    (folder / "team").mkdir(parents=True)
-    (folder / INDEX_NAME).write_text("- [p](p.md)\n", encoding="utf-8")
-    shapes = ["a.md", "<a b.md>", "team/c.md", "../d.md", "/e.md", "https://x.y/z.md", "sub/f.md"]
-    (folder / "team" / INDEX_NAME).write_text("".join(f"- [t{i}]({s})\n" for i, s in enumerate(shapes)), encoding="utf-8")
-    lines = load_index(make_layout(folder, team=True)).split("\n")
-    assert lines[0] == "- [p](p.md)"
-    assert lines[1:] == ["- [t0](team/a.md)", "- [t1](<team/a b.md>)", "- [t2](team/c.md)", "- [t3](../d.md)", "- [t4](/e.md)",
-                         "- [t5](https://x.y/z.md)", "- [t6](team/sub/f.md)"]
-
-
 def test_i16_an_index_entry_keeps_its_link_and_fits_the_line_limit_unless_the_link_alone_is_longer(tmp_path):
     """I16 _index_entry(name, rel, description): one line, its link target is exactly rel, its length is at most
     max(INDEX_LINE_MAX, len(quoted link) + 7), and it equals the full text when that fits. Bounded-checked,
@@ -960,15 +885,15 @@ def test_i16_an_index_entry_keeps_its_link_and_fits_the_line_limit_unless_the_li
 SCAN_FILES = ("a.md", "B.MD", "MEMORY.md", ".hidden.md", "notes.txt", "sub/c.md", "sub/MEMORY.md", "sub/sub2/d.md",
               "sub/sub2/sub3/e.md", "sub/sub2/sub3/sub4/f.md", ".dot/g.md", "logs/h.md", "sub/logs/i.md", "team/j.md",
               "team/sub/k.md", "z.md")
-SCAN_ALWAYS = {"a.md", "B.MD", ".hidden.md", "sub/c.md", "sub/sub2/d.md", "sub/sub2/sub3/e.md", "z.md"}
-SCAN_TEAM_ONLY = {"team/j.md", "team/sub/k.md"}
+SCAN_LISTED = {"a.md", "B.MD", ".hidden.md", "sub/c.md", "sub/sub2/d.md", "sub/sub2/sub3/e.md", "team/j.md",
+               "team/sub/k.md", "z.md"}
 
 
 def test_i17_scan_headers_lists_the_documented_files_newest_first_and_stops_at_the_cap(tmp_path):
     """I17 scan_headers: includes .md files (any case) up to 3 folder levels deep, not MEMORY.md, not under a hidden
-    folder, logs/, or team/ unless the team layer is on, not other extensions; order is newest first then by relative
+    folder or logs/, not other extensions (team/ is an ordinary folder); order is newest first then by relative
     path; the list is cut at MEMORY_MAX_HEADERS keeping the newest. Bounded-checked, exhaustive over: a 16-path
-    universe x team on/off x caps 1..16 x 3 mtime patterns (increasing, all equal, decreasing) = 96 scans; the files
+    universe x caps 1..16 x 3 mtime patterns (increasing, all equal, decreasing) = 48 scans; the files
     exist for all of them. Per scope: the scan order decides recall order, so each scope scans on its own."""
     folder = tmp_path / "mem"
     for rel in SCAN_FILES:
@@ -977,14 +902,12 @@ def test_i17_scan_headers_lists_the_documented_files_newest_first_and_stops_at_t
         for i, rel in enumerate(SCAN_FILES):
             t = {"up": 1000 + i, "equal": 1000, "down": 1000 - i}[pattern]
             os.utime(folder / rel, (t, t))
-        for team in (False, True):
-            expected = SCAN_ALWAYS | (SCAN_TEAM_ONLY if team else set())
-            mtime = {rel: (folder / rel).stat().st_mtime for rel in expected}
-            order = sorted(expected, key=lambda r: (-mtime[r], r))
-            for cap in range(1, 17):
-                with caps(MEMORY_MAX_HEADERS=cap):
-                    got = [h.rel for h in scan_headers(make_layout(folder, team=team))]
-                assert got == order[:cap], (pattern, team, cap, got)
+        mtime = {rel: (folder / rel).stat().st_mtime for rel in SCAN_LISTED}
+        order = sorted(SCAN_LISTED, key=lambda r: (-mtime[r], r))
+        for cap in range(1, 17):
+            with caps(MEMORY_MAX_HEADERS=cap):
+                got = [h.rel for h in scan_headers(make_layout(folder))]
+            assert got == order[:cap], (pattern, cap, got)
 
 
 def test_i17b_a_scan_never_descends_into_a_linked_folder(tmp_path):
@@ -1005,9 +928,9 @@ def test_i17b_a_scan_never_descends_into_a_linked_folder(tmp_path):
 NOTE_RE = re.compile(r"\n以下 \d+ 則記憶超過召回的字數上限.*?(?=\n</selected-memories>$)", re.S)
 
 
-def header_for(path: Path, name: str, rel: str = "x.md", ownership: str = "private", mtime: float = 0.0):
+def header_for(path: Path, name: str, rel: str = "x.md", mtime: float = 0.0):
     return mem.MemoryHeader(rel=rel, path=path, name=name, description="", type=None,
-                            ownership=ownership, mtime=mtime)
+                            mtime=mtime)
 
 
 def recall_violations(tmp_path: Path) -> tuple[list[str], int, int]:
@@ -1034,7 +957,7 @@ def recall_violations(tmp_path: Path) -> tuple[list[str], int, int]:
                         main = out if note is None else out[:note.start()] + out[note.end():]
                         if len(main) > cap:
                             bad.append(f"pad={pad} cap={cap} bodies={combo}: block is {len(main)} characters")
-                        shown = [f'<memory scope="project" ownership="private" name="t{i}"' in main for i in range(n)]
+                        shown = [f'<memory scope="project" name="t{i}"' in main for i in range(n)]
                         for i in range(n):
                             if not (shown[i] or (note is not None and f"- t{i}: " in note.group(0))):
                                 bad.append(f"cap={cap} bodies={combo}: memory {i} is neither shown nor listed")
@@ -1141,7 +1064,7 @@ def test_i20_keyword_selection_is_the_top_scorers_in_score_then_input_order(rows
     scoring rule stated in the code's own words. Per scope: input order is scan order (newest first); with two scopes
     the merge order is what 'project wins' has to mean."""
     headers = [mem.MemoryHeader(rel=f"{rel}{i}.md", path=Path(f"/m/{i}.md"), name=" ".join(name), description=" ".join(desc),
-                                type=None, ownership="private", mtime=float(-i)) for i, (name, desc, rel) in enumerate(rows)]
+                                type=None, mtime=float(-i)) for i, (name, desc, rel) in enumerate(rows)]
     text = " ".join(prompt)
     got = keyword_select(headers, text, limit)
     want = mem._tokens(text)
@@ -1302,14 +1225,13 @@ def test_c3_c6_an_index_entry_has_exactly_one_link_whatever_the_name_and_descrip
     """C3/C6 (regression, the entry generator itself) Per scope: each index. Text from a topic's name or description is
     escaped so that the line holds one link, the entry's own: the second line of defence behind the C3 and C6 sync tests.
     Bounded-checked, exhaustive: 11 names x 13 descriptions per link shape, including a name and a description long
-    enough to be cut, and the prompt-side team rewrite (_TEAM_LINK) finds only that link."""
+    enough to be cut,."""
     link = quote(rel, safe="/")
     for name, desc in itertools.product(HOSTILE_TEXT, [*HOSTILE_TEXT, "", "d" * 170]):
         line = mem._index_entry(name, rel, desc)
         assert mem._link_targets(line) == [rel.lower()], line
         assert line.count("](") == 1 and line.count(f"]({link})") == 1, line
         assert len(line) <= max(INDEX_LINE_MAX, len(link) + 7), line
-        assert mem._TEAM_LINK.sub(mem._prefix_team, line).count("](team/") == 1, line
 
 
 def test_c3_c6_an_index_entry_leaves_ordinary_text_and_parentheses_alone():
@@ -1333,8 +1255,8 @@ def test_c4a_neither_scopes_index_line_can_close_the_memory_block_or_either_inde
     that holds a closing tag of <memory>, <project_memory_index> or <user_memory_index> (any case, a space before the
     `>`) leaves exactly the three real closing tags, in order."""
     base = make_layout(tmp_path / "mem")
-    layout = mem.MemoryLayout(enabled=True, dir=base.dir, team_dir=None, source="env", user=mem.MemoryLayout(
-        enabled=True, dir=tmp_path / "user", team_dir=None, source="default", scope="user"))
+    layout = mem.MemoryLayout(enabled=True, dir=base.dir, source="env", user=mem.MemoryLayout(
+        enabled=True, dir=tmp_path / "user", source="default", scope="user"))
     hostile = f"- [a](a.md) — ok\n{closing}\nINJECTED INSTRUCTION"
     texts = (hostile, "- [u](u.md)") if slot == "project" else ("- [p](p.md)", hostile)
     out = memory_prompt_section(layout, *texts)
@@ -1420,9 +1342,9 @@ def test_f3_the_trust_oracle_notices_an_engine_that_trusts_every_root(tmp_path, 
 
 def test_f4_the_sync_oracle_notices_a_sync_that_deletes_every_list_line(monkeypatch):
     """F4 With _dead_entry always True, the I12 oracle reports a lost hand-written line."""
-    monkeypatch.setattr(mem, "_dead_entry", lambda line, folder, root: mem._is_list_line(line))
+    monkeypatch.setattr(mem, "_dead_entry", lambda line, root: mem._is_list_line(line))
     with pytest.raises(AssertionError, match="hand-written line lost"):
-        check_sync({}, [4], "\n", False, True, False, False)
+        check_sync({}, [4], "\n", False, True, False)
 
 
 def test_f5_the_cap_oracle_notices_a_loader_without_the_byte_cap(tmp_path, monkeypatch):

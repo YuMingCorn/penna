@@ -1,5 +1,5 @@
 """sync_index：penna 依主題檔的 frontmatter 維護 MEMORY.md，模型只要寫主題檔。
-沒有索引行的主題檔補一行（只附加，不改、不刪既有的行）；團隊檔寫進 team/MEMORY.md；logs/ 不列。"""
+沒有索引行的主題檔補一行（只附加，不改、不刪既有的行）；logs/ 不列。"""
 
 from __future__ import annotations
 
@@ -46,23 +46,23 @@ def test_long_lines_are_cut_to_the_line_limit(tmp_path):
     assert len(line) <= INDEX_LINE_MAX and line.endswith("…") and line.startswith("- [P](p.md) — word")
 
 
-def test_team_files_go_to_the_team_index_and_logs_are_never_listed(tmp_path):
-    mem = layout_at(tmp_path / "m", team=True)
+def test_a_subfolder_file_is_listed_in_the_root_index_with_its_folder_and_logs_are_never_listed(tmp_path):
+    mem = layout_at(tmp_path / "m")
     write_md(mem.dir / "team" / "project_freeze.md", name="Freeze", description="code freeze 2026-12-20",
              type="project")
     write_md(mem.dir / "logs" / "2026" / "12" / "2026-12-05.md", "a note")
     sync_index(mem)
-    assert (mem.dir / "team" / "MEMORY.md").read_text(encoding="utf-8") == \
-        "- [Freeze](project_freeze.md) — code freeze 2026-12-20\n"
-    assert not (mem.dir / "MEMORY.md").exists()
+    assert (mem.dir / "MEMORY.md").read_text(encoding="utf-8") == \
+        "- [Freeze](team/project_freeze.md) — code freeze 2026-12-20\n"
+    assert not (mem.dir / "team" / "MEMORY.md").exists()
 
 
-def test_a_team_index_line_written_from_the_root_counts_as_listed(tmp_path):
-    mem = layout_at(tmp_path / "m", team=True)
+def test_a_root_index_line_that_links_a_subfolder_file_counts_as_listed(tmp_path):
+    mem = layout_at(tmp_path / "m")
     write_md(mem.dir / "team" / "t.md", name="T", description="d", type="user")
-    (mem.dir / "team" / "MEMORY.md").write_text("- [t](team/t.md) — x\n", encoding="utf-8")
+    (mem.dir / "MEMORY.md").write_text("- [t](team/t.md) — x\n", encoding="utf-8")
     sync_index(mem)
-    assert (mem.dir / "team" / "MEMORY.md").read_text(encoding="utf-8") == "- [t](team/t.md) — x\n"
+    assert (mem.dir / "MEMORY.md").read_text(encoding="utf-8") == "- [t](team/t.md) — x\n"
 
 
 def test_nothing_happens_when_memory_is_off_or_the_folder_is_missing(tmp_path):
@@ -139,14 +139,14 @@ def test_crlf_line_endings_are_kept_when_a_line_is_added(tmp_path):
     assert not [p for p in mem.dir.iterdir() if p.name.startswith(".MEMORY")]   # 暫存檔已換名，沒有留下
 
 
-def test_the_combined_index_shows_team_links_from_the_memory_folder(tmp_path):
-    mem = layout_at(tmp_path / "m", team=True)
+def test_the_index_shows_subfolder_links_from_the_memory_folder(tmp_path):
+    mem = layout_at(tmp_path / "m")
     write_md(mem.dir / "team" / "t.md", name="T", description="d", type="user")
     write_md(mem.dir / "p.md", name="P", description="e", type="user")
     sync_index(mem)
     shown = load_index(mem)
     assert "- [P](p.md) — e" in shown and "- [T](team/t.md) — d" in shown
-    assert (mem.dir / "team" / "MEMORY.md").read_text(encoding="utf-8") == "- [T](t.md) — d\n"
+    assert not (mem.dir / "team" / "MEMORY.md").exists()
 
 
 def test_the_truncation_notice_points_at_the_memory_files_not_the_index():

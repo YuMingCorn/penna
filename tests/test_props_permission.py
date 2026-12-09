@@ -385,7 +385,7 @@ TestRememberAnswers = RememberAnswers.TestCase
 
 MEMORY_DIR = WD / "mem" / "projects" / "p" / "memory"
 MEMORY_DIR.mkdir(parents=True)
-LAYOUT = MemoryLayout(enabled=True, dir=MEMORY_DIR, team_dir=None, source="default")
+LAYOUT = MemoryLayout(enabled=True, dir=MEMORY_DIR, source="default")
 TOPIC = str(MEMORY_DIR / "feedback_x.md")
 PATH_PIECES = ["..", "a", "*.md", "x..y", "...", ".", "~", "**", "b.txt"]
 path_like = st.builds(lambda pieces, sep: sep.join(pieces), st.lists(st.sampled_from(PATH_PIECES), min_size=1, max_size=4),
@@ -429,7 +429,7 @@ BAD_TAILS = ["x.md", "sub/../x.md", "..", "../x.md", "a/b/../../x.md", "x.md:str
        st.sampled_from(["default", "acceptEdits", "auto"]))
 def test_a_custom_memory_root_in_a_protected_place_neither_allows_nor_denies_anything(root, tail, tool, mode):
     folder = WORK / root
-    layout = MemoryLayout(enabled=True, dir=folder, team_dir=None, source="env")
+    layout = MemoryLayout(enabled=True, dir=folder, source="env")
     path = str(folder) + os.sep + tail.replace("/", os.sep)
     args = {"Write": {"file_path": path, "content": "x"}, "Read": {"file_path": path},
             "Edit": {"file_path": path, "old_string": "a", "new_string": "b"}}[tool]

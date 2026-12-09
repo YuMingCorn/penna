@@ -532,7 +532,7 @@ def env_bool(name: str, default: bool) -> bool:
 
 _ENV_NAMES = {
     "max_query_tokens": "AGENT_MAX_QUERY_TOKENS", "instruction_max_chars": "AGENT_INSTRUCTION_MAX_CHARS",
-    "team_memory": "AGENT_TEAM_MEMORY", "task_list": "AGENT_TASK_LIST",
+    "task_list": "AGENT_TASK_LIST",
     "subagent_max_turns": "AGENT_SUBAGENT_MAX_TURNS", "browser": "AGENT_BROWSER", "browser_headless": "AGENT_BROWSER_HEADLESS",
     "history_size": "AGENT_HISTORY_SIZE", "worktrees": "AGENT_WORKTREES", "classifier_model": "AGENT_CLASSIFIER_MODEL",
     "classifier_timeout": "AGENT_CLASSIFIER_TIMEOUT", "classifier_fail_limit": "AGENT_CLASSIFIER_FAIL_LIMIT",
@@ -591,7 +591,6 @@ class Config:
     compact_user_messages_budget: int = field(default_factory=lambda: int_constant("COMPACT_USER_MESSAGES_BUDGET"))
     memory_select: bool = True
     auto_memory: bool = True
-    team_memory: bool = False
     repetition_guard: bool = True
     inline_tool_calls: bool = True
     edit_reindent: bool = True

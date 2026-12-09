@@ -39,7 +39,7 @@ model_call.engine 是回答那次呼叫的節點的方言名稱（走備援時�
   workspace_rewound    /rewind 還原到哪個檢查點：checkpoint_id、label、tree_sha、turn
 
 這次請求的上下文是怎麼來的，另有兩種事件（對話存檔裡也有同樣的紀錄）：
-  memory_selected   挑進上下文的記憶（至少一則才寫）：memories（每項 scope＝project 或 user、ownership＝private 或 team、slug＝相對那一層記憶資料夾的路徑、name、path）、
+  memory_selected   挑進上下文的記憶（至少一則才寫）：memories（每項 scope＝project 或 user、slug＝相對那一層記憶資料夾的路徑、name、path）、
                     candidates（掃到的記憶總數）、method（model 模型挑、keyword 關鍵字評分含模型失敗後退回）
   skill_loaded      一次 Skill 載入：name、source（project / personal）、path、via（tool 模型呼叫、slash 使用者打 /<名稱>）；
                     slash 的在請求開始前寫入，所以排在那次 request 紀錄之前

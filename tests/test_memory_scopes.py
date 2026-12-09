@@ -185,8 +185,7 @@ def test_recall_lists_both_scopes_newest_first_and_marks_user_memories(world):
     os.utime(old, (1_000_000, 1_000_000))
     os.utime(new, (2_000_000, 2_000_000))
     got = scan_all_headers(layout)
-    assert [(h.rel, h.scope, h.ownership) for h in got] == [("user_b.md", "user", "private"),
-                                                          ("project_a.md", "project", "private")]
+    assert [(h.rel, h.scope) for h in got] == [("user_b.md", "user"), ("project_a.md", "project")]
 
 
 def test_a_project_memory_with_the_same_file_name_hides_the_user_one(world):
@@ -212,7 +211,7 @@ def test_a_recalled_user_memory_is_tagged_with_its_scope_and_the_precedence_note
     write_md(layout.user.dir / "user_role.md", "I am a data scientist", name="Role", description="r", type="user")
     write_md(layout.dir / "project_x.md", "project fact", name="X", description="x", type="project")
     block = render_selected_memories(scan_all_headers(layout), layout)
-    assert 'scope="user" ownership="private" name="Role"' in block and 'scope="project" ownership="private" name="X"' in block
+    assert 'scope="user" name="Role"' in block and 'scope="project" name="X"' in block
     assert "I am a data scientist" in block and "以專案的為準" in block
     only_project = render_selected_memories([h for h in scan_all_headers(layout) if h.scope != "user"], layout)
     assert "以專案的為準" not in only_project

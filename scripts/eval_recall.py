@@ -42,7 +42,7 @@ async def main() -> None:
     from penna.context import memory as mem  # noqa: E402
 
     root = CORPUS / "memories"
-    layout = mem.MemoryLayout(enabled=True, dir=root, team_dir=root / "team", source="env")
+    layout = mem.MemoryLayout(enabled=True, dir=root, source="env")
     headers = mem.scan_headers(layout)
     queries = [json.loads(line) for line in (CORPUS / "queries.jsonl").read_text(encoding="utf-8").splitlines()
                if line.strip()]

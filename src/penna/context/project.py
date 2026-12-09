@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 from ..utils.gitroot import git_repo_root
 from .config import PROJECT_DIR_NAME, penna_home, project_dir
 from .frontmatter import parse_simple_frontmatter, strip_frontmatter
-from .memory import (MemoryHeader, MemoryLayout, is_auto_memory_enabled, load_index, memory_prompt_section,
-                     resolve_layout, scan_all_headers, sync_index)
+from .memory import (MemoryHeader, MemoryLayout, load_index, memory_prompt_section, resolve_layout, scan_all_headers,
+                     sync_index)
 
 if TYPE_CHECKING:
     from .skill_usage import SkillUse
@@ -317,7 +317,7 @@ class ProjectContext:
         workdir, home = Path(workdir).resolve(), ((safe_resolve(home) or Path(home)) if home is not None else None)
         extra = tuple(Path(p).expanduser() for p in skill_paths)
         skills, errors = discover_skills(workdir, home, extra)
-        layout = memory_layout or resolve_layout(workdir, enabled=is_auto_memory_enabled())
+        layout = memory_layout or resolve_layout(workdir)
         ctx = cls(workdir, home, max_instruction_chars, load_instructions(workdir, home), skills, errors,
                   scan_all_headers(layout), extra, memory_layout=layout)
         ctx.stamp = ctx.source_stamp()

@@ -22,11 +22,10 @@ def keyword_pool() -> ModelPool:
     return ModelPool.single(_NoPick())
 
 
-def layout_at(directory: Path, *, enabled: bool = True, team: bool = False) -> MemoryLayout:
+def layout_at(directory: Path, *, enabled: bool = True) -> MemoryLayout:
     """直接指定記憶資料夾的 layout（不經過 resolve_layout 的優先序）。"""
     d = Path(os.path.abspath(directory))
-    return MemoryLayout(enabled=enabled, dir=d, team_dir=d / "team" if team else None,
-                        source="default")
+    return MemoryLayout(enabled=enabled, dir=d, source="default")
 
 
 def make_dir_link(target: Path, link: Path) -> bool:

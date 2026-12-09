@@ -660,7 +660,7 @@ def _deploy_header(tmp_path):
     path.write_text("---\nname: deploy steps\ndescription: how to deploy the api server\ntype: project\n---\n\n"
                     "run make deploy\n", encoding="utf-8")
     return MemoryHeader(rel="project_deploy.md", path=path, name="deploy steps", description="how to deploy the api server",
-                        type="project", ownership="private", mtime=path.stat().st_mtime)
+                        type="project", mtime=path.stat().st_mtime)
 
 
 @pytest.mark.asyncio

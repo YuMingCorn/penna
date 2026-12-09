@@ -91,8 +91,8 @@ async def test_selected_memories_are_recorded_in_session_file_and_trace(tmp_path
     for row in (*_session_events(s, "memory_selected"), *[r for r in _trace_rows(work, s.id)
                                                           if r["type"] == "memory_selected"]):
         [mem] = row["memories"]
-        assert {k: mem[k] for k in ("scope", "ownership", "slug", "name")} == {
-            "scope": "project", "ownership": "private", "slug": "project_deploy.md", "name": "deploy"}
+        assert {k: mem[k] for k in ("scope", "slug", "name")} == {
+            "scope": "project", "slug": "project_deploy.md", "name": "deploy"} and "ownership" not in mem
         assert _same_file(mem["path"], deploy_md)
         assert (row["candidates"], row["method"], row["agent"]) == (2, "keyword", "lead")
     assert len(_session_events(s, "memory_selected")) == 1

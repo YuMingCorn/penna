@@ -69,9 +69,9 @@ SCOPES: dict[str, Callable[[Path], Path]] = {"project": project_folder, "user": 
 every_scope = pytest.mark.parametrize("scope", list(SCOPES))
 
 
-def make_layout(folder: Path, *, team: bool = False, source: LayoutSource = "default") -> MemoryLayout:
+def make_layout(folder: Path, *, source: LayoutSource = "default") -> MemoryLayout:
     root = Path(os.path.abspath(folder))
-    return MemoryLayout(enabled=True, dir=root, team_dir=root / "team" if team else None, source=source)
+    return MemoryLayout(enabled=True, dir=root, source=source)
 
 
 @contextmanager
@@ -310,20 +310,20 @@ def test_an_index_that_is_not_utf8_is_left_as_it_is_and_never_breaks_the_prompt_
 # ---- 2bf0637 (e): the index the model reads gives every link as a path it can open from the memory folder ----------
 
 @st.composite
-def private_and_team_topics(draw: st.DrawFn) -> list[Topic]:
+def root_and_subfolder_topics(draw: st.DrawFn) -> list[Topic]:
     stems = draw(st.lists(SIMPLE_STEMS, unique_by=str.lower, min_size=1, max_size=4))
     out: list[Topic] = []
     for s in stems:
-        where = draw(st.sampled_from(["private", "team", "both"]))
-        if where in ("private", "both"):
+        where = draw(st.sampled_from(["root", "sub", "both"]))
+        if where in ("root", "both"):
             out.append(Topic(f"feedback_{s}.md", draw(NAMES), draw(DESCRIPTIONS)))
-        if where in ("team", "both"):
+        if where in ("sub", "both"):
             out.append(Topic(f"team/feedback_{s}.md", draw(NAMES), draw(DESCRIPTIONS)))
     return out
 
 
 def check_every_link_in_the_loaded_index_opens_from_the_memory_folder(folder: Path, topics: list[Topic]) -> None:
-    layout = make_layout(folder, team=True)
+    layout = make_layout(folder)
     for t in topics:
         write_topic(folder, t)
     sync_index(layout)
@@ -340,10 +340,9 @@ def check_every_link_in_the_loaded_index_opens_from_the_memory_folder(folder: Pa
 @PROPS
 @example(topics=[Topic("team/feedback_a.md", "0", "")])
 @example(topics=[Topic("feedback_a.md", "p", ""), Topic("team/feedback_a.md", "t", "")])
-@given(topics=private_and_team_topics())
-def test_every_link_in_the_loaded_index_opens_from_the_memory_folder_even_for_team_files(scope, topics):
-    """2bf0637: the team index has links relative to team/, and the joined index showed them without the prefix,
-    so the model opened the wrong file or none."""
+@given(topics=root_and_subfolder_topics())
+def test_every_link_in_the_loaded_index_opens_from_the_memory_folder_even_for_subfolder_files(scope, topics):
+    """2bf0637: a link in the index showed a subfolder file without its folder, so the model opened the wrong file or none."""
     with sandbox(scope) as (folder, _work, _home):
         check_every_link_in_the_loaded_index_opens_from_the_memory_folder(folder, topics)
 

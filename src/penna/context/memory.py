@@ -18,18 +18,14 @@ from .config import sanitize_path_key, user_config_dir
 from .frontmatter import parse_simple_frontmatter, strip_frontmatter
 
 MemoryType = Literal["user", "feedback", "project", "reference"]
-Ownership = Literal["private", "team"]
 Scope = Literal["project", "user"]      # user：所有專案共用的記憶；project：這個 repo 的記憶
 LayoutSource = Literal["env", "settings", "default"]
 
 MEMORY_TYPES: tuple[str, ...] = get_args(MemoryType)
 INDEX_NAME = "MEMORY.md"
-TEAM_DIR_NAME = "team"
 USER_DIR_NAME = "memory"        # 使用者層的記憶資料夾：<PENNA_HOME>/memory，所有專案共用
 LOGS_DIR_NAME = "logs"
 OVERRIDE_ENV = "PENNA_MEMORY_PATH_OVERRIDE"
-DISABLE_ENV = "PENNA_DISABLE_AUTO_MEMORY"
-TRUE_WORDS = ("true", "yes", "1", "on")
 HEADER_LINES = 30
 MAX_SCAN_DEPTH = 3
 INDEX_LINE_MAX = 150            # penna 自動補上的一行索引最多幾個字
@@ -50,7 +46,6 @@ class MemoryHeader:
     name: str
     description: str
     type: MemoryType | None
-    ownership: Ownership
     mtime: float
     scope: Scope = "project"
 
@@ -61,7 +56,6 @@ class MemoryLayout:
     None 表示沒有使用者層。本檔的函式各自只處理傳進來的那一個資料夾；兩層一起處理要走 scopes()。"""
     enabled: bool
     dir: Path
-    team_dir: Path | None
     source: LayoutSource
     user: "MemoryLayout | None" = None
     scope: Scope = "project"
@@ -71,13 +65,6 @@ class MemoryLayout:
         if not self.enabled:
             return ()
         return (self, self.user) if self.user is not None and self.user.enabled else (self,)
-
-
-def is_auto_memory_enabled(config: Any = None, env: Mapping[str, str] | None = None) -> bool:
-    environ = os.environ if env is None else env
-    if environ.get(DISABLE_ENV, "").strip().lower() in TRUE_WORDS:
-        return False
-    return bool(getattr(config, "auto_memory", True))
 
 
 def _absolute_dir(raw: str) -> Path | None:
@@ -96,7 +83,7 @@ def _overlaps(a: Path, b: Path) -> bool:
     return _within(x, y) or _within(y, x)
 
 
-def resolve_layout(workdir: Path | str, *, enabled: bool = True, team: bool = False,
+def resolve_layout(workdir: Path | str, *, enabled: bool = True,
                    env: Mapping[str, str] | None = None, project_env_names: Collection[str] = (),
                    trusted_dir: str = "", config_dir: Path | None = None, user_trusted_dir: str = "") -> MemoryLayout:
     """專案層：環境變數 > 使用者設定檔的 autoMemoryDirectory > <設定資料夾>/projects/<repo 根的鍵>/memory。
@@ -116,10 +103,8 @@ def resolve_layout(workdir: Path | str, *, enabled: bool = True, team: bool = Fa
     user_chosen = _absolute_dir(user_trusted_dir)
     user_dir = Path(os.path.abspath(user_chosen or root / USER_DIR_NAME))
     user = (None if _overlaps(user_dir, mem_dir) else
-            MemoryLayout(enabled=enabled, dir=user_dir, team_dir=None, source="settings" if user_chosen else "default",
-                         scope="user"))
-    return MemoryLayout(enabled=enabled, dir=mem_dir, team_dir=mem_dir / TEAM_DIR_NAME if enabled and team else None,
-                        source=source, user=user)
+            MemoryLayout(enabled=enabled, dir=user_dir, source="settings" if user_chosen else "default", scope="user"))
+    return MemoryLayout(enabled=enabled, dir=mem_dir, source=source, user=user)
 
 
 _ENCODED = re.compile(r"%(?:2e|2f|5c|00)", re.IGNORECASE)
@@ -224,8 +209,7 @@ def scan_headers(layout: MemoryLayout) -> list[MemoryHeader]:
         here = Path(dirpath)
         rel_dir = here.relative_to(layout.dir).as_posix()
         depth = 0 if rel_dir == "." else rel_dir.count("/") + 1
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d != LOGS_DIR_NAME and depth < MAX_SCAN_DEPTH
-                             and not (depth == 0 and d == TEAM_DIR_NAME and layout.team_dir is None))
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d != LOGS_DIR_NAME and depth < MAX_SCAN_DEPTH)
         for fn in sorted(filenames):
             if not fn.lower().endswith(".md") or fn.lower() == INDEX_NAME.lower():
                 continue
@@ -240,8 +224,7 @@ def scan_headers(layout: MemoryLayout) -> list[MemoryHeader]:
             found.append(MemoryHeader(
                 rel=rel, path=path, name=meta.get("name", "").strip() or path.stem,
                 description=" ".join(meta.get("description", "").split()),
-                type=cast(MemoryType, kind) if kind in MEMORY_TYPES else None,
-                ownership="team" if rel.startswith(TEAM_DIR_NAME + "/") else "private", mtime=mtime, scope=layout.scope))
+                type=cast(MemoryType, kind) if kind in MEMORY_TYPES else None, mtime=mtime, scope=layout.scope))
     found.sort(key=lambda h: (-h.mtime, h.rel))
     return found[:int_constant("MEMORY_MAX_HEADERS")]
 
@@ -338,37 +321,31 @@ def sync_index(layout: MemoryLayout) -> None:
     連到已不存在的 .md 檔的清單行刪掉。其他行（標題、手寫的說明、使用者改過的描述）不改、不排序。
     新行平常附加在尾端；附加後會超過 load_index 的顯示上限時，連到主題檔的清單行改依時間排成最新的在最上面
     （見 _newest_entries_first），超過上限被截掉的就是最舊的項目。
-    團隊檔寫進 team/MEMORY.md，連結相對於 team/；寫成從記憶資料夾算起的 team/x.md 也算已列出。
     小模型常用 Bash 改寫或刪掉索引，所以索引改由 penna 維護，模型只寫主題檔。"""
     if not layout.enabled or not layout.dir.is_dir():
         return
-    team = TEAM_DIR_NAME + "/"
-    folders = [(layout.dir, "")] + ([(layout.team_dir, team)] if layout.team_dir is not None else [])
     headers = scan_headers(layout)
-    for folder, prefix in folders:
-        mine = [h for h in headers if (h.rel.startswith(team) == bool(prefix))]
-        index = folder / INDEX_NAME
-        try:
-            validate_memory_path(index, layout)
-            raw = index.read_bytes() if index.is_file() else b""
-            text = raw.decode("utf-8-sig")
-        except (PathTraversalError, OSError, ValueError):
-            continue   # 讀不到或不是 UTF-8（例如 Bash 用 cp950 寫的）：不動它，只在提示裡照原樣顯示
-        old = text.splitlines()
-        kept = [ln for ln in old if not _dead_entry(ln, folder, layout.dir)]
-        listed = {t for ln in kept for t in _link_targets(ln)}
-        missing = [h for h in sorted(mine, key=lambda h: (h.mtime, h.rel))
-                   if h.rel[len(prefix):].lower() not in listed and h.rel.lower() not in listed]
-        new = kept + [_index_entry(h.name, h.rel[len(prefix):], h.description) for h in missing]
-        if missing and not _fits_index(new):
-            new = _newest_entries_first(kept, missing, mine, prefix)
-        if new == old:
-            continue
-        eol = "\r\n" if "\r\n" in text else "\n"
-        try:
-            _write_atomically(index, "".join(ln + eol for ln in new))
-        except OSError:
-            continue
+    index = layout.dir / INDEX_NAME
+    try:
+        validate_memory_path(index, layout)
+        raw = index.read_bytes() if index.is_file() else b""
+        text = raw.decode("utf-8-sig")
+    except (PathTraversalError, OSError, ValueError):
+        return   # 讀不到或不是 UTF-8（例如 Bash 用 cp950 寫的）：不動它，只在提示裡照原樣顯示
+    old = text.splitlines()
+    kept = [ln for ln in old if not _dead_entry(ln, layout.dir)]
+    listed = {t for ln in kept for t in _link_targets(ln)}
+    missing = [h for h in sorted(headers, key=lambda h: (h.mtime, h.rel)) if h.rel.lower() not in listed]
+    new = kept + [_index_entry(h.name, h.rel, h.description) for h in missing]
+    if missing and not _fits_index(new):
+        new = _newest_entries_first(kept, missing, headers)
+    if new == old:
+        return
+    eol = "\r\n" if "\r\n" in text else "\n"
+    try:
+        _write_atomically(index, "".join(ln + eol for ln in new))
+    except OSError:
+        return
 
 
 def _fits_index(lines: list[str]) -> bool:
@@ -382,16 +359,13 @@ def _is_list_line(line: str) -> bool:
     return line.lstrip().startswith(("- ", "* "))
 
 
-def _newest_entries_first(kept: list[str], missing: list[MemoryHeader], mine: list[MemoryHeader],
-                          prefix: str) -> list[str]:
+def _newest_entries_first(kept: list[str], missing: list[MemoryHeader], mine: list[MemoryHeader]) -> list[str]:
     """索引放不下時用（load_index 只顯示前面的行）：連到主題檔的清單行，加上這次要補的行，
     依主題檔的修改時間排成一段、最新的在最上面，放在第一個清單行的位置。
     其他行（標題、手寫的說明、連不到掃描到的主題檔的行）照原本的順序留在這段前後。超過上限被截掉的就是最舊的項目。"""
-    when: dict[str, float] = {}
-    for h in mine:
-        when[h.rel.lower()] = when[h.rel[len(prefix):].lower()] = h.mtime
+    when = {h.rel.lower(): h.mtime for h in mine}
     at = next((i for i, ln in enumerate(kept) if _is_list_line(ln)), len(kept))
-    entries = [(h.mtime, _index_entry(h.name, h.rel[len(prefix):], h.description)) for h in missing]
+    entries = [(h.mtime, _index_entry(h.name, h.rel, h.description)) for h in missing]
     rest: list[str] = []
     for ln in kept[at:]:
         times = [when[t] for t in _link_targets(ln) if t in when] if _is_list_line(ln) else []
@@ -403,7 +377,7 @@ def _newest_entries_first(kept: list[str], missing: list[MemoryHeader], mine: li
     return kept[:at] + [ln for _, ln in entries] + rest
 
 
-def _dead_entry(line: str, folder: Path, root: Path) -> bool:
+def _dead_entry(line: str, root: Path) -> bool:
     """清單行（- 或 * 開頭）的每個連結都指向記憶資料夾裡的 .md 檔，而那些檔案都不存在。
     指向外面的（..、絕對路徑、網址）一律不算，手寫的這類行永遠保留。"""
     if not _is_list_line(line):
@@ -413,28 +387,14 @@ def _dead_entry(line: str, folder: Path, root: Path) -> bool:
     def gone(t: str) -> bool:
         p = PurePosixPath(t)
         return (t.endswith(".md") and ":" not in t and not p.is_absolute() and ".." not in p.parts
-                and not (folder / t).is_file() and not (root / t).is_file())
+                and not (root / t).is_file())
     return bool(targets) and all(gone(t) for t in targets)
-
-
-_TEAM_LINK = re.compile(r"\]\(\s*(<?)(?!team/|\.\./|/|[a-z][a-z0-9+.-]*:)")
-
-
-def _prefix_team(m: re.Match[str]) -> str:
-    return f"]({m.group(1)}{TEAM_DIR_NAME}/"
 
 
 def load_index(layout: MemoryLayout) -> str:
     if not layout.enabled:
         return ""
-    lines: list[str] = []
-    over = False
-    for src in (layout.dir / INDEX_NAME, *((layout.team_dir / INDEX_NAME,) if layout.team_dir else ())):
-        got, big = _index_lines(src, layout)
-        if src.parent != layout.dir:   # 團隊索引的連結相對於 team/：合併顯示時補上 team/，模型才讀得到正確的路徑
-            got = [_TEAM_LINK.sub(_prefix_team, ln) for ln in got]
-        lines += got
-        over = over or big
+    lines, over = _index_lines(layout.dir / INDEX_NAME, layout)
     shown: list[str] = []
     used = 0
     for ln in lines:
@@ -489,11 +449,6 @@ _USE_TEXT = """\
 Recall first: before you start work, read the index below and Read the topic files that match the task. Do it when a memory looks relevant, when the user refers to earlier work, and always when the user asks you to remember or recall something. If the user tells you to ignore memory, do not read or mention it.
 A memory is a fact from the day it was written. If a memory names a file, function or flag, check it against the current code before you rely on it. If it conflicts with what you see now, trust what you see and update or delete the memory."""
 
-_TEAM_TEXT = """\
-## Team memory
-The folder `{team_dir}` holds memories shared with teammates; its index is `team/MEMORY.md`. Save to it only when the user asks you to share something with the team.
-Before you save a private feedback memory, check the team memory for a rule that conflicts with it. If one does, do not save the private memory silently; tell the user about the conflict."""
-
 _PROJECT_TAG, _USER_TAG = "project_memory_index", "user_memory_index"
 _SELECTED_TAG = "selected-memories"
 # 放進提示外框裡的文字（索引行、記憶內文、名稱、路徑）不是 penna 寫的，不能帶有這些外框的開頭或結束標籤，
@@ -534,8 +489,6 @@ def memory_prompt_section(layout: MemoryLayout, index_text: str, user_index_text
         _SAVE_TEXT.format(route=_ROUTE_TEXT if user else ""),
         _USE_TEXT,
     ]
-    if layout.team_dir is not None:
-        parts.append(_TEAM_TEXT.format(team_dir=layout.team_dir))
     blocks = ([_index_block(_USER_TAG, user_index_text)] if user else []) + [_index_block(_PROJECT_TAG, index_text)]
     parts.append("## MEMORY.md (the index)\n" + "\n".join(blocks))
     parts.append("</memory>")
@@ -583,7 +536,7 @@ async def _ask_model(model: Any, headers: list[MemoryHeader], user_prompt: str, 
     from ..runtime import events as ev
 
     tools = f"<recent-tools>{', '.join(recent_tools)}</recent-tools>\n" if recent_tools else ""
-    catalog = "\n".join(json.dumps({"index": i, "scope": h.scope, "ownership": h.ownership, "slug": h.rel, "name": h.name,
+    catalog = "\n".join(json.dumps({"index": i, "scope": h.scope, "slug": h.rel, "name": h.name,
                                     "description": h.description, "type": h.type}, ensure_ascii=False)
                         for i, h in enumerate(headers))
     messages = [{"role": "system", "content": SELECT_SYSTEM},
@@ -692,7 +645,7 @@ def render_selected_memories(headers: list[MemoryHeader], layout: MemoryLayout |
             continue
         path = str(h.path)
         shown_path = _inert(path)     # 內文、省略說明和路徑清單裡的路徑；標籤屬性裡的路徑由 _attr 處理
-        open_tag = f'<memory scope="{h.scope}" ownership="{h.ownership}" name="{_attr(h.name)}" path="{_attr(path)}">'
+        open_tag = f'<memory scope="{h.scope}" name="{_attr(h.name)}" path="{_attr(path)}">'
         room = left - len(open_tag) - len("\n\n</memory>\n")     # 內文還能用幾字：標籤、兩個換行和串接的換行先扣掉
         if spent:
             path_only.append(h)
