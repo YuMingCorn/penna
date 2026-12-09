@@ -1,6 +1,7 @@
 MODES = ("default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto")
 MODE_ALIASES = {"bypass": "bypassPermissions"}
-UNPROMPTED_MODES = ("bypassPermissions", "dontAsk", "auto")
+# 不經詢問就動手的模式。dontAsk 不在裡面：它把要問的一律拒絕，比會詢問的 default 更嚴，專案不能靠它放寬任何事
+UNPROMPTED_MODES = ("bypassPermissions", "auto")
 
 
 def never_asks(mode: str, deny_asks: bool = False) -> bool:

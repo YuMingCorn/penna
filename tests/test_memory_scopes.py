@@ -218,6 +218,14 @@ def test_a_recalled_user_memory_is_tagged_with_its_scope_and_the_precedence_note
     assert "以專案的為準" not in only_project
 
 
+def test_the_prompt_says_a_user_folder_write_needs_approval_not_that_it_asks(world):
+    """使用者層的寫入在 default 會問、在 dontAsk 會被拒絕：「問」只有一半是真的，「需要使用者批准」兩種都對（2026-12-10 審查）。"""
+    _work, _hidden, stores = world
+    both = memory_prompt_section(stores)
+    assert "every write to the user folder needs the user's approval" in both and "asks the user first" not in both
+    assert "approval" not in memory_prompt_section(stores[:1])
+
+
 def test_a_user_memory_is_not_rendered_when_there_is_no_user_store(world):
     _work, _hidden, stores = world
     write_md(stores[1].root / "user_role.md", "secret role", name="Role", description="r", type="user")

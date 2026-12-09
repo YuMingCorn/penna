@@ -189,7 +189,7 @@ penna 會檢查專案的設定檔（`.penna/settings.json`、`.penna/settings.lo
 - 專案的 `command` 或 `http` hook，或編輯後檢查指令（`postEditChecks`）。
 - 專案的 MCP 伺服器。
 - 改掉的模型端點、金鑰、模型名稱或 proxy 設定。
-- 讓 penna 不再詢問就動手的設定：專案的 `allow` 規則，或預設權限模式設成 `bypassPermissions`、`dontAsk`、`auto`。
+- 讓 penna 不再詢問就動手的設定：專案的 `allow` 規則，或預設權限模式設成 `bypassPermissions`、`auto`。`dontAsk` 只拒絕、不動手，比 default 更嚴，不在此列。
 
 沒有這些的資料夾直接開啟，不問任何問題。
 

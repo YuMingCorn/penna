@@ -499,7 +499,7 @@ def memory_prompt_section(stores: Sequence[FileMemoryStore]) -> str:
         folders
         + "The folders may not exist yet; Write creates them. Read, Write, Edit, Grep and Glob work on them "
         "without asking the user"
-        + (", except that every write to the user folder asks the user first" if user else "")
+        + (", except that every write to the user folder needs the user's approval" if user else "")
         + ". Use Read, Write and Edit for memory files; do not write them with Bash. "
         "Keep it so that a later conversation knows who the user is, how they want you to work, what to repeat "
         "or avoid, and the context behind their work."

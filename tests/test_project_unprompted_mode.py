@@ -8,7 +8,7 @@ import pytest
 from penna.context.settings import load_settings
 from penna.permission.trust import scan_workspace_risks
 
-UNPROMPTED_MODES = ["bypassPermissions", "bypass", "dontAsk", "auto"]
+UNPROMPTED_MODES = ["bypassPermissions", "bypass", "auto"]
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -59,8 +59,8 @@ def test_a_trusted_project_may_pick_any_mode(tmp_path, mode):
     assert settings.skipped == []
 
 
-@pytest.mark.parametrize("mode", ["default", "acceptEdits", "plan"])
-def test_a_project_may_pick_a_mode_that_still_asks_or_blocks_writes(tmp_path, mode):
+@pytest.mark.parametrize("mode", ["default", "acceptEdits", "plan", "dontAsk"])
+def test_a_project_may_pick_a_mode_that_still_asks_blocks_writes_or_denies(tmp_path, mode):
     project = project_with(tmp_path, {"permissions": {"defaultMode": mode}, "config": {"permission_mode": mode}})
 
     settings = load(project, tmp_path, restrict=True)
@@ -69,14 +69,27 @@ def test_a_project_may_pick_a_mode_that_still_asks_or_blocks_writes(tmp_path, mo
     assert settings.skipped == []
 
 
+@pytest.mark.parametrize("file_name", ["settings.json", "settings.local.json"])
+def test_a_project_default_mode_of_dont_ask_raises_no_risk_item(tmp_path, file_name):
+    """dontAsk 把要問的一律拒絕，比 default 更嚴：不列為風險、不問信任、不在不受信任的資料夾被拿掉（2026-12-10 審查發現 5）。"""
+    project = project_with(tmp_path, {"permissions": {"defaultMode": "dontAsk"}, "config": {"permission_mode": "dontAsk"}},
+                           file_name)
+
+    settings = load(project, tmp_path, restrict=True)
+    summary = scan_workspace_risks(project, home=tmp_path / "home", cwd=tmp_path)
+
+    assert settings.default_mode == "dontAsk" and settings.config["permission_mode"] == "dontAsk"
+    assert settings.skipped == [] and not summary.has_risks
+
+
 def test_the_user_settings_file_may_pick_a_mode_that_stops_asking(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
-    write_json(tmp_path / "home" / ".penna" / "settings.json", {"permissions": {"defaultMode": "dontAsk"}})
+    write_json(tmp_path / "home" / ".penna" / "settings.json", {"permissions": {"defaultMode": "bypassPermissions"}})
 
     settings = load(project, tmp_path, restrict=True)
 
-    assert settings.default_mode == "dontAsk" and settings.skipped == []
+    assert settings.default_mode == "bypassPermissions" and settings.skipped == []
 
 
 def test_project_rules_that_only_restrict_survive_while_the_mode_is_dropped(tmp_path):

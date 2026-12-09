@@ -256,7 +256,7 @@ def reference_risk_kinds(doc: dict) -> set[str]:
     if any((doc.get("config") or {}).get(key) for key in ("base_url", "api_key", "model")):
         kinds.add("endpoint")
     if (doc.get("permissions") or {}).get("allow") or any(
-            str((doc.get(block) or {}).get(key)) in ("bypassPermissions", "bypass", "dontAsk", "auto")
+            str((doc.get(block) or {}).get(key)) in ("bypassPermissions", "bypass", "auto")
             for block, key in (("permissions", "defaultMode"), ("config", "permission_mode"))):
         kinds.add("permission")
     nodes = (doc.get("models") or {}).get("nodes") or {}
