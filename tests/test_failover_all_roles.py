@@ -287,16 +287,15 @@ async def test_compaction_in_the_agent_loop_summarizes_on_the_fallback_node(tmp_
 
 
 @pytest.mark.asyncio
-async def test_compaction_degrades_to_the_recent_turns_and_the_record_files_when_every_node_fails(tmp_path):
+async def test_compaction_keeps_the_conversation_when_every_node_fails(tmp_path):
     a, b = FlakyNode("a", decide, "503", "503", "503"), FlakyNode("b", decide, "503", "503", "503")
     agent, pool = compacting_agent(tmp_path, a, b)
     events = await run_query(agent, "read big.txt")
     [done] = [e for e in events if isinstance(e, ev.CompactionDone) and e.kind == "summary"]
     session = agent.scope.session
-    header = session.messages[0]["content"]
-    assert done.detail.startswith("摘要失敗") and pool.slept == [0.5, 1.0] and a.calls + b.calls == 4
-    assert "(摘要失敗" in header and Path(session.path).name in header             # 降級：附紀錄檔路徑
-    assert [m["role"] for m in session.messages][-3:] == ["assistant", "tool", "assistant"]   # 最近一輪保留
+    assert done.detail.startswith("摘要失敗，對話保持原樣") and pool.slept == [0.5, 1.0] and a.calls + b.calls == 4
+    assert session.messages[0]["content"] == "earlier request"      # threshold reason: nothing is thrown away
+    assert "earlier answer" in session.messages[1]["content"]
     assert events[-1].final_text == "lead done"
 
 

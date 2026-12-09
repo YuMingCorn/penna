@@ -175,6 +175,7 @@ def _seed_conversation(s: Session) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reply,marker", [("", "摘要失敗"), ("THE SUMMARY", "THE SUMMARY")])
 async def test_summary_keeps_recent_tail_and_the_verbatim_request(tmp_path, reply, marker):
+    # a failed summary only throws the older conversation away on overflow; here it is forced to "overflow"
     from penna.context.compact import CompactionConfig
     from penna.runtime.compaction import compact_context, Tokens
 
@@ -182,7 +183,7 @@ async def test_summary_keeps_recent_tail_and_the_verbatim_request(tmp_path, repl
     ctx.reconfigure(compaction=CompactionConfig(clear_at=10, summarize_at=20, keep_recent_turns=2))
     _seed_conversation(s)
     request = s.messages[0]["content"]
-    await _run(compact_context(ctx, Tokens(), request))
+    await _run(compact_context(ctx, Tokens(), request, force_reason="overflow" if not reply else None))
 
     first = s.messages[0]["content"]
     assert marker in first

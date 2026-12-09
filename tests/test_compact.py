@@ -218,8 +218,9 @@ async def test_summary_failure_falls_back_to_current_request(tmp_path):
     s.append({"role": "assistant", "content": "舊回答"})
     ctx.reconfigure(compaction=replace(ctx.config.compaction, clear_at=100, summarize_at=100))
     events = await collect(query("新問題", ctx))
-    assert "摘要失敗" in of(events, ev.CompactionDone)[0].detail
-    assert "新問題" in s.messages[0]["content"] and events[-1].final_text == "ok"
+    # threshold reason: the failed summary keeps every message, only a notice says so
+    assert "摘要失敗，對話保持原樣" in of(events, ev.CompactionDone)[0].detail
+    assert s.messages[0]["content"] == "舊" * 2000 and events[-1].final_text == "ok"
 
 
 @pytest.mark.asyncio
@@ -376,3 +377,22 @@ async def test_permission_request_carries_always_suggestion(tmp_path):
     await collect(query("commit", ctx, can_use_tool=answer))
     assert seen[0].suggestion == ["Bash(git commit:*)"] and seen[0].persist
     assert "git commit:*" in (tmp_path / ".penna/settings.local.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_manual_compact_whose_summary_raises_keeps_all_messages(tmp_path):
+    class M(FakeModel):
+        async def stream(self, messages, tools):
+            raise RuntimeError("summary down")
+            yield  # pragma: no cover
+
+    ctx, s = make(tmp_path, M())
+    ctx.reconfigure(compaction=replace(ctx.config.compaction, clear_at=100, summarize_at=100))
+    for i in range(6):
+        s.append({"role": "user", "content": f"q{i} " + "舊" * 2000})
+        s.append({"role": "assistant", "content": f"a{i} " + "舊" * 2000})
+    before = [dict(m) for m in s.messages]
+    from penna.runtime.compaction import compact_now
+    events = [e async for e in compact_now(ctx)]
+    assert s.messages == before
+    assert "對話保持原樣" in of(events, ev.CompactionDone)[-1].detail

@@ -531,12 +531,19 @@ class LLMSummarizer:
             tokens.low_yield_clears = 0
             raise
         except (httpx.HTTPError, OSError, RuntimeError, ValueError) as e:
+            session.log("summary_failed", agent=name, error=redact(f"{type(e).__name__}: {e}"))
+            if not overflow:   # a manual or threshold compaction must not throw the conversation away: the context still fits
+                tokens.low_yield_clears = 0
+                done = _unchanged(agent, tokens, cfg, before, shown_before, "summary")
+                done.detail = (f"摘要失敗，對話保持原樣：{e if isinstance(e, SummaryCut) else type(e).__name__}"
+                               "（下次門檻或再執行 /compact 會重試）")
+                yield done
+                return
             text = "(摘要失敗，較早的對話已捨棄；最近幾輪保留在下面。完整紀錄在下面列出的檔案，需要時可以讀取)"
             if self.nine:   # no summary, but the user's messages do not go with it: the code writes section 6 alone
                 text, _ = carry_forward(text, parse_user_messages(originals), cfg.user_messages_budget,
                                         originals[:len(originals) - len(tail)])
             detail = f"摘要失敗，已捨棄較早的對話（保留最近 {len(tail)} 則訊息）：{e if isinstance(e, SummaryCut) else type(e).__name__}"
-            session.log("summary_failed", agent=name, error=redact(f"{type(e).__name__}: {e}"))
         header = _recovery_header(agent, text, originals, tail, len(originals) - len(tail), prompt, cfg,
                                   overflow=overflow, nine=self.nine)
         new = _header_then_tail(header, tail)
