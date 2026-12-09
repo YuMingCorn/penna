@@ -164,6 +164,25 @@ def is_verification_command(command: str) -> bool:
     return bool(last_words and _segment_verifies(_unwrap_runners(last_words)))
 
 
+def verification_near_miss(command: str) -> str | None:
+    """Explain why a command that contains a test run did not count as verification, or None when it never tried.
+
+    A pipeline or command chain is judged by its last segment (see is_verification_command), so
+    `pytest -q 2>&1 | tail` never counts. The explanation tells the model to run the command without the pipe.
+    """
+    if not command.strip() or is_read_only_bash(command) or is_verification_command(command):
+        return None
+    segments = _segments(command)
+    for segment in segments[:-1]:
+        words = _segment_words(segment)
+        if words and _segment_verifies(_unwrap_runners(words)):
+            bare = re.sub(r"\s*\d?>&\d\s*$", "", segment).strip()
+            return (f"`{command.strip()[:120]}` did not count as verification: a pipeline or command chain is judged by "
+                    f"its last segment (`{segments[-1][:60]}`), because it can hide a failing test run. "
+                    f"Run the test command alone, without a pipe, `;`, `||` or trailing commands, for example `{bare}`.")
+    return None
+
+
 def is_bash_file_mutation(command: str) -> bool:
     """Return True when a shell command writes files (output redirection, tee, sed -i, git apply, Set-Content)."""
     if not command or not command.strip() or is_read_only_bash(command) or is_verification_command(command):
@@ -276,6 +295,7 @@ class ExecutionGate:
         self.convergence_mode_triggered = False
         self._convergence_notified = False
         self._last_failed_verification: VerificationRecord | None = None
+        self._near_miss: str | None = None
 
     def begin_request(self, max_turns: int) -> None:
         """Reset all per-request state so one user request never inherits another request's gate state."""
@@ -291,6 +311,7 @@ class ExecutionGate:
         self._modified_files.clear()
         self._last_passing_verification_step = 0
         self._last_failed_verification = None
+        self._near_miss = None
 
     def configure(
         self,
@@ -343,6 +364,7 @@ class ExecutionGate:
         if tool_name != "e2e_verify" and not is_verification_command(command):
             return False
         self._step += 1
+        self._near_miss = None
         if exit_code == 0:
             self._verifications.append(VerificationRecord(self._step, tool_name, command, 0, summary[:300]))
             self._last_passing_verification_step = self._step
@@ -352,6 +374,12 @@ class ExecutionGate:
             self._last_failed_verification = VerificationRecord(
                 self._step, tool_name, command, exit_code, summary[:300])
         return False
+
+    def note_unrecognized_bash(self, command: str) -> None:
+        """Remember why a Bash command that ran tests did not count, so the turn-end feedback can say so."""
+        why = verification_near_miss(command)
+        if why is not None:
+            self._near_miss = why
 
     def record_explicit_verification(self, summary: str, *, tool_name: str = "e2e_verify") -> None:
         """Record an explicit passing verification marker (no command to classify, so it always counts)."""
@@ -493,6 +521,7 @@ class ExecutionGate:
                         f"Cannot mark task #{task.id} completed: modified files ({', '.join(unverified)}) "
                         "have no passing verification run (exit_code=0) after the latest edit. "
                         "Run tests/verification first." + self._failed_verification_note()
+                        + (f" {self._near_miss}" if self._near_miss else "")
                     ),
                     details=MappingProxyType({"unverified_files": tuple(unverified)}),
                 )
@@ -515,10 +544,13 @@ class ExecutionGate:
         self.underfinish_rejects += 1
         parts: list[str] = []
         if active:
-            parts.append("in_progress tasks remaining: " + ", ".join(f"#{t.id} {t.subject}" for t in active))
+            parts.append("in_progress tasks remaining: "
+                         + ", ".join(f"#{t.id} {t.subject} [{t.owner}]" for t in active))
         if unverified:
             parts.append("modified files without post-edit passing verification: " + ", ".join(unverified)
                          + self._failed_verification_note())
+            if self._near_miss:
+                parts.append(self._near_miss)
         return GateDecision(
             False,
             "turn_end",

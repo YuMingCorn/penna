@@ -651,6 +651,8 @@ class StreamingToolExecutor:
                     exec_gate.record_verification(c.name, cmd, exit_code, summary=result.content[:200])
                 elif not result.is_error and is_bash_file_mutation(cmd):
                     exec_gate.record_file_edit("<bash-edit>")
+                else:
+                    exec_gate.note_unrecognized_bash(cmd)
         if (asked := self.registry.get(c.name)) is not None and asked.needs_user and not result.is_error:
             self.breaker.forget_denials()
         async for e in self._post(c):
