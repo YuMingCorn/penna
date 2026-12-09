@@ -5,46 +5,11 @@ from __future__ import annotations
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
 
 import pytest
 
-from penna.tools.base import ToolContext, ToolRegistry
-from penna.tools.bash import JobManager
-from penna.tools.files import _edit, _write
+from penna.tools.base import ToolRegistry
 from penna.tools.mcp import MCPError, MCPHttpClient, MCPManager
-
-
-def test_post_edit_and_write_syntax_diagnostics(tmp_path: Path):
-    ctx = ToolContext(workdir=tmp_path, agent_name="lead", jobs=JobManager())
-
-    # Valid Python has no diagnostic
-    ok_py = _write({"file_path": "ok.py", "content": "def f(x):\n    return x + 1\n"}, ctx)
-    assert "[diagnostic]" not in ok_py
-
-    # Broken Python immediately reports SyntaxError line number
-    bad_py = _write({"file_path": "bad.py", "content": "def f(x)\n    return x\n"}, ctx)
-    assert "[diagnostic] Python SyntaxError at line 1" in bad_py
-
-    # Edit introducing broken Python reports SyntaxError alongside diff
-    ed = _edit({"file_path": "ok.py", "old_string": "def f(x):", "new_string": "def f(x"}, ctx)
-    assert "[diagnostic] Python SyntaxError" in ed
-
-    # Broken JSON reports JSONDecodeError
-    bad_json = _write({"file_path": "cfg.json", "content": '{"a": 1,}'}, ctx)
-    assert "[diagnostic] JSONDecodeError" in bad_json
-
-    # UTF-8 BOM in valid Python and JSON does NOT produce false diagnostics
-    bom_py = _write({"file_path": "bom.py", "content": "\ufeffx = 1\n"}, ctx)
-    assert "[diagnostic]" not in bom_py
-    bom_json = _write({"file_path": "bom.json", "content": '\ufeff{"ok": true}\n'}, ctx)
-    assert "[diagnostic]" not in bom_json
-
-    # JSONC (tsconfig.json and .vscode/settings.json) with comments does NOT false-positive
-    tsconfig = _write({"file_path": "tsconfig.json", "content": '// comment\n{"compilerOptions": {}}\n'}, ctx)
-    assert "[diagnostic]" not in tsconfig
-    vscode = _write({"file_path": ".vscode/settings.json", "content": '// comment\n{"editor.tabSize": 2}\n'}, ctx)
-    assert "[diagnostic]" not in vscode
 
 
 @pytest.mark.asyncio

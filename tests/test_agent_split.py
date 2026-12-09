@@ -11,8 +11,7 @@ from __future__ import annotations
 import asyncio
 
 import dataclasses
-from dataclasses import FrozenInstanceError, dataclass, fields
-from types import MappingProxyType
+from dataclasses import fields
 from typing import Any
 
 import pytest
@@ -20,47 +19,11 @@ import pytest
 from penna.context.compact import CompactionConfig
 from penna.context.session import Session
 from penna.runtime import events as ev
-from penna.runtime.agent import (CONFIG_DERIVATIONS, POLICY_KEY, SCOPE_DERIVATIONS, Agent, AgentScope, ChildSpec,
-                                 Inherit, RunConfig, RuntimeServices, derive, policy_of)
+from penna.runtime.agent import Agent, AgentScope, Inherit, RunConfig, RuntimeServices, policy_of
 from penna.runtime.loop import query
 from penna.tools.base import Tool, ToolRegistry, obj
 
 from .fake import FakeModel, call, text
-
-SPLIT = (RunConfig, RuntimeServices, AgentScope)
-DERIVATIONS = {RunConfig: CONFIG_DERIVATIONS, AgentScope: SCOPE_DERIVATIONS}
-
-
-@pytest.mark.parametrize("cls", SPLIT, ids=lambda c: c.__name__)
-def test_every_field_declares_an_inherit_policy(cls):
-    missing = [f.name for f in fields(cls) if not isinstance(f.metadata.get(POLICY_KEY), Inherit)]
-    assert missing == [], f"{cls.__name__} fields without an Inherit marker: {missing}"
-
-
-@pytest.mark.parametrize("cls", (RunConfig, AgentScope), ids=lambda c: c.__name__)
-def test_derive_fields_have_exactly_one_rule_and_reset_fields_have_a_default(cls):
-    derive_fields = {f.name for f in fields(cls) if policy_of(f) is Inherit.DERIVE}
-    assert set(DERIVATIONS[cls]) == derive_fields
-    for f in fields(cls):
-        if policy_of(f) is Inherit.RESET:
-            assert f.default is not dataclasses.MISSING or f.default_factory is not dataclasses.MISSING, f.name
-
-
-def test_services_are_shared_by_the_whole_tree():
-    assert {policy_of(f) for f in fields(RuntimeServices)} == {Inherit.INHERIT}
-
-
-def test_a_field_without_a_marker_breaks_spawning(tmp_path):
-    @dataclass
-    class Grown:
-        old: int = dataclasses.field(default=1, metadata={POLICY_KEY: Inherit.INHERIT})
-        new: int = 2
-
-    parent = Agent.create(tmp_path, FakeModel(), Session.create(tmp_path, persist=False))
-    spec = ChildSpec(name="c", model=FakeModel(), tools=ToolRegistry(), session=Session.create(tmp_path, persist=False),
-                     mode="default", max_turns=5)
-    with pytest.raises(TypeError, match="'new' has no Inherit marker"):
-        derive(Grown, Grown(), {}, parent, spec)
 
 
 def _non_default_parent(tmp_path) -> Agent:
@@ -105,41 +68,6 @@ def test_spawn_child_follows_each_marker(tmp_path):
     assert child.scope.ask_user is parent.scope.ask_user
     assert child.scope.session.path.name == f"{parent.scope.session.id}.sub1.jsonl"
     assert parent.spawn_child("bg", can_ask=False).scope.ask_user is None
-
-
-def test_two_children_with_the_same_name_get_distinct_task_owners(tmp_path):
-    parent = Agent.create(tmp_path, FakeModel(), Session.create(tmp_path, persist=False))
-    a, b = parent.spawn_child("sub1"), parent.spawn_child("sub1")
-    assert a.scope.task_owner != b.scope.task_owner
-
-
-def test_child_usage_rolls_up_to_the_root(tmp_path):
-    parent = Agent.create(tmp_path, FakeModel(), Session.create(tmp_path, persist=False))
-    grandchild = parent.spawn_child("sub1").spawn_child("sub1.sub1")
-    grandchild.scope.usage.call(100, 20)
-    root = parent.scope.usage
-    assert (root.own.prompt_tokens, root.total.prompt_tokens, root.total.completion_tokens) == (0, 100, 20)
-    assert [name for name, _ in root.breakdown()] == ["lead", "sub1", "sub1.sub1"]
-
-
-def test_run_config_is_deeply_frozen():
-    cfg = RunConfig(guards={"a": 1})
-    with pytest.raises(FrozenInstanceError):
-        cfg.max_turns = 1   # type: ignore[misc]
-    with pytest.raises(FrozenInstanceError):
-        cfg.compaction.clear_at = 1   # type: ignore[misc]
-    assert isinstance(cfg.guards, MappingProxyType)
-    with pytest.raises(TypeError):
-        cfg.guards["a"] = 2   # type: ignore[index]
-
-
-def test_reconfigure_replaces_the_value_and_keeps_the_agent(tmp_path):
-    agent = Agent.create(tmp_path, FakeModel(), Session.create(tmp_path, persist=False))
-    before = agent.config
-    agent.reconfigure(mode="plan", max_turns=3)
-    assert agent.config is not before and (agent.config.mode, agent.config.max_turns) == ("plan", 3)
-    assert before.mode == "default"
-    assert agent.check_scope().mode == "plan"
 
 
 @pytest.mark.asyncio

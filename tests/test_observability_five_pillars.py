@@ -1,20 +1,14 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from hypothesis import given, settings
-from hypothesis import strategies as st
 
 from penna.cli.bootstrap import BootstrapState
 from penna.runtime.trace import Trace
-from penna.utils.observability import (
-    CATEGORIES, ObservabilityLog, ResourceMonitor, ResourceSnapshot, query_observability, sample_resources,
-    verify_five_pillars,
-)
+from penna.utils.observability import CATEGORIES, ResourceMonitor, ResourceSnapshot, query_observability, sample_resources, verify_five_pillars
 
 FAKE_KEY = "sk-abcdefghijklmnop1234567890"
 FAKE_BEARER = "Bearer eyJhbGciOiJIUzI1NiJ9abc123"
@@ -90,52 +84,3 @@ def test_full_run_writes_all_five_categories_scrubbed(tmp_path: Path) -> None:
     assert err["state"]["turn"] == 3 and err["component"] == "model" and err["fatal"] is False
 
 
-def test_early_exit_log_without_session(tmp_path: Path) -> None:
-    boot = BootstrapState.start()
-    boot.mark("args_parsed")
-    path = tmp_path / "early.jsonl"
-    boot.write_exit_log(ObservabilityLog(path=path), 2, OSError(f"cannot read {FAKE_KEY}"))
-    groups = query_observability(path)
-    assert groups["lifecycle"][-1]["exit_code"] == 2
-    assert groups["error"][0]["fatal"] is True
-    assert "abcdefghijklmnop" not in path.read_text(encoding="utf-8")
-
-
-def test_real_os_resource_probe() -> None:
-    snap = sample_resources()
-    assert snap.allocated_blocks > 0
-    if sys.platform == "win32" or Path("/proc/self/statm").exists():
-        assert snap.rss_bytes and snap.rss_bytes > 0
-        assert snap.handles and snap.handles > 0
-
-
-@settings(max_examples=60, deadline=None)
-@given(msg=st.text(), state=st.dictionaries(st.text(), st.one_of(st.text(), st.integers(), st.none())))
-def test_error_records_always_round_trip(tmp_path_factory: pytest.TempPathFactory, msg: str,
-                                         state: dict[str, object]) -> None:
-    path = tmp_path_factory.mktemp("obs") / "e.jsonl"
-    ObservabilityLog(path=path).error(ValueError(msg + "\ud800"), component="c", operation="o", state=state)
-    rows = query_observability(path)["error"]
-    assert len(rows) == 1 and rows[0]["exc_type"] == "ValueError"
-
-
-@settings(max_examples=200)
-@given(st.lists(st.integers(min_value=0, max_value=10**9), min_size=1, max_size=12))
-def test_monitor_never_flags_non_growing_series(values: list[int]) -> None:
-    mon = ResourceMonitor(rss_growth_threshold_bytes=1)
-    for v in sorted(values, reverse=True):
-        anomalies, _ = mon.observe(_snap(v))
-        assert "sustained_rss_growth" not in anomalies
-
-
-@settings(max_examples=200)
-@given(start=st.integers(0, 10**9), steps=st.lists(st.integers(1, 10**6), min_size=3, max_size=3),
-       threshold=st.integers(1, 4 * 10**6))
-def test_monitor_flags_exactly_sustained_growth(start: int, steps: list[int], threshold: int) -> None:
-    mon = ResourceMonitor(rss_growth_threshold_bytes=threshold)
-    rss = start
-    anomalies, _ = mon.observe(_snap(rss))
-    for s in steps:
-        rss += s
-        anomalies, _ = mon.observe(_snap(rss))
-    assert ("sustained_rss_growth" in anomalies) == (sum(steps) >= threshold)

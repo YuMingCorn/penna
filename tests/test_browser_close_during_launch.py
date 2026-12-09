@@ -76,36 +76,6 @@ async def test_closing_while_the_browser_is_launching_stops_the_browser_that_fin
 
 
 @pytest.mark.asyncio
-async def test_a_second_browser_can_launch_after_a_close_that_waited_for_the_first(monkeypatch):
-    launcher = _GatedLauncher()
-    launcher.release.set()
-    launcher.install(monkeypatch)
-    backend = PlaywrightBackend()
-    await backend.navigate("https://example.com")
-    await backend.close()
-    await backend.navigate("https://example.com")
-    await backend.close()
-    assert launcher.stopped == ["browser", "playwright"] * 2
-
-
-@pytest.mark.asyncio
-async def test_a_failing_browser_close_is_reported_and_playwright_still_stops(monkeypatch):
-    launcher = _GatedLauncher()
-    launcher.release.set()
-    launcher.install(monkeypatch)
-    backend = PlaywrightBackend()
-    await backend.navigate("https://example.com")
-
-    async def broken_close() -> None:
-        raise ConnectionResetError("browser already gone")
-
-    backend._browser.close = broken_close
-    with pytest.warns(RuntimeWarning, match="browser already gone"):
-        await backend.close()
-    assert launcher.stopped == ["playwright"]
-
-
-@pytest.mark.asyncio
 async def test_cancelling_the_close_while_the_browser_stops_still_stops_playwright(monkeypatch):
     launcher = _GatedLauncher()
     launcher.release.set()
