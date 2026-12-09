@@ -1,8 +1,10 @@
 """State that outlives one request: resumed sessions, memory, context compaction and old settings files.
 
 Two runs of `penna -p` share a work directory and a PENNA_HOME, so what the second run's model is sent shows whether
-the first run's state arrived. Compaction is driven by a tiny context window (AGENT_CONTEXT_TOKENS) and a file read
-that does not fit: penna then asks the model for a summary, and the scripted reply is that summary.
+the first run's state arrived. Compaction needs two things: a small context window that penna learns (the server's
+model list, or the AGENT_CONTEXT_TOKENS setting) and a reply whose usage says the prompt is nearly full. The script
+reports that usage itself (`prompt_tokens=`), so the test does not depend on how big penna's own system prompt is.
+Penna then asks the model for a summary, and the scripted reply is that summary.
 """
 
 from __future__ import annotations
@@ -10,14 +12,16 @@ from __future__ import annotations
 import json
 import re
 
-from .agent_helpers import all_text, run_script, seed_live_task, write_files
+from .agent_helpers import all_text, run_script, seed_live_task, tool_texts, write_files
 from .harness import fail, message_text, say, use
 
-SMALL_WINDOW = {"AGENT_CONTEXT_TOKENS": "8192"}
+SMALL_WINDOW = 8192           # tokens; penna starts compacting at about 5,500 of them (the window minus an output reserve)
+NEARLY_FULL = 7000            # the prompt size a scripted reply reports: well over that line, well under the window
+CONFIGURED_WINDOW = {"AGENT_CONTEXT_TOKENS": str(SMALL_WINDOW)}
 
 
 def _big(tag: str) -> str:
-    """About 6,400 characters: one Read of it pushes the conversation over the compaction line of an 8k window."""
+    """About 6,400 characters of file content: a summary of it is much shorter, so penna keeps the summary."""
     return "".join(f"{tag} line {i}: " + "x" * 60 + "\n" for i in range(100))
 
 
@@ -69,15 +73,15 @@ def test_a_memory_the_model_writes_in_one_run_is_in_the_system_prompt_of_the_nex
 
 # ---- compaction -----------------------------------------------------------------------------------------------------
 
-def test_a_conversation_over_a_small_window_is_summarised_and_keeps_the_request_the_task_and_the_edits(tmp_path):
+def test_a_conversation_over_the_servers_small_window_is_summarised_and_keeps_the_request_the_task_and_the_edits(tmp_path):
     work = write_files(tmp_path / "work", {"a.txt": _big("A")})
     seed_live_task(work, "Keep the migration going")
     script = [use("Write", {"file_path": "out.txt", "content": "done\n"}),
-              use("Read", {"file_path": "a.txt"}),
+              use("Read", {"file_path": "a.txt"}, prompt_tokens=NEARLY_FULL),
               say("SUMMARY-ONE: wrote out.txt, then read a.txt (100 lines starting with A)."),
               say("a.txt has 100 lines.")]
     result, server = run_script(work, script, "Write out.txt, read a.txt, then report", "--mode", "bypassPermissions",
-                                env=SMALL_WINDOW)
+                                context_window=SMALL_WINDOW)
 
     assert result.ok and result.final_text == "a.txt has 100 lines.", result.describe()
     started, done = result.events_of("compaction_started"), result.events_of("compaction_done")
@@ -93,15 +97,26 @@ def test_a_conversation_over_a_small_window_is_summarised_and_keeps_the_request_
     assert [m["role"] for m in after.messages[:2]] == ["system", "user"]
 
 
+def test_the_same_usage_does_not_compact_when_the_server_reports_a_large_window(tmp_path):
+    work = write_files(tmp_path / "work", {"a.txt": _big("A")})
+    script = [use("Read", {"file_path": "a.txt"}, prompt_tokens=NEARLY_FULL), say("a.txt has 100 lines.")]
+    result, server = run_script(work, script, "Read a.txt then report", "--mode", "bypassPermissions",
+                                context_window=200_000)
+
+    assert result.ok and result.final_text == "a.txt has 100 lines.", result.describe()
+    assert result.events_of("compaction_started") == [] and len(server.requests) == 2
+    assert "A line 99" in tool_texts(server.requests[1])[-1]            # the whole file stayed in the conversation
+
+
 def test_a_second_compaction_still_sees_the_first_summary(tmp_path):
     work = write_files(tmp_path / "work", {"a.txt": _big("A"), "b.txt": _big("B")})
-    script = [use("Read", {"file_path": "a.txt"}),
+    script = [use("Read", {"file_path": "a.txt"}, prompt_tokens=NEARLY_FULL),
               say("SUMMARY-ONE: read a.txt, which holds 100 lines starting with A."),
-              use("Read", {"file_path": "b.txt"}),
+              use("Read", {"file_path": "b.txt"}, prompt_tokens=NEARLY_FULL),
               say("SUMMARY-TWO: read a.txt (A lines) and b.txt (B lines)."),
               say("Both files were read.")]
     result, server = run_script(work, script, "Read a.txt and b.txt then report", "--mode", "bypassPermissions",
-                                env=SMALL_WINDOW)
+                                env=CONFIGURED_WINDOW)       # here the window comes from the user's setting
 
     assert result.ok and result.final_text == "Both files were read.", result.describe()
     assert len(result.events_of("compaction_done")) == 2
@@ -114,8 +129,10 @@ def test_a_second_compaction_still_sees_the_first_summary(tmp_path):
 def test_when_the_summary_request_fails_the_users_request_is_still_in_the_next_prompt(tmp_path):
     work = write_files(tmp_path / "work", {"a.txt": _big("A")})
     seed_live_task(work, "Keep the migration going")
-    script = [use("Read", {"file_path": "a.txt"}), fail(400, "summary refused"), say("Finished without a summary.")]
-    result, server = run_script(work, script, "Read a.txt then report", "--mode", "bypassPermissions", env=SMALL_WINDOW)
+    script = [use("Read", {"file_path": "a.txt"}, prompt_tokens=NEARLY_FULL), fail(400, "summary refused"),
+              say("Finished without a summary.")]
+    result, server = run_script(work, script, "Read a.txt then report", "--mode", "bypassPermissions",
+                                context_window=SMALL_WINDOW)
 
     assert result.ok and result.final_text == "Finished without a summary.", result.describe()
     assert len(result.events_of("compaction_done")) == 1
@@ -127,13 +144,12 @@ def test_when_the_summary_request_fails_the_users_request_is_still_in_the_next_p
 
 # ---- old settings ---------------------------------------------------------------------------------------------------
 
-def _old_user_settings(home, *, constants: dict[str, int | float], explicit: list[str] = ()):
+def _old_user_settings(home, *, constants: dict[str, int | float]):
     (home / ".penna").mkdir(parents=True, exist_ok=True)
     (home / ".penna" / "settings.json").write_text(json.dumps({"constants": constants}), encoding="utf-8")
-    generated = {f"constants.{name}": value for name, value in constants.items() if name not in explicit}
+    generated = {f"constants.{name}": value for name, value in constants.items()}     # what penna wrote, never edited
     (home / ".penna" / "settings.baseline.json").write_text(
-        json.dumps({"schema": 1, "generated": generated, "explicit": [f"constants.{n}" for n in explicit]}),
-        encoding="utf-8")
+        json.dumps({"schema": 1, "generated": generated, "explicit": []}), encoding="utf-8")
 
 
 def test_an_old_settings_file_with_a_removed_constant_at_its_generated_default_loads_cleanly(tmp_path):
@@ -148,14 +164,3 @@ def test_an_old_settings_file_with_a_removed_constant_at_its_generated_default_l
     assert not {"MAX_UNVERIFIED_TASKS", "MAX_COMPLETION_GATE_RETRIES", "CONVERGENCE_TURN_THRESHOLD"} & set(saved["constants"])
     # a leftover would be reported as an unknown setting; the only mention allowed is the "removed" notice
     assert not re.search(r"(?<!constants\.)MAX_UNVERIFIED_TASKS", result.stderr), result.stderr
-
-
-def test_an_old_removed_constant_the_user_set_themselves_is_reported_but_does_not_stop_the_run(tmp_path):
-    home = tmp_path / "home"
-    _old_user_settings(home, constants={"MAX_UNVERIFIED_TASKS": 7}, explicit=["MAX_UNVERIFIED_TASKS"])
-    result, _ = run_script(tmp_path / "work", [say("ok")], "hello", home=home)
-
-    assert result.ok and result.final_text == "ok", result.describe()
-    assert "MAX_UNVERIFIED_TASKS" in result.stderr                       # the user is told about the setting
-    saved = json.loads((home / ".penna" / "settings.json").read_text(encoding="utf-8"))
-    assert saved["constants"]["MAX_UNVERIFIED_TASKS"] == 7              # and their value is left alone

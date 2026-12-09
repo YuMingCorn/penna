@@ -35,7 +35,7 @@ def project_settings(work: Path, data: dict[str, Any]) -> Path:
 
 
 def py_command(script: str, *args: str) -> str:
-    """A shell command that runs `script` with the Python that runs the tests (same text works in bash, cmd, PowerShell)."""
+    """A shell command that runs `script` with the Python that runs the tests (for the bash or cmd shell penna picks)."""
     return " ".join([f'"{Path(sys.executable).as_posix()}"', script, *args])
 
 
@@ -59,10 +59,11 @@ def read_task(work: Path, task_id: str = "1") -> dict[str, Any]:
 
 
 def run_script(work: Path, script: list[Turn], prompt: str, *args: str, strict: bool = True,
-               **kwargs: Any) -> tuple[Result, ScriptedModelServer]:
+               context_window: int | None = None, **kwargs: Any) -> tuple[Result, ScriptedModelServer]:
     """Run penna once against `script`. With `strict`, leaving the run fails when penna asked for more or fewer
-    model replies than scripted (so an unexpected extra model call, such as a retry or a held-back answer, is a failure)."""
-    with ScriptedModelServer(script, strict=strict) as server:
+    model replies than scripted (so an unexpected extra model call, such as a retry or a held-back answer, is a failure).
+    `context_window` is the context size the server tells penna in its model list (like vLLM's `max_model_len`)."""
+    with ScriptedModelServer(script, strict=strict, context_window=context_window) as server:
         result = run_penna(work, server, prompt, *args, **kwargs)
     return result, server
 

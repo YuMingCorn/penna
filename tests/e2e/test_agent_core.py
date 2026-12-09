@@ -101,6 +101,25 @@ def test_loop_guard_stops_trace_c_spin_of_bash_and_taskupdate_completed_to_compl
     assert len(server.requests) < 20
 
 
+@pytest.mark.xfail(strict=True, reason="Q12: loop guard window reset by mutating tools (an Edit drops every earlier "
+                                       "call on its path, so an edit/revert cycle never repeats three times)")
+def test_loop_guard_stops_a_model_that_flips_an_edit_back_and_forth_and_rereads_the_file(tmp_path):
+    """alpha->beta, Read, beta->alpha, Read, ... every call differs from its neighbour, the whole cycle repeats."""
+    work = write_files(tmp_path / "work", {"a.txt": "alpha\n"})
+    script = []
+    for _ in range(8):
+        script += [use("Edit", {"file_path": "a.txt", "old_string": "alpha", "new_string": "beta"}),
+                   use("Read", {"file_path": "a.txt"}),
+                   use("Edit", {"file_path": "a.txt", "old_string": "beta", "new_string": "alpha"}),
+                   use("Read", {"file_path": "a.txt"})]
+    script.append(say("done"))
+    result, server = run_script(work, script, "get a.txt right", "--mode", "acceptEdits", strict=False)
+
+    blocked = [r for r in result.events_of("tool_result") if "[loop_guard]" in r["content"]]
+    assert blocked, f"{len(server.requests)} model turns ran and no repeat was blocked"
+    assert len(server.requests) < 25
+
+
 # ---- real tools on a fixture repo ----------------------------------------------------------------------------------
 
 def test_glob_grep_edit_and_read_work_on_a_small_repo_and_each_result_reaches_the_model(tmp_path):

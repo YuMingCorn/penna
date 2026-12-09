@@ -58,15 +58,20 @@ class Turn:
     """One model reply: optional reasoning, optional text, optional tool calls. No tool calls means the turn ends.
 
     `status` other than 200 makes the server answer that HTTP error instead (see `fail`); the request still uses up
-    this turn, so a retry by penna takes the next one."""
+    this turn, so a retry by penna takes the next one.
+
+    `prompt_tokens` (when above 0) is what the server reports as the size of the prompt in its usage chunk, whatever
+    the request really weighs. Penna decides to compact from this number, so a script can fill a small context
+    window with one turn."""
     text: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
     reasoning: str = ""
     status: int = 200
+    prompt_tokens: int = 0
 
 
-def say(text: str) -> Turn:
-    return Turn(text=text)
+def say(text: str, *, prompt_tokens: int = 0) -> Turn:
+    return Turn(text=text, prompt_tokens=prompt_tokens)
 
 
 def fail(status: int = 500, message: str = "scripted server error") -> Turn:
@@ -74,8 +79,8 @@ def fail(status: int = 500, message: str = "scripted server error") -> Turn:
     return Turn(text=message, status=status)
 
 
-def use(name: str, arguments: dict[str, Any] | str, *, text: str = "", id: str = "") -> Turn:
-    return Turn(text=text, tool_calls=(ToolCall(name, arguments, id),))
+def use(name: str, arguments: dict[str, Any] | str, *, text: str = "", id: str = "", prompt_tokens: int = 0) -> Turn:
+    return Turn(text=text, tool_calls=(ToolCall(name, arguments, id),), prompt_tokens=prompt_tokens)
 
 
 def use_many(*calls: ToolCall, text: str = "") -> Turn:
@@ -143,7 +148,10 @@ class _Handler(BaseHTTPRequestHandler):
         owner = self.server.owner
         owner._add_probe(self._record(None))
         if self.path.rstrip("/") == "/v1/models":
-            self._json(200, {"object": "list", "data": [{"id": owner.model, "object": "model"}]})
+            entry: dict[str, Any] = {"id": owner.model, "object": "model"}
+            if owner.context_window:
+                entry["max_model_len"] = owner.context_window
+            self._json(200, {"object": "list", "data": [entry]})
         else:
             self._json(404, {"error": {"message": "not found"}})
 
@@ -190,9 +198,11 @@ class _HTTPServer(ThreadingHTTPServer):
 class ScriptedModelServer:
     """OpenAI-compatible chat server that replays a script, one `Turn` per chat request, and records every request."""
 
-    def __init__(self, script: Sequence[Turn], *, model: str = MODEL, strict: bool = True) -> None:
+    def __init__(self, script: Sequence[Turn], *, model: str = MODEL, strict: bool = True,
+                 context_window: int | None = None) -> None:
         self.script = list(script)
         self.model = model
+        self.context_window = context_window         # told to penna in the model list (vLLM's `max_model_len`)
         self.strict = strict                         # strict: leaving the `with` block checks the whole script ran
         self.requests: list[RecordedRequest] = []    # chat completion requests, in arrival order
         self.probes: list[RecordedRequest] = []      # everything else (GET /v1/models, ...)
@@ -279,7 +289,7 @@ class ScriptedModelServer:
             out.append(choice({"tool_calls": [head]}))
             out.append(choice({"tool_calls": [{"index": index, "function": {"arguments": raw[half:]}}]}))
         out.append(choice({}, "tool_calls" if turn.tool_calls else "stop"))
-        prompt_tokens = max(1, len(json.dumps(request.body or {}, ensure_ascii=False)) // 4)
+        prompt_tokens = turn.prompt_tokens or max(1, len(json.dumps(request.body or {}, ensure_ascii=False)) // 4)
         completion_tokens = max(1, (len(turn.text) + sum(len(str(c.arguments)) for c in turn.tool_calls)) // 4)
         out.append({**base, "choices": [], "usage": {"prompt_tokens": prompt_tokens,
                                                      "completion_tokens": completion_tokens,
