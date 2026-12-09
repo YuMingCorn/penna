@@ -71,6 +71,8 @@ def explain_model_error(e: Exception, base_url: str = "") -> str:
 
 
 _RATE_LIMIT_BACKOFF = (4.0, 8.0, 16.0, 30.0)
+_CONNECT_BACKOFF_FIRST_S = 0.5   # connection errors: waits 0.5, 1, 2, 4, 8, 8, ... s, until MODEL_CONNECT_RETRY_BUDGET_S is spent
+_CONNECT_BACKOFF_CAP_S = 8.0
 _TRANSIENT_STATUS = frozenset({408, 409, 500, 502, 503, 504})
 
 
@@ -588,12 +590,27 @@ class OpenAIModel:
                 self.name = self.fallback_model
         return self.name
 
+    # None: the MODEL_CONNECT_RETRY_BUDGET_S default. The pool sets 0 on nodes that have a fallback: it switches node at once.
+    connect_retry_budget_s: float | None = None
+
     async def _open_stream(self, body: dict[str, Any], path: str = "chat/completions") -> httpx.Response:
         url = self._url(path)
-        rate_limited = transient = 0
+        rate_limited = transient = connect_failures = 0
+        connect_waited = 0.0
         while True:
             try:
                 resp = await self.http.send(self.http.build_request("POST", url, json=body), stream=True)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                # a server that is restarting or a network that blinked: keep trying with a capped, doubling wait
+                wait = min(_CONNECT_BACKOFF_FIRST_S * 2 ** connect_failures, _CONNECT_BACKOFF_CAP_S)
+                budget = (float_constant("MODEL_CONNECT_RETRY_BUDGET_S") if self.connect_retry_budget_s is None
+                          else self.connect_retry_budget_s)
+                if connect_waited + wait > budget:
+                    raise
+                connect_failures += 1
+                connect_waited += wait
+                await asyncio.sleep(wait)
+                continue
             except httpx.TransportError:
                 if transient >= int_constant("MODEL_TRANSIENT_RETRIES"):
                     raise
