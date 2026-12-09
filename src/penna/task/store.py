@@ -144,12 +144,17 @@ class Task:
                 if statuses is not None:
                     return statuses.get(b, "missing")
                 return store._status(b) if store is not None else "?"
-            open_ = [b for b in self.blockedBy if status_of(b) != "completed"]
+            open_ = [b for b in self.blockedBy if status_of(b) not in TERMINAL_STATUSES]
             if open_ and self.status == "pending":
                 blocked = f"  (blocked by #{', #'.join(open_)})"
         owner = f"  [{self.owner}]" if self.owner else ""
         iso = "  {worktree}" if self.isolation == "worktree" else ""
         return f"{ICON.get(self.status, '?')} #{self.id} {self.subject}{owner}{iso}{blocked}"
+
+
+def _open_blockers(blocked_by: list[str], tasks: dict[str, Task]) -> list[str]:
+    """還沒結束的前置任務 id：任務不存在，或狀態不是 completed／cancelled（取消的前置不會再完成，不該永遠擋住後面的任務）。"""
+    return [b for b in blocked_by if b not in tasks or tasks[b].status not in TERMINAL_STATUSES]
 
 
 @dataclass
@@ -286,7 +291,7 @@ class TaskStore:
                 self._check_graph(task_id, new_blocked, tasks)
                 effective_status = status if status is not None else old
                 if effective_status == "in_progress":
-                    open_ = [b for b in new_blocked if tasks.get(b) is None or tasks[b].status != "completed"]
+                    open_ = _open_blockers(new_blocked, tasks)
                     if open_:
                         raise TaskError(f"任務 #{task_id} 正在進行中，不能加入未完成的前置 #{', #'.join(open_)}")
                 t.blockedBy = new_blocked
@@ -303,14 +308,18 @@ class TaskStore:
                 t.owner = owner
             if status is not None:
                 check_transition(task_id, old, status)
-                if status != "completed" and old == "completed":
+                if old in TERMINAL_STATUSES and status != old:
                     active_deps = [o.id for o in tasks.values() if task_id in o.blockedBy and o.status == "in_progress"]
                     if active_deps:
                         raise TaskError(f"任務 #{task_id} 無法改為 {status}，因為 #{', #'.join(active_deps)} 正在進行中")
                 if status == "in_progress" and old == "in_progress" and t.owner and t.owner != agent and owner is None:
                     t.owner = agent
+                if status == "completed" and old != "completed":
+                    open_ = _open_blockers(t.blockedBy, tasks)
+                    if open_:
+                        raise TaskError(f"任務 #{task_id} 還被 #{', #'.join(open_)} 擋住，不能完成")
                 if status == "in_progress" and old != "in_progress":
-                    open_ = [b for b in t.blockedBy if tasks.get(b) is None or tasks[b].status != "completed"]
+                    open_ = _open_blockers(t.blockedBy, tasks)
                     if open_:
                         raise TaskError(f"任務 #{task_id} 還被 #{', #'.join(open_)} 擋住，不能開始")
                     if t.owner and t.owner != agent and owner is None:

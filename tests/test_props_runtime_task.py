@@ -137,6 +137,8 @@ class TaskStoreModel:
                 should_fail |= any(tid in o["blocked"] and o["status"] == "in_progress" for o in self.tasks.values())
             if status == "completed" and task["status"] == "in_progress":   # a live owner's task is closed by its owner
                 should_fail |= bool(task["owner"]) and task["owner"] != agent
+            if status == "completed" and task["status"] != "completed":   # an open blocker keeps a task from completing
+                should_fail |= any(self.tasks.get(b, {}).get("status") != "completed" for b in task["blocked"])
             if status == "in_progress":
                 if task["status"] == "in_progress":
                     should_fail |= bool(task["owner"]) and task["owner"] != agent

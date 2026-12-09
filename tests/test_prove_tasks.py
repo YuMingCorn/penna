@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 import penna.task.store as store_module
-from penna.task.store import STATUSES, Task, TaskError, TaskStore
+from penna.task.store import STATUSES, TERMINAL_STATUSES, Task, TaskError, TaskStore
 
 MAX_DEPTH = 5
 MAX_TASKS = 3
@@ -124,7 +124,7 @@ def state_violations(store: InMemoryTaskStore) -> list[str]:
             found.append("in_progress_has_an_owner")
         if t.id in t.blockedBy or any(b not in tasks for b in t.blockedBy):
             found.append("blockers_are_other_existing_tasks")
-        if t.status == "in_progress" and any(tasks[b].status != "completed" for b in t.blockedBy if b in tasks):
+        if t.status == "in_progress" and any(tasks[b].status not in TERMINAL_STATUSES for b in t.blockedBy if b in tasks):
             found.append("in_progress_has_no_open_blocker")
     if has_cycle(tasks):
         found.append("dependency_graph_is_acyclic")
