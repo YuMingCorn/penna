@@ -649,10 +649,10 @@ class StreamingToolExecutor:
                 exit_code = result.exit_code if not result.is_error else (result.exit_code or 1)
                 if c.name != "Bash" or is_verification_command(cmd):
                     exec_gate.record_verification(c.name, cmd, exit_code, summary=result.content[:200])
-                elif not result.is_error and is_bash_file_mutation(cmd):
-                    exec_gate.record_file_edit("<bash-edit>")
                 else:
-                    exec_gate.note_unrecognized_bash(cmd)
+                    if not result.is_error and is_bash_file_mutation(cmd):
+                        exec_gate.record_file_edit("<bash-edit>")
+                    exec_gate.note_unrecognized_bash(cmd)   # a piped test run (`| tee out`) is a mutation too
         if (asked := self.registry.get(c.name)) is not None and asked.needs_user and not result.is_error:
             self.breaker.forget_denials()
         async for e in self._post(c):

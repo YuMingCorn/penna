@@ -127,3 +127,19 @@ async def test_refusing_to_complete_a_task_also_explains_a_piped_test_run(tmp_pa
     results = [e for e in events if isinstance(e, ev.ToolResult)]
     assert results[4].is_error and "parser.py" in results[4].content and "last segment" in results[4].content
     assert not results[6].is_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["pytest -q | tee out.txt", "pytest -q > out.txt; tail out.txt"])
+async def test_a_test_run_that_also_writes_a_file_is_explained_too(tmp_path: Path, command: str) -> None:
+    model = FakeModel(
+        call("Bash", {"command": command}, "b1"),
+        text("done"),
+        call("Bash", {"command": "pytest -q"}, "b2"),
+        text("really done"),
+    )
+    agent = _agent(tmp_path, model)
+    events = await _run(agent)
+    feedback = str(model.requests[2][-1]["content"])
+    assert "<completion-gate-feedback>" in feedback and "judged by its last segment" in feedback
+    assert _done(events).final_text == "really done"
