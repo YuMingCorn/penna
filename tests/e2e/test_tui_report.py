@@ -45,10 +45,6 @@ def squeezed(term_rows: list[str]) -> str:
 
 # ---- item 1: the ↑ history counter ---------------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="item 1: with more than 100 prompts in the history the counter stays '100/100 history' "
-                          "(history.py count is capped at history_size and screen.py _history_tally ignores the "
-                          "position), also while ↑ walks through the entries")
 def test_history_counter_reflects_the_position_or_the_real_count_beyond_100_prompts(tmp_path):
     home = tmp_path / "home"
     seed_history(home, [f"old prompt {i:03d}" for i in range(150)])          # 150 submitted prompts, oldest first
@@ -61,6 +57,7 @@ def test_history_counter_reflects_the_position_or_the_real_count_beyond_100_prom
                                 f"↑ x{step} to show the {step}th newest prompt")
             browsing = history_tally(term)
 
+            assert browsing == "5/100 history", term.dump()                  # 5th newest of the 100 loaded
             assert at_rest != "100/100 history" or browsing != at_rest, (
                 f"150 prompts were submitted and ↑ moved 5 entries back, yet the counter shows {at_rest!r} at rest "
                 f"and {browsing!r} while browsing: it neither counts the real prompts nor shows the position")

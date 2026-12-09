@@ -1117,11 +1117,16 @@ class FullScreen:
         return []
 
     def _history_tally(self) -> str:
-        """分隔線右端的「12/100 history」；歷史沒有 count／limit（例如 InMemoryHistory）就不顯示。"""
-        history = self.input_area.buffer.history
-        count, limit = getattr(history, "count", None), getattr(history, "limit", None)
+        """分隔線右端：平常是「12/100 history」（筆數/上限），用 ↑ 瀏覽時是「3/12 history」（第幾新/筆數）；
+        歷史沒有 count／limit（例如 InMemoryHistory）就不顯示。"""
+        buf = self.input_area.buffer
+        count, limit = getattr(buf.history, "count", None), getattr(buf.history, "limit", None)
         if not isinstance(count, int) or not isinstance(limit, int):
             return ""
+        entries = len(buf._working_lines) - 1          # 最後一格是目前的草稿
+        back = entries - buf.working_index
+        if back > 0:
+            return f"{back:,}/{entries:,} history"
         return f"{count:,}/{limit:,} history"
 
     def _hint_fragments(self) -> Fragments:
