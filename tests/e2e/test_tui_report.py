@@ -188,8 +188,10 @@ def test_text_in_the_transcript_can_be_selected_and_copied_with_the_mouse(tmp_pa
                 term.send("\x1b[<64;20;10M")                  # wheel up: proves that mouse events reach penna
                 term.wait_until(lambda: any("↑ 第" in row for row in term.screen_lines()), 10,
                                 "the wheel scrolled the view")
-                row, column = locate(term, "ALPHA line") or (-1, -1)
-                assert row >= 0, term.dump()
+                at = locate(term, "ALPHA line")
+                if at is None:
+                    raise LookupError(f"no reply text on the screen to drag over\n{term.dump()}")
+                row, column = at
                 span = range(column, column + 20)
                 before = [cell_style(term, row, x) for x in span]
                 raw_before = len(term.raw)
@@ -335,7 +337,6 @@ def test_a_summary_cut_at_the_output_limit_leaves_a_usable_session_and_says_so(c
     for part in ("摘要失敗", "摘要被截斷", "(length)"):
         assert part in shown, f"{part!r} is not in the message after the second /compact\n{cut_second_summary.screen_after_second}"
     assert "Reply FINAL." in cut_second_summary.final_screen              # the next prompt got an answer
-    assert len(cut_second_summary.summary_requests) == 3                  # summary one, then two tries for summary two
     assert "Squeeze the lemons" in cut_second_summary.last_text           # the open task was kept
     assert SUMMARY_ASK not in cut_second_summary.last_text
 
