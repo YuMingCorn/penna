@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-from ..context.config import user_config_dir, user_env_path
+from ..context.config import penna_home, project_dir, user_config_dir, user_env_path
 from ..context.settings import RiskItem, clean_detail, load_settings
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
@@ -19,7 +19,8 @@ MODEL_ENDPOINT_ENV_KEYS = ("OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL", "
 HTTPX_TRUST_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR")
 ENDPOINT_ENV_KEYS = (*MODEL_ENDPOINT_ENV_KEYS, *HTTPX_TRUST_ENV_KEYS)
 RISK_LABELS = {"hook": "會自動執行的 hook 或檢查指令", "mcp": "會啟動的 MCP 伺服器", "endpoint": "改掉模型端點的設定",
-               "permission": "讓 penna 不經詢問就動手的 allow 規則，或 bypassPermissions、auto 權限模式"}
+               "permission": "讓 penna 不經詢問就動手的 allow 規則，或 bypassPermissions、auto 權限模式",
+               "agent": "專案的具名 agent 定義（自訂系統提示、工具與權限模式）"}
 
 
 class Trust(str, Enum):
@@ -105,7 +106,23 @@ def scan_workspace_risks(workdir: Path | str, *, home: Path | None = None,
     items = list(load_settings(root, home=home, restrict_project=True).skipped)
     if env_file := project_env_file(cwd):
         items.extend(_env_endpoint_items(env_file))
+    items.extend(_agent_def_items(root, home))
     return WorkspaceRiskSummary(root, tuple(items))
+
+
+def _agent_def_items(root: Path, home: Path | None) -> list[RiskItem]:
+    """專案的 .penna/agents/*.md 會改子 agent 的系統提示與權限，跟 hook 一樣要先信任。家目錄本身就是使用者層，不算。"""
+    folder = project_dir(root) / "agents"
+    try:
+        if folder.resolve() == (penna_home(home) / "agents").resolve():
+            return []
+        names = sorted(f.stem for f in folder.glob("*.md") if f.is_file())
+    except OSError:
+        return []
+    if not names:
+        return []
+    return [RiskItem("agent", clean_detail(f"{len(names)} 個：{', '.join(names[:5])}{' …' if len(names) > 5 else ''}"),
+                     str(folder))]
 
 
 @contextmanager

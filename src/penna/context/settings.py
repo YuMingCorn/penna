@@ -47,7 +47,7 @@ class ModelSettings:
 
 @dataclass(frozen=True)
 class RiskItem:
-    kind: Literal["mcp", "hook", "endpoint", "permission"]
+    kind: Literal["mcp", "hook", "endpoint", "permission", "agent"]
     detail: str
     source: str
 

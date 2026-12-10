@@ -462,3 +462,13 @@ def test_build_loads_agents_and_an_untrusted_folder_keeps_its_project_agents_out
     assert agent.services.agent_defs.names() == names
     assert agent.scope.tools.get("Agent").parameters["properties"]["subagent_type"]["enum"] == names
     assert ("尚未受信任" in console.file.getvalue()) is restricted
+
+
+def test_project_agent_files_make_the_folder_ask_for_trust(tmp_path):
+    from penna.permission.trust import scan_workspace_risks
+    home, work = tmp_path / "home", tmp_path / "repo"
+    home.mkdir(); (work / ".penna" / "agents").mkdir(parents=True)
+    assert scan_workspace_risks(work, home=home, cwd=work).items == ()
+    (work / ".penna" / "agents" / "reviewer.md").write_text("---\nname: reviewer\ndescription: x\n---\nbody\n", encoding="utf-8")
+    items = scan_workspace_risks(work, home=home, cwd=work).items
+    assert [(i.kind, "reviewer" in i.detail) for i in items] == [("agent", True)]
