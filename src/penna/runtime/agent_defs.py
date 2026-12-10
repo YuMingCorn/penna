@@ -170,7 +170,7 @@ def load_agent_defs(workdir: Path, home: Path | None = None, *, trusted: bool = 
             roots.append((proj_dir, "project"))
         elif files := _agent_files(proj_dir):
             defs.errors.append(f"{proj_dir}: 專案尚未受信任，{len(files)} 個 agent 定義已略過"
-                               "（信任這個資料夾後才會載入，見 /trust）")
+                               "（信任這個資料夾並重新啟動 penna 後才會載入，見 /trust）")
     for directory, source in roots:
         seen: set[str] = set()
         for md in _agent_files(directory):
