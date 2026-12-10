@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from ..runtime import events as ev
 from ..runtime.agent_registry import DONE, FAILED, STOPPED
-from .agent_defs import AgentDef, AgentDefs, definition_model_hint, resolve_agent_type
+from .agent_defs import (GENERAL, AgentDef, AgentDefs, announce_start, announce_stop, definition_model_hint,
+                         resolve_agent_type)
 from ..permission.engine import MODE_ORDER
 from ..permission.modes import MODES, never_asks, normalize_mode
 from ..task.runner import TaskLimitError
@@ -211,7 +212,8 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             return ToolOutput(f"Error: this request already started {scope.run.subagents_started} subagents "
                               f"(max_total_subagents {cfg.max_total_subagents}); do the remaining work yourself", True)
         name = f"{scope.name}.sub{next(counter)}" if scope.name != "lead" else f"sub{next(counter)}"
-        title = GENERAL_PURPOSE   # 畫面顯示 agent 類型（同 Claude Code）；name 只當內部 ID
+        agent_type = adef.name if adef is not None else GENERAL
+        title = agent_type   # 畫面與 hook 都用 agent 類型（同 Claude Code）；name 只當內部 ID
 
         node_hint = str(args.get("node") or args.get("tier") or "").strip()
         pool = parent.services.model_pool
@@ -249,6 +251,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                 state = "failed"
                 done = None
                 try:
+                    await announce_start(parent, tctx, agent_type, desc, prompt)
                     done = await _drive(child, prompt, None, None, observe)
                     state = "completed" if done is not None and done.stop_reason == "end_turn" else "failed"
                 except asyncio.CancelledError:
@@ -264,6 +267,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                 registry.note(name, f"■ 結束（{stop}）：{final[:300]}")
                 tctx.send(ev.SubagentFinished(name=name, title=title, stop_reason=stop, turns=turns, result_preview=final[:200],
                                               description=desc, background=True, stopped_jobs=list(stopped), **m))
+                await announce_stop(parent, tctx, agent_type, desc, stop, final)
                 text += "\n" + _footer(name, stop, turns, m)
                 if stop != "end_turn":
                     raise RuntimeError(text)
@@ -310,6 +314,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                 observe(e)
 
             try:
+                await announce_start(parent, tctx, agent_type, desc, prompt)
                 done = await _drive(child, prompt, tctx.can_use_tool, tctx.forward, on_event)
                 status = DONE if done is not None and done.stop_reason == "end_turn" else FAILED
             except asyncio.CancelledError:
@@ -326,6 +331,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         registry.note(name, f"■ 結束（{stop}）：{final[:300]}")
         tctx.send(ev.SubagentFinished(name=name, title=title, stop_reason=stop, turns=turns, result_preview=final[:200],
                                       description=desc, stopped_jobs=list(stopped), **m))
+        await announce_stop(parent, tctx, agent_type, desc, stop, final)
         return ToolOutput(f"{text}\n{_footer(name, stop, turns, m)}", stop != "end_turn")
 
     named = {"subagent_type": {"type": "string", "enum": defs.names(),

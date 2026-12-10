@@ -284,3 +284,117 @@ async def test_max_turns_in_the_definition_caps_the_child(tmp_path, dirs):
     ctx = agent_setup(tmp_path, model, load_agent_defs(work, home))
     await run_all(ctx)
     assert "finished: max_turns, 2 turns" in tool_result(ctx)
+
+
+# ---- subagent_start／subagent_stop hook ---------------------------------------------
+
+import asyncio
+
+from .runner_helpers import wait_task
+
+
+class Routed:
+    """依系統提示是否帶子 agent 契約，把請求交給父 agent 或子 agent 的腳本；子 agent 的腳本可以先等 gate。"""
+    name = "routed"
+
+    def __init__(self, lead, sub, gate=None):
+        self.lead, self.sub, self.gate = lead, sub, gate
+
+    async def stream(self, messages, tools):
+        is_sub = "subagent launched by another agent" in str(messages[0]["content"])
+        if is_sub and self.gate is not None:
+            await self.gate.wait()
+        async for e in (self.sub if is_sub else self.lead).stream(messages, tools):
+            yield e
+
+
+def record_hooks(ctx, **matchers):
+    seen: list[tuple[str, dict]] = []
+    for event in ("subagent_start", "subagent_stop"):
+        ctx.services.hooks.add(event, lambda payload, event=event: seen.append((event, payload)),
+                               matcher=matchers.get(event, ""), name=f"rec-{event}")
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_start_fires_before_the_child_runs_and_stop_after_with_the_named_agent_type(tmp_path, dirs):
+    work, home, proj, _ = dirs
+    write_agent(proj, "reviewer", desc="reviews diffs")
+    model = FakeModel(call("Agent", {"description": "check it", "prompt": "look at x", "subagent_type": "reviewer"}),
+                      text("found nothing"), text("lead done"))
+    ctx = agent_setup(tmp_path, model, load_agent_defs(work, home))
+    seen: list[tuple[str, dict, int]] = []
+    for event in ("subagent_start", "subagent_stop"):
+        ctx.services.hooks.add(event, lambda p, event=event: seen.append((event, p, len(model.requests))))
+    events = await run_all(ctx)
+    assert [(e, n) for e, _, n in seen] == [("subagent_start", 1), ("subagent_stop", 2)]     # 開始時子 agent 還沒送過請求
+    start, stop = seen[0][1], seen[1][1]
+    assert (start["agent_type"], start["description"], start["prompt"]) == ("reviewer", "check it", "look at x")
+    assert (stop["agent_type"], stop["stop_reason"], stop["final_text"]) == ("reviewer", "end_turn", "found nothing")
+    assert start["agent_name"] == "lead" and stop["depth"] == 0          # origin 是父 agent
+    ran = [e for e in events if isinstance(e, ev.HookRan) and e.event.startswith("subagent_")]
+    assert [e.event for e in ran] == ["subagent_start", "subagent_stop"]  # HookRan 事件照其他 hook 的方式送出
+
+
+@pytest.mark.asyncio
+async def test_the_hook_matcher_matches_agent_type_and_an_unnamed_subagent_is_general(tmp_path, dirs):
+    work, home, proj, _ = dirs
+    write_agent(proj, "reviewer")
+    model = FakeModel(call("Agent", {"description": "a", "prompt": "p"}),
+                      call("Agent", {"description": "b", "prompt": "q", "subagent_type": "reviewer"}, "c2"),
+                      text("child 1"), text("child 2"), text("lead done"))
+    ctx = agent_setup(tmp_path, model, load_agent_defs(work, home))
+    only_reviewer, only_general, others = [], [], []
+    hooks = ctx.services.hooks
+    hooks.add("subagent_start", lambda p: only_reviewer.append(p["agent_type"]), matcher="review.*")
+    hooks.add("subagent_start", lambda p: only_general.append(p["agent_type"]), matcher="general")
+    hooks.add("subagent_stop", lambda p: others.append(p["agent_type"]), matcher="nobody")
+    await run_all(ctx)
+    assert only_reviewer == ["reviewer"] and only_general == ["general"] and others == []
+
+
+@pytest.mark.asyncio
+async def test_a_failing_start_hook_does_not_stop_the_subagent_and_shows_up_as_a_hook_event(tmp_path, dirs):
+    work, home, proj, _ = dirs
+    model = FakeModel(call("Agent", {"description": "a", "prompt": "p"}), text("child ok"), text("lead done"))
+    ctx = agent_setup(tmp_path, model, load_agent_defs(work, home))
+    ctx.services.hooks.add("subagent_start", lambda p: 1 / 0, name="boom")
+    events = await run_all(ctx)
+    ran = [e for e in events if isinstance(e, ev.HookRan) and e.event == "subagent_start"]
+    assert len(ran) == 1 and "ZeroDivisionError" in ran[0].error
+    assert "child ok" in tool_result(ctx)
+
+
+@pytest.mark.asyncio
+async def test_background_subagents_fire_both_hooks_and_a_failed_child_still_fires_stop(tmp_path, dirs):
+    work, home, proj, _ = dirs
+    (tmp_path / "a.txt").write_text("a", encoding="utf-8")
+    write_agent(proj, "short", extra="maxTurns: 1\n")
+    lead = FakeModel(call("Agent", {"description": "bg", "prompt": "p", "subagent_type": "short", "background": True}),
+                     text("lead done"))
+    sub = FakeModel(call("Read", {"file_path": str(tmp_path / "a.txt")}))       # 一輪就用完輪數：child 以 max_turns 結束
+    ctx = agent_setup(tmp_path, Routed(lead, sub), load_agent_defs(work, home))
+    seen = record_hooks(ctx)
+    await run_all(ctx)
+    rec = await wait_task(ctx.services.background_tasks, "task_1", timeout=5)
+    assert rec.state == "failed"
+    assert [e for e, _ in seen] == ["subagent_start", "subagent_stop"]
+    assert seen[1][1]["agent_type"] == "short" and seen[1][1]["stop_reason"] == "max_turns"
+    await ctx.services.background_tasks.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_killed_background_subagent_gets_no_stop_hook(tmp_path, dirs):
+    work, home, proj, _ = dirs
+    gate = asyncio.Event()                                      # 子 agent 的第一個請求卡在這裡
+    lead = FakeModel(call("Agent", {"description": "bg", "prompt": "p", "background": True}), text("lead done"))
+    ctx = agent_setup(tmp_path, Routed(lead, FakeModel(text("never")), gate), load_agent_defs(work, home))
+    seen = record_hooks(ctx)
+    await run_all(ctx)
+    for _ in range(100):
+        if seen:
+            break
+        await asyncio.sleep(0.01)
+    assert [e for e, _ in seen] == ["subagent_start"] and seen[0][1]["agent_type"] == "general"
+    await ctx.services.background_tasks.shutdown()                # 取消子 agent
+    assert [e for e, _ in seen] == ["subagent_start"]
