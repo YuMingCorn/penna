@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from ..runtime import events as ev
 from ..runtime.agent_registry import DONE, FAILED, STOPPED
+from .agent_defs import AgentDef, AgentDefs, definition_model_hint, resolve_agent_type
 from ..permission.engine import MODE_ORDER
 from ..permission.modes import MODES, never_asks, normalize_mode
 from ..task.runner import TaskLimitError
@@ -61,6 +62,21 @@ def child_permission_mode(parent_mode: str, requested: Any) -> tuple[str | None,
         return parent_mode, (f"permission_mode {mode!r} is more permissive than the parent's {parent_mode!r}; "
                              f"using {parent_mode!r}")
     return mode, ""
+
+
+def _child_mode(parent_mode: str, args: dict[str, Any], adef: AgentDef | None) -> tuple[str | None, str]:
+    """呼叫的 permission_mode 與定義檔的 permissionMode 都先經 child_permission_mode；兩者都有時取較嚴格的。"""
+    mode, note = child_permission_mode(parent_mode, args.get("permission_mode"))
+    if mode is None or adef is None or not adef.permission_mode:
+        return mode, note
+    file_mode, file_note = child_permission_mode(parent_mode, adef.permission_mode)
+    if not str(args.get("permission_mode") or "").strip():
+        return file_mode, file_note
+
+    def strictness(m: str) -> int:
+        return MODE_ORDER.index(m) if m in MODE_ORDER else -1
+
+    return (file_mode, file_note) if file_mode is not None and strictness(file_mode) > strictness(mode) else (mode, note)
 
 
 def _truthy(value: Any) -> bool:
@@ -161,7 +177,7 @@ def _report(name: str, done: ev.Done | None, note: str) -> tuple[str, str, int, 
 GENERAL_PURPOSE = "general-purpose"
 
 
-def agent_tool(max_turns: int = 50) -> Tool:
+def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
     counter = itertools.count(1)
 
     async def run(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
@@ -176,9 +192,15 @@ def agent_tool(max_turns: int = 50) -> Tool:
         if scope.depth >= parent.config.max_depth:
             return ToolOutput(f"Error: subagent depth limit reached (this agent is at depth {scope.depth}, "
                               f"max_depth {parent.config.max_depth}); do this task yourself", True)
-        mode, note = child_permission_mode(parent.config.mode, args.get("permission_mode"))
+        try:
+            adef, dropped_tools, def_note = resolve_agent_type(defs, args.get("subagent_type"), parent.scope.tools.names())
+        except ValueError as e:
+            return ToolOutput(f"Error: {e}", True)
+        mode, note = _child_mode(parent.config.mode, args, adef)
         if mode is None:
             return ToolOutput(f"Error: {note}", True)
+        if def_note:
+            note = _append_note(note, def_note)
         background = _truthy(args.get("background"))
         runner, cfg = parent.services.background_tasks, parent.config
         if background and not runner.has_room(cfg.max_background_tasks):
@@ -193,16 +215,22 @@ def agent_tool(max_turns: int = 50) -> Tool:
 
         node_hint = str(args.get("node") or args.get("tier") or "").strip()
         pool = parent.services.model_pool
+        if adef is not None and not node_hint:      # 呼叫明確給的 node 優先於定義檔的 model
+            node_hint, model_note = definition_model_hint(pool, adef)
+            note = _append_note(note, model_note) if model_note else note
         child_model: ModelClient = pool.for_tier(node_hint) if node_hint else pool.for_role("subagent")
+        excluded = child_excluded_tools(parent) | dropped_tools
         # 從不詢問的子 agent（dontAsk，或 dontAsk 父 agent 底下的）問不到人：不給 AskUser，提示也不說能問
-        can_ask = not background and scope.ask_user is not None and not never_asks(mode, parent.check_scope().never_asks)
+        can_ask = (not background and scope.ask_user is not None and "AskUser" not in excluded
+                   and not never_asks(mode, parent.check_scope().never_asks))
+        extra = SUBAGENT_PROMPT.format(ask_note=ASK_NOTE if can_ask else NO_ASK_NOTE)
         child = parent.spawn_child(
             name,
             model=child_model,
-            exclude_tools=child_excluded_tools(parent),
+            exclude_tools=excluded,
             mode=mode,
-            max_turns=max_turns,
-            system_prompt_extra=SUBAGENT_PROMPT.format(ask_note=ASK_NOTE if can_ask else NO_ASK_NOTE),
+            max_turns=min(adef.max_turns, max_turns) if adef is not None and adef.max_turns else max_turns,
+            system_prompt_extra=(adef.prompt_block() + extra) if adef is not None else extra,
             can_ask=can_ask,
         )
 
@@ -300,6 +328,11 @@ def agent_tool(max_turns: int = 50) -> Tool:
                                       description=desc, stopped_jobs=list(stopped), **m))
         return ToolOutput(f"{text}\n{_footer(name, stop, turns, m)}", stop != "end_turn")
 
+    named = {"subagent_type": {"type": "string", "enum": defs.names(),
+                               "description": "Optional named agent to run; its definition sets the system prompt, tools, "
+                                              "model and permission mode"}} if defs else {}
+    named_note = ("\n\nNamed agents (set subagent_type to run one; without it you get a general subagent):\n"
+                  + defs.listing()) if defs else ""
     return Tool(
         "Agent",
         "Launch a subagent with a fresh, independent context to handle a focused task (e.g. research a question "
@@ -309,7 +342,7 @@ def agent_tool(max_turns: int = 50) -> Tool:
         "Set permission_mode to run the subagent under a stricter mode ('plan' for read-only research, 'dontAsk' "
         "to deny every call that would need approval); it applies only when you run in default or dontAsk mode "
         "(from dontAsk only 'plan' is stricter, and that subagent still never asks the user: a call that would need "
-        "approval is denied), otherwise the subagent runs in your mode.",
+        "approval is denied), otherwise the subagent runs in your mode." + named_note,
         obj({"description": {"type": "string", "description": "3-6 word summary shown to the user"},
              "prompt": {"type": "string", "description": "Complete, self-contained task for the subagent"},
              "node": {"type": "string", "description": "Optional model node name or tier ('primary', 'fast', 'low') to offload this subagent"},
@@ -319,8 +352,8 @@ def agent_tool(max_turns: int = 50) -> Tool:
                                                 "default), and ignored unless you run in default or dontAsk mode"},
              "background": {"type": "boolean",
                             "description": "Return a task id now and deliver the final report in a later turn "
-                                           "(default false)"}},
+                                           "(default false)"}, **named},
             ["description", "prompt"]),
         run, kind="other", read_only=True, auto_allow=True, max_output_constant="SUBAGENT_RESULT_LIMIT",
         timeout_s=float_constant("MAX_TOOL_TIMEOUT"),
-        changes_files_fn=lambda args, mode: child_permission_mode(mode, args.get("permission_mode"))[0] != "plan")
+        changes_files_fn=lambda args, mode: _child_mode(mode, args, defs.get(args.get("subagent_type")) if defs else None)[0] != "plan")

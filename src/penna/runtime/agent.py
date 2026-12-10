@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from . import events as ev
 from .agent_registry import AgentRegistry
 from .hooks import HookDispatcher, HookOrigin
+from .agent_defs import AgentDefs
+from .hooks import HookDispatcher
 from .limits import BudgetLedger, RunLimits, bounded_gather
 from .usage import UsageTracker
 from ..config.defaults import float_constant, int_constant
@@ -146,6 +148,7 @@ class RuntimeServices:
     background_tasks: BackgroundTaskRunner = _policy(Inherit.INHERIT, default_factory=BackgroundTaskRunner)
     agent_registry: AgentRegistry = _policy(Inherit.INHERIT, default_factory=AgentRegistry)
     project: ProjectContext | None = _policy(Inherit.INHERIT, default=None)
+    agent_defs: AgentDefs | None = _policy(Inherit.INHERIT, default=None)
     tasks: TaskStore | None = _policy(Inherit.INHERIT, default=None)
     browser: BrowserSession | None = _policy(Inherit.INHERIT, default=None)
     worktrees: WorktreeManager | None = _policy(Inherit.INHERIT, default=None)
@@ -432,9 +435,10 @@ class Agent:
         self.services.permissions.memory_stores = project.memory_stores
         self.scope.tools.add(skill_tool(project))
 
-    def enable_subagents(self, max_turns: int = 50) -> None:
+    def enable_subagents(self, max_turns: int = 50, defs: AgentDefs | None = None) -> None:
         from .subagent import agent_tool
-        self.scope.tools.add(agent_tool(max_turns))
+        self.services.agent_defs = defs
+        self.scope.tools.add(agent_tool(max_turns, defs))
 
     def spawn_child(self, name: str, *, model: ModelClient | None = None, tools: ToolRegistry | None = None,
                     exclude_tools: Collection[str] = (), session: Session | None = None, mode: str | None = None,

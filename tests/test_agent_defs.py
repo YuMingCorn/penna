@@ -97,3 +97,190 @@ def test_no_agents_folder_means_no_agents_and_no_errors(dirs):
     work, home, _, _ = dirs
     defs = load_agent_defs(work, home)
     assert not defs and not defs.errors and defs.listing() == ""
+
+
+# ---- Agent 工具：subagent_type ------------------------------------------------------
+
+from penna.context.session import Session
+from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
+from penna.runtime import events as ev
+from penna.runtime.agent_defs import AgentDefs
+from penna.runtime.loop import query
+from penna.runtime.subagent import _child_mode, agent_tool
+from penna.tools.base import ToolContext
+
+from .agent_factory import make_agent
+from .fake import FakeModel, call, text
+
+
+def tool_names(tools):
+    return {t["function"]["name"] for t in tools}
+
+
+def agent_setup(tmp_path, model, defs, *, mode="default", model_pool=None, ask_user=None):
+    ctx = make_agent(tmp_path, model, mode=mode, model_pool=model_pool, session=Session.create(tmp_path, persist=False),
+                     ask_user=ask_user)
+    ctx.enable_subagents(defs=defs)
+    return ctx
+
+
+async def run_all(ctx, prompt="go"):
+    return [e async for e in query(prompt, ctx)]
+
+
+def tool_result(ctx) -> str:
+    """The Agent tool's result as the lead saw it (the child's own tool messages are in the same session)."""
+    msgs = [str(m["content"]) for m in ctx.scope.session.model_messages() if m.get("role") == "tool"]
+    return next((m for m in reversed(msgs) if m.lstrip().startswith("[subagent")), "")
+
+
+@pytest.mark.asyncio
+async def test_subagent_type_gives_the_child_the_definition_prompt_and_only_the_allowed_tools(tmp_path, dirs):
+    work, home, proj, _ = dirs
+    write_agent(proj, "reviewer", desc="reviews diffs", body="Review like a hawk.",
+                extra="tools: Read, Grep, Glob\ndisallowedTools: Grep\n")
+    defs = load_agent_defs(work, home)
+    model = FakeModel(call("Agent", {"description": "rev", "prompt": "look", "subagent_type": "reviewer"}),
+                      text("found nothing"), text("lead done"))
+    ctx = agent_setup(tmp_path, model, defs)
+    events = await run_all(ctx)
+    lead_tools, child_tools = model.tools[0], model.tools[1]
+    assert "Agent" in tool_names(lead_tools) and {"Write", "Bash", "Edit"} <= tool_names(lead_tools)
+    assert tool_names(child_tools) == {"Read", "Glob"}               # 允許清單 − disallowedTools；Agent 也不在
+    system = model.requests[1][0]["content"]
+    assert '<agent-definition name="reviewer">' in system and "Review like a hawk." in system
+    assert "subagent launched by another agent" in system            # penna 的子 agent 契約照舊保留
+    assert "found nothing" in tool_result(ctx) and events[-1].stop_reason == "end_turn"
+
+
+def test_the_agent_tool_lists_named_agents_and_is_unchanged_without_any(dirs):
+    work, home, proj, _ = dirs
+    plain = agent_tool()
+    assert "subagent_type" not in plain.parameters["properties"] and "Named agents" not in plain.description
+    assert agent_tool(defs=AgentDefs()).description == plain.description          # 空的清單等於沒有
+    assert agent_tool(defs=AgentDefs()).parameters == plain.parameters
+    write_agent(proj, "reviewer", desc="reviews diffs")
+    write_agent(proj, "scout", desc="finds things\n")
+    named = agent_tool(defs=load_agent_defs(work, home))
+    prop = named.parameters["properties"]["subagent_type"]
+    assert prop["enum"] == ["reviewer", "scout"]
+    assert "- reviewer: reviews diffs" in named.description and "- scout: finds things" in named.description
+    assert named.description.startswith(plain.description)
+
+
+@pytest.mark.asyncio
+async def test_without_subagent_type_the_child_is_the_general_subagent_with_all_tools(tmp_path, dirs):
+    work, home, proj, _ = dirs
+    write_agent(proj, "reviewer", extra="tools: Read\n")
+    model = FakeModel(call("Agent", {"description": "d", "prompt": "p"}), text("ok"), text("done"))
+    ctx = agent_setup(tmp_path, model, load_agent_defs(work, home))
+    await run_all(ctx)
+    assert {"Read", "Write", "Bash"} <= tool_names(model.tools[1])
+    assert "agent-definition" not in model.requests[1][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_subagent_type_is_a_tool_error_listing_the_names_and_costs_no_subagent_slot(tmp_path, dirs):
+    work, home, proj, _ = dirs
+    write_agent(proj, "reviewer")
+    write_agent(proj, "scout", extra="tools: NoSuchTool, AlsoMissing\n")
+    ctx = agent_setup(tmp_path, FakeModel(), load_agent_defs(work, home))
+    tctx = ToolContext(workdir=tmp_path, agent_name="lead", jobs=ctx.services.jobs, agent=ctx)
+    tool = ctx.scope.tools.get("Agent")
+    bad = await tool.run({"description": "x", "prompt": "y", "subagent_type": "ghost"}, tctx)
+    assert bad.is_error and "unknown subagent_type 'ghost'" in bad.content and "reviewer, scout" in bad.content
+    none = await tool.run({"description": "x", "prompt": "y", "subagent_type": "scout"}, tctx)
+    assert none.is_error and "none of the tools listed by agent 'scout' exist" in none.content
+    assert ctx.scope.run.subagents_started == 0
+    empty = await agent_tool().run({"description": "x", "prompt": "y", "subagent_type": "ghost"}, tctx)
+    assert empty.is_error and "no named agents are defined" in empty.content
+
+
+@pytest.mark.asyncio
+async def test_unknown_tool_names_in_a_definition_are_reported_in_the_note_and_ask_user_leaves_with_its_exclusion(
+        tmp_path, dirs):
+    work, home, proj, _ = dirs
+    write_agent(proj, "reader", extra="tools: Read, Mystery\n")
+
+    async def ask(q):
+        return None
+    model = FakeModel(call("Agent", {"description": "d", "prompt": "p", "subagent_type": "reader"}),
+                      text("ok"), text("done"))
+    ctx = agent_setup(tmp_path, model, load_agent_defs(work, home), ask_user=ask)
+    await run_all(ctx)
+    assert "Mystery" in tool_result(ctx) and "do not exist" in tool_result(ctx)
+    assert "AskUser" not in tool_names(model.tools[1])
+    assert "AskUser is not available" in model.requests[1][0]["content"]       # 提示也不說能問
+
+
+def test_permission_mode_from_the_file_and_from_the_call_the_stricter_wins_and_never_loosens_the_parent(dirs):
+    work, home, proj, _ = dirs
+    write_agent(proj, "p", extra="permissionMode: plan\n")
+    write_agent(proj, "d", extra="permissionMode: dontAsk\n")
+    write_agent(proj, "loose", extra="permissionMode: bypassPermissions\n")
+    defs = load_agent_defs(work, home)
+    p, d, loose = defs.agents["p"], defs.agents["d"], defs.agents["loose"]
+    assert _child_mode("default", {}, p)[0] == "plan"                       # 只有檔案給
+    assert _child_mode("default", {"permission_mode": "dontAsk"}, p)[0] == "plan"      # 檔案較嚴
+    assert _child_mode("default", {"permission_mode": "plan"}, d)[0] == "plan"         # 呼叫較嚴
+    assert _child_mode("default", {}, d)[0] == "dontAsk"
+    assert _child_mode("default", {}, None)[0] == "default"                 # 沒有定義：行為不變
+    assert _child_mode("default", {}, loose)[0] == "default"                # 檔案想放寬：收斂成父 agent 的模式
+    mode, note = _child_mode("bypassPermissions", {}, p)
+    assert mode == "bypassPermissions" and "ignored" in note               # PARENT_MODE_WINS 的模式照舊
+    assert _child_mode("default", {"permission_mode": "godmode"}, p)[0] is None
+
+
+@pytest.mark.asyncio
+async def test_a_plan_mode_in_the_definition_makes_the_child_read_only(tmp_path, dirs):
+    work, home, proj, _ = dirs
+    write_agent(proj, "planner", extra="permissionMode: plan\n")
+    model = FakeModel(call("Agent", {"description": "d", "prompt": "寫檔", "subagent_type": "planner"}),
+                      call("Write", {"file_path": "x.txt", "content": "x"}, "s1"), text("被擋"), text("ok"))
+    ctx = agent_setup(tmp_path, model, load_agent_defs(work, home))
+    await run_all(ctx)
+    assert not (tmp_path / "x.txt").exists()
+
+
+def two_node_pool(main, edge):
+    nodes = {"main": ModelNodeConfig("main", "http://127.0.0.1:8080/v1", model="big"),
+             "edge": ModelNodeConfig("edge", "http://127.0.0.1:8081/v1", model="small", tier="fast")}
+    return ModelPool(nodes, RoleRouting(lead="main"), instances={"main": main, "edge": edge})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_field, node_arg, runs_on, note", [
+    ("edge", None, "edge", ""),                        # 節點名稱
+    ("fast", None, "edge", ""),                        # 階層
+    ("edge", "main", "main", ""),                      # 呼叫明確給的 node 優先
+    ("inherit", None, "main", ""),                     # inherit ＝ 預設的子 agent 模型
+    ("sonnet", None, "main", "not a model node or tier"),   # 對不上：用預設模型，並說明
+    ("", None, "main", ""),
+])
+async def test_the_definition_model_picks_the_node_unless_the_call_names_one(tmp_path, dirs, model_field, node_arg,
+                                                                              runs_on, note):
+    work, home, proj, _ = dirs
+    write_agent(proj, "w", extra=f"model: {model_field}\n" if model_field else "")
+    args = {"description": "d", "prompt": "p", "subagent_type": "w", **({"node": node_arg} if node_arg else {})}
+    main, edge = FakeModel(call("Agent", args), text("lead done")), FakeModel()
+    models = {"main": main, "edge": edge}
+    models[runs_on].turns.insert(0 if runs_on == "edge" else 1, text("child report"))
+    ctx = agent_setup(tmp_path, main, load_agent_defs(work, home), model_pool=two_node_pool(main, edge))
+    await run_all(ctx)
+    assert len(edge.requests) == (1 if runs_on == "edge" else 0)
+    assert len(main.requests) == (2 if runs_on == "edge" else 3)
+    assert note in tool_result(ctx)
+
+
+@pytest.mark.asyncio
+async def test_max_turns_in_the_definition_caps_the_child(tmp_path, dirs):
+    work, home, proj, _ = dirs
+    (tmp_path / "a.txt").write_text("a", encoding="utf-8")
+    write_agent(proj, "short", extra="maxTurns: 2\n")
+    read = call("Read", {"file_path": str(tmp_path / "a.txt")})
+    model = FakeModel(call("Agent", {"description": "d", "prompt": "p", "subagent_type": "short"}),
+                      read, call("Read", {"file_path": str(tmp_path / "a.txt")}, "c2"),
+                      call("Read", {"file_path": str(tmp_path / "a.txt")}, "c3"), text("lead done"))
+    ctx = agent_setup(tmp_path, model, load_agent_defs(work, home))
+    await run_all(ctx)
+    assert "finished: max_turns, 2 turns" in tool_result(ctx)

@@ -164,6 +164,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     from ..permission.checkpoint import CheckpointManager
     from ..permission.engine import PermissionEngine
     from ..runtime.agent import Agent, RunConfig, RuntimeServices
+    from ..runtime.agent_defs import load_agent_defs
     from ..runtime.checks import edit_check_hook, edit_check_timeout, parse_checks
     from ..runtime.hooks import HookDispatcher
     from ..tools import default_tools
@@ -249,7 +250,9 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         agent.use_tasks(tasks, cfg.task_reminder_turns)
     if perms.classifier is not None:
         perms.classifier.on_usage = lambda p, c: agent.scope.usage.root().child("classifier").call(p, c)
-    agent.enable_subagents(cfg.subagent_max_turns)
+    agent_defs = load_agent_defs(cfg.workdir, home, trusted=not cfg.restrict_project)
+    _print_errors(console, agent_defs.errors, "Agent 定義問題")
+    agent.enable_subagents(cfg.subagent_max_turns, agent_defs)
     if cfg.worktrees and not office:
         from ..task.worktree import WorktreeManager
 
