@@ -12,6 +12,7 @@ from penna.context.session import Session
 from penna.runtime import events as ev
 from penna.runtime.loop import query
 from penna.tools import default_tools
+from penna.tools import bash
 from penna.tools.bash import JobManager, Monitor
 
 from .agent_factory import make_agent, scoped_engine
@@ -74,6 +75,14 @@ async def test_last_line_without_a_newline_is_still_an_event(tmp_path):
     job = await _monitor(jobs, tmp_path, "import sys; sys.stdout.write('no-newline')")
     await _done(job)
     assert [n.tail for n in jobs.drain("lead") if not n.final] == ["no-newline"]
+
+
+async def test_a_long_stretch_without_a_newline_becomes_an_event_instead_of_growing_a_buffer(tmp_path):
+    jobs = JobManager()
+    job = await _monitor(jobs, tmp_path, "import sys; sys.stdout.write('x' * 9000)")
+    await _done(job)
+    sizes = [len(line) for n in jobs.drain("lead") if not n.final for line in n.tail.splitlines()]
+    assert sizes and max(sizes) <= bash.MONITOR_LINE_CHARS and job.monitor.partial == ""
 
 
 async def test_too_many_events_stop_the_monitor_and_tell_the_model_to_narrow_the_filter(tmp_path):

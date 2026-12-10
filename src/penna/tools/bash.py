@@ -204,6 +204,9 @@ class JobManager:
         m.partial = lines.pop()
         for line in lines:
             self._monitor_line(job, line.rstrip("\r"))
+        if len(m.partial) > 4 * MONITOR_LINE_CHARS:   # no newline in a long stretch: an event now, not an unbounded buffer
+            partial, m.partial = m.partial, ""
+            self._monitor_line(job, partial)
 
     def _monitor_line(self, job: Job, line: str) -> None:
         m = job.monitor
