@@ -136,3 +136,18 @@ async def test_a_finished_background_task_is_a_notice_for_its_owner_only():
         await asyncio.sleep(0.01)
     assert runner.has_notices("lead") and not runner.has_notices("sub1")
     assert [r.id for r in runner.drain("lead")] == [rec.id] and not runner.has_notices("lead")
+
+
+
+@pytest.mark.asyncio
+async def test_a_wake_turn_does_not_run_the_user_prompt_hook(tmp_path: Path):
+    model = FakeModel(text("收到"), text("好"))
+    perms = scoped_engine(tmp_path, "default")
+    ctx = make_agent(tmp_path, model, mode="default", permissions=perms, session=Session.create(tmp_path))
+    seen: list[str] = []
+    ctx.services.hooks.add("user_prompt_submit", lambda p: seen.append(p["prompt"]))
+    ctx.services.jobs.notices.append(JobNotice("bg_1", "make", 0, "lead", "done"))
+    [e async for e in query("", ctx)]
+    assert seen == [] and len(model.requests) == 1
+    [e async for e in query("hi", ctx)]
+    assert seen == ["hi"]

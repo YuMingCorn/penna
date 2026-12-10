@@ -393,7 +393,9 @@ class TurnRunner:
                                       compact_clear_at=eff.clear_at, compact_summarize_at=eff.summarize_at,
                                       **engine_label(scope.model), **repetition_label(scope.model))
         prompt_context = session_context = ""
-        if scope.is_lead:   # 擋下的訊息不送模型、不寫進對話、不用掉背景工作通知與復原提示，連記憶挑選的那次模型呼叫都省掉
+        if scope.is_lead and not self.prompt.strip():   # 閒置喚醒：沒有使用者訊息，只送背景通知，不跑 user_prompt_submit
+            session_context = agent.take_session_context()
+        elif scope.is_lead:   # 擋下的訊息不送模型、不寫進對話、不用掉背景工作通知與復原提示，連記憶挑選的那次模型呼叫都省掉
             gate, gate_events = await agent.services.hooks.user_prompt_submit(self.origin, prompt=self.prompt)
             for ran in gate_events:
                 yield self.out(ran)
