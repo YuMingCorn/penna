@@ -11,10 +11,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from . import events as ev
+from .agent_defs import AgentDefs
 from .agent_registry import AgentRegistry
 from .hooks import HookDispatcher, HookOrigin
-from .agent_defs import AgentDefs
-from .hooks import HookDispatcher
 from .limits import BudgetLedger, RunLimits, bounded_gather
 from .usage import UsageTracker
 from ..config.defaults import float_constant, int_constant
