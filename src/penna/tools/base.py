@@ -236,6 +236,10 @@ class ToolRegistry:
     def get(self, name: str) -> Tool | None:
         return self.tools.get(name)
 
+    def edit_names(self) -> frozenset[str]:
+        """改檔工具（kind == "edit"）的名稱：/recap 的「改了哪些檔」從這裡來，不另外維護一份清單。"""
+        return frozenset(t.name for t in self.tools.values() if t.kind == "edit")
+
     def activate(self, names: list[str]) -> list[str]:
         done = []
         for n in names:

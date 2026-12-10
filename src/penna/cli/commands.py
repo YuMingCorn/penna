@@ -437,7 +437,8 @@ async def cmd_recap(app: App, args: str) -> Result | None:
         tasks = []
     models = pick_models(app.agent.services.model_pool, app.agent.scope.model)
     c.print(Text("正在整理對話摘要…", style="dim"))
-    recap = await build_recap(list(messages), tasks, models, stream_text, focus)
+    recap = await build_recap(list(messages), tasks, models, stream_text, focus,
+                               edit_tools=app.agent.scope.tools.edit_names())
     subtitle = f"重點：{focus}" if focus else ""
     c.print(section(c, RECAP_TITLE, Markdown(recap.text), subtitle=subtitle))
     if recap.fallback_reason:

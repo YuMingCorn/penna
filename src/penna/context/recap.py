@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,7 +19,6 @@ ReadText = Callable[[AsyncIterator[Any]], Awaitable[str]]
 
 RECAP_TITLE = "對話摘要（Recap）"
 SECTIONS = ("目標與主題", "已完成的動作", "決策與修改的檔案", "未完成任務", "下一步")
-MUTATING_TOOLS = frozenset({"Write", "Edit", "DocumentWrite", "SpreadsheetUpdate", "NotebookEdit"})
 _OPEN = ("in_progress", "needs_attention", "blocked", "pending")
 
 SYSTEM_PROMPT = (
@@ -75,8 +74,10 @@ def _task_line(task: Any) -> str:
     return f"#{task.id} {task.subject}（{task.status}）"
 
 
-def gather(messages: Sequence[dict[str, Any]], tasks: Iterable[Any] = (), focus: str = "") -> RecapFacts:
-    """從訊息與任務整理出確定性的事實；只讀，不改任何輸入。"""
+def gather(messages: Sequence[dict[str, Any]], tasks: Iterable[Any] = (), focus: str = "", *,
+           edit_tools: Collection[str]) -> RecapFacts:
+    """從訊息與任務整理出確定性的事實；只讀，不改任何輸入。edit_tools 是改檔工具的名稱（kind == "edit"，由呼叫端從工具登錄表取得：
+    context 層不往上 import tools），這些工具呼叫過的檔案才列進「改了哪些檔」。"""
     users = [t for m in messages if m.get("role") == "user" and (t := _one_line(_text(m.get("content")), 300))]
     counts: Counter[str] = Counter()
     files: list[str] = []
@@ -90,7 +91,7 @@ def gather(messages: Sequence[dict[str, Any]], tasks: Iterable[Any] = (), focus:
         for name, args in _calls(m):
             counts[name] += 1
             path = args.get("file_path") or args.get("path")
-            if name in MUTATING_TOOLS and isinstance(path, str) and path and path not in files:
+            if name in edit_tools and isinstance(path, str) and path and path not in files:
                 files.append(path)
     open_tasks = sorted((t for t in tasks if getattr(t, "status", "") in _OPEN),
                         key=lambda t: (_OPEN.index(t.status), int(t.id) if str(t.id).isdigit() else 10**9))
@@ -229,8 +230,8 @@ class Recap:
 
 
 async def build_recap(messages: Sequence[dict[str, Any]], tasks: Iterable[Any], models: Sequence[Any],
-                      read_text: ReadText, focus: str = "") -> Recap:
-    facts = gather(messages, tasks, focus)
+                      read_text: ReadText, focus: str = "", *, edit_tools: Collection[str]) -> Recap:
+    facts = gather(messages, tasks, focus, edit_tools=edit_tools)
     reason = "沒有可用的模型"
     for model in models:
         try:
