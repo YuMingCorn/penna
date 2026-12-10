@@ -422,3 +422,43 @@ async def test_the_agents_command_lists_names_sources_descriptions_and_load_prob
     for needle in ("具名agent（3個）", "scout", "使用者", "findsfilesfast", "reviewer", "專案", "reviewsdiffs",
                    "載入問題", "hooks", "已忽略"):
         assert needle in text, needle
+
+
+# ---- 啟動：build() 載入定義並遵守信任閘門 ---------------------------------------------
+
+import io
+import os
+from pathlib import Path
+
+from rich.console import Console
+
+from penna.cli.app import build
+from penna.cli.args import parse_args
+from penna.context.config import LoadedEnv
+
+
+@pytest.fixture
+def launch_dirs(tmp_path, monkeypatch):
+    home, work = tmp_path / "home", tmp_path / "repo"
+    home.mkdir()
+    work.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.delenv("PENNA_HOME", raising=False)
+    for var in list(os.environ):
+        if var.startswith(("AGENT_", "OPENAI_")):
+            monkeypatch.delenv(var)
+    monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))
+    write_agent(home / ".penna", "mine", desc="user level")
+    write_agent(work / ".penna", "theirs", desc="project level")
+    return work
+
+
+@pytest.mark.parametrize("restricted, names", [(False, ["mine", "theirs"]), (True, ["mine"])])
+def test_build_loads_agents_and_an_untrusted_folder_keeps_its_project_agents_out(launch_dirs, restricted, names):
+    args = parse_args(["--workdir", str(launch_dirs)])
+    args.restricted = restricted
+    console = Console(file=io.StringIO(), force_terminal=False, width=200)
+    agent, _ = build(args, console)
+    assert agent.services.agent_defs.names() == names
+    assert agent.scope.tools.get("Agent").parameters["properties"]["subagent_type"]["enum"] == names
+    assert ("尚未受信任" in console.file.getvalue()) is restricted
