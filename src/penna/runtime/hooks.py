@@ -58,13 +58,20 @@ from ..tools.shell import collect, decode, spawn
 from ..utils.humanize import fmt_bytes
 from ..utils.json_text import loads_untrusted
 
-HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied"]
+HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied",
+                    "session_start", "session_end", "user_prompt_submit", "subagent_start", "subagent_stop",
+                    "before_compact", "after_compact"]
 HOOK_EVENTS: tuple[HookEvent, ...] = ("before_tool", "after_tool", "after_edit", "on_stop", "on_error",
-                                      "on_permission_denied")
+                                      "on_permission_denied", "session_start", "session_end", "user_prompt_submit",
+                                      "subagent_start", "subagent_stop", "before_compact", "after_compact")
 _EVENT_BY_NAME: dict[str, HookEvent] = {e: e for e in HOOK_EVENTS}
 # Python hook 回傳純字串時，這些事件把它當作擋下的理由（等同 HookOutcome(block=True, reason=...)）；其餘事件是額外上下文
-STRING_BLOCKS = frozenset({"before_tool", "on_stop"})
+STRING_BLOCKS = frozenset({"before_tool", "on_stop", "user_prompt_submit"})
 TOOL_EVENTS = frozenset({"before_tool", "after_tool", "after_edit", "on_error", "on_permission_denied"})
+# matcher 比對的 payload 欄位；不在表裡的事件（on_stop、user_prompt_submit）不看 matcher，一律符合
+MATCH_FIELD: dict[str, str] = {**{e: "tool_name" for e in TOOL_EVENTS}, "subagent_start": "agent_type",
+                               "subagent_stop": "agent_type", "before_compact": "trigger", "after_compact": "trigger",
+                               "session_start": "source", "session_end": "reason"}
 REQUIRED_FIELD = {"command": "command", "prompt": "prompt", "http": "url"}
 HOOK_TYPES = tuple(REQUIRED_FIELD)
 MAX_HOOKS_PER_EVENT = 16
@@ -107,13 +114,14 @@ class HookSpec:
     kind: str = "command"
     config: dict[str, Any] = field(default_factory=dict)
 
-    def matches(self, tool_name: str | None) -> bool:
-        if self.event not in TOOL_EVENTS or self.matcher in ("", "*"):
+    def matches(self, target: str | None) -> bool:
+        """target 是 MATCH_FIELD 指定的 payload 欄位值（工具事件是工具名稱）。"""
+        if self.event not in MATCH_FIELD or self.matcher in ("", "*"):
             return True
         try:
-            return tool_name is not None and re.fullmatch(self.matcher, tool_name) is not None
+            return target is not None and re.fullmatch(self.matcher, target) is not None
         except re.error:
-            return tool_name == self.matcher
+            return target == self.matcher
 
 
 @dataclass
@@ -195,6 +203,13 @@ class CallFeedback:
 class StopVerdict:
     kind: Literal["finish", "continue", "stop"] = "finish"
     reason: str = ""
+
+
+@dataclass(frozen=True)
+class PromptGate:
+    blocked: bool = False
+    reason: str = ""
+    context: str = ""
 
 
 @dataclass(frozen=True)
@@ -462,13 +477,58 @@ class HookDispatcher:
             return StopVerdict("continue", results.reason), events
         return StopVerdict(), events
 
+    async def session_start(self, origin: HookOrigin, *, source: str) -> tuple[str, list[ev.HookRan]]:
+        """source：startup／resume／clear。回傳 (附加給模型的上下文, 事件)。"""
+        results, events = await self._run(origin, "session_start", {"source": source})
+        return results.additional_context, events
+
+    async def session_end(self, origin: HookOrigin, *, reason: str) -> list[ev.HookRan]:
+        """reason：exit／clear／other。只通知。"""
+        _, events = await self._run(origin, "session_end", {"reason": reason})
+        return events
+
+    async def user_prompt_submit(self, origin: HookOrigin, *, prompt: str) -> tuple[PromptGate, list[ev.HookRan]]:
+        """使用者訊息送給模型之前。exit 2／decision:block 擋下這則訊息；additionalContext 附在訊息後面。"""
+        results, events = await self._run(origin, "user_prompt_submit", {"prompt": prompt})
+        return PromptGate(blocked=results.blocked, reason=results.reason,
+                          context=results.additional_context), events
+
+    async def subagent_start(self, origin: HookOrigin, *, agent_type: str, description: str,
+                             prompt: str) -> list[ev.HookRan]:
+        """子 agent 開始前（origin 是父 agent）。agent_type 是具名 agent 名稱，未指定時是 "general"。只通知。"""
+        _, events = await self._run(origin, "subagent_start",
+                                    {"agent_type": agent_type, "description": description, "prompt": prompt})
+        return events
+
+    async def subagent_stop(self, origin: HookOrigin, *, agent_type: str, description: str, stop_reason: str,
+                            final_text: str) -> list[ev.HookRan]:
+        """子 agent 結束後（origin 是父 agent）。只通知；要讓子 agent 續行用 on_stop。"""
+        _, events = await self._run(origin, "subagent_stop",
+                                    {"agent_type": agent_type, "description": description,
+                                     "stop_reason": stop_reason, "final_text": final_text})
+        return events
+
+    async def before_compact(self, origin: HookOrigin, *, trigger: str) -> list[ev.HookRan]:
+        """trigger：manual（/compact）或 auto（門檻）。只通知。"""
+        _, events = await self._run(origin, "before_compact", {"trigger": trigger})
+        return events
+
+    async def after_compact(self, origin: HookOrigin, *, trigger: str, tokens_before: int,
+                            tokens_after: int) -> list[ev.HookRan]:
+        """壓縮完成後。只通知。"""
+        _, events = await self._run(origin, "after_compact", {"trigger": trigger, "tokens_before": tokens_before,
+                                                               "tokens_after": tokens_after})
+        return events
+
     async def on_model_error(self, origin: HookOrigin, error: str) -> list[ev.HookRan]:
         _, events = await self._run(origin, "on_error", {"source": "model", "tool_name": "", "error": error})
         return events
 
     async def _run(self, origin: HookOrigin, event: HookEvent,
                    payload: dict[str, Any]) -> tuple[HookResults, list[ev.HookRan]]:
-        specs = [s for s in self.specs if s.event == event and s.matches(payload.get("tool_name"))]
+        field_name = MATCH_FIELD.get(event)
+        target = payload.get(field_name) if field_name else None
+        specs = [s for s in self.specs if s.event == event and s.matches(None if target is None else str(target))]
         if not specs:
             return HookResults(), []
         full = {"session_id": getattr(origin.session, "id", ""),

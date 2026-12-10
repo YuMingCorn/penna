@@ -109,10 +109,15 @@ def assert_common_payload(p: dict, event: str, o: HookOrigin, workdir: Path) -> 
     assert p["agent_name"] == o.agent_name and p["depth"] == o.depth
 
 
+OLD_SIX = ("before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied")
+
+
 # ---- 事件、類型與執行器登錄表 -------------------------------------------------------
 
-def test_six_events_three_configurable_types_and_four_executors():
-    assert HOOK_EVENTS == ("before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied")
+def test_thirteen_events_three_configurable_types_and_four_executors():
+    assert HOOK_EVENTS == ("before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied",
+                           "session_start", "session_end", "user_prompt_submit", "subagent_start", "subagent_stop",
+                           "before_compact", "after_compact")
     assert HOOK_TYPES == ("command", "prompt", "http")          # agent 已移除；python 只給程式內部用
     assert set(EXECUTORS) == {"python", "command", "prompt", "http"}
 
@@ -125,7 +130,7 @@ async def test_before_tool_payload_and_only_that_event_fires(tmp_path):
     seen = record(d, *HOOK_EVENTS)
     o = HookOrigin(Session.create(tmp_path), "sub1", depth=2)
     gate, ran = await d.before_tool(o, "Bash", {"command": "ls"})
-    assert {e: len(v) for e, v in seen.items()} == {"before_tool": 1, "after_tool": 0, "after_edit": 0,
+    assert {e: len(v) for e, v in seen.items() if len(v) or e in OLD_SIX} == {"before_tool": 1, "after_tool": 0, "after_edit": 0,
                                                     "on_stop": 0, "on_error": 0, "on_permission_denied": 0}
     [p] = seen["before_tool"]
     assert_common_payload(p, "before_tool", o, tmp_path)
@@ -142,7 +147,7 @@ async def test_after_call_payloads_for_after_tool_after_edit_and_on_error(tmp_pa
     args = {"file_path": "a.py"}
     await d.after_call(o, tool_name="Write", tool_input=args, content="Wrote a.py", is_error=False, edited=True, turn=3)
     await d.after_call(o, tool_name="Write", tool_input=args, content="disk full", is_error=True, edited=True, turn=4)
-    assert {e: len(v) for e, v in seen.items()} == {"before_tool": 0, "after_tool": 2, "after_edit": 1,
+    assert {e: len(v) for e, v in seen.items() if len(v) or e in OLD_SIX} == {"before_tool": 0, "after_tool": 2, "after_edit": 1,
                                                     "on_stop": 0, "on_error": 1, "on_permission_denied": 0}
     ok, failed = seen["after_tool"]
     assert_common_payload(ok, "after_tool", o, tmp_path)
@@ -202,7 +207,7 @@ def test_load_settings_accepts_five_events_and_three_types():
         "on_stop": [{"hooks": [{"type": "prompt", "prompt": "Done?"}]}],
         "on_error": [{"hooks": [{"type": "http", "url": "https://hooks.example/err"}]}],
     })])
-    assert d.errors == [] and d.count() == 8 and [d.count(e) for e in HOOK_EVENTS] == [4, 1, 1, 1, 1, 0]
+    assert d.errors == [] and d.count() == 8 and [d.count(e) for e in OLD_SIX] == [4, 1, 1, 1, 1, 0]
     before = [s for s in d.specs if s.event == "before_tool"]
     assert [s.kind for s in before] == ["command", "prompt", "http", "command"]
     assert all(s.matcher == "Bash" and s.source == "s.json" for s in before)
@@ -1152,3 +1157,39 @@ async def test_loop_dispatches_before_tool_after_edit_and_model_error_hooks(tmp_
     kinds = [type(e) for e in events]
     assert kinds.index(ev.Error) < kinds.index(ev.HookRan) < kinds.index(ev.Done)
     assert events[-1].stop_reason == "error"
+
+
+# ---- 新事件：matcher 比對各自的欄位 ---------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_new_events_match_their_own_field_and_return_context(tmp_path):
+    from penna.runtime.hooks import HookDispatcher, HookOrigin, HookOutcome
+    seen: list[tuple[str, dict]] = []
+    d = HookDispatcher(tmp_path)
+
+    def rec(name, out=None):
+        def f(payload):
+            seen.append((name, payload))
+            return out
+        return f
+    d.add("subagent_start", rec("only-reviewer"), matcher="reviewer")
+    d.add("subagent_stop", rec("any-stop"))
+    d.add("before_compact", rec("manual-only"), matcher="manual")
+    d.add("session_start", rec("ctx", HookOutcome(additional_context="hello")), matcher="startup")
+    d.add("user_prompt_submit", rec("block", "no secrets"))
+    o = HookOrigin(session=None, agent_name="main")
+
+    await d.subagent_start(o, agent_type="explorer", description="d", prompt="p")
+    await d.subagent_start(o, agent_type="reviewer", description="d", prompt="p")
+    await d.subagent_stop(o, agent_type="explorer", description="d", stop_reason="end_turn", final_text="x")
+    await d.before_compact(o, trigger="auto")
+    await d.before_compact(o, trigger="manual")
+    ctx, _ = await d.session_start(o, source="startup")
+    none_ctx, _ = await d.session_start(o, source="resume")
+    gate, _ = await d.user_prompt_submit(o, prompt="hi")
+
+    names = [n for n, _ in seen]
+    assert names.count("only-reviewer") == 1 and names.count("manual-only") == 1 and names.count("any-stop") == 1
+    assert ctx == "hello" and none_ctx == ""
+    assert gate.blocked and gate.reason == "no secrets"
+    assert [p for n, p in seen if n == "only-reviewer"][0]["agent_type"] == "reviewer"
