@@ -143,3 +143,149 @@ async def test_no_compaction_means_no_compact_hooks(tmp_path):
     await collect(query("hello", ctx))
 
     assert seen == []
+
+
+# ---- user_prompt_submit ------------------------------------------------------------
+
+def user_texts(model) -> list[str]:
+    return [str(m.get("content")) for req in model.requests for m in req if m.get("role") == "user"]
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_prompt_never_reaches_the_model_or_the_conversation(tmp_path):
+    model = WindowedModel(text("不該被呼叫"))
+    ctx, s = make(tmp_path, model)
+    ctx.services.hooks.add("user_prompt_submit", lambda payload: "請先說明目的", name="gate")
+
+    events = await collect(query("刪掉所有東西", ctx))
+
+    assert model.requests == [] and s.messages == []
+    ran = of(events, ev.HookRan)
+    assert [(r.event, r.blocked, r.reason) for r in ran] == [("user_prompt_submit", True, "請先說明目的")]
+    assert any("請先說明目的" in n.text for n in of(events, ev.Notice))        # 使用者看得到理由
+    done = events[-1]
+    assert isinstance(done, ev.Done) and done.terminal == ev.TerminalHookStop(reason="請先說明目的") and done.turns == 0
+
+
+@pytest.mark.asyncio
+async def test_a_command_hook_that_exits_2_blocks_the_prompt_with_its_stderr_as_the_reason(tmp_path):
+    from .test_hooks import script
+
+    model = WindowedModel(text("不該被呼叫"))
+    ctx, s = make(tmp_path, model)
+    ctx.services.hooks.add_hook("user_prompt_submit", {"type": "command", "command": script(
+        tmp_path, "gate.py", "sys.stderr.write('no secrets: ' + payload['prompt'])\nsys.exit(2)\n")})
+
+    events = await collect(query("show the password", ctx))
+
+    assert model.requests == [] and s.messages == []
+    assert of(events, ev.HookRan)[0].reason == "no secrets: show the password"
+
+
+@pytest.mark.asyncio
+async def test_prompt_hook_payload_and_additional_context_is_appended_to_the_user_message(tmp_path):
+    from penna.runtime.hooks import HookOutcome
+
+    model = WindowedModel(text("好"))
+    ctx, s = make(tmp_path, model)
+    seen = record(ctx, "user_prompt_submit")
+    ctx.services.hooks.add("user_prompt_submit", lambda payload: HookOutcome(additional_context="今天是週五"))
+
+    await collect(query("幫我看一下", ctx))
+
+    assert seen[0][1]["prompt"] == "幫我看一下" and seen[0][1]["hook_event_name"] == "user_prompt_submit"
+    (sent,) = user_texts(model)
+    assert sent.startswith("幫我看一下") and sent.endswith("<user-prompt-submit-hook>\n今天是週五\n</user-prompt-submit-hook>")
+    assert s.messages[0]["content"] == sent
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_prompt_does_not_run_the_prompt_hook(tmp_path):
+    model = WindowedModel(text("子任務完成"))
+    ctx, _ = make(tmp_path, model)
+    seen = record(ctx, "user_prompt_submit")
+    child = ctx.spawn_child("worker")
+
+    await collect(query("子任務", child))
+
+    assert seen == [] and user_texts(model)
+
+
+# ---- session_start / session_end ---------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_session_start_context_reaches_the_model_once_with_the_first_message(tmp_path):
+    from penna.runtime.hooks import HookOutcome
+
+    model = WindowedModel(text("一"), text("二"))
+    ctx, s = make(tmp_path, model)
+    seen = record(ctx, "session_start")
+    ctx.services.hooks.add("session_start", lambda payload: HookOutcome(additional_context="專案慣例：用 tabs"))
+
+    ran = await ctx.begin_session("startup")
+    await collect(query("第一句", ctx))
+    await collect(query("第二句", ctx))
+
+    assert seen[0][1]["source"] == "startup" and [r.event for r in ran] == ["session_start"] * 2
+    first, second = (str([m for m in req if m["role"] == "user"][-1]["content"]) for req in model.requests)
+    assert first.startswith("<session-start-hook>\n專案慣例：用 tabs\n</session-start-hook>") and first.endswith("第一句")
+    assert "專案慣例" not in second                                         # 只帶一次
+
+
+@pytest.mark.asyncio
+async def test_session_start_context_survives_a_blocked_first_prompt(tmp_path):
+    from penna.runtime.hooks import HookOutcome
+
+    model = WindowedModel(text("好"))
+    ctx, _ = make(tmp_path, model)
+    ctx.services.hooks.add("session_start", lambda payload: HookOutcome(additional_context="CTX"))
+    block = ctx.services.hooks.add("user_prompt_submit", lambda payload: "不行")
+    await ctx.begin_session("startup")
+
+    await collect(query("被擋", ctx))
+    ctx.services.hooks.specs.remove(block)
+    await collect(query("放行", ctx))
+
+    (sent,) = user_texts(model)
+    assert "CTX" in sent and sent.endswith("放行")
+
+
+@pytest.mark.asyncio
+async def test_session_end_fires_once_with_its_reason_and_only_after_a_start(tmp_path):
+    ctx, _ = make(tmp_path, WindowedModel())
+    seen = record(ctx, "session_start", "session_end")
+
+    assert await ctx.end_session("exit") == []                              # 沒開始過：不跑
+    await ctx.begin_session("resume")
+    ran = await ctx.end_session("clear")
+    assert await ctx.end_session("exit") == []                              # 同一段對話只結束一次
+
+    assert [(n, p.get("source") or p.get("reason")) for n, p in seen] == [("session_start", "resume"),
+                                                                            ("session_end", "clear")]
+    assert [r.event for r in ran] == ["session_end"]
+
+
+@pytest.mark.asyncio
+async def test_clear_new_and_resume_end_the_old_session_and_start_the_new_one(tmp_path):
+    from penna.cli.commands import dispatch
+
+    from .helpers.commands import make_app
+
+    saved = Session.create(tmp_path)
+    saved.append({"role": "user", "content": "舊對話"})
+    app, _ = make_app(tmp_path)
+    ctx = app.agent
+    seen = record(ctx, "session_start", "session_end")
+    first_id = ctx.scope.session.id
+    await ctx.begin_session("startup")
+
+    await dispatch("/clear", app)
+    await dispatch("/new", app)
+    new_id = ctx.scope.session.id
+    await dispatch(f"/resume {saved.id}", app)
+
+    assert [(n, p.get("source") or p.get("reason")) for n, p in seen] == [
+        ("session_start", "startup"), ("session_end", "clear"), ("session_start", "clear"),
+        ("session_end", "other"), ("session_start", "startup"), ("session_end", "other"), ("session_start", "resume")]
+    ids = [p["session_id"] for _, p in seen]
+    assert ids == [first_id, first_id, first_id, first_id, new_id, new_id, saved.id]    # end 屬於舊對話，start 屬於新對話

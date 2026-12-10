@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from . import events as ev
 from .agent_registry import AgentRegistry
-from .hooks import HookDispatcher
+from .hooks import HookDispatcher, HookOrigin
 from .limits import BudgetLedger, RunLimits, bounded_gather
 from .usage import UsageTracker
 from ..config.defaults import float_constant, int_constant
@@ -287,6 +287,9 @@ class Agent:
     _frozen_prompt: tuple[list[Block], list[str]] | None = field(default=None, init=False, repr=False)
     # precompute 策略的背景摘要：要比單次 query（TurnRunner）活得久，所以由 Agent 持有。只有 lead 會用到
     sidecar: Sidecar | None = field(default=None, init=False, repr=False)
+    # session_start hook 給模型的上下文：下一則沒被擋下的使用者訊息帶一次（TurnRunner.start 取走）；_session_open：begin_session 之後、end_session 之前
+    session_context: str = field(default="", init=False, repr=False)
+    _session_open: bool = field(default=False, init=False, repr=False)
 
     @classmethod
     def create(cls, workdir: Path, model: ModelClient, session: Session, *, config: RunConfig | None = None,
@@ -312,6 +315,34 @@ class Agent:
         self.scope.usage.reset()
         if self.services.checkpoints is not None:
             self.services.checkpoints.adopt(session.checkpoint_records())
+
+    async def begin_session(self, source: str) -> list[ev.HookRan]:
+        """一段對話開始時跑 session_start hook（source：startup／resume／clear）。hook 的上下文留在 session_context，
+        等下一則使用者訊息一起送給模型；回傳的事件已記進這段對話，呼叫端只要顯示。"""
+        origin = HookOrigin(self.scope.session, self.scope.name, self.scope.depth)
+        self.session_context, events = await self.services.hooks.session_start(origin, source=source)
+        self._session_open = True
+        return self._recorded(events)
+
+    async def end_session(self, reason: str) -> list[ev.HookRan]:
+        """一段對話結束時跑 session_end hook（reason：exit／clear／other），要在換掉或清掉對話之前呼叫。
+        沒有 begin_session 過（啟動就失敗）的對話不跑；同一段對話只跑一次。"""
+        if not self._session_open:
+            return []
+        self._session_open = False
+        self.session_context = ""
+        events = await self.services.hooks.session_end(
+            HookOrigin(self.scope.session, self.scope.name, self.scope.depth), reason=reason)
+        return self._recorded(events)
+
+    def take_session_context(self) -> str:
+        context, self.session_context = self.session_context, ""
+        return context
+
+    def _recorded(self, events: list[ev.HookRan]) -> list[ev.HookRan]:
+        for e in events:
+            self.scope.session.record(e)
+        return events
 
     def reconfigure(self, **changes: Any) -> None:
         shown = any(k in PROMPT_CONFIG_FIELDS and getattr(self.config, k) != v for k, v in changes.items())

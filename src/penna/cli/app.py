@@ -601,6 +601,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     from rich.console import Console
     from rich.text import Text
 
+    from ..runtime.loop import install_hook_runners
     from .views import background_summary_label, context_estimate, effective_window, single_slot_notice, window_warnings
 
     json_out = bool(args.prompt) and args.output_format != "text"
@@ -636,6 +637,12 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         boot.flush_to(trace)
         trace.sample_resources(active_children=agent.services.jobs.live_count(),
                                active_tasks=agent.services.background_tasks.live_count(), phase="startup")
+    if json_out:   # session_start／session_end hook 的事件和請求本身的事件走同一個輸出
+        from .render import JsonOutput
+
+        out: Renderer | JsonOutput = JsonOutput(args.output_format == "stream-json", agent.scope.session.id)
+    else:
+        out = renderer
     exit_code = 0
     try:
         name, _, _ = await asyncio.gather(agent.scope.model.resolve_name(), agent.scope.model.probe_context_window(),
@@ -644,6 +651,10 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             console.print(Text(note, style="yellow"))
         if (slot_note := single_slot_notice(agent)) is not None:
             console.print(Text(slot_note, style="dim"))
+
+        install_hook_runners(agent)   # prompt 型 hook 在第一次 query 之前（session_start、/compact）就可能被叫到
+        for ran in await agent.begin_session("resume" if agent.scope.session.messages else "startup"):
+            out.handle(ran)
 
         if args.prompt:
             if agent.services.mcp is not None and agent.services.mcp.configs:
@@ -670,12 +681,6 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 if ALIASES.get(head.lower(), head.lower()) in HANDLERS:
                     console.print(Text(f"-p 不支援內建指令 {head}；請在互動模式使用，或把它寫成一般的問題。", style="red"))
                     return 2
-            if json_out:
-                from .render import JsonOutput
-
-                out = JsonOutput(args.output_format == "stream-json", agent.scope.session.id)
-            else:
-                out = renderer
             done = await run_once(prompt, agent, out, None)
             warn_trace_failure(agent.scope.session, console)
             return 0 if done and done.stop_reason == "end_turn" else 1
@@ -899,18 +904,26 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             trace.record_error(exc, component="cli", operation="run_session", fatal=True)
         raise
     finally:
-        if trace is not None:
-            trace.lifecycle("shutdown_start")
-            trace.sample_resources(active_children=agent.services.jobs.live_count(),
-                                   active_tasks=agent.services.background_tasks.live_count(), phase="shutdown")
-        interrupter.release()
-        _close_router(router)
-        if screen is not None:
-            screen.close()
-        agent.discard_sidecar("shutdown")   # 還在背景跑的摘要請求隨程式結束取消
-        await agent.services.aclose()
-        if trace is not None:
-            trace.lifecycle("shutdown_complete", status="error" if exit_code else "ok", exit_code=exit_code)
+        try:
+            try:   # 結束時的 hook 出錯，不改變這次結束的結果
+                for ran in await agent.end_session("exit"):
+                    out.handle(ran)
+            except Exception as exc:
+                if trace is not None:
+                    trace.record_error(exc, component="cli", operation="end_session", fatal=False)
+        finally:   # 在 hook 裡再按一次 Ctrl-C（取消）也一樣要清理
+            if trace is not None:
+                trace.lifecycle("shutdown_start")
+                trace.sample_resources(active_children=agent.services.jobs.live_count(),
+                                       active_tasks=agent.services.background_tasks.live_count(), phase="shutdown")
+            interrupter.release()
+            _close_router(router)
+            if screen is not None:
+                screen.close()
+            agent.discard_sidecar("shutdown")   # 還在背景跑的摘要請求隨程式結束取消
+            await agent.services.aclose()
+            if trace is not None:
+                trace.lifecycle("shutdown_complete", status="error" if exit_code else "ok", exit_code=exit_code)
     return 0
 
 

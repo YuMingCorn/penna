@@ -85,6 +85,10 @@ def _background_task_text(records: list[TaskRecord]) -> str:
 
 
 
+def _hook_block(tag: str, context: str) -> str:
+    return f"<{tag}>\n{context}\n</{tag}>" if context else ""
+
+
 def _steer_text(lines: list[str]) -> str:
     if not lines:
         return ""
@@ -189,6 +193,8 @@ def inject_turn_inputs(
     prompt: str = "",
     memory_context: str = "",
     pending_steers: Sequence[str] = (),
+    session_context: str = "",
+    prompt_context: str = "",
 ) -> list[ev.Event]:
     events: list[ev.Event] = []
     services, scope = agent.services, agent.scope
@@ -205,7 +211,8 @@ def inject_turn_inputs(
             events.append(ev.SteeringInjected(text=s, turn=turn))
     recovered = scope.session.take_recovery_note() if turn == 0 else ""
     content = "\n\n".join(x for x in (recovered, _notice_text(notices), _background_task_text(finished),
-                                      _steer_text(steers), prompt, memory_context) if x)
+                                      _steer_text(steers), _hook_block("session-start-hook", session_context), prompt,
+                                      memory_context, _hook_block("user-prompt-submit-hook", prompt_context)) if x)
     if turn == 0:
         scope.session.append({"role": "user", "content": content})
     elif content:   # 同一輪前面可能已注入 gate／hook 回饋：併進同一則 user 訊息
@@ -351,6 +358,7 @@ class TurnRunner:
         self.started = time.perf_counter()
         self.cp_taken = [False]
         self.cp_label = prompt.strip().splitlines()[0][:60] if prompt.strip() else "turn"
+        self.blocked: ev.TerminalHookStop | None = None   # user_prompt_submit hook 擋下了這則訊息：query 到此為止
         self.executor: StreamingToolExecutor | None = None
         self.pending: list[ToolCallState] = []
         self.steer_buffer: list[str] = []     # 已從輸入層取出、等 prepare_turn 注入的中途指示
@@ -375,10 +383,22 @@ class TurnRunner:
                                       guards=dict(cfg.guards), window_tokens=agent.window_tokens(),
                                       compact_clear_at=eff.clear_at, compact_summarize_at=eff.summarize_at,
                                       **engine_label(scope.model), **repetition_label(scope.model))
+        prompt_context = session_context = ""
+        if scope.is_lead:   # 擋下的訊息不送模型、不寫進對話、不用掉背景工作通知與復原提示，連記憶挑選的那次模型呼叫都省掉
+            gate, gate_events = await agent.services.hooks.user_prompt_submit(self.origin, prompt=self.prompt)
+            for ran in gate_events:
+                yield self.out(ran)
+            if gate.blocked:
+                reason = gate.reason or "（hook 沒有提供理由）"
+                self.blocked = ev.TerminalHookStop(reason=reason)
+                yield self.out(ev.Notice(text=f"user_prompt_submit hook 擋下了這則訊息，沒有送給模型：{reason}"))
+                return
+            prompt_context, session_context = gate.context, agent.take_session_context()
         memory_block, memory_events = await _select_memories(agent, self.prompt)
         for e in memory_events:
             yield self.out(e)
-        for e in inject_turn_inputs(agent, turn=0, prompt=self.prompt, memory_context=memory_block):
+        for e in inject_turn_inputs(agent, turn=0, prompt=self.prompt, memory_context=memory_block,
+                                    session_context=session_context, prompt_context=prompt_context):
             yield self.out(e)
 
     async def evaluate_termination(self, outcome: TurnOutcome) -> TurnDecision:
@@ -831,6 +851,9 @@ async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = 
     run = TurnRunner(agent, prompt, can_use_tool)
     async for e in run.start():
         yield e
+    if run.blocked is not None:
+        yield run.finalize(run.blocked)
+        return
     try:
         decision = await run.evaluate_termination(FirstTurn())
         while isinstance(decision, NextTurn):

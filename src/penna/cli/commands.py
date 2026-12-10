@@ -323,10 +323,14 @@ def cmd_sessions(app: App, args: str) -> Result | None:
 
 
 async def _switch_session(app: App, new: Session) -> Result:
+    for e in await app.agent.end_session("other"):      # 舊對話的 session_end 要在換掉它之前跑
+        app.renderer.handle(e)
     app.agent.adopt_session(new)
     app.console.print(f"目前對話：{new.id}（{len(new.messages)} 則訊息）  {new.path}", soft_wrap=True)
     for line in new.recovery.notices():
         app.console.print(Text(line, style="yellow"), soft_wrap=True)
+    for e in await app.agent.begin_session("resume" if new.messages else "startup"):
+        app.renderer.handle(e)
     return Result()
 
 
@@ -341,6 +345,8 @@ async def cmd_new(app: App, args: str) -> Result:
 
 @command("/clear", "", "清空目前對話的上下文", "session")
 async def cmd_clear(app: App, args: str) -> Result | None:
+    for e in await app.agent.end_session("clear"):      # 清掉之前跑：舊的上下文就要沒了
+        app.renderer.handle(e)
     app.agent.scope.session.replace([])
     app.agent.discard_sidecar("/clear")   # 背景摘要寫的是剛清掉的那段
     app.agent.refresh_system_prompt()   # 訊息清空：前綴快取本來就要重來，下一次請求換新的系統提示（新的記憶索引）
@@ -351,6 +357,8 @@ async def cmd_clear(app: App, args: str) -> Result | None:
     else:
         app.console.rule(style="dim")        # 一般終端機清不掉捲動紀錄：畫一條分隔線，線以上是已經清掉的對話
     app.console.print("已清空畫面與對話上下文")
+    for e in await app.agent.begin_session("clear"):
+        app.renderer.handle(e)
 
 
 @command("/resume", "<id>", "接續指定的對話存檔", "session", interactive_empty=True)
