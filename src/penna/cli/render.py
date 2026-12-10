@@ -926,6 +926,12 @@ class Renderer:
         elif isinstance(e, ev.BackgroundJobDone):
             self._line(f"· 背景工作 {e.job_id} 結束（exit {e.exit_code}）：{e.command}",
                        "#34d399" if e.exit_code == 0 else "#fbbf24")
+        elif isinstance(e, ev.MonitorEvent):
+            first = " ".join(e.lines[0].split()) if e.lines else ""
+            first = first if len(first) <= 160 else first[:159] + "…"
+            more = f"（另 {len(e.lines) - 1} 行）" if len(e.lines) > 1 else ""
+            self._line(f"· 監看 {e.job_id}（{e.description}）{'結束' if e.final else ''}：{first}{more}",
+                       "#fbbf24" if e.final else "#38bdf8")
         elif isinstance(e, ev.CompactionStarted):
             what = {"clear": "清除舊的工具輸出", "swap": "換上背景寫好的摘要"}.get(e.kind, "摘要對話")
             why = "伺服器回報上下文超長，" if e.reason == "overflow" else ""

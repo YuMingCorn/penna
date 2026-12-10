@@ -1026,7 +1026,8 @@ class PermissionEngine:
     def _rule_applies(self, rule: Rule, tool: Tool) -> bool:
         if rule.tool == tool.name:
             return True
-        return (rule.tool == "Read" and tool.kind == "read") or (rule.tool == "Edit" and tool.kind == "edit")
+        return ((rule.tool == "Read" and tool.kind == "read") or (rule.tool == "Edit" and tool.kind == "edit")
+                or (rule.tool == "Bash" and tool.kind == "bash"))    # Monitor runs a shell command: Bash rules bind it
 
     def _match_call(self, at: CheckScope, rule: Rule, tool: Tool, args: dict, segment: str | None = None) -> bool:
         if not self._rule_applies(rule, tool):

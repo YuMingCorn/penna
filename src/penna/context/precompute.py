@@ -291,7 +291,7 @@ def join_user_messages(old: str, new: str, budget: int) -> str:
 # What the system puts into a user message besides the user's own words (see USER_MESSAGE_EXCLUSIONS in compact.py).
 # <user-steering> is the user's own text and stays.
 _INJECTED_RX = re.compile(
-    r"<(session-recovered|background-job-done|background-task-done|selected-memories|stop-hook-feedback|"
+    r"<(session-recovered|background-job-done|background-task-done|monitor-event|selected-memories|stop-hook-feedback|"
     r"completion-gate-feedback|loop-guard-warning|loop-guard-strategy|repetition-warning|convergence-mode|skill)"
     r"\b[^>]*>.*?</\1>", re.S)
 _SECTION_SIX_RX = re.compile(r"^##[ \t]*6\.[ \t]+\S.*$", re.M)

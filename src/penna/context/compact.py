@@ -116,7 +116,7 @@ USER_MESSAGE_EXCLUSIONS = (
     "These are not user messages; leave them out: the Recovery Header of an earlier compaction (a message that starts "
     f"with <conversation-summary>, up to and including the line {RECOVERY_HEADER_END}; text after that line in the "
     "same message is the user's own), hook feedback (<stop-hook-feedback>, <completion-gate-feedback>), background "
-    "notices (<background-job-done>, <background-task-done>, <session-recovered>), loop warnings "
+    "notices (<background-job-done>, <background-task-done>, <monitor-event>, <session-recovered>), loop warnings "
     "(<loop-guard-warning>, <repetition-warning>), <selected-memories> blocks, skill bodies loaded by the /skill "
     "command (<skill name=...>), and tool results. Keep the user's typed text and the text inside <user-steering>.")
 

@@ -145,6 +145,15 @@ class BackgroundJobDone(Event):
 
 
 @dataclass(kw_only=True)
+class MonitorEvent(Event):
+    """One notice from a Monitor tool job: new stdout lines, or (final) why the monitor ended."""
+    job_id: str
+    description: str
+    lines: list[str]
+    final: bool = False
+
+
+@dataclass(kw_only=True)
 class Notice(Event):
     text: str
 

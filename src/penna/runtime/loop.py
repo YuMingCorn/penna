@@ -69,6 +69,11 @@ CanUseTool = Callable[[ev.PermissionRequest], Awaitable[PermissionResult]]
 def _notice_text(notices: list[JobNotice]) -> str:
     parts = []
     for n in notices:
+        if n.monitor is not None:   # the lines come from a command's stdout: they must not close the tag early
+            body = n.tail.replace("</monitor-event", "<\\/monitor-event")
+            description = n.monitor.replace('"', "'")
+            parts.append(f'<monitor-event id="{n.job_id}" description="{description}">\n{body}\n</monitor-event>')
+            continue
         parts.append(f'<background-job-done id="{n.job_id}" exit_code="{n.exit_code}">\n'
                      f"command: {n.command}\noutput tail:\n{n.tail.strip() or '(no output)'}\n"
                      f"</background-job-done>")
@@ -200,7 +205,11 @@ def inject_turn_inputs(
     services, scope = agent.services, agent.scope
     notices = services.jobs.drain(scope.name)
     for n in notices:
-        events.append(ev.BackgroundJobDone(job_id=n.job_id, command=n.command, exit_code=n.exit_code))
+        if n.monitor is not None:
+            events.append(ev.MonitorEvent(job_id=n.job_id, description=n.monitor, lines=n.tail.splitlines(),
+                                          final=n.final))
+        else:
+            events.append(ev.BackgroundJobDone(job_id=n.job_id, command=n.command, exit_code=n.exit_code))
     finished = services.background_tasks.drain(scope.task_owner)
     for r in finished:
         events.append(ev.Notice(text=f"背景任務 {r.id} {r.state}：{r.name}"))
