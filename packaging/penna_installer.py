@@ -304,7 +304,7 @@ def uninstall(folder: Path, *, registry: bool, purge: Path | None) -> list[str]:
     if registry:
         unregister(folder)
     me = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
-    names = [Path(str(n)).name for n in read_state(folder).get("files", OWNED)] + [STATE]   # 只看檔名，不出資料夾
+    names = [Path(str(n)).name for n in read_state(folder).get("files", OWNED)]   # 只看檔名，不出資料夾
     targets = [folder / n for n in names] + [*folder.glob("*.old"), *folder.glob("*.new")]
     left = []
     for path in dict.fromkeys(targets):
@@ -314,6 +314,11 @@ def uninstall(folder: Path, *, registry: bool, purge: Path | None) -> list[str]:
             path.unlink()
         except OSError:
             left.append(path.name)
+    if not left:                                  # 有檔案刪不掉就留著 install.json，關掉 penna 後才能再跑一次
+        try:
+            (folder / STATE).unlink()
+        except OSError:
+            left.append(STATE)
     if purge is not None and purge.is_dir():
         shutil.rmtree(purge, ignore_errors=True)
     if folder.is_dir() and not any(folder.iterdir()):
@@ -384,7 +389,7 @@ def run(mode: str, argv: list[str]) -> int:
                        .strip().lower() == "y"):
             purge = _penna_home()
         left = uninstall(folder, registry=registry, purge=purge)
-        if getattr(sys, "frozen", False) and Path(sys.executable).resolve().parent == folder:
+        if not left and getattr(sys, "frozen", False) and Path(sys.executable).resolve().parent == folder:
             _AFTER_EXIT.append(lambda: self_delete(folder))
         if left:
             print(f"這些檔案刪不掉（可能還在執行）：{', '.join(left)}。關掉 penna 後再執行一次")

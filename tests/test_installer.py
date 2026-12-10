@@ -55,6 +55,25 @@ def test_uninstall_deletes_only_what_penna_installed_and_refuses_other_folders(t
     assert (target / "notes.txt").is_file()
 
 
+def test_an_uninstall_blocked_by_a_running_penna_can_be_run_again(tmp_path, monkeypatch):
+    target = tmp_path / "app"
+    inst.install(_release(tmp_path / "r1", "1.0.0", {"penna.exe": b"a"}), target, source="", registry=False)
+    (target / "penna.exe.old").write_bytes(b"still running")
+    real = Path.unlink
+
+    def locked(path, *a, **k):
+        if path.name == "penna.exe.old":
+            raise PermissionError("in use")
+        real(path, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    assert inst.uninstall(target, registry=False, purge=None) == ["penna.exe.old"]
+    assert (target / "install.json").is_file()
+    monkeypatch.setattr(Path, "unlink", real)                            # 使用者關掉 penna 後再跑一次
+    assert inst.uninstall(target, registry=False, purge=None) == []
+    assert not target.exists()
+
+
 def test_a_failed_swap_midway_restores_the_files_already_replaced(tmp_path, monkeypatch):
     target = tmp_path / "app"
     inst.install(_release(tmp_path / "r1", "1.0.0", {"penna.exe": b"a", "update.exe": b"b"}), target,
