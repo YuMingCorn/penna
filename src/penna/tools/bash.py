@@ -176,7 +176,8 @@ class JobManager:
             if job.wal is not None:
                 code = job.proc.returncode
                 job.wal("bg_task_finished", task_id=job.id, state="killed" if code is None else f"exited {code}")
-            await asyncio.gather(*readers, return_exceptions=True)   # 取回 reader 的結果，不留未取回的例外
+            for r in readers:   # 取回 reader 的結果，不留未取回的例外
+                await asyncio.gather(r, return_exceptions=True)
         job.done = True
         if job.notify:
             self.notices.append(self._final_notice(job))

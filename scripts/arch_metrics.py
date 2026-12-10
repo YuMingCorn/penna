@@ -213,6 +213,7 @@ def hook_metrics() -> dict:
 # 每一個 ensure_future / create_task 的上限從哪裡來（鍵是「檔案:所在函式」）。新增一個沒列在這裡的就算沒有上限。
 SPAWN_BOUNDS: dict[str, str] = {
     "cli/app.py:run_interruptible": "one request or slash command at a time: the task is awaited before the next prompt",
+    "cli/idle_wake.py:next_line": "one prompt reader per idle wait; it is finished or cancelled before the next wait starts",
     "cli/launch.py:run_fullscreen": "one full-screen task per process",
     "cli/steering.py:scope": "one input reader per running request",
     "cli/steering.py:_kick": "one pump; a new one starts only after the previous one is done",
@@ -227,7 +228,7 @@ SPAWN_BOUNDS: dict[str, str] = {
     "runtime/limits.py:bounded_gather": "each task waits on the semaphore before it starts its work",
     "task/runner.py:start": "submit() refuses past limit (max_background_tasks)",
     "tools/bash.py:start": "start() refuses past limit (max_background_jobs)",
-    "tools/bash.py:_pump": "one output reader per background job; start() caps the jobs (max_background_jobs)",
+    "tools/bash.py:_pump": "one stdout reader (and one stderr reader for a monitor) per background job; start() caps the jobs (max_background_jobs)",
     "tools/mcp.py:start": "one stderr reader per running stdio server; start() returns early while the process exists, close() cancels it",
     "tools/shell.py:collect": "one output reader per running command",
     "tools/worktree.py:run": "one merge per tool call; tool calls wait for a tool slot",

@@ -475,6 +475,7 @@ def test_a_tool_is_hidden_from_the_model_exactly_when_an_unscoped_deny_rule_cove
 
     def covered(tool) -> bool:
         return any(r == tool.name or (r == "Read" and tool.kind == "read") or (r == "Edit" and tool.kind == "edit")
+                   or (r == "Bash" and tool.kind == "bash")      # Monitor runs a shell command: Bash rules bind it
                    for r in unscoped)
 
     hidden = {t.name for t in tools if engine.hidden_from_model(t)}
