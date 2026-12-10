@@ -398,3 +398,27 @@ async def test_a_killed_background_subagent_gets_no_stop_hook(tmp_path, dirs):
     assert [e for e, _ in seen] == ["subagent_start"] and seen[0][1]["agent_type"] == "general"
     await ctx.services.background_tasks.shutdown()                # 取消子 agent
     assert [e for e, _ in seen] == ["subagent_start"]
+
+
+# ---- /agents ------------------------------------------------------------------------
+
+from penna.cli.commands import dispatch
+
+from .helpers.commands import make_app, out, squash
+
+
+@pytest.mark.asyncio
+async def test_the_agents_command_lists_names_sources_descriptions_and_load_problems(tmp_path, dirs):
+    work, home, proj, user = dirs
+    write_agent(user, "scout", desc="finds files fast")
+    write_agent(proj, "reviewer", desc="reviews diffs")
+    write_agent(proj, "weird", extra="hooks: x\n")
+    app, console = make_app(tmp_path)
+    await dispatch("/agents", app)
+    assert "沒有任何具名 agent" in out(console)                           # 沒載入任何東西
+    app.agent.services.agent_defs = load_agent_defs(work, home)
+    await dispatch("/agents", app)
+    text = squash(out(console))
+    for needle in ("具名agent（3個）", "scout", "使用者", "findsfilesfast", "reviewer", "專案", "reviewsdiffs",
+                   "載入問題", "hooks", "已忽略"):
+        assert needle in text, needle

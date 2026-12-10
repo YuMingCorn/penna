@@ -1832,6 +1832,24 @@ def cmd_hooks(app: App, args: str) -> Result | None:
         c.print(f"  {spec.event:<17} {m}{spec.name}  ({spec.source})", soft_wrap=True)
 
 
+@command("/agents", "", "列出已載入的具名子 agent（名稱、來源、說明）與載入問題", "config")
+def cmd_agents(app: App, args: str) -> Result | None:
+    c, defs = app.console, app.agent.services.agent_defs
+    if defs is None or not (defs.agents or defs.errors):
+        c.print("沒有任何具名 agent（放在 ~/.penna/agents 或 <專案>/.penna/agents 的 <名稱>.md，"
+                "frontmatter 要有 name 與 description）")
+        return Result()
+    if defs.agents:
+        labels = {"user": "使用者", "project": "專案"}
+        rows = [[a.name, labels[a.source], a.description] for a in (defs.agents[n] for n in defs.names())]
+        c.print(section(c, f"具名 agent（{len(rows)} 個）",
+                        data_table(["名稱", "來源", "說明"], rows, align="left", wrap_columns=(2,)),
+                        subtitle="Agent 工具的 subagent_type 參數用名稱呼叫 · 改了檔案要重新啟動 penna"))
+    for err in defs.errors:
+        c.print(Text(f"載入問題：{err}", style="yellow"), soft_wrap=True)
+    return Result()
+
+
 @command("/worktrees", "", "列出任務的 worktree", "config")
 def cmd_worktrees(app: App, args: str) -> Result | None:
     c = app.console
