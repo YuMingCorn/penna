@@ -74,6 +74,9 @@ class BackgroundTaskRunner:
     def has_room(self, limit: int) -> bool:
         return self.live_count() < limit
 
+    def has_notices(self, owner: str) -> bool:
+        return bool(self._notices.get(owner))
+
     def drain(self, owner: str) -> list[TaskRecord]:
         ids = self._notices.pop(owner, [])
         delivered = [self._records[i] for i in ids]

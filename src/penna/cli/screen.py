@@ -751,6 +751,9 @@ class FullScreen:
             self.app.invalidate()
             self._complete_draft()
 
+    def has_draft(self) -> bool:
+        return bool(self.input_area.buffer.text.strip())
+
     def take_pending(self) -> list[str | None]:
         pending, self._pending = self._pending, []
         return pending

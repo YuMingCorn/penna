@@ -837,6 +837,10 @@ class InputRouter:
 
     pop_held = take_held
 
+    def has_draft(self) -> bool:
+        """The user has typed text in the input box that is not sent yet."""
+        return self.screen is not None and self.screen.has_draft()
+
     def waiting(self) -> tuple[list[str], list[str]]:
         lines: list[str] = []
         commands = list(self._held)

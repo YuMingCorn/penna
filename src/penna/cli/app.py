@@ -605,6 +605,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     from rich.text import Text
 
     from ..runtime.loop import install_hook_runners
+    from .idle_wake import IdleWake
     from .views import background_summary_label, context_estimate, effective_window, single_slot_notice, window_warnings
 
     json_out = bool(args.prompt) and args.output_format != "text"
@@ -685,6 +686,11 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     console.print(Text(f"-p 不支援內建指令 {head}；請在互動模式使用，或把它寫成一般的問題。", style="red"))
                     return 2
             done = await run_once(prompt, agent, out, None)
+            if running := [j for j in agent.services.jobs.jobs.values() if not j.done]:   # -p does not wait for them
+                from ..runtime import events as ev
+
+                out.handle(ev.Notice(text=f"{len(running)} background job(s) and monitor(s) were still running and are "
+                                          "stopped now: " + ", ".join(f"{j.id} ({j.command[:60]})" for j in running)))
             warn_trace_failure(agent.scope.session, console)
             return 0 if done and done.stop_reason == "end_turn" else 1
 
@@ -865,6 +871,10 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             trace.lifecycle("ready")
             trace.lifecycle("running", detail="repl")
         interrupter.serve(asyncio.get_running_loop(), asyncio.current_task())
+        wake = IdleWake(
+            has_notices=lambda: agent.services.jobs.has_notices(agent.scope.name)
+            or agent.services.background_tasks.has_notices(agent.scope.task_owner),
+            has_draft=router.has_draft, notify=lambda msg: console.print(Text(msg, style="dim")))
         while True:
             if interactive_tty:
                 _invalidate_tasks()
@@ -873,11 +883,15 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             if not router.is_interactive_tty:
                 console.print("\n[bold]>[/bold] ", end="")
             try:
-                line = await router.next_prompt()
+                if screen is None and router.is_interactive_tty:   # the thread that reads this prompt cannot be cancelled
+                    line: str | None = await router.next_prompt()
+                else:
+                    line = await wake.next_line(router.next_prompt)
             except EOFError:
                 break
-            line = line.strip()
-            if not line:
+            woken = line is None     # notices for the lead arrived while idle: run a turn whose message is just them
+            line = (line or "").strip()
+            if not line and not woken:
                 continue
             if line.startswith("/"):
                 if await run_command(line):
