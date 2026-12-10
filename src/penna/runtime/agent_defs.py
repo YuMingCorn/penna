@@ -4,7 +4,7 @@
 專案資料夾尚未受信任時不載入專案的定義（和專案 hook、MCP 一樣受信任閘門限制）。
 
 檔案格式：frontmatter 加內文。
-  name            必填。字母、數字、底線、點、連字號；"general" 保留給沒指定 subagent_type 的子 agent（hook 的 agent_type）。
+  name            必填。字母、數字、底線、點、連字號；"general-purpose" 保留給沒指定 subagent_type 的子 agent（hook 的 agent_type）。
   description     必填。列在 Agent 工具的說明裡，讓模型知道什麼時候該用。
   tools           選填，允許清單（逗號或 YAML 清單）。沒寫＝繼承全部工具。可寫 Bash(git status) 這種帶括號的寫法，括號部分忽略。
   disallowedTools 選填，從繼承的工具裡再拿掉。
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from ..tools.base import ToolContext
     from .agent import Agent
 
-GENERAL = "general"
+GENERAL = "general-purpose"
 AGENTS_DIR_NAME = "agents"
 KNOWN_FIELDS = frozenset({"name", "description", "tools", "disallowedTools", "model", "permissionMode", "maxTurns"})
 NAME_RX = re.compile(r"[A-Za-z0-9][\w.-]*")

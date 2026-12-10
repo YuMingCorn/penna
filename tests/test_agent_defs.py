@@ -66,7 +66,7 @@ def test_missing_name_or_description_bad_names_and_bad_values_are_reported(dirs)
     (folder / "noname.md").write_text("---\ndescription: d\n---\nbody\n", encoding="utf-8")
     (folder / "nodesc.md").write_text("---\nname: nodesc\n---\nbody\n", encoding="utf-8")
     (folder / "nofront.md").write_text("just text\n", encoding="utf-8")
-    write_agent(proj, "general", desc="reserved")
+    write_agent(proj, "general-purpose", desc="reserved")
     write_agent(proj, "bad name!", desc="spaces", fname="badname")
     write_agent(proj, "ok", extra="permissionMode: godmode\nmaxTurns: lots\n")
     defs = load_agent_defs(work, home)
@@ -347,10 +347,10 @@ async def test_the_hook_matcher_matches_agent_type_and_an_unnamed_subagent_is_ge
     only_reviewer, only_general, others = [], [], []
     hooks = ctx.services.hooks
     hooks.add("subagent_start", lambda p: only_reviewer.append(p["agent_type"]), matcher="review.*")
-    hooks.add("subagent_start", lambda p: only_general.append(p["agent_type"]), matcher="general")
+    hooks.add("subagent_start", lambda p: only_general.append(p["agent_type"]), matcher="general-purpose")
     hooks.add("subagent_stop", lambda p: others.append(p["agent_type"]), matcher="nobody")
     await run_all(ctx)
-    assert only_reviewer == ["reviewer"] and only_general == ["general"] and others == []
+    assert only_reviewer == ["reviewer"] and only_general == ["general-purpose"] and others == []
 
 
 @pytest.mark.asyncio
@@ -395,7 +395,7 @@ async def test_a_killed_background_subagent_gets_no_stop_hook(tmp_path, dirs):
         if seen:
             break
         await asyncio.sleep(0.01)
-    assert [e for e, _ in seen] == ["subagent_start"] and seen[0][1]["agent_type"] == "general"
+    assert [e for e, _ in seen] == ["subagent_start"] and seen[0][1]["agent_type"] == "general-purpose"
     await ctx.services.background_tasks.shutdown()                # 取消子 agent
     assert [e for e, _ in seen] == ["subagent_start"]
 

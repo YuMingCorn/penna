@@ -175,9 +175,6 @@ def _report(name: str, done: ev.Done | None, note: str) -> tuple[str, str, int, 
     return f"{header}\n{body or empty}", stop, turns, final
 
 
-GENERAL_PURPOSE = "general-purpose"
-
-
 def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
     counter = itertools.count(1)
 

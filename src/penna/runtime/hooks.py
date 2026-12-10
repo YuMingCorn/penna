@@ -519,7 +519,7 @@ class HookDispatcher:
 
     async def subagent_start(self, origin: HookOrigin, *, agent_type: str, description: str,
                              prompt: str) -> list[ev.HookRan]:
-        """子 agent 開始前（origin 是父 agent）。agent_type 是具名 agent 名稱，未指定時是 "general"。只通知。"""
+        """子 agent 開始前（origin 是父 agent）。agent_type 是具名 agent 名稱，未指定時是 "general-purpose"。只通知。"""
         _, events = await self._run(origin, "subagent_start",
                                     {"agent_type": agent_type, "description": description, "prompt": prompt})
         return events
