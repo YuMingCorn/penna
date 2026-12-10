@@ -1,4 +1,4 @@
-"""Hooks：Agent 迴圈的六個生命週期點，全部經過一個 HookDispatcher。
+"""Hooks：Agent 迴圈的十三個生命週期點，全部經過一個 HookDispatcher。
 
 生命週期點（HOOK_EVENTS）：
   before_tool  權限判定前。可以擋下（deny）、改寫判定（allow／deny／ask）、改寫工具輸入（updatedInput）、
@@ -15,8 +15,30 @@
                一個工具呼叫被拒絕時（deny 規則、硬拒絕清單、模式、before_tool hook、使用者或非互動模式的拒絕）。
                payload 有 tool_name、tool_input、reason；只通知，結果不影響判定。參數錯誤、不存在的工具與重複失敗的
                斷路器拒絕不算權限拒絕，不觸發。matcher 比對工具名稱。
+  session_start
+               一段對話開始：啟動（startup）、接續舊對話（resume）、/clear 之後（clear）。payload 有 source，matcher 比對 source。
+               回傳的上下文（additionalContext）在下一則沒被擋下的使用者訊息裡送給模型一次（<session-start-hook>）。
+               -p 與互動模式都在啟動時、第一則訊息之前跑；/clear、/new、/resume 在切換完成後跑。
+  session_end  一段對話結束：離開程式（exit）、/clear（clear）、/new 或 /resume 換掉它（other）。payload 有 reason，matcher 比對 reason。
+               在舊對話被換掉或清掉之前跑；只通知。
+  user_prompt_submit
+               使用者訊息送給模型之前（只有主 agent）。payload 有 prompt；不看 matcher。擋下（exit 2 或 decision: block）＝
+               這則訊息不送給模型、不寫進對話，把理由顯示給使用者，這次請求以 hook_stop 結束；回傳的上下文附在這則訊息後面
+               （<user-prompt-submit-hook>）。
+  subagent_start
+               子 agent 開始前（origin 是父 agent）。payload 有 agent_type（具名 agent 的名稱，未指定是 general）、description、
+               prompt；matcher 比對 agent_type；只通知。
+  subagent_stop
+               子 agent 結束後（origin 是父 agent）。payload 有 agent_type、description、stop_reason、final_text；matcher 比對
+               agent_type；只通知。要讓子 agent 續行用 on_stop。
+  before_compact
+               壓縮開始時（只有主 agent）。payload 有 trigger：手動 /compact 是 manual，門檻與溢位是 auto；matcher 比對 trigger。
+               一次壓縮只跑一次（先清除再升級成摘要、換手後接著摘要都算一次）；只通知。
+  after_compact
+               壓縮做完時（只有主 agent）。payload 有 trigger、tokens_before、tokens_after；matcher 比對 trigger。
+               「沒變短」與摘要失敗但對話保持原樣也會跑（tokens_after 等於 tokens_before）；被取消的壓縮不跑。只通知。
 
-settings.json 的格式（結構與 Claude Code 相同，事件名稱只接受上面六個；其他名稱記進 errors，不載入）：
+settings.json 的格式（結構與 Claude Code 相同，事件名稱只接受上面十三個；其他名稱記進 errors，不載入）：
   "hooks": {"before_tool": [{"matcher": "Bash|Edit", "hooks": [{"type": "command", "command": "...", "timeout": 60}]}]}
 
 執行類型（EXECUTORS 登錄表）：
@@ -30,7 +52,9 @@ settings.json 的格式（結構與 Claude Code 相同，事件名稱只接受�
 每個 hook 都有逾時：command／http 最多 HOOK_TIMEOUT_CAP_S 秒，prompt 最多 HOOK_PROMPT_TIMEOUT_CAP_S 秒。
 一個事件最多 MAX_HOOKS_PER_EVENT 個設定檔 hook（command／http／prompt）；程式內部註冊的 python hook 數量固定，不計入。
 同一事件符合 matcher 的 hooks 並行執行，結果依註冊順序合併。
-matcher 是正規表示式（完整比對），空字串或 "*" 代表全部；on_stop 以外的事件比對工具名稱。
+matcher 是正規表示式（完整比對），空字串或 "*" 代表全部；比對的欄位依事件而定（MATCH_FIELD）：工具事件是工具名稱，
+subagent_start／subagent_stop 是 agent_type，before_compact／after_compact 是 trigger，session_start 是 source，
+session_end 是 reason；on_stop 與 user_prompt_submit 不看 matcher。
 """
 
 from __future__ import annotations

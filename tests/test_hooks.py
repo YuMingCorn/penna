@@ -1,4 +1,4 @@
-"""HookDispatcher：六個生命週期點（before_tool / after_tool / after_edit / on_stop / on_error / on_permission_denied）、設定檔載入、
+"""HookDispatcher：十三個生命週期點（工具六個，加上 session_start／session_end／user_prompt_submit／subagent_start／subagent_stop／before_compact／after_compact）、設定檔載入、
 合併規則、四種執行類型（command / http / prompt / python）、上限，以及接到 agent 迴圈的行為。"""
 
 from __future__ import annotations
