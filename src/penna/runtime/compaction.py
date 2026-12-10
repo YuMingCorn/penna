@@ -22,6 +22,7 @@ from ..context.precompute import (USER_MESSAGES_REBUILT_NOTE, Sidecar, SidecarSt
                                   prefix_hash, run_shards, snapshot_boundary, text_hash)
 from ..runtime import events as ev
 from ..runtime.executor import _workdir_relative_path
+from ..runtime.hooks import HookOrigin
 from ..runtime.trace import traced
 from ..utils.redact import redact
 
@@ -319,7 +320,7 @@ async def _swap(agent: Agent, tokens: Tokens, prompt: str, cfg: CompactionConfig
     usage.set_context_tokens(after)
     yield ev.CompactionDone(kind="swap", tokens_before=before, tokens_after=after, detail=detail)
     if after >= cfg.precompute_at:   # still above the Swap Point: summarize at once; above the Precompute Point: next Sidecar
-        async for e in compact_context(agent, tokens, prompt):
+        async for e in _compact_pass(agent, tokens, prompt):   # the same compaction: the hooks do not fire again
             yield e
 
 
@@ -572,7 +573,37 @@ STRATEGIES: dict[str, CompactionPipeline] = {
 
 async def compact_context(agent: Agent, tokens: Tokens, prompt: str,
                           force_reason: str | None = None, extra: str = "") -> AsyncIterator[ev.Event]:
-    """依門檻（或 force_reason="overflow" 時強制）壓縮。產生 Compaction 事件。"""
+    """依門檻（或 force_reason="overflow" 時強制）壓縮。產生 Compaction 事件。
+
+    before_compact／after_compact hook 在這裡跑，每次壓縮各一次（只有主 agent；trigger：手動 /compact 是 manual，其餘是 auto）：
+    一次壓縮可能先清除再升級成摘要，或換手後接著摘要，整段只算一次。before 在第一個階段開始、還沒動手時跑；
+    after 在整段做完後跑，帶最前面的 tokens_before 與最後的 tokens_after。門檻沒到、什麼都沒做的那一趟不觸發。
+    「沒變短」與摘要失敗但對話保持原樣也算做完（tokens_after 等於 tokens_before）；被取消的壓縮沒有 after。"""
+    if not agent.scope.is_lead:
+        async for e in _compact_pass(agent, tokens, prompt, force_reason, extra):
+            yield e
+        return
+    hooks = agent.services.hooks
+    origin = HookOrigin(agent.scope.session, agent.scope.name, agent.scope.depth)
+    trigger = "manual" if force_reason == "manual" else "auto"
+    first_before: int | None = None
+    last_after: int | None = None
+    async for e in _compact_pass(agent, tokens, prompt, force_reason, extra):
+        yield e
+        if isinstance(e, ev.CompactionStarted) and first_before is None:
+            first_before = e.tokens_before
+            for ran in await hooks.before_compact(origin, trigger=trigger):
+                yield ran
+        elif isinstance(e, ev.CompactionDone):
+            last_after = e.tokens_after
+    if first_before is not None and last_after is not None:
+        for ran in await hooks.after_compact(origin, trigger=trigger, tokens_before=first_before,
+                                             tokens_after=last_after):
+            yield ran
+
+
+async def _compact_pass(agent: Agent, tokens: Tokens, prompt: str,
+                        force_reason: str | None = None, extra: str = "") -> AsyncIterator[ev.Event]:
     cfg = agent.effective_compaction()
     system = agent.system_prompt()
     p = Pass(before=tokens.current(system, agent.scope.session.messages), cfg=cfg, system=system,
