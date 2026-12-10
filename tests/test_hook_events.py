@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from penna.context.compact import CompactionConfig, estimate_tokens
+from penna.context.compact import CompactionConfig, estimate_tokens, is_cleared
 from penna.context.session import Session
 from penna.model.dialect import WindowFact
 from penna.runtime import events as ev
@@ -87,6 +87,27 @@ async def test_threshold_compaction_fires_once_with_trigger_auto(tmp_path):
     assert [n for n, _ in seen] == ["before_compact", "after_compact"]
     assert {p["trigger"] for _, p in seen} == {"auto"}
     assert seen[0][1]["agent_name"] == "lead" and of(events, ev.CompactionDone)
+
+
+@pytest.mark.asyncio
+async def test_before_compact_sees_the_conversation_before_the_clear_stage_changes_it(tmp_path):
+    (tmp_path / "big.txt").write_text("y" * 3000, encoding="utf-8")
+    (tmp_path / "big2.txt").write_text("y" * 3000, encoding="utf-8")
+    model = WindowedModel(call("Read", {"file_path": "big.txt"}, "c1"), call("Read", {"file_path": "big2.txt"}, "c2"),
+                          text("讀完了"))
+    ctx, s = make(tmp_path, model, clear_at=10**9, summarize_at=10**9, keep_tool_results=1)
+    base = estimate_tokens([{"role": "system", "content": ctx.system_prompt()}])
+    ctx.reconfigure(compaction=CompactionConfig(clear_at=base + 1100, summarize_at=10**9, keep_tool_results=1))
+    tool_outputs: dict[str, list[str]] = {}
+    for name in ("before_compact", "after_compact"):
+        ctx.services.hooks.add(name, lambda payload, name=name: tool_outputs.setdefault(
+            name, [str(m["content"]) for m in s.messages if m["role"] == "tool"]), name=name)
+
+    events = await collect(query("讀兩次", ctx))
+
+    assert of(events, ev.CompactionStarted)[0].kind == "clear"
+    assert not any(is_cleared(c) for c in tool_outputs["before_compact"])      # 動手之前：舊輸出還在
+    assert is_cleared(tool_outputs["after_compact"][0])                        # 做完之後：最舊的那筆已清掉
 
 
 class ClearThenSummarize:

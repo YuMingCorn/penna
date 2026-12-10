@@ -392,8 +392,8 @@ class ToolOutputClearer:
         updates = [{"index": i, "tool_call_id": str(candidate[i].get("tool_call_id") or ""),
                     "content": candidate[i]["content"]}
                    for i in range(len(candidate)) if candidate[i] is not session.messages[i]]
+        yield ev.CompactionStarted(kind="clear", reason=reason, tokens_before=before)   # before_compact hook: nothing is cleared yet
         session.clear_outputs(updates)
-        yield ev.CompactionStarted(kind="clear", reason=reason, tokens_before=before)
         if session.trace is not None:
             session.trace.record("compaction_cleared", agent=name, tool_call_ids=cleared)
         # 舊的工具輸出被改寫，前綴快取從第一筆被清掉的開始就要重算：這時才換新的系統提示（接著要做摘要時，摘要請求仍用 p.system）
