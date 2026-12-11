@@ -28,8 +28,12 @@
 - 機率式 LLM 裁判（`auto` 模式的 `PermissionClassifier` 與 `prompt` 型 hook）改由使用者層 `~/.penna/settings.json` 的 `llm_judges_enabled`（或頂層 `llmJudgesEnabled`）控制，預設關閉並採 fail-closed，專案層設定只能關閉、不可開啟。
 - 收緊 `plan` 模式為零副作用唯讀邊界，將 `plan` 檢查移至 `auto_allow` 之前，阻擋 `TaskCreate`、`TaskUpdate`、`KillShell`、`Browser` 導航以及 `Agent` 的 `stop` 與強制 `worktree` 隔離。
 - 專案層 `prompt` 型 hook、專案層 Skill 與專案 `skillPaths` 納入工作區信任閘門，未信任前不載入。
+- 移除 `/monitor` 斜線指令別名（統一使用 `/jobs` 檢視背景作業與 Monitor 串流）並淘汰獨立的 `ModelAddPanel`（`/model add` 改直接複用 `NodeForm`）。
 
 ### 新增
+
+- 新增 [ADR 0009](docs/adr/0009-unix-tui-panel-interaction-contract.md)，統一全部 TUI 互動面板的 UNIX 鍵盤規約：所有文字與選擇列採兩段式 `Enter` 進出編輯、導覽模式支援 `j`/`k`/`g`/`G` 且左右鍵不誤改值、`Esc`/`q` 逐層返回、所有破壞性操作統一走 `y`/`n` 確認（`Enter` 絕不誤刪）。
+- `/jobs` 面板改稱「背景作業與監控」以對齊 `GLOSSARY.md`，並新增 `u` 鍵透過 `JobManager.detach_monitor` 僅解除掛載式 Monitor 而不中止底層背景 Shell 行程。
 
 - `Agent` 工具新增選用 `action` 參數（`spawn`、`status`、`stop`）以便查詢與中止背景子代理，並將 `isolation` 預設改為 `auto`（乾淨 git 樹自動建立 worktree、髒污樹發出警告不隱性分叉、非 git 目錄與 `plan` 模式略過）。
 - 支援同程序父子代理之間的任務所有權移交與完成權限，保留無關並發子代理的認領衝突防護。

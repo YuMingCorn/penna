@@ -30,7 +30,7 @@ _Avoid_: Blocking subagent, shell job
 
 **Background Shell Job**:
 A detached shell process running outside the active turn and managed separately from a **Background Subagent**. Its live output can be attached to a **Monitor Stream**.
-_Avoid_: Subagent task, foreground command
+_Avoid_: Background task, subagent task, foreground command
 
 **Permission Queue**:
 An ordered queue of pending tool approval requests from a **Background Subagent**. The main interface displays each request without blocking user input.
@@ -41,7 +41,7 @@ A dedicated git working tree and branch assigned to a **Background Subagent** or
 _Avoid_: Shared dirty workspace, separate agent vs task worktree
 
 **Monitor Stream**:
-A live stdout event feed attached to a new command or an existing background shell job. It sends new output lines as events into the active agent loop.
+A live stdout event feed attached to a new command or an existing **Background Shell Job**. It sends new output lines as events into the active agent loop.
 _Avoid_: Polling job output
 
 **Deferred Tool**:
@@ -55,6 +55,14 @@ _Avoid_: Dry-run mode, advisory planning
 **Lifecycle Hook**:
 A deterministic interception point in the agent loop that runs outside the model to enforce checks, block completion, or inject feedback.
 _Avoid_: Prompt reminder, soft guardrail
+
+**Checkpoint**:
+An immutable snapshot of workspace files captured before mutating work without altering git commit history.
+_Avoid_: Git commit, stash, backup branch
+
+**Rewind**:
+A session rollback to an earlier user turn that branches conversation history, restores workspace files from a **Checkpoint**, or both, while saving an undo **Checkpoint** first.
+_Avoid_: File-only undo, draft clear
 
 ### Context and reuse
 
