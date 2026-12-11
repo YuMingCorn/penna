@@ -100,7 +100,7 @@ def test_a_subagent_works_in_a_fresh_context_and_only_its_report_comes_back_to_t
     parent_first, sub_first, sub_second, parent_last = server.requests
     assert "Ask a subagent" in all_text(parent_first) and "Ask a subagent" not in all_text(sub_first)   # fresh context
     assert message_text(sub_first.messages[-1]) == "Read secret.txt and report its content verbatim."
-    assert "MergeTaskWorktree" in parent_first.tool_names and "MergeTaskWorktree" not in sub_first.tool_names
+    assert "MergeWorktree" in parent_first.tool_names and "MergeWorktree" not in sub_first.tool_names
     assert "swordfish" in tool_texts(sub_second)[-1]
     report = tool_texts(parent_last)[-1]
     assert "SUB-REPORT: secret.txt says swordfish." in report

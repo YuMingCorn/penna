@@ -163,8 +163,8 @@ async def test_single_shot_prompt_starting_with_a_skill_name_loads_the_skill(iso
     assert [(u["name"], u["via"]) for u in _usage_lines(work)] == [("release", "slash")]
 
 
-async def test_single_shot_in_restricted_mode_still_loads_the_project_skill(isolated_env, monkeypatch):
-    """沒信任、專案帶 command hook：受限模式只略過 hook、MCP 與端點設定；skill 只是文字，照常載入，penna 照常回答。"""
+async def test_single_shot_in_restricted_mode_skips_untrusted_project_skill(isolated_env, monkeypatch):
+    """ADR 0005：沒信任的專案帶風險時，專案 Skill 不載入，避免未授權儲存庫注入流程指示。"""
     work = isolated_env
     monkeypatch.delenv("AGENT_TRUST", raising=False)
     _skill(work, "release", "發版流程", BODY)
@@ -180,7 +180,7 @@ async def test_single_shot_in_restricted_mode_still_loads_the_project_skill(isol
         await server.wait_closed()
     assert code == 0
     assert any("chat/completions" in str(h) for h in hits)
-    assert [(u["name"], u["via"]) for u in _usage_lines(work)] == [("release", "slash")]
+    assert _usage_lines(work) == []
 
 
 async def test_single_shot_keeps_other_slash_text_unchanged(isolated_env):

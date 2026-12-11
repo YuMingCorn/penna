@@ -239,7 +239,7 @@ async def test_cancel_during_worktree_merge_thread_reports_what_git_did(tmp_path
 
     mgr._git = seam
 
-    model = FakeModel(call("MergeTaskWorktree", {"taskId": task_rec.id}, "c1"), text("never reached"))
+    model = FakeModel(call("MergeWorktree", {"taskId": task_rec.id}, "c1"), text("never reached"))
     ctx = make_agent(tmp_path, model, mode="default", session=Session.create(tmp_path))
     ctx.use_tasks(store, 0)
     ctx.use_worktrees(mgr)

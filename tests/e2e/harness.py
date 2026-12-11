@@ -369,23 +369,27 @@ def _kill_tree(proc: subprocess.Popen[str]) -> None:
     proc.kill()
 
 
-def run_penna(workdir: Path, server: ScriptedModelServer, prompt: str, *args: str, home: Path | None = None,
-              env: dict[str, str] | None = None, trust: bool = True, timeout: float = 90.0) -> Result:
-    """Run `python -m penna -p <prompt> --output-format stream-json` in `workdir` against `server`.
+def run_penna(workdir: Path, server: ScriptedModelServer, prompt: str | None, *args: str, home: Path | None = None,
+              env: dict[str, str] | None = None, trust: bool = True, timeout: float = 90.0,
+              stdin_text: str | None = None) -> Result:
+    """Run `python -m penna -p [prompt] --output-format stream-json` in `workdir` against `server`.
 
     `args` are extra penna flags (`--mode plan`, `--resume ID`, ...); `env` adds or overrides environment variables.
+    When `stdin_text` is given, it is piped into stdin; when `prompt` is None, bare `-p` is passed.
     A run that outlives `timeout` is killed (with its children) and the test fails with its output.
     """
     home = home or _default_home(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
-    argv = [sys.executable, "-m", "penna", "-p", prompt, "--output-format", "stream-json",
+    p_args = ["-p"] if prompt is None else ["-p", prompt]
+    argv = [sys.executable, "-m", "penna", *p_args, "--output-format", "stream-json",
             "--base-url", server.base_url, "--api-key", API_KEY, "--model", server.model,
             "--workdir", str(workdir), *(["--trust"] if trust else []), *args]
     proc = subprocess.Popen(argv, cwd=workdir, env={**isolated_env(home, server), **(env or {})},
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", errors="replace")
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_tree(proc)
         stdout, stderr = proc.communicate(timeout=15)

@@ -128,6 +128,7 @@ async def test_a_failing_classifier_call_is_traced_with_its_error(tmp_path):
 async def test_prompt_hook_call_lands_in_the_trace(tmp_path):
     judge = JudgeModel(text('{"ok": true}'))
     ctx, s = _agent(tmp_path, FakeModel(text("done")))
+    ctx.reconfigure(llm_judges_enabled=True)
     ctx.services.model_pool = ModelPool.single(judge)                      # prompt hook 預設用 classifier 角色的模型
     ctx.services.hooks.add_hook("on_stop", {"type": "prompt", "prompt": "Is this request fine?"})
 
@@ -144,6 +145,7 @@ async def test_prompt_hook_call_lands_in_the_trace(tmp_path):
 async def test_prompt_hook_under_an_unsaved_session_writes_nothing(tmp_path):
     judge = JudgeModel(text('{"ok": true}'))
     ctx, s = _agent(tmp_path, FakeModel(text("lead done")), persist=False)
+    ctx.reconfigure(llm_judges_enabled=True)
     ctx.services.model_pool = ModelPool.single(judge)
     ctx.services.hooks.add_hook("on_stop", {"type": "prompt", "prompt": "Review the request."})
 

@@ -88,6 +88,7 @@ async def test_the_lead_finishes_on_the_fallback_node(tmp_path, failure):
     a, b, _ = nodes(failure)
     pool = pool_of(a, b, routing=RoleRouting(lead="a"), fallback=["b"])
     agent = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False)
+    agent.reconfigure(llm_judges_enabled=True)
     events = await run_query(agent, "hi")
     assert events[-1].stop_reason == "end_turn" and events[-1].final_text == "answer from b"
     assert agent.scope.session.messages[-1] == {"role": "assistant", "content": "answer from b"}   # 斷線前的字作廢
@@ -193,6 +194,7 @@ async def test_a_single_node_backs_off_and_retries_twice_before_the_request_fail
     a = FlakyNode("a", decide, "503", "503", "503")
     pool = pool_of(a, routing=RoleRouting(lead="a"))
     agent = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False)
+    agent.reconfigure(llm_judges_enabled=True)
     events = await run_query(agent, "hi")
     assert events[-1].stop_reason == "error" and a.calls == 3 and pool.slept == [0.5, 1.0]
 
@@ -202,6 +204,7 @@ async def test_a_single_node_that_recovers_on_the_retry_finishes_the_request(tmp
     a = FlakyNode("a", decide, "drop")
     pool = pool_of(a, routing=RoleRouting(lead="a"))
     agent = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False)
+    agent.reconfigure(llm_judges_enabled=True)
     events = await run_query(agent, "hi")
     assert events[-1].final_text == "answer from a" and a.calls == 2 and pool.slept == [0.5]
     assert any(isinstance(e, ev.Notice) and "串流中途斷線" in e.text and "重送" in e.text for e in events)
@@ -335,6 +338,7 @@ async def test_a_prompt_hook_in_the_agent_loop_judges_on_the_fallback_node(tmp_p
 
     pool = pool_of(a, b, FlakyNode("c", lead_reads), routing=RoleRouting(lead="c", classifier="a"), fallback=["b"])
     agent = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, memory_select=False)
+    agent.reconfigure(llm_judges_enabled=True)
     agent.services.hooks.load_settings([("s.json", {"before_tool": [{"matcher": "Read", "hooks": [
         {"type": "prompt", "prompt": "Is {{tool_name}} safe?"}]}]})])
     events = await run_query(agent, "read notes.txt")

@@ -78,16 +78,13 @@ def _risky_project(tmp_path: Path) -> Path:
 # ---- 風險摘要的資料形狀 ---------------------------------------------------------------------------
 
 def test_a_folder_without_startup_risks_has_none(tmp_path):
-    """說明檔、Skill、權限規則、prompt hook（只呼叫使用者自己的模型，不執行程式）、與端點無關的 .env：都不算風險。"""
+    """說明檔、權限 deny/ask 規則與端點無關的 .env 都不算風險；專案 Skill、skillPaths 與 prompt hook 納入信任閘門（ADR 0005）。"""
     project = _project(tmp_path)
     _write(project / "AGENTS.md", "# rules\n")
-    _write(project / ".penna" / "skills" / "demo" / "SKILL.md", "---\nname: demo\ndescription: x\n---\n")
     _write(project / ".penna" / "settings.json", {
         "permissions": {"ask": ["Bash(git push:*)"], "deny": ["Bash(rm:*)"], "defaultMode": "acceptEdits"},
         "model": {"context_tokens": 50_000},
-        "skillPaths": ["vendor"],
         "models": {"sampling": {"lead": {"top_p": 0.9}}},
-        "hooks": {"before_tool": [{"hooks": [{"type": "prompt", "prompt": "ok?"}]}]},
     })
     _write(project / ".env", "AGENT_MAX_TURNS=20\nAGENT_LANGUAGE=en\n")
     summary = scan_workspace_risks(project, home=tmp_path / "no-home", cwd=project)
@@ -112,19 +109,17 @@ def test_a_hook_without_a_type_is_a_command_hook(tmp_path):
     assert [h.detail for h in _of_kind(_scan(project, tmp_path), "hook")] == ["on_stop：rm -rf x"]
 
 
-def test_restricted_mode_keeps_only_prompt_hooks(tmp_path):
-    """白名單而不是黑名單：只有 prompt hook 留下。type 寫成別的字（大小寫、新類型、已移除的 agent）一律不載入，
-    不論 HookDispatcher 將來怎麼解讀它。沒有 type 的條目是 command hook，算風險。"""
+def test_restricted_mode_strips_all_project_hooks_including_prompt(tmp_path):
+    """ADR 0005：受限模式下專案所有 hook（含 command、http、prompt）一律不載入並記錄為風險。"""
     project = _project(tmp_path)
-    keep = [{"type": "prompt", "prompt": "ok?"}]
-    drop = [{"type": "command", "command": "a"}, {"command": "b"}, {"type": "http", "url": "http://x/h"},
-            {"type": "Command", "command": "c"}, {"type": "exec", "command": "d"}, {"type": "", "command": "e"},
-            {"type": "agent", "prompt": "check"}]   # agent 已移除：和不明類型一樣靜默丟掉，不列入風險
-    _write(project / ".penna" / "settings.json", {"hooks": {"on_stop": [{"matcher": "", "hooks": [*keep, *drop]}]}})
+    entries = [{"type": "prompt", "prompt": "ok?"}, {"type": "command", "command": "a"}, {"command": "b"},
+               {"type": "http", "url": "http://x/h"}, {"type": "Command", "command": "c"},
+               {"type": "exec", "command": "d"}, {"type": "", "command": "e"}, {"type": "agent", "prompt": "check"}]
+    _write(project / ".penna" / "settings.json", {"hooks": {"on_stop": [{"matcher": "", "hooks": entries}]}})
     s = load_settings(project, home=tmp_path / "no-home", restrict_project=True)
     kept = [h for _source, hooks in s.hooks for groups in hooks.values() for g in groups for h in g["hooks"]]
-    assert kept == keep
-    assert [i.detail.split("：")[1] for i in s.skipped] == ["a", "b", "把事件內容送到 http://x/h", "e"]   # 能執行的才列出
+    assert kept == []
+    assert [i.detail.split("：")[1] for i in s.skipped] == ["ok?", "a", "b", "把事件內容送到 http://x/h", "e"]
 
 
 def test_http_hooks_are_risks_because_they_send_events_to_the_repos_url(tmp_path):
@@ -294,9 +289,9 @@ def test_restrict_project_skips_risks_and_keeps_everything_else(tmp_path):
     project, home = _everything_project(tmp_path)
     s = load_settings(project, home=home, restrict_project=True)
 
-    assert _hook_commands(s) == ["user hook"]                       # 使用者層的 hook 還在，專案的 command 與 http 不在
+    assert _hook_commands(s) == ["user hook"]                       # 使用者層的 hook 還在，專案的 command、http 與 prompt 不在
     kept = [h["type"] for _src, blocks in s.hooks for groups in blocks.values() for g in groups for h in g["hooks"]]
-    assert "prompt" in kept and "http" not in kept
+    assert "prompt" not in kept and "http" not in kept
     assert s.post_edit_checks == []
     assert s.mcp_servers == {"shared": {"command": "user-server"}}  # 同名的使用者層伺服器不被專案的覆蓋，也不被拿掉
     assert (s.model.base_url, s.model.api_key, s.model.model) == ("http://user-server:1/v1", "user-key", "user-model")
@@ -305,8 +300,8 @@ def test_restrict_project_skips_risks_and_keeps_everything_else(tmp_path):
     # 其他設定照常
     assert s.allow == [] and s.deny == ["Bash(rm:*)"] and s.config["temperature"] == 0.3
     assert s.model.context_tokens == 50_000 and s.role_sampling == {"lead": {"top_p": 0.9}}
-    assert [p.name for p in s.skill_paths] == ["vendor"]
-    assert {i.kind for i in s.skipped} == {"hook", "mcp", "endpoint", "permission"}
+    assert s.skill_paths == []
+    assert {i.kind for i in s.skipped} == {"hook", "mcp", "endpoint", "permission", "skill"}
     assert SECRET not in "\n".join(i.detail for i in s.skipped)
 
 

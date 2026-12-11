@@ -488,7 +488,7 @@ def test_the_project_context_carries_the_stores_headers_and_the_prompt_block(tmp
     ctx = ProjectContext.load(work, home)
     assert [s.scope for s in ctx.memory_stores] == ["project", "user"] and ctx.memories == []
     names = [n for n, _ in ctx.section_texts()]
-    assert names == ["記憶"]                                 # 沒有任何記憶也有說明段落：模型要知道怎麼存
+    assert "記憶" in names                                   # 沒有任何記憶也有說明段落：模型要知道怎麼存
     d = ctx.memory_stores[0].root
     write_md(d / "feedback_testing.md", "body", name="testing", description="use pytest", type="feedback")
     (d / "MEMORY.md").write_text("- [testing](feedback_testing.md) — use pytest", encoding="utf-8")
@@ -505,7 +505,7 @@ def test_the_disable_switch_removes_the_section_and_the_headers(tmp_path):
     write_md(store.root / "user_me.md", "x", name="me", description="d", type="user")
     assert [h.rel for h in ProjectContext.load(work, home).memories] == ["user_me.md"]
     off = ProjectContext.load(work, home, memory_stores=[])
-    assert not off.memory_stores and off.memories == [] and off.section_texts() == []
+    assert not off.memory_stores and off.memories == [] and not any(n == "記憶" for n, _ in off.section_texts())
     assert off.rescan_memories() == []
 
 

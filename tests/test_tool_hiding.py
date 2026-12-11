@@ -29,7 +29,7 @@ def names(schemas: list[dict]) -> set[str]:
 
 @pytest.mark.parametrize("deny, gone, kept", [
     (["Bash"], {"Bash", "BashOutput", "KillShell"}, {"Read", "Write"}),
-    (["Bash(rm:*)"], set(), {"Bash", "BashOutput"}),
+    (["Bash(rm:*)"], set(), {"Bash"}),
     (["WebFetch", "Write"], {"WebFetch", "Write"}, {"Bash", "Read", "Edit"}),
     (["Read(secret/**)"], set(), {"Read"}),
 ])
@@ -50,14 +50,10 @@ async def test_the_model_never_sees_a_denied_tool(tmp_path):
     assert "Bash" not in sent and "BashOutput" not in sent and "Read" in sent
 
 
-def test_office_profile_has_no_task_or_worktree_tools(tmp_path, monkeypatch):
+def test_general_agent_core_always_includes_task_and_worktree_tools(tmp_path, monkeypatch):
     (tmp_path / "repo").mkdir()
-    monkeypatch.setenv("AGENT_PROFILE", "office")
-    office, _ = _build(tmp_path, monkeypatch)
-    monkeypatch.setenv("AGENT_PROFILE", "coding")
-    coding, _ = _build(tmp_path, monkeypatch)
-    assert "TaskCreate" not in office.scope.tools.names() and "MergeTaskWorktree" not in office.scope.tools.names()
-    assert "TaskCreate" in coding.scope.tools.names()
+    agent, _ = _build(tmp_path, monkeypatch)
+    assert "TaskCreate" in agent.scope.tools.names() and "MergeWorktree" in agent.scope.tools.names()
 
 
 

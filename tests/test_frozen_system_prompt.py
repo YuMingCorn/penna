@@ -158,14 +158,12 @@ async def test_switching_the_permission_mode_rebuilds_the_prompt(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_language_and_profile_changes_rebuild_the_prompt(tmp_path):
+async def test_language_changes_rebuild_the_prompt(tmp_path):
     home, repo, _ = _tree(tmp_path)
     agent = _agent(repo, home, FakeModel(), language="English")
     assert "Reply to the user in English" in agent.system_prompt()
     agent.reconfigure(language="日本語")
     assert "Reply to the user in 日本語" in agent.system_prompt()
-    agent.set_profile("office")
-    assert "office assistant" in agent.system_prompt()
 
 
 def test_settings_the_prompt_does_not_show_leave_it_frozen(tmp_path):

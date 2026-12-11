@@ -19,8 +19,8 @@ from .agent_factory import scoped_engine
 
 RANK = {"deny": 0, "ask": 1, "allow": 2}
 RULE_KINDS = ("deny", "ask", "allow")
-MERGE_TOOL = Tool("MergeTaskWorktree", "", {}, run=None, kind="git_merge", read_only=False)
-PLAN_SIDE_EFFECT_EXCEPTIONS = {"KillShell", "AskUser", "TaskCreate", "TaskUpdate"}
+MERGE_TOOL = Tool("MergeWorktree", "", {}, run=None, kind="git_merge", read_only=False)
+PLAN_SIDE_EFFECT_EXCEPTIONS = {"AskUser"}
 SYNTHETIC_KINDS = ("bash", "read", "edit", "web", "browser", "git_merge", "other")
 CASE_VARIANTS = ("new.py", "NEW.PY", "New.Py")
 CASE_DIRECTORY_VARIANTS = ("secrets/x.txt", "SECRETS/x.txt", "Secrets/X.TXT")
@@ -99,7 +99,7 @@ RULE_TEXTS = {
     "write_protected": ("Write", "Edit(AGENTS.md)"),
     "write_outside": ("Write",),
     "web_fetch": ("WebFetch", "WebFetch(domain:example.com)"),
-    "merge_worktree": ("MergeTaskWorktree",),
+    "merge_worktree": ("MergeWorktree",),
     "ask_user": ("AskUser",),
 }
 
@@ -159,7 +159,7 @@ def test_plan_mode_never_allows_a_tool_that_is_neither_read_only_nor_tool_approv
     offenders = []
     for tool in (t for t in [*registry_tools(workdir), *synthetic_tools()] if t.kind != "bash"):
         for rules in ({}, {"allow": [tool.name]}, {"allow": ["Bash", "Read", "Edit", "WebFetch"]}):
-            if plan_allows_without_asking(workdir, tool, rules) and not (tool.is_read_only(GENERIC_ARGS) or tool.auto_allow):
+            if plan_allows_without_asking(workdir, tool, rules) and not (tool.is_read_only(GENERIC_ARGS) or tool.needs_user):
                 offenders.append((tool.name, rules))
     assert offenders == []
 
@@ -252,10 +252,10 @@ def test_merging_a_worktree_never_proceeds_without_the_user_even_with_an_allowin
 
 @pytest.mark.parametrize("mode", MODES)
 def test_a_hand_written_allow_rule_counts_as_the_users_confirmation_for_a_merge_outside_plan_mode(mode, workdir):
-    engine = scoped_engine(workdir, mode, allow=["MergeTaskWorktree"])
+    engine = scoped_engine(workdir, mode, allow=["MergeWorktree"])
     verdict = asyncio.run(engine.check_async(MERGE_TOOL, {"taskId": "1"})).verdict
     assert verdict == ("deny" if mode == "plan" else "allow")
-    asked = scoped_engine(workdir, mode, allow=["MergeTaskWorktree"], ask=["MergeTaskWorktree"])
+    asked = scoped_engine(workdir, mode, allow=["MergeWorktree"], ask=["MergeWorktree"])
     assert asyncio.run(asked.check_async(MERGE_TOOL, {"taskId": "1"})).verdict in ("ask", "deny")
 
 

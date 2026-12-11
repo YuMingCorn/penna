@@ -239,7 +239,8 @@ def reference_risk_kinds(doc: dict) -> set[str]:
                 if isinstance(entry, dict):
                     kind = entry.get("type") or "command"
                     if (kind == "command" and str(entry.get("command") or "").strip()) or (
-                            kind == "http" and str(entry.get("url") or "").strip()):
+                            kind == "http" and str(entry.get("url") or "").strip()) or (
+                            kind == "prompt" and str(entry.get("prompt") or "").strip()):
                         kinds.add("hook")
     if any(str(check.get("command") or "").strip() for check in doc.get("postEditChecks") or []):
         kinds.add("hook")
@@ -294,8 +295,7 @@ def test_restricted_loading_drops_exactly_the_launch_risks_and_reports_each_kind
     assert {item.kind for item in restricted.skipped} == reference_risk_kinds(project) | reference_risk_kinds(local)
     assert set(restricted.mcp_servers) == {"user-mcp"}
     assert restricted.post_edit_checks == []
-    assert all(t == "prompt" for t in loaded_hook_types(restricted))
-    assert len(loaded_hook_types(restricted)) == prompt_hook_count(project) + prompt_hook_count(local)
+    assert loaded_hook_types(restricted) == []
     assert (restricted.model.base_url, restricted.model.api_key, restricted.model.model) == ("", "", "")
     assert not {"base_url", "api_key", "model"} & set(restricted.config)
     assert restricted.nodes == {} and restricted.routing == {} and restricted.fallback_order == []
@@ -328,5 +328,4 @@ def test_a_single_hook_shape_is_a_risk_only_when_it_would_run_a_command_or_call_
     kinds = {item.kind for item in restricted.skipped}
     assert kinds == reference_risk_kinds(doc)
     survivors = loaded_hook_types(restricted)
-    assert all(t == "prompt" for t in survivors)
-    assert len(survivors) == prompt_hook_count(doc)
+    assert survivors == []

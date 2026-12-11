@@ -108,16 +108,19 @@ def test_a_corrupt_trust_file_trusts_nothing_and_can_be_rewritten(tmp_path):
     assert TrustStore.load().is_trusted(project)
 
 
-def test_only_launch_risks_count_instructions_skills_and_plain_env_do_not(tmp_path):
-    """說明檔、Skill、沒有端點變數的 .env、不改端點的設定檔，都不執行程式也不改請求去向：沒有風險、不詢問。"""
+def test_only_launch_risks_count_instructions_and_plain_env_do_not(tmp_path):
+    """說明檔、沒有端點變數的 .env、不改端點的設定檔都不算風險；專案 Skill 需經過工作區信任閘門（ADR 0005）。"""
     (tmp_path / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
-    (tmp_path / ".penna" / "skills" / "demo").mkdir(parents=True)
-    (tmp_path / ".penna" / "skills" / "demo" / "SKILL.md").write_text("---\nname: demo\ndescription: x\n---\n", encoding="utf-8")
+    (tmp_path / ".penna").mkdir(parents=True, exist_ok=True)
     (tmp_path / ".penna" / "settings.json").write_text(json.dumps({"permissions": {"deny": ["Bash(rm:*)"]}}), encoding="utf-8")
     cwd = tmp_path / "cwd"
     cwd.mkdir()
     (cwd / ".env").write_text("AGENT_MODE=default\n", encoding="utf-8")
     assert not scan_workspace_risks(tmp_path, home=tmp_path / "no-home", cwd=cwd).has_risks
+    (tmp_path / ".penna" / "skills" / "demo").mkdir(parents=True)
+    (tmp_path / ".penna" / "skills" / "demo" / "SKILL.md").write_text("---\nname: demo\ndescription: x\n---\n", encoding="utf-8")
+    risks = scan_workspace_risks(tmp_path, home=tmp_path / "no-home", cwd=cwd)
+    assert risks.has_risks and any(i.kind == "skill" for i in risks.items)
 
 
 def test_ensure_workspace_trust_continues_restricted_when_non_tty(tmp_path, monkeypatch):

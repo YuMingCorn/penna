@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from penna.context.project import ProjectContext, SkillSource, render_skills, skill_dirs
-from penna.context.prompt import BASE, OFFICE
+from penna.context.prompt import BASE
 
 from .prompt_helpers import build_system_prompt
 
@@ -185,12 +185,9 @@ def test_external_project_skill_usage_records_without_creating_project_penna_dir
 
 
 def test_coding_prompt_prefers_direct_bash_over_temp_script_files(tmp_path):
-    prompt = build_system_prompt(tmp_path, "default", profile="coding")
+    prompt = build_system_prompt(tmp_path, "default")
     assert prompt.startswith(BASE)
     assert "execute them directly with Bash" in BASE
     assert ".sh" in BASE and ".ps1" in BASE
     assert "unless the user asks for a script file" in BASE
     assert "execute them directly with Bash" in prompt
-
-    office_prompt = build_system_prompt(tmp_path, "default", profile="office")
-    assert office_prompt.startswith(OFFICE)

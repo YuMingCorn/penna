@@ -44,7 +44,7 @@ def test_permissions_by_action_and_domain(tmp_path):
     backend.url = "https://example.com/form"
     assert verdict(ctx, action="type", selector="#q", text="x") == "allow"   # 目前頁面在允許的網域
     plan, _, pb = make(tmp_path, FakeModel(), mode="plan")
-    assert verdict(plan, action="navigate", url="https://x.test") == "ask"     # plan 模式可看網頁（仍要確認）
+    assert verdict(plan, action="navigate", url="https://x.test") == "deny"     # ADR 0005：plan 模式阻擋所有副作用操作含瀏覽器導航
     pb.url = "https://x.test"
     assert verdict(plan, action="click", selector="a") == "deny"
 

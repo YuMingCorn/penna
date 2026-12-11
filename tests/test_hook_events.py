@@ -190,7 +190,15 @@ async def test_a_blocked_prompt_never_reaches_the_model_or_the_conversation(tmp_
 
 @pytest.mark.asyncio
 async def test_a_command_hook_that_exits_2_blocks_the_prompt_with_its_stderr_as_the_reason(tmp_path):
-    from .test_hooks import script
+    import sys
+    from penna.tools.shell import current_shell
+
+    def script(base: Path, name: str, body: str) -> str:
+        p = base / name
+        p.write_text("import json, sys\nsys.stdout.reconfigure(encoding='utf-8')\nsys.stderr.reconfigure(encoding='utf-8')\n"
+                     "payload = json.load(sys.stdin)\n" + body, encoding="utf-8")
+        cmd = f'"{sys.executable}" "{p}"'
+        return "& " + cmd if current_shell().kind == "powershell" else cmd
 
     model = WindowedModel(text("不該被呼叫"))
     ctx, s = make(tmp_path, model)

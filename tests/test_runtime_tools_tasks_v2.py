@@ -435,7 +435,7 @@ async def test_agent_recursion_depth_0_1_2_blocked_at_max_depth(tmp_path):
     assert "Agent" in _tool_names(model.tools[0]) and "Agent" in _tool_names(model.tools[1])
     assert "Agent" not in _tool_names(model.tools[2])          # depth 2 = max_depth：不能再派生
     assert ctx.services.background_tasks is not None                    # 共用的背景任務執行器已建立
-    assert child_excluded_tools(make_agent(tmp_path, FakeModel(), depth=0, max_depth=3)) == {"MergeTaskWorktree"}
+    assert child_excluded_tools(make_agent(tmp_path, FakeModel(), depth=0, max_depth=3)) == {"MergeWorktree"}
 
     deep = make_agent(tmp_path, FakeModel(), depth=2, max_depth=2)
     out = await agent_tool().run({"description": "x", "prompt": "y"},
@@ -911,6 +911,9 @@ async def test_config_set_repetition_reaches_every_pool_node(config_work):
 
 
 def test_build_passes_repetition_config_to_pool_and_separate_classifier(config_work, monkeypatch):
+    (config_work.parent / "home" / ".penna").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("PENNA_HOME", str(config_work.parent / "home" / ".penna"))
+    (config_work.parent / "home" / ".penna" / "settings.json").write_text('{"llmJudgesEnabled": true}', encoding="utf-8")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8080/v1")
     monkeypatch.setenv("AGENT_REPETITION_MAX_REPEATS", "9")
     monkeypatch.setenv("AGENT_CLASSIFIER_MODEL", "clf-model")
@@ -946,6 +949,7 @@ async def test_default_prompt_hook_runner_uses_classifier_node_and_counts_usage(
                        ev.Usage(prompt_tokens=7, completion_tokens=2, total_tokens=9)])
     lead = FakeModel()
     ctx, _ = make(tmp_path, lead)
+    ctx.reconfigure(llm_judges_enabled=True)
     ctx.services.model_pool = ModelPool.single(judge)
     install_hook_runners(ctx)
     assert await ctx.services.hooks.prompt_runner("is it safe?") == '{"ok": true}'
@@ -1015,8 +1019,8 @@ async def test_compact_lets_cancellation_through_without_touching_history(tmp_pa
 
 def test_context_helpers_handle_missing_pieces(tmp_path):
     ctx = make_agent(tmp_path, FakeModel(), registry=ToolRegistry())
-    ctx.use_worktrees(object())                          # 沒有任務清單：不註冊 MergeTaskWorktree
-    assert ctx.services.worktrees is not None and "MergeTaskWorktree" not in ctx.scope.tools.names()
+    ctx.use_worktrees(object())                          # ADR 0008：即使沒有任務清單也註冊統一的 MergeWorktree
+    assert ctx.services.worktrees is not None and "MergeWorktree" in ctx.scope.tools.names()
     own = ToolRegistry()
     assert ctx.spawn_child("x", tools=own).scope.tools is own
     assert not any("延遲載入" in name for name, _ in ctx.system_prompt_blocks())

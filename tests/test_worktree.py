@@ -93,12 +93,12 @@ async def test_claim_creates_worktree_and_commit_required(tmp_path):
 @pytest.mark.asyncio
 async def test_merge_success_removes_worktree_keeps_branch(tmp_path):
     repo(tmp_path)
-    model = FakeModel(call("MergeTaskWorktree", {"taskId": "1"}, "c1"), text("x"),
-                      call("MergeTaskWorktree", {"taskId": "1"}, "c2"), text("merged"))
+    model = FakeModel(call("MergeWorktree", {"taskId": "1"}, "c1"), text("x"),
+                      call("MergeWorktree", {"taskId": "1"}, "c2"), text("merged"))
     ctx, s = make(tmp_path, model)
     t = ctx.services.tasks.create("修 add", isolation="worktree")
     mgr = ctx.services.worktrees
-    tool = ctx.scope.tools.get("MergeTaskWorktree")
+    tool = ctx.scope.tools.get("MergeWorktree")
     assert ctx.services.permissions.check(ctx.check_scope(), tool, {"taskId": "1"}).verdict == "ask"
     assert ctx.services.permissions.suggest_rules(ctx.check_scope(), tool, {"taskId": "1"}) == []
     plan = scoped_engine(tmp_path, "plan")
@@ -119,7 +119,7 @@ async def test_merge_success_removes_worktree_keeps_branch(tmp_path):
     events = await run(ctx, s, answer=answer)
     res = results(events)
     assert not res[0].is_error, res[0].content
-    assert asked == [("MergeTaskWorktree", []), ("MergeTaskWorktree", [])]
+    assert asked == [("MergeWorktree", []), ("MergeWorktree", [])]
     assert "a + b" in (tmp_path / "calc.py").read_text(encoding="utf-8")
     assert not wt.path.exists() and "agent/task-1" in git(tmp_path, "branch")
     assert any(isinstance(e, ev.WorktreeRemoved) and e.merged for e in events)
@@ -149,7 +149,7 @@ def test_merge_conflict_aborts_and_dirty_main_refused(tmp_path):
 @pytest.mark.asyncio
 async def test_conflict_via_tool_marks_needs_attention(tmp_path):
     repo(tmp_path)
-    ctx, s = make(tmp_path, FakeModel(call("MergeTaskWorktree", {"taskId": "1"}), text("x")))
+    ctx, s = make(tmp_path, FakeModel(call("MergeWorktree", {"taskId": "1"}), text("x")))
     ctx.services.tasks.create("t", isolation="worktree")
     wt = ctx.services.worktrees.ensure("1")
     (wt.path / "calc.py").write_text("A\n", encoding="utf-8")

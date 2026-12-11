@@ -151,8 +151,11 @@ def built(work, *argv):
 
 def _every_model(ctx):
     pool = ctx.services.model_pool
-    return [*pool.models.items(), *(("attached", m) for m in pool.attached),
-            ("classifier", getattr(ctx.services.permissions.classifier.model, "inner", ctx.services.permissions.classifier.model))]
+    out = [*pool.models.items(), *(("attached", m) for m in pool.attached)]
+    if ctx.services.permissions.classifier is not None:
+        m = ctx.services.permissions.classifier.model
+        out.append(("classifier", getattr(m, "inner", m)))
+    return out
 
 
 def _assert_key_only_reaches(ctx, key, host):
@@ -168,6 +171,14 @@ def test_build_never_sends_the_cloud_key_to_openai_base_url(tmp_path, monkeypatc
     monkeypatch.setenv("ANTHROPIC_API_KEY", ANT_KEY)
     monkeypatch.setenv("OPENAI_BASE_URL", "http://10.0.0.5:8000/v1")
     monkeypatch.setenv("AGENT_CLASSIFIER_MODEL", "judge-model")
+    import json, os
+    from pathlib import Path
+    settle_user_file()
+    user_settings = Path(os.environ["PENNA_HOME"]) / "settings.json"
+    user_settings.parent.mkdir(parents=True, exist_ok=True)
+    data = json.loads(user_settings.read_text(encoding="utf-8")) if user_settings.is_file() else {}
+    data["llmJudgesEnabled"] = True
+    user_settings.write_text(json.dumps(data), encoding="utf-8")
     ctx, cfg, printed = built(tmp_path)
     _assert_key_only_reaches(ctx, ANT_KEY, "api.anthropic.com")
     assert ctx.services.permissions.classifier.model.name == "judge-model"

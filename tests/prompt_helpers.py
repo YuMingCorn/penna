@@ -9,6 +9,6 @@ from penna.tools.shell import Shell
 
 
 def build_system_prompt(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None,
-                        language: str | None = None, profile: str = "coding") -> str:
+                        language: str | None = None) -> str:
     return "\n\n".join(text for _, text in
-                       system_blocks(workdir, mode, extra, shell=shell, language=language, profile=profile))
+                       system_blocks(workdir, mode, extra, shell=shell, language=language))
