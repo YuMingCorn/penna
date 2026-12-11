@@ -19,7 +19,7 @@ This skill checks six safety properties and deadlock freedom across Penna's stre
 
 ## Coverage Record
 
-Last verified sync commit: `26fe5cfb42d00754a576d73208652d78bd525bef`
+Last verified sync commit: `62f7681b446fcd3b459cb52eb9b939054fc56791`
 
 Covered files and functions:
 - `src/penna/runtime/loop.py`:
@@ -50,7 +50,7 @@ Covered files and functions:
 Run this diff against the last verified sync commit:
 
 ```powershell
-git diff 26fe5cfb42d00754a576d73208652d78bd525bef -- src/penna/runtime/executor.py src/penna/runtime/loop.py src/penna/context/session.py src/penna/model/client.py src/penna/model/pool.py
+git diff 62f7681b446fcd3b459cb52eb9b939054fc56791 -- src/penna/runtime/executor.py src/penna/runtime/loop.py src/penna/context/session.py src/penna/model/client.py src/penna/model/pool.py
 ```
 
 Also inspect uncommitted edits in those files (`git diff -- ...`). If any covered function changed shape (split/merged `await` points, new cancellation/claim/batching guard, changed `StreamRestart` settlement, or changed `repair()` behavior), update `.agents/skills/verify-tool-turn-lifecycle/ToolTurnLifecycle.tla` from the code BEFORE running TLC.
@@ -94,9 +94,9 @@ When you intentionally change covered product code:
 3. Rerun `/statechart`. If an invariant that previously failed now passes because you fixed a product bug, verify the check can still fail by briefly breaking the fix in a scratch copy of the model and confirming TLC catches it.
 4. Update the Coverage Record and move the `Last verified sync commit` hash forward ONLY after you have confirmed that `ToolTurnLifecycle.tla` accurately describes the code at the new commit and `/statechart` produces the expected result.
 
-## Known Baseline Findings (verified at `26fe5cfb42d00754a576d73208652d78bd525bef`)
+## Known Baseline Findings (verified at `62f7681b446fcd3b459cb52eb9b939054fc56791`)
 
-At `26fe5cfb42d00754a576d73208652d78bd525bef`, TLC checks 4,406 distinct reachable states (8,137 states generated, <1 second):
+At `62f7681b446fcd3b459cb52eb9b939054fc56791`, TLC checks 4,406 distinct reachable states (8,137 states generated, <1 second):
 - **Hold**: `NoUnapprovedToolRun`, `NoEarlyWriteRun`, `NoConcurrentWithWrite`, `NoDuplicateExecution`, `CheckpointBeforeMutation`, `SessionPairingExact`, `NoDeadlock`.
 - **Fail**: None. Both baseline bugs from `e781deed4691d792a43ebba22d725324a4560909` remain resolved, and both new mid-turn steering transitions (`SteerMidStream`, `SteerMidBatch`) are verified:
   1. Late `ToolCallArgsDelta` / unclaimed early launches: `_finish` parses and validates `c.raw_args` first, `_claim(c, args)` matches on `(id, name)` and validated canonical `args` (reusing identical parsed args without duplicate execution, while invalid late deltas set `c.error`), and `_settle_unclaimed(claimed)` cancels and settles all unclaimed early `prep`/`task` futures before `_checkpoint` and foreground batches.
