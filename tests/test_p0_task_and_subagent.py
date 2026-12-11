@@ -89,7 +89,7 @@ async def _run(tmp_path: Path, agent_args: dict):
 @pytest.mark.asyncio
 async def test_subagent_write_can_be_rewound(tmp_path):
     repo = _repo(tmp_path)
-    ctx, _ = await _run(repo, {"description": "w", "prompt": "寫一個檔案"})
+    ctx, _ = await _run(repo, {"description": "w", "prompt": "寫一個檔案", "background": False})
     assert (repo / "made_by_sub.txt").exists()
     cps = ctx.services.checkpoints.list()
     assert cps, "子 agent 的寫入之前沒有拍檢查點，/rewind 救不回來"

@@ -153,7 +153,7 @@ async def test_build_gives_the_whole_session_one_child_env(tmp_path, monkeypatch
     work = _dotenv_workspace(tmp_path, monkeypatch)
     node_key = "sk-node-key-987654"
     monkeypatch.setenv("PENNA_TEST_EXPORTED_NODE_KEY", node_key)
-    agent, _cfg = build(parse_args(["--workdir", str(work), "--api-key", node_key]),
+    agent, _cfg = build(parse_args(["--workdir", str(work), "--base-url", "http://127.0.0.1:8080/v1", "--api-key", node_key]),
                         Console(file=io.StringIO(), force_terminal=False))
     try:
         shared = agent.services.child_env

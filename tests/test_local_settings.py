@@ -103,7 +103,7 @@ def test_build_uses_settings_and_attaches_self_model_classifier(tmp_path, monkey
 
     path = local_settings_path(tmp_path)
     path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"model": {"base_url": "10.0.0.8:8080", "api_key": "local-secret", "name": "qwen-self"}}),
+    path.write_text(json.dumps({"models": {"nodes": {"default": {"base_url": "10.0.0.8:8080", "api_key": "local-secret", "model": "qwen-self"}}}}),
                     encoding="utf-8")                           # 手寫的設定檔仍然讀得進來
 
     console = Console(file=io.StringIO(), force_terminal=False)

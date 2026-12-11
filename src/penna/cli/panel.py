@@ -649,9 +649,15 @@ def add_panel_bindings(kb: Any, get_panel: Callable[[], Any], on_closed: Callabl
             kb.add(pt_key, filter=edit)(lambda event, n=name: feed(event, n))
     for name in _EDIT_IGNORED:
         kb.add(_PT_KEYS[name], filter=edit)(lambda event: None)
-    # /、s、r 只在 Constants 分頁有作用（篩選、換寫入範圍、還原預設）；a、e、d、p、P、y 給 /model 管理面板
-    for char in ("q", " ", "/", "s", "r", "a", "e", "d", "p", "P", "y"):
-        kb.add(char, filter=nav)(lambda event, c=char: feed(event, text=c))
+    # 導覽模式把所有可列印單字元都交給 panel.insert：各面板自己決定要處理哪些熱鍵
+    # （例如確認提示時按 n 或任意鍵取消、/model 的 a/e/d/p/P/u/t、背景任務面板的 r/x/d、Constants 的 //s/r）。
+    # 特殊鍵（如 Ctrl+L、F2 等）在 prompt_toolkit 中由精確綁定優先，不會被 Keys.Any 攔截。
+    @kb.add(Keys.Any, filter=nav)
+    def _nav_char(event: Any) -> None:
+        key = event.key_sequence[0].key if event.key_sequence else None
+        data = event.data
+        if not isinstance(key, Keys) and data and len(data) == 1 and data.isprintable():
+            feed(event, text=data)
     add_edit_bindings(kb, filter=edit)
     add_ignore_alt_chords(kb, filter=base)
 

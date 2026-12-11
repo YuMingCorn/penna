@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from functools import partial
 import json
 import re
 import time
 import uuid
-from dataclasses import replace
 from typing import Any, AsyncIterator, NamedTuple, Protocol
 
 import httpx
@@ -71,9 +74,76 @@ def explain_model_error(e: Exception, base_url: str = "") -> str:
 
 
 _RATE_LIMIT_BACKOFF = (4.0, 8.0, 16.0, 30.0)
-_CONNECT_BACKOFF_FIRST_S = 0.5   # connection errors: waits 0.5, 1, 2, 4, 8, 8, ... s, until MODEL_CONNECT_RETRY_BUDGET_S is spent
-_CONNECT_BACKOFF_CAP_S = 8.0
+_CONNECT_BACKOFF_FIRST_S = 0.5   # connection errors: waits 0.5, 1, 2, 4, 4, ... s, until MODEL_CONNECT_RETRY_BUDGET_S is spent
+_CONNECT_BACKOFF_CAP_S = 4.0
 _TRANSIENT_STATUS = frozenset({408, 409, 500, 502, 503, 504})
+DEFAULT_PROBE_TIMEOUT_S = 5.0
+RESOLVE_NAME_TIMEOUT_S = 5.0
+
+
+@dataclass(frozen=True)
+class RetryStatus:
+    """模型請求重試時的即時進度，供呼叫端在進度列顯示重試次數與取消提示（按 Esc 取消）。"""
+    attempt: int
+    max_attempts: int | None = None
+    wait_s: float = 0.0
+    elapsed_s: float = 0.0
+    budget_s: float | None = None
+    reason: str = ""
+    node: str = ""
+    role: str = ""
+
+
+RetryCallback = Callable[[RetryStatus], None]
+_ACTIVE_RETRY_CALLBACK: ContextVar[RetryCallback | None] = ContextVar("penna_retry_callback", default=None)
+
+
+@contextmanager
+def bind_retry_callback(callback: RetryCallback | None) -> Iterator[None]:
+    """在這個非同步上下文裡綁定重試回呼（不影響同一實例上的其他並行請求）。"""
+    if callback is None:
+        yield
+        return
+    token = _ACTIVE_RETRY_CALLBACK.set(callback)
+    try:
+        yield
+    finally:
+        try:
+            _ACTIVE_RETRY_CALLBACK.reset(token)
+        except ValueError:
+            _ACTIVE_RETRY_CALLBACK.set(None)
+
+
+def emit_retry_status(status: RetryStatus, fallback: RetryCallback | None = None) -> None:
+    """把重試進度送給目前的回呼（若有）；回呼自己出錯不中斷請求。"""
+    cb = _ACTIVE_RETRY_CALLBACK.get() or fallback
+    if cb is not None:
+        cb(status)
+
+
+def probe_http_error(status_code: int) -> str:
+    """探測端點收到非 2xx 回應時的簡明錯誤說明。"""
+    if status_code == 401:
+        return "HTTP 401 認證失敗"
+    if status_code == 403:
+        return "HTTP 403 權限不足"
+    if status_code == 404:
+        return "HTTP 404 找不到端點"
+    if status_code == 429:
+        return "HTTP 429 請求過於頻繁"
+    return f"HTTP {status_code}"
+
+
+def probe_exception_error(exc: httpx.HTTPError, timeout: float, scrub: Callable[[str], str]) -> str:
+    """探測端點發生網路或逾時例外時的簡明錯誤說明。"""
+    if isinstance(exc, httpx.TimeoutException):
+        return f"連線逾時 ({timeout:g}s)"
+    if isinstance(exc, httpx.ConnectError):
+        detail = scrub(str(exc)).strip()
+        if "certificate" in detail.lower():
+            return f"憑證驗證失敗：{detail}"
+        return f"無法連線（{detail}）" if detail else "無法連線"
+    return scrub(str(exc) or type(exc).__name__)
 
 
 def _error_message(resp: httpx.Response) -> str:
@@ -297,12 +367,14 @@ class OpenAIModel:
                  sampling: Sampling | None = None,
                  inline_tool_calls: bool = True,
                  timeout_s: float | None = None,
-                 transport: httpx.AsyncBaseTransport | None = None) -> None:
+                 transport: httpx.AsyncBaseTransport | None = None,
+                 on_retry: RetryCallback | None = None) -> None:
         self.base_url = base_url
         self.timeout_s = timeout_s
         self.inline_tool_calls = inline_tool_calls
         self.api_key = api_key or "local"
         self.transport = transport
+        self.on_retry: RetryCallback | None = on_retry
         self._http: httpx.AsyncClient | None = None
         self._retired_http: list[httpx.AsyncClient] = []
         self._name = model
@@ -448,9 +520,10 @@ class OpenAIModel:
         root = self.base_url.rstrip("/")
         return root[:-3] if root.endswith("/v1") else root
 
-    async def probe_engine(self, timeout: float = 3.0) -> EngineProbe:
+    async def probe_engine(self, timeout: float = DEFAULT_PROBE_TIMEOUT_S) -> EngineProbe:
         """探測伺服器：模型清單、引擎（auto 時偵測）、上下文視窗與槽位數。唯讀；結果用 apply_probe 套用。"""
-        t0 = time.monotonic()
+        effective_timeout = max(0.5, float(timeout))
+        t0 = time.perf_counter()
         root = self._root_url()
         fixed = self.engine != AUTO
 
@@ -458,18 +531,20 @@ class OpenAIModel:
             try:
                 r = await c.get(root + path)
             except httpx.HTTPError as e:
-                return ProbeFetch(False, {}, str(e) or type(e).__name__)
-            if r.status_code != 200:
-                return ProbeFetch(False, {}, f"HTTP {r.status_code}")
+                return ProbeFetch(False, {}, probe_exception_error(e, effective_timeout, self._without_key))
+            if not (200 <= r.status_code < 300):
+                return ProbeFetch(False, {}, probe_http_error(r.status_code))
             try:
                 body = loads_untrusted(r.content)
             except ValueError as e:
-                return ProbeFetch(True, {}, str(e))
-            return ProbeFetch(True, body if isinstance(body, dict) else {}, "")
+                return ProbeFetch(False, {}, f"無效的 JSON 回應：{e}")
+            if not isinstance(body, dict):
+                return ProbeFetch(False, {}, "回應格式不正確（非 JSON 物件）")
+            return ProbeFetch(True, body, "")
 
         paths = native_paths([self.engine] if fixed else None)
         async with httpx.AsyncClient(headers={"Authorization": f"Bearer {self.api_key}"},
-                                     transport=self.transport, timeout=max(0.5, timeout)) as c:
+                                     transport=self.transport, timeout=effective_timeout) as c:
             results = await bounded_gather(int_constant("IO_FANOUT"), [partial(fetch, c, p) for p in ["/v1/models", *paths]])
             (_, listing, _), *rest = results
             native = {p: body for p, (ok, body, _) in zip(paths, rest) if ok}
@@ -499,7 +574,7 @@ class OpenAIModel:
             for src in dialect.context_sources:
                 if ctx_tokens is not None:
                     break
-                remaining = t0 + max(0.5, timeout) - time.monotonic()
+                remaining = t0 + effective_timeout - time.perf_counter()
                 if src == "models":
                     ctx_tokens = context_from_listing(items, self.name)
                     exact = ctx_tokens is not None
@@ -526,16 +601,17 @@ class OpenAIModel:
                         last_err = last_err or str(e)
             slots = native.get(dialect.native_path, {}).get(dialect.slots_key) if dialect.slots_key else None
             slots = int(slots) if isinstance(slots, int) and not isinstance(slots, bool) and slots > 0 else None
+        latency_ms = max(1.0, round((time.perf_counter() - t0) * 1000.0, 1))
         return EngineProbe(dialect=name, source=source, context_tokens=ctx_tokens, context_exact=exact, slots=slots,
-                           models=tuple(models), latency_ms=round((time.monotonic() - t0) * 1000.0, 1),
-                           healthy=any_ok, error="" if any_ok else mask_url_password(last_err),
+                           models=tuple(models), latency_ms=latency_ms,
+                           healthy=any_ok, error="" if any_ok else (mask_url_password(last_err) or "探測失敗"),
                            window_pending=pending)
 
     async def probe_context_window(self) -> int | None:
         info = await self.refresh_probe()
         return info.context_tokens
 
-    async def refresh_probe(self, timeout: float = 3.0) -> EngineProbe:
+    async def refresh_probe(self, timeout: float = DEFAULT_PROBE_TIMEOUT_S) -> EngineProbe:
         """探測並套用結果；換了節點或模型之後呼叫，視窗（window）就是新的。探測失敗不丟例外，結果記在 last_probe。"""
         info = await self.probe_engine(timeout=timeout)
         self.apply_probe(info)
@@ -583,8 +659,9 @@ class OpenAIModel:
     async def resolve_name(self) -> str:
         if not self.name:
             try:
-                r = await self.http.get(self._url("models"))
-                data = loads_untrusted(r.content).get("data") if r.status_code == 200 else None
+                r = await self.http.get(self._url("models"), timeout=RESOLVE_NAME_TIMEOUT_S)
+                body = loads_untrusted(r.content) if r.status_code == 200 else None
+                data = body.get("data") if isinstance(body, dict) else None
                 self.name = str(data[0]["id"]) if data else self.fallback_model
             except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, AttributeError):
                 self.name = self.fallback_model
@@ -593,14 +670,16 @@ class OpenAIModel:
     # None: the MODEL_CONNECT_RETRY_BUDGET_S default. The pool sets 0 on nodes that have a fallback: it switches node at once.
     connect_retry_budget_s: float | None = None
 
-    async def _open_stream(self, body: dict[str, Any], path: str = "chat/completions") -> httpx.Response:
+    async def _open_stream(self, body: dict[str, Any], path: str = "chat/completions", *,
+                           on_retry: RetryCallback | None = None) -> httpx.Response:
         url = self._url(path)
         rate_limited = transient = connect_failures = 0
         connect_waited = 0.0
+        retry_fallback = on_retry or self.on_retry
         while True:
             try:
                 resp = await self.http.send(self.http.build_request("POST", url, json=body), stream=True)
-            except (httpx.ConnectError, httpx.ConnectTimeout):
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 # a server that is restarting or a network that blinked: keep trying with a capped, doubling wait
                 wait = min(_CONNECT_BACKOFF_FIRST_S * 2 ** connect_failures, _CONNECT_BACKOFF_CAP_S)
                 budget = (float_constant("MODEL_CONNECT_RETRY_BUDGET_S") if self.connect_retry_budget_s is None
@@ -609,13 +688,23 @@ class OpenAIModel:
                     raise
                 connect_failures += 1
                 connect_waited += wait
+                emit_retry_status(RetryStatus(
+                    attempt=connect_failures, wait_s=wait, elapsed_s=connect_waited, budget_s=budget,
+                    reason=self._without_key(str(exc) or type(exc).__name__),
+                ), fallback=retry_fallback)
                 await asyncio.sleep(wait)
                 continue
-            except httpx.TransportError:
-                if transient >= int_constant("MODEL_TRANSIENT_RETRIES"):
+            except httpx.TransportError as exc:
+                max_transient = int_constant("MODEL_TRANSIENT_RETRIES")
+                if transient >= max_transient:
                     raise
                 transient += 1
-                await asyncio.sleep(0.5 * transient)
+                wait = 0.5 * transient
+                emit_retry_status(RetryStatus(
+                    attempt=transient, max_attempts=max_transient, wait_s=wait,
+                    reason=self._without_key(str(exc) or type(exc).__name__),
+                ), fallback=retry_fallback)
+                await asyncio.sleep(wait)
                 continue
             if resp.status_code < 400:
                 return resp
@@ -650,9 +739,18 @@ class OpenAIModel:
                     wait = max(wait, min(float(resp.headers.get("retry-after", "")), 60.0))
                 except ValueError:
                     pass
+                emit_retry_status(RetryStatus(
+                    attempt=rate_limited, max_attempts=len(_RATE_LIMIT_BACKOFF), wait_s=wait,
+                    reason=f"HTTP {status}",
+                ), fallback=retry_fallback)
             elif status in _TRANSIENT_STATUS and transient < int_constant("MODEL_TRANSIENT_RETRIES"):
+                max_transient = int_constant("MODEL_TRANSIENT_RETRIES")
                 transient += 1
                 wait = 0.5 * transient
+                emit_retry_status(RetryStatus(
+                    attempt=transient, max_attempts=max_transient, wait_s=wait,
+                    reason=f"HTTP {status}",
+                ), fallback=retry_fallback)
             else:
                 raise ModelHTTPError(status, self._without_key(message), resp.headers)
             await asyncio.sleep(wait)

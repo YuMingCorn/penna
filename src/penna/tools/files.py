@@ -10,14 +10,29 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
 from typing import Callable
 
 from ..config.defaults import int_constant
+from ..context.compact import estimate_text
+from ..context.memory import (
+    INDEX_NAME,
+    FileMemoryStore,
+    MemoryConflictError,
+    PathTraversalError,
+    content_sha256,
+    delete_memory,
+    file_sha256,
+    find_store_for_path,
+    memory_target,
+    store_topic_rel,
+    sync_store_for_path,
+    write_memory_checked,
+)
 from .base import Tool, ToolContext, ToolOutput, _async, _rel, is_secret_env_name, obj, resolve_path
 from .images import extension_note, load_image, oversize_message, sniff_image_file
-from ..context.compact import estimate_text
 from .documents import (BINARY_DOCUMENTS, MAX_TEXT_FILE_BYTES, DocumentError, decode_text, document_lines,
                         document_suffix, looks_binary)
 from ..utils.temp_files import write_atomic
@@ -111,19 +126,21 @@ def _read(args: dict, ctx: ToolContext) -> str | ToolOutput:
     if p.is_dir():
         return _list_dir(p, offset, limit)
     note = ""
+    raw_bytes: bytes | None = None
     try:
         lines = document_lines(p)
         if lines is None:
             if (image := _read_image(p, args["file_path"])) is not None:
                 if isinstance(image, ToolOutput):
                     _remember_mtime(ctx, p)
+                    _remember_memory_hash(ctx, p)
                 return image
             if refusal := _too_large(p, args["file_path"]):
                 return refusal
-            data = p.read_bytes()
-            if looks_binary(data):
-                return f"Error: {args['file_path']} is a binary file ({len(data)} bytes); Read shows text only."
-            text, encoding = decode_text(data)
+            raw_bytes = p.read_bytes()
+            if looks_binary(raw_bytes):
+                return f"Error: {args['file_path']} is a binary file ({len(raw_bytes)} bytes); Read shows text only."
+            text, encoding = decode_text(raw_bytes)
             lines = text.splitlines()
             if encoding not in ("utf-8", "utf-8-sig"):
                 note = f"\n(decoded as {encoding}; Edit only works on UTF-8 files)"
@@ -132,6 +149,7 @@ def _read(args: dict, ctx: ToolContext) -> str | ToolOutput:
     except (OSError, DocumentError) as e:
         return f"Error: {e}"
     _remember_mtime(ctx, p)
+    cur_hash = _remember_memory_hash(ctx, p, raw_bytes)
     if not lines:
         return "(empty file)" + note
     start = max(offset, 1) - 1
@@ -143,16 +161,18 @@ def _read(args: dict, ctx: ToolContext) -> str | ToolOutput:
     ledger = _read_ledger(ctx)
     mtime_ns = _mtime_ns(p)
     seen = ledger.get(key) if ledger is not None else None
-    if seen is not None and seen["mtime_ns"] == mtime_ns:
+    same_content = cur_hash is None or (seen is not None and seen.get("sha256") == cur_hash)
+    if seen is not None and seen["mtime_ns"] == mtime_ns and same_content:
         if len(seen["body"]) >= 500 and _still_visible(ctx, seen["body"]):
             return (f"[already in context: {args['file_path']} lines {start + 1}-{seen['end']} is unchanged and still "
                     "visible above; continue without re-reading]")
         if not _still_visible(ctx, seen["body"]):
             seen["repeats"] += 1
     else:
-        seen = {"mtime_ns": mtime_ns, "repeats": 0, "body": "", "end": end}
+        seen = {"mtime_ns": mtime_ns, "sha256": cur_hash, "repeats": 0, "body": "", "end": end}
     body = _page(rows, len(lines), start, note, read_token_budget(_window_of(ctx)))
     seen["body"] = body
+    seen["sha256"] = cur_hash
     seen["end"] = start + sum(1 for row in body.split("\n") if row[:6].strip().isdigit())
     if ledger is not None:
         ledger[key] = seen
@@ -259,6 +279,78 @@ def _existing_eol(p: Path) -> str:
     return _eol_of(head.decode("utf-8", errors="replace"))
 
 
+def _read_hashes(ctx: ToolContext) -> dict[Path, str]:
+    """Per-session/context map of resolved memory file paths to last-seen on-disk SHA-256 hex digests."""
+    holder = ctx.session if ctx.session is not None else (getattr(ctx.agent, "scope", None) or ctx.agent or ctx)
+    hashes = getattr(holder, "read_hashes", None)
+    if not isinstance(hashes, dict):
+        hashes = {}
+        try:
+            setattr(holder, "read_hashes", hashes)
+        except (AttributeError, TypeError):
+            hashes = getattr(ctx, "read_hashes", None)
+            if not isinstance(hashes, dict):
+                hashes = {}
+                setattr(ctx, "read_hashes", hashes)
+    return hashes
+
+
+def _memory_store_for(ctx: ToolContext, p: Path) -> FileMemoryStore | None:
+    stores = _memory_stores(ctx)
+    return find_store_for_path(p, stores) if stores else None
+
+
+def _seen_memory_hash(ctx: ToolContext, p: Path) -> str | None:
+    try:
+        return _read_hashes(ctx).get(p.resolve())
+    except OSError:
+        return None
+
+
+def _set_memory_hash(ctx: ToolContext, p: Path, digest: str) -> None:
+    try:
+        _read_hashes(ctx)[p.resolve()] = digest
+    except OSError:
+        pass
+
+
+def _remember_memory_hash(ctx: ToolContext, p: Path, raw_bytes: bytes | None = None) -> str | None:
+    if _memory_store_for(ctx, p) is None:
+        return None
+    try:
+        digest = content_sha256(raw_bytes) if raw_bytes is not None else file_sha256(p)
+        _read_hashes(ctx)[p.resolve()] = digest
+        return digest
+    except OSError:
+        return None
+
+
+def _memory_hash_conflict(ctx: ToolContext, p: Path, action: str, raw_bytes: bytes | None = None) -> str:
+    if _memory_store_for(ctx, p) is None:
+        return ""
+    seen = _seen_memory_hash(ctx, p)
+    if seen is None:
+        return ""
+    try:
+        if raw_bytes is not None:
+            actual = content_sha256(raw_bytes)
+        else:
+            if not p.is_file():
+                return (
+                    f"Error: memory file was removed externally since last Read; "
+                    f"please check or Read it again before {action}."
+                )
+            actual = file_sha256(p)
+    except OSError:
+        return ""
+    if actual != seen:
+        return (
+            f"Error: memory file was modified externally since last Read (SHA-256 mismatch); "
+            f"please Read it again before {action}."
+        )
+    return ""
+
+
 def _stale_read(ctx: ToolContext, p: Path, action: str) -> str:
     """讀過的檔案在 Read 之後被別處改過就回錯誤訊息；沒讀過的檔案不檢查。"""
     seen = ctx.read_mtimes.get(p.resolve())
@@ -277,17 +369,84 @@ def _write(args: dict, ctx: ToolContext) -> str:
     content = args.get("content", "")
     if refusal := _refuse_document(p):
         return refusal
+    if conflict := _memory_hash_conflict(ctx, p, "writing"):
+        return conflict
     if stale := _stale_read(ctx, p, "writing"):
         return stale
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        write_atomic(p, _to_eol(content, _existing_eol(p)).encode("utf-8"))
-    except OSError as e:
-        return f"Error: {e}"
-    _remember_mtime(ctx, p)
+    text_out = _to_eol(content, _existing_eol(p))
+    store = _memory_store_for(ctx, p)
+    topic_rel = store_topic_rel(p, store) if store is not None else None
+    if store is not None and topic_rel is not None:
+        expected = _seen_memory_hash(ctx, p)
+        try:
+            new_digest = write_memory_checked(store, topic_rel, text_out, expected_sha256=expected)
+        except MemoryConflictError:
+            return (
+                "Error: memory file was modified externally since last Read (SHA-256 mismatch); "
+                "please Read it again before writing."
+            )
+        except (PathTraversalError, ValueError, OSError) as e:
+            return f"Error: {e}"
+        _remember_mtime(ctx, p)
+        _set_memory_hash(ctx, p, new_digest)
+    else:
+        encoded = text_out.encode("utf-8")
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(p, encoded)
+        except OSError as e:
+            return f"Error: {e}"
+        _remember_mtime(ctx, p)
+        if store is not None:
+            _set_memory_hash(ctx, p, content_sha256(encoded))
+            sync_store_for_path(p, (store,))
     diag = _syntax_diagnostic(p, content)
     out = f"Wrote {len(content)} chars to {args['file_path']}"
     return f"{out}\n{diag}" if diag else out
+
+
+def _memory_stores(ctx: ToolContext) -> Sequence[FileMemoryStore]:
+    agent = ctx.agent
+    if agent is None:
+        return ()
+    stores = getattr(agent.services.permissions, "memory_stores", ())
+    if stores:
+        return stores
+    project = getattr(agent.services, "project", None)
+    return getattr(project, "memory_stores", ()) if project is not None else ()
+
+
+def _delete_memory(args: dict, ctx: ToolContext) -> str:
+    raw = str(args.get("file_path") or "").strip()
+    if not raw:
+        return "Error: file_path is required"
+    stores = _memory_stores(ctx)
+    if not stores:
+        return "Error: auto memory is disabled; no memory stores are configured."
+    matched_store: FileMemoryStore | None = None
+    matched_target: Path | None = None
+    for store in stores:
+        try:
+            target = memory_target(raw, ctx.workdir, store.root)
+        except PathTraversalError as e:
+            return f"Error: {e}"
+        if target is not None:
+            matched_store, matched_target = store, target
+            break
+    if matched_store is None or matched_target is None:
+        return "Error: DeleteMemory can only delete topic files inside a configured memory directory."
+    rel = matched_target.relative_to(Path(os.path.abspath(matched_store.root))).as_posix()
+    try:
+        removed = delete_memory(matched_store, rel)
+    except (PathTraversalError, FileNotFoundError, IsADirectoryError, ValueError, OSError) as e:
+        return f"Error: {e}"
+    try:
+        resolved = removed.resolve()
+        ctx.read_mtimes.pop(resolved, None)
+        _read_hashes(ctx).pop(resolved, None)
+    except OSError:
+        pass
+    return f"Deleted memory file {args['file_path']} and updated {INDEX_NAME}"
 
 
 def _remember_mtime(ctx: ToolContext, p: Path) -> None:
@@ -486,9 +645,12 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
     try:
         if refusal := _too_large(p, path_s):
             return refusal
-        text = p.read_bytes().decode("utf-8")
+        raw_bytes = p.read_bytes()
+        text = raw_bytes.decode("utf-8")
     except (OSError, UnicodeDecodeError) as e:
         return f"Error: {e}"
+    if conflict := _memory_hash_conflict(ctx, p, "editing", raw_bytes):
+        return conflict
     if stale := _stale_read(ctx, p, "editing"):
         return stale
     if old == new:
@@ -539,11 +701,31 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
             result = _apply(text, [(s, e, _to_eol(_reindent(new, d), eol)) for s, e, d in use3])
             n_rep = len(use3)
             note = "matched after adjusting indentation; new_string was re-indented to match"
-    try:
-        write_atomic(p, result.encode("utf-8"))
-    except OSError as e:
-        return f"Error: {e}"
-    _remember_mtime(ctx, p)
+    store = _memory_store_for(ctx, p)
+    topic_rel = store_topic_rel(p, store) if store is not None else None
+    if store is not None and topic_rel is not None:
+        expected = _seen_memory_hash(ctx, p) or content_sha256(raw_bytes)
+        try:
+            new_digest = write_memory_checked(store, topic_rel, result, expected_sha256=expected)
+        except MemoryConflictError:
+            return (
+                "Error: memory file was modified externally since last Read (SHA-256 mismatch); "
+                "please Read it again before editing."
+            )
+        except (PathTraversalError, ValueError, OSError) as e:
+            return f"Error: {e}"
+        _remember_mtime(ctx, p)
+        _set_memory_hash(ctx, p, new_digest)
+    else:
+        encoded = result.encode("utf-8")
+        try:
+            write_atomic(p, encoded)
+        except OSError as e:
+            return f"Error: {e}"
+        _remember_mtime(ctx, p)
+        if store is not None:
+            _set_memory_hash(ctx, p, content_sha256(encoded))
+            sync_store_for_path(p, (store,))
     out = f"Edited {path_s} ({n_rep} replacement(s))"
     if note:
         out += f"\n({note})"
@@ -868,3 +1050,16 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
                  ["pattern"]),
              _async(_grep), kind="read", read_only=True, path_arg="path"),
     ]
+
+
+def delete_memory_tool() -> Tool:
+    return Tool(
+        "DeleteMemory",
+        ("Delete an outdated memory topic file inside a configured memory directory and immediately update MEMORY.md. "
+         "Cannot delete MEMORY.md or files outside configured memory directories."),
+        obj({"file_path": {"type": "string", "description": "Path to the memory topic file to delete."}},
+            ["file_path"]),
+        _async(_delete_memory),
+        kind="edit",
+        path_arg="file_path",
+    )

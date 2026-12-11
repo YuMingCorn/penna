@@ -37,8 +37,6 @@ GEMINI25_EFFORT_BUDGETS: dict[str, int] = {"none": 0, "low": 2048, "medium": 819
 DUMMY_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 # 伺服器沒給 functionCall id 時，penna 自己編的 id 用這個前綴；送回去時不帶 id，免得送出一個伺服器沒見過的 id。
 GENERATED_ID_PREFIX = "gm_call_"
-# Gemini 4 的文件要求用戶端逾時至少 20 分鐘（思考很久才會出第一個位元組）。
-_TIMEOUT = httpx.Timeout(1200.0, connect=10.0)
 _WINDOW = 1_048_576          # gemini-4-hydrogen、gemini-4-carbon、gemini-3.8-flash 的文件值
 _UNKNOWN_WINDOW = 128_000    # 不是 gemini-* 的名稱（例如 gemma）：沒有文件可查，取保守值
 _VERSION_RX = re.compile(r"gemini-(\d+)(?:\.(\d+))?")
@@ -229,11 +227,15 @@ class GeminiModel(ProviderModel):
             return ()
         return GEMINI3_EFFORT_LEVELS if _uses_thinking_level(self.name) else tuple(GEMINI25_EFFORT_BUDGETS)
 
-    @property
-    def request_timeout(self) -> httpx.Timeout:
-        if self.timeout_s and self.timeout_s > 0:
-            return httpx.Timeout(self.timeout_s, connect=_TIMEOUT.connect)
-        return _TIMEOUT
+    def probe_models(self, body: dict[str, Any]) -> tuple[str, ...]:
+        raw = body.get("models")
+        if not isinstance(raw, list):
+            return ()
+        out: list[str] = []
+        for item in raw:
+            if isinstance(item, dict) and (name := str(item.get("name") or "").strip()):
+                out.append(_bare_name(name))
+        return tuple(out)
 
     # --- 請求 ---------------------------------------------------------------
     def build_body(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],

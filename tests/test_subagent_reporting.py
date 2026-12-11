@@ -55,7 +55,7 @@ async def _collect(ctx, prompt):
 
 @pytest.mark.asyncio
 async def test_foreground_subagent_reports_progress_metrics_and_conserves_the_ledger(tmp_path):
-    lead = FakeModel([*call("Agent", {"description": "look", "prompt": "read a.txt"}, "a1"), usage(1000, 50)],
+    lead = FakeModel([*call("Agent", {"description": "look", "prompt": "read a.txt", "background": False}, "a1"), usage(1000, 50)],
                      [*text("done"), usage(1200, 30)])
     ctx = _agent(tmp_path, lead, _sub_script())
     events = await _run(ctx)

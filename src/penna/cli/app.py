@@ -182,20 +182,29 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     _print_errors(console, [*node_errors, *pool.errors])
     for warning in dict.fromkeys([*node_warnings, *pool.warnings]):
         console.print(Text(warning, style="yellow"))
-    lead_model = pool.for_role("lead")
-    if cfg.classifier_model and cfg.classifier_model != cfg.model:
+    lead_model = pool.for_role("lead") if pool.is_configured else None
+    if lead_model is not None and cfg.classifier_model and cfg.classifier_model != (getattr(lead_model, "name", "") or cfg.model):
         from ..model.providers import make_model
 
-        default_model = pool.for_node("default")
-        classifier_model = make_model(cfg.provider, base_url=cfg.base_url, api_key=cfg.api_key,
-                                      model=cfg.classifier_model,
-                                      temperature=0.0, max_concurrency=default_model.concurrency_setting,
-                                      engine=default_model.engine, repetition_config=rep_cfg,
-                                      inline_tool_calls=cfg.inline_tool_calls)
+        base_lead = getattr(lead_model, "base", lead_model)
+        classifier_model = make_model(
+            getattr(base_lead, "provider", "") or cfg.provider,
+            base_url=getattr(base_lead, "base_url", "") or cfg.base_url,
+            api_key=getattr(base_lead, "api_key", "") or cfg.api_key,
+            model=cfg.classifier_model,
+            temperature=0.0,
+            max_concurrency=getattr(base_lead, "concurrency_setting", None),
+            engine=getattr(base_lead, "engine", cfg.engine),
+            repetition_config=rep_cfg,
+            inline_tool_calls=cfg.inline_tool_calls,
+        )
         pool.attach(classifier_model)
-    else:
+    elif pool.is_configured:
         classifier_model = pool.for_role("classifier")
-    perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout, pool=pool)
+    else:
+        classifier_model = None
+    perms.classifier = (PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout, pool=pool)
+                        if classifier_model is not None else None)
     perms.classifier_fail_limit = cfg.classifier_fail_limit
     perms.classifier_retry_after = cfg.classifier_retry_after
     for line in migrate_legacy_project_folders(cfg.workdir):     # 要在第一次用到新鍵的資料夾之前
@@ -336,7 +345,7 @@ def cycle_permission_mode(agent: Agent) -> str:
 
 
 def make_permission_prompt(console: Console, renderer: Renderer, router: InputRouter,
-                           lock: asyncio.Lock | None = None):
+                           lock: asyncio.Lock | None = None, *, interrupt_on_cancel: bool = True):
     import asyncio
     from rich.text import Text
 
@@ -369,7 +378,7 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
             try:
                 ans = (await router.ask_choice("  允許？", choices, default="n", allow_free_text=True)).strip()
             except EOFError:
-                if not router.eof and router.on_interrupt is not None:
+                if interrupt_on_cancel and not router.eof and router.on_interrupt is not None:
                     router.on_interrupt()      # Esc / Ctrl-C：拒絕並停止這個回合；附理由的拒絕才讓回合繼續
                 return PermissionResult(False, "使用者取消")
             low = ans.lower()
@@ -383,6 +392,32 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
                 return PermissionResult(False, ans[2:].strip())
             return PermissionResult(False, ans)         # 自由輸入的文字就是拒絕理由
     return can_use_tool
+
+
+def make_background_permission_handler(can_use_tool):
+    """將背景子代理的 ask 權限請求轉交給互動式權限確認介面（共用同一把 prompt_lock）。"""
+    from ..runtime import events as ev
+    from ..runtime.agent import BackgroundPermissionDecision, BackgroundPermissionRequest
+
+    async def handle_bg_permission(req: BackgroundPermissionRequest) -> BackgroundPermissionDecision:
+        perm_req = ev.PermissionRequest(
+            agent=req.agent_name,
+            tool_call_id=req.tool_call_id or req.request_id,
+            tool=req.tool_name,
+            args=req.args,
+            reason=req.reason,
+            suggestion=list(req.suggestion),
+            persist=req.persist,
+            source=req.source,
+        )
+        res = await can_use_tool(perm_req)
+        return BackgroundPermissionDecision(
+            allow=bool(res.allow),
+            message=str(res.message or ""),
+            remember=bool(res.remember),
+        )
+
+    return handle_bg_permission
 
 
 def make_user_asker(renderer: Renderer, router: InputRouter, lock: asyncio.Lock):
@@ -406,10 +441,29 @@ def warn_trace_failure(session: Session | None, console: Console) -> None:
                            style="bold yellow"), soft_wrap=True)
 
 
+NO_MODEL_HINT = "尚未設定主模型節點。請先輸入 /model 新增一個模型節點後再開始對話。"
+
+
+def _emit_no_model_hint(renderer: Renderer | JsonOutput) -> None:
+    from rich.text import Text
+
+    from ..runtime import events as ev
+
+    console = getattr(renderer, "console", None)
+    if console is not None:
+        console.print(Text(NO_MODEL_HINT, style="yellow"), soft_wrap=True)
+    else:
+        renderer.handle(ev.Error(message=NO_MODEL_HINT))
+
+
 async def run_once(prompt: str, agent: Agent, renderer: Renderer | JsonOutput, can_use_tool) -> ev.Done | None:
+    from ..model.pool import NoModelConfiguredError
     from ..runtime import events as ev
     from ..runtime.loop import query
 
+    if agent.lead_model is None and not agent.services.model_pool.is_configured:
+        _emit_no_model_hint(renderer)
+        return None
     done = None
     renderer.begin_request()
     gen = query(prompt, agent, can_use_tool=can_use_tool)
@@ -418,6 +472,9 @@ async def run_once(prompt: str, agent: Agent, renderer: Renderer | JsonOutput, c
             renderer.handle(e)
             if isinstance(e, ev.Done):
                 done = e
+    except NoModelConfiguredError:
+        _emit_no_model_hint(renderer)
+        return None
     finally:
         await gen.aclose()
         renderer.end_stream()
@@ -428,7 +485,7 @@ async def run_once(prompt: str, agent: Agent, renderer: Renderer | JsonOutput, c
 async def settle_other_nodes(agent: Agent) -> None:
     pool = agent.services.model_pool
     if len(pool.models) > 1:
-        await pool.probe_non_lead(lead=agent.scope.model)
+        await pool.probe_non_lead(lead=agent.lead_model)
 
 
 def try_build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config] | None:
@@ -648,9 +705,16 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     else:
         out = renderer
     exit_code = 0
+    agent.services.set_background_event_sink(out.handle)
     try:
-        name, _, _ = await asyncio.gather(agent.scope.model.resolve_name(), agent.scope.model.probe_context_window(),
-                                          settle_other_nodes(agent))
+        lead = agent.lead_model
+        if lead is not None:
+            name, _, _ = await asyncio.gather(lead.resolve_name(), lead.probe_context_window(),
+                                              settle_other_nodes(agent))
+            if agent.scope.model is None:
+                agent.scope.model = lead
+        else:
+            name = ""
         for note in window_warnings(agent):
             console.print(Text(note, style="yellow"))
         if (slot_note := single_slot_notice(agent)) is not None:
@@ -697,7 +761,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         from ..runtime import events as ev
         from ..tools.shell import current_shell
         from .banner import print_welcome
-        from .commands import App, all_slash_commands, dispatch, refresh_project
+        from .commands import App, all_slash_commands, dispatch, last_assistant_text, refresh_project
         import time
 
         from .agent_panel import agent_panel_lines, selectable_rows
@@ -711,11 +775,16 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 read_denied=lambda: agent.services.permissions.read_deny_filter(agent.check_scope()),
                 history_size=cfg.history_size)
         fact = window_fact(agent)
-        print_welcome(console, version=__version__, model=name, base_url=cfg.base_url,
-                      context_tokens=effective_window(agent, cfg), context_source=fact.label if fact else "",
+        pool = agent.services.model_pool
+        active_lead = agent.lead_model
+        print_welcome(console, version=__version__, model=name,
+                      base_url=getattr(active_lead, "base_url", "") if active_lead is not None else "",
+                      context_tokens=effective_window(agent, cfg) if pool.is_configured else 0,
+                      context_source=fact.label if fact else "",
                       workdir=str(agent.scope.workdir), mode=agent.config.mode,
                       session_id=agent.scope.session.id, resumed_messages=len(agent.scope.session.messages),
-                      shell=current_shell().label)
+                      shell=current_shell().label,
+                      model_configured=pool.is_configured)
         loaded = [f"{len(agent.services.project.instructions)} 個專案說明檔" if agent.services.project.instructions else "",
                   f"{len(agent.services.project.skills)} 個 Skill" if agent.services.project.skills else "",
                   f"{agent.services.hooks.count()} 個 hook" if agent.services.hooks.count() else ""]
@@ -741,11 +810,16 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         renderer.draw_status_elsewhere = router.take_status
         router.on_status_flush = renderer.print_status
         can_use_tool = make_permission_prompt(console, renderer, router, prompt_lock)
+        bg_can_use_tool = make_permission_prompt(console, renderer, router, prompt_lock, interrupt_on_cancel=False)
+        agent.services.permission_queue.set_handler(make_background_permission_handler(bg_can_use_tool))
         agent.scope.ask_user = make_user_asker(renderer, router, prompt_lock)
         app = App(console=console, agent=agent, renderer=renderer, cfg=cfg, input_layer=router)
         agent.scope.steer = router.drain_steer
         agent.scope.steer_signal = router.steer_signal
         agent.scope.steer_return = router.return_steers
+        if screen is not None:
+            screen.on_background_agent = agent.background_foreground_subagents
+            screen.get_last_assistant_text = lambda: last_assistant_text(agent.scope.session.messages)
 
         interactive_tty = screen is not None or sys.stdin.isatty()
 
@@ -840,6 +914,9 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             return task
 
         async def run_prompt(text: str) -> None:
+            if agent.lead_model is None and not agent.services.model_pool.is_configured:
+                console.print(Text(NO_MODEL_HINT, style="yellow"), soft_wrap=True)
+                return
             task = await run_interruptible(run_once(text, agent, renderer, can_use_tool))
             if task.cancelled():
                 console.print(Text("· 已中斷", style="dim"))
@@ -934,6 +1011,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 trace.sample_resources(active_children=agent.services.jobs.live_count(),
                                        active_tasks=agent.services.background_tasks.live_count(), phase="shutdown")
             interrupter.release()
+            agent.services.permission_queue.set_handler(None)
+            agent.services.set_background_event_sink(None)
             _close_router(router)
             if screen is not None:
                 screen.close()

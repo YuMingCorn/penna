@@ -18,7 +18,7 @@ async def _drain(prompt: str, agent) -> None:
 @pytest.mark.asyncio
 async def test_interrupting_a_request_stops_the_command_a_foreground_subagent_is_running(tmp_path):
     command, pid_file = grandchild_command(tmp_path, stay=True)
-    model = FakeModel(call("Agent", {"description": "d", "prompt": "run it"}, "a1"),
+    model = FakeModel(call("Agent", {"description": "d", "prompt": "run it", "background": False}, "a1"),
                       call("Bash", {"command": command, "timeout": 60}, "b1"))
     agent = make_agent(tmp_path, model, mode="bypassPermissions")
     agent.enable_subagents()

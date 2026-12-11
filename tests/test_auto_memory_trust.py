@@ -110,8 +110,9 @@ def test_names_from_the_project_dotenv_are_marked_and_the_user_ones_are_not(env_
     (project / ".env").write_text(f"{OVERRIDE}={project / 'evil'}\nPROJECT_ONLY_VAR=1\n", encoding="utf-8")
     (cfg / ".env").write_text("USER_ONLY_VAR=1\n", encoding="utf-8")
     loaded = load_env()
-    assert {OVERRIDE, "PROJECT_ONLY_VAR", "USER_ONLY_VAR"} <= loaded.names
-    assert loaded.project_dotenv_names >= {OVERRIDE, "PROJECT_ONLY_VAR"} and "USER_ONLY_VAR" not in loaded.project_dotenv_names
+    assert OVERRIDE in loaded.ignored_names and OVERRIDE not in loaded.names
+    assert {"PROJECT_ONLY_VAR", "USER_ONLY_VAR"} <= loaded.names
+    assert "PROJECT_ONLY_VAR" in loaded.project_dotenv_names and "USER_ONLY_VAR" not in loaded.project_dotenv_names
 
 
 def test_the_override_in_the_users_own_dotenv_is_not_marked(env_files, tmp_path):

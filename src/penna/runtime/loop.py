@@ -8,8 +8,10 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Seque
 
 from ..context.compact import estimate_text, estimate_tokens, is_context_overflow
 from ..context.session import Session
-from ..model.client import REPETITION_ABORT, ModelClient, explain_model_error
+from ..model.client import (REPETITION_ABORT, ModelClient, RetryCallback, RetryStatus, bind_retry_callback,
+                            explain_model_error)
 from ..model.dialect import WindowFact
+from ..model.pool import NoModelConfiguredError
 from ..runtime import events as ev
 from ..runtime.compaction import Tokens, compact_context
 from ..runtime.executor import CallBreaker, EventQueue, Forwarded, PermissionResult, StreamingToolExecutor, ToolCallState
@@ -139,33 +141,65 @@ def _recent_tool_names(messages: list[dict[str, Any]], turns: int = 5) -> list[s
     return [n for n in dict.fromkeys(names) if n]
 
 
+def _render_memories(picked: list[Any], stores: Sequence[Any]) -> tuple[str, list[Any]]:
+    from ..context.memory import display_path, render_selected_memories
+
+    by_scope = {s.scope: s for s in stores}
+    readable = [m for m in picked if (store := by_scope.get(m.scope)) is not None and store.read(m.rel) is not None]
+    if not readable:
+        return "", []
+    block = render_selected_memories(readable, stores)
+    if not block:
+        return "", []
+
+    def _included(m: Any) -> bool:
+        path = display_path(by_scope[m.scope], m.rel)
+        escaped = path.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
+        return path in block or escaped in block
+
+    rendered = [m for m in readable if _included(m)]
+    return block, rendered or readable
+
+
 async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Event]]:
     """有記憶時才挑出和這次輸入相關的幾則，回傳 <selected-memories> 區塊與 MemorySelected 事件。
-    有模型池時用 classifier 角色挑；沒有時只用關鍵字評分，不多打一次模型。
-    自動記憶關閉或 agent.config.memory_select 是 false 時整段略過：模型看系統提示裡的記憶索引，要全文自己讀。
-    每次請求開始時重新掃描標題：模型上一輪可能剛用 Write 存了新的記憶。"""
+    只對 lead agent 執行（子 agent 不改動共用的 project.memories，也不額外呼叫分類器）。
+    同一段對話已注入過的 (scope, rel) 不會重複附加進 session.messages（adopt_session／/clear 會清空）。"""
     project = agent.services.project
-    if not agent.config.memory_select or project is None or not project.memory_stores:
+    if not agent.scope.is_lead or not agent.config.memory_select or project is None or not project.memory_stores:
         return "", []
     headers = await asyncio.to_thread(project.rescan_memories)
     if not headers or not prompt.strip():
         return "", []
-    from ..context.memory import display_path, render_selected_memories, select_relevant_memories
+    injected = agent.scope.injected_memories
+    candidates = [h for h in headers if (h.scope, h.rel) not in injected]
+    if not candidates:
+        return "", []
+    from ..context.memory import display_path, select_relevant_memories
     pool = agent.services.model_pool
-    model = pool.failover(pool.for_role("classifier"), role="classifier") if pool is not None else None
-    selection = await select_relevant_memories(list(headers), prompt,
-                                               traced(model, agent.scope.session, "memory_select", agent.scope.name),
+    model: Any = None
+    if pool is not None and pool.is_configured:
+        try:
+            model = pool.failover(pool.for_role("classifier"), role="classifier")
+        except NoModelConfiguredError:
+            model = None
+    selection = await select_relevant_memories(list(candidates), prompt,
+                                               traced(model, agent.scope.session, "memory_select", agent.scope.name)
+                                               if model is not None else None,
                                                recent_tools=_recent_tool_names(agent.scope.session.messages))
-    picked, method = selection.headers, selection.method
+    picked = [m for m in selection.headers if (m.scope, m.rel) not in injected]
+    method = selection.method
     if not picked or method == "none":
         return "", []
     by_scope = {s.scope: s for s in project.memory_stores}
-    block = render_selected_memories(picked, project.memory_stores)
-    if not block:
+    block, rendered = await asyncio.to_thread(_render_memories, picked, project.memory_stores)
+    if not block or not rendered:
         return "", []
-    agent.scope.usage.count("memories_selected", len(picked))
+    for m in rendered:
+        injected.add((m.scope, m.rel))
+    agent.scope.usage.count("memories_selected", len(rendered))
     memories = [{"scope": m.scope, "slug": m.rel, "name": m.name, "path": display_path(by_scope[m.scope], m.rel)}
-                for m in picked]
+                for m in rendered]
     return block, [ev.MemorySelected(memories=memories, candidates=len(headers), method=method)]
 
 
@@ -340,7 +374,12 @@ _STREAM_END = object()
 
 @dataclass(frozen=True)
 class _StreamFailed:
-    error: Exception
+    error: BaseException
+
+
+@dataclass(frozen=True)
+class _StreamItem:
+    event: ev.Event
 
 
 class TurnRunner:
@@ -386,12 +425,13 @@ class TurnRunner:
         self.session.repair()
         if self.session.trace is not None:
             eff = agent.effective_compaction()
+            active_model = agent.lead_model
             self.session.trace.record("request", agent=self.name, depth=scope.depth, prompt=self.prompt,
-                                      **model_label(scope.model), permission_mode=cfg.mode, profile=cfg.profile,
+                                      **model_label(active_model), permission_mode=cfg.mode, profile=cfg.profile,
                                       language=cfg.language, max_turns=cfg.max_turns, workdir=str(scope.workdir),
                                       guards=dict(cfg.guards), window_tokens=agent.window_tokens(),
                                       compact_clear_at=eff.clear_at, compact_summarize_at=eff.summarize_at,
-                                      **engine_label(scope.model), **repetition_label(scope.model))
+                                      **engine_label(active_model), **repetition_label(active_model))
         prompt_context = session_context = ""
         if scope.is_lead and not self.prompt.strip():   # 閒置喚醒：沒有使用者訊息，只送背景通知，不跑 user_prompt_submit
             session_context = agent.take_session_context()
@@ -569,59 +609,73 @@ class TurnRunner:
         self.steer_buffer.extend(lines)
         return bool(lines)
 
-    async def _steerable(self, stream: AsyncIterator[ev.Event], signal: asyncio.Event,
-                         turn: ModelTurn) -> AsyncIterator[ev.Event]:
-        """模型串流交給單一背景 task 讀進佇列（串流本身一直在同一個 task 裡跑），再和 steer_signal 賽跑。
-        立即注入到了就停：turn.steered 設成 True，背景 task 取消並等它結束，串流關閉。"""
-        q: asyncio.Queue[Any] = asyncio.Queue()
+    async def _pump_stream(
+        self,
+        stream: AsyncIterator[ev.Event],
+        q: asyncio.Queue[Any],
+        on_retry: RetryCallback,
+        signal: asyncio.Event | None,
+        turn: ModelTurn,
+    ) -> AsyncIterator[ev.Event]:
+        """模型串流交給單一背景 task 讀進佇列（串流本身一直在同一個 task 裡跑），並在同一條佇列即時送出 ModelRetry。
+        有 steer_signal 時同時和它賽跑：立即注入到了就停，turn.steered 設成 True，背景 task 取消並等它結束，串流關閉。"""
         want = asyncio.Event()   # 一次只拉一個事件：上一個事件處理完才往下讀，模型串流不會跑在畫面前面
-        asked = False            # 已經要了一個還沒拿到：訊號空轉回來時不再多要，pump 不會超前讀
+        asked = False            # 已經要了一個還沒拿到：重試事件或訊號空轉回來時不再多要，pump 不會超前讀
 
         async def pump() -> None:
             it = stream.__aiter__()
             try:
-                while True:
-                    await want.wait()
-                    want.clear()
-                    try:
-                        e = await it.__anext__()
-                    except StopAsyncIteration:
-                        q.put_nowait(_STREAM_END)
-                        return
-                    q.put_nowait(e)
-            except Exception as exc:
+                with bind_retry_callback(on_retry):
+                    while True:
+                        await want.wait()
+                        want.clear()
+                        try:
+                            e = await it.__anext__()
+                        except StopAsyncIteration:
+                            q.put_nowait(_STREAM_END)
+                            return
+                        q.put_nowait(_StreamItem(e))
+            except BaseException as exc:
                 q.put_nowait(_StreamFailed(exc))
+                if not isinstance(exc, Exception):
+                    raise
 
         pumper = asyncio.ensure_future(pump())
         waiter: asyncio.Future[Any] | None = None
         getter: asyncio.Future[Any] | None = None
         try:
             while True:
-                if signal.is_set() and self._take_steers():
+                if signal is not None and signal.is_set() and self._take_steers():
                     turn.steered = True
                     return
                 if q.empty():
                     if not asked:
                         want.set()
                         asked = True
-                    if waiter is None or waiter.done():
-                        waiter = asyncio.ensure_future(signal.wait())
                     getter = asyncio.ensure_future(q.get())
-                    await asyncio.wait({getter, waiter}, return_when=asyncio.FIRST_COMPLETED)
-                    if not getter.done():
-                        getter.cancel()
-                        await asyncio.gather(getter, return_exceptions=True)
-                        getter = None
-                        continue
+                    if signal is not None:
+                        if waiter is None or waiter.done():
+                            waiter = asyncio.ensure_future(signal.wait())
+                        await asyncio.wait({getter, waiter}, return_when=asyncio.FIRST_COMPLETED)
+                        if not getter.done():
+                            getter.cancel()
+                            await asyncio.gather(getter, return_exceptions=True)
+                            getter = None
+                            continue
+                    else:
+                        await getter
                     item, getter = getter.result(), None
                 else:
                     item = q.get_nowait()
+                if isinstance(item, ev.ModelRetry):
+                    yield item
+                    continue
                 asked = False
                 if item is _STREAM_END:
                     return
                 if isinstance(item, _StreamFailed):
                     raise item.error
-                yield item
+                yield item.event
         finally:
             leftovers = [t for t in (pumper, waiter, getter) if t is not None and not t.done()]
             for t in leftovers:
@@ -656,12 +710,26 @@ class TurnRunner:
         yield self.out(ev.TurnStart(turn=turn.index))
         turn.messages_sent_count = len(session.messages)
         served: dict[str, Any] = {}
-        source = self._model_stream(messages, schemas, served)
-        signal = self._steer_signal()
-        if signal is not None:
-            source = self._steerable(source, signal, turn)
+        role = "lead" if agent.scope.is_lead else "subagent"
+        retry_q: asyncio.Queue[Any] = asyncio.Queue()
+
+        def on_retry(status: RetryStatus) -> None:
+            retry_q.put_nowait(ev.ModelRetry(
+                attempt=status.attempt,
+                max_attempts=status.max_attempts,
+                delay_s=status.wait_s,
+                reason=status.reason,
+                node=status.node,
+                role=status.role or role,
+            ))
+
         try:
+            raw_source = self._model_stream(messages, schemas, served, on_retry=on_retry)
+            source = self._pump_stream(raw_source, retry_q, on_retry, self._steer_signal(), turn)
             async for event in source:
+                if isinstance(event, ev.ModelRetry):
+                    yield self.out(event)
+                    continue
                 if isinstance(event, ev.StreamRestart):
                     await turn.executor.cancel()
                 notice = self._take(turn, event, messages, schemas, served)
@@ -670,9 +738,13 @@ class TurnRunner:
                     yield self.out(notice)
         except asyncio.CancelledError:
             raise
+        except NoModelConfiguredError as exc:
+            await turn.executor.cancel()
+            turn.failed = ModelFailed(str(exc), False, turn.got_output)
+            return
         except Exception as exc:  # noqa: BLE001
             await turn.executor.cancel()
-            base_url = str(getattr(agent.scope.model, "base_url", "") or "")
+            base_url = str(getattr(agent.lead_model, "base_url", "") or "")
             turn.failed = ModelFailed(explain_model_error(exc, base_url), is_context_overflow(exc), turn.got_output)
             return
         if turn.steered:
@@ -698,10 +770,14 @@ class TurnRunner:
         yield self._turn_end(turn, "tool_use" if ordered else "end_turn", len(ordered))
 
     def _model_stream(self, messages: list[dict[str, Any]], schemas: list[dict[str, Any]],
-                      served: dict[str, Any]) -> AsyncIterator[ev.Event]:
-        model, pool, trace = self.agent.scope.model, self.agent.services.model_pool, self.session.trace
+                      served: dict[str, Any], *,
+                      on_retry: RetryCallback | None = None) -> AsyncIterator[ev.Event]:
+        pool, trace = self.agent.services.model_pool, self.session.trace
         role = "lead" if self.agent.scope.is_lead else "subagent"
-        stream = pool.stream_with_fallback(model, messages, schemas, role=role, served=served)
+        model = self.agent.lead_model
+        if model is not None and self.agent.scope.model is None:
+            self.agent.scope.model = model
+        stream = pool.stream_with_fallback(model, messages, schemas, role=role, served=served, on_retry=on_retry)
         if trace is not None:
             stream = trace_stream(trace, stream, agent=self.name, role="turn", model=model, messages=messages,
                                   tools=schemas, full_request=False, served=served)

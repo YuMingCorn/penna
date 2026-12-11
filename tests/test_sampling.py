@@ -96,13 +96,16 @@ async def test_global_node_role_precedence_reaches_the_request(tmp_path):
     cfg = Config.from_env()
     cfg.temperature, cfg.top_p, cfg.seed = 0.7, 0.9, 1
     pool = _pool_from(tmp_path, cfg, {"models": {
-        "nodes": {"edge": {"base_url": "http://10.0.0.2:8080", "model": "small", "temperature": 0, "top_p": 0.5}},
-        "routing": {"compact": "edge"},
+        "nodes": {
+            "main": {"base_url": "http://10.0.0.1:8080", "model": "big"},
+            "edge": {"base_url": "http://10.0.0.2:8080", "model": "small", "temperature": 0, "top_p": 0.5},
+        },
+        "routing": {"lead": "main", "compact": "edge"},
         "sampling": {"compact": {"seed": 42, "max_tokens": 256}},
     }})
     assert pool.errors == []
     lead, compact = pool.for_role("lead"), pool.for_role("compact")
-    lead_rec, edge_rec = _record(pool.for_node("default")), _record(pool.for_node("edge"))
+    lead_rec, edge_rec = _record(pool.for_node("main")), _record(pool.for_node("edge"))
     await _drain(lead)
     await _drain(compact)
     assert _sent(lead_rec) == {"temperature": 0.7, "top_p": 0.9, "seed": 1}
@@ -114,12 +117,16 @@ async def test_global_node_role_precedence_reaches_the_request(tmp_path):
 @pytest.mark.asyncio
 async def test_role_view_is_cached_and_shares_node_state(tmp_path):
     cfg = Config.from_env()
-    pool = _pool_from(tmp_path, cfg, {"models": {"sampling": {"lead": {"top_p": 0.5}}}})
+    pool = _pool_from(tmp_path, cfg, {"models": {
+        "nodes": {"main": {"base_url": "http://10.0.0.1:8080", "model": "big"}},
+        "routing": {"lead": "main"},
+        "sampling": {"lead": {"top_p": 0.5}},
+    }})
     view = pool.for_role("lead")
     assert view is pool.for_role("lead")
     view.name = "renamed"
-    assert pool.for_node("default").name == "renamed" and view.semaphore is pool.for_node("default").semaphore
-    rec = _record(pool.for_node("default"))
+    assert pool.for_node("main").name == "renamed" and view.semaphore is pool.for_node("main").semaphore
+    rec = _record(pool.for_node("main"))
     async for _ in pool.stream_with_fallback(pool.for_role("lead"), [], [], role="lead"):
         pass
     assert _sent(rec)["top_p"] == 0.5
@@ -133,16 +140,18 @@ def test_invalid_role_settings_are_reported_not_fatal(tmp_path):
     assert any("boss" in e for e in pool.errors)
     assert any("models.sampling.lead" in e for e in pool.errors)
     assert any("models.nodes.edge" in e for e in pool.errors)
-    assert pool.for_role("lead") is pool.for_node("default")
+    assert pool.for_role("lead") is pool.for_node("edge")
 
 
 def test_set_base_sampling_keeps_node_overrides_and_temperature(tmp_path):
     cfg = Config.from_env()
-    pool = _pool_from(tmp_path, cfg, {"models": {"nodes": {"edge": {"base_url": "http://10.0.0.2:8080",
-                                                                      "temperature": 0.2, "top_p": 0.5}}}})
+    pool = _pool_from(tmp_path, cfg, {"models": {"nodes": {
+        "main": {"base_url": "http://10.0.0.1:8080"},
+        "edge": {"base_url": "http://10.0.0.2:8080", "temperature": 0.2, "top_p": 0.5},
+    }}})
     pool.set_base_sampling(Sampling(top_p=0.9, seed=3))
     assert pool.for_node("edge").sampling == Sampling(temperature=0.2, top_p=0.5, seed=3)
-    assert pool.for_node("default").sampling.top_p == 0.9
+    assert pool.for_node("main").sampling.top_p == 0.9
 
 
 def test_empty_extra_body_counts_as_unset():

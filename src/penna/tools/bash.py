@@ -38,6 +38,8 @@ class Monitor:
     stop_reason: str = ""              # "timeout" or "rate" when this module stopped it
     flush_timer: asyncio.TimerHandle | None = None
     timeout_timer: asyncio.TimerHandle | None = None
+    attached: bool = False             # True when attached to an existing background Bash job
+    agent: str = ""                    # notice recipient override (defaults to job.agent)
 
 
 @dataclass
@@ -55,6 +57,8 @@ class Job:
     task: asyncio.Task | None = None
     wal: Callable[..., None] | None = None
     monitor: Monitor | None = None
+    started_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
 
     def append_output(self, text: str) -> None:
         self.output += text
@@ -64,6 +68,21 @@ class Job:
         self.unseen_dropped += max(0, cut - self.read_pos)
         self.output = self.output[cut:]
         self.read_pos = max(0, self.read_pos - cut)
+
+
+@dataclass(frozen=True)
+class JobSnapshot:
+    """Read-only point-in-time view of a background shell job or monitor for UI panels."""
+    job_id: str
+    command: str
+    description: str
+    agent: str
+    running: bool
+    exit_code: int | None
+    is_monitor: bool
+    started_at: float
+    finished_at: float | None = None
+    tail_lines: tuple[str, ...] = ()
 
 
 @dataclass
@@ -179,9 +198,37 @@ class JobManager:
             for r in readers:   # 取回 reader 的結果，不留未取回的例外
                 await asyncio.gather(r, return_exceptions=True)
         job.done = True
+        job.finished_at = time.time()
         if job.notify:
             self.notices.append(self._final_notice(job))
         self._evict_finished()
+
+    def attach_monitor(self, job_id: str, description: str, timeout_s: float, *, agent: str = "") -> Job:
+        """Attach a Monitor watcher to an already-running background job without restarting it."""
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise KeyError(f"no background job {job_id}")
+        if job.done:
+            raise ValueError(f"background job {job_id} already exited with code {job.proc.returncode}")
+        if job.monitor is not None and not job.monitor.stop_reason:
+            raise ValueError(f"background job {job_id} is already being monitored ({job.monitor.description})")
+        monitor = Monitor(description=description, timeout_s=timeout_s, attached=True, agent=agent or job.agent)
+        job.monitor = monitor
+        monitor.timeout_timer = asyncio.get_running_loop().call_later(timeout_s, self._monitor_timeout, job)
+        return job
+
+    def _detach_monitor(self, job: Job) -> None:
+        """Detach an attached monitor (on timeout or rate limit) while letting the underlying job keep running."""
+        m = job.monitor
+        if m is None:
+            return
+        if m.timeout_timer is not None:
+            m.timeout_timer.cancel()
+            m.timeout_timer = None
+        self._monitor_flush(job)
+        if job.notify:
+            self.notices.append(self._final_notice(job))
+        job.monitor = None
 
     def _final_notice(self, job: Job) -> JobNotice:
         m = job.monitor
@@ -196,23 +243,26 @@ class JobManager:
                       "you need.")
         else:
             status = f"ended: the command exited with code {job.proc.returncode} ({n})."
-        return JobNotice(job.id, job.command, job.proc.returncode, job.agent, status, monitor=m.description, final=True)
+        return JobNotice(job.id, job.command, job.proc.returncode, m.agent or job.agent, status,
+                         monitor=m.description, final=True)
 
     def _monitor_text(self, job: Job, text: str) -> None:
         m = job.monitor
-        assert m is not None
+        if m is None:
+            return
         lines = (m.partial + text).split("\n")
         m.partial = lines.pop()
         for line in lines:
+            if job.monitor is not m:
+                return
             self._monitor_line(job, line.rstrip("\r"))
-        if len(m.partial) > 4 * MONITOR_LINE_CHARS:   # no newline in a long stretch: an event now, not an unbounded buffer
+        if job.monitor is m and len(m.partial) > 4 * MONITOR_LINE_CHARS:   # no newline in a long stretch: an event now, not an unbounded buffer
             partial, m.partial = m.partial, ""
             self._monitor_line(job, partial)
 
     def _monitor_line(self, job: Job, line: str) -> None:
         m = job.monitor
-        assert m is not None
-        if not line.strip() or m.stop_reason:
+        if m is None or not line.strip() or m.stop_reason:
             return
         now = time.monotonic()
         m.recent.append(now)
@@ -222,33 +272,75 @@ class JobManager:
         m.pending.append(line[:MONITOR_LINE_CHARS])
         if len(m.recent) > MONITOR_RATE_LIMIT:
             m.stop_reason = "rate"
-            job.tree.kill()
+            if m.attached:
+                self._detach_monitor(job)
+            else:
+                job.tree.kill()
         elif m.flush_timer is None:
             m.flush_timer = asyncio.get_running_loop().call_later(MONITOR_BATCH_S, self._monitor_flush, job)
 
     def _monitor_flush(self, job: Job) -> None:
         m = job.monitor
-        assert m is not None
+        if m is None:
+            return
         if m.flush_timer is not None:
             m.flush_timer.cancel()
             m.flush_timer = None
         if m.pending and job.notify:
-            self.notices.append(JobNotice(job.id, job.command, None, job.agent, "\n".join(m.pending),
+            self.notices.append(JobNotice(job.id, job.command, None, m.agent or job.agent, "\n".join(m.pending),
                                           monitor=m.description))
         m.pending = []
 
     def _monitor_end(self, job: Job, tail: str) -> None:
         m = job.monitor
-        assert m is not None
+        if m is None:
+            return
         if m.timeout_timer is not None:
             m.timeout_timer.cancel()
+            m.timeout_timer = None
         self._monitor_text(job, tail + "\n" if m.partial or tail else "")   # a last line without its newline is an event
         self._monitor_flush(job)
 
     def _monitor_timeout(self, job: Job) -> None:
-        if not job.done and job.monitor is not None and not job.monitor.stop_reason:
-            job.monitor.stop_reason = "timeout"
-            job.tree.kill()
+        m = job.monitor
+        if not job.done and m is not None and not m.stop_reason:
+            m.stop_reason = "timeout"
+            if m.attached:
+                self._detach_monitor(job)
+            else:
+                job.tree.kill()
+
+    def job_snapshot(self, job_id: str, *, tail_lines: int = 40) -> JobSnapshot | None:
+        """Return a live snapshot of a single job, or None if not found."""
+        job = self.jobs.get(job_id)
+        if job is None:
+            return None
+        lines = tuple(job.output.splitlines()[-tail_lines:]) if tail_lines > 0 and job.output else ()
+        return JobSnapshot(
+            job_id=job.id,
+            command=job.command,
+            description=job.monitor.description if job.monitor is not None else "",
+            agent=job.agent,
+            running=not job.done,
+            exit_code=job.proc.returncode if job.done else None,
+            is_monitor=job.monitor is not None,
+            started_at=job.started_at,
+            finished_at=job.finished_at,
+            tail_lines=lines,
+        )
+
+    def list_jobs(self, *, include_finished: bool = True, tail_lines: int = 20) -> list[JobSnapshot]:
+        """Return snapshots of running (and optionally recently finished) jobs for TUI inspection."""
+        ordered = sorted(
+            (j for j in self.jobs.values() if include_finished or not j.done),
+            key=lambda j: (j.done, -j.started_at if j.done else j.started_at),
+        )
+        out: list[JobSnapshot] = []
+        for job in ordered:
+            snap = self.job_snapshot(job.id, tail_lines=tail_lines)
+            if snap is not None:
+                out.append(snap)
+        return out
 
     def has_notices(self, agent: str) -> bool:
         return any(n.agent == agent for n in self.notices)
@@ -320,8 +412,29 @@ async def _start_job(command: str, ctx: ToolContext, monitor: Monitor | None = N
 async def _monitor(args: dict, ctx: ToolContext) -> ToolOutput:
     description = " ".join(str(args["description"]).split())
     timeout_ms = max(1000, min(int(args.get("timeout_ms") or MONITOR_DEFAULT_TIMEOUT_MS), MONITOR_MAX_TIMEOUT_MS))
+    command = str(args.get("command") or "").strip()
+    job_id = str(args.get("job_id") or "").strip()
+    if not command and not job_id:
+        return ToolOutput("Error: Monitor requires either 'command' or 'job_id'.", True)
+    if command and job_id:
+        return ToolOutput("Error: Monitor accepts either 'command' or 'job_id', not both.", True)
+    if job_id:
+        job = ctx.jobs.jobs.get(job_id)
+        if job is None:
+            return ToolOutput(f"Error: no background job {job_id}", True)
+        if job.done:
+            tail = job.output[-2000:].strip() or "(no output)"
+            return ToolOutput(f"Background job {job_id} already exited with code {job.proc.returncode}.\n"
+                              f"Recent output:\n{tail}")
+        try:
+            ctx.jobs.attach_monitor(job_id, description, timeout_ms / 1000, agent=ctx.agent_name)
+        except (KeyError, ValueError) as e:
+            return ToolOutput(f"Error: {e}", True)
+        return ToolOutput(f"Attached monitor to background job {job.id} ({description}). Each new line printed arrives as a "
+                          f"<monitor-event> notice; it stops when the job exits, after {timeout_ms // 1000}s, or "
+                          f"with KillShell(job_id=\"{job.id}\").")
     try:
-        job = await _start_job(args["command"], ctx, Monitor(description, timeout_ms / 1000))
+        job = await _start_job(command, ctx, Monitor(description, timeout_ms / 1000))
     except JobLimitError as e:
         return ToolOutput(f"Error: {e}", True)
     return ToolOutput(f"Started monitor {job.id} ({description}). Each line the command prints to stdout arrives as a "
@@ -376,10 +489,11 @@ async def _kill_shell(args: dict, ctx: ToolContext) -> str:
 
 
 _MONITOR_DESCRIPTION = (
-    "Start a command in the background and get each line it prints to stdout as an event (a <monitor-event> notice) "
-    "while you keep working. Use it to be told every time something happens: errors in a log, a file or PR changing "
-    "state, build progress. If you need only ONE notification when something finishes, use Bash with "
-    "run_in_background and a loop that exits when the condition is true; you are notified when that job exits. "
+    "Start a command in the background (or attach to an existing running background Bash job via job_id) and get each "
+    "line it prints to stdout as an event (a <monitor-event> notice) while you keep working. Use it to be told every "
+    "time something happens: errors in a log, a file or PR changing state, build progress. Provide either 'command' or "
+    "'job_id' (not both). If you need only ONE notification when something finishes, use Bash with run_in_background "
+    "and a loop that exits when the condition is true; you are notified when that job exits. "
     "Lines that arrive within 200 ms come in one notice. Only stdout lines are events; stderr is kept for BashOutput. "
     f"The monitor stops when the command exits, after timeout_ms (default {MONITOR_DEFAULT_TIMEOUT_MS}, max "
     f"{MONITOR_MAX_TIMEOUT_MS}), when it prints more than {MONITOR_RATE_LIMIT} lines in a minute, or when you stop it "
@@ -405,12 +519,15 @@ def bash_tools() -> list[Tool]:
              obj({"job_id": {"type": "string"}}, ["job_id"]),
              _bash_output, read_only=True, auto_allow=True, needs="Bash"),
         Tool("Monitor", _MONITOR_DESCRIPTION,
-             obj({"command": {"type": "string", "description": "Shell command; each line it prints to stdout is an event."},
+             obj({"command": {"type": "string", "description": "Shell command; each line it prints to stdout is an event (omit when attaching via job_id)."},
+                  "job_id": {"type": "string", "description": "Existing running background Bash job id to attach this monitor to (omit when passing command)."},
                   "description": {"type": "string", "description": "What is being watched; shown with every event."},
                   "timeout_ms": {"type": "integer", "description":
                                  f"Milliseconds before the monitor is stopped (default {MONITOR_DEFAULT_TIMEOUT_MS}, "
-                                 f"max {MONITOR_MAX_TIMEOUT_MS})."}}, ["command", "description"]),
-             _monitor, kind="bash", needs="Bash"),
+                                 f"max {MONITOR_MAX_TIMEOUT_MS})."}}, ["description"]),
+             _monitor, kind="bash", needs="Bash",
+             changes_files_fn=lambda args, mode: not (bool(str(args.get("job_id") or "").strip())
+                                                      and not str(args.get("command") or "").strip())),
         Tool("KillShell", "Kill a running background job or monitor.",
              obj({"job_id": {"type": "string"}}, ["job_id"]),
              _kill_shell, auto_allow=True, needs="Bash"),

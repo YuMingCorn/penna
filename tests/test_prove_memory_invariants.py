@@ -687,7 +687,7 @@ HAND_LINES = (
     ("- [site](https://example.com) — external", "keep"), ("- [up](../outside.md) — outside", "keep"),
     ("- [abs](/etc/passwd.md)", "keep"), ("- [gone](gone_1.md)", "dead"), ("* [star](gone_2.md) text", "dead"),
     ("  - [indented](gone_3.md)", "dead"), ("- [two](gone_4.md) and [three](gone_5.md)", "dead"),
-    ("- [Edited](feedback_a.md) — my own words", "topic:feedback_a.md"),
+    ("- [Edited](feedback_a.md#notes) — my own words", "topic:feedback_a.md"),
     ("- [Mixed](gone_6.md) and [site](https://example.com)", "keep"),
 )
 
@@ -958,12 +958,14 @@ def recall_violations(tmp_path: Path) -> tuple[list[str], int, int]:
                             continue
                         note = NOTE_RE.search(out)
                         main = out if note is None else out[:note.start()] + out[note.end():]
-                        if len(main) > cap:
-                            bad.append(f"pad={pad} cap={cap} bodies={combo}: block is {len(main)} characters")
+                        if len(out) > cap:
+                            bad.append(f"pad={pad} cap={cap} bodies={combo}: block is {len(out)} characters")
                         shown = [f'<memory scope="project" name="t{i}"' in main for i in range(n)]
-                        for i in range(n):
-                            if not (shown[i] or (note is not None and f"- t{i}: " in note.group(0))):
-                                bad.append(f"cap={cap} bodies={combo}: memory {i} is neither shown nor listed")
+                        omitted_match = re.search(r"另有 (\d+) 則記憶省略", note.group(0)) if note is not None else None
+                        omitted_count = int(omitted_match.group(1)) if omitted_match else 0
+                        unlisted = [i for i in range(n) if not (shown[i] or (note is not None and f"- t{i}: " in note.group(0)))]
+                        if len(unlisted) != omitted_count:
+                            bad.append(f"cap={cap} bodies={combo}: unlisted={unlisted} omitted_count={omitted_count}")
                         first_path_only = next((i for i, ok in enumerate(shown) if not ok), n)
                         if any(shown[first_path_only:]):
                             bad.append(f"cap={cap} bodies={combo}: a memory is shown after one was listed by path")

@@ -65,7 +65,7 @@ def decide(node: str, messages: list[dict[str, Any]]) -> list[ev.Event]:
     if "[lead-agent]" in prompt:
         if messages[-1].get("role") == "tool":
             return text("lead done")
-        return call("Agent", {"description": "check", "prompt": "[sub] report back"}, "a1")
+        return call("Agent", {"description": "check", "prompt": "[sub] report back", "background": False}, "a1")
     if "Verdict:" in str(messages[-1].get("content")):
         return text("ALLOW reading is safe")
     return text(f"answer from {node}")
@@ -139,9 +139,9 @@ async def test_every_role_calls_the_model_through_stream_with_fallback(tmp_path,
     seen: list[str] = []
     original = ModelPool.stream_with_fallback
 
-    def spy(self, model, messages, tools, *, role, served=None, notify=None):
+    def spy(self, model, messages, tools, *, role, served=None, notify=None, on_retry=None):
         seen.append(role)
-        return original(self, model, messages, tools, role=role, served=served, notify=notify)
+        return original(self, model, messages, tools, role=role, served=served, notify=notify, on_retry=on_retry)
 
     monkeypatch.setattr(ModelPool, "stream_with_fallback", spy)
     a, b, c = nodes("none")

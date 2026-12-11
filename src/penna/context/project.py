@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import sys
 from collections.abc import Iterable, Sequence
@@ -141,7 +142,17 @@ class Block(NamedTuple):
     text: str
 
 
-SkillSource = Literal["personal", "project", "extra"]
+SkillSource = Literal[
+    "personal",
+    "project",
+    "agents_personal",
+    "agents_project",
+    "claude_personal",
+    "claude_project",
+    "gemini_personal",
+    "gemini_project",
+    "extra",
+]
 
 
 @dataclass
@@ -192,14 +203,41 @@ def skill_unmet(skill: Skill, platform: str | None = None, tool_names: Iterable[
 
 SKILL_SOURCES: tuple[SkillSource, ...] = ("personal", "project")
 EXTRA_SKILL_SOURCE: SkillSource = "extra"
+EXTERNAL_SKILL_FAMILIES: tuple[tuple[str, SkillSource, SkillSource], ...] = (
+    (".gemini", "gemini_personal", "gemini_project"),
+    (".claude", "claude_personal", "claude_project"),
+    (".agents", "agents_personal", "agents_project"),
+)
 
 
 def skill_dirs(workdir: Path, home: Path | None = None) -> list[Path]:
     return [penna_home(home) / "skills", project_dir(workdir) / "skills"]
 
 
-def skill_roots(workdir: Path, home: Path | None, extra: Iterable[Path] = ()) -> list[tuple[Path, SkillSource]]:
-    return [*((Path(d), EXTRA_SKILL_SOURCE) for d in extra), *zip(skill_dirs(workdir, home), SKILL_SOURCES)]
+def skill_roots(workdir: Path, home: Path | None = None, extra: Iterable[Path] = ()) -> list[tuple[Path, SkillSource]]:
+    """依優先度由低到高回傳要掃描的 Skill 根目錄（discover_skills 後蓋前）。
+    優先度（高到低）：.penna（專案 > 個人）> .agents（專案 > 個人）> .claude（專案 > 個人）
+    > .gemini（專案 > 個人）> skillPaths。同一個實際目錄出現多次時保留優先度較高的來源。"""
+    personal_home = Path(home) if home is not None else user_home()
+    work = Path(workdir)
+    candidates: list[tuple[Path, SkillSource]] = [(Path(d), EXTRA_SKILL_SOURCE) for d in extra]
+    for dotdir, personal_src, project_src in EXTERNAL_SKILL_FAMILIES:
+        if personal_home is not None:
+            candidates.append((personal_home / dotdir / "skills", personal_src))
+        candidates.append((work / dotdir / "skills", project_src))
+    candidates.extend(zip(skill_dirs(work, home), SKILL_SOURCES))
+
+    seen: set[str] = set()
+    high_to_low: list[tuple[Path, SkillSource]] = []
+    for root, source in reversed(candidates):
+        resolved = safe_resolve(root)
+        key = os.path.normcase(str(resolved if resolved is not None else root))
+        if key in seen:
+            continue
+        seen.add(key)
+        high_to_low.append((root, source))
+    high_to_low.reverse()
+    return high_to_low
 
 
 def skill_files(directory: Path) -> list[Path]:
@@ -371,6 +409,28 @@ class ProjectContext:
     def rescan_memories(self) -> list["MemoryHeader"]:
         self.memories = merge_headers(self.memory_stores)
         return self.memories
+
+    def memory_stamp(self) -> tuple[tuple[str, int, int], ...]:
+        """每個記憶 store 內主題檔的（路徑, mtime_ns, 大小）快照，供 /context 與 /memory 檢查即時變動。"""
+        out: list[tuple[str, int, int]] = []
+        for store in self.memory_stores:
+            root = getattr(store, "root", None)
+            if root is None or not root.is_dir():
+                continue
+            for h in store.headers():
+                p = root / h.rel
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                out.append((str(p), st.st_mtime_ns, st.st_size))
+        return tuple(out)
+
+    def memory_counts_by_scope(self) -> dict[str, int]:
+        """即時掃描各記憶 store 的主題數（不經 merge_headers 跨層去重或合併截斷），並同步 self.memories。"""
+        counts: dict[str, int] = {store.scope: len(store.headers()) for store in self.memory_stores}
+        self.memories = merge_headers(self.memory_stores)
+        return counts
 
     def section_texts(self, tool_names: Iterable[str] | None = None) -> list[Block]:
         out: list[Block] = []

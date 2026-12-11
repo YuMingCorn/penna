@@ -11,8 +11,10 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, cast
 import httpx
 
 from ..runtime import events as ev
+from ..config.sources import ENV_SOURCES
 from ..context.config import LOCAL_PROVIDER, ChildEnv, is_placeholder_api_key, normalize_base_url
-from ..model.client import ModelClient, OpenAIModel
+from ..model.client import (DEFAULT_PROBE_TIMEOUT_S, ModelClient, OpenAIModel, RetryCallback, RetryStatus,
+                            bind_retry_callback)
 from ..model.dialect import AUTO, EngineProbe, parse_engine
 from ..model.endpoint import wire
 from ..model.providers import PROVIDERS, make_model, provider_key_from_env, validated_provider
@@ -26,6 +28,19 @@ if TYPE_CHECKING:
     from ..context.settings import Settings
 
 VALID_ROLES = ("lead", "subagent", "classifier", "compact")
+
+
+class NoModelConfiguredError(RuntimeError):
+    """模型池裡沒有任何已設定的節點，或指定角色尚未指派可用節點。"""
+
+    def __init__(self, message: str | None = None, *, role: str = "") -> None:
+        self.role = role
+        if message is None:
+            if role:
+                message = f"尚未設定模型節點（角色：{role}）。請先執行 /model 新增模型節點。"
+            else:
+                message = "尚未設定任何模型節點。請先執行 /model 新增模型節點。"
+        super().__init__(message)
 
 
 class RoleModel:
@@ -96,8 +111,8 @@ class ModelNodeConfig:
 
 @dataclass
 class RoleRouting:
-    """角色對應的節點名稱；空字串代表繼承 lead。"""
-    lead: str = "default"
+    """角色對應的節點名稱；空字串代表未指派（非 lead 角色未指派時繼承 lead）。"""
+    lead: str = ""
     subagent: str = ""
     classifier: str = ""
     compact: str = ""
@@ -262,14 +277,40 @@ def _default_entry_rank(settings: "Settings") -> float:
     return max((RANK[sc] for sc in scopes if sc in JSON_SOURCES), default=RANK["local"])
 
 
+def _endpoint_cli_or_env(cfg: "Config") -> tuple[bool, bool]:
+    """回傳 (base_url 是否來自 CLI 旗標或環境變數, 雲端 provider 是否來自 CLI 旗標或環境變數)。
+    首次啟動時 sync_user_file 會把 ~/.penna/.env 的值搬進 ~/.penna/settings.json（來源變成 user、同時遮住 user_env），
+    此時 base_url_explicit / provider_explicit 為 True，仍視為明確的環境變數設定。"""
+    sources: dict[str, str] = getattr(cfg, "endpoint_sources", None) or {}
+    cli_or_env = ("flag", *ENV_SOURCES)
+    provider = (getattr(cfg, "provider", LOCAL_PROVIDER) or LOCAL_PROVIDER).strip().lower()
+    if sources:
+        url_explicit = bool(getattr(cfg, "base_url", "")) and (
+            sources.get("base_url") in cli_or_env
+            or (sources.get("base_url") == "user" and bool(getattr(cfg, "base_url_explicit", False)))
+        )
+        cloud_explicit = provider != LOCAL_PROVIDER and (
+            sources.get("provider") in cli_or_env
+            or (sources.get("provider") == "user" and bool(getattr(cfg, "provider_explicit", False)))
+        )
+        return url_explicit, cloud_explicit
+    url_explicit = bool(getattr(cfg, "base_url", "")) and (
+        bool(getattr(cfg, "base_url_from_flag", False)) or bool(getattr(cfg, "base_url_explicit", False))
+    )
+    cloud_explicit = provider != LOCAL_PROVIDER and not bool(getattr(cfg, "provider_from_settings", False))
+    return url_explicit, cloud_explicit
+
+
 def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] | None = None,
                         warnings: list[str] | None = None) -> ModelNodeConfig:
     """主模型的節點。provider 先看 models.nodes.default 的 provider，沒有才看 AGENT_PROVIDER（cfg.provider）。
     雲端 provider 的位址只認 --base-url 旗標與宣告了 provider 的 default 節點，其餘用它自己的預設位址；
     OPENAI_BASE_URL、settings 的 model／config 區塊與沒宣告 provider 的 default 節點位址是給本機服務的，
     一律不採用，免得雲端金鑰被送到那裡。
-    金鑰只認旗標、settings 與該 provider 的環境變數，絕不拿 OPENAI_API_KEY 去打別家。"""
+    金鑰只認旗標、settings 與該 provider 的環境變數，絕不拿 OPENAI_API_KEY 去打別家。
+    當 models.nodes 沒有定義 default 節點且沒有明確的 CLI 旗標／環境變數覆寫時，不自動沿用舊版頂層 model.base_url。"""
     errors = errors if errors is not None else []
+    has_default_entry = "default" in (getattr(settings, "nodes", None) or {})
     entry = dict((getattr(settings, "nodes", None) or {}).get("default") or {})
     above_env: frozenset[str] = getattr(cfg, "endpoint_fields_above_env", frozenset())
     from_settings = bool(str(entry.get("provider") or "").strip())
@@ -278,6 +319,7 @@ def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] |
 
     ranks: dict[str, float] = getattr(cfg, "endpoint_ranks", None) or {}
     entry_rank = _default_entry_rank(settings)
+    url_from_cli_or_env, _cloud_from_cli_or_env = _endpoint_cli_or_env(cfg)
 
     def above_entry(key: str) -> bool:
         """The ordinary settings resolver's value for `key` outranks the models.nodes.default entry (the entry is a JSON
@@ -290,8 +332,9 @@ def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] |
     entry_url = _entry_url(entry)
     entry_model = str(entry.get("model") or entry.get("name") or "").strip()
     if provider == LOCAL_PROVIDER:
-        base_url = pick("base_url", normalize_base_url(entry_url) if entry_url else "", cfg.base_url)
-        model = pick("model", entry_model, cfg.model)
+        cfg_url = cfg.base_url if (has_default_entry or url_from_cli_or_env) else ""
+        base_url = pick("base_url", normalize_base_url(entry_url) if entry_url else "", cfg_url)
+        model = pick("model", entry_model, cfg.model) if (has_default_entry or url_from_cli_or_env) else ""
         if above_entry("api_key"):
             api_key, api_key_env = cfg.api_key, ""
         else:
@@ -445,11 +488,13 @@ class ModelPool:
         window_setting: int | None = None,
         clock: Callable[[], float] = time.monotonic,
         child_env: ChildEnv | None = None,
+        on_retry: RetryCallback | None = None,
     ) -> None:
         self.child_env = child_env if child_env is not None else ChildEnv()
         self.clock = clock
         self.sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
         self.stream_retries = int_constant("MODEL_STREAM_RETRIES")
+        self.on_retry: RetryCallback | None = on_retry
         self._breakers: dict[str, CircuitBreaker] = {}
         self.late_notices: list[ev.Notice] = []
         self.global_concurrency = global_concurrency
@@ -471,9 +516,22 @@ class ModelPool:
             self.models[name] = provided.get(name) or self._build_model(cfg)
         if self.configs and self.routing.lead not in self.configs:
             self.routing.lead = next(iter(self.configs))
+        elif not self.configs:
+            self.routing.lead = ""
         self.wire()
         self.apply_window_settings()
         self.register_credentials()
+
+    @property
+    def nodes(self) -> dict[str, ModelNodeConfig]:
+        return self.configs
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.configs)
+
+    def node_names(self) -> list[str]:
+        return list(self.configs)
 
     def register_credentials(self) -> None:
         for m in [*self.models.values(), *self.attached]:
@@ -542,7 +600,7 @@ class ModelPool:
                repetition_config: RepetitionConfig | None = None, child_env: ChildEnv | None = None) -> "ModelPool":
         cfg = ModelNodeConfig(
             name=name,
-            base_url=getattr(model, "base_url", "http://127.0.0.1:8080/v1"),
+            base_url=getattr(model, "base_url", ""),
             model=getattr(model, "name", ""),
             api_key=getattr(model, "api_key", "local"),
             engine=getattr(model, "engine", AUTO),
@@ -561,6 +619,7 @@ class ModelPool:
                       inline_tool_calls: bool = True, child_env: ChildEnv | None = None) -> "ModelPool":
         pool_nodes: dict[str, ModelNodeConfig] = {}
         errors: list[str] = []
+        notes: list[str] = []
         role_sampling: dict[str, Sampling] = {}
         for role, raw in settings.role_sampling.items():
             if role not in VALID_ROLES:
@@ -570,6 +629,7 @@ class ModelPool:
                 role_sampling[role] = Sampling.from_mapping(raw)
             except ValueError as e:
                 errors.append(f"models.sampling.{role}：{e}")
+        has_default_entry = "default" in settings.nodes
         for nname, ncfg in settings.nodes.items():
             if nname == "default":
                 continue
@@ -586,16 +646,19 @@ class ModelPool:
                 api_key_env=str(ncfg.get("api_key_env") or "").strip(),
                 engine=_parse_engine_setting(where, ncfg, errors),
                 provider=provider)
+        url_explicit, cloud_explicit = _endpoint_cli_or_env(cfg)
+        if has_default_entry or url_explicit or cloud_explicit:
+            cand = (default_node if default_node is not None
+                    else default_node_config(settings, cfg, errors, notes))
+            if cand.provider != LOCAL_PROVIDER or bool(cand.base_url):
+                pool_nodes["default"] = cand
         routing = RoleRouting(
-            lead=settings.routing.get("lead") or "default",
+            lead=settings.routing.get("lead") or "",
             subagent=settings.routing.get("subagent") or "",
             classifier=settings.routing.get("classifier") or "",
             compact=settings.routing.get("compact") or "",
         )
         window_setting = cfg.context_tokens if getattr(cfg, "context_explicit", False) and cfg.context_tokens > 0 else None
-        notes: list[str] = []
-        pool_nodes["default"] = (default_node if default_node is not None
-                                 else default_node_config(settings, cfg, errors, notes))
         pool = cls(
             pool_nodes,
             routing=routing,
@@ -615,7 +678,7 @@ class ModelPool:
     def lead_node_name(self) -> str:
         if self.routing.lead in self.models:
             return self.routing.lead
-        return next(iter(self.models))
+        return next(iter(self.models), "")
 
     def role_node_name(self, role: str) -> str:
         target = self.routing.get(role)
@@ -629,8 +692,11 @@ class ModelPool:
         return self.models[name]
 
     def for_role(self, role: str) -> OpenAIModel | RoleModel:
-        """角色的模型；這個角色有取樣覆寫時回傳快取的 RoleModel（同一角色與節點永遠是同一個物件）。"""
+        """角色的模型；這個角色有取樣覆寫時回傳快取的 RoleModel（同一角色與節點永遠是同一個物件）。
+        模型池為空或該角色沒有可用節點時丟出 NoModelConfiguredError。"""
         node = self.role_node_name(role)
+        if not node or node not in self.models:
+            raise NoModelConfiguredError(role=role)
         overrides = self.role_sampling.get(role)
         if overrides is None:
             return self.models[node]
@@ -671,6 +737,24 @@ class ModelPool:
         self.apply_window_settings()
         self.register_credentials()
         return m
+
+    def remove_node(self, name: str) -> ModelNodeConfig | None:
+        """移除指定節點（允許移除最後一個節點或名為 default 的節點）；若不存在回傳 None。"""
+        cfg = self.configs.pop(name, None)
+        if cfg is None:
+            return None
+        self.models.pop(name, None)
+        self._breakers.pop(name, None)
+        for key in [k for k in self._role_views if k[1] == name]:
+            del self._role_views[key]
+        self.fallback_order = [n for n in self.fallback_order if n != name]
+        for role in VALID_ROLES:
+            if self.routing.get(role) == name:
+                self.routing.set(role, "")
+        if self.configs and self.routing.lead not in self.configs:
+            self.routing.lead = next(iter(self.configs))
+        self.wire()
+        return cfg
 
     def _roles_sharing(self, role: str, node_name: str) -> list[str]:
         follow = {r for r in VALID_ROLES if not self.routing.get(r)} if role == "lead" else set()
@@ -735,13 +819,17 @@ class ModelPool:
                 self.routing.set(role, prefix)
                 return self._set_role_model(role, prefix, rest.strip()), self.for_role(role)
 
-        node_name = self._set_role_model(role, self.role_node_name(role), raw)
+        current = self.role_node_name(role)
+        if not current:
+            raise NoModelConfiguredError(role=role)
+        node_name = self._set_role_model(role, current, raw)
         return node_name, self.for_role(role)
 
-    async def probe_all(self, timeout: float = 3.0) -> dict[str, EngineProbe]:
-        return await self._probe(list(self.models), timeout)
+    async def probe_all(self, timeout: float = DEFAULT_PROBE_TIMEOUT_S) -> dict[str, EngineProbe]:
+        return await self._probe(list(self.models), timeout) if self.models else {}
 
-    async def probe_non_lead(self, lead: ModelClient | None = None, timeout: float = 3.0) -> dict[str, EngineProbe]:
+    async def probe_non_lead(self, lead: ModelClient | None = None,
+                             timeout: float = DEFAULT_PROBE_TIMEOUT_S) -> dict[str, EngineProbe]:
         mine = getattr(lead, "base", lead)
         names = [name for name, m in self.models.items() if isinstance(m, OpenAIModel) and m is not mine]
         return await self._probe(names, timeout) if names else {}
@@ -804,23 +892,39 @@ class ModelPool:
     def failover(self, model: ModelClient, *, role: str) -> ModelClient:
         return FailoverModel(self, model, role) if self.node_of(model) is not None else model
 
-    def stream_with_fallback(self, model: ModelClient, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+    def stream_role(self, role: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+                    *, served: dict[str, Any] | None = None,
+                    notify: Callable[[ev.Notice], None] | None = None,
+                    on_retry: RetryCallback | None = None) -> AsyncIterator[ev.Event]:
+        model = self.for_role(role)
+        return self.stream_with_fallback(model, messages, tools, role=role, served=served, notify=notify,
+                                         on_retry=on_retry)
+
+    def stream_with_fallback(self, model: ModelClient | None, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
                              *, role: str, served: dict[str, Any] | None = None,
-                             notify: Callable[[ev.Notice], None] | None = None) -> AsyncIterator[ev.Event]:
+                             notify: Callable[[ev.Notice], None] | None = None,
+                             on_retry: RetryCallback | None = None) -> AsyncIterator[ev.Event]:
+        if model is None:
+            raise NoModelConfiguredError(role=role)
         node = self.node_of(model)
         if node is None:
             return model.stream(messages, tools)
-        return self._stream_chain(node, getattr(model, "overrides", None), messages, tools, served, notify, role)
+        return self._stream_chain(node, getattr(model, "overrides", None), messages, tools, served, notify, role,
+                                  on_retry=on_retry)
 
     async def _stream_chain(
         self, primary: str, overrides: Sampling | None, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
         served: dict[str, Any] | None, notify: Callable[[ev.Notice], None] | None, role: str,
+        *, on_retry: RetryCallback | None = None,
     ) -> AsyncIterator[ev.Event]:
+        if not self.models or primary not in self.models:
+            raise NoModelConfiguredError(role=role)
         full = [primary] + [n for n in self.fallback_order if n in self.models and n != primary]
         chain = [n for n in full if self.breaker(n).usable()] or full
         if len(full) > 1:   # another node can answer: do not wait for this one to come back, switch at once
             for each in full:
                 self.models[each].connect_retry_budget_s = 0.0
+        retry_cb = on_retry or self.on_retry
 
         def say(text: str) -> list[ev.Event]:
             notice = ev.Notice(text=text)
@@ -841,12 +945,21 @@ class ModelPool:
             if served is not None:
                 served.update(node=node_name, model=model if overrides is None else RoleModel(model, overrides))
             emitted = False
-            stream = model.stream(messages, tools) if overrides is None else \
-                model.stream(messages, tools, sampling=overrides)
+            scoped_cb: RetryCallback | None = None
+            if retry_cb is not None:
+                cur_node = node_name
+
+                def _forward(status: RetryStatus, _node: str = cur_node) -> None:
+                    retry_cb(replace(status, node=status.node or _node, role=status.role or role))
+
+                scoped_cb = _forward
             try:
-                async for event in stream:
-                    emitted = True
-                    yield event
+                with bind_retry_callback(scoped_cb):
+                    stream = model.stream(messages, tools) if overrides is None else \
+                        model.stream(messages, tools, sampling=overrides)
+                    async for event in stream:
+                        emitted = True
+                        yield event
                 outcome_recorded = True
                 if br.success():
                     for n in say(f"節點 {node_name} 已恢復，繼續使用"):
@@ -866,11 +979,23 @@ class ModelPool:
                         yield n
                     node_name = untried[0]
                     continue
+                if (len(chain) == 1 and not emitted
+                        and isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+                        and isinstance(model, OpenAIModel)):
+                    budget = (float_constant("MODEL_CONNECT_RETRY_BUDGET_S")
+                              if model.connect_retry_budget_s is None else model.connect_retry_budget_s)
+                    if budget > 0:
+                        raise       # _open_stream 已在這個單一節點上用完連線重試預算，不再放大 3 倍
                 if retries >= self.stream_retries:
                     raise
                 retries += 1
                 nxt = untried[0] if untried else chain[(chain.index(node_name) + 1) % len(chain)]
                 delay = float_constant("MODEL_RETRY_BACKOFF_S") * 2 ** (retries - 1)
+                if retry_cb is not None:
+                    retry_cb(RetryStatus(
+                        attempt=retries, max_attempts=self.stream_retries, wait_s=delay,
+                        reason=f"{type(exc).__name__}: {exc}", node=nxt, role=role,
+                    ))
                 if emitted:
                     yield ev.StreamRestart(attempt=retries, node=nxt, reason=f"{type(exc).__name__}: {exc}")
                 what = "串流中途斷線" if emitted else "連線異常"

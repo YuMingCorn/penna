@@ -148,7 +148,7 @@ async def test_task_reminder_after_three_turns(tmp_path):
 async def test_subagent_runs_with_own_context_and_returns_report(tmp_path):
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     model = FakeModel(
-        call("Agent", {"description": "找 x 的定義", "prompt": "在專案裡找出 x 定義在哪個檔案"}),   # lead
+        call("Agent", {"description": "找 x 的定義", "prompt": "在專案裡找出 x 定義在哪個檔案", "background": False}),   # lead
         call("Grep", {"pattern": "x ="}, "s1"),                                                     # sub1
         text("x 定義在 a.py 第 1 行"),                                                               # sub1 報告
         text("子 agent 說在 a.py"))                                                                 # lead
@@ -172,7 +172,7 @@ async def test_subagent_runs_with_own_context_and_returns_report(tmp_path):
 
 @pytest.mark.asyncio
 async def test_subagent_permission_goes_through_parent_callback(tmp_path):
-    model = FakeModel(call("Agent", {"description": "寫檔", "prompt": "建立 out.txt 內容 hi"}),
+    model = FakeModel(call("Agent", {"description": "寫檔", "prompt": "建立 out.txt 內容 hi", "background": False}),
                       call("Write", {"file_path": "out.txt", "content": "hi"}, "s1"),
                       text("寫好了"), text("完成"))
     ctx, s = make(tmp_path, model)
@@ -198,8 +198,8 @@ async def test_parallel_subagents_and_on_stop_hook_for_every_agent(tmp_path):
             async for e in super().stream(messages, tools):
                 yield e
 
-    model = SlowFake(call("Agent", {"description": "a", "prompt": "任務 A"}, "a") +
-                     call("Agent", {"description": "b", "prompt": "任務 B"}, "b", index=1),
+    model = SlowFake(call("Agent", {"description": "a", "prompt": "任務 A", "background": False}, "a") +
+                     call("Agent", {"description": "b", "prompt": "任務 B", "background": False}, "b", index=1),
                      text("報告"), text("報告"), text("總結"))
     ctx, s = make(tmp_path, model)
     stops = []
@@ -213,7 +213,7 @@ async def test_parallel_subagents_and_on_stop_hook_for_every_agent(tmp_path):
 
 @pytest.mark.asyncio
 async def test_subagent_in_plan_mode_cannot_write(tmp_path):
-    model = FakeModel(call("Agent", {"description": "w", "prompt": "寫檔"}),
+    model = FakeModel(call("Agent", {"description": "w", "prompt": "寫檔", "background": False}),
                       call("Write", {"file_path": "x.txt", "content": "x"}, "s1"), text("被擋"), text("ok"))
     ctx, s = make(tmp_path, model, mode="plan")
     events = await collect(query("x", ctx))

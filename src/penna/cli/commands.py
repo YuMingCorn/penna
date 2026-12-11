@@ -270,12 +270,39 @@ async def cmd_usage(app: App, args: str) -> Result | None:
         _print_all(app, usage_view(app, app.console))
 
 
+class _ScopeModelProxy:
+    def __init__(self, scope: Any, model: Any) -> None:
+        self._scope = scope
+        self.model = model
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._scope, name)
+
+
+class _AgentScopeProxy:
+    def __init__(self, agent: Any, scope: Any) -> None:
+        self._agent = agent
+        self.scope = scope
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._agent, name)
+
+
+def _status_view_safe(app: App, c: Console) -> list:
+    from types import SimpleNamespace
+    from .views import status_view
+
+    if app.agent.scope.model is not None:
+        return status_view(app, c)
+    placeholder = SimpleNamespace(name="未設定（輸入 /model 新增節點）", client=None, sampling=None, window=None, base_url="")
+    app_proxy = replace(app, agent=_AgentScopeProxy(app.agent, _ScopeModelProxy(app.agent.scope, placeholder)))
+    return status_view(app_proxy, c)
+
+
 @command("/status", "", "目前模型、模式、上下文等狀態（開啟 Settings 頁的 Status 分頁）", "info")
 async def cmd_status(app: App, args: str) -> Result | None:
     if not await open_settings(app, "Status"):
-        from .views import status_view
-
-        _print_all(app, status_view(app, app.console))
+        _print_all(app, _status_view_safe(app, app.console))
 
 
 @command("/stats", "", "這個工作目錄所有對話的累計統計與每日活動（開啟 Settings 頁的 Stats 分頁）", "info")
@@ -322,13 +349,159 @@ def cmd_sessions(app: App, args: str) -> Result | None:
     c.print(Text("接續：/resume <id>", style="dim"))
 
 
+def _message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text") or ""))
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
+def last_assistant_text(messages: Iterable[dict[str, Any]]) -> str | None:
+    """回傳對話裡最後一則非空白的助理回覆文字；沒有時回傳 None。"""
+    for m in reversed(list(messages)):
+        if m.get("role") != "assistant":
+            continue
+        body = _message_text(m.get("content")).strip()
+        if body:
+            return body
+    return None
+
+
+_FENCED_CODE_RX = re.compile(r"```[^\n`]*\n(.*?)```", re.DOTALL)
+
+
+def last_assistant_code_block(messages: Iterable[dict[str, Any]]) -> str | None:
+    """回傳對話裡最後一段助理回覆中的 fenced code block 內容；沒有時回傳 None。"""
+    for m in reversed(list(messages)):
+        if m.get("role") != "assistant":
+            continue
+        body = _message_text(m.get("content"))
+        matches = _FENCED_CODE_RX.findall(body)
+        if matches:
+            return matches[-1].rstrip("\r\n")
+    return None
+
+
+def _one_line_snippet(text: str, limit: int = 48) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: max(1, limit - 1)] + "…"
+
+
+def _truncate_replay(text: str, *, max_lines: int = 3, max_chars: int = 240) -> str:
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    lines = cleaned.splitlines()
+    clipped = False
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        clipped = True
+    out = "\n".join(lines)
+    if len(out) > max_chars:
+        out = out[: max(1, max_chars - 1)].rstrip()
+        clipped = True
+    return out + "…" if clipped else out
+
+
+def _session_preview(path: Path) -> tuple[int, str, bool]:
+    """唯讀重播對話存檔的 message／compact 紀錄，回傳 (有效訊息數, 主題摘要片段, 是否經 /clear 清空)。"""
+    messages: list[dict[str, Any]] = []
+    had_messages = False
+    was_cleared = False
+    try:
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 0, "", False
+    for line in raw_lines:
+        if '"message"' not in line and '"compact"' not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        kind = rec.get("kind")
+        if kind == "message" and isinstance(rec.get("message"), dict):
+            messages.append(rec["message"])
+            had_messages = True
+        elif kind == "compact":
+            new_msgs = list(rec.get("messages") or [])
+            if not new_msgs and (messages or had_messages):
+                was_cleared = True
+            elif new_msgs:
+                was_cleared = False
+            messages = new_msgs
+    snippet = ""
+    for role in ("user", "assistant"):
+        for m in messages:
+            if m.get("role") == role:
+                txt = _message_text(m.get("content")).strip()
+                if txt:
+                    snippet = _one_line_snippet(txt, 48)
+                    break
+        if snippet:
+            break
+    return len(messages), snippet, (was_cleared or (len(messages) == 0 and had_messages))
+
+
+def _recent_replay_messages(messages: list[dict[str, Any]], max_turns: int = 4) -> tuple[list[tuple[str, str]], int]:
+    """取出最近 max_turns 輪的 user／assistant 文字訊息，回傳 (清單, 前面略過的訊息數)。"""
+    items: list[tuple[str, str]] = []
+    for m in messages:
+        role = m.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        body = _message_text(m.get("content")).strip()
+        if not body:
+            continue
+        items.append((role, body))
+    if not items:
+        return [], 0
+    user_indices = [i for i, (role, _) in enumerate(items) if role == "user"]
+    if user_indices:
+        start = user_indices[-max_turns] if len(user_indices) > max_turns else 0
+    else:
+        start = max(0, len(items) - max_turns)
+    return items[start:], start
+
+
+def _active_screen(app: App) -> Any:
+    return getattr(app, "screen", None) or getattr(getattr(app, "input_layer", None), "screen", None)
+
+
+RECAP_RESUME_HINT = "提示：輸入 /recap 可產生這段對話的完整摘要回顧。"
+
+
 async def _switch_session(app: App, new: Session) -> Result:
     for e in await app.agent.end_session("other"):      # 舊對話的 session_end 要在換掉它之前跑
         app.renderer.handle(e)
     app.agent.adopt_session(new)
+    if new.messages:
+        screen = _active_screen(app)
+        if screen is not None and callable(getattr(screen, "clear_transcript", None)):
+            screen.clear_transcript()
     app.console.print(f"目前對話：{new.id}（{len(new.messages)} 則訊息）  {new.path}", soft_wrap=True)
     for line in new.recovery.notices():
         app.console.print(Text(line, style="yellow"), soft_wrap=True)
+    if new.messages:
+        recent, omitted = _recent_replay_messages(new.messages, max_turns=4)
+        if omitted > 0:
+            app.console.print(Text(f"…（前面略過 {omitted} 則較早的訊息）", style="dim"))
+        for role, body in recent:
+            snippet = _truncate_replay(body, max_lines=3, max_chars=240)
+            if role == "user":
+                app.console.print(Text(f"> {snippet}", style="bold"), soft_wrap=True)
+            else:
+                app.console.print(Text(f"  {snippet}", style="dim"), soft_wrap=True)
+        app.console.print(Text(RECAP_RESUME_HINT, style="dim italic"), soft_wrap=True)
     for e in await app.agent.begin_session("resume" if new.messages else "startup"):
         app.renderer.handle(e)
     return Result()
@@ -379,8 +552,14 @@ async def cmd_resume(app: App, args: str) -> Result:
         choices = []
         for i, p in enumerate(files, 1):
             when = time.strftime("%m-%d %H:%M", time.localtime(p.stat().st_mtime))
+            count, snippet, cleared = _session_preview(p)
+            count_label = "0 則訊息（已清空）" if count == 0 and cleared else f"{count} 則訊息"
             mark = "（目前）" if p.stem == app.agent.scope.session.id else ""
-            choices.append(Choice(str(i), p.stem, f"{when}  {p.stat().st_size / 1024:.0f} KB{mark}", value=p.stem))
+            parts = [when, count_label]
+            if snippet:
+                parts.append(f"「{snippet}」")
+            desc = " · ".join(parts) + mark
+            choices.append(Choice(str(i), p.stem, desc, value=p.stem))
         target = await _ask(app.input_layer.ask_choice, "選擇要接續的對話存檔：", choices)
         if not target:
             return Result()
@@ -390,6 +569,32 @@ async def cmd_resume(app: App, args: str) -> Result:
         app.console.print(Text(str(e), style="red"))
         return Result()
     return await _switch_session(app, s)
+
+
+@command("/copy", "[last|code]", "複製最後一則助理回覆（/copy code 複製最後一段程式碼區塊）", "session")
+def cmd_copy(app: App, args: str) -> Result | None:
+    from .clipboard import copy_text
+
+    c = app.console
+    mode = args.strip().lower() or "last"
+    if mode not in ("last", "code"):
+        c.print(Text("用法：/copy [last|code]", style="yellow"))
+        return Result(error=True)
+    msgs = app.agent.scope.session.messages
+    text = last_assistant_code_block(msgs) if mode == "code" else last_assistant_text(msgs)
+    if not text:
+        what = "程式碼區塊" if mode == "code" else "助理回覆"
+        c.print(Text(f"目前對話裡沒有可複製的{what}", style="yellow"))
+        return Result(error=True)
+    screen = _active_screen(app)
+    stream = getattr(getattr(screen, "app", None), "output", None) if screen is not None else None
+    ok, info = copy_text(text, stream=stream)
+    if not ok:
+        c.print(Text(f"複製失敗：{info}", style="red"), soft_wrap=True)
+        return Result(error=True)
+    what = "最後一段程式碼區塊" if mode == "code" else "最後一則助理回覆"
+    c.print(Text(f"已複製{what}（{len(text):,} 字，{info}）", style="green"))
+    return Result()
 
 
 @command("/compact", "[指示]", "立刻摘要壓縮目前對話", "session")
@@ -781,11 +986,52 @@ def _key_label(ncfg: Any) -> str:
     return mask_api_key(ncfg.api_key) or "—"
 
 
+def _sync_agent_models(app: App, reason: str = "/model") -> None:
+    """同步 agent.scope.model、classifier、sidecar 與 cfg，支援從空池新增第一個節點或刪光全部節點。"""
+    pool = app.agent.services.model_pool
+    if pool.is_configured:
+        new_lead = pool.for_role("lead")
+        if app.agent.scope.model is not new_lead:
+            app.agent.discard_sidecar(reason)
+        app.agent.scope.model = new_lead
+        if app.cfg is not None:
+            app.cfg.base_url = getattr(new_lead, "base_url", "") or getattr(app.cfg, "base_url", "")
+            app.cfg.model = getattr(new_lead, "name", "") or getattr(app.cfg, "model", "")
+        perms = getattr(app.agent.services, "permissions", None)
+        if perms is not None:
+            clf_model = pool.for_role("classifier")
+            if perms.classifier is not None:
+                perms.classifier.model = clf_model
+            else:
+                from ..model.classifier import PermissionClassifier
+
+                timeout = getattr(app.cfg, "classifier_timeout", 20.0) if app.cfg is not None else 20.0
+                perms.classifier = PermissionClassifier(clf_model, timeout=timeout, pool=pool)
+                perms.classifier.on_usage = lambda p, c: app.agent.scope.usage.root().child("classifier").call(p, c)
+    else:
+        if app.agent.scope.model is not None:
+            app.agent.discard_sidecar(reason)
+        app.agent.scope.model = None
+        if app.cfg is not None:
+            app.cfg.base_url = ""
+            app.cfg.model = ""
+        perms = getattr(app.agent.services, "permissions", None)
+        if perms is not None and perms.classifier is not None:
+            perms.classifier = None
+    refresh_screen(app)
+
+
 def _print_model_table(app: App) -> None:
     from ..context.config import LOCAL_PROVIDER
     from ..model.pool import VALID_ROLES
 
     pool, c = app.agent.services.model_pool, app.console
+    if not pool.configs:
+        c.print(Text("尚未設定任何模型節點。請輸入 /model 開啟管理面板新增節點，或使用 /model add <名稱> <位址> [模型]。",
+                     style="yellow"), soft_wrap=True)
+        c.print(Text("用法：/model | /model add <名稱> <位址> [模型] [層級] [--provider openai|anthropic|gemini|codex] "
+                     "[--key-env 變數 | --api-key 金鑰] [--scope user|project|local]", style="dim"))
+        return
     rows = []
     any_cloud = any(n.provider != LOCAL_PROVIDER for n in pool.configs.values())      # 有雲端節點才多一欄供應商
     any_key = any(_key_label(n) != "—" for n in pool.configs.values())                 # 有節點設了金鑰才多一欄（只顯示遮罩）
@@ -834,6 +1080,9 @@ async def _probe_nodes(app: App, names: list[str]) -> Result:
     from .model_manager import probe_status
 
     pool, c = app.agent.services.model_pool, app.console
+    if not pool.models and not names:
+        c.print(Text("尚未設定任何模型節點，沒有可探測的節點。請先輸入 /model 新增節點。", style="yellow"))
+        return Result()
     unknown = [n for n in names if n not in pool.models]
     if unknown:
         c.print(Text(f"找不到節點 {unknown[0]!r}；用 /model list 看有哪些節點", style="red"))
@@ -965,10 +1214,9 @@ async def _register_node(app: App, scope: str, ncfg: Any) -> None:
     pool.add_node(ncfg)
     for warning in pool.warnings[warned:]:
         c.print(Text(warning, style="yellow"), soft_wrap=True)
-    if pool.role_node_name("lead") == nname:
-        app.agent.scope.model = pool.for_role("lead")
-    if pool.role_node_name("classifier") == nname and app.agent.services.permissions.classifier is not None:
-        app.agent.services.permissions.classifier.model = pool.for_role("classifier")
+    if not pool.routing.lead:
+        pool.routing.set("lead", nname)
+    _sync_agent_models(app, "/model add")
     saved = save_local_node(path, nname, pool.configs[nname].to_dict())
     note = f"（已寫入 {where}）" if saved else "（僅本次對話有效）"
     key_note = ""
@@ -1031,7 +1279,7 @@ def _forget_node_key(app: App, key_var: str) -> str:
 
 
 def _remove_node(app: App, scope: str, args: list[str]) -> Result:
-    from ..model.pool import VALID_ROLES
+    from ..context.settings import remove_local_node
 
     pool, c = app.agent.services.model_pool, app.console
     if len(args) != 1:
@@ -1041,13 +1289,8 @@ def _remove_node(app: App, scope: str, args: list[str]) -> Result:
     if name not in pool.configs:
         c.print(Text(f"找不到節點 {name!r}；用 /model list 看有哪些節點", style="red"))
         return Result(error=True)
-    roles = [r for r in VALID_ROLES if pool.role_node_name(r) == name]
-    if name == "default" or roles:
-        why = "這是預設節點" if name == "default" else f"角色 {'、'.join(roles)} 正在用它"
-        c.print(Text(f"沒有移除 {name}：{why}。先用 /model route <角色> <其他節點> 把角色換走。", style="yellow"))
-        return Result(error=True)
     path = _scope_path(app, scope)
-    dropped = _drop_local_node(path, name)
+    dropped = remove_local_node(path, name)
     elsewhere = _node_still_defined(app, name, scope)
     if elsewhere:
         # 其他範圍還定義著這個節點：它仍然生效，不能從模型池拿掉（下次啟動也還在）
@@ -1056,9 +1299,8 @@ def _remove_node(app: App, scope: str, args: list[str]) -> Result:
                      f"要連它一起移除請加 --scope {elsewhere}（Penna 不會自己改動那個檔案）", style="yellow"), soft_wrap=True)
         return Result()
     key_var = pool.configs[name].api_key_env
-    pool.configs.pop(name, None)
-    pool.models.pop(name, None)
-    pool.wire()
+    pool.remove_node(name)
+    _sync_agent_models(app, "/model remove")
     if key_var and key_var == node_key_env_name(name):
         c.print(Text(_forget_node_key(app, key_var), style="dim"), soft_wrap=True)
     if dropped:
@@ -1066,6 +1308,8 @@ def _remove_node(app: App, scope: str, args: list[str]) -> Result:
     else:
         note = f"（{scope} 範圍的設定檔裡沒有它；它不在其他範圍的設定檔，下次啟動不會出現）"
     c.print(Text(f"已移除節點 {name}{note}", style="green"))
+    if not pool.is_configured:
+        c.print(Text("目前模型池已無任何節點；輸入 /model 可重新新增節點。", style="dim"))
     return Result()
 
 
@@ -1294,65 +1538,158 @@ def _model_snapshot(app: App) -> Any:
     from .model_manager import NodeRow, Snapshot
 
     pool = app.agent.services.model_pool
-    nodes = tuple(NodeRow(name=nname, provider=ncfg.provider, tier=ncfg.tier, model=pool.models[nname].name or "",
-                          url=mask_url_password(pool.models[nname].base_url),
-                          roles=tuple(r for r in VALID_ROLES if pool.role_node_name(r) == nname),
-                          status=pool.circuit_label(nname))
-                  for nname, ncfg in pool.configs.items() if nname in pool.models)
-    return Snapshot(nodes=nodes, routes=tuple((r, pool.role_node_name(r)) for r in VALID_ROLES))
+    nodes = tuple(
+        NodeRow(
+            name=nname,
+            provider=ncfg.provider,
+            tier=ncfg.tier,
+            model=pool.models[nname].name or ncfg.model or "",
+            url=mask_url_password(pool.models[nname].base_url or ncfg.base_url),
+            roles=tuple(r for r in VALID_ROLES if pool.role_node_name(r) == nname),
+            status=pool.circuit_label(nname),
+            config=ncfg,
+        )
+        for nname, ncfg in pool.configs.items()
+        if nname in pool.models
+    )
+    routes = tuple(
+        (r, (pool.lead_node_name() if r == "lead" else pool.routing.get(r)))
+        for r in VALID_ROLES
+    )
+    return Snapshot(nodes=nodes, routes=routes)
 
 
-class _Outcome:
-    """記下一段指令印出的第一行結果（灰色的附註不算；照樣印出），放回管理面板的提示列。
-    取第一行：換模型、改分流之後的重新探測還會再印幾行，那些不是這個動作的結果。"""
-    STYLES = (("red", "fg:#ef4444"), ("yellow", "fg:#eab308"), ("green", "fg:#22c55e"))
+async def _probe_node_config(app: App, ncfg: Any) -> Any:
+    """探測面板草稿中的單一節點：未變更的既有節點直接刷新，新增或修改中的節點建立暫時客戶端探測後關閉。"""
+    from ..model.pool import node_base_url, resolve_api_key
+    from ..model.providers import make_model
 
-    def __init__(self) -> None:
-        self.line: tuple[str, str] | None = None
+    pool = app.agent.services.model_pool
+    existing_cfg = pool.configs.get(ncfg.name)
+    existing_model = pool.models.get(ncfg.name)
+    if existing_cfg == ncfg and existing_model is not None:
+        refresh = getattr(existing_model, "refresh_probe", None)
+        if refresh is not None:
+            return await refresh()
+        probe_fn = getattr(existing_model, "probe_engine", None)
+        if probe_fn is not None:
+            return await probe_fn()
+    api_key, _ = resolve_api_key(ncfg)
+    temp = make_model(
+        ncfg.provider,
+        base_url=node_base_url(ncfg.provider, ncfg.base_url),
+        api_key=api_key,
+        timeout_s=ncfg.timeout_s,
+        model=ncfg.model,
+        temperature=ncfg.temperature,
+        max_concurrency=ncfg.max_concurrency,
+        engine=ncfg.engine,
+    )
+    try:
+        probe_fn = getattr(temp, "probe_engine", None)
+        if probe_fn is not None:
+            return await probe_fn()
+        refresh = getattr(temp, "refresh_probe", None)
+        if refresh is not None:
+            return await refresh()
+        raise LookupError("這個節點不支援探測")
+    finally:
+        aclose = getattr(temp, "aclose", None)
+        if callable(aclose):
+            await aclose()
 
-    def process_renderables(self, renderables: list[Any]) -> list[Any]:
-        for r in renderables:
-            style = str(getattr(r, "style", "") or "")
-            if self.line is None and isinstance(r, Text) and r.plain.strip() and "dim" not in style:
-                color = next((c for name, c in self.STYLES if name in style), "fg:#94a3b8")
-                self.line = (color, r.plain.strip().splitlines()[0])
-        return renderables
+
+def _apply_model_draft_changes(app: App, changes: Any) -> None:
+    """一次原子套用 ModelManagerPanel 回傳的 ModelDraftChanges 到指定範圍與執行中的 ModelPool。"""
+    from ..context.settings import remove_local_node, save_local_node, save_local_routing
+    from ..model.pool import VALID_ROLES
+
+    pool, c = app.agent.services.model_pool, app.console
+    scope = changes.scope
+    path = _scope_path(app, scope)
+
+    # 先處理所有新增／修改節點的 API key（只進 ~/.penna/.env），任一失敗先停下避免半套寫入
+    prepared: dict[str, Any] = {}
+    key_warnings: list[str] = []
+    for name in (*changes.added, *changes.updated):
+        ncfg = changes.nodes[name]
+        clean_cfg, key_err, key_warn = _store_node_key(app, ncfg)
+        if key_err:
+            c.print(Text(key_err, style="red"), soft_wrap=True)
+            return
+        prepared[name] = clean_cfg
+        if key_warn:
+            key_warnings.append(key_warn)
+
+    # 1. 套用刪除
+    removed_key_vars: list[tuple[str, str]] = []
+    for name in changes.deleted:
+        old_cfg = pool.configs.get(name)
+        if old_cfg is not None and old_cfg.api_key_env:
+            removed_key_vars.append((name, old_cfg.api_key_env))
+        remove_local_node(path, name)
+        pool.remove_node(name)
+
+    # 2. 套用新增與更新
+    warned = len(pool.warnings)
+    for name in (*changes.added, *changes.updated):
+        pool.add_node(prepared[name])
+        save_local_node(path, name, pool.configs[name].to_dict())
+    for warning in pool.warnings[warned:]:
+        c.print(Text(warning, style="yellow"), soft_wrap=True)
+
+    # 3. 清理已不再使用的節點金鑰變數
+    for name, key_var in removed_key_vars:
+        if key_var == node_key_env_name(name):
+            c.print(Text(_forget_node_key(app, key_var), style="dim"), soft_wrap=True)
+
+    # 4. 套用角色分流
+    for role in VALID_ROLES:
+        target = (changes.routes.get(role) or "").strip()
+        if target and target not in pool.models:
+            target = ""
+        pool.routing.set(role, target)
+        save_local_routing(path, role, target)
+
+    # 5. 同步執行中的主模型與分類器
+    _sync_agent_models(app, "/model")
+    for warn in key_warnings:
+        c.print(Text(warn, style="yellow"), soft_wrap=True)
+
+    summary_bits: list[str] = []
+    if changes.added:
+        summary_bits.append(f"新增 {', '.join(changes.added)}")
+    if changes.updated:
+        summary_bits.append(f"更新 {', '.join(changes.updated)}")
+    if changes.deleted:
+        summary_bits.append(f"移除 {', '.join(changes.deleted)}")
+    route_desc = "、".join(f"{r}→{changes.routes.get(r) or '未指派'}" for r in VALID_ROLES)
+    summary_bits.append(f"分流（{route_desc}）")
+    c.print(Text(f"已套用模型設定（{scope}：{path}）：{'；'.join(summary_bits)}", style="green"), soft_wrap=True)
+    if not pool.is_configured:
+        c.print(Text("目前沒有設定任何模型節點；輸入 /model 可再新增節點。", style="dim"))
 
 
 async def _panel_model_manage(app: App) -> bool:
-    """不帶參數的 /model：開管理面板。面板回傳動作就關閉，這裡用原本的 /model 子指令執行，再開回同一個面板。
-    開不了面板時回傳 False，改印表格。"""
-    from .model_manager import ModelManagerPanel
+    """不帶參數的 /model：開啟單一面板草稿編輯器（不中途關閉重開），按 Ctrl+S 後一次原子套用變更。"""
+    from .model_manager import ModelDraftChanges, ModelManagerPanel
 
     opener = getattr(app.input_layer, "open_panel", None)
     if opener is None:
         return False
-    panel = ModelManagerPanel(lambda: _model_snapshot(app), lambda names: _probe_infos(app, names),
-                              asyncio.get_running_loop(), scope=MODEL_SCOPE_DEFAULT,
-                              targets={s: str(_scope_path(app, s)) for s in SCOPES})
-    opened = False
-    while await opener(panel):
-        opened = True
-        action = panel.result
-        if action is None:
-            return True
-        last = _Outcome()
-        app.console.push_render_hook(last)
-        try:
-            kind, *rest = action
-            if kind in ("add", "edit"):
-                if not await _panel_model_add(app, panel.scope, edit=rest[0] if rest else ""):
-                    return True
-            elif kind == "use":
-                await cmd_model(app, f"use {rest[0]}")
-            elif kind == "remove":
-                await cmd_model(app, f"remove {rest[0]} --scope {panel.scope}")
-            elif kind == "route":
-                await cmd_model(app, f"route {rest[0]} {rest[1]} --scope {panel.scope}")
-        finally:
-            app.console.pop_render_hook()
-        panel.reopen(last.line)
-    return opened
+    panel = ModelManagerPanel(
+        lambda: _model_snapshot(app),
+        lambda names: _probe_infos(app, names),
+        asyncio.get_running_loop(),
+        scope=MODEL_SCOPE_DEFAULT,
+        targets={s: str(_scope_path(app, s)) for s in SCOPES},
+        probe_config=lambda ncfg: _probe_node_config(app, ncfg),
+    )
+    if not await opener(panel):
+        return False
+    if isinstance(panel.result, ModelDraftChanges):
+        _apply_model_draft_changes(app, panel.result)
+    return True
 
 
 @command("/model", "[名稱]", "顯示或切換模型", "config")
@@ -1423,6 +1760,9 @@ async def cmd_model(app: App, args: str) -> Result | None:
         if len(parts) != 3 or parts[1] not in VALID_ROLES:
             c.print(Text(f"用法：/model route <{'|'.join(VALID_ROLES)}> <節點名稱>", style="yellow"))
             return Result()
+        if not pool.models:
+            c.print(Text("尚未設定任何模型節點；先用 /model 或 /model add 新增", style="red"))
+            return Result(error=True)
         role, target = parts[1], parts[2]
         if target not in pool.models:
             c.print(Text(f"找不到節點 {target!r}；先用 /model add 新增", style="red"))
@@ -1447,6 +1787,10 @@ async def cmd_model(app: App, args: str) -> Result | None:
         await _reprobe_node(app, new_model)
         return Result()
 
+    if not pool.is_configured:
+        c.print(Text("尚未設定任何模型節點；請先用 /model 或 /model add 新增節點。", style="yellow"))
+        return Result(error=True)
+
     if raw not in pool.models:
         prefix, sep, rest = raw.partition(":")
         target_node = prefix if sep and prefix in pool.models and rest.strip() else pool.role_node_name("lead")
@@ -1456,12 +1800,19 @@ async def cmd_model(app: App, args: str) -> Result | None:
             wanted = target.full_name(wanted)
             refused = await target.check_model(wanted)
             if refused:
-                c.print(Text(f"沒有切換：找不到模型 {wanted}（{refused}）；仍使用 {app.agent.scope.model.name}",
+                cur_name = getattr(app.agent.scope.model, "name", "") or "(未設定)"
+                c.print(Text(f"沒有切換：找不到模型 {wanted}（{refused}）；仍使用 {cur_name}",
                              style="red"), soft_wrap=True)
                 return Result(error=True)
             raw = f"{target_node}:{wanted}" if target_node == prefix and sep else wanted
     known = set(pool.configs)
-    node_name, new_model = pool.switch_role("lead", raw)
+    from ..model.pool import NoModelConfiguredError
+
+    try:
+        node_name, new_model = pool.switch_role("lead", raw)
+    except NoModelConfiguredError as e:
+        c.print(Text(str(e), style="yellow"))
+        return Result(error=True)
     app.agent.discard_sidecar("/model")   # 換了模型：背景摘要的快取前綴與模型都不同了
     app.agent.scope.model = new_model
     classifier = getattr(app.agent.services.permissions, "classifier", None)
@@ -1624,9 +1975,9 @@ def cmd_context(app: App, args: str) -> Result | None:
         parts.append(section(c, f"Skill（{len(skill_rows)} 個，只送名稱與說明）",
                              data_table(["名稱", "說明"], skill_rows, align="left")))
     if p.memory_stores:
-        counts = {"user": sum(m.scope == "user" for m in p.memories)}
-        counts["project"] = len(p.memories) - counts["user"]
-        mem_rows = [[store.scope, store.source, f"{counts[store.scope]} 個主題", _short(store.root, agent.scope.workdir)]
+        counts = (p.memory_counts_by_scope() if hasattr(p, "memory_counts_by_scope")
+                  else {store.scope: len(store.headers()) for store in p.memory_stores})
+        mem_rows = [[store.scope, store.source, f"{counts.get(store.scope, 0)} 個主題", _short(store.root, agent.scope.workdir)]
                     for store in p.memory_stores]
         parts.append(section(c, "記憶", data_table(["層", "來源", "主題數", "資料夾"], mem_rows, align="left")))
     hints = legacy_memory_hints(agent.scope.workdir)
@@ -1640,7 +1991,284 @@ def cmd_context(app: App, args: str) -> Result | None:
     _print_all(app, parts)
 
 
-_SOURCE_LABELS = {"extra": "skillPaths", "personal": "個人端", "project": "專案端"}
+_MEMORY_USAGE = "用法：/memory [list | show <檔案或名稱> [--scope project|user] | delete <檔案或名稱> [--scope project|user] | verify | rehash]"
+_MEMORY_SCOPE_LABELS = {"project": "專案記憶（project）", "user": "使用者記憶（user）"}
+
+
+def _parse_memory_scope_args(rest: str) -> tuple[list[str], str | None]:
+    words: list[str] = []
+    scope: str | None = None
+    it = iter(rest.split())
+    for tok in it:
+        if tok == "--scope":
+            scope = next(it, "")
+        elif tok.startswith("--scope="):
+            scope = tok.split("=", 1)[1]
+        else:
+            words.append(tok)
+    if scope is not None and scope not in ("project", "user"):
+        raise ValueError(f"記憶只有 project 與 user 兩個範圍，收到 {scope!r}")
+    return words, scope
+
+
+def _memory_integrity_label(report: Any) -> Text:
+    bits: list[str] = []
+    if report.modified:
+        bits.append(f"外部修改 {len(report.modified)} 個")
+    if report.untracked:
+        bits.append(f"未追蹤 {len(report.untracked)} 個")
+    if report.missing:
+        bits.append(f"遺失 {len(report.missing)} 個")
+    if not bits:
+        return Text("相符", style="green")
+    style = "red" if (report.modified or report.missing) else "yellow"
+    return Text("、".join(bits), style=style)
+
+
+def _find_memory_targets(stores: list[Any], target: str, scope: str | None = None) -> list[tuple[Any, str, str]]:
+    """在記憶 store 尋找目標，回傳 [(store, rel, name), ...]。比對相對路徑（含/不含 .md）或主題名稱。"""
+    from ..context.memory import PathTraversalError, validate_memory_path
+
+    needle = target.strip().replace("\\", "/")
+    low = needle.lower()
+    low_md = low if low.endswith(".md") else f"{low}.md"
+    chosen = [s for s in stores if scope is None or s.scope == scope]
+    matches: list[tuple[Any, str, str]] = []
+    for store in chosen:
+        headers = store.headers()
+        hit = next((h for h in headers if h.rel.lower() in (low, low_md)), None)
+        if hit is None:
+            hit = next((h for h in headers if h.name.lower() == low), None)
+        if hit is not None:
+            matches.append((store, hit.rel, hit.name))
+            continue
+        for cand in (needle, f"{needle}.md") if not low.endswith(".md") else (needle,):
+            try:
+                p = validate_memory_path(cand, store.root)
+            except PathTraversalError:
+                continue
+            if p.is_file():
+                rel = p.relative_to(store.root.resolve()).as_posix() if p.is_relative_to(store.root.resolve()) else cand
+                matches.append((store, rel, p.stem))
+                break
+    return matches
+
+
+@command("/memory", "[list|show|delete|verify|rehash]",
+         "檢視與管理專案／使用者記憶（含 SHA-256 完整性驗證與重建雜湊）", "info")
+def cmd_memory(app: App, args: str) -> Result | None:
+    from ..context.memory import (PathTraversalError, delete_memory, file_sha256, rehash_store,
+                                  validate_memory_path, verify_memory_hashes)
+
+    c = app.console
+    p = app.agent.services.project
+    stores = list(p.memory_stores) if p is not None else []
+    if not stores:
+        c.print("記憶功能目前未啟用（auto_memory=false）。")
+        return Result()
+
+    raw = args.strip()
+    sub, _, rest = raw.partition(" ")
+    sub_l = sub.lower() if sub else "list"
+
+    if sub_l == "list":
+        parts = []
+        for store in stores:
+            label = _MEMORY_SCOPE_LABELS.get(store.scope, store.scope)
+            headers = store.headers()
+            report = verify_memory_hashes(store)
+            mod_set = {x.lower() for x in report.modified}
+            untracked_set = {x.lower() for x in report.untracked}
+            badge = _memory_integrity_label(report)
+            sub_text = f"資料夾 {_short(store.root, app.agent.scope.workdir)} · SHA-256：{badge.plain}"
+            if not headers:
+                body: Any = Text(f"（尚無記憶主題）  SHA-256：{badge.plain}", style="dim")
+            else:
+                rows = []
+                for h in headers:
+                    if h.rel.lower() in mod_set:
+                        st = Text("外部修改", style="red")
+                    elif h.rel.lower() in untracked_set:
+                        st = Text("未追蹤", style="yellow")
+                    else:
+                        st = Text("相符", style="green")
+                    title = f"{h.name} ({h.rel})" if h.name != h.rel else h.rel
+                    rows.append([h.scope, title, h.type or "—", h.description or "—", st])
+                body = data_table(["範圍", "名稱 / 檔案", "類型", "說明", "SHA-256"], rows, align="left",
+                                  wrap_columns=(1, 3))
+            parts.append(section(c, f"{label}（{len(headers)} 個主題）", body, subtitle=sub_text))
+        _print_all(app, parts)
+        c.print(Text(_MEMORY_USAGE, style="dim"))
+        return Result()
+
+    if sub_l == "verify":
+        any_issue = False
+        for store in stores:
+            label = _MEMORY_SCOPE_LABELS.get(store.scope, store.scope)
+            report = verify_memory_hashes(store)
+            where = _short(store.root, app.agent.scope.workdir)
+            if not report.modified and not report.untracked and not report.missing:
+                c.print(Text(f"{label}（{where}）：全部相符", style="green"), soft_wrap=True)
+                continue
+            any_issue = True
+            rows: list[tuple[str, str | Text]] = []
+            if report.modified:
+                rows.append(("外部修改 (modified)", Text(", ".join(report.modified), style="red")))
+            if report.untracked:
+                rows.append(("未追蹤 (untracked)", Text(", ".join(report.untracked), style="yellow")))
+            if report.missing:
+                rows.append(("遺失 (missing)", Text(", ".join(report.missing), style="red")))
+            c.print(section(c, f"{label}（{where}）", kv_table(rows)))
+        if any_issue:
+            c.print(Text("提示：確認手動編輯無誤後，可執行 /memory rehash 更新 .hashes.json。", style="dim"))
+        return Result()
+
+    if sub_l == "rehash":
+        for store in stores:
+            label = _MEMORY_SCOPE_LABELS.get(store.scope, store.scope)
+            where = _short(store.root, app.agent.scope.workdir)
+            hashed = rehash_store(store)
+            c.print(Text(f"{label}（{where}）：已更新 .hashes.json（共 {len(hashed)} 個主題檔）", style="green"),
+                    soft_wrap=True)
+        return Result()
+
+    if sub_l in ("show", "delete"):
+        try:
+            words, scope = _parse_memory_scope_args(rest)
+        except ValueError as e:
+            c.print(Text(str(e), style="red"))
+            return Result(error=True)
+        if not words:
+            c.print(Text(_MEMORY_USAGE, style="yellow"))
+            return Result(error=True)
+        target = " ".join(words)
+        matches = _find_memory_targets(stores, target, scope=scope)
+        if not matches:
+            c.print(Text(f"找不到記憶主題 {target!r}（用 /memory list 查看現有主題）", style="red"))
+            return Result(error=True)
+        if sub_l == "delete" and len(matches) > 1 and scope is None:
+            scopes_found = "、".join(m[0].scope for m in matches)
+            c.print(Text(f"在多個範圍（{scopes_found}）都找到 {target!r}；請加上 --scope project 或 --scope user 指定要刪除哪一份。",
+                         style="yellow"), soft_wrap=True)
+            return Result(error=True)
+        store, rel, name = matches[0]
+        if sub_l == "show":
+            body = store.read(rel)
+            if body is None:
+                c.print(Text(f"無法讀取記憶檔案：{rel}", style="red"))
+                return Result(error=True)
+            try:
+                digest = file_sha256(validate_memory_path(rel, store.root))
+            except (PathTraversalError, OSError):
+                digest = "(無法計算)"
+            meta = kv_table([
+                ("範圍", store.scope),
+                ("檔案", rel),
+                ("名稱", name),
+                ("SHA-256", digest),
+            ])
+            c.print(section(c, f"記憶：{name}", Group(meta, Text(""), Text(body.strip()))))
+            return Result()
+        try:
+            delete_memory(store, rel)
+        except (FileNotFoundError, ValueError, PathTraversalError, IsADirectoryError, OSError) as e:
+            c.print(Text(f"刪除失敗：{e}", style="red"), soft_wrap=True)
+            return Result(error=True)
+        if hasattr(p, "rescan_memories"):
+            p.rescan_memories()
+        c.print(Text(f"已刪除 {store.scope} 記憶：{rel}（已同步 MEMORY.md 與 .hashes.json）", style="green"),
+                soft_wrap=True)
+        return Result()
+
+    c.print(Text(f"未知子指令 {sub!r}。{_MEMORY_USAGE}", style="yellow"))
+    return Result(error=True)
+
+
+def _job_panel_snapshots(jobs_mgr: Any) -> list[Any]:
+    from .jobs_panel import JobSnapshot as PanelJobSnapshot
+
+    now = time.time()
+    raw_jobs = getattr(jobs_mgr, "jobs", {}) or {}
+    out = []
+    for snap in jobs_mgr.list_jobs(include_finished=True, tail_lines=200):
+        job = raw_jobs.get(snap.job_id)
+        monitor = getattr(job, "monitor", None) if job is not None else None
+        end = snap.finished_at if snap.finished_at is not None else now
+        elapsed_s = max(0.0, float(end - snap.started_at)) if snap.started_at else 0.0
+        output = str(getattr(job, "output", "")) if job is not None else "\n".join(snap.tail_lines)
+        out.append(PanelJobSnapshot(
+            job_id=snap.job_id,
+            kind="monitor" if snap.is_monitor else "shell",
+            command=snap.command,
+            description=snap.description,
+            running=snap.running,
+            exit_code=snap.exit_code,
+            elapsed_s=elapsed_s,
+            output=output,
+            events=int(getattr(monitor, "events", 0) or 0),
+            stop_reason=str(getattr(monitor, "stop_reason", "") or ""),
+            agent=snap.agent,
+        ))
+    return out
+
+
+@command("/jobs", "", "即時檢視與管理背景 Shell 與 Monitor 串流（別名 /monitor）", "info", aliases=("/monitor",))
+async def cmd_jobs(app: App, args: str) -> Result | None:
+    from ..utils.humanize import format_duration
+
+    jobs_mgr = app.agent.services.jobs
+    opener = getattr(app.input_layer, "open_panel", None)
+    if opener is not None and _can_prompt(app):
+        from .jobs_panel import JobsPanel
+
+        def _kill(job_id: str) -> tuple[bool, str]:
+            msg = jobs_mgr.kill(job_id)
+            ok = msg.startswith("Killed ")
+            return ok, (f"已中止背景任務 {job_id}" if ok else msg)
+
+        panel = JobsPanel(fetch_jobs=lambda: _job_panel_snapshots(jobs_mgr), kill_job=_kill)
+        if await opener(panel):
+            return Result()
+
+    c = app.console
+    snaps = _job_panel_snapshots(jobs_mgr)
+    if not snaps:
+        c.print("目前沒有背景任務或監控串流")
+        return Result()
+    rows = []
+    for s in snaps:
+        kind = "Monitor" if s.kind == "monitor" else "Shell"
+        if s.running:
+            status = Text("執行中", style="green")
+        elif s.stop_reason:
+            status = Text(f"已停止 ({s.stop_reason})", style="yellow")
+        elif s.exit_code == 0:
+            status = Text("已結束 (0)", style="dim")
+        elif s.exit_code is not None:
+            status = Text(f"已結束 ({s.exit_code})", style="red")
+        else:
+            status = Text("已結束", style="dim")
+        tail_lines = [ln.strip() for ln in s.output.splitlines() if ln.strip()]
+        tail = _one_line_snippet(tail_lines[-1], 60) if tail_lines else "—"
+        summary = _one_line_snippet(s.description or s.command or "(無指令)", 48)
+        rows.append([s.job_id, kind, status, format_duration(s.elapsed_s), summary, tail])
+    c.print(section(c, f"背景任務與監控（{len(snaps)} 項）",
+                    data_table(["ID", "類型", "狀態", "時間", "指令／說明", "最新輸出"], rows,
+                               align="left", wrap_columns=(4, 5))))
+    return Result()
+
+
+_SOURCE_LABELS = {
+    "project": "專案端",
+    "personal": "個人端",
+    "agents_project": "專案 (.agents)",
+    "agents_personal": "個人 (.agents)",
+    "claude_project": "專案 (.claude)",
+    "claude_personal": "個人 (.claude)",
+    "gemini_project": "專案 (.gemini)",
+    "gemini_personal": "個人 (.gemini)",
+    "extra": "skillPaths",
+}
 
 
 SKILL_PATH_UNKNOWN = "（未設定）"
@@ -1786,8 +2414,8 @@ def cmd_skills(app: App, args: str) -> Result | None:
     if verb in ("add", "remove") and p is not None:
         return (_skills_add if verb == "add" else _skills_remove)(app, rest)
     if p is None or not p.skills:
-        c.print("沒有任何 Skill（放在 ~/.penna/skills 或 <專案>/.penna/skills 的 <名稱>/SKILL.md，"
-                "或用 penna skills add <git 網址> 安裝）")
+        c.print("沒有任何 Skill（可放在 .penna、.agents、.claude 或 .gemini 底下的 skills/<名稱>/SKILL.md"
+                "（個人端 ~/<目錄>/skills 或專案端 <專案>/<目錄>/skills），或用 penna skills add <git 網址> 安裝）")
         return Result(error=bool(args.strip()))
     totals = {src: p.skill_usage(src) for src in _SOURCE_LABELS}
     name = args.strip().lstrip("/")
@@ -1974,7 +2602,7 @@ async def cmd_menu(app: App, args: str) -> Result:
 
 
 _LIVE_VALUES: dict[str, Callable[[App], Any]] = {
-    "model": lambda app: app.agent.scope.model.name or config_value(app.cfg, "model"),
+    "model": lambda app: getattr(app.agent.scope.model, "name", "") or config_value(app.cfg, "model"),
     "effort": lambda app: config_value(app.cfg, "effort"),
     "permission_mode": lambda app: app.agent.config.mode,
     "language": lambda app: app.agent.config.language,
@@ -2038,7 +2666,7 @@ def apply_config(app: App, key: str, value: Any) -> str:
                 agent.services.child_env.register_credential(str(value))
             if key == "base_url":
                 agent.services.model_pool.wire()
-        elif key == "model":
+        elif key == "model" and model is not None:
             model.name = value
     elif key == "temperature" and hasattr(model, "temperature"):
         model.temperature = value
@@ -2414,7 +3042,7 @@ async def open_settings(app: App, tab: str) -> bool:
     if opener is None or not _can_prompt(app):
         return False
     from .panel import SettingsPanel, rich_lines
-    from .views import stats_view, status_view, usage_view
+    from .views import stats_view, usage_view
 
     changes: list[tuple[str, Any]] = []
 
@@ -2437,7 +3065,7 @@ async def open_settings(app: App, tab: str) -> bool:
 
     panel = SettingsPanel(tab=tab, rows=lambda: config_rows(app), on_set=on_set, constants=lambda: constant_rows(app),
                           on_constant=on_constant,
-                          views={"Status": view(status_view), "Usage": view(usage_view), "Stats": view(stats_view)})
+                          views={"Status": view(_status_view_safe), "Usage": view(usage_view), "Stats": view(stats_view)})
     if not await opener(panel):
         return False
     if changes:
@@ -2539,12 +3167,12 @@ async def cmd_settings(app: App, args: str) -> Result | None:
         from .views import effective_window
 
         clf = app.agent.services.permissions.classifier
-        clf_desc = ("self（共用主模型）" if clf is not None and clf.model is app.agent.scope.model
+        clf_desc = ("self（共用主模型）" if clf is not None and app.agent.scope.model is not None and clf.model is app.agent.scope.model
                     else (getattr(clf.model, "name", "custom") if clf is not None else "未掛載"))
         rows = [
             ("端點位址", mask_url_password(app.cfg.base_url)),
             ("API Key", CONFIG_SPECS["api_key"].format((app.cfg.api_key or "").strip())),
-            ("模型", app.agent.scope.model.name or app.cfg.model or "(自動偵測)"),
+            ("模型", getattr(app.agent.scope.model, "name", "") or app.cfg.model or "(未設定)"),
             ("上下文視窗", f"{effective_window(app.agent, app.cfg):,} tokens"),
             ("分類器", clf_desc),
             ("寫入位置（預設 user）", str(path)),

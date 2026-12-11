@@ -190,7 +190,7 @@ async def test_cancel_in_parallel_batch_keeps_the_result_of_the_call_that_finish
 async def test_cancel_while_foreground_subagent_runs(tmp_path):
     baseline = set(asyncio.all_tasks())
     child_gate = Gate()
-    model = GatedModel(call("Agent", {"description": "child", "prompt": "work"}, "a1"),
+    model = GatedModel(call("Agent", {"description": "child", "prompt": "work", "background": False}, "a1"),
                        [child_gate, *text("child done")])
     ctx, session = make(tmp_path, model, subagents=True)
     task, _ = spawn_query(query, "go", agent=ctx)

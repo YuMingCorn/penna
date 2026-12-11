@@ -117,7 +117,7 @@ def status_view(app: App, c: Console) -> list[RenderableType]:
     effort_text = (active_effort or "預設") if levels else "不支援"
     rows = [
         ("版本", f"penna {__version__}"),
-        ("模型", agent.scope.model.name or "(未設定)"),
+        ("模型", (agent.scope.model.name or "(未設定)") if agent.scope.model is not None else "未設定（輸入 /model 新增節點）"),
         ("推論程度", effort_text),
         ("服務位址", mask_url_password(str(client.base_url) if client else str(getattr(app.cfg, "base_url", "")))),
         ("權限模式", agent.config.mode),

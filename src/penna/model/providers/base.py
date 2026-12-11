@@ -10,13 +10,17 @@ runtime 會把它存進 assistant 訊息的 tool_calls[i].extra_content，下一
 """
 from __future__ import annotations
 
+import time
 from typing import Any, AsyncIterator, ClassVar
 from urllib.parse import quote
 
 import httpx
 
+from ...context.config import is_placeholder_api_key
 from ...runtime.events import Event, Notice, StreamDone
-from ..client import REPETITION_ABORT, OpenAIModel, _guard_event
+from ...utils.json_text import loads_untrusted
+from ..client import (DEFAULT_PROBE_TIMEOUT_S, REPETITION_ABORT, OpenAIModel, _guard_event, probe_exception_error,
+                      probe_http_error)
 from ..dialect import EngineProbe
 from ..repetition import RepetitionAlert, RepetitionDetector
 from ..sampling import Sampling
@@ -86,10 +90,64 @@ class ProviderModel(OpenAIModel):
             return f"{self.provider} 說沒有這個模型（HTTP 404）"
         return ""
 
-    async def probe_engine(self, timeout: float = 3.0) -> EngineProbe:
-        """雲端 API 不探測：視窗用已知的模型上限（雲端服務不會再截短，所以算確定值），不發任何請求。"""
-        return EngineProbe(dialect="generic", source="setting", context_tokens=self.window_for(self.name),
-                           context_exact=True, models=(self.name,) if self.name else (), healthy=True)
+    def probe_url(self) -> str:
+        return f"{self.base_url.rstrip('/')}/models"
+
+    def probe_headers(self) -> dict[str, str]:
+        return self.auth_headers()
+
+    def probe_models(self, body: dict[str, Any]) -> tuple[str, ...]:
+        raw = body.get("data")
+        if not isinstance(raw, list):
+            return ()
+        return tuple(mid for item in raw if isinstance(item, dict) and (mid := str(item.get("id") or "").strip()))
+
+    async def probe_engine(self, timeout: float = DEFAULT_PROBE_TIMEOUT_S) -> EngineProbe:
+        """對雲端 API 端點發送輕量級 GET /models 探測，量測真實延遲並驗證認證與回應格式。"""
+        effective_timeout = max(0.5, float(timeout))
+        fallback_models = (self.name,) if self.name else ()
+        window = self.window_for(self.name)
+        if is_placeholder_api_key(self.api_key):
+            return EngineProbe(
+                dialect="generic", source="setting", context_tokens=window, context_exact=True,
+                models=fallback_models, latency_ms=0.0, healthy=False, error="缺少 API Key",
+            )
+        t0 = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(headers=self.probe_headers(), transport=self.transport,
+                                         timeout=effective_timeout) as c:
+                resp = await c.get(self.probe_url())
+        except httpx.HTTPError as exc:
+            elapsed = max(1.0, round((time.perf_counter() - t0) * 1000.0, 1))
+            return EngineProbe(
+                dialect="generic", source="setting", context_tokens=window, context_exact=True,
+                models=fallback_models, latency_ms=elapsed, healthy=False,
+                error=probe_exception_error(exc, effective_timeout, self._without_key),
+            )
+        elapsed = max(1.0, round((time.perf_counter() - t0) * 1000.0, 1))
+        if not (200 <= resp.status_code < 300):
+            return EngineProbe(
+                dialect="generic", source="setting", context_tokens=window, context_exact=True,
+                models=fallback_models, latency_ms=elapsed, healthy=False,
+                error=probe_http_error(resp.status_code),
+            )
+        try:
+            body = loads_untrusted(resp.content)
+        except ValueError:
+            return EngineProbe(
+                dialect="generic", source="setting", context_tokens=window, context_exact=True,
+                models=fallback_models, latency_ms=elapsed, healthy=False, error="無效的 JSON 回應",
+            )
+        if not isinstance(body, dict):
+            return EngineProbe(
+                dialect="generic", source="setting", context_tokens=window, context_exact=True,
+                models=fallback_models, latency_ms=elapsed, healthy=False, error="回應格式不正確（非 JSON 物件）",
+            )
+        models = self.probe_models(body) or fallback_models
+        return EngineProbe(
+            dialect="generic", source="setting", context_tokens=window, context_exact=True,
+            models=models, latency_ms=elapsed, healthy=True, error="",
+        )
 
     async def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
                      sampling: Sampling | None = None) -> AsyncIterator[Event]:

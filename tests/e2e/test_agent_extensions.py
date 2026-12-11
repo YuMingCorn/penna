@@ -86,7 +86,7 @@ def test_an_mcp_server_from_the_project_settings_offers_a_tool_the_model_loads_a
 def test_a_subagent_works_in_a_fresh_context_and_only_its_report_comes_back_to_the_parent(tmp_path):
     work = write_files(tmp_path / "work", {"secret.txt": "swordfish\n"})
     script = [
-        use("Agent", {"description": "read a file", "prompt": "Read secret.txt and report its content verbatim."}),
+        use("Agent", {"description": "read a file", "prompt": "Read secret.txt and report its content verbatim.", "background": False}),
         use("Read", {"file_path": "secret.txt"}),                                    # the sub-agent's own tool call
         say("SUB-REPORT: secret.txt says swordfish."),                               # the sub-agent's final report
         say("The subagent found: swordfish"),                                        # the parent's answer

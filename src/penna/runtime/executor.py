@@ -136,6 +136,7 @@ class PermissionResult:
     allow: bool
     message: str = ""
     remember: bool = False
+    source: str = ""
 
 
 @dataclass
@@ -179,6 +180,11 @@ class EventQueue:
         self._overflow: deque[Any] = deque()
         self._space = asyncio.Event()
         self._space.set()
+        self._closed = False
+
+    def close(self) -> None:
+        self._closed = True
+        self._space.set()
 
     def __len__(self) -> int:
         return self._queue.qsize() + len(self._overflow)
@@ -187,6 +193,8 @@ class EventQueue:
         return self._queue.empty() and not self._overflow
 
     def put(self, event: Any) -> None:
+        if self._closed:
+            return
         if self._overflow:
             self._overflow.append(event)
         else:
@@ -198,7 +206,9 @@ class EventQueue:
             self._space.clear()
 
     async def aput(self, event: Any) -> None:
-        while self.maxsize and (self._overflow or self._queue.full()):
+        if self._closed:
+            return
+        while not self._closed and self.maxsize and (self._overflow or self._queue.full()):
             self._space.clear()
             await self._space.wait()
         self.put(event)
@@ -442,11 +452,13 @@ class StreamingToolExecutor:
 
     def cancel_nowait(self) -> None:
         self._closed = True
+        self.queue.close()
         for t in self._pending():
             t.cancel()
 
     async def cancel(self) -> None:
         self._closed = True
+        self.queue.close()
         launched = list(self._launched.values())
         pending = self._pending()
         for t in pending:
@@ -687,7 +699,7 @@ class StreamingToolExecutor:
                 source = "non_interactive"
             else:
                 ans = await self.can_use_tool(req)
-                source = "user"
+                source = ans.source or "user"
             rules: list[str] = []
             if ans.allow and ans.remember and req.suggestion:
                 rules = [str(r) for r in perms.remember(at, tool, args) or []]
@@ -701,6 +713,15 @@ class StreamingToolExecutor:
                 c.error = f"Permission denied ({source}): {reason}"
                 if source == "user":
                     self.breaker.note_denied(key, at.mode)
+                elif source == "non_interactive":
+                    count = self.breaker.note_policy_denial(key, at.mode)
+                    if count >= self.breaker.policy_denial_stops_at():
+                        c.error += "\n" + self.breaker.policy_denial_refusal(key, count)
+                        if self.loop_break_stop is None:
+                            self.loop_break_stop = (
+                                f"工具 {c.name} 的同一個呼叫在非互動模式下被拒絕了 {count} 次，已停止這次請求以避免空轉；"
+                                "請調整權限（例如 /allow）或改用互動模式。"
+                            )
         elif d.verdict == "deny":
             c.decision = CallDecision("deny", d.source, d.reason)
             c.error = f"Permission denied: {d.reason}" if d.source != "hook" else d.reason

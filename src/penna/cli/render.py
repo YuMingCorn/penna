@@ -535,6 +535,22 @@ STOP_LABELS = {"end_turn": "完成", "interrupted": "已中斷", "max_turns": "�
                "hook_stop": "hook 要求停止", "stop_blocked": "on_stop hook 不放行", "error": "出錯"}
 
 
+def format_model_retry(e: ev.ModelRetry) -> str:
+    attempt_part = f"第 {e.attempt}/{e.max_attempts} 次" if e.max_attempts else f"第 {e.attempt} 次"
+    parts = [f"重試連線（{attempt_part}）"]
+    if e.delay_s > 0:
+        delay = f"{e.delay_s:.1f}s" if e.delay_s < 10 else f"{e.delay_s:.0f}s"
+        parts.append(f"等待 {delay}")
+    if e.node:
+        parts.append(f"節點 {e.node}")
+    if e.reason:
+        reason = " ".join(e.reason.split())
+        if len(reason) > 48:
+            reason = reason[:47] + "…"
+        parts.append(reason)
+    return " · ".join(parts)
+
+
 def _doing(state: AppState, label: str, now: float) -> AppState:
     """now 來自 Renderer._clock()：和 request_started、RunningTool.started 用同一個時鐘。"""
     if state.activity is not None and state.activity.label == label:
@@ -994,6 +1010,8 @@ class Renderer:
             self._set_card(card)
         elif isinstance(e, ev.SubagentFinished) and self.card_sink is not None and self._agent_card(e.name) is not None:
             self._finish_agent_card(e)
+            if self.on_status_stale is not None:
+                self.on_status_stale()
         elif isinstance(e, ev.SubagentSpawned):
             self._line(f"· {self._prefix(e.agent)}派出子 agent {e.title or e.name}：{e.description}", "magenta")
         elif isinstance(e, ev.SubagentFinished):
@@ -1013,11 +1031,20 @@ class Renderer:
             desc = f"（{e.description}）" if e.description else ""
             tail = f"：{preview}" if preview else ""
             self._line(f"· {prefix} {e.title or e.name}{desc} 結束（{' · '.join(meta)}）{tail}", "magenta dim")
+            if self.on_status_stale is not None:
+                self.on_status_stale()
         elif isinstance(e, ev.WorktreeCreated):
             self._line(f"· {self._prefix(e.agent)}建立 worktree：任務 #{e.task_id} → {e.path}（{e.branch}）", "cyan")
         elif isinstance(e, ev.WorktreeRemoved):
             what = "已合併並刪除" if e.merged else "已刪除"
             self._line(f"· 任務 #{e.task_id} 的 worktree {what}（分支 {e.branch} 保留）", "cyan dim")
+        elif isinstance(e, ev.ModelRetry):
+            label = f"{self._prefix(e.agent)}{format_model_retry(e)}"
+            update(lambda s: _doing(s, label, self._clock()))
+            if self.card_sink is None:
+                self._line(f"· {label}（按 Esc 取消）", "yellow")
+            if self.console.is_terminal:
+                self.print_status(inline=True)
         elif isinstance(e, ev.StreamRestart):
             self._line("· 上面這段回覆不完整，已作廢", "dim")
             update(lambda s: _doing(s, "重送中", self._clock()))

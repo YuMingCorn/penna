@@ -285,7 +285,7 @@ async def test_session_without_persistence_has_no_trace(tmp_path):
 
 @pytest.mark.asyncio
 async def test_subagent_events_are_written_once_into_the_parent_trace(tmp_path):
-    model = FakeModel(call("Agent", {"description": "d", "prompt": "do it"}),   # lead 派子 agent
+    model = FakeModel(call("Agent", {"description": "d", "prompt": "do it", "background": False}),   # lead 派子 agent
                       call("Big", {}, id_="c9"), text("child done"),           # 子 agent
                       text("lead done"))
     ctx, s = _ctx(tmp_path, model, _big_tool())

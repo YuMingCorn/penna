@@ -17,6 +17,7 @@ Guidelines:
 - Reply in the same language the user writes in.
 - Prefer Read/Glob/Grep over cat/find/grep in Bash.
 - Use Edit for small changes and Write only for new files or full rewrites.
+- When running commands (such as steps from markdown files or docs), execute them directly with Bash instead of creating temporary .sh or .ps1 script files, unless the user asks for a script file.
 - If a tool call is denied, do not retry the same call; adjust your approach or ask the user.
 - Tool call arguments must be valid JSON.
 - Be concise. When the task is done, say briefly what you did and what you verified."""

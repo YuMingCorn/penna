@@ -15,7 +15,14 @@ from pathlib import Path, PurePath, PurePosixPath
 from typing import Callable, Literal, NamedTuple, Protocol
 
 from ..context.config import PROJECT_DIR_NAME, USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, user_config_dir
-from ..context.memory import FileMemoryStore, PathTraversalError, memory_target
+from ..context.memory import (
+    HASH_MANIFEST_NAME,
+    INDEX_LOCK_NAME,
+    INDEX_NAME,
+    FileMemoryStore,
+    PathTraversalError,
+    memory_target,
+)
 from ..context.project import guard_root, user_home
 from ..context.settings import add_local_allow, settings_files
 from ..tools.base import Tool, is_secret_env_name
@@ -1149,15 +1156,20 @@ class PermissionEngine:
         return not any(at.resolved(guarded).is_relative_to(root) for guarded in guarded_dirs)
 
     def _memory_decision(self, at: CheckScope, tool: Tool, args: dict) -> Decision | None:
-        if (not self.memory_stores or tool.kind not in ("read", "edit")
+        is_delete_memory = tool.name == "DeleteMemory"
+        if not self.memory_stores:
+            return Decision("deny", "自動記憶已關閉，無法使用 DeleteMemory", "memory") if is_delete_memory else None
+        if (tool.kind not in ("read", "edit")
                 or not tool.path_arg or self._read_source(tool, args) is not None):
-            return None
+            return Decision("deny", "DeleteMemory 只能刪除受信任記憶資料夾裡的主題檔", "memory") if is_delete_memory else None
         raw = args.get(tool.path_arg)
         if not isinstance(raw, str) or not raw.strip():
-            return None
+            return Decision("deny", "DeleteMemory 需要指定記憶檔案路徑", "memory") if is_delete_memory else None
         for store in self.memory_stores:
             if (decision := self._scope_memory_decision(at, tool, args, store, raw)) is not None:
                 return decision
+        if is_delete_memory:
+            return Decision("deny", "DeleteMemory 只能刪除受信任記憶資料夾裡的主題檔", "memory")
         return None
 
     def _scope_memory_decision(self, at: CheckScope, tool: Tool, args: dict, store: FileMemoryStore,
@@ -1177,6 +1189,21 @@ class PermissionEngine:
             parts = [_norm_part(p) for p in target.relative_to(Path(os.path.abspath(store.root))).parts]
         except ValueError:
             return None
+        is_hash_manifest = len(parts) == 1 and parts[0] == HASH_MANIFEST_NAME.lower()
+        if tool.name == "DeleteMemory":
+            if not parts:
+                return Decision("deny", "不能刪除記憶資料夾本身", "memory")
+            if is_hash_manifest:
+                return Decision("deny", f"不能刪除 {HASH_MANIFEST_NAME}；雜湊清單由 penna 自動維護", "memory")
+            if len(parts) == 1 and parts[0] in (INDEX_NAME.lower(), INDEX_LOCK_NAME.lower()):
+                return Decision("deny", f"不能刪除 {INDEX_NAME}；索引由 penna 自動維護", "memory")
+            if _protected_parts(parts) or _is_key_file(parts) or is_secret_env_name(parts[-1]):
+                return Decision("deny", "DeleteMemory 不能刪除受保護或金鑰檔案", "memory")
+            if store.scope == "user":
+                return Decision("ask", "刪除使用者層記憶：每個專案都會載入這份記憶", "memory")
+            return Decision("allow", "自動記憶資料夾", "memory")
+        if is_hash_manifest and tool.kind == "edit":
+            return Decision("deny", f"不能直接修改 {HASH_MANIFEST_NAME}；雜湊清單由 penna 自動維護", "memory")
         if _protected_parts(parts) or _is_key_file(parts) or (parts and is_secret_env_name(parts[-1])):
             return None
         if store.scope == "user" and tool.kind == "edit":
@@ -1282,7 +1309,8 @@ class PermissionEngine:
         return None
 
     def _bypass_still_asks(self, at: CheckScope, tool: Tool, args: dict) -> str | None:
-        """bypassPermissions 也要問的寫入（B3）。其餘受保護的路徑（.git、.env、記憶）照 Claude Code 放行。
+        """bypassPermissions 也要問的寫入（B3）。使用者層記憶的寫入與刪除已在 _memory_decision 攔下詢問（不會走到這裡）；
+        其餘受保護的路徑（.git、.env、專案層記憶）在 bypassPermissions 下照常放行。
         - penna 自己的控制檔：settings.json、settings.local.json、trust.json。一個 bypass 對話改掉它們，
           之後每個對話的 deny 規則和專案信任都跟著變
         - Bash 刪改關鍵路徑：控制檔所在的資料夾和它們的上層（工作區、家目錄、磁碟根目錄）、工作區的 .git、系統資料夾

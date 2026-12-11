@@ -102,10 +102,10 @@ class BackgroundTaskRunner:
             self._notices.setdefault(new_owner, []).extend(i for i in moved if i in undelivered)
         return moved
 
-    async def submit(self, name: str, coro_factory: CoroFactory, *, description: str = "", depth: int = 0,
-                     permission_mode: str = "", owner: str = "lead", start: bool = True,
-                     limit: int | None = None, wal: Callable[..., None] | None = None) -> TaskRecord:
-        """建立任務（pending）；start=True 時立即開始。還沒結束的任務已有 limit 個時丟 TaskLimitError。
+    def submit_nowait(self, name: str, coro_factory: CoroFactory, *, description: str = "", depth: int = 0,
+                      permission_mode: str = "", owner: str = "lead", start: bool = True,
+                      limit: int | None = None, wal: Callable[..., None] | None = None) -> TaskRecord:
+        """同步建立任務（pending）；start=True 時立即排程開始。還沒結束的任務已有 limit 個時丟 TaskLimitError。
         wal：發起 agent 的對話存檔的 log。建立時寫 bg_task_started，任務以任何方式結束時（_settle，含開始前就被停掉）
         寫 bg_task_finished，所以重啟後不會把正常結束的任務誤報成孤兒。"""
         limit = int_constant("MAX_BACKGROUND_TASKS") if limit is None else limit
@@ -123,6 +123,12 @@ class BackgroundTaskRunner:
         if start:
             self.start(rec.id)
         return rec
+
+    async def submit(self, name: str, coro_factory: CoroFactory, *, description: str = "", depth: int = 0,
+                     permission_mode: str = "", owner: str = "lead", start: bool = True,
+                     limit: int | None = None, wal: Callable[..., None] | None = None) -> TaskRecord:
+        return self.submit_nowait(name, coro_factory, description=description, depth=depth,
+                                  permission_mode=permission_mode, owner=owner, start=start, limit=limit, wal=wal)
 
     def start(self, task_id: str) -> TaskRecord:
         rec = self._require(task_id)

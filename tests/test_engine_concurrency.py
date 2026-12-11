@@ -158,9 +158,9 @@ def test_precedence_node_setting_then_environment_then_probed_then_dialect_defau
 
 
 def test_the_default_node_follows_the_environment_when_it_is_set(monkeypatch):
-    pool = pool_from(cfg_with(monkeypatch, AGENT_MAX_CONCURRENT_MODEL_CALLS="5"))
+    pool = pool_from(cfg_with(monkeypatch, OPENAI_BASE_URL=MAIN, AGENT_MAX_CONCURRENT_MODEL_CALLS="5"))
     assert pool.for_node("default").max_concurrency == 5
-    assert pool_from(cfg_with(monkeypatch)).for_node("default").max_concurrency == 2
+    assert pool_from(cfg_with(monkeypatch, OPENAI_BASE_URL=MAIN)).for_node("default").max_concurrency == 2
 
 
 def test_a_directly_built_model_honours_its_explicit_limit():
@@ -170,7 +170,7 @@ def test_a_directly_built_model_honours_its_explicit_limit():
 
 def test_a_node_named_default_in_settings_configures_the_default_model(monkeypatch):
     cfg = cfg_with(monkeypatch)
-    pool = pool_from(cfg, {"default": {"base_url": cfg.base_url, "engine": "ollama", "max_concurrency": 3}})
+    pool = pool_from(cfg, {"default": {"base_url": MAIN, "engine": "ollama", "max_concurrency": 3}})
     default = pool.for_node("default")
     assert (default.dialect.name, default.max_concurrency) == ("ollama", 3)
 
@@ -178,7 +178,7 @@ def test_a_node_named_default_in_settings_configures_the_default_model(monkeypat
 @pytest.mark.parametrize("node,env,want", [(5, "3", 5), (2, "5", 2), (None, "3", 3), (None, None, 2)])
 def test_a_node_setting_beats_the_environment_even_on_a_shared_server(monkeypatch, node, env, want):
     """節點設定與全域的環境變數分開記：lead 與 side 在同一個伺服器上，side 設了 5、環境變數是 3，結果是 5（不是 min）。"""
-    cfg = cfg_with(monkeypatch, **({"AGENT_MAX_CONCURRENT_MODEL_CALLS": env} if env else {}))
+    cfg = cfg_with(monkeypatch, OPENAI_BASE_URL=MAIN, **({"AGENT_MAX_CONCURRENT_MODEL_CALLS": env} if env else {}))
     entry = {"base_url": cfg.base_url, **({"max_concurrency": node} if node else {})}
     pool = pool_from(cfg, {"side": entry})
     assert pool.for_node("default").max_concurrency == pool.for_node("side").max_concurrency == want
@@ -194,7 +194,7 @@ def test_nodes_added_later_follow_the_environment_too(monkeypatch):
 # ---- 同一個 base_url 共用一個 semaphore ----------------------------------------------------
 
 def test_nodes_with_the_same_base_url_share_one_semaphore(monkeypatch):
-    cfg = cfg_with(monkeypatch)
+    cfg = cfg_with(monkeypatch, OPENAI_BASE_URL="http://lead.test:8080/v1")
     pool = pool_from(cfg, {"a": {"base_url": EDGE}, "b": {"base_url": "http://EDGE.test:8080/v1/"},
                            "c": {"base_url": MAIN}},
                      routing={"compact": "a", "classifier": "b"})
@@ -205,7 +205,7 @@ def test_nodes_with_the_same_base_url_share_one_semaphore(monkeypatch):
 
 
 def test_compact_and_classifier_share_the_lead_semaphore_on_the_same_endpoint(monkeypatch):
-    cfg = cfg_with(monkeypatch)
+    cfg = cfg_with(monkeypatch, OPENAI_BASE_URL=MAIN)
     pool = pool_from(cfg, {"side": {"base_url": cfg.base_url, "model": "small"}},
                      routing={"compact": "side", "classifier": "side"})
     lead = pool.for_role("lead").semaphore
@@ -213,7 +213,7 @@ def test_compact_and_classifier_share_the_lead_semaphore_on_the_same_endpoint(mo
 
 
 def test_a_model_attached_to_the_pool_joins_the_semaphore_of_its_endpoint(monkeypatch):
-    cfg = cfg_with(monkeypatch)
+    cfg = cfg_with(monkeypatch, OPENAI_BASE_URL=EDGE)
     pool = pool_from(cfg)
     extra = OpenAIModel(base_url=cfg.base_url, api_key="local", model="classifier-model", max_concurrency=1)
     pool.attach(extra)
@@ -249,7 +249,7 @@ def transport_for(routes: dict, on_chat=None) -> httpx.MockTransport:
 
 @pytest.mark.asyncio
 async def test_the_startup_probe_sets_the_limit_for_every_node_on_that_endpoint(monkeypatch):
-    cfg = cfg_with(monkeypatch)
+    cfg = cfg_with(monkeypatch, OPENAI_BASE_URL=MAIN)
     pool = pool_from(cfg, {"side": {"base_url": cfg.base_url, "model": "small"}})
     routes = {("GET", "/props"): (200, {"default_generation_settings": {"n_ctx": 8192}, "total_slots": 6}),
               ("GET", "/v1/models"): (200, {"data": [{"id": "m"}]})}
@@ -262,7 +262,7 @@ async def test_the_startup_probe_sets_the_limit_for_every_node_on_that_endpoint(
 
 @pytest.mark.asyncio
 async def test_pool_probe_all_applies_what_it_finds_to_every_node(monkeypatch):
-    cfg = cfg_with(monkeypatch)
+    cfg = cfg_with(monkeypatch, OPENAI_BASE_URL=MAIN)
     pool = pool_from(cfg, {"edge": {"base_url": EDGE}})
     routes = {("GET", "/props"): (200, {"default_generation_settings": {"n_ctx": 4096}, "total_slots": 3})}
     for name in ("edge", "default"):
@@ -276,9 +276,10 @@ async def test_pool_probe_all_applies_what_it_finds_to_every_node(monkeypatch):
 async def test_settle_probes_every_node_but_the_lead_because_a_window_belongs_to_a_node(monkeypatch):
     """視窗是節點的事實（同一個伺服器上不同模型的視窗可以不同），所以不再「每個伺服器只問一個節點」：
     lead 以外的每個節點各問一次；lead 自己由呼叫端探測。伺服器共有的資訊（槽位數、並發上限）照舊共用。"""
-    cfg = cfg_with(monkeypatch)
+    cfg = cfg_with(monkeypatch, OPENAI_BASE_URL=MAIN)
     pool = pool_from(cfg, {"e1": {"base_url": EDGE}, "e2": {"base_url": EDGE, "model": "other"},
-                           "side": {"base_url": cfg.base_url, "model": "small"}})
+                           "side": {"base_url": cfg.base_url, "model": "small"}},
+                     routing={"lead": "default"})
     asked: list[str] = []
     props = {"default_generation_settings": {"n_ctx": 4096}, "total_slots": 3}
 
@@ -397,6 +398,7 @@ def build_app(tmp_path, monkeypatch, **env: str):
     for key in ("AGENT_MODEL_PROFILE", "OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL", "AGENT_ENGINE",
                 "AGENT_CLASSIFIER_MODEL", "AGENT_MAX_CONCURRENT_MODEL_CALLS", "AGENT_CONTEXT_TOKENS"):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("OPENAI_BASE_URL", EDGE)
     for key, val in env.items():
         monkeypatch.setenv(key, val)
     monkeypatch.setattr("penna.cli.app.load_env", lambda: LoadedEnv([], set()))

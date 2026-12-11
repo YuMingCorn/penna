@@ -596,6 +596,35 @@ def save_local_node(path: Path, name: str, node_dict: dict[str, Any]) -> bool:
     return _write_local_json(path, _mutate)
 
 
+def remove_local_node(path: Path, name: str) -> bool:
+    """從 `models.nodes` 移除指定節點（允許移除最後一個節點或名為 default 的節點）；同時清掉指向它的 routing 與 fallback_order。"""
+    if not path.is_file():
+        return False
+    target = name.strip()
+    removed = False
+
+    def _mutate(data: dict[str, Any]) -> bool:
+        nonlocal removed
+        models = data.get("models")
+        if not isinstance(models, dict):
+            return False
+        nodes = models.get("nodes")
+        if not isinstance(nodes, dict) or target not in nodes:
+            return False
+        del nodes[target]
+        removed = True
+        routing = models.get("routing")
+        if isinstance(routing, dict):
+            for role, val in list(routing.items()):
+                if str(val or "").strip() == target:
+                    routing[role] = ""
+        fb = models.get("fallback_order")
+        if isinstance(fb, list):
+            models["fallback_order"] = [n for n in fb if str(n or "").strip() != target]
+        return True
+    return _write_local_json(path, _mutate) and removed
+
+
 def save_local_routing(path: Path, role: str, node_name: str) -> bool:
     def _mutate(data: dict[str, Any]) -> bool:
         _dict_block(_dict_block(data, "models"), "routing")[role.strip()] = node_name.strip()

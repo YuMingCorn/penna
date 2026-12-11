@@ -70,7 +70,7 @@ async def _run(tmp_path, mode: str):
     work.mkdir(exist_ok=True)
     outside = tmp_path / "outside.txt"
     outside.write_text("secret", encoding="utf-8")
-    lead = FakeModel(call("Agent", {"description": "r", "prompt": "讀 outside.txt", "permission_mode": "plan"}, "a1"),
+    lead = FakeModel(call("Agent", {"description": "r", "prompt": "讀 outside.txt", "permission_mode": "plan", "background": False}, "a1"),
                      text("done"))
     sub = FakeModel(call("Read", {"file_path": str(outside)}, "r1"), text("無法讀取"))
     ctx = make_agent(work, RoutedModel(lead, sub), mode=mode, session=Session.create(work))

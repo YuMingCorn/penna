@@ -35,9 +35,10 @@ from ..config.defaults import int_constant
 from ..utils.humanize import format_duration
 from . import keymap as _keymap
 from .history import mask_command_secrets
-from .keymap import (ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON, STEER_NOW_KEY, add_ignore_alt_chords,
-                     add_prompt_bindings, caret_point, caret_window, delete_selection, focus_window, hidden_field,
-                     install_vt_parser_guard, menu_open, set_unhandled_key_hook, strip_continuation)
+from .keymap import (ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON, SCREEN_ACTION_SHORTCUTS, STEER_NOW_KEY,
+                     add_ignore_alt_chords, add_prompt_bindings, add_screen_action_bindings, caret_point, caret_window,
+                     delete_selection, focus_window, hidden_field, install_vt_parser_guard, menu_open,
+                     set_unhandled_key_hook, strip_continuation)
 from .term import (DECRQM_SYNC, ESU, SyncOutput, flag_cells, is_vt_output, parse_sync_reply, replay_text,
                    set_flag_cells, split_raw_lines, supports_sync, sync_override)
 from .theme import current_theme
@@ -92,6 +93,7 @@ SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("PgUp / PgDn", "捲動對話"), ("Ctrl+End", "回到底部"),
     ("Ctrl+X Ctrl+S", "中斷並送出排隊的訊息"), ("Ctrl+L", "重畫畫面"),
     ("Home / End", "行首 / 行尾"), ("Ctrl+A", "全選（Shift+方向鍵選取）"), ("Ctrl+W / Ctrl+U / Ctrl+K", "刪字 / 刪到行首 / 刪到行尾"),
+    *SCREEN_ACTION_SHORTCUTS,
 )
 _INTERRUPTIBLE = frozenset({Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER})   # 這些焦點下 Esc 會中斷請求
 # 貼上超過這麼多行或字，輸入框裡收合成一行「[貼上的文字 #N，共 L 行]」，送出時換回原文
@@ -583,6 +585,9 @@ class FullScreen:
         self.on_interrupt: Callable[[], bool] | None = None
         self.on_cycle_mode: Callable[[], str] | None = None
         self.on_toggle_expand: Callable[[], Any] | None = None
+        self.get_last_assistant_text: Callable[[], str | None] | None = None
+        self.on_background_agent: Callable[[], list[str]] | None = None
+        self._mouse_enabled = bool(mouse)
         self.waiting: Callable[[], tuple[list[str], list[str]]] = lambda: ([], [])
         self.take_back: Callable[[], str | None] = lambda: None
         self.is_idle: Callable[[], bool] = lambda: True
@@ -672,7 +677,7 @@ class FullScreen:
         root = FloatContainer(body, floats=[Float(xcursor=True, ycursor=True,
                                                   content=CompletionsMenu(max_height=8, scroll_offset=1))])
         self.app = Application(layout=Layout(root, focused_element=self.input_area), key_bindings=self._bindings(),
-                               full_screen=True, mouse_support=mouse, input=input,
+                               full_screen=True, mouse_support=Condition(lambda: self._mouse_enabled), input=input,
                                output=self.sync if self.sync is not None else output)
         renderer_reset = self.app.renderer.reset
 
@@ -874,7 +879,12 @@ class FullScreen:
         started = tools[-1].started if tools and tools[-1].started is not None else state.request_started
         elapsed = fmt_elapsed(now - (started if started is not None else now))
         tail = ""
-        tiers = (f" ({elapsed} · {INTERRUPT_HINT})", f" ({elapsed})") if self.focus() in _INTERRUPTIBLE else (f" ({elapsed})",)
+        is_retry = "重試連線" in activity.label
+        cancel_hint = "按 Esc 取消" if is_retry else INTERRUPT_HINT
+        if self.focus() in _INTERRUPTIBLE:
+            tiers = (f" ({elapsed} · {cancel_hint})",) if is_retry else (f" ({elapsed} · {cancel_hint})", f" ({elapsed})")
+        else:
+            tiers = (f" ({elapsed})",)
         for tail in tiers:
             if get_cwidth(head) + get_cwidth(label) + get_cwidth(tail) <= width:
                 break
@@ -1235,16 +1245,77 @@ class FullScreen:
         self._status_cache = (now, self._writes, frags)
         return frags
 
-    def _status_fragments(self) -> Fragments:
-        if self._status_fn is None:
-            self._status_drawn = []
+    @property
+    def select_mode(self) -> bool:
+        return not self._mouse_enabled
+
+    def toggle_select_mode(self) -> bool:
+        """F2：切換終端機原生選取模式（關閉/重新開啟滑鼠擷取）。回傳目前是否處於選取模式。"""
+        self._mouse_enabled = not self._mouse_enabled
+        mouse_filter = Condition(lambda: self._mouse_enabled)
+        self.app.mouse_support = mouse_filter
+        self.app.renderer.mouse_support = mouse_filter
+        if self._mouse_enabled:
+            self.app.output.enable_mouse_support()
+            self.app.renderer._mouse_support_enabled = True
+            self.notice = "已恢復滑鼠捲動模式（按 F2 切換原生選取）"
+        else:
+            self.app.output.disable_mouse_support()
+            self.app.renderer._mouse_support_enabled = False
+            self.notice = "已切換為原生選取模式：可用滑鼠拖曳複製文字（再按 F2 恢復滾輪捲動）"
+        self.app.output.flush()
+        self.invalidate_status()
+        self.app.invalidate()
+        return not self._mouse_enabled
+
+    def copy_last_response(self) -> bool:
+        """F3：複製目前對話最後一則助理回覆到系統剪貼簿（失敗時退回 OSC 52）。"""
+        from .clipboard import copy_text
+
+        text = self.get_last_assistant_text() if self.get_last_assistant_text is not None else None
+        if not text:
+            self.notice = "目前對話還沒有可複製的助理回覆"
+            self.app.invalidate()
+            return False
+        ok, info = copy_text(text, stream=self.app.output)
+        if ok:
+            self.notice = f"已複製最後一則助理回覆（{len(text):,} 字，{info}）"
+        else:
+            self.notice = f"複製失敗：{info}"
+        self.app.invalidate()
+        return ok
+
+    def _background_foreground_agents(self) -> list[str]:
+        """F4 / Ctrl+B（空白輸入框）：將目前前景執行中的子代理轉入背景執行。"""
+        if self.on_background_agent is None:
+            self.notice = "目前沒有執行中的前景子代理"
+            self.app.invalidate()
             return []
+        promoted = list(self.on_background_agent() or ())
+        if promoted:
+            from rich.text import Text
+
+            ids = "、".join(promoted)
+            self.notice = f"已將前景子代理轉為背景：{ids}（↓ 開啟面板檢視）"
+            self.console.print(Text(f"· 已將前景子代理轉為背景：{ids}", style="cyan"), soft_wrap=True)
+        else:
+            self.notice = "目前沒有執行中的前景子代理"
+        self.invalidate_status()
+        self.app.invalidate()
+        return promoted
+
+    def _status_fragments(self) -> Fragments:
+        prefix: Fragments = [("bold bg:#78350f fg:#fef08a", " [選取模式 F2] "), ("", " ")] if not self._mouse_enabled else []
+        if self._status_fn is None:
+            self._status_drawn = prefix
+            return prefix
         at, seen, frags = self._status_cache
         age = time.monotonic() - at
         if age >= STATUS_TTL_S and (seen != self._writes or age >= STATUS_IDLE_S):
             frags = self._compute_status()
-        self._status_drawn = frags
-        return frags
+        out = [*prefix, *frags] if prefix else frags
+        self._status_drawn = out
+        return out
 
     def _bindings(self) -> KeyBindings:
         kb = KeyBindings()
@@ -1420,6 +1491,16 @@ class FullScreen:
 
         in_panel = composing & Condition(lambda: self._agent_sel is not None)
         empty_box = Condition(lambda: not self.input_area.text)
+
+        add_screen_action_bindings(
+            kb,
+            on_toggle_select_mode=lambda event: self.toggle_select_mode(),
+            on_copy_last=lambda event: self.copy_last_response(),
+            on_background_agent=lambda event: self._background_foreground_agents(),
+            filter=~paneling,
+            can_background=Condition(lambda: self._request_running),
+            empty_input=empty_box,
+        )
 
         @kb.add("down", filter=composing & empty_box & ~in_panel & Condition(lambda: bool(self._selectable())))
         def _enter_panel(event):

@@ -308,14 +308,17 @@ def test_headers_come_from_frontmatter_and_unknown_types_are_listed_without_one(
     assert plain.name == "plain" and plain.description == "" and plain.type is None       # 沒有 frontmatter：名字用檔名
 
 
-def test_only_the_first_30_lines_of_each_file_are_read(mem):
+def test_long_frontmatter_over_30_lines_parses_while_extreme_headers_stay_bounded(mem):
     inside = ["---", "name: early", "description: found", "type: user", "---"] + ["body"] * 100
     (mem.root / "early.md").write_text("\n".join(inside), encoding="utf-8")
-    late = ["---", "name: late"] + [f"pad{i}: x" for i in range(40)] + ["description: too far", "type: user", "---", "body"]
-    (mem.root / "late.md").write_text("\n".join(late), encoding="utf-8")
+    over_30 = ["---", "name: over30"] + [f"pad{i}: x" for i in range(40)] + ["description: still parsed", "type: user", "---", "body"]
+    (mem.root / "over30.md").write_text("\n".join(over_30), encoding="utf-8")
+    too_long = ["---", "name: huge"] + [f"pad{i}: x" for i in range(250)] + ["description: beyond cap", "type: user", "---", "body"]
+    (mem.root / "huge.md").write_text("\n".join(too_long), encoding="utf-8")
     found = {h.rel: h for h in mem.headers()}
     assert (found["early.md"].name, found["early.md"].type) == ("early", "user")
-    assert found["late.md"].name == "late" and found["late.md"].description == "" and found["late.md"].type is None   # 結尾不在前 30 行
+    assert (found["over30.md"].name, found["over30.md"].description, found["over30.md"].type) == ("over30", "still parsed", "user")
+    assert found["huge.md"].name == "huge" and found["huge.md"].description == "" and found["huge.md"].type is None
 
 
 def test_a_huge_file_costs_a_header_read_not_a_full_read(mem, monkeypatch):

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import itertools
-from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping
+import time
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import MISSING, Field, dataclass, field, fields, replace
 from enum import Enum
 from functools import partial
@@ -25,7 +27,7 @@ from ..context.prompt import mode_blocks, static_system_blocks
 from ..context.session import Session
 from ..model.client import ModelClient
 from ..model.dialect import WindowFact
-from ..model.pool import ModelPool
+from ..model.pool import ModelPool, NoModelConfiguredError
 from ..permission.checkpoint import CheckpointManager
 from ..permission.engine import CheckScope, PermissionEngine
 from ..permission.modes import never_asks
@@ -138,6 +140,149 @@ async def run_all_closers(closers: Iterable[Callable[[], Awaitable[None]]], time
         raise _most_urgent_failure(failures)
 
 
+@dataclass(frozen=True)
+class BackgroundPermissionDecision:
+    allow: bool
+    message: str = ""
+    remember: bool = False
+
+
+@dataclass
+class BackgroundPermissionRequest:
+    request_id: str
+    agent_name: str
+    tool_name: str
+    args: dict[str, Any]
+    reason: str
+    tool_call_id: str = ""
+    suggestion: tuple[str, ...] = ()
+    persist: bool = False
+    source: str = ""
+    created_at: float = field(default_factory=time.time)
+    _future: asyncio.Future[BackgroundPermissionDecision] | None = field(default=None, repr=False, compare=False)
+
+
+class BackgroundPermissionQueue:
+    """Queue for ask-gated permission requests originating from background subagents.
+
+    When an interactive UI handler is attached via `set_handler`, background subagents
+    enqueue a `BackgroundPermissionRequest` and await an `asyncio.Future` decision.
+    When no handler is attached (headless/-p mode or non-interactive tests), `request()`
+    returns `None` so the executor falls back cleanly to non-interactive denial.
+    """
+
+    def __init__(self) -> None:
+        self._ids = itertools.count(1)
+        self._handler: Callable[[BackgroundPermissionRequest], Any] | None = None
+        self._pending: dict[str, BackgroundPermissionRequest] = {}
+
+    @property
+    def has_handler(self) -> bool:
+        return self._handler is not None
+
+    def set_handler(self, handler: Callable[[BackgroundPermissionRequest], Any] | None) -> None:
+        self._handler = handler
+        if handler is None:
+            self.deny_all("互動介面已關閉，無法向使用者確認")
+
+    def pending(self) -> list[BackgroundPermissionRequest]:
+        return list(self._pending.values())
+
+    def pending_count(self) -> int:
+        return len(self._pending)
+
+    @staticmethod
+    def _coerce_decision(value: Any) -> BackgroundPermissionDecision | None:
+        if value is None:
+            return None
+        if isinstance(value, BackgroundPermissionDecision):
+            return value
+        if isinstance(value, bool):
+            return BackgroundPermissionDecision(allow=value)
+        if hasattr(value, "allow"):
+            return BackgroundPermissionDecision(
+                allow=bool(getattr(value, "allow")),
+                message=str(getattr(value, "message", "") or ""),
+                remember=bool(getattr(value, "remember", False)),
+            )
+        return BackgroundPermissionDecision(allow=bool(value))
+
+    def resolve(self, request_id: str, *, allow: bool, message: str = "", remember: bool = False) -> bool:
+        req = self._pending.get(request_id)
+        if req is None or req._future is None or req._future.done():
+            return False
+        req._future.set_result(BackgroundPermissionDecision(allow=allow, message=message, remember=remember))
+        return True
+
+    def deny_all(self, reason: str = "cancelled") -> int:
+        denied = 0
+        for req in list(self._pending.values()):
+            if req._future is not None and not req._future.done():
+                req._future.set_result(BackgroundPermissionDecision(allow=False, message=reason))
+                denied += 1
+        return denied
+
+    async def request(
+        self,
+        agent_name: str,
+        tool_name: str,
+        args: dict[str, Any],
+        reason: str,
+        *,
+        tool_call_id: str = "",
+        suggestion: Sequence[str] = (),
+        persist: bool = False,
+        source: str = "",
+    ) -> BackgroundPermissionDecision | None:
+        handler = self._handler
+        if handler is None:
+            return None
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[BackgroundPermissionDecision] = loop.create_future()
+        req_id = f"perm_{next(self._ids)}"
+        item = BackgroundPermissionRequest(
+            request_id=req_id,
+            agent_name=agent_name,
+            tool_name=tool_name,
+            args=dict(args),
+            reason=reason,
+            tool_call_id=tool_call_id,
+            suggestion=tuple(suggestion),
+            persist=persist,
+            source=source,
+            _future=fut,
+        )
+        self._pending[req_id] = item
+        handler_task: asyncio.Task[Any] | None = None
+        try:
+            outcome = handler(item)
+            if inspect.isawaitable(outcome):
+                async def _drive_handler() -> None:
+                    try:
+                        res = await outcome
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        if not fut.done():
+                            fut.set_result(BackgroundPermissionDecision(allow=False, message=f"{type(exc).__name__}: {exc}"))
+                        return
+                    decision = self._coerce_decision(res)
+                    if decision is not None and not fut.done():
+                        fut.set_result(decision)
+
+                handler_task = asyncio.create_task(_drive_handler())
+            else:
+                decision = self._coerce_decision(outcome)
+                if decision is not None and not fut.done():
+                    fut.set_result(decision)
+            return await fut
+        finally:
+            self._pending.pop(req_id, None)
+            if handler_task is not None and not handler_task.done():
+                handler_task.cancel()
+                await asyncio.gather(handler_task, return_exceptions=True)
+
+
 @dataclass(eq=False)
 class RuntimeServices:
     permissions: PermissionEngine = _policy(Inherit.INHERIT)
@@ -146,6 +291,7 @@ class RuntimeServices:
     jobs: JobManager = _policy(Inherit.INHERIT, default_factory=JobManager)
     background_tasks: BackgroundTaskRunner = _policy(Inherit.INHERIT, default_factory=BackgroundTaskRunner)
     agent_registry: AgentRegistry = _policy(Inherit.INHERIT, default_factory=AgentRegistry)
+    permission_queue: BackgroundPermissionQueue = _policy(Inherit.INHERIT, default_factory=BackgroundPermissionQueue)
     project: ProjectContext | None = _policy(Inherit.INHERIT, default=None)
     agent_defs: AgentDefs | None = _policy(Inherit.INHERIT, default=None)
     tasks: TaskStore | None = _policy(Inherit.INHERIT, default=None)
@@ -155,17 +301,54 @@ class RuntimeServices:
     mcp: MCPManager | None = _policy(Inherit.INHERIT, default=None)
     child_env: ChildEnv = _policy(Inherit.INHERIT, default_factory=ChildEnv)
     owner_ids: Iterator[int] = _policy(Inherit.INHERIT, default_factory=lambda: itertools.count(1), repr=False)
+    _foreground_promoters: dict[str, Callable[[], str | None]] = _policy(Inherit.INHERIT, default_factory=dict, repr=False)
+    _background_event_sink: Callable[[ev.Event], None] | None = _policy(Inherit.INHERIT, default=None, repr=False)
 
     @classmethod
-    def minimal(cls, workdir: Path, model: ModelClient, model_pool: ModelPool | None = None) -> RuntimeServices:
+    def minimal(cls, workdir: Path, model: ModelClient | None = None,
+                model_pool: ModelPool | None = None) -> RuntimeServices:
         child_env = ChildEnv()
+        pool = (model_pool if model_pool is not None
+                else ModelPool.single(model, child_env=child_env) if model is not None
+                else ModelPool(child_env=child_env))
         return cls(permissions=PermissionEngine(), hooks=HookDispatcher(workdir, child_env=child_env),
-                   model_pool=model_pool or ModelPool.single(model, child_env=child_env), child_env=child_env)
+                   model_pool=pool, child_env=child_env)
 
     def next_owner_id(self) -> int:
         return next(self.owner_ids)
 
+    def set_background_event_sink(self, sink: Callable[[ev.Event], None] | None) -> None:
+        self._background_event_sink = sink
+
+    def emit_background_event(self, event: ev.Event) -> None:
+        sink = self._background_event_sink
+        if sink is not None:
+            try:
+                sink(event)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def register_foreground_subagent(self, name: str, promote: Callable[[], str | None]) -> None:
+        self._foreground_promoters[name] = promote
+
+    def unregister_foreground_subagent(self, name: str) -> None:
+        self._foreground_promoters.pop(name, None)
+
+    def has_foreground_subagents(self) -> bool:
+        return bool(self._foreground_promoters)
+
+    def background_foreground_subagents(self) -> list[str]:
+        """Promote all currently running foreground subagents into BackgroundTaskRunner; returns new task IDs."""
+        promoted: list[str] = []
+        for name, promote in list(self._foreground_promoters.items()):
+            task_id = promote()
+            if task_id is not None:
+                promoted.append(task_id)
+                self._foreground_promoters.pop(name, None)
+        return promoted
+
     async def aclose(self, closer_timeout_s: float = 2.5) -> None:
+        self.permission_queue.deny_all("shutdown")
         await run_all_closers([
             self.jobs.shutdown,     # 最先：背景 shell 一定要收，後面的 closer 卡住也不能讓它餓死
             *([self.browser.close] if self.browser is not None else []),
@@ -177,8 +360,8 @@ class RuntimeServices:
 
 @dataclass(eq=False)
 class AgentScope:
-    workdir: Path = _policy(Inherit.INHERIT)
-    model: ModelClient = _policy(Inherit.DERIVE)
+    workdir: Path = _policy(Inherit.DERIVE)
+    model: ModelClient | None = _policy(Inherit.DERIVE)
     tools: ToolRegistry = _policy(Inherit.DERIVE)
     session: Session = _policy(Inherit.DERIVE)
     usage: UsageTracker = _policy(Inherit.DERIVE)
@@ -196,6 +379,8 @@ class AgentScope:
     steer_return: Callable[[list[str]], None] | None = _policy(Inherit.RESET, default=None)
     # 讀過或寫過的檔案當時的修改時間：跨回合、跨請求保留，Edit 才能發現「上一輪讀完之後檔案被別人改過」
     read_mtimes: dict[Path, float] = _policy(Inherit.DERIVE, default_factory=dict)
+    # 這個對話已經透過 memory_select 注入過的記憶 (scope, rel)：避免每輪重複貼進 session.messages（adopt_session 會清空）
+    injected_memories: set[tuple[str, str]] = _policy(Inherit.DERIVE, default_factory=set)
 
     @property
     def is_lead(self) -> bool:
@@ -205,13 +390,14 @@ class AgentScope:
 @dataclass(frozen=True)
 class ChildSpec:
     name: str
-    model: ModelClient
+    model: ModelClient | None
     tools: ToolRegistry
     session: Session
     mode: str
     max_turns: int
     system_prompt_extra: str = ""
     can_ask: bool = True
+    workdir: Path | None = None
 
 
 # 系統提示會顯示的 RunConfig 欄位：權限模式、回覆語言、助理類型。換了值就要重組系統提示（Agent.reconfigure）
@@ -226,6 +412,7 @@ CONFIG_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
 })
 
 SCOPE_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
+    "workdir": lambda parent, spec: spec.workdir if spec.workdir is not None else parent.scope.workdir,
     "model": lambda parent, spec: spec.model,
     "tools": lambda parent, spec: spec.tools,
     "session": lambda parent, spec: spec.session,
@@ -237,6 +424,7 @@ SCOPE_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
     "system_prompt_extra": lambda parent, spec: spec.system_prompt_extra,
     "ask_user": lambda parent, spec: parent.scope.ask_user if spec.can_ask else None,
     "read_mtimes": lambda parent, spec: {},   # 子 agent 沒看過上層讀到的內容，自己從頭記
+    "injected_memories": lambda parent, spec: set(),
 })
 
 D = TypeVar("D", bound="DataclassInstance")
@@ -294,7 +482,7 @@ class Agent:
     _session_open: bool = field(default=False, init=False, repr=False)
 
     @classmethod
-    def create(cls, workdir: Path, model: ModelClient, session: Session, *, config: RunConfig | None = None,
+    def create(cls, workdir: Path, model: ModelClient | None, session: Session, *, config: RunConfig | None = None,
                services: RuntimeServices | None = None, tools: ToolRegistry | None = None, name: str = "lead",
                ask_user: AskUserFn | None = None, steer: SteerFn | None = None,
                system_prompt_extra: str = "") -> Agent:
@@ -302,17 +490,45 @@ class Agent:
         cfg = config if config is not None else RunConfig()
         registry = tools if tools is not None else default_tools()
         apply_profile(registry, cfg.profile)
-        scope = AgentScope(workdir=root, model=model, tools=registry, session=session, usage=UsageTracker(name),
+        svc = services if services is not None else RuntimeServices.minimal(root, model)
+        resolved_model = model
+        if resolved_model is None and svc.model_pool.is_configured:
+            try:
+                resolved_model = svc.model_pool.for_role("lead")
+            except NoModelConfiguredError:
+                resolved_model = None
+        scope = AgentScope(workdir=root, model=resolved_model, tools=registry, session=session, usage=UsageTracker(name),
                            run=new_run_limits(cfg, 0), subagent_slots=asyncio.Semaphore(cfg.max_concurrent_subagents),
                            name=name, task_owner=name, system_prompt_extra=system_prompt_extra, ask_user=ask_user,
                            steer=steer)
-        agent = cls(cfg, services if services is not None else RuntimeServices.minimal(root, model), scope)
+        agent = cls(cfg, svc, scope)
         agent.adopt_session(session)
         return agent
+
+    @property
+    def lead_model(self) -> ModelClient | None:
+        """Return the bound model, or resolve lazily from model_pool when configured; None if unconfigured."""
+        if self.scope.model is not None:
+            return self.scope.model
+        pool = self.services.model_pool
+        if pool is not None and pool.is_configured:
+            role = "lead" if self.scope.is_lead else "subagent"
+            try:
+                return pool.for_role(role)
+            except NoModelConfiguredError:
+                return None
+        return None
+
+    def has_foreground_subagents(self) -> bool:
+        return self.services.has_foreground_subagents()
+
+    def background_foreground_subagents(self) -> list[str]:
+        return self.services.background_foreground_subagents()
 
     def adopt_session(self, session: Session) -> None:
         self.discard_sidecar("conversation changed")   # 換對話：背景摘要寫的是舊的那一段，記錄也寫進舊對話
         self.scope.session = session
+        self.scope.injected_memories.clear()
         self.refresh_system_prompt()   # 新的對話：訊息從頭開始，前綴快取本來就是空的，這時才換新的系統提示
         self.scope.usage.reset()
         if self.services.checkpoints is not None:
@@ -369,7 +585,7 @@ class Agent:
                           self.config.deny_asks)
 
     def window_tokens(self) -> int:
-        fact = getattr(self.scope.model, "window", None)
+        fact = getattr(self.lead_model, "window", None)
         return fact.tokens if isinstance(fact, WindowFact) else 0
 
     def start_request(self) -> None:
@@ -380,7 +596,7 @@ class Agent:
     def record_model_call(self, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0, *,
                           update_context: bool = True) -> None:
         """update_context=False：這次呼叫不是主對話的請求（背景摘要），不要拿它的 prompt 數去動上下文進度條。"""
-        model_name = getattr(self.scope.model, "name", "") or ""
+        model_name = getattr(self.lead_model, "name", "") or ""
         cost = estimate_cost_usd(model_name, prompt_tokens or 0, completion_tokens or 0, cached_tokens or 0)
         self.scope.usage.call(prompt_tokens, completion_tokens, cached_tokens, cost_usd=cost,
                               update_context=update_context)
@@ -441,7 +657,8 @@ class Agent:
 
     def spawn_child(self, name: str, *, model: ModelClient | None = None, tools: ToolRegistry | None = None,
                     exclude_tools: Collection[str] = (), session: Session | None = None, mode: str | None = None,
-                    max_turns: int | None = None, system_prompt_extra: str = "", can_ask: bool = True) -> Agent:
+                    max_turns: int | None = None, system_prompt_extra: str = "", can_ask: bool = True,
+                    workdir: Path | None = None) -> Agent:
         if tools is None:
             if exclude_tools:
                 tools = ToolRegistry().add(*(t for t in self.scope.tools.tools.values() if t.name not in exclude_tools))
@@ -452,7 +669,8 @@ class Agent:
                          session=session if session is not None else child_session(self.scope.session, name),
                          mode=mode if mode is not None else self.config.mode,
                          max_turns=max_turns if max_turns is not None else self.config.max_turns,
-                         system_prompt_extra=system_prompt_extra, can_ask=can_ask)
+                         system_prompt_extra=system_prompt_extra, can_ask=can_ask,
+                         workdir=Path(workdir).resolve() if workdir is not None else None)
         return Agent(config=derive(RunConfig, self.config, CONFIG_DERIVATIONS, self, spec), services=self.services,
                      scope=derive(AgentScope, self.scope, SCOPE_DERIVATIONS, self, spec))
 

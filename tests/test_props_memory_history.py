@@ -220,7 +220,8 @@ def hand_written_index(draw: st.DrawFn) -> tuple[list[Topic], list[tuple[str, st
     for t in topics:
         style = draw(st.one_of(st.none(), st.sampled_from(sorted(LINK_STYLES))))
         if style is not None:
-            rows.append(("either" if style == "lowercase" else "keep", LINK_STYLES[style](t.rel)))
+            kind = "either" if style in ("lowercase", "encoded") else "keep"
+            rows.append((kind, LINK_STYLES[style](t.rel)))
     order = draw(st.permutations(range(len(rows))))
     return topics, [rows[i] for i in order], draw(st.sampled_from(["\n", "\r\n"]))
 
@@ -259,7 +260,7 @@ def check_hand_written_lines_survive_and_dead_ones_go(folder: Path, topics: list
 @example(parts=([], [("keep", "- [up](../outside.md)")], "\n"))
 @example(parts=([], [("dead", "- [d](deleted%20file.md#sec)")], "\n"))
 @example(parts=([], [("keep", "- [absolute](/etc/hosts.md)"), ("dead", "- [d](gone_one.md) — old note")], "\r\n"))
-@example(parts=([Topic("feedback_a b.md", "a", "")], [("keep", "- [mine](feedback_a%20b.md) — my own words")], "\n"))
+@example(parts=([Topic("feedback_a b.md", "a", "")], [("either", "- [mine](feedback_a%20b.md) — my own words")], "\n"))
 @example(parts=([Topic("feedback_Ab.md", "a", "")], [("either", "- [mine](feedback_ab.md)")], "\n"))
 @given(parts=hand_written_index())
 def test_sync_keeps_hand_written_lines_drops_dead_ones_and_keeps_the_line_endings(scope, parts):
@@ -436,15 +437,24 @@ def check_after_the_first_memory_that_is_not_whole_every_later_one_is_listed_by_
     for m in re.finditer(r'<memory [^>]*>\n(.*?)\n</memory>', text, re.S):
         inline[int(re.match(r"\[(\d+)\] ", m.group(1)).group(1))] = m.group(1)
     outside = re.sub(r"<memory .*?</memory>", "", text, flags=re.S)
+    omitted_match = re.search(r"另有 (\d+) 則記憶省略", outside)
+    omitted_count = int(omitted_match.group(1)) if omitted_match else 0
     status = []
+    omitted_seen = 0
     for i in order:
         listed_by_path = str(store.root / by_number[i].rel) in outside
-        assert (i in inline) != listed_by_path, (i, text)                    # shown or listed, never both or neither
-        status.append("path" if listed_by_path else "whole" if inline[i] == bodies[i] else "cut")
+        if i in inline:
+            assert not listed_by_path, (i, text)
+            status.append("whole" if inline[i] == bodies[i] else "cut")
+        elif listed_by_path:
+            status.append("path")
+        else:
+            omitted_seen += 1
+            status.append("omitted")
+    assert omitted_seen == omitted_count, (omitted_seen, omitted_count, text)
     first_partial = next((k for k, s in enumerate(status) if s != "whole"), len(status))
-    assert all(s == "path" for s in status[first_partial + 1:]), (cap, sizes, order, status)
-    budgeted = text[:text.rfind("</memory>") + len("</memory>")] + "\n</selected-memories>"
-    assert len(budgeted) <= cap, (cap, len(budgeted))
+    assert all(s in ("path", "omitted") for s in status[first_partial + 1:]), (cap, sizes, order, status)
+    assert len(text) <= cap, (cap, len(text))
 
 
 @every_scope

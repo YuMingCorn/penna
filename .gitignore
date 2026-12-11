@@ -38,5 +38,7 @@ temp/
 # internal reports, design notes and bench data (not published)
 internal/
 
-# 版本紀錄只留在本機（scripts/bump_version.py 仍會寫入）
-CHANGELOG.md
+# study 原始上游快照與中繼切塊（保留 manifest.json 與腳本進版控）
+study/raw/*.jsonl
+study/raw/chunks/
+study/ledgers/checkpoints/

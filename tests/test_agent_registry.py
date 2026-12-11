@@ -19,7 +19,7 @@ def _now() -> float:
 
 @pytest.mark.asyncio
 async def test_foreground_subagent_goes_from_running_with_activity_to_done_with_child_tokens(tmp_path):
-    lead = FakeModel([*call("Agent", {"description": "look", "prompt": "read a.txt"}, "a1"), usage(1000, 50)],
+    lead = FakeModel([*call("Agent", {"description": "look", "prompt": "read a.txt", "background": False}, "a1"), usage(1000, 50)],
                      [*text("done"), usage(1200, 30)])
     ctx = _agent(tmp_path, lead, _sub_script())
     reg = ctx.services.agent_registry
@@ -99,7 +99,7 @@ def test_stop_calls_handle_only_while_running():
 
 @pytest.mark.asyncio
 async def test_a_subagent_is_shown_by_its_type_not_its_internal_id(tmp_path):
-    lead = FakeModel([*call("Agent", {"description": "look", "prompt": "read a.txt"}, "a1"), usage(1000, 50)],
+    lead = FakeModel([*call("Agent", {"description": "look", "prompt": "read a.txt", "background": False}, "a1"), usage(1000, 50)],
                      [*text("done"), usage(1200, 30)])
     ctx = _agent(tmp_path, lead, _sub_script())
     from penna.runtime.loop import query
@@ -114,7 +114,7 @@ async def test_plain_mode_names_the_agent_type_at_spawn_and_at_finish(tmp_path):
     import io
     from rich.console import Console
     from penna.cli.render import Renderer
-    lead = FakeModel([*call("Agent", {"description": "look", "prompt": "read a.txt"}, "a1"), usage(1000, 50)],
+    lead = FakeModel([*call("Agent", {"description": "look", "prompt": "read a.txt", "background": False}, "a1"), usage(1000, 50)],
                      [*text("done"), usage(1200, 30)])
     ctx = _agent(tmp_path, lead, _sub_script())
     out = io.StringIO()

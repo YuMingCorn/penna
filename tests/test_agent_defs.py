@@ -140,7 +140,7 @@ async def test_subagent_type_gives_the_child_the_definition_prompt_and_only_the_
     write_agent(proj, "reviewer", desc="reviews diffs", body="Review like a hawk.",
                 extra="tools: Read, Grep, Glob\ndisallowedTools: Grep\n")
     defs = load_agent_defs(work, home)
-    model = FakeModel(call("Agent", {"description": "rev", "prompt": "look", "subagent_type": "reviewer"}),
+    model = FakeModel(call("Agent", {"description": "rev", "prompt": "look", "subagent_type": "reviewer", "background": False}),
                       text("found nothing"), text("lead done"))
     ctx = agent_setup(tmp_path, model, defs)
     events = await run_all(ctx)
@@ -172,7 +172,7 @@ def test_the_agent_tool_lists_named_agents_and_is_unchanged_without_any(dirs):
 async def test_without_subagent_type_the_child_is_the_general_subagent_with_all_tools(tmp_path, dirs):
     work, home, proj, _ = dirs
     write_agent(proj, "reviewer", extra="tools: Read\n")
-    model = FakeModel(call("Agent", {"description": "d", "prompt": "p"}), text("ok"), text("done"))
+    model = FakeModel(call("Agent", {"description": "d", "prompt": "p", "background": False}), text("ok"), text("done"))
     ctx = agent_setup(tmp_path, model, load_agent_defs(work, home))
     await run_all(ctx)
     assert {"Read", "Write", "Bash"} <= tool_names(model.tools[1])
@@ -204,7 +204,7 @@ async def test_unknown_tool_names_in_a_definition_are_reported_in_the_note_and_a
 
     async def ask(q):
         return None
-    model = FakeModel(call("Agent", {"description": "d", "prompt": "p", "subagent_type": "reader"}),
+    model = FakeModel(call("Agent", {"description": "d", "prompt": "p", "subagent_type": "reader", "background": False}),
                       text("ok"), text("done"))
     ctx = agent_setup(tmp_path, model, load_agent_defs(work, home), ask_user=ask)
     await run_all(ctx)
@@ -235,7 +235,7 @@ def test_permission_mode_from_the_file_and_from_the_call_the_stricter_wins_and_n
 async def test_a_plan_mode_in_the_definition_makes_the_child_read_only(tmp_path, dirs):
     work, home, proj, _ = dirs
     write_agent(proj, "planner", extra="permissionMode: plan\n")
-    model = FakeModel(call("Agent", {"description": "d", "prompt": "寫檔", "subagent_type": "planner"}),
+    model = FakeModel(call("Agent", {"description": "d", "prompt": "寫檔", "subagent_type": "planner", "background": False}),
                       call("Write", {"file_path": "x.txt", "content": "x"}, "s1"), text("被擋"), text("ok"))
     ctx = agent_setup(tmp_path, model, load_agent_defs(work, home))
     await run_all(ctx)
@@ -261,7 +261,8 @@ async def test_the_definition_model_picks_the_node_unless_the_call_names_one(tmp
                                                                               runs_on, note):
     work, home, proj, _ = dirs
     write_agent(proj, "w", extra=f"model: {model_field}\n" if model_field else "")
-    args = {"description": "d", "prompt": "p", "subagent_type": "w", **({"node": node_arg} if node_arg else {})}
+    args = {"description": "d", "prompt": "p", "subagent_type": "w", "background": False,
+            **({"node": node_arg} if node_arg else {})}
     main, edge = FakeModel(call("Agent", args), text("lead done")), FakeModel()
     models = {"main": main, "edge": edge}
     models[runs_on].turns.insert(0 if runs_on == "edge" else 1, text("child report"))
@@ -278,7 +279,7 @@ async def test_max_turns_in_the_definition_caps_the_child(tmp_path, dirs):
     (tmp_path / "a.txt").write_text("a", encoding="utf-8")
     write_agent(proj, "short", extra="maxTurns: 2\n")
     read = call("Read", {"file_path": str(tmp_path / "a.txt")})
-    model = FakeModel(call("Agent", {"description": "d", "prompt": "p", "subagent_type": "short"}),
+    model = FakeModel(call("Agent", {"description": "d", "prompt": "p", "subagent_type": "short", "background": False}),
                       read, call("Read", {"file_path": str(tmp_path / "a.txt")}, "c2"),
                       call("Read", {"file_path": str(tmp_path / "a.txt")}, "c3"), text("lead done"))
     ctx = agent_setup(tmp_path, model, load_agent_defs(work, home))
@@ -320,7 +321,7 @@ def record_hooks(ctx, **matchers):
 async def test_start_fires_before_the_child_runs_and_stop_after_with_the_named_agent_type(tmp_path, dirs):
     work, home, proj, _ = dirs
     write_agent(proj, "reviewer", desc="reviews diffs")
-    model = FakeModel(call("Agent", {"description": "check it", "prompt": "look at x", "subagent_type": "reviewer"}),
+    model = FakeModel(call("Agent", {"description": "check it", "prompt": "look at x", "subagent_type": "reviewer", "background": False}),
                       text("found nothing"), text("lead done"))
     ctx = agent_setup(tmp_path, model, load_agent_defs(work, home))
     seen: list[tuple[str, dict, int]] = []
@@ -340,8 +341,8 @@ async def test_start_fires_before_the_child_runs_and_stop_after_with_the_named_a
 async def test_the_hook_matcher_matches_agent_type_and_an_unnamed_subagent_is_general(tmp_path, dirs):
     work, home, proj, _ = dirs
     write_agent(proj, "reviewer")
-    model = FakeModel(call("Agent", {"description": "a", "prompt": "p"}),
-                      call("Agent", {"description": "b", "prompt": "q", "subagent_type": "reviewer"}, "c2"),
+    model = FakeModel(call("Agent", {"description": "a", "prompt": "p", "background": False}),
+                      call("Agent", {"description": "b", "prompt": "q", "subagent_type": "reviewer", "background": False}, "c2"),
                       text("child 1"), text("child 2"), text("lead done"))
     ctx = agent_setup(tmp_path, model, load_agent_defs(work, home))
     only_reviewer, only_general, others = [], [], []
@@ -356,7 +357,7 @@ async def test_the_hook_matcher_matches_agent_type_and_an_unnamed_subagent_is_ge
 @pytest.mark.asyncio
 async def test_a_failing_start_hook_does_not_stop_the_subagent_and_shows_up_as_a_hook_event(tmp_path, dirs):
     work, home, proj, _ = dirs
-    model = FakeModel(call("Agent", {"description": "a", "prompt": "p"}), text("child ok"), text("lead done"))
+    model = FakeModel(call("Agent", {"description": "a", "prompt": "p", "background": False}), text("child ok"), text("lead done"))
     ctx = agent_setup(tmp_path, model, load_agent_defs(work, home))
     ctx.services.hooks.add("subagent_start", lambda p: 1 / 0, name="boom")
     events = await run_all(ctx)

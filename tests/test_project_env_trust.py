@@ -15,6 +15,7 @@ from penna.permission.checkpoint import CheckpointManager
 from penna.permission.trust import Trust
 
 DENIED_SAMPLE = ("AGENT_WORKDIR", "AGENT_MODE", "AGENT_TRUST", "PENNA_HOME", "PENNA_SHELL", "PENNA_BROWSER_PATH",
+                 "PENNA_MEMORY_PATH_OVERRIDE", "PENNA_DISABLE_AUTO_MEMORY",
                  "GIT_CONFIG_COUNT", "GIT_SSH_COMMAND", "BASH_ENV", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES",
                  "PYTHONPATH", "PYTHONSTARTUP", "NODE_OPTIONS", "XDG_CONFIG_HOME", "RUBYOPT", "RIPGREP_CONFIG_PATH",
                  "NPM_CONFIG_SCRIPT_SHELL", "npm_config_script_shell")

@@ -115,10 +115,10 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("READ_MAX_OUTPUT", 30_000, 1_000, 10_000_000, "read", "Read 一次回傳的字元上限"),
     _c("MAX_IMAGE_BYTES", 5 * MB, KB, 100 * MB, "read", "Read 可附加的圖片檔案大小上限（位元組）"),
     # Model network, retries, circuit breaker
-    _c("MODEL_REQUEST_TIMEOUT_S", 600.0, 1.0, 86_400.0, "model", "模型請求的整體逾時（秒，OpenAI 相容節點）；節點自己設定時以節點為準", True),
+    _c("MODEL_REQUEST_TIMEOUT_S", 60.0, 1.0, 86_400.0, "model", "模型請求的讀取／首字節逾時（秒）；節點自己設定時以節點為準", True),
     _c("MODEL_CONNECT_TIMEOUT_S", 10.0, 0.1, 600.0, "model", "連線模型伺服器的逾時（秒）", True),
     _c("MODEL_TRANSIENT_RETRIES", 2, 0, 20, "model", "暫時性錯誤（5xx、連線中斷）的重試次數"),
-    _c("MODEL_CONNECT_RETRY_BUDGET_S", 45.0, 0.0, 3600.0, "model", "連線不上模型伺服器（ConnectError、ConnectTimeout）時，以加倍的等待秒數重試，總共最多等這麼久（秒）"),
+    _c("MODEL_CONNECT_RETRY_BUDGET_S", 15.0, 0.0, 3600.0, "model", "連線不上模型伺服器（ConnectError、ConnectTimeout）時，以加倍的等待秒數重試，總共最多等這麼久（秒）"),
     _c("MODEL_STREAM_RETRIES", 2, 0, 20, "model", "串流中斷後在同一節點重試的次數", True),
     _c("MODEL_RETRY_BACKOFF_S", 0.5, 0.0, 600.0, "model", "串流重試的起始等待秒數（之後每次加倍）"),
     _c("MODEL_BREAKER_FAILURES", 2, 1, 100, "model", "節點連續幾次連線失敗後暫停使用"),

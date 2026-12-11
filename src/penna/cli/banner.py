@@ -50,32 +50,45 @@ def _tips_line(encoding: str | None) -> Text:
     return tips
 
 
-def welcome(*, encoding: str | None = "utf-8", version: str, model: str, base_url: str, context_tokens: int,
-            workdir: str, mode: str, shell: str = "", session_id: str, resumed_messages: int = 0,
-            context_source: str = "") -> Panel:
+UNCONFIGURED_MODEL_LABEL = "未設定（輸入 /model 新增節點）"
+
+
+def welcome(*, encoding: str | None = "utf-8", version: str, model: str = "", base_url: str = "",
+            context_tokens: int = 0, workdir: str, mode: str, shell: str = "", session_id: str,
+            resumed_messages: int = 0, context_source: str = "",
+            model_configured: bool | None = None) -> Panel:
     # 框裡的符號（✻ 與 ·）也要降級：cp950 / ascii 終端機印不出 ✻，
     # 不處理的話 console.print 會直接 UnicodeEncodeError，整個啟動畫面崩掉。
     t = current_theme()
     border = t.accent
+    configured = bool((model or "").strip() or (base_url or "").strip()) if model_configured is None else bool(model_configured)
     head = Text()
     head.append(safe(encoding, "✻ "), style=f"bold {t.highlight_fg}")
     head.append("Welcome to ", style="bold")
     head.append_text(_brand_text("penna"))
     head.append(f"  v{version}", style="#94a3b8")
 
-    ctx_val = Text()
-    ctx_val.append(f"{_fmt_tokens(context_tokens)} tokens", style=t.highlight_fg)
-    if context_source:
-        ctx_val.append(f"（{context_source}）", style="dim")
+    if configured and context_tokens > 0:
+        ctx_val = Text()
+        ctx_val.append(f"{_fmt_tokens(context_tokens)} tokens", style=t.highlight_fg)
+        if context_source:
+            ctx_val.append(f"（{context_source}）", style="dim")
+    else:
+        ctx_val = Text("—", style="dim")
 
     sess_val = Text(session_id, style="#cbd5e1")
     if resumed_messages:
         sess_val.append(f"（接續，{resumed_messages} 則訊息）", style="#f472b6")
 
+    model_val = (Text(model or "(自動偵測)", style="bold") if configured
+                 else Text(UNCONFIGURED_MODEL_LABEL, style="yellow"))
+    service_val = (Text(mask_url_password(base_url), style="#94a3b8") if configured and base_url
+                   else Text("—", style="dim"))
+
     rows: list[tuple[str, str | Text]] = [
-        ("模型", Text(model, style="bold")),
+        ("模型", model_val),
         ("Shell", Text(shell, style=t.highlight_fg) if shell else ""),
-        ("服務", Text(mask_url_password(base_url), style="#94a3b8")),
+        ("服務", service_val),
         ("上下文", ctx_val),
         ("工作目錄", Text(workdir, style=t.secondary)),
         ("權限模式", Text(mode, style=_MODE_STYLES.get(mode, f"bold {border}"))),

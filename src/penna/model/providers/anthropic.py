@@ -24,7 +24,7 @@ import httpx
 
 from ...runtime.events import Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart, Usage
 from ...utils.json_text import loads_untrusted
-from ..client import ModelHTTPError, repair_tool_json
+from ..client import ModelHTTPError, RetryCallback, RetryStatus, emit_retry_status, repair_tool_json
 from ..sampling import Sampling
 from .base import ProviderModel, content_text, system_text
 
@@ -606,17 +606,23 @@ class AnthropicModel(ProviderModel):
             del body["thinking"]    # 手動思考模式不能讓進行中的回合少了開頭的思考區塊，這一次改成不開思考
         return removed
 
-    async def _open_stream(self, body: dict[str, Any], path: str = "messages") -> httpx.Response:
+    async def _open_stream(self, body: dict[str, Any], path: str = "messages", *,
+                           on_retry: RetryCallback | None = None) -> httpx.Response:
         overloaded = 0
         stripped = False
+        retry_fallback = on_retry or self.on_retry
         while True:
             try:
-                return await super()._open_stream(body, path)
+                return await super()._open_stream(body, path, on_retry=on_retry)
             except ModelHTTPError as exc:
                 text = str(exc).lower()
                 if exc.status_code == 529 and overloaded < len(_OVERLOAD_BACKOFF):
-                    await asyncio.sleep(_OVERLOAD_BACKOFF[overloaded])
+                    wait = _OVERLOAD_BACKOFF[overloaded]
                     overloaded += 1
+                    emit_retry_status(RetryStatus(
+                        attempt=overloaded, max_attempts=len(_OVERLOAD_BACKOFF), wait_s=wait, reason="HTTP 529",
+                    ), fallback=retry_fallback)
+                    await asyncio.sleep(wait)
                     continue
                 if (exc.status_code == 400 and not stripped and any(k in text for k in _THINKING_MISMATCH)
                         and (n := self._strip_stale_thinking(body))):

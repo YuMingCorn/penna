@@ -517,7 +517,7 @@ async def test_a_foreground_subagent_reaches_the_same_callback(tmp_path):
 
     color = {"header": "顏色", "question": "用什麼顏色？",
              "options": [{"label": "藍", "description": "冷色"}, {"label": "紅", "description": "暖色"}]}
-    lead = FakeModel(call("Agent", {"description": "選色", "prompt": "選一個顏色"}, "a1"), text("子 agent 說完了"))
+    lead = FakeModel(call("Agent", {"description": "選色", "prompt": "選一個顏色", "background": False}, "a1"), text("子 agent 說完了"))
     sub = FakeModel(ask_call(color, id_="sq"), text("使用者要藍色"))
     ctx, session = make(tmp_path, RoutedModel(lead, sub), ask_user=reply, subagents=True)
 
@@ -560,7 +560,7 @@ async def test_a_foreground_subagent_that_can_ask_is_told_to_ask_only_what_the_u
     async def reply(q):
         return None
 
-    lead = FakeModel(call("Agent", {"description": "選色", "prompt": "選一個顏色"}, "a1"), text("好"))
+    lead = FakeModel(call("Agent", {"description": "選色", "prompt": "選一個顏色", "background": False}, "a1"), text("好"))
     sub = FakeModel(text("選好了"))
     ctx, session = make(tmp_path, RoutedModel(lead, sub), ask_user=reply, subagents=True)
 

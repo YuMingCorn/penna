@@ -420,8 +420,8 @@ def _tool_names(tools: list[dict]) -> set[str]:
 @pytest.mark.asyncio
 async def test_agent_recursion_depth_0_1_2_blocked_at_max_depth(tmp_path):
     model = FakeModel(
-        call("Agent", {"description": "mid", "prompt": "任務 A"}),          # lead（depth 0）
-        call("Agent", {"description": "leaf", "prompt": "任務 B"}, "s1"),   # sub1（depth 1）
+        call("Agent", {"description": "mid", "prompt": "任務 A", "background": False}),          # lead（depth 0）
+        call("Agent", {"description": "leaf", "prompt": "任務 B", "background": False}, "s1"),   # sub1（depth 1）
         text("leaf report"),                                               # sub1.sub2（depth 2）
         text("mid report"),                                                # sub1
         text("final"))                                                     # lead
@@ -459,7 +459,7 @@ def test_child_permission_mode_only_tightens():
 
 @pytest.mark.asyncio
 async def test_agent_permission_mode_override_makes_child_read_only(tmp_path):
-    model = FakeModel(call("Agent", {"description": "w", "prompt": "寫檔", "permission_mode": "plan"}),
+    model = FakeModel(call("Agent", {"description": "w", "prompt": "寫檔", "permission_mode": "plan", "background": False}),
                       call("Write", {"file_path": "x.txt", "content": "x"}, "s1"), text("被擋"), text("ok"))
     ctx, s = make(tmp_path, model, subagents=True)
     asked: list = []
@@ -476,9 +476,9 @@ async def test_agent_permission_mode_override_makes_child_read_only(tmp_path):
 
 @pytest.mark.asyncio
 async def test_agent_permission_mode_cannot_escalate_and_rejects_unknown(tmp_path):
-    model = FakeModel(call("Agent", {"description": "w", "prompt": "寫檔", "permission_mode": "bypassPermissions"}),
+    model = FakeModel(call("Agent", {"description": "w", "prompt": "寫檔", "permission_mode": "bypassPermissions", "background": False}),
                       call("Write", {"file_path": "x.txt", "content": "x"}, "s1"), text("被擋"),
-                      call("Agent", {"description": "w", "prompt": "p", "permission_mode": "godmode"}, "c2"),
+                      call("Agent", {"description": "w", "prompt": "p", "permission_mode": "godmode", "background": False}, "c2"),
                       text("ok"))
     ctx, s = make(tmp_path, model, mode="plan", subagents=True)
     events = await collect(query("x", ctx))
@@ -590,7 +590,7 @@ async def test_runner_reassign_moves_unfinished_and_undelivered_tasks():
 @pytest.mark.asyncio
 async def test_grandchild_background_report_reaches_lead_after_child_ends(tmp_path):
     gate = asyncio.Event()
-    lead = FakeModel(call("Agent", {"description": "mid", "prompt": "任務A"}), text("等結果"), text("收到"))
+    lead = FakeModel(call("Agent", {"description": "mid", "prompt": "任務A", "background": False}), text("等結果"), text("收到"))
     mid = FakeModel(call("Agent", {"description": "leaf", "prompt": "任務B", "background": True}, "s1"),
                     text("mid done"))
     leaf = FakeModel(text("leaf report"))
@@ -615,7 +615,7 @@ async def test_grandchild_background_report_reaches_lead_after_child_ends(tmp_pa
 @pytest.mark.asyncio
 async def test_background_chain_hands_reports_up_past_ended_parents(tmp_path):
     g_b, g_c = asyncio.Event(), asyncio.Event()
-    lead = FakeModel(call("Agent", {"description": "a", "prompt": "任務A"}), text("等"), text("收到"))
+    lead = FakeModel(call("Agent", {"description": "a", "prompt": "任務A", "background": False}), text("等"), text("收到"))
     a = FakeModel(call("Agent", {"description": "b", "prompt": "任務B", "background": True}, "a1"), text("a done"))
     b = FakeModel(call("Agent", {"description": "c", "prompt": "任務C", "background": True}, "b1"), text("b done"))
     c = FakeModel(text("c report"))
@@ -639,7 +639,7 @@ async def test_background_chain_hands_reports_up_past_ended_parents(tmp_path):
 
 @pytest.mark.asyncio
 async def test_two_same_named_agents_keep_separate_task_queues(tmp_path):
-    model = FakeModel(call("Agent", {"description": "x", "prompt": "y"}), text("sub report"), text("ok"))
+    model = FakeModel(call("Agent", {"description": "x", "prompt": "y", "background": False}), text("sub report"), text("ok"))
     ctx, s = make(tmp_path, model, subagents=True)
     runner = ctx.services.background_tasks = BackgroundTaskRunner()
     mate = ctx.spawn_child("sub1")                 # 另一個子 agent 也叫 sub1，和 lead 第一個子 agent 同名
@@ -895,7 +895,7 @@ def test_model_pool_gives_every_node_its_own_repetition_config():
 
     settings = Settings(nodes={"gpu": {"base_url": "127.0.0.1:9"}, "blank": {}})
     cfg = SimpleNamespace(max_concurrent_model_calls=2, temperature=0.0, base_url="http://127.0.0.1:8/v1",
-                          model="m", api_key="local", context_tokens=0)
+                          base_url_explicit=True, model="m", api_key="local", context_tokens=0)
     loaded = ModelPool.from_settings(settings, cfg, repetition_config=rc)
     assert set(loaded.models) == {"gpu", "default"} and loaded.models["gpu"].repetition_config.max_repeats == 7
 
@@ -911,6 +911,7 @@ async def test_config_set_repetition_reaches_every_pool_node(config_work):
 
 
 def test_build_passes_repetition_config_to_pool_and_separate_classifier(config_work, monkeypatch):
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8080/v1")
     monkeypatch.setenv("AGENT_REPETITION_MAX_REPEATS", "9")
     monkeypatch.setenv("AGENT_CLASSIFIER_MODEL", "clf-model")
     console = Console(file=io.StringIO(), force_terminal=False, width=200)

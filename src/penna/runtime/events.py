@@ -350,6 +350,17 @@ class WorkspaceRewound(Event):
 
 
 @dataclass(kw_only=True)
+class ModelRetry(Event):
+    """模型連線或串流重試中的即時進度通知（attempt 是第幾次重試，delay_s 是等待秒數）。"""
+    attempt: int
+    max_attempts: int | None = None
+    delay_s: float = 0.0
+    reason: str = ""
+    node: str = ""
+    role: str = ""
+
+
+@dataclass(kw_only=True)
 class StreamRestart(Event):
     """模型串流中途斷線，模型池要重新送出同一個請求（attempt 是第幾次重試，node 是接手的節點）：
     之前收到的這次回覆（文字、思考、工具呼叫）全部作廢，消費端要丟掉已經累積的部分。"""

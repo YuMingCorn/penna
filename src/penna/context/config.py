@@ -23,7 +23,7 @@ from ..utils.redact import redact_secrets
 if TYPE_CHECKING:
     from .compact import CompactionConfig
 
-DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
+DEFAULT_BASE_URL = ""
 _URL_PASSWORD = re.compile(r"(://[^/:@\s]*:)[^/\s]*@")
 
 
@@ -427,6 +427,7 @@ _MIN_PARTIALLY_SHOWN_KEY_CHARS = 16
 
 PROJECT_ENV_DENIED_NAMES = frozenset({
     "AGENT_TRUST", "AGENT_WORKDIR", "AGENT_MODE", "PENNA_HOME", "PENNA_SHELL", "PENNA_BROWSER_PATH",
+    "PENNA_MEMORY_PATH_OVERRIDE", "PENNA_DISABLE_AUTO_MEMORY",
     "BASH_ENV", "ENV", "PROMPT_COMMAND", "PS4", "SHELLOPTS", "BASHOPTS", "ZDOTDIR",
     "NODE_OPTIONS", "NODE_PATH", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB",
     "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "RIPGREP_CONFIG_PATH",
@@ -661,10 +662,12 @@ class Config:
     context_explicit: bool = False
     endpoint_fields_above_env: frozenset[str] = frozenset()
     endpoint_ranks: dict[str, float] = field(default_factory=dict, compare=False)   # base_url／model／api_key 生效值的來源順位（config.sources.RANK 的尺度）；模型池用它和 models.nodes.default 比高低
+    endpoint_sources: dict[str, str] = field(default_factory=dict, compare=False)   # base_url／api_key／model／provider 的有效來源名稱（default/flag/env/user/...）
     provider: str = LOCAL_PROVIDER      # AGENT_PROVIDER 的原值（小寫）；是不是合法的 provider 由 model.pool 檢查
     base_url_explicit: bool = False     # OPENAI_BASE_URL 有設；雲端 provider 不採用它，只用來在啟動時說明它被略過
     base_url_from_flag: bool = False    # 位址來自 --base-url 旗標：雲端 provider 只認這個（settings 存的位址多半是本機服務）
     provider_from_settings: bool = False   # provider 來自 settings（/config set provider）而不是 AGENT_PROVIDER
+    provider_explicit: bool = field(default=False, compare=False)  # AGENT_PROVIDER 在環境變數或 .env 有設（即使首次同步進 settings.json）
     restrict_project: bool = False    # 專案尚未受信任：/config 重新讀設定檔時也要拿掉專案的風險項目
     source_inputs: Any = field(default=None, repr=False)    # 啟動時的來源快照（.env 檔、真實環境變數、旗標；只含設定用的名稱），/config 用它重新解析來源
     resolved_values: dict[str, Any] = field(default_factory=dict, repr=False)    # 設定檔目前生效的值（設定鍵 → 值），/config reload 用它判斷哪些鍵被檔案改過
@@ -692,7 +695,10 @@ class Config:
                           base_url.effective, *base_url.shadowed, *(c for c, _why in base_url.rejected))),
                       base_url_from_flag=base_url.source == "flag",
                       provider_from_settings=_written_in_settings(resolved["provider"]),
+                      provider_explicit=any(c.source in ENV_SOURCES for c in (
+                          resolved["provider"].effective, *resolved["provider"].shadowed)),
                       endpoint_ranks={k: effective_rank(resolved[k]) for k in ("base_url", "api_key", "model")},
+                      endpoint_sources={k: resolved[k].source for k in ("base_url", "api_key", "model", "provider")},
                       endpoint_fields_above_env=frozenset(k for k in ("base_url", "api_key", "model")
                                                           if resolved[k].source == "flag" or _written_in_settings(resolved[k])))
         cfg = cls(**values)

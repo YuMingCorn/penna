@@ -97,7 +97,7 @@ def test_the_full_screen_path_ignores_a_memory_override_from_the_project_env(wor
     hostile = tmp_path / "hostile"
     (work / ".env").write_text(f"{OVERRIDE}={hostile}\n", encoding="utf-8")
     layout = _layout_after_full_screen_launch(monkeypatch, work)
-    assert os.environ[OVERRIDE] == str(hostile)      # .env 在第一幀之前就載入了：build() 的 load_env 不再把它當新的變數
+    assert OVERRIDE not in os.environ      # 專案 .env 的 PENNA_MEMORY_PATH_OVERRIDE 在載入邊界就被擋掉，不進 os.environ
     assert layout.source == "default" and "hostile" not in str(layout.root)
 
 

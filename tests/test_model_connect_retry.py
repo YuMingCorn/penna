@@ -35,15 +35,15 @@ async def test_connection_errors_are_retried_with_capped_backoff_until_the_serve
 
     def handler(request: httpx.Request) -> httpx.Response:
         attempts.append(1)
-        if len(attempts) <= 6:
+        if len(attempts) <= 5:
             raise error("down", request=request)
         return ok.handle_request(request)
 
     model = _model(httpx.MockTransport(handler))
     resp = await model._open_stream({"model": "m", "stream": True})
     await resp.aclose()
-    assert len(attempts) == 7
-    assert sleeps == [0.5, 1.0, 2.0, 4.0, 8.0, 8.0]        # doubling, capped at 8 s
+    assert len(attempts) == 6
+    assert sleeps == [0.5, 1.0, 2.0, 4.0, 4.0]        # doubling, capped at 4 s within 15 s budget
 
 
 @pytest.mark.asyncio
@@ -54,7 +54,8 @@ async def test_connection_retries_stop_after_the_total_budget(sleeps):
     model = _model(httpx.MockTransport(handler))
     with pytest.raises(httpx.ConnectError):
         await model._open_stream({"model": "m", "stream": True})
-    assert 35 <= sum(sleeps) <= 45
+    assert sleeps == [0.5, 1.0, 2.0, 4.0, 4.0]
+    assert 10.0 <= sum(sleeps) <= 15.0
 
 
 @pytest.mark.asyncio

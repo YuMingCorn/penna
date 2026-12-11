@@ -221,7 +221,7 @@ async def test_a_subagents_background_jobs_are_stopped_when_it_finishes(tmp_path
         if answered(messages):
             return text("done")
         if "[lead]" in prompt:
-            return call("Agent", {"description": "bg job", "prompt": "[sub] start a server"})
+            return call("Agent", {"description": "bg job", "prompt": "[sub] start a server", "background": False})
         return call("Bash", {"command": f'"{sys.executable}" "{sleeper}"', "run_in_background": True})
 
     agent = make_agent(tmp_path, Brain(decide), mode="bypassPermissions")
@@ -338,7 +338,7 @@ async def test_cancelling_the_request_stops_a_running_subagents_background_jobs(
     async def decide(messages: list[dict[str, Any]]) -> list[ev.Event]:
         prompt = first_user(messages)
         if "[lead]" in prompt:
-            return call("Agent", {"description": "server", "prompt": "[sub] start a server, then wait"})
+            return call("Agent", {"description": "server", "prompt": "[sub] start a server, then wait", "background": False})
         if answered(messages):
             return call("Hang", {}, "h1")   # 背景工作已經開始：子 agent 卡在這裡，直到請求被取消
         return call("Bash", {"command": f'"{sys.executable}" "{sleeper}"', "run_in_background": True})
@@ -446,7 +446,7 @@ async def test_a_subagent_that_uses_up_the_shared_budget_stops_the_whole_tree(tm
         if "[lead]" in first_user(messages):
             if answered(messages):
                 return text("lead keeps going") + usage(10)
-            return call("Agent", {"description": "spender", "prompt": "[sub] spend"}) + usage(100)
+            return call("Agent", {"description": "spender", "prompt": "[sub] spend", "background": False}) + usage(100)
         return call("Probe", {"i": len(messages)}, "s") + usage(400)   # 子 agent 每一輪用掉 400
 
     agent = make_agent(tmp_path, Brain(decide), tools=[probe_tool(Peak(), 0)], token_budget=1000)

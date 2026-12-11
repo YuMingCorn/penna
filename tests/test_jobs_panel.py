@@ -1,0 +1,185 @@
+"""背景任務與監控串流檢視面板（JobsPanel）行為測試。"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from penna.cli.jobs_panel import JobSnapshot, JobsPanel
+
+from .helpers.screen import Harness, until
+
+
+def _text(frags) -> str:
+    return "".join(t for _, t in frags)
+
+
+def _sample_jobs() -> list[JobSnapshot]:
+    return [
+        JobSnapshot(
+            job_id="bg_1",
+            kind="monitor",
+            command="tail -f server.log",
+            description="監看錯誤日誌",
+            running=True,
+            elapsed_s=65.0,
+            output="\n".join(f"log line {i}" for i in range(1, 31)),
+            events=12,
+        ),
+        JobSnapshot(
+            job_id="bg_2",
+            kind="shell",
+            command="pytest tests/",
+            running=False,
+            exit_code=0,
+            elapsed_s=14.2,
+            output="10 passed in 1.2s",
+        ),
+        JobSnapshot(
+            job_id="bg_3",
+            kind="shell",
+            command="npm run build",
+            running=False,
+            exit_code=2,
+            elapsed_s=3.5,
+            output="ERR: build failed",
+        ),
+    ]
+
+
+def test_empty_jobs_panel_renders_cleanly_and_closes_on_escape_or_q():
+    panel = JobsPanel(lambda: [])
+    rendered = _text(panel.render(100, 24))
+    assert "背景任務與監控" in rendered
+    assert "目前沒有背景任務" in rendered
+
+    panel.insert("q")
+    assert panel.closed is True
+
+    panel2 = JobsPanel(lambda: [])
+    panel2.handle("escape")
+    assert panel2.closed is True
+
+
+def test_renders_running_and_finished_jobs_and_monitors_and_switches_output_tail():
+    panel = JobsPanel(_sample_jobs)
+    rendered = _text(panel.render(120, 24))
+    assert "bg_1" in rendered
+    assert "Monitor" in rendered
+    assert "執行中" in rendered
+    assert "監看錯誤日誌" in rendered
+    assert "bg_2" in rendered
+    assert "Shell" in rendered
+    assert "已結束 (0)" in rendered
+    assert "bg_3" in rendered
+    assert "已結束 (2)" in rendered
+    # 預設跟著尾端顯示最後幾行輸出
+    assert "log line 30" in rendered
+
+    # 切換到 bg_2，下方詳情顯示 bg_2 的輸出
+    panel.handle("down")
+    rendered2 = _text(panel.render(120, 24))
+    assert "10 passed in 1.2s" in rendered2
+    assert "bg_2" in rendered2
+
+
+def test_output_tail_scrolling_with_pageup_and_detail_focus():
+    panel = JobsPanel(_sample_jobs)
+    initial = _text(panel.render(100, 20))
+    assert "log line 30" in initial
+    assert "log line 1\n" not in initial
+
+    # 在清單焦點也能直接用 PgUp 往上捲動輸出
+    panel.handle("pageup")
+    panel.handle("pageup")
+    scrolled = _text(panel.render(100, 20))
+    assert "log line 1" in scrolled
+
+    # Tab 切到輸出焦點後，Home/End 與 ↑/↓ 都能捲動輸出
+    panel.handle("tab")
+    assert panel.focus_area == "detail"
+    panel.handle("end")
+    at_end = _text(panel.render(100, 20))
+    assert "log line 30" in at_end
+    panel.handle("home")
+    at_top = _text(panel.render(100, 20))
+    assert "log line 1" in at_top
+
+
+def test_refresh_key_and_periodic_refresh_update_live_output():
+    now = [100.0]
+    state = [
+        JobSnapshot(job_id="bg_1", kind="shell", command="watch", running=True, elapsed_s=1.0, output="line A"),
+    ]
+    panel = JobsPanel(lambda: list(state), refresh_interval_s=1.0, clock=lambda: now[0])
+    assert "line A" in _text(panel.render(100, 20))
+
+    # 新輸出進來，按 r 立即更新
+    state[0] = JobSnapshot(job_id="bg_1", kind="shell", command="watch", running=True, elapsed_s=2.0, output="line A\nline B")
+    panel.insert("r")
+    assert "line B" in _text(panel.render(100, 20))
+
+    # 經過 refresh_interval_s 後，render() 自動更新
+    state[0] = JobSnapshot(job_id="bg_1", kind="shell", command="watch", running=True, elapsed_s=5.0, output="line A\nline B\nline C")
+    now[0] += 1.5
+    assert "line C" in _text(panel.render(100, 20))
+
+
+def test_kill_running_job_requires_confirmation_and_n_cancels():
+    killed: list[str] = []
+    jobs = _sample_jobs()
+
+    def kill(job_id: str) -> tuple[bool, str]:
+        killed.append(job_id)
+        for i, j in enumerate(jobs):
+            if j.job_id == job_id:
+                jobs[i] = JobSnapshot(
+                    job_id=j.job_id, kind=j.kind, command=j.command, description=j.description,
+                    running=False, exit_code=-15, elapsed_s=j.elapsed_s, output=j.output,
+                )
+        return True, f"已中止 {job_id}"
+
+    panel = JobsPanel(lambda: list(jobs), kill)
+
+    # 先按 x 進入確認，按 n 取消，不關閉面板也不中止任務
+    panel.insert("x")
+    assert panel.confirm_kill == "bg_1"
+    assert not panel.closed
+    panel.insert("n")
+    assert panel.confirm_kill is None
+    assert not panel.closed
+    assert killed == []
+
+    # 再按 d 進入確認，按 y 確認中止
+    panel.insert("d")
+    assert panel.confirm_kill == "bg_1"
+    panel.insert("y")
+    assert killed == ["bg_1"]
+    assert not panel.closed
+    assert panel.selected_job() is not None and panel.selected_job().running is False
+
+    # 對已結束的任務按 x：不觸發確認也不呼叫 kill
+    panel.insert("x")
+    assert panel.confirm_kill is None
+    assert killed == ["bg_1"]
+    assert panel.message is not None and "已經結束" in panel.message[1]
+
+
+@pytest.mark.asyncio
+async def test_fullscreen_n_cancels_jobs_panel_kill_confirmation(tmp_path):
+    killed: list[str] = []
+    panel = JobsPanel(_sample_jobs, lambda jid: (killed.append(jid), True)[1])
+
+    async with Harness(tmp_path) as h:
+        task = asyncio.create_task(h.screen.open_panel(panel))
+        await until(lambda: h.screen.panel is panel)
+        h.keys("x")
+        await until(lambda: panel.confirm_kill == "bg_1")
+        h.keys("n")
+        await until(lambda: panel.confirm_kill is None)
+        assert not panel.closed
+        assert killed == []
+        h.keys("q")
+        await task
+        assert panel.closed is True

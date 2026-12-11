@@ -58,11 +58,17 @@ def test_a_first_generation_lists_every_setting_model_field_and_constant():
     assert set(data["constants"]) == set(CONSTANTS)
     assert data["constants"]["READ_MAX_OUTPUT"] == 30_000 and data["constants"]["COMPACT_IMAGE_TOKEN_ESTIMATE"] == 1_024
     assert set(data["model"]) == {"name", "base_url", "provider", "context_tokens"}      # never a key
-    assert data["model"]["base_url"] == DEFAULT_BASE_URL
+    assert data["model"]["base_url"] == ""
+    assert data["model"]["name"] == ""
     for stays_out in ("api_key", "permission_mode", "worktrees", "trace_dir", "repetition_guard"):
         assert stays_out not in data["config"] and stays_out not in data["model"]
     assert data["permissions"] == {"allow": [], "ask": [], "deny": []}
-    assert data["models"] == {"nodes": {}, "routing": {}, "sampling": {}, "fallback_order": []}
+    assert data["models"] == {
+        "nodes": {},
+        "routing": {"lead": "", "subagent": "", "classifier": "", "compact": ""},
+        "sampling": {},
+        "fallback_order": [],
+    }
     assert (data["hooks"], data["mcpServers"], data["postEditChecks"], data["skillPaths"],
             data["autoMemoryDirectory"]) == ({}, {}, [], [], "")
     assert set(baseline.generated) == {s.id for s in SLOTS} and baseline.explicit == set()
@@ -538,7 +544,7 @@ def test_a_user_file_that_predates_the_baseline_keeps_every_value_as_the_users(t
     work, home = tmp_path / "work", tmp_path / "home"
     folder = home / ".penna"
     folder.mkdir(parents=True)
-    write_user(folder, {"model": {"context_tokens": 256_000, "base_url": DEFAULT_BASE_URL}, "config": {"max_turns": 100}})
+    write_user(folder, {"model": {"context_tokens": 256_000, "base_url": "http://127.0.0.1:8080/v1"}, "config": {"max_turns": 100}})
     before = load_settings(work, home)
     assert before.generated == frozenset()                          # no baseline: nothing is a Generated Default
     report = sync_user_file(folder)

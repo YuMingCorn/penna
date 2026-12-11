@@ -20,6 +20,7 @@ from ..context.compact import (MessageTokenMemo, clear_old_tool_outputs, collect
 from ..context.compact import CompactionConfig, SummaryCut, precompute_instruction, recovery_header, tool_names_used
 from ..context.precompute import (USER_MESSAGES_REBUILT_NOTE, Sidecar, SidecarState, carry_forward, parse_user_messages,
                                   prefix_hash, run_shards, snapshot_boundary, text_hash)
+from ..model.pool import NoModelConfiguredError
 from ..runtime import events as ev
 from ..runtime.executor import _workdir_relative_path
 from ..runtime.hooks import HookOrigin
@@ -119,14 +120,27 @@ def _contains_text(messages: list[dict[str, Any]], text: str) -> bool:
 def _compact_model(agent: Agent) -> Any:
     """The model that writes Summaries: the pool's compact role with failover, traced under the session."""
     pool = agent.services.model_pool
-    model = pool.failover(pool.for_role("compact"), role="compact") if pool is not None else agent.scope.model
+    if pool is not None:
+        model = pool.failover(pool.for_role("compact"), role="compact")
+    elif agent.scope.model is not None:
+        model = agent.scope.model
+    else:
+        raise NoModelConfiguredError(role="compact")
     return traced(model, agent.scope.session, "compact", agent.scope.name)
 
 
 def _shares_server(agent: Agent) -> bool:
     """The compact model runs on the main model's server, so a request that repeats the main prefix hits its cache."""
     pool = agent.services.model_pool
-    return pool is None or pool.shares_server(pool.for_role("compact"), agent.scope.model)
+    if pool is None:
+        return True
+    lead = agent.lead_model
+    if lead is None:
+        return False
+    try:
+        return pool.shares_server(pool.for_role("compact"), lead)
+    except NoModelConfiguredError:
+        return False
 
 
 def _rebased(agent: Agent, tokens: Tokens) -> int:
@@ -252,7 +266,10 @@ def _start_sidecar(agent: Agent, cfg: CompactionConfig, system: str, before: int
     if snapshot <= 0:
         return []
     main, schemas = agent.main_request()
-    compact_model = _compact_model(agent)
+    try:
+        compact_model = _compact_model(agent)
+    except NoModelConfiguredError:
+        return []
     shares = _shares_server(agent)
     previous = parse_user_messages(view[:snapshot])
     sidecar = Sidecar(snapshot, prefix_hash(view, snapshot), text_hash(agent.system_prompt_without_mode()),
@@ -483,8 +500,16 @@ class LLMSummarizer:
         clear_old_tool_outputs(msgs, 0 if reason == "overflow" else cfg.keep_tool_results, _output_path_for(agent),
                                protect=())
         detail = ""
-        compact_model = _compact_model(agent)
         overflow = reason == "overflow"
+        try:
+            compact_model = _compact_model(agent)
+        except NoModelConfiguredError as e:
+            session.log("summary_failed", agent=name, error=redact(f"{type(e).__name__}: {e}"))
+            tokens.low_yield_clears = 0
+            done = _unchanged(agent, tokens, cfg, before, shown_before, "summary")
+            done.detail = str(e)
+            yield done
+            return
         if overflow:   # 原本的內容放不進上下文：過長的訊息先截成頭尾，尾段才放得進較小的預算
             msgs = [shorten_message(m) for m in msgs]
         tail: list[dict[str, Any]] = []

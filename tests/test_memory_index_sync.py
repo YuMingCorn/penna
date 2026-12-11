@@ -22,11 +22,13 @@ def test_existing_lines_are_kept_and_not_duplicated(tmp_path):
     mem = store_at(tmp_path / "m")
     write_md(mem.root / "a.md", name="A", description="first", type="user")
     write_md(mem.root / "b.md", name="B", description="second", type="user")
-    (mem.root / "MEMORY.md").write_text("# my notes\n- [Alpha, hand written](a.md) — my own hook\n", encoding="utf-8")
+    (mem.root / "MEMORY.md").write_text(
+        "# my notes\n- [Alpha, stale](a.md) — old hook\n- hand note without link\n", encoding="utf-8"
+    )
     sync_index(mem)
     sync_index(mem)
     lines = (mem.root / "MEMORY.md").read_text(encoding="utf-8").splitlines()
-    assert lines == ["# my notes", "- [Alpha, hand written](a.md) — my own hook", "- [B](b.md) — second"]
+    assert lines == ["# my notes", "- [A](a.md) — first", "- hand note without link", "- [B](b.md) — second"]
 
 
 def test_a_file_without_a_trailing_newline_ends_with_one_after_the_sync(tmp_path):
@@ -62,7 +64,7 @@ def test_a_root_index_line_that_links_a_subfolder_file_counts_as_listed(tmp_path
     write_md(mem.root / "team" / "t.md", name="T", description="d", type="user")
     (mem.root / "MEMORY.md").write_text("- [t](team/t.md) — x\n", encoding="utf-8")
     sync_index(mem)
-    assert (mem.root / "MEMORY.md").read_text(encoding="utf-8") == "- [t](team/t.md) — x\n"
+    assert (mem.root / "MEMORY.md").read_text(encoding="utf-8") == "- [T](team/t.md) — d\n"
 
 
 def test_nothing_happens_when_the_folder_is_missing(tmp_path):
@@ -103,7 +105,9 @@ def test_encoded_anchored_and_angle_bracket_links_count_as_listed_and_are_kept(t
     hand = "- [Enc](other%20file.md) — hand\n- [anch](a.md#sec) — mine\n- [ang](<b c.md>) — angle\n"
     (mem.root / "MEMORY.md").write_text(hand, encoding="utf-8")
     sync_index(mem)
-    assert (mem.root / "MEMORY.md").read_text(encoding="utf-8") == hand
+    assert (mem.root / "MEMORY.md").read_text(encoding="utf-8") == (
+        "- [other file](other%20file.md) — d\n- [anch](a.md#sec) — mine\n- [ang](<b c.md>) — angle\n"
+    )
 
 
 def test_links_that_leave_the_memory_folder_are_never_removed(tmp_path):
