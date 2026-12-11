@@ -29,10 +29,17 @@
 - 收緊 `plan` 模式為零副作用唯讀邊界，將 `plan` 檢查移至 `auto_allow` 之前，阻擋 `TaskCreate`、`TaskUpdate`、`KillShell`、`Browser` 導航以及 `Agent` 的 `stop` 與強制 `worktree` 隔離。
 - 專案層 `prompt` 型 hook、專案層 Skill 與專案 `skillPaths` 納入工作區信任閘門，未信任前不載入。
 - 移除 `/monitor` 斜線指令別名（統一使用 `/jobs` 檢視背景作業與 Monitor 串流）並淘汰獨立的 `ModelAddPanel`（`/model add` 改直接複用 `NodeForm`）。
+- 退場 `Ctrl+Enter`、`Alt+S`、`Ctrl+X Ctrl+S` 與執行期 `steer_signal` 硬切轉向，統一改以執行中按 `Enter` 排入單一回合邊界佇列並以 `Esc` 立即中斷；還原 `Ctrl+A` 為標準 Readline 行首（全選僅保留 `Ctrl+Shift+A`），並移除 `Esc` 清空輸入草稿的行為。
 
 ### 新增
 
 - 新增 [ADR 0009](docs/adr/0009-unix-tui-panel-interaction-contract.md)，統一全部 TUI 互動面板的 UNIX 鍵盤規約：所有文字與選擇列採兩段式 `Enter` 進出編輯、導覽模式支援 `j`/`k`/`g`/`G` 且左右鍵不誤改值、`Esc`/`q` 逐層返回、所有破壞性操作統一走 `y`/`n` 確認（`Enter` 絕不誤刪）。
+- 新增 [ADR 0010](docs/adr/0010-inline-turn-flow-and-single-queue-tui.md) 與 [TUI 互動規格書](docs/tui-interaction-spec.md)，確立主對話流行內互動契約並保留 ADR 0009 獨立管理面板：
+  - 權限確認前先顯示 `Edit`/`Write` 有限行數彩色 diff 與 `Bash` 完整指令及工作目錄，預設焦點落在 `1. [y] 允許`（搭配 0.5 秒防誤觸緩衝，永久允許永不預設）。
+  - 背景子代理 `Permission Queue` 在輸入框有草稿時不搶焦點，改於狀態列與分隔線顯示待核准徽章，輸入框清空自動展開或以 `Alt+A`／`/approve` 隨選開啟。
+  - 統一 `Rewind` 流程：閒置空白輸入框連按兩下 `Esc` 與互動式 `/rewind` 共用行內選單，支援同時回溯對話與檔案、只回溯對話或只還原檔案，寫入持久化 `rewind` WAL、建立自動安全還原點並將原提問回填輸入框。
+  - 新增行首 `!` 本機 Shell 捷徑（`shell_escape.py`），提示符變色、繞過 `Plan Mode` 與權限詢問、支援 `Esc` 中斷、密鑰遮罩、字數上限裁切與超長輸出落盤，並安全併入下一輪單一使用者訊息。
+  - 新增 `/select`、`/bg`、`/approve`、`/pager` 斜線指令，以及存活背景工作退出防護（第二次 `Ctrl+C`/`Ctrl+D` 與 `/exit` 行內確認）與重試活動列即時倒數。
 - `/jobs` 面板改稱「背景作業與監控」以對齊 `GLOSSARY.md`，並新增 `u` 鍵透過 `JobManager.detach_monitor` 僅解除掛載式 Monitor 而不中止底層背景 Shell 行程。
 
 - `Agent` 工具新增選用 `action` 參數（`spawn`、`status`、`stop`）以便查詢與中止背景子代理，並將 `isolation` 預設改為 `auto`（乾淨 git 樹自動建立 worktree、髒污樹發出警告不隱性分叉、非 git 目錄與 `plan` 模式略過）。
@@ -48,6 +55,7 @@
 - 單次模式 `-p` 預設以同步前景執行子代理，並在結束時明確中止與通報任何仍在執行的離線背景子代理。
 - `KillShell` 收到 `task_N` 背景子代理句柄時回報明確錯誤並引導改用 `Agent(action="stop", task_id=...)`。
 - 明文於 `bash_policy.py` 記錄詞法檢查邊界，非作業系統層沙箱。
+- 預設工具摺疊上限調整為 `RESULT_PREVIEW_LINES=3` 與 `DIFF_PREVIEW_LINES=12`，超過 `CARD_EXPANDED_LINES`（400 行）的輸出自動落盤至私有暫存檔並可透過 `/pager` 檢視；狀態列改採 80 欄四級裁切優先序，優先保底選取模式、待核准徽章、非預設權限模式與精簡 `ctx XX%`。
 
 ## 0.2.0, 2026-12-11
 
