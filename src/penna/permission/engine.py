@@ -1156,20 +1156,20 @@ class PermissionEngine:
         return not any(at.resolved(guarded).is_relative_to(root) for guarded in guarded_dirs)
 
     def _memory_decision(self, at: CheckScope, tool: Tool, args: dict) -> Decision | None:
-        is_delete_memory = tool.name == "DeleteMemory"
+        is_delete_memory = tool.name == "DeleteMemory" or (tool.name == "Write" and bool(args.get("delete")))
         if not self.memory_stores:
-            return Decision("deny", "自動記憶已關閉，無法使用 DeleteMemory", "memory") if is_delete_memory else None
+            return Decision("deny", "自動記憶已關閉，無法刪除記憶檔案", "memory") if is_delete_memory else None
         if (tool.kind not in ("read", "edit")
                 or not tool.path_arg or self._read_source(tool, args) is not None):
-            return Decision("deny", "DeleteMemory 只能刪除受信任記憶資料夾裡的主題檔", "memory") if is_delete_memory else None
+            return Decision("deny", "只能刪除受信任記憶資料夾裡的主題檔", "memory") if is_delete_memory else None
         raw = args.get(tool.path_arg)
         if not isinstance(raw, str) or not raw.strip():
-            return Decision("deny", "DeleteMemory 需要指定記憶檔案路徑", "memory") if is_delete_memory else None
+            return Decision("deny", "刪除記憶需要指定記憶檔案路徑", "memory") if is_delete_memory else None
         for store in self.memory_stores:
             if (decision := self._scope_memory_decision(at, tool, args, store, raw)) is not None:
                 return decision
         if is_delete_memory:
-            return Decision("deny", "DeleteMemory 只能刪除受信任記憶資料夾裡的主題檔", "memory")
+            return Decision("deny", "只能刪除受信任記憶資料夾裡的主題檔", "memory")
         return None
 
     def _scope_memory_decision(self, at: CheckScope, tool: Tool, args: dict, store: FileMemoryStore,
@@ -1190,7 +1190,7 @@ class PermissionEngine:
         except ValueError:
             return None
         is_hash_manifest = len(parts) == 1 and parts[0] == HASH_MANIFEST_NAME.lower()
-        if tool.name == "DeleteMemory":
+        if tool.name == "DeleteMemory" or (tool.name == "Write" and bool(args.get("delete"))):
             if not parts:
                 return Decision("deny", "不能刪除記憶資料夾本身", "memory")
             if is_hash_manifest:
@@ -1279,11 +1279,11 @@ class PermissionEngine:
             # 問使用者就是要使用者回答：不詢問的範圍不放行。呼叫時才拒絕，工具清單不變，前綴快取留著
             return Decision("deny", "dontAsk 模式不詢問使用者，所以拒絕這次提問（denied because the session is in "
                                     "dontAsk mode）：自己決定，或把問題寫在最後的回覆裡", "mode")
-        if tool.auto_allow:
-            return Decision("allow", "", "tool")
-        plan_ok = self._is_read_only_call(tool, args) or (tool.kind == "browser" and args.get("action") == "navigate")
+        plan_ok = self._is_read_only_call(tool, args) or tool.needs_user
         if at.mode == "plan" and not plan_ok:
             return Decision("deny", "plan 模式只允許唯讀操作；請先提出計畫，等使用者切換模式", "mode")
+        if tool.auto_allow:
+            return Decision("allow", "", "tool")
         if r := self._any(at, self.ask, tool, args):
             return Decision("ask", f"命中 ask 規則 {r}", "rule")
         if source is not None and (r := self._any(at, self.ask, READ_PROBE, source)):

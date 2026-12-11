@@ -485,7 +485,11 @@ async def _bash_output(args: dict, ctx: ToolContext) -> str:
 
 
 async def _kill_shell(args: dict, ctx: ToolContext) -> str:
-    return ctx.jobs.kill(args["job_id"])
+    jid = str(args.get("job_id") or "").strip()
+    if jid.startswith("task_"):
+        return (f"Error: {jid} is a Background Subagent handle, not a Background Shell Job (bg_N). "
+                f'Use Agent(action="stop", task_id="{jid}") to stop a subagent.')
+    return ctx.jobs.kill(jid)
 
 
 _MONITOR_DESCRIPTION = (
@@ -517,7 +521,7 @@ def bash_tools() -> list[Tool]:
         Tool("BashOutput", "Read new output (stdout and stderr) from a background job started with Bash "
                            "run_in_background, or from a Monitor.",
              obj({"job_id": {"type": "string"}}, ["job_id"]),
-             _bash_output, read_only=True, auto_allow=True, needs="Bash"),
+             _bash_output, read_only=True, auto_allow=True, defer=True, needs="Bash"),
         Tool("Monitor", _MONITOR_DESCRIPTION,
              obj({"command": {"type": "string", "description": "Shell command; each line it prints to stdout is an event (omit when attaching via job_id)."},
                   "job_id": {"type": "string", "description": "Existing running background Bash job id to attach this monitor to (omit when passing command)."},

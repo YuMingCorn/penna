@@ -223,10 +223,16 @@ def obj(properties: dict, required: list[str] | None = None) -> dict:
     return {"type": "object", "properties": properties, "required": required or []}
 
 
+DEFERRED_CATALOG_MAX_ENTRIES = 64
+DEFERRED_CATALOG_MAX_CHARS = 4_000
+MAX_ACTIVATED_DEFERRED_TOOLS = 24
+
+
 @dataclass
 class ToolRegistry:
     tools: dict[str, Tool] = field(default_factory=dict)
     _activated: set[str] = field(default_factory=set)
+    max_activated: int = MAX_ACTIVATED_DEFERRED_TOOLS
 
     def add(self, *tools: Tool) -> "ToolRegistry":
         for t in tools:
@@ -242,12 +248,22 @@ class ToolRegistry:
 
     def activate(self, names: list[str]) -> list[str]:
         done = []
+        cap = max(1, int(self.max_activated))
         for n in names:
+            if len(self._activated) >= cap:
+                break
             t = self.tools.get(n)
             if t is not None and t.defer and n not in self._activated:
                 self._activated.add(n)
                 done.append(n)
         return done
+
+    @property
+    def activated_count(self) -> int:
+        return len(self._activated)
+
+    def remaining_activation_budget(self) -> int:
+        return max(0, max(1, int(self.max_activated)) - len(self._activated))
 
     def is_active(self, name: str) -> bool:
         t = self.tools.get(name)
@@ -262,6 +278,36 @@ class ToolRegistry:
     def deferred_catalog(self, hide: Callable[["Tool"], bool] | None = None) -> list[tuple[str, str]]:
         return [(t.name, t.description) for t in self.tools.values()
                 if t.defer and t.name not in self._activated and not (hide is not None and hide(t))]
+
+    def render_deferred_catalog(self, hide: Callable[["Tool"], bool] | None = None, *,
+                                max_entries: int = DEFERRED_CATALOG_MAX_ENTRIES,
+                                max_chars: int = DEFERRED_CATALOG_MAX_CHARS) -> str:
+        """Render `<deferred-tools>` under deterministic entry and character caps (ADR 0004)."""
+        catalog = self.deferred_catalog(hide)
+        if not catalog:
+            return ""
+        prefix = "<deferred-tools>Load via ToolSearch: "
+        suffix = "</deferred-tools>"
+        budget = max(0, max_chars - len(prefix) - len(suffix))
+        shown: list[str] = []
+        used = 0
+        cap = max(1, int(max_entries))
+        for idx, (tname, _) in enumerate(catalog):
+            if idx >= cap:
+                break
+            extra = (2 if shown else 0) + len(tname)
+            rem_after = len(catalog) - (idx + 1)
+            tail = f", ... (+{rem_after} more; search via ToolSearch)" if rem_after > 0 else ""
+            if shown and used + extra + len(tail) > budget:
+                break
+            shown.append(tname)
+            used += extra
+        omitted = len(catalog) - len(shown)
+        body = ", ".join(shown)
+        if omitted > 0:
+            note = f"... (+{omitted} more; search via ToolSearch)"
+            body = f"{body}, {note}" if body else note
+        return f"{prefix}{body}{suffix}"
 
     def schemas(self, include_deferred: bool = True, hide: Callable[["Tool"], bool] | None = None) -> list[dict]:
         hidden = {t.name for t in self.tools.values() if hide is not None and hide(t)}
@@ -302,9 +348,25 @@ def tool_search_tool(registry: ToolRegistry | None = None, max_results: int = 10
         if not found:
             remaining = ", ".join(n for n, _ in reg.deferred_catalog(hide)) or "(none)"
             return ToolOutput(f"No deferred tools match {query!r}. Deferred tools: {remaining}")
-        reg.activate([t.name for t in found])
-        lines = [f"Activated {len(found)} tool(s); they are callable from the next turn:"]
-        lines += [f"- {t.name}: {t.description}" for t in found]
+        already = [t for t in found if reg.is_active(t.name)]
+        pending = [t for t in found if not reg.is_active(t.name)]
+        activated_names = set(reg.activate([t.name for t in pending]))
+        activated = [t for t in pending if t.name in activated_names]
+        skipped = [t for t in pending if t.name not in activated_names]
+        usable = [*already, *activated]
+        if not usable and skipped:
+            return ToolOutput(
+                f"Error: deferred tool activation cap reached ({reg.activated_count}/{reg.max_activated}); "
+                "cannot activate more deferred tools in this session.",
+                is_error=True,
+            )
+        lines = [f"Activated {len(usable)} tool(s); they are callable from the next turn:"]
+        lines += [f"- {t.name}: {t.description}" for t in usable]
+        if skipped:
+            lines.append(
+                f"(Activation cap {reg.max_activated} reached; skipped {len(skipped)} tool(s): "
+                + ", ".join(t.name for t in skipped) + ")"
+            )
         return ToolOutput("\n".join(lines))
 
     return Tool(

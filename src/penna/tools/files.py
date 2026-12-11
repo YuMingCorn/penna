@@ -365,8 +365,12 @@ def _stale_read(ctx: ToolContext, p: Path, action: str) -> str:
 
 
 def _write(args: dict, ctx: ToolContext) -> str:
+    if args.get("delete"):
+        return _delete_memory(args, ctx)
+    if "content" not in args or args.get("content") is None:
+        return "Error: content is required unless delete=true"
     p = resolve_path(ctx.workdir, args["file_path"])
-    content = args.get("content", "")
+    content = args["content"]
     if refusal := _refuse_document(p):
         return refusal
     if conflict := _memory_hash_conflict(ctx, p, "writing"):
@@ -1016,8 +1020,11 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
                   "limit": {"type": "integer", "description": "Max lines to return (default 2000)."}},
                  ["file_path"]),
              _async(_read), kind="read", read_only=True, path_arg="file_path", max_output_constant="READ_MAX_OUTPUT"),
-        Tool("Write", "Create or overwrite a file with the given full content.",
-             obj({"file_path": {"type": "string"}, "content": {"type": "string"}}, ["file_path", "content"]),
+        Tool("Write", "Create or overwrite a file with the given full content. "
+                      "Set delete=true (omitting content) to delete an outdated memory topic file inside a configured memory directory.",
+             obj({"file_path": {"type": "string"}, "content": {"type": "string"},
+                  "delete": {"type": "boolean", "description": "Delete a memory topic file inside a configured memory directory."}},
+                 ["file_path"]),
              _async(_write), kind="edit", path_arg="file_path"),
         Tool("Edit", ("Replace exact text in a file. old_string must appear exactly once unless replace_all is true. "
                       f"Tolerates CRLF/LF, trailing-whitespace and curly-versus-straight quote differences{reindent_note}. "

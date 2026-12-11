@@ -67,7 +67,6 @@ def parse_token_count(raw: str) -> int | None:
 
 FALLBACK_MODEL = "qwen3.8-flash-next"
 DEFAULT_LANGUAGE = "繁體中文"
-PROFILE_NAMES = ("coding", "office")
 _PLACEHOLDER_API_KEYS = {"", "local", "none", "empty", "sk-no-key-required"}
 
 
@@ -628,9 +627,9 @@ class Config:
     history_size: int = 100
     worktrees: bool = True
     language: str = DEFAULT_LANGUAGE
-    profile: str = "coding"
     model_profile: str = "local"
     classifier_model: str = ""
+    llm_judges_enabled: bool = False
     classifier_timeout: float = 60.0
     classifier_fail_limit: int = 2
     classifier_retry_after: float = 60.0
@@ -758,7 +757,7 @@ _FALSE = ("0", "false", "no", "off", "n", "關")
 ConfigSpecKind = Literal["str", "int", "float", "bool", "json"]
 THEME_NAMES = ("nebula", "sunset", "forest", "sakura")      # 和 penna.cli.theme.THEMES 一致（測試檢查）
 # 跟著使用者走、不跟著專案走的設定：/settings 與 /config set 沒指定範圍時一律寫到使用者層 ~/.penna/settings.json
-USER_SCOPE_KEYS = ("theme",)
+USER_SCOPE_KEYS = ("theme", "llm_judges_enabled")
 
 
 @dataclass(frozen=True)
@@ -875,7 +874,6 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("compact_shard_min_tokens", "int", "precompute 策略：前綴達這個 token 數才分三路平行寫摘要，否則單一請求", min_value=0),
     _spec("compact_user_messages_budget", "int", "precompute 策略：摘要裡「所有使用者訊息」一節的 token 預算", min_value=500),
     _spec("language", "str", "回覆語言（留空＝關閉語言指示）"),
-    _spec("profile", "str", "助理類型：coding（寫程式）或 office（會計、行政等文書工作）", choices=PROFILE_NAMES),
     _spec("permission_mode", "str", "權限模式（default、acceptEdits、plan、bypassPermissions、dontAsk、auto）"),
     _spec("memory_select", "bool", "每則訊息先請模型從記憶挑出相關的幾則放進上下文（預設關：挑選請求多一次冷的提示處理）"),
     _spec("repetition_guard", "bool", "偵測並中止模型的重複迴圈輸出"),
@@ -885,6 +883,7 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("history_size", "int", "輸入歷史保留的筆數（下次啟動生效）", min_value=1, max_value=10_000),
     _spec("worktrees", "bool", "啟用任務 git worktree 隔離（下次啟動生效）"),
     _spec("classifier_model", "str", "auto 模式分類器模型（留空＝共用主模型；下次啟動生效）"),
+    _spec("llm_judges_enabled", "bool", "允許 LLM 協助權限分類器與 prompt hook（預設關閉；只能在使用者設定開啟，專案設定只能關閉）"),
     _spec("theme", "str", "TUI 配色主題（nebula、sunset、forest、sakura；存在使用者層，環境變數 PENNA_THEME 優先）",
           choices=THEME_NAMES, optional=True),
     _spec("trace_dir", "str", "trace 放哪裡：user（~/.penna/projects/<專案>/traces）或 project（<專案>/.penna/traces）；"
@@ -940,13 +939,6 @@ def _theme_name(raw: str) -> str:
     return low
 
 
-def _profile_name(raw: str) -> str:
-    low = raw.strip().lower()
-    if low not in PROFILE_NAMES:
-        raise ValueError(f"{raw.strip()} 不是 {'、'.join(PROFILE_NAMES)} 之一")
-    return low
-
-
 def _field_default(name: str) -> Any:
     f = Config.__dataclass_fields__[name]
     return f.default if f.default is not MISSING else cast(Callable[[], Any], f.default_factory)()
@@ -980,12 +972,12 @@ def _build_setting_defs() -> dict[str, SettingDef]:
     add("context_tokens", "AGENT_CONTEXT_TOKENS", _int, lambda: int_constant("DEFAULT_CONTEXT_WINDOW"))
     add("max_turns", "AGENT_MAX_TURNS", _int, lambda: int_constant("DEFAULT_MAX_TURNS"))
     add("language", "AGENT_LANGUAGE", _text, _constant(DEFAULT_LANGUAGE), empty_ok=True)
-    add("profile", "AGENT_PROFILE", _profile_name, _constant("coding"))
     add("engine", "AGENT_ENGINE", _text, _constant("auto"))
     add("model_profile", "AGENT_MODEL_PROFILE", _text, _constant("auto"))
     add("max_concurrent_model_calls", "AGENT_MAX_CONCURRENT_MODEL_CALLS", _int, _constant(0))
     add("disable_auto_memory", "PENNA_DISABLE_AUTO_MEMORY", _bool, _constant(False))
     add("theme", "PENNA_THEME", _theme_name, _constant(None))
+    add("llm_judges_enabled", "", _bool, _constant(False))
     for key, env in _ENV_NAMES.items():
         add(key, env, _by_type(_field_default(key)), _default_of(key))
     for key in SAMPLING_ENV_KEYS:

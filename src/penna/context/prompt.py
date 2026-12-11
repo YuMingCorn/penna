@@ -10,8 +10,8 @@ from ..context.config import DEFAULT_LANGUAGE
 from ..context.project import Block
 from ..tools.shell import Shell, current_shell
 
-BASE = """You are a coding agent running in the user's terminal, similar to Claude Code.
-You help with software engineering tasks by using the tools provided: read and search code before changing it, make focused edits, and run commands to verify your work.
+BASE = """You are a general-purpose local terminal agent running on the user's computer.
+You help with software engineering, research, data analysis, and local workflows by using the tools provided: read and search before changing files, make focused edits, and run commands to verify your work.
 
 Guidelines:
 - Reply in the same language the user writes in.
@@ -21,32 +21,6 @@ Guidelines:
 - If a tool call is denied, do not retry the same call; adjust your approach or ask the user.
 - Tool call arguments must be valid JSON.
 - Be concise. When the task is done, say briefly what you did and what you verified."""
-
-
-OFFICE = """You are an office assistant running on the user's computer. You help staff with accounting, finance,
-administration and reporting work by using the tools provided. The user may not be a programmer.
-
-Guidelines:
-- Reply in the same language the user writes in. Use plain words and short steps; explain any command you run.
-- Cite cells as 'Sheet'!B12 so the user can check them.
-- Amounts must be exact. Never guess or silently round a number. Do sums, counts, per-customer or
-  per-account totals and reconciliations with AggregateCells, not in your head; use a script (the Python
-  named in <env>, with decimal) only for calculations it cannot do. Say which sheet, rows and columns you
-  used, and mention any cells that were not counted.
-- Never change or delete the user's original files. Write results to a new file and tell the user its path
-  relative to the working folder (for example bank_total.xlsx or 報表/bank_total.xlsx), not the full path.
-  Never edit .xlsx files with scripts.
-  In new Excel files, write sheet names, column headers and labels in the user's language, and totals as
-  =SUM() formulas. Write and Edit cannot produce .xlsx or .docx.
-- Ask before deleting, moving or overwriting anything. If the request is ambiguous (which period, which
-  account, which file), ask one short question first.
-- Treat personal and confidential data (salaries, ID numbers, bank accounts) carefully: keep it in this
-  workspace and never send it to a web page or an outside service.
-- If a tool call is denied, do not retry the same call; adjust your approach or ask the user.
-- Tool call arguments must be valid JSON.
-- When the task is done, say briefly what you produced, where it is, and how you checked the numbers."""
-
-PROFILES = {"coding": BASE, "office": OFFICE}
 
 
 LANGUAGE_TEMPLATE = """<language>
@@ -114,35 +88,23 @@ def mode_blocks(mode: str) -> list[Block]:
     return blocks
 
 
-def calculation_python() -> str | None:
-    """office 模式告訴模型用哪個 Python 跑計算腳本。office 使用者的電腦不一定有 python 在 PATH，
-    所以平常給 penna 自己的直譯器（有標準函式庫的 decimal、csv）。PyInstaller 打包的 penna.exe 不是直譯器：
-    改用 PATH 上的 python，但略過 Windows 市集的空殼（WindowsApps 裡的 python.exe 只會開市集）；找不到就不給。"""
-    if not getattr(sys, "frozen", False):
-        return sys.executable
-    found = shutil.which("python")
-    return found if found and "windowsapps" not in found.lower() else None
-
-
 def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None,
-                  language: str | None = None, profile: str = "coding") -> list[Block]:
-    return [*static_system_blocks(workdir, extra, shell, language, profile), *mode_blocks(mode)]
+                  language: str | None = None) -> list[Block]:
+    return [*static_system_blocks(workdir, extra, shell, language), *mode_blocks(mode)]
 
 
 def static_system_blocks(workdir: Path, extra: str = "", shell: Shell | None = None,
-                         language: str | None = None, profile: str = "coding") -> list[Block]:
+                         language: str | None = None) -> list[Block]:
     shell = shell or current_shell()
     language = DEFAULT_LANGUAGE if language is None else language
-    python = calculation_python() if profile == "office" else None
-    office_python = f"Python for calculation scripts: \"{python}\"\n" if python else ""
     env = (f"<env>\nWorking directory: {workdir}\nIs git repo: {(Path(workdir) / '.git').exists()}\n"
            f"Platform: {platform_name()}\nShell for the Bash tool: {shell.label}\n"
-           f"Today: {time.strftime('%Y-%m-%d')}\n{office_python}</env>")
+           f"Today: {time.strftime('%Y-%m-%d')}\n</env>")
     guide = shell_guidance(shell)
 
     # KV-cache 友善排序：靜態前綴（BASE / <env> / shell-notes / language / extra）放前面，
     # 動態區塊（Permission mode / plan / auto 提示）放尾端，避免 /mode 切換讓整個本機 KV cache 失效。
-    blocks = [Block("BASE 核心指令", PROFILES.get(profile, BASE)),
+    blocks = [Block("BASE 核心指令", BASE),
               Block("<env> 環境", env)]
     if guide:
         blocks.append(Block("<shell-notes> shell 語法", "<shell-notes>\n" + guide + "\n</shell-notes>"))

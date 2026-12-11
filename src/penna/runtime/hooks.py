@@ -363,6 +363,7 @@ class HookDispatcher:
     specs: list[HookSpec] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     prompt_runner: PromptRunner | None = None
+    prompt_hooks_enabled: bool | None = None
     http_transport: httpx.AsyncBaseTransport | None = None
     child_env: ChildEnv = field(default_factory=ChildEnv)
     _output_warned: bool = field(default=False, repr=False)
@@ -657,10 +658,21 @@ async def ask_model(model: Any, prompt: str, on_usage: Callable[[ev.Usage], None
     return await ev.stream_text(traced_when_in_judge_scope(model, "hook_prompt").stream(messages, []), on_usage)
 
 
+_FAIL_CLOSED_PROMPT_EVENTS = frozenset({"before_tool", "user_prompt_submit"})
+
+
 async def _run_prompt(manager: HookDispatcher, spec: HookSpec,
                       payload: dict[str, Any]) -> tuple[HookOutcome, int | None]:
+    if manager.prompt_hooks_enabled is False:
+        msg = "prompt hook 已停用（預設關閉；請在使用者設定 ~/.penna/settings.json 開啟 llm_judges_enabled）"
+        if spec.event in _FAIL_CLOSED_PROMPT_EVENTS:
+            return HookOutcome(block=True, reason=msg, error=msg), None
+        return HookOutcome(error=msg), None
     if manager.prompt_runner is None:
-        return HookOutcome(error="prompt hook 沒有可用的模型，已略過"), None
+        msg = "prompt hook 沒有可用的模型，已依 fail-closed 原則阻擋" if spec.event in _FAIL_CLOSED_PROMPT_EVENTS else "prompt hook 沒有可用的模型，已略過"
+        if spec.event in _FAIL_CLOSED_PROMPT_EVENTS:
+            return HookOutcome(block=True, reason=msg, error=msg), None
+        return HookOutcome(error=msg), None
     prompt = hook_prompt(str(spec.config["prompt"]), payload)
     reply = await asyncio.wait_for(manager.prompt_runner(prompt), spec.timeout)
     return _with_code(decision_outcome(spec.event, reply))

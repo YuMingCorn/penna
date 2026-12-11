@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import itertools
 import os
 import warnings
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Protocol
+
+
+def playwright_available() -> bool:
+    """Return True when the optional `playwright` package is importable (ADR 0004)."""
+    return importlib.util.find_spec("playwright") is not None
 
 from ..config.defaults import int_constant
 from .base import Tool, ToolContext, ToolOutput, obj, resolve_path, truncate

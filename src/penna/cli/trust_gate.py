@@ -31,7 +31,7 @@ def _restricted_notice(console: Console, root: Path, risks: WorkspaceRiskSummary
     note = Text(f"受限模式：{safe(console, str(root))}\n這個資料夾還沒有信任，已略過它會自動執行的內容與端點設定：\n",
                 style="yellow")
     note.append_text(_risk_lines(console, risks))
-    note.append(f"聊天、讀寫檔案、說明檔與 Skill 照常可用。{how_to_trust}")
+    note.append(f"聊天、讀寫檔案與說明檔照常可用（專案 Skill 需信任後才載入）。{how_to_trust}")
     console.print(note)
 
 
@@ -47,7 +47,7 @@ def _ask_trust(console: Console, root: Path, risks: WorkspaceRiskSummary, input_
     body.append_text(_risk_lines(console, risks))
     body.append("\n  [1 / y] 信任並記住（寫入使用者層的 trust.json）\n"
                 "  [2 / s] 僅本次對話信任\n"
-                "  [3 / n] 不信任（預設）：以受限模式繼續，略過上面這些；聊天、讀寫檔案、說明檔與 Skill 照常")
+                "  [3 / n] 不信任（預設）：以受限模式繼續，略過上面這些；聊天、讀寫檔案與說明檔照常")
     console.print(Panel(body, title="工作區信任確認 · penna", border_style=current_theme().accent, expand=False,
                         padding=(1, 2)))
     try:

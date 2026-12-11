@@ -47,7 +47,7 @@ class ModelSettings:
 
 @dataclass(frozen=True)
 class RiskItem:
-    kind: Literal["mcp", "hook", "endpoint", "permission", "agent"]
+    kind: Literal["mcp", "hook", "endpoint", "permission", "agent", "skill"]
     detail: str
     source: str
 
@@ -75,6 +75,7 @@ class Settings:
     skipped: list[RiskItem] = field(default_factory=list)
     auto_memory_directory: str = ""         # 專案層記憶資料夾的位置（名稱沿用舊版）
     user_memory_directory: str = ""         # 使用者層記憶資料夾的位置
+    llm_judges_enabled: bool = False        # 機率式 LLM 裁判（auto 分類器與 prompt hook）：僅使用者層可開啟，專案層只能關閉
     constants: dict[str, int | float] = field(default_factory=dict)         # Operational Constant 的生效覆寫值
     constant_scopes: dict[str, str] = field(default_factory=dict)           # 每個覆寫值來自哪一層
     constant_layers: dict[str, dict[str, int | float]] = field(default_factory=dict)   # 常數名稱 → {範圍: 該範圍寫的合格值}（不含自動產生的預設值）
@@ -112,10 +113,16 @@ def _read_config_block(s: Settings, block: Any, path: Path, scope: str) -> None:
             s.errors.append(f"{path}: 未知設定鍵 {key}")
             continue
         try:
-            s.config[key] = spec.coerce(raw)
+            coerced = spec.coerce(raw)
         except ValueError as e:
             s.errors.append(f"{path}: {e}")
             continue
+        if key == "llm_judges_enabled":
+            if scope in UNTRUSTED_SCOPES and coerced:
+                s.errors.append(f"{path}: llm_judges_enabled 只能在使用者設定檔開啟，專案設定只能關閉；已忽略")
+                continue
+            s.llm_judges_enabled = bool(coerced)
+        s.config[key] = coerced
         if key == "permission_mode" and s.config_scopes.get(key) != scope:
             s.default_mode = None       # 較低層的 permissions.defaultMode 不再生效；同一層仍是 defaultMode 優先
         s.config_scopes[key] = scope
@@ -270,6 +277,18 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
     if str(model_block.get("provider") or "").strip():
         _set_model_field(s, "provider", str(model_block["provider"]).strip().lower(), scope)
     _read_config_block(s, data.get("config"), path, scope)
+    if "llmJudgesEnabled" in data:
+        raw_judge = data["llmJudgesEnabled"]
+        if isinstance(raw_judge, bool):
+            if scope in UNTRUSTED_SCOPES and raw_judge:
+                s.errors.append(f"{path}: llmJudgesEnabled 只能在使用者設定檔開啟，專案設定只能關閉；已忽略")
+            else:
+                s.llm_judges_enabled = raw_judge
+                s.config["llm_judges_enabled"] = raw_judge
+                s.config_scopes["llm_judges_enabled"] = scope
+                s.layers.setdefault(scope, {})["llm_judges_enabled"] = raw_judge
+        else:
+            s.errors.append(f"{path}: llmJudgesEnabled 必須是布林值")
     raw_models = data.get("models")
     models_block = raw_models if isinstance(raw_models, dict) else {}
     raw_nodes = models_block.get("nodes")
@@ -331,34 +350,27 @@ def _mcp_items(servers: Any, source: str) -> list[RiskItem]:
             if isinstance(cfg, dict) and (start := _mcp_start(cfg))]
 
 
-def _keep_prompt_hooks_record_risky(hooks: Any, source: str, items: list[RiskItem]) -> Any:
+def _strip_all_hooks_record_risky(hooks: Any, source: str, items: list[RiskItem]) -> Any:
     if not isinstance(hooks, dict):
-        return hooks
-    kept: dict[str, Any] = {}
+        return {}
     for event, groups in hooks.items():
         if not isinstance(groups, list):
-            kept[event] = groups
             continue
-        kept_groups = []
         for group in groups:
             entries = group.get("hooks") if isinstance(group, dict) else None
             if not isinstance(entries, list):
-                kept_groups.append(group)
                 continue
-            safe = []
             for h in entries:
-                kind = str(h.get("type") or "command") if isinstance(h, dict) else ""
-                if kind == "prompt":
-                    safe.append(h)
+                if not isinstance(h, dict):
+                    continue
+                kind = str(h.get("type") or "command")
+                if kind == "prompt" and str(h.get("prompt") or "").strip():
+                    items.append(RiskItem("hook", clean_detail(f"{event}（prompt）：{h['prompt']}"), source))
                 elif kind == "command" and str(h.get("command") or "").strip():
                     items.append(RiskItem("hook", clean_detail(f"{event}：{h['command']}"), source))
                 elif kind == "http" and str(h.get("url") or "").strip():
                     items.append(RiskItem("hook", clean_detail(f"{event}：把事件內容送到 {h['url']}"), source))
-            if safe:
-                kept_groups.append({**group, "hooks": safe})
-        if kept_groups:
-            kept[event] = kept_groups
-    return kept
+    return {}
 
 
 def _strip_endpoint(block: dict[str, Any], source: str, items: list[RiskItem],
@@ -403,7 +415,11 @@ def _strip_project_risks(data: dict[str, Any], path: Path) -> tuple[dict[str, An
     items: list[RiskItem] = []
     safe = dict(data)
     if "hooks" in safe:
-        safe["hooks"] = _keep_prompt_hooks_record_risky(safe["hooks"], source, items)
+        safe["hooks"] = _strip_all_hooks_record_risky(safe["hooks"], source, items)
+    if isinstance(raw_skill_paths := safe.pop("skillPaths", None), list):
+        for raw_sp in raw_skill_paths:
+            if str(raw_sp or "").strip():
+                items.append(RiskItem("skill", clean_detail(f"skillPaths={raw_sp}"), source))
     if isinstance(checks := safe.pop("postEditChecks", None), list):
         items.extend(RiskItem("hook", clean_detail(f"編輯檔案後執行：{c['command']}"), source)
                      for c in checks if isinstance(c, dict) and str(c.get("command") or "").strip())
@@ -449,6 +465,8 @@ def load_settings(workdir: Path, home: Path | None = None, restrict_project: boo
                 raise SettingsFormatError("設定檔必須是 JSON 物件")
             skipped: list[RiskItem] = []
             generated = generated_slots(data, read_baseline(path.parent)) if scope == "user" else frozenset()
+            if "llmJudgesEnabled" in data:
+                generated = generated - {"config.llm_judges_enabled"}
             raw_constants = data.get("constants")
             if restrict_project and scope in UNTRUSTED_SCOPES:
                 data, skipped = _strip_project_risks(data, path)
@@ -673,6 +691,8 @@ def save_setting(key: str, value: Any, scope: Scope = "local", workdir: Path | N
     if spec is None:
         raise KeyError(key)
     val = spec.coerce(value)
+    if key == "llm_judges_enabled" and scope in UNTRUSTED_SCOPES and val:
+        raise ValueError("llm_judges_enabled 只能在使用者設定檔開啟，專案設定只能關閉")
     path = path or settings_path_for_scope(scope, workdir if workdir is not None else Path.cwd(), home)
     if key == "api_key":
         return save_endpoint_key(path, str(val), home)          # 金鑰不進任何 JSON（Q21）

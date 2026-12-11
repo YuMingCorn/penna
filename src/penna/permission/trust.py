@@ -20,7 +20,8 @@ HTTPX_TRUST_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SSL_CERT_FILE
 ENDPOINT_ENV_KEYS = (*MODEL_ENDPOINT_ENV_KEYS, *HTTPX_TRUST_ENV_KEYS)
 RISK_LABELS = {"hook": "會自動執行的 hook 或檢查指令", "mcp": "會啟動的 MCP 伺服器", "endpoint": "改掉模型端點的設定",
                "permission": "讓 penna 不經詢問就動手的 allow 規則，或 bypassPermissions、auto 權限模式",
-               "agent": "專案的具名 agent 定義（自訂系統提示、工具與權限模式）"}
+               "agent": "專案的具名 agent 定義（自訂系統提示、工具與權限模式）",
+               "skill": "專案的 Skill 定義（可注入工作流程指示與腳本）"}
 
 
 class Trust(str, Enum):
@@ -107,7 +108,42 @@ def scan_workspace_risks(workdir: Path | str, *, home: Path | None = None,
     if env_file := project_env_file(cwd):
         items.extend(_env_endpoint_items(env_file))
     items.extend(_agent_def_items(root, home))
+    items.extend(_skill_items(root, home))
     return WorkspaceRiskSummary(root, tuple(items))
+
+
+def _skill_items(root: Path, home: Path | None) -> list[RiskItem]:
+    """專案的 .penna/.agents/.claude/.gemini/skills/*/SKILL.md 會在未信任前注入指示，必須先經過工作區信任閘門。"""
+    from ..context.project import EXTERNAL_SKILL_FAMILIES, skill_files, user_home
+
+    personal_home = Path(home) if home is not None else user_home()
+    personal_roots: set[str] = set()
+    try:
+        personal_roots.add(_resolved_key(penna_home(home) / "skills"))
+    except OSError:
+        pass
+    if personal_home is not None:
+        for dotdir, _, _ in EXTERNAL_SKILL_FAMILIES:
+            try:
+                personal_roots.add(_resolved_key(personal_home / dotdir / "skills"))
+            except OSError:
+                pass
+    candidate_dirs = [project_dir(root) / "skills", *(root / dotdir / "skills" for dotdir, _, _ in EXTERNAL_SKILL_FAMILIES)]
+    items: list[RiskItem] = []
+    seen: set[str] = set()
+    for folder in candidate_dirs:
+        try:
+            key = _resolved_key(folder)
+        except OSError:
+            continue
+        if key in personal_roots or key in seen:
+            continue
+        seen.add(key)
+        names = [md.parent.name for md in skill_files(folder)]
+        if names:
+            items.append(RiskItem("skill", clean_detail(f"{len(names)} 個：{', '.join(names[:5])}{' …' if len(names) > 5 else ''}"),
+                                  str(folder)))
+    return items
 
 
 def _agent_def_items(root: Path, home: Path | None) -> list[RiskItem]:

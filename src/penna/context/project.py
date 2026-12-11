@@ -152,6 +152,7 @@ SkillSource = Literal[
     "gemini_personal",
     "gemini_project",
     "extra",
+    "bundled",
 ]
 
 
@@ -208,24 +209,43 @@ EXTERNAL_SKILL_FAMILIES: tuple[tuple[str, SkillSource, SkillSource], ...] = (
     (".claude", "claude_personal", "claude_project"),
     (".agents", "agents_personal", "agents_project"),
 )
+PROJECT_SKILL_SOURCES: frozenset[SkillSource] = frozenset({"project", "agents_project", "claude_project", "gemini_project"})
+
+
+BUNDLED_SKILL_SOURCE: SkillSource = "bundled"
+
+
+def bundled_skills_dir() -> Path:
+    return Path(__file__).resolve().parent.parent / "skills"
 
 
 def skill_dirs(workdir: Path, home: Path | None = None) -> list[Path]:
     return [penna_home(home) / "skills", project_dir(workdir) / "skills"]
 
 
-def skill_roots(workdir: Path, home: Path | None = None, extra: Iterable[Path] = ()) -> list[tuple[Path, SkillSource]]:
+def skill_roots(workdir: Path, home: Path | None = None, extra: Iterable[Path] = (),
+                *, trusted: bool = True, include_bundled: bool | None = None) -> list[tuple[Path, SkillSource]]:
     """依優先度由低到高回傳要掃描的 Skill 根目錄（discover_skills 後蓋前）。
     優先度（高到低）：.penna（專案 > 個人）> .agents（專案 > 個人）> .claude（專案 > 個人）
-    > .gemini（專案 > 個人）> skillPaths。同一個實際目錄出現多次時保留優先度較高的來源。"""
+    > .gemini（專案 > 個人）> skillPaths > bundled。同一個實際目錄出現多次時保留優先度較高的來源。
+    trusted=False 時跳過所有專案層來源，避免未受信任的儲存庫注入 Skill 指示。
+    include_bundled 為 None 時，只有真實環境（home=None）自動載入內建 Skill，隔離測試傳入自訂 home 時不混入。"""
     personal_home = Path(home) if home is not None else user_home()
     work = Path(workdir)
-    candidates: list[tuple[Path, SkillSource]] = [(Path(d), EXTRA_SKILL_SOURCE) for d in extra]
+    load_bundled = (home is None) if include_bundled is None else bool(include_bundled)
+    candidates: list[tuple[Path, SkillSource]] = []
+    if load_bundled:
+        candidates.append((bundled_skills_dir(), BUNDLED_SKILL_SOURCE))
+    candidates.extend((Path(d), EXTRA_SKILL_SOURCE) for d in extra)
     for dotdir, personal_src, project_src in EXTERNAL_SKILL_FAMILIES:
         if personal_home is not None:
             candidates.append((personal_home / dotdir / "skills", personal_src))
-        candidates.append((work / dotdir / "skills", project_src))
-    candidates.extend(zip(skill_dirs(work, home), SKILL_SOURCES))
+        if trusted:
+            candidates.append((work / dotdir / "skills", project_src))
+    personal_dir, proj_dir = skill_dirs(work, home)
+    candidates.append((personal_dir, "personal"))
+    if trusted:
+        candidates.append((proj_dir, "project"))
 
     seen: set[str] = set()
     high_to_low: list[tuple[Path, SkillSource]] = []
@@ -246,10 +266,11 @@ def skill_files(directory: Path) -> list[Path]:
     return sorted(md for md in directory.glob("*/SKILL.md") if not md.parent.name.startswith("."))
 
 
-def discover_skills(workdir: Path, home: Path | None = None, extra: Iterable[Path] = ()) -> tuple[dict[str, Skill], list[str]]:
+def discover_skills(workdir: Path, home: Path | None = None, extra: Iterable[Path] = (),
+                    *, trusted: bool = True, include_bundled: bool | None = None) -> tuple[dict[str, Skill], list[str]]:
     skills: dict[str, Skill] = {}
     errors: list[str] = []
-    for d, source in skill_roots(workdir, home, extra):
+    for d, source in skill_roots(workdir, home, extra, trusted=trusted, include_bundled=include_bundled):
         for md in skill_files(d):
             try:
                 meta = parse_simple_frontmatter(md.read_text(encoding="utf-8-sig", errors="replace"))
@@ -273,9 +294,65 @@ def discover_skills(workdir: Path, home: Path | None = None, extra: Iterable[Pat
     return skills, errors
 
 
-def skill_text(skill: Skill) -> str:
+SKILL_CATALOG_WINDOW_FRACTION = 0.02
+SKILL_CATALOG_CHARS_PER_TOKEN = 4
+SKILL_CATALOG_MIN_CHARS = 1_000
+SKILL_CATALOG_MAX_CHARS = 16_000
+SKILL_CATALOG_DEFAULT_CHARS = 4_000
+SKILL_BODY_WARN_LINES = 500
+SKILL_BODY_HARD_MAX_LINES = 800
+SKILL_BODY_HARD_MAX_CHARS = 32_000
+
+_SKILL_SOURCE_PRIORITY: dict[SkillSource, int] = {
+    "project": 0,
+    "personal": 1,
+    "agents_project": 2,
+    "agents_personal": 3,
+    "claude_project": 4,
+    "claude_personal": 5,
+    "gemini_project": 6,
+    "gemini_personal": 7,
+    "extra": 8,
+    "bundled": 9,
+}
+
+
+def skill_catalog_budget_chars(context_tokens: int = 0) -> int:
+    """Deterministic character budget for `<available-skills>`, scaled at 2% of context window (ADR 0005)."""
+    if context_tokens <= 0:
+        return SKILL_CATALOG_DEFAULT_CHARS
+    scaled = int(context_tokens * SKILL_CATALOG_WINDOW_FRACTION * SKILL_CATALOG_CHARS_PER_TOKEN)
+    return max(SKILL_CATALOG_MIN_CHARS, min(SKILL_CATALOG_MAX_CHARS, scaled))
+
+
+def skill_text(skill: Skill, *, warn_lines: int = SKILL_BODY_WARN_LINES,
+               max_lines: int = SKILL_BODY_HARD_MAX_LINES,
+               max_chars: int = SKILL_BODY_HARD_MAX_CHARS) -> str:
+    body = skill.body()
+    lines = body.splitlines()
+    line_count = len(lines)
+    notice = ""
+    if line_count > max_lines or len(body) > max_chars:
+        trimmed = "\n".join(lines[:max_lines])
+        if len(trimmed) > max_chars:
+            trimmed = trimmed[:max_chars]
+        omitted_lines = max(0, line_count - len(trimmed.splitlines()))
+        omitted_chars = max(0, len(body) - len(trimmed))
+        notice = (
+            f"[Warning: SKILL.md for '{skill.name}' exceeded the hard size ceiling "
+            f"({line_count} lines, {len(body)} chars; limit {max_lines} lines / {max_chars} chars) "
+            f"and was truncated ({omitted_lines} lines / {omitted_chars} chars omitted). "
+            "Keep SKILL.md under 500 lines and move detailed material into sibling "
+            "references/, scripts/, and assets/ folders under three-tier progressive disclosure.]\n\n"
+        )
+        body = trimmed
+    elif line_count > warn_lines:
+        notice = (
+            f"[Warning: SKILL.md for '{skill.name}' is {line_count} lines (recommended target <= {warn_lines} lines). "
+            "Move extended references, scripts, or templates into sibling references/, scripts/, and assets/ folders.]\n\n"
+        )
     return (f"Base directory for this skill: {skill.path.parent}\n"
-            f"(Paths in the skill are relative to that directory.)\n\n{skill.body()}")
+            f"(Paths in the skill are relative to that directory.)\n\n{notice}{body}")
 
 
 def skill_command_message(skill: Skill, command: str, args: str, unmet: Sequence[str] = ()) -> str:
@@ -299,14 +376,47 @@ def listed_skills(skills: dict[str, Skill], platform: str | None = None,
 
 
 def render_skills(skills: dict[str, Skill], *, platform: str | None = None,
-                  tool_names: Iterable[str] | None = None) -> str:
+                  tool_names: Iterable[str] | None = None,
+                  context_tokens: int = 0,
+                  max_chars: int | None = None,
+                  usage: dict[str, "SkillUse"] | None = None) -> str:
     listed = listed_skills(skills, platform, tool_names)
     if not listed:
         return ""
-    lines = ["<available-skills>"]
-    lines += [f"- {s.name}: {s.description}" for s in listed]
-    lines.append("</available-skills>")
-    return "\n".join(lines)
+    budget = skill_catalog_budget_chars(context_tokens) if max_chars is None else max(128, int(max_chars))
+    stats = usage or {}
+
+    def _rank(s: Skill) -> tuple[int, int, float, str]:
+        use = stats.get(s.name)
+        return (_SKILL_SOURCE_PRIORITY.get(s.source, 99), -(use.count if use else 0),
+                -(use.last_used if use else 0.0), s.name.casefold())
+
+    ordered = sorted(listed, key=_rank)
+    header = "<available-skills>"
+    footer = "</available-skills>"
+    body_budget = max(0, budget - len(header) - len(footer) - 2)
+    chosen: list[str] = []
+    used = 0
+    for idx, s in enumerate(ordered):
+        entry = f"- {s.name}: {s.description}"
+        rem_after = len(ordered) - (idx + 1)
+        note = (f"\n- ... (+{rem_after} more skills omitted by context budget; "
+                "invoke by exact name with Skill or /<name>)") if rem_after > 0 else ""
+        extra = (1 if chosen else 0) + len(entry)
+        if chosen and used + extra + len(note) > body_budget:
+            break
+        if not chosen and len(entry) > body_budget:
+            entry = entry[:max(24, body_budget - len(note) - 1)] + "…"
+            chosen.append(entry)
+            used = len(entry)
+            break
+        chosen.append(entry)
+        used += extra
+    omitted = len(ordered) - len(chosen)
+    if omitted > 0:
+        chosen.append(f"- ... (+{omitted} more skills omitted by context budget; "
+                      "invoke by exact name with Skill or /<name>)")
+    return "\n".join([header, *chosen, footer])
 
 
 def user_home() -> Path | None:
@@ -347,23 +457,27 @@ class ProjectContext:
     skill_paths: tuple[Path, ...] = ()
     stamp: tuple[tuple[str, ...], tuple[tuple[str, int, int], ...]] = ((), ())
     memory_stores: Sequence[FileMemoryStore] = ()      # 空的＝記憶關閉
+    trusted: bool = True
+    include_bundled: bool | None = None
 
     @classmethod
     def load(cls, workdir: Path, home: Path | None = None, max_instruction_chars: int = 12_000,
-             skill_paths: Iterable[Path | str] = (), memory_stores: Sequence[FileMemoryStore] | None = None) -> "ProjectContext":
+             skill_paths: Iterable[Path | str] = (), memory_stores: Sequence[FileMemoryStore] | None = None,
+             *, trusted: bool = True, include_bundled: bool | None = None) -> "ProjectContext":
         workdir, home = Path(workdir).resolve(), ((safe_resolve(home) or Path(home)) if home is not None else None)
         extra = tuple(Path(p).expanduser() for p in skill_paths)
-        skills, errors = discover_skills(workdir, home, extra)
+        skills, errors = discover_skills(workdir, home, extra, trusted=trusted, include_bundled=include_bundled)
         stores = resolve_stores(workdir) if memory_stores is None else memory_stores     # 沒給就用預設位置；給 [] 是關閉
         ctx = cls(workdir, home, max_instruction_chars, load_instructions(workdir, home), skills, errors,
-                  merge_headers(stores), extra, memory_stores=stores)
+                  merge_headers(stores), extra, memory_stores=stores, trusted=trusted, include_bundled=include_bundled)
         ctx.stamp = ctx.source_stamp()
         return ctx
 
     def reloaded(self, skill_paths: Iterable[Path | str] | None = None) -> "ProjectContext":
         """重新讀一次；skill_paths 有給就換成新的額外 Skill 位置（設定檔的 skillPaths 改了）。"""
         paths = self.skill_paths if skill_paths is None else skill_paths
-        return ProjectContext.load(self.workdir, self.home, self.max_instruction_chars, paths, self.memory_stores)
+        return ProjectContext.load(self.workdir, self.home, self.max_instruction_chars, paths, self.memory_stores,
+                                   trusted=self.trusted, include_bundled=self.include_bundled)
 
     def source_stamp(self, skill_paths: Iterable[Path | str] | None = None
                      ) -> tuple[tuple[str, ...], tuple[tuple[str, int, int], ...]]:
@@ -371,7 +485,8 @@ class ProjectContext:
         新增或刪除 Skill 時檔案清單會變；大小也要比，因為 Windows 上很快的連續寫入可能留下相同的 mtime。"""
         extra = self.skill_paths if skill_paths is None else tuple(Path(p).expanduser() for p in skill_paths)
         files = [*instruction_paths(self.workdir, self.home),
-                 *(md for d, _ in skill_roots(self.workdir, self.home, extra) for md in skill_files(d))]
+                 *(md for d, _ in skill_roots(self.workdir, self.home, extra, trusted=self.trusted,
+                                              include_bundled=self.include_bundled) for md in skill_files(d))]
         out = []
         for p in files:
             try:
@@ -432,14 +547,23 @@ class ProjectContext:
         self.memories = merge_headers(self.memory_stores)
         return counts
 
-    def section_texts(self, tool_names: Iterable[str] | None = None) -> list[Block]:
+    def section_texts(self, tool_names: Iterable[str] | None = None,
+                      *, context_tokens: int = 0) -> list[Block]:
         out: list[Block] = []
         n = len(self.instructions)
         block = render_instructions(self.instructions, self.max_instruction_chars)
         if block:
             out.append(Block(f"專案說明檔（{n} 個）", block))
         names = None if tool_names is None else list(tool_names)
-        skills = render_skills(self.skills, tool_names=names)
+        usage: dict[str, SkillUse] = {}
+        for src in ("personal", "project"):
+            for sname, suse in self.skill_usage(src).items():
+                prev = usage.get(sname)
+                if prev is None:
+                    usage[sname] = suse
+                else:
+                    usage[sname] = SkillUse(count=prev.count + suse.count, last_used=max(prev.last_used, suse.last_used))
+        skills = render_skills(self.skills, tool_names=names, context_tokens=context_tokens, usage=usage)
         if skills:
             out.append(Block(f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
         if self.memory_stores:

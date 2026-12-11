@@ -42,7 +42,7 @@ dev = ["pytest>=8", "pytest-asyncio>=0.23", "pytest-cov>=5", "hypothesis>=6", "p
 where = ["src"]
 
 [tool.setuptools.package-data]
-penna = [".env.example"]
+penna = [".env.example", "skills/*/*.md", "skills/*/*/*.md"]
 
 [tool.setuptools.dynamic]
 version = { attr = "penna.__version__" }
