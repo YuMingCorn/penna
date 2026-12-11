@@ -42,3 +42,6 @@ internal/
 study/raw/*.jsonl
 study/raw/chunks/
 study/ledgers/checkpoints/
+
+# 本機匯出的 dogfooding trace 資料
+export_trace/

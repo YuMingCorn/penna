@@ -1,5 +1,8 @@
 # Keep /init scoped to AGENTS.md and forbid project-level SYSTEM.md overrides
 
+Status: Implemented (extended by ADR 0006)
+Date: 2026-12-11
+
 We evaluated having `/init` generate both `SYSTEM.md` and `AGENTS.md` in project repositories for per-project system prompt customization. We decided to keep `/init` scoped to `AGENTS.md` and keep core system prompt rules in code. Penna does not load user-level or project-level system prompt override files.
 
 ## Considered options

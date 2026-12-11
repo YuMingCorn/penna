@@ -1,5 +1,8 @@
 # Adopt release-gated Semantic Versioning 2.0.0
 
+Status: Implemented (active since 0.2.0)
+Date: 2026-12-11
+
 Penna previously bumped `__version__` in `src/penna/__init__.py` and appended an entry to `CHANGELOG.md` on every commit that touched `src/penna/`. A pre-commit hook and `scripts/bump_version.py` enforced that rule. That workflow generated 349 patch numbers in `0.0.x` and 54 in `0.1.x`. Version numbers stopped signaling compatibility, and `CHANGELOG.md` grew into a 1,860-line commit dump. Starting at `0.2.0`, we replaced per-commit bumping with release-gated Semantic Versioning 2.0.0 and Keep a Changelog. We now increment `__version__` only at release cut after `uv run mypy`, `uv run pytest`, and required TLA+ checks pass.
 
 ## Considered options
