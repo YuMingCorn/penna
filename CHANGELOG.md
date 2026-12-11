@@ -20,7 +20,30 @@
 
 ## Unreleased
 
-- 目前無未釋出變更。
+### 破壞性變更
+
+- 移除領域專用的 `coding` 與 `office` `profile` 分支（含 `AGENT_PROFILE`、`apply_profile` 與 `set_profile`），統一為單一通用本地終端代理核心，並保留 `model_profile`（`local` 與 `frontier`）。
+- 移除獨立的 `DeleteMemory` 工具，記憶主題檔刪除改由 `Write` 搭配 `delete=true` 執行，維持既有記憶範圍與受保護路徑檢查。
+- 以統一且需使用者確認的 `MergeWorktree` 取代 `MergeTaskWorktree`，同時支援合併任務與子代理 worktree 分支。
+- 機率式 LLM 裁判（`auto` 模式的 `PermissionClassifier` 與 `prompt` 型 hook）改由使用者層 `~/.penna/settings.json` 的 `llm_judges_enabled`（或頂層 `llmJudgesEnabled`）控制，預設關閉並採 fail-closed，專案層設定只能關閉、不可開啟。
+- 收緊 `plan` 模式為零副作用唯讀邊界，將 `plan` 檢查移至 `auto_allow` 之前，阻擋 `TaskCreate`、`TaskUpdate`、`KillShell`、`Browser` 導航以及 `Agent` 的 `stop` 與強制 `worktree` 隔離。
+- 專案層 `prompt` 型 hook、專案層 Skill 與專案 `skillPaths` 納入工作區信任閘門，未信任前不載入。
+
+### 新增
+
+- `Agent` 工具新增選用 `action` 參數（`spawn`、`status`、`stop`）以便查詢與中止背景子代理，並將 `isolation` 預設改為 `auto`（乾淨 git 樹自動建立 worktree、髒污樹發出警告不隱性分叉、非 git 目錄與 `plan` 模式略過）。
+- 支援同程序父子代理之間的任務所有權移交與完成權限，保留無關並發子代理的認領衝突防護。
+- 單次執行模式 `-p` 支援讀取管線標準輸入（可搭配提示文字或單獨使用 `-p`），並統一 `--output-format` 的 `json` 與 `stream-json` 輸出與錯誤結構。
+- 新增零工具權限的背景記憶萃取（`MemoryExtractor`），於輪次批次、壓縮前與工作階段結束邊界以明確設定的 `classifier` 或 `compact` 角色路由執行，透過 SHA-256 驗證寫入專案記憶、跨專案使用者層候選送入確認佇列，並新增 `/memory pending` 與 `/memory approve`。
+- 實作 `<available-skills>` 2% 上下文視窗預算與確定性順位截斷，對超過 500 行的單一 `SKILL.md` 發出警告、超過 800 行或 32,000 字元硬截斷，並隨套件提供內建 `office-documents` 與 `skill-creator` Skill。
+- 新增 ADR 0004 至 0008 與既有 ADR 狀態標頭，記錄通用核心、確定性控制面、終端管線、背景記憶萃取與統一生命週期決策。
+
+### 變更
+
+- 延遲載入工具目錄 `<deferred-tools>` 與單一工作階段 `ToolSearch` 啟用次數加入確定性上限，試算表與文件工具固定為延遲載入，`BashOutput` 調整為延遲載入，環境無 Playwright 時隱藏 `Browser`。
+- 單次模式 `-p` 預設以同步前景執行子代理，並在結束時明確中止與通報任何仍在執行的離線背景子代理。
+- `KillShell` 收到 `task_N` 背景子代理句柄時回報明確錯誤並引導改用 `Agent(action="stop", task_id=...)`。
+- 明文於 `bash_policy.py` 記錄詞法檢查邊界，非作業系統層沙箱。
 
 ## 0.2.0, 2026-12-11
 

@@ -43,6 +43,9 @@ class TaskRecord:
     depth: int = 0
     permission_mode: str = ""
     owner: str = "lead"
+    agent_name: str = ""
+    worktree_id: str = ""
+    worktree_branch: str = ""
 
     @property
     def done(self) -> bool:
@@ -70,6 +73,21 @@ class BackgroundTaskRunner:
 
     def live_count(self) -> int:
         return sum(1 for r in self._records.values() if not r.done)
+
+    def get(self, task_id: str) -> TaskRecord | None:
+        return self._records.get(task_id)
+
+    def find(self, key: str) -> TaskRecord | None:
+        """Look up a background subagent record by `task_N` id or subagent name (`sub1`)."""
+        if rec := self._records.get(key):
+            return rec
+        for rec in reversed(list(self._records.values())):
+            if rec.agent_name == key:
+                return rec
+        return None
+
+    def list_records(self) -> list[TaskRecord]:
+        return list(self._records.values())
 
     def has_room(self, limit: int) -> bool:
         return self.live_count() < limit
@@ -104,7 +122,8 @@ class BackgroundTaskRunner:
 
     def submit_nowait(self, name: str, coro_factory: CoroFactory, *, description: str = "", depth: int = 0,
                       permission_mode: str = "", owner: str = "lead", start: bool = True,
-                      limit: int | None = None, wal: Callable[..., None] | None = None) -> TaskRecord:
+                      limit: int | None = None, wal: Callable[..., None] | None = None,
+                      agent_name: str = "", worktree_id: str = "", worktree_branch: str = "") -> TaskRecord:
         """同步建立任務（pending）；start=True 時立即排程開始。還沒結束的任務已有 limit 個時丟 TaskLimitError。
         wal：發起 agent 的對話存檔的 log。建立時寫 bg_task_started，任務以任何方式結束時（_settle，含開始前就被停掉）
         寫 bg_task_finished，所以重啟後不會把正常結束的任務誤報成孤兒。"""
@@ -113,7 +132,8 @@ class BackgroundTaskRunner:
             raise TaskLimitError(f"{self.live_count()} background tasks are already running (limit {limit}); "
                                  "wait for one to finish or stop one first")
         rec = TaskRecord(id=f"task_{next(self._ids)}", name=name, description=description, depth=depth,
-                         permission_mode=permission_mode, owner=owner)
+                         permission_mode=permission_mode, owner=owner, agent_name=agent_name,
+                         worktree_id=worktree_id, worktree_branch=worktree_branch)
         self._records[rec.id] = rec
         self._factories[rec.id] = coro_factory
         self._finished[rec.id] = asyncio.Event()
@@ -126,9 +146,11 @@ class BackgroundTaskRunner:
 
     async def submit(self, name: str, coro_factory: CoroFactory, *, description: str = "", depth: int = 0,
                      permission_mode: str = "", owner: str = "lead", start: bool = True,
-                     limit: int | None = None, wal: Callable[..., None] | None = None) -> TaskRecord:
+                     limit: int | None = None, wal: Callable[..., None] | None = None,
+                     agent_name: str = "", worktree_id: str = "", worktree_branch: str = "") -> TaskRecord:
         return self.submit_nowait(name, coro_factory, description=description, depth=depth,
-                                  permission_mode=permission_mode, owner=owner, start=start, limit=limit, wal=wal)
+                                  permission_mode=permission_mode, owner=owner, start=start, limit=limit, wal=wal,
+                                  agent_name=agent_name, worktree_id=worktree_id, worktree_branch=worktree_branch)
 
     def start(self, task_id: str) -> TaskRecord:
         rec = self._require(task_id)

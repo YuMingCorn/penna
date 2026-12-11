@@ -20,6 +20,7 @@ from .limits import BudgetLedger, RunLimits, bounded_gather
 from .usage import UsageTracker
 from ..config.defaults import float_constant, int_constant
 from ..context.compact import CompactionConfig
+from ..context.memory_extract import ExtractionBoundary, ExtractionResult, MemoryExtractor
 from ..context.precompute import Sidecar, SidecarState, write_sidecar_json
 from ..context.config import DEFAULT_LANGUAGE, ChildEnv
 from ..context.project import Block, ProjectContext
@@ -34,7 +35,7 @@ from ..permission.modes import never_asks
 from ..task.runner import BackgroundTaskRunner
 from ..task.store import TaskStore
 from ..task.worktree import WorktreeManager
-from ..tools import ToolRegistry, apply_profile, default_tools
+from ..tools import ToolRegistry, default_tools
 from ..tools.base import Tool
 from ..tools.bash import JobManager
 from ..tools.browser import BrowserSession
@@ -81,9 +82,11 @@ class RunConfig:
     max_stop_continuations: int = _policy(Inherit.INHERIT, default=3)
     compaction: CompactionConfig = _policy(Inherit.INHERIT, default_factory=CompactionConfig)
     language: str = _policy(Inherit.INHERIT, default=DEFAULT_LANGUAGE)
-    profile: str = _policy(Inherit.INHERIT, default="coding")
     guards: Mapping[str, Any] = _policy(Inherit.INHERIT, default_factory=lambda: MappingProxyType({}))
     memory_select: bool = _policy(Inherit.INHERIT, default=True)
+    llm_judges_enabled: bool = _policy(Inherit.INHERIT, default=False)
+    default_subagent_background: bool = _policy(Inherit.INHERIT, default=True)
+    memory_extraction: bool = _policy(Inherit.RESET, default=False)
     max_depth: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("DEFAULT_MAX_DEPTH"))
     event_queue_maxsize: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("EVENT_QUEUE_MAXSIZE"))
     token_budget: int | Literal["auto"] = _policy(Inherit.INHERIT, default="auto")
@@ -292,6 +295,7 @@ class RuntimeServices:
     background_tasks: BackgroundTaskRunner = _policy(Inherit.INHERIT, default_factory=BackgroundTaskRunner)
     agent_registry: AgentRegistry = _policy(Inherit.INHERIT, default_factory=AgentRegistry)
     permission_queue: BackgroundPermissionQueue = _policy(Inherit.INHERIT, default_factory=BackgroundPermissionQueue)
+    memory_extractor: MemoryExtractor = _policy(Inherit.INHERIT, default_factory=MemoryExtractor)
     project: ProjectContext | None = _policy(Inherit.INHERIT, default=None)
     agent_defs: AgentDefs | None = _policy(Inherit.INHERIT, default=None)
     tasks: TaskStore | None = _policy(Inherit.INHERIT, default=None)
@@ -354,6 +358,7 @@ class RuntimeServices:
             *([self.browser.close] if self.browser is not None else []),
             *([self.mcp.close_all] if self.mcp is not None else []),
             self.background_tasks.shutdown,
+            self.memory_extractor.aclose,
             self.model_pool.aclose,
         ], timeout_s=closer_timeout_s)
 
@@ -401,7 +406,7 @@ class ChildSpec:
 
 
 # 系統提示會顯示的 RunConfig 欄位：權限模式、回覆語言、助理類型。換了值就要重組系統提示（Agent.reconfigure）
-PROMPT_CONFIG_FIELDS = frozenset({"mode", "language", "profile"})
+PROMPT_CONFIG_FIELDS = frozenset({"mode", "language"})
 
 Derivation = Callable[["Agent", ChildSpec], Any]
 
@@ -489,7 +494,6 @@ class Agent:
         root = Path(workdir).resolve()
         cfg = config if config is not None else RunConfig()
         registry = tools if tools is not None else default_tools()
-        apply_profile(registry, cfg.profile)
         svc = services if services is not None else RuntimeServices.minimal(root, model)
         resolved_model = model
         if resolved_model is None and svc.model_pool.is_configured:
@@ -529,6 +533,7 @@ class Agent:
         self.discard_sidecar("conversation changed")   # 換對話：背景摘要寫的是舊的那一段，記錄也寫進舊對話
         self.scope.session = session
         self.scope.injected_memories.clear()
+        self.services.memory_extractor.reset(len(session.messages))
         self.refresh_system_prompt()   # 新的對話：訊息從頭開始，前綴快取本來就是空的，這時才換新的系統提示
         self.scope.usage.reset()
         if self.services.checkpoints is not None:
@@ -547,6 +552,8 @@ class Agent:
         沒有 begin_session 過（啟動就失敗）的對話不跑；同一段對話只跑一次。"""
         if not self._session_open:
             return []
+        if self.scope.is_lead and self.config.memory_extraction:
+            await self.run_memory_extraction("session_end")
         self._session_open = False
         self.session_context = ""
         events = await self.services.hooks.session_end(
@@ -556,6 +563,41 @@ class Agent:
     def take_session_context(self) -> str:
         context, self.session_context = self.session_context, ""
         return context
+
+    def take_memory_notices(self) -> list[str]:
+        return self.services.memory_extractor.take_notices() if self.scope.is_lead else []
+
+    def _memory_stores_and_headers(self) -> tuple[Sequence[Any], Sequence[Any]]:
+        proj = self.services.project
+        if proj is not None and proj.memory_stores:
+            return proj.memory_stores, proj.memories
+        return self.services.permissions.memory_stores, ()
+
+    async def run_memory_extraction(self, boundary: ExtractionBoundary) -> ExtractionResult | None:
+        if not (self.scope.is_lead and self.config.memory_extraction):
+            return None
+        stores, headers = self._memory_stores_and_headers()
+        self.services.memory_extractor.enabled = True
+        return await self.services.memory_extractor.extract(
+            messages=self.scope.session.messages,
+            stores=stores,
+            pool=self.services.model_pool,
+            boundary=boundary,
+            existing_headers=headers,
+        )
+
+    def schedule_memory_extraction(self, boundary: ExtractionBoundary) -> None:
+        if not (self.scope.is_lead and self.config.memory_extraction):
+            return
+        stores, headers = self._memory_stores_and_headers()
+        self.services.memory_extractor.enabled = True
+        self.services.memory_extractor.schedule(
+            messages=self.scope.session.messages,
+            stores=stores,
+            pool=self.services.model_pool,
+            boundary=boundary,
+            existing_headers=headers,
+        )
 
     def _recorded(self, events: list[ev.HookRan]) -> list[ev.HookRan]:
         for e in events:
@@ -574,10 +616,6 @@ class Agent:
                 self.discard_sidecar("system prompt changed")
         if self.config.compaction.strategy != strategy:
             self.discard_sidecar("compaction strategy changed")
-
-    def set_profile(self, profile: str) -> None:
-        self.reconfigure(profile=profile)
-        apply_profile(self.scope.tools, profile)
 
     def check_scope(self) -> CheckScope:
         trace = self.scope.session.trace
@@ -640,8 +678,7 @@ class Agent:
     def use_worktrees(self, manager: WorktreeManager) -> None:
         from ..tools.worktree import merge_tool
         self.services.worktrees = manager
-        if self.services.tasks is not None:
-            self.scope.tools.add(merge_tool(manager, self.services.tasks))
+        self.scope.tools.add(merge_tool(manager, self.services.tasks))
 
     def use_project(self, project: ProjectContext) -> None:
         from ..tools.project import skill_tool
@@ -662,7 +699,6 @@ class Agent:
         if tools is None:
             if exclude_tools:
                 tools = ToolRegistry().add(*(t for t in self.scope.tools.tools.values() if t.name not in exclude_tools))
-                apply_profile(tools, self.config.profile)
             else:
                 tools = self.scope.tools
         spec = ChildSpec(name=name, model=model if model is not None else self.scope.model, tools=tools,
@@ -706,15 +742,15 @@ class Agent:
         固定的指令與環境 → 專案說明檔、Skill、記憶索引 → 額外上下文
         → 延遲載入工具目錄 → 權限模式（/mode 會改，所以放最尾端）。"""
         cfg, scope = self.config, self.scope
-        blocks = static_system_blocks(scope.workdir, language=cfg.language, profile=cfg.profile)
+        blocks = static_system_blocks(scope.workdir, language=cfg.language)
         if self.services.project:
-            blocks += self.services.project.section_texts(tool_names=scope.tools.names())
+            blocks += self.services.project.section_texts(tool_names=scope.tools.names(),
+                                                          context_tokens=self.window_tokens())
         if scope.system_prompt_extra.strip():
             blocks.append(Block("額外上下文（system_prompt_extra）", scope.system_prompt_extra.strip()))
-        deferred = scope.tools.deferred_catalog(self.hides_tool)
-        if deferred:
-            names = ", ".join(tname for tname, _ in deferred)
-            blocks.append(Block("延遲載入工具目錄", f"<deferred-tools>Load via ToolSearch: {names}</deferred-tools>"))
+        catalog = scope.tools.render_deferred_catalog(self.hides_tool)
+        if catalog:
+            blocks.append(Block("延遲載入工具目錄", catalog))
         return blocks + mode_blocks(cfg.mode)
 
     def system_prompt(self) -> str:

@@ -89,7 +89,7 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
 
     from ..config.defaults import set_constant_overrides
     from ..config.sources import describe, hidden_by_environment
-    from ..context.config import (LOCAL_PROVIDER, PROFILE_NAMES, ChildEnv, Config, apply_model_profile, collect_sources,
+    from ..context.config import (LOCAL_PROVIDER, ChildEnv, Config, apply_model_profile, collect_sources,
                                   env_workdir, explicit_profile_fields, flags_from_args, resolve_config_settings)
     from ..model.dialect import parse_engine
     from ..permission.modes import normalize_mode
@@ -119,9 +119,6 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
     cfg.workdir = workdir
     cfg.source_inputs = inputs
     cfg.restrict_project = restricted
-    for rejected, reason in resolved["profile"].rejected:
-        console.print(Text(f"{rejected.name}={rejected.value} 不是 {'、'.join(PROFILE_NAMES)} 之一，改用 {cfg.profile}",
-                           style="yellow"))
     _print_errors(console, settings.errors)
     if hidden := {key: hidden_by_environment(r) for key, r in resolved.items() if hidden_by_environment(r)}:
         console.print(Text("· 設定檔的值被更高優先的來源蓋過：" + "、".join(
@@ -204,7 +201,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     else:
         classifier_model = None
     perms.classifier = (PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout, pool=pool)
-                        if classifier_model is not None else None)
+                        if (cfg.llm_judges_enabled and classifier_model is not None) else None)
     perms.classifier_fail_limit = cfg.classifier_fail_limit
     perms.classifier_retry_after = cfg.classifier_retry_after
     for line in migrate_legacy_project_folders(cfg.workdir):     # 要在第一次用到新鍵的資料夾之前
@@ -217,7 +214,8 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     else:
         session = Session.create(cfg.workdir, traces_root=trace_root)
     run_config = RunConfig(mode=mode, max_turns=cfg.max_turns, compaction=compaction_for(cfg), language=cfg.language,
-                           profile=cfg.profile, guards=profile_guards(cfg), memory_select=cfg.memory_select,
+                           guards=profile_guards(cfg), memory_select=cfg.memory_select,
+                           llm_judges_enabled=cfg.llm_judges_enabled,
                            token_budget=cfg.max_query_tokens or "auto")
     services = RuntimeServices(permissions=perms, hooks=HookDispatcher(cfg.workdir, child_env=child_env),
                                model_pool=pool, checkpoints=CheckpointManager(cfg.workdir),
@@ -235,7 +233,8 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     except RuntimeError:        # 找不到家目錄
         home = None
     agent.use_project(ProjectContext.load(cfg.workdir, home=home, max_instruction_chars=cfg.instruction_max_chars,
-                                          skill_paths=settings.skill_paths, memory_stores=stores))
+                                          skill_paths=settings.skill_paths, memory_stores=stores,
+                                          trusted=not cfg.restrict_project, include_bundled=True))
     for err in agent.services.project.errors:
         console.print(Text(f"Skill 讀取問題：{err}", style="yellow"))
     if loaded.ignored_names:
@@ -246,30 +245,29 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
                            style="yellow"), soft_wrap=True)
     for line in session.recovery.notices():
         console.print(Text(line, style="yellow"), soft_wrap=True)
-    office = cfg.profile == "office"
-    if not office:
-        from ..task.store import TaskStore
+    from ..task.store import TaskStore
 
-        tasks = TaskStore.for_workdir(cfg.workdir, cfg.task_list)
-        if released := tasks.release_dead_claims():
-            named = "、".join(f"#{t.id} {t.subject[:30]}" for t in released[:5])
-            more = f" 等 {len(released)} 個" if len(released) > 5 else ""
-            console.print(Text(f"· 前一次工作階段留下 {len(released)} 個進行中的任務，認領它的程序已不在，已放回待辦：{named}{more}",
-                               style="yellow"), soft_wrap=True)
-        agent.use_tasks(tasks, cfg.task_reminder_turns)
+    tasks = TaskStore.for_workdir(cfg.workdir, cfg.task_list)
+    if released := tasks.release_dead_claims():
+        named = "、".join(f"#{t.id} {t.subject[:30]}" for t in released[:5])
+        more = f" 等 {len(released)} 個" if len(released) > 5 else ""
+        console.print(Text(f"· 前一次工作階段留下 {len(released)} 個進行中的任務，認領它的程序已不在，已放回待辦：{named}{more}",
+                           style="yellow"), soft_wrap=True)
+    agent.use_tasks(tasks, cfg.task_reminder_turns)
     if perms.classifier is not None:
         perms.classifier.on_usage = lambda p, c: agent.scope.usage.root().child("classifier").call(p, c)
     agent_defs = load_agent_defs(cfg.workdir, home, trusted=not cfg.restrict_project)
     _print_errors(console, agent_defs.errors, "Agent 定義問題")
     agent.enable_subagents(cfg.subagent_max_turns, agent_defs)
-    if cfg.worktrees and not office:
+    if cfg.worktrees:
         from ..task.worktree import WorktreeManager
 
         agent.use_worktrees(WorktreeManager(cfg.workdir))
     if cfg.browser:
-        from ..tools.browser import BrowserSession, PlaywrightBackend
+        from ..tools.browser import BrowserSession, PlaywrightBackend, playwright_available
 
-        agent.use_browser(BrowserSession(PlaywrightBackend(headless=cfg.browser_headless)))
+        if playwright_available():
+            agent.use_browser(BrowserSession(PlaywrightBackend(headless=cfg.browser_headless)))
     agent.services.hooks.load_settings(settings.hooks)
 
     checks, check_errors = parse_checks(settings.post_edit_checks)
@@ -536,9 +534,6 @@ class _ConfigOnlyAgent:
             if hasattr(self.config, k):
                 setattr(self.config, k, v)
 
-    def set_profile(self, _profile: str) -> None:
-        pass
-
 
 def _try_config_subcommand(args: argparse.Namespace, boot: BootstrapState, console: Console) -> int | None:
     parsed = _parse_fast_config(args.subcommand)
@@ -602,6 +597,32 @@ def run_init(args: argparse.Namespace, console: Console) -> int:
     return 0
 
 
+PRINT_STDIN_MAX_CHARS = 1_000_000
+
+
+def compose_print_prompt(cli_prompt: str, stdin_text: str) -> str:
+    """Combine `-p` prompt argument with piped stdin content for Unix pipe composability (ADR 0006)."""
+    head = (cli_prompt or "").strip()
+    piped = (stdin_text or "").strip()
+    if head and piped:
+        return f"{head}\n\n<stdin>\n{stdin_text.rstrip()}\n</stdin>"
+    if piped:
+        return piped
+    return head
+
+
+def _read_piped_stdin(max_chars: int = PRINT_STDIN_MAX_CHARS) -> str:
+    stream = sys.stdin
+    if stream is None:
+        return ""
+    try:
+        if stream.isatty():
+            return ""
+        return stream.read(max_chars)
+    except (OSError, ValueError):
+        return ""
+
+
 def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
                   decision: TrustDecision | None = None) -> int | tuple[argparse.Namespace, BootstrapState, Console]:
     from rich.console import Console
@@ -610,13 +631,14 @@ def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argpar
     boot = boot if boot is not None else BootstrapState.start()
     args = args if args is not None else parse_args(argv)
     setup_windows_console()
-    console = Console(highlight=False, stderr=bool(args.prompt))      # -p：stdout 只留答案（或 json），其餘一律走 stderr
+    print_mode = args.prompt is not None
+    console = Console(highlight=False, stderr=print_mode)            # -p：stdout 只留答案（或 json），其餘一律走 stderr
     if decision is None:
         boot.mark("args_parsed")
     if args.init:
         return run_init(args, console)
     target_workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
-    non_interactive = bool(args.prompt) or not sys.stdin.isatty()
+    non_interactive = print_mode or not sys.stdin.isatty()
     boot.workdir = target_workdir
     if decision is None:
         decision = ensure_workspace_trust(target_workdir, Console(highlight=False, stderr=True) if non_interactive
@@ -665,7 +687,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     from .idle_wake import IdleWake
     from .views import background_summary_label, context_estimate, effective_window, single_slot_notice, window_warnings
 
-    json_out = bool(args.prompt) and args.output_format != "text"
+    print_mode = args.prompt is not None
+    json_out = print_mode and args.output_format != "text"
     def compaction_thresholds() -> tuple[int, int]:
         comp = agent.effective_compaction()
         return comp.clear_at, comp.summarize_at
@@ -674,7 +697,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                                  context_fn=lambda: context_estimate(agent),
                                  thresholds_fn=compaction_thresholds,
                                  ui_store=screen.ui.store if screen is not None else None)
-    if args.prompt and not json_out:
+    if print_mode and not json_out:
         renderer.answer_console = Console(highlight=False)       # 模型的回覆文字走 stdout；工具卡、狀態列留在 stderr
     if screen is not None:
         renderer.card_sink = screen.put_card
@@ -724,10 +747,21 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         for ran in await agent.begin_session("resume" if agent.scope.session.messages else "startup"):
             out.handle(ran)
 
-        if args.prompt:
+        if print_mode:
+            agent.reconfigure(default_subagent_background=False, memory_extraction=False)
             if agent.services.mcp is not None and agent.services.mcp.configs:
                 await agent.services.mcp.start_all(agent.scope.tools)
-            prompt = args.prompt
+            raw_cli_prompt = str(args.prompt or "")
+            piped_stdin = _read_piped_stdin()
+            prompt = compose_print_prompt(raw_cli_prompt, piped_stdin)
+            if not prompt:
+                msg = "-p 需要提供提示文字或從標準輸入管線傳入內容。"
+                if json_out:
+                    out.emit_error(msg, stop_reason="invalid_input")
+                else:
+                    console.print(Text(msg, style="red"))
+                return 2
+            expanded_skill = False
             if prompt.lstrip().startswith("/"):
                 from .commands import skill_command_prompt
 
@@ -735,29 +769,48 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 if proj is not None and proj.is_stale():
                     agent.use_project(proj.reloaded())
                 try:
-                    prompt = skill_command_prompt(
+                    replaced = skill_command_prompt(
                         prompt, agent.services.project, agent.scope.session,
                         tool_names=agent.scope.tools.names(),
-                        notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True)) or prompt
+                        notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True))
                 except OSError as e:
-                    console.print(Text(f"無法讀取 skill：{e}", style="red"))
+                    msg = f"無法讀取 skill：{e}"
+                    if json_out:
+                        out.emit_error(msg)
+                    else:
+                        console.print(Text(msg, style="red"))
                     return 1
-            if not json_out and prompt == args.prompt and (head := prompt.split(None, 1)[0] if prompt.strip() else "") \
-                    .startswith("/"):
+                if replaced:
+                    prompt = replaced
+                    expanded_skill = True
+            if not expanded_skill and (head := prompt.split(None, 1)[0] if prompt.strip() else "").startswith("/"):
                 from .commands import ALIASES, HANDLERS
 
                 if ALIASES.get(head.lower(), head.lower()) in HANDLERS:
-                    console.print(Text(f"-p 不支援內建指令 {head}；請在互動模式使用，或把它寫成一般的問題。", style="red"))
+                    msg = f"-p 不支援內建指令 {head}；請在互動模式使用，或把它寫成一般的問題。"
+                    if json_out:
+                        out.emit_error(msg, stop_reason="invalid_input")
+                    else:
+                        console.print(Text(msg, style="red"))
                     return 2
             done = await run_once(prompt, agent, out, None)
-            if running := [j for j in agent.services.jobs.jobs.values() if not j.done]:   # -p does not wait for them
+            if running_jobs := [j for j in agent.services.jobs.jobs.values() if not j.done]:   # -p does not wait for them
                 from ..runtime import events as ev
 
-                out.handle(ev.Notice(text=f"{len(running)} background job(s) and monitor(s) were still running and are "
-                                          "stopped now: " + ", ".join(f"{j.id} ({j.command[:60]})" for j in running)))
+                out.handle(ev.Notice(text=f"{len(running_jobs)} background job(s) and monitor(s) were still running and are "
+                                          "stopped now: " + ", ".join(f"{j.id} ({j.command[:60]})" for j in running_jobs)))
+            if running_subs := [r for r in agent.services.background_tasks.list_records() if not r.done]:
+                from ..runtime import events as ev
+
+                for r in running_subs:
+                    agent.services.background_tasks.kill(r.id)
+                out.handle(ev.Notice(text=f"{len(running_subs)} detached background subagent(s) were still running in -p mode "
+                                          "and were cancelled on exit: "
+                                          + ", ".join(f"{r.id} ({r.agent_name or r.name})" for r in running_subs)))
             warn_trace_failure(agent.scope.session, console)
             return 0 if done and done.stop_reason == "end_turn" else 1
 
+        agent.reconfigure(memory_extraction=bool(cfg.auto_memory))
         from ..runtime import events as ev
         from ..tools.shell import current_shell
         from .banner import print_welcome

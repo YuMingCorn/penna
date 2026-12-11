@@ -517,8 +517,18 @@ class JsonOutput:
         if self.stream:
             self._emit(e.to_dict())
         elif isinstance(e, ev.Done):
-            self._emit({"type": "result", "result": e.final_text, "stop_reason": e.stop_reason, "turns": e.turns,
-                        "usage": e.usage, "duration_s": e.duration_s, "session_id": self.session_id})
+            self._emit({"type": "result", "ok": e.stop_reason == "end_turn", "result": e.final_text,
+                        "stop_reason": e.stop_reason, "turns": e.turns, "usage": e.usage,
+                        "duration_s": e.duration_s, "session_id": self.session_id})
+
+    def emit_error(self, message: str, *, stop_reason: str = "error") -> None:
+        if self.stream:
+            self._emit({"type": "error", "message": message, "stop_reason": stop_reason,
+                        "session_id": self.session_id})
+        else:
+            self._emit({"type": "result", "ok": False, "error": message, "result": "",
+                        "stop_reason": stop_reason, "turns": 0, "usage": {},
+                        "duration_s": 0.0, "session_id": self.session_id})
 
     def end_stream(self) -> None:
         pass

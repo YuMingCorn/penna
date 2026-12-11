@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from ..model.client import ModelClient
     from ..runtime.agent import Agent
 
-EXCLUDED_TOOLS = {"Agent", "MergeTaskWorktree"}
+EXCLUDED_TOOLS = {"Agent", "MergeWorktree"}
 TRUE_STRINGS = {"1", "true", "yes", "on"}
 
 SUBAGENT_PROMPT = """You are a subagent launched by another agent to handle one focused task.
@@ -244,6 +244,63 @@ async def _finalize_worktree(wt_mgr: WorktreeManager | None, wt: Worktree | None
         return f"worktree {wt.workdir} (branch {wt.branch}) cleanup note: {e}"
 
 
+def _subagent_status(parent: Agent, target: str) -> ToolOutput:
+    runner = parent.services.background_tasks
+    registry = parent.services.agent_registry
+    rows = {r.name: r for r in registry.snapshot(time.monotonic()) if r.name != "main"}
+    if target:
+        rec = runner.find(target)
+        row = rows.get(rec.agent_name if rec is not None else target)
+        if rec is None and row is None:
+            return ToolOutput(f"Error: unknown subagent {target!r}. Call Agent(action='status') to list subagents.", True)
+        parts: list[str] = []
+        if rec is not None:
+            wt_part = f", worktree_id={rec.worktree_id}, branch={rec.worktree_branch}" if rec.worktree_id else ""
+            parts.append(f"{rec.id} ({rec.agent_name or rec.name}): state={rec.state}, mode={rec.permission_mode or 'default'}{wt_part}")
+            if rec.error:
+                parts.append(f"error: {rec.error[:300]}")
+            elif rec.result:
+                parts.append(f"result preview: {str(rec.result).splitlines()[0][:200]}")
+        if row is not None:
+            parts.append(f"activity: {row.activity or row.status}, elapsed={row.elapsed_s:.1f}s, "
+                         f"tokens={row.prompt_tokens}/{row.completion_tokens}")
+        return ToolOutput("\n".join(parts))
+    records = runner.list_records()
+    if not records and not rows:
+        return ToolOutput("No subagents recorded in this session.")
+    lines: list[str] = []
+    seen_names: set[str] = set()
+    for rec in records:
+        seen_names.add(rec.agent_name)
+        row = rows.get(rec.agent_name)
+        act = f", activity={row.activity}" if row is not None and row.activity else ""
+        wt_part = f", worktree={rec.worktree_id} ({rec.worktree_branch})" if rec.worktree_id else ""
+        lines.append(f"- {rec.id} [{rec.agent_name or rec.name}]: {rec.state}{act}{wt_part}")
+    for name, row in rows.items():
+        if name not in seen_names:
+            lines.append(f"- {name}: {row.status} ({'background' if row.background else 'foreground'}, {row.elapsed_s:.1f}s)")
+    return ToolOutput("\n".join(lines))
+
+
+def _subagent_stop(parent: Agent, target: str) -> ToolOutput:
+    if not target:
+        return ToolOutput("Error: task_id is required when action='stop' (e.g. task_id='task_1').", True)
+    if target.startswith("bg_"):
+        return ToolOutput(f"Error: {target} is a Background Shell Job, not a Background Subagent. Use KillShell(job_id='{target}').", True)
+    runner = parent.services.background_tasks
+    rec = runner.find(target)
+    if rec is not None:
+        if rec.done:
+            return ToolOutput(f"Subagent {rec.id} ({rec.agent_name or rec.name}) already finished with state={rec.state}.")
+        stopped = runner.kill(rec.id)
+        if stopped:
+            return ToolOutput(f"Stopped subagent {rec.id} ({rec.agent_name or rec.name}).")
+        return ToolOutput(f"Error: could not stop subagent {rec.id}.", True)
+    if parent.services.agent_registry.stop(target):
+        return ToolOutput(f"Stopped subagent {target}.")
+    return ToolOutput(f"Error: no running subagent matches {target!r}. Call Agent(action='status') to list active subagents.", True)
+
+
 def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
     counter = itertools.count(1)
 
@@ -251,6 +308,15 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         parent = tctx.agent
         if parent is None:
             return ToolOutput("Error: Agent tool needs an agent context", True)
+        action = str(args.get("action") or "spawn").strip().lower()
+        if action not in ("spawn", "status", "stop"):
+            return ToolOutput(f"Error: unsupported Agent action {action!r}; use 'spawn', 'status', or 'stop'", True)
+        if action == "status":
+            target = str(args.get("task_id") or args.get("agent_id") or args.get("name") or "").strip()
+            return _subagent_status(parent, target)
+        if action == "stop":
+            target = str(args.get("task_id") or args.get("agent_id") or args.get("name") or "").strip()
+            return _subagent_stop(parent, target)
         desc = str(args.get("description") or "subtask").strip()[:60]
         prompt = str(args.get("prompt") or "").strip()
         if not prompt:
@@ -269,11 +335,17 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         if def_note:
             note = _append_note(note, def_note)
         raw_iso = str(args.get("isolation") or "").strip().lower()
-        if raw_iso and raw_iso != "worktree":
-            return ToolOutput(f"Error: unsupported isolation mode {raw_iso!r}; only 'worktree' is supported", True)
-        use_worktree = raw_iso == "worktree" or _truthy(args.get("worktree"))
+        if raw_iso and raw_iso not in ("auto", "worktree", "none"):
+            return ToolOutput(f"Error: unsupported isolation mode {raw_iso!r}; use 'auto', 'worktree', or 'none'", True)
+        raw_wt = args.get("worktree")
+        if raw_iso:
+            iso_mode = raw_iso
+        elif raw_wt is not None:
+            iso_mode = "worktree" if _truthy(raw_wt) else "none"
+        else:
+            iso_mode = "auto"
         raw_bg = args.get("background")
-        background = True if raw_bg is None else _truthy(raw_bg)
+        background = bool(parent.config.default_subagent_background) if raw_bg is None else _truthy(raw_bg)
         runner, cfg = parent.services.background_tasks, parent.config
         if background and not runner.has_room(cfg.max_background_tasks):
             return ToolOutput(f"Error: {runner.live_count()} background tasks are already running "
@@ -299,7 +371,9 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         wt_mgr: WorktreeManager | None = None
         wt: Worktree | None = None
         wt_id = ""
-        if use_worktree:
+        if iso_mode == "worktree":
+            if mode == "plan":
+                return ToolOutput("Error: isolation='worktree' is not allowed in plan mode (read-only boundary)", True)
             wt_mgr = parent.services.worktrees or WorktreeManager(scope.workdir)
             wt_id = f"{name.replace('.', '-')}-{uuid.uuid4().hex[:8]}"
             try:
@@ -308,6 +382,32 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                 return ToolOutput(f"Error: {e}", True)
             if wt.created:
                 tctx.send(ev.WorktreeCreated(task_id=wt_id, path=str(wt.path), branch=wt.branch))
+        elif iso_mode == "auto" and mode != "plan" and parent.services.worktrees is not None:
+            candidate = parent.services.worktrees
+            if await asyncio.to_thread(candidate.is_git):
+                try:
+                    dirty_main = await asyncio.to_thread(candidate.main_dirty)
+                except WorktreeError:
+                    dirty_main = []
+                if dirty_main:
+                    sample = ", ".join(dirty_main[:5])
+                    note = _append_note(
+                        note,
+                        f"main working tree has uncommitted changes ({sample}); skipped auto worktree isolation "
+                        "so the subagent sees current edits (commit first or pass isolation='worktree' to branch from HEAD)",
+                    )
+                else:
+                    wt_mgr = candidate
+                    wt_id = f"{name.replace('.', '-')}-{uuid.uuid4().hex[:8]}"
+                    try:
+                        wt = await asyncio.to_thread(wt_mgr.ensure, wt_id)
+                    except WorktreeError as e:
+                        note = _append_note(note, f"auto worktree isolation skipped: {e}")
+                        wt_mgr = None
+                        wt_id = ""
+                    else:
+                        if wt.created:
+                            tctx.send(ev.WorktreeCreated(task_id=wt_id, path=str(wt.path), branch=wt.branch))
 
         excluded = child_excluded_tools(parent) | dropped_tools
         # 從不詢問的子 agent（dontAsk，或 dontAsk 父 agent 底下的）問不到人：不給 AskUser，提示也不說能問
@@ -375,7 +475,9 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             try:
                 rec = await runner.submit(
                     f"Agent {name}: {desc}", job, description=prompt[:500], depth=child.scope.depth,
-                    permission_mode=mode, owner=scope.task_owner, limit=cfg.max_background_tasks, wal=wal.log)
+                    permission_mode=mode, owner=scope.task_owner, limit=cfg.max_background_tasks, wal=wal.log,
+                    agent_name=name, worktree_id=wt_id if wt is not None else "",
+                    worktree_branch=wt.branch if wt is not None else "")
             except TaskLimitError as e:
                 registry.finish(name, FAILED)
                 registry.clear(name)
@@ -488,7 +590,9 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                 try:
                     rec = runner.submit_nowait(
                         f"Agent {name}: {desc}", promoted_job, description=prompt[:500], depth=child.scope.depth,
-                        permission_mode=mode, owner=scope.task_owner, limit=cfg.max_background_tasks, wal=wal.log)
+                        permission_mode=mode, owner=scope.task_owner, limit=cfg.max_background_tasks, wal=wal.log,
+                        agent_name=name, worktree_id=wt_id if wt is not None else "",
+                        worktree_branch=wt.branch if wt is not None else "")
                 except TaskLimitError:
                     in_background = False
                     return None
@@ -561,32 +665,33 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                   + defs.listing()) if defs else ""
     return Tool(
         "Agent",
-        "Launch a subagent with a fresh, independent context to handle a focused task (e.g. research a question "
-        "across many files, or do a self-contained change), and get back only its final report. Use it to keep "
-        "your own context small. The subagent cannot see this conversation, so the prompt must contain every "
-        "detail it needs. By default subagents run asynchronously in the background (returning a task_id now and "
-        "delivering their final report on a later turn); pass background=false to wait in the foreground. "
-        "Set isolation='worktree' (or worktree=true) to run the subagent in an isolated git worktree on its own branch. "
-        "Set permission_mode to run the subagent under a stricter mode ('plan' for read-only research, 'dontAsk' "
-        "to deny every call that would need approval); it applies only when you run in default or dontAsk mode "
-        "(from dontAsk only 'plan' is stricter, and that subagent still never asks the user: a call that would need "
-        "approval is denied), otherwise the subagent runs in your mode." + named_note,
-        obj({"description": {"type": "string", "description": "3-6 word summary shown to the user"},
-             "prompt": {"type": "string", "description": "Complete, self-contained task for the subagent"},
-             "node": {"type": "string", "description": "Optional model node name or tier ('primary', 'fast', 'low') to offload this subagent"},
+        "Spawn, inspect, or stop subagents (action='spawn' default, 'status', or 'stop'). "
+        "Runs in background by default (background=false waits in foreground); isolation='auto' uses a git worktree on clean repos, warns on dirty repos, and skips non-git dirs or plan mode. "
+        "Use action='status' or action='stop' with task_id instead of KillShell." + named_note,
+        obj({"action": {"type": "string", "enum": ["spawn", "status", "stop"],
+                        "description": "spawn (default), status, or stop"},
+             "task_id": {"type": "string", "description": "Subagent task_id or name for status/stop"},
+             "description": {"type": "string", "description": "3-6 word summary (for spawn)"},
+             "prompt": {"type": "string", "description": "Self-contained task prompt (for spawn)"},
+             "node": {"type": "string", "description": "Optional model node name or tier"},
              "permission_mode": {"type": "string", "enum": list(MODES),
-                                 "description": "Optional permission mode for this subagent; cannot be more permissive than "
-                                                "yours (plan is stricter than dontAsk, dontAsk is stricter than "
-                                                "default), and ignored unless you run in default or dontAsk mode"},
+                                 "description": "Optional stricter permission mode for this subagent"},
              "background": {"type": "boolean",
-                            "description": "Return a task id now and deliver the final report in a later turn "
-                                           "(default true; pass false to wait in the foreground)"},
-             "isolation": {"type": "string", "enum": ["worktree"],
-                           "description": "Optional isolation mode ('worktree' creates a dedicated git worktree and branch for this subagent)"},
+                            "description": "Run in background and report on a later turn (default true; false waits in foreground)"},
+             "isolation": {"type": "string", "enum": ["auto", "worktree", "none"],
+                           "description": "Worktree isolation: auto (default), worktree, or none"},
              "worktree": {"type": "boolean",
-                          "description": "Shortcut for isolation='worktree': run the subagent in an isolated git worktree"},
+                          "description": "Shortcut for isolation='worktree' (true) or 'none' (false)"},
              **named},
-            ["description", "prompt"]),
+            []),
         run, kind="other", read_only=True, auto_allow=True, max_output_constant="SUBAGENT_RESULT_LIMIT",
         timeout_s=float_constant("MAX_TOOL_TIMEOUT"),
-        changes_files_fn=lambda args, mode: _child_mode(mode, args, defs.get(args.get("subagent_type")) if defs else None)[0] != "plan")
+        read_only_fn=lambda args: (
+            str(args.get("action") or "spawn").strip().lower() != "stop"
+            and str(args.get("isolation") or "").strip().lower() != "worktree"
+            and not _truthy(args.get("worktree"))
+        ),
+        changes_files_fn=lambda args, mode: (
+            str(args.get("action") or "spawn").strip().lower() == "spawn"
+            and _child_mode(mode, args, defs.get(args.get("subagent_type")) if defs else None)[0] != "plan"
+        ))

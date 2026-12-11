@@ -127,6 +127,21 @@ class WorktreeManager:
         wt.created = True
         return wt
 
+    def main_dirty(self) -> list[str]:
+        """Return uncommitted changes in the main working tree (excluding `.penna/`)."""
+        top = self.toplevel()
+        out = self._git("status", "--porcelain", cwd=top).stdout
+        items: list[str] = []
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            entry = line[3:].strip()
+            norm = entry.replace("\\", "/")
+            if norm == ".penna" or norm.startswith(".penna/"):
+                continue
+            items.append(entry)
+        return items
+
     def dirty(self, task_id: str) -> list[str]:
         wt = self.get(task_id)
         if wt is None:

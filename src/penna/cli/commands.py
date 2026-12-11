@@ -999,15 +999,19 @@ def _sync_agent_models(app: App, reason: str = "/model") -> None:
             app.cfg.model = getattr(new_lead, "name", "") or getattr(app.cfg, "model", "")
         perms = getattr(app.agent.services, "permissions", None)
         if perms is not None:
-            clf_model = pool.for_role("classifier")
-            if perms.classifier is not None:
-                perms.classifier.model = clf_model
+            judges_on = bool(getattr(app.cfg, "llm_judges_enabled", False))
+            if not judges_on:
+                perms.classifier = None
             else:
-                from ..model.classifier import PermissionClassifier
+                clf_model = pool.for_role("classifier")
+                if perms.classifier is not None:
+                    perms.classifier.model = clf_model
+                else:
+                    from ..model.classifier import PermissionClassifier
 
-                timeout = getattr(app.cfg, "classifier_timeout", 20.0) if app.cfg is not None else 20.0
-                perms.classifier = PermissionClassifier(clf_model, timeout=timeout, pool=pool)
-                perms.classifier.on_usage = lambda p, c: app.agent.scope.usage.root().child("classifier").call(p, c)
+                    timeout = getattr(app.cfg, "classifier_timeout", 20.0) if app.cfg is not None else 20.0
+                    perms.classifier = PermissionClassifier(clf_model, timeout=timeout, pool=pool)
+                    perms.classifier.on_usage = lambda p, c: app.agent.scope.usage.root().child("classifier").call(p, c)
     else:
         if app.agent.scope.model is not None:
             app.agent.discard_sidecar(reason)
@@ -2054,8 +2058,8 @@ def _find_memory_targets(stores: list[Any], target: str, scope: str | None = Non
     return matches
 
 
-@command("/memory", "[list|show|delete|verify|rehash]",
-         "檢視與管理專案／使用者記憶（含 SHA-256 完整性驗證與重建雜湊）", "info")
+@command("/memory", "[list|show|delete|verify|rehash|pending|approve]",
+         "檢視與管理專案／使用者記憶（含 SHA-256 完整性驗證、重建雜湊與審查使用者層候選記憶）", "info")
 def cmd_memory(app: App, args: str) -> Result | None:
     from ..context.memory import (PathTraversalError, delete_memory, file_sha256, rehash_store,
                                   validate_memory_path, verify_memory_hashes)
@@ -2070,6 +2074,45 @@ def cmd_memory(app: App, args: str) -> Result | None:
     raw = args.strip()
     sub, _, rest = raw.partition(" ")
     sub_l = sub.lower() if sub else "list"
+
+    if sub_l == "pending":
+        from ..context.memory_extract import load_pending_user_candidates
+
+        user_store = next((s for s in stores if s.scope == "user"), None)
+        cands = load_pending_user_candidates(user_store) if user_store is not None else []
+        if not cands:
+            c.print("目前沒有待確認的使用者層記憶候選。")
+            return Result()
+        rows = [[cand.filename, cand.kind, cand.name, cand.description] for cand in cands]
+        c.print(section(c, f"待確認的使用者層記憶（{len(cands)} 筆）",
+                        data_table(["檔案", "類型", "名稱", "摘要"], rows, align="left", wrap_columns=(3,))))
+        c.print("使用 /memory approve <檔名|all> 確認寫入使用者層記憶。")
+        return Result()
+
+    if sub_l == "approve":
+        from ..context.memory_extract import (confirm_user_candidate, load_pending_user_candidates,
+                                              remove_pending_user_candidate)
+
+        user_store = next((s for s in stores if s.scope == "user"), None)
+        if user_store is None:
+            c.print("找不到使用者層記憶資料夾。")
+            return Result(error=True)
+        cands = load_pending_user_candidates(user_store)
+        target = rest.strip()
+        if not target:
+            c.print("請指定檔名或 all：/memory approve <檔名|all>")
+            return Result(error=True)
+        chosen = cands if target.lower() == "all" else [x for x in cands if x.filename.lower() == target.lower()]
+        if not chosen:
+            c.print(f"找不到待確認的使用者層記憶候選：{target}")
+            return Result(error=True)
+        approved = []
+        for cand in chosen:
+            confirm_user_candidate(user_store, cand)
+            remove_pending_user_candidate(user_store, cand.filename)
+            approved.append(cand.filename)
+        c.print(f"已確認寫入使用者層記憶：{'、'.join(approved)}")
+        return Result()
 
     if sub_l == "list":
         parts = []
@@ -2268,6 +2311,7 @@ _SOURCE_LABELS = {
     "gemini_project": "專案 (.gemini)",
     "gemini_personal": "個人 (.gemini)",
     "extra": "skillPaths",
+    "bundled": "內建",
 }
 
 
@@ -2496,7 +2540,7 @@ def cmd_worktrees(app: App, args: str) -> Result | None:
 @command("/tasks", "", "列出任務清單", "plan")
 def cmd_tasks(app: App, args: str) -> Result | None:
     if app.agent.services.tasks is None:
-        app.console.print("這個類型沒有任務清單（任務清單是寫程式用的，profile 設成 coding 才有）。")
+        app.console.print("這個工作階段尚未啟用任務清單。")
         return Result()
     app.console.print(app.agent.services.tasks.render(), soft_wrap=True)
 
@@ -2688,10 +2732,18 @@ def apply_config(app: App, key: str, value: Any) -> str:
         agent.reconfigure(compaction=compaction_for(cfg))
     elif key == "language":
         agent.reconfigure(language=value)
-    elif key == "profile":
-        agent.set_profile(value)
     elif key == "permission_mode":
         agent.reconfigure(mode=value, **mode_changes(agent.config.mode, value))
+    elif key == "llm_judges_enabled":
+        enabled = bool(value)
+        agent.reconfigure(llm_judges_enabled=enabled)
+        agent.services.hooks.prompt_hooks_enabled = enabled
+        if not enabled:
+            agent.services.hooks.prompt_runner = None
+        else:
+            from ..runtime.loop import install_hook_runners
+            install_hook_runners(agent)
+        _sync_model_pool(app, "llm_judges_enabled changed")
     elif key.startswith("repetition_"):
         pool = agent.services.model_pool
         pool.set_repetition_config(repetition_config(cfg, pool.repetition_config))

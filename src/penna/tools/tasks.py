@@ -292,7 +292,7 @@ def task_tools(store: TaskStore) -> list[Tool]:
             t = store.create(subject, _first(args, "description") or "", _ids(args.get("blockedBy")),
                              _first(args, "isolation") or "none", _first(args, "activeForm") or "",
                              verification_criteria=_first(args, "verification_criteria") or "",
-                             metadata=metadata)
+                             metadata=metadata, owner=_first(args, "owner") or "")
         except TaskError as e:
             return ToolOutput(f"Error: {e}", True)
         _changed(tctx, t, "created")

@@ -613,6 +613,8 @@ async def compact_context(agent: Agent, tokens: Tokens, prompt: str,
     trigger = "manual" if force_reason == "manual" else "auto"
     first_before: int | None = None
     last_after: int | None = None
+    if agent.config.memory_extraction:
+        await agent.run_memory_extraction("pre_compact")
     async for e in _compact_pass(agent, tokens, prompt, force_reason, extra):
         yield e
         if isinstance(e, ev.CompactionStarted) and first_before is None:

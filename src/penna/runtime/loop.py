@@ -119,6 +119,11 @@ def _hook_model(agent: Agent) -> ModelClient:
 
 def install_hook_runners(agent: Agent) -> None:
     hooks = agent.services.hooks
+    if hooks.prompt_hooks_enabled is None:
+        hooks.prompt_hooks_enabled = bool(agent.config.llm_judges_enabled)
+    if not hooks.prompt_hooks_enabled:
+        hooks.prompt_runner = None
+        return
     if hooks.prompt_runner is None:
         async def prompt_runner(prompt: str) -> str:
             usage = agent.scope.usage.root().child("hook")
@@ -253,7 +258,11 @@ def inject_turn_inputs(
         for s in steers:
             events.append(ev.SteeringInjected(text=s, turn=turn))
     recovered = scope.session.take_recovery_note() if turn == 0 else ""
+    mem_notices = agent.take_memory_notices() if turn == 0 else []
+    mem_notice_block = ("\n".join(f"<memory-extracted>{n}</memory-extracted>" for n in mem_notices)
+                        if mem_notices else "")
     content = "\n\n".join(x for x in (recovered, _notice_text(notices), _background_task_text(finished),
+                                      mem_notice_block,
                                       _steer_text(steers), _hook_block("session-start-hook", session_context), prompt,
                                       memory_context, _hook_block("user-prompt-submit-hook", prompt_context)) if x)
     if turn == 0:
@@ -427,7 +436,7 @@ class TurnRunner:
             eff = agent.effective_compaction()
             active_model = agent.lead_model
             self.session.trace.record("request", agent=self.name, depth=scope.depth, prompt=self.prompt,
-                                      **model_label(active_model), permission_mode=cfg.mode, profile=cfg.profile,
+                                      **model_label(active_model), permission_mode=cfg.mode,
                                       language=cfg.language, max_turns=cfg.max_turns, workdir=str(scope.workdir),
                                       guards=dict(cfg.guards), window_tokens=agent.window_tokens(),
                                       compact_clear_at=eff.clear_at, compact_summarize_at=eff.summarize_at,
@@ -968,4 +977,6 @@ async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = 
         run.return_steers()
         run.crash(exc)
         raise
+    if agent.scope.is_lead and agent.config.memory_extraction:
+        agent.schedule_memory_extraction("turn_batch")
     yield run.finalize(decision.terminal)

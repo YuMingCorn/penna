@@ -157,6 +157,24 @@ def _open_blockers(blocked_by: list[str], tasks: dict[str, Task]) -> list[str]:
     return [b for b in blocked_by if b not in tasks or tasks[b].status not in TERMINAL_STATUSES]
 
 
+def is_delegated_child(parent_owner: str, child_agent: str) -> bool:
+    """Return True when `child_agent` is a subagent spawned (directly or transitively) by `parent_owner` (ADR 0008)."""
+    if not parent_owner or not child_agent or parent_owner == child_agent:
+        return False
+    if parent_owner == "lead":
+        return child_agent.startswith("sub") and child_agent[3:4].isdigit()
+    return child_agent.startswith(f"{parent_owner}.")
+
+
+def _is_same_process_claim(t: Task) -> bool:
+    return bool(t.ownerPid) and t.ownerPid == os.getpid() and t.ownerHost == socket.gethostname()
+
+
+def _handoff_allowed(t: Task, agent: str) -> bool:
+    """Parent-to-child delegation inside the same OS process avoids lead/subagent deadlocks while keeping unrelated agents isolated."""
+    return _is_same_process_claim(t) and is_delegated_child(t.owner, agent)
+
+
 @dataclass
 class TaskStore:
     root: Path
@@ -250,7 +268,7 @@ class TaskStore:
     def create(self, subject: str, description: str = "", blocked_by: list[str] | None = None,
                isolation: str = "none", active_form: str = "",
                verification_criteria: str = "", verification_evidence: str = "",
-               metadata: dict[str, Any] | None = None) -> Task:
+               metadata: dict[str, Any] | None = None, owner: str = "") -> Task:
         if not subject.strip():
             raise TaskError("subject 不能是空的")
         if isolation not in ISOLATIONS:
@@ -260,7 +278,7 @@ class TaskStore:
         with self._locked():
             tasks = {t.id: t for t in self._all()}
             task = Task(id="?", subject=subject.strip(), description=description, blockedBy=blocked,
-                        isolation=isolation, activeForm=active_form,
+                        owner=owner.strip(), isolation=isolation, activeForm=active_form,
                         verification_criteria=verification_criteria, verification_evidence=verification_evidence,
                         metadata=meta)
             self._check_graph("__new__", blocked, tasks)
@@ -297,11 +315,12 @@ class TaskStore:
                 t.blockedBy = new_blocked
             stays_in_progress = (status if status is not None else old) == "in_progress"
             takes_over = (owner is not None and owner != old_owner) or status == "in_progress"
+            delegated = _handoff_allowed(t, agent)
             if (old == "in_progress" and old_owner and old_owner != agent and stays_in_progress and takes_over
-                    and not self._claimer_is_gone(t)):
+                    and not self._claimer_is_gone(t) and not delegated):
                 raise TaskError(f"任務 #{task_id} 已由 {old_owner} 認領。若確定對方已停手：先把 status 設成 pending，再帶 owner 重新認領")
             if status == "completed" and old == "in_progress" and old_owner and old_owner != agent \
-                    and not self._claimer_is_gone(t):
+                    and not self._claimer_is_gone(t) and not delegated:
                 raise TaskError(f"任務 #{task_id} 正由 {old_owner} 進行中（對方還在跑），{agent} 不能把它標成 completed。"
                                 f"請 owner 自己完成；若確定對方已停手（或 owner 名字打錯了）：先把 status 設成 pending，"
                                 f"再用 status=in_progress、owner=\"{agent}\" 重新認領")
@@ -323,9 +342,12 @@ class TaskStore:
                     open_ = _open_blockers(t.blockedBy, tasks)
                     if open_:
                         raise TaskError(f"任務 #{task_id} 還被 #{', #'.join(open_)} 擋住，不能開始")
-                    if t.owner and t.owner != agent and owner is None:
+                    if t.owner and t.owner != agent and owner is None and not is_delegated_child(t.owner, agent):
                         raise TaskError(f"任務 #{task_id} 已由 {t.owner} 認領。若確定對方已停手：先把 status 設成 pending，再帶 owner 重新認領")
-                    t.owner = t.owner or agent
+                    if t.owner and t.owner != agent and owner is None and is_delegated_child(t.owner, agent):
+                        t.owner = agent
+                    else:
+                        t.owner = t.owner or agent
                 t.status = status
             if t.status == "in_progress" and not t.owner:
                 raise TaskError(f"任務 #{task_id} 正在進行中，一定要有持有者；要放回待辦請把 status 改成 pending")
