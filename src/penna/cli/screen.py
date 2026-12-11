@@ -614,6 +614,7 @@ class FullScreen:
         self.task_fn: Callable[[int], list[Text]] | None = None     # 任務清單：寬度 → 各列；沒有任務就整個隱藏
         self.show_tasks = True                                      # Ctrl+T
         self._agent_sel: str | None = None                          # 鍵盤選中的 agent 名稱；None＝焦點在輸入框
+        self._agent_confirm_stop: str | None = None                 # 等待 y/n 確認中止的背景子代理名稱
         self._panel_cache: tuple[int, int, Fragments] = (-1, -1, [])   # (秒, 寬度, 片段)
         self._status_drawn: Fragments | None = None
         self._last_write = -1e9
@@ -921,6 +922,7 @@ class FullScreen:
 
     def _select(self, name: str | None) -> None:
         self._agent_sel = name
+        self._agent_confirm_stop = None
         self._panel_cache = (-1, -1, [])
         self.app.invalidate()
 
@@ -933,7 +935,7 @@ class FullScreen:
         self._select(names[max(0, min(len(names) - 1, at + step))])
 
     def _act_on_sel(self) -> None:
-        """x：執行中的 agent 停止；完成或失敗的列清掉。"""
+        """x：執行中的背景 agent 先進 y/n 確認；完成或失敗的列清掉。"""
         rows = self._selectable()
         row = next((r for r in rows if r.name == self._agent_sel), None)
         if row is None:
@@ -941,16 +943,35 @@ class FullScreen:
             return
         names = [r.name for r in rows]
         if row.status == "running":
-            if row.stoppable and self.agent_stop is not None and self.agent_stop(row.name):
-                self.notice = f"已停止 {row.title}"
+            if row.stoppable and self.agent_stop is not None:
+                self._agent_confirm_stop = row.name
+                self.notice = f"中止背景子代理 {row.title}？按 y 確認，按 n 或 Esc 取消"
+                self.app.invalidate()
             else:
                 self.notice = f"{row.title} 在前景執行，不能單獨停止（Esc 中斷整個請求）"
-            self._select(self._agent_sel)
+                self._select(self._agent_sel)
             return
         if self.agent_clear is not None:
             self.agent_clear(row.name)
         rest = [n for n in names if n != row.name]
         self._select(rest[min(names.index(row.name), len(rest) - 1)] if rest else None)
+
+    def _confirm_agent_stop(self, confirm: bool) -> None:
+        target = self._agent_confirm_stop
+        self._agent_confirm_stop = None
+        if target is None:
+            return
+        rows = self._selectable()
+        row = next((r for r in rows if r.name == target), None)
+        title = row.title if row is not None else target
+        if confirm and self.agent_stop is not None and self.agent_stop(target):
+            self.notice = f"已停止 {title}"
+        elif confirm:
+            self.notice = f"無法停止 {title}（可能已結束）"
+        else:
+            self.notice = "已取消中止"
+        self._panel_cache = (-1, -1, [])
+        self.app.invalidate()
 
     def _open_agent_transcript(self) -> None:
         from .pager import PagerPanel
@@ -1490,6 +1511,8 @@ class FullScreen:
             buf.document = Document(self.collapse_known_pastes(line))
 
         in_panel = composing & Condition(lambda: self._agent_sel is not None)
+        confirming_stop = in_panel & Condition(lambda: self._agent_confirm_stop is not None)
+        in_panel_nav = in_panel & ~confirming_stop
         empty_box = Condition(lambda: not self.input_area.text)
 
         add_screen_action_bindings(
@@ -1506,33 +1529,56 @@ class FullScreen:
         def _enter_panel(event):
             self._select(self._selectable()[0].name)
 
-        @kb.add("up", filter=in_panel)
+        @kb.add("up", filter=in_panel_nav)
+        @kb.add("k", filter=in_panel_nav)
         def _panel_up(event):
             self._move_sel(-1)
 
-        @kb.add("down", filter=in_panel)
+        @kb.add("down", filter=in_panel_nav)
+        @kb.add("j", filter=in_panel_nav)
         def _panel_down(event):
             self._move_sel(1)
 
-        @kb.add("enter", filter=in_panel)
+        @kb.add("g", filter=in_panel_nav)
+        def _panel_top(event):
+            rows = self._selectable()
+            self._select(rows[0].name if rows else None)
+
+        @kb.add("G", filter=in_panel_nav)
+        def _panel_bottom(event):
+            rows = self._selectable()
+            self._select(rows[-1].name if rows else None)
+
+        @kb.add("enter", filter=in_panel_nav)
         def _panel_open(event):
             self._open_agent_transcript()
 
-        @kb.add("x", filter=in_panel)
+        @kb.add("x", filter=in_panel_nav)
         def _panel_x(event):
             self._act_on_sel()
 
-        @kb.add("escape", filter=in_panel)
+        @kb.add("escape", filter=in_panel_nav)
+        @kb.add("q", filter=in_panel_nav)
         def _panel_escape(event):
             self._select(None)
 
-        @kb.add("<any>", filter=in_panel)
+        @kb.add("<any>", filter=in_panel_nav)
         def _panel_other(event):
             """面板選中時打其他字：回到輸入框，這個字照常打進去。"""
             self._select(None)
             data = event.data.replace("\r\n", "\n").replace("\r", "\n")
             if data and (len(data) > 1 or data.isprintable()):   # 一般字元與貼上的整段文字都照打進去
                 self.input_area.buffer.insert_text(data)
+
+        for cancel_key in ("escape", "enter", "up", "down", "left", "right", "tab", "s-tab"):
+            @kb.add(cancel_key, filter=confirming_stop)
+            def _panel_stop_cancel(event):
+                self._confirm_agent_stop(False)
+
+        @kb.add("<any>", filter=confirming_stop)
+        def _panel_stop_confirm(event):
+            data = event.data or ""
+            self._confirm_agent_stop(len(data) == 1 and data.lower() == "y")
 
         @kb.add("c-t", filter=composing)
         def _toggle_tasks(event):

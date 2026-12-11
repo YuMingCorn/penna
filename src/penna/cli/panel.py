@@ -21,12 +21,14 @@ Fragments = list[tuple[str, str]]
 TABS = ("Status", "Config", "Usage", "Stats", "Constants")
 TAB_LABELS = {"Status": "狀態", "Config": "設定", "Usage": "用量", "Stats": "統計", "Constants": "常數"}
 SCOPE_CYCLE = ("user", "project", "local")
-HINT_VIEW = "←/→ 或 Tab 切換分頁 · ↑/↓ 捲動 · Esc 關閉"
-HINT_CONFIG = "↑/↓ 選擇 · Enter 修改（開關與選項直接切換）· ←/→ 切換分頁 · Esc 關閉"
+NAV_CHAR_KEYS: dict[str, str] = {"j": "down", "k": "up", "g": "home", "G": "end"}
+PICK_CHAR_KEYS: dict[str, str] = {"h": "left", "l": "right", "j": "down", "k": "up"}
+HINT_VIEW = "←/→ 或 Tab 切換分頁 · ↑/↓/j/k 捲動 · g/G 頂端/尾端 · Esc/q 關閉"
+HINT_CONFIG = "↑/↓/j/k 選擇 · Enter 修改（開關直接切換）· ←/→ 切換分頁 · Esc/q 關閉"
 HINT_EDIT = "輸入新值後按 Enter 儲存 · Esc 取消 · 可選的設定留空＝清除"
-HINT_CONSTANTS = "↑/↓ 選擇 · Enter 修改 · / 篩選 · s 換範圍 · r 還原 · ←/→ 分頁 · Esc 關閉"
+HINT_CONSTANTS = "↑/↓/j/k 選擇 · Enter 修改 · / 篩選 · s 換範圍 · r 還原 · ←/→ 分頁 · Esc/q 關閉"
 HINT_FILTER = "輸入名稱或說明的關鍵字 · Enter 套用 · Esc 取消 · 留空＝清除篩選"
-HINT_PICK = "←/→ 或 ↑/↓ 選擇 · Enter 確定 · Esc 取消"
+HINT_PICK = "←/→ 或 h/l 選擇 · Enter 確定 · Esc/q 取消"
 DIM, MUTED = "fg:#6b7280", "fg:#9ca3af"
 
 
@@ -128,12 +130,17 @@ class SettingsPanel:
         self.editing = False
         self.field = Buffer(multiline=False)
         self.picking: int | None = None
+        self.confirm_reset: str | None = None
         self.message: tuple[str, str] | None = None
         self.closed = False
         self._cache: dict[tuple[str, int], list[Fragments]] = {}
         self._page = 10
 
     def handle(self, key: str) -> None:
+        if self.confirm_reset is not None:
+            self.confirm_reset = None
+            self.message = (MUTED, "已取消還原預設值")
+            return
         if self.editing:
             self._handle_edit(key)
             return
@@ -165,13 +172,29 @@ class SettingsPanel:
         if self.editing:
             delete_selection(self.field)
             self.field.insert_text(text)
-        elif pasted:
             return
-        elif self.picking is None and text == "q":
+        if pasted:
+            return
+        if self.confirm_reset is not None:
+            name, self.confirm_reset = self.confirm_reset, None
+            if text.lower() == "y":
+                self._commit_constant(name, None)
+            else:
+                self.message = (MUTED, "已取消還原預設值")
+            return
+        if self.picking is not None:
+            if text == "q":
+                self.picking = None
+            elif text in PICK_CHAR_KEYS:
+                self._handle_pick(PICK_CHAR_KEYS[text])
+            return
+        if text == "q":
             self.closed = True
-        elif self.picking is None and text == " " and self.tab == "Config" and self.rows:
+        elif text in NAV_CHAR_KEYS:
+            self.handle(NAV_CHAR_KEYS[text])
+        elif text == " " and self.tab == "Config" and self.rows:
             self._activate(self.rows[self.cursor])
-        elif self.picking is None and self.tab == "Constants":
+        elif self.tab == "Constants":
             self._constants_text(text)
 
     def _switch(self, delta: int) -> None:
@@ -280,7 +303,8 @@ class SettingsPanel:
         elif text == "r":
             row = self._constant_row()
             if row is not None and self.on_constant is not None:
-                self._commit_constant(row.name, None)
+                self.confirm_reset = row.name
+                self.message = ("fg:#eab308", f"還原 {row.name} 為預設值？按 y 確認，按 n 或 Esc 取消")
 
     def _edit_constant(self) -> None:
         row = self._constant_row()

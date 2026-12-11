@@ -90,7 +90,18 @@ def test_empty_pool_renders_cleanly_with_four_unassigned_roles():
     assert panel.draft_routes["lead"] == ""
 
 
-def test_left_right_role_routing_modifies_draft_without_closing_or_probing():
+def _pick_choice(panel: ModelManagerPanel, *steps: str) -> None:
+    """兩段式選擇：Enter 進入選取模式，執行方向鍵或 h/l，Enter 確認退出。"""
+    panel.handle("enter")
+    for step in steps:
+        if len(step) == 1:
+            panel.insert(step)
+        else:
+            panel.handle(step)
+    panel.handle("enter")
+
+
+def test_two_step_role_routing_modifies_draft_and_nav_arrows_are_non_destructive():
     probed: list[list[str]] = []
 
     async def probe(names):
@@ -103,20 +114,37 @@ def test_left_right_role_routing_modifies_draft_without_closing_or_probing():
     )
     assert not panel.is_dirty
 
+    # 導覽模式按左右鍵不應直接修改角色分流
     panel.move_to("role", "compact")
-    panel.handle("right")                        # alpha -> beta
+    panel.handle("right")
     assert not panel.closed
+    assert panel.draft_routes["compact"] == "alpha"
+    assert panel.is_dirty is False
+
+    # Enter 進入選取模式，按 Esc 或 q 取消還原而不關閉面板
+    panel.handle("enter")
+    assert panel.picking is not None
+    panel.insert("l")                            # candidate: alpha -> beta
+    panel.insert("q")                            # cancel picker (step back one level)
+    assert panel.picking is None
+    assert not panel.closed
+    assert panel.draft_routes["compact"] == "alpha"
+
+    # Enter 進選取 -> right -> Enter 確認並退出
+    _pick_choice(panel, "right")                 # alpha -> beta
+    assert not panel.closed
+    assert panel.picking is None
     assert panel.draft_routes["compact"] == "beta"
     assert panel.is_dirty is True
     assert DIRTY_BADGE in _text(panel.render(110, 28))
     assert probed == []
 
-    panel.handle("right")                        # beta -> "" (未指派)
+    _pick_choice(panel, "l")                     # beta -> "" (未指派)
     assert not panel.closed
     assert panel.draft_routes["compact"] == ""
     assert UNASSIGNED in _text(panel.render(110, 28))
 
-    panel.handle("right")                        # "" -> alpha（回到原值）
+    _pick_choice(panel, "right")                 # "" -> alpha（回到原值）
     assert panel.draft_routes["compact"] == "alpha"
     assert panel.is_dirty is False
 
@@ -208,10 +236,20 @@ def test_delete_default_and_last_node_clears_routes_and_n_cancels():
     panel = ModelManagerPanel(lambda: _snap_with("default"))
     assert panel.draft_routes["lead"] == "default"
 
-    # 按 d 進入刪除確認，按 n 取消，不關閉面板
+    # 按 d 進入刪除確認，Enter 與 d 都不會確認刪除，按 n 取消，不關閉面板
     panel.insert("d")
     assert panel.confirm == ("delete", "default")
     assert not panel.closed
+    panel.handle("enter")
+    assert panel.confirm is None
+    assert "default" in panel.draft_nodes
+
+    panel.insert("d")
+    panel.insert("d")
+    assert panel.confirm is None
+    assert "default" in panel.draft_nodes
+
+    panel.insert("d")
     panel.insert("n")
     assert panel.confirm is None
     assert not panel.closed
@@ -246,11 +284,13 @@ def test_escape_dirty_draft_prompts_confirmation_and_ctrl_s_returns_exact_change
     panel.form.cursor = panel.form.row_index("name")
     _type_field(panel, "cloud")
     panel.form.cursor = panel.form.row_index("provider")
-    panel.handle("right")                        # openai -> anthropic
+    _pick_choice(panel, "right")                 # openai -> anthropic
     panel.handle("c-s")
     panel.move_to("role", "lead")
-    panel.handle("right")                        # "" -> side
-    panel.insert("u")                            # user -> project
+    _pick_choice(panel, "right")                 # "" -> side
+    panel.insert("u")                            # 開啟寫入範圍選取模式
+    panel.handle("right")                        # user -> project
+    panel.handle("enter")
     assert panel.scope == "project"
 
     # 有未儲存變更時按 Esc：進入放棄確認，不立即關閉
@@ -280,7 +320,7 @@ def test_escape_dirty_draft_prompts_confirmation_and_ctrl_s_returns_exact_change
 def test_escape_dirty_draft_y_discards_and_closes_with_none():
     panel = ModelManagerPanel(lambda: _snap_with("a", "b"))
     panel.move_to("role", "compact")
-    panel.handle("right")
+    _pick_choice(panel, "right")
     assert panel.is_dirty is True
 
     panel.insert("q")
@@ -289,6 +329,109 @@ def test_escape_dirty_draft_y_discards_and_closes_with_none():
     panel.insert("y")
     assert panel.closed is True
     assert panel.result is None
+
+
+def test_unix_nav_in_model_manager_settings_pager_and_constants_reset_confirm():
+    from penna.cli.pager import PagerPanel
+    from penna.cli.panel import ConfigRow, ConstantRow, SettingsPanel
+
+    # 1. ModelManagerPanel j/k/g/G 導覽
+    mm = ModelManagerPanel(lambda: _snap_with("a", "b"))
+    assert mm.current_row() == ("node", "a")
+    mm.insert("j")
+    assert mm.current_row() == ("node", "b")
+    mm.insert("G")
+    assert mm.current_row()[0] == "save"
+    mm.insert("g")
+    assert mm.current_row() == ("node", "a")
+    mm.insert("j")
+    mm.insert("k")
+    assert mm.current_row() == ("node", "a")
+
+    # 2. SettingsPanel Config 選項列 h/l 選取與 q 退回一層，Constants r 還原需 y/n 確認
+    committed: list[tuple[str, object]] = []
+    resets: list[tuple[str, object, str]] = []
+    sp = SettingsPanel(
+        tab="Config",
+        views={"Status": lambda w: [], "Usage": lambda w: [], "Stats": lambda w: []},
+        rows=lambda: [
+            ConfigRow("mode", "default", "default", "choice", ("default", "plan", "auto"), "default"),
+            ConfigRow("theme", "dark", "dark", "choice", ("dark", "light"), "dark"),
+        ],
+        on_set=lambda k, v: (committed.append((k, v)) is None, "ok"),
+        constants=lambda: [
+            ConstantRow("MAX_TURNS", "runtime", "40", "40", "local", "40", "1..500", False, "max turns"),
+        ],
+        on_constant=lambda name, raw, scope: (resets.append((name, raw, scope)) is None, "reset"),
+    )
+    sp.insert("j")
+    assert sp.cursor == 1
+    sp.insert("k")
+    assert sp.cursor == 0
+    sp.handle("enter")
+    assert sp.picking == 0
+    sp.insert("l")
+    assert sp.picking == 1
+    sp.insert("q")                               # q 退回選取模式，不關閉面板
+    assert sp.picking is None and not sp.closed
+    assert committed == []
+    sp.handle("enter")
+    sp.insert("l")
+    sp.handle("enter")
+    assert committed == [("mode", "plan")]
+
+    # Constants 分頁：按 r 先進確認，Enter 不執行還原，按 y 才還原
+    sp.tab = "Constants"
+    sp.insert("r")
+    assert sp.confirm_reset == "MAX_TURNS"
+    sp.handle("enter")
+    assert sp.confirm_reset is None and resets == []
+    sp.insert("r")
+    sp.insert("y")
+    assert resets == [("MAX_TURNS", None, "user")]
+
+    # 3. PagerPanel 支援 j/k/g/G 捲動
+    pager = PagerPanel("log", lambda: [f"line {i}" for i in range(40)])
+    pager.render(80, 12)
+    pager.insert("g")
+    assert pager.top == 0
+    pager.insert("j")
+    assert pager.top == 1
+    pager.insert("k")
+    assert pager.top == 0
+    pager.insert("G")
+    assert pager.top is None
+
+
+@pytest.mark.asyncio
+async def test_bottom_agent_panel_x_requires_y_confirmation_to_stop_running_subagent(tmp_path):
+    from penna.runtime.agent_registry import AgentRow
+
+    stopped: list[str] = []
+    running_row = AgentRow(
+        id="sub1", name="sub1", title="researcher", description="scan", model="m", background=True,
+        status="running", activity="執行 Read", since_wall=0.0, elapsed_s=5.0,
+        prompt_tokens=100, completion_tokens=50, stoppable=True,
+    )
+    async with Harness(tmp_path) as h:
+        h.screen.agents_fn = lambda: [running_row]
+        h.screen.agent_stop = lambda name: (stopped.append(name) is None)
+        h.screen._select("sub1")
+
+        # 按 x 進入確認，不立即停止；按 Enter 取消
+        h.keys("x")
+        await until(lambda: h.screen._agent_confirm_stop == "sub1")
+        assert stopped == []
+        h.keys("\r")
+        await until(lambda: h.screen._agent_confirm_stop is None)
+        assert stopped == []
+
+        # 再按 x 後按 y 確認停止
+        h.keys("x")
+        await until(lambda: h.screen._agent_confirm_stop == "sub1")
+        h.keys("y")
+        await until(lambda: stopped == ["sub1"])
+        assert h.screen._agent_confirm_stop is None
 
 
 def test_probe_status_never_fakes_zero_ms_and_formats_real_ms_and_err():

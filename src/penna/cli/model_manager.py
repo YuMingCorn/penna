@@ -16,7 +16,7 @@ from prompt_toolkit.utils import get_cwidth
 from ..context.config import LOCAL_PROVIDER, mask_url_password
 from ..model.pool import VALID_ROLES, ModelNodeConfig
 from .model_panel import (NodeForm, blank_node_draft, draft_from_node)
-from .panel import DIM, MUTED, Fragments, clip, fit
+from .panel import DIM, MUTED, NAV_CHAR_KEYS, PICK_CHAR_KEYS, Fragments, clip, fit
 from .theme import current_theme
 
 SCOPES = ("user", "project", "local")
@@ -28,11 +28,12 @@ PROBING = "探測中…"
 DIRTY_BADGE = "* 未儲存變更"
 ERROR, OK, WARN = "fg:#ef4444", "fg:#22c55e", "fg:#eab308"
 
-HINT_NODES = "↑/↓ 移動 · a 新增 · e/Enter 編輯 · d 刪除 · p 探測 · P 全部探測 · u 範圍 · Ctrl+S 儲存 · Esc 關閉"
-HINT_ROLES = "↑/↓ 移動 · ←/→ 換節點（草稿）· a 新增 · u 範圍 · Ctrl+S 儲存 · Esc 關閉"
-HINT_SCOPE = "←/→ 或 u 切換寫入範圍 · Ctrl+S 儲存 · Esc 關閉"
-HINT_SAVE = "Enter 或 Ctrl+S 確認儲存變更 · Esc 關閉"
-DISCARD_PROMPT = "有未儲存變更，按 y 放棄，其他鍵繼續編輯"
+HINT_NODES = "↑/↓/j/k 移動 · a 新增 · e/Enter 編輯 · d 刪除 · p 探測 · P 全部探測 · u 範圍 · Ctrl+S 儲存 · Esc/q 關閉"
+HINT_ROLES = "↑/↓/j/k 移動 · Enter 進入選取 · a 新增 · u 範圍 · Ctrl+S 儲存 · Esc/q 關閉"
+HINT_SCOPE = "Enter 或 u 進入範圍選取 · Ctrl+S 儲存 · Esc/q 關閉"
+HINT_PICK = "←/→ 或 h/l 選擇 · Enter 確認並退出 · Esc/q 取消"
+HINT_SAVE = "Enter 或 Ctrl+S 確認儲存變更 · Esc/q 關閉"
+DISCARD_PROMPT = "有未儲存變更，按 y 放棄，按 n 或 Esc 繼續編輯"
 
 
 @dataclass(frozen=True)
@@ -144,6 +145,7 @@ class ModelManagerPanel:
 
         self.subview = "main"                       # "main" | "form"
         self.form: NodeForm | None = None
+        self.picking: tuple[str, str, int] | None = None  # ("role" | "scope", key, candidate_idx)
         self.confirm: tuple[str, str] | None = None # ("delete", node_name) | ("discard", "")
         self.probes: dict[str, Any] = {}            # node_name -> ProbeResult | PROBING | Exception
         self._initial_status: dict[str, str] = {}
@@ -252,6 +254,7 @@ class ModelManagerPanel:
         self._cancel_probes()
         self.form = None
         self.subview = "main"
+        self.picking = None
         self.confirm = None
         self.result = result
         self.closed = True
@@ -262,6 +265,7 @@ class ModelManagerPanel:
     # ---- 子畫面切換 ----
 
     def open_add_form(self) -> None:
+        self.picking = None
         self.confirm = None
         self.message = None
         self.form = NodeForm(
@@ -276,6 +280,7 @@ class ModelManagerPanel:
         cfg = self._draft_nodes.get(name)
         if cfg is None:
             return
+        self.picking = None
         self.confirm = None
         self.message = None
         self.form = NodeForm(
@@ -335,6 +340,9 @@ class ModelManagerPanel:
                 return
             self.message = (MUTED, "已取消刪除" if kind == "delete" else "繼續編輯草稿")
             return
+        if self.picking is not None:
+            self._handle_pick(key)
+            return
         self.message = None
         if key in ("escape", "c-c", "c-d"):
             self._request_close()
@@ -346,7 +354,11 @@ class ModelManagerPanel:
             step = {"up": -1, "down": 1, "pageup": -5, "pagedown": 5, "home": -10 ** 9, "end": 10 ** 9}[key]
             self._cursor = max(0, min(self._cursor + step, len(self.rows()) - 1))
         elif key in ("left", "right"):
-            self._adjust(-1 if key == "left" else 1)
+            kind, _ = self.current_row()
+            if kind in ("role", "scope"):
+                self.message = (MUTED, "按 Enter 進入選取模式，再以 ←/→ 或 h/l 切換")
+            else:
+                self.message = (MUTED, "導覽模式下 ←/→ 不會修改設定")
         elif key == "enter":
             self._enter()
         elif key == "delete":
@@ -365,7 +377,7 @@ class ModelManagerPanel:
             self.confirm = None
             low = text.lower()
             if kind == "delete":
-                if low in ("y", "d"):
+                if low == "y":
                     self._delete_node_draft(target)
                 else:
                     self.message = (MUTED, "已取消刪除")
@@ -375,13 +387,23 @@ class ModelManagerPanel:
                 else:
                     self.message = (MUTED, "繼續編輯草稿")
             return
+        if self.picking is not None:
+            if text == "q":
+                self.picking = None
+                self.message = (MUTED, "已取消修改")
+            elif text in PICK_CHAR_KEYS:
+                self._handle_pick(PICK_CHAR_KEYS[text])
+            return
         self.message = None
         if text == "q":
             self._request_close()
+        elif text in NAV_CHAR_KEYS:
+            self.handle(NAV_CHAR_KEYS[text])
         elif text == "a":
             self.open_add_form()
         elif text == "u":
-            self._cycle_scope(1)
+            self.move_to("scope", SCOPE_ROW)
+            self._start_pick("scope", SCOPE_ROW)
         elif text == "P":
             self._start_probe(list(self._draft_nodes))
         elif text == "e":
@@ -399,9 +421,9 @@ class ModelManagerPanel:
             else:
                 self.message = (MUTED, "先移到要探測的節點列，或按 P 探測全部節點")
         elif text == " ":
-            kind, _ = self.current_row()
+            kind, value = self.current_row()
             if kind in ("role", "scope"):
-                self._adjust(1)
+                self._start_pick(kind, value)
             elif kind == "save":
                 self.save()
 
@@ -424,35 +446,51 @@ class ModelManagerPanel:
         pos = next((i for i, (sec, _) in enumerate(starts) if sec == cur_section), 0)
         self._cursor = starts[(pos + delta) % len(starts)][1]
 
-    def _cycle_scope(self, delta: int) -> None:
-        idx = SCOPES.index(self.scope) if self.scope in SCOPES else 0
-        self.scope = SCOPES[(idx + delta) % len(SCOPES)]
-        self.message = (MUTED, f"寫入範圍已切換為 {self.scope}")
-
-    def _adjust(self, delta: int) -> None:
-        kind, value = self.current_row()
+    def _pick_options(self, kind: str) -> list[str]:
         if kind == "scope":
-            self._cycle_scope(delta)
-            return
-        if kind != "role":
-            self.message = (MUTED, "←/→ 用在角色分流與寫入範圍；按 ↓ 或 Tab 移到角色分流")
-            return
-        names = list(self._draft_nodes)
-        if not names:
+            return list(SCOPES)
+        return ["", *self._draft_nodes]
+
+    def _start_pick(self, kind: str, value: str) -> None:
+        if kind == "role" and not self._draft_nodes:
             self.message = (MUTED, "尚未新增節點，請先按 a 新增")
             return
-        options = ["", *names]
-        now = self._draft_routes.get(value, "")
+        options = self._pick_options(kind)
+        now = self.scope if kind == "scope" else self._draft_routes.get(value, "")
         idx = options.index(now) if now in options else 0
-        chosen = options[(idx + delta) % len(options)]
-        self._draft_routes[value] = chosen
+        self.picking = (kind, value, idx)
+        self.message = None
+
+    def _handle_pick(self, key: str) -> None:
+        assert self.picking is not None
+        kind, target, idx = self.picking
+        options = self._pick_options(kind)
+        if key in ("escape", "c-c", "c-d"):
+            self.picking = None
+            self.message = (MUTED, "已取消修改")
+        elif key in ("left", "up", "s-tab"):
+            self.picking = (kind, target, (idx - 1) % len(options))
+        elif key in ("right", "down", "tab"):
+            self.picking = (kind, target, (idx + 1) % len(options))
+        elif key in ("enter", "c-s"):
+            chosen = options[idx]
+            self.picking = None
+            if kind == "scope":
+                self.scope = chosen
+                self.message = (MUTED, f"寫入範圍已切換為 {chosen}")
+            else:
+                self._draft_routes[target] = chosen
+                shown = chosen or UNASSIGNED
+                self.message = (OK, f"{target} 草稿已指派為 {shown}")
+            if key == "c-s":
+                self.save()
 
     def _enter(self) -> None:
         kind, value = self.current_row()
         if kind == "node":
             self.open_edit_form(value)
         elif kind in ("role", "scope"):
-            self._adjust(1)
+            self._start_pick(kind, value)
         elif kind == "save":
             self.save()
 
@@ -464,7 +502,7 @@ class ModelManagerPanel:
         self.confirm = ("delete", name)
         roles = [r for r in VALID_ROLES if self._draft_routes.get(r) == name]
         extra = f"（會一併清除角色 {'、'.join(roles)} 的指派）" if roles else ""
-        self.message = (WARN, f"刪除節點 {name}{extra}？按 y 或 d 確認，按 n 或其他鍵取消")
+        self.message = (WARN, f"刪除節點 {name}{extra}？按 y 確認，按 n 或 Esc 取消")
 
     def _delete_node_draft(self, name: str) -> None:
         if name not in self._draft_nodes:
@@ -624,20 +662,36 @@ class ModelManagerPanel:
         role_w = max(get_cwidth(r) for r in (*VALID_ROLES, SCOPE_ROW)) + 2
         for role in VALID_ROLES:
             on = cur_kind == "role" and cur_val == role
-            assigned = self._draft_routes.get(role, "")
+            picking_role = on and self.picking is not None and self.picking[0] == "role" and self.picking[1] == role
+            if picking_role and self.picking is not None:
+                opts = self._pick_options("role")
+                assigned = opts[self.picking[2]] if self.picking[2] < len(opts) else ""
+            else:
+                assigned = self._draft_routes.get(role, "")
             shown_val = assigned if assigned else UNASSIGNED
             line = [(f"bold fg:{accent}" if on else "", ("❯ " if on else "  ") + fit(role, role_w))]
-            val_style = f"reverse bold fg:{accent}" if on else ("" if assigned else DIM)
-            line.append((val_style, f" ‹ {shown_val} › " if on else f"   {shown_val}   "))
+            if picking_role:
+                val_style = f"reverse bold fg:{accent}"
+                val_text = f" ‹ {shown_val} › "
+            elif on:
+                val_style = f"bold fg:{accent}" if assigned else DIM
+                val_text = f"   {shown_val}   "
+            else:
+                val_style = "" if assigned else DIM
+                val_text = f"   {shown_val}   "
+            line.append((val_style, val_text))
             if on:
                 cursor_line = len(lines)
             lines.append(line)
 
         on_scope = cur_kind == "scope"
+        picking_scope = on_scope and self.picking is not None and self.picking[0] == "scope"
+        active_scope = SCOPES[self.picking[2]] if picking_scope and self.picking is not None else self.scope
         scope_line: Fragments = [(f"bold fg:{accent}" if on_scope else "", ("❯ " if on_scope else "  ") + fit(SCOPE_ROW, role_w))]
         for s in SCOPES:
-            chosen = s == self.scope
-            scope_line.append(((f"reverse bold fg:{accent}" if on_scope else f"bold fg:{accent}") if chosen else MUTED, f" {s} "))
+            chosen = s == active_scope
+            style = (f"reverse bold fg:{accent}" if picking_scope else f"bold fg:{accent}") if chosen else MUTED
+            scope_line.append((style, f" {s} "))
         if on_scope:
             cursor_line = len(lines)
         lines.append(scope_line)
@@ -661,15 +715,17 @@ class ModelManagerPanel:
                 text = f"位址 {mask_url_password(cfg.base_url) or '(官方端點)'}"
             return [(MUTED, fit(f"{value}：{text}", width))]
         if kind == "role":
-            return [(MUTED, fit(f"{value}：←/→ 切換此角色的草稿指派（可設為 {UNASSIGNED}），按 Ctrl+S 才儲存", width))]
+            return [(MUTED, fit(f"{value}：按 Enter 進入選取模式切換此角色的草稿指派（可設為 {UNASSIGNED}），按 Ctrl+S 才儲存", width))]
         if kind == "scope":
-            return [(MUTED, fit("選擇 Ctrl+S 儲存時要寫入的設定檔範圍（user / project / local）", width))]
+            return [(MUTED, fit("按 Enter 或 u 進入選取模式，決定 Ctrl+S 儲存時寫入的設定檔範圍（user / project / local）", width))]
         return [(MUTED, fit("按 Enter 或 Ctrl+S 一次套用所有節點與角色分流變更", width))]
 
     def _hint(self, width: int) -> Fragments:
         if self.message is not None:
             style, text = self.message
             return [(style, fit(text, width))]
+        if self.picking is not None:
+            return [(DIM, fit(HINT_PICK, width))]
         kind, _ = self.current_row()
         if kind == "node":
             hint = HINT_NODES

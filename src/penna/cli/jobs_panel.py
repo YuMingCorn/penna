@@ -1,6 +1,6 @@
-"""背景任務與監控串流即時檢視面板：顯示所有背景 Shell 與 Monitor 的狀態、執行時間與最新輸出尾端。
+"""背景作業與監控串流即時檢視面板：顯示所有背景 Shell 與 Monitor 的狀態、執行時間與最新輸出尾端。
 
-透過 `fetch_jobs` 與 `kill_job` 回呼解耦，不直接依賴 tools.bash 或 cli.screen。
+透過 `fetch_jobs`、`kill_job` 與 `detach_monitor` 回呼解耦，不直接依賴 tools.bash 或 cli.screen。
 符合 Penna 全螢幕／行內面板協定（render／handle／insert／editing／closed／field／live）。"""
 
 from __future__ import annotations
@@ -13,17 +13,17 @@ from typing import Any
 from prompt_toolkit.utils import get_cwidth
 
 from ..utils.humanize import format_duration
-from .panel import DIM, MUTED, Fragments, clip, fit
+from .panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, fit
 from .theme import current_theme
 
 OK, WARN, ERROR, MONITOR_COLOR = "fg:#22c55e", "fg:#eab308", "fg:#ef4444", "fg:#38bdf8"
-HINT_LIST = "↑/↓ 選任務 · PgUp/PgDn 捲動輸出 · Tab 切換輸出焦點 · r 更新 · x/d 中止 · Esc/q 關閉"
-HINT_DETAIL = "↑/↓/PgUp/PgDn 捲動輸出 · Home/End 頂端/尾端 · Tab 回清單 · r 更新 · x/d 中止 · Esc/q 關閉"
+HINT_LIST = "↑/↓/j/k 選作業 · Enter 進輸出 · Tab 切換焦點 · r 更新 · u 解除監看 · x/d 中止 · Esc/q 關閉"
+HINT_DETAIL = "↑/↓/j/k 捲動輸出 · g/G 頂端/尾端 · Tab/Esc/q 回清單 · r 更新 · u 解除監看 · x/d 中止"
 
 
 @dataclass(frozen=True)
 class JobSnapshot:
-    """一個背景 Bash 任務或 Monitor 串流的唯讀快照。"""
+    """一個背景 Shell 作業或 Monitor 串流的唯讀快照。"""
     job_id: str
     kind: str = "shell"                   # "monitor" | "shell"
     command: str = ""
@@ -35,6 +35,7 @@ class JobSnapshot:
     events: int = 0
     stop_reason: str = ""
     agent: str = ""
+    attached: bool = False
 
 
 def _coerce_snapshot(item: Any) -> JobSnapshot:
@@ -54,6 +55,7 @@ def _coerce_snapshot(item: Any) -> JobSnapshot:
         events=int(getattr(item, "events", 0) or 0),
         stop_reason=str(getattr(item, "stop_reason", "") or ""),
         agent=str(getattr(item, "agent", "") or ""),
+        attached=bool(getattr(item, "attached", False)),
     )
 
 
@@ -102,7 +104,7 @@ def _job_summary(job: JobSnapshot) -> str:
 
 
 class JobsPanel:
-    """背景任務與 Monitor 串流檢視面板。"""
+    """背景作業與 Monitor 串流檢視面板。"""
 
     live = True
 
@@ -111,6 +113,7 @@ class JobsPanel:
         fetch_jobs: Callable[[], Sequence[Any]],
         kill_job: Callable[[str], bool | tuple[bool, str]] | None = None,
         *,
+        detach_monitor: Callable[[str], bool | tuple[bool, str]] | None = None,
         refresh_interval_s: float = 0.5,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -118,6 +121,7 @@ class JobsPanel:
 
         self._fetch_jobs = fetch_jobs
         self._kill_job = kill_job
+        self._detach_monitor = detach_monitor
         self._refresh_interval_s = max(0.0, refresh_interval_s)
         self._clock = clock
         self.field = Buffer(multiline=False)
@@ -146,7 +150,7 @@ class JobsPanel:
         try:
             items = list(self._fetch_jobs())
         except Exception as exc:  # noqa: BLE001
-            self.message = (ERROR, f"無法讀取背景任務清單：{exc}")
+            self.message = (ERROR, f"無法讀取背景作業清單：{exc}")
             return
         prev_id = self._selected_id
         self.jobs = [_coerce_snapshot(item) for item in items]
@@ -187,7 +191,13 @@ class JobsPanel:
             self.message = (MUTED, "已取消中止")
             return
         self.message = None
-        if key in ("escape", "c-c", "c-d"):
+        if key == "escape":
+            if self.focus_area == "detail":
+                self.focus_area = "list"
+            else:
+                self.closed = True
+            return
+        if key in ("c-c", "c-d"):
             self.closed = True
             return
         if key in ("tab", "s-tab"):
@@ -221,17 +231,24 @@ class JobsPanel:
             return
         if self.confirm_kill is not None:
             job_id, self.confirm_kill = self.confirm_kill, None
-            if text.lower() in ("y", "x", "d"):
+            if text.lower() == "y":
                 self._execute_kill(job_id)
             else:
                 self.message = (MUTED, "已取消中止")
             return
         self.message = None
         if text == "q":
-            self.closed = True
+            if self.focus_area == "detail":
+                self.focus_area = "list"
+            else:
+                self.closed = True
+        elif text in NAV_CHAR_KEYS:
+            self.handle(NAV_CHAR_KEYS[text])
         elif text == "r":
             self.refresh()
-            self.message = (MUTED, "已重新整理背景任務與輸出")
+            self.message = (MUTED, "已重新整理背景作業與輸出")
+        elif text == "u":
+            self._execute_detach()
         elif text in ("x", "d"):
             self._ask_kill()
         elif text == " ":
@@ -248,16 +265,19 @@ class JobsPanel:
     def _ask_kill(self) -> None:
         job = self.selected_job()
         if job is None:
-            self.message = (MUTED, "沒有可中止的任務")
+            self.message = (MUTED, "沒有可中止的作業")
             return
         if not job.running:
             self.message = (MUTED, f"{job.job_id} 已經結束，不需要中止")
             return
         if self._kill_job is None:
-            self.message = (MUTED, "目前未提供中止任務的回呼")
+            self.message = (MUTED, "目前未提供中止作業的回呼")
             return
         self.confirm_kill = job.job_id
-        self.message = (WARN, f"中止背景任務 {job.job_id}？按 y / x 確認，按 n 或其他鍵取消")
+        if job.kind.lower() == "monitor" and job.attached:
+            self.message = (WARN, f"中止背景作業 {job.job_id} 與底層行程？（僅解除監看請按 u）按 y 確認，按 n 或 Esc 取消")
+        else:
+            self.message = (WARN, f"中止背景作業 {job.job_id}？按 y 確認，按 n 或 Esc 取消")
 
     def _execute_kill(self, job_id: str) -> None:
         if self._kill_job is None:
@@ -271,7 +291,37 @@ class JobsPanel:
             ok, msg = bool(res[0]), str(res[1])
         else:
             ok = bool(res)
-            msg = f"已中止背景任務 {job_id}" if ok else f"無法中止 {job_id}（可能已結束）"
+            msg = f"已中止背景作業 {job_id}" if ok else f"無法中止 {job_id}（可能已結束）"
+        self.refresh()
+        self.message = (OK if ok else ERROR, msg)
+
+    def _execute_detach(self) -> None:
+        job = self.selected_job()
+        if job is None:
+            self.message = (MUTED, "沒有可解除監看的作業")
+            return
+        if not job.running:
+            self.message = (MUTED, f"{job.job_id} 已經結束")
+            return
+        if job.kind.lower() != "monitor":
+            self.message = (MUTED, f"{job.job_id} 目前沒有掛載 Monitor")
+            return
+        if not job.attached:
+            self.message = (MUTED, f"{job.job_id} 是獨立 Monitor，請按 x 或 d 中止行程")
+            return
+        if self._detach_monitor is None:
+            self.message = (MUTED, "目前未提供解除監看的回呼")
+            return
+        try:
+            res = self._detach_monitor(job.job_id)
+        except Exception as exc:  # noqa: BLE001
+            self.message = (ERROR, f"解除監看 {job.job_id} 失敗：{exc}")
+            return
+        if isinstance(res, tuple):
+            ok, msg = bool(res[0]), str(res[1])
+        else:
+            ok = bool(res)
+            msg = f"已解除掛載監看 {job.job_id}，原背景作業持續執行" if ok else f"無法解除監看 {job.job_id}"
         self.refresh()
         self.message = (OK if ok else ERROR, msg)
 
@@ -285,7 +335,7 @@ class JobsPanel:
 
         running_n = sum(1 for j in self.jobs if j.running)
         title: Fragments = [
-            (f"bold fg:{accent}", " 背景任務與監控 "),
+            (f"bold fg:{accent}", " 背景作業與監控 "),
             (DIM, f" 共 {len(self.jobs)} 項 · {running_n} 執行中 · 焦點：{'清單' if self.focus_area == 'list' else '輸出'}"),
         ]
 
@@ -327,7 +377,7 @@ class JobsPanel:
         rows_h = max(1, height - 1)
         out: list[Fragments] = [clip(header, width)]
         if not self.jobs:
-            out.append([(MUTED, "  （目前沒有背景任務或監控串流）")])
+            out.append([(MUTED, "  （目前沒有背景作業或監控串流）")])
             out += [[] for _ in range(height - len(out))]
             return out
 
@@ -360,7 +410,7 @@ class JobsPanel:
         if job is None:
             self._detail_last_top = self._detail_last_max = 0
             bar: Fragments = [(DIM, "── 輸出內容 " + "─" * max(0, width - 12))]
-            body: list[Fragments] = [[(MUTED, "  （請先啟動背景任務或 Monitor）")]]
+            body: list[Fragments] = [[(MUTED, "  （請先啟動背景作業或 Monitor）")]]
             body += [[] for _ in range(height - len(body))]
             return bar, body
 
@@ -377,9 +427,10 @@ class JobsPanel:
         self._detail_last_top, self._detail_last_max = top, top_max
 
         kind_text, _ = _kind_badge(job)
+        attached_note = " 掛載" if job.kind.lower() == "monitor" and job.attached else ""
         pos_note = "尾端" if top >= top_max else f"第 {top + 1}–{min(len(wrapped), top + height)} / {len(wrapped)} 行"
         events_note = f" · {job.events} 事件" if job.kind.lower() == "monitor" else ""
-        head = f"── 輸出：{job.job_id} ({kind_text}{events_note} · {pos_note}) "
+        head = f"── 輸出：{job.job_id} ({kind_text}{attached_note}{events_note} · {pos_note}) "
         bar_style = f"bold fg:{accent}" if self.focus_area == "detail" else MUTED
         bar = [(bar_style, head + "─" * max(0, width - get_cwidth(head)))]
 

@@ -1,8 +1,8 @@
-"""/model 的節點表單與新增面板：提供共用的 NodeDraft、ProviderTemplate、NodeForm（內嵌於 /model 主面板）
-以及保留獨立的 ModelAddPanel。
+"""/model 與 /model add 共用的節點表單（NodeForm）、NodeDraft 與供應商範本。
 
 字面的 API key 在畫面上一律只顯示遮罩（sk-***1234），編輯時顯示成圓點。
-新增節點的預設表單一律保持 100% 空白，供應商範本只在使用者主動開啟範本選單並選取時才套用。"""
+新增節點的預設表單一律保持 100% 空白，供應商範本只在使用者主動開啟範本選單並選取時才套用。
+所有可編輯欄位（文字與選項）統一採兩段式 Enter 進出編輯，Esc/q 逐層返回。"""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from prompt_toolkit.utils import get_cwidth
 from ..context.config import LOCAL_PROVIDER, PROVIDER_NAMES, mask_api_key, mask_url_password, parse_token_count, \
     valid_env_name
 from .keymap import CURSOR_MARK, delete_selection, paste_as_one_line, selection_span
-from .panel import DIM, MUTED, Fragments, clip, cursor_view, fit, selected_view
+from .panel import DIM, MUTED, NAV_CHAR_KEYS, PICK_CHAR_KEYS, Fragments, clip, cursor_view, fit, selected_view
 from .theme import current_theme
 
 TIERS = ("primary", "fast", "low")
@@ -33,11 +33,13 @@ SAVE = "[確認儲存]"
 APPLY_ACTION = "[套用到草稿]"
 TEMPLATE_ACTION = "[從範本填入…]"
 SECRET_DOT = "•"
-HINT_LIST = "↑/↓ 選模型或參數 · ←/→ 調整 · Enter 編輯 · Tab 模型／參數 · Ctrl+S 儲存 · Esc 取消"
-HINT_EDIT = "輸入後按 Enter 套用 · Esc 放棄這次修改 · Ctrl+A 全選 · Shift+←/→ 選取 · Ctrl+S 套用並儲存"
-HINT_FORM = "↑/↓ 選欄位 · ←/→ 調選項 · Enter 編輯 · t 選擇範本 · Ctrl+S 套用到草稿 · Esc 返回清單"
-HINT_TEMPLATE = "↑/↓ 選擇供應商範本 · Enter 套用範本 · Esc 返回空白表單"
-ERROR, OK = "fg:#ef4444", "fg:#22c55e"
+HINT_EDIT = "輸入後按 Enter 確認並退出 · Esc 放棄修改 · Ctrl+A 全選 · Ctrl+S 確認並送出"
+HINT_PICK = "←/→ 或 h/l 選擇 · Enter 確認並退出 · Esc/q 取消"
+HINT_FORM = "↑/↓/j/k 移動 · Enter 進入編輯/選取 · t 範本 · Ctrl+S 套用 · Esc/q 返回"
+HINT_FORM_STANDALONE = "↑/↓/j/k 移動 · Enter 進入編輯/選取 · t 範本 · Ctrl+S 儲存 · Esc/q 關閉"
+HINT_TEMPLATE = "↑/↓/j/k 選擇供應商範本 · Enter 套用範本 · Esc/q 返回表單"
+DISCARD_FORM_PROMPT = "表單有未套用變更，按 y 放棄，按 n 或 Esc 繼續編輯"
+ERROR, OK, WARN = "fg:#ef4444", "fg:#22c55e", "fg:#eab308"
 
 PARAM_HELP = {
     "name": "節點名稱：/model use 和 /model route 用它來指定；不能有空白或冒號",
@@ -49,8 +51,8 @@ PARAM_HELP = {
     "auth_mode": "金鑰來源：env 從環境變數讀（建議）、api_key 直接給金鑰（只存進 ~/.penna/.env，設定檔只記變數名稱）、none 不需要金鑰",
     "api_key_env": "放金鑰的環境變數名稱（例如 OPENAI_API_KEY），不是金鑰本身",
     "api_key": "金鑰本身；只會存進 ~/.penna/.env 的 PENNA_KEY_<節點名稱>，不進任何設定檔，畫面上只顯示遮罩",
-    "context_tokens": "上下文視窗：auto 自動偵測；custom 按 Enter 輸入 tokens 數（例如 200k）",
-    SAVE: "按 Enter 或 Ctrl+S 新增這個節點；同名的節點會被取代",
+    "context_tokens": "上下文視窗：按 Enter 選取預設值；選 custom 後按 Enter 直接輸入 tokens 數（例如 200k）",
+    SAVE: "按 Enter 或 Ctrl+S 儲存這個節點；同名的節點會被取代",
     APPLY_ACTION: "按 Enter 或 Ctrl+S 把這個節點套用到草稿並返回主清單（還沒寫入磁碟）",
     TEMPLATE_ACTION: "選用常見供應商範本快速填入欄位（Ollama、vLLM、Anthropic、Gemini、OpenAI/Codex）",
 }
@@ -149,14 +151,6 @@ class NodeDraft:
     context_tokens: int = 0
     custom_ctx: bool = False
     base: Any = None
-
-
-@dataclass(frozen=True)
-class ModelEntry:
-    label: str
-    note: str
-    draft: NodeDraft
-    existing: bool = False
 
 
 def blank_node_draft() -> NodeDraft:
@@ -316,11 +310,11 @@ def _shown_param(d: NodeDraft, key: str, existing: set[str], *, original_name: s
 
 
 class NodeForm:
-    """內嵌在 ModelManagerPanel 的單節點新增／編輯子畫面。
+    """/model 內嵌與 /model add 獨立模式共用的單節點新增／編輯表單。
 
-    共用外層面板的 `field`（prompt_toolkit Buffer），切換輸入焦點時不需要關掉再重開面板。
-    新增模式預設為 100% 空白欄位；只有在使用者主動按 `t` 或啟動 `[從範本填入…]` 並按 Enter 時，
-    才會把供應商範本套用到表單欄位。
+    - 內嵌於 ModelManagerPanel 時（scope=""），確認後套用到記憶體草稿並返回主清單。
+    - 獨立開啟於 /model add 時（scope 非空），提供寫入範圍列並在確認後直接關閉回傳 result。
+    - 文字與選項欄位皆採兩段式 Enter：Enter 進入編輯或選取模式，再按 Enter 確認並退出，Esc 取消還原。
     """
 
     def __init__(
@@ -332,31 +326,57 @@ class NodeForm:
         existing: Collection[str] = (),
         field: Any = None,
         templates: tuple[ProviderTemplate, ...] = PROVIDER_TEMPLATES,
+        scope: str = "",
+        targets: dict[str, str] | None = None,
     ) -> None:
         from prompt_toolkit.buffer import Buffer
 
         self.draft = replace(draft) if draft is not None else blank_node_draft()
+        self._initial_draft = replace(self.draft)
         self.mode = mode
         self.original_name = original_name
         self.existing = set(existing)
+        self.scope = scope if scope in SCOPES else ("" if not scope else SCOPES[0])
+        self._initial_scope = self.scope
+        self.targets = dict(targets or {})
         self.field = field if field is not None else Buffer(multiline=False)
         self.templates = templates
         self.cursor = 0
         self.editing = False
         self.editing_key = ""
+        self.picking_choice: tuple[str, int] | None = None
         self.picking_template = False
         self.template_cursor = 0
+        self.confirm_discard = False
         self.message: tuple[str, str] | None = None
         self.done = False
         self.cancelled = False
         self.submitted: Any = None
         self._top = 0
 
+    @property
+    def closed(self) -> bool:
+        return self.done
+
+    @property
+    def result(self) -> Any:
+        return self.submitted
+
+    @property
+    def is_dirty(self) -> bool:
+        return self.draft != self._initial_draft or self.scope != self._initial_scope
+
+    def _keys(self) -> list[str]:
+        return param_keys(self.draft) + ([SCOPE_ROW] if self.scope else [])
+
+    def _submit_label(self) -> str:
+        return SAVE if self.scope else APPLY_ACTION
+
     def rows(self) -> list[tuple[str, str]]:
-        out = [("param", k) for k in param_keys(self.draft)]
+        out = [("param", k) for k in self._keys()]
         if self.templates:
             out.append(("action", TEMPLATE_ACTION))
-        out.append(("action", APPLY_ACTION))
+        out.append(("action", self._submit_label()))
         return out
 
     def current_row(self) -> tuple[str, str]:
@@ -368,18 +388,30 @@ class NodeForm:
         return next(i for i, (_, k) in enumerate(self.rows()) if k == key)
 
     def current_choice(self, key: str) -> str:
+        if key == SCOPE_ROW:
+            return self.scope
         return ctx_label(self.draft) if key == "context_tokens" else str(getattr(self.draft, key))
 
     def handle(self, key: str) -> None:
+        if self.confirm_discard:
+            self.confirm_discard = False
+            if key in ("c-c", "c-d"):
+                self.cancelled = self.done = True
+            else:
+                self.message = (MUTED, "繼續編輯表單")
+            return
         if self.editing:
             self._handle_edit(key)
+            return
+        if self.picking_choice is not None:
+            self._handle_choice_pick(key)
             return
         if self.picking_template:
             self._handle_template_pick(key)
             return
         self.message = None
         if key in ("escape", "c-c", "c-d"):
-            self.cancelled = self.done = True
+            self._request_cancel()
         elif key == "c-s":
             self.submit()
         elif key in ("up", "down", "pageup", "pagedown"):
@@ -393,7 +425,9 @@ class NodeForm:
             step = 1 if key == "tab" else -1
             self.cursor = (self.cursor + step) % len(self.rows())
         elif key in ("left", "right"):
-            self._adjust(-1 if key == "left" else 1)
+            kind, _ = self.current_row()
+            if kind == "param":
+                self.message = (MUTED, "請先按 Enter 進入編輯或選取模式")
         elif key == "enter":
             self._activate()
 
@@ -407,23 +441,45 @@ class NodeForm:
             return
         if pasted:
             return
+        if self.confirm_discard:
+            self.confirm_discard = False
+            if text.lower() == "y":
+                self.cancelled = self.done = True
+            else:
+                self.message = (MUTED, "繼續編輯表單")
+            return
+        if self.picking_choice is not None:
+            if text == "q":
+                key = self.picking_choice[0]
+                self.picking_choice = None
+                self.message = (MUTED, f"{key} 沒有修改")
+            elif text in PICK_CHAR_KEYS:
+                self._handle_choice_pick(PICK_CHAR_KEYS[text])
+            return
         if self.picking_template:
             if text == "q":
                 self.picking_template = False
                 self.message = (MUTED, "已取消套用範本")
+            elif text in NAV_CHAR_KEYS:
+                self._handle_template_pick(NAV_CHAR_KEYS[text])
             return
         if text == "t" and self.templates:
             self.picking_template = True
             self.template_cursor = 0
             self.message = None
         elif text == "q":
-            self.cancelled = self.done = True
+            self._request_cancel()
+        elif text in NAV_CHAR_KEYS:
+            self.handle(NAV_CHAR_KEYS[text])
         elif text == " ":
-            kind, key = self.current_row()
-            if kind == "param" and key in CHOICES:
-                self._adjust(1)
-            elif kind == "action":
-                self._activate()
+            self._activate()
+
+    def _request_cancel(self) -> None:
+        if self.is_dirty:
+            self.confirm_discard = True
+            self.message = (WARN, DISCARD_FORM_PROMPT)
+        else:
+            self.cancelled = self.done = True
 
     def _handle_template_pick(self, key: str) -> None:
         if key in ("escape", "c-c", "c-d"):
@@ -443,21 +499,43 @@ class NodeForm:
             self.cursor = 0
             self.message = (OK, f"已套用範本：{tpl.label}")
 
-    def _adjust(self, delta: int) -> None:
-        kind, key = self.current_row()
-        if kind != "param" or key not in CHOICES:
-            self.message = (MUTED, "這一列按 Enter 編輯" if key in TEXT_KEYS else "←/→ 在這一列沒有作用")
-            return
+    def _start_choice_pick(self, key: str) -> None:
         options = CHOICES[key]
         now = self.current_choice(key)
-        value = options[(options.index(now) + delta) % len(options)] if now in options else options[0]
-        if key == "context_tokens":
-            self.draft.custom_ctx = value == CTX_CUSTOM
-            if not self.draft.custom_ctx:
-                self.draft.context_tokens = dict(CTX_PRESETS)[value]
-        else:
-            setattr(self.draft, key, value)
-        self.cursor = min(self.cursor, len(self.rows()) - 1)
+        idx = options.index(now) if now in options else 0
+        self.picking_choice = (key, idx)
+        self.message = None
+
+    def _handle_choice_pick(self, key: str) -> None:
+        assert self.picking_choice is not None
+        field_key, idx = self.picking_choice
+        options = CHOICES[field_key]
+        if key in ("escape", "c-c", "c-d"):
+            self.picking_choice = None
+            self.message = (MUTED, f"{field_key} 沒有修改")
+        elif key in ("left", "up", "s-tab"):
+            self.picking_choice = (field_key, (idx - 1) % len(options))
+        elif key in ("right", "down", "tab"):
+            self.picking_choice = (field_key, (idx + 1) % len(options))
+        elif key in ("enter", "c-s"):
+            chosen = options[idx]
+            self.picking_choice = None
+            if field_key == SCOPE_ROW:
+                self.scope = chosen
+                self.message = (OK, f"寫入範圍已切換為 {chosen}")
+            elif field_key == "context_tokens":
+                if chosen == CTX_CUSTOM:
+                    self._start_edit("context_tokens")
+                    return
+                self.draft.custom_ctx = False
+                self.draft.context_tokens = dict(CTX_PRESETS)[chosen]
+                self.message = (OK, f"context_tokens 已更新為 {chosen}")
+            else:
+                setattr(self.draft, field_key, chosen)
+                self.cursor = min(self.cursor, len(self.rows()) - 1)
+                self.message = (OK, f"{field_key} 已更新為 {chosen}")
+            if key == "c-s":
+                self.submit()
 
     def _activate(self) -> None:
         kind, key = self.current_row()
@@ -469,10 +547,8 @@ class NodeForm:
             else:
                 self.submit()
             return
-        if key == "context_tokens" and ctx_label(self.draft) == CTX_CUSTOM:
-            self._start_edit(key)
-        elif key in CHOICES:
-            self._adjust(1)
+        if key in CHOICES:
+            self._start_choice_pick(key)
         else:
             self._start_edit(key)
 
@@ -503,10 +579,9 @@ class NodeForm:
     def _apply_field(self) -> bool:
         key, value = self.editing_key, self.field.text.strip()
         d = self.draft
-        self.editing = False
         if key == "name":
             if not value or any(ch.isspace() or ch == ":" for ch in value):
-                return self._fail("節點名稱不能空白，也不能有空白或冒號", key)
+                return self._fail("節點名稱不能空白，也不能有空白或冒號", key, keep_editing=True)
             d.name = value
         elif key == "base_url":
             d.base_url = "" if value == "-" else value
@@ -514,24 +589,30 @@ class NodeForm:
             d.model = value
         elif key == "api_key_env":
             if value and not valid_env_name(value):
-                return self._fail("要填環境變數的名稱（例如 OPENAI_API_KEY），不是金鑰本身", key)
+                return self._fail("要填環境變數的名稱（例如 OPENAI_API_KEY），不是金鑰本身", key, keep_editing=True)
             d.api_key_env = value
         elif key == "api_key":
+            self.editing = False
             if not value:
                 self.message = (MUTED, "api_key 沒有修改（留空視為取消）")
                 return True
             d.api_key = value
+            self.message = (OK, "api_key 已更新")
+            return True
         elif key == "context_tokens":
             n = parse_token_count(value)
             if n is None:
-                return self._fail("上下文視窗要填 1024 以上的 tokens 數（例如 200000 或 200k）", key)
+                return self._fail("上下文視窗要填 1024 以上的 tokens 數（例如 200000 或 200k）", key, keep_editing=True)
             d.context_tokens = n
             d.custom_ctx = n not in dict(CTX_PRESETS).values()
+        self.editing = False
         self.message = (OK, f"{key} 已更新")
         return True
 
-    def _fail(self, text: str, key: str) -> bool:
+    def _fail(self, text: str, key: str, *, keep_editing: bool = False) -> bool:
         self.message = (ERROR, text)
+        if not keep_editing:
+            self.editing = False
         if key in {k for _, k in self.rows()}:
             self.cursor = self.row_index(key)
         return False
@@ -552,14 +633,19 @@ class NodeForm:
         if self.picking_template:
             title: Fragments = [
                 (f"bold fg:{accent}", " 選擇供應商範本 "),
-                (DIM, " 選取後會填入欄位，回表單可再自由修改；Esc 取消"),
+                (DIM, " 選取後會填入欄位，回表單可再自由修改；Esc/q 取消"),
             ]
             body, cursor_line = self._template_body(width)
         else:
             label = f" 編輯模型節點 · {self.original_name} " if self.mode == "edit" else " 新增模型節點（空白表單） "
+            if self.scope:
+                target = self.targets.get(self.scope, "")
+                note = f" 寫入 {self.scope}" + (f"：{target}" if target else "") + "；按 t 可選範本"
+            else:
+                note = " 確認後套用到草稿，回主畫面按 Ctrl+S 才寫入磁碟；按 t 可選範本"
             title = [
                 (f"bold fg:{accent}", label),
-                (DIM, " 確認後套用到草稿，回主畫面按 Ctrl+S 才寫入磁碟；按 t 可選範本"),
+                (DIM, note),
             ]
             body, cursor_line = self._form_body(width)
         top = min(max(self._top, cursor_line - body_h + 1), max(0, cursor_line - 1))
@@ -595,7 +681,7 @@ class NodeForm:
 
     def _form_body(self, width: int) -> tuple[list[Fragments], int]:
         accent = current_theme().accent
-        keys = param_keys(self.draft)
+        keys = self._keys()
         key_w = max(get_cwidth(k) for k in keys) + 2
         value_w = max(8, width - 2 - key_w)
         lines: list[Fragments] = [[(DIM, " 節點參數")]]
@@ -609,11 +695,12 @@ class NodeForm:
             lines.append(line)
         lines.append([])
         actions = [(idx, action_name) for idx, (kind, action_name) in enumerate(self.rows()) if kind == "action"]
+        submit_label = self._submit_label()
         for idx, action_name in actions:
             on = self.cursor == idx
             if on:
                 cursor_line = len(lines)
-            style = f"reverse bold fg:{accent}" if on else (f"fg:{accent}" if action_name == APPLY_ACTION else MUTED)
+            style = f"reverse bold fg:{accent}" if on else (f"fg:{accent}" if action_name == submit_label else MUTED)
             lines.append([("", "  "), (style, f" {action_name} ")])
         return lines, cursor_line
 
@@ -626,18 +713,23 @@ class NodeForm:
         return [(style + (" bold" if on else ""), fit(text, width))]
 
     def _choices(self, key: str, width: int, on: bool) -> Fragments:
-        now = self.current_choice(key)
+        picking = on and self.picking_choice is not None and self.picking_choice[0] == key
+        options = CHOICES[key]
+        active = options[self.picking_choice[1]] if picking and self.picking_choice is not None else self.current_choice(key)
         accent = current_theme().accent
         out: Fragments = []
         used = 0
-        for choice in CHOICES[key]:
+        for choice in options:
             label = f" {choice} "
             if used + get_cwidth(label) > width:
                 break
-            style = (f"reverse bold fg:{accent}" if on else f"bold fg:{accent}") if choice == now else MUTED
+            if choice == active:
+                style = f"reverse bold fg:{accent}" if picking else f"bold fg:{accent}"
+            else:
+                style = MUTED
             out.append((style, label))
             used += get_cwidth(label)
-        if key == "context_tokens" and now == CTX_CUSTOM:
+        if key == "context_tokens" and active == CTX_CUSTOM:
             extra = f" {self.draft.context_tokens:,} tokens" if self.draft.context_tokens else " （按 Enter 輸入 tokens 數）"
             extra = fit(extra, max(0, width - used)).rstrip()
             out.append(("", extra))
@@ -660,314 +752,10 @@ class NodeForm:
             return [(style, fit(text, width))]
         if self.editing:
             hint = HINT_EDIT
+        elif self.picking_choice is not None:
+            hint = HINT_PICK
         elif self.picking_template:
             hint = HINT_TEMPLATE
         else:
-            hint = HINT_FORM
+            hint = HINT_FORM_STANDALONE if self.scope else HINT_FORM
         return [(DIM, fit(hint, width))]
-
-
-class ModelAddPanel:
-    def __init__(self, entries: list[ModelEntry], *, existing: set[str] | frozenset[str] = frozenset(),
-                 target: str = "settings.local.json", scope: str = "", targets: dict[str, str] | None = None) -> None:
-        from prompt_toolkit.buffer import Buffer
-
-        if not entries:
-            raise ValueError("ModelAddPanel 至少要有一個模型")
-        self.entries = entries
-        self.existing = set(existing)
-        self.target = target
-        self.scope = scope                  # 空字串＝面板不提供選範圍（舊的呼叫方式）；否則 scope 列可以在 user、project、local 之間切
-        self.targets = dict(targets or {})
-        self.selected = 0
-        self.cursor = 0
-        self.editing = False
-        self.editing_key = ""
-        self.field = Buffer(multiline=False)
-        self.message: tuple[str, str] | None = None
-        self.closed = False
-        self.result: Any = None
-        self._drafts: dict[int, NodeDraft] = {}
-        self._top = 0
-
-    # ---- 狀態 ----
-
-    @property
-    def draft(self) -> NodeDraft:
-        if self.selected not in self._drafts:
-            self._drafts[self.selected] = replace(self.entries[self.selected].draft)
-        return self._drafts[self.selected]
-
-    def keys(self) -> list[str]:
-        """參數列：有選範圍時，最後一列（確認儲存之前）是寫入的範圍（整個面板共用，不隨選的模型變）。"""
-        return param_keys(self.draft) + ([SCOPE_ROW] if self.scope else [])
-
-    def current(self, key: str) -> str:
-        return self.scope if key == SCOPE_ROW else ctx_label(self.draft) if key == "context_tokens" else getattr(self.draft, key)
-
-    def rows(self) -> list[tuple[str, Any]]:
-        """("model", 第幾個模型)、("param", 參數名稱)、("action", SAVE)。"""
-        return ([("model", i) for i in range(len(self.entries))] + [("param", k) for k in self.keys()]
-                + [("action", SAVE)])
-
-    def current_row(self) -> tuple[str, Any]:
-        return self.rows()[self.cursor]
-
-    def row_index(self, key: str) -> int:
-        return next(i for i, (_, k) in enumerate(self.rows()) if k == key)
-
-    # ---- 按鍵 ----
-
-    def handle(self, key: str) -> None:
-        if self.editing:
-            self._handle_edit(key)
-            return
-        self.message = None
-        if key in ("escape", "c-c", "c-d"):
-            self.closed = True
-        elif key == "c-s":
-            self.save()
-        elif key in ("up", "down", "pageup", "pagedown"):
-            self._move(self.cursor + {"up": -1, "down": 1, "pageup": -5, "pagedown": 5}[key])
-        elif key == "home":
-            self._move(0)
-        elif key == "end":
-            self._move(len(self.rows()) - 1)
-        elif key in ("tab", "s-tab"):
-            kind, _ = self.current_row()
-            self._move(len(self.entries) if kind == "model" else self.selected)
-        elif key in ("left", "right"):
-            self._adjust(-1 if key == "left" else 1)
-        elif key == "enter":
-            self._activate()
-
-    def insert(self, text: str, *, pasted: bool = False) -> None:
-        text = paste_as_one_line(text)
-        if not text:
-            return
-        if self.editing:
-            delete_selection(self.field)
-            self.field.insert_text(text)
-        elif text == " " and not pasted:
-            kind, key = self.current_row()
-            if kind == "param" and key in CHOICES:
-                self._adjust(1)
-
-    def _move(self, index: int) -> None:
-        self.cursor = max(0, min(index, len(self.rows()) - 1))
-        kind, value = self.current_row()
-        if kind == "model":
-            self.selected = value
-
-    def _adjust(self, delta: int) -> None:
-        kind, key = self.current_row()
-        if kind == "model":
-            key = "tier"
-        elif kind != "param" or key not in CHOICES:
-            self.message = (MUTED, "這一列按 Enter 編輯" if key in TEXT_KEYS else "←/→ 在這一列沒有作用")
-            return
-        d = self.draft
-        options = CHOICES[key]
-        now = self.current(key)
-        value = options[(options.index(now) + delta) % len(options)] if now in options else options[0]
-        if key == SCOPE_ROW:
-            self.scope = value
-        elif key == "context_tokens":
-            d.custom_ctx = value == CTX_CUSTOM
-            if not d.custom_ctx:
-                d.context_tokens = dict(CTX_PRESETS)[value]
-        else:
-            setattr(d, key, value)
-        self.cursor = min(self.cursor, len(self.rows()) - 1)      # auth_mode 換成 none 時少一列
-
-    def _activate(self) -> None:
-        kind, key = self.current_row()
-        if kind == "model":
-            self._move(len(self.entries))
-        elif kind == "action":
-            self.save()
-        elif key == "context_tokens" and ctx_label(self.draft) == CTX_CUSTOM:
-            self._edit(key)
-        elif key in CHOICES:
-            self._adjust(1)
-        else:
-            self._edit(key)
-
-    # ---- 文字編輯 ----
-
-    def _raw(self, key: str) -> str:
-        d = self.draft
-        if key == "api_key":
-            return ""                    # 看不到舊金鑰，接在後面打會變成錯的金鑰；留空 = 不修改
-        if key == "context_tokens":      # 剛從 1M 等預設值切到 custom：從空白開始
-            preset = d.context_tokens in dict(CTX_PRESETS).values()
-            return "" if preset or not d.context_tokens else str(d.context_tokens)
-        return str(getattr(d, key))
-
-    def _edit(self, key: str) -> None:
-        from prompt_toolkit.document import Document
-
-        raw = self._raw(key)
-        self.field.reset(Document(raw, len(raw)))
-        self.editing, self.editing_key = True, key
-
-    def _handle_edit(self, key: str) -> None:
-        if key in ("escape", "c-c", "c-d"):
-            self.editing = False
-            self.message = (MUTED, f"{self.editing_key} 沒有修改")
-        elif key in ("enter", "c-s"):
-            ok = self._apply_field()
-            if ok and key == "c-s":
-                self.save()
-
-    def _apply_field(self) -> bool:
-        key, value = self.editing_key, self.field.text.strip()
-        d = self.draft
-        self.editing = False
-        if key == "name":
-            if not value or any(ch.isspace() or ch == ":" for ch in value):
-                return self._fail("節點名稱不能空白，也不能有空白或冒號", key)
-            d.name = value
-        elif key == "base_url":
-            d.base_url = "" if value == "-" else value
-        elif key == "model":
-            d.model = value
-        elif key == "api_key_env":
-            if value and not valid_env_name(value):
-                return self._fail("要填環境變數的名稱（例如 OPENAI_API_KEY），不是金鑰本身", key)
-            d.api_key_env = value
-        elif key == "api_key":
-            if not value:
-                self.message = (MUTED, "api_key 沒有修改（留空視為取消）")
-                return True
-            d.api_key = value
-        elif key == "context_tokens":
-            n = parse_token_count(value)
-            if n is None:
-                return self._fail("上下文視窗要填 1024 以上的 tokens 數（例如 200000 或 200k）", key)
-            d.context_tokens = n
-            d.custom_ctx = n not in dict(CTX_PRESETS).values()
-        self.message = (OK, f"{key} 已更新")
-        return True
-
-    def _fail(self, text: str, key: str) -> bool:
-        self.message = (ERROR, text)
-        if key in {k for _, k in self.rows()}:
-            self.cursor = self.row_index(key)
-        return False
-
-    # ---- 儲存 ----
-
-    def build(self) -> tuple[Any, str, str]:
-        """(ModelNodeConfig, 錯誤訊息, 出錯的參數)。成功時錯誤訊息是空字串。"""
-        return build_node_config(self.draft)
-
-    def save(self) -> None:
-        cfg, error, key = self.build()
-        if error:
-            self._fail(error, key)
-            return
-        self.result, self.closed = cfg, True
-
-    # ---- 畫面 ----
-
-    def render(self, width: int, height: int) -> Fragments:
-        width, height = max(40, width), max(10, height)
-        accent = current_theme().accent
-        body_h = height - 4
-        target = self.targets.get(self.scope, self.target) if self.scope else self.target
-        title: Fragments = [(f"bold fg:{accent}", " 新增模型節點 "),
-                            (DIM, f" 儲存時才寫入 {self.scope + '：' if self.scope else ''}{target}；Esc 取消，什麼都不寫")]
-        body, cursor_line = self._body(width)
-        top = min(max(self._top, cursor_line - body_h + 1), max(0, cursor_line - 1))
-        self._top = top = max(0, min(top, max(0, len(body) - body_h)))
-        shown = body[top:top + body_h]
-        shown += [[] for _ in range(body_h - len(shown))]
-        lines = [title, [(DIM, "─" * width)], *shown, self._detail(width), self._hint(width)]
-        out: Fragments = []
-        for i, line in enumerate(lines):
-            if i:
-                out.append(("", "\n"))
-            out.extend(line)
-        return out
-
-    def _body(self, width: int) -> tuple[list[Fragments], int]:
-        accent = current_theme().accent
-        lines: list[Fragments] = [[(DIM, " 模型")]]
-        cursor_line = 0
-        label_w = min(40, max(get_cwidth(e.label) for e in self.entries) + 2)
-        for i, entry in enumerate(self.entries):
-            on = self.cursor == i
-            chosen = self.selected == i
-            pointer = "❯ " if on else ("• " if chosen else "  ")
-            line: Fragments = [(f"bold fg:{accent}" if on else ("bold" if chosen else ""), pointer + fit(entry.label, label_w))]
-            tier = self._drafts[i].tier if i in self._drafts else entry.draft.tier
-            tier_text = f" ‹ {tier} › " if on else f"   {tier}   "
-            note_w = max(0, width - 2 - label_w - get_cwidth(tier_text) - 1)
-            line += [(f"reverse bold fg:{accent}" if on else MUTED, tier_text), ("", " "), (DIM, fit(entry.note, note_w))]
-            if on:
-                cursor_line = len(lines)
-            lines.append(line)
-        lines.append([])
-        lines.append([(DIM, f" 參數 · {self.entries[self.selected].label}")])
-        keys = self.keys()
-        key_w = max(get_cwidth(k) for k in keys) + 2
-        value_w = max(8, width - 2 - key_w)
-        base = len(self.entries)
-        for j, key in enumerate(keys):
-            on = self.cursor == base + j
-            line = [(f"bold fg:{accent}" if on else "", ("❯ " if on else "  ") + fit(key, key_w))]
-            line += self._value(key, value_w, on)
-            if on:
-                cursor_line = len(lines)
-            lines.append(line)
-        on = self.cursor == base + len(keys)
-        lines.append([])
-        if on:
-            cursor_line = len(lines)
-        lines.append([("", "  "), (f"reverse bold fg:{accent}" if on else f"fg:{accent}", f" {SAVE} ")])
-        return lines, cursor_line
-
-    def _value(self, key: str, width: int, on: bool) -> Fragments:
-        if on and self.editing:
-            return _render_edit_fragments(self.field, self.editing_key, width)
-        if key in CHOICES:
-            return self._choices(key, width, on)
-        text, style = _shown_param(self.draft, key, self.existing)
-        return [(style + (" bold" if on else ""), fit(text, width))]
-
-    def _choices(self, key: str, width: int, on: bool) -> Fragments:
-        d = self.draft
-        now = self.current(key)
-        accent = current_theme().accent
-        out: Fragments = []
-        used = 0
-        for choice in CHOICES[key]:
-            label = f" {choice} "
-            if used + get_cwidth(label) > width:
-                break
-            style = (f"reverse bold fg:{accent}" if on else f"bold fg:{accent}") if choice == now else MUTED
-            out.append((style, label))
-            used += get_cwidth(label)
-        if key == "context_tokens" and now == CTX_CUSTOM:
-            extra = f" {d.context_tokens:,} tokens" if d.context_tokens else " （按 Enter 輸入 tokens 數）"
-            extra = fit(extra, max(0, width - used)).rstrip()
-            out.append(("", extra))
-            used += get_cwidth(extra)
-        out.append(("", " " * max(0, width - used)))
-        return out
-
-    def _detail(self, width: int) -> Fragments:
-        kind, key = self.current_row()
-        if kind == "model":
-            entry = self.entries[key]
-            text = f"{entry.label}：{entry.note} · ←/→ 切換層級 · Enter 或 Tab 跳到參數"
-        else:
-            text = f"{key}：{PARAM_HELP.get(key, '')}" if kind == "param" else PARAM_HELP[SAVE]
-        return [(MUTED, fit(text, width))]
-
-    def _hint(self, width: int) -> Fragments:
-        if self.message is not None:
-            style, text = self.message
-            return [(style, fit(text, width))]
-        return [(DIM, fit(HINT_EDIT if self.editing else HINT_LIST, width))]

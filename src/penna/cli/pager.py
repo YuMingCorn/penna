@@ -8,8 +8,10 @@ from collections.abc import Callable
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.utils import get_cwidth
 
+from .panel import NAV_CHAR_KEYS
+
 Fragments = list[tuple[str, str]]
-HINT = "↑/↓ 捲動 · PgUp/PgDn 翻頁 · Home/End · Esc 返回"
+HINT = "↑/↓/j/k 捲動 · g/G 頂端/尾端 · PgUp/PgDn 翻頁 · Esc/q 返回"
 DIM, HEAD = "fg:#6b7280", "bold"
 
 
@@ -51,10 +53,14 @@ class PagerPanel:
             self._move(step)
 
     def insert(self, text: str, *, pasted: bool = False) -> None:
+        if pasted or not text:
+            return
         if text == "q":
             self.closed = True
         elif text == " ":
             self._move(self._page)
+        elif text in NAV_CHAR_KEYS:
+            self.handle(NAV_CHAR_KEYS[text])
 
     def _move(self, step: int) -> None:
         cur = self._last_top if self.top is None else self.top

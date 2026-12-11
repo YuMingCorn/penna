@@ -254,8 +254,10 @@ async def test_unified_model_panel_opens_once_preserves_config_and_applies_draft
             panel.handle("enter")
 
         panel.move_to("role", "subagent")
+        panel.handle("enter")  # 進入選取模式
         panel.handle("right")  # "" -> default
         panel.handle("right")  # default -> fast-gpu
+        panel.handle("enter")  # 確認並退出選取模式
         panel.handle("c-s")
         return True
 
@@ -475,17 +477,23 @@ async def test_background_permission_queue_handler_and_event_sink(tmp_path: Path
     assert "#4" in rendered and "已合併並刪除" in rendered
 
 
-# ---- 6. /jobs & /monitor Command ----------------------------------------------------------------------
+# ---- 6. /jobs Command & Attached Monitor Detach -------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_jobs_and_monitor_commands_table_and_interactive_panel(tmp_path: Path):
+async def test_jobs_command_table_interactive_panel_detach_and_monitor_alias_removed(tmp_path: Path):
     app, buf = _make_empty_app(tmp_path)
     # Non-interactive empty
     await dispatch("/jobs", app)
-    assert "沒有背景任務" in buf.getvalue()
+    assert "沒有背景作業" in buf.getvalue()
 
-    # Fake a running monitor job in JobManager
+    # /monitor 別名已移除，/jobs 是唯一入口
+    buf.truncate(0)
+    buf.seek(0)
+    await dispatch("/monitor", app)
+    assert "未知指令 /monitor" in buf.getvalue()
+
+    # Fake a running attached monitor job in JobManager
     killed: list[str] = []
 
     class FakeTree:
@@ -502,25 +510,30 @@ async def test_jobs_and_monitor_commands_table_and_interactive_panel(tmp_path: P
         tree=FakeTree(),  # type: ignore[arg-type]
         output="line 1\nERROR boom\n",
         done=False,
-        monitor=Monitor(description="watch errors", timeout_s=60.0, events=2),
+        monitor=Monitor(description="watch errors", timeout_s=60.0, events=2, attached=True),
         started_at=time.time() - 5.0,
     )
     app.agent.services.jobs.jobs["bg_1"] = job
 
     buf.truncate(0)
     buf.seek(0)
-    await dispatch("/monitor", app)
+    await dispatch("/jobs", app)
     table_out = buf.getvalue()
+    assert "背景作業與監控" in table_out
     assert "bg_1" in table_out and "Monitor" in table_out and "ERROR boom" in table_out
 
-    # Interactive mode opens JobsPanel and wires kill_job to JobManager.kill
+    # Interactive mode opens JobsPanel: u detaches attached monitor without killing process, then x+y kills job
     opened_panels: list[JobsPanel] = []
 
     async def fake_open(panel: JobsPanel) -> bool:
         opened_panels.append(panel)
         assert len(panel.jobs) == 1
-        assert panel.jobs[0].job_id == "bg_1" and panel.jobs[0].kind == "monitor"
+        assert panel.jobs[0].job_id == "bg_1" and panel.jobs[0].kind == "monitor" and panel.jobs[0].attached is True
         assert "ERROR boom" in panel.jobs[0].output
+        panel.insert("u")
+        assert job.monitor is None
+        assert killed == []
+        assert panel.jobs[0].kind == "shell" and panel.jobs[0].running is True
         panel.insert("x")
         panel.insert("y")
         return True

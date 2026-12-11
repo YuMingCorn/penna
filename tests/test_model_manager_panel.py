@@ -68,16 +68,26 @@ async def test_probe_runs_in_the_background_and_redraws_when_it_finishes():
 
 
 @pytest.mark.asyncio
-async def test_scope_row_and_u_cycle_scope_and_single_node_role_cycles_to_unassigned():
+async def test_scope_row_and_u_open_picker_and_single_node_role_picks_unassigned():
     panel = ModelManagerPanel(lambda: snap("a"), None, asyncio.get_running_loop())
     panel.move_to("role", "lead")
+    # 導覽模式下按右鍵不直接改值
+    panel.handle("right")
+    assert panel.draft_routes["lead"] == "a"
+    # Enter 進入選取模式，右鍵切到未指派，再按 Enter 確認
+    panel.handle("enter")
     panel.handle("right")                        # a -> "" (未指派)
+    panel.handle("enter")
     assert not panel.closed
     assert panel.draft_routes["lead"] == ""
     panel.move_to("scope", "寫入範圍")
+    panel.handle("enter")
     panel.handle("right")
+    panel.handle("enter")
     assert panel.scope == "project"
     panel.insert("u")
+    panel.handle("right")
+    panel.handle("enter")
     assert panel.scope == "local"
 
 

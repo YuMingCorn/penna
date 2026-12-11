@@ -83,6 +83,7 @@ class JobSnapshot:
     started_at: float
     finished_at: float | None = None
     tail_lines: tuple[str, ...] = ()
+    attached: bool = False
 
 
 @dataclass
@@ -217,18 +218,38 @@ class JobManager:
         monitor.timeout_timer = asyncio.get_running_loop().call_later(timeout_s, self._monitor_timeout, job)
         return job
 
-    def _detach_monitor(self, job: Job) -> None:
-        """Detach an attached monitor (on timeout or rate limit) while letting the underlying job keep running."""
+    def _detach_monitor(self, job: Job, *, emit_notice: bool = True) -> None:
+        """Detach an attached monitor while letting the underlying job keep running."""
         m = job.monitor
         if m is None:
             return
         if m.timeout_timer is not None:
             m.timeout_timer.cancel()
             m.timeout_timer = None
-        self._monitor_flush(job)
-        if job.notify:
-            self.notices.append(self._final_notice(job))
+        if m.flush_timer is not None:
+            m.flush_timer.cancel()
+            m.flush_timer = None
+        if emit_notice:
+            self._monitor_flush(job)
+            if job.notify:
+                self.notices.append(self._final_notice(job))
+        else:
+            m.pending = []
         job.monitor = None
+
+    def detach_monitor(self, job_id: str) -> tuple[bool, str]:
+        """Detach an attached Monitor Stream from a running background job without killing the process."""
+        job = self.jobs.get(job_id)
+        if job is None:
+            return False, f"找不到背景作業 {job_id}"
+        if job.done:
+            return False, f"{job_id} 已經結束"
+        if job.monitor is None:
+            return False, f"{job_id} 目前沒有掛載 Monitor"
+        if not job.monitor.attached:
+            return False, f"{job_id} 是獨立 Monitor，請用 x 或 d 中止行程"
+        self._detach_monitor(job, emit_notice=False)
+        return True, f"已解除掛載監看 {job_id}，原背景作業持續執行"
 
     def _final_notice(self, job: Job) -> JobNotice:
         m = job.monitor
@@ -327,6 +348,7 @@ class JobManager:
             started_at=job.started_at,
             finished_at=job.finished_at,
             tail_lines=lines,
+            attached=bool(job.monitor.attached) if job.monitor is not None else False,
         )
 
     def list_jobs(self, *, include_finished: bool = True, tail_lines: int = 20) -> list[JobSnapshot]:

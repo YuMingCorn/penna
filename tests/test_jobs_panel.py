@@ -1,4 +1,4 @@
-"""背景任務與監控串流檢視面板（JobsPanel）行為測試。"""
+"""背景作業與監控串流檢視面板（JobsPanel）行為測試。"""
 
 from __future__ import annotations
 
@@ -51,8 +51,8 @@ def _sample_jobs() -> list[JobSnapshot]:
 def test_empty_jobs_panel_renders_cleanly_and_closes_on_escape_or_q():
     panel = JobsPanel(lambda: [])
     rendered = _text(panel.render(100, 24))
-    assert "背景任務與監控" in rendered
-    assert "目前沒有背景任務" in rendered
+    assert "背景作業與監控" in rendered
+    assert "目前沒有背景作業" in rendered
 
     panel.insert("q")
     assert panel.closed is True
@@ -151,7 +151,13 @@ def test_kill_running_job_requires_confirmation_and_n_cancels():
     assert not panel.closed
     assert killed == []
 
-    # 再按 d 進入確認，按 y 確認中止
+    # 再按 d 進入確認，按 Enter 不會確認中止，必須按 y 才中止
+    panel.insert("d")
+    assert panel.confirm_kill == "bg_1"
+    panel.handle("enter")
+    assert panel.confirm_kill is None
+    assert killed == []
+
     panel.insert("d")
     assert panel.confirm_kill == "bg_1"
     panel.insert("y")
@@ -159,11 +165,87 @@ def test_kill_running_job_requires_confirmation_and_n_cancels():
     assert not panel.closed
     assert panel.selected_job() is not None and panel.selected_job().running is False
 
-    # 對已結束的任務按 x：不觸發確認也不呼叫 kill
+    # 對已結束的作業按 x：不觸發確認也不呼叫 kill
     panel.insert("x")
     assert panel.confirm_kill is None
     assert killed == ["bg_1"]
     assert panel.message is not None and "已經結束" in panel.message[1]
+
+
+def test_unix_nav_step_back_and_attached_monitor_detach():
+    detached: list[str] = []
+    jobs = [
+        JobSnapshot(
+            job_id="bg_1",
+            kind="monitor",
+            command="python server.py",
+            description="監看伺服器",
+            running=True,
+            elapsed_s=12.0,
+            output="\n".join(f"out {i}" for i in range(1, 25)),
+            events=3,
+            attached=True,
+        ),
+        JobSnapshot(
+            job_id="bg_2",
+            kind="shell",
+            command="pytest",
+            running=True,
+            elapsed_s=5.0,
+            output="running",
+        ),
+    ]
+
+    def detach(job_id: str) -> tuple[bool, str]:
+        detached.append(job_id)
+        jobs[0] = JobSnapshot(
+            job_id="bg_1",
+            kind="shell",
+            command="python server.py",
+            running=True,
+            elapsed_s=13.0,
+            output=jobs[0].output,
+            attached=False,
+        )
+        return True, f"已解除掛載監看 {job_id}，原背景作業持續執行"
+
+    panel = JobsPanel(lambda: list(jobs), lambda jid: (True, f"已中止 {jid}"), detach_monitor=detach)
+
+    # j/k/g/G 在清單中導覽
+    panel.insert("j")
+    assert panel.selected_job() is not None and panel.selected_job().job_id == "bg_2"
+    panel.insert("k")
+    assert panel.selected_job() is not None and panel.selected_job().job_id == "bg_1"
+    panel.insert("G")
+    assert panel.selected_job() is not None and panel.selected_job().job_id == "bg_2"
+    panel.insert("g")
+    assert panel.selected_job() is not None and panel.selected_job().job_id == "bg_1"
+
+    # Enter 進入輸出區，Esc 與 q 嚴格先退回清單，不直接關閉面板
+    panel.handle("enter")
+    assert panel.focus_area == "detail"
+    panel.handle("escape")
+    assert panel.focus_area == "list"
+    assert not panel.closed
+    panel.handle("enter")
+    assert panel.focus_area == "detail"
+    panel.insert("q")
+    assert panel.focus_area == "list"
+    assert not panel.closed
+
+    # 掛載式 Monitor 按 x 時確認提示明講會中止底層行程與可按 u 僅解除監看
+    panel.insert("x")
+    assert panel.confirm_kill == "bg_1"
+    assert panel.message is not None and "底層行程" in panel.message[1] and "按 u" in panel.message[1]
+    panel.handle("escape")
+    assert panel.confirm_kill is None
+
+    # 按 u 僅解除監看，原背景 Shell 作業保留為 running
+    panel.insert("u")
+    assert detached == ["bg_1"]
+    assert panel.selected_job() is not None
+    assert panel.selected_job().kind == "shell"
+    assert panel.selected_job().running is True
 
 
 @pytest.mark.asyncio

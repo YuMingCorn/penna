@@ -1489,49 +1489,39 @@ async def _guided_model_add(app: App, scope: str) -> None:
     c.print(Text(f"要讓主模型改用這個節點：/model use {name}；指定給某個角色：/model route <角色> {name}", style="dim"))
 
 
-def _model_entries(app: App) -> list[Any]:
-    """面板的模型清單：六種預設類型（名稱避開現有節點），後面接著既有節點（可以改它的金鑰與參數）。"""
-    from .model_panel import ModelEntry, NodeDraft, draft_from_node
-
-    pool = app.agent.services.model_pool
-    entries = []
-    for p in _NODE_PRESETS:
-        name, n = p.default_name, 2
-        while name in pool.configs:
-            name, n = f"{p.default_name}-{n}", n + 1
-        mode = "env" if p.key_env else "none"
-        entries.append(ModelEntry(p.label, p.note + (f"，例如 {p.example}" if p.example else ""),
-                                  NodeDraft(name=name, provider=p.provider, base_url=p.url, tier="fast",
-                                            auth_mode=mode, api_key_env=p.key_env)))
-    for nname, ncfg in pool.configs.items():
-        shown = mask_url_password(ncfg.base_url) or "(官方端點)"
-        entries.append(ModelEntry(f"既有節點：{nname}", f"{ncfg.provider} · {shown} · 金鑰 {_key_label(ncfg)}",
-                                  draft_from_node(ncfg), existing=True))
-    return entries
-
-
 async def _panel_model_add(app: App, scope: str, edit: str = "") -> bool:
-    """互動的 /model add：開新增模型的面板（全螢幕與行內 TTY 都可以）。開不了面板就回傳 False，改走逐步提問。
-    edit 是既有節點的名稱時，游標直接停在那個節點的參數上。"""
-    from .model_panel import ModelAddPanel
+    """互動的 /model add：統一開啟 NodeForm（全螢幕與行內 TTY 皆可）。開不了面板就回傳 False，改走逐步提問。
+    edit 是既有節點的名稱時，預填該節點設定進入編輯模式。"""
+    from .model_panel import NodeForm, blank_node_draft, draft_from_node
 
     opener = getattr(app.input_layer, "open_panel", None)
     if opener is None:
         return False
     c, pool = app.console, app.agent.services.model_pool
-    entries = _model_entries(app)
-    panel = ModelAddPanel(entries, existing=set(pool.configs), scope=scope,
-                          targets={s: str(_scope_path(app, s)) for s in SCOPES})
-    mine = next((i for i, e in enumerate(entries) if e.existing and e.draft.name == edit), None)
-    if mine is not None:
-        panel._move(mine)
-        panel._move(len(entries))            # 跳到參數第一列
+    targets = {s: str(_scope_path(app, s)) for s in SCOPES}
+    if edit and edit in pool.configs:
+        panel = NodeForm(
+            draft_from_node(pool.configs[edit]),
+            mode="edit",
+            original_name=edit,
+            existing=set(pool.configs),
+            scope=scope,
+            targets=targets,
+        )
+    else:
+        panel = NodeForm(
+            blank_node_draft(),
+            mode="add",
+            existing=set(pool.configs),
+            scope=scope,
+            targets=targets,
+        )
     if not await opener(panel):
         return False
     if panel.result is None:
         c.print(Text("已取消新增模型", style="yellow"))
         return True
-    await _register_node(app, panel.scope, panel.result)
+    await _register_node(app, panel.scope or scope, panel.result)
     name = panel.result.name
     c.print(Text(f"要讓主模型改用這個節點：/model use {name}；指定給某個角色：/model route <角色> {name}", style="dim"))
     return True
@@ -2251,11 +2241,12 @@ def _job_panel_snapshots(jobs_mgr: Any) -> list[Any]:
             events=int(getattr(monitor, "events", 0) or 0),
             stop_reason=str(getattr(monitor, "stop_reason", "") or ""),
             agent=snap.agent,
+            attached=snap.attached,
         ))
     return out
 
 
-@command("/jobs", "", "即時檢視與管理背景 Shell 與 Monitor 串流（別名 /monitor）", "info", aliases=("/monitor",))
+@command("/jobs", "", "即時檢視與管理背景作業與 Monitor 串流", "info")
 async def cmd_jobs(app: App, args: str) -> Result | None:
     from ..utils.humanize import format_duration
 
@@ -2267,16 +2258,20 @@ async def cmd_jobs(app: App, args: str) -> Result | None:
         def _kill(job_id: str) -> tuple[bool, str]:
             msg = jobs_mgr.kill(job_id)
             ok = msg.startswith("Killed ")
-            return ok, (f"已中止背景任務 {job_id}" if ok else msg)
+            return ok, (f"已中止背景作業 {job_id}" if ok else msg)
 
-        panel = JobsPanel(fetch_jobs=lambda: _job_panel_snapshots(jobs_mgr), kill_job=_kill)
+        panel = JobsPanel(
+            fetch_jobs=lambda: _job_panel_snapshots(jobs_mgr),
+            kill_job=_kill,
+            detach_monitor=jobs_mgr.detach_monitor,
+        )
         if await opener(panel):
             return Result()
 
     c = app.console
     snaps = _job_panel_snapshots(jobs_mgr)
     if not snaps:
-        c.print("目前沒有背景任務或監控串流")
+        c.print("目前沒有背景作業或監控串流")
         return Result()
     rows = []
     for s in snaps:
@@ -2295,7 +2290,7 @@ async def cmd_jobs(app: App, args: str) -> Result | None:
         tail = _one_line_snippet(tail_lines[-1], 60) if tail_lines else "—"
         summary = _one_line_snippet(s.description or s.command or "(無指令)", 48)
         rows.append([s.job_id, kind, status, format_duration(s.elapsed_s), summary, tail])
-    c.print(section(c, f"背景任務與監控（{len(snaps)} 項）",
+    c.print(section(c, f"背景作業與監控（{len(snaps)} 項）",
                     data_table(["ID", "類型", "狀態", "時間", "指令／說明", "最新輸出"], rows,
                                align="left", wrap_columns=(4, 5))))
     return Result()
