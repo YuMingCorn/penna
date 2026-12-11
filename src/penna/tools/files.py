@@ -13,7 +13,7 @@ import subprocess
 from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from ..config.defaults import int_constant
 from ..context.compact import estimate_text
@@ -614,8 +614,7 @@ def _apply(text: str, spans: list[tuple[int, int, str]]) -> str:
     return "".join(parts)
 
 
-def _diff_snippet(before: str, after: str, label: str, max_lines: int | None = None) -> str:
-    max_lines = int_constant("EDIT_DIFF_MAX_LINES") if max_lines is None else max_lines
+def _unified_diff_lines(before: str, after: str, label: str) -> list[str]:
     a, b = before.splitlines(), after.splitlines()
     m = min(len(a), len(b))
     p = 0
@@ -631,32 +630,28 @@ def _diff_snippet(before: str, after: str, label: str, max_lines: int | None = N
     def shift(mo: re.Match) -> str:
         return f"@@ -{int(mo[1]) + lo}{mo[2] or ''} +{int(mo[3]) + lo}{mo[4] or ''} @@"
 
-    lines = [re.sub(r"^@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@", shift, ln) if ln.startswith("@@") else ln
-             for ln in lines]
+    return [re.sub(r"^@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@", shift, ln) if ln.startswith("@@") else ln
+            for ln in lines]
+
+
+def _diff_snippet(before: str, after: str, label: str, max_lines: int | None = None) -> str:
+    max_lines = int_constant("EDIT_DIFF_MAX_LINES") if max_lines is None else max_lines
+    lines = _unified_diff_lines(before, after, label)
     if len(lines) > max_lines:
         extra = len(lines) - max_lines
         lines = lines[:max_lines] + [f"... (diff truncated, {extra} more lines)"]
     return "\n".join(lines)
 
 
-def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
-    p = resolve_path(ctx.workdir, args["file_path"])
-    path_s = args["file_path"]
-    old, new = args.get("old_string", ""), args.get("new_string", "")
-    replace_all = bool(args.get("replace_all"))
-    if refusal := _refuse_document(p):
-        return refusal
-    try:
-        if refusal := _too_large(p, path_s):
-            return refusal
-        raw_bytes = p.read_bytes()
-        text = raw_bytes.decode("utf-8")
-    except (OSError, UnicodeDecodeError) as e:
-        return f"Error: {e}"
-    if conflict := _memory_hash_conflict(ctx, p, "editing", raw_bytes):
-        return conflict
-    if stale := _stale_read(ctx, p, "editing"):
-        return stale
+def _compute_edit(
+    text: str,
+    old: str,
+    new: str,
+    path_s: str,
+    *,
+    replace_all: bool = False,
+    reindent: bool = True,
+) -> tuple[str, int, str] | str:
     if old == new:
         return "Error: old_string and new_string are identical"
     if not old:
@@ -705,6 +700,103 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
             result = _apply(text, [(s, e, _to_eol(_reindent(new, d), eol)) for s, e, d in use3])
             n_rep = len(use3)
             note = "matched after adjusting indentation; new_string was re-indented to match"
+    return result, n_rep, note
+
+
+def _bounded_preview_diff(before: str, after: str, label: str, limit: int) -> tuple[str, int]:
+    lines = _unified_diff_lines(before, after, label)
+    if not lines:
+        return "(無變更)", 0
+    if len(lines) >= 2 and lines[0].startswith("--- ") and lines[1].startswith("+++ "):
+        lines = lines[2:]
+    if len(lines) > limit:
+        return "\n".join(lines[:limit]), len(lines) - limit
+    return "\n".join(lines), 0
+
+
+def preview_file_change(
+    tool_name: str,
+    args: dict[str, Any],
+    workdir: Path,
+    *,
+    max_lines: int | None = None,
+) -> tuple[str, int] | None:
+    """唯讀預覽 Edit / Write 工具的檔案變更（永不修改磁碟檔案）。回傳 (預覽文字, 略過行數) 或 None。"""
+    if tool_name not in ("Edit", "Write"):
+        return None
+    file_path = args.get("file_path")
+    if not isinstance(file_path, str) or not file_path.strip():
+        return None
+    limit = max(1, int_constant("DIFF_PREVIEW_LINES") if max_lines is None else max_lines)
+    if tool_name == "Write" and args.get("delete"):
+        return f"刪除記憶檔：{file_path}", 0
+    try:
+        p = resolve_path(workdir, file_path)
+    except (OSError, ValueError):
+        return None
+    if _refuse_document(p):
+        return None
+    label = Path(file_path).as_posix()
+    if tool_name == "Edit":
+        old, new = args.get("old_string", ""), args.get("new_string", "")
+        if not isinstance(old, str) or not isinstance(new, str):
+            return None
+        try:
+            if not p.is_file() or _too_large(p, file_path):
+                return None
+            text = p.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        computed = _compute_edit(text, old, new, file_path, replace_all=bool(args.get("replace_all")))
+        if isinstance(computed, str):
+            return None
+        result, _, _ = computed
+        return _bounded_preview_diff(text, result, label, limit)
+    content = args.get("content")
+    if not isinstance(content, str):
+        return None
+    try:
+        exists = p.is_file()
+    except OSError:
+        return None
+    if exists:
+        try:
+            if _too_large(p, file_path):
+                return None
+            before = p.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        return _bounded_preview_diff(before, content, label, limit)
+    lines = content.splitlines()
+    if not lines:
+        return "(空檔案)", 0
+    shown = [f"+{ln}" for ln in lines[:limit]]
+    omitted = max(0, len(lines) - limit)
+    return "\n".join(shown), omitted
+
+
+def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
+    p = resolve_path(ctx.workdir, args["file_path"])
+    path_s = args["file_path"]
+    old, new = args.get("old_string", ""), args.get("new_string", "")
+    replace_all = bool(args.get("replace_all"))
+    if refusal := _refuse_document(p):
+        return refusal
+    try:
+        if refusal := _too_large(p, path_s):
+            return refusal
+        raw_bytes = p.read_bytes()
+        text = raw_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        return f"Error: {e}"
+    if conflict := _memory_hash_conflict(ctx, p, "editing", raw_bytes):
+        return conflict
+    if stale := _stale_read(ctx, p, "editing"):
+        return stale
+    computed = _compute_edit(text, old, new, path_s, replace_all=replace_all, reindent=reindent)
+    if isinstance(computed, str):
+        return computed
+    result, n_rep, note = computed
     store = _memory_store_for(ctx, p)
     topic_rel = store_topic_rel(p, store) if store is not None else None
     if store is not None and topic_rel is not None:

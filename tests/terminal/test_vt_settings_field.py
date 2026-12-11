@@ -48,7 +48,8 @@ async def test_editing_keys_in_the_settings_text_field(tmp_path, name, sequence,
 # (送出的序列, 打完哨兵 c 之後欄位應該是什麼)；欄位預填 a，打了 b，游標在最後
 EDIT_KEYS = [
     pytest.param(HOME, "cab", id="home"),
-    pytest.param(CTRL_A, "c", id="ctrl+a-select-all-replaces"),
+    pytest.param(CTRL_A, "cab", id="ctrl+a-beginning-of-line"),
+    pytest.param("\x1b[97;6u", "c", id="ctrl+shift+a-select-all-replaces"),
     pytest.param(LEFT + END, "abc", id="end"),
     pytest.param(LEFT + CTRL_E, "abc", id="ctrl+e"),
     pytest.param(CTRL_U, "c", id="ctrl+u"),

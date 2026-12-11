@@ -2,8 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 import json
+import os
+import secrets
+import tempfile
 import time
 
 from rich import box
@@ -18,6 +22,7 @@ from ..runtime import events as ev
 from ..tools.ask_user import call_headers, result_summary
 from ..utils.humanize import format_duration
 from ..utils.pricing import format_cost_usd
+from ..utils.temp_files import PRIVATE_TEMP_MODE
 from .theme import current_theme
 from .agent_panel import fmt_clock, fmt_tokens
 from .tui_state import (Activity, AgentCard, AppState, AppStateStore, Card, RunningTool, ThinkingCard, ToolCard,
@@ -207,7 +212,8 @@ MIN_TASK_CELLS = 8
 def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
                 ctx_tokens: int, window: int, bar_width: int = 12,
                 clear_at: int = 0, summarize_at: int = 0, mode: str | None = None,
-                background: str | None = None, agents: int = 0, shells: int = 0) -> Text:
+                background: str | None = None, agents: int = 0, shells: int = 0,
+                reserved_cells: int = 0) -> Text:
     sep = f" {safe(console, '·')} "
     theme = current_theme()
     segs: dict[str, Text] = {}
@@ -228,9 +234,13 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
     segs["tokens"] = tokens
     if dur := fmt_s(usage.get("last_request_s")):
         segs["last"] = Text(f"上次 {dur}", style="dim", no_wrap=True)
+    non_default_mode = mode not in (None, "default")
+    compact_hint_seg: Text | None = None
     if mode is not None:
         hint = f"{safe(console, '⏵⏵')} {mode}（Shift+Tab 切換）" if mode != "default" else "Shift+Tab 切換模式"
         segs["hint"] = Text(hint, style="dim" if mode == "default" else "yellow", no_wrap=True)
+        if non_default_mode:
+            compact_hint_seg = Text(f"{safe(console, '⏵⏵')} {mode}", style="yellow", no_wrap=True)
 
     if agents > 0:   # 照 Claude Code：「← 3 agents · 5 個背景任務 · ↓ 管理」
         segs["agents"] = Text(safe(console, f"← {agents} agents{sep}{shells} 個背景任務{sep}↓ 管理"), style="dim", no_wrap=True)
@@ -238,23 +248,39 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         segs["bg"] = Text(background, style=theme.info, no_wrap=True)
     level = context_level(ctx_tokens, window, clear_at, summarize_at) if window > 0 else ""
 
-    def ctx_seg(bar_w: int) -> Text:
+    def ctx_seg(bar_w: int, *, compact: bool = False) -> Text:
         t = Text(no_wrap=True)
         t.append("ctx ", style="dim")
         t.append(fmt_pct(ctx_tokens, window), style=level)
+        if compact:
+            return t
         if bar_w > 0:
             t.append(" ")
             t.append_text(usage_bar(console, ctx_tokens, window, width=bar_w, style=level))
         t.append(f" {fmt_k(ctx_tokens)}/{fmt_k(window)}", style=theme.muted)
         return t
 
-    def compose(names: list[str], bar_w: int = bar_width, task_cells: int | None = None) -> Text:
+    avail = max(1, (console.width or 80) - reserved_cells)
+    compact_ctx = avail <= 80
+    cur_bar_w = 0 if compact_ctx else bar_width
+    compact_hint = False
+
+    def compose(ns: list[str], bar_w: int | None = None, task_cells: int | None = None, *,
+                ctx_compact: bool | None = None, hint_compact: bool | None = None) -> Text:
+        bw = cur_bar_w if bar_w is None else bar_w
+        cc = compact_ctx if ctx_compact is None else ctx_compact
+        hc = compact_hint if hint_compact is None else hint_compact
         line = Text(no_wrap=True)
         line.append(safe(console, "⏺") + " ", style=theme.highlight_fg)
-        for i, name in enumerate(names):
+        for i, name in enumerate(ns):
             if i:
                 line.append(sep, style="dim")
-            seg = ctx_seg(bar_w) if name == "ctx" else segs[name]
+            if name == "ctx":
+                seg = ctx_seg(bw, compact=cc)
+            elif name == "hint" and hc and compact_hint_seg is not None:
+                seg = compact_hint_seg
+            else:
+                seg = segs[name]
             if name == "task" and task_cells is not None:
                 seg = seg.copy()
                 _clip(console, seg, task_cells)
@@ -262,31 +288,69 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         return line
 
     names = [n for n in ("task", "ctx", "bg", "tokens", "last", "hint", "agents") if n in segs or (n == "ctx" and window > 0)]
-    width = console.width or 80
-    # 非預設模式時，模式提示是唯一看得到目前模式的地方（輸入框旁不再標示），所以最後才丟
-    order = (("agents", "hint", "tokens", "last", "bg") if mode in (None, "default")
-             else ("agents", "tokens", "last", "bg", "hint"))
-    for drop in order:
-        if compose(names).cell_len <= width:
+
+    # 四級 80 欄裁切優先序：
+    # Tier 4（最先丟）：預設模式提示、last、bg、tokens
+    tier4 = ("hint", "last", "bg", "tokens") if not non_default_mode else ("last", "bg", "tokens")
+    for drop in tier4:
+        if compose(names).cell_len <= avail:
             break
         if drop in names:
             names.remove(drop)
-    line = compose(names)
-    if line.cell_len > width and "ctx" in names:
-        task_len = segs["task"].cell_len if "task" in names else 0
-        tries = [(w, False) for w in range(bar_width, MIN_BAR_CELLS - 1, -1)]
-        tries += [(w, True) for w in range(min(bar_width, MIN_BAR_CELLS), -1, -1)]
-        for bar_w, shorten in tries:
-            line = compose(names, bar_w)
-            over = line.cell_len - width
-            if over > 0 and shorten and task_len - over >= MIN_TASK_CELLS:
-                line = compose(names, bar_w, task_len - over)
-                over = 0
-            if over <= 0:
+
+    # Tier 1/2 緊湊化：在動到 Tier 3（agents/task）之前，先精簡非預設模式副提示與 ctx 進度條／分子分母
+    if compose(names).cell_len > avail and non_default_mode and "hint" in names and not compact_hint:
+        compact_hint = True
+    if compose(names).cell_len > avail and "ctx" in names and not compact_ctx:
+        for w in (*range(bar_width, MIN_BAR_CELLS - 1, -1), 0):
+            cur_bar_w = w
+            if compose(names).cell_len <= avail:
                 break
-        else:
-            line = compose([n for n in names if n != "task"], 0)
-    _clip(console, line, width)
+        if compose(names).cell_len > avail:
+            compact_ctx = True
+            cur_bar_w = 0
+
+    # Tier 3（agents / task）：先將 task 截短至最少 MIN_TASK_CELLS，仍放不下再依空間裁切 Tier 3
+    line = compose(names)
+    if line.cell_len > avail:
+        if "task" in names:
+            over = line.cell_len - avail
+            task_len = segs["task"].cell_len
+            if task_len - over >= MIN_TASK_CELLS:
+                line = compose(names, task_cells=task_len - over)
+        if line.cell_len > avail and "task" in names and "agents" in names:
+            without_task = [n for n in names if n != "task"]
+            if compose(without_task).cell_len <= avail:
+                names = without_task
+                line = compose(names)
+            else:
+                without_agents = [n for n in names if n != "agents"]
+                line_no_agents = compose(without_agents)
+                if line_no_agents.cell_len <= avail:
+                    names = without_agents
+                    line = line_no_agents
+                else:
+                    over = line_no_agents.cell_len - avail
+                    task_len = segs["task"].cell_len
+                    if task_len - over >= MIN_TASK_CELLS:
+                        names = without_agents
+                        line = compose(names, task_cells=task_len - over)
+                    else:
+                        names = [n for n in names if n not in ("task", "agents")]
+                        line = compose(names)
+        elif line.cell_len > avail and "task" in names:
+            names = [n for n in names if n != "task"]
+            line = compose(names)
+        elif line.cell_len > avail and "agents" in names:
+            names = [n for n in names if n != "agents"]
+            line = compose(names)
+
+    # 極窄視窗保底 Tier 1（非預設權限模式優先於 Tier 2）
+    if line.cell_len > avail and "ctx" in names and non_default_mode and "hint" in names:
+        names = [n for n in names if n != "ctx"]
+        line = compose(names)
+
+    _clip(console, line, avail)
     return line
 
 
@@ -356,6 +420,44 @@ def fmt_args(args: dict) -> str:
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
+def render_approval_preview(console: Console, req: ev.PermissionRequest, workdir: Path | None = None) -> None:
+    """在權限確認選項之前，輸出可審視的變更影響預覽（Edit/Write 彩色 diff、Bash 完整指令、memory 完整鍵值）。"""
+    who = "" if req.agent == "lead" else f"[{req.agent}] "
+    if req.source == "memory":
+        console.print(Text(f"  {who}{req.tool}", style="yellow"), soft_wrap=True)
+        for key, val in req.args.items():
+            rendered = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+            console.print(Text(f"    {key}: {rendered}", style="yellow"), soft_wrap=True)
+        return
+    if req.tool in ("Edit", "Write") and workdir is not None:
+        from ..tools.files import preview_file_change
+
+        preview = preview_file_change(req.tool, req.args, workdir)
+        if preview is not None:
+            diff_text, omitted = preview
+            file_path = str(req.args.get("file_path") or "")
+            console.print(Text(f"  {who}{req.tool}({file_path})", style="yellow"), soft_wrap=True)
+            for ln in diff_text.splitlines():
+                console.print(Text(f"    {ln}", style=diff_line_style(ln)), soft_wrap=True)
+            if omitted > 0:
+                console.print(Text(f"  {glyph(console, '…')} 另 {omitted} 行", style="dim"), soft_wrap=True)
+            return
+    if req.tool == "Bash":
+        console.print(Text(f"  {who}Bash", style="yellow"), soft_wrap=True)
+        cmd = req.args.get("command")
+        if isinstance(cmd, str) and cmd:
+            for ln in cmd.splitlines():
+                console.print(Text(f"    {ln}", style="bold"), soft_wrap=True)
+        elif req.args:
+            console.print(Text(f"    {fmt_args(req.args)}", style="yellow"), soft_wrap=True)
+        raw_cwd = req.args.get("cwd")
+        cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else (str(workdir) if workdir is not None else "")
+        if cwd:
+            console.print(Text(f"    cwd: {cwd}", style="dim"), soft_wrap=True)
+        return
+    console.print(Text(f"  {who}{req.tool}({fmt_args(req.args)})", style="yellow"), soft_wrap=True)
+
+
 def classify_result(e: ev.ToolResult) -> tuple[str, bool]:
     content = e.content
     if e.name == "AskUser" and (summary := result_summary(e.content)):
@@ -398,6 +500,28 @@ CARD_STATE_STYLE = {"running": "yellow", "success": "green", "error": "red", "ca
 THINKING_STYLE = "#94a3b8 italic"
 
 
+def _spill_output(content: str) -> str:
+    """把超過展開行數上限的工具輸出寫入私密暫存檔（0600），失敗時回傳空字串。"""
+    try:
+        folder = Path(tempfile.gettempdir())
+        for _ in range(10):
+            path = folder / f"penna-out-{secrets.token_hex(8)}.txt"
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), PRIVATE_TEMP_MODE)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8", errors="replace", newline="") as f:
+                        f.write(content)
+                except BaseException:
+                    path.unlink(missing_ok=True)
+                    raise
+                return str(path)
+            except FileExistsError:
+                continue
+    except OSError:
+        return ""
+    return ""
+
+
 def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines: int | None = None,
               diff_lines: int | None = None) -> Text:
     preview_lines = int_constant("RESULT_PREVIEW_LINES") if preview_lines is None else preview_lines
@@ -416,8 +540,12 @@ def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines
         cut = len(lines) > (diff_lines if card.is_diff else preview_lines)
         error = card.state == "error"
         if expanded and cut:
-            body, more = result_rows(console, lines, is_diff=card.is_diff, is_error=error, limit=int_constant("CARD_EXPANDED_LINES"),
-                                     chars=len(card.content), left_out="另 {n} 行未顯示", hint="（Ctrl+O 收合）")
+            cap = int_constant("CARD_EXPANDED_LINES")
+            hint = "（Ctrl+O 收合）"
+            if len(lines) > cap and card.spill_path:
+                hint = f"（Ctrl+O 收合）· 完整輸出已存至 {card.spill_path}（/pager 檢視）"
+            body, more = result_rows(console, lines, is_diff=card.is_diff, is_error=error, limit=cap,
+                                     chars=len(card.content), left_out="另 {n} 行未顯示", hint=hint)
             more = more or (f"    {glyph(console, '…')} 已全部展開（共 {fmt_n(len(card.content))} 字）（Ctrl+O 收合）", "dim")
         else:
             body, more = result_rows(console, lines, is_diff=card.is_diff, is_error=error, chars=len(card.content),
@@ -561,12 +689,13 @@ def format_model_retry(e: ev.ModelRetry) -> str:
     return " · ".join(parts)
 
 
-def _doing(state: AppState, label: str, now: float) -> AppState:
+def _doing(state: AppState, label: str, now: float, *, retry_until: float | None = None) -> AppState:
     """now 來自 Renderer._clock()：和 request_started、RunningTool.started 用同一個時鐘。"""
-    if state.activity is not None and state.activity.label == label:
+    if (state.activity is not None and state.activity.label == label
+            and state.activity.retry_until == retry_until):
         return state
     started = state.request_started if state.request_started is not None else now
-    return replace(state, activity=Activity(label), request_started=started)
+    return replace(state, activity=Activity(label, retry_until=retry_until), request_started=started)
 
 
 class Renderer:
@@ -605,6 +734,7 @@ class Renderer:
         self._thinking_id: str | None = None
         self._thinking_put_at = 0.0
         self._clock = clock
+        self.last_spill: tuple[str, str] | None = None
 
     @property
     def result_preview_lines(self) -> int:
@@ -749,14 +879,26 @@ class Renderer:
         self._set_card(replace(parent, activity=f"執行 {e.name}", children=(*parent.children, kid)))
         return True
 
+    def maybe_spill(self, title: str, content: str, is_diff: bool = False) -> str:
+        if len(output_lines(content, is_diff)) <= int_constant("CARD_EXPANDED_LINES"):
+            return ""
+        path = _spill_output(content)
+        if path:
+            self.last_spill = (title, path)
+        return path
+
+    def _maybe_spill(self, title: str, content: str, is_diff: bool) -> str:
+        return self.maybe_spill(title, content, is_diff)
+
     def _child_result(self, e: ev.ToolResult) -> bool:
         found = self._child_calls.pop(e.tool_call_id, None)
         parent = self._agent_card(found[0]) if found is not None else None
         if found is None or parent is None:
             return False
         content, is_diff = classify_result(e)
+        spill_path = self._maybe_spill(f"[{found[0]}] {e.name}", content, is_diff)
         kids = tuple(replace(k, state="error" if e.is_error else "success", content=content, is_diff=is_diff,
-                             progress="", duration_s=e.duration_s) if k.id == found[1] else k
+                             progress="", duration_s=e.duration_s, spill_path=spill_path) if k.id == found[1] else k
                      for k in parent.children)
         self._set_card(replace(parent, children=kids))
         return True
@@ -905,13 +1047,17 @@ class Renderer:
                     self._card_seq += 1
                     card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, "")
                 self._card_id_by_call_id.pop(e.tool_call_id, None)
+                title = f"{self._prefix(e.agent)}{e.name}" + (f"({card.args_summary})" if card.args_summary else "")
+                spill_path = self._maybe_spill(title, content, is_diff)
                 self._set_card(replace(card, state=state, content=content, is_diff=is_diff, progress="",
-                                       duration_s=e.duration_s))
+                                       duration_s=e.duration_s, spill_path=spill_path))
             else:
                 self.end_stream()
+                spill_path = self._maybe_spill(f"{self._prefix(e.agent)}{e.name}", content, is_diff)
                 limit = self.diff_preview_lines if is_diff else self.result_preview_lines
+                hint = f" · 完整輸出已存至 {spill_path}（/pager 檢視）" if spill_path else ""
                 rows, more = result_rows(self.console, output_lines(content, is_diff), is_diff=is_diff,
-                                         is_error=e.is_error, limit=limit, chars=len(e.content))
+                                         is_error=e.is_error, limit=limit, chars=len(e.content), hint=hint)
                 for text, style in rows:
                     self.console.print(Text(text, style=style), soft_wrap=True)
                 if more is not None:
@@ -1050,7 +1196,9 @@ class Renderer:
             self._line(f"· 任務 #{e.task_id} 的 worktree {what}（分支 {e.branch} 保留）", "cyan dim")
         elif isinstance(e, ev.ModelRetry):
             label = f"{self._prefix(e.agent)}{format_model_retry(e)}"
-            update(lambda s: _doing(s, label, self._clock()))
+            now = self._clock()
+            retry_until = (now + e.delay_s) if e.delay_s > 0 else None
+            update(lambda s: _doing(s, label, now, retry_until=retry_until))
             if self.card_sink is None:
                 self._line(f"· {label}（按 Esc 取消）", "yellow")
             if self.console.is_terminal:
@@ -1084,7 +1232,9 @@ class Renderer:
             if self.console.is_terminal:
                 self.print_status(inline=True)
         elif isinstance(e, ev.Error):
+            self.end_stream()
             self._line(f"✗ {e.message}", "bold red")
+            self._line("· 已保留已收到的內容與輸入草稿，可直接重送或輸入新指示", "dim")
         elif isinstance(e, ev.Done):
             self.end_stream()
             update(idle)

@@ -22,10 +22,8 @@ _KITTY_SHIFT, _KITTY_ALT, _KITTY_CTRL = 1, 2, 4
 _KITTY_LOCKS = 64 | 128                 # Caps Lock、Num Lock：不影響按鍵本身
 # 這些鍵在舊式編碼裡也已經有自己的序列，CSI u 版本照原本的意思解讀：xterm modifyOtherKeys 的 Shift+Enter
 # 在 prompt_toolkit 的表裡是 Enter，這裡改成換行（和 kitty 的 ESC[13;2u 一致）
-# Ctrl+Enter 與 Ctrl+Shift+A 在舊式編碼裡分別等於 Enter（\r）與 Ctrl+A，只有 kitty 協定或 xterm modifyOtherKeys 分得開；
-# 各自換成 penna 沒用到的功能鍵（prompt_toolkit 也把 Shift+F12、Shift+F11 解成這兩個鍵）。分不開的終端機用 Alt+S 立即注入。
-# 不用 Ctrl+M：VSCode 終端機把它當 toggleTabFocusMode，沒有 kitty 協定時它也只是 \r。
-STEER_NOW_KEY = "f24"
+# Ctrl+Shift+A 在舊式編碼裡等於 Ctrl+A，只有 kitty 協定或 xterm modifyOtherKeys 分得開；
+# 換成 penna 沒用到的功能鍵（prompt_toolkit 也把 Shift+F11 解成這個鍵）。
 SELECT_ALL_KEY = "f23"
 # 全螢幕畫面動作鍵（避開 Ctrl/Alt 編輯鍵與 prompt_toolkit Emacs 預設鍵）：
 # - F2：切換終端機原生選取模式（暫停滑鼠擷取，讓使用者用滑鼠拖曳複製文字，Windows Terminal / iTerm2 / GNOME Terminal 皆無衝突）
@@ -41,7 +39,7 @@ SCREEN_ACTION_SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("F3", "複製最後一則助理回覆"),
     ("F4 / Ctrl+B", "前景子代理轉背景（Ctrl+B 僅輸入框空白時）"),
 )
-_LEGACY_OVERRIDES = {"\x1b[27;2;13~": "c-j", "\x1b[27;5;13~": STEER_NOW_KEY,
+_LEGACY_OVERRIDES = {"\x1b[27;2;13~": "c-j",
                      "\x1b[27;6;97~": SELECT_ALL_KEY, "\x1b[27;6;65~": SELECT_ALL_KEY}
 _CTRL_PUNCT = {32: "c-@", 91: "escape", 92: "c-\\", 93: "c-]", 94: "c-^", 54: "c-^", 95: "c-_", 47: "c-_"}
 # 開了旗標 1 之後，小鍵盤「不產生文字」的鍵改送私用區碼位（規格的 functional key 表）：Enter 照一般 Enter，
@@ -56,7 +54,7 @@ _KP_NAV = {57417: "left", 57418: "right", 57419: "up", 57420: "down", 57421: "pa
 def kitty_key(sequence: str) -> Any:
     """kitty 鍵盤協定的 CSI u 序列換成 prompt_toolkit 的按鍵（或按鍵組）。不是 CSI u 時回傳 None，認不得的組合回傳 Keys.Ignore。
 
-    Shift+Enter 是換行（c-j），Ctrl+Enter 是立即注入（STEER_NOW_KEY），Alt+Enter 照舊是 Esc Enter；Ctrl／Alt+Backspace 是刪前一個詞（Esc c-h）；
+    Shift+Enter 是換行（c-j），Alt+Enter 照舊是 Esc Enter；Ctrl／Alt+Backspace 是刪前一個詞（Esc c-h）；
     Alt+鍵是 Esc 加那個鍵，和舊式編碼一樣，所以既有的 Alt 綁定與 add_ignore_alt_chords 不用改。"""
     m = _CSI_U.match(sequence)
     if m is None:
@@ -84,8 +82,6 @@ def kitty_key(sequence: str) -> Any:
     if code == 13:
         if alt:
             return (Keys.Escape, Keys.ControlM)
-        if ctrl and not shift:
-            return Keys(STEER_NOW_KEY)                  # Ctrl+Enter：立即注入
         return Keys.ControlJ if shift else Keys.ControlM
     if code == 127:
         return (Keys.Escape, Keys.ControlH) if ctrl or alt else Keys.ControlH
@@ -392,8 +388,7 @@ def add_edit_bindings(kb: Any, *, filter: Any = True) -> None:
         if not delete_selection(event.current_buffer):
             get_by_name("delete-char").call(event)
 
-    # 全選：Ctrl+A（所有終端機都分得出來；行首改用 Home）與 Ctrl+Shift+A（kitty／modifyOtherKeys）
-    @kb.add("c-a", filter=editable)
+    # 全選：僅保留 Ctrl+Shift+A（kitty／modifyOtherKeys）；Ctrl+A 還原為標準 Readline 移至行首
     @kb.add(SELECT_ALL_KEY, filter=editable)
     def _select_all(event: Any) -> None:
         select_all(event.current_buffer)

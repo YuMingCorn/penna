@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ SIDE_EFFECTS_UNKNOWN = ("This tool can change files, so the state on disk is unk
                         "and git status before continuing.")
 CUT_OFF_NOTE = ("The previous request did not finish: the process crashed or was terminated before this answer "
                 "was complete.")
-DURABLE_KINDS = frozenset({"compact", "checkpoint", "turn_cancelled", "bg_task_started", "subagent_started"})
+DURABLE_KINDS = frozenset({"compact", "rewind", "checkpoint", "turn_cancelled", "bg_task_started", "subagent_started", "user_shell"})
 LIFECYCLE_KINDS = frozenset({"bg_task_started", "bg_task_finished", "subagent_started", "subagent_finished"})
 PROCESS_ID = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
 OrphanKind = Literal["background subagent", "background Bash job", "background task", "subagent"]
@@ -184,6 +185,43 @@ def _sanitize_message(m: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+_SYNTHETIC_USER_BLOCK_RX = re.compile(
+    r"<(session-recovered|background-job-done|background-task-done|monitor-event|selected-memories|"
+    r"memory-extracted|session-start-hook|user-prompt-submit-hook|"
+    r"user-shell-command|stop-hook-feedback|completion-gate-feedback|loop-guard-warning|loop-guard-strategy|"
+    r"repetition-warning|convergence-mode|task-reminder)\b[^>]*>.*?</\1>",
+    re.S,
+)
+_STEERING_BLOCK_RX = re.compile(r"<user-steering>\s*(.*?)\s*</user-steering>", re.S)
+_RECOVERY_HEADER_END = "<end-of-recovery-header/>"
+
+
+def _extract_user_text(message: dict[str, Any]) -> str:
+    if message.get("role") != "user":
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text") or ""))
+            elif isinstance(item, str):
+                parts.append(item)
+        text = "\n".join(p for p in parts if p)
+    else:
+        return ""
+    if text.startswith("<conversation-summary>"):
+        _, found, rest = text.partition(_RECOVERY_HEADER_END)
+        if not found:
+            return ""
+        text = rest
+    text = _SYNTHETIC_USER_BLOCK_RX.sub("", text)
+    text = _STEERING_BLOCK_RX.sub(r"\1", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
 def _unanswered(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
     open_calls: list[tuple[str, str]] = []
     for m in messages:
@@ -213,6 +251,7 @@ class Session:
         self._live: dict[tuple[str, str], Orphan] = {}
         self._request_unfinished = False
         self._unreported: list[Orphan] = []
+        self._pending_user_shell: list[str] = []
         self._folder_made: Path | None = None
 
     @classmethod
@@ -276,6 +315,18 @@ class Session:
                 self._forget_call(str(rec["message"].get("tool_call_id")))
         elif kind == "compact":
             self.messages = list(rec.get("messages") or [])
+            if not self.messages:
+                self._pending_user_shell.clear()
+        elif kind == "rewind":
+            self.messages = list(rec.get("messages") or [])
+            self._request_unfinished = False
+            self._pending_user_shell.clear()
+        elif kind == "user_shell":
+            content = rec.get("content")
+            if isinstance(content, str) and content.strip():
+                self._pending_user_shell.append(content)
+        elif kind == "user_shell_consumed":
+            self._pending_user_shell.clear()
         elif kind == "clear_outputs":
             for item in rec.get("updates") or ():
                 if not isinstance(item, dict):
@@ -353,6 +404,45 @@ class Session:
 
     def replace(self, messages: list[dict[str, Any]]) -> None:
         self._commit({"kind": "compact", "messages": list(messages)})
+
+    def record_user_shell(self, block: str) -> None:
+        text = (block or "").strip()
+        if text:
+            self._commit({"kind": "user_shell", "content": text})
+
+    def take_user_shell_context(self) -> str:
+        if not self._pending_user_shell:
+            return ""
+        blocks = list(self._pending_user_shell)
+        self._commit({"kind": "user_shell_consumed"})
+        return "\n\n".join(blocks)
+
+    def user_turn_points(self) -> list[tuple[int, str]]:
+        """回傳對話中每個使用者回合的 (訊息索引, 單行預覽文字)，略過純系統內部通知並拆掉 <user-steering> 外殼。"""
+        points: list[tuple[int, str]] = []
+        for idx, msg in enumerate(self.messages):
+            if msg.get("role") != "user":
+                continue
+            text = _extract_user_text(msg)
+            if not text:
+                continue
+            points.append((idx, " ".join(text.split())))
+        return points
+
+    def rewind(self, msg_index: int) -> str:
+        """將對話歷史截斷到 msg_index 之前並落盤為 rewind 紀錄，保留檢查點紀錄與 tool-call/result 配對。
+        回傳該位置的原始使用者輸入（供回填輸入框），若無則回空字串。"""
+        if isinstance(msg_index, bool) or not isinstance(msg_index, int) or not (0 <= msg_index <= len(self.messages)):
+            raise ValueError(f"invalid rewind index {msg_index} (valid: 0..{len(self.messages)})")
+        prompt = ""
+        if msg_index < len(self.messages) and self.messages[msg_index].get("role") == "user":
+            prompt = _extract_user_text(self.messages[msg_index])
+        kept = list(self.messages[:msg_index])
+        self._commit({"kind": "rewind", "messages": kept, "cut_at": msg_index})
+        if _unanswered(self.messages):
+            self.repair()
+            self._commit({"kind": "rewind", "messages": list(self.messages), "cut_at": msg_index})
+        return prompt
 
     def clear_outputs(self, updates: list[dict[str, Any]]) -> None:
         if updates:

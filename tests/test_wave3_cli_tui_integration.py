@@ -156,7 +156,6 @@ async def test_run_session_repl_starts_with_empty_pool_and_handles_chat_and_slas
         prompt_lock = None
         on_notice = None
         on_status_flush = None
-        steer_signal = None
 
         def __init__(self, *a, **kw):
             pass
@@ -334,7 +333,8 @@ async def test_model_retry_renders_attempt_delay_node_reason_and_esc_cancel_in_r
         assert "第 2/5 次" in line
         assert "1.5s" in line
         assert "local" in line
-        assert "按 Esc 取消" in line
+        assert "倒數" in line
+        assert "Esc 中斷" in line
 
 
 # ---- 4. FullScreen F2 Select Mode Toggle, F3 Copy Last & /copy Command --------------------------------

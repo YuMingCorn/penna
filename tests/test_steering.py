@@ -117,7 +117,7 @@ async def test_steer_failure_does_not_break_request(tmp_path):
 
 def test_drain_steer_keeps_eof_marker():
     r = InputRouter(Console(quiet=True))
-    r.deliver_steer("先跑測試")
+    r._deliver("先跑測試")
     r.prompts.put_nowait(None)          # Ctrl-D
     assert r.drain_steer() == ["先跑測試"]
     assert r.prompts.qsize() == 1 and r.prompts.get_nowait() is None   # EOF 記號不能被吞掉
@@ -126,7 +126,7 @@ def test_drain_steer_keeps_eof_marker():
 def test_drain_steer_holds_slash_commands():
     r = InputRouter(Console(quiet=True))
     for line in ("/usage", "繼續", "", "  /exit  "):
-        r.deliver_steer(line)
+        r._deliver(line)
     assert r.drain_steer() == ["繼續"]          # 斜線指令不注入模型
     assert r.take_held() == ["/usage", "/exit"]
     assert r.take_held() == []                  # 取完就空

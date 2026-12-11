@@ -164,13 +164,14 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("READ_REPEAT_BREAK_REPEATS", 2, 1, 100, "classifier", "同一檔案同一範圍重讀幾次後改回提示"),
     _c("READ_REPEAT_BREAK_CHARS", 2_000, 100, 1_000_000, "classifier", "重讀提示裡附上的內容字元數"),
     # TUI previews & paste folding
-    _c("RESULT_PREVIEW_LINES", 4, 1, 200, "tui", "工具結果卡片預設顯示的行數"),
-    _c("DIFF_PREVIEW_LINES", 16, 1, 1_000, "tui", "差異卡片預設顯示的行數"),
+    _c("RESULT_PREVIEW_LINES", 3, 1, 200, "tui", "工具結果卡片預設顯示的行數"),
+    _c("DIFF_PREVIEW_LINES", 12, 1, 1_000, "tui", "差異卡片預設顯示的行數"),
     _c("CARD_EXPANDED_LINES", 400, 10, 100_000, "tui", "展開卡片最多顯示的行數"),
     _c("ARG_PREVIEW_CHARS", 80, 10, 1_000, "tui", "卡片標題裡工具參數預覽的字數"),
     _c("PASTE_COLLAPSE_LINES", 10, 2, 10_000, "tui", "貼上超過此行數就收合成一個佔位"),
     _c("PASTE_COLLAPSE_CHARS", 1_000, 100, 10_000_000, "tui", "貼上超過此字數就收合成一個佔位"),
     _c("PASTE_KEEP", 20, 1, 1_000, "tui", "最多記住幾段收合的貼上"),
+    _c("USER_SHELL_CONTEXT_CHARS", 8_000, 500, 200_000, "tui", "行首 ! 本機 Shell 注入上下文的字元上限"),
 )
 
 CONSTANTS: Mapping[str, Constant] = MappingProxyType({c.name: c for c in _ENTRIES})

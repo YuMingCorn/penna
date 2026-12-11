@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class Activity:
     label: str
+    retry_until: float | None = None
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class ToolCard:
     is_diff: bool = False
     progress: str = ""
     duration_s: float | None = None   # 工具執行花的秒數；完成後才有
+    spill_path: str = ""
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,7 @@ class AppState:
     unseen_output: bool = False
     cards: tuple[Card, ...] = ()
     expand_all: bool = False        # Ctrl+O：全部可展開的卡片一起展開（之後的新卡片也是），再按一次全部收合
+    pending_approvals: int = 0      # 背景子代理等待核准的請求數（輸入框有草稿時暫不搶焦點）
 
 
 def put_card(card: Card) -> Callable[[AppState], AppState]:
@@ -138,6 +141,11 @@ def focus_of(*, panel: bool, searching: bool, asking: bool, completing: bool, ru
 
 def unseen(value: bool) -> Callable[[AppState], AppState]:
     return lambda state: replace(state, unseen_output=value)
+
+
+def set_pending_approvals(count: int) -> Callable[[AppState], AppState]:
+    clamped = max(0, int(count))
+    return lambda state: replace(state, pending_approvals=clamped)
 
 
 def idle(state: AppState) -> AppState:

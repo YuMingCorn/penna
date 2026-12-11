@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import math
 import os
 import re
 import sys
@@ -35,14 +36,14 @@ from ..config.defaults import int_constant
 from ..utils.humanize import format_duration
 from . import keymap as _keymap
 from .history import mask_command_secrets
-from .keymap import (ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON, SCREEN_ACTION_SHORTCUTS, STEER_NOW_KEY,
+from .keymap import (ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON, SCREEN_ACTION_SHORTCUTS,
                      add_ignore_alt_chords, add_prompt_bindings, add_screen_action_bindings, caret_point, caret_window,
                      delete_selection, focus_window, hidden_field, install_vt_parser_guard, menu_open,
                      set_unhandled_key_hook, strip_continuation)
 from .term import (DECRQM_SYNC, ESU, SyncOutput, flag_cells, is_vt_output, parse_sync_reply, replay_text,
                    set_flag_cells, split_raw_lines, supports_sync, sync_override)
 from .theme import current_theme
-from .tui_state import AppStateStore, Focus, focus_of, unseen
+from .tui_state import AppStateStore, Focus, focus_of, set_pending_approvals, unseen
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -77,28 +78,31 @@ HINTS: dict[Focus, tuple[tuple[str, str], ...]] = {
     Focus.SEARCH: (("Ctrl-R", " 上一筆"), ("Enter", " 選用"), ("Ctrl-G", " 取消")),
     Focus.APPROVAL: (("Enter", " 確認"), ("Esc", " 取消"), _SCROLL),
     Focus.AUTOCOMPLETE: (),     # 補全選單浮在游標下方、蓋住這一列：選單本身就是提示，這一列留白免得混在一起
-    Focus.RUNNING: (("Ctrl+Enter", " 立即注入"), ("Enter", " 排隊等待"), ("Esc", " 中斷")),
+    Focus.RUNNING: (("Enter", " 排隊待注入"), ("Esc", " 中斷")),
     Focus.COMPOSER: (("Enter", " 送出"), ("Alt+Enter", " 換行"), _SCROLL, ("Shift+Tab", " 模式"), ("?", " 快捷鍵")),
 }
 INTERRUPT_HINT = "Esc 中斷"
 PANEL_HINT = (("↑↓", " 選擇"), ("Enter", " 查看逐字稿"), ("x", " 停止／清除"), ("Esc", " 返回"))
 # ? 打開的快捷鍵說明（輸入框空白時）：兩欄排，再按 ? 或 Esc 關閉，打字也會關掉
 SHORTCUTS: tuple[tuple[str, str], ...] = (
-    ("Enter", "送出（執行中：排隊等待）"), ("Ctrl+Enter / Alt+S", "執行中：立即注入"), ("Alt+Enter / Ctrl+J", "換行（支援的終端機也可用 Shift+Enter）"),
-    ("Esc", "關補全 · 中斷 · 按兩次清空"), ("Ctrl+C", "清空輸入 · 中斷 · 按兩次離開"),
+    ("Enter", "送出（執行中：排入下個回合邊界）"), ("Alt+Enter / Ctrl+J", "換行（支援的終端機也可用 Shift+Enter）"),
+    ("Esc", "關補全 · 中斷 · 空白連按兩下回溯"), ("Ctrl+C", "清空輸入 · 中斷 · 按兩次離開"),
     ("↑ / ↓", "歷史 · 取回排隊的訊息"), ("Ctrl+R", "搜尋歷史"),
     ("Shift+Tab", "切換模式"), ("Ctrl+O", "展開/收合全部工具輸出"), ("Ctrl+T", "顯示/隱藏任務清單"),
+    ("Alt+A", "處理待核准背景權限"),
     ("↓（輸入框空白）", "選 agent 面板：Enter 查看 · x 停止/清除 · Esc 返回"),
     ("/", "斜線指令"), ("@", "插入檔案路徑"),
+    ("!", "行首 ! 直接執行本機 Shell（輸出注入上下文）"),
     ("PgUp / PgDn", "捲動對話"), ("Ctrl+End", "回到底部"),
-    ("Ctrl+X Ctrl+S", "中斷並送出排隊的訊息"), ("Ctrl+L", "重畫畫面"),
-    ("Home / End", "行首 / 行尾"), ("Ctrl+A", "全選（Shift+方向鍵選取）"), ("Ctrl+W / Ctrl+U / Ctrl+K", "刪字 / 刪到行首 / 刪到行尾"),
+    ("Ctrl+L", "重畫畫面"),
+    ("Ctrl+A / Ctrl+E", "行首 / 行尾（Home / End 亦同）"), ("Ctrl+Shift+A", "全選（支援的終端機；Shift+方向鍵選取）"),
+    ("Ctrl+W / Ctrl+U / Ctrl+K", "刪字 / 刪到行首 / 刪到行尾"),
     *SCREEN_ACTION_SHORTCUTS,
 )
 _INTERRUPTIBLE = frozenset({Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER})   # 這些焦點下 Esc 會中斷請求
 # 貼上超過這麼多行或字，輸入框裡收合成一行「[貼上的文字 #N，共 L 行]」，送出時換回原文
-# 第二次按下才生效的時限（秒）：離開要按兩次免得誤觸；Ctrl-X Ctrl-S 拆成兩次按鍵，因為 timeoutlen 只有 50 ms
-SECOND_PRESS_S = {"c-c": 2.0, "c-d": 0.8, "escape": 0.8, "c-x": 1.5}
+# 第二次按下才生效的時限（秒）：離開要按兩次免得誤觸
+SECOND_PRESS_S = {"c-c": 2.0, "c-d": 0.8, "escape": 0.8}
 CHOICE_PLACEHOLDER = "(type something)"
 
 
@@ -587,12 +591,15 @@ class FullScreen:
         self.on_toggle_expand: Callable[[], Any] | None = None
         self.get_last_assistant_text: Callable[[], str | None] | None = None
         self.on_background_agent: Callable[[], list[str]] | None = None
+        self.on_rewind: Callable[[], None] | None = None
+        self.live_background_count: Callable[[], int] | None = None
+        self._confirm_exit_count: int | None = None
+        self.status_reserved_cells: int = 0
         self._mouse_enabled = bool(mouse)
         self.waiting: Callable[[], tuple[list[str], list[str]]] = lambda: ([], [])
         self.take_back: Callable[[], str | None] = lambda: None
         self.is_idle: Callable[[], bool] = lambda: True
         self.mode_fn: Callable[[], str] | None = None
-        self.on_steer: Callable[[str], None] | None = None       # Ctrl+Enter／Alt+S：請求執行中立即注入
         self.guard_s = guard_s
         self.clock = clock
         self.question: _Question | None = None
@@ -604,8 +611,13 @@ class FullScreen:
         self.closed = False
         self._exit_requested = False
         self._ask_lock = asyncio.Lock()
+        self._deferred_approvals = 0
+        self._approval_ready: asyncio.Event | None = None
+        self._approval_grants = 0
+        self._swapping_draft = False
+        self._saved_draft_nonempty = False
         self._writes = 0
-        self._status_cache: tuple[float, int, Fragments] = (-1e9, -1, [])
+        self._status_cache: tuple[float, int, int, Fragments] = (-1e9, -1, 0, [])
         self.panel_fn: Callable[[int, str | None], list[Text]] | None = None    # agent 面板：（寬度, 選中的名稱）→ 各列；沒有列就整個隱藏
         self.agents_fn: Callable[[], list[Any]] | None = None       # 面板上選得到的列（AgentRow）
         self.agent_stop: Callable[[str], bool] | None = None
@@ -701,6 +713,7 @@ class FullScreen:
             self.app.before_render += self.sync.begin
         self.app.after_render += self._on_frame
         self.input_area.buffer.on_text_changed += self._drop_notice   # 提示（已中斷、模式）一打字就過時了
+        self.input_area.buffer.on_text_changed += self._on_draft_changed
 
     @property
     def console(self) -> Console:
@@ -771,7 +784,7 @@ class FullScreen:
     @status_fn.setter
     def status_fn(self, fn: Callable[[], Text | None] | None) -> None:
         self._status_fn = fn
-        self._status_cache = (-1e9, -1, [])
+        self._status_cache = (-1e9, -1, 0, [])
         self.app.invalidate()
 
     def write(self, text: str) -> None:
@@ -816,6 +829,26 @@ class FullScreen:
         self._writes += 1
         self._last_write = time.monotonic()
         self._request_frame()
+
+    def prefill_draft(self, text: str) -> None:
+        """回溯後把該回合原始使用者輸入填回輸入框供編輯重送（不觸發自動送出）。"""
+        if self._loop is not None and threading.get_ident() != self._thread_id:
+            try:
+                self._loop.call_soon_threadsafe(self.prefill_draft, text)
+            except RuntimeError:
+                pass
+            return
+        if not text:
+            return
+        buf = self.input_area.buffer
+        shown = self.collapse_known_pastes(text)
+        self._swapping_draft = True
+        try:
+            buf.set_document(Document(shown, cursor_position=len(shown)), bypass_readonly=True)
+        finally:
+            self._swapping_draft = False
+        self._on_draft_changed(buf)
+        self.app.invalidate()
 
     @property
     def _request_running(self) -> bool:
@@ -873,19 +906,27 @@ class FullScreen:
             return []
         width = max(1, self.transcript.width)
         head = f"{SPINNER[self._spin % len(SPINNER)]} "
-        label = f"{activity.label}…"
+        label = activity.label if activity.label.endswith("…") else f"{activity.label}…"
         now = self.clock()
         # 有工具在跑時算這個工具跑了多久，不是整個請求：卡在一個慢工具上時才看得出來
         tools = state.tools
         started = tools[-1].started if tools and tools[-1].started is not None else state.request_started
         elapsed = fmt_elapsed(now - (started if started is not None else now))
         tail = ""
-        is_retry = "重試連線" in activity.label
-        cancel_hint = "按 Esc 取消" if is_retry else INTERRUPT_HINT
-        if self.focus() in _INTERRUPTIBLE:
-            tiers = (f" ({elapsed} · {cancel_hint})",) if is_retry else (f" ({elapsed} · {cancel_hint})", f" ({elapsed})")
+        if activity.retry_until is not None:
+            rem = max(0, math.ceil(activity.retry_until - now))
+            countdown = f"倒數 {rem}s"
+            if self.focus() in _INTERRUPTIBLE:
+                tiers: tuple[str, ...] = (f" ({countdown} · {INTERRUPT_HINT})",)
+            else:
+                tiers = (f" ({countdown})",)
         else:
-            tiers = (f" ({elapsed})",)
+            is_retry = "重試連線" in activity.label
+            cancel_hint = "按 Esc 取消" if is_retry else INTERRUPT_HINT
+            if self.focus() in _INTERRUPTIBLE:
+                tiers = (f" ({elapsed} · {cancel_hint})",) if is_retry else (f" ({elapsed} · {cancel_hint})", f" ({elapsed})")
+            else:
+                tiers = (f" ({elapsed})",)
         for tail in tiers:
             if get_cwidth(head) + get_cwidth(label) + get_cwidth(tail) <= width:
                 break
@@ -1034,9 +1075,10 @@ class FullScreen:
     def _refresh_status(self, force: bool = False) -> None:
         if self._status_fn is None:
             return
-        at, _, frags = self._status_cache
-        if force or time.monotonic() - at >= STATUS_TTL_S:
-            frags = self._compute_status()
+        _, prefix_cells = self._status_prefix()
+        at, _, cached_reserved, frags = self._status_cache
+        if force or cached_reserved != prefix_cells or time.monotonic() - at >= STATUS_TTL_S:
+            frags = self._compute_status(prefix_cells)
         if frags != self._status_drawn:
             self._request_frame()
 
@@ -1045,7 +1087,7 @@ class FullScreen:
             for console in (self._console, self._status_con):
                 if console is not None:
                     console.width = width
-            self._status_cache = (-1e9, -1, [])
+            self._status_cache = (-1e9, -1, 0, [])
         self.transcript.resize(width, height)
         self._clear_unseen()
 
@@ -1077,6 +1119,63 @@ class FullScreen:
         self._armed = None
         self.notice = ""
         self.show_shortcuts = False
+
+    def _has_composer_draft(self) -> bool:
+        if self._saved_draft_nonempty:
+            return True
+        if self.question is not None:
+            return False
+        return bool(self.input_area.text.strip())
+
+    def _on_draft_changed(self, _buf: Any) -> None:
+        if self._swapping_draft:
+            return
+        if self._deferred_approvals > 0 and not self._has_composer_draft():
+            self._wake_deferred_approvals()
+
+    def _wake_deferred_approvals(self) -> None:
+        if self._approval_ready is not None:
+            self._approval_ready.set()
+
+    async def wait_for_approval_slot(self, *, defer_when_drafting: bool = False) -> None:
+        """背景子代理權限請求在輸入框有草稿時暫緩，避免搶佔打字焦點；草稿清空、按 Alt+A 或畫面關閉時放行。"""
+        if not defer_when_drafting or self.closed or self._exit_requested or not self._has_composer_draft():
+            return
+        if self._approval_ready is None:
+            self._approval_ready = asyncio.Event()
+        self._deferred_approvals += 1
+        self.ui.store.update(set_pending_approvals(self._deferred_approvals))
+        self.invalidate_status()
+        self.app.invalidate()
+        try:
+            while True:
+                if self.closed or self._exit_requested:
+                    break
+                if self._approval_grants > 0:
+                    self._approval_grants -= 1
+                    if self._approval_grants == 0 and self._has_composer_draft():
+                        self._approval_ready.clear()
+                    break
+                if not self._has_composer_draft():
+                    break
+                self._approval_ready.clear()
+                await self._approval_ready.wait()
+        finally:
+            self._deferred_approvals = max(0, self._deferred_approvals - 1)
+            self._approval_grants = min(self._approval_grants, self._deferred_approvals)
+            self.ui.store.update(set_pending_approvals(self._deferred_approvals))
+            self.invalidate_status()
+            self.app.invalidate()
+
+    def open_deferred_approval(self) -> bool:
+        """Alt+A / /approve：主動放行一筆暫緩中的背景權限確認（保留目前輸入框草稿）。"""
+        if self._deferred_approvals <= 0:
+            return False
+        self._approval_grants += 1
+        self._wake_deferred_approvals()
+        self.invalidate_status()
+        self.app.invalidate()
+        return True
 
     def _collapse_paste(self, text: str) -> str:
         """長的貼上換成一行標記並記住原文；短的照原樣。"""
@@ -1131,7 +1230,9 @@ class FullScreen:
 
     def _prompt_fragments(self) -> Fragments:
         q = self.question
-        if q is None:           # 模式只顯示在底部狀態列，輸入框旁一律是乾淨的 >
+        if q is None:           # 模式只顯示在底部狀態列，輸入框旁一律是乾淨的 >；行首 ! 切為本機 Shell 提示
+            if self.input_area.text.lstrip().startswith("!"):
+                return [("bold bg:#7c2d12 fg:#fef08a", " ! Shell "), ("bold fg:#fb923c", " > ")]
             return [(f"bold fg:{current_theme().accent}", "> ")]
         t = current_theme()
         if q.choices:
@@ -1146,6 +1247,12 @@ class FullScreen:
         if not self.transcript.at_bottom():
             i, n = self.transcript.position()
             return [("bold bg:#78350f fg:#fef08a", f" {self._scrolled_rule(i, n, tally)} ")]
+        pending = self.ui.store.get().pending_approvals
+        if pending > 0:
+            badge = f" ⚠ 待核准 {pending} 件（清空輸入或按 Alt+A 處理） "
+            if get_cwidth(badge) > self.transcript.width - 2:
+                badge = f" ⚠ 待核准 {pending} (Alt+A) "
+            return [("bold bg:#991b1b fg:#fef08a", badge)]
         if tally and get_cwidth(tally) <= self.transcript.width - 2:
             return [("fg:#64748b", f" {tally} ")]
         return []
@@ -1209,14 +1316,14 @@ class FullScreen:
             desc = f" — {ch.description}" if ch.description else ""
             if on:
                 out.append((f"bold bg:{t.highlight_bg} fg:{t.highlight_fg}", "❯ "))
-                out.append((f"bold bg:{t.highlight_bg} fg:#fde047", f"[{ch.key}]"))
+                out.append((f"bold bg:{t.highlight_bg} fg:#fde047", f"{i + 1}. [{ch.key}]"))
                 out.append((f"bold bg:{t.highlight_bg} fg:#f8fafc", f" {ch.label}"))
                 if desc:
                     out.append((f"bg:{t.highlight_bg} fg:{t.secondary}", desc))
                 out.append(("", "\n"))
             else:
                 out.append(("", "  "))
-                out.append((f"fg:{t.secondary}", f"[{ch.key}]"))
+                out.append((f"fg:{t.secondary}", f"{i + 1}. [{ch.key}]"))
                 out.append(("", f" {ch.label}"))
                 if desc:
                     out.append(("fg:#64748b", desc))
@@ -1251,19 +1358,32 @@ class FullScreen:
         q = self.question
         return q is not None and (not q.choices or q.free_mode)
 
+    def _status_prefix(self) -> tuple[Fragments, int]:
+        prefix: Fragments = []
+        if not self._mouse_enabled:
+            prefix.extend([("bold bg:#78350f fg:#fef08a", " [選取模式 F2] "), ("", " ")])
+        pending = self.ui.store.get().pending_approvals
+        if pending > 0:
+            prefix.extend([("bold bg:#991b1b fg:#fef08a", f" ⚠ 待核准 {pending} (Alt+A) "), ("", " ")])
+        prefix_cells = sum(get_cwidth(t) for _, t in prefix)
+        return prefix, prefix_cells
+
     def invalidate_status(self) -> None:
         """狀態列的數字變了（例如上下文壓縮完成）：丟掉快取，馬上重算。"""
-        self._status_cache = (-1e9, -1, [])
+        self._status_cache = (-1e9, -1, 0, [])
         self._refresh_status(force=True)
 
-    def _compute_status(self) -> Fragments:
+    def _compute_status(self, reserved_cells: int | None = None) -> Fragments:
         now = time.monotonic()
+        if reserved_cells is None:
+            _, reserved_cells = self._status_prefix()
+        self.status_reserved_cells = reserved_cells
         try:
             text = self._status_fn() if self._status_fn is not None else None
         except (RuntimeError, ValueError, TypeError, OSError):
             text = None
         frags = self._rich_fragments(text) if text is not None else []
-        self._status_cache = (now, self._writes, frags)
+        self._status_cache = (now, self._writes, reserved_cells, frags)
         return frags
 
     @property
@@ -1326,14 +1446,15 @@ class FullScreen:
         return promoted
 
     def _status_fragments(self) -> Fragments:
-        prefix: Fragments = [("bold bg:#78350f fg:#fef08a", " [選取模式 F2] "), ("", " ")] if not self._mouse_enabled else []
+        prefix, prefix_cells = self._status_prefix()
+        self.status_reserved_cells = prefix_cells
         if self._status_fn is None:
             self._status_drawn = prefix
             return prefix
-        at, seen, frags = self._status_cache
+        at, seen, cached_reserved, frags = self._status_cache
         age = time.monotonic() - at
-        if age >= STATUS_TTL_S and (seen != self._writes or age >= STATUS_IDLE_S):
-            frags = self._compute_status()
+        if cached_reserved != prefix_cells or (age >= STATUS_TTL_S and (seen != self._writes or age >= STATUS_IDLE_S)):
+            frags = self._compute_status(prefix_cells)
         out = [*prefix, *frags] if prefix else frags
         self._status_drawn = out
         return out
@@ -1343,12 +1464,13 @@ class FullScreen:
         def at(*focuses: Focus) -> Condition:
             return Condition(lambda: self.focus() in focuses)
 
+        confirming_exit = Condition(lambda: self._confirm_exit_count is not None)
         picking = Condition(self._picking)          # 焦點在 APPROVAL、而且是選單（不是文字提問或自由輸入）
         asking = at(Focus.APPROVAL)
         paneling = at(Focus.MODAL)
-        composing = at(Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER)
+        composing = at(Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER) & ~confirming_exit
         formless = Condition(lambda: self.form is None)     # AskUser 表單的按鍵由 add_form_bindings 處理
-        editing = (composing | asking) & ~picking & formless
+        editing = (composing | asking) & ~picking & formless & ~confirming_exit
         questioning = Condition(lambda: self.question is not None)
         free_typing = Condition(lambda: self.question is not None and bool(self.question.choices)
                                 and self.question.free_mode)
@@ -1365,18 +1487,19 @@ class FullScreen:
                         return                      # @ 路徑只補上，不送出；斜線指令補完直接執行
             self._submit()
 
-        @kb.add(STEER_NOW_KEY, filter=editing)
-        @kb.add("escape", "s", filter=editing)      # Alt+S：送不出 Ctrl+Enter 的終端機用這個
-        def _steer_now(event):
-            self._submit(steer=True)
-
         def _cycle(event):
             if self.on_cycle_mode is not None:
                 self.notice = self.on_cycle_mode()
-                self._status_cache = (-1e9, -1, [])
+                self._status_cache = (-1e9, -1, 0, [])
 
         add_prompt_bindings(kb, on_cycle_mode=_cycle, filter=editing)
         add_ignore_alt_chords(kb, filter=composing)   # 沒綁定的 Alt+鍵不能拆成 Esc（中斷）加那個鍵
+
+        @kb.add("escape", "a", filter=composing)
+        def _open_deferred_approval(event):
+            if not self.open_deferred_approval():
+                self.notice = "目前沒有待核准的背景權限請求"
+                self.app.invalidate()
 
         @kb.add("pageup")
         def _page_up(event):
@@ -1444,6 +1567,14 @@ class FullScreen:
                 return True
             return False
 
+        def _trigger_rewind() -> None:
+            self._armed = None
+            self.notice = ""
+            if self.on_rewind is not None:
+                self.on_rewind()
+            else:
+                self._deliver("/rewind")
+
         @kb.add("escape", filter=composing)
         def _escape_composer(event):
             buf = self.input_area.buffer
@@ -1451,16 +1582,38 @@ class FullScreen:
                 self.show_shortcuts = False
             elif menu_open(buf):
                 buf.cancel_completion()
-            elif self._request_running and interrupt():
-                pass
-            elif buf.text:
+            elif self._request_running:
+                interrupt()
+            elif not buf.text and self._agent_sel is None:
                 if second("escape"):
-                    buf.reset(append_to_history=True)       # 清掉的草稿還能用 ↑ 找回
-                    buf.load_history_if_not_yet_loaded()
+                    _trigger_rewind()
                 else:
-                    self.notice = "再按一次 Esc 清空輸入"
+                    self.notice = "再按一次 Esc 進入回溯"
 
-        @kb.add("c-c", filter=~is_searching)
+        @kb.add("escape", "escape", filter=composing)
+        def _double_escape_composer(event):
+            buf = self.input_area.buffer
+            if self._agent_sel is not None:
+                self._select(None)
+            elif self.show_shortcuts:
+                self.show_shortcuts = False
+            elif menu_open(buf):
+                buf.cancel_completion()
+            elif self._request_running:
+                interrupt()
+            elif not buf.text:
+                _trigger_rewind()
+
+        def _try_exit() -> None:
+            live = self.live_background_count() if self.live_background_count is not None else 0
+            if live > 0:
+                self._confirm_exit_count = live
+                self.notice = f"尚有 {live} 個背景工作執行中，按 y 強制中止並離開，其他鍵返回"
+                self.app.invalidate()
+                return
+            self._deliver(None)
+
+        @kb.add("c-c", filter=~is_searching & ~confirming_exit)
         def _ctrl_c(event):
             buf = self.input_area.buffer
             if self.question is not None:
@@ -1468,16 +1621,17 @@ class FullScreen:
             elif buf.text:
                 running = self._request_running
                 buf.reset()
+                self._on_draft_changed(buf)
                 if running:
                     self.notice = "再按一次 Ctrl-C 中斷"
             elif interrupt():
                 pass
             elif second("c-c"):
-                self._deliver(None)
+                _try_exit()
             else:
                 self.notice = "再按一次 Ctrl-C 離開"
 
-        @kb.add("c-d")
+        @kb.add("c-d", filter=~confirming_exit)
         def _ctrl_d(event):
             buf = self.input_area.buffer
             if self.question is not None:
@@ -1485,21 +1639,9 @@ class FullScreen:
             elif buf.text:
                 buf.delete(1)
             elif second("c-d"):
-                self._deliver(None)
+                _try_exit()
             else:
                 self.notice = "再按一次 Ctrl-D 離開"
-
-        @kb.add("c-x", filter=composing)
-        def _ctrl_x(event):
-            second("c-x")
-
-        @kb.add("c-s", filter=composing & Condition(lambda: armed("c-x")))   # 單按 Ctrl-S 照舊是向前搜尋
-        def _send_queue_now(event):
-            self._armed = None
-            if not any(self.waiting()):
-                self.notice = "沒有排隊的訊息"
-            elif interrupt():
-                self.notice = "已中斷，接著送出排隊的訊息"
 
         @kb.add("up", filter=composing & Condition(lambda: not self.input_area.text))
         def _pull_back(event):
@@ -1647,6 +1789,33 @@ class FullScreen:
                 delete_selection(buf)
                 buf.insert_text(ch)
 
+        def _cancel_exit() -> None:
+            self._confirm_exit_count = None
+            self.notice = "已取消離開"
+            self.app.invalidate()
+
+        @kb.add("y", filter=confirming_exit, eager=True)
+        @kb.add("Y", filter=confirming_exit, eager=True)
+        def _confirm_exit_yes(event):
+            self._confirm_exit_count = None
+            self.notice = ""
+            self._deliver(None)
+
+        for cancel_key in ("escape", "enter", "c-c", "c-d", "up", "down", "left", "right",
+                           "tab", "s-tab", "pageup", "pagedown", "c-home", "c-end",
+                           "backspace", "delete", "c-o", "c-t", "c-l", "c-b", "f2", "f3", "f4"):
+            @kb.add(cancel_key, filter=confirming_exit, eager=True)
+            def _confirm_exit_cancel(event):
+                _cancel_exit()
+
+        @kb.add("<any>", filter=confirming_exit)
+        def _confirm_exit_other(event):
+            data = event.data or ""
+            if len(data) == 1 and data.lower() == "y":
+                _confirm_exit_yes(event)
+            else:
+                _cancel_exit()
+
         self._kb = kb
         return kb
 
@@ -1720,7 +1889,7 @@ class FullScreen:
         candidate = typed[:len(typed) + first.start_position] + first.text
         return first if len(completions) == 1 and candidate.startswith(typed) else None
 
-    def _submit(self, steer: bool = False) -> None:
+    def _submit(self) -> None:
         buf = self.input_area.buffer
         text = buf.text
         if self.question is not None:
@@ -1737,6 +1906,7 @@ class FullScreen:
         if record is not None and not blank and self.is_idle():
             record(text)
         buf.reset(append_to_history=not blank)
+        self._on_draft_changed(buf)
         # reset 會清空可搜尋的歷史，prompt_toolkit 要等下次重繪才重新載入；
         # 送出後馬上按 Ctrl-R（或貼上一串按鍵）時會搜不到剛剛那一行，所以現在就開始載入
         buf.load_history_if_not_yet_loaded()
@@ -1746,11 +1916,7 @@ class FullScreen:
         self.scroll_to_bottom()
         if self._request_running or any(self.waiting()):
             from .input_layer import DeferredEchoLine
-            if steer and self._request_running and self.on_steer is not None:
-                self.on_steer(DeferredEchoLine(text))        # 立即注入：下一個回合邊界就送給模型
-                self.notice = "[立即注入] 下個回合送出"
-            else:
-                self._deliver(DeferredEchoLine(text))        # 排隊：等這次請求整個結束
+            self._deliver(DeferredEchoLine(text))        # 單一佇列：執行中排入下個回合邊界注入
             return
         self.echo_prompt(text)
         self._deliver(text)
@@ -1766,7 +1932,13 @@ class FullScreen:
         echo = Text("\n")
         echo.append(bar, style=t.echo_bar)
         echo.append("> ", style=f"bold {t.highlight_fg}")
-        echo.append(mask_command_secrets(self.collapse_known_pastes(text)), style="bold")    # --api-key 只顯示遮罩
+        shown = self.collapse_known_pastes(text)
+        if shown.lstrip().startswith("!"):
+            from ..utils.redact import redact
+            shown = redact(shown)
+        else:
+            shown = mask_command_secrets(shown)
+        echo.append(shown, style="bold")    # --api-key 與 ! 指令密鑰只顯示遮罩
         self.console.print(echo, soft_wrap=True)
 
     def _deliver(self, line: str | None) -> None:
@@ -1812,7 +1984,12 @@ class FullScreen:
             buf = self.input_area.buffer
             draft = buf.document
             notice = self.notice                     # 換掉草稿不是使用者打字，通知留著
-            buf.set_document(Document(), bypass_readonly=True)
+            self._saved_draft_nonempty = bool(draft.text.strip())
+            self._swapping_draft = True
+            try:
+                buf.set_document(Document(), bypass_readonly=True)
+            finally:
+                self._swapping_draft = False
             self.notice = notice
             q.future = asyncio.get_running_loop().create_future()
             q.quiet_since = self.clock()
@@ -1824,7 +2001,12 @@ class FullScreen:
                 if self.question is q:
                     self.question = None
                 notice = self.notice
-                buf.set_document(draft, bypass_readonly=True)
+                self._swapping_draft = True
+                try:
+                    buf.set_document(draft, bypass_readonly=True)
+                finally:
+                    self._swapping_draft = False
+                    self._saved_draft_nonempty = False
                 self.notice = notice
                 self.app.invalidate()
 
@@ -1905,6 +2087,7 @@ class FullScreen:
             sys.stdout, sys.stderr = saved
             set_unhandled_key_hook(self._prev_key_hook)
             self.closed = True
+            self._wake_deferred_approvals()
             try:
                 self._restore_terminal()
             finally:
@@ -1922,6 +2105,7 @@ class FullScreen:
 
     def close(self) -> None:
         self._exit_requested = True
+        self._wake_deferred_approvals()
         if self.app.is_running and not self.app.future.done():
             self.app.exit()
 

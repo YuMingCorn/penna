@@ -28,9 +28,39 @@ class Checkpoint:
     files: tuple[str, ...] = ()
     file_count: int = 0
     undo: bool = False          # /rewind 回溯之前存下的狀態；「最新」檢查點不算它，不然連續回溯會在兩個狀態之間來回跳
+    msg_index: int | None = None
 
     def record(self) -> dict[str, Any]:
-        return {**asdict(self), "files": list(self.files)}
+        out: dict[str, Any] = {**asdict(self), "files": list(self.files)}
+        if self.msg_index is None:
+            out.pop("msg_index", None)
+        return out
+
+    @classmethod
+    def from_record(cls, r: Mapping[str, Any]) -> Checkpoint | None:
+        try:
+            tree_sha = str(r["tree_sha"])
+            if not TREE_ID.fullmatch(tree_sha):
+                return None
+            raw_msg_index = r.get("msg_index")
+            if raw_msg_index is None:
+                msg_index: int | None = None
+            elif isinstance(raw_msg_index, bool):
+                return None
+            else:
+                msg_index = int(raw_msg_index)
+            return cls(
+                id=int(r["id"]),
+                tree_sha=tree_sha,
+                label=str(r.get("label") or ""),
+                turn=int(r.get("turn") or 0),
+                files=tuple(str(f) for f in r.get("files") or ()),
+                file_count=int(r.get("file_count") or 0),
+                undo=bool(r.get("undo")),
+                msg_index=msg_index,
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
 
 
 NOT_FOUND = "not_found"
@@ -100,7 +130,8 @@ class CheckpointManager:
     def is_git(self) -> bool:
         return self._toplevel() is not None
 
-    def snapshot(self, label: str = "", turn: int = 0, *, undo: bool = False) -> Checkpoint | None:
+    def snapshot(self, label: str = "", turn: int = 0, *, undo: bool = False,
+                 msg_index: int | None = None) -> Checkpoint | None:
         toplevel = self._toplevel()
         if toplevel is None:
             return None
@@ -131,7 +162,8 @@ class CheckpointManager:
 
         files = self._changed_files(toplevel, tree_sha)
         cp = Checkpoint(id=self._next_id, tree_sha=tree_sha, label=label, turn=turn,
-                        files=tuple(files[:MAX_SUMMARY_PATHS]), file_count=len(files), undo=undo)
+                        files=tuple(files[:MAX_SUMMARY_PATHS]), file_count=len(files), undo=undo,
+                        msg_index=msg_index)
         self._next_id += 1
         self._checkpoints.append(cp)
         return cp
@@ -147,15 +179,9 @@ class CheckpointManager:
     def adopt(self, records: Iterable[Mapping[str, Any]]) -> None:
         adopted: list[Checkpoint] = []
         for r in records:
-            try:
-                tree_sha = str(r["tree_sha"])
-                if not TREE_ID.fullmatch(tree_sha):
-                    continue
-                adopted.append(Checkpoint(id=int(r["id"]), tree_sha=tree_sha, label=str(r.get("label") or ""),
-                                          turn=int(r.get("turn") or 0), files=tuple(str(f) for f in r.get("files") or ()),
-                                          file_count=int(r.get("file_count") or 0), undo=bool(r.get("undo"))))
-            except (KeyError, TypeError, ValueError):
-                continue
+            cp = Checkpoint.from_record(r)
+            if cp is not None:
+                adopted.append(cp)
         self._checkpoints = adopted
         self._next_id = max((c.id for c in adopted), default=0) + 1
 

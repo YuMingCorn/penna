@@ -134,11 +134,18 @@ def test_status_row_has_no_agent_segment_without_agents():
 
 
 def test_agent_segment_is_dropped_first_on_a_narrow_terminal():
+    """四級 80 欄裁切優先序：Tier 4（tokens）先於 Tier 3（agents）退讓；更窄時才丟 agents 並保留 Tier 2（ctx XX%）。"""
+    from rich.cells import cell_len
+
     full = seg(3, 5, 160)
-    width = len(full) - 1
-    narrow = seg(3, 5, width)
-    assert "agents" not in narrow
-    assert "↑5.0k" in narrow and "ctx" in narrow
+    narrow = seg(3, 5, cell_len(full) - 1)
+    assert "↑5.0k" not in narrow
+    assert "agents" in narrow and "ctx" in narrow
+
+    tight = seg(3, 5, 36)
+    assert "↑5.0k" not in tight and "agents" not in tight
+    assert "ctx 9%" in tight
+    assert "9.0k/100.0k" not in tight
 
 
 def test_the_panel_prints_the_agent_type_not_the_internal_id():

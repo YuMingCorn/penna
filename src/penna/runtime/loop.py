@@ -35,7 +35,6 @@ THINKING_RUNAWAY_NOTE = (
 MAX_REPETITION_RESCUES = 3   # consecutive repetition rescues (real loops) before the run stops
 INTERRUPTED_NOTE = "Interrupted: the user stopped this answer before it finished. Do not continue it unless the user asks."
 ERROR_NOTE = "Error: this answer stopped on an error before it finished. Do not continue it unless the user asks."
-STEERED_NOTE = "[penna] Interrupted by user mid-turn steering."
 
 
 def _close_with_note(session: Session, note: str) -> None:
@@ -258,11 +257,12 @@ def inject_turn_inputs(
         for s in steers:
             events.append(ev.SteeringInjected(text=s, turn=turn))
     recovered = scope.session.take_recovery_note() if turn == 0 else ""
+    user_shell_ctx = scope.session.take_user_shell_context() if turn == 0 else ""
     mem_notices = agent.take_memory_notices() if turn == 0 else []
     mem_notice_block = ("\n".join(f"<memory-extracted>{n}</memory-extracted>" for n in mem_notices)
                         if mem_notices else "")
     content = "\n\n".join(x for x in (recovered, _notice_text(notices), _background_task_text(finished),
-                                      mem_notice_block,
+                                      mem_notice_block, user_shell_ctx,
                                       _steer_text(steers), _hook_block("session-start-hook", session_context), prompt,
                                       memory_context, _hook_block("user-prompt-submit-hook", prompt_context)) if x)
     if turn == 0:
@@ -319,13 +319,7 @@ class RepetitionCut:
     thinking_runaway: bool = False   # only the length cap fired on the thinking channel: a truncation, not a loop
 
 
-@dataclass(frozen=True)
-class SteeredMidTurn:
-    """使用者在模型串流或工具批次進行中按了立即注入：這一輪提早收尾，下一輪帶著 <user-steering> 繼續。"""
-    partial_text: str = ""
-
-
-TurnOutcome = FirstTurn | ToolsRan | Answered | ModelFailed | RepetitionCut | SteeredMidTurn
+TurnOutcome = FirstTurn | ToolsRan | Answered | ModelFailed | RepetitionCut
 
 
 @dataclass(frozen=True)
@@ -359,7 +353,6 @@ class ModelTurn:
     failed: ModelFailed | None = None
     cut: RepetitionCut | None = None
     hook_stop: str | None = None
-    steered: bool = False
 
     def ordered(self) -> list[ToolCallState]:
         return [self.calls[i] for i in sorted(self.calls)]
@@ -370,8 +363,6 @@ class ModelTurn:
             return self.failed
         if self.cut is not None:
             return self.cut
-        if self.steered and not (self.calls and self.hook_stop is not None):
-            return SteeredMidTurn("".join(self.text))
         if self.calls:
             return ToolsRan(self.hook_stop)
         return Answered("".join(self.text))
@@ -475,12 +466,8 @@ class TurnRunner:
                 return Stop(ev.TerminalError(message=self.loop_break_stop), (ev.Notice(text=self.loop_break_stop),))
             case FirstTurn() | ToolsRan():
                 return self._within_limits(NextTurn())
-            case SteeredMidTurn():
-                if self.loop_break_stop is not None:
-                    return Stop(ev.TerminalError(message=self.loop_break_stop), (ev.Notice(text=self.loop_break_stop),))
-                return self._within_limits(NextTurn())
             case Answered() if self._take_steers():
-                # 回答剛結束時才到的立即注入：同一個請求接著跑下一輪，不留到下一個請求
+                # 回答剛結束時已有排隊輸入：同一個請求接著跑下一輪，於下個回合邊界注入 <user-steering>
                 return self._within_limits(NextTurn())
             case Answered(text=text):
                 verdict, hook_events = await self.agent.services.hooks.on_stop(
@@ -589,15 +576,8 @@ class TurnRunner:
                                      turn=self.turns, cp_taken=self.cp_taken, cp_label=self.cp_label,
                                      breaker=self.breaker, loop_guard=self.loop_guard)
 
-    def _steer_signal(self) -> asyncio.Event | None:
-        return self.agent.scope.steer_signal
-
-    def _steer_pending(self) -> bool:
-        signal = self._steer_signal()
-        return signal is not None and signal.is_set()
-
     def return_steers(self) -> None:
-        """請求要結束了，暫存的中途指示還沒注入：交還輸入層（沒有接收者就記一筆，不會靜默丟掉）。"""
+        """請求要結束了，暫存的待送訊息還沒注入：交還輸入層（沒有接收者就記一筆，不會靜默丟掉）。"""
         lines, self.steer_buffer = self.steer_buffer, []
         if not lines:
             return
@@ -608,13 +588,8 @@ class TurnRunner:
             self.session.log("steering_dropped", lines=lines)
 
     def _take_steers(self) -> bool:
-        """取出輸入層裡的立即注入，暫存到 prepare_turn 再注入。沒有東西可取時，順手把訊號清掉（避免空轉）。"""
-        signal = self._steer_signal()
-        if signal is not None and not signal.is_set():
-            return False
+        """取出輸入層裡排隊中的訊息，暫存到 prepare_turn 再注入。"""
         lines = _drain_steer(self.agent)
-        if signal is not None and not lines:
-            signal.clear()
         self.steer_buffer.extend(lines)
         return bool(lines)
 
@@ -623,13 +598,10 @@ class TurnRunner:
         stream: AsyncIterator[ev.Event],
         q: asyncio.Queue[Any],
         on_retry: RetryCallback,
-        signal: asyncio.Event | None,
-        turn: ModelTurn,
     ) -> AsyncIterator[ev.Event]:
-        """模型串流交給單一背景 task 讀進佇列（串流本身一直在同一個 task 裡跑），並在同一條佇列即時送出 ModelRetry。
-        有 steer_signal 時同時和它賽跑：立即注入到了就停，turn.steered 設成 True，背景 task 取消並等它結束，串流關閉。"""
+        """模型串流交給單一背景 task 讀進佇列（串流本身一直在同一個 task 裡跑），並在同一條佇列即時送出 ModelRetry。"""
         want = asyncio.Event()   # 一次只拉一個事件：上一個事件處理完才往下讀，模型串流不會跑在畫面前面
-        asked = False            # 已經要了一個還沒拿到：重試事件或訊號空轉回來時不再多要，pump 不會超前讀
+        asked = False            # 已經要了一個還沒拿到：重試事件回來時不再多要，pump 不會超前讀
 
         async def pump() -> None:
             it = stream.__aiter__()
@@ -650,30 +622,16 @@ class TurnRunner:
                     raise
 
         pumper = asyncio.ensure_future(pump())
-        waiter: asyncio.Future[Any] | None = None
         getter: asyncio.Future[Any] | None = None
         try:
             while True:
-                if signal is not None and signal.is_set() and self._take_steers():
-                    turn.steered = True
-                    return
                 if q.empty():
                     if not asked:
                         want.set()
                         asked = True
                     getter = asyncio.ensure_future(q.get())
-                    if signal is not None:
-                        if waiter is None or waiter.done():
-                            waiter = asyncio.ensure_future(signal.wait())
-                        await asyncio.wait({getter, waiter}, return_when=asyncio.FIRST_COMPLETED)
-                        if not getter.done():
-                            getter.cancel()
-                            await asyncio.gather(getter, return_exceptions=True)
-                            getter = None
-                            continue
-                    else:
-                        await getter
-                    item, getter = getter.result(), None
+                    item = await getter
+                    getter = None
                 else:
                     item = q.get_nowait()
                 if isinstance(item, ev.ModelRetry):
@@ -686,7 +644,7 @@ class TurnRunner:
                     raise item.error
                 yield item.event
         finally:
-            leftovers = [t for t in (pumper, waiter, getter) if t is not None and not t.done()]
+            leftovers = [t for t in (pumper, getter) if t is not None and not t.done()]
             for t in leftovers:
                 t.cancel()
             await settle(leftovers)
@@ -696,22 +654,6 @@ class TurnRunner:
                     await aclose()
                 except Exception as exc:   # 關閉失敗不影響這一輪：記下來就好
                     self.session.log("stream_close_failed", error=repr(exc))
-
-    async def _discard_for_steering(self, turn: ModelTurn) -> AsyncIterator[ev.Event]:
-        """串流中途被立即注入打斷：提前啟動的工具先全部停下（NoConcurrentWithWrite），不提交任何 tool_call，
-        已收到的文字留成一則一般 assistant 訊息，對話照樣 user／assistant 交錯。"""
-        await turn.executor.cancel()
-        text = "".join(turn.text)
-        self.final_text = text
-        if text:
-            msg: dict[str, Any] = {"role": "assistant", "content": f"{text}\n\n{STEERED_NOTE}"}
-            if turn.thinking:
-                msg["_thinking"] = "".join(turn.thinking)
-            self.session.append(msg)
-        else:
-            _close_with_note(self.session, STEERED_NOTE)
-        self.pending = []
-        yield self._turn_end(turn, "steered", 0)
 
     async def stream_model_turn(self, turn: ModelTurn) -> AsyncIterator[ev.Event]:
         agent, session = self.agent, self.session
@@ -734,7 +676,7 @@ class TurnRunner:
 
         try:
             raw_source = self._model_stream(messages, schemas, served, on_retry=on_retry)
-            source = self._pump_stream(raw_source, retry_q, on_retry, self._steer_signal(), turn)
+            source = self._pump_stream(raw_source, retry_q, on_retry)
             async for event in source:
                 if isinstance(event, ev.ModelRetry):
                     yield self.out(event)
@@ -755,10 +697,6 @@ class TurnRunner:
             await turn.executor.cancel()
             base_url = str(getattr(agent.lead_model, "base_url", "") or "")
             turn.failed = ModelFailed(explain_model_error(exc, base_url), is_context_overflow(exc), turn.got_output)
-            return
-        if turn.steered:
-            async for event in self._discard_for_steering(turn):
-                yield event
             return
         if turn.abort is not None:
             async for event in self._discard_repetition(turn, turn.abort):
@@ -872,7 +810,7 @@ class TurnRunner:
             return
         calls, usage = self.pending, self.agent.scope.usage
         usage.tools(len(calls))
-        async for e in turn.executor.finish(calls, steer_signal=self._steer_signal()):
+        async for e in turn.executor.finish(calls):
             if isinstance(e, Forwarded):
                 self.session.record(e.event, trace=e.event.agent == self.name)
                 yield e.event
@@ -882,9 +820,6 @@ class TurnRunner:
         for c in calls:
             self.session.append(self._tool_message(c))
         self.pending = []
-        if turn.executor.steered:     # 每個 tool_call_id 都已有對應的 tool 訊息（略過的是錯誤結果）
-            turn.steered = True
-            self._take_steers()
         if turn.executor.loop_break_stop is not None:   # 每個呼叫都已有對應的 tool 訊息，這時才停
             self.loop_break_stop = turn.executor.loop_break_stop
 

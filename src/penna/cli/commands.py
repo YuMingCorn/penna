@@ -218,7 +218,7 @@ def command(
 
 HELP_TITLE = "指令："
 KEY_NOTES = (
-    "Esc  中斷目前的請求或指令（全螢幕：輸入框有字時連按兩次清空）",
+    "Esc  中斷目前的請求或指令（不清空輸入框草稿）",
     "Ctrl-C  輸入框有字時清空；空白時中斷請求（全螢幕：閒置時連按兩次離開）",
     "Ctrl-D  輸入框空白時離開（全螢幕：連按兩次）",
 )
@@ -256,9 +256,115 @@ def cmd_help(app: App, args: str) -> Result | None:
     print_help(app.console)
 
 
+def _live_background_count(app: App) -> int:
+    services = getattr(app.agent, "services", None)
+    if services is None:
+        return 0
+    bg_tasks = getattr(services, "background_tasks", None)
+    jobs = getattr(services, "jobs", None)
+    n_tasks = bg_tasks.live_count() if bg_tasks is not None and callable(getattr(bg_tasks, "live_count", None)) else 0
+    n_jobs = jobs.live_count() if jobs is not None and callable(getattr(jobs, "live_count", None)) else 0
+    return int(n_tasks) + int(n_jobs)
+
+
 @command("/exit", "", "離開（空白輸入框按 Ctrl-D 也行，全螢幕要連按兩次）", "general", aliases=("/quit", "/q"))
-def cmd_exit(app: App, args: str) -> Result:
+async def cmd_exit(app: App, args: str) -> Result:
+    n = _live_background_count(app)
+    if n > 0 and app.input_layer is not None and bool(getattr(app.input_layer, "is_interactive_tty", False)):
+        from .input_layer import Choice
+
+        ans = await _ask(
+            app.input_layer.ask_choice,
+            f"尚有 {n} 個背景工作執行中，確定強制中止並離開？",
+            [Choice("n", "返回對話"), Choice("y", "強制中止並離開")],
+            default="n",
+        )
+        if ans.lower() == "y":
+            return Result(exit=True)
+        app.console.print(Text("已取消離開", style="dim"))
+        return Result()
     return Result(exit=True)
+
+
+@command("/pager", "[路徑]", "以分頁器檢視超長工具輸出（預設開啟最近一次落盤的輸出檔）", "general")
+async def cmd_pager(app: App, args: str) -> Result:
+    from .pager import PagerPanel
+
+    target = args.strip()
+    title = ""
+    if target:
+        path = Path(target).expanduser()
+        if not path.is_absolute():
+            path = app.agent.scope.workdir / path
+        title = path.name
+    else:
+        last_spill = getattr(app.renderer, "last_spill", None)
+        if not last_spill:
+            app.console.print(Text("目前沒有落盤的超長工具輸出可檢視；也可指定檔案路徑：/pager <路徑>", style="dim"))
+            return Result()
+        title, raw_path = last_spill
+        path = Path(raw_path)
+
+    if not path.is_file():
+        app.console.print(Text(f"找不到檔案：{path}", style="red"))
+        return Result(error=True)
+
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as e:
+        app.console.print(Text(f"無法讀取檔案 {path}：{e}", style="red"))
+        return Result(error=True)
+
+    opener = getattr(app.input_layer, "open_panel", None) or getattr(_active_screen(app), "open_panel", None)
+    if callable(opener) and (_can_prompt(app) or getattr(app, "screen", None) is not None):
+        panel = PagerPanel(title or path.name, lambda: lines, lambda: f"{len(lines):,} 行 · {path}")
+        panel.live = False
+        panel.top = 0
+        if await opener(panel):
+            return Result()
+    app.console.print(Text(f"檔案：{path}（共 {len(lines):,} 行）", style="dim"))
+    for ln in lines:
+        app.console.print(ln, soft_wrap=True)
+    return Result()
+
+
+@command("/select", "", "切換終端機原生滑鼠選取模式（同 F2）", "general")
+def cmd_select(app: App, args: str) -> Result:
+    screen = _active_screen(app)
+    toggle = getattr(screen, "toggle_select_mode", None)
+    if not callable(toggle):
+        app.console.print(Text("原生選取模式僅在全螢幕 TUI 有效", style="dim"))
+        return Result()
+    selecting = bool(toggle())
+    msg = "已切換為原生選取模式（再執行 /select 或按 F2 恢復滑鼠捲動）" if selecting else "已恢復滑鼠捲動模式"
+    app.console.print(Text(msg, style="dim"))
+    return Result()
+
+
+@command("/bg", "", "將前景執行中的子代理轉入背景（同 F4 / Ctrl+B）", "general")
+def cmd_bg(app: App, args: str) -> Result:
+    bg_fn = getattr(app.agent, "background_foreground_subagents", None)
+    promoted = list(bg_fn() or ()) if callable(bg_fn) else []
+    if promoted:
+        ids = "、".join(promoted)
+        app.console.print(Text(f"已將前景子代理轉為背景：{ids}", style="cyan"), soft_wrap=True)
+    else:
+        app.console.print(Text("目前沒有執行中的前景子代理", style="dim"))
+    return Result()
+
+
+@command("/approve", "", "展開待核准的背景子代理權限請求（同 Alt+A）", "perm")
+def cmd_approve(app: App, args: str) -> Result:
+    screen = _active_screen(app)
+    opener = getattr(screen, "open_deferred_approval", None)
+    if not callable(opener):
+        app.console.print(Text("目前沒有待核准的背景權限請求", style="dim"))
+        return Result()
+    if opener():
+        app.console.print(Text("已展開待核准的背景權限請求", style="dim"))
+    else:
+        app.console.print(Text("目前沒有待核准的背景權限請求", style="dim"))
+    return Result()
 
 
 @command("/usage", "", "token 用量與上下文使用率（開啟 Settings 頁的 Usage 分頁）", "info",
@@ -420,7 +526,7 @@ def _session_preview(path: Path) -> tuple[int, str, bool]:
     except OSError:
         return 0, "", False
     for line in raw_lines:
-        if '"message"' not in line and '"compact"' not in line:
+        if '"message"' not in line and '"compact"' not in line and '"rewind"' not in line:
             continue
         try:
             rec = json.loads(line)
@@ -439,6 +545,9 @@ def _session_preview(path: Path) -> tuple[int, str, bool]:
             elif new_msgs:
                 was_cleared = False
             messages = new_msgs
+        elif kind == "rewind":
+            messages = list(rec.get("messages") or [])
+            was_cleared = False
     snippet = ""
     for role in ("user", "assistant"):
         for m in messages:
@@ -3292,8 +3401,90 @@ def cmd_trust(app: App, args: str) -> Result | None:
 REWIND_UNDO_LABEL = "rewind 前的狀態"
 
 
-@command("/rewind", "[id]", "回溯工作區檔案到先前的檢查點快照（不動 git 歷史；回溯前的狀態會另存成檢查點，可以還原）", "session")
-def cmd_rewind(app: App, args: str) -> Result | None:
+@dataclass(frozen=True)
+class RewindPoint:
+    msg_index: int | None
+    label: str
+    checkpoint_id: int | None = None
+    checkpoint_label: str = ""
+    checkpoint_files: int = 0
+
+
+def _match_checkpoint_for_turn(msg_index: int, checkpoints: list[Any]) -> Any | None:
+    """為使用者回合找對應的檔案快照：優先完全符合 msg_index（最新分岔優先），否則取該回合之後最近一張非 undo 快照。"""
+    regular = [cp for cp in checkpoints if not cp.undo]
+    if not regular:
+        return None
+    exact = next((cp for cp in reversed(regular) if cp.msg_index == msg_index), None)
+    if exact is not None:
+        return exact
+    indexed_after = [cp for cp in regular if cp.msg_index is not None and cp.msg_index > msg_index]
+    if indexed_after:
+        return min(indexed_after, key=lambda cp: (cp.msg_index, -cp.id))
+    legacy_after = [cp for cp in regular if cp.msg_index is None and cp.turn >= msg_index]
+    if legacy_after:
+        return min(legacy_after, key=lambda cp: (cp.turn, -cp.id))
+    return None
+
+
+def _build_rewind_points(session: Session, checkpoints: list[Any]) -> list[RewindPoint]:
+    turns = session.user_turn_points()
+    if turns:
+        points: list[RewindPoint] = []
+        for msg_index, preview in turns:
+            cp = _match_checkpoint_for_turn(msg_index, checkpoints)
+            points.append(RewindPoint(
+                msg_index=msg_index,
+                label=preview,
+                checkpoint_id=cp.id if cp is not None else None,
+                checkpoint_label=cp.label if cp is not None else "",
+                checkpoint_files=cp.file_count if cp is not None else 0,
+            ))
+        return points
+    return [
+        RewindPoint(
+            msg_index=None,
+            label=cp.label or f"檢查點 #{cp.id}",
+            checkpoint_id=cp.id,
+            checkpoint_label=cp.label,
+            checkpoint_files=cp.file_count,
+        )
+        for cp in checkpoints
+    ]
+
+
+def _restore_checkpoint(app: App, mgr: Any, target_id: int | None, raw_label: str) -> bool:
+    from ..permission.checkpoint import GIT_FAILED, NOT_GIT
+    from ..runtime import events as ev
+
+    c = app.console
+    session = app.agent.scope.session
+    res = mgr.restore(target_id, undo_label=REWIND_UNDO_LABEL, undo_turn=len(session.messages))
+    if res.undo is not None:
+        session.log("checkpoint", **res.undo.record())       # 重開對話後 /rewind 還找得到「回溯前」這一張
+    cp = res.checkpoint
+    if cp is None:
+        if res.problem == NOT_GIT:
+            note = f"（{res.detail}）" if res.detail else ""
+            c.print(Text(f"工作目錄不是 git repo，無法回溯{note}", style="red"), soft_wrap=True)
+        elif res.problem == GIT_FAILED:
+            c.print(Text(f"git 執行失敗：{res.detail or '沒有錯誤訊息'}", style="red"), soft_wrap=True)
+        else:
+            c.print(Text(f"找不到檢查點快照：{raw_label}（用 /rewind 查看清單）", style="red"))
+        if res.undo is not None:
+            c.print(Text(f"回溯沒有完成，檔案可能只還原了一部分；回溯前的狀態在檢查點 #{res.undo.id}，用 /rewind {res.undo.id} 還原", style="yellow"),
+                    soft_wrap=True)
+        return False
+    session.record(ev.WorkspaceRewound(checkpoint_id=cp.id, label=cp.label, tree_sha=cp.tree_sha, turn=cp.turn))
+    label = f"「{cp.label}」" if cp.label else ""
+    c.print(Text(f"已回溯工作區至檢查點 #{cp.id} {label}（tree {cp.tree_sha[:8]}，git HEAD 未更動）", style="green"))
+    if res.undo is not None:
+        c.print(Text(f"· 回溯前的狀態已存成檢查點 #{res.undo.id}，用 /rewind {res.undo.id} 可以取消這次回溯", style="dim"), soft_wrap=True)
+    return True
+
+
+@command("/rewind", "[id]", "回溯對話與工作區檔案到先前回合或檢查點（閒置空白連按兩下 Esc 亦可開啟；不動 git 歷史）", "session")
+async def cmd_rewind(app: App, args: str) -> Result | None:
     from ..permission.checkpoint import CheckpointManager
 
     c = app.console
@@ -3302,8 +3493,80 @@ def cmd_rewind(app: App, args: str) -> Result | None:
         mgr = CheckpointManager(app.agent.scope.workdir)
         app.agent.services.checkpoints = mgr
 
+    session = app.agent.scope.session
     raw = args.strip()
     if not raw:
+        layer = app.input_layer
+        if layer is not None and bool(getattr(layer, "is_interactive_tty", False)):
+            from .input_layer import Choice
+
+            points = _build_rewind_points(session, mgr.list())
+            if not points:
+                c.print("目前沒有可回溯的對話回合或檢查點快照")
+                return Result()
+            ordered = list(reversed(points))       # 最新回合排在最前面
+            turn_choices: list[Choice] = []
+            for i, pt in enumerate(ordered, 1):
+                if pt.msg_index is not None and pt.checkpoint_id is not None:
+                    files_note = f"（{pt.checkpoint_files} 檔）" if pt.checkpoint_files else ""
+                    desc = f"含檔案快照 #{pt.checkpoint_id}{files_note}"
+                elif pt.msg_index is not None:
+                    desc = "僅對話（無對應檔案快照）"
+                else:
+                    desc = f"僅檔案快照 #{pt.checkpoint_id}"
+                turn_choices.append(Choice(str(i), _one_line_snippet(pt.label, 60), desc, value=str(i)))
+            try:
+                picked = (await layer.ask_choice("選擇要回溯的回合", turn_choices, default="1")).strip()
+            except EOFError:
+                return Result()
+            if not picked or not picked.isdigit():
+                return Result()
+            pos = int(picked) - 1
+            if not (0 <= pos < len(ordered)):
+                return Result()
+            target = ordered[pos]
+
+            cp_id = target.checkpoint_id
+            if target.msg_index is not None and cp_id is not None:
+                scope_choices = [
+                    Choice("b", "同時回溯對話與檔案", f"截斷對話並還原檔案至檢查點 #{cp_id}"),
+                    Choice("c", "只回溯對話（保留檔案）", "保留目前工作區檔案，只退回對話歷史"),
+                    Choice("f", "只還原檔案（保留對話）", f"還原檔案至檢查點 #{cp_id}，保留對話紀錄"),
+                ]
+                scope_default = "b"
+            elif target.msg_index is not None:
+                scope_choices = [
+                    Choice("c", "只回溯對話（無對應檔案快照）", "保留目前工作區檔案，退回對話歷史"),
+                ]
+                scope_default = "c"
+            else:
+                scope_choices = [
+                    Choice("f", "只還原檔案（保留對話）", f"還原檔案至檢查點 #{cp_id}"),
+                ]
+                scope_default = "f"
+
+            try:
+                scope = (await layer.ask_choice("選擇回溯範圍", scope_choices, default=scope_default)).strip().lower()
+            except EOFError:
+                return Result()
+            if scope not in {ch.key for ch in scope_choices}:
+                return Result()
+
+            if scope in ("b", "f") and cp_id is not None:
+                if not _restore_checkpoint(app, mgr, cp_id, f"#{cp_id}"):
+                    return Result()
+            if scope in ("b", "c") and target.msg_index is not None:
+                restored = session.rewind(target.msg_index)
+                discard = getattr(app.agent, "discard_sidecar", None)
+                if callable(discard):
+                    discard("/rewind")
+                c.print(Text(f"已回溯對話至該回合之前（保留 {len(session.messages)} 則訊息）", style="green"))
+                screen = _active_screen(app)
+                if restored and screen is not None and callable(getattr(screen, "prefill_draft", None)):
+                    screen.prefill_draft(restored)
+                    c.print(Text("· 已將該回合的原始提問填回輸入框，可直接修改並重送", style="dim"))
+            return Result()
+
         cps = mgr.list()
         if not cps:
             note = "" if mgr.is_git() else "（工作目錄不是 git repo）"
@@ -3324,31 +3587,8 @@ def cmd_rewind(app: App, args: str) -> Result | None:
             c.print(Text(f"無效的檢查點 ID：{raw}（請輸入數字或 latest）", style="red"))
             return Result()
 
-    from ..permission.checkpoint import GIT_FAILED, NOT_GIT
-    from ..runtime import events as ev
-
-    session = app.agent.scope.session
-    res = mgr.restore(target_id, undo_label=REWIND_UNDO_LABEL, undo_turn=len(session.messages))
-    if res.undo is not None:
-        session.log("checkpoint", **res.undo.record())       # 重開對話後 /rewind 還找得到「回溯前」這一張
-    cp = res.checkpoint
-    if cp is None:
-        if res.problem == NOT_GIT:
-            note = f"（{res.detail}）" if res.detail else ""
-            c.print(Text(f"工作目錄不是 git repo，無法回溯{note}", style="red"), soft_wrap=True)
-        elif res.problem == GIT_FAILED:
-            c.print(Text(f"git 執行失敗：{res.detail or '沒有錯誤訊息'}", style="red"), soft_wrap=True)
-        else:
-            c.print(Text(f"找不到檢查點快照：{raw}（用 /rewind 查看清單）", style="red"))
-        if res.undo is not None:
-            c.print(Text(f"回溯沒有完成，檔案可能只還原了一部分；回溯前的狀態在檢查點 #{res.undo.id}，用 /rewind {res.undo.id} 還原", style="yellow"),
-                    soft_wrap=True)
-        return Result()
-    session.record(ev.WorkspaceRewound(checkpoint_id=cp.id, label=cp.label, tree_sha=cp.tree_sha, turn=cp.turn))
-    label = f"「{cp.label}」" if cp.label else ""
-    c.print(Text(f"已回溯工作區至檢查點 #{cp.id} {label}（tree {cp.tree_sha[:8]}，git HEAD 未更動）", style="green"))
-    if res.undo is not None:
-        c.print(Text(f"· 回溯前的狀態已存成檢查點 #{res.undo.id}，用 /rewind {res.undo.id} 可以取消這次回溯", style="dim"), soft_wrap=True)
+    _restore_checkpoint(app, mgr, target_id, raw)
+    return Result()
 
 
 COMMANDS.sort(key=lambda c: _GROUP_ORDER.get(c.group, 99))

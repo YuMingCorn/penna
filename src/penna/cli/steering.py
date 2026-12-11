@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 
 from rich.text import Text
 
-from .keymap import (ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON, STEER_NOW_KEY, add_ignore_alt_chords,
+from .keymap import (ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON, add_ignore_alt_chords,
                      add_prompt_bindings, install_vt_parser_guard, menu_open)
 from .render import can_print, safe
 from .term import is_vt_output
@@ -22,12 +22,11 @@ GUARD_S = 0.5
 EMIT_GAP_S = 0.05
 POLL_S = 0.05
 PREVIEW_CHARS = 80
-HINT = "請求執行中 · Ctrl+Enter 立即注入（或 Alt+S） · Enter 排隊等待 · Esc 中斷"
+HINT = "請求執行中 · Enter 排隊於下個回合邊界注入 · Esc 中斷"
 CTRL_D_HINT = "請求還在執行，Ctrl-D 不會結束 penna（Esc 或 Ctrl-C 可中斷這次請求）"
 
 _YIELD_KEEP_DRAFT = "\x00yield"
 _INTERRUPT = "\x00interrupt"
-_STEER = "\x00steer:"
 
 
 class InputGuard:
@@ -240,7 +239,7 @@ class SteerInput:
             self._say(f"· 請求執行中無法保留輸入框：{exc}")
             yield
             return
-        # 和全螢幕一樣開 kitty 鍵盤協定，Ctrl+Enter 才和 Enter 分得開；PENNA_KITTY_KEYS=0 不開
+        # 和全螢幕一樣開 kitty 鍵盤協定，Shift+Enter 才和 Enter 分得開；PENNA_KITTY_KEYS=0 不開
         kitty = is_vt_output(self._out) and os.environ.get("PENNA_KITTY_KEYS", "1") != "0"
         if kitty:
             self._write_terminal(KITTY_KEYS_ON)
@@ -273,7 +272,7 @@ class SteerInput:
                     self._writer = None
                     if kitty:
                         self._write_terminal(KITTY_KEYS_OFF)
-                    left = 0 if r.eof else r.prompts.qsize() + r.steers.qsize()
+                    left = 0 if r.eof else r.prompts.qsize()
                     if left:
                         self._say(f"· 有 {left} 則排入的輸入沒趕上這次請求，接著依序處理")
                     if self._status is not None and r.on_status_flush is not None:
@@ -316,8 +315,6 @@ class SteerInput:
                 kind, value = await self._read_one()
                 if kind == "line":
                     self._submit(value)
-                elif kind == "steer":
-                    self._submit(value, now=True)
                 elif kind == "interrupt":
                     self._interrupt()
                 elif kind == "eof":
@@ -356,8 +353,6 @@ class SteerInput:
         if result == _INTERRUPT:
             return "interrupt", None
         self._draft_text, self._draft_cursor = "", 0
-        if result.startswith(_STEER):
-            return "steer", result[len(_STEER):]
         return "line", result
 
     def _pre_run(self) -> None:
@@ -386,24 +381,21 @@ class SteerInput:
         if extra:
             self._append(extra)
 
-    def _submit(self, line: str, *, now: bool = False) -> None:
+    def _submit(self, line: str) -> None:
         r = self.router
         self.hint = ""
         stripped = line.strip()
         if not stripped:
             return
-        if now:
-            r.deliver_steer(line)
-        else:
-            r._deliver(line)
+        r._deliver(line)
         preview = " ".join(stripped.split())
         if len(preview) > PREVIEW_CHARS:
             preview = preview[:PREVIEW_CHARS - 1] + "…"
         mark = "↳" if can_print(r.console, "↳") else "->"
-        if stripped.startswith("/"):
+        if stripped.startswith(("/", "!")):
             what = "已排入指令（請求結束後執行）"
         else:
-            what = "[立即注入] 下個回合送出" if now else "[排隊] 請求結束後送出"
+            what = "已排隊（將於下個回合邊界注入）"
         self._say(f"{mark} {what}：{preview}")
 
     def _say(self, text: str) -> None:
@@ -503,15 +495,8 @@ class SteerInput:
                 event.app.exit(result=_INTERRUPT)
 
         @kb.add("enter", filter=blank)
-        @kb.add(STEER_NOW_KEY, filter=blank)
-        @kb.add("escape", "s", filter=blank)
         def _empty_enter(event):
             ...
-
-        @kb.add(STEER_NOW_KEY, filter=~blank)
-        @kb.add("escape", "s", filter=~blank)     # Alt+S：送不出 Ctrl+Enter 的終端機用這個
-        def _steer_now(event):
-            event.app.exit(result=_STEER + event.current_buffer.text)
 
         @kb.add("c-c")
         def _interrupt(event):

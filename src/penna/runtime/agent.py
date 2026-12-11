@@ -378,9 +378,7 @@ class AgentScope:
     system_prompt_extra: str = _policy(Inherit.DERIVE, default="")
     ask_user: AskUserFn | None = _policy(Inherit.DERIVE, default=None)
     steer: SteerFn | None = _policy(Inherit.RESET, default=None)
-    # 立即注入到了就設起來：模型串流或工具批次進行中也能馬上收尾，下一輪帶著 <user-steering> 繼續
-    steer_signal: asyncio.Event | None = _policy(Inherit.RESET, default=None)
-    # 請求在注入前就停了（hook、上限、中斷）：已取出、還沒注入的中途指示交還輸入層，不會默默消失
+    # 請求在注入前就停了（hook、上限、中斷）：已取出、還沒注入的待送訊息交還輸入層，不會默默消失
     steer_return: Callable[[list[str]], None] | None = _policy(Inherit.RESET, default=None)
     # 讀過或寫過的檔案當時的修改時間：跨回合、跨請求保留，Edit 才能發現「上一輪讀完之後檔案被別人改過」
     read_mtimes: dict[Path, float] = _policy(Inherit.DERIVE, default_factory=dict)

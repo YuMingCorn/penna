@@ -1,47 +1,36 @@
-"""立即注入（Ctrl+Enter / Alt+S）在請求進行中真的打斷：模型串流、工具批次、回答剛結束三個時間點。
+"""單一佇列（ADR 0010 / P1a）：執行中以 Enter 排入訊息，於下個回合邊界溫和注入 <user-steering>。
 
 不變式：
-- NoConcurrentWithWrite：被打斷時，提前啟動或執行中的工具都先停下，下一輪的模型請求才開始。
-- SessionPairingExact：每個提交的 tool_call_id 都剛好有一則 role="tool" 訊息（略過的是錯誤結果）。
+- 不中止進行中的模型串流或執行中的工具批次：串流與工具自然完成後，於下一輪開始前注入。
+- 回答（Answered）結束時若有排隊訊息，觸發 NextTurn 並帶入 <user-steering>。
+- Esc 立刻中斷目前串流／工具，同時保留尚未消費的排隊訊息；↑ 在空白輸入框取回最後一筆排隊訊息；
+  執行中輸入的斜線指令不注入模型，移至 _held 待請求結束後執行。
+- 舊雙佇列快捷鍵（Ctrl+Enter、Alt+S、Ctrl+X Ctrl+S）與 steer_signal 均已退場。
 """
 
 from __future__ import annotations
 
 import asyncio
-import threading
 from typing import Any
 
 import pytest
 from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.keys import Keys
 
 from penna.cli.input_layer import DeferredEchoLine, InputRouter
+from penna.cli.keymap import kitty_key
+from penna.cli.screen import HINTS, SECOND_PRESS_S, SHORTCUTS
+from penna.cli.steering import HINT as STEERING_HINT
+from penna.cli.tui_state import Focus
 from penna.runtime import events as ev
-from penna.runtime.executor import STEER_FINISHED_UNSEEN, STEER_SKIPPED, STEER_STOPPED
-from penna.runtime.loop import STEERED_NOTE, query
-from penna.tools.base import Tool, _async, obj
+from penna.runtime.loop import query
+from penna.tools.base import Tool, obj
 
 from .agent_factory import make_agent, scoped_engine
 from .fake import call, text
-from .interrupt_helpers import Gate, assert_valid_history
-from .helpers.screen import until
+from .helpers.screen import Harness, until
 from .helpers.steer_input import keys, live, tty_router
-
-
-class SteerBox:
-    """測試用的輸入層：deliver() 等同按下 Ctrl+Enter，drain() 是 agent.scope.steer。"""
-
-    def __init__(self) -> None:
-        self.lines: list[str] = []
-        self.signal = asyncio.Event()
-
-    def deliver(self, line: str) -> None:
-        self.lines.append(line)
-        self.signal.set()
-
-    def drain(self) -> list[str]:
-        out, self.lines = self.lines, []
-        self.signal.clear()
-        return out
+from .interrupt_helpers import Gate, assert_valid_history
 
 
 class LoggingModel:
@@ -82,12 +71,12 @@ def logged_tool(name: str, log: list[str], gate: Gate | None = None, *, result: 
     return Tool(name, name, obj({}), run, kind="other", read_only=read_only)
 
 
-def build(tmp_path, model, tools, box: SteerBox | None):
+def build(tmp_path, model, tools, router: InputRouter | None):
     perms = scoped_engine(tmp_path, "bypass", (), (), ())
     agent = make_agent(tmp_path, model, tools=tools, mode="bypass", permissions=perms,
-                       steer=box.drain if box is not None else None)
-    if box is not None:
-        agent.scope.steer_signal = box.signal
+                       steer=router.drain_steer if router is not None else None)
+    if router is not None:
+        agent.scope.steer_return = router.return_steers
     return agent
 
 
@@ -97,21 +86,19 @@ def steering_in(messages: list[dict]) -> str:
     return last["content"]
 
 
-# ---- Point A：模型串流中途 ---------------------------------------------------------------
+# ---- 單一佇列溫和注入：不中止串流、不中止進行中工具 ----------------------------------------
 
 @pytest.mark.asyncio
-async def test_mid_stream_steer_interrupts_a_slow_stream_and_settles_early_tools(tmp_path):
+async def test_queuing_during_slow_stream_does_not_abort_stream_and_injects_at_next_turn(tmp_path):
     log: list[str] = []
-    stream_gate, tool_gate = Gate(), Gate()
+    stream_gate = Gate()
     model = LoggingModel(
         log,
-        [ev.TextDelta(text="先看一下"), *call("peek", {}, id_="r1", index=0),
-         ev.ToolCallStart(index=1, id="r2", name="peek"),    # 第二個呼叫開始 → 第一個提前啟動
-         stream_gate],                                         # 之後串流一直不結束（慢的 SSE）
+        [ev.TextDelta(text="先看一下"), stream_gate, ev.TextDelta(text="，看完了")],
         text("好，改用 B"),
     )
-    box = SteerBox()
-    agent = build(tmp_path, model, [logged_tool("peek", log, tool_gate, read_only=True)], box)
+    router = InputRouter(None, workdir=tmp_path)
+    agent = build(tmp_path, model, [], router)
 
     events: list[ev.Event] = []
 
@@ -121,48 +108,28 @@ async def test_mid_stream_steer_interrupts_a_slow_stream_and_settles_early_tools
 
     task = asyncio.create_task(run())
     await asyncio.wait_for(stream_gate.reached.wait(), 5)
-    await until(lambda: "start peek" in log)
-    box.deliver("改用 B")
-    await asyncio.wait_for(task, 5)                          # 串流沒放行也結束了：立即打斷
-
+    router._deliver("改用 B")
+    await asyncio.sleep(0.05)
+    # 排隊絕不中止進行中的串流
+    assert not task.done()
     assert not stream_gate.release.is_set()
-    # NoConcurrentWithWrite：提前啟動的工具在第 2 個請求開始前就已停下
-    assert log.index("cancelled peek") < log.index("request 2")
-    assert "end peek" not in log
+
+    stream_gate.release.set()
+    await asyncio.wait_for(task, 5)
+
+    assert len(model.requests) == 2
     s = agent.scope.session.messages
     assert_valid_history(s)
-    assert not any(m.get("role") == "tool" for m in s)       # 沒有提交任何 tool_call
-    interrupted = [m for m in s if m["role"] == "assistant"][0]
-    assert not interrupted.get("tool_calls")
-    assert interrupted["content"] == f"先看一下\n\n{STEERED_NOTE}"
+    assert [m["role"] for m in s] == ["user", "assistant", "user", "assistant"]
+    assert s[1]["content"] == "先看一下，看完了"
     second = steering_in(model.requests[1])
     assert "<user-steering>" in second and "改用 B" in second
-    ends = [e for e in events if isinstance(e, ev.TurnEnd)]
-    assert ends[0].stop_reason == "steered" and ends[0].tool_calls == 0
     assert [e.text for e in events if isinstance(e, ev.SteeringInjected)] == ["改用 B"]
     assert events[-1].stop_reason == "end_turn"
 
 
 @pytest.mark.asyncio
-async def test_mid_stream_steer_with_no_text_yet_still_alternates_roles(tmp_path):
-    log: list[str] = []
-    gate = Gate()
-    model = LoggingModel(log, [gate], text("收到"))
-    box = SteerBox()
-    agent = build(tmp_path, model, [], box)
-    task = asyncio.create_task(_drain(query("go", agent)))
-    await asyncio.wait_for(gate.reached.wait(), 5)
-    box.deliver("換個方向")
-    await asyncio.wait_for(task, 5)
-    roles = [m["role"] for m in agent.scope.session.messages]
-    assert roles == ["user", "assistant", "user", "assistant"]
-    assert agent.scope.session.messages[1]["content"] == STEERED_NOTE
-
-
-# ---- Point B：工具批次中途 ---------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_mid_batch_steer_keeps_finished_results_and_skips_the_rest(tmp_path):
+async def test_queuing_during_tool_batch_lets_tools_finish_cleanly_then_injects_at_turn_boundary(tmp_path):
     log: list[str] = []
     slow_gate = Gate()
     model = LoggingModel(
@@ -171,10 +138,13 @@ async def test_mid_batch_steer_keeps_finished_results_and_skips_the_rest(tmp_pat
          *call("later", {}, id_="t3", index=2)],
         text("照新的指示做"),
     )
-    box = SteerBox()
-    tools = [logged_tool("fast", log, result="fast-ok"), logged_tool("slow", log, slow_gate),
-             logged_tool("later", log)]
-    agent = build(tmp_path, model, tools, box)
+    router = InputRouter(None, workdir=tmp_path)
+    tools = [
+        logged_tool("fast", log, result="fast-ok"),
+        logged_tool("slow", log, slow_gate, result="slow-ok"),
+        logged_tool("later", log, result="later-ok"),
+    ]
+    agent = build(tmp_path, model, tools, router)
     events: list[ev.Event] = []
 
     async def run() -> None:
@@ -183,203 +153,226 @@ async def test_mid_batch_steer_keeps_finished_results_and_skips_the_rest(tmp_pat
 
     task = asyncio.create_task(run())
     await asyncio.wait_for(slow_gate.reached.wait(), 5)
-    box.deliver("別跑了，改做 C")
+    router._deliver("接下來改做 C")
+    await asyncio.sleep(0.05)
+    # 排隊絕不取消正在執行的工具
+    assert not task.done()
+    assert "cancelled slow" not in log
+
+    slow_gate.release.set()
     await asyncio.wait_for(task, 5)
 
-    assert "start later" not in log                          # 排在後面的沒開始
-    assert log.index("cancelled slow") < log.index("request 2")
+    # 三個工具全都自然跑完，才開始第 2 輪請求並注入 <user-steering>
+    assert "cancelled slow" not in log
+    assert log.index("end later") < log.index("request 2")
     s = agent.scope.session.messages
-    assert_valid_history(s)                                  # SessionPairingExact
+    assert_valid_history(s)
     tool_msgs = {m["tool_call_id"]: m["content"] for m in s if m["role"] == "tool"}
-    assert tool_msgs["t1"] == "fast-ok"                       # 已完成的保留真實結果
-    assert tool_msgs["t2"].startswith(STEER_SKIPPED) and tool_msgs["t2"] == STEER_STOPPED                  # 跑到一半被停：照實說可能已部分執行
-    assert tool_msgs["t3"] == STEER_SKIPPED                  # 沒開始：略過
+    assert tool_msgs == {"t1": "fast-ok", "t2": "slow-ok", "t3": "later-ok"}
     second = steering_in(model.requests[1])
-    assert "<user-steering>" in second and "別跑了，改做 C" in second
+    assert "<user-steering>" in second and "接下來改做 C" in second
     results = {e.tool_call_id: e.is_error for e in events if isinstance(e, ev.ToolResult)}
-    assert results == {"t1": False, "t2": True, "t3": True}  # 每張工具卡片都收尾
+    assert results == {"t1": False, "t2": False, "t3": False}
     assert events[-1].stop_reason == "end_turn"
 
 
 @pytest.mark.asyncio
-async def test_steer_before_the_batch_starts_skips_every_call_but_pairs_them(tmp_path):
-    log: list[str] = []
-    model = LoggingModel(log, [*call("a", {}, id_="x1", index=0), *call("b", {}, id_="x2", index=1)], text("ok"))
-    box = SteerBox()
-    agent = build(tmp_path, model, [logged_tool("a", log), logged_tool("b", log)], box)
-
-    async def run() -> None:
-        async for e in query("go", agent):
-            if isinstance(e, ev.TurnEnd) and e.turn == 0:
-                box.deliver("先停")                           # 串流剛結束、批次還沒開始
-    await asyncio.wait_for(run(), 5)
-    assert not [x for x in log if x.startswith("start")]
-    s = agent.scope.session.messages
-    assert_valid_history(s)
-    assert [m["content"] for m in s if m["role"] == "tool"] == [STEER_SKIPPED, STEER_SKIPPED]
-    assert "先停" in steering_in(model.requests[1])
-
-
-@pytest.mark.asyncio
-async def test_a_thread_tool_that_finishes_during_the_steer_cancel_is_not_called_skipped(tmp_path):
-    """執行緒裡的同步工具停不下來：cancel() 等它跑完，結果要說效果已套用，不能說「略過」。"""
-    log: list[str] = []
-    started, release = threading.Event(), threading.Event()
-    marker = tmp_path / "written.txt"
-
-    def write(args: dict, tctx: Any) -> str:
-        started.set()
-        release.wait(5)
-        marker.write_text("done", encoding="utf-8")
-        return "wrote it"
-
-    model = LoggingModel(log, [*call("write_it", {}, id_="w1", index=0)], text("ok"))
-    box = SteerBox()
-    agent = build(tmp_path, model, [Tool("write_it", "write_it", obj({}), _async(write), kind="other")], box)
-    task = asyncio.create_task(_drain(query("go", agent)))
-    await until(started.is_set)
-    box.deliver("停")
-    asyncio.get_running_loop().call_later(0.05, release.set)
-    await asyncio.wait_for(task, 5)
-    assert marker.read_text(encoding="utf-8") == "done"
-    s = agent.scope.session.messages
-    assert_valid_history(s)
-    assert [m["content"] for m in s if m["role"] == "tool"] == [STEER_FINISHED_UNSEEN]
-    assert STEER_FINISHED_UNSEEN.startswith(STEER_SKIPPED)
-
-
-# ---- 請求在注入前就停了：中途指示交還輸入層 ---------------------------------------------
-
-@pytest.mark.asyncio
-async def test_steering_taken_but_never_injected_goes_back_to_the_input_layer(tmp_path):
-    log: list[str] = []
-    gate = Gate()
-    model = LoggingModel(log, [gate])
-    box = SteerBox()
-    returned: list[list[str]] = []
-    perms = scoped_engine(tmp_path, "bypass", (), (), ())
-    agent = make_agent(tmp_path, model, mode="bypass", permissions=perms, steer=box.drain, max_turns=1)
-    agent.scope.steer_signal = box.signal
-    agent.scope.steer_return = returned.append
-    task = asyncio.create_task(_drain(query("go", agent)))
-    await asyncio.wait_for(gate.reached.wait(), 5)
-    box.deliver("改用 B")
-    events = await asyncio.wait_for(task, 5)
-    assert isinstance(events[-1].terminal, ev.TerminalMaxTurns)   # 輪數上限：沒有下一輪可以注入
-    assert returned == [["改用 B"]] and len(model.requests) == 1
-
-
-def test_router_puts_returned_steering_before_lines_typed_later():
-    async def body() -> None:
-        router = InputRouter(None)
-        router.deliver_steer("後來打的")
-        router.return_steers(["先打的"])
-        assert router.steers.snapshot() == ["先打的", "後來打的"]
-        assert router.steer_signal.is_set()
-        quiet = InputRouter(None)
-        quiet.deliver_steer(DeferredEchoLine("用到才回顯"))
-        quiet.return_steers(quiet.drain_steer())
-        assert isinstance(quiet.steers.snapshot()[0], DeferredEchoLine)   # 交還後輪到它時照樣回顯
-    asyncio.run(body())
-
-
-# ---- Point C：回答剛結束時才到 -----------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_steer_arriving_as_an_answer_ends_continues_into_the_next_turn(tmp_path):
+async def test_queuing_during_answered_turn_triggers_next_turn_with_user_steering(tmp_path):
     log: list[str] = []
     model = LoggingModel(log, text("答完了"), text("照你的補充改好了"))
-    box = SteerBox()
-    agent = build(tmp_path, model, [], box)
+    router = InputRouter(None, workdir=tmp_path)
+    agent = build(tmp_path, model, [], router)
     events: list[ev.Event] = []
     async for e in query("回答一下", agent):
         events.append(e)
         if isinstance(e, ev.TurnEnd) and e.turn == 0:
-            box.deliver("再補一點")
+            router._deliver("再補一點")
     assert len(model.requests) == 2
+    assert "<user-steering>" in steering_in(model.requests[1])
     assert "再補一點" in steering_in(model.requests[1])
     assert events[-1].final_text == "照你的補充改好了"
     assert [m["role"] for m in agent.scope.session.messages] == ["user", "assistant", "user", "assistant"]
 
 
+# ---- 中斷（Esc / CancelledError）與上限停止：保留未消費排隊訊息 ---------------------------
+
 @pytest.mark.asyncio
-async def test_plain_steer_function_without_signal_still_works_after_an_answer(tmp_path):
-    """向後相容：只掛 agent.scope.steer、沒有 steer_signal 時，回答結束時取一次。"""
+async def test_interrupt_cancels_immediately_and_preserves_unconsumed_queued_messages(tmp_path):
     log: list[str] = []
-    model = LoggingModel(log, text("答完了"), text("好"))
-    lines = [["晚到的指示"]]
+    slow_gate = Gate()
+    model = LoggingModel(log, [*call("slow", {}, id_="t1", index=0)], text("never"))
+    router = InputRouter(None, workdir=tmp_path)
+    agent = build(tmp_path, model, [logged_tool("slow", log, slow_gate)], router)
+
+    task = asyncio.create_task(_drain(query("跑慢工具", agent)))
+    await asyncio.wait_for(slow_gate.reached.wait(), 5)
+    router._deliver(DeferredEchoLine("中斷後接著做這件事"))
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert "cancelled slow" in log
+    assert_valid_history(agent.scope.session.messages)
+    # 未消費的排隊訊息仍在單一佇列，next_prompt 接著取出
+    assert router.prompts.snapshot() == ["中斷後接著做這件事"]
+    assert isinstance(router.prompts.snapshot()[0], DeferredEchoLine)
+    assert await asyncio.wait_for(router.next_prompt(), 2) == "中斷後接著做這件事"
+
+
+@pytest.mark.asyncio
+async def test_steering_taken_but_blocked_by_max_turns_goes_back_to_the_queue(tmp_path):
+    log: list[str] = []
+    model = LoggingModel(log, text("答完了"))
+    router = InputRouter(None, workdir=tmp_path)
     perms = scoped_engine(tmp_path, "bypass", (), (), ())
     agent = make_agent(tmp_path, model, mode="bypass", permissions=perms,
-                       steer=lambda: lines.pop() if lines else [])
-    assert agent.scope.steer_signal is None
-    await _drain(query("go", agent))
-    assert len(model.requests) == 2
-    assert "晚到的指示" in steering_in(model.requests[1])
+                       steer=router.drain_steer, max_turns=1)
+    agent.scope.steer_return = router.return_steers
+
+    events: list[ev.Event] = []
+    async for e in query("go", agent):
+        events.append(e)
+        if isinstance(e, ev.TurnEnd) and e.turn == 0:
+            router._deliver(DeferredEchoLine("改用 B"))
+
+    assert isinstance(events[-1].terminal, ev.TerminalMaxTurns)
+    assert len(model.requests) == 1
+    assert router.prompts.snapshot() == ["改用 B"]
+    assert isinstance(router.prompts.snapshot()[0], DeferredEchoLine)
 
 
-# ---- 斜線指令不打斷 ---------------------------------------------------------------------
+def test_router_return_steers_prepends_before_later_lines_and_keeps_eof():
+    async def body() -> None:
+        router = InputRouter(None)
+        router._deliver("後來打的")
+        router.prompts.put_nowait(None)
+        router.return_steers(["先打的"])
+        assert router.prompts.snapshot() == ["先打的", "後來打的"]
+        assert await router.next_prompt() == "先打的"
+        assert await router.next_prompt() == "後來打的"
+        with pytest.raises(EOFError):
+            await router.next_prompt()
+
+        quiet = InputRouter(None)
+        quiet._deliver(DeferredEchoLine("用到才回顯"))
+        quiet.return_steers(quiet.drain_steer())
+        assert isinstance(quiet.prompts.snapshot()[0], DeferredEchoLine)
+    asyncio.run(body())
+
+
+# ---- 斜線指令等待於 _held，不注入模型；waiting() / take_back() 單一佇列契約 ---------------
 
 @pytest.mark.asyncio
-async def test_slash_command_sent_with_the_steer_key_does_not_interrupt(tmp_path):
+async def test_slash_command_queued_while_running_waits_in_held_and_does_not_inject(tmp_path):
     log: list[str] = []
     gate = Gate()
     model = LoggingModel(log, [ev.TextDelta(text="第一段"), gate, ev.TextDelta(text="第二段")])
     router = InputRouter(None, workdir=tmp_path)
-    perms = scoped_engine(tmp_path, "bypass", (), (), ())
-    agent = make_agent(tmp_path, model, mode="bypass", permissions=perms, steer=router.drain_steer)
-    agent.scope.steer_signal = router.steer_signal
+    agent = build(tmp_path, model, [], router)
+
     task = asyncio.create_task(_drain(query("go", agent)))
     await asyncio.wait_for(gate.reached.wait(), 5)
-    router.deliver_steer("/usage")
-    assert not router.steer_signal.is_set()
+    router._deliver("/usage")
     await asyncio.sleep(0.05)
-    assert not task.done()                                   # 還在等串流：沒有被打斷
+    assert not task.done()
     gate.release.set()
     events = await asyncio.wait_for(task, 5)
+
     assert events[-1].final_text == "第一段第二段" and len(model.requests) == 1
-    assert router.steers.snapshot() == ["/usage"]            # 留在佇列，請求結束後 next_prompt 先執行它
+    assert router.take_held() == ["/usage"]
 
 
-def test_router_signal_tracks_the_injectable_lines_only():
-    async def body() -> None:
-        router = InputRouter(None)
-        router.deliver_steer("/model")
-        assert not router.steer_signal.is_set()
-        router.deliver_steer("改用 B")
-        assert router.steer_signal.is_set()
-        assert router.take_back() == "改用 B"                 # ↑ 取回：訊號跟著清掉
-        assert not router.steer_signal.is_set()
-        router.deliver_steer("再改")
-        assert router.drain_steer() == ["再改"]
-        assert not router.steer_signal.is_set()
-    asyncio.run(body())
+def test_single_queue_waiting_and_take_back():
+    router = InputRouter(None)
+    router._deliver("/model")
+    router._deliver("第一句")
+    router._deliver("第二句")
+    assert router.waiting() == (["第一句", "第二句"], ["/model"])
+    assert router.take_back() == "第二句"
+    assert router.waiting() == (["第一句"], ["/model"])
+    assert router.drain_steer() == ["第一句"]
+    assert router.waiting() == ([], ["/model"])
+    assert router.take_held() == ["/model"]
+    assert router.waiting() == ([], [])
 
 
-# ---- 按鍵：Ctrl+Enter / Alt+S 觸發，Ctrl+M 不觸發 -------------------------------------
+# ---- 按鍵與全螢幕單一佇列整合：Enter 排隊、↑ 取回、Esc 中斷、退場舊綁定 --------------------
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("seq", ["\x1b[13;5u", "\x1b[27;5;13~", "\x1bs"])
-async def test_ctrl_enter_and_alt_s_deliver_steer_and_set_the_signal(seq):
+async def test_enter_while_running_queues_and_up_arrow_pulls_back_in_fullscreen(tmp_path):
+    async with Harness(tmp_path) as h:
+        router = InputRouter(None, workdir=tmp_path)
+        router.attach_screen(h.screen)
+        running = [True]
+        interrupted: list[int] = []
+        h.screen.is_idle = lambda: not running[0]
+        router.on_interrupt = lambda: interrupted.append(1) or True
+
+        # Enter 執行中送出：進入單一佇列，不回顯於主對話（DeferredEchoLine）
+        h.keys("第一則排隊\r")
+        await until(lambda: router.waiting() == (["第一則排隊"], []))
+        assert isinstance(router.prompts.snapshot()[0], DeferredEchoLine)
+
+        # 斜線指令也在同一輸入框 Enter 送出：歸類到待執行指令
+        h.keys("/status\r")
+        await until(lambda: router.waiting() == (["第一則排隊"], ["/status"]))
+
+        # Alt+S 與 Ctrl+X Ctrl+S 已退場：不會觸發中斷或額外送出
+        h.keys("還沒送出\x1bs")
+        await asyncio.sleep(0.08)
+        assert h.screen.input_area.text == "還沒送出"
+        assert interrupted == []
+
+        # 清空草稿後按 ↑：取回佇列最後一筆非斜線訊息回輸入框編輯
+        h.keys("\x03")
+        await until(lambda: h.screen.input_area.text == "")
+        h.keys("\x1b[A")
+        await until(lambda: h.screen.input_area.text == "第一則排隊")
+        assert router.waiting() == ([], ["/status"])
+
+        # Ctrl+X Ctrl+S 不再中斷（Ctrl-S 回歸 prompt_toolkit 向前搜尋）
+        h.keys("\x03")
+        await until(lambda: h.screen.input_area.text == "")
+        h.keys("\x18\x13")
+        await asyncio.sleep(0.08)
+        assert interrupted == []
+        h.keys("\x07")   # Ctrl-G 退出向前搜尋
+        await until(lambda: h.screen.focus() == Focus.RUNNING)
+
+        # Esc 立刻中斷
+        h.keys("\x1b")
+        await until(lambda: len(interrupted) == 1)
+
+
+@pytest.mark.asyncio
+async def test_steering_input_enter_queues_into_single_queue_and_alt_s_is_ignored():
     with create_pipe_input() as pipe:
         router = tty_router(pipe)
         async with router.steering():
             await live(router)
-            keys(pipe, "立刻改" + seq)
-            await until(lambda: router.steers.qsize() == 1)
-            assert router.steer_signal.is_set()
-            assert router.drain_steer() == ["立刻改"]
-            assert not router.steer_signal.is_set()
-
-
-@pytest.mark.asyncio
-async def test_ctrl_m_no_longer_steers():
-    with create_pipe_input() as pipe:
-        router = tty_router(pipe)
-        async with router.steering():
-            await live(router)
-            keys(pipe, "只是排隊\x1b[109;5u")                  # kitty 的 Ctrl+M = Enter：排隊
+            # Alt+S 已退場：不送出，文字留在草稿
+            keys(pipe, "草稿\x1bs")
+            await asyncio.sleep(0.08)
+            assert router.prompts.qsize() == 0
+            assert router.steer_draft == "草稿"
+            # Enter 送進單一佇列
+            keys(pipe, "\r")
             await until(lambda: router.prompts.qsize() == 1)
-            assert router.steers.qsize() == 0 and not router.steer_signal.is_set()
+            assert router.drain_steer() == ["草稿"]
+
+
+def test_legacy_steering_keys_and_hints_retired():
+    assert kitty_key("\x1b[13;5u") == Keys.ControlM
+    assert kitty_key("\x1b[13;2u") == Keys.ControlJ
+    assert kitty_key("\x1b[13;3u") == (Keys.Escape, Keys.ControlM)
+    assert "c-x" not in SECOND_PRESS_S
+    assert HINTS[Focus.RUNNING] == (("Enter", " 排隊待注入"), ("Esc", " 中斷"))
+    shortcut_keys = dict(SHORTCUTS)
+    assert shortcut_keys["Enter"] == "送出（執行中：排入下個回合邊界）"
+    assert "Ctrl+Enter / Alt+S" not in shortcut_keys
+    assert "Ctrl+X Ctrl+S" not in shortcut_keys
+    assert STEERING_HINT == "請求執行中 · Enter 排隊於下個回合邊界注入 · Esc 中斷"
 
 
 async def _drain(gen) -> list[ev.Event]:

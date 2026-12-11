@@ -343,38 +343,37 @@ def cycle_permission_mode(agent: Agent) -> str:
 
 
 def make_permission_prompt(console: Console, renderer: Renderer, router: InputRouter,
-                           lock: asyncio.Lock | None = None, *, interrupt_on_cancel: bool = True):
+                           lock: asyncio.Lock | None = None, *, interrupt_on_cancel: bool = True,
+                           workdir: Path | None = None, defer_when_drafting: bool = False):
     import asyncio
     from rich.text import Text
 
     from ..runtime.loop import PermissionResult
-    from .render import fmt_args
+    from .render import render_approval_preview
 
     choice_cls = _attr("Choice")
     lock = asyncio.Lock() if lock is None else lock
 
     async def can_use_tool(req: ev.PermissionRequest) -> PermissionResult:
+        wait_slot = getattr(router, "wait_for_approval_slot", None)
+        if wait_slot is not None:
+            await wait_slot(defer_when_drafting=defer_when_drafting)
         async with lock:
             renderer.end_stream()
-            who = "" if req.agent == "lead" else f"[{req.agent}] "
-            if req.source == "memory":      # 使用者層記憶會載入每個專案：路徑和內容要完整給人看，不能截成一行
-                console.print(Text(f"  {who}{req.tool}", style="yellow"), soft_wrap=True)
-                for key, val in req.args.items():
-                    console.print(Text(f"    {key}: {val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)}",
-                                       style="yellow"), soft_wrap=True)
-            else:
-                console.print(Text(f"  {who}{req.tool}({fmt_args(req.args)})", style="yellow"), soft_wrap=True)
+            render_approval_preview(console, req, workdir=workdir)
             can_always = bool(req.suggestion)
             suggestion = ", ".join("修改這個資料夾裡的檔案，penna 設定、.git、.env、AGENTS.md 除外" if s == "Edit(./**)" else s
                                    for s in req.suggestion) if can_always else ""
             if can_always:
                 where = "會嘗試寫進 .penna/settings.local.json，之後都不再問" if req.persist else "本次對話有效"
                 console.print(Text(f"  [a] 會一律允許：{suggestion}（{where}）", style="dim"), soft_wrap=True)
-            choices = [choice_cls("n", "拒絕", "Tab 附上理由，回合繼續；Esc 拒絕並中斷"), choice_cls("y", "允許")]
-            if can_always:
-                choices.append(choice_cls("a", f"一律允許 ({suggestion})"))
+            choices = [
+                choice_cls("y", "允許"),
+                *([choice_cls("a", f"一律允許 ({suggestion})")] if can_always else []),
+                choice_cls("n", "拒絕並輸入替代指示", "直接打字附上理由讓回合繼續；Esc 拒絕並中斷"),
+            ]
             try:
-                ans = (await router.ask_choice("  允許？", choices, default="n", allow_free_text=True)).strip()
+                ans = (await router.ask_choice("  允許？", choices, default="y", allow_free_text=True)).strip()
             except EOFError:
                 if interrupt_on_cancel and not router.eof and router.on_interrupt is not None:
                     router.on_interrupt()      # Esc / Ctrl-C：拒絕並停止這個回合；附理由的拒絕才讓回合繼續
@@ -716,6 +715,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         router.attach_screen(screen)
         screen.is_idle = lambda: interrupter.request is None
         screen.mode_fn = lambda: agent.config.mode
+        screen.on_rewind = lambda: router._deliver("/rewind") if interrupter.request is None else None
     trace = agent.scope.session.trace
     if trace is not None:
         boot.flush_to(trace)
@@ -862,17 +862,21 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         router.on_notice = renderer.note
         renderer.draw_status_elsewhere = router.take_status
         router.on_status_flush = renderer.print_status
-        can_use_tool = make_permission_prompt(console, renderer, router, prompt_lock)
-        bg_can_use_tool = make_permission_prompt(console, renderer, router, prompt_lock, interrupt_on_cancel=False)
+        can_use_tool = make_permission_prompt(console, renderer, router, prompt_lock, workdir=cfg.workdir)
+        bg_can_use_tool = make_permission_prompt(console, renderer, router, prompt_lock,
+                                                 interrupt_on_cancel=False, workdir=cfg.workdir,
+                                                 defer_when_drafting=True)
         agent.services.permission_queue.set_handler(make_background_permission_handler(bg_can_use_tool))
         agent.scope.ask_user = make_user_asker(renderer, router, prompt_lock)
         app = App(console=console, agent=agent, renderer=renderer, cfg=cfg, input_layer=router)
         agent.scope.steer = router.drain_steer
-        agent.scope.steer_signal = router.steer_signal
         agent.scope.steer_return = router.return_steers
         if screen is not None:
             screen.on_background_agent = agent.background_foreground_subagents
             screen.get_last_assistant_text = lambda: last_assistant_text(agent.scope.session.messages)
+            screen.live_background_count = (
+                lambda: app.agent.services.background_tasks.live_count() + app.agent.services.jobs.live_count()
+            )
 
         interactive_tty = screen is not None or sys.stdin.isatty()
 
@@ -918,6 +922,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     background=background_summary_label(app.agent),
                     agents=len(sub),
                     shells=app.agent.services.jobs.live_count(),
+                    reserved_cells=screen.status_reserved_cells if screen is not None else 0,
                 )
 
             def _shells_by_agent() -> dict[str, int]:
@@ -995,6 +1000,22 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 await run_prompt(res.run_prompt)
             return False
 
+        async def run_shell_escape(text: str) -> None:
+            from .shell_escape import USER_SHELL_USAGE, run_user_shell
+
+            cmd = text[1:].strip()
+            if not cmd:
+                console.print(Text(USER_SHELL_USAGE, style="dim"), soft_wrap=True)
+                return
+            task = await run_interruptible(run_user_shell(cmd, app))
+            if task.cancelled():
+                renderer.end_stream()
+                renderer.end_request()
+                console.print(Text("· 已中斷", style="dim"))
+            else:
+                task.result()
+            warn_trace_failure(agent.scope.session, console)
+
         boot.mark("ready")
         if trace is not None:
             boot.flush_to(trace)
@@ -1027,14 +1048,22 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 if await run_command(line):
                     break
                 continue
+            if line.startswith("!"):
+                await run_shell_escape(line)
+                continue
             await run_prompt(line)
             quitting = False
             for held in router.take_held():
                 if screen is None:
-                    console.print(Text(f"· 執行你剛才排的指令 {held}", style="dim"))
+                    from ..utils.redact import redact
+                    from .history import mask_command_secrets
+                    shown_held = redact(held) if held.startswith("!") else mask_command_secrets(held)
+                    console.print(Text(f"· 執行你剛才排的指令 {shown_held}", style="dim"))
                 else:
                     router.show_consumed(held)
-                if await run_command(held):
+                if held.startswith("!"):
+                    await run_shell_escape(held)
+                elif await run_command(held):
                     quitting = True
                     break
             if quitting:
@@ -1063,6 +1092,22 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 trace.lifecycle("shutdown_start")
                 trace.sample_resources(active_children=agent.services.jobs.live_count(),
                                        active_tasks=agent.services.background_tasks.live_count(), phase="shutdown")
+            if not print_mode:
+                running_subs = [r for r in agent.services.background_tasks.list_records() if not r.done]
+                running_jobs = [j for j in agent.services.jobs.jobs.values() if not j.done]
+                stopped_labels: list[str] = []
+                for r in running_subs:
+                    agent.services.background_tasks.kill(r.id)
+                    stopped_labels.append(f"{r.id} ({r.agent_name or r.name})")
+                for j in running_jobs:
+                    j.notify = False
+                    j.tree.kill()
+                    stopped_labels.append(f"{j.id} ({j.command[:40]})")
+                if stopped_labels:
+                    console.print(
+                        Text(f"· 已中止 {len(stopped_labels)} 個背景工作：{'、'.join(stopped_labels)}", style="dim"),
+                        soft_wrap=True,
+                    )
             interrupter.release()
             agent.services.permission_queue.set_handler(None)
             agent.services.set_background_event_sink(None)

@@ -24,7 +24,6 @@ from .steering import InputGuard, SteerInput
 CHOICE_PLACEHOLDER = "(type something)"
 CHOICE_HINT = "↑↓ 選擇 · Enter 確認 · Esc 取消"
 CHOICE_HINT_FREE = "↑↓ 選擇或直接輸入 · Enter 確認 · Esc 取消"
-STEER_BADGE = "[立即注入] "
 FALLBACK_NOTICE = "互動選單未啟用（未安裝 prompt_toolkit）"
 
 
@@ -74,7 +73,7 @@ def _match_choice(raw: str, choices: list[Choice], *, default: str | None, allow
 
 
 def _is_command(line: str) -> bool:
-    return line.strip().startswith("/")
+    return line.strip().startswith(("/", "!"))
 
 
 class DeferredEchoLine(str):
@@ -134,11 +133,7 @@ class InputRouter:
         self.workdir = Path(workdir) if workdir is not None else Path.cwd()
         self.on_cycle_mode: Callable[[], str] | None = None
         self._toolbar_text = ""
-        self.prompts = WaitingLines(self._waiting_changed)     # Enter：排隊，等這次請求整個結束才當下一個請求
-        self.steers = WaitingLines(self._steers_changed)       # Ctrl+Enter／Alt+S：立即注入，下一個回合邊界就送進去
-        # steers 裡有可注入的行（不是斜線指令）時設起來：agent.scope.steer_signal 用它打斷進行中的串流或工具批次。
-        # 每次 steers 增減都重算（deliver_steer、drain_steer、next_prompt、take_back），訊號不會過期
-        self.steer_signal = asyncio.Event()
+        self.prompts = WaitingLines(self._waiting_changed)     # 單一佇列：執行中 Enter 排入，於下個回合邊界溫和注入
         self._waiters: list[asyncio.Future[str]] = []
         self._held: list[str] = []
         self._drained_quiet: list[str] = []   # drain_steer 交出的「用到才回顯」行，交還時再包回 DeferredEchoLine
@@ -185,7 +180,6 @@ class InputRouter:
     def attach_screen(self, screen: Any) -> None:
         self.screen = screen
         screen.on_submit = self._deliver
-        screen.on_steer = self.deliver_steer
         screen.on_interrupt = lambda: bool(self.on_interrupt is not None and self.on_interrupt())
         screen.on_cycle_mode = lambda: str(self.on_cycle_mode() or "") if self.on_cycle_mode is not None else ""
         screen.waiting = self.waiting
@@ -309,10 +303,6 @@ class InputRouter:
                 fut.set_result(line)
                 return
         self.prompts.put_nowait(line)
-
-    def deliver_steer(self, line: str) -> None:
-        """立即注入：drain_steer 只取這個佇列；請求結束時還沒注入的，next_prompt 會先處理。"""
-        self.steers.put_nowait(line)
 
     def close(self) -> None:
         executor, self._tty_executor = self._tty_executor, None
@@ -456,7 +446,7 @@ class InputRouter:
                 pointer = "❯ " if i == state["idx"] and not state["free_mode"] else "  "
                 style = "reverse" if i == state["idx"] and not state["free_mode"] else ""
                 desc = f" — {ch.description}" if ch.description else ""
-                frags.append((style, f"{pointer}[{ch.key}] {ch.label}{desc}\n"))
+                frags.append((style, f"{pointer}{i + 1}. [{ch.key}] {ch.label}{desc}\n"))
             if allow_free_text:
                 if state["free_mode"]:
                     frags += [("bold", "❯ "), *field_fragments(free, CHOICE_PLACEHOLDER, caret=True)]
@@ -571,6 +561,10 @@ class InputRouter:
         if state["cancelled"]:
             raise EOFError
         return str(state["result"] if state["result"] is not None else "")
+
+    async def wait_for_approval_slot(self, *, defer_when_drafting: bool = False) -> None:
+        if self.screen is not None:
+            await self.screen.wait_for_approval_slot(defer_when_drafting=defer_when_drafting)
 
     async def ask_choice(
         self,
@@ -766,8 +760,6 @@ class InputRouter:
             return ""
 
     async def next_prompt(self) -> str:
-        if not self.steers.empty():
-            return self.show_consumed(self.steers.get_nowait())
         if not self.prompts.empty():
             line = self.prompts.get_nowait()
             if line is None:
@@ -792,10 +784,10 @@ class InputRouter:
         return str(line)
 
     def return_steers(self, lines: list[str]) -> None:
-        """請求停了但沒注入的中途指示放回佇列最前面（比之後才打的行早），請求結束後 next_prompt 先處理它們。"""
-        later = self.steers.snapshot()
-        while not self.steers.empty():
-            self.steers.get_nowait()
+        """請求停了但沒注入的待送訊息放回單一佇列最前面（比之後才打的行早），請求結束後 next_prompt 先處理它們。"""
+        later: list[str | None] = []
+        while not self.prompts.empty():
+            later.append(self.prompts.get_nowait())
         quiet, self._drained_quiet = self._drained_quiet, []
         returned: list[str] = []
         for line in lines:
@@ -804,30 +796,36 @@ class InputRouter:
                 returned.append(DeferredEchoLine(line))
             else:
                 returned.append(line)
-        for line in [*returned, *later]:
-            self.steers.put_nowait(line)
+        for item in [*returned, *later]:
+            self.prompts.put_nowait(item)
 
     def drain_steer(self) -> list[str]:
-        """只取立即注入的佇列；Enter 排隊的 prompts 留給 next_prompt。"""
+        """從單一佇列取出待注入的一般訊息；斜線與 ! 本機指令移至 _held，EOF 記號（None）留在佇列。"""
         out: list[str] = []
         self._drained_quiet = []
+        eof = False
         while True:
             try:
-                line = self.steers.get_nowait()
+                line = self.prompts.get_nowait()
             except asyncio.QueueEmpty:
                 break
             if line is None:
+                eof = True
                 continue
             quiet = isinstance(line, DeferredEchoLine)
-            line = line.strip()
-            if not line:
+            stripped = line.strip()
+            if not stripped:
                 continue
-            if line.startswith("/"):
-                self._held.append(DeferredEchoLine(line) if quiet else line)
+            if _is_command(stripped):
+                self._held.append(DeferredEchoLine(stripped) if quiet else stripped)
                 continue
             if quiet:
-                self._drained_quiet.append(str(line))
-            out.append(str(line))
+                self._drained_quiet.append(str(stripped))
+            out.append(str(stripped))
+        if eof:
+            self.prompts.put_nowait(None)
+        if self._held:
+            self._waiting_changed()
         return out
 
     def take_held(self) -> list[str]:
@@ -843,14 +841,13 @@ class InputRouter:
 
     def waiting(self) -> tuple[list[str], list[str]]:
         lines: list[str] = []
-        commands = list(self._held)
-        for badge, queue in ((STEER_BADGE, self.steers), ("", self.prompts)):
-            for line in queue.snapshot():
-                line = line.strip()
-                if _is_command(line):
-                    commands.append(line)
-                elif line:
-                    lines.append(badge + line)
+        commands = [str(cmd) for cmd in self._held]
+        for line in self.prompts.snapshot():
+            stripped = line.strip()
+            if _is_command(stripped):
+                commands.append(stripped)
+            elif stripped:
+                lines.append(stripped)
         return lines, commands
 
     def take_back(self) -> str | None:
@@ -858,23 +855,7 @@ class InputRouter:
             return bool(line.strip()) and not _is_command(line)
 
         line = self.prompts.pop_last(accept)
-        if line is None:
-            line = self.steers.pop_last(accept)
         return None if line is None else str(line)
-
-    def _steers_changed(self) -> None:
-        live = any(line.strip() and not _is_command(line) for line in self.steers.snapshot())
-        apply = self.steer_signal.set if live else self.steer_signal.clear
-        loop = self._loop
-        try:
-            running = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
-        if loop is not None and running is not loop and loop.is_running():
-            loop.call_soon_threadsafe(apply)    # asyncio.Event 不是執行緒安全的：從別的執行緒來就交給迴圈設
-        else:
-            apply()
-        self._waiting_changed()
 
     def _waiting_changed(self) -> None:
         if self.screen is not None:
