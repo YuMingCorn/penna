@@ -144,7 +144,7 @@ CHANGELOG.md                繁體中文版本更新紀錄
 | 背景子代理與 Monitor | `Agent` 工具預設以 `background=True` 啟動背景子代理，需確認的工具呼叫進入互動式權限佇列，並支援 `isolation="worktree"` 建立 Worktree 隔離。使用者可於代理面板個別中止前景子代理，並在 `.penna/agents/` 與 `~/.penna/agents/` 定義具名代理。`Monitor` 可對新指令或既有背景作業 `job_id` 建立監控串流，`/jobs` 提供即時檢視、按 `u` 解除掛載監看與按 `x`/`d` 中止行程，主代理閒置時最多自動喚醒 5 輪。 | `src/penna/runtime/subagent.py`、`src/penna/runtime/agent_defs.py`、`src/penna/tools/bash.py`、`src/penna/cli/jobs_panel.py`、`src/penna/cli/idle_wake.py` |
 | Skill、專案規則與 `/resume` | 分層 `AGENTS.md` 支援 `@import`，`/init` 僅管理 `AGENTS.md` 且不提供專案層系統提示詞覆寫。Skill 依 Skill 來源優先序自動探索專案與個人層 `.penna`、`.agents`、`.claude`、`.gemini` 以及 `skillPaths`，`/skills` 會標示確切來源。`/resume` 計算有效訊息數並標記 `/clear` 對話，切換時清除舊畫面、回放最近 4 輪內容，並提示執行 `/recap` 產生對話摘要而不自動消耗 token。 | `src/penna/context/project.py`、`src/penna/context/session.py`、`src/penna/context/recap.py`、`src/penna/cli/commands.py` |
 | 記憶庫與 SHA-256 完整性 | `~/.penna/memory` 使用者記憶庫與每座版本庫的專案記憶庫皆由 `FileMemoryStore` 管理，具備鎖定原子寫入 `sync_index` 與編輯後即時同步 `MEMORY.md`。每座記憶庫維護 `.hashes.json` 記憶雜湊清冊，寫入前核對 SHA-256 攔截衝突並警告外部修改。系統提供 `DeleteMemory`、`/memory [list|show|delete|verify|rehash]`，並阻擋專案 `.env` 設定 `PENNA_MEMORY_PATH_OVERRIDE` 與 `PENNA_DISABLE_AUTO_MEMORY`。 | `src/penna/context/memory.py`、`src/penna/tools/files.py`、`src/penna/cli/commands.py` |
-| 權限、檢查點、壓縮與 Hook | 結合六種權限模式、deny 與 ask 與 allow 規則、受保護檔案清單與資料夾信任檢查，在核准前封鎖專案 hook、MCP 伺服器與端點覆寫。統一 `/rewind` 與閒置雙擊 `Esc` 支援對話分岔與 git-tree 檢查點檔案還原，還原前自動建立安全還原點。上下文壓縮分三層運作並支援選用的背景 `precompute` 摘要，提供 13 個生命週期 hook 事件，並可用 `penna trace export` 將 JSONL 紀錄轉成 OpenAI 對話格式。 | `src/penna/permission/engine.py`、`src/penna/permission/checkpoint.py`、`src/penna/runtime/compaction.py`、`src/penna/runtime/hooks.py`、`src/penna/runtime/trace_export.py` |
+| 權限、檢查點、壓縮與 Hook | 結合六種權限模式、deny 與 ask 與 allow 規則、受保護檔案清單與資料夾信任檢查，在核准前封鎖專案 hook、MCP 伺服器與端點覆寫。`before_tool` hook 僅能預先放行模式預設詢問，無法覆寫 `guard`、`rule` 或 `memory` 保護。`TaskStore` 與 `WorktreeManager` 強制執行 `task_id` 嚴格白名單，行首 `!` 本機 Shell 跳脫不分大小寫中和開與閉包裝標籤並嚴守 `max_chars` 上限，`MemoryExtractor` 跨平台拒絕 Windows 保留裝置檔名並於併發重置期間維持浮水印單調性。統一 `/rewind` 與閒置雙擊 `Esc` 透過 rewind epoch 隔離目前有效分支的檢查點，在磁碟保留歷史紀錄並於還原前自動建立安全還原點。上下文壓縮分三層運作並支援選用的背景 `precompute` 摘要，提供 13 個生命週期 hook 事件，並可用 `penna trace export` 將 JSONL 紀錄轉成 OpenAI 對話格式。 | `src/penna/permission/engine.py`、`src/penna/permission/checkpoint.py`、`src/penna/context/memory_extract.py`、`src/penna/runtime/compaction.py`、`src/penna/runtime/hooks.py`、`src/penna/runtime/trace_export.py` |
 
 ## CLI 旗標、子指令與權限模式
 
@@ -170,7 +170,7 @@ CHANGELOG.md                繁體中文版本更新紀錄
 | `default` | 每次具變動性的工具呼叫都會詢問確認。 |
 | `acceptEdits` | 自動核准工作區內的檔案編輯，但不包含 `.git`、專案 `.penna/` 扣除 `worktrees/` 與 `plans/`、使用者 `~/.penna/`、`.env` 檔案與 `AGENTS.md`。其餘變動操作仍會詢問。 |
 | `plan` | 允許唯讀工具並拒絕所有變動操作。MCP 工具須由標記 `"trust": true` 的伺服器提供且宣告 `readOnlyHint` 才放行。 |
-| `bypassPermissions` | 一般工具呼叫不詢問直接執行。deny 規則與硬拒絕清單仍生效，ask 規則、無法解析內容的 shell 指令與 worktree 合併仍會詢問。 |
+| `bypassPermissions` | 一般工具呼叫不詢問直接執行。deny 規則與硬拒絕清單仍生效，ask 規則、Penna 控制檔與系統關鍵路徑保護（`source="guard"`）、無法解析內容的 shell 指令與 worktree 合併仍會詢問，且 `before_tool` allow hook 無法覆寫。 |
 | `dontAsk` | 直接拒絕所有原本需要詢問的呼叫。唯讀工具及由 allow 規則或 `before_tool` hook 核准的呼叫照常執行。 |
 | `auto` | 將需詢問的判斷交給 `src/penna/model/classifier.py` 的模型分類器，逾時或結果為 `ASK` 時退回人工確認。受保護檔案一律直接詢問。 |
 
@@ -214,7 +214,7 @@ asyncio.run(main())
 
 較舊的 0.1.0 與 0.0.x 版本遷移說明請見 [CHANGELOG.md](CHANGELOG.md)。
 
-## 開發、測試與打包
+## 開發、測試、形式驗證與打包
 
 全部測試皆於離線狀態執行，不需連線真實模型伺服器。在非 UTF-8 語系的 Windows 終端機執行 `pytest` 前，請先設定 `PYTHONUTF8=1`。
 
@@ -225,6 +225,12 @@ uv run mypy
 ```
 
 `uv run mypy` 依據 `pyproject.toml` 對 `src/penna/runtime`、`src/penna/context` 與 `src/penna/model` 執行嚴格型別檢查。`.github/workflows/ci.yml` 在 Ubuntu 與 Windows 上跨 Python 3.11、3.12 與 3.13 執行測試。由於 Python 3.11 的 `asyncio` 行為略有差異，修改非同步程式時請以 `uv sync --python 3.11 --extra test` 補測。
+
+### 形式驗證與本機效能最佳化
+
+- **性質與不變量測試套件。** 透過 Hypothesis 性質測試與狀態機（`tests/test_props_*.py`）以及有界與窮舉不變量驗證（`tests/test_prove_*.py`），鎖定權限格點、Shell 密鑰遮罩、WAL 重播、rewind 分支隔離、壓縮單調性、記憶邊界與並發上限。
+- **TLA+ 與 TLC 工具回合生命週期模型。** `.agents/skills/verify-tool-turn-lifecycle/ToolTurnLifecycle.tla` 針對串流工具執行、唯讀提早準備、`StreamRestart`、使用者中斷、檢查點與對話工具配對建立模型，由 TLC 窮舉 3,588 個相異狀態驗證 7 條安全與無死結性質。
+- **本機執行期效能最佳化。** 無樣式純文字串流繞過 Rich 排版管線直接寫入、`RepetitionDetector` 改以 C 層 `str.rfind` 尾端掃描、`PermissionEngine` 預編譯危險指令正則並快取單次 `CheckScope` 路徑解析與純字串 Bash 詞法結果、`RepoMap` 依 `(path, mtime_ns, size)` 快取 AST 符號大綱、TUI 任務列片段與凍結系統提示 token 估算導入快取，且 `penna.runtime.agent` 延遲載入執行期重量級模組。逐事件 WAL 檔案鎖定持久性與拒絕讀取檔案隔離維持不變。
 
 使用 `uv` 建置跨平台純 Python wheel 與原始碼封裝：
 
@@ -249,4 +255,12 @@ uv run --no-project --with pyinstaller --with-editable . python packaging/build_
 | [docs/adr/0001-async-subagents-with-queued-permissions.md](docs/adr/0001-async-subagents-with-queued-permissions.md) | 預設執行背景子代理並導入互動式權限佇列的架構決策紀錄。 |
 | [docs/adr/0002-no-project-level-system-prompt-override.md](docs/adr/0002-no-project-level-system-prompt-override.md) | `/init` 僅管理 `AGENTS.md` 且禁止專案層系統提示詞覆寫的架構決策紀錄。 |
 | [docs/adr/0003-semver-release-gated-versioning.md](docs/adr/0003-semver-release-gated-versioning.md) | 改採釋出門檻 Semantic Versioning 2.0.0 版本規範的架構決策紀錄。 |
+| [docs/adr/0004-general-agent-core-and-tool-admission.md](docs/adr/0004-general-agent-core-and-tool-admission.md) | 統一通用代理核心與有界延遲工具準入的架構決策紀錄。 |
+| [docs/adr/0005-deterministic-control-plane-and-entropy-bounds.md](docs/adr/0005-deterministic-control-plane-and-entropy-bounds.md) | 確定性控制面與預設關閉 fail-closed LLM 裁判的架構決策紀錄。 |
+| [docs/adr/0006-terminal-first-mutable-software-and-unix-pipes.md](docs/adr/0006-terminal-first-mutable-software-and-unix-pipes.md) | 終端優先管線輸入與結構化 `-p` 輸出的架構決策紀錄。 |
+| [docs/adr/0007-background-memory-extraction-and-scope-boundary.md](docs/adr/0007-background-memory-extraction-and-scope-boundary.md) | 零工具背景記憶萃取與範圍邊界的架構決策紀錄。 |
+| [docs/adr/0008-unified-task-subagent-worktree-lifecycle.md](docs/adr/0008-unified-task-subagent-worktree-lifecycle.md) | 統一任務、子代理與 worktree 生命週期的架構決策紀錄。 |
+| [docs/adr/0009-unix-tui-panel-interaction-contract.md](docs/adr/0009-unix-tui-panel-interaction-contract.md) | 統一 TUI 互動面板 UNIX 鍵盤與確認規約的架構決策紀錄。 |
+| [docs/adr/0010-inline-turn-flow-and-single-queue-tui.md](docs/adr/0010-inline-turn-flow-and-single-queue-tui.md) | 行內回合互動、單佇列輸入、統一回溯與 `!` 本機 Shell 捷徑的架構決策紀錄。 |
+| [docs/tui-interaction-spec.md](docs/tui-interaction-spec.md) | 涵蓋焦點優先序、權限確認、統一回溯與 80 欄狀態列的完整 TUI 互動規格書。 |
 | [CHANGELOG.md](CHANGELOG.md) | Semantic Versioning 2.0.0 進版規範與精簡版本歷史紀錄。 |

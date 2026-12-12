@@ -57,6 +57,14 @@
 - 明文於 `bash_policy.py` 記錄詞法檢查邊界，非作業系統層沙箱。
 - 預設工具摺疊上限調整為 `RESULT_PREVIEW_LINES=3` 與 `DIFF_PREVIEW_LINES=12`，超過 `CARD_EXPANDED_LINES`（400 行）的輸出自動落盤至私有暫存檔並可透過 `/pager` 檢視；狀態列改採 80 欄四級裁切優先序，優先保底選取模式、待核准徽章、非預設權限模式與精簡 `ctx XX%`。
 
+### 安全性、穩定性與效能
+
+- 權限護欄：`PermissionEngine.mode_default_ask` 排除 `source="guard"`，防止 `before_tool` allow hook 繞過 `bypassPermissions` 的 Penna 控制檔與系統關鍵目錄保護。
+- 邊界驗證：`TaskStore` 與 `WorktreeManager` 強制執行嚴格 `task_id` 白名單（拒絕路徑穿越、`..`、git 旗標字元與 Windows 保留名）；`shell_escape.py` 不分大小寫中和開與閉 `<user-shell-command>` 標籤並嚴格強制輸出不超過 `max_chars`；`MemoryExtractor.sanitize_topic_filename` 跨平台拒絕 22 個 Windows 保留裝置檔名。
+- 狀態與並發修復：統一 `/rewind` 新增 `rewind_epoch` 與 `branch_cuts` 隔離已放棄分支檢查點並保留磁碟歷史；`MemoryExtractor` 新增 `_generation` 防止非同步抽取覆寫 `reset(0)` 浮水印；`InputRouter.drain_steer` 跨次保留 `DeferredEchoLine`；前景子代理轉背景遇 `TaskLimitError` 時還原 `ask_user`；`ModelPool._stream_chain` 於退避期間併發 `remove_node` 時改為安全備援或拋出 `NoModelConfiguredError`。
+- 本機效能與精簡：清理確認零呼叫死碼並去重跨模組共用輔助函式（淨減 228 LOC）；最佳化無樣式串流渲染直接寫入、`RepetitionDetector` C 層 `str.rfind` 掃描、`TurnRunner` 串流佇列與列表緩衝工具參數、`PermissionEngine` 預編譯正則與單次 `CheckScope` 快取、`RepoMap` 依 `(path, mtime_ns, size)` 快取 AST 符號大綱、TUI 任務列與系統提示 token 快取，以及 `runtime/agent.py` 與 `cli/commands.py` 延遲匯入，維持既有 WAL 鎖檔持久性與拒絕檔案隔離。
+- 測試與驗證：新增 `test_props_forge_v3_security_context.py`、`test_props_forge_v3_runtime_tui.py` 與 `test_prove_forge_v3.py`（共 185 項性質與不變量驗證），並通過 `mypy --strict` 與 `ToolTurnLifecycle.tla` TLC 3,588 狀態模型檢查。
+
 ## 0.2.0, 2026-12-11
 
 ### 進版依據

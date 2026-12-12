@@ -144,7 +144,7 @@ CHANGELOG.md                Version history in Traditional Chinese
 | Background subagents and Monitor | The `Agent` tool starts a Background Subagent by default with `background=True`, queues ask-gated calls in the interactive Permission Queue, and accepts `isolation="worktree"` for Worktree Isolation. You can stop individual foreground subagents from the agent panel and define named agents in `.penna/agents/` and `~/.penna/agents/`. `Monitor` attaches a Monitor Stream to a new command or an existing background `job_id`, `/jobs` opens a live viewer supporting `u` detach and `x`/`d` kill, and idle wake runs up to 5 turns. | `src/penna/runtime/subagent.py`, `src/penna/runtime/agent_defs.py`, `src/penna/tools/bash.py`, `src/penna/cli/jobs_panel.py`, `src/penna/cli/idle_wake.py` |
 | Skills, project rules, and `/resume` | Layered `AGENTS.md` files support `@import`, and `/init` manages `AGENTS.md` only with no project-level system prompt override. Skills load on demand across ranked Skill Sources ordered across project and personal `.penna`, `.agents`, `.claude`, `.gemini`, and `skillPaths`, with source labels in `/skills`. `/resume` computes active message counts, marks `/clear` sessions, clears the screen on switch, replays the last 4 turns, and prints a `/recap` hint for a Session Recap without spending model tokens. | `src/penna/context/project.py`, `src/penna/context/session.py`, `src/penna/context/recap.py`, `src/penna/cli/commands.py` |
 | Memory and SHA-256 integrity | User Memory in `~/.penna/memory` and per-repository Project Memory use `FileMemoryStore` with locked atomic `sync_index` and immediate `MEMORY.md` refresh. Each Memory Store keeps a `.hashes.json` Memory Hash Manifest that checks SHA-256 digests before writes to reject conflicts and warns about external edits. Includes `DeleteMemory`, `/memory [list|show|delete|verify|rehash]`, and project `.env` blocks on `PENNA_MEMORY_PATH_OVERRIDE` and `PENNA_DISABLE_AUTO_MEMORY`. | `src/penna/context/memory.py`, `src/penna/tools/files.py`, `src/penna/cli/commands.py` |
-| Permissions, checkpoints, compaction, and hooks | Six permission modes, deny, ask, and allow rules, protected file checks, and a folder trust gate guard project hooks, MCP servers, and overrides. Unified `/rewind` and idle double `Esc` branch conversation history and restore git-tree checkpoints taken before mutations, saving an automatic undo checkpoint first. Context compaction runs in three layers with optional background `precompute`, 13 hook events support `command`, `http`, and `prompt` handlers, and `penna trace export` exports JSONL traces into OpenAI chat format. | `src/penna/permission/engine.py`, `src/penna/permission/checkpoint.py`, `src/penna/runtime/compaction.py`, `src/penna/runtime/hooks.py`, `src/penna/runtime/trace_export.py` |
+| Permissions, checkpoints, compaction, and hooks | Six permission modes, deny, ask, and allow rules, protected file checks, and a folder trust gate guard project hooks, MCP servers, and overrides. `before_tool` hooks only pre-approve mode-default asks and never override `guard`, `rule`, or `memory` checks. `TaskStore` and `WorktreeManager` enforce a strict `task_id` allowlist, local `!` shell escape neutralizes opening and closing wrapper tags case-insensitively within `max_chars`, and `MemoryExtractor` rejects Windows reserved device names while preserving watermark monotonicity across concurrent resets. Unified `/rewind` and idle double `Esc` track rewind epochs to isolate active branch checkpoints while preserving history on disk and saving an automatic undo checkpoint first. Context compaction runs in three layers with optional background `precompute`, 13 hook events support `command`, `http`, and `prompt` handlers, and `penna trace export` exports JSONL traces into OpenAI chat format. | `src/penna/permission/engine.py`, `src/penna/permission/checkpoint.py`, `src/penna/context/memory_extract.py`, `src/penna/runtime/compaction.py`, `src/penna/runtime/hooks.py`, `src/penna/runtime/trace_export.py` |
 
 ## CLI flags, subcommands, and permission modes
 
@@ -170,7 +170,7 @@ Rule checks always run before the mode default:
 | `default` | Prompts before every mutating tool call. |
 | `acceptEdits` | Auto-approves workspace edits outside `.git`, project `.penna/` except `worktrees/` and `plans/`, user `~/.penna/`, `.env` files, and `AGENTS.md`. Prompts for all other mutations. |
 | `plan` | Allows read-only tools and blocks all mutations. Denies MCP tools unless the server has `"trust": true` and declares `readOnlyHint`. |
-| `bypassPermissions` | Allows ordinary calls without prompting. Deny rules and the hard deny list still block, while ask rules, opaque shell invocations, and worktree merges still prompt. |
+| `bypassPermissions` | Allows ordinary calls without prompting. Deny rules and the hard deny list still block, while ask rules, Penna control-file and critical-path guards (`source="guard"`), opaque shell invocations, and worktree merges still prompt and cannot be overridden by `before_tool` allow hooks. |
 | `dontAsk` | Denies every call that would prompt. Read-only calls and calls approved by allow rules or `before_tool` hooks still run. |
 | `auto` | Routes ask decisions to the LLM classifier in `src/penna/model/classifier.py` and falls back to prompting on timeout or `ASK`. Protected file edits always prompt directly. |
 
@@ -214,7 +214,7 @@ Update frozen settings on `agent.config` with `agent.reconfigure(...)`. Attach o
 
 See [CHANGELOG.md](CHANGELOG.md) for older 0.1.0 and 0.0.x migration notes.
 
-## Development, testing, and packaging
+## Development, testing, verification, and packaging
 
 All tests run offline without a live model server. On Windows consoles with non-UTF-8 locales, set `PYTHONUTF8=1` before running `pytest`.
 
@@ -225,6 +225,12 @@ uv run mypy
 ```
 
 `uv run mypy` checks `src/penna/runtime`, `src/penna/context`, and `src/penna/model` in strict mode according to `pyproject.toml`. CI in `.github/workflows/ci.yml` runs on Ubuntu and Windows across Python 3.11, 3.12, and 3.13. Because Python 3.11 has minor `asyncio` differences, test async changes under Python 3.11 with `uv sync --python 3.11 --extra test`.
+
+### Formal verification and local performance
+
+- **Property and invariant suites.** Hypothesis property tests and stateful models (`tests/test_props_*.py`) plus bounded and exhaustive invariant proofs (`tests/test_prove_*.py`) lock permission lattices, shell redaction, WAL replay, rewind branch isolation, compaction monotonicity, memory boundaries, and concurrency limits.
+- **TLA+ and TLC turn-lifecycle model.** `.agents/skills/verify-tool-turn-lifecycle/ToolTurnLifecycle.tla` models streaming tool execution, early read preparation, `StreamRestart`, interruption, checkpoints, and session pairing across 3,588 distinct states with 7 checked safety and deadlock-freedom properties.
+- **Local runtime optimizations.** Unstyled streaming text writes directly without Rich layout overhead, `RepetitionDetector` uses C-level `str.rfind` suffix scanning, `PermissionEngine` precompiles deny regexes and caches per-scope path resolution and pure Bash parses, `RepoMap` caches AST symbol outlines by `(path, mtime_ns, size)`, TUI task fragments and frozen system prompt token estimates are memoized, and `penna.runtime.agent` defers heavy runtime imports. Per-event WAL file locking and denied-file read isolation remain strict.
 
 Build a cross-platform pure-Python wheel and source archive with `uv`:
 
@@ -249,4 +255,12 @@ Pushing a version tag such as `v0.2.0` triggers `.github/workflows/release.yml`,
 | [docs/adr/0001-async-subagents-with-queued-permissions.md](docs/adr/0001-async-subagents-with-queued-permissions.md) | Decision record for running subagents in the background by default with queued permissions. |
 | [docs/adr/0002-no-project-level-system-prompt-override.md](docs/adr/0002-no-project-level-system-prompt-override.md) | Decision record for keeping `/init` scoped to `AGENTS.md` without project system prompt overrides. |
 | [docs/adr/0003-semver-release-gated-versioning.md](docs/adr/0003-semver-release-gated-versioning.md) | Decision record for adopting release-gated Semantic Versioning 2.0.0. |
+| [docs/adr/0004-general-agent-core-and-tool-admission.md](docs/adr/0004-general-agent-core-and-tool-admission.md) | Decision record for unifying the agent core and bounding deferred tool admission. |
+| [docs/adr/0005-deterministic-control-plane-and-entropy-bounds.md](docs/adr/0005-deterministic-control-plane-and-entropy-bounds.md) | Decision record for deterministic control-plane gating and fail-closed LLM judges. |
+| [docs/adr/0006-terminal-first-mutable-software-and-unix-pipes.md](docs/adr/0006-terminal-first-mutable-software-and-unix-pipes.md) | Decision record for terminal-first pipes and structured `-p` output contracts. |
+| [docs/adr/0007-background-memory-extraction-and-scope-boundary.md](docs/adr/0007-background-memory-extraction-and-scope-boundary.md) | Decision record for zero-tool background memory extraction and scope boundaries. |
+| [docs/adr/0008-unified-task-subagent-worktree-lifecycle.md](docs/adr/0008-unified-task-subagent-worktree-lifecycle.md) | Decision record for unified task, subagent, and worktree lifecycle management. |
+| [docs/adr/0009-unix-tui-panel-interaction-contract.md](docs/adr/0009-unix-tui-panel-interaction-contract.md) | Decision record for the Unix TUI panel keyboard and confirmation contract. |
+| [docs/adr/0010-inline-turn-flow-and-single-queue-tui.md](docs/adr/0010-inline-turn-flow-and-single-queue-tui.md) | Decision record for inline turn flow, single-queue input, unified rewind, and `!` shell escape. |
+| [docs/tui-interaction-spec.md](docs/tui-interaction-spec.md) | Full TUI interaction specification for focus priority, approvals, rewind, and 80-column status layout. |
 | [CHANGELOG.md](CHANGELOG.md) | Release-gated Semantic Versioning 2.0.0 policy and version history in Traditional Chinese. |
