@@ -20,6 +20,10 @@
 
 ## Unreleased
 
+## 0.3.0, 2026-12-12
+
+進版依據：依 0.x.y 階段 Semantic Versioning 2.0.0 規範，本次包含 ADRs 0004 至 0010 的破壞性設定與行為變更、統一 TUI 互動流程與 Forge v3 安全性與效能強化，故進版至 `MINOR` `0.3.0`。
+
 ### 破壞性變更
 
 - 移除領域專用的 `coding` 與 `office` `profile` 分支（含 `AGENT_PROFILE`、`apply_profile` 與 `set_profile`），統一為單一通用本地終端代理核心，並保留 `model_profile`（`local` 與 `frontier`）。
