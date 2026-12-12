@@ -139,7 +139,7 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
         from .history import make_history
 
         screen.set_commands(all_slash_commands(agent.services.project))
-        screen.set_history(make_history(cfg.history_size))
+        screen.set_history(make_history())
         return await app.run_session(args, boot, console, agent, cfg, screen=screen)
     finally:
         screen.close()

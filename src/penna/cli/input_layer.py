@@ -15,7 +15,7 @@ from rich.text import Text
 
 from ..runtime import events as ev
 from .ask_form import QuestionForm, add_form_bindings, parse_reply, print_question, skipped_answer
-from .history import DEFAULT_HISTORY_SIZE, make_history
+from .history import make_history
 from .keymap import (ESC_TIMEOUT_S, add_edit_bindings, add_ignore_alt_chords, add_prompt_bindings,
                      add_single_line_paste, caret_window, delete_selection, field_fragments, focus_window, hidden_field,
                      install_vt_parser_guard, strip_continuation)
@@ -122,12 +122,10 @@ class InputRouter:
         workdir: Path | None = None,
         pt_input: Any = None,
         pt_output: Any = None,
-        history_size: int = DEFAULT_HISTORY_SIZE,
         read_denied: Callable[[], Callable[[Path], bool] | None] | None = None,
     ) -> None:
         self.console = console
         self.read_denied = read_denied      # @ 補全不列出讀取被拒絕的檔案
-        self.history_size = history_size
         self._pt_input = pt_input
         self._pt_output = pt_output
         self.workdir = Path(workdir) if workdir is not None else Path.cwd()
@@ -266,7 +264,7 @@ class InputRouter:
         from .completion import make_completer
 
         install_vt_parser_guard()
-        self._history = make_history(self.history_size)
+        self._history = make_history()
         return PromptSession(
             history=self._history,
             completer=make_completer(lambda: self._commands, self.workdir, self.read_denied),

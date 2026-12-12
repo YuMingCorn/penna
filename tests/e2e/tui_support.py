@@ -25,7 +25,7 @@ from ..terminal.driver import TerminalSession
 from ..terminal.penna_app import prompt_text
 from .harness import API_KEY, RecordedRequest, ScriptedModelServer, Turn, isolated_env
 
-HISTORY_TALLY = re.compile(r"(\d[\d,]*)/(\d[\d,]*) history")
+HISTORY_TALLY = re.compile(r"(?:↑ )?(\d[\d,]*)/(\d[\d,]*) history")
 
 
 # ---- starting the program -----------------------------------------------------------------------------------------
@@ -127,7 +127,7 @@ def mouse_reporting_modes(raw: str) -> list[int]:
 
 
 def history_tally(term: TerminalSession) -> str | None:
-    """The counter at the right end of the rule above the prompt, for example '12/100 history'."""
+    """The counter at the right end of the rule above the prompt, for example '12/12 history' or '↑ 10/12 history'."""
     for line in term.screen_lines():
         found = HISTORY_TALLY.search(line)
         if found:

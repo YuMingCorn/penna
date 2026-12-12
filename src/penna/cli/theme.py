@@ -26,6 +26,9 @@ class Theme(NamedTuple):
     muted: str = "#94a3b8"
     info: str = "#7dd3fc"
     info_alt: str = "#c084fc"
+    context_colors: tuple[str, str, str, str, str, str, str] = (
+        "#a78bfa", "#38bdf8", "#22d3ee", "#6366f1", "#67e8f9", "#ec4899", "#34d399",
+    )
 
 
 THEMES: dict[str, Theme] = {
@@ -63,6 +66,7 @@ THEMES: dict[str, Theme] = {
             (0.45, (224, 242, 254)),
             (1.00, (221, 214, 254)),
         ),
+        context_colors=("#a78bfa", "#38bdf8", "#22d3ee", "#6366f1", "#67e8f9", "#ec4899", "#34d399"),
     ),
     "sunset": Theme(
         name="sunset",
@@ -102,6 +106,7 @@ THEMES: dict[str, Theme] = {
         muted="#a8a29e",
         info="#fdba74",
         info_alt="#f9a8d4",
+        context_colors=("#fb923c", "#fbbf24", "#fde047", "#f43f5e", "#fdba74", "#d946ef", "#fda4af"),
     ),
     "forest": Theme(
         name="forest",
@@ -141,6 +146,7 @@ THEMES: dict[str, Theme] = {
         muted="#99b4ad",
         info="#6ee7b7",
         info_alt="#7dd3fc",
+        context_colors=("#34d399", "#14b8a6", "#38bdf8", "#a7f3d0", "#5eead4", "#818cf8", "#6ee7b7"),
     ),
     "sakura": Theme(
         name="sakura",
@@ -180,6 +186,7 @@ THEMES: dict[str, Theme] = {
         muted="#b4a1b8",
         info="#f9a8d4",
         info_alt="#c4b5fd",
+        context_colors=("#f472b6", "#e879f9", "#c084fc", "#818cf8", "#fbcfe8", "#f9a8d4", "#e9d5ff"),
     ),
 }
 

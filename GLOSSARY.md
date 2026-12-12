@@ -61,7 +61,7 @@ An immutable snapshot of workspace files captured before mutating work without a
 _Avoid_: Git commit, stash, backup branch
 
 **Rewind**:
-A session rollback to an earlier user turn that branches conversation history, restores workspace files from a **Checkpoint**, or both, while saving an undo **Checkpoint** first.
+A session rollback to an earlier user turn that branches **Conversation History**, restores workspace files from a **Checkpoint**, or both, while saving an undo **Checkpoint** first.
 _Avoid_: File-only undo, draft clear
 
 ### Context and reuse
@@ -81,6 +81,14 @@ _Avoid_: Tool generator, built-in skill wizard
 **Session Recap**:
 A read-only summary of an active or resumed conversation. It lists the goal, completed work, decisions, and next steps.
 _Avoid_: Transcript replay
+
+**Conversation History**:
+The ordered sequence of user, assistant, and tool messages belonging to a single session.
+_Avoid_: Input history, prompt recall
+
+**Input History**:
+The user's cross-session record of submitted prompt lines recalled from the input box with arrow navigation or search, separate from **Conversation History**.
+_Avoid_: Conversation history, session turns, last conversation history
 
 **Memory Store**:
 A scoped directory of persistent markdown topic notes, an index file, and a **Memory Hash Manifest**. Penna keeps one store per project and one user store shared across all projects.

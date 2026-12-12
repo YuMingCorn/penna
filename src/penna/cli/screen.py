@@ -1258,7 +1258,8 @@ class FullScreen:
         return []
 
     def _history_tally(self) -> str:
-        """分隔線右端：平常是「12/100 history」（筆數/上限），用 ↑ 瀏覽時是「3/12 history」（第幾新/筆數）；
+        """分隔線右端：平常在草稿列顯示「N/N history」（無歷史時為「0/0 history」），
+        用 ↑／↓ 瀏覽時顯示「↑ pos/N history」（最新為 N、最舊為 1）；
         歷史沒有 count／limit（例如 InMemoryHistory）就不顯示。"""
         buf = self.input_area.buffer
         count, limit = getattr(buf.history, "count", None), getattr(buf.history, "limit", None)
@@ -1267,8 +1268,9 @@ class FullScreen:
         entries = len(buf._working_lines) - 1          # 最後一格是目前的草稿
         back = entries - buf.working_index
         if back > 0:
-            return f"{back:,}/{entries:,} history"
-        return f"{count:,}/{limit:,} history"
+            pos = entries - back + 1
+            return f"↑ {pos:,}/{entries:,} history"
+        return f"{count:,}/{count:,} history"
 
     def _hint_fragments(self) -> Fragments:
         """輸入框下方那一行：有通知時顯示通知，否則顯示目前焦點能用的按鍵。"""

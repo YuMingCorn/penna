@@ -16,7 +16,8 @@ from ..context.config import mask_url_password
 from ..context.session import Session, is_subagent_session, sessions_dir
 from ..model.dialect import WindowFact
 from ..utils.pricing import format_cost_usd
-from .render import can_print, context_level, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, section, usage_bar
+from .render import can_print, context_level, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, safe, section, usage_bar
+from .theme import current_theme
 
 if TYPE_CHECKING:
     from ..runtime.agent import Agent
@@ -348,12 +349,9 @@ class ContextPart:
     color: str
 
 
-FREE_COLOR, BUFFER_COLOR = "grey42", "grey58"
-GRID_CELLS, GRID_COLS = 100, 10
-_PART_COLORS = {
-    "系統提示": "#a78bfa", "系統工具": "#60a5fa", "MCP 工具": "#22d3ee", "專案說明檔與記憶": "#f59e0b",
-    "Skill 清單": "#facc15", "其他系統上下文": "#f472b6", "對話訊息": "#34d399",
-}
+CONTEXT_CATEGORIES: tuple[str, ...] = (
+    "系統提示", "系統工具", "MCP 工具", "專案說明檔與記憶", "Skill 清單", "其他系統上下文", "對話訊息",
+)
 
 
 def _block_part(name: str) -> str:
@@ -369,7 +367,8 @@ def _block_part(name: str) -> str:
 
 
 def context_parts(agent: Agent) -> list[ContextPart]:
-    sizes: dict[str, int] = {k: 0 for k in _PART_COLORS}
+    colors = dict(zip(CONTEXT_CATEGORIES, current_theme().context_colors))
+    sizes: dict[str, int] = {k: 0 for k in CONTEXT_CATEGORIES}
     for name, text in agent.system_prompt_blocks():
         sizes[_block_part(name)] += estimate_text(text)
     for schema in agent.scope.tools.schemas(include_deferred=False, hide=agent.hides_tool):
@@ -378,7 +377,7 @@ def context_parts(agent: Agent) -> list[ContextPart]:
         sizes[key] += estimate_tokens([schema])
     session = agent.scope.session
     sizes["對話訊息"] = estimate_tokens(session.model_messages()) if session.messages else 0
-    return [ContextPart(k, n, _PART_COLORS[k]) for k, n in sizes.items() if n > 0]
+    return [ContextPart(k, n, colors[k]) for k, n in sizes.items() if n > 0]
 
 
 def _allocate(sizes: list[int], cells: int) -> list[int]:
@@ -410,53 +409,81 @@ def fmt_share(n: int, base: int) -> str:
     return f"{pct:.1f}%" if round(pct, 1) < 1 else f"{round(pct)}%"
 
 
-GLYPH_USED, GLYPH_FREE, GLYPH_BUFFER = "⛁", "⛶", "⛝"
-_GLYPH_ASCII = {GLYPH_USED: "#", GLYPH_FREE: ".", GLYPH_BUFFER: "x"}
 CONTEXT_TITLE = "依類別估計的 token 用量"
 
 
-def context_grid(c: Console, parts: list[ContextPart], window: int, summarize_at: int) -> RenderableType:
-    def glyph(g: str) -> str:
-        return g if can_print(c, g) else _GLYPH_ASCII[g]
+def context_panel(
+    c: Console,
+    parts: list[ContextPart],
+    window: int,
+    summarize_at: int,
+    fact: WindowFact | None = None,
+) -> RenderableType:
+    t = current_theme()
+    g_used = safe(c, "█")
+    g_free = safe(c, "·")
+    g_buf = safe(c, "░")
+    g_swatch = safe(c, "■")
 
     used = sum(p.tokens for p in parts)
     buffer = max(0, window - summarize_at) if 0 < summarize_at < window else 0
-    free = max(0, window - used - buffer) if window > 0 else 0
-    n_used = [max(1, round(p.tokens * GRID_CELLS / window)) if p.tokens else 0 for p in parts] if window > 0 else []
-    n_buffer = round(buffer * GRID_CELLS / window) if window > 0 else 0
-    if window <= 0 or sum(n_used) + n_buffer > GRID_CELLS:
-        n_used, n_buffer = _allocate([p.tokens for p in parts], GRID_CELLS), 0
-    cells: list[tuple[str, str]] = []
-    for p, n in zip(parts, n_used):
-        cells += [(glyph(GLYPH_USED), p.color)] * n
-    cells += [(glyph(GLYPH_FREE), FREE_COLOR)] * (GRID_CELLS - len(cells) - n_buffer)
-    cells += [(glyph(GLYPH_BUFFER), BUFFER_COLOR)] * n_buffer
+    overflow = window > 0 and used > window
+    free = max(0, window - used - buffer) if window > 0 and not overflow else 0
 
-    base = window or used
-    legend: list[Text] = []
-    for p in parts:
-        legend.append(Text.assemble((glyph(GLYPH_USED), p.color), f" {p.label}: ",
-                                    (f"{fmt_tokens(p.tokens)} ({fmt_share(p.tokens, base)})", "dim")))
-    if window:
-        legend.append(Text.assemble((glyph(GLYPH_FREE), FREE_COLOR), " 剩餘空間: ",
-                                    (f"{fmt_tokens(free)} ({fmt_share(free, window)})", "dim")))
-        if buffer:
-            legend.append(Text.assemble((glyph(GLYPH_BUFFER), BUFFER_COLOR), " 自動摘要保留區: ",
-                                        (f"{fmt_tokens(buffer)} ({fmt_share(buffer, window)})", "dim")))
+    body: list[RenderableType] = []
+    if window > 0:
+        body.append(Text.assemble(
+            (f"{fmt_tokens(used)} / {fmt_tokens(window)} tokens", "bold"),
+            ("  ", ""),
+            (fmt_share(used, window), f"bold {context_level(used, window)}"),
+        ))
+    else:
+        body.append(Text.assemble(
+            (f"{fmt_tokens(used)} tokens", "bold"),
+            ("（未知視窗上限）", "dim"),
+        ))
+    if fact is not None:
+        body.append(Text(f"視窗 {fact.tokens:,} tokens（{fact.label}）", style="dim"))
+        if fact.warning:
+            body.append(Text(fact.warning, style="yellow"))
+    if overflow:
+        body.append(Text(f"估計用量已超出視窗上限 {fmt_tokens(used - window)} tokens", style="yellow"))
 
-    out = Text()
-    out.append(CONTEXT_TITLE + "\n", style="bold")
-    rows = GRID_CELLS // GRID_COLS
-    pad = " " * (GRID_COLS * 2 + 1)
-    for r in range(max(rows, len(legend))):
-        if r < rows:
-            for g, style in cells[r * GRID_COLS:(r + 1) * GRID_COLS]:
-                out.append(g + " ", style=style)
-            out.append(" ")
+    bar_width = min(48, max(20, (c.width or 80) - 6))
+    if window <= 0 or overflow:
+        if not parts or used <= 0:
+            n_used, n_buffer, n_free = [0] * len(parts), 0, bar_width
         else:
-            out.append(pad)
-        if r < len(legend):
-            out.append_text(legend[r])
-        if r < max(rows, len(legend)) - 1:
-            out.append("\n")
-    return out
+            n_used = _allocate([p.tokens for p in parts], bar_width)
+            n_buffer, n_free = 0, 0
+    else:
+        n_used = [max(1, round(p.tokens * bar_width / window)) if p.tokens else 0 for p in parts]
+        n_buffer = max(1, round(buffer * bar_width / window)) if buffer else 0
+        if sum(n_used) + n_buffer > bar_width:
+            n_buffer = min(n_buffer, max(0, bar_width - sum(n_used)))
+            if sum(n_used) > bar_width:
+                n_used = _allocate([p.tokens for p in parts], bar_width)
+                n_buffer = 0
+        n_free = max(0, bar_width - sum(n_used) - n_buffer)
+
+    bar = Text()
+    for p, n in zip(parts, n_used):
+        if n > 0:
+            bar.append(g_used * n, style=p.color)
+    if n_free > 0:
+        bar.append(g_free * n_free, style=t.rule)
+    if n_buffer > 0:
+        bar.append(g_buf * n_buffer, style=t.muted)
+    body.append(bar)
+
+    base = window if (window > 0 and not overflow) else used
+    rows: list[list[Any]] = [
+        [Text.assemble((g_swatch, p.color), f" {p.label}"), fmt_tokens(p.tokens), fmt_share(p.tokens, base)]
+        for p in parts
+    ]
+    if window > 0 and not overflow:
+        rows.append([Text.assemble((g_free, t.rule), " 剩餘空間"), fmt_tokens(free), fmt_share(free, window)])
+        if buffer > 0:
+            rows.append([Text.assemble((g_buf, t.muted), " 自動摘要保留區"), fmt_tokens(buffer), fmt_share(buffer, window)])
+    body.append(data_table(["類別", "tokens", "佔比"], rows))
+    return section(c, CONTEXT_TITLE, Group(*body))

@@ -2029,22 +2029,22 @@ def _short(path, workdir) -> str:
     return "\\".join(parts[-2:]) if len(parts) > 2 else s
 
 
-@command("/context", "", "上下文格子圖：各來源佔多少 token，以及專案說明檔、Skill、記憶", "info")
+@command("/context", "", "上下文用量分布：各來源佔多少 token，以及專案說明檔、Skill、記憶", "info")
 def cmd_context(app: App, args: str) -> Result | None:
     from ..context.compact import estimate_text, estimate_tokens
-    from .views import context_grid, context_parts, effective_window, window_fact
+    from .views import context_panel, context_parts, effective_window, window_fact
 
     refresh_project(app)
     agent, session, c = app.agent, app.agent.scope.session, app.console
     window = effective_window(agent, app.cfg)
-    grid = context_grid(c, context_parts(agent), window, agent.effective_compaction().summarize_at if window else 0)
-    parts = [grid, Text("")]
-    fact = window_fact(agent)
-    if fact is not None:
-        parts.append(Text(f"視窗 {fact.tokens:,} tokens（{fact.label}）", style="dim"))
-        if fact.warning:
-            parts.append(Text(fact.warning, style="yellow"))
-        parts.append(Text(""))
+    panel = context_panel(
+        c,
+        context_parts(agent),
+        window,
+        agent.effective_compaction().summarize_at if window else 0,
+        fact=window_fact(agent),
+    )
+    parts: list[Any] = [panel]
 
     msgs = session.messages
     by_role: dict[str, list[int]] = {}
@@ -2771,7 +2771,7 @@ def refresh_screen(app: App) -> None:
         return
     screen.invalidate_status()
     screen.app.invalidate()
-_NEXT_START_KEYS = ("browser", "worktrees", "classifier_model", "history_size", "provider")
+_NEXT_START_KEYS = ("browser", "worktrees", "classifier_model", "provider")
 _LEGACY_KEYS = {"ip": "base_url", "host": "base_url", "url": "base_url", "base_url": "base_url",
                 "base-url": "base_url", "endpoint": "base_url",
                 "api-key": "api_key", "api_key": "api_key", "apikey": "api_key", "key": "api_key",

@@ -586,7 +586,7 @@ _ENV_NAMES = {
     "max_query_tokens": "AGENT_MAX_QUERY_TOKENS", "instruction_max_chars": "AGENT_INSTRUCTION_MAX_CHARS",
     "task_list": "AGENT_TASK_LIST",
     "subagent_max_turns": "AGENT_SUBAGENT_MAX_TURNS", "browser": "AGENT_BROWSER", "browser_headless": "AGENT_BROWSER_HEADLESS",
-    "history_size": "AGENT_HISTORY_SIZE", "worktrees": "AGENT_WORKTREES", "classifier_model": "AGENT_CLASSIFIER_MODEL",
+    "worktrees": "AGENT_WORKTREES", "classifier_model": "AGENT_CLASSIFIER_MODEL",
     "classifier_timeout": "AGENT_CLASSIFIER_TIMEOUT", "classifier_fail_limit": "AGENT_CLASSIFIER_FAIL_LIMIT",
     "classifier_retry_after": "AGENT_CLASSIFIER_RETRY_AFTER", "compact_keep_recent": "AGENT_COMPACT_KEEP_RECENT",
     "compact_threshold": "AGENT_COMPACT_THRESHOLD", "compact_clear_ratio": "AGENT_COMPACT_CLEAR_RATIO",
@@ -624,7 +624,6 @@ class Config:
     subagent_max_turns: int = 50
     browser: bool = True
     browser_headless: bool = True
-    history_size: int = 100
     worktrees: bool = True
     language: str = DEFAULT_LANGUAGE
     model_profile: str = "local"
@@ -880,7 +879,6 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("repetition_max_repeats", "int", "同一片段連續重複幾次視為迴圈", min_value=2, max_value=100),
     _spec("repetition_max_chars", "int", "單一頻道輸出字元上限（超過即中止）", min_value=1000),
     _spec("browser", "bool", "啟用瀏覽器工具（下次啟動生效）"),
-    _spec("history_size", "int", "輸入歷史保留的筆數（下次啟動生效）", min_value=1, max_value=10_000),
     _spec("worktrees", "bool", "啟用任務 git worktree 隔離（下次啟動生效）"),
     _spec("classifier_model", "str", "auto 模式分類器模型（留空＝共用主模型；下次啟動生效）"),
     _spec("llm_judges_enabled", "bool", "允許 LLM 協助權限分類器與 prompt hook（預設關閉；只能在使用者設定開啟，專案設定只能關閉）"),

@@ -51,16 +51,18 @@ def test_history_counter_reflects_the_position_or_the_real_count_beyond_100_prom
     with TuiModelServer([]) as server:
         with open_tui(tmp_path / "work", server, home=home) as term:
             at_rest = history_tally(term)
+            assert at_rest == "100/100 history", term.dump()
+            first_up: str | None = None
             for step in range(1, 6):                                       # ↑ five times: entries 149 ... 145
                 term.send(UP)
                 term.wait_until(lambda: prompt_text(term) == f"old prompt {150 - step:03d}", 10,
                                 f"↑ x{step} to show the {step}th newest prompt")
+                if step == 1:
+                    first_up = history_tally(term)
             browsing = history_tally(term)
 
-            assert browsing == "5/100 history", term.dump()                  # 5th newest of the 100 loaded
-            assert at_rest != "100/100 history" or browsing != at_rest, (
-                f"150 prompts were submitted and ↑ moved 5 entries back, yet the counter shows {at_rest!r} at rest "
-                f"and {browsing!r} while browsing: it neither counts the real prompts nor shows the position")
+            assert first_up == "↑ 100/100 history", term.dump()            # newest of the 100 loaded
+            assert browsing == "↑ 96/100 history", term.dump()             # 5th newest of the 100 loaded
 
 
 # ---- item 2: /clear ------------------------------------------------------------------------------------------------

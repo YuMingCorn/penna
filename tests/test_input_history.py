@@ -14,6 +14,9 @@ from pathlib import Path
 import pytest
 
 from penna.cli.history import HISTORY_FILE, TRIM_SLACK, PennaHistory
+from penna.context.config import CONFIG_SPECS, Config
+
+from .helpers.screen import Harness, until
 
 
 def entries(path: Path) -> list[str]:
@@ -86,5 +89,103 @@ def test_corrupt_lines_are_skipped_without_a_crash(tmp_path):
 
 
 # ---- 只有主提示接歷史 ----
+
+
+# ---- 全螢幕歷史計數器 ----
+
+def _write_history(path: Path, prompts: list[str]) -> None:
+    lines = [json.dumps({"ts": 1_700_000_000.0 + i, "text": text}, ensure_ascii=False)
+             for i, text in enumerate(prompts)]
+    path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_history_tally_empty(tmp_path):
+    history = PennaHistory(tmp_path / HISTORY_FILE)
+    async with Harness(tmp_path, history=history) as h:
+        assert h.screen._history_tally() == "0/0 history"
+        buf = h.screen.input_area.buffer
+        buf.history_backward()
+        assert h.screen._history_tally() == "0/0 history"
+
+
+@pytest.mark.asyncio
+async def test_history_tally_single_entry(tmp_path):
+    path = tmp_path / HISTORY_FILE
+    _write_history(path, ["only prompt"])
+    history = PennaHistory(path)
+    async with Harness(tmp_path, history=history) as h:
+        buf = h.screen.input_area.buffer
+        await until(lambda: len(buf._working_lines) - 1 == 1)
+        assert h.screen._history_tally() == "1/1 history"
+
+        buf.history_backward()
+        assert buf.text == "only prompt"
+        assert h.screen._history_tally() == "↑ 1/1 history"
+
+        buf.history_forward()
+        assert buf.text == ""
+        assert h.screen._history_tally() == "1/1 history"
+
+
+@pytest.mark.asyncio
+async def test_history_tally_twelve_entries_browsing(tmp_path):
+    path = tmp_path / HISTORY_FILE
+    _write_history(path, [f"prompt {i}" for i in range(1, 13)])
+    history = PennaHistory(path)
+    async with Harness(tmp_path, history=history) as h:
+        buf = h.screen.input_area.buffer
+        await until(lambda: len(buf._working_lines) - 1 == 12)
+        assert h.screen._history_tally() == "12/12 history"
+
+        buf.history_backward()
+        assert buf.text == "prompt 12"
+        assert h.screen._history_tally() == "↑ 12/12 history"
+
+        buf.history_backward()
+        assert buf.text == "prompt 11"
+        assert h.screen._history_tally() == "↑ 11/12 history"
+
+        buf.history_backward(count=10)
+        assert buf.text == "prompt 1"
+        assert h.screen._history_tally() == "↑ 1/12 history"
+
+        buf.history_forward(count=12)
+        assert buf.text == ""
+        assert h.screen._history_tally() == "12/12 history"
+
+
+@pytest.mark.asyncio
+async def test_history_tally_caps_150_persisted_entries_at_100(tmp_path):
+    path = tmp_path / HISTORY_FILE
+    _write_history(path, [f"old prompt {i:03d}" for i in range(150)])
+    history = PennaHistory(path)
+    async with Harness(tmp_path, history=history) as h:
+        buf = h.screen.input_area.buffer
+        await until(lambda: len(buf._working_lines) - 1 == 100)
+        assert h.screen._history_tally() == "100/100 history"
+
+        buf.history_backward()
+        assert buf.text == "old prompt 149"
+        assert h.screen._history_tally() == "↑ 100/100 history"
+
+        buf.history_backward(count=4)
+        assert buf.text == "old prompt 145"
+        assert h.screen._history_tally() == "↑ 96/100 history"
+
+        buf.history_backward(count=95)
+        assert buf.text == "old prompt 050"
+        assert h.screen._history_tally() == "↑ 1/100 history"
+
+
+# ---- 固定上限：不再提供 history_size / AGENT_HISTORY_SIZE 設定 ----
+
+def test_history_size_config_knob_is_removed(monkeypatch):
+    assert "history_size" not in CONFIG_SPECS
+    assert "history_size" not in Config.__dataclass_fields__
+    monkeypatch.setenv("AGENT_HISTORY_SIZE", "250")
+    cfg = Config.from_env()
+    assert not hasattr(cfg, "history_size")
+
 
 

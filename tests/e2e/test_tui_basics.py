@@ -20,13 +20,13 @@ pytestmark = pytest.mark.terminal
 def test_a_prompt_reaches_the_model_and_the_reply_and_history_count_show_on_screen(tmp_path):
     with TuiModelServer([say("The scripted reply is rainbow.")]) as server:
         with open_tui(tmp_path / "work", server) as term:
-            assert history_tally(term) == "0/100 history"
+            assert history_tally(term) == "0/0 history"
 
             ask(term, "hello model")
 
             assert locate(term, "The scripted reply is rainbow.") is not None, term.dump()
             assert [message_text(m) for m in server.requests[0].messages_of("user")] == ["hello model"]
-            assert history_tally(term) == "1/100 history", term.dump()      # the prompt joined the ↑ history
+            assert history_tally(term) == "1/1 history", term.dump()      # the prompt joined the ↑ history
 
 
 def test_esc_stops_a_streaming_reply_and_the_next_prompt_still_works(tmp_path):

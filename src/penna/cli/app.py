@@ -710,8 +710,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
 
         router = _attr("InputRouter")(
             console, commands=all_slash_commands(agent.services.project), workdir=agent.scope.workdir,
-            read_denied=lambda: agent.services.permissions.read_deny_filter(agent.check_scope()),
-            history_size=cfg.history_size)
+            read_denied=lambda: agent.services.permissions.read_deny_filter(agent.check_scope()))
         router.attach_screen(screen)
         screen.is_idle = lambda: interrupter.request is None
         screen.mode_fn = lambda: agent.config.mode
@@ -825,8 +824,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         if router is None:
             router = _attr("InputRouter")(
                 console, commands=all_slash_commands(agent.services.project), workdir=agent.scope.workdir,
-                read_denied=lambda: agent.services.permissions.read_deny_filter(agent.check_scope()),
-                history_size=cfg.history_size)
+                read_denied=lambda: agent.services.permissions.read_deny_filter(agent.check_scope()))
         fact = window_fact(agent)
         pool = agent.services.model_pool
         active_lead = agent.lead_model
