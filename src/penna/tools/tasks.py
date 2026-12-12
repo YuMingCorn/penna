@@ -226,10 +226,7 @@ def _normalize_task_create_args(args: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _normalize_task_update_args(args: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(args, dict):
-        return {}
-    out: dict[str, Any] = {}
+def _copy_task_id(args: dict[str, Any], out: dict[str, Any]) -> None:
     raw_id = _pick_raw(args, "taskId", "task_id", "id")
     if raw_id is not None:
         tid = _normalize_id(raw_id)
@@ -237,6 +234,13 @@ def _normalize_task_update_args(args: dict[str, Any]) -> dict[str, Any]:
             out["taskId"] = tid
         elif isinstance(raw_id, bool) or not isinstance(raw_id, (str, int)):
             out["taskId"] = raw_id
+
+
+def _normalize_task_update_args(args: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        return {}
+    out: dict[str, Any] = {}
+    _copy_task_id(args, out)
     raw_status = _pick_raw(args, "status", "state")
     if isinstance(raw_status, str):
         norm = _status(raw_status)
@@ -269,13 +273,7 @@ def _normalize_task_get_args(args: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(args, dict):
         return {}
     out: dict[str, Any] = {}
-    raw_id = _pick_raw(args, "taskId", "task_id", "id")
-    if raw_id is not None:
-        tid = _normalize_id(raw_id)
-        if tid is not None:
-            out["taskId"] = tid
-        elif isinstance(raw_id, bool) or not isinstance(raw_id, (str, int)):
-            out["taskId"] = raw_id
+    _copy_task_id(args, out)
     return out
 
 

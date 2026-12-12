@@ -16,8 +16,8 @@ from rich.text import Text
 from ..config.defaults import CONSTANTS, Constant, GROUPS, constant, constant_overrides, int_constant, set_constant_overrides
 from ..config.sources import (JSON_SOURCES, RANK, Candidate, effective_rank, Resolved, resolve, SourceInputs, describe, scoped_value_notice, shadow_summary,
                               short_label, visible_shadowed, written_value_notice)
-from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
-                              USER_SCOPE_KEYS, Config, activate_user_env_var, compaction_for, config_value, mask_api_key,
+from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, LOCAL_PROVIDER, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
+                              USER_SCOPE_KEYS, activate_user_env_var, compaction_for, config_value, mask_api_key,
                               legacy_memory_hints, mask_url_password, node_key_env_name, parse_token_count, profile_guards, project_dir,
                               remove_user_env_var, resolve_config_settings, set_user_env_var, valid_env_name)
 from ..context.settings import (SCOPES, load_settings, reset_constant, reset_setting, save_constant, save_setting,
@@ -376,39 +376,12 @@ async def cmd_usage(app: App, args: str) -> Result | None:
         _print_all(app, usage_view(app, app.console))
 
 
-class _ScopeModelProxy:
-    def __init__(self, scope: Any, model: Any) -> None:
-        self._scope = scope
-        self.model = model
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._scope, name)
-
-
-class _AgentScopeProxy:
-    def __init__(self, agent: Any, scope: Any) -> None:
-        self._agent = agent
-        self.scope = scope
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._agent, name)
-
-
-def _status_view_safe(app: App, c: Console) -> list:
-    from types import SimpleNamespace
-    from .views import status_view
-
-    if app.agent.scope.model is not None:
-        return status_view(app, c)
-    placeholder = SimpleNamespace(name="未設定（輸入 /model 新增節點）", client=None, sampling=None, window=None, base_url="")
-    app_proxy = replace(app, agent=_AgentScopeProxy(app.agent, _ScopeModelProxy(app.agent.scope, placeholder)))
-    return status_view(app_proxy, c)
-
-
 @command("/status", "", "目前模型、模式、上下文等狀態（開啟 Settings 頁的 Status 分頁）", "info")
 async def cmd_status(app: App, args: str) -> Result | None:
     if not await open_settings(app, "Status"):
-        _print_all(app, _status_view_safe(app, app.console))
+        from .views import status_view
+
+        _print_all(app, status_view(app, app.console))
 
 
 @command("/stats", "", "這個工作目錄所有對話的累計統計與每日活動（開啟 Settings 頁的 Stats 分頁）", "info")
@@ -1342,37 +1315,6 @@ async def _register_node(app: App, scope: str, ncfg: Any) -> None:
     await _reprobe_node(app, pool.models[nname])
 
 
-def _drop_local_node(path: Path, name: str) -> bool:
-    """從本機設定檔拿掉 models.nodes 裡的這個節點；回傳檔案裡原本是否有它。"""
-    from ..context.settings import LOCAL_SETTINGS_LOCK_SECONDS
-    from ..utils.file_lock import file_lock
-    from ..utils.temp_files import sibling_temp
-
-    if not path.is_file():
-        return False
-    try:
-        with file_lock(path.with_name(f"{path.name}.lock"), LOCAL_SETTINGS_LOCK_SECONDS):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
-            except (ValueError, RecursionError):
-                return False
-            models = data.get("models") if isinstance(data, dict) else None
-            nodes = models.get("nodes") if isinstance(models, dict) else None
-            if not isinstance(nodes, dict) or name not in nodes:
-                return False
-            del nodes[name]
-            tmp = sibling_temp(path.parent, ".tmp")
-            try:
-                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", errors="replace")
-                os.replace(tmp, path)
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
-    except OSError:
-        return False
-    return True
-
-
 def _forget_node_key(app: App, key_var: str) -> str:
     """The notice after a node is removed: its PENNA_KEY_<NODE> line leaves ~/.penna/.env unless a node that is still
     defined (this session's pool, or any scope's file) names the same variable. Never prints the key."""
@@ -1431,33 +1373,26 @@ _OFFICIAL_ENDPOINT = "(官方端點)"
 _ASK_ATTEMPTS = 3
 
 
-@dataclass(frozen=True)
-class _NodePreset:
-    key: str
-    label: str
-    note: str
-    provider: str
-    cloud: bool
-    url: str            # 本機類型的預設位址；雲端是空字串（官方端點）；自訂類型也是空字串（一定要輸入）
-    key_env: str
-    example: str
-    default_name: str
+def _node_presets() -> tuple[Any, ...]:
+    from .model_panel import PROVIDER_TEMPLATES, ProviderTemplate
+
+    return (
+        *PROVIDER_TEMPLATES,
+        ProviderTemplate(
+            key="custom",
+            label="Other OpenAI-compatible URL",
+            note="自己輸入位址，例如區網主機或其他 OpenAI 相容服務",
+            provider=LOCAL_PROVIDER,
+            base_url="",
+            model="",
+            tier="fast",
+            auth_mode="none",
+            api_key_env="",
+            default_name="custom",
+        ),
+    )
 
 
-_NODE_PRESETS = (
-    _NodePreset("ollama", "Local (Ollama)", "本機 Ollama，預設埠 11434", "openai", False,
-                "http://127.0.0.1:11434/v1", "", "qwen2.5-coder:32b", "ollama"),
-    _NodePreset("vllm", "Local (vLLM / LM Studio / llama.cpp)", "本機 OpenAI 相容伺服器，預設埠 8000", "openai", False,
-                "http://127.0.0.1:8000/v1", "", "Qwen/Qwen2.5-Coder-32B-Instruct", "local"),
-    _NodePreset("anthropic", "Anthropic (Claude)", "官方 API；金鑰讀自環境變數", "anthropic", True,
-                "", "ANTHROPIC_API_KEY", "claude-sonnet-4-5", "claude"),
-    _NodePreset("gemini", "Google Gemini", "官方 API；金鑰讀自環境變數", "gemini", True,
-                "", "GEMINI_API_KEY", "gemini-2.5-pro", "gemini"),
-    _NodePreset("openai", "OpenAI / Codex", "官方 API（Responses）；金鑰讀自環境變數", "codex", True,
-                "", "OPENAI_API_KEY", "gpt-5", "openai"),
-    _NodePreset("custom", "Other OpenAI-compatible URL", "自己輸入位址，例如區網主機或其他 OpenAI 相容服務", "openai", False,
-                "", "", "", "custom"),
-)
 _TIER_CHOICES = (("primary", "主模型"), ("fast", "快速模型"), ("low", "輕量備用"))
 
 
@@ -1473,7 +1408,7 @@ async def _ask_step(ask: Any, prompt: str, *args: Any, **kwargs: Any) -> str:
     return str(answer or "").strip()
 
 
-async def _ask_node_name(app: App, preset: _NodePreset) -> str:
+async def _ask_node_name(app: App, preset: Any) -> str:
     pool, c, layer = app.agent.services.model_pool, app.console, app.input_layer
     default, n = preset.default_name, 2
     while default in pool.configs:
@@ -1487,16 +1422,17 @@ async def _ask_node_name(app: App, preset: _NodePreset) -> str:
     raise _AddCancelled
 
 
-async def _ask_node_url(app: App, preset: _NodePreset) -> str:
+async def _ask_node_url(app: App, preset: Any) -> str:
     """雲端預設是官方端點（回傳空字串，使用者不必知道 - 的寫法）；本機預設是類型的位址；自訂類型一定要輸入位址。"""
     c, layer = app.console, app.input_layer
     if preset.cloud:
         raw = await _ask_step(layer.ask_text, "服務位址（Enter 使用官方端點；要自訂就輸入位址，Esc 取消）",
                               default=_OFFICIAL_ENDPOINT)
         return "" if raw in ("", "-", _OFFICIAL_ENDPOINT) else raw
-    if preset.url:
-        raw = await _ask_step(layer.ask_text, f"服務位址（Enter 套用預設 {preset.url}，Esc 取消）", default=preset.url)
-        return preset.url if raw in ("", "-") else raw
+    if preset.base_url:
+        raw = await _ask_step(layer.ask_text, f"服務位址（Enter 套用預設 {preset.base_url}，Esc 取消）",
+                              default=preset.base_url)
+        return preset.base_url if raw in ("", "-") else raw
     for _ in range(_ASK_ATTEMPTS):
         raw = await _ask_step(layer.ask_text, "服務位址（OpenAI 相容的端點，例如 http://192.168.1.20:8000/v1；Esc 取消）",
                               default="")
@@ -1506,21 +1442,21 @@ async def _ask_node_url(app: App, preset: _NodePreset) -> str:
     raise _AddCancelled
 
 
-async def _ask_key_env(app: App, preset: _NodePreset) -> str:
+async def _ask_key_env(app: App, preset: Any) -> str:
     """雲端一定問（預設是慣用的變數）；自訂位址可以留空；本機伺服器不問。只收變數名稱，貼上金鑰會被擋下，也不會顯示。"""
     if not preset.cloud and preset.key != "custom":
         return ""
     c, layer = app.console, app.input_layer
     if preset.cloud:
-        prompt = (f"API key 的環境變數名稱（Enter 套用預設 {preset.key_env}，Esc 取消）。"
+        prompt = (f"API key 的環境變數名稱（Enter 套用預設 {preset.api_key_env}，Esc 取消）。"
                   "penna 每次從這個環境變數讀金鑰，不會把金鑰寫進設定檔")
     else:
         prompt = ("API key 的環境變數名稱（服務不需要金鑰就留空，Esc 取消）。"
                   "penna 從這個環境變數讀金鑰，不會把金鑰寫進設定檔")
     for _ in range(_ASK_ATTEMPTS):
-        raw = await _ask_step(layer.ask_text, prompt, default=preset.key_env)
+        raw = await _ask_step(layer.ask_text, prompt, default=preset.api_key_env)
         if not raw:
-            return preset.key_env
+            return preset.api_key_env
         if _valid_env_name(raw):
             return raw
         c.print(Text("要填環境變數的名稱（例如 OPENAI_API_KEY），不是金鑰本身。", style="yellow"))
@@ -1550,10 +1486,11 @@ async def _guided_model_add(app: App, scope: str) -> None:
     c, layer = app.console, app.input_layer
     pool = app.agent.services.model_pool
     c.print(Text("新增模型節點：每一步按 Enter 套用預設值，按 Esc 取消。", style="dim"))
+    presets = _node_presets()
     try:
         key = await _ask_step(layer.ask_choice, f"選擇類型（{_ADD_KEYS_HINT}）",
-                              [Choice(p.key, p.label, p.note) for p in _NODE_PRESETS], default=_NODE_PRESETS[0].key)
-        preset = next((p for p in _NODE_PRESETS if p.key == key), None)
+                              [Choice(p.key, p.label, p.note) for p in presets], default=presets[0].key)
+        preset = next((p for p in presets if p.key == key), None)
         if preset is None:
             raise _AddCancelled
         name = await _ask_node_name(app, preset)
@@ -3198,7 +3135,7 @@ async def open_settings(app: App, tab: str) -> bool:
     if opener is None or not _can_prompt(app):
         return False
     from .panel import SettingsPanel, rich_lines
-    from .views import stats_view, usage_view
+    from .views import stats_view, status_view, usage_view
 
     changes: list[tuple[str, Any]] = []
 
@@ -3221,7 +3158,7 @@ async def open_settings(app: App, tab: str) -> bool:
 
     panel = SettingsPanel(tab=tab, rows=lambda: config_rows(app), on_set=on_set, constants=lambda: constant_rows(app),
                           on_constant=on_constant,
-                          views={"Status": view(_status_view_safe), "Usage": view(usage_view), "Stats": view(stats_view)})
+                          views={"Status": view(status_view), "Usage": view(usage_view), "Stats": view(stats_view)})
     if not await opener(panel):
         return False
     if changes:
@@ -3410,9 +3347,43 @@ class RewindPoint:
     checkpoint_files: int = 0
 
 
-def _match_checkpoint_for_turn(msg_index: int, checkpoints: list[Any]) -> Any | None:
+def _active_regular_checkpoints(
+    checkpoints: Iterable[Any],
+    branch_cuts: Iterable[tuple[int, int]] = (),
+) -> list[Any]:
+    """過濾掉 undo 快照與已被 rewind 棄置分岔上的快照，保留目前有效分岔的規則快照。"""
+    cuts = tuple(branch_cuts)
+    regular: list[Any] = []
+    for cp in checkpoints:
+        if cp.undo:
+            continue
+        ep = int(getattr(cp, "epoch", 0) or 0)
+        pos = cp.msg_index if cp.msg_index is not None else cp.turn
+        if any(ep <= cut_epoch and pos >= cut_at for cut_epoch, cut_at in cuts):
+            continue
+        regular.append(cp)
+
+    kept_rev: list[Any] = []
+    min_msg_index: int | None = None
+    for cp in reversed(regular):
+        idx = cp.msg_index
+        if idx is not None:
+            if min_msg_index is not None and min_msg_index <= idx:
+                continue
+            min_msg_index = idx
+        kept_rev.append(cp)
+    kept_rev.reverse()
+    return kept_rev
+
+
+def _match_checkpoint_for_turn(
+    msg_index: int,
+    checkpoints: list[Any],
+    *,
+    branch_cuts: Iterable[tuple[int, int]] = (),
+) -> Any | None:
     """為使用者回合找對應的檔案快照：優先完全符合 msg_index（最新分岔優先），否則取該回合之後最近一張非 undo 快照。"""
-    regular = [cp for cp in checkpoints if not cp.undo]
+    regular = _active_regular_checkpoints(checkpoints, branch_cuts)
     if not regular:
         return None
     exact = next((cp for cp in reversed(regular) if cp.msg_index == msg_index), None)
@@ -3430,9 +3401,10 @@ def _match_checkpoint_for_turn(msg_index: int, checkpoints: list[Any]) -> Any | 
 def _build_rewind_points(session: Session, checkpoints: list[Any]) -> list[RewindPoint]:
     turns = session.user_turn_points()
     if turns:
+        cuts = session.branch_cuts
         points: list[RewindPoint] = []
         for msg_index, preview in turns:
-            cp = _match_checkpoint_for_turn(msg_index, checkpoints)
+            cp = _match_checkpoint_for_turn(msg_index, checkpoints, branch_cuts=cuts)
             points.append(RewindPoint(
                 msg_index=msg_index,
                 label=preview,

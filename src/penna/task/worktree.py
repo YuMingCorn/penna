@@ -5,9 +5,17 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from .store import is_valid_task_id
+
 
 class WorktreeError(RuntimeError):
     ...
+
+
+def _check_task_id(task_id: str) -> str:
+    if not is_valid_task_id(task_id):
+        raise WorktreeError(f"不合法的任務 ID：{task_id!r}")
+    return task_id
 
 
 @dataclass
@@ -60,10 +68,12 @@ class WorktreeManager:
             return False
 
     def branch_for(self, task_id: str) -> str:
-        return f"agent/task-{task_id}"
+        tid = _check_task_id(task_id)
+        return f"agent/task-{tid}"
 
     def path_for(self, task_id: str) -> Path:
-        return self.workdir / ".penna" / "worktrees" / f"task-{task_id}"
+        tid = _check_task_id(task_id)
+        return self.workdir / ".penna" / "worktrees" / f"task-{tid}"
 
     @staticmethod
     def _key(p: Path) -> str:

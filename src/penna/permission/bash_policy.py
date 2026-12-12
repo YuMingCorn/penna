@@ -13,11 +13,14 @@ import fnmatch
 import re
 import shlex
 import sys
+from collections.abc import Callable, Sequence
+from functools import lru_cache
 from pathlib import Path
 
 from ..tools.shell import current_shell
 
 IS_WINDOWS = sys.platform == "win32"
+_CACHED_TEXT_MAX_CHARS = 4096
 
 
 DENY_PATTERNS = [
@@ -25,6 +28,20 @@ DENY_PATTERNS = [
     r"\bmkfs(\.\w+)?\b", r"\bdd\s+if=", r">\s*/dev/sd", r"\bshutdown\b", r"\breboot\b",
     r":\(\)\s*\{\s*:\|:&\s*\};:",
 ]
+COMPILED_DENY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (pat, re.compile(pat)) for pat in DENY_PATTERNS
+)
+_DENY_ANY_RE = re.compile("|".join(f"(?:{pat})" for pat in DENY_PATTERNS))
+
+
+def match_deny_pattern(text: str) -> str | None:
+    """Return the first matching raw pattern string from DENY_PATTERNS, or None."""
+    if _DENY_ANY_RE.search(text) is None:
+        return None
+    for pat, rx in COMPILED_DENY_PATTERNS:
+        if rx.search(text):
+            return pat
+    return None
 # env、printenv 不在清單內：env 會執行後面的指令（env rm -rf src），printenv 會印出金鑰。
 READ_ONLY_COMMANDS = {
     "ls", "pwd", "cat", "head", "tail", "wc", "echo", "which", "whoami", "date",
@@ -156,7 +173,7 @@ TEST_COMMANDS = {
 }
 
 
-def known_test_command(words: list[str]) -> int:
+def known_test_command(words: Sequence[str]) -> int:
     """words（從指令名稱開始）以 TEST_COMMANDS 的測試指令開頭時，回傳指令本身占幾個詞（pytest 1、python -m pytest 3）。"""
     for lead in TEST_COMMANDS:
         got = tuple(_command_name(w) if i == 0 else w.lower() for i, w in enumerate(words[:len(lead)]))
@@ -165,7 +182,7 @@ def known_test_command(words: list[str]) -> int:
     return 0
 
 
-def plain_test_args(command: list[str], args: list[str]) -> bool:
+def plain_test_args(command: Sequence[str], args: Sequence[str]) -> bool:
     """測試指令 command 後面的 args 是不是只有 TEST_COMMANDS 列出的選項與相對路徑。"""
     flags, valued, cluster, positional = TEST_COMMANDS[tuple(
         _command_name(w) if i == 0 else w.lower() for i, w in enumerate(command))]
@@ -192,21 +209,36 @@ def plain_test_args(command: list[str], args: list[str]) -> bool:
 SEGMENT_SPLIT = re.compile(r"\|\||&&|[;|\n]")
 
 
-def bash_segments(cmd: str) -> list[str]:
-    return [s.strip() for s in SEGMENT_SPLIT.split(cmd) if s.strip()]
+@lru_cache(maxsize=256)
+def _bash_segments_cached(cmd: str) -> tuple[str, ...]:
+    return tuple(s.strip() for s in SEGMENT_SPLIT.split(cmd) if s.strip())
 
 
-def split_words(segment: str) -> list[str]:
-    """Split shell words; posix=False preserves Windows backslashes before stripping outer quotes."""
+def bash_segments(cmd: str) -> tuple[str, ...]:
+    if len(cmd) <= _CACHED_TEXT_MAX_CHARS:
+        return _bash_segments_cached(cmd)
+    return tuple(s.strip() for s in SEGMENT_SPLIT.split(cmd) if s.strip())
+
+
+@lru_cache(maxsize=256)
+def _split_words_cached(segment: str) -> tuple[str, ...]:
     words = shlex.split(segment, posix=False)
-    return [w[1:-1] if len(w) >= 2 and w[0] == w[-1] and w[0] in "\"'" else w for w in words]
+    return tuple(w[1:-1] if len(w) >= 2 and w[0] == w[-1] and w[0] in "\"'" else w for w in words)
 
 
-def _head(words: list[str]) -> str:
+def split_words(segment: str) -> tuple[str, ...]:
+    """Split shell words; posix=False preserves Windows backslashes before stripping outer quotes."""
+    if len(segment) <= _CACHED_TEXT_MAX_CHARS:
+        return _split_words_cached(segment)
+    words = shlex.split(segment, posix=False)
+    return tuple(w[1:-1] if len(w) >= 2 and w[0] == w[-1] and w[0] in "\"'" else w for w in words)
+
+
+def _head(words: Sequence[str]) -> str:
     return words[0].lower().removesuffix(".exe") if words else ""
 
 
-def command_index(words: list[str]) -> int:
+def command_index(words: Sequence[str]) -> int:
     """真正執行的指令在 words 的哪個位置：跳過開頭的 NAME=值（FOO=1 rm x），以及 env 與它的 NAME=值。
     env 帶選項（-u NAME 這類會吃掉下一個詞）時看不出哪個詞才是指令，回 -1。沒有指令時回 len(words)。"""
     i = 0
@@ -220,7 +252,7 @@ def command_index(words: list[str]) -> int:
     return -1 if i < len(words) and words[i].startswith("-") else i
 
 
-def command_heads(words: list[str]) -> list[str]:
+def command_heads(words: Sequence[str]) -> list[str]:
     """這一段可能執行的指令名稱。開頭的 NAME=值 不是指令；RUNS_OTHER_COMMANDS 會執行後面的參數，
     看不出哪個詞才是指令（env -u NAME rm x、bash -c 'rm x'），所以後面每個詞、以及字串裡的每個詞都算。"""
     i = 0
@@ -237,7 +269,7 @@ def command_heads(words: list[str]) -> list[str]:
     return heads
 
 
-def runs_never_always(segment: str, words: list[str]) -> bool:
+def runs_never_always(segment: str, words: Sequence[str]) -> bool:
     """這一段會不會執行 rm 這類永遠不給「一律允許」的指令。$( )、`、( )、單獨的 & 裡的指令不在開頭，
     command_heads 看不到（ls & rm x、$(rm x)），所以有這類語法時，段落裡每個詞都比對。"""
     if any(h in NEVER_ALWAYS for h in command_heads(words)):
@@ -246,7 +278,7 @@ def runs_never_always(segment: str, words: list[str]) -> bool:
         _command_name(t) in NEVER_ALWAYS for t in re.split(r"[\s;&|()`'\"<>$]+", segment) if t)
 
 
-def runs_other_commands(words: list[str]) -> bool:
+def runs_other_commands(words: Sequence[str]) -> bool:
     """words（從指令名稱開始）會不會把後面的參數當成指令執行：timeout、bash -c、uv run、docker exec 這類。"""
     if not words:
         return False
@@ -262,7 +294,7 @@ def runs_other_commands(words: list[str]) -> bool:
     return k < len(words) and any(len(sub) > len(plain) and sub[:len(plain)] == plain for sub in RUNS_OTHER_SUBCOMMANDS)
 
 
-def exact_only(words: list[str]) -> bool:
+def exact_only(words: Sequence[str]) -> bool:
     """words（從指令名稱開始）是不是 EXACT_ONLY 裡的指令：/usr/bin/git PUSH、rsync.exe 也算。"""
     lead = (_command_name(words[0]), *(w.lower() for w in words[1:2])) if words else ()
     return any(lead[:len(e)] == e for e in EXACT_ONLY)
@@ -273,20 +305,23 @@ def exact_rule_spec(text: str) -> str:
     return re.sub(r"[*?[]", lambda m: f"[{m.group()}]", text)
 
 
-def _has_option(args: list[str], options: tuple[str, ...]) -> bool:
+_SHORT_CLUSTER = re.compile(r"-[A-Za-z]+")
+
+
+def _has_option(args: Sequence[str], options: tuple[str, ...]) -> bool:
     """args 裡有沒有 options 之一。以前綴比對，所以 -oFILE、--pre=x、-fprint0 都算；
     兩個字元的短選項（-o）也比對合併寫法（tree -ao、date -us）。"""
     for w in args:
         for opt in options:
             if w.startswith(opt):
                 return True
-            if (len(opt) == 2 and opt[0] == "-" and re.fullmatch(r"-[A-Za-z]+", w)
+            if (len(opt) == 2 and opt[0] == "-" and _SHORT_CLUSTER.fullmatch(w)
                     and opt[1] in w[1:]):
                 return True
     return False
 
 
-def _segment_read_only(words: list[str]) -> bool:
+def _segment_read_only(words: Sequence[str]) -> bool:
     head = _head(words)
     if not head or "/" in words[0] or "\\" in words[0]:
         return False
@@ -323,11 +358,16 @@ _SAFE_REDIRECT_ANY = re.compile(r"\d?>&\d|\d?>\s*(?:/dev/null|\$null)(?![\w./\\:
 _SAFE_REDIRECT_WINDOWS = re.compile(r"\d?>&\d|\d?>\s*(?:/dev/null|\$null|nul)(?![\w./\\:-])", re.I)
 
 
-def _safe_redirect() -> re.Pattern:
-    return _SAFE_REDIRECT_WINDOWS if IS_WINDOWS else _SAFE_REDIRECT_ANY
+def _safe_redirect(is_windows: bool | None = None) -> re.Pattern[str]:
+    win = IS_WINDOWS if is_windows is None else is_windows
+    return _SAFE_REDIRECT_WINDOWS if win else _SAFE_REDIRECT_ANY
 
 
 _QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\`]|[\\`].)*\"", re.S)
+_SUBSHELL_OR_BACKTICK = re.compile(r"\$\(|`")
+_PATH_SEP = re.compile(r"[/\\]")
+_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
+_WIN_ENV_VAR = re.compile(r"%\w+%")
 
 
 def _unquoted(cmd: str) -> str:
@@ -335,22 +375,22 @@ def _unquoted(cmd: str) -> str:
     return _QUOTED.sub(" ", cmd)
 
 
-def _hides_effects(cmd: str) -> bool:
+def _hides_effects(cmd: str, is_windows: bool | None = None) -> bool:
     """有沒有看不出會做什麼的語法：$( )、`（雙引號裡照樣執行，所以看原始字串）；引號外的 (：子殼層 (rm x)、
     PowerShell 子運算式、@(...)；丟掉輸出與合併 fd 之外的 >（會寫檔，含 2> a.py、&> a.py）；
     && 之外的 &（ls & rm x、|&、結尾的 &：在背景或另一段執行別的指令）。"""
-    if re.search(r"\$\(|`", cmd):
+    if _SUBSHELL_OR_BACKTICK.search(cmd):
         return True
     bare = _unquoted(cmd)
     if "(" in bare:
         return True
-    rest = _safe_redirect().sub(" ", bare).replace("&&", " ")
+    rest = _safe_redirect(is_windows).sub(" ", bare).replace("&&", " ")
     return ">" in rest or "&" in rest
 
 
 def _command_name(word: str) -> str:
     """指令的檔名：/bin/rm、C:\\Windows\\cmd.exe、\\rm、RM.EXE 都還原成 rm、cmd。"""
-    return re.split(r"[/\\]", word)[-1].lower().removesuffix(".exe")
+    return _PATH_SEP.split(word)[-1].lower().removesuffix(".exe")
 
 
 def prefix_rule_covers(spec: str, segment: str) -> bool:
@@ -391,9 +431,13 @@ def prefix_rule_covers(spec: str, segment: str) -> bool:
     return True
 
 
-def is_read_only_bash(cmd: str) -> bool:
-    """Return whether every segment in cmd is read-only (outside-workspace paths are checked separately)."""
-    if "{" in cmd or _hides_effects(cmd):
+@lru_cache(maxsize=256)
+def _is_read_only_bash_cached(cmd: str, is_windows: bool) -> bool:
+    return _is_read_only_bash_uncached(cmd, is_windows)
+
+
+def _is_read_only_bash_uncached(cmd: str, is_windows: bool) -> bool:
+    if "{" in cmd or _hides_effects(cmd, is_windows):
         return False
     segments = bash_segments(cmd)
     if not segments:
@@ -408,9 +452,16 @@ def is_read_only_bash(cmd: str) -> bool:
     return True
 
 
+def is_read_only_bash(cmd: str) -> bool:
+    """Return whether every segment in cmd is read-only (outside-workspace paths are checked separately)."""
+    if len(cmd) <= _CACHED_TEXT_MAX_CHARS:
+        return _is_read_only_bash_cached(cmd, IS_WINDOWS)
+    return _is_read_only_bash_uncached(cmd, IS_WINDOWS)
+
+
 def _looks_like_path(word: str) -> bool:
     return ("/" in word or "\\" in word or word.startswith((".", "~"))
-            or bool(re.match(r"^[A-Za-z]:", word)))
+            or bool(_DRIVE_PREFIX.match(word)))
 
 
 def _shell_path(word: str) -> Path | None:
@@ -441,11 +492,13 @@ def shell_drive_path(word: str) -> str:
     return git_bash_path(word) if _git_bash_active() else word
 
 
-def bash_outside_paths(cmd: str, workdir: Path) -> list[str]:
+def bash_outside_paths(cmd: str, workdir: Path, *, resolve: Callable[[Path], Path] = Path.resolve) -> list[str]:
     """Return path arguments (including cd targets and variable paths) pointing outside workdir."""
-    workdir = Path(workdir).resolve()
+    wd = workdir if isinstance(workdir, Path) else Path(workdir)
+    resolved_workdir = resolve(wd)
     outside: list[str] = []
-    base = workdir
+    base = resolved_workdir
+    safe_redirect = _safe_redirect()
     for seg in bash_segments(cmd):
         try:
             words = split_words(seg)
@@ -453,13 +506,13 @@ def bash_outside_paths(cmd: str, workdir: Path) -> list[str]:
             return [seg]
         head = _head(words)
         for w in words[1:]:
-            if _safe_redirect().fullmatch(w):   # 2>$null、2>/dev/null 不是路徑參數
+            if safe_redirect.fullmatch(w):   # 2>$null、2>/dev/null 不是路徑參數
                 continue
             if w.startswith("-"):
                 if "=" not in w:
                     continue
                 w = w.split("=", 1)[1]
-            if "$" in w or re.search(r"%\w+%", w):
+            if "$" in w or _WIN_ENV_VAR.search(w):
                 outside.append(w)
                 continue
             if not _looks_like_path(w) and head not in ("cd", "pushd", "set-location", "sl", "chdir"):
@@ -468,8 +521,8 @@ def bash_outside_paths(cmd: str, workdir: Path) -> list[str]:
             if shell_path is None:
                 outside.append(w)
                 continue
-            target = (base / shell_path).resolve()
-            if not target.is_relative_to(workdir):
+            target = resolve(base / shell_path)
+            if not target.is_relative_to(resolved_workdir):
                 outside.append(w)
             elif head in ("cd", "pushd", "set-location", "sl", "chdir"):
                 base = target
@@ -542,10 +595,11 @@ def _unquote(word: str) -> str:
     return word[1:-1] if len(word) >= 2 and word[0] == word[-1] and word[0] in "\"'" else word
 
 
-def _discarded(target: str) -> bool:
+def _discarded(target: str, is_windows: bool | None = None) -> bool:
     """丟掉輸出的重新導向目標（>/dev/null、>$null、Windows 的 >nul）不是檔案。"""
+    win = IS_WINDOWS if is_windows is None else is_windows
     low = target.lower()
-    return low.startswith(("/dev/", "&")) or low == "$null" or (IS_WINDOWS and low == "nul")
+    return low.startswith(("/dev/", "&")) or low == "$null" or (win and low == "nul")
 
 
 def _file_operands(args: list[str], value_options: set[str] = frozenset()) -> list[str]:
@@ -618,24 +672,43 @@ def _pattern_reader_targets(head: str, args: list[str]) -> tuple[list[str], list
     return reads, (operands if in_place else [])
 
 
-def _split_redirects(token: str) -> list[str]:
-    """把詞裡的重新導向運算子拆成獨立的詞（echo x>f、2>f）。引號開頭的詞或運算子前面有引號的詞是字串，不拆。"""
+@lru_cache(maxsize=256)
+def _split_redirects_cached(token: str) -> tuple[str, ...]:
     match = _REDIRECT.search(token)
     if token[:1] in "\"'" or match is None or any(c in token[:match.start()] for c in "\"'"):
-        return [token]
-    pieces = [p for p in (token[:match.start()], match.group(0)) if p]
+        return (token,)
+    pieces = tuple(p for p in (token[:match.start()], match.group(0)) if p)
     rest = token[match.end():]
-    return pieces + (_split_redirects(rest) if rest else [])
+    return pieces + (_split_redirects_cached(rest) if rest else ())
 
 
-def file_targets(view: str, redirects: bool = True) -> tuple[list[str], list[str]]:
-    """一段指令會讀哪些檔案、寫哪些檔案：重新導向目標（> >> < 與 2> &>），加上認得的檔案指令的運算元。
-    view 是管線、&&、; 已拆開的一段。redirects=False 時重新導向只跳過、不算：deny_ask_match_views 為包在 timeout、env 裡
-    的指令補的那幾段已經去掉引號（echo 'x > f' 會變成 echo x > f），看不出 > 是不是字串；原樣的段落才看重新導向。"""
+def _split_redirects_uncached(token: str) -> tuple[str, ...]:
+    match = _REDIRECT.search(token)
+    if token[:1] in "\"'" or match is None or any(c in token[:match.start()] for c in "\"'"):
+        return (token,)
+    pieces = tuple(p for p in (token[:match.start()], match.group(0)) if p)
+    rest = token[match.end():]
+    return pieces + (_split_redirects_uncached(rest) if rest else ())
+
+
+def _split_redirects(token: str) -> list[str]:
+    """把詞裡的重新導向運算子拆成獨立的詞（echo x>f、2>f）。引號開頭的詞或運算子前面有引號的詞是字串，不拆。"""
+    if len(token) <= _CACHED_TEXT_MAX_CHARS:
+        return list(_split_redirects_cached(token))
+    return list(_split_redirects_uncached(token))
+
+
+@lru_cache(maxsize=256)
+def _file_targets_cached(view: str, redirects: bool, is_windows: bool) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    return _file_targets_uncached(view, redirects, is_windows)
+
+
+def _file_targets_uncached(view: str, redirects: bool, is_windows: bool) -> tuple[tuple[str, ...], tuple[str, ...]]:
     try:
-        tokens = [piece for t in shlex.split(view, posix=False) for piece in _split_redirects(t)]   # 保留引號：'>x' 是字串
+        split_fn = _split_redirects_cached if len(view) <= _CACHED_TEXT_MAX_CHARS else _split_redirects_uncached
+        tokens = [piece for t in shlex.split(view, posix=False) for piece in split_fn(t)]   # 保留引號：'>x' 是字串
     except ValueError:
-        return [], []
+        return (), ()
     reads: list[str] = []
     writes: list[str] = []
     words: list[str] = []
@@ -649,14 +722,14 @@ def file_targets(view: str, redirects: bool = True) -> tuple[list[str], list[str
             target = _unquote(tokens[i + 1]) if i + 1 < len(tokens) else ""
             if op in ("<<", "<<<", ">&", "<&"):
                 pass    # 下一個詞是 heredoc 的結束字串、here-string 的內容或檔案描述符，不是檔案
-            elif redirects and target and not _discarded(target):
+            elif redirects and target and not _discarded(target, is_windows):
                 (reads if op == "<" else writes).append(target)
             i += 1
         i += 1
     while words and _ASSIGNMENT.match(words[0]):
         del words[0]
     if not words:
-        return reads, writes
+        return tuple(reads), tuple(writes)
     head, args = _command_name(words[0]), words[1:]
     if head in FILE_READERS:
         if head == "sort":    # sort -o OUT IN：OUT 是寫入，不是運算元
@@ -675,4 +748,18 @@ def file_targets(view: str, redirects: bool = True) -> tuple[list[str], list[str
         sources, destination = (operands, into) if into else (operands[:-1], operands[-1:])   # cp -t DIR A B：A、B 都是來源
         reads += sources
         writes += destination + (sources if head in FILE_MOVERS else [])
-    return reads, [path for path in writes if not _discarded(path)]    # tee /dev/null 這類丟掉輸出的運算元不是檔案
+    return tuple(reads), tuple(path for path in writes if not _discarded(path, is_windows))    # tee /dev/null 這類丟掉輸出的運算元不是檔案
+
+
+def _file_targets_tuple(view: str, redirects: bool = True) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if len(view) <= _CACHED_TEXT_MAX_CHARS:
+        return _file_targets_cached(view, redirects, IS_WINDOWS)
+    return _file_targets_uncached(view, redirects, IS_WINDOWS)
+
+
+def file_targets(view: str, redirects: bool = True) -> tuple[list[str], list[str]]:
+    """一段指令會讀哪些檔案、寫哪些檔案：重新導向目標（> >> < 與 2> &>），加上認得的檔案指令的運算元。
+    view 是管線、&&、; 已拆開的一段。redirects=False 時重新導向只跳過、不算：deny_ask_match_views 為包在 timeout、env 裡
+    的指令補的那幾段已經去掉引號（echo 'x > f' 會變成 echo x > f），看不出 > 是不是字串；原樣的段落才看重新導向。"""
+    reads, writes = _file_targets_tuple(view, redirects)
+    return list(reads), list(writes)

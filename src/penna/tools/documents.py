@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import math
 import posixpath
 import re
 import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable, Iterator, NamedTuple
+from typing import Callable, Iterator, Literal, NamedTuple
 from xml.etree import ElementTree as ET
 
 MAX_XML_BYTES = 32 * 1024 * 1024
@@ -197,25 +198,39 @@ def _shared_text(strings: list[str], index: str) -> str:
         return index
 
 
-def _cell_value(c: ET.Element, strings: list[str], dates: set[int], date1904: bool) -> str:
+def _xlsx_book_tables(zf: zipfile.ZipFile, book: ET.Element, rels: dict[str, str]) -> tuple[list[str], set[int], bool]:
+    return (
+        _shared_strings(zf, next((p for p in rels.values() if p.endswith("sharedStrings.xml")), None)),
+        _date_styles(zf, next((p for p in rels.values() if p.endswith("styles.xml")), None)),
+        any(_local(el.tag) == "workbookPr" and el.get("date1904") in ("1", "true") for el in book),
+    )
+
+
+def _decode_xlsx_cell(c: ET.Element, strings: list[str], dates: set[int],
+                      date1904: bool) -> tuple[Literal["number", "text", "date", "bool", "error", "blank"], str, str | None, str | None]:
     kind, v, f, inline = _cell_parts(c)
     if kind == "s" and v is not None:
-        value = _shared_text(strings, v)
-    elif kind == "inlineStr":
-        value = inline
-    elif kind == "b":
-        value = "TRUE" if v == "1" else "FALSE"
-    elif kind in ("str", "e"):
-        value = v or ""
-    elif v is None or v == "":
-        value = ""
-    elif int(c.get("s", "0") or 0) in dates:
+        return "text", _shared_text(strings, v), None, f
+    if kind in ("inlineStr", "str"):
+        return "text", (inline if kind == "inlineStr" else v or ""), None, f
+    if kind == "b":
+        return "bool", "TRUE" if v == "1" else "FALSE", None, f
+    if kind == "e":
+        return "error", v or "", None, f
+    if not v:
+        return "blank", "", None, f
+    if int(c.get("s", "0") or 0) in dates:
         try:
-            value = _serial_to_text(float(v), date1904) or _number(v)
+            num = float(v)
+            if math.isfinite(num):
+                return "date", _serial_to_text(num, date1904) or _number(v), None, f
         except (ValueError, OverflowError):
-            value = _number(v)
-    else:
-        value = _number(v)
+            pass
+    return "number", _number(v), v, f
+
+
+def _cell_value(c: ET.Element, strings: list[str], dates: set[int], date1904: bool) -> str:
+    _, value, _, f = _decode_xlsx_cell(c, strings, dates, date1904)
     value = value.replace("\r\n", "\n").replace("\n", " / ").replace("\t", " ")
     if not f:
         return value
@@ -268,10 +283,8 @@ def read_xlsx(path: Path) -> list[str]:
             raise DocumentError("not an Excel workbook (xl/workbook.xml missing)")
         book = _xml(zf, book_part)
         rels = _rels(zf, book_part)
-        date1904 = any(_local(el.tag) == "workbookPr" and el.get("date1904") in ("1", "true") for el in book)
         names = zf.namelist()
-        strings = _shared_strings(zf, next((p for p in rels.values() if p.endswith("sharedStrings.xml")), None))
-        dates = _date_styles(zf, next((p for p in rels.values() if p.endswith("styles.xml")), None))
+        strings, dates, date1904 = _xlsx_book_tables(zf, book, rels)
         lines: list[str] = []
         cells_left = MAX_SHEET_CELLS
         sheets = [el for el in book.iter() if _local(el.tag) == "sheet"]

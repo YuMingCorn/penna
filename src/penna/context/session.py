@@ -253,6 +253,12 @@ class Session:
         self._unreported: list[Orphan] = []
         self._pending_user_shell: list[str] = []
         self._folder_made: Path | None = None
+        self.rewind_epoch: int = 0
+        self._branch_cuts: list[tuple[int, int]] = []
+
+    @property
+    def branch_cuts(self) -> tuple[tuple[int, int], ...]:
+        return tuple(self._branch_cuts)
 
     @classmethod
     def create(cls, workdir: Path, persist: bool = True, traces_root: Path | None = None) -> "Session":
@@ -321,6 +327,16 @@ class Session:
             self.messages = list(rec.get("messages") or [])
             self._request_unfinished = False
             self._pending_user_shell.clear()
+            raw_cut = rec.get("cut_at")
+            cut_at = raw_cut if isinstance(raw_cut, int) and not isinstance(raw_cut, bool) else len(self.messages)
+            raw_epoch = rec.get("epoch")
+            if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool):
+                if raw_epoch > self.rewind_epoch:
+                    self._branch_cuts.append((self.rewind_epoch, cut_at))
+                    self.rewind_epoch = raw_epoch
+            else:
+                self._branch_cuts.append((self.rewind_epoch, cut_at))
+                self.rewind_epoch += 1
         elif kind == "user_shell":
             content = rec.get("content")
             if isinstance(content, str) and content.strip():
@@ -438,10 +454,11 @@ class Session:
         if msg_index < len(self.messages) and self.messages[msg_index].get("role") == "user":
             prompt = _extract_user_text(self.messages[msg_index])
         kept = list(self.messages[:msg_index])
-        self._commit({"kind": "rewind", "messages": kept, "cut_at": msg_index})
+        new_epoch = self.rewind_epoch + 1
+        self._commit({"kind": "rewind", "messages": kept, "cut_at": msg_index, "epoch": new_epoch})
         if _unanswered(self.messages):
             self.repair()
-            self._commit({"kind": "rewind", "messages": list(self.messages), "cut_at": msg_index})
+            self._commit({"kind": "rewind", "messages": list(self.messages), "cut_at": msg_index, "epoch": new_epoch})
         return prompt
 
     def clear_outputs(self, updates: list[dict[str, Any]]) -> None:

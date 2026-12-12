@@ -729,7 +729,13 @@ class StreamingToolExecutor:
                  if self.session.messages[i].get("role") == "user"),
                 None,
             )
-            cp = await asyncio.to_thread(checkpoints.snapshot, self.cp_label, self.turn, msg_index=msg_index)
+            cp = await asyncio.to_thread(
+                checkpoints.snapshot,
+                self.cp_label,
+                self.turn,
+                msg_index=msg_index,
+                epoch=self.session.rewind_epoch,
+            )
             if cp is not None:
                 self.session.log("checkpoint", **cp.record())
 

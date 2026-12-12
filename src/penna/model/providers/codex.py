@@ -38,7 +38,7 @@ from ...context.config import scrub_error_text
 from ...runtime.events import Event, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart
 from ..client import ModelHTTPError, _sse_chunks, usage_event
 from ..sampling import Sampling
-from .base import ProviderModel, content_text, system_text
+from .base import ProviderModel, content_text, image_url_of, merge_dict, system_text
 
 EXTRA_KEY = "openai"       # 附在 tool call 的 extra_content 底下的鍵
 CODEX_EFFORT_LEVELS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh")
@@ -85,7 +85,8 @@ class CodexModel(ProviderModel):
             body["top_p"] = sampling.top_p
         if sampling.effort and sampling.effort in self.effort_levels():
             body["reasoning"]["effort"] = sampling.effort
-        _merge_extra(body, sampling.extra_body or {})
+        if sampling.extra_body:
+            body = merge_dict(body, sampling.extra_body, drop_none=True)
         return body
 
     async def parse_stream(self, resp: httpx.Response) -> AsyncIterator[Event]:
@@ -103,23 +104,6 @@ class CodexModel(ProviderModel):
 
 
 # --- 請求 ------------------------------------------------------------------------------
-
-def _merge_extra(body: dict[str, Any], extra: Any) -> None:
-    for key, value in extra.items():
-        current = body.get(key)
-        if value is None:
-            body.pop(key, None)
-        elif isinstance(value, dict) and isinstance(current, dict):
-            merged = dict(current)
-            for sub, sub_value in value.items():
-                if sub_value is None:
-                    merged.pop(sub, None)
-                else:
-                    merged[sub] = sub_value
-            body[key] = merged
-        else:
-            body[key] = value
-
 
 def _tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
     fn = tool["function"]
@@ -143,14 +127,14 @@ def _input_items(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _image_part(part: dict[str, Any]) -> dict[str, Any]:
     image = part.get("image_url")
-    url = image.get("url") if isinstance(image, dict) else image
+    url = image_url_of(part)
     detail = image.get("detail") if isinstance(image, dict) else None
-    head = str(url or "")[:64].lower()
+    head = url[:64].lower()
     if head.startswith("data:"):
         media = head[5:].split(";", 1)[0].split(",", 1)[0].strip().replace("image/jpg", "image/jpeg")
         if media not in _IMAGE_TYPES:
             return {"type": "input_text", "text": f"[image omitted: unsupported type {media}]"}
-    return {"type": "input_image", "image_url": str(url or ""),
+    return {"type": "input_image", "image_url": url,
             "detail": detail if detail in _IMAGE_DETAILS else "auto"}
 
 

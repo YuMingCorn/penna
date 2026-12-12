@@ -826,7 +826,15 @@ class Renderer:
             if self.console.is_terminal:
                 self.console.file.write("\x1b[2K\r")
             self._on_status_line = False
-        (self.answer_console or self.console).print(Text(text, style=style), end="", soft_wrap=True)
+        target = self.answer_console or self.console
+        if (not style and not target.record
+                and (not getattr(target, "legacy_windows", False) or "\x1b" not in text)
+                and not getattr(target, "_buffer_index", 0) and not getattr(target, "quiet", False)):
+            if text:
+                target.file.write(text)
+                target.file.flush()
+        else:
+            target.print(Text(text, style=style), end="", soft_wrap=True)
         if text:
             self._mid_line = not text.endswith("\n")
 

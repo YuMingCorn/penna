@@ -28,7 +28,6 @@ SCOPE_ROW = "scope"
 SCOPES = ("user", "project", "local")
 CHOICES: dict[str, tuple[str, ...]] = {"provider": PROVIDER_NAMES, "tier": TIERS, "auth_mode": AUTH_MODES,
                                        "context_tokens": CTX_LABELS, SCOPE_ROW: SCOPES}
-TEXT_KEYS = ("name", "base_url", "model", "api_key_env", "api_key")
 SAVE = "[確認儲存]"
 APPLY_ACTION = "[套用到草稿]"
 TEMPLATE_ACTION = "[從範本填入…]"
@@ -71,6 +70,11 @@ class ProviderTemplate:
     auth_mode: str
     api_key_env: str
     default_name: str
+    example: str = ""
+
+    @property
+    def cloud(self) -> bool:
+        return self.provider != LOCAL_PROVIDER
 
 
 PROVIDER_TEMPLATES: tuple[ProviderTemplate, ...] = (
@@ -85,6 +89,7 @@ PROVIDER_TEMPLATES: tuple[ProviderTemplate, ...] = (
         auth_mode="none",
         api_key_env="",
         default_name="ollama",
+        example="qwen2.5-coder:32b",
     ),
     ProviderTemplate(
         key="vllm",
@@ -97,6 +102,7 @@ PROVIDER_TEMPLATES: tuple[ProviderTemplate, ...] = (
         auth_mode="none",
         api_key_env="",
         default_name="local",
+        example="Qwen/Qwen2.5-Coder-32B-Instruct",
     ),
     ProviderTemplate(
         key="anthropic",
@@ -109,6 +115,7 @@ PROVIDER_TEMPLATES: tuple[ProviderTemplate, ...] = (
         auth_mode="env",
         api_key_env="ANTHROPIC_API_KEY",
         default_name="claude",
+        example="claude-sonnet-4-5",
     ),
     ProviderTemplate(
         key="gemini",
@@ -121,6 +128,7 @@ PROVIDER_TEMPLATES: tuple[ProviderTemplate, ...] = (
         auth_mode="env",
         api_key_env="GEMINI_API_KEY",
         default_name="gemini",
+        example="gemini-2.5-pro",
     ),
     ProviderTemplate(
         key="openai",
@@ -133,6 +141,7 @@ PROVIDER_TEMPLATES: tuple[ProviderTemplate, ...] = (
         auth_mode="env",
         api_key_env="OPENAI_API_KEY",
         default_name="openai",
+        example="gpt-5",
     ),
 )
 

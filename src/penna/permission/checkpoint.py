@@ -29,11 +29,14 @@ class Checkpoint:
     file_count: int = 0
     undo: bool = False          # /rewind 回溯之前存下的狀態；「最新」檢查點不算它，不然連續回溯會在兩個狀態之間來回跳
     msg_index: int | None = None
+    epoch: int = 0
 
     def record(self) -> dict[str, Any]:
         out: dict[str, Any] = {**asdict(self), "files": list(self.files)}
         if self.msg_index is None:
             out.pop("msg_index", None)
+        if not self.epoch:
+            out.pop("epoch", None)
         return out
 
     @classmethod
@@ -49,6 +52,13 @@ class Checkpoint:
                 return None
             else:
                 msg_index = int(raw_msg_index)
+            raw_epoch = r.get("epoch", 0)
+            if raw_epoch is None:
+                epoch = 0
+            elif isinstance(raw_epoch, bool):
+                return None
+            else:
+                epoch = int(raw_epoch)
             return cls(
                 id=int(r["id"]),
                 tree_sha=tree_sha,
@@ -58,6 +68,7 @@ class Checkpoint:
                 file_count=int(r.get("file_count") or 0),
                 undo=bool(r.get("undo")),
                 msg_index=msg_index,
+                epoch=epoch,
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -131,7 +142,7 @@ class CheckpointManager:
         return self._toplevel() is not None
 
     def snapshot(self, label: str = "", turn: int = 0, *, undo: bool = False,
-                 msg_index: int | None = None) -> Checkpoint | None:
+                 msg_index: int | None = None, epoch: int = 0) -> Checkpoint | None:
         toplevel = self._toplevel()
         if toplevel is None:
             return None
@@ -163,7 +174,7 @@ class CheckpointManager:
         files = self._changed_files(toplevel, tree_sha)
         cp = Checkpoint(id=self._next_id, tree_sha=tree_sha, label=label, turn=turn,
                         files=tuple(files[:MAX_SUMMARY_PATHS]), file_count=len(files), undo=undo,
-                        msg_index=msg_index)
+                        msg_index=msg_index, epoch=epoch)
         self._next_id += 1
         self._checkpoints.append(cp)
         return cp

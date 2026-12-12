@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Literal, NamedTuple
 
 from .base import Tool, ToolContext, _async, obj, resolve_path
-from .documents import (MAX_TEXT_FILE_BYTES, MAX_XML_BYTES, DocumentError, _cell_parts, _col_index, _col_name, _date_styles, _local,
-                        _number, _rel_id, _rels, _serial_to_text, _shared_strings, _shared_text, _xml, decode_text)
+from .documents import (MAX_TEXT_FILE_BYTES, MAX_XML_BYTES, DocumentError, _col_index, _col_name, _decode_xlsx_cell,
+                        _local, _rel_id, _rels, _xlsx_book_tables, _xml, decode_text)
 
 MAX_GROUPS = 1000
 _RANGE = re.compile(r"^([A-Z]{1,3})([0-9]*)(?::([A-Z]{1,3})([0-9]*))?$")
@@ -78,9 +78,7 @@ def _xlsx_cells(path: Path, sheet: str) -> tuple[str, Iterator[tuple[int, int, C
     if part not in zf.namelist() or zf.getinfo(part).file_size > MAX_XML_BYTES:
         zf.close()
         raise DocumentError(f'"{name}" is not a worksheet this tool can read')
-    strings = _shared_strings(zf, next((p for p in rels.values() if p.endswith("sharedStrings.xml")), None))
-    dates = _date_styles(zf, next((p for p in rels.values() if p.endswith("styles.xml")), None))
-    date1904 = any(_local(el.tag) == "workbookPr" and el.get("date1904") in ("1", "true") for el in book)
+    strings, dates, date1904 = _xlsx_book_tables(zf, book, rels)
 
     def cells() -> Iterator[tuple[int, int, Cell]]:
         with zf, zf.open(part) as fh:
@@ -99,26 +97,18 @@ def _xlsx_cells(path: Path, sheet: str) -> tuple[str, Iterator[tuple[int, int, C
 
 
 def _xlsx_cell(c: ET.Element, strings: list[str], dates: set[int], date1904: bool) -> Cell:
-    kind, v, f, inline = _cell_parts(c)
-    if kind == "s" and v is not None:
-        return Cell("text", _shared_text(strings, v))
-    if kind in ("inlineStr", "str"):
-        return Cell("text", inline or v or "")
-    if kind == "b":
-        return Cell("bool", "TRUE" if v == "1" else "FALSE")
-    if kind == "e":
-        return Cell("error", v or "")
-    if not v:
+    kind, text, raw_num, f = _decode_xlsx_cell(c, strings, dates, date1904)
+    if kind == "blank":
         return Cell("uncalculated", "[formula]") if f is not None else Cell("blank", "")
-    try:
-        number = _excel_decimal(v)
-    except (ValueError, InvalidOperation):
-        return Cell("text", v)
-    if not number.is_finite():
-        return Cell("text", v)
-    if int(c.get("s", "0") or 0) in dates:
-        return Cell("date", _serial_to_text(float(v), date1904) or _number(v))
-    return Cell("number", _number(v), number, cached_formula=f is not None)
+    if kind == "number" and raw_num is not None:
+        try:
+            number = _excel_decimal(raw_num)
+        except (ValueError, InvalidOperation):
+            return Cell("text", raw_num)
+        if not number.is_finite():
+            return Cell("text", raw_num)
+        return Cell("number", text, number, cached_formula=f is not None)
+    return Cell(kind, text)
 
 
 def _csv_cells(path: Path) -> Iterator[tuple[int, int, Cell]]:

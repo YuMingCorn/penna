@@ -10,7 +10,10 @@ runtime 會把它存進 assistant 訊息的 tool_calls[i].extra_content，下一
 """
 from __future__ import annotations
 
+import copy
+import re
 import time
+from collections.abc import Mapping
 from typing import Any, AsyncIterator, ClassVar
 from urllib.parse import quote
 
@@ -208,3 +211,42 @@ def content_text(content: Any) -> str:
     if isinstance(content, list):
         return "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
     return str(content)
+
+
+_DATA_URL_RX = re.compile(r"^data:([^;,]+);base64,(.*)$", re.S)
+
+
+def image_url_of(part: Mapping[str, Any]) -> str:
+    """取出 OpenAI image_url part 裡的 URL 字串。"""
+    image = part.get("image_url")
+    return str((image.get("url") if isinstance(image, dict) else image) or "")
+
+
+def parse_data_url(url: str) -> tuple[str, str] | None:
+    """解析 data:<mime>;base64,<data>；把 image/jpg 正規成 image/jpeg。不是 base64 data URL 回傳 None。"""
+    m = _DATA_URL_RX.match(url)
+    if not m:
+        return None
+    return m.group(1).strip().lower().replace("image/jpg", "image/jpeg"), m.group(2)
+
+
+def _strip_none(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _strip_none(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_strip_none(v) for v in value]
+    return copy.deepcopy(value)
+
+
+def merge_dict(base: dict[str, Any], extra: Mapping[str, Any], *, drop_none: bool = False,
+               strip_none: bool = False) -> dict[str, Any]:
+    """遞迴合併 extra 到 base 的複本。drop_none=True 時 None 值移除對應鍵；strip_none=True 時新加入的值也遞迴去除 None 並深拷貝。"""
+    merged = dict(base)
+    for key, value in extra.items():
+        if drop_none and value is None:
+            merged.pop(key, None)
+        elif isinstance(value, Mapping) and isinstance(merged.get(key), dict):
+            merged[key] = merge_dict(merged[key], value, drop_none=drop_none, strip_none=strip_none)
+        else:
+            merged[key] = _strip_none(value) if strip_none else value
+    return merged

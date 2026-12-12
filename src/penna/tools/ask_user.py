@@ -99,40 +99,6 @@ def parse_questions(args) -> list[ev.Question] | str:
     return questions
 
 
-def answers_from_payload(questions: list[ev.Question], raw) -> list[ev.QuestionAnswer] | str:
-    if not isinstance(raw, list):
-        return "answers must be a list with one entry per question"
-    if len(raw) != len(questions):
-        return f"expected {len(questions)} answers (one per question), got {len(raw)}"
-    out: list[ev.QuestionAnswer] = []
-    for i, (q, item) in enumerate(zip(questions, raw)):
-        where = f"answers[{i}]"
-        if not isinstance(item, dict):
-            return f"{where} must be an object {{selected, text, skipped}}"
-        skipped = item.get("skipped", False)
-        if not isinstance(skipped, bool):
-            return f"{where}.skipped must be true or false"
-        if skipped:
-            out.append(ev.QuestionAnswer(header=q.header, question=q.question, skipped=True))
-            continue
-        selected, typed = item.get("selected", []), item.get("text")
-        if not isinstance(selected, list) or not all(isinstance(s, str) for s in selected):
-            return f"{where}.selected must be a list of option labels"
-        if typed is not None and not isinstance(typed, str):
-            return f"{where}.text must be text or null"
-        known = [o.label for o in q.options]
-        for s in selected:
-            if s not in known:
-                return f"{where}.selected has {s!r}, which is not one of this question's options"
-        if len(set(selected)) != len(selected) or (not q.multi_select and len(selected) > 1):
-            return f"{where} may pick only one choice" if not q.multi_select else f"{where} picks the same option twice"
-        typed = (typed or "").strip() or None
-        if not selected and typed is None:
-            return f"{where} must be answered or skipped"
-        out.append(ev.QuestionAnswer(header=q.header, question=q.question, selected=selected, text=typed))
-    return out
-
-
 def final_answers(questions: list[ev.Question], given) -> list[ev.QuestionAnswer]:
     given = list(given or [])
     out: list[ev.QuestionAnswer] = []

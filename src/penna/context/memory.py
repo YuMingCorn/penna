@@ -689,36 +689,6 @@ def _remove_hash_unlocked(store: FileMemoryStore, rel_posix: str) -> None:
         _write_hash_manifest_unlocked(store, files)
 
 
-def record_memory_hash(store: FileMemoryStore, rel: str | Path, sha256: str | None = None) -> str:
-    """Record or update a topic file's SHA-256 digest in <store.root>/.hashes.json under lock."""
-    rel_posix, target = _normalize_topic_target(store, rel)
-    if sha256 is not None:
-        digest = sha256.strip().lower()
-        if not _SHA256_RE.match(digest):
-            raise ValueError(f"invalid sha256 digest: {sha256!r}")
-        store.root.mkdir(parents=True, exist_ok=True)
-    lock_path = validate_memory_path(store.root / INDEX_LOCK_NAME, store.root)
-    with file_lock(lock_path, INDEX_LOCK_TIMEOUT):
-        rel_posix, target = _normalize_topic_target(store, rel)
-        digest = file_sha256(target) if sha256 is None else sha256.strip().lower()
-        _record_hash_unlocked(store, rel_posix, digest)
-    return digest
-
-
-def remove_memory_hash(store: FileMemoryStore, rel: str | Path) -> None:
-    """Remove a topic file entry from <store.root>/.hashes.json under lock."""
-    target = _contain(os.fspath(rel), store.root)
-    root_abs = Path(os.path.abspath(store.root))
-    rel_parts = target.relative_to(root_abs)
-    if not rel_parts.parts:
-        raise PathTraversalError("cannot remove hash for the memory root directory")
-    if not store.root.is_dir() or not os.path.lexists(store.root / HASH_MANIFEST_NAME):
-        return
-    lock_path = validate_memory_path(store.root / INDEX_LOCK_NAME, store.root)
-    with file_lock(lock_path, INDEX_LOCK_TIMEOUT):
-        _remove_hash_unlocked(store, rel_parts.as_posix())
-
-
 def rehash_store(store: FileMemoryStore) -> dict[str, str]:
     """Scan all valid topic files in store and rewrite .hashes.json with their current SHA-256 digests under lock."""
     if not store.root.is_dir():
@@ -877,15 +847,6 @@ def sync_store_for_path(path: Path | str, stores: Sequence[FileMemoryStore]) -> 
     except (PathTraversalError, TimeoutError, OSError) as e:
         logger.warning("failed to lock MEMORY.md for %s: %s", store.root, e)
     return store
-
-
-def sync_all_stores(stores: Sequence[FileMemoryStore]) -> bool:
-    """Sync MEMORY.md for all configured stores. Returns True if every store synced cleanly."""
-    ok = True
-    for store in stores:
-        if not sync_index(store):
-            ok = False
-    return ok
 
 
 def _fits_index(lines: list[str], *, eol: str = "\n", bom: bool = False) -> bool:

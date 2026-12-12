@@ -93,7 +93,19 @@ class RepetitionDetector:
         return delta.replace("\\\\", "\x00").replace("\\n", "\n").replace("\x00", "\\\\")
 
     def _check_lines(self, channel: Channel, state: _ChannelState, delta: str) -> RepetitionAlert | None:
-        text = state.partial_line + self._normalize_lines(channel, state, delta)
+        if channel != "tool_args":
+            if "\n" not in delta:
+                partial = state.partial_line + delta
+                state.partial_line = partial[-self._tail_cap:] if len(partial) > self._tail_cap else partial
+                return None
+            norm = delta
+        else:
+            norm = self._normalize_lines(channel, state, delta)
+            if "\n" not in norm:
+                partial = state.partial_line + norm
+                state.partial_line = partial[-self._tail_cap:] if len(partial) > self._tail_cap else partial
+                return None
+        text = state.partial_line + norm
         *complete, state.partial_line = text.split("\n")
         if len(state.partial_line) > self._tail_cap:
             state.partial_line = state.partial_line[-self._tail_cap:]
@@ -116,12 +128,19 @@ class RepetitionDetector:
     def _check_phrase(self, channel: Channel, state: _ChannelState) -> RepetitionAlert | None:
         buf = state.tail
         n = len(buf)
-        for p in range(self._min_pattern, self._window + 1):
-            if n < p * self._max_repeats:
-                break
-            if buf[-1] != buf[-1 - p] or buf[-2 * p:-p] != buf[-p:]:
-                continue
+        m = self._min_pattern
+        max_p = min(self._window, n // self._max_repeats)
+        if max_p < m:
+            return None
+        needle = buf[n - m:]
+        start = n - m - max_p
+        search_end = n - m
+        while (pos := buf.rfind(needle, start, search_end)) != -1:
+            p = n - m - pos
+            search_end = pos + m - 1
             last = buf[-p:]
+            if buf[-2 * p:-p] != last:
+                continue
             unit = last[:(last + last).find(last, 1)]       # 最短的重複單位
             if (len(unit) < _MIN_UNIT_CHARS
                     or len({c for c in unit if not c.isspace()}) < _MIN_DISTINCT_CHARS):

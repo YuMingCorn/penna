@@ -262,9 +262,6 @@ class ToolRegistry:
     def activated_count(self) -> int:
         return len(self._activated)
 
-    def remaining_activation_budget(self) -> int:
-        return max(0, max(1, int(self.max_activated)) - len(self._activated))
-
     def is_active(self, name: str) -> bool:
         t = self.tools.get(name)
         return t is not None and (not t.defer or name in self._activated)

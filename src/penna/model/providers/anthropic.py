@@ -26,13 +26,12 @@ from ...runtime.events import Event, Notice, StreamDone, TextDelta, ThinkingDelt
 from ...utils.json_text import loads_untrusted
 from ..client import ModelHTTPError, RetryCallback, RetryStatus, emit_retry_status, repair_tool_json
 from ..sampling import Sampling
-from .base import ProviderModel, content_text, system_text
+from .base import ProviderModel, content_text, image_url_of, merge_dict, parse_data_url, system_text
 
 _THINKING_KINDS = ("thinking", "redacted_thinking")
 _CACHEABLE = frozenset({"text", "image", "tool_use", "tool_result", "document"})   # thinking 區塊與空文字區塊不能放 cache_control
 _EPHEMERAL: dict[str, str] = {"type": "ephemeral"}
 _NO_RESULT = "[no result recorded for this tool call; it may have been interrupted]"
-_DATA_URL = re.compile(r"^data:([^;,]+);base64,(.*)$", re.S)
 _ID_CHARS = re.compile(r"[^A-Za-z0-9_-]")
 _LINE_END = re.compile(r"\r\n|\r|\n")
 _MODE_MARKER = "\n\nPermission mode: "   # system 文字以 \n\n 串接區塊；權限模式區塊永遠排在最後（agent.py、prompt.py）
@@ -67,16 +66,6 @@ _EFFORT_PREFIXES = (
     "claude-sonnet-4-6", "claude-opus-4-5",
 )
 _IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
-
-
-def _merge_dict(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
-    merged = dict(base)
-    for key, value in extra.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key] = _merge_dict(merged[key], value)
-        else:
-            merged[key] = value
-    return merged
 
 
 def _model_key(model: str) -> str:
@@ -128,12 +117,12 @@ def _text_block(text: str) -> dict[str, Any] | None:
 
 
 def _image_block(url: str) -> dict[str, Any] | None:
-    m = _DATA_URL.match(url)
-    if m:
-        media = m.group(1).strip().lower().replace("image/jpg", "image/jpeg")
+    parsed = parse_data_url(url)
+    if parsed is not None:
+        media, data = parsed
         if media not in _IMAGE_TYPES:     # API 只收這四種；送別的整個請求會 400，所以換成一行文字
             return {"type": "text", "text": f"[image omitted: unsupported type {media}]"}
-        return {"type": "image", "source": {"type": "base64", "media_type": media, "data": m.group(2)}}
+        return {"type": "image", "source": {"type": "base64", "media_type": media, "data": data}}
     if url.startswith(("http://", "https://")):
         return {"type": "image", "source": {"type": "url", "url": url}}
     return None
@@ -154,8 +143,7 @@ def _parts(content: Any) -> list[dict[str, Any]]:
             if kind == "text":
                 block = _text_block(str(item.get("text") or ""))
             elif kind == "image_url":
-                image = item.get("image_url")
-                block = _image_block(str(image.get("url") if isinstance(image, dict) else image or ""))
+                block = _image_block(image_url_of(item))
         if block is not None:
             out.append(block)
     return out
@@ -433,12 +421,13 @@ class _Reader:
             if block.get("text"):
                 out.append(TextDelta(text=str(block["text"])))
         elif kind == "thinking":
-            held: dict[str, Any] = {"type": "thinking", "thinking": str(block.get("thinking") or ""),
+            initial = str(block.get("thinking") or "")
+            held: dict[str, Any] = {"type": "thinking", "thinking": [initial] if initial else [],
                                     "signature": str(block.get("signature") or "")}
             self.blocks[index] = held
             self.before.append(held)               # 同一個 dict：之後的 thinking_delta／signature_delta 直接補在上面
-            if held["thinking"]:
-                out.append(ThinkingDelta(text=held["thinking"]))
+            if initial:
+                out.append(ThinkingDelta(text=initial))
         elif kind == "redacted_thinking":
             self.blocks[index] = {"type": kind}
             self.before.append({"type": kind, "data": str(block.get("data") or "")})
@@ -456,7 +445,13 @@ class _Reader:
         self.seen_tool = True
         if not any(b["type"] in _THINKING_KINDS for b in items):
             return None                            # 沒有思考區塊就不需要記位置
-        return {"anthropic": {"before": [dict(b) for b in items]}}
+        before: list[dict[str, Any]] = []
+        for b in items:
+            if b["type"] == "thinking" and isinstance(b.get("thinking"), list):
+                before.append({**b, "thinking": "".join(b["thinking"])})
+            else:
+                before.append(dict(b))
+        return {"anthropic": {"before": before}}
 
     def _delta(self, evt: dict[str, Any], out: list[Event]) -> None:
         held = self.blocks.get(int(evt.get("index") or 0))
@@ -468,8 +463,8 @@ class _Reader:
             out.append(TextDelta(text=str(delta["text"])))
         elif kind == "thinking_delta" and held["type"] == "thinking":
             text = str(delta.get("thinking") or "")
-            held["thinking"] += text
             if text:                               # display 為 omitted 時文字是空的：只有簽章，不送空事件
+                held["thinking"].append(text)
                 out.append(ThinkingDelta(text=text))
         elif kind == "signature_delta" and held["type"] == "thinking":
             held["signature"] = str(delta.get("signature") or "")
@@ -564,7 +559,7 @@ class AnthropicModel(ProviderModel):
             body["output_config"] = {"effort": sampling.effort}
         for key, value in (sampling.extra_body or {}).items():
             if key == "output_config" and isinstance(value, dict) and isinstance(body.get("output_config"), dict):
-                body["output_config"] = _merge_dict(body["output_config"], value)
+                body["output_config"] = merge_dict(body["output_config"], value)
             else:
                 body[key] = value
         if _manual_thinking(body) and _turn_in_progress_lacks_thinking(convo):

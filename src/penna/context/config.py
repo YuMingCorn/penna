@@ -6,9 +6,9 @@ import os
 import re
 import shlex
 import sys
-from dataclasses import MISSING, dataclass, field, fields, replace
+from dataclasses import MISSING, dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Literal, Mapping, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Literal, Mapping, NamedTuple, cast
 
 from ..config.defaults import float_constant, int_constant
 from ..config.sources import (ENV_SOURCES, JSON_SOURCES, DotenvFile, Resolved, effective_rank, SettingDef, SourceInputs,
@@ -307,10 +307,6 @@ def user_env_path() -> Path:
     return user_config_dir() / ".env"
 
 
-def env_template() -> str:
-    return (Path(__file__).resolve().parents[1] / ".env.example").read_text(encoding="utf-8")
-
-
 USER_ENV_HEADER = (
     "# penna 的金鑰檔（含金鑰，不要提交到 git）。\n"
     "# 端點位址、模型和其他設定都在同一個資料夾的 settings.json（用 /config set 或直接編輯）；這裡只放金鑰。\n"
@@ -552,24 +548,6 @@ class ChildEnv:
 
 def env_str(name: str, default: str = "") -> str:
     return os.environ.get(name, "").strip() or default
-
-
-_Num = TypeVar("_Num", int, float)
-
-
-def _env_number(convert: Callable[[Any], _Num], name: str, default: _Num) -> _Num:
-    try:
-        return convert(os.environ.get(name, "").strip() or default)
-    except ValueError:
-        return default
-
-
-def env_int(name: str, default: int) -> int:
-    return _env_number(int, name, default)
-
-
-def env_float(name: str, default: float) -> float:
-    return _env_number(float, name, default)
 
 
 def env_bool(name: str, default: bool) -> bool:

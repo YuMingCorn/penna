@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-import inspect
 import itertools
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -12,45 +10,88 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
-from . import events as ev
-from .agent_defs import AgentDefs
-from .agent_registry import AgentRegistry
-from .hooks import HookDispatcher, HookOrigin
-from .limits import BudgetLedger, RunLimits, bounded_gather
-from .usage import UsageTracker
-from ..config.defaults import float_constant, int_constant
-from ..context.compact import CompactionConfig
-from ..context.memory_extract import ExtractionBoundary, ExtractionResult, MemoryExtractor
-from ..context.precompute import Sidecar, SidecarState, write_sidecar_json
-from ..context.config import DEFAULT_LANGUAGE, ChildEnv
-from ..context.project import Block, ProjectContext
-from ..context.prompt import mode_blocks, static_system_blocks
-from ..context.session import Session
-from ..model.client import ModelClient
-from ..model.dialect import WindowFact
-from ..model.pool import ModelPool, NoModelConfiguredError
-from ..permission.checkpoint import CheckpointManager
-from ..permission.engine import CheckScope, PermissionEngine
-from ..permission.modes import never_asks
-from ..task.runner import BackgroundTaskRunner
-from ..task.store import TaskStore
-from ..task.worktree import WorktreeManager
-from ..tools import ToolRegistry, default_tools
-from ..tools.base import Tool
-from ..tools.bash import JobManager
-from ..tools.browser import BrowserSession
-from ..tools.mcp import MCPManager
-from ..utils.pricing import estimate_cost_usd
-from ..utils.redact import redact
-
 if TYPE_CHECKING:
+    import asyncio
     from _typeshed import DataclassInstance
+
+    from . import events as ev
+    from .agent_defs import AgentDefs
+    from .agent_registry import AgentRegistry
+    from .hooks import HookDispatcher
+    from .limits import RunLimits
+    from ..context.compact import CompactionConfig
+    from ..context.config import ChildEnv
+    from ..context.memory_extract import ExtractionBoundary, ExtractionResult, MemoryExtractor
+    from ..context.precompute import Sidecar
+    from ..context.project import Block, ProjectContext
+    from ..context.session import Session
+    from ..model.client import ModelClient
+    from ..model.pool import ModelPool
+    from ..permission.checkpoint import CheckpointManager
+    from ..permission.engine import CheckScope, PermissionEngine
+    from ..task.runner import BackgroundTaskRunner
+    from ..task.store import TaskStore
+    from ..task.worktree import WorktreeManager
+    from ..tools import ToolRegistry
+    from ..tools.base import Tool
+    from ..tools.bash import JobManager
+    from ..tools.browser import BrowserSession
+    from ..tools.mcp import MCPManager
+    from .usage import UsageTracker
+
+    AskUserFn = Callable[[ev.UserQuestion], Awaitable[list[ev.QuestionAnswer] | None]]   # 每題一個回答；None = 全都沒有回答
+else:
+    AskUserFn = Callable[[Any], Awaitable[list[Any] | None]]
 
 POSITIVE_LIMITS = ("max_turns", "max_depth", "repeat_failure_limit", "max_parallel_tools", "max_concurrent_subagents",
                    "max_total_subagents", "max_background_tasks", "max_background_jobs",
                    "max_concurrent_in_progress_tasks")
-AskUserFn = Callable[[ev.UserQuestion], Awaitable[list[ev.QuestionAnswer] | None]]   # 每題一個回答；None = 全都沒有回答
 SteerFn = Callable[[], list[str]]
+
+
+def _int_constant(name: str) -> int:
+    from ..config.defaults import int_constant
+    return int_constant(name)
+
+
+def _default_tool_timeout_s() -> float:
+    from ..config.defaults import float_constant
+    return min(float_constant("DEFAULT_TOOL_TIMEOUT_S"), float_constant("MAX_TOOL_TIMEOUT"))
+
+
+def _default_compaction() -> CompactionConfig:
+    from ..context.compact import CompactionConfig
+    return CompactionConfig()
+
+
+def _default_language() -> str:
+    from ..context.config import DEFAULT_LANGUAGE
+    return DEFAULT_LANGUAGE
+
+
+def _default_jobs() -> JobManager:
+    from ..tools.bash import JobManager
+    return JobManager()
+
+
+def _default_background_tasks() -> BackgroundTaskRunner:
+    from ..task.runner import BackgroundTaskRunner
+    return BackgroundTaskRunner()
+
+
+def _default_agent_registry() -> AgentRegistry:
+    from .agent_registry import AgentRegistry
+    return AgentRegistry()
+
+
+def _default_memory_extractor() -> MemoryExtractor:
+    from ..context.memory_extract import MemoryExtractor
+    return MemoryExtractor()
+
+
+def _default_child_env() -> ChildEnv:
+    from ..context.config import ChildEnv
+    return ChildEnv()
 
 
 class Inherit(Enum):
@@ -78,28 +119,29 @@ class RunConfig:
     mode: str = _policy(Inherit.DERIVE, default="default")
     deny_asks: bool = _policy(Inherit.DERIVE, default=False)   # 從不詢問，不跟著模式走（見 CheckScope.deny_asks）
     pre_plan_mode: str | None = _policy(Inherit.RESET, default=None)
-    max_turns: int = _policy(Inherit.DERIVE, default_factory=lambda: int_constant("DEFAULT_MAX_TURNS"))
+    max_turns: int = _policy(Inherit.DERIVE, default_factory=lambda: _int_constant("DEFAULT_MAX_TURNS"))
     max_stop_continuations: int = _policy(Inherit.INHERIT, default=3)
-    compaction: CompactionConfig = _policy(Inherit.INHERIT, default_factory=CompactionConfig)
-    language: str = _policy(Inherit.INHERIT, default=DEFAULT_LANGUAGE)
+    compaction: CompactionConfig = _policy(Inherit.INHERIT, default_factory=_default_compaction)
+    language: str = _policy(Inherit.INHERIT, default_factory=_default_language)
     guards: Mapping[str, Any] = _policy(Inherit.INHERIT, default_factory=lambda: MappingProxyType({}))
     memory_select: bool = _policy(Inherit.INHERIT, default=True)
     llm_judges_enabled: bool = _policy(Inherit.INHERIT, default=False)
     default_subagent_background: bool = _policy(Inherit.INHERIT, default=True)
     memory_extraction: bool = _policy(Inherit.RESET, default=False)
-    max_depth: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("DEFAULT_MAX_DEPTH"))
-    event_queue_maxsize: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("EVENT_QUEUE_MAXSIZE"))
+    max_depth: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("DEFAULT_MAX_DEPTH"))
+    event_queue_maxsize: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("EVENT_QUEUE_MAXSIZE"))
     token_budget: int | Literal["auto"] = _policy(Inherit.INHERIT, default="auto")
     repeat_failure_limit: int = _policy(Inherit.INHERIT, default=3)
-    tool_timeout_s: float = _policy(Inherit.INHERIT, default_factory=lambda: min(float_constant("DEFAULT_TOOL_TIMEOUT_S"), float_constant("MAX_TOOL_TIMEOUT")))
-    max_parallel_tools: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("MAX_PARALLEL_TOOLS"))
-    max_concurrent_subagents: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("MAX_CONCURRENT_SUBAGENTS"))
-    max_total_subagents: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("MAX_TOTAL_SUBAGENTS"))
-    max_background_tasks: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("MAX_BACKGROUND_TASKS"))
-    max_background_jobs: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("MAX_BACKGROUND_JOBS"))
-    max_concurrent_in_progress_tasks: int = _policy(Inherit.INHERIT, default_factory=lambda: int_constant("MAX_CONCURRENT_IN_PROGRESS_TASKS"))
+    tool_timeout_s: float = _policy(Inherit.INHERIT, default_factory=_default_tool_timeout_s)
+    max_parallel_tools: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("MAX_PARALLEL_TOOLS"))
+    max_concurrent_subagents: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("MAX_CONCURRENT_SUBAGENTS"))
+    max_total_subagents: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("MAX_TOTAL_SUBAGENTS"))
+    max_background_tasks: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("MAX_BACKGROUND_TASKS"))
+    max_background_jobs: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("MAX_BACKGROUND_JOBS"))
+    max_concurrent_in_progress_tasks: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("MAX_CONCURRENT_IN_PROGRESS_TASKS"))
 
     def __post_init__(self) -> None:
+        from ..config.defaults import float_constant
         if not isinstance(self.guards, MappingProxyType):
             object.__setattr__(self, "guards", MappingProxyType(dict(self.guards)))
         for name in POSITIVE_LIMITS:
@@ -113,6 +155,7 @@ class RunConfig:
 
 
 def _most_urgent_failure(failures: list[BaseException]) -> BaseException:
+    import asyncio
     exc_failures = [failure for failure in failures if isinstance(failure, Exception)]
     interrupts = [failure for failure in failures if not isinstance(failure, Exception)]
     if not interrupts:
@@ -126,6 +169,10 @@ def _most_urgent_failure(failures: list[BaseException]) -> BaseException:
 
 async def run_all_closers(closers: Iterable[Callable[[], Awaitable[None]]], timeout_s: float | None = None) -> None:
     """同時跑所有 closer（每個可各自設上限秒數），全部結束後才把失敗彙整丟出；中斷類例外優先。"""
+    import asyncio
+    from ..config.defaults import int_constant
+    from .limits import bounded_gather
+
     async def guarded(close: Callable[[], Awaitable[None]]) -> BaseException | None:
         try:
             if timeout_s is None:
@@ -240,6 +287,8 @@ class BackgroundPermissionQueue:
         handler = self._handler
         if handler is None:
             return None
+        import asyncio
+        import inspect
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[BackgroundPermissionDecision] = loop.create_future()
         req_id = f"perm_{next(self._ids)}"
@@ -291,11 +340,11 @@ class RuntimeServices:
     permissions: PermissionEngine = _policy(Inherit.INHERIT)
     hooks: HookDispatcher = _policy(Inherit.INHERIT)
     model_pool: ModelPool = _policy(Inherit.INHERIT)
-    jobs: JobManager = _policy(Inherit.INHERIT, default_factory=JobManager)
-    background_tasks: BackgroundTaskRunner = _policy(Inherit.INHERIT, default_factory=BackgroundTaskRunner)
-    agent_registry: AgentRegistry = _policy(Inherit.INHERIT, default_factory=AgentRegistry)
+    jobs: JobManager = _policy(Inherit.INHERIT, default_factory=_default_jobs)
+    background_tasks: BackgroundTaskRunner = _policy(Inherit.INHERIT, default_factory=_default_background_tasks)
+    agent_registry: AgentRegistry = _policy(Inherit.INHERIT, default_factory=_default_agent_registry)
     permission_queue: BackgroundPermissionQueue = _policy(Inherit.INHERIT, default_factory=BackgroundPermissionQueue)
-    memory_extractor: MemoryExtractor = _policy(Inherit.INHERIT, default_factory=MemoryExtractor)
+    memory_extractor: MemoryExtractor = _policy(Inherit.INHERIT, default_factory=_default_memory_extractor)
     project: ProjectContext | None = _policy(Inherit.INHERIT, default=None)
     agent_defs: AgentDefs | None = _policy(Inherit.INHERIT, default=None)
     tasks: TaskStore | None = _policy(Inherit.INHERIT, default=None)
@@ -303,7 +352,7 @@ class RuntimeServices:
     worktrees: WorktreeManager | None = _policy(Inherit.INHERIT, default=None)
     checkpoints: CheckpointManager | None = _policy(Inherit.INHERIT, default=None)
     mcp: MCPManager | None = _policy(Inherit.INHERIT, default=None)
-    child_env: ChildEnv = _policy(Inherit.INHERIT, default_factory=ChildEnv)
+    child_env: ChildEnv = _policy(Inherit.INHERIT, default_factory=_default_child_env)
     owner_ids: Iterator[int] = _policy(Inherit.INHERIT, default_factory=lambda: itertools.count(1), repr=False)
     _foreground_promoters: dict[str, Callable[[], str | None]] = _policy(Inherit.INHERIT, default_factory=dict, repr=False)
     _background_event_sink: Callable[[ev.Event], None] | None = _policy(Inherit.INHERIT, default=None, repr=False)
@@ -311,6 +360,10 @@ class RuntimeServices:
     @classmethod
     def minimal(cls, workdir: Path, model: ModelClient | None = None,
                 model_pool: ModelPool | None = None) -> RuntimeServices:
+        from ..context.config import ChildEnv
+        from ..model.pool import ModelPool
+        from ..permission.engine import PermissionEngine
+        from .hooks import HookDispatcher
         child_env = ChildEnv()
         pool = (model_pool if model_pool is not None
                 else ModelPool.single(model, child_env=child_env) if model is not None
@@ -408,9 +461,19 @@ PROMPT_CONFIG_FIELDS = frozenset({"mode", "language"})
 
 Derivation = Callable[["Agent", ChildSpec], Any]
 
+def _derive_deny_asks(parent: Agent, _spec: ChildSpec) -> bool:
+    from ..permission.modes import never_asks
+    return never_asks(parent.config.mode, parent.config.deny_asks)
+
+
+def _derive_subagent_slots(parent: Agent, _spec: ChildSpec) -> asyncio.Semaphore:
+    import asyncio
+    return asyncio.Semaphore(parent.config.max_concurrent_subagents)
+
+
 CONFIG_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
     "mode": lambda parent, spec: spec.mode,
-    "deny_asks": lambda parent, spec: never_asks(parent.config.mode, parent.config.deny_asks),
+    "deny_asks": _derive_deny_asks,
     "max_turns": lambda parent, spec: min(parent.config.max_turns, spec.max_turns),
 })
 
@@ -420,7 +483,7 @@ SCOPE_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
     "tools": lambda parent, spec: spec.tools,
     "session": lambda parent, spec: spec.session,
     "usage": lambda parent, spec: parent.scope.usage.child(spec.name),
-    "subagent_slots": lambda parent, spec: asyncio.Semaphore(parent.config.max_concurrent_subagents),
+    "subagent_slots": _derive_subagent_slots,
     "name": lambda parent, spec: spec.name,
     "depth": lambda parent, spec: parent.scope.depth + 1,
     "task_owner": lambda parent, spec: f"{spec.name}#{parent.services.next_owner_id()}",
@@ -455,6 +518,7 @@ def derive(cls: type[D], current: D, derivations: Mapping[str, Derivation], pare
 
 
 def resolve_token_budget(config: RunConfig, window_tokens: int) -> int:
+    from ..config.defaults import int_constant
     if config.token_budget != "auto":
         return config.token_budget
     if window_tokens > 0:
@@ -463,10 +527,12 @@ def resolve_token_budget(config: RunConfig, window_tokens: int) -> int:
 
 
 def new_run_limits(config: RunConfig, window_tokens: int) -> RunLimits:
+    from .limits import BudgetLedger, RunLimits
     return RunLimits(BudgetLedger(resolve_token_budget(config, window_tokens)), config.max_total_subagents)
 
 
 def child_session(parent: Session, name: str) -> Session:
+    from ..context.session import Session
     return Session(parent.path.with_name(f"{parent.id}.{name}.jsonl"), persist=parent.persist,
                    workdir=parent.workdir, traces_root=parent.traces_root)
 
@@ -489,6 +555,10 @@ class Agent:
                services: RuntimeServices | None = None, tools: ToolRegistry | None = None, name: str = "lead",
                ask_user: AskUserFn | None = None, steer: SteerFn | None = None,
                system_prompt_extra: str = "") -> Agent:
+        import asyncio
+        from ..model.pool import NoModelConfiguredError
+        from ..tools import default_tools
+        from .usage import UsageTracker
         root = Path(workdir).resolve()
         cfg = config if config is not None else RunConfig()
         registry = tools if tools is not None else default_tools()
@@ -514,6 +584,7 @@ class Agent:
             return self.scope.model
         pool = self.services.model_pool
         if pool is not None and pool.is_configured:
+            from ..model.pool import NoModelConfiguredError
             role = "lead" if self.scope.is_lead else "subagent"
             try:
                 return pool.for_role(role)
@@ -540,6 +611,7 @@ class Agent:
     async def begin_session(self, source: str) -> list[ev.HookRan]:
         """一段對話開始時跑 session_start hook（source：startup／resume／clear）。hook 的上下文留在 session_context，
         等下一則使用者訊息一起送給模型；回傳的事件已記進這段對話，呼叫端只要顯示。"""
+        from .hooks import HookOrigin
         origin = HookOrigin(self.scope.session, self.scope.name, self.scope.depth)
         self.session_context, events = await self.services.hooks.session_start(origin, source=source)
         self._session_open = True
@@ -554,6 +626,7 @@ class Agent:
             await self.run_memory_extraction("session_end")
         self._session_open = False
         self.session_context = ""
+        from .hooks import HookOrigin
         events = await self.services.hooks.session_end(
             HookOrigin(self.scope.session, self.scope.name, self.scope.depth), reason=reason)
         return self._recorded(events)
@@ -616,11 +689,13 @@ class Agent:
             self.discard_sidecar("compaction strategy changed")
 
     def check_scope(self) -> CheckScope:
+        from ..permission.engine import CheckScope
         trace = self.scope.session.trace
         return CheckScope(self.config.mode, self.scope.workdir, trace.root / "outputs" if trace is not None else None,
                           self.config.deny_asks)
 
     def window_tokens(self) -> int:
+        from ..model.dialect import WindowFact
         fact = getattr(self.lead_model, "window", None)
         return fact.tokens if isinstance(fact, WindowFact) else 0
 
@@ -632,6 +707,7 @@ class Agent:
     def record_model_call(self, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0, *,
                           update_context: bool = True) -> None:
         """update_context=False：這次呼叫不是主對話的請求（背景摘要），不要拿它的 prompt 數去動上下文進度條。"""
+        from ..utils.pricing import estimate_cost_usd
         model_name = getattr(self.lead_model, "name", "") or ""
         cost = estimate_cost_usd(model_name, prompt_tokens or 0, completion_tokens or 0, cached_tokens or 0)
         self.scope.usage.call(prompt_tokens, completion_tokens, cached_tokens, cost_usd=cost,
@@ -655,6 +731,8 @@ class Agent:
 
     def sidecar_changed(self, sidecar: Sidecar) -> None:
         """Every Sidecar state change: one record in the conversation log and a debug copy in the trace directory."""
+        from ..context.precompute import SidecarState, write_sidecar_json
+        from ..utils.redact import redact
         session = self.scope.session
         session.log("sidecar", agent=self.scope.name, state=sidecar.state.value, snapshot=sidecar.snapshot,
                     error=redact(sidecar.error), reason=sidecar.reason)
@@ -669,7 +747,7 @@ class Agent:
             self.services.hooks.add("after_tool", task_reminder_hook(store, reminder_every), name="task_reminder")
 
     def use_browser(self, session: BrowserSession | None = None) -> None:
-        from ..tools.browser import browser_tool
+        from ..tools.browser import BrowserSession, browser_tool
         self.services.browser = session if session is not None else BrowserSession()
         self.scope.tools.add(browser_tool(self.services.browser))
 
@@ -696,6 +774,7 @@ class Agent:
                     workdir: Path | None = None) -> Agent:
         if tools is None:
             if exclude_tools:
+                from ..tools import ToolRegistry
                 tools = ToolRegistry().add(*(t for t in self.scope.tools.tools.values() if t.name not in exclude_tools))
             else:
                 tools = self.scope.tools
@@ -739,6 +818,8 @@ class Agent:
         順序照「多久變一次」由慢到快排，本機伺服器的 KV cache 靠前綴比對：
         固定的指令與環境 → 專案說明檔、Skill、記憶索引 → 額外上下文
         → 延遲載入工具目錄 → 權限模式（/mode 會改，所以放最尾端）。"""
+        from ..context.project import Block
+        from ..context.prompt import mode_blocks, static_system_blocks
         cfg, scope = self.config, self.scope
         blocks = static_system_blocks(scope.workdir, language=cfg.language)
         if self.services.project:
@@ -762,5 +843,6 @@ class Agent:
     def system_prompt_without_mode(self) -> str:
         """The system prompt minus the permission-mode blocks at its end. A background Summary stays valid across a
         mode switch, so the Sidecar compares this text, not the full prompt."""
+        from ..context.prompt import mode_blocks
         blocks = self.system_prompt_blocks()
         return "\n\n".join(text for _, text in blocks[:len(blocks) - len(mode_blocks(self.config.mode))])

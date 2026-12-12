@@ -586,6 +586,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                     return text_bg
 
                 in_background = True
+                prev_ask_user = child.scope.ask_user
                 child.scope.ask_user = None
                 try:
                     rec = runner.submit_nowait(
@@ -595,6 +596,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                         worktree_branch=wt.branch if wt is not None else "")
                 except TaskLimitError:
                     in_background = False
+                    child.scope.ask_user = prev_ask_user
                     return None
                 entry.background = True
                 entry.stop = lambda: runner.kill(rec.id)

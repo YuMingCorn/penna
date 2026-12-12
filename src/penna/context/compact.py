@@ -942,7 +942,7 @@ _TRUNCATION_BUDGETS = ((600, 300), (200, 120), (80, 60), (0, 0))
 _MUTATING_FILE_TOOLS = frozenset({"Write", "Edit", "DocumentWrite"})
 
 
-def _text_of(content: Any) -> str:
+def content_text(content: Any) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -991,7 +991,7 @@ def extract_structured_state(
     if not goal:
         for m in messages:
             if m.get("role") == "user":
-                excerpt = " ".join(_text_of(m.get("content")).split())[:300]
+                excerpt = " ".join(content_text(m.get("content")).split())[:300]
                 if excerpt:
                     goal = excerpt
                     break
@@ -1005,7 +1005,7 @@ def extract_structured_state(
     for i, m in enumerate(messages):
         if m.get("role") != "tool":
             continue
-        content = _text_of(m.get("content"))
+        content = content_text(m.get("content"))
         name, args = calls.get(i, ("", {}))
         if not name:
             continue

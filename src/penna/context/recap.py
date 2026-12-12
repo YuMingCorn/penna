@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..config.defaults import int_constant
+from .compact import content_text as _text
 
 # 讀完模型串流、回傳文字的函式（cli 層傳 runtime.events.stream_text 進來；context 層不往上 import runtime）
 ReadText = Callable[[AsyncIterator[Any]], Awaitable[str]]
@@ -42,14 +43,6 @@ class RecapFacts:
     next_task: str = ""
     last_reply: str = ""
     focus_hits: tuple[str, ...] = field(default=())
-
-
-def _text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
-    return ""
 
 
 def _one_line(text: str, limit: int) -> str:

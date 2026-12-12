@@ -4,6 +4,7 @@ import datetime as dt
 import json
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 from weakref import WeakKeyDictionary
@@ -34,10 +35,14 @@ def _message_estimates(session: Session) -> MessageTokenMemo:
     return memo
 
 
+@lru_cache(maxsize=16)
+def _system_prompt_tokens(sys_prompt: str) -> int:
+    return estimate_tokens([{"role": "system", "content": sys_prompt}])
+
+
 def context_estimate(agent: Agent) -> int:
     session = agent.scope.session
-    est = (estimate_tokens([{"role": "system", "content": agent.system_prompt()}])
-           + _message_estimates(session).total(session.messages))
+    est = _system_prompt_tokens(agent.system_prompt()) + _message_estimates(session).total(session.messages)
     reported = agent.scope.usage.last_prompt_tokens
     if reported:
         est = max(est, reported)

@@ -525,22 +525,6 @@ class ProjectContext:
         self.memories = merge_headers(self.memory_stores)
         return self.memories
 
-    def memory_stamp(self) -> tuple[tuple[str, int, int], ...]:
-        """每個記憶 store 內主題檔的（路徑, mtime_ns, 大小）快照，供 /context 與 /memory 檢查即時變動。"""
-        out: list[tuple[str, int, int]] = []
-        for store in self.memory_stores:
-            root = getattr(store, "root", None)
-            if root is None or not root.is_dir():
-                continue
-            for h in store.headers():
-                p = root / h.rel
-                try:
-                    st = p.stat()
-                except OSError:
-                    continue
-                out.append((str(p), st.st_mtime_ns, st.st_size))
-        return tuple(out)
-
     def memory_counts_by_scope(self) -> dict[str, int]:
         """即時掃描各記憶 store 的主題數（不經 merge_headers 跨層去重或合併截斷），並同步 self.memories。"""
         counts: dict[str, int] = {store.scope: len(store.headers()) for store in self.memory_stores}

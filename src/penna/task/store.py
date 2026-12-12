@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -80,6 +81,29 @@ VALID_TRANSITIONS: MappingProxyType[str, frozenset[str]] = MappingProxyType({
 
 class TaskError(ValueError):
     ...
+
+
+_TASK_ID_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_WINDOWS_RESERVED_STEMS = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+
+
+def is_valid_task_id(task_id: str) -> bool:
+    """Return True iff task_id matches the strict filesystem/git-safe allowlist."""
+    if not isinstance(task_id, str) or not _TASK_ID_RX.fullmatch(task_id):
+        return False
+    if ".." in task_id:
+        return False
+    return task_id.split(".", 1)[0].lower() not in _WINDOWS_RESERVED_STEMS
+
+
+def _check_task_id(task_id: str) -> str:
+    if not is_valid_task_id(task_id):
+        raise TaskError(f"不合法的任務 ID：{task_id!r}")
+    return task_id
 
 
 def check_status(status: str) -> None:
@@ -191,7 +215,8 @@ class TaskStore:
             yield
 
     def _path(self, task_id: str) -> Path:
-        return self.root / f"{task_id}.json"
+        tid = _check_task_id(task_id)
+        return self.root / f"{tid}.json"
 
     def _write(self, task: Task) -> None:
         now = time.time()
@@ -293,7 +318,7 @@ class TaskStore:
                remove_blocked_by: list[str] | None = None,
                metadata: dict[str, Any] | None = None) -> tuple[Task, str]:
         """回傳 (更新後的任務, 舊狀態)。metadata 依 merge_metadata 合併（值為 None 的鍵刪除）。"""
-        task_id = str(task_id).lstrip("#")
+        task_id = _check_task_id(str(task_id).lstrip("#"))
         patch = _metadata_arg(metadata)
         if status is not None:
             check_status(status)     # 不合法的 status 先擋，不必等鎖和讀檔
@@ -392,7 +417,7 @@ class TaskStore:
 
     def delete(self, task_id: str) -> Task:
         """刪除任務，並把其他任務 blockedBy 裡指向它的項目一併移除。"""
-        task_id = str(task_id).strip().lstrip("#")
+        task_id = _check_task_id(str(task_id).strip().lstrip("#"))
         with self._locked():
             gone = self._read(task_id)
             for o in self._all():
@@ -403,8 +428,9 @@ class TaskStore:
             return gone
 
     def get(self, task_id: str) -> Task:
+        tid = _check_task_id(str(task_id).lstrip("#"))
         with self._locked():
-            return self._read(task_id)
+            return self._read(tid)
 
     def list(self) -> list[Task]:
         with self._locked():

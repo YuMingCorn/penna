@@ -279,21 +279,25 @@ class JobsPanel:
         else:
             self.message = (WARN, f"中止背景作業 {job.job_id}？按 y 確認，按 n 或 Esc 取消")
 
-    def _execute_kill(self, job_id: str) -> None:
-        if self._kill_job is None:
-            return
+    def _run_job_action(self, action: Callable[[str], Any], job_id: str, *,
+                        error_prefix: str, ok_msg: str, fail_msg: str) -> None:
         try:
-            res = self._kill_job(job_id)
+            res = action(job_id)
         except Exception as exc:  # noqa: BLE001
-            self.message = (ERROR, f"中止 {job_id} 失敗：{exc}")
+            self.message = (ERROR, f"{error_prefix} {job_id} 失敗：{exc}")
             return
         if isinstance(res, tuple):
             ok, msg = bool(res[0]), str(res[1])
         else:
             ok = bool(res)
-            msg = f"已中止背景作業 {job_id}" if ok else f"無法中止 {job_id}（可能已結束）"
+            msg = ok_msg if ok else fail_msg
         self.refresh()
         self.message = (OK if ok else ERROR, msg)
+
+    def _execute_kill(self, job_id: str) -> None:
+        if self._kill_job is not None:
+            self._run_job_action(self._kill_job, job_id, error_prefix="中止",
+                                 ok_msg=f"已中止背景作業 {job_id}", fail_msg=f"無法中止 {job_id}（可能已結束）")
 
     def _execute_detach(self) -> None:
         job = self.selected_job()
@@ -312,18 +316,8 @@ class JobsPanel:
         if self._detach_monitor is None:
             self.message = (MUTED, "目前未提供解除監看的回呼")
             return
-        try:
-            res = self._detach_monitor(job.job_id)
-        except Exception as exc:  # noqa: BLE001
-            self.message = (ERROR, f"解除監看 {job.job_id} 失敗：{exc}")
-            return
-        if isinstance(res, tuple):
-            ok, msg = bool(res[0]), str(res[1])
-        else:
-            ok = bool(res)
-            msg = f"已解除掛載監看 {job.job_id}，原背景作業持續執行" if ok else f"無法解除監看 {job.job_id}"
-        self.refresh()
-        self.message = (OK if ok else ERROR, msg)
+        self._run_job_action(self._detach_monitor, job.job_id, error_prefix="解除監看",
+                             ok_msg=f"已解除掛載監看 {job.job_id}，原背景作業持續執行", fail_msg=f"無法解除監看 {job.job_id}")
 
     # ---- 畫面 ----
 

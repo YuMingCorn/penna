@@ -628,6 +628,7 @@ class FullScreen:
         self._agent_sel: str | None = None                          # 鍵盤選中的 agent 名稱；None＝焦點在輸入框
         self._agent_confirm_stop: str | None = None                 # 等待 y/n 確認中止的背景子代理名稱
         self._panel_cache: tuple[int, int, Fragments] = (-1, -1, [])   # (秒, 寬度, 片段)
+        self._task_cache: tuple[int, tuple[Any, ...], Fragments] | None = None
         self._status_drawn: Fragments | None = None
         self._last_write = -1e9
         self._last_frame = -1e9
@@ -942,15 +943,27 @@ class FullScreen:
         """任務清單（◼ ☐ ☒，最多 5 項）：spinner 下方、輸入框上方。Ctrl+T 收合；沒有任務就是空的。"""
         if self.task_fn is None or not self.show_tasks:
             return []
+        width = max(1, self.transcript.width)
         try:
-            lines = self.task_fn(max(1, self.transcript.width))
+            lines = self.task_fn(width)
         except (RuntimeError, ValueError, TypeError, OSError, AttributeError):
             return []
+        if not lines:
+            return []
+        key = tuple(
+            (line.plain, str(line.style), tuple((s.start, s.end, str(s.style)) for s in line.spans))
+            if hasattr(line, "plain") and hasattr(line, "spans") else str(line)
+            for line in lines
+        )
+        cached = self._task_cache
+        if cached is not None and cached[0] == width and cached[1] == key:
+            return cached[2]
         frags: Fragments = []
         for i, line in enumerate(lines):
             if i:
                 frags.append(("", "\n"))
             frags.extend(self._rich_fragments(line))
+        self._task_cache = (width, key, frags)
         return frags
 
     def _selectable(self) -> list[Any]:

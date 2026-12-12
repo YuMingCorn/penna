@@ -13,8 +13,8 @@ from ..permission.rules import parse_rule
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
 from .config import CONFIG_SPECS, activate_user_env_var, mask_api_key, mask_url_password, node_key_env_name, penna_home, project_dir, set_user_env_var
-from .user_file import (Baseline, builtin_defaults, constant_names, generated_slots, read_baseline, read_json, record_explicit,
-                        record_generated, setting_keys, slot_for_setting, slot_value, update_baseline)
+from .user_file import (builtin_defaults, constant_names, generated_slots, read_baseline, read_json, record_explicit,
+                        record_generated, setting_keys, slot_for_setting)
 
 Scope = Literal["user", "project", "local"]
 SCOPES: tuple[str, ...] = ("user", "project", "local")
@@ -710,28 +710,42 @@ def save_setting(key: str, value: Any, scope: Scope = "local", workdir: Path | N
     return _write_local_json(path, _mutate, after)
 
 
+def _reset_in_scope(path: Path, *, user_slot: tuple[str, Any] | None,
+                    mutate: Callable[[dict[str, Any]], bool]) -> bool:
+    if not path.is_file():
+        return False
+    changed = False
+
+    def _wrapped(data: dict[str, Any]) -> bool:
+        nonlocal changed
+        if user_slot is not None and user_slot[0] in generated_slots(data, read_baseline(path.parent)):
+            return False                    # 已經是 Penna 寫的內建預設值，沒有可還原的
+        changed = mutate(data)
+        return changed
+
+    after = (lambda: record_generated(path.parent, {user_slot[0]: user_slot[1]})) if user_slot is not None else None
+    return _write_local_json(path, _wrapped, after) and changed
+
+
 def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
                   home: Path | None = None) -> bool:
     if key not in CONFIG_SPECS:
         raise KeyError(key)
     path = settings_path_for_scope(scope, workdir if workdir is not None else Path.cwd(), home)
-    if not path.is_file():
-        return False
-    removed = False
     slot = slot_for_setting(key) if scope == "user" else None
     default = builtin_defaults()[slot.id] if slot is not None else None
 
-    def _pop(d: Any, names: tuple[str, ...]) -> None:
-        nonlocal removed
-        if isinstance(d, dict):
-            for name in names:
-                if name in d:
-                    del d[name]
-                    removed = True
-
     def _mutate(data: dict[str, Any]) -> bool:
-        if slot is not None and slot.id in generated_slots(data, read_baseline(path.parent)):
-            return False                    # 已經是 Penna 寫的內建預設值，沒有可還原的
+        removed = False
+
+        def _pop(d: Any, names: tuple[str, ...]) -> None:
+            nonlocal removed
+            if isinstance(d, dict):
+                for name in names:
+                    if name in d:
+                        del d[name]
+                        removed = True
+
         if key in _MODEL_BLOCK_KEYS:
             if key == "model" and isinstance(data.get("model"), str):
                 _pop(data, ("model",))
@@ -741,23 +755,16 @@ def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
                     _pop(data, _MODEL_BLOCK_KEYS[key])
             if data.get("model") == {}:
                 del data["model"]
-            _pop(data.get("config"), (key,))            # 手寫在 config 區塊的同名鍵啟動時也會生效
-            if data.get("config") == {}:
-                del data["config"]
         elif key == "permission_mode":
             _pop(data.get("permissions"), ("defaultMode",))
-            _pop(data.get("config"), (key,))            # 手寫在 config 區塊的 permission_mode 也會生效
-            if data.get("config") == {}:
-                del data["config"]
-        else:
-            _pop(data.get("config"), (key,))
-            if data.get("config") == {}:
-                del data["config"]
+        _pop(data.get("config"), (key,))            # 手寫在 config 區塊的同名鍵啟動時也會生效
+        if data.get("config") == {}:
+            del data["config"]
         if slot is not None and removed:    # User 檔要保持完整：寫回內建預設值，再標成自動產生
             _dict_block(data, slot.block)[slot.name] = default
         return removed
-    after = (lambda: record_generated(path.parent, {slot.id: default})) if slot is not None else None
-    return _write_local_json(path, _mutate, after) and removed
+
+    return _reset_in_scope(path, user_slot=(slot.id, default) if slot is not None else None, mutate=_mutate)
 
 
 def save_constant(name: str, value: Any, scope: Scope = "local", workdir: Path | None = None,
@@ -786,27 +793,18 @@ def reset_constant(name: str, scope: Scope = "local", workdir: Path | None = Non
     if spec is None:
         raise KeyError(name)
     path = path or settings_path_for_scope(scope, workdir if workdir is not None else Path.cwd(), home)
-    if not path.is_file():
-        return False
-    slot_id = f"constants.{name}"
-    removed = False
 
     def _mutate(data: dict[str, Any]) -> bool:
-        nonlocal removed
         block = data.get("constants")
+        if not isinstance(block, dict) or name not in block:
+            return False
         if scope == "user":
-            if slot_id in generated_slots(data, read_baseline(path.parent)):
-                return False                # 已經是 Penna 寫的內建預設值
-            if not isinstance(block, dict) or name not in block:
-                return False
             block[name] = spec.default
         else:
-            if not isinstance(block, dict) or name not in block:
-                return False
             del block[name]
             if not block:
                 del data["constants"]
-        removed = True
         return True
-    after = (lambda: record_generated(path.parent, {slot_id: spec.default})) if scope == "user" else None
-    return _write_local_json(path, _mutate, after) and removed
+
+    user_slot = (f"constants.{name}", spec.default) if scope == "user" else None
+    return _reset_in_scope(path, user_slot=user_slot, mutate=_mutate)

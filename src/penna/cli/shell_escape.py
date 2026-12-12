@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
@@ -60,8 +61,11 @@ def _scrub(text: str, known_secrets: Iterable[str] = ()) -> str:
     return redact_secrets(masked, known_secrets)
 
 
+_SHELL_TAG_RX = re.compile(r"<(/?)(user-shell-command)", re.IGNORECASE)
+
+
 def _escape_tag(text: str) -> str:
-    return text.replace("</user-shell-command", "<\\/user-shell-command")
+    return _SHELL_TAG_RX.sub(r"<\\\1\2", text)
 
 
 def _trim_body(body: str, room: int) -> str:
@@ -108,8 +112,13 @@ def format_user_shell_context(
 
     room = limit - len(header) - 1 - len(trunc_suffix) - len(footer)
     if room < 0:
-        cmd_room = max(16, len(masked_cmd) + room)
-        masked_cmd = masked_cmd[: max(1, cmd_room - 1)] + "…"
+        avail_for_cmd = limit - (len(header) - len(masked_cmd)) - 1 - len("(truncated)") - len(footer)
+        if avail_for_cmd <= 0:
+            masked_cmd = ""
+        elif avail_for_cmd == 1:
+            masked_cmd = "…"
+        elif avail_for_cmd < len(masked_cmd):
+            masked_cmd = masked_cmd[: avail_for_cmd - 1] + "…"
         header_lines[1] = f"$ {masked_cmd}"
         header = "\n".join(header_lines)
         room = max(0, limit - len(header) - 1 - len(trunc_suffix) - len(footer))
@@ -117,7 +126,10 @@ def format_user_shell_context(
     if len(body) > room:
         body = _trim_body(body, room)
     body_part = f"{body}{trunc_suffix}" if body else "(truncated)"
-    return f"{header}\n{body_part}{footer}"
+    result = f"{header}\n{body_part}{footer}"
+    if len(result) > limit:
+        return result[:limit]
+    return result
 
 
 def _cmd_summary(masked_cmd: str) -> str:

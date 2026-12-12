@@ -937,6 +937,11 @@ class ModelPool:
         retries = 0
         node_name = chain[0]
         while True:
+            if node_name not in self.models:
+                live = [n for n in chain if n in self.models and n not in tried]
+                if not live:
+                    raise NoModelConfiguredError(role=role)
+                node_name = live[0]
             tried.append(node_name)
             model = self.models[node_name]
             br = self.breaker(node_name)
@@ -973,7 +978,7 @@ class ModelPool:
                     for n in say(f"節點 {node_name} 連續 {int_constant("MODEL_BREAKER_FAILURES")} 次連線失敗，暫停使用 {float_constant("MODEL_BREAKER_COOLDOWN_S"):.0f} 秒"
                                  "（之後會試探一次）"):
                         yield n
-                untried = [n for n in chain if n not in tried]
+                untried = [n for n in chain if n in self.models and n not in tried]
                 if not emitted and untried:
                     for n in say(f"節點 {node_name} 連線異常，自動切換至備援節點 {untried[0]}"):
                         yield n
@@ -989,7 +994,15 @@ class ModelPool:
                 if retries >= self.stream_retries:
                     raise
                 retries += 1
-                nxt = untried[0] if untried else chain[(chain.index(node_name) + 1) % len(chain)]
+                live_chain = [n for n in chain if n in self.models]
+                if not live_chain:
+                    raise NoModelConfiguredError(role=role)
+                if untried:
+                    nxt = untried[0]
+                elif node_name in live_chain:
+                    nxt = live_chain[(live_chain.index(node_name) + 1) % len(live_chain)]
+                else:
+                    nxt = live_chain[0]
                 delay = float_constant("MODEL_RETRY_BACKOFF_S") * 2 ** (retries - 1)
                 if retry_cb is not None:
                     retry_cb(RetryStatus(

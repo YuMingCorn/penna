@@ -3,9 +3,12 @@ from __future__ import annotations
 import ast
 import os
 import re
+import stat
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 from .base import Tool, ToolContext, _async, _rel, obj, resolve_path
 from .documents import MAX_TEXT_FILE_BYTES
@@ -123,76 +126,63 @@ _JS_METHOD_RE = re.compile(
 )
 
 
-def _extract_js_ts_symbols(text: str) -> list[Symbol]:
-    symbols: list[Symbol] = []
-    current_class: tuple[str, int] | None = None
-
+def _iter_code_lines(text: str, comments: tuple[str, ...]) -> Iterator[tuple[int, str, str, int]]:
     for lineno, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
-        if not stripped or stripped.startswith(("//", "/*", "*")):
+        if not stripped or stripped.startswith(comments):
             continue
+        yield lineno, line, stripped, len(line) - len(line.lstrip(" \t"))
 
-        indent_len = len(line) - len(line.lstrip(" \t"))
-        if current_class is not None and indent_len <= current_class[1] and not stripped.startswith("}"):
-            current_class = None
 
-        m = _JS_CLASS_RE.match(line)
-        if m:
-            name = m.group("name")
-            rest = m.group("rest").strip()
-            sig = f"class {name}" + (f" {rest}" if rest else "")
-            symbols.append(Symbol(kind="class", name=name, line=lineno, signature=sig))
-            current_class = (name, indent_len)
-            continue
+def _fn_sig(prefix: str, name: str, args: str, ret: str) -> str:
+    ret_s = ret.strip()
+    return f"{prefix}{name}({args.strip()})" + (f" {ret_s}" if ret_s else "")
 
-        m = _JS_IFACE_RE.match(line)
-        if m:
-            kind = m.group("kind")
-            name = m.group("name")
-            rest = m.group("rest").strip()
-            sig = f"{kind} {name}" + (f" {rest}" if rest else "")
-            symbols.append(Symbol(kind=kind, name=name, line=lineno, signature=sig))
-            continue
 
-        m = _JS_FUNC_RE.match(line)
-        if m:
-            name = m.group("name")
-            async_kw = "async " if m.group("async") else ""
-            args = m.group("args").strip()
-            ret = (m.group("ret") or "").strip()
-            sig = f"{async_kw}function {name}({args})" + (f" {ret}" if ret else "")
-            symbols.append(Symbol(kind="function", name=name, line=lineno, signature=sig))
-            continue
-
-        m = _JS_ARROW_RE.match(line)
-        if m:
-            name = m.group("name")
-            async_kw = "async " if m.group("async") else ""
-            args = m.group("args").strip()
-            ret = (m.group("ret") or "").strip()
-            sig = f"{async_kw}{name}({args})" + (f" {ret}" if ret else "")
-            symbols.append(Symbol(kind="function", name=name, line=lineno, signature=sig))
-            continue
-
-        if current_class is not None:
-            m = _JS_METHOD_RE.match(line)
-            if m and m.group("name") not in _JS_CONTROL_WORDS:
-                name = m.group("name")
-                args = m.group("args").strip()
-                ret = (m.group("ret") or "").strip()
-                sig = f"{name}({args})" + (f" {ret}" if ret else "")
-                symbols.append(Symbol(
-                    kind="method",
-                    name=name,
-                    line=lineno,
-                    signature=sig,
-                    parent=current_class[0],
-                ))
-
-        if current_class is not None and stripped == "}" and indent_len <= current_class[1]:
-            current_class = None
-
+def _scan_scoped(
+    text: str,
+    comments: tuple[str, ...],
+    on_line: Callable[[int, str, str, int, list[Symbol], tuple[str, int] | None], tuple[str, int] | None],
+    *,
+    close_on_dedent: bool = False,
+) -> list[Symbol]:
+    symbols: list[Symbol] = []
+    scope: tuple[str, int] | None = None
+    for lineno, line, stripped, indent_len in _iter_code_lines(text, comments):
+        if close_on_dedent and scope is not None and indent_len <= scope[1] and not stripped.startswith("}"):
+            scope = None
+        scope = on_line(lineno, line, stripped, indent_len, symbols, scope)
+        if scope is not None and stripped == "}" and indent_len <= scope[1]:
+            scope = None
     return symbols
+
+
+def _extract_js_ts_symbols(text: str) -> list[Symbol]:
+    def on_line(
+        lineno: int, line: str, _stripped: str, indent_len: int,
+        symbols: list[Symbol], scope: tuple[str, int] | None,
+    ) -> tuple[str, int] | None:
+        if (m := _JS_CLASS_RE.match(line)):
+            name, rest = m.group("name"), m.group("rest").strip()
+            symbols.append(Symbol("class", name, lineno, f"class {name}" + (f" {rest}" if rest else "")))
+            return (name, indent_len)
+        if (m := _JS_IFACE_RE.match(line)):
+            kind, name, rest = m.group("kind"), m.group("name"), m.group("rest").strip()
+            symbols.append(Symbol(kind, name, lineno, f"{kind} {name}" + (f" {rest}" if rest else "")))
+            return scope
+        for rx, kw in ((_JS_FUNC_RE, "function "), (_JS_ARROW_RE, "")):
+            if (m := rx.match(line)):
+                prefix = ("async " if m.group("async") else "") + kw
+                symbols.append(Symbol("function", m.group("name"), lineno,
+                                      _fn_sig(prefix, m.group("name"), m.group("args"), m.group("ret") or "")))
+                return scope
+        if scope is not None and (m := _JS_METHOD_RE.match(line)) and m.group("name") not in _JS_CONTROL_WORDS:
+            name = m.group("name")
+            symbols.append(Symbol("method", name, lineno,
+                                  _fn_sig("", name, m.group("args"), m.group("ret") or ""), parent=scope[0]))
+        return scope
+
+    return _scan_scoped(text, ("//", "/*", "*"), on_line, close_on_dedent=True)
 
 
 _GO_FUNC_RE = re.compile(
@@ -241,59 +231,72 @@ _RS_FN_RE = re.compile(
 
 
 def _extract_rust_symbols(text: str) -> list[Symbol]:
-    symbols: list[Symbol] = []
-    current_impl: str = ""
-    for lineno, line in enumerate(text.splitlines(), 1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("//"):
-            continue
-        m = _RS_TYPE_RE.match(line)
-        if m:
+    def on_line(
+        lineno: int, line: str, _stripped: str, indent_len: int,
+        symbols: list[Symbol], scope: tuple[str, int] | None,
+    ) -> tuple[str, int] | None:
+        if (m := _RS_TYPE_RE.match(line)):
             kind, name = m.group("kind"), m.group("name")
-            symbols.append(Symbol(kind=kind, name=name, line=lineno, signature=f"{kind} {name}"))
-            continue
-        m = _RS_IMPL_RE.match(line)
-        if m:
-            current_impl = m.group("name")
-            continue
-        m = _RS_FN_RE.match(line)
-        if m:
-            indent = len(m.group("indent"))
-            async_kw = "async " if m.group("async") else ""
+            symbols.append(Symbol(kind, name, lineno, f"{kind} {name}"))
+            return scope
+        if (m := _RS_IMPL_RE.match(line)):
+            return (m.group("name"), 0)
+        if (m := _RS_FN_RE.match(line)):
+            prefix = ("async " if m.group("async") else "") + "fn "
             name = m.group("name")
-            args = m.group("args").strip()
-            ret = m.group("ret").strip()
-            sig = f"{async_kw}fn {name}({args})" + (f" {ret}" if ret else "")
-            if indent > 0 and current_impl:
-                symbols.append(Symbol(kind="method", name=name, line=lineno, signature=sig, parent=current_impl))
-            else:
-                current_impl = ""
-                symbols.append(Symbol(kind="function", name=name, line=lineno, signature=sig))
-            continue
-        if stripped == "}" and not line.startswith((" ", "\t")):
-            current_impl = ""
-    return symbols
+            sig = _fn_sig(prefix, name, m.group("args"), m.group("ret"))
+            if indent_len > 0 and scope is not None:
+                symbols.append(Symbol("method", name, lineno, sig, parent=scope[0]))
+                return scope
+            symbols.append(Symbol("function", name, lineno, sig))
+            return None
+        return scope
+
+    return _scan_scoped(text, ("//",), on_line)
+
+
+_SYMBOL_CACHE_MAX = 512
+_SYMBOL_CACHE: OrderedDict[tuple[str, int, int], tuple[Symbol, ...]] = OrderedDict()
+_SYMBOL_CACHE_LOCK = threading.Lock()
 
 
 def extract_symbols(path: Path) -> list[Symbol]:
     p = Path(path)
     ext = p.suffix.lower()
-    if ext not in SUPPORTED_EXTS or not p.is_file():
+    if ext not in SUPPORTED_EXTS:
         return []
     try:
-        if os.path.getsize(p) > MAX_TEXT_FILE_BYTES:
-            return []
+        st = os.stat(p)
+    except OSError:
+        return []
+    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_TEXT_FILE_BYTES:
+        return []
+    cache_key = (str(p), st.st_mtime_ns, st.st_size)
+    with _SYMBOL_CACHE_LOCK:
+        cached = _SYMBOL_CACHE.get(cache_key)
+        if cached is not None:
+            _SYMBOL_CACHE.move_to_end(cache_key)
+            return list(cached)
+    try:
         text = p.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
 
     if ext == ".py":
-        return _extract_python_symbols(text)
-    if ext in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"):
-        return _extract_js_ts_symbols(text)
-    if ext == ".go":
-        return _extract_go_symbols(text)
-    return _extract_rust_symbols(text)
+        syms = _extract_python_symbols(text)
+    elif ext in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"):
+        syms = _extract_js_ts_symbols(text)
+    elif ext == ".go":
+        syms = _extract_go_symbols(text)
+    else:
+        syms = _extract_rust_symbols(text)
+
+    with _SYMBOL_CACHE_LOCK:
+        _SYMBOL_CACHE[cache_key] = tuple(syms)
+        _SYMBOL_CACHE.move_to_end(cache_key)
+        while len(_SYMBOL_CACHE) > _SYMBOL_CACHE_MAX:
+            _SYMBOL_CACHE.popitem(last=False)
+    return syms
 
 
 def format_symbols(symbols: list[Symbol]) -> str:
@@ -321,9 +324,14 @@ def _walk_source_files(base: Path, denied: Callable[[Path], bool] | None = None)
     found: list[Path] = []
     for root, dirs, files in os.walk(base):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-        for fname in sorted(files):
-            fp = Path(root) / fname
-            if fp.suffix.lower() in SUPPORTED_EXTS and not (denied and denied(Path(os.path.realpath(fp)))):
+        matched = [fname for fname in files if os.path.splitext(fname)[1].lower() in SUPPORTED_EXTS]
+        if not matched:
+            continue
+        matched.sort()
+        root_path = Path(root)
+        for fname in matched:
+            fp = root_path / fname
+            if denied is None or not denied(Path(os.path.realpath(fp))):
                 found.append(fp)
     return found
 

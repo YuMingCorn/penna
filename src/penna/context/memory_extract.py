@@ -48,6 +48,11 @@ PENDING_USER_CANDIDATES_FILE = ".pending-user-memories.json"
 _FENCE_RX = re.compile(r"```(?:json)?\s*(.*?)```", re.S)
 _SAFE_FILE_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\.md$")
 _RESERVED_NAMES = frozenset({INDEX_NAME.lower(), INDEX_LOCK_NAME.lower(), HASH_MANIFEST_NAME.lower()})
+_WINDOWS_RESERVED_STEMS = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
 
 EXTRACTION_SYSTEM_PROMPT = (
     "You extract durable, reusable memories from an agent session transcript. "
@@ -136,6 +141,10 @@ def sanitize_topic_filename(raw: str) -> str:
     if not cleaned or cleaned.lower() in _RESERVED_NAMES:
         return ""
     if not _SAFE_FILE_RX.fullmatch(cleaned):
+        return ""
+    stem_before_dot = cleaned.split(".", 1)[0].lower()
+    full_stem = cleaned[:-3].lower()
+    if stem_before_dot in _WINDOWS_RESERVED_STEMS or full_stem in _WINDOWS_RESERVED_STEMS:
         return ""
     return cleaned
 
@@ -345,8 +354,10 @@ class MemoryExtractor:
     _notices: list[str] = field(default_factory=list, repr=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _in_flight: asyncio.Task[ExtractionResult] | None = field(default=None, repr=False)
+    _generation: int = field(default=0, repr=False)
 
     def reset(self, message_count: int = 0) -> None:
+        self._generation += 1
         self.watermark = max(0, int(message_count))
         self._notices.clear()
 
@@ -385,6 +396,7 @@ class MemoryExtractor:
             return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason="no_project_store")
         if total < self.watermark:
             # Session was compacted or replaced; clamp watermark safely without crashing.
+            self._generation += 1
             self.watermark = 0
         if not self.should_extract(total, boundary):
             return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason="below_watermark")
@@ -393,16 +405,21 @@ class MemoryExtractor:
             return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason="no_model")
 
         async with self._lock:
+            if len(messages) < self.watermark:
+                self._generation += 1
+                self.watermark = 0
             start = self.watermark
             end = len(messages)
+            gen_before = self._generation
             if not self.should_extract(end, boundary):
                 return ExtractionResult(boundary, start, start, skipped_reason="below_watermark")
             transcript_slice = list(messages[start:end])
             prompt_messages = build_extraction_messages(transcript_slice, existing_headers)
             if not any(m.get("role") == "user" and "<transcript>\n\n</transcript>" not in str(m.get("content", ""))
                        for m in prompt_messages):
-                self.watermark = end
-                return ExtractionResult(boundary, start, end, skipped_reason="empty_transcript")
+                if self._generation == gen_before:
+                    self.watermark = max(self.watermark, end)
+                return ExtractionResult(boundary, start, self.watermark, skipped_reason="empty_transcript")
             # Snapshot existing project topic SHA-256 digests BEFORE the async LLM call
             # so any concurrent edit while the model runs is detected as a conflict (ADR 0007).
             pre_hashes: dict[str, str] = {}
@@ -455,7 +472,9 @@ class MemoryExtractor:
                 if user_store is not None:
                     persist_pending_user_candidates(user_store, user_cands)
 
-            self.watermark = end
+            if self._generation == gen_before:
+                self.watermark = max(self.watermark, end)
+            watermark_after = self.watermark
             notice_parts: list[str] = []
             if written:
                 notice_parts.append(f"Background memory extraction updated project memory: {', '.join(written)}")
@@ -468,7 +487,7 @@ class MemoryExtractor:
             return ExtractionResult(
                 boundary=boundary,
                 watermark_before=start,
-                watermark_after=end,
+                watermark_after=watermark_after,
                 written_project=tuple(written),
                 skipped_conflicts=tuple(conflicts),
                 pending_user=tuple(user_cands),
@@ -487,6 +506,7 @@ class MemoryExtractor:
     ) -> asyncio.Task[ExtractionResult] | None:
         """Schedule a non-blocking background extraction task if none is currently in flight."""
         if len(messages) < self.watermark:
+            self._generation += 1
             self.watermark = 0
         if not self.should_extract(len(messages), boundary):
             return None

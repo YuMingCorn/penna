@@ -338,6 +338,33 @@ class Stop:
 TurnDecision = NextTurn | Stop
 
 
+class _StreamingToolCallState(ToolCallState):
+    """ToolCallState subclass that buffers ToolCallArgsDelta chunks in O(1) and joins lazily on .raw_args access."""
+
+    def __init__(self, id: str, name: str, raw_args: str = "", *, extra_content: dict[str, Any] | None = None,
+                 index: int = -1) -> None:
+        self._raw_args_parts: list[str] = []
+        self._raw_args_cache: str = ""
+        super().__init__(id=id, name=name, raw_args=raw_args, extra_content=extra_content, index=index)
+
+    def append_args(self, chunk: str) -> None:
+        if chunk:
+            self._raw_args_parts.append(chunk)
+
+    @property
+    def raw_args(self) -> str:
+        parts = self._raw_args_parts
+        if parts:
+            self._raw_args_cache = (self._raw_args_cache + "".join(parts)) if self._raw_args_cache else "".join(parts)
+            parts.clear()
+        return self._raw_args_cache
+
+    @raw_args.setter
+    def raw_args(self, value: str) -> None:
+        self._raw_args_parts.clear()
+        self._raw_args_cache = value
+
+
 @dataclass(eq=False)
 class ModelTurn:
     index: int
@@ -615,23 +642,20 @@ class TurnRunner:
                         except StopAsyncIteration:
                             q.put_nowait(_STREAM_END)
                             return
-                        q.put_nowait(_StreamItem(e))
+                        q.put_nowait(_StreamItem(e) if isinstance(e, ev.ModelRetry) else e)
             except BaseException as exc:
                 q.put_nowait(_StreamFailed(exc))
                 if not isinstance(exc, Exception):
                     raise
 
         pumper = asyncio.ensure_future(pump())
-        getter: asyncio.Future[Any] | None = None
         try:
             while True:
                 if q.empty():
                     if not asked:
                         want.set()
                         asked = True
-                    getter = asyncio.ensure_future(q.get())
-                    item = await getter
-                    getter = None
+                    item = await q.get()
                 else:
                     item = q.get_nowait()
                 if isinstance(item, ev.ModelRetry):
@@ -642,12 +666,11 @@ class TurnRunner:
                     return
                 if isinstance(item, _StreamFailed):
                     raise item.error
-                yield item.event
+                yield item.event if isinstance(item, _StreamItem) else item
         finally:
-            leftovers = [t for t in (pumper, getter) if t is not None and not t.done()]
-            for t in leftovers:
-                t.cancel()
-            await settle(leftovers)
+            if not pumper.done():
+                pumper.cancel()
+            await settle([pumper])
             aclose = getattr(stream, "aclose", None)
             if aclose is not None:
                 try:
@@ -742,10 +765,15 @@ class TurnRunner:
                 if k < e.index:
                     c = turn.calls[k]
                     turn.executor.maybe_launch(k, c.id, c.name, c.raw_args)
-            turn.calls[e.index] = ToolCallState(e.id, e.name, "", extra_content=e.extra_content, index=e.index)
+            turn.calls[e.index] = _StreamingToolCallState(e.id, e.name, "", extra_content=e.extra_content,
+                                                          index=e.index)
         elif isinstance(e, ev.ToolCallArgsDelta):
             if e.index in turn.calls:
-                turn.calls[e.index].raw_args += e.text
+                call = turn.calls[e.index]
+                if isinstance(call, _StreamingToolCallState):
+                    call.append_args(e.text)
+                else:
+                    call.raw_args += e.text
         elif isinstance(e, ev.StreamDone):
             if e.finish_reason == REPETITION_ABORT:
                 turn.abort = e

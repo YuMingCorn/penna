@@ -68,10 +68,6 @@ class TrustDecision:
     def restricted(self) -> bool:
         return self.trust is Trust.RESTRICTED
 
-    @property
-    def granted(self) -> bool:
-        return self.trust in (Trust.REMEMBERED, Trust.SESSION)
-
 
 def _resolved_key(path: Path) -> str:
     return os.path.normcase(str(path.resolve()))

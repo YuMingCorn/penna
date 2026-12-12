@@ -16,7 +16,6 @@ thought signature（Gemini 3 以後）：模型回的第一個 functionCall part
 """
 from __future__ import annotations
 
-import copy
 import json
 import re
 import uuid
@@ -28,7 +27,7 @@ import httpx
 from ...runtime.events import Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart
 from ..client import ModelHTTPError, _sse_chunks, repair_tool_json, safe_token_count, usage_event
 from ..sampling import Sampling
-from .base import ProviderModel, content_text, system_text
+from .base import ProviderModel, content_text, image_url_of, merge_dict, parse_data_url, system_text
 
 GEMINI3_EFFORT_LEVELS: tuple[str, ...] = ("minimal", "low", "medium", "high")
 GEMINI25_EFFORT_BUDGETS: dict[str, int] = {"none": 0, "low": 2048, "medium": 8192, "high": 24576}
@@ -40,7 +39,6 @@ GENERATED_ID_PREFIX = "gm_call_"
 _WINDOW = 1_048_576          # gemini-4-hydrogen、gemini-4-carbon、gemini-3.8-flash 的文件值
 _UNKNOWN_WINDOW = 128_000    # 不是 gemini-* 的名稱（例如 gemma）：沒有文件可查，取保守值
 _VERSION_RX = re.compile(r"gemini-(\d+)(?:\.(\d+))?")
-_DATA_URL_RX = re.compile(r"^data:([^;,]+);base64,(.*)$", re.S)
 # 文件列出的圖片格式（另有 heic/heif，但 Penna 不會產生）；其他格式（gif、bmp）送了整個請求會被拒，改成一行文字
 _IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/heic", "image/heif"})
 # 這些完成原因是正常結束（或只是被截斷）；其餘一律當錯誤丟出
@@ -100,26 +98,6 @@ def _uses_thinking_level(model: str) -> bool:
     return m is None or int(m[1]) >= 3
 
 
-def _without_none(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {k: _without_none(v) for k, v in value.items() if v is not None}
-    if isinstance(value, list):
-        return [_without_none(v) for v in value]
-    return copy.deepcopy(value)
-
-
-def _merge(base: dict[str, Any], extra: Mapping[str, Any]) -> None:
-    """把 extra 合進 base：兩邊都是物件就逐鍵合併（所以 extra_body 能只改 thinkingConfig 的一個欄位）；
-    值是 None 代表移除這個鍵（用來關掉預設的 includeThoughts），新加進來的物件裡的 None 也不送。"""
-    for key, value in extra.items():
-        if value is None:
-            base.pop(key, None)
-        elif isinstance(value, Mapping) and isinstance(base.get(key), dict):
-            _merge(base[key], value)
-        else:
-            base[key] = _without_none(value)
-
-
 def _args_object(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
@@ -155,14 +133,13 @@ def _user_parts(content: Any) -> list[dict[str, Any]]:
 
 def _image_part(p: Mapping[str, Any]) -> dict[str, Any] | None:
     """OpenAI 的 image_url part → Gemini 的 inlineData；不支援的格式或非 data URL 換成一行文字。"""
-    image = p.get("image_url")
-    url = str((image.get("url") if isinstance(image, dict) else image) or "")
-    m = _DATA_URL_RX.match(url)
-    if m:
-        media = m[1].strip().lower().replace("image/jpg", "image/jpeg")
+    url = image_url_of(p)
+    parsed = parse_data_url(url)
+    if parsed is not None:
+        media, data = parsed
         if media not in _IMAGE_TYPES:
             return {"text": f"[image omitted: unsupported type {media}]"}
-        return {"inlineData": {"mimeType": media, "data": m[2]}}
+        return {"inlineData": {"mimeType": media, "data": data}}
     return {"text": f"[圖片：{url}]"} if url else None
 
 
@@ -252,7 +229,7 @@ class GeminiModel(ProviderModel):
             body["tools"] = [{"functionDeclarations": declarations}]
         body["generationConfig"] = self._generation_config(sampling)
         if sampling.extra_body:
-            _merge(body, sampling.extra_body)
+            body = merge_dict(body, sampling.extra_body, drop_none=True, strip_none=True)
         return body
 
     def _generation_config(self, s: Sampling) -> dict[str, Any]:

@@ -54,13 +54,3 @@ class BootstrapState:
             obs.lifecycle(name, phase="startup", elapsed_ms=round((at - first) * 1000, 3))
         self.flushed = len(self.marks)
         return len(pending)
-
-    def write_exit_log(self, obs: Any, exit_code: int, exc: BaseException | None = None) -> Any:
-        """對話還沒建立就結束（啟動失敗）時，把啟動紀錄、錯誤與結束寫進 obs（例如 ObservabilityLog(path=...)）。
-        本模組只能匯入標準函式庫，所以由呼叫端建立 obs。"""
-        self.flush_to(obs)
-        obs.lifecycle("shutdown_start", status="error" if exc else "ok")
-        if exc is not None:
-            obs.error(exc, component="cli", operation="startup", fatal=True)
-        obs.lifecycle("shutdown_complete", status="error" if exit_code else "ok", exit_code=exit_code)
-        return obs

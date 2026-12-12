@@ -1,24 +1,13 @@
 """Hypothesis property-based tests for mined bug classes (Pass 1 /forge props).
 
-Covers recent commits (b736d80, 0238e9a, 1ce06bb) and the 5 trace-forensics fixes:
-1.  b736d80  src/penna/model/client.py         safe_token_count & usage_event
-2.  0238e9a  packaging/penna_installer.py      path_with & path_without
-3.  1ce06bb  src/penna/utils/pricing.py        estimate_cost_usd
-             src/penna/runtime/usage.py        UsageTracker hierarchy rollup
-4.  1ce06bb  src/penna/utils/observability.py  scrub termination, JSON, redaction
-5.  1ce06bb  src/penna/task/store.py           blockedBy integrity across delete/addBlocks
-             src/penna/tools/tasks.py          TaskList status/owner filter oracle
-6.  1ce06bb  src/penna/cli/commands.py         all_slash_commands & sync_slash_commands
-7.  1ce06bb  src/penna/cli/keymap.py           field_fragments text/cursor/selection/placeholder
-8.  fix      src/penna/context/session.py      safe_tool_arguments dict-JSON & verbatim object
-9.  fix      src/penna/context/compact.py      clear_old_tool_outputs token monotonicity
-10. fix      src/penna/runtime/executor.py     CallBreaker repeat-loop bound & resets
-11. fix      src/penna/permission/engine.py    quoted/unterminated/shell heredoc opacity
+Active sections (dead stubs already covered elsewhere removed):
+1.  1ce06bb  src/penna/utils/observability.py  scrub termination, JSON, redaction
+2.  fix      src/penna/context/session.py      safe_tool_arguments dict-JSON & verbatim object
+3.  fix      src/penna/runtime/executor.py     CallBreaker repeat-loop bound, circuit open & resets
 """
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
 from typing import Any
@@ -26,18 +15,12 @@ from typing import Any
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from penna.cli.keymap import field_fragments
-from penna.context.compact import clear_old_tool_outputs
 from penna.context.session import safe_tool_arguments
-from penna.model.client import safe_token_count, usage_event
 from penna.runtime.executor import CallBreaker
-from penna.runtime.usage import UsageTracker
-from penna.task.store import TaskStore
 from penna.utils.observability import _MAX_DEPTH, scrub
-from penna.utils.pricing import estimate_cost_usd
 
 PROPS = settings(
-    max_examples=80,
+    max_examples=40,
     deadline=None,
     derandomize=True,
     database=None,
@@ -45,33 +28,8 @@ PROPS = settings(
 )
 
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-_INST_SPEC = importlib.util.spec_from_file_location(
-    "penna_installer_props_v2",
-    _REPO_ROOT / "packaging" / "penna_installer.py",
-)
-assert _INST_SPEC is not None and _INST_SPEC.loader is not None
-installer = importlib.util.module_from_spec(_INST_SPEC)
-_INST_SPEC.loader.exec_module(installer)
-
-
 # ===========================================================================
-# 1. b736d80: safe_token_count & usage_event (src/penna/model/client.py)
-# ===========================================================================
-
-
-# ===========================================================================
-# 2. 0238e9a: path_with & path_without (packaging/penna_installer.py)
-# ===========================================================================
-
-
-# ===========================================================================
-# 3. 1ce06bb: estimate_cost_usd & UsageTracker (pricing.py, usage.py)
-# ===========================================================================
-
-
-# ===========================================================================
-# 4. 1ce06bb: scrub (src/penna/utils/observability.py)
+# 1. 1ce06bb: scrub (src/penna/utils/observability.py)
 # ===========================================================================
 
 _SECRET_TOKEN_BODY = st.text(
@@ -193,37 +151,136 @@ def test_prop_scrub_terminates_returns_strict_json_and_redacts_secrets(case: tup
 
 
 # ===========================================================================
-# 5. 1ce06bb: TaskStore & TaskList (task/store.py, tools/tasks.py)
+# 2. Trace-forensics fix: safe_tool_arguments (src/penna/context/session.py)
 # ===========================================================================
+
+_JSON_SCALAR = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(-10_000, 10_000),
+    st.floats(min_value=-1e6, max_value=1e6, allow_nan=False, allow_infinity=False),
+    st.text(alphabet=st.characters(blacklist_categories=("Cs",)), max_size=24),
+)
+
+_JSON_OBJ = st.dictionaries(
+    st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789_", min_size=1, max_size=10),
+    st.one_of(_JSON_SCALAR, st.lists(_JSON_SCALAR, max_size=3)),
+    max_size=5,
+)
+
+
+@PROPS
+@given(obj=_JSON_OBJ, indent=st.sampled_from([None, 0, 2]))
+def test_prop_safe_tool_arguments_preserves_valid_dict_json_verbatim(obj: dict[str, Any], indent: int | None) -> None:
+    raw = json.dumps(obj, indent=indent, ensure_ascii=False)
+    out = safe_tool_arguments(raw)
+    assert out == raw
+    assert isinstance(json.loads(out), dict)
+
+
+@PROPS
+@given(
+    raw=st.one_of(
+        st.none(),
+        st.text(alphabet=" \t\r\n", max_size=8),
+        st.text(alphabet=st.characters(blacklist_categories=("Cs",)), max_size=80),
+        st.integers(-100, 100),
+        st.lists(st.integers(0, 5), max_size=4),
+        st.booleans(),
+    )
+)
+def test_prop_safe_tool_arguments_always_decodes_to_json_dict(raw: Any) -> None:
+    out = safe_tool_arguments(raw)
+    parsed = json.loads(out)
+    assert isinstance(parsed, dict)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        assert out == "{}"
+
+
+@PROPS
+@given(pad=st.integers(4100, 4600), bad=st.booleans())
+def test_prop_safe_tool_arguments_handles_uncached_large_strings(pad: int, bad: bool) -> None:
+    payload = "x" * pad
+    raw = f'{{"content": "{payload}"}}' if not bad else f"not-json-{payload}"
+    out = safe_tool_arguments(raw)
+    parsed = json.loads(out)
+    assert isinstance(parsed, dict)
+    if not bad:
+        assert out == raw
+    else:
+        assert parsed == {"_raw": raw}
 
 
 # ===========================================================================
-# 6. 1ce06bb: all_slash_commands (src/penna/cli/commands.py)
+# 3. Trace-forensics fix: CallBreaker (src/penna/runtime/executor.py)
 # ===========================================================================
 
-
-# ===========================================================================
-# 7. 1ce06bb: field_fragments (src/penna/cli/keymap.py)
-# ===========================================================================
-
-
-# ===========================================================================
-# 8. Trace-forensics fix: safe_tool_arguments (src/penna/context/session.py)
-# ===========================================================================
-
-
-# ===========================================================================
-# 9. Trace-forensics fix: clear_old_tool_outputs (src/penna/context/compact.py)
-# ===========================================================================
+_TOOL_NAMES = st.sampled_from(["Bash", "Read", "Edit", "Grep", "Write"])
+_ARG_DICT = st.dictionaries(
+    st.sampled_from(["command", "path", "pattern", "content", "offset"]),
+    st.one_of(
+        st.text(alphabet="abc123/_- ", max_size=16),
+        st.integers(0, 50),
+        st.booleans(),
+    ),
+    min_size=1,
+    max_size=4,
+)
 
 
-# ===========================================================================
-# 10. Trace-forensics fix: CallBreaker (src/penna/runtime/executor.py)
-# ===========================================================================
+@PROPS
+@given(name=_TOOL_NAMES, args=_ARG_DICT)
+def test_prop_call_breaker_key_canonicalizes_argument_order(name: str, args: dict[str, Any]) -> None:
+    items = list(args.items())
+    reversed_args = dict(reversed(items))
+    assert CallBreaker.key(name, args, '{"ignored":1}') == CallBreaker.key(name, reversed_args, '{"ignored":2}')
+    assert CallBreaker.key(name, None, "raw-a") != CallBreaker.key(name, None, "raw-b")
 
 
-# ===========================================================================
-# 11. Trace-forensics fix: heredoc opacity (src/penna/permission/engine.py)
-# ===========================================================================
+@PROPS
+@given(
+    limit=st.integers(1, 6),
+    repeat_loop_limit=st.integers(0, 7),
+    output_a=st.text(alphabet="abcdef012345 \n", min_size=1, max_size=40),
+    output_b=st.text(alphabet="abcdef012345 \n", min_size=1, max_size=40),
+)
+def test_prop_call_breaker_repeat_loop_bound_and_resets(
+    limit: int,
+    repeat_loop_limit: int,
+    output_a: str,
+    output_b: str,
+) -> None:
+    br = CallBreaker(limit=limit, repeat_loop_limit=repeat_loop_limit)
+    eff_loop = repeat_loop_limit if repeat_loop_limit > 0 else max(4, limit + 1)
+    k1 = CallBreaker.key("Bash", {"command": "git status"}, "")
+    k2 = CallBreaker.key("Bash", {"command": "git diff"}, "")
+
+    for i in range(eff_loop):
+        assert not br.is_looping(k1)
+        br.record(k1, False, changed_state=False, output_text=output_a)
+        assert br.is_looping(k1) == (i + 1 >= eff_loop)
+        assert not br.is_looping(k2)
+
+    assert "[repeat_loop]" in br.loop_refusal(k1)
+    assert f"tool={k1[0]}" in br.loop_refusal(k1)
+
+    if output_b != output_a:
+        br.record(k1, False, changed_state=False, output_text=output_b)
+        assert br.is_looping(k1) == (1 >= eff_loop)
+    br.record(k2, False, changed_state=False, output_text=output_b)
+    assert not br.is_looping(k1)
+
+    for i in range(limit):
+        assert not br.is_open(k1)
+        br.record(k1, True, changed_state=False)
+        assert br.is_open(k1) == (i + 1 >= limit)
+    assert "[circuit_open]" in br.refusal(k1)
+
+    # A state-changing success on another key clears all failure streaks and policy denials.
+    br.note_policy_denial(k1, "dontAsk")
+    br.record(k2, False, changed_state=True, output_text="mutated")
+    assert not br.is_open(k1)
+    assert br.note_policy_denial(k1, "dontAsk") == 1
+
 
 

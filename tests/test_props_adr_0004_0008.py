@@ -365,9 +365,11 @@ def test_prop_memory_extractor_zero_tools_scope_isolation_and_idempotency(projec
         r1, r2 = asyncio.run(_run())
         # Zero tool access
         assert seen_tools == [[]]
-        # Project scope written via SHA-256 manifest; traversal & MEMORY.md rejected
-        assert set(r1.written_project) == {f"{t}.md" for t in project_titles}
-        assert (proj_store.root / HASH_MANIFEST_NAME).is_file()
+        # Project scope written via SHA-256 manifest; traversal, MEMORY.md, and OS-reserved names rejected
+        expected_project = {c for t in project_titles if (c := sanitize_topic_filename(f"{t}.md"))}
+        assert set(r1.written_project) == expected_project
+        if expected_project:
+            assert (proj_store.root / HASH_MANIFEST_NAME).is_file()
         assert not (root / "escape.md").exists()
         # User scope NEVER silently written to topic files; queued for confirmation only
         assert len(r1.pending_user) == len(user_titles)

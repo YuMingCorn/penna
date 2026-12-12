@@ -25,24 +25,24 @@ from ..context.memory import (
 )
 from ..context.project import guard_root, user_home
 from ..context.settings import add_local_allow, settings_files
-from ..tools.base import Tool, is_secret_env_name
+from ..tools.base import Tool, expand_home, is_secret_env_name
 from ..tools.web import url_host
 from .trust import TRUST_FILE_NAME
 from .bash_policy import (
-    DENY_PATTERNS,
     _ASSIGNMENT,
     _bash_spec_matches,
     _command_name,
+    _file_targets_tuple,
     _looks_like_path,
     bash_outside_paths,
     bash_segments,
     command_index,
     exact_only,
     exact_rule_spec,
-    file_targets,
     git_bash_path,
     is_read_only_bash,
     known_test_command,
+    match_deny_pattern,
     plain_test_args,
     prefix_rule_covers,
     runs_never_always,
@@ -227,9 +227,17 @@ def _is_key_file(parts: list[str]) -> bool:
     return any(a == PROJECT_DIR_NAME and _matches_key_file_name(b) for a, b in itertools.pairwise(parts))
 
 
+_PATH_SPLIT = re.compile(r"[\\/]")
+_PATH_COLON_SPLIT = re.compile(r"[\\/:]")
+_EQ_COLON = re.compile(r"[=:]")
+_DRIVE_PAT = re.compile(r"^([A-Za-z]):?/(.*)$")
+_SHELL_METACHAR = re.compile(r"[\s;&|()`$]")
+_SUBCOMMAND_WORD = re.compile(r"[A-Za-z][\w:.-]*")
+
+
 def _path_pieces(word: str) -> list[str]:
     pieces: list[str] = []
-    for segment in re.split(r"[\\/]", word):
+    for segment in _PATH_SPLIT.split(word):
         head, *after_colon = segment.split(":")
         pieces.append(head)
         if not _is_stream_owner(head):
@@ -332,10 +340,18 @@ def _may_expand_to_protected_dir(word: str) -> bool:
 
 
 def _search_args_have_parent_segment(args: dict) -> bool:
-    return any(isinstance(args.get(k), str) and ".." in re.split(r"[\\/]", args[k]) for k in ("pattern", "glob"))
+    return any(isinstance(args.get(k), str) and ".." in _PATH_SPLIT.split(args[k]) for k in ("pattern", "glob"))
+
+
+@lru_cache(maxsize=256)
+def _bash_touches_protected_cached(cmd: str) -> bool:
+    return any(_protected_parts(_word_parts(w), BASH_UNPROTECTED_AGENT_SUBDIRS) or _may_expand_to_protected_dir(w)
+               for w in _bash_path_words(cmd))
 
 
 def _bash_touches_protected(cmd: str) -> bool:
+    if len(cmd) <= _CACHED_TEXT_MAX_CHARS:
+        return _bash_touches_protected_cached(cmd)
     return any(_protected_parts(_word_parts(w), BASH_UNPROTECTED_AGENT_SUBDIRS) or _may_expand_to_protected_dir(w)
                for w in _bash_path_words(cmd))
 
@@ -348,7 +364,12 @@ def _bash_names_key_file(cmd: str) -> bool:
     return names_key and any(PROJECT_DIR_NAME in p for p in parts)
 
 
-def _bash_mentions_secret_env(cmd: str) -> bool:
+@lru_cache(maxsize=256)
+def _bash_mentions_secret_env_cached(cmd: str) -> bool:
+    return _bash_mentions_secret_env_uncached(cmd)
+
+
+def _bash_mentions_secret_env_uncached(cmd: str) -> bool:
     if _bash_names_key_file(cmd):
         return True
     for seg in bash_segments(cmd):
@@ -358,9 +379,9 @@ def _bash_mentions_secret_env(cmd: str) -> bool:
             continue
         for w in words[1:]:
             if w.startswith("-"):
-                w = re.split(r"[=:]", w, maxsplit=1)[1] if re.search(r"[=:]", w) else ""
+                w = _EQ_COLON.split(w, maxsplit=1)[1] if _EQ_COLON.search(w) else ""
             w = w.lstrip("<").replace('"', "").replace("'", "")
-            for name in {re.split(r"[\\/]", w)[-1], re.split(r"[\\/:]", w)[-1]}:
+            for name in {_PATH_SPLIT.split(w)[-1], _PATH_COLON_SPLIT.split(w)[-1]}:
                 if is_secret_env_name(_long_form(name.lower())):
                     return True
                 low = name.lower()   # 以點開頭的萬用字元（.e*、.*）會展開成 .env；只攔這種：sh／bash 的 * 不含點檔，
@@ -371,8 +392,10 @@ def _bash_mentions_secret_env(cmd: str) -> bool:
     return False
 
 
-def path_spec_matches(spec: str, path: PurePath, workdir: Path) -> bool:
-    return _spec_matches_under(spec, path, workdir.resolve())
+def _bash_mentions_secret_env(cmd: str) -> bool:
+    if len(cmd) <= _CACHED_TEXT_MAX_CHARS:
+        return _bash_mentions_secret_env_cached(cmd)
+    return _bash_mentions_secret_env_uncached(cmd)
 
 
 def _relative_posix(path: PurePath, base: PurePath) -> str | None:
@@ -393,7 +416,7 @@ def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path,
     if spec.startswith("//"):
         pat = spec[2:]
         drive, rel = _strip_anchor(path)
-        m = re.match(r"^([A-Za-z]):?/(.*)$", pat)
+        m = _DRIVE_PAT.match(pat)
         if drive and m:
             if m.group(1).lower() != drive:
                 return False
@@ -432,9 +455,9 @@ def _bare(word: str) -> str:
     return word.replace('"', "").replace("'", "")
 
 
-def _fragment_tokenizations(fragment: str) -> list[list[str]]:
+def _fragment_tokenizations(fragment: str) -> list[Sequence[str]]:
     """Windows 路徑要保留反斜線（非 POSIX 切法），含空白的引號值要整個一詞（POSIX 切法）：兩種都試。"""
-    found = []
+    found: list[Sequence[str]] = []
     for splitter in (split_words, lambda f: shlex.split(f, posix=True)):
         try:
             found.append(splitter(fragment))
@@ -451,7 +474,7 @@ _HEREDOC_DELIM_UNQUOTED = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?=$|[\s;|&()<>#]
 _HEREDOC_UNSAFE_COMMANDS = _POSIX_SHELLS | _OPAQUE_HEADS | _COMMAND_RUNNERS | {"source", "ssh", "busybox"}
 
 
-def _shell_reads_stdin_or_string(words: list[str]) -> bool:
+def _shell_reads_stdin_or_string(words: Sequence[str]) -> bool:
     args = words[1:]
     if len(args) == 1 and args[0] in ("--version", "--help"):
         return False
@@ -467,7 +490,7 @@ def _shell_reads_stdin_or_string(words: list[str]) -> bool:
     return not has_operand
 
 
-def _opaque_head(head: str, words: list[str]) -> bool:
+def _opaque_head(head: str, words: Sequence[str]) -> bool:
     if head in _OPAQUE_HEADS:
         return True
     return head in _POSIX_SHELLS and _shell_reads_stdin_or_string(words)
@@ -479,19 +502,7 @@ def _header_invokes_unsafe_command(line: str) -> bool:
         if not fragment:
             continue
         for words in _fragment_tokenizations(fragment):
-            i = 0
-            wide = False
-            while i < len(words):
-                name = _command_name(_bare(words[i]).lstrip("\\"))
-                if _ASSIGNMENT.match(words[i]) or name in _SHELL_KEYWORDS:
-                    i += 1
-                elif name in _LAUNCHERS:
-                    i += 1
-                    while i < len(words) and words[i].startswith("-"):
-                        i += 1
-                        wide = True
-                else:
-                    break
+            i, wide = _command_start(words, strip_escape=True)
             rest = [_bare(w) for w in words[i:]]
             if not rest:
                 continue
@@ -666,7 +677,7 @@ def _executed_command_views(fragment: str, depth: int, finds: bool) -> CommandVi
     return CommandViews(tuple(views), opaque)
 
 
-def _find_views(words: list[str], depth: int) -> CommandViews:
+def _find_views(words: Sequence[str], depth: int) -> CommandViews:
     views: list[str] = []
     opaque = False
     arguments = words[1:] if _command_name(words[0]) == "find" else words
@@ -680,12 +691,13 @@ def _find_views(words: list[str], depth: int) -> CommandViews:
     return CommandViews(tuple(views), opaque)
 
 
-def _command_start(words: list[str]) -> tuple[int, bool]:
+def _command_start(words: Sequence[str], *, strip_escape: bool = False) -> tuple[int, bool]:
     """真正的指令從 words 的哪個位置開始（跳過 NAME=值、if 這類關鍵字、env 與 nohup 這類啟動器），以及啟動器有沒有帶選項。"""
     i = 0
     wide = False
     while i < len(words):
-        name = _command_name(_bare(words[i]))
+        raw = _bare(words[i])
+        name = _command_name(raw.lstrip("\\") if strip_escape else raw)
         if _ASSIGNMENT.match(words[i]) or name in _SHELL_KEYWORDS:
             i += 1
         elif name in _LAUNCHERS:
@@ -698,7 +710,7 @@ def _command_start(words: list[str]) -> tuple[int, bool]:
     return i, wide
 
 
-def _words_views(words: list[str], depth: int, finds: bool) -> CommandViews:
+def _words_views(words: Sequence[str], depth: int, finds: bool) -> CommandViews:
     i, wide = _command_start(words)
     rest = [_bare(w) for w in words[i:]]
     if not rest:
@@ -715,7 +727,7 @@ def _words_views(words: list[str], depth: int, finds: bool) -> CommandViews:
             name = _command_name(rest[j])
             views.append(" ".join([name, *rest[j + 1:]]))
             opaque = opaque or _opaque_head(name, rest[j:])
-            if depth < _VIEW_DEPTH and re.search(r"[\s;&|()`$]", rest[j]):
+            if depth < _VIEW_DEPTH and _SHELL_METACHAR.search(rest[j]):
                 inner, inner_opaque = deny_ask_match_views(rest[j], depth + 1, finds)
                 views += inner
                 opaque = opaque or inner_opaque
@@ -729,7 +741,7 @@ def deny_ask_match_views(command: str, depth: int = 0, finds: bool = False) -> C
     return _match_views(command, depth, finds)
 
 
-@lru_cache(maxsize=1024)
+@lru_cache(maxsize=256)
 def _top_level_views(command: str) -> CommandViews:
     return _match_views(command, 0, False)
 
@@ -958,11 +970,12 @@ def _shell_c_strings(fragment: str) -> list[str]:
     return found
 
 
-def _file_deny_views(command: str, depth: int = 0) -> list[tuple[str, bool]]:
-    """Read、Edit、Write 的 deny 規則要看的 (一段指令, 要不要看重新導向)。引號外的運算子才切開（_lex）；
-    每一段原樣看一次（引號還在，所以看得出 > 是不是字串），再看它實際執行的指令（包在 timeout、env 裡的）。
-    後者已經去掉引號，看不出 > 是不是字串，所以不看重新導向。
-    bash -c 的字串是另一行指令，引號還在，所以整段當成新的指令再掃一次，重新導向也算。"""
+@lru_cache(maxsize=256)
+def _file_deny_views_cached(command: str) -> tuple[tuple[str, bool], ...]:
+    return _file_deny_views_uncached(command, 0)
+
+
+def _file_deny_views_uncached(command: str, depth: int) -> tuple[tuple[str, bool], ...]:
     finds = bool(_FIND_WORD.search(_bare(command)))
     fragments: list[str] = []
     try:
@@ -976,8 +989,24 @@ def _file_deny_views(command: str, depth: int = 0) -> list[tuple[str, bool]]:
             views[(view, False)] = None
         if depth < _VIEW_DEPTH:
             for inner in _shell_c_strings(fragment):
-                views.update(dict.fromkeys(_file_deny_views(inner, depth + 1)))
-    return list(views)
+                views.update(dict.fromkeys(_file_deny_views_uncached(inner, depth + 1)))
+    return tuple(views)
+
+
+def _file_deny_views_tuple(command: str) -> tuple[tuple[str, bool], ...]:
+    if len(command) <= _CACHED_TEXT_MAX_CHARS:
+        return _file_deny_views_cached(command)
+    return _file_deny_views_uncached(command, 0)
+
+
+def _file_deny_views(command: str, depth: int = 0) -> list[tuple[str, bool]]:
+    """Read、Edit、Write 的 deny 規則要看的 (一段指令, 要不要看重新導向)。引號外的運算子才切開（_lex）；
+    每一段原樣看一次（引號還在，所以看得出 > 是不是字串），再看它實際執行的指令（包在 timeout、env 裡的）。
+    後者已經去掉引號，看不出 > 是不是字串，所以不看重新導向。
+    bash -c 的字串是另一行指令，引號還在，所以整段當成新的指令再掃一次，重新導向也算。"""
+    if depth == 0:
+        return list(_file_deny_views_tuple(command))
+    return list(_file_deny_views_uncached(command, depth))
 
 
 @dataclass(frozen=True)
@@ -989,6 +1018,12 @@ class CheckScope:
     # 這個範圍內已解析過的路徑。鍵是解析前的路徑文字，所以 PENNA_HOME、HOME 改了就會重新解析
     _resolved: dict[tuple[str, str], Path] = field(default_factory=dict, init=False, repr=False,
                                                    compare=False, hash=False)
+    _raw_targets: dict[str, Path] = field(default_factory=dict, init=False, repr=False,
+                                          compare=False, hash=False)
+    _fn_targets: dict[tuple[object, tuple[tuple[str, object], ...]], Path | None] = field(
+        default_factory=dict, init=False, repr=False, compare=False, hash=False)
+    _bash_outside: dict[str, tuple[str, ...]] = field(default_factory=dict, init=False, repr=False,
+                                                      compare=False, hash=False)
 
     @property
     def never_asks(self) -> bool:
@@ -1000,6 +1035,43 @@ class CheckScope:
         hit = self._resolved.get(key)
         if hit is None:
             hit = self._resolved[key] = path.resolve()
+        return hit
+
+    def target(self, tool: Tool, args: dict) -> Path | None:
+        """Resolve and canonicalize tool's target path once per CheckScope."""
+        if tool.target_path_fn is None:
+            if not tool.path_arg:
+                return None
+            raw = str(args.get(tool.path_arg) or ".")
+            drive_rel = len(raw) >= 2 and raw[1] == ":" and (len(raw) == 2 or raw[2] not in "/\\")
+            if self.workdir.is_absolute() and not raw.startswith("~") and not drive_rel:
+                hit = self._raw_targets.get(raw)
+                if hit is not None:
+                    return hit
+                p = Path(raw)
+                resolved = self.resolved(p if p.is_absolute() else self.workdir / p)
+                hit = self._raw_targets[raw] = canonical_target(resolved)
+                return hit
+            p = expand_home(raw)
+            resolved = self.resolved(p if p.is_absolute() else self.workdir / p)
+            return canonical_target(resolved)
+        try:
+            key = (tool.target_path_fn, tuple(args.items()))
+        except TypeError:
+            path = tool.target_path(args, self.workdir)
+            return None if path is None else canonical_target(path)
+        if key in self._fn_targets:
+            return self._fn_targets[key]
+        path = tool.target_path(args, self.workdir)
+        result = None if path is None else canonical_target(path)
+        self._fn_targets[key] = result
+        return result
+
+    def bash_outside(self, cmd: str) -> tuple[str, ...]:
+        """Cache workdir-relative outside-path checks within this single CheckScope."""
+        hit = self._bash_outside.get(cmd)
+        if hit is None:
+            hit = self._bash_outside[cmd] = tuple(bash_outside_paths(cmd, self.workdir, resolve=self.resolved))
         return hit
 
 
@@ -1052,7 +1124,7 @@ class PermissionEngine:
         return False
 
     def _plain_read_only(self, at: CheckScope, segment: str) -> bool:
-        return (is_read_only_bash(segment) and not bash_outside_paths(segment, at.workdir)
+        return (is_read_only_bash(segment) and not at.bash_outside(segment)
                 and not _bash_mentions_secret_env(segment))
 
     def _allows(self, at: CheckScope, rule: Rule, tool: Tool, args: dict, segment: str) -> bool:
@@ -1076,10 +1148,15 @@ class PermissionEngine:
         return any(r.spec is None and self._rule_applies(r, tool) for r in self.deny)
 
     def _any(self, at: CheckScope, rules: list[Rule], tool: Tool, args: dict) -> Rule | None:
+        if not rules:
+            return None
         if tool.kind == "bash":
+            applicable = [r for r in rules if self._rule_applies(r, tool)]
+            if not applicable:
+                return None
             for seg in deny_ask_match_views(str(args.get("command", ""))).strings or [""]:
-                for r in rules:
-                    if self._match_call(at, r, tool, args, seg):
+                for r in applicable:
+                    if r.spec is None or _bash_spec_matches(r.spec, seg):
                         return r
             return None
         return next((r for r in rules if self._match_call(at, r, tool, args)), None)
@@ -1107,8 +1184,7 @@ class PermissionEngine:
 
     @staticmethod
     def _target(at: CheckScope, tool: Tool, args: dict) -> Path | None:
-        path = tool.target_path(args, at.workdir)
-        return None if path is None else canonical_target(path)
+        return at.target(tool, args)
 
     def _inside(self, at: CheckScope, tool: Tool, args: dict) -> bool:
         p = self._target(at, tool, args)
@@ -1132,11 +1208,17 @@ class PermissionEngine:
         config_dir = _user_config_dir_or_none()
         if config_dir is not None and _is_prefix(_word_parts(str(at.resolved(config_dir))), _word_parts(str(path))):
             return True
-        for base in dict.fromkeys((at.resolved(at.workdir), guard_root(at.workdir).resolve())):
+        resolved_workdir = at.resolved(at.workdir)
+        try:
+            return _protected_parts([_norm_part(p) for p in path.relative_to(resolved_workdir).parts])
+        except ValueError:
+            pass
+        root = at.resolved(guard_root(at.workdir))
+        if root != resolved_workdir:
             try:
-                return _protected_parts([_norm_part(p) for p in path.relative_to(base).parts])
+                return _protected_parts([_norm_part(p) for p in path.relative_to(root).parts])
             except ValueError:
-                continue
+                pass
         home = user_home()
         if home is None:     # 找不到家目錄：沒有 ~/.penna 可比對（上面的 user_config_dir 檢查仍然有效）
             return False
@@ -1245,8 +1327,8 @@ class PermissionEngine:
         if not probes:
             return None
         checked: set[tuple[str, str]] = set()      # 同一個檔案在好幾段、好幾個運算元出現，只比對一次
-        for view, redirects in _file_deny_views(command):
-            reads, writes = file_targets(view, redirects)
+        for view, redirects in _file_deny_views_tuple(command):
+            reads, writes = _file_targets_tuple(view, redirects)
             for probe, rules in probes:
                 reading = probe is READ_PROBE
                 for path in reads if reading else writes:
@@ -1272,9 +1354,8 @@ class PermissionEngine:
             return hit
         if tool.kind == "bash":
             cmd = str(args.get("command", ""))
-            for pat in DENY_PATTERNS:
-                if re.search(pat, cmd):
-                    return Decision("deny", f"命中硬拒絕清單：{pat}", "hard_deny")
+            if (pat := match_deny_pattern(cmd)) is not None:
+                return Decision("deny", f"命中硬拒絕清單：{pat}", "hard_deny")
         if tool.needs_user and at.never_asks:
             # 問使用者就是要使用者回答：不詢問的範圍不放行。呼叫時才拒絕，工具清單不變，前綴快取留著
             return Decision("deny", "dontAsk 模式不詢問使用者，所以拒絕這次提問（denied because the session is in "
@@ -1294,14 +1375,16 @@ class PermissionEngine:
             return memory
         if self._reads_trace_output(at, tool, args):
             return Decision("allow", "這個對話的工具結果全文", "trace")
-        allowed = self.allow + self.session_allow
-        if self._guarded(at, tool, args):
-            allowed = self.allow
-        if r := self._all_allowed(at, allowed, tool, args):
-            if (source is not None and not self._inside(at, READ_PROBE, source)
-                    and not self._all_allowed(at, self.allow + self.session_allow, READ_PROBE, source)):
-                return Decision("ask", "讀取工作區之外的路徑", "default")
-            return Decision("allow", f"命中 allow 規則 {r}", "rule")
+        if self.allow or self.session_allow:
+            if self.session_allow and not self._guarded(at, tool, args):
+                allowed = self.allow + self.session_allow
+            else:
+                allowed = self.allow
+            if allowed and (r := self._all_allowed(at, allowed, tool, args)):
+                if (source is not None and not self._inside(at, READ_PROBE, source)
+                        and not self._all_allowed(at, self.allow + self.session_allow, READ_PROBE, source)):
+                    return Decision("ask", "讀取工作區之外的路徑", "default")
+                return Decision("allow", f"命中 allow 規則 {r}", "rule")
         if at.mode == "bypassPermissions" and tool.kind not in NO_ALWAYS_KINDS:
             if (reason := self._bypass_still_asks(at, tool, args)) is not None:
                 return Decision("ask", reason, "guard")
@@ -1322,8 +1405,8 @@ class PermissionEngine:
         if tool.kind != "bash":
             return None
         workdir = at.resolved(at.workdir)
-        for view, redirects in _file_deny_views(str(args.get("command", ""))):
-            for word in file_targets(view, redirects)[1]:
+        for view, redirects in _file_deny_views_tuple(str(args.get("command", ""))):
+            for word in _file_targets_tuple(view, redirects)[1]:
                 path = _shell_write_path(at, word, workdir)
                 if path is None:
                     continue
@@ -1354,7 +1437,7 @@ class PermissionEngine:
         """d 是「模式預設要問」的 ask，沒有規則、記憶資料夾、受保護檔案、金鑰檔或 worktree 合併的理由。
         只有這種 ask 能被 hook 的 allow 或 auto 的分類器預先批准：ask 規則、看不出內容的 Bash 指令、
         使用者層記憶的寫入、受保護或放金鑰的目標、worktree 合併，都是明確要人決定的。"""
-        return (d.verdict == "ask" and d.source not in ("rule", "memory") and tool.kind not in NO_ALWAYS_KINDS
+        return (d.verdict == "ask" and d.source not in ("rule", "memory", "guard") and tool.kind not in NO_ALWAYS_KINDS
                 and not self._guarded(at, tool, args))
 
     async def decide_async(self, at: CheckScope, tool: Tool, args: dict, context: list[dict] | None = None) -> Decision:
@@ -1400,7 +1483,7 @@ class PermissionEngine:
             cmd = str(args.get("command", ""))
             if not is_read_only_bash(cmd):
                 return Decision("ask", "執行可能修改系統的指令", "default")
-            outside = bash_outside_paths(cmd, at.workdir)
+            outside = at.bash_outside(cmd)
             if outside:
                 return Decision("ask", f"讀取工作區之外的路徑：{', '.join(outside[:3])}", "default")
             return Decision("allow", "", "default")
@@ -1442,20 +1525,20 @@ class PermissionEngine:
                 if not words:
                     continue
                 if (runs_never_always(seg, words)
-                        or any(re.search(p, seg) for p in DENY_PATTERNS)):
+                        or match_deny_pattern(seg) is not None):
                     return []
                 if self._plain_read_only(at, seg):
                     continue
                 if any(self._allows(at, r, tool, args, seg) for r in self.allow + self.session_allow):
                     continue
                 start = command_index(words)
-                cmd = words[start:] if start >= 0 else []
+                cmd = words[start:] if start >= 0 else ()
                 k = known_test_command(cmd)
                 n = 1
                 if k and plain_test_args(cmd[:k], cmd[k:]):
                     n = k
                 else:
-                    while n < len(cmd) and re.fullmatch(r"[A-Za-z][\w:.-]*", cmd[n]) and not _looks_like_path(cmd[n]):
+                    while n < len(cmd) and _SUBCOMMAND_WORD.fullmatch(cmd[n]) and not _looks_like_path(cmd[n]):
                         n += 1
                     stop = cmd[n] if n < len(cmd) else ""
                     if stop and _looks_like_path(stop) and not stop.startswith("-"):
@@ -1523,7 +1606,7 @@ def _shell_write_path(at: CheckScope, word: str, workdir: Path) -> Path | None:
         text = _HOME_VARS.sub(lambda _: str(home).replace("\\", "/"), text)
         if text == "~" or text.startswith(("~/", "~\\")):
             text = str(home) + text[1:]
-    pieces = re.split(r"[\\/]", text)
+    pieces = _PATH_SPLIT.split(text)
     while len(pieces) > 1 and (_GLOB_CHARS.search(pieces[-1]) or pieces[-1] in ("", ".")):
         pieces.pop()
     text = "/".join(pieces) or "/"

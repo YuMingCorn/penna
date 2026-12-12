@@ -168,10 +168,6 @@ class InputRouter:
     def steer_draft(self) -> str:
         return self._steer.draft_text
 
-    @property
-    def steer_hint(self) -> str:
-        return self._steer.hint
-
     def set_commands(self, commands: list[tuple[str, str]]) -> None:
         self._commands = list(commands)
 
@@ -758,6 +754,7 @@ class InputRouter:
             return ""
 
     async def next_prompt(self) -> str:
+        self._drained_quiet.clear()
         if not self.prompts.empty():
             line = self.prompts.get_nowait()
             if line is None:
@@ -800,7 +797,6 @@ class InputRouter:
     def drain_steer(self) -> list[str]:
         """從單一佇列取出待注入的一般訊息；斜線與 ! 本機指令移至 _held，EOF 記號（None）留在佇列。"""
         out: list[str] = []
-        self._drained_quiet = []
         eof = False
         while True:
             try:
